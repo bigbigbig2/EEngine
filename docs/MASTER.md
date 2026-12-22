@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.04b](design/eengine-universal-runbook.md#r004b) | IN_PROGRESS | R0.04a | 共享宿主已接管，Classroom 同输入复测通过 | 空构造等价 standard，不暂存 RendererCore 并行差异 |
+| [R0.04c](design/eengine-universal-runbook.md#r004c) | IN_PROGRESS | R0.04b | 首帧图像与 shader/资源一致 | 分离 A/B/C/D 和显示派生缓存，不自动启动长任务 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,6 +35,7 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.04a：已接管示例基线 8d59c3bf，独立修复设备销毁误报 e3f556cb。Classroom 960×540 两次同场对照，内部 640×368、自动曝光与 3 灯一致，释放零错误，收据 .local/validation/R0.04a/input-1797926303611.json。首次释放误报保留为 input-1797926064681.json。示例与预设 11 项、生命周期 8 项和 tsc 通过。
+- R0.04b：480×270 立方体场景三种构造首个非 bootstrap 视图均为 1，内部 320×176，192 个 WGSL 源集合与 PNG hash 一致，liveBytes 157155741。收据 .local/validation/R0.04b/first-1797927137275.json；默认预设 5 项、两个示例 5 项与 tsc 通过。仅改空构造；静态筛出 70 个 oracle 文件 78 处未显式选预设/质量/网格的非空调用，保留数值基线，white-furnace-audit 显式 1×。
+- 额外测试未全绿：renderer-product-release 的旧用例写死 32，StreamingCamera.ts:82 现为 512；renderer-submission-count 另有两个已登记旧失败（模拟观察缺 scene.volumetrics）。未改旧断言。
 - 扩展检查 diagnostics-reference-cost.test.mjs 有 2 个既有失败：roofline-model.mjs:206 的 GI 列表 10 段与测试 13 段不一致（65.691/74.282 MiB）；目录 389 仍在但运行时无独立 ShadeScreen。留 R0.08 按真实 dispatch 解决，不放宽断言。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

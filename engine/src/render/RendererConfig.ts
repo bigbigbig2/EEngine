@@ -60,7 +60,7 @@ export interface RenderQualityPreset {
 /**
  * V2-W4A Scheme D4/E quality presets (Card I/TSR-b decouples `balanced` geometry LOD from `renderScale`).
  * - `quality`: native `1.00×` full-rate rendering with crisp LOD (`sse = 1.0`, `peripheryBoost = 0.0`).
- * - `balanced`: AAA `0.67×` Native TSR v2 default (`1286×724 → 1920×1080`, full `sse = 1.0`, `peripheryBoost = 0.0`).
+ * - `balanced`: AAA `0.67×` Native TSR v2 default (`1280×720 → 1920×1080`, full `sse = 1.0`, `peripheryBoost = 0.0`).
  * - `performance`: `0.58×` TSR high-FPS tier (`sse = 2.0`, `peripheryBoost = 0.60`).
  */
 export const RENDER_QUALITY_PRESETS: Readonly<Record<RenderQuality, RenderQualityPreset>> = Object.freeze({
@@ -235,7 +235,7 @@ export const STANDARD_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.fre
  * - VSM `soft-pcss` (`lightSize=1.0` physical solar disk) + M2 hybrid CWBVH-8/HZB contact-hardening sun shadows
  * - 32-bit directional VBAO (`finalValuePower=1.2`, GI-coupled `0.35 m` near-field)
  * - Scheme S Multi-Bounce GI (`performance`, `sssrMaxRoughness=0.35` handing rough specular cleanly to GI)
- * - Hybrid Reflections (`low-rate` auto-promoted on 8 GB+ GPUs, `maxRoughness=0.35`, `roughnessFadeEnd=0.40`, `thickness=0.025`, `temporalStability=0.72`)
+ * - Hybrid Reflections (`low-rate`, `maxRoughness=0.35`, `roughnessFadeEnd=0.40`, `thickness=0.025`, `temporalStability=0.72`)
  * - Hillaire physical sky + `STANDARD_EXPOSURE_SETTINGS` + physically neutral `STANDARD_POST_PROCESS_SETTINGS`.
  */
 export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
@@ -410,6 +410,7 @@ function mergeRendererConfigLayer(base: RendererConfig, override: RendererConfig
 }
 
 export function mergeRendererConfig(base: RendererConfig, override?: RendererConfig): RendererConfig {
+  if (base === DEFAULT_RENDERER_CONFIG && (!override || Object.keys(override).length === 0)) override = { preset: "standard" };
   if (!override) return base;
   const presetBase =
     override.preset !== undefined && RENDERER_PRESETS[override.preset]

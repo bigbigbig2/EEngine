@@ -20,13 +20,44 @@ import {
   packHierarchyViewUniform
 } from "../../.test-dist/render/GeometryViewUniform.js";
 
-test("V2-W4A RenderQuality presets preserve 1.00x default and honor explicit renderScale override", () => {
+test("empty renderer construction is the standard pipeline, not a raster-only default", async () => {
+  globalThis.GPUBufferUsage ??= { MAP_READ: 1, MAP_WRITE: 2, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128, INDIRECT: 256, QUERY_RESOLVE: 512 };
+  const { Renderer } = await import("../../.test-dist/render/pipeline/RendererCore.js");
+  const read = (renderer) => ({
+    quality: renderer.quality_preset,
+    scale: renderer.resolutionEvidence().renderScale,
+    jitter: renderer.temporal_jitter_enabled,
+    tsr: renderer.fsr3_enabled,
+    gi: renderer.globalIlluminationSettings,
+    ao: renderer.ambientOcclusionSettings,
+    reflections: renderer.screenSpaceReflectionsSettings,
+    vsm: renderer.vsmSettings,
+    exposure: renderer.exposureSettings,
+    auto: renderer.autoExposureEnabled,
+    bloom: renderer.bloom_enabled,
+    tone: renderer.displayToneMapping
+  });
+  const standard = read(new Renderer({ preset: "standard" }));
+  assert.deepEqual(read(new Renderer()), standard);
+  assert.deepEqual(read(new Renderer({})), standard);
+  assert.equal(standard.scale, 0.67);
+  assert.ok(standard.jitter && standard.tsr && standard.gi.enabled && standard.reflections.enabled && standard.auto);
+  const minimal = read(new Renderer({ preset: "minimal" }));
+  assert.ok(!minimal.jitter && !minimal.tsr && !minimal.gi.enabled && !minimal.reflections.enabled && !minimal.auto);
+  const explicit = read(new Renderer({ preset: "standard", renderScale: 0.8 }));
+  assert.deepEqual(explicit, { ...standard, scale: 0.8 });
+});
+
+test("empty configuration resolves to standard while explicit scales and quality settings remain authoritative", () => {
   assert.equal(DEFAULT_RENDERER_CONFIG.renderScale, 1);
   assert.equal(DEFAULT_RENDERER_CONFIG.quality, undefined);
 
   const defaultMerged = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, {});
-  assert.equal(defaultMerged.renderScale, 1);
-  assert.equal(defaultMerged.quality, undefined);
+  assert.deepEqual(defaultMerged, mergeRendererConfig(DEFAULT_RENDERER_CONFIG, { preset: "standard" }));
+  assert.deepEqual(defaultMerged, mergeRendererConfig(DEFAULT_RENDERER_CONFIG));
+  assert.equal(defaultMerged.renderScale, 0.67);
+  assert.equal(defaultMerged.quality, "balanced");
+  assert.equal(mergeRendererConfig(DEFAULT_RENDERER_CONFIG, { renderScale: 1 }).renderScale, 1);
   validateRendererConfig(defaultMerged);
 
   const balancedOnly = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, { quality: "balanced" });

@@ -35,16 +35,9 @@ function parsePresetParam(query: URLSearchParams): RendererPreset | undefined {
  *   `?exposure=auto|fixed`, `?fixedExposure=<num>`, `?core8=0|1`.
  */
 export function resolveExampleRendererConfig(
-  baseConfig: RendererConfig = { preset: "standard" },
+  baseConfig: RendererConfig = {},
   query: URLSearchParams = new URLSearchParams(typeof location !== "undefined" ? location.search : "")
 ): RendererConfig {
-  const baseWithPreset: RendererConfig =
-    baseConfig.preset === undefined && baseConfig.quality === undefined && baseConfig.renderScale === undefined
-      ? { preset: "standard", ...baseConfig }
-      : baseConfig;
-
-  let config = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, baseWithPreset);
-
   const presetOverride = parsePresetParam(query);
   const qualityOverride = parseQualityParam(query);
   const scaleRaw = query.get("renderScale");
@@ -86,6 +79,8 @@ export function resolveExampleRendererConfig(
     ...(core8 ? { requiredLimits: { maxStorageBuffersPerShaderStage: 8 } } : {})
   };
 
-  config = mergeRendererConfig(config, urlPatch);
-  return config;
+  const initial = presetOverride ? { ...baseConfig, preset: presetOverride } :
+    baseConfig.preset === undefined && baseConfig.quality === undefined && baseConfig.renderScale === undefined && Object.keys(baseConfig).length
+      ? { ...baseConfig, preset: "standard" as const } : baseConfig;
+  return mergeRendererConfig(mergeRendererConfig(DEFAULT_RENDERER_CONFIG, initial), urlPatch);
 }

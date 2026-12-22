@@ -34,6 +34,10 @@ test("resolveExampleRendererConfig applies standard 0.67x TSR defaults and unifo
   assert.equal(min.renderScale, 1);
   assert.equal(min.enableVsm, false);
   assert.equal(min.globalIllumination?.enabled, false);
+  const switched = resolveExampleRendererConfig({ preset: "standard" }, new URLSearchParams("preset=minimal"));
+  assert.equal(switched.quality, undefined);
+  assert.equal(switched.globalIllumination.enabled, false);
+  assert.deepEqual(resolveExampleRendererConfig({}, new URLSearchParams()), std);
 });
 
 test("unified 2nd-gen effect panel exposes VSM, VBAO, SSSR, GI with zero 1st-gen UI remnants", async () => {

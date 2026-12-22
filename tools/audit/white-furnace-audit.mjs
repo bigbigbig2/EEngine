@@ -150,7 +150,7 @@ function makeUnitFurnaceEnv() {
 async function run() {
   const canvas = document.getElementById("c");
   const context = canvas.getContext("webgpu");
-  const renderer = new Renderer();
+  const renderer = new Renderer({ renderScale: 1 });
   await renderer.initialize({
     context,
     config: {
