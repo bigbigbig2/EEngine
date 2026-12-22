@@ -39,5 +39,20 @@ export const localAssetScenes = {
     route: "modules/xegtao-living-room/assets/cooked/",
     metadataRoute: "modules/xegtao-living-room/assets/scene-info.json",
     command: "cook:ao-room"
+  },
+  "blender-classroom": {
+    route: "blender-scenes/assets/classroom/cooked/",
+    metadataRoute: "blender-scenes/assets/classroom/scene-info.json",
+    command: "cook:blender -- classroom"
+  },
+  "blender-barcelona": {
+    route: "blender-scenes/assets/barcelona/cooked/",
+    metadataRoute: "blender-scenes/assets/barcelona/scene-info.json",
+    command: "cook:blender -- barcelona"
+  },
+  "blender-lone-monk": {
+    route: "blender-scenes/assets/lone-monk/cooked/",
+    metadataRoute: "blender-scenes/assets/lone-monk/scene-info.json",
+    command: "cook:blender -- lone-monk"
   }
 };

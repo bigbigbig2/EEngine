@@ -9,6 +9,7 @@ import { zorahAssets } from "./integrated/zorah-virtual-geometry/assets-plugin";
 import { proceduralFrontierAssets } from "./integrated/procedural-frontier/assets-plugin";
 import { emeraldMetropolisAssets } from "./integrated/emerald-metropolis/assets-plugin";
 import { simreadyWarehouseAssets } from "./integrated/simready-warehouse/assets-plugin";
+import { blenderScenesAssets } from "./blender-scenes/assets-plugin";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +19,7 @@ import { bistroLocalModel } from "./lib/bistro-local-model";
 const examplesRoot = fileURLToPath(new URL(".", import.meta.url));
 const integratedRoot = resolve(examplesRoot, "integrated");
 const modulesRoot = resolve(examplesRoot, "modules");
+const blenderScenesRoot = resolve(examplesRoot, "blender-scenes");
 
 /** Every module or integrated example page becomes a build entry and route. */
 function collectExamplePages(directory: string): Record<string, string> {
@@ -46,6 +48,7 @@ export default defineConfig({
     emeraldMetropolisAssets(examplesRoot),
     simreadyWarehouseAssets(examplesRoot),
     sponzaAssets(examplesRoot),
+    blenderScenesAssets(examplesRoot),
     imageWorkerAssets(),
     imageKernelsPlugin(examplesRoot),
     helloImageAssetsPlugin(examplesRoot),
@@ -69,6 +72,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: resolve(examplesRoot, "index.html"),
+        "blender-scenes": resolve(blenderScenesRoot, "index.html"),
         ...collectExamplePages(integratedRoot),
         ...collectExamplePages(modulesRoot)
       },

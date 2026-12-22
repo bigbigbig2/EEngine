@@ -11,6 +11,7 @@
     "build": "npm run typecheck && vite build",
     "assets:check": "node tools/check-local-assets.mjs",
     "cook:sponza": "node integrated/sponza/prepare.mjs",
+    "cook:blender": "node blender-scenes/tools/prepare.mjs",
     "cook:bistro": "node tools/cook-scene.mjs bistro",
     "cook:bistro-smoke": "node tools/cook-scene.mjs bistro-smoke",
     "prepare:bistro-startup": "node tools/prepare-bistro-startup.mjs",

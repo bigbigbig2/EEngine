@@ -12,7 +12,10 @@ test("Sponza uses official preset: standard with production GI enabled by defaul
   const main = await read("main.ts");
   assert.match(main, /preset:\s*"standard"/);
   assert.match(main, /mountLibraryPanel\(/);
-  assert.doesNotMatch(main, /ExampleControls|ao-controls|sssr-controls|vsm-controls|SPONZA_EXPOSURE/);
+  assert.doesNotMatch(
+    main,
+    /ExampleControls|ao-controls|sssr-controls|vsm-controls|SPONZA_EXPOSURE|setSkyLuminanceScale|setSun\(|sunState/
+  );
 });
 
 test("Sponza GI controls stay on the production GI settings API", async () => {

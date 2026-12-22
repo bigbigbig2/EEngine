@@ -22,7 +22,6 @@ import {
 } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
 import { resolveExampleRendererConfig } from "../../shared/example-config.ts";
-import { calendarSunDirection, formatSunDay, formatSunTime } from "../../shared/sun-calendar.ts";
 import { SPONZA_RESOURCE_BUDGET, SPONZA_VIEWS } from "./preset.ts";
 
 const query = new URLSearchParams(location.search);
@@ -67,17 +66,6 @@ let latestCompletion: Promise<void> = Promise.resolve();
 let sourceInfo: Record<string, unknown> | null = null;
 let activeView = query.get("view") ?? "atrium";
 const pendingFrames = new Set<{ reject: (error: unknown) => void }>();
-
-const sunState = {
-  useCalendar: true,
-  day: 44,
-  time: 13,
-  latitude: 35,
-  longitude: 0,
-  intensity: 2.2,
-  skyScale: 3.0,
-  manualDirection: [0.39036003, 0.8922514, 0.22306285] as readonly [number, number, number]
-};
 
 function setPhase(value: string): void {
   if (closing || phase === value) return;
@@ -273,25 +261,6 @@ function viewpoint(name: string): void {
   panel?.invalidate();
 }
 
-function applySun(): void {
-  const pos = sunState.useCalendar
-    ? calendarSunDirection({
-        dayOfYear: sunState.day,
-        timeOfDay: sunState.time,
-        latitude: sunState.latitude,
-        longitude: sunState.longitude
-      })
-    : null;
-  scene.physical_environment.setSun(pos?.direction ?? sunState.manualDirection, [
-    1.474 * sunState.intensity,
-    1.8504 * sunState.intensity,
-    1.91198 * sunState.intensity
-  ]);
-  scene.physical_environment.setSkyLuminanceScale(sunState.skyScale);
-  renderer?.invalidateTemporalHistory();
-  resetSamples();
-}
-
 function resize(): void {
   if (!initialized || closing || !renderer) return;
   const bounds = canvas.parentElement!.getBoundingClientRect();
@@ -473,65 +442,6 @@ function buildPanel(): void {
     subtitle: "Standard · 0.67× Native TSR v2 · VSM / VBAO / GI / Hybrid Reflections"
   });
 
-  const sunFolder = panel.group("环境", "太阳历法与天空", true);
-  const sunNote = panel.note(sunFolder, "");
-  const syncSunNote = () => {
-    const pos = calendarSunDirection({
-      dayOfYear: sunState.day,
-      timeOfDay: sunState.time,
-      latitude: sunState.latitude,
-      longitude: sunState.longitude
-    });
-    sunNote.textContent = `${formatSunDay(sunState.day)} · ${formatSunTime(sunState.time)} · 高度角 ${pos.altitudeDegrees.toFixed(1)}°`;
-  };
-  syncSunNote();
-  panel.bind(sunFolder, {
-    label: "启用太阳历法",
-    read: () => sunState.useCalendar,
-    write: (v) => {
-      sunState.useCalendar = v;
-      applySun();
-    }
-  });
-  panel.bind(sunFolder, {
-    label: "日期（年中第几天）",
-    read: () => sunState.day,
-    write: (v) => {
-      sunState.day = v;
-      syncSunNote();
-      applySun();
-    },
-    options: { min: 1, max: 365, step: 1 }
-  });
-  panel.bind(sunFolder, {
-    label: "当地时间（小时）",
-    read: () => sunState.time,
-    write: (v) => {
-      sunState.time = v;
-      syncSunNote();
-      applySun();
-    },
-    options: { min: 6, max: 19, step: 0.1 }
-  });
-  panel.bind(sunFolder, {
-    label: "太阳强度",
-    read: () => sunState.intensity,
-    write: (v) => {
-      sunState.intensity = v;
-      applySun();
-    },
-    options: { min: 0, max: 6, step: 0.1 }
-  });
-  panel.bind(sunFolder, {
-    label: "天空亮度倍率",
-    read: () => sunState.skyScale,
-    write: (v) => {
-      sunState.skyScale = v;
-      applySun();
-    },
-    options: { min: 0, max: 8, step: 0.1 }
-  });
-
   mountLibraryPanel({
     id: "sponza",
     panel,
@@ -558,12 +468,7 @@ function buildPanel(): void {
     resetCamera: () => viewpoint("atrium"),
     release,
     report,
-    framing: () => cooked?.framing,
-    applySunDirection: (direction) => {
-      sunState.useCalendar = false;
-      sunState.manualDirection = [...direction];
-      applySun();
-    }
+    framing: () => cooked?.framing
   });
 
   const diagFolder = panel.group("诊断", "Sponza 流式与性能概览", false);
@@ -637,7 +542,6 @@ async function start(): Promise<void> {
     if (!closing) fail(new Error(`Device lost: ${info.reason}: ${info.message}`));
   });
   renderer.devtools.setMode("off");
-  applySun();
 
   const infoResponse = await fetch(new URL("./assets/scene-info.json", location.href), { signal: abort.signal });
   if (!infoResponse.ok) throw new Error(`Scene info: HTTP ${infoResponse.status}`);

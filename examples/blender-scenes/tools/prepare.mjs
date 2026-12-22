@@ -1,0 +1,158 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
+import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
+import { ensureSourceDownloaded, SOURCES } from "./download.mjs";
+
+const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+const TOOLS_DIR = fileURLToPath(new URL(".", import.meta.url));
+
+const MAIN_BLEND_HINTS = {
+  classroom: "classroom.blend",
+  barcelona: "pavillon_barcelone_v1.2.blend",
+  "lone-monk": "lone-monk_cycles_and_exposure-node_demo.blend"
+};
+
+async function findBlenderExe() {
+  const manifestPath = resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json");
+  if (existsSync(manifestPath)) {
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    if (manifest.blender?.exe && existsSync(manifest.blender.exe)) {
+      return manifest.blender.exe;
+    }
+  }
+  const fallback = "D:\\blender\\blender.exe";
+  if (existsSync(fallback)) return fallback;
+  throw new Error("Blender executable not found (checked .local/tools/toolchain-manifest.json and D:\\blender\\blender.exe)");
+}
+
+function runProcess(command, args, cwd = REPO_ROOT, extraEnv = {}) {
+  return new Promise((accept, reject) => {
+    const child = spawn(command, args, {
+      cwd,
+      windowsHide: true,
+      stdio: "inherit",
+      env: { ...process.env, ...extraEnv }
+    });
+    child.once("error", reject);
+    child.once("close", (code) =>
+      code === 0 ? accept() : reject(new Error(`${command} ${args.join(" ")}: exit ${code}`))
+    );
+  });
+}
+
+function resolveNativeToolEnv() {
+  if (process.env.EENGINE_NATIVE_TOOL_DIR) return {};
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    const staged = resolve(process.env.LOCALAPPDATA, "EEngine", "native-tools");
+    if (existsSync(resolve(staged, "eengine-asset-cooker.exe"))) {
+      return { EENGINE_NATIVE_TOOL_DIR: staged };
+    }
+  }
+  return {};
+}
+
+async function prepareOne(spec, blenderExe, skipBuild) {
+  const localKey = `blender-${spec.id}`;
+  const paths = localAssetPaths(REPO_ROOT, localKey);
+  const { dir, blendFiles } = await ensureSourceDownloaded(spec);
+  const hint = MAIN_BLEND_HINTS[spec.id];
+  const blendPath =
+    blendFiles.find((p) => p.toLowerCase().endsWith(hint?.toLowerCase() ?? "")) ?? blendFiles.at(-1);
+  if (!blendPath) {
+    throw new Error(`Could not resolve main .blend for ${spec.id}`);
+  }
+
+  const glbPath = resolve(dir, `${spec.id}.source.glb`);
+  const metaPath = resolve(dir, "scene-meta.json");
+
+  console.log(`\n========== [1/3] Exporting ${spec.id} (.blend -> .glb + scene-meta.json) ==========`);
+  await runProcess(blenderExe, [
+    "-b",
+    blendPath,
+    "--python-exit-code",
+    "1",
+    "--python",
+    resolve(TOOLS_DIR, "export-blend.py"),
+    "--",
+    "--scene-id",
+    spec.id,
+    "--source-root",
+    dir,
+    "--out-glb",
+    glbPath,
+    "--out-meta",
+    metaPath
+  ]);
+
+  const nativeEnv = resolveNativeToolEnv();
+  if (!skipBuild) {
+    console.log(`\n========== [2/3] Ensuring test-build & staged native tools ==========`);
+    await runProcess(process.execPath, [resolve(REPO_ROOT, "tools/test-build.mjs")]);
+    if (
+      process.platform === "win32" &&
+      !nativeEnv.EENGINE_NATIVE_TOOL_DIR &&
+      existsSync(resolve(REPO_ROOT, "engine/tools/stage-native-tools.mjs"))
+    ) {
+      await runProcess(process.execPath, [resolve(REPO_ROOT, "engine/tools/stage-native-tools.mjs")]);
+      Object.assign(nativeEnv, resolveNativeToolEnv());
+    }
+  }
+
+  console.log(`\n========== [3/3] Cooking offline AssetRelease for ${spec.id} ==========`);
+  await mkdir(paths.cook, { recursive: true });
+  const workers = process.env.EENGINE_COOK_WORKERS ?? "1";
+  await runProcess(
+    process.execPath,
+    [
+      resolve(REPO_ROOT, "engine/tools/cook-offline-scene.mjs"),
+      glbPath,
+      paths.cook,
+      workers,
+      "--vt",
+      "--fixed"
+    ],
+    REPO_ROOT,
+    {
+      VIPS_CONCURRENCY: "2",
+      ...nativeEnv
+    }
+  );
+
+  const published = await publishScenePackage(paths.cook, paths.root, { prune: true });
+  const meta = JSON.parse(await readFile(metaPath, "utf8"));
+  const receipt = JSON.parse(await readFile(resolve(paths.cook, "cook-receipt.json"), "utf8"));
+  const combinedInfo = {
+    ...meta,
+    cook: {
+      source: receipt.source,
+      evidence: receipt.evidence,
+      published
+    }
+  };
+  await writeFile(resolve(paths.root, "scene-info.json"), JSON.stringify(combinedInfo, null, 2) + "\n");
+  await copyFile(metaPath, resolve(paths.root, "scene-meta.json"));
+  console.log(
+    `[prepare] Published ${spec.id} -> ${paths.root} (tris=${receipt.source?.triangles}, mats=${receipt.source?.materials}, imgs=${receipt.source?.images})`
+  );
+}
+
+const rawArgs = process.argv.slice(2);
+const skipBuildFlag = rawArgs.includes("--skip-build");
+const ids = rawArgs.filter((a) => !a.startsWith("--"));
+const targets =
+  ids.length === 0 || ids.includes("all")
+    ? SOURCES
+    : SOURCES.filter((s) => ids.includes(s.id));
+
+if (!targets.length) {
+  throw new Error(`Unknown Blender scene id(s): ${ids.join(", ")}. Available: ${SOURCES.map((s) => s.id).join(", ")}`);
+}
+
+const blenderExe = await findBlenderExe();
+for (let i = 0; i < targets.length; i++) {
+  await prepareOne(targets[i], blenderExe, skipBuildFlag || i > 0);
+}

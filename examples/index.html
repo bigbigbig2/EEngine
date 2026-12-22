@@ -110,6 +110,7 @@
         font-weight: 600;
         box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
       }
+      .switch-btn[data-section="blender"].active { color: var(--amber); }
       .switch-btn[data-section="ranges"].active { color: var(--purple); }
       .switch-btn[data-section="quickstart"].active { color: var(--green); }
       .count-pill {
@@ -121,6 +122,7 @@
         color: var(--text-2);
       }
       .switch-btn.active .count-pill { background: var(--primary-soft); color: inherit; }
+      .switch-btn[data-section="blender"].active .count-pill { background: var(--amber-soft); }
       .switch-btn[data-section="ranges"].active .count-pill { background: var(--purple-soft); }
       .switch-btn[data-section="quickstart"].active .count-pill { background: var(--green-soft); }
       .nav-meta { display: flex; align-items: center; gap: 10px; }
@@ -398,6 +400,10 @@
             <span>旗舰实景</span>
             <span class="count-pill" id="count-showcases">0</span>
           </button>
+          <button type="button" class="switch-btn" data-section="blender">
+            <span>Blender 场景</span>
+            <span class="count-pill" id="count-blender">0</span>
+          </button>
           <button type="button" class="switch-btn" data-section="quickstart">
             <span>入门范例</span>
             <span class="count-pill" id="count-quickstart">0</span>
@@ -482,6 +488,15 @@
             ["atmosphere", "大气气象"]
           ]
         },
+        blender: {
+          title: "Blender 官方光追场景库",
+          sub: "源自 Blender 官方 Demo Files 的离线烹饪实景，统一使用纯引擎 preset: \"standard\" 默认配置（零私房覆盖），还原原始相机与物理光源。",
+          tabs: [
+            ["all", "全部"],
+            ["indoor-gi", "室内 GI / 庭院"],
+            ["glass-refl", "玻璃与反射"]
+          ]
+        },
         quickstart: {
           title: "快速入门标准范例",
           sub: "面向新用户的最小教科书示例，演示 runExampleApp 与 preset: \"minimal\" 推荐写法，无任何内部私有属性操作。",
@@ -498,13 +513,21 @@
         }
       };
 
-      const counts = { showcases: 0, quickstart: 0, ranges: 0 };
+      const counts = { showcases: 0, blender: 0, quickstart: 0, ranges: 0 };
       for (const item of EXAMPLE_CATALOG) counts[item.section]++;
       document.getElementById("count-showcases").textContent = String(counts.showcases);
+      document.getElementById("count-blender").textContent = String(counts.blender);
       document.getElementById("count-quickstart").textContent = String(counts.quickstart);
       document.getElementById("count-ranges").textContent = String(counts.ranges);
 
-      let activeSection = location.hash === "#ranges" ? "ranges" : location.hash === "#quickstart" ? "quickstart" : "showcases";
+      let activeSection =
+        location.hash === "#ranges"
+          ? "ranges"
+          : location.hash === "#quickstart"
+            ? "quickstart"
+            : location.hash === "#blender"
+              ? "blender"
+              : "showcases";
       let activeSub = "all";
       let queryText = "";
 

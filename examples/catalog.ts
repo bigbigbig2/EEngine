@@ -1,4 +1,4 @@
-export type CatalogSection = "showcases" | "quickstart" | "ranges";
+export type CatalogSection = "showcases" | "blender" | "quickstart" | "ranges";
 
 export interface CatalogLinkChip {
   readonly label: string;
@@ -159,7 +159,66 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
     commandLabel: "prepare:zorah"
   },
 
-  // ==================== 2. 入门范例 (Quickstart · 3) ====================
+  // ==================== 2. Blender 官方场景 (Blender · 3) ====================
+  {
+    id: "blender-classroom",
+    section: "blender",
+    subCategory: "indoor-gi",
+    badge: "Blender CC0 · Standard",
+    badgeTone: "standard",
+    routeLabel: "blender-scenes?scene=classroom",
+    href: "/blender-scenes/index.html?scene=classroom",
+    title: "Classroom · 单侧窗室内多跳 GI 标杆",
+    description:
+      "Blender 官方 CC0 教室场景（169 唯一网格 / 838 实例 / 60.6 万面）：单侧窗强阳光 + 多跳间接漫反射与色溢，纯引擎 preset: \"standard\" 默认开箱直出。",
+    tags: ["Blender Official", "CC0", "preset: standard", "室内多跳 GI", "0.67× TSR v2"],
+    presetChips: [
+      { label: "Balanced 0.67× (默认)", href: "/blender-scenes/index.html?scene=classroom" },
+      { label: "Quality 1.0×", href: "/blender-scenes/index.html?scene=classroom&quality=quality" }
+    ],
+    command: "npm --prefix examples run cook:blender -- classroom",
+    commandLabel: "cook:blender classroom"
+  },
+  {
+    id: "blender-barcelona",
+    section: "blender",
+    subCategory: "glass-refl",
+    badge: "Blender CC-BY · Standard",
+    badgeTone: "standard",
+    routeLabel: "blender-scenes?scene=barcelona",
+    href: "/blender-scenes/index.html?scene=barcelona",
+    title: "Pabellón Barcelona · 玻璃、水池与大理石建筑",
+    description:
+      "Blender 官方巴塞罗那馆场景（92 唯一网格 / 7 预设机位）：落地玻璃幕墙折射、平静水池与铬金属/大理石混合反射、室外阳光到室内深阴影强反差。",
+    tags: ["Blender Official", "CC-BY", "preset: standard", "实体玻璃", "混合反射"],
+    presetChips: [
+      { label: "Balanced 0.67× (默认)", href: "/blender-scenes/index.html?scene=barcelona" },
+      { label: "Quality 1.0×", href: "/blender-scenes/index.html?scene=barcelona&quality=quality" }
+    ],
+    command: "npm --prefix examples run cook:blender -- barcelona",
+    commandLabel: "cook:blender barcelona"
+  },
+  {
+    id: "blender-lone-monk",
+    section: "blender",
+    subCategory: "indoor-gi",
+    badge: "Blender CC-BY · Standard",
+    badgeTone: "standard",
+    routeLabel: "blender-scenes?scene=lone-monk",
+    href: "/blender-scenes/index.html?scene=lone-monk",
+    title: "Lone Monk · 修道院庭院与 Nishita 天光标杆",
+    description:
+      "Blender 官方 Cycles 与曝光展示场景（125 唯一网格 / 7,533 实例 / 560 万面 / 47 张打包贴图）：石材拱廊与庭院植被，纯引擎标准物理天空与默认管线呈现。",
+    tags: ["Blender Official", "CC-BY", "preset: standard", "560 万面", "多跳 GI"],
+    presetChips: [
+      { label: "Balanced 0.67× (默认)", href: "/blender-scenes/index.html?scene=lone-monk" },
+      { label: "Quality 1.0×", href: "/blender-scenes/index.html?scene=lone-monk&quality=quality" }
+    ],
+    command: "npm --prefix examples run cook:blender -- lone-monk",
+    commandLabel: "cook:blender lone-monk"
+  },
+
+  // ==================== 3. 入门范例 (Quickstart · 3) ====================
   {
     id: "hello-standard",
     section: "quickstart",
