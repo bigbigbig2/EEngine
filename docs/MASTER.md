@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.19](design/eengine-universal-runbook.md#r019) | READY | R0.18 | R0.18（Core8/SW-OMM、玻璃主帧、焦散、雾三条生产光路 + K06 + 视觉自审）已收口提交 | 执行 R0.19 首帧稀疏闭包不丢项（`SparseTileClosurePoolAbi.ts` / `NativeSurface.ts` / `deferred_surface_read.ts`），验证 K04 与 dense 对照 |
+| [R0.20](design/eengine-universal-runbook.md#r020) | READY | R0.19 | R0.19（无等待 Direct-64 首帧全覆盖稀疏闭包池、2D indirect、全消费者同步、K04 与视觉自审）已收口提交 | 执行 R0.20 三座旗舰首机位交付与基线复核及 R0 阶段末复核（含存量能力缺口与无插桩中庭 A 基线） |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,12 +35,12 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.18 已闭合提交。Core8 与玻璃主帧、焦散、体积雾三条生产光路共用同代几何、Core8 元数据与 Native coverage 材质（GI 开经 `GiRenderer.resolveActiveCoverageMaterials`，GI 关经 `ShadowAccelerationOwner` 懒分配 coverage-only `GiSceneMaterials`，无 mask 时均退役为 `0 B`）。并顺手修复三处真实生产缺陷：① `gi_attr_tri_indices`（`gi_cwbvh8.ts:1384`）缺失 V5 provoking-vertex 三角旋转导致 ~66% 三角形 UV/法线 120°/240° 错位；② `rfr_trace_any_shadow_blocker`（`gi_cwbvh8.ts:3994`）把未决 `0xfffffffeu` 判为可见；③ `FogView` 全冠层透明遮挡时单次队列溢出丢列及 `volumetric_fog.ts` 天空方位角 1D 哈希竖直暗纹（改为有界 Y/Z 分片与 3D 混合哈希）。
-- R0.18 最终构建实机 GPU 收据（GTX 1650 Ti，0 WebGPU 报错）：
-  - 求交与批次：`.local/validation/R0.18/glass-hit-identity.json`（56 例含同深度续查、两类 Unknown、缺图、`mask=4`）与 `.local/validation/R0.18/core8-alpha-trace.json`（实纹理五层孔洞、镜像/旋转、耗尽未决、直派与间接派发逐字一致）全部通过；离线覆盖 `foliage-coverage` 7/7 及 5 个点名单测 23/23 通过。
-  - 玻璃主帧：`.local/validation/R0.18/glass-main-frame-alpha.json`（冷编译 `1354.3 ms`，`coverageOnlyRoutes=[0,1]`，`capacity+1` 延迟分片溢出 0 覆盖、耗尽保留 `64` 未决、无候选逐字一致；1 vs 4 切片 6 波 ABBA 空片 GPU 差值 `[+0.79, +1.81, +1.31] ms` / CPU 编码 `[+0.95, +0.70, +0.60] ms`，5 层活跃片 `[+3.46, +3.06, +1.78] ms` / CPU `[+0.25, +0.50, +0.35] ms`；真实 `Renderer` 18° 棱镜折射标准/镜像/旋转两层孔洞，GI 关与 GI 开逐像素一致、热切材质 6 个 ROI 全翻转、退役归 `0 B`）。
-  - 焦散与雾：`.local/validation/R0.18/caustics-fog-alpha.json`（焦散两阶段 `CausticPhotonOutcome` + 2D `JacobianSplat`：上游单/双层旋转镜像孔洞与无遮挡总辐照度差 `0.002%`，双层与单层及 GI 开/关逐字一致 `mismatchWords=0`，上游实心 `0` 光子泄漏，玻璃后孔洞峰值逐字一致、实心红屏截停，退役 `0 B`；雾 GI 关局部光实心 `0.063` vs 双层镜像孔洞 `9215.4` vs 8 层耗尽真未决 `meanLuma=0.0006`、天空光实心 `0.001` vs 双层镜像天窗 `meanLuma=0.6041, minLuma=0.3537` 无丢列、退役 `0 B`）；回归 `.local/validation/R0.18/card-i-m6-media-glass.json` 5 门全过。
-  - 视觉自审：`.local/validation/R0.18/glass-main-frame/` 与 `.local/validation/R0.18/caustics-fog/` 原图、4× 裁片与差值热图全部目视核验通过。
-- R0.17 五项玻璃单测及 `.local/validation/R0.17/glass-interface-sources.json` 通过；R0.16 见 `.local/validation/R0.16/glass-hit-identity.json`；R0.15 见 `.local/validation/R0.15/reflection-hit-material-smoke.json`（棋盘 5/52 混色留 R4）。
+- R0.19 已闭合提交。在 `SparseTileClosurePoolAbi.ts`、`NativeSurface.ts`、`deferred_surface_read.ts`、`opaque_deferred_lighting.ts`（`half_gi_read_coat_roughness`）与 `inline_vbao.ts`（`vbao_read_coat_roughness`）实施无等待 Direct-64（`CLOSURE_TILE_FLAG_DIRECT_64 = 0x80000000`）稀疏闭包池与 2D indirect 压缩（`dispatch_x <= 256`、`dispatch_y = ceil(ceil(N/64)/256)`，从 `ctrl[8..10]` 偏移 32 拷贝）：
+  - 关闭态（`!hasExtended`）严格 `0 B` 池与控制缓冲、0 压缩 pass；无 Slab 2 材质时 Slab 2 严格 `0 B`；删除 `37.5%` 初始截断、`1%` mixed 链表（`mixedNodesCap = 0`）、`65,535` tile 截断与 `NativeSurface.ts` 下帧异步水位扩容，创建前检查 `min(maxBufferSize, maxStorageBufferBindingSize)`，并在 `closure_pool_load_slab1` 与 `deferred_surface_read.ts` 显式守卫 `pflags != 0u` 保持动态中性像素回退水膜语义；同时保留 bit31=0 兼容旧 POPC 读路径。
+  - R0.19 最终实机收据（GTX 1650 Ti，0 WebGPU 报错）：
+    - L0 点名单测：`card-g-surface-closure-vt`、`material-closure-v2`、`m2-direct-lighting-shadows`、`diagnostics-usgrf-ruler-v2` 4 文件 25/25 通过。
+    - L1 K04 实机 GPU 收据 `.local/validation/R0.19/sparse-closure-k04.json`：6 组 K04 临界点（`768×512 = 393,216 px` 上 `37.5%±1`、`1%±1` mixed、`100%` uniform/mixed）全零错配；4 区全链路（Uniform SW + 3-bin Mixed SW + 预分配合并/动态中性 + Fragment 快/退路）380,928 Slab 1 + 285,696 Slab 2 + 12,288 中性像素与 dense 对照 `0` 错配（含直接清漆粗糙度读取）且 `auditSparseTileClosurePool = PASS`；`2560×1664 = 66,560 > 65,535` 全 mixed tile 列表 `indirectArgs = [256, 5, 1]`、`slab1Cursor = 133,120`、`0` 错配；生产 `Renderer`（启用 `InlineVbao`）`1024×512 = 524,288 px` 关闭态 `0 B`、仅 Slab 1 时 Slab 2 `0 B` 首帧覆盖 `524,288/524,288`、四材质网格首帧覆盖 `524,288` Slab 1 + `265,886` Slab 2，首帧与次帧逐像素完全一致（`maxDiffF1F2 = 0`、`diffPixelsF1F2 = 0`），相对 fast 对照 `meanDiff = 99.49`。
+    - 回归与视觉自审：`.local/validation/R0.19/card-g-surface-closure-vt.json` 全过（0 错误）；`.local/validation/R0.19/k04-images/` 原图、4× 裁片、32× 帧差热图（纯黑）与扩展差值热图目视核验通过。
+- R0.18 收据见 `.local/validation/R0.18/{glass-hit-identity,core8-alpha-trace,glass-main-frame-alpha,caustics-fog-alpha,card-i-m6-media-glass}.json` 与视觉裁片（已于 `f3a137f61` 提交）；R0.17 见 `.local/validation/R0.17/glass-interface-sources.json`；R0.16 见 `.local/validation/R0.16/glass-hit-identity.json`；R0.15 见 `.local/validation/R0.15/reflection-hit-material-smoke.json`（棋盘 5/52 混色留 R4）。
 - 存量能力缺口（待 R0.20 阶段末复核）：R0.11 仍缺 BC-only 替代与 Tier 1 等价格式；三旗舰独立源参考待 R0.20。
 - 设计目标见架构书 §13–14；不得混入并行修改（4 个并行改动文件与用户文件均已保留未暂存）。

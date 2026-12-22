@@ -139,8 +139,23 @@ test("G.3: SparseTileClosurePool allocates 0 B without extended materials and pa
   assert.equal(slab1Only.enabled, true);
   assert.equal(slab1Only.tileCount, 240 * 135);
   assert.equal(slab1Only.headerBytes, 240 * 135 * SPARSE_CLOSURE_TILE_HEADER_BYTES);
+  assert.equal(slab1Only.slab1Cap, 240 * 135 * 64);
   assert.equal(slab1Only.slab2Cap, 0);
-  assert.ok(slab1Only.totalBytes < 16 * 1024 * 1024, `expected compact pool < 16 MiB, got ${slab1Only.totalBytes}`);
+  assert.equal(slab1Only.mixedNodesCap, 0);
+  assert.equal(slab1Only.mixedTilesCap, 240 * 135);
+
+  const slab1And2 = planSparseTileClosurePool(1920, 1080, true, true);
+  assert.equal(slab1And2.slab1Cap, 240 * 135 * 64);
+  assert.equal(slab1And2.slab2Cap, 240 * 135 * 64);
+  assert.equal(slab1And2.mixedNodesCap, 0);
+  assert.ok(slab1Only.totalBytes < slab1And2.totalBytes, "Slab 2 must allocate 0 B when absent");
+
+  // R0.19: Viewports with > 65,535 tiles must NOT truncate mixedTilesCap to 65,535.
+  const largePlan = planSparseTileClosurePool(2560, 1664, true, false);
+  assert.equal(largePlan.tileCount, 320 * 208);
+  assert.ok(largePlan.tileCount > 65535);
+  assert.equal(largePlan.mixedTilesCap, largePlan.tileCount);
+  assert.equal(largePlan.slab1Cap, largePlan.tileCount * 64);
 
   // Synthetic 2-tile POPC closure pool snapshot matching exact subset invariant (mask2 ⊆ mask1).
   const auditExt = auditSparseTileClosurePool({

@@ -1997,6 +1997,23 @@ entry: "runPineMaterialGpu",
       "V2 P1 Reflection Hit Lighting hard gate: (1) deterministic 52-ray analytical grid zero-wrong-primitive across textured checkerboard, Morton-subdivided rotated/scaled sphere, negatively-scaled box & dynamic moving box; (2) primary vs secondary linear HDR lobe parity across matte diffuse, glossy gold metal, dual-lobe OpenPBR clearcoat, unclamped HDR emissive & CWBVH-8 sun shadow; (3) sealed lightless dark-room dynamic hit strictly 0.0 radiance; (4) 3-bar window-frame 1D contour contrast & zero SHaRC cell-grid ripple."
   }),
   Object.freeze({
+    name: "sparse-closure-k04",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04GpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "R0.19 K04 first-frame lossless sparse closure pool gate: closed 0 B tax, 0 B Slab 2 when absent, 100% Slab 1 + Slab 2 + multi-bin mixed + HW/SW merge dense per-pixel parity, >65,535 tile list 2D indirect dispatch bounds, and production Renderer Frame-1 full-screen extended coverage."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

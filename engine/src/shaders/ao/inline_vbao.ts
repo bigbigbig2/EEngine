@@ -18,6 +18,7 @@
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import {
   CLOSURE_PIXEL_FLAG_COAT,
+  CLOSURE_TILE_FLAG_DIRECT_64,
   SPARSE_CLOSURE_POOL_META_V4,
   SPARSE_CLOSURE_TILE_HEADER_V4
 } from "../../gpu/SparseTileClosurePoolAbi.js";
@@ -831,7 +832,8 @@ fn vbao_read_coat_roughness(pixel: vec2u) -> f32 {
   if (!has_bit) {
     return 0.114;
   }
-  let idx1 = h0.z + rank;
+  let is_direct = (h0.w & ${CLOSURE_TILE_FLAG_DIRECT_64}u) != 0u;
+  let idx1 = h0.z + select(rank, bit, is_direct);
   let s1_cap = vbao_closure_pool[1u].x;
   let s1_at = (meta0.w >> 2u) + idx1;
   if (idx1 >= s1_cap || s1_at >= arrayLength(&vbao_closure_pool)) {

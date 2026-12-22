@@ -44,6 +44,7 @@ import {
   CLOSURE_PIXEL_FLAG_COAT,
   CLOSURE_PIXEL_FLAG_SLAB2,
   CLOSURE_PIXEL_FLAG_THIN_FILM,
+  CLOSURE_TILE_FLAG_DIRECT_64,
   SPARSE_CLOSURE_POOL_META_V4,
   SPARSE_CLOSURE_TILE_HEADER_V4,
   SPARSE_CLOSURE_POOL_READ_WGSL
@@ -2110,7 +2111,8 @@ fn half_gi_read_coat_roughness(pixel: vec2u) -> f32 {
   if (!has_bit) {
     return 0.36;
   }
-  let idx1 = h0.z + rank;
+  let is_direct = (h0.w & ${CLOSURE_TILE_FLAG_DIRECT_64}u) != 0u;
+  let idx1 = h0.z + select(rank, bit, is_direct);
   let s1_cap = half_closure_pool[1u].x;
   let s1_at = (meta0.w >> 2u) + idx1;
   if (idx1 >= s1_cap || s1_at >= arrayLength(&half_closure_pool)) {

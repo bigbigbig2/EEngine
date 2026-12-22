@@ -495,7 +495,7 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
   mat.anisoTangent = vec3f(0.0);
 
   var canopy_atten = 1.0;
-  if (s1.valid) {
+  if (s1.valid && s1.pixel_flags != 0u) {
     if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
       canopy_atten = closure_slab1_canopy_atten(s1);
     }
@@ -606,7 +606,7 @@ fn deferred_read_coat_normal(pixel: vec2u, flags: u32, fallback: vec3f) -> vec3f
 fn deferred_read_canopy_atten(pixel: vec2u, flags: u32) -> f32 {
   if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u && closure_pool_active()) {
     let s1 = closure_pool_load_slab1(pixel);
-    if (s1.valid) {
+    if (s1.valid && s1.pixel_flags != 0u) {
       return closure_slab1_canopy_atten(s1);
     }
   }
@@ -673,7 +673,7 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
   var has_s1_valid = false;
   if (closure_pool_active()) {
     let s1 = closure_pool_load_slab1(pixel);
-    if (s1.valid) {
+    if (s1.valid && s1.pixel_flags != 0u) {
       has_s1_valid = true;
       if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u) {
         base_radiance = closure_slab1_emissive(s1);
