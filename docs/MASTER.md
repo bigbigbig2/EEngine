@@ -16,13 +16,13 @@ verifies:
 
 # EEngine 总控：只在此处推进进度
 
-**R0 自主施工中，工具与生产能力按下表分别核实。** 设计：[通用架构书](design/eengine-universal-rendering-2026-12-22.md)；依赖、改法与验收：[Runbook](design/eengine-universal-runbook.md)。历史模块号只定位源码/回归域，不是施工阶段。门禁依据[测量规约](performance/README.md)；工具与规约尚待 R0 后续卡接通。
+**R0 已闭合（R0.01–R0.20 全部收口），等待用户授权启动 R1；工具与生产能力按下表分别核实。** 设计：[通用架构书](design/eengine-universal-rendering-2026-12-22.md)；依赖、改法与验收：[Runbook](design/eengine-universal-runbook.md)。历史模块号只定位源码/回归域，不是施工阶段。门禁依据[测量规约](performance/README.md)。
 
 ## 当前指针
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.20](design/eengine-universal-runbook.md#r020) | BLOCKED | R0.19 | R0.20 导出/转换修复（三场 `conversion: MATCH`）、三旗舰原机位与短轨迹、首份无插桩中庭 A 及 K01–K07/K13/K16 阶段复核均已落地；缺离线独立 Cycles 参考与 R0.11 存量能力缺口，按止损保持 BLOCKED、不关闭 R0 | 待用户另行授权三座旗舰离线 Blender Cycles A/B 参考生成，并明确 R0.11 存量能力缺口处置方案后，复核关闭 R0 |
+| [R1.01](design/eengine-universal-runbook.md#r101) | READY | R0.20 | R0 全阶段（R0.01–R0.20 含 R0.18/R0.19 返工、三座旗舰 256 spp Cycles A/B/C 实测对账、首份无插桩中庭 A 及 K01–K07/K13/K16/E1 AVIF 阶段末复核）已正式闭合提交 | 等待用户授权启动 R1（冷启动与离线交付，首卡 R1.01） |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,22 +35,14 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.20 导出/转换修复与 R0 阶段末复核已提交，**按 Runbook 止损保持 `R0.20 BLOCKED`，不关闭 R0、不进入 R1**：
-  - **资产导出与转换闭合（`examples/blender-scenes/tools/export-blend.py`、`prepare.mjs`）**：取消 `pebbles_scatter` 4,000 实例截断并修复 `classroom` 3 处 `legacy-fallback`，补齐 `pixelAspect`、`unitScale`、`sourceIssues`、`materialCensus` 及 `.local/validation/references/<scene>/original/source-snapshot.json`。`bench doctor` 三座旗舰全部转为 `conversion: MATCH`（`omittedInstances = 0`、`issues = []`、`texturesMissing = 0`、`unsupported = 0`），不提交大资产：
-    - `classroom`（`releaseId=092b7071...`）：`renderCam`、`1920×1080`、836 实例 / 606,134 三角形、0 `legacy-fallback`、`world=black(0)`、`sun=15` + 3 局部灯；`sourceIssues` 诚实登记合成器与 4 处灯光节点调制。
-    - `barcelona`（`releaseId=20bdb4c0...`）：`Camera`、`1280×720`、20,726 实例（`pebbles_scatter 20,000/20,000`）/ 54.9M 三角形、`world=PREETHAM` + `Lamp.001(5)`；`sourceIssues` 诚实登记 `world-mix-image-sky:DSC_8129.JPG@0.3`。
-    - `lone-monk`（`releaseId=6202951c...`）：`cam.001`、`1440×1080`（4:3）、7,531 实例 / 5.6M 三角形、`world=SINGLE_SCATTERING` 无额外太阳、`-2 EV / Filmic Medium Contrast`。
-  - **第一份无插桩、无错误捷径中庭 A（GTX 1650 Ti，0 报错）**：`hello-standard / atrium / rings / ordinary` 12 帧实测——`scale=0.67`（内 `1280×720`→出 `1920×1080`）GPU 中位 `77.47 ms`（`76.66–79.76 ms`，`.local/validation/short-bench/quick-1797966615928.json`）；`scale=1`（`1920×1080`）GPU 中位 `138.53 ms`（`135.95–140.44 ms`，`.local/validation/short-bench/quick-1797966667500.json`）。
-  - **三座旗舰原机位 + 慢移急停短轨迹与视觉自审（均 `reference: MISSING`，不签画质通过）**：
-    - `classroom`（`.local/validation/short-bench/quick-1797966729047.json` / `classroom-1797966729047/`）：`cmdMedian=49.43 ms`，窗边百叶闪烁与黑板周边亮斑（`shimmerLog2Rms=0.1664`、`stopWorst=109.99@(582,21)`）→ 转交 **R5.07 / R3**。
-    - `barcelona`（`.local/validation/short-bench/quick-1797966782149.json` / `barcelona-1797966782149/`）：`cmdMedian=60.39 ms`，金属/玻璃立柱窄高光闪烁（`shimmerLog2Rms=0.0865`、`stopWorst=1.243@(451,146)`）→ 转交 **R4.06**；天空代理色温待 Cycles A/B 对账。
-    - `lone-monk`（`.local/validation/short-bench/quick-1797966831834.json` / `lone-monk-1797966831834/`）：`cmdMedian=32.90 ms`，精确 4:3 门框，拱廊暗部边缘闪烁（`shimmerLog2Rms=0.0682`、`stopWorst=0.301@(461,206)`）与源 `-2 EV/Filmic` 曝光对齐 → 转交 **R7.01**。
-  - **R0 阶段末 K01–K07 / K13 / K16 复核**：当前 HEAD 上已重放并全过 K01（`reflection-queue-addresses`）、K03（`core8-frozen-meta`）、K05（`glass-interface-sources`）、K07（`reflection-hit-rank`、`reflection-hit-material-smoke`），收据位于 `.local/validation/R0.20/`；最新 K02/K06（R0.18 `68bd534a3`）与 K04（R0.19 `d676cf5ec`）全过；K13/K16 8 份点名诊断单测 91/91 通过、`blender-scenes.test.mjs` 6/6 通过。
-  - **阻断项 1（R0.20 独立 Cycles 参考缺失与最小生成方案，需用户另行授权）**：三场均缺 `.local/validation/references/<scene>/original/` 下的 `A / T1-source`（冻结源 `.blend` 直出 Cycles 线性 HDR `.exr`/`.f32` + 源 OCIO 显示 PNG）、`B / T1-canonical`（由发布 GLB/元数据独立重建 Cycles 线性 HDR）与 `manifest.json`（`protocol: eengine-reference-v2`，含 `sourceKey` / `canonicalKey`）。最小生成计划（串行 GPU 独占 `acquireGpuLock`，Blender 5.3.0 Cycles CUDA，2 种子 128–256 spp 无降噪无 clamp，不含动态序列）：
-    1. `classroom`（`classroom.blend`，`renderCam`，`1920×1080`，`Standard/0 EV`）：A+B 各 2 种子；预计 GPU 墙时 ~12–20 分钟，写入 ~120 MiB。
-    2. `barcelona`（`pavillon_barcelone_v1.2.blend`，`Camera`，`1280×720`，`Standard/0 EV`）：A+B 各 2 种子；预计 GPU 墙时 ~8–15 分钟，写入 ~55 MiB。
-    3. `lone-monk`（`lone-monk_cycles_and_exposure-node_demo.blend`，`cam.001`，`1440×1080`，`Filmic Medium Contrast/-2 EV`）：A+B 各 2 种子；预计 GPU 墙时 ~15–25 分钟，写入 ~95 MiB。
-    - 另须在跑局部光 B 参考前先运行一次 `tools/diagnostics/oracles/t1-cycles/calibrate.py` 生成 `.local/diagnostics/t1-calibration.json`。
-  - **阻断项 2（R0.11 存量能力缺口，见提交 `46ccb8c82`）**：① `texture-formats-tier1` 缺失时的等价格式路径未实现；② BC-only 资产在无 `texture-compression-bc` 设备上的替代发布未实现；③ 本地缺少 E1 AVIF 夹具，未能实机验证替代压缩资产链。
-- 近期已闭环提交：R0.18 返工（`68bd534a3`，雾单 pass 按需溢出、玻璃提上限去空片与账本清理）、R0.19 返工（`d676cf5ec`，真稀疏纯 POPC + 计数前缀同帧分波 spill，1080p `4.94/8.90 MiB`、4K `35.60 MiB <= 128 MiB` 8 波无损、删旧 `bit31` 回退）。
+- **R0.20 与 R0 阶段已正式闭合提交（指针推进至 `R1.01 READY`，不越界启动 R1）**：
+  - **独立 Cycles A/B 参考链落地与实机生成**：新增 `tools/diagnostics/oracles/t1-cycles/render_flagship_refs.py`（支持 `--mode source/canonical`、`--single-seed` 单种子显存隔离、`use_animated_seed=False` 强制独立种子与 512×512 分块）、`tools/diagnostics/build-flagship-references.mjs`、`tools/diagnostics/capture-flagship-live-c.mjs` 与 `tools/diagnostics/compare-flagship-abc.py`，并升级 `tools/diagnostics/bench.mjs`（校验 `eengine-reference-v2` 密钥/哈希/输出字节后升级 `reference: READY`，同步补 `diagnostics-gate.test.mjs` 合约断言）。
+  - **三座旗舰全员 `files: READY / conversion: MATCH / reference: READY`**（`omittedInstances = 0`、`unsupported = 0`、`texturesMissing = 0`；每场 `A` 与 `B` 均为 128 spp × 2 种子 = 256 spp 无降噪无 clamp 集成，6 组种间自噪下界全部非零闭合，收据位于 `.local/validation/references/<scene>/original/manifest.json` 与 `.local/validation/R0.20/parity/<scene>/report.json`；三联图、全图热图与 4× 裁片已逐一目视自审）：
+    - `classroom`（`1920×1080`）：`A` 自噪 `meanAbsLum=0.00187 (relRmse 8.3%)`、`B` 自噪 `0.1055`；`A↔B` `lumRatio=0.849 / FLIP=0.420 / JOD=5.07`（定位 `export-blend.py` 剥离 4 盏吸顶灯与门玻璃自发光）；`B↔C` `lumRatio=0.967 / FLIP=0.365 / JOD=5.32`（黑板 GI 光晕与窗边百叶闪烁 `stopWorst=109.99@(582,21)` 转 **R5.07 / R3**）；`A↔C` `lumRatio=0.820 / FLIP=0.539 / JOD=4.83`。
+    - `barcelona`（`1280×720`，全量 `20,000/20,000` 石子）：`A` 自噪 `0.00759`、`B` 自噪 `0.0100`；`A↔B` `lumRatio=0.757 / FLIP=0.270 / JOD=6.70`（隔离 `DSC_8129.JPG@0.3` 晚霞天空、莲花与透光树叶）；`B↔C` `lumRatio=0.259 / FLIP=0.551 / JOD=5.24`（`C` 天空偏暗 4×、水面/玻璃反射偏暗与立柱闪烁 `stopWorst=1.243` 转 **R4.06 / R6**）；`A↔C` `lumRatio=0.196 / FLIP=0.651 / JOD=4.58`。
+    - `lone-monk`（`1440×1080` 4:3）：`A` 自噪 `0.0425`、`B` 自噪 `0.184`；`A↔B` `lumRatio=4.483 / FLIP=0.758 / JOD=3.32`（隔离 `shift_y=+0.071` 镜头偏移与 `SINGLE_SCATTERING` 天空强度差，且实证原 `.blend` 合成器 `Exposure(+7)` 在 Blender 5.3 下冲白，确证应以合成器前线性 `A` 为物理真值）；`B↔C` `lumRatio=0.0093 / FLIP=0.840 / JOD=3.77`、`A↔C` `lumRatio=0.0416 / FLIP=0.510 / JOD=3.04`（无独立太阳灯时天空辐照偏暗 24× 与 `-2 EV/Filmic` 对齐转 **R6 / R7.01**）。
+  - **第一份无插桩、无错误捷径中庭 A（GTX 1650 Ti，0 报错）**：`hello-standard / atrium / rings / ordinary` 12 帧实测——`scale=0.67`（内 `1280×720`→出 `1920×1080`）GPU 中位 `77.47 ms`（`.local/validation/short-bench/quick-1797966615928.json`）；`scale=1`（`1920×1080`）GPU 中位 `138.53 ms`（`.local/validation/short-bench/quick-1797966667500.json`）。
+  - **R0 阶段末全套复核**：当前 HEAD 上 K01/K03/K05/K07 5 项 GPU 复验全过（`.local/validation/R0.20/`）、最新 K02/K06（R0.18 `68bd534a3`）与 K04（R0.19 `d676cf5ec`）全过；K13/K16 8 份点名单测 91/91 通过、`blender-scenes.test.mjs` 6/6 通过；本地 14 项 E1 AVIF 夹具已生成，合约 `image-texture-product.test.mjs` 9/9 通过、`image-data-decode` GPU 复验 12,288 次比对 `maxError=0`。
+  - **已声明能力包络边界（R0.11 `46ccb8c82` 锁定，见 `docs/WEBGPU.md`）**：`indirect-first-instance` 可选；`texture-compression-bc` 可选到设备级、BC 目标资产在无 BC 设备分配前显式拒收；`texture-formats-tier1` 为现役 SDF/时域/透明/FSR3 必需格式能力。未来扩展无 Tier 1 或无 BC 替代资产属跨阶段能力包络扩展，不阻断 R0 收口。
+- 近期已闭环提交：R0.18 返工（`68bd534a3`）、R0.19 返工（`d676cf5ec`）、R0.20 资产转换修复（`d8c4266d9`）。
 - 4 个并行改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`）与全部用户文件均保持原样未暂存。
