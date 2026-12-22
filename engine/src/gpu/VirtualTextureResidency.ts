@@ -409,12 +409,11 @@ export class VirtualTextureResidency {
     }
     const device = graphics.device;
     if (
-      !device.features.has("texture-compression-bc") ||
       device.limits.maxTextureDimension2D < VT_ATLAS_SIZE ||
       device.limits.maxStorageBuffersPerShaderStage < 8 ||
       this.settings.metadataBytes < VT_PAGE_CAPACITY * 8
     ) {
-      throw new RangeError("VT requires BC, a 2304px atlas, 8 storage bindings and complete page metadata");
+      throw new RangeError("VT requires a 2304px atlas, 8 storage bindings and complete page metadata");
     }
     this.table = device.createTexture({
       label: "VT/integer page table",
@@ -521,6 +520,11 @@ export class VirtualTextureResidency {
     let totalCpuBytes = 0;
     for (const src of sources) {
       const profiles = src.directory.planes;
+      if (!this.graphics.device.features.has("texture-compression-bc") && profiles.some(
+        plane => plane.mode === "virtual" && plane.target !== "r8" && !imagePlaneConstant(plane)
+      )) {
+        throw new Error("VT source requires texture-compression-bc: " + src.identity);
+      }
       const tails = new Map(
         profiles.flatMap((plane, index) =>
           plane.mode === "virtual" && !imagePlaneConstant(plane)

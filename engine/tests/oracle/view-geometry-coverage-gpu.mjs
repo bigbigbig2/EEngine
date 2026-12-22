@@ -9,12 +9,13 @@ import { DrawSide, TransparencyMode } from "../../.test-dist/material/enums.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 
 /** Independent original-source raster. Reference never reads cooked geometry or
  * packet output. 130 instances force reuse of the 128-ref packet profile. */
-async function runCoverage(clusterRecovery, rejectPressure = false) {
+async function runCoverage(clusterRecovery, rejectPressure = false, injected = null) {
   const size = 256, resources = [], errors = [];
   const positions = new Float32Array([-0.45, -0.4, 0, 0.45, -0.4, 0, 0.45, 0.4, 0, -0.45, 0.4, 0]);
   const indices = new Uint32Array([0, 1, 2, 0, 2, 3]);
@@ -56,7 +57,7 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
   // degraded mode with its own counter, not part of this exact-coverage oracle.
   let frame, execution, capture;
   try {
-    await renderer.initialize(); renderer.resize(size, size);
+    await renderer.initialize(injected ?? undefined); renderer.resize(size, size);
     renderer.fsr3_enabled = false; renderer.bloom_enabled = false; renderer.temporal_jitter_enabled = false;
     const device = renderer.device;
     if (rejectPressure) {
@@ -166,12 +167,14 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
       for (let i = 0; i < matrices.length; i++) {
         const at = slots[i] * GPU_FRAME_INSTANCE_STRIDE, matrix = matrices[i];
         assert.equal(frozen.getUint32(at + FRAME.generation, true), control[2]);
-        const expected = [matrix[5], 0, 0, matrix[0] * matrix[5], 0, matrix[0], 0];
-        for (let component = 0; component < expected.length; component++) {
-          assert.ok(Math.abs(frozen.getFloat32(at + FRAME.normalX + component * 4, true) - expected[component]) < 1e-6,
-            "frozen cofactor and determinant retain signed nonuniform source transforms");
+        for (const [axis, offset] of [FRAME.affine0, FRAME.affine1, FRAME.affine2].entries()) {
+          for (let component = 0; component < 4; component++) {
+            const expected = component === 3 ? matrix[12 + axis] : matrix[axis * 4 + component];
+            assert.ok(Math.abs(frozen.getFloat32(at + offset + component * 4, true) - expected) < 1e-6,
+              "frozen affine columns retain signed nonuniform source transforms");
+          }
         }
-        assert.ok(Math.abs(frozen.getFloat32(at + FRAME.normalZ + 8, true) - matrix[0] * matrix[5]) < 1e-6);
+        assert.equal(Boolean(frozen.getUint32(at + FRAME.flags, true) & GPU_INSTANCE_FLAGS.MirrorHandedness), matrix[0] < 0);
       }
       let pixels = 0, missing = 0, extra = 0, maximumDepthError = 0;
       for (let i = 0; i < source.length; i++) {
@@ -194,7 +197,8 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
     await renderer.releaseScene(scene);
     assert.ok(samples.some((sample) => sample.control[7] > 0),
       `moving camera must recover predicted hidden geometry: ${JSON.stringify(samples)}`);
-    return { status: "passed", samples, sourceInstances: 130, packetRefs: 128, sameFrameReadbackControl: false };
+    return { status: "passed", samples, sourceInstances: 130, packetRefs: 128, sameFrameReadbackControl: false,
+      indirectFirstInstance: device.features.has("indirect-first-instance"), bc: device.features.has("texture-compression-bc") };
   } finally { renderer.destroy(); resources.forEach((value) => value.destroy()); }
 }
 
@@ -202,3 +206,25 @@ export const runViewGeometryCoverageGpuOracle = () => runCoverage(false);
 export const runViewGeometryClusterRecoveryGpuOracle = () => runCoverage(true);
 
 export const runViewGeometryRejectPressureGpuOracle = () => runCoverage(true, true);
+
+export async function runViewGeometryNoFirstInstanceGpuOracle() {
+  const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+  const device = await adapter.requestDevice({ requiredFeatures: ["core-features-and-limits", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16, maxSampledTexturesPerShaderStage: 20 } });
+  try {
+    const result = await runCoverage(false, false, { adapter, device });
+    assert.equal(result.indirectFirstInstance, false);
+    return result;
+  } finally { device.destroy(); }
+}
+
+export async function runViewGeometryNoBcGpuOracle() {
+  const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+  const device = await adapter.requestDevice({ requiredFeatures: ["core-features-and-limits", "texture-formats-tier1", "indirect-first-instance"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16, maxSampledTexturesPerShaderStage: 20 } });
+  try {
+    const result = await runCoverage(false, false, { adapter, device });
+    assert.equal(result.bc, false);
+    return result;
+  } finally { device.destroy(); }
+}

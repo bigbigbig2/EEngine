@@ -119,6 +119,29 @@ function fixture(sampled = 19) {
     }
   };
 }
+
+test("A no-BC device rejects a compressed source before allocating textures", async () => {
+  const setup = fixture();
+  setup.graphics.device.features.delete("texture-compression-bc");
+  const owner = new TextureResidency(setup.graphics);
+  const inputs = [16, 8, 4, 2, 1].map(size => ({
+    width: size, height: size,
+    rgba: Uint8Array.from({ length: size * size * 4 }, (_, index) => index % 4 === 3 ? 255 : index % 253)
+  }));
+  const { source, preparation } = await fixtureImageSource("color-rgba", inputs);
+  const material = new StandardMaterial("BC-only source");
+  material.texture_albedo = Texture.fromImageSource(source);
+  const transaction = command(setup.graphics.device);
+  try {
+    assert.throws(() => owner.stage([material], transaction), /requires texture-compression-bc/);
+    assert.equal(setup.textures.length, 0);
+    assert.equal(transaction.closed, false);
+  } finally {
+    transaction.abort();
+    source.close();
+    preparation.dispose();
+  }
+});
 function command(device) {
   const finished = [],
     aborted = [],

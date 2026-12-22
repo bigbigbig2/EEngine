@@ -27,6 +27,10 @@ test("Device negotiation keeps explicit minima and verifies the actual supplied 
   const core = { limits: { ...limits, maxStorageBuffersPerShaderStage: 8, maxColorAttachmentBytesPerSample: 32 },
     features: new Set([...features].filter(name => name !== "shader-f16")) };
   assert.equal(planWebGpuDevice(gpu, adapter, {}, core).limits.maxStorageBuffersPerShaderStage, 8);
+  const noBc = { ...core, features: new Set(["core-features-and-limits", "texture-formats-tier1"]) };
+  const fallback = planWebGpuDevice(gpu, adapter, {}, noBc);
+  assert.ok(!fallback.features.includes("texture-compression-bc") && !fallback.features.includes("indirect-first-instance"));
+  assert.throws(() => planWebGpuDevice(gpu, adapter, { requiredFeatures: ["texture-compression-bc"] }, noBc), /Caller device lacks/);
   assert.throws(() => plan.verifyDevice(core), /shader-f16|cannot satisfy/);
   assert.throws(() => planWebGpuDevice(gpu, adapter, { requiredLimits: { maxColorAttachmentBytesPerSample: 65 } }), /cannot satisfy/);
   assert.throws(() => planWebGpuDevice(gpu, { limits, features: new Set() }, {}), /lacks/);

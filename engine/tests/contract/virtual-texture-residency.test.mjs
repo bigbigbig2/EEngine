@@ -822,6 +822,7 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
   };
   const f = fixture(cold);
   // Tight scalar budget allows 1 layer (256 slots) of r8unorm; test staging + constant plane skip.
+  f.graphics.device.features.delete("texture-compression-bc");
   const vt = new VirtualTextureResidency(f.graphics, { scalarBytes: 16 * 16 * 144 * 144 * 2 });
   try {
     const boot = f.command();

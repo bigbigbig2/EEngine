@@ -178,6 +178,11 @@ export class TextureResidency {
     if (!image) throw new Error("Material texture requires a schema6 image source before staging");
     let product = this.imageSources.get(image);
     if (!product) {
+      if (!this.graphics.device.features.has("texture-compression-bc") && image.directory.planes.some(
+        plane => !imagePlaneConstant(plane) && plane.target !== "r8"
+      )) {
+        throw new Error("Image source requires texture-compression-bc: " + image.identity);
+      }
       const planes = image.directory.planes.flatMap((plane, index) =>
         plane.mode === "resident" && !imagePlaneConstant(plane)
           ? [
@@ -205,9 +210,6 @@ export class TextureResidency {
   ) {
     this.vtSettings = virtualTextureSettings(virtualSettings);
     this.onPublicationChanged.subscribe(() => this.advanceResidencySerial());
-    if (!graphics.device.features.has("texture-compression-bc")) {
-      throw new Error("PC TextureResidency requires texture-compression-bc");
-    }
     textureBindingSetPolicy(graphics.device.limits);
     for (let slot = TEXTURE_HANDLE_MAX_SLOT; slot >= 1; slot--) {
       this.freeSlots.push(slot);

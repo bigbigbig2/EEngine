@@ -291,12 +291,11 @@ export class ImageTextureTranscoder {
       : ((sourceOrOptions as ImageTextureTranscoderOptions | undefined) ?? {});
 
     if (
-      !device.features.has("texture-compression-bc") ||
       device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
       device.limits.maxComputeWorkgroupSizeX < 64 ||
       device.limits.maxComputeWorkgroupStorageSize < 8192
     ) {
-      throw new Error("Image transcoder BC/workgroup profile unsupported");
+      throw new Error("Image transcoder workgroup profile unsupported");
     }
     if (!device.features.has("core-features-and-limits")) {
       throw new Error("Image transcoder requires the renderer core profile");
@@ -401,6 +400,9 @@ export class ImageTextureTranscoder {
 
   /** Prepare declared product demand before recording; no compiler work in encode. */
   async prepare(planes: readonly ImageTexturePlane[]): Promise<void> {
+    if (!this.#device.features.has("texture-compression-bc") && planes.some(plane => plane.target !== "r8")) {
+      throw new Error("BC image encoding requires texture-compression-bc");
+    }
     const jobs = new Set<PreparedComputePipeline | PreparedRenderPipeline>();
     for (const plane of planes) {
       if (plane.target !== "r8") {
@@ -425,6 +427,7 @@ export class ImageTextureTranscoder {
 
   /** Prepare a specific set of BC variants (e.g., for VT residency bootstrap). */
   async prepareVariants(variants: readonly ImageEncoderVariant[]): Promise<void> {
+    if (!this.#device.features.has("texture-compression-bc")) throw new Error("BC image encoding requires texture-compression-bc");
     const jobs = new Set<PreparedComputePipeline | PreparedRenderPipeline>([this.#restore]);
     for (const variant of variants) {
       this.#addEncoderJobs(variant, jobs);

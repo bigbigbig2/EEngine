@@ -1,8 +1,8 @@
 import { preflightResidentSurfaceLimits } from "./PhysicalSamplingProfile.js";
 import { VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE } from "./VirtualGeometryResidency.js";
 
-const required = ["core-features-and-limits", "indirect-first-instance", "texture-formats-tier1", "texture-compression-bc"] as const;
-const optional = ["primitive-index", "atomic-vec2u-min-max", "shader-f16", "subgroups", "timestamp-query", "float32-blendable", "clip-distances"] as const;
+const required = ["core-features-and-limits", "texture-formats-tier1"] as const;
+const optional = ["indirect-first-instance", "texture-compression-bc", "primitive-index", "atomic-vec2u-min-max", "shader-f16", "subgroups", "timestamp-query", "float32-blendable", "clip-distances"] as const;
 type DeviceCapabilities = Pick<GPUDevice, "features" | "limits">;
 
 export interface WebGpuDevicePlanOptions {

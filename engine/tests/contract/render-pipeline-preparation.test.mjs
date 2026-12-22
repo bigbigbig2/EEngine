@@ -2,7 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
 globalThis.GPUColorWrite = { ALL: 15 };
-import { RenderPipelineCache } from "../../.test-dist/gpu/GPUDescriptorCaches.js";
+import { PipelineLayoutCache, RenderPipelineCache } from "../../.test-dist/gpu/GPUDescriptorCaches.js";
+
+test("Immediate route bytes survive descriptor normalization and have a distinct layout key", () => {
+  const cache = new PipelineLayoutCache({ createPipelineLayout: descriptor => ({ descriptor }) });
+  const ordinary = cache.obtainPipelineLayout({ bindGroupLayouts: [] });
+  const immediate = cache.obtainPipelineLayout({ bindGroupLayouts: [], immediateSize: 16 });
+  assert.notEqual(ordinary, immediate);
+  assert.equal(immediate.descriptor.immediateSize, 16);
+  assert.equal(cache.obtainPipelineLayout({ bindGroupLayouts: [], immediateSize: 16 }), immediate);
+  assert.equal(cache.obtainPipelineLayout({ bindGroupLayouts: [], immediateSize: 0 }), ordinary);
+});
 const descriptor = () => ({
   layout: { bindGroupLayouts: [] },
   vertex: { module: { code: "vertex" }, entryPoint: "main" },

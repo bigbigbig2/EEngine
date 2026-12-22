@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.11](design/eengine-universal-runbook.md#r011) | IN_PROGRESS | R0.10 | 63 项定向测试及 Classroom DPR/资源准入短测通过 | 验证缺特性路径的格式、身份和实际着色消费 |
+| [R0.12](design/eengine-universal-runbook.md#r012) | IN_PROGRESS | R0.11（已覆盖分支） | 无 firstInstance / BC 双腿实机零漏画，余项保留不支持 | 排查 subgroup 与编码块布局，验证未知范围的等价回退 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,7 +35,7 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.10：请求前规划与实际 device 复核归 WebGpuDevicePlan；去 VT/几何的绑定额度分档、去默认总显存猜测和 VSM 压力期先分配再退休逻辑。显式 owner 额度及 atlas 页数分别校验；跨所有 owner 的预留与退役扣款仍属 R7。SSR 按实际工作集公式选择合法网格，保留单 view/PSO 参数。
-- 实机 .local/validation/R0.10/dpr-1797938300629.json：Classroom 输出 640×360 → 800×450，内部 432×240 → 544×304，反射 5072880 → 6755180 B，超限请求保留原尺寸；29.375 MiB 独立规划得到 3008×2560、1880 页。构建及 63 项定向测试通过；vsm-e9 7/8，旧断言仍在查 id 而生产为 px_coord，未修改无关判例。
-- 三座旗舰的独立源参考均缺失，动态缺陷基线见 tools/diagnostics/dynamic-coverage.json；R0.20 仍须补齐。保留四个并行引擎文件的既有改动。
+- R0.11：GPUDescriptorCaches 以前丢弃 16 B immediateSize，现与布局键一并保留。实机 .local/validation/R0.11/view-geometry-no-first-instance.json、view-geometry-no-bc.json，130 实例四视角，独立源覆盖 missing=extra=0，最大深度误差 3.26e-9，HDR 定值检查通过。判例现按 64 B affine/flags 核验冻结实例。
+- 设备可缺 indirect-first-instance 和 BC。无 BC 时现有无纹理及 exact R8 测试覆盖，任一非恒定 BC 图源在分配前拒绝。Tier 1 仍需 r8unorm 3D SDF 与窄通道 storage；BC-only 资产没有可供替换的发布产品。两者不能签全设备支持，保留 R0.11 未验证范围与 R0.20 旗舰限制。
+- 28 项本轮直接合约（pipeline 4、texture 9、VT 12、capability 2、storage 1）。image-texture-product 8/9，缺本地 E1 AVIF 夹具。R0.10 DPR 证据 .local/validation/R0.10/dpr-1797938300629.json。三旗舰独立参考缺失。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

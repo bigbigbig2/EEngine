@@ -22,6 +22,7 @@ export type ShaderCompilationDiagnostic = {
 export type CachedPipelineLayoutDescriptor = {
   label?: string;
   bindGroupLayouts: readonly GPUBindGroupLayoutDescriptor[];
+  immediateSize?: number;
 };
 
 export type CachedVertexState = Omit<GPUVertexState, "module"> & {
@@ -359,6 +360,7 @@ export class PipelineLayoutCache {
       return this.device.createPipelineLayout({
         label: normalized.label,
         bindGroupLayouts,
+        ...(normalized.immediateSize ? { immediateSize: normalized.immediateSize } : {})
       });
     });
   }
@@ -783,6 +785,7 @@ function normalizePipelineLayoutDescriptor(
   return {
     label: descriptor.label,
     bindGroupLayouts: descriptor.bindGroupLayouts.map(normalizeBindGroupLayoutDescriptor),
+    ...(descriptor.immediateSize ? { immediateSize: descriptor.immediateSize } : {})
   };
 }
 

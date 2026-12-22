@@ -602,6 +602,22 @@ entry: "runPineMaterialGpu",
       "Original source raster coverage, packet reuse, mirrored scale, final key and native HDR across view reversal."
   }),
   Object.freeze({
+    name: "view-geometry-no-first-instance",
+    file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    entry: "runViewGeometryNoFirstInstanceGpuOracle",
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
+    timeoutMs: 85000,
+    description: "Original-source coverage with device indirect-first-instance withheld."
+  }),
+  Object.freeze({
+    name: "view-geometry-no-bc",
+    file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    entry: "runViewGeometryNoBcGpuOracle",
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
+    timeoutMs: 85000,
+    description: "Production coverage on a device without BC for an untextured release."
+  }),
+  Object.freeze({
     name: "view-geometry-cluster-recovery",
     file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
     entry: "runViewGeometryClusterRecoveryGpuOracle",

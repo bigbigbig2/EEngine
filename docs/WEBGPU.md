@@ -20,7 +20,7 @@ verifies:
 - 先读取 `adapter.features`、`adapter.limits`、`adapter.info` 与 `navigator.gpu.wgslLanguageFeatures`，只把当前配置和已创建 owner 真正会使用的可选能力放入 `requiredFeatures` / `requiredLimits`。WebGPU 2026 的 subgroup 支持范围从 `adapter.info.subgroupMinSize..subgroupMaxSize` 读取，不从 `GPUSupportedLimits` 猜测。
 - `device.features` 是实际启用集合；Shader、pipeline、asset variant、FrameGraph cache key 和 benchmark provenance 必须使用这一集合，而不能根据浏览器版本或 GPU 型号猜测。
 - 可选能力缺失时应使用同一逻辑合同的合法实现；无合法计划时在分配前明示不支持，声明范围内视为阻断，不能伪报通过、静默少画或退回 CPU 可见列表。
-- 当前 `RendererCore.ts:3791` 仍强制 BC、indirect-first-instance、texture-formats-tier1 等；`VsmCapabilities.ts:173` 与 `GiSceneQuery.ts:703` 还有限制。R0 先消除名称/容量推断，再逐消费者落实合法布局。适配器信息只作测量来源或公开 subgroup 范围，范围未知不推定有利宽度。
+- 生产设备准入见 `WebGpuDevicePlan.ts`。`indirect-first-instance` 可选，缺失时由 route 读取实际批首地址。BC 可选到设备级，当前 BC 图源仍需要 BC，无纹理与 R8 exact 路径可独立使用。Tier 1 仍是 SDF、时域、透明与介质的必需格式能力。资产或格式缺少等价实现时明确拒绝。
 
 `requestAdapter({ featureLevel: "core", powerPreference: "high-performance" })` 是目标表达；为兼容尚未暴露 `featureLevel` 的浏览器，最终仍以 `core-features-and-limits` 的实际探测结果为准。
 
