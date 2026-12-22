@@ -4,6 +4,8 @@
 
 本页是工具使用说明，不授予施工或发布资格。先读 [MASTER](../../docs/MASTER.md) 与 [Runbook](../../docs/design/eengine-universal-runbook.md)。产品裁决以[测量规约](../../docs/performance/README.md)为准；旧脚本原始退出码必须保留。
 
+旗舰场景另报 conversion，按 scene-info 与发布根核对导出计数、采样裁剪、材质替代、源画幅和 active camera。独立基线位置为 `.local/validation/references/<scene>/original/source-snapshot.json`，协议 eengine-source-snapshot-v1，包含 sourceHash、exporterHash 与冻结 identity。不能用当前结果自动生成基线。缺基线标 UNVERIFIED，MATCH 也仅代表导出元数据一致，不证明几何、颜色或源节点已复现。
+
 **R0.02 覆盖裁决**：`npm run diag:plan -- --files engine/src/render/gi/GiRenderer.ts` 输出旧诊断选择和另外的 product 清单。旧 `diag:full` 仍只执行原四个 runner 用例，不签发产品结论；独立 parity 需要单独收据，不自动启动 Blender。未知归属必须先 review。
 
 `npm run diag:product` 只列当前完整需求与源码身份；无收据退出 4。`npm run diag:product -- --receipt <file>` 是 CPU 覆盖核验入口，只消费 `eengine-product-coverage-v1` 的 identity、items（每项有 id、evidenceId、原始 status 及 R0.01 的 decision）。每项 ID 来自 plan.required，包含姿态、能力、事件及综合实景；历史动态台账不是本次收据。CI 使用本命令的版本化 decision 及相应退出码，不使用旧 raw PASS。此处只验证集合和身份，不代替原始证据复核与 R8 发布签发。

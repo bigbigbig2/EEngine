@@ -22,9 +22,9 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.02b](design/eengine-universal-runbook.md#r002b) | IN_PROGRESS | R0.02a | CPU 18/18，预检按文件和参考分列 | 只核对导出身份；其他会话的导入器未交付，不改其源码 |
+| [R0.03](design/eengine-universal-runbook.md#r003) | IN_PROGRESS | R0.02b | 导出身份反例与三资产重放，非对齐通过 | 绑定实际设备校准与核校验，先查设备及锁 |
 
-审计审计审计基点 06c355553，R0 施工基点 090ab287b，含并行透明需求与示例变更；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
+审计审计审计审计基点 06c355553，R0 施工基点 090ab287b，含并行透明需求与示例变更；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
 ## 新会话只取本卡
 
@@ -35,6 +35,6 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- bench doctor 首次约 8.1 s，GI affected 约 0.14 s，0 GPU。三个旗舰本机 release 元数据可读，original 参考 manifest 均未找到，procedural-frontier-cooked/release.json 缺失；未验证完整载荷与实机。
+- R0.02b：在途导入器未纳管，按卡只接入独立元数据检查器。Classroom 3 个 fallback，Barcelona pebbles_scatter 20000→4000，Lone Monk 无独立源快照；三者均不可签发，R0.06a/20 补证。diagnostics-gate 18/18，reference-cost 10/12（本卡新增断言通过）。
 - 扩展检查 diagnostics-reference-cost.test.mjs 有 2 个既有失败：roofline-model.mjs:206 的 GI 列表 10 段与测试 13 段不一致（65.691/74.282 MiB）；目录 389 仍在但运行时无独立 ShadeScreen。留 R0.08 按真实 dispatch 解决，不放宽断言。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

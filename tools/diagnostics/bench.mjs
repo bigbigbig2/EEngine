@@ -6,6 +6,7 @@ import { readReleaseLocators } from "../../engine/src/assets/ReleaseLocator.ts";
 import { canonicalJson, contentHash } from "../../engine/tools/asset-compiler-store.mjs";
 import { changedFiles, selectCases } from "./gate.mjs";
 import { productPlan } from "./lib/product-coverage.mjs";
+import { auditSceneIdentity } from "./lib/scene-identity.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -85,6 +86,11 @@ export function inspectScene(id, { repo = root, catalog = EXAMPLE_CATALOG, expec
         const metadata = readJson(join(directory, "scene-info.json"));
         if (hero && metadata.sceneId !== id) check("STALE", "scene metadata mismatch");
         result.metadataHash = contentHash(canonicalJson(metadata));
+        if (hero) {
+          const snapshot = join(repo, ".local/validation/references", id, "original", "source-snapshot.json");
+          result.conversion = auditSceneIdentity(metadata, readJson(join(directory, "release.json")),
+            existsSync(snapshot) ? readJson(snapshot) : null);
+        }
       }
       if (id === "procedural-frontier") readJson(join(directory, "frontier-offline-meta.json"));
     }
@@ -126,6 +132,9 @@ export function benchPlan(command, options = {}) {
   const references = rows.filter((row) => heroes.includes(row.id)).map((row) => ({ scene: row.id, status: row.reference }));
   const unresolved = plan.required.filter((item) => item.startsWith("scene:") && !rows.some((row) => item === "scene:" + row.id));
   const comparisonGaps = [...gaps, ...unresolved, ...references.filter((row) => row.status !== "READY").map((row) => "reference:" + row.scene)];
+  for (const row of rows) {
+    if (row.conversion && row.conversion.status !== "MATCH") comparisonGaps.push("conversion:" + row.id);
+  }
   const probe = probes.find((item) => item.id !== "pg-range-m1-m4-showcase");
   const pose = probe?.poses[0];
   const grid = probe && readJson(join(root, "validation/labs/proving-ground", probe.id, "pg.case.json")).viewport;

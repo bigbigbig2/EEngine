@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { abbaNetWin, buildViewportContext, computeScopeRoofline, evaluateAbba, resolveGpuProfile } from "../diagnostics/lib/roofline-model.mjs";
 import { verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
+import { auditSceneIdentity } from "../diagnostics/lib/scene-identity.mjs";
 import { precisionGate, withBudget } from "../diagnostics/lib/l1-budget.mjs";
 import { parseComparisonArgs, runComparison } from "../diagnostics/compare-renderers.mjs";
 import { compareSeedPair } from "../diagnostics/t1-seed-noise.mjs";
@@ -15,6 +16,42 @@ import { compareSingleVariableVariant } from "../diagnostics/t1-variant-delta.mj
 import { lightingParityAdapter } from "../diagnostics/browser/adapters.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
+
+test("R0.02b: independent scene identity distinguishes cropping, fallback and missing source evidence", () => {
+  const metadata = {
+    schema: "eengine-blender-scene-meta-v1", sceneId: "fixture", blendFile: "fixture.blend", blenderVersion: "5.3",
+    resolution: [1440, 1080], viewSettings: { viewTransform: "Filmic", exposure: -2 },
+    sun: null, world: { kind: "background", strength: 0 }, lights: [],
+    cameras: [{ id: "active", active: true, position: [0, 0, 0], target: [0, 0, -1], fovDegrees: 50, near: 1, far: 200 }],
+    exportStats: { exportedInstances: 20000, exportedTriangles: 100000, uniqueMeshes: 2, emitterSampling: {
+      pebbles_scatter: { total: 20000, kept: 20000 }
+    }, materialsNormalized: { principled: 3 }, texturesMissing: 0, glbBytes: 12 },
+    cook: { source: { sha256: "a".repeat(64), bytes: 12 }, published: { products: 2 } }
+  };
+  const release = { releaseId: "b".repeat(64), blobCount: 2 };
+  const first = auditSceneIdentity(metadata, release);
+  assert.equal(first.status, "UNVERIFIED");
+  const snapshot = { protocol: "eengine-source-snapshot-v1", sourceHash: "c".repeat(64), exporterHash: "d".repeat(64), identity: structuredClone(first.identity) };
+  const compare = (change) => {
+    const input = structuredClone(metadata);
+    change(input);
+    return auditSceneIdentity(input, release, snapshot);
+  };
+  assert.equal(auditSceneIdentity(metadata, release, snapshot).status, "MATCH");
+  const trimmed = compare((input) => { input.exportStats.emitterSampling.pebbles_scatter.kept = 4000; });
+  assert.equal(trimmed.status, "FAIL");
+  assert.equal(trimmed.omittedInstances, 16000);
+  assert.equal(trimmed.issues[0].field, "emitter:pebbles_scatter");
+  const fallback = compare((input) => { input.exportStats.materialsNormalized = { "legacy-fallback": 3 }; });
+  assert.equal(fallback.status, "FAIL");
+  assert.match(fallback.issues[0].reason, /3 unproven/);
+  assert.equal(compare((input) => { input.cameras[0].active = false; }).status, "INVALID");
+  assert.equal(compare((input) => { input.resolution = [1920, 1080]; }).status, "STALE");
+  assert.equal(compare((input) => { input.cameras[0].fovDegrees = 52; }).status, "STALE");
+  assert.equal(compare((input) => { input.world.strength = 1; }).status, "STALE");
+  assert.equal(compare((input) => { input.viewSettings.exposure = 0; }).status, "STALE");
+  assert.equal(auditSceneIdentity(metadata, release, { ...snapshot, sourceHash: null }).status, "INVALID");
+});
 
 test("R0b: failed startup and first-frame checks close the session and release the lock before rendering references", async (context) => {
   const dir = mkdtempSync(join(tmpdir(), "ee-parity-boot-"));
