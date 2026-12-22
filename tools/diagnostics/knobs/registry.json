@@ -53,6 +53,14 @@
       }
     },
     {
+      "id": "sssr.secondary-capacity",
+      "owner": "sssr",
+      "source": "engine/src/render/reflections/SssrAbi.ts:526",
+      "behavior": "Expand the secondary pool independently of interleaving",
+      "trigger": "Eligible secondary pool budget and enough trace tiles",
+      "switch": { "kind": "capture-override", "override": "sssr.secondary-capacity" }
+    },
+    {
       "id": "sssr.checkerboard",
       "owner": "sssr",
       "source": "engine/src/render/reflections/SssrAbi.ts:429",

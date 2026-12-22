@@ -3,6 +3,7 @@ import { CLOSURE_PIXEL_FLAG_SLAB2, SPARSE_CLOSURE_POOL_READ_WGSL } from "../../g
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import {
   REFL_FAST_CHUNK_SIZE,
+  REFL_TRACE_DIAGNOSTICS,
   REFL_HIT_KIND,
   REFL_HIT_LIGHT_MAX_HITS,
   REFL_HITLIGHT_CHUNK_SIZE,
@@ -396,7 +397,7 @@ fn main(
   let tm = refl_trace_mode();
   let rate = refl_work_rate();
   let force_clear = (frame.work.w & 4u) != 0u;
-  let revert_sec_narrow = (frame.work.w & 2048u) != 0u;
+  let revert_sec_narrow = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-secondary-producer"]}u) != 0u;
 
   var chosen_sub = 0u;
   var chosen_pixel = vec2u(0u);

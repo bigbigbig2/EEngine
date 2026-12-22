@@ -1,5 +1,7 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
+**R0.09 分轴**：`npm run bench -- quick --card R0.09 --event coat --size 640x360 --frames 2`。固定清漆装置，Lab 重放原 345 的同帧输入，隔离 HDR/响应输出，额外用 alpha 标分支；A/A 非零或变更资源代拒收。计数分别为副瓣 tile 请求/容量、345 有效副瓣及 fallback、单 AO/接触分支、相对同帧基准的 RGB16F 位差。trace-bit-only 仅证明 producer 参数传递与队列观察，不推断跨帧图像因果。no-pixel-change 不是通过；未溢出时不认证溢出效果。work.z 原低 7 位不变，7–13 位分离采样、两瓣运动、时域、锥与 producer；layout_info.x 另管合成。无新增生产绑定、LDS、原子或变体，分类/时域/空间及合成仍 8×8。T2 显式同时请求 checkerboard 和 secondary-capacity，单独关棋盘不放宽池。
+
 **R0.08 实发计量**：`npm run bench -- quick --card R0.08 --mode counts --event work-cycle --frames 3 --size 960x540`。等待 36 帧响应窗与 8 帧静止史后，依次测静止、太阳跳变、相机重置，按实际 GPU uniform 判别（重置可能仍在太阳响应期，不作正交 AB）。同提交记录 241/390/393/396，对齐间接 xyz 与第 4 字、实发队列头和 producer，空批另记。计数模式会加复制与分段，不能与普通计时拼成效率。旧 P1 只有分位数或缺失成本模型时整帧效率留空，变体/头部未观测不能猜。389 已并入 184，不再是独立生产段。
 
 **R0.07a/b 动态反例**：`npm run bench -- quick --card R0.07b --event pan-stop --scale 1 --size 480x320 --frames 2` 固定曝光，原生中庭慢移 3 步（中心 0.25 px/帧）后急停。先采 7 个真实提交的 TAA 输入/输出、身份、速度，再**只对 CPU 冻结副本**注入同一红点，最后关闭采集测 2 帧。不是 GI/TAA 实景已通过或生产 GPU 故障注入。收据 eventLab.directory 内各有 index.html、event.json 和原尺寸/4 倍 PNG。视频对账复用已有数组，额外输出 event/index.html，固定最坏点窗口与逆向身份轨迹；红色为线性 RGB 最大通道绝对差，非 FLIP。无标定只记 UNSCORED，无中间证据保留 unmatched；原始峰值不能归责。单图诊断分项须与实际 TAA 输入输出同帧，单帧轮廓只作代理。

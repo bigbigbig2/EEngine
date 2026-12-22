@@ -59,6 +59,7 @@ import type { PrevLitHistorySnapshot } from "../PrevLitHistory.js";
 import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,
+  reflectionDiagnosticBits,
   REFL_CHUNK1_ARGS_OFFSET,
   REFL_CHUNK32_ARGS_OFFSET,
   REFL_CHUNK64_ARGS_OFFSET,
@@ -131,8 +132,7 @@ export interface HybridReflectionsResolvedProduct {
   readonly maxAlpha: number;
   readonly strength: number;
   readonly allowCoat: boolean;
-  readonly revertRoughnessC1?: boolean;
-  readonly revertAtrousClearcoat?: boolean;
+  readonly compositeDiagnosticBits: number;
   readonly frameTag?: number;
 }
 
@@ -287,6 +287,8 @@ interface PendingFrame {
   readonly prevFrameTag: number;
   readonly revertRoughnessC1: boolean;
   readonly revertAtrousClearcoat: boolean;
+  readonly traceDiagnosticBits: number;
+  readonly compositeDiagnosticBits: number;
   encoded: boolean;
   attached: boolean;
   outRadiance?: GPUTexture;
@@ -1351,7 +1353,8 @@ export class HybridReflectionsRuntime {
       active.capacity.width !== width ||
       active.capacity.height !== height ||
       active.capacity.rate !== capacity.rate ||
-      active.capacity.traceMode !== capacity.traceMode;
+      active.capacity.traceMode !== capacity.traceMode ||
+      active.capacity.secondaryLayout.maxSecondaryTiles !== capacity.secondaryLayout.maxSecondaryTiles;
     const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
     const required = SSSR_NOISE_BYTES + (active?.charge ?? 0) + (replacement ? charge : 0) + debugBytes;
     if (required > this.memory.ownerMaxBytes) {
@@ -1392,7 +1395,8 @@ export class HybridReflectionsRuntime {
       set.capacity.width !== input.width ||
       set.capacity.height !== input.height ||
       set.capacity.rate !== capacity.rate ||
-      set.capacity.traceMode !== capacity.traceMode
+      set.capacity.traceMode !== capacity.traceMode ||
+      set.capacity.secondaryLayout.maxSecondaryTiles !== capacity.secondaryLayout.maxSecondaryTiles
     ) {
       const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
       const withoutRetired = SSSR_NOISE_BYTES + (this.active?.charge ?? 0) + charge + debugBytes;
@@ -1426,6 +1430,8 @@ export class HybridReflectionsRuntime {
       prevFrameTag,
       revertRoughnessC1,
       revertAtrousClearcoat,
+      traceDiagnosticBits: reflectionDiagnosticBits("trace"),
+      compositeDiagnosticBits: reflectionDiagnosticBits("composite"),
       encoded: false,
       attached: false
     };
@@ -1717,8 +1723,6 @@ export class HybridReflectionsRuntime {
     const disableHlIndirect = captureAmortizationOff("revert.p1-hl-indirect");
     const revert64Bin = captureAmortizationOff("revert.m4-64bin-compact");
     const revertShadeWorldHl = captureAmortizationOff("revert.m4-shadeworld-hitlight");
-    const revertFullRateRes = captureAmortizationOff("revert.m4-full-rate-res");
-    const revertClearcoatOverflow = captureAmortizationOff("revert.m4-clearcoat-overflow-fallback");
     const numFastChunksPreview = Math.min(
       REFL_FAST_MAX_CHUNKS,
       Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_FAST_CHUNK_SIZE))
@@ -1741,15 +1745,12 @@ export class HybridReflectionsRuntime {
         (pending.revertRoughnessC1 ? 256 : 0) |
         (revert64Bin ? 512 : 0) |
         (revertShadeWorldHl ? 1024 : 0) |
-        (pending.revertAtrousClearcoat ? 2048 : 0) |
-        (revertFullRateRes ? 4096 : 0) |
         (useFastConstant || useHybridMacroChunk ? 8192 : 0) |
-        (revertClearcoatOverflow ? 16384 : 0) |
         ((pending.frameTag & 0xfff) << 16) |
         ((maxHybridChunksForWork & 0xf) << 28)) >>>
       0;
     const packedRateAndMode =
-      ((set.capacity.rate & 0xf) | ((set.capacity.traceMode & 3) << 4) | ((write & 1) << 6)) >>> 0;
+      ((set.capacity.rate & 0xf) | ((set.capacity.traceMode & 3) << 4) | ((write & 1) << 6) | pending.traceDiagnosticBits) >>> 0;
     uints.set(
       [set.capacity.workWidth, set.capacity.workHeight, packedRateAndMode, packedWorkFlags],
       20
@@ -3059,7 +3060,6 @@ export class HybridReflectionsRuntime {
     let outRadiance = set.radiance[write];
     let secPoolBank: 0 | 1 = write;
     const runAtrous =
-      !pending.revertAtrousClearcoat &&
       !captureAmortizationOff("revert.refl-spatial-polish") &&
       atrous1Pipe !== undefined &&
       atrous2Pipe !== undefined &&
@@ -3147,7 +3147,7 @@ export class HybridReflectionsRuntime {
       polishPass.setBindGroup(1, atrousL3G1);
       polishPass.dispatchWorkgroupsIndirect(set.l23Args, 0);
 
-      if (secAtrous1Pipe && secAtrous2Pipe && secAtrous3Pipe) {
+      if (!pending.revertAtrousClearcoat && secAtrous1Pipe && secAtrous2Pipe && secAtrous3Pipe) {
         const secG0 = this.groups.create(this.device, {
           layout: this.programs.secAtrousG0Layout,
           entries: [
@@ -3195,8 +3195,7 @@ export class HybridReflectionsRuntime {
       maxAlpha,
       strength,
       allowCoat: input.allowCoat,
-      revertRoughnessC1: pending.revertRoughnessC1,
-      revertAtrousClearcoat: pending.revertAtrousClearcoat,
+      compositeDiagnosticBits: pending.compositeDiagnosticBits,
       frameTag: pending.frameTag
     };
   }
@@ -3356,8 +3355,7 @@ export class HybridReflectionsRuntime {
         maxAlpha,
         strength,
         allowCoat: input.allowCoat,
-        revertRoughnessC1: pending.revertRoughnessC1,
-        revertAtrousClearcoat: pending.revertAtrousClearcoat,
+        compositeDiagnosticBits: pending.compositeDiagnosticBits,
         frameTag: pending.frameTag
       }
     };

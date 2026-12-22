@@ -35,6 +35,7 @@ import {
 } from "./lighting_brdf.js";
 import {
   reflSecondaryPoolWgsl,
+  REFL_COMPOSITE_DIAGNOSTICS,
   SSSR_ROUGHNESS_ROUTING_WGSL
 } from "../render/reflections/SssrAbi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
@@ -4432,12 +4433,12 @@ fn main(
       let refl_strength = deferred_refl.settings.y;
       let l_flags = deferred_refl.layout_info.x;
       let allow_coat = HAS_COAT_SSSR && ((l_flags & 1u) != 0u);
-      let revert_c1 = (l_flags & 2u) != 0u;
+      let revert_c1 = (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-confidence-composite"]}u) != 0u;
       let trace_mode = (l_flags >> 2u) & 3u;
       let sec_map_bank = (l_flags >> 4u) & 1u;
       let sec_pool_bank = (l_flags >> 5u) & 1u;
-      let revert_sec_narrow = (l_flags & 64u) != 0u;
-      let revert_sec_fallback = (l_flags & 128u) != 0u;
+      let revert_sec_narrow = (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-secondary-consumer"]}u) != 0u;
+      let revert_sec_fallback = (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-clearcoat-overflow-fallback"]}u) != 0u;
       let base_alpha = mat_roughness * mat_roughness;
       let coat_alpha = af_coat_r * af_coat_r;
       let select_coat = allow_coat && has_coat && p3_coat_factor > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
@@ -4467,7 +4468,7 @@ fn main(
             let sec_base = select(
               refl_secondary_read_base_bilinear(refl_work_coord, trace_mode, sec_map_bank, sec_pool_bank),
               refl_secondary_read_base(refl_trace_coord, sec_map_bank, sec_pool_bank),
-              revert_sec_fallback
+              (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-secondary-bilinear"]}u) != 0u
             );
             if (sec_base.a > 1.0e-3) {
               let base_route_w = sssr_roughness_weight(base_alpha, max_alpha) * refl_strength;

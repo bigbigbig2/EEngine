@@ -25,13 +25,15 @@ export function shortOptions(command, args) {
   for (const field of ["frames", "seed", "scale", "timeout", "scope"]) options[field] = Number(options[field]);
   options.viewport = options.size.split("x").map(Number);
   if (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose) ||
-      !["rings", "static", "stop", "pan-stop", "work-cycle"].includes(options.event) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
+      !["rings", "static", "stop", "pan-stop", "work-cycle", "coat"].includes(options.event) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
       ![241, 378, 379, 390, 393, 396].includes(options.scope) || options.viewport.length !== 2 ||
       !options.viewport.every(side => Number.isInteger(side) && side >= 320 && side <= 4096) ||
       !Number.isInteger(options.frames) || options.frames < 1 || options.frames > 48 ||
       !Number.isInteger(options.timeout) || options.timeout <= 0 || options.timeout > 120000 ||
       !Number.isSafeInteger(options.seed) || options.seed < 0 || options.seed > 65535 ||
       !(options.scale > 0 && options.scale <= 1) || values.left || values.right) throw new Error("invalid short probe input");
+  if (options.event === "coat" && (command !== "quick" || options.mode !== "ordinary" || options.pose !== "atrium" ||
+      options.viewport[0] * options.viewport[1] > 960 * 540)) throw new Error("coat requires ordinary atrium up to 960x540");
   if (options.event === "work-cycle") {
     if (options.mode !== "counts" || options.frames !== 3 || command !== "quick") throw new Error("work-cycle requires quick --mode counts --frames 3");
     options.scope = [241, 390, 393, 396];
@@ -104,7 +106,7 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
 async function preparePage(session, options) {
   const { page } = session;
   const query = new URLSearchParams({ ecp: "1", view: options.pose, renderScale: String(options.scale) });
-  if (options.event === "pan-stop") query.set("fixedExposure", "1");
+  if (options.event === "pan-stop" || options.event === "coat") query.set("fixedExposure", "1");
   if (options.mode === "counts") await page.addInitScript(installDispatchProbe, { target: options.scope, mode: "counts" });
   await page.goto(session.origin + "/modules/hello-standard/index.html?" + query, { waitUntil: "domcontentloaded", timeout: options.timeout });
   await page.waitForFunction(() => {
@@ -153,7 +155,7 @@ export async function shortBench(command, args) {
   }
   const start = Date.now();
   const report = { options, command, status: "INVALID", legs: [] };
-  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs"].map(path =>
+  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/coat-lab.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs"].map(path =>
     readFileSync(join(import.meta.dirname, path), "utf8")).join("\n"));
   const directory = join(REPO_ROOT, ".local/validation/short-bench");
   const file = join(directory, command + "-" + start + ".json");
@@ -169,8 +171,19 @@ export async function shortBench(command, args) {
     const run = async () => {
       session = await openSession({ viewport: options.viewport });
       if (cancelled) return session.close();
+      if (options.event === "coat") {
+        const { installCoatLab } = await import("./lib/coat-lab.mjs");
+        await session.page.addInitScript(installCoatLab);
+      }
       await preparePage(session, options);
       report.prepareMs = Date.now() - start;
+      if (options.event === "coat") {
+        const path = "/@fs/" + REPO_ROOT.replaceAll("\\", "/") + "/engine/src/render/reflections/SssrAbi.ts";
+        report.coat = await session.page.evaluate(async path => {
+          const { REFL_TRACE_DIAGNOSTICS: trace, REFL_COMPOSITE_DIAGNOSTICS: composite } = await import(path);
+          return globalThis.coatLab({ trace, composite, compositeMask: Object.values(composite).reduce((mask, bit) => mask | bit, 0) });
+        }, path);
+      }
       if (options.event === "pan-stop") {
         const { temporalLab } = await import("./lib/temporal-lab.mjs");
         report.eventLab = await temporalLab(session, join(directory, "pan-stop-" + start));

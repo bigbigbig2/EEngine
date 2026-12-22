@@ -1,5 +1,5 @@
 import { SSSR_FRAME_WGSL, SSSR_MATH_WGSL } from "./sssr_common.js";
-import { REFL_SECONDARY_POOL_WGSL, SSSR_INDIRECT_LAYOUT_WGSL } from "../../render/reflections/SssrAbi.js";
+import { REFL_TRACE_DIAGNOSTICS, REFL_SECONDARY_POOL_WGSL, SSSR_INDIRECT_LAYOUT_WGSL } from "../../render/reflections/SssrAbi.js";
 import { REFL_CHUNK_AND_QUEUE_WGSL } from "./refl_hit_light.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAbi.js";
@@ -256,8 +256,8 @@ fn candidate(
   let lower = vec2i(floor(coordinate));
   let nearest = vec2i(round(coordinate));
   let exp_ratio = current_exposure[0] / max(previous_exposure[0], 1e-20);
-  let revert_anti_diff = (frame.work.w & 2048u) != 0u;
-  let revert_fast_bilinear = (frame.work.w & 16384u) != 0u;
+  let revert_anti_diff = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-history-nearest"]}u) != 0u;
+  let revert_fast_bilinear = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-fast-bilinear"]}u) != 0u;
 
   // M4 Task 5 / M6 Anti-Diffusion Bijection: use exact 1-tap nearest ONLY when truly stationary (v_eff < 0.05 px)
   // or sub-pixel aligned (< 0.03 px) so static mirrors keep 100% MTF50 while moving glossy floors NEVER quantize
@@ -617,7 +617,7 @@ fn main(
           !target_moved &&
           surface_history.weight > 0.1 &&
           surface_history.statistics.y >= 4.0;
-        let revert_m4_mov = (frame.work.w & 16384u) != 0u;
+        let revert_m4_mov = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-primary-motion"]}u) != 0u;
         let virt_thresh = select(0.25, 0.05, !revert_m4_mov && curr_alpha < 0.0225);
         if (!skip_virt_probe && has_valid_virt && curr_alpha <= 0.18 &&
             any(abs(hit_uv_unjit - surface_uv) * vec2f(frame.work.xy) > vec2f(virt_thresh))) {
@@ -860,7 +860,7 @@ fn main(
     let max_sec = secondary_base[3];
     let tile_flat = tile_xy.y * tiles_x + tile_xy.x;
     let cur_slot = secondary_base[4u + w_bank * tiles_total + tile_flat];
-    let revert_sec_denoise = (frame.work.w & 2048u) != 0u;
+    let revert_sec_denoise = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-secondary-temporal"]}u) != 0u;
     if (!revert_sec_denoise && cur_slot < max_sec && frame.state.z != 0u) {
       let cur_word = refl_secondary_pool_word_bank(t_xy_z0, tiles_x, secondary_base[1], max_sec, cur_slot, w_bank);
       let cur_p = secondary_base[cur_word];
@@ -873,7 +873,7 @@ fn main(
         if (rep.valid) {
           let sec_jit_delta = vec2f(-0.5 * frame.projection[2].x, 0.5 * frame.projection[2].y) -
             vec2f(-0.5 * seed_view.previous_projection[2].x, 0.5 * seed_view.previous_projection[2].y);
-          let revert_m4_sec_mov = (frame.work.w & 16384u) != 0u;
+          let revert_m4_sec_mov = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-secondary-motion"]}u) != 0u;
           let uv_s = sssr_uv(vec2i(cur_fpx));
           var sec_mot_unjit = rep.motion - sec_jit_delta;
           var use_virt_sec = false;
@@ -1788,7 +1788,7 @@ fn main(
   let c_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(c_fpx), 0).a);
 
   var out_packed = center_p;
-  let revert_sec_cone = (frame.work.w & 16384u) != 0u;
+  let revert_sec_cone = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-secondary-cone"]}u) != 0u;
   // Resolution-independent physical cone stride gate: trace_mode == 2x2 doubles screen-space stride per level,
   // so gate L2/L3 by base-lobe GGX footprint (c_r^2 * 0.25 * work.y) vs effective work-pixel stride to match
   // T2 (trace_mode == 0) sharpness without over-blurring smooth r=0.14 clearcoat floors across 12..42 px!

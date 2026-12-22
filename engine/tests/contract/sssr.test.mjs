@@ -16,6 +16,9 @@ import {
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import {
   planSssrCapacity,
+  REFL_TRACE_DIAGNOSTICS,
+  REFL_COMPOSITE_DIAGNOSTICS,
+  reflectionDiagnosticBits,
   resolveSssrMemorySettings,
   SSSR_MIRROR_ITEM_BYTES,
   SSSR_MIRROR_QUEUE_MAX,
@@ -23,7 +26,10 @@ import {
   SSSR_WORK_SURFACE_BYTES,
   SSSR_WORK_SURFACE_WGSL
 } from "../../.test-dist/render/reflections/SssrAbi.js";
-import { reflAtrousWgsl } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
+import { armCaptureOverrides, clearCaptureOverrides } from "../../.test-dist/devtools/CaptureOverrides.js";
+import { opaqueDeferredEnvGiWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
+import { reflClassifyBinHistWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflAtrousWgsl, reflSecondaryAtrousWgsl, SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
 
 const limits = {
   maxTextureDimension2D: 16384,
@@ -207,4 +213,41 @@ test("SSSR A-Trous L3 guards aliased scratch0/1/2 reads with 1-bit-per-tile glos
   assert.match(l1, /atomicOr\(&glossy_tiles_out\[bm_word\]/);
   assert.match(l3, /active_tiles\[bm_word\]/);
   assert.match(l3, /return REFL_RADIANCE_INVALID;/);
+});
+
+test("R0.09: every reflection capture axis owns one bit in one consumer domain", () => {
+  const trace = [reflClassifyBinHistWgsl(), SSSR_TEMPORAL_WGSL, reflSecondaryAtrousWgsl(2)].join("\n");
+  const composite = opaqueDeferredEnvGiWgsl({ reflections: "base-coat", ambientOcclusion: "off", globalIllumination: false });
+  const capacity = () => planSssrCapacity(1920, 1080, limits, {}, false, 1, false, "full-rate");
+  const normal = capacity();
+  try {
+    for (const [domain, layout] of [["trace", REFL_TRACE_DIAGNOSTICS], ["composite", REFL_COMPOSITE_DIAGNOSTICS]]) {
+      const occupied = domain === "trace" ? 0x7f : 0xfff003d;
+      assert.equal(new Set(Object.values(layout)).size, Object.keys(layout).length);
+      for (const [id, bit] of Object.entries(layout)) {
+        assert.equal(bit & (bit - 1), 0);
+        assert.equal(bit & occupied, 0);
+        armCaptureOverrides([id]);
+        assert.equal(reflectionDiagnosticBits(domain), bit);
+        assert.equal(reflectionDiagnosticBits(domain === "trace" ? "composite" : "trace"), 0);
+        assert.deepEqual(capacity(), normal);
+        const source = domain === "trace" ? trace : composite;
+        const field = domain === "trace" ? "frame.work.z" : "l_flags";
+        assert.equal(source.split("(" + field + " & " + bit + "u)").length - 1, 1, id);
+      }
+    }
+    armCaptureOverrides(["sssr.secondary-capacity"]);
+    const expanded = capacity();
+    assert.equal(expanded.traceMode, normal.traceMode);
+    assert.ok(expanded.secondaryLayout.maxSecondaryTiles > normal.secondaryLayout.maxSecondaryTiles);
+    armCaptureOverrides(["sssr.checkerboard"]);
+    const full = capacity();
+    assert.equal(full.traceMode, 0);
+    assert.equal(full.secondaryLayout.maxSecondaryTiles, normal.secondaryLayout.maxSecondaryTiles);
+    armCaptureOverrides(["sssr.checkerboard", "sssr.secondary-capacity"]);
+    assert.ok(capacity().secondaryLayout.maxSecondaryTiles > full.secondaryLayout.maxSecondaryTiles);
+  } finally {
+    clearCaptureOverrides();
+  }
+  assert.equal(reflectionDiagnosticBits("trace") | reflectionDiagnosticBits("composite"), 0);
 });

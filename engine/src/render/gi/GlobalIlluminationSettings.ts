@@ -109,7 +109,7 @@ export function giEffectiveSssrSettings(
   if (!giActive || !sssr.enabled || gi.sssrMaxRoughness <= 0) {
     return sssr;
   }
-  const effectiveCap = captureAmortizationOff("revert.m4-roughness-c1")
+  const effectiveCap = captureAmortizationOff("revert.m4-gi-roughness-cap")
     ? Math.min(gi.sssrMaxRoughness, 0.35)
     : gi.sssrMaxRoughness;
   if (sssr.maxRoughness <= effectiveCap) {

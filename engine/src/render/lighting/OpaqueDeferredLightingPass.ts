@@ -4184,12 +4184,10 @@ export class OpaqueDeferredLightingPass {
       this.paramsFloats[3] = refl.workHeight;
       this.paramsUints[0] =
         ((refl.allowCoat ? 1 : 0) |
-          ((refl.revertRoughnessC1 ? 1 : 0) << 1) |
+          refl.compositeDiagnosticBits |
           ((refl.traceMode & 3) << 2) |
           ((refl.secMapBank & 1) << 4) |
           ((refl.secPoolBank & 1) << 5) |
-          ((refl.revertAtrousClearcoat ? 1 : 0) << 6) |
-          ((captureAmortizationOff("revert.m4-clearcoat-overflow-fallback") ? 1 : 0) << 7) |
           (((refl.frameTag ?? 0) & 0xfff) << 16)) >>>
         0;
       this.paramsUints[1] = refl.rate;

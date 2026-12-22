@@ -2,6 +2,33 @@ import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { screenSpaceReflectionRate, type ScreenSpaceReflectionResolution } from "./ScreenSpaceReflectionsSettings.js";
 import { DEFERRED_OCT_CODEC_WGSL } from "../../shaders/deferred_surface_read.js";
 
+export const REFL_TRACE_DIAGNOSTICS = Object.freeze({
+  "revert.m4-history-nearest": 1 << 7,
+  "revert.m4-fast-bilinear": 1 << 8,
+  "revert.m4-primary-motion": 1 << 9,
+  "revert.m4-secondary-motion": 1 << 10,
+  "revert.m4-secondary-temporal": 1 << 11,
+  "revert.m4-secondary-cone": 1 << 12,
+  "revert.m4-secondary-producer": 1 << 13
+});
+
+export const REFL_COMPOSITE_DIAGNOSTICS = Object.freeze({
+  "revert.m4-confidence-composite": 1 << 1,
+  "revert.m4-secondary-consumer": 1 << 6,
+  "revert.m4-clearcoat-overflow-fallback": 1 << 7,
+  "revert.m4-secondary-bilinear": 1 << 8
+});
+
+const traceEntries = Object.entries(REFL_TRACE_DIAGNOSTICS) as [keyof typeof REFL_TRACE_DIAGNOSTICS, number][];
+const compositeEntries = Object.entries(REFL_COMPOSITE_DIAGNOSTICS) as [keyof typeof REFL_COMPOSITE_DIAGNOSTICS, number][];
+
+export function reflectionDiagnosticBits(domain: "trace" | "composite"): number {
+  const entries = domain === "trace" ? traceEntries : compositeEntries;
+  let mask = 0;
+  for (const [id, bit] of entries) if (captureAmortizationOff(id)) mask |= bit;
+  return mask;
+}
+
 export type SssrProfile = "off" | "base" | "base-coat";
 export type SssrLobeCount = 1 | 2;
 export type SssrDiagnosticMode =
@@ -496,15 +523,14 @@ export function planSssrCapacity(
   const traceTilesX = Math.ceil(traceWidth / 8);
   const traceTilesY = Math.ceil(traceHeight / 8);
   const traceTiles = traceTilesX * traceTilesY;
-  // In T2 zero-amortization reference mode (`disableCheckerboard === true`, `maxBytes >= 96 MiB`),
-  // lift secondary clearcoat tile cap from 1024 (only 3.1% of 1080p 1x1 trace tiles) so T2 traces
-  // true physical base-lobe reflections across clearcoat floors without overflow mismatch vs Live.
+  const expandSecondary = captureAmortizationOff("sssr.secondary-capacity") &&
+    resolveSssrMemorySettings(memory).maxBytes >= 96 * 1024 * 1024;
   const secondaryLayout = planHybridReflectionsSecondaryLayout(
     traceTiles,
     traceWidth,
     traceHeight,
-    disableCheckerboard ? 16384 : 1024,
-    disableCheckerboard ? 2 : 4
+    expandSecondary ? 16384 : 1024,
+    expandSecondary ? 2 : 4
   );
   const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
   const mirrorQueueCapacity = rayQueueCapacity;
