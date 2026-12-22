@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { armCaptureTaps, captureTapRecord, clearCaptureTaps } from "../../.test-dist/devtools/CaptureTaps.js";
+import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
@@ -309,6 +311,98 @@ export async function runSeparateTranslucencyGpu() {
     };
   } finally {
     target?.destroy();
+    renderer.destroy();
+  }
+}
+
+export async function runCompositeTapGpu() {
+  const canvas = new OffscreenCanvas(W, H);
+  const renderer = new Renderer({ enableVsm: false, autoExposure: false, fixedExposure: 1, renderScale: 1,
+    ambientOcclusion: { enabled: false }, screenSpaceReflections: { enabled: false }, globalIllumination: { enabled: false } });
+  const errors = [];
+  try {
+    await renderer.initialize({ context: canvas.getContext("webgpu") });
+    renderer.resize(W, H);
+    renderer.bloom_enabled = false;
+    const device = renderer.device;
+    device.addEventListener("uncapturederror", event => errors.push(event.error.message));
+    const camera = new PerspectiveCamera({ aspect: W / H, fovDegrees: 50 });
+    camera.position.set(0, 0, 5);
+    camera.lookAt({ x: 0, y: 0, z: 0 });
+    camera.update();
+    const scene = new Scene();
+    scene.weather.setPreset("storm", { syncTimeOfDay: true });
+    scene.weather.configure({ cloudsEnabled: false, fogEnabled: false, lightShaftsEnabled: false,
+      lightningEnabled: false, surfaceWeatherEnabled: false, precipitationEnabled: false,
+      precipitationQuality: "balanced", precipitationIntensity: 0.9, timeSpeed: 0 });
+    scene.physical_environment.setSource("none");
+    scene.physical_environment.setSolarEnabled(false);
+    const glass = new StandardMaterial();
+    glass.is_unlit = true;
+    glass.transparency_mode = 2;
+    glass.draw_side = 1;
+    glass.diffuse_color.set(0, 0, 1, 0.5);
+    scene.add(Mesh.from(createQuad(1.2, 1.2), glass));
+    const back = new StandardMaterial();
+    back.is_unlit = true;
+    back.diffuse_color.set(0, 0, 0, 1);
+    const background = Mesh.from(createQuad(6, 4), back);
+    background.position.set(0, 0, -2);
+    scene.add(background);
+    const ids = ["taa.output", "physical.composite", "present.input"];
+    armCaptureTaps(ids);
+    const capture = async () => {
+      await renderer.prepare(scene);
+      const start = renderer.frame_count;
+      const deadline = performance.now() + 15000;
+      while (renderer.frame_count < start + 3) {
+        if (performance.now() > deadline) throw new Error("tap capture timeout");
+        scene.weather.update(1 / 60);
+        renderer.render(scene, camera, 1 / 60);
+        await device.queue.onSubmittedWorkDone();
+        await new Promise(resolve => setTimeout(resolve, 1));
+      }
+      const taps = ids.map(id => {
+        const { record, reason } = captureTapRecord(id);
+        assert.ok(record, reason);
+        assert.equal(record.width, W);
+        assert.equal(record.height, H);
+        assert.equal(record.format, "rgba16float");
+        return record;
+      });
+      assert.equal(taps[1].ownerFrame, renderer.inspectAuditProducts().frameIndex - 1);
+      assert.equal(taps[1].ownerFrame, taps[2].ownerFrame);
+      assert.equal(new Set(taps.map(record => record.commitSerial)).size, 3);
+      const planeBytes = W * H * 8;
+      const buffer = device.createBuffer({ size: planeBytes * 3, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      try {
+        const encoder = device.createCommandEncoder();
+        taps.forEach(({ texture }, index) => encoder.copyTextureToBuffer({ texture },
+          { buffer, bytesPerRow: W * 8, offset: planeBytes * index }, [W, H]));
+        device.queue.submit([encoder.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const words = new Uint16Array(buffer.getMappedRange());
+        const stride = planeBytes / 2;
+        const center = (W * H / 2 + W / 2) * 4 + 2;
+        let changed = 0;
+        for (let offset = 0; offset < stride; offset += 4) {
+          if ([0, 1, 2].some(channel => words[stride + offset + channel] !== words[2 * stride + offset + channel])) changed++;
+        }
+        return { frame: taps[1].ownerFrame, changed, blue: taps.map((_, index) => decodeFloat16(words[index * stride + center])) };
+      } finally { buffer.destroy(); }
+    };
+    const dry = await capture();
+    assert.equal(dry.blue[0], 0);
+    assert.ok(dry.blue[1] > 0 && dry.blue[1] === dry.blue[2], JSON.stringify(dry));
+    assert.equal(dry.changed, 0);
+    scene.weather.configure({ precipitationEnabled: true });
+    const rain = await capture();
+    assert.ok(rain.frame > dry.frame && rain.changed > 0 && rain.blue[1] === dry.blue[1], JSON.stringify({ dry, rain }));
+    assert.equal(clearCaptureTaps().stagingBytes, 0);
+    assert.deepEqual(errors, []);
+    return { dry, rain };
+  } finally {
+    clearCaptureTaps();
     renderer.destroy();
   }
 }

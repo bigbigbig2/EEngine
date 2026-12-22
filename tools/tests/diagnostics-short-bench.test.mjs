@@ -1,0 +1,59 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { checkSequence, compareShort, replayShort, shortFrame } from "../diagnostics/lib/short-frame.mjs";
+import { shortOptions } from "../diagnostics/short-bench.mjs";
+
+const catalog = [227, 241].map(id => ({ id, domain: "gpu", role: id === 227 ? "instrumentation" : "production" }));
+const timing = (scopeId, occurrence, start, end) => ({ scopeId, occurrence, clockDomain: "gpu", status: "available",
+  rawStartNs: String(BigInt(start) * 1000000n), rawEndNs: String(BigInt(end) * 1000000n) });
+const make = (index, change = () => {}) => {
+  const frame = { key: { sessionId: "a", deviceEpoch: 0, attemptSerial: index + 1 },
+    context: { rendererFrameIndex: index, submissionSerial: index + 5 }, incompleteReasons: [],
+    finalization: "complete", outcome: "submitted", timings: [timing(227, 0, 0, 10), timing(241, 0, 1, 6), timing(241, 1, 4, 7)] };
+  const observation = { rendererIndex: index, view: index + 1, dispatches: [0, 1].map(occurrence => ({ scope: 241,
+    occurrence, ordinal: 0, groups: [0, 1, 1], status: "available" })) };
+  change(frame, observation);
+  return shortFrame(catalog, frame, observation, "counts", 241);
+};
+
+test("same ID occurrences are distinct; union is not a sum; zero work is measured", () => {
+  const rows = [make(1), make(2)];
+  checkSequence(rows, 2);
+  assert.equal(rows[0].unionMs, 6);
+  assert.equal(rows[0].uncoveredMs, 4);
+  assert.equal(rows[0].commandMs, 10);
+  assert.equal(rows[0].observed.dispatches[1].groups[0], 0);
+  assert.throws(() => checkSequence([rows[0], rows[0]], 2), /sequence/);
+});
+
+test("missing samples, orphan dispatches, duplicate identities and mixed clocks cannot pass", () => {
+  for (const mutate of [frame => frame.timings[1].rawStartNs = null, frame => frame.timings[1].clockDomain = "other",
+    frame => frame.timings[2].occurrence = 0, frame => frame.timings[1].rawEndNs = "11000000",
+    (_, observation) => observation.dispatches.pop(), (_, observation) => observation.dispatches[1].groups = null,
+    (_, observation) => observation.rendererIndex++]) {
+    assert.throws(() => checkSequence([make(1, mutate)], 1), /frame/);
+  }
+  assert.equal(make(1, frame => frame.timings[1].rawStartNs = null).unionMs, null);
+});
+
+test("strict selection and comparison never bless attribution legs", () => {
+  assert.throws(() => shortOptions("abba", ["--variable", "ao,gi"]));
+  assert.throws(() => shortOptions("quick", ["--frames", "0"]));
+  assert.throws(() => shortOptions("quick", ["--timeout", "120001"]));
+  const leg = { mode: "ordinary", expected: 1, condition: { pose: "test" }, frames: [make(1)] };
+  assert.equal(compareShort(leg, leg).meanDeltaMs, 0);
+  assert.throws(() => compareShort(leg, { ...leg, mode: "split" }), /attribution/);
+  assert.throws(() => compareShort(leg, { ...leg, condition: {} }), /different/);
+});
+
+test("compare replays raw timestamp bounds instead of trusting saved command totals", () => {
+  const frame = make(1);
+  frame.observed.dispatches = [];
+  frame.observed.sample = { animT: 1 };
+  frame.observed.camera = { fov: 46 };
+  const report = { status: "MEASURED", probeHash: "test", legs: [{ mode: "ordinary", state: "finalized", expected: 1,
+    bootstrap: false, pending: {}, catalog, condition: { device: "test", samples: [{ sample: { animT: 1 }, camera: { fov: 46 } }] }, frames: [frame] }] };
+  assert.equal(replayShort(report).frames[0].commandMs, 10);
+  frame.commandMs++;
+  assert.throws(() => replayShort(report), /replay mismatch/);
+});

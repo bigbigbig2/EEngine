@@ -1,5 +1,9 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
+**R0.07 单机位快检**：`npm run bench -- quick --mode sandwich --size 640x360 --frames 2 --scope 241`（同页普通 → 分段 → 普通）；另起 `--mode counts` 读实际间接参数，默认 `ordinary` 不插桩。支持中庭 atrium/sculpture、`--event rings|static|stop`，seed 指动画起始步，不伪造引擎随机流；默认 1920×1080、scale 0.67、4 帧。范围 241/378/379/393，目标未编码、时钟混用、越界、缺帧或超过 120 秒拒收。阶段仅归因，收据在 `.local/validation/short-bench/`。
+
+`npm run bench -- compare --left a.json --right b.json` 仅复算两份独立普通腿的原始时间与同条件身份，不测图像。`npm run bench -- abba --variable ssr --frames 2` 可查 ssr/ao/gi 单开关消费（必须有对应原生段）；每步等 GPU，复用同页后历史与随机代不保证相同。MEASURED 只表示拿到观测，不能签吞吐、画质或净胜。K13 的独立 `composite-taps` GPU oracle 查蓝色标和降水顺序。
+
 **R0.04c 参考成本**：compare-renderers、parity、component-ledger、dynamic-t1、video-parity 与 run 默认只读已有 T1；缺项须明确授权后加 `--build-references`，不能把 `--reference` 当作生成授权。EEVEE 和缺失的局部光分解也不会隐式生成。仅 bench doctor/affected 保证 CPU 预检，采集与指标复算仍可能使用 GPU。原始 A 绑定源文件和外部依赖，规范 B 绑定转换后输入和相机/种子；生产 C 与冻结 D 分键，D 按逐帧大小及哈希查验，不能用旧的无指纹 t2-meta。显示变换单独分键，不因只改 Look 重烘线性真值。
 
 **R0.04 输入收据**：集成采集以 renderScale 请求实际网格，不再用 quality 名称代替比例。每个姿态及轨迹帧绑定提交视图序号、相机、配置与曝光，输出目录 0.67 / 1 保留原命名，其余比例独立保存。首个比例产生共享 Cycles 任务。批处理固定为 integrated-fast，不用于独立真值；旧文件只有身份与输出哈希匹配才跳过。正式比较按每粒种子读取 Cycles 的 meta.json，核对网格、反弹、去噪、焦散与自适应。曝光响应对比和跨比例显示域统一另见 R0.05。

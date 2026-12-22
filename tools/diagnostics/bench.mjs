@@ -163,16 +163,21 @@ export function benchPlan(command, options = {}) {
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
   const [command, ...args] = process.argv.slice(2);
-  const options = {};
-  if (!["doctor", "affected"].includes(command)) throw new Error("usage: bench doctor | affected [--files a,b | --base rev]");
-  for (let index = 0; index < args.length; index++) {
-    const flag = args[index];
-    if (command !== "affected" || !args[index + 1]) throw new Error("unexpected option: " + flag);
-    if (flag === "--files") options.files = args[++index].split(",").filter(Boolean);
-    else if (flag === "--base") options.base = args[++index];
-    else throw new Error("unknown option: " + flag);
+  if (["quick", "compare", "abba"].includes(command)) {
+    const { shortBench } = await import("./short-bench.mjs");
+    await shortBench(command, args);
+  } else {
+    const options = {};
+    if (!["doctor", "affected"].includes(command)) throw new Error("usage: bench quick | compare | abba | doctor | affected [--files a,b | --base rev]");
+    for (let index = 0; index < args.length; index++) {
+      const flag = args[index];
+      if (command !== "affected" || !args[index + 1]) throw new Error("unexpected option: " + flag);
+      if (flag === "--files") options.files = args[++index].split(",").filter(Boolean);
+      else if (flag === "--base") options.base = args[++index];
+      else throw new Error("unknown option: " + flag);
+    }
+    const result = benchPlan(command, options);
+    console.log(JSON.stringify(result, null, 2));
+    process.exitCode = result.status === "READY" ? 0 : 4;
   }
-  const result = benchPlan(command, options);
-  console.log(JSON.stringify(result, null, 2));
-  process.exitCode = result.status === "READY" ? 0 : 4;
 }

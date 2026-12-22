@@ -1806,6 +1806,14 @@ entry: "runPineMaterialGpu",
       "MIT WebGPU BC7 (DirectXTex all-8-mode) + BC5/BC4 (Godot Betsy) + Super-Tile recordRegions + NPOT runtime mips PSNR and validation oracle."
   }),
   Object.freeze({
+    name: "composite-taps",
+    file: "engine/tests/oracle/separate-translucency-gpu.mjs",
+    entry: "runCompositeTapGpu",
+    timeoutMs: 80000,
+    allowPrefixes: ["engine/src/render/assets/"],
+    description: "K13: separate blue marker follows TAA and precedes precipitation; no staged bytes after disarming."
+  }),
+  Object.freeze({
     name: "separate-translucency",
     file: "engine/tests/oracle/separate-translucency-gpu.mjs",
     entry: "runSeparateTranslucencyGpu",
