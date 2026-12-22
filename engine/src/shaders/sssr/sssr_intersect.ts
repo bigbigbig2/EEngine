@@ -7,7 +7,6 @@ import {
   REFL_HIT_KIND,
   REFL_HIT_LIGHT_MAX_HITS,
   REFL_HITLIGHT_CHUNK_SIZE,
-  REFL_HITLIGHT_MAX_CHUNKS,
   REFL_HYB_TEX_AUX_OFFSET,
   REFL_HYB_TEX_COUNT_OFFSET,
   REFL_HYB_TEX_LIST_OFFSET,
@@ -662,7 +661,7 @@ fn main(@builtin(local_invocation_index) lane: u32) {
 
 /**
  * Scope 388 Dispatch 3 (`Refl/BinScatter`): Ultra-lean workgroup-batched 64-Bin scatter of self-contained
- * `ray_entry = (trace_idx | sub<<22 | bin64<<24 | sec<<30)` into `ray_miss_buf[0..total_rays-1]`.
+ * Writes full trace index and lobe/bin metadata into `ray_miss_buf[0..total_rays-1]`.
  */
 export function reflBinScatterWgsl(): string {
   return /* wgsl */ `
@@ -676,7 +675,7 @@ ${REFL_CHUNK_AND_QUEUE_WGSL}
 @group(0) @binding(2) var<uniform> work_args: SssrIndirectWork;
 @group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
 @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read_write> ray_miss_buf: array<u32>;
+@group(0) @binding(5) var<storage, read_write> ray_miss_buf: array<vec2u>;
 
 var<workgroup> wg_bin_cnt: array<atomic<u32>, 64>;
 var<workgroup> wg_bin_base: array<u32, 64>;
@@ -784,7 +783,7 @@ ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 @group(0) @binding(9) var prev_lit_hdr: texture_2d<f32>;
 @group(0) @binding(10) var prev_lit_depth: texture_2d<f32>;
 @group(0) @binding(11) var linear_sampler: sampler;
-@group(0) @binding(12) var<storage, read> ray_miss_buf: array<u32>;
+@group(0) @binding(12) var<storage, read> ray_miss_buf: array<vec2u>;
 
 @group(2) @binding(0) var gi_oct_filtered: texture_2d<f32>;
 @group(2) @binding(1) var<storage, read> gi_probe_geom: array<ReflGiProbeGeom>;
@@ -801,7 +800,7 @@ ${
 }
 
 @group(3) @binding(0) var<storage, read_write> raw_and_aux: array<vec2u>;
-@group(3) @binding(1) var<storage, read_write> hit_work_unsorted: array<u32>;
+@group(3) @binding(1) var<storage, read_write> hit_work_unsorted: array<vec2u>;
 @group(3) @binding(2) var<storage, read_write> counts: array<atomic<u32>>;
 @group(3) @binding(3) var<storage, read_write> secondary_base: array<u32>;
 
@@ -1320,7 +1319,7 @@ fn main(
  *   - 64-lane Hillis-Steele exclusive prefix sum over `counts[200..263]` (`missBinHist[64]`) ->
  *     `counts[264..327]` (`missBinOffsets`) and `counts[328..391]` (`missBinCursors`) for TRUE 64-Bin compaction!
  *   - Populates `compact_args`, `cwbvh_args`, `sdf_args`, `world_shade_args`, and all `REFL_HITLIGHT_MAX_CHUNKS`
- *     indirect triplets (`chunk64`, `chunk32`, `chunk1`) so empty chunks do 0 GPU work!
+ *     admitted indirect triplets (`chunk64`, `chunk32`, `chunk1`) and the independent tail record.
  */
 export function reflPrepareWorldArgsWgsl(): string {
   return /* wgsl */ `
@@ -1358,28 +1357,27 @@ fn main(@builtin(local_invocation_index) lane: u32) {
   let cwbvh_cnt = min(counts[1], cap);
   let sdf_cnt = min(counts[2], cap - cwbvh_cnt);
 
-  // All REFL_HITLIGHT_MAX_CHUNKS indirect triplets populated with a stride-64 loop (safe for any chunk count!).
-  // Bit 13 of frame.work.w selects 36,864-ray constant-material fast chunks (<= 16 chunks) vs 9,216-ray textured chunks (<= 64).
+  // Each admitted batch has one indirect record per consumer width.
   let use_fast = (frame.work.w & 8192u) != 0u;
   let c_size = select(REFL_HITLIGHT_CHUNK_SIZE, REFL_FAST_CHUNK_SIZE, use_fast);
-  let c_max = select(REFL_HITLIGHT_MAX_CHUNKS, REFL_FAST_MAX_CHUNKS, use_fast);
-  for (var ci = lane; ci < ${REFL_HITLIGHT_MAX_CHUNKS}u; ci += 64u) {
+  let c_max = (cap + c_size - 1u) / c_size;
+  for (var ci = lane; ci < c_max; ci += 64u) {
     let base = ci * c_size;
-    let rem = select(0u, min(cwbvh_cnt - base, c_size), ci < c_max && cwbvh_cnt > base);
+    let rem = select(0u, min(cwbvh_cnt - base, c_size), cwbvh_cnt > base);
     let g64 = (rem + 63u) / 64u;
     let g32 = (rem + 31u) / 32u;
     args.chunk64[ci] = vec4u(g64, select(0u, 1u, g64 != 0u), select(0u, 1u, g64 != 0u), rem);
     args.chunk32[ci] = vec4u(g32, select(0u, 1u, g32 != 0u), select(0u, 1u, g32 != 0u), rem);
     args.chunk1[ci] = vec4u(select(0u, 1u, rem != 0u), select(0u, 1u, rem != 0u), select(0u, 1u, rem != 0u), rem);
   }
-  // Slot 31 of chunk64 (unused by use_fast <= 29 chunks) carries the single-dispatch tail overflow args
-  // for extreme >40k/82k world-miss scenes, eliminating 60-120 empty per-chunk UAV barriers on normal frames!
   if (lane == 31u) {
     let tail_chunks = (frame.work.w >> 28u) & 15u;
     let tail_base = tail_chunks * REFL_FAST_CHUNK_SIZE;
     let tail_rem = select(0u, cwbvh_cnt - tail_base, use_fast && tail_chunks > 0u && cwbvh_cnt > tail_base);
     let tg = (tail_rem + 63u) / 64u;
-    args.chunk64[31] = vec4u(tg, select(0u, 1u, tg != 0u), select(0u, 1u, tg != 0u), tail_rem);
+    let tx = min(tg, max_x);
+    let ty = select(0u, (tg + max(tx, 1u) - 1u) / max(tx, 1u), tg != 0u);
+    args.tail_args = vec4u(tx, ty, select(0u, 1u, tg != 0u), tail_rem);
   }
 
   if (lane == 63u) {
@@ -1423,9 +1421,9 @@ ${REFL_CHUNK_AND_QUEUE_WGSL}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
-@group(0) @binding(2) var<storage, read> hit_work_unsorted: array<u32>;
+@group(0) @binding(2) var<storage, read> hit_work_unsorted: array<vec2u>;
 @group(0) @binding(3) var<storage, read_write> counts: array<atomic<u32>>;
-@group(0) @binding(4) var<storage, read_write> ray_miss_buf: array<u32>;
+@group(0) @binding(4) var<storage, read_write> ray_miss_buf: array<vec2u>;
 
 var<workgroup> wg_bin_cnt: array<atomic<u32>, 64>;
 var<workgroup> wg_bin_base: array<u32, 64>;
@@ -1447,7 +1445,7 @@ fn main(
   let revert_64bin = (frame.work.w & 512u) != 0u;
 
   var is_cwbvh = false;
-  var entry = 0u;
+  var entry = vec2u(0u);
   var bin = 0u;
   var local_off = 0u;
 
@@ -1515,7 +1513,7 @@ ${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12, { leanOpaque: true, needGeoAtt
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
 @group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
 @group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
-@group(0) @binding(4) var<storage, read> ray_miss_buf: array<u32>;
+@group(0) @binding(4) var<storage, read> ray_miss_buf: array<vec2u>;
 @group(0) @binding(5) var<storage, read> secondary_base: array<u32>;
 @group(0) @binding(6) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(7) var final_depth: texture_depth_2d;
@@ -1734,7 +1732,7 @@ fn main(@builtin(local_invocation_index) b: u32) {
  *   - Strictly 14 <= 15 storage buffers!
  */
 /**
- * Single-dispatch CWBVH-8 + shi_optics tail overflow shader (`args.chunk64[16]`).
+ * Single-dispatch CWBVH-8 + shi_optics tail overflow shader (`args.tail_args`).
  * Handles all world-miss rays beyond the primary full-textured hybrid chunks (`maxHybridChunks * REFL_FAST_CHUNK_SIZE`)
  * in ONE indirect dispatch (0 WGs = ~15 us on normal frames vs 60-120 empty chunk UAV barriers, 0 dropped rays on
  * 100%-mirror stress scenes, 0 B extra VRAM, strictly 13 <= 15 storage buffers!).
@@ -1760,7 +1758,7 @@ struct ReflTailGiWorld {
 @group(0) @binding(2) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(3) var final_depth: texture_depth_2d;
 @group(0) @binding(4) var<storage, read> current_exposure: array<f32>;
-@group(0) @binding(5) var<storage, read> ray_miss_buf: array<u32>;
+@group(0) @binding(5) var<storage, read> ray_miss_buf: array<vec2u>;
 @group(0) @binding(6) var<uniform> gi_world: ReflTailGiWorld;
 @group(0) @binding(7) var env_specular_atlas: texture_2d<f32>;
 @group(0) @binding(8) var linear_sampler: sampler;
@@ -1783,7 +1781,7 @@ fn main(
   @builtin(local_invocation_index) lane: u32
 ) {
   let tail_i = (group.y * groups.x + group.x) * 64u + lane;
-  let tail_cnt = work_args.chunk64[31].w;
+  let tail_cnt = work_args.tail_args.w;
   if (tail_i >= tail_cnt) {
     return;
   }
@@ -1885,7 +1883,7 @@ ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 @group(0) @binding(4) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(5) var final_depth: texture_depth_2d;
 @group(0) @binding(6) var<storage, read> current_exposure: array<f32>;
-@group(0) @binding(7) var<storage, read> ray_miss_buf: array<u32>;
+@group(0) @binding(7) var<storage, read> ray_miss_buf: array<vec2u>;
 @group(0) @binding(8) var<storage, read> refl_cwbvh_geo_mat: array<vec4u>;
 @group(0) @binding(9) var<storage, read> hit_work_u32: array<vec4u>;
 @group(0) @binding(10) var linear_sampler: sampler;
@@ -2176,7 +2174,7 @@ ${REFL_CHUNK_AND_QUEUE_WGSL}
 @group(1) @binding(0) var<uniform> frame: SssrFrame;
 @group(1) @binding(1) var<uniform> work_args: SssrIndirectWork;
 @group(1) @binding(2) var<storage, read> raw_and_aux: array<vec2u>;
-@group(1) @binding(3) var<storage, read> ray_miss_buf: array<u32>;
+@group(1) @binding(3) var<storage, read> ray_miss_buf: array<vec2u>;
 @group(1) @binding(4) var<storage, read> secondary_base: array<u32>;
 @group(1) @binding(5) var gbuf_rt1: texture_2d<f32>;
 @group(1) @binding(6) var gbuf_rt2: texture_2d<u32>;
@@ -2312,7 +2310,7 @@ ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 @group(0) @binding(3) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(4) var final_depth: texture_depth_2d;
 @group(0) @binding(5) var<storage, read> current_exposure: array<f32>;
-@group(0) @binding(6) var<storage, read> ray_miss_buf: array<u32>;
+@group(0) @binding(6) var<storage, read> ray_miss_buf: array<vec2u>;
 @group(0) @binding(7) var<storage, read> sdf_hits: array<u32>;
 @group(0) @binding(8) var linear_sampler: sampler;
 

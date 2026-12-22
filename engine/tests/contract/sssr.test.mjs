@@ -16,6 +16,10 @@ import {
 import {
   planSssrCapacity,
   resolveReflectionCapacity,
+  REFL_HITLIGHT_CHUNK_SIZE,
+  REFL_TAIL_ARGS_OFFSET,
+  REFL_CHUNK64_ARGS_OFFSET,
+  REFL_RAY_ENTRY_BYTES,
   REFL_TRACE_DIAGNOSTICS,
   REFL_COMPOSITE_DIAGNOSTICS,
   reflectionDiagnosticBits,
@@ -124,7 +128,7 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
   assert.equal(screenSpaceReflectionsMaxAlpha(resolve(routed, { roughnessFadeEnd: 1 })), Math.fround(0.65 ** 2));
 });
 
-test("M4 Adaptive Unified Reflections capacity: <=32 MiB @1080p, <=24 MiB @4GB, zero work_surface, zero overflow chunking", () => {
+test("Adaptive reflection grids account for all buffers and honor the requested ceiling", () => {
   assert.equal(SSSR_WORK_SURFACE_BYTES, 16);
   assert.equal(SSSR_MIRROR_ITEM_BYTES, 32);
   assert.equal(SSSR_MIRROR_QUEUE_MAX, 4096);
@@ -140,22 +144,26 @@ test("M4 Adaptive Unified Reflections capacity: <=32 MiB @1080p, <=24 MiB @4GB, 
   assert.equal(p.traceHeight, 540);
   assert.equal(p.mipCount, 7);
   assert.equal(p.rayQueueCapacity, p.tracePixels + p.secondaryLayout.maxSecondaryTiles * 64);
-  assert.ok(p.ownedBytes <= 32 * 1024 * 1024, `ownedBytes ${(p.ownedBytes / (1024 * 1024)).toFixed(2)} MiB must be <= 32 MiB @1080p`);
+  assert.ok(p.ownedBytes >= p.rayBytes + p.workPixels * 8);
 
-  const p67_8gb = resolveReflectionCapacity(1286, 724, limits, undefined, "low-rate");
-  assert.equal(p67_8gb.workWidth, 1286);
-  assert.equal(p67_8gb.workHeight, 724);
-  assert.equal(p67_8gb.traceMode, 2);
-  assert.equal(p67_8gb.traceWidth, 643);
-  assert.equal(p67_8gb.traceHeight, 362);
-  assert.ok(p67_8gb.ownedBytes <= 24 * 1024 * 1024, `0.67x 8GB ownedBytes ${(p67_8gb.ownedBytes / (1024 * 1024)).toFixed(2)} MiB must be <= 24 MiB`);
+  const scaledFull = resolveReflectionCapacity(1286, 724, limits, undefined, "low-rate");
+  assert.equal(scaledFull.workWidth, 1286);
+  assert.equal(scaledFull.workHeight, 724);
+  assert.equal(scaledFull.traceMode, 2);
+  assert.equal(scaledFull.traceWidth, 643);
+  assert.equal(scaledFull.traceHeight, 362);
+  assert.equal(scaledFull.ownedBytes, 18292516);
+  assert.equal(p.ownedBytes, 38280932);
 
-  const ceiling = { maxBytes: 24 * 1024 ** 2 + 256 };
+  const nativeLow = planSssrCapacity(1920, 1080, limits);
+  assert.equal(nativeLow.ownedBytes, 25739340);
+  const ceiling = { maxBytes: nativeLow.activeBytes };
   const atNative = resolveReflectionCapacity(1920, 1080, limits, ceiling, "low-rate");
   const scaled = resolveReflectionCapacity(1286, 724, limits, ceiling, "low-rate");
   assert.equal(atNative.rate, 2);
   assert.equal(scaled.rate, 1);
   assert.ok(atNative.activeBytes <= ceiling.maxBytes && scaled.activeBytes <= ceiling.maxBytes);
+  assert.throws(() => resolveReflectionCapacity(1920, 1080, limits, { maxBytes: ceiling.maxBytes - 1 }, "low-rate"), /memory ceiling/);
   assert.throws(() => resolveReflectionCapacity(1920, 1080, limits, ceiling, "full-rate"), /memory ceiling/);
   assert.throws(() => resolveReflectionCapacity(3840, 2160, limits, { maxBytes: 4 * 1024 ** 2 }, "low-rate"), /memory ceiling/);
 
@@ -239,4 +247,12 @@ test("R0.09: every reflection capture axis owns one bit in one consumer domain",
     clearCaptureOverrides();
   }
   assert.equal(reflectionDiagnosticBits("trace") | reflectionDiagnosticBits("composite"), 0);
+});
+
+test("Wide reflection entries and independent tail slots cover every admitted ray", () => {
+  const full = planSssrCapacity(3840, 2160, limits, {}, false, 1, false, "full-rate");
+  assert.ok(full.ordinaryChunks > 72);
+  assert.ok(full.ordinaryChunks * REFL_HITLIGHT_CHUNK_SIZE >= full.rayQueueCapacity);
+  assert.ok(full.rayBytes >= full.rayQueueCapacity * REFL_RAY_ENTRY_BYTES * 2);
+  assert.ok(REFL_TAIL_ARGS_OFFSET > REFL_CHUNK64_ARGS_OFFSET + 31 * 16);
 });

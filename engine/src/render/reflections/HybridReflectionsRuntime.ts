@@ -66,9 +66,10 @@ import {
   REFL_COMPACT_ARGS_OFFSET,
   REFL_CWBVH_GEO_MAT_BYTES,
   REFL_FAST_CHUNK_SIZE,
-  REFL_FAST_MAX_CHUNKS,
+  REFL_RAY_ENTRY_BYTES,
+  REFL_TAIL_ARGS_OFFSET,
+  reflectionMirrorArgsOffset,
   REFL_HITLIGHT_CHUNK_SIZE,
-  REFL_HITLIGHT_MAX_CHUNKS,
   REFL_HYB_HIT_BYTES,
   REFL_HYB_HIT_OFFSET,
   REFL_HYB_MAT_BYTES,
@@ -1723,10 +1724,7 @@ export class HybridReflectionsRuntime {
     const disableHlIndirect = captureAmortizationOff("revert.p1-hl-indirect");
     const revert64Bin = captureAmortizationOff("revert.m4-64bin-compact");
     const revertShadeWorldHl = captureAmortizationOff("revert.m4-shadeworld-hitlight");
-    const numFastChunksPreview = Math.min(
-      REFL_FAST_MAX_CHUNKS,
-      Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_FAST_CHUNK_SIZE))
-    );
+    const numFastChunksPreview = set.capacity.fastChunks;
     const maxHybridChunksForWork =
       useHybridMacroChunk && this.programs.pipelines.traceShadeTail != null
         ? Math.min(
@@ -1818,18 +1816,19 @@ export class HybridReflectionsRuntime {
         "rgba16float"
       );
       const uniform = makeBuf("frame constants", SSSR_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-      const totalChunkSlots =
-        REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS + REFL_TEX_MAX_BATCHES;
+      const { ordinaryChunks, fastChunks, chunkUniformStride } = capacity;
+      const totalChunkSlots = ordinaryChunks + fastChunks + REFL_TEX_MAX_BATCHES;
+      const chunkUniformWords = chunkUniformStride / 4;
       const chunkUniforms = makeBuf(
         "hitlight chunk uniforms",
-        totalChunkSlots * 256,
+        totalChunkSlots * chunkUniformStride,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
       const hlChunkCap = Math.min(capacity.rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
       const fastChunkCap = Math.min(capacity.rayQueueCapacity, REFL_FAST_CHUNK_SIZE);
-      const chunkData = new Uint32Array((totalChunkSlots * 256) / 4);
-      for (let c = 0; c < REFL_HITLIGHT_MAX_CHUNKS; c++) {
-        const o = c * 64;
+      const chunkData = new Uint32Array(totalChunkSlots * chunkUniformWords);
+      for (let c = 0; c < ordinaryChunks; c++) {
+        const o = c * chunkUniformWords;
         chunkData[o] = c;
         chunkData[o + 1] = c * REFL_HITLIGHT_CHUNK_SIZE;
         chunkData[o + 2] = hlChunkCap;
@@ -1839,18 +1838,18 @@ export class HybridReflectionsRuntime {
       // 6 chunks = 122,880 rays @ 1.0x); extreme tail chunks beyond that use shi_optics constant albedo so empty overflow
       // chunks do not pay 7 D3D12/Dawn UAV barriers per chunk (~1.0 ms saved at 0.67x, ~2.0 ms at 1.0x).
       const maxTexChunks = Math.min(
-        REFL_FAST_MAX_CHUNKS,
+        fastChunks,
         Math.max(3, Math.ceil((capacity.tracePixels * 0.20) / REFL_FAST_CHUNK_SIZE))
       );
-      for (let c = 0; c < REFL_FAST_MAX_CHUNKS; c++) {
-        const o = (REFL_HITLIGHT_MAX_CHUNKS + c) * 64;
+      for (let c = 0; c < fastChunks; c++) {
+        const o = (ordinaryChunks + c) * chunkUniformWords;
         chunkData[o] = c;
         chunkData[o + 1] = c * REFL_FAST_CHUNK_SIZE;
         chunkData[o + 2] = fastChunkCap;
         chunkData[o + 3] = c < maxTexChunks ? 1 : 3;
       }
       for (let b = 0; b < REFL_TEX_MAX_BATCHES; b++) {
-        const o = (REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS + b) * 64;
+        const o = (ordinaryChunks + fastChunks + b) * chunkUniformWords;
         chunkData[o] = b;
         chunkData[o + 1] = 0;
         chunkData[o + 2] = b * REFL_TEX_MICRO_BATCH;
@@ -1865,13 +1864,13 @@ export class HybridReflectionsRuntime {
       );
       const rayAndMissBuf = makeBuf(
         "64-bin ray+miss queue (aliased A-Trous L2)",
-        Math.max(4, capacity.rayQueueCapacity * 4),
+        Math.max(8, capacity.rayQueueCapacity * REFL_RAY_ENTRY_BYTES),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
       const hlHybWorkBytes =
         fastChunkCap >= REFL_FAST_CHUNK_SIZE ? REFL_HYB_TEX_AUX_OFFSET + REFL_HYB_TEX_AUX_BYTES : 0;
       const hitWorkBytes = Math.max(
-        capacity.rayQueueCapacity * 4,
+        capacity.rayQueueCapacity * REFL_RAY_ENTRY_BYTES,
         fastChunkCap * 56,
         hlChunkCap * (GI_SCENE_HIT_BYTES + 4),
         hlHybWorkBytes
@@ -1915,7 +1914,7 @@ export class HybridReflectionsRuntime {
       );
       const l23Args = makeBuf(
         "per-chunk mirrorBounce / sparse glossy L2/L3 indirect args",
-        REFL_HITLIGHT_MAX_CHUNKS * 16,
+        capacity.bounceArgsBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       );
       const counts = makeBuf(
@@ -2497,11 +2496,8 @@ export class HybridReflectionsRuntime {
         // M4 Zero-Overflow Constant-Material Fast Path: <= 16 chunks x 36,864 rays.
         // Chunk 0 is split into distinct Roofline scopes (390 TraceCwbvh8 / 393 HitLight / 392 ShadeWorld)
         // for honest per-pass attribution; chunks 1..N-1 run fused inside scope 396 (Refl/HitLightOverflow).
-        const numFastChunks = Math.min(
-          REFL_FAST_MAX_CHUNKS,
-          Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_FAST_CHUNK_SIZE))
-        );
-        const dynOff0 = REFL_HITLIGHT_MAX_CHUNKS * 256;
+        const numFastChunks = set.capacity.fastChunks;
+        const dynOff0 = set.capacity.ordinaryChunks * set.capacity.chunkUniformStride;
         const off64_0 = REFL_CHUNK64_ARGS_OFFSET;
         const off32_0 = REFL_CHUNK32_ARGS_OFFSET;
 
@@ -2527,7 +2523,7 @@ export class HybridReflectionsRuntime {
           hitLightPass0.setPipeline(mirrorBouncePipe);
           hitLightPass0.setBindGroup(0, mirrorBounceG0, [dynOff0]);
           hitLightPass0.setBindGroup(1, cwbvhG1!);
-          hitLightPass0.dispatchWorkgroupsIndirect(set.l23Args, 0);
+          hitLightPass0.dispatchWorkgroupsIndirect(set.l23Args, reflectionMirrorArgsOffset(0));
         }
         if (pending.revertRoughnessC1) {
           // Keep scope 392 unique for shadeSdfPass when revert.m4-roughness-c1 also dispatches SDF fallback.
@@ -2554,7 +2550,7 @@ export class HybridReflectionsRuntime {
         if (numFastChunks > 1) {
           const overflowPass = beginNativeComputePass(encoder, 396, { label: "Refl/HitLightOverflow" });
           for (let c = 1; c < numFastChunks; c++) {
-            const dynOff = (REFL_HITLIGHT_MAX_CHUNKS + c) * 256;
+            const dynOff = (set.capacity.ordinaryChunks + c) * set.capacity.chunkUniformStride;
             const off64 = REFL_CHUNK64_ARGS_OFFSET + c * 16;
             const off32 = REFL_CHUNK32_ARGS_OFFSET + c * 16;
 
@@ -2577,7 +2573,7 @@ export class HybridReflectionsRuntime {
               overflowPass.setPipeline(mirrorBouncePipe);
               overflowPass.setBindGroup(0, mirrorBounceG0, [dynOff]);
               overflowPass.setBindGroup(1, cwbvhG1!);
-              overflowPass.dispatchWorkgroupsIndirect(set.l23Args, c * 16);
+              overflowPass.dispatchWorkgroupsIndirect(set.l23Args, reflectionMirrorArgsOffset(c));
             }
 
             overflowPass.setPipeline(shadeCwbvhPipe!);
@@ -2658,13 +2654,13 @@ export class HybridReflectionsRuntime {
           ]
         });
         const encodeHybridTexBatches = (pass: GPUComputePassEncoder, chunkIndex: number): void => {
-          const chunkDynOff = (REFL_HITLIGHT_MAX_CHUNKS + chunkIndex) * 256;
+          const chunkDynOff = (set.capacity.ordinaryChunks + chunkIndex) * set.capacity.chunkUniformStride;
           pass.setPipeline(prepTexBatchesPipe!);
           pass.setBindGroup(0, prepTexBatchesG0, [chunkDynOff]);
           // Indirect on chunk1[chunkIndex]: launches 0 WGs on empty overflow chunks (B32/B64/B1 already self-cleared by ScatterTexMat!).
           pass.dispatchWorkgroupsIndirect(set.args, REFL_CHUNK1_ARGS_OFFSET + chunkIndex * 16);
           for (let b = 0; b < REFL_TEX_MAX_BATCHES; b++) {
-            const batchDynOff = (REFL_HITLIGHT_MAX_CHUNKS + REFL_FAST_MAX_CHUNKS + b) * 256;
+            const batchDynOff = (set.capacity.ordinaryChunks + set.capacity.fastChunks + b) * set.capacity.chunkUniformStride;
             const b32Off = (REFL_L23_TEX_B32_SLOT + b) * 16;
             const b64Off = (REFL_L23_TEX_B64_SLOT + b) * 16;
             const b1Off = (REFL_L23_TEX_B1_SLOT + b) * 16;
@@ -2699,15 +2695,12 @@ export class HybridReflectionsRuntime {
           }
         };
 
-        const numFastChunks = Math.min(
-          REFL_FAST_MAX_CHUNKS,
-          Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_FAST_CHUNK_SIZE))
-        );
+        const numFastChunks = set.capacity.fastChunks;
         const maxTexChunks = Math.min(
           numFastChunks,
           Math.max(3, Math.ceil((set.capacity.tracePixels * 0.20) / REFL_FAST_CHUNK_SIZE))
         );
-        const dynOff0 = REFL_HITLIGHT_MAX_CHUNKS * 256;
+        const dynOff0 = set.capacity.ordinaryChunks * set.capacity.chunkUniformStride;
         const off64_0 = REFL_CHUNK64_ARGS_OFFSET;
         const off32_0 = REFL_CHUNK32_ARGS_OFFSET;
 
@@ -2735,7 +2728,7 @@ export class HybridReflectionsRuntime {
           hitLightPass0.setPipeline(mirrorBouncePipe);
           hitLightPass0.setBindGroup(0, mirrorBounceG0, [dynOff0]);
           hitLightPass0.setBindGroup(1, cwbvhG1!);
-          hitLightPass0.dispatchWorkgroupsIndirect(set.l23Args, 0);
+          hitLightPass0.dispatchWorkgroupsIndirect(set.l23Args, reflectionMirrorArgsOffset(0));
         }
         if (pending.revertRoughnessC1) {
           hitLightPass0.setPipeline(shadeCwbvhPipe!);
@@ -2772,7 +2765,7 @@ export class HybridReflectionsRuntime {
         if (numFastChunks > 1) {
           const overflowPass = beginNativeComputePass(encoder, 396, { label: "Refl/HitLightOverflow" });
           for (let c = 1; c < maxHybridChunks; c++) {
-            const dynOff = (REFL_HITLIGHT_MAX_CHUNKS + c) * 256;
+            const dynOff = (set.capacity.ordinaryChunks + c) * set.capacity.chunkUniformStride;
             const off64 = REFL_CHUNK64_ARGS_OFFSET + c * 16;
 
             overflowPass.setPipeline(cwbvhHybridPipe!);
@@ -2798,7 +2791,7 @@ export class HybridReflectionsRuntime {
               overflowPass.setPipeline(mirrorBouncePipe);
               overflowPass.setBindGroup(0, mirrorBounceG0, [dynOff]);
               overflowPass.setBindGroup(1, cwbvhG1!);
-              overflowPass.dispatchWorkgroupsIndirect(set.l23Args, c * 16);
+              overflowPass.dispatchWorkgroupsIndirect(set.l23Args, reflectionMirrorArgsOffset(c));
             }
 
             overflowPass.setPipeline(shadeCwbvhPipe!);
@@ -2827,7 +2820,7 @@ export class HybridReflectionsRuntime {
             overflowPass.setBindGroup(0, tailG0);
             overflowPass.setBindGroup(1, cwbvhG1!);
             overflowPass.setBindGroup(2, shadeG3);
-            overflowPass.dispatchWorkgroupsIndirect(set.args, REFL_CHUNK64_ARGS_OFFSET + 31 * 16);
+            overflowPass.dispatchWorkgroupsIndirect(set.args, REFL_TAIL_ARGS_OFFSET);
           }
           overflowPass.end();
         }
@@ -2857,13 +2850,10 @@ export class HybridReflectionsRuntime {
             { binding: 6, resource: { buffer: geoAttrs!.sourceSnapshot } }
           ]
         });
-        const numChunks = Math.min(
-          REFL_HITLIGHT_MAX_CHUNKS,
-          Math.max(1, Math.ceil(set.capacity.rayQueueCapacity / REFL_HITLIGHT_CHUNK_SIZE))
-        );
+        const numChunks = set.capacity.ordinaryChunks;
         const cwbvhPass = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
         for (let c = 0; c < numChunks; c++) {
-          const dynOff = c * 256;
+          const dynOff = c * set.capacity.chunkUniformStride;
           const off64 = REFL_CHUNK64_ARGS_OFFSET + c * 16;
           const off32 = REFL_CHUNK32_ARGS_OFFSET + c * 16;
 
@@ -2908,7 +2898,7 @@ export class HybridReflectionsRuntime {
             cwbvhPass.setPipeline(mirrorBouncePipe);
             cwbvhPass.setBindGroup(0, mirrorBounceG0, [dynOff]);
             cwbvhPass.setBindGroup(1, cwbvhG1!);
-            cwbvhPass.dispatchWorkgroupsIndirect(set.l23Args, c * 16);
+            cwbvhPass.dispatchWorkgroupsIndirect(set.l23Args, reflectionMirrorArgsOffset(c));
           }
 
           cwbvhPass.setPipeline(shadeCwbvhPipe!);

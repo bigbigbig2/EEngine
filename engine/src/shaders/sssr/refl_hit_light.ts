@@ -14,6 +14,7 @@ import {
   REFL_L23_TEX_B64_SLOT,
   REFL_L23_TEX_CNT_SLOT,
   REFL_L23_TEX_STATE_SLOT,
+  REFL_MIRROR_ARGS_SLOT,
   REFL_SECONDARY_POOL_WGSL,
   REFL_TEX_MAX_BATCHES,
   SSSR_INDIRECT_LAYOUT_WGSL
@@ -37,7 +38,7 @@ import { REFL_OCT8_CODEC_WGSL, SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL }
 
 /**
  * Shared chunk uniform & ray-entry decoding helpers for M4 zero-overflow multi-chunk HitLight:
- *   - `ray_entry`: [0..21]=trace_idx, [22..23]=sub (0..3), [24..29]=bin64 (0..63), [30]=is_secondary.
+ *   - `ray_entry`: full trace index in x; sub, bin64 and secondary flag in y.
  *   - `hit_work_u32`: aliases `GiSceneHit` (192 B = 12 x vec4u per hit inside active 12,288-hit chunk, 2.25 MiB L2-resident).
  */
 export const REFL_CHUNK_AND_QUEUE_WGSL = /* wgsl */ `
@@ -45,18 +46,14 @@ struct ReflChunkUniform {
   info: vec4u, // x = chunk_idx, y = chunk_base, z = chunk_size, w = flags
 }
 
-const REFL_ENTRY_TRACE_MASK: u32 = 0x3fffffu;
-const REFL_ENTRY_SECONDARY_BIT: u32 = 0x40000000u;
+const REFL_ENTRY_SECONDARY_BIT: u32 = 0x100u;
 
-fn refl_entry_trace_idx(entry: u32) -> u32 { return entry & REFL_ENTRY_TRACE_MASK; }
-fn refl_entry_sub(entry: u32) -> u32 { return (entry >> 22u) & 3u; }
-fn refl_entry_bin64(entry: u32) -> u32 { return (entry >> 24u) & 0x3fu; }
-fn refl_entry_is_secondary(entry: u32) -> bool { return (entry & REFL_ENTRY_SECONDARY_BIT) != 0u; }
-fn refl_pack_ray_entry(trace_idx: u32, sub: u32, bin64: u32, is_secondary: bool) -> u32 {
-  return (trace_idx & REFL_ENTRY_TRACE_MASK) |
-    ((sub & 3u) << 22u) |
-    ((bin64 & 0x3fu) << 24u) |
-    select(0u, REFL_ENTRY_SECONDARY_BIT, is_secondary);
+fn refl_entry_trace_idx(entry: vec2u) -> u32 { return entry.x; }
+fn refl_entry_sub(entry: vec2u) -> u32 { return entry.y & 3u; }
+fn refl_entry_bin64(entry: vec2u) -> u32 { return (entry.y >> 2u) & 0x3fu; }
+fn refl_entry_is_secondary(entry: vec2u) -> bool { return (entry.y & REFL_ENTRY_SECONDARY_BIT) != 0u; }
+fn refl_pack_ray_entry(trace_idx: u32, sub: u32, bin64: u32, is_secondary: bool) -> vec2u {
+  return vec2u(trace_idx, (sub & 3u) | ((bin64 & 63u) << 2u) | select(0u, REFL_ENTRY_SECONDARY_BIT, is_secondary));
 }
 
 fn refl_sec_write_bank() -> u32 {
@@ -153,7 +150,7 @@ ${GI_HIT_FOOTPRINT_WGSL}
 @group(0) @binding(1) ${hybrid ? "var<storage, read> l23_args: array<vec4u>;" : "var<uniform> work_args: SssrIndirectWork;"}
 @group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
 @group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
-@group(0) @binding(4) var<storage, read> ray_miss_buf: array<u32>;
+@group(0) @binding(4) var<storage, read> ray_miss_buf: array<vec2u>;
 @group(0) @binding(5) var<storage, read> secondary_base: array<u32>;
 @group(0) @binding(6) var<storage, read> refl_cwbvh_geo: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> gi_hits: array<GiSceneHit>;
@@ -537,7 +534,7 @@ struct ReflRectMisResult {
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
 @group(0) @binding(2) var<uniform> chunk: ReflChunkUniform;
 @group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
-@group(0) @binding(4) var<storage, read> ray_miss_buf: array<u32>;
+@group(0) @binding(4) var<storage, read> ray_miss_buf: array<vec2u>;
 @group(0) @binding(5) var<storage, read> secondary_base: array<u32>;
 @group(0) @binding(6) var<storage, ${useOptics ? "read" : "read_write"}> ${useOptics ? "shi_optics: array<ReflShadowOptics>" : "gi_materials: array<GiSceneMaterial>"};
 @group(0) @binding(7) var<storage, read_write> refl_cwbvh_geo_mat: array<vec4u>;
@@ -1619,7 +1616,7 @@ fn main(
   if (lane == 0u) {
     let wg_total = atomicLoad(&wg_mb_cnt);
     if (wg_total > 0u) {
-      let c_off = c_idx * 4u;
+      let c_off = (${REFL_MIRROR_ARGS_SLOT}u + c_idx) * 4u;
       if ((c_off + 3u) < arrayLength(&mirror_args)) {
         let g_base = atomicAdd(&mirror_args[c_off + 3u], wg_total);
         wg_mb_base = g_base;
@@ -1704,7 +1701,7 @@ fn main(
 ) {
   let idx = (group.y * groups.x + group.x) * 64u + lane;
   let c_idx = chunk.info.x;
-  let c_off = c_idx * 4u;
+  let c_off = (${REFL_MIRROR_ARGS_SLOT}u + c_idx) * 4u;
   if ((c_off + 3u) >= arrayLength(&mirror_args)) {
     return;
   }

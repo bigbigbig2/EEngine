@@ -39,8 +39,11 @@ export function dispatchWork(frame, internal) {
   const traces = dispatches.filter(row => [390, 396].includes(row.scope) &&
     ["HybridRefl/traceCwbvh8", "HybridRefl/traceCwbvh8Hybrid", "HybridRefl/traceShadeTail"].includes(row.variant));
   const tracedRays = traces.reduce((sum, row) => {
-    if (!Number.isSafeInteger(row.word3) || row.word3 < 0 || Math.ceil(row.word3 / 64) !== row.groups[0] ||
-        (row.word3 > 0 && (row.groups[1] !== 1 || row.groups[2] !== 1))) throw new Error("reflection dispatch grid mismatch");
+    const [x, y, z] = row.groups;
+    const groups = Math.ceil(row.word3 / 64);
+    if (!Number.isSafeInteger(row.word3) || row.word3 < 0 ||
+        (groups === 0 ? x !== 0 : x <= 0 || x > groups || y !== Math.ceil(groups / x) || z !== 1) ||
+        (row.variant !== "HybridRefl/traceShadeTail" && groups > 0 && y !== 1)) throw new Error("reflection dispatch grid mismatch");
     return sum + row.word3;
   }, 0);
   if (scopes.some(scope => scope.id === 390 && scope.status === "active") && (!args || !counts || !traces.length || tracedRays !== args[3])) {

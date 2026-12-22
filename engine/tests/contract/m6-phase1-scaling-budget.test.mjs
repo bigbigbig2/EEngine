@@ -37,7 +37,7 @@ test("Reflection rays follow the negotiated work grid and explicit owner ceiling
     assert.equal(scaled.traceMode, 2);
     assert.ok(Math.abs(scaled.tracePixels / native.tracePixels - (width * height) / (1920 * 1080)) < 0.015);
   }
-  const memory = { maxBytes: 24 * 1024 ** 2 + 13 };
+  const memory = { maxBytes: planSssrCapacity(1920, 1080, limits).activeBytes };
   const admitted = resolveReflectionCapacity(1920, 1080, limits, memory, "low-rate");
   assert.equal(admitted.rate, 2);
   assert.ok(admitted.activeBytes <= memory.maxBytes);

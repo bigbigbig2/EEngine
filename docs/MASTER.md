@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.14](design/eengine-universal-runbook.md#r014) | IN_PROGRESS | R0.13 | Core8 三绑定同提交、换序与换代回放通过 | 修复反射普通批与 fast 尾部的间接地址及队列覆盖 |
+| [R0.15](design/eengine-universal-runbook.md#r015) | IN_PROGRESS | R0.14 | 反射间接地址、批尾与主副瓣压缩已通过窄域 GPU 回读 | 冻结反射路由并删除按队列排名改变材质与光照的分支 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,7 +35,7 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.13：Core8 按实际 optics/OMM 源拥有快照，smooth 只选择不可变 80 B 配置，shade 与 shadow 共享源。同代复用，TLAS/变换变更重拷动态段，退役在旧引用的 fence 后。
-- 12 项 GI/玻璃合约通过。GPU .local/validation/R0.13/core8-frozen-meta.json：三组 A/B/C 同长换源、异长换源与 smooth 差异，12 字逐值相符；首次 27 次拷贝、换序 0、换代 12，模拟源实际 GPU bind/dispatch/copy。未宣称集成场景的性能收益。
+- R0.14：普通/fast 按实际容量编码，tail 不再占用普通第 32 批；镜面续跳参数与纹理微批不共址，trace ID 不再截为 22 位。两份射线队列各 8 B/条；资源账本计入额外容量，未放宽生产上限。
+- 17 项点名测试通过。GPU `.local/validation/R0.14/reflection-queue-addresses.json`：第 32 与 74 批、零批、129 条二维尾批、130 条交错主副瓣以及 3 条 SDF 尾项通过。证据范围是间接派发与压缩；不含复杂场景 HitLight 或整帧 Roofline。
 - R0.11 仍缺 BC-only 替代与 Tier 1 等价格式。三旗舰独立源参考待 R0.20。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

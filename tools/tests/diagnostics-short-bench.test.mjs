@@ -75,6 +75,16 @@ test("R0.08: queue heads are not capacities, skipped groups differ from missing 
   assert.deepEqual(read().scopes.map(scope => scope.status), ["active", "unknown", "inactive", "zero-work"]);
   assert.equal(read().gi.scheduled, 14400);
   assert.equal(read().gi.edgePixels, 230400);
+  frame.observed.headers["HybridRefl/64-bin counters & cursors"] = [0, 193, 0];
+  frame.observed.headers["HybridRefl/indirect dispatch args"] = [4, 1, 1, 193, 0, 0, 0, 0];
+  frame.observed.dispatches.push(
+    { scope: 390, variant: "HybridRefl/traceCwbvh8Hybrid", groups: [1, 1, 1], word3: 64 },
+    { scope: 396, variant: "HybridRefl/traceShadeTail", groups: [2, 2, 1], word3: 129 }
+  );
+  assert.equal(read().reflection.tracedRays, 193);
+  frame.observed.dispatches.at(-1).groups[1] = 1;
+  assert.throws(read, /reflection dispatch grid mismatch/);
+  frame.observed.dispatches.at(-1).groups[1] = 2;
   frame.observed.dispatches[3].word3 = 1;
   assert.throws(read, /head mismatch/);
   frame.observed.dispatches[3].groups[0] = 1;
