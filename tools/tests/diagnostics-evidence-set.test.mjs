@@ -114,6 +114,9 @@ test("parity gate: two complete poses pass; each injected defect stops the pass 
   const cards = { hall: fullCard(), floor: fullCard() };
   const metrics = { requested: ["hall", "floor"], poses: [goodPose("hall"), goodPose("floor")] };
   assert.equal(gate(metrics, PARITY, cards).status, "PASS");
+  const fast = gate({ ...metrics, reference: { tier: "integrated-fast" } }, PARITY, cards, { requireJudge: true });
+  assert.equal(fast.reference.tier, "integrated-fast");
+  assert.equal(fast.poses[0].checks.referenceTier, "INVALID");
   // Failed pose recorded by compare-metrics as invalid instead of being skipped.
   assert.equal(gate({ ...metrics, poses: [goodPose("hall")], invalid: [{ id: "floor", reason: "render failed" }] }, PARITY, cards).status, "INVALID");
   // Failed pose silently missing from metrics.json (old behaviour): still caught against the request.

@@ -1,9 +1,58 @@
 // Analytic velocity reference and judge (refactoring plan V2 §2.2 step 2, A2 / Q5). CPU only.
 import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import { expectedStaticVelocity, judgeStaticVelocity, mul, pathMotion, pixelToNdc, projectToPixel, invert } from "../diagnostics/lib/velocity-check.mjs";
 
 const W = 64, H = 48;
+
+test("R0.05: both grids walk to the same previous pixel and reject mispaired motion frames", () => {
+  const root = resolve(import.meta.dirname, "../..");
+  const manifest = resolve(root, ".local/tools/toolchain-manifest.json");
+  const python = existsSync(manifest) ? JSON.parse(readFileSync(manifest, "utf8")).pythonAudit : null;
+  const script = `
+import importlib.util, sys, numpy as np
+spec = importlib.util.spec_from_file_location('audit', sys.argv[1])
+audit = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(audit)
+for factor in (1, 2):
+    velocity = np.zeros((12 // factor, 16 // factor, 4), dtype=np.float32)
+    velocity[..., 0] = 1 / factor
+    velocity[..., 2] = 1
+    aligned = audit.velocity_grid(velocity, 12, 16)
+    assert audit.projected_history(aligned)[0][6, 8] == 7
+    depth = np.ones((12, 16), dtype=np.float32)
+    ids = np.full((12, 16), 2**24, dtype=np.uint32)
+    image = np.zeros((12, 16, 3), dtype=np.uint8)
+    image[5:7, 5:7] = 255
+    shifted = np.roll(image, 1, axis=1)
+    def evaluate(field, frame=shifted, target=ids):
+        return audit.compute_disocclusion_and_shimmer(image, frame, depth, depth, ids, target, field)
+    assert evaluate(aligned)['shimmerRms'] == 0
+    assert evaluate(aligned, frame=np.full_like(shifted, 64))['shimmerRms'] > 0
+    assert evaluate(aligned, target=ids+1)['steadyPixels'] == 0
+    reversed_field = aligned.copy()
+    reversed_field[..., 0] *= -1
+    assert evaluate(reversed_field)['shimmerRms'] > 0
+    assert evaluate(np.zeros_like(aligned))['shimmerRms'] is None
+capture = dict(sample=0, event='orbit', cameraHash='a', configHash='b', worldHash='c')
+trajectory = dict(id='orbit', entries=[dict(frame=0, identity=capture)])
+reference = dict(identity=dict(tier='integrated-fast', trajectory='orbit', frame=0, capture=capture))
+audit.check_pair(trajectory, trajectory, reference, 0)
+for change in [dict(frame=1), dict(capture=dict(capture, cameraHash='other'))]:
+    try:
+        audit.check_pair(trajectory, trajectory, dict(identity=dict(reference['identity'], **change)), 0)
+    except ValueError:
+        continue
+    raise AssertionError('wrong frame accepted')
+`;
+  const result = spawnSync(python?.exe ?? "python", ["-B", "-c", script, resolve(root, "tools/diagnostics/integrated-audit/analyze-audit.py")], {
+    encoding: "utf8", timeout: 15000, env: { ...process.env, PYTHONPATH: python?.sitePackages ?? process.env.PYTHONPATH }
+  });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+});
 // Reverse-Z perspective (column-major), near 0.1, far 100, vertical fov 60 deg.
 function proj(aspect = W / H, fov = Math.PI / 3, n = 0.1, f = 100) {
   const t = 1 / Math.tan(fov / 2);

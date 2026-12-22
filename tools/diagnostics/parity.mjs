@@ -282,7 +282,8 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
     if (parity.hdrFlipMeanMax !== undefined) {
       checks.hdrFlipMean = metricState(e.hdr?.hdrFlipMean, (v) => v <= parity.hdrFlipMeanMax);
     }
-    const refState = judgeReferenceState(p, enforceJudge, requiredJudgeSeeds);
+    const tier = metrics.reference?.tier;
+    const refState = tier && tier !== "judge" && enforceJudge ? "INVALID" : judgeReferenceState(p, enforceJudge, requiredJudgeSeeds);
     if (refState !== null) {
       checks.referenceTier = refState;
     }
@@ -317,7 +318,7 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
   }
   const request = expected ?? metrics.requested ?? null;
   const evidence = summarize(rows, request);
-  return { status: evidence.status, pass: evidence.status === "PASS", raw: evidence.raw, decision: evidence.decision, thresholds: parity, poses: rows, evidence };
+  return { reference: metrics.reference ?? null, status: evidence.status, pass: evidence.status === "PASS", raw: evidence.raw, decision: evidence.decision, thresholds: parity, poses: rows, evidence };
 }
 
 async function main() {
