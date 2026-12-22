@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { abbaNetWin, buildViewportContext, computeScopeRoofline, evaluateAbba, resolveGpuProfile } from "../diagnostics/lib/roofline-model.mjs";
 import { verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
 import { auditSceneIdentity } from "../diagnostics/lib/scene-identity.mjs";
+import { compareScaleInputs, frameIdentity, referenceIdentity, rendererInput, scaleRequest, verifyInput } from "../diagnostics/lib/capture-identity.mjs";
 import { precisionGate, withBudget } from "../diagnostics/lib/l1-budget.mjs";
 import { parseComparisonArgs, runComparison } from "../diagnostics/compare-renderers.mjs";
 import { compareSeedPair } from "../diagnostics/t1-seed-noise.mjs";
@@ -16,6 +17,50 @@ import { compareSingleVariableVariant } from "../diagnostics/t1-variant-delta.mj
 import { lightingParityAdapter } from "../diagnostics/browser/adapters.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
+
+test("R0.04: scale switch requires committed view, exact aligned products and invariant settings", () => {
+  assert.throws(() => rendererInput({}), /resolutionEvidence/);
+  const renderer = {
+    frame_count: 100, resolutionEvidence: () => ({ renderScale: 1, output: [1920, 1080], internal: [1920, 1080] }),
+    inspectAuditProducts: () => ({ frameIndex: 7, internalWidth: 1920, internalHeight: 1080, outputWidth: 1920, outputHeight: 1080 }),
+    packed_visibility_sse_threshold: 1, packed_visibility_motion_sse_scale: 1.5, packed_visibility_periphery_sse_boost: 0,
+    globalIlluminationSettings: { enabled: true }, screenSpaceReflectionsSettings: { enabled: true },
+    ambientOcclusionSettings: { enabled: true }, shadowVisibilityEnabled: true, temporal_jitter_enabled: true,
+    autoExposureEnabled: false, fixedExposure: 1, displayExposure: 1, displayToneMapping: "engine"
+  };
+  const original = verifyInput(rendererInput(renderer), 1);
+  renderer.frame_count++;
+  assert.throws(() => verifyInput(rendererInput(renderer), 1, original), /stale view/);
+  assert.throws(() => verifyInput(rendererInput(renderer), 0.67), /scale/);
+  for (const [scale, grid] of [[0.67, [1280, 720]], [0.8, [1536, 864]]]) {
+    const input = { ...original, renderScale: scale, internal: grid, viewFrame: 8 };
+    assert.throws(() => verifyInput(input, scale, original), /committed grid/);
+    input.internalProduct = grid;
+    assert.equal(verifyInput(input, scale, original).configHash, original.configHash);
+    assert.throws(() => verifyInput({ ...input, sse: [2, 1.5, 0] }, scale, original), /configuration/);
+    assert.throws(() => verifyInput({ ...input, photography: { ...input.photography, fixed: 2 } }, scale, original), /configuration/);
+  }
+  assert.notEqual(scaleRequest("0.8").tag, scaleRequest("1").tag);
+  assert.throws(() => scaleRequest(NaN));
+  const camera = { position: [0, 1, 0], near: 0.1, far: 100, fovDegrees: 55, viewMatrix: Array(16).fill(1), projectionMatrix: Array(16).fill(2) };
+  const identity = frameIdentity(camera, { exposure: 1 }, original, "orbit", 0);
+  const clip = { scene: "fixture", s0: [], trajectories: [{ entries: [{ identity }] }] };
+  compareScaleInputs(clip, structuredClone(clip));
+  const shifted = structuredClone(clip);
+  shifted.trajectories[0].entries[0].identity.sample = 1;
+  assert.throws(() => compareScaleInputs(clip, shifted), /camera or event/);
+});
+
+test("R0.04: fast or mismatched Cycles evidence cannot claim a judge reference", () => {
+  const options = { judge: true, seed: 2, samples: 1024, sunSamples: 64, denoise: false, caustics: true, maxBounces: 8, filterGlossy: 0 };
+  const metadata = { ...options, width: 16, height: 9, tier: "judge", settings: { use_adaptive_sampling: false } };
+  const inspect = (changes) => referenceIdentity({ ...metadata, ...changes }, options, 16, 9);
+  assert.equal(inspect({}).tier, "judge");
+  for (const changes of [{ tier: "integrated-fast" }, { seed: 3 }, { maxBounces: 7 }, { width: 15 }, { denoise: true },
+    { settings: { use_adaptive_sampling: true } }, { caustics: false }, { lobeBounces: { glossy: 4 } }]) {
+    assert.throws(() => inspect(changes), /identity mismatch/);
+  }
+});
 
 test("R0.02b: independent scene identity distinguishes cropping, fallback and missing source evidence", () => {
   const metadata = {

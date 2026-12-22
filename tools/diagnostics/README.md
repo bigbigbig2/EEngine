@@ -1,5 +1,7 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
+**R0.04 输入收据**：集成采集以 renderScale 请求实际网格，不再用 quality 名称代替比例。每个姿态及轨迹帧绑定提交视图序号、相机、配置与曝光，输出目录 0.67 / 1 保留原命名，其余比例独立保存。首个比例产生共享 Cycles 任务。批处理固定为 integrated-fast，不用于独立真值；旧文件只有身份与输出哈希匹配才跳过。正式比较按每粒种子读取 Cycles 的 meta.json，核对网格、反弹、去噪、焦散与自适应。曝光响应对比和跨比例显示域统一另见 R0.05。
+
 `npm run bench -- doctor` 和 `npm run bench -- affected --files engine/src/render/gi/GiRenderer.ts` 是 CPU 元数据预检。后者也支持 `--base <rev>`，默认读取工作树变更。复用示例注册、ReleaseLocator、pg 配置和产品域。检查根、启动索引、locator hash、分片大小与页面；不扫全盘、不哈希完整 payload、不启动浏览器或烘焙。退出 0 仅表示选定的文件与归属检查就绪，4 表示有缺口；另看 comparisonGaps、runtime 和 references，均不签发产品结论。oneLinearRgbF32FrameBytes 是一张 RGB float32 逻辑字节数，不是整个实验的落盘量。
 
 本页是工具使用说明，不授予施工或发布资格。先读 [MASTER](../../docs/MASTER.md) 与 [Runbook](../../docs/design/eengine-universal-runbook.md)。产品裁决以[测量规约](../../docs/performance/README.md)为准；旧脚本原始退出码必须保留。

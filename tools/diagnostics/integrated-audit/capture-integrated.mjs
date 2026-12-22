@@ -17,6 +17,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { acquireGpuLock } from "../../ecp/gpu-lock.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "../browser/session.mjs";
+import { compareScaleInputs, frameIdentity, rendererInput, scaleRequest, verifyInput } from "../lib/capture-identity.mjs";
 import { captureDisplayState } from "../lib/engine-display.mjs";
 import { exportSceneForCycles, writeSceneTextures } from "../oracles/t1-cycles/index.mjs";
 
@@ -34,6 +35,8 @@ function parseArgs(argv) {
     else if (argv[i] === "--skip-d5") o.skipD5 = true;
     else throw new Error(`Unknown option: ${argv[i]}`);
   }
+  o.scales = o.scales.map((value) => String(scaleRequest(value).scale));
+  if (!o.scales.length || new Set(o.scales).size !== o.scales.length) throw new Error("missing or duplicate scales");
   o.out ??= resolve(REPO_ROOT, ".local/validation/integrated-audit", o.scene);
   return o;
 }
@@ -210,6 +213,7 @@ function buildScenePlan(sceneId) {
 
 async function waitPageReady(session, sceneId, timeoutMs = 150_000) {
   const deadline = Date.now() + timeoutMs;
+  let ready = false;
   while (Date.now() < deadline) {
     const st = await session.page.evaluate((sid) => {
       const b = globalThis.__EENGINE_ECP__;
@@ -241,9 +245,10 @@ async function waitPageReady(session, sceneId, timeoutMs = 150_000) {
       };
     }, sceneId);
     if (st.error) throw new Error(`Scene failed to load: ${st.error}`);
-    if (st.ready) break;
+    if (st.ready) { ready = true; break; }
     await new Promise((r) => setTimeout(r, 300));
   }
+  if (!ready) throw new Error("scene never became ready: " + sceneId);
   // Hide any HUD / status text so screenshots are pure canvas
   await session.page.evaluate(() => {
     for (const el of document.querySelectorAll("body > *:not(main):not(canvas), #loading, .engine-loading-screen, .example-debug-panel, #hud, #phase, #elapsed")) {
@@ -272,9 +277,10 @@ async function waitPageReady(session, sceneId, timeoutMs = 150_000) {
       const st = r.globalIlluminationOracleWorldState?.(b.scene);
       return Boolean(ev?.worldReady) && (st?.worldSdf?.pendingBacklog ?? 0) === 0;
     });
-    if (q) break;
+    if (q) return;
     await session.ecp("session", "step", { count: 4, dt: 0 });
   }
+  throw new Error("world data did not settle");
 }
 
 async function applyCameraAndWorld(session, sceneId, spec, cut, prevSun = null) {
@@ -371,8 +377,9 @@ async function readExposure(session) {
         compensationEv: d.compensationEv,
         displayExposure: r.displayExposure ?? 1
       };
-    } catch {
-      return { autoExposure: r.autoExposureEnabled === true, exposure: r.fixedExposure ?? 1, displayExposure: r.displayExposure ?? 1 };
+    } catch (error) {
+      if (r.autoExposureEnabled) throw error;
+      return { autoExposure: false, exposure: r.fixedExposure, displayExposure: r.displayExposure };
     }
   });
 }
@@ -381,7 +388,7 @@ async function readCameraState(session) {
   return session.page.evaluate(() => {
     const cam = globalThis.__EENGINE_ECP__.camera;
     const r = globalThis.__EENGINE_ECP__.renderer;
-    const vs = r?._defaultViewState;
+    const grid = r.resolutionEvidence();
     return {
       position: [cam.position.x, cam.position.y, cam.position.z],
       viewMatrix: Array.from(cam.viewMatrix),
@@ -389,9 +396,9 @@ async function readCameraState(session) {
       near: cam.near,
       far: cam.far,
       fovDegrees: cam.fovDegrees,
-      internalSize: vs ? [vs.internalWidth ?? vs.renderWidth ?? null, vs.internalHeight ?? vs.renderHeight ?? null] : null,
-      outputSize: vs ? [vs.outputWidth ?? null, vs.outputHeight ?? null] : null,
-      renderScale: r?.renderScale ?? null
+      internalSize: grid.internal,
+      outputSize: grid.output,
+      renderScale: grid.renderScale
     };
   });
 }
@@ -504,11 +511,15 @@ async function captureFrameBundle(session, dir, { fullAovs = false, includeNorma
   if (fullAovs) {
     want.push("pre_taa_hdr", "post_taa_hdr", "sun_shadow", "ao", "gi_irradiance", "indirect_diffuse", "sssr_raw");
   }
+  const before = await session.page.evaluate(rendererInput);
   const ch = await captureChannels(session, want, { float32 });
   await session.page.screenshot({ path: join(dir, "screen.png") });
   const exp = await readExposure(session);
   const cam = await readCameraState(session);
-
+  const after = await session.page.evaluate(rendererInput);
+  if (before.viewFrame !== after.viewFrame || ch.post_translucency_hdr?.probe?.ownerFrame !== after.viewFrame - 1) {
+    throw new Error("stale or missing present frame");
+  }
   const hdrCh = ch.post_translucency_hdr?.available ? ch.post_translucency_hdr : ch.linear_hdr;
   const hdrChannelName = ch.post_translucency_hdr?.available ? "post_translucency_hdr" : "linear_hdr";
   const chDims = {};
@@ -568,6 +579,7 @@ async function captureFrameBundle(session, dir, { fullAovs = false, includeNorma
     width: hdrCh?.width ?? VIEWPORT[0],
     height: hdrCh?.height ?? VIEWPORT[1],
     hdrChannel: hdrChannelName,
+    input: after,
     channels: chDims,
     camera: cam,
     exposure: exp,
@@ -635,31 +647,41 @@ async function runD5RealtimeAndToggles(session, plan, outDir) {
 
   // Measure live runtime feature toggles (stall ms until next rendered frame + pipeline ready)
   const toggles = [];
-  const runToggle = async (label, fn) => {
+  const runToggle = async (label, fn, scale = null) => {
+    const before = await session.page.evaluate(rendererInput);
     const res = await session.page.evaluate(async ({ fnBody }) => {
       const b = globalThis.__EENGINE_ECP__;
       const r = b.renderer;
       const s = b.scene;
       const t0 = performance.now();
-      const fc0 = r.frame_count;
+      const fc0 = r.inspectAuditProducts().frameIndex;
       const fn = new Function("r", "s", fnBody);
       fn(r, s);
       if (r.waitForPendingPipelines) await r.waitForPendingPipelines();
       const deadline = performance.now() + 12_000;
-      while (r.frame_count <= fc0 + 1 && performance.now() < deadline) {
+      while ((r.inspectAuditProducts()?.frameIndex ?? 0) <= fc0 + 1 && performance.now() < deadline) {
         await new Promise((res) => requestAnimationFrame(res));
       }
-      return { stallMs: +(performance.now() - t0).toFixed(1), advancedFrames: r.frame_count - fc0 };
+      const advancedFrames = (r.inspectAuditProducts()?.frameIndex ?? 0) - fc0;
+      if (advancedFrames < 2) throw new Error("no new view samples after request");
+      return { stallMs: +(performance.now() - t0).toFixed(1), advancedFrames };
     }, { fnBody: fn });
-    toggles.push({ label, ...res });
+    const after = await session.page.evaluate(rendererInput);
+    const applied = verifyInput(after, scale ?? before.renderScale, scale === null ? { viewFrame: before.viewFrame } : verifyInput(before, before.renderScale));
+    if (label.startsWith("sssr_") && applied.effects.ssr !== label.endsWith("_on")) throw new Error("inactive reflection switch");
+    if (label.startsWith("heightFog_")) {
+      const enabled = await session.page.evaluate(() => globalThis.__EENGINE_ECP__.scene.volumetrics.heightFog.enabled);
+      if (enabled !== label.endsWith("_on")) throw new Error("inactive fog switch");
+    }
+    toggles.push({ label, ...res, applied });
   };
 
-  await runToggle("renderScale_067_to_100", "r.setRenderScale?.(1.0);");
-  await runToggle("renderScale_100_to_067", "r.setRenderScale?.(0.67);");
+  await runToggle("renderScale_067_to_100", "r.setResolutionScale(1.0);", 1);
+  await runToggle("renderScale_100_to_067", "r.setResolutionScale(0.67);", 0.67);
   await runToggle("heightFog_off", "s.volumetrics.configureHeight({ enabled: false });");
   await runToggle("heightFog_on", "s.volumetrics.configureHeight({ enabled: true });");
-  await runToggle("sssr_off", "r.setScreenSpaceReflectionsSettings?.({ enabled: false });");
-  await runToggle("sssr_on", "r.setScreenSpaceReflectionsSettings?.({ enabled: true });");
+  await runToggle("sssr_off", "r.setScreenSpaceReflectionsSettings({ enabled: false });");
+  await runToggle("sssr_on", "r.setScreenSpaceReflectionsSettings({ enabled: true });");
 
   const result = { pacing, toggles };
   writeFileSync(join(d5Dir, "d5_realtime.json"), JSON.stringify(result, null, 2));
@@ -671,9 +693,8 @@ async function runD5RealtimeAndToggles(session, plan, outDir) {
 // ============================================================================
 
 async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
-  const tag = scaleStr === "0.67" ? "scale_067" : "scale_100";
-  const qualityParam = scaleStr === "0.67" ? "" : "&quality=quality";
-  const urlPath = `${plan.route}?ecp=1&devtools=0${qualityParam}`;
+  const { scale, tag, query } = scaleRequest(scaleStr);
+  const urlPath = plan.route + "?ecp=1&devtools=0" + query;
   const scaleDir = join(outRoot, tag);
   mkdirSync(scaleDir, { recursive: true });
 
@@ -700,6 +721,14 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
     });
     await session.page.goto(`${session.origin}${urlPath}`, { waitUntil: "domcontentloaded" });
     await waitPageReady(session, plan.id);
+    const initialInput = verifyInput(await session.page.evaluate(rendererInput), scale);
+    if (initialInput.output.some((dim, axis) => dim !== VIEWPORT[axis])) throw new Error("audit viewport mismatch");
+    let lastInput = initialInput;
+    function identify(meta, event, sample) {
+      lastInput = verifyInput(meta.input, scale, lastInput);
+      if (meta.width !== lastInput.output[0] || meta.height !== lastInput.output[1]) throw new Error("capture size mismatch");
+      return frameIdentity(meta.camera, meta.exposure, lastInput, event, sample);
+    }
     log("ready", { scene: plan.id, scale: scaleStr, consoleErrors: session.consoleErrors.length });
 
     // Arm taps needed for AOVs
@@ -784,18 +813,18 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
       lastSun = await applyCameraAndWorld(session, plan.id, view, true, lastSun);
       await session.ecp("visual", "reset_temporal_and_caches", { giCache: false, vsm: true, exposure: false }).catch(() => {});
       await session.ecp("session", "step", { count: 48, dt: 1 / 60 });
-      const tapsOk = await armTaps(exportCyclesBundle ? ["present.input", "taa.input", "taa.output"] : ["present.input"]);
+      const tapsOk = await armTaps(["present.input", "taa.input", "taa.output"]);
       await session.ecp("session", "step", { count: 2, dt: 1 / 60 });
       const vDir = join(scaleDir, "s0", view.id);
       const meta = await captureFrameBundle(session, vDir, {
-        fullAovs: exportCyclesBundle,
+        fullAovs: true,
         includeNormal: exportCyclesBundle,
         tapPresent: tapsOk,
-        includeMotionBuffers: exportCyclesBundle,
+        includeMotionBuffers: true,
         float32: exportCyclesBundle
       });
       await session.ecp("visual", "clear_capture_taps", {}).catch(() => {});
-      s0Manifest.push({ id: view.id, label: view.label, camera: meta.camera, exposure: meta.exposure });
+      s0Manifest.push({ id: view.id, identity: identify(meta, view.id, 0), label: view.label, camera: meta.camera, exposure: meta.exposure });
       log("s0-captured", { scene: plan.id, scale: scaleStr, view: view.id, exposure: meta.exposure?.exposure, anomalies: meta.anomalies?.totalBad ?? 0 });
     }
 
@@ -814,7 +843,7 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
       for (let i = 0; i < traj.frames; i++) {
         const spec = traj.frameAt(i, traj.frames);
         lastSun = await applyCameraAndWorld(session, plan.id, spec, false, lastSun);
-        const wantFull = aovSet.has(i) && exportCyclesBundle;
+        const wantFull = aovSet.has(i);
         const tapsOk = await armTaps(wantFull ? ["present.input", "taa.input", "taa.output"] : ["present.input"]);
         await session.ecp("session", "step", { count: 1, dt: 1 / 60 });
         const fDir = join(tDir, `f${String(i).padStart(3, "0")}`);
@@ -822,7 +851,7 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
           fullAovs: wantFull,
           includeNormal: false,
           tapPresent: tapsOk,
-          includeMotionBuffers: exportCyclesBundle,
+          includeMotionBuffers: true,
           float32: wantFull
         });
         await session.ecp("visual", "clear_capture_taps", {}).catch(() => {});
@@ -853,6 +882,7 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
         }
 
         framesMeta.push({
+          identity: identify(meta, traj.id, i),
           frame: i,
           camera: meta.camera,
           exposure: meta.exposure,
@@ -866,7 +896,7 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
 
     // 4. D5 Real-time Pacing & Hot-Switches (on 0.67x default only)
     let d5Result = null;
-    if (exportCyclesBundle && !globalSkipD5) {
+    if (scale === 0.67 && !globalSkipD5) {
       d5Result = await runD5RealtimeAndToggles(session, plan, outRoot);
       log("d5-done", { scene: plan.id, ...d5Result.pacing, toggles: d5Result.toggles });
     }
@@ -874,6 +904,7 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
     const scaleSummary = {
       scene: plan.id,
       scale: scaleStr,
+      initialInput,
       viewport: VIEWPORT,
       consoleErrors: session.consoleErrors,
       s0: s0Manifest,
@@ -884,19 +915,21 @@ async function captureScale(plan, scaleStr, outRoot, exportCyclesBundle) {
     // Write master Cycles job list on primary pass
     if (exportCyclesBundle && baseSkyBaked) {
       const cyclesJobs = {
+        referenceTier: "integrated-fast",
         scene: plan.id,
         cyclesSource: plan.cyclesSource,
         width: VIEWPORT[0],
         height: VIEWPORT[1],
-        s0: s0Manifest.map((m) => ({ id: m.id, camera: m.camera })),
+        s0: s0Manifest.map((m) => ({ id: m.id, camera: m.camera, identity: m.identity })),
         trajectories: dynManifest.map((t) => ({
           id: t.id,
           kind: t.kind,
-          entries: t.entries.map((e) => ({ frame: e.frame, camera: e.camera, dynDeltaFile: e.dynDeltaFile ?? null }))
+          entries: t.entries.map((e) => ({ frame: e.frame, camera: e.camera, identity: e.identity, dynDeltaFile: e.dynDeltaFile ?? null }))
         }))
       };
       writeFileSync(join(cyclesInputDir, "cycles_jobs.json"), JSON.stringify(cyclesJobs, null, 2));
     }
+    return scaleSummary;
   } finally {
     await session.close();
   }
@@ -911,9 +944,12 @@ async function main() {
   mkdirSync(args.out, { recursive: true });
   const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: `integrated-audit-${plan.id}`, waitMs: 120_000 });
   try {
+    let primary;
     for (let i = 0; i < args.scales.length; i++) {
       const sc = args.scales[i];
-      await captureScale(plan, sc, args.out, sc === "0.67");
+      const manifest = await captureScale(plan, sc, args.out, i === 0);
+      if (primary) compareScaleInputs(primary, manifest);
+      else primary = manifest;
     }
   } finally {
     lock.release();

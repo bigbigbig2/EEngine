@@ -12,6 +12,7 @@ import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { T1_DEFAULTS, T1_JUDGE, blenderExe, combineT1SeedEnsemble, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { referenceIdentity } from "./lib/capture-identity.mjs";
 import { luminance } from "./detectors/numeric.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
@@ -220,7 +221,9 @@ async function renderPose(c, args, t1Options, compare) {
     if (t1Run.status !== "VALID") {
       throw new Error(`${id} (seed ${runSeed}): Cycles failed: ${t1Run.reason}`);
     }
-    runs.push(t1Run);
+    const metadata = JSON.parse(readFileSync(join(t1Run.dir, "meta.json"), "utf8"));
+    const reference = referenceIdentity(metadata, { ...T1_DEFAULTS, ...t1Options, seed: runSeed }, width, height);
+    runs.push({ ...t1Run, reference });
   }
   const primaryRun = runs[0];
   let cycles;
@@ -328,7 +331,8 @@ async function renderPose(c, args, t1Options, compare) {
       cached: runs.every((run) => run.cached),
       wallMs: cyclesMs,
       dir: primaryRun.dir,
-      options: t1Options,
+      options: { ...T1_DEFAULTS, ...t1Options },
+      inputs: runs.map((run) => ({ ...run.reference, sceneHash: run.sceneHash, cameraHash: run.cameraHash })),
       ...(seedEnsemble ? { seedEnsemble } : {})
     },
     sky: skyInfo,
@@ -409,7 +413,7 @@ export async function runComparison(caseDef, args, poseIds, outRoot, t1Options, 
     environmentRadiance: caseDef.t1?.environmentRadiance,
     isolationMode: args.coldPoses ? "cold-reload" : "fast-in-page-reset",
     reference: {
-      tier: args.reference ? "judge" : "iterative",
+      tier: args.reference ? (args.noCaustics || args.lobeBounces || t1Options.directIbl ? "decomposition" : "judge") : "iterative",
       seed: args.seed ?? 0,
       seedCount: args.seedCount ?? 1
     },

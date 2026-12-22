@@ -18,6 +18,7 @@ Seed-0 vs Seed-1 noise-floor pair on S0 hero pose).
 import argparse
 import base64
 import glob
+import hashlib
 import importlib.util
 import json
 import math
@@ -216,6 +217,52 @@ def attach_contact_ao_aov_all_materials(contact_ao_distance=1.0):
         nt.links.new(ao.outputs["AO"], aov.inputs["Value"])
 
 
+def file_digest(path):
+    with open(path, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def fast_reference_key(jobs, directory, calibration, settings, renderer):
+    exported = jobs["cyclesSource"] == "exported"
+    description = os.path.join(directory, "scene.json" if exported else "scene_glb.json")
+    with open(description, encoding="utf-8") as source:
+        scene = json.load(source)
+    files = [__file__, renderer, description, os.path.join(directory, scene["environmentMap"]["file"])]
+    files.append(os.path.join(directory, "scene.bin") if exported else scene["glbPath"])
+    if calibration:
+        files.append(calibration)
+    files.extend(os.path.join(directory, texture["file"]) for texture in scene.get("textures", []) if texture.get("file"))
+    for trajectory in jobs["trajectories"]:
+        for entry in trajectory["entries"]:
+            if entry.get("dynDeltaFile"):
+                delta_file = os.path.join(directory, entry["dynDeltaFile"])
+                with open(delta_file, encoding="utf-8") as source:
+                    delta = json.load(source)
+                if delta["frame"] != entry["frame"]:
+                    raise ValueError("dynamic delta and reference frame disagree")
+                files.extend([delta_file, os.path.join(directory, trajectory["id"], delta["skyFile"])])
+    payload = [jobs, settings, bpy.app.version_string, [file_digest(path) for path in files]]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def reusable(directory, identity, names):
+    path = os.path.join(directory, "reference.json")
+    if not os.path.isfile(path):
+        return False
+    with open(path, encoding="utf-8") as source:
+        manifest = json.load(source)
+    return manifest.get("identity") == identity and all(
+        os.path.isfile(os.path.join(directory, name)) and
+        file_digest(os.path.join(directory, name)) == manifest.get("files", {}).get(name) for name in names
+    )
+
+
+def seal(directory, identity, names):
+    files = {name: file_digest(os.path.join(directory, name)) for name in names}
+    with open(os.path.join(directory, "reference.json"), "w", encoding="utf-8") as output:
+        json.dump({"identity": identity, "files": files}, output, indent=2)
+
+
 def configure_cycles_fast(scene, width, height, samples, max_bounces, seed, adaptive_threshold, extra_passes):
     scene.render.engine = "CYCLES"
     scene.cycles.samples = samples
@@ -273,6 +320,13 @@ def main():
     with open(os.path.join(in_dir, "cycles_jobs.json"), "r", encoding="utf-8") as f:
         jobs = json.load(f)
 
+    if jobs.get("referenceTier") != "integrated-fast":
+        raise ValueError("missing integrated-fast identity; regenerate the capture manifest")
+    settings = {"tier": "integrated-fast", "judge": False, "adaptive": True, "denoise": True,
+                "caustics": False, "volumeBounces": 0, "maxBounces": args.max_bounces,
+                "skipWorldVolume": args.skip_world_volume, "staticSamples": args.static_samples,
+                "dynamicSamples": args.dynamic_samples, "staticSeeds": [0, 1], "dynamicSeed": 0}
+    batch_key = fast_reference_key(jobs, in_dir, args.calibration, settings, t1.__file__)
     t1.load_calibration(args.calibration)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -327,7 +381,7 @@ def main():
     }
     DYN_PASSES = {"combined": ("Image", 3)}
 
-    timing = {"device": device, "blenderVersion": bpy.app.version_string, "s0": {}, "trajectories": {}}
+    timing = {"reference": settings, "inputHash": batch_key, "device": device, "blenderVersion": bpy.app.version_string, "s0": {}, "trajectories": {}}
 
     # 1. S0 Static Precision Keyframes (256 SPP + OIDN + normal/position/contactAo)
     s0_out = os.path.join(out_dir, "s0")
@@ -336,12 +390,16 @@ def main():
         pid = pose["id"]
         pdir = os.path.join(s0_out, pid)
         os.makedirs(pdir, exist_ok=True)
-        if args.skip_existing and os.path.exists(os.path.join(pdir, "combined.f32")):
+        names = [name + ".f32" for name in S0_PASSES] + (["seed1_combined.f32"] if idx == 0 else [])
+        identity = {"tier": "integrated-fast", "input": batch_key, "pose": pid, "seeds": [0, 1] if idx == 0 else [0]}
+        if args.skip_existing and reusable(pdir, identity, names):
             print(f"[cycles-batch] skip existing S0 {pid}", flush=True)
             continue
         update_camera(cam_ob, pose["camera"], width, height, t1)
         configure_cycles_fast(scene, width, height, args.static_samples, args.max_bounces, seed=0, adaptive_threshold=0.01, extra_passes=True)
         sec, planes = t1.render_passes(scene, pdir, "", S0_PASSES)
+        if set(planes) != set(S0_PASSES):
+            raise RuntimeError(f"incomplete static reference: {pid}")
         # Convert position/normal from Blender (x, y, z) to EEngine (x, z, -y) on disk for clean downstream reading
         for key in ("position", "normal"):
             fp = os.path.join(pdir, f"{key}.f32")
@@ -355,9 +413,13 @@ def main():
         # Render second independent seed on hero pose (idx == 0) to measure Cycles self-noise FLIP floor
         if idx == 0:
             configure_cycles_fast(scene, width, height, args.static_samples, args.max_bounces, seed=1, adaptive_threshold=0.01, extra_passes=False)
-            sec2, _ = t1.render_passes(scene, pdir, "seed1_", DYN_PASSES)
+            sec2, seed_planes = t1.render_passes(scene, pdir, "seed1_", DYN_PASSES)
+            if set(seed_planes) != set(DYN_PASSES):
+                raise RuntimeError(f"incomplete second seed: {pid}")
             timing["s0"][f"{pid}_seed1"] = {"seconds": round(sec2, 2), "samples": args.static_samples}
             print(f"[cycles-batch] S0 {pid} seed=1 noise-floor: {sec2:.1f}s", flush=True)
+
+        seal(pdir, identity, names)
 
     if args.only_s0:
         with open(os.path.join(out_dir, "cycles_timing.json"), "w", encoding="utf-8") as f:
@@ -374,7 +436,8 @@ def main():
             fi = int(entry["frame"])
             f_out = os.path.join(tdir, f"f{fi:03d}")
             os.makedirs(f_out, exist_ok=True)
-            if args.skip_existing and os.path.exists(os.path.join(f_out, "combined.f32")):
+            identity = {"tier": "integrated-fast", "input": batch_key, "trajectory": tid, "frame": fi, "seed": 0}
+            if args.skip_existing and reusable(f_out, identity, ["combined.f32"]):
                 continue
             if entry.get("dynDeltaFile"):
                 with open(os.path.join(in_dir, entry["dynDeltaFile"]), "r", encoding="utf-8") as df:
@@ -386,7 +449,10 @@ def main():
             update_camera(cam_ob, entry["camera"], width, height, t1)
             # Fixed seed=0 across frames keeps Cycles temporal noise floor minimal while OIDN produces smooth truth
             configure_cycles_fast(scene, width, height, args.dynamic_samples, args.max_bounces, seed=0, adaptive_threshold=0.025, extra_passes=False)
-            sec, _ = t1.render_passes(scene, f_out, "", DYN_PASSES)
+            sec, frame_planes = t1.render_passes(scene, f_out, "", DYN_PASSES)
+            if set(frame_planes) != set(DYN_PASSES):
+                raise RuntimeError(f"incomplete dynamic reference: {tid}/{fi}")
+            seal(f_out, identity, ["combined.f32"])
             t_secs.append(round(sec, 2))
             if fi % 5 == 0 or fi == len(traj["entries"]) - 1:
                 print(f"[cycles-batch] {tid} f{fi:03d}/{len(traj['entries'])-1:03d}: {sec:.1f}s", flush=True)
