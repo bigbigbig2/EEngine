@@ -55,7 +55,11 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 | 显示变换自检 & 单开关消费自检 | 通过 | 不通过时分数无效 |
 | 交互 A/B 页与现象打分卡 | 可选保留 | `ab.html` 与靶场交互页完整保留供用户随时检视，不作为阻塞通关的前置人工签认门禁 |
 
-现有数值在 `validation/labs/proving-ground/pg-lighting-parity/thresholds.json` 的 `parity` 段及比较器默认项。不得下调或吞掉旧结果；R0 分离诊断与产品裁决，必须保留硬错误和未知状态。
+现有数值在 `validation/labs/proving-ground/pg-lighting-parity/thresholds.json` 的 `parity` 段及比较器默认项。不得下调或吞掉旧结果。
+
+**R0.01 双层收据**：`gate.json`、场景 ledger 的 `evidence` 和汇总 `gate-done` 分列 `raw.status/exitCode` 与 `decision.protocol/status/issues`（`eengine-product-decision-v1`）。原 CLI 返回码、旧 pass/verdict 仍是原始诊断，不是产品放行。仅全图 JOD、FLIP 均值/中位数/覆盖率越界时保留原 FAIL，产品待审 PENDING；硬错、无效、缺项和运行错误分别留证。诊断层只有原始 PASS、没有产品证据时仍为 PENDING。父进程先从用例和请求锁定每个姿态的实际/稳定帧 ID，再复算子收据；错版或不一致不签发。
+
+视觉对照从 `summary.json` 的每个姿态读取 `phenomena: { protocol: "eengine-phenomena-v1", poseId, items }`，items 使用 `lib/phenomena.mjs` 的 14 个键及判定格式，按实际观测填报。缺该字段为 UNCOVERED，空表或错姿态为 INVALID；人工 --scorecard 不能补成自动证据。尚未产出这类数据的采集器不会自动得到产品 PASS；本卡不实现检测器、全栈选例或 CI 放行。
 
 ### 1.3 参考图本身的误差
 

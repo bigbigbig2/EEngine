@@ -135,6 +135,70 @@ test("parity gate: two complete poses pass; each injected defect stops the pass 
   assert.deepEqual([failAndInvalid.evidence.sets.FAIL, failAndInvalid.evidence.sets.INVALID], [["floor"], ["glass"]]);
 });
 
+test("product decisions preserve raw scores and distinguish automatic evidence from optional manual input", () => {
+  const pose = (id) => ({ ...goodPose(id), phenomena: { protocol: "eengine-phenomena-v1", poseId: id, items: fullCard() } });
+  const capture = { requested: ["hall", "floor"], poses: [pose("hall"), pose("floor")] };
+  const evaluate = (metrics, manual = null) => gate(metrics, { ...PARITY, scorecardAllPass: false }, manual);
+  const good = evaluate(capture);
+  assert.deepEqual(good.raw, { status: "PASS", exitCode: 0 });
+  assert.equal(good.decision.status, "PASS");
+  assert.deepEqual(good.decision.issues, []);
+
+  const missing = structuredClone(capture);
+  delete missing.poses[1].phenomena;
+  const noEvidence = evaluate(missing, { hall: fullCard(), floor: fullCard() });
+  assert.equal(noEvidence.raw.exitCode, 0);
+  assert.equal(noEvidence.decision.status, "UNCOVERED");
+  assert.equal(noEvidence.decision.issues[0].id, "floor");
+  for (const override of [{ items: {} }, { protocol: "unknown" }, { poseId: "hall" }, { items: 1 }]) {
+    const bad = structuredClone(capture);
+    Object.assign(bad.poses[1].phenomena, override);
+    const result = evaluate(bad);
+    assert.equal(result.raw.exitCode, 0);
+    assert.equal(result.decision.status, "INVALID");
+  }
+
+  const low = structuredClone(capture);
+  low.poses[1].metrics.engine.jod = 8;
+  const warning = evaluate(low);
+  assert.deepEqual(warning.raw, { status: "FAIL", exitCode: 1 });
+  assert.equal(warning.decision.status, "PENDING");
+  assert.deepEqual(warning.evidence.sets.FAIL, ["floor"]);
+  assert.equal(warning.decision.issues[0].key, "jod");
+  assert.equal(warning.poses[1].jod, 8);
+  const dropped = evaluate({ ...low, poses: low.poses.slice(0, 1) });
+  assert.deepEqual(dropped.raw, { status: "UNCOVERED", exitCode: 4 });
+  assert.deepEqual(dropped.evidence.missing, ["floor"]);
+  assert.equal(dropped.decision.status, "UNCOVERED");
+  assert.equal(evaluate({ poses: capture.poses }).decision.status, "INVALID");
+  assert.equal(evaluate({ ...capture, requested: ["hall", "floor", "floor"] }).decision.status, "INVALID");
+
+  low.poses[1].metrics.displaySelfCheck.pass = false;
+  assert.equal(evaluate(low).decision.status, "INVALID");
+  low.poses[1].phenomena.items.artifacts.s = "差距大";
+  const defect = evaluate(low);
+  assert.equal(defect.decision.status, "FAIL");
+  assert.deepEqual(defect.decision.issues.map((issue) => issue.key), ["jod", "displaySelfCheck", "phenomena"]);
+  assert.deepEqual(defect.decision.issues.at(-1).notPass, ["artifacts"]);
+  assert.equal(evaluate(capture).decision.status, "PASS");
+});
+
+test("receipt aggregation keeps all states and rejects invalid decisions", () => {
+  const statuses = ["ERROR", "INVALID", "UNCOVERED", "PENDING", "FAIL"];
+  const result = summarize(statuses.map((status) => ({ id: status, status })), statuses);
+  assert.deepEqual(result.raw, { status: "FAIL", exitCode: 1 });
+  assert.deepEqual(result.decision.issues.map((issue) => issue.id), statuses);
+  assert.equal(summarize([{ id: "old", status: "PASS" }], ["old"]).decision.status, "PENDING");
+  const decision = { protocol: "eengine-product-decision-v1", status: "PASS", issues: [] };
+  const item = { id: "hard", status: "FAIL", decision };
+  assert.equal(summarize([item], ["hard"]).decision.status, "FAIL");
+  for (const bad of [{ protocol: "v99" }, { issues: null }, { issues: [{ status: "FAIL" }] }]) {
+    const invalid = summarize([{ ...item, status: "PASS", decision: { ...decision, ...bad } }], ["hard"]);
+    assert.equal(invalid.decision.status, "INVALID");
+    assert.equal(invalid.raw.status, "PASS");
+  }
+});
+
 test("scorecard: all 14 keys, reasons for 不适用, no all-不适用 card, typos caught", () => {
   assert.equal(PHENOMENA_KEYS.length, 14);
   assert.equal(judgeScorecard(fullCard()).status, "PASS");
@@ -158,14 +222,16 @@ test("compare-metrics.py keeps failed poses as invalid and shares the 14 PHENOME
     "spec = importlib.util.spec_from_file_location('cm', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
     "summary = json.loads(sys.argv[2])",
     "poses, invalid = m.collect_poses(summary, 'root', lambda d: None if d.endswith('glass') else {'engine': {'jod': 9.9}}, {})",
-    "print(json.dumps({'poses': [p['id'] for p in poses], 'invalid': invalid, 'keys': [k for k, _, _ in m.PHENOMENA]}))"
+    "print(json.dumps({'poses': [p['id'] for p in poses], 'phenomena': poses[0]['phenomena'], 'invalid': invalid, 'keys': [k for k, _, _ in m.PHENOMENA]}))"
   ].join("\n");
-  const summary = { requested: ["hall", "floor", "glass"], poses: [{ id: "hall" }, { id: "floor", error: "boom" }, { id: "glass" }] };
+  const phenomena = { protocol: "eengine-phenomena-v1", poseId: "hall", items: fullCard() };
+  const summary = { requested: ["hall", "floor", "glass"], poses: [{ id: "hall", phenomena }, { id: "floor", error: "boom" }, { id: "glass" }] };
   const r = spawnSync(py, ["-c", script, resolve(ROOT, "tools/diagnostics/compare-metrics.py"), JSON.stringify(summary)], { encoding: "utf8" });
   if (r.error?.code === "ENOENT") { t.skip(`no Python at '${py}' (set EENGINE_PYTHON)`); return; }
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout);
   assert.deepEqual(out.poses, ["hall"]);
+  assert.deepEqual(out.phenomena, phenomena);
   assert.deepEqual(out.invalid.map((x) => x.id), ["floor", "glass"]);
   assert.match(out.invalid[0].reason, /boom/);
   assert.deepEqual(out.keys, [...PHENOMENA_KEYS]);

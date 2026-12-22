@@ -12,9 +12,12 @@
 // 4 UNCOVERED / PENDING. Sub-runs are merged by priority (a FAIL is never hidden by an INVALID sibling) and each
 // sub-run's state is listed in the `gate-done` record.
 import { execSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { combine, exitCodeFor, statusForExitCode } from "./verdict.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { DECISION_PROTOCOL, STATES, dualVerdict, exitCodeFor, statusForExitCode } from "./verdict.mjs";
+import { expectedResultIds, selectPoses, summarize } from "./lib/evidence-set.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const MAP = JSON.parse(readFileSync(resolve(REPO_ROOT, "tools/diagnostics/source-map.json"), "utf8"));
@@ -128,26 +131,77 @@ function runCheck(ch) {
 
 /** Merge sub-run states by contract priority and exit with the merged code. */
 export function finish(subruns) {
-  const verdict = combine(subruns.map((s) => s.status));
-  console.log(JSON.stringify({ stage: "gate-done", verdict, subruns }));
-  return exitCodeFor(verdict);
+  const { raw, decision } = dualVerdict(subruns.map((subrun, index) => ({ id: index, ...subrun })));
+  console.log(JSON.stringify({ stage: "gate-done", verdict: raw.status, raw, decision, subruns }));
+  return raw.exitCode;
+}
+
+export function requestedCases(argv) {
+  const firstOption = argv.findIndex((arg) => arg.startsWith("--"));
+  const ids = firstOption < 0 ? argv : argv.slice(0, firstOption);
+  const poseIndex = argv.indexOf("--poses");
+  const poses = poseIndex < 0 ? null : argv[poseIndex + 1].split(",");
+  const smoke = argv.includes("--smoke");
+  return new Map(ids.map((id) => {
+    const file = resolve(REPO_ROOT, "validation/labs/proving-ground", id, "pg.case.json");
+    const definition = JSON.parse(readFileSync(file, "utf8"));
+    if (definition.id !== id) throw new Error("case identity mismatch: " + id);
+    return [id, selectPoses(definition, { poses, smoke }).flatMap(expectedResultIds)];
+  }));
+}
+
+function validCase(row, expected) {
+  if (!expected || !isDeepStrictEqual(row?.expected, expected) || !Array.isArray(row.items) ||
+      row.items.some((item) => typeof item?.id !== "string" || !STATES.includes(item.status))) return false;
+  const poses = summarize(row.items, expected);
+  return poses.status === row.verdict && poses.complete === row.complete &&
+    isDeepStrictEqual(poses.raw, row.raw) && isDeepStrictEqual(poses.sets, row.sets) &&
+    isDeepStrictEqual(poses.decision, row.decision);
+}
+
+export function caseResult(argv, code, report, plan) {
+  const status = statusForExitCode(code);
+  const result = { kind: "case", argv, code, status };
+  if (status === "ERROR") return result;
+  const cases = report?.cases;
+  if (report?.decision?.protocol !== DECISION_PROTOCOL || !Array.isArray(cases) ||
+      !cases.every((row) => validCase(row, plan.get(row?.caseId)))) {
+    return { ...result, decision: null, cases, reason: "missing or malformed case report" };
+  }
+  const evidence = summarize(cases.map(({ caseId, verdict, decision }) => ({ id: caseId, status: verdict, decision })), [...plan.keys()]);
+  if (report.raw?.status !== evidence.status || report.raw?.exitCode !== code || exitCodeFor(evidence.status) !== code ||
+      !isDeepStrictEqual(report.decision, evidence.decision)) {
+    return { ...result, decision: null, cases, evidence, reason: "case report does not match exit status or evidence" };
+  }
+  return { ...result, status: evidence.status, decision: evidence.decision, cases };
 }
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const runner = resolve(REPO_ROOT, "tools/diagnostics/run.mjs");
   const caseRun = (argv) => {
-    const code = run(argv);
-    return { kind: "case", argv: argv.slice(1), code, status: statusForExitCode(code) };
+    const plan = requestedCases(argv.slice(1));
+    const directory = mkdtempSync(resolve(tmpdir(), "eengine-gate-"));
+    const file = resolve(directory, "result.json");
+    try {
+      const code = run([...argv, "--gate-result", file]);
+      let report;
+      if (existsSync(file)) {
+        try { report = JSON.parse(readFileSync(file, "utf8")); } catch { report = null; }
+      }
+      return caseResult(argv.slice(1), code, report, plan);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   };
-  if (args.tier === "smoke") process.exit(finish([caseRun([runner, ...MAP.tiers.smoke.cases, ...MAP.tiers.smoke.args])]));
+  if (args.tier === "smoke") return finish([caseRun([runner, ...MAP.tiers.smoke.cases, ...MAP.tiers.smoke.args])]);
   if (args.tier === "full") {
     const subruns = [caseRun([runner, ...MAP.tiers.full.cases])];
     if (args.knobs) {
       const code = run([resolve(REPO_ROOT, "tools/diagnostics/knobs/sweep.mjs")]);
       subruns.push({ kind: "knobs", code, status: statusForExitCode(code) });
     }
-    process.exit(finish(subruns));
+    return finish(subruns);
   }
   const { files, source } = changedFiles(args);
   const { cases, checks, uncovered, byFile } = selectCases(files);
@@ -161,9 +215,9 @@ function main() {
   for (const c of cases.filter((x) => x.poses !== null)) subruns.push(caseRun([runner, c.id, "--poses", c.poses.join(",")]));
   for (const ch of checks) subruns.push(runCheck(ch));
   if (uncovered.length) subruns.push({ kind: "uncovered", files: uncovered, status: "UNCOVERED" });
-  process.exit(finish(subruns));
+  return finish(subruns);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
-  try { main(); } catch (e) { console.error(e?.stack ?? e); process.exit(3); }
+  try { process.exitCode = main() ?? 0; } catch (e) { console.error(e?.stack ?? e); process.exitCode = 3; }
 }

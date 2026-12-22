@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { combine } from "../verdict.mjs";
+import { dualVerdict } from "../verdict.mjs";
 
 /** Paths whose content changes what a diagnostics run measures (docs edits do not invalidate evidence). */
 export const RECEIPT_PATHS = Object.freeze(["engine", "examples", "tools", "validation", "package.json", "package-lock.json"]);
@@ -51,11 +51,13 @@ export function expectedResultIds(pose) {
 /**
  * Judge an item list against its expected id set. Missing ids are UNCOVERED, duplicated or unexpected ids are
  * INVALID. Every state keeps its own set; `complete` is true only when expected and actual sets are equal.
- * @param {Array<{id: string, status: string}>} items
- * @param {string[]} expected
+ * @param {Array<{id: string, status: string, decision?: object}>} items
+ * @param {string[] | null} expected
  */
 export function summarize(items, expected) {
-  const sets = { PASS: [], FAIL: [], INVALID: [], UNCOVERED: [], PENDING: [] };
+  const missingRequest = !Array.isArray(expected);
+  if (missingRequest) expected = items.map((item) => item.id);
+  const sets = { PASS: [], FAIL: [], INVALID: [], ERROR: [], UNCOVERED: [], PENDING: [] };
   const seen = new Map();
   for (const it of items) seen.set(it.id, (seen.get(it.id) ?? 0) + 1);
   const expectedSet = new Set(expected);
@@ -63,19 +65,31 @@ export function summarize(items, expected) {
   const duplicate = [...seen].filter(([, n]) => n > 1).map(([id]) => id);
   const unexpected = [...seen.keys()].filter((id) => !expectedSet.has(id));
   const reasons = {};
+  const entries = [];
   for (const it of items) {
     if (it.status === "INFO") throw new Error(`item ${it.id}: INFO is a check state, not an item state`);
     let s = it.status;
     if (duplicate.includes(it.id)) { s = "INVALID"; reasons[it.id] = "duplicated in the actual set"; }
     else if (unexpected.includes(it.id)) { s = "INVALID"; reasons[it.id] = "not in the expected set"; }
-    if (!(s in sets)) throw new Error(`item ${it.id}: unknown state ${JSON.stringify(s)}`);
+    if (!Object.hasOwn(sets, s)) throw new Error(`item ${it.id}: unknown state ${JSON.stringify(s)}`);
     if (!sets[s].includes(it.id)) sets[s].push(it.id);
+    entries.push({ id: it.id, status: s, decision: s === it.status ? it.decision : undefined });
   }
-  for (const id of missing) { sets.UNCOVERED.push(id); reasons[id] = "expected but not produced"; }
-  const all = [...items.map((it) => (duplicate.includes(it.id) || unexpected.includes(it.id) ? "INVALID" : it.status)), ...missing.map(() => "UNCOVERED")];
+  for (const id of missing) {
+    sets.UNCOVERED.push(id);
+    reasons[id] = "expected but not produced";
+    entries.push({ id, status: "UNCOVERED" });
+  }
+  if (missingRequest || expectedSet.size !== expected.length || expected.some((id) => typeof id !== "string" || !id.trim())) {
+    reasons._request = missingRequest ? "no requested pose set recorded" : "invalid or duplicate requested id";
+    entries.push({ id: "_request", status: "INVALID" });
+  }
+  const { raw, decision } = dualVerdict(entries);
   return {
-    status: combine(all),
-    complete: missing.length === 0 && duplicate.length === 0 && unexpected.length === 0,
+    status: raw.status,
+    raw,
+    decision,
+    complete: !reasons._request && missing.length === 0 && duplicate.length === 0 && unexpected.length === 0,
     expected: [...expected],
     actual: [...seen.keys()],
     missing,

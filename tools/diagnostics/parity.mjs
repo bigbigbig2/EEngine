@@ -15,7 +15,7 @@ import { join, resolve } from "node:path";
 import { REPO_ROOT, DEFAULT_CHROME } from "./browser/session.mjs";
 import { CARD_STATES, PHENOMENA_KEYS } from "./lib/phenomena.mjs";
 import { summarize } from "./lib/evidence-set.mjs";
-import { combine, exitCodeFor } from "./verdict.mjs";
+import { combine, exitCodeFor, parityDecision } from "./verdict.mjs";
 
 const MANIFEST = resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json");
 const CALIBRATION = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json");
@@ -159,6 +159,9 @@ export function judgeScorecard(card) {
   if (!card) {
     return { status: "PENDING", reasons: ["no scorecard for this pose (fill ab.html, export, re-run with --metrics-only --scorecard)"], notPass: [] };
   }
+  if (typeof card !== "object" || Array.isArray(card)) {
+    return { status: "INVALID", reasons: ["malformed scorecard"], notPass: [] };
+  }
   const reasons = [];
   const missing = PHENOMENA_KEYS.filter((k) => !(k in card));
   const unknown = Object.keys(card).filter((k) => !PHENOMENA_KEYS.includes(k));
@@ -282,9 +285,17 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
       checks.referenceTier = refState;
     }
     const status = combine(Object.values(checks));
+    let phenomena = { status: "UNCOVERED", reasons: ["missing required phenomenon evidence"], notPass: [] };
+    if (p.phenomena !== undefined) {
+      const evidence = p.phenomena;
+      phenomena = evidence?.protocol === "eengine-phenomena-v1" && evidence.poseId === p.id && evidence.items
+        ? judgeScorecard(evidence.items)
+        : { status: "INVALID", reasons: ["invalid phenomenon schema or pose identity"], notPass: [] };
+    }
     rows.push({
       id: p.id,
       status,
+      decision: parityDecision(checks, phenomena),
       pass: status === "PASS",
       jod: e.jod,
       flipMean: e.flipMean,
@@ -302,14 +313,9 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
   for (const inv of metrics.invalid ?? []) {
     rows.push({ id: inv.id, status: "INVALID", pass: false, reason: inv.reason });
   }
-  const items = rows.map((r) => ({ id: r.id, status: r.status }));
   const request = expected ?? metrics.requested ?? null;
-  const evidence = summarize(items, request ?? items.map((i) => i.id));
-  if (!request) {
-    evidence.status = combine([evidence.status, "INVALID"]);
-    evidence.reasons._request = "no requested pose set recorded (re-run compare-renderers or pass --poses)";
-  }
-  return { status: evidence.status, pass: evidence.status === "PASS", thresholds: parity, poses: rows, evidence };
+  const evidence = summarize(rows, request);
+  return { status: evidence.status, pass: evidence.status === "PASS", raw: evidence.raw, decision: evidence.decision, thresholds: parity, poses: rows, evidence };
 }
 
 async function main() {
@@ -409,6 +415,8 @@ async function main() {
   }
   log("gate", {
     status: g.status,
+    raw: g.raw,
+    decision: g.decision,
     pass: g.pass,
     sets: g.evidence.sets,
     missing: g.evidence.missing,

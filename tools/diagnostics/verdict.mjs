@@ -58,6 +58,70 @@ export function statusForExitCode(code) {
   return ERROR;
 }
 
+export const DECISION_PROTOCOL = "eengine-product-decision-v1";
+
+const perceptualScores = new Set(["jod", "flipMean", "flipMedian", "flipBelow01"]);
+
+export function parityDecision(checks, phenomena) {
+  const issues = [];
+  for (const key of ["jod", "flipMean", "flipBelow01", "displaySelfCheck"]) {
+    if (!Object.hasOwn(checks, key) || checks[key] === "INFO") issues.push({ key, status: "INVALID", reason: "required check missing" });
+  }
+  for (const [key, status] of Object.entries(checks)) {
+    if (status === "PASS" || status === "INFO") continue;
+    if (status === "FAIL" && perceptualScores.has(key)) {
+      issues.push({ key, status: "PENDING", reason: "perceptual score requires review" });
+    } else {
+      issues.push({ key, status });
+    }
+  }
+  if (phenomena.status !== "PASS") {
+    issues.push({ key: "phenomena", status: phenomena.status, reasons: phenomena.reasons, notPass: phenomena.notPass });
+  }
+  return {
+    protocol: DECISION_PROTOCOL,
+    status: issues.length ? combine(issues.map((issue) => issue.status)) : "PASS",
+    issues
+  };
+}
+
+export function dualVerdict(entries) {
+  const rawStatus = combine(entries.map((entry) => entry.status));
+  const issues = [];
+  for (const { id, status, decision, code } of entries) {
+    if (code !== undefined && code !== exitCodeFor(status)) {
+      issues.push({ id, status: "INVALID", reason: "exit code and raw status disagree" });
+    }
+    if (decision === undefined) {
+      if (status === "PASS") issues.push({ id, status: "PENDING", reason: "raw result only" });
+      else issues.push({ id, status });
+      continue;
+    }
+    const details = decision?.issues;
+    if (decision?.protocol !== DECISION_PROTOCOL || !Array.isArray(details) ||
+        !details.every((issue) => PRIORITY.includes(issue?.status) && issue.status !== "PASS") ||
+        decision.status !== (details.length ? combine(details.map((issue) => issue.status)) : "PASS")) {
+      issues.push({ id, status: "INVALID", reason: "unknown or inconsistent decision schema" });
+      continue;
+    }
+    if (status !== "PASS" && status !== "FAIL" && !details.some((issue) => issue.status === status)) issues.push({ id, status });
+    if (status === "FAIL" && !details.some((issue) => issue.status === "FAIL" ||
+        (issue.status === "PENDING" && perceptualScores.has(issue.key)))) {
+      issues.push({ id, status: "FAIL", reason: "unexplained raw failure" });
+    }
+    for (const detail of details) issues.push({ ...detail, id: detail.id === undefined ? id : [id, detail.id].flat() });
+  }
+  if (!entries.length) issues.push({ status: "UNCOVERED", reason: "empty selection" });
+  return {
+    raw: { status: rawStatus, exitCode: exitCodeFor(rawStatus) },
+    decision: {
+      protocol: DECISION_PROTOCOL,
+      status: issues.length ? combine(issues.map((issue) => issue.status)) : "PASS",
+      issues
+    }
+  };
+}
+
 /** Evidence validity gates: run before thresholds so a broken capture cannot pass. */
 export function validityChecks({ surface, oracleStats, channels }) {
   const reasons = [];

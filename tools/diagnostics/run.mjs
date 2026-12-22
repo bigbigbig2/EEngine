@@ -29,7 +29,7 @@ import { detectShadowEdges } from "./detectors/shadow-edge.mjs";
 import { reconstructSurface } from "./oracles/surface.mjs";
 import { analyticSunVisibility } from "./oracles/t0-analytic-shadow.mjs";
 import { buildPanels, writeCrop, writeOverview, writeReport } from "./report.mjs";
-import { combine, evaluateMetrics, exitCodeFor, validityChecks } from "./verdict.mjs";
+import { dualVerdict, evaluateMetrics, validityChecks } from "./verdict.mjs";
 import { buildReceipt, expectedResultIds, receiptMismatch, selectPoses, summarize } from "./lib/evidence-set.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { resamplePlane } from "./lib/resample.mjs";
@@ -46,6 +46,7 @@ function parseArgs(argv) {
     else if (a === "--settle") out.settle = Number(argv[++i]);
     else if (a === "--render-scale") out.renderScale = Number(argv[++i]);
     else if (a === "--resume") out.resume = argv[++i];
+    else if (a === "--gate-result") out.gateResult = argv[++i];
     else if (!a.startsWith("--")) out.caseIds.push(a);
     else throw new Error(`unknown option ${a}`);
   }
@@ -546,7 +547,8 @@ async function runCase(session, caseId, args) {
   }
   ledger.run.consoleErrors = session.consoleErrors.slice(errorsBefore, errorsBefore + 50);
   ledger.run.wallMs = priorWallMs + (Date.now() - t0);
-  ledger.evidence = summarize(ledger.poses.map((p) => ({ id: p.id, status: p.verdict.status })), expected);
+  const items = ledger.poses.map((pose) => ({ id: pose.id, status: pose.verdict.status }));
+  ledger.evidence = summarize(items, expected);
   ledger.verdict = ledger.evidence.status;
   ledger.seeds = seedSummary(caseDef, ledger);
   ledger.attribution = attributionSummary(ledger);
@@ -554,9 +556,10 @@ async function runCase(session, caseId, args) {
   ledger.physical = physicalSummary(ledger);
   writeReport(outDir, ledger);
   writeFileSync(resolve(REPO_ROOT, ".local/diagnostics", `${caseId}${args.smoke ? "-smoke" : ""}-latest.json`), JSON.stringify({ dir: outDir, verdict: ledger.verdict, at: ledger.run.startedAt }, null, 2));
-  const { sets, missing, duplicate, unexpected, complete } = ledger.evidence;
-  log("case", { case: caseId, verdict: ledger.verdict, complete, sets, missing, duplicate, unexpected, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), seeds: ledger.seeds, attribution: ledger.attribution, temporal: ledger.temporal, physical: ledger.physical });
-  return { caseId, verdict: ledger.verdict, complete, sets, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), attribution: ledger.attribution, seeds: ledger.seeds, physical: ledger.physical };
+  const { raw, decision, sets, missing, duplicate, unexpected, complete } = ledger.evidence;
+  const result = { caseId, verdict: ledger.verdict, raw, decision, complete, sets, expected, wallMs: ledger.run.wallMs, report: join(outDir, "report.html"), attribution: ledger.attribution, seeds: ledger.seeds, physical: ledger.physical };
+  log("case", { case: caseId, ...result, missing, duplicate, unexpected, temporal: ledger.temporal });
+  return { ...result, items };
 }
 
 /** T1 evidence quality (round trip) and pooled owners per seed defect. */
@@ -629,10 +632,12 @@ async function main() {
     lock.release();
   }
   const wallMs = Date.now() - t0;
-  const verdict = combine(results.map((r) => r.verdict));
+  const { raw, decision } = dualVerdict(results.map(({ caseId, verdict, decision }) => ({ id: caseId, status: verdict, decision })));
   const budget = args.smoke ? { budgetMs: SMOKE_BUDGET_MS, withinBudget: wallMs <= SMOKE_BUDGET_MS } : {};
-  log("done", { verdict, wallMs, ...budget, cases: results });
-  process.exitCode = exitCodeFor(verdict);
+  const report = { verdict: raw.status, raw, decision, wallMs, ...budget, cases: results };
+  if (args.gateResult) writeFileSync(args.gateResult, JSON.stringify(report), { flag: "wx" });
+  log("done", report);
+  process.exitCode = raw.exitCode;
 }
 
 /** Which seed defects this run reproduced: a seed is "reported" when any pose FAILs one of its checks. */

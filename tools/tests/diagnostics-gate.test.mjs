@@ -5,7 +5,9 @@ import { execFileSync, execSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { changedFiles, finish, ruleFor, rulesFor, selectCases } from "../diagnostics/gate.mjs";
+import { caseResult, changedFiles, finish, requestedCases, ruleFor, rulesFor, selectCases } from "../diagnostics/gate.mjs";
+import { summarize } from "../diagnostics/lib/evidence-set.mjs";
+import { DECISION_PROTOCOL, dualVerdict } from "../diagnostics/verdict.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const map = JSON.parse(readFileSync(resolve(ROOT, "tools/diagnostics/source-map.json"), "utf8"));
@@ -116,12 +118,80 @@ test("sub-run merging keeps a FAIL visible next to an INVALID and never turns er
   assert.equal(quiet(() => finish([{ status: "PASS" }, { status: "PASS" }])), 0);
 });
 
+test("the parent fixes the requested live and settled frames independently of the runner", () => {
+  const argv = ["pg-seed-gi-lab", "--poses", "m-fast-pan"];
+  const plan = requestedCases(argv);
+  const expected = plan.get(argv[0]);
+  assert.deepEqual(expected, [20, 40, 60].flatMap((frame) => ["m-fast-pan@f" + frame, "m-fast-pan@f" + frame + "-settled"]));
+  const items = expected.map((id) => ({ id, status: "PASS" }));
+  const makeReport = (rows) => {
+    const evidence = summarize(rows, rows.map((item) => item.id));
+    return {
+      cases: [{ caseId: argv[0], verdict: evidence.status, items: rows, ...evidence }],
+      ...dualVerdict([{ id: argv[0], status: evidence.status, decision: evidence.decision }])
+    };
+  };
+  const full = makeReport(items);
+  assert.equal(caseResult(argv, 0, full, plan).decision.status, "PENDING");
+  const abbreviated = makeReport(items.slice(0, -1));
+  assert.equal(abbreviated.raw.status, "PASS");
+  assert.equal(caseResult(argv, 0, abbreviated, plan).decision, null);
+  const forged = structuredClone(full);
+  forged.cases[0].decision.issues[0].id = "other-frame";
+  forged.decision.issues[0].id = [argv[0], "other-frame"];
+  assert.equal(caseResult(argv, 0, forged, plan).decision, null);
+});
+
+test("gate joins the requested cases with their decisions without changing the raw process exit", () => {
+  const argv = ["room", "garden", "--smoke"];
+  const plan = new Map([["room", ["motion@f7"]], ["garden", ["motion@f7"]]]);
+  const joinReport = (code, report) => caseResult(argv, code, report, plan);
+  const cases = ["room", "garden"].map((caseId) => {
+    const pose = { id: "motion@f7", status: caseId === "room" ? "PASS" : "FAIL" };
+    const evidence = summarize([pose], [pose.id]);
+    return { caseId, verdict: evidence.status, items: [pose], ...evidence };
+  });
+  const report = { cases, ...dualVerdict(cases.map(({ caseId, verdict, decision }) => ({ id: caseId, status: verdict, decision }))) };
+  const capture = (subrun) => {
+    let output;
+    const code = quiet(() => {
+      console.log = (line) => { output = JSON.parse(line); };
+      return finish([subrun]);
+    });
+    assert.equal(code, subrun.code);
+    assert.equal(output.raw.exitCode, code);
+    return output;
+  };
+  const done = capture(joinReport(1, report));
+  assert.equal(done.decision.status, "FAIL");
+  assert.deepEqual(done.decision.issues.find((issue) => issue.status === "FAIL").id, [0, "garden", "motion@f7"]);
+  assert.equal(capture(joinReport(0, null)).decision.status, "INVALID");
+  assert.equal(capture(joinReport(0, report)).decision.status, "INVALID");
+  assert.equal(capture(joinReport(1, { ...report, cases: cases.slice(0, 1) })).decision.status, "INVALID");
+  assert.equal(capture(joinReport(1, { ...report, decision: { protocol: "unknown" } })).decision.status, "INVALID");
+  const lostPose = structuredClone(report);
+  lostPose.cases[1].sets.FAIL = [];
+  assert.equal(capture(joinReport(1, lostPose)).decision.status, "INVALID");
+  const lostIssue = structuredClone(report);
+  lostIssue.decision.issues.pop();
+  assert.equal(capture(joinReport(1, lostIssue)).decision.status, "INVALID");
+  assert.equal(capture(joinReport(3, null)).decision.status, "ERROR");
+  const complete = { protocol: DECISION_PROTOCOL, status: "PASS", issues: [] };
+  const items = [{ id: "hall", status: "PASS", decision: complete }];
+  const good = { raw: { status: "PASS", exitCode: 0 }, decision: complete, cases: [{ caseId: "room", verdict: "PASS", items, ...summarize(items, ["hall"]) }] };
+  assert.equal(capture(caseResult(["room", "--poses", "hall"], 0, good, new Map([["room", ["hall"]]]))).decision.status, "PASS");
+  assert.equal(capture(joinReport(0, good)).decision.status, "INVALID");
+  assert.equal(capture({ status: "PASS", code: 0 }).decision.status, "PENDING");
+});
+
 test("CLI: layer on an uncovered file exits 4 without running anything; plan lists the gap", () => {
   const layer = spawnSync(process.execPath, [GATE, "layer", "--files", "tools/x.mjs"], { cwd: ROOT, encoding: "utf8" });
   assert.equal(layer.status, 4, layer.stderr);
   assert.ok(!layer.stdout.includes("\"gate-run\""), "nothing was spawned");
   const done = layer.stdout.split(/\r?\n/).map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((j) => j?.stage === "gate-done");
   assert.equal(done.verdict, "UNCOVERED");
+  assert.deepEqual(done.raw, { status: "UNCOVERED", exitCode: 4 });
+  assert.equal(done.decision.status, "UNCOVERED");
   const plan = spawnSync(process.execPath, [GATE, "plan", "--files", "tools/x.mjs,engine/src/shaders/sssr/sssr_temporal.ts"], { cwd: ROOT, encoding: "utf8" });
   assert.equal(plan.status, 0, plan.stderr);
   const p = JSON.parse(plan.stdout.split(/\r?\n/).find((l) => l.includes("\"gate-plan\"")));

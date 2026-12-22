@@ -364,6 +364,7 @@ def collect_poses(summary, root, metrics_fn, labels):
             "display": entry.get("display"),
             "convergence": entry.get("convergence"),
             "warnings": entry.get("warnings", []),
+            **({"phenomena": entry["phenomena"]} if "phenomena" in entry else {}),
         })
     return poses, invalid
 
