@@ -101,9 +101,9 @@ async function collectCoreShaders() {
     () => microVisMod.microVisAttrInterpolateShader({ bankCount: 4, wind: true }).source
   );
   await safeAdd(
-    "card_g_tile_closure_compact_mixed",
+    "card_g_tile_closure_wave_plan",
     "surface",
-    () => closurePoolMod.TILE_CLOSURE_COMPACT_MIXED_WGSL
+    () => closurePoolMod.TILE_CLOSURE_WAVE_PLAN_WGSL
   );
   await safeAdd(
     "card_g_tile_closure_pre_alloc",

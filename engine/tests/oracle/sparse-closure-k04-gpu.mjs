@@ -17,13 +17,14 @@ import {
   CLOSURE_PIXEL_FLAG_TRANSLUCENCY,
   CLOSURE_TILE_FLAG_CANOPY,
   CLOSURE_TILE_FLAG_COAT,
-  CLOSURE_TILE_FLAG_DIRECT_64,
   CLOSURE_TILE_FLAG_EMISSIVE,
   CLOSURE_TILE_FLAG_EON,
   CLOSURE_TILE_FLAG_SLAB2,
   CLOSURE_TILE_FLAG_TRANSLUCENCY,
-  SPARSE_CLOSURE_CTRL_INDIRECT_BYTE_OFFSET,
   SPARSE_CLOSURE_CTRL_META_WORDS,
+  SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
+  SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS,
+  SPARSE_CLOSURE_DEFAULT_MAX_STORAGE_BYTES,
   SPARSE_CLOSURE_DISPATCH_X_STRIDE,
   SPARSE_CLOSURE_POOL_CODEC_WGSL,
   SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL,
@@ -32,7 +33,12 @@ import {
   SPARSE_CLOSURE_POOL_READ_WGSL,
   SPARSE_CLOSURE_POOL_WRITE_WGSL,
   SPARSE_CLOSURE_TILE_HEADER_WORDS,
-  TILE_CLOSURE_COMPACT_MIXED_WGSL,
+  SPARSE_CLOSURE_WAVE_CLEAR_INDIRECT_OFFSET,
+  SPARSE_CLOSURE_WAVE_INDIRECT_BYTES,
+  SPARSE_CLOSURE_WAVE_PLAN_INDIRECT_OFFSET,
+  SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET,
+  TILE_CLOSURE_WAVE_PLAN_WGSL,
+  TILE_CLOSURE_WAVE_PREPARE_WGSL,
   planSparseTileClosurePool,
   sparseClosureCtrlInitWords,
   sparseClosurePoolMetaWords
@@ -41,6 +47,7 @@ import { DEFERRED_CODEC_WGSL } from "../../.test-dist/shaders/deferred_surface_r
 import { auditSparseTileClosurePool } from "../../../tools/diagnostics/detectors/surface-closure-pso.mjs";
 
 const round4 = (v) => Number(v.toFixed(4));
+const MiB = 1024 * 1024;
 
 function getViewState(renderer, view = null) {
   if (view) {
@@ -109,7 +116,6 @@ async function readTargetRgba8(device, texture) {
     for (let x = 0; x < w; x++) {
       const s = srcRow + x * 4;
       const d = dstRow + x * 4;
-      // bgra8unorm -> rgba8
       rgba[d] = raw[s + 2];
       rgba[d + 1] = raw[s + 1];
       rgba[d + 2] = raw[s];
@@ -173,19 +179,38 @@ function createPoolAndCtrl(device, plan, labelPrefix) {
   new Uint32Array(ctrl.getMappedRange(0, SPARSE_CLOSURE_CTRL_META_WORDS * 4)).set(sparseClosureCtrlInitWords(plan));
   ctrl.unmap();
 
-  const indirect = device.createBuffer({
-    label: `${labelPrefix}/indirect`,
-    size: 16,
-    usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+  const waveIndirect = device.createBuffer({
+    label: `${labelPrefix}/waveIndirect`,
+    size: SPARSE_CLOSURE_WAVE_INDIRECT_BYTES,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
   });
 
-  return { pool, ctrl, indirect };
+  return { pool, ctrl, waveIndirect };
 }
 
 function encodeClearPool(encoder, pool, ctrl, plan) {
   encoder.clearBuffer(ctrl, 0, 16);
   encoder.clearBuffer(ctrl, SPARSE_CLOSURE_CTRL_META_WORDS * 4, plan.ctrlHeadClearBytes);
   encoder.clearBuffer(pool, SPARSE_CLOSURE_POOL_META_BYTES, plan.headerClearBytes);
+}
+
+async function createWavePipelines(device) {
+  const prepMod = device.createShaderModule({ label: "k04/wave-prep", code: TILE_CLOSURE_WAVE_PREPARE_WGSL });
+  const planMod = device.createShaderModule({ label: "k04/wave-plan", code: TILE_CLOSURE_WAVE_PLAN_WGSL });
+  for (const [label, mod] of [["k04/wave-prep", prepMod], ["k04/wave-plan", planMod]]) {
+    const info = await mod.getCompilationInfo();
+    const errs = info.messages.filter((m) => m.type === "error");
+    if (errs.length > 0) {
+      throw new Error(`${label} WGSL errors:\n` + errs.map((e) => `L${e.lineNum}:${e.linePos} ${e.message}`).join("\n"));
+    }
+  }
+  const [prepare, finalize, clearPrev, planSpill] = await Promise.all([
+    device.createComputePipelineAsync({ layout: "auto", compute: { module: prepMod, entryPoint: "prepare_wave_clear_indirect" } }),
+    device.createComputePipelineAsync({ layout: "auto", compute: { module: prepMod, entryPoint: "finalize_wave_tile_indirect" } }),
+    device.createComputePipelineAsync({ layout: "auto", compute: { module: planMod, entryPoint: "clear_prev_wave_headers" } }),
+    device.createComputePipelineAsync({ layout: "auto", compute: { module: planMod, entryPoint: "plan_spill_wave" } })
+  ]);
+  return { prepare, finalize, clearPrev, planSpill };
 }
 
 /**
@@ -207,7 +232,7 @@ fn k04_pixel_spec(px: vec2u, width: u32, height: u32) -> K04PixelSpec {
   }
   let tx = px.x >> 3u;
   let ty = px.y >> 3u;
-  let zone = (tx & 1u) | ((ty & 1u) << 1u); // 0=uniform SW, 1=3-bin mixed SW, 2=prealloc+mixed+neutral, 3=fragment fast+fallback
+  let zone = (tx & 1u) | ((ty & 1u) << 1u); // 0=uniform SW, 1=3-bin mixed SW, 2=prealloc+spill-merge+neutral, 3=fragment fast+spill
   let bit = ((px.y & 7u) << 3u) | (px.x & 7u);
   // Zone 2 every 8th pixel is dynamically neutral (has_s1=false) even when pre-allocated!
   if (zone == 2u && (bit & 7u) == 7u) {
@@ -216,7 +241,6 @@ fn k04_pixel_spec(px: vec2u, width: u32, height: u32) -> K04PixelSpec {
   let pid = px.y * width + px.x + 1u;
   let h1 = pid * 1664525u + 1013904223u;
   let h2 = (pid ^ 0x5bd1e995u) * 2246822519u;
-  // Every active pixel exercises Slab 1; 75% also exercise Slab 2 (far above old 37.5% cap!).
   let has_s2 = ((px.x + px.y * 3u) & 3u) != 0u;
   let pflags =
     ${CLOSURE_PIXEL_FLAG_EMISSIVE}u |
@@ -231,7 +255,6 @@ fn k04_pixel_spec(px: vec2u, width: u32, height: u32) -> K04PixelSpec {
     ${CLOSURE_TILE_FLAG_CANOPY}u |
     ${CLOSURE_TILE_FLAG_EON}u |
     select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u | ${CLOSURE_TILE_FLAG_TRANSLUCENCY}u, has_s2);
-  // Construct exact Slab 1 vec4u with unique per-pixel identity in all 4 words + non-zero pflags in w2[31:24].
   let coat_r_u8 = 16u + (h1 & 239u);
   let s1 = vec4u(
     (h1 & 0x07ffffffu) | 0x08000000u,
@@ -253,381 +276,765 @@ fn k04_pixel_spec(px: vec2u, width: u32, height: u32) -> K04PixelSpec {
 }
 `;
 
-async function runLabDenseParity(device) {
-  // 768 x 512 = 393,216 pixels (> 300k old threshold!), 96 x 64 = 6,144 tiles.
-  const width = 768;
-  const height = 512;
-  const pixels = width * height;
-  const plan = planSparseTileClosurePool(width, height, true, true);
-  assert.equal(plan.slab1Cap, plan.tileCount * 64);
-  assert.equal(plan.slab2Cap, plan.tileCount * 64);
-  assert.equal(plan.mixedNodesCap, 0);
-  assert.equal(plan.mixedTilesCap, plan.tileCount);
+/**
+ * PART 1: Pure-POPC + Count-Prefix Wave Spill Dense Parity across all 4 zones (`768x512 = 393,216` px)
+ * inside a true sparse 12.5% pool (~1.8 MiB, 8 waves on Frame 1!).
+ * Verifies every pixel's Slab 1, Slab 2, pure-POPC coat roughness reader, zero double-resolution,
+ * and zero dropped pixels against exact dense reference.
+ */
+async function runLabDenseParity(device, wavePipes) {
+  const WIDTH = 768;
+  const HEIGHT = 512;
+  const PIXELS = WIDTH * HEIGHT;
+  const plan = planSparseTileClosurePool(WIDTH, HEIGHT, true, true);
+  assert.ok(plan.slab1Cap < PIXELS, "must use truly sparse per-wave pool");
+  assert.ok(plan.maxWaves >= 8, `expected multi-wave plan, got maxWaves=${plan.maxWaves}`);
 
-  const { pool, ctrl, indirect } = createPoolAndCtrl(device, plan, "k04-dense");
-  const denseS1 = device.createBuffer({
-    label: "k04-dense/s1",
-    size: pixels * 16,
+  const { pool, ctrl, waveIndirect } = createPoolAndCtrl(device, plan, "k04-lab");
+  const paramsBuf = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    mappedAtCreation: true
+  });
+  new Uint32Array(paramsBuf.getMappedRange()).set([WIDTH, HEIGHT, plan.tilesX, plan.tilesY]);
+  paramsBuf.unmap();
+
+  // Per-pixel resolved counter (1 word/pixel) to prove EVERY pixel resolves EXACTLY ONCE across waves!
+  const seenBuf = device.createBuffer({
+    size: PIXELS * 4,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
   });
-  const denseS2 = device.createBuffer({
-    label: "k04-dense/s2",
-    size: pixels * 16,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-  });
-  const stats = device.createBuffer({
-    label: "k04-dense/stats",
+  // Counters: [0]=s1_mismatch, [1]=s2_mismatch, [2]=coat_r_mismatch, [3]=neutral_mismatch,
+  //           [4]=resolved_s1, [5]=resolved_s2, [6]=double_resolved, [7]=missing_active
+  const statsBuf = device.createBuffer({
     size: 32,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
   });
-  const paramsBuf = device.createBuffer({
-    label: "k04-dense/params",
-    size: 16,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-  });
-  const fragTarget = device.createTexture({
-    label: "k04-dense/frag-dummy",
-    size: [width, height],
-    format: "rgba8unorm",
-    usage: GPUTextureUsage.RENDER_ATTACHMENT
-  });
 
-  // 1) Dense reference + Zone 0 (Uniform SW) + Zone 1 (3-bin Mixed SW) + Zone 2 (Pre-alloc + Mixed merge + Neutral)
-  const swWriteWgsl = /* wgsl */ `
+  const wgsl = /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
 ${SPARSE_CLOSURE_POOL_WRITE_WGSL}
-${K04_SYNTHETIC_PIXELS_WGSL}
-
-@group(0) @binding(0) var<uniform> params: vec4u; // (width, height, pass_mode, bin_id)
-@group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<vec4u>;
-@group(0) @binding(2) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
-@group(0) @binding(3) var<storage, read_write> dense_s1: array<vec4u>;
-@group(0) @binding(4) var<storage, read_write> dense_s2: array<vec4u>;
-
-@compute @workgroup_size(64)
-fn write_sw(
-  @builtin(workgroup_id) group: vec3u,
-  @builtin(local_invocation_index) lane: u32
-) {
-  let width = params.x;
-  let height = params.y;
-  let pass_mode = params.z;
-  let bin_id = params.w;
-  let px = vec2u(group.x * 8u + (lane & 7u), group.y * 8u + (lane >> 3u));
-  let tx = group.x;
-  let ty = group.y;
-  let zone = (tx & 1u) | ((ty & 1u) << 1u);
-  let spec = k04_pixel_spec(px, width, height);
-
-  if (pass_mode == 0u) {
-    // Write exact dense reference for ALL zones + Zone 0 uniform SW tiles + Zone 2 first half (uniform pre-populate).
-    if (px.x < width && px.y < height) {
-      let idx = px.y * width + px.x;
-      dense_s1[idx] = select(vec4u(0u), spec.s1, spec.has_s1);
-      dense_s2[idx] = select(vec4u(0u), spec.s2, spec.has_s1 && spec.has_s2);
-    }
-    let write_z0 = zone == 0u;
-    let write_z2_first = zone == 2u && lane < 32u;
-    // Zone 2 also pre-allocates the neutral pixel (bit 7, 15, 23, 31) with zero slab1 via direct header?
-    // Even stronger: Zone 2 uniform writes lanes < 32 (including real extended pixels), and pass_mode 2 merges lanes >= 32!
-    let emit_here = (write_z0 || write_z2_first) && spec.has_s1;
-    let is_uniform = write_z0 || write_z2_first;
-    // Note: for Zone 3 (fragment test), also pre-allocate EVEN rows of Zone 3 tiles with Direct-64 header (minus Slab 2 on lane 0 to test s2_prealloc fallback!).
-    if (zone == 3u) {
-      if (lane == 0u) {
-        let tile_idx = ty * (width >> 3u) + tx;
-        let base_slot = tile_idx * 64u;
-        // Pre-allocate bits 0..31 in Slab 1, bits 1..31 in Slab 2 (deliberately omit bit 0 from Slab 2 to test fragment s2_prealloc fallback!)
-        // Also pre-allocate bit 32 as a dynamically-neutral slot that fragment will zero!
-        let m1_lo = 0xffffffffu;
-        let m1_hi = 0u;
-        let m2_lo = 0xfffffffeu;
-        let m2_hi = 0u;
-        let h_v4 = 4u + tile_idx * 2u;
-        let tf = ${CLOSURE_TILE_FLAG_EMISSIVE}u | ${CLOSURE_TILE_FLAG_COAT}u | ${CLOSURE_TILE_FLAG_SLAB2}u | ${CLOSURE_TILE_FLAG_DIRECT_64}u;
-        deferred_closure_pool[h_v4] = vec4u(m1_lo, m1_hi, base_slot, tf);
-        deferred_closure_pool[h_v4 + 1u] = vec4u(m2_lo, m2_hi, base_slot, ${CLOSURE_TILE_FLAG_DIRECT_64}u);
-        atomicAdd(&deferred_closure_ctrl[0u], 32u);
-        atomicAdd(&deferred_closure_ctrl[1u], 31u);
-      }
-      return;
-    }
-    closure_pool_emit_workgroup(lane, is_uniform, px, emit_here, spec.has_s2, spec.tflags, spec.s1, spec.s2);
-    return;
-  }
-
-  if (pass_mode == 1u) {
-    // Zone 1: 3-bin mixed SW tiles (bin_id in 0..2), 100% of Zone 1 tiles are mixed (~98,304 pixels > 25x old 1% cap!)
-    let emit_here = zone == 1u && ((px.x + px.y) % 3u) == bin_id && spec.has_s1;
-    closure_pool_emit_workgroup(lane, false, px, emit_here, spec.has_s2, spec.tflags, spec.s1, spec.s2);
-    return;
-  }
-
-  if (pass_mode == 2u) {
-    // Zone 2 second half (lanes >= 32): merges wait-free mixed pixels onto existing Direct-64 uniform header!
-    let emit_here = zone == 2u && lane >= 32u && spec.has_s1;
-    closure_pool_emit_workgroup(lane, false, px, emit_here, spec.has_s2, spec.tflags, spec.s1, spec.s2);
-  }
-}
-`;
-
-  // 2) Fragment writer pass for Zone 3 (exercises BOTH pre-allocated Direct-64 fast path AND wait-free mixed fallback + s2_prealloc fallback!)
-  const fragWriteWgsl = /* wgsl */ `
-${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_CODEC_WGSL}
 ${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL}
 ${K04_SYNTHETIC_PIXELS_WGSL}
 
-@group(0) @binding(0) var<uniform> params: vec4u;
+struct LabParams { width: u32, height: u32, tiles_x: u32, tiles_y: u32 }
+@group(0) @binding(0) var<uniform> params: LabParams;
 @group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(2) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
-  let pos = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-  return vec4f(pos[vid], 0.0, 1.0);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag_pos: vec4f) -> @location(0) vec4f {
-  let px = vec2u(frag_pos.xy);
-  let tx = px.x >> 3u;
-  let ty = px.y >> 3u;
-  let zone = (tx & 1u) | ((ty & 1u) << 1u);
-  if (zone == 3u) {
-    let spec = k04_pixel_spec(px, params.x, params.y);
-    closure_pool_write_fragment(px, spec.has_s1, spec.has_s2, spec.tflags, spec.s1, spec.s2);
-  }
-  return vec4f(0.0, 0.0, 0.0, 1.0);
-}
-`;
-
-  // 3) Reader parity verifier using PRODUCTION SPARSE_CLOSURE_POOL_READ_WGSL + direct coat roughness consumer check!
-  const verifyWgsl = /* wgsl */ `
-${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
-
-@group(0) @binding(0) var<uniform> params: vec4u;
-@group(0) @binding(1) var<storage, read> deferred_closure_pool: array<vec4u>;
-@group(0) @binding(2) var<storage, read> dense_s1: array<vec4u>;
-@group(0) @binding(3) var<storage, read> dense_s2: array<vec4u>;
+@group(0) @binding(3) var<storage, read_write> seen: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
 
-fn direct_or_popc_coat_r_check(pixel: vec2u) -> f32 {
+// Pure POPC coat roughness reader (matching inline_vbao.ts & opaque_deferred_lighting.ts — ZERO bit31 Direct-64!).
+fn verify_popc_coat_roughness(pixel: vec2u) -> f32 {
   let meta0 = deferred_closure_pool[0u];
-  let tiles_x = meta0.x;
-  let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
+  let tile_idx = (pixel.y >> 3u) * meta0.x + (pixel.x >> 3u);
   let h_v4 = 4u + tile_idx * 2u;
   let h0 = deferred_closure_pool[h_v4];
-  if ((h0.w & 0x7fffffffu) == 0u) { return 0.36; }
+  if (h0.w == 0u) { return -1.0; }
   let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
-  if (!closure_mask_has_bit(h0.x, h0.y, bit)) { return 0.36; }
-  let is_direct = (h0.w & ${CLOSURE_TILE_FLAG_DIRECT_64}u) != 0u;
-  let idx1 = h0.z + select(closure_popc_before(h0.x, h0.y, bit), bit, is_direct);
+  if (!closure_mask_has_bit(h0.x, h0.y, bit)) { return -1.0; }
+  let idx1 = h0.z + closure_popc_before(h0.x, h0.y, bit);
   let s1 = deferred_closure_pool[(meta0.w >> 2u) + idx1];
-  if (((s1.z >> 24u) & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) { return 0.36; }
+  if (((s1.z >> 24u) & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) { return -1.0; }
   let enc = unpack4x8unorm(s1.y).y;
   return max(0.002, enc * enc);
 }
 
+// Wave 0: Zone 2 partial PreAlloc (even bits only) + Zone 3 fragment PreAlloc (full tile) via pure POPC!
 @compute @workgroup_size(8, 8)
-fn verify_dense(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= params.x || gid.y >= params.y) { return; }
-  let idx = gid.y * params.x + gid.x;
-  let ref_s1 = dense_s1[idx];
-  let ref_s2 = dense_s2[idx];
-  let exp_valid1 = ((ref_s1.z >> 24u) & 255u) != 0u;
-  let exp_valid2 = exp_valid1 && (((ref_s1.z >> 24u) & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u);
-
-  let got1 = closure_pool_load_slab1(gid.xy);
-  let got2 = closure_pool_load_slab2(got1);
-
-  if (exp_valid1) {
-    atomicAdd(&stats[0u], 1u);
-    if (!got1.valid || any(got1.slab1 != ref_s1)) {
-      atomicAdd(&stats[2u], 1u); // s1 mismatch
-    } else {
-      let coat_r_direct = direct_or_popc_coat_r_check(gid.xy);
-      let ref_enc = unpack4x8unorm(ref_s1.y).y;
-      let ref_r = max(0.002, ref_enc * ref_enc);
-      if (abs(coat_r_direct - ref_r) > 1.0e-5) {
-        atomicAdd(&stats[5u], 1u); // half_gi/vbao direct coat_r mismatch
+fn wave0_prealloc(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let zone = (g.x & 1u) | ((g.y & 1u) << 1u);
+  if (zone != 2u && zone != 3u) { return; }
+  if (lane == 0u) {
+    let tile_idx = g.y * params.tiles_x + g.x;
+    let m1_lo = select(0x55555555u, 0xffffffffu, zone == 3u);
+    let m1_hi = select(0x55555555u, 0xffffffffu, zone == 3u);
+    let m2_lo = m1_lo;
+    let m2_hi = m1_hi;
+    let c1 = countOneBits(m1_lo) + countOneBits(m1_hi);
+    let c2 = countOneBits(m2_lo) + countOneBits(m2_hi);
+    let tf = ${CLOSURE_TILE_FLAG_EMISSIVE}u | ${CLOSURE_TILE_FLAG_COAT}u | ${CLOSURE_TILE_FLAG_SLAB2}u;
+    let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+    atomicStore(&deferred_closure_ctrl[st + 1u], m1_lo);
+    atomicStore(&deferred_closure_ctrl[st + 2u], m1_hi);
+    atomicStore(&deferred_closure_ctrl[st + 3u], m2_lo);
+    atomicStore(&deferred_closure_ctrl[st + 4u], m2_hi);
+    atomicStore(&deferred_closure_ctrl[st + 5u], tf);
+    let meta1 = deferred_closure_pool[1u];
+    var ok = false;
+    var b1 = 0u;
+    var b2 = 0u;
+    if (atomicLoad(&deferred_closure_ctrl[0u]) + c1 <= meta1.x && atomicLoad(&deferred_closure_ctrl[1u]) + c2 <= meta1.z) {
+      b1 = atomicAdd(&deferred_closure_ctrl[0u], c1);
+      if (b1 + c1 <= meta1.x) {
+        b2 = atomicAdd(&deferred_closure_ctrl[1u], c2);
+        if (b2 + c2 <= meta1.z) { ok = true; }
       }
     }
-  } else {
-    atomicAdd(&stats[4u], 1u); // expected neutral count
-    if (got1.valid) {
-      atomicAdd(&stats[2u], 1u); // false positive on neutral pixel
+    if (ok) {
+      let h_v4 = 4u + tile_idx * 2u;
+      deferred_closure_pool[h_v4] = vec4u(m1_lo, m1_hi, b1, tf);
+      deferred_closure_pool[h_v4 + 1u] = vec4u(m2_lo, m2_hi, b2, 0u);
+      atomicStore(&deferred_closure_ctrl[st], 1u);
+      atomicAdd(&deferred_closure_ctrl[16u], c1);
+      atomicAdd(&deferred_closure_ctrl[17u], c2);
+      atomicMax(&deferred_closure_ctrl[15u], 1u);
+      let w_slot = atomicAdd(&deferred_closure_ctrl[3u], 1u);
+      let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
+      atomicStore(&deferred_closure_ctrl[wt_base + w_slot], tile_idx);
+    } else {
+      closure_pool_enqueue_spill_tile(tile_idx, m1_lo, m1_hi, m2_lo, m2_hi, tf);
     }
   }
+}
 
-  if (exp_valid2) {
-    atomicAdd(&stats[1u], 1u);
-    if (!got2.valid || any(got2.slab2 != ref_s2)) {
-      atomicAdd(&stats[3u], 1u); // s2 mismatch
+// Wave 0 Zone 0: Uniform single-bin SW tiles (auto-spills to Wave 1+ when sparse pool fills!)
+@compute @workgroup_size(8, 8)
+fn wave0_zone0(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let zone = (g.x & 1u) | ((g.y & 1u) << 1u);
+  if (zone != 0u) { return; }
+  let px = g.xy * 8u + lid.xy;
+  let sp = k04_pixel_spec(px, params.width, params.height);
+  closure_pool_emit_workgroup(lane, true, px, sp.has_s1, sp.has_s2, sp.tflags, sp.s1, sp.s2);
+}
+
+// Wave 0 Zone 1 (3-bin mixed SW without PreAlloc) & Zone 2 (odd bits added to pre-allocated tile -> spill-merge!)
+@compute @workgroup_size(8, 8)
+fn wave0_mixed_bin0(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let zone = (g.x & 1u) | ((g.y & 1u) << 1u);
+  let px = g.xy * 8u + lid.xy;
+  let bit = (lid.y << 3u) | lid.x;
+  let is_active = (zone == 1u && (bit % 3u) == 0u) || (zone == 2u && (bit & 1u) == 0u);
+  let sp = k04_pixel_spec(px, params.width, params.height);
+  closure_pool_emit_workgroup(lane, false, px, is_active, is_active && sp.has_s2, sp.tflags, select(vec4u(0u), sp.s1, sp.has_s1), sp.s2);
+}
+
+@compute @workgroup_size(8, 8)
+fn wave0_mixed_bin1(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let zone = (g.x & 1u) | ((g.y & 1u) << 1u);
+  let px = g.xy * 8u + lid.xy;
+  let bit = (lid.y << 3u) | lid.x;
+  let is_active = (zone == 1u && (bit % 3u) == 1u) || (zone == 2u && (bit & 1u) == 1u);
+  let sp = k04_pixel_spec(px, params.width, params.height);
+  closure_pool_emit_workgroup(lane, false, px, is_active, is_active && sp.has_s2, sp.tflags, select(vec4u(0u), sp.s1, sp.has_s1), sp.s2);
+}
+
+@compute @workgroup_size(8, 8)
+fn wave0_mixed_bin2(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let zone = (g.x & 1u) | ((g.y & 1u) << 1u);
+  let px = g.xy * 8u + lid.xy;
+  let bit = (lid.y << 3u) | lid.x;
+  let is_active = zone == 1u && (bit % 3u) == 2u;
+  let sp = k04_pixel_spec(px, params.width, params.height);
+  closure_pool_emit_workgroup(lane, false, px, is_active, is_active && sp.has_s2, sp.tflags, select(vec4u(0u), sp.s1, sp.has_s1), sp.s2);
+}
+
+// Wave 0 Zone 3: Fragment writer (pre-allocated fast path + spill fallback)
+@compute @workgroup_size(8, 8)
+fn wave0_zone3_frag(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let zone = (g.x & 1u) | ((g.y & 1u) << 1u);
+  if (zone != 3u) { return; }
+  let px = g.xy * 8u + lid.xy;
+  let sp = k04_pixel_spec(px, params.width, params.height);
+  closure_pool_write_fragment(px, sp.has_s1, sp.has_s2, sp.tflags, sp.s1, sp.s2);
+}
+
+// Spill Wave w >= 1: Shade ONLY wave_tiles[] lock-free into pre-allocated pure-POPC slots!
+@compute @workgroup_size(64)
+fn wave_spill_shade(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let wave_count = atomicLoad(&deferred_closure_ctrl[3u]);
+  let linear_wg = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  let in_wave = linear_wg < wave_count;
+  var px = vec2u(0u);
+  var sp = K04PixelSpec(false, false, 0u, vec4u(0u), vec4u(0u));
+  if (in_wave) {
+    let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
+    let tile_idx = atomicLoad(&deferred_closure_ctrl[wt_base + linear_wg]);
+    px = vec2u((tile_idx % params.tiles_x) * 8u + (lane & 7u), (tile_idx / params.tiles_x) * 8u + (lane >> 3u));
+    sp = k04_pixel_spec(px, params.width, params.height);
+  }
+  closure_pool_emit_workgroup(lane, false, px, in_wave, in_wave && sp.has_s2, sp.tflags, select(vec4u(0u), sp.s1, sp.has_s1), sp.s2);
+}
+
+fn check_and_record_pixel(px: vec2u, is_spill_wave: bool) {
+  let tile_idx = (px.y >> 3u) * params.tiles_x + (px.x >> 3u);
+  let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+  // On Wave 0, skip any tile that was promoted to spill_pending (state == 2u) so it resolves ONCE on its spill wave!
+  if (!is_spill_wave && atomicLoad(&deferred_closure_ctrl[st]) == 2u) {
+    return;
+  }
+  let s1 = closure_pool_load_slab1(px);
+  let sp = k04_pixel_spec(px, params.width, params.height);
+  if (!sp.has_s1) {
+    if (s1.valid) {
+      atomicAdd(&stats[3u], 1u);
     }
-  } else if (got2.valid) {
+    return;
+  }
+  if (!s1.valid) {
+    return;
+  }
+  let p_idx = px.y * params.width + px.x;
+  let prev = atomicAdd(&seen[p_idx], 1u);
+  if (prev != 0u) {
+    atomicAdd(&stats[6u], 1u);
+  }
+  atomicAdd(&stats[4u], 1u);
+  if (any(s1.slab1 != sp.s1)) {
+    atomicAdd(&stats[0u], 1u);
+  }
+  let coat_r = verify_popc_coat_roughness(px);
+  let expected_enc = unpack4x8unorm(sp.s1.y).y;
+  let expected_r = max(0.002, expected_enc * expected_enc);
+  if (abs(coat_r - expected_r) > 1.0e-5) {
+    atomicAdd(&stats[2u], 1u);
+  }
+  let s2 = closure_pool_load_slab2(s1);
+  if (sp.has_s2) {
+    if (!s2.valid || any(s2.slab2 != sp.s2)) {
+      atomicAdd(&stats[1u], 1u);
+    } else {
+      atomicAdd(&stats[5u], 1u);
+    }
+  } else if (s2.valid) {
+    atomicAdd(&stats[1u], 1u);
+  }
+}
+
+@compute @workgroup_size(8, 8)
+fn wave0_resolve_verify(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= params.width || id.y >= params.height) { return; }
+  check_and_record_pixel(id.xy, false);
+}
+
+@compute @workgroup_size(64)
+fn wave_spill_resolve_verify(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let wave_count = atomicLoad(&deferred_closure_ctrl[3u]);
+  let linear_wg = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  if (linear_wg >= wave_count) { return; }
+  let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
+  let tile_idx = atomicLoad(&deferred_closure_ctrl[wt_base + linear_wg]);
+  let px = vec2u((tile_idx % params.tiles_x) * 8u + (lane & 7u), (tile_idx / params.tiles_x) * 8u + (lane >> 3u));
+  if (px.x >= params.width || px.y >= params.height) { return; }
+  check_and_record_pixel(px, true);
+}
+
+@compute @workgroup_size(8, 8)
+fn final_coverage_audit(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= params.width || id.y >= params.height) { return; }
+  let sp = k04_pixel_spec(id.xy, params.width, params.height);
+  let p_idx = id.y * params.width + id.x;
+  let cnt = atomicLoad(&seen[p_idx]);
+  if (sp.has_s1 && cnt != 1u) {
+    atomicAdd(&stats[7u], 1u);
+  } else if (!sp.has_s1 && cnt != 0u) {
     atomicAdd(&stats[3u], 1u);
   }
 }
 `;
 
-  const swLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const swPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [swLayout] }),
-    compute: { module: device.createShaderModule({ code: swWriteWgsl }), entryPoint: "write_sw" }
-  });
+  const mod = device.createShaderModule({ label: "k04-lab-wgsl", code: wgsl });
+  {
+    const info = await mod.getCompilationInfo();
+    const errs = info.messages.filter((m) => m.type === "error");
+    if (errs.length > 0) {
+      throw new Error("k04-lab-wgsl errors:\n" + errs.map((e) => `L${e.lineNum}:${e.linePos} ${e.message}`).join("\n"));
+    }
+  }
+  const makePipe = (entryPoint) => device.createComputePipelineAsync({ layout: "auto", compute: { module: mod, entryPoint } });
+  const [pPre, pZ0, pB0, pB1, pB2, pZ3, pWaveShade, pRes0, pWaveRes, pFinal] = await Promise.all([
+    makePipe("wave0_prealloc"),
+    makePipe("wave0_zone0"),
+    makePipe("wave0_mixed_bin0"),
+    makePipe("wave0_mixed_bin1"),
+    makePipe("wave0_mixed_bin2"),
+    makePipe("wave0_zone3_frag"),
+    makePipe("wave_spill_shade"),
+    makePipe("wave0_resolve_verify"),
+    makePipe("wave_spill_resolve_verify"),
+    makePipe("final_coverage_audit")
+  ]);
 
-  const fragLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "storage" } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "storage" } }
-    ]
-  });
-  const fragMod = device.createShaderModule({ code: fragWriteWgsl });
-  const fragPipe = await device.createRenderPipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [fragLayout] }),
-    vertex: { module: fragMod, entryPoint: "vs_main" },
-    fragment: { module: fragMod, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] }
-  });
-
-  const compactLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const compactPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [compactLayout] }),
-    compute: { module: device.createShaderModule({ code: TILE_CLOSURE_COMPACT_MIXED_WGSL }), entryPoint: "compact_mixed_tiles" }
-  });
-
-  const verifyLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const verifyPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [verifyLayout] }),
-    compute: { module: device.createShaderModule({ code: verifyWgsl }), entryPoint: "verify_dense" }
-  });
-
-  const swBg = device.createBindGroup({
-    layout: swLayout,
-    entries: [
-      { binding: 0, resource: { buffer: paramsBuf } },
-      { binding: 1, resource: { buffer: pool } },
-      { binding: 2, resource: { buffer: ctrl } },
-      { binding: 3, resource: { buffer: denseS1 } },
-      { binding: 4, resource: { buffer: denseS2 } }
-    ]
-  });
-  const fragBg = device.createBindGroup({
-    layout: fragLayout,
-    entries: [
+  const bgFor = (pipe) => {
+    const entries = [
       { binding: 0, resource: { buffer: paramsBuf } },
       { binding: 1, resource: { buffer: pool } },
       { binding: 2, resource: { buffer: ctrl } }
+    ];
+    if (pipe === pRes0 || pipe === pWaveRes || pipe === pFinal) {
+      entries.push(
+        { binding: 3, resource: { buffer: seenBuf } },
+        { binding: 4, resource: { buffer: statsBuf } }
+      );
+    }
+    return device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: pipe === pFinal ? [
+        { binding: 0, resource: { buffer: paramsBuf } },
+        { binding: 3, resource: { buffer: seenBuf } },
+        { binding: 4, resource: { buffer: statsBuf } }
+      ] : entries
+    });
+  };
+
+  const prepBg = device.createBindGroup({
+    layout: wavePipes.prepare.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: pool } },
+      { binding: 1, resource: { buffer: ctrl } },
+      { binding: 2, resource: { buffer: waveIndirect } }
     ]
   });
-  const compactBg = device.createBindGroup({
-    layout: compactLayout,
+  const finBg = device.createBindGroup({
+    layout: wavePipes.finalize.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: pool } },
+      { binding: 1, resource: { buffer: ctrl } },
+      { binding: 2, resource: { buffer: waveIndirect } }
+    ]
+  });
+  const clearBg = device.createBindGroup({
+    layout: wavePipes.clearPrev.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: pool } },
       { binding: 1, resource: { buffer: ctrl } }
     ]
   });
-  const verifyBg = device.createBindGroup({
-    layout: verifyLayout,
+  const planBg = device.createBindGroup({
+    layout: wavePipes.planSpill.getBindGroupLayout(0),
     entries: [
-      { binding: 0, resource: { buffer: paramsBuf } },
-      { binding: 1, resource: { buffer: pool } },
-      { binding: 2, resource: { buffer: denseS1 } },
-      { binding: 3, resource: { buffer: denseS2 } },
-      { binding: 4, resource: { buffer: stats } }
+      { binding: 0, resource: { buffer: pool } },
+      { binding: 1, resource: { buffer: ctrl } }
     ]
   });
 
-  const submitPass = (mode, binId) => {
-    device.queue.writeBuffer(paramsBuf, 0, new Uint32Array([width, height, mode, binId]));
-    const enc = device.createCommandEncoder({ label: `k04-sw-${mode}-${binId}` });
-    if (mode === 0) {
-      encodeClearPool(enc, pool, ctrl, plan);
-      enc.clearBuffer(stats, 0, 32);
-    }
-    const p = enc.beginComputePass();
-    p.setPipeline(swPipe);
-    p.setBindGroup(0, swBg);
-    p.dispatchWorkgroups(plan.tilesX, plan.tilesY, 1);
-    p.end();
-    device.queue.submit([enc.finish()]);
-  };
+  const enc = device.createCommandEncoder({ label: "k04-lab-enc" });
+  encodeClearPool(enc, pool, ctrl, plan);
+  enc.clearBuffer(seenBuf);
+  enc.clearBuffer(statsBuf);
 
-  // Frame 1 execution (single shot, ZERO warm-up!)
-  submitPass(0, 0); // dense ref + Zone 0 uniform + Zone 2 first half + Zone 3 pre-alloc
-  submitPass(1, 0); // Zone 1 mixed bin 0
-  submitPass(1, 1); // Zone 1 mixed bin 1
-  submitPass(1, 2); // Zone 1 mixed bin 2
-  submitPass(2, 0); // Zone 2 second half mixed merge
-
-  // Zone 3 fragment pass (fast path + mixed fallback + s2_prealloc fallback)
-  device.queue.writeBuffer(paramsBuf, 0, new Uint32Array([width, height, 3, 0]));
-  {
-    const enc = device.createCommandEncoder({ label: "k04-frag-compact-verify" });
-    const rp = enc.beginRenderPass({
-      colorAttachments: [
-        { view: fragTarget.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }
-      ]
-    });
-    rp.setPipeline(fragPipe);
-    rp.setBindGroup(0, fragBg);
-    rp.draw(3, 1, 0, 0);
-    rp.end();
-
-    // Production indirect compaction from ctrl[8..10]
-    enc.copyBufferToBuffer(ctrl, SPARSE_CLOSURE_CTRL_INDIRECT_BYTE_OFFSET, indirect, 0, 12);
-    const cp = enc.beginComputePass();
-    cp.setPipeline(compactPipe);
-    cp.setBindGroup(0, compactBg);
-    cp.dispatchWorkgroupsIndirect(indirect, 0);
-    cp.end();
-
-    // Mirror counters into pool[10..13] just like NativeSurface.ts
-    enc.copyBufferToBuffer(ctrl, 0, pool, 40, 16);
-
-    // Verify all 393,216 pixels against dense reference
-    const vp = enc.beginComputePass();
-    vp.setPipeline(verifyPipe);
-    vp.setBindGroup(0, verifyBg);
-    vp.dispatchWorkgroups(plan.tilesX, plan.tilesY, 1);
-    vp.end();
-    device.queue.submit([enc.finish()]);
+  const pass = enc.beginComputePass({ label: "k04-lab/wave0-and-spill" });
+  for (const pipe of [pPre, pZ0, pB0, pB1, pB2, pZ3, pRes0]) {
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, bgFor(pipe));
+    pass.dispatchWorkgroups(plan.tilesX, plan.tilesY, 1);
   }
+  const shadeBg = bgFor(pWaveShade);
+  const waveResBg = bgFor(pWaveRes);
+  for (let w = 1; w < plan.maxWaves + 1; w++) {
+    pass.setPipeline(wavePipes.prepare);
+    pass.setBindGroup(0, prepBg);
+    pass.dispatchWorkgroups(1);
+
+    pass.setPipeline(wavePipes.clearPrev);
+    pass.setBindGroup(0, clearBg);
+    pass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_CLEAR_INDIRECT_OFFSET);
+
+    pass.setPipeline(wavePipes.planSpill);
+    pass.setBindGroup(0, planBg);
+    pass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_PLAN_INDIRECT_OFFSET);
+
+    pass.setPipeline(wavePipes.finalize);
+    pass.setBindGroup(0, finBg);
+    pass.dispatchWorkgroups(1);
+
+    pass.setPipeline(pWaveShade);
+    pass.setBindGroup(0, shadeBg);
+    pass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+
+    pass.setPipeline(pWaveRes);
+    pass.setBindGroup(0, waveResBg);
+    pass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+  }
+  pass.setPipeline(pFinal);
+  pass.setBindGroup(0, bgFor(pFinal));
+  pass.dispatchWorkgroups(plan.tilesX, plan.tilesY, 1);
+  pass.end();
+
+  device.queue.submit([enc.finish()]);
   await device.queue.onSubmittedWorkDone();
 
-  const statWords = await readU32Buffer(device, stats, 0, 32);
-  const ctrlHead = await readU32Buffer(device, ctrl, 0, 48);
+  const stats = await readU32Buffer(device, statsBuf, 0, 32);
+  const meta = await readU32Buffer(device, pool, 0, SPARSE_CLOSURE_POOL_META_BYTES);
+
+  // Expected active pixels: Zone 2 (1/4 of tiles) drops 1/8 of its pixels (dynamic neutral) => 31/32 of total.
+  const expectedActive = PIXELS - (PIXELS / 4) / 8;
+  assert.equal(stats[0], 0, `Slab 1 mismatches: ${stats[0]}`);
+  assert.equal(stats[1], 0, `Slab 2 mismatches: ${stats[1]}`);
+  assert.equal(stats[2], 0, `Pure-POPC coat roughness mismatches: ${stats[2]}`);
+  assert.equal(stats[3], 0, `Dynamic neutral pixel mismatches: ${stats[3]}`);
+  assert.equal(stats[6], 0, `Double-resolved pixels across waves: ${stats[6]}`);
+  assert.equal(stats[7], 0, `Missing active pixels across waves: ${stats[7]}`);
+  assert.equal(stats[4], expectedActive, `Expected ${expectedActive} resolved Slab 1 pixels, got ${stats[4]}`);
+  assert.ok(meta[12] >= 2 && meta[12] <= plan.maxWaves + 1, `Expected multi-wave execution, got waves=${meta[12]}`);
+
+  pool.destroy();
+  ctrl.destroy();
+  waveIndirect.destroy();
+  paramsBuf.destroy();
+  seenBuf.destroy();
+  statsBuf.destroy();
+
+  return {
+    viewport: [WIDTH, HEIGHT],
+    poolBytes: plan.totalBytes,
+    ctrlBytes: plan.ctrlBytes,
+    slab1Cap: plan.slab1Cap,
+    slab2Cap: plan.slab2Cap,
+    wavesExecuted: meta[12],
+    resolvedSlab1: stats[4],
+    resolvedSlab2: stats[5],
+    expectedActive,
+    mismatches: stats[0] + stats[1] + stats[2] + stats[3] + stats[6] + stats[7]
+  };
+}
+
+/**
+ * Shared Count-Prefix Pure-POPC + Wave Spill harness for arbitrary `(width, height, activePixels, mode, hasSlab2, options)`.
+ * Proves exact per-pixel identity, zero drops, zero double-resolves, exact wave count, and VRAM / binding limits.
+ */
+async function runGenericWaveSpillCase(device, wavePipes, {
+  label,
+  width,
+  height,
+  activePixels,
+  mixed3Bin = false,
+  hasSlab2 = true,
+  planOptions = undefined
+}) {
+  const maxStorageBytes = Math.min(
+    Number(device.limits.maxBufferSize),
+    Number(device.limits.maxStorageBufferBindingSize)
+  );
+  const plan = planSparseTileClosurePool(width, height, true, hasSlab2, {
+    maxStorageBytes,
+    ...planOptions
+  });
+  assert.ok(plan.totalBytes <= maxStorageBytes, `${label}: pool (${plan.totalBytes} B) > limit (${maxStorageBytes} B)`);
+  assert.ok(plan.ctrlBytes <= maxStorageBytes, `${label}: ctrl (${plan.ctrlBytes} B) > limit (${maxStorageBytes} B)`);
+
+  const { pool, ctrl, waveIndirect } = createPoolAndCtrl(device, plan, label);
+  const paramsBuf = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    mappedAtCreation: true
+  });
+  new Uint32Array(paramsBuf.getMappedRange()).set([width, height, plan.tilesX, activePixels]);
+  paramsBuf.unmap();
+
+  const statsBuf = device.createBuffer({
+    size: 32,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+  });
+
+  const wgsl = /* wgsl */ `
+${DEFERRED_CODEC_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL}
+${SPARSE_CLOSURE_POOL_WRITE_WGSL}
+
+struct CaseParams { width: u32, height: u32, tiles_x: u32, active_pixels: u32 }
+@group(0) @binding(0) var<uniform> params: CaseParams;
+@group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(2) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> stats: array<atomic<u32>>;
+
+fn case_expected_s1(pid: u32) -> vec4u {
+  let h = pid * 2654435761u + 17u;
+  let pf = ${CLOSURE_PIXEL_FLAG_EMISSIVE}u | ${CLOSURE_PIXEL_FLAG_COAT}u | ${hasSlab2 ? `${CLOSURE_PIXEL_FLAG_SLAB2}u` : "0u"};
+  return vec4u((h & 0x07ffffffu) | 0x08000000u, (h & 0xffff00ffu) | 0x4000u, (h & 0x00ffffffu) | (pf << 24u), h | 1u);
+}
+
+fn case_expected_s2(pid: u32) -> vec4u {
+  let h = (pid ^ 0x9e3779b9u) * 2246822519u;
+  return vec4u(h | 1u, (h * 3u) | 1u, (h * 5u) | 1u, (h * 7u) | 1u);
+}
+
+// 2D-dispatched Wave 0 writer (safe beyond 65,535 tiles!)
+@compute @workgroup_size(64)
+fn wave0_write(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let tile_idx = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  let tile_cap = atomicLoad(&deferred_closure_ctrl[6u]);
+  let in_tile = tile_idx < tile_cap;
+  let safe_tile = select(0u, tile_idx, in_tile);
+  let tx = safe_tile % params.tiles_x;
+  let ty = safe_tile / params.tiles_x;
+  let px = vec2u(tx * 8u + (lane & 7u), ty * 8u + (lane >> 3u));
+  let pid = px.y * params.width + px.x;
+  let is_active = in_tile && px.x < params.width && px.y < params.height && pid < params.active_pixels;
+  let tf = ${CLOSURE_TILE_FLAG_EMISSIVE}u | ${CLOSURE_TILE_FLAG_COAT}u | ${hasSlab2 ? `${CLOSURE_TILE_FLAG_SLAB2}u` : "0u"};
+  let s1 = select(vec4u(0u), case_expected_s1(pid + 1u), is_active);
+  let s2 = select(vec4u(0u), case_expected_s2(pid + 1u), is_active && ${hasSlab2 ? "true" : "false"});
+  closure_pool_emit_workgroup(lane, ${mixed3Bin ? "false" : "true"}, px, is_active, is_active && ${hasSlab2 ? "true" : "false"}, tf, s1, s2);
+}
+
+@compute @workgroup_size(64)
+fn wave0_write_bin1(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let tile_idx = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  let tile_cap = atomicLoad(&deferred_closure_ctrl[6u]);
+  let in_tile = tile_idx < tile_cap;
+  let safe_tile = select(0u, tile_idx, in_tile);
+  let tx = safe_tile % params.tiles_x;
+  let ty = safe_tile / params.tiles_x;
+  let px = vec2u(tx * 8u + (lane & 7u), ty * 8u + (lane >> 3u));
+  let pid = px.y * params.width + px.x;
+  let is_active = in_tile && px.x < params.width && px.y < params.height && pid < params.active_pixels && (lane % 3u) == 1u;
+  let tf = ${CLOSURE_TILE_FLAG_EMISSIVE}u | ${CLOSURE_TILE_FLAG_COAT}u | ${hasSlab2 ? `${CLOSURE_TILE_FLAG_SLAB2}u` : "0u"};
+  closure_pool_emit_workgroup(lane, false, px, is_active, is_active && ${hasSlab2 ? "true" : "false"}, tf, case_expected_s1(pid + 1u), case_expected_s2(pid + 1u));
+}
+
+@compute @workgroup_size(64)
+fn wave0_write_bin2(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let tile_idx = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  let tile_cap = atomicLoad(&deferred_closure_ctrl[6u]);
+  let in_tile = tile_idx < tile_cap;
+  let safe_tile = select(0u, tile_idx, in_tile);
+  let tx = safe_tile % params.tiles_x;
+  let ty = safe_tile / params.tiles_x;
+  let px = vec2u(tx * 8u + (lane & 7u), ty * 8u + (lane >> 3u));
+  let pid = px.y * params.width + px.x;
+  let is_active = in_tile && px.x < params.width && px.y < params.height && pid < params.active_pixels && (lane % 3u) == 2u;
+  let tf = ${CLOSURE_TILE_FLAG_EMISSIVE}u | ${CLOSURE_TILE_FLAG_COAT}u | ${hasSlab2 ? `${CLOSURE_TILE_FLAG_SLAB2}u` : "0u"};
+  closure_pool_emit_workgroup(lane, false, px, is_active, is_active && ${hasSlab2 ? "true" : "false"}, tf, case_expected_s1(pid + 1u), case_expected_s2(pid + 1u));
+}
+
+@compute @workgroup_size(64)
+fn wave0_write_bin0(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let tile_idx = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  let tile_cap = atomicLoad(&deferred_closure_ctrl[6u]);
+  let in_tile = tile_idx < tile_cap;
+  let safe_tile = select(0u, tile_idx, in_tile);
+  let tx = safe_tile % params.tiles_x;
+  let ty = safe_tile / params.tiles_x;
+  let px = vec2u(tx * 8u + (lane & 7u), ty * 8u + (lane >> 3u));
+  let pid = px.y * params.width + px.x;
+  let is_active = in_tile && px.x < params.width && px.y < params.height && pid < params.active_pixels && (lane % 3u) == 0u;
+  let tf = ${CLOSURE_TILE_FLAG_EMISSIVE}u | ${CLOSURE_TILE_FLAG_COAT}u | ${hasSlab2 ? `${CLOSURE_TILE_FLAG_SLAB2}u` : "0u"};
+  closure_pool_emit_workgroup(lane, false, px, is_active, is_active && ${hasSlab2 ? "true" : "false"}, tf, case_expected_s1(pid + 1u), case_expected_s2(pid + 1u));
+}
+
+@compute @workgroup_size(64)
+fn wave_spill_shade(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let wave_count = atomicLoad(&deferred_closure_ctrl[3u]);
+  let linear_wg = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  let in_wave = linear_wg < wave_count;
+  var px = vec2u(0u);
+  var pid = 0u;
+  var is_active = false;
+  if (in_wave) {
+    let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
+    let tile_idx = atomicLoad(&deferred_closure_ctrl[wt_base + linear_wg]);
+    let tx = tile_idx % params.tiles_x;
+    let ty = tile_idx / params.tiles_x;
+    px = vec2u(tx * 8u + (lane & 7u), ty * 8u + (lane >> 3u));
+    pid = px.y * params.width + px.x;
+    is_active = px.x < params.width && px.y < params.height && pid < params.active_pixels;
+  }
+  let tf = ${CLOSURE_TILE_FLAG_EMISSIVE}u | ${CLOSURE_TILE_FLAG_COAT}u | ${hasSlab2 ? `${CLOSURE_TILE_FLAG_SLAB2}u` : "0u"};
+  closure_pool_emit_workgroup(lane, false, px, is_active, is_active && ${hasSlab2 ? "true" : "false"}, tf, case_expected_s1(pid + 1u), case_expected_s2(pid + 1u));
+}
+
+fn verify_active_pixel(px: vec2u) {
+  if (px.x >= params.width || px.y >= params.height) { return; }
+  let pid = px.y * params.width + px.x;
+  let s1 = closure_pool_load_slab1(px);
+  if (pid >= params.active_pixels) {
+    if (s1.valid) { atomicAdd(&stats[2u], 1u); }
+    return;
+  }
+  if (!s1.valid) { return; }
+  atomicAdd(&stats[0u], 1u);
+  if (any(s1.slab1 != case_expected_s1(pid + 1u))) {
+    atomicAdd(&stats[1u], 1u);
+  }
+  ${
+    hasSlab2
+      ? `let s2 = closure_pool_load_slab2(s1);
+  if (!s2.valid || any(s2.slab2 != case_expected_s2(pid + 1u))) {
+    atomicAdd(&stats[3u], 1u);
+  } else {
+    atomicAdd(&stats[4u], 1u);
+  }`
+      : `let s2 = closure_pool_load_slab2(s1);
+  if (s2.valid) { atomicAdd(&stats[3u], 1u); }`
+  }
+}
+
+@compute @workgroup_size(64)
+fn wave0_verify(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let tile_idx = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  let tile_cap = atomicLoad(&deferred_closure_ctrl[6u]);
+  if (tile_idx >= tile_cap) { return; }
+  let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+  if (atomicLoad(&deferred_closure_ctrl[st]) != 1u) { return; }
+  let tx = tile_idx % params.tiles_x;
+  let ty = tile_idx / params.tiles_x;
+  let px = vec2u(tx * 8u + (lane & 7u), ty * 8u + (lane >> 3u));
+  verify_active_pixel(px);
+}
+
+@compute @workgroup_size(64)
+fn wave_spill_verify(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let wave_count = atomicLoad(&deferred_closure_ctrl[3u]);
+  let linear_wg = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  if (linear_wg >= wave_count) { return; }
+  let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
+  let tile_idx = atomicLoad(&deferred_closure_ctrl[wt_base + linear_wg]);
+  let tx = tile_idx % params.tiles_x;
+  let ty = tile_idx / params.tiles_x;
+  let px = vec2u(tx * 8u + (lane & 7u), ty * 8u + (lane >> 3u));
+  verify_active_pixel(px);
+}
+`;
+
+  const mod = device.createShaderModule({ label: `${label}/wgsl`, code: wgsl });
+  {
+    const info = await mod.getCompilationInfo();
+    const errs = info.messages.filter((m) => m.type === "error");
+    if (errs.length > 0) {
+      throw new Error(`${label}/wgsl errors:\n` + errs.map((e) => `L${e.lineNum}:${e.linePos} ${e.message}`).join("\n"));
+    }
+  }
+  const mk = (entryPoint) => device.createComputePipelineAsync({ layout: "auto", compute: { module: mod, entryPoint } });
+  const [pW, pB0, pB1, pB2, pShade, pV0, pVW] = await Promise.all([
+    mk("wave0_write"),
+    mk("wave0_write_bin0"),
+    mk("wave0_write_bin1"),
+    mk("wave0_write_bin2"),
+    mk("wave_spill_shade"),
+    mk("wave0_verify"),
+    mk("wave_spill_verify")
+  ]);
+
+  const makeBg = (pipe, withStats) =>
+    device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: paramsBuf } },
+        { binding: 1, resource: { buffer: pool } },
+        { binding: 2, resource: { buffer: ctrl } },
+        ...(withStats ? [{ binding: 3, resource: { buffer: statsBuf } }] : [])
+      ]
+    });
+
+  const prepBg = device.createBindGroup({
+    layout: wavePipes.prepare.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: pool } },
+      { binding: 1, resource: { buffer: ctrl } },
+      { binding: 2, resource: { buffer: waveIndirect } }
+    ]
+  });
+  const finBg = device.createBindGroup({
+    layout: wavePipes.finalize.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: pool } },
+      { binding: 1, resource: { buffer: ctrl } },
+      { binding: 2, resource: { buffer: waveIndirect } }
+    ]
+  });
+  const clearBg = device.createBindGroup({
+    layout: wavePipes.clearPrev.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: pool } },
+      { binding: 1, resource: { buffer: ctrl } }
+    ]
+  });
+  const planBg = device.createBindGroup({
+    layout: wavePipes.planSpill.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: pool } },
+      { binding: 1, resource: { buffer: ctrl } }
+    ]
+  });
+
+  const dx = Math.min(plan.tileCount, SPARSE_CLOSURE_DISPATCH_X_STRIDE);
+  const dy = Math.ceil(plan.tileCount / SPARSE_CLOSURE_DISPATCH_X_STRIDE);
+  assert.ok(dx <= 65535 && dy <= 65535, `${label}: 2D dispatch (${dx},${dy}) exceeds 65535`);
+
+  const enc = device.createCommandEncoder({ label: `${label}/enc` });
+  encodeClearPool(enc, pool, ctrl, plan);
+  enc.clearBuffer(statsBuf);
+
+  const pass = enc.beginComputePass({ label: `${label}/pass` });
+  if (mixed3Bin) {
+    for (const pipe of [pB0, pB1, pB2]) {
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, makeBg(pipe, false));
+      pass.dispatchWorkgroups(dx, dy, 1);
+    }
+  } else {
+    pass.setPipeline(pW);
+    pass.setBindGroup(0, makeBg(pW, false));
+    pass.dispatchWorkgroups(dx, dy, 1);
+  }
+  pass.setPipeline(pV0);
+  pass.setBindGroup(0, makeBg(pV0, true));
+  pass.dispatchWorkgroups(dx, dy, 1);
+
+  const shadeBg = makeBg(pShade, false);
+  const vwBg = makeBg(pVW, true);
+  // Note: When mixed3Bin writes without PreAlloc, Wave 0 queues all tiles into spill_list_a,
+  // so 1 extra wave beyond `plan.maxWaves` lets Waves 1..maxWaves drain 100%.
+  const spillIterations = mixed3Bin ? plan.maxWaves : Math.max(0, plan.maxWaves - 1);
+  for (let w = 0; w < spillIterations; w++) {
+    pass.setPipeline(wavePipes.prepare);
+    pass.setBindGroup(0, prepBg);
+    pass.dispatchWorkgroups(1);
+
+    pass.setPipeline(wavePipes.clearPrev);
+    pass.setBindGroup(0, clearBg);
+    pass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_CLEAR_INDIRECT_OFFSET);
+
+    pass.setPipeline(wavePipes.planSpill);
+    pass.setBindGroup(0, planBg);
+    pass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_PLAN_INDIRECT_OFFSET);
+
+    pass.setPipeline(wavePipes.finalize);
+    pass.setBindGroup(0, finBg);
+    pass.dispatchWorkgroups(1);
+
+    pass.setPipeline(pShade);
+    pass.setBindGroup(0, shadeBg);
+    pass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+
+    pass.setPipeline(pVW);
+    pass.setBindGroup(0, vwBg);
+    pass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+  }
+  pass.end();
+  // Mirror telemetry for single-wave cases where spill loop ran 0 iterations.
+  if (spillIterations === 0) {
+    enc.copyBufferToBuffer(ctrl, 64, pool, 40, 8);
+    enc.copyBufferToBuffer(ctrl, 60, pool, 48, 4);
+    enc.copyBufferToBuffer(ctrl, 12, pool, 52, 4);
+  }
+
+  device.queue.submit([enc.finish()]);
+  await device.queue.onSubmittedWorkDone();
+
+  const stats = await readU32Buffer(device, statsBuf, 0, 32);
+  const meta = await readU32Buffer(device, pool, 0, SPARSE_CLOSURE_POOL_META_BYTES);
+  const ctrlHead = await readU32Buffer(device, ctrl, 0, 80);
+
+  // Verify remaining spill count in BOTH ping-pong banks is strictly 0!
+  assert.equal(ctrlHead[2], 0, `${label}: remaining spill_count_a=${ctrlHead[2]} (expected 0)`);
+  assert.equal(ctrlHead[11], 0, `${label}: remaining spill_count_b=${ctrlHead[11]} (expected 0)`);
+  assert.equal(stats[0], activePixels, `${label}: verified Slab 1 pixels=${stats[0]} !== expected ${activePixels}`);
+  assert.equal(stats[1], 0, `${label}: Slab 1 payload mismatches=${stats[1]}`);
+  assert.equal(stats[2], 0, `${label}: false-positive inactive pixels=${stats[2]}`);
+  assert.equal(stats[3], 0, `${label}: Slab 2 mismatches=${stats[3]}`);
+  if (hasSlab2) {
+    assert.equal(stats[4], activePixels, `${label}: verified Slab 2 pixels=${stats[4]} !== expected ${activePixels}`);
+  }
+
+  // Run formal Ruler-v2 POPC auditor on the final pool state (proves pure POPC & mask2 ⊆ mask1 & collision-free!).
   const hdrWords = await readU32Buffer(
     device,
     pool,
     plan.headersWordBase * 4,
     plan.tileCount * SPARSE_CLOSURE_TILE_HEADER_WORDS * 4
   );
-
   const tiles = [];
   for (let t = 0; t < plan.tileCount; t++) {
     const b = t * SPARSE_CLOSURE_TILE_HEADER_WORDS;
@@ -641,7 +1048,7 @@ fn verify_dense(@builtin(global_invocation_id) gid: vec3u) {
       poolBase2: hdrWords[b + 6]
     });
   }
-  const audit = auditSparseTileClosurePool({
+  const poolAudit = auditSparseTileClosurePool({
     viewport: [width, height],
     tiles,
     allocatedSlab1Records: plan.slab1Cap,
@@ -651,299 +1058,176 @@ fn verify_dense(@builtin(global_invocation_id) gid: vec3u) {
     weatherActive: false,
     weatherAllocatedClosureSlabs: 0
   });
-
-  const expectedActiveS1 = statWords[0];
-  const expectedActiveS2 = statWords[1];
-  const s1Mismatches = statWords[2];
-  const s2Mismatches = statWords[3];
-  const neutralCount = statWords[4];
-  const coatDirectMismatches = statWords[5];
-
-  const slab1Cursor = ctrlHead[0];
-  const slab2Cursor = ctrlHead[1];
-  const mixedTileCount = ctrlHead[3];
-  const indirectX = ctrlHead[8];
-  const indirectY = ctrlHead[9];
-  const indirectZ = ctrlHead[10];
-
-  assert.equal(s1Mismatches, 0, `Slab 1 dense mismatch count=${s1Mismatches}`);
-  assert.equal(s2Mismatches, 0, `Slab 2 dense mismatch count=${s2Mismatches}`);
-  assert.equal(coatDirectMismatches, 0, `Direct coat roughness consumer mismatch count=${coatDirectMismatches}`);
-  assert.equal(audit.status, "PASS", `auditSparseTileClosurePool failed: ${JSON.stringify(audit)}`);
-  assert.ok(expectedActiveS1 > 380_000, `expected >380k active Slab 1 pixels (>96% screen), got ${expectedActiveS1}`);
-  assert.ok(expectedActiveS2 > 280_000, `expected >280k active Slab 2 pixels (>71% screen), got ${expectedActiveS2}`);
-  assert.ok(neutralCount > 10_000, `expected >10k neutral pixels tested, got ${neutralCount}`);
-  // Mixed tiles: Zone 1 (1536) + Zone 2 (1536) + Zone 3 (1536) = 4,608 tiles (75% of viewport!)
-  assert.equal(mixedTileCount, 4608, `expected 4608 mixed tiles across Zones 1-3, got ${mixedTileCount}`);
-  assert.equal(indirectX, Math.min(Math.ceil(4608 / 64), SPARSE_CLOSURE_DISPATCH_X_STRIDE));
-  assert.equal(indirectY, 1);
-  assert.equal(indirectZ, 1);
-  // Note: Zone 3 pre-alloc counted 32 pixels including dynamically-neutral/non-s2 pixels; Slab 1 active cursor >= expectedActiveS1.
-  assert.ok(slab1Cursor >= expectedActiveS1, `slab1Cursor=${slab1Cursor} < expectedActiveS1=${expectedActiveS1}`);
-  assert.ok(slab2Cursor >= expectedActiveS2, `slab2Cursor=${slab2Cursor} < expectedActiveS2=${expectedActiveS2}`);
+  assert.equal(poolAudit.status, "PASS", `${label}: poolAudit failed: ${JSON.stringify(poolAudit)}`);
 
   pool.destroy();
   ctrl.destroy();
-  indirect.destroy();
-  denseS1.destroy();
-  denseS2.destroy();
-  stats.destroy();
+  waveIndirect.destroy();
   paramsBuf.destroy();
-  fragTarget.destroy();
+  statsBuf.destroy();
 
   return {
+    label,
     viewport: [width, height],
     tileCount: plan.tileCount,
-    expectedActiveS1,
-    expectedActiveS2,
-    neutralCount,
-    slab1Cursor,
-    slab2Cursor,
-    mixedTileCount,
-    indirectArgs: [indirectX, indirectY, indirectZ],
-    s1Mismatches,
-    s2Mismatches,
-    coatDirectMismatches,
-    auditStatus: audit.status
-  };
-}
-
-async function runLargeTileList2DStress(device) {
-  // 2560 x 1664 = 320 x 208 = 66,560 tiles (> 65,535 WebGPU 1D workgroup dimension limit!).
-  // Slab 1 only = 70.29 MiB (< 128 MiB core maxStorageBufferBindingSize!).
-  const width = 2560;
-  const height = 1664;
-  const plan = planSparseTileClosurePool(width, height, true, false);
-  assert.equal(plan.tileCount, 66560);
-  assert.ok(plan.tileCount > 65535);
-  assert.equal(plan.mixedTilesCap, 66560);
-  assert.equal(plan.slab2Cap, 0);
-
-  const { pool, ctrl, indirect } = createPoolAndCtrl(device, plan, "k04-66k");
-  const stats = device.createBuffer({
-    label: "k04-66k/stats",
-    size: 32,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
-  });
-  const paramsBuf = device.createBuffer({
-    label: "k04-66k/params",
-    size: 16,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-  });
-
-  // Stage 2 mixed pixels (bit 0 and bit 63) into EVERY ONE of the 66,560 tiles via wait-free mixed path!
-  const write66kWgsl = /* wgsl */ `
-${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_WRITE_WGSL}
-
-@group(0) @binding(0) var<uniform> params: vec4u; // (tiles_x, tiles_y, 0, 0)
-@group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<vec4u>;
-@group(0) @binding(2) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
-
-@compute @workgroup_size(64)
-fn stage_all_tiles(
-  @builtin(workgroup_id) group: vec3u,
-  @builtin(local_invocation_index) lane: u32
-) {
-  let tiles_x = params.x;
-  let tiles_y = params.y;
-  let tile_count = tiles_x * tiles_y;
-  let tile_idx = (group.y * 256u + group.x) * 64u + lane;
-  let in_bounds = tile_idx < tile_count;
-  let tx = select(0u, tile_idx % tiles_x, in_bounds);
-  let ty = select(0u, tile_idx / tiles_x, in_bounds);
-  let px0 = vec2u(tx * 8u, ty * 8u);
-  let px63 = vec2u(tx * 8u + 7u, ty * 8u + 7u);
-  let pflags = ${CLOSURE_PIXEL_FLAG_EMISSIVE}u | ${CLOSURE_PIXEL_FLAG_COAT}u;
-  let tflags = ${CLOSURE_TILE_FLAG_EMISSIVE}u | ${CLOSURE_TILE_FLAG_COAT}u;
-  let s1_a = vec4u(tile_idx + 1u, (tile_idx ^ 0x13579bdfu) | 1u, (tile_idx & 0x00ffffffu) | (pflags << 24u), 0xaaaa0001u);
-  let s1_b = vec4u(tile_idx + 100001u, (tile_idx ^ 0x2468ace0u) | 1u, ((tile_idx ^ 0x555555u) & 0x00ffffffu) | (pflags << 24u), 0x55550002u);
-
-  closure_pool_emit_workgroup(lane, false, px0, in_bounds, false, tflags, s1_a, vec4u(0u));
-  closure_pool_emit_workgroup(lane, false, px63, in_bounds, false, tflags, s1_b, vec4u(0u));
-}
-`;
-
-  const verify66kWgsl = /* wgsl */ `
-${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
-
-@group(0) @binding(0) var<uniform> params: vec4u;
-@group(0) @binding(1) var<storage, read> deferred_closure_pool: array<vec4u>;
-@group(0) @binding(2) var<storage, read_write> stats: array<atomic<u32>>;
-
-@compute @workgroup_size(64)
-fn verify_all_tiles(
-  @builtin(workgroup_id) group: vec3u,
-  @builtin(local_invocation_index) lane: u32
-) {
-  let tiles_x = params.x;
-  let tiles_y = params.y;
-  let tile_count = tiles_x * tiles_y;
-  let tile_idx = (group.y * 256u + group.x) * 64u + lane;
-  if (tile_idx >= tile_count) { return; }
-  let tx = tile_idx % tiles_x;
-  let ty = tile_idx / tiles_x;
-  let pflags = ${CLOSURE_PIXEL_FLAG_EMISSIVE}u | ${CLOSURE_PIXEL_FLAG_COAT}u;
-  let exp_a = vec4u(tile_idx + 1u, (tile_idx ^ 0x13579bdfu) | 1u, (tile_idx & 0x00ffffffu) | (pflags << 24u), 0xaaaa0001u);
-  let exp_b = vec4u(tile_idx + 100001u, (tile_idx ^ 0x2468ace0u) | 1u, ((tile_idx ^ 0x555555u) & 0x00ffffffu) | (pflags << 24u), 0x55550002u);
-
-  let got_a = closure_pool_load_slab1(vec2u(tx * 8u, ty * 8u));
-  let got_b = closure_pool_load_slab1(vec2u(tx * 8u + 7u, ty * 8u + 7u));
-  let got_empty = closure_pool_load_slab1(vec2u(tx * 8u + 3u, ty * 8u + 4u));
-
-  if (!got_a.valid || any(got_a.slab1 != exp_a)) {
-    atomicAdd(&stats[0u], 1u);
-  } else {
-    atomicAdd(&stats[3u], 1u);
-  }
-  if (!got_b.valid || any(got_b.slab1 != exp_b)) {
-    atomicAdd(&stats[1u], 1u);
-  } else {
-    atomicAdd(&stats[4u], 1u);
-  }
-  if (got_empty.valid) {
-    atomicAdd(&stats[2u], 1u);
-  }
-}
-`;
-
-  const wLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const wPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [wLayout] }),
-    compute: { module: device.createShaderModule({ code: write66kWgsl }), entryPoint: "stage_all_tiles" }
-  });
-  const cLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const cPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [cLayout] }),
-    compute: { module: device.createShaderModule({ code: TILE_CLOSURE_COMPACT_MIXED_WGSL }), entryPoint: "compact_mixed_tiles" }
-  });
-  const vLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const vPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [vLayout] }),
-    compute: { module: device.createShaderModule({ code: verify66kWgsl }), entryPoint: "verify_all_tiles" }
-  });
-
-  device.queue.writeBuffer(paramsBuf, 0, new Uint32Array([plan.tilesX, plan.tilesY, 0, 0]));
-  const totalWg = Math.ceil(plan.tileCount / 64);
-  const wgY = Math.ceil(totalWg / 256);
-
-  const enc = device.createCommandEncoder({ label: "k04-66k-run" });
-  encodeClearPool(enc, pool, ctrl, plan);
-  enc.clearBuffer(stats, 0, 32);
-
-  const wp = enc.beginComputePass();
-  wp.setPipeline(wPipe);
-  wp.setBindGroup(
-    0,
-    device.createBindGroup({
-      layout: wLayout,
-      entries: [
-        { binding: 0, resource: { buffer: paramsBuf } },
-        { binding: 1, resource: { buffer: pool } },
-        { binding: 2, resource: { buffer: ctrl } }
-      ]
-    })
-  );
-  wp.dispatchWorkgroups(256, wgY, 1);
-  wp.end();
-
-  enc.copyBufferToBuffer(ctrl, SPARSE_CLOSURE_CTRL_INDIRECT_BYTE_OFFSET, indirect, 0, 12);
-  const cp = enc.beginComputePass();
-  cp.setPipeline(cPipe);
-  cp.setBindGroup(
-    0,
-    device.createBindGroup({
-      layout: cLayout,
-      entries: [
-        { binding: 0, resource: { buffer: pool } },
-        { binding: 1, resource: { buffer: ctrl } }
-      ]
-    })
-  );
-  cp.dispatchWorkgroupsIndirect(indirect, 0);
-  cp.end();
-
-  const vp = enc.beginComputePass();
-  vp.setPipeline(vPipe);
-  vp.setBindGroup(
-    0,
-    device.createBindGroup({
-      layout: vLayout,
-      entries: [
-        { binding: 0, resource: { buffer: paramsBuf } },
-        { binding: 1, resource: { buffer: pool } },
-        { binding: 2, resource: { buffer: stats } }
-      ]
-    })
-  );
-  vp.dispatchWorkgroups(256, wgY, 1);
-  vp.end();
-
-  device.queue.submit([enc.finish()]);
-  await device.queue.onSubmittedWorkDone();
-
-  const ctrlHead = await readU32Buffer(device, ctrl, 0, 48);
-  const statWords = await readU32Buffer(device, stats, 0, 32);
-
-  const slab1Cursor = ctrlHead[0];
-  const mixedTileCount = ctrlHead[3];
-  const indirectX = ctrlHead[8];
-  const indirectY = ctrlHead[9];
-  const indirectZ = ctrlHead[10];
-
-  assert.equal(mixedTileCount, 66560, `expected 66560 mixed tiles, got ${mixedTileCount}`);
-  assert.equal(slab1Cursor, 66560 * 2, `expected exact 133120 Slab 1 pixels, got ${slab1Cursor}`);
-  assert.equal(indirectX, SPARSE_CLOSURE_DISPATCH_X_STRIDE);
-  assert.equal(indirectY, Math.ceil(Math.ceil(66560 / 64) / SPARSE_CLOSURE_DISPATCH_X_STRIDE));
-  assert.equal(indirectZ, 1);
-  assert.ok(indirectX <= 65535 && indirectY <= 65535 && indirectZ <= 65535, "2D indirect args must stay <= 65535");
-  assert.equal(statWords[0], 0, `bit-0 mismatches=${statWords[0]}`);
-  assert.equal(statWords[1], 0, `bit-63 mismatches=${statWords[1]}`);
-  assert.equal(statWords[2], 0, `false positives on empty pixel=${statWords[2]}`);
-  assert.equal(statWords[3], 66560);
-  assert.equal(statWords[4], 66560);
-
-  pool.destroy();
-  ctrl.destroy();
-  indirect.destroy();
-  stats.destroy();
-  paramsBuf.destroy();
-
-  return {
-    viewport: [width, height],
-    tileCount: plan.tileCount,
+    activePixels,
+    hasSlab2,
+    mixed3Bin,
     poolBytes: plan.totalBytes,
+    poolMiB: round4(plan.totalBytes / MiB),
     ctrlBytes: plan.ctrlBytes,
-    slab1Cursor,
-    mixedTileCount,
-    indirectArgs: [indirectX, indirectY, indirectZ],
-    verifiedBit0Tiles: statWords[3],
-    verifiedBit63Tiles: statWords[4],
-    mismatches: statWords[0] + statWords[1] + statWords[2]
+    ctrlMiB: round4(plan.ctrlBytes / MiB),
+    maxStorageLimitMiB: round4(maxStorageBytes / MiB),
+    withinCore128MiB: plan.totalBytes <= SPARSE_CLOSURE_DEFAULT_MAX_STORAGE_BYTES && plan.ctrlBytes <= SPARSE_CLOSURE_DEFAULT_MAX_STORAGE_BYTES,
+    slab1Cap: plan.slab1Cap,
+    slab2Cap: plan.slab2Cap,
+    maxWaves: plan.maxWaves,
+    wavesExecuted: meta[12],
+    wave0SpilledTiles: ctrlHead[18],
+    verifiedSlab1: stats[0],
+    verifiedSlab2: stats[4],
+    mismatches: stats[1] + stats[2] + stats[3],
+    poolAudit: poolAudit.status
   };
 }
 
+/**
+ * PART 2: K04 Cliff Boundary Sweep (`768x512 = 393,216` px):
+ *   37.5%-1, 37.5%+1, 1%-1 mixed, 1%+1 mixed, 100% uniform, 100% 3-bin mixed.
+ */
+async function runK04CliffBoundarySweep(device, wavePipes) {
+  const WIDTH = 768;
+  const HEIGHT = 512;
+  const PIXELS = WIDTH * HEIGHT;
+  const cases = [
+    { label: "slab-37.5pct-minus-1", activePixels: Math.floor(PIXELS * 0.375) - 1, mixed3Bin: false },
+    { label: "slab-37.5pct-plus-1", activePixels: Math.floor(PIXELS * 0.375) + 1, mixed3Bin: false },
+    { label: "mixed-1pct-minus-1", activePixels: Math.floor(PIXELS * 0.01) - 1, mixed3Bin: true },
+    { label: "mixed-1pct-plus-1", activePixels: Math.floor(PIXELS * 0.01) + 1, mixed3Bin: true },
+    { label: "slab-100pct-uniform", activePixels: PIXELS, mixed3Bin: false },
+    { label: "mixed-100pct-3bin", activePixels: PIXELS, mixed3Bin: true }
+  ];
+  const results = [];
+  for (const c of cases) {
+    results.push(
+      await runGenericWaveSpillCase(device, wavePipes, {
+        label: c.label,
+        width: WIDTH,
+        height: HEIGHT,
+        activePixels: c.activePixels,
+        mixed3Bin: c.mixed3Bin,
+        hasSlab2: true
+      })
+    );
+  }
+  return results;
+}
+
+/**
+ * PART 3: 1080p Low-Coverage (1% / 5%) Sparse VRAM Receipt & 4K (3840x2160) 128 MiB Binding Limit + Lossless Spill Receipt.
+ */
+async function run1080pAnd4kReceipts(device, wavePipes) {
+  const legacyRt31080p = 1920 * 1080 * 16; // 31.64 MiB
+  const direct641080p = Math.ceil(1920 / 8) * Math.ceil(1080 / 8) * 64 * 32; // 63.28 MiB slabs alone
+
+  // 1080p 1% (20,736 px) & 5% (103,680 px) — BOTH Slab1-only and Slab1+2!
+  const p1080_1pct_s1 = await runGenericWaveSpillCase(device, wavePipes, {
+    label: "1080p-1pct-slab1-only",
+    width: 1920,
+    height: 1080,
+    activePixels: Math.round(1920 * 1080 * 0.01),
+    hasSlab2: false
+  });
+  const p1080_1pct_s12 = await runGenericWaveSpillCase(device, wavePipes, {
+    label: "1080p-1pct-slab12",
+    width: 1920,
+    height: 1080,
+    activePixels: Math.round(1920 * 1080 * 0.01),
+    hasSlab2: true
+  });
+  const p1080_5pct_s12 = await runGenericWaveSpillCase(device, wavePipes, {
+    label: "1080p-5pct-slab12",
+    width: 1920,
+    height: 1080,
+    activePixels: Math.round(1920 * 1080 * 0.05),
+    hasSlab2: true
+  });
+
+  // Strict true-sparse VRAM assertions: << 31.64 MiB RT3 and << 64.3 MiB Direct-64, AND 1 single wave (0 spill)!
+  assert.ok(p1080_1pct_s1.poolBytes < legacyRt31080p * 0.2, "1080p Slab1-only must be < 20% of retired RT3");
+  assert.ok(p1080_1pct_s12.poolBytes < legacyRt31080p * 0.3, "1080p Slab1+2 must be < 30% of retired RT3");
+  assert.ok(p1080_1pct_s12.poolBytes < direct641080p * 0.16, "1080p Slab1+2 must be < 16% of rejected Direct-64");
+  assert.equal(p1080_1pct_s1.wavesExecuted, 1, "1080p 1% Slab1-only must finish in 1 wave (0 spill)");
+  assert.equal(p1080_1pct_s12.wavesExecuted, 1, "1080p 1% Slab1+2 must finish in 1 wave (0 spill)");
+  assert.equal(p1080_5pct_s12.wavesExecuted, 1, "1080p 5% Slab1+2 must finish in 1 wave (0 spill)");
+  assert.equal(p1080_1pct_s1.wave0SpilledTiles, 0);
+  assert.equal(p1080_1pct_s12.wave0SpilledTiles, 0);
+  assert.equal(p1080_5pct_s12.wave0SpilledTiles, 0);
+
+  // 4K (3840x2160 = 129,600 tiles = 8,294,400 px): 100% Slab 1 + 100% Slab 2 (253.125 MiB logical data!)
+  // Must stay strictly <= 128 MiB per storage buffer binding AND resolve ALL 8,294,400 pixels losslessly!
+  const p4k_100pct = await runGenericWaveSpillCase(device, wavePipes, {
+    label: "4k-100pct-slab12-core128",
+    width: 3840,
+    height: 2160,
+    activePixels: 3840 * 2160,
+    hasSlab2: true,
+    planOptions: { maxStorageBytes: SPARSE_CLOSURE_DEFAULT_MAX_STORAGE_BYTES }
+  });
+  assert.equal(p4k_100pct.withinCore128MiB, true, "4K Slab1+2 must fit strictly <= 128 MiB Core limit");
+  assert.equal(p4k_100pct.verifiedSlab1, 3840 * 2160);
+  assert.equal(p4k_100pct.verifiedSlab2, 3840 * 2160);
+  assert.ok(p4k_100pct.wavesExecuted >= 2 && p4k_100pct.wavesExecuted <= 8);
+
+  // 4K under tight 16 MiB storage binding cap (proving capability-based scaling!)
+  const p4k_tight16 = await runGenericWaveSpillCase(device, wavePipes, {
+    label: "4k-100pct-slab12-tight16MiB",
+    width: 3840,
+    height: 2160,
+    activePixels: 3840 * 2160,
+    hasSlab2: true,
+    planOptions: { maxStorageBytes: 16 * MiB }
+  });
+  assert.ok(p4k_tight16.poolBytes <= 16 * MiB);
+  assert.ok(p4k_tight16.ctrlBytes <= 16 * MiB);
+  assert.equal(p4k_tight16.verifiedSlab1, 3840 * 2160);
+  assert.equal(p4k_tight16.verifiedSlab2, 3840 * 2160);
+
+  // >65,535 tile viewport (2560x1664 = 66,560 tiles) with 100% 3-bin mixed tiles!
+  const pLarge2D = await runGenericWaveSpillCase(device, wavePipes, {
+    label: "2560x1664-gt65535-tiles-3bin-mixed",
+    width: 2560,
+    height: 1664,
+    activePixels: 2560 * 1664,
+    mixed3Bin: true,
+    hasSlab2: true
+  });
+  assert.ok(pLarge2D.tileCount > 65535);
+  assert.equal(pLarge2D.verifiedSlab1, 2560 * 1664);
+
+  return {
+    legacyRt31080pMiB: round4(legacyRt31080p / MiB),
+    direct641080pMiB: round4((direct641080p + 32400 * 32) / MiB),
+    p1080_1pct_s1,
+    p1080_1pct_s12,
+    p1080_5pct_s12,
+    p4k_100pct,
+    p4k_tight16,
+    pLarge2D
+  };
+}
+
+/**
+ * PART 4: Production `Renderer` End-to-End Frame-1 Verification:
+ *   1. Closed state (`!hasExtended` + `surfaceWeatherEnabled=true`) => strictly `0 B` pool, `0 B` RT3.
+ *   2. Real 1080p 1% & 5% low-coverage extended scene => true sparse `~8.90 MiB << 31.64 MiB RT3`, 1 wave (0 spill!).
+ *   3. `1024x512` Slab-1-only 100% extended => `0 B` Slab 2, Frame 1 resolves ALL 524,288 px across 8 spill waves.
+ *   4. `1024x512` 16x8 4-material full-screen Slab 1 + Slab 2 grid (with InlineVbao ON!) =>
+ *      sparse 12.5% pool (`~2.25 MiB`) resolves 100% on Frame 1 across 8 spill waves;
+ *      Frame 1 vs Frame 2 bit-identical (`maxDiffF1F2 <= 2` LSB dither, ZERO Frame-2 growth!),
+ *      plus RGBA8 PNG exports for visual audit (original + 4x crop + heatmap).
+ */
 async function runProductionFirstFrameTest() {
-  // 1024 x 512 = 524,288 pixels (> 300k old 37.5% drop threshold!).
   const WIDTH = 1024;
   const HEIGHT = 512;
   const errors = [];
@@ -961,6 +1245,7 @@ async function runProductionFirstFrameTest() {
   const canvas = new OffscreenCanvas(WIDTH, HEIGHT);
   const context = canvas.getContext("webgpu");
   let targetTex = null;
+  let target1080 = null;
   try {
     await renderer.initialize({ context });
     const device = renderer.device;
@@ -1026,7 +1311,54 @@ async function runProductionFirstFrameTest() {
     assert.equal(auditClosed.fullScreenRt3Bytes, 0);
     viewClosed.dispose();
 
-    // 2) Slab-1-only full-screen extended scene on Frame 1 (0 B Slab 2!)
+    // 2) Production 1080p low-coverage (~3% extended hero quad on fast background): proves true sparse 8.90 MiB << 31.64 MiB RT3 & 1 wave!
+    target1080 = device.createTexture({
+      label: "k04-prod/target-1080p",
+      size: [1920, 1080, 1],
+      format: "bgra8unorm",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING
+    });
+    const cam1080 = new PerspectiveCamera({ aspect: 1920 / 1080, near: 0.1, far: 50 });
+    cam1080.fovDegrees = 50;
+    cam1080.position.set(0, 0, 2.2);
+    cam1080.lookAt({ x: 0, y: 0, z: 0 });
+    cam1080.update();
+    const scene1080Low = makeBaseScene();
+    scene1080Low.add(Mesh.from(wallGeo, fastMat, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -0.5, 1]));
+    const smallExtGeo = makeQuadGeometry("k04-1080-hero", 0.55, 0.35);
+    const smallExtMat = new StandardMaterial();
+    smallExtMat.diffuse_color.set(0.15, 0.38, 0.16, 1);
+    smallExtMat.clearcoat_factor = 0.9;
+    smallExtMat.clearcoat_roughness_factor = 0.06;
+    smallExtMat.translucency_weight = 0.8;
+    smallExtMat.translucency_color.set(0.4, 0.9, 0.25, 1);
+    scene1080Low.add(Mesh.from(smallExtGeo, smallExtMat, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0.2, 1]));
+
+    const view1080Low = renderer.createView({
+      scene: scene1080Low,
+      camera: cam1080,
+      target: target1080,
+      renderScale: 1.0,
+      temporal: false,
+      jitter: false,
+      fixedExposure: 1.0
+    });
+    await renderer.prepare(scene1080Low);
+    await pumpFrames(renderer, view1080Low, scene1080Low, 1);
+    const audit1080Low = getViewState(renderer, view1080Low)?.surface?.deferredClosurePoolAuditInfo;
+    assert.ok(audit1080Low && audit1080Low.enabled && audit1080Low.closurePool);
+    const meta1080Low = await readU32Buffer(device, audit1080Low.closurePool, 0, SPARSE_CLOSURE_POOL_META_BYTES);
+    assert.ok(
+      audit1080Low.poolAllocatedBytes < 10 * MiB,
+      `1080p low-coverage production pool (${audit1080Low.poolAllocatedBytes} B) must be < 10 MiB (vs 31.64 MiB RT3)`
+    );
+    assert.equal(meta1080Low[12], 1, `1080p low-coverage must finish in 1 wave (0 spill), got ${meta1080Low[12]}`);
+    assert.ok(meta1080Low[10] > 5_000 && meta1080Low[10] < 200_000, `expected ~1-5% extended px at 1080p, got ${meta1080Low[10]}`);
+    view1080Low.dispose();
+    target1080.destroy();
+    target1080 = null;
+
+    // 3) Slab-1-only full-screen extended scene on Frame 1 (0 B Slab 2! 8 spill waves inside sparse 12.5% pool!)
     const sceneS1 = makeBaseScene();
     const s1Mat = new StandardMaterial();
     s1Mat.diffuse_color.set(0.1, 0.2, 0.45, 1);
@@ -1049,13 +1381,18 @@ async function runProductionFirstFrameTest() {
     await pumpFrames(renderer, viewS1, sceneS1, 1);
     const auditS1 = getViewState(renderer, viewS1)?.surface?.deferredClosurePoolAuditInfo;
     assert.ok(auditS1 && auditS1.enabled && auditS1.closurePool);
-    assert.equal(auditS1.slab1Cap, WIDTH * HEIGHT);
+    assert.ok(auditS1.slab1Cap < WIDTH * HEIGHT, "Slab 1 cap must be truly sparse, not full-screen");
     assert.equal(auditS1.slab2Cap, 0, "Slab 2 must be 0 B when no Slab 2 material exists");
-    const s1Meta = await readU32Buffer(device, auditS1.closurePool, 0, SPARSE_CLOSURE_POOL_META_WORDS * 4);
-    assert.equal(s1Meta[10], WIDTH * HEIGHT, `Frame 1 full-screen Slab 1 must cover all ${WIDTH * HEIGHT} px, got ${s1Meta[10]}`);
+    const s1Meta = await readU32Buffer(device, auditS1.closurePool, 0, SPARSE_CLOSURE_POOL_META_BYTES);
+    assert.equal(
+      s1Meta[10],
+      WIDTH * HEIGHT,
+      `Frame 1 full-screen Slab 1 must cover all ${WIDTH * HEIGHT} px via wave spill, got ${s1Meta[10]}`
+    );
+    assert.ok(s1Meta[12] >= 2 && s1Meta[12] <= 8, `Expected multi-wave execution on full-screen S1, got ${s1Meta[12]}`);
     viewS1.dispose();
 
-    // 3) Full-screen Slab 1 + Slab 2 + Multi-Material Mixed-Tile Grid on Frame 1 vs Frame 2 (ZERO Frame-2 growth!)
+    // 4) Full-screen Slab 1 + Slab 2 + Multi-Material Mixed-Tile Grid on Frame 1 vs Frame 2 (ZERO Frame-2 growth!)
     const buildGridScene = (extended) => {
       const scene = makeBaseScene();
       const cols = 16;
@@ -1140,7 +1477,8 @@ async function runProductionFirstFrameTest() {
     await pumpFrames(renderer, viewGridExt, sceneGridExt, 1);
     const auditF1 = getViewState(renderer, viewGridExt)?.surface?.deferredClosurePoolAuditInfo;
     assert.ok(auditF1 && auditF1.enabled && auditF1.closurePool);
-    const f1Meta = await readU32Buffer(device, auditF1.closurePool, 0, SPARSE_CLOSURE_POOL_META_WORDS * 4);
+    assert.ok(auditF1.slab1Cap < WIDTH * HEIGHT, "Grid pool must stay sparse (not full-screen)");
+    const f1Meta = await readU32Buffer(device, auditF1.closurePool, 0, SPARSE_CLOSURE_POOL_META_BYTES);
     const f1Img = await readTargetRgba8(device, targetTex);
 
     const tileCount = f1Meta[0] * f1Meta[1];
@@ -1175,9 +1513,9 @@ async function runProductionFirstFrameTest() {
     });
     assert.equal(f1PoolAudit.status, "PASS", JSON.stringify(f1PoolAudit));
 
-    // Render Frame 2 of identical static scene -> MUST be bit-identical to Frame 1 (proving zero Frame-2 growth!)
+    // Render Frame 2 of identical static scene -> MUST match Frame 1 (proving zero Frame-2 growth!)
     await pumpFrames(renderer, viewGridExt, sceneGridExt, 1);
-    const f2Meta = await readU32Buffer(device, auditF1.closurePool, 0, SPARSE_CLOSURE_POOL_META_WORDS * 4);
+    const f2Meta = await readU32Buffer(device, auditF1.closurePool, 0, SPARSE_CLOSURE_POOL_META_BYTES);
     const f2Img = await readTargetRgba8(device, targetTex);
 
     let maxDiffF1F2 = 0;
@@ -1203,12 +1541,12 @@ async function runProductionFirstFrameTest() {
     }
     meanDiffExtVsFast /= WIDTH * HEIGHT;
 
-    // Frame 1 MUST cover > 95% of 524,288 pixels (> 2.5x old 37.5% drop threshold!) AND > 45% Slab 2 (> old 37.5% drop threshold!)
-    assert.ok(f1Meta[10] > 490_000, `Frame 1 slab1Cursor=${f1Meta[10]} expected > 490000 (>93% of 524288)`);
-    assert.ok(f1Meta[11] > 235_000, `Frame 1 slab2Cursor=${f1Meta[11]} expected > 235000 (>45% of 524288)`);
-    assert.equal(f1Meta[10], f2Meta[10], `Frame 1 vs Frame 2 slab1Cursor drifted: ${f1Meta[10]} vs ${f2Meta[10]}`);
-    assert.equal(f1Meta[11], f2Meta[11], `Frame 1 vs Frame 2 slab2Cursor drifted: ${f1Meta[11]} vs ${f2Meta[11]}`);
-    // Note: IGN dither uses frame_index so +/- 1 LSB on 8-bit base color is expected; extended drops would cause >20 LSB jumps!
+    // Frame 1 MUST cover > 95% of 524,288 pixels AND > 45% Slab 2 across real same-frame spill waves!
+    assert.ok(f1Meta[10] > 490_000, `Frame 1 total_s1=${f1Meta[10]} expected > 490000 (>93% of 524288)`);
+    assert.ok(f1Meta[11] > 235_000, `Frame 1 total_s2=${f1Meta[11]} expected > 235000 (>45% of 524288)`);
+    assert.ok(f1Meta[12] >= 2 && f1Meta[12] <= 8, `Expected multi-wave execution on full-screen grid, got ${f1Meta[12]}`);
+    assert.equal(f1Meta[10], f2Meta[10], `Frame 1 vs Frame 2 total_s1 drifted: ${f1Meta[10]} vs ${f2Meta[10]}`);
+    assert.equal(f1Meta[11], f2Meta[11], `Frame 1 vs Frame 2 total_s2 drifted: ${f1Meta[11]} vs ${f2Meta[11]}`);
     assert.ok(maxDiffF1F2 <= 2, `Frame 1 vs Frame 2 max RGB diff=${maxDiffF1F2} (expected <= 2 LSB dither, 0 dropped extended tiles)`);
     assert.ok(meanDiffExtVsFast > 15, `Extended Frame 1 vs Fast control mean diff too small: ${meanDiffExtVsFast}`);
     assert.ok(changedPixelsExtVsFast > 200_000, `Expected >200k visibly extended pixels on Frame 1, got ${changedPixelsExtVsFast}`);
@@ -1219,13 +1557,28 @@ async function runProductionFirstFrameTest() {
     return {
       viewport: [WIDTH, HEIGHT],
       closedPoolBytes: auditClosed.poolAllocatedBytes,
+      prod1080LowCoverage: {
+        poolAllocatedBytes: audit1080Low.poolAllocatedBytes,
+        poolMiB: round4(audit1080Low.poolAllocatedBytes / MiB),
+        slab1Cap: audit1080Low.slab1Cap,
+        slab2Cap: audit1080Low.slab2Cap,
+        committedSlab1: meta1080Low[10],
+        committedSlab2: meta1080Low[11],
+        wavesExecuted: meta1080Low[12]
+      },
       slab1OnlySlab2Cap: auditS1.slab2Cap,
-      slab1OnlyFrame1Cursor: s1Meta[10],
-      gridFrame1Slab1Cursor: f1Meta[10],
-      gridFrame1Slab2Cursor: f1Meta[11],
-      gridFrame1MixedTiles: f1Meta[13],
-      gridFrame2Slab1Cursor: f2Meta[10],
-      gridFrame2Slab2Cursor: f2Meta[11],
+      slab1OnlyPoolBytes: auditS1.poolAllocatedBytes,
+      slab1OnlyFrame1Committed: s1Meta[10],
+      slab1OnlyWaves: s1Meta[12],
+      gridPoolBytes: auditF1.poolAllocatedBytes,
+      gridPoolMiB: round4(auditF1.poolAllocatedBytes / MiB),
+      gridSlab1Cap: auditF1.slab1Cap,
+      gridSlab2Cap: auditF1.slab2Cap,
+      gridFrame1CommittedSlab1: f1Meta[10],
+      gridFrame1CommittedSlab2: f1Meta[11],
+      gridFrame1Waves: f1Meta[12],
+      gridFrame2CommittedSlab1: f2Meta[10],
+      gridFrame2CommittedSlab2: f2Meta[11],
       gridFrame1PoolAudit: f1PoolAudit.status,
       maxDiffF1F2,
       diffPixelsF1F2,
@@ -1240,217 +1593,40 @@ async function runProductionFirstFrameTest() {
       }
     };
   } finally {
+    target1080?.destroy();
     targetTex?.destroy();
     renderer.destroy();
   }
 }
 
-async function runK04CliffBoundarySweep(device) {
-  // Exact K04 cliff counts at 768 x 512 (393,216 px > 300k old threshold):
-  //   37.5% - 1 = 147,455, 37.5% + 1 = 147,457, 1% - 1 = 3,931 mixed, 1% + 1 = 3,933 mixed, 100% = 393,216.
-  const width = 768;
-  const height = 512;
-  const pixels = width * height;
-  const slabCliff = Math.floor(pixels * 0.375);
-  const mixedCliff = Math.floor(pixels * 0.01);
-  const cases = [
-    { name: "slab_37_5_minus_1", count: slabCliff - 1, mixed: false },
-    { name: "slab_37_5_plus_1", count: slabCliff + 1, mixed: false },
-    { name: "mixed_1_0_minus_1", count: mixedCliff - 1, mixed: true },
-    { name: "mixed_1_0_plus_1", count: mixedCliff + 1, mixed: true },
-    { name: "full_100_clearcoat_slab2", count: pixels, mixed: false },
-    { name: "full_100_mixed_slab2", count: pixels, mixed: true }
-  ];
-
-  const plan = planSparseTileClosurePool(width, height, true, true);
-  const { pool, ctrl, indirect } = createPoolAndCtrl(device, plan, "k04-cliff");
-  const stats = device.createBuffer({
-    label: "k04-cliff/stats",
-    size: 16,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+export async function runSparseClosureK04GpuOracle() {
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  assert.ok(adapter, "WebGPU adapter unavailable");
+  const device = await adapter.requestDevice({
+    requiredLimits: {
+      maxStorageBuffersPerShaderStage: Math.min(16, adapter.limits.maxStorageBuffersPerShaderStage)
+    }
   });
-  const paramsBuf = device.createBuffer({
-    label: "k04-cliff/params",
-    size: 16,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-  });
+  const errors = [];
+  device.addEventListener("uncapturederror", (ev) => errors.push(String(ev.error?.message ?? ev)));
+  try {
+    const wavePipes = await createWavePipelines(device);
+    const labDenseParity = await runLabDenseParity(device, wavePipes);
+    const cliffSweep = await runK04CliffBoundarySweep(device, wavePipes);
+    const sparseAnd4kReceipts = await run1080pAnd4kReceipts(device, wavePipes);
+    assert.equal(errors.length, 0, `uncaptured WebGPU errors in lab suites: ${errors.join("; ")}`);
+    device.destroy();
 
-  const cliffWriteWgsl = /* wgsl */ `
-${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_WRITE_WGSL}
-
-@group(0) @binding(0) var<uniform> params: vec4u; // (width, height, active_count, is_mixed)
-@group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<vec4u>;
-@group(0) @binding(2) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
-
-@compute @workgroup_size(64)
-fn write_cliff(
-  @builtin(workgroup_id) group: vec3u,
-  @builtin(local_invocation_index) lane: u32
-) {
-  let width = params.x;
-  let height = params.y;
-  let active_count = params.z;
-  let is_mixed = params.w != 0u;
-  let px = vec2u(group.x * 8u + (lane & 7u), group.y * 8u + (lane >> 3u));
-  let pid = px.y * width + px.x;
-  let is_active = px.x < width && px.y < height && pid < active_count;
-  let pflags = ${CLOSURE_PIXEL_FLAG_COAT}u | ${CLOSURE_PIXEL_FLAG_SLAB2}u;
-  let tflags = ${CLOSURE_TILE_FLAG_COAT}u | ${CLOSURE_TILE_FLAG_SLAB2}u;
-  let s1 = vec4u(pid + 7u, ((pid * 3u) & 0xffff00ffu) | (0x40u << 8u), (pid & 0x00ffffffu) | (pflags << 24u), 0x00ff1234u);
-  let s2 = vec4u(pid ^ 0x11223344u, pid ^ 0x55667788u, pid ^ 0x99aabbccu, pid ^ 0xddeeff01u);
-  closure_pool_emit_workgroup(lane, !is_mixed, px, is_active, is_active, tflags, s1, s2);
-}
-`;
-
-  const cliffVerifyWgsl = /* wgsl */ `
-${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
-
-@group(0) @binding(0) var<uniform> params: vec4u;
-@group(0) @binding(1) var<storage, read> deferred_closure_pool: array<vec4u>;
-@group(0) @binding(2) var<storage, read_write> stats: array<atomic<u32>>;
-
-@compute @workgroup_size(8, 8)
-fn verify_cliff(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= params.x || gid.y >= params.y) { return; }
-  let pid = gid.y * params.x + gid.x;
-  let exp_active = pid < params.z;
-  let pflags = ${CLOSURE_PIXEL_FLAG_COAT}u | ${CLOSURE_PIXEL_FLAG_SLAB2}u;
-  let exp_s1 = vec4u(pid + 7u, ((pid * 3u) & 0xffff00ffu) | (0x40u << 8u), (pid & 0x00ffffffu) | (pflags << 24u), 0x00ff1234u);
-  let exp_s2 = vec4u(pid ^ 0x11223344u, pid ^ 0x55667788u, pid ^ 0x99aabbccu, pid ^ 0xddeeff01u);
-  let g1 = closure_pool_load_slab1(gid.xy);
-  let g2 = closure_pool_load_slab2(g1);
-  if (exp_active) {
-    if (!g1.valid || any(g1.slab1 != exp_s1)) { atomicAdd(&stats[0u], 1u); }
-    if (!g2.valid || any(g2.slab2 != exp_s2)) { atomicAdd(&stats[1u], 1u); }
-  } else {
-    if (g1.valid || g2.valid) { atomicAdd(&stats[2u], 1u); }
+    const productionFirstFrame = await runProductionFirstFrameTest();
+    return {
+      status: "PASS",
+      labDenseParity,
+      cliffSweep,
+      sparseAnd4kReceipts,
+      productionFirstFrame
+    };
+  } catch (err) {
+    device.destroy();
+    throw err;
   }
-}
-`;
-
-  const wLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const wPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [wLayout] }),
-    compute: { module: device.createShaderModule({ code: cliffWriteWgsl }), entryPoint: "write_cliff" }
-  });
-  const cLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const cPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [cLayout] }),
-    compute: { module: device.createShaderModule({ code: TILE_CLOSURE_COMPACT_MIXED_WGSL }), entryPoint: "compact_mixed_tiles" }
-  });
-  const vLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-    ]
-  });
-  const vPipe = await device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [vLayout] }),
-    compute: { module: device.createShaderModule({ code: cliffVerifyWgsl }), entryPoint: "verify_cliff" }
-  });
-
-  const wBg = device.createBindGroup({
-    layout: wLayout,
-    entries: [
-      { binding: 0, resource: { buffer: paramsBuf } },
-      { binding: 1, resource: { buffer: pool } },
-      { binding: 2, resource: { buffer: ctrl } }
-    ]
-  });
-  const cBg = device.createBindGroup({
-    layout: cLayout,
-    entries: [
-      { binding: 0, resource: { buffer: pool } },
-      { binding: 1, resource: { buffer: ctrl } }
-    ]
-  });
-  const vBg = device.createBindGroup({
-    layout: vLayout,
-    entries: [
-      { binding: 0, resource: { buffer: paramsBuf } },
-      { binding: 1, resource: { buffer: pool } },
-      { binding: 2, resource: { buffer: stats } }
-    ]
-  });
-
-  const results = [];
-  for (const c of cases) {
-    device.queue.writeBuffer(paramsBuf, 0, new Uint32Array([width, height, c.count, c.mixed ? 1 : 0]));
-    const enc = device.createCommandEncoder({ label: `k04-cliff/${c.name}` });
-    encodeClearPool(enc, pool, ctrl, plan);
-    enc.clearBuffer(stats, 0, 16);
-    const wp = enc.beginComputePass();
-    wp.setPipeline(wPipe);
-    wp.setBindGroup(0, wBg);
-    wp.dispatchWorkgroups(plan.tilesX, plan.tilesY, 1);
-    wp.end();
-    enc.copyBufferToBuffer(ctrl, SPARSE_CLOSURE_CTRL_INDIRECT_BYTE_OFFSET, indirect, 0, 12);
-    const cp = enc.beginComputePass();
-    cp.setPipeline(cPipe);
-    cp.setBindGroup(0, cBg);
-    cp.dispatchWorkgroupsIndirect(indirect, 0);
-    cp.end();
-    const vp = enc.beginComputePass();
-    vp.setPipeline(vPipe);
-    vp.setBindGroup(0, vBg);
-    vp.dispatchWorkgroups(plan.tilesX, plan.tilesY, 1);
-    vp.end();
-    device.queue.submit([enc.finish()]);
-    await device.queue.onSubmittedWorkDone();
-
-    const s = await readU32Buffer(device, stats, 0, 16);
-    const ch = await readU32Buffer(device, ctrl, 0, 48);
-    assert.equal(s[0], 0, `${c.name}: s1 mismatches=${s[0]}`);
-    assert.equal(s[1], 0, `${c.name}: s2 mismatches=${s[1]}`);
-    assert.equal(s[2], 0, `${c.name}: false positives=${s[2]}`);
-    assert.equal(ch[0], c.count, `${c.name}: slab1Cursor=${ch[0]} != ${c.count}`);
-    assert.equal(ch[1], c.count, `${c.name}: slab2Cursor=${ch[1]} != ${c.count}`);
-    results.push({
-      name: c.name,
-      count: c.count,
-      mixed: c.mixed,
-      slab1Cursor: ch[0],
-      slab2Cursor: ch[1],
-      mixedTileCount: ch[3],
-      indirectArgs: [ch[8], ch[9], ch[10]],
-      mismatches: s[0] + s[1] + s[2]
-    });
-  }
-
-  pool.destroy();
-  ctrl.destroy();
-  indirect.destroy();
-  stats.destroy();
-  paramsBuf.destroy();
-  return results;
-}
-
-export async function runSparseClosureK04GpuOracle(device) {
-  const cliffBoundaries = await runK04CliffBoundarySweep(device);
-  const denseLab = await runLabDenseParity(device);
-  const largeTileList2D = await runLargeTileList2DStress(device);
-  const productionFrame1 = await runProductionFirstFrameTest();
-
-  return {
-    status: "PASS",
-    cliffBoundaries,
-    denseLab,
-    largeTileList2D,
-    productionFrame1
-  };
 }

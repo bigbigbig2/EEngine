@@ -85,6 +85,9 @@ export interface NativeMaterialPublicationSource {
     hasEmissiveTexture?: boolean;
     wind?: boolean;
     unlit?: boolean;
+    extendedSlab1?: boolean;
+    extendedSlab2?: boolean;
+    extendedTileFlags?: number;
   }>;
   /** Scheme 2B HW Large-Tri MRT descriptor (strictly `RT0..RT2`, `16 B <= 32 B` Core WebGPU;
    * `extended-sparse` writes Slab 1/2 lock-free into the 8x8 Sparse Tile Closure Pool with `RT3 = 0 B`). */
@@ -507,14 +510,20 @@ export class GpuNativeMaterialPublication {
         }
       }
       const isExtSparseMrt = mrtClass !== NATIVE_MRT_CLASS_NONE && mrt?.tier === "extended-sparse";
-      const extTFlags = isExtSparseMrt ? ((mrt.tileFlagsHint ?? 1) & 31) : 0;
+      const isExtAny = isExtSparseMrt || source.raster?.extendedSlab1 === true;
+      const isExtSlab2 = (isExtSparseMrt && mrt.hasSlab2 === true) || source.raster?.extendedSlab2 === true;
+      const extTFlags = isExtSparseMrt
+        ? (mrt.tileFlagsHint ?? 1) & 31
+        : isExtAny
+          ? (source.raster?.extendedTileFlags ?? 1) & 31
+          : 0;
       const rasterFlags =
         ((source.raster?.alphaMask ? NATIVE_RASTER_FLAG_MASK : 0) |
           (alphaHash ? NATIVE_RASTER_FLAG_HASHED : 0) |
           (source.raster?.unlit ? NATIVE_RASTER_FLAG_UNLIT : 0) |
           (wind ? NATIVE_RASTER_FLAG_WIND : 0) |
-          (isExtSparseMrt ? NATIVE_RASTER_FLAG_EXT_SLAB1 : 0) |
-          (isExtSparseMrt && mrt.hasSlab2 ? NATIVE_RASTER_FLAG_EXT_SLAB2 : 0) |
+          (isExtAny ? NATIVE_RASTER_FLAG_EXT_SLAB1 : 0) |
+          (isExtSlab2 ? NATIVE_RASTER_FLAG_EXT_SLAB2 : 0) |
           (extTFlags << NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT) |
           ((mrtClass & 0xffff) << NATIVE_MRT_CLASS_SHIFT)) >>>
         0;

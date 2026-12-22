@@ -48,13 +48,19 @@ import { OpaqueDeferredLightingPass, type SunShadowProbeInputs } from "../lighti
 import {
   OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
   planSparseTileClosurePool,
-  SPARSE_CLOSURE_CTRL_INDIRECT_BYTE_OFFSET,
   SPARSE_CLOSURE_CTRL_META_WORDS,
   SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
   SPARSE_CLOSURE_POOL_META_BYTES,
+  SPARSE_CLOSURE_WAVE_CLEAR_INDIRECT_OFFSET,
+  SPARSE_CLOSURE_WAVE_INDIRECT_BYTES,
+  SPARSE_CLOSURE_WAVE_PLAN_INDIRECT_OFFSET,
+  SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET,
   sparseClosureCtrlInitWords,
   sparseClosurePoolMetaWords,
-  TILE_CLOSURE_COMPACT_MIXED_WGSL,
+  TILE_CLOSURE_PRE_ALLOC_WGSL,
+  TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL,
+  TILE_CLOSURE_WAVE_PLAN_WGSL,
+  TILE_CLOSURE_WAVE_PREPARE_WGSL,
   type SparseTileClosurePoolPlan
 } from "../../gpu/SparseTileClosurePoolAbi.js";
 import {
@@ -231,17 +237,23 @@ interface RouteState {
   readonly pipeline: GPUComputePipeline;
   readonly groups: readonly GPUBindGroup[];
   readonly constants: GPUBuffer;
+  readonly waveConstants: GPUBuffer;
+  waveGroup2?: GPUBindGroup;
   readonly inputs: GPUBuffer;
+  readonly unlit: boolean;
   readonly microVisAttr: boolean;
   readonly chunkGroups?: GPUBindGroup[];
   readonly chunkFeedback?: ReadonlyArray<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>>;
   readonly feedback?: { readonly layout: GPUBindGroupLayout; readonly entries: readonly GPUBindGroupEntry[] };
+  readonly waveFeedback?: { readonly layout: GPUBindGroupLayout; readonly entries: readonly GPUBindGroupEntry[] };
 }
 
 interface MicroVisAttrState {
   readonly pipeline: GPUComputePipeline;
   readonly chunkGroups: readonly GPUBindGroup[];
+  readonly waveChunkGroups: readonly GPUBindGroup[];
   readonly chunkCount: number;
+  readonly waveQueueSettings: GPUBuffer;
 }
 
 export interface DeferredGbufSet {
@@ -296,7 +308,9 @@ interface ExtentAllocation {
   readonly deferredLocalDirect?: GPUTexture;
   readonly microVisAttrBuffer?: GPUBuffer;
   readonly microChunkUniforms?: GPUBuffer;
+  readonly microChunkUniformsWave?: GPUBuffer;
   readonly microRouteConstants?: GPUBuffer;
+  readonly waveMicroQueueSettings?: GPUBuffer;
   readonly microChunkCapacity: number;
   readonly width: number;
   readonly height: number;
@@ -306,7 +320,7 @@ interface ExtentAllocation {
   readonly settings: GPUBuffer;
   readonly shadingView: GPUBuffer;
   readonly resources: GPUBuffer[];
-  readonly routeBuffers: ReadonlyArray<Readonly<{ constants: GPUBuffer; inputs: GPUBuffer }>>;
+  readonly routeBuffers: ReadonlyArray<Readonly<{ constants: GPUBuffer; waveConstants: GPUBuffer; inputs: GPUBuffer }>>;
   readonly ownedHdr: GPUTexture | null;
   references: number;
 }
@@ -354,11 +368,47 @@ export class NativeSurface {
   private dummyClosureCtrl: GPUBuffer | null = null;
   private neutralMipSafetyTexture: GPUTexture | null = null;
   private neutralMipSafetyView: GPUTextureView | null = null;
-  private closureCompactIndirect: GPUBuffer | null = null;
-  private closureCompactPipeline: { readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout } | null =
+  private closurePreAllocSettings: GPUBuffer | null = null;
+  private readonly closurePreAllocWords = new Uint32Array(4);
+  private closureWaveIndirect: GPUBuffer | null = null;
+  private closurePreAllocPipeline: { readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout } | null =
     null;
-  private closureCompactPromise:
+  private closurePreAllocPromise:
     | Promise<{ readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout }>
+    | null = null;
+  private closureWavePipelines: {
+    readonly prepareLayout: GPUBindGroupLayout;
+    readonly planLayout: GPUBindGroupLayout;
+    readonly preparePipeline: GPUComputePipeline;
+    readonly finalizePipeline: GPUComputePipeline;
+    readonly clearPipeline: GPUComputePipeline;
+    readonly planPipeline: GPUComputePipeline;
+  } | null = null;
+  private closureWavePromise:
+    | Promise<{
+        readonly prepareLayout: GPUBindGroupLayout;
+        readonly planLayout: GPUBindGroupLayout;
+        readonly preparePipeline: GPUComputePipeline;
+        readonly finalizePipeline: GPUComputePipeline;
+        readonly clearPipeline: GPUComputePipeline;
+        readonly planPipeline: GPUComputePipeline;
+      }>
+    | null = null;
+  private closureWaveMicroPipelines: {
+    readonly layout: GPUBindGroupLayout;
+    readonly resetPipeline: GPUComputePipeline;
+    readonly countPipeline: GPUComputePipeline;
+    readonly finalizePipeline: GPUComputePipeline;
+    readonly scatterPipeline: GPUComputePipeline;
+  } | null = null;
+  private closureWaveMicroPromise:
+    | Promise<{
+        readonly layout: GPUBindGroupLayout;
+        readonly resetPipeline: GPUComputePipeline;
+        readonly countPipeline: GPUComputePipeline;
+        readonly finalizePipeline: GPUComputePipeline;
+        readonly scatterPipeline: GPUComputePipeline;
+      }>
     | null = null;
   private readonly microVisPipelines = new Map<
     string,
@@ -468,14 +518,14 @@ export class NativeSurface {
       format: OPAQUE_DEFERRED_RT2_FORMAT,
       usage: mrtUsage
     });
-    const plan = planSparseTileClosurePool(width, height, hasExtended, hasSlab2);
+    const maxStorageBytes = Math.min(
+      Number(this.device.limits.maxBufferSize),
+      Number(this.device.limits.maxStorageBufferBindingSize)
+    );
+    const plan = planSparseTileClosurePool(width, height, hasExtended, hasSlab2, { maxStorageBytes });
     let closurePool: GPUBuffer | null = null;
     let closureCtrl: GPUBuffer | null = null;
     if (plan.enabled) {
-      const maxStorageBytes = Math.min(
-        Number(this.device.limits.maxBufferSize),
-        Number(this.device.limits.maxStorageBufferBindingSize)
-      );
       if (plan.totalBytes > maxStorageBytes || plan.ctrlBytes > maxStorageBytes) {
         throw new RangeError(
           `NativeSurface/SparseTileClosurePool (${plan.totalBytes} B pool, ${plan.ctrlBytes} B ctrl) exceeds device storage limit (${maxStorageBytes} B)`
@@ -618,15 +668,25 @@ export class NativeSurface {
   markDeferredClosureClearedByScheme2B(frameIndex: number): void {
     this.scheme2bClosureClearedFrameIndex = frameIndex;
   }
-  private obtainClosureCompactIndirectBuffer(): GPUBuffer {
-    if (this.closureCompactIndirect === null) {
-      this.closureCompactIndirect = this.device.createBuffer({
-        label: "NativeSurface/TileClosureCompactMixed indirect",
+  private obtainClosurePreAllocSettingsBuffer(): GPUBuffer {
+    if (this.closurePreAllocSettings === null) {
+      this.closurePreAllocSettings = this.device.createBuffer({
+        label: "NativeSurface/TileClosurePreAlloc settings",
         size: 16,
-        usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
     }
-    return this.closureCompactIndirect;
+    return this.closurePreAllocSettings;
+  }
+  private obtainClosureWaveIndirectBuffer(): GPUBuffer {
+    if (this.closureWaveIndirect === null) {
+      this.closureWaveIndirect = this.device.createBuffer({
+        label: "NativeSurface/SparseClosureWaveSpill indirect",
+        size: SPARSE_CLOSURE_WAVE_INDIRECT_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      });
+    }
+    return this.closureWaveIndirect;
   }
   private obtainDummyClosurePoolBuffer(): GPUBuffer {
     if (this.dummyClosurePool === null) {
@@ -649,21 +709,25 @@ export class NativeSurface {
     }
     return this.dummyClosureCtrl;
   }
-  private prepareClosureCompactPipeline(): Promise<{
+  private prepareClosurePreAllocPipeline(): Promise<{
     readonly pipeline: GPUComputePipeline;
     readonly layout: GPUBindGroupLayout;
   }> {
-    if (this.closureCompactPipeline !== null) {
-      return Promise.resolve(this.closureCompactPipeline);
+    if (this.closurePreAllocPipeline !== null) {
+      return Promise.resolve(this.closurePreAllocPipeline);
     }
-    if (this.closureCompactPromise !== null) {
-      return this.closureCompactPromise;
+    if (this.closurePreAllocPromise !== null) {
+      return this.closurePreAllocPromise;
     }
     const layoutDesc: GPUBindGroupLayoutDescriptor = {
-      label: "NativeSurface/TileClosureCompactMixed layout",
+      label: "NativeSurface/TileClosurePreAlloc layout",
       entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
       ]
     };
     const promise = (async () => {
@@ -671,26 +735,204 @@ export class NativeSurface {
         const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
         const pipeline = await this.graphics.compute_pipelines.prepare({
           layout: { bindGroupLayouts: [layoutDesc] },
-          compute: { module: { code: TILE_CLOSURE_COMPACT_MIXED_WGSL }, entryPoint: "compact_mixed_tiles" }
+          compute: { module: { code: TILE_CLOSURE_PRE_ALLOC_WGSL }, entryPoint: "pre_alloc_extended_tiles" }
         });
-        this.closureCompactPipeline = { pipeline, layout };
-        return this.closureCompactPipeline;
+        this.closurePreAllocPipeline = { pipeline, layout };
+        return this.closurePreAllocPipeline;
       }
       const layout = this.device.createBindGroupLayout(layoutDesc);
       const module = this.device.createShaderModule({
-        label: "NativeSurface/TileClosureCompactMixed",
-        code: TILE_CLOSURE_COMPACT_MIXED_WGSL
+        label: "NativeSurface/TileClosurePreAlloc",
+        code: TILE_CLOSURE_PRE_ALLOC_WGSL
       });
       const pipeline = await this.device.createComputePipelineAsync({
         layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-        compute: { module, entryPoint: "compact_mixed_tiles" }
+        compute: { module, entryPoint: "pre_alloc_extended_tiles" }
       });
-      this.closureCompactPipeline = { pipeline, layout };
-      return this.closureCompactPipeline;
+      this.closurePreAllocPipeline = { pipeline, layout };
+      return this.closurePreAllocPipeline;
     })();
-    this.closureCompactPromise = promise;
+    this.closurePreAllocPromise = promise;
     void promise.catch(() => {
-      this.closureCompactPromise = null;
+      this.closurePreAllocPromise = null;
+    });
+    return promise;
+  }
+  private prepareClosureWavePipelines(): Promise<{
+    readonly prepareLayout: GPUBindGroupLayout;
+    readonly planLayout: GPUBindGroupLayout;
+    readonly preparePipeline: GPUComputePipeline;
+    readonly finalizePipeline: GPUComputePipeline;
+    readonly clearPipeline: GPUComputePipeline;
+    readonly planPipeline: GPUComputePipeline;
+  }> {
+    if (this.closureWavePipelines !== null) {
+      return Promise.resolve(this.closureWavePipelines);
+    }
+    if (this.closureWavePromise !== null) {
+      return this.closureWavePromise;
+    }
+    const prepareLayoutDesc: GPUBindGroupLayoutDescriptor = {
+      label: "NativeSurface/TileClosureWavePrepare layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    };
+    const planLayoutDesc: GPUBindGroupLayoutDescriptor = {
+      label: "NativeSurface/TileClosureWavePlan layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    };
+    const promise = (async () => {
+      if (this.graphics !== undefined) {
+        const prepareLayout = this.graphics.pipeline_layouts.obtainBindGroupLayout(prepareLayoutDesc);
+        const planLayout = this.graphics.pipeline_layouts.obtainBindGroupLayout(planLayoutDesc);
+        const [preparePipeline, finalizePipeline, clearPipeline, planPipeline] = await Promise.all([
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [prepareLayoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_PREPARE_WGSL }, entryPoint: "prepare_wave_clear_indirect" }
+          }),
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [prepareLayoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_PREPARE_WGSL }, entryPoint: "finalize_wave_tile_indirect" }
+          }),
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [planLayoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_PLAN_WGSL }, entryPoint: "clear_prev_wave_headers" }
+          }),
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [planLayoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_PLAN_WGSL }, entryPoint: "plan_spill_wave" }
+          })
+        ]);
+        this.closureWavePipelines = {
+          prepareLayout,
+          planLayout,
+          preparePipeline,
+          finalizePipeline,
+          clearPipeline,
+          planPipeline
+        };
+        return this.closureWavePipelines;
+      }
+      const prepareLayout = this.device.createBindGroupLayout(prepareLayoutDesc);
+      const planLayout = this.device.createBindGroupLayout(planLayoutDesc);
+      const prepareMod = this.device.createShaderModule({
+        label: "NativeSurface/TileClosureWavePrepare",
+        code: TILE_CLOSURE_WAVE_PREPARE_WGSL
+      });
+      const planMod = this.device.createShaderModule({
+        label: "NativeSurface/TileClosureWavePlan",
+        code: TILE_CLOSURE_WAVE_PLAN_WGSL
+      });
+      const preparePl = this.device.createPipelineLayout({ bindGroupLayouts: [prepareLayout] });
+      const planPl = this.device.createPipelineLayout({ bindGroupLayouts: [planLayout] });
+      const [preparePipeline, finalizePipeline, clearPipeline, planPipeline] = await Promise.all([
+        this.device.createComputePipelineAsync({
+          layout: preparePl,
+          compute: { module: prepareMod, entryPoint: "prepare_wave_clear_indirect" }
+        }),
+        this.device.createComputePipelineAsync({
+          layout: preparePl,
+          compute: { module: prepareMod, entryPoint: "finalize_wave_tile_indirect" }
+        }),
+        this.device.createComputePipelineAsync({
+          layout: planPl,
+          compute: { module: planMod, entryPoint: "clear_prev_wave_headers" }
+        }),
+        this.device.createComputePipelineAsync({
+          layout: planPl,
+          compute: { module: planMod, entryPoint: "plan_spill_wave" }
+        })
+      ]);
+      this.closureWavePipelines = {
+        prepareLayout,
+        planLayout,
+        preparePipeline,
+        finalizePipeline,
+        clearPipeline,
+        planPipeline
+      };
+      return this.closureWavePipelines;
+    })();
+    this.closureWavePromise = promise;
+    void promise.catch(() => {
+      this.closureWavePromise = null;
+    });
+    return promise;
+  }
+  private prepareClosureWaveMicroPipelines(): Promise<{
+    readonly layout: GPUBindGroupLayout;
+    readonly resetPipeline: GPUComputePipeline;
+    readonly countPipeline: GPUComputePipeline;
+    readonly finalizePipeline: GPUComputePipeline;
+    readonly scatterPipeline: GPUComputePipeline;
+  }> {
+    if (this.closureWaveMicroPipelines !== null) {
+      return Promise.resolve(this.closureWaveMicroPipelines);
+    }
+    if (this.closureWaveMicroPromise !== null) {
+      return this.closureWaveMicroPromise;
+    }
+    const layoutDesc: GPUBindGroupLayoutDescriptor = {
+      label: "NativeSurface/TileClosureWaveMicroQueue layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    };
+    const promise = (async () => {
+      if (this.graphics !== undefined) {
+        const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
+        const [resetPipeline, countPipeline, finalizePipeline, scatterPipeline] = await Promise.all([
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [layoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_reset" }
+          }),
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [layoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_count" }
+          }),
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [layoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_finalize" }
+          }),
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [layoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_scatter" }
+          })
+        ]);
+        this.closureWaveMicroPipelines = { layout, resetPipeline, countPipeline, finalizePipeline, scatterPipeline };
+        return this.closureWaveMicroPipelines;
+      }
+      const layout = this.device.createBindGroupLayout(layoutDesc);
+      const mod = this.device.createShaderModule({
+        label: "NativeSurface/TileClosureWaveMicroQueue",
+        code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL
+      });
+      const pl = this.device.createPipelineLayout({ bindGroupLayouts: [layout] });
+      const [resetPipeline, countPipeline, finalizePipeline, scatterPipeline] = await Promise.all([
+        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "wave_micro_reset" } }),
+        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "wave_micro_count" } }),
+        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "wave_micro_finalize" } }),
+        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "wave_micro_scatter" } })
+      ]);
+      this.closureWaveMicroPipelines = { layout, resetPipeline, countPipeline, finalizePipeline, scatterPipeline };
+      return this.closureWaveMicroPipelines;
+    })();
+    this.closureWaveMicroPromise = promise;
+    void promise.catch(() => {
+      this.closureWaveMicroPromise = null;
     });
     return promise;
   }
@@ -700,7 +942,11 @@ export class NativeSurface {
     sunShadows = true,
     deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
   ): Promise<void> {
-    const jobs: Promise<unknown>[] = [this.prepareClosureCompactPipeline()];
+    const jobs: Promise<unknown>[] = [
+      this.prepareClosurePreAllocPipeline(),
+      this.prepareClosureWavePipelines(),
+      this.prepareClosureWaveMicroPipelines()
+    ];
     if (background) {
       jobs.push(this.ready);
     }
@@ -1441,7 +1687,11 @@ export class NativeSurface {
         await this.prepareMicroVisAttrPipeline(frame.geometry.banks.length, hasWind);
       }
       if (frame.hasDeferredExtended !== false) {
-        await this.prepareClosureCompactPipeline();
+        await Promise.all([
+          this.prepareClosurePreAllocPipeline(),
+          this.prepareClosureWavePipelines(),
+          ...(hasMicroVis ? [this.prepareClosureWaveMicroPipelines()] : [])
+        ]);
       }
       await this.prepareDeferredPipelines(frame.publication, frame.hasActiveSunShadows ?? true);
       await this.tiles.prepare(this.executionFrame(frame));
@@ -1574,6 +1824,12 @@ export class NativeSurface {
             layout: route.feedback.layout,
             entries: [...route.feedback.entries, { binding: 1, resource: { buffer: frame.virtualFeedback } }]
           });
+          if (route.waveFeedback) {
+            route.waveGroup2 = this.bindGroups.create(this.device, {
+              layout: route.waveFeedback.layout,
+              entries: [...route.waveFeedback.entries, { binding: 1, resource: { buffer: frame.virtualFeedback } }]
+            });
+          }
         }
       }
       const words = this.settingsWords;
@@ -2175,7 +2431,9 @@ export class NativeSurface {
       const microChunkCount = hasMicroVis ? bins.plan.microChunkCount : 0;
       let microVisAttrBuffer = previous?.microVisAttrBuffer;
       let microChunkUniforms = previous?.microChunkUniforms;
+      let microChunkUniformsWave = previous?.microChunkUniformsWave;
       let microRouteConstants = previous?.microRouteConstants;
+      let waveMicroQueueSettings = previous?.waveMicroQueueSettings;
       if (hasMicroVis && microChunkCap > 0 && microChunkCount > 0 && bins.queue !== null) {
         if (microVisAttrBuffer === undefined) {
           const microBytes = microChunkCap * MICRO_VIS_ATTR_RECORD_BYTES;
@@ -2196,6 +2454,13 @@ export class NativeSurface {
           }
           microChunkUniforms = buffer(microChunkCount * 256, chunkWords);
         }
+        if (microChunkUniformsWave === undefined) {
+          const chunkWaveWords = new Uint32Array(microChunkCount * 64);
+          for (let c = 0; c < microChunkCount; c++) {
+            chunkWaveWords.set([(c | 0x80000000) >>> 0, c * microChunkCap, metadataWords, chunkTableOffset], c * 64);
+          }
+          microChunkUniformsWave = buffer(microChunkCount * 256, chunkWaveWords);
+        }
         if (microRouteConstants === undefined) {
           const binCount = frame.routes.length;
           const rcWords = new Uint32Array(Math.max(1, microChunkCount * binCount) * 64);
@@ -2207,6 +2472,25 @@ export class NativeSurface {
           }
           microRouteConstants = buffer(Math.max(1, microChunkCount * binCount) * 256, rcWords);
         }
+        if (waveMicroQueueSettings === undefined) {
+          waveMicroQueueSettings = buffer(
+            48,
+            new Uint32Array([
+              frame.width,
+              frame.height,
+              frame.routes.length,
+              metadataWords,
+              microChunkCap,
+              microChunkCount,
+              chunkTableOffset,
+              bins.plan.maxGroups,
+              bins.plan.pixels,
+              0,
+              0,
+              0
+            ])
+          );
+        }
       }
       const visibilityView = createNativeTextureView(frame.visibility);
       let microVisAttrState: MicroVisAttrState | undefined;
@@ -2214,6 +2498,8 @@ export class NativeSurface {
         hasMicroVis &&
         microVisAttrBuffer !== undefined &&
         microChunkUniforms !== undefined &&
+        microChunkUniformsWave !== undefined &&
+        waveMicroQueueSettings !== undefined &&
         bins.queue !== null &&
         microChunkCount > 0
       ) {
@@ -2243,6 +2529,7 @@ export class NativeSurface {
             : [])
         ];
         const chunkGroups: GPUBindGroup[] = [];
+        const waveChunkGroups: GPUBindGroup[] = [];
         for (let c = 0; c < microChunkCount; c++) {
           chunkGroups.push(
             this.bindGroups.create(this.device, {
@@ -2253,8 +2540,23 @@ export class NativeSurface {
               ]
             })
           );
+          waveChunkGroups.push(
+            this.bindGroups.create(this.device, {
+              layout: microPipe.layout,
+              entries: [
+                ...baseMicroEntries,
+                { binding: 7, resource: { buffer: microChunkUniformsWave, offset: c * 256, size: 16 } }
+              ]
+            })
+          );
         }
-        microVisAttrState = { pipeline: microPipe.pipeline, chunkGroups, chunkCount: microChunkCount };
+        microVisAttrState = {
+          pipeline: microPipe.pipeline,
+          chunkGroups,
+          waveChunkGroups,
+          chunkCount: microChunkCount,
+          waveQueueSettings: waveMicroQueueSettings
+        };
       }
       const geometryEntries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: settings } },
@@ -2324,6 +2626,8 @@ export class NativeSurface {
         }
         const constants =
           previous?.routeBuffers[bin]!.constants ?? buffer(16, new Uint32Array([bin, 0, 0, 0]));
+        const waveConstants =
+          previous?.routeBuffers[bin]!.waveConstants ?? buffer(16, new Uint32Array([bin, 0, 0, 1]));
         const program = frame.publication.entries.find(
           (entry) => entry.programIndex === route.programIndex
         )!.program;
@@ -2400,11 +2704,20 @@ export class NativeSurface {
             chunkFeedback = fbList;
           }
         }
+        const waveEntries = entries.map((e) =>
+          e.binding === 3 ? { binding: 3, resource: { buffer: waveConstants } } : e
+        );
+        const waveGroup2 = !isMicroVis && !route.unlit && deferredGbuf !== undefined
+          ? this.bindGroups.create(this.device, { layout: pipeline.layouts[2]!, entries: waveEntries })
+          : undefined;
         routes.push({
           pipeline: pipeline.pipeline,
           groups,
           constants,
+          waveConstants,
+          ...(waveGroup2 !== undefined ? { waveGroup2 } : {}),
           inputs,
+          unlit: route.unlit,
           microVisAttr: isMicroVis,
           ...(chunkGroups ? { chunkGroups } : {}),
           ...(chunkFeedback ? { chunkFeedback } : {}),
@@ -2413,7 +2726,15 @@ export class NativeSurface {
                 feedback: {
                   layout: pipeline.layouts[2]!,
                   entries: entries.filter((entry) => entry.binding !== 1)
-                }
+                },
+                ...(waveGroup2 !== undefined
+                  ? {
+                      waveFeedback: {
+                        layout: pipeline.layouts[2]!,
+                        entries: waveEntries.filter((entry) => entry.binding !== 1)
+                      }
+                    }
+                  : {})
               }
             : {})
         });
@@ -2423,7 +2744,9 @@ export class NativeSurface {
         deferredLocalDirect,
         microVisAttrBuffer,
         microChunkUniforms,
+        microChunkUniformsWave,
         microRouteConstants,
+        waveMicroQueueSettings,
         microChunkCapacity: microChunkCap,
         width: frame.width,
         height: frame.height,
@@ -2433,7 +2756,7 @@ export class NativeSurface {
         settings,
         shadingView,
         resources,
-        routeBuffers: routes.map(({ constants, inputs }) => ({ constants, inputs })),
+        routeBuffers: routes.map(({ constants, waveConstants, inputs }) => ({ constants, waveConstants, inputs })),
         ownedHdr: frame.output === undefined ? hdr : null,
         references: 0
       };
@@ -2521,19 +2844,46 @@ export class NativeSurface {
         state.deferredGbuf.closureCtrl !== null &&
         this.scheme2bClosureClearedFrameIndex !== cur
       ) {
-        // Card G.3: Zero atomic cursors [0..3], per-tile mixed heads in ctrl, and 32 B/tile dual-bitmap headers in pool
-        // (skipped when Scheme 2B TileClosurePreAlloc already cleared and populated Phase 1 POPC headers for this frame).
+        // R0.19: Zero atomic cursors [0..3], per-tile state/spill region in ctrl, and 32 B/tile pure-POPC headers
+        // (skipped when Scheme 2B TileClosurePreAlloc already cleared and populated Wave 0 headers for this frame).
+        const plan = state.deferredGbuf.closurePoolPlan;
         encoder.clearBuffer(state.deferredGbuf.closureCtrl, 0, 16);
         encoder.clearBuffer(
           state.deferredGbuf.closureCtrl,
           SPARSE_CLOSURE_CTRL_META_WORDS * 4,
-          state.deferredGbuf.closurePoolPlan.ctrlHeadClearBytes
+          plan.ctrlHeadClearBytes
         );
         encoder.clearBuffer(
           state.deferredGbuf.closurePool,
           SPARSE_CLOSURE_POOL_META_BYTES,
-          state.deferredGbuf.closurePoolPlan.headerClearBytes
+          plan.headerClearBytes
         );
+        if (this.closurePreAllocPipeline !== null) {
+          const settingsBuf = this.obtainClosurePreAllocSettingsBuffer();
+          this.closurePreAllocWords[0] = state.width;
+          this.closurePreAllocWords[1] = state.height;
+          this.closurePreAllocWords[2] = plan.tilesX;
+          this.closurePreAllocWords[3] = plan.tilesY;
+          this.device.queue.writeBuffer(settingsBuf, 0, this.closurePreAllocWords);
+          const preAllocBg = this.bindGroups.create(this.device, {
+            layout: this.closurePreAllocPipeline.layout,
+            entries: [
+              { binding: 0, resource: { buffer: settingsBuf } },
+              { binding: 1, resource: createNativeTextureView(state.visibility) },
+              { binding: 2, resource: { buffer: state.geometry.instances } },
+              { binding: 3, resource: { buffer: state.publication.rasterDirectory } },
+              { binding: 4, resource: { buffer: state.deferredGbuf.closurePool } },
+              { binding: 5, resource: { buffer: state.deferredGbuf.closureCtrl } }
+            ]
+          });
+          const preAllocPass = beginNativeComputePass(encoder, 376, {
+            label: "NativeSurface/TileClosurePreAlloc"
+          });
+          preAllocPass.setPipeline(this.closurePreAllocPipeline.pipeline);
+          preAllocPass.setBindGroup(0, preAllocBg);
+          preAllocPass.dispatchWorkgroups(plan.tilesX, plan.tilesY, 1);
+          preAllocPass.end();
+        }
       }
     }
     encoder.copyBufferToBuffer(state.preExposure, 0, state.settings, 60, 4);
@@ -2661,40 +3011,15 @@ export class NativeSurface {
     } else if (state.microVisAttr === undefined) {
       beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" }).end();
     }
-    // Card G.3: Indirectly compact rare multi-bin mixed 8x8 tiles into POPC Slab 1/2 order (`0.000 ms` when 0 mixed tiles).
+    // R0.19: Mirror Wave 0 committed Slab 1/2 counts & wave telemetry into closurePool meta words [10..13].
     if (
       state.deferredGbuf !== undefined &&
       state.deferredGbuf.closurePool !== null &&
       state.deferredGbuf.closureCtrl !== null
     ) {
-      const compact = this.closureCompactPipeline;
-      if (compact === null) {
-        throw new Error("NativeSurface/TileClosureCompactMixed must be prepared asynchronously before encodeGBuffer");
-      }
-      const indirectBuf = this.obtainClosureCompactIndirectBuffer();
-      encoder.copyBufferToBuffer(
-        state.deferredGbuf.closureCtrl,
-        SPARSE_CLOSURE_CTRL_INDIRECT_BYTE_OFFSET,
-        indirectBuf,
-        0,
-        12
-      );
-      const compactBg = this.bindGroups.create(this.device, {
-        layout: compact.layout,
-        entries: [
-          { binding: 0, resource: { buffer: state.deferredGbuf.closurePool } },
-          { binding: 1, resource: { buffer: state.deferredGbuf.closureCtrl } }
-        ]
-      });
-      const compactPass = beginNativeComputePass(encoder, 193, {
-        label: "NativeSurface/TileClosureCompactMixed"
-      });
-      compactPass.setPipeline(compact.pipeline);
-      compactPass.setBindGroup(0, compactBg);
-      compactPass.dispatchWorkgroupsIndirect(indirectBuf, 0);
-      compactPass.end();
-      // Mirror live atomic cursors [0..3] into closurePool meta words [10..13] for single-buffer audit/readback.
-      encoder.copyBufferToBuffer(state.deferredGbuf.closureCtrl, 0, state.deferredGbuf.closurePool, 40, 16);
+      encoder.copyBufferToBuffer(state.deferredGbuf.closureCtrl, 64, state.deferredGbuf.closurePool, 40, 8);
+      encoder.copyBufferToBuffer(state.deferredGbuf.closureCtrl, 60, state.deferredGbuf.closurePool, 48, 4);
+      encoder.copyBufferToBuffer(state.deferredGbuf.closureCtrl, 12, state.deferredGbuf.closurePool, 52, 4);
     }
     this.gbufferEncoded = true;
     if (state.deferredProfile === undefined) {
@@ -2745,7 +3070,7 @@ export class NativeSurface {
       if (resolve?.depthPyramid !== undefined) {
         this.currentDepthPyramid = resolve.depthPyramid;
       }
-      this.deferredLighting.encode(encoder, {
+      const spillCtx = this.deferredLighting.encode(encoder, {
         profile: state.deferredProfile,
         width: state.width,
         height: state.height,
@@ -2797,6 +3122,145 @@ export class NativeSurface {
         giEnvVisibility: resolve?.giEnvVisibility,
         vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams
       });
+      // R0.19: Same-frame Count-Prefix Wave Spill (`w = 1 .. maxWaves - 1`) inside ONE fused compute pass.
+      // Indirectly gated on `spill_count > 0`: executes 0 workgroups (and preserves Wave 0 headers intact!)
+      // when 1%–12.5% extended scenes fit in Wave 0, while losslessly resolving up to 100% 4K Slab 1+2 on Frame 1.
+      const closurePlan = state.deferredGbuf.closurePoolPlan;
+      if (
+        spillCtx !== null &&
+        state.deferredGbuf.closurePool !== null &&
+        state.deferredGbuf.closureCtrl !== null &&
+        closurePlan.enabled &&
+        closurePlan.maxWaves > 1
+      ) {
+        const wavePipes = this.closureWavePipelines;
+        if (wavePipes === null) {
+          throw new Error("NativeSurface/TileClosureWavePlan must be prepared asynchronously before encodeDeferredResolve");
+        }
+        const waveIndirect = this.obtainClosureWaveIndirectBuffer();
+        const prepareBg = this.bindGroups.create(this.device, {
+          layout: wavePipes.prepareLayout,
+          entries: [
+            { binding: 0, resource: { buffer: state.deferredGbuf.closurePool } },
+            { binding: 1, resource: { buffer: state.deferredGbuf.closureCtrl } },
+            { binding: 2, resource: { buffer: waveIndirect } }
+          ]
+        });
+        const planBg = this.bindGroups.create(this.device, {
+          layout: wavePipes.planLayout,
+          entries: [
+            { binding: 0, resource: { buffer: state.deferredGbuf.closurePool } },
+            { binding: 1, resource: { buffer: state.deferredGbuf.closureCtrl } }
+          ]
+        });
+        const nonMicroWaveRoutes = state.routes.filter((r) => !r.microVisAttr && !r.unlit && r.waveGroup2 !== undefined);
+        const microWaveRoutes = state.routes
+          .map((r, bin) => ({ route: r, bin }))
+          .filter(({ route }) => route.microVisAttr && !route.unlit && route.chunkGroups !== undefined);
+        const hasWaveMicro =
+          microWaveRoutes.length > 0 &&
+          state.microVisAttr !== undefined &&
+          state.bins.queue !== null &&
+          state.bins.scratch !== null &&
+          this.closureWaveMicroPipelines !== null;
+        const waveMicroBg = hasWaveMicro
+          ? this.bindGroups.create(this.device, {
+              layout: this.closureWaveMicroPipelines!.layout,
+              entries: [
+                { binding: 0, resource: { buffer: state.microVisAttr!.waveQueueSettings } },
+                { binding: 1, resource: createNativeTextureView(state.visibility) },
+                { binding: 2, resource: { buffer: state.geometry.instances } },
+                { binding: 3, resource: { buffer: state.publication.data } },
+                { binding: 4, resource: { buffer: state.deferredGbuf.closurePool } },
+                { binding: 5, resource: { buffer: state.deferredGbuf.closureCtrl } },
+                { binding: 6, resource: { buffer: state.bins.scratch! } },
+                { binding: 7, resource: { buffer: state.bins.queue! } }
+              ]
+            })
+          : null;
+        const waveMicroChunks =
+          hasWaveMicro && state.allocation.microChunkCapacity > 0
+            ? Math.min(
+                state.microVisAttr!.chunkCount,
+                Math.max(1, Math.ceil(closurePlan.slab1Cap / state.allocation.microChunkCapacity))
+              )
+            : 0;
+
+        const spillPass = beginNativeComputePass(encoder, 193, {
+          label: "NativeSurface/SparseClosureWaveSpill"
+        });
+        for (let w = 1; w < closurePlan.maxWaves; w++) {
+          spillPass.setPipeline(wavePipes.preparePipeline);
+          spillPass.setBindGroup(0, prepareBg);
+          spillPass.dispatchWorkgroups(1);
+
+          spillPass.setPipeline(wavePipes.clearPipeline);
+          spillPass.setBindGroup(0, planBg);
+          spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_CLEAR_INDIRECT_OFFSET);
+
+          spillPass.setPipeline(wavePipes.planPipeline);
+          spillPass.setBindGroup(0, planBg);
+          spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_PLAN_INDIRECT_OFFSET);
+
+          spillPass.setPipeline(wavePipes.finalizePipeline);
+          spillPass.setBindGroup(0, prepareBg);
+          spillPass.dispatchWorkgroups(1);
+
+          for (const route of nonMicroWaveRoutes) {
+            spillPass.setPipeline(route.pipeline);
+            spillPass.setBindGroup(0, route.groups[0]!);
+            spillPass.setBindGroup(1, route.groups[1]!);
+            spillPass.setBindGroup(2, route.waveGroup2!);
+            spillPass.setBindGroup(3, route.groups[3]!);
+            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+          }
+
+          if (hasWaveMicro && waveMicroBg !== null) {
+            const wm = this.closureWaveMicroPipelines!;
+            spillPass.setPipeline(wm.resetPipeline);
+            spillPass.setBindGroup(0, waveMicroBg);
+            spillPass.dispatchWorkgroups(1);
+
+            spillPass.setPipeline(wm.countPipeline);
+            spillPass.setBindGroup(0, waveMicroBg);
+            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+
+            spillPass.setPipeline(wm.finalizePipeline);
+            spillPass.setBindGroup(0, waveMicroBg);
+            spillPass.dispatchWorkgroups(1);
+
+            spillPass.setPipeline(wm.scatterPipeline);
+            spillPass.setBindGroup(0, waveMicroBg);
+            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+
+            const micro = state.microVisAttr!;
+            for (let c = 0; c < waveMicroChunks; c++) {
+              spillPass.setPipeline(micro.pipeline);
+              spillPass.setBindGroup(0, micro.waveChunkGroups[c]!);
+              spillPass.dispatchWorkgroupsIndirect(state.bins.queue!, state.bins.microChunkIndirectOffset(c));
+              for (const { route, bin } of microWaveRoutes) {
+                spillPass.setPipeline(route.pipeline);
+                spillPass.setBindGroup(0, route.groups[0]!);
+                spillPass.setBindGroup(1, route.groups[1]!);
+                spillPass.setBindGroup(2, route.chunkGroups![c]!);
+                spillPass.setBindGroup(3, route.groups[3]!);
+                spillPass.dispatchWorkgroupsIndirect(
+                  state.bins.queue!,
+                  state.bins.microBinChunkIndirectOffset(c, bin)
+                );
+              }
+            }
+          }
+
+          this.deferredLighting.encodeWaveSpillDispatches(
+            spillPass,
+            spillCtx,
+            waveIndirect,
+            SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET
+          );
+        }
+        spillPass.end();
+      }
     }
     this.encoded = true;
     recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
@@ -3065,12 +3529,20 @@ export class NativeSurface {
         this.dummyClosureCtrl.destroy();
         this.dummyClosureCtrl = null;
       }
-      if (this.closureCompactIndirect !== null) {
-        this.closureCompactIndirect.destroy();
-        this.closureCompactIndirect = null;
+      if (this.closurePreAllocSettings !== null) {
+        this.closurePreAllocSettings.destroy();
+        this.closurePreAllocSettings = null;
       }
-      this.closureCompactPipeline = null;
-      this.closureCompactPromise = null;
+      if (this.closureWaveIndirect !== null) {
+        this.closureWaveIndirect.destroy();
+        this.closureWaveIndirect = null;
+      }
+      this.closurePreAllocPipeline = null;
+      this.closurePreAllocPromise = null;
+      this.closureWavePipelines = null;
+      this.closureWavePromise = null;
+      this.closureWaveMicroPipelines = null;
+      this.closureWaveMicroPromise = null;
       if (this.ownedDeferredGbuf !== null) {
         this.releaseDeferredGbufSet(this.ownedDeferredGbuf.gbuf);
         this.ownedDeferredGbuf = null;

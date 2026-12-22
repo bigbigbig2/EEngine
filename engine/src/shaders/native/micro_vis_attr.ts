@@ -291,7 +291,9 @@ fn micro_vis_attr_interpolate(
 ) {
   let wg_base = (group.y * groups.x + group.x) * 64u;
   let local_idx = wg_base + lane;
-  let chunk_count = native_tiles[chunk_params.w + chunk_params.x * 4u + 3u];
+  let allow_mrt = (chunk_params.x & 0x80000000u) != 0u;
+  let chunk_index = chunk_params.x & 0x7fffffffu;
+  let chunk_count = native_tiles[chunk_params.w + chunk_index * 4u + 3u];
   let in_chunk = local_idx < chunk_count;
   let packed_xy = select(0x4000u, native_tiles[chunk_params.z + chunk_params.y + local_idx], in_chunk);
   let lane_empty = !in_chunk || (packed_xy & 0x4000u) != 0u;
@@ -304,8 +306,9 @@ fn micro_vis_attr_interpolate(
     wg_uprim_mode = select(0u, 1u, is_uprim);
     wg_u_valid = 0u;
     if (is_uprim) {
-      let key0 = textureLoad(visibility, vec2i(pixel), 0).xy;
-      if (!all(key0 == EENGINE_VISIBILITY_KEY_EMPTY) && (key0.y & 0x80000000u) == 0u) {
+      let raw_key0 = textureLoad(visibility, vec2i(pixel), 0).xy;
+      if (!all(raw_key0 == EENGINE_VISIBILITY_KEY_EMPTY) && (allow_mrt || (raw_key0.y & 0x80000000u) == 0u)) {
+        let key0 = select(raw_key0, vec2u(raw_key0.x, raw_key0.y & 0x7fffffffu), allow_mrt);
         let dec0 = eengine_visibility_key_decode(key0);
         let dcap = source_heap[0u];
         if (
@@ -489,11 +492,12 @@ fn micro_vis_attr_interpolate(
     micro_attrs[local_idx].v0 = vec4u(0u);
     return;
   }
-  let key = textureLoad(visibility, vec2i(pixel), 0).xy;
-  if (all(key == EENGINE_VISIBILITY_KEY_EMPTY) || (key.y & 0x80000000u) != 0u) {
+  let raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+  if (all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY) || (!allow_mrt && (raw_key.y & 0x80000000u) != 0u)) {
     micro_attrs[local_idx].v0 = vec4u(0u);
     return;
   }
+  let key = select(raw_key, vec2u(raw_key.x, raw_key.y & 0x7fffffffu), allow_mrt);
   let decoded = eengine_visibility_key_decode(key);
   let desc_cap = source_heap[0u];
   if (

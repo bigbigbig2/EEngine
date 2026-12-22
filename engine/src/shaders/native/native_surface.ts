@@ -1660,11 +1660,13 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
     (resolved.flags & 16u) != 0u && dot(resolved.world_plane.xyz, settings.camera_position_exposure.xyz - position) < 0.0
   );
   let deferred_packed = deferred_surface_write(pixel, material, mapped_normal, geom_n, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
-  cl_has1 = deferred_packed.has_slab1;
-  cl_has2 = deferred_packed.has_slab2;
-  cl_tflags = deferred_packed.tile_flags;
-  cl_s1 = deferred_packed.slab1;
-  cl_s2 = deferred_packed.slab2;
+  // Pass cl_has1=true for every owned shaded pixel (with cl_s1=vec4u(0u) when dynamically neutral
+  // so pre-allocated slots clear to pflags=0, while inactive/other-bin lanes stay cl_has1=false).
+  cl_has1 = true;
+  cl_has2 = deferred_packed.has_slab1 && deferred_packed.has_slab2;
+  cl_tflags = select(0u, deferred_packed.tile_flags, deferred_packed.has_slab1);
+  cl_s1 = select(vec4u(0u), deferred_packed.slab1, deferred_packed.has_slab1);
+  cl_s2 = select(vec4u(0u), deferred_packed.slab2, deferred_packed.has_slab1 && deferred_packed.has_slab2);
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
@@ -2443,17 +2445,43 @@ ${microMaterial}
   const sharedCachePopulate = "  let cache_slot = select(0xffffffffu, 0u, tile_broadcast);";
   const pixelSelection = profile.compact
     ? /* wgsl */ `
-  let record = (route.x + route.z) * 8u;
-  let pixel_count = native_tiles[record + 1u];
+  var pixel = vec2u(0u);
+  var lane_active = false;
+  var packed_xy = 0x4000u;
+  var pixel_count = 0u;
+  ${
+    deferred
+      ? `if (route.w != 0u) {
+    let tiles_x = deferred_closure_pool[0u].x;
+    let wave_count = atomicLoad(&deferred_closure_ctrl[3u]);
+    let linear_wg = group.y * 256u + group.x;
+    if (linear_wg < wave_count && tiles_x != 0u) {
+      let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
+      let tile_idx = atomicLoad(&deferred_closure_ctrl[wt_base + linear_wg]);
+      pixel = vec2u((tile_idx % tiles_x) * 8u + (lane & 7u), (tile_idx / tiles_x) * 8u + (lane >> 3u));
+      lane_active = all(pixel < settings.dimensions.xy) && closure_pool_tile_has_bit(pixel);
+    }
+  } else {
+    let record = (route.x + route.z) * 8u;
+    pixel_count = native_tiles[record + 1u];
+    let work_index = (group.y * groups.x + group.x) * 64u + lane;
+    let in_work = work_index < pixel_count;
+    packed_xy = select(0x4000u, native_tiles[native_tiles[record] + work_index], in_work);
+    lane_active = in_work && (packed_xy & 0x4000u) == 0u;
+    pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);
+  }`
+      : `let record = (route.x + route.z) * 8u;
+  pixel_count = native_tiles[record + 1u];
   let work_index = (group.y * groups.x + group.x) * 64u + lane;
   let in_work = work_index < pixel_count;
-  let packed_xy = select(0x4000u, native_tiles[native_tiles[record] + work_index], in_work);
-  let lane_active = in_work && (packed_xy & 0x4000u) == 0u;
-  let pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);
+  packed_xy = select(0x4000u, native_tiles[native_tiles[record] + work_index], in_work);
+  lane_active = in_work && (packed_xy & 0x4000u) == 0u;
+  pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);`
+  }
 
   if (lane == 0u) {
     wg_tile_broadcast = 0u;
-    if (lane_active && (packed_xy & 0x80000000u) != 0u && geometry_frame.control.generation == settings.dimensions.w) {
+    if (${deferred ? "route.w == 0u && " : ""}lane_active && (packed_xy & 0x80000000u) != 0u && geometry_frame.control.generation == settings.dimensions.w) {
       let rep_key = textureLoad(visibility, vec2i(pixel), 0).xy;
       let rep_decoded = eengine_visibility_key_decode(rep_key);
       if (rep_decoded.valid != 0u && geometry_key_in_range(rep_decoded)) {
@@ -2475,15 +2503,35 @@ ${microMaterial}
   let tile_broadcast = workgroupUniformLoad(&wg_tile_broadcast) != 0u;
   var lane_key = EENGINE_VISIBILITY_KEY_EMPTY;
   if (!tile_broadcast && lane_active) {
-    lane_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+    let raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+    lane_key = ${deferred ? "select(raw_key, vec2u(raw_key.x, raw_key.y & 0x7fffffffu), route.w != 0u && !all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY))" : "raw_key"};
   }
 ${sharedCachePopulate}
 
 `
     : /* wgsl */ `
-  let pixel = id.xy + vec2u(route.y & 65535u, route.y >> 16u);
-  let in_bounds = all(pixel < settings.dimensions.xy);
-  let dense_key = select(EENGINE_VISIBILITY_KEY_EMPTY, textureLoad(visibility, vec2i(pixel), 0).xy, in_bounds);
+  var pixel = id.xy + vec2u(route.y & 65535u, route.y >> 16u);
+  var in_bounds = all(pixel < settings.dimensions.xy);
+  ${
+    deferred
+      ? `if (route.w != 0u) {
+    let tiles_x = deferred_closure_pool[0u].x;
+    let wave_count = atomicLoad(&deferred_closure_ctrl[3u]);
+    let linear_wg = group.y * 256u + group.x;
+    if (linear_wg < wave_count && tiles_x != 0u) {
+      let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
+      let tile_idx = atomicLoad(&deferred_closure_ctrl[wt_base + linear_wg]);
+      pixel = vec2u((tile_idx % tiles_x) * 8u + (lane & 7u), (tile_idx / tiles_x) * 8u + (lane >> 3u));
+      in_bounds = all(pixel < settings.dimensions.xy) && closure_pool_tile_has_bit(pixel);
+    } else {
+      pixel = vec2u(0u);
+      in_bounds = false;
+    }
+  }`
+      : ""
+  }
+  let raw_dense_key = select(EENGINE_VISIBILITY_KEY_EMPTY, textureLoad(visibility, vec2i(pixel), 0).xy, in_bounds);
+  let dense_key = ${deferred ? "select(raw_dense_key, vec2u(raw_dense_key.x, raw_dense_key.y & 0x7fffffffu), route.w != 0u && !all(raw_dense_key == EENGINE_VISIBILITY_KEY_EMPTY))" : "raw_dense_key"};
 
   if (lane == 0u) {
     wg_tile_broadcast = 0u;
@@ -2751,7 +2799,7 @@ ${pixelSelection}
 ${
   deferred
     ? `  if (lane == 0u) {
-    wg_cl_uniform_tile = ${profile.compact ? "select(0u, 1u, (packed_xy & 0x8000u) != 0u && ((group.y * groups.x + group.x) * 64u + 64u) <= pixel_count)" : "0u"};
+    wg_cl_uniform_tile = ${profile.compact ? "select(0u, 1u, route.w == 0u && (packed_xy & 0x8000u) != 0u && ((group.y * groups.x + group.x) * 64u + 64u) <= pixel_count)" : "0u"};
   }
   let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;
   var cl_has1 = false;

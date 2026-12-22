@@ -44,7 +44,7 @@ import {
   CLOSURE_PIXEL_FLAG_COAT,
   CLOSURE_PIXEL_FLAG_SLAB2,
   CLOSURE_PIXEL_FLAG_THIN_FILM,
-  CLOSURE_TILE_FLAG_DIRECT_64,
+  SPARSE_CLOSURE_DISPATCH_X_STRIDE,
   SPARSE_CLOSURE_POOL_META_V4,
   SPARSE_CLOSURE_TILE_HEADER_V4,
   SPARSE_CLOSURE_POOL_READ_WGSL
@@ -125,6 +125,8 @@ export const OPAQUE_DEFERRED_VBAO_HALF_BINDING = 15;
 export const OPAQUE_DEFERRED_VBAO_PARAMS_BINDING = 16;
 /** Card H/M7 sparse dual-sharp clearcoat base pool + packed sky_frac binding inside Group 0 (only when reflections != off). */
 export const OPAQUE_DEFERRED_REFL_SECONDARY_BINDING = 17;
+/** R0.19 sparse closure wave-spill control buffer binding inside Group 0 of the env-gi pass (disjoint from refl_secondary=17). */
+export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
 /** Capture-only half-res GI EnvDirect diffuse/specular split textures inside Group 1 of the env-gi pass (Card E). */
 export const OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING = 27;
 export const OPAQUE_DEFERRED_HALF_GI_ENV_SPEC_BINDING = 28;
@@ -306,7 +308,10 @@ ${inlineVbaoPass2BWgsl(OPAQUE_DEFERRED_VBAO_HALF_BINDING)}
  * Hardware Local VSM Compare. Reads 16 B/px Layer 0 (Layer 1 only on coat/foliage pixels) and
  * writes 8 B/px rgba16float local direct radiance.
  */
-export function opaqueDeferredLocalLightWgsl(profile: OpaqueDeferredLightingDescriptorProfile): string {
+export function opaqueDeferredLocalLightWgsl(
+  profile: OpaqueDeferredLightingDescriptorProfile,
+  includeWaveCtrl = true
+): string {
   const includeRect = profile.hasRectAreaLights !== false;
   const lighting = nativeLocalLighting(
     true,
@@ -349,7 +354,7 @@ ${DEFERRED_LOCAL_UNPACK_WGSL}
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${profile.localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<vec2u>;" : ""}
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${profile.localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<vec2u>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
 
 // Group 1: Local lighting (read-only lighting_directory -> Turing L1 RO cache) and AO
 @group(1) @binding(0) var<storage, read> node: array<u32>;
@@ -360,12 +365,38 @@ ${deferredLocalOcclusionFunctionWgsl(profile.ambientOcclusion)}
 ${profile.localContactShadows ? `@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+${
+  includeWaveCtrl
+    ? `fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u
+) {
+  let dims = settings.dimensions.xy;
+  var pixel = id.xy;
+  if (CLOSURE_WAVE_SPILL) {
+    let tiles_x = deferred_closure_pool[0u].x;
+    let wave_count = deferred_closure_ctrl[3u];
+    let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
+    if (linear_wg >= wave_count || tiles_x == 0u) {
+      return;
+    }
+    let wt_base = deferred_closure_ctrl[7u];
+    let tile_idx = deferred_closure_ctrl[wt_base + linear_wg];
+    pixel = vec2u((tile_idx % tiles_x) * 8u + local_id.x, (tile_idx / tiles_x) * 8u + local_id.y);
+    if (any(pixel >= dims) || !closure_pool_active() || !closure_pool_load_slab1(pixel).valid) {
+      return;
+    }
+  } else if (any(pixel >= dims)) {
+    return;
+  }`
+    : `fn main(@builtin(global_invocation_id) id: vec3u) {
   let dims = settings.dimensions.xy;
   if (any(id.xy >= dims)) {
     return;
   }
-  let pixel = id.xy;
+  let pixel = id.xy;`
+}
   let lighting_mode = shading_view.lighting_mode;
   if (lighting_mode != 0u && lighting_mode != 4u) {${terms ? "\n    textureStore(local_terms_out, vec2i(pixel), vec4u(0u));" : ""}
     return;
@@ -800,7 +831,7 @@ fn main(
  * is visible; runs exact full OpenPBR 1.1 `re_direct_physical` only on tiles emitted by Fast pass).
  */
 export function opaqueDeferredLocalLightExtWgsl(profile: OpaqueDeferredLightingDescriptorProfile): string {
-  const base = opaqueDeferredLocalLightWgsl({ ...profile, hasRectAreaLights: false, lightingTerms: false });
+  const base = opaqueDeferredLocalLightWgsl({ ...profile, hasRectAreaLights: false, lightingTerms: false }, false);
   return base
     .replace(
       "@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;",
@@ -2079,6 +2110,9 @@ struct HalfGiProbeGeom {
 // Capture-only storage buffer (16 B/half-res px, 0 B in production) keeps HalfResGi strictly at 3 storage textures <= 4.
 @group(0) @binding(12) var<storage, read_write> out_half_env: array<vec4u>;`)}
 @group(0) @binding(13) var<storage, read> half_closure_pool: array<vec4u>;
+@group(0) @binding(14) var<storage, read> half_closure_ctrl: array<u32>;
+
+override CLOSURE_WAVE_SPILL: bool = false;
 
 fn half_gi_read_coat_roughness(pixel: vec2u) -> f32 {
   let meta0 = half_closure_pool[0u];
@@ -2092,7 +2126,7 @@ fn half_gi_read_coat_roughness(pixel: vec2u) -> f32 {
     return 0.36;
   }
   let h0 = half_closure_pool[h_v4];
-  if ((h0.w & 0x7fffffffu) == 0u) {
+  if (h0.w == 0u) {
     return 0.36;
   }
   let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
@@ -2111,8 +2145,7 @@ fn half_gi_read_coat_roughness(pixel: vec2u) -> f32 {
   if (!has_bit) {
     return 0.36;
   }
-  let is_direct = (h0.w & ${CLOSURE_TILE_FLAG_DIRECT_64}u) != 0u;
-  let idx1 = h0.z + select(rank, bit, is_direct);
+  let idx1 = h0.z + rank;
   let s1_cap = half_closure_pool[1u].x;
   let s1_at = (meta0.w >> 2u) + idx1;
   if (idx1 >= s1_cap || s1_at >= arrayLength(&half_closure_pool)) {
@@ -2601,23 +2634,40 @@ fn half_gi_eval_sh_spec(
 }
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u
+) {
   let dims = settings.dimensions.xy;
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
-  if (any(id.xy >= half_dims)) {
+  var half_px = id.xy;
+  if (CLOSURE_WAVE_SPILL) {
+    let tiles_x = half_closure_pool[0u].x;
+    let wave_count = half_closure_ctrl[3u];
+    let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
+    if (linear_wg >= wave_count || tiles_x == 0u || local_id.x >= 4u || local_id.y >= 4u) {
+      return;
+    }
+    let wt_base = half_closure_ctrl[7u];
+    let tile_idx = half_closure_ctrl[wt_base + linear_wg];
+    let tile_xy = vec2u(tile_idx % tiles_x, tile_idx / tiles_x);
+    half_px = tile_xy * 4u + local_id.xy;
+  }
+  if (any(half_px >= half_dims)) {
     return;
   }
-  let hp = vec2i(id.xy);
+  let hp = vec2i(half_px);
   if ((settings.source_payload.x & 2u) == 0u) {
     textureStore(out_half_diff, hp, vec4f(0.0, 0.0, 0.0, 0.0));
     textureStore(out_half_spec, hp, vec4f(0.0, 0.0, 0.0, 1.0));
     textureStore(out_half_meta, hp, vec4u(0u, 0u, 0u, 0u));${T(`
-    let env_idx = id.y * half_dims.x + id.x;
+    let env_idx = half_px.y * half_dims.x + half_px.x;
     if (env_idx < arrayLength(&out_half_env)) { out_half_env[env_idx] = vec4u(0u); }`)}
     return;
   }
 
-  let base = id.xy * 2u;
+  let base = half_px * 2u;
   let plane_up_on = (settings.source_payload.x & 128u) == 0u;
   var rep_pixel = min(base, dims - vec2u(1u));
   var rep_z = 0.0;
@@ -2692,7 +2742,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     textureStore(out_half_diff, hp, vec4f(0.0));
     textureStore(out_half_spec, hp, vec4f(0.0));
     textureStore(out_half_meta, hp, vec4u(0u));${T(`
-    let env_idx = id.y * half_dims.x + id.x;
+    let env_idx = half_px.y * half_dims.x + half_px.x;
     if (env_idx < arrayLength(&out_half_env)) { out_half_env[env_idx] = vec4u(0u); }`)}
     return;
   }
@@ -2797,7 +2847,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   textureStore(out_half_diff, hp, vec4f(gi_diff, gi_probe.valid));
   textureStore(out_half_spec, hp, vec4f(gi_spec, saturate(gi_probe.visibility.r)));
   textureStore(out_half_meta, hp, vec4u(meta_x, meta_y, 0u, 0u));${T(`
-  let env_idx = id.y * half_dims.x + id.x;
+  let env_idx = half_px.y * half_dims.x + half_px.x;
   if (env_idx < arrayLength(&out_half_env)) {
     out_half_env[env_idx] = vec4u(
       pack2x16float(gi_env_diff.rg),
@@ -3112,6 +3162,9 @@ fn deferred_sample_reflection(
 @group(0) @binding(8) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(9) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
+
+override CLOSURE_WAVE_SPILL: bool = false;
 
 // Group 1: Environment IBL, 1-tap Hybrid Sun Shadow Mask, and GI SH-L1 (zero standalone AO texture)
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
@@ -3553,10 +3606,25 @@ fn main(
   @builtin(local_invocation_index) lid: u32
 ) {
   let dims = settings.dimensions.xy;
+  var tile_xy = wg_id.xy;
+  var wave_active = true;
+  if (CLOSURE_WAVE_SPILL) {
+    let tiles_x = deferred_closure_pool[0u].x;
+    let wave_count = deferred_closure_ctrl[3u];
+    let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
+    if (linear_wg < wave_count && tiles_x != 0u) {
+      let wt_base = deferred_closure_ctrl[7u];
+      let tile_idx = deferred_closure_ctrl[wt_base + linear_wg];
+      tile_xy = vec2u(tile_idx % tiles_x, tile_idx / tiles_x);
+    } else {
+      tile_xy = vec2u(0u);
+      wave_active = false;
+    }
+  }
   ${
     gi || reflections || hasAo
       ? `{
-    let wg_half_origin = vec2i(wg_id.xy * 4u) - vec2i(1);
+    let wg_half_origin = vec2i(tile_xy * 4u) - vec2i(1);
     let lx = i32(lid % 6u);
     let ly = i32(lid / 6u);
     ${
@@ -3621,10 +3689,10 @@ fn main(
   workgroupBarrier();`
       : ""
   }
-  if (any(id.xy >= dims)) {
+  let pixel = select(id.xy, tile_xy * 8u + local_id.xy, CLOSURE_WAVE_SPILL);
+  if (!wave_active || any(pixel >= dims)) {
     return;
   }
-  let pixel = id.xy;
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
@@ -3652,6 +3720,9 @@ fn main(
   var env_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
   if (pool_active) {
     env_s1 = closure_pool_load_slab1(pixel);
+  }
+  if (CLOSURE_WAVE_SPILL && !env_s1.valid) {
+    return;
   }
   let has_ext = env_s1.valid;
   let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;

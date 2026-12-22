@@ -1974,7 +1974,14 @@ export class GpuNativeMaterialScene {
           alphaMask: mp.masked,
           hasEmissiveTexture: mp.emissive,
           wind: mp.wind,
-          unlit: mp.unlit
+          unlit: mp.unlit,
+          ...(isExtendedMrt && !mp.transparent && !mp.unlit
+            ? {
+                extendedSlab1: true,
+                extendedSlab2: hasSlab2,
+                extendedTileFlags: extTileFlagsHint
+              }
+            : {})
         },
         ...(emitFastMrt || emitExtendedSparseMrt
           ? {

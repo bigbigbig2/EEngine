@@ -135,27 +135,50 @@ test("G.3: SparseTileClosurePool allocates 0 B without extended materials and pa
   });
   assert.equal(emptyAudit.status, "PASS", JSON.stringify(emptyAudit));
 
+  const legacyRt31080p = 1920 * 1080 * 16;
+  const maxCoreStorage = 128 * 1024 * 1024;
   const slab1Only = planSparseTileClosurePool(1920, 1080, true, false);
   assert.equal(slab1Only.enabled, true);
   assert.equal(slab1Only.tileCount, 240 * 135);
   assert.equal(slab1Only.headerBytes, 240 * 135 * SPARSE_CLOSURE_TILE_HEADER_BYTES);
-  assert.equal(slab1Only.slab1Cap, 240 * 135 * 64);
+  assert.ok(slab1Only.slab1Cap > 0 && slab1Only.slab1Cap < 240 * 135 * 64, "1080p pool must be truly sparse, not full-screen Direct-64");
+  assert.ok(slab1Only.totalBytes < legacyRt31080p * 0.25, `1080p Slab 1 sparse pool (${slab1Only.totalBytes} B) must be << retired RT3 (${legacyRt31080p} B)`);
   assert.equal(slab1Only.slab2Cap, 0);
   assert.equal(slab1Only.mixedNodesCap, 0);
   assert.equal(slab1Only.mixedTilesCap, 240 * 135);
+  assert.ok(slab1Only.maxWaves >= 1 && slab1Only.maxWaves <= 8, `expected <= 8 waves, got ${slab1Only.maxWaves}`);
 
   const slab1And2 = planSparseTileClosurePool(1920, 1080, true, true);
-  assert.equal(slab1And2.slab1Cap, 240 * 135 * 64);
-  assert.equal(slab1And2.slab2Cap, 240 * 135 * 64);
+  assert.equal(slab1And2.slab1Cap, slab1Only.slab1Cap);
+  assert.equal(slab1And2.slab2Cap, slab1And2.slab1Cap);
   assert.equal(slab1And2.mixedNodesCap, 0);
   assert.ok(slab1Only.totalBytes < slab1And2.totalBytes, "Slab 2 must allocate 0 B when absent");
+  assert.ok(slab1And2.totalBytes < legacyRt31080p * 0.35, `1080p Slab 1+2 sparse pool (${slab1And2.totalBytes} B) must remain well below retired RT3 (${legacyRt31080p} B)`);
+  assert.ok(slab1And2.maxWaves <= 8);
+
+  // R0.19: 4K (3840x2160) Slab 1 + Slab 2 must stay strictly <= 128 MiB WebGPU Core maxStorageBufferBindingSize
+  // AND dynamically adapt on tighter device storage limits via wave spill without throwing.
+  const plan4k = planSparseTileClosurePool(3840, 2160, true, true, { maxStorageBytes: maxCoreStorage });
+  assert.equal(plan4k.tileCount, 480 * 270);
+  assert.ok(plan4k.tileCount > 65535);
+  assert.ok(plan4k.totalBytes <= maxCoreStorage, `4K pool (${plan4k.totalBytes} B) must fit <= 128 MiB Core limit`);
+  assert.ok(plan4k.ctrlBytes <= maxCoreStorage, `4K ctrl (${plan4k.ctrlBytes} B) must fit <= 128 MiB Core limit`);
+  assert.ok(plan4k.totalBytes < 40 * 1024 * 1024, `4K sparse pool (${plan4k.totalBytes} B) should be compact (~35.6 MiB)`);
+  assert.ok(plan4k.maxWaves <= 8, `4K sparse pool wave bound should be <= 8, got ${plan4k.maxWaves}`);
+
+  const plan4kTight = planSparseTileClosurePool(3840, 2160, true, true, { maxStorageBytes: 16 * 1024 * 1024 });
+  assert.ok(plan4kTight.totalBytes <= 16 * 1024 * 1024);
+  assert.ok(plan4kTight.ctrlBytes <= 16 * 1024 * 1024);
+  assert.ok(plan4kTight.slab1Cap >= 64 && plan4kTight.slab2Cap >= 64);
+  assert.ok(plan4kTight.maxWaves > plan4k.maxWaves);
 
   // R0.19: Viewports with > 65,535 tiles must NOT truncate mixedTilesCap to 65,535.
   const largePlan = planSparseTileClosurePool(2560, 1664, true, false);
   assert.equal(largePlan.tileCount, 320 * 208);
   assert.ok(largePlan.tileCount > 65535);
   assert.equal(largePlan.mixedTilesCap, largePlan.tileCount);
-  assert.equal(largePlan.slab1Cap, largePlan.tileCount * 64);
+  assert.ok(largePlan.slab1Cap > 0 && largePlan.slab1Cap < largePlan.tileCount * 64);
+  assert.ok(largePlan.totalBytes <= maxCoreStorage);
 
   // Synthetic 2-tile POPC closure pool snapshot matching exact subset invariant (mask2 ⊆ mask1).
   const auditExt = auditSparseTileClosurePool({

@@ -18,7 +18,7 @@
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import {
   CLOSURE_PIXEL_FLAG_COAT,
-  CLOSURE_TILE_FLAG_DIRECT_64,
+  SPARSE_CLOSURE_DISPATCH_X_STRIDE,
   SPARSE_CLOSURE_POOL_META_V4,
   SPARSE_CLOSURE_TILE_HEADER_V4
 } from "../../gpu/SparseTileClosurePoolAbi.js";
@@ -800,6 +800,9 @@ struct VbaoHalfUniforms {
 @group(0) @binding(4) var<uniform> vbao_u: VbaoHalfUniforms;
 @group(0) @binding(5) var out_vbao_half: texture_storage_2d<rg32uint, write>;
 @group(0) @binding(6) var<storage, read> vbao_closure_pool: array<vec4u>;
+@group(0) @binding(7) var<storage, read> vbao_closure_ctrl: array<u32>;
+
+override CLOSURE_WAVE_SPILL: bool = false;
 
 fn vbao_read_coat_roughness(pixel: vec2u) -> f32 {
   let meta0 = vbao_closure_pool[0u];
@@ -813,7 +816,7 @@ fn vbao_read_coat_roughness(pixel: vec2u) -> f32 {
     return 0.114;
   }
   let h0 = vbao_closure_pool[h_v4];
-  if ((h0.w & 0x7fffffffu) == 0u) {
+  if (h0.w == 0u) {
     return 0.114;
   }
   let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
@@ -832,8 +835,7 @@ fn vbao_read_coat_roughness(pixel: vec2u) -> f32 {
   if (!has_bit) {
     return 0.114;
   }
-  let is_direct = (h0.w & ${CLOSURE_TILE_FLAG_DIRECT_64}u) != 0u;
-  let idx1 = h0.z + select(rank, bit, is_direct);
+  let idx1 = h0.z + rank;
   let s1_cap = vbao_closure_pool[1u].x;
   let s1_at = (meta0.w >> 2u) + idx1;
   if (idx1 >= s1_cap || s1_at >= arrayLength(&vbao_closure_pool)) {
@@ -860,7 +862,25 @@ fn main(
 ) {
   let half_dims = vbao_u.dims_info.xy;
   let full_dims = vbao_u.dims_info.zw;
-  let wg_lds_origin = vec2i(wg_id.xy * 16u) - vec2i(${ldsHalo});
+  var half_px = id.xy;
+  var wg_lds_origin = vec2i(wg_id.xy * 16u) - vec2i(${ldsHalo});
+  var wave_active = true;
+  if (CLOSURE_WAVE_SPILL) {
+    let tiles_x = vbao_closure_pool[0u].x;
+    let wave_count = vbao_closure_ctrl[3u];
+    let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
+    if (linear_wg < wave_count && tiles_x != 0u) {
+      let wt_base = vbao_closure_ctrl[7u];
+      let tile_idx = vbao_closure_ctrl[wt_base + linear_wg];
+      let tile_xy = vec2u(tile_idx % tiles_x, tile_idx / tiles_x);
+      half_px = tile_xy * 4u + local_id.xy;
+      wg_lds_origin = vec2i(tile_xy * 8u) - vec2i(${ldsHalo});
+      wave_active = local_id.x < 4u && local_id.y < 4u;
+    } else {
+      wg_lds_origin = vec2i(-${ldsHalo});
+      wave_active = false;
+    }
+  }
   let hi_full = vec2i(full_dims) - vec2i(1);
   // Preload coalesced ${ldsSide}x${ldsSide} full-res depth tile (${ldsSide * ldsSide * 4} B LDS).
   for (var i = 0u; i < ${ldsPasses}u; i++) {
@@ -872,16 +892,16 @@ fn main(
   }
   workgroupBarrier();
 
-  if (any(id.xy >= half_dims)) {
+  if (!wave_active || any(half_px >= half_dims)) {
     return;
   }
   // 2x2 frame-jittered Checkerboard sub-pixel offset: TSR v2 converges full-res 1-px crevices across 4 frames.
   let frame_cb = u32(max(vbao_u.control.z, 0.0));
   let cb = vec2u(frame_cb & 1u, (frame_cb >> 1u) & 1u);
-  let full_px = min(id.xy * 2u + cb, full_dims - vec2u(1u));
+  let full_px = min(half_px * 2u + cb, full_dims - vec2u(1u));
   let center_z = wg_vbao_depth[(local_id.y * 2u + cb.y + ${ldsHalo}u) * ${ldsSide}u + (local_id.x * 2u + cb.x + ${ldsHalo}u)];
   if (center_z <= 1.0e-4) {
-    textureStore(out_vbao_half, vec2i(id.xy), vec4u(0x00ffffffu, 0u, 0u, 0u));
+    textureStore(out_vbao_half, vec2i(half_px), vec4u(0x00ffffffu, 0u, 0u, 0u));
     return;
   }
   let rt1 = textureLoad(deferred_rt1, vec2i(full_px), 0);
@@ -893,7 +913,7 @@ fn main(
   ${revertFixes ? "" : "if (has_coat) {\n    coat_roughness = vbao_read_coat_roughness(full_px);\n  }"}
 
   let res = vbao_eval_16tap_hzb(
-    full_px, id.xy, wg_lds_origin, full_dims,
+    full_px, half_px, wg_lds_origin, full_dims,
     center_z, world_n, roughness, has_coat, coat_roughness,
     ${sConst}u, ${kConst}u, ${revertFixes ? "true" : "false"}
   );
@@ -902,7 +922,7 @@ fn main(
   let w0 = p_vis | (vbao_pack_oct4(world_n) << 24u);
   let z16 = (pack2x16float(vec2f(0.0, min(center_z, 65000.0))) & 0xffff0000u);
   let w1 = vbao_pack_oct8(res.bent_world) | z16;
-  textureStore(out_vbao_half, vec2i(id.xy), vec4u(w0, w1, 0u, 0u));
+  textureStore(out_vbao_half, vec2i(half_px), vec4u(w0, w1, 0u, 0u));
 }
 `;
 }

@@ -222,7 +222,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
     const pixels = width * height;
     const rt1Data = new Uint8Array(pixels * 4);
     const rt2Data = new Uint32Array(pixels * 2);
-    const poolPlan = planSparseTileClosurePool(width, height, true, false);
+    const poolPlan = planSparseTileClosurePool(width, height, true, false, { slab1Ratio: 1.0 });
     const poolWords = new Uint32Array(poolPlan.totalBytes / 4);
     poolWords.set(sparseClosurePoolMetaWords(poolPlan), 0);
     let slab1Cursor = 0;
