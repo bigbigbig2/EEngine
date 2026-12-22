@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
+import { auditSceneIdentity } from "../../../tools/diagnostics/lib/scene-identity.mjs";
 import { localAssetPaths } from "../../lib/local-asset-paths.mjs";
 import { ensureSourceDownloaded, SOURCES } from "./download.mjs";
 
@@ -135,8 +137,23 @@ async function prepareOne(spec, blenderExe, skipBuild) {
   };
   await writeFile(resolve(paths.root, "scene-info.json"), JSON.stringify(combinedInfo, null, 2) + "\n");
   await copyFile(metaPath, resolve(paths.root, "scene-meta.json"));
+  const release = JSON.parse(await readFile(resolve(paths.root, "release.json"), "utf8"));
+  const audit = auditSceneIdentity(combinedInfo, release);
+  const sha256File = async (filePath) => createHash("sha256").update(await readFile(filePath)).digest("hex");
+  const snapshotDir = resolve(REPO_ROOT, ".local/validation/references", spec.id, "original");
+  await mkdir(snapshotDir, { recursive: true });
+  const snapshot = {
+    protocol: "eengine-source-snapshot-v1",
+    sceneId: spec.id,
+    blendFile: meta.blendFile,
+    sourceHash: await sha256File(blendPath),
+    exporterHash: await sha256File(resolve(TOOLS_DIR, "export-blend.py")),
+    recordedAt: new Date().toISOString(),
+    identity: audit.identity
+  };
+  await writeFile(resolve(snapshotDir, "source-snapshot.json"), JSON.stringify(snapshot, null, 2) + "\n");
   console.log(
-    `[prepare] Published ${spec.id} -> ${paths.root} (tris=${receipt.source?.triangles}, mats=${receipt.source?.materials}, imgs=${receipt.source?.images})`
+    `[prepare] Published ${spec.id} -> ${paths.root} (tris=${receipt.source?.triangles}, mats=${receipt.source?.materials}, imgs=${receipt.source?.images}, snapshot=${snapshotDir})`
   );
 }
 
