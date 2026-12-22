@@ -2,7 +2,7 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue, PipelineDeviceDestroyedError } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import {
@@ -971,7 +971,7 @@ export class GiSurfaceCache extends GiGpuOwner {
           owner.clampPipeline = clamp;
           owner.resetLocalPipeline = resetLocal;
         },
-        (error) => { console.error("GI/surface cache clamp pipeline compile failed:", error); }
+        (error) => owner.reportCompileFailure("clamp", error)
       )
     );
     const canSplit = (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS;
@@ -984,7 +984,7 @@ export class GiSurfaceCache extends GiGpuOwner {
               if (owner.stopped) return;
               owner.coreByPhysical.set(physical, compiled);
             },
-            (error) => { console.error("GI/surface cache core pipeline compile failed:", error); }
+            (error) => owner.reportCompileFailure("core", error)
           )
           .finally(() => {
             owner.pendingCorePhysical.delete(physical);
@@ -1023,7 +1023,7 @@ export class GiSurfaceCache extends GiGpuOwner {
             if (this.stopped) return;
             this.splitPipelinesByKey.set(key, compiled);
           },
-          (error) => { console.error("GI/surface cache split CWBVH-8 pipeline compile failed:", error); }
+          (error) => this.reportCompileFailure("split CWBVH-8", error)
         )
         .finally(() => {
           this.pendingSplitKeys.delete(key);
@@ -1053,12 +1053,17 @@ export class GiSurfaceCache extends GiGpuOwner {
             if (this.stopped) return;
             this.legacyByKey.set(key, compiled);
           },
-          (error) => { console.error("GI/surface cache legacy update pipeline compile failed:", error); }
+          (error) => this.reportCompileFailure("legacy update", error)
         )
         .finally(() => {
           this.pendingLegacyKeys.delete(key);
         })
     );
+  }
+
+  private reportCompileFailure(label: string, error: unknown): void {
+    if (this.stopped && error instanceof PipelineDeviceDestroyedError) return;
+    console.error(`GI/surface cache ${label} pipeline compile failed:`, error);
   }
 
   private trackJob(job: Promise<void>): void {
@@ -1080,7 +1085,7 @@ export class GiSurfaceCache extends GiGpuOwner {
             if (this.stopped) return;
             this.coreByPhysical.set(physical, compiled);
           },
-          (error) => { console.error("GI/surface cache core pipeline compile failed:", error); }
+          (error) => this.reportCompileFailure("core", error)
         )
         .finally(() => {
           this.pendingCorePhysical.delete(physical);

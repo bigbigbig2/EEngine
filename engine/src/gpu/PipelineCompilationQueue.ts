@@ -18,6 +18,8 @@ export interface CompilationRecord {
 const deviceQueues = new WeakMap<GPUDevice, PipelineCompilationQueue>();
 const COMPILATION_HISTORY_LIMIT = 256;
 
+export class PipelineDeviceDestroyedError extends Error {}
+
 /** Lower and upper bound of startup compile credits per device. */
 export const PIPELINE_COMPILATION_MIN_CONCURRENCY = 4;
 export const PIPELINE_COMPILATION_MAX_CONCURRENCY = 8;
@@ -74,8 +76,10 @@ export class PipelineCompilationQueue {
 
   private constructor(device: GPUDevice) {
     void device.lost?.then(
-      (info) =>
-        this.stop(new Error(`Pipeline device lost: ${info?.reason ?? "unknown"}: ${info?.message ?? ""}`)),
+      (info) => {
+        const message = `Pipeline device lost: ${info?.reason ?? "unknown"}: ${info?.message ?? ""}`;
+        this.stop(info?.reason === "destroyed" ? new PipelineDeviceDestroyedError(message) : new Error(message));
+      },
       (cause) => this.stop(new Error("Pipeline device loss promise failed", { cause }))
     );
   }
