@@ -105,6 +105,14 @@ export class GiGpuOwner {
     this.releaseDeferred(buffers);
   }
 
+  protected releaseAfterFence(buffers: readonly GPUBuffer[], fence: Promise<void>): void {
+    for (const buffer of buffers) {
+      const handle = this.handles.get(buffer);
+      if (handle !== undefined) this.accounting!.setRetired(handle, true);
+    }
+    void fence.then(() => this.releaseDeferred(buffers), () => undefined);
+  }
+
   private releaseDeferred(batch: readonly GPUBuffer[]): void {
     if (this.destroyed) {
       return;

@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.13](design/eengine-universal-runbook.md#r013) | IN_PROGRESS | R0.12 | 有序扫描、MicroNTC 置乱与同包 CPU/GPU 验证通过 | 冻结同提交 Core8 绑定，保留源代与 fence 生命周期 |
+| [R0.14](design/eengine-universal-runbook.md#r014) | IN_PROGRESS | R0.13 | Core8 三绑定同提交、换序与换代回放通过 | 修复反射普通批与 fast 尾部的间接地址及队列覆盖 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,7 +35,7 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.12：有序扫描统一按 local_invocation_index 的工作组扫描；无序压紧保留 subgroup。MicroNTC 固定已知 subgroup 宽且支持 subgroup_id 才用显式 subgroup 块索引，未知/可变走 Core；dispatch 与编码核共用每组块数。GI CWBVH/VBAO 使用工作组索引，本卡未改变其宽度。
-- 定向构建与 14 项通过。实机 .local/validation/R0.12/micro-ntc-tail.json 为 36×28 同包 CPU 对照，portable/subgroup PSNR 37.1318/37.1924 dB、法线差均 0.4784°；view-geometry-coverage.json 四视角零漏画。短实验不签性能收益，原始图源近似与编码误差分域。
-- R0.11 无 firstInstance 和无 BC 实机子集通过。Tier 1 必需以及 BC-only 无替代资产仍是兼容边界。三旗舰独立参考缺失，R0.20 仍需补齐。
+- R0.13：Core8 按实际 optics/OMM 源拥有快照，smooth 只选择不可变 80 B 配置，shade 与 shadow 共享源。同代复用，TLAS/变换变更重拷动态段，退役在旧引用的 fence 后。
+- 12 项 GI/玻璃合约通过。GPU .local/validation/R0.13/core8-frozen-meta.json：三组 A/B/C 同长换源、异长换源与 smooth 差异，12 字逐值相符；首次 27 次拷贝、换序 0、换代 12，模拟源实际 GPU bind/dispatch/copy。未宣称集成场景的性能收益。
+- R0.11 仍缺 BC-only 替代与 Tier 1 等价格式。三旗舰独立源参考待 R0.20。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

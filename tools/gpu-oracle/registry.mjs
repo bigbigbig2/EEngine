@@ -1813,6 +1813,13 @@ entry: "runPineMaterialGpu",
       "V2-W1 hard gate: 1/8-resolution UAV-free HW VT Feedback prim!=0 multi-triangle page/mip precision, fold_hw_feedback used fallback protection, 0-micro-tri auto-skip, and 60-frame steady-state 0 evictions / 0 ImageTextureTranscoder."
   }),
   Object.freeze({
+    name: "core8-frozen-meta",
+    file: "engine/tests/oracle/core8-frozen-meta-gpu.mjs",
+    entry: "runCore8FrozenMetaGpu",
+    timeoutMs: 40000,
+    description: "Three Core8 consumers sharing a submission, different buffer identities and orders."
+  }),
+  Object.freeze({
     name: "micro-ntc-tail",
     file: "engine/tests/oracle/card-g-surface-closure-vt-gpu.mjs",
     entry: "runMicroNtcTailGpuOracle",

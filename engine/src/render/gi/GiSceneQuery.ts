@@ -346,6 +346,20 @@ function compileShadowPipelines(
   return pending;
 }
 
+interface CoreMetaSnapshot {
+  readonly optics: GPUBuffer;
+  readonly omm: GPUBuffer;
+  readonly arena: GPUBuffer;
+  readonly offsets: Uint32Array;
+  readonly configs: Map<boolean, GPUBuffer>;
+  readonly shadowGroups: Map<GPUBindGroupLayout, Map<boolean, GPUBindGroup>>;
+  readonly shadeGroups: Map<GPUBindGroupLayout, Map<boolean, GPUBindGroup>>;
+  revision: number;
+  lastCommand: GPUCommandContext | null;
+}
+
+type CoreMetaOverrides = { readonly ommWords?: GPUBuffer; readonly optics?: GPUBuffer; readonly smoothNormals?: boolean };
+
 function alignedAllocBytes(bytes: number): number {
   return Math.max(16, Math.ceil(bytes / 4) * 4);
 }
@@ -374,15 +388,9 @@ export class GiSceneQuery extends GiGpuOwner {
   private readonly physToOrdinal: GPUBuffer;
   private readonly physToOrdinalCount: number;
   private readonly triangleBuild: { readonly group: GPUBindGroup; readonly groups: number } | null;
-  private coreMetaArena: GPUBuffer | null = null;
-  private coreMetaArenaBytes = 0;
-  private coreMetaConfig: GPUBuffer | null = null;
-  private coreMetaDirty = true;
-  private lastCoreOptics: GPUBuffer | null = null;
-  private lastCoreOmm: GPUBuffer | null = null;
-  private lastCoreSmooth = true;
-  private lastCoreSyncedCommand: GPUCommandContext | null = null;
-  private coreBindGroups = new WeakMap<GPUBindGroupLayout, GPUBindGroup>();
+  private readonly coreMetaSnapshots: CoreMetaSnapshot[] = [];
+  private coreMetaRevision = 0;
+  private coreMetaCommand: GPUCommandContext | null = null;
   private readonly index: GiSceneCwbvh8Index;
   private readonly domainBuffer: GPUBuffer;
   private readonly leafCount: number;
@@ -761,7 +769,7 @@ export class GiSceneQuery extends GiGpuOwner {
 
   invalidateTopLevel(): void {
     this.topDirty = true;
-    this.coreMetaDirty = true;
+    this.coreMetaRevision++;
     this.topBuildCommand = null;
   }
 
@@ -915,7 +923,7 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     this.topBuildCommand = command;
     this.topDirty = false;
-    this.coreMetaDirty = true;
+    this.coreMetaRevision++;
     this.encodeTopLevelBuild(command);
     if (needInitial) {
       const pass = beginNativeComputePass(command, 357, { label: "GI Merged-CWBVH-8 refit & quantize" });
@@ -949,7 +957,7 @@ export class GiSceneQuery extends GiGpuOwner {
           this.topBuildCommand = null;
         }
         this.topDirty = true;
-        this.coreMetaDirty = true;
+        this.coreMetaRevision++;
       },
       failed: () => {
         if (needInitial) {
@@ -959,7 +967,7 @@ export class GiSceneQuery extends GiGpuOwner {
           this.topBuildCommand = null;
         }
         this.topDirty = true;
-        this.coreMetaDirty = true;
+        this.coreMetaRevision++;
       }
     });
   }
@@ -1245,215 +1253,109 @@ export class GiSceneQuery extends GiGpuOwner {
     });
   }
 
-  /**
-   * WebGPU Core (`maxStorageBuffersPerShaderStage <= 8`) 5-binding `@group(1)` inline CWBVH-8 bind group
-   * (`4` read-only storage buffers + `1` uniform config), including smooth barycentric vertex normals.
-   */
-  encodeInlineCore8ShadowGroup(
-    command: GPUCommandContext,
-    layout: GPUBindGroupLayout,
-    override?: { readonly ommWords?: GPUBuffer; readonly optics?: GPUBuffer; readonly smoothNormals?: boolean }
-  ): GPUBindGroup | null {
-    if (this.triangleCache === null || this.triangleOrig === null || this.triangleNormals === null) {
-      return null;
+  private prepareCoreMeta(command: GPUCommandContext, override?: CoreMetaOverrides): CoreMetaSnapshot | null {
+    if (this.triangleCache === null || this.triangleOrig === null || this.triangleNormals === null) return null;
+    if (this.coreMetaCommand !== null && this.coreMetaCommand !== command) {
+      throw new Error("Core8 metadata has an unsubmitted producer");
     }
     this.observe(command);
-    const needsRebuild =
-      !this.built ||
-      this.topDirty ||
-      (this.buildCommand === command && this.lastCoreSyncedCommand !== command);
     this.ensureTopLevelBuilt(command);
-    const rebuiltNow = this.buildCommand === command && this.lastCoreSyncedCommand !== command;
-
-    const opticsBuf = override?.optics ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics;
-    const ommBuf = override?.ommWords ?? this.shadowOmmWords ?? this.empty;
-    const smoothNormals = override?.smoothNormals !== false;
-
-    const topBytes = this.top.size;
-    const instCwbvhBytes = this.instanceCwbvh.size;
-    const instancesBytes = this.source.sourceSnapshot.size;
-    const transformsBytes = this.source.records.size;
-    const opticsBytes = opticsBuf.size;
-    const ommBytes = ommBuf.size;
-    const origBytes = this.triangleOrig.size;
-    const normBytes = this.triangleNormals.size;
-    const physBytes = this.physToOrdinal.size;
-
-    const offTop = 0;
-    const offInstCwbvh = offTop + (topBytes >>> 2);
-    const offInstances = offInstCwbvh + (instCwbvhBytes >>> 2);
-    const offTransforms = offInstances + (instancesBytes >>> 2);
-    const offOptics = offTransforms + (transformsBytes >>> 2);
-    const offOmm = offOptics + (opticsBytes >>> 2);
-    const offOrig = offOmm + (ommBytes >>> 2);
-    const offNorm = offOrig + (origBytes >>> 2);
-    const offPhysMap = offNorm + (normBytes >>> 2);
-    const totalBytes = Math.max(64, (offPhysMap + (physBytes >>> 2)) * 4);
-    if (totalBytes > this.device.limits.maxStorageBufferBindingSize) {
-      return null;
+    const optics = override?.optics ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics;
+    const omm = override?.ommWords ?? this.shadowOmmWords ?? this.empty;
+    let snapshot = this.coreMetaSnapshots.find(item => item.optics === optics && item.omm === omm);
+    const sources = [this.top, this.instanceCwbvh, this.source.sourceSnapshot, this.source.records,
+      optics, omm, this.triangleOrig, this.triangleNormals, this.physToOrdinal];
+    if (!snapshot) {
+      const sizes = new Uint32Array(sources.length);
+      let bytes = 0;
+      for (const [index, source] of sources.entries()) {
+        sizes[index] = bytes / 4;
+        bytes += source.size;
+      }
+      if (bytes > this.device.limits.maxStorageBufferBindingSize ||
+          bytes > this.device.limits.maxBufferSize || this.byteLength + bytes + 160 > this.maximumBytes) return null;
+      const arena = this.allocate("Core8 merged CWBVH meta arena", bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+      snapshot = { optics, omm, arena, offsets: sizes, configs: new Map(), shadowGroups: new Map(), shadeGroups: new Map(),
+        revision: -1, lastCommand: null };
+      this.coreMetaSnapshots.push(snapshot);
     }
-
-    let reallocated = false;
-    if (this.coreMetaArena === null || this.coreMetaArenaBytes < totalBytes) {
-      const allocBytes = Math.ceil(totalBytes / 4096) * 4096;
-      const arena = this.device.createBuffer({
-        label: `${this.owner}/Core8 merged CWBVH meta arena`,
-        size: allocBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-      });
-      const handle = this.accounting?.created(
-        {
-          kind: "buffer",
-          owner: this.owner,
-          category: "resident",
-          bytes: allocBytes,
-          label: arena.label
+    if (this.coreMetaCommand === null) {
+      this.coreMetaCommand = command;
+      command.observeSubmission({
+        submitted: (fence) => {
+          this.coreMetaCommand = null;
+          for (let index = this.coreMetaSnapshots.length - 1; index >= 0; index--) {
+            const item = this.coreMetaSnapshots[index]!;
+            if (item.lastCommand === command) continue;
+            this.coreMetaSnapshots.splice(index, 1);
+            this.releaseAfterFence([item.arena, ...item.configs.values()], fence);
+          }
         },
-        arena
-      );
-      this.releases.push(() => {
-        arena.destroy();
-        if (handle !== undefined) this.accounting?.destroyed(handle);
-      });
-      this.coreMetaArena = arena;
-      this.coreMetaArenaBytes = allocBytes;
-      reallocated = true;
-    }
-    if (this.coreMetaConfig === null) {
-      const cfg = this.device.createBuffer({
-        label: `${this.owner}/Core8 merged CWBVH meta config`,
-        size: 80,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-      });
-      const handle = this.accounting?.created(
-        {
-          kind: "buffer",
-          owner: this.owner,
-          category: "resident",
-          bytes: 80,
-          label: cfg.label
+        aborted: () => {
+          this.coreMetaCommand = null;
+          this.coreMetaRevision++;
+          for (const item of this.coreMetaSnapshots) if (item.lastCommand === command) item.revision = -1;
         },
-        cfg
-      );
-      this.releases.push(() => {
-        cfg.destroy();
-        if (handle !== undefined) this.accounting?.destroyed(handle);
+        failed: () => {
+          this.coreMetaCommand = null;
+          this.coreMetaRevision++;
+        }
       });
-      this.coreMetaConfig = cfg;
-      reallocated = true;
     }
-
-    const dirty =
-      reallocated ||
-      needsRebuild ||
-      rebuiltNow ||
-      this.coreMetaDirty ||
-      this.lastCoreOptics !== opticsBuf ||
-      this.lastCoreOmm !== ommBuf ||
-      this.lastCoreSmooth !== smoothNormals;
-
-    if (dirty) {
-      const arena = this.coreMetaArena;
-      command.copyBufferToBuffer(this.top, 0, arena, offTop * 4, topBytes);
-      command.copyBufferToBuffer(this.instanceCwbvh, 0, arena, offInstCwbvh * 4, instCwbvhBytes);
-      command.copyBufferToBuffer(this.source.sourceSnapshot, 0, arena, offInstances * 4, instancesBytes);
-      command.copyBufferToBuffer(this.source.records, 0, arena, offTransforms * 4, transformsBytes);
-      command.copyBufferToBuffer(opticsBuf, 0, arena, offOptics * 4, opticsBytes);
-      command.copyBufferToBuffer(ommBuf, 0, arena, offOmm * 4, ommBytes);
-      command.copyBufferToBuffer(this.triangleOrig, 0, arena, offOrig * 4, origBytes);
-      command.copyBufferToBuffer(this.triangleNormals, 0, arena, offNorm * 4, normBytes);
-      command.copyBufferToBuffer(this.physToOrdinal, 0, arena, offPhysMap * 4, physBytes);
-
-      const cfgWords = new Uint32Array([
-        this.source.count >>> 0,
-        256,
-        768,
-        this.leafCount >>> 0,
-        offTop >>> 0,
-        offInstCwbvh >>> 0,
-        offInstances >>> 0,
-        offTransforms >>> 0,
-        offOptics >>> 0,
-        offOmm >>> 0,
-        offOrig >>> 0,
-        offNorm >>> 0,
-        Math.floor(instCwbvhBytes / 16) >>> 0,
-        Math.floor(opticsBytes / 48) >>> 0,
-        Math.floor(ommBytes / 4) >>> 0,
-        smoothNormals ? (this.index.primitives >>> 0) : 0,
-        offPhysMap >>> 0,
-        this.physToOrdinalCount >>> 0,
-        0,
-        0
-      ]);
-      this.device.queue.writeBuffer(this.coreMetaConfig, 0, cfgWords);
-      this.coreMetaDirty = false;
-      this.lastCoreOptics = opticsBuf;
-      this.lastCoreOmm = ommBuf;
-      this.lastCoreSmooth = smoothNormals;
-      this.lastCoreSyncedCommand = command;
-      this.coreBindGroups = new WeakMap();
+    if (snapshot.revision !== this.coreMetaRevision) {
+      const firstUse = snapshot.revision < 0;
+      for (const [index, source] of sources.entries()) {
+        if (firstUse || index < 4) command.copyBufferToBuffer(source, 0, snapshot.arena, snapshot.offsets[index]! * 4, source.size);
+      }
+      snapshot.revision = this.coreMetaRevision;
     }
-
-    let cached = this.coreBindGroups.get(layout);
-    if (cached === undefined) {
-      cached = this.device.createBindGroup({
-        label: "GI Merged-CWBVH-8 Core8 inline shadow group",
-        layout,
-        entries: [
-          { binding: 0, resource: { buffer: this.cwbvh8Nodes } },
-          { binding: 1, resource: { buffer: this.cwbvh8Leaves } },
-          { binding: 2, resource: { buffer: this.triangleCache } },
-          { binding: 3, resource: { buffer: this.coreMetaArena } },
-          { binding: 4, resource: { buffer: this.coreMetaConfig } }
-        ]
-      });
-      this.coreBindGroups.set(layout, cached);
-    }
-    return cached;
+    snapshot.lastCommand = command;
+    return snapshot;
   }
 
-  private coreShadeBindGroups = new WeakMap<GPUBindGroupLayout, GPUBindGroup>();
-
-  /**
-   * 3-binding (`triangleCache`, `coreMetaArena`, `coreMetaConfig` — only 2 storage buffers!) `@group(1)`
-   * post-trace geometry/attribute decode bind group for zero-BVH shading stages.
-   */
-  encodeInlineCore8ShadeGroup(
+  private coreMetaGroup(
     command: GPUCommandContext,
     layout: GPUBindGroupLayout,
-    dummy4Layout: GPUBindGroupLayout,
-    override?: { readonly ommWords?: GPUBuffer; readonly optics?: GPUBuffer; readonly smoothNormals?: boolean }
+    shade: boolean,
+    override?: CoreMetaOverrides
   ): GPUBindGroup | null {
-    const prevArena = this.coreMetaArena;
-    const prevOptics = this.lastCoreOptics;
-    const prevSmooth = this.lastCoreSmooth;
-    const dirtyBefore = this.coreMetaDirty;
-    if (this.encodeInlineCore8ShadowGroup(command, dummy4Layout, override) === null) {
-      return null;
+    const snapshot = this.prepareCoreMeta(command, override);
+    if (snapshot === null || this.triangleCache === null) return null;
+    const smooth = override?.smoothNormals !== false;
+    const groups = shade ? snapshot.shadeGroups : snapshot.shadowGroups;
+    let variants = groups.get(layout);
+    const cached = variants?.get(smooth);
+    if (cached !== undefined) return cached;
+    let config = snapshot.configs.get(smooth);
+    if (config === undefined) {
+      if (this.byteLength + 80 > this.maximumBytes) return null;
+      const words = new Uint32Array([
+        this.source.count, 256, 768, this.leafCount,
+        ...snapshot.offsets.subarray(0, 8),
+        Math.floor(this.instanceCwbvh.size / 16), Math.floor(snapshot.optics.size / 48), snapshot.omm.size / 4,
+        smooth ? this.index.primitives : 0, snapshot.offsets[8]!, this.physToOrdinalCount, 0, 0
+      ]);
+      config = this.allocate("Core8 immutable CWBVH meta config", words.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+      this.device.queue.writeBuffer(config, 0, words);
+      snapshot.configs.set(smooth, config);
     }
-    if (
-      dirtyBefore ||
-      this.coreMetaArena !== prevArena ||
-      this.lastCoreOptics !== prevOptics ||
-      this.lastCoreSmooth !== prevSmooth
-    ) {
-      this.coreShadeBindGroups = new WeakMap();
+    const buffers = shade ? [this.triangleCache, snapshot.arena, config] :
+      [this.cwbvh8Nodes, this.cwbvh8Leaves, this.triangleCache, snapshot.arena, config];
+    const group = this.device.createBindGroup({ layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) });
+    if (variants === undefined) {
+      variants = new Map();
+      groups.set(layout, variants);
     }
-    let cached = this.coreShadeBindGroups.get(layout);
-    if (cached === undefined) {
-      cached = this.device.createBindGroup({
-        label: "GI Merged-CWBVH-8 Core8 post-trace shade group",
-        layout,
-        entries: [
-          { binding: 0, resource: { buffer: this.triangleCache! } },
-          { binding: 1, resource: { buffer: this.coreMetaArena! } },
-          { binding: 2, resource: { buffer: this.coreMetaConfig! } }
-        ]
-      });
-      this.coreShadeBindGroups.set(layout, cached);
-    }
-    return cached;
+    variants.set(smooth, group);
+    return group;
+  }
+
+  encodeInlineCore8ShadowGroup(command: GPUCommandContext, layout: GPUBindGroupLayout, override?: CoreMetaOverrides): GPUBindGroup | null {
+    return this.coreMetaGroup(command, layout, false, override);
+  }
+
+  encodeInlineCore8ShadeGroup(command: GPUCommandContext, layout: GPUBindGroupLayout, override?: CoreMetaOverrides): GPUBindGroup | null {
+    return this.coreMetaGroup(command, layout, true, override);
   }
 
   encodeShadow(

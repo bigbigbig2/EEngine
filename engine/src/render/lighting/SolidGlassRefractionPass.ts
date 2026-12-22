@@ -874,7 +874,6 @@ export class SolidGlassRefractionPass {
       g1 = input.shadowQuery!.encodeInlineCore8ShadeGroup(
         input.command,
         entry.layouts[1]!,
-        traceEntry.g1Layout,
         shadowOpts
       );
       if (traceG1 === null || g1 === null) {
