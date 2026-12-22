@@ -1,6 +1,6 @@
 ---
 id: design/fullstack-perf-quality-remediation-2026-12
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/RendererConfig.ts
@@ -18,6 +18,8 @@ verifies:
     - examples/modules/hello-standard/scene.ts
     - examples/shared/example-app.ts
 ---
+
+> 冻结原件：不作为设计、开工顺序、阈值或通过依据。回到 docs/MASTER.md；不得执行本页旧指令。
 
 # EEngine 全栈性能与加载大瘦身 + 画质根因联修总方案
 

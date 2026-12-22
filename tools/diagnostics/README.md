@@ -1,6 +1,6 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
-本页描述当前脚本实际提供的证据。开工看 [MASTER.md](../../docs/MASTER.md) 与 [M0 真值标尺](../../docs/modules/M0-truth-and-roofline.md)，最终画质与成本要求见 [统一账本](../../docs/performance/README.md)。`diag:full` 当前只执行 `source-map.json` 明列的四个用例。下列独立入口各自保留运行身份与参考类型。
+本页是工具使用说明，不授予施工或发布资格。先读 [MASTER](../../docs/MASTER.md) 与 [Runbook](../../docs/design/eengine-universal-runbook.md)。产品裁决以[测量规约](../../docs/performance/README.md)为准；旧脚本原始退出码必须保留。
 
 | 流程 | 回答什么 | 入口 |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ node tools/diagnostics/parity.mjs --metrics-only .local/diagnostics/compare-<时
 node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场景（见 §1.4）
 ```
 
-退出码按 `verdict.mjs` 合同：`0` PASS，`1` FAIL，`2` INVALID，`3` 运行错误，`4` UNCOVERED / PENDING（缺工具链宿主或未完成前置校准）。`--check` 调用 `preflight({fix:false})`，其余模式缺少 `engine/.test-dist` 或光源标定时会自动补做。`ab.html` 交互对比页与可选人工打分卡保留供随时检视；按 2026-12-15 确立的自动化通关铁律（见 [MASTER.md](../../docs/MASTER.md) 与 [M0](../../docs/modules/M0-truth-and-roofline.md)），M0 将解除缺人工打分卡阻塞退出码，改由自动化 Cycles 静/动指标、物理分项、Roofline 与单开关消费探针独立判定。判定集合取 `--poses`，否则取 `compare-renderers.mjs` 记在 `summary.json` 的 `requested`；出错位姿由 `compare-metrics.py` 记入 `metrics.json` 的 `invalid`，缺失、重复或意外位姿都不能被丢弃。
+退出码按 `verdict.mjs` 合同：`0` PASS，`1` FAIL，`2` INVALID，`3` 运行错误，`4` UNCOVERED / PENDING（缺工具链宿主或未完成前置校准）。`--check` 调用 `preflight({fix:false})`，其余模式缺少 `engine/.test-dist` 或光源标定时会自动补做。`ab.html` 交互对比页与可选人工打分卡保留供随时检视；人工打分卡可选；缺必需现象证据与缺人工签字是两件事。判定集合取 `--poses`，否则取 `compare-renderers.mjs` 记在 `summary.json` 的 `requested`；出错位姿由 `compare-metrics.py` 记入 `metrics.json` 的 `invalid`，缺失、重复或意外位姿都不能被丢弃。
 
 流程（`parity.mjs` 串起三个脚本）：
 
@@ -45,17 +45,17 @@ node tools/diagnostics/parity.mjs --case <另一个用例>             # 换场�
 
 产物：`.local/diagnostics/compare-<时间>/<机位>/`（`engine|eevee|cycles|cycles_glass.png/.jpg`、`engine_display.png`、`flip_*.jpg`、`*.f32` 线性数据、`display.json`、`export-warnings.json`）与目录根的 `summary.json`、`metrics.json`、`gate.json`、`ab.html`。需要留存时复制到 `docs/reports/<日期>-<主题>/`（规则见 [docs/README](../../docs/README.md)「文档规则」）。
 
-### 1.2 门槛（2026-12-10 用户批准）
+### 1.2 现有 parity 比较器的诊断参考（非产品总门）
 
 | 项 | 门槛 | 说明 |
 | --- | --- | --- |
-| 每个机位 JOD（ColorVideoVDP，`standard_fhd`） | **≥ 9.5** | 10 = 与 Cycles 无可见差别（静态与 60 FPS 动态均适用） |
+| 每个机位 JOD（ColorVideoVDP） | 读取对应 case 的 jodMin | 静态、动态、显示条件和参考域分开，不能以此单判 |
 | FLIP 均值与中位数（LDR，显示后图像） | **≤ 0.05** | 两者同时达标 |
 | FLIP < 0.1 的像素占比 | **≥ 90%** | |
 | 显示变换自检 & 单开关消费自检 | 通过 | 不通过时分数无效 |
 | 交互 A/B 页与现象打分卡 | 可选保留 | `ab.html` 与靶场交互页完整保留供用户随时检视，不作为阻塞通关的前置人工签认门禁 |
 
-门槛写在 `validation/labs/proving-ground/pg-lighting-parity/thresholds.json` 的 `parity` 段。**只许提高，不许降低**（[AGENTS.md](../../AGENTS.md)「全局目标」）；修改需用户确认。
+现有数值在 `validation/labs/proving-ground/pg-lighting-parity/thresholds.json` 的 `parity` 段及比较器默认项。不得下调或吞掉旧结果；R0 分离诊断与产品裁决，必须保留硬错误和未知状态。
 
 ### 1.3 参考图本身的误差
 
@@ -111,7 +111,7 @@ node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis 
 - 先看自检：`summary.json` 的 `skyCheck.medianEngineOverCycles`（天空单位，≈ 1）、`metrics.json` 的 `displaySelfCheck.pass`、`export-warnings.json`。任一异常时分数不可信。
 - `ab.html`（用浏览器打开）：空格 A/B 互换，`1–6` 切换 B 图，双击或 Alt 拖动分割线，滚轮放大、拖动平移；下方是指标表与可编辑的现象打分卡（存浏览器本地，「导出打分卡 JSON」后作为 `--scorecard` 输入）。
 - 线性 / 显示亮度比是全画面平均，只作参考，偏亮偏暗会互相抵消。
-- **透明后统一显像域（`G-6`）**：M0 新增 `"present.input"` capture tap（`post_translucency_hdr`），在 `SurfacePresentPass` 入口录制后透明、前色调映射的精确线性 HDR，使静态 `parity`、`dynamic-t1` 与 `liveness-check` 在包含 alpha 混合透明玻璃的完整画面上做 100% 全像素显像自检（`excludedTransparentFraction = 0.0`）；仅当 tap 不可用时回退旧 `linear_hdr` + `transparent_mask.png`。
+- **透明域**：`post_translucency_hdr` 实为 `present.input`；`compare-renderers.mjs:575` 允许缺失时回退 `linear_hdr`。严审时缺目标 tap、错 ownerFrame 或错尺寸为 INVALID，不能把 fallback 宣称为同域最终结果。
 
 ---
 
@@ -146,7 +146,7 @@ node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis 
 
 ## 4. 光照分项对账与快检（光照架构 M0，2026-12-10）
 
-分层与使用规则见 [AGENTS.md](../../AGENTS.md)「诊断与修复的工作方式」与 [VALIDATION.md](../../docs/VALIDATION.md)：模块内迭代只用快检（L1），模块闭合跑专属靶场自动化静+动真值与 Roofline（L2），全量实景与双卡终审归 M7（L3）。
+快检、阶段收口和发布范围见 [Runbook 公共协议](../../docs/design/eengine-universal-runbook.md#protocol)。本页工具不能自动升级为整机资格。
 
 ### 4.1 分项对账 `component-ledger.mjs`
 
@@ -155,7 +155,7 @@ node tools/diagnostics/component-ledger.mjs [--poses hall,floor] [--pose-settle 
 ```
 
 - **内部一致性**：ECP `visual.set_lighting_terms` 启用 Capture 写出五主项 `emit / sun / local / diffInd / specInd` 和 `term_total`。按共同像素域检查总和。筛选时排除了部分透明、轮廓和未归属像素，局部结构仍需另查。关闭 Capture 后核对正常生产图和着色器。
-- **子项限制**：`component-ledger.py` 的引擎侧 `diffEnvDirect / diffMultiBounce / specEnvDirect / specMultiBounce / transDirect / transIndirect` 当前为 `None`。太阳漫射和确定性局部漫射主要传亮度。MegaLights 的 `local_direct_out.a` 写零，不能把缺失漫射全归高光。按实际执行路径和材质族标记可比范围，清漆为可重叠标签。
+- **子项限制**：`component-ledger.mjs:203/211` 请求独立太阳、局部、环境、间接与介质/透射通道；`component-ledger.py:194–207` 优先读取局部 RGB 与四个间接子项，缺局部高光文件时的差分不是独立观测。`:300–305` 四个间接项按实际输入判定，只有 `transDirect / transIndirect` 仍固定为 `None`。不能从 `local_direct_out.a` 推断整条分项路径无数据；按生产变体查 writer、帧身份和有效像素，清漆为可重叠标签。
 - **参考与复位**：`component-ledger.mjs` 用默认 `renderT1` 设置，`render_components.py` 另渲局部光。该链与静态 `parity --reference` 的质量设置不同。`--fast-reset` 默认请求页内复位，用 `--cold-poses` 和 A→B→A 的逐 owner 有效位验证隔离；`--shared-page` 仅用于污染对照。保留失败位姿，核对请求目录与报告实际条目。
 - 每机位输出 `engine.summary.json`：主项与子项均值、`closure`（Σ 项 / `term_total`，应在 1 ± 0.001 内）、`displayOverTotal`（`linear_hdr` / `term_total`）、`drift`（在同一 `attributed` 延迟像素掩码上计算的抓取帧 / 240 帧前亮度比，消除天空像素稀释）。
 - `--engine-only`：只抓引擎、不渲 Cycles、不出报告。
@@ -176,7 +176,7 @@ node tools/diagnostics/component-ledger.mjs [--poses hall,floor] [--pose-settle 
 
 ### 4.3 改画面的改动要带开关
 
-模块内每项会改画面的改动，都在 `engine/src/devtools/CaptureOverrides.ts` 登记一个 `revert.<模块>-<改动>` 开关：打开时走改动前的路径，不打开时与生产路径逐字节相同。大考（V3）出现回退时，用 `--override` 逐项关掉、只复跑报错位姿归因，不重跑全量。
+单开关对应一个假设；可使用独立 Lab、历史提交或诊断专用 `revert.*`。验证真实消费后删除旧生产分支；不可长期保留双 owner。对等价优化用有源负控证明读取，不能强求正常输出非零差。
 
 ---
 
@@ -191,7 +191,7 @@ node tools/diagnostics/video-parity.mjs --metrics-only .local/diagnostics/video-
 
 1. 第一遍按实际比例运行原生 TAA 或 Native TSR，抓取 `linear_hdr`、深度和无抖动速度，按 `prev = cur − v` 重投影。刚体、WPO、天空等分支的证据范围见动态覆盖矩阵。
 2. 第二遍回到原生 1.0x，由 `settleT2` 验稳定，冻结时刻后默认累积 24 帧 `pre_taa_hdr`，核对 tap 提交序号。二次到访仍需独立冷起。`--cycles-every N` 可额外导出锚帧。
-3. `video-metrics.py` 以 `FHWC` 将生产与 T2 序列送入 ColorVideoVDP，输出 `video-ab.html`。锚帧另算 `cyclesFlipMean`。`dynamic-t1.mjs` 独立验证固定相机单刚体的逐帧 Cycles 对照。移动相机、天气和独立透明后的最终显示按 F/I/J 复验。
+3. `video-metrics.py` 以 `FHWC` 将生产与 T2 序列送入 ColorVideoVDP，输出 `video-ab.html`。锚帧另算 `cyclesFlipMean`。`dynamic-t1.mjs` 独立验证固定相机单刚体的逐帧 Cycles 对照。移动相机、天气和独立透明后的最终显示按 Runbook 时域与全栈任务复验。
 
 ---
 
@@ -207,16 +207,16 @@ node tools/diagnostics/video-parity.mjs --metrics-only .local/diagnostics/video-
 
 ## 7. 硬件 Roofline（$T_{\text{floor}} / \eta$）、`0 Pass / 0 B` 与四腿 ABBA 自动门禁（`roofline-ledger.mjs`）
 
-将 [统一性能与画质度量账本](../../docs/performance/README.md) 的物理公式与全生命周期考核（P1 / P2 / P4 / Break-Even / ABBA）固化为可执行代码门禁（退出码 `0 = PASS`，`1 = FAIL`，`2 = INVALID`）：
+以下是旧脚本的原始诊断，不完整实现[测量规约](../../docs/performance/README.md)，不能直接签发产品结论。`revert.comp-single-ao` 还影响 RendererCore、FrameProgramLowering 和 NativeSurface 多处，只演示语法，不是归因单变量。旧退出码（`0 = PASS`，`1 = FAIL`，`2 = INVALID`）：
 
 ```
 node tools/diagnostics/roofline-ledger.mjs audit --poses hall,atrium [--render-scale 0.67] [--motion] [--max-live-passes 20]
 node tools/diagnostics/roofline-ledger.mjs zero-tax --features ao,sssr,gi,bloom
 node tools/diagnostics/roofline-ledger.mjs abba --a-override revert.comp-single-ao --pose hall --frames 32 --captures 3
-node tools/diagnostics/roofline-ledger.mjs offline <capture.json> --gpu gtx-1650-ti
+node tools/diagnostics/roofline-ledger.mjs offline <capture.json> --gpu <verified-profile>
 ```
 
 - **P1**：SSSR 184 为 Trace，185 为 Denoise。241 对应融合探针，核对实际分辨率、射线数及棋盘格。时间戳量化、时钟漂移和建模覆盖分别报告，设备档须与实际适配器匹配。
-- **P2**：`audit --motion` 仍一次请求 96 帧，超过 A3 记录的单次 45 帧预算，并逐帧等待 `onSubmittedWorkDone()`。交 D 补正常在途、流送发布和失效事件的完整采集。
+- **P2**：核对实际采集窗口、缺失帧、频率和在途状态。逐帧等待的受控回放不代表正常队列下的长尾。
 - **P4**：`zero-tax` 在切换后推进八帧再读图和内存。`audit_memory` 的 `topOwners` 只含前 20 项。正式关闭态要查最后使用 fence 与全部专属资源、调度和读回。
-- **ABBA**：A1 → B1 → B2 → A2。默认每腿 3 次、每次 32 帧，CLI 的 `--frames` 截到 8–40。重复腿漂移上限 5%，R0 时钟首尾偏差上限 2%。`status` 允许 2% 回归，净胜另查 `abba.netWin`、同臂标定、逐段计时证据和同条件画质。
+- **ABBA**：A1 → B1 → B2 → A2。按 `roofline-ledger.mjs:68–71` 检查实际解析值与样本数；回归状态不等于净胜。核对同臂标定、逐段计时证据、真实消费和同条件图像。

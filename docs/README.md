@@ -15,12 +15,11 @@ verifies:
 
 **现役行为以源码及直接消费者为准；设计不是上线证明，相对改进也不是通过。**
 
-自 2026-12-15 重构起，文档收拢为极简三层结构，严禁膨胀与多头计划：
-1. **全局总控（唯一计划与“下一步”指针）**：[MASTER.md](MASTER.md)（`< 150` 行，含五条防偏离铁律与 `M0–M7` 真相表）；
-2. **分模块设计书与专治靶场**：[docs/modules/](modules/README.md)（`M0–M7` 共 8 份独立模块书，每份 `<= 15 KB`）；
-3. **现役事实、契约与诚实账本**：[domains/](domains/README.md) · [performance/](performance/README.md) · [specs/](specs/README.md) · [VALIDATION.md](VALIDATION.md)。
+1. [MASTER](MASTER.md) 只维护唯一当前 Task、授权边界和交接。
+2. [Runbook](design/eengine-universal-runbook.md) 只维护任务、依赖、单次提交与准出；[通用架构书](design/eengine-universal-rendering-2026-12-22.md) 是唯一目标设计与证据详解。
+3. [模块索引](modules/README.md) 只按回归域查 owner 和靶场；[领域事实](domains/README.md)、[测量](performance/README.md)、[验证](VALIDATION.md) 不各排一份工作线。
 
-> **新会话最小装载**：只需读 [MASTER.md](MASTER.md) + 当前活跃的 1 份 `docs/modules/M<k>-*.md`（合计 `< 20 KB`），再直接进入源码推演。
+> 新会话只读 MASTER、Runbook 公共协议及当前一张卡，按 § 定点加载设计与直接消费者。不从旧报告的“下一步”开工。
 
 ---
 
@@ -28,8 +27,8 @@ verifies:
 
 | 如果你要…… | 打开 |
 | :--- | :--- |
-| 确认当前活跃模块、全局铁律与推进顺序 | [MASTER.md](MASTER.md) → 对应 [模块设计书](modules/README.md) |
-| **当前专项**：全栈性能与加载大瘦身 + 画质根因联修总方案 | [全栈性能/加载/画质根因联修总方案](design/fullstack-perf-quality-remediation-2026-12.md) |
+| 当前任务与交接 | [MASTER.md](MASTER.md) → [施工清单](design/eengine-universal-runbook.md) |
+| 查架构决策、ABI、实测归因、FogView 或 GI 反证 | [通用架构书](design/eengine-universal-rendering-2026-12-22.md) |
 | 查看实时诚实的画质与 Roofline 差距总账 | [统一性能与画质度量账本](performance/README.md) |
 | 追当前帧、资产、阴影、GI 或反射的源码入口 | [领域与 Owner 索引](domains/README.md) → 源码与直接消费者 |
 | 确认产品边界、WebGPU 能力线与不变量 | [产品边界](PRODUCT.md) · [WebGPU 能力合同](WEBGPU.md) · [Native Shading 不变量](architecture/native-shading.md) |
@@ -44,8 +43,9 @@ verifies:
 
 | 信息类型 | 唯一维护处 | 硬约束 |
 | :--- | :--- | :--- |
-| 全局进度、防偏离铁律、串行顺序 | `docs/MASTER.md` | 严格 `<= 150` 行；只允许 1 个模块处于 `IN_PROGRESS` |
-| 单模块架构、专治靶场、硬门禁与源码缺口 | `docs/modules/M0..M7.md` | 单文件 `<= 15 KB`，固定五段式；`verifies` 仅列核心关键文件（`<= 15` 项） |
+| 单一状态与授权 | `docs/MASTER.md` | ≤150 行，只允许一个 IN_PROGRESS |
+| 设计与任务 | `docs/design/` | 唯一架构书 + Runbook；按任务和章节定点加载 |
+| 回归域 | `docs/modules/` | M 编号不是阶段，不登记进度、交接和门槛副本 |
 | 现役源码 Owner 与真实缺口 | `docs/domains/` | 只写当前 HEAD 已落地事实与实缺口，不写未来时计划 |
 | 实测数值、Roofline 账与诚实差距看板 | `docs/performance/README.md` 及分账页 | 原始 JSON 放 `.local/`；严禁用历史单卡数字充当现役全栈通过 |
 | 跨模块稳定协议 / 长期架构决策 / 上游许可 | `specs/`、`adr/`、`porting/` | 只记录已确认边界，不堆施工日志 |

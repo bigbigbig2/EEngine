@@ -47,7 +47,7 @@ verifies:
 
 2026-11-16用户进一步终止实例Phase1及后续重构路线，按包含Phase0和森林遍历改进的`fa3879ee`恢复GpuScene source176B/identity16B、每执行域frame336B预计算及全部直接消费者。World/View拆分、QuerySource128和128B热行均不属于当前生产ABI；不得按已终止方案自动继续迁移。实际恢复范围与验证见终止记录（历史归档 `6c526446:docs/design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md`）。
 
-2026-10-14 起按用户方向先完善功能效果，再集中优化完整组合。V5 已落地实现继续使用，未完成的性能资格保留责任；不以旧性能计划先通过作为 AO、VT 等新功能的统一前置。现行全局最高强约束已统一为：**GPU-Driven、WebGPU Native、逼近硬件物理极限（Hardware Roofline）的极致性能、媲美顶级现代化光线追踪 AAA 游戏引擎的画质与可持续扩展**（彻底废除 `1080p 60 FPS / 16.667 ms` 等固定帧预算封顶口径；4 GB 与 8 GB+ 设备按实际物理工作集准入，4 GB 不构成超大规模工作集全驻留保证，但在各自承载的工作集内执行同等严格的硬件 Roofline 效率与物理无偏画质要求，见 [AGENTS.md](../../AGENTS.md) 与 [统一性能与画质度量账本](../performance/README.md)）。
+全局目标与视觉边界见 [AGENTS.md](../../AGENTS.md) 和 [测量规约](../performance/README.md)。实际能力和场景工作集决定执行计划，不按名称设预算。保留已证可用的路径，不把旧任务状态当作准入条件。
 
 ## 1. 唯一生产路径与职责
 
@@ -108,11 +108,11 @@ Depth、Visibility、HDR 是现有核心产品；跨 pass normal、roughness、r
 
 新增效果记录达到画面/能力目标所需的必要 ADD 和上界：新增/删除 bytes、ALU、samples、random/sequential access、atomics/barriers、dispatch/pipeline、working set，以及 ideal/expected/worst。模块连通后检查真实 GPU 接线、画面、资源和必要成本；不要求比关闭该效果更快。
 
-为节省工作引入的优化候选另算 0/50/100% 收益与 break-even；理想条件都不赚钱则拒绝，零收益高税不放进常规 hot path。cache hit、预算有界、测试通过和理论峰值都不是性能改善证据。完整组合的画质、同条件帧时、加载长尾与 4GB 同时峰值在集成阶段集中资格验证，保留此前原失败与缺项。
+为节省工作引入的优化候选另算 0/50/100% 收益与 break-even；理想条件都不赚钱则拒绝，零收益高税不放进常规 hot path。cache hit、预算有界、测试通过和理论峰值都不是性能改善证据。完整组合的画质、同条件帧时、加载长尾与 各目标能力组合的同时峰值在集成阶段集中资格验证，保留此前原失败与缺项。
 
 复杂、高风险或硬件执行敏感的模块优先研究成熟开源的真实 hot path、数据流、完整必要阶段、布局与边界，再决定移植、改写或自主设计。简单 glue/helper 可直接实现，不为参考数量寻找 donor。实际引用记录 revision、license、文件/函数和本地映射；来源核对、独立 oracle、真实 production 消费齐备前不提升 adoption，来源采用也不证明本项目更快。来源记录见 [porting](../porting/renderer.md)。
 
-一个完整单元闭合后集中验证并停在下一边界；大模块完成后依据实际代码重新设计下一模块。详细执行与验证步骤以根 [AGENTS](../../AGENTS.md)、[VALIDATION](../VALIDATION.md) 和当前模块执行计划为准，本文不再复制阶段表。
+实现、验证与交接使用 [总控](../MASTER.md) 指向的唯一任务；本页只维护跨系统不变量。
 
 ## 6. 历史资料的使用
 

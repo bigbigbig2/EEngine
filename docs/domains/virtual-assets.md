@@ -30,9 +30,9 @@ verifies:
 | **Scene 发布与共享模型驻留** | `ScenePublication.ts`、`GpuModelResidency.ts` | 管理 Scene 成员增量差值与跨实例共享几何准入；设备共享 4 Bank + 元数据，单事务提交、abort 回滚、末消费者 fence 后退休。 |
 | **页流送与精化** | `VirtualGeometryResidency.ts`、`GeometryPageStreamingRuntime.ts`、`SceneRefinement.ts` | 隐藏槽位写入解码页，静默 EMA 边际预算控制每帧发布（已替换原 `18.33 ms` 固定常数），普通帧事务原子切换页位置并向 VSM 发布局部 caster 变更域。 |
 
-## 当前源码真实缺口（归 [M1](../modules/M1-surface-geometry-vt.md) 与 [M7](../modules/M7-full-stack-dual-gpu.md)）
+## 发布与直接消费者
 
-- **`ProvokingMeshlet8Bit` 运行时 CPU 现算**：`ResidentClusterPage.ts:214` 对每个加载页的每个簇在 CPU 现算，未离线烘焙进几何产品且未在支持 `primitive-index` 的设备上跳过（归 M1）。
-- **`SW-OMM` 与 `TV-MicroNTC` 离线烘焙未接入**：`engine/tools/` 离线 Cooker 尚未生成 `SparseOpacityMicromapN3` 与真实 `TV-MicroNTC` 载荷（归 M1）。
-- **2.07M 高密森林流送收敛与 G2 远景植被保覆盖**：每页发布误重置 `SceneRefinement` 阻塞 `view-settled`、运动期 `costScale` 压死 `0.125`、`?rangeCache=opfs` 阻塞与 `GeometryCooker.cpp:837` 远景 MASK 覆盖能量掉至 `0.747` 待闭环（归 M1 / M7）。
+- `ResidentClusterPage.ts:436` 有 offlineProvoking 分支，但仍将旋转与索引重打包，不能按“完全在线”或“零转换”推导成本。
+- OMM 函数、release 可选旁载、运行时导入和真实 Alpha 查询不是同一个接通条件。见[架构书](../design/eengine-universal-rendering-2026-12-22.md) §11.3。
+- 密林销峰与收敛见 [M1](../modules/M1-surface-geometry-vt.md) 和 [M7](../modules/M7-full-stack-portability.md) 的回归范围；历史失败不作当前证明。
 - **离线 Cooker 源码参考**：`engine/tools/`（`compile-asset-release.mjs`、`cook-offline-scene.mjs`、`cook-range-gltf-scene.mjs`），Nyx 算法映射见 [Geometry Porting](../porting/geometry.md)。

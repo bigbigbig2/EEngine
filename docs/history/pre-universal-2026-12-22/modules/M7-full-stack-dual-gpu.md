@@ -1,6 +1,6 @@
 ---
 id: modules/m7-full-stack-dual-gpu
-state: current
+state: history
 verifies:
   files:
     - docs/MASTER.md
@@ -10,6 +10,8 @@ verifies:
     - tools/diagnostics/roofline-ledger.mjs
     - validation/labs/architecture-reconstruction/run.mjs
 ---
+
+> 冻结快照，不代表现行口径或进度。请从 docs/MASTER.md 恢复。
 
 # M7 · 全栈总装、复杂实景与双卡终局验收
 

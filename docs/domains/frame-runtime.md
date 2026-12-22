@@ -28,13 +28,11 @@ verifies:
 | **FrameProgram & Lowering** | `FrameProgram.ts`、`FrameProgramLowering.ts` | 根据场景与特性选择逻辑产品并降低为单帧提交的 FrameGraph，拓扑由 `CompiledFrameGraphCache` 缓存并每帧 late-bind。 |
 | **FrameGraph & Coordinator** | `FrameGraph.ts`、`GPUCommandContext.ts`、`FrameCoordinator.ts` | 管理宏依赖、单次队列提交、成功 submit 推进角色、abort 回滚与 fence 后资源退休。 |
 | **瞬态池与记账** | `GPUTextureAllocator.ts`、`GPUBufferAllocator.ts`、`ResourceAccounting.ts` | 瞬态纹理 128→96 MiB 软水位扫描回收；全量活跃渲染与通用缓冲纳入 `ResourceAccounting` 独立物理记账。 |
-| **时域与后处理** | `NativeTaaRuntime.ts`、`NativeTemporalSeed.ts`、`SurfacePresentPass.ts`、`BloomPass.ts` | `native (1.0×)` 走 `NATIVE_TAA_WGSL`，`upscale (<1.0×)` 走 3-Pass `Native TSR v2`（`Prepare + BlockShadingChange + Accumulate`）；`Fsr3UpscalerRuntime` 仅作独立测试对照，已退出生产。`linear_hdr` 早于 Post-TSR Separate Translucency。 |
-| **物理天空 IBL** | `PhysicalEnvironmentRuntime.ts`、`PhysicalSkyIblResources.ts` | 开启体积云时走 0 帧 `64² SkyCloudField` + LDS `SH-L2` + 闪电解析注入 + 同帧 `128²` GGX；无云晴空仍保留 6 阶段渐进更新路径。 |
+| **时域与后处理** | `NativeTaaRuntime.ts`、`NativeTemporalSeed.ts`、`SurfacePresentPass.ts` | 原生两段与放大三段共享累积核心，单独透明位于历史之后；`linear_hdr` 不等于最终呈现。 |
+| **物理天空** | `PhysicalEnvironmentRuntime.ts`、`PhysicalSkyIblResources.ts` | 光源、天空、云和 IBL 的状态与时域历史须按实用消费者核对。 |
 
-## 当前源码真实缺口
+## 源码边界
 
-- **1:1 TAA 与 3-Pass TSR 存在 6 处分叉 & 假 Frozen History**：`NATIVE_TAA_WGSL` 缺 `thin_feature_confidence` / 4 帧 `lumaHistory` / `BlockShadingChange` / 自适应膝盖 / `sky_sun_reactive`；TSR `convergenceHistory` 仅为 3 帧 `+1/3` 坡道而非真 Lanczos 样本质量 `M_t / 16`（归 [M6](../modules/M6-temporal-tsr-translucency.md)）。
-- **透明后抓帧双域错位（`G-6`）**：`linear_hdr` 早于 Separate Translucency，导致静态截屏与 `video-parity` 不在同一光学域（归 [M0](../modules/M0-truth-and-roofline.md)）。
-- **晴空无云 IBL 滞后与私有 `queue.submit`**：无云晴空仍走 6 阶段渐进构建；`CloudResources.ts:683` 仍含一处私有 `queue.submit`（归 [M5](../modules/M5-atmosphere-media-glass-weather.md)）。
-- **冷启动 PSO 编译墙**：Bistro Fresh-Profile 编译窗仍为 `20.15 s`（`AppearanceProgramRegistry` / `NativeSurface` / `NativePacketPipelines` 尚未全面单模块 `override` 特化，归 [M1](../modules/M1-surface-geometry-vt.md)）。
-- **`GpuVramGovernor` 回调未接线**：`setVsmAtlasPressure` 尚未由 `RendererCore.ts` 接入 `VsmResources`（归 [M1](../modules/M1-surface-geometry-vt.md)）。
+- `RendererCore.ts` 已调用 governor 的 VSM 压力回调，但增长与部分维护先于 tick，替换代存在重叠。逐消费者核实 peak 和 fence。
+- `PipelineCompilationQueue.ts` 保留的任务历史有上限，允许继续显示已就绪快照；帧计数增加不等于新请求已被消费。
+- `EcpAuditReadback.ts` 的 temporal、present 与 fallback 三种域须分开；详见[架构书](../design/eengine-universal-rendering-2026-12-22.md) §8.5。

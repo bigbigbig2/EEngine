@@ -12,16 +12,16 @@ verifies:
 
 ## 全局目标
 
-**逼近硬件物理极限的极致性能（Hardware Roofline）+ 媲美顶级现代化光线追踪 AAA 游戏引擎的画质**，两者同时成立，绝不以一方换另一方。这是最高全局强约束，定义、Roofline 核算规约与真值判定口径见 [AGENTS.md](../AGENTS.md)「全局目标」与 [统一性能与画质度量账本](performance/README.md)；任何工作线、架构设计和模块卡不得降低它。
+**通用 WebGPU、现代实时 AAA 观感与极致吞吐。** 以[全局规则](../AGENTS.md)与[通用架构书](design/eengine-universal-rendering-2026-12-22.md)为准。允许经过独立视觉对照、物理边界与全链净胜验证的有限近似；禁止静默换材质、减场景或拖延动态响应。
 
 ## 定位
 
-EEngine 是面向桌面 WebGPU 的 GPU-first 现代实时渲染引擎，面向高几何密度与复杂物理光影场景。资产发布、GPU 可见性、Native Surface、统一光传输和时域重建的跨模块不变量见 [Native Shading](architecture/native-shading.md)。当前已落地能力以源码、[领域索引](domains/README.md) 与现役工作线实测账本为准。
+EEngine 是面向通用 WebGPU 的 GPU-first 现代实时渲染引擎，面向高几何密度与复杂物理光影场景。资产发布、GPU 可见性、Native Surface、统一光传输和时域重建的跨模块不变量见 [Native Shading](architecture/native-shading.md)。当前已落地能力以源码、[领域索引](domains/README.md) 与实测账本为准。
 
 ## 目标平台与工作负载
 
-- 主要 profile：支持 core WebGPU 的桌面浏览器和独立 GPU；以 `core-features-and-limits` 明确验证，不把 compatibility mode 当作目标性能平台。
-- 能力线：采用 [WebGPU 2026 Desktop](./WEBGPU.md)。主路径优先使用已进入 2026 WebGPU/WGSL 规范且设备实际暴露的 subgroup、primitive identity、`atomic-vec2u-min-max`、f16、`texture-formats-tier1/tier2`、纹理压缩、Immediate Data 与 Transient Attachment 能力；所有 specialization 共享一条 Renderer 和逻辑 ABI。
+- 目标是满足公开能力合同的 WebGPU 设备，覆盖独立/集成、统一内存和不同渲染架构。core 为起点，不用型号或名义容量分档。未覆盖能力需明确记录，不能把初始化失败当平台通过。
+- 能力线：采用 [WebGPU 能力合同](./WEBGPU.md)。主路径优先使用已进入 2026 WebGPU/WGSL 规范且设备实际暴露的 subgroup、primitive identity、`atomic-vec2u-min-max`、f16、`texture-formats-tier1/tier2`、纹理压缩、Immediate Data 与 Transient Attachment 能力；所有 specialization 共享一条 Renderer 和逻辑 ABI。
 - 非基线能力：主路径不硬依赖尚未成为跨浏览器稳定标准的通用 64 位整数/加减原子、multi-draw-indirect、mesh/task shader、硬件光追 BVH/RayQuery、裸指针 buffer device address 或通用 bindless resource table（仅在隔离实验边界追踪演进）。
 - 场景与动态模型：多资产与复杂 PBR 材质、大规模实例、高三角形密度，同时支持动态光源、动态遮挡体与实时大气气象演进的低延迟光影闭环（不为当前阶段扩张完整 Gameplay 引擎或通用 ECS）。
 
@@ -37,9 +37,9 @@ EEngine 是面向桌面 WebGPU 的 GPU-first 现代实时渲染引擎，面向�
 ## 性能与画质度量目标（废除固定帧预算及格线）
 
 - **废除“1080p 60 FPS / 16.667 ms”固定帧预算终点**：`1920×1080、DPR 1` 仅作为标准诊断、分项对账与跨渲染器真值比对的基准视口，不作为性能封顶线或及格豁免线。
-- **硬件物理极限（Roofline）标尺**：在任意目标桌面独显上，逐 Pass 与整帧耗时直接对标该 GPU 的理论物理下限（有效显存读写字节带宽、算力/采样吞吐、寄存器占用率、单逻辑队列最少融合 Pass 与屏障数），并同步约束动态/流送/失效 P99 与 Max 单帧长尾、PSO 冷编译与资产流送收敛吞吐。
-- **现代光追 AAA 画质真值标尺**：相同场景、相机、单位、仿真时刻和显示变换下，静态与 60 FPS 连续动态均对标独立原生 Blender Cycles 参考。物理分项、感知分数、局部和时域缺陷及单开关消费自检自动判定，门槛见[统一账本 P5](performance/README.md)（各模块专属靶场页面保留供可选交互检视）。全引擎分模块推进见[MASTER.md](MASTER.md)与[模块设计书](modules/README.md)。
-- **设备与物理工作集边界**：不同显存容量设备（如 4 GB 开发卡与 8 GB+ 主流/高端独显）按实际物理工作集准入与能力档位验证（4 GB 不构成超大规模工作集全驻留保证），但在各自承载的工作集内执行同等严格的硬件 Roofline 效率与物理无偏画质要求。完整核算模型见 [统一性能与画质度量账本](performance/README.md)。
+- **硬件物理极限（Roofline）标尺**：在每个有测量依据的目标设备上，逐 Pass 与整帧耗时直接对标该 GPU 的理论物理下限（有效显存读写字节带宽、算力/采样吞吐、寄存器占用率、单逻辑队列最少融合 Pass 与屏障数），并同步约束动态/流送/失效 P99 与 Max 单帧长尾、PSO 冷编译与资产流送收敛吞吐。
+- **画质**：静态与连续动态绑定相同物理量、相机、仿真时刻、曝光和显示域。Cycles 用于独立对照；分数、局部现象、时间响应与组件物理不变量分列，详见[统一测量规约](performance/README.md)。
+- **工作集**：按可测需求、应用额度和在途资源连续调度；同一产品模式不按硬件名删特性或隐改输出。按场景与能力覆盖报告，无法容纳声明集合即未达标。施工从[总控](MASTER.md)恢复。
 
 ## 非目标
 

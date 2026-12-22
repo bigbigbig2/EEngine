@@ -13,14 +13,14 @@ verifies:
 
 ## 产品能力线
 
-EEngine 的主要产品能力线是 **WebGPU 2026 Desktop**，替代过去含义不清的“WebGPU baseline”或“High-2026”：
+产品目标是通用 WebGPU 的能力组合，不把浏览器、设备名或显存大小当作能力证据。下面区分当前限制与[目标架构 §4](design/eengine-universal-rendering-2026-12-22.md)；当前并未实现所有组合。
 
 - 请求并验证 core adapter；`adapter.features` 必须包含 `core-features-and-limits`，不把 compatibility mode 当作目标性能平台。
 - 以一条 Renderer、同一 FrameProducts、同一 GPU queue/asset ABI 承载能力 specialization；不存在 Core/Portable 两套主管线。
 - 先读取 `adapter.features`、`adapter.limits`、`adapter.info` 与 `navigator.gpu.wgslLanguageFeatures`，只把当前配置和已创建 owner 真正会使用的可选能力放入 `requiredFeatures` / `requiredLimits`。WebGPU 2026 的 subgroup 支持范围从 `adapter.info.subgroupMinSize..subgroupMaxSize` 读取，不从 `GPUSupportedLimits` 猜测。
 - `device.features` 是实际启用集合；Shader、pipeline、asset variant、FrameGraph cache key 和 benchmark provenance 必须使用这一集合，而不能根据浏览器版本或 GPU 型号猜测。
-- 可选能力缺失时只能走同一逻辑合同的正确 specialization，或在创建任何依赖资源前明确拒绝初始化；不得静默编译错误 Shader、改变 ABI 语义或回退为 CPU 最终可见列表。
-- **跨浏览器分层现实（2026-12）**：Chrome / Edge（Dawn 142–157）领先落地大部分可选扩展；Safari 26（Metal 3.2）与 Firefox（Win 141+ / Mac 145–147+）已默认开启 WebGPU Core 但部分高端扩展节奏滞后。所有高端扩展必须具备等价 Core specialization。
+- 可选能力缺失时应使用同一逻辑合同的合法实现；无合法计划时在分配前明示不支持，声明范围内视为阻断，不能伪报通过、静默少画或退回 CPU 可见列表。
+- 当前 `RendererCore.ts:3791` 仍强制 BC、indirect-first-instance、texture-formats-tier1 等；`VsmCapabilities.ts:173` 与 `GiSceneQuery.ts:703` 还有限制。R0 先消除名称/容量推断，再逐消费者落实合法布局。适配器信息只作测量来源或公开 subgroup 范围，范围未知不推定有利宽度。
 
 `requestAdapter({ featureLevel: "core", powerPreference: "high-performance" })` 是目标表达；为兼容尚未暴露 `featureLevel` 的浏览器，最终仍以 `core-features-and-limits` 的实际探测结果为准。
 
@@ -28,7 +28,7 @@ EEngine 的主要产品能力线是 **WebGPU 2026 Desktop**，替代过去含义
 
 下表是能力策略，不表示当前代码已全部落地。当前实现以源码中的能力协商与实际验证记录为准。
 
-| 能力 | 2026-12 规范与浏览器状态 | WebGPU 2026 Desktop 策略 | EEngine 用途 | 无能力时的合同 |
+| 能力 | 2026-12 规范与浏览器状态 | 按能力选择的策略 | EEngine 用途 | 无能力时的合同 |
 | --- | --- | --- | --- | --- |
 | `core-features-and-limits` | Core 标准（Chrome / Safari 26 / Firefox 141+） | 必需 | core WebGPU limits/validation 和现代图形 API 能力线 | 初始化失败；不降为 compatibility profile |
 | `indirect-first-instance` | Core 扩展 | 主路径需要时必需 | GPU work slot/range 到 indirect draw 的稳定映射 | 使用不依赖非零 `firstInstance` 的等价 mapping |
@@ -45,11 +45,11 @@ EEngine 的主要产品能力线是 **WebGPU 2026 Desktop**，替代过去含义
 | `texture-component-swizzle` | 稳定（Chrome 143+） | 仅能删除真实转换/复制时启用 | texture view 通道重映射 | Cooker/runtime 显式通道布局 |
 | `float32-filterable`、`float32-blendable`、`bgra8unorm-storage`、`clip-distances`、`dual-source-blending`、3D 压缩特性 | 稳定（注：`bgra8unorm` read-only storage 已在 Chrome 143 移除） | 按 consumer 和格式逐项启用 | 特定 attachment、sampling、blend、clip 或 3D asset path | 等价格式/Shader specialization，或拒绝相关配置 |
 
-### Core 默认下限与桌面 Adapter 可协商上限（Limits 协商原则）
+### Core 下限与设备可协商上限
 
-WebGPU 规范规定的 **Core 保证默认下限** 较为保守，但桌面独立显卡（Dawn D3D12 / Vulkan / Metal）普遍暴露更高硬件上限。Host 必须按 `adapter.limits` **只请求管线真实需要的值**，不盲目锁死 Core 最小默认值，也不无条件请求 adapter 全部最大值：
+Host 按 `adapter.limits` 和必要使用集请求，最终核对 `device.limits/features`；绑定上限不是物理内存大小。下表较高数值只是观测示例。
 
-| Limit | Core 默认下限 | 桌面 NVIDIA/AMD Dawn 常见实际值 | EEngine 架构策略 |
+| Limit | Core 默认下限 | 示例值（非默认假设） | EEngine 架构策略 |
 | --- | ---: | ---: | --- |
 | `maxStorageTexturesPerShaderStage` | `4` | `8` 以上 | 按需协商至 `<= 8`；不假设超过 adapter 上限 |
 | `maxStorageBuffersPerShaderStage` | `8` | `10`–`16`+ | 桌面管线按需协商（如 `10`–`16`），尽量收紧以减少绑定税 |
