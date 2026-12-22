@@ -129,7 +129,7 @@ node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis 
 - 先看自检：`summary.json` 的 `skyCheck.medianEngineOverCycles`（天空单位，≈ 1）、`metrics.json` 的 `displaySelfCheck.pass`、`export-warnings.json`。任一异常时分数不可信。
 - `ab.html`（用浏览器打开）：空格 A/B 互换，`1–6` 切换 B 图，双击或 Alt 拖动分割线，滚轮放大、拖动平移；下方是指标表与可编辑的现象打分卡（存浏览器本地，「导出打分卡 JSON」后作为 `--scorecard` 输入）。
 - 线性 / 显示亮度比是全画面平均，只作参考，偏亮偏暗会互相抵消。
-- **透明域**：`post_translucency_hdr` 实为 `present.input`；`compare-renderers.mjs:575` 允许缺失时回退 `linear_hdr`。严审时缺目标 tap、错 ownerFrame 或错尺寸为 INVALID，不能把 fallback 宣称为同域最终结果。
+- **阶段分离**：`physical_composite` 在 Separate 后、边缘 RCAS/降水/闪电/镜头前；`post_translucency_hdr` 是 `present.input`，不是最终 sRGB。compare-renderers 物理量读前者，显示自检读后者，对照 PNG 为实屏截图。缺任一 tap、错视图/网格/曝光均拒绝；仅在打开时增加诊断复制，不作吞吐证据。
 
 ---
 
@@ -173,9 +173,9 @@ node tools/diagnostics/component-ledger.mjs [--poses hall,floor] [--pose-settle 
 ```
 
 - **内部一致性**：ECP `visual.set_lighting_terms` 启用 Capture 写出五主项 `emit / sun / local / diffInd / specInd` 和 `term_total`。按共同像素域检查总和。筛选时排除了部分透明、轮廓和未归属像素，局部结构仍需另查。关闭 Capture 后核对正常生产图和着色器。
-- **子项限制**：`component-ledger.mjs:203/211` 请求独立太阳、局部、环境、间接与介质/透射通道；`component-ledger.py:194–207` 优先读取局部 RGB 与四个间接子项，缺局部高光文件时的差分不是独立观测。`:300–305` 四个间接项按实际输入判定，只有 `transDirect / transIndirect` 仍固定为 `None`。不能从 `local_direct_out.a` 推断整条分项路径无数据；按生产变体查 writer、帧身份和有效像素，清漆为可重叠标签。
+- **子项限制**：`component-ledger.mjs:203/211` 请求独立太阳、局部、环境、间接与介质/透射通道；`component-ledger.py:194–207` 优先读取局部 RGB 与四个间接子项，缺独立局部高光时不再差分推断。`:300–305` 四个间接项按实际输入判定，只有 `transDirect / transIndirect` 仍固定为 `None`。不能从 `local_direct_out.a` 推断整条分项路径无数据；按生产变体查 writer、帧身份和有效像素，清漆为可重叠标签。
 - **参考与复位**：`component-ledger.mjs` 用默认 `renderT1` 设置，`render_components.py` 另渲局部光。该链与静态 `parity --reference` 的质量设置不同。`--fast-reset` 默认请求页内复位，用 `--cold-poses` 和 A→B→A 的逐 owner 有效位验证隔离；`--shared-page` 仅用于污染对照。保留失败位姿，核对请求目录与报告实际条目。
-- 每机位输出 `engine.summary.json`：主项与子项均值、`closure`（Σ 项 / `term_total`，应在 1 ± 0.001 内）、`displayOverTotal`（`linear_hdr` / `term_total`）、`drift`（在同一 `attributed` 延迟像素掩码上计算的抓取帧 / 240 帧前亮度比，消除天空像素稀释）。
+- 每机位输出 `engine.summary.json`：主项与子项均值、`closure`（Σ 项 / `term_total`，应在 1 ± 0.001 内）、`signals` 与 `observedCounts`（按真实写入者记录覆盖，缺项为未观测，不用总量减漫射虚构高光）、`drift`（在同一 `attributed` 延迟像素掩码上计算的抓取帧 / 240 帧前亮度比，消除天空像素稀释）。
 - `--engine-only`：只抓引擎、不渲 Cycles、不出报告。
 
 ### 4.2 快检 `quick/run.mjs`

@@ -73,8 +73,10 @@ function makeSlantedEdgePatch(width, height, blurRadius = 0) {
 
 test("CaptureTaps and EcpAuditReadback register taa.output / post_taa_hdr with 0 B when unarmed", () => {
   clearCaptureTaps();
-  assert.deepEqual(CAPTURE_TAP_IDS, ["taa.input", "taa.output", "present.input"]);
+  assert.deepEqual(CAPTURE_TAP_IDS, ["taa.input", "taa.output", "physical.composite", "present.input"]);
   assert.equal(captureTapArmed("taa.output"), false);
+  assert.equal(captureTapArmed("physical.composite"), false);
+  assert.equal(ECP_PRODUCT_CATALOG.physical_composite.resolution, "output");
   assert.equal(captureTapState().stagingBytes, 0);
   assert.match(captureTapRecord("taa.output").reason ?? "", /not armed/);
 

@@ -1,5 +1,6 @@
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import { abortCaptureTaps, commitCaptureTaps, recordCaptureTap } from "../../devtools/CaptureTaps.js";
 import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
 import type { SunShadowPass } from "../lighting/SunShadowPass.js";
@@ -3839,6 +3840,21 @@ function compileSceneGraph(
     if (hwVtFeedbackIds !== undefined) finish.read(hwVtFeedbackIds);
     finish.write(vtFeedback);
     finish.make_side_effect();
+  }
+  if (request.capturePhysicalComposite && request.debugView === RenderDebugViewValue.None && !request.bootstrapShading) {
+    const composite = reconstructedRadiance;
+    const capture = graph.add("Capture/physical.composite", nativeFrame, (data, resources, context) => {
+      const command = context.encoder as GPUCommandContext;
+      const source = resources.get(composite) as GPUTexture & { gpu_texture?: GPUTexture };
+      recordCaptureTap(command, "physical.composite", source.gpu_texture ?? source, data.bindings.presentCaptureFrameIndex ?? data.bindings.frameIndex);
+      command.observeSubmission({
+        submitted: () => commitCaptureTaps(["physical.composite"]),
+        aborted: () => abortCaptureTaps(["physical.composite"]),
+        failed: () => abortCaptureTaps(["physical.composite"])
+      });
+    });
+    capture.read(composite);
+    capture.make_side_effect();
   }
   const isUpscaling =
     request.internalWidth !== request.outputWidth ||

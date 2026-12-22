@@ -1,4 +1,5 @@
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
+import { captureTapArmed } from "../../devtools/CaptureTaps.js";
 import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
@@ -160,6 +161,7 @@ export type FrameProgramRequest = FrameProgramBase &
         depthOfFieldEnabled?: boolean;
         /** Optional Post-FSR3 McGuire 2012/2014 Velocity Motion Blur (output domain). */
         motionBlurEnabled?: boolean;
+        capturePhysicalComposite?: boolean;
         /** Optional final debug resolve. `none` keeps the production presentation. */
         debugView?: RenderDebugView;
       }>
@@ -809,6 +811,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   return Object.freeze({
     ...request,
     hasTransparency,
+    capturePhysicalComposite: captureTapArmed("physical.composite"),
     hasOit,
     hasSeparateTranslucency,
     hasRefractiveTransmission,
@@ -858,7 +861,8 @@ function structuralKey(request: FrameProgramRequest): string {
     `|${request.environmentSource}|${request.fsr3Enabled !== false ? 1 : 0}|${request.bloomEnabled !== false ? 1 : 0}` +
     `|${request.lensFlareEnabled === true ? 1 : 0}|${request.localExposureEnabled === true ? 1 : 0}` +
     `|${request.depthOfFieldEnabled === true ? 1 : 0}|${request.motionBlurEnabled === true ? 1 : 0}` +
-    `|${request.debugView ?? RenderDebugViewValue.None}`
+    `|${request.debugView ?? RenderDebugViewValue.None}` +
+    (request.capturePhysicalComposite ? "|physical.composite" : "")
   );
 }
 

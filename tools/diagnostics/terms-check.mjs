@@ -21,6 +21,7 @@ import {
   saveWarmLedger,
   withTimeout
 } from "./lib/warm-l1.mjs";
+import { validateTermBatch } from "./lib/signal-identity.mjs";
 import { combine, exitCodeFor } from "./verdict.mjs";
 
 export const TERMS_CASE = "pg-seed-gi-lab";
@@ -97,7 +98,11 @@ export function validateCapturedTermChannels(ch, channels = CHANNELS) {
       }
     };
   }
-  return { ok: true, verdict: null };
+  try {
+    return { ok: true, verdict: null, identity: validateTermBatch(ch, channels) };
+  } catch (error) {
+    return { ok: false, verdict: { status: "INVALID", reasons: [error.message] } };
+  }
 }
 
 /**
@@ -179,6 +184,7 @@ export async function runTermsOnPreparedSession(session, args, caseDef, { quiet 
       const n = ch.term_total.width * ch.term_total.height;
       const planes = Object.fromEntries(CHANNELS.map((k) => [k, ch[k].data]));
       pending[view] = judgeClosure(planes, n);
+      pending[view].identity = check.identity;
       const multiDomain = auditMultiDomainTerms(planes, n);
       pending[view].multiDomain = multiDomain;
       if (multiDomain.status !== "PASS") {

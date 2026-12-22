@@ -1,6 +1,54 @@
 // Contribution table and RGB closure judge (refactoring plan V2 §2.2 step 4, A2 / Q7; Card B RGB local sub-terms). CPU only.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { pairedSignals, signalIdentity, validateTermBatch } from "../diagnostics/lib/signal-identity.mjs";
+import { validateCapturedTermChannels } from "../diagnostics/terms-check.mjs";
+
+test("R0.06: separate translucency is physical, precipitation is late, a missing present tap is not linear_hdr", () => {
+  const meta = { frameCount: 16, viewFrame: 10, taaFrame: 7, preExposure: 2, displayExposure: 1,
+    outputResolution: [2, 1], internalResolution: [1, 1] };
+  function plane(stage, serial, color) {
+    return { available: true, width: 2, height: 1, stride: 3, meta, colorSpace: "linear-rec709-cdm2",
+      probe: { source: "capture-tap " + stage, ownerFrame: 9, commitSerial: serial, grid: [2, 1] },
+      data: new Float32Array([...color, ...color]) };
+  }
+  const channels = {
+    physical_composite: plane("physical.composite", 14, [1, 1, 0]),
+    post_translucency_hdr: plane("present.input", 15, [1, 1, 1]),
+    linear_hdr: plane("taa.output", 13, [1, 0, 0]),
+    depth_linear: { available: true, width: 1, height: 1, meta, stride: 1, data: new Float32Array([2]) }
+  };
+  const pair = pairedSignals(channels);
+  assert.deepEqual([...pair.depth], [2, 2]);
+  assert.deepEqual([...pair.physicalHdr], [1, 1, 0, 1, 1, 0]);
+  assert.deepEqual([...pair.presentHdr], [1, 1, 1, 1, 1, 1]);
+  assert.throws(() => signalIdentity("linear_hdr", channels.linear_hdr), /not a measured signal/);
+  assert.throws(() => pairedSignals({ ...channels, post_translucency_hdr: null }), /unavailable/);
+  assert.throws(() => pairedSignals({ ...channels, physical_composite: channels.linear_hdr }), /mismatched tap/);
+  const bad = structuredClone(channels.post_translucency_hdr);
+  bad.probe.ownerFrame--;
+  assert.throws(() => pairedSignals({ ...channels, post_translucency_hdr: bad }), /stale/);
+  bad.probe.ownerFrame++;
+  bad.meta.preExposure = 4;
+  assert.throws(() => pairedSignals({ ...channels, post_translucency_hdr: bad }), /unpaired/);
+  bad.meta.outputResolution = [1, 2];
+  assert.throws(() => pairedSignals({ ...channels, post_translucency_hdr: bad }), /grid/);
+});
+
+test("R0.06: term batches compare view/exposure and serials within each actual producer", () => {
+  const channel = { available: true, width: 2, height: 1, colorSpace: "linear-rec709-cdm2", meta: {
+    frameCount: 11, viewFrame: 9, lightingSerial: 7, mediumSerial: 4, internalResolution: [2, 1], preExposure: 1, displayExposure: 1
+  } };
+  const channels = { term_sun: channel, term_total: structuredClone(channel), term_media: structuredClone(channel) };
+  const names = Object.keys(channels);
+  assert.deepEqual(validateTermBatch(channels, names).serials, { lighting: 7, medium: 4 });
+  for (const field of ["frameCount", "viewFrame", "preExposure", "lightingSerial"]) {
+    const stale = structuredClone(channels);
+    stale.term_total.meta[field]++;
+    assert.equal(validateCapturedTermChannels(stale, names).verdict.status, "INVALID");
+  }
+  assert.equal(validateCapturedTermChannels({ ...channels, term_media: null }, names).verdict.status, "UNCOVERED");
+});
 import { CLOSURE_TERMS, CONTRIBUTION_TABLE, LOCAL_SUB_TERMS, judgeClosure, missingEvidence } from "../diagnostics/lib/term-attribution.mjs";
 
 const N = 4000;

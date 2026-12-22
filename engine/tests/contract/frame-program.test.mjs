@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
+import { armCaptureTaps, clearCaptureTaps } from "../../.test-dist/devtools/CaptureTaps.js";
 import { buildFrameProgram, FrameProgramCache } from "../../.test-dist/render/program/FrameProgram.js";
 import { lowerFrameProgram } from "../../.test-dist/render/program/FrameProgramLowering.js";
 import { assertFrameProgramBindings } from "../../.test-dist/render/program/FrameProgramBindings.js";
@@ -33,6 +34,20 @@ const scene = {
   physicalEnvironment: true,
   environmentSource: "physical",
 };
+
+test("physical composite capture cannot reuse the unarmed graph or tax it after disarming", () => {
+  const cache = new FrameProgramCache();
+  const regular = cache.getOrCreate(scene);
+  try {
+    armCaptureTaps(["physical.composite"]);
+    const observed = cache.getOrCreate(scene);
+    assert.notEqual(observed.key, regular.key);
+    assert.equal(observed.request.capturePhysicalComposite, true);
+  } finally {
+    clearCaptureTaps();
+  }
+  assert.equal(cache.getOrCreate(scene), regular);
+});
 
 test("VT FrameGraph admits the complete image format set and rejects impossible counts", () => {
   for (const virtualTextureBanks of [0, 4, 5, 6]) {
@@ -379,6 +394,13 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   };
   const nativeTaa = {
     assertPreparedFrame() {},
+    addEdgeRcasToGraph(graph, input) {
+      const pass = graph.add("test/RCAS", {}, () => {});
+      pass.read(input.inputHdr);
+      pass.read(input.preExposure);
+      return pass.create("test/post-rcas", { kind: "transient_texture", width: input.width, height: input.height,
+        format: "rgba16float", domain: "output-full", usage: 7 });
+    },
     addToGraph(graph, input, bind) {
       const history = graph.import_resource(
         "test/NativeTSR history",
@@ -675,12 +697,23 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",
       "test/NativeTSR",
+      "test/RCAS",
       "test/Radiometry",
       "test/Bloom",
       "test/Present",
     ],
   );
   const pass = (name) => dump.passes.find((entry) => entry.name === name);
+  armCaptureTaps(["physical.composite"]);
+  try {
+    const captured = lowerFrameProgram(buildFrameProgram(request), bindings, owners).dump();
+    const order = captured.executablePassOrder.map((index) => captured.passes[index].name);
+    const before = order.indexOf("test/NativeTSR");
+    assert.ok(before >= 0);
+    assert.deepEqual(order.slice(before, before + 3), ["test/NativeTSR", "Capture/physical.composite", "test/RCAS"]);
+  } finally {
+    clearCaptureTaps();
+  }
   assert.ok(pass("NativeSurface/native opaque").reads.includes(producedFrameInstances));
   assert.ok(
     !dump.resources.some((entry) => /material-versions|previous-camera|geometry-metadata/.test(entry.name)),
@@ -688,7 +721,8 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   for (const [producer, consumer] of [
     ["test/Visibility", "NativeSurface/native opaque"],
     ["NativeSurface/native opaque", "test/NativeTSR"],
-    ["test/NativeTSR", "test/Radiometry"],
+    ["test/NativeTSR", "test/RCAS"],
+    ["test/RCAS", "test/Radiometry"],
     ["test/Bloom", "test/Present"],
   ]) {
     assert.ok(pass(consumer).dependencies.includes(pass(producer).id), `${producer} -> ${consumer}`);
@@ -735,6 +769,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       "NativeSurface/native opaque",
       "test/Environment Resolve",
       "test/NativeTSR",
+      "test/RCAS",
       "test/Radiometry",
       "test/Bloom",
       "test/Present",

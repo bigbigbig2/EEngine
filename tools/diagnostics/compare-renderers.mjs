@@ -10,9 +10,10 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
-import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
+import { REPO_ROOT, openSession } from "./browser/session.mjs";
 import { T1_DEFAULTS, T1_JUDGE, blenderExe, combineT1SeedEnsemble, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { canonicalKey, displayKey } from "./lib/reference-cache.mjs";
+import { capturePairedSignals } from "./lib/signal-identity.mjs";
 import { referenceIdentity } from "./lib/capture-identity.mjs";
 import { luminance } from "./detectors/numeric.mjs";
 import { encodePng } from "./lib/png.mjs";
@@ -255,7 +256,7 @@ async function renderPose(c, args, t1Options, compare) {
     if (depth[i] > 0) {
       continue;
     }
-    const e = luminance(engineHdr[i * 3], engineHdr[i * 3 + 1], engineHdr[i * 3 + 2]);
+    const e = luminance(c.physicalHdr[i * 3], c.physicalHdr[i * 3 + 1], c.physicalHdr[i * 3 + 2]);
     const cy = luminance(cycles[i * 3], cycles[i * 3 + 1], cycles[i * 3 + 2]);
     if (cy > 1e-6) {
       ratios.push(e / cy);
@@ -324,15 +325,13 @@ async function renderPose(c, args, t1Options, compare) {
     height,
     exposure: +exposure.toFixed(4),
     display: view.info,
-    hdrChannel: c.hdrChannel ?? "linear_hdr",
+    hdrChannel: c.hdrChannel,
+    signals: c.signals,
     convergence: c.convergence ?? null,
     isolation: c.isolation ?? null,
     engine: {
-      ...lumStats(engineHdr, cycles, valid, n),
-      note:
-        c.hdrChannel === "post_translucency_hdr"
-          ? "linear ratio from G-6 post_translucency_hdr (present.input, post Separate Translucency)"
-          : "linear ratio from ECP linear_hdr (pre Separate Translucency)"
+      ...lumStats(c.physicalHdr, cycles, valid, n),
+      note: "engine.f32 is physical.composite; display reconstruction uses present.input"
     },
     transparentPixels: tmask.covered,
     linearKeys: runs.map(canonicalKey),
@@ -572,38 +571,24 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
       const settle = args.poseSettle ?? Math.max(pose.settleFrames ?? 240, 360);
       const tailWindow = Math.min(120, Math.max(30, Math.floor(settle / 3)));
       const earlySteps = Math.max(1, settle - tailWindow);
-      await adapter.step(session, earlySteps);
-      const earlyCh = await captureChannels(session, ["linear_hdr", "depth_linear"], { float32: false });
-      const earlyLum = surfaceMeanLum(pick(earlyCh.linear_hdr, [0, 1, 2]), pick(earlyCh.depth_linear, [0]));
-      // Arm M0 G-6 `present.input` tap right before the final settle step so `post_translucency_hdr`
-      // captures the exact pre-tonemap linear HDR input to SurfacePresentPass (post-SeparateTranslucency).
-      let g6Armed = false;
-      try {
-        await session.ecp("visual", "set_capture_taps", { taps: ["present.input"] });
-        g6Armed = true;
-      } catch {
-        g6Armed = false;
+      if (settle <= earlySteps) throw new Error("two committed samples required for convergence");
+      const early = await capturePairedSignals(session, () => adapter.step(session, earlySteps), false);
+      const late = await capturePairedSignals(session, () => adapter.step(session, settle - earlySteps));
+      if (late.signals.present.view <= early.signals.present.view || late.width !== early.width || late.height !== early.height) {
+        throw new Error("stale convergence capture or changed grid");
       }
-      await adapter.step(session, settle - earlySteps);
-      const ch = await captureChannels(session, g6Armed ? ["post_translucency_hdr", "linear_hdr", "depth_linear"] : ["linear_hdr", "depth_linear"]);
-      if (g6Armed) {
-        await session.ecp("visual", "clear_capture_taps", {}).catch(() => {});
-      }
-      const useG6 = Boolean(ch.post_translucency_hdr?.available);
-      const hdrChannel = useG6 ? "post_translucency_hdr" : "linear_hdr";
-      const { width, height } = ch.depth_linear;
-      const camera = ch.depth_linear.meta.camera;
-      const engineHdr = pick(useG6 ? ch.post_translucency_hdr : ch.linear_hdr, [0, 1, 2]);
-      const depth = pick(ch.depth_linear, [0]);
-      const lateLum = surfaceMeanLum(pick(ch.linear_hdr, [0, 1, 2]), depth);
-      const drift = earlyLum > 1e-6 ? +(lateLum / earlyLum).toFixed(4) : 1;
+      const { width, height, camera, depth, presentHdr: engineHdr, physicalHdr, signals } = late;
+      const hdrChannel = "post_translucency_hdr";
+      const earlyLum = surfaceMeanLum(early.presentHdr, early.depth);
+      const lateLum = surfaceMeanLum(engineHdr, depth);
+      const drift = earlyLum > 1e-6 ? +(lateLum / earlyLum).toFixed(4) : lateLum > 1e-6 ? null : 1;
       const convergence = {
         settleFrames: settle,
         tailWindowFrames: settle - earlySteps,
         earlyMeanLum: +earlyLum.toFixed(5),
         lateMeanLum: +lateLum.toFixed(5),
         drift,
-        converged: Math.abs(drift - 1) <= 0.015
+        converged: drift !== null && Math.abs(drift - 1) <= 0.015
       };
       await session.page.evaluate(() => {
         for (const el of document.querySelectorAll("body > *:not(main), #loading, .engine-loading-screen")) {
@@ -612,7 +597,8 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
       });
       await session.page.screenshot({ path: join(dir, "engine_display.png") });
       const display = await captureDisplayState(session);
-      writeFileSync(join(dir, "engine.f32"), Buffer.from(engineHdr.buffer, engineHdr.byteOffset, engineHdr.byteLength));
+      if (display.viewFrame !== signals.present.view || display.displayExposure !== signals.present.displayExposure) throw new Error("display state not paired with captured view");
+      writeFileSync(join(dir, "engine.f32"), Buffer.from(physicalHdr.buffer, physicalHdr.byteOffset, physicalHdr.byteLength));
       const exported = await exportSceneForCycles(session, {
         environmentRadiance: pose.environmentRadiance ?? caseDef.t1?.environmentRadiance ?? null
       });
@@ -636,7 +622,7 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
       }
       writeFileSync(join(dir, "export-warnings.json"), JSON.stringify(warnings, null, 2));
       const isolation = { mode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", giCacheCleared: !!reset.giCacheCleared, vsmInvalidated: !!reset.vsmInvalidated, sdfQuiet };
-      captured.push({ id, dir, width, height, camera, engineHdr, hdrChannel, depth, exported, environmentMap, skyInfo, warnings, display, convergence, isolation });
+      captured.push({ id, dir, width, height, camera, engineHdr, physicalHdr, signals, hdrChannel, depth, exported, environmentMap, skyInfo, warnings, display, convergence, isolation });
       log("captured", { id, drift, converged: convergence.converged, settleFrames: settle });
     }
     return captured;

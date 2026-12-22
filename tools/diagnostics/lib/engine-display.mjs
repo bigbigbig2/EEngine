@@ -31,6 +31,7 @@ export async function captureDisplayState(session) {
     const toneMapping = revision > 1 ? post.colorGrading?.toneMapping : r._displayToneMappingExplicit ? r._displayToneMapping : post.colorGrading?.toneMapping;
     if (post.colorGrading) post.colorGrading.toneMapping = toneMapping;
     return {
+      viewFrame: r.inspectAuditProducts()?.frameIndex ?? null,
       autoExposure: r.autoExposureEnabled === true,
       fixedExposure: r.fixedExposure,
       displayExposure: r.displayExposure ?? 1,
@@ -79,7 +80,7 @@ export async function engineDisplayTransform(repoRoot, state) {
   const rcasAtNative = ff.rcasAtNative ?? cg.rcasAtNative ?? false;
   const rcasAllowed =
     state.effective?.temporalBypass !== true &&
-    (state.effective?.isUpscaling === true || rcasAtNative === true);
+    state.effective?.isUpscaling !== true && rcasAtNative === true;
   const rawRcas = rcasAllowed ? (ff.rcasSharpness ?? cg.rcasSharpness ?? post.rcasSharpness ?? 0.55) : 0;
   const rcas = rawRcas > 0 && packRcas ? packRcas(rawRcas) : 0;
   const unsupported = unsupportedDisplayEffects(state);
@@ -106,6 +107,7 @@ export async function engineDisplayTransform(repoRoot, state) {
 
   function apply(hdr709, w, h) {
     const n = w * h;
+    if (hdr709.length !== n * 3) throw new Error("display input grid mismatch");
     const x2020 = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) {
       const r = hdr709[i * 3] * exposure, gg = hdr709[i * 3 + 1] * exposure, b = hdr709[i * 3 + 2] * exposure;

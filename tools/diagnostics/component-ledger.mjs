@@ -29,6 +29,7 @@ import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { T1_DEFAULTS, T1_JUDGE, blenderExe, combineT1SeedEnsemble, exportSceneForCycles, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { validateTermBatch } from "./lib/signal-identity.mjs";
 import { exitCodeFor } from "./verdict.mjs";
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
@@ -189,13 +190,14 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   await adapter.step(session, DRIFT_GAP);
 
   const sums = {};
-  const scalarSums = {};
+  const captures = [];
+  const counts = {};
   let attributed = null, base = null;
   for (let f = 0; f < args.frames; f++) {
     if (f > 0) await adapter.step(session, 1);
     // Split readback into bounded batches so base64 payloads never stall the CDP pipe at 1080p.
     // M0: capture real independent RGB writers `term_local_spec`, `term_ambient_fill`, `term_media`, `term_transmission`.
-    const names = ["linear_hdr", "term_total", ...TERMS.map(([, ch]) => ch)];
+    const names = ["term_total", ...TERMS.map(([, ch]) => ch)];
     const ch = await captureChannels(session, names, { float32: false });
     Object.assign(
       ch,
@@ -217,9 +219,16 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
       Object.assign(ch, await captureChannels(session, ["depth_linear", "gi_irradiance", "gi_sky_vis", "albedo", "roughness_metallic", "ao"], { float32: false }));
       names.push("depth_linear", "albedo");
     }
+    const terms = Object.keys(ch).filter((name) => name.startsWith("term_") && ch[name]?.available);
+    const capture = validateTermBatch(ch, terms);
+    if (captures.length && (capture.view <= captures.at(-1).view || capture.serials.lighting <= captures.at(-1).serials.lighting)) {
+      throw new Error("stale lighting term sample");
+    }
+    captures.push(capture);
     for (const n of names) if (!ch[n]?.available) throw new Error(`pose ${pose.id}: ${n} unavailable: ${ch[n]?.reason}`);
     if (f === 0) {
       base = ch.depth_linear;
+      if (base.width !== capture.grid[0] || base.height !== capture.grid[1] || base.meta.viewFrame !== capture.view) throw new Error("term mask does not match the captured grid or frame");
       writeF32(join(dir, "engine.albedo.f32"), pick(ch.albedo, [0, 1, 2]));
       if (ch.roughness_metallic?.available) {
         writeF32(join(dir, "engine.rm.f32"), pick(ch.roughness_metallic, [0, 1]));
@@ -238,28 +247,13 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
     }
     const addRgb = (key, c) => {
       if (!c?.available) return;
+      if (c.width !== base.width || c.height !== base.height) return;
+      counts[key] = (counts[key] ?? 0) + 1;
       const rgb = pick(c, [0, 1, 2]);
       if (!sums[key]) sums[key] = new Float32Array(rgb.length);
       for (let i = 0; i < rgb.length; i++) sums[key][i] += rgb[i] / args.frames;
     };
-    const addScalar = (key, c) => {
-      if (!c?.available) return;
-      const s = pick(c, [0]);
-      if (!scalarSums[key]) scalarSums[key] = new Float32Array(s.length);
-      for (let i = 0; i < s.length; i++) scalarSums[key][i] += s[i] / args.frames;
-    };
-    const addLuma = (key, c) => {
-      if (!c?.available) return;
-      const rgb = pick(c, [0, 1, 2]);
-      const nPx = rgb.length / 3;
-      if (!scalarSums[key]) scalarSums[key] = new Float32Array(nPx);
-      for (let i = 0; i < nPx; i++) {
-        const lum = 0.2126 * rgb[i * 3] + 0.7152 * rgb[i * 3 + 1] + 0.0722 * rgb[i * 3 + 2];
-        scalarSums[key][i] += lum / args.frames;
-      }
-    };
     addRgb("all", ch.term_total);
-    addRgb("display", ch.linear_hdr);
     for (const [key, name] of TERMS) addRgb(key, ch[name]);
     addRgb("localDiff", ch.term_local_diff);
     addRgb("localSpec", ch.term_local_spec);
@@ -273,7 +267,6 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
     addRgb("giDiff", ch.term_gi_diff);
     addRgb("envSpec", ch.term_env_spec);
     addRgb("giSpec", ch.term_gi_spec);
-    addLuma("sunDiffLum", ch.term_sun_diff);
 
     const a = pick(ch.term_emit, [3]);
     if (!attributed) attributed = new Uint8Array(a.length).fill(1);
@@ -281,16 +274,17 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   }
   await session.ecp("visual", "set_lighting_terms", { on: false });
   const { width, height } = base;
+  for (const key of Object.keys(sums)) if (counts[key] !== args.frames) delete sums[key];
+  if (!attributed.some(Boolean)) throw new Error("no valid attribution pixels");
   writeF32(join(dir, "depth.f32"), pick(base, [0]));
   for (const [key, a] of Object.entries(sums)) writeF32(join(dir, `engine.${key}.f32`), a);
-  for (const [key, a] of Object.entries(scalarSums)) writeF32(join(dir, `engine.${key}.f32`), a);
   writeFileSync(join(dir, "engine.attributed.u8"), Buffer.from(attributed.buffer));
 
   const terms = Object.fromEntries(TERMS.map(([k]) => [k, meanLum(sums[k], 3, attributed)]));
-  const sunDiff = sums.sunDiff ? meanLum(sums.sunDiff, 3, attributed) : (scalarSums.sunDiffLum ? meanLum(scalarSums.sunDiffLum, 1, attributed) : null);
-  const sunSpec = sums.sunSpec ? meanLum(sums.sunSpec, 3, attributed) : (sunDiff !== null ? Math.max(0, terms.sun - sunDiff) : null);
+  const sunDiff = sums.sunDiff ? meanLum(sums.sunDiff, 3, attributed) : null;
+  const sunSpec = sums.sunSpec ? meanLum(sums.sunSpec, 3, attributed) : null;
   const localDiff = sums.localDiff ? meanLum(sums.localDiff, 3, attributed) : null;
-  const localSpec = sums.localSpec ? meanLum(sums.localSpec, 3, attributed) : (localDiff !== null ? Math.max(0, terms.local - localDiff) : null);
+  const localSpec = sums.localSpec ? meanLum(sums.localSpec, 3, attributed) : null;
   const ambientFill = sums.ambientFill ? meanLum(sums.ambientFill, 3, attributed) : null;
   const media = sums.media ? meanLum(sums.media, 3, attributed) : null;
   const trans = sums.trans ? meanLum(sums.trans, 3, attributed) : null;
@@ -300,7 +294,6 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   const giSpec = sums.giSpec ? meanLum(sums.giSpec, 3, attributed) : null;
   const sssrRaw = sums.sssrRaw ? meanLum(sums.sssrRaw, 3, attributed) : null;
   const all = meanLum(sums.all, 3, attributed);
-  const display = meanLum(sums.display, 3, attributed);
   const summary = {
     id: pose.id,
     width,
@@ -327,7 +320,9 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
     },
     all,
     closure: Object.values(terms).reduce((s, v) => s + v, 0) / Math.max(all, 1e-12),
-    displayOverTotal: display / Math.max(all, 1e-12),
+    signals: captures,
+    observedCounts: counts,
+    ambientFill, media, transmission: trans,
     drift: early !== null ? +(all / Math.max(early, 1e-12)).toFixed(5) : null
   };
   writeFileSync(join(dir, "engine.summary.json"), JSON.stringify(summary, null, 2));

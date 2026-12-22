@@ -170,9 +170,9 @@ def engine_terms(d, h, w):
     e = lambda k: f32(os.path.join(d, f"engine.{k}.f32"), (h, w, 3))
     terms = {t: e(t) for t in TERMS}
     trans_p = os.path.join(d, "engine.trans.f32")
-    terms["trans"] = f32(trans_p, (h, w, 3)) if os.path.exists(trans_p) else np.zeros((h, w, 3), np.float32)
+    terms["trans"] = f32(trans_p, (h, w, 3)) if os.path.exists(trans_p) else None
     media_p = os.path.join(d, "engine.media.f32")
-    terms["media"] = f32(media_p, (h, w, 3)) if os.path.exists(media_p) else np.zeros((h, w, 3), np.float32)
+    terms["media"] = f32(media_p, (h, w, 3)) if os.path.exists(media_p) else None
     terms["total"] = e("all")
     attributed = np.fromfile(os.path.join(d, "engine.attributed.u8"), dtype=np.uint8).reshape(h, w) > 0
 
@@ -184,13 +184,9 @@ def engine_terms(d, h, w):
         sub["sunDiffuse"] = f32(sun_diff_rgb_p, (h, w, 3))
         if os.path.exists(sun_spec_rgb_p):
             sub["sunSpecular"] = f32(sun_spec_rgb_p, (h, w, 3))
-        else:
-            sub["sunSpecular"] = np.maximum(0.0, terms["sun"] - sub["sunDiffuse"])
     elif os.path.exists(sun_diff_p):
         sd_lum = f32(sun_diff_p, (h, w))
-        sun_lum = lum(terms["sun"])
         sub["sunDiffuseLum"] = sd_lum
-        sub["sunSpecularLum"] = np.maximum(0.0, sun_lum - sd_lum)
     loc_diff_p = os.path.join(d, "engine.localDiff.f32")
     loc_spec_p = os.path.join(d, "engine.localSpec.f32")
     if os.path.exists(loc_diff_p):
@@ -198,8 +194,6 @@ def engine_terms(d, h, w):
         sub["localDiffuse"] = ld
         if os.path.exists(loc_spec_p):
             sub["localSpecular"] = f32(loc_spec_p, (h, w, 3))
-        else:
-            sub["localSpecular"] = np.maximum(0.0, terms["local"] - ld)
     for key, fname in (
         ("diffEnvDirect", "engine.envDiff.f32"),
         ("diffMultiBounce", "engine.giDiff.f32"),
@@ -400,6 +394,13 @@ def analyse(pose_dir):
     c_tot_lum = lum(C["total"])
     rows = {}
     for t in TERMS + ["trans", "total"]:
+        if E[t] is None:
+            reference = mean(C[t])
+            rows[t] = {"engine": None, "cycles": reference, "ratio": None,
+                       "shareOfCyclesTotal": reference / ct if ct > 0 else None,
+                       "signedErrorShare": None, "absErrorShare": None, "p95AbsLog2": None,
+                       "p95ChromaErr": None, "status": "UNCOVERED"}
+            continue
         me, mc = mean(E[t]), mean(C[t])
         err = lum(E[t]) - lum(C[t])
         p95_l2, p95_ch = tail_and_chroma_stats(E[t], C[t], valid, c_tot_lum)
@@ -440,8 +441,8 @@ def analyse(pose_dir):
     res_g_neg = float(np.mean(lum(np.minimum(CX["specEnvDirect"], 0.0))[valid])) if valid.any() else 0.0
     closure = {
         "engine": sum(mean(E[t]) for t in TERMS) / max(mean(E["total"]), 1e-9),
-        "engineMediaMean": mean(E["media"]),
-        "engineTransMean": mean(E["trans"]),
+        "engineMediaMean": mean(E["media"]) if E["media"] is not None else None,
+        "engineTransMean": mean(E["trans"]) if E["trans"] is not None else None,
         # Include transmission (`transDir*transCol + transInd*transCol`) so physical glass closes to 1.000.
         "cycles": (sum(mean(C[t]) for t in TERMS) + mean(C["trans"])) / max(ct, 1e-9),
         "cyclesOpaque5Term": sum(mean(C[t]) for t in TERMS) / max(ct, 1e-9),
@@ -710,7 +711,15 @@ def self_test():
         json.dump({"id": "hall", "width": w, "height": h, "t1": t1dir}, open(os.path.join(pdir, "pose.json"), "w"))
         json.dump({"drift": 1.0, "isolation": "fast-reset"}, open(os.path.join(pdir, "engine.summary.json"), "w"))
 
+        missing, sub, _ = engine_terms(pdir, h, w)
+        assert missing["trans"] is None and missing["media"] is None
+        assert "localSpecular" not in sub and "sunSpecularLum" not in sub
+        wf(pdir, "engine.sunDiff.f32", sun_dd * col)
+        wf(pdir, "engine.sunSpec.f32", sun_gd * col)
+        wf(pdir, "engine.localSpec.f32", loc_gd * col)
         res = analyse(pdir)
+        assert res["terms"]["trans"]["engine"] is None and res["terms"]["trans"]["ratio"] is None
+        assert res["terms"]["trans"]["status"] == "UNCOVERED"
         assert abs(res["closure"]["cycles"] - 1.0) < 1e-5, f"Cycles closure with trans failed: {res['closure']}"
         assert abs(res["closure"]["engine"] - 1.0) < 1e-5, f"Engine closure failed: {res['closure']}"
         for st in ("sunDiffuse", "sunSpecular", "localDiffuse", "localSpecular"):

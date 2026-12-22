@@ -38,6 +38,7 @@ export type EcpAovChannel =
   | "linear_hdr"
   | "pre_taa_hdr"
   | "post_taa_hdr"
+  | "physical_composite"
   | "post_translucency_hdr"
   | "pre_taa_hdr_legacy"
   | "albedo"
@@ -109,6 +110,7 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "linear_hdr",
   "pre_taa_hdr",
   "post_taa_hdr",
+  "physical_composite",
   "post_translucency_hdr",
   "pre_taa_hdr_legacy",
   "albedo",
@@ -180,6 +182,7 @@ const TERM = (channel: EcpAovChannel, what: string): EcpProductDescriptor =>
     note: "capture-only shader variant; production WGSL unchanged. emit + sun + local + diff_ind + spec_ind == term_total (same frame, before environment-resolve / transparency / TAA). Full resolution only (maxWidth ignored)"
   });
 export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescriptor>> = Object.freeze({
+  physical_composite: D({ channel: "physical_composite", owner: "composition", producer: "physical.composite after separate translucency, before edge RCAS, precipitation, lightning and lens effects", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "requires a committed physical.composite tap", resolution: "output", alteredWorkload: true }),
   linear_hdr: D({ channel: "linear_hdr", owner: "temporal", producer: "NativeTaa/FSR3 output (falls back to NativeSurface HDR)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "output", alteredWorkload: false }),
   pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.input: in-pass copy of the NativeTaa / Native TSR colour input (the real reconstruction input, jittered, after environment / OIT)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.input and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "internal", alteredWorkload: true, note: "plan V2 §2.2 step 3 (A2): replaces the post-frame read of a recycled frame-graph transient (kept as pre_taa_hdr_legacy for the negative control). Armed tap = one copyTextureToTexture per frame, no shader change" }),
   post_taa_hdr: D({ channel: "post_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.output: in-pass copy of the NativeTaa / Native TSR reconstructed linear HDR output before SeparateTranslucency, Bloom, tone-mapping, and SurfacePresentPass RCAS", components: "rgb, a=lock confidence", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.output and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "output", alteredWorkload: true, note: "TSR-a1 (a0): isolates pure temporal reconstruction output from downstream SeparateTranslucency, Bloom, and Present RCAS. Armed tap = one copyTextureToTexture per frame, zero shader change" }),
@@ -1672,8 +1675,13 @@ export class EcpAuditReadback {
       aoShot?.texture.destroy();
     }
 
+    if (renderer.inspectAuditProducts()?.frameIndex !== audit.frameIndex) throw new Error("AOV view changed during readback");
     return {
       protocol: "ecp-aov-v2",
+      viewFrame: audit.frameIndex,
+      taaFrame: audit.seed.jitterDelta?.frameIndex ?? null,
+      lightingSerial: audit.surface.deferredLightingAudit.lightingTerms?.frame ?? null,
+      mediumSerial: audit.multiDomainTerms?.frame ?? null,
       frameCount: renderer.frame_count,
       internalResolution: [audit.internalWidth, audit.internalHeight],
       outputResolution: [audit.outputWidth, audit.outputHeight],
@@ -1998,17 +2006,19 @@ export class EcpAuditReadback {
           }
         };
       }
+      case "physical_composite":
       case "post_translucency_hdr": {
-        const { record, reason } = captureTapRecord("present.input");
+        const tap = ch === "physical_composite" ? "physical.composite" : "present.input";
+        const { record, reason } = captureTapRecord(tap);
         if (!record) {
-          return { channel: ch, available: false, reason: reason ?? "present.input tap unavailable" };
+          return { channel: ch, available: false, reason: reason ?? tap + " tap unavailable" };
         }
         const expectedOwnerFrame = audit.frameIndex - 1;
         if (record.ownerFrame !== expectedOwnerFrame) {
           return {
             channel: ch,
             available: false,
-            reason: `stale present.input tap: tap frame ${record.ownerFrame}, committed view sample ${expectedOwnerFrame}`
+            reason: `stale ${tap} tap: tap frame ${record.ownerFrame}, committed view sample ${expectedOwnerFrame}`
           };
         }
         const r = await runHdrLike(
@@ -2017,12 +2027,12 @@ export class EcpAuditReadback {
           "linear-rec709-cdm2",
           3,
           false,
-          "present.input tap texture missing"
+          tap + " tap texture missing"
         );
         return {
           ...r,
           probe: {
-            source: "capture-tap present.input",
+            source: "capture-tap " + tap,
             ownerFrame: record.ownerFrame,
             commitSerial: record.commitSerial,
             sourceLabel: record.sourceLabel,
