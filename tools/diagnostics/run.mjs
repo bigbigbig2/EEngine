@@ -42,6 +42,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--poses") out.poses = argv[++i].split(",");
     else if (a === "--headed") out.headed = true;
+    else if (a === "--build-references") out.buildReferences = true;
     else if (a === "--smoke") out.smoke = true;
     else if (a === "--settle") out.settle = Number(argv[++i]);
     else if (a === "--render-scale") out.renderScale = Number(argv[++i]);
@@ -497,6 +498,7 @@ async function runCase(session, caseId, args) {
   caseDef._cliRenderScale = args.renderScale;
   caseDef.skipCounterfactuals = args.smoke;
   caseDef.lightArtifacts = args.smoke;
+  caseDef.allowReferenceBuild = args.buildReferences === true;
   const receipt = buildReceipt({
     repoRoot: REPO_ROOT,
     caseDir,

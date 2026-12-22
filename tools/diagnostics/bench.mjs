@@ -7,6 +7,7 @@ import { canonicalJson, contentHash } from "../../engine/tools/asset-compiler-st
 import { changedFiles, selectCases } from "./gate.mjs";
 import { productPlan } from "./lib/product-coverage.mjs";
 import { auditSceneIdentity } from "./lib/scene-identity.mjs";
+import { CACHE_PROTOCOL, sourceKey } from "./lib/reference-cache.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -99,7 +100,15 @@ export function inspectScene(id, { repo = root, catalog = EXAMPLE_CATALOG, expec
     result.files = "READY";
     if (hero) {
       const reference = join(repo, ".local/validation/references", id, "original", "manifest.json");
-      result.reference = !existsSync(reference) ? "MISSING" : readJson(reference).inputHash !== result.inputHash ? "STALE" : "UNVERIFIED";
+      result.reference = "MISSING";
+      if (existsSync(reference)) {
+        const manifest = readJson(reference);
+        if (manifest.protocol !== CACHE_PROTOCOL || !manifest.source) result.reference = "INVALID";
+        else {
+          result.sourceKey = sourceKey(manifest.source);
+          result.reference = manifest.linearKey === result.sourceKey ? "UNVERIFIED" : "STALE";
+        }
+      }
       result.action = "verify original pose and independent reference identity";
     }
   } catch (error) {

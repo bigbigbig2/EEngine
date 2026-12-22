@@ -12,6 +12,7 @@ import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { T1_DEFAULTS, T1_JUDGE, blenderExe, combineT1SeedEnsemble, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
+import { canonicalKey, displayKey } from "./lib/reference-cache.mjs";
 import { referenceIdentity } from "./lib/capture-identity.mjs";
 import { luminance } from "./detectors/numeric.mjs";
 import { encodePng } from "./lib/png.mjs";
@@ -52,6 +53,8 @@ export function parseComparisonArgs(argv) {
       o.caseId = argv[++i];
     } else if (argv[i] === "--poses") {
       o.poses = argv[++i].split(",");
+    } else if (argv[i] === "--build-references") {
+      o.buildReferences = true;
     } else if (argv[i] === "--reference") {
       o.reference = true;
     } else if (argv[i] === "--ready-only") {
@@ -219,7 +222,7 @@ async function renderPose(c, args, t1Options, compare) {
       options: { ...t1Options, seed: runSeed, ...(k > 0 ? { skipSunRender: true } : {}) }
     });
     if (t1Run.status !== "VALID") {
-      throw new Error(`${id} (seed ${runSeed}): Cycles failed: ${t1Run.reason}`);
+      throw Object.assign(new Error(`${id} (seed ${runSeed}): Cycles failed: ${t1Run.reason}`), { status: t1Run.status });
     }
     const metadata = JSON.parse(readFileSync(join(t1Run.dir, "meta.json"), "utf8"));
     const reference = referenceIdentity(metadata, { ...T1_DEFAULTS, ...t1Options, seed: runSeed }, width, height);
@@ -262,20 +265,24 @@ async function renderPose(c, args, t1Options, compare) {
   const skyCheck = ratios.length ? { skyPixelsSampled: ratios.length, medianEngineOverCycles: +ratios[ratios.length >> 1].toFixed(4) } : { skyPixelsSampled: 0 };
 
   const te = Date.now();
-  const r = spawnSync(blenderExe(REPO_ROOT), [
-    "-b", "--factory-startup", "--python-exit-code", "1",
-    "--python", resolve(REPO_ROOT, "tools/diagnostics/oracles/t1-cycles/render_eevee.py"), "--",
-    "--desc", join(primaryRun.dir, "scene.json"), "--geom", join(primaryRun.dir, "scene.bin"), "--out", dir,
-    "--samples", String(args.eeveeSamples)
-  ], { encoding: "utf8", timeout: 15 * 60_000, maxBuffer: 64 * 1024 * 1024 });
-  if (r.status !== 0 || !existsSync(join(dir, "eevee.meta.json"))) {
-    const tail = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.split(/\r?\n/).filter(Boolean).slice(-15).join("\n");
-    throw new Error(`${id}: EEVEE failed (${r.status ?? r.signal}):\n${tail}`);
+  let eeveeMeta = null;
+  let eevee = null;
+  if (args.buildReferences) {
+    const r = spawnSync(blenderExe(REPO_ROOT), [
+      "-b", "--factory-startup", "--python-exit-code", "1",
+      "--python", resolve(REPO_ROOT, "tools/diagnostics/oracles/t1-cycles/render_eevee.py"), "--",
+      "--desc", join(primaryRun.dir, "scene.json"), "--geom", join(primaryRun.dir, "scene.bin"), "--out", dir,
+      "--samples", String(args.eeveeSamples)
+    ], { encoding: "utf8", timeout: 15 * 60_000, maxBuffer: 64 * 1024 * 1024 });
+    if (r.status !== 0 || !existsSync(join(dir, "eevee.meta.json"))) {
+      const tail = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.split(/\r?\n/).filter(Boolean).slice(-15).join("\n");
+      throw new Error(`${id}: EEVEE failed (${r.status ?? r.signal}):\n${tail}`);
+    }
+    eeveeMeta = JSON.parse(readFileSync(join(dir, "eevee.meta.json"), "utf8"));
+    const eb = readFileSync(join(dir, eeveeMeta.planes.combined.file));
+    eevee = new Float32Array(eb.buffer, eb.byteOffset, eb.byteLength / 4).slice();
   }
-  const eeveeMeta = JSON.parse(readFileSync(join(dir, "eevee.meta.json"), "utf8"));
-  const eb = readFileSync(join(dir, eeveeMeta.planes.combined.file));
-  const eevee = new Float32Array(eb.buffer, eb.byteOffset, eb.byteLength / 4).slice();
-  if (eevee.length !== n * 3 || cycles.length !== n * 3) {
+  if ((eevee && eevee.length !== n * 3) || cycles.length !== n * 3 || engineHdr.length !== n * 3) {
     throw new Error(`${id}: resolution mismatch`);
   }
   const eeveeMs = Date.now() - te;
@@ -293,7 +300,7 @@ async function renderPose(c, args, t1Options, compare) {
   lums.sort((a, b) => a - b);
   const exposure = 0.18 / Math.max(lums[lums.length >> 1] ?? 1, 1e-6);
   const view = await engineDisplayTransform(REPO_ROOT, display);
-  const panels = [engineHdr, eevee, cycles].map((h) => view.apply(h, width, height));
+  const panels = [engineHdr, eevee, cycles].map((plane) => plane && view.apply(plane, width, height));
   const tmask = transparentMask(exported.desc, exported.geom, camera, width, height);
   if (tmask.covered > 0) {
     const rgba = new Uint8Array(n * 4);
@@ -307,7 +314,9 @@ async function renderPose(c, args, t1Options, compare) {
   }
   writeFileSync(join(dir, "display.json"), JSON.stringify({ ...view.info, state: { fixedExposure: display.fixedExposure, displayExposure: display.displayExposure, toneMapping: display.toneMapping } }, null, 2));
   writeFileSync(join(dir, "cycles.f32"), Buffer.from(cycles.buffer, cycles.byteOffset, cycles.byteLength));
-  ["engine_linear", "eevee", "cycles"].forEach((name, k) => writeFileSync(join(dir, `${name}.png`), encodePng(width, height, panels[k])));
+  ["engine_linear", "eevee", "cycles"].forEach((name, index) => {
+    if (panels[index]) writeFileSync(join(dir, `${name}.png`), encodePng(width, height, panels[index]));
+  });
   copyFileSync(join(dir, "engine_display.png"), join(dir, "engine.png"));
   const entry = {
     id,
@@ -326,7 +335,9 @@ async function renderPose(c, args, t1Options, compare) {
           : "linear ratio from ECP linear_hdr (pre Separate Translucency)"
     },
     transparentPixels: tmask.covered,
-    eevee: { ...lumStats(eevee, cycles, valid, n), engineName: eeveeMeta.engine, probe: eeveeMeta.probe, renderSeconds: eeveeMeta.renderSeconds, wallMs: eeveeMs },
+    linearKeys: runs.map(canonicalKey),
+    displayKey: displayKey(runs.map(canonicalKey), JSON.parse(readFileSync(join(dir, "display.json"), "utf8"))),
+    eevee: eevee ? { ...lumStats(eevee, cycles, valid, n), engineName: eeveeMeta.engine, probe: eeveeMeta.probe, renderSeconds: eeveeMeta.renderSeconds, wallMs: eeveeMs } : null,
     cycles: {
       cached: runs.every((run) => run.cached),
       wallMs: cyclesMs,
@@ -385,6 +396,7 @@ async function main() {
   const compare = caseDef.compare ?? {};
   const poseIds = args.poses ?? compare.poses ?? DEFAULT_POSES;
   const t1Options = {
+    allowReferenceBuild: args.buildReferences === true,
     ...(args.reference ? T1_JUDGE : {}),
     ...(args.noCaustics ? { caustics: false } : {}),
     ...(args.maxBounces !== undefined ? { maxBounces: args.maxBounces } : compare.maxBounces !== undefined ? { maxBounces: compare.maxBounces } : {}),
@@ -404,6 +416,7 @@ async function main() {
   }
   writeFileSync(join(outRoot, "summary.json"), JSON.stringify(summary, null, 2));
   log("done", { out: outRoot });
+  if (summary.poses.some((pose) => pose.error)) process.exitCode = summary.poses.some((pose) => pose.error && pose.status !== "UNCOVERED") ? 2 : 4;
 }
 
 export async function runComparison(caseDef, args, poseIds, outRoot, t1Options, startSession = openSession, budgetMs = L1_BUDGET_MS) {
@@ -450,7 +463,7 @@ export async function runComparison(caseDef, args, poseIds, outRoot, t1Options, 
         summary.poses.push(entry);
         log("pose", entry);
       } catch (error) {
-        summary.poses.push({ id: capture.id, error: String(error?.message ?? error) });
+        summary.poses.push({ id: capture.id, status: error.status ?? "INVALID", error: String(error?.message ?? error) });
         log("pose-failed", { id: capture.id, error: String(error?.message ?? error).slice(0, 2000) });
       }
     }

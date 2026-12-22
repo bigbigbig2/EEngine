@@ -297,7 +297,7 @@ small{color:#999}
 <div id="metrics"></div><div id="card"></div>
 <script>
 const DATA=__DATA__;const PH=__PH__;
-const VIEWS=[["engine","引擎"],["cycles","Cycles"],["eevee","EEVEE"],["cycles_glass","Cycles 物理玻璃"],["flip_engine","FLIP 引擎↔Cycles"],["flip_eevee","FLIP EEVEE↔Cycles"],["engine_display","引擎屏幕截图"]];
+const VIEWS=[["engine","引擎"],["cycles","Cycles"],["eevee","EEVEE"],["cycles_glass","Cycles 物理玻璃"],["flip_engine","FLIP 引擎↔Cycles"],["flip_eevee","FLIP EEVEE↔Cycles"],["engine_display","引擎屏幕截图"]].filter(([key])=>!key.includes("eevee")||DATA.poses.every(p=>p.metrics?.eevee));
 let pose=DATA.poses[0].id,A="engine",B="cycles",wipe=true,split=.5,z=1,ox=0,oy=0;
 const $=s=>document.querySelector(s),stage=$("#stage"),ia=$("#a"),ib=$("#b");
 function btns(el,list,cur,fn){el.innerHTML="";for(const[k,n]of list){const b=document.createElement("button");b.textContent=n;if(k===cur)b.className="on";b.onclick=()=>fn(k);el.appendChild(b)}}

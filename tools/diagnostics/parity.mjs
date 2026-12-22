@@ -43,6 +43,8 @@ export function parseParityArgs(argv) {
       o.caseId = argv[++i];
     } else if (a === "--poses") {
       o.poses = argv[++i];
+    } else if (a === "--build-references") {
+      o.buildReferences = true;
     } else if (a === "--reference") {
       o.reference = true;
     } else if (a === "--require-judge") {
@@ -320,7 +322,7 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
 
 async function main() {
   const args = parseParityArgs(process.argv.slice(2));
-  const pf = preflight({ fix: !args.check });
+  const pf = preflight({ fix: !args.check && args.buildReferences === true });
   for (const i of pf.items) {
     log("preflight", i);
   }
@@ -346,6 +348,7 @@ async function main() {
     if (args.poses) {
       cmpArgs.push("--poses", args.poses);
     }
+    if (args.buildReferences) cmpArgs.push("--build-references");
     if (args.reference) {
       cmpArgs.push("--reference");
     }
@@ -376,7 +379,7 @@ async function main() {
     }).find((j) => j?.stage === "done");
     if (r.code !== 0 || !done) {
       log("compare-failed", { code: r.code });
-      process.exitCode = 3;
+      process.exitCode = r.code === 4 || r.code === 2 ? r.code : 3;
       return;
     }
     dir = done.out;

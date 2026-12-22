@@ -86,6 +86,7 @@ export function parseArgs(argv) {
     else if (argv[i] === "--cold-poses") o.isolation = "cold-poses";
     else if (argv[i] === "--shared-page") o.isolation = "shared-page";
     else if (argv[i] === "--engine-only") o.engineOnly = true;
+    else if (argv[i] === "--build-references") o.buildReferences = true;
     else if (argv[i] === "--reference") o.reference = true;
     else if (argv[i] === "--samples") o.samples = Number(argv[++i]);
     else if (argv[i] === "--local-samples") o.localSamples = Number(argv[++i]);
@@ -418,6 +419,7 @@ async function main() {
       return;
     }
     const t1BaseOpts = {
+      allowReferenceBuild: args.buildReferences === true,
       ...(args.reference ? T1_JUDGE : T1_DEFAULTS),
       ...(compare.directIbl ? { directIbl: true } : {}),
       ...(compare.maxBounces !== undefined ? { maxBounces: compare.maxBounces } : {}),
@@ -464,6 +466,11 @@ async function main() {
         } catch {
           needLocal = true;
         }
+      }
+      if (needLocal && !args.buildReferences) {
+        failedPoses++;
+        log("pose-failed", { id: c.id, reason: "missing local reference; use --build-references explicitly" });
+        continue;
       }
       if (needLocal) {
         const calibration = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json");

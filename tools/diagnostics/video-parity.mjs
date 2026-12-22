@@ -18,6 +18,10 @@ import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session
 import { detectMotionShimmer, detectSharpness, disocclusionBand, referenceExposure } from "./detectors/temporal.mjs";
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
 import { encodePng } from "./lib/png.mjs";
+import { contentHash } from "../../engine/tools/asset-compiler-store.mjs";
+import { renderingDependencyHash } from "./lib/evidence-set.mjs";
+import { CACHE_PROTOCOL, checkT2Manifest, frameFile, readT2Frame, renderingKeys } from "./lib/reference-cache.mjs";
+import { rendererSnapshot } from "./lib/device-calibration.mjs";
 import { resamplePlane } from "./lib/resample.mjs";
 import { combineT1SeedEnsemble, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { accumulate, setT2, settleT2, t2Set } from "./oracles/t2-reference.mjs";
@@ -71,6 +75,7 @@ export function parseVideoArgs(argv) {
     else if (a === "--cycles-every") o.cyclesEvery = Math.max(0, Number(argv[++i]));
     else if (a === "--cycles-samples") o.cyclesSamples = Math.max(16, Number(argv[++i]));
     else if (a === "--cycles-seed-count") o.cyclesSeedCount = Math.max(1, Math.min(8, Number(argv[++i])));
+    else if (a === "--build-references") o.buildReferences = true;
     else if (a === "--cycles-judge") o.cyclesJudge = true;
     else if (a === "--render-scale-switch") o.renderScaleSwitch = true;
     else if (a === "--out") o.outDir = resolve(argv[++i]);
@@ -80,6 +85,8 @@ export function parseVideoArgs(argv) {
     else if (a === "--reuse-t2") o.reuseT2 = resolve(argv[++i]);
     else throw new Error(`unknown option ${a}`);
   }
+  if (o.saveT2 && o.reuseT2) throw new Error("choose either --save-t2 or --reuse-t2");
+  if (o.reuseT2 && o.cyclesEvery > 0) throw new Error("T2 replay cannot generate new Cycles anchors");
   return o;
 }
 
@@ -362,12 +369,25 @@ async function main() {
     const t2Channel = usePostTranslucency ? "post_translucency_hdr" : "pre_taa_hdr";
     const perFrameSharpness = [];
     const refSeq = [];
+    const inputs = {
+      scene: { definition: caseDef, poses: poseDefs, lighting: args.lighting },
+      implementation: renderingDependencyHash(REPO_ROOT, caseDef.page),
+      device: { ...(await session.page.evaluate(rendererSnapshot)), chromeVersion: session.chromeVersion },
+      sampling: { warmFrames: args.warmFrames, exposure: display.lockedExposure, fps: args.fps, frames: args.frames },
+      trajectory: { keyframes, dynamicsPatch }, output: [outW, outH],
+      live: { channel: liveHdrChannel, scale: args.renderScale, scaleTimeline, internal: [internalW, internalH] },
+      reference: { t2: JSON.parse(JSON.stringify(t2)), t2Channel, scale: 1, samples: args.t2Samples, settle: args.t2PerFrameSettle },
+      display: JSON.parse(JSON.stringify(display.info))
+    };
+    const keys = renderingKeys(inputs);
+    const files = [];
     const reuseMetaPath = args.reuseT2 ? join(args.reuseT2, "t2-meta.json") : null;
     if (args.reuseT2 && (!reuseMetaPath || !existsSync(reuseMetaPath))) {
       throw new Error(`--reuse-t2 missing t2-meta.json in ${args.reuseT2}`);
     }
     if (args.reuseT2) {
       const meta = JSON.parse(readFileSync(reuseMetaPath, "utf8"));
+      checkT2Manifest(meta, keys.frozen, args.frames);
       const wantPoses = defaultPoseList.join(",");
       const gotPoses = (meta.poses ?? []).join(",");
       if (
@@ -387,7 +407,7 @@ async function main() {
       log("pass2-t2-reuse", { dir: args.reuseT2, frames: args.frames, t2Samples: args.t2Samples, t2Channel });
       for (let f = 0; f < args.frames; f++) {
         const tag = String(f).padStart(3, "0");
-        const buf = readFileSync(join(args.reuseT2, `f${tag}_ref.f32`));
+        const buf = readT2Frame(args.reuseT2, meta.files[f], outW * outH * 12);
         const refHdr = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4).slice();
         writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
         refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, instanceId: liveSeq[f].instanceId });
@@ -471,7 +491,10 @@ async function main() {
       const refHdr = acc.mean[t2Channel];
       const tag = String(f).padStart(3, "0");
       if (args.saveT2) {
-        writeFileSync(join(args.saveT2, `f${tag}_ref.f32`), Buffer.from(refHdr.buffer, refHdr.byteOffset, refHdr.byteLength));
+        const bytes = Buffer.from(refHdr.buffer, refHdr.byteOffset, refHdr.byteLength);
+        if (bytes.length !== outW * outH * 12) throw new Error("wrong T2 plane extent");
+        files.push({ name: frameFile(f), hash: contentHash(bytes) });
+        writeFileSync(join(args.saveT2, frameFile(f)), bytes);
       }
       writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
       refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, instanceId: liveSeq[f].instanceId });
@@ -544,6 +567,7 @@ async function main() {
         join(args.saveT2, "t2-meta.json"),
         JSON.stringify({
           caseId: args.caseId,
+          protocol: CACHE_PROTOCOL, frozen: keys.frozen, files,
           poses: defaultPoseList,
           frames: args.frames,
           fps: args.fps,
@@ -569,6 +593,7 @@ async function main() {
     const cyclesAnchors = [];
     for (const item of cyclesQueue) {
       const baseOpts = {
+        allowReferenceBuild: args.buildReferences === true,
         samples: args.cyclesSamples,
         ...(args.cyclesJudge ? { judge: true, denoise: false, caustics: true, filterGlossy: 0 } : {})
       };
@@ -638,6 +663,8 @@ async function main() {
 
     summary = {
       protocol: "eengine-video-parity-v1",
+      keys,
+      referenceSource: args.reuseT2 ? "verified-replay" : "fresh",
       caseId: args.caseId,
       keyframes,
       dynamics: dynamicsPatch,

@@ -2,7 +2,7 @@
 // 1. exportSceneForCycles: the live page's scene description (world-space triangles + normals, material factors,
 //    sun, authored constant environment, point lights) plus the capture camera. Exported from the frame the
 //    engine just rendered, so the Cycles scene cannot drift from the engine scene.
-// 2. renderT1: content-addressed cache .local/diagnostics/oracle-cache/t1/<sceneHash>/<cameraHash>/; on miss runs
+// 2. renderT1: content-addressed cache .local/diagnostics/oracle-cache/t1/<sceneHash>/<cameraHash>/; on explicitly authorized miss runs
 //    Blender headless (render.py) on the GPU. The runner holds the repository GPU lock and calls this only while
 //    the browser is idle, so GPU work stays serial.
 // 3. loadT1 / combineT1SeedEnsemble: float planes converted to engine coordinates, plus unbiased multi-seed linear
@@ -86,12 +86,18 @@ export function verifyT1Cache(dir, { blender = null, hash = true } = {}) {
   if (!existsSync(metaPath)) {
     return { ok: false, reason: "no meta.json" };
   }
-  const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-  if (!meta.outputs || !Object.keys(meta.outputs).length) {
+  let meta;
+  try { meta = JSON.parse(readFileSync(metaPath, "utf8")); } catch { return { ok: false, reason: "unreadable T1 metadata" }; }
+  if (!meta?.outputs || !Object.keys(meta.outputs).length) {
     return { ok: false, reason: "meta.json has no output manifest (pre-A3 cache)" };
   }
   if (blender && meta.blenderVersion && !String(meta.blenderVersion).startsWith(String(blender).split(".").slice(0, 2).join("."))) {
     return { ok: false, reason: `rendered by Blender ${meta.blenderVersion}, toolchain is ${blender}` };
+  }
+  for (const group of Object.values(meta.planes ?? {})) {
+    for (const plane of Object.values(group)) {
+      if (!Object.hasOwn(meta.outputs, plane.file)) return { ok: false, reason: "unlisted T1 output: " + plane.file };
+    }
   }
   for (const [file, rec] of Object.entries(meta.outputs)) {
     const fp = join(dir, file);
@@ -552,7 +558,9 @@ export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap =
   }
   const script = resolve(repoRoot, "tools/diagnostics/oracles/t1-cycles/render.py");
   const texHash = sha(...textures.map((x) => JSON.stringify({ ...x, bytes: undefined })), ...textures.filter((x) => x.bytes).map((x) => x.bytes));
-  const envHash = environmentMap ? sha(JSON.stringify([environmentMap.width, environmentMap.height]), Buffer.from(environmentMap.data.buffer)) : "none";
+  const envHash = environmentMap ? sha(JSON.stringify([environmentMap.width, environmentMap.height]),
+    Buffer.from(environmentMap.data.buffer, environmentMap.data.byteOffset, environmentMap.data.byteLength),
+    environmentMap.strength == null || environmentMap.strength === 1 ? "" : String(environmentMap.strength)) : "none";
   const calibrationPath = resolve(repoRoot, ".local/diagnostics/t1-calibration.json");
   const calibration = existsSync(calibrationPath) ? JSON.parse(readFileSync(calibrationPath, "utf8")) : null;
   const hasLocal = (desc.pointLights?.length ?? 0) + (desc.spotLights?.length ?? 0) + (desc.rectLights?.length ?? 0) > 0;
@@ -579,6 +587,9 @@ export function renderT1({ repoRoot, desc, geom, textures = [], environmentMap =
       return { status: "VALID", dir, cached: true, sceneHash, cameraHash, seed: o.seed ?? 0, blender };
     }
     staleReason = v.reason;
+  }
+  if (!o.allowReferenceBuild) {
+    return { status: "UNCOVERED", reason: staleReason ?? "missing T1 cache; use --build-references explicitly", dir, sceneHash, cameraHash };
   }
   mkdirSync(dir, { recursive: true });
   const texIndex = writeSceneTextures(dir, textures);

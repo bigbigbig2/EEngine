@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { abbaNetWin, buildViewportContext, computeScopeRoofline, evaluateAbba, resolveGpuProfile } from "../diagnostics/lib/roofline-model.mjs";
-import { verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
+import { renderT1, verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
+import { CACHE_PROTOCOL, canonicalKey, checkT2Manifest, displayKey, frameFile, readT2Frame, renderingKeys, sourceKey } from "../diagnostics/lib/reference-cache.mjs";
 import { auditSceneIdentity } from "../diagnostics/lib/scene-identity.mjs";
 import { compareScaleInputs, frameIdentity, referenceIdentity, rendererInput, scaleRequest, verifyInput } from "../diagnostics/lib/capture-identity.mjs";
 import { precisionGate, withBudget } from "../diagnostics/lib/l1-budget.mjs";
@@ -17,6 +18,64 @@ import { compareSingleVariableVariant } from "../diagnostics/t1-variant-delta.mj
 import { lightingParityAdapter } from "../diagnostics/browser/adapters.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
+
+test("R0.04c: original, converted, live, frozen and display keys have separate invalidation boundaries", () => {
+  const source = { sourceHash: "blend", externalFiles: ["albedo"], camera: [1, 2, 3], lighting: "day", time: 0, quality: [1, 2], blender: "5.3" };
+  const converted = { sceneHash: "published", cameraHash: "camera", blender: "5.3" };
+  const render = { scene: "published", implementation: "shader0", device: "device", sampling: { fps: 60 },
+    trajectory: [0, 1], output: [1, 1], live: { scale: 0.67 }, reference: { samples: 16 }, display: "engine" };
+  const original = sourceKey(source);
+  const canonical = canonicalKey(converted);
+  const first = renderingKeys(render);
+  const shader = { implementation: "shader1" };
+  assert.equal(sourceKey({ ...source, ...shader }), original);
+  assert.equal(canonicalKey({ ...converted, ...shader }), canonical);
+  assert.notEqual(sourceKey({ ...source, externalFiles: ["new"] }), original);
+  assert.notEqual(sourceKey({ ...source, camera: [2, 3, 4] }), original);
+  assert.notEqual(canonicalKey({ ...converted, cameraHash: "moved" }), canonical);
+  assert.notEqual(canonicalKey({ ...converted, sceneHash: "other" }), canonical);
+  for (const changes of [shader, { trajectory: [1, 0] }, { device: "other" }, { sampling: { fps: 30 } }]) {
+    assert.notEqual(renderingKeys({ ...render, ...changes }).frozen, first.frozen);
+  }
+  const scale = renderingKeys({ ...render, live: { scale: 1 } });
+  assert.equal(scale.frozen, first.frozen);
+  assert.notEqual(scale.production, first.production);
+  const look = renderingKeys({ ...render, display: "filmic" });
+  assert.equal(look.production, first.production);
+  assert.equal(look.frozen, first.frozen);
+  assert.notEqual(look.display, first.display);
+  assert.notEqual(displayKey(canonical, "a"), displayKey(canonical, "b"));
+});
+
+test("R0.04c: cache miss never spawns Blender; T2 validates frame order, length and content", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ee-cache-"));
+  try {
+    mkdirSync(join(dir, "tools/diagnostics/oracles/t1-cycles"), { recursive: true });
+    writeFileSync(join(dir, "tools/diagnostics/oracles/t1-cycles/render.py"), "fixture");
+    const input = { repoRoot: dir, width: 1, height: 1, camera: {}, geom: Buffer.from("mesh"),
+      desc: { environment: { source: "authored", constantRadiance: [0, 0, 0] } } };
+    const miss = renderT1(input);
+    assert.equal(miss.status, "UNCOVERED");
+    assert.equal(existsSync(miss.dir), false);
+    assert.equal(renderT1({ ...input, options: { seed: 4 } }).sceneHash, miss.sceneHash);
+    assert.notEqual(renderT1({ ...input, options: { seed: 4 } }).cameraHash, miss.cameraHash);
+    const bytes = Buffer.from(new Float32Array([0.1, 0.3, 0.7]).buffer);
+    const frame = { name: frameFile(0), hash: createHash("sha256").update(bytes).digest("hex") };
+    const meta = { protocol: CACHE_PROTOCOL, frozen: "frozen", frames: 1, files: [frame] };
+    writeFileSync(join(dir, frame.name), bytes);
+    checkT2Manifest(meta, "frozen", 1);
+    assert.deepEqual(readT2Frame(dir, frame, 12), bytes);
+    assert.throws(() => checkT2Manifest(meta, "stale", 1), /identity/);
+    assert.throws(() => checkT2Manifest(meta, "frozen", 2), /incomplete/);
+    assert.throws(() => checkT2Manifest({ ...meta, files: [{ ...frame, name: frameFile(1) }] }, "frozen", 1), /identity/);
+    assert.throws(() => readT2Frame(dir, frame, 24), /size/);
+    bytes[0] ^= 1;
+    writeFileSync(join(dir, frame.name), bytes);
+    assert.throws(() => readT2Frame(dir, frame, 12), /content changed/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("R0.04: scale switch requires committed view, exact aligned products and invariant settings", () => {
   assert.throws(() => rendererInput({}), /resolutionEvidence/);

@@ -139,6 +139,7 @@ export function parseDynamicT1Args(argv) {
     else if (argv[i] === "--poses") o.poses = argv[++i].split(",").filter(Boolean);
     else if (argv[i] === "--motion-frames") o.motionFrames = Math.max(4, Number(argv[++i]));
     else if (argv[i] === "--samples") o.samples = Number(argv[++i]);
+    else if (argv[i] === "--build-references") o.buildReferences = true;
     else if (argv[i] === "--reference" || argv[i] === "--judge") o.reference = true;
     else if (argv[i] === "--seed-count") o.seedCount = Math.max(1, Math.min(32, Number(argv[++i])));
     else if (argv[i] === "--render-scale") o.renderScale = Number(argv[++i]);
@@ -444,6 +445,7 @@ async function main() {
 
   // Cycles phase (no browser; Blender factory startup guarantees instant shutter use_motion_blur=False).
   const baseCyclesOpts = {
+    allowReferenceBuild: args.buildReferences === true,
     ...(args.reference ? { ...T1_JUDGE, samples: args.samples } : { samples: args.samples }),
     ...(caseDef.compare?.maxBounces ? { maxBounces: caseDef.compare.maxBounces } : {}),
     ...(caseDef.compare?.directIbl ? { directIbl: true } : {})

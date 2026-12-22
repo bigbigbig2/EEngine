@@ -171,3 +171,11 @@ export function receiptMismatch(a, b, ignore = []) {
   const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
   return [...keys].filter((k) => !ignore.includes(k) && JSON.stringify(a[k] ?? null) !== JSON.stringify(b[k] ?? null)).sort();
 }
+
+export function renderingDependencyHash(repoRoot, scenePage) {
+  const page = scenePage.split("?")[0].replace(/^[/]+/, "");
+  const folder = page.slice(0, page.lastIndexOf("/"));
+  if (!folder || folder.includes("..")) throw new Error("invalid scene page");
+  return treeContentHash(repoRoot, ["engine/src", "examples/shared", "examples/lib", "examples/" + folder,
+    "tools/diagnostics/browser/adapters.mjs", "tools/diagnostics/oracles/t2-reference.mjs", "tools/diagnostics/video-parity.mjs"]).hash;
+}
