@@ -148,9 +148,9 @@ export function buildViewportContext({
   const probeGridWidth = Math.ceil(internalWidth / probeTile);
   const probeGridHeight = Math.ceil(internalHeight / probeTile);
   const probeCount = probeGridWidth * probeGridHeight;
-  const tracedProbes = probeCheckerboard ? Math.ceil(probeGridWidth / 2) * probeGridHeight : probeCount;
+  const tracedProbes = probeCheckerboard === null ? null : probeCheckerboard ? Math.ceil(probeGridWidth / 2) * probeGridHeight : probeCount;
   const probeOctCells = 64; // M3 unified 8x8 hemisphere octahedral atlas across performance (8 spp) and quality (32 spp)
-  const pixelDenoiseDiv = raysPerProbe >= 32 ? 2 : 4; // half-res in quality, quarter-res in performance
+  const pixelDenoiseDiv = raysPerProbe >= 32 || internalPixels <= 1_100_000 ? 2 : 4;
   const pixelDenoiseCount = Math.ceil(internalWidth / pixelDenoiseDiv) * Math.ceil(internalHeight / pixelDenoiseDiv);
   return {
     outputWidth,
@@ -182,20 +182,6 @@ export function buildViewportContext({
     windClusterFraction
   };
 }
-
-// Serialized steady-state dispatches inside Scope 241 (`GiScreenProbes.ts` "GI/ScreenProbes" M3 lean 10-stage order).
-const FUSED_SCREEN_STAGES = Object.freeze([
-  "GI/screen probe placement",
-  "GI/screen march",
-  "GI/screen miss sort",
-  "GI/screen world resolve",
-  "GI/screen hit resolve",
-  "GI/screen oct temporal",
-  "GI/screen oct spatial & SH",
-  "GI/screen probe SH spatial s1",
-  "GI/screen probe env SH spatial",
-  "GI/screen edge stabilize"
-]);
 
 const RULES = [
   {
@@ -608,30 +594,6 @@ const RULES = [
     })
   },
   {
-    match: (k) => k.includes("HybridReflectionsRuntime/Refl/TraceCwbvh8"),
-    eval: (c) => ({
-      activeElements: Math.round(c.quarterPixels * 0.25),
-      unit: "offscreen-sharp-ray",
-      readBytes: Math.round(c.quarterPixels * 0.25 * 48),
-      writeBytes: Math.round(c.quarterPixels * 0.25 * 16),
-      flops: Math.round(c.quarterPixels * 0.25 * 480),
-      texels: 0,
-      note: "Hybrid reflections off-screen Merged-CWBVH-8 closest-hit triangle traversal"
-    })
-  },
-  {
-    match: (k) => k.includes("HybridReflectionsRuntime/Refl/HitLight"),
-    eval: (c) => ({
-      activeElements: Math.round(c.quarterPixels * 0.25),
-      unit: "offscreen-sharp-hit",
-      readBytes: Math.round(c.quarterPixels * 0.25 * 96),
-      writeBytes: Math.round(c.quarterPixels * 0.25 * 48),
-      flops: Math.round(c.quarterPixels * 0.25 * 360),
-      texels: Math.round(c.quarterPixels * 0.25 * 6),
-      note: "Hybrid reflections exact CWBVH-8 V5 attribute decode, Native Material eval & shadowed direct sun/local light"
-    })
-  },
-  {
     match: (k) => k.includes("HybridReflectionsRuntime/Refl/TraceSdf"),
     eval: (c) => ({
       activeElements: Math.round(c.quarterPixels * 0.25),
@@ -653,18 +615,6 @@ const RULES = [
       flops: c.quarterPixels * 240,
       texels: c.quarterPixels * 10,
       note: "Hybrid reflections <=40-VGPR direction-sorted Hi-Z & Merged-CWBVH-8 pure geometry traversal"
-    })
-  },
-  {
-    match: (k) => k.includes("HybridReflectionsRuntime/Refl/ShadeScreen"),
-    eval: (c) => ({
-      activeElements: c.quarterPixels,
-      unit: "quarter-px",
-      readBytes: c.quarterPixels * 14,
-      writeBytes: c.quarterPixels * 8,
-      flops: c.quarterPixels * 96,
-      texels: c.quarterPixels * 4,
-      note: "Hybrid reflections on-screen Hi-Z & sky shading"
     })
   },
   {
@@ -1346,26 +1296,6 @@ const RULES = [
     }
   },
   {
-    // One Scope (241) around the 13 serialized screen-probe dispatches (GiScreenProbes.ts "GI/ScreenProbes").
-    // Stage-wise serial lower bound: T_stages = sum_i max(tBw_i, tAlu_i, tXu_i, tTex_i).
-    match: (k) => k.includes("GI/screen probes fused"),
-    eval: (c) => {
-      const parts = FUSED_SCREEN_STAGES.map((name) => RULES.find((r) => r.match(name)).eval(c));
-      const sum = (f) => parts.reduce((s, p) => s + (p[f] ?? 0), 0);
-      return {
-        activeElements: c.tracedProbes * c.raysPerProbe,
-        unit: "probe-rays (fused)",
-        readBytes: sum("readBytes"),
-        writeBytes: sum("writeBytes"),
-        flops: sum("flops"),
-        xuOps: sum("xuOps"),
-        texels: sum("texels"),
-        serialParts: parts,
-        note: `fused screen-probe span: serial sum of ${parts.length} stage floors (T_stages = sum_i max_r T_i,r)`
-      };
-    }
-  },
-  {
     match: (k) => k.startsWith("GI/GI/screen") || k.includes("GI/screen "),
     eval: (c) => ({
       activeElements: c.probeCount * 64,
@@ -1422,7 +1352,10 @@ function round(v, d = 4) {
  */
 export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
   const key = scope.owner && !scope.name.startsWith(`${scope.owner}/`) ? `${scope.owner}/${scope.name}` : scope.name;
-  const rule = RULES.find((r) => r.match(key));
+  const variableWork = ["GI/screen probes fused", "Refl/HitLight", "Refl/HitLightOverflow", "Refl/TraceCwbvh8", "Refl/ShadeScreen"].some(name => key.endsWith(name)) ||
+    (viewportCtx.activeCacheCells === null && key.includes("GI/world cache")) ||
+    (viewportCtx.tracedProbes === null && /GI[/]screen (march|miss sort|world resolve|hit resolve)/.test(key));
+  const rule = variableWork ? null : RULES.find((r) => r.match(key));
   const p50Ms = scope.p50Ms ?? scope.p50 ?? 0;
   const p95Ms = scope.p95Ms ?? scope.p95 ?? p50Ms;
   const p99Ms = scope.p99Ms ?? scope.p99 ?? p95Ms;
@@ -1440,7 +1373,8 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
       eta: null,
       wasteMs: null,
       bottleneck: "Unmodeled (Scene/Geometry-Dependent)",
-      note: "Add explicit byte/ALU traffic rule or inspect active cluster/page count"
+      status: "UNCOVERED",
+      note: variableWork ? "Missing same-submission variant work / cost evidence; no budget proxy" : "Missing traffic or device model"
     };
   }
 
@@ -1552,8 +1486,11 @@ export function evaluateSteadyRoofline({
   if (timingBad) {
     return { status: "INVALID", reason: timingBad };
   }
-  const prodP50 = capture.gpuProductionUnionMs?.p50 ?? capture.gpuCommandMs?.p50 ?? null;
-  const cmdP50 = capture.gpuCommandMs?.p50 ?? prodP50;
+  const prodP50 = capture.gpuProductionUnionMs?.p50 ?? null;
+  const cmdP50 = capture.gpuCommandMs?.p50;
+  if (!(cmdP50 > 0) || prodP50 > cmdP50 + 0.0001 || capture.rowsInvalid) {
+    return { status: "INVALID", reason: "Missing command or incomplete frame-aligned GPU scope coverage" };
+  }
   if (!(typeof prodP50 === "number" && prodP50 > 0)) {
     return { status: "INVALID", reason: "Capture contains no valid GPU production frame timings." };
   }
@@ -1567,7 +1504,13 @@ export function evaluateSteadyRoofline({
   });
 
   const rawScopes = capture.allScopes ?? capture.topScopes ?? [];
-  const scopes = rawScopes.map((s) => computeScopeRoofline(s, profile, ctx));
+  const repeated = new Set((capture.scopeFrames ?? []).flatMap(frame => (frame.scopes ?? []).filter(row => row.occurrences !== 1).map(row => row.key)));
+  const scopes = rawScopes.map(scope => {
+    const model = computeScopeRoofline(scope, profile, ctx);
+    if (repeated.has(model.key)) return { ...model, modeled: false, status: "UNCOVERED", tFloorMs: null,
+      eta: null, etaPct: null, wasteMs: null, note: "Repeated scope requires per-occurrence workload" };
+    return model;
+  });
   scopes.sort((a, b) => (b.wasteMs ?? b.p50Ms ?? 0) - (a.wasteMs ?? a.p50Ms ?? 0));
 
   let modeledFloorSumMs = 0;
@@ -1590,12 +1533,45 @@ export function evaluateSteadyRoofline({
     }
   }
 
+  const timeline = capture.scopeFrames;
+  const aligned = Array.isArray(timeline) && timeline.length > 0;
+  const models = new Map(scopes.map(scope => [scope.key, scope]));
+  let totalCommand = 0;
+  if (aligned) {
+    modeledFloorSumMs = modeledMeasuredSumMs = unmodeledMeasuredSumMs = totalDramMiB = 0;
+    let lastSerial = -1;
+    for (const frame of timeline) {
+      if (!Number.isSafeInteger(frame.serial) || frame.serial <= lastSerial || !Number.isFinite(frame.commandMs) || frame.commandMs <= 0 ||
+          !frame.scopes?.length || frame.scopes.some(row => !(row.ms >= 0) || !Number.isFinite(row.ms) || !Number.isInteger(row.occurrences) || row.occurrences <= 0) ||
+          frame.scopes.reduce((sum, row) => sum + row.ms, 0) > frame.commandMs + 1e-6) {
+        return { status: "INVALID", reason: "invalid or overlapping per-frame scope ledger" };
+      }
+      lastSerial = frame.serial;
+      totalCommand += frame.commandMs;
+      for (const row of frame.scopes) {
+        const model = models.get(row.key);
+        if (!model?.modeled || model.tFloorMs === null || row.occurrences !== 1) {
+          unmodeledMeasuredSumMs += row.ms;
+        } else {
+          modeledMeasuredSumMs += row.ms;
+          modeledFloorSumMs += model.tFloorMs;
+          totalDramMiB += model.dramMiB;
+        }
+      }
+    }
+    modeledFloorSumMs /= timeline.length;
+    modeledMeasuredSumMs /= timeline.length;
+    unmodeledMeasuredSumMs /= timeline.length;
+    totalDramMiB /= timeline.length;
+  }
   const totalScopeSumMs = modeledMeasuredSumMs + unmodeledMeasuredSumMs;
-  const modeledTimeCoverage = totalScopeSumMs > 0 ? modeledMeasuredSumMs / totalScopeSumMs : 1.0;
+  const modeledTimeCoverage = totalScopeSumMs > 0 ? modeledMeasuredSumMs / totalScopeSumMs : 0;
   const unattrP50 = capture.gpuUnattributedMs?.p50 ?? Math.max(0, cmdP50 - prodP50);
   const unattributedFraction = cmdP50 > 0 ? unattrP50 / cmdP50 : 0;
   const incompleteRates = scopes.some((scope) => scope.missingRates?.length) || !modeledMeasuredSumMs;
-  const modeledEta = !incompleteRates && modeledMeasuredSumMs > 0 ? modeledFloorSumMs / modeledMeasuredSumMs : null;
+  const incompleteWork = scopes.some(scope => scope.status === "UNCOVERED") || (aligned && unmodeledMeasuredSumMs > 0);
+  const modeledEta = aligned && !incompleteWork && !incompleteRates && totalCommand > 0
+    ? modeledFloorSumMs * timeline.length / totalCommand : null;
 
   const fgSummary = frameGraph?.available ? frameGraph.summary : null;
   const deadResources = fgSummary?.deadOrSingleUseResourceCount ?? 0;
@@ -1625,7 +1601,7 @@ export function evaluateSteadyRoofline({
   };
 
   return {
-    status: !Object.values(checks).every(Boolean) ? "FAIL" : incompleteRates ? "UNCOVERED" : "PASS",
+    status: !Object.values(checks).every(Boolean) ? "FAIL" : incompleteRates || incompleteWork || !aligned ? "UNCOVERED" : "PASS",
     gpu: profile,
     viewport: ctx,
     frame: {
@@ -1636,14 +1612,15 @@ export function evaluateSteadyRoofline({
       productionUnionP50Ms: round(prodP50),
       unattributedP50Ms: round(unattrP50),
       unattributedFraction: round(unattributedFraction, 4),
-      modeledFloorSumMs: round(modeledFloorSumMs, 4),
-      modeledMeasuredSumMs: round(modeledMeasuredSumMs, 4),
-      unmodeledMeasuredSumMs: round(unmodeledMeasuredSumMs, 4),
+      modeledFloorSumMs: aligned ? round(modeledFloorSumMs, 4) : null,
+      modeledMeasuredSumMs: aligned ? round(modeledMeasuredSumMs, 4) : null,
+      unmodeledMeasuredSumMs: aligned ? round(unmodeledMeasuredSumMs, 4) : null,
       unmodeledScopeCount,
+      aggregation: aligned ? "same-frame command ratio" : "summary only; coverage estimate",
       modeledTimeCoverage: round(modeledTimeCoverage, 4),
       modeledAggregateEta: modeledEta !== null ? round(modeledEta, 4) : null,
       modeledAggregateEtaPct: modeledEta !== null ? round(modeledEta * 100, 1) : null,
-      modeledDramTrafficMiB: round(totalDramMiB, 2),
+      modeledDramTrafficMiB: aligned ? round(totalDramMiB, 2) : null,
       livePassCount,
       culledPassCount: fgSummary?.culledPassCount ?? null,
       deadOrSingleUseResourceCount: deadResources,
@@ -1903,7 +1880,7 @@ export function evaluateAbba({ A1, B1, B2, A2 }, options = {}) {
       return { status: "INVALID", reason: `Leg ${label}: ${timingBad}` };
     }
   }
-  const valOf = (leg) => leg.gpuProductionUnionMs?.p50 ?? leg.gpuCommandMs?.p50 ?? null;
+  const valOf = (leg) => leg.gpuCommandMs?.p50 ?? leg.gpuProductionUnionMs?.p50 ?? null;
   const a1 = valOf(A1);
   const b1 = valOf(B1);
   const b2 = valOf(B2);

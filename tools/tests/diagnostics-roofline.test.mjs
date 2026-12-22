@@ -25,7 +25,7 @@ import {
   timingInvalidReason
 } from "../diagnostics/lib/roofline-model.mjs";
 import { clockInvalidReason, probeGpuClockLock, sampleGpuClocks } from "../diagnostics/lib/gpu-clock.mjs";
-import { aggregateMotionTailCaptures, parseRooflineArgs } from "../diagnostics/roofline-ledger.mjs";
+import { aggregateMotionTailCaptures, parseRooflineArgs, summarizeCapture } from "../diagnostics/roofline-ledger.mjs";
 
 test("GPU reference profiles reproduce docs/performance/README.md §2.2 physical 1080p bandwidth floors", () => {
   const px1080 = 1920 * 1080;
@@ -63,13 +63,11 @@ test("computeScopeRoofline: internal-res scopes scale with FSR3 renderScale whil
   assert.equal(ctxFsr3.internalWidth, 1280);
   assert.equal(ctxFsr3.internalHeight, 720);
 
-  // GI/screen probes fused: quality (32 spp, checkerboard) > performance (8 spp), and serial stage floor >= max-of-sums
-  const ctxGiQuality = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0, raysPerProbe: 32, probeCheckerboard: true });
-  const giPerf = computeScopeRoofline({ owner: "GI", name: "GI/screen probes fused", p50Ms: 2.0 }, gpu, ctxNative);
-  const giQual = computeScopeRoofline({ owner: "GI", name: "GI/screen probes fused", p50Ms: 2.0 }, gpu, ctxGiQuality);
-  assert.ok(giQual.tFloorMs > giPerf.tFloorMs * 1.3, `quality 32-spp GI floor (${giQual.tFloorMs}) must exceed 8-spp default (${giPerf.tFloorMs})`);
-  const maxOfSums = Math.max(giQual.tBwMs, giQual.tAluMs, giQual.tXuMs, giQual.tTexMs);
-  assert.ok(giQual.tFloorMs + 1e-4 >= maxOfSums, `serial stage sum (${giQual.tFloorMs}) must be >= max of sums (${maxOfSums})`);
+  for (const name of ["GI/screen probes fused", "Refl/TraceCwbvh8", "Refl/HitLight", "Refl/HitLightOverflow"]) {
+    const unknown = computeScopeRoofline({ owner: "HybridReflectionsRuntime", name, p50Ms: 2 }, gpu, ctxNative);
+    assert.equal(unknown.status, "UNCOVERED");
+    assert.equal(unknown.eta, null);
+  }
 });
 
 test("P1 evaluateSteadyRoofline: rejects missing timestamp-query; passes healthy frame; flags low-eta debt & dead resources", () => {
@@ -90,6 +88,9 @@ test("P1 evaluateSteadyRoofline: rejects missing timestamp-query; passes healthy
       { owner: "HierarchicalZBuffer", name: "HierarchicalZBuffer/build/compute-1", p50Ms: 0.14, p95Ms: 0.16 }
     ]
   };
+  healthyCapture.scopeFrames = [{ serial: 1, commandMs: 2.1, scopes: healthyCapture.topScopes.map(scope => ({
+    key: scope.name.startsWith(scope.owner + "/") ? scope.name : scope.owner + "/" + scope.name, ms: scope.p50Ms, occurrences: 1
+  })) }];
   const fgClean = {
     available: true,
     summary: { livePassCount: 18, culledPassCount: 4, deadOrSingleUseResourceCount: 0, historyStormCount: 0 }
@@ -97,6 +98,13 @@ test("P1 evaluateSteadyRoofline: rejects missing timestamp-query; passes healthy
   const ok = evaluateSteadyRoofline({ capture: healthyCapture, frameGraph: fgClean, gpuProfile: "gtx-1650-ti", thresholds: { maxLivePasses: 20 } });
   assert.equal(ok.status, "PASS");
   assert.equal(ok.debtScopes.length, 0);
+  assert.ok(Math.abs(ok.frame.modeledAggregateEta - ok.frame.modeledFloorSumMs / 2.1) < 0.0001);
+  const alternate = structuredClone(healthyCapture);
+  alternate.scopeFrames.push({ serial: 2, commandMs: 2.3, scopes: [alternate.scopeFrames[0].scopes[0]] });
+  const mixed = evaluateSteadyRoofline({ capture: alternate, gpuProfile: "gtx-1650-ti" });
+  assert.ok(mixed.frame.modeledFloorSumMs < ok.frame.modeledFloorSumMs);
+  alternate.scopeFrames[1].serial = 1;
+  assert.equal(evaluateSteadyRoofline({ capture: alternate, gpuProfile: "gtx-1650-ti" }).status, "INVALID");
 
   // Inject severe Roofline bloat on Present (3.2 ms vs ~0.13 ms physical floor -> eta ~ 4.1 % < 15 %)
   const bloated = structuredClone(healthyCapture);
@@ -232,9 +240,9 @@ test("roofline-ledger.mjs CLI: argument parsing & offline JSON->HTML report pipe
 
     const script = resolve(import.meta.dirname, "../diagnostics/roofline-ledger.mjs");
     const r = spawnSync(process.execPath, [script, "offline", inFile, "--gpu", "gtx-1650-ti"], { encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.equal(r.status, 4, r.stderr || r.stdout);
     const done = JSON.parse(r.stdout.trim().split(/\r?\n/).at(-1));
-    assert.equal(done.status, "PASS");
+    assert.equal(done.status, "UNCOVERED");
     assert.ok(existsSync(done.report));
     const html = readFileSync(done.report, "utf8");
     assert.ok(html.includes("Opaque deferred/GI &amp; environment"));
@@ -328,4 +336,21 @@ test("NativeTaa and 3-Pass NativeTSR scopes enforce single-output rgba16f write 
   assert.equal(block.activeElements, Math.ceil(ctx067.internalWidth / 4) * Math.ceil(ctx067.internalHeight / 4));
   assert.equal(accum.writeMiB, +(1920 * 1080 * 10 / 1048576).toFixed(3), "accumulate writes single output_history rgba16f (8 B) + next_convergence rg8unorm (2 B)");
   assert.ok(block.tFloorMs < prep.tFloorMs && block.tFloorMs < accum.tFloorMs);
+});
+
+test("R0.08: aggregate repeated IDs only inside a submission; missing clocks invalidate the entire capture", () => {
+  const timing = (scopeId, occurrence, start, end) => ({ scopeId, occurrence, clockDomain: "gpu", status: "available",
+    rawStartNs: String(start * 1000000), rawEndNs: String(end * 1000000) });
+  const document = {
+    scopes: [227, 393, 396].map(id => ({ id, owner: "Refl", name: String(id), domain: "gpu", role: id === 227 ? "instrumentation" : "production" })),
+    frames: [1, 2].map(serial => ({ key: { attemptSerial: serial }, outcome: "submitted", finalization: "complete", incompleteReasons: [],
+      context: { submissionSerial: serial, rendererFrameIndex: serial - 1 }, timings: [timing(227, 0, 0, 12), timing(393, 0, 1, 3),
+        timing(393, 1, 5, 7), ...(serial === 2 ? [timing(396, 0, 8, 9)] : [])] }))
+  };
+  const capture = summarizeCapture({ document }, 2);
+  assert.deepEqual(capture.frameSamplesMs, [12, 12]);
+  assert.equal(capture.allScopes[0].p50Ms, 4);
+  assert.equal(capture.allScopes[1].samples, 1);
+  document.frames[1].timings[1].rawStartNs = null;
+  assert.throws(() => summarizeCapture({ document }, 2), /incomplete/);
 });

@@ -1,5 +1,7 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
+**R0.08 实发计量**：`npm run bench -- quick --card R0.08 --mode counts --event work-cycle --frames 3 --size 960x540`。等待 36 帧响应窗与 8 帧静止史后，依次测静止、太阳跳变、相机重置，按实际 GPU uniform 判别（重置可能仍在太阳响应期，不作正交 AB）。同提交记录 241/390/393/396，对齐间接 xyz 与第 4 字、实发队列头和 producer，空批另记。计数模式会加复制与分段，不能与普通计时拼成效率。旧 P1 只有分位数或缺失成本模型时整帧效率留空，变体/头部未观测不能猜。389 已并入 184，不再是独立生产段。
+
 **R0.07a/b 动态反例**：`npm run bench -- quick --card R0.07b --event pan-stop --scale 1 --size 480x320 --frames 2` 固定曝光，原生中庭慢移 3 步（中心 0.25 px/帧）后急停。先采 7 个真实提交的 TAA 输入/输出、身份、速度，再**只对 CPU 冻结副本**注入同一红点，最后关闭采集测 2 帧。不是 GI/TAA 实景已通过或生产 GPU 故障注入。收据 eventLab.directory 内各有 index.html、event.json 和原尺寸/4 倍 PNG。视频对账复用已有数组，额外输出 event/index.html，固定最坏点窗口与逆向身份轨迹；红色为线性 RGB 最大通道绝对差，非 FLIP。无标定只记 UNSCORED，无中间证据保留 unmatched；原始峰值不能归责。单图诊断分项须与实际 TAA 输入输出同帧，单帧轮廓只作代理。
 
 **R0.07 单机位快检**：`npm run bench -- quick --mode sandwich --size 640x360 --frames 2 --scope 241`（同页普通 → 分段 → 普通）；另起 `--mode counts` 读实际间接参数，默认 `ordinary` 不插桩。支持中庭 atrium/sculpture、`--event rings|static|stop`，seed 指动画起始步，不伪造引擎随机流；默认 1920×1080、scale 0.67、4 帧。范围 241/378/379/393，目标未编码、时钟混用、越界、缺帧或超过 120 秒拒收。阶段仅归因，收据在 `.local/validation/short-bench/`。

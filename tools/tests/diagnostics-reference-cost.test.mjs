@@ -263,7 +263,7 @@ test("viewport: 1080p screen probes are 120x68 = 8160 (tile 16), 8 or 32 rays, c
   assert.equal(buildViewportContext({ raysPerProbe: 32 }).tracedProbes * 32, 261_120);
 });
 
-test("cost models: SSSR Trace and Denoise get different floors; the fused screen-probe span sums its 13 stage floors", () => {
+test("cost models: SSSR Trace and Denoise get different floors; screen probes without measured dispatches never get a fabricated floor", () => {
   const gpu = resolveGpuProfile("GTX 1650 Ti");
   const ctx = buildViewportContext({});
   const floor = (name) => computeScopeRoofline({ owner: "x", name, p50Ms: 1 }, gpu, ctx);
@@ -273,26 +273,11 @@ test("cost models: SSSR Trace and Denoise get different floors; the fused screen
   assert.notEqual(trace.gflops, denoise.gflops);
   assert.ok(trace.tAluMs > denoise.tAluMs, "trace (360 flop/px) costs more ALU than denoise (140)");
   const fused = floor("GI/screen probes fused");
-  const parts = [
-    "GI/screen probe placement",
-    "GI/screen march",
-    "GI/screen miss sort",
-    "GI/screen world resolve",
-    "GI/screen hit resolve",
-    "GI/screen oct temporal",
-    "GI/screen oct spatial & SH",
-    "GI/screen probe SH spatial s1",
-    "GI/screen probe env SH spatial",
-    "GI/screen probe SH spatial s2",
-    "GI/screen probe SH spatial s4",
-    "GI/screen probe SH spatial s8",
-    "GI/screen edge stabilize"
-  ].map(floor);
-  assert.equal(parts.length, 13);
-  assert.ok(fused.modeled && parts.every((p) => p.modeled));
-  const sumMiB = parts.reduce((a, s) => a + s.dramMiB, 0);
-  assert.ok(Math.abs(fused.dramMiB - sumMiB) <= 0.002 * parts.length, `fused ${fused.dramMiB} MiB vs stages ${sumMiB}`);
-  assert.ok(fused.tFloorMs > floor("GI/screen march").tFloorMs, "never just one stage's model");
+  assert.equal(fused.modeled, false);
+  assert.equal(fused.eta, null);
+  assert.equal(fused.tFloorMs, null);
+  assert.equal(buildViewportContext({ renderScale: 0.67 }).pixelDenoiseCount, 640 * 360);
+  assert.equal(buildViewportContext({ renderScale: 1 }).pixelDenoiseCount, 480 * 270);
 });
 
 test("scope catalog: production GPU scopes have unique ids and unique owner/name keys (no silent summing)", async (t) => {
@@ -308,7 +293,8 @@ test("scope catalog: production GPU scopes have unique ids and unique owner/name
   assert.equal(byId[184], "HybridReflectionsRuntime/Refl/TraceHiz");
   assert.equal(byId[185], "HybridReflectionsRuntime/Refl/Denoise");
   assert.equal(byId[388], "HybridReflectionsRuntime/Refl/ClassifyBinSort");
-  assert.equal(byId[389], "HybridReflectionsRuntime/Refl/ShadeScreen");
+  assert.equal(byId[389], undefined);
+  assert.equal(byId[396], "HybridReflectionsRuntime/Refl/HitLightOverflow");
   assert.equal(byId[390], "HybridReflectionsRuntime/Refl/TraceCwbvh8");
   assert.equal(byId[391], "HybridReflectionsRuntime/Refl/TraceSdf");
   assert.equal(byId[392], "HybridReflectionsRuntime/Refl/ShadeWorld");
@@ -321,7 +307,8 @@ test("scope catalog: production GPU scopes have unique ids and unique owner/name
   assert.match(refl, /beginNativeComputePass\(encoder, 184, \{ label: "Refl\/TraceHiz" \}\)/);
   assert.match(refl, /beginNativeComputePass\(encoder, 390, \{ label: "Refl\/TraceCwbvh8" \}\)/);
   assert.match(refl, /beginNativeComputePass\(encoder, 393, \{ label: "Refl\/HitLight" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 389, \{ label: "Refl\/ShadeScreen" \}\)/);
+  assert.doesNotMatch(refl, /beginNativeComputePass\(encoder, 389,/);
+  assert.match(refl, /beginNativeComputePass\(encoder, 396, \{ label: "Refl\/HitLightOverflow" \}\)/);
   assert.match(refl, /beginNativeComputePass\(encoder, 392, \{ label: "Refl\/ShadeWorld" \}\)/);
   assert.match(refl, /beginNativeComputePass\(encoder, 185, \{ label: "Refl\/Denoise" \}\)/);
   assert.match(refl, /beginNativeComputePass\(encoder, 394, \{ label: "Refl\/SpatialPolish" \}\)/);

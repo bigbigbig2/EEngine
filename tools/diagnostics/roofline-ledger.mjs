@@ -17,6 +17,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
+import { gpuFrameIntervals } from "../../engine/src/devtools/FrameQueries.ts";
 import { deviceKey, rendererSnapshot, validCalibration } from "./lib/device-calibration.mjs";
 import { sampleGpuClocks } from "./lib/gpu-clock.mjs";
 import { buildReceipt } from "./lib/evidence-set.mjs";
@@ -95,7 +96,7 @@ async function captureGpuPerf(session, opts) {
 }
 
 async function captureGpuPerfInPage(session, { hook, frames = 48, warmup = 12, driver = null }) {
-  return session.page.evaluate(async ({ hook, frames, warmup, driver }) => {
+  const report = await session.page.evaluate(async ({ hook, frames, warmup, driver }) => {
     const lab = globalThis[hook];
     const bridge = globalThis.__EENGINE_ECP__;
     const device = bridge.renderer.device;
@@ -131,56 +132,58 @@ async function captureGpuPerfInPage(session, { hook, frames = 48, warmup = 12, d
     await p;
     if (err || !res) throw new Error(err ?? "perf.capture returned null");
 
-    // Summarize ALL production GPU scopes from `res.document` so scopes outside top-20 are never omitted.
-    let allScopes = res.topScopes ?? [];
-    const doc = res.document;
-    let scopeKeyCollisions = [];
-    const docScopes = doc?.catalogs?.scopes ?? doc?.catalog?.scopes ?? null;
-    if (docScopes) {
-      const ids = new Map();
-      for (const s of docScopes) {
-        if (s.domain !== "gpu" || s.role !== "production") continue;
-        const k = `${s.owner}/${s.name}`;
-        ids.set(k, [...(ids.get(k) ?? []), s.id]);
-      }
-      scopeKeyCollisions = [...ids].filter(([, v]) => v.length > 1).map(([key, v]) => ({ key, ids: v }));
-    }
-    if (doc?.frames?.length && docScopes) {
-      const cat = new Map(docScopes.map((s) => [s.id, s]));
-      const series = new Map();
-      for (const fr of doc.frames) {
-        if (fr.outcome !== "submitted" || fr.finalization !== "complete") continue;
-        const perFrame = new Map();
-        for (const t of fr.timings ?? []) {
-          const sc = cat.get(t.scopeId);
-          if (!sc || sc.domain !== "gpu" || sc.role !== "production" || t.status !== "available" || t.durationMs == null) continue;
-          const key = `${sc.owner}/${sc.name}`;
-          perFrame.set(key, { owner: sc.owner, name: sc.name, ms: (perFrame.get(key)?.ms ?? 0) + t.durationMs });
-        }
-        for (const [k, v] of perFrame) {
-          if (!series.has(k)) series.set(k, { owner: v.owner, name: v.name, samples: [] });
-          series.get(k).samples.push(v.ms);
-        }
-      }
-      const pct = (arr, q) => {
-        const s = [...arr].sort((a, b) => a - b);
-        return s[Math.min(s.length - 1, Math.floor((q / 100) * (s.length - 1)))];
-      };
-      if (series.size > 0) {
-        allScopes = [...series.values()].map((e) => ({
-          owner: e.owner,
-          name: e.name,
-          samples: e.samples.length,
-          meanMs: e.samples.reduce((a, b) => a + b, 0) / e.samples.length,
-          p50Ms: pct(e.samples, 50),
-          p95Ms: pct(e.samples, 95),
-          p99Ms: pct(e.samples, 99)
-        }));
-      }
-    }
-    const { document: _drop, ...clean } = res;
-    return { ...clean, allScopes, scopeKeyCollisions, frameSamplesMs: res.frameSamples?.productionUnionMs ?? null };
+    const { document, ...clean } = res;
+    return { ...clean, document: { scopes: document.catalogs.scopes, frames: document.frames.map(
+      ({ key, context, timings, outcome, finalization, incompleteReasons }) => ({ key, context, timings, outcome, finalization, incompleteReasons })) } };
   }, { hook, frames, warmup, driver });
+  return summarizeCapture(report, frames);
+}
+
+export function summarizeCapture({ document, ...report }, expected) {
+  const catalog = new Map(document.scopes.map(scope => [scope.id, scope]));
+  const ids = new Map();
+  for (const scope of catalog.values()) {
+    if (scope.domain !== "gpu" || scope.role !== "production") continue;
+    const key = scope.name.startsWith(scope.owner + "/") ? scope.name : scope.owner + "/" + scope.name;
+    ids.set(key, [...(ids.get(key) ?? []), scope.id]);
+  }
+  const scopeKeyCollisions = [...ids].filter(([, values]) => values.length > 1).map(([key, ids]) => ({ key, ids }));
+  const series = new Map();
+  const scopeFrames = [];
+  if (document.frames.length !== expected || !expected || document.scopes.length !== catalog.size || scopeKeyCollisions.length) {
+    throw new Error("invalid scope catalog or frame coverage");
+  }
+  for (const frame of document.frames) {
+    const result = gpuFrameIntervals({ scope: id => catalog.get(id) }, frame);
+    const commandCount = frame.timings.filter(row => row.scopeId === 227).length;
+    if (!result.complete || commandCount !== 1 || result.overlapMs > 1e-6 || !(result.commandMs > 0)) {
+      throw new Error("incomplete or overlapping GPU intervals at attempt " + frame.key.attemptSerial);
+    }
+    const groups = new Map();
+    const serial = frame.context.submissionSerial;
+    if (!Number.isSafeInteger(serial) || (scopeFrames.length && serial <= scopeFrames.at(-1).serial)) throw new Error("stale submission");
+    for (const { timing, production, startMs, endMs } of result.intervals) {
+      if (!production) continue;
+      const { id, owner, name } = catalog.get(timing.scopeId);
+      const key = name.startsWith(owner + "/") ? name : owner + "/" + name;
+      if (!groups.has(id)) groups.set(id, { key, id, occurrences: 0, ms: 0 });
+      const row = groups.get(id);
+      if (row.occurrences !== timing.occurrence) throw new Error("missing or duplicate scope occurrence " + id);
+      row.occurrences++;
+      row.ms += endMs - startMs;
+      if (!series.has(id)) series.set(id, { id, name, owner, values: [] });
+    }
+    for (const row of groups.values()) series.get(row.id).values.push(row.ms);
+    scopeFrames.push({ key: frame.key, serial, view: frame.context.rendererFrameIndex, commandMs: result.commandMs,
+      productionUnionMs: result.productionUnionMs, scopes: [...groups.values()] });
+  }
+  const allScopes = [...series.values()].map(({ values, ...scope }) => {
+    values.sort((left, right) => left - right);
+    const percentile = fraction => values[Math.floor(fraction * (values.length - 1))];
+    return { ...scope, samples: values.length, meanMs: values.reduce((sum, value) => sum + value, 0) / values.length,
+      p50Ms: percentile(0.5), p95Ms: percentile(0.95), p99Ms: percentile(0.99) };
+  });
+  return { ...report, scopeFrames, allScopes, scopeKeyCollisions, frameSamplesMs: scopeFrames.map(row => row.commandMs) };
 }
 
 export function aggregateMotionTailCaptures(captures) {
@@ -395,34 +398,7 @@ async function main() {
         await waitCommittedFrames(2);
         await adapter.step(session, args.settle);
         const frameGraphBeforeSteady = await session.ecp("arch", "audit_framegraph", {});
-        const liveGiStats = await session.page
-          .evaluate(() => {
-            const bridge = globalThis.__EENGINE_ECP__;
-            const renderer = bridge?.renderer;
-            const ev = renderer?.globalIlluminationEvidence?.(bridge.scene);
-            const sc = ev?.surfaceCache ?? null;
-            const budget = typeof sc?.budgetWord === "number" ? (sc.budgetWord & 0xffff) : null;
-            const rays = typeof sc?.raysPerUpdate === "number" ? sc.raysPerUpdate : null;
-            const giProfile = renderer?.globalIlluminationSettings?.profile ?? null;
-            return {
-              giProfile,
-              activeCacheCells: budget && budget > 0 ? budget : null,
-              cacheRaysPerUpdate: rays && rays > 0 ? rays : null
-            };
-          })
-          .catch(() => null);
-        const giProfile = liveGiStats?.giProfile ?? null;
-        const giIsQuality = giProfile === "quality";
-        const viewportOptions = {
-          ...(giProfile
-            ? {
-                raysPerProbe: giIsQuality ? 32 : 8,
-                // Static settled poses engage temporal probe checkerboard after settle frames.
-                probeCheckerboard: args.settle >= 4
-              }
-            : {}),
-          ...(liveGiStats?.activeCacheCells ? { activeCacheCells: liveGiStats.activeCacheCells } : {})
-        };
+        const viewportOptions = { activeCacheCells: null, probeCheckerboard: null, probeWorldMissFraction: null };
         const capture = await captureGpuPerf(session, { hook, frames: args.frames, warmup: args.warmup });
         const frameGraph = await session.ecp("arch", "audit_framegraph", {});
         const roofline = evaluateSteadyRoofline({
@@ -455,6 +431,7 @@ async function main() {
         const timing = {
           timestampResolution: capture.timestampResolution ?? null,
           clock: capture.clock ?? null,
+          scopeFrames: capture.scopeFrames,
           frameSamplesMs: capture.frameSamplesMs ?? null
         };
         poses.push({ id, roofline, timing, tail, scopeKeyCollisions: capture.scopeKeyCollisions ?? [] });
@@ -535,7 +512,7 @@ async function main() {
         const cap = caps[0];
         const samples = caps.flatMap((c) => c.frameSamplesMs ?? []);
         const sorted = [...samples].sort((x, y) => x - y);
-        const p50 = sorted.length ? sorted[Math.floor(0.5 * (sorted.length - 1))] : cap.gpuProductionUnionMs?.p50;
+        const p50 = sorted.length ? sorted[Math.floor(0.5 * (sorted.length - 1))] : cap.gpuCommandMs?.p50;
         // Timing evidence of the merged leg: preserve every capture segment so start/end clocks can never hide mid-leg drift (plan V2 §2.9 R0b · Q17).
         const res = caps.map((c) => c.timestampResolution).filter(Boolean);
         const worst = res.length === caps.length ? res.reduce((w, r) => (r.quantized || Number(r.gcdNs) > Number(w.gcdNs) ? r : w)) : null;
@@ -551,8 +528,8 @@ async function main() {
           timestampResolution: c.timestampResolution ?? null,
           clock: c.clock ?? null
         }));
-        const merged = { ...cap, frameSamplesMs: samples, gpuProductionUnionMs: { ...(cap.gpuProductionUnionMs ?? {}), p50 }, scopeKeyCollisions: caps.flatMap((c) => c.scopeKeyCollisions ?? []), timestampResolution, clock, segments };
-        log("abba-leg", { leg: label, unionP50Ms: p50, frames: samples.length, captures: caps.length });
+        const merged = { ...cap, frameSamplesMs: samples, gpuCommandMs: { ...(cap.gpuCommandMs ?? {}), p50 }, scopeKeyCollisions: caps.flatMap((c) => c.scopeKeyCollisions ?? []), timestampResolution, clock, segments };
+        log("abba-leg", { leg: label, commandP50Ms: p50, frames: samples.length, captures: caps.length });
         return merged;
       };
       const A1 = await runLeg("A1", args.aOverride, args.aEffects);

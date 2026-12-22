@@ -57,3 +57,28 @@ test("compare replays raw timestamp bounds instead of trusting saved command tot
   frame.commandMs++;
   assert.throws(() => replayShort(report), /replay mismatch/);
 });
+
+test("R0.08: queue heads are not capacities, skipped groups differ from missing and expired samples", async () => {
+  const { dispatchWork } = await import("../diagnostics/lib/dispatch-work.mjs");
+  const frame = make(4);
+  const params = [1280, 720, 80, 45, 16, 8, 4, 0, 0, 0, 0, 0, 80, 45, 1, 2];
+  frame.observed.headers = { "GI/screen probe params": params, "GI/edge stabilize params": [1280, 720, 80, 45, 640, 360, 2] };
+  frame.observed.dispatches = [
+    { scope: 241, variant: "GI/screen probe march 8x8", groups: [225, 1, 1] },
+    { scope: 241, variant: "GI/edge stabilize", groups: [40, 23, 1] },
+    { scope: 241, indirectOffset: 0, groups: [225, 1, 1], word3: 14400 },
+    { scope: 241, indirectOffset: 16, groups: [0, 1, 1], word3: 0 },
+    { scope: 396, groups: [0, 0, 0] }
+  ];
+  frame.rows.push({ id: 396 }, { id: 390 });
+  const read = () => dispatchWork(frame, [1280, 720]);
+  assert.deepEqual(read().scopes.map(scope => scope.status), ["active", "unknown", "inactive", "zero-work"]);
+  assert.equal(read().gi.scheduled, 14400);
+  assert.equal(read().gi.edgePixels, 230400);
+  frame.observed.dispatches[3].word3 = 1;
+  assert.throws(read, /head mismatch/);
+  frame.observed.dispatches[3].groups[0] = 1;
+  assert.throws(read, /overflow/);
+  params[6]--;
+  assert.throws(read, /expired/);
+});

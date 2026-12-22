@@ -1,5 +1,5 @@
 // Self-calibration & negative-control tests for the USGRF Ruler-v2 verification upgrades:
-// 1. Roofline: ContactAO half-res default floor (4x deflation fix), non-inflated GI/screen probes fused 13-stage floor,
+// 1. Roofline: ContactAO half-res default floor (4x deflation fix), missing GI work coverage,
 //    expanded rules for ReSTIR DI / Cloud / CloudIBL / FogView / VSM / GI/rough specular / GI/LBVH,
 //    and `minModeledTimeCoverage` anti-exemption check + `HybridReflectionsRuntime` P4 zero-when-off alias.
 // 2. T1 Cycles multi-seed linear `.f32` ensemble (`combineT1SeedEnsemble`) unbiased variance 1/K averaging & rejection
@@ -46,7 +46,7 @@ import { selectCases } from "../diagnostics/gate.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 
-test("Ruler-v2 Roofline: ContactAO defaults to half-res quarterPixels (0.054 ms) and GI/screen probes fused exposes 3.48 ms debt", () => {
+test("Ruler-v2 Roofline: ContactAO defaults to half-res quarterPixels (0.054 ms) and GI/screen probes fused requires evidence", () => {
   const gpu = GPU_PROFILES["gtx-1650-ti"];
   const ctxHalf = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0 });
   const ctxFull = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0, contactAoHalfRes: false });
@@ -58,11 +58,10 @@ test("Ruler-v2 Roofline: ContactAO defaults to half-res quarterPixels (0.054 ms)
   assert.ok(Math.abs(aoFull.tFloorMs / aoHalf.tFloorMs - 4.0) < 0.01, "full-res AO floor is 4x half-res floor");
   assert.ok(aoHalf.tFloorMs < 0.06, `1080p half-res ContactAO floor (${aoHalf.tFloorMs} ms) is ~0.054 ms, not 0.216 ms`);
 
-  // With realistic per-probe placement/project/reproject and 50% Hi-Z miss rate, A3's 3.48 ms screen-probe span is flagged as roofline-debt (< 15% eta).
   const fused = computeScopeRoofline({ owner: "GI", name: "GI/screen probes fused", p50Ms: 3.48 }, gpu, ctxHalf);
-  assert.equal(fused.modeled, true);
-  assert.ok(fused.tFloorMs < 0.40, `non-inflated 13-stage floor (${fused.tFloorMs} ms) is below 0.40 ms`);
-  assert.equal(fused.status, "roofline-debt", "3.48 ms fused screen probes can no longer hide behind an inflated 0.54 ms floor");
+  assert.equal(fused.modeled, false);
+  assert.equal(fused.eta, null);
+  assert.equal(fused.status, "UNCOVERED");
 });
 
 test("Ruler-v2 Roofline: ReSTIR DI, Cloud/CloudIBL, FogView, VSM, GI/rough specular, GI/LBVH and minModeledTimeCoverage are modeled", () => {

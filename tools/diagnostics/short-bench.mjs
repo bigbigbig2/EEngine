@@ -25,13 +25,17 @@ export function shortOptions(command, args) {
   for (const field of ["frames", "seed", "scale", "timeout", "scope"]) options[field] = Number(options[field]);
   options.viewport = options.size.split("x").map(Number);
   if (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose) ||
-      !["rings", "static", "stop", "pan-stop"].includes(options.event) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
-      ![241, 378, 379, 393].includes(options.scope) || options.viewport.length !== 2 ||
+      !["rings", "static", "stop", "pan-stop", "work-cycle"].includes(options.event) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
+      ![241, 378, 379, 390, 393, 396].includes(options.scope) || options.viewport.length !== 2 ||
       !options.viewport.every(side => Number.isInteger(side) && side >= 320 && side <= 4096) ||
       !Number.isInteger(options.frames) || options.frames < 1 || options.frames > 48 ||
       !Number.isInteger(options.timeout) || options.timeout <= 0 || options.timeout > 120000 ||
       !Number.isSafeInteger(options.seed) || options.seed < 0 || options.seed > 65535 ||
       !(options.scale > 0 && options.scale <= 1) || values.left || values.right) throw new Error("invalid short probe input");
+  if (options.event === "work-cycle") {
+    if (options.mode !== "counts" || options.frames !== 3 || command !== "quick") throw new Error("work-cycle requires quick --mode counts --frames 3");
+    options.scope = [241, 390, 393, 396];
+  }
   if (options.event === "pan-stop" && (options.scale !== 1 || options.pose !== "atrium" || command !== "quick" || options.mode !== "ordinary" || options.seed !== 0)) throw new Error("pan-stop requires ordinary native atrium, seed 0");
   if (command === "abba") {
     if (!["ao", "gi", "ssr"].includes(values.variable) || options.mode !== "ordinary") throw new Error("abba requires one ordinary --variable ao|gi|ssr");
@@ -53,25 +57,31 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
   if (variable === "ao") renderer.setAmbientOcclusionSettings({ enabled: Boolean(value) });
   if (variable === "ssr") renderer.setScreenSpaceReflectionsSettings({ enabled: Boolean(value) });
   const step = async (index, record) => {
-    const phase = event === "pan-stop" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
+    const phase = event === "pan-stop" || event === "work-cycle" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
     const sample = { position: preset.position, target: preset.target, fov: preset.fovDegrees, animT: (seed + phase + 1) / 60 };
     const rendererIndex = renderer.frame_count;
-    host.apply(sample, index === -1);
+    if (event === "work-cycle" && index >= 1) sample.sun = [8, 64];
+    host.apply(sample, index === -1 || (event === "work-cycle" && index === 2));
     if (record) globalThis.shortProbe?.arm(renderer.device);
     const submitted = await bridge.invoke("session", "step", { count: 1, dt: 1 / 60 });
     if (submitted.advanced !== 1) throw new Error("step deferred");
-    const dispatches = record && globalThis.shortProbe ? await globalThis.shortProbe.drain() : [];
+    const work = record && globalThis.shortProbe ? await globalThis.shortProbe.drain() : { dispatches: [] };
     const witness = host.evidence();
     if (!witness || witness.id !== host.id || witness.camera.position.some((value, axis) => Math.abs(value - sample.position[axis]) > 1e-5)) {
       throw new Error("pose not consumed");
     }
-    return { rendererIndex, view: witness.viewFrame, sample, dispatches, camera: witness.camera };
+    return { rendererIndex, view: witness.viewFrame, sample, ...work, camera: witness.camera };
   };
   await step(-1, false);
   await renderer.waitForPendingPipelines();
   if (variable) {
     await step(-1, false);
     await renderer.waitForPendingPipelines();
+  }
+  if (event === "work-cycle") {
+    const responseWindow = 36;
+    const staticHistory = 8;
+    for (let index = 0; index < responseWindow + staticHistory; index++) await step(0, false);
   }
   const observations = [];
   const capture = bridge.invoke("perf", "capture", { frames, warmup: 0, includeDocument: true, timeoutMs: timeout,
@@ -121,6 +131,11 @@ async function recordLeg(session, options, mode, value, leg) {
       device: result.device, features: result.features, browser: session.chromeVersion, grid, samples: observations.map(({ sample, camera }) => ({ sample, camera })) },
     frames: frames.map(frame => shortFrame(catalog, frame, observations.find(row => row.rendererIndex === frame.context.rendererFrameIndex), mode, options.scope)) });
   checkSequence(leg.frames, options.frames);
+  if (options.event === "work-cycle") {
+    const { dispatchWork } = await import("./lib/dispatch-work.mjs");
+    leg.work = leg.frames.map(frame => dispatchWork(frame, input.internal));
+    if (leg.work[0].gi.response || leg.work[0].gi.reset || !leg.work[0].gi.checkerboard || !leg.work[1].gi.response || !leg.work[2].gi.reset) throw new Error("work-cycle state not consumed");
+  }
   const expectedScope = { gi: 241, ssr: 184, ao: 377 }[options.variable];
   if (expectedScope && leg.frames.some(frame => frame.rows.some(row => row.id === expectedScope) !== Boolean(value))) {
     throw new Error("scope consumption mismatch: " + expectedScope);
@@ -138,7 +153,7 @@ export async function shortBench(command, args) {
   }
   const start = Date.now();
   const report = { options, command, status: "INVALID", legs: [] };
-  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs"].map(path =>
+  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs"].map(path =>
     readFileSync(join(import.meta.dirname, path), "utf8")).join("\n"));
   const directory = join(REPO_ROOT, ".local/validation/short-bench");
   const file = join(directory, command + "-" + start + ".json");

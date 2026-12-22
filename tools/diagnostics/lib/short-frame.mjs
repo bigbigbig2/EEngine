@@ -32,13 +32,14 @@ export function shortFrame(catalog, frame, observed, mode, target) {
   if (rows.filter(row => row.id === 227).length !== 1) issues.push("ambiguous command span");
   const dispatches = observed?.dispatches ?? [];
   if (mode === "split" || mode === "counts") {
-    const parents = rows.filter(row => row.id === target);
+    const targets = Array.isArray(target) ? target : [target];
+    const parents = rows.filter(row => targets.includes(row.id));
     if (!parents.length || !dispatches.length) issues.push("missing dispatch coverage");
     for (const parent of parents) {
-      const children = dispatches.filter(child => child.occurrence === parent.occurrence);
+      const children = dispatches.filter(child => child.scope === parent.id && child.occurrence === parent.occurrence);
       if (!children.length) issues.push("missing occurrence " + parent.occurrence);
       for (const [index, child] of children.entries()) {
-        if (child.ordinal !== index || child.scope !== target || child.status !== "available") issues.push("broken dispatch identity");
+        if (child.ordinal !== index || child.scope !== parent.id || child.status !== "available") issues.push("broken dispatch identity");
         if (mode === "counts" && (!Array.isArray(child.groups) || child.groups.length !== 3 ||
             !child.groups.every(count => Number.isSafeInteger(count) && count >= 0))) issues.push("missing work count");
         if (mode === "split" && (child.start == null || child.end == null || BigInt(child.start) < BigInt(parent.rawStartNs) ||
