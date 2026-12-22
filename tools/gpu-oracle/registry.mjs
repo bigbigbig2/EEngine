@@ -1827,6 +1827,14 @@ entry: "runPineMaterialGpu",
     description: "Real indirect batches, zero and partial tails, and full-width ray identity."
   }),
   Object.freeze({
+    name: "glass-interface-sources",
+    file: "engine/tests/oracle/glass-interface-sources-gpu.mjs",
+    entry: "runGlassInterfaceSourcesGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 40000,
+    description: "Zero source, uniform radiance and sun-only glass transport with a lossless sheet control."
+  }),
+  Object.freeze({
     name: "glass-hit-identity",
     file: "engine/tests/oracle/glass-hit-identity-gpu.mjs",
     entry: "runGlassHitIdentityGpu",

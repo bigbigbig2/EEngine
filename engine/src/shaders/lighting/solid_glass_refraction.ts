@@ -730,6 +730,72 @@ fn main(@builtin(local_invocation_index) lid: u32) {
 `;
 }
 
+export const GLASS_ENV_RADIANCE_WGSL = /* wgsl */ `
+fn glass_eval_cube_radiance_709(dir_in: vec3f) -> vec3f {
+  let nd = normalize(dir_in);
+  let nd2 = nd * nd;
+  let cx = env_cube.faces[select(1u, 0u, nd.x >= 0.0)].xyz;
+  let cy = env_cube.faces[select(3u, 2u, nd.y >= 0.0)].xyz;
+  let cz = env_cube.faces[select(5u, 4u, nd.z >= 0.0)].xyz;
+  return max(nd2.x * cx + nd2.y * cy + nd2.z * cz, vec3f(0.0));
+}
+
+fn glass_eval_cube_irradiance_709(n_in: vec3f) -> vec3f {
+  let n = normalize(n_in);
+  let n2 = n * n;
+  let lx = env_cube.faces[select(1u, 0u, n.x >= 0.0)].xyz;
+  let ly = env_cube.faces[select(3u, 2u, n.y >= 0.0)].xyz;
+  let lz = env_cube.faces[select(5u, 4u, n.z >= 0.0)].xyz;
+  let perp_x = 0.125 * (env_cube.faces[2].xyz + env_cube.faces[3].xyz + env_cube.faces[4].xyz + env_cube.faces[5].xyz);
+  let perp_y = 0.125 * (env_cube.faces[0].xyz + env_cube.faces[1].xyz + env_cube.faces[4].xyz + env_cube.faces[5].xyz);
+  let perp_z = 0.125 * (env_cube.faces[0].xyz + env_cube.faces[1].xyz + env_cube.faces[2].xyz + env_cube.faces[3].xyz);
+  return max(
+    3.141592653589793 * (
+      n2.x * (0.5 * lx + perp_x) +
+      n2.y * (0.5 * ly + perp_y) +
+      n2.z * (0.5 * lz + perp_z)
+    ),
+    vec3f(0.0)
+  );
+}
+`;
+
+export const GLASS_INTERFACE_GGX_WGSL = /* wgsl */ `
+fn glass_ggx_spec(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f) -> vec3f {
+  let ndotl = max(dot(n, l), 0.0);
+  let ndotv = max(dot(n, v), 1.0e-4);
+  if (ndotl <= 1.0e-5) {
+    return vec3f(0.0);
+  }
+  let h = normalize(v + l);
+  let ndoth = max(dot(n, h), 0.0);
+  let vdoth = max(dot(v, h), 0.0);
+  let a = max(roughness * roughness, 0.002);
+  let a2 = a * a;
+  let d_denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+  let d = min(a2 / max(3.141592653589793 * d_denom * d_denom, 1.0e-7), 2500.0);
+  let k = a * 0.5;
+  let g1v = ndotv / max(ndotv * (1.0 - k) + k, 1.0e-5);
+  let g1l = ndotl / max(ndotl * (1.0 - k) + k, 1.0e-5);
+  let f = f0 + (vec3f(1.0) - f0) * pow(1.0 - vdoth, 5.0);
+  return (d * g1v * g1l / max(4.0 * ndotv * ndotl, 1.0e-5)) * f * ndotl;
+}
+`;
+
+export const GLASS_INTERFACE_SOURCE_WGSL = /* wgsl */ `
+fn glass_interface_sheet_reflectance(fresnel: f32, transmission: f32) -> f32 {
+  return fresnel + transmission * fresnel * (1.0 - fresnel) / (1.0 + fresnel);
+}
+
+fn glass_interface_diffuse_source(throughput: vec3f, albedo: vec3f, transmission: f32, fresnel: f32, irradiance: vec3f) -> vec3f {
+  return throughput * albedo * ((1.0 - fresnel) * (1.0 - transmission) * 0.3183098861837907) * max(irradiance, vec3f(0.0));
+}
+
+fn glass_interface_reflect_source(throughput: vec3f, fresnel: f32, incident_radiance: vec3f, direct_specular: vec3f) -> vec3f {
+  return throughput * (fresnel * max(incident_radiance, vec3f(0.0)) + max(direct_specular, vec3f(0.0)));
+}
+`;
+
 export function solidGlassTraceWgsl(): string {
   return /* wgsl */ `
 ${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 5, false)}
@@ -765,6 +831,10 @@ struct SolidGlassEnvCube {
 @group(0) @binding(4) var active_tiles_tex: texture_2d<u32>;
 @group(0) @binding(5) var<storage, read_write> trace_records_out: array<vec4u>;
 @group(0) @binding(6) var<uniform> env_cube: SolidGlassEnvCube;
+
+${GLASS_ENV_RADIANCE_WGSL}
+${GLASS_INTERFACE_GGX_WGSL}
+${GLASS_INTERFACE_SOURCE_WGSL}
 
 fn tr_oct_encode(n_in: vec3f) -> u32 {
   let n = normalize(n_in);
@@ -1521,12 +1591,11 @@ fn main(
           // 2-interface partial-transmission dielectric (Principled BSDF / OpenPBR 1.1):
           // At the exit boundary, (1 - cur_tr) scatters diffusely on the inner back face and cur_tr transmits out.
           if (cur_tr < 0.995) {
-            let back_diff_w = (1.0 - f_out) * (1.0 - cur_tr);
-            var irr_b = vec3f(0.0);
+            var irr_b = glass_eval_cube_irradiance_709(exit_n_in);
             if (params.sun_dir_active.w > 0.5) {
               let ndl_b = max(dot(exit_n_in, normalize(params.sun_dir_active.xyz)), 0.0);
               if (ndl_b > 0.0) {
-                irr_b += params.sun_irr_sky_scale.rgb * (ndl_b * (0.96 * cur_tr));
+                irr_b += params.sun_irr_sky_scale.rgb * (ndl_b * cur_tr);
               }
             }
             let lc_b = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
@@ -1545,13 +1614,10 @@ fn main(
                 sp_b = ts_b * ts_b;
               }
               let ndl_pb = max(dot(exit_n_in, tl_b / d_b), 0.0);
-              irr_b += pl_b.color_type.rgb * ((wn_b * wn_b / max(d2_b, 1.0e-3)) * sp_b * ndl_pb * (0.96 * cur_tr));
+              irr_b += pl_b.color_type.rgb * ((wn_b * wn_b / max(d2_b, 1.0e-3)) * sp_b * ndl_pb * cur_tr);
             }
-            // Irradiance units (W/m^2 = pi * radiance) matching Lambertian GLASS_INV_PI division below.
-            let amb_b = mix(vec3f(2.25, 1.85, 1.55), vec3f(1.85, 1.75, 1.80), clamp(0.5 + 0.5 * exit_n_in.y, 0.0, 1.0)) * mix(0.35, 1.0, room_v_sky);
-            irr_b += amb_b;
             let prev_ex_b = tr_unpack_rgb9e5(extra_rad_rgb9e5);
-            let add_back = th_before_exit * cur_base * (back_diff_w * 0.318309886) * irr_b;
+            let add_back = glass_interface_diffuse_source(th_before_exit, cur_base, cur_tr, f_out, irr_b);
             extra_rad_rgb9e5 = tr_pack_rgb9e5(prev_ex_b + add_back);
           }
           let th_next = th_before_exit * ((1.0 - f_out) * cur_tr);
@@ -1582,35 +1648,21 @@ fn main(
           let f_next = tr_fresnel_exact(cos_next, 1.0, next_ior);
           let is_next_thin = next_slab <= 1.0e-5;
           let is_next_thin_slab = !is_next_thin && next_slab <= 0.05 && !next_has_disp;
-          if (is_next_thin || is_next_thin_slab) {
-            extra_refl_rgb += th_air * (f_next * 0.90);
-          } else {
-            // Curved / solid 2nd-layer refractive object behind another glass pane (e.g. crystal sphere viewed
-            // through a glass balustrade): evaluate its OWN curved Fresnel reflection direction r_next
-            // (direct sun GGX glint + skylight/room reflection) directly into extra_rad_rgb9e5 instead of
-            // multiplying by the 1st-layer balustrade's flat reflection!
-            let r_next = reflect(ray_d, next_n);
-            let sky_up = smoothstep(-0.10, 0.55, r_next.y);
-            var next_env_709 = mix(vec3f(0.28, 0.25, 0.23), vec3f(1.65, 1.80, 2.05) * max(params.sun_irr_sky_scale.w, 0.35), sky_up * clamp(room_v_sky + 0.35, 0.0, 1.0));
-            if (params.sun_dir_active.w > 0.5) {
-              let sun_d_n = normalize(params.sun_dir_active.xyz);
-              let ndl_sn = max(dot(next_n, sun_d_n), 0.0);
-              if (ndl_sn > 1.0e-4) {
-                let h_sn = normalize(-ray_d + sun_d_n);
-                let ndh_sn = max(dot(next_n, h_sn), 0.0);
-                let a_sn = 0.012;
-                let a2_sn = a_sn * a_sn;
-                let d_den = ndh_sn * ndh_sn * (a2_sn - 1.0) + 1.0;
-                let ggx_sn = min(a2_sn / max(3.14159265 * d_den * d_den, 1.0e-6), 400.0);
-                next_env_709 += params.sun_irr_sky_scale.rgb * (ggx_sn * 0.25 * ndl_sn);
-              }
-            }
-            let prev_ex_r = tr_unpack_rgb9e5(extra_rad_rgb9e5);
-            extra_rad_rgb9e5 = tr_pack_rgb9e5(prev_ex_r + th_air * (f_next * next_env_709));
+          let r_next = reflect(ray_d, next_n);
+          let next_spec = unpack4x8unorm(shi_load_optics(next_mat).surfaceMeta.z);
+          let next_roughness = next_spec.w * next_spec.w;
+          let f0_r = (next_ior - 1.0) / (next_ior + 1.0);
+          var direct_specular = vec3f(0.0);
+          if (params.sun_dir_active.w > 0.5) {
+            let sunlight = normalize(params.sun_dir_active.xyz);
+            direct_specular = params.sun_irr_sky_scale.rgb * glass_ggx_spec(next_n, -ray_d, sunlight, next_roughness, vec3f(f0_r * f0_r));
           }
+          let incident = glass_eval_cube_radiance_709(r_next);
+          let reflected_fraction = select(f_next, glass_interface_sheet_reflectance(f_next, next_tr), is_next_thin);
+          let interface_reflection = glass_interface_reflect_source(th_air, reflected_fraction, incident, direct_specular);
+          extra_rad_rgb9e5 = tr_pack_rgb9e5(tr_unpack_rgb9e5(extra_rad_rgb9e5) + interface_reflection);
           if (next_tr < 0.995) {
-            let diff_w = (1.0 - f_next) * (1.0 - next_tr);
-            var irr_n = vec3f(0.0);
+            var irr_n = glass_eval_cube_irradiance_709(next_n);
             if (params.sun_dir_active.w > 0.5) {
               let ndl_n = max(dot(next_n, normalize(params.sun_dir_active.xyz)), 0.0);
               if (ndl_n > 0.0) {
@@ -1635,11 +1687,8 @@ fn main(
               let ndl_p = max(dot(next_n, tl_n / d_n), 0.0);
               irr_n += pl_n.color_type.rgb * ((wn_n * wn_n / max(d2_n, 1.0e-3)) * sp_n * ndl_p);
             }
-            // Irradiance units (W/m^2 = pi * radiance) matching Lambertian GLASS_INV_PI division below.
-            let amb_sky = mix(vec3f(2.45, 1.98, 1.68), vec3f(2.05, 1.88, 1.92), clamp(0.5 + 0.5 * next_n.y, 0.0, 1.0)) * mix(0.30, 1.0, room_v_sky);
-            irr_n += amb_sky;
             let prev_ex = tr_unpack_rgb9e5(extra_rad_rgb9e5);
-            let add_diff = th_air * next_base * (diff_w * 0.318309886) * irr_n;
+            let add_diff = glass_interface_diffuse_source(th_air, next_base, next_tr, f_next, irr_n);
             extra_rad_rgb9e5 = tr_pack_rgb9e5(prev_ex + add_diff);
           }
           var next_in_med = false;
@@ -2122,34 +2171,7 @@ fn glass_oct_decode(e: vec2f) -> vec3f {
   return select(vec3f(0.0, 1.0, 0.0), n * inverseSqrt(max(l2, 1.0e-20)), l2 > 1.0e-20);
 }
 
-fn glass_eval_cube_radiance_709(dir_in: vec3f) -> vec3f {
-  let nd = normalize(dir_in);
-  let nd2 = nd * nd;
-  let cx = env_cube.faces[select(1u, 0u, nd.x >= 0.0)].xyz;
-  let cy = env_cube.faces[select(3u, 2u, nd.y >= 0.0)].xyz;
-  let cz = env_cube.faces[select(5u, 4u, nd.z >= 0.0)].xyz;
-  return max(nd2.x * cx + nd2.y * cy + nd2.z * cz, vec3f(0.0));
-}
-
-fn glass_eval_cube_irradiance_709(n_in: vec3f) -> vec3f {
-  let n = normalize(n_in);
-  let n2 = n * n;
-  let lx = env_cube.faces[select(1u, 0u, n.x >= 0.0)].xyz;
-  let ly = env_cube.faces[select(3u, 2u, n.y >= 0.0)].xyz;
-  let lz = env_cube.faces[select(5u, 4u, n.z >= 0.0)].xyz;
-  let perp_x = 0.125 * (env_cube.faces[2].xyz + env_cube.faces[3].xyz + env_cube.faces[4].xyz + env_cube.faces[5].xyz);
-  let perp_y = 0.125 * (env_cube.faces[0].xyz + env_cube.faces[1].xyz + env_cube.faces[4].xyz + env_cube.faces[5].xyz);
-  let perp_z = 0.125 * (env_cube.faces[0].xyz + env_cube.faces[1].xyz + env_cube.faces[2].xyz + env_cube.faces[3].xyz);
-  return max(
-    GLASS_PI * (
-      n2.x * (0.5 * lx + perp_x) +
-      n2.y * (0.5 * ly + perp_y) +
-      n2.z * (0.5 * lz + perp_z)
-    ),
-    vec3f(0.0)
-  );
-}
-
+${GLASS_ENV_RADIANCE_WGSL}
 fn glass_oct_decode_14(packed14: u32) -> vec3f {
   let qx = f32(packed14 & 0x7fu);
   let qy = f32((packed14 >> 7u) & 0x7fu);
@@ -2215,26 +2237,7 @@ fn glass_sample_escaped_sky(dir: vec3f, roughness: f32) -> vec3f {
   return eengine_linear_rec709_to_rec2020_fp16_safe(max(rad_709, vec3f(0.0))) * params.camera_pos_exposure.w;
 }
 
-fn glass_ggx_spec(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f) -> vec3f {
-  let ndotl = max(dot(n, l), 0.0);
-  let ndotv = max(dot(n, v), 1.0e-4);
-  if (ndotl <= 1.0e-5) {
-    return vec3f(0.0);
-  }
-  let h = normalize(v + l);
-  let ndoth = max(dot(n, h), 0.0);
-  let vdoth = max(dot(v, h), 0.0);
-  let a = max(roughness * roughness, 0.002);
-  let a2 = a * a;
-  let d_denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-  let d = min(a2 / max(GLASS_PI * d_denom * d_denom, 1.0e-7), 2500.0);
-  let k = a * 0.5;
-  let g1v = ndotv / max(ndotv * (1.0 - k) + k, 1.0e-5);
-  let g1l = ndotl / max(ndotl * (1.0 - k) + k, 1.0e-5);
-  let f = f0 + (vec3f(1.0) - f0) * pow(1.0 - vdoth, 5.0);
-  return (d * g1v * g1l / max(4.0 * ndotv * ndotl, 1.0e-5)) * f * ndotl;
-}
-
+${GLASS_INTERFACE_GGX_WGSL}
 fn glass_apply_media_segment(rad_rec2020: vec3f, p_start: vec3f, p_end: vec3f) -> vec3f {
   ${
     withFog

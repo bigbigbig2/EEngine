@@ -176,6 +176,10 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
     assert.ok(!glassProd.includes("glass_intersect_code_tri"));
     assert.ok(glassTrace.includes("transmission_hit = compact_hit"));
     assert.ok(glassTrace.includes("reflection_hit = compact_hit"));
+    assert.ok(glassTrace.includes("glass_interface_diffuse_source(th_before_exit"));
+    assert.ok(glassTrace.includes("glass_interface_diffuse_source(th_air"));
+    assert.ok(glassTrace.includes("glass_interface_reflect_source(th_air"));
+    assert.ok(!/(amb_b|amb_sky|next_env_709)/.test(glassTrace));
     assert.ok(glassProd.includes("glass_sharc_lookup_irradiance"));
     assert.ok(glassProd.includes("fog_evaluate_off_axis_segment"));
     assert.ok(!glassProd.includes("trans_terms"));
