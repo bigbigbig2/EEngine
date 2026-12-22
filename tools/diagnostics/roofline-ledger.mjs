@@ -4,7 +4,7 @@
 //
 // Subcommands:
 //   node tools/diagnostics/roofline-ledger.mjs audit [--case pg-lighting-parity] [--poses hall,atrium]
-//        [--render-scale 1.0] [--frames 48] [--settle 360] [--gpu gtx-1650-ti|rtx-2060-super] [--motion]
+//        [--render-scale 1.0] [--frames 48] [--settle 360] [--motion]
 //   node tools/diagnostics/roofline-ledger.mjs zero-tax [--case pg-lighting-parity] [--features ao,sssr,gi,bloom]
 //   node tools/diagnostics/roofline-ledger.mjs abba --a-override <id[,id]> [--b-override <id[,id]>]
 //        [--a-effects <json>] [--b-effects <json>] [--case pg-lighting-parity] [--pose hall] [--frames 48]
@@ -17,7 +17,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { probeGpuClockLock, sampleGpuClocks } from "./lib/gpu-clock.mjs";
+import { deviceKey, rendererSnapshot, validCalibration } from "./lib/device-calibration.mjs";
+import { sampleGpuClocks } from "./lib/gpu-clock.mjs";
 import { buildReceipt } from "./lib/evidence-set.mjs";
 import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, openSession } from "./browser/session.mjs";
@@ -83,18 +84,6 @@ export function parseRooflineArgs(argv) {
     else throw new Error(`Unknown option '${a}'`);
   }
   return o;
-}
-
-function defaultGpuHint(cliGpu) {
-  if (cliGpu) return cliGpu;
-  const manifestPath = resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json");
-  if (existsSync(manifestPath)) {
-    try {
-      const m = JSON.parse(readFileSync(manifestPath, "utf8"));
-      if (m.gpu?.name) return m.gpu.name;
-    } catch { /* fallback */ }
-  }
-  return "gtx-1650-ti";
 }
 
 /** Drive `frames + warmup` live stepped frames while `perf.capture` records hardware GPU timestamps for ALL scopes. */
@@ -297,11 +286,12 @@ ${body}</body></html>`;
 }
 
 function loadKCal0ForGpu(gpuId) {
+  if (!gpuId) return { path: null, data: null };
   const p = resolve(REPO_ROOT, ".local/validation", `k-cal0-${gpuId}.json`);
   if (!existsSync(p)) return { path: null, data: null };
   try {
     const data = JSON.parse(readFileSync(p, "utf8"));
-    return { path: p, data: data?.status === "PASS" ? data : null };
+    return { path: p, data: validCalibration(data, gpuId) ? data : null };
   } catch {
     return { path: p, data: null };
   }
@@ -309,15 +299,14 @@ function loadKCal0ForGpu(gpuId) {
 
 async function main() {
   const args = parseRooflineArgs(process.argv.slice(2));
-  const baseGpu = resolveGpuProfile(defaultGpuHint(args.gpu));
-  const kCal0 = loadKCal0ForGpu(baseGpu.id);
-  const gpu = resolveGpuProfile(baseGpu, { kCal0: kCal0.data });
+  if (args.mode !== "offline" && args.gpu) throw new Error("--gpu is only valid for offline modeling");
   const outRoot = resolve(REPO_ROOT, ".local/diagnostics", `roofline-${args.mode}-${stamp()}`);
   mkdirSync(outRoot, { recursive: true });
 
   if (args.mode === "offline") {
     if (!args.input || !existsSync(args.input)) throw new Error("offline mode requires an existing capture JSON file");
     const raw = JSON.parse(readFileSync(args.input, "utf8"));
+    const gpu = resolveGpuProfile(args.gpu);
     const roofline = evaluateSteadyRoofline({
       capture: raw.capture ?? raw,
       frameGraph: raw.frameGraph ?? null,
@@ -373,27 +362,22 @@ async function main() {
       }
     };
     await waitCommittedFrames(2);
-    const capabilities = await session.ecp("session", "capabilities", {}).catch(() => null);
-    const adapterInfo = await session.page.evaluate(async () => {
-      const a = await navigator.gpu?.requestAdapter?.();
-      const info = a?.info ?? null;
-      return info
-        ? { vendor: info.vendor ?? null, architecture: info.architecture ?? null, device: info.device ?? null, description: info.description ?? null }
-        : null;
-    }).catch(() => null);
+    const snapshot = await session.page.evaluate(rendererSnapshot);
     const initialClock = sampleGpuClocks();
-    const clockLock = probeGpuClockLock({ sample: initialClock });
+    const key = deviceKey({ ...snapshot, chromeVersion: session.chromeVersion, driverVersion: initialClock.driverVersion });
+    const kCal0 = loadKCal0ForGpu(key);
+    const gpu = resolveGpuProfile({ id: key ?? "unknown", name: "WebGPU device" }, { kCal0: kCal0.data, deviceKey: key });
     const host = {
+      ...snapshot,
+      deviceKey: key,
       chromeVersion: session.chromeVersion ?? null,
-      adapter: adapterInfo,
-      hasTimestampQuery: capabilities?.hasTimestampQuery ?? null,
+      hasTimestampQuery: snapshot.timestampQuery,
       driverVersion: initialClock.driverVersion ?? null,
-      gpuName: initialClock.name ?? null,
-      clockLock,
+      clockLock: { attempted: false, policy: "read-only" },
       gpuLockFile: lock.lockFile
     };
     const caseDir = resolve(REPO_ROOT, `validation/labs/proving-ground/${args.caseId}`);
-    const receipt = buildReceipt({ repoRoot: REPO_ROOT, caseDir, args, extra: { gpuLockFile: lock.lockFile, chromeVersion: session.chromeVersion ?? null, driverVersion: initialClock.driverVersion ?? null } });
+    const receipt = buildReceipt({ repoRoot: REPO_ROOT, caseDir, args, extra: { deviceKey: key, gpuLockFile: lock.lockFile, chromeVersion: session.chromeVersion ?? null, driverVersion: initialClock.driverVersion ?? null } });
 
     if (args.mode === "audit") {
       const poseIds = args.poses ?? (caseDef.compare?.poses?.slice(0, 2) ?? [args.pose]);
@@ -580,10 +564,10 @@ async function main() {
       // other ABBA reads it, and without one its net-win judgement stays UNCOVERED.
       const sameArmsRun = JSON.stringify([args.aOverride, args.aEffects]) === JSON.stringify([args.bOverride, args.bEffects]);
       const calPath = resolve(REPO_ROOT, ".local/validation", `abba-null-${String(gpu?.id ?? gpu?.name ?? "gpu").replace(/[^\w.-]+/g, "_")}.json`);
-      const cal = !sameArmsRun && existsSync(calPath) ? JSON.parse(readFileSync(calPath, "utf8")) : null;
+      const cal = key && !sameArmsRun && existsSync(calPath) ? JSON.parse(readFileSync(calPath, "utf8")) : null;
       const abba = evaluateAbba({ A1, B1, B2, A2 }, { nullResidualMs: cal?.nullResidualMs ?? null });
       let updatedCalibration = cal;
-      if (sameArmsRun && abba.status !== "INVALID" && Number.isFinite(abba.netWin?.diffMs)) {
+      if (key && sameArmsRun && abba.status !== "INVALID" && Number.isFinite(abba.netWin?.diffMs)) {
         // Runs accumulate only when timing/clock validity passed; the calibration is the LARGEST identical-arms residual seen on this host.
         const prev = existsSync(calPath) ? JSON.parse(readFileSync(calPath, "utf8")) : null;
         const runs = [...(prev?.runs ?? []), { pose: args.pose, frames: args.frames, captures: args.captures, residualMs: Math.abs(abba.netWin.diffMs), legMeansMs: abba.netWin.legMeansMs, out: outRoot, at: new Date().toISOString() }];

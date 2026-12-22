@@ -22,9 +22,9 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.03](design/eengine-universal-runbook.md#r003) | IN_PROGRESS | R0.02b | 导出身份反例与三资产重放，非对齐通过 | 绑定实际设备校准与核校验，先查设备及锁 |
+| [R0.04](design/eengine-universal-runbook.md#r004) | IN_PROGRESS | R0.03 | K-CAL0 四核 PASS，CPU 18/18 | 采集比例和参考身份，先跑 CPU 负控 |
 
-审计审计审计审计基点 06c355553，R0 施工基点 090ab287b，含并行透明需求与示例变更；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
+审计审计审计审计审计基点 06c355553，R0 施工基点 090ab287b，含并行透明需求与示例变更；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
 ## 新会话只取本卡
 
@@ -35,6 +35,6 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.02b：在途导入器未纳管，按卡只接入独立元数据检查器。Classroom 3 个 fallback，Barcelona pebbles_scatter 20000→4000，Lone Monk 无独立源快照；三者均不可签发，R0.06a/20 补证。diagnostics-gate 18/18，reference-cost 10/12（本卡新增断言通过）。
+- R0.03：工具口径已核对，CPU 18/18。独占 node tools/diagnostics/k-cal0.mjs 7.44 秒，四核已知答案与收据重载通过，时钟 1920–1935/6000 MHz、32 ns；.local/validation/k-cal0-7c6de15582ec75aa94953569c7360c1ba49dbc82d641c3bc9fe7d1daa332a6f9.json。Copy/Triad 168.86/173.66 GB/s、FP32 3.91 TFLOPS，非整帧实测。
 - 扩展检查 diagnostics-reference-cost.test.mjs 有 2 个既有失败：roofline-model.mjs:206 的 GI 列表 10 段与测试 13 段不一致（65.691/74.282 MiB）；目录 389 仍在但运行时无独立 ShadeScreen。留 R0.08 按真实 dispatch 解决，不放宽断言。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

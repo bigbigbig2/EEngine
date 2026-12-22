@@ -159,22 +159,36 @@ async function readTimestampPairs(device, querySet, pairCount) {
   }
 }
 
-async function readFirstVec4(device, buffer) {
-  const readBuf = device.createBuffer({
-    size: 16,
-    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+export function knownAnswers() {
+  const copy = Array.from({ length: 4 }, (_, index) => Math.fround(Math.sin(index * 0.1379 + 0.42) * 1.5 + 2));
+  const triad = [1.000123, 0.999877, 1.000245, 0.999755].map((factor, index) => copy[index] * (1 + Math.fround(factor)));
+  const fma = [0.99991, 0.99993, 0.99995, 0.99997].map((factor, index) => {
+    const decay = Math.fround(factor);
+    const bias = Math.fround([0.00009, 0.00007, 0.00005, 0.00003][index]);
+    let sum = 0;
+    for (const start of [0.5, 0.9, 1.3, 1.7]) {
+      let value = Math.fround(start + index / 10);
+      for (let step = 0; step < 512; step++) value = Math.fround(value * decay + bias);
+      sum += value;
+    }
+    return sum;
   });
-  try {
-    const enc = device.createCommandEncoder();
-    enc.copyBufferToBuffer(buffer, 0, readBuf, 0, 16);
-    device.queue.submit([enc.finish()]);
-    await device.queue.onSubmittedWorkDone();
-    await readBuf.mapAsync(GPUMapMode.READ);
-    const out = Array.from(new Float32Array(readBuf.getMappedRange().slice(0)));
-    readBuf.unmap();
-    return out;
-  } finally {
-    readBuf.destroy();
+  const xu = [1.1, 1.35, 1.6, 1.85].map((start) => {
+    let value = start;
+    for (let step = 0; step < 128; step++) value = 1 / Math.sqrt(value * value + 0.5) + 0.5;
+    return value;
+  });
+  return { copy, triad, fma, xu };
+}
+
+export function validateAnswers(actual) {
+  const unitRoundoff = 2 ** -24;
+  const errorBounds = { copy: 2, triad: 4, fma: 512 * 2 + 4, xu: 32 };
+  for (const [name, expected] of Object.entries(knownAnswers())) {
+    const observed = actual?.[name];
+    assert.ok(observed?.length === 4 && expected.every((value, index) =>
+      Number.isFinite(observed[index]) && Math.abs(observed[index] - value) <= Math.abs(value) * errorBounds[name] * unitRoundoff
+    ), "K-CAL0 known answer failed: " + name);
   }
 }
 
@@ -218,6 +232,12 @@ export async function runKCal0StreamGpuOracle(device) {
   const triadBytes = TRIAD_VEC4_COUNT * 16;
   const computeOutBytes = COMPUTE_THREADS * 16;
 
+  const snapshots = device.createBuffer({ size: 64, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const snapshot = (source, offset) => {
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(source, 0, snapshots, offset, 16);
+    device.queue.submit([encoder.finish()]);
+  };
   const bufSrc = device.createBuffer({
     label: "K-CAL0/src",
     size: copyBytes,
@@ -314,22 +334,22 @@ export async function runKCal0StreamGpuOracle(device) {
 
     console.log("oracle-progress k-cal0-clock-start");
     const copyRes = await benchKernel(device, copyPipe, copyBg, copyWg);
+    snapshot(bufDst, 0);
     const triadRes = await benchKernel(device, triadPipe, triadBg, triadWg);
+    snapshot(bufDst, 16);
     console.log("oracle-progress k-cal0-clock-mid");
     const fmaRes = await benchKernel(device, fmaPipe, fmaBg, computeWg);
+    snapshot(bufComputeOut, 32);
     const xuRes = await benchKernel(device, xuPipe, xuBg, computeWg);
+    snapshot(bufComputeOut, 48);
     console.log("oracle-progress k-cal0-clock-end");
 
-    // Checksum readbacks after timed window (prevents DCE while keeping P0 clocks hot during timing).
-    const copyCheck = await readFirstVec4(device, bufDst);
-    const triadCheck = await readFirstVec4(device, bufDst);
-    const fmaCheck = await readFirstVec4(device, bufComputeOut);
-    const xuCheck = await readFirstVec4(device, bufComputeOut);
-
-    assert.ok(copyCheck.every((v) => Number.isFinite(v) && Math.abs(v) > 1e-4), "STREAM Copy checksum invalid");
-    assert.ok(triadCheck.every((v) => Number.isFinite(v) && Math.abs(v) > 1e-4), "STREAM Triad checksum invalid");
-    assert.ok(fmaCheck.every((v) => Number.isFinite(v) && Math.abs(v) > 1e-4), "FMA checksum invalid");
-    assert.ok(xuCheck.every((v) => Number.isFinite(v) && Math.abs(v) > 1e-4), "XU checksum invalid");
+    await snapshots.mapAsync(GPUMapMode.READ);
+    const values = new Float32Array(snapshots.getMappedRange());
+    const answers = Object.fromEntries(["copy", "triad", "fma", "xu"].map((name, index) =>
+      [name, Array.from(values.subarray(index * 4, index * 4 + 4))]));
+    snapshots.unmap();
+    validateAnswers(answers);
 
     const tickGcdNs = [copyRes.tickGcdNs, triadRes.tickGcdNs, fmaRes.tickGcdNs, xuRes.tickGcdNs].reduce(
       (a, b) => (a === 0n ? b : b === 0n ? a : gcdBigInt(a, b)),
@@ -355,7 +375,8 @@ export async function runKCal0StreamGpuOracle(device) {
     const r2 = (v) => Number(v.toFixed(2));
     const r4 = (v) => Number(v.toFixed(4));
     return {
-      protocol: "eengine-k-cal0-stream-v1",
+      protocol: "eengine-k-cal0-stream-v2",
+      answers,
       quantized,
       tickGcdNs: tickGcdNs.toString(),
       effectiveBandwidthGBps: r2(effectiveBandwidthGBps),
@@ -385,6 +406,7 @@ export async function runKCal0StreamGpuOracle(device) {
       }
     };
   } finally {
+    snapshots.destroy();
     bufSrc.destroy();
     bufDst.destroy();
     bufTriadC.destroy();

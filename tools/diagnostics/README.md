@@ -230,7 +230,7 @@ node tools/diagnostics/roofline-ledger.mjs abba --a-override revert.comp-single-
 node tools/diagnostics/roofline-ledger.mjs offline <capture.json> --gpu <verified-profile>
 ```
 
-- **P1**：SSSR 184 为 Trace，185 为 Denoise。241 对应融合探针，核对实际分辨率、射线数及棋盘格。时间戳量化、时钟漂移和建模覆盖分别报告，设备档须与实际适配器匹配。
+- **P1**：SSSR 184 为 Trace，185 为 Denoise。241 对应融合探针，核对实际分辨率、射线数及棋盘格。在线只取 renderer 的设备快照；--gpu 仅限离线算例。K-CAL0 用版本化设备键，四个核在下次覆盖前分别留 16 B，窗口结束统一读回。对照维度为时间 ms、吞吐 GB/s 或 Gop/s 乘 10⁶，TFLOPS 乘 10⁹；以记录时长和吞吐末位的半单位核验舍入区间。缺时钟、适配器身份、时间戳或核版本不复用。未校准的纹理率不补数；部分下界不签发效率。
 - **P2**：核对实际采集窗口、缺失帧、频率和在途状态。逐帧等待的受控回放不代表正常队列下的长尾。
 - **P4**：`zero-tax` 在切换后推进八帧再读图和内存。`audit_memory` 的 `topOwners` 只含前 20 项。正式关闭态要查最后使用 fence 与全部专属资源、调度和读回。
 - **ABBA**：A1 → B1 → B2 → A2。按 `roofline-ledger.mjs:68–71` 检查实际解析值与样本数；回归状态不等于净胜。核对同臂标定、逐段计时证据、真实消费和同条件图像。

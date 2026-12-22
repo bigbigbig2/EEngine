@@ -2,6 +2,9 @@
 // (docs/modules/M0-truth-and-roofline.md).
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { knownAnswers, validateAnswers } from "../../engine/tests/oracle/k-cal0-stream-gpu.mjs";
+import { CALIBRATION_PROTOCOL, deviceKey, validCalibration } from "../diagnostics/lib/device-calibration.mjs";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gate, parseParityArgs } from "../diagnostics/parity.mjs";
@@ -104,19 +107,57 @@ test("M0-4: dynamic-t1 supports concurrent combined-camera-box-light event and -
   assert.equal(args.seedCount, 8);
 });
 
+function fixtureCalibration() {
+  const adapter = { vendor: "fixture", architecture: "arch", device: "01", description: "synthetic" };
+  const chromeVersion = "test-v1";
+  const key = deviceKey({ adapter, chromeVersion, timestampQuery: true });
+  const clock = { name: adapter.description, available: true, smMHz: 1500, memMHz: 6000 };
+  return {
+    clock: { before: clock, after: clock, samples: [clock, clock] },
+    kernels: {
+      streamCopy: { medianMs: 1, bytesPerDispatch: 360000000, bandwidthGBps: 360 },
+      streamTriad: { medianMs: 1, bytesPerDispatch: 340000000, bandwidthGBps: 340 },
+      fp32Fma: { medianMs: 1, flopsPerDispatch: 6800000000, tflops: 6.8 },
+      pipeXu: { medianMs: 1, opsPerDispatch: 1700000000, gopsPs: 1700 }
+    },
+    status: "PASS", protocol: CALIBRATION_PROTOCOL, deviceKey: key, adapter, chromeVersion,
+    device: { features: ["timestamp-query"] }, quantized: false, tickGcdNs: "1", answers: knownAnswers(),
+    oracleSha256: createHash("sha256").update(readFileSync(resolve(ROOT, "engine/tests/oracle/k-cal0-stream-gpu.mjs"))).digest("hex"),
+    effectiveBandwidthGBps: 360, effectiveFp32Tflops: 6.8, effectiveXuGopsPs: 1700, verifiedAt: "2026-12-15T00:00:00Z"
+  };
+}
+
+test("R0.03: reject stale, unbound or overwritten K-CAL0 outputs independently", () => {
+  const calibration = fixtureCalibration();
+  const key = calibration.deviceKey;
+  assert.ok(validCalibration(calibration, key));
+  assert.equal(validCalibration({ ...calibration, effectiveBandwidthGBps: 900 }, key), false);
+  const wrongClock = structuredClone(calibration);
+  wrongClock.clock.samples[1].name = "other device";
+  assert.equal(validCalibration(wrongClock, key), false);
+  for (const field of ["copy", "triad", "fma", "xu"]) {
+    const corrupt = structuredClone(calibration);
+    corrupt.answers[field][1] += 0.25;
+    assert.throws(() => validateAnswers(corrupt.answers), new RegExp(field));
+    assert.equal(validCalibration(corrupt, key), false);
+  }
+  for (const override of [{ deviceKey: "wrong" }, { adapter: { ...calibration.adapter, device: "02" } },
+    { chromeVersion: "other" }, { device: { features: [] } }, { quantized: true }, { oracleSha256: null }]) {
+    assert.equal(validCalibration({ ...calibration, ...override }, key), false);
+  }
+  assert.equal(resolveGpuProfile(null, { kCal0: calibration }).calibrated, undefined);
+  assert.equal(resolveGpuProfile("unrecognized-2060-device").bandwidthGBps, null);
+  assert.equal(resolveGpuProfile({ bandwidthGBps: 100 }).texGtexelsPs, null);
+  assert.equal(resolveGpuProfile({ bandwidthGBps: 100 }).vramMiB, null);
+  assert.equal(deviceKey({ adapter: calibration.adapter, chromeVersion: "test-v1", timestampQuery: false }), null);
+});
+
 test("M0-5: Roofline K-CAL0 empirical calibration + Scope 394 Refl/SpatialPolish + calibrated SHaRC update", () => {
   const raw = resolveGpuProfile("rtx-2060-super");
   assert.equal(raw.bandwidthGBps, 448.0, "default theoretical peak preserved");
 
-  const cal = resolveGpuProfile("rtx-2060-super", {
-    kCal0: {
-      status: "PASS",
-      effectiveBandwidthGBps: 360.0,
-      effectiveFp32Tflops: 6.8,
-      effectiveXuGopsPs: 1700.0,
-      verifiedAt: "2026-12-15T00:00:00Z"
-    }
-  });
+  const kCal0 = fixtureCalibration();
+  const cal = resolveGpuProfile("rtx-2060-super", { kCal0, deviceKey: kCal0.deviceKey });
   assert.equal(cal.calibrated, true);
   assert.equal(cal.theoreticalBandwidthGBps, 448.0);
   assert.equal(cal.effectiveBandwidthGBps, 360.0);

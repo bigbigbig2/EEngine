@@ -1,5 +1,6 @@
 // Physical Hardware Roofline (T_floor, eta), P1-P4 lifecycle gates, Break-Even Cost Card, and Serial 4-Leg ABBA math.
 // Codifies `docs/performance/README.md` into deterministic, unit-tested executable rules with zero fixed-FPS caps.
+import { validCalibration } from "./device-calibration.mjs";
 import { clockInvalidReason } from "./gpu-clock.mjs";
 
 /** Raw GPU tick GCD at or above this is quantized (Chrome 100 µs, Dawn mask ≈ 65.5 µs); unquantized ticks reach 1 ns. */
@@ -70,48 +71,28 @@ export const GPU_PROFILES = Object.freeze({
   })
 });
 
-export function resolveGpuProfile(hint = null, { kCal0 = null } = {}) {
-  let base;
-  if (hint && typeof hint === "object" && typeof hint.bandwidthGBps === "number") {
-    base = {
-      id: hint.id ?? "custom",
-      name: hint.name ?? "Custom GPU",
-      arch: hint.arch ?? "Custom",
-      vramMiB: hint.vramMiB ?? 4096,
-      bandwidthGBps: hint.bandwidthGBps,
-      fp32Tflops: hint.fp32Tflops ?? 4.0,
-      fp16Tflops: hint.fp16Tflops ?? (hint.fp32Tflops ?? 4.0) * 2,
-      xuGopsPs: hint.xuGopsPs ?? (hint.fp32Tflops ?? 4.0) * 125.0,
-      texGtexelsPs: hint.texGtexelsPs ?? 120.0
-    };
-  } else {
-    const s = String(hint ?? "").toLowerCase();
-    if (s.includes("2060")) {
-      base = GPU_PROFILES["rtx-2060-super"];
-    } else if (s.includes("1650") || !s) {
-      base = GPU_PROFILES["gtx-1650-ti"];
-    } else if (GPU_PROFILES[s]) {
-      base = GPU_PROFILES[s];
-    } else {
-      base = GPU_PROFILES["gtx-1650-ti"];
-    }
+export function resolveGpuProfile(hint = null, { kCal0 = null, deviceKey = null } = {}) {
+  const name = typeof hint === "string" ? hint.trim().toLowerCase() : "";
+  const legacy = Object.values(GPU_PROFILES).find((profile) =>
+    [profile.id, profile.name.toLowerCase(), profile.name.toLowerCase().replace("nvidia geforce ", "").replace(" mobile", ""),
+      profile.name.toLowerCase().replace(" mobile", "")].includes(name));
+  const base = hint && typeof hint === "object" ? hint : legacy ?? { id: "unknown", name: "Uncalibrated device" };
+  const rates = {};
+  for (const field of ["bandwidthGBps", "fp32Tflops", "fp16Tflops", "xuGopsPs", "texGtexelsPs", "vramMiB"]) {
+    rates[field] = Number.isFinite(base[field]) && base[field] > 0 ? base[field] : null;
   }
-  const cal = kCal0 ?? (hint && typeof hint === "object" ? hint.kCal0 ?? null : null);
-  if (cal && cal.status === "PASS" && typeof cal.effectiveBandwidthGBps === "number" && cal.effectiveBandwidthGBps > 0) {
-    return {
-      ...base,
-      calibrated: true,
-      theoreticalBandwidthGBps: base.bandwidthGBps,
-      effectiveBandwidthGBps: cal.effectiveBandwidthGBps,
-      bandwidthCeilingRatio: +(cal.effectiveBandwidthGBps / base.bandwidthGBps).toFixed(4),
-      effectiveFp32Tflops:
-        typeof cal.effectiveFp32Tflops === "number" && cal.effectiveFp32Tflops > 0 ? cal.effectiveFp32Tflops : base.fp32Tflops,
-      effectiveXuGopsPs:
-        typeof cal.effectiveXuGopsPs === "number" && cal.effectiveXuGopsPs > 0 ? cal.effectiveXuGopsPs : base.xuGopsPs,
-      kCal0VerifiedAt: cal.verifiedAt ?? null
-    };
-  }
-  return base;
+  const profile = { id: base.id ?? "custom", name: base.name ?? "Custom GPU", arch: base.arch ?? null, ...rates };
+  const key = deviceKey ?? base.deviceKey;
+  const calibration = kCal0 ?? base.kCal0;
+  if (!validCalibration(calibration, key)) return profile;
+  return {
+    ...profile, calibrated: true, deviceKey: key, kCal0: calibration,
+    theoreticalBandwidthGBps: rates.bandwidthGBps,
+    effectiveBandwidthGBps: calibration.effectiveBandwidthGBps,
+    effectiveFp32Tflops: calibration.effectiveFp32Tflops,
+    effectiveXuGopsPs: calibration.effectiveXuGopsPs,
+    kCal0VerifiedAt: calibration.verifiedAt ?? null
+  };
 }
 
 /**
@@ -1446,7 +1427,7 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
   const p95Ms = scope.p95Ms ?? scope.p95 ?? p50Ms;
   const p99Ms = scope.p99Ms ?? scope.p99 ?? p95Ms;
 
-  if (!rule) {
+  if (!rule || !(gpuProfile.effectiveBandwidthGBps ?? gpuProfile.bandwidthGBps)) {
     return {
       key,
       owner: scope.owner ?? null,
@@ -1467,9 +1448,12 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
   const dramBytes = w.readBytes + w.writeBytes;
   // M0 K-CAL0: use empirical STREAM-WGSL effective bandwidth when calibrated, else theoretical peak.
   const bwDenom = (gpuProfile.effectiveBandwidthGBps ?? gpuProfile.bandwidthGBps) * 1e9;
-  const aluDenom = (gpuProfile.effectiveFp32Tflops ?? gpuProfile.fp32Tflops) * 1e12;
-  const xuDenom = (gpuProfile.effectiveXuGopsPs ?? gpuProfile.xuGopsPs ?? gpuProfile.fp32Tflops * 125.0) * 1e9;
-  const texDenom = (gpuProfile.texGtexelsPs ?? 96) * 1e9;
+  const aluRate = gpuProfile.effectiveFp32Tflops ?? gpuProfile.fp32Tflops;
+  const xuRate = gpuProfile.effectiveXuGopsPs ?? gpuProfile.xuGopsPs;
+  const missingRates = [!aluRate && w.flops && "alu", !xuRate && w.xuOps && "xu", !gpuProfile.texGtexelsPs && w.texels && "texture"].filter(Boolean);
+  const aluDenom = aluRate ? aluRate * 1e12 : Infinity;
+  const xuDenom = xuRate ? xuRate * 1e9 : Infinity;
+  const texDenom = gpuProfile.texGtexelsPs ? gpuProfile.texGtexelsPs * 1e9 : Infinity;
   const tBwMs = (dramBytes / bwDenom) * 1e3;
   const tAluMs = ((w.flops ?? 0) / aluDenom) * 1e3;
   const tXuMs = ((w.xuOps ?? 0) / xuDenom) * 1e3;
@@ -1494,7 +1478,7 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
     bottleneck = "Texture-bound";
   }
 
-  const rawEta = p50Ms > 1e-6 ? tFloorMs / p50Ms : null;
+  const rawEta = p50Ms > 1e-6 && !missingRates.length ? tFloorMs / p50Ms : null;
   const status =
     rawEta === null
       ? "idle"
@@ -1509,6 +1493,7 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
     owner: scope.owner ?? null,
     name: scope.name,
     modeled: true,
+    missingRates,
     activeElements: w.activeElements,
     unit: w.unit,
     readMiB: round(w.readBytes / 1048576, 3),
@@ -1516,18 +1501,18 @@ export function computeScopeRoofline(scope, gpuProfile, viewportCtx) {
     dramMiB: round(dramBytes / 1048576, 3),
     gflops: round((w.flops ?? 0) / 1e9, 4),
     tBwMs: round(tBwMs, 4),
-    tAluMs: round(tAluMs, 4),
-    tXuMs: round(tXuMs, 4),
-    tTexMs: round(tTexMs, 4),
+    tAluMs: aluRate ? round(tAluMs, 4) : null,
+    tXuMs: xuRate ? round(tXuMs, 4) : null,
+    tTexMs: gpuProfile.texGtexelsPs ? round(tTexMs, 4) : null,
     tFloorMs: round(tFloorMs, 4),
     p50Ms: round(p50Ms, 4),
     p95Ms: round(p95Ms, 4),
     p99Ms: round(p99Ms, 4),
     eta: rawEta !== null ? round(rawEta, 4) : null,
     etaPct: rawEta !== null ? round(rawEta * 100, 1) : null,
-    wasteMs: p50Ms > 0 ? round(Math.max(0, p50Ms - tFloorMs), 4) : 0,
-    bottleneck,
-    status,
+    wasteMs: missingRates.length ? null : round(Math.max(0, p50Ms - tFloorMs), 4),
+    bottleneck: missingRates.length ? "partial lower bound" : bottleneck,
+    status: missingRates.length ? "UNCOVERED" : status,
     note: w.note
   };
 }
@@ -1609,7 +1594,8 @@ export function evaluateSteadyRoofline({
   const modeledTimeCoverage = totalScopeSumMs > 0 ? modeledMeasuredSumMs / totalScopeSumMs : 1.0;
   const unattrP50 = capture.gpuUnattributedMs?.p50 ?? Math.max(0, cmdP50 - prodP50);
   const unattributedFraction = cmdP50 > 0 ? unattrP50 / cmdP50 : 0;
-  const modeledEta = modeledMeasuredSumMs > 0 ? modeledFloorSumMs / modeledMeasuredSumMs : null;
+  const incompleteRates = scopes.some((scope) => scope.missingRates?.length) || !modeledMeasuredSumMs;
+  const modeledEta = !incompleteRates && modeledMeasuredSumMs > 0 ? modeledFloorSumMs / modeledMeasuredSumMs : null;
 
   const fgSummary = frameGraph?.available ? frameGraph.summary : null;
   const deadResources = fgSummary?.deadOrSingleUseResourceCount ?? 0;
@@ -1639,7 +1625,7 @@ export function evaluateSteadyRoofline({
   };
 
   return {
-    status: Object.values(checks).every(Boolean) ? "PASS" : "FAIL",
+    status: !Object.values(checks).every(Boolean) ? "FAIL" : incompleteRates ? "UNCOVERED" : "PASS",
     gpu: profile,
     viewport: ctx,
     frame: {
