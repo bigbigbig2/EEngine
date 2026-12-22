@@ -22,7 +22,7 @@ import { contentHash } from "../../engine/tools/asset-compiler-store.mjs";
 import { renderingDependencyHash } from "./lib/evidence-set.mjs";
 import { CACHE_PROTOCOL, checkT2Manifest, frameFile, readT2Frame, renderingKeys } from "./lib/reference-cache.mjs";
 import { rendererSnapshot } from "./lib/device-calibration.mjs";
-import { resamplePlane } from "./lib/resample.mjs";
+import { resamplePlane, resampleUint32Nearest } from "./lib/resample.mjs";
 import { combineT1SeedEnsemble, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { accumulate, setT2, settleT2, t2Set } from "./oracles/t2-reference.mjs";
 
@@ -175,22 +175,6 @@ async function waitPreparedAtFrozenTime(session, adapter, { timeoutMs = 20_000 }
   throw new Error(`video-parity: renderer did not produce prepared audit products within ${timeoutMs} ms at frozen time`);
 }
 
-function resampleUint32Nearest(src, srcW, srcH, dstW, dstH) {
-  if (!src) return null;
-  if (srcW === dstW && srcH === dstH) return Uint32Array.from(src);
-  const out = new Uint32Array(dstW * dstH);
-  for (let y = 0; y < dstH; y++) {
-    const sy = Math.min(srcH - 1, Math.floor(((y + 0.5) * srcH) / dstH));
-    const sRow = sy * srcW;
-    const dRow = y * dstW;
-    for (let x = 0; x < dstW; x++) {
-      const sx = Math.min(srcW - 1, Math.floor(((x + 0.5) * srcW) / dstW));
-      out[dRow + x] = src[sRow + sx];
-    }
-  }
-  return out;
-}
-
 function encodeMaskRgba(mask, width, height) {
   const rgba = new Uint8Array(width * height * 4);
   for (let i = 0; i < width * height; i++) {
@@ -341,6 +325,13 @@ async function main() {
       const ch = await captureChannels(session, [liveHdrChannel, "depth_linear", "velocity", "instance_id"], { float32: false });
       const liveHdr = ch[liveHdrChannel];
       if (!liveHdr?.available) throw new Error(`video-parity: channel ${liveHdrChannel} unavailable (${liveHdr?.reason ?? "unknown"})`);
+      if (!ch.instance_id?.words || !ch.depth_linear?.available || !ch.velocity?.available || ch.velocity.stride !== 4 ||
+          (f > 0 && (liveHdr.width !== outW || liveHdr.height !== outH))) throw new Error("invalid motion support at frame " + f);
+      const view = liveHdr.meta.viewFrame;
+      const scaleCut = f > 0 && scaleTimeline[f] !== scaleTimeline[f - 1];
+      if (!Number.isSafeInteger(view) || (f > 0 && (view <= liveSeq[f - 1].view || (!scaleCut && view !== liveSeq[f - 1].view + 1)))) {
+        throw new Error("non-contiguous live view at " + f);
+      }
       const r5Tel = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?.inspectAuditProducts?.()?.separateTranslucency ?? null);
       if (r5Tel) r5TelemetryTimeline.push({ frame: f, ...r5Tel });
       outW = liveHdr.width;
@@ -362,12 +353,12 @@ async function main() {
         : null;
       const tag = String(f).padStart(3, "0");
       writeFileSync(join(framesDir, `f${tag}_engine.png`), encodePng(outW, outH, display.apply(hdr, outW, outH)));
-      liveSeq.push({ frame: f, hdr, dist, velocity, velocityValid, instanceId });
+      liveSeq.push({ frame: f, view, cut: scaleCut, hdr, dist, velocity, velocityValid, instanceId });
     }
     if (usePostTranslucency || args.domain === "taa-output") {
       await session.ecp("visual", "clear_capture_taps", {});
     }
-    const liveShimmer = detectMotionShimmer({ width: outW, height: outH, frames: liveSeq });
+    const liveShimmer = detectMotionShimmer({ width: outW, height: outH, frames: liveSeq }, { exposure: display.lockedExposure });
 
     const t2Channel = usePostTranslucency ? "post_translucency_hdr" : "pre_taa_hdr";
     const perFrameSharpness = [];
@@ -413,7 +404,7 @@ async function main() {
         const buf = readT2Frame(args.reuseT2, meta.files[f], outW * outH * 12);
         const refHdr = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4).slice();
         writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
-        refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, velocityValid: liveSeq[f].velocityValid, instanceId: liveSeq[f].instanceId });
+        refSeq.push({ frame: f, cut: liveSeq[f].cut, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, velocityValid: liveSeq[f].velocityValid, instanceId: liveSeq[f].instanceId });
 
         const prevFrame = f > 0 ? liveSeq[f - 1] : null;
         const disocc = disocclusionBand(outW, outH, liveSeq[f].dist, liveSeq[f].velocity, {
@@ -437,9 +428,9 @@ async function main() {
         }
         const sh = detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band });
         const shMove =
-          steadyMoveMask && steadyMoveCount >= 256
+          f > 0 && !liveSeq[f].cut && steadyMoveMask && steadyMoveCount > 0
             ? detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band, includeMask: steadyMoveMask })
-            : sh;
+            : null;
         perFrameSharpness.push({
           frame: f,
           maxVelocityPx,
@@ -448,7 +439,7 @@ async function main() {
           steadyMoveFraction: +(steadyMoveCount / Math.max(1, outW * outH)).toFixed(5),
           sharpRatioMedian: sh.metrics.sharpRatioMedian,
           sharpRatioP10: sh.metrics.sharpRatioP10,
-          steadyMoveSharpMedian: shMove.metrics.sharpRatioMedian
+          steadyMoveSharpMedian: shMove?.metrics.sharpRatioMedian ?? null
         });
       }
     } else {
@@ -500,7 +491,7 @@ async function main() {
         writeFileSync(join(args.saveT2, frameFile(f)), bytes);
       }
       writeFileSync(join(framesDir, `f${tag}_ref.png`), encodePng(outW, outH, display.apply(refHdr, outW, outH)));
-      refSeq.push({ frame: f, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, velocityValid: liveSeq[f].velocityValid, instanceId: liveSeq[f].instanceId });
+      refSeq.push({ frame: f, cut: liveSeq[f].cut, hdr: refHdr, dist: liveSeq[f].dist, velocity: liveSeq[f].velocity, velocityValid: liveSeq[f].velocityValid, instanceId: liveSeq[f].instanceId });
 
       // V2: True physical reprojection depth + ID disocclusion mask; moving foreground stays in steady-motion zone!
       const prevFrame = f > 0 ? liveSeq[f - 1] : null;
@@ -526,9 +517,9 @@ async function main() {
       }
       const sh = detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band });
       const shMove =
-        steadyMoveMask && steadyMoveCount >= 256
+        f > 0 && !liveSeq[f].cut && steadyMoveMask && steadyMoveCount > 0
           ? detectSharpness({ width: outW, height: outH, live: liveSeq[f].hdr, settled: refHdr, band, includeMask: steadyMoveMask })
-          : sh;
+          : null;
       perFrameSharpness.push({
         frame: f,
         maxVelocityPx,
@@ -537,7 +528,7 @@ async function main() {
         steadyMoveFraction: +(steadyMoveCount / Math.max(1, outW * outH)).toFixed(5),
         sharpRatioMedian: sh.metrics.sharpRatioMedian,
         sharpRatioP10: sh.metrics.sharpRatioP10,
-        steadyMoveSharpMedian: shMove.metrics.sharpRatioMedian
+        steadyMoveSharpMedian: shMove?.metrics.sharpRatioMedian ?? null
       });
 
       if (args.cyclesEvery > 0 && f % args.cyclesEvery === 0) {
@@ -586,7 +577,8 @@ async function main() {
     }
     await setT2(session, t2, false, { postTranslucency: usePostTranslucency });
     }
-    const refShimmer = detectMotionShimmer({ width: outW, height: outH, frames: refSeq });
+    const difference = (left, right) => Number.isFinite(left) && Number.isFinite(right) ? +(left - right).toFixed(4) : null;
+    const refShimmer = detectMotionShimmer({ width: outW, height: outH, frames: refSeq }, { exposure: display.lockedExposure });
 
     await session.close().catch(() => {});
     session = null;
@@ -672,6 +664,7 @@ async function main() {
       keyframes,
       referenceDomain: "T2",
       motionSupport: "live-paired-not-independent",
+      submittedViews: liveSeq.map(row => row.view),
       cyclesTier: args.cyclesEvery ? (args.cyclesJudge && args.cyclesSamples >= 1024 ? "judge-request" : "iterative") : null,
       dynamics: dynamicsPatch,
       fps: args.fps,
@@ -703,8 +696,8 @@ async function main() {
       motionShimmer: {
         engine: liveShimmer.metrics,
         reference: refShimmer.metrics,
-        excessLog2Rms: +(liveShimmer.metrics.shimmerLog2Rms - refShimmer.metrics.shimmerLog2Rms).toFixed(4),
-        excessSignFlipRate: +(liveShimmer.metrics.signFlipRate - refShimmer.metrics.signFlipRate).toFixed(4)
+        excessLog2Rms: difference(liveShimmer.metrics.shimmerLog2Rms, refShimmer.metrics.shimmerLog2Rms),
+        excessSignFlipRate: difference(liveShimmer.metrics.signFlipRate, refShimmer.metrics.signFlipRate)
       },
       sharpnessFormula: "linear-sqrt-laplacian",
       sharpnessTimeline: perFrameSharpness,

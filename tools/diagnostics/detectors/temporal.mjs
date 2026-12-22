@@ -208,12 +208,12 @@ export function detectTemporalError({ width, height, live, settled, band = null,
   return {
     metrics: {
       evalPx,
-      errAreaFraction: round(evalPx ? errPx / evalPx : 0, 5),
+      errAreaFraction: evalPx ? round(errPx / evalPx, 5) : null,
       maxComponentPx: comps[0]?.area ?? 0,
       smearMaxComponentPx: findings.filter((f) => f.kind === "temporal-smear").reduce((m, f) => Math.max(m, f.score), 0),
-      lumaErrP99: round(percentile(lumaVals, 99)),
-      chromaErrP99: round(percentile(chromaVals, 99)),
-      disocclusionErrFraction: round(bandPx ? bandErrPx / bandPx : 0, 5)
+      lumaErrP99: lumaVals.length ? round(percentile(lumaVals, 99)) : null,
+      chromaErrP99: chromaVals.length ? round(percentile(chromaVals, 99)) : null,
+      disocclusionErrFraction: bandPx ? round(bandErrPx / bandPx, 5) : null
     },
     findings,
     maps: { mask, bandErr, dL, dC },
@@ -275,8 +275,8 @@ export function detectSharpness({ width, height, live, settled, band = null, inc
     metrics: {
       formula: "linear-sqrt-laplacian",
       tiles: ratios.length,
-      sharpRatioP10: round(percentile(ratios, 10)),
-      sharpRatioMedian: round(percentile(ratios, 50))
+      sharpRatioP10: ratios.length ? round(percentile(ratios, 10)) : null,
+      sharpRatioMedian: ratios.length ? round(percentile(ratios, 50)) : null
     },
     findings: tiles.slice(0, Math.min(o.maxFindings, 6)).map((t) => ({ kind: "motion-blur", score: round(t.r), bbox: t.bbox, detail: { sharpRatio: round(t.r) } }))
   };
@@ -316,7 +316,7 @@ export function convergenceCurve(checkpoints, settled, width, height, band = nul
     const m = detectTemporalError({ width, height, live: hdr, settled, band, exposure }, options).metrics;
     return { frame, errAreaFraction: m.errAreaFraction, lumaErrP99: m.lumaErrP99 };
   });
-  const hit = curve.find((c) => c.errAreaFraction <= epsilon);
+  const hit = curve.find((c) => Number.isFinite(c.errAreaFraction) && c.errAreaFraction <= epsilon);
   return { metrics: { framesToConverge: hit ? hit.frame : -1, convergedWithin: curve[curve.length - 1]?.frame ?? 0, epsilon }, curve };
 }
 
@@ -395,6 +395,11 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
   };
   if (!Array.isArray(frames) || frames.length < 3) throw new Error("detectMotionShimmer needs >= 3 frames");
   const n = width * height, T = frames.length;
+  for (const [index, frame] of frames.entries()) {
+    if (frame.hdr?.length !== n * 3 || frame.velocity?.length !== n * 2 || frame.dist?.length !== n ||
+        (frame.velocityValid && frame.velocityValid.length !== n) || (frame.instanceId && frame.instanceId.length !== n) ||
+        (frame.frame !== undefined && frame.frame !== index)) throw new Error("invalid temporal support at frame " + index);
+  }
   const exposure = options.exposure ?? referenceExposure(frames[0].hdr);
   const lums = frames.map((f) => displayPlanes(f.hdr, exposure).lum);
 
@@ -460,9 +465,11 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
   const allAbsDeltas = [];
   const allAbsLumDeltas = [];
   const movingAbsLumDeltas = [];
+  let movingPairs = 0;
 
   for (let t = 1; t < T; t++) {
     const cur = frames[t], prv = frames[t - 1];
+    if (cur.cut) { prevDelta.fill(NaN); continue; }
     const band =
       cur.dist && cur.velocity
         ? disocclusionBand(width, height, cur.dist, cur.velocity, {
@@ -499,10 +506,12 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
         countValid[i]++;
         totalSq += sq;
         totalPairs++;
+        const moving = Math.hypot(vx, vy) >= 0.05;
+        if (moving) movingPairs++;
         if ((i + t) % 5 === 0) {
           allAbsDeltas.push(Math.abs(dLog));
           allAbsLumDeltas.push(absLumDelta);
-          if (Math.hypot(vx, vy) >= 0.05) {
+          if (moving) {
             movingAbsLumDeltas.push(absLumDelta);
           }
         }
@@ -536,12 +545,13 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
     metrics: {
       frames: T,
       evaluatedPairs: totalPairs,
-      movingPairs: movingAbsLumDeltas.length,
-      shimmerLog2Rms: round(totalPairs ? Math.sqrt(totalSq / totalPairs) : 0, 4),
-      shimmerP99Log2: round(percentile(allAbsDeltas, 99), 4),
-      flickerP99: round(percentile(allAbsLumDeltas, 99), 4),
-      movingFlickerP99: round(percentile(movingAbsLumDeltas.length ? movingAbsLumDeltas : allAbsLumDeltas, 99), 4),
-      signFlipRate: round(flipOpportunities ? flipCount / flipOpportunities : 0, 4),
+      movingPairs,
+      movingPercentileSamples: movingAbsLumDeltas.length,
+      shimmerLog2Rms: totalPairs ? round(Math.sqrt(totalSq / totalPairs), 4) : null,
+      shimmerP99Log2: allAbsDeltas.length ? round(percentile(allAbsDeltas, 99), 4) : null,
+      flickerP99: allAbsLumDeltas.length ? round(percentile(allAbsLumDeltas, 99), 4) : null,
+      movingFlickerP99: movingAbsLumDeltas.length ? round(percentile(movingAbsLumDeltas, 99), 4) : null,
+      signFlipRate: flipOpportunities ? round(flipCount / flipOpportunities, 4) : null,
       hotspotPx,
       hotspotFraction: round(hotspotPx / n, 5),
       hotspotMaxComponentPx: comps[0]?.area ?? 0
@@ -559,4 +569,78 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
 function round(v, d = 3) {
   const k = 10 ** d;
   return Math.round(v * k) / k;
+}
+
+function edgeMoments(plane, start, width) {
+  const floor = plane[start], range = plane[start + width - 1] - floor;
+  if (!range) return null;
+  let center = 0, second = 0, variation = 0;
+  for (let offset = 1; offset < width; offset++) {
+    const gradient = (plane[start + offset] - plane[start + offset - 1]) / range;
+    center += gradient * offset;
+    second += gradient * offset * offset;
+    variation += Math.abs(gradient);
+  }
+  return { center, spread: Math.max(0, second - center * center), ringing: Math.max(0, variation - 1) };
+}
+
+export function temporalWitness({ width, height, frames, mask, edgeRow, tolerance }) {
+  const count = width * height;
+  const invalid = reason => ({ status: "INVALID", reason });
+  if (![width, height].every(value => Number.isSafeInteger(value) && value > 0) || !Array.isArray(frames) || frames.length < 3 ||
+      (mask && mask.length !== count) || (edgeRow !== undefined && (!Number.isSafeInteger(edgeRow) || edgeRow < 0 || edgeRow >= height))) {
+    return invalid("invalid grid or sequence");
+  }
+  const keys = ["alternation", "trail", "jitter", "spread", "ringing"];
+  if (tolerance && keys.some(key => !Number.isFinite(tolerance[key]) || tolerance[key] < 0)) return invalid("incomplete calibration");
+  const peaks = Object.fromEntries(keys.map(key => [key, null]));
+  const observe = (kind, score, frame, index) => {
+    if (!peaks[kind] || score > peaks[kind].score) peaks[kind] = { score, frame, pixel: [index % width, Math.floor(index / width)] };
+  };
+  let support = 0, edges = 0, contrast = 0, positionSq = 0;
+  let minOffset = Infinity, maxOffset = -Infinity;
+  for (const [index, row] of frames.entries()) {
+    if (row.frame !== index || row.domain !== frames[0].domain || !row.domain || row.live?.length !== count ||
+        row.reference?.length !== count || row.referenceFrame !== index) return invalid("broken frame/domain at " + index);
+    const before = frames[index - 1], earlier = frames[index - 2];
+    for (let pixel = 0; pixel < count; pixel++) {
+      if (mask && !mask[pixel]) continue;
+      if (!Number.isFinite(row.live[pixel]) || !Number.isFinite(row.reference[pixel])) return invalid("nonfinite sample");
+      support++;
+      if (!before || row.cut) continue;
+      const error = row.live[pixel] - row.reference[pixel];
+      const previous = before.live[pixel] - before.reference[pixel];
+      const change = row.reference[pixel] - before.reference[pixel];
+      if (change !== 0) {
+        contrast++;
+        observe("trail", Math.max(0, -error / change), index, pixel);
+      }
+      if (earlier && !before.cut) {
+        const delta = error - previous;
+        const prior = previous - (earlier.live[pixel] - earlier.reference[pixel]);
+        observe("alternation", delta * prior < 0 ? Math.min(Math.abs(delta), Math.abs(prior)) : 0, index, pixel);
+      }
+    }
+    if (edgeRow === undefined) continue;
+    const start = edgeRow * width;
+    if (mask && mask.subarray(start, start + width).some(value => !value)) continue;
+    const reference = edgeMoments(row.reference, start, width);
+    if (!reference) continue;
+    const live = edgeMoments(row.live, start, width);
+    if (!live) return invalid("lost reference edge");
+    edges++;
+    const offset = live.center - reference.center;
+    positionSq += offset ** 2;
+    minOffset = Math.min(minOffset, offset);
+    maxOffset = Math.max(maxOffset, offset);
+    const pixel = start + Math.min(width - 1, Math.max(0, Math.floor(reference.center)));
+    observe("jitter", Math.abs(offset), index, pixel);
+    observe("spread", Math.max(0, live.spread - reference.spread), index, pixel);
+    observe("ringing", Math.max(0, live.ringing - reference.ringing), index, pixel);
+  }
+  const findings = tolerance ? keys.filter(key => peaks[key] && peaks[key].score > tolerance[key]) : [];
+  const status = !support || (edgeRow !== undefined && !edges) ? "UNCOVERED" : !tolerance ? "UNSCORED" :
+    findings.length ? "FAIL" : "MEASURED";
+  return { status, support, contrast, edges, peaks, findings, rmsPx: edges ? Math.sqrt(positionSq / edges) : null,
+    peakToPeakPx: edges ? maxOffset - minOffset : null };
 }

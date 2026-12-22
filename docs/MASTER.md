@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.07a](design/eengine-universal-runbook.md#r007a) | IN_PROGRESS | R0.07 | 同帧账 16 项、GI 分段/计数、SSR 四腿与 K13 | 校正空支持和跨域借分，注入闪糊抖拖影负控 |
+| [R0.07b](design/eengine-universal-runbook.md#r007b) | IN_PROGRESS | R0.07a | 动态检测器与既有回归 27 项通过 | 保留最坏序列和跨层最早异常，不按后级峰值归因 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,6 +35,7 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
+- R0.07a：工具口径已核对。diagnostics-temporal 15、card-i-tsr-b-gsr1 3、diagnostics-velocity 4、diagnostics-upgrade 5 与 Python AST 通过。去运动区域借全屏、空支持零分；查实际提交序号、透明遥测、遮挡覆盖。合成固定线性片检测单像素/8×8 闪、拖尾、0.125 px 抖与单帧错位、糊和振铃。零容差仅用于精确合成，实景未标定不签画质。
 - R0.07：工具口径已核对。短探针 4、gpu-frame-timing 5、gpu-queue-evidence 3、devtools-intervals 4 通过。.local/validation/short-bench/quick-1797931036473.json：640×360 中庭普通/分段/普通 6 帧，条件一致、union≤command，GI 17 段。重导航 112.658s → 同页 44.498s（准备 42.668s），不签性能收益。quick-1797931100193.json 两帧间接组末次 3/2，abba-1797931184266.json 核 SSR 184 开关，历史代不同仅定位。复算收据追加 validity 后以 CPU 负控验证，旧版收据不兼容。K13 .local/validation/R0.07/taps.json：256×192 物理蓝 0.44775，TAA 蓝 0，开雨前后显示差异像素 0→11442，关闭暂存 0。源元数据、天空及 OCIO 缺口见 R0.06a。
 - 扩展检查 diagnostics-reference-cost.test.mjs 有 2 个既有失败：roofline-model.mjs:206 的 GI 列表 10 段与测试 13 段不一致（65.691/74.282 MiB）；目录 389 仍在但运行时无独立 ShadeScreen。留 R0.08 按真实 dispatch 解决，不放宽断言。
 - 额外测试未全绿：renderer-product-release 的旧用例写死 32，StreamingCamera.ts:82 现为 512；renderer-submission-count 另有两个已登记旧失败（模拟观察缺 scene.volumetrics）。未改旧断言。

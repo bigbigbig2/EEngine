@@ -9,7 +9,7 @@
 import { join } from "node:path";
 import { captureChannels, pick } from "./browser/session.mjs";
 import { attributeTemporalRegion, convergenceCurve, detectFlicker, detectMotionShimmer, detectSharpness, detectTemporalError, disocclusionBand } from "./detectors/temporal.mjs";
-import { resamplePlane } from "./lib/resample.mjs";
+import { resamplePlane, resampleUint32Nearest } from "./lib/resample.mjs";
 import { writeTemporalCrop, writeTemporalOverview } from "./report.mjs";
 
 const TERM_PLANES = ["term_total", "term_diff_ind", "term_spec_ind", "term_local", "term_sun"];
@@ -26,7 +26,7 @@ export async function captureTemporalPlanes(session, width, height) {
     if (c.width === width && c.height === height) return raw;
     resampled.push(`${name}(${c.width}x${c.height}->${width}x${height})`);
     const scaleValues = scaleVelocity ? [width / c.width, height / c.height] : null;
-    return resamplePlane(raw, c.width, c.height, width, height, comps.length, { mode: "bilinear", scaleValues });
+    return resamplePlane(raw, c.width, c.height, width, height, comps.length, { mode: scaleVelocity ? "nearest" : "bilinear", scaleValues });
   };
 
   // Use term_total when lighting-terms capture was armed on the rendered frame (non-zero energy or available with
@@ -71,7 +71,7 @@ export function analyzeTemporalPair(live, settled, outDir, { baselineHdr = null,
     return;
   }
   const { width, height } = L;
-  const { band, maxVelocityPx } = disocclusionBand(width, height, L.dist, L.temporal.velocity, options);
+  const { band, maxVelocityPx, mode } = disocclusionBand(width, height, L.dist, L.temporal.velocity, options);
   const te = detectTemporalError({ width, height, live: L.hdr, settled: S.hdr, band }, options);
   const sharp = detectSharpness({ width, height, live: L.hdr, settled: S.hdr, band, exposure: te.exposure }, options);
   live.metrics.temporal = te.metrics;
@@ -83,7 +83,8 @@ export function analyzeTemporalPair(live, settled, outDir, { baselineHdr = null,
   for (const f of findings) owners[f.attribution.owner] = (owners[f.attribution.owner] ?? 0) + f.score;
   const dominant = Object.entries(owners).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
   live.temporal = {
-    status: "VALID",
+    status: te.metrics.evalPx ? "VALID" : "UNCOVERED",
+    reprojection: mode,
     source: L.temporal.source,
     resampledPlanes: L.temporal.resampled,
     maxVelocityPx,
@@ -127,18 +128,17 @@ export async function runMotionShimmer(session, adapter, { width, height, frames
   const seq = [];
   for (let k = 0; k < frames; k++) {
     await adapter.stepRealtime(session, 1, driver, 1 / 60);
-    const ch = await captureChannels(session, ["linear_hdr", "depth_linear", "velocity"], { float32: false });
-    if (!ch.linear_hdr?.available) break;
+    const ch = await captureChannels(session, ["linear_hdr", "depth_linear", "velocity", "instance_id"], { float32: false });
+    if (!ch.linear_hdr?.available || !ch.depth_linear?.available || !ch.velocity?.available || !ch.instance_id?.words ||
+        ch.linear_hdr.width !== width || ch.linear_hdr.height !== height || ch.velocity.stride < 3) throw new Error("missing temporal channels at frame " + k);
     const hdr = pick(ch.linear_hdr, [0, 1, 2]);
-    const rawDist = ch.depth_linear?.available ? pick(ch.depth_linear, [0]) : null;
-    const dist = rawDist ? resamplePlane(rawDist, ch.depth_linear.width, ch.depth_linear.height, width, height, 1) : null;
-    const rawVel = ch.velocity?.available ? pick(ch.velocity, [0, 1]) : null;
-    const velocity = rawVel
-      ? resamplePlane(rawVel, ch.velocity.width, ch.velocity.height, width, height, 2, {
-          scaleValues: [width / ch.velocity.width, height / ch.velocity.height]
-        })
-      : null;
-    seq.push({ hdr, dist, velocity });
+    const { velocity: motion, depth_linear: depth, instance_id: ids } = ch;
+    const dist = resamplePlane(pick(depth, [0]), depth.width, depth.height, width, height, 1, { mode: "nearest" });
+    const velocity = resamplePlane(pick(motion, [0, 1]), motion.width, motion.height, width, height, 2,
+      { mode: "nearest", scaleValues: [width / motion.width, height / motion.height] });
+    const velocityValid = resamplePlane(pick(motion, [2]), motion.width, motion.height, width, height, 1, { mode: "nearest" });
+    const instanceId = resampleUint32Nearest(ids.words, ids.width, ids.height, width, height);
+    seq.push({ frame: k, hdr, dist, velocity, velocityValid, instanceId });
   }
   if (seq.length < 3) return null;
   return detectMotionShimmer({ width, height, frames: seq }, options);

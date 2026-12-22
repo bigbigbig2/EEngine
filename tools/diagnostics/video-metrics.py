@@ -267,7 +267,12 @@ def score_directory(root, compare_1x_dir=None):
     frames_dir = os.path.join(root, "frames")
     n_frames = int(summary.get("frames", 0))
     fps = float(summary.get("fps", 60))
-    sharp_tl = {int(x["frame"]): x for x in summary.get("sharpnessTimeline", [])}
+    sharp_rows = summary.get("sharpnessTimeline", [])
+    if n_frames < 3 or not np.isfinite(fps) or fps <= 0:
+        raise ValueError("invalid frame count or cadence")
+    if sharp_rows and [row.get("frame") for row in sharp_rows] != list(range(n_frames)):
+        raise ValueError("broken sharpness timeline")
+    sharp_tl = {int(x["frame"]): x for x in sharp_rows}
     sharp_is_linear = summary.get("sharpnessFormula") == "linear-sqrt-laplacian"
     def _to_linear_sharp(val):
         if val is None:
@@ -288,12 +293,16 @@ def score_directory(root, compare_1x_dir=None):
         ref = load_rgb(os.path.join(frames_dir, f"f{tag}_ref.png"))
         if eng is None or ref is None:
             raise RuntimeError(f"missing f{tag}_engine.png or f{tag}_ref.png in {frames_dir}")
+        if eng.shape != ref.shape or (eng_list and eng.shape != eng_list[0].shape):
+            raise ValueError(f"mismatched comparison grid at {f}")
         fl, err, heat = flip_frame_detailed(ref, eng)
         loc, band = lm.local_stats(err, ref, test_rgb=eng, thresholds=None, with_bootstrap=False)
         err_list.append(err)
         heat_list.append(heat)
         band_list.append(band)
         disocc_img = load_rgb(os.path.join(frames_dir, f"f{tag}_disocc.png"))
+        if disocc_img is not None and disocc_img.shape[:2] != err.shape:
+            raise ValueError(f"invalid disocclusion grid at {f}")
         disocc_masks.append((disocc_img[..., 0] > 127) if disocc_img is not None else None)
         write_jpg(os.path.join(frames_dir, f"f{tag}_engine.jpg"), eng)
         write_jpg(os.path.join(frames_dir, f"f{tag}_ref.jpg"), ref)
@@ -419,8 +428,8 @@ def score_directory(root, compare_1x_dir=None):
             disocc_errs.append(err_list[f][dm])
     disocc_all = np.concatenate(disocc_errs) if disocc_errs else None
     steady_sharps = [
-        _to_linear_sharp(sharp_tl.get(f, {}).get("steadyMoveSharpMedian", sharp_tl.get(f, {}).get("sharpRatioMedian")))
-        for f in range(n_frames)
+        _to_linear_sharp(sharp_tl.get(f, {}).get("steadyMoveSharpMedian"))
+        for f in range(1, n_frames)
     ]
     steady_sharps = [float(x) for x in steady_sharps if x is not None]
     ms_all = summary.get("motionShimmer") or {}
@@ -440,18 +449,20 @@ def score_directory(root, compare_1x_dir=None):
     r5_tel = summary.get("r5Telemetry")
     zones_scorecard = {
         "zone1Disocclusion": {
+            "maskFrames": sum(mask is not None for mask in disocc_masks[1:]),
             "pixels": int(disocc_all.size) if disocc_all is not None else 0,
             "flipMean": round(float(np.mean(disocc_all)), 4) if disocc_all is not None else None,
             "flipP95": round(float(np.percentile(disocc_all, 95)), 4) if disocc_all is not None else None,
         },
         "zone2SteadyMotion": {
             "movingPairs": ms_eng.get("movingPairs"),
+            "sharpnessFrames": len(steady_sharps),
             "sharpnessFormula": "linear-sqrt-laplacian",
-            "sharpnessRetention": round(float(np.median(steady_sharps)), 4) if steady_sharps else round(float(np.median(sharps)), 4),
+            "sharpnessRetention": round(float(np.median(steady_sharps)), 4) if steady_sharps else None,
             "excessLog2Rms": ms_all.get("excessLog2Rms"),
             "excessSignFlipRate": ms_all.get("excessSignFlipRate"),
-            "flickerP99": ms_eng.get("movingFlickerP99", ms_eng.get("flickerP99")),
-            "refFlickerP99": ms_ref.get("movingFlickerP99", ms_ref.get("flickerP99")),
+            "flickerP99": ms_eng.get("movingFlickerP99"),
+            "refFlickerP99": ms_ref.get("movingFlickerP99"),
             "shimmerLog2Rms": ms_eng.get("shimmerLog2Rms"),
             "refShimmerLog2Rms": ms_ref.get("shimmerLog2Rms"),
         },
@@ -466,6 +477,7 @@ def score_directory(root, compare_1x_dir=None):
             "ghostFlickerMax": round(float(np.max(r5_rgb_l1)), 4) if r5_rgb_l1 else None,
             "flipMean": round(float(np.mean(r5_all)), 4) if r5_all is not None else None,
             "flipP95": round(float(np.percentile(r5_all, 95)), 4) if r5_all is not None else None,
+            "telemetryFrames": [row.get("frame") for row in r5_tel.get("timeline", [])] if isinstance(r5_tel, dict) else [],
             "fallbackAlphaOneFrames": r5_tel.get("fallbackAlphaOneFrames") if isinstance(r5_tel, dict) else None,
             "motionReprojFrames": r5_tel.get("motionReprojFrames") if isinstance(r5_tel, dict) else None,
         },
@@ -552,6 +564,8 @@ def score_directory(root, compare_1x_dir=None):
         "keys": summary.get("keys"),
         "referenceDomain": "T2",
         "motionSupport": summary.get("motionSupport"),
+        "submittedViews": summary.get("submittedViews"),
+        "displayMode": (summary.get("display") or {}).get("mode"),
         "lockedExposure": (summary.get("display") or {}).get("lockedExposure"),
         "cyclesTier": summary.get("cyclesTier"),
         "cyclesFrames": sum(row.get("cyclesFlipMean") is not None for row in frame_rows),

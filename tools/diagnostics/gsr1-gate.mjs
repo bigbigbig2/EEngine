@@ -122,6 +122,19 @@ export function evaluateGsr1Gate({
     const steady = zones?.zone2SteadyMotion;
     const optical = zones?.zone3OpticalParallax;
     const transparent = zones?.zone4R5Translucency;
+    const count = video.frames?.length;
+    required["cadence" + suffix] = !Number.isSafeInteger(count) || count < 3 ? "UNCOVERED" :
+      video.fps === 60 && video.frames.every((row, index) => row.frame === index) ? "PASS" : "INVALID";
+    required["submittedViews" + suffix] = !count || !Array.isArray(video.submittedViews) || video.submittedViews.length !== count ? "UNCOVERED" :
+      video.submittedViews.every((view, index) => Number.isSafeInteger(view) && view > 0 &&
+        (!index || view === video.submittedViews[index - 1] + 1)) ? "PASS" : "INVALID";
+    required["display" + suffix] = !video.displayMode ? "UNCOVERED" : video.displayMode === "engine-lut" ? "PASS" : "INVALID";
+    required["maskTimeline" + suffix] = count > 1 && disocc?.maskFrames === count - 1 ? "PASS" : "UNCOVERED";
+    required["sharpnessTimeline" + suffix] = count > 1 && Number.isInteger(steady?.sharpnessFrames) &&
+      steady.sharpnessFrames > 0 && steady.sharpnessFrames < count ? "PASS" : "UNCOVERED";
+    required["transparentTimeline" + suffix] = !Array.isArray(transparent?.telemetryFrames) || !count ||
+      transparent.telemetryFrames.length !== count ? "UNCOVERED" :
+      transparent.telemetryFrames.every((frame, index) => frame === index) ? "PASS" : "INVALID";
     const tag = suffix === "1x" ? suffix : "";
     const check = (key, value, ok) => {
       zoneChecks[key] = !Number.isFinite(value) ? "UNCOVERED" : ok(value) ? "PASS" : "FAIL";

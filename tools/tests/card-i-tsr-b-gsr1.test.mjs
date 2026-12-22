@@ -162,6 +162,14 @@ test("G-SR1: pressure zones never become optional and labels cannot waive eviden
     const failed = structuredClone(video);
     failed.zones.zone1Disocclusion.flipP95 = 0.8;
     assert.equal(evaluate({ [arm]: failed, strictStressZones: false }).decision.status, "FAIL");
+    const gap = structuredClone(video);
+    gap.frames = [{ frame: 0 }, { frame: 2 }, { frame: 3 }];
+    gap.submittedViews = [10, 11, 13];
+    gap.zones.zone4R5Translucency.telemetryFrames = [0, 1, 1];
+    const gate = evaluate({ [arm]: gap });
+    for (const kind of ["cadence", "submittedViews", "transparentTimeline"]) {
+      assert.ok(gate.decision.issues.some(issue => issue.key.startsWith(kind) && issue.status === "INVALID"));
+    }
     const optical = structuredClone(video);
     optical.zones.zone3OpticalParallax.flipMean = 0.9;
     assert.equal(evaluate({ [arm]: optical }).status, "FAIL");

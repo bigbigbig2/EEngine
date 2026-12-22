@@ -74,3 +74,19 @@ export function resamplePlane(src, srcW, srcH, dstW, dstH, components = 1, optio
   }
   return out;
 }
+
+export function resampleUint32Nearest(src, srcW, srcH, dstW, dstH) {
+  if (!src) return null;
+  if (srcW === dstW && srcH === dstH) return Uint32Array.from(src);
+  const out = new Uint32Array(dstW * dstH);
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, Math.floor(((y + 0.5) * srcH) / dstH));
+    const sRow = sy * srcW;
+    const dRow = y * dstW;
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(srcW - 1, Math.floor(((x + 0.5) * srcW) / dstW));
+      out[dRow + x] = src[sRow + sx];
+    }
+  }
+  return out;
+}

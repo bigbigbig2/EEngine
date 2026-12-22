@@ -1,7 +1,7 @@
 // Render diagnostics v3 D3: temporal detector self-calibration on synthetic frames.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applySyntheticUnsharpHalo, attributeTemporalRegion, convergenceCurve, detectFlicker, detectSharpness, detectTemporalError, disocclusionBand, measureSlantedEdgeIso12233 } from "../diagnostics/detectors/temporal.mjs";
+import { temporalWitness, detectMotionShimmer, applySyntheticUnsharpHalo, attributeTemporalRegion, convergenceCurve, detectFlicker, detectSharpness, detectTemporalError, disocclusionBand, measureSlantedEdgeIso12233 } from "../diagnostics/detectors/temporal.mjs";
 import { parseVideoArgs } from "../diagnostics/video-parity.mjs";
 
 const W = 160, H = 120, N = W * H;
@@ -195,4 +195,72 @@ test("V2 detectSharpness: masking a flat region does not inject artificial bound
   assert.equal(m.tiles, 0, "masked flat image must produce 0 energetic tiles");
   const tex = detectSharpness({ width: W, height: H, live: truth, settled: truth, band }).metrics;
   assert.ok(Math.abs(tex.sharpRatioMedian - 1) < 1e-6);
+});
+
+const exercise = (perturb = () => {}, overrides = {}) => {
+  const width = 32, height = 10;
+  const frames = Array.from({ length: 7 }, (_, frame) => {
+    const reference = Float64Array.from({ length: width * height }, (_, pixel) => {
+      if (pixel < width) return Math.max(0, Math.min(1, pixel - 12 - Math.min(frame, 4) / 4));
+      return frame < 3 ? 0.25 : 0.75;
+    });
+    return { frame, referenceFrame: frame, domain: "fixed-linear", live: reference.slice(), reference };
+  });
+  perturb(frames);
+  return temporalWitness({ width, height, edgeRow: 0, frames,
+    tolerance: { jitter: 0, spread: 0, ringing: 0, alternation: 0, trail: 0 }, ...overrides });
+};
+
+test("R0.07a: reference motion, stop and a genuine lighting step are clean; pixel and block faults survive", () => {
+  assert.deepEqual(exercise().findings, []);
+  for (const size of [1, 8]) {
+    const result = exercise(frames => {
+      for (const row of frames) for (let y = 1; y <= size; y++) for (let x = 0; x < size; x++) {
+        row.live[y * 32 + x] += row.frame % 2 ? 0.125 : -0.125;
+      }
+    });
+    assert.ok(result.findings.includes("alternation"));
+    assert.deepEqual(result.peaks.alternation, { score: 0.25, frame: 2, pixel: [0, 1] });
+  }
+  const ghost = exercise(frames => { frames[3].live[33] = frames[2].reference[33]; });
+  assert.deepEqual(ghost.peaks.trail, { score: 1, frame: 3, pixel: [1, 1] });
+  const jitter = exercise(frames => {
+    for (const row of frames) row.live[13] += row.frame % 2 ? 0.125 : -0.125;
+  });
+  assert.equal(jitter.rmsPx, 0.125);
+  assert.equal(jitter.peakToPeakPx, 0.25);
+  assert.ok(jitter.findings.includes("jitter"));
+  const delayed = exercise(frames => { frames[2].live = frames[1].reference.slice(); });
+  assert.equal(delayed.peaks.jitter.score, 0.25);
+});
+
+test("R0.07a: edge spread increases with blur; synthetic sharpening cannot hide ringing", () => {
+  let prior = 0;
+  for (const radius of [1, 2, 3]) {
+    const result = exercise(frames => {
+      for (const row of frames) for (let index = radius; index < 32 - radius; index++) {
+        row.live[index] = (row.reference[index - radius] + row.reference[index + radius]) / 2;
+      }
+    });
+    assert.ok(result.peaks.spread.score > prior);
+    prior = result.peaks.spread.score;
+    assert.equal(result.rmsPx, 0);
+  }
+  assert.ok(exercise(frames => { frames[3].live[10] -= 0.125; }).findings.includes("ringing"));
+});
+
+test("R0.07a: gaps, mismatched support, no edge, no motion or empty mask cannot certify stability", () => {
+  assert.equal(exercise(frames => frames.splice(2, 1)).status, "INVALID");
+  assert.equal(exercise(frames => { frames[1].referenceFrame++; }).status, "INVALID");
+  assert.equal(exercise(frames => { frames[1].domain = "display"; }).status, "INVALID");
+  assert.equal(exercise(undefined, { mask: new Uint8Array(320) }).status, "UNCOVERED");
+  const flat = exercise(frames => { for (const row of frames) { row.live.fill(0); row.reference.fill(0); } });
+  assert.equal(flat.status, "UNCOVERED");
+  assert.equal(flat.peaks.trail, null);
+  const frames = Array.from({ length: 3 }, () => ({ hdr: new Float32Array(192), dist: new Float32Array(64).fill(1),
+    velocity: new Float32Array(128), velocityValid: new Uint8Array(64) }));
+  assert.equal(detectMotionShimmer({ width: 8, height: 8, frames }).metrics.shimmerLog2Rms, null);
+  for (const frame of frames) frame.velocityValid.fill(1);
+  assert.equal(detectMotionShimmer({ width: 8, height: 8, frames }).metrics.movingFlickerP99, null);
+  assert.equal(detectSharpness({ width: 8, height: 8, live: frames[0].hdr, settled: frames[0].hdr }).metrics.sharpRatioMedian, null);
 });
