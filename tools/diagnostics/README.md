@@ -1,5 +1,7 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
+`npm run bench -- doctor` 和 `npm run bench -- affected --files engine/src/render/gi/GiRenderer.ts` 是 CPU 元数据预检。后者也支持 `--base <rev>`，默认读取工作树变更。复用示例注册、ReleaseLocator、pg 配置和产品域。检查根、启动索引、locator hash、分片大小与页面；不扫全盘、不哈希完整 payload、不启动浏览器或烘焙。退出 0 仅表示选定的文件与归属检查就绪，4 表示有缺口；另看 comparisonGaps、runtime 和 references，均不签发产品结论。oneLinearRgbF32FrameBytes 是一张 RGB float32 逻辑字节数，不是整个实验的落盘量。
+
 本页是工具使用说明，不授予施工或发布资格。先读 [MASTER](../../docs/MASTER.md) 与 [Runbook](../../docs/design/eengine-universal-runbook.md)。产品裁决以[测量规约](../../docs/performance/README.md)为准；旧脚本原始退出码必须保留。
 
 **R0.02 覆盖裁决**：`npm run diag:plan -- --files engine/src/render/gi/GiRenderer.ts` 输出旧诊断选择和另外的 product 清单。旧 `diag:full` 仍只执行原四个 runner 用例，不签发产品结论；独立 parity 需要单独收据，不自动启动 Blender。未知归属必须先 review。

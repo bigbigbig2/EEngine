@@ -22,9 +22,9 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.02a](design/eengine-universal-runbook.md#r002a) | IN_PROGRESS | R0.02 | 选例/压力区 19 项、时域 12 项通过 | 统一场景预检与受影响计划，CPU only |
+| [R0.02b](design/eengine-universal-runbook.md#r002b) | IN_PROGRESS | R0.02a | CPU 18/18，预检按文件和参考分列 | 只核对导出身份；其他会话的导入器未交付，不改其源码 |
 
-审计审计基点 06c355553，R0 施工基点 090ab287b，含并行透明需求与示例变更；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
+审计审计审计基点 06c355553，R0 施工基点 090ab287b，含并行透明需求与示例变更；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
 ## 新会话只取本卡
 
@@ -35,6 +35,6 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.02：diagnostics-gate 16/16，card-i-tsr-b-gsr1 3/3，diagnostics-temporal 12/12。product 清单核对 13 场景 125 姿态，全部纳入；无实机收据为 UNCOVERED（退出 4），非产品通过。旧夹具 0.87 仅过旧线，现严格场景 0.90 判失败。M5 只验 CPU 合成帧，未跑 GPU。
+- bench doctor 首次约 8.1 s，GI affected 约 0.14 s，0 GPU。三个旗舰本机 release 元数据可读，original 参考 manifest 均未找到，procedural-frontier-cooked/release.json 缺失；未验证完整载荷与实机。
 - 扩展检查 diagnostics-reference-cost.test.mjs 有 2 个既有失败：roofline-model.mjs:206 的 GI 列表 10 段与测试 13 段不一致（65.691/74.282 MiB）；目录 389 仍在但运行时无独立 ShadeScreen。留 R0.08 按真实 dispatch 解决，不放宽断言。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

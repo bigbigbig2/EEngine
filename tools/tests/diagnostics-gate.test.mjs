@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, execSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { caseResult, changedFiles, finish, requestedCases, ruleFor, rulesFor, selectCases } from "../diagnostics/gate.mjs";
@@ -10,6 +10,9 @@ import { summarize } from "../diagnostics/lib/evidence-set.mjs";
 import { DECISION_PROTOCOL, dualVerdict } from "../diagnostics/verdict.mjs";
 import { coverageDecision, productPlan } from "../diagnostics/lib/product-coverage.mjs";
 import { core8PassEvidence } from "../diagnostics/m5-physical-gates.mjs";
+import { benchPlan, inspectScene } from "../diagnostics/bench.mjs";
+import { canonicalJson, contentHash } from "../../engine/tools/asset-compiler-store.mjs";
+import { writeReleaseLocators } from "../../engine/src/assets/ReleaseLocator.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const map = JSON.parse(readFileSync(resolve(ROOT, "tools/diagnostics/source-map.json"), "utf8"));
@@ -20,6 +23,50 @@ const quiet = (fn) => {
   console.log = () => {};
   try { return fn(); } finally { console.log = log; }
 };
+
+test("bench doctor separates file readiness, stale configuration, missing pages and independent references", () => {
+  const repo = mkdtempSync(join(tmpdir(), "ee-bench-"));
+  try {
+    const dir = join(repo, ".local/assets/blender-classroom");
+    const catalog = [{ id: "blender-classroom", href: "/demo.html?scene=classroom", command: "prepare" }];
+    const inspect = (expected) => inspectScene("classroom", { repo, catalog, expected });
+    assert.equal(inspect().files, "MISSING");
+    mkdirSync(join(repo, "examples"));
+    writeFileSync(join(repo, "examples/demo.html"), "ok");
+    mkdirSync(join(dir, "locators"), { recursive: true });
+    mkdirSync(join(dir, "shards"));
+    writeFileSync(join(dir, "scene-info.json"), JSON.stringify({ sceneId: "classroom" }));
+    const scene = contentHash("x");
+    const uri = "shards/" + scene + ".oepack";
+    const bytes = writeReleaseLocators([{ id: scene, bytes: 1, uri, offset: "0", objectBytes: "1", kind: "scene", kinds: ["scene"], decodedBytes: 1, priority: 0 }]);
+    const page = { id: contentHash(bytes), bytes: bytes.length, uri: "locators/index.oelc" };
+    const content = { schema: "eengine-asset-release-v2", scene, locatorPages: { [scene.slice(0, 2)]: page }, blobCount: 1 };
+    writeFileSync(join(dir, "release.json"), JSON.stringify({ ...content, releaseId: contentHash(canonicalJson(content)) }));
+    assert.equal(inspect().files, "MISSING");
+    writeFileSync(join(dir, page.uri), bytes);
+    assert.equal(inspect().files, "MISSING");
+    writeFileSync(join(dir, uri), "x");
+    const ready = inspect();
+    assert.equal(ready.files, "READY");
+    assert.equal(ready.runtime, "UNVERIFIED");
+    assert.equal(ready.reference, "MISSING");
+    assert.equal(inspect({ inputHash: "wrong" }).files, "STALE");
+    bytes[0] ^= 1;
+    writeFileSync(join(dir, page.uri), bytes);
+    assert.equal(inspect().files, "STALE");
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("bench affected does not start rendering or block documentation on unrelated missing assets", () => {
+  const plan = benchPlan("affected", { files: ["docs/README.md"] });
+  assert.equal(plan.status, "READY");
+  assert.deepEqual(plan.scenes, []);
+  assert.equal(plan.cost.gpuRuns, 0);
+  assert.equal(plan.cost.writtenBytes, 0);
+  assert.equal(benchPlan("affected", { files: ["unowned.txt"] }).status, "UNCOVERED");
+});
 
 test("each render domain adds its own probes and the integrated canary without dispatching a suite", () => {
   const affected = (...paths) => productPlan(ROOT, map, selectCases(paths.map((path) => "engine/src/" + path), map));
