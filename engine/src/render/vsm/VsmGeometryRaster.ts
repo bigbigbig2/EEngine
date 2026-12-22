@@ -19,10 +19,6 @@ import {
   type VsmSwRasterPlan
 } from "../../gpu/GpuVsmGeometryAbi.js";
 import { vsmSourcePrepareWgsl, vsmTriangleStreamWgsl } from "../../shaders/vsm/vsm_geometry.js";
-import {
-  detectWebGpuGeometryCapabilities,
-  type WebGpuGeometryCapabilities
-} from "../../shaders/subgroup_primitives.js";
 import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import { VSM_ATLAS_SW_FLUSH_WGSL } from "../../shaders/vsm/vsm_atlas_raster.js";
 import {
@@ -52,8 +48,7 @@ export function vsmGeometryProfile(
   clipDistances: boolean,
   pageWords: number,
   mode: VsmGeometryRasterMode = "unified",
-  bankCount = 4,
-  subgroupCaps?: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity">
+  bankCount = 4
 ) {
   const coverageFlags = publication.rasterClasses.map((route) =>
     vsmCoverageAttributes(route.program, route.hashed)
@@ -123,8 +118,7 @@ export function vsmGeometryProfile(
     pageWords,
     clipDistances,
     streamWind,
-    bankCount,
-    subgroupCaps
+    bankCount
   );
   const compute = (entryPoint: string): CachedComputePipelineDescriptor => ({
     label: `VSM geometry/${entryPoint}${streamWind ? "/wind" : ""}`,
@@ -225,7 +219,6 @@ export async function prepareVsmGeometryProfile(
   bankCount = activeGeometryBankCount(graphics.device)
 ): Promise<void> {
   const clipDistances = graphics.device.features.has("clip-distances");
-  const subgroupCaps = detectWebGpuGeometryCapabilities(graphics.device);
   const jobs: Promise<unknown>[] = [];
   const enqueue = (mode: VsmGeometryRasterMode, cap: number) => {
     const profile = vsmGeometryProfile(
@@ -233,8 +226,7 @@ export async function prepareVsmGeometryProfile(
       clipDistances,
       Math.ceil(cap / 32),
       mode,
-      bankCount,
-      subgroupCaps
+      bankCount
     );
     jobs.push(
       ...[
@@ -330,14 +322,12 @@ export class VsmGeometryRaster {
     const device = graphics.device;
     const mode: VsmGeometryRasterMode = input.mode ?? "unified";
     this.mode = mode;
-    const subgroupCaps = detectWebGpuGeometryCapabilities(device);
     const profile = vsmGeometryProfile(
       input.publication,
       device.features.has("clip-distances"),
       Math.ceil(input.pageCapacity / 32),
       mode,
-      input.geometry.banks.length,
-      subgroupCaps
+      input.geometry.banks.length
     );
     const baseBins = input.publication.rasterClasses.length * 2;
     const bins = mode === "separated" ? baseBins * 2 : baseBins;

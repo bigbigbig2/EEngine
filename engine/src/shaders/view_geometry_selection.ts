@@ -15,7 +15,6 @@ import {
   prefixScan64ExclusiveWgsl,
   prefixScan64LdsWgsl,
   subgroupDirectivesWgsl,
-  subgroupScanParamsWgsl,
   unorderedCompactBoolWgsl,
   unorderedCompactLdsWgsl,
   type WebGpuGeometryCapabilities
@@ -122,7 +121,7 @@ var<workgroup> wg_src_phase: u32;
 var<workgroup> wg_visited_sum: atomic<u32>;
 var<workgroup> wg_proj_params: EEngineHierarchyProjParams;
 ${unorderedCompactLdsWgsl(caps, "grp_emit")}
-${prefixScan64LdsWgsl(caps, "child_pfx")}
+${prefixScan64LdsWgsl("child_pfx")}
 
 // select_groups LDS state (per-group context hoisted to cluster_lane == 0 -> 8x fewer global loads & mat4 muls)
 struct SelectGroupCtx {
@@ -512,7 +511,7 @@ fn prepare_level1_traversal() {
 fn traverse_level1_bvh(
   @builtin(workgroup_id) workgroup: vec3u,
   @builtin(num_workgroups) grid: vec3u,
-  @builtin(local_invocation_index) lane: u32${subgroupScanParamsWgsl(caps)}
+  @builtin(local_invocation_index) lane: u32
 ) {
   let node_cap = selection.tasks.x;
   if (lane == 0u) {
@@ -638,7 +637,7 @@ fn traverse_level1_bvh(
 
     // Push children (+ Round 0 extra roots) into wg_queue[256], spilling excess to overflow_0.
     let push_count = children + extra_root_count;
-    ${prefixScan64ExclusiveWgsl(caps, "child_pfx", "push_count", "push_off", "wg_push_total")}
+    ${prefixScan64ExclusiveWgsl("child_pfx", "push_count", "push_off", "wg_push_total")}
     let cur_head = workgroupUniformLoad(&wg_head);
     let cur_tail = workgroupUniformLoad(&wg_tail);
     let free_space = select(0u, 256u - (cur_tail - cur_head), step < 3u);
@@ -741,7 +740,7 @@ fn prepare_level2_traversal() {
 fn traverse_level2_bvh(
   @builtin(workgroup_id) workgroup: vec3u,
   @builtin(num_workgroups) grid: vec3u,
-  @builtin(local_invocation_index) lane: u32${subgroupScanParamsWgsl(caps)}
+  @builtin(local_invocation_index) lane: u32
 ) {
   let node_cap = selection.tasks.x;
   if (lane == 0u) {
@@ -807,7 +806,7 @@ fn traverse_level2_bvh(
       }
     }
 
-    ${prefixScan64ExclusiveWgsl(caps, "child_pfx", "children", "push_off", "wg_push_total")}
+    ${prefixScan64ExclusiveWgsl("child_pfx", "children", "push_off", "wg_push_total")}
     let cur_head = workgroupUniformLoad(&wg_head);
     let cur_tail = workgroupUniformLoad(&wg_tail);
     let free_space = select(0u, 256u - (cur_tail - cur_head), step < 3u);

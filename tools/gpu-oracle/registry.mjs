@@ -1813,6 +1813,14 @@ entry: "runPineMaterialGpu",
       "V2-W1 hard gate: 1/8-resolution UAV-free HW VT Feedback prim!=0 multi-triangle page/mip precision, fold_hw_feedback used fallback protection, 0-micro-tri auto-skip, and 60-frame steady-state 0 evictions / 0 ImageTextureTranscoder."
   }),
   Object.freeze({
+    name: "micro-ntc-tail",
+    file: "engine/tests/oracle/card-g-surface-closure-vt-gpu.mjs",
+    entry: "runMicroNtcTailGpuOracle",
+    allowPrefixes: ["tools/diagnostics/detectors/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 85000,
+    description: "Single odd-width MicroNTC tile: portable and subgroup devices, decoded PBR planes."
+  }),
+  Object.freeze({
     name: "mit-gpu-bc-encoder",
     file: "engine/tests/oracle/mit-gpu-bc-encoder-gpu.mjs",
     entry: "runMitGpuBcEncoderOracle",

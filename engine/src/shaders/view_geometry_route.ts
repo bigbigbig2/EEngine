@@ -100,9 +100,9 @@ var<workgroup> wg_running_vis: u32;
 var<workgroup> wg_running_mrt_tris: u32;
 var<workgroup> wg_total_mrt_tris: u32;
 ${unorderedCompactLdsWgsl(caps, "sw_cmp")}
-${prefixScan64LdsWgsl(caps, "bin_pfx")}
-${prefixScan64LdsWgsl(caps, "vis_pfx")}
-${prefixScan64LdsWgsl(caps, "tri_pfx")}
+${prefixScan64LdsWgsl("bin_pfx")}
+${prefixScan64LdsWgsl("vis_pfx")}
+${prefixScan64LdsWgsl("tri_pfx")}
 
 fn route_write_dispatch_2d(offset: u32, groups: u32, max_dim: u32) {
   let limit = max(max_dim, 1u);
@@ -429,7 +429,7 @@ fn route_and_bin_clusters(
 
 @compute @workgroup_size(64)
 fn prefix_and_finalize_queues(
-  @builtin(local_invocation_index) lane: u32${subgroupScanParamsWgsl(caps)}
+  @builtin(local_invocation_index) lane: u32
 ) {
   if (lane == 0u) {
     wg_task_valid = atomicLoad(&bin_control[15u]);
@@ -468,9 +468,9 @@ fn prefix_and_finalize_queues(
     let vis_val = select(0u, count_val, bin < vis_bins);
     let mrt_tris_val = select(0u, raw_bin_tris, valid && in_range && idx_tri_cap != 0u && bin >= vis_bins);
 
-    ${prefixScan64ExclusiveWgsl(caps, "bin_pfx", "count_val", "chunk_hw_excl", "chunk_hw_total")}
-    ${prefixScan64ExclusiveWgsl(caps, "vis_pfx", "vis_val", "chunk_vis_excl", "chunk_vis_total")}
-    ${prefixScan64ExclusiveWgsl(caps, "tri_pfx", "mrt_tris_val", "chunk_tri_excl", "chunk_tri_total")}
+    ${prefixScan64ExclusiveWgsl("bin_pfx", "count_val", "chunk_hw_excl", "chunk_hw_total")}
+    ${prefixScan64ExclusiveWgsl("vis_pfx", "vis_val", "chunk_vis_excl", "chunk_vis_total")}
+    ${prefixScan64ExclusiveWgsl("tri_pfx", "mrt_tris_val", "chunk_tri_excl", "chunk_tri_total")}
 
     let hw_first = wg_running_hw + chunk_hw_excl;
     if (in_range) {
@@ -519,7 +519,7 @@ fn prefix_and_finalize_queues(
       if (in_range && bin >= vis_bins) {
         raw_t = atomicLoad(&bin_control[at + 3u]);
       }
-      ${prefixScan64ExclusiveWgsl(caps, "tri_pfx", "raw_t", "slice_excl", "slice_total")}
+      ${prefixScan64ExclusiveWgsl("tri_pfx", "raw_t", "slice_excl", "slice_total")}
       let tri_base = wg_running_mrt_tris + slice_excl;
       if (in_range && bin >= vis_bins) {
         let clamped_base = min(tri_base, idx_tri_cap);

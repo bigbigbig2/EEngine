@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.12](design/eengine-universal-runbook.md#r012) | IN_PROGRESS | R0.11（已覆盖分支） | 无 firstInstance / BC 双腿实机零漏画，余项保留不支持 | 排查 subgroup 与编码块布局，验证未知范围的等价回退 |
+| [R0.13](design/eengine-universal-runbook.md#r013) | IN_PROGRESS | R0.12 | 有序扫描、MicroNTC 置乱与同包 CPU/GPU 验证通过 | 冻结同提交 Core8 绑定，保留源代与 fence 生命周期 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,7 +35,7 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- R0.11：GPUDescriptorCaches 以前丢弃 16 B immediateSize，现与布局键一并保留。实机 .local/validation/R0.11/view-geometry-no-first-instance.json、view-geometry-no-bc.json，130 实例四视角，独立源覆盖 missing=extra=0，最大深度误差 3.26e-9，HDR 定值检查通过。判例现按 64 B affine/flags 核验冻结实例。
-- 设备可缺 indirect-first-instance 和 BC。无 BC 时现有无纹理及 exact R8 测试覆盖，任一非恒定 BC 图源在分配前拒绝。Tier 1 仍需 r8unorm 3D SDF 与窄通道 storage；BC-only 资产没有可供替换的发布产品。两者不能签全设备支持，保留 R0.11 未验证范围与 R0.20 旗舰限制。
-- 28 项本轮直接合约（pipeline 4、texture 9、VT 12、capability 2、storage 1）。image-texture-product 8/9，缺本地 E1 AVIF 夹具。R0.10 DPR 证据 .local/validation/R0.10/dpr-1797938300629.json。三旗舰独立参考缺失。
+- R0.12：有序扫描统一按 local_invocation_index 的工作组扫描；无序压紧保留 subgroup。MicroNTC 固定已知 subgroup 宽且支持 subgroup_id 才用显式 subgroup 块索引，未知/可变走 Core；dispatch 与编码核共用每组块数。GI CWBVH/VBAO 使用工作组索引，本卡未改变其宽度。
+- 定向构建与 14 项通过。实机 .local/validation/R0.12/micro-ntc-tail.json 为 36×28 同包 CPU 对照，portable/subgroup PSNR 37.1318/37.1924 dB、法线差均 0.4784°；view-geometry-coverage.json 四视角零漏画。短实验不签性能收益，原始图源近似与编码误差分域。
+- R0.11 无 firstInstance 和无 BC 实机子集通过。Tier 1 必需以及 BC-only 无替代资产仍是兼容边界。三旗舰独立参考缺失，R0.20 仍需补齐。
 - 设计目标见架构书 §13–14；旗舰资产、动态检测器和渲染修复按实证逐项判定。不得混入并行修改。

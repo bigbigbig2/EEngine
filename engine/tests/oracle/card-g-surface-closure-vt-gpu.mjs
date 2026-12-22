@@ -31,6 +31,7 @@ import {
 import {
   MICRO_NTC_RDO_FLIP_MEAN_MAX,
   encodeAnalyticMicroNtcTile,
+  evaluateMicroNtcTexelCpu,
   evaluateThreeLightOpenPbrFlipProxy
 } from "../../.test-dist/assets/codec/MicroNtcGuidedBc.js";
 import {
@@ -292,16 +293,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   };
 }
 
-async function runMicroNtcGpuCheck(device) {
+async function runMicroNtcGpuCheck(device, short = false) {
   const transcoder = await ImageTextureTranscoder.create(device);
   await transcoder.prepareMicroNtcGuidedBc();
   const evBefore = transcoder.evidence();
   assert.equal(evBefore.microNtcRingBytes, MICRO_NTC_RING_TOTAL_BYTES);
   assert.ok(evBefore.microNtcRingBytes <= 2 * 1024 * 1024);
 
-  const tileW = 144;
-  const tileH = 144;
-  const tileCount = 8; // 8 tiles x 3 planes = 24 physical 144x144 BC7/BC5/BC7 pages!
+  const tileW = short ? 36 : 144;
+  const tileH = short ? 28 : 144;
+  const tileCount = short ? 1 : 8; // 8 tiles x 3 planes = 24 physical 144x144 BC7/BC5/BC7 pages!
   const makeSrc = (seedPhase) => {
     const p0 = new Uint8Array(tileW * tileH * 3);
     const p1 = new Uint8Array(tileW * tileH * 2);
@@ -354,7 +355,7 @@ async function runMicroNtcGpuCheck(device) {
     destPlane2: { texture: texP2, mip: 0, layer: i, x: 0, y: 0, width: tileW, height: tileH }
   }));
 
-  const hasTs = device.features.has("timestamp-query");
+  const hasTs = !short && device.features.has("timestamp-query");
   const NUM_TIMED = 7;
   let querySet = null;
   let resolveBuf = null;
@@ -411,6 +412,9 @@ async function runMicroNtcGpuCheck(device) {
   // After ~600 ms of CPU tile encoding above, Windows WDDM/NVIDIA drops the GPU to P8 (345 MHz).
   // Run ~200 ms of sustained compute load in queued submissions so NVIDIA ramps cleanly to P0 boost
   // clocks before measuring the true P0 hardware timestamp of FusedMicroNtcGuidedBc7Bc5CS.
+  if (short) {
+    await runBatch(-1);
+  } else {
   const boostMod = device.createShaderModule({
     code: /* wgsl */ `
 @group(0) @binding(0) var<storage, read_write> sink: array<f32>;
@@ -456,6 +460,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await runBatch(s);
   }
   boostSink.destroy();
+  }
   const timedSamples = [];
   if (hasTs) {
     const rEnc = device.createCommandEncoder({ label: "card-g6b-resolve-ts" });
@@ -542,12 +547,25 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     decP2[i * 3 + 1] = linByte(raw2[i * 4 + 1]);
     decP2[i * 3 + 2] = linByte(raw2[i * 4 + 2]);
   }
+  const cpu = sources[0];
+  if (short) {
+    cpu.p0 = new Uint8Array(cpu.p0.length);
+    cpu.p1 = new Uint8Array(cpu.p1.length);
+    cpu.p2 = new Uint8Array(cpu.p2.length);
+    for (let y = 0; y < tileH; y++) for (let x = 0; x < tileW; x++) {
+      const texel = evaluateMicroNtcTexelCpu(payloads[0], x, y);
+      const pixel = y * tileW + x;
+      cpu.p0.set(texel.subarray(0, 3), pixel * 3);
+      cpu.p1.set(texel.subarray(3, 5), pixel * 2);
+      cpu.p2.set(texel.subarray(5, 8), pixel * 3);
+    }
+  }
   const q = evaluateThreeLightOpenPbrFlipProxy({
     width: tileW,
     height: tileH,
-    refP0Rgb: sources[0].p0,
-    refP1NormalXy: sources[0].p1,
-    refP2OrmRgb: sources[0].p2,
+    refP0Rgb: cpu.p0,
+    refP1NormalXy: cpu.p1,
+    refP2OrmRgb: cpu.p2,
     decP0Rgb: decP0,
     decP1NormalXy: decP1,
     decP2OrmRgb: decP2
@@ -576,6 +594,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   return {
+    reference: short ? "same payload CPU" : "authored texture",
     useF16: evAfter.microNtcUseF16,
     useSubgroups: evAfter.microNtcUseSubgroups,
     ringBytes: evAfter.microNtcRingBytes,
@@ -587,6 +606,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     flipMean: round4(q.flipMean),
     below010Fraction: round4(q.below010Fraction)
   };
+}
+
+export async function runMicroNtcTailGpuOracle() {
+  const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+  const features = ["core-features-and-limits", "texture-compression-bc"];
+  if (adapter.features.has("shader-f16")) features.push("shader-f16");
+  const outputs = [];
+  for (const useSubgroups of [false, adapter.features.has("subgroups")]) {
+    if (outputs.length && !useSubgroups) break;
+    const selected = outputs.length ? await navigator.gpu.requestAdapter({ featureLevel: "core" }) : adapter;
+    const device = await selected.requestDevice({ requiredFeatures: useSubgroups ? [...features, "subgroups"] : features });
+    try { outputs.push({ deviceSubgroups: useSubgroups, ...await runMicroNtcGpuCheck(device, true) }); }
+    finally { device.destroy(); }
+  }
+  return { outputs };
 }
 
 export async function runCardGSurfaceClosureVtGpu() {

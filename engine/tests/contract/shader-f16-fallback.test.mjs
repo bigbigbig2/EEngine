@@ -33,7 +33,7 @@ test("M4: Pass 2B Env/GI and Pass 2G Half-Res GI emit clean f32 fallback, valid 
 
   for (const code of [f32Code, halfGiF32]) {
     assert.doesNotMatch(code, /\benable\s+f16\s*;/);
-    assert.doesNotMatch(code, /\bvec[234]<f16>|\bf16\b/);
+    assert.doesNotMatch(code.replace(/\/\/[^\n]*/g, ""), /\bvec[234]<f16>|\bf16\b/);
   }
   for (const code of [f16Code, halfGiF16]) {
     assert.match(code.trimStart(), /^enable\s+f16\s*;/);
@@ -102,4 +102,30 @@ test("M4: specular environment atlas computes oct_encode once and skips redundan
   const body = fnMatch[0];
   assert.equal((body.match(/oct_encode\(/g) ?? []).length, 1);
   assert.match(body, /if\s*\(lower >= maximum \|\| frac <= 1\.0e-4\)/);
+});
+
+test("Ordered scans and MicroNTC keep block ownership independent of hardware lane ordering", async () => {
+  const { prefixScan64ExclusiveWgsl, prefixScan256Vec2InclusiveWgsl } = await import("../../.test-dist/shaders/subgroup_primitives.js");
+  const { microNtcExecutionPlan, fusedMicroNtcGuidedBcWgsl } = await import("../../.test-dist/shaders/gpu_bc_encoder/fused_micro_ntc_guided_bc.js");
+  for (const code of [prefixScan64ExclusiveWgsl("scan", "count", "offset", "total"), prefixScan256Vec2InclusiveWgsl("scan", "count", "offset", "total")]) {
+    assert.match(code, /scan_vals\[lane\] =/);
+    assert.doesNotMatch(code, /subgroup/);
+  }
+  assert.equal(microNtcExecutionPlan(true, true).blocksPerWorkgroup, 4);
+  assert.equal(microNtcExecutionPlan(true, true, 8, 32).blocksPerWorkgroup, 4);
+  assert.equal(microNtcExecutionPlan(true, false, 32, 32).blocksPerWorkgroup, 4);
+  assert.equal(microNtcExecutionPlan(false, true, 32, 32).blocksPerWorkgroup, 4);
+  const code = fusedMicroNtcGuidedBcWgsl(false, true);
+  assert.ok(code.includes("let blkInWg = (sg_id * sg_width + sg_lane) >> 3u;"));
+  assert.ok(code.includes("let laneInBlk = sg_lane & 7u;"));
+  for (const width of [8, 16, 32, 64, 128]) {
+    assert.equal(microNtcExecutionPlan(true, true, width, width).blocksPerWorkgroup, 8);
+    const blocks = Array.from({ length: 8 }, () => new Set());
+    for (let local = 0; local < 64; local++) {
+      const permuted = (local * 29 + 3) % 64;
+      const subgroup = Math.floor(permuted / width), lane = permuted % width;
+      blocks[(subgroup * width + lane) >> 3].add(lane & 7);
+    }
+    assert.ok(blocks.every(block => block.size === 8));
+  }
 });

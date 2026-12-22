@@ -19,6 +19,7 @@ export {
   MICRO_NTC_SHARED_BYTES,
   packMicroNtcBc7GuidanceU16,
   unpackMicroNtcBc7GuidanceU16,
+  microNtcExecutionPlan,
   fusedMicroNtcGuidedBcWgsl
 } from "./fused_micro_ntc_guided_bc.js";
 export {

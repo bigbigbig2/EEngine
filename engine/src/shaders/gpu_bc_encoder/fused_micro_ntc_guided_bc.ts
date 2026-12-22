@@ -53,6 +53,13 @@ export const MICRO_NTC_PARAMS_BYTES = 64;
 /** Workgroup shared memory footprint (Core fallback): 64 threads × 88 B = 5,632 B = 5.50 KiB (<= 6 KiB). */
 export const MICRO_NTC_SHARED_BYTES = 64 * 88;
 
+export function microNtcExecutionPlan(subgroups: boolean, hasSubgroupId: boolean, minimum?: number, maximum?: number) {
+  const width = minimum ?? 0;
+  const useSubgroups = subgroups && hasSubgroupId && Number.isInteger(width) && width === maximum &&
+    width >= 8 && width <= 128 && (width & (width - 1)) === 0;
+  return Object.freeze({ useSubgroups, blocksPerWorkgroup: useSubgroups ? 8 : 4 });
+}
+
 /** Bit layout of per-4x4-block `u16` BC7 guidance word (packed 2 blocks per u32). */
 export function packMicroNtcBc7GuidanceU16(
   mode: number,
@@ -224,7 +231,7 @@ struct MicroNtcBatchParams {
 `;
 
 function buildSubgroupPair2Kernel(useF16: boolean): string {
-  const enables = `${useF16 ? "enable f16;\n" : ""}enable subgroups;\n`;
+  const enables = `${useF16 ? "enable f16;\n" : ""}enable subgroups;\nrequires subgroup_id;\n`;
   const scalarT = useF16 ? "f16" : "f32";
   const vec2T = useF16 ? "vec2<f16>" : "vec2<f32>";
   const vec4T = useF16 ? "vec4<f16>" : "vec4<f32>";
@@ -912,6 +919,8 @@ fn ntc_read_guide16(base_word: u32, block_id: u32) -> u32 {
 fn FusedMicroNtcGuidedBc7Bc5CS(
   @builtin(local_invocation_index) GI: u32,
   @builtin(workgroup_id) groupID: vec3<u32>,
+  @builtin(subgroup_id) sg_id: u32,
+  @builtin(subgroup_size) sg_width: u32,
   @builtin(subgroup_invocation_id) sg_lane: u32
 ) {
   let slot = groupID.z;
@@ -922,8 +931,8 @@ fn FusedMicroNtcGuidedBc7Bc5CS(
   }
   workgroupBarrier();
 
-  let blkInWg = GI >> 3u;
-  let laneInBlk = GI & 7u;
+  let blkInWg = (sg_id * sg_width + sg_lane) >> 3u;
+  let laneInBlk = sg_lane & 7u;
   let sg_base = sg_lane & 0xfffffff8u;
 
   let block_x = groupID.x * 8u + blkInWg;

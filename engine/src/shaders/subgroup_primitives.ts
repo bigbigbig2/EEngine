@@ -206,51 +206,21 @@ export function unorderedCompactCountWgsl(
 
 /** Workgroup storage declarations for an ordered 64-lane exclusive prefix scan. */
 export function prefixScan64LdsWgsl(
-  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId">,
   prefix: string
 ): string {
-  if (caps.subgroups && caps.subgroupId) {
-    // Supports any hardware subgroup width >= 4 (64 / 4 = 16 subgroups max).
-    return `var<workgroup> ${prefix}_sg: array<u32, 16>;\nvar<workgroup> ${prefix}_total: u32;\n`;
-  }
   return `var<workgroup> ${prefix}_vals: array<u32, 64>;\nvar<workgroup> ${prefix}_grp: array<u32, 8>;\nvar<workgroup> ${prefix}_total: u32;\n`;
 }
 
 /**
  * Ordered 64-lane exclusive prefix scan in uniform workgroup control flow.
- * - `subgroups + subgroup_id`: 2 barriers, arbitrary subgroup size 4..128.
- * - Core fallback: 3-barrier 8x8 two-level scan (replaces 12-barrier Hillis-Steele).
+ * A two-level scan ordered by local_invocation_index.
  */
 export function prefixScan64ExclusiveWgsl(
-  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId">,
   prefix: string,
   valExpr: string,
   outExclVar: string,
   outTotalVar: string
 ): string {
-  if (caps.subgroups && caps.subgroupId) {
-    return /* wgsl */ `
-  let ${prefix}_v = (${valExpr});
-  let ${prefix}_sg_excl = subgroupExclusiveAdd(${prefix}_v);
-  let ${prefix}_sg_sum = subgroupAdd(${prefix}_v);
-  if (subgroupElect()) {
-    ${prefix}_sg[sg_id] = ${prefix}_sg_sum;
-  }
-  workgroupBarrier();
-  if (lane == 0u) {
-    var ${prefix}_acc = 0u;
-    let ${prefix}_n = min(num_sg, 16u);
-    for (var ${prefix}_s = 0u; ${prefix}_s < ${prefix}_n; ${prefix}_s++) {
-      let ${prefix}_cur = ${prefix}_sg[${prefix}_s];
-      ${prefix}_sg[${prefix}_s] = ${prefix}_acc;
-      ${prefix}_acc += ${prefix}_cur;
-    }
-    ${prefix}_total = ${prefix}_acc;
-  }
-  workgroupBarrier();
-  let ${outExclVar} = ${prefix}_sg[sg_id] + ${prefix}_sg_excl;
-  let ${outTotalVar} = workgroupUniformLoad(&${prefix}_total);`;
-  }
   return /* wgsl */ `
   ${prefix}_vals[lane] = (${valExpr});
   workgroupBarrier();
@@ -281,57 +251,21 @@ export function prefixScan64ExclusiveWgsl(
 
 /** Workgroup storage declarations for an ordered 256-lane `vec2u` inclusive prefix scan (VSM `build_bins`). */
 export function prefixScan256Vec2LdsWgsl(
-  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId">,
   prefix: string
 ): string {
-  if (caps.subgroups && caps.subgroupId) {
-    // Supports any hardware subgroup width >= 4 (256 / 4 = 64 subgroups max).
-    return `var<workgroup> ${prefix}_sg: array<vec2u, 64>;\nvar<workgroup> ${prefix}_total: vec2u;\n`;
-  }
   return `var<workgroup> ${prefix}_vals: array<vec2u, 256>;\nvar<workgroup> ${prefix}_grp: array<vec2u, 16>;\nvar<workgroup> ${prefix}_total: vec2u;\n`;
 }
 
 /**
  * Ordered 256-lane `vec2u` inclusive prefix scan in uniform workgroup control flow.
- * - `subgroups + subgroup_id`: 2 barriers (replaces 16-barrier Hillis-Steele in `vsm_geometry.ts::build_bins`).
- * - Core fallback: 3-barrier 16x16 two-level scan.
+ * A two-level scan ordered by local_invocation_index.
  */
 export function prefixScan256Vec2InclusiveWgsl(
-  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId">,
   prefix: string,
   valExpr: string,
   outInclVar: string,
   outTotalVar: string
 ): string {
-  if (caps.subgroups && caps.subgroupId) {
-    return /* wgsl */ `
-    let ${prefix}_v = (${valExpr});
-    let ${prefix}_sg_incl = vec2u(
-      subgroupInclusiveAdd(${prefix}_v.x),
-      subgroupInclusiveAdd(${prefix}_v.y)
-    );
-    let ${prefix}_sg_sum = vec2u(
-      subgroupAdd(${prefix}_v.x),
-      subgroupAdd(${prefix}_v.y)
-    );
-    if (subgroupElect()) {
-      ${prefix}_sg[sg_id] = ${prefix}_sg_sum;
-    }
-    workgroupBarrier();
-    if (lane == 0u) {
-      var ${prefix}_acc = vec2u(0u);
-      let ${prefix}_n = min(num_sg, 64u);
-      for (var ${prefix}_s = 0u; ${prefix}_s < ${prefix}_n; ${prefix}_s++) {
-        let ${prefix}_cur = ${prefix}_sg[${prefix}_s];
-        ${prefix}_sg[${prefix}_s] = ${prefix}_acc;
-        ${prefix}_acc += ${prefix}_cur;
-      }
-      ${prefix}_total = ${prefix}_acc;
-    }
-    workgroupBarrier();
-    let ${outInclVar} = ${prefix}_sg[sg_id] + ${prefix}_sg_incl;
-    let ${outTotalVar} = workgroupUniformLoad(&${prefix}_total);`;
-  }
   return /* wgsl */ `
     ${prefix}_vals[lane] = (${valExpr});
     workgroupBarrier();

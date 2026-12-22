@@ -23,20 +23,8 @@ import {
   prefixScan256Vec2InclusiveWgsl,
   prefixScan256Vec2LdsWgsl,
   prefixScan64ExclusiveWgsl,
-  prefixScan64LdsWgsl,
-  subgroupDirectivesWgsl,
-  subgroupScanParamsWgsl,
-  type WebGpuGeometryCapabilities
+  prefixScan64LdsWgsl
 } from "../subgroup_primitives.js";
-
-const DEFAULT_VSM_SUBGROUP_CAPS: Pick<
-  WebGpuGeometryCapabilities,
-  "subgroups" | "subgroupId" | "subgroupUniformity"
-> = Object.freeze({
-  subgroups: false,
-  subgroupId: false,
-  subgroupUniformity: false
-});
 
 export function vsmResidentPullWgsl(windEnabled = false): string {
   return /* wgsl */ `
@@ -379,14 +367,10 @@ export function vsmTriangleStreamWgsl(
   pageWords: number,
   clipDistances: boolean,
   windEnabled = false,
-  bankCount = 4,
-  caps: Pick<
-    WebGpuGeometryCapabilities,
-    "subgroups" | "subgroupId" | "subgroupUniformity"
-  > = DEFAULT_VSM_SUBGROUP_CAPS
+  bankCount = 4
 ): string {
   return /* wgsl */ `
-${subgroupDirectivesWgsl(caps)}${GPU_VISIBILITY_KEY_WGSL}
+${GPU_VISIBILITY_KEY_WGSL}
 ${vsmGeometryWgsl(vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 ${windEnabled ? "" : VSM_WPO_WEIGHT_WGSL}
@@ -444,8 +428,8 @@ var<workgroup> wg_prefix_running: u32;
 var<workgroup> uniform_bin_active: u32;
 var<workgroup> uniform_chunk_count: u32;
 var<workgroup> uniform_triangle_count: u32;
-${prefixScan64LdsWgsl(caps, "vsm_bin_pfx")}
-${prefixScan256Vec2LdsWgsl(caps, "vsm_src_scan")}
+${prefixScan64LdsWgsl("vsm_bin_pfx")}
+${prefixScan256Vec2LdsWgsl("vsm_src_scan")}
 fn vsm_chunk_count() -> u32 {
   return min(settings.chunk.y, status.source_count - min(settings.chunk.x, status.source_count));
 }
@@ -897,7 +881,7 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
 @compute @workgroup_size(64)
 fn prefix_bins(
   @builtin(workgroup_id) group: vec3u,
-  @builtin(local_invocation_index) lane: u32${subgroupScanParamsWgsl(caps)}
+  @builtin(local_invocation_index) lane: u32
 ) {
   if (group.x != 0u) {
     return;
@@ -914,7 +898,7 @@ fn prefix_bins(
     if (bin < bins) {
       bin_active = atomicExchange(&states[bins * 4u + bin], 0u);
     }
-    ${prefixScan64ExclusiveWgsl(caps, "vsm_bin_pfx", "bin_active", "chunk_excl", "chunk_total")}
+    ${prefixScan64ExclusiveWgsl("vsm_bin_pfx", "bin_active", "chunk_excl", "chunk_total")}
     let base = workgroupUniformLoad(&wg_prefix_running);
     if (bin < bins) {
       atomicStore(&states[bin * 4u + 1u], base + chunk_excl);
@@ -930,7 +914,7 @@ fn prefix_bins(
 @compute @workgroup_size(256)
 fn build_bins(
   @builtin(workgroup_id) group: vec3u,
-  @builtin(local_invocation_index) lane: u32${subgroupScanParamsWgsl(caps)}
+  @builtin(local_invocation_index) lane: u32
 ) {
   let bin = group.x;
   let first = atomicLoad(&states[bin * 4u + 1u]);
@@ -975,7 +959,7 @@ fn build_bins(
     if (workgroupUniformLoad(&wg_has_hits) == 0u) {
       continue;
     }
-    ${prefixScan256Vec2InclusiveWgsl(caps, "vsm_src_scan", "item", "block_incl", "block_total")}
+    ${prefixScan256Vec2InclusiveWgsl("vsm_src_scan", "item", "block_incl", "block_total")}
     let inclusive = carry + block_incl;
     if (item.y != 0u) {
       indices[first + inclusive.y - 1u] = VsmSourceRange(meshlet, inclusive.x - item.x, inclusive.x, 0u);

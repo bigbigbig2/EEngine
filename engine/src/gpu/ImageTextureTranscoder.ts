@@ -27,6 +27,7 @@ import {
   OPRC_PROCEDURAL_RING_OUTPUT_BYTES,
   OPRC_PROCEDURAL_RING_PARAMS_BYTES,
   fusedMicroNtcGuidedBcWgsl,
+  microNtcExecutionPlan,
   fusedOprcProceduralBcWgsl
 } from "../shaders/gpu_bc_encoder/index.js";
 import type { MicroNtcTilePayload } from "../assets/codec/MicroNtcGuidedBc.js";
@@ -136,6 +137,7 @@ interface MicroNtcRingState {
   readonly inputScratch: Uint32Array;
   readonly useF16: boolean;
   readonly useSubgroups: boolean;
+  readonly blocksPerWorkgroup: number;
   prepared: boolean;
   busy: boolean;
 }
@@ -1457,9 +1459,9 @@ export class ImageTextureTranscoder {
       return this.#microNtcRing;
     }
     const useF16 = this.#device.features.has("shader-f16");
-    const sgMin = (this.#device as GPUDevice & { adapterInfo?: { subgroupMinSize?: number } }).adapterInfo
-      ?.subgroupMinSize;
-    const useSubgroups = this.#device.features.has("subgroups") && (sgMin === undefined || sgMin >= 8);
+    const adapter = (this.#device as GPUDevice & { adapterInfo?: { subgroupMinSize?: number; subgroupMaxSize?: number } }).adapterInfo;
+    const { useSubgroups, blocksPerWorkgroup } = microNtcExecutionPlan(this.#device.features.has("subgroups"),
+      globalThis.navigator?.gpu?.wgslLanguageFeatures.has("subgroup_id") === true, adapter?.subgroupMinSize, adapter?.subgroupMaxSize);
     const batchParamsBytes = MICRO_NTC_RING_PARAMS_SLOTS * MICRO_NTC_PARAMS_BYTES;
     const batchMlpBytes = MICRO_NTC_RING_PARAMS_SLOTS * MICRO_NTC_RING_MLP_STRIDE;
     const layout = this.#device.createBindGroupLayout({
@@ -1564,6 +1566,7 @@ export class ImageTextureTranscoder {
       inputScratch: new Uint32Array(MICRO_NTC_RING_INPUT_BYTES / 4),
       useF16,
       useSubgroups,
+      blocksPerWorkgroup,
       prepared: false,
       busy: false
     };
@@ -1721,7 +1724,7 @@ export class ImageTextureTranscoder {
     const mlpScratch = ring.mlpScratch;
     const inputScratch = ring.inputScratch;
     const mlpSlotWords = MICRO_NTC_RING_MLP_STRIDE / 4;
-    const blocksPerWgX = ring.useSubgroups ? 8 : 4;
+    const blocksPerWgX = ring.blocksPerWorkgroup;
     let maxWgX = 1;
     let maxWgY = 1;
     let batchModeTier: 0 | 1 | 2 = 0; // 0 = pure Mode 6, 1 = 1-subset Mode 5/6, 2 = full all-8-mode
