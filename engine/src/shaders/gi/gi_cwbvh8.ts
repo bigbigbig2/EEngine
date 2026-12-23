@@ -2309,7 +2309,8 @@ export function giCwbvh8ShadowInlineWgsl(
   includeInstanceRecord = true,
   wantHitDist = true,
   hasBackBias = true,
-  hasAlphaOmm = true
+  hasAlphaOmm = true,
+  auditCounters = false
 ): string {
   // Turing-optimal 2.00 KiB LDS layout for opaque (`6 * 64 * 4 = 1536 B` stack + `2 * 64 * 4 = 512 B` TLAS ctx):
   //   0: tlasNode (bits 0..19) | topSteps (bits 20..31)
@@ -2440,7 +2441,14 @@ struct GiCwbvh8ShadowOptics {
 ${hasAlphaOmm ? swOmmEvalTriN3ForBufferWgsl("shi_omm_words", "shi_omm_eval_n3") : ""}
 
 var<workgroup> wg_shi_stack: array<u32, ${wgSize * GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}>;
-var<workgroup> wg_shi_ctx: array<u32, ${wgSize * ctxSlots}>;
+var<workgroup> wg_shi_ctx: array<u32, ${wgSize * ctxSlots}>;${
+    auditCounters
+      ? `
+var<private> shi_audit_tlas: u32 = 0u;
+var<private> shi_audit_blas: u32 = 0u;
+var<private> shi_audit_tris: u32 = 0u;`
+      : ""
+  }
 ${fresnelHelper}
 fn shi_box_span_inv(originInv: vec3f, invDir: vec3f, low: vec3f, high: vec3f, interval: vec2f) -> vec2f {
   let pad = max(max(abs(low), abs(high)), vec3f(1.0)) * 1.0e-5 + vec3f(1.0e-4);
@@ -2518,7 +2526,14 @@ fn sh_trace_shadow_ray(
   lid: u32
 ) -> vec4f {
   let tMin = max(tMinIn, 0.0);
-  let tMax = max(tMin, tMaxIn);
+  let tMax = max(tMin, tMaxIn);${
+    auditCounters
+      ? `
+  shi_audit_tlas = 0u;
+  shi_audit_blas = 0u;
+  shi_audit_tris = 0u;`
+      : ""
+  }
   if (!gi_cwbvh8_finite(tMax) || tMax <= tMin || all(rayDir == vec3f(0.0)) || shi_limits.w == 0u) {
     return vec4f(1.0, 1.0, 1.0, 65000.0);
   }
@@ -2578,7 +2593,7 @@ fn sh_trace_shadow_ray(
           runLoop = false;
           break;
         }
-        topSteps++;
+        topSteps++;${auditCounters ? "\n        shi_audit_tlas += 1u;" : ""}
         var descend = false;
         let topN = shi_top[tlasNode];
         if ((topN.occupied & 8u) != 0u && (topN.occupied & shOccMask) != 0u) {
@@ -2704,7 +2719,7 @@ fn sh_trace_shadow_ray(
       let ordinal = instPacked & 0x0fffffffu;
       let instClassMask = instPacked >> 28u;
 
-      for (var ci = 0u; ci < leaf.triCount; ci++) {
+      for (var ci = 0u; ci < leaf.triCount; ci++) {${auditCounters ? "\n        shi_audit_tris += 1u;" : ""}
         let triIdx = leaf.firstTri + ci;
         let v0 = vec3f(shi_cwbvh8_tris[triIdx].v0x, shi_cwbvh8_tris[triIdx].v0y, shi_cwbvh8_tris[triIdx].v0z);
         let e1 = vec3f(shi_cwbvh8_tris[triIdx].v1x, shi_cwbvh8_tris[triIdx].v1y, shi_cwbvh8_tris[triIdx].v1z) - v0;
@@ -2763,7 +2778,7 @@ fn sh_trace_shadow_ray(
         sp = 0u;
         continue;
       }
-      blasSteps++;
+      blasSteps++;${auditCounters ? "\n      shi_audit_blas += 1u;" : ""}
 
       let baseN = nodeGroup & 0x00ffffffu;
       let nMask = nodeGroup >> 24u;

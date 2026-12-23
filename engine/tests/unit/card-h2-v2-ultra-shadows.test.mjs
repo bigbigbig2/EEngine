@@ -511,3 +511,43 @@ test("R2.10 Solar TileEvidence ABI, depth32float precision floors, unbacked Alph
   assert.match(noOmmInline, /select\(1u, 0u, isAlpha\)|select\(\d+u, 0u, isAlpha\)/);
   assert.match(withOmmInline, /var ommState = 0u;/);
 });
+
+test("R2.11 Certificate-driven selective sun trace deletes wide dynamic 4-SPP brute force and exposes cold traceAudit", async () => {
+  const {
+    sunShadowClassifyAndPreMarchWgsl,
+    sunShadowCwbvh8ActiveTilesWgsl,
+    sunShadowSigmaResolveWgsl
+  } = await import("../../.test-dist/shaders/lighting/sun_shadow_v2.js");
+  const { giCwbvh8ShadowInlineWgsl } = await import("../../.test-dist/shaders/gi/gi_cwbvh8.js");
+
+  const s1 = sunShadowClassifyAndPreMarchWgsl("stable-pcf", true, "smrt", true, false);
+  const s2Prod = sunShadowCwbvh8ActiveTilesWgsl(false, true, false, false);
+  const s2Audit = sunShadowCwbvh8ActiveTilesWgsl(false, true, false, true);
+  const s4 = sunShadowSigmaResolveWgsl(false, true);
+
+  // Stage 1: single verified certificate path (no dual legacy all_lit / lit_m_raw), 2-queue indirect (no [8]/[12])
+  assert.doesNotMatch(s1, /\blit_m_raw\b|\ball_lit\b|tile_indirect\[8\]|tile_indirect\[12\]/);
+  assert.match(s1, /wg_r_bounds: array<vec4f, 64>/);
+  assert.match(s1, /allow_spatial_empty/);
+  assert.match(s1, /tile_indirect\[4\]/);
+
+  // Stage 2: 4-SPP brute force deleted; production has zero trace_audit bindings; cold audit enables exact counters
+  assert.doesNotMatch(s2Prod, /SUN_VOGEL|wg_cwbvh_mixed|dyn_4spp_px|trace_audit|shi_audit_/);
+  assert.match(s2Audit, /@binding\(7\) var<storage, read_write> trace_audit: array<atomic<u32>>/);
+  assert.match(s2Audit, /shi_audit_tlas/);
+  assert.match(s2Audit, /shi_audit_blas/);
+  assert.match(s2Audit, /shi_audit_tris/);
+
+  // Inline CWBVH-8 audit counters are strictly compile-time gated
+  const inlineProd = giCwbvh8ShadowInlineWgsl(false, 64, 1, true, true, true, false, false);
+  const inlineAudit = giCwbvh8ShadowInlineWgsl(false, 64, 1, true, true, true, false, true);
+  assert.doesNotMatch(inlineProd, /shi_audit_/);
+  assert.match(inlineAudit, /shi_audit_tris \+= 1u;/);
+
+  // Stage 4 SIGMA resolve: deleted redundant per-pixel is_dyn_4spp & SIGMA_INNER_4; unified inverse-variance 1-SPP path
+  assert.doesNotMatch(s4, /is_dyn_4spp|SIGMA_INNER_4/);
+  const s4Main = s4.slice(s4.indexOf("fn main("));
+  assert.doesNotMatch(s4Main, /sun_ray_hits_moving_aabb\(/);
+  assert.match(s4, /if \(n_eff < 1\.5 && sigma_perp >= 1\.25\)/);
+  assert.match(s4, /let w_center = select\(1\.0, 0\.25, n_eff < 1\.5 && mip_lo >= 1u\);/);
+});

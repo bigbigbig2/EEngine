@@ -19,6 +19,11 @@ export class Material {
     return this._id;
   }
 
+  /** True when the material participates in transparent coverage (matches RendererCore shadow/bounds semantics). */
+  get transparent(): boolean {
+    return this.transparency_mode === TransparencyMode.Transparent;
+  }
+
   equals(other: Material): boolean {
     return (
       Object.getPrototypeOf(this) === Object.getPrototypeOf(other) &&

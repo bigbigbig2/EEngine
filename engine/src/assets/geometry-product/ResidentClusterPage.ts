@@ -228,16 +228,14 @@ export function prepareResidentClusterPageSync(
   const coldRows = new Uint32Array(count * COLD_CLUSTER_META_WORDS);
   let cursor = 0;
 
-  // Exact-leaf sequential original-triangle bases for VSM SW-OMM (ColdClusterMeta.reserved),
-  // computed inline during the single group/meshlet pass.
-  const isOfflineNative = descriptor.producerKind === "offline-native";
-  let assetTriCursor: Map<number, number> | undefined;
-  let queryPage: GeometryQueryPage | undefined;
-  if (options?.queryBytes !== undefined) {
-    queryPage = decodeGeometryQueryPage(descriptor, pageId, options.queryBytes);
-  } else if (!isOfflineNative) {
-    assetTriCursor = new Map<number, number>();
-  }
+  // Exact-leaf sequential original-triangle bases for VSM SW-OMM (ColdClusterMeta.reserved):
+  // ONLY populated when a verified GeometryQueryPage explicitly proves `primitiveMode === 0`
+  // (contiguous sequential source triangles). Never fabricate sequential indices without queryBytes
+  // on web-runtime geometries whose meshlet clusterizer spatially reorders triangles!
+  const queryPage: GeometryQueryPage | undefined =
+    options?.queryBytes !== undefined
+      ? decodeGeometryQueryPage(descriptor, pageId, options.queryBytes)
+      : undefined;
 
   // Single fused pass: convert vertices + triangles + provoking tables directly into reusable scratch,
   // fill SoA positions inline for backface cone computation, and populate 3-stream cluster rows.
@@ -569,23 +567,16 @@ export function prepareResidentClusterPageSync(
       cullF32[cAt + 6] = page.getFloat32(mAt + M.bboxMax + 8, true);
       cullRows[cAt + 7] = refineGroupId >>> 0;
 
-      // Stream 3: ColdClusterMeta (16 B = 4 words). Word 2 stores asset-relative LOD0 triangle start for multi-cluster VSM SW-OMM.
+      // Stream 3: ColdClusterMeta (16 B = 4 words). Word 2 stores verified sequential LOD0 triangle start for VSM SW-OMM.
       const clusterId = clusterBegin + local;
       let firstTri = 0xffffffff;
-      if (lodLevel === 0) {
+      if (lodLevel === 0 && queryPage !== undefined) {
         const ctrlAt = control.clusters + clusterId * 16;
         if (control.view.getUint32(ctrlAt, true) === 0xffffffff) {
-          if (queryPage !== undefined) {
-            const record = geometryQueryPageRecord(queryPage, clusterId);
-            const at = 64 + record * 20;
-            const primitiveMode = queryPage.view.getUint32(at + 4, true);
-            firstTri = primitiveMode === 0 ? queryPage.view.getUint32(at + 8, true) : 0xffffffff;
-          } else if (assetTriCursor !== undefined) {
-            const prev = assetTriCursor.get(assetId) ?? 0;
-            const ctrlTriCnt = control.view.getUint32(ctrlAt + 4, true) & 65535;
-            firstTri = prev;
-            assetTriCursor.set(assetId, prev + ctrlTriCnt);
-          }
+          const record = geometryQueryPageRecord(queryPage, clusterId);
+          const at = 64 + record * 20;
+          const primitiveMode = queryPage.view.getUint32(at + 4, true);
+          firstTri = primitiveMode === 0 ? queryPage.view.getUint32(at + 8, true) : 0xffffffff;
         }
       }
       const mAtCold = cursor * COLD_CLUSTER_META_WORDS;

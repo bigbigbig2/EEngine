@@ -254,6 +254,7 @@ export class OpaqueDeferredLightingPass {
   private megaV2Compact = true;
   private megaV2Ping = 0;
   private megaV2HistoryValid = false;
+  private megaV2LastCwbvhActive = false;
   private megaV2LastTopologyRevision = -1;
   private megaV2LastLightRevision = -1;
   private megaV2LastPreExposure = 1.0;
@@ -3403,11 +3404,17 @@ export class OpaqueDeferredLightingPass {
           ranLocalPass = false;
         } else {
           const hist = this.ensureMegaLightsV2History(frame.width, frame.height, compactSort);
+          const traceG1 =
+            cwbvhReady && compiledTrace !== null
+              ? frame.shadowQuery!.encodeInlineShadowGroup(frame.command!, compiledTrace.layouts[1]!)
+              : null;
+          const runTrace = cwbvhReady && traceG1 !== null;
           const resetHistory =
             !this.megaV2HistoryValid ||
             hist.resized ||
             frame.restirReset === true ||
             frame.temporalSeedView === undefined ||
+            runTrace !== this.megaV2LastCwbvhActive ||
             (frame.lightTopologyRevision !== undefined &&
               frame.lightTopologyRevision !== this.megaV2LastTopologyRevision);
           const lightsMoved =
@@ -3462,11 +3469,6 @@ export class OpaqueDeferredLightingPass {
             Math.abs(preExposure - prevPreExposure) <= 1e-4 * Math.max(prevPreExposure, 1e-6);
           const paramsBuf = this.ensureMegaV2ParamsBuffer();
           const hasPrevDepth = frame.previousDepth !== undefined;
-          const traceG1 =
-            cwbvhReady && compiledTrace !== null
-              ? frame.shadowQuery!.encodeInlineShadowGroup(frame.command!, compiledTrace.layouts[1]!)
-              : null;
-          const runTrace = cwbvhReady && traceG1 !== null;
           if (resetHistory || !cameraStatic || lightsMoved || frame.hasMovingInstances === true) {
             this.megaV2StaticFrames = 0;
           } else {
@@ -3790,6 +3792,7 @@ export class OpaqueDeferredLightingPass {
             this.megaV2Ping ^= 1;
           }
           this.megaV2HistoryValid = true;
+          this.megaV2LastCwbvhActive = runTrace;
           if (frame.lightTopologyRevision !== undefined) {
             this.megaV2LastTopologyRevision = frame.lightTopologyRevision;
           }

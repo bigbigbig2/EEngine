@@ -74,6 +74,11 @@ export class StandardMaterial extends Material {
   roughness_factor = 1;
   metallic_factor = 0;
   transmission_factor = 0;
+
+  /** Matches `materialCoverageMode(this) === "transparent"` so alpha-blended & transmissive casters enter shadow-tint bounds. */
+  override get transparent(): boolean {
+    return materialCoverageMode(this) === "transparent";
+  }
   ior_factor = 1.5;
   /** glTF KHR_materials_volume / Card G.5 general optical Beer-Lambert absorption color (linear RGB in [0, 1]). */
   attenuation_color = new Color(1, 1, 1);
