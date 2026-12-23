@@ -7,9 +7,9 @@ export const VSM_BORDER = 0;
 export const VSM_DEFERRED_INVALIDATION_BUDGET = 48;
 /** Reserved paired composite slots inside the single physical atlas when separated static/dynamic WPO caching is active. */
 export const VSM_DYNAMIC_COMPOSITE_POOL_SLOTS = 256;
-/** 8x8 texel blocks per 64x64 physical page stored in static-slot Min/Max PageHZB (64 words = 256 B/slot). */
+/** 8x8 texel blocks (64 words) + whole-page slot min/max (word 64) per 64x64 physical page (260 B/slot). */
 export const VSM_PAGE_HZB_AXIS = 8;
-export const VSM_PAGE_HZB_WORDS_PER_SLOT = VSM_PAGE_HZB_AXIS * VSM_PAGE_HZB_AXIS;
+export const VSM_PAGE_HZB_WORDS_PER_SLOT = VSM_PAGE_HZB_AXIS * VSM_PAGE_HZB_AXIS + 1;
 /** Packed header words at the start of `vsm_cull_aux` (single storage binding for ShadowMeshletBounds). */
 export const VSM_CULL_AUX_HEADER_WORDS = 16;
 /**

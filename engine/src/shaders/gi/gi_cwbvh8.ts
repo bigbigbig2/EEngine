@@ -2613,7 +2613,14 @@ fn sh_trace_shadow_ray(
                 ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,
                 isTransparent
               );`
-                  : `let instClassMask = select(${GI_CWBVH8_MASK_OPAQUE}u, ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u, isTransparent);`
+                  : `let isAlpha = (srcFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
+              // R2.10: Never forge solid OPAQUE on unbacked AlphaTested (MASK) casters without an OMM sidecar;
+              // skip them in inline CWBVH-8 so VSM SMRT resolves their exact native alpha-test texture cutout.
+              let instClassMask = select(
+                select(${GI_CWBVH8_MASK_OPAQUE}u, 0u, isAlpha),
+                ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,
+                isTransparent
+              );`
               }
               let effMask = ${transmissive ? "rayMask" : `(rayMask & (${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u))`};
               if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u &&
@@ -2713,7 +2720,9 @@ fn sh_trace_shadow_ray(
             ? `
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
           let origTriIdx = shi_cwbvh8_tri_orig[triIdx] >> 7u;
-          var ommState = 1u;
+          // R2.10: Default to 0 (skip -> resolved by VSM native alpha-test cutout) when this instance
+          // has no OMM entry instead of forging solid opaque (1) across cutout holes.
+          var ommState = 0u;
           var ommBase = 0xffffffffu;
           var ommTriBase = 0u;
           if (arrayLength(&shi_omm_words) >= 4u && shi_omm_words[0u] == 0x4f4d4d33u) {

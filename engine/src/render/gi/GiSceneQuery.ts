@@ -1859,6 +1859,8 @@ export class GiSceneQuery extends GiGpuOwner {
   private shadowOmmWords: GPUBuffer | null = null;
   private shadowOpticsBuffer: GPUBuffer | null = null;
   private shadowHasTransparentCasters = false;
+  private shadowHasAlphaTestedCasters = false;
+  private shadowHasUnbackedAlphaTestedCasters = false;
   private shadowOpticsEpochValue = 0;
   private shadowOmmEpochValue = 0;
 
@@ -1869,6 +1871,8 @@ export class GiSceneQuery extends GiGpuOwner {
     readonly ommWords?: GPUBuffer | null;
     readonly optics?: GPUBuffer | null;
     readonly hasTransparentCasters?: boolean;
+    readonly hasAlphaTestedCasters?: boolean;
+    readonly hasUnbackedAlphaTestedCasters?: boolean;
     readonly opticsEpoch?: number;
     readonly ommEpoch?: number;
   }): void {
@@ -1887,6 +1891,8 @@ export class GiSceneQuery extends GiGpuOwner {
     this.shadowOmmWords = nextOmm;
     this.shadowOpticsBuffer = nextOptics;
     this.shadowHasTransparentCasters = options.hasTransparentCasters === true;
+    this.shadowHasAlphaTestedCasters = options.hasAlphaTestedCasters === true;
+    this.shadowHasUnbackedAlphaTestedCasters = options.hasUnbackedAlphaTestedCasters === true;
   }
 
   get shadowOpticsEpoch(): number {
@@ -1903,6 +1909,14 @@ export class GiSceneQuery extends GiGpuOwner {
 
   get hasAlphaOmmShadowCasters(): boolean {
     return this.shadowOmmWords !== null;
+  }
+
+  get hasAlphaTestedShadowCasters(): boolean {
+    return this.shadowHasAlphaTestedCasters;
+  }
+
+  get hasUnbackedAlphaTestedShadowCasters(): boolean {
+    return this.shadowHasUnbackedAlphaTestedCasters;
   }
 
   /** Authoritative check that Core8 merged meta arena & uniform config fit device binding and owner byte limits. */

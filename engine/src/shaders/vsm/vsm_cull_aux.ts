@@ -194,6 +194,16 @@ fn vsm_cull_aux_page_hzb_minmax(slot: u32, bx: u32, by: u32) -> vec2f {
   }
   return unpack2x16unorm(${bufferIdent}[idx]);
 }
+
+// Reads conservative whole-page (min_rz, max_rz) across all 64x64 texels of a physical slot (word 64).
+fn vsm_cull_aux_page_slot_minmax(slot: u32) -> vec2f {
+  let base = ${bufferIdent}[7];
+  let idx = base + slot * VSM_PAGE_HZB_WORDS_PER_SLOT + 64u;
+  if (idx >= arrayLength(&${bufferIdent})) {
+    return vec2f(0.0, 1.0);
+  }
+  return unpack2x16unorm(${bufferIdent}[idx]);
+}
 `;
 }
 
@@ -463,6 +473,9 @@ struct PageHzbConstants {
 @group(0) @binding(3) var<storage, read_write> hzb_aux_out: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read> hzb_raster_status: VsmRasterStatus;
 
+var<workgroup> wg_page_min_q: atomic<u32>;
+var<workgroup> wg_page_max_q: atomic<u32>;
+
 @compute @workgroup_size(${VSM_PAGE_HZB_AXIS}, ${VSM_PAGE_HZB_AXIS}, 1)
 fn build_page_hzb(
   @builtin(workgroup_id) wg: vec3u,
@@ -494,6 +507,12 @@ fn build_page_hzb(
   if (slot >= hzb_constants.control.w) {
     return;
   }
+  if (lid.x == 0u && lid.y == 0u) {
+    atomicStore(&wg_page_min_q, 65535u);
+    atomicStore(&wg_page_max_q, 0u);
+  }
+  workgroupBarrier();
+
   let atlas_axis = max(1u, hzb_constants.control.y);
   let slot_origin = vec2i(i32((slot % atlas_axis) * ${VSM_PAGE_SIZE}u), i32((slot / atlas_axis) * ${VSM_PAGE_SIZE}u));
   let block_origin = slot_origin + vec2i(i32(lid.x * 8u), i32(lid.y * 8u));
@@ -509,12 +528,27 @@ fn build_page_hzb(
       max_rz = max(max_rz, d);
     }
   }
-  let out_idx = hzb_constants.control.z + slot * ${VSM_PAGE_HZB_WORDS_PER_SLOT}u + lid.y * 8u + lid.x;
+  // R2.10: Conservative 16-bit unorm rounding: floor(min_rz) <= true_min, ceil(max_rz) >= true_max.
+  let min_q = min(u32(floor(clamp(min_rz, 0.0, 1.0) * 65535.0)), 65535u);
+  let max_q = min(u32(ceil(clamp(max_rz, 0.0, 1.0) * 65535.0)), 65535u);
+  let packed = (min_q & 0xffffu) | ((max_q & 0xffffu) << 16u);
+  let slot_base = hzb_constants.control.z + slot * ${VSM_PAGE_HZB_WORDS_PER_SLOT}u;
+  let out_idx = slot_base + lid.y * 8u + lid.x;
   if (out_idx < arrayLength(&hzb_aux_out)) {
-    atomicStore(&hzb_aux_out[out_idx], pack2x16unorm(vec2f(clamp(min_rz, 0.0, 1.0), clamp(max_rz, 0.0, 1.0))));
+    atomicStore(&hzb_aux_out[out_idx], packed);
   }
-  if (lid.x == 0u && lid.y == 0u && arrayLength(&hzb_aux_out) > 11u) {
-    atomicOr(&hzb_aux_out[11], 4u);
+  atomicMin(&wg_page_min_q, min_q);
+  atomicMax(&wg_page_max_q, max_q);
+  workgroupBarrier();
+  if (lid.x == 0u && lid.y == 0u) {
+    let page_packed = (atomicLoad(&wg_page_min_q) & 0xffffu) | ((atomicLoad(&wg_page_max_q) & 0xffffu) << 16u);
+    let page_idx = slot_base + 64u;
+    if (page_idx < arrayLength(&hzb_aux_out)) {
+      atomicStore(&hzb_aux_out[page_idx], page_packed);
+    }
+    if (arrayLength(&hzb_aux_out) > 11u) {
+      atomicOr(&hzb_aux_out[11], 4u);
+    }
   }
 }
 `;

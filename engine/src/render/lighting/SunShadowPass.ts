@@ -17,6 +17,7 @@ import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import {
   SUN_SHADOW_PYR_DOWN_WGSL,
+  SUN_SHADOW_TILE_EVIDENCE_BYTES,
   SUN_SHADOW_V2_DEFAULT_CONTACT_MAX_DIST_M,
   SUN_SHADOW_V2_DEFAULT_CWBVH_START_M,
   SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M,
@@ -185,9 +186,13 @@ export class SunShadowPass {
   private rawVisDistBuffer: GPUBuffer | null = null;
   private activeTilesBuffer: GPUBuffer | null = null;
   private tileFlagsBuffer: GPUBuffer | null = null;
+  private tileEvidenceBuffer: GPUBuffer | null = null;
   private tileIndirectBuffer: GPUBuffer | null = null;
   private sigmaIndirectBuffer: GPUBuffer | null = null;
   private maxActiveTiles = 0;
+  /** R2.10 Gate E diagnostic switches (default false; never alter production shading when false). */
+  public certAuditForceTrace = false;
+  public disableTileEvidence = false;
   private movingInstanceHold = 0;
   private movingUnboundedHold = 0;
   private readonly movingBoundsRing: (MovingShadowCasterBounds | null)[] = [null, null, null];
@@ -224,6 +229,32 @@ export class SunShadowPass {
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting
   ) {}
+
+  /** Cold read-only access to R2.10 explicit 16 B/tile solar certificate & raw visibility buffers for Gate E audits. */
+  get tileEvidenceAudit(): Readonly<{
+    width: number;
+    height: number;
+    tilesX: number;
+    tilesY: number;
+    tileCount: number;
+    tileEvidenceBuffer: GPUBuffer | null;
+    rawVisDistBuffer: GPUBuffer | null;
+    tileIndirectBuffer: GPUBuffer | null;
+    tileFlagsBuffer: GPUBuffer | null;
+  }> {
+    const [w, h] = this.size;
+    return {
+      width: w,
+      height: h,
+      tilesX: Math.ceil(w / 8),
+      tilesY: Math.ceil(h / 8),
+      tileCount: this.maxActiveTiles,
+      tileEvidenceBuffer: this.tileEvidenceBuffer,
+      rawVisDistBuffer: this.rawVisDistBuffer,
+      tileIndirectBuffer: this.tileIndirectBuffer,
+      tileFlagsBuffer: this.tileFlagsBuffer
+    };
+  }
 
   private trackBuffer(buffer: GPUBuffer, label: string): GPUBuffer {
     if (this.accounting !== undefined) {
@@ -344,7 +375,8 @@ export class SunShadowPass {
         ? [
             { binding: 6, visibility: COMPUTE, buffer: { type: "storage" as const } },
             { binding: 7, visibility: COMPUTE, buffer: { type: "storage" as const } },
-            { binding: 9, visibility: COMPUTE, buffer: { type: "storage" as const } }
+            { binding: 9, visibility: COMPUTE, buffer: { type: "storage" as const } },
+            { binding: 10, visibility: COMPUTE, buffer: { type: "storage" as const } }
           ]
         : [{ binding: 8, visibility: COMPUTE, storageTexture: { access: "write-only" as const, format: "rgba8unorm" as const } }])
     ];
@@ -817,7 +849,11 @@ export class SunShadowPass {
       this.maxActiveTiles = Math.max(1, tilesX * tilesY);
       const pixBytes = Math.max(16, pixels * 4);
       this.rawVisDistBuffer = this.trackBuffer(
-        this.device.createBuffer({ label: "SunShadow/raw vis-dist", size: pixBytes, usage: GPUBufferUsage.STORAGE }),
+        this.device.createBuffer({
+          label: "SunShadow/raw vis-dist",
+          size: pixBytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        }),
         "SunShadow/raw vis-dist"
       );
       this.activeTilesBuffer = this.trackBuffer(
@@ -832,9 +868,17 @@ export class SunShadowPass {
         this.device.createBuffer({
           label: "SunShadow/tile flags (3x)",
           size: Math.max(16, this.maxActiveTiles * 12),
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
         }),
         "SunShadow/tile flags (3x)"
+      );
+      this.tileEvidenceBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "SunShadow/tile evidence (16 B/tile)",
+          size: Math.max(16, this.maxActiveTiles * SUN_SHADOW_TILE_EVIDENCE_BYTES),
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+        }),
+        "SunShadow/tile evidence (16 B/tile)"
       );
       this.historyA = this.trackBuffer(
         this.device.createBuffer({ label: "SunShadow/history A", size: pixBytes, usage: GPUBufferUsage.STORAGE }),
@@ -911,6 +955,7 @@ export class SunShadowPass {
     this.releaseTracked(this.rawVisDistBuffer);
     this.releaseTracked(this.activeTilesBuffer);
     this.releaseTracked(this.tileFlagsBuffer);
+    this.releaseTracked(this.tileEvidenceBuffer);
     this.releaseTracked(this.historyA);
     this.releaseTracked(this.historyB);
     this.releaseTracked(this.dilatedMeta);
@@ -920,6 +965,7 @@ export class SunShadowPass {
     this.rawVisDistBuffer = null;
     this.activeTilesBuffer = null;
     this.tileFlagsBuffer = null;
+    this.tileEvidenceBuffer = null;
     this.historyA = null;
     this.historyB = null;
     this.dilatedMeta = null;
@@ -1159,8 +1205,11 @@ export class SunShadowPass {
     }
     const movingBounded = movingAabbMin !== null && movingAabbMax !== null;
     const hasAlphaOmm = shadowQuery !== null && shadowQuery.hasAlphaOmmShadowCasters;
+    const hasAlphaTested = shadowQuery !== null && shadowQuery.hasAlphaTestedShadowCasters;
+    const hasUnbackedAlpha = shadowQuery !== null && shadowQuery.hasUnbackedAlphaTestedShadowCasters;
     const needFarSmrt =
       inputs.wpoActive ||
+      hasUnbackedAlpha ||
       shadowQuery === null ||
       (inputs.maxVisibleReceiverDistM ?? Infinity) >= SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M;
 
@@ -1323,7 +1372,11 @@ export class SunShadowPass {
         transparentBoxes: useTint ? transBoxesPadded : undefined,
         movingAabbMin: movingBounded ? movingAabbMin : null,
         movingAabbMax: movingBounded ? movingAabbMax : null,
-        movingBoxes: movingBounded ? movingBoxesPadded : undefined
+        movingBoxes: movingBounded ? movingBoxesPadded : undefined,
+        hasAlphaTested,
+        hasUnbackedAlpha,
+        certAuditForceTrace: this.certAuditForceTrace,
+        disableTileEvidence: this.disableTileEvidence
       },
       this.paramsData
     );
@@ -1361,7 +1414,8 @@ export class SunShadowPass {
         ? [
             { binding: 6, resource: { buffer: this.activeTilesBuffer! } },
             { binding: 7, resource: { buffer: this.tileIndirectBuffer! } },
-            { binding: 9, resource: { buffer: this.tileFlagsBuffer! } }
+            { binding: 9, resource: { buffer: this.tileFlagsBuffer! } },
+            { binding: 10, resource: { buffer: this.tileEvidenceBuffer! } }
           ]
         : [{ binding: 8, resource: outView }])
     ];

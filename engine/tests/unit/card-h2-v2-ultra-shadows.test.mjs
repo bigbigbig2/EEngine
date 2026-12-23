@@ -414,3 +414,100 @@ test("Card H2 Pillar 4: generic transparent Beer-Lambert + dual-interface Fresne
   assert.match(shvWgsl, /cloud_solar_world/);
   assert.doesNotMatch(shvWgsl, /caustic_cylinder|glass_cylinder_hack/i);
 });
+
+test("R2.10 Solar TileEvidence ABI, depth32float precision floors, unbacked AlphaTested safety, and WGSL contracts", async () => {
+  const {
+    SUN_SHADOW_TILE_EVIDENCE_BYTES,
+    SUN_SHADOW_CERT_STATE,
+    SUN_SHADOW_CERT_REASON,
+    SUN_SHADOW_V2_FLAGS,
+    packSunShadowV2Params,
+    unpackSunShadowTileEvidenceCpu
+  } = await import("../../.test-dist/shaders/lighting/sun_shadow_v2.js");
+  const { giCwbvh8ShadowInlineWgsl } = await import("../../.test-dist/shaders/gi/gi_cwbvh8.js");
+
+  assert.equal(SUN_SHADOW_TILE_EVIDENCE_BYTES, 16);
+  assert.equal(SUN_SHADOW_CERT_STATE.unknown, 0);
+  assert.equal(SUN_SHADOW_CERT_STATE.allLit, 1);
+  assert.equal(SUN_SHADOW_CERT_STATE.allDark, 2);
+  assert.ok(SUN_SHADOW_CERT_REASON.missingPage > 0);
+  assert.ok(SUN_SHADOW_CERT_REASON.crossLayer > 0);
+  assert.ok(SUN_SHADOW_CERT_REASON.unknownMaterial > 0);
+  assert.ok(SUN_SHADOW_CERT_REASON.dynamicCaster > 0);
+  assert.ok(SUN_SHADOW_CERT_REASON.blockersAmbiguous > 0);
+
+  // CPU unpack round-trip of 16 B TileEvidence record
+  const rawBuf = new ArrayBuffer(SUN_SHADOW_TILE_EVIDENCE_BYTES * 2);
+  const u32 = new Uint32Array(rawBuf);
+  const f32 = new Float32Array(rawBuf);
+  const meta =
+    SUN_SHADOW_CERT_STATE.allDark |
+    (2 << 2) |
+    (0 << 4) |
+    (1 << 12) |
+    (1 << 16) |
+    (1 << 20);
+  u32[4] = meta >>> 0;
+  f32[5] = 0.42;
+  f32[6] = 3.75;
+  f32[7] = 0.125;
+  const decoded = unpackSunShadowTileEvidenceCpu(rawBuf, 1);
+  assert.equal(decoded.certState, SUN_SHADOW_CERT_STATE.allDark);
+  assert.equal(decoded.visFlags, 2);
+  assert.equal(decoded.unknownReasons, 0);
+  assert.equal(decoded.minClipLevel, 1);
+  assert.equal(decoded.maxClipLevel, 1);
+  assert.equal(decoded.anyValidSurface, true);
+  assert.ok(Math.abs(decoded.minBlockerM - 0.42) < 1e-5);
+  assert.ok(Math.abs(decoded.maxBlockerM - 3.75) < 1e-5);
+  assert.ok(Math.abs(decoded.receiverSpanM - 0.125) < 1e-5);
+
+  // Params packing exposes hasAlphaTested / hasUnbackedAlpha / certAuditForceTrace / disableTileEvidence flags
+  const packed = new Uint32Array(
+    packSunShadowV2Params({
+      sunDirectionToLight: [0.4, 0.8, 0.4],
+      tanSunAngularRadius: 0.00465,
+      width: 640,
+      height: 360,
+      pxSizePerMeter: 0.002,
+      frameIndex: 1,
+      maxActiveTiles: 3600,
+      cwbvhActive: true,
+      wpoActive: false,
+      wpoDisableDistanceM: 25,
+      contactEnabled: true,
+      hasTransparent: false,
+      bypassSigma: false,
+      hasRt2: true,
+      temporalValid: false,
+      vsmActive: true,
+      hasCullAux: true,
+      hasPrevDepth: false,
+      hasAlphaTested: true,
+      hasUnbackedAlpha: true,
+      certAuditForceTrace: true,
+      disableTileEvidence: false
+    })
+  );
+  assert.ok((packed[13] & SUN_SHADOW_V2_FLAGS.hasAlphaTested) !== 0);
+  assert.ok((packed[13] & SUN_SHADOW_V2_FLAGS.hasUnbackedAlpha) !== 0);
+  assert.ok((packed[13] & SUN_SHADOW_V2_FLAGS.certAuditForceTrace) !== 0);
+  assert.equal(packed[13] & SUN_SHADOW_V2_FLAGS.disableTileEvidence, 0);
+
+  // WGSL soundness contracts: depth32float floor (no 1.5e-4 / 2.0e-4 61-82 cm floor!), TileEvidence struct & binding(10),
+  // and inline CWBVH-8 never forges solid OPAQUE on unbacked AlphaTested instances
+  const s1 = sunShadowClassifyAndPreMarchWgsl("stable-pcf", true, "smrt", true, true);
+  assert.match(s1, /struct SunShadowTileEvidence/);
+  assert.match(s1, /@binding\(10\) var<storage, read_write> tile_evidence: array<SunShadowTileEvidence>/);
+  assert.match(s1, /margin_rz = max\(0\.04 \* depth_scale, 4\.0e-6\)/);
+  assert.match(s1, /eps_rz = max\(0\.015 \* depth_scale, 2\.0e-6\)/);
+  assert.match(s1, /SUN_CERT_REASON_MISSING_PAGE/);
+  assert.match(s1, /SUN_CERT_REASON_CROSS_LAYER/);
+  assert.match(s1, /SUN_CERT_REASON_UNKNOWN_MATERIAL/);
+  assert.match(s1, /SUN_CERT_REASON_DYNAMIC_CASTER/);
+
+  const noOmmInline = giCwbvh8ShadowInlineWgsl(false, 64, 1, true, true, true, false);
+  const withOmmInline = giCwbvh8ShadowInlineWgsl(false, 64, 1, true, true, true, true);
+  assert.match(noOmmInline, /select\(1u, 0u, isAlpha\)|select\(\d+u, 0u, isAlpha\)/);
+  assert.match(withOmmInline, /var ommState = 0u;/);
+});

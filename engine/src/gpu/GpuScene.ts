@@ -2637,6 +2637,28 @@ export class GpuScene {
     return keys;
   }
 
+  /** Low-frequency CPU flag capture parallel to `queryGeometryKeys` for material-class auditing (0 GPU readback). */
+  queryInstanceFlags(handle: InstanceSetHandle, command?: GPUCommandContext): Uint32Array {
+    this.queryBindings(command);
+    const entry = this.requireEntry(
+      handle,
+      "pending",
+      "resident",
+      "pending-patch",
+      "pending-append",
+      "pending-remove",
+      "pending-reconcile"
+    );
+    const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
+    const count = domain === entry ? entry.count : domain.physicalSlots.length;
+    const view = new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
+    const flags = new Uint32Array(count);
+    for (let index = 0; index < count; index++) {
+      flags[index] = view.getUint32(index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags, true);
+    }
+    return flags;
+  }
+
   hasDomain(handle: InstanceSetHandle): boolean {
     const runtime = HANDLE_STATE.get(handle as object);
     const entry = runtime?.scene === this ? this.slots[runtime.slot]?.entry : undefined;

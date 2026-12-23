@@ -1,3 +1,4 @@
+import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../gpu/GeometryPageStreamingRuntime.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
@@ -124,6 +125,7 @@ export class WorldSceneQuery {
   private ordinalOmmBuffer: GPUBuffer | null = null;
   private ordinalOmmHandle: ResourceHandle | null = null;
   private ordinalOmmSource: ReadonlyMap<number, SparseOpacityMicromapN3> | null = null;
+  private ordinalOmmCoveredOrdinals: ReadonlySet<number> | null = null;
   private ordinalOmmSerial = -1;
   private ordinalOmmEpoch = 0;
 
@@ -530,6 +532,7 @@ export class WorldSceneQuery {
         const prevHandle = this.ordinalOmmHandle;
         this.ordinalOmmBuffer = null;
         this.ordinalOmmHandle = null;
+        this.ordinalOmmCoveredOrdinals = null;
         this.ordinalOmmSource = swOmmBySlot;
         this.ordinalOmmSerial = generation!.serial;
         this.ordinalOmmEpoch++;
@@ -574,6 +577,7 @@ export class WorldSceneQuery {
           new Uint32Array(buf.getMappedRange()).set(packed);
           buf.unmap();
           this.ordinalOmmBuffer = buf;
+          this.ordinalOmmCoveredOrdinals = new Set(ordinalOmms.keys());
           this.ordinalOmmHandle =
             this.graphics.resource_accounting?.created(
               {
@@ -592,6 +596,7 @@ export class WorldSceneQuery {
       const prevHandle = this.ordinalOmmHandle;
       this.ordinalOmmBuffer = null;
       this.ordinalOmmHandle = null;
+      this.ordinalOmmCoveredOrdinals = null;
       this.ordinalOmmSource = null;
       this.ordinalOmmSerial = -1;
       this.ordinalOmmEpoch++;
@@ -619,10 +624,35 @@ export class WorldSceneQuery {
       this.opticsEpoch++;
     }
 
+    const activeOmmBuffer = this.ordinalOmmBuffer ?? options.fallbackOmmWords ?? null;
+    let hasAlphaTestedCasters = false;
+    let hasUnbackedAlphaTestedCasters = false;
+    const instFlags = generation?.source.instanceFlags;
+    const physSlots = generation?.source.physicalSlots;
+    const alphaReq = GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.AlphaTested;
+    if (instFlags !== undefined && physSlots !== undefined) {
+      for (let ord = 0; ord < instFlags.length; ord++) {
+        const f = instFlags[ord]!;
+        if ((f & alphaReq) === alphaReq && (f & GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow) === 0) {
+          hasAlphaTestedCasters = true;
+          if (activeOmmBuffer === null) {
+            hasUnbackedAlphaTestedCasters = true;
+            break;
+          }
+          if (this.ordinalOmmBuffer !== null && !(this.ordinalOmmCoveredOrdinals?.has(ord) ?? false)) {
+            hasUnbackedAlphaTestedCasters = true;
+            break;
+          }
+        }
+      }
+    }
+
     query.setShadowResources({
-      ommWords: this.ordinalOmmBuffer ?? options.fallbackOmmWords ?? null,
+      ommWords: activeOmmBuffer,
       optics: nextOptics,
       hasTransparentCasters: options.hasTransparentCasters === true,
+      hasAlphaTestedCasters,
+      hasUnbackedAlphaTestedCasters,
       opticsEpoch: this.opticsEpoch,
       ommEpoch: this.ordinalOmmEpoch
     });

@@ -11,6 +11,7 @@ export class GeometryQueryInstanceSnapshot {
   readonly identitySnapshot: GPUBuffer;
   readonly count: number;
   readonly geometryKeys: Uint32Array;
+  readonly instanceFlags: Uint32Array;
   readonly contentRevision: number;
   private source: GpuSceneQueryBindings;
   private readonly domain: ReturnType<GpuScene["domain"]>;
@@ -48,6 +49,7 @@ export class GeometryQueryInstanceSnapshot {
     this.domain = scene.domain(world);
     this.count = this.domain.count;
     this.geometryKeys = scene.queryGeometryKeys(world, mutationCommand);
+    this.instanceFlags = scene.queryInstanceFlags(world, mutationCommand);
     this.contentRevision = scene.effectiveContentRevision(mutationCommand);
     const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
     if (
