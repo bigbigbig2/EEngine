@@ -21,12 +21,14 @@ import {
 } from "../../gpu/GeometryPageDemandAbiV1.js";
 import {
   LOCAL_VSM_CONSTANTS_BYTES,
+  LOCAL_VSM_DIAGNOSTICS_BYTES,
   LOCAL_VSM_FACE_PROJ_BYTES,
   LOCAL_VSM_FACE_PROJ_WORDS,
   LOCAL_VSM_FACE_STRIDE,
   LOCAL_VSM_LIGHT_HEADER_BYTES,
   LOCAL_VSM_LIGHT_HEADER_WORDS,
   LOCAL_VSM_MAX_FACES,
+  localVsmCompositeSlotQuota,
 } from "../../gpu/GpuLocalVsmAbi.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -40,10 +42,15 @@ import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
 import { VSM_LOCAL_ALLOCATE_WGSL } from "../../shaders/vsm/vsm_local_allocate.js";
 import { VSM_LOCAL_DEMAND_WGSL } from "../../shaders/vsm/vsm_local_demand.js";
 import {
+  LOCAL_VSM_DYN_BACK_OFFSET,
+  LOCAL_VSM_DYN_MASKED_OFFSET,
+  LOCAL_VSM_DYN_NONE_OFFSET,
   LOCAL_VSM_HALF_DRAW_ITEMS,
   LOCAL_VSM_MASKED_OFFSET,
   VSM_LOCAL_CLEAR_WGSL,
+  VSM_LOCAL_COPY_STATIC_WGSL,
   VSM_LOCAL_CULL_WGSL,
+  VSM_LOCAL_FLUSH_SCRATCH_WGSL,
   vsmLocalMaskedRasterWgsl,
   vsmLocalRasterWgsl,
 } from "../../shaders/vsm/vsm_local_raster.js";
@@ -51,7 +58,7 @@ import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import type { LocalVsmFramePlan } from "./LocalVsmDirector.js";
-import { LocalVsmResources } from "./LocalVsmResources.js";
+import { LOCAL_VSM_DIRTY_HEADER_BYTES, LocalVsmResources } from "./LocalVsmResources.js";
 import type { VsmResources } from "./VsmResources.js";
 
 const SCOPE_LOCAL_VSM_DEMAND = 341;
@@ -169,14 +176,21 @@ export class LocalVsmPass {
   private collectFreePipeline?: PreparedComputePipeline;
   private allocatePipeline?: PreparedComputePipeline;
   private finalizeIndirectPipeline?: PreparedComputePipeline;
+  private resetBatchStatePipeline?: PreparedComputePipeline;
+  private prepareOverlayPipeline?: PreparedComputePipeline;
+  private finalizeOverlayPipeline?: PreparedComputePipeline;
+  private copyStaticPipeline?: PreparedComputePipeline;
   private prepareCullDispatchPipeline?: PreparedComputePipeline;
   private cullPipeline?: PreparedComputePipeline;
   private clearAtlasPipeline?: PreparedRenderPipeline;
+  private flushScratchPipeline?: PreparedRenderPipeline;
   private rasterBackPipeline?: PreparedRenderPipeline;
   private rasterNonePipeline?: PreparedRenderPipeline;
+  private rasterDynBackPipeline?: PreparedRenderPipeline;
+  private rasterDynNonePipeline?: PreparedRenderPipeline;
   private readonly maskedPipelines = new Map<
     string,
-    { pipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer }
+    { pipeline: GPURenderPipeline | null; dynPipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer }
   >();
   private maskedPublication: object | null = null;
 
@@ -315,6 +329,19 @@ export class LocalVsmPass {
     this.collectFreePipeline = makeAlloc("collect_free_slots");
     this.allocatePipeline = makeAlloc("allocate_and_emit_dirty");
     this.finalizeIndirectPipeline = makeAlloc("finalize_indirect");
+    this.resetBatchStatePipeline = makeAlloc("reset_batch_state");
+    this.prepareOverlayPipeline = makeAlloc("prepare_dynamic_overlay");
+    this.finalizeOverlayPipeline = makeAlloc("finalize_dynamic_overlay");
+
+    const copyModule = this.device.createShaderModule({
+      label: "LocalVSM/copy_static_to_scratch",
+      code: VSM_LOCAL_COPY_STATIC_WGSL,
+    });
+    this.copyStaticPipeline = new PreparedComputePipeline(this.device, {
+      label: "LocalVSM/copy_static_to_scratch",
+      layout: "auto",
+      compute: { module: copyModule, entryPoint: "copy_static_to_scratch" },
+    });
 
     const cullModule = this.device.createShaderModule({
       label: "LocalVSM/cull",
@@ -344,11 +371,30 @@ export class LocalVsmPass {
       depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" },
     });
 
+    const flushModule = this.device.createShaderModule({
+      label: "LocalVSM/flush_scratch_to_comp",
+      code: VSM_LOCAL_FLUSH_SCRATCH_WGSL,
+    });
+    this.flushScratchPipeline = new PreparedRenderPipeline(this.device, {
+      label: "LocalVSM/flush_scratch_to_comp",
+      layout: "auto",
+      vertex: { module: flushModule, entryPoint: "flush_vs" },
+      fragment: { module: flushModule, entryPoint: "flush_fs", targets: [] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" },
+    });
+
     const defaultBanks = activeGeometryBankCount(this.device);
-    const makeRaster = (cullMode: GPUCullMode, binOffset: number, label: string, banks = defaultBanks) => {
+    const makeRaster = (
+      cullMode: GPUCullMode,
+      binOffset: number,
+      label: string,
+      useComposite = false,
+      banks = defaultBanks
+    ) => {
       const mod = this.device.createShaderModule({
         label,
-        code: vsmLocalRasterWgsl(this.clipDistances, binOffset, banks),
+        code: vsmLocalRasterWgsl(this.clipDistances, binOffset, banks, useComposite),
       });
       return new PreparedRenderPipeline(this.device, {
         label,
@@ -360,8 +406,10 @@ export class LocalVsmPass {
       });
     };
     this.rasterBankCount = defaultBanks;
-    this.rasterBackPipeline = makeRaster("back", 0, "LocalVSM/raster_back");
-    this.rasterNonePipeline = makeRaster("none", LOCAL_VSM_HALF_DRAW_ITEMS, "LocalVSM/raster_none");
+    this.rasterBackPipeline = makeRaster("back", 0, "LocalVSM/raster_back", false);
+    this.rasterNonePipeline = makeRaster("none", LOCAL_VSM_HALF_DRAW_ITEMS, "LocalVSM/raster_none", false);
+    this.rasterDynBackPipeline = makeRaster("back", LOCAL_VSM_DYN_BACK_OFFSET, "LocalVSM/raster_dyn_back", true);
+    this.rasterDynNonePipeline = makeRaster("none", LOCAL_VSM_DYN_NONE_OFFSET, "LocalVSM/raster_dyn_none", true);
   }
 
   private rasterBankCount = 1;
@@ -400,11 +448,18 @@ export class LocalVsmPass {
       this.collectFreePipeline!.prepare(),
       this.allocatePipeline!.prepare(),
       this.finalizeIndirectPipeline!.prepare(),
+      this.resetBatchStatePipeline!.prepare(),
+      this.prepareOverlayPipeline!.prepare(),
+      this.finalizeOverlayPipeline!.prepare(),
+      this.copyStaticPipeline!.prepare(),
       this.prepareCullDispatchPipeline!.prepare(),
       this.cullPipeline!.prepare(),
       this.clearAtlasPipeline!.prepare(),
+      this.flushScratchPipeline!.prepare(),
       this.rasterBackPipeline!.prepare(),
       this.rasterNonePipeline!.prepare(),
+      this.rasterDynBackPipeline!.prepare(),
+      this.rasterDynNonePipeline!.prepare(),
     ])
       .then(() => {
         this.pipelinesPrepared = true;
@@ -502,6 +557,10 @@ export class LocalVsmPass {
       priorStatic !== null &&
       this.matchesStaticDomain(priorStatic, inputs, localSlotBase, localSlotCount);
     if (domainMatches && priorStatic.stableFrames >= LOCAL_VSM_STATIC_CONVERGE_FRAMES) {
+      // R2.09: Zero per-frame dirty/draw/active-face counters on converged static early-exit so
+      // idle frames never report stale counts from the previous active frame.
+      command.clearBuffer(this.resources.getBuffer("diagnostics"), 0, LOCAL_VSM_DIAGNOSTICS_BYTES);
+      command.clearBuffer(this.resources.getBuffer("dirtyPages"), 0, LOCAL_VSM_DIRTY_HEADER_BYTES);
       this.publishLightingDirectory(command, inputs);
       return;
     }
@@ -574,7 +633,8 @@ export class LocalVsmPass {
         ((vsmResources.capabilities.atlasHeight & 0xffff) << 16)) >>>
       0;
     this.constantsU32[29] = plan.staticSceneVersion >>> 0;
-    this.constantsU32[30] = dirtyBudget >>> 0;
+    const compPoolCount = revertDynamic ? 0 : localVsmCompositeSlotQuota(localSlotCount);
+    this.constantsU32[30] = ((dirtyBudget & 0xffff) | ((compPoolCount & 0xffff) << 16)) >>> 0;
     // Card F2 + M2 Roofline bound: enable 2x2 half-res demand for hero dynamic lights (<= 2 moving);
     // when >= 3 lights move simultaneously (bit 7 = multiMovingLights), cap moving lights at mip 2
     // (512x512/face) with Priority-0 mip-4 root allocation and dirtyBudget = 384 so 0 pages flash black
@@ -611,6 +671,7 @@ export class LocalVsmPass {
     const diagnosticsBuf = this.resources.getBuffer("diagnostics");
     const casterSnapshotsBuf = this.resources.getBuffer("casterSnapshots");
     const casterDamagesBuf = this.resources.getBuffer("casterDamages");
+    const scratchDepthBuf = this.resources.getBuffer("scratchDepth");
 
     command.writeBuffer(constantsBuf, 0, this.constantsScratch, 0, LOCAL_VSM_CONSTANTS_BYTES);
     command.writeBuffer(
@@ -636,11 +697,18 @@ export class LocalVsmPass {
     const collectFreePipe = this.collectFreePipeline!.requirePrepared();
     const allocatePipe = this.allocatePipeline!.requirePrepared();
     const finalizePipe = this.finalizeIndirectPipeline!.requirePrepared();
+    const resetBatchPipe = this.resetBatchStatePipeline!.requirePrepared();
+    const prepareOverlayPipe = this.prepareOverlayPipeline!.requirePrepared();
+    const finalizeOverlayPipe = this.finalizeOverlayPipeline!.requirePrepared();
+    const copyStaticPipe = this.copyStaticPipeline!.requirePrepared();
     const prepCullPipe = this.prepareCullDispatchPipeline!.requirePrepared();
     const cullPipe = this.cullPipeline!.requirePrepared();
     const clearAtlasPipe = this.clearAtlasPipeline!.requirePrepared();
+    const flushScratchPipe = this.flushScratchPipeline!.requirePrepared();
     const rasterBackPipe = this.rasterBackPipeline!.requirePrepared();
     const rasterNonePipe = this.rasterNonePipeline!.requirePrepared();
+    const rasterDynBackPipe = this.rasterDynBackPipeline!.requirePrepared();
+    const rasterDynNonePipe = this.rasterDynNonePipeline!.requirePrepared();
 
     const makeAllocGroup = (pipeline: GPUComputePipeline, label: string, bindings: readonly number[]) => {
       const map: Record<number, GPUBuffer> = {
@@ -805,6 +873,27 @@ export class LocalVsmPass {
         { binding: 1, resource: { buffer: dirtyPagesBuf } },
       ],
     });
+    const copyStaticBg = this.bindGroups.create(this.device, {
+      label: "LocalVSM/copy_static_bg",
+      layout: copyStaticPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: constantsBuf } },
+        { binding: 1, resource: { buffer: dirtyPagesBuf } },
+        { binding: 2, resource: { buffer: dirtyFaceMaskBuf } },
+        { binding: 3, resource: vsmResources.atlasDepthView! },
+        { binding: 4, resource: { buffer: scratchDepthBuf } },
+      ],
+    });
+    const flushScratchBg = this.bindGroups.create(this.device, {
+      label: "LocalVSM/flush_scratch_bg",
+      layout: flushScratchPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: constantsBuf } },
+        { binding: 1, resource: { buffer: dirtyPagesBuf } },
+        { binding: 2, resource: { buffer: dirtyFaceMaskBuf } },
+        { binding: 3, resource: { buffer: scratchDepthBuf } },
+      ],
+    });
     const makeRasterGroups = (pipe: GPURenderPipeline, tag: string) => [
       this.bindGroups.create(this.device, {
         label: `LocalVSM/${tag}_g0`,
@@ -830,6 +919,8 @@ export class LocalVsmPass {
 
     const [backG0, backG1] = makeRasterGroups(rasterBackPipe, "raster_back");
     const [noneG0, noneG1] = makeRasterGroups(rasterNonePipe, "raster_none");
+    const [dynBackG0, dynBackG1] = makeRasterGroups(rasterDynBackPipe, "raster_dyn_back");
+    const [dynNoneG0, dynNoneG1] = makeRasterGroups(rasterDynNonePipe, "raster_dyn_none");
 
     // Lazily compile masked AlphaTest local-VSM pipelines ONLY when masked rasterClasses exist (0 cost on opaque scenes).
     const pub = inputs.runtime.nativeMaterials?.publication ?? null;
@@ -839,6 +930,7 @@ export class LocalVsmPass {
     }
     const maskedDraws: {
       readonly pipeline: GPURenderPipeline;
+      readonly dynPipeline: GPURenderPipeline | null;
       readonly g0: GPUBindGroup;
       readonly g1: GPUBindGroup;
       readonly g2: GPUBindGroup;
@@ -859,11 +951,25 @@ export class LocalVsmPass {
             LOCAL_VSM_MASKED_OFFSET,
             classIdx,
             hashed,
-            banks.length
+            banks.length,
+            false
+          );
+          const dynCode = vsmLocalMaskedRasterWgsl(
+            route.program,
+            this.clipDistances,
+            LOCAL_VSM_DYN_MASKED_OFFSET,
+            classIdx,
+            hashed,
+            banks.length,
+            true
           );
           const mod = this.device.createShaderModule({
             label: `LocalVSM/raster_masked_${classIdx}`,
             code
+          });
+          const dynMod = this.device.createShaderModule({
+            label: `LocalVSM/raster_dyn_masked_${classIdx}`,
+            code: dynCode
           });
           const g0Layout = this.device.createBindGroupLayout({
             entries: [
@@ -894,24 +1000,30 @@ export class LocalVsmPass {
               visibility: GPUShaderStage.FRAGMENT
             }))
           });
+          const pipeLayout = this.device.createPipelineLayout({ bindGroupLayouts: [g0Layout, g1Layout, g2Layout] });
           const frameInputsBuffer = this.device.createBuffer({
             label: `LocalVSM/masked_frame_inputs_${classIdx}`,
             size: Math.max(16, route.frameInputs.byteLength),
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
           });
           this.device.queue.writeBuffer(frameInputsBuffer, 0, route.frameInputs);
-          const entry: { pipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer } = {
+          const entry: {
+            pipeline: GPURenderPipeline | null;
+            dynPipeline: GPURenderPipeline | null;
+            readonly frameInputsBuffer: GPUBuffer;
+          } = {
             pipeline: null,
+            dynPipeline: null,
             frameInputsBuffer
           };
           this.maskedPipelines.set(key, entry);
-          // Card D3: compile masked LocalVSM PSO asynchronously (0 sync compiles in main loop).
+          // Card D3: compile masked LocalVSM PSOs asynchronously (0 sync compiles in main loop).
           void PipelineCompilationQueue.forDevice(this.device)
             .run(
               () =>
                 this.device.createRenderPipelineAsync({
                   label: `LocalVSM/raster_masked_${classIdx}`,
-                  layout: this.device.createPipelineLayout({ bindGroupLayouts: [g0Layout, g1Layout, g2Layout] }),
+                  layout: pipeLayout,
                   vertex: { module: mod, entryPoint: "vs" },
                   fragment: { module: mod, entryPoint: "fs", targets: [] },
                   primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
@@ -924,6 +1036,28 @@ export class LocalVsmPass {
               (pipeline) => {
                 if (this.maskedPipelines.get(key) === entry) {
                   entry.pipeline = pipeline;
+                }
+              },
+              () => undefined
+            );
+          void PipelineCompilationQueue.forDevice(this.device)
+            .run(
+              () =>
+                this.device.createRenderPipelineAsync({
+                  label: `LocalVSM/raster_dyn_masked_${classIdx}`,
+                  layout: pipeLayout,
+                  vertex: { module: dynMod, entryPoint: "vs" },
+                  fragment: { module: dynMod, entryPoint: "fs", targets: [] },
+                  primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+                  depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
+                }),
+              `LocalVSM/raster_dyn_masked_${classIdx}`,
+              PipelineCompilationPriority.Normal
+            )
+            .then(
+              (pipeline) => {
+                if (this.maskedPipelines.get(key) === entry) {
+                  entry.dynPipeline = pipeline;
                 }
               },
               () => undefined
@@ -961,22 +1095,26 @@ export class LocalVsmPass {
           layout: cached.pipeline.getBindGroupLayout(2),
           entries: [...route.materialEntries]
         });
-        maskedDraws.push({ pipeline: cached.pipeline, g0, g1, g2 });
+        maskedDraws.push({ pipeline: cached.pipeline, dynPipeline: cached.dynPipeline, g0, g1, g2 });
       }
     }
 
+    const prepareOverlayBg = makeAllocGroup(
+      prepareOverlayPipe,
+      "LocalVSM/prepare_overlay",
+      [0, 2, 3, 4, 7, 8, 10, 11]
+    );
+    const resetBatchBg = makeAllocGroup(resetBatchPipe, "LocalVSM/reset_batch", [8, 10]);
+
     let clearedDirty = false;
     localExecution.selectBatches(command, (first) => {
-      // V2-W1: Merge per-batch reset + prepCull + indirect cull into ONE GPUComputePassEncoder.
+      // V2-W1 + R2.09: Per-batch reset + prepCull + 6-bin cull + exact on-demand composite slot pairing.
       const cullPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_RASTER, {
         label: "LocalVSM/prep_and_cull",
       });
       if (!first) {
-        cullPass.setPipeline(finalizePipe);
-        cullPass.setBindGroup(
-          0,
-          makeAllocGroup(finalizePipe, "LocalVSM/finalize_indirect_batch", [0, 7, 9, 10, 11])
-        );
+        cullPass.setPipeline(resetBatchPipe);
+        cullPass.setBindGroup(0, resetBatchBg);
         cullPass.dispatchWorkgroups(1);
       }
       cullPass.setPipeline(prepCullPipe);
@@ -988,8 +1126,15 @@ export class LocalVsmPass {
       cullPass.setBindGroup(0, cullGroup0);
       cullPass.setBindGroup(1, cullGroup1);
       cullPass.dispatchWorkgroupsIndirect(cullIndirectBuf, 0);
+
+      if (compPoolCount > 0) {
+        cullPass.setPipeline(prepareOverlayPipe);
+        cullPass.setBindGroup(0, prepareOverlayBg);
+        cullPass.dispatchWorkgroups(1);
+      }
       cullPass.end();
 
+      // Pass A: Static-dirty clear & static caster raster into immutable static slots (0 draws on dynamic-only frames!).
       const renderPass = beginNativeRenderPass(command, SCOPE_LOCAL_VSM_RASTER, {
         label: "LocalVSM/atlas_raster",
         colorAttachments: [],
@@ -1024,6 +1169,51 @@ export class LocalVsmPass {
         renderPass.drawIndirect(indirectArgsBuf, 48);
       }
       renderPass.end();
+
+      if (compPoolCount > 0) {
+        // Pass B: Copy immutable static depth -> scratchDepth for ONLY dynamic-hit pages (0 WGs when static!).
+        const copyPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_RASTER, {
+          label: "LocalVSM/copy_static_to_scratch",
+        });
+        copyPass.setPipeline(copyStaticPipe);
+        copyPass.setBindGroup(0, copyStaticBg);
+        copyPass.dispatchWorkgroupsIndirect(indirectArgsBuf, 128);
+        copyPass.end();
+
+        // Pass C: Flush static scratch -> paired composite_slot (depthCompare: always) & merge dynamic casters (depthCompare: greater).
+        const dynPass = beginNativeRenderPass(command, SCOPE_LOCAL_VSM_RASTER, {
+          label: "LocalVSM/atlas_dynamic_overlay",
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: vsmResources.atlasDepthView!,
+            depthLoadOp: "load",
+            depthStoreOp: "store",
+          },
+        });
+        dynPass.setPipeline(flushScratchPipe);
+        dynPass.setBindGroup(0, flushScratchBg);
+        dynPass.drawIndirect(indirectArgsBuf, 64);
+
+        dynPass.setPipeline(rasterDynBackPipe);
+        dynPass.setBindGroup(0, dynBackG0);
+        dynPass.setBindGroup(1, dynBackG1);
+        dynPass.drawIndirect(indirectArgsBuf, 80);
+
+        dynPass.setPipeline(rasterDynNonePipe);
+        dynPass.setBindGroup(0, dynNoneG0);
+        dynPass.setBindGroup(1, dynNoneG1);
+        dynPass.drawIndirect(indirectArgsBuf, 96);
+
+        for (const m of maskedDraws) {
+          if (m.dynPipeline === null) continue;
+          dynPass.setPipeline(m.dynPipeline);
+          dynPass.setBindGroup(0, m.g0);
+          dynPass.setBindGroup(1, m.g1);
+          dynPass.setBindGroup(2, m.g2);
+          dynPass.drawIndirect(indirectArgsBuf, 112);
+        }
+        dynPass.end();
+      }
     });
 
     if (!clearedDirty) {
@@ -1040,6 +1230,20 @@ export class LocalVsmPass {
       clearRenderPass.setBindGroup(0, clearBg);
       clearRenderPass.drawIndirect(indirectArgsBuf, 0);
       clearRenderPass.end();
+    }
+
+    if (compPoolCount > 0) {
+      // Free composite slots on vacated or pure-static pages and revert their descriptors to static slots.
+      const finPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_RASTER, {
+        label: "LocalVSM/finalize_dynamic_overlay",
+      });
+      finPass.setPipeline(finalizeOverlayPipe);
+      finPass.setBindGroup(
+        0,
+        makeAllocGroup(finalizeOverlayPipe, "LocalVSM/finalize_overlay", [0, 3, 4, 7, 8])
+      );
+      finPass.dispatchWorkgroups(Math.max(1, Math.ceil(Math.min(dirtyBudget, 1024) / 64)));
+      finPass.end();
     }
 
     // 5. Publish compact headers + face projections + 4-byte descriptors into FinalPixel lighting_directory

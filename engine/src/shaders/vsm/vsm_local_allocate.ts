@@ -1,15 +1,19 @@
 /**
- * GPU-driven residency allocator for Local Light VSM:
- *   1. clear_frame: resets per-frame request/dirty/indirect/diagnostic scratch.
- *   2. invalidate_stale_slots: reclaims physical slots from moved lights or static scene changes.
- *   3. touch_and_collect_misses: hits cached slots (0 raster work!), compacts cache misses.
- *   4. collect_free_slots: builds free-first / LRU-ordered physical slot candidate queue.
- *   5. allocate_and_emit_dirty: binds misses to slots, evicts old owners cleanly, emits dirty work
- *      and per-face dirty linked lists, and updates compact 4-byte sampling descriptors.
- *   6. finalize_indirect: populates Clear + Raster indirect draw arguments.
+ * GPU-driven residency allocator for Local Light VSM (R2.09 Static Depth + Sparse Dynamic Overlay):
+ *   1. clear_frame: resets per-frame request/dirty/indirect/overlay/diagnostic scratch.
+ *   2. collect_caster_damages: classifies static vs dynamic-only caster AABB deltas.
+ *   3. invalidate_stale_slots: evicts static/light-moved pages; preserves cached static slots on
+ *      dynamic-only caster motion by flagging LOCAL_VSM_FLAG_DIRTY | LOCAL_VSM_FLAG_DYNAMIC_ONLY.
+ *   4. touch_and_collect_misses: hits cached slots (protecting live composite slots too), queues
+ *      dynamic-only overlay refreshes separately from static misses.
+ *   5. collect_free_slots: builds free/LRU queues for BOTH static slots and composite overlay pool.
+ *   6. allocate_and_emit_dirty: allocates static misses & emits dynamic-only works without fake static_dirty.
+ *   7. finalize_indirect / reset_batch_state / prepare_dynamic_overlay / finalize_dynamic_overlay:
+ *      exact on-demand composite slot pairing, 6-bin indirect dispatch, and instant vacated-slot release.
  */
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { LOCAL_VSM_ABI_WGSL } from "../../gpu/GpuLocalVsmAbi.js";
+import { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS } from "../../render/vsm/LocalVsmResources.js";
 
 export const LOCAL_VSM_MAX_CASTER_DAMAGES_WGSL = 512;
 
@@ -22,17 +26,17 @@ struct LocalVsmConstants {
   camera_pos_fov: vec4f,
   viewport_and_lights: vec4u, // width, height, lightCount, faceCount
   atlas_and_frame: vec4u,     // atlasPagesPerAxis, localSlotBase, localSlotCount, frameSerial
-  partition_and_flags: vec4u, // atlasDimension, staticSceneVersion, dirtyBudget, flags | (instanceHighWater << 10)
+  partition_and_flags: vec4u, // atlasDimension, staticSceneVersion, dirtyBudget | (compPoolCount << 16), flags | (instanceHighWater << 10)
 }
 
 struct LocalCasterSnapshot {
-  min_flags: vec4f, // xyz = world AABB min, w = bitcast<f32>(flags_key)
+  min_flags: vec4f, // xyz = world AABB min, w = bitcast<f32>(flags_key | (is_dyn << 31))
   max_rev: vec4f,   // xyz = world AABB max, w = bitcast<f32>(rev_key)
 }
 
 struct LocalCasterDamage {
   old_min: vec4f, // xyz = prior world min, w = 1.0 if valid caster else 0.0
-  old_max: vec4f, // xyz = prior world max
+  old_max: vec4f, // xyz = prior world max, w = 1.0 if static damage else 0.0 (dynamic-only)
   new_min: vec4f, // xyz = current world min, w = 1.0 if valid caster else 0.0
   new_max: vec4f, // xyz = current world max
 }
@@ -55,32 +59,41 @@ struct DirtyPagesBuffer {
   works: array<LocalVsmDirtyWork>,
 }
 
-// Reuses draw_items buffer during allocation as transient miss queues & free-slot list:
+// Reuses draw_items buffer during allocation as transient miss queues & static free-slot list:
 //   [0] = fine_miss_count (mip 0..2), [1] = free_count, [2] = stale_lru_count,
 //   [3] = coarse_miss_count (mip 3), [4] = warm_lru_count (non-coarse only, evictable by mip 3/4),
 //   [5] = root_miss_count (mip 4: 2x2 root fallback, <= 512 entries, ALWAYS allocated strictly FIRST!)
-//   [8 .. 65536): fine miss records (entry, priority), max 32764 entries
-//   [65536 .. 131072): mip-3 coarse miss records
-//   [131072 .. 147456): free slot indices
-//   [147456 .. 163840): stale LRU slot indices (age > sweep_window)
-//   [163840 .. 180224): warm LRU slot indices (age >= 2 && age <= sweep_window, non-coarse only)
-//   [196608 .. 198656): mip-4 root miss records (max 1024 entries; guarantees 0 missing pages even on 8 moving lights!)
-const SCRATCH_MISS_BASE: u32 = 8u;
+//   [6] = dyn_only_count (cached static pages needing dynamic overlay refresh only)
+const SCRATCH_MISS_BASE: u32 = 16u;
 const SCRATCH_COARSE_BASE: u32 = 65536u;
 const SCRATCH_FREE_BASE: u32 = 131072u;
 const SCRATCH_LRU_BASE: u32 = 147456u;
 const SCRATCH_WARM_LRU_BASE: u32 = 163840u;
 const SCRATCH_ROOT_BASE: u32 = 196608u;
+const SCRATCH_DYN_ONLY_BASE: u32 = 200000u;
 
 // dirty_face_mask layout:
 //   [0]: active_face_count
-//   [1..128]: active_face_indices (up to 128)
+//   [1..127]: active_face_indices (up to 127)
 //   [128..255]: face_dirty_head[face] (0xffffffff = empty, singly-linked list into dirty_pages.works)
 //   [256..5759]: per-face bitset (face * 43 + word)
-//   [5760..]: per-dirty-work next index in face linked list
+//   [5760..9855]: per-dirty-work next index in face linked list
+//   [OVERLAY_STATE_BASE..]: sparse dynamic overlay state (masks, active list, composite free/LRU pools)
 const DIRTY_FACE_HEAD_BASE: u32 = 128u;
 const DIRTY_FACE_BITSET_BASE: u32 = 256u;
 const DIRTY_FACE_NEXT_BASE: u32 = 256u + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS;
+
+const OVERLAY_STATE_BASE: u32 = ${LOCAL_VSM_OVERLAY_STATE_BASE_WORDS}u;
+const OVERLAY_BATCH_ACTIVE_COUNT: u32 = OVERLAY_STATE_BASE + 0u;
+const OVERLAY_COMP_CURSOR: u32 = OVERLAY_STATE_BASE + 1u;
+const OVERLAY_FREE_COMP_COUNT: u32 = OVERLAY_STATE_BASE + 2u;
+const OVERLAY_LRU_COMP_COUNT: u32 = OVERLAY_STATE_BASE + 3u;
+const OVERLAY_BATCH_MASK_BASE: u32 = OVERLAY_STATE_BASE + 4u;
+const OVERLAY_FRAME_MASK_BASE: u32 = OVERLAY_STATE_BASE + 36u;
+const OVERLAY_SEEDED_MASK_BASE: u32 = OVERLAY_STATE_BASE + 68u;
+const OVERLAY_ACTIVE_LIST_BASE: u32 = OVERLAY_STATE_BASE + 100u;
+const OVERLAY_FREE_COMP_BASE: u32 = OVERLAY_STATE_BASE + 1124u;
+const OVERLAY_LRU_COMP_BASE: u32 = OVERLAY_STATE_BASE + 2148u;
 
 @group(0) @binding(0) var<uniform> constants: LocalVsmConstants;
 @group(0) @binding(1) var<storage, read> face_projections: array<LocalVsmFaceProjection>;
@@ -102,6 +115,43 @@ const DIRTY_FACE_NEXT_BASE: u32 = 256u + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BI
 // 0: requested_pages, 1: cache_hits, 2: dirty_pages, 3: static_dirty,
 // 4: dynamic_only, 5: evicted_slots, 6: overflow_pages, 7: emitted_draw_items,
 // 8: opaque_back_items, 9: opaque_none_items, 10: masked_items, 11: active_faces
+
+fn comp_pool_count_const() -> u32 {
+  return min(constants.partition_and_flags.z >> 16u, constants.atlas_and_frame.z);
+}
+
+fn detach_composite_slot(comp_slot: u32) {
+  let slot_count = constants.atlas_and_frame.z;
+  if (comp_slot >= slot_count || comp_slot >= arrayLength(&meta_table)) {
+    return;
+  }
+  let cm = meta_table[comp_slot];
+  if ((cm.flags & (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_COMPOSITE_SLOT)) ==
+      (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_COMPOSITE_SLOT)) {
+    let owner = cm.reserved0;
+    let entry = cm.virtual_entry;
+    if (owner < slot_count && owner != comp_slot && owner < arrayLength(&meta_table)) {
+      let om = meta_table[owner];
+      if (om.reserved0 == comp_slot + 1u) {
+        meta_table[owner].reserved0 = 0u;
+        if (
+          (om.flags & (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID)) ==
+            (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID) &&
+          om.virtual_entry == entry &&
+          entry < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE
+        ) {
+          let mip = (om.face_and_mip >> 16u) & 0xfu;
+          let sxy = slot_to_atlas_xy(owner);
+          sampling_descriptors[entry] =
+            local_vsm_pack_descriptor(sxy.x, sxy.y, mip, LOCAL_VSM_DESC_VALID);
+        }
+      }
+    }
+  }
+  meta_table[comp_slot].flags = 0u;
+  meta_table[comp_slot].last_visited = 0u;
+  meta_table[comp_slot].reserved0 = 0u;
+}
 
 fn decode_entry_coords(entry: u32) -> vec4u {
   let face = entry / LOCAL_VSM_FACE_STRIDE;
@@ -127,6 +177,30 @@ fn decode_entry_coords(entry: u32) -> vec4u {
   return vec4u(face, mip, px, py);
 }
 
+fn slot_to_atlas_xy(local_slot: u32) -> vec2u {
+  let global_slot = constants.atlas_and_frame.y + local_slot;
+  let atlas_axis = max(constants.atlas_and_frame.x, 1u);
+  let slot_y = global_slot / atlas_axis;
+  let slot_x = global_slot - slot_y * atlas_axis;
+  return vec2u(slot_x, slot_y);
+}
+
+fn free_paired_comp_slot(static_slot: u32, comp_p1: u32) {
+  if (comp_p1 == 0u) {
+    return;
+  }
+  let comp_slot = comp_p1 - 1u;
+  let slot_count = constants.atlas_and_frame.z;
+  if (comp_slot < slot_count && comp_slot != static_slot && comp_slot < arrayLength(&meta_table)) {
+    let cm = meta_table[comp_slot];
+    if ((cm.flags & LOCAL_VSM_FLAG_COMPOSITE_SLOT) != 0u && cm.reserved0 == static_slot) {
+      meta_table[comp_slot].flags = 0u;
+      meta_table[comp_slot].last_visited = 0u;
+      meta_table[comp_slot].reserved0 = 0u;
+    }
+  }
+}
+
 @compute @workgroup_size(64)
 fn clear_frame(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
@@ -139,12 +213,13 @@ fn clear_frame(@builtin(global_invocation_id) gid: vec3u) {
   }
   if (i < 16u) {
     atomicStore(&diagnostics[i], 0u);
+    atomicStore(&scratch[i], 0u);
   }
   if (i < 64u) {
     atomicStore(&indirect_args[i], 0u);
   }
-  if (i < 6u) {
-    atomicStore(&scratch[i], 0u);
+  if (i < 100u) {
+    atomicStore(&dirty_face_mask[OVERLAY_STATE_BASE + i], 0u);
   }
   if (i == 0u) {
     atomicStore(&dirty_pages.dirty_count, 0u);
@@ -173,9 +248,13 @@ const LOCAL_CASTER_RELEVANT_FLAGS: u32 = ${
   GPU_INSTANCE_FLAGS.GeometryPending
 }u;
 
+const LOCAL_CASTER_DYNAMIC_FLAGS: u32 = ${
+  GPU_INSTANCE_FLAGS.DynamicShadowCaster | GPU_INSTANCE_FLAGS.WindAnimated
+}u;
+
 // Dispatched ONLY on frames where staticSceneVersion changed or snapshots initialize (0 workgroups on static frames).
-// Compares each instance's current world AABB against its persistent GPU snapshot and emits moved caster old/new AABBs
-// so untouched local lights and untouched shadow pages stay 100% cached when objects move in multi-light scenes.
+// Classifies static changes (topology/flags/rev/static-dynamic membership transition) vs dynamic-only transform motion
+// so moving casters update ONLY a sparse dynamic overlay without invalidating immutable cached static depth!
 @compute @workgroup_size(64)
 fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
   let slot = gid.x + gid.y * 65535u * 64u;
@@ -191,8 +270,9 @@ fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
     (inst.flags & ${GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow | GPU_INSTANCE_FLAGS.GeometryPending}u) == 0u;
   var w_min = vec3f(0.0);
   var w_max = vec3f(0.0);
-  var flags_key = 0u;
+  var base_flags = 0u;
   var rev_key = 0u;
+  var curr_is_dyn = false;
   if (is_caster) {
     let o2w = eengine_instance_current_object_to_world(inst);
     let l_min = inst.bounds_min.xyz;
@@ -205,11 +285,16 @@ fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
       if (all(abs(w_center) + w_ext < vec3f(1e18))) {
         w_min = w_center - w_ext;
         w_max = w_center + w_ext;
-        flags_key = (inst.flags & LOCAL_CASTER_RELEVANT_FLAGS) | 1u;
+        base_flags = ((inst.flags & LOCAL_CASTER_RELEVANT_FLAGS) | 1u) & 0x7fffffffu;
         rev_key = inst.geometry_record_index ^ (eengine_instance_geometry_generation(inst) << 16u);
+        curr_is_dyn =
+          !eengine_instance_motion_identity(inst) ||
+          inst.dynamic_revision != 0u ||
+          (inst.flags & LOCAL_CASTER_DYNAMIC_FLAGS) != 0u;
       }
     }
   }
+  let flags_key = base_flags | select(0u, 0x80000000u, curr_is_dyn);
   let next_snap = LocalCasterSnapshot(
     vec4f(w_min, bitcast<f32>(flags_key)),
     vec4f(w_max, bitcast<f32>(rev_key))
@@ -219,27 +304,38 @@ fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let prev_snap = caster_snapshots[slot];
-  let prev_flags = bitcast<u32>(prev_snap.min_flags.w);
+  let prev_flags_full = bitcast<u32>(prev_snap.min_flags.w);
+  let prev_is_dyn = (prev_flags_full & 0x80000000u) != 0u;
+  let prev_base_flags = prev_flags_full & 0x7fffffffu;
   let prev_rev = bitcast<u32>(prev_snap.max_rev.w);
+  let aabb_changed =
+    any(abs(prev_snap.min_flags.xyz - w_min) > vec3f(1e-4)) ||
+    any(abs(prev_snap.max_rev.xyz - w_max) > vec3f(1e-4));
+  let membership_changed = prev_is_dyn != curr_is_dyn;
   let changed =
-    prev_flags != flags_key ||
-    (flags_key != 0u &&
-      (prev_rev != rev_key ||
-        any(abs(prev_snap.min_flags.xyz - w_min) > vec3f(1e-4)) ||
-        any(abs(prev_snap.max_rev.xyz - w_max) > vec3f(1e-4))));
+    prev_base_flags != base_flags ||
+    membership_changed ||
+    (base_flags != 0u && (prev_rev != rev_key || aabb_changed));
   if (!changed) {
     return;
   }
   caster_snapshots[slot] = next_snap;
-  if (prev_flags == 0u && flags_key == 0u) {
+  if (prev_base_flags == 0u && base_flags == 0u) {
     return;
   }
+  let overlay_enabled = comp_pool_count_const() > 0u;
+  let is_static_dmg =
+    !overlay_enabled ||
+    prev_base_flags != base_flags ||
+    prev_rev != rev_key ||
+    membership_changed ||
+    !curr_is_dyn;
   let idx = atomicAdd(&caster_damages.count, 1u);
   if (idx < LOCAL_MAX_CASTER_DAMAGES) {
     caster_damages.records[idx] = LocalCasterDamage(
-      vec4f(prev_snap.min_flags.xyz, select(0.0, 1.0, prev_flags != 0u)),
-      vec4f(prev_snap.max_rev.xyz, 0.0),
-      vec4f(w_min, select(0.0, 1.0, flags_key != 0u)),
+      vec4f(prev_snap.min_flags.xyz, select(0.0, 1.0, prev_base_flags != 0u)),
+      vec4f(prev_snap.max_rev.xyz, select(0.0, 1.0, is_static_dmg)),
+      vec4f(w_min, select(0.0, 1.0, base_flags != 0u)),
       vec4f(w_max, 0.0)
     );
   } else {
@@ -282,9 +378,6 @@ fn aabb_overlaps_face_tile(
       select(bmin.z, bmax.z, (corner & 4u) != 0u)
     );
     let clip = vp * vec4f(p, 1.0);
-    // Exact homogeneous 4-plane tile-frustum separation (valid for both clip.w > 0 and clip.w <= 0
-    // because all four tile planes pass through the light origin; eliminates false whole-face dirtying
-    // when a moving caster straddles z = 0 outside a cube face's 90-deg frustum).
     out_l = out_l && (clip.x < nx0 * clip.w);
     out_r = out_r && (clip.x > nx1 * clip.w);
     out_b = out_b && (clip.y < ny0 * clip.w);
@@ -319,24 +412,24 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let slot_meta = meta_table[local_slot];
-  if ((slot_meta.flags & LOCAL_VSM_FLAG_ALLOCATED) == 0u) {
+  if ((slot_meta.flags & LOCAL_VSM_FLAG_ALLOCATED) == 0u || (slot_meta.flags & LOCAL_VSM_FLAG_COMPOSITE_SLOT) != 0u) {
     return;
   }
   let face = slot_meta.face_and_mip & 0xffffu;
   let face_count = constants.viewport_and_lights.w;
-  var stale = face >= face_count;
-  if (!stale) {
+  var static_stale = face >= face_count;
+  var dynamic_hit = false;
+  if (!static_stale) {
     let proj = face_projections[face];
     let ctrl_inv = constants.partition_and_flags.w;
     if ((ctrl_inv & 4u) != 0u || proj.face_info.z != slot_meta.transform_gen) {
-      stale = true;
+      static_stale = true;
     } else if (proj.face_info.w != slot_meta.static_version) {
-      let ctrl = ctrl_inv;
-      let revert_dyn = (ctrl & 8u) != 0u;
-      let global_fallback = revert_dyn || (ctrl & 4u) != 0u || atomicLoad(&caster_damages.all_dirty) != 0u;
+      let revert_dyn = (ctrl_inv & 8u) != 0u;
+      let global_fallback = revert_dyn || (ctrl_inv & 4u) != 0u || atomicLoad(&caster_damages.all_dirty) != 0u;
       if (global_fallback) {
-        stale = true;
-      } else if ((ctrl & 2u) != 0u) {
+        static_stale = true;
+      } else if ((ctrl_inv & 2u) != 0u) {
         let dmg_count = min(atomicLoad(&caster_damages.count), LOCAL_MAX_CASTER_DAMAGES);
         if (dmg_count > 0u) {
           let mip = (slot_meta.face_and_mip >> 16u) & 0xfu;
@@ -350,32 +443,61 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
           let l_range2 = proj.light_pos_and_range.w * proj.light_pos_and_range.w;
           for (var d = 0u; d < dmg_count; d++) {
             let dmg = caster_damages.records[d];
-            if (dmg.old_min.w > 0.5 && aabb_overlaps_face_tile(dmg.old_min.xyz, dmg.old_max.xyz, l_pos, l_range2, proj.light_view_proj, tile_lo, tile_hi)) {
-              stale = true;
-              break;
-            }
-            if (dmg.new_min.w > 0.5 && aabb_overlaps_face_tile(dmg.new_min.xyz, dmg.new_max.xyz, l_pos, l_range2, proj.light_view_proj, tile_lo, tile_hi)) {
-              stale = true;
-              break;
+            let hit_old =
+              dmg.old_min.w > 0.5 &&
+              aabb_overlaps_face_tile(dmg.old_min.xyz, dmg.old_max.xyz, l_pos, l_range2, proj.light_view_proj, tile_lo, tile_hi);
+            let hit_new =
+              !hit_old &&
+              dmg.new_min.w > 0.5 &&
+              aabb_overlaps_face_tile(dmg.new_min.xyz, dmg.new_max.xyz, l_pos, l_range2, proj.light_view_proj, tile_lo, tile_hi);
+            if (hit_old || hit_new) {
+              if (dmg.old_max.w > 0.5) {
+                static_stale = true;
+                break;
+              } else {
+                dynamic_hit = true;
+              }
             }
           }
         }
       }
-      if (!stale) {
-        // Advance surviving untouched slot to the current staticSceneVersion so touch_and_collect_misses
-        // treats it as a 100% cache hit (0 raster work!).
-        meta_table[local_slot].static_version = proj.face_info.w;
-        let entry_keep = slot_meta.virtual_entry;
-        if (entry_keep < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE) {
-          let pe_keep = page_table[entry_keep];
-          if ((pe_keep.slot_and_flags & 0xffffu) == local_slot) {
-            page_table[entry_keep].gen_and_version = proj.face_info.z ^ proj.face_info.w;
+      if (!static_stale) {
+        let can_overlay =
+          dynamic_hit &&
+          comp_pool_count_const() > 0u &&
+          (slot_meta.flags & LOCAL_VSM_FLAG_STATIC_CACHED) != 0u;
+        if (dynamic_hit && !can_overlay) {
+          static_stale = true;
+        } else {
+          // Preserve immutable cached static depth slot! On dynamic-only hit, flag DIRTY | DYNAMIC_ONLY
+          // so touch_and_collect_misses queues ONLY a sparse dynamic overlay update (0 static redraw!).
+          meta_table[local_slot].static_version = proj.face_info.w;
+          let next_flags = select(
+            slot_meta.flags,
+            slot_meta.flags | LOCAL_VSM_FLAG_DIRTY | LOCAL_VSM_FLAG_DYNAMIC_ONLY,
+            dynamic_hit
+          );
+          if (dynamic_hit) {
+            meta_table[local_slot].flags = next_flags;
+          }
+          let entry_keep = slot_meta.virtual_entry;
+          if (entry_keep < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE) {
+            let pe_keep = page_table[entry_keep];
+            if ((pe_keep.slot_and_flags & 0xffffu) == local_slot) {
+              if (dynamic_hit) {
+                let mip_bits = pe_keep.slot_and_flags & 0xff000000u;
+                page_table[entry_keep].slot_and_flags =
+                  (local_slot & 0xffffu) | ((next_flags & 0xffu) << 16u) | mip_bits;
+              }
+              page_table[entry_keep].gen_and_version = proj.face_info.z ^ proj.face_info.w;
+            }
           }
         }
       }
     }
   }
-  if (stale) {
+  if (static_stale) {
+    free_paired_comp_slot(local_slot, slot_meta.reserved0);
     let entry = slot_meta.virtual_entry;
     if (entry < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE) {
       let pe = page_table[entry];
@@ -386,6 +508,7 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
     }
     meta_table[local_slot].flags = 0u;
     meta_table[local_slot].last_visited = 0u;
+    meta_table[local_slot].reserved0 = 0u;
   }
 }
 
@@ -421,32 +544,52 @@ fn touch_and_collect_misses(@builtin(global_invocation_id) gid: vec3u) {
     let flags = (pe.slot_and_flags >> 16u) & 0xffu;
     let proj = face_projections[face];
 
-    var hit = false;
+    var handled = false;
     if (
       (flags & (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID)) == (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID) &&
       local_slot < slot_count
     ) {
       let slot_meta = meta_table[local_slot];
       if (
-        (slot_meta.flags & (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID)) == (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID) &&
+        (slot_meta.flags & (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | LOCAL_VSM_FLAG_COMPOSITE_SLOT)) ==
+          (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID) &&
         slot_meta.virtual_entry == entry &&
         slot_meta.transform_gen == proj.face_info.z &&
         slot_meta.static_version == proj.face_info.w
       ) {
-        hit = true;
         meta_table[local_slot].last_visited = frame_serial;
-        atomicAdd(&diagnostics[1], 1u);
+        let comp_p1 = slot_meta.reserved0;
+        if (comp_p1 != 0u) {
+          let cs = comp_p1 - 1u;
+          if (
+            cs < slot_count &&
+            cs != local_slot &&
+            (meta_table[cs].flags & LOCAL_VSM_FLAG_COMPOSITE_SLOT) != 0u &&
+            meta_table[cs].reserved0 == local_slot
+          ) {
+            meta_table[cs].last_visited = frame_serial;
+          }
+        }
+        if ((slot_meta.flags & LOCAL_VSM_FLAG_DIRTY) == 0u) {
+          handled = true;
+          atomicAdd(&diagnostics[1], 1u);
+        } else if (
+          (slot_meta.flags & (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED)) ==
+            (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED) &&
+          comp_pool_count_const() > 0u
+        ) {
+          handled = true;
+          let d_idx = atomicAdd(&scratch[6], 1u);
+          if (d_idx < 4096u) {
+            atomicStore(&scratch[SCRATCH_DYN_ONLY_BASE + d_idx], entry);
+          }
+        }
       }
     }
 
-    if (!hit) {
+    if (!handled) {
       let prio = max(priority_table[entry], 1u);
       let local_idx = entry % LOCAL_VSM_FACE_STRIDE;
-      // Strict 3-tier priority queue:
-      //   Tier 0 (mip 4: local_idx >= 1360, 2x2 root fallback, <= 4*faces pages): ALWAYS allocated FIRST
-      //     so 8 simultaneously moving lights (28 faces -> <= 112 root pages) NEVER miss mip 4 / NEVER flash black!
-      //   Tier 1 (mip 3: local_idx in 1344..1359, 4x4 mid-coarse): allocated SECOND.
-      //   Tier 2 (mip 0..2: local_idx < 1344, fine detail): allocated THIRD with remaining dirty budget.
       if (local_idx >= 1360u) {
         let r_idx = atomicAdd(&scratch[5], 1u);
         if (r_idx < 1024u) {
@@ -479,19 +622,30 @@ fn collect_free_slots(@builtin(global_invocation_id) gid: vec3u) {
   }
   let frame_serial = constants.atlas_and_frame.w;
   let slot_meta = meta_table[local_slot];
+
+  // Unified single pool [0, slot_count): static scenes get 100% slot capacity; unvisited composite slots
+  // are reclaimed via LRU just like stale static slots.
   if ((slot_meta.flags & LOCAL_VSM_FLAG_ALLOCATED) == 0u) {
     let idx = atomicAdd(&scratch[1], 1u);
     if (idx < 16384u) {
       atomicStore(&scratch[SCRATCH_FREE_BASE + idx], local_slot);
     }
   } else if (slot_meta.last_visited != frame_serial) {
+    let age = frame_serial - slot_meta.last_visited;
+    if ((slot_meta.flags & LOCAL_VSM_FLAG_COMPOSITE_SLOT) != 0u) {
+      if (age >= 2u) {
+        let idx = atomicAdd(&scratch[2], 1u);
+        if (idx < 16384u) {
+          atomicStore(&scratch[SCRATCH_LRU_BASE + idx], local_slot);
+        }
+      }
+      return;
+    }
     let ctrl_flags = constants.partition_and_flags.w;
     let use_half = (ctrl_flags & 32u) != 0u;
     let sweep_win = select(18u, 6u, use_half);
-    let age = frame_serial - slot_meta.last_visited;
     let local_idx = slot_meta.virtual_entry % LOCAL_VSM_FACE_STRIDE;
     let is_coarse = local_idx >= 1344u;
-    // Protect active pages still within the 4x4/2x2 subpixel demand sweep window from LRU thrashing!
     if ((!is_coarse && age > sweep_win) || (is_coarse && age > 32u)) {
       let idx = atomicAdd(&scratch[2], 1u);
       if (idx < 16384u) {
@@ -506,25 +660,117 @@ fn collect_free_slots(@builtin(global_invocation_id) gid: vec3u) {
   }
 }
 
+fn link_dirty_work(dirty_idx: u32, face: u32, entry: u32) {
+  let prev_head = atomicExchange(&dirty_face_mask[DIRTY_FACE_HEAD_BASE + face], dirty_idx);
+  atomicStore(&dirty_face_mask[DIRTY_FACE_NEXT_BASE + dirty_idx], prev_head);
+  if (prev_head == 0xffffffffu) {
+    let active_idx = atomicAdd(&dirty_face_mask[0], 1u);
+    if (active_idx < LOCAL_VSM_MAX_FACES) {
+      atomicStore(&dirty_face_mask[1u + active_idx], face);
+    }
+    atomicAdd(&diagnostics[11], 1u);
+  }
+  let local_idx = entry - face * LOCAL_VSM_FACE_STRIDE;
+  atomicOr(
+    &dirty_face_mask[DIRTY_FACE_BITSET_BASE + face * LOCAL_VSM_FACE_BITSET_WORDS + (local_idx >> 5u)],
+    1u << (local_idx & 31u)
+  );
+}
+
 @compute @workgroup_size(64)
 fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
-  let miss_idx = gid.x;
+  let work_idx = gid.x;
   let root_count = min(atomicLoad(&scratch[5]), 1024u);
   let coarse_count = min(atomicLoad(&scratch[3]), 32768u);
+  let dyn_only_count = min(atomicLoad(&scratch[6]), 4096u);
   let fine_count = min(atomicLoad(&scratch[0]), 32764u);
   let coarse_total = root_count + coarse_count;
-  let miss_count = coarse_total + fine_count;
-  if (miss_idx >= miss_count) {
+  let before_fine = coarse_total + dyn_only_count;
+  let total_work = before_fine + fine_count;
+  if (work_idx >= total_work) {
     return;
   }
+
+  let dirty_budget = min(constants.partition_and_flags.z & 0xffffu, constants.atlas_and_frame.z);
+  if (work_idx >= dirty_budget) {
+    atomicAdd(&dirty_pages.overflow_count, 1u);
+    atomicAdd(&diagnostics[6], 1u);
+    return;
+  }
+
+  let frame_serial = constants.atlas_and_frame.w;
+  let slot_count = constants.atlas_and_frame.z;
+
+  // Priority Tier 2 (after root/coarse static misses): cached-static dynamic-only overlay refreshes.
+  // Preserves static depth slot verbatim; NEVER increments static_dirty_count!
+  if (work_idx >= coarse_total && work_idx < before_fine) {
+    let entry = atomicLoad(&scratch[SCRATCH_DYN_ONLY_BASE + (work_idx - coarse_total)]);
+    let coords = decode_entry_coords(entry);
+    let face = coords.x;
+    let mip = coords.y;
+    let px = coords.z;
+    let py = coords.w;
+    let proj = face_projections[face];
+    let pe = page_table[entry];
+    let local_slot = pe.slot_and_flags & 0xffffu;
+    if (local_slot >= slot_count) {
+      return;
+    }
+    let old_meta = meta_table[local_slot];
+    var comp_p1 = old_meta.reserved0;
+    if (comp_p1 != 0u) {
+      let cs = comp_p1 - 1u;
+      if (!(cs < slot_count && cs != local_slot &&
+          (meta_table[cs].flags & (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_COMPOSITE_SLOT)) ==
+            (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_COMPOSITE_SLOT) &&
+          meta_table[cs].reserved0 == local_slot &&
+          meta_table[cs].virtual_entry == entry)) {
+        comp_p1 = 0u;
+        meta_table[local_slot].reserved0 = 0u;
+      } else {
+        meta_table[cs].last_visited = frame_serial;
+      }
+    }
+    let clean_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | LOCAL_VSM_FLAG_STATIC_CACHED;
+    page_table[entry] = LocalVsmPageEntry(
+      (local_slot & 0xffffu) | ((clean_flags & 0xffu) << 16u) | ((mip & 0xffu) << 24u),
+      proj.face_info.z ^ proj.face_info.w
+    );
+    meta_table[local_slot].flags = clean_flags;
+    meta_table[local_slot].last_visited = frame_serial;
+    meta_table[local_slot].static_version = proj.face_info.w;
+
+    let slot_xy = slot_to_atlas_xy(local_slot);
+    let work_flags = clean_flags | LOCAL_VSM_FLAG_DYNAMIC_ONLY;
+    let dirty_idx = atomicAdd(&dirty_pages.dirty_count, 1u);
+    atomicAdd(&dirty_pages.dynamic_only_count, 1u);
+    atomicAdd(&diagnostics[2], 1u);
+    atomicAdd(&diagnostics[4], 1u);
+    if (dirty_idx < constants.atlas_and_frame.z) {
+      dirty_pages.works[dirty_idx] = LocalVsmDirtyWork(
+        face,
+        mip,
+        (px & 0xffffu) | ((py & 0xffffu) << 16u),
+        (slot_xy.x & 0xffffu) | ((slot_xy.y & 0xffffu) << 16u),
+        (local_slot & 0xffffu) | ((comp_p1 & 0xffffu) << 16u),
+        entry,
+        work_flags,
+        proj.face_info.z
+      );
+      link_dirty_work(dirty_idx, face, entry);
+    }
+    return;
+  }
+
+  // Static miss allocation (Tier 0 root, Tier 1 coarse, Tier 3 fine)
   let free_count = min(atomicLoad(&scratch[1]), 16384u);
   let stale_count = min(atomicLoad(&scratch[2]), 16384u);
   let warm_count = min(atomicLoad(&scratch[4]), 16384u);
-  let dirty_budget = min(constants.partition_and_flags.z, constants.atlas_and_frame.z);
-  let is_coarse_miss = miss_idx < coarse_total;
+  let static_ordinal = select(work_idx, work_idx - dyn_only_count, work_idx >= before_fine);
+  let is_coarse_miss = work_idx < coarse_total;
   let usable_slots = free_count + stale_count + select(0u, warm_count, is_coarse_miss);
 
-  if (miss_idx >= usable_slots || miss_idx >= dirty_budget) {
+  if (static_ordinal >= usable_slots) {
     atomicAdd(&dirty_pages.overflow_count, 1u);
     atomicAdd(&diagnostics[6], 1u);
     return;
@@ -532,23 +778,23 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
 
   var local_slot: u32;
   var evicted = false;
-  if (miss_idx < free_count) {
-    local_slot = atomicLoad(&scratch[SCRATCH_FREE_BASE + miss_idx]);
-  } else if (miss_idx < free_count + stale_count) {
-    local_slot = atomicLoad(&scratch[SCRATCH_LRU_BASE + (miss_idx - free_count)]);
+  if (static_ordinal < free_count) {
+    local_slot = atomicLoad(&scratch[SCRATCH_FREE_BASE + static_ordinal]);
+  } else if (static_ordinal < free_count + stale_count) {
+    local_slot = atomicLoad(&scratch[SCRATCH_LRU_BASE + (static_ordinal - free_count)]);
     evicted = true;
   } else {
-    local_slot = atomicLoad(&scratch[SCRATCH_WARM_LRU_BASE + (miss_idx - free_count - stale_count)]);
+    local_slot = atomicLoad(&scratch[SCRATCH_WARM_LRU_BASE + (static_ordinal - free_count - stale_count)]);
     evicted = true;
   }
 
   var entry: u32;
-  if (miss_idx < root_count) {
-    entry = atomicLoad(&scratch[SCRATCH_ROOT_BASE + miss_idx * 2u]);
-  } else if (miss_idx < coarse_total) {
-    entry = atomicLoad(&scratch[SCRATCH_COARSE_BASE + (miss_idx - root_count) * 2u]);
+  if (work_idx < root_count) {
+    entry = atomicLoad(&scratch[SCRATCH_ROOT_BASE + work_idx * 2u]);
+  } else if (work_idx < coarse_total) {
+    entry = atomicLoad(&scratch[SCRATCH_COARSE_BASE + (work_idx - root_count) * 2u]);
   } else {
-    entry = atomicLoad(&scratch[SCRATCH_MISS_BASE + (miss_idx - coarse_total) * 2u]);
+    entry = atomicLoad(&scratch[SCRATCH_MISS_BASE + (work_idx - before_fine) * 2u]);
   }
   let coords = decode_entry_coords(entry);
   let face = coords.x;
@@ -556,12 +802,14 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
   let px = coords.z;
   let py = coords.w;
   let proj = face_projections[face];
-  let frame_serial = constants.atlas_and_frame.w;
 
-  // Evict previous owner cleanly before reassigning this physical slot.
   if (evicted) {
     let old_meta = meta_table[local_slot];
-    if ((old_meta.flags & LOCAL_VSM_FLAG_ALLOCATED) != 0u) {
+    if ((old_meta.flags & LOCAL_VSM_FLAG_COMPOSITE_SLOT) != 0u) {
+      detach_composite_slot(local_slot);
+      atomicAdd(&diagnostics[5], 1u);
+    } else if ((old_meta.flags & LOCAL_VSM_FLAG_ALLOCATED) != 0u) {
+      free_paired_comp_slot(local_slot, old_meta.reserved0);
       let old_entry = old_meta.virtual_entry;
       if (old_entry < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE && old_entry != entry) {
         page_table[old_entry] = LocalVsmPageEntry(0u, 0u);
@@ -571,11 +819,7 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  let global_slot = constants.atlas_and_frame.y + local_slot;
-  let atlas_axis = max(constants.atlas_and_frame.x, 1u);
-  let slot_y = global_slot / atlas_axis;
-  let slot_x = global_slot - slot_y * atlas_axis;
-
+  let slot_xy = slot_to_atlas_xy(local_slot);
   let new_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | LOCAL_VSM_FLAG_STATIC_CACHED;
   page_table[entry] = LocalVsmPageEntry(
     (local_slot & 0xffffu) | ((new_flags & 0xffu) << 16u) | ((mip & 0xffu) << 24u),
@@ -591,7 +835,7 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
     0u,
     0u
   );
-  sampling_descriptors[entry] = local_vsm_pack_descriptor(slot_x, slot_y, mip, LOCAL_VSM_DESC_VALID);
+  sampling_descriptors[entry] = local_vsm_pack_descriptor(slot_xy.x, slot_xy.y, mip, LOCAL_VSM_DESC_VALID);
 
   let dirty_idx = atomicAdd(&dirty_pages.dirty_count, 1u);
   atomicAdd(&dirty_pages.static_dirty_count, 1u);
@@ -603,62 +847,342 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
       face,
       mip,
       (px & 0xffffu) | ((py & 0xffffu) << 16u),
-      (slot_x & 0xffffu) | ((slot_y & 0xffffu) << 16u),
-      local_slot,
+      (slot_xy.x & 0xffffu) | ((slot_xy.y & 0xffffu) << 16u),
+      local_slot & 0xffffu,
       entry,
       new_flags,
       proj.face_info.z
     );
-
-    // Link into per-face singly-linked dirty list for O(dirtyPagesOfFace) meshlet culling.
-    let prev_head = atomicExchange(&dirty_face_mask[DIRTY_FACE_HEAD_BASE + face], dirty_idx);
-    atomicStore(&dirty_face_mask[DIRTY_FACE_NEXT_BASE + dirty_idx], prev_head);
-    if (prev_head == 0xffffffffu) {
-      let active_idx = atomicAdd(&dirty_face_mask[0], 1u);
-      if (active_idx < LOCAL_VSM_MAX_FACES) {
-        atomicStore(&dirty_face_mask[1u + active_idx], face);
-      }
-      atomicAdd(&diagnostics[11], 1u);
-    }
-    let local_idx = entry - face * LOCAL_VSM_FACE_STRIDE;
-    atomicOr(
-      &dirty_face_mask[DIRTY_FACE_BITSET_BASE + face * LOCAL_VSM_FACE_BITSET_WORDS + (local_idx >> 5u)],
-      1u << (local_idx & 31u)
-    );
+    link_dirty_work(dirty_idx, face, entry);
   }
 }
 
 @compute @workgroup_size(1)
 fn finalize_indirect() {
   let dirty_count = min(atomicLoad(&dirty_pages.dirty_count), constants.atlas_and_frame.z);
-  let miss_count = atomicLoad(&scratch[5]) + atomicLoad(&scratch[3]) + atomicLoad(&scratch[0]);
-  if (miss_count > dirty_count) {
-    let overflow = miss_count - dirty_count;
+  let static_dirty = atomicLoad(&dirty_pages.static_dirty_count);
+  let total_requested = atomicLoad(&scratch[5]) + atomicLoad(&scratch[3]) + atomicLoad(&scratch[6]) + atomicLoad(&scratch[0]);
+  if (total_requested > dirty_count) {
+    let overflow = total_requested - dirty_count;
     atomicStore(&dirty_pages.overflow_count, overflow);
     atomicStore(&diagnostics[6], overflow);
   }
-  // Slot 0 (words 0..3): Clear pass drawIndirect (6 vertices per dirty page quad).
+  // Slot 0 (offset 0): Static clear pass drawIndirect (0 instances when static_dirty == 0!).
   atomicStore(&indirect_args[0], 6u);
-  atomicStore(&indirect_args[1], dirty_count);
+  atomicStore(&indirect_args[1], select(0u, dirty_count, static_dirty > 0u));
   atomicStore(&indirect_args[2], 0u);
   atomicStore(&indirect_args[3], 0u);
 
-  // Slot 1 (words 4..7): Opaque Back-Cull raster drawIndirect (384 vertices = 128 tris max per meshlet).
+  // Slots 1..3 (offsets 16, 32, 48): Static Back, None, Masked raster drawIndirect.
   atomicStore(&indirect_args[4], 384u);
   atomicStore(&indirect_args[5], 0u);
   atomicStore(&indirect_args[6], 0u);
   atomicStore(&indirect_args[7], 0u);
 
-  // Slot 2 (words 8..11): Opaque Double-Sided raster drawIndirect.
   atomicStore(&indirect_args[8], 384u);
   atomicStore(&indirect_args[9], 0u);
   atomicStore(&indirect_args[10], 0u);
   atomicStore(&indirect_args[11], 0u);
 
-  // Slot 3 (words 12..15): AlphaTested Masked raster drawIndirect (0 instances on opaque scenes).
   atomicStore(&indirect_args[12], 384u);
   atomicStore(&indirect_args[13], 0u);
   atomicStore(&indirect_args[14], 0u);
   atomicStore(&indirect_args[15], 0u);
+
+  // Slot 4 (offset 64): Dynamic scratch-to-composite flush quad drawIndirect.
+  atomicStore(&indirect_args[16], 6u);
+  atomicStore(&indirect_args[17], 0u);
+  atomicStore(&indirect_args[18], 0u);
+  atomicStore(&indirect_args[19], 0u);
+
+  // Slots 5..7 (offsets 80, 96, 112): Dynamic Back, None, Masked raster drawIndirect.
+  atomicStore(&indirect_args[20], 384u);
+  atomicStore(&indirect_args[21], 0u);
+  atomicStore(&indirect_args[22], 0u);
+  atomicStore(&indirect_args[23], 0u);
+
+  atomicStore(&indirect_args[24], 384u);
+  atomicStore(&indirect_args[25], 0u);
+  atomicStore(&indirect_args[26], 0u);
+  atomicStore(&indirect_args[27], 0u);
+
+  atomicStore(&indirect_args[28], 384u);
+  atomicStore(&indirect_args[29], 0u);
+  atomicStore(&indirect_args[30], 0u);
+  atomicStore(&indirect_args[31], 0u);
+
+  // Slot 8 (offset 128): copy_static_to_scratch dispatchWorkgroupsIndirect (x = dyn_active_count, y = ceil(stride/16), 1).
+  atomicStore(&indirect_args[32], 0u);
+  atomicStore(&indirect_args[33], (LOCAL_VSM_SLOT_STRIDE + 15u) / 16u);
+  atomicStore(&indirect_args[34], 1u);
+  atomicStore(&indirect_args[35], 0u);
+}
+
+// Resets per-batch raster indirect counts & promotes batch_dyn_mask into seeded_mask between waves (batch > 0).
+@compute @workgroup_size(32)
+fn reset_batch_state(@builtin(local_invocation_index) lane: u32) {
+  let prev_batch = atomicExchange(&dirty_face_mask[OVERLAY_BATCH_MASK_BASE + lane], 0u);
+  if (prev_batch != 0u) {
+    atomicOr(&dirty_face_mask[OVERLAY_SEEDED_MASK_BASE + lane], prev_batch);
+  }
+  if (lane == 0u) {
+    atomicStore(&dirty_face_mask[OVERLAY_BATCH_ACTIVE_COUNT], 0u);
+    atomicStore(&indirect_args[5], 0u);
+    atomicStore(&indirect_args[9], 0u);
+    atomicStore(&indirect_args[13], 0u);
+    atomicStore(&indirect_args[17], 0u);
+    atomicStore(&indirect_args[21], 0u);
+    atomicStore(&indirect_args[25], 0u);
+    atomicStore(&indirect_args[29], 0u);
+    atomicStore(&indirect_args[32], 0u);
+  }
+}
+
+var<workgroup> wg_need_overlay: atomic<u32>;
+var<workgroup> wg_run_overlay: u32;
+var<workgroup> wg_need_scan: atomic<u32>;
+var<workgroup> wg_run_scan: u32;
+
+// Runs right after cull_and_bin in the same compute pass: allocates sparse composite slots on demand
+// from the unified physical pool ONLY for dirty pages actually hit by >= 1 dynamic caster (0 slots
+// reserved on static frames!), skips meta_table scan when all active pages already own paired slots,
+// publishes descriptors, and populates copy/flush indirect args.
+@compute @workgroup_size(64)
+fn prepare_dynamic_overlay(@builtin(local_invocation_index) lane: u32) {
+  let dirty_count = min(min(atomicLoad(&dirty_pages.dirty_count), constants.atlas_and_frame.z), 1024u);
+  let comp_cap = comp_pool_count_const();
+  let slot_count = constants.atlas_and_frame.z;
+  let frame_serial = constants.atlas_and_frame.w;
+  if (lane == 0u) {
+    atomicStore(&wg_need_overlay, 0u);
+    atomicStore(&wg_need_scan, 0u);
+    atomicStore(&dirty_face_mask[OVERLAY_FREE_COMP_COUNT], 0u);
+    atomicStore(&dirty_face_mask[OVERLAY_LRU_COMP_COUNT], 0u);
+    atomicStore(&dirty_face_mask[OVERLAY_COMP_CURSOR], 0u);
+  }
+  workgroupBarrier();
+
+  if (lane < 32u && dirty_count > 0u && comp_cap > 0u) {
+    let bm = atomicLoad(&dirty_face_mask[OVERLAY_BATCH_MASK_BASE + lane]);
+    let fm = atomicLoad(&dirty_face_mask[OVERLAY_FRAME_MASK_BASE + lane]);
+    let sm = atomicLoad(&dirty_face_mask[OVERLAY_SEEDED_MASK_BASE + lane]);
+    var active_bits = bm | (fm & sm);
+    if (active_bits != 0u) {
+      atomicStore(&wg_need_overlay, 1u);
+      while (active_bits != 0u) {
+        let b = countTrailingZeros(active_bits);
+        active_bits &= ~(1u << b);
+        let idx = lane * 32u + b;
+        if (idx >= dirty_count) {
+          break;
+        }
+        let w = dirty_pages.works[idx];
+        let s_slot = w.local_slot & 0xffffu;
+        var cp1 = w.local_slot >> 16u;
+        if (cp1 == 0u && s_slot < slot_count) {
+          let ex = meta_table[s_slot].reserved0;
+          if (ex != 0u) {
+            let cs = ex - 1u;
+            if (cs < slot_count && cs != s_slot && (meta_table[cs].flags & LOCAL_VSM_FLAG_COMPOSITE_SLOT) != 0u && meta_table[cs].reserved0 == s_slot) {
+              cp1 = ex;
+            }
+          }
+        }
+        if (cp1 == 0u) {
+          atomicStore(&wg_need_scan, 1u);
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+
+  if (lane == 0u) {
+    wg_run_overlay = atomicLoad(&wg_need_overlay);
+    wg_run_scan = atomicLoad(&wg_need_scan);
+  }
+  let run_overlay = workgroupUniformLoad(&wg_run_overlay);
+  if (run_overlay == 0u) {
+    if (lane == 0u) {
+      atomicStore(&dirty_face_mask[OVERLAY_BATCH_ACTIVE_COUNT], 0u);
+      atomicStore(&indirect_args[17], 0u);
+      atomicStore(&indirect_args[32], 0u);
+    }
+    return;
+  }
+
+  let run_scan = workgroupUniformLoad(&wg_run_scan);
+  if (run_scan != 0u) {
+    for (var s = lane; s < slot_count; s += 64u) {
+      let sm = meta_table[s];
+      if ((sm.flags & LOCAL_VSM_FLAG_ALLOCATED) == 0u) {
+        let idx = atomicAdd(&dirty_face_mask[OVERLAY_FREE_COMP_COUNT], 1u);
+        if (idx < 1024u) {
+          atomicStore(&dirty_face_mask[OVERLAY_FREE_COMP_BASE + idx], s);
+        }
+      } else if (sm.last_visited != frame_serial) {
+        let age = frame_serial - sm.last_visited;
+        if (age >= 2u) {
+          let idx = atomicAdd(&dirty_face_mask[OVERLAY_LRU_COMP_COUNT], 1u);
+          if (idx < 1024u) {
+            atomicStore(&dirty_face_mask[OVERLAY_LRU_COMP_BASE + idx], s);
+          }
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+
+  if (lane != 0u) {
+    return;
+  }
+
+  let free_comp = min(atomicLoad(&dirty_face_mask[OVERLAY_FREE_COMP_COUNT]), 1024u);
+  let lru_comp = min(atomicLoad(&dirty_face_mask[OVERLAY_LRU_COMP_COUNT]), 1024u);
+  let total_avail_comp = free_comp + lru_comp;
+  var cursor = 0u;
+  var active_count = 0u;
+  let mask_words = min((dirty_count + 31u) >> 5u, 32u);
+
+  for (var w_idx = 0u; w_idx < mask_words; w_idx++) {
+    let bm = atomicLoad(&dirty_face_mask[OVERLAY_BATCH_MASK_BASE + w_idx]);
+    let fm = atomicLoad(&dirty_face_mask[OVERLAY_FRAME_MASK_BASE + w_idx]);
+    let sm = atomicLoad(&dirty_face_mask[OVERLAY_SEEDED_MASK_BASE + w_idx]);
+    var word = bm | (fm & sm);
+    while (word != 0u) {
+      let b = countTrailingZeros(word);
+      word &= ~(1u << b);
+      let i = w_idx * 32u + b;
+      if (i >= dirty_count) {
+        break;
+      }
+      let bit = 1u << b;
+      let in_batch = (bm & bit) != 0u;
+      let work = dirty_pages.works[i];
+      let is_dyn_only = (work.flags & LOCAL_VSM_FLAG_DYNAMIC_ONLY) != 0u;
+      if (!in_batch && is_dyn_only) {
+        continue;
+      }
+      let static_slot = work.local_slot & 0xffffu;
+      var comp_p1 = work.local_slot >> 16u;
+      if (comp_p1 == 0u) {
+        let existing = meta_table[static_slot].reserved0;
+        if (existing != 0u) {
+          let cs = existing - 1u;
+          if (
+            cs < slot_count &&
+            cs != static_slot &&
+            (meta_table[cs].flags & LOCAL_VSM_FLAG_COMPOSITE_SLOT) != 0u &&
+            meta_table[cs].reserved0 == static_slot
+          ) {
+            comp_p1 = existing;
+            meta_table[cs].last_visited = frame_serial;
+          }
+        }
+      }
+      if (comp_p1 == 0u) {
+        while (cursor < total_avail_comp) {
+          var cs: u32;
+          var from_lru = false;
+          if (cursor < free_comp) {
+            cs = atomicLoad(&dirty_face_mask[OVERLAY_FREE_COMP_BASE + cursor]);
+          } else {
+            cs = atomicLoad(&dirty_face_mask[OVERLAY_LRU_COMP_BASE + (cursor - free_comp)]);
+            from_lru = true;
+          }
+          cursor += 1u;
+          if (cs >= slot_count || cs == static_slot) {
+            continue;
+          }
+          let old_m = meta_table[cs];
+          if ((old_m.flags & LOCAL_VSM_FLAG_ALLOCATED) != 0u && old_m.last_visited == frame_serial) {
+            continue;
+          }
+          if (from_lru && (old_m.flags & LOCAL_VSM_FLAG_ALLOCATED) != 0u) {
+            if ((old_m.flags & LOCAL_VSM_FLAG_COMPOSITE_SLOT) != 0u) {
+              let old_static = old_m.reserved0;
+              let old_entry = old_m.virtual_entry;
+              detach_composite_slot(cs);
+              if (old_static < slot_count && old_entry < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE) {
+                meta_table[old_static].flags |= LOCAL_VSM_FLAG_DIRTY | LOCAL_VSM_FLAG_DYNAMIC_ONLY;
+                let ope = page_table[old_entry];
+                if ((ope.slot_and_flags & 0xffffu) == old_static) {
+                  let next_f = ((ope.slot_and_flags >> 16u) & 0xffu) | LOCAL_VSM_FLAG_DIRTY | LOCAL_VSM_FLAG_DYNAMIC_ONLY;
+                  page_table[old_entry].slot_and_flags =
+                    (old_static & 0xffffu) | ((next_f & 0xffu) << 16u) | (ope.slot_and_flags & 0xff000000u);
+                }
+              }
+            } else {
+              free_paired_comp_slot(cs, old_m.reserved0);
+              let old_entry = old_m.virtual_entry;
+              if (old_entry < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE && old_entry != work.virtual_entry) {
+                page_table[old_entry] = LocalVsmPageEntry(0u, 0u);
+                sampling_descriptors[old_entry] = 0u;
+              }
+            }
+            atomicAdd(&diagnostics[5], 1u);
+          }
+          comp_p1 = cs + 1u;
+          meta_table[cs] = LocalVsmMetaEntry(
+            work.virtual_entry,
+            meta_table[static_slot].face_and_mip,
+            frame_serial,
+            LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | LOCAL_VSM_FLAG_COMPOSITE_SLOT,
+            work.transform_gen,
+            meta_table[static_slot].static_version,
+            static_slot,
+            0u
+          );
+          meta_table[static_slot].reserved0 = comp_p1;
+          break;
+        }
+        if (comp_p1 == 0u) {
+          atomicAdd(&diagnostics[6], 1u);
+        }
+      }
+      if (comp_p1 != 0u && active_count < comp_cap) {
+        let cs = comp_p1 - 1u;
+        let comp_xy = slot_to_atlas_xy(cs);
+        dirty_pages.works[i].local_slot = (static_slot & 0xffffu) | ((comp_p1 & 0xffffu) << 16u);
+        sampling_descriptors[work.virtual_entry] =
+          local_vsm_pack_descriptor(comp_xy.x, comp_xy.y, work.mip, LOCAL_VSM_DESC_VALID);
+        atomicStore(&dirty_face_mask[OVERLAY_ACTIVE_LIST_BASE + active_count], i);
+        active_count += 1u;
+      }
+    }
+  }
+
+  atomicStore(&dirty_face_mask[OVERLAY_COMP_CURSOR], cursor);
+  atomicStore(&dirty_face_mask[OVERLAY_BATCH_ACTIVE_COUNT], active_count);
+  atomicStore(&indirect_args[17], active_count);
+  atomicStore(&indirect_args[32], active_count);
+}
+
+// Runs once after all selectBatches() waves finish: frees paired composite slots on vacated or
+// pure-static pages (frame_dyn_mask bit == 0) and reverts descriptors back to immutable static slots!
+@compute @workgroup_size(64)
+fn finalize_dynamic_overlay(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  let dirty_count = min(min(atomicLoad(&dirty_pages.dirty_count), constants.atlas_and_frame.z), 1024u);
+  if (i >= dirty_count || comp_pool_count_const() == 0u) {
+    return;
+  }
+  let in_frame = (atomicLoad(&dirty_face_mask[OVERLAY_FRAME_MASK_BASE + (i >> 5u)]) & (1u << (i & 31u))) != 0u;
+  if (in_frame) {
+    return;
+  }
+  let work = dirty_pages.works[i];
+  let static_slot = work.local_slot & 0xffffu;
+  if (static_slot >= constants.atlas_and_frame.z) {
+    return;
+  }
+  let comp_p1 = meta_table[static_slot].reserved0;
+  if (comp_p1 != 0u) {
+    free_paired_comp_slot(static_slot, comp_p1);
+    meta_table[static_slot].reserved0 = 0u;
+  }
+  let sx = work.slot_xy & 0xffffu;
+  let sy = work.slot_xy >> 16u;
+  sampling_descriptors[work.virtual_entry] =
+    local_vsm_pack_descriptor(sx, sy, work.mip, LOCAL_VSM_DESC_VALID);
 }
 `;

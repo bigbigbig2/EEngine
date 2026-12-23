@@ -50,7 +50,16 @@ export const LOCAL_VSM_PAGE_FLAGS = Object.freeze({
   dirty: 1 << 2,
   dynamicOnly: 1 << 3,
   staticCached: 1 << 4,
+  compositeSlot: 1 << 5,
 } as const);
+
+/** Max per-batch dynamic overlay scratch pages for Local VSM (unified atlas pool: 0 slots carved from static cache). */
+export function localVsmCompositeSlotQuota(localSlotCount: number): number {
+  if (localSlotCount < 16) {
+    return 0;
+  }
+  return Math.min(128, Math.floor(localSlotCount / 4));
+}
 
 export const LOCAL_VSM_LIGHT_TYPE = Object.freeze({
   point: 0,
@@ -293,6 +302,7 @@ const LOCAL_VSM_FLAG_VALID: u32 = ${LOCAL_VSM_PAGE_FLAGS.valid}u;
 const LOCAL_VSM_FLAG_DIRTY: u32 = ${LOCAL_VSM_PAGE_FLAGS.dirty}u;
 const LOCAL_VSM_FLAG_DYNAMIC_ONLY: u32 = ${LOCAL_VSM_PAGE_FLAGS.dynamicOnly}u;
 const LOCAL_VSM_FLAG_STATIC_CACHED: u32 = ${LOCAL_VSM_PAGE_FLAGS.staticCached}u;
+const LOCAL_VSM_FLAG_COMPOSITE_SLOT: u32 = ${LOCAL_VSM_PAGE_FLAGS.compositeSlot}u;
 
 struct LocalVsmLightHeader {
   info: vec4u,   // first_face, face_count, filter_mode, flags_and_contact

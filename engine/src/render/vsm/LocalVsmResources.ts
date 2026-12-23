@@ -16,7 +16,9 @@ import {
   LOCAL_VSM_MAX_LIGHTS,
   LOCAL_VSM_META_BYTES,
   LOCAL_VSM_PAGE_ENTRY_BYTES,
+  LOCAL_VSM_SLOT_STRIDE,
   LOCAL_VSM_TOTAL_VIRTUAL_ENTRIES,
+  localVsmCompositeSlotQuota,
 } from "../../gpu/GpuLocalVsmAbi.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
@@ -36,7 +38,8 @@ export type LocalVsmBufferKey =
   | "drawItems"
   | "diagnostics"
   | "casterSnapshots"
-  | "casterDamages";
+  | "casterDamages"
+  | "scratchDepth";
 
 export const LOCAL_VSM_INDIRECT_BYTES = 256;
 /** Header of dirtyPages buffer: dirtyCount, staticDirtyCount, dynamicOnlyCount, overflowCount. */
@@ -44,6 +47,9 @@ export const LOCAL_VSM_DIRTY_HEADER_BYTES = 16;
 export const LOCAL_VSM_CASTER_SNAPSHOT_STRIDE_BYTES = 32;
 export const LOCAL_VSM_MAX_CASTER_DAMAGES = 512;
 export const LOCAL_VSM_CASTER_DAMAGES_BYTES = 16 + LOCAL_VSM_MAX_CASTER_DAMAGES * 64;
+/** Fixed word offset inside dirtyFaceMask where sparse dynamic overlay state lives (0 extra bind group slots). */
+export const LOCAL_VSM_OVERLAY_STATE_BASE_WORDS = 256 + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS + 4096;
+export const LOCAL_VSM_OVERLAY_STATE_WORDS = 3172;
 
 export class LocalVsmResources {
   private readonly buffers = new Map<LocalVsmBufferKey, GPUBuffer>();
@@ -92,8 +98,18 @@ export class LocalVsmResources {
     //   [0..127] active dirty face count + active face list
     //   [128..255] per-face dirty linked-list head (0xffffffff = empty)
     //   [256..5759] per-face bitset (128 * 43 u32)
-    //   [5760..5760 + localSlotCount) per-dirty-work next index in face linked list
-    const dirtyFaceMaskBytes = (256 + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS + localSlotCount) * 4;
+    //   [5760..9855] per-dirty-work next index in face linked list (up to 4096 dirty slots)
+    //   [9856..13027] R2.09 sparse dynamic overlay state (masks, active indices, free/LRU comp pools)
+    const dirtyFaceMaskBytes =
+      Math.max(
+        256 + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS + localSlotCount,
+        LOCAL_VSM_OVERLAY_STATE_BASE_WORDS + LOCAL_VSM_OVERLAY_STATE_WORDS
+      ) * 4;
+    const compQuota = localVsmCompositeSlotQuota(localSlotCount);
+    const scratchDepthBytes = Math.max(
+      16,
+      compQuota * LOCAL_VSM_SLOT_STRIDE * LOCAL_VSM_SLOT_STRIDE * 4
+    );
 
     this.create("constants", LOCAL_VSM_CONSTANTS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.create(
@@ -170,6 +186,11 @@ export class LocalVsmResources {
     this.create(
       "casterSnapshots",
       this.casterSnapshotCapacity * LOCAL_VSM_CASTER_SNAPSHOT_STRIDE_BYTES,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
+    this.create(
+      "scratchDepth",
+      scratchDepthBytes,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     );
   }

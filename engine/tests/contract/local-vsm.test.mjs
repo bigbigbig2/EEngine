@@ -470,3 +470,40 @@ test("M3 Local/Sun VSM dynamic invalidation, 6-tier requested dirty priority, Ho
   assert.match(VSM_LOCAL_SAMPLING_WGSL, /let slope_scale = sqrt\(max\(1\.0 - ndl \* ndl, 0\.0\)\);/);
   assert.match(VSM_LOCAL_SAMPLING_WGSL, /blocker_count >= 3\.5/);
 });
+
+test("R2.09 Local VSM static + sparse dynamic overlay ABI, quota, and shader contracts", async () => {
+  const { VSM_LOCAL_ALLOCATE_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_local_allocate.js");
+  const {
+    VSM_LOCAL_CLEAR_WGSL,
+    VSM_LOCAL_COPY_STATIC_WGSL,
+    VSM_LOCAL_CULL_WGSL,
+    VSM_LOCAL_FLUSH_SCRATCH_WGSL,
+    vsmLocalRasterWgsl,
+    LOCAL_VSM_DYN_BACK_OFFSET,
+    LOCAL_VSM_DYN_MASKED_OFFSET,
+    LOCAL_VSM_DYN_MASKED_CAPACITY
+  } = await import("../../.test-dist/shaders/vsm/vsm_local_raster.js");
+  const { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS, LOCAL_VSM_OVERLAY_STATE_WORDS } = await import(
+    "../../.test-dist/render/vsm/LocalVsmResources.js"
+  );
+
+  // Unified pool: 0 slots carved from static cache; quota bounds max concurrent overlay scratch pages
+  assert.equal(abi.localVsmCompositeSlotQuota(8), 0);
+  assert.equal(abi.localVsmCompositeSlotQuota(256), 64);
+  assert.equal(abi.localVsmCompositeSlotQuota(1024), 128);
+  assert.equal(abi.localVsmCompositeSlotQuota(4096), 128);
+  assert.equal(LOCAL_VSM_DYN_MASKED_OFFSET + LOCAL_VSM_DYN_MASKED_CAPACITY, abi.LOCAL_VSM_MAX_DRAW_ITEMS);
+  assert.ok(LOCAL_VSM_OVERLAY_STATE_BASE_WORDS >= 9856 && LOCAL_VSM_OVERLAY_STATE_WORDS >= 3172);
+
+  // Dynamic-only pages preserve cached static slots & never increment static_dirty_count
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn prepare_dynamic_overlay\(/);
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn finalize_dynamic_overlay\(/);
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn reset_batch_state\(/);
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /atomicAdd\(&dirty_pages\.dynamic_only_count, 1u\)/);
+  assert.match(VSM_LOCAL_CLEAR_WGSL, /if \(\(work\.flags & LOCAL_VSM_FLAG_DYNAMIC_ONLY\) != 0u\)/);
+  assert.match(VSM_LOCAL_CULL_WGSL, /if \(!is_dynamic_caster && dirty_pages\.static_dirty_count == 0u\)/);
+  assert.match(VSM_LOCAL_CULL_WGSL, /if \(!is_dynamic_caster && is_dyn_only_page\)/);
+  assert.match(VSM_LOCAL_COPY_STATIC_WGSL, /fn copy_static_to_scratch\(/);
+  assert.match(VSM_LOCAL_FLUSH_SCRATCH_WGSL, /fn flush_vs\(/);
+  assert.match(vsmLocalRasterWgsl(true, LOCAL_VSM_DYN_BACK_OFFSET, 2, true), /work\.local_slot >> 16u/);
+});
