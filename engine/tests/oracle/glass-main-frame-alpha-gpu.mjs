@@ -1136,8 +1136,7 @@ async function runPart2ProductionRenderer() {
           await drawN(2);
           const world = renderer.worldStates?.get(scene);
           const vs = [...renderer.viewStates.values()].at(-1);
-          const owner = giEnabled ? world?.gi : world?.shadowAccel;
-          const queryReady = owner?.activeShadowQuery?.shadowInlineReady === true;
+          const queryReady = world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true;
           const active = vs?.solidGlassRefraction?.lastAlphaContinuationTelemetry?.active === true;
           if (queryReady && active) {
             await drawN(2);
@@ -1147,17 +1146,17 @@ async function runPart2ProductionRenderer() {
         const world = renderer.worldStates?.get(scene);
         const vs = [...renderer.viewStates.values()].at(-1);
         throw new Error(
-          `Alpha continuation never became active (gi=${giEnabled}, hasGi=${!!world?.gi}, hasShadowAccel=${!!world?.shadowAccel}, ` +
-          `queryReady=${!!(giEnabled ? world?.gi : world?.shadowAccel)?.activeShadowQuery?.shadowInlineReady}, ` +
+          `Alpha continuation never became active (gi=${giEnabled}, hasGi=${!!world?.gi}, hasWorldQuery=${!!world?.worldQuery}, ` +
+          `queryReady=${!!world?.worldQuery?.activeInlineQuery?.shadowInlineReady}, ` +
           `telemetry=${JSON.stringify(vs?.solidGlassRefraction?.lastAlphaContinuationTelemetry)})`
         );
       };
 
       const { world, vs } = await waitReady();
       if (giEnabled) {
-        assert.ok(world.gi !== null && world.shadowAccel === null, "GI ON must use GiRenderer and retire ShadowAccelerationOwner");
+        assert.ok(world.gi !== null && world.worldQuery !== null, "GI ON must share unified WorldSceneQuery alongside GiRenderer");
       } else {
-        assert.ok(world.gi === null && world.shadowAccel !== null, "GI OFF must use ShadowAccelerationOwner with null GiRenderer");
+        assert.ok(world.gi === null && world.worldQuery !== null, "GI OFF must serve glass via unified WorldSceneQuery with null GiRenderer");
       }
 
       const captureRgba = async (tag) => {
@@ -1426,8 +1425,7 @@ async function runPart2ProductionRenderer() {
           await renderer.device.queue.onSubmittedWorkDone();
           const world = renderer.worldStates?.get(scene);
           const vs = renderer.viewStates.get(view);
-          const owner = giEnabled ? world?.gi : world?.shadowAccel;
-          const queryReady = owner?.activeShadowQuery?.shadowInlineReady === true;
+          const queryReady = world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true;
           const active = vs?.solidGlassRefraction?.lastAlphaContinuationTelemetry?.active === true;
           if (queryReady && (!expectAlpha || active)) {
             for (let i = 0; i < 6; i++) {

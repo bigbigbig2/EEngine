@@ -299,7 +299,7 @@ test("M2-4 MegaLightsV2 Roofline: parallel prefix-sum CDF, 2x2 2D quadrant strat
   assert.match(megaLightsV2ReblurLiteWgsl(false), /if \(has_det\)/);
 });
 
-test("M2-5 SharedShadowVolume decoupled from fog switch & ShadowAccelerationOwner standalone CWBVH-8", () => {
+test("M2-5 SharedShadowVolume decoupled from fog switch & unified WorldSceneQuery CWBVH-8 ownership (R2.01)", () => {
   const lowerSrc = readFileSync(resolve(ENGINE_ROOT, "src/render/program/FrameProgramLowering.ts"), "utf8");
   assert.match(
     lowerSrc,
@@ -308,8 +308,9 @@ test("M2-5 SharedShadowVolume decoupled from fog switch & ShadowAccelerationOwne
   );
   assert.match(lowerSrc, /hasForwardTransp\)/);
   assert.match(lowerSrc, /revert\.m2-shv-decouple-fog/);
-  assert.match(lowerSrc, /f\.gi\?\.owner\.activeShadowQuery \?\? f\.shadowAccel\?\.activeShadowQuery/);
+  assert.match(lowerSrc, /const resolveInlineQuery = \(f: SceneFrameBindings\) => f\.worldQuery\?\.inlineQuery \?\? null;/);
+  assert.doesNotMatch(lowerSrc, /shadowAccel/, "Dual ShadowAccelerationOwner path must be retired");
 
-  const shadowAccelSrc = readFileSync(resolve(ENGINE_ROOT, "src/render/lighting/ShadowAccelerationOwner.ts"), "utf8");
-  assert.match(shadowAccelSrc, /"ShadowAccel"/, "ShadowAccelerationOwner must account under ShadowAccel (isolated from GI zero-tax)");
+  const worldQuerySrc = readFileSync(resolve(ENGINE_ROOT, "src/render/WorldSceneQuery.ts"), "utf8");
+  assert.match(worldQuerySrc, /"WorldSceneQuery"/, "WorldSceneQuery must account under WorldSceneQuery (isolated from GI zero-tax)");
 });

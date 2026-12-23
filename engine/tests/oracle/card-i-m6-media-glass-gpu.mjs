@@ -230,7 +230,7 @@ export async function runCardIM6MediaGlassGpu() {
       while (performance.now() < deadline) {
         await drawN(view, 2);
         const world = renderer.worldStates?.get(scene) ?? [...(renderer.worldStates?.values() ?? [])].at(-1);
-        if (world?.gi?.activeShadowQuery?.shadowInlineReady) {
+        if (world?.worldQuery?.activeInlineQuery?.shadowInlineReady) {
           return true;
         }
       }

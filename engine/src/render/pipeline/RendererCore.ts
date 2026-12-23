@@ -98,7 +98,12 @@ import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import { GroundCoverPass } from "../foliage/GroundCoverPass.js";
 import { SunShadowPass } from "../lighting/SunShadowPass.js";
-import { ShadowAccelerationOwner } from "../lighting/ShadowAccelerationOwner.js";
+import {
+  hasActiveWorldSceneQueryConsumer,
+  WorldSceneQuery,
+  type WorldSceneQueryDemand,
+  type WorldSceneQuerySnapshot
+} from "../WorldSceneQuery.js";
 import { LocalExposurePass } from "../post/LocalExposurePass.js";
 import { DiaphragmDofPass } from "../post/DiaphragmDofPass.js";
 import { MotionBlurPass } from "../post/MotionBlurPass.js";
@@ -3495,10 +3500,6 @@ export class Renderer {
     } else {
       this._sunShadowPass?.releaseResources();
       for (const world of this.worldStates.values()) {
-        if (world.shadowAccel !== null) {
-          world.shadowAccel.retire(world.lastFence);
-          world.shadowAccel = null;
-        }
         if (world.vsm !== null) {
           const oldVsm = world.vsm;
           world.vsm = null;
@@ -3885,15 +3886,23 @@ export class Renderer {
       try {
         if (frameOwned) await this._frameCoordinator.enqueueDeferredTransaction(encode, current, undefined, true);
         else encode().finish();
-        fence = Promise.all([command!.gpuDone, this.releaseWorldGi(scene, command!.gpuDone)]).then(() => undefined);
+        fence = Promise.all([
+          command!.gpuDone,
+          this.releaseWorldGi(scene, command!.gpuDone),
+          this.releaseWorldSceneQuery(scene, command!.gpuDone)
+        ]).then(() => undefined);
       } catch (error) {
         if (command && !command.closed) command.abort(error);
         throw error;
       }
     } else {
       fence = this.device.queue.onSubmittedWorkDone();
-      if (effects?.gi) {
-        fence = Promise.all([fence, this.releaseWorldGi(scene, fence)]).then(() => undefined);
+      if (effects?.gi || effects?.worldQuery) {
+        fence = Promise.all([
+          fence,
+          this.releaseWorldGi(scene, fence),
+          this.releaseWorldSceneQuery(scene, fence)
+        ]).then(() => undefined);
       }
     }
     await fence;
@@ -4487,6 +4496,16 @@ export class Renderer {
     }
     world.gi = null;
     return gi.releaseWorld(fence);
+  }
+
+  private releaseWorldSceneQuery(scene: Scene, fence: Promise<void>): Promise<void> | undefined {
+    const world = this.worldStates.get(scene);
+    const worldQuery = world?.worldQuery ?? null;
+    if (world === undefined || worldQuery === null) {
+      return undefined;
+    }
+    world.worldQuery = null;
+    return worldQuery.releaseWorld(fence);
   }
 
   createView(options: ViewOptions): View {
@@ -5919,22 +5938,76 @@ export class Renderer {
       const giSettings = this._globalIlluminationSettings;
       let giFrame: GiRendererFrame | null = null;
       const giConsumed = giSettings.enabled && runtime.nativeMaterials!.giConsumed;
+      const sceneProducts = this._publications.get(scene)?.products ?? [];
+      const hasSceneProducts = sceneProducts.length > 0;
+      const sunPe = scene.physical_environment;
+      const hasSceneRefractive =
+        (runtime.nativeMaterials?.hasRefractiveTransmission ?? false) && runtime.refractiveInstanceCount > 0;
+      const shadowsWantWorldQuery =
+        !bootstrapShading &&
+        this._shadowVisibilityEnabled &&
+        hasLit &&
+        ((world.physical !== null && sunPe.solarEnabled && sunPe.sunDirectionWorld[1]! > -0.15) ||
+          environment.lights.hasShadowedRectAreaLights ||
+          environment.lights.activeLocalLightIds.length > 8);
+      const reflectionsWantWorldQuery = !bootstrapShading && reflectionEnabled && hasLit;
+      const worldQueryDemand: WorldSceneQueryDemand = {
+        gi: giConsumed,
+        shadows: shadowsWantWorldQuery,
+        glass: !bootstrapShading && hasSceneRefractive,
+        fog: !bootstrapShading && froxelFogActive,
+        reflections: reflectionsWantWorldQuery,
+        profile: giConsumed ? giSettings.profile : "quality"
+      };
+      const wantWorldQuery =
+        !bootstrapShading && hasSceneProducts && hasActiveWorldSceneQueryConsumer(worldQueryDemand);
+      if (world.worldQuery !== null && (!wantWorldQuery || world.worldQuery.retired)) {
+        world.worldQuery.retire(world.lastFence);
+        world.worldQuery = null;
+      }
+      let worldQuerySnapshot: WorldSceneQuerySnapshot | null = null;
+      if (wantWorldQuery) {
+        world.worldQuery ??= new WorldSceneQuery(
+          this._graphics,
+          () => this._modelResidency?.streaming ?? undefined
+        );
+        const queryDeps =
+          this.scenePreparationJobIds.length > 0
+            ? this.scenePreparationJobIds
+            : this.initialPreparationJobIds;
+        worldQuerySnapshot = PipelineCompilationQueue.forDevice(this.device).withScope(
+          {
+            caller: "RendererCore.worldQuery",
+            phase: "gi-world",
+            dependencies: queryDeps
+          },
+          () =>
+            world.worldQuery!.encodeFrame(command, {
+              runtime,
+              products: sceneProducts,
+              cameraPosition: [
+                camera.worldMatrix[12]!,
+                camera.worldMatrix[13]!,
+                camera.worldMatrix[14]!
+              ],
+              trailingTransactions: this._frameCoordinator.hasPendingTransactions,
+              demand: worldQueryDemand,
+              pipelineDependencies: queryDeps
+            })
+        );
+      }
       if (world.gi !== null && (!giConsumed || world.gi.retired)) {
         // No material consumes GI any more, or the owner retired on device loss: release it after
         // the last frame that used it and drop it, so a later frame rebuilds instead of binding a
-        // retired owner.
+        // retired owner. WorldSceneQuery remains alive if shadows/glass/fog/reflections still need it.
         world.gi.retire(world.lastFence);
         world.gi = null;
       }
       if (giConsumed) {
-        if (world.shadowAccel !== null) {
-          world.shadowAccel.retire(world.lastFence);
-          world.shadowAccel = null;
-        }
         // Never waits: the GI world is planned in the background and built by the
         // frames; the frame binds a neutral D until the GI owner is live.
-        // B1: clipmap-domain geometry leases go through the shared streaming owner.
-        world.gi ??= new GiRenderer(this._graphics, this.deviceEpoch, giSettings, () => this._modelResidency?.streaming ?? undefined);
+        // R2.01: GI consumes the unified WorldSceneQuery owner instead of owning a private lease.
+        world.gi ??= new GiRenderer(this._graphics, this.deviceEpoch, giSettings, () => world.worldQuery);
         const sun = scene.physical_environment;
         const sunDirection = sun.sunDirectionWorld;
         const sunLength = Math.hypot(sunDirection[0]!, sunDirection[1]!, sunDirection[2]!) || 1;
@@ -5962,7 +6035,8 @@ export class Renderer {
               command,
               view,
               runtime,
-              products: this._publications.get(scene)?.products ?? [],
+              products: sceneProducts,
+              worldQuery: worldQuerySnapshot,
               width,
               height,
               frameIndex,
@@ -5988,44 +6062,6 @@ export class Renderer {
                 world.vsm.profile !== "shadow-disabled"
             })
         );
-      } else {
-        const sunPe = scene.physical_environment;
-        const hasSceneProducts = (this._publications.get(scene)?.products.length ?? 0) > 0;
-        const hasSceneRefractive =
-          (runtime.nativeMaterials?.hasRefractiveTransmission ?? false) && runtime.refractiveInstanceCount > 0;
-        const wantShadowAccel =
-          !bootstrapShading &&
-          hasSceneProducts &&
-          (froxelFogActive ||
-            hasSceneRefractive ||
-            (this._shadowVisibilityEnabled &&
-              hasLit &&
-              ((world.physical !== null && sunPe.solarEnabled && sunPe.sunDirectionWorld[1]! > -0.15) ||
-                environment.lights.hasShadowedRectAreaLights ||
-                environment.lights.activeLocalLightIds.length > 8)));
-        if (world.shadowAccel !== null && (!wantShadowAccel || world.shadowAccel.retired)) {
-          world.shadowAccel.retire(world.lastFence);
-          world.shadowAccel = null;
-        }
-        if (wantShadowAccel) {
-          world.shadowAccel ??= new ShadowAccelerationOwner(
-            this._graphics,
-            () => this._modelResidency?.streaming ?? undefined,
-            "quality"
-          );
-          if (firstWorldView) {
-            world.shadowAccel.encodeFrame(command, {
-              runtime,
-              products: this._publications.get(scene)?.products ?? [],
-              cameraPosition: [
-                camera.worldMatrix[12]!,
-                camera.worldMatrix[13]!,
-                camera.worldMatrix[14]!
-              ],
-              trailingTransactions: this._frameCoordinator.hasPendingTransactions
-            });
-          }
-        }
       }
       const giCouplingActive = giFrame !== null && giFrame.active;
       const effectiveGiAoSettings =
@@ -7228,7 +7264,7 @@ export class Renderer {
         environment: frameEnvironment,
         fog: fogFrame,
         fogOwner: state.fog,
-        shadowAccel: world.shadowAccel,
+        worldQuery: worldQuerySnapshot,
         sharedShadowVolumeOwner: state.sharedShadowVolume,
         solidGlassRefractionOwner: state.solidGlassRefraction,
         refractiveCausticsOwner: state.refractiveCaustics,

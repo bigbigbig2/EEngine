@@ -36,7 +36,7 @@ import {
 import { GI_CORE8_ALPHA_STATE_BYTES } from "../../shaders/gi/gi_core8_alpha.js";
 import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { GiCore8AlphaTrace } from "../gi/GiCore8AlphaTrace.js";
-import type { ActiveCoverageMaterials } from "../gi/GiRenderer.js";
+import type { ActiveCoverageMaterials } from "../WorldSceneQuery.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import type { LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
 import type { PhysicalEnvironmentView } from "./PhysicalEnvironmentRuntime.js";

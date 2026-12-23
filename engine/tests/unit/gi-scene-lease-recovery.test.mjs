@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GiSceneLease } from "../../.test-dist/render/gi/GiSceneLease.js";
+import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 import { GiWorldSdf, giPairProductsWithLeases } from "../../.test-dist/render/gi/GiWorldSdf.js";
 import { GiSurfaceCache } from "../../.test-dist/render/gi/GiSurfaceCache.js";
 import { GiSceneMaterials } from "../../.test-dist/render/gi/GiSceneMaterials.js";
+import {
+  WorldSceneQuery,
+  hasActiveWorldSceneQueryConsumer
+} from "../../.test-dist/render/WorldSceneQuery.js";
 import { GI_WORLD_SDF_PAGE_UNKNOWN } from "../../.test-dist/shaders/gi/gi_world_sdf.js";
 import { giSurfaceCacheOwnerWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
+import {
+  giCwbvh8RefractTraceCore8InlineWgsl,
+  giCwbvh8RefractTraceInlineWgsl,
+  GI_CWBVH8_SHADOW_TRACE_WGSL
+} from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 
 function installWebGpuGlobals() {
   globalThis.GPUBufferUsage ??= {
@@ -349,4 +359,300 @@ test("C3 counterexample 3: insufficient device binding capacity fails cleanly be
 test("GiSurfaceCache decay grants 48-frame grace to newly discovered moving-camera cells", () => {
   const wgsl = giSurfaceCacheOwnerWgsl(true);
   assert.match(wgsl, /GI_SURFACE_CACHE_LIFE - 48u/);
+});
+
+test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and single owner preserves same-frame epochs + rejects stale leases", async () => {
+  const { device, buffers, textures } = createMockDevice();
+  device.lost = new Promise(() => {});
+
+  // 1. No active consumers -> demand helper is strictly false (0 allocation contract).
+  assert.equal(
+    hasActiveWorldSceneQueryConsumer({
+      gi: false,
+      shadows: false,
+      glass: false,
+      fog: false,
+      reflections: false,
+      profile: "quality"
+    }),
+    false
+  );
+  assert.equal(
+    hasActiveWorldSceneQueryConsumer({
+      gi: false,
+      shadows: false,
+      glass: true,
+      fog: false,
+      reflections: false,
+      profile: "quality"
+    }),
+    true
+  );
+
+  // 2. Constructing WorldSceneQuery and encoding with empty products allocates 0 buffers/textures
+  //    and reports explicit unreadyReason (never ready / never forged escape).
+  const graphics = {
+    device,
+    gpu_scene: {
+      queryBindingsReadable: () => true,
+      effectiveContentRevision: () => 1,
+      changesSince: () => ({ kind: "ok", fromRevision: 1, toRevision: 1, entries: [] })
+    },
+    resource_accounting: {
+      created: () => ({ id: 1 }),
+      setRetired: () => {},
+      destroyed: () => {}
+    },
+    texture_residency: { virtualTextures: null }
+  };
+  const wq = new WorldSceneQuery(graphics, () => undefined);
+  const cmd0 = createMockCommand();
+  const snapEmpty = wq.encodeFrame(cmd0, {
+    runtime: { instanceHandle: {}, nativeMaterials: null, swOmmBySlot: null },
+    products: [],
+    cameraPosition: [0, 0, 0],
+    trailingTransactions: false,
+    demand: { gi: false, shadows: false, glass: true, fog: false, reflections: false, profile: "quality" }
+  });
+  assert.equal(snapEmpty.ready, false);
+  assert.equal(snapEmpty.inlineReady, false);
+  assert.equal(snapEmpty.inlineQuery, null);
+  assert.equal(snapEmpty.unreadyReason, "uninitialized");
+  assert.equal(buffers.length, 0, "Zero products must allocate 0 GPU buffers");
+  assert.equal(textures.length, 0, "Zero products must allocate 0 GPU textures");
+
+  // 3. Inject a live generation & verify same-frame snapshot consistency, GI OFF -> ON reuse,
+  //    and negative controls (invalid lease -> stale-epoch, canEncodeCoreMeta=false -> no-inline-cache).
+  let leasesValid = true;
+  let coreMetaFits = true;
+  let ensureTopCalls = 0;
+  let setShadowCalls = [];
+  const opticsBufA = device.createBuffer({ label: "opticsA", size: 48, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  const fakeQuery = {
+    byteLength: 4096,
+    shadowInlineReady: true,
+    get leasesValid() { return leasesValid; },
+    addressEpoch: 0x12345678,
+    hasTransparentShadowCasters: true,
+    hasAlphaOmmShadowCasters: false,
+    standaloneTraceReady: false,
+    ensureStandaloneTrace: () => Promise.resolve(),
+    canEncodeCoreMeta: () => coreMetaFits,
+    invalidateTopLevel: () => {},
+    ensureTopLevelBuilt: () => { ensureTopCalls++; },
+    setShadowResources: (opts) => { setShadowCalls.push(opts); },
+    retire: async () => {}
+  };
+  const fakeGen = {
+    serial: 7,
+    tier: "fine",
+    domain: { low: [-63, -63, -63], high: [63, 63, 63] },
+    source: {
+      count: 4,
+      currentContentRevision: 11,
+      physicalSlots: new Uint32Array([1, 2, 3, 4]),
+      geometryKeys: new Uint32Array(12),
+      isCurrent: () => true,
+      destroy: () => {}
+    },
+    transforms: { encode: () => {}, destroy: () => {} },
+    query: fakeQuery,
+    leases: [{ valid: true, productTableSlot: 1, productGeneration: 3, assetReferenceBegin: 0, release: () => {} }],
+    products: [{ publicationActive: true, productTableSlot: 1, productGeneration: 3 }]
+  };
+  wq.lease = {
+    generation: fakeGen,
+    predictedInlineCache: true,
+    setNeedStandaloneTrace: () => {},
+    frame: () => {},
+    observe: () => {},
+    retire: async () => {}
+  };
+
+  // GI OFF, Glass ON: single snapshot must publish aligned geometry/optics/addresses epochs!
+  const cmd1 = createMockCommand();
+  const runtime1 = {
+    instanceHandle: {},
+    nativeMaterials: {
+      hasMask: false,
+      identity: 42,
+      revision: 9,
+      giContentRevision: 9,
+      retainGiResources: () => ({ valid: true, isCurrent: () => true, release: () => {}, publication: { materialSlotCount: 1 } }),
+      buildGiMaterialSources: () => [],
+      publication: {
+        ommWordsBuffer: null,
+        shadowOpticsBuffer: opticsBufA,
+        hasTransparentShadowOptics: true
+      }
+    },
+    swOmmBySlot: null
+  };
+  const snapGlass = wq.encodeFrame(cmd1, {
+    runtime: runtime1,
+    products: fakeGen.products,
+    cameraPosition: [0, 0, 0],
+    trailingTransactions: false,
+    demand: { gi: false, shadows: false, glass: true, fog: false, reflections: false, profile: "quality" }
+  });
+  assert.equal(snapGlass.ready, true);
+  assert.equal(snapGlass.inlineReady, true);
+  assert.equal(snapGlass.inlineQuery, fakeQuery);
+  assert.equal(snapGlass.epochsConsistent, true);
+  assert.equal(snapGlass.unreadyReason, "none");
+  assert.equal(snapGlass.epochs.leaseSerial, 7);
+  assert.equal(snapGlass.epochs.geometryRevision, 11);
+  assert.equal(snapGlass.epochs.addressEpoch, 0x12345678);
+  assert.equal(snapGlass.epochs.opticsIdentity, 42);
+  assert.equal(snapGlass.epochs.opticsRevision, 9);
+  assert.equal(ensureTopCalls, 1);
+
+  // Second view on SAME command reuses exact frozen snapshot without re-encoding TLAS!
+  const snapSameCmd = wq.encodeFrame(cmd1, {
+    runtime: runtime1,
+    products: fakeGen.products,
+    cameraPosition: [1, 0, 0],
+    trailingTransactions: false,
+    demand: { gi: false, shadows: false, glass: true, fog: false, reflections: false, profile: "quality" }
+  });
+  assert.equal(snapSameCmd, snapGlass);
+  assert.equal(ensureTopCalls, 1);
+  cmd1.flushSubmitted();
+
+  // Negative control A: Core8 arena over budget -> inlineQuery MUST be null with unreadyReason="no-inline-cache".
+  coreMetaFits = false;
+  const cmd2 = createMockCommand();
+  const snapNoMeta = wq.encodeFrame(cmd2, {
+    runtime: runtime1,
+    products: fakeGen.products,
+    cameraPosition: [0, 0, 0],
+    trailingTransactions: false,
+    demand: { gi: false, shadows: true, glass: true, fog: false, reflections: false, profile: "quality" }
+  });
+  assert.equal(snapNoMeta.ready, true);
+  assert.equal(snapNoMeta.inlineReady, false);
+  assert.equal(snapNoMeta.inlineQuery, null);
+  assert.equal(snapNoMeta.unreadyReason, "no-inline-cache");
+  cmd2.flushSubmitted();
+  coreMetaFits = true;
+
+  // Negative control B: Page/product swap invalidates lease -> MUST reject stale generation immediately!
+  leasesValid = false;
+  const cmd3 = createMockCommand();
+  const snapStale = wq.encodeFrame(cmd3, {
+    runtime: runtime1,
+    products: fakeGen.products,
+    cameraPosition: [0, 0, 0],
+    trailingTransactions: false,
+    demand: { gi: true, shadows: true, glass: true, fog: true, reflections: true, profile: "quality" }
+  });
+  assert.equal(snapStale.ready, false);
+  assert.equal(snapStale.inlineReady, false);
+  assert.equal(snapStale.query, null);
+  assert.equal(snapStale.inlineQuery, null);
+  assert.equal(snapStale.unreadyReason, "stale-epoch");
+  assert.equal(snapStale.epochsConsistent, false);
+  cmd3.flushSubmitted();
+
+  await wq.releaseWorld(Promise.resolve());
+  assert.equal(wq.retired, true);
+  assert.equal(wq.byteLength, 0);
+});
+
+test("R2.01 Core8 prepareCoreMeta copies updated optics/omm on in-place epoch bump while preserving static triOrig/triNormals", () => {
+  const { device } = createMockDevice();
+  const makeBuf = (label, size) => device.createBuffer({ label, size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  const top = makeBuf("top", 64);
+  const inst = makeBuf("inst", 64);
+  const snap = makeBuf("snap", 64);
+  const recs = makeBuf("recs", 64);
+  const optics = makeBuf("optics", 48);
+  const omm = makeBuf("omm", 16);
+  const triCache = makeBuf("triCache", 64);
+  const triOrig = makeBuf("triOrig", 16);
+  const triNormals = makeBuf("triNormals", 48);
+  const physToOrd = makeBuf("physToOrd", 16);
+  const arena = makeBuf("arena", 4096);
+
+  const query = Object.assign(Object.create(GiSceneQuery.prototype), {
+    device,
+    maximumBytes: 1024 * 1024,
+    buffers: [],
+    top,
+    instanceCwbvh: inst,
+    source: { sourceSnapshot: snap, records: recs, count: 1 },
+    triangleCache: triCache,
+    triangleOrig: triOrig,
+    triangleNormals: triNormals,
+    physToOrdinal: physToOrd,
+    physToOrdinalCount: 4,
+    emptyShadowOptics: optics,
+    empty: omm,
+    shadowOpticsBuffer: optics,
+    shadowOmmWords: omm,
+    shadowOpticsEpochValue: 1,
+    shadowOmmEpochValue: 1,
+    coreMetaSnapshots: [],
+    coreMetaRevision: 1,
+    coreMetaCommand: null,
+    observe: () => {},
+    ensureTopLevelBuilt: () => {},
+    allocate: () => arena,
+    releaseAfterFence: () => {}
+  });
+
+  const copies = [];
+  const makeCmd = () => {
+    const cmd = createMockCommand();
+    cmd.copyBufferToBuffer = (src, _so, _dst, _do, size) => {
+      copies.push({ label: src.label, size });
+    };
+    return cmd;
+  };
+
+  // Frame 1 (firstUse): copies all 9 segments.
+  const cmd1 = makeCmd();
+  const s1 = query.prepareCoreMeta(cmd1);
+  assert.ok(s1 !== null);
+  assert.equal(copies.length, 9);
+  cmd1.flushSubmitted();
+
+  // Frame 2 (same revision & same optics/omm epochs): 0 copies!
+  copies.length = 0;
+  const cmd2 = makeCmd();
+  query.prepareCoreMeta(cmd2);
+  assert.equal(copies.length, 0);
+  cmd2.flushSubmitted();
+
+  // Frame 3 (in-place optics content update on SAME GPUBuffer reference -> opticsEpoch increments):
+  // MUST copy ONLY optics (never re-copy static triOrig/triNormals/physToOrdinal!).
+  copies.length = 0;
+  query.setShadowResources({ optics, ommWords: omm, opticsEpoch: 2, ommEpoch: 1 });
+  const cmd3 = makeCmd();
+  query.prepareCoreMeta(cmd3);
+  assert.deepEqual(copies.map((c) => c.label), ["optics"]);
+  cmd3.flushSubmitted();
+
+  // Frame 4 (in-place OMM content update on SAME GPUBuffer reference -> ommEpoch increments):
+  // MUST copy ONLY omm!
+  copies.length = 0;
+  query.setShadowResources({ optics, ommWords: omm, opticsEpoch: 2, ommEpoch: 2 });
+  const cmd4 = makeCmd();
+  query.prepareCoreMeta(cmd4);
+  assert.deepEqual(copies.map((c) => c.label), ["omm"]);
+  cmd4.flushSubmitted();
+});
+
+test("R2.01 CWBVH-8 shaders never forge escape on uninitialized TLAS, missing instance root, or invalid transform", () => {
+  const core8Wgsl = giCwbvh8RefractTraceCore8InlineWgsl();
+  assert.match(core8Wgsl, /if \(leafLimit == 0u\)\s*\{\s*return rfr_query_without_hit\(tMaxIn, RFR_QUERY_UNRESOLVED\);/);
+  assert.match(core8Wgsl, /if \(rootNode == 0xffffffffu \|\| !trValid\)\s*\{\s*unresT = min\(unresT, worldBox\.x\);/);
+  assert.match(core8Wgsl, /unresT < 3\.0e38 && \(best\.status == RFR_QUERY_MISS \|\| unresT <= bitcast<f32>\(best\.key\.x\)\)/);
+
+  const inlineWgsl = giCwbvh8RefractTraceInlineWgsl();
+  assert.match(inlineWgsl, /if \(rootNode == 0xffffffffu \|\| !trValid\)\s*\{\s*unresT = min\(unresT, worldBox\.x\);/);
+  assert.match(inlineWgsl, /result\.escaped = !hitFound && !truncated && !missingBeforeBest;/);
+
+  assert.match(GI_CWBVH8_SHADOW_TRACE_WGSL, /if \(sh_limits\.w == 0u\)/);
+  assert.match(GI_CWBVH8_SHADOW_TRACE_WGSL, /if \(rootNode == 0xffffffffu \|\| !trValid\)/);
 });

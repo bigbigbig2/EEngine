@@ -1,6 +1,6 @@
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { GiRenderer } from "./gi/GiRenderer.js";
-import type { ShadowAccelerationOwner } from "./lighting/ShadowAccelerationOwner.js";
+import type { WorldSceneQuery } from "./WorldSceneQuery.js";
 import type { PhysicalEnvironmentRuntime } from "./environment/PhysicalEnvironmentRuntime.js";
 import type { VsmResources } from "./vsm/VsmResources.js";
 import type { VsmDepthBoundsPass } from "./vsm/VsmDepthBoundsPass.js";
@@ -14,8 +14,8 @@ export class WorldRenderState {
   readonly generation = new VsmGeneration();
   /** The only `indirect-diffuse` producer of this Scene (scheme S GI). */
   gi: GiRenderer | null = null;
-  /** Standalone CWBVH-8 shadow acceleration owner when GI is disabled (0 B when GI on or shadows off). */
-  shadowAccel: ShadowAccelerationOwner | null = null;
+  /** Single unified CWBVH-8 world query owner shared by GI, Shadows, Glass, Caustics, Fog, and Reflections (0 B when no consumer). */
+  worldQuery: WorldSceneQuery | null = null;
   casterRevision = 0;
   motionRevision = 0;
   sceneEpoch = 0;
@@ -34,8 +34,8 @@ export class WorldRenderState {
   destroy(): void {
     this.gi?.retire(this.lastFence);
     this.gi = null;
-    this.shadowAccel?.retire(this.lastFence);
-    this.shadowAccel = null;
+    this.worldQuery?.retire(this.lastFence);
+    this.worldQuery = null;
     this.vsm?.destroy();
     this.depthBounds?.destroy();
     this.physical?.destroy();

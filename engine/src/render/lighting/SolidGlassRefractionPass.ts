@@ -30,7 +30,7 @@ import { GLASS_TRACE_TILE_BYTES, GLASS_TRACE_TILE_EDGE } from "../../shaders/lig
 import { GLASS_ALPHA_JOB_BYTES } from "../../shaders/lighting/glass_alpha_resume.js";
 import { GI_CWBVH8_SHADOW_OPTICS_BYTES } from "../../shaders/gi/gi_cwbvh8.js";
 import { GI_MAX_MASK_CONTINUATION_STEPS } from "../../shaders/gi/gi_mask_continuation.js";
-import type { ActiveCoverageMaterials } from "../gi/GiRenderer.js";
+import type { ActiveCoverageMaterials } from "../WorldSceneQuery.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import { SolidGlassAlphaContinuation, type GlassAlphaFrameResult } from "./SolidGlassAlphaContinuation.js";
 

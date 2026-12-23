@@ -519,10 +519,18 @@ interface CoreMetaSnapshot {
   readonly shadowGroups: Map<GPUBindGroupLayout, Map<boolean, GPUBindGroup>>;
   readonly shadeGroups: Map<GPUBindGroupLayout, Map<boolean, GPUBindGroup>>;
   revision: number;
+  opticsEpoch: number;
+  ommEpoch: number;
   lastCommand: GPUCommandContext | null;
 }
 
-type CoreMetaOverrides = { readonly ommWords?: GPUBuffer; readonly optics?: GPUBuffer; readonly smoothNormals?: boolean };
+type CoreMetaOverrides = {
+  readonly ommWords?: GPUBuffer;
+  readonly optics?: GPUBuffer;
+  readonly smoothNormals?: boolean;
+  readonly opticsEpoch?: number;
+  readonly ommEpoch?: number;
+};
 
 function alignedAllocBytes(bytes: number): number {
   return Math.max(16, Math.ceil(bytes / 4) * 4);
@@ -585,6 +593,10 @@ export class GiSceneQuery extends GiGpuOwner {
   private topBuildCommand: GPUCommandContext | null = null;
   private built = false;
   private topDirty = true;
+  private readonly leaseAddressEpoch: number;
+  private standaloneTraceCached: GPUComputePipeline | null;
+  private standaloneTraceUncached: GPUComputePipeline | null;
+  private standaloneTracePending: Promise<void> | null = null;
 
   private constructor(
     device: GPUDevice,
@@ -599,9 +611,19 @@ export class GiSceneQuery extends GiGpuOwner {
     readonly wide = true,
     readonly domain?: GiSceneQueryDomain,
     precomputedIndex?: GiSceneCwbvh8Index,
-    accountingOwner = "GI/query candidate"
+    accountingOwner = "WorldSceneQuery"
   ) {
     super(device, accountingOwner, maximumBytes, accounting);
+    this.standaloneTraceCached = basePipelines.traceCached;
+    this.standaloneTraceUncached = bankPipelines.traceUncached;
+    let addrHash = 2166136261 >>> 0;
+    for (let i = 0; i < leases.length; i++) {
+      const lease = leases[i]!;
+      addrHash = Math.imul(addrHash ^ (lease.productTableSlot >>> 0), 16777619) >>> 0;
+      addrHash = Math.imul(addrHash ^ (lease.productGeneration >>> 0), 16777619) >>> 0;
+      addrHash = Math.imul(addrHash ^ (lease.assetReferenceBegin >>> 0), 16777619) >>> 0;
+    }
+    this.leaseAddressEpoch = addrHash;
     this.index = precomputedIndex ?? giSceneIndex(leases, maximumBytes, distance?.offsets, wide);
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
@@ -897,11 +919,12 @@ export class GiSceneQuery extends GiGpuOwner {
     cacheTriangles = true,
     wide = true,
     domain?: GiSceneQueryDomain,
-    accountingOwner = "GI/query candidate"
+    accountingOwner = "WorldSceneQuery",
+    needStandaloneTrace = true
   ): Promise<GiSceneQuery> {
     const banks = leases[0]?.banks;
     const bankCount = banks?.length ?? 0;
-    const minStorage = accountingOwner === "ShadowAccel" ? 6 + bankCount : 10 + bankCount;
+    const minStorage = needStandaloneTrace ? 10 + bankCount : 6 + bankCount;
     if (
       bankCount < 1 ||
       bankCount > 4 ||
@@ -946,11 +969,10 @@ export class GiSceneQuery extends GiGpuOwner {
       Math.max(cacheBytes, Math.max(origBytes, normBytes)) <= maximumBinding &&
       estBase + alignedAllocBytes(cacheBytes) + alignedAllocBytes(origBytes) + alignedAllocBytes(normBytes) + 16 <=
         maximumBytes;
-    const needTrace = accountingOwner !== "ShadowAccel";
     const [basePipelines, bankPipelines] = await compileQueryPipelines(device, bankCount, {
       useLbvh,
       canCache,
-      needTrace
+      needTrace: needStandaloneTrace
     });
     return new GiSceneQuery(
       device,
@@ -967,6 +989,59 @@ export class GiSceneQuery extends GiGpuOwner {
       index,
       accountingOwner
     );
+  }
+
+  /** Whether every retained geometry lease backing this query is still valid in its product publication. */
+  get leasesValid(): boolean {
+    for (let i = 0; i < this.leases.length; i++) {
+      if (!this.leases[i]!.valid) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Deterministic address-epoch fingerprint derived from retained `(productTableSlot, productGeneration, assetReferenceBegin)` tuples. */
+  get addressEpoch(): number {
+    return this.leaseAddressEpoch;
+  }
+
+  /** Whether standalone `encode()` trace pipelines are prepared for this query's cached/uncached mode. */
+  get standaloneTraceReady(): boolean {
+    return this.triangleCache !== null
+      ? this.standaloneTraceCached !== null
+      : this.standaloneTraceUncached !== null;
+  }
+
+  /** Lazily prepares standalone `encode()` trace pipelines when a query originally created for inline-only consumers gains a standalone consumer (e.g. GI toggle OFF -> ON). */
+  ensureStandaloneTrace(priority = PipelineCompilationPriority.Normal): Promise<void> {
+    if (this.standaloneTraceReady) {
+      return Promise.resolve();
+    }
+    if (this.standaloneTracePending !== null) {
+      return this.standaloneTracePending;
+    }
+    const useCache = this.triangleCache !== null;
+    const bankCount = this.leases[0]?.banks.length ?? 1;
+    const task = (
+      useCache
+        ? compileCachedTracePipeline(this.device, priority).then((pipe) => {
+            if (pipe !== null) {
+              this.standaloneTraceCached = pipe;
+            }
+          })
+        : compileUncachedTracePipeline(this.device, bankCount, priority).then((pipe) => {
+            if (pipe !== null) {
+              this.standaloneTraceUncached = pipe;
+            }
+          })
+    ).finally(() => {
+      if (this.standaloneTracePending === task) {
+        this.standaloneTracePending = null;
+      }
+    });
+    this.standaloneTracePending = task;
+    return task;
   }
 
   get instanceSource(): GiSceneQuerySource {
@@ -1323,8 +1398,8 @@ export class GiSceneQuery extends GiGpuOwner {
     const tracePipeline = useCache
       ? useSorted && sortedPipelines !== undefined
         ? sortedPipelines.traceCachedSorted
-        : this.basePipelines.traceCached
-      : this.bankPipelines.traceUncached;
+        : this.standaloneTraceCached
+      : this.standaloneTraceUncached;
     if (tracePipeline === null) {
       throw new Error("Full GI trace requires maxStorageBuffersPerShaderStage >= 10 + bankCount");
     }
@@ -1486,16 +1561,42 @@ export class GiSceneQuery extends GiGpuOwner {
   private shadowOmmWords: GPUBuffer | null = null;
   private shadowOpticsBuffer: GPUBuffer | null = null;
   private shadowHasTransparentCasters = false;
+  private shadowOpticsEpochValue = 0;
+  private shadowOmmEpochValue = 0;
 
-  /** Registers optional scene-level sparse N=3 SW-OMM words & transparent optics for inline shadow queries. */
+  /** Registers optional scene-level sparse N=3 SW-OMM words & transparent optics for inline shadow queries.
+   * Supplying monotonic `opticsEpoch` / `ommEpoch` forces Core8 arena synchronization even when the same
+   * GPUBuffer reference is updated in-place across frames. */
   setShadowResources(options: {
     readonly ommWords?: GPUBuffer | null;
     readonly optics?: GPUBuffer | null;
     readonly hasTransparentCasters?: boolean;
+    readonly opticsEpoch?: number;
+    readonly ommEpoch?: number;
   }): void {
-    this.shadowOmmWords = options.ommWords ?? null;
-    this.shadowOpticsBuffer = options.optics ?? null;
+    const nextOmm = options.ommWords ?? null;
+    const nextOptics = options.optics ?? null;
+    if (options.opticsEpoch !== undefined) {
+      this.shadowOpticsEpochValue = options.opticsEpoch;
+    } else if (nextOptics !== this.shadowOpticsBuffer) {
+      this.shadowOpticsEpochValue++;
+    }
+    if (options.ommEpoch !== undefined) {
+      this.shadowOmmEpochValue = options.ommEpoch;
+    } else if (nextOmm !== this.shadowOmmWords) {
+      this.shadowOmmEpochValue++;
+    }
+    this.shadowOmmWords = nextOmm;
+    this.shadowOpticsBuffer = nextOptics;
     this.shadowHasTransparentCasters = options.hasTransparentCasters === true;
+  }
+
+  get shadowOpticsEpoch(): number {
+    return this.shadowOpticsEpochValue;
+  }
+
+  get shadowOmmEpoch(): number {
+    return this.shadowOmmEpochValue;
   }
 
   get hasTransparentShadowCasters(): boolean {
@@ -1504,6 +1605,34 @@ export class GiSceneQuery extends GiGpuOwner {
 
   get hasAlphaOmmShadowCasters(): boolean {
     return this.shadowOmmWords !== null;
+  }
+
+  /** Authoritative check that Core8 merged meta arena & uniform config fit device binding and owner byte limits. */
+  canEncodeCoreMeta(opticsOverride?: GPUBuffer | null, ommOverride?: GPUBuffer | null): boolean {
+    if (!this.shadowInlineReady) {
+      return false;
+    }
+    const optics = opticsOverride ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics;
+    const omm = ommOverride ?? this.shadowOmmWords ?? this.empty;
+    const existing = this.coreMetaSnapshots.find((item) => item.optics === optics && item.omm === omm);
+    if (existing !== undefined) {
+      return existing.configs.size >= 2 || this.byteLength + 80 <= this.maximumBytes;
+    }
+    const bytes =
+      this.top.size +
+      this.instanceCwbvh.size +
+      this.source.sourceSnapshot.size +
+      this.source.records.size +
+      optics.size +
+      omm.size +
+      this.triangleOrig!.size +
+      this.triangleNormals!.size +
+      this.physToOrdinal.size;
+    return (
+      bytes <= this.device.limits.maxStorageBufferBindingSize &&
+      bytes <= this.device.limits.maxBufferSize &&
+      this.byteLength + bytes + 160 <= this.maximumBytes
+    );
   }
 
   /**
@@ -1548,6 +1677,10 @@ export class GiSceneQuery extends GiGpuOwner {
     this.ensureTopLevelBuilt(command);
     const optics = override?.optics ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics;
     const omm = override?.ommWords ?? this.shadowOmmWords ?? this.empty;
+    const effectiveOpticsEpoch =
+      override?.opticsEpoch ?? (override?.optics !== undefined ? -1 : this.shadowOpticsEpochValue);
+    const effectiveOmmEpoch =
+      override?.ommEpoch ?? (override?.ommWords !== undefined ? -1 : this.shadowOmmEpochValue);
     let snapshot = this.coreMetaSnapshots.find(item => item.optics === optics && item.omm === omm);
     const sources = [this.top, this.instanceCwbvh, this.source.sourceSnapshot, this.source.records,
       optics, omm, this.triangleOrig, this.triangleNormals, this.physToOrdinal];
@@ -1562,7 +1695,7 @@ export class GiSceneQuery extends GiGpuOwner {
           bytes > this.device.limits.maxBufferSize || this.byteLength + bytes + 160 > this.maximumBytes) return null;
       const arena = this.allocate("Core8 merged CWBVH meta arena", bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
       snapshot = { optics, omm, arena, offsets: sizes, configs: new Map(), shadowGroups: new Map(), shadeGroups: new Map(),
-        revision: -1, lastCommand: null };
+        revision: -1, opticsEpoch: -2, ommEpoch: -2, lastCommand: null };
       this.coreMetaSnapshots.push(snapshot);
     }
     if (this.coreMetaCommand === null) {
@@ -1580,7 +1713,13 @@ export class GiSceneQuery extends GiGpuOwner {
         aborted: () => {
           this.coreMetaCommand = null;
           this.coreMetaRevision++;
-          for (const item of this.coreMetaSnapshots) if (item.lastCommand === command) item.revision = -1;
+          for (const item of this.coreMetaSnapshots) {
+            if (item.lastCommand === command) {
+              item.revision = -1;
+              item.opticsEpoch = -2;
+              item.ommEpoch = -2;
+            }
+          }
         },
         failed: () => {
           this.coreMetaCommand = null;
@@ -1588,12 +1727,24 @@ export class GiSceneQuery extends GiGpuOwner {
         }
       });
     }
-    if (snapshot.revision !== this.coreMetaRevision) {
-      const firstUse = snapshot.revision < 0;
+    const firstUse = snapshot.revision < 0;
+    const dynamicDirty = snapshot.revision !== this.coreMetaRevision;
+    const opticsDirty = firstUse || (effectiveOpticsEpoch >= 0 && snapshot.opticsEpoch !== effectiveOpticsEpoch);
+    const ommDirty = firstUse || (effectiveOmmEpoch >= 0 && snapshot.ommEpoch !== effectiveOmmEpoch);
+    if (firstUse || dynamicDirty || opticsDirty || ommDirty) {
       for (const [index, source] of sources.entries()) {
-        if (firstUse || index < 4) command.copyBufferToBuffer(source, 0, snapshot.arena, snapshot.offsets[index]! * 4, source.size);
+        const shouldCopy =
+          firstUse ||
+          (dynamicDirty && index < 4) ||
+          (opticsDirty && index === 4) ||
+          (ommDirty && index === 5);
+        if (shouldCopy) {
+          command.copyBufferToBuffer(source, 0, snapshot.arena, snapshot.offsets[index]! * 4, source.size);
+        }
       }
       snapshot.revision = this.coreMetaRevision;
+      snapshot.opticsEpoch = effectiveOpticsEpoch;
+      snapshot.ommEpoch = effectiveOmmEpoch;
     }
     snapshot.lastCommand = command;
     return snapshot;

@@ -2057,6 +2057,20 @@ entry: "runPineMaterialGpu",
       "R1.10 runtime submission unification Lab: same-frame atlas grow (4->8) + 8 distinct-color BC7 layers in 1 coordinator submit with delayed-fence retirement safety, zero cross-layer bleed, GpuRadiometryPass OFF (0 copy/map) vs frame-tail ring ON (0 extra submits) vs standalone debug-readback, and standalone 4-layer BC7 tool batch in 1 submit."
   }),
   Object.freeze({
+    name: "r201-world-scene-query",
+    file: "engine/tests/oracle/r201-world-scene-query-gpu.mjs",
+    entry: "runR201WorldSceneQueryGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 120000,
+    description:
+      "R2.01 unified WorldSceneQuery Lab: zero-consumer 0 B negative control, same 64-ray dump bit-exact across GI ON -> GI OFF toggle with zero BVH rebuild, glass & reflections reachable with GI OFF, geometry/page swap epoch alignment, and missing-asset/unready query never forging escape across Core8/inline/shadow."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

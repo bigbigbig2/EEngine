@@ -1745,6 +1745,13 @@ fn gi_cwbvh8_shadow_trace(
     let rayNormEnd = sh_rays[id.x].normalEndBias;
     let tMin0 = max(rayOrigTMin.w, 0.0);
     let tMax0 = max(tMin0, rayDirDist.w - max(rayNormEnd.w, 0.0));
+    if (sh_limits.w == 0u) {
+      sh_hits[id.x] = GiCwbvh8ShadowHit(
+        vec4f(1.0, 1.0, 1.0, tMax0),
+        vec4u(${GI_CWBVH8_SHADOW_UNKNOWN}u, 0xffffffffu, 0xffffffffu, 0u)
+      );
+      return;
+    }
     if (!gi_cwbvh8_finite(tMax0) || tMax0 <= tMin0 || all(rayDirDist.xyz == vec3f(0.0))) {
       sh_hits[id.x] = GiCwbvh8ShadowHit(vec4f(1.0, 1.0, 1.0, tMax0), vec4u(${GI_CWBVH8_SHADOW_CLEAR}u, 0u, 0u, 0u));
       return;
@@ -1814,7 +1821,11 @@ fn gi_cwbvh8_shadow_trace(
             let worldBox = gi_cwbvh8_conservative_box(origin, rayDir, sh_top[tlasNode].low, sh_top[tlasNode].high, vec2f(tMin, tMax));
             if (worldBox.x <= worldBox.y) {
               let rootNode = sh_instance_cwbvh[ordinal].x;
-              if (rootNode < 0xfffffffeu) {
+              let trFlags = sh_transforms[ordinal].shardGenerationMaskFlags;
+              let trValid = trFlags[2] != 0u && (trFlags[3] & 0x80000000u) == 0u;
+              if (rootNode == 0xffffffffu || !trValid) {
+                sh_hits[id.x].statusHit.x |= ${GI_CWBVH8_SHADOW_UNKNOWN}u;
+              } else if (rootNode < 0xfffffffeu) {
                 let m0 = vec4f(sh_transforms[ordinal].worldToObject[0], sh_transforms[ordinal].worldToObject[1], sh_transforms[ordinal].worldToObject[2], sh_transforms[ordinal].worldToObject[3]);
                 let m1 = vec4f(sh_transforms[ordinal].worldToObject[4], sh_transforms[ordinal].worldToObject[5], sh_transforms[ordinal].worldToObject[6], sh_transforms[ordinal].worldToObject[7]);
                 let m2 = vec4f(sh_transforms[ordinal].worldToObject[8], sh_transforms[ordinal].worldToObject[9], sh_transforms[ordinal].worldToObject[10], sh_transforms[ordinal].worldToObject[11]);
@@ -2806,6 +2817,7 @@ fn rfr_trace_ray(
   var inBlas = false;
   var curInstPack = 0u;
   var truncated = false;
+  var unresT = 3.0e38;
   var localOrigin = vec3f(0.0);
   var localDir = vec3f(0.0);
   var localInvDir = vec3f(1.0);
@@ -2928,7 +2940,10 @@ fn rfr_trace_ray(
               if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u && okShadow && (rayMask & instClassMask) != 0u && okRefr) {
                 let rootNode = shi_instance_cwbvh[ordinal].x;
                 let trMaskFlags = shi_transforms[ordinal].shardGenerationMaskFlags;
-                if (rootNode < 0xfffffffeu && trMaskFlags[2] != 0u && (trMaskFlags[3] & 0x80000000u) == 0u) {
+                let trValid = trMaskFlags[2] != 0u && (trMaskFlags[3] & 0x80000000u) == 0u;
+                if (rootNode == 0xffffffffu || !trValid) {
+                  unresT = min(unresT, worldBox.x);
+                } else if (rootNode < 0xfffffffeu) {
                   let r0 = vec4f(shi_transforms[ordinal].worldToObject[0], shi_transforms[ordinal].worldToObject[4], shi_transforms[ordinal].worldToObject[8], shi_transforms[ordinal].worldToObject[3]);
                   let r1 = vec4f(shi_transforms[ordinal].worldToObject[1], shi_transforms[ordinal].worldToObject[5], shi_transforms[ordinal].worldToObject[9], shi_transforms[ordinal].worldToObject[7]);
                   let r2 = vec4f(shi_transforms[ordinal].worldToObject[2], shi_transforms[ordinal].worldToObject[6], shi_transforms[ordinal].worldToObject[10], shi_transforms[ordinal].worldToObject[11]);
@@ -3170,10 +3185,11 @@ fn rfr_trace_ray(
     }
   }
 
-  let hitFound = bestOrdinal != 0xffffffffu;
+  let missingBeforeBest = unresT < 3.0e38 && (bestOrdinal == 0xffffffffu || unresT <= bestT);
+  let hitFound = bestOrdinal != 0xffffffffu && !missingBeforeBest;
   var result: GiCwbvh8RefractHit;
   result.hit = hitFound;
-  result.escaped = !hitFound && !truncated;
+  result.escaped = !hitFound && !truncated && !missingBeforeBest;
   result.frontFacing = false;
   result.hitT = select(tMaxIn, bestT, hitFound);
   result.ordinal = bestOrdinal;
@@ -3528,7 +3544,7 @@ fn rfr_trace_with_alpha_candidate(
     return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED);
   }
   if (leafLimit == 0u) {
-    return rfr_query_without_hit(tMaxIn, RFR_QUERY_MISS);
+    return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED);
   }
   let occReqMask = rayMask & 7u;
 
@@ -3537,6 +3553,7 @@ fn rfr_trace_with_alpha_candidate(
   var inBlas = false;
   var curInstPack = 0u;
   var truncated = false;
+  var unresT = 3.0e38;
   var localOrigin = vec3f(0.0);
   var localDir = vec3f(0.0);
   var localInvDir = vec3f(1.0);
@@ -3628,7 +3645,10 @@ fn rfr_trace_with_alpha_candidate(
                 let okShadow = !requireCastsShadow || (srcFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u;
                 if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u && okShadow && (rayMask & instClassMask) != 0u && okRefr) {
                   let rootNode = shi_inst_root_node(ordinal);
-                  if (rootNode < 0xfffffffeu && shi_tr_valid(ordinal)) {
+                  let trValid = shi_tr_valid(ordinal);
+                  if (rootNode == 0xffffffffu || !trValid) {
+                    unresT = min(unresT, worldBox.x);
+                  } else if (rootNode < 0xfffffffeu) {
                     let r0 = vec4f(shi_w2o_elem(ordinal, 0u), shi_w2o_elem(ordinal, 4u), shi_w2o_elem(ordinal, 8u), shi_w2o_elem(ordinal, 3u));
                     let r1 = vec4f(shi_w2o_elem(ordinal, 1u), shi_w2o_elem(ordinal, 5u), shi_w2o_elem(ordinal, 9u), shi_w2o_elem(ordinal, 7u));
                     let r2 = vec4f(shi_w2o_elem(ordinal, 2u), shi_w2o_elem(ordinal, 6u), shi_w2o_elem(ordinal, 10u), shi_w2o_elem(ordinal, 11u));
@@ -3851,7 +3871,9 @@ fn rfr_trace_with_alpha_candidate(
     }
   }
 
-  if (truncated) { return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED); }
+  if (truncated || (unresT < 3.0e38 && (best.status == RFR_QUERY_MISS || unresT <= bitcast<f32>(best.key.x)))) {
+    return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED);
+  }
   return best;
 }
 

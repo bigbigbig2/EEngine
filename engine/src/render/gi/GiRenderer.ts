@@ -1,16 +1,15 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { packInstanceSwOmmTable, type SparseOpacityMicromapN3 } from "../../geometry/SparseOpacityMicromap.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
-import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { PrevLitHistorySnapshot } from "../PrevLitHistory.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
+import type { ActiveCoverageMaterials, WorldSceneQuery, WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
 import { GI_DYNAMIC_MASK_WORDS, GiDynamicClassifier } from "./GiDynamicClassifier.js";
@@ -18,11 +17,10 @@ import { GiLightGrid } from "./GiLightGrid.js";
 import {
   GI_LEASE_MAX_BYTES_PERFORMANCE,
   GI_LEASE_MAX_BYTES_QUALITY,
-  GiSceneLease,
   estimateProductsFitGiInlineCache,
   type GiSceneGeneration
 } from "./GiSceneLease.js";
-import { GiSceneMaterials } from "./GiSceneMaterials.js";
+import type { GiSceneMaterials } from "./GiSceneMaterials.js";
 import { GiSceneQuery } from "./GiSceneQuery.js";
 import { GiScreenProbes } from "./GiScreenProbes.js";
 import { GiSurfaceCache, type GiSunVsmInputs, type GiWorldTraceMode } from "./GiSurfaceCache.js";
@@ -35,18 +33,15 @@ import {
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 
-export interface ActiveCoverageMaterials {
-  readonly materials: GiSceneMaterials;
-  readonly revision: number;
-  readonly identity: number;
-  readonly acquireVtQueryFeedback: (command: GPUCommandContext) => GPUBuffer | undefined;
-}
+export type { ActiveCoverageMaterials };
 
 export interface GiRendererFrameInput {
   readonly command: GPUCommandContext;
   readonly view: GPUViewContext;
   readonly runtime: GpuRenderWorldRuntime;
   readonly products: readonly VirtualGeometryResidency[];
+  /** Same-frame frozen WorldSceneQuery publication snapshot owned at world scope (decoupled from GI). */
+  readonly worldQuery: WorldSceneQuerySnapshot | null;
   readonly width: number;
   readonly height: number;
   readonly frameIndex: number;
@@ -132,20 +127,6 @@ const COARSE_HALF: Readonly<Record<GlobalIlluminationSettings["profile"], number
  */
 export class GiRenderer {
   private readonly views = new Map<GPUViewContext, ViewState>();
-  private lease: GiSceneLease | null = null;
-  private materialsOwner: GiSceneMaterials | null = null;
-  private materialsRevision = -1;
-  private materialsContentRevision = -1;
-  /** Native owner identity of `materialsOwner`. A replaced material owner restarts its
-   * revision at 1, so revision alone does not identify a snapshot across owners. */
-  private materialsIdentity = -1;
-  private latestMaterialsIdentity = -1;
-  private latestMaterialsRevision = 0;
-  private materialsPending: Promise<void> | null = null;
-  private materialLease: { release(): void } | null = null;
-  /** Query VT channel for VT-sampled GI materials: prepared once, demand held until retire. */
-  private queryDemandPending: Promise<void> | null = null;
-  private releaseQueryDemand: (() => void) | null = null;
   /** World sparse SDF composition owner (two-level ring: fine 0.1 m, coarse 0.5 m). Created lazily. */
   private worldSdf: GiWorldSdf | null = null;
   private worldSdfPending: Promise<void> | null = null;
@@ -197,7 +178,7 @@ export class GiRenderer {
     private readonly graphics: GraphicsContext,
     readonly deviceEpoch: number,
     private settings: GlobalIlluminationSettings,
-    private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined = () => undefined
+    private readonly worldQuery: () => WorldSceneQuery | null = () => null
   ) {
     const device = graphics.device;
     const texture = (label: string, format: GPUTextureFormat, bytes: number): GPUTexture => {
@@ -451,10 +432,9 @@ export class GiRenderer {
     const wantSunVsm =
       (input.sunShadowEnabled ?? (physical && input.sunDirection[1] > -0.01)) &&
       !captureAmortizationOff("revert.gi-cache-vsm");
+    const wq = input.worldQuery;
     const cwbvhAllowed = resolvedWorldMode === "cwbvh8";
-    const cwbvhReadyNow =
-      cwbvhAllowed &&
-      this.lease?.generation?.query.shadowInlineReady === true;
+    const cwbvhReadyNow = cwbvhAllowed && wq?.inlineReady === true;
     const worldStreaming = !cwbvhReadyNow && this.worldSdf !== null && this.worldSdf.initialStreaming;
     const lightStage = this.lightingResponse(input);
     const response: 0 | 1 | 2 = lightStage !== 0 ? lightStage : worldStreaming ? 1 : 0;
@@ -468,11 +448,8 @@ export class GiRenderer {
         ? Math.max(0, input.frameIndex - this.diagnosticSerialOffset)
         : input.frameIndex;
     const worldModeKnown = resolvedWorldMode !== "deferred";
-    const generationReady = this.lease?.generation !== null;
-    const activeUseCwbvh8 =
-      worldModeKnown &&
-      cwbvhAllowed &&
-      (this.lease?.generation?.query.shadowInlineReady ?? false);
+    const generationReady = wq !== null && wq.ready && wq.generation !== null;
+    const activeUseCwbvh8 = worldModeKnown && cwbvhAllowed && wq?.inlineReady === true;
     const worldReady =
       this.worldSdf !== null &&
       this.worldSdf.ready &&
@@ -480,7 +457,7 @@ export class GiRenderer {
       worldModeKnown &&
       generationReady &&
       this.surfaceCache.isReadyFor(physical, activeUseCwbvh8, wantSunVsm) &&
-      this.materialsOwner !== null &&
+      wq.fullMaterials !== null &&
       !this.worldSdf.currentInstanceOverflow;
     let active = false;
     let computeReady = false;
@@ -567,7 +544,8 @@ export class GiRenderer {
         ? GI_LEASE_MAX_BYTES_QUALITY
         : GI_LEASE_MAX_BYTES_PERFORMANCE;
     const predicted =
-      this.lease?.predictedInlineCache ??
+      input.worldQuery?.owner.predictedInlineCache ??
+      this.worldQuery()?.predictedInlineCache ??
       estimateProductsFitGiInlineCache(device, input.products, maxQueryBytes);
     if (predicted === true) return "cwbvh8";
     if (predicted === false) return "sdf";
@@ -582,7 +560,6 @@ export class GiRenderer {
     const accounting = this.graphics.resource_accounting;
     const initialPhysical = input.physical !== null;
     const initialOctSize = giScreenProbeOctSize(this.settings.profile);
-    this.lease ??= new GiSceneLease(device, this.graphics.gpu_scene, accounting, this.streaming);
     const worldMode = this.resolveWorldMode(input);
     const initialSunVsm =
       (input.sunShadowEnabled ?? (initialPhysical && input.sunDirection[1] > -0.01)) &&
@@ -645,105 +622,6 @@ export class GiRenderer {
     if (this.lightGrid === null) {
       this.lightGrid = new GiLightGrid(device, accounting);
     }
-    const native = input.runtime.nativeMaterials;
-    const revision = native?.revision ?? 0;
-    const contentRevision = native?.giContentRevision ?? revision;
-    const identity = native?.identity ?? -1;
-    this.latestMaterialsIdentity = identity;
-    this.latestMaterialsRevision = revision;
-    if (this.materialsOwner !== null && identity !== this.materialsIdentity) {
-      // Never reuse a previous Native material owner's routes/constants across distinct owner identities.
-      const staleOwner = this.materialsOwner;
-      const staleLease = this.materialLease;
-      this.materialsOwner = null;
-      this.materialLease = null;
-      this.materialsRevision = -1;
-      this.materialsContentRevision = -1;
-      this.materialsIdentity = -1;
-      this.retireAfterNextSubmit(async () => {
-        await staleOwner.retire();
-        staleLease?.release();
-      });
-    }
-    const materialsStale = revision !== this.materialsRevision || identity !== this.materialsIdentity;
-    if (native !== null && native !== undefined && revision !== 0 && materialsStale &&
-      this.materialsPending === null) {
-      // The material lease is admitted in the frame command that publishes it.
-      const lease = native.retainGiResources(input.command);
-      let builtSources: ReturnType<typeof native.buildGiMaterialSources>;
-      try {
-        builtSources = native.buildGiMaterialSources(lease);
-      } catch (error) {
-        lease.release();
-        throw error;
-      }
-      this.materialsPending = queue
-        .withScope(
-          { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giWorldSdfJobIds },
-          () => GiSceneMaterials.create(device, lease, builtSources, MATERIAL_ENTRIES, MATERIAL_BYTES)
-        )
-        .then((materials) => {
-        if (
-          this.stopped ||
-          identity !== this.latestMaterialsIdentity ||
-          revision < this.latestMaterialsRevision
-        ) {
-          void materials.retire();
-          lease.release();
-          return;
-        }
-        const previous = this.materialsOwner;
-        const previousLease = this.materialLease;
-        this.materialsOwner = materials;
-        this.materialLease = lease;
-        this.materialsRevision = revision;
-        this.materialsContentRevision = contentRevision;
-        this.materialsIdentity = identity;
-        // A frame may have bound `previous` and still be unsubmitted: release it after the next
-        // submitted GI command, which is at or after every frame that could have bound it.
-        if (previous !== null || previousLease !== null) {
-          this.retireAfterNextSubmit(async () => {
-            await previous?.retire();
-            previousLease?.release();
-          });
-        }
-      }, (error) => {
-        lease.release();
-        if (this.materialsOwner !== null && revision !== this.materialsRevision) {
-          const superseded = this.materialsOwner;
-          const supersededLease = this.materialLease;
-          this.materialsOwner = null;
-          this.materialLease = null;
-          this.retireAfterNextSubmit(async () => {
-            await superseded.retire();
-            supersededLease?.release();
-          });
-        }
-        this.failure = error;
-      }).finally(() => { this.materialsPending = null; });
-    }
-    const materials = this.materialsOwner;
-    if (materials !== null && materials.virtual && this.releaseQueryDemand === null && this.queryDemandPending === null) {
-      const virtualTextures = this.graphics.texture_residency.virtualTextures;
-      if (virtualTextures === null) {
-        throw new Error("GI VT materials require the VT residency owner");
-      }
-      // enableQueryFeedback only prepares the shared query ring (kept by the VT owner for reuse);
-      // demand is the queryUsers count taken by retainQueryDemand. A retired owner never takes it,
-      // so a late completion holds nothing; retire releases the one count exactly once.
-      this.queryDemandPending = virtualTextures.enableQueryFeedback().then(() => {
-        if (this.stopped) {
-          return;
-        }
-        this.releaseQueryDemand = virtualTextures.retainQueryDemand();
-      }, (error) => {
-        if (!this.stopped) {
-          this.failure = error;
-        }
-      }).finally(() => {
-        this.queryDemandPending = null;
-      });
-    }
   }
 
   /** Encoded inside the FrameGraph GI pass, before Native Surface. Until G1/G2 land this
@@ -776,7 +654,7 @@ export class GiRenderer {
     void resources;
     const command = frame.command;
     const input = frame.input;
-    const lease = this.lease;
+    const wq = input.worldQuery;
     // World CPU state before this frame: restored when the command aborts, so change-source
     // counters only count frames that reached the queue.
     const rollback = { encodedSerial: this.encodedSerial, lastSceneRevision: this.lastSceneRevision, lastWeatherStateKey: this.lastWeatherStateKey, changeSources: this.changeSources.save() };
@@ -797,18 +675,18 @@ export class GiRenderer {
       },
       failed: () => {}
     });
-    if (lease === null || this.stopped) return;
+    if (wq === null || this.stopped) return;
     let flushStepProbeHistoryForScreen = false;
     let envSkyChanged = false;
     if (frame.primary && this.encodedSerial !== frame.serial) {
       this.encodedSerial = frame.serial;
       const view = this.views.get(input.view);
-      // G3a: read GpuScene's bounded CPU change log before lease.frame so non-structural
-      // patches refresh in-place without regenerating leases or clearing the entire cache.
+      // G3a: read GpuScene's bounded CPU change log for dynamic-mask & dirty-box classification;
+      // WorldSceneQuery already advanced the shared lease, transforms, and TLAS before FrameGraph passes.
       const gpuScene = this.graphics.gpu_scene;
       const readable = gpuScene.queryBindingsReadable(command);
       const sceneRevNow = readable
-        ? gpuScene.queryBindings(command).contentRevision
+        ? gpuScene.effectiveContentRevision(command)
         : this.lastSceneRevision;
       const g3aChanges =
         this.lastSceneRevision >= 0 && readable
@@ -817,32 +695,20 @@ export class GiRenderer {
       const g3aStep = this.dynamicClassifier.observe(frame.serial, g3aChanges);
       this.lastSceneRevision = Math.max(sceneRevNow, g3aChanges.toRevision);
 
-      lease.frame(command, frame.serial, {
-        world: input.runtime.instanceHandle,
-        products: input.products,
-        window: { center: view?.camera ?? [0, 0, 0], half: COARSE_HALF[this.settings.profile] },
-        trailingTransactions: input.trailingTransactions,
-        allowInPlaceRefresh: !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
-        maxQueryBytes:
-          this.settings.profile === "quality"
-            ? GI_LEASE_MAX_BYTES_QUALITY
-            : GI_LEASE_MAX_BYTES_PERFORMANCE
-      });
-      const generation = lease.generation;
+      const generation = wq.ready ? wq.generation : null;
       if (generation !== null) {
-        lease.observe(command);
-        generation.transforms.encode(command);
         const effectiveContentRevision = generation.source.isCurrent(command)
           ? Math.max(generation.source.currentContentRevision, g3aChanges.toRevision)
           : generation.source.currentContentRevision;
+        const activeMaterials = wq.fullMaterials;
         const events = this.changeSources.observe({
           sunDirection: input.sunDirection,
           sunIrradiance: input.sunIrradiance,
           environmentEpoch: input.environmentEpoch,
           physical: input.physical !== null,
           lightEpoch: input.lightEpoch,
-          materialIdentity: this.materialsIdentity,
-          materialRevision: this.materialsContentRevision,
+          materialIdentity: activeMaterials?.identity ?? wq.epochs.opticsIdentity,
+          materialRevision: activeMaterials?.contentRevision ?? wq.epochs.opticsRevision,
           contentRevision: effectiveContentRevision,
           leaseSerial: generation.serial,
           localGeometryOnly: !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh
@@ -852,7 +718,7 @@ export class GiRenderer {
         const refCam = view?.camera ?? [0, 0, 0];
         const worldSdf = this.worldSdf;
         const surfaceCache = this.surfaceCache;
-        const materials = this.materialsOwner;
+        const materials = activeMaterials?.materials ?? null;
 
         if (g3aStep.maskDirty || g3aStep.recentMaskDirty || this.packedMaskGeneration !== generation.serial) {
           // Remap GpuScene physical-slot dynamicMask | recentTransformMask into compacted sourceSnapshot ordinal
@@ -981,7 +847,8 @@ export class GiRenderer {
           }
         }
 
-        const inlineWorld = generation.query.shadowInlineReady &&
+        const inlineWorld =
+          wq.inlineReady &&
           !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
           !captureAmortizationOff("revert.p1-refl-hit-light") &&
           this.graphics.device.limits.maxStorageBuffersPerShaderStage >= 15 &&
@@ -1069,11 +936,10 @@ export class GiRenderer {
             this.oracleEncodeHook !== null;
           if (!surfaceCache.canSkipStaticStep(refCam, worldLightingResponse, worldDynamic, view?.forward)) {
             let feedback: GPUBuffer | undefined;
-            if (materials.virtual) {
-              const virtualTextures = this.graphics.texture_residency.virtualTextures;
-              if (virtualTextures !== null) {
-                this.vtFeedbackStats.attempted++;
-                feedback = virtualTextures.beginQueryFeedback(command);
+            if (materials.virtual && activeMaterials !== null) {
+              this.vtFeedbackStats.attempted++;
+              feedback = activeMaterials.acquireVtQueryFeedback(command);
+              if (feedback !== undefined) {
                 this.vtFeedbackStats.succeeded++;
                 if (this.vtFeedbackStats.firstSuccessFrame === null) {
                   this.vtFeedbackStats.firstSuccessFrame = frame.serial;
@@ -1216,7 +1082,7 @@ export class GiRenderer {
         prevLit: resources.prevLit ?? null,
         worldSdf: this.worldSdf,
         surfaceCache: this.surfaceCache,
-        query: lease.generation?.query ?? null,
+        query: wq.inlineQuery ?? wq.query ?? null,
         lightGrid: this.lightGrid?.resources ?? null,
         physical: input.physical,
         authoredEnvironment: input.authoredEnvironment,
@@ -1228,7 +1094,7 @@ export class GiRenderer {
     }
   }
 
-  /** Read-only World SDF, Surface Cache, Native hit materials, and local light grid handles for Hybrid Reflections Hit Lighting. */
+  /** Read-only World SDF, Surface Cache, and local light grid handles for GI-coupled consumers (Reflections & Fog). */
   get reflectionWorldFallback(): {
     readonly worldSdf: GiWorldSdf;
     readonly surfaceCache: GiSurfaceCache;
@@ -1246,24 +1112,16 @@ export class GiRenderer {
     ) {
       return null;
     }
-    const materials = this.materialsOwner;
-    const virtualTextures = this.graphics.texture_residency.virtualTextures;
+    const activeMats = this.worldQuery()?.currentSnapshot?.fullMaterials ?? null;
+    const materials = activeMats?.materials ?? null;
     return {
       worldSdf: this.worldSdf,
       surfaceCache: this.surfaceCache,
       materials,
       lightGrid: this.lightGrid?.resources ?? null,
       lightCount: this.lightGrid?.lightCount ?? 0,
-      acquireVtQueryFeedback: (command: GPUCommandContext): GPUBuffer | undefined => {
-        if (materials === null || !materials.virtual || virtualTextures === null) {
-          return undefined;
-        }
-        try {
-          return virtualTextures.beginQueryFeedback(command);
-        } catch {
-          return undefined;
-        }
-      }
+      acquireVtQueryFeedback: (command: GPUCommandContext): GPUBuffer | undefined =>
+        activeMats?.acquireVtQueryFeedback(command)
     };
   }
 
@@ -1319,13 +1177,14 @@ export class GiRenderer {
     readonly resetDiagnosticState: () => void;
     readonly vtFeedback: { readonly attempted: number; readonly succeeded: number; readonly threw: number;
       readonly lastError: string | null; readonly firstSuccessFrame: number | null } } | null {
-    const generation = this.lease?.generation ?? null;
+    const wq = this.worldQuery();
+    const generation = wq?.generation ?? null;
     if (generation === null || this.worldSdf === null) return null;
     return {
       generation,
       worldSdf: this.worldSdf,
       surfaceCache: this.surfaceCache,
-      materials: this.materialsOwner,
+      materials: wq?.materials ?? null,
       screenProbes: this.screenProbes,
       resetDiagnosticState: () => this.resetDiagnosticState(),
       vtFeedback: { ...this.vtFeedbackStats }
@@ -1333,7 +1192,9 @@ export class GiRenderer {
   }
 
   get cost() {
-    const generation = this.lease?.generation ?? null;
+    const wq = this.worldQuery();
+    const generation = wq?.generation ?? null;
+    const wqSnap = wq?.currentSnapshot ?? null;
     return Object.freeze({
       profile: this.settings.profile,
       worldReady:
@@ -1341,7 +1202,9 @@ export class GiRenderer {
         this.worldSdf.ready &&
         this.surfaceCache !== null &&
         this.surfaceCache.ready &&
-        this.materialsOwner !== null &&
+        wqSnap !== null &&
+        wqSnap.ready &&
+        wqSnap.fullMaterials !== null &&
         generation !== null &&
         !this.worldSdf.currentInstanceOverflow,
       capacityFailure:
@@ -1351,8 +1214,7 @@ export class GiRenderer {
       views: this.views.size,
       screens: this.screenProbes?.viewCount ?? 0,
       worldBytes:
-        (generation?.query.byteLength ?? 0) +
-        (this.materialsOwner?.byteLength ?? 0) +
+        (wq?.byteLength ?? 0) +
         (this.worldSdf?.byteLength ?? 0),
       screenBytes: this.screenProbes?.byteLength ?? 0,
       buildBacklog: this.worldSdf?.diagnostics.backlog ?? null,
@@ -1387,135 +1249,6 @@ export class GiRenderer {
     });
   }
 
-  private ordinalOmmBuffer: GPUBuffer | null = null;
-  private ordinalOmmSource: ReadonlyMap<number, SparseOpacityMicromapN3> | null = null;
-  private ordinalOmmSerial = -1;
-
-  /**
-   * Returns same-generation Native coverage materials for Core8 alpha continuation consumers
-   * (Glass, Caustics, Fog). Never returns stale materials across publication switches or owner
-   * identity changes, and never depends on World SDF / Surface Cache warmup.
-   */
-  resolveActiveCoverageMaterials(command: GPUCommandContext): ActiveCoverageMaterials | null {
-    if (this.stopped) {
-      return null;
-    }
-    const materials = this.materialsOwner;
-    if (
-      materials === null ||
-      !materials.hasCoverage ||
-      !materials.lease.valid ||
-      !materials.lease.isCurrent(command) ||
-      this.materialsIdentity !== this.latestMaterialsIdentity ||
-      this.materialsRevision !== this.latestMaterialsRevision
-    ) {
-      return null;
-    }
-    const virtualTextures = this.graphics.texture_residency.virtualTextures;
-    if (materials.coverageVirtual && (this.releaseQueryDemand === null || virtualTextures === null)) {
-      return null;
-    }
-    return {
-      materials,
-      revision: this.materialsRevision,
-      identity: this.materialsIdentity,
-      acquireVtQueryFeedback: (frameCommand: GPUCommandContext): GPUBuffer | undefined => {
-        if (!materials.coverageVirtual || virtualTextures === null) {
-          return undefined;
-        }
-        try {
-          return virtualTextures.beginQueryFeedback(frameCommand);
-        } catch {
-          return undefined;
-        }
-      }
-    };
-  }
-
-  /** Exposes the active `Merged-CWBVH-8` scene query to Card H2 shadow consumers (`SunShadowPass`, `MegaLights`, `SharedShadowVolume`). */
-  get activeShadowQuery(): import("./GiSceneQuery.js").GiSceneQuery | null {
-    const q = this.lease?.generation?.query ?? null;
-    return q !== null && q.shadowInlineReady ? q : null;
-  }
-
-  /**
-   * Synchronizes per-instance N=3 SW-OMM & transparent shadow optics onto the active `GiSceneQuery`.
-   * Remaps `GpuScene` physical instance slots (`swOmmBySlot`) into compacted `GiSceneLease` ordinal
-   * space (`0..source.count - 1`) so multi-scene / multi-asset MASK material sharing never collides.
-   */
-  syncShadowResources(options: {
-    readonly swOmmBySlot?: ReadonlyMap<number, SparseOpacityMicromapN3> | null;
-    readonly fallbackOmmWords?: GPUBuffer | null;
-    readonly optics?: GPUBuffer | null;
-    readonly hasTransparentCasters?: boolean;
-  }): void {
-    const generation = this.lease?.generation ?? null;
-    const query = generation?.query ?? null;
-    if (query === null || !query.shadowInlineReady) {
-      return;
-    }
-    const swOmmBySlot = options.swOmmBySlot ?? null;
-    if (swOmmBySlot !== null && swOmmBySlot.size > 0) {
-      if (this.ordinalOmmSource !== swOmmBySlot || this.ordinalOmmSerial !== generation!.serial) {
-        const prev = this.ordinalOmmBuffer;
-        this.ordinalOmmBuffer = null;
-        this.ordinalOmmSource = swOmmBySlot;
-        this.ordinalOmmSerial = generation!.serial;
-        if (prev !== null) {
-          this.retireAfterNextSubmit(() => {
-            prev.destroy();
-          });
-        }
-        const ordinalOmms = new Map<number, SparseOpacityMicromapN3>();
-        const physSlots = generation!.source.physicalSlots;
-        const geomKeys = generation!.source.geometryKeys;
-        for (let ord = 0; ord < physSlots.length; ord++) {
-          const omm = swOmmBySlot.get(physSlots[ord]!);
-          if (omm === undefined || omm.packedWords.length === 0) continue;
-          const binding = omm.binding;
-          if (binding !== undefined && ord * 3 + 2 < geomKeys.length) {
-            const keySlot = geomKeys[ord * 3]!;
-            const keyGen = geomKeys[ord * 3 + 1]!;
-            const keyGeom = geomKeys[ord * 3 + 2]!;
-            if (
-              (binding.productTableSlot !== undefined && binding.productTableSlot !== keySlot) ||
-              (binding.productGeneration !== undefined && binding.productGeneration !== keyGen) ||
-              (binding.geometryIndex !== undefined && binding.geometryIndex !== keyGeom)
-            ) {
-              continue;
-            }
-          }
-          ordinalOmms.set(ord, omm);
-        }
-        const packed = packInstanceSwOmmTable(ordinalOmms);
-        if (packed !== null) {
-          const buf = this.graphics.device.createBuffer({
-            label: "GiRenderer/SW-OMM N=3 ordinal table",
-            size: Math.max(16, packed.byteLength),
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-            mappedAtCreation: true,
-          });
-          new Uint32Array(buf.getMappedRange()).set(packed);
-          buf.unmap();
-          this.ordinalOmmBuffer = buf;
-        }
-      }
-    } else if (this.ordinalOmmBuffer !== null) {
-      const prev = this.ordinalOmmBuffer;
-      this.ordinalOmmBuffer = null;
-      this.ordinalOmmSource = null;
-      this.ordinalOmmSerial = -1;
-      this.retireAfterNextSubmit(() => {
-        prev.destroy();
-      });
-    }
-    query.setShadowResources({
-      ommWords: this.ordinalOmmBuffer ?? options.fallbackOmmWords ?? null,
-      optics: options.optics ?? null,
-      hasTransparentCasters: options.hasTransparentCasters === true,
-    });
-  }
-
   /** Resolves once View and world resources are released after `fence`. */
   async releaseWorld(fence: Promise<void>): Promise<void> {
     this.retire(fence);
@@ -1527,22 +1260,14 @@ export class GiRenderer {
     if (this.stopped) return;
     this.stopped = true;
     for (const view of [...this.views.keys()]) this.retireView(view);
-    const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf,
+    const worldSdf = this.worldSdf,
       surfaceCache = this.surfaceCache,
-      screenProbes = this.screenProbes, lightGrid = this.lightGrid,
-      ordinalOmm = this.ordinalOmmBuffer;
-    this.lease = null;
-    this.materialsOwner = null;
-    this.materialLease = null;
+      screenProbes = this.screenProbes,
+      lightGrid = this.lightGrid;
     this.worldSdf = null;
     this.surfaceCache = null;
     this.screenProbes = null;
     this.lightGrid = null;
-    this.ordinalOmmBuffer = null;
-    this.ordinalOmmSource = null;
-    this.ordinalOmmSerial = -1;
-    const releaseQueryDemand = this.releaseQueryDemand;
-    this.releaseQueryDemand = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
     const replaced = this.retireAfterSubmit.splice(0);
     this.primaryView = null;
@@ -1551,15 +1276,10 @@ export class GiRenderer {
       for (const release of replaced) {
         await release();
       }
-      releaseQueryDemand?.();
-      await lease?.retire();
-      await materials?.retire();
-      materialLease?.release();
       await screenProbes?.retire();
       await worldSdf?.retire();
       await surfaceCache?.retire();
       lightGrid?.destroy();
-      ordinalOmm?.destroy();
       this.neutralSh0.destroy();
       this.neutralSh1.destroy();
       this.neutralMeta.destroy();
@@ -1570,6 +1290,3 @@ export class GiRenderer {
     this.retirement = fence.then(destroy, destroy).then(() => undefined, () => undefined);
   }
 }
-
-const MATERIAL_ENTRIES = 98304;
-const MATERIAL_BYTES = 10 * 1024 * 1024;

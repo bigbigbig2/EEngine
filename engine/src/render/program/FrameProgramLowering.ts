@@ -1124,24 +1124,10 @@ function compileSceneGraph(
   if (clusters && finalLighting !== undefined) {
     finalLighting = clusters.lookup;
   }
-  const resolveShadowQuery = (f: SceneFrameBindings) =>
-    f.gi?.owner.activeShadowQuery ?? f.shadowAccel?.activeShadowQuery ?? null;
-  const resolveCoverageMaterials = (f: SceneFrameBindings, command: GPUCommandContext) =>
-    f.gi?.owner.resolveActiveCoverageMaterials(command) ??
-    f.shadowAccel?.resolveActiveCoverageMaterials(command) ??
-    null;
-  const syncShadowOptics = (f: SceneFrameBindings): void => {
-    const owner = f.gi?.owner ?? f.shadowAccel ?? null;
-    const pub = f.runtime.nativeMaterials?.publication;
-    if (owner !== null && pub !== undefined) {
-      owner.syncShadowResources({
-        swOmmBySlot: f.runtime.swOmmBySlot,
-        fallbackOmmWords: pub.ommWordsBuffer,
-        optics: pub.shadowOpticsBuffer,
-        hasTransparentCasters: pub.hasTransparentShadowOptics
-      });
-    }
-  };
+  // R2.01: Every scene-query consumer reads ONE frozen same-frame WorldSceneQuerySnapshot
+  // published before FrameGraph passes (single ownership, identical geometry/optics/addresses epochs).
+  const resolveInlineQuery = (f: SceneFrameBindings) => f.worldQuery?.inlineQuery ?? null;
+  const resolveCoverageMaterials = (f: SceneFrameBindings) => f.worldQuery?.coverageMaterials ?? null;
 
   // Card H2 Pillar 4 / M2: Shared 64x36x32 Froxel / Forward-Transparency Shadow Volume (1.125 MiB).
   // Decoupled from fog switch: active whenever shadowed Froxel Fog OR forward OIT/SeparateTranslucency needs it;
@@ -1164,7 +1150,7 @@ function compileSceneGraph(
         }
         const pe = f.view.environment.scene.physical_environment;
         const fogActive = Boolean(f.fog?.enabled && f.fog.froxelEnabled && f.fog.snapshot.height.shadows);
-        const shadowQuery = resolveShadowQuery(f);
+        const shadowQuery = resolveInlineQuery(f);
         const transpActive =
           !captureAmortizationOff("revert.m2-shv-decouple-fog") &&
           hasForwardTransp &&
@@ -1175,7 +1161,6 @@ function compileSceneGraph(
           shvOwner.releaseResources();
           return;
         }
-        syncShadowOptics(f);
         const command = context.encoder as GPUCommandContext;
         const sunDir = pe.sunDirectionWorld;
         const camWorld: readonly [number, number, number] = [
@@ -1743,7 +1728,6 @@ function compileSceneGraph(
     const gi = graph.withStage("global-illumination", "GI", () =>
       graph.add("GI/world compose and screen probes", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
-        syncShadowOptics(frame);
         const texture = (id: ResourceId): GPUTexture => {
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
@@ -1897,23 +1881,21 @@ function compileSceneGraph(
         let encodeShadowCwbvhGroup: ((layout: GPUBindGroupLayout) => GPUBindGroup | null) | undefined;
         let fogAlphaResolve:
           | {
-              readonly shadowQuery: NonNullable<ReturnType<typeof resolveShadowQuery>>;
+              readonly shadowQuery: NonNullable<ReturnType<typeof resolveInlineQuery>>;
               readonly coverageMaterials: ReturnType<typeof resolveCoverageMaterials>;
               readonly hasMaskedMaterials: boolean;
               readonly shadowOptics?: GPUBuffer;
             }
           | undefined;
         if (giCoupling === undefined) {
-          syncShadowOptics(f);
-          const shadowQuery = resolveShadowQuery(f);
+          const shadowQuery = resolveInlineQuery(f);
           if (shadowQuery !== null) {
-            const pub = f.runtime.nativeMaterials?.publication;
-            const optics = pub?.shadowOpticsBuffer ?? undefined;
+            const optics = f.worldQuery?.shadowOpticsBuffer ?? undefined;
             encodeShadowCwbvhGroup = (layout: GPUBindGroupLayout) =>
               shadowQuery.encodeInlineCore8ShadowGroup(command, layout, { optics });
             fogAlphaResolve = {
               shadowQuery,
-              coverageMaterials: resolveCoverageMaterials(f, command),
+              coverageMaterials: resolveCoverageMaterials(f),
               hasMaskedMaterials: f.runtime.nativeMaterials?.hasMask === true,
               shadowOptics: optics
             };
@@ -1995,7 +1977,6 @@ function compileSceneGraph(
         bind("sssr-frame", (bindings) => ({ bindings })),
         (data, resources, context) => {
           const frame = data.bindings;
-          syncShadowOptics(frame);
           const owner = frame.reflections!;
           const mrt = owners.surface.preparedDeferredMrt!;
           const texture = (id: ResourceId): GPUTexture => {
@@ -2044,13 +2025,48 @@ function compileSceneGraph(
                       worldFallback: frame.gi.owner.reflectionWorldFallback
                         ? {
                             ...frame.gi.owner.reflectionWorldFallback,
-                            shadowQuery: frame.gi.owner.activeShadowQuery,
+                            shadowQuery: resolveInlineQuery(frame),
                             physical: frame.gi.input.physical,
                             authoredEnvironment: frame.gi.input.authoredEnvironment
                           }
                         : null
                     }
                   : null,
+              worldQuery: (() => {
+                const wq = frame.worldQuery;
+                if (!wq || !wq.inlineQuery) {
+                  return null;
+                }
+                const pe = frame.view.environment.scene.physical_environment;
+                const sunDir = pe.sunDirectionWorld;
+                const sunLen = Math.hypot(sunDir[0]!, sunDir[1]!, sunDir[2]!) || 1;
+                const sunDirNorm: readonly [number, number, number] = [
+                  sunDir[0]! / sunLen,
+                  sunDir[1]! / sunLen,
+                  sunDir[2]! / sunLen
+                ];
+                const sunIrr: readonly [number, number, number] = !pe.solarEnabled
+                  ? [0, 0, 0]
+                  : pe.source === "physical"
+                    ? physicalGroundSunIrradiance(pe.sunIrradiance, sunDirNorm[1])
+                    : [pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!];
+                return {
+                  shadowQuery: wq.inlineQuery,
+                  materials: wq.fullMaterials?.materials ?? null,
+                  acquireVtQueryFeedback: wq.fullMaterials?.acquireVtQueryFeedback,
+                  sunDirection: sunDirNorm,
+                  sunIrradiance: sunIrr,
+                  cameraPosition: [
+                    frame.camera.worldMatrix[12]!,
+                    frame.camera.worldMatrix[13]!,
+                    frame.camera.worldMatrix[14]!
+                  ] as const,
+                  physical: frame.environment,
+                  authoredEnvironment:
+                    pe.source === "authored" ? frame.view.environment.lights.authoredIbl.views.radiance : null,
+                  expectSurfaceCache: Boolean(frame.gi)
+                };
+              })(),
               seed: texture(seed),
               identity: texture(identity),
               previousIdentity: texture(previousIdentity!),
@@ -2273,7 +2289,6 @@ function compileSceneGraph(
         const cs = scene.contactShadows;
         const contactEnabled = cs.enabled !== false;
         const contactThicknessM = cs.surfaceThickness > 0.004 ? cs.surfaceThickness : 0.035;
-        syncShadowOptics(frame);
         sunOwner.encode(command, {
           width: request.internalWidth,
           height: request.internalHeight,
@@ -2301,7 +2316,7 @@ function compileSceneGraph(
           contactThicknessM,
           wpoActive: Boolean(frame.vsmWpo?.enabled),
           wpoDisableDistanceM: frame.vsmWpo?.disableDistance ?? 0,
-          shadowQuery: resolveShadowQuery(frame),
+          shadowQuery: resolveInlineQuery(frame),
           transparentCasterBounds: frame.transparentCasterBounds ?? null,
           viewProjectionMatrix: frame.view.gpu_camera_state.viewProjectionMatrix,
           unjitteredViewProjMatrix: frame.unjitteredViewProj ?? frame.view.gpu_camera_state.viewProjectionMatrix,
@@ -2353,7 +2368,6 @@ function compileSceneGraph(
         };
         const entries = nativeLightingEntries(frame, resources, { includeAo: true });
         appendLateResolveLightingEntries(frame, resources, entries, false);
-        syncShadowOptics(frame);
         const command = context.encoder as GPUCommandContext;
         owners.surface.encodeDeferredResolve(command.gpu_encoder, {
           lightingEntries: entries,
@@ -2384,7 +2398,7 @@ function compileSceneGraph(
           temporalIdentity: texture(identity),
           temporalJitter: frame.frameJitter ?? [0, 0],
           previousDepth: frame.previousDepth?.gpu_texture,
-          shadowQuery: resolveShadowQuery(frame),
+          shadowQuery: resolveInlineQuery(frame),
           command,
           reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined,
           hasActiveGlobalIllumination: Boolean(frame.gi?.active),
@@ -2880,7 +2894,7 @@ function compileSceneGraph(
         const punctualLights = f.refractivePunctualLights ?? [];
         const rt0 = owners.surface.lastProducts?.deferredGbuf?.rt0 ?? null;
         const rt2 = owners.surface.lastProducts?.deferredGbuf?.rt2 ?? null;
-        const shadowQuery = resolveShadowQuery(f);
+        const shadowQuery = resolveInlineQuery(f);
         const pe = f.view.environment.scene.physical_environment;
         const sunActive = Boolean(request.physicalEnvironment) && pe.solarEnabled && pe.sunDirectionWorld[1]! > 0.01;
         let encoded = false;
@@ -2891,7 +2905,6 @@ function compileSceneGraph(
           shadowQuery &&
           (sunActive || punctualLights.length > 0)
         ) {
-          syncShadowOptics(f);
           const sunDir: readonly [number, number, number] = [
             pe.sunDirectionWorld[0]!,
             pe.sunDirectionWorld[1]!,
@@ -2902,7 +2915,7 @@ function compileSceneGraph(
               ? physicalGroundSunIrradiance(pe.sunIrradiance, sunDir[1])
               : ([pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!] as const)
             : ([0, 0, 0] as const);
-          const coverageMaterials = resolveCoverageMaterials(f, command);
+          const coverageMaterials = resolveCoverageMaterials(f);
           const hasMaskedMaterials = f.runtime.nativeMaterials?.hasMask === true;
           encoded = causticsOwner.encode({
             command,
@@ -3380,7 +3393,6 @@ function compileSceneGraph(
         const glassGbuf = texture(glassGbufId);
         const glassDepth = texture(glassDepthId);
         const opaqueDepth = texture(sceneDepth);
-        syncShadowOptics(f);
         const pe = f.view.environment.scene.physical_environment;
         const sunDir: readonly [number, number, number] = [
           pe.sunDirectionWorld[0]!,
@@ -3442,9 +3454,9 @@ function compileSceneGraph(
             skyScale: 1.0,
             sharedShadow:
               shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : null,
-            shadowQuery: resolveShadowQuery(f),
-            shadowOpticsBuffer: f.runtime.nativeMaterials?.publication.shadowOpticsBuffer ?? null,
-            coverageMaterials: resolveCoverageMaterials(f, command),
+            shadowQuery: resolveInlineQuery(f),
+            shadowOpticsBuffer: f.worldQuery?.shadowOpticsBuffer ?? f.runtime.nativeMaterials?.publication.shadowOpticsBuffer ?? null,
+            coverageMaterials: resolveCoverageMaterials(f),
             hasMaskedMaterials: f.runtime.nativeMaterials?.hasMask === true,
             fog: fogInputs,
             sharc: sharcInputs,

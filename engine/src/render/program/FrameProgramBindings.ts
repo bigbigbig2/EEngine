@@ -93,7 +93,7 @@ export type SceneFrameBindings = Readonly<{
   fog?: import("../environment/FogView.js").FogFrame | null;
   fogOwner?: import("../environment/FogView.js").FogView;
   sharedShadowVolumeOwner?: import("../lighting/SharedShadowVolumePass.js").SharedShadowVolumePass;
-  shadowAccel?: import("../lighting/ShadowAccelerationOwner.js").ShadowAccelerationOwner | null;
+  worldQuery?: import("../WorldSceneQuery.js").WorldSceneQuerySnapshot | null;
   solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
   refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
   refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;

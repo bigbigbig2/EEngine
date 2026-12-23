@@ -78,8 +78,30 @@ function estimateCutIndexBytes(cut: GeometryQueryCut): number {
   );
 }
 
-/** Exact per-primitive decoded CWBVH-8 triangle cache footprint (`36 B tri + 4 B orig + 12 B normal = 52 B`). */
+/** Exact per-primitive decoded CWBVH-8 triangle cache footprint (`36 B tri + 4 B orig + 12 B normal + 16 B Core8 meta copy = 68 B`). */
 const GI_INLINE_CACHE_BYTES_PER_PRIMITIVE = 52;
+/** Additional Core8 merged-meta arena copy bytes per primitive (`4 B triOrig + 12 B triNormals`) so Core8 never fails after cache admission. */
+const GI_CORE8_META_BYTES_PER_PRIMITIVE = 16;
+
+function estimateCutBudgetBytes(cut: GeometryQueryCut, includeInlineCache: boolean): number {
+  const indexBytes = estimateCutIndexBytes(cut);
+  if (!includeInlineCache) {
+    return indexBytes;
+  }
+  return (
+    indexBytes +
+    cut.primitiveCount * (GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_CORE8_META_BYTES_PER_PRIMITIVE) +
+    cut.clusters.length * 160
+  );
+}
+
+export interface GiSceneLeaseOptions {
+  readonly accountingOwner?: string;
+  /** True when standalone `GiSceneQuery.encode()` trace pipelines are required (e.g. GI / GiExactTrace). */
+  readonly needStandaloneTrace?: boolean;
+  /** True to reserve inline CWBVH-8 triangle cache + Core8 arena bytes during cut selection so published generations stay inline-capable. */
+  readonly requireInlineCache?: boolean;
+}
 
 /**
  * Checks whether the scene's full leaf geometry across `products` fits inside `GiSceneQuery`'s decoded
@@ -146,20 +168,34 @@ export class GiSceneLease {
   private coarseSufficient = false;
   private lastQueryBytes = 0;
   private readonly retiring = new Set<Promise<void>>();
+  private readonly accountingOwner: string;
+  private needStandaloneTrace: boolean;
+  private readonly requireInlineCache: boolean;
 
   constructor(
     private readonly device: GPUDevice,
     private readonly scene: GpuScene,
     private readonly accounting: ResourceAccounting | undefined,
     private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined,
-    private readonly accountingOwner = "GI/query candidate"
+    options?: GiSceneLeaseOptions
   ) {
-    const minStorageBuffers = accountingOwner === "ShadowAccel" ? 8 : 12;
+    this.accountingOwner = options?.accountingOwner ?? "WorldSceneQuery";
+    this.needStandaloneTrace = options?.needStandaloneTrace ?? true;
+    this.requireInlineCache = options?.requireInlineCache ?? true;
+    const minStorageBuffers = this.needStandaloneTrace ? 12 : 8;
     const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
     if (maxStorage < minStorageBuffers) {
       throw new Error(
-        `GI/scene lease requires maxStorageBuffersPerShaderStage >= ${minStorageBuffers} (got ${maxStorage})`
+        `WorldSceneQuery/scene lease requires maxStorageBuffersPerShaderStage >= ${minStorageBuffers} (got ${maxStorage})`
       );
+    }
+  }
+
+  /** Updates standalone-trace demand without rebuilding the live generation or BVH. */
+  setNeedStandaloneTrace(need: boolean): void {
+    this.needStandaloneTrace = need;
+    if (need && this.current !== null && !this.current.query.standaloneTraceReady) {
+      void this.current.query.ensureStandaloneTrace().catch(() => undefined);
     }
   }
 
@@ -190,7 +226,11 @@ export class GiSceneLease {
       }
       const topReserve = estimateTopReserveBytes(pending.source.count);
       const cacheBytes = totalPrimitives * 36;
-      const totalNeeded = totalIndexBytes + topReserve + totalPrimitives * GI_INLINE_CACHE_BYTES_PER_PRIMITIVE;
+      const totalNeeded =
+        totalIndexBytes +
+        topReserve +
+        totalPrimitives * (GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_CORE8_META_BYTES_PER_PRIMITIVE) +
+        totalClusters * 160;
       return totalClusters > 0 && totalClusters <= maxWorkgroups && cacheBytes <= maxBinding && totalNeeded <= pending.queryBytes;
     }
     return null;
@@ -525,7 +565,7 @@ export class GiSceneLease {
                     );
               selected = candidate;
               selectedError = candidateError;
-              if (estimateCutIndexBytes(candidate) <= availableIndexBytes) {
+              if (estimateCutBudgetBytes(candidate, this.requireInlineCache) <= availableIndexBytes) {
                 break;
               }
             }
@@ -600,7 +640,10 @@ export class GiSceneLease {
       return;
     }
     const topReserveBytes = estimateTopReserveBytes(pending.source.count);
-    const estimatedTotalBytes = cuts.reduce((total, cut) => total + estimateCutIndexBytes(cut!), 0);
+    const estimatedTotalBytes = cuts.reduce(
+      (total, cut) => total + estimateCutBudgetBytes(cut!, this.requireInlineCache),
+      0
+    );
     if (estimatedTotalBytes + topReserveBytes > pending.queryBytes && this.stepDownFineCut(pending)) {
       this.abandon(pending);
       return;
@@ -646,7 +689,10 @@ export class GiSceneLease {
         total +
         lease.metadataByteLength +
         lease.cut.assets.length * GI_SCENE_ASSET_BYTES +
-        lease.cut.clusters.length * 2 * GI_SCENE_NODE_BYTES,
+        lease.cut.clusters.length * (2 * GI_SCENE_NODE_BYTES + (this.requireInlineCache ? 160 : 0)) +
+        (this.requireInlineCache
+          ? lease.cut.primitiveCount * (GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_CORE8_META_BYTES_PER_PRIMITIVE)
+          : 0),
       0
     );
     if (minimumIndexBytes + topReserveBytes > pending.queryBytes && this.stepDownFineCut(pending)) {
@@ -698,7 +744,8 @@ export class GiSceneLease {
           false,
           // Clipmap-scoped lease: rays exiting the leased domain return Unknown (Anchor A3).
           domain,
-          this.accountingOwner
+          this.accountingOwner,
+          this.needStandaloneTrace
         );
       } catch (error) {
         transforms.destroy();

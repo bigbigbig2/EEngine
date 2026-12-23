@@ -420,8 +420,7 @@ async function runPartACaustics(texCenterHole, texAllSolid, kernels, images) {
         await drawN(2);
         const world = renderer.worldStates?.get(scene);
         vs = [...renderer.viewStates.values()].at(-1);
-        const owner = giEnabled ? world?.gi : world?.shadowAccel;
-        const queryReady = owner?.activeShadowQuery?.shadowInlineReady === true;
+        const queryReady = world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true;
         const causticsActive = (vs?.refractiveCaustics?.allocatedBytes ?? 0) > 0;
         const alphaOk = !wantAlpha || vs?.refractiveCaustics?.lastAlphaContinuationTelemetry?.active === true;
         if (queryReady && causticsActive && alphaOk) {
@@ -739,14 +738,14 @@ async function runPartBFog(texCenterHole, texAllSolid, kernels, images) {
         await drawN(2);
         world = renderer.worldStates?.get(scene);
         vs = [...renderer.viewStates.values()].at(-1);
-        const queryReady = world?.shadowAccel?.activeShadowQuery?.shadowInlineReady === true;
+        const queryReady = world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true;
         const fogActive = vs?.fog?.lastAlphaResolveTelemetry?.active === true;
         if (queryReady && fogActive) {
           await drawN(12);
           break;
         }
       }
-      assert.ok(world?.gi === null && world?.shadowAccel !== null, "Fog test must run with GI OFF via ShadowAccelerationOwner");
+      assert.ok(world?.gi === null && world?.worldQuery !== null, "Fog test must run with GI OFF via unified WorldSceneQuery");
       const tel = { ...vs.fog.lastAlphaResolveTelemetry };
       assert.equal(tel.active, true, `Fog (${kind}/${blockerMode}): alpha resolve must be active, got ${JSON.stringify(tel)}`);
 
@@ -1114,7 +1113,7 @@ async function runPartCPerformanceAbba(texCenterHole, kernels) {
           await renderer.device.queue.onSubmittedWorkDone();
           const world = renderer.worldStates?.get(scene);
           const vs = renderer.viewStates.get(view);
-          const queryReady = world?.shadowAccel?.activeShadowQuery?.shadowInlineReady === true;
+          const queryReady = world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true;
           const fogTel = vs?.fog?.lastAlphaResolveTelemetry;
           if (queryReady && (!expectAlpha || fogTel?.active === true)) {
             // Settle async overflow readback
@@ -1277,7 +1276,7 @@ async function runPartCPerformanceAbba(texCenterHole, kernels) {
           const world = renderer.worldStates?.get(scene);
           const vs = renderer.viewStates.get(view);
           const ready =
-            world?.shadowAccel?.activeShadowQuery?.shadowInlineReady === true &&
+            world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true &&
             (vs?.refractiveCaustics?.allocatedBytes ?? 0) > 0 &&
             (!wantAlpha || vs?.refractiveCaustics?.lastAlphaContinuationTelemetry?.active === true);
           if (ready) return vs;

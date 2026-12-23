@@ -25,7 +25,7 @@ import {
 } from "../../shaders/lighting/refractive_caustics.js";
 import type { SolidGlassPunctualLightInput } from "../../shaders/lighting/solid_glass_refraction.js";
 import { GI_MAX_MASK_CONTINUATION_STEPS } from "../../shaders/gi/gi_mask_continuation.js";
-import type { ActiveCoverageMaterials } from "../gi/GiRenderer.js";
+import type { ActiveCoverageMaterials } from "../WorldSceneQuery.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import { RefractiveCausticsAlphaContinuation } from "./RefractiveCausticsAlphaContinuation.js";
 

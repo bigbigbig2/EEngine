@@ -194,25 +194,25 @@ export async function runR107OmmSidecarGpu() {
       while (performance.now() < deadline) {
         await drawN(view, 2);
         const world = renderer.worldStates?.get(scene);
-        const queryReady = world?.gi?.activeShadowQuery?.shadowInlineReady === true;
+        const queryReady = world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true;
         const oracleState = world?.gi?.oracleWorldState ?? null;
-        const mats = oracleState?.materials ?? null;
-        const fineReady = oracleState?.generation?.tier === "fine";
+        const mats = world?.worldQuery?.materials ?? oracleState?.materials ?? null;
+        const fineReady = world?.worldQuery?.generation?.tier === "fine";
         const runtime = renderer.graphics.render_world.runtime(scene);
         const allResident = runtime?.nativeMaterials?.publication !== null && runtime?.nativeMaterials?.publication !== undefined;
         if (queryReady && mats !== null && fineReady && allResident) {
           await drawN(view, 4);
-          return { world, runtime, materials: mats, generation: oracleState.generation };
+          return { world, runtime, materials: mats, generation: world.worldQuery.generation };
         }
       }
       const world = renderer.worldStates?.get(scene);
       const runtime = renderer.graphics.render_world.runtime(scene);
-      const gen = world?.gi?.oracleWorldState?.generation;
+      const gen = world?.worldQuery?.generation;
       throw new Error(
         `R1.07 timed out waiting for fine-tier CWBVH-8 + Native materials readiness ` +
-        `(hasGi=${!!world?.gi}, queryReady=${!!world?.gi?.activeShadowQuery?.shadowInlineReady}, ` +
+        `(hasGi=${!!world?.gi}, hasWorldQuery=${!!world?.worldQuery}, queryReady=${!!world?.worldQuery?.activeInlineQuery?.shadowInlineReady}, ` +
         `tier=${gen?.tier ?? "none"}, serial=${gen?.serial ?? -1}, ` +
-        `hasMats=${!!world?.gi?.oracleWorldState?.materials}, ` +
+        `hasMats=${!!world?.worldQuery?.materials}, ` +
         `hasPub=${!!runtime?.nativeMaterials?.publication}, slots=${runtime?.swOmmBySlot?.size ?? 0})`
       );
     };
@@ -298,8 +298,8 @@ export async function runR107OmmSidecarGpu() {
     });
 
     const traceAndClassify = async (world, shadowOverride) => {
-      const query = world.gi.activeShadowQuery;
-      const materials = world.gi.oracleWorldState?.materials ?? null;
+      const query = world.worldQuery.activeInlineQuery;
+      const materials = world.worldQuery.materials ?? null;
       check(query && materials, "GiSceneQuery and GiSceneMaterials must be ready");
 
       // Step 1: Wave-0 probe (observes exact OMM fast-path skips/hits vs Unknown RFR_QUERY_ALPHA)
@@ -465,7 +465,7 @@ export async function runR107OmmSidecarGpu() {
         })
       );
     }
-    withSidecar.world.gi.syncShadowResources({
+    withSidecar.world.worldQuery.syncShadowResources({
       swOmmBySlot: wrongGenMap,
       optics: withSidecar.runtime.nativeMaterials?.publication?.shadowOpticsBuffer ?? null
     });
@@ -481,7 +481,7 @@ export async function runR107OmmSidecarGpu() {
     }
     check(
       wrongGenFastResolved === 0,
-      `Wrong-generation OMM must be rejected by GiRenderer (expected 0 Wave-0 fast skips, got ${wrongGenFastResolved})`
+      `Wrong-generation OMM must be rejected by WorldSceneQuery (expected 0 Wave-0 fast skips, got ${wrongGenFastResolved})`
     );
     check(
       wrongGenMismatches === 0,
@@ -489,7 +489,7 @@ export async function runR107OmmSidecarGpu() {
     );
 
     // Restore valid OMM map so scene retirement cleans up normally.
-    withSidecar.world.gi.syncShadowResources({
+    withSidecar.world.worldQuery.syncShadowResources({
       swOmmBySlot: slotOmms,
       optics: withSidecar.runtime.nativeMaterials?.publication?.shadowOpticsBuffer ?? null
     });

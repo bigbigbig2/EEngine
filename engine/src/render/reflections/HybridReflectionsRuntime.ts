@@ -152,6 +152,18 @@ export interface HybridReflectionsFrameInput {
       readonly authoredEnvironment: GPUTextureView | null;
     } | null;
   } | null;
+  /** Decoupled WorldSceneQuery binding allowing CWBVH-8 world reflection tracing even when GI is off or warming up (R2.01). */
+  readonly worldQuery?: {
+    readonly shadowQuery: GiSceneQuery | null;
+    readonly materials: GiSceneMaterials | null;
+    readonly acquireVtQueryFeedback?: (command: GPUCommandContext) => GPUBuffer | undefined;
+    readonly sunDirection: readonly [number, number, number];
+    readonly sunIrradiance: readonly [number, number, number];
+    readonly cameraPosition: readonly [number, number, number];
+    readonly physical: PhysicalEnvironmentView | null;
+    readonly authoredEnvironment: GPUTextureView | null;
+    readonly expectSurfaceCache?: boolean;
+  } | null;
   readonly seed: GPUTexture;
   readonly identity: GPUTexture;
   readonly previousIdentity: GPUTexture;
@@ -378,6 +390,8 @@ export class HybridReflectionsRuntime {
   private readonly dummyLightGridUniform: GPUBuffer;
   private readonly dummyLightRecords: GPUBuffer;
   private readonly dummyLightGridData: GPUBuffer;
+  private standaloneWorldUniform: GPUBuffer | null = null;
+  private readonly standaloneWorldData = new Float32Array(12);
   private readonly linearSampler: GPUSampler;
   private readonly emptyBindGroup: GPUBindGroup;
   private readonly programs: HybridReflectionsPrograms;
@@ -1403,13 +1417,18 @@ export class HybridReflectionsRuntime {
     readonly sdfPipe: GPUComputePipeline | null;
     readonly cwbvhPipe: GPUComputePipeline | null;
     readonly hasSurfaceCache: boolean;
+    readonly shadowQuery: GiSceneQuery | null;
+    readonly materials: GiSceneMaterials | null;
   } {
-    const wf = input.gi?.worldFallback;
-    if (!wf) {
-      return { sdfPipe: null, cwbvhPipe: null, hasSurfaceCache: false };
+    const wf = input.gi?.worldFallback ?? null;
+    const wq = input.worldQuery ?? null;
+    const shadowQuery = wq?.shadowQuery ?? wf?.shadowQuery ?? null;
+    const materials = wq?.materials ?? wf?.materials ?? null;
+    if (!wf && !shadowQuery) {
+      return { sdfPipe: null, cwbvhPipe: null, hasSurfaceCache: false, shadowQuery: null, materials: null };
     }
     let sdfPipe: GPUComputePipeline | null = null;
-    if (this.device.limits.maxStorageBuffersPerShaderStage >= 8) {
+    if (wf !== null && this.device.limits.maxStorageBuffersPerShaderStage >= 8) {
       sdfPipe = this.programs.pipelines.traceSdf ?? null;
       if (!sdfPipe) {
         void this.compileStage("traceSdf");
@@ -1417,11 +1436,11 @@ export class HybridReflectionsRuntime {
     }
     let cwbvhPipe: GPUComputePipeline | null = null;
     if (
-      wf.shadowQuery &&
-      wf.shadowQuery.shadowInlineReady &&
-      wf.materials !== null &&
-      wf.materials !== undefined &&
-      wf.shadowQuery.geometryAttributeResources !== null &&
+      shadowQuery !== null &&
+      shadowQuery.shadowInlineReady &&
+      materials !== null &&
+      materials !== undefined &&
+      shadowQuery.geometryAttributeResources !== null &&
       this.device.limits.maxStorageBuffersPerShaderStage >= 15
     ) {
       cwbvhPipe = this.programs.pipelines.traceCwbvh8 ?? null;
@@ -1429,8 +1448,8 @@ export class HybridReflectionsRuntime {
         void this.compileStage("traceCwbvh8");
       }
     }
-    const hasSurfaceCache = this.device.limits.maxStorageBuffersPerShaderStage >= 15;
-    return { sdfPipe, cwbvhPipe, hasSurfaceCache };
+    const hasSurfaceCache = wf !== null && this.device.limits.maxStorageBuffersPerShaderStage >= 15;
+    return { sdfPipe, cwbvhPipe, hasSurfaceCache, shadowQuery, materials };
   }
 
   private packFrame(pending: PendingFrame, worldFlags: number): void {
@@ -1733,7 +1752,10 @@ export class HybridReflectionsRuntime {
           : "none";
     const worldCaps = this.worldTraceCapabilities(input);
     const wf = input.gi?.worldFallback ?? null;
+    const wq = input.worldQuery ?? null;
+    const shadowQuery = worldCaps.shadowQuery;
     const wantCwbvhShade = worldCaps.cwbvhPipe !== null;
+    const expectSurfaceCache = wq?.expectSurfaceCache === true;
     const useSurfaceCache =
       wf !== null &&
       worldCaps.hasSurfaceCache &&
@@ -1746,7 +1768,11 @@ export class HybridReflectionsRuntime {
     }
     const shadeCwbvhStage = shadeCwbvhStageFor(opticalProfile, useSurfaceCache);
     const shadeSdfStage = shadeSdfStageFor(opticalProfile, useSurfaceCache);
-    if (wantCwbvhShade && this.programs.pipelines[shadeCwbvhStage] === undefined) {
+    if (
+      wantCwbvhShade &&
+      this.programs.pipelines[shadeCwbvhStage] === undefined &&
+      (useSurfaceCache || !expectSurfaceCache)
+    ) {
       void this.compileStage(shadeCwbvhStage, PipelineCompilationPriority.Normal).catch(() => undefined);
     }
     if (wf !== null && worldCaps.hasSurfaceCache && !useSurfaceCache) {
@@ -1792,14 +1818,14 @@ export class HybridReflectionsRuntime {
       throw new Error(`Hybrid Reflections pipeline ${missing} was not prepared`);
     }
 
-    const geoAttrs = wf?.shadowQuery?.geometryAttributeResources ?? null;
+    const geoAttrs = shadowQuery?.geometryAttributeResources ?? null;
     const bankCount = geoAttrs && geoAttrs.bankCount >= 1 && geoAttrs.bankCount <= 4
       ? geoAttrs.bankCount as 1 | 2 | 3 | 4
       : null;
     const resolveStage = bankCount === null ? null : `resolveAttrs${bankCount}` as Stage;
-    const shadowStage: Stage = wf?.shadowQuery?.hasTransparentShadowCasters
-      ? wf.shadowQuery.hasAlphaOmmShadowCasters ? "directShadowTransOmm" : "directShadowTrans"
-      : wf?.shadowQuery?.hasAlphaOmmShadowCasters ? "directShadowOpaqueOmm" : "directShadowOpaque";
+    const shadowStage: Stage = shadowQuery?.hasTransparentShadowCasters
+      ? shadowQuery.hasAlphaOmmShadowCasters ? "directShadowTransOmm" : "directShadowTrans"
+      : shadowQuery?.hasAlphaOmmShadowCasters ? "directShadowOpaqueOmm" : "directShadowOpaque";
     const cwbvhPipe = captureAmortizationOff("revert.p1-refl-hit-light") ? null : worldCaps.cwbvhPipe;
     const resolveAttrsPipe = resolveStage === null ? null : this.programs.pipelines[resolveStage] ?? null;
     const directEvalPipe = this.programs.pipelines.directEval ?? null;
@@ -1812,14 +1838,15 @@ export class HybridReflectionsRuntime {
         }
       }
     }
-    const materials = wf?.materials;
+    const materials = worldCaps.materials;
+    const acquireVtFeedback = wq?.acquireVtQueryFeedback ?? wf?.acquireVtQueryFeedback;
     const geometryReady = Boolean(cwbvhPipe && resolveAttrsPipe && directEvalPipe && directShadowPipe &&
-      mirrorBouncePipe && shadeCwbvhPipe && pending.command && materials && set.hlChunkCap <= materials.hitCapacity);
-    const cwbvhG1 = geometryReady && pending.command && wf?.shadowQuery
-      ? wf.shadowQuery.encodeInlineShadowGroup(pending.command, this.programs.cwbvhG1Layout)
+      mirrorBouncePipe && shadeCwbvhPipe && pending.command && materials && shadowQuery && set.hlChunkCap <= materials.hitCapacity);
+    const cwbvhG1 = geometryReady && pending.command && shadowQuery
+      ? shadowQuery.encodeInlineShadowGroup(pending.command, this.programs.cwbvhG1Layout)
       : null;
     const vtFeedback = cwbvhG1 !== null && materials?.virtual && pending.command
-      ? wf?.acquireVtQueryFeedback?.(pending.command)
+      ? acquireVtFeedback?.(pending.command)
       : undefined;
     const sdfPipe = worldCaps.sdfPipe;
     // R1.02: Only trigger SDF world-shade compilation when CWBVH-8 HitLight is genuinely unavailable
@@ -1828,7 +1855,7 @@ export class HybridReflectionsRuntime {
     const cwbvhStructurallyAvailable = Boolean(
       cwbvhPipe &&
         resolveStage !== null &&
-        wf?.shadowQuery?.shadowInlineReady &&
+        shadowQuery?.shadowInlineReady &&
         materials &&
         set.hlChunkCap <= materials.hitCapacity &&
         !pending.revertRoughnessC1
@@ -1839,7 +1866,7 @@ export class HybridReflectionsRuntime {
       void this.compileStage(shadeSdfStage).catch(() => undefined);
     }
     const route = selectReflectionWorldRoute(cwbvhG1 !== null, Boolean(materials?.virtual), vtFeedback !== undefined,
-      Boolean(sdfPipe && shadeSdfPipe), pending.revertRoughnessC1);
+      Boolean(wf !== null && sdfPipe && shadeSdfPipe), pending.revertRoughnessC1);
     this.packFrame(pending, route.flags);
 
     // ── Shared Optical G2 & SurfaceCache G1 Bind Groups ──
@@ -1868,7 +1895,7 @@ export class HybridReflectionsRuntime {
         ? input.atmosphere.ibl && input.atmosphere.ibl.hasDynamicSkyContent
           ? input.atmosphere.ibl.views.skyCloudField
           : this.dummyAuthoredEnvView
-        : wf?.authoredEnvironment ?? this.dummyAuthoredEnvView;
+        : wq?.authoredEnvironment ?? wf?.authoredEnvironment ?? this.dummyAuthoredEnvView;
     const shadeG2Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: input.gi ? this.view(input.gi.octFiltered) : this.dummyGiOctView },
       { binding: 1, resource: { buffer: input.gi ? input.gi.probeGeometry : this.dummyGiProbeGeom } },
@@ -2033,7 +2060,30 @@ export class HybridReflectionsRuntime {
 
     if (route.cwbvh) {
       encoder.clearBuffer(set.l23Args);
-      wf!.materials!.resetGatedDispatchArgs(pending.command!);
+      materials!.resetGatedDispatchArgs(pending.command!);
+      let worldUniformBuf: GPUBuffer;
+      if (wf !== null) {
+        worldUniformBuf = wf.surfaceCache.lookupResources.worldUniform;
+      } else {
+        if (this.standaloneWorldUniform === null) {
+          this.standaloneWorldUniform = this.device.createBuffer({
+            label: "Refl/standalone world sun uniform",
+            size: 48,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+          });
+          this.track(this.standaloneWorldUniform, "buffer", 48);
+        }
+        const sunDir = wq?.sunDirection ?? [0, 1, 0];
+        const sunIrr = wq?.sunIrradiance ?? [0, 0, 0];
+        const camPos = wq?.cameraPosition ?? [0, 0, 0];
+        this.standaloneWorldData.set([
+          sunDir[0], sunDir[1], sunDir[2], 0,
+          sunIrr[0], sunIrr[1], sunIrr[2], 0,
+          camPos[0], camPos[1], camPos[2], 0
+        ]);
+        pending.command!.writeBuffer(this.standaloneWorldUniform, 0, this.standaloneWorldData.buffer, 0, 48);
+        worldUniformBuf = this.standaloneWorldUniform;
+      }
       const chunkUniformBinding = { buffer: set.chunkUniforms, offset: 0, size: 16 };
       const hlGeoRange = { buffer: set.hlScratch, offset: 0, size: set.hlChunkCap * REFL_CWBVH_GEO_MAT_BYTES };
       const hlMatRange = {
@@ -2056,7 +2106,7 @@ export class HybridReflectionsRuntime {
           { binding: 9, resource: { buffer: set.hitWorkBuf } }
         ]
       });
-      const lightGrid = wf!.lightGrid ?? null;
+      const lightGrid = wf?.lightGrid ?? null;
       const clouds = input.atmosphere?.clouds ?? null;
       const directEvalG0 = this.groups.create(this.device, {
         layout: this.programs.directEvalTexG0Layout,
@@ -2078,7 +2128,7 @@ export class HybridReflectionsRuntime {
       const directEvalG1 = this.groups.create(this.device, {
         layout: this.programs.directEvalG1Layout,
         entries: [
-          { binding: 0, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+          { binding: 0, resource: { buffer: worldUniformBuf } },
           { binding: 1, resource: { buffer: lightGrid ? lightGrid.uniform : this.dummyLightGridUniform } },
           { binding: 2, resource: { buffer: lightGrid ? lightGrid.records : this.dummyLightRecords } },
           { binding: 3, resource: { buffer: lightGrid ? lightGrid.gridData : this.dummyLightGridData } },
@@ -2092,7 +2142,7 @@ export class HybridReflectionsRuntime {
           { binding: 0, resource: { buffer: set.uniform } },
           { binding: 1, resource: { buffer: set.args } },
           { binding: 2, resource: chunkUniformBinding },
-          { binding: 3, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+          { binding: 3, resource: { buffer: worldUniformBuf } },
           { binding: 4, resource: hlGeoRange },
           { binding: 5, resource: { buffer: set.hitWorkBuf } },
           { binding: 6, resource: { buffer: set.l23Args } }
@@ -2104,7 +2154,7 @@ export class HybridReflectionsRuntime {
           { binding: 0, resource: { buffer: set.uniform } },
           { binding: 1, resource: { buffer: set.args } },
           { binding: 2, resource: chunkUniformBinding },
-          { binding: 3, resource: { buffer: wf!.surfaceCache.lookupResources.worldUniform } },
+          { binding: 3, resource: { buffer: worldUniformBuf } },
           { binding: 4, resource: hlGeoRange },
           { binding: 5, resource: { buffer: set.hitWorkBuf } },
           { binding: 6, resource: { buffer: set.l23Args } }
@@ -2177,7 +2227,7 @@ export class HybridReflectionsRuntime {
         cwbvhPass.setBindGroup(1, resolveG1);
         cwbvhPass.dispatchWorkgroupsIndirect(set.args, off32);
 
-        wf!.materials!.encode(
+        materials!.encode(
           pending.command!,
           set.hitWorkBuf,
           set.hlScratch,
@@ -2733,6 +2783,10 @@ export class HybridReflectionsRuntime {
       this.releaseResource(this.dummyLightGridUniform);
       this.releaseResource(this.dummyLightRecords);
       this.releaseResource(this.dummyLightGridData);
+      if (this.standaloneWorldUniform !== null) {
+        this.releaseResource(this.standaloneWorldUniform);
+        this.standaloneWorldUniform = null;
+      }
       this.globalsAlive = false;
     };
     void (this.lastFence ?? this.initializationFence).then(releaseGlobals, releaseGlobals);
