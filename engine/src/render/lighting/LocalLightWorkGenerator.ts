@@ -208,16 +208,24 @@ export class LocalLightWorkGenerator {
   }
 
   private async createPipelines(): Promise<void> {
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const scope = queue.captureScope();
+    const jobOpts = (label: string) => ({
+      label,
+      caller: "LocalLightWorkGenerator",
+      phase: scope?.phase ?? ("initialize" as const),
+      dependencies: scope?.dependencies
+    });
     const mediaModule = this.device.createShaderModule({ code: LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL });
     this.pipelines.set(
       "media_occupancy",
-      await PipelineCompilationQueue.forDevice(this.device).run(
+      await queue.run(
         () =>
           this.device.createComputePipelineAsync({
             layout: "auto",
             compute: { module: mediaModule, entryPoint: "main" }
           }),
-        "Fog/media receiver"
+        jobOpts("Fog/media receiver")
       )
     );
     const transparentModule = this.device.createShaderModule({
@@ -225,24 +233,24 @@ export class LocalLightWorkGenerator {
     });
     this.pipelines.set(
       "transparent_prepare",
-      await PipelineCompilationQueue.forDevice(this.device).run(
+      await queue.run(
         () =>
           this.device.createComputePipelineAsync({
             layout: "auto",
             compute: { module: transparentModule, entryPoint: "transparent_prepare" }
           }),
-        "LocalLightWork/transparent prepare"
+        jobOpts("LocalLightWork/transparent prepare")
       )
     );
     this.pipelines.set(
       "transparent_occupancy",
-      await PipelineCompilationQueue.forDevice(this.device).run(
+      await queue.run(
         () =>
           this.device.createComputePipelineAsync({
             layout: "auto",
             compute: { module: transparentModule, entryPoint: "transparent_occupancy" }
           }),
-        "LocalLightWork/transparent occupancy"
+        jobOpts("LocalLightWork/transparent occupancy")
       )
     );
     const stages = [
@@ -294,12 +302,14 @@ export class LocalLightWorkGenerator {
       ]
     });
     const jobs = stages.map(async (entryPoint) => {
-      const pipeline = await PipelineCompilationQueue.forDevice(this.device).run(() =>
-        this.device.createComputePipelineAsync({
-          label: `LocalLightWork/${entryPoint}`,
-          layout: entryPoint === "count" || entryPoint === "scatter" ? pairLayout : pipelineLayout,
-          compute: { module, entryPoint }
-        })
+      const pipeline = await queue.run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: `LocalLightWork/${entryPoint}`,
+            layout: entryPoint === "count" || entryPoint === "scatter" ? pairLayout : pipelineLayout,
+            compute: { module, entryPoint }
+          }),
+        jobOpts(`LocalLightWork/${entryPoint}`)
       );
       this.pipelines.set(entryPoint, pipeline);
     });
@@ -319,12 +329,14 @@ export class LocalLightWorkGenerator {
     });
     jobs.push(
       ...["scan", "add"].map(async (entryPoint) => {
-        const pipeline = await PipelineCompilationQueue.forDevice(this.device).run(() =>
-          this.device.createComputePipelineAsync({
-            label: `LocalLightWork/${entryPoint}`,
-            layout: scanLayout,
-            compute: { module: scanModule, entryPoint }
-          })
+        const pipeline = await queue.run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: `LocalLightWork/${entryPoint}`,
+              layout: scanLayout,
+              compute: { module: scanModule, entryPoint }
+            }),
+          jobOpts(`LocalLightWork/${entryPoint}`)
         );
         if (this.disposed) {
           throw new Error("LocalLightWork scan initialization cancelled");

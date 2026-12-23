@@ -1,3 +1,4 @@
+import { PipelineCompilationQueue, type CompilationScope } from "./PipelineCompilationQueue.js";
 import { sameAlphaHash } from "../material/AlphaHash.js";
 import { nativeTransparencyDescriptor } from "../shaders/native/native_transparency.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
@@ -343,13 +344,18 @@ export class GpuNativeMaterialScene {
       let initial: Snapshot | undefined;
       this.dirty = false;
       this.ready = (async () => {
-        initial = await this.buildSnapshot(bootstrapFirstFrame);
+        const initScope: CompilationScope = {
+          caller: bootstrapFirstFrame ? "GpuNativeMaterialScene.bootstrap" : "GpuNativeMaterialScene.initial",
+          phase: bootstrapFirstFrame ? "scene-prepare" : "material-upgrade",
+          dependencies: PipelineCompilationQueue.forDevice(this.graphics.device!).captureScope()?.dependencies
+        };
+        initial = await this.buildSnapshot(bootstrapFirstFrame, undefined, initScope);
         if (this.stopped) {
           initial.publication.abort();
           throw new Error("Native scene publication stopped during preparation");
         }
         this.candidate = initial;
-        await Promise.all([initial.publication.ready, this.prepareRasterPrograms(initial)]);
+        await Promise.all([initial.publication.ready, this.prepareRasterPrograms(initial, initScope)]);
         if (this.stopped) throw new Error("Native scene publication stopped during pipeline preparation");
         initial.ready = true;
       })();
@@ -1306,12 +1312,16 @@ export class GpuNativeMaterialScene {
       }
 
       // Step 2: Pre-flight passed; build and compile real transactional Snapshot.
-      const builtSnapshot = await this.buildSnapshot(bootstrap, previous);
+      const hotSwapScope: CompilationScope = {
+        caller: "GpuNativeMaterialScene.hotSwap",
+        phase: "runtime-demand"
+      };
+      const builtSnapshot = await this.buildSnapshot(bootstrap, previous, hotSwapScope);
       if (!builtSnapshot) {
         throw new Error("Native material scene cancelled during hot-swap");
       }
       snapshot = builtSnapshot;
-      await Promise.all([builtSnapshot.publication.ready, this.prepareRasterPrograms(builtSnapshot)]);
+      await Promise.all([builtSnapshot.publication.ready, this.prepareRasterPrograms(builtSnapshot, hotSwapScope)]);
       if (this.stopped) {
         builtSnapshot.publication.abort();
         throw new Error("Native material scene stopped during hot-swap");
@@ -1346,13 +1356,18 @@ export class GpuNativeMaterialScene {
   private async refreshSnapshot(): Promise<void> {
     let snapshot: Snapshot | undefined;
     this.dirty = false;
+    const refreshScope: CompilationScope = {
+      caller: "GpuNativeMaterialScene.refresh",
+      phase: "material-upgrade",
+      dependencies: PipelineCompilationQueue.forDevice(this.graphics.device!).captureScope()?.dependencies
+    };
     try {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       if (this.stopped || this.dirty) {
         return;
       }
       const previous = this.candidate ?? this.active!;
-      snapshot = await this.buildSnapshot(false, previous);
+      snapshot = await this.buildSnapshot(false, previous, refreshScope);
       if (!snapshot || snapshot === previous) {
         return;
       }
@@ -1360,7 +1375,7 @@ export class GpuNativeMaterialScene {
         return;
       }
       this.refreshingSnapshot = snapshot;
-      await Promise.all([snapshot.publication.ready, this.prepareRasterPrograms(snapshot)]);
+      await Promise.all([snapshot.publication.ready, this.prepareRasterPrograms(snapshot, refreshScope)]);
       if (this.stopped || this.dirty) {
         return;
       }
@@ -1398,7 +1413,12 @@ export class GpuNativeMaterialScene {
     }
     this.upgrading = true;
     this.dirty = false;
-    const task = this.prepareFullSnapshot(this.active).finally(() => {
+    const upgradeScope: CompilationScope = {
+      caller: "GpuNativeMaterialScene.fullUpgrade",
+      phase: "material-upgrade",
+      dependencies: PipelineCompilationQueue.forDevice(this.graphics.device!).captureScope()?.dependencies
+    };
+    const task = this.prepareFullSnapshot(this.active, upgradeScope).finally(() => {
       this.upgrading = false;
       if (this.upgradeTask === task) {
         this.upgradeTask = undefined;
@@ -1408,15 +1428,15 @@ export class GpuNativeMaterialScene {
     return task;
   }
 
-  private async prepareFullSnapshot(previous: Snapshot): Promise<void> {
+  private async prepareFullSnapshot(previous: Snapshot, scope?: CompilationScope): Promise<void> {
     let snapshot: Snapshot | undefined;
     try {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       if (this.stopped || this.dirty) return;
-      snapshot = await this.buildSnapshot(false, previous);
+      snapshot = await this.buildSnapshot(false, previous, scope);
       if (!snapshot || this.stopped || this.dirty) return;
       this.upgrade = snapshot;
-      await Promise.all([snapshot.publication.ready, this.prepareRasterPrograms(snapshot)]);
+      await Promise.all([snapshot.publication.ready, this.prepareRasterPrograms(snapshot, scope)]);
       if (this.stopped || this.dirty) return;
       snapshot.ready = true;
     } catch (error) {
@@ -1431,9 +1451,15 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  private buildSnapshot(bootstrap: boolean): Promise<Snapshot>;
-  private buildSnapshot(bootstrap: boolean, previous: Snapshot): Promise<Snapshot | undefined>;
-  private async buildSnapshot(bootstrap: boolean, previous?: Snapshot): Promise<Snapshot | undefined> {
+  private buildSnapshot(bootstrap: boolean, previous?: undefined, scope?: CompilationScope): Promise<Snapshot>;
+  private buildSnapshot(bootstrap: boolean, previous: Snapshot, scope?: CompilationScope): Promise<Snapshot | undefined>;
+  private async buildSnapshot(bootstrap: boolean, previous?: Snapshot, scope?: CompilationScope): Promise<Snapshot | undefined> {
+    const queue = PipelineCompilationQueue.forDevice(this.graphics.device!);
+    const effectiveScope: CompilationScope = scope ?? {
+      caller: bootstrap ? "GpuNativeMaterialScene.bootstrap" : "GpuNativeMaterialScene.buildSnapshot",
+      phase: bootstrap ? "scene-prepare" : "material-upgrade",
+      dependencies: queue.captureScope()?.dependencies
+    };
     const iterator = this.snapshotSteps(previous, bootstrap);
     let sliceAt = performance.now();
     for (;;) {
@@ -1441,7 +1467,7 @@ export class GpuNativeMaterialScene {
         throw new Error("Native scene publication stopped during preparation");
       }
       if (previous && this.dirty) return;
-      const step = iterator.next();
+      const step = queue.withScope(effectiveScope, () => iterator.next());
       if (step.done) return step.value;
       if (performance.now() - sliceAt >= 6) {
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -2660,8 +2686,14 @@ export class GpuNativeMaterialScene {
     return bindings;
   }
 
-  private async prepareRasterPrograms(snapshot: Snapshot): Promise<void> {
-    await this.prepareRasterProfile(snapshot);
+  private async prepareRasterPrograms(snapshot: Snapshot, scope?: CompilationScope): Promise<void> {
+    const queue = PipelineCompilationQueue.forDevice(this.graphics.device!);
+    const effectiveScope: CompilationScope = scope ?? {
+      caller: "GpuNativeMaterialScene.raster",
+      phase: snapshot.bootstrap ? "scene-prepare" : "material-upgrade",
+      dependencies: queue.captureScope()?.dependencies
+    };
+    await queue.withScope(effectiveScope, () => this.prepareRasterProfile(snapshot));
   }
 
   async prepareShadowPipelines(

@@ -524,36 +524,42 @@ export class RefractiveCausticsPass {
       ]
     });
 
-    this.pipelineReady = PipelineCompilationQueue.forDevice(this.device)
-      .run(
-        async () => {
-          const splatMod = this.device.createShaderModule({
-            label: "RefractiveCaustics/splat",
-            code: refractiveCausticsSplatWgsl()
-          });
-          const resolveMod = this.device.createShaderModule({
-            label: "RefractiveCaustics/resolve",
-            code: REFRACTIVE_CAUSTICS_RESOLVE_WGSL
-          });
-          const [splatPipeline, resolvePipeline] = await Promise.all([
-            this.device.createComputePipelineAsync({
-              label: "Caustics/RefractivePhotonSplat",
-              layout: this.device.createPipelineLayout({ bindGroupLayouts: [splatG0Layout, splatG1Layout] }),
-              compute: { module: splatMod, entryPoint: "main" }
-            }),
-            this.device.createComputePipelineAsync({
-              label: "Caustics/BilateralResolve",
-              layout: this.device.createPipelineLayout({ bindGroupLayouts: [resolveLayout] }),
-              compute: { module: resolveMod, entryPoint: "main" }
-            })
-          ]);
-          return { splatG0Layout, splatG1Layout, resolveLayout, splatPipeline, resolvePipeline };
-        },
-        "RefractiveCaustics/pipelines",
-        priority
-      )
-      .then((state) => {
-        this.pipelineState = state;
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const splatMod = this.device.createShaderModule({
+      label: "RefractiveCaustics/splat",
+      code: refractiveCausticsSplatWgsl()
+    });
+    const resolveMod = this.device.createShaderModule({
+      label: "RefractiveCaustics/resolve",
+      code: REFRACTIVE_CAUSTICS_RESOLVE_WGSL
+    });
+    const splatTracked = queue.runTracked(
+      () =>
+        this.device.createComputePipelineAsync({
+          label: "Caustics/RefractivePhotonSplat",
+          layout: this.device.createPipelineLayout({ bindGroupLayouts: [splatG0Layout, splatG1Layout] }),
+          compute: { module: splatMod, entryPoint: "main" }
+        }),
+      { label: "Caustics/RefractivePhotonSplat", caller: "RefractiveCausticsPass", phase: "glass-caustics", priority }
+    );
+    const resolveTracked = queue.runTracked(
+      () =>
+        this.device.createComputePipelineAsync({
+          label: "Caustics/BilateralResolve",
+          layout: this.device.createPipelineLayout({ bindGroupLayouts: [resolveLayout] }),
+          compute: { module: resolveMod, entryPoint: "main" }
+        }),
+      {
+        label: "Caustics/BilateralResolve",
+        caller: "RefractiveCausticsPass",
+        phase: "glass-caustics",
+        priority,
+        dependencies: [splatTracked.jobId]
+      }
+    );
+    this.pipelineReady = Promise.all([splatTracked.promise, resolveTracked.promise])
+      .then(([splatPipeline, resolvePipeline]) => {
+        this.pipelineState = { splatG0Layout, splatG1Layout, resolveLayout, splatPipeline, resolvePipeline };
       })
       .catch((error) => {
         this.pipelineReady = null;

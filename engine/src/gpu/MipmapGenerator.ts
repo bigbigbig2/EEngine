@@ -14,6 +14,7 @@ import type { GraphicsContext } from "./GraphicsContext.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { submitGpuCommands, writeGpuBuffer } from "./GpuQueueEvidence.js";
 import type { CachedRenderPipelineDescriptor, CachedShaderModuleDescriptor } from "./GPUDescriptorCaches.js";
+import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 
 export type MipmapFilterConfig = {
   filter: number;
@@ -214,6 +215,12 @@ export class MipmapGenerator {
     const layers = source.depthOrArrayLayers || 1;
     const ownEncoder = command === undefined;
     const commandEncoder = command?.gpu_encoder ?? this.device.createCommandEncoder({});
+    if (ownEncoder) {
+      const compileQueue = PipelineCompilationQueue.forDevice(this.device);
+      if (compileQueue.shouldObserveFirstUse) {
+        compileQueue.attachEncoderFirstUseObserver(commandEncoder);
+      }
+    }
     const ownedTextures: GPUTexture[] = [];
     let inputTexture = source;
     const filterFormat = resolveMipmapFilterFormat(source.format, descriptor.format);

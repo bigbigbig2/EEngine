@@ -180,36 +180,45 @@ export class VirtualTextureFeedback<T> {
       label: "VT/feedback HW fold pipeline layout",
       bindGroupLayouts: [this.hwFoldLayout],
     });
+    const vtQueue = PipelineCompilationQueue.forDevice(device);
     this.ready = Promise.all([
       tileSlab
-        ? PipelineCompilationQueue.forDevice(device).run(() =>
-            device.createComputePipelineAsync({
-              label: "VT/feedback fold tiles",
-              layout,
-              compute: { module, entryPoint: "fold_tiles" },
-            }),
+        ? vtQueue.run(
+            () =>
+              device.createComputePipelineAsync({
+                label: "VT/feedback fold tiles",
+                layout,
+                compute: { module, entryPoint: "fold_tiles" },
+              }),
+            { label: "VT/feedback fold tiles", caller: "VirtualTextureFeedback" }
           )
         : Promise.resolve(null),
-      PipelineCompilationQueue.forDevice(device).run(() =>
-        device.createComputePipelineAsync({
-          label: "VT/feedback fold HW ids",
-          layout: hwFoldPipelineLayout,
-          compute: { module: hwFoldModule, entryPoint: "fold_hw_feedback" },
-        }),
+      vtQueue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "VT/feedback fold HW ids",
+            layout: hwFoldPipelineLayout,
+            compute: { module: hwFoldModule, entryPoint: "fold_hw_feedback" },
+          }),
+        { label: "VT/feedback fold HW ids", caller: "VirtualTextureFeedback" }
       ),
-      PipelineCompilationQueue.forDevice(device).run(() =>
-        device.createComputePipelineAsync({
-          label: "VT/feedback arguments",
-          layout,
-          compute: { module, entryPoint: "prepare" },
-        }),
+      vtQueue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "VT/feedback arguments",
+            layout,
+            compute: { module, entryPoint: "prepare" },
+          }),
+        { label: "VT/feedback arguments", caller: "VirtualTextureFeedback" }
       ),
-      PipelineCompilationQueue.forDevice(device).run(() =>
-        device.createComputePipelineAsync({
-          label: "VT/feedback flags",
-          layout,
-          compute: { module, entryPoint: "finalize" },
-        }),
+      vtQueue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "VT/feedback flags",
+            layout,
+            compute: { module, entryPoint: "finalize" },
+          }),
+        { label: "VT/feedback flags", caller: "VirtualTextureFeedback" }
       ),
       module.getCompilationInfo().then((info) => {
         const errors = info.messages.filter((message) => message.type === "error");

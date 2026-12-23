@@ -9,13 +9,20 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
-import { createServer } from "../../node_modules/vite/dist/node/index.js";
+import { createServer } from "../../../examples/node_modules/vite/dist/node/index.js";
 import { chromium } from "../../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
+import { acquireGpuLock } from "../../../tools/ecp/gpu-lock.mjs";
 import { analyzeCapture } from "./analyze.mjs";
 
 const args = process.argv.slice(2);
-const option = (name, fallback) => args.find((x) => x.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
+const option = (name, fallback) => {
+  const eq = args.find((x) => x.startsWith(`--${name}=`));
+  if (eq !== undefined) return eq.slice(name.length + 3);
+  const idx = args.indexOf(`--${name}`);
+  if (idx >= 0 && idx + 1 < args.length && !args[idx + 1].startsWith("--")) return args[idx + 1];
+  return fallback;
+};
 const root = resolve(import.meta.dirname, "../../..");
 const scenes = {
   bistro: { folder: "bistro-texture-compression", global: "bistroDemo" },
@@ -29,6 +36,11 @@ if (!spec) {
 const timeoutMs = Number(option("timeout-ms", "300000"));
 const settleMs = Number(option("settle-ms", "3000"));
 const port = Number(option("port", "4198"));
+const giFlag = option("gi", null);
+const renderScaleFlag = option("render-scale", null);
+const geometryMibFlag = option("geometry-mib", null);
+const viewportWidth = Number(option("width", "1920"));
+const viewportHeight = Number(option("height", "1080"));
 const runId = new Date().toISOString().replaceAll(":", "-") + `-${scene}-capture`;
 const output = resolve(root, option("out", `.local/audit/pso-compile/${runId}`));
 if (existsSync(resolve(output, "capture.json"))) {
@@ -158,7 +170,16 @@ function installTrace() {
   GPUAdapter.prototype.requestDevice = function (descriptor) {
     requested.features = [...(descriptor?.requiredFeatures ?? [])];
     requested.limits = { ...(descriptor?.requiredLimits ?? {}) };
-    return requestDevice.call(this, descriptor);
+    const p = requestDevice.call(this, descriptor);
+    p.then((dev) => {
+      dev.addEventListener("uncapturederror", (ev) => {
+        console.error("WebGPU uncapturederror:", ev.error?.constructor?.name, ev.error?.message);
+      });
+      dev.lost.then((info) => {
+        console.error("WebGPU device.lost:", JSON.stringify({ reason: info.reason, message: info.message }));
+      });
+    }, () => undefined);
+    return p;
   };
 
   window.__psoTrace = () => ({
@@ -182,51 +203,80 @@ function installTrace() {
 
 let server;
 let chrome;
+let releaseGpuLock;
 const save = () => writeFile(resolve(output, "capture.json"), JSON.stringify(capture, null, 2));
 try {
+  releaseGpuLock = await acquireGpuLock({ owner: `pso-compile-attribution:${scene}`, timeoutMs: 60000 });
   server = await createServer({
     configFile: resolve(root, "examples/vite.config.ts"),
     clearScreen: false,
-    server: { hmr: false, host: "127.0.0.1", port, strictPort: true, fs: { allow: [root] } }
+    logLevel: "warn",
+    server: { hmr: false, watch: null, host: "127.0.0.1", port, strictPort: true, fs: { allow: [root] } }
   });
   await server.listen();
   chrome = await launchChrome({
     chromium,
     executablePath: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
     headless: true,
-    extraArgs: ["--force-device-scale-factor=1"]
+    transport: "cdp",
+    extraArgs: ["--force-device-scale-factor=1", "--force-high-performance-gpu", "--enable-webgpu-developer-features"]
   });
   capture.chrome = { version: chrome.chromeVersion, transport: chrome.transport };
   const page = chrome.page;
   page.on("pageerror", (error) => capture.errors.push({ type: "pageerror", message: String(error.stack ?? error) }));
+  let crashed = false;
+  page.on("crash", () => {
+    crashed = true;
+    capture.errors.push({ type: "crash", message: "Renderer page crashed" });
+  });
+  page.on("requestfailed", (req) => {
+    const entry = { type: "requestfailed", url: req.url(), method: req.method(), error: req.failure()?.errorText ?? "unknown" };
+    capture.errors.push(entry);
+    console.error(JSON.stringify(entry));
+  });
   page.on("console", (message) => {
     if (message.type() === "error") {
       capture.errors.push({ type: "console", message: message.text() });
     }
   });
   await page.addInitScript(installTrace);
-  await page.setViewportSize({ width: 1920, height: 1080 });
-  page.setDefaultTimeout(timeoutMs);
+  capture.viewport = [viewportWidth, viewportHeight];
+  await page.setViewportSize({ width: viewportWidth, height: viewportHeight });
+  page.setDefaultTimeout(30000);
   const navigatedAt = Date.now();
-  // Native scale and (Bistro) GI off: the example defaults changed to 0.75 + FSR3 and GI on;
-  // the attribution baselines were recorded without them.
-  await page.goto(`http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1&renderScale=1${scene === "bistro" ? "&gi=0" : ""}`, {
+  // Full-stack capture by default (preserves GI + example default scale/FSR3). Pass --gi=0, --render-scale=1, or --geometry-mib=512 explicitly as needed.
+  const giQuery = giFlag !== null ? `&gi=${encodeURIComponent(giFlag)}` : "";
+  const scaleQuery = renderScaleFlag !== null ? `&renderScale=${encodeURIComponent(renderScaleFlag)}` : "";
+  const geomQuery = geometryMibFlag !== null ? `&geometryMiB=${encodeURIComponent(geometryMibFlag)}` : "";
+  const targetUrl = `http://127.0.0.1:${port}/integrated/${spec.folder}/?performanceCapture=1${scaleQuery}${giQuery}${geomQuery}`;
+  capture.targetUrl = targetUrl;
+  await page.goto(targetUrl, {
     waitUntil: "domcontentloaded"
   });
 
   const deadline = navigatedAt + timeoutMs;
   let completeAt = null;
   while (Date.now() < deadline) {
+    if (crashed) {
+      throw Error("Renderer page crashed during capture");
+    }
     const state = await page.evaluate((global) => {
       const report = window[global]?.report?.() ?? null;
       const trace = window.__psoTrace?.() ?? null;
       const initialization = report?.load?.rendererInitialization ?? null;
+      const queue = initialization?.pipelines ?? null;
       return {
         failure: report?.failure ?? null,
         firstFullMaterial: initialization?.firstFullMaterialCompletedAtMs ?? null,
+        firstFullOptical: initialization?.firstFullOpticalCompletedAtMs ?? null,
+        backgroundDrain: initialization?.backgroundDrainCompletedAtMs ?? queue?.backgroundDrainCompletedAtMs ?? null,
         pending: trace ? trace.records.filter((record) => record.finishedAt === null).length : null,
         programs: trace ? trace.records.length : 0,
-        queue: initialization?.pipelines ?? null
+        queueQueued: queue?.queued ?? null,
+        queueActive: queue?.active ?? null,
+        totalEnqueued: queue?.totalEnqueued ?? null,
+        completed: queue?.completed ?? null,
+        firstUseObserved: queue?.firstUseObservedCount ?? null
       };
     }, spec.global);
     capture.polls++;
@@ -236,13 +286,26 @@ try {
         seconds: Math.round((Date.now() - navigatedAt) / 1000),
         programs: state.programs,
         pending: state.pending,
-        firstFullMaterial: state.firstFullMaterial
+        queueQueued: state.queueQueued,
+        queueActive: state.queueActive,
+        totalEnqueued: state.totalEnqueued,
+        firstUseObserved: state.firstUseObserved,
+        firstFullMaterial: state.firstFullMaterial,
+        firstFullOptical: state.firstFullOptical,
+        backgroundDrain: state.backgroundDrain
       })
     );
     if (state.failure) {
       throw Error(JSON.stringify(state.failure));
     }
-    if (state.firstFullMaterial !== null && state.pending === 0 && state.programs > 0) {
+    const queueIdle = state.queueQueued === 0 && state.queueActive === 0;
+    if (
+      state.firstFullMaterial !== null &&
+      state.firstFullOptical !== null &&
+      queueIdle &&
+      state.pending === 0 &&
+      state.programs > 0
+    ) {
       completeAt ??= Date.now();
       if (Date.now() - completeAt >= settleMs) {
         break;
@@ -260,6 +323,46 @@ try {
     const { rendererInitialization, ...rest } = load ?? {};
     return { trace: window.__psoTrace(), initialization: rendererInitialization ?? null, load: load ? rest : null };
   }, spec.global);
+  capture.steadyStateObserverCheck = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const dt = window.rendererDevTools;
+        let r = null;
+        try { r = dt?.inspectRenderer?.() ?? null; } catch {}
+        if (!r || typeof r.pipelinePreparationEvidence !== "function") {
+          resolve(null);
+          return;
+        }
+        const startFrame = Number(r.frame_count ?? 0);
+        let phase = "wait";
+        let wrapsBefore = 0;
+        let framesBefore = 0;
+        const deadline = performance.now() + 25000;
+        const tick = () => {
+          const fc = Number(r.frame_count ?? 0);
+          const ev = r.pipelinePreparationEvidence();
+          if (phase === "wait") {
+            if (!ev.firstUseObservationActive || fc >= startFrame + 80 || performance.now() > deadline) {
+              phase = "check";
+              wrapsBefore = ev.encoderWrapCount ?? 0;
+              framesBefore = fc;
+            }
+          } else if (fc >= framesBefore + 15 || performance.now() > deadline) {
+            resolve({
+              framesWaited: framesBefore - startFrame,
+              framesChecked: fc - framesBefore,
+              firstUseObservationActive: Boolean(ev.firstUseObservationActive),
+              wrapsBefore,
+              wrapsAfter: ev.encoderWrapCount ?? 0,
+              steadyStateWrapDelta: (ev.encoderWrapCount ?? 0) - wrapsBefore
+            });
+            return;
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      })
+  );
   capture.adapter = await page.evaluate(async () => {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
     return adapter ? { vendor: adapter.info.vendor, architecture: adapter.info.architecture, description: adapter.info.description } : null;
@@ -272,6 +375,35 @@ try {
   capture.submits = result.trace.submits;
   capture.frames = result.trace.frames;
   capture.sourceCount = result.trace.sources.length;
+  const initPipes = result.initialization?.pipelines ?? null;
+  if (initPipes) {
+    const comps = initPipes.compilations ?? [];
+    capture.dagSummary = {
+      totalEnqueued: initPipes.totalEnqueued,
+      recordedCount: comps.length,
+      truncated: initPipes.totalEnqueued !== comps.length,
+      completed: initPipes.completed,
+      failed: initPipes.failed,
+      activeWallUnionMs: initPipes.activeWallUnionMs,
+      enqueuedWallSpanMs: initPipes.enqueuedWallSpanMs,
+      serviceTimeSumMs: initPipes.serviceTimeSumMs,
+      queueWaitSumMs: initPipes.queueWaitSumMs,
+      firstUseObservedCount: initPipes.firstUseObservedCount,
+      unusedCompletedCount: initPipes.unusedCompletedCount,
+      firstUseObservationActive: initPipes.firstUseObservationActive,
+      encoderWrapCount: initPipes.encoderWrapCount,
+      nullPhaseCount: comps.filter((c) => !c.phase).length,
+      unknownCallerCount: comps.filter((c) => !c.caller || c.caller === "unknown").length,
+      genericLabelCount: comps.filter((c) => c.label === "pipeline").length,
+      firstCompletedAtMs: result.initialization?.firstCompletedAtMs ?? null,
+      firstFullMaterialCompletedAtMs: result.initialization?.firstFullMaterialCompletedAtMs ?? null,
+      firstFullOpticalCompletedAtMs: result.initialization?.firstFullOpticalCompletedAtMs ?? null,
+      backgroundDrainCompletedAtMs:
+        result.initialization?.backgroundDrainCompletedAtMs ?? initPipes.backgroundDrainCompletedAtMs ?? null,
+      dag: initPipes.dag ?? null,
+      byPhase: initPipes.byPhase ?? null
+    };
+  }
   for (const [index, source] of result.trace.sources.entries()) {
     await writeFile(resolve(output, "sources", `${String(index).padStart(3, "0")}.wgsl`), source);
   }
@@ -279,12 +411,17 @@ try {
   await save();
   const analysis = await analyzeCapture(root, capture, result.trace.sources);
   await writeFile(resolve(output, "analysis.json"), JSON.stringify(analysis, null, 2));
-  console.log(JSON.stringify({ stage: "done", output, summary: analysis.summary }, null, 2));
+  console.log(JSON.stringify({ stage: "done", output, dagSummary: capture.dagSummary ?? null, summary: analysis.summary }, null, 2));
 } catch (error) {
   capture.failure = String(error.stack ?? error);
   await save();
   throw error;
 } finally {
-  await chrome?.close?.();
-  await server?.close?.();
+  await chrome?.close?.().catch(() => undefined);
+  server?.httpServer?.closeAllConnections?.();
+  if (server) {
+    await Promise.race([server.close().catch(() => undefined), new Promise((r) => setTimeout(r, 3000))]);
+  }
+  if (typeof releaseGpuLock === "function") await releaseGpuLock();
+  else if (typeof releaseGpuLock?.release === "function") await releaseGpuLock.release();
 }

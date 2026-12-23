@@ -1,5 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import {
@@ -407,19 +408,35 @@ export class NativeExecutionBins {
         });
         const finalizePipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [finalizeLayout] });
         const scatterPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [scatterLayout] });
+        const queue = PipelineCompilationQueue.forDevice(device);
         this.ready = Promise.all([
-          device.createComputePipelineAsync({
-            layout: classifyPipelineLayout,
-            compute: { module: classify, entryPoint: "classify" },
-          }),
-          device.createComputePipelineAsync({
-            layout: finalizePipelineLayout,
-            compute: { module: finalize, entryPoint: "finalize" },
-          }),
-          device.createComputePipelineAsync({
-            layout: scatterPipelineLayout,
-            compute: { module: scatter, entryPoint: "scatter" },
-          }),
+          queue.run(
+            () =>
+              device.createComputePipelineAsync({
+                label: "NativeSurface/bins classify",
+                layout: classifyPipelineLayout,
+                compute: { module: classify, entryPoint: "classify" },
+              }),
+            { label: "NativeSurface/bins classify", caller: "NativeExecutionBins" }
+          ),
+          queue.run(
+            () =>
+              device.createComputePipelineAsync({
+                label: "NativeSurface/bins finalize",
+                layout: finalizePipelineLayout,
+                compute: { module: finalize, entryPoint: "finalize" },
+              }),
+            { label: "NativeSurface/bins finalize", caller: "NativeExecutionBins" }
+          ),
+          queue.run(
+            () =>
+              device.createComputePipelineAsync({
+                label: "NativeSurface/bins scatter",
+                layout: scatterPipelineLayout,
+                compute: { module: scatter, entryPoint: "scatter" },
+              }),
+            { label: "NativeSurface/bins scatter", caller: "NativeExecutionBins" }
+          ),
         ])
           .then(([classify, finalize, scatter]) => {
             if (this.state !== "preparing") {

@@ -30,7 +30,7 @@ import {
   giScreenProbeGrid,
   giScreenProbeOctSize
 } from "../../shaders/gi/gi_screen_probe.js";
-import { PipelineCompilationPriority } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 
 export interface ActiveCoverageMaterials {
@@ -382,15 +382,27 @@ export class GiRenderer {
   ): Promise<void> {
     const octSize = giScreenProbeOctSize(options.profile);
     const priority = PipelineCompilationPriority.Background;
-    // LPT order: enqueue GiSurfaceCache first so the heaviest shader (gi_sc_split_shade) gets a compiler slot immediately.
-    return Promise.all([
-      GiSurfaceCache.prewarm(device, options.physical, priority),
-      GiScreenProbes.prewarm(device, { octSize, physical: options.physical }, priority),
-      GiWorldSdf.prewarm(device, priority),
-      // Pre-warm the uncached direct-bank trace shader (large scenes like Bistro exceed
-      // the 48 MiB decoded triangle cache budget and select uncached tracing at lease build).
-      GiSceneQuery.prewarm(device, false, false, priority),
-    ]).then(() => undefined);
+    const queue = PipelineCompilationQueue.forDevice(device);
+    // Real GI production DAG: World SDF + Scene Query -> Surface Cache -> Screen Probes.
+    // Still enqueued in the same tick so LPT credits schedule heavy shaders immediately while preserving dependency edges.
+    const worldStage = queue.trackStage(
+      { caller: "GiRenderer.prewarmPipelines", phase: "gi-world" },
+      () => [
+        GiWorldSdf.prewarm(device, priority),
+        // Pre-warm the uncached direct-bank trace shader (large scenes like Bistro exceed
+        // the 48 MiB decoded triangle cache budget and select uncached tracing at lease build).
+        GiSceneQuery.prewarm(device, false, false, priority)
+      ]
+    );
+    const cacheStage = queue.trackStage(
+      { caller: "GiRenderer.prewarmPipelines", phase: "gi-world", dependencies: worldStage.jobIds },
+      () => GiSurfaceCache.prewarm(device, options.physical, priority)
+    );
+    const probeStage = queue.trackStage(
+      { caller: "GiRenderer.prewarmPipelines", phase: "gi-world", dependencies: cacheStage.jobIds },
+      () => GiScreenProbes.prewarm(device, { octSize, physical: options.physical }, priority)
+    );
+    return Promise.all([...worldStage.result, cacheStage.result, probeStage.result]).then(() => undefined);
   }
 
   /** Synchronous per-View frame binding; never waits for GI preparation. */
@@ -505,34 +517,54 @@ export class GiRenderer {
     });
   }
 
+  private giWorldSdfJobIds: readonly number[] = [];
+  private giSurfaceCacheJobIds: readonly number[] = [];
+
   /** Starts background creation of the geometry lease and Native hit materials, kept live
    * across serials for the World SDF compose and surface cache cell-birth exact queries. */
   private prepareOwners(input: GiRendererFrameInput): void {
     const device = this.graphics.device;
+    const queue = PipelineCompilationQueue.forDevice(device);
     const accounting = this.graphics.resource_accounting;
     const initialPhysical = input.physical !== null;
     const initialOctSize = giScreenProbeOctSize(this.settings.profile);
     this.lease ??= new GiSceneLease(device, this.graphics.gpu_scene, accounting, this.streaming);
     if (this.worldSdf === null && this.worldSdfPending === null) {
-      this.worldSdfPending = GiWorldSdf.create(device, accounting).then((owner) => {
+      const stage = queue.trackStage(
+        { caller: "GiRenderer.prepareOwners", phase: "gi-world" },
+        () => GiWorldSdf.create(device, accounting)
+      );
+      if (stage.jobIds.length > 0) this.giWorldSdfJobIds = stage.jobIds;
+      this.worldSdfPending = stage.result.then((owner) => {
         if (this.stopped) { void owner.retire(); return; }
         this.worldSdf = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.worldSdfPending = null; });
     }
     if (this.surfaceCache === null && this.surfaceCachePending === null) {
-      this.surfaceCachePending = GiSurfaceCache.create(device, accounting, initialPhysical).then((owner) => {
+      const stage = queue.trackStage(
+        { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giWorldSdfJobIds },
+        () => GiSurfaceCache.create(device, accounting, initialPhysical)
+      );
+      if (stage.jobIds.length > 0) this.giSurfaceCacheJobIds = stage.jobIds;
+      this.surfaceCachePending = stage.result.then((owner) => {
         if (this.stopped) { void owner.retire(); return; }
         this.surfaceCache = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.surfaceCachePending = null; });
     }
     if (this.screenProbes === null && this.screenProbesPending === null) {
-      this.screenProbesPending = GiScreenProbes.create(device, accounting, {
-        octSize: initialOctSize,
-        physical: initialPhysical,
-      }).then((owner) => {
-        if (this.stopped) { void owner.retire(); return; }
-        this.screenProbes = owner;
-      }, (error) => { this.failure = error; }).finally(() => { this.screenProbesPending = null; });
+      this.screenProbesPending = queue
+        .withScope(
+          { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giSurfaceCacheJobIds },
+          () =>
+            GiScreenProbes.create(device, accounting, {
+              octSize: initialOctSize,
+              physical: initialPhysical,
+            })
+        )
+        .then((owner) => {
+          if (this.stopped) { void owner.retire(); return; }
+          this.screenProbes = owner;
+        }, (error) => { this.failure = error; }).finally(() => { this.screenProbesPending = null; });
     }
     if (this.lightGrid === null) {
       this.lightGrid = new GiLightGrid(device, accounting);
@@ -569,8 +601,12 @@ export class GiRenderer {
         lease.release();
         throw error;
       }
-      this.materialsPending = GiSceneMaterials.create(device, lease, builtSources,
-        MATERIAL_ENTRIES, MATERIAL_BYTES).then((materials) => {
+      this.materialsPending = queue
+        .withScope(
+          { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giWorldSdfJobIds },
+          () => GiSceneMaterials.create(device, lease, builtSources, MATERIAL_ENTRIES, MATERIAL_BYTES)
+        )
+        .then((materials) => {
         if (
           this.stopped ||
           identity !== this.latestMaterialsIdentity ||

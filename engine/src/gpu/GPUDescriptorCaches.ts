@@ -541,7 +541,7 @@ export class RenderPipelineCache {
           hostCallMs = performance.now() - started;
           return result;
         },
-        descriptor.label ?? "render pipeline"
+        { label: descriptor.label ?? "render pipeline", caller: "RenderPipelineCache" }
       )
       .then((pipeline) => {
         if (this.preparationEpoch !== epoch) throw new Error("Render pipeline preparation was revoked");
@@ -703,7 +703,7 @@ export class ComputePipelineCache {
           hostCallMs = performance.now() - started;
           return result;
         },
-        descriptor.label ?? "compute pipeline"
+        { label: descriptor.label ?? "compute pipeline", caller: "ComputePipelineCache" }
       )
       .then((pipeline) => {
         if (this.preparationEpoch !== epoch) {

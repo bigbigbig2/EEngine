@@ -198,6 +198,8 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
 `;
     let pendingPipelines = workingSetPipelines.get(device);
     if (pendingPipelines === undefined) {
+      const queue = PipelineCompilationQueue.forDevice(device);
+      const scope = queue.captureScope();
       pendingPipelines = (async () => {
         const module = device.createShaderModule({ label: "Geometry/query world working set", code });
         // Keep the layout shared: initialize does not read the instance binding.
@@ -209,19 +211,34 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
           ]
         });
         const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
-        const initialize = await PipelineCompilationQueue.forDevice(device).run(() =>
-          device.createComputePipelineAsync({
+        const initJob = queue.runTracked(
+          () =>
+            device.createComputePipelineAsync({
+              label: "Geometry/query working-set initialize",
+              layout: pipelineLayout,
+              compute: { module, entryPoint: "initialize" }
+            }),
+          {
             label: "Geometry/query working-set initialize",
-            layout: pipelineLayout,
-            compute: { module, entryPoint: "initialize" }
-          }), "Geometry/query working-set initialize"
+            caller: scope?.caller ?? "GeometryQueryWorkingSet",
+            phase: scope?.phase ?? "gi-world",
+            dependencies: scope?.dependencies
+          }
         );
-        const reduce = await PipelineCompilationQueue.forDevice(device).run(() =>
-          device.createComputePipelineAsync({
+        const initialize = await initJob.promise;
+        const reduce = await queue.run(
+          () =>
+            device.createComputePipelineAsync({
+              label: "Geometry/query working-set reduce",
+              layout: pipelineLayout,
+              compute: { module, entryPoint: "reduce" }
+            }),
+          {
             label: "Geometry/query working-set reduce",
-            layout: pipelineLayout,
-            compute: { module, entryPoint: "reduce" }
-          }), "Geometry/query working-set reduce"
+            caller: scope?.caller ?? "GeometryQueryWorkingSet",
+            phase: scope?.phase ?? "gi-world",
+            dependencies: [...(scope?.dependencies ?? []), initJob.jobId]
+          }
         );
         return { layout, initialize, reduce };
       })();

@@ -256,16 +256,26 @@ export class GiSceneMaterials extends GiGpuOwner {
       const compile = PipelineCompilationQueue.forDevice(device);
       const module = device.createShaderModule({ code: GI_MATERIAL_QUEUE_WGSL });
       classifier = Promise.all([
-        compile.run(() => device.createComputePipelineAsync({ label: "GI material clear counters", layout: "auto",
-          compute: { module, entryPoint: "gi_clear_material_counters" } })),
-        compile.run(() => device.createComputePipelineAsync({ label: "GI material clear indirect", layout: "auto",
-          compute: { module, entryPoint: "gi_clear_material_indirect" } })),
-        compile.run(() => device.createComputePipelineAsync({ label: "GI material classify", layout: "auto",
-          compute: { module, entryPoint: "gi_classify_material" } })),
-        compile.run(() => device.createComputePipelineAsync({ label: "GI material finalize", layout: "auto",
-          compute: { module, entryPoint: "gi_finalize_material" } })),
-        compile.run(() => device.createComputePipelineAsync({ label: "GI material scatter", layout: "auto",
-          compute: { module, entryPoint: "gi_scatter_material" } })),
+        compile.run(
+          () => device.createComputePipelineAsync({ label: "GI material clear counters", layout: "auto", compute: { module, entryPoint: "gi_clear_material_counters" } }),
+          { label: "GI material clear counters", caller: "GiSceneMaterials" }
+        ),
+        compile.run(
+          () => device.createComputePipelineAsync({ label: "GI material clear indirect", layout: "auto", compute: { module, entryPoint: "gi_clear_material_indirect" } }),
+          { label: "GI material clear indirect", caller: "GiSceneMaterials" }
+        ),
+        compile.run(
+          () => device.createComputePipelineAsync({ label: "GI material classify", layout: "auto", compute: { module, entryPoint: "gi_classify_material" } }),
+          { label: "GI material classify", caller: "GiSceneMaterials" }
+        ),
+        compile.run(
+          () => device.createComputePipelineAsync({ label: "GI material finalize", layout: "auto", compute: { module, entryPoint: "gi_finalize_material" } }),
+          { label: "GI material finalize", caller: "GiSceneMaterials" }
+        ),
+        compile.run(
+          () => device.createComputePipelineAsync({ label: "GI material scatter", layout: "auto", compute: { module, entryPoint: "gi_scatter_material" } }),
+          { label: "GI material scatter", caller: "GiSceneMaterials" }
+        ),
       ]);
       classPipelines.set(device, classifier);
       void classifier.catch(() => { classPipelines.delete(device); });
@@ -299,7 +309,7 @@ export class GiSceneMaterials extends GiGpuOwner {
               module: device.createShaderModule({ code: giSceneMaterialWgsl(bindings.program, phase === 1) }), entryPoint: "gi_evaluate_material",
             },
           });
-        }, "GI native hit route");
+        }, { label: "GI native hit route", caller: "GiSceneMaterials" });
         cached!.set(key, pipeline);
         void pipeline.catch(() => { cached!.delete(key); });
       }

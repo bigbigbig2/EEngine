@@ -27,6 +27,7 @@ const OUT_PATH = resolve(
   argVal("--out") ?? ".local/validation/integrated-audit/hello-standard/perf-profile-s0.json"
 );
 const SCREENSHOT_PATH = argVal("--screenshot") ? resolve(REPO_ROOT, argVal("--screenshot")) : null;
+const STARTUP_ONLY = process.argv.includes("--startup-only");
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
 
 function pct(arr, q) {
@@ -40,31 +41,91 @@ async function waitFirstFrameAndStartupEvidence(page, url) {
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 120000 });
   const deadline = Date.now() + 180000;
   let ready = null;
+  let drainedAt = null;
   while (Date.now() < deadline) {
-    ready = await page.evaluate(() => {
+    const sample = await page.evaluate(() => {
       const b = globalThis.__EENGINE_ECP__;
       const r = b?.renderer;
       const sc = b?.scene;
       if (!r || !sc) return null;
-      const fc = Number(r.frame_count ?? 0);
-      const boot = typeof r.sceneUsesBootstrapShading === "function" ? r.sceneUsesBootstrapShading(sc) : false;
-      if (fc < 2 || boot) return null;
       const init = typeof r.initializationEvidence === "function" ? r.initializationEvidence(sc) : null;
+      if (!init) return null;
+      const pipes = init.pipelines ?? null;
+      const fullMat = init.firstFullMaterialCompletedAtMs != null;
+      const fullOpt = init.firstFullOpticalCompletedAtMs != null;
+      const queueIdle = pipes ? pipes.queued === 0 && pipes.active === 0 : true;
       const nav = performance.getEntriesByType("navigation")[0];
       return {
         nowMs: performance.now(),
-        frameCount: fc,
+        frameCount: Number(r.frame_count ?? 0),
         renderScale: r.internal_resolution_scale,
         domContentLoadedMs: nav ? nav.domContentLoadedEventEnd : null,
+        fullMat,
+        fullOpt,
+        queueIdle,
         init
       };
     });
-    if (ready) break;
+    if (sample && sample.fullMat && sample.fullOpt && sample.queueIdle) {
+      drainedAt ??= Date.now();
+      // Give 400ms settle so all first-use GPU pass bindings on the first full optical frame settle cleanly.
+      if (Date.now() - drainedAt >= 400) {
+        ready = sample;
+        break;
+      }
+    } else {
+      drainedAt = null;
+    }
     await new Promise((r) => setTimeout(r, 100));
   }
-  if (!ready) throw new Error(`Timed out waiting for first full-material frame on ${url}`);
+  if (!ready) throw new Error(`Timed out waiting for full material + optical + background drain on ${url}`);
   const navWallHostMs = performance.now() - navStartHostMs;
   return { ...ready, navWallHostMs };
+}
+
+async function measureSteadyStateZeroWrap(page, { waitFrames = 80, checkFrames = 20 } = {}) {
+  return page.evaluate(
+    ({ waitFrames, checkFrames }) =>
+      new Promise((resolve) => {
+        const b = globalThis.__EENGINE_ECP__;
+        const r = b?.renderer;
+        if (!r || typeof r.pipelinePreparationEvidence !== "function") {
+          resolve(null);
+          return;
+        }
+        const startFrame = Number(r.frame_count ?? 0);
+        let phase = "wait";
+        let wrapsBefore = 0;
+        let framesBefore = 0;
+        const deadline = performance.now() + 30000;
+        const tick = () => {
+          const fc = Number(r.frame_count ?? 0);
+          const ev = r.pipelinePreparationEvidence();
+          if (phase === "wait") {
+            if (!ev.firstUseObservationActive || fc >= startFrame + waitFrames || performance.now() > deadline) {
+              phase = "check";
+              wrapsBefore = ev.encoderWrapCount ?? 0;
+              framesBefore = fc;
+            }
+          } else if (fc >= framesBefore + checkFrames || performance.now() > deadline) {
+            resolve({
+              framesWaited: framesBefore - startFrame,
+              framesChecked: fc - framesBefore,
+              firstUseObservationActive: Boolean(ev.firstUseObservationActive),
+              wrapsBefore,
+              wrapsAfter: ev.encoderWrapCount ?? 0,
+              steadyStateWrapDelta: (ev.encoderWrapCount ?? 0) - wrapsBefore,
+              firstUseObservedCount: ev.firstUseObservedCount ?? 0,
+              unusedCompletedCount: ev.unusedCompletedCount ?? 0
+            });
+            return;
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      }),
+    { waitFrames, checkFrames }
+  );
 }
 
 async function captureGpuScopes(page, { frames = 48, warmup = 12 } = {}) {
@@ -300,19 +361,31 @@ async function measureLivePacingAndToggles(page) {
 
 function summarizeStartup(startupRaw) {
   const init = startupRaw.init ?? {};
-  const comps = [...(init.pipelines?.compilations ?? [])].sort((a, b) => b.durationMs - a.durationMs);
+  const rawComps = [...(init.pipelines?.compilations ?? [])];
+  const comps = [...rawComps].sort((a, b) => b.durationMs - a.durationMs);
   const byOwner = new Map();
+  let nullPhaseCount = 0;
+  let unknownCallerCount = 0;
+  let genericLabelCount = 0;
   for (const c of comps) {
-    const owner = String(c.label ?? "unknown").split(/[/:(]/)[0].trim();
-    const cur = byOwner.get(owner) ?? { owner, count: 0, sumMs: 0, maxMs: 0 };
+    if (!c.phase) nullPhaseCount++;
+    if (!c.caller || c.caller === "unknown") unknownCallerCount++;
+    if (c.label === "pipeline") genericLabelCount++;
+    const owner = String(c.caller ?? c.label ?? "unknown").split(/[/:(.]/)[0].trim();
+    const cur = byOwner.get(owner) ?? { owner, count: 0, serviceTimeSumMs: 0, maxMs: 0, firstUseObserved: 0 };
     cur.count++;
-    cur.sumMs += c.durationMs;
+    cur.serviceTimeSumMs += c.durationMs;
     cur.maxMs = Math.max(cur.maxMs, c.durationMs);
+    if (c.firstUseAt != null) cur.firstUseObserved++;
     byOwner.set(owner, cur);
   }
   const ownerSummary = [...byOwner.values()]
-    .map((e) => ({ ...e, sumMs: Number(e.sumMs.toFixed(1)), maxMs: Number(e.maxMs.toFixed(1)) }))
-    .sort((a, b) => b.sumMs - a.sumMs);
+    .map((e) => ({
+      ...e,
+      serviceTimeSumMs: Number(e.serviceTimeSumMs.toFixed(1)),
+      maxMs: Number(e.maxMs.toFixed(1))
+    }))
+    .sort((a, b) => b.serviceTimeSumMs - a.serviceTimeSumMs);
 
   const initDur =
     init.initializeReadyAtMs != null && init.initializeStartedAtMs != null
@@ -326,45 +399,73 @@ function summarizeStartup(startupRaw) {
     init.firstPrepareReadyAtMs != null && init.firstPrepareStartedAtMs != null
       ? init.firstPrepareReadyAtMs - init.firstPrepareStartedAtMs
       : null;
+  const r = (v) => (v != null && Number.isFinite(v) ? Number(v.toFixed(2)) : null);
+  const p = init.pipelines ?? null;
 
   return {
-    navWallHostMs: Number(startupRaw.navWallHostMs.toFixed(1)),
-    domContentLoadedMs: startupRaw.domContentLoadedMs != null ? Number(startupRaw.domContentLoadedMs.toFixed(1)) : null,
-    initializeStartedAtMs: init.initializeStartedAtMs != null ? Number(init.initializeStartedAtMs.toFixed(1)) : null,
-    initializeReadyAtMs: init.initializeReadyAtMs != null ? Number(init.initializeReadyAtMs.toFixed(1)) : null,
-    initializeDurationMs: initDur != null ? Number(initDur.toFixed(1)) : null,
-    setupAndBakeGapMs: setupGapMs != null ? Number(setupGapMs.toFixed(1)) : null,
-    publicationBuildMs: init.publicationBuildMs != null ? Number(init.publicationBuildMs.toFixed(1)) : null,
-    textureProductsMs: init.textureProductsMs != null ? Number(init.textureProductsMs.toFixed(1)) : null,
-    nativeMaterialsMs: init.nativeMaterialsMs != null ? Number(init.nativeMaterialsMs.toFixed(1)) : null,
-    firstPrepareStartedAtMs: init.firstPrepareStartedAtMs != null ? Number(init.firstPrepareStartedAtMs.toFixed(1)) : null,
-    firstPrepareReadyAtMs: init.firstPrepareReadyAtMs != null ? Number(init.firstPrepareReadyAtMs.toFixed(1)) : null,
-    pipelinePrepareWallMs: pipelinePrepWallMs != null ? Number(pipelinePrepWallMs.toFixed(1)) : null,
-    firstGraphLowerMs: init.firstGraphLowerMs != null ? Number(init.firstGraphLowerMs.toFixed(1)) : null,
-    firstEncodeMs: init.firstEncodeMs != null ? Number(init.firstEncodeMs.toFixed(1)) : null,
-    firstSubmitMs: init.firstSubmitMs != null ? Number(init.firstSubmitMs.toFixed(1)) : null,
-    firstSubmittedAtMs: init.firstSubmittedAtMs != null ? Number(init.firstSubmittedAtMs.toFixed(1)) : null,
-    firstCompletedAtMs: init.firstCompletedAtMs != null ? Number(init.firstCompletedAtMs.toFixed(1)) : null,
-    firstFullMaterialCompletedAtMs:
-      init.firstFullMaterialCompletedAtMs != null ? Number(init.firstFullMaterialCompletedAtMs.toFixed(1)) : null,
-    pipelinesMeta: init.pipelines
+    navWallHostMs: r(startupRaw.navWallHostMs),
+    domContentLoadedMs: r(startupRaw.domContentLoadedMs),
+    initializeStartedAtMs: r(init.initializeStartedAtMs),
+    initializeReadyAtMs: r(init.initializeReadyAtMs),
+    initializeDurationMs: r(initDur),
+    setupAndBakeGapMs: r(setupGapMs),
+    publicationBuildMs: r(init.publicationBuildMs),
+    textureProductsMs: r(init.textureProductsMs),
+    nativeMaterialsMs: r(init.nativeMaterialsMs),
+    firstPrepareStartedAtMs: r(init.firstPrepareStartedAtMs),
+    firstPrepareReadyAtMs: r(init.firstPrepareReadyAtMs),
+    pipelinePrepareWallMs: r(pipelinePrepWallMs),
+    firstGraphLowerMs: r(init.firstGraphLowerMs),
+    firstEncodeMs: r(init.firstEncodeMs),
+    firstSubmitMs: r(init.firstSubmitMs),
+    firstSubmittedAtMs: r(init.firstSubmittedAtMs),
+    firstCompletedAtMs: r(init.firstCompletedAtMs),
+    firstFullMaterialCompletedAtMs: r(init.firstFullMaterialCompletedAtMs),
+    firstFullOpticalCompletedAtMs: r(init.firstFullOpticalCompletedAtMs),
+    backgroundDrainCompletedAtMs: r(init.backgroundDrainCompletedAtMs ?? p?.backgroundDrainCompletedAtMs),
+    pipelinesMeta: p
       ? {
-          completed: init.pipelines.completed,
-          failed: init.pipelines.failed,
-          concurrency: init.pipelines.concurrency,
-          queueMs: Number((init.pipelines.queueMs ?? 0).toFixed(1)),
-          compileMs: Number((init.pipelines.compileMs ?? 0).toFixed(1)),
-          recordedCount: comps.length
+          totalEnqueued: p.totalEnqueued ?? comps.length,
+          completed: p.completed,
+          failed: p.failed,
+          cancelled: p.cancelled ?? 0,
+          queued: p.queued,
+          active: p.active,
+          concurrency: p.concurrency,
+          recordedCount: comps.length,
+          truncated: (p.totalEnqueued ?? comps.length) !== comps.length,
+          activeWallUnionMs: r(p.activeWallUnionMs),
+          enqueuedWallSpanMs: r(p.enqueuedWallSpanMs),
+          serviceTimeSumMs: r(p.serviceTimeSumMs ?? p.compileMs),
+          queueWaitSumMs: r(p.queueWaitSumMs ?? p.queueMs),
+          firstUseObservedCount: p.firstUseObservedCount ?? 0,
+          unusedCompletedCount: p.unusedCompletedCount ?? 0,
+          firstUseObservationActive: Boolean(p.firstUseObservationActive),
+          encoderWrapCount: p.encoderWrapCount ?? 0,
+          nullPhaseCount,
+          unknownCallerCount,
+          genericLabelCount
         }
       : null,
+    dag: p?.dag ?? null,
+    byPhase: p?.byPhase ?? null,
     top25SlowestPsos: comps.slice(0, 25).map((c) => ({
+      jobId: c.jobId,
       label: c.label,
-      durationMs: Number(c.durationMs.toFixed(1)),
-      queuedAt: Number(c.queuedAt.toFixed(1)),
-      startedAt: Number(c.startedAt.toFixed(1)),
-      finishedAt: Number(c.finishedAt.toFixed(1))
+      caller: c.caller,
+      phase: c.phase,
+      priority: c.priority,
+      dependenciesCount: c.dependencies?.length ?? 0,
+      durationMs: r(c.durationMs),
+      queueWaitMs: r(c.queueWaitMs),
+      enqueuedAt: r(c.enqueuedAt ?? c.queuedAt),
+      startedAt: r(c.startedAt),
+      finishedAt: r(c.finishedAt),
+      firstUseAt: r(c.firstUseAt),
+      firstUseFrame: c.firstUseFrame ?? null,
+      firstUseLagMs: r(c.firstUseLagMs)
     })),
-    psoByOwner: ownerSummary.slice(0, 20)
+    psoByOwner: ownerSummary.slice(0, 25)
   };
 }
 
@@ -383,10 +484,40 @@ async function main() {
     log("cold-start-067-done", {
       navWallHostMs: startupSummary.navWallHostMs,
       firstCompletedAtMs: startupSummary.firstCompletedAtMs,
-      setupAndBakeGapMs: startupSummary.setupAndBakeGapMs,
-      pipelinePrepareWallMs: startupSummary.pipelinePrepareWallMs,
-      psoCount: startupSummary.pipelinesMeta?.completed
+      firstFullMaterialCompletedAtMs: startupSummary.firstFullMaterialCompletedAtMs,
+      firstFullOpticalCompletedAtMs: startupSummary.firstFullOpticalCompletedAtMs,
+      backgroundDrainCompletedAtMs: startupSummary.backgroundDrainCompletedAtMs,
+      totalEnqueued: startupSummary.pipelinesMeta?.totalEnqueued,
+      recordedCount: startupSummary.pipelinesMeta?.recordedCount,
+      activeWallUnionMs: startupSummary.pipelinesMeta?.activeWallUnionMs,
+      serviceTimeSumMs: startupSummary.pipelinesMeta?.serviceTimeSumMs,
+      firstUseObservedCount: startupSummary.pipelinesMeta?.firstUseObservedCount,
+      dagEdges: startupSummary.dag?.edgeCount,
+      dagMaxDepth: startupSummary.dag?.maxDepth,
+      dagCriticalPathMs: startupSummary.dag?.criticalPathMs
     });
+
+    const steadyStateObserverCheck = await measureSteadyStateZeroWrap(session067.page);
+    log("steady-state-observer-check", steadyStateObserverCheck ?? {});
+
+    if (STARTUP_ONLY) {
+      const consoleErrors067 = [...session067.consoleErrors];
+      await session067.close();
+      session067 = null;
+      const report = {
+        generatedAt: new Date().toISOString(),
+        scene: "hello-standard",
+        mode: "startup-only",
+        viewport: VIEWPORT,
+        coldStart067: startupSummary,
+        steadyStateObserverCheck,
+        consoleErrors: { scale067: consoleErrors067 }
+      };
+      mkdirSync(dirname(OUT_PATH), { recursive: true });
+      writeFileSync(OUT_PATH, JSON.stringify(report, null, 2), "utf8");
+      log("done", { out: OUT_PATH, mode: "startup-only" });
+      return;
+    }
 
     // Wait 1500ms for steady-state GI/SSSR/VSM warmup before hardware timestamp capture
     await new Promise((r) => setTimeout(r, 1500));
@@ -436,6 +567,7 @@ async function main() {
       scene: "hello-standard",
       viewport: VIEWPORT,
       coldStart067: startupSummary,
+      steadyStateObserverCheck,
       gpu067,
       gpu100,
       scaleSavingsPct: savingsPct,

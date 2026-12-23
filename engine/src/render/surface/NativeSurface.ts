@@ -1,4 +1,5 @@
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { NATIVE_SURFACE_DEBUG_WORDS } from "../../debug/NativeSurfaceDebug.js";
 import {
@@ -738,13 +739,20 @@ export class NativeSurface {
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
       ]
     };
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const capturedScope = queue.captureScope();
     const promise = (async () => {
       if (this.graphics !== undefined) {
         const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
-        const pipeline = await this.graphics.compute_pipelines.prepare({
-          layout: { bindGroupLayouts: [layoutDesc] },
-          compute: { module: { code: TILE_CLOSURE_PRE_ALLOC_WGSL }, entryPoint: "pre_alloc_extended_tiles" }
-        });
+        const pipeline = await queue.withScope(
+          { ...(capturedScope ?? {}), caller: "NativeSurface" },
+          () =>
+            this.graphics!.compute_pipelines.prepare({
+              label: "NativeSurface/pre_alloc_extended_tiles",
+              layout: { bindGroupLayouts: [layoutDesc] },
+              compute: { module: { code: TILE_CLOSURE_PRE_ALLOC_WGSL }, entryPoint: "pre_alloc_extended_tiles" }
+            })
+        );
         this.closurePreAllocPipeline = { pipeline, layout };
         return this.closurePreAllocPipeline;
       }
@@ -753,10 +761,15 @@ export class NativeSurface {
         label: "NativeSurface/TileClosurePreAlloc",
         code: TILE_CLOSURE_PRE_ALLOC_WGSL
       });
-      const pipeline = await this.device.createComputePipelineAsync({
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-        compute: { module, entryPoint: "pre_alloc_extended_tiles" }
-      });
+      const pipeline = await queue.run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: "NativeSurface/pre_alloc_extended_tiles",
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+            compute: { module, entryPoint: "pre_alloc_extended_tiles" }
+          }),
+        { ...(capturedScope ?? {}), label: "NativeSurface/pre_alloc_extended_tiles", caller: "NativeSurface" }
+      );
       this.closurePreAllocPipeline = { pipeline, layout };
       return this.closurePreAllocPipeline;
     })();
@@ -808,33 +821,44 @@ export class NativeSurface {
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     };
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const capturedScope = queue.captureScope();
     const promise = (async () => {
       if (this.graphics !== undefined) {
         const prepareLayout = this.graphics.pipeline_layouts.obtainBindGroupLayout(prepareLayoutDesc);
         const planLayout = this.graphics.pipeline_layouts.obtainBindGroupLayout(planLayoutDesc);
         const constEonLayout = this.graphics.pipeline_layouts.obtainBindGroupLayout(constEonLayoutDesc);
-        const [preparePipeline, finalizePipeline, clearPipeline, planPipeline, constEonPipeline] = await Promise.all([
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [prepareLayoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_PREPARE_WGSL }, entryPoint: "prepare_wave_clear_indirect" }
-          }),
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [prepareLayoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_PREPARE_WGSL }, entryPoint: "finalize_wave_tile_indirect" }
-          }),
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [planLayoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_PLAN_WGSL }, entryPoint: "clear_prev_wave_headers" }
-          }),
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [planLayoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_PLAN_WGSL }, entryPoint: "plan_spill_wave" }
-          }),
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [constEonLayoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_CONST_EON_WGSL }, entryPoint: "fill_wave_const_eon_tiles" }
-          })
-        ]);
+        const [preparePipeline, finalizePipeline, clearPipeline, planPipeline, constEonPipeline] = await queue.withScope(
+          { ...(capturedScope ?? {}), caller: "NativeSurface" },
+          () =>
+            Promise.all([
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/prepare_wave_clear_indirect",
+                layout: { bindGroupLayouts: [prepareLayoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_PREPARE_WGSL }, entryPoint: "prepare_wave_clear_indirect" }
+              }),
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/finalize_wave_tile_indirect",
+                layout: { bindGroupLayouts: [prepareLayoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_PREPARE_WGSL }, entryPoint: "finalize_wave_tile_indirect" }
+              }),
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/clear_prev_wave_headers",
+                layout: { bindGroupLayouts: [planLayoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_PLAN_WGSL }, entryPoint: "clear_prev_wave_headers" }
+              }),
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/plan_spill_wave",
+                layout: { bindGroupLayouts: [planLayoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_PLAN_WGSL }, entryPoint: "plan_spill_wave" }
+              }),
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/fill_wave_const_eon_tiles",
+                layout: { bindGroupLayouts: [constEonLayoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_CONST_EON_WGSL }, entryPoint: "fill_wave_const_eon_tiles" }
+              })
+            ])
+        );
         this.closureWavePipelines = {
           prepareLayout,
           planLayout,
@@ -866,26 +890,51 @@ export class NativeSurface {
       const planPl = this.device.createPipelineLayout({ bindGroupLayouts: [planLayout] });
       const constEonPl = this.device.createPipelineLayout({ bindGroupLayouts: [constEonLayout] });
       const [preparePipeline, finalizePipeline, clearPipeline, planPipeline, constEonPipeline] = await Promise.all([
-        this.device.createComputePipelineAsync({
-          layout: preparePl,
-          compute: { module: prepareMod, entryPoint: "prepare_wave_clear_indirect" }
-        }),
-        this.device.createComputePipelineAsync({
-          layout: preparePl,
-          compute: { module: prepareMod, entryPoint: "finalize_wave_tile_indirect" }
-        }),
-        this.device.createComputePipelineAsync({
-          layout: planPl,
-          compute: { module: planMod, entryPoint: "clear_prev_wave_headers" }
-        }),
-        this.device.createComputePipelineAsync({
-          layout: planPl,
-          compute: { module: planMod, entryPoint: "plan_spill_wave" }
-        }),
-        this.device.createComputePipelineAsync({
-          layout: constEonPl,
-          compute: { module: constEonMod, entryPoint: "fill_wave_const_eon_tiles" }
-        })
+        queue.run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: "NativeSurface/prepare_wave_clear_indirect",
+              layout: preparePl,
+              compute: { module: prepareMod, entryPoint: "prepare_wave_clear_indirect" }
+            }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/prepare_wave_clear_indirect", caller: "NativeSurface" }
+        ),
+        queue.run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: "NativeSurface/finalize_wave_tile_indirect",
+              layout: preparePl,
+              compute: { module: prepareMod, entryPoint: "finalize_wave_tile_indirect" }
+            }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/finalize_wave_tile_indirect", caller: "NativeSurface" }
+        ),
+        queue.run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: "NativeSurface/clear_prev_wave_headers",
+              layout: planPl,
+              compute: { module: planMod, entryPoint: "clear_prev_wave_headers" }
+            }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/clear_prev_wave_headers", caller: "NativeSurface" }
+        ),
+        queue.run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: "NativeSurface/plan_spill_wave",
+              layout: planPl,
+              compute: { module: planMod, entryPoint: "plan_spill_wave" }
+            }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/plan_spill_wave", caller: "NativeSurface" }
+        ),
+        queue.run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: "NativeSurface/fill_wave_const_eon_tiles",
+              layout: constEonPl,
+              compute: { module: constEonMod, entryPoint: "fill_wave_const_eon_tiles" }
+            }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/fill_wave_const_eon_tiles", caller: "NativeSurface" }
+        )
       ]);
       this.closureWavePipelines = {
         prepareLayout,
@@ -931,27 +980,37 @@ export class NativeSurface {
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
       ]
     };
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const capturedScope = queue.captureScope();
     const promise = (async () => {
       if (this.graphics !== undefined) {
         const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
-        const [resetPipeline, countPipeline, finalizePipeline, scatterPipeline] = await Promise.all([
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [layoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_reset" }
-          }),
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [layoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_count" }
-          }),
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [layoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_finalize" }
-          }),
-          this.graphics.compute_pipelines.prepare({
-            layout: { bindGroupLayouts: [layoutDesc] },
-            compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_scatter" }
-          })
-        ]);
+        const [resetPipeline, countPipeline, finalizePipeline, scatterPipeline] = await queue.withScope(
+          { ...(capturedScope ?? {}), caller: "NativeSurface" },
+          () =>
+            Promise.all([
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/wave_micro_reset",
+                layout: { bindGroupLayouts: [layoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_reset" }
+              }),
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/wave_micro_count",
+                layout: { bindGroupLayouts: [layoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_count" }
+              }),
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/wave_micro_finalize",
+                layout: { bindGroupLayouts: [layoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_finalize" }
+              }),
+              this.graphics!.compute_pipelines.prepare({
+                label: "NativeSurface/wave_micro_scatter",
+                layout: { bindGroupLayouts: [layoutDesc] },
+                compute: { module: { code: TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL }, entryPoint: "wave_micro_scatter" }
+              })
+            ])
+        );
         this.closureWaveMicroPipelines = { layout, resetPipeline, countPipeline, finalizePipeline, scatterPipeline };
         return this.closureWaveMicroPipelines;
       }
@@ -962,10 +1021,22 @@ export class NativeSurface {
       });
       const pl = this.device.createPipelineLayout({ bindGroupLayouts: [layout] });
       const [resetPipeline, countPipeline, finalizePipeline, scatterPipeline] = await Promise.all([
-        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "wave_micro_reset" } }),
-        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "wave_micro_count" } }),
-        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "wave_micro_finalize" } }),
-        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "wave_micro_scatter" } })
+        queue.run(
+          () => this.device.createComputePipelineAsync({ label: "NativeSurface/wave_micro_reset", layout: pl, compute: { module: mod, entryPoint: "wave_micro_reset" } }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/wave_micro_reset", caller: "NativeSurface" }
+        ),
+        queue.run(
+          () => this.device.createComputePipelineAsync({ label: "NativeSurface/wave_micro_count", layout: pl, compute: { module: mod, entryPoint: "wave_micro_count" } }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/wave_micro_count", caller: "NativeSurface" }
+        ),
+        queue.run(
+          () => this.device.createComputePipelineAsync({ label: "NativeSurface/wave_micro_finalize", layout: pl, compute: { module: mod, entryPoint: "wave_micro_finalize" } }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/wave_micro_finalize", caller: "NativeSurface" }
+        ),
+        queue.run(
+          () => this.device.createComputePipelineAsync({ label: "NativeSurface/wave_micro_scatter", layout: pl, compute: { module: mod, entryPoint: "wave_micro_scatter" } }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/wave_micro_scatter", caller: "NativeSurface" }
+        )
       ]);
       this.closureWaveMicroPipelines = { layout, resetPipeline, countPipeline, finalizePipeline, scatterPipeline };
       return this.closureWaveMicroPipelines;
@@ -982,21 +1053,38 @@ export class NativeSurface {
     sunShadows = true,
     deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
   ): Promise<void> {
-    const jobs: Promise<unknown>[] = [
-      this.prepareClosurePreAllocPipeline(),
-      this.prepareClosureWavePipelines(),
-      this.prepareClosureWaveMicroPipelines()
-    ];
-    if (background) {
-      jobs.push(this.ready);
-    }
-    const defaultBanks = activeGeometryBankCount(this.device);
-    jobs.push(this.prepareMicroVisAttrPipeline(defaultBanks, false));
-    if (5 + defaultBanks <= Number(this.device.limits.maxStorageBuffersPerShaderStage)) {
-      jobs.push(this.prepareMicroVisAttrPipeline(defaultBanks, true));
-    }
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const parentScope = queue.captureScope();
+    const { result: jobs, jobIds: baseJobIds } = queue.trackStage(
+      { ...(parentScope ?? {}), caller: "NativeSurface.preparePipelines" },
+      () => {
+        const list: Promise<unknown>[] = [
+          this.prepareClosurePreAllocPipeline(),
+          this.prepareClosureWavePipelines(),
+          this.prepareClosureWaveMicroPipelines()
+        ];
+        if (background) {
+          list.push(this.ready);
+        }
+        const defaultBanks = activeGeometryBankCount(this.device);
+        list.push(this.prepareMicroVisAttrPipeline(defaultBanks, false));
+        if (5 + defaultBanks <= Number(this.device.limits.maxStorageBuffersPerShaderStage)) {
+          list.push(this.prepareMicroVisAttrPipeline(defaultBanks, true));
+        }
+        return list;
+      }
+    );
     if (publication) {
-      jobs.push(this.prepareDeferredPipelines(publication, sunShadows, deferredDemand));
+      const deferredDeps = [
+        ...(parentScope?.dependencies ?? []),
+        ...baseJobIds
+      ];
+      jobs.push(
+        queue.withScope(
+          { ...(parentScope ?? {}), caller: "NativeSurface.prepareDeferredPipelines", dependencies: deferredDeps },
+          () => this.prepareDeferredPipelines(publication, sunShadows, deferredDemand)
+        )
+      );
     }
     await Promise.all(jobs);
   }
@@ -1019,13 +1107,20 @@ export class NativeSurface {
       label: `NativeSurface/MicroVisAttrInterpolate layout (${key})`,
       entries: [...shader.group0Layout]
     };
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const capturedScope = queue.captureScope();
     const promise = (async () => {
       if (this.graphics !== undefined) {
         const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
-        const pipeline = await this.graphics.compute_pipelines.prepare({
-          layout: { bindGroupLayouts: [layoutDesc] },
-          compute: { module: { code: shader.source }, entryPoint: shader.entryPoint }
-        });
+        const pipeline = await queue.withScope(
+          { ...(capturedScope ?? {}), caller: "NativeSurface" },
+          () =>
+            this.graphics!.compute_pipelines.prepare({
+              label: `NativeSurface/MicroVisAttrInterpolate (${key})`,
+              layout: { bindGroupLayouts: [layoutDesc] },
+              compute: { module: { code: shader.source }, entryPoint: shader.entryPoint }
+            })
+        );
         const entry = { pipeline, layout };
         this.microVisPipelines.set(key, entry);
         return entry;
@@ -1035,10 +1130,15 @@ export class NativeSurface {
         label: `NativeSurface/MicroVisAttrInterpolate (${key})`,
         code: shader.source
       });
-      const pipeline = await this.device.createComputePipelineAsync({
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-        compute: { module, entryPoint: shader.entryPoint }
-      });
+      const pipeline = await queue.run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: `NativeSurface/MicroVisAttrInterpolate (${key})`,
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+            compute: { module, entryPoint: shader.entryPoint }
+          }),
+        { ...(capturedScope ?? {}), label: `NativeSurface/MicroVisAttrInterpolate (${key})`, caller: "NativeSurface" }
+      );
       const entry = { pipeline, layout };
       this.microVisPipelines.set(key, entry);
       return entry;

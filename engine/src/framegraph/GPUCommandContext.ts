@@ -1,4 +1,5 @@
 import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
+import { PipelineCompilationQueue } from "../gpu/PipelineCompilationQueue.js";
 import { CommandDiagnostics } from "../devtools/CommandDiagnostics.js";
 import { RendererMetric } from "../devtools/RendererInstrumentation.js";
 import type { FrameHandle } from "../devtools/FrameIdentity.js";
@@ -178,6 +179,10 @@ export class GPUCommandContext {
     context.#graphics = graphics;
     context.#label = label;
     context.#encoder = graphics.device!.createCommandEncoder({ label });
+    const compileQueue = PipelineCompilationQueue.forDevice(graphics.device!);
+    if (compileQueue.shouldObserveFirstUse) {
+      compileQueue.attachEncoderFirstUseObserver(context.#encoder);
+    }
     openContextCount++;
     openContexts.push(context);
 

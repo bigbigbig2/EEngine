@@ -1,6 +1,7 @@
 import { Texture, TextureImage } from "../texture/Texture.js";
 import { TextureFlags } from "../texture/TextureFlags.js";
 import { StandardMaterial } from "../material/StandardMaterial.js";
+import { PipelineCompilationQueue } from "../gpu/PipelineCompilationQueue.js";
 
 /**
  * Built-in dual-genre procedural PBR material archetypes baked on GPU via WebGPU Compute.
@@ -654,24 +655,37 @@ function getOrCreateBakerPipelines(device: GPUDevice): Promise<BakerDevicePipeli
     label: "procedural-pbr-normal-wgsl",
     code: HEIGHT_TO_NORMAL_WGSL
   });
-  pending = Promise.all([
-    device.createComputePipelineAsync({
-      label: "procedural-pbr-eval-pipeline",
-      layout: device.createPipelineLayout({
-        label: "procedural-pbr-eval-layout",
-        bindGroupLayouts: [evalBindGroupLayout]
+  const queue = PipelineCompilationQueue.forDevice(device);
+  const evalTracked = queue.runTracked(
+    () =>
+      device.createComputePipelineAsync({
+        label: "procedural-pbr-eval-pipeline",
+        layout: device.createPipelineLayout({
+          label: "procedural-pbr-eval-layout",
+          bindGroupLayouts: [evalBindGroupLayout]
+        }),
+        compute: { module: evalModule, entryPoint: "main" }
       }),
-      compute: { module: evalModule, entryPoint: "main" }
-    }),
-    device.createComputePipelineAsync({
+    { label: "procedural-pbr-eval-pipeline", caller: "ProceduralMaterialBaker", phase: "initialize" }
+  );
+  const normalTracked = queue.runTracked(
+    () =>
+      device.createComputePipelineAsync({
+        label: "procedural-pbr-normal-pipeline",
+        layout: device.createPipelineLayout({
+          label: "procedural-pbr-normal-layout",
+          bindGroupLayouts: [normalBindGroupLayout]
+        }),
+        compute: { module: normalModule, entryPoint: "main" }
+      }),
+    {
       label: "procedural-pbr-normal-pipeline",
-      layout: device.createPipelineLayout({
-        label: "procedural-pbr-normal-layout",
-        bindGroupLayouts: [normalBindGroupLayout]
-      }),
-      compute: { module: normalModule, entryPoint: "main" }
-    })
-  ]).then(([evalPipeline, normalPipeline]) => ({
+      caller: "ProceduralMaterialBaker",
+      phase: "initialize",
+      dependencies: [evalTracked.jobId]
+    }
+  );
+  pending = Promise.all([evalTracked.promise, normalTracked.promise]).then(([evalPipeline, normalPipeline]) => ({
     evalBindGroupLayout,
     normalBindGroupLayout,
     evalPipeline,
@@ -781,6 +795,10 @@ export class ProceduralMaterialBaker {
       const encoder = this.#device.createCommandEncoder({
         label: "procedural-pbr-bake-batch"
       });
+      const compileQueue = PipelineCompilationQueue.forDevice(this.#device);
+      if (compileQueue.shouldObserveFirstUse) {
+        compileQueue.attachEncoderFirstUseObserver(encoder);
+      }
 
       for (const item of offsets) {
         const uniformBuffer = this.#device.createBuffer({

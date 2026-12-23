@@ -153,9 +153,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 }
 ` });
-      pendingPipeline = PipelineCompilationQueue.forDevice(device).run(() =>
-        device.createComputePipelineAsync({ label: "Geometry/query coverage", layout: "auto",
-        compute: { module, entryPoint: "main" } }));
+      pendingPipeline = PipelineCompilationQueue.forDevice(device).run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "Geometry/query coverage",
+            layout: "auto",
+            compute: { module, entryPoint: "main" }
+          }),
+        { label: "Geometry/query coverage", caller: "GeometryQueryCoverage" }
+      );
       coveragePipelines.set(device, pendingPipeline);
       void pendingPipeline.catch(() => coveragePipelines.delete(device));
     }

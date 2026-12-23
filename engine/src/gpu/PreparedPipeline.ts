@@ -22,14 +22,19 @@ export class PreparedComputePipeline {
     return (this.pending ??= this.queue
       .run(
         () => this.device.createComputePipelineAsync(this.descriptor),
-        this.descriptor.label ?? this.descriptor.compute.entryPoint ?? "compute"
+        {
+          label: this.descriptor.label ?? this.descriptor.compute.entryPoint ?? "compute",
+          caller: "PreparedComputePipeline"
+        }
       )
       .then((pipeline) => {
         this.queue.assertAlive();
         this.pipeline = pipeline;
       })
       .catch(async (cause: unknown) => {
-        const info = await this.descriptor.compute.module.getCompilationInfo();
+        const mod = this.descriptor.compute.module;
+        if (typeof mod.getCompilationInfo !== "function") throw cause;
+        const info = await mod.getCompilationInfo();
         const errors = info.messages.filter((message) => message.type === "error");
         if (!errors.length) throw cause;
         throw new Error(
@@ -83,7 +88,10 @@ export class PreparedRenderPipeline {
     return (this.pending ??= this.queue
       .run(
         () => this.device.createRenderPipelineAsync(this.descriptor),
-        this.descriptor.label ?? this.descriptor.vertex.entryPoint ?? "render"
+        {
+          label: this.descriptor.label ?? this.descriptor.vertex.entryPoint ?? "render",
+          caller: "PreparedRenderPipeline"
+        }
       )
       .then((pipeline) => {
         this.queue.assertAlive();
@@ -96,6 +104,7 @@ export class PreparedRenderPipeline {
         }
         const lines: string[] = [];
         for (const module of modules) {
+          if (typeof module.getCompilationInfo !== "function") continue;
           const info = await module.getCompilationInfo();
           for (const message of info.messages) {
             if (message.type === "error") {

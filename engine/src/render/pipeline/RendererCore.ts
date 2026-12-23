@@ -334,6 +334,7 @@ export class Renderer {
     firstSubmittedAtMs: null as number | null,
     firstCompletedAtMs: null as number | null,
     firstFullMaterialCompletedAtMs: null as number | null,
+    firstFullOpticalCompletedAtMs: null as number | null,
     sceneSubmissions: 0,
     sceneSubmitGapsOver50Ms: 0,
     maxSceneSubmitGapMs: 0,
@@ -347,12 +348,14 @@ export class Renderer {
   private lastStartupSceneSubmitAt: number | null = null;
 
   initializationEvidence(scene?: Scene) {
+    const pipelines = this.pipelinePreparationEvidence();
     return Object.freeze({
       ...this.startup,
+      backgroundDrainCompletedAtMs: pipelines.backgroundDrainCompletedAtMs,
       timeOriginMs: performance.timeOrigin,
       clock: "performance.now; durations are CPU wall/queue observation, not GPU timestamps",
       bootstrapShading: scene ? this.sceneUsesBootstrapShading(scene) : false,
-      pipelines: this.pipelinePreparationEvidence(),
+      pipelines,
       refinement: scene ? (this._sceneRefinement.get(scene)?.evidence() ?? null) : null,
       streaming: scene ? (this._publications.get(scene)?.streamingEvidence ?? null) : null
     });
@@ -371,6 +374,8 @@ export class Renderer {
     ready: boolean; error?: unknown; pending?: Promise<void>;
   }>>();
   private initialPipelinePreparation: Promise<unknown> = Promise.resolve();
+  private initialPreparationJobIds: readonly number[] = [];
+  private scenePreparationJobIds: readonly number[] = [];
   private readonly observedWakeups = new WeakSet<Promise<unknown>>();
 
   private observePendingWakeup(task: Promise<unknown> | undefined | null): void {
@@ -572,8 +577,17 @@ export class Renderer {
       readiness.delete(readiness.keys().next().value!);
     }
     this.startup.firstPrepareStartedAtMs ??= performance.now();
+    const compileQueue = PipelineCompilationQueue.forDevice(this.device);
+    compileQueue.armFirstUseObservation();
     const jobs: Promise<unknown>[] = [this.initialPipelinePreparation];
-    try {
+    const prepareStage = compileQueue.trackStage(
+      {
+        caller: "RendererCore.canPreparePipelines",
+        phase: fullUpgrade ? "material-upgrade" : bootstrap ? "scene-prepare" : "view-prepare",
+        dependencies: this.initialPreparationJobIds
+      },
+      () => {
+        try {
       const wantSharedShadowVolume =
         world.physical !== null &&
         ((froxelFogActive && fogShadows) ||
@@ -868,6 +882,11 @@ export class Renderer {
       );
       candidate.error = error;
       throw error;
+    }
+      }
+    );
+    if (prepareStage.jobIds.length > 0) {
+      this.scenePreparationJobIds = prepareStage.jobIds;
     }
     return false;
   }
@@ -1409,6 +1428,14 @@ export class Renderer {
       return;
     }
     const device = this.device;
+    const compileQueue = PipelineCompilationQueue.forDevice(device);
+    compileQueue.withScope(
+      {
+        caller: "RendererCore.startScenePipelinePrewarm",
+        phase: "prewarm",
+        dependencies: this.initialPreparationJobIds
+      },
+      () => {
     const physical =
       this._environmentRuntime !== null && scene.physical_environment.source === "physical";
     if (bootstrapOnly) {
@@ -1486,6 +1513,8 @@ export class Renderer {
     if (jobs.length > 0) {
       void Promise.allSettled(jobs);
     }
+      }
+    );
   }
 
   private async preparePublication(
@@ -1608,18 +1637,36 @@ export class Renderer {
               this._environmentRuntime !== null &&
               owner.scene.physical_environment.source === "physical" &&
               owner.scene.volumetrics.enabled;
-            void this._defaultViewState.solidGlassRefraction
-              .prepare(
-                { withCwbvh: true, withFog, withSharc: this._globalIlluminationSettings.enabled },
-                PipelineCompilationPriority.Material
-              )
-              .catch(() => undefined);
-            void this._defaultViewState.refractiveCaustics.prepare().catch(() => undefined);
+            PipelineCompilationQueue.forDevice(this.device).withScope(
+              {
+                caller: "RendererCore.preparePublication",
+                phase: "prewarm",
+                dependencies: this.initialPreparationJobIds
+              },
+              () => {
+                void this._defaultViewState.solidGlassRefraction
+                  .prepare(
+                    { withCwbvh: true, withFog, withSharc: this._globalIlluminationSettings.enabled },
+                    PipelineCompilationPriority.Material
+                  )
+                  .catch(() => undefined);
+                void this._defaultViewState.refractiveCaustics.prepare().catch(() => undefined);
+              }
+            );
           }
           if (this.fsr3_enabled) {
-            void this._defaultViewState.nativeTaa
-              .preparePipelines(this.resolutionScale < 1)
-              .catch(() => undefined);
+            PipelineCompilationQueue.forDevice(this.device).withScope(
+              {
+                caller: "RendererCore.preparePublication",
+                phase: "prewarm",
+                dependencies: this.initialPreparationJobIds
+              },
+              () => {
+                void this._defaultViewState.nativeTaa
+                  .preparePipelines(this.resolutionScale < 1)
+                  .catch(() => undefined);
+              }
+            );
           }
         }
         const textureStarted = performance.now();
@@ -3495,28 +3542,36 @@ export class Renderer {
       this._shadowVisibilityEnabled &&
       this._vsm !== null &&
       this._vsm.profile !== "shadow-disabled";
-    await Promise.all([
-      this._visibilityFeature.preparePipelines(
-        geometry,
-        this.packed_visibility_hzb_enabled,
-        this.packed_visibility_current_hzb_late_recheck_enabled,
-        shadow
-      ),
-      ...(this.packed_visibility_hzb_enabled ||
-      (geometry.product && this.packed_visibility_current_hzb_late_recheck_enabled)
-        ? [HierarchicalZBuffer.preparePipelines(this._graphics)]
-        : []),
-      ...(shadow
-        ? [
-            this._vsmDepthBounds.preparePipelines(),
-            this._vsmReceiverDemand.preparePipelines(vsmPreparation),
-            this._vsmAllocatePages.preparePipelines(),
-            this._vsmAtlasRaster.preparePipelines(),
-            this._vsmInvalidation.preparePipelines(),
-            this._localVsmPass.preparePipelines()
-          ]
-        : [])
-    ]);
+    await PipelineCompilationQueue.forDevice(this.device).withScope(
+      {
+        caller: "RendererCore.prepareVirtualGeometryPipelines",
+        phase: bootstrap ? "scene-prepare" : "material-upgrade",
+        dependencies: this.initialPreparationJobIds
+      },
+      () =>
+        Promise.all([
+          this._visibilityFeature.preparePipelines(
+            geometry,
+            this.packed_visibility_hzb_enabled,
+            this.packed_visibility_current_hzb_late_recheck_enabled,
+            shadow
+          ),
+          ...(this.packed_visibility_hzb_enabled ||
+          (geometry.product && this.packed_visibility_current_hzb_late_recheck_enabled)
+            ? [HierarchicalZBuffer.preparePipelines(this._graphics)]
+            : []),
+          ...(shadow
+            ? [
+                this._vsmDepthBounds.preparePipelines(),
+                this._vsmReceiverDemand.preparePipelines(vsmPreparation),
+                this._vsmAllocatePages.preparePipelines(),
+                this._vsmAtlasRaster.preparePipelines(),
+                this._vsmInvalidation.preparePipelines(),
+                this._localVsmPass.preparePipelines()
+              ]
+            : [])
+        ])
+    );
   }
 
   /** Real SSSR owner creation stays behind scene demand and retirement.
@@ -3528,17 +3583,30 @@ export class Renderer {
     const initialization = ++state.reflectionInitialization;
     const device = this.device;
     const physical = this._initializationConfig?.enablePhysicalEnvironment !== false;
-    state.reflectionReady = HybridReflectionsRuntime.create(
-      device,
-      this._reflectionMemory,
-      this._graphics.resource_accounting,
-      physical &&
-        scene &&
-        scene.volumetrics.enabled
-        ? "cloud"
-        : physical && scene && scene.physical_environment.source === "physical"
-          ? "air"
-          : "none"
+    const compileQueue = PipelineCompilationQueue.forDevice(device);
+    compileQueue.armFirstUseObservation();
+    state.reflectionReady = compileQueue.withScope(
+      {
+        caller: "RendererCore.startReflectionPreparation",
+        phase: "reflections",
+        dependencies:
+          this.scenePreparationJobIds.length > 0
+            ? this.scenePreparationJobIds
+            : this.initialPreparationJobIds
+      },
+      () =>
+        HybridReflectionsRuntime.create(
+          device,
+          this._reflectionMemory,
+          this._graphics.resource_accounting,
+          physical &&
+            scene &&
+            scene.volumetrics.enabled
+            ? "cloud"
+            : physical && scene && scene.physical_environment.source === "physical"
+              ? "air"
+              : "none"
+        )
     ).then(
       (owner) => {
         if (
@@ -3575,19 +3643,27 @@ export class Renderer {
     const reflectionProfile = this.initialReflectionProfile(runtime.materials);
     const epoch = this.deviceEpoch;
     try {
-      await world.prepareNativeMaterials(
-        handle,
-        command,
-        this._environmentRuntime !== null,
-        reflectionProfile,
-        this.recordImageBatch,
-        this._globalIlluminationSettings.enabled,
-        localLights,
-        this._vsmSettings.filterMode,
-        ambientOcclusionConsumer(this._ambientOcclusionSettings),
-        clouds,
-        bootstrapFirstFrame,
-        fog
+      await PipelineCompilationQueue.forDevice(this.device).withScope(
+        {
+          caller: "RendererCore.prepareNativeScenePipelines",
+          phase: bootstrapFirstFrame ? "scene-prepare" : "material-upgrade",
+          dependencies: this.initialPreparationJobIds
+        },
+        () =>
+          world.prepareNativeMaterials(
+            handle,
+            command,
+            this._environmentRuntime !== null,
+            reflectionProfile,
+            this.recordImageBatch,
+            this._globalIlluminationSettings.enabled,
+            localLights,
+            this._vsmSettings.filterMode,
+            ambientOcclusionConsumer(this._ambientOcclusionSettings),
+            clouds,
+            bootstrapFirstFrame,
+            fog
+          )
       );
       await this.imagePreparationTail;
       await this.drainImagePreparation();
@@ -3944,66 +4020,74 @@ export class Renderer {
     this._impostorPass = new OctahedralImpostorPass(device, this._graphics.resource_accounting);
     this._groundCoverPass = new GroundCoverPass(device, this._graphics.resource_accounting);
     this._sunShadowPass = new SunShadowPass(device, this._graphics.resource_accounting);
-    this._defaultViewState = new ViewRenderState(
-      this._graphics,
-      config,
-      undefined,
-      undefined,
-      this.deviceEpoch
+    const initCompileQueue = PipelineCompilationQueue.forDevice(device);
+    const initStage = initCompileQueue.trackStage(
+      { caller: "RendererCore.initialize", phase: "initialize" },
+      () => {
+        this._defaultViewState = new ViewRenderState(
+          this._graphics,
+          config,
+          undefined,
+          undefined,
+          this.deviceEpoch
+        );
+        if (this.exposureSettingsPending) this._defaultViewState.exposure.setSettings(this.exposureSettingsPending);
+        if (this.autoExposureOverride !== null) {
+          this._defaultViewState.exposure.setAutoExposure(this.autoExposureOverride, this.fixedExposure);
+        }
+        this.viewOutput = new ViewOutputPass(device, this._graphics.resource_accounting);
+        this._sssrDebug = new SssrDebug(device);
+        this._bloom = new BloomPass(device, this._graphics.resource_accounting);
+        this._bloom.setLensFlare(this._lensFlareSettings);
+        this._localExposure = new LocalExposurePass(device, this._graphics.resource_accounting);
+        this._depthOfField = new DiaphragmDofPass(device, this._graphics.resource_accounting);
+        this._motionBlur = new MotionBlurPass(device, this._graphics.resource_accounting);
+        this._renderDebugViewPass = new RenderDebugViewPass(this._graphics);
+
+        // The pinned Takram LUT profile is device-local and recorded into the
+        // first frame submission; consumers can bind its immutable views by
+        // generation without owning the LUT lifetime.
+        if (config.enablePhysicalEnvironment !== false) {
+          this._environmentRuntime = new PhysicalEnvironmentRuntime(device, this._graphics.resource_accounting);
+          this._environmentRuntime.clearSkyIblUpdatesEnabled =
+            this._physicalClearSkyIblUpdatesEnabled;
+          this._environmentRuntime.setClearSkyProbeSpacingMeters(
+            this._physicalClearSkyProbeHorizontalStepMeters,
+            this._physicalClearSkyProbeVerticalStepMeters
+          );
+        }
+
+        this.resize(this._width, this._height, true);
+        // Begin device/profile-only work now so cooked directory/payload IO can
+        // overlap it. Scene-dependent AO/material/geometry variants remain at their
+        // exact scene gate. Retain rejection for that gate rather than retry silently.
+        const initialPolicy = frameTemporalPolicy({
+          internalWidth: this._render_resolution.x,
+          internalHeight: this._render_resolution.y,
+          outputWidth: this._output_resolution.x,
+          outputHeight: this._output_resolution.y,
+          fsr3Enabled: this.fsr3_enabled
+        });
+        return Promise.all([
+          this._present.preparePipelines(this._render_debug_view !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(this._render_debug_view), isNativeSurfaceOverlay(this._render_debug_view)),
+          this._defaultViewState.exposure.preparePipelines(),
+          ...(this.bloom_enabled ? [this._bloom.preparePipelines()] : []),
+          // Environment Resolve depends on the scene physical/OIT/mask/cloud
+          // profile; its exact variant is prepared at the scene gate below.
+          ...(this._environmentRuntime
+            ? [this._environmentRuntime.preparePipelines(false)]
+            : []),
+          ...(initialPolicy !== "bypass"
+            ? [
+                this._defaultViewState.nativeTaa.preparePipelines(initialPolicy === "upscale"),
+                this._defaultViewState.seed.preparePipelines()
+              ]
+            : [])
+        ]);
+      }
     );
-    if (this.exposureSettingsPending) this._defaultViewState.exposure.setSettings(this.exposureSettingsPending);
-    if (this.autoExposureOverride !== null) {
-      this._defaultViewState.exposure.setAutoExposure(this.autoExposureOverride, this.fixedExposure);
-    }
-    this.viewOutput = new ViewOutputPass(device, this._graphics.resource_accounting);
-    this._sssrDebug = new SssrDebug(device);
-    this._bloom = new BloomPass(device, this._graphics.resource_accounting);
-    this._bloom.setLensFlare(this._lensFlareSettings);
-    this._localExposure = new LocalExposurePass(device, this._graphics.resource_accounting);
-    this._depthOfField = new DiaphragmDofPass(device, this._graphics.resource_accounting);
-    this._motionBlur = new MotionBlurPass(device, this._graphics.resource_accounting);
-    this._renderDebugViewPass = new RenderDebugViewPass(this._graphics);
-
-    // The pinned Takram LUT profile is device-local and recorded into the
-    // first frame submission; consumers can bind its immutable views by
-    // generation without owning the LUT lifetime.
-    if (config.enablePhysicalEnvironment !== false) {
-      this._environmentRuntime = new PhysicalEnvironmentRuntime(device, this._graphics.resource_accounting);
-      this._environmentRuntime.clearSkyIblUpdatesEnabled =
-        this._physicalClearSkyIblUpdatesEnabled;
-      this._environmentRuntime.setClearSkyProbeSpacingMeters(
-        this._physicalClearSkyProbeHorizontalStepMeters,
-        this._physicalClearSkyProbeVerticalStepMeters
-      );
-    }
-
-    this.resize(this._width, this._height, true);
-    // Begin device/profile-only work now so cooked directory/payload IO can
-    // overlap it. Scene-dependent AO/material/geometry variants remain at their
-    // exact scene gate. Retain rejection for that gate rather than retry silently.
-    const initialPolicy = frameTemporalPolicy({
-      internalWidth: this._render_resolution.x,
-      internalHeight: this._render_resolution.y,
-      outputWidth: this._output_resolution.x,
-      outputHeight: this._output_resolution.y,
-      fsr3Enabled: this.fsr3_enabled
-    });
-    this.initialPipelinePreparation = Promise.all([
-      this._present.preparePipelines(this._render_debug_view !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(this._render_debug_view), isNativeSurfaceOverlay(this._render_debug_view)),
-      this._defaultViewState.exposure.preparePipelines(),
-      ...(this.bloom_enabled ? [this._bloom.preparePipelines()] : []),
-      // Environment Resolve depends on the scene physical/OIT/mask/cloud
-      // profile; its exact variant is prepared at the scene gate below.
-      ...(this._environmentRuntime
-        ? [this._environmentRuntime.preparePipelines(false)]
-        : []),
-      ...(initialPolicy !== "bypass"
-        ? [
-            this._defaultViewState.nativeTaa.preparePipelines(initialPolicy === "upscale"),
-            this._defaultViewState.seed.preparePipelines()
-          ]
-        : [])
-    ]);
+    this.initialPipelinePreparation = initStage.result;
+    this.initialPreparationJobIds = initStage.jobIds;
     void this.initialPipelinePreparation.catch(() => undefined);
     this.startup.initializeReadyAtMs = performance.now();
   }
@@ -4926,41 +5010,53 @@ export class Renderer {
         entry = { key, ready: false, error: undefined as unknown };
         this.pipelineReadiness.set(state, entry);
         const pending = entry;
-        const jobs = [
-          this.initialPipelinePreparation,
-          state.seed.preparePipelines(),
-          state.transparency.preparePipelines(),
-          state.exposure.preparePipelines(),
-          this.presentFor(state.format).preparePipelines(false)
-        ];
-        if (fog && scene.volumetrics.heightFog.localLighting) {
-          jobs.push(state.localLights.ready);
-        }
-        jobs.push(
-          this._environmentResolve.preparePipelines({
-            physical: world.physical !== null,
-            oit: false,
-            masks: this.fsr3_enabled && observation.view.options.temporal !== false && clouds,
-            clouds,
-            fog: world.physical !== null && fog,
-            diagnostic: this.weatherDiagnosticsEnabled()
-          })
+        const emptyCompileQueue = PipelineCompilationQueue.forDevice(this.device);
+        emptyCompileQueue.armFirstUseObservation();
+        const jobs = emptyCompileQueue.withScope(
+          {
+            caller: "RendererCore.canRenderObservation",
+            phase: "scene-prepare",
+            dependencies: this.initialPreparationJobIds
+          },
+          () => {
+            const list: Promise<unknown>[] = [
+              this.initialPipelinePreparation,
+              state.seed.preparePipelines(),
+              state.transparency.preparePipelines(),
+              state.exposure.preparePipelines(),
+              this.presentFor(state.format).preparePipelines(false)
+            ];
+            if (fog && scene.volumetrics.heightFog.localLighting) {
+              list.push(state.localLights.ready);
+            }
+            list.push(
+              this._environmentResolve.preparePipelines({
+                physical: world.physical !== null,
+                oit: false,
+                masks: this.fsr3_enabled && observation.view.options.temporal !== false && clouds,
+                clouds,
+                fog: world.physical !== null && fog,
+                diagnostic: this.weatherDiagnosticsEnabled()
+              })
+            );
+            if (world.physical && clouds) {
+              list.push(
+                world.physical.clouds.prepare(),
+                world.physical.ibl.prepareCloudPipelines(),
+                state.clouds.prepare(this.weatherDiagnosticsEnabled())
+              );
+            }
+            if (world.physical && fog && scene.volumetrics.heightFog.froxelEnabled) {
+              list.push(
+                state.fog.prepare({
+                  shadows: false,
+                  localLights: scene.volumetrics.heightFog.localLighting
+                })
+              );
+            }
+            return list;
+          }
         );
-        if (world.physical && clouds) {
-          jobs.push(
-            world.physical.clouds.prepare(),
-            world.physical.ibl.prepareCloudPipelines(),
-            state.clouds.prepare(this.weatherDiagnosticsEnabled())
-          );
-        }
-        if (world.physical && fog && scene.volumetrics.heightFog.froxelEnabled) {
-          jobs.push(
-            state.fog.prepare({
-              shadows: false,
-              localLights: scene.volumetrics.heightFog.localLighting
-            })
-          );
-        }
         if (world.physical) {
           jobs.push(world.physical.preparePipelines(), state.atmosphereView.preparePipelines());
         }
@@ -5195,7 +5291,19 @@ export class Renderer {
 
   private startFullSurfaceUpgrade(scene: Scene, runtime: GpuRenderWorldRuntime): void {
     const native = runtime.nativeMaterials!;
-    const upgrade = native.beginFullUpgrade();
+    const compileQueue = PipelineCompilationQueue.forDevice(this.device);
+    compileQueue.armFirstUseObservation();
+    const upgrade = compileQueue.withScope(
+      {
+        caller: "RendererCore.startFullSurfaceUpgrade",
+        phase: "material-upgrade",
+        dependencies:
+          this.scenePreparationJobIds.length > 0
+            ? this.scenePreparationJobIds
+            : this.initialPreparationJobIds
+      },
+      () => native.beginFullUpgrade()
+    );
     if (upgrade === undefined) return;
     this.startScenePipelinePrewarm(scene, false);
     void upgrade.then(() => {
@@ -5576,10 +5684,19 @@ export class Renderer {
           !this._localVsmPass.pipelinesReady
         ) {
           localVsmPipelinesReady = false;
-          void this._localVsmPass
-            .preparePipelines()
-            .then(() => this._frameCoordinator.onFrameAvailable.send0())
-            .catch(() => undefined);
+          PipelineCompilationQueue.forDevice(this.device).withScope(
+            {
+              caller: "RendererCore.localVsm",
+              phase: "runtime-demand",
+              dependencies: this.scenePreparationJobIds
+            },
+            () => {
+              void this._localVsmPass
+                .preparePipelines()
+                .then(() => this._frameCoordinator.onFrameAvailable.send0())
+                .catch(() => undefined);
+            }
+          );
         }
         let activeLocalCount = 0;
         for (const light of scene.lights.elements) {
@@ -5703,28 +5820,39 @@ export class Renderer {
           : environmentSource === "physical"
             ? physicalGroundSunIrradiance(sun.sunIrradiance, sunDirNorm[1])
             : [sun.sunIrradiance[0]!, sun.sunIrradiance[1]!, sun.sunIrradiance[2]!];
-        giFrame = world.gi.prepareFrame({
-          command,
-          view,
-          runtime,
-          products: this._publications.get(scene)?.products ?? [],
-          width,
-          height,
-          frameIndex,
-          lights: environment.lights,
-          authoredEnvironment: environmentSource === "authored" ? environment.lights.authoredIbl.views.radiance : null,
-          physical: environmentSource === "physical" ? environmentView : null,
-          sunDirection: sunDirNorm,
-          sunIrradiance: giSunIrradiance,
-          lightEpoch: environment.lights.publicationRevision,
-          environmentEpoch:
-            environmentSource === "authored"
-              ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
-              : (((environmentGeneration ?? world.physical?.queryGeneration ?? 0) + state.lightningEpoch * 0x10000) & 0x7fffffff) >>> 0,
-          resetHistory: cameraCut || cameraChanged || lightningEdgeOrActive,
-          // Prepared transactions join this frame's submit and run their pre-finish work after GI.
-          trailingTransactions: this._frameCoordinator.hasPendingTransactions
-        });
+        giFrame = PipelineCompilationQueue.forDevice(this.device).withScope(
+          {
+            caller: "RendererCore.gi",
+            phase: "gi-world",
+            dependencies:
+              this.scenePreparationJobIds.length > 0
+                ? this.scenePreparationJobIds
+                : this.initialPreparationJobIds
+          },
+          () =>
+            world.gi!.prepareFrame({
+              command,
+              view,
+              runtime,
+              products: this._publications.get(scene)?.products ?? [],
+              width,
+              height,
+              frameIndex,
+              lights: environment.lights,
+              authoredEnvironment: environmentSource === "authored" ? environment.lights.authoredIbl.views.radiance : null,
+              physical: environmentSource === "physical" ? environmentView : null,
+              sunDirection: sunDirNorm,
+              sunIrradiance: giSunIrradiance,
+              lightEpoch: environment.lights.publicationRevision,
+              environmentEpoch:
+                environmentSource === "authored"
+                  ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
+                  : (((environmentGeneration ?? world.physical?.queryGeneration ?? 0) + state.lightningEpoch * 0x10000) & 0x7fffffff) >>> 0,
+              resetHistory: cameraCut || cameraChanged || lightningEdgeOrActive,
+              // Prepared transactions join this frame's submit and run their pre-finish work after GI.
+              trailingTransactions: this._frameCoordinator.hasPendingTransactions
+            })
+        );
       } else {
         const sunPe = scene.physical_environment;
         const hasSceneProducts = (this._publications.get(scene)?.products.length ?? 0) > 0;
@@ -7287,6 +7415,13 @@ export class Renderer {
           }
           this.lastStartupSceneSubmitAt = submittedAt;
         }
+        const fullOpticalReady =
+          !bootstrapShading &&
+          fb === null &&
+          (!giConsumed || giCouplingActive) &&
+          (!requestedReflectionEnabled || (reflectionEnabled && state.reflection !== null)) &&
+          (!requestedCloudsEnabled || cloudsEnabled) &&
+          (!requestedFogEnabled || fogEnabled);
         if (firstFrame) {
           this.startup.firstFinishMs = command.finishCpuMs;
           this.startup.firstSubmitMs = command.submitCpuMs;
@@ -7298,14 +7433,26 @@ export class Renderer {
               if (!bootstrapShading) {
                 this.startup.firstFullMaterialCompletedAtMs ??= now;
               }
+              if (fullOpticalReady) {
+                this.startup.firstFullOpticalCompletedAtMs ??= now;
+              }
               this.startup.firstQueueCompletionMs ??= now - command.submittedAtMs!;
               this.devtools.endObservedJob(firstCompletionJob, "succeeded");
             },
             (error) => this.devtools.endObservedJob(firstCompletionJob, "failed", String(error))
           );
-        } else if (firstWorldView && !bootstrapShading && this.startup.firstFullMaterialCompletedAtMs === null) {
+        } else if (
+          firstWorldView &&
+          !bootstrapShading &&
+          (this.startup.firstFullMaterialCompletedAtMs === null ||
+            (fullOpticalReady && this.startup.firstFullOpticalCompletedAtMs === null))
+        ) {
           void fence.then(() => {
-            this.startup.firstFullMaterialCompletedAtMs ??= performance.now();
+            const now = performance.now();
+            this.startup.firstFullMaterialCompletedAtMs ??= now;
+            if (fullOpticalReady) {
+              this.startup.firstFullOpticalCompletedAtMs ??= now;
+            }
           }, () => undefined);
         }
         // Domain retirement happens only after the replacement command submits.
@@ -7551,6 +7698,7 @@ export class Renderer {
     timeDeltaSeconds: number
   ): boolean {
     const frameIndex = this._frame_count;
+    PipelineCompilationQueue.forDevice(this.device).setCurrentFrame(frameIndex);
     const diagnosticFrame = this.beginDiagnostics(frameIndex);
     let frame: FrameEncoding;
     try {

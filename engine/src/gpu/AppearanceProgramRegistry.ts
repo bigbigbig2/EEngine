@@ -1,7 +1,8 @@
 import {
   PipelineCompilationPriority,
   PipelineCompilationQueue,
-  pipelineCompilationConcurrency
+  pipelineCompilationConcurrency,
+  type CompilationScope
 } from "./PipelineCompilationQueue.js";
 
 export interface OpaqueDeferredLightingDescriptorProfile {
@@ -96,6 +97,7 @@ interface Entry {
   readonly ready: AppearanceProgramLease["ready"];
   readonly resolve: (value: Awaited<AppearanceProgramLease["ready"]>) => void;
   readonly reject: (reason: unknown) => void;
+  readonly scope: CompilationScope | null;
   refs: number;
   age: number;
   state: "queued" | "compiling" | "ready" | "failed";
@@ -206,6 +208,7 @@ export class AppearanceProgramRegistry {
         ready,
         resolve,
         reject,
+        scope: PipelineCompilationQueue.forDevice(this.device).captureScope(),
         refs: 0,
         age: ++this.age,
         state: "queued"
@@ -306,8 +309,11 @@ export class AppearanceProgramRegistry {
           }
           return Object.freeze({ layouts, pipelines: pipelines as [GPURenderPipeline, GPURenderPipeline] });
         },
-        "Native transparency render",
-        PipelineCompilationPriority.Material
+        {
+          label: "Native transparency render",
+          caller: "AppearanceProgramRegistry.acquireRender",
+          priority: PipelineCompilationPriority.Material
+        }
       );
       void ready.catch(() => undefined);
       entry = { ready, refs: 0 };
@@ -516,8 +522,13 @@ export class AppearanceProgramRegistry {
       void PipelineCompilationQueue.forDevice(this.device)
         .run(
           () => this.compile(entry),
-          label,
-          PipelineCompilationPriority.Material
+          {
+            label,
+            caller: entry.scope?.caller ?? "AppearanceProgramRegistry",
+            phase: entry.scope?.phase ?? "material-upgrade",
+            dependencies: entry.scope?.dependencies,
+            priority: PipelineCompilationPriority.Material
+          }
         )
         .then(
           (value) => {
