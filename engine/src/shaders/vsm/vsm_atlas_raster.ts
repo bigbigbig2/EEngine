@@ -1,5 +1,6 @@
 import { VSM_MAX_CLIP_LEVELS } from "../../gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_WORK_WGSL } from "../../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_RASTER_COMPLETION_WGSL } from "../../gpu/GpuVsmGeometryAbi.js";
 import { VSM_PAGE_FLAG_DYNAMIC_ONLY } from "./vsm_foliage_wpo.js";
 const VSM_PAGE_QUAD_HEADER = /* wgsl */ `
 struct Constants {
@@ -66,16 +67,23 @@ ${VSM_PAGE_QUAD_HEADER}
  */
 export const VSM_SEED_DYNAMIC_SW_FROM_STATIC_WGSL = /* wgsl */ `
 ${VSM_PAGE_QUAD_HEADER}
+${VSM_RASTER_COMPLETION_WGSL}
 @group(0) @binding(2) var atlas_depth: texture_depth_2d;
 @group(0) @binding(3) var<storage, read_write> sw_depth: array<u32>;
 // x = dynamic layer word offset, y = sw_page_capacity, z = page_texels (64*64), w = pitch (64)
 @group(0) @binding(4) var<uniform> seed_params: vec4u;
+@group(0) @binding(5) var<storage, read> raster_status: VsmRasterStatus;
 
 @compute @workgroup_size(8, 8, 1)
 fn seed_dynamic_sw(@builtin(global_invocation_id) id: vec3u) {
   let record_index = id.z;
   let limit = min(min(allocation.written, constants.control.w), seed_params.y);
   if (record_index >= limit) {
+    return;
+  }
+  // R2.08 sparse dynamic overlay: skip copying static depth for pages with 0 dynamic triangles.
+  if (record_index < 1024u &&
+      (raster_status.dynamic_page_mask[record_index >> 5u] & (1u << (record_index & 31u))) == 0u) {
     return;
   }
   let pitch = max(1u, seed_params.w);
@@ -110,10 +118,12 @@ fn seed_dynamic_sw(@builtin(global_invocation_id) id: vec3u) {
  */
 export const VSM_ATLAS_SW_FLUSH_WGSL = /* wgsl */ `
 ${VSM_PAGE_QUAD_HEADER}
+${VSM_RASTER_COMPLETION_WGSL}
 @group(0) @binding(2) var<storage, read> sw_depth: array<u32>;
 // x = layer word offset (nonzero => dynamic composite layer), y = sw_page_capacity,
 // z = skip dynamic-only (1 = static pass), w = skip overflow pages (1 = greater merge)
 @group(0) @binding(3) var<uniform> flush_params: vec4u;
+@group(0) @binding(4) var<storage, read> raster_status: VsmRasterStatus;
 
 struct SwFlushVertex {
   @builtin(position) position: vec4f,
@@ -133,6 +143,11 @@ struct SwFlushVertex {
     return output;
   }
   if (flush_params.w != 0u && record_index >= flush_params.y) {
+    return output;
+  }
+  // R2.08 sparse dynamic overlay: skip flushing dynamic composite slots for pages with 0 dynamic triangles.
+  if (flush_params.x != 0u && record_index < 1024u &&
+      (raster_status.dynamic_page_mask[record_index >> 5u] & (1u << (record_index & 31u))) == 0u) {
     return output;
   }
   let record = allocation.records[record_index];

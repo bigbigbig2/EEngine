@@ -77,7 +77,7 @@ const CULL_AUX_CONSTANT_BYTES = (12 + VSM_MAX_CLIP_LEVELS * 4) * 4;
 /** Shared scan/residency constants ABI: three vec4u followed by sixteen clip vec4f. */
 export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayBuffer {
   const profile = input.resources.capabilities;
-  const separated = Boolean(input.wpo?.enabled && input.wpo?.separateStaticDynamic);
+  const separated = Boolean(input.wpo?.separateStaticDynamic);
   const activeSunSlots = input.resources.activeSunSlots;
   const sunStaticSlots = typeof input.resources.sunStaticSlots === "function"
     ? input.resources.sunStaticSlots(separated)

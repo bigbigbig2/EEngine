@@ -276,11 +276,12 @@ fn dirty_tier(slot: u32) -> u32 {
   if (!is_dirty) {
     return 6u;
   }
-  if ((entry.flags & 32u) != 0u) {
-    return 5u;
-  }
   if (slot < constants.identity.z) {
     return 0u;
+  }
+  let has_extra_dyn_budget = (constants.identity.w >> 16u) != 0u;
+  if ((entry.flags & 32u) != 0u && has_extra_dyn_budget) {
+    return 5u;
   }
   if (is_requested(slot_meta.virtual_page)) {
     let coord = vsm_page_entry_coordinates(slot_meta.virtual_page, constants.dimensions.x);
@@ -295,6 +296,9 @@ fn dirty_tier(slot: u32) -> u32 {
       return 2u;
     }
     return 3u;
+  }
+  if ((entry.flags & 32u) != 0u) {
+    return 5u;
   }
   return 4u;
 }
@@ -401,15 +405,13 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   let packed_budget = constants.identity.w;
   let packed_total = packed_budget >> 16u;
   let raw_static = select(packed_budget, packed_budget & 0xffffu, packed_total != 0u);
-  let oldest_is_dynamic = oldest_selected != 0xffffffffu && dirty_tier(oldest_selected) == 5u;
-  let static_reserved = select(reserved, 0u, oldest_is_dynamic);
-  // M8 Roofline Tail Fix: never let Tier-0 coarse bursts bypass base_static_budget into total_budget
-  // (which previously dumped all 160 world-spanning coarse pages into 1 frame), and share static_rem
-  // 50/50 whenever Tier-1 uncommitted fine pages are waiting so near-camera fine shadows commit on
-  // Frame 0 while unused fine quota automatically backfills into Tier-0 coarse pages.
   let base_static_budget = min(select(raw_static, constants.control.z, raw_static == 0u), constants.control.z);
   let total_budget = min(select(base_static_budget, max(base_static_budget, packed_total), packed_total != 0u), constants.control.z);
   let static_budget = base_static_budget;
+  let oldest_is_dynamic = oldest_selected != 0xffffffffu && dirty_tier(oldest_selected) == 5u;
+  // Only exempt oldest_selected from static_budget when a strictly larger dynamic total_budget exists;
+  // otherwise reserved + static_rem could reach total_budget + 1 and overflow settings.chunk.z.
+  let static_reserved = select(reserved, 0u, oldest_is_dynamic && total_budget > static_budget);
   let static_rem = static_budget - min(static_budget, static_reserved);
   let coarse_cap = select(static_rem, max(1u, (static_rem + 1u) / 2u), total03.y > 0u && static_rem > 1u);
   let take0_initial = min(total03.x, coarse_cap);

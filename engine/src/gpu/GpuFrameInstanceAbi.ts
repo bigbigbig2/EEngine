@@ -240,7 +240,13 @@ export function packWorldDerivedInstanceSlot(
   boundsDstView.setFloat32(boundsDstOffset, wcX, true);
   boundsDstView.setFloat32(boundsDstOffset + 4, wcY, true);
   boundsDstView.setFloat32(boundsDstOffset + 8, wcZ, true);
-  boundsDstView.setUint32(boundsDstOffset + 12, rawFlags, true);
+  // Propagate derived DynamicShadowCaster bit so world-bounds shadow pre-cull routes moving rigid/skinned
+  // casters to the dynamic VSM layer instead of static-only Pyramid 1.
+  boundsDstView.setUint32(
+    boundsDstOffset + 12,
+    (rawFlags | (hotFlags & GPU_INSTANCE_FLAGS.DynamicShadowCaster)) >>> 0,
+    true
+  );
   boundsDstView.setFloat32(boundsDstOffset + 16, weX, true);
   boundsDstView.setFloat32(boundsDstOffset + 20, weY, true);
   boundsDstView.setFloat32(boundsDstOffset + 24, weZ, true);

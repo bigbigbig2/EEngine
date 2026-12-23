@@ -135,12 +135,13 @@ fn cull_groups(
     ) {
       let is_shadow = view.orthographic.w != 0.0;
       let group_has_wind = (flags_union & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u;
+      let group_has_dynamic = (flags_union & (${GPU_INSTANCE_FLAGS.WindAnimated}u | ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u)) != 0u;
       let wind_pad = select(
         select(0.0, max(cull.wind.x, 0.0), group_has_wind),
         select(0.0, max(shadow_tiles.wpo_control.z, 0.0), group_has_wind),
         is_shadow
       );
-      let static_only = is_shadow && !group_has_wind;
+      let static_only = is_shadow && !group_has_dynamic;
       if (
         eengine_instance_group_unbounded(group) ||
         cull_world_aabb_visible(group.aabb_min - vec3f(wind_pad), group.aabb_max + vec3f(wind_pad), &view, static_only)
@@ -210,7 +211,7 @@ ${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(0) @binding(4
       if (view.orthographic.w != 0.0) {
         let wpo_w = shadow_wpo_weight(world_bounds_origin(wb), inst_flags);
         wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * wpo_w;
-        static_only = wpo_w <= 0.0;
+        static_only = wpo_w <= 0.0 && (inst_flags & ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u) == 0u;
         if ((inst_flags & ${GPU_INSTANCE_FLAGS.ForceImpostor}u) != 0u) {
           shadow_foliage_culled = true;
         }

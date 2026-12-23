@@ -792,6 +792,9 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
             let page = word * 32u + bit;
             let page_work = allocation.records[page];
             if (vsm_triangle_page(a.xy, b.xy, c.xy, vsm_page_rect(page_work))) {
+              if (is_dynamic_layer && page < 1024u) {
+                atomicOr(&status.dynamic_page_mask[page >> 5u], 1u << (page & 31u));
+              }
               var handled_sw = false;
               // V2-W3 + Card H2 SW-OMM: solid opaque or N=3 SW-OMM resolved subtris execute in 24.8 atomicMax SW raster.
               if (can_sw && (page_work.flags & 16u) == 0u) {

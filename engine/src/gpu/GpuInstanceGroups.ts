@@ -149,7 +149,23 @@ export function recomputeInstanceGroupRecord(
       continue;
     }
     activeCount++;
-    flagsUnion = (flagsUnion | flags) >>> 0;
+    const prevOff = recordOffset + GPU_INSTANCE_RECORD_OFFSETS.previous_from_current_affine;
+    const motionIdentity =
+      recordView.getFloat32(prevOff, true) === 1 &&
+      recordView.getFloat32(prevOff + 4, true) === 0 &&
+      recordView.getFloat32(prevOff + 8, true) === 0 &&
+      recordView.getFloat32(prevOff + 12, true) === 0 &&
+      recordView.getFloat32(prevOff + 16, true) === 0 &&
+      recordView.getFloat32(prevOff + 20, true) === 1 &&
+      recordView.getFloat32(prevOff + 24, true) === 0 &&
+      recordView.getFloat32(prevOff + 28, true) === 0 &&
+      recordView.getFloat32(prevOff + 32, true) === 0 &&
+      recordView.getFloat32(prevOff + 36, true) === 0 &&
+      recordView.getFloat32(prevOff + 40, true) === 1 &&
+      recordView.getFloat32(prevOff + 44, true) === 0;
+    const dynamicRevision = recordView.getUint32(recordOffset + GPU_INSTANCE_RECORD_OFFSETS.dynamic_revision, true);
+    const derivedDynBit = !motionIdentity || dynamicRevision !== 0 ? GPU_INSTANCE_FLAGS.DynamicShadowCaster : 0;
+    flagsUnion = (flagsUnion | flags | derivedDynBit) >>> 0;
     flagsAnd = flagsAnd & (flags & 0xffff);
     if (unbounded) {
       continue;

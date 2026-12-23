@@ -23,6 +23,7 @@ import {
   VSM_PAGE_SIZE
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_WORK_WGSL } from "../../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_RASTER_COMPLETION_WGSL } from "../../gpu/GpuVsmGeometryAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { VSM_PAGE_FLAG_DYNAMIC_ONLY } from "./vsm_foliage_wpo.js";
 
@@ -450,6 +451,7 @@ fn dilate_smrt_receiver_mask(@builtin(global_invocation_id) id: vec3u) {
  */
 export const VSM_PAGE_HZB_BUILD_WGSL = /* wgsl */ `
 ${VSM_PAGE_WORK_WGSL}
+${VSM_RASTER_COMPLETION_WGSL}
 
 struct PageHzbConstants {
   control: vec4u, // generation, atlasPagesPerAxis, pageHzbOffsetWords, residentSlots
@@ -459,6 +461,7 @@ struct PageHzbConstants {
 @group(0) @binding(1) var<storage, read> hzb_allocation: VsmAllocation;
 @group(0) @binding(2) var hzb_atlas_depth: texture_depth_2d;
 @group(0) @binding(3) var<storage, read_write> hzb_aux_out: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read> hzb_raster_status: VsmRasterStatus;
 
 @compute @workgroup_size(${VSM_PAGE_HZB_AXIS}, ${VSM_PAGE_HZB_AXIS}, 1)
 fn build_page_hzb(
@@ -474,12 +477,16 @@ fn build_page_hzb(
   if (work.generation != hzb_constants.control.x || (work.flags & 2u) == 0u) {
     return;
   }
-  // If a paired composite slot is active (flags >> 16 != 0), build PageHZB for BOTH static & composite
-  // via wg.y == 0 (static slot) and wg.y == 1 (composite slot).
+  // R2.08: Skip untouched static slot on DYNAMIC_ONLY pages, and skip freed/unused composite slots.
   let comp_p1 = work.flags >> 16u;
   var slot = work.slot;
-  if (wg.y == 1u) {
-    if (comp_p1 == 0u) {
+  if (wg.y == 0u) {
+    if ((work.flags & ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u) != 0u) {
+      return;
+    }
+  } else {
+    if (comp_p1 == 0u ||
+        (rec_idx < 1024u && (hzb_raster_status.dynamic_page_mask[rec_idx >> 5u] & (1u << (rec_idx & 31u))) == 0u)) {
       return;
     }
     slot = comp_p1 - 1u;

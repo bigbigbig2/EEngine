@@ -91,9 +91,7 @@ export class ShadowDirtyDomain {
       84
     );
     floats.set(
-      wpo.enabled
-        ? [wpo.separateStaticDynamic ? 1 : 0, wpo.fadeRatio, wpo.maxDisplacement, 0]
-        : [0, wpo.fadeRatio, 0, 0],
+      [wpo.separateStaticDynamic ? 1 : 0, wpo.fadeRatio, wpo.enabled ? wpo.maxDisplacement : 0, 0],
       88
     );
     floats.set(

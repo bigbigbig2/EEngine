@@ -161,6 +161,11 @@ export function vsmGeometryProfile(
         binding: 3,
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: "uniform" as const, minBindingSize: 16 }
+      },
+      {
+        binding: 4,
+        visibility: GPUShaderStage.VERTEX,
+        buffer: { type: "read-only-storage" as const }
       }
     ]
   };
@@ -594,13 +599,15 @@ export class VsmGeometryRaster {
           { binding: 0, resource: { buffer: input.constants } },
           { binding: 1, resource: { buffer: input.allocation } },
           { binding: 2, resource: { buffer: this.swDepth } },
-          { binding: 3, resource: { buffer: flushParamsBuffer, offset: 0, size: 16 } }
+          { binding: 3, resource: { buffer: flushParamsBuffer, offset: 0, size: 16 } },
+          { binding: 4, resource: { buffer: input.status } }
         ]);
         this.swFlushGreaterGroup = makeGroup(greaterPipeline.getBindGroupLayout(0), [
           { binding: 0, resource: { buffer: input.constants } },
           { binding: 1, resource: { buffer: input.allocation } },
           { binding: 2, resource: { buffer: this.swDepth } },
-          { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment, size: 16 } }
+          { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment, size: 16 } },
+          { binding: 4, resource: { buffer: input.status } }
         ]);
         this.swFlushDynAlwaysGroup =
           mode === "separated"
@@ -608,7 +615,8 @@ export class VsmGeometryRaster {
                 { binding: 0, resource: { buffer: input.constants } },
                 { binding: 1, resource: { buffer: input.allocation } },
                 { binding: 2, resource: { buffer: this.swDepth } },
-                { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment * 2, size: 16 } }
+                { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment * 2, size: 16 } },
+                { binding: 4, resource: { buffer: input.status } }
               ])
             : null;
         this.swFlushDynGreaterGroup =
@@ -617,7 +625,8 @@ export class VsmGeometryRaster {
                 { binding: 0, resource: { buffer: input.constants } },
                 { binding: 1, resource: { buffer: input.allocation } },
                 { binding: 2, resource: { buffer: this.swDepth } },
-                { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment * 3, size: 16 } }
+                { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment * 3, size: 16 } },
+                { binding: 4, resource: { buffer: input.status } }
               ])
             : null;
       } else {

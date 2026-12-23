@@ -533,7 +533,7 @@ fn evaluate_bvh_node_resolved(
   if (shadow_mode) {
     let node_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.flags);
     node_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * node_shadow_wpo;
-    node_static_only = node_shadow_wpo <= 0.0;
+    node_static_only = node_shadow_wpo <= 0.0 && (instance.flags & ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u) == 0u;
   }
   if (!selection_bounds_visible(node.bounds_min, node.bounds_max, transform, node_wind_pad, node_static_only)) {
     return vec3u(0u);
@@ -1093,7 +1093,7 @@ fn select_groups(
       if (shadow_mode) {
         let group_shadow_wpo = shadow_wpo_weight(transform[3].xyz, inst.flags);
         group_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * group_shadow_wpo;
-        group_static_only = group_shadow_wpo <= 0.0;
+        group_static_only = group_shadow_wpo <= 0.0 && (inst.flags & ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u) == 0u;
       }
       let cone_enabled =
         (view.hzb.w & 1u) != 0u &&

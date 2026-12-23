@@ -41,6 +41,9 @@ struct VsmRasterStatus {
   dynamic_triangles: atomic<u32>,
   sw_incidences: atomic<u32>,
   hw_incidences: atomic<u32>,
+  // R2.08: Per-dirty-page bitmask (up to 1024 pages/wave, bytes 80..207 inside 256 B status)
+  // recording which pages actually received >= 1 dynamic-layer triangle this frame.
+  dynamic_page_mask: array<atomic<u32>, 32>,
 }
 `;
 export const VSM_RASTER_COMPLETION_WGSL = VSM_RASTER_STATUS_WGSL.replaceAll("atomic<u32>", "u32");

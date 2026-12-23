@@ -504,11 +504,12 @@ export class Renderer {
       this._vsmSettings.wpoDisableDistance > 0 &&
       windActive &&
       windSnapshot.maxDisplacement > 0;
-    const vsmRasterMode: VsmGeometryRasterMode = !windWpoActive
-      ? "unified"
-      : this._vsmSettings.separateStaticDynamicCache
-        ? "separated"
-        : "unified-wind";
+    const separateStaticDynamic = shadow && this._vsmSettings.separateStaticDynamicCache;
+    const vsmRasterMode: VsmGeometryRasterMode = separateStaticDynamic
+      ? "separated"
+      : windWpoActive
+        ? "unified-wind"
+        : "unified";
     const hasSunShadow = (() => {
       if (!native.hasLit || bootstrap || world.physical === null) return false;
       if (shadow) return true;
@@ -6283,7 +6284,7 @@ export class Renderer {
           (world.lastVsmWindRevision < 0 || world.lastVsmWindRevision !== windSnapshot.revision);
         const vsmWpo: VsmFoliageWpoFrame = Object.freeze({
           enabled: windWpoActive,
-          separateStaticDynamic: windWpoActive && this._vsmSettings.separateStaticDynamicCache,
+          separateStaticDynamic: vsmEnabled && this._vsmSettings.separateStaticDynamicCache,
           origin: wpoOrigin,
           disableDistance: windWpoActive ? wpoDisableDistance : 0,
           fadeRatio: VSM_WPO_FADE_RATIO,
@@ -6310,7 +6311,7 @@ export class Renderer {
           windGeneration: windSnapshot.revision,
           windMaxDisplacement: windWpoActive ? windSnapshot.maxDisplacement : 0,
           wpoDisableDistance: windWpoActive ? wpoDisableDistance : 0,
-          separateStaticDynamicCache: windWpoActive && this._vsmSettings.separateStaticDynamicCache,
+          separateStaticDynamicCache: vsmEnabled && this._vsmSettings.separateStaticDynamicCache,
           wpoOriginKey: windWpoActive ? wpoOriginKey : ""
         });
         const mutex = arbitrateVsmInvalidationMutex(

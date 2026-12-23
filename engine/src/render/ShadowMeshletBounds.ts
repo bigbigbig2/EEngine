@@ -231,9 +231,7 @@ export class ShadowMeshletBounds {
       20
     );
     this.values.set(
-      wpo.enabled
-        ? [wpo.separateStaticDynamic ? 1 : 0, wpo.fadeRatio, wpo.maxDisplacement, 0]
-        : [0, wpo.fadeRatio, 0, 0],
+      [wpo.separateStaticDynamic ? 1 : 0, wpo.fadeRatio, wpo.enabled ? wpo.maxDisplacement : 0, 0],
       24
     );
     for (let i = 0; i < clipCount; i++) {

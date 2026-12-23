@@ -293,3 +293,80 @@ test("R3 planVsmCompactGeometryChunks packs 1M shadow sources across 40 bins int
   assert.ok(wgsl.includes("fn prefix_bins("), "R3 VSM geometry shader must include prefix_bins pass");
   assert.ok(wgsl.includes("@workgroup_size(256)\nfn build_bins("), "R3 build_bins should scan 256 meshlets per workgroup");
 });
+
+test("R2.08 sparse dynamic overlay ABI, composite freeing, and DynamicShadowCaster propagation", async () => {
+  const {
+    VSM_RASTER_STATUS_BYTES,
+    VSM_RASTER_STATUS_WGSL,
+    VSM_RASTER_COMPLETION_WGSL
+  } = await import("../../.test-dist/gpu/GpuVsmGeometryAbi.js");
+  const { VSM_PAGE_COMMIT_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_page_commit.js");
+  const { GPU_INSTANCE_FLAGS, packGpuInstanceRecords } = await import("../../.test-dist/gpu/GpuInstanceAbi.js");
+  const { packWorldDerivedInstanceSlot } = await import("../../.test-dist/gpu/GpuFrameInstanceAbi.js");
+  const { buildInstanceGroupIndexCpu, GPU_INSTANCE_GROUP_RECORD_STRIDE } = await import(
+    "../../.test-dist/gpu/GpuInstanceGroups.js"
+  );
+  const { viewGeometryCullGroupsWgsl, viewGeometryCullInstancesWgsl } = await import(
+    "../../.test-dist/shaders/view_geometry_cull.js"
+  );
+
+  // 1. VsmRasterStatus holds 1024-bit dynamic_page_mask inside existing 256 B ABI (+0 VRAM).
+  assert.equal(VSM_RASTER_STATUS_BYTES, 256);
+  assert.ok(VSM_RASTER_STATUS_WGSL.includes("dynamic_page_mask: array<atomic<u32>, 32>"));
+  assert.ok(VSM_RASTER_COMPLETION_WGSL.includes("dynamic_page_mask: array<u32, 32>"));
+  assert.ok(VSM_PAGE_COMMIT_WGSL.includes("raster.dynamic_page_mask"));
+  assert.ok(VSM_PAGE_COMMIT_WGSL.includes("metas[old_comp].flags = 0u"));
+
+  // 2. DynamicShadowCaster propagates from moving rigid caster into BOTH WorldInstanceBounds and InstanceGroup flags_union.
+  const id = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const moved = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1];
+  const packed = packGpuInstanceRecords([
+    {
+      geometryRecordIndex: 1,
+      geometryGeneration: 1,
+      productTableSlot: 0,
+      materialHandle: 1,
+      flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow,
+      debugId: 0,
+      boundsSphere: [0, 0, 0, 1],
+      boundsMin: [-0.5, -0.5, -0.5],
+      boundsMax: [0.5, 0.5, 0.5],
+      currentObjectToWorld: id,
+      previousObjectToWorld: id
+    },
+    {
+      geometryRecordIndex: 1,
+      geometryGeneration: 1,
+      productTableSlot: 0,
+      materialHandle: 1,
+      flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow,
+      debugId: 0,
+      boundsSphere: [0, 0, 0, 1],
+      boundsMin: [-0.5, -0.5, -0.5],
+      boundsMax: [0.5, 0.5, 0.5],
+      currentObjectToWorld: moved,
+      previousObjectToWorld: id
+    }
+  ]);
+  const srcView = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+  const hotBuf = new ArrayBuffer(128);
+  const boundsBuf = new ArrayBuffer(128);
+  const hotView = new DataView(hotBuf);
+  const boundsView = new DataView(boundsBuf);
+  packWorldDerivedInstanceSlot(srcView, 0, hotView, 0, boundsView, 0, 1);
+  packWorldDerivedInstanceSlot(srcView, 176, hotView, 64, boundsView, 64, 1);
+  assert.equal(boundsView.getUint32(12, true) & GPU_INSTANCE_FLAGS.DynamicShadowCaster, 0);
+  assert.notEqual(boundsView.getUint32(64 + 12, true) & GPU_INSTANCE_FLAGS.DynamicShadowCaster, 0);
+
+  const groups = buildInstanceGroupIndexCpu(new Uint32Array([0, 1]), packed, 2);
+  const gView = new DataView(groups.groupBytes.buffer);
+  let unionAll = 0;
+  for (let g = 0; g < groups.groupCount; g++) {
+    unionAll |= gView.getUint32(g * GPU_INSTANCE_GROUP_RECORD_STRIDE + 28, true);
+  }
+  assert.notEqual(unionAll & GPU_INSTANCE_FLAGS.DynamicShadowCaster, 0);
+
+  // 3. Shadow pre-cull shaders exempt DynamicShadowCaster from static-only Pyramid 1.
+  assert.ok(viewGeometryCullGroupsWgsl().includes(`${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u`));
+  assert.ok(viewGeometryCullInstancesWgsl().includes(`${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u`));
+});

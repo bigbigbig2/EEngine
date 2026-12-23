@@ -84,8 +84,8 @@ export interface VsmAtlasRasterInputs {
 const CONSTANT_BYTES = VSM_ABI_BYTES;
 
 function resolveRasterMode(wpo: VsmFoliageWpoFrame): VsmGeometryRasterMode {
-  if (!wpo.enabled) return "unified";
-  return wpo.separateStaticDynamic ? "separated" : "unified-wind";
+  if (wpo.separateStaticDynamic) return "separated";
+  return wpo.enabled ? "unified-wind" : "unified";
 }
 
 function packConstants(input: VsmAtlasRasterInputs): ArrayBuffer {
@@ -184,7 +184,8 @@ export class VsmAtlasRasterPass {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth", viewDimension: "2d" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     };
     this.pageHzbLayout = {
@@ -192,7 +193,8 @@ export class VsmAtlasRasterPass {
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth", viewDimension: "2d" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     };
     const clearGroupLayout = device.createBindGroupLayout(this.clearLayout);
@@ -446,7 +448,8 @@ export class VsmAtlasRasterPass {
               { buffer: allocationBuffer },
               atlasView,
               { buffer: native.swDepth },
-              { buffer: this.seedSwParams }
+              { buffer: this.seedSwParams },
+              { buffer: resolved.get(status) as GPUBuffer }
             ]
           })
         : null;
@@ -599,7 +602,7 @@ export class VsmAtlasRasterPass {
     const commit = graph.add("VSM/commit complete dirty pages", input, (data, resolved, context) => {
       const command = context.encoder as GPUCommandContext;
       const wpo = data.wpo ?? VSM_WPO_INACTIVE_FRAME;
-      const separate = wpo.enabled && wpo.separateStaticDynamic;
+      const separate = wpo.separateStaticDynamic;
       const packedAxis = (data.resources.capabilities.atlasPagesPerAxis & 0xffff) | (separate ? 0x10000 : 0);
       command.writeBuffer(
         this.commitConstants,
@@ -648,7 +651,8 @@ export class VsmAtlasRasterPass {
             { buffer: this.pageHzbConstants },
             { buffer: resolved.get(data.allocation) as GPUBuffer },
             resolveTextureView(resolved.get(rasteredAtlas)),
-            { buffer: cullAux }
+            { buffer: cullAux },
+            { buffer: resolved.get(rasterStatus) as GPUBuffer }
           ]
         });
         maxDirtyDispatch = resolveVsmEffectivePageBudget(

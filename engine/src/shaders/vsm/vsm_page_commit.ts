@@ -51,7 +51,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   entry.reserved_0++;
   entry.deferred_caster_depth = 0u;
-  if ((constants.atlas_axis & 0x10000u) == 0u) {
+  // R2.08 sparse dynamic overlay: retain composite_slot ONLY when separated mode is active AND
+  // >= 1 dynamic triangle touched this page; pure-static & vacated pages immediately free
+  // composite_slot and revert descriptors back to the immutable static slot (zero old imprints).
+  let has_dyn_overlay =
+    (constants.atlas_axis & 0x10000u) != 0u &&
+    id.x < 1024u &&
+    (raster.dynamic_page_mask[id.x >> 5u] & (1u << (id.x & 31u))) != 0u;
+  if (!has_dyn_overlay) {
+    let old_comp_p1 = entry.fallback_mip >> 16u;
+    if (old_comp_p1 != 0u) {
+      let old_comp = old_comp_p1 - 1u;
+      if (old_comp < arrayLength(&metas) && metas[old_comp].virtual_page == work.virtual_page) {
+        metas[old_comp].flags = 0u;
+      }
+    }
     entry.fallback_mip = entry.fallback_mip & 0xffffu;
   }
   entry.flags = (entry.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u)) | static_cached_bit;
