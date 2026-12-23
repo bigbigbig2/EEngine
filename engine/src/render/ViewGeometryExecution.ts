@@ -44,6 +44,7 @@ import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import { GeometryDemandSnapshot, prepareGeometryDemandSnapshot } from "../gpu/GeometryDemandSnapshot.js";
 import type { GeometryTraversalAsset } from "../assets/geometry-product/GeometryControlIndex.js";
 import {
+  geometryTraversalBatchNeedsLevel2,
   geometryTraversalClusterUpperBound,
   geometryTraversalNodeUpperBound
 } from "./GeometryTraversalPlan.js";
@@ -779,6 +780,7 @@ interface Batch {
   readonly count: number;
   readonly upperBound: number;
   readonly maxDepth: number;
+  readonly needsLevel2: boolean;
   readonly rejectionWords: number;
   readonly rejectionCapacity: number;
   readonly countWord: number;
@@ -1825,6 +1827,7 @@ export class ViewGeometryExecution {
       previousRejectBaseWord === this.#rejectBaseWord;
     this.#batches = rejects.map((batch, index) => ({
       ...batch,
+      needsLevel2: geometryTraversalBatchNeedsLevel2(batch),
       prepFirstGroup:
         stableBindings && this.#batches[index]
           ? this.#batches[index]!.prepFirstGroup
@@ -3786,13 +3789,15 @@ export class ViewGeometryExecution {
       };
       encodePrep(this.#pack.prepareLevel1);
       encodeTrav(this.#pack.traverseLevel1);
-      encodePrep(this.#pack.prepareLevel2);
-      encodeTrav(this.#pack.traverseLevel2);
-      if (this.#needsSecondLevel2) {
+      if (batch.needsLevel2) {
         encodePrep(this.#pack.prepareLevel2);
         encodeTrav(this.#pack.traverseLevel2);
       }
-      if (this.#needsDeepBvhFallback) {
+      if (this.#needsSecondLevel2 && batch.maxDepth > 4) {
+        encodePrep(this.#pack.prepareLevel2);
+        encodeTrav(this.#pack.traverseLevel2);
+      }
+      if (this.#needsDeepBvhFallback && batch.maxDepth > 12) {
         encodePrep(this.#pack.prepareDeepFallback);
         encodeTrav(this.#pack.traverseDeepFallback);
       }

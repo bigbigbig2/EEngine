@@ -572,3 +572,57 @@ test("R2.04 world-scoped InstanceDelta publication: derived hotInstances + world
   scene.destroy();
   assets.destroy();
 });
+
+test("R2.05 short-tree per-batch Level-2 skip proof: positive leaf/small-shallow and negative spill-capable controls", async () => {
+  const { geometryTraversalBatchNeedsLevel2 } = await import(
+    "../../.test-dist/render/GeometryTraversalPlan.js"
+  );
+  // Positive control 1: single-root leaf-only batch skips L2 regardless of instance count
+  assert.equal(
+    geometryTraversalBatchNeedsLevel2({ maxDepth: 1, maxRoots: 1, visitBound: 100000 }),
+    false,
+    "single-root leaf-only batch never pushes children and must skip L2"
+  );
+  // Positive control 2: small bounded shallow batch (e.g. Atrium transparent: maxDepth=3, visitBound=18 <= 64)
+  assert.equal(
+    geometryTraversalBatchNeedsLevel2({ maxDepth: 3, maxRoots: 1, visitBound: 18 }),
+    false,
+    "shallow batch with visitBound <= 64 pops completely inside L1 4-step LDS loop"
+  );
+  // Positive control 3: multi-root shallow batch with effectiveDepth <= 4 and visitBound <= 64
+  assert.equal(
+    geometryTraversalBatchNeedsLevel2({ maxDepth: 3, maxRoots: 3, visitBound: 40 }),
+    false,
+    "multi-root maxDepth=3 (effectiveDepth=4) with visitBound <= 64 fits inside L1"
+  );
+  // Negative control 1: multi-root leaf batch at large instance count can push extra_roots -> must keep L2
+  assert.equal(
+    geometryTraversalBatchNeedsLevel2({ maxDepth: 1, maxRoots: 3, visitBound: 300 }),
+    true,
+    "multi-root batch with >64 visits can spill extra roots and must retain L2"
+  );
+  // Negative control 2: Atrium main-like batch (maxDepth=3, visitBound=293 > 64) actually spills 135 nodes -> must keep L2
+  assert.equal(
+    geometryTraversalBatchNeedsLevel2({ maxDepth: 3, maxRoots: 1, visitBound: 293 }),
+    true,
+    "shallow batch with visitBound > 64 can drain rem to overflow_0 and must retain L2"
+  );
+  // Negative control 3: depth >= 5 always requires L2 even with tiny visitBound
+  assert.equal(
+    geometryTraversalBatchNeedsLevel2({ maxDepth: 5, maxRoots: 1, visitBound: 12 }),
+    true,
+    "tree deeper than L1 4 BFS steps must retain L2"
+  );
+  // Negative control 4: multi-root maxDepth=4 (effectiveDepth=5) must retain L2
+  assert.equal(
+    geometryTraversalBatchNeedsLevel2({ maxDepth: 4, maxRoots: 2, visitBound: 20 }),
+    true,
+    "multi-root maxDepth=4 needs an extra root step (effectiveDepth=5) and must retain L2"
+  );
+  // Negative control 5: omitted metadata conservatively keeps L2
+  assert.equal(
+    geometryTraversalBatchNeedsLevel2({ maxDepth: 1 }),
+    true,
+    "missing maxRoots/visitBound must conservatively keep L2"
+  );
+});

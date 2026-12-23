@@ -28,6 +28,30 @@ export interface GeometryTraversalBatch {
   /** Static bound of the cumulative group queue. */
   readonly groupBound: number;
   readonly maxDepth: number;
+  /** Static bound of total hierarchy nodes visited across this batch (offline asset metadata). */
+  readonly visitBound?: number;
+  /** Max root count per instance across this batch (offline asset metadata). */
+  readonly maxRoots?: number;
+}
+
+/**
+ * R2.05 short-tree zero-overflow proof for `traverse_level1_bvh` (4 local BFS steps, 64 pops/step, 256-slot LDS queue):
+ * - Case 1: pure single-root leaf batch (`maxDepth <= 1 && maxRoots <= 1`), where every instance emits 0 children and
+ *   0 extra roots (`push_count == 0` unconditionally for any instance count).
+ * - Case 2: shallow bounded batch (`maxDepth + (maxRoots > 1 ? 1 : 0) <= 4 && visitBound <= 64`), where every node in
+ *   the entire batch pops within one 64-lane step per depth level and all leaves terminate before `step == 3`.
+ * Any unexpected spill into `tasks.words[0]` is still self-checked by `prepare_select_groups` into `traversal_dropped`.
+ */
+export function geometryTraversalBatchNeedsLevel2(
+  batch: Pick<GeometryTraversalBatch, "maxDepth" | "visitBound" | "maxRoots">
+): boolean {
+  const maxRoots = batch.maxRoots ?? 2;
+  if (batch.maxDepth <= 1 && maxRoots <= 1) {
+    return false;
+  }
+  const visitBound = batch.visitBound ?? Number.POSITIVE_INFINITY;
+  const effectiveDepth = batch.maxDepth + (maxRoots > 1 ? 1 : 0);
+  return !(effectiveDepth <= 4 && visitBound <= 64);
 }
 export interface GeometryTraversalPlan {
   readonly seeds: Uint32Array<ArrayBuffer>;
@@ -321,6 +345,8 @@ export function geometryTraversalPlan(
     nodeBound = 0,
     groupBound = 0,
     maxDepth = 0,
+    batchVisits = 0,
+    maxRoots = 0,
     totalNodes = 0,
     totalVisits = 0,
     totalClusters = 0;
@@ -328,13 +354,26 @@ export function geometryTraversalPlan(
     if (!count) {
       return;
     }
-    batches.push(Object.freeze({ first, count, upperBound: Math.min(upperBound, capacity), nodeBound, groupBound, maxDepth }));
+    batches.push(
+      Object.freeze({
+        first,
+        count,
+        upperBound: Math.min(upperBound, capacity),
+        nodeBound,
+        groupBound,
+        maxDepth,
+        visitBound: batchVisits,
+        maxRoots
+      })
+    );
     first += count;
     count = 0;
     upperBound = 0;
     nodeBound = 0;
     groupBound = 0;
     maxDepth = 0;
+    batchVisits = 0;
+    maxRoots = 0;
   };
   for (const input of instances) {
     if (input.roleExcluded) {
@@ -361,8 +400,10 @@ export function geometryTraversalPlan(
       seeds.push(input.instance, input.geometry, node + hierarchyRelocation, 0);
       count++;
       maxDepth = Math.max(maxDepth, bounds.depths[node]!);
+      batchVisits += bounds.nodes[node]!;
       totalVisits += bounds.nodes[node]!;
     }
+    maxRoots = Math.max(maxRoots, rootCount);
     // Immutable per asset: residency revisions change neither seeds nor this.
     upperBound += assetBound;
     totalClusters += assetBound;
