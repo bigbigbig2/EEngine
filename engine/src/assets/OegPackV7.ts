@@ -785,31 +785,48 @@ export async function decodeOegPackV7Page(
   const t1 = performance.now();
   if (decoded.byteLength !== page.decodedBytes) fail(`page ${pageId} decoded size differs from its directory`);
   const view = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+  const M = GEOMETRY_LAYOUT_V5.meshlet;
   for (let g = page.firstGroup; g < Math.min(groups.length, page.firstGroup + page.groupCount); g++) {
     const directory = groups[g]!;
     if ((directory.flags & GROUP_PART_PROXY) !== 0) fail(`group ${g}: PART_PROXY group inside a page range`);
     if (directory.pageId !== pageId) fail(`group ${g} page mapping is invalid`);
     const base = directory.offsetInDecodedPage;
-    if (base % 16 !== 0 || directory.payloadBytes < 64 || base + directory.payloadBytes > decoded.byteLength) fail(`group ${g} escapes its page`);
-    const gv = new DataView(decoded.buffer, decoded.byteOffset + base, directory.payloadBytes);
-    const header = decodeGroupHeaderV4(gv, 0);
-    if (header.payloadBytes !== directory.payloadBytes || header.meshletCount < 1 || header.meshletCount > 128 || header.vertexFormatId >= formats.length)
+    const payloadBytes = directory.payloadBytes;
+    if (base % 16 !== 0 || payloadBytes < 64 || base + payloadBytes > decoded.byteLength) fail(`group ${g} escapes its page`);
+    const headerPayloadBytes = view.getUint32(base + 60, true);
+    const meshletCount = view.getUint16(base + 44, true);
+    const vertexFormatId = view.getUint8(base + 47);
+    if (headerPayloadBytes !== payloadBytes || meshletCount < 1 || meshletCount > 128 || vertexFormatId >= formats.length)
       fail(`group ${g} header is invalid`);
-    if (![...header.boundsSphere, ...header.bboxMin, ...header.bboxMax, header.parentError].every(Number.isFinite)) fail(`group ${g} contains non-finite metadata`);
-    if (header.meshletHeaderOffset !== 64 || 64 + header.meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES > header.triangleDataOffset ||
-      header.triangleDataOffset > header.vertexDataOffset || header.vertexDataOffset > header.payloadBytes) fail(`group ${g} section offsets are invalid`);
-    const format = formats[header.vertexFormatId]!;
-    for (let m = 0; m < header.meshletCount; m++) {
-      const meshlet = decodeMeshletHeaderV5(gv, 64 + m * GEOMETRY_V5_MESHLET_HEADER_BYTES);
-      if (meshlet.vertexCount < 1 || meshlet.vertexCount > 128 || meshlet.triangleCount < 1 || meshlet.triangleCount > 128) fail(`group ${g} meshlet ${m} count is invalid`);
-      if ((meshlet.flags & ~GEOMETRY_V5_MESHLET_KNOWN_FLAGS) !== 0) fail(`group ${g} meshlet ${m} flags are invalid`);
-      if (meshlet.refineGroupId !== INVALID && meshlet.refineGroupId >= groups.length) fail(`group ${g} meshlet ${m} refineGroupId is invalid`);
-      const wide = (meshlet.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
-      const triangleEnd = meshlet.triangleByteOffset + meshlet.triangleCount * 3;
-      const vertexEnd = meshlet.vertexByteOffset + geometryMeshletVertexBytesV5(meshlet.vertexCount, format, wide);
-      if (meshlet.triangleByteOffset < header.triangleDataOffset || triangleEnd > header.vertexDataOffset ||
-        meshlet.vertexByteOffset < header.vertexDataOffset || vertexEnd > header.payloadBytes) fail(`group ${g} meshlet ${m} data range is invalid`);
-      for (let i = meshlet.triangleByteOffset; i < triangleEnd; i++) if (decoded[base + i]! >= meshlet.vertexCount) fail(`group ${g} meshlet ${m} has an invalid local index`);
+    // boundsSphere (4) + bboxMin (3) + bboxMax (3) + parentError (1) occupy 11 contiguous f32s at bytes 0..40.
+    for (let fOff = 0; fOff <= 40; fOff += 4) {
+      if (!Number.isFinite(view.getFloat32(base + fOff, true))) fail(`group ${g} contains non-finite metadata`);
+    }
+    const meshletHeaderOffset = view.getUint32(base + 48, true);
+    const triangleDataOffset = view.getUint32(base + 52, true);
+    const vertexDataOffset = view.getUint32(base + 56, true);
+    if (meshletHeaderOffset !== 64 || 64 + meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES > triangleDataOffset ||
+      triangleDataOffset > vertexDataOffset || vertexDataOffset > headerPayloadBytes) fail(`group ${g} section offsets are invalid`);
+    const format = formats[vertexFormatId]!;
+    for (let m = 0; m < meshletCount; m++) {
+      const mAt = base + 64 + m * GEOMETRY_V5_MESHLET_HEADER_BYTES;
+      const vertexCount = view.getUint8(mAt + M.vertexCount);
+      const triangleCount = view.getUint8(mAt + M.triangleCount);
+      const flags = view.getUint16(mAt + M.flags, true);
+      const vertexByteOffset = view.getUint32(mAt + M.vertexByteOffset, true);
+      const triangleByteOffset = view.getUint32(mAt + M.triangleByteOffset, true);
+      const refineGroupId = view.getUint32(mAt + M.refineGroupId, true);
+      if (vertexCount < 1 || vertexCount > 128 || triangleCount < 1 || triangleCount > 128) fail(`group ${g} meshlet ${m} count is invalid`);
+      if ((flags & ~GEOMETRY_V5_MESHLET_KNOWN_FLAGS) !== 0) fail(`group ${g} meshlet ${m} flags are invalid`);
+      if (refineGroupId !== INVALID && refineGroupId >= groups.length) fail(`group ${g} meshlet ${m} refineGroupId is invalid`);
+      const wide = (flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
+      const triangleEnd = triangleByteOffset + triangleCount * 3;
+      const vertexEnd = vertexByteOffset + geometryMeshletVertexBytesV5(vertexCount, format, wide);
+      if (triangleByteOffset < triangleDataOffset || triangleEnd > vertexDataOffset ||
+        vertexByteOffset < vertexDataOffset || vertexEnd > headerPayloadBytes) fail(`group ${g} meshlet ${m} data range is invalid`);
+      const triStart = base + triangleByteOffset;
+      const triStop = base + triangleEnd;
+      for (let i = triStart; i < triStop; i++) if (decoded[i]! >= vertexCount) fail(`group ${g} meshlet ${m} has an invalid local index`);
     }
   }
   const t2 = performance.now();

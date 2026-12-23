@@ -208,14 +208,16 @@ export function computeResidentClusterCone(
   positions: Float32Array,
   vertexCount: number,
   triangles: Uint8Array,
-  triangleCount: number
+  triangleCount: number,
+  triangleByteOffset = 0
 ): number {
   if (
     vertexCount < 3 ||
     triangleCount < 1 ||
     triangleCount > 512 ||
     positions.length < vertexCount * 3 ||
-    triangles.length < triangleCount * 3
+    triangleByteOffset < 0 ||
+    triangleByteOffset + triangleCount * 3 > triangles.length
   ) {
     return 0;
   }
@@ -223,7 +225,7 @@ export function computeResidentClusterCone(
   const zBase = vertexCount * 2;
   let validTriangles = 0;
   for (let i = 0; i < triangleCount; i++) {
-    const tri = i * 3;
+    const tri = triangleByteOffset + i * 3;
     const a = triangles[tri]!;
     const b = triangles[tri + 1]!;
     const c = triangles[tri + 2]!;

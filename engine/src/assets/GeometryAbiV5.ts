@@ -269,6 +269,31 @@ export function decodeVertexFormatV5(view: DataView, at: number): VertexFormatRe
   return format;
 }
 
+const decodedVertexFormatCacheV5 = new WeakMap<Uint8Array, Array<VertexFormatRecordV5 | undefined>>();
+
+/** Lazily decodes and caches canonical V5 vertex formats per immutable descriptor format table. */
+export function cachedVertexFormatV5(
+  vertexFormats: Uint8Array,
+  formatId: number
+): VertexFormatRecordV5 {
+  let cache = decodedVertexFormatCacheV5.get(vertexFormats);
+  if (cache === undefined) {
+    cache = new Array<VertexFormatRecordV5 | undefined>(vertexFormats.byteLength >>> 4);
+    decodedVertexFormatCacheV5.set(vertexFormats, cache);
+  }
+  let format = cache[formatId];
+  if (format === undefined) {
+    const formatsView = new DataView(
+      vertexFormats.buffer,
+      vertexFormats.byteOffset,
+      vertexFormats.byteLength
+    );
+    format = decodeVertexFormatV5(formatsView, formatId * 16);
+    cache[formatId] = format;
+  }
+  return format;
+}
+
 /** CPU oracle of the WGSL / C++ decode: integer add, then an exact power-of-two scale. */
 export function decodeQuantizedPositionV5(
   origin: Vec3,

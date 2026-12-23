@@ -1635,7 +1635,15 @@ export class VirtualGeometryResidency {
   }
   async preparePageForUpload(page: GeometryPageProductV1): Promise<void> {
     const prepared = this.#prepareResidentPage(page);
-    if (prepared.draw) return;
+    if (
+      prepared.draw ||
+      this.#stagedPages.has(page.pageId) ||
+      (this.#pageLocations.has(page.pageId) &&
+        !this.#requestedRetirements.has(page.pageId) &&
+        !this.#retiringLocations.has(page.pageId))
+    ) {
+      return;
+    }
     const draw = await prepareResidentDrawPage(this.#descriptor, page.pageId, page.bytes, page.queryBytes);
     if (this.#destroyed || page.revision !== this.#descriptor.revision) {
       throw new Error("Resident draw preparation completed for an obsolete owner");
@@ -2241,6 +2249,10 @@ export class VirtualGeometryResidency {
       }
     }
     return { bounds, fallbackAssets };
+  }
+
+  publicationPayloadBytes(pageId: number): number {
+    return geometryPagePayloadBytes(this.#descriptor, pageId);
   }
 
   publicationHint(pageId: number): GeometryPagePublicationHintV1 {

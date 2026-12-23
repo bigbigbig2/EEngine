@@ -220,6 +220,16 @@ export class CookedAssetPreparation {
   #encodedBytes = 0;
   #ioMs = 0;
   #busyMs = 0;
+  readonly #geometryPhaseMs: Record<string, number> = {
+    block: 0,
+    validate: 0,
+    hash: 0,
+    query: 0,
+    attributesIndex: 0,
+    attributesSetup: 0,
+    attributes: 0,
+    draw: 0,
+  };
   #ranges = 0;
   #geometryFetchedBytes = 0;
   #geometryHttpRanges = 0;
@@ -1462,6 +1472,7 @@ export class CookedAssetPreparation {
       encodedBytes: this.#encodedBytes,
       ioMs: this.#ioMs,
       busyMs: this.#busyMs,
+      geometryPhaseMs: Object.freeze({ ...this.#geometryPhaseMs }),
       ranges: this.#ranges,
       geometryFetchedBytes: this.#geometryFetchedBytes,
       geometryHttpRanges: this.#geometryHttpRanges,
@@ -2074,6 +2085,11 @@ export class CookedAssetPreparation {
       this.#encodedBytes += result.encodedBytes;
       this.#ioMs += result.ioMs;
       this.#busyMs += result.busyMs;
+      if (result.kind === "geometry" && result.phaseMs) {
+        for (const [phase, ms] of Object.entries(result.phaseMs)) {
+          this.#geometryPhaseMs[phase] = (this.#geometryPhaseMs[phase] ?? 0) + ms;
+        }
+      }
       const metrics = this.#sessionMetrics.get(task.session)!;
       metrics.encodedBytes += result.encodedBytes;
       if (result.kind === "geometry") {

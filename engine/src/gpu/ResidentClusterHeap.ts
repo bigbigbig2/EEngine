@@ -14,6 +14,22 @@ import {
 } from "./ResidentClusterAbi.js";
 import type { ResidentClusterPage } from "../assets/geometry-product/ResidentClusterPage.js";
 
+// Reusable main-thread scratch views for patching per-page HotRasterCluster / ColdClusterMeta
+// before synchronous `queue.writeBuffer` staging (0 heap allocations per uploaded page).
+let rasterPatchScratch = new Uint32Array(256 * HOT_RASTER_CLUSTER_WORDS);
+let coldPatchScratch = new Uint32Array(256 * COLD_CLUSTER_META_WORDS);
+
+function ensurePatchScratch(count: number): void {
+  const rasterWords = count * HOT_RASTER_CLUSTER_WORDS;
+  if (rasterPatchScratch.length < rasterWords) {
+    rasterPatchScratch = new Uint32Array(Math.max(rasterWords, rasterPatchScratch.length * 2));
+  }
+  const coldWords = count * COLD_CLUSTER_META_WORDS;
+  if (coldPatchScratch.length < coldWords) {
+    coldPatchScratch = new Uint32Array(Math.max(coldWords, coldPatchScratch.length * 2));
+  }
+}
+
 export interface ResidentClusterAllocation {
   readonly first: number;
   readonly count: number;
@@ -136,9 +152,15 @@ export class ResidentClusterHeap {
     try {
       const payloadWord = payloadByte >>> 2;
       const bankBits = (bank & 0x3) << 24;
-      const raster = new Uint32Array(page.rasterRows);
-      const cold = new Uint32Array(page.coldRows);
+      ensurePatchScratch(count);
+      const rasterWords = count * HOT_RASTER_CLUSTER_WORDS;
+      const coldWords = count * COLD_CLUSTER_META_WORDS;
+      const raster = rasterPatchScratch.subarray(0, rasterWords);
+      const cold = coldPatchScratch.subarray(0, coldWords);
+      raster.set(page.rasterRows);
+      cold.set(page.coldRows);
       const prodLow = product & 0xffff;
+      const generationU32 = allocation.generation >>> 0;
       for (let cluster = 0; cluster < count; cluster++) {
         const rAt = cluster * HOT_RASTER_CLUSTER_WORDS;
         raster[rAt] = (raster[rAt]! + payloadWord) >>> 0;
@@ -147,7 +169,7 @@ export class ResidentClusterHeap {
         raster[rAt + 3] = ((raster[rAt + 3]! & ~(0x3 << 24)) | bankBits) >>> 0;
 
         const mAt = cluster * COLD_CLUSTER_META_WORDS;
-        cold[mAt] = allocation.generation >>> 0;
+        cold[mAt] = generationU32;
         // Preserve cold[mAt + 2] (asset-relative LOD0 triangle offset for multi-cluster VSM SW-OMM).
         cold[mAt + 3] = ((cold[mAt + 3]! & 0xffff0000) | prodLow) >>> 0;
       }

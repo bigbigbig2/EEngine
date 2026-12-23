@@ -15,8 +15,8 @@ import { MemoryRangeReadablePackV6 } from "../../OegPackRange.js";
 import { openOegPackV7, decodeOegPackV7Page } from "../../OegPackV7.js";
 import {
   prepareProductResidentAttributes,
-  prepareResidentDrawPage,
 } from "../../geometry-product/GeometryProductResidentAttributes.js";
+import { prepareResidentClusterPageSync } from "../../geometry-product/ResidentClusterPage.js";
 import {
   validateGeometryQueryIndex,
   verifyGeometryQueryIndexContent,
@@ -409,7 +409,12 @@ async function prepare(
         phaseMs.attributesSetup += attributeTiming.setupMs - attributeTiming.indexMs;
         phaseMs.attributes += performance.now() - phaseAt - attributeTiming.setupMs;
         phaseAt = performance.now();
-        const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes, decoded.queryBytes);
+        const draw = prepareResidentClusterPageSync(
+          registration.descriptor,
+          pageId,
+          bytes,
+          decoded.queryBytes !== undefined ? { queryBytes: decoded.queryBytes } : undefined,
+        );
         phaseMs.draw += performance.now() - phaseAt;
         const prepared = Object.freeze({ ...numeric, draw });
         transfer.add(draw.rasterRows.buffer);

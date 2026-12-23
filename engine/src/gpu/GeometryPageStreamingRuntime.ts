@@ -1077,7 +1077,10 @@ export class GeometryPageStreamingRuntimeV1 {
       let admittedPayload = 0;
       const admitted: number[] = [];
       for (const page of pages) {
-        const bytes = residency.publicationHint(page).payloadBytes ?? 0;
+        const bytes =
+          typeof residency.publicationPayloadBytes === "function"
+            ? residency.publicationPayloadBytes(page)
+            : (residency.publicationHint(page).payloadBytes ?? 0);
         if (admittedPayload + bytes > remainingPayload && (publishedPages > 0 || admitted.length > 0)) {
           continue;
         }

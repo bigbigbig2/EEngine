@@ -1,6 +1,5 @@
-import { decodeVertexFormatV5, geometryMeshletVertexBytesV5, GEOMETRY_V5_MESHLET_HEADER_BYTES, GEOMETRY_V5_MESHLET_LAYOUT as M, GEOMETRY_V5_MESHLET_FLAGS } from "../GeometryAbiV5.js";
+import { cachedVertexFormatV5, geometryMeshletVertexBytesV5, GEOMETRY_V5_MESHLET_HEADER_BYTES, GEOMETRY_V5_MESHLET_LAYOUT as M, GEOMETRY_V5_MESHLET_FLAGS } from "../GeometryAbiV5.js";
 import {
-  decodeGroupHeaderV4,
   OEGPACK_V4_PAGE_BYTES,
 } from "../GeometryAbiV4.js";
 import { decodeGeometryProductPageRecordV1, type GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
@@ -114,11 +113,7 @@ export function prepareProductResidentAttributes(
     descriptor.groupDirectory.byteOffset,
     descriptor.groupDirectory.byteLength
   );
-  const formats = new DataView(
-    descriptor.vertexFormats.buffer,
-    descriptor.vertexFormats.byteOffset,
-    descriptor.vertexFormats.byteLength
-  );
+  const formatsByteLength = descriptor.vertexFormats.byteLength;
   if (bytes.byteLength !== geometryPagePayloadBytes(descriptor, pageId)) {
     throw new RangeError("Product resident page must be 256 KiB");
   }
@@ -149,34 +144,60 @@ export function prepareProductResidentAttributes(
     if (offset + payload > bytes.byteLength) {
       throw new RangeError("Product group exceeds the decoded page");
     }
-    const header = decodeGroupHeaderV4(page, offset);
+    const meshletCount = page.getUint16(offset + 44, true);
+    const lodLevel = page.getUint8(offset + 46);
+    const vertexFormatId = page.getUint8(offset + 47);
+    const meshletHeaderOffset = page.getUint32(offset + 48, true);
+    const triangleDataOffset = page.getUint32(offset + 52, true);
+    const vertexDataOffset = page.getUint32(offset + 56, true);
+    const headerPayloadBytes = page.getUint32(offset + 60, true);
     if (
-      header.payloadBytes !== payload ||
-      header.meshletCount < 1 ||
-      header.meshletCount > 128 ||
-      header.meshletHeaderOffset < 64 ||
-      header.meshletHeaderOffset + header.meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES >
-        header.triangleDataOffset ||
-      header.triangleDataOffset > header.vertexDataOffset ||
-      header.vertexDataOffset > payload ||
-      header.vertexFormatId * 16 + 16 > formats.byteLength
+      headerPayloadBytes !== payload ||
+      meshletCount < 1 ||
+      meshletCount > 128 ||
+      meshletHeaderOffset < 64 ||
+      meshletHeaderOffset + meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES > triangleDataOffset ||
+      triangleDataOffset > vertexDataOffset ||
+      vertexDataOffset > payload ||
+      vertexFormatId * 16 + 16 > formatsByteLength
     ) {
       throw new RangeError("Product resident group layout is invalid");
     }
-    if (header.meshletCount !== workload.groupMeshletCounts[group]) {
+    if (meshletCount !== workload.groupMeshletCounts[group]) {
       throw new RangeError("Product page meshlet count disagrees with its hierarchy work bound");
     }
     const localGroup = group - pageRecord.firstGroup;
-    const bounds = header.bboxMin;
-    const boundsMax = header.bboxMax;
-    for (let axis = 0; axis < 3; axis++) {
-      groupBounds[localGroup * 6 + axis] = bounds[axis]!;
-      groupBounds[localGroup * 6 + 3 + axis] = boundsMax[axis]!;
+    const gbBase = localGroup * 6;
+    groupBounds[gbBase] = page.getFloat32(offset + 16, true);
+    groupBounds[gbBase + 1] = page.getFloat32(offset + 20, true);
+    groupBounds[gbBase + 2] = page.getFloat32(offset + 24, true);
+    groupBounds[gbBase + 3] = page.getFloat32(offset + 28, true);
+    groupBounds[gbBase + 4] = page.getFloat32(offset + 32, true);
+    groupBounds[gbBase + 5] = page.getFloat32(offset + 36, true);
+    const format = cachedVertexFormatV5(descriptor.vertexFormats, vertexFormatId);
+    const graphAt = index.groups + group * 80;
+    const graphPageId = query.getUint32(graphAt, true);
+    const graphClusterBase = query.getUint32(graphAt + 8, true);
+    const graphMeshletCount = query.getUint32(graphAt + 12, true);
+    const graphFormatId = query.getUint32(graphAt + 16, true);
+    const graphLodLevel = query.getUint32(graphAt + 20, true);
+    if (
+      graphPageId !== pageId ||
+      graphMeshletCount !== meshletCount ||
+      graphFormatId !== vertexFormatId ||
+      graphLodLevel !== lodLevel
+    ) {
+      throw new Error("Query graph, identity page and shared meshlet disagree");
     }
-    const format = decodeVertexFormatV5(formats, header.vertexFormatId * 16);
-    for (let local = 0; local < header.meshletCount; local++) {
+    const gMin0 = query.getFloat32(graphAt + 48, true);
+    const gMin1 = query.getFloat32(graphAt + 52, true);
+    const gMin2 = query.getFloat32(graphAt + 56, true);
+    const gMax0 = query.getFloat32(graphAt + 60, true);
+    const gMax1 = query.getFloat32(graphAt + 64, true);
+    const gMax2 = query.getFloat32(graphAt + 68, true);
+    for (let local = 0; local < meshletCount; local++) {
       // Fields are read in place: no header object or bound arrays per meshlet.
-      const at = offset + header.meshletHeaderOffset + local * GEOMETRY_V5_MESHLET_HEADER_BYTES;
+      const at = offset + meshletHeaderOffset + local * GEOMETRY_V5_MESHLET_HEADER_BYTES;
       const vertexCount = page.getUint8(at + M.vertexCount);
       const meshletTriangles = page.getUint8(at + M.triangleCount);
       const vertexByteOffset = page.getUint32(at + M.vertexByteOffset, true);
@@ -187,22 +208,17 @@ export function prepareProductResidentAttributes(
         vertexCount > 128 ||
         meshletTriangles < 1 ||
         meshletTriangles > 128 ||
-        vertexByteOffset < header.vertexDataOffset ||
+        vertexByteOffset < vertexDataOffset ||
         ((offset + vertexByteOffset) & 3) !== 0 ||
         vertexByteOffset + geometryMeshletVertexBytesV5(vertexCount, format, (page.getUint16(at + M.flags, true) & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0) > payload ||
-        triangleByteOffset < header.triangleDataOffset ||
-        triangleByteOffset + meshletTriangles * 3 > header.vertexDataOffset
+        triangleByteOffset < triangleDataOffset ||
+        triangleByteOffset + meshletTriangles * 3 > vertexDataOffset
       ) {
         throw new RangeError("Product resident meshlet layout is invalid");
       }
-      const graphAt = index.groups + group * 80;
-      const cluster = query.getUint32(graphAt + 8, true) + local;
+      const cluster = graphClusterBase + local;
       const packed = query.getUint32(index.clusters + cluster * 16 + 4, true);
       if (
-        query.getUint32(graphAt, true) !== pageId ||
-        query.getUint32(graphAt + 12, true) !== header.meshletCount ||
-        query.getUint32(graphAt + 16, true) !== header.vertexFormatId ||
-        query.getUint32(graphAt + 20, true) !== header.lodLevel ||
         (packed & 65535) !== meshletTriangles ||
         packed >>> 16 !== vertexCount ||
         query.getUint32(index.clusters + cluster * 16, true) !== refineGroupId ||
@@ -213,19 +229,27 @@ export function prepareProductResidentAttributes(
         throw new Error("Query graph, identity page and shared meshlet disagree");
       }
       geometry?.setUint32(queryCursor * 32, page.getUint32(at + M.materialId, true), true);
-      for (let axis = 0; axis < 3; axis++) {
-        const low = page.getFloat32(at + M.bboxMin + axis * 4, true),
-          high = page.getFloat32(at + M.bboxMax + axis * 4, true);
-        if (
-          !Number.isFinite(low) ||
-          !Number.isFinite(high) ||
-          low > high ||
-          query.getFloat32(graphAt + 48 + axis * 4, true) > low ||
-          query.getFloat32(graphAt + 60 + axis * 4, true) < high
-        )
-          throw new Error("Query graph does not enclose shared meshlet");
-        geometry?.setFloat32(queryCursor * 32 + 4 + axis * 4, low, true);
-        geometry?.setFloat32(queryCursor * 32 + 16 + axis * 4, high, true);
+      const lo0 = page.getFloat32(at + M.bboxMin, true);
+      const hi0 = page.getFloat32(at + M.bboxMax, true);
+      const lo1 = page.getFloat32(at + M.bboxMin + 4, true);
+      const hi1 = page.getFloat32(at + M.bboxMax + 4, true);
+      const lo2 = page.getFloat32(at + M.bboxMin + 8, true);
+      const hi2 = page.getFloat32(at + M.bboxMax + 8, true);
+      if (
+        !Number.isFinite(lo0) || !Number.isFinite(hi0) || lo0 > hi0 || gMin0 > lo0 || gMax0 < hi0 ||
+        !Number.isFinite(lo1) || !Number.isFinite(hi1) || lo1 > hi1 || gMin1 > lo1 || gMax1 < hi1 ||
+        !Number.isFinite(lo2) || !Number.isFinite(hi2) || lo2 > hi2 || gMin2 > lo2 || gMax2 < hi2
+      ) {
+        throw new Error("Query graph does not enclose shared meshlet");
+      }
+      if (geometry !== undefined) {
+        const gOff = queryCursor * 32;
+        geometry.setFloat32(gOff + 4, lo0, true);
+        geometry.setFloat32(gOff + 8, lo1, true);
+        geometry.setFloat32(gOff + 12, lo2, true);
+        geometry.setFloat32(gOff + 16, hi0, true);
+        geometry.setFloat32(gOff + 20, hi1, true);
+        geometry.setFloat32(gOff + 24, hi2, true);
       }
       queryCursor++;
       triangleCount += meshletTriangles;
@@ -234,12 +258,6 @@ export function prepareProductResidentAttributes(
       if (refineGroupId !== 0xffffffff) {
         refineEdges.push(refineGroupId, group);
       }
-      // Local indices and vertex values are not rescanned here. Every page that
-      // reaches this point is content-authenticated (encoded block SHA-256 against
-      // the Product directory, or a decoded SHA-256), and those exact bytes passed
-      // the cook's ValidateOegPackV4File: local indices below vertexCount, finite
-      // positions inside meshlet, group and query bounds, finite half-float UVs.
-      // validateDecodedPage still bounds every local index on the decode path.
     }
   }
   if (pageRecord.groupCount === 0) {

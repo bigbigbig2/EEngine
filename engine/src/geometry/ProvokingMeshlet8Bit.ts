@@ -268,3 +268,215 @@ export function writeProvokingMeshletTables(
   }
   return cursor - byteOffset;
 }
+
+// Reusable per-thread scratch arrays for zero-allocation single-pass provoking encoding (V5 clusters <= 128V/128T).
+const PROV_VALENCE = new Int32Array(128);
+const PROV_USED = new Uint8Array(128);
+const PROV_SHARED = new Int16Array(128);
+const PROV_REORDER = new Uint8Array(256);
+
+/**
+ * Zero-allocation single-pass ProvokingMeshlet8Bit encoder that writes directly into the GPU upload
+ * `Uint32Array` buffer:
+ *   - `dstU32[dstWordOffset .. dstWordOffset + triangleCount - 1]`: `(p0 | p1<<8 | p2<<16 | rot<<24)`
+ *   - `dstU32[dstWordOffset + triangleCount .. + secWords - 1]`: packed `(s1, s2)` pairs (2 tris/word)
+ *   - `dstU32[... .. + reorderWords - 1]`: packed 8-bit `slot -> orig_v` reorder table (4 slots/word)
+ *
+ * Bit-for-bit identical to `generateProvokingMeshlet8Bit` + 4B/tri pack + `writeProvokingMeshletTables`.
+ * Returns the number of extra u32 words appended after the `triangleCount` triangle words.
+ */
+export function encodeProvokingMeshlet8BitDirect(
+  triangles: Uint8Array,
+  triByteOffset: number,
+  triangleCount: number,
+  vertexCount: number,
+  dstU32: Uint32Array,
+  dstWordOffset: number
+): number {
+  if (
+    !Number.isInteger(triangleCount) ||
+    triangleCount < 1 ||
+    triangleCount > 128 ||
+    !Number.isInteger(vertexCount) ||
+    vertexCount < 1 ||
+    vertexCount > 128 ||
+    triByteOffset < 0 ||
+    triByteOffset + triangleCount * 3 > triangles.length
+  ) {
+    throw new RangeError(
+      `ProvokingMeshlet8Bit requires 1..128 triangles and 1..128 vertices (got T=${triangleCount}, V=${vertexCount})`
+    );
+  }
+
+  for (let v = 0; v < vertexCount; v++) {
+    PROV_VALENCE[v] = 0;
+    PROV_USED[v] = 0;
+    PROV_SHARED[v] = -1;
+  }
+
+  let src = triByteOffset;
+  for (let t = 0; t < triangleCount; t++, src += 3) {
+    const a = triangles[src]!;
+    const b = triangles[src + 1]!;
+    const c = triangles[src + 2]!;
+    if (a >= vertexCount || b >= vertexCount || c >= vertexCount) {
+      throw new RangeError(`Meshlet triangle ${t} index out of [0, ${vertexCount}) bounds`);
+    }
+    PROV_VALENCE[a]! += 1;
+    PROV_VALENCE[b]! += 1;
+    PROV_VALENCE[c]! += 1;
+  }
+
+  // Pass 1: lowest-valence CCW rotation written directly as 4 B/tri upload words.
+  src = triByteOffset;
+  for (let t = 0; t < triangleCount; t++, src += 3) {
+    const a = triangles[src]!;
+    const b = triangles[src + 1]!;
+    const c = triangles[src + 2]!;
+
+    let bestRot = -1;
+    let bestVal = 0x7fffffff;
+    if (PROV_USED[a] === 0 && PROV_VALENCE[a]! < bestVal) {
+      bestVal = PROV_VALENCE[a]!;
+      bestRot = 0;
+    }
+    if (PROV_USED[b] === 0 && PROV_VALENCE[b]! < bestVal) {
+      bestVal = PROV_VALENCE[b]!;
+      bestRot = 1;
+    }
+    if (PROV_USED[c] === 0 && PROV_VALENCE[c]! < bestVal) {
+      bestVal = PROV_VALENCE[c]!;
+      bestRot = 2;
+    }
+    PROV_VALENCE[a]! -= 1;
+    PROV_VALENCE[b]! -= 1;
+    PROV_VALENCE[c]! -= 1;
+
+    let p0: number;
+    let p1: number;
+    let p2: number;
+    let rot: number;
+    if (bestRot === 0) {
+      p0 = a;
+      p1 = b;
+      p2 = c;
+      rot = 0;
+      PROV_USED[p0] = 1;
+    } else if (bestRot === 1) {
+      p0 = b;
+      p1 = c;
+      p2 = a;
+      rot = 1;
+      PROV_USED[p0] = 1;
+    } else if (bestRot === 2) {
+      p0 = c;
+      p1 = a;
+      p2 = b;
+      rot = 2;
+      PROV_USED[p0] = 1;
+    } else {
+      p0 = a;
+      p1 = b;
+      p2 = c;
+      rot = 0;
+    }
+
+    dstU32[dstWordOffset + t] = (p0 | (p1 << 8) | (p2 << 16) | (rot << 24)) >>> 0;
+    PROV_REORDER[t] = p0;
+    if (PROV_SHARED[p0]! < 0) {
+      PROV_SHARED[p0] = t;
+    }
+  }
+
+  // Pass 2: resolve secondary slots directly from the already-written rotated triangle words.
+  let nextSlot = triangleCount;
+  const secWordBase = dstWordOffset + triangleCount;
+  let pendingLo = 0;
+  for (let t = 0; t < triangleCount; t++) {
+    const triWord = dstU32[dstWordOffset + t]!;
+    const v1 = (triWord >>> 8) & 0xff;
+    const v2 = (triWord >>> 16) & 0xff;
+    let s1 = PROV_SHARED[v1]!;
+    if (s1 < 0) {
+      if (nextSlot >= 256) {
+        throw new RangeError(`ProvokingMeshlet8Bit slot overflow (${nextSlot} >= 256)`);
+      }
+      s1 = nextSlot++;
+      PROV_REORDER[s1] = v1;
+      PROV_SHARED[v1] = s1;
+    }
+    let s2 = PROV_SHARED[v2]!;
+    if (s2 < 0) {
+      if (nextSlot >= 256) {
+        throw new RangeError(`ProvokingMeshlet8Bit slot overflow (${nextSlot} >= 256)`);
+      }
+      s2 = nextSlot++;
+      PROV_REORDER[s2] = v2;
+      PROV_SHARED[v2] = s2;
+    }
+    const pair = (s1 & 0xff) | ((s2 & 0xff) << 8);
+    if ((t & 1) === 0) {
+      pendingLo = pair;
+    } else {
+      dstU32[secWordBase + (t >>> 1)] = (pendingLo | (pair << 16)) >>> 0;
+    }
+  }
+  if ((triangleCount & 1) !== 0) {
+    dstU32[secWordBase + (triangleCount >>> 1)] = pendingLo >>> 0;
+  }
+
+  const secWords = (triangleCount + 1) >>> 1;
+  const reorderWordBase = secWordBase + secWords;
+  const reorderWords = (nextSlot + 3) >>> 2;
+  const reorderEnd = reorderWords << 2;
+  for (let i = nextSlot; i < reorderEnd; i++) {
+    PROV_REORDER[i] = 0;
+  }
+  for (let w = 0; w < reorderWords; w++) {
+    const i = w << 2;
+    dstU32[reorderWordBase + w] =
+      (PROV_REORDER[i]! |
+        (PROV_REORDER[i + 1]! << 8) |
+        (PROV_REORDER[i + 2]! << 16) |
+        (PROV_REORDER[i + 3]! << 24)) >>>
+      0;
+  }
+  return secWords + reorderWords;
+}
+
+/**
+ * Unpacks compact offline-baked 3 B/tri rotated indices + 2-bit rotation codes into aligned 4 B/tri
+ * GPU upload words (`i0 | i1<<8 | i2<<16 | rot<<24`) in 4-triangle unrolled groups with zero allocations.
+ */
+export function packOfflineProvokingTrianglesU32(
+  pageU8: Uint8Array,
+  rotTriOffset: number,
+  rotCodesOffset: number,
+  triangleCount: number,
+  dstU32: Uint32Array,
+  dstWordOffset: number
+): void {
+  const t4 = triangleCount & ~3;
+  let src = rotTriOffset;
+  let dst = dstWordOffset;
+  let rotIdx = rotCodesOffset;
+  for (let t = 0; t < t4; t += 4) {
+    const rb = pageU8[rotIdx++]!;
+    dstU32[dst++] = (pageU8[src]! | (pageU8[src + 1]! << 8) | (pageU8[src + 2]! << 16) | ((rb & 3) << 24)) >>> 0;
+    dstU32[dst++] =
+      (pageU8[src + 3]! | (pageU8[src + 4]! << 8) | (pageU8[src + 5]! << 16) | (((rb >>> 2) & 3) << 24)) >>> 0;
+    dstU32[dst++] =
+      (pageU8[src + 6]! | (pageU8[src + 7]! << 8) | (pageU8[src + 8]! << 16) | (((rb >>> 4) & 3) << 24)) >>> 0;
+    dstU32[dst++] =
+      (pageU8[src + 9]! | (pageU8[src + 10]! << 8) | (pageU8[src + 11]! << 16) | (((rb >>> 6) & 3) << 24)) >>> 0;
+    src += 12;
+  }
+  if (t4 < triangleCount) {
+    const rb = pageU8[rotIdx]!;
+    for (let t = t4; t < triangleCount; t++) {
+      const rot = (rb >>> ((t & 3) * 2)) & 3;
+      dstU32[dst++] = (pageU8[src]! | (pageU8[src + 1]! << 8) | (pageU8[src + 2]! << 16) | (rot << 24)) >>> 0;
+      src += 3;
+    }
+  }
+}

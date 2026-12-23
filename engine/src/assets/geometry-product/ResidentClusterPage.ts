@@ -1,12 +1,9 @@
-import { decodeGroupHeaderV4 } from "../GeometryAbiV4.js";
 import {
-  decodeMeshletHeaderV5,
-  decodeMeshletPositionsV5,
-  decodeVertexFormatV5,
+  cachedVertexFormatV5,
   geometryMeshletVertexBytesV5,
   GEOMETRY_V5_MESHLET_FLAGS,
   GEOMETRY_V5_MESHLET_HEADER_BYTES,
-  GEOMETRY_V5_MESHLET_LAYOUT
+  GEOMETRY_V5_MESHLET_LAYOUT as M
 } from "../GeometryAbiV5.js";
 import {
   geometryControlIndex,
@@ -20,12 +17,9 @@ import {
 } from "./GeometryQueryProduct.js";
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import {
-  generateProvokingMeshlet8Bit,
-  inspectOfflineProvokingMeshlet8Bit,
-  provokingMeshletExtraWords,
-  writeProvokingMeshletTables,
-  type OfflineProvokingMeshletSlice,
-  type ProvokingMeshlet8Bit
+  encodeProvokingMeshlet8BitDirect,
+  packOfflineProvokingTrianglesU32,
+  provokingMeshletExtraWords
 } from "../../geometry/ProvokingMeshlet8Bit.js";
 import {
   COLD_CLUSTER_META_WORDS,
@@ -41,15 +35,27 @@ import {
   residentClusterFormat
 } from "../../gpu/ResidentClusterAbi.js";
 
-/** decodeMeshletPositionsV5 yields interleaved xyz; the cone fit consumes SoA. */
-function residentSoAPositions(xyz: Float32Array, count: number): Float32Array {
-  const soa = new Float32Array(count * 3);
-  for (let i = 0; i < count; i++) {
-    soa[i] = xyz[i * 3]!;
-    soa[count + i] = xyz[i * 3 + 1]!;
-    soa[count * 2 + i] = xyz[i * 3 + 2]!;
-  }
-  return soa;
+// Reusable per-thread scratch buffers for single-pass conversion into GPU upload layout
+// (0 intermediate provoking/position/header heap allocations; sliced to exact length on return).
+const CONE_POS_SCRATCH = new Float32Array(128 * 3);
+let repackScratchBuf = new ArrayBuffer(512 * 1024);
+let repackScratchU8 = new Uint8Array(repackScratchBuf);
+let repackScratchU32 = new Uint32Array(repackScratchBuf);
+let repackScratchF32 = new Float32Array(repackScratchBuf);
+let repackScratchView = new DataView(repackScratchBuf);
+
+function ensureRepackScratch(requiredBytes: number): void {
+  if (requiredBytes <= repackScratchBuf.byteLength) return;
+  let nextBytes = repackScratchBuf.byteLength;
+  while (nextBytes < requiredBytes) nextBytes *= 2;
+  const nextBuf = new ArrayBuffer(nextBytes);
+  const nextU8 = new Uint8Array(nextBuf);
+  nextU8.set(repackScratchU8);
+  repackScratchBuf = nextBuf;
+  repackScratchU8 = nextU8;
+  repackScratchU32 = new Uint32Array(nextBuf);
+  repackScratchF32 = new Float32Array(nextBuf);
+  repackScratchView = new DataView(nextBuf);
 }
 
 export interface ResidentClusterPageProvokingStats {
@@ -88,11 +94,6 @@ export function geometryPageRepackedBoundBytes(
     descriptor.groupDirectory.byteOffset,
     descriptor.groupDirectory.byteLength
   );
-  const formats = new DataView(
-    descriptor.vertexFormats.buffer,
-    descriptor.vertexFormats.byteOffset,
-    descriptor.vertexFormats.byteLength
-  );
   const page = new DataView(descriptor.pageRecords.buffer, descriptor.pageRecords.byteOffset + pageId * 32, 32);
   const first = page.getUint32(16, true);
   const groups = page.getUint32(20, true);
@@ -102,7 +103,7 @@ export function geometryPageRepackedBoundBytes(
     const begin = control.view.getUint32(at + 8, true);
     const count = control.view.getUint32(at + 12, true);
     const formatId = control.view.getUint32(at + 16, true);
-    const format = decodeVertexFormatV5(formats, formatId * 16);
+    const format = cachedVertexFormatV5(descriptor.vertexFormats, formatId);
     const stdAttrStrideBytes = residentAosStrideWords(residentAosStrideCode(format.attributeMask, false)) * 4;
     const wideAttrStrideBytes = residentAosStrideWords(residentAosStrideCode(format.attributeMask, true)) * 4;
     const rawGroupBytes = directory.getUint32(group * 16 + 8, true);
@@ -168,19 +169,34 @@ export async function prepareResidentClusterPage(
   bytes: ArrayBuffer,
   options?: { readonly skipProvoking?: boolean; readonly queryBytes?: ArrayBuffer }
 ): Promise<ResidentClusterPage> {
+  return prepareResidentClusterPageSync(descriptor, pageId, bytes, options);
+}
+
+/**
+ * Synchronous single-pass page conversion directly into the GPU upload layout (R1.09).
+ * Preserves the compact wire format (3 B/tri + 2-bit rotCodes / raw 3 B/tri) and eliminates:
+ *   - Pass 1/Pass 2 redundant group/meshlet/format decoding and per-meshlet provoking arrays
+ *   - Second vertex position decode + SoA transpose for backface cone computation
+ *   - Per-field DataView reads/writes on aligned V5 vertex/attribute/triangle streams
+ */
+export function prepareResidentClusterPageSync(
+  descriptor: GeometryProductDescriptorV1,
+  pageId: number,
+  bytes: ArrayBuffer,
+  options?: { readonly skipProvoking?: boolean; readonly queryBytes?: ArrayBuffer }
+): ResidentClusterPage {
   const control = geometryControlIndex(descriptor);
   const directory = new DataView(
     descriptor.groupDirectory.buffer,
     descriptor.groupDirectory.byteOffset,
     descriptor.groupDirectory.byteLength
   );
-  const formats = new DataView(
-    descriptor.vertexFormats.buffer,
-    descriptor.vertexFormats.byteOffset,
-    descriptor.vertexFormats.byteLength
-  );
   const page = new DataView(bytes);
   const pageU8 = new Uint8Array(bytes);
+  const alignedPage = (bytes.byteLength & 3) === 0;
+  const pageU32 = alignedPage ? new Uint32Array(bytes) : undefined;
+  const pageU16 = alignedPage ? new Uint16Array(bytes) : undefined;
+  const pageI16 = alignedPage ? new Int16Array(bytes) : undefined;
   const pageRecord = new DataView(
     descriptor.pageRecords.buffer,
     descriptor.pageRecords.byteOffset + pageId * 32,
@@ -195,176 +211,122 @@ export async function prepareResidentClusterPage(
     count += control.view.getUint32(control.groups + (first + local) * 80 + 12, true);
   }
 
-  // Pass 1: Compute exact repacked AoS buffer byte length across all groups in this page.
   const repackedGroupOffsets = new Uint32Array(groups);
   const repackedGroupBytes = new Uint32Array(groups);
-  const provokingByCluster: Array<ProvokingMeshlet8Bit | undefined> = [];
-  const offlineProvokingByCluster: Array<OfflineProvokingMeshletSlice | undefined> = [];
   const skipProvoking = options?.skipProvoking === true;
   let offlineClusters = 0;
   let runtimeClusters = 0;
   let skippedClusters = 0;
   let runtimeProvokingMs = 0;
   let totalRepackedBytes = 0;
-  for (let localGroup = 0; localGroup < groups; localGroup++) {
-    const group = first + localGroup;
-    const offset = directory.getUint32(group * 16 + 4, true);
-    const header = decodeGroupHeaderV4(page, offset);
-    const format = decodeVertexFormatV5(formats, header.vertexFormatId * 16);
-    repackedGroupOffsets[localGroup] = totalRepackedBytes;
-    let groupCursor = header.meshletHeaderOffset + header.meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES;
-    groupCursor = Math.ceil(groupCursor / 4) * 4;
-    for (let local = 0; local < header.meshletCount; local++) {
-      const cluster = decodeMeshletHeaderV5(
-        page,
-        offset + header.meshletHeaderOffset + local * GEOMETRY_V5_MESHLET_HEADER_BYTES
-      );
-      const wide = (cluster.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
-      const attrStrideBytes = residentAosStrideWords(residentAosStrideCode(format.attributeMask, wide)) * 4;
-      const posBytes = cluster.vertexCount * (wide ? 12 : 8);
-      const attrBytes = cluster.vertexCount * attrStrideBytes;
-      const triBytes = cluster.triangleCount * 4;
-      const srcTriBase = offset + cluster.triangleByteOffset;
-      let provoking: ProvokingMeshlet8Bit | undefined;
-      let offlineProvoking: OfflineProvokingMeshletSlice | undefined;
-      if (skipProvoking) {
-        skippedClusters++;
-      } else if (
-        cluster.vertexCount >= 1 &&
-        cluster.vertexCount <= 128 &&
-        cluster.triangleCount >= 1 &&
-        cluster.triangleCount <= 128
-      ) {
-        const hasOfflineFlag = (cluster.flags & GEOMETRY_V5_MESHLET_FLAGS.provoking8Bit) !== 0;
-        if (hasOfflineFlag) {
-          offlineProvoking = inspectOfflineProvokingMeshlet8Bit(
-            page,
-            srcTriBase,
-            cluster.triangleCount,
-            cluster.vertexCount,
-            Math.min(bytes.byteLength, offset + header.vertexDataOffset)
-          );
-        }
-        if (offlineProvoking !== undefined) {
-          offlineClusters++;
-        } else if (srcTriBase + cluster.triangleCount * 3 <= bytes.byteLength) {
-          const t0 = performance.now();
-          const triSlice = new Uint8Array(bytes, srcTriBase, cluster.triangleCount * 3);
-          provoking = generateProvokingMeshlet8Bit(triSlice, cluster.triangleCount, cluster.vertexCount);
-          runtimeProvokingMs += performance.now() - t0;
-          runtimeClusters++;
-        }
-      }
-      provokingByCluster.push(provoking);
-      offlineProvokingByCluster.push(offlineProvoking);
-      const provokingBytes = offlineProvoking
-        ? offlineProvoking.tablesByteLength
-        : provoking
-          ? provokingMeshletExtraWords(provoking.triangleCount, provoking.totalSlots) * 4
-          : 0;
-      groupCursor += posBytes + attrBytes + triBytes + provokingBytes;
-    }
-    const alignedGroupBytes = Math.ceil(groupCursor / 16) * 16;
-    repackedGroupBytes[localGroup] = alignedGroupBytes;
-    totalRepackedBytes += alignedGroupBytes;
-  }
-  totalRepackedBytes = Math.max(16, Math.ceil(totalRepackedBytes / 16) * 16);
-  const repackedBytes = new ArrayBuffer(totalRepackedBytes);
-  const repackedU8 = new Uint8Array(repackedBytes);
-  const repackedView = new DataView(repackedBytes);
 
   const rasterRows = new Uint32Array(count * HOT_RASTER_CLUSTER_WORDS);
-  const rasterView = new DataView(rasterRows.buffer);
+  const rasterI32 = new Int32Array(rasterRows.buffer);
+  const rasterF32 = new Float32Array(rasterRows.buffer);
   const cullRows = new Uint32Array(count * HOT_CULL_CLUSTER_WORDS);
-  const cullView = new DataView(cullRows.buffer);
+  const cullF32 = new Float32Array(cullRows.buffer);
   const coldRows = new Uint32Array(count * COLD_CLUSTER_META_WORDS);
   let cursor = 0;
 
-  // Precompute verified exact-leaf sequential original-triangle bases for VSM SW-OMM (ColdClusterMeta.reserved).
-  // Non-leaf LOD>0 clusters or clusters with non-sequential query remapping get 0xffffffff so VSM never indexes
-  // a wrong triangle in the LOD0 OMM sidecar (falls back cleanly to exact HW alpha-tested VSM rasterization).
-  const assetTriCursor = new Map<number, number>();
-  const clusterFirstTri = new Uint32Array(count);
+  // Exact-leaf sequential original-triangle bases for VSM SW-OMM (ColdClusterMeta.reserved),
+  // computed inline during the single group/meshlet pass.
+  const isOfflineNative = descriptor.producerKind === "offline-native";
+  let assetTriCursor: Map<number, number> | undefined;
   let queryPage: GeometryQueryPage | undefined;
   if (options?.queryBytes !== undefined) {
     queryPage = decodeGeometryQueryPage(descriptor, pageId, options.queryBytes);
-  }
-  {
-    let cIdx = 0;
-    for (let localGroup = 0; localGroup < groups; localGroup++) {
-      const group = first + localGroup;
-      const groupAt = control.groups + group * 80;
-      const assetId = control.view.getUint32(groupAt + 4, true);
-      const lodLevel = control.view.getUint32(groupAt + 20, true);
-      const clusterBegin = control.view.getUint32(groupAt + 8, true);
-      const mCount = control.view.getUint32(groupAt + 12, true);
-      for (let local = 0; local < mCount; local++, cIdx++) {
-        const clusterId = clusterBegin + local;
-        const clusterAt = control.clusters + clusterId * 16;
-        const refineGroupId = control.view.getUint32(clusterAt, true);
-        const tCnt = control.view.getUint32(clusterAt + 4, true) & 65535;
-        if (lodLevel === 0 && refineGroupId === 0xffffffff) {
-          if (queryPage !== undefined) {
-            const record = geometryQueryPageRecord(queryPage, clusterId);
-            const at = 64 + record * 20;
-            const primitiveMode = queryPage.view.getUint32(at + 4, true);
-            const base = queryPage.view.getUint32(at + 8, true);
-            clusterFirstTri[cIdx] = primitiveMode === 0 ? base : 0xffffffff;
-          } else if (descriptor.producerKind === "offline-native") {
-            clusterFirstTri[cIdx] = 0xffffffff;
-          } else {
-            const prev = assetTriCursor.get(assetId) ?? 0;
-            clusterFirstTri[cIdx] = prev;
-            assetTriCursor.set(assetId, prev + tCnt);
-          }
-        } else {
-          clusterFirstTri[cIdx] = 0xffffffff;
-        }
-      }
-    }
+  } else if (!isOfflineNative) {
+    assetTriCursor = new Map<number, number>();
   }
 
-  // Pass 2: Repack vertices + indices into aligned AoS streams and populate 3-stream cluster rows.
+  // Single fused pass: convert vertices + triangles + provoking tables directly into reusable scratch,
+  // fill SoA positions inline for backface cone computation, and populate 3-stream cluster rows.
   for (let localGroup = 0; localGroup < groups; localGroup++) {
     const group = first + localGroup;
     const groupAt = control.groups + group * 80;
     const srcGroupOffset = directory.getUint32(group * 16 + 4, true);
-    const dstGroupOffset = repackedGroupOffsets[localGroup]!;
-    const header = decodeGroupHeaderV4(page, srcGroupOffset);
-    const format = decodeVertexFormatV5(formats, header.vertexFormatId * 16);
+    const dstGroupOffset = totalRepackedBytes;
+    repackedGroupOffsets[localGroup] = dstGroupOffset;
+
+    const meshletCount = page.getUint16(srcGroupOffset + 44, true);
+    const vertexFormatId = page.getUint8(srcGroupOffset + 47);
+    const meshletHeaderOffset = page.getUint32(srcGroupOffset + 48, true);
+    const vertexDataOffset = page.getUint32(srcGroupOffset + 56, true);
+    const format = cachedVertexFormatV5(descriptor.vertexFormats, vertexFormatId);
     // Validate format contract via canonical validator.
     residentClusterFormat(format.attributeMask, format.tangentSignEncoding);
-    const headerEnd = header.meshletHeaderOffset + header.meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES;
-    repackedU8.set(pageU8.subarray(srcGroupOffset, srcGroupOffset + headerEnd), dstGroupOffset);
-    let relCursor = Math.ceil(headerEnd / 4) * 4;
-    const clusterBegin = control.view.getUint32(groupAt + 8, true);
-    const posScale = Math.pow(2, format.positionStepLog2);
-    const hasNormal = (format.attributeMask & 2) !== 0;
-    const hasTangent = (format.attributeMask & 4) !== 0;
-    const hasUv0 = (format.attributeMask & 8) !== 0;
-    const hasUv1 = (format.attributeMask & 16) !== 0;
-    const hasColor = (format.attributeMask & 32) !== 0;
 
-    for (let local = 0; local < header.meshletCount; local++, cursor++) {
-      const mHeaderRel = header.meshletHeaderOffset + local * GEOMETRY_V5_MESHLET_HEADER_BYTES;
-      const cluster = decodeMeshletHeaderV5(page, srcGroupOffset + mHeaderRel);
-      const n = cluster.vertexCount;
-      const tCount = cluster.triangleCount;
-      const wide = (cluster.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
-      const strideCode = residentAosStrideCode(format.attributeMask, wide);
+    const headerEnd = meshletHeaderOffset + meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES;
+    let relCursor = (headerEnd + 3) & ~3;
+    ensureRepackScratch(dstGroupOffset + relCursor + 16);
+    repackScratchU8.set(pageU8.subarray(srcGroupOffset, srcGroupOffset + headerEnd), dstGroupOffset);
+    if (relCursor > headerEnd) {
+      repackScratchU8.fill(0, dstGroupOffset + headerEnd, dstGroupOffset + relCursor);
+    }
+
+    const assetId = control.view.getUint32(groupAt + 4, true);
+    const clusterBegin = control.view.getUint32(groupAt + 8, true);
+    const lodLevel = control.view.getUint32(groupAt + 20, true);
+    const posScale = Math.pow(2, format.positionStepLog2);
+    const attrMask = format.attributeMask;
+    const hasNormal = (attrMask & 2) !== 0;
+    const hasTangent = (attrMask & 4) !== 0;
+    const hasUv0 = (attrMask & 8) !== 0;
+    const hasUv1 = (attrMask & 16) !== 0;
+    const hasColor = (attrMask & 32) !== 0;
+    const signEncoding = format.tangentSignEncoding;
+    const offlineLimit = Math.min(bytes.byteLength, srcGroupOffset + vertexDataOffset);
+
+    for (let local = 0; local < meshletCount; local++, cursor++) {
+      const mHeaderRel = meshletHeaderOffset + local * GEOMETRY_V5_MESHLET_HEADER_BYTES;
+      const mAt = srcGroupOffset + mHeaderRel;
+      const n = page.getUint8(mAt + M.vertexCount);
+      const tCount = page.getUint8(mAt + M.triangleCount);
+      const flags = page.getUint16(mAt + M.flags, true);
+      const vertexByteOffset = page.getUint32(mAt + M.vertexByteOffset, true);
+      const triangleByteOffset = page.getUint32(mAt + M.triangleByteOffset, true);
+      const refineGroupId = page.getUint32(mAt + M.refineGroupId, true);
+      const materialId = page.getUint32(mAt + M.materialId, true);
+      const originX = page.getInt32(mAt + M.positionOrigin, true);
+      const originY = page.getInt32(mAt + M.positionOrigin + 4, true);
+      const originZ = page.getInt32(mAt + M.positionOrigin + 8, true);
+
+      const wide = (flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
+      const strideCode = residentAosStrideCode(attrMask, wide);
       const attrStrideWords = residentAosStrideWords(strideCode);
       const attrStrideBytes = attrStrideWords * 4;
-      const srcVertexBase = srcGroupOffset + cluster.vertexByteOffset;
-      const srcTriangleBase = srcGroupOffset + cluster.triangleByteOffset;
+      const srcVertexBase = srcGroupOffset + vertexByteOffset;
+      const srcTriangleBase = srcGroupOffset + triangleByteOffset;
+      const hasTriSpan = srcTriangleBase + tCount * 3 <= bytes.byteLength;
 
-      const provoking = provokingByCluster[cursor];
-      const offlineProvoking = offlineProvokingByCluster[cursor];
-      const hasProvoking = offlineProvoking !== undefined || provoking !== undefined;
-      const provokingBytes = offlineProvoking
-        ? offlineProvoking.tablesByteLength
-        : provoking
-          ? provokingMeshletExtraWords(provoking.triangleCount, provoking.totalSlots) * 4
-          : 0;
+      // Check whether offline-baked ProvokingMeshlet8Bit tables are present (zero-alloc header inspect).
+      let offlineValid = false;
+      let offlineTablesOffset = 0;
+      let offlineTablesBytes = 0;
+      let offlineRotCodesOffset = 0;
+      const canProvoke = !skipProvoking && n >= 1 && n <= 128 && tCount >= 1 && tCount <= 128;
+      if (skipProvoking) {
+        skippedClusters++;
+      } else if (canProvoke && (flags & GEOMETRY_V5_MESHLET_FLAGS.provoking8Bit) !== 0) {
+        const rotTriBytes = ((tCount * 3 + 3) >>> 2) * 4;
+        const pHdrOff = srcTriangleBase + rotTriBytes;
+        if (pHdrOff + 4 <= offlineLimit) {
+          const totalSlots = page.getUint32(pHdrOff, true) & 0xffff;
+          if (totalSlots >= tCount && totalSlots <= 256) {
+            const tablesOff = pHdrOff + 4;
+            const tablesLen = provokingMeshletExtraWords(tCount, totalSlots) * 4;
+            const rotOff = tablesOff + tablesLen;
+            const rotBytes = ((tCount + 15) >>> 4) * 4;
+            if (rotOff + rotBytes <= offlineLimit) {
+              offlineValid = true;
+              offlineTablesOffset = tablesOff;
+              offlineTablesBytes = tablesLen;
+              offlineRotCodesOffset = rotOff;
+            }
+          }
+        }
+      }
+
       const posRel = relCursor;
       const posAbs = dstGroupOffset + posRel;
       const posBytes = n * (wide ? 12 : 8);
@@ -374,116 +336,207 @@ export async function prepareResidentClusterPage(
       const triRel = attrRel + attrBytes;
       const triAbs = dstGroupOffset + triRel;
       const triBytes = tCount * 4;
-      relCursor = triRel + triBytes + provokingBytes;
+      const maxProvokingBytes = offlineValid
+        ? offlineTablesBytes
+        : canProvoke && hasTriSpan
+          ? provokingMeshletExtraWords(tCount, Math.min(255, tCount + n)) * 4
+          : 0;
+      ensureRepackScratch(triAbs + triBytes + maxProvokingBytes + 16);
 
       // Patch repacked V5 meshlet header so GiSceneQuery/gi_exact_leaf reads the aligned AoS streams.
-      repackedView.setUint32(dstGroupOffset + mHeaderRel + GEOMETRY_V5_MESHLET_LAYOUT.vertexByteOffset, posRel, true);
-      repackedView.setUint32(dstGroupOffset + mHeaderRel + GEOMETRY_V5_MESHLET_LAYOUT.triangleByteOffset, triRel, true);
+      const dstHdrOff = dstGroupOffset + mHeaderRel;
+      if ((dstHdrOff & 3) === 0) {
+        const dstHdrWord = dstHdrOff >>> 2;
+        repackScratchU32[dstHdrWord + (M.vertexByteOffset >>> 2)] = posRel;
+        repackScratchU32[dstHdrWord + (M.triangleByteOffset >>> 2)] = triRel;
+      } else {
+        repackScratchView.setUint32(dstHdrOff + M.vertexByteOffset, posRel, true);
+        repackScratchView.setUint32(dstHdrOff + M.triangleByteOffset, triRel, true);
+      }
 
-      // Repack positions (8 B/v standard u16x3 + bit16 tangent sign, or 12 B/v wide u32x3).
+      // Repack positions (8 B/v standard u16x3 + bit16 tangent sign, or 12 B/v wide u32x3)
+      // and attributes into aligned AoS words while filling SoA positions for backface cone fit.
       const srcZBase = srcVertexBase + format.positionZOffset * n;
-      const srcHighBase =
-        srcVertexBase +
-        n * format.streamBytesPerVertex +
-        (format.tangentSignEncoding === 1 ? Math.ceil(n / 8) : 0);
+      const srcSignBitBase = srcVertexBase + n * format.streamBytesPerVertex;
+      const srcHighBase = srcSignBitBase + (signEncoding === 1 ? ((n + 7) >>> 3) : 0);
       const srcNormalBase = srcVertexBase + format.normalOffset * n;
       const srcTangentBase = srcVertexBase + format.tangentOffset * n;
       const srcUv0Base = srcVertexBase + format.uv0Offset * n;
       const srcUv1Base = srcVertexBase + format.uv1Offset * n;
       const srcColorBase = srcVertexBase + format.colorOffset * n;
-      const srcSignBitBase = srcVertexBase + n * format.streamBytesPerVertex;
       const srcSignI16Base = srcVertexBase + (format.positionZOffset + 2) * n;
 
-      for (let v = 0; v < n; v++) {
-        const xyWord = page.getUint32(srcVertexBase + v * 4, true);
-        const zLow = page.getUint16(srcZBase + v * 2, true);
-        let tangentSign = 1.0;
-        if (hasTangent) {
-          if (format.tangentSignEncoding === 1) {
-            const bit = (page.getUint8(srcSignBitBase + (v >>> 3)) >>> (v & 7)) & 1;
-            tangentSign = bit !== 0 ? -1.0 : 1.0;
+      const canComputeCone =
+        hasTriSpan &&
+        n >= 3 &&
+        tCount >= 1 &&
+        srcVertexBase + geometryMeshletVertexBytesV5(n, format, wide) <= bytes.byteLength;
+      const conePos = canComputeCone ? (n <= 128 ? CONE_POS_SCRATCH : new Float32Array(n * 3)) : undefined;
+      const coneY = n;
+      const coneZ = n * 2;
+      const alignedSrc = pageU32 !== undefined && (srcVertexBase & 3) === 0;
+      const dstU32 = repackScratchU32;
+      const dstF32 = repackScratchF32;
+      let posWord = posAbs >>> 2;
+      let attrWord = attrAbs >>> 2;
+
+      if (alignedSrc) {
+        const xyW = srcVertexBase >>> 2;
+        const zH = srcZBase >>> 1;
+        const normW = srcNormalBase >>> 2;
+        const tangW = srcTangentBase >>> 2;
+        const uv0W = srcUv0Base >>> 2;
+        const uv1W = srcUv1Base >>> 2;
+        const colW = srcColorBase >>> 2;
+        const signI16H = srcSignI16Base >>> 1;
+        const u32 = pageU32;
+        const u16 = pageU16!;
+        const i16 = pageI16!;
+
+        for (let v = 0; v < n; v++) {
+          const xyWord = u32[xyW + v]!;
+          const zLow = u16[zH + v]!;
+          let tangentSign = 1.0;
+          if (hasTangent) {
+            if (signEncoding === 1) {
+              tangentSign = ((pageU8[srcSignBitBase + (v >>> 3)]! >>> (v & 7)) & 1) !== 0 ? -1.0 : 1.0;
+            } else {
+              const s = i16[signI16H + v]! / 32767.0;
+              tangentSign = s < -1.0 ? -1.0 : s;
+            }
+          }
+          if (wide) {
+            const hBase = srcHighBase + v * 6;
+            const hXy = page.getUint32(hBase, true);
+            const hZ = page.getUint16(hBase + 4, true);
+            const x = ((xyWord & 0xffff) | ((hXy & 0xffff) << 16)) >>> 0;
+            const y = ((xyWord >>> 16) | (hXy & 0xffff0000)) >>> 0;
+            const z = (zLow | (hZ << 16)) >>> 0;
+            dstU32[posWord++] = x;
+            dstU32[posWord++] = y;
+            dstU32[posWord++] = z;
+            if (conePos !== undefined) {
+              conePos[v] = (originX + x) * posScale;
+              conePos[coneY + v] = (originY + y) * posScale;
+              conePos[coneZ + v] = (originZ + z) * posScale;
+            }
           } else {
-            tangentSign = Math.max(-1.0, page.getInt16(srcSignI16Base + v * 2, true) / 32767.0);
+            dstU32[posWord++] = xyWord;
+            dstU32[posWord++] = (zLow | (tangentSign < 0 ? 0x10000 : 0)) >>> 0;
+            if (conePos !== undefined) {
+              conePos[v] = (originX + (xyWord & 0xffff)) * posScale;
+              conePos[coneY + v] = (originY + (xyWord >>> 16)) * posScale;
+              conePos[coneZ + v] = (originZ + zLow) * posScale;
+            }
+          }
+
+          if (attrStrideWords !== 0) {
+            const normalWord = hasNormal ? u32[normW + v]! : 0;
+            const uv0Word = hasUv0 ? u32[uv0W + v]! : 0;
+            if (strideCode === RESIDENT_AOS_STRIDE_8B) {
+              dstU32[attrWord++] = normalWord;
+              dstU32[attrWord++] = uv0Word;
+            } else {
+              dstU32[attrWord++] = normalWord;
+              dstU32[attrWord++] = hasTangent ? u32[tangW + v]! : 0;
+              dstU32[attrWord++] = uv0Word;
+              if (strideCode === RESIDENT_AOS_STRIDE_24B) {
+                dstU32[attrWord++] = hasUv1 ? u32[uv1W + v]! : 0;
+                dstU32[attrWord++] = hasColor ? u32[colW + v]! : 0xffffffff;
+                dstF32[attrWord++] = tangentSign;
+              }
+            }
           }
         }
-        if (wide) {
-          const hBase = srcHighBase + v * 6;
-          const hXy = page.getUint32(hBase, true);
-          const hZ = page.getUint16(hBase + 4, true);
-          const x = ((xyWord & 0xffff) | ((hXy & 0xffff) << 16)) >>> 0;
-          const y = ((xyWord >>> 16) | (hXy & 0xffff0000)) >>> 0;
-          const z = (zLow | (hZ << 16)) >>> 0;
-          const pOff = posAbs + v * 12;
-          repackedView.setUint32(pOff, x, true);
-          repackedView.setUint32(pOff + 4, y, true);
-          repackedView.setUint32(pOff + 8, z, true);
-        } else {
-          const pOff = posAbs + v * 8;
-          repackedView.setUint32(pOff, xyWord, true);
-          repackedView.setUint32(pOff + 4, (zLow | (tangentSign < 0 ? 0x10000 : 0)) >>> 0, true);
-        }
-
-        if (attrStrideBytes > 0) {
-          const aOff = attrAbs + v * attrStrideBytes;
-          const normalWord = hasNormal ? page.getUint32(srcNormalBase + v * 4, true) : 0;
-          const uv0Word = hasUv0 ? page.getUint32(srcUv0Base + v * 4, true) : 0;
-          if (strideCode === RESIDENT_AOS_STRIDE_8B) {
-            repackedView.setUint32(aOff, normalWord, true);
-            repackedView.setUint32(aOff + 4, uv0Word, true);
+      } else {
+        for (let v = 0; v < n; v++) {
+          const xyWord = page.getUint32(srcVertexBase + v * 4, true);
+          const zLow = page.getUint16(srcZBase + v * 2, true);
+          let tangentSign = 1.0;
+          if (hasTangent) {
+            if (signEncoding === 1) {
+              tangentSign = ((pageU8[srcSignBitBase + (v >>> 3)]! >>> (v & 7)) & 1) !== 0 ? -1.0 : 1.0;
+            } else {
+              const s = page.getInt16(srcSignI16Base + v * 2, true) / 32767.0;
+              tangentSign = s < -1.0 ? -1.0 : s;
+            }
+          }
+          if (wide) {
+            const hBase = srcHighBase + v * 6;
+            const hXy = page.getUint32(hBase, true);
+            const hZ = page.getUint16(hBase + 4, true);
+            const x = ((xyWord & 0xffff) | ((hXy & 0xffff) << 16)) >>> 0;
+            const y = ((xyWord >>> 16) | (hXy & 0xffff0000)) >>> 0;
+            const z = (zLow | (hZ << 16)) >>> 0;
+            dstU32[posWord++] = x;
+            dstU32[posWord++] = y;
+            dstU32[posWord++] = z;
+            if (conePos !== undefined) {
+              conePos[v] = (originX + x) * posScale;
+              conePos[coneY + v] = (originY + y) * posScale;
+              conePos[coneZ + v] = (originZ + z) * posScale;
+            }
           } else {
-            const tangentWord = hasTangent ? page.getUint32(srcTangentBase + v * 4, true) : 0;
-            repackedView.setUint32(aOff, normalWord, true);
-            repackedView.setUint32(aOff + 4, tangentWord, true);
-            repackedView.setUint32(aOff + 8, uv0Word, true);
-            if (strideCode === RESIDENT_AOS_STRIDE_24B) {
-              const uv1Word = hasUv1 ? page.getUint32(srcUv1Base + v * 4, true) : 0;
-              const colorWord = hasColor ? page.getUint32(srcColorBase + v * 4, true) : 0xffffffff;
-              repackedView.setUint32(aOff + 12, uv1Word, true);
-              repackedView.setUint32(aOff + 16, colorWord, true);
-              repackedView.setFloat32(aOff + 20, tangentSign, true);
+            dstU32[posWord++] = xyWord;
+            dstU32[posWord++] = (zLow | (tangentSign < 0 ? 0x10000 : 0)) >>> 0;
+            if (conePos !== undefined) {
+              conePos[v] = (originX + (xyWord & 0xffff)) * posScale;
+              conePos[coneY + v] = (originY + (xyWord >>> 16)) * posScale;
+              conePos[coneZ + v] = (originZ + zLow) * posScale;
+            }
+          }
+
+          if (attrStrideWords !== 0) {
+            const normalWord = hasNormal ? page.getUint32(srcNormalBase + v * 4, true) : 0;
+            const uv0Word = hasUv0 ? page.getUint32(srcUv0Base + v * 4, true) : 0;
+            if (strideCode === RESIDENT_AOS_STRIDE_8B) {
+              dstU32[attrWord++] = normalWord;
+              dstU32[attrWord++] = uv0Word;
+            } else {
+              dstU32[attrWord++] = normalWord;
+              dstU32[attrWord++] = hasTangent ? page.getUint32(srcTangentBase + v * 4, true) : 0;
+              dstU32[attrWord++] = uv0Word;
+              if (strideCode === RESIDENT_AOS_STRIDE_24B) {
+                dstU32[attrWord++] = hasUv1 ? page.getUint32(srcUv1Base + v * 4, true) : 0;
+                dstU32[attrWord++] = hasColor ? page.getUint32(srcColorBase + v * 4, true) : 0xffffffff;
+                dstF32[attrWord++] = tangentSign;
+              }
             }
           }
         }
       }
 
-      // Repack 3 B/tri -> aligned 4 B/tri (v0 | v1<<8 | v2<<16 | rot<<24) using CCW-rotated provoking vertices
-      // (zero-CPU memcpy when offline-baked in GeometryCooker.cpp, Card G.4d / M1), followed directly by
-      // packed 8-bit secondary slots + slot8->orig_v reorder table.
-      const original =
-        srcTriangleBase + tCount * 3 <= bytes.byteLength
-          ? new Uint8Array(bytes, srcTriangleBase, tCount * 3)
-          : undefined;
-      if (offlineProvoking !== undefined) {
-        const rotSrc = pageU8;
-        const triOff = offlineProvoking.rotTriByteOffset;
-        const rotOff = offlineProvoking.rotCodesByteOffset;
-        for (let t = 0; t < tCount; t++) {
-          const i0 = rotSrc[triOff + t * 3]!;
-          const i1 = rotSrc[triOff + t * 3 + 1]!;
-          const i2 = rotSrc[triOff + t * 3 + 2]!;
-          const rot = (rotSrc[rotOff + (t >>> 2)]! >>> ((t & 3) * 2)) & 3;
-          repackedView.setUint32(triAbs + t * 4, (i0 | (i1 << 8) | (i2 << 16) | (rot << 24)) >>> 0, true);
-        }
-        repackedU8.set(
-          pageU8.subarray(
-            offlineProvoking.tablesByteOffset,
-            offlineProvoking.tablesByteOffset + offlineProvoking.tablesByteLength
-          ),
+      // Convert compact 3 B/tri (+ 2-bit rotCodes) directly into aligned 4 B/tri upload words + provoking tables in one pass.
+      const triWord = triAbs >>> 2;
+      let hasProvoking = false;
+      let provokingBytes = 0;
+      if (offlineValid) {
+        offlineClusters++;
+        hasProvoking = true;
+        provokingBytes = offlineTablesBytes;
+        packOfflineProvokingTrianglesU32(pageU8, srcTriangleBase, offlineRotCodesOffset, tCount, dstU32, triWord);
+        repackScratchU8.set(
+          pageU8.subarray(offlineTablesOffset, offlineTablesOffset + offlineTablesBytes),
           triAbs + triBytes
         );
+      } else if (canProvoke && hasTriSpan) {
+        const t0 = performance.now();
+        const extraWords = encodeProvokingMeshlet8BitDirect(pageU8, srcTriangleBase, tCount, n, dstU32, triWord);
+        runtimeProvokingMs += performance.now() - t0;
+        runtimeClusters++;
+        hasProvoking = true;
+        provokingBytes = extraWords * 4;
       } else {
-        const triSource = provoking ? provoking.rotatedTriangles : original;
-        for (let t = 0; t < tCount; t++) {
-          const i0 = triSource ? triSource[t * 3]! : 0;
-          const i1 = triSource ? triSource[t * 3 + 1]! : 0;
-          const i2 = triSource ? triSource[t * 3 + 2]! : 0;
-          const rot = provoking ? (provoking.rotations[t]! & 3) : 0;
-          repackedView.setUint32(triAbs + t * 4, (i0 | (i1 << 8) | (i2 << 16) | (rot << 24)) >>> 0, true);
-        }
-        if (provoking) {
-          writeProvokingMeshletTables(repackedView, triAbs + triBytes, provoking);
+        if (hasTriSpan) {
+          let srcT = srcTriangleBase;
+          for (let t = 0; t < tCount; t++, srcT += 3) {
+            dstU32[triWord + t] = (pageU8[srcT]! | (pageU8[srcT + 1]! << 8) | (pageU8[srcT + 2]! << 16)) >>> 0;
+          }
+        } else {
+          dstU32.fill(0, triWord, triWord + tCount);
         }
       }
+      relCursor = triRel + triBytes + provokingBytes;
 
       // Stream 1: HotRasterCluster (32 B = 8 words; payload word offset & bank patched on upload).
       const rAt = cursor * HOT_RASTER_CLUSTER_WORDS;
@@ -493,43 +546,77 @@ export async function prepareResidentClusterPage(
       rasterRows[rAt + 3] = packHotRasterCountsFormatFlags(
         n,
         tCount,
-        format.attributeMask,
+        attrMask,
         strideCode,
         0,
         wide,
         hasProvoking
       );
-      for (let axis = 0; axis < 3; axis++) {
-        rasterView.setInt32((rAt + 4 + axis) * 4, cluster.positionOrigin[axis]!, true);
-      }
-      rasterView.setFloat32((rAt + 7) * 4, posScale, true);
+      rasterI32[rAt + 4] = originX;
+      rasterI32[rAt + 5] = originY;
+      rasterI32[rAt + 6] = originZ;
+      rasterF32[rAt + 7] = posScale;
 
       // Stream 2: HotCullCluster (32 B = 8 words; refineGroupId inlined -> 0 bank reads in culling!).
       const cAt = cursor * HOT_CULL_CLUSTER_WORDS;
-      for (let axis = 0; axis < 3; axis++) {
-        cullView.setFloat32((cAt + axis) * 4, cluster.bboxMin[axis]!, true);
-        cullView.setFloat32((cAt + 4 + axis) * 4, cluster.bboxMax[axis]!, true);
-      }
+      cullF32[cAt] = page.getFloat32(mAt + M.bboxMin, true);
+      cullF32[cAt + 1] = page.getFloat32(mAt + M.bboxMin + 4, true);
+      cullF32[cAt + 2] = page.getFloat32(mAt + M.bboxMin + 8, true);
       cullRows[cAt + 3] =
-        original &&
-        srcVertexBase + geometryMeshletVertexBytesV5(n, format, wide) <= bytes.byteLength
-          ? computeResidentClusterCone(
-              residentSoAPositions(decodeMeshletPositionsV5(new DataView(bytes, srcGroupOffset), cluster, format), n),
-              n,
-              original,
-              tCount
-            )
-          : 0;
-      cullRows[cAt + 7] = cluster.refineGroupId >>> 0;
+        conePos !== undefined ? computeResidentClusterCone(conePos, n, pageU8, tCount, srcTriangleBase) : 0;
+      cullF32[cAt + 4] = page.getFloat32(mAt + M.bboxMax, true);
+      cullF32[cAt + 5] = page.getFloat32(mAt + M.bboxMax + 4, true);
+      cullF32[cAt + 6] = page.getFloat32(mAt + M.bboxMax + 8, true);
+      cullRows[cAt + 7] = refineGroupId >>> 0;
 
       // Stream 3: ColdClusterMeta (16 B = 4 words). Word 2 stores asset-relative LOD0 triangle start for multi-cluster VSM SW-OMM.
-      const mAt = cursor * COLD_CLUSTER_META_WORDS;
-      coldRows[mAt] = 0; // generation patched on heap allocate
-      coldRows[mAt + 1] = (clusterBegin + local) >>> 0;
-      coldRows[mAt + 2] = clusterFirstTri[cursor]! >>> 0;
-      coldRows[mAt + 3] = ((cluster.materialId & 0xffff) << 16) >>> 0; // low 16 bits product patched on allocate
+      const clusterId = clusterBegin + local;
+      let firstTri = 0xffffffff;
+      if (lodLevel === 0) {
+        const ctrlAt = control.clusters + clusterId * 16;
+        if (control.view.getUint32(ctrlAt, true) === 0xffffffff) {
+          if (queryPage !== undefined) {
+            const record = geometryQueryPageRecord(queryPage, clusterId);
+            const at = 64 + record * 20;
+            const primitiveMode = queryPage.view.getUint32(at + 4, true);
+            firstTri = primitiveMode === 0 ? queryPage.view.getUint32(at + 8, true) : 0xffffffff;
+          } else if (assetTriCursor !== undefined) {
+            const prev = assetTriCursor.get(assetId) ?? 0;
+            const ctrlTriCnt = control.view.getUint32(ctrlAt + 4, true) & 65535;
+            firstTri = prev;
+            assetTriCursor.set(assetId, prev + ctrlTriCnt);
+          }
+        }
+      }
+      const mAtCold = cursor * COLD_CLUSTER_META_WORDS;
+      coldRows[mAtCold] = 0; // generation patched on heap allocate
+      coldRows[mAtCold + 1] = clusterId >>> 0;
+      coldRows[mAtCold + 2] = firstTri >>> 0;
+      coldRows[mAtCold + 3] = ((materialId & 0xffff) << 16) >>> 0; // low 16 bits product patched on allocate
     }
+
+    const alignedGroupBytes = (relCursor + 15) & ~15;
+    if (alignedGroupBytes > relCursor) {
+      ensureRepackScratch(dstGroupOffset + alignedGroupBytes);
+      repackScratchU8.fill(0, dstGroupOffset + relCursor, dstGroupOffset + alignedGroupBytes);
+    }
+    repackedGroupBytes[localGroup] = alignedGroupBytes;
+    totalRepackedBytes += alignedGroupBytes;
   }
+
+  if (totalRepackedBytes < 16) {
+    ensureRepackScratch(16);
+    repackScratchU8.fill(0, totalRepackedBytes, 16);
+    totalRepackedBytes = 16;
+  } else {
+    const alignedTotal = (totalRepackedBytes + 15) & ~15;
+    if (alignedTotal > totalRepackedBytes) {
+      ensureRepackScratch(alignedTotal);
+      repackScratchU8.fill(0, totalRepackedBytes, alignedTotal);
+    }
+    totalRepackedBytes = alignedTotal;
+  }
+  const repackedBytes = repackScratchBuf.slice(0, totalRepackedBytes);
 
   return Object.freeze({
     rasterRows,
