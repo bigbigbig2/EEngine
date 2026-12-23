@@ -6,7 +6,7 @@ import {
   viewGeometryWideCounterAdd
 } from "../gpu/ViewGeometryAbi.js";
 import { VIRTUAL_GEOMETRY_PRODUCT_WGSL } from "./virtual_geometry_product.js";
-import { HIERARCHY_LOD_WGSL, hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
+import { hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
 import { HZB_FOOTPRINT_WGSL } from "./hzb_footprint.js";
 import { RESIDENT_CLUSTER_WGSL } from "../gpu/ResidentClusterAbi.js";
 import { GEOMETRY_PAGE_DEMAND_WGSL } from "../gpu/GeometryPageDemandAbiV1.js";
@@ -51,10 +51,6 @@ const DEFAULT_SELECTION_CAPS: Pick<
  * `selectGroupsLayout` 7 + `hzbLayout` 3 = 10).
  */
 export interface ViewGeometrySelectionOptions {
-  /** Include VSM shadow dirty-domain & shadow-texel LOD branches (default true). */
-  readonly shadowDomain?: boolean;
-  /** Include HZB occlusion & recovery rejection branches (default true). */
-  readonly hzbOcclusion?: boolean;
   /** Include isolated >12-level `traverse_deep_bvh_fallback` entry point (default true). */
   readonly includeDeepFallback?: boolean;
   /** Include `@workgroup_size(1)` prepare/finish indirect dispatch entry points (default true). */
@@ -214,8 +210,6 @@ export function viewGeometrySelectionWgsl(
   caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity"> = DEFAULT_SELECTION_CAPS,
   options: ViewGeometrySelectionOptions = {}
 ): string {
-  const shadowDomain = options.shadowDomain ?? true;
-  const hzbOcclusion = options.hzbOcclusion ?? true;
   const includeDeepFallback = options.includeDeepFallback ?? true;
   const includePrepareEntries = options.includePrepareEntries ?? true;
 
@@ -224,11 +218,11 @@ ${subgroupDirectivesWgsl(caps)}${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${VIRTUAL_GEOMETRY_PRODUCT_WGSL}
-${shadowDomain ? hierarchyShadowLodWgsl() : HIERARCHY_LOD_WGSL}
-${hzbOcclusion ? HZB_FOOTPRINT_WGSL : ""}
+${hierarchyShadowLodWgsl()}
+${HZB_FOOTPRINT_WGSL}
 ${RESIDENT_CLUSTER_WGSL}
 ${GEOMETRY_PAGE_DEMAND_WGSL}
-${shadowDomain ? SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(1) @binding(3)") : ""}
+${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(1) @binding(3)")}
 ${SELECTION_SETTINGS_AND_TASKS_WGSL}
 
 // Group 0: Traverse pipelines omit binding 3 (resident_heap); select_groups omits binding 9 (visible_slots).
@@ -352,16 +346,12 @@ fn selection_bounds_visible_precomputed(
     abs_t2 * extent.z +
     absolute * 0.0000019073486328125 +
     vec3f(wind_pad);
-${
-  shadowDomain
-    ? `  if (
+  if (
     view.orthographic.w != 0.0 &&
     !hierarchy_shadow_requested_layer(EEngineWorldSphere(world, length(radius)), static_only)
   ) {
     return false;
-  }`
-    : ""
-}
+  }
   for (var i = 0u; i < 6u; i++) {
     let plane = view.frustum_planes[i];
     let guard = (dot(abs(plane.xyz), abs(world)) + abs(plane.w)) * 0.0000019073486328125;
@@ -393,9 +383,6 @@ fn selection_cone_occluded(low: vec3f, high: vec3f, cone: u32, eye_obj: vec3f) -
   return dot(to_center, unpacked.xyz) >= unpacked.w * dist + radius + guard;
 }
 
-${
-  hzbOcclusion
-    ? /* wgsl */ `
 fn selection_hzb_clip_matrix(slot: u32, instance: EEngineFrameInstanceRecord, transform: mat4x4f) -> mat4x4f {
   if (selection.batch.w != 0u) {
     return view.world_to_clip * transform;
@@ -448,8 +435,6 @@ fn selection_occluded_clip(low: vec3f, high: vec3f, clip_mat: mat4x4f) -> bool {
     return false;
   }
   return nearest + 1e-6 < hzb_footprint_min_depth(hzb, clamped_min, clamped_max);
-}`
-    : ""
 }
 
 fn selection_group_word(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32) -> u32 {
@@ -537,9 +522,7 @@ fn evaluate_bvh_node_resolved(
     return vec3u(0u);
   }
   let transform = hot_instance_object_to_world(instance);
-${
-  shadowDomain
-    ? `  let shadow_mode = view.orthographic.w != 0.0;
+  let shadow_mode = view.orthographic.w != 0.0;
   let effective_sse = select(
     view.sse.x,
     view.sse.x * shadow_alpha_tested_lod_scale(),
@@ -551,11 +534,7 @@ ${
     let node_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.flags);
     node_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * node_shadow_wpo;
     node_static_only = node_shadow_wpo <= 0.0;
-  }`
-    : `  let effective_sse = view.sse.x;
-  let node_wind_pad = selection_wind_pad(instance.flags);
-  let node_static_only = false;`
-}
+  }
   if (!selection_bounds_visible(node.bounds_min, node.bounds_max, transform, node_wind_pad, node_static_only)) {
     return vec3u(0u);
   }
@@ -572,9 +551,7 @@ ${
   ) {
     return vec3u(0u);
   }
-${
-  hzbOcclusion
-    ? `  if (
+  if (
     (selection.batch.w != 0u || selection.reject.w != 0u) &&
     selection_wind_pad(instance.flags) <= 0.0 &&
     (selection.batch.w != 0u || hot_instance_motion_valid(instance)) &&
@@ -586,9 +563,7 @@ ${
     if (selection_reject(seed.x, seed.y, seed.z, vec4u(0xffffffffu), 0u)) {
       return vec3u(0u);
     }
-  }`
-    : ""
-}
+  }
   if (eengine_virtual_node_is_group_v1(node)) {
     let group_id = eengine_virtual_node_group_id_v1(node);
     let group = eengine_virtual_group_v1(&metadata, asset, group_id);
@@ -657,7 +632,7 @@ fn traverse_level1_bvh(
   var needs_root = false;
   let at = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
   if (at < input_count) {
-    if (${hzbOcclusion ? "selection.batch.w != 0u" : "false"}) {
+    if (selection.batch.w != 0u) {
       let r_off = selection.reject.x + at * 8u;
       let r_at = rej_word_at(r_off);
       seed = vec4u(
@@ -1107,9 +1082,7 @@ fn select_groups(
       let c2 = inst.affine_2.xyz;
       let n0 = cross(c1, c2);
       let det = dot(c0, n0);
-${
-  shadowDomain
-    ? `      let shadow_mode = view.orthographic.w != 0.0;
+      let shadow_mode = view.orthographic.w != 0.0;
       let effective_group_sse = select(
         view.sse.x,
         view.sse.x * shadow_alpha_tested_lod_scale(),
@@ -1121,11 +1094,7 @@ ${
         let group_shadow_wpo = shadow_wpo_weight(transform[3].xyz, inst.flags);
         group_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * group_shadow_wpo;
         group_static_only = group_shadow_wpo <= 0.0;
-      }`
-    : `      let effective_group_sse = view.sse.x;
-      let group_wind_pad = selection_wind_pad(inst.flags);
-      let group_static_only = false;`
-}
+      }
       let cone_enabled =
         (view.hzb.w & 1u) != 0u &&
         view.orthographic.y <= 0.5 &&
@@ -1140,19 +1109,14 @@ ${
       }
       let cluster_count = select(0u, min(count, 128u), group_valid);
       let table_group_base = metadata[metadata[4u] + asset.product_table_slot * 16u + 8u];
-${
-  hzbOcclusion
-    ? `      let hzb_enabled =
+      let hzb_enabled =
         (selection.batch.w != 0u || selection.reject.w != 0u) &&
         selection_wind_pad(inst.flags) <= 0.0 &&
         (selection.batch.w != 0u || hot_instance_motion_valid(inst));
       var hzb_clip_mat = mat4x4f();
       if (hzb_enabled && cluster_count > 0u) {
         hzb_clip_mat = selection_hzb_clip_matrix(s.x, inst, transform);
-      }`
-    : `      let hzb_enabled = false;
-      let hzb_clip_mat = mat4x4f();`
-}
+      }
       let packed_flags =
         select(0u, 1u, group_valid) |
         select(0u, 2u, cone_enabled) |
@@ -1269,17 +1233,13 @@ ${
       }
       if (selected) {
         vertices = resident_heap[c_slot * HOT_RASTER_CLUSTER_WORDS + 3u] & 255u;
-${
-  hzbOcclusion
-    ? `        if (hzb_enabled && selection_occluded_clip(c_min, c_max, hzb_clip_mat)) {
+        if (hzb_enabled && selection_occluded_clip(c_min, c_max, hzb_clip_mat)) {
           if (selection.batch.w == 0u && selection.reject.w == 1u) {
             atomicOr(&rejected_mask[mask_base + local / 32u], 1u << (local & 31u));
             rejected_here = true;
           }
           selected = false;
-        }`
-    : ""
-}
+        }
       }
     }
     if (selected) {

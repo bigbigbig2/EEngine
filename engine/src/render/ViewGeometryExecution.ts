@@ -425,8 +425,6 @@ function pipelinePack(
   });
   const selectionModule = device.createShaderModule({
     code: viewGeometrySelectionWgsl(banks, capabilities, {
-      shadowDomain: true,
-      hzbOcclusion: true,
       includeDeepFallback: false,
       includePrepareEntries: false
     }),
@@ -437,8 +435,6 @@ function pipelinePack(
     if (!deepFallbackModule) {
       deepFallbackModule = device.createShaderModule({
         code: viewGeometrySelectionWgsl(banks, capabilities, {
-          shadowDomain: true,
-          hzbOcclusion: true,
           includeDeepFallback: true,
           includePrepareEntries: false
         }),

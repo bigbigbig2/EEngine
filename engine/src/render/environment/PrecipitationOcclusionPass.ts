@@ -364,13 +364,17 @@ export class PrecipitationOcclusionPass {
     return this.lastEncodedRedraw;
   }
 
-  async preparePipelines(): Promise<void> {
+  async preparePipelines(
+    runtime?: Readonly<{ hierarchyMaxDepth?: number; banks?: number }>
+  ): Promise<void> {
     if (this.destroyed) {
       return;
     }
     this.pipelines = obtainPipelines(this.device);
     await Promise.all([
-      ViewGeometryExecution.preparePipelines(this.graphics),
+      ViewGeometryExecution.preparePipelines(this.graphics, runtime?.banks, {
+        includeDeepFallback: (runtime?.hierarchyMaxDepth ?? 0) > 12
+      }),
       this.pipelines.preparePipeline.prepare(),
       this.pipelines.depthPipeline.prepare(),
       this.pipelines.packPipeline.prepare(),

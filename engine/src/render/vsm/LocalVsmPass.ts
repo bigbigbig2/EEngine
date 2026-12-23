@@ -373,15 +373,25 @@ export class LocalVsmPass {
     return this.pipelinesPrepared;
   }
 
-  async preparePipelines(): Promise<void> {
+  async preparePipelines(
+    runtime?: Readonly<{ hierarchyMaxDepth?: number; banks?: number }>
+  ): Promise<void> {
+    const includeDeepFallback = (runtime?.hierarchyMaxDepth ?? 0) > 12;
+    const ensureGeometry =
+      runtime !== undefined
+        ? ViewGeometryExecution.preparePipelines(this.graphics, runtime.banks, { includeDeepFallback })
+        : undefined;
     if (this.pipelinesPrepared) {
+      if (ensureGeometry) await ensureGeometry;
       return;
     }
     if (this.prepareJob !== null) {
-      return this.prepareJob;
+      await (ensureGeometry ? Promise.all([this.prepareJob, ensureGeometry]) : this.prepareJob);
+      return;
     }
     this.ensurePipelines();
     this.prepareJob = Promise.all([
+      ...(ensureGeometry ? [ensureGeometry] : []),
       this.demandPipeline!.prepare(),
       this.clearFramePipeline!.prepare(),
       this.collectCasterDamagesPipeline!.prepare(),

@@ -16,6 +16,7 @@ import {
   mergeVirtualGeometryProductSceneSourcesV1
 } from "../../.test-dist/assets/geometry-product/VirtualGeometrySceneSourceV1.js";
 import {
+  deepProductFixture,
   triangleProductFixture,
   TRIANGLE_PRODUCT_PAYLOAD_BYTES
 } from "../helpers/geometry-product-fixture.mjs";
@@ -692,12 +693,148 @@ export async function runViewGeometryPrecullGpu() {
     rendererD.destroy();
   }
 
+  // --- Part E: Deep BVH tree (hierarchyMaxDepth = 14 > 12) lazy deepFallback compile & GPU execution ---
+  const rendererE = new Renderer({
+    imageTextureKernels: kernels,
+    enableVsm: false,
+    enablePhysicalEnvironment: false,
+    ambientOcclusion: { enabled: false },
+    screenSpaceReflections: { enabled: false },
+    globalIllumination: { enabled: false },
+    autoExposure: false,
+    fixedExposure: 1
+  });
+  let deepTreeStats;
+  let multiE;
+  try {
+    await rendererE.initialize();
+    const device = rendererE.device;
+    device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
+    rendererE.resize(width, height);
+    rendererE.fsr3_enabled = false;
+    rendererE.bloom_enabled = false;
+    rendererE.temporal_jitter_enabled = false;
+    rendererE.packed_visibility_hzb_enabled = false;
+
+    let preparedVis = null;
+    const origPrepare = rendererE._visibilityFeature.prepare.bind(rendererE._visibilityFeature);
+    rendererE._visibilityFeature.prepare = (...args) => {
+      preparedVis = origPrepare(...args);
+      return preparedVis;
+    };
+
+    const deepDepth = 14;
+    const { descriptor, page } = deepProductFixture(deepDepth);
+    for (let g = 0; g <= deepDepth; g++) {
+      new DataView(page.buffer, page.byteOffset + g * TRIANGLE_PRODUCT_PAYLOAD_BYTES).setFloat32(
+        40,
+        3.4028234663852886e38,
+        true
+      );
+    }
+    attachTriangleQuerySection(descriptor, page);
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", page)).subarray(0, 16);
+    descriptor.pageRecords.set(hash);
+    multiE = new GeometryProductMultiRuntimeV1(device, { slotCapacity: 1 });
+    const shard = await multiE.load({
+      descriptor,
+      async readPage(pageId) {
+        return {
+          productId: descriptor.productId,
+          revision: 0,
+          pageId,
+          decodedHash128: hash,
+          decodedPageHash128: hash,
+          bytes: page.slice().buffer,
+          queryBytes: descriptor.queryPages[pageId].slice().buffer
+        };
+      },
+      release() {}
+    });
+    const deepMat = new StandardMaterial();
+    deepMat.is_unlit = true;
+    deepMat.diffuse_color.set(0.2, 0.5, 0.9, 1);
+    const mapped = buildVirtualGeometrySceneSourceV1(
+      descriptor,
+      [{ hasAuthoredVertexColor: false, hasUv0: false, hasUv1: false, hasUv2: false, hasNormal: false, hasTangent: false }],
+      [{
+        assetIndex: 0,
+        materialIndex: 0,
+        flags: GPU_INSTANCE_FLAGS.DoubleSided,
+        transform: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+      }],
+      [deepMat]
+    );
+    const merged = mergeVirtualGeometryProductSceneSourcesV1([{
+      source: mapped.source,
+      productTableSlot: shard.productTableSlot,
+      productGeneration: shard.productGeneration,
+      assetReferenceBegin: shard.assetReferenceBegin
+    }]);
+    const modelFixture = await productModelFixture(merged, multiE.activeResidencies(), multiE);
+    const deepScene = new Scene();
+    deepScene.add(...modelFixture.instances);
+
+    const deepCam = new PerspectiveCamera();
+    deepCam.aspect = width / height;
+    deepCam.fov = 45;
+    deepCam.near = 0.1;
+    deepCam.far = 100;
+    deepCam.position.set(0, 0, 4);
+    deepCam.lookAt({ x: 0, y: 0, z: 0 });
+    deepCam.update();
+
+    await rendererE.prepare(deepScene);
+    const deepStart = performance.now();
+    let deepFrames = 0;
+    while (deepFrames < 3 && performance.now() - deepStart < 25000) {
+      const prev = rendererE.frame_count;
+      rendererE.render(deepScene, deepCam);
+      await device.queue.onSubmittedWorkDone();
+      if (preparedVis !== null && rendererE.frame_count > prev) {
+        deepFrames++;
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    assert.ok(preparedVis, "Deep-tree visibility must prepare");
+    const deepWords = await readBufferU32(device, preparedVis.execution.refs, VIEW_GEOMETRY_CONTROL_BYTES);
+    const deepControl = viewGeometryControlSnapshot(deepWords.buffer);
+    assert.equal(deepControl.status, 0, "Deep BVH (>12 levels) traversal must finish with status 0");
+    assert.equal(deepControl.traversalDropped, 0, "Deep BVH (>12 levels) traversal must drop 0 nodes");
+    assert.equal(
+      deepControl.visitedNodes,
+      2 * deepDepth + 1,
+      `Deep BVH (depth=${deepDepth}) must visit all ${2 * deepDepth + 1} nodes via traverse_deep_bvh_fallback (got ${deepControl.visitedNodes})`
+    );
+    assert.equal(
+      deepControl.groupTasks,
+      deepDepth + 1,
+      `Deep BVH (depth=${deepDepth}) must emit all ${deepDepth + 1} leaf groups (got ${deepControl.groupTasks})`
+    );
+    assert.equal(
+      deepControl.selectedClusters,
+      deepDepth + 1,
+      `Deep BVH (depth=${deepDepth}) must select all ${deepDepth + 1} clusters (got ${deepControl.selectedClusters})`
+    );
+    deepTreeStats = {
+      depth: deepDepth,
+      visitedNodes: deepControl.visitedNodes,
+      groupTasks: deepControl.groupTasks,
+      selectedClusters: deepControl.selectedClusters
+    };
+  } finally {
+    rendererE.destroy();
+    multiE?.destroy();
+  }
+
   assert.deepEqual(errors, [], `Zero GPU validation/uncaptured errors expected: ${errors.join("; ")}`);
   return {
     passed: true,
     offscreenShadowStats,
     scaleStats,
     extraRootStats,
-    hzbRecoveryStats
+    hzbRecoveryStats,
+    deepTreeStats
   };
 }

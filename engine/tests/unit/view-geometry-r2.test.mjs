@@ -20,6 +20,9 @@ import {
   swRasterSpecAWgsl,
   swRasterSpecBWgsl
 } from "../../.test-dist/shaders/view_geometry_sw_raster.js";
+import { ViewGeometryExecution } from "../../.test-dist/render/ViewGeometryExecution.js";
+import { PrecipitationOcclusionPass } from "../../.test-dist/render/environment/PrecipitationOcclusionPass.js";
+import { LocalVsmPass } from "../../.test-dist/render/vsm/LocalVsmPass.js";
 import {
   viewGeometrySelectionPrepareWgsl,
   viewGeometrySelectionWgsl
@@ -180,11 +183,9 @@ test("R2 resolveRendererGeometryProductsConfig preserves explicit ceilings acros
   assert.equal(portablePlan.capacityBytes, 128 * MiB);
 });
 
-test("R1.03 selection shader eliminates duplicate traverse_level1_bvh expansion, shadow loops, and unused deep fallback", () => {
+test("R1.03 selection shader eliminates duplicate traverse_level1_bvh expansion, shadow loops, and unused deep fallback", async () => {
   const caps = mockCaps({ subgroups: true, subgroupId: true, subgroupUniformity: true });
   const prod = viewGeometrySelectionWgsl(1, caps, {
-    shadowDomain: true,
-    hzbOcclusion: true,
     includeDeepFallback: false,
     includePrepareEntries: false
   });
@@ -206,9 +207,11 @@ test("R1.03 selection shader eliminates duplicate traverse_level1_bvh expansion,
   const evalBody = prod.slice(evalStart, evalEnd);
   assert.equal(evalBody.split("selection_demand(").length - 1, 1, "evaluate_bvh_node_resolved must call selection_demand once");
 
-  // Production normal-depth module omits deep fallback and prepare entries; standalone prepare module owns prep/finish kernels.
+  // Production normal-depth module omits deep fallback and prepare entries; deep module includes traverse_deep_bvh_fallback.
   assert.ok(!prod.includes("fn traverse_deep_bvh_fallback("), "normal-depth selection module omits traverse_deep_bvh_fallback");
   assert.ok(!prod.includes("fn prepare_level1_traversal("), "production selection module separates @workgroup_size(1) prep kernels");
+  const deep = viewGeometrySelectionWgsl(1, caps, { includeDeepFallback: true, includePrepareEntries: false });
+  assert.ok(deep.includes("fn traverse_deep_bvh_fallback("), "deep module includes traverse_deep_bvh_fallback");
   const prep = viewGeometrySelectionPrepareWgsl(true);
   for (const entry of [
     "fn prepare_level1_traversal(",
@@ -221,12 +224,6 @@ test("R1.03 selection shader eliminates duplicate traverse_level1_bvh expansion,
   }
   assert.ok(!prep.includes("SHADOW_TILE") && !prep.includes("hzb_footprint_min_depth"), "prepare module must stay lightweight");
 
-  // Projection and HZB specialization options strip unreachable code trees cleanly.
-  const mainOnly = viewGeometrySelectionWgsl(1, caps, { shadowDomain: false, hzbOcclusion: true, includeDeepFallback: false });
-  assert.ok(!mainOnly.includes("shadow_domain_hit_layer") && !mainOnly.includes("hierarchy_shadow_error"));
-  const shadowOnly = viewGeometrySelectionWgsl(1, caps, { shadowDomain: true, hzbOcclusion: false, includeDeepFallback: false });
-  assert.ok(!shadowOnly.includes("selection_occluded_clip") && !shadowOnly.includes("hzb_footprint_min_depth"));
-
   // Closed-form shadow_pyramid_offset matches sum_{l=0}^{mip-1} (64 >> l)^2 for every mip 0..8 and shadow tile query uses runtime clip_count.
   assert.ok(!SHADOW_TILE_QUERY_WGSL.includes("for (var level = 0u; level < mip;"), "shadow_pyramid_offset must be loop-free closed form");
   assert.ok(SHADOW_TILE_QUERY_WGSL.includes("shadow_domain_clip_count()"), "shadow domain loops must be runtime clip-count bounded");
@@ -236,4 +233,63 @@ test("R1.03 selection shader eliminates duplicate traverse_level1_bvh expansion,
     const closed = mip < 7 ? 5461 - (5461 >>> (mip * 2)) : 5461;
     assert.equal(closed, ref, `shadow_pyramid_offset(${mip}) closed form must match loop sum`);
   }
+
+  // Positive + negative control for lazy deepFallback across ViewGeometryExecution, PrecipitationOcclusionPass, and LocalVsmPass.
+  const makeMockGraphics = () => {
+    const compiled = [];
+    const device = {
+      features: new Set(),
+      limits: {
+        maxStorageBuffersPerShaderStage: 16,
+        maxStorageBufferBindingSize: 128 * 1024 * 1024,
+        maxBufferSize: 256 * 1024 * 1024,
+        maxBindGroups: 4,
+        maxComputeInvocationsPerWorkgroup: 256,
+        maxComputeWorkgroupStorageSize: 32768
+      },
+      createBindGroupLayout: (desc) => ({ desc }),
+      createPipelineLayout: (desc) => ({ desc }),
+      createShaderModule: (desc) => ({
+        label: desc.label,
+        code: desc.code,
+        getCompilationInfo: async () => ({ messages: [] })
+      }),
+      createComputePipelineAsync: async (desc) => {
+        compiled.push(desc.label);
+        return { label: desc.label, getBindGroupLayout: () => ({}) };
+      },
+      createRenderPipelineAsync: async (desc) => {
+        compiled.push(desc.label);
+        return { label: desc.label, getBindGroupLayout: () => ({}) };
+      }
+    };
+    return { graphics: { device }, compiled };
+  };
+
+  // 1. Normal depth (<= 12) skips deep fallback; subsequent deep depth (> 12) lazily compiles both once.
+  const m1 = makeMockGraphics();
+  await ViewGeometryExecution.preparePipelines(m1.graphics, 1, { includeDeepFallback: false });
+  assert.ok(!m1.compiled.includes("Geometry/traverse_deep_bvh_fallback"), "hierarchyMaxDepth <= 12 skips traverse_deep_bvh_fallback");
+  assert.ok(!m1.compiled.includes("Geometry/prepare_deep_bvh_fallback"), "hierarchyMaxDepth <= 12 skips prepare_deep_bvh_fallback");
+  await ViewGeometryExecution.preparePipelines(m1.graphics, 1, { includeDeepFallback: true });
+  assert.equal(m1.compiled.filter((x) => x === "Geometry/prepare_deep_bvh_fallback").length, 1, "deep depth compiles prepare_deep_bvh_fallback once");
+  assert.equal(m1.compiled.filter((x) => x === "Geometry/traverse_deep_bvh_fallback").length, 1, "deep depth compiles traverse_deep_bvh_fallback once");
+  await ViewGeometryExecution.preparePipelines(m1.graphics, 1, { includeDeepFallback: true });
+  assert.equal(m1.compiled.filter((x) => x === "Geometry/traverse_deep_bvh_fallback").length, 1, "repeated deep prepare hits cache");
+
+  // 2. PrecipitationOcclusionPass forwards runtime.hierarchyMaxDepth > 12 into ViewGeometryExecution.preparePipelines.
+  const m2 = makeMockGraphics();
+  const precip = new PrecipitationOcclusionPass(m2.graphics);
+  await precip.preparePipelines({ hierarchyMaxDepth: 8, banks: 1 });
+  assert.ok(!m2.compiled.includes("Geometry/traverse_deep_bvh_fallback"), "PrecipitationOcclusionPass depth <= 12 skips deep fallback");
+  await precip.preparePipelines({ hierarchyMaxDepth: 15, banks: 1 });
+  assert.ok(m2.compiled.includes("Geometry/traverse_deep_bvh_fallback"), "PrecipitationOcclusionPass depth > 12 prepares deep fallback");
+
+  // 3. LocalVsmPass forwards runtime.hierarchyMaxDepth > 12 even after initial pipelinesPrepared = true.
+  const m3 = makeMockGraphics();
+  const localVsm = new LocalVsmPass(m3.graphics);
+  await localVsm.preparePipelines({ hierarchyMaxDepth: 8, banks: 1 });
+  assert.ok(!m3.compiled.includes("Geometry/traverse_deep_bvh_fallback"), "LocalVsmPass depth <= 12 skips deep fallback");
+  await localVsm.preparePipelines({ hierarchyMaxDepth: 15, banks: 1 });
+  assert.ok(m3.compiled.includes("Geometry/traverse_deep_bvh_fallback"), "LocalVsmPass depth > 12 prepares deep fallback after initial ready");
 });

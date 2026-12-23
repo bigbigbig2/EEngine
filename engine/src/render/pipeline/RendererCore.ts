@@ -786,7 +786,12 @@ export class Renderer {
         }
       }
       if (precipOcclusionEnabled) {
-        jobs.push(state.precipitationOcclusion.preparePipelines());
+        jobs.push(
+          state.precipitationOcclusion.preparePipelines({
+            hierarchyMaxDepth: runtime.hierarchyMaxDepth,
+            banks: geometryBanks
+          })
+        );
       }
       if (precipEnabled) {
         jobs.push(state.precipitation.preparePipelines());
@@ -847,7 +852,12 @@ export class Renderer {
         );
       }
       if (localLightDemand.localShadowCasters) {
-        jobs.push(this._localVsmPass.preparePipelines());
+        jobs.push(
+          this._localVsmPass.preparePipelines({
+            hierarchyMaxDepth: runtime.hierarchyMaxDepth,
+            banks: geometryBanks
+          })
+        );
       }
       if (isSssrDebug(debug)) {
         jobs.push(this._sssrDebug.preparePipelines(sssrDebugPipeline(debug, reflectionEnabled)));
@@ -3663,7 +3673,7 @@ export class Renderer {
                 this._vsmAllocatePages.preparePipelines(),
                 this._vsmAtlasRaster.preparePipelines(),
                 this._vsmInvalidation.preparePipelines(),
-                this._localVsmPass.preparePipelines()
+                this._localVsmPass.preparePipelines(geometry)
               ]
             : [])
         ])
