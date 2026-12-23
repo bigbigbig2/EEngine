@@ -8,6 +8,27 @@ import {
   pipelineCompilationConcurrency
 } from "../../.test-dist/gpu/PipelineCompilationQueue.js";
 import { PreparedComputePipeline, PreparedRenderPipeline } from "../../.test-dist/gpu/PreparedPipeline.js";
+import { GiSurfaceCache } from "../../.test-dist/render/gi/GiSurfaceCache.js";
+import { GiScreenProbes } from "../../.test-dist/render/gi/GiScreenProbes.js";
+import { OpaqueDeferredLightingPass } from "../../.test-dist/render/lighting/OpaqueDeferredLightingPass.js";
+import { BloomPass } from "../../.test-dist/render/passes/BloomPass.js";
+import {
+  buildFrameProgram,
+  deriveFrameProgramPipelineDemand
+} from "../../.test-dist/render/program/FrameProgram.js";
+
+globalThis.GPUBufferUsage ??= Object.freeze({
+  MAP_READ: 1,
+  MAP_WRITE: 2,
+  COPY_SRC: 4,
+  COPY_DST: 8,
+  INDEX: 16,
+  VERTEX: 32,
+  UNIFORM: 64,
+  STORAGE: 128,
+  INDIRECT: 256,
+  QUERY_RESOLVE: 512
+});
 
 // Device compile credits follow the host CPU; every bound below uses the same policy.
 const credits = pipelineCompilationConcurrency();
@@ -171,4 +192,246 @@ test("owner preparation keeps the exact descriptor, retries failure and rejects 
     assert.throws(() => prepared.prepare(), /device lost/);
     assert.throws(() => prepared.requirePrepared(), /device lost/);
   }
+});
+
+function createRecordingDevice(maxStorage = 16) {
+  const labels = [];
+  const noopBuf = { size: 65536, destroy() {} };
+  const noopTex = { createView: () => ({}), destroy() {} };
+  const device = {
+    lost: new Promise(() => {}),
+    features: new Set(),
+    limits: {
+      maxStorageBuffersPerShaderStage: maxStorage,
+      maxStorageBufferBindingSize: 128 * 1024 * 1024,
+      maxBufferSize: 256 * 1024 * 1024,
+      maxComputeWorkgroupsPerDimension: 65535,
+      maxComputeInvocationsPerWorkgroup: 256,
+      maxComputeWorkgroupSizeX: 256,
+      maxComputeWorkgroupStorageSize: 16384
+    },
+    queue: { writeBuffer() {}, writeTexture() {}, onSubmittedWorkDone: async () => {} },
+    createBuffer: (desc) => ({ label: desc?.label ?? "", size: desc?.size ?? 16, destroy() {} }),
+    createTexture: (desc) => ({ label: desc?.label ?? "", createView: () => ({}), destroy() {} }),
+    createSampler: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createBindGroup: () => ({}),
+    createShaderModule: (desc) => ({ label: desc?.label ?? "", code: desc?.code ?? "" }),
+    createComputePipeline() {
+      throw new Error("Synchronous compile prohibited");
+    },
+    async createComputePipelineAsync(desc) {
+      labels.push(desc.label ?? "");
+      return {
+        label: desc.label ?? "",
+        getBindGroupLayout: () => ({})
+      };
+    }
+  };
+  return { device, labels, noopBuf, noopTex };
+}
+
+async function drainDeviceQueue(device) {
+  const queue = PipelineCompilationQueue.forDevice(device);
+  for (let i = 0; i < 64; i++) {
+    await new Promise((r) => setImmediate(r));
+    const ev = queue.evidence();
+    if (ev.active === 0 && ev.queued === 0) {
+      await new Promise((r) => setImmediate(r));
+      const ev2 = queue.evidence();
+      if (ev2.active === 0 && ev2.queued === 0) return;
+    }
+  }
+}
+
+test("R1.02: GiSurfaceCache compiles strictly the active world mode with zero legacy background twin and zero duplicate step_burst", async () => {
+  // 1) CWBVH-8 split mode: zero update_trace, zero step_burst during cold start
+  {
+    const { device, labels } = createRecordingDevice(16);
+    const cache = await GiSurfaceCache.create(device, undefined, true, { worldMode: "cwbvh8", sunVsm: true });
+    await drainDeviceQueue(device);
+    assert.ok(labels.some((l) => l.includes("gi_sc_split_shade")), "CWBVH-8 split shade must compile");
+    assert.ok(!labels.some((l) => l.includes("gi_surface_cache_update_trace")), "Unreachable legacy SDF update_trace must not compile");
+    assert.ok(!labels.some((l) => l.includes("step_burst")), "Discrete step_burst must not compile during cold start");
+    assert.equal(cache.isReadyFor(true, true, true), true);
+    // Hot switch to SDF mode compiles ONLY update_trace (no duplicate step_burst)
+    assert.equal(cache.isReadyFor(true, false, true), false);
+    await drainDeviceQueue(device);
+    assert.equal(cache.isReadyFor(true, false, true), true);
+    assert.equal(labels.filter((l) => l.includes("gi_surface_cache_update_trace")).length, 1);
+    assert.equal(labels.filter((l) => l.includes("step_burst")).length, 0);
+    await cache.retire();
+  }
+  // 2) Deferred mode (mega-scene): compiles only core/clamp/exactTrace until fine cut confirms SDF
+  {
+    const { device, labels } = createRecordingDevice(16);
+    const cache = await GiSurfaceCache.create(device, undefined, true, { worldMode: "deferred", sunVsm: true });
+    await drainDeviceQueue(device);
+    assert.ok(!labels.some((l) => l.includes("gi_sc_split")), "Deferred mega-scene must not pre-compile split");
+    assert.ok(!labels.some((l) => l.includes("gi_surface_cache_update_trace")), "Deferred mega-scene must not pre-compile legacy");
+    cache.ensureWorldMode(true, false, true);
+    await drainDeviceQueue(device);
+    assert.equal(labels.filter((l) => l.includes("gi_surface_cache_update_trace")).length, 1);
+    assert.ok(!labels.some((l) => l.includes("gi_sc_split")), "Confirmed SDF mega-scene must have zero unreachable split jobs");
+    assert.equal(cache.isReadyFor(true, false, true), true);
+    await cache.retire();
+  }
+});
+
+test("R1.02: GiScreenProbes compiles strictly the active world-trace path and hot-switches cleanly without missing PSOs", async () => {
+  const { device, labels } = createRecordingDevice(16);
+  const probes = await GiScreenProbes.create(device, undefined, { octSize: 8, physical: true, worldMode: "cwbvh8" });
+  await drainDeviceQueue(device);
+  assert.ok(labels.some((l) => l.includes("world shade CWBVH-8")), "CWBVH-8 probe shade must compile");
+  assert.ok(!labels.some((l) => l === "GI/screen probe world trace"), "Unreachable SDF probe trace must not compile in Background");
+  assert.equal(probes.isReadyFor("performance", true, true), true);
+  // Hot-toggle to SDF mode: isReadyFor returns false until SDF compiles, then true
+  assert.equal(probes.isReadyFor("performance", true, false), false);
+  await drainDeviceQueue(device);
+  assert.equal(probes.isReadyFor("performance", true, false), true);
+  assert.equal(labels.filter((l) => l === "GI/screen probe world trace").length, 1);
+  await probes.retire();
+});
+
+test("R1.02: BloomPass omits lens flare shaders while disabled and compiles them on hot-toggle", async () => {
+  const { device, labels } = createRecordingDevice(16);
+  const bloom = new BloomPass(device);
+  await bloom.preparePipelines(false);
+  assert.ok(!labels.some((l) => l.includes("lens feature") || l.includes("lens flare")), "Disabled lens flare must not compile");
+  bloom.setLensFlare({ enabled: true });
+  await drainDeviceQueue(device);
+  assert.ok(labels.some((l) => l.includes("lens feature")), "Hot-toggling lens flare must compile lens feature");
+  assert.ok(labels.some((l) => l.includes("lens flare")), "Hot-toggling lens flare must compile lens flare");
+  bloom.destroy();
+});
+
+test("R1.02: OpaqueDeferredLightingPass compiles zero speculative opposite-flag Background env variants and exact MegaLightsV2/VBAO variants", async () => {
+  const { device, labels } = createRecordingDevice(16);
+  const pass = new OpaqueDeferredLightingPass(device);
+  await pass.prepare(
+    {
+      physicalSun: true,
+      sunShadows: true,
+      clouds: false,
+      globalIllumination: true,
+      ambientOcclusion: "directional",
+      reflections: "base-coat",
+      localLights: true,
+      localShadows: true,
+      localContactShadows: false,
+      hasCoat: true,
+      hasTranslucency: false
+    },
+    {
+      localLightCount: 1,
+      localShadowCasters: false,
+      hasShadowedRectAreaLights: true,
+      hasUnshadowedRectAreaLights: false,
+      hasPunctualLocalLights: false,
+      activeShadowedRectAreaLightCount: 1,
+      hasDirectionalLights: false,
+      hasAmbientFill: true,
+      aoMode: "directional"
+    }
+  );
+  // Only the two needed env variants (GI=1 and GI=0 warmup) with active ambientFill=1 and sunShadows=1:
+  const envLabels = labels.filter((l) => l.startsWith("Opaque deferred env-gi/"));
+  assert.equal(envLabels.length, 4, `Expected exactly 2 env profiles x (main + wave spill), got: ${envLabels.join(", ")}`);
+  assert.ok(envLabels.every((l) => l.includes("/1/1/0/") && l.includes("/1/0/1/0/0")), "No opposite sunShadows=0 or ambientFill=0 background twins");
+  // Exact VBAO 3:4:0 (directional), never 2:4:0
+  assert.ok(labels.some((l) => l.includes("VBAO half-res (3:4:0)")));
+  assert.ok(!labels.some((l) => l.includes("VBAO half-res (2:4:0)")));
+  // Exact MegaLightsV2: ShadeLitStoch/1/1/0 (no punctual), ZERO DetDirect, ZERO LocalVsmStoch
+  assert.ok(labels.some((l) => l === "Opaque deferred MegaLightsV2 ShadeLitStoch/1/1/0"));
+  assert.ok(!labels.some((l) => l.includes("ShadeLitStoch/1/1/1")));
+  assert.ok(!labels.some((l) => l.includes("MegaLightsV2 DetDirect")));
+  assert.ok(!labels.some((l) => l.includes("LocalVsmStoch")));
+  // Direct shadowed punctual lights with hasLocalContactShadows=false: zero local/1/1 and zero local/0/0 speculative fallback
+  const directLabelsStart = labels.length;
+  await pass.prepare(
+    {
+      physicalSun: true,
+      sunShadows: true,
+      clouds: false,
+      globalIllumination: false,
+      ambientOcclusion: "off",
+      reflections: "off",
+      localLights: true,
+      localShadows: true,
+      localContactShadows: true,
+      hasCoat: false,
+      hasTranslucency: false
+    },
+    {
+      localLightCount: 2,
+      localShadowCasters: true,
+      hasLocalContactShadows: false,
+      hasShadowedRectAreaLights: false,
+      hasUnshadowedRectAreaLights: false,
+      hasPunctualLocalLights: true,
+      hasDirectionalLights: false,
+      hasAmbientFill: false
+    }
+  );
+  const directLabels = labels.slice(directLabelsStart);
+  assert.ok(!directLabels.some((l) => l.startsWith("Opaque deferred local/1/1/")), "Disabled localContactShadows must not compile");
+  assert.ok(!directLabels.some((l) => l.startsWith("Opaque deferred local/0/0/")), "Unshadowed fallback must not compile when localShadows=true");
+  pass.destroy();
+});
+
+test("R1.02: FrameProgram deriveFrameProgramPipelineDemand matches active consumed stages", () => {
+  const empty = buildFrameProgram({
+    kind: "empty",
+    intent: "present",
+    viewFamily: "main",
+    outputWidth: 1280,
+    outputHeight: 720,
+    outputFormat: "bgra8unorm",
+    capabilityProfile: "core"
+  });
+  const emptyDemand = deriveFrameProgramPipelineDemand(empty);
+  assert.equal(emptyDemand.globalIllumination, false);
+  assert.equal(emptyDemand.reflections, false);
+  assert.equal(emptyDemand.bloom, false);
+
+  const scene = buildFrameProgram({
+    kind: "scene",
+    intent: "present",
+    viewFamily: "main",
+    outputWidth: 1920,
+    outputHeight: 1080,
+    internalWidth: 1286,
+    internalHeight: 724,
+    outputFormat: "bgra8unorm",
+    capabilityProfile: "core",
+    virtualGeometry: true,
+    virtualBankCount: 1,
+    previousHzb: true,
+    currentHzbLateRecheck: false,
+    activeSets: [0],
+    hasLit: true,
+    hasOpaqueLit: true,
+    hasSunShadow: true,
+    localShadows: false,
+    globalIllumination: "performance",
+    reflectionProfile: "base-coat",
+    aoProfile: "directional",
+    shadowProfile: "vsm-directional-high",
+    physicalEnvironment: true,
+    environmentSource: "physical",
+    fog: true,
+    clouds: false,
+    bloomEnabled: true,
+    lensFlareEnabled: false
+  });
+  const sceneDemand = deriveFrameProgramPipelineDemand(scene);
+  assert.equal(sceneDemand.globalIllumination, true);
+  assert.equal(sceneDemand.reflections, true);
+  assert.equal(sceneDemand.sunShadow, true);
+  assert.equal(sceneDemand.localVsm, false);
+  assert.equal(sceneDemand.froxelFog, true);
+  assert.equal(sceneDemand.clouds, false);
+  assert.equal(sceneDemand.bloom, true);
+  assert.equal(sceneDemand.lensFlare, false);
 });

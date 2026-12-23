@@ -1051,25 +1051,41 @@ export class NativeSurface {
     background: boolean,
     publication?: GpuNativeMaterialPublication,
     sunShadows = true,
-    deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
+    deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand,
+    deferredFlags?: Readonly<{
+      readonly hasDeferredExtended?: boolean;
+      readonly hasDeferredCoat?: boolean;
+      readonly hasDeferredTranslucency?: boolean;
+    }>
   ): Promise<void> {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const parentScope = queue.captureScope();
+    const hasMicroVis =
+      publication === undefined ||
+      publication.bins.some((bin) => publication.descriptor(bin.programIndex).microVisAttr === true);
+    const hasWindRaster =
+      publication === undefined ||
+      publication.rasterClasses.some((rc) => rc.wind === true);
+    const hasDeferredExtended = deferredFlags?.hasDeferredExtended !== false;
     const { result: jobs, jobIds: baseJobIds } = queue.trackStage(
       { ...(parentScope ?? {}), caller: "NativeSurface.preparePipelines" },
       () => {
-        const list: Promise<unknown>[] = [
-          this.prepareClosurePreAllocPipeline(),
-          this.prepareClosureWavePipelines(),
-          this.prepareClosureWaveMicroPipelines()
-        ];
+        const list: Promise<unknown>[] = [];
+        if (hasDeferredExtended) {
+          list.push(this.prepareClosurePreAllocPipeline(), this.prepareClosureWavePipelines());
+          if (hasMicroVis) {
+            list.push(this.prepareClosureWaveMicroPipelines());
+          }
+        }
         if (background) {
           list.push(this.ready);
         }
         const defaultBanks = activeGeometryBankCount(this.device);
-        list.push(this.prepareMicroVisAttrPipeline(defaultBanks, false));
-        if (5 + defaultBanks <= Number(this.device.limits.maxStorageBuffersPerShaderStage)) {
-          list.push(this.prepareMicroVisAttrPipeline(defaultBanks, true));
+        if (hasMicroVis) {
+          list.push(this.prepareMicroVisAttrPipeline(defaultBanks, false));
+          if (hasWindRaster && 5 + defaultBanks <= Number(this.device.limits.maxStorageBuffersPerShaderStage)) {
+            list.push(this.prepareMicroVisAttrPipeline(defaultBanks, true));
+          }
         }
         return list;
       }
@@ -1082,7 +1098,7 @@ export class NativeSurface {
       jobs.push(
         queue.withScope(
           { ...(parentScope ?? {}), caller: "NativeSurface.prepareDeferredPipelines", dependencies: deferredDeps },
-          () => this.prepareDeferredPipelines(publication, sunShadows, deferredDemand)
+          () => this.prepareDeferredPipelines(publication, sunShadows, deferredDemand, deferredFlags)
         )
       );
     }
@@ -1179,7 +1195,12 @@ export class NativeSurface {
   private async prepareDeferredPipelines(
     publication: GpuNativeMaterialPublication,
     sunShadows = true,
-    deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand
+    deferredDemand?: import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredPrepareDemand,
+    deferredFlags?: Readonly<{
+      readonly hasDeferredExtended?: boolean;
+      readonly hasDeferredCoat?: boolean;
+      readonly hasDeferredTranslucency?: boolean;
+    }>
   ): Promise<void> {
     const jobs: Promise<unknown>[] = [];
     for (const profile of publication.deferredLightingProfiles) {
@@ -1187,7 +1208,11 @@ export class NativeSurface {
         this.deferredLighting.prepare(
           {
             ...profile,
-            sunShadows: profile.physicalSun && sunShadows
+            sunShadows: profile.physicalSun && sunShadows,
+            ...(deferredFlags?.hasDeferredCoat !== undefined ? { hasCoat: deferredFlags.hasDeferredCoat } : {}),
+            ...(deferredFlags?.hasDeferredTranslucency !== undefined
+              ? { hasTranslucency: deferredFlags.hasDeferredExtended !== false && deferredFlags.hasDeferredTranslucency }
+              : {})
           },
           deferredDemand
         )

@@ -3,6 +3,7 @@ import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import {
   estimateTextureBytes,
   type ResourceAccounting,
@@ -1110,13 +1111,31 @@ export class HybridReflectionsRuntime {
     return pending;
   }
 
-  prepareOpticalProfile(profile: OpticalProfile): Promise<void> {
-    let pending = this.opticalPreparation.get(profile);
+  prepareOpticalProfile(
+    profile: OpticalProfile,
+    options?: Readonly<{
+      readonly bankCount?: number;
+      readonly hasSurfaceCache?: boolean;
+      readonly hasCoat?: boolean;
+      readonly hasTransparentShadowCasters?: boolean;
+      readonly hasAlphaOmmShadowCasters?: boolean;
+    }>
+  ): Promise<void> {
+    const bankCount = Math.max(1, Math.min(4, Math.trunc(options?.bankCount ?? activeGeometryBankCount(this.device)))) as 1 | 2 | 3 | 4;
+    const hasSurfaceCache = options?.hasSurfaceCache ?? true;
+    const hasCoat = options?.hasCoat ?? true;
+    const shadowStage: Stage = options?.hasTransparentShadowCasters
+      ? options?.hasAlphaOmmShadowCasters ? "directShadowTransOmm" : "directShadowTrans"
+      : options?.hasAlphaOmmShadowCasters ? "directShadowOpaqueOmm" : "directShadowOpaque";
+    const prepKey = `${profile}/${bankCount}/${Number(hasSurfaceCache)}/${Number(hasCoat)}/${shadowStage}`;
+    let pending = this.opticalPreparation.get(prepKey);
     if (!pending) {
       const hasCwbvh = this.device.limits.maxStorageBuffersPerShaderStage >= 15;
-      // Only block first-frame readiness on essential active stages; secondary HitLight/clearcoat
-      // stages warm in Background (guarded by lazy compile checks in encode), and SDF fallback
-      // stages compile strictly on demand on CWBVH-8 devices (saves ~10+ CPU-seconds on cold start).
+      // Prepare strictly the stages actually consumed by the active scene configuration (R1.02):
+      // - match active geometry bank count (`resolveAttrs{bankCount}`)
+      // - omit clearcoat `secAtrous*` when no clearcoat material exists
+      // - omit non-cache `shadeCwbvh(false)` when GI SurfaceCache is active
+      // - never speculatively compile SDF fallback on CWBVH-8 devices.
       const requiredStages: Stage[] = [
         "classify",
         "prefix64",
@@ -1129,22 +1148,20 @@ export class HybridReflectionsRuntime {
         "atrous2",
         "atrous3"
       ];
-      const backgroundStages: Stage[] = ["secAtrous1", "secAtrous2", "secAtrous3"];
+      const backgroundStages: Stage[] = hasCoat ? ["secAtrous1", "secAtrous2", "secAtrous3"] : [];
       if (hasCwbvh) {
-        requiredStages.push("traceCwbvh8", shadeCwbvhStageFor(profile, true));
+        requiredStages.push("traceCwbvh8", shadeCwbvhStageFor(profile, hasSurfaceCache));
         backgroundStages.push(
-          "resolveAttrs1",
+          `resolveAttrs${bankCount}` as Stage,
           "directEval",
-          "directShadowOpaque",
-          "mirrorBounce",
-          shadeCwbvhStageFor(profile, false)
+          shadowStage,
+          "mirrorBounce"
         );
       } else {
-        requiredStages.push(shadeSdfStageFor(profile, false));
+        requiredStages.push(shadeSdfStageFor(profile, hasSurfaceCache));
         if (this.device.limits.maxStorageBuffersPerShaderStage >= 8) {
           requiredStages.push("traceSdf");
         }
-        backgroundStages.push(shadeSdfStageFor(profile, true));
       }
       for (const stage of backgroundStages) {
         void this.compileStage(stage, PipelineCompilationPriority.Background).catch(() => undefined);
@@ -1152,10 +1169,10 @@ export class HybridReflectionsRuntime {
       pending = Promise.all(
         requiredStages.map((stage) => this.compileStage(stage, PipelineCompilationPriority.Normal))
       ).then(() => undefined);
-      this.opticalPreparation.set(profile, pending);
+      this.opticalPreparation.set(prepKey, pending);
       void pending.catch(() => {
-        if (this.opticalPreparation.get(profile) === pending) {
-          this.opticalPreparation.delete(profile);
+        if (this.opticalPreparation.get(prepKey) === pending) {
+          this.opticalPreparation.delete(prepKey);
         }
       });
     }
@@ -1805,7 +1822,20 @@ export class HybridReflectionsRuntime {
       ? wf?.acquireVtQueryFeedback?.(pending.command)
       : undefined;
     const sdfPipe = worldCaps.sdfPipe;
-    if ((cwbvhG1 === null || pending.revertRoughnessC1 || (materials?.virtual && !vtFeedback)) && wf !== null && !shadeSdfPipe) {
+    // R1.02: Only trigger SDF world-shade compilation when CWBVH-8 HitLight is genuinely unavailable
+    // (low-storage device, uncached query, revert flag, or missing VT feedback) — NEVER merely because
+    // CWBVH HitLight compute stages are still finishing their own async compile on startup frames.
+    const cwbvhStructurallyAvailable = Boolean(
+      cwbvhPipe &&
+        resolveStage !== null &&
+        wf?.shadowQuery?.shadowInlineReady &&
+        materials &&
+        set.hlChunkCap <= materials.hitCapacity &&
+        !pending.revertRoughnessC1
+    );
+    const needSdfWorldShade =
+      !cwbvhStructurallyAvailable || (cwbvhG1 !== null && Boolean(materials?.virtual) && !vtFeedback);
+    if (needSdfWorldShade && wf !== null && !shadeSdfPipe) {
       void this.compileStage(shadeSdfStage).catch(() => undefined);
     }
     const route = selectReflectionWorldRoute(cwbvhG1 !== null, Boolean(materials?.virtual), vtFeedback !== undefined,

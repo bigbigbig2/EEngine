@@ -990,11 +990,31 @@ export class SolidGlassRefractionPass {
       maxStorage >= 5;
     const withFog = input.fog != null;
     const minSharcStorage = (withCwbvh ? 2 : 1) + 1 + 4 + (lightingTerms ? 1 : 0);
-    const withSharc = withCwbvh && input.sharc != null && maxStorage >= minSharcStorage;
+    const hasSharcData = withCwbvh && input.sharc != null && maxStorage >= minSharcStorage;
     const classifyEntry = this.ensureClassifyPipeline(lightingTerms, PipelineCompilationPriority.Material);
     const traceEntry = withCwbvh ? this.ensureTracePipeline(PipelineCompilationPriority.Material) : null;
-    const key = this.pipelineKey(withCwbvh, withFog, lightingTerms, withSharc);
-    const entry = this.pipelines.get(key);
+    // R1.02: When GI is warming up (input.sharc === null), reuse an already-prepared or in-flight
+    // `withSharc = true` pipeline (`1/1/0/1`) with neutral dummy SHaRC bindings and uniform `hasSharc = false`
+    // instead of compiling a throwaway `1/1/0/0` (~6.2 s) pipeline that dies the moment GI activates.
+    const sharcKey = withCwbvh && maxStorage >= minSharcStorage
+      ? this.pipelineKey(true, withFog, lightingTerms, true)
+      : null;
+    const sharcEntry = sharcKey !== null ? this.pipelines.get(sharcKey) : undefined;
+    let useSharcPipeline = hasSharcData;
+    let entry: PipelineEntry | undefined;
+    if (hasSharcData) {
+      entry = sharcEntry;
+    } else if (sharcEntry !== undefined) {
+      if (sharcEntry.pipeline !== undefined) {
+        useSharcPipeline = true;
+        entry = sharcEntry;
+      } else {
+        // `1/1/0/1` is already compiling asynchronously; wait for it rather than duplicating a 6 s compile.
+        return false;
+      }
+    } else {
+      entry = this.pipelines.get(this.pipelineKey(withCwbvh, withFog, lightingTerms, false));
+    }
     if (
       entry === undefined ||
       entry.pipeline === undefined ||
@@ -1002,7 +1022,7 @@ export class SolidGlassRefractionPass {
       (withCwbvh && (traceEntry === null || traceEntry.pipeline === undefined))
     ) {
       void this.prepare(
-        { withCwbvh, withFog, lightingTerms, withSharc },
+        { withCwbvh, withFog, lightingTerms, withSharc: useSharcPipeline },
         PipelineCompilationPriority.Material
       ).catch(() => undefined);
       return false;
@@ -1025,7 +1045,7 @@ export class SolidGlassRefractionPass {
         height: input.height,
         hasFog: withFog,
         hasSharedShadow: input.sharedShadow != null,
-        hasSharc: withSharc && !revert,
+        hasSharc: hasSharcData && !revert,
         skyScale: input.skyScale,
         maxActiveTiles: traceRec.maxTiles,
         nestedColsMask: input.nestedColsMask,
@@ -1202,16 +1222,25 @@ export class SolidGlassRefractionPass {
     }
     let gSharc: GPUBindGroup | null = null;
     const sharcGroupIdx = withFog ? 3 : 2;
-    if (withSharc && input.sharc != null) {
+    if (useSharcPipeline) {
       gSharc = this.bindGroups.create(this.device, {
         layout: entry.layouts[sharcGroupIdx]!,
-        entries: [
-          { binding: 0, resource: { buffer: input.sharc.keys } },
-          { binding: 1, resource: { buffer: input.sharc.life } },
-          { binding: 2, resource: { buffer: input.sharc.geometry } },
-          { binding: 3, resource: { buffer: input.sharc.indirect } },
-          { binding: 4, resource: { buffer: input.sharc.worldUniform } }
-        ]
+        entries:
+          hasSharcData && input.sharc != null
+            ? [
+                { binding: 0, resource: { buffer: input.sharc.keys } },
+                { binding: 1, resource: { buffer: input.sharc.life } },
+                { binding: 2, resource: { buffer: input.sharc.geometry } },
+                { binding: 3, resource: { buffer: input.sharc.indirect } },
+                { binding: 4, resource: { buffer: input.sharc.worldUniform } }
+              ]
+            : [
+                { binding: 0, resource: { buffer: res.neutralOpticsBuf } },
+                { binding: 1, resource: { buffer: res.neutralOpticsBuf } },
+                { binding: 2, resource: { buffer: res.neutralOpticsBuf } },
+                { binding: 3, resource: { buffer: res.neutralOpticsBuf } },
+                { binding: 4, resource: { buffer: res.neutralShvParams } }
+              ]
       });
     }
 

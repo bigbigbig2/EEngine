@@ -42,7 +42,7 @@ import {
 import { GI_DYNAMIC_MASK_WORDS } from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
-import type { GiSurfaceCache } from "./GiSurfaceCache.js";
+import type { GiSurfaceCache, GiWorldTraceMode } from "./GiSurfaceCache.js";
 import type { GiWorldSdf } from "./GiWorldSdf.js";
 import type { GlobalIlluminationProfile } from "./GlobalIlluminationSettings.js";
 
@@ -88,6 +88,8 @@ export interface GiScreenProbeEncodeInput {
   readonly preExposureBuffer?: GPUBuffer;
   readonly prevPreExposureBuffer?: GPUBuffer;
   readonly wind?: GlobalWindBindings;
+  /** R1.02: when false, stays on the active SDF world-trace path instead of triggering a throwaway CWBVH-8 compile. */
+  readonly preferCwbvh8?: boolean;
 }
 
 interface ScreenProbeCorePipelines {
@@ -554,19 +556,25 @@ export class GiScreenProbes {
 
   static prewarm(
     device: GPUDevice,
-    options: Readonly<{ octSize: 4 | 8; physical: boolean }>,
+    options: Readonly<{ octSize: 4 | 8; physical: boolean; worldMode?: GiWorldTraceMode }>,
     priority = PipelineCompilationPriority.Background
   ): Promise<void> {
     void loadSssrNoiseTables().catch(() => undefined);
     const canCwbvh8 = (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
-    // LPT order: start the heaviest CWBVH-8 world shade shader first at Normal priority so it never forms a cold-start tail.
+    const mode = options.worldMode ?? "auto";
+    const effectiveMode = mode === "auto" ? (canCwbvh8 ? "cwbvh8" : "sdf") : mode;
+    const worldJobs: Promise<unknown>[] =
+      effectiveMode === "deferred"
+        ? []
+        : effectiveMode === "cwbvh8" && canCwbvh8
+          ? [
+              // LPT order: start the heaviest CWBVH-8 world shade shader first at Normal priority so it never forms a cold-start tail.
+              compileCwbvh8ShadePipeline(device, options.physical, PipelineCompilationPriority.Normal),
+              compileCwbvh8TracePipeline(device, priority),
+            ]
+          : [compileSdfWorldTracePipeline(device, priority)];
     return Promise.all([
-      ...(canCwbvh8
-        ? [
-            compileCwbvh8ShadePipeline(device, options.physical, PipelineCompilationPriority.Normal),
-            compileCwbvh8TracePipeline(device, priority),
-          ]
-        : []),
+      ...worldJobs,
       compileCorePipelines(device, priority),
       compileOctPipelines(device, options.octSize, priority),
       compileOctSpatialShPipeline(device, options.octSize, options.physical, priority),
@@ -576,7 +584,7 @@ export class GiScreenProbes {
   static async create(
     device: GPUDevice,
     accounting?: ResourceAccounting,
-    initial?: Readonly<{ octSize?: 4 | 8; physical?: boolean }>
+    initial?: Readonly<{ octSize?: 4 | 8; physical?: boolean; worldMode?: GiWorldTraceMode }>
   ): Promise<GiScreenProbes> {
     const owner = new GiScreenProbes(device, accounting);
     const coreJob = compileCorePipelines(device).then((compiled) => {
@@ -586,27 +594,16 @@ export class GiScreenProbes {
     owner.trackJob(coreJob, "core");
     const canCwbvh8 = (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
     const physList: readonly boolean[] = initial?.physical !== undefined ? [initial.physical] : [false, true];
-    if (canCwbvh8) {
-      // Primary M3 Merged-CWBVH-8 probe trace + active-sky shade compile at Normal; unused sky variant compiles lazily on demand.
-      const cwbvhJob = compileCwbvh8TracePipeline(device, PipelineCompilationPriority.Normal).then((compiled) => {
-        if (owner.stopped) return;
-        owner.cwbvh8Pipeline = compiled;
-      });
-      owner.trackJob(cwbvhJob, "cwbvh8-trace");
+    const mode = initial?.worldMode ?? "auto";
+    const effectiveMode = mode === "auto" ? (canCwbvh8 ? "cwbvh8" : "sdf") : mode;
+    if (effectiveMode === "cwbvh8" && canCwbvh8) {
+      // Compile strictly the active CWBVH-8 world-trace path; SDF fallback compiles lazily only if actually demanded.
+      owner.ensureCwbvh8Trace();
       for (const phys of physList) {
         owner.ensureCwbvh8ShadeVariant(phys);
       }
-      const sdfJob = compileSdfWorldTracePipeline(device, PipelineCompilationPriority.Background).then((compiled) => {
-        if (owner.stopped) return;
-        owner.sdfWorldTracePipeline = compiled;
-      });
-      owner.trackJob(sdfJob, "sdf-fallback");
-    } else {
-      const sdfJob = compileSdfWorldTracePipeline(device, PipelineCompilationPriority.Normal).then((compiled) => {
-        if (owner.stopped) return;
-        owner.sdfWorldTracePipeline = compiled;
-      });
-      owner.trackJob(sdfJob, "sdf-fallback");
+    } else if (effectiveMode === "sdf") {
+      owner.ensureSdfWorldTrace();
     }
     const octSizes: readonly (4 | 8)[] = initial?.octSize !== undefined ? [initial.octSize] : [4, 8];
     for (const octSize of octSizes) {
@@ -616,6 +613,56 @@ export class GiScreenProbes {
       }
     }
     return owner;
+  }
+
+  /** Activates compilation of the confirmed world-trace path (`cwbvh8` vs `sdf`) without compiling the unused twin. */
+  ensureWorldMode(physical: boolean, useCwbvh8: boolean): void {
+    const canCwbvh8 = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
+    if (useCwbvh8 && canCwbvh8) {
+      this.ensureCwbvh8Trace();
+      this.ensureCwbvh8ShadeVariant(physical);
+    } else {
+      this.ensureSdfWorldTrace();
+    }
+  }
+
+  private ensureCwbvh8Trace(): void {
+    const key = "cwbvh8-trace";
+    if (
+      this.stopped ||
+      this.cwbvh8Pipeline !== null ||
+      this.pendingVariants.has(key) ||
+      (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) < 14
+    ) {
+      return;
+    }
+    this.pendingVariants.add(key);
+    const job = compileCwbvh8TracePipeline(this.device, PipelineCompilationPriority.Normal)
+      .then((compiled) => {
+        if (this.stopped) return;
+        this.cwbvh8Pipeline = compiled;
+      })
+      .finally(() => {
+        this.pendingVariants.delete(key);
+      });
+    this.trackJob(job, key);
+  }
+
+  private ensureSdfWorldTrace(): void {
+    const key = "sdf-world-trace";
+    if (this.stopped || this.sdfWorldTracePipeline !== null || this.pendingVariants.has(key)) {
+      return;
+    }
+    this.pendingVariants.add(key);
+    const job = compileSdfWorldTracePipeline(this.device, PipelineCompilationPriority.Normal)
+      .then((compiled) => {
+        if (this.stopped) return;
+        this.sdfWorldTracePipeline = compiled;
+      })
+      .finally(() => {
+        this.pendingVariants.delete(key);
+      });
+    this.trackJob(job, key);
   }
 
   private viewOf(texture: GPUTexture): GPUTextureView {
@@ -740,7 +787,7 @@ export class GiScreenProbes {
     );
   }
 
-  isReadyFor(profile: GlobalIlluminationProfile, physical: boolean): boolean {
+  isReadyFor(profile: GlobalIlluminationProfile, physical: boolean, useCwbvh8?: boolean): boolean {
     if (this.stopped) return false;
     const octSize = giScreenProbeOctSize(profile);
     const octReady = this.octPipelines.has(octSize);
@@ -748,7 +795,20 @@ export class GiScreenProbes {
     const oshReady = this.octSpatialShPipelines.has(oshKey);
     if (!octReady) this.ensureOctVariant(octSize);
     if (!oshReady) this.ensureOctSpatialShVariant(octSize, physical);
-    const worldReady = this.cwbvh8Pipeline !== null || this.sdfWorldTracePipeline !== null;
+    const canCwbvh8 = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
+    let worldReady: boolean;
+    if (useCwbvh8 !== undefined) {
+      if (useCwbvh8 && canCwbvh8) {
+        if (this.cwbvh8Pipeline === null) this.ensureCwbvh8Trace();
+        if (!this.cwbvh8ShadePipelines.has(physical)) this.ensureCwbvh8ShadeVariant(physical);
+        worldReady = this.cwbvh8Pipeline !== null && this.cwbvh8ShadePipelines.has(physical);
+      } else {
+        if (this.sdfWorldTracePipeline === null) this.ensureSdfWorldTrace();
+        worldReady = this.sdfWorldTracePipeline !== null;
+      }
+    } else {
+      worldReady = this.cwbvh8Pipeline !== null || this.sdfWorldTracePipeline !== null;
+    }
     return this.pipelines !== null && worldReady && octReady && oshReady;
   }
 
@@ -1448,17 +1508,25 @@ export class GiScreenProbes {
     u32[12] = state.gridW;
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;
-    const cwbvhPipe = this.cwbvh8Pipeline;
-    const cwbvhShadePipe = this.cwbvh8ShadePipelines.get(physical) ?? null;
-    if (cwbvhPipe !== null && cwbvhShadePipe === null) {
-      this.ensureCwbvh8ShadeVariant(physical);
-    }
-    const cwbvh8Active =
-      cwbvhPipe !== null &&
-      cwbvhShadePipe !== null &&
+    const allowCwbvh8 =
+      input.preferCwbvh8 !== false &&
       input.query != null &&
       input.query.shadowInlineReady &&
-      !captureAmortizationOff("revert.m3-gi-cwbvh8");
+      !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
+      (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
+    const cwbvhPipe = this.cwbvh8Pipeline;
+    const cwbvhShadePipe = this.cwbvh8ShadePipelines.get(physical) ?? null;
+    if (allowCwbvh8) {
+      if (cwbvhPipe === null) this.ensureCwbvh8Trace();
+      if (cwbvhShadePipe === null) this.ensureCwbvh8ShadeVariant(physical);
+    }
+    const cwbvh8Active =
+      allowCwbvh8 &&
+      cwbvhPipe !== null &&
+      cwbvhShadePipe !== null;
+    if (!cwbvh8Active && this.sdfWorldTracePipeline === null) {
+      this.ensureSdfWorldTrace();
+    }
     // bit 4: GI screen hits keep only the view-independent part of prev-lit (M1 2026-12-11; revert.gi-screen-diffuse).
     // bit 8: the two biased probe spike clamps (static temporal cap, brightest-tap rejection); revert.gi-probe-clamps.
     // bit 16: bounded 25–38 real-frame octahedral temporal time constant; revert.gi-probe-lag.

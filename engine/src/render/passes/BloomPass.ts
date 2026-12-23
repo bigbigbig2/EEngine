@@ -830,18 +830,23 @@ export class BloomPass {
   }
 
   setLensFlare(update: Partial<LensFlareSettings>): Readonly<LensFlareSettings> {
+    const wasEnabled = this.lensFlareSettings.enabled;
     this.lensFlareSettings = normalizeLensFlareSettings(this.lensFlareSettings, update);
+    if (!wasEnabled && this.lensFlareSettings.enabled) {
+      void this.preparePipelines(true).catch(() => undefined);
+    }
     return this.lensFlareSettings;
   }
 
-  async preparePipelines(): Promise<void> {
+  async preparePipelines(includeLensFlare = this.lensFlareSettings.enabled): Promise<void> {
     await Promise.all([
       this.spdExtractPipeline.prepare(),
       this.spdDownPipeline.prepare(),
       this.downPipeline.prepare(),
       this.upPipeline.prepare(),
-      this.lensFeaturePipeline.prepare(),
-      this.lensFlarePipeline.prepare()
+      ...(includeLensFlare
+        ? [this.lensFeaturePipeline.prepare(), this.lensFlarePipeline.prepare()]
+        : [])
     ]);
   }
 
@@ -1156,7 +1161,12 @@ export class BloomPass {
     upNode.read(pyramidId);
 
     const initialLf = input.lensFlareSettings ?? this.lensFlareSettings;
-    const flareActive = input.lensFlareEnabled === true || initialLf.enabled;
+    const flareRequested = input.lensFlareEnabled === true || initialLf.enabled;
+    if (flareRequested && (!this.lensFeaturePipeline.isPrepared || !this.lensFlarePipeline.isPrepared)) {
+      void this.preparePipelines(true).catch(() => undefined);
+    }
+    const flareActive =
+      flareRequested && this.lensFeaturePipeline.isPrepared && this.lensFlarePipeline.isPrepared;
     if (flareActive) {
       const bloomOut = upTexId;
       const [feat1W, feat1H] = extent(2);

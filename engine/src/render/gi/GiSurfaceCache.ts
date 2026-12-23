@@ -67,6 +67,9 @@ interface SplitCwbvh8Pipelines {
 const splitPipelinesCache = new WeakMap<GPUDevice, Map<string, Promise<SplitCwbvh8Pipelines>>>();
 const splitTraceSharedCache = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline]>>();
 
+/** World-trace compilation mode selected from real scene/query capability (R1.02). */
+export type GiWorldTraceMode = "auto" | "cwbvh8" | "sdf" | "deferred";
+
 interface CoreOwnerPipelines {
   readonly resetQueues: GPUComputePipeline;
   readonly decay: GPUComputePipeline;
@@ -74,18 +77,18 @@ interface CoreOwnerPipelines {
   readonly birthRays: GPUComputePipeline;
   readonly birthApply: GPUComputePipeline;
   readonly apply: GPUComputePipeline;
+}
+interface StepBurstPipelines {
   readonly stepBurstLocal: GPUComputePipeline;
   readonly stepBurstBounceTrace: GPUComputePipeline;
   readonly stepBurstBounceCommit: GPUComputePipeline;
 }
 interface LegacyUpdatePipelines {
   readonly updateTrace: GPUComputePipeline;
-  readonly stepBurstLocal: GPUComputePipeline;
-  readonly stepBurstBounceTrace: GPUComputePipeline;
-  readonly stepBurstBounceCommit: GPUComputePipeline;
 }
 const ownerModuleCache = new WeakMap<GPUDevice, Map<string, GPUShaderModule>>();
 const coreOwnerPipelines = new WeakMap<GPUDevice, Map<string, Promise<CoreOwnerPipelines>>>();
+const stepBurstPipelinesCache = new WeakMap<GPUDevice, Map<boolean, Promise<StepBurstPipelines>>>();
 const legacyUpdatePipelines = new WeakMap<GPUDevice, Map<string, Promise<LegacyUpdatePipelines>>>();
 /** update_trace of the sun-VSM variant binds one more storage buffer (14 -> 15 per stage with Card F5 sdfBlob). */
 const SUN_VSM_MIN_STORAGE_BUFFERS = 15;
@@ -352,10 +355,7 @@ async function compileCoreOwner(
     compactQueues,
     birthRays,
     birthApply,
-    apply,
-    stepBurstLocal,
-    stepBurstBounceTrace,
-    stepBurstBounceCommit
+    apply
   ] = await Promise.all([
     run("gi_surface_cache_reset_queues", decayLayout),
     run("gi_surface_cache_decay", decayLayout),
@@ -363,9 +363,6 @@ async function compileCoreOwner(
     run("gi_surface_cache_birth_rays_pass", birthRaysLayout),
     run("gi_surface_cache_birth_apply", birthApplyLayout),
     run("gi_surface_cache_apply", updateLayout),
-    run("gi_surface_cache_step_burst_local", updateLayout),
-    run("gi_surface_cache_step_burst_bounce_trace", updateLayout),
-    run("gi_surface_cache_step_burst_bounce_commit", updateLayout),
   ]);
   return {
     resetQueues,
@@ -373,17 +370,64 @@ async function compileCoreOwner(
     compactQueues,
     birthRays,
     birthApply,
-    apply,
-    stepBurstLocal,
-    stepBurstBounceTrace,
-    stepBurstBounceCommit
+    apply
   };
+}
+
+/** Single canonical compilation of Card F1 discrete light-step burst pipelines (independent of sunVsm;
+ * compiled strictly on first discrete step instead of 3x during cold start). */
+async function compileStepBurst(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<StepBurstPipelines> {
+  let byPhys = stepBurstPipelinesCache.get(device);
+  if (byPhys === undefined) {
+    byPhys = new Map();
+    stepBurstPipelinesCache.set(device, byPhys);
+  }
+  let pending = byPhys.get(physical);
+  if (pending === undefined) {
+    const module = getOwnerModule(device, physical, false);
+    const compile = PipelineCompilationQueue.forDevice(device);
+    const { group0, group1, group3Update } = sharedBufferLayouts(device);
+    const group2 = environmentLayout(device, physical);
+    const updateLayout = device.createPipelineLayout({
+      label: `GI surface cache step burst layout (physical=${physical})`,
+      bindGroupLayouts: [group0, group1, group2, group3Update],
+    });
+    const run = (entryPoint: string) =>
+      compile.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: `GI surface cache ${entryPoint}`,
+            layout: updateLayout,
+            compute: { module, entryPoint },
+          }),
+        `GI/surface cache ${entryPoint}`,
+        priority
+      );
+    pending = Promise.all([
+      run("gi_surface_cache_step_burst_local"),
+      run("gi_surface_cache_step_burst_bounce_trace"),
+      run("gi_surface_cache_step_burst_bounce_commit"),
+    ]).then(([stepBurstLocal, stepBurstBounceTrace, stepBurstBounceCommit]) => ({
+      stepBurstLocal,
+      stepBurstBounceTrace,
+      stepBurstBounceCommit,
+    }));
+    byPhys.set(physical, pending);
+    void pending.catch(() => {
+      if (byPhys!.get(physical) === pending) byPhys!.delete(physical);
+    });
+  }
+  return pending;
 }
 
 async function compileLegacyUpdate(
   device: GPUDevice,
   physical: boolean,
-  priority = PipelineCompilationPriority.Background,
+  priority = PipelineCompilationPriority.Normal,
   sunVsm = false
 ): Promise<LegacyUpdatePipelines> {
   const module = getOwnerModule(device, physical, sunVsm);
@@ -393,15 +437,17 @@ async function compileLegacyUpdate(
   const group2 = environmentLayout(device, physical);
   const updateLayout = device.createPipelineLayout({ label: `GI surface cache update layout (physical=${physical})`,
     bindGroupLayouts: [group0, group1, group2, group3Update] });
-  const run = (entryPoint: string) => compile.run(() => device.createComputePipelineAsync({
-    label: `GI surface cache ${entryPoint}`, layout: updateLayout, compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`, priority);
-  const [updateTrace, stepBurstLocal, stepBurstBounceTrace, stepBurstBounceCommit] = await Promise.all([
-    run("gi_surface_cache_update_trace"),
-    run("gi_surface_cache_step_burst_local"),
-    run("gi_surface_cache_step_burst_bounce_trace"),
-    run("gi_surface_cache_step_burst_bounce_commit"),
-  ]);
-  return { updateTrace, stepBurstLocal, stepBurstBounceTrace, stepBurstBounceCommit };
+  const updateTrace = await compile.run(
+    () =>
+      device.createComputePipelineAsync({
+        label: `GI surface cache gi_surface_cache_update_trace`,
+        layout: updateLayout,
+        compute: { module, entryPoint: "gi_surface_cache_update_trace" },
+      }),
+    `GI/surface cache gi_surface_cache_update_trace`,
+    priority
+  );
+  return { updateTrace };
 }
 
 async function compileCore(
@@ -682,6 +728,8 @@ export interface GiSurfaceCacheStepInput {
   readonly hasActiveSceneMotion?: boolean;
   /** Card F1: true when zero active local lights exist in GiLightGrid this frame. */
   readonly hasZeroLocalLights?: boolean;
+  /** R1.02: when false, keeps the scene on the active SDF world-trace path instead of triggering a throwaway CWBVH-8 split compile. */
+  readonly preferCwbvh8?: boolean;
   /** Supplied only when `materials.virtual` is true (VT-routed Native materials): the VT
    * residency owner's per-command query feedback ring (see `VirtualTextureResidency
    * .beginQueryFeedback`). NOT exercised by any GPU run yet (G1 steps 1-3 never reached a
@@ -751,12 +799,16 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly frameControlScratch = new Uint32Array(4);
   private readonly coreByPhysical = new Map<boolean, CoreOwnerPipelines>();
   private readonly pendingCorePhysical = new Set<boolean>();
-  /** Legacy SDF update_trace / step_burst fallback (Background compile; active on revert.m3-gi-cwbvh8 or no CWBVH-8). */
+  private readonly stepBurstByPhysical = new Map<boolean, StepBurstPipelines>();
+  private readonly pendingStepBurstPhysical = new Set<boolean>();
+  /** Legacy SDF update_trace fallback (compiled strictly on actual SDF/uncached demand, never speculatively in Background). */
   private readonly legacyByKey = new Map<string, LegacyUpdatePipelines>();
   private readonly pendingLegacyKeys = new Set<string>();
   /** M3 3-stage cascaded Merged-CWBVH-8 split pipelines (<= 48 VGPR/stage, primary path). */
   private readonly splitPipelinesByKey = new Map<string, SplitCwbvh8Pipelines>();
   private readonly pendingSplitKeys = new Set<string>();
+  private worldMode: GiWorldTraceMode = "auto";
+  private preferredSunVsm = false;
   private readonly pendingJobs = new Set<Promise<void>>();
   private clampPipeline: GPUComputePipeline | null = null;
   private resetLocalPipeline: GPUComputePipeline | null = null;
@@ -933,12 +985,21 @@ export class GiSurfaceCache extends GiGpuOwner {
   static prewarm(
     device: GPUDevice,
     physical: boolean,
-    priority = PipelineCompilationPriority.Background
+    priority = PipelineCompilationPriority.Background,
+    options?: Readonly<{ readonly worldMode?: GiWorldTraceMode; readonly sunVsm?: boolean }>
   ): Promise<void> {
+    const canSplit = (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS;
+    const mode = options?.worldMode ?? "auto";
+    const sunVsm = options?.sunVsm ?? physical;
+    const effectiveMode = mode === "auto" ? (canSplit ? "cwbvh8" : "sdf") : mode;
+    const worldJobs: Promise<unknown>[] =
+      effectiveMode === "deferred"
+        ? []
+        : effectiveMode === "cwbvh8" && canSplit
+          ? [compileSplit(device, physical, priority, sunVsm)]
+          : [compileLegacy(device, physical, priority, sunVsm && canSplit)];
     return Promise.all([
-      ...((device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS
-        ? [compileSplit(device, physical, priority, physical)]
-        : [compileLegacy(device, physical, priority, false)]),
+      ...worldJobs,
       GiExactTrace.prewarm(device, priority),
       compileCore(device, physical, priority),
       compileClamp(device, priority),
@@ -948,7 +1009,8 @@ export class GiSurfaceCache extends GiGpuOwner {
   static async create(
     device: GPUDevice,
     accounting?: ResourceAccounting,
-    initialPhysical?: boolean
+    initialPhysical?: boolean,
+    options?: Readonly<{ readonly worldMode?: GiWorldTraceMode; readonly sunVsm?: boolean }>
   ): Promise<GiSurfaceCache> {
     const minStorageBuffers = 14;
     const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
@@ -957,13 +1019,15 @@ export class GiSurfaceCache extends GiGpuOwner {
         `GI/surface cache requires maxStorageBuffersPerShaderStage >= ${minStorageBuffers} (got ${maxStorage})`
       );
     }
-    // Launch lean core + M3 3-stage CWBVH-8 split compilation in parallel with GiExactTrace (~2s total vs 19s legacy).
+    // Launch lean core + only the confirmed active world-trace variant (never an unreachable background legacy copy).
     const clampPromise = compileClamp(device);
     const initialVariants: readonly boolean[] =
       initialPhysical !== undefined ? [initialPhysical] : [false, true];
     const variantPromises = initialVariants.map((physical) => [physical, compileCore(device, physical)] as const);
     const exactTrace = await GiExactTrace.create(device, GI_SURFACE_CACHE_N_BIRTH, accounting);
     const owner = new GiSurfaceCache(device, accounting, exactTrace);
+    owner.worldMode = options?.worldMode ?? "auto";
+    owner.preferredSunVsm = options?.sunVsm ?? (initialPhysical ?? false);
     owner.trackJob(
       clampPromise.then(
         ([clamp, resetLocal]) => {
@@ -975,6 +1039,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       )
     );
     const canSplit = (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS;
+    const effectiveMode = owner.worldMode === "auto" ? (canSplit ? "cwbvh8" : "sdf") : owner.worldMode;
     for (const [physical, promise] of variantPromises) {
       owner.pendingCorePhysical.add(physical);
       owner.trackJob(
@@ -990,15 +1055,47 @@ export class GiSurfaceCache extends GiGpuOwner {
             owner.pendingCorePhysical.delete(physical);
           })
       );
-      if (canSplit) {
-        // Primary M3 CWBVH-8 split path compiles at Normal (matching prewarm sunVsm=physical); legacy SDF compiles in Background.
-        owner.ensureSplitVariant(physical, physical, PipelineCompilationPriority.Normal);
-        owner.ensureLegacyVariant(physical, false, PipelineCompilationPriority.Background);
-      } else {
-        owner.ensureLegacyVariant(physical, false, PipelineCompilationPriority.Normal);
+      if (effectiveMode === "cwbvh8" && canSplit) {
+        const sunVsm = options?.sunVsm ?? physical;
+        owner.ensureSplitVariant(physical, sunVsm, PipelineCompilationPriority.Normal);
+      } else if (effectiveMode === "sdf") {
+        const sunVsm = (options?.sunVsm ?? false) && canSplit;
+        owner.ensureLegacyVariant(physical, sunVsm, PipelineCompilationPriority.Normal);
       }
     }
     return owner;
+  }
+
+  /** Activates compilation of the confirmed world-trace path (`cwbvh8` split vs `sdf` legacy) and sun-VSM pairing. */
+  ensureWorldMode(physical: boolean, useSplit: boolean, sunVsm: boolean): void {
+    const canSplit = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS;
+    this.worldMode = useSplit && canSplit ? "cwbvh8" : "sdf";
+    this.preferredSunVsm = sunVsm && canSplit;
+    if (useSplit && canSplit) {
+      this.ensureSplitVariant(physical, this.preferredSunVsm, PipelineCompilationPriority.Normal);
+    } else {
+      this.ensureLegacyVariant(physical, this.preferredSunVsm, PipelineCompilationPriority.Normal);
+    }
+  }
+
+  private ensureStepBurstVariant(physical: boolean, priority = PipelineCompilationPriority.Normal): void {
+    if (this.stopped || this.stepBurstByPhysical.has(physical) || this.pendingStepBurstPhysical.has(physical)) {
+      return;
+    }
+    this.pendingStepBurstPhysical.add(physical);
+    this.trackJob(
+      compileStepBurst(this.device, physical, priority)
+        .then(
+          (compiled) => {
+            if (this.stopped) return;
+            this.stepBurstByPhysical.set(physical, compiled);
+          },
+          (error) => this.reportCompileFailure("step burst", error)
+        )
+        .finally(() => {
+          this.pendingStepBurstPhysical.delete(physical);
+        })
+    );
   }
 
   private ensureSplitVariant(
@@ -1092,11 +1189,11 @@ export class GiSurfaceCache extends GiGpuOwner {
         })
     );
     const canSplit = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS;
-    if (canSplit) {
-      this.ensureSplitVariant(physical, false, PipelineCompilationPriority.Normal);
-      this.ensureLegacyVariant(physical, false, PipelineCompilationPriority.Background);
-    } else {
-      this.ensureLegacyVariant(physical, false, PipelineCompilationPriority.Normal);
+    const effectiveMode = this.worldMode === "auto" ? (canSplit ? "cwbvh8" : "sdf") : this.worldMode;
+    if (effectiveMode === "cwbvh8" && canSplit) {
+      this.ensureSplitVariant(physical, this.preferredSunVsm, PipelineCompilationPriority.Normal);
+    } else if (effectiveMode === "sdf") {
+      this.ensureLegacyVariant(physical, this.preferredSunVsm && canSplit, PipelineCompilationPriority.Normal);
     }
   }
 
@@ -1110,14 +1207,35 @@ export class GiSurfaceCache extends GiGpuOwner {
     );
   }
 
-  isReadyFor(physical: boolean): boolean {
+  isReadyFor(physical: boolean, preferSplit?: boolean, wantSunVsm?: boolean): boolean {
     if (this.stopped) return false;
     const coreReady = this.coreByPhysical.has(physical);
     if (!coreReady) this.ensurePhysicalVariant(physical);
+    const canSplit = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS;
+    if (preferSplit !== undefined) {
+      const sunVsm = Boolean(wantSunVsm) && canSplit;
+      if (preferSplit && canSplit) {
+        if (!this.splitPipelinesByKey.has(`${physical}/${sunVsm}`)) {
+          this.ensureSplitVariant(physical, sunVsm, PipelineCompilationPriority.Normal);
+        }
+        const updateReady =
+          this.splitPipelinesByKey.has(`${physical}/${sunVsm}`) ||
+          this.splitPipelinesByKey.has(`${physical}/false`);
+        return this.clampPipeline !== null && coreReady && updateReady;
+      }
+      if (!this.legacyByKey.has(`${physical}/${sunVsm}`)) {
+        this.ensureLegacyVariant(physical, sunVsm, PipelineCompilationPriority.Normal);
+      }
+      const updateReady =
+        this.legacyByKey.has(`${physical}/${sunVsm}`) ||
+        this.legacyByKey.has(`${physical}/false`);
+      return this.clampPipeline !== null && coreReady && updateReady;
+    }
     const updateReady =
       this.splitPipelinesByKey.has(`${physical}/false`) ||
       this.splitPipelinesByKey.has(`${physical}/true`) ||
-      this.legacyByKey.has(`${physical}/false`);
+      this.legacyByKey.has(`${physical}/false`) ||
+      this.legacyByKey.has(`${physical}/true`);
     return this.clampPipeline !== null && coreReady && updateReady;
   }
 
@@ -1651,11 +1769,19 @@ export class GiSurfaceCache extends GiGpuOwner {
       (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= SUN_VSM_MIN_STORAGE_BUFFERS
         ? input.sunVsm
         : undefined;
-    const splitVsm = sunVsm !== undefined ? this.splitPipelinesByKey.get(`${physical}/true`) : undefined;
-    if (sunVsm !== undefined && splitVsm === undefined) {
-      this.ensureSplitVariant(physical, true, PipelineCompilationPriority.Normal);
+    const allowCwbvh8Split =
+      !revertCwbvh8 &&
+      input.preferCwbvh8 !== false &&
+      input.query.shadowInlineReady;
+    const splitVsm = allowCwbvh8Split && sunVsm !== undefined ? this.splitPipelinesByKey.get(`${physical}/true`) : undefined;
+    const splitBase = allowCwbvh8Split ? this.splitPipelinesByKey.get(`${physical}/false`) : undefined;
+    if (allowCwbvh8Split) {
+      if (sunVsm !== undefined && splitVsm === undefined) {
+        this.ensureSplitVariant(physical, true, PipelineCompilationPriority.Normal);
+      } else if (sunVsm === undefined && splitBase === undefined) {
+        this.ensureSplitVariant(physical, false, PipelineCompilationPriority.Normal);
+      }
     }
-    const splitBase = this.splitPipelinesByKey.get(`${physical}/false`);
     const splitPipes = splitVsm ?? splitBase;
     const splitUsesVsm = splitVsm !== undefined;
 
@@ -1663,16 +1789,17 @@ export class GiSurfaceCache extends GiGpuOwner {
     const legacyBase = this.legacyByKey.get(`${physical}/false`);
     const legacyPipes = legacyVsm ?? legacyBase;
     const legacyUsesVsm = legacyVsm !== undefined;
-    const useCwbvh8Split =
-      !revertCwbvh8 &&
-      input.query.shadowInlineReady &&
-      splitPipes !== undefined;
+    const useCwbvh8Split = allowCwbvh8Split && splitPipes !== undefined;
     if (!useCwbvh8Split) {
       if (sunVsm !== undefined && legacyVsm === undefined) {
         this.ensureLegacyVariant(physical, true, PipelineCompilationPriority.Normal);
-      } else if (legacyBase === undefined) {
+      } else if (sunVsm === undefined && legacyBase === undefined) {
         this.ensureLegacyVariant(physical, false, PipelineCompilationPriority.Normal);
       }
+    }
+    const burstPipes = this.stepBurstByPhysical.get(physical);
+    if ((runStepBurstLocal || runStepBurstBounce) && burstPipes === undefined) {
+      this.ensureStepBurstVariant(physical, PipelineCompilationPriority.Normal);
     }
 
     const layouts = sharedBufferLayouts(this.device);
@@ -1825,22 +1952,22 @@ export class GiSurfaceCache extends GiGpuOwner {
       // Card F1 + M3 event-driven discrete light-switch burst (0 steady-state/orbit/motion dispatches, 0 B extra VRAM):
       // refreshes localIrr on 100% of active cells (f0) and propagates full-room multi-bounce waves across 100% of
       // active cells (3 waves f0, 2 waves f1, 1 wave f2) before CWBVH-8 split refinement -> T_95% <= 2 frames.
-      if (runStepBurstLocal || runStepBurstBounce) {
+      if ((runStepBurstLocal || runStepBurstBounce) && burstPipes !== undefined) {
         const burstPass = command.beginComputePass({ label: "GI/World step burst" }, 326);
         burstPass.setBindGroup(0, worldTraceGroup);
         burstPass.setBindGroup(1, this.cacheGroup1);
         burstPass.setBindGroup(2, envGroup);
         burstPass.setBindGroup(3, g3UpdateBase);
         if (runStepBurstLocal && !zeroLocalLights) {
-          burstPass.setPipeline(pipelines.stepBurstLocal);
+          burstPass.setPipeline(burstPipes.stepBurstLocal);
           burstPass.dispatchWorkgroups(STEP_BURST_GROUPS);
         }
         if (runStepBurstBounce) {
           const bounceWaves = stepBurstRemaining === 14 ? 3 : stepBurstRemaining === 13 ? 2 : 1;
           for (let bw = 0; bw < bounceWaves; bw++) {
-            burstPass.setPipeline(pipelines.stepBurstBounceTrace);
+            burstPass.setPipeline(burstPipes.stepBurstBounceTrace);
             burstPass.dispatchWorkgroups(STEP_BURST_GROUPS);
-            burstPass.setPipeline(pipelines.stepBurstBounceCommit);
+            burstPass.setPipeline(burstPipes.stepBurstBounceCommit);
             burstPass.dispatchWorkgroups(STEP_BURST_GROUPS);
           }
         }
@@ -1941,17 +2068,20 @@ export class GiSurfaceCache extends GiGpuOwner {
       pass.setBindGroup(0, worldTraceGroup);
       pass.setBindGroup(1, this.cacheGroup1);
       pass.setBindGroup(2, envGroup);
+      if ((runStepBurstLocal || runStepBurstBounce) && burstPipes !== undefined) {
+        pass.setBindGroup(3, g3UpdateBase);
+        if (runStepBurstLocal && !zeroLocalLights) {
+          pass.setPipeline(burstPipes.stepBurstLocal);
+          pass.dispatchWorkgroups(STEP_BURST_GROUPS);
+        }
+        if (runStepBurstBounce) {
+          pass.setPipeline(burstPipes.stepBurstBounceTrace);
+          pass.dispatchWorkgroups(STEP_BURST_GROUPS);
+          pass.setPipeline(burstPipes.stepBurstBounceCommit);
+          pass.dispatchWorkgroups(STEP_BURST_GROUPS);
+        }
+      }
       pass.setBindGroup(3, g3UpdateLegacy);
-      if (runStepBurstLocal && !zeroLocalLights) {
-        pass.setPipeline(legacyPipes.stepBurstLocal);
-        pass.dispatchWorkgroups(STEP_BURST_GROUPS);
-      }
-      if (runStepBurstBounce) {
-        pass.setPipeline(legacyPipes.stepBurstBounceTrace);
-        pass.dispatchWorkgroups(STEP_BURST_GROUPS);
-        pass.setPipeline(legacyPipes.stepBurstBounceCommit);
-        pass.dispatchWorkgroups(STEP_BURST_GROUPS);
-      }
       pass.setPipeline(legacyPipes.updateTrace);
       pass.dispatchWorkgroupsIndirect(this.counters, 96);
 

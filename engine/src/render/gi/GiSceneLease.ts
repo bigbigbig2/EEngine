@@ -1,5 +1,6 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
+import { geometryQueryIndex } from "../../assets/geometry-product/GeometryQueryProduct.js";
 import { geometryQueryCut, type GeometryQueryCut } from "../../gpu/GeometryQueryCut.js";
 import { GeometryQueryInstanceSnapshot } from "../../gpu/GeometryQueryInstanceSnapshot.js";
 import { GeometryQueryTransforms } from "../../gpu/GeometryQueryTransforms.js";
@@ -77,6 +78,56 @@ function estimateCutIndexBytes(cut: GeometryQueryCut): number {
   );
 }
 
+/** Exact per-primitive decoded CWBVH-8 triangle cache footprint (`36 B tri + 4 B orig + 12 B normal = 52 B`). */
+const GI_INLINE_CACHE_BYTES_PER_PRIMITIVE = 52;
+
+/**
+ * Checks whether the scene's full leaf geometry across `products` fits inside `GiSceneQuery`'s decoded
+ * inline CWBVH-8 triangle cache (`shadowInlineReady === true`).
+ * - Returns `true` when the entire scene's leaf geometry fits within `maxQueryBytes` & binding limits
+ *   (so CWBVH-8 inline world-trace can compile immediately at scene prewarm with zero wasted SDF compile).
+ * - Returns `null` when total leaf geometry exceeds the budget (mega-scene where only the active fine
+ *   clipmap cut decides `shadowInlineReady`, avoiding premature compilation of unreachable CWBVH-8 shaders).
+ */
+export function estimateProductsFitGiInlineCache(
+  device: GPUDevice,
+  products: readonly VirtualGeometryResidency[],
+  maxQueryBytes = GI_LEASE_MAX_BYTES_PERFORMANCE
+): boolean | null {
+  if (products.length === 0) {
+    return null;
+  }
+  const maxBinding = device.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
+  const maxWorkgroups = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
+  const queryBytes = Math.max(16 * 1024 * 1024, Math.min(maxQueryBytes, Math.floor(maxBinding * 0.75)));
+  let totalLeafClusters = 0;
+  let totalLeafPrimitives = 0;
+  for (const product of products) {
+    const qIdx = geometryQueryIndex(product.descriptor);
+    const clustersBase = qIdx.clusters;
+    for (let c = 0; c < qIdx.clusterCount; c++) {
+      const fine = qIdx.view.getUint32(clustersBase + c * 8, true);
+      if (fine === 0xffffffff) {
+        totalLeafClusters++;
+        totalLeafPrimitives += qIdx.view.getUint32(clustersBase + c * 8 + 4, true) & 65535;
+      }
+    }
+  }
+  if (totalLeafClusters === 0 || totalLeafPrimitives === 0) {
+    return true;
+  }
+  const cacheBytes = totalLeafPrimitives * 36;
+  const totalCacheAndMeta = totalLeafPrimitives * GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + totalLeafClusters * 160;
+  if (
+    totalLeafClusters <= maxWorkgroups &&
+    cacheBytes <= maxBinding &&
+    totalCacheAndMeta <= queryBytes * 0.85
+  ) {
+    return true;
+  }
+  return null;
+}
+
 /**
  * Clipmap-domain geometry leases for the B1 World field. Per Product a GPU working set
  * reduces the instances overlapping the lease domain to a per-asset demand; the delayed
@@ -114,6 +165,35 @@ export class GiSceneLease {
 
   get generation(): GiSceneGeneration | null {
     return this.current;
+  }
+
+  /**
+   * Authoritative prediction of whether the steady fine GI query generation has `shadowInlineReady`
+   * (`36 B/tri` decoded triangle cache resident). Derived strictly from the exact `GiSceneQuery`
+   * capacity check on the live fine generation or pending fine cut (never a heuristic).
+   */
+  get predictedInlineCache(): boolean | null {
+    if (this.current !== null && (this.current.tier === "fine" || this.coarseSufficient)) {
+      return this.current.query.shadowInlineReady;
+    }
+    const pending = this.pending;
+    if (pending !== null && pending.tier === "fine" && pending.cuts.length > 0 && pending.cuts.every((c) => c !== undefined)) {
+      const maxBinding = this.device.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
+      const maxWorkgroups = this.device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
+      let totalClusters = 0;
+      let totalPrimitives = 0;
+      let totalIndexBytes = 0;
+      for (const cut of pending.cuts) {
+        totalClusters += cut!.clusters.length;
+        totalPrimitives += cut!.primitiveCount;
+        totalIndexBytes += estimateCutIndexBytes(cut!);
+      }
+      const topReserve = estimateTopReserveBytes(pending.source.count);
+      const cacheBytes = totalPrimitives * 36;
+      const totalNeeded = totalIndexBytes + topReserve + totalPrimitives * GI_INLINE_CACHE_BYTES_PER_PRIMITIVE;
+      return totalClusters > 0 && totalClusters <= maxWorkgroups && cacheBytes <= maxBinding && totalNeeded <= pending.queryBytes;
+    }
+    return null;
   }
 
   get error(): unknown {

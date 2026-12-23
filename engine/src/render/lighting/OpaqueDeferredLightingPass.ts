@@ -72,7 +72,7 @@ import {
   vbaoHalfResComputeWgsl,
   type InlineVbaoParamsInput
 } from "../../shaders/ao/inline_vbao.js";
-import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
+import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import {
   createLtcGgxLutData,
   LTC_GGX_TEX_DIM,
@@ -114,16 +114,24 @@ export interface OpaqueDeferredPrepareDemand {
   readonly localLightCount?: number;
   /** Whether any active local light currently casts shadows; omitted follows profile.localShadows. */
   readonly localShadowCasters?: boolean;
+  /** Whether screen-space local contact shadows are actually active (false in production FrameProgramLowering). */
+  readonly hasLocalContactShadows?: boolean;
   /** Whether any active RectAreaLight casts shadows (always routed to MegaLightsV2 VNDF split-lobe). */
   readonly hasShadowedRectAreaLights?: boolean;
   /** Whether any active RectAreaLight does NOT cast shadows (requires LTC inside MegaLightsV2 DetDirect). */
   readonly hasUnshadowedRectAreaLights?: boolean;
+  /** Whether any active punctual (point/spot) local light exists (gates MegaLightsV2 ShadeLitStoch punctual branch). */
+  readonly hasPunctualLocalLights?: boolean;
+  /** Count of active shadow-casting RectAreaLights (aligns MegaLightsV2 DetDirect demand with runtime encode). */
+  readonly activeShadowedRectAreaLightCount?: number;
   /** Whether any authored DirectionalLight is active (evaluated by Pass 2A Direct when localLightCount === 0). */
   readonly hasDirectionalLights?: boolean;
   /** Whether any transparent/refractive shadow caster exists and CWBVH-8 inline shadows are available. */
   readonly hasTransmissiveShadowCasters?: boolean;
   /** Whether the scene currently has active `ambientFill` RectAreaLights (avoids compiling unused duplicate env-gi PSO). */
   readonly hasAmbientFill?: boolean;
+  /** Active AO quality mode (`performance` | `fast` | `directional` | `reference`) so VBAO compiles its exact `(slices:steps)` variant once. */
+  readonly aoMode?: AmbientOcclusionMode;
 }
 
 /** Last encoded sun-shadow pass inputs, exposed through `lastAuditProducts` for devtools probes only. */
@@ -563,15 +571,17 @@ export class OpaqueDeferredLightingPass {
       ambientFill: activeAmbientFill
     };
     const jobs: Promise<void>[] = [this.prepareEnv(primaryEnvProfile, PipelineCompilationPriority.Material)];
-    if (profile.ambientFill === undefined) {
-      // Prewarm the opposite ambientFill variant in Background so it never blocks first-frame readiness.
-      void this.prepareEnv(
-        { ...profile, ambientFill: !activeAmbientFill },
-        PipelineCompilationPriority.Background
-      ).catch(() => undefined);
-    }
     if (profile.ambientOcclusion !== "off") {
-      jobs.push(this.prepareVbaoHalf(PipelineCompilationPriority.Material));
+      const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
+      const vbaoProfile =
+        demand?.aoMode !== undefined
+          ? AO_PROFILES[demand.aoMode]
+          : profile.ambientOcclusion === "directional"
+            ? AO_PROFILES.directional
+            : AO_PROFILES.fast;
+      const vbaoSlices = revertVbao ? INLINE_VBAO_SLICES : vbaoProfile.slices;
+      const vbaoSteps = revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : vbaoProfile.steps;
+      jobs.push(this.prepareVbaoHalf(PipelineCompilationPriority.Material, vbaoSlices, vbaoSteps, revertVbao));
     }
     if (profile.globalIllumination) {
       jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material));
@@ -582,20 +592,6 @@ export class OpaqueDeferredLightingPass {
           PipelineCompilationPriority.Material
         )
       );
-      if (profile.ambientFill === undefined) {
-        void this.prepareEnv(
-          { ...profile, globalIllumination: false, ambientFill: !activeAmbientFill },
-          PipelineCompilationPriority.Background
-        ).catch(() => undefined);
-      }
-    }
-    if (profile.physicalSun && profile.sunShadows) {
-      // Secondary fallback variant (when sun shadows toggle off) prewarms in the background
-      // instead of extending the first-frame cold compilation wall.
-      void this.prepareEnv(
-        { ...profile, sunShadows: false },
-        PipelineCompilationPriority.Background
-      ).catch(() => undefined);
     }
     if (profile.localLights) {
       const knownCount = demand?.localLightCount;
@@ -640,41 +636,55 @@ export class OpaqueDeferredLightingPass {
         const hasLocalShadows = profile.localShadows && (demand?.localShadowCasters ?? true);
         const hasTransmissive =
           hasLocalShadows && this.canUseInlineShadowCwbvh() && demand?.hasTransmissiveShadowCasters === true;
+        const hasShadowedRect = demand?.hasShadowedRectAreaLights === true;
         const hasDetRect = demand?.hasUnshadowedRectAreaLights === true;
-        const hasRect = demand?.hasShadowedRectAreaLights === true || hasDetRect;
+        const hasRect = hasShadowedRect || hasDetRect;
+        const hasPunctualLights = demand?.hasPunctualLocalLights ?? true;
+        const shadowedRectCount = demand?.activeShadowedRectAreaLightCount ?? (hasShadowedRect ? 1 : 0);
         const routing = selectLocalLightRouting({
           localLightCount: knownCount,
           hasDirectionalLights: demand?.hasDirectionalLights === true,
-          hasShadowedRectAreaLights: demand?.hasShadowedRectAreaLights === true,
+          hasShadowedRectAreaLights: hasShadowedRect,
           hasLocalShadows,
           hasTransmissiveShadowCasters: hasTransmissive
         });
         if (routing === "megaLightsV2") {
+          const revertRoofline = !compactSort;
+          const allStochastic =
+            !revertRoofline &&
+            (hasTransmissive ||
+              knownCount > LOCAL_LIGHT_DIRECT_MAX_TOTAL ||
+              (hasShadowedRect && !hasLocalShadows && demand?.hasDirectionalLights !== true));
+          const hasDetWork =
+            revertRoofline ||
+            demand?.hasDirectionalLights === true ||
+            (!allStochastic && (hasDetRect || knownCount > shadowedRectCount));
+          const shadeLitLocalVsm = hasLocalShadows && !hasTransmissive && allStochastic && compactSort;
           jobs.push(
-            this.prepareMegaLightsV2DetDirect(hasLocalShadows, hasDetRect, PipelineCompilationPriority.Material),
+            ...(hasDetWork
+              ? [this.prepareMegaLightsV2DetDirect(hasLocalShadows, hasDetRect, PipelineCompilationPriority.Material)]
+              : []),
             this.prepareMegaLightsV2StochRayGen(compactSort, PipelineCompilationPriority.Material),
             this.prepareMegaLightsV2Trace(false, compactSort, false, PipelineCompilationPriority.Material),
             ...(hasTransmissive
               ? [this.prepareMegaLightsV2Trace(true, compactSort, false, PipelineCompilationPriority.Material)]
               : []),
-            this.prepareMegaLightsV2ShadeLitStoch(compactSort, hasRect, true, PipelineCompilationPriority.Material),
+            this.prepareMegaLightsV2ShadeLitStoch(
+              compactSort,
+              hasRect,
+              hasPunctualLights,
+              PipelineCompilationPriority.Material
+            ),
             this.prepareMegaLightsV2Temporal(false, PipelineCompilationPriority.Material),
-            this.prepareMegaLightsV2Temporal(true, PipelineCompilationPriority.Material),
+            ...(compactSort ? [this.prepareMegaLightsV2Temporal(true, PipelineCompilationPriority.Material)] : []),
             this.prepareMegaLightsV2Reblur(PipelineCompilationPriority.Material)
           );
           if (compactSort) {
             jobs.push(
               this.prepareMegaLightsV2TraceFinalize(PipelineCompilationPriority.Material),
               this.prepareMegaLightsV2LitFinalize(PipelineCompilationPriority.Material),
-              ...(hasLocalShadows ? [this.prepareMegaLightsV2LocalVsmStoch(PipelineCompilationPriority.Material)] : [])
+              ...(shadeLitLocalVsm ? [this.prepareMegaLightsV2LocalVsmStoch(PipelineCompilationPriority.Material)] : [])
             );
-          }
-          if (hasLocalShadows) {
-            void this.prepareMegaLightsV2DetDirect(
-              false,
-              hasDetRect,
-              PipelineCompilationPriority.Background
-            ).catch(() => undefined);
           }
         }
         if (routing === "direct" || (hasTransmissive && knownCount <= 8 && demand?.hasShadowedRectAreaLights !== true)) {
@@ -684,7 +694,7 @@ export class OpaqueDeferredLightingPass {
               PipelineCompilationPriority.Material
             )
           );
-          if (hasLocalShadows && profile.localContactShadows) {
+          if (hasLocalShadows && profile.localContactShadows && demand?.hasLocalContactShadows === true) {
             jobs.push(
               this.prepareLocal(
                 { ...profile, localShadows: true, hasRectAreaLights: hasRect },
@@ -696,11 +706,7 @@ export class OpaqueDeferredLightingPass {
             jobs.push(
               this.prepareLocalVsmMask(PipelineCompilationPriority.Material),
               this.prepareLocalFast(true, false, PipelineCompilationPriority.Material),
-              this.prepareLocalExt({ ...noContact, localShadows: true, hasRectAreaLights: false }, PipelineCompilationPriority.Material),
-              this.prepareLocal(
-                { ...noContact, localShadows: false, hasRectAreaLights: hasRect },
-                PipelineCompilationPriority.Material
-              )
+              this.prepareLocalExt({ ...noContact, localShadows: true, hasRectAreaLights: false }, PipelineCompilationPriority.Material)
             );
           }
         }

@@ -79,16 +79,19 @@ interface SortPipelines {
 }
 
 interface BaseQueryPipelines {
-  readonly buildTop: GPUComputePipeline;
   readonly refitCwbvh8: GPUComputePipeline;
-  readonly lbvh: LbvhPipelines;
-  readonly sort: SortPipelines;
+  readonly buildTop: GPUComputePipeline | null;
+  readonly lbvh: LbvhPipelines | null;
   readonly traceCached: GPUComputePipeline | null;
-  readonly traceCachedSorted: GPUComputePipeline | null;
+}
+
+interface SortedTracePipelines {
+  readonly sort: SortPipelines;
+  readonly traceCachedSorted: GPUComputePipeline;
 }
 
 interface BankPipelines {
-  readonly buildTriangles: GPUComputePipeline;
+  readonly buildTriangles: GPUComputePipeline | null;
   readonly traceUncached: GPUComputePipeline | null;
   readonly resolveAttributes: GPUComputePipeline | null;
 }
@@ -98,15 +101,186 @@ interface ShadowPipelines {
   readonly full: GPUComputePipeline;
 }
 
-const basePipelinesCache = new WeakMap<GPUDevice, Promise<BaseQueryPipelines>>();
-const bankPipelinesCache = new WeakMap<GPUDevice, Map<number, Promise<BankPipelines>>>();
+const refitPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+const fastTopPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+const lbvhPipelinesCache = new WeakMap<GPUDevice, Promise<LbvhPipelines>>();
+const cachedTracePipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline | null>>();
+const sortedTracePipelinesCache = new WeakMap<GPUDevice, Promise<SortedTracePipelines | null>>();
+const sortedTraceResolvedCache = new WeakMap<GPUDevice, SortedTracePipelines>();
+const buildTrianglesCache = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline>>>();
+const traceUncachedCache = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline | null>>>();
+const resolveAttributesCache = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline | null>>>();
 const shadowPipelineCache = new WeakMap<GPUDevice, Promise<ShadowPipelines>>();
 
-function compileBasePipelines(
+function compileRefitPipeline(
   device: GPUDevice,
   priority = PipelineCompilationPriority.Normal
-): Promise<BaseQueryPipelines> {
-  let pending = basePipelinesCache.get(device);
+): Promise<GPUComputePipeline> {
+  let pending = refitPipelineCache.get(device);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    pending = compile.run(
+      () =>
+        device.createComputePipelineAsync({
+          label: "GI Merged-CWBVH-8 refit & quantize",
+          layout: "auto",
+          compute: {
+            module: device.createShaderModule({ code: GI_CWBVH8_REFIT_QUANTIZE_WGSL }),
+            entryPoint: "gi_cwbvh8_refit_quantize"
+          }
+        }),
+      "GI Merged-CWBVH-8 refit & quantize",
+      priority
+    );
+    refitPipelineCache.set(device, pending);
+    void pending.catch(() => {
+      refitPipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileFastTopPipeline(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline> {
+  let pending = fastTopPipelineCache.get(device);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    pending = compile.run(
+      () =>
+        device.createComputePipelineAsync({
+          label: "GI instance index",
+          layout: "auto",
+          compute: {
+            module: device.createShaderModule({ code: GI_SCENE_TOP_LEVEL_WGSL }),
+            entryPoint: "gi_build_top"
+          }
+        }),
+      "GI instance index",
+      priority
+    );
+    fastTopPipelineCache.set(device, pending);
+    void pending.catch(() => {
+      fastTopPipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileLbvhPipelines(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<LbvhPipelines> {
+  let pending = lbvhPipelinesCache.get(device);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    const run = (descriptor: GPUComputePipelineDescriptor) =>
+      compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label, priority);
+    pending = Promise.all([
+      run({
+        label: "GI LBVH morton",
+        layout: "auto",
+        compute: { module: device.createShaderModule({ code: GI_LBVH_MORTON_WGSL }), entryPoint: "gi_lbvh_morton" }
+      }),
+      run({
+        label: "GI LBVH hist",
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ code: GI_LBVH_RADIX_HISTOGRAM_WGSL }),
+          entryPoint: "gi_lbvh_radix_histogram"
+        }
+      }),
+      run({
+        label: "GI LBVH prefix",
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ code: GI_LBVH_RADIX_PREFIX_WGSL }),
+          entryPoint: "gi_lbvh_radix_prefix"
+        }
+      }),
+      run({
+        label: "GI LBVH scatter",
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ code: GI_LBVH_RADIX_SCATTER_WGSL }),
+          entryPoint: "gi_lbvh_radix_scatter"
+        }
+      }),
+      run({
+        label: "GI LBVH leaves",
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ code: GI_LBVH_WRITE_LEAVES_WGSL }),
+          entryPoint: "gi_lbvh_write_leaves"
+        }
+      }),
+      run({
+        label: "GI LBVH refit",
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ code: GI_LBVH_REFIT_LEVEL_WGSL }),
+          entryPoint: "gi_lbvh_refit_level"
+        }
+      })
+    ]).then(([morton, histogram, prefix, scatter, writeLeaves, refitLevel]): LbvhPipelines => ({
+      morton,
+      histogram,
+      prefix,
+      scatter,
+      writeLeaves,
+      refitLevel
+    }));
+    lbvhPipelinesCache.set(device, pending);
+    void pending.catch(() => {
+      lbvhPipelinesCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileCachedTracePipeline(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline | null> {
+  if (device.limits.maxStorageBuffersPerShaderStage < 11) {
+    return Promise.resolve(null);
+  }
+  let pending = cachedTracePipelineCache.get(device);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    pending = compile.run(
+      () =>
+        device.createComputePipelineAsync({
+          label: "GI Merged-CWBVH-8 trace (cached 36 B)",
+          layout: "auto",
+          compute: {
+            module: device.createShaderModule({
+              label: "GI Merged-CWBVH-8 trace (cached)",
+              code: giCwbvh8TraceWgsl(true, 1, false)
+            }),
+            entryPoint: "gi_cwbvh8_trace"
+          }
+        }),
+      "GI Merged-CWBVH-8 trace (cached 36 B)",
+      priority
+    );
+    cachedTracePipelineCache.set(device, pending);
+    void pending.catch(() => {
+      cachedTracePipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileSortedTracePipelines(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<SortedTracePipelines | null> {
+  if (device.limits.maxStorageBuffersPerShaderStage < 11) {
+    return Promise.resolve(null);
+  }
+  let pending = sortedTracePipelinesCache.get(device);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
     const run = (descriptor: GPUComputePipelineDescriptor) =>
@@ -117,192 +291,182 @@ function compileBasePipelines(
     });
     pending = Promise.all([
       run({
-        label: "GI instance index",
+        label: "GI CWBVH-8 sort hist",
         layout: "auto",
-        compute: {
-          module: device.createShaderModule({ code: GI_SCENE_TOP_LEVEL_WGSL }),
-          entryPoint: "gi_build_top"
-        }
+        compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_hist" }
       }),
       run({
-        label: "GI Merged-CWBVH-8 refit & quantize",
+        label: "GI CWBVH-8 sort prefix",
+        layout: "auto",
+        compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_prefix" }
+      }),
+      run({
+        label: "GI CWBVH-8 sort scatter",
+        layout: "auto",
+        compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_scatter" }
+      }),
+      run({
+        label: "GI Merged-CWBVH-8 trace (cached 36 B sorted)",
         layout: "auto",
         compute: {
-          module: device.createShaderModule({ code: GI_CWBVH8_REFIT_QUANTIZE_WGSL }),
-          entryPoint: "gi_cwbvh8_refit_quantize"
+          module: device.createShaderModule({
+            label: "GI Merged-CWBVH-8 trace (cached sorted)",
+            code: giCwbvh8TraceWgsl(true, 1, true)
+          }),
+          entryPoint: "gi_cwbvh8_trace"
         }
-      }),
-      Promise.all([
-        run({
-          label: "GI LBVH morton",
-          layout: "auto",
-          compute: { module: device.createShaderModule({ code: GI_LBVH_MORTON_WGSL }), entryPoint: "gi_lbvh_morton" }
-        }),
-        run({
-          label: "GI LBVH hist",
-          layout: "auto",
-          compute: {
-            module: device.createShaderModule({ code: GI_LBVH_RADIX_HISTOGRAM_WGSL }),
-            entryPoint: "gi_lbvh_radix_histogram"
-          }
-        }),
-        run({
-          label: "GI LBVH prefix",
-          layout: "auto",
-          compute: {
-            module: device.createShaderModule({ code: GI_LBVH_RADIX_PREFIX_WGSL }),
-            entryPoint: "gi_lbvh_radix_prefix"
-          }
-        }),
-        run({
-          label: "GI LBVH scatter",
-          layout: "auto",
-          compute: {
-            module: device.createShaderModule({ code: GI_LBVH_RADIX_SCATTER_WGSL }),
-            entryPoint: "gi_lbvh_radix_scatter"
-          }
-        }),
-        run({
-          label: "GI LBVH leaves",
-          layout: "auto",
-          compute: {
-            module: device.createShaderModule({ code: GI_LBVH_WRITE_LEAVES_WGSL }),
-            entryPoint: "gi_lbvh_write_leaves"
-          }
-        }),
-        run({
-          label: "GI LBVH refit",
-          layout: "auto",
-          compute: {
-            module: device.createShaderModule({ code: GI_LBVH_REFIT_LEVEL_WGSL }),
-            entryPoint: "gi_lbvh_refit_level"
-          }
-        })
-      ]).then(
-        ([morton, histogram, prefix, scatter, writeLeaves, refitLevel]): LbvhPipelines => ({
-          morton,
-          histogram,
-          prefix,
-          scatter,
-          writeLeaves,
-          refitLevel
-        })
-      ),
-      Promise.all([
-        run({
-          label: "GI CWBVH-8 sort hist",
-          layout: "auto",
-          compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_hist" }
-        }),
-        run({
-          label: "GI CWBVH-8 sort prefix",
-          layout: "auto",
-          compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_prefix" }
-        }),
-        run({
-          label: "GI CWBVH-8 sort scatter",
-          layout: "auto",
-          compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_scatter" }
-        })
-      ]).then(([hist, prefix, scatter]): SortPipelines => ({ hist, prefix, scatter })),
-      device.limits.maxStorageBuffersPerShaderStage >= 11
-        ? run({
-            label: "GI Merged-CWBVH-8 trace (cached 36 B)",
-            layout: "auto",
-            compute: {
-              module: device.createShaderModule({
-                label: "GI Merged-CWBVH-8 trace (cached)",
-                code: giCwbvh8TraceWgsl(true, 1, false)
-              }),
-              entryPoint: "gi_cwbvh8_trace"
-            }
-          })
-        : Promise.resolve(null),
-      device.limits.maxStorageBuffersPerShaderStage >= 11
-        ? run({
-            label: "GI Merged-CWBVH-8 trace (cached 36 B sorted)",
-            layout: "auto",
-            compute: {
-              module: device.createShaderModule({
-                label: "GI Merged-CWBVH-8 trace (cached sorted)",
-                code: giCwbvh8TraceWgsl(true, 1, true)
-              }),
-              entryPoint: "gi_cwbvh8_trace"
-            }
-          })
-        : Promise.resolve(null)
-    ]).then(([buildTop, refitCwbvh8, lbvh, sort, traceCached, traceCachedSorted]) => ({
-      buildTop,
-      refitCwbvh8,
-      lbvh,
-      sort,
-      traceCached,
-      traceCachedSorted
-    }));
-    basePipelinesCache.set(device, pending);
+      })
+    ]).then(([hist, prefix, scatter, traceCachedSorted]): SortedTracePipelines => {
+      const resolved: SortedTracePipelines = {
+        sort: { hist, prefix, scatter },
+        traceCachedSorted
+      };
+      sortedTraceResolvedCache.set(device, resolved);
+      return resolved;
+    });
+    sortedTracePipelinesCache.set(device, pending);
     void pending.catch(() => {
-      basePipelinesCache.delete(device);
+      sortedTracePipelinesCache.delete(device);
     });
   }
   return pending;
 }
 
-function compileBankPipelines(
+function compileBuildTrianglesPipeline(
   device: GPUDevice,
   bankCount: number,
   priority = PipelineCompilationPriority.Normal
-): Promise<BankPipelines> {
-  let map = bankPipelinesCache.get(device);
+): Promise<GPUComputePipeline> {
+  let map = buildTrianglesCache.get(device);
   if (!map) {
     map = new Map();
-    bankPipelinesCache.set(device, map);
+    buildTrianglesCache.set(device, map);
   }
   let pending = map.get(bankCount);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const run = (descriptor: GPUComputePipelineDescriptor) =>
-      compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label, priority);
-    const canCompileFullGi = device.limits.maxStorageBuffersPerShaderStage >= 10 + bankCount;
-    pending = Promise.all([
-      run({
-        label: `GI CWBVH-8 build 36 B triangles (${bankCount}b)`,
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({ code: giCwbvh8BuildTrianglesWgsl(bankCount) }),
-          entryPoint: "gi_cwbvh8_build_triangles"
-        }
-      }),
-      canCompileFullGi
-        ? run({
-            label: `GI Merged-CWBVH-8 trace uncached (${bankCount}b)`,
-            layout: "auto",
-            compute: {
-              module: device.createShaderModule({ code: giCwbvh8TraceWgsl(false, bankCount, false) }),
-              entryPoint: "gi_cwbvh8_trace"
-            }
-          })
-        : Promise.resolve(null),
-      device.limits.maxStorageBuffersPerShaderStage >= 4 + bankCount
-        ? run({
-            label: `GI CWBVH-8 post-hit resolve attributes (${bankCount}b)`,
-            layout: "auto",
-            compute: {
-              module: device.createShaderModule({ code: giCwbvh8ResolveAttributesWgsl(bankCount) }),
-              entryPoint: "gi_cwbvh8_resolve_attributes"
-            }
-          })
-        : Promise.resolve(null)
-    ]).then(([buildTriangles, traceUncached, resolveAttributes]) => ({
-      buildTriangles,
-      traceUncached,
-      resolveAttributes
-    }));
+    const label = `GI CWBVH-8 build 36 B triangles (${bankCount}b)`;
+    pending = compile.run(
+      () =>
+        device.createComputePipelineAsync({
+          label,
+          layout: "auto",
+          compute: {
+            module: device.createShaderModule({ code: giCwbvh8BuildTrianglesWgsl(bankCount) }),
+            entryPoint: "gi_cwbvh8_build_triangles"
+          }
+        }),
+      label,
+      priority
+    );
     map.set(bankCount, pending);
     void pending.catch(() => {
       map!.delete(bankCount);
     });
   }
   return pending;
+}
+
+function compileUncachedTracePipeline(
+  device: GPUDevice,
+  bankCount: number,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline | null> {
+  if (device.limits.maxStorageBuffersPerShaderStage < 10 + bankCount) {
+    return Promise.resolve(null);
+  }
+  let map = traceUncachedCache.get(device);
+  if (!map) {
+    map = new Map();
+    traceUncachedCache.set(device, map);
+  }
+  let pending = map.get(bankCount);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    const label = `GI Merged-CWBVH-8 trace uncached (${bankCount}b)`;
+    pending = compile.run(
+      () =>
+        device.createComputePipelineAsync({
+          label,
+          layout: "auto",
+          compute: {
+            module: device.createShaderModule({ code: giCwbvh8TraceWgsl(false, bankCount, false) }),
+            entryPoint: "gi_cwbvh8_trace"
+          }
+        }),
+      label,
+      priority
+    );
+    map.set(bankCount, pending);
+    void pending.catch(() => {
+      map!.delete(bankCount);
+    });
+  }
+  return pending;
+}
+
+function compileResolveAttributesPipeline(
+  device: GPUDevice,
+  bankCount: number,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline | null> {
+  if (device.limits.maxStorageBuffersPerShaderStage < 4 + bankCount) {
+    return Promise.resolve(null);
+  }
+  let map = resolveAttributesCache.get(device);
+  if (!map) {
+    map = new Map();
+    resolveAttributesCache.set(device, map);
+  }
+  let pending = map.get(bankCount);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    const label = `GI CWBVH-8 post-hit resolve attributes (${bankCount}b)`;
+    pending = compile.run(
+      () =>
+        device.createComputePipelineAsync({
+          label,
+          layout: "auto",
+          compute: {
+            module: device.createShaderModule({ code: giCwbvh8ResolveAttributesWgsl(bankCount) }),
+            entryPoint: "gi_cwbvh8_resolve_attributes"
+          }
+        }),
+      label,
+      priority
+    );
+    map.set(bankCount, pending);
+    void pending.catch(() => {
+      map!.delete(bankCount);
+    });
+  }
+  return pending;
+}
+
+function compileQueryPipelines(
+  device: GPUDevice,
+  bankCount: number,
+  options: Readonly<{
+    readonly useLbvh: boolean;
+    readonly canCache: boolean;
+    readonly needTrace?: boolean;
+    readonly priority?: PipelineCompilationPriority;
+  }>
+): Promise<readonly [BaseQueryPipelines, BankPipelines]> {
+  const priority = options.priority ?? PipelineCompilationPriority.Normal;
+  const needTrace = options.needTrace !== false;
+  return Promise.all([
+    compileRefitPipeline(device, priority),
+    options.useLbvh ? Promise.resolve(null) : compileFastTopPipeline(device, priority),
+    options.useLbvh ? compileLbvhPipelines(device, priority) : Promise.resolve(null),
+    options.canCache && needTrace ? compileCachedTracePipeline(device, priority) : Promise.resolve(null),
+    options.canCache ? compileBuildTrianglesPipeline(device, bankCount, priority) : Promise.resolve(null),
+    !options.canCache && needTrace ? compileUncachedTracePipeline(device, bankCount, priority) : Promise.resolve(null),
+    compileResolveAttributesPipeline(device, bankCount, priority)
+  ]).then(([refitCwbvh8, buildTop, lbvh, traceCached, buildTriangles, traceUncached, resolveAttributes]) => [
+    { refitCwbvh8, buildTop, lbvh, traceCached },
+    { buildTriangles, traceUncached, resolveAttributes }
+  ] as const);
 }
 
 function compileShadowPipelines(
@@ -380,7 +544,7 @@ export class GiSceneQuery extends GiGpuOwner {
   private readonly empty: GPUBuffer;
   private readonly emptyShadowOptics: GPUBuffer;
   private readonly top: GPUBuffer;
-  private readonly topResources: GPUBindGroup;
+  private readonly topResources: GPUBindGroup | null;
   private readonly refitResources: GPUBindGroup;
   private readonly triangleCache: GPUBuffer | null;
   private readonly triangleOrig: GPUBuffer | null;
@@ -594,18 +758,21 @@ export class GiSceneQuery extends GiGpuOwner {
         this.lbvhScratch = null;
       }
 
-      this.topResources = device.createBindGroup({
-        layout: basePipelines.buildTop.getBindGroupLayout(0),
-        entries: [
-          source.bounds,
-          source.sourceSnapshot,
-          source.records,
-          this.top,
-          this.limits,
-          this.assets,
-          this.instanceCwbvh
-        ].map((buffer, binding) => ({ binding, resource: { buffer } }))
-      });
+      this.topResources =
+        this.lbvhScratch === null && basePipelines.buildTop !== null
+          ? device.createBindGroup({
+              layout: basePipelines.buildTop.getBindGroupLayout(0),
+              entries: [
+                source.bounds,
+                source.sourceSnapshot,
+                source.records,
+                this.top,
+                this.limits,
+                this.assets,
+                this.instanceCwbvh
+              ].map((buffer, binding) => ({ binding, resource: { buffer } }))
+            })
+          : null;
       this.refitResources = device.createBindGroup({
         layout: basePipelines.refitCwbvh8.getBindGroupLayout(0),
         entries: [
@@ -621,6 +788,7 @@ export class GiSceneQuery extends GiGpuOwner {
 
       const canCache =
         cacheTriangles &&
+        bankPipelines.buildTriangles !== null &&
         outerLeafCount > 0 &&
         outerLeafCount <= device.limits.maxComputeWorkgroupsPerDimension &&
         Math.max(cacheBytes, Math.max(origBytes, normBytes)) <= maximumBinding &&
@@ -647,7 +815,7 @@ export class GiSceneQuery extends GiGpuOwner {
           resource: { buffer }
         }));
         const group = device.createBindGroup({
-          layout: bankPipelines.buildTriangles.getBindGroupLayout(0),
+          layout: bankPipelines.buildTriangles!.getBindGroupLayout(0),
           entries: [
             ...bankEntries,
             { binding: 4, resource: { buffer: this.directories } },
@@ -678,19 +846,35 @@ export class GiSceneQuery extends GiGpuOwner {
 
   static prewarm(
     device: GPUDevice,
-    _cacheTriangles = true,
+    cacheTriangles = true,
     _wide = true,
     priority = PipelineCompilationPriority.Background,
-    bankCount = 1
+    bankCount = 1,
+    options?: Readonly<{ readonly instanceCount?: number }>
   ): Promise<void> {
     const minStorage = 6 + bankCount;
     if (device.limits.maxStorageBuffersPerShaderStage < minStorage) {
       return Promise.resolve();
     }
-    return Promise.all([
-      compileBasePipelines(device, priority),
-      compileBankPipelines(device, bankCount, priority)
-    ]).then(() => undefined);
+    const jobs: Promise<unknown>[] = [
+      compileRefitPipeline(device, priority),
+      compileResolveAttributesPipeline(device, bankCount, priority),
+      ...(cacheTriangles
+        ? [
+            compileBuildTrianglesPipeline(device, bankCount, priority),
+            compileCachedTracePipeline(device, priority)
+          ]
+        : [compileUncachedTracePipeline(device, bankCount, priority)])
+    ];
+    if (options?.instanceCount !== undefined) {
+      const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, Math.min(GI_SCENE_INSTANCE_LIMIT, options.instanceCount))));
+      jobs.push(
+        leafCount > GI_SCENE_FAST_TOP_LIMIT
+          ? compileLbvhPipelines(device, priority)
+          : compileFastTopPipeline(device, priority)
+      );
+    }
+    return Promise.all(jobs).then(() => undefined);
   }
 
   static prewarmShadow(
@@ -732,10 +916,42 @@ export class GiSceneQuery extends GiGpuOwner {
       throw new Error("GI scene query requires shared retained geometry banks and sufficient storage bindings");
     }
     const index = giSceneIndex(leases, maximumBytes, distance?.offsets, wide);
-    const [basePipelines, bankPipelines] = await Promise.all([
-      compileBasePipelines(device),
-      compileBankPipelines(device, bankCount)
-    ]);
+    const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, Math.min(GI_SCENE_INSTANCE_LIMIT, source.count))));
+    const useLbvh = leafCount > GI_SCENE_FAST_TOP_LIMIT;
+    const maximumBinding = device.limits.maxStorageBufferBindingSize;
+    const outerNodeCount = index.cwbvh8NodeCount;
+    const outerLeafCount = index.cwbvh8LeafCount;
+    const cacheBytes = Math.max(GI_CWBVH8_TRIANGLE_BYTES, index.primitives * GI_CWBVH8_TRIANGLE_BYTES);
+    const origBytes = Math.max(16, index.primitives * 4);
+    const normBytes = Math.max(16, index.primitives * 12);
+    const instCwbvhBytes = Math.max(16, source.count * 16);
+    const lbvhBytes = useLbvh ? leafCount * 16 + Math.ceil(leafCount / 256) * 1024 + 512 : 0;
+    const estBase =
+      alignedAllocBytes(index.directoryBytes) +
+      alignedAllocBytes(outerLeafCount * 32) +
+      alignedAllocBytes(outerNodeCount * 32) +
+      alignedAllocBytes(index.order.byteLength) +
+      alignedAllocBytes((2 + index.copies.length * 3) * 4) +
+      alignedAllocBytes(index.assetWords.byteLength) +
+      alignedAllocBytes(instCwbvhBytes) +
+      alignedAllocBytes(leafCount * 64) +
+      lbvhBytes +
+      alignedAllocBytes(index.nodeWords.byteLength) +
+      alignedAllocBytes(index.leafWords.byteLength) +
+      4096;
+    const canCache =
+      cacheTriangles &&
+      outerLeafCount > 0 &&
+      outerLeafCount <= device.limits.maxComputeWorkgroupsPerDimension &&
+      Math.max(cacheBytes, Math.max(origBytes, normBytes)) <= maximumBinding &&
+      estBase + alignedAllocBytes(cacheBytes) + alignedAllocBytes(origBytes) + alignedAllocBytes(normBytes) + 16 <=
+        maximumBytes;
+    const needTrace = accountingOwner !== "ShadowAccel";
+    const [basePipelines, bankPipelines] = await compileQueryPipelines(device, bankCount, {
+      useLbvh,
+      canCache,
+      needTrace
+    });
     return new GiSceneQuery(
       device,
       basePipelines,
@@ -745,7 +961,7 @@ export class GiSceneQuery extends GiGpuOwner {
       maximumBytes,
       distance,
       accounting,
-      cacheTriangles,
+      canCache,
       wide,
       domain,
       index,
@@ -807,20 +1023,21 @@ export class GiSceneQuery extends GiGpuOwner {
   private encodeTopLevelBuild(command: GPUCommandContext): void {
     if (this.lbvhScratch === null) {
       const pass = beginNativeComputePass(command, 357, { label: "GI build instance index" });
-      pass.setPipeline(this.basePipelines.buildTop);
-      pass.setBindGroup(0, this.topResources);
+      pass.setPipeline(this.basePipelines.buildTop!);
+      pass.setBindGroup(0, this.topResources!);
       pass.dispatchWorkgroups(1);
       pass.end();
       return;
     }
+    const lbvh = this.basePipelines.lbvh!;
     const s = this.lbvhScratch;
     const groups = Math.ceil(this.leafCount / 256);
     const pass = beginNativeComputePass(command, 357, { label: "GI LBVH top-level build" });
-    pass.setPipeline(this.basePipelines.lbvh.morton);
+    pass.setPipeline(lbvh.morton);
     pass.setBindGroup(
       0,
       this.device.createBindGroup({
-        layout: this.basePipelines.lbvh.morton.getBindGroupLayout(0),
+        layout: lbvh.morton.getBindGroupLayout(0),
         entries: [
           this.source.bounds,
           this.source.sourceSnapshot,
@@ -839,31 +1056,31 @@ export class GiSceneQuery extends GiGpuOwner {
     let outV = s.valsB;
     for (let p = 0; p < 4; p++) {
       const u = s.passUniforms[p]!;
-      pass.setPipeline(this.basePipelines.lbvh.histogram);
+      pass.setPipeline(lbvh.histogram);
       pass.setBindGroup(
         0,
         this.device.createBindGroup({
-          layout: this.basePipelines.lbvh.histogram.getBindGroupLayout(0),
+          layout: lbvh.histogram.getBindGroupLayout(0),
           entries: [inK, s.blockHist, u].map((buffer, binding) => ({ binding, resource: { buffer } }))
         })
       );
       pass.dispatchWorkgroups(groups);
 
-      pass.setPipeline(this.basePipelines.lbvh.prefix);
+      pass.setPipeline(lbvh.prefix);
       pass.setBindGroup(
         0,
         this.device.createBindGroup({
-          layout: this.basePipelines.lbvh.prefix.getBindGroupLayout(0),
+          layout: lbvh.prefix.getBindGroupLayout(0),
           entries: [s.blockHist, u].map((buffer, binding) => ({ binding, resource: { buffer } }))
         })
       );
       pass.dispatchWorkgroups(1);
 
-      pass.setPipeline(this.basePipelines.lbvh.scatter);
+      pass.setPipeline(lbvh.scatter);
       pass.setBindGroup(
         0,
         this.device.createBindGroup({
-          layout: this.basePipelines.lbvh.scatter.getBindGroupLayout(0),
+          layout: lbvh.scatter.getBindGroupLayout(0),
           entries: [inK, inV, s.blockHist, outK, outV, u].map((buffer, binding) => ({
             binding,
             resource: { buffer }
@@ -876,11 +1093,11 @@ export class GiSceneQuery extends GiGpuOwner {
       [inV, outV] = [outV, inV];
     }
 
-    pass.setPipeline(this.basePipelines.lbvh.writeLeaves);
+    pass.setPipeline(lbvh.writeLeaves);
     pass.setBindGroup(
       0,
       this.device.createBindGroup({
-        layout: this.basePipelines.lbvh.writeLeaves.getBindGroupLayout(0),
+        layout: lbvh.writeLeaves.getBindGroupLayout(0),
         entries: [
           this.source.bounds,
           this.source.sourceSnapshot,
@@ -895,12 +1112,12 @@ export class GiSceneQuery extends GiGpuOwner {
     );
     pass.dispatchWorkgroups(groups);
 
-    pass.setPipeline(this.basePipelines.lbvh.refitLevel);
+    pass.setPipeline(lbvh.refitLevel);
     for (const lvl of s.levelUniforms) {
       pass.setBindGroup(
         0,
         this.device.createBindGroup({
-          layout: this.basePipelines.lbvh.refitLevel.getBindGroupLayout(0),
+          layout: lbvh.refitLevel.getBindGroupLayout(0),
           entries: [this.top, lvl.uniform].map((buffer, binding) => ({ binding, resource: { buffer } }))
         })
       );
@@ -942,7 +1159,7 @@ export class GiSceneQuery extends GiGpuOwner {
       pass.end();
       if (this.triangleBuild !== null) {
         const build = beginNativeComputePass(command, 357, { label: "GI CWBVH-8 decode & micro-leaf build" });
-        build.setPipeline(this.bankPipelines.buildTriangles);
+        build.setPipeline(this.bankPipelines.buildTriangles!);
         build.setBindGroup(0, this.triangleBuild.group);
         build.dispatchWorkgroups(this.triangleBuild.groups);
         build.end();
@@ -1018,11 +1235,19 @@ export class GiSceneQuery extends GiGpuOwner {
     this.ensureTopLevelBuilt(command);
 
     const useCache = this.triangleCache !== null;
-    const useSorted =
+    const wantSorted =
       useCache &&
       indirectDispatch === undefined &&
       count >= GI_CWBVH8_SORT_THRESHOLD &&
       this.ensureSortBuffers(count);
+    let sortedPipelines: SortedTracePipelines | undefined;
+    if (wantSorted) {
+      sortedPipelines = sortedTraceResolvedCache.get(this.device);
+      if (sortedPipelines === undefined) {
+        void compileSortedTracePipelines(this.device, PipelineCompilationPriority.Normal).catch(() => undefined);
+      }
+    }
+    const useSorted = wantSorted && sortedPipelines !== undefined;
 
     const bankEntries: GPUBindGroupEntry[] = this.leases[0]!.banks.map((buffer, binding) => ({
       binding,
@@ -1041,7 +1266,7 @@ export class GiSceneQuery extends GiGpuOwner {
         ? command.beginComputePass({ label: "GI Merged-CWBVH-8 query" }, 322)
         : command.gpu_encoder.beginComputePass({ label: "GI Merged-CWBVH-8 query", timestampWrites });
 
-    if (useSorted) {
+    if (useSorted && sortedPipelines !== undefined) {
       const sortPass = splitStages
         ? command.gpu_encoder.beginComputePass(
             stageTimestamps.sort !== undefined
@@ -1050,29 +1275,29 @@ export class GiSceneQuery extends GiGpuOwner {
           )
         : pass!;
       const histGroup = this.device.createBindGroup({
-        layout: this.basePipelines.sort.hist.getBindGroupLayout(0),
+        layout: sortedPipelines.sort.hist.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: rays, offset: rayOffset, size: raySize } },
           { binding: 1, resource: { buffer: this.sortBlockHist! } },
           { binding: 3, resource: { buffer: this.sortUniform! } }
         ]
       });
-      sortPass.setPipeline(this.basePipelines.sort.hist);
+      sortPass.setPipeline(sortedPipelines.sort.hist);
       sortPass.setBindGroup(0, histGroup);
       sortPass.dispatchWorkgroups(groups);
 
       const prefixGroup = this.device.createBindGroup({
-        layout: this.basePipelines.sort.prefix.getBindGroupLayout(0),
+        layout: sortedPipelines.sort.prefix.getBindGroupLayout(0),
         entries: [
           { binding: 1, resource: { buffer: this.sortBlockHist! } }
         ]
       });
-      sortPass.setPipeline(this.basePipelines.sort.prefix);
+      sortPass.setPipeline(sortedPipelines.sort.prefix);
       sortPass.setBindGroup(0, prefixGroup);
       sortPass.dispatchWorkgroups(1);
 
       const scatterGroup = this.device.createBindGroup({
-        layout: this.basePipelines.sort.scatter.getBindGroupLayout(0),
+        layout: sortedPipelines.sort.scatter.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: rays, offset: rayOffset, size: raySize } },
           { binding: 1, resource: { buffer: this.sortBlockHist! } },
@@ -1080,7 +1305,7 @@ export class GiSceneQuery extends GiGpuOwner {
           { binding: 3, resource: { buffer: this.sortUniform! } }
         ]
       });
-      sortPass.setPipeline(this.basePipelines.sort.scatter);
+      sortPass.setPipeline(sortedPipelines.sort.scatter);
       sortPass.setBindGroup(0, scatterGroup);
       sortPass.dispatchWorkgroups(groups);
       if (splitStages) {
@@ -1096,8 +1321,8 @@ export class GiSceneQuery extends GiGpuOwner {
         )
       : pass!;
     const tracePipeline = useCache
-      ? useSorted
-        ? this.basePipelines.traceCachedSorted
+      ? useSorted && sortedPipelines !== undefined
+        ? sortedPipelines.traceCachedSorted
         : this.basePipelines.traceCached
       : this.bankPipelines.traceUncached;
     if (tracePipeline === null) {

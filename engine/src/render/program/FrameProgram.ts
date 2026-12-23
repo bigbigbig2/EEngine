@@ -1347,6 +1347,73 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
   });
 }
 
+export type FrameProgramPipelineDemand = Readonly<{
+  readonly globalIllumination: boolean;
+  readonly reflections: boolean;
+  readonly sunShadow: boolean;
+  readonly localVsm: boolean;
+  readonly localLightWork: boolean;
+  readonly froxelFog: boolean;
+  readonly clouds: boolean;
+  readonly oit: boolean;
+  readonly separateTranslucency: boolean;
+  readonly refractiveTransmission: boolean;
+  readonly refractiveCaustics: boolean;
+  readonly bloom: boolean;
+  readonly lensFlare: boolean;
+  readonly localExposure: boolean;
+  readonly depthOfField: boolean;
+  readonly motionBlur: boolean;
+  readonly temporal: boolean;
+}>;
+
+/** Derives the exact set of pipeline owners actually consumed by a compiled `FrameProgram` (R1.02). */
+export function deriveFrameProgramPipelineDemand(program: FrameProgram): FrameProgramPipelineDemand {
+  if (program.request.kind === "empty") {
+    return Object.freeze({
+      globalIllumination: false,
+      reflections: false,
+      sunShadow: false,
+      localVsm: false,
+      localLightWork: false,
+      froxelFog: false,
+      clouds: false,
+      oit: false,
+      separateTranslucency: false,
+      refractiveTransmission: false,
+      refractiveCaustics: false,
+      bloom: false,
+      lensFlare: false,
+      localExposure: false,
+      depthOfField: false,
+      motionBlur: false,
+      temporal: false,
+    });
+  }
+  const r = program.request;
+  const stageSet = new Set(program.stages);
+  const bloom = stageSet.has("bloom");
+  return Object.freeze({
+    globalIllumination: stageSet.has("global-illumination"),
+    reflections: stageSet.has("sssr"),
+    sunShadow: Boolean(r.hasSunShadow),
+    localVsm: Boolean(r.localShadows),
+    localLightWork: stageSet.has("local-light-work"),
+    froxelFog: Boolean(r.physicalEnvironment && r.fog),
+    clouds: stageSet.has("clouds"),
+    oit: stageSet.has("transparency"),
+    separateTranslucency: stageSet.has("separate-translucency"),
+    refractiveTransmission: Boolean(r.hasRefractiveTransmission),
+    refractiveCaustics: Boolean(r.hasRefractiveCaustics),
+    bloom,
+    lensFlare: bloom && Boolean(r.lensFlareEnabled),
+    localExposure: Boolean(r.localExposureEnabled),
+    depthOfField: Boolean(r.depthOfFieldEnabled),
+    motionBlur: Boolean(r.motionBlurEnabled),
+    temporal: stageSet.has("native-taa"),
+  });
+}
+
 export function buildFrameProgram(request: FrameProgramRequest): FrameProgram {
   const normalized = normalizeRequest(request);
   return createProgram(normalized, structuralKey(normalized));

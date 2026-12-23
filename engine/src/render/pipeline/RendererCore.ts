@@ -11,6 +11,12 @@ import {
 } from "../../devtools/AgentBridge.js";
 import { GiRenderer, type GiRendererFrame } from "../gi/GiRenderer.js";
 import {
+  GI_LEASE_MAX_BYTES_PERFORMANCE,
+  GI_LEASE_MAX_BYTES_QUALITY,
+  estimateProductsFitGiInlineCache
+} from "../gi/GiSceneLease.js";
+import { MAX_AMBIENT_FILL_LIGHTS } from "../../shaders/ambient_fill.js";
+import {
   GLOBAL_ILLUMINATION_DEFAULTS,
   giEffectiveAoRadiusMeters,
   giEffectiveSssrSettings,
@@ -479,7 +485,7 @@ export class Renderer {
       : fullUpgrade
         ? (native.fullUpgradeRevision ?? native.revision)
         : native.revision;
-    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.deferredLightingProfiles.map((profile) => `${profile.vsmFilter ?? "stable-pcf"}/${Boolean(profile.clouds)}/${profile.reflections}`).join(",")}`;
+    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${Number(native.hasDeferredExtended)}/${Number(native.hasDeferredCoat)}/${Number(native.hasDeferredTranslucency)}/${publication.deferredLightingProfiles.map((profile) => `${profile.vsmFilter ?? "stable-pcf"}/${Boolean(profile.clouds)}/${profile.reflections}`).join(",")}`;
     const precipFlags = this.scenePrecipitationFlags(scene);
     const precipOcclusionEnabled = !bootstrap && precipFlags.occlusionEnabled;
     const precipEnabled = !bootstrap && precipFlags.precipitationEnabled;
@@ -522,7 +528,9 @@ export class Renderer {
       publication.hasTransparentShadowOptics;
     const localLightDemand = {
       ...rawLocalLightDemand,
-      hasTransmissiveShadowCasters: hasTransmissiveLocalShadows
+      hasLocalContactShadows: false,
+      hasTransmissiveShadowCasters: hasTransmissiveLocalShadows,
+      ...(aoEnabled ? { aoMode: ao.mode } : {})
     };
     const localLightRouting = selectLocalLightRouting({
       localLightCount: localLightDemand.localLightCount,
@@ -535,7 +543,7 @@ export class Renderer {
       localLightRouting === "none"
         ? `none-${Number(localLightDemand.hasAmbientFill)}`
         : localLightRouting === "megaLightsV2"
-          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}-${Number(hasTransmissiveLocalShadows)}-${Number(localLightDemand.hasAmbientFill)}`
+          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}-${Number(localLightDemand.hasPunctualLocalLights)}-${localLightDemand.activeShadowedRectAreaLightCount}-${Number(hasTransmissiveLocalShadows)}-${Number(localLightDemand.hasAmbientFill)}`
           : `direct-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}-${Number(localLightDemand.hasAmbientFill)}`;
     const hasGroundCover =
       !bootstrap &&
@@ -549,7 +557,7 @@ export class Renderer {
       this._graphics.impostorAtlas.hasLayers &&
       scene.impostorSwitchPixels > 0;
     // Decoupled from `${state.width}x${state.height}` and native-vs-upscale policy so renderScale switches hit O(1) cache.
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${froxelFogActive}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${fogShadows}/${fogLocalLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasRefractiveTransmission}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${temporalPipelinesActive}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${froxelFogActive}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${fogShadows}/${fogLocalLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasRefractiveTransmission}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${temporalPipelinesActive}/${this.bloom_enabled}/${this._lensFlareSettings.enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
     const geometryBanks = activeGeometryBankCount(this._graphics.device);
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${geometryBanks}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
@@ -615,9 +623,6 @@ export class Renderer {
             ),
             state.refractiveCaustics.prepare()
           );
-          void state.solidGlassRefraction
-            .prepare({ withCwbvh: false, withFog }, PipelineCompilationPriority.Background)
-            .catch(() => undefined);
         } else {
           jobs.push(state.solidGlassRefraction.prepare({ withCwbvh: false, withFog }));
         }
@@ -637,7 +642,12 @@ export class Renderer {
           publication.bins.length === 0,
           publication,
           hasSunShadow,
-          localLightDemand
+          localLightDemand,
+          {
+            hasDeferredExtended: native.hasDeferredExtended,
+            hasDeferredCoat: native.hasDeferredCoat,
+            hasDeferredTranslucency: native.hasDeferredTranslucency
+          }
         ),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
         state.exposure.preparePipelines()
@@ -679,12 +689,18 @@ export class Renderer {
       if (reflectionEnabled) {
         const reflOpticalProfile =
           world.physical && fogEnabled ? "cloud" : world.physical ? "air" : "none";
+        const reflPrepareOptions = {
+          bankCount: geometryBanks,
+          hasSurfaceCache: globalIllumination,
+          hasCoat: native.hasDeferredCoat,
+          hasTransparentShadowCasters: publication.hasTransparentShadowOptics
+        };
         if (state.reflection) {
-          jobs.push(state.reflection.prepareOpticalProfile(reflOpticalProfile));
+          jobs.push(state.reflection.prepareOpticalProfile(reflOpticalProfile, reflPrepareOptions));
         } else if (state.reflectionReady) {
           jobs.push(
             state.reflectionReady.then(() =>
-              state.reflection ? state.reflection.prepareOpticalProfile(reflOpticalProfile) : undefined
+              state.reflection ? state.reflection.prepareOpticalProfile(reflOpticalProfile, reflPrepareOptions) : undefined
             )
           );
         }
@@ -696,7 +712,7 @@ export class Renderer {
         jobs.push(state.seed.preparePipelines());
       }
       if (this.bloom_enabled) {
-        jobs.push(this._bloom.preparePipelines());
+        jobs.push(this._bloom.preparePipelines(this._lensFlareSettings.enabled));
       }
       if (scene.postProcess.localExposure.enabled) {
         jobs.push(this._localExposure.preparePipelines());
@@ -759,12 +775,6 @@ export class Renderer {
               transmissive: publication.hasTransparentShadowOptics
             })
           );
-          void state.sharedShadowVolume
-            .prepare(
-              { vsm: shadow, clouds: cloudsEnabled, cwbvh: false },
-              PipelineCompilationPriority.Background
-            )
-            .catch(() => undefined);
         } else {
           jobs.push(
             state.sharedShadowVolume.prepare({
@@ -836,7 +846,7 @@ export class Renderer {
           this._vsmInvalidation.preparePipelines()
         );
       }
-      if (shadow || localShadowsReady) {
+      if (localLightDemand.localShadowCasters) {
         jobs.push(this._localVsmPass.preparePipelines());
       }
       if (isSssrDebug(debug)) {
@@ -892,16 +902,46 @@ export class Renderer {
   }
 
   // The native direct-light function consumes authored directional records as
-  // well as the bounded point/spot work product. Its code profile must retain
-  // directional-only scenes even when the local work product has zero IDs.
+  // well as the bounded active point/spot/non-ambientFill rect work product
+  // (matching LightDatabase.ts's active radiance & AmbientFill folding rules).
   private sceneHasDirectLights(scene: Scene): boolean {
-    return scene.lights.elements.some(
-      (light) =>
-        (light as import("../../light/DirectionalLight.js").DirectionalLight).isDirectionalLight ||
+    let ambientFillCount = 0;
+    for (const light of scene.lights.elements) {
+      if ((light as import("../../light/DirectionalLight.js").DirectionalLight).isDirectionalLight) {
+        return true;
+      }
+      const intensity = Number(light.intensity ?? 0);
+      const col = light.color;
+      const hasRadiance =
+        intensity > 0 &&
+        col !== undefined &&
+        (Number(col[0] ?? 0) > 0 || Number(col[1] ?? 0) > 0 || Number(col[2] ?? 0) > 0);
+      if (!hasRadiance) {
+        continue;
+      }
+      if (
         (light as import("../../light/PointLight.js").PointLight).isPointLight ||
-        (light as import("../../light/SpotLight.js").SpotLight).isSpotLight ||
-        (light as import("../../light/RectAreaLight.js").RectAreaLight).isRectAreaLight
-    );
+        (light as import("../../light/SpotLight.js").SpotLight).isSpotLight
+      ) {
+        return true;
+      }
+      const rectLight = light as import("../../light/RectAreaLight.js").RectAreaLight;
+      if (rectLight.isRectAreaLight) {
+        const role = classifyRectAreaLightRole({
+          areaRole: rectLight.areaRole ?? "auto",
+          castsShadow: rectLight.casts_shadow,
+          distance: rectLight.distance,
+          width: rectLight.width,
+          height: rectLight.height
+        });
+        if (role === "ambientFill" && ambientFillCount < MAX_AMBIENT_FILL_LIGHTS) {
+          ambientFillCount++;
+          continue;
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   private sceneLocalLightDemand(
@@ -912,6 +952,8 @@ export class Renderer {
     readonly localShadowCasters: boolean;
     readonly hasShadowedRectAreaLights: boolean;
     readonly hasUnshadowedRectAreaLights: boolean;
+    readonly hasPunctualLocalLights: boolean;
+    readonly activeShadowedRectAreaLightCount: number;
     readonly hasDirectionalLights: boolean;
     readonly hasAmbientFill: boolean;
   } {
@@ -919,41 +961,61 @@ export class Renderer {
     let localShadowCasters = false;
     let hasShadowedRectAreaLights = false;
     let hasUnshadowedRectAreaLights = false;
+    let hasPunctualLocalLights = false;
+    let activeShadowedRectAreaLightCount = 0;
     let hasDirectionalLights = false;
     let hasAmbientFill = false;
+    let ambientFillCount = 0;
     for (const light of scene.lights.elements) {
       if ((light as DirectionalLight).isDirectionalLight) {
         hasDirectionalLights = true;
+        continue;
       }
+      const intensity = Number(light.intensity ?? 0);
+      const col = light.color;
+      const hasRadiance =
+        intensity > 0 &&
+        col !== undefined &&
+        (Number(col[0] ?? 0) > 0 || Number(col[1] ?? 0) > 0 || Number(col[2] ?? 0) > 0);
       const rectLight = light as import("../../light/RectAreaLight.js").RectAreaLight;
       const isRect = Boolean(rectLight.isRectAreaLight);
-      const isLocal =
-        Boolean((light as import("../../light/PointLight.js").PointLight).isPointLight) ||
-        Boolean((light as import("../../light/SpotLight.js").SpotLight).isSpotLight) ||
-        isRect;
-      if (isLocal) {
-        localLightCount++;
-        // Card H2 Pillar 2: Local VSM serves static Point/Spot only; RectAreaLights route to MegaLightsV2 CWBVH-8.
-        if (!isRect && localShadowsAllowed && light.casts_shadow) {
-          localShadowCasters = true;
-        }
-        if (isRect) {
-          if (
-            classifyRectAreaLightRole({
-              areaRole: rectLight.areaRole ?? "auto",
-              castsShadow: rectLight.casts_shadow,
-              distance: rectLight.distance,
-              width: rectLight.width,
-              height: rectLight.height
-            }) === "ambientFill"
-          ) {
+      if (isRect) {
+        const role = classifyRectAreaLightRole({
+          areaRole: rectLight.areaRole ?? "auto",
+          castsShadow: rectLight.casts_shadow,
+          distance: rectLight.distance,
+          width: rectLight.width,
+          height: rectLight.height
+        });
+        // Match LightDatabase.ts: folded ambientFill planes never enter activeLocalLightIds or unshadowed rect LTC.
+        if (role === "ambientFill" && ambientFillCount < MAX_AMBIENT_FILL_LIGHTS) {
+          if (hasRadiance) {
             hasAmbientFill = true;
+            ambientFillCount++;
           }
-          if (light.casts_shadow) {
-            hasShadowedRectAreaLights = true;
-          } else {
-            hasUnshadowedRectAreaLights = true;
-          }
+          continue;
+        }
+        if (!hasRadiance) {
+          continue;
+        }
+        localLightCount++;
+        if (light.casts_shadow) {
+          hasShadowedRectAreaLights = true;
+          activeShadowedRectAreaLightCount++;
+        } else {
+          hasUnshadowedRectAreaLights = true;
+        }
+        continue;
+      }
+      const isPunctual =
+        Boolean((light as import("../../light/PointLight.js").PointLight).isPointLight) ||
+        Boolean((light as import("../../light/SpotLight.js").SpotLight).isSpotLight);
+      if (isPunctual && hasRadiance) {
+        localLightCount++;
+        hasPunctualLocalLights = true;
+        // Card H2 Pillar 2: Local VSM serves static Point/Spot only; RectAreaLights route to MegaLightsV2 CWBVH-8.
+        if (localShadowsAllowed && light.casts_shadow) {
+          localShadowCasters = true;
         }
       }
     }
@@ -962,6 +1024,8 @@ export class Renderer {
       localShadowCasters,
       hasShadowedRectAreaLights,
       hasUnshadowedRectAreaLights,
+      hasPunctualLocalLights,
+      activeShadowedRectAreaLightCount,
       hasDirectionalLights,
       hasAmbientFill
     };
@@ -1456,13 +1520,43 @@ export class Renderer {
       this._vsm !== null &&
       this._vsm.profile !== "shadow-disabled";
     const localLights = this.sceneHasDirectLights(scene);
+    const localShadowsPrewarmAllowed =
+      this._vsmSettings.localShadowsEnabled &&
+      this._vsm !== null &&
+      this._vsm.profile !== "shadow-disabled" &&
+      this._vsm.capabilities.localReservedSlots > 0;
+    const prewarmLightDemand = this.sceneLocalLightDemand(scene, localShadowsPrewarmAllowed);
     const jobs: Promise<unknown>[] = [];
 
     if (this._globalIlluminationSettings.enabled) {
+      const products = this._publications.get(scene)?.products ?? [];
+      const maxQueryBytes =
+        this._globalIlluminationSettings.profile === "quality"
+          ? GI_LEASE_MAX_BYTES_QUALITY
+          : GI_LEASE_MAX_BYTES_PERFORMANCE;
+      const canInlineCwbvh8 =
+        (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 15 &&
+        !captureAmortizationOff("revert.m3-gi-cwbvh8");
+      const fitInline = canInlineCwbvh8
+        ? estimateProductsFitGiInlineCache(device, products, maxQueryBytes)
+        : false;
+      const worldMode =
+        !canInlineCwbvh8
+          ? "sdf"
+          : fitInline === true
+            ? "cwbvh8"
+            : products.length > 0
+              ? "deferred"
+              : "auto";
+      const runtimeNow = this._graphics.render_world_if_created?.runtime(scene);
       jobs.push(
         GiRenderer.prewarmPipelines(device, {
           profile: this._globalIlluminationSettings.profile,
-          physical
+          physical,
+          sunVsm: shadowEnabled,
+          bankCount: activeGeometryBankCount(device),
+          worldMode,
+          instanceCount: runtimeNow?.instanceCount
         })
       );
     }
@@ -1507,8 +1601,10 @@ export class Renderer {
         this._vsmAllocatePages.preparePipelines(),
         this._vsmAtlasRaster.preparePipelines(),
         this._vsmInvalidation.preparePipelines(),
-        this._localVsmPass.preparePipelines()
+        ...(prewarmLightDemand.localShadowCasters ? [this._localVsmPass.preparePipelines()] : [])
       );
+    } else if (prewarmLightDemand.localShadowCasters) {
+      jobs.push(this._localVsmPass.preparePipelines());
     }
     if (jobs.length > 0) {
       void Promise.allSettled(jobs);
@@ -4071,7 +4167,7 @@ export class Renderer {
         return Promise.all([
           this._present.preparePipelines(this._render_debug_view !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(this._render_debug_view), isNativeSurfaceOverlay(this._render_debug_view)),
           this._defaultViewState.exposure.preparePipelines(),
-          ...(this.bloom_enabled ? [this._bloom.preparePipelines()] : []),
+          ...(this.bloom_enabled ? [this._bloom.preparePipelines(this._lensFlareSettings.enabled)] : []),
           // Environment Resolve depends on the scene physical/OIT/mask/cloud
           // profile; its exact variant is prepared at the scene gate below.
           ...(this._environmentRuntime
@@ -5675,11 +5771,26 @@ export class Renderer {
       let localVsmPlan: LocalVsmFramePlan | null = null;
       let localVsmShadowIdsChanged = false;
       if (firstWorldView) {
+        let activeLocalCount = 0;
+        let activeShadowedPunctualCount = 0;
+        for (const light of scene.lights.elements) {
+          const i = light.intensity;
+          const col = light.color;
+          if (i > 1e-5 && (col[0]! > 1e-5 || col[1]! > 1e-5 || col[2]! > 1e-5)) {
+            if (light.type !== "directional") {
+              activeLocalCount++;
+              if (light.type !== "rect-area" && light.casts_shadow) {
+                activeShadowedPunctualCount++;
+              }
+            }
+          }
+        }
         let localVsmPipelinesReady = true;
         if (
           !bootstrapShading &&
           hasLit &&
           this._vsmSettings.localShadowsEnabled &&
+          activeShadowedPunctualCount > 0 &&
           this._localVsmPass &&
           !this._localVsmPass.pipelinesReady
         ) {
@@ -5697,16 +5808,6 @@ export class Renderer {
                 .catch(() => undefined);
             }
           );
-        }
-        let activeLocalCount = 0;
-        for (const light of scene.lights.elements) {
-          const i = light.intensity;
-          const col = light.color;
-          if (i > 1e-5 && (col[0]! > 1e-5 || col[1]! > 1e-5 || col[2]! > 1e-5)) {
-            if (light.type !== "directional") {
-              activeLocalCount++;
-            }
-          }
         }
         // M2 Unified 2-Way Routing: when > 16 active local lights route to all-stochastic MegaLightsV2
         // with CWBVH-8 active, bypass Local VSM completely so 24-64 lights never thrash the 1024-slot
@@ -5850,7 +5951,14 @@ export class Renderer {
                   : (((environmentGeneration ?? world.physical?.queryGeneration ?? 0) + state.lightningEpoch * 0x10000) & 0x7fffffff) >>> 0,
               resetHistory: cameraCut || cameraChanged || lightningEdgeOrActive,
               // Prepared transactions join this frame's submit and run their pre-finish work after GI.
-              trailingTransactions: this._frameCoordinator.hasPendingTransactions
+              trailingTransactions: this._frameCoordinator.hasPendingTransactions,
+              sunShadowEnabled:
+                environmentSource === "physical" &&
+                sun.solarEnabled &&
+                sunDirNorm[1] > -0.01 &&
+                this._shadowVisibilityEnabled &&
+                world.vsm !== null &&
+                world.vsm.profile !== "shadow-disabled"
             })
         );
       } else {

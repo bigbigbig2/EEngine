@@ -1,6 +1,7 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { packInstanceSwOmmTable, type SparseOpacityMicromapN3 } from "../../geometry/SparseOpacityMicromap.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
@@ -18,12 +19,13 @@ import {
   GI_LEASE_MAX_BYTES_PERFORMANCE,
   GI_LEASE_MAX_BYTES_QUALITY,
   GiSceneLease,
+  estimateProductsFitGiInlineCache,
   type GiSceneGeneration
 } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
 import { GiSceneQuery } from "./GiSceneQuery.js";
 import { GiScreenProbes } from "./GiScreenProbes.js";
-import { GiSurfaceCache, type GiSunVsmInputs } from "./GiSurfaceCache.js";
+import { GiSurfaceCache, type GiSunVsmInputs, type GiWorldTraceMode } from "./GiSurfaceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
 import {
   GI_SCREEN_PROBE_GEOMETRY_BYTES,
@@ -60,6 +62,8 @@ export interface GiRendererFrameInput {
   /** A prepared frame transaction joins this command's submission; its pre-finish
    * work may mutate GpuScene after GI encoded, so no query snapshot is captured. */
   readonly trailingTransactions: boolean;
+  /** True when sun VSM shadowing is active for this scene (selects exact GiSurfaceCache sunVsm variant on first compile). */
+  readonly sunShadowEnabled?: boolean;
 }
 
 /** FrameProgram binding of the `indirect-diffuse` producer for one View. */
@@ -378,29 +382,41 @@ export class GiRenderer {
    * admission without ever delaying first-frame Normal/Material pipelines. */
   static prewarmPipelines(
     device: GPUDevice,
-    options: Readonly<{ profile: GlobalIlluminationSettings["profile"]; physical: boolean }>
+    options: Readonly<{
+      profile: GlobalIlluminationSettings["profile"];
+      physical: boolean;
+      sunVsm?: boolean;
+      bankCount?: number;
+      worldMode?: GiWorldTraceMode;
+      instanceCount?: number;
+    }>
   ): Promise<void> {
     const octSize = giScreenProbeOctSize(options.profile);
     const priority = PipelineCompilationPriority.Background;
     const queue = PipelineCompilationQueue.forDevice(device);
+    const bankCount = options.bankCount ?? activeGeometryBankCount(device);
+    const worldMode: GiWorldTraceMode = options.worldMode ?? "auto";
+    const sunVsm = options.sunVsm ?? options.physical;
+    const cacheTriangles = worldMode === "cwbvh8";
     // Real GI production DAG: World SDF + Scene Query -> Surface Cache -> Screen Probes.
     // Still enqueued in the same tick so LPT credits schedule heavy shaders immediately while preserving dependency edges.
     const worldStage = queue.trackStage(
       { caller: "GiRenderer.prewarmPipelines", phase: "gi-world" },
       () => [
         GiWorldSdf.prewarm(device, priority),
-        // Pre-warm the uncached direct-bank trace shader (large scenes like Bistro exceed
-        // the 48 MiB decoded triangle cache budget and select uncached tracing at lease build).
-        GiSceneQuery.prewarm(device, false, false, priority)
+        // Match the device's actual geometry bank count and known inline-cache capability.
+        GiSceneQuery.prewarm(device, cacheTriangles, false, priority, bankCount, {
+          instanceCount: options.instanceCount
+        })
       ]
     );
     const cacheStage = queue.trackStage(
       { caller: "GiRenderer.prewarmPipelines", phase: "gi-world", dependencies: worldStage.jobIds },
-      () => GiSurfaceCache.prewarm(device, options.physical, priority)
+      () => GiSurfaceCache.prewarm(device, options.physical, priority, { worldMode, sunVsm })
     );
     const probeStage = queue.trackStage(
       { caller: "GiRenderer.prewarmPipelines", phase: "gi-world", dependencies: cacheStage.jobIds },
-      () => GiScreenProbes.prewarm(device, { octSize, physical: options.physical }, priority)
+      () => GiScreenProbes.prewarm(device, { octSize, physical: options.physical, worldMode }, priority)
     );
     return Promise.all([...worldStage.result, cacheStage.result, probeStage.result]).then(() => undefined);
   }
@@ -430,14 +446,19 @@ export class GiRenderer {
     }
     const primary = this.primaryView === input.view;
     this.prepareOwners(input);
+    const physical = input.physical !== null;
+    const resolvedWorldMode = this.resolveWorldMode(input);
+    const wantSunVsm =
+      (input.sunShadowEnabled ?? (physical && input.sunDirection[1] > -0.01)) &&
+      !captureAmortizationOff("revert.gi-cache-vsm");
+    const cwbvhAllowed = resolvedWorldMode === "cwbvh8";
     const cwbvhReadyNow =
-      this.lease?.generation?.query.shadowInlineReady === true &&
-      !captureAmortizationOff("revert.m3-gi-cwbvh8");
+      cwbvhAllowed &&
+      this.lease?.generation?.query.shadowInlineReady === true;
     const worldStreaming = !cwbvhReadyNow && this.worldSdf !== null && this.worldSdf.initialStreaming;
     const lightStage = this.lightingResponse(input);
     const response: 0 | 1 | 2 = lightStage !== 0 ? lightStage : worldStreaming ? 1 : 0;
     const override = this.oracleProbeOverride;
-    const physical = input.physical !== null;
     if (this.diagnosticResetSerialPending) {
       this.diagnosticSerialOffset = input.frameIndex;
       this.diagnosticResetSerialPending = false;
@@ -446,13 +467,20 @@ export class GiRenderer {
       this.diagnosticSerialOffset !== null
         ? Math.max(0, input.frameIndex - this.diagnosticSerialOffset)
         : input.frameIndex;
+    const worldModeKnown = resolvedWorldMode !== "deferred";
+    const generationReady = this.lease?.generation !== null;
+    const activeUseCwbvh8 =
+      worldModeKnown &&
+      cwbvhAllowed &&
+      (this.lease?.generation?.query.shadowInlineReady ?? false);
     const worldReady =
       this.worldSdf !== null &&
       this.worldSdf.ready &&
       this.surfaceCache !== null &&
-      this.surfaceCache.isReadyFor(physical) &&
+      worldModeKnown &&
+      generationReady &&
+      this.surfaceCache.isReadyFor(physical, activeUseCwbvh8, wantSunVsm) &&
       this.materialsOwner !== null &&
-      this.lease?.generation !== null &&
       !this.worldSdf.currentInstanceOverflow;
     let active = false;
     let computeReady = false;
@@ -470,7 +498,11 @@ export class GiRenderer {
       diffuse = override.diffuse;
       visibility = override.visibility;
       identity = override.identity;
-    } else if (worldReady && this.screenProbes !== null && this.screenProbes.isReadyFor(this.settings.profile, physical)) {
+    } else if (
+      worldReady &&
+      this.screenProbes !== null &&
+      this.screenProbes.isReadyFor(this.settings.profile, physical, activeUseCwbvh8)
+    ) {
       const output = this.screenProbes.prepareView(
         input.view,
         input.width,
@@ -520,6 +552,28 @@ export class GiRenderer {
   private giWorldSdfJobIds: readonly number[] = [];
   private giSurfaceCacheJobIds: readonly number[] = [];
 
+  /** Resolves the GI world-trace path (`cwbvh8` vs `sdf` vs `deferred`) strictly from device capability and
+   * exact `GiSceneQuery` capacity facts — never compiling unreachable split/SDF twins. */
+  private resolveWorldMode(input: GiRendererFrameInput): GiWorldTraceMode {
+    const device = this.graphics.device;
+    const canInlineCwbvh8 =
+      (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 15 &&
+      !captureAmortizationOff("revert.m3-gi-cwbvh8");
+    if (!canInlineCwbvh8) {
+      return "sdf";
+    }
+    const maxQueryBytes =
+      this.settings.profile === "quality"
+        ? GI_LEASE_MAX_BYTES_QUALITY
+        : GI_LEASE_MAX_BYTES_PERFORMANCE;
+    const predicted =
+      this.lease?.predictedInlineCache ??
+      estimateProductsFitGiInlineCache(device, input.products, maxQueryBytes);
+    if (predicted === true) return "cwbvh8";
+    if (predicted === false) return "sdf";
+    return "deferred";
+  }
+
   /** Starts background creation of the geometry lease and Native hit materials, kept live
    * across serials for the World SDF compose and surface cache cell-birth exact queries. */
   private prepareOwners(input: GiRendererFrameInput): void {
@@ -529,6 +583,10 @@ export class GiRenderer {
     const initialPhysical = input.physical !== null;
     const initialOctSize = giScreenProbeOctSize(this.settings.profile);
     this.lease ??= new GiSceneLease(device, this.graphics.gpu_scene, accounting, this.streaming);
+    const worldMode = this.resolveWorldMode(input);
+    const initialSunVsm =
+      (input.sunShadowEnabled ?? (initialPhysical && input.sunDirection[1] > -0.01)) &&
+      !captureAmortizationOff("revert.gi-cache-vsm");
     if (this.worldSdf === null && this.worldSdfPending === null) {
       const stage = queue.trackStage(
         { caller: "GiRenderer.prepareOwners", phase: "gi-world" },
@@ -543,7 +601,7 @@ export class GiRenderer {
     if (this.surfaceCache === null && this.surfaceCachePending === null) {
       const stage = queue.trackStage(
         { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giWorldSdfJobIds },
-        () => GiSurfaceCache.create(device, accounting, initialPhysical)
+        () => GiSurfaceCache.create(device, accounting, initialPhysical, { worldMode, sunVsm: initialSunVsm })
       );
       if (stage.jobIds.length > 0) this.giSurfaceCacheJobIds = stage.jobIds;
       this.surfaceCachePending = stage.result.then((owner) => {
@@ -559,12 +617,30 @@ export class GiRenderer {
             GiScreenProbes.create(device, accounting, {
               octSize: initialOctSize,
               physical: initialPhysical,
+              worldMode,
             })
         )
         .then((owner) => {
           if (this.stopped) { void owner.retire(); return; }
           this.screenProbes = owner;
         }, (error) => { this.failure = error; }).finally(() => { this.screenProbesPending = null; });
+    }
+    // Once a mega-scene's fine cut resolves `worldMode` from `"deferred"` to `"cwbvh8"` or `"sdf"`,
+    // immediately launch ONLY that confirmed world-trace path on the existing owners.
+    if (worldMode !== "deferred") {
+      const useCwbvh8 = worldMode === "cwbvh8";
+      if (this.surfaceCache !== null) {
+        queue.withScope(
+          { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giWorldSdfJobIds },
+          () => this.surfaceCache!.ensureWorldMode(initialPhysical, useCwbvh8, initialSunVsm)
+        );
+      }
+      if (this.screenProbes !== null) {
+        queue.withScope(
+          { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giSurfaceCacheJobIds },
+          () => this.screenProbes!.ensureWorldMode(initialPhysical, useCwbvh8)
+        );
+      }
     }
     if (this.lightGrid === null) {
       this.lightGrid = new GiLightGrid(device, accounting);
@@ -1037,6 +1113,7 @@ export class GiRenderer {
               hasDynamicOccluders: hasDynamicInstances,
               hasActiveSceneMotion: g3aStep.hasMacroOccluderMotion || lightSync.changed,
               hasZeroLocalLights: (this.lightGrid?.lightCount ?? 0) === 0,
+              preferCwbvh8: this.resolveWorldMode(input) === "cwbvh8",
               feedback
             }, worldPass);
           }
@@ -1146,6 +1223,7 @@ export class GiRenderer {
         preExposureBuffer: resources.preExposureBuffer,
         prevPreExposureBuffer: resources.prevPreExposureBuffer,
         wind: this.graphics.globalWind.bindings,
+        preferCwbvh8: this.resolveWorldMode(input) === "cwbvh8",
       });
     }
   }
