@@ -2485,7 +2485,7 @@ ${microMaterial}
         let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
         if (
           rep_work.instance_slot < arrayLength(&frame_instances) &&
-          frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+          frame_instances[rep_work.instance_slot].generation == select(settings.dimensions.w, settings.source.y, settings.source.y != 0u) &&
           rep_work.material_slot_or_range < native_material_count()
         ) {
           let rep_entry = native_material_entry(rep_work.material_slot_or_range);
@@ -2518,7 +2518,7 @@ ${microMaterial}
           let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
           if (
             rep_work.instance_slot < arrayLength(&frame_instances) &&
-            frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+            frame_instances[rep_work.instance_slot].generation == select(settings.dimensions.w, settings.source.y, settings.source.y != 0u) &&
             rep_work.material_slot_or_range < native_material_count()
           ) {
             let rep_entry = native_material_entry(rep_work.material_slot_or_range);
@@ -2556,7 +2556,7 @@ ${microMaterial}
         let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
         if (
           rep_work.instance_slot < arrayLength(&frame_instances) &&
-          frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+          frame_instances[rep_work.instance_slot].generation == select(settings.dimensions.w, settings.source.y, settings.source.y != 0u) &&
           rep_work.material_slot_or_range < native_material_count()
         ) {
           let rep_entry = native_material_entry(rep_work.material_slot_or_range);
@@ -2616,7 +2616,7 @@ ${sharedCachePopulate}
       let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
       if (
         rep_work.instance_slot < arrayLength(&frame_instances) &&
-        frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+        frame_instances[rep_work.instance_slot].generation == select(settings.dimensions.w, settings.source.y, settings.source.y != 0u) &&
         rep_work.material_slot_or_range < native_material_count()
       ) {
         let rep_entry = native_material_entry(rep_work.material_slot_or_range);
@@ -2818,7 +2818,7 @@ fn native_recover_winner(key: vec2u) -> NativeWinner {
   if (!geometry_key_in_range(decoded)) {
     return result;
   }
-  if (frame_instances[decoded.instance_slot].generation != settings.dimensions.w) {
+  if (frame_instances[decoded.instance_slot].generation != select(settings.dimensions.w, settings.source.y, settings.source.y != 0u)) {
     return result;
   }
   ${

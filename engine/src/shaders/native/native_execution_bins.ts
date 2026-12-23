@@ -56,7 +56,7 @@ struct BinSettings {
   pixels: u32,
   max_groups: u32,
   reserved0: u32,
-  reserved1: u32,
+  instance_generation: u32,
 }
 @group(0) @binding(0) var<uniform> settings: BinSettings;
 @group(0) @binding(1) var visibility: texture_2d<u32>;
@@ -103,7 +103,8 @@ fn winner_bin(pixel: vec2u, key: vec2u) -> vec2u {
   if (material_slot >= native_material_count()) {
     return vec2u(0xffffffffu, 1u);
   }
-  if (instances[instance_slot].generation != settings.generation) {
+  let expected_inst_gen = select(settings.generation, settings.instance_generation, settings.instance_generation != 0u);
+  if (instances[instance_slot].generation != expected_inst_gen) {
     return vec2u(0xffffffffu, 1u);
   }
   let material = native_material_entry(material_slot);

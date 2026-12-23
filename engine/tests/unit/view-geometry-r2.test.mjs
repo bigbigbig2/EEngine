@@ -29,9 +29,24 @@ import {
 } from "../../.test-dist/shaders/view_geometry_selection.js";
 import { SHADOW_TILE_QUERY_WGSL } from "../../.test-dist/shaders/shadow_tile_domain.js";
 import {
+  VIEW_GEOMETRY_CULL_PREPARE_WGSL,
   viewGeometryCullGroupsWgsl,
   viewGeometryCullInstancesWgsl
 } from "../../.test-dist/shaders/view_geometry_cull.js";
+import { VIEW_GEOMETRY_INSTANCE_REVS_WGSL } from "../../.test-dist/shaders/view_geometry_instances.js";
+import {
+  GPU_FRAME_INSTANCE_OFFSETS,
+  GPU_FRAME_INSTANCE_STRIDE,
+  GPU_WORLD_INSTANCE_BOUNDS_OFFSETS,
+  GPU_WORLD_INSTANCE_BOUNDS_STRIDE,
+  packWorldDerivedInstanceSlot,
+  worldHotInstanceGeneration
+} from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import {
+  GPU_INSTANCE_FLAGS,
+  GPU_INSTANCE_RECORD_STRIDE,
+  packGpuInstanceRecord
+} from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import {
   nativePacketVisibilityShader,
   nativeWindVelocityShader
@@ -292,4 +307,268 @@ test("R1.03 selection shader eliminates duplicate traverse_level1_bvh expansion,
   assert.ok(!m3.compiled.includes("Geometry/traverse_deep_bvh_fallback"), "LocalVsmPass depth <= 12 skips deep fallback");
   await localVsm.preparePipelines({ hierarchyMaxDepth: 15, banks: 1 });
   assert.ok(m3.compiled.includes("Geometry/traverse_deep_bvh_fallback"), "LocalVsmPass depth > 12 prepares deep fallback after initial ready");
+});
+
+test("R2.04 world-scoped InstanceDelta publication: derived hotInstances + worldBounds updated once per delta with abort rollback", async () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 1,
+    MAP_WRITE: 2,
+    COPY_SRC: 4,
+    COPY_DST: 8,
+    INDEX: 16,
+    VERTEX: 32,
+    UNIFORM: 64,
+    STORAGE: 128,
+    INDIRECT: 256,
+    QUERY_RESOLVE: 512
+  };
+  const { GpuScene } = await import("../../.test-dist/gpu/GpuScene.js");
+  const { GpuAssetStore } = await import("../../.test-dist/gpu/GpuAssetStore.js");
+  // 1. Shader contract: pre-cull reads 64 B EEngineWorldInstanceBounds (zero mat4 world transforms or sphere transforms)
+  const caps = mockCaps({ subgroups: true, subgroupId: true, subgroupUniformity: true });
+  for (const shadowAware of [false, true]) {
+    const cullWgsl = viewGeometryCullInstancesWgsl(caps, shadowAware);
+    const cullBody = cullWgsl.slice(cullWgsl.indexOf("fn cull_instances("));
+    assert.ok(cullWgsl.includes("array<EEngineWorldInstanceBounds>"), "cull_instances reads 64 B worldBounds");
+    assert.ok(!cullBody.includes("eengine_instance_current_object_to_world"), "cull_instances must not unpack mat4 transforms");
+    assert.ok(!cullBody.includes("hierarchy_transform_sphere("), "cull_instances must not recompute world spheres");
+    assert.ok(!cullWgsl.includes("cull_instance_bounds_visible("), "cull_instances must not recompute world AABBs");
+    assert.ok(cullBody.includes("if ((cull.counts.w & 4u) != 0u)"), "impostor compaction must be gated on impostor mode");
+  }
+  assert.ok(!VIEW_GEOMETRY_CULL_PREPARE_WGSL.includes("prepare_snapshot_dispatch"), "per-view snapshot dispatch must be removed");
+  assert.ok(VIEW_GEOMETRY_INSTANCE_REVS_WGSL.includes("rev_table[settings.w + slot]"), "delta rev stamper writes rev_table only");
+  assert.ok(!VIEW_GEOMETRY_INSTANCE_REVS_WGSL.includes("EEngineFrameInstanceRecord"), "delta rev stamper does not rewrite frame instances");
+
+  // 2. Pure math parity for packWorldDerivedInstanceSlot (mirrored, non-uniform scale, moving, unbounded)
+  const srcBytes = packGpuInstanceRecord({
+    geometryRecordIndex: 3,
+    geometryGeneration: 1,
+    productTableSlot: 0,
+    materialHandle: 0x00020007,
+    flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow,
+    debugId: 42,
+    boundsSphere: [1, 2, 3, 2.5],
+    boundsMin: [-1, -2, -3],
+    boundsMax: [3, 6, 9],
+    currentObjectToWorld: new Float32Array([
+      -2, 0, 0, 0,
+      0, 3, 0, 0,
+      0, 0, 1, 0,
+      10, 20, 30, 1
+    ]),
+    previousObjectToWorld: new Float32Array([
+      -2, 0, 0, 0,
+      0, 3, 0, 0,
+      0, 0, 1, 0,
+      9, 20, 30, 1
+    ]),
+    deformationMotionValid: true,
+    dynamicRevision: 0
+  });
+  const hotBytes = new Uint8Array(GPU_FRAME_INSTANCE_STRIDE);
+  const boundsBytes = new Uint8Array(GPU_WORLD_INSTANCE_BOUNDS_STRIDE);
+  packWorldDerivedInstanceSlot(
+    new DataView(srcBytes.buffer),
+    0,
+    new DataView(hotBytes.buffer),
+    0,
+    new DataView(boundsBytes.buffer),
+    0,
+    1
+  );
+  const hv = new DataView(hotBytes.buffer);
+  const bv = new DataView(boundsBytes.buffer);
+  assert.equal(hv.getUint32(GPU_FRAME_INSTANCE_OFFSETS.materialAndBin, true), 7);
+  assert.equal(hv.getUint32(GPU_FRAME_INSTANCE_OFFSETS.generation, true), 1);
+  const hotFlags = hv.getUint32(GPU_FRAME_INSTANCE_OFFSETS.flags, true);
+  assert.ok((hotFlags & GPU_INSTANCE_FLAGS.MirrorHandedness) !== 0, "negative det sets MirrorHandedness");
+  assert.ok((hotFlags & GPU_INSTANCE_FLAGS.NonUniformScale) !== 0, "(-2,3,1) sets NonUniformScale");
+  assert.ok((hotFlags & GPU_INSTANCE_FLAGS.MotionNonIdentity) !== 0, "translation delta sets MotionNonIdentity");
+  assert.ok((hotFlags & GPU_INSTANCE_FLAGS.DynamicShadowCaster) !== 0, "moving object sets DynamicShadowCaster");
+  assert.ok(Math.abs(hv.getFloat32(GPU_FRAME_INSTANCE_OFFSETS.conservativeScale, true) - 3.0) < 1e-4);
+  // Center = (1, 2, 3) -> world center = (-2*1+10, 3*2+20, 1*3+30) = (8, 26, 33)
+  // Extent = (2, 4, 6) -> world extent = (4, 12, 6) + guard
+  assert.ok(Math.abs(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.aabbCenterFlags, true) - 8) < 1e-5);
+  assert.ok(Math.abs(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.aabbCenterFlags + 4, true) - 26) < 1e-5);
+  assert.ok(Math.abs(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.aabbCenterFlags + 8, true) - 33) < 1e-5);
+  assert.ok(Math.abs(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.aabbExtentRadius, true) - 4) < 1e-3);
+  assert.ok(Math.abs(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.aabbExtentRadius + 4, true) - 12) < 1e-3);
+  assert.ok(Math.abs(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.aabbExtentRadius + 8, true) - 6) < 1e-3);
+  assert.ok(Math.abs(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.aabbExtentRadius + 12, true) - 7.5) < 1e-3);
+  assert.equal(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.sphereCenterOriginX + 12, true), 10);
+  assert.equal(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.originYZPad, true), 20);
+  assert.equal(bv.getFloat32(GPU_WORLD_INSTANCE_BOUNDS_OFFSETS.originYZPad + 4, true), 30);
+
+  // 3. GpuScene.syncDerivedInstances once-per-delta ownership, zero duplicate updates across 4 views, abort rollback, removal zeroing
+  const buffers = [];
+  const makeMockBuffer = (desc) => {
+    const data = new Uint8Array(desc.size);
+    const buf = {
+      label: desc.label,
+      size: desc.size,
+      usage: desc.usage,
+      bytes: data,
+      destroyed: false,
+      getMappedRange: () => data.buffer,
+      unmap: () => {},
+      destroy: () => { buf.destroyed = true; }
+    };
+    buffers.push(buf);
+    return buf;
+  };
+  const device = {
+    limits: { maxBufferSize: 256 * 1024 * 1024, maxStorageBufferBindingSize: 128 * 1024 * 1024 },
+    lost: new Promise(() => {}),
+    createBuffer: makeMockBuffer,
+    queue: {
+      writeBuffer: (buf, offset, data, dataOffset = 0, size) => {
+        const src = ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset + dataOffset, size ?? data.byteLength - dataOffset)
+          : new Uint8Array(data, dataOffset, size ?? data.byteLength - dataOffset);
+        buf.bytes.set(src, offset);
+      },
+      onSubmittedWorkDone: () => Promise.resolve()
+    }
+  };
+  const makeCmd = () => {
+    const observers = [];
+    const writes = [];
+    const copies = [];
+    const cmd = {
+      device,
+      closed: false,
+      gpuDone: Promise.resolve(),
+      observeSubmission: (obs) => observers.push(obs),
+      writeBuffer: (buf, offset, data, dataOffset, size) => {
+        const copy = new Uint8Array(data, dataOffset, size).slice();
+        writes.push({ buf, offset, copy });
+      },
+      copyBufferToBuffer: (src, srcOff, dst, dstOff, size) => {
+        copies.push({ src, srcOff, dst, dstOff, size });
+      },
+      submit() {
+        for (const c of copies) {
+          c.dst.bytes.set(c.src.bytes.subarray(c.srcOff, c.srcOff + c.size), c.dstOff);
+        }
+        for (const w of writes) {
+          w.buf.bytes.set(w.copy, w.offset);
+        }
+        for (const obs of observers) obs.submitted?.(cmd.gpuDone);
+        cmd.closed = true;
+      },
+      abort() {
+        for (const obs of observers) obs.aborted?.();
+        cmd.closed = true;
+      }
+    };
+    return cmd;
+  };
+
+  const assets = new GpuAssetStore(device);
+  const scene = new GpuScene(device, assets);
+  const N = 16;
+  const transforms = new Float32Array(N * 16);
+  const spheres = new Float32Array(N * 4);
+  const bMin = new Float32Array(N * 3);
+  const bMax = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) {
+    transforms[i * 16 + 0] = 1;
+    transforms[i * 16 + 5] = 1;
+    transforms[i * 16 + 10] = 1;
+    transforms[i * 16 + 15] = 1;
+    transforms[i * 16 + 12] = i * 2;
+    spheres.set([0, 0, 0, 1], i * 4);
+    bMin.set([-1, -1, -1], i * 3);
+    bMax.set([1, 1, 1], i * 3);
+  }
+  const initCmd = makeCmd();
+  const handle = scene.instantiate(
+    {
+      count: N,
+      geometryHandles: [],
+      virtualGeometry: { productTableSlot: 0, productGeneration: 1, assetCount: 1 },
+      geometryIndices: new Uint32Array(N),
+      materialHandles: new Uint32Array(N),
+      currentTransforms: transforms,
+      boundsSpheres: spheres,
+      boundsMin: bMin,
+      boundsMax: bMax,
+      flags: new Uint32Array(N).fill(GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow)
+    },
+    initCmd
+  );
+  initCmd.submit();
+
+  // Lazy zero allocation before first view sync
+  assert.equal(scene.derivedInstanceEvidence().allocated, false, "derived buffers stay lazy until requested");
+
+  // First sync (Main view) flushes all N slots; views 2..4 in same frame flush 0 slots!
+  const frame1Cmd = makeCmd();
+  const mainSync = scene.syncDerivedInstances(handle, frame1Cmd);
+  assert.equal(mainSync.flushedSlots, N);
+  assert.equal(worldHotInstanceGeneration(mainSync.hotInstances), mainSync.instanceGeneration);
+  assert.equal(scene.syncDerivedInstances(handle, frame1Cmd).flushedSlots, 0, "Transparent view reuses published world state");
+  assert.equal(scene.syncDerivedInstances(handle, frame1Cmd).flushedSlots, 0, "Sun VSM view reuses published world state");
+  assert.equal(scene.syncDerivedInstances(handle, frame1Cmd).flushedSlots, 0, "Local VSM view reuses published world state");
+  frame1Cmd.submit();
+  assert.equal(scene.derivedInstanceEvidence().slotUpdateCount, N);
+  assert.equal(scene.derivedInstanceEvidence().flushCount, 1);
+
+  // Patch 3 moving rings (like Atrium K12): only 3 slots updated ONCE across all 4 views!
+  const moved3 = new Float32Array(3 * 16);
+  for (let k = 0; k < 3; k++) {
+    moved3[k * 16 + 0] = 1;
+    moved3[k * 16 + 5] = 1;
+    moved3[k * 16 + 10] = 1;
+    moved3[k * 16 + 15] = 1;
+    moved3[k * 16 + 12] = 100 + k * 5;
+  }
+  const patchCmd = makeCmd();
+  const patchRes = scene.patch(
+    handle,
+    { frameId: 2, transforms: { indices: new Uint32Array([2, 5, 11]), transforms: moved3 } },
+    patchCmd
+  );
+  assert.equal(patchRes.transformCount, 3);
+  const s1 = scene.syncDerivedInstances(handle, patchCmd);
+  assert.equal(s1.flushedSlots, 3, "exactly 3 dirty slots updated on Main view");
+  assert.equal(scene.syncDerivedInstances(handle, patchCmd).flushedSlots, 0, "0 duplicate updates on Transparent");
+  assert.equal(scene.syncDerivedInstances(handle, patchCmd).flushedSlots, 0, "0 duplicate updates on Sun VSM");
+  assert.equal(scene.syncDerivedInstances(handle, patchCmd).flushedSlots, 0, "0 duplicate updates on Local VSM");
+  patchCmd.submit();
+  assert.equal(scene.derivedInstanceEvidence().slotUpdateCount, N + 3);
+  const dom = scene.domain(handle);
+  const hotView = new DataView(s1.hotInstances.bytes.buffer);
+  const bndView = new DataView(s1.worldBounds.bytes.buffer);
+  for (let k = 0; k < 3; k++) {
+    const phys = dom.physicalSlots[[2, 5, 11][k]];
+    assert.equal(hotView.getFloat32(phys * GPU_FRAME_INSTANCE_STRIDE + 12, true), 100 + k * 5);
+    assert.equal(bndView.getFloat32(phys * GPU_WORLD_INSTANCE_BOUNDS_STRIDE, true), 100 + k * 5);
+    assert.ok((hotView.getUint32(phys * GPU_FRAME_INSTANCE_STRIDE + 52, true) & GPU_INSTANCE_FLAGS.MotionNonIdentity) !== 0);
+  }
+
+  // Negative control 1: Aborted patch must NOT corrupt committed worldBounds or hotInstances
+  const abortMoved = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 999, 0, 0, 1]);
+  const abortCmd = makeCmd();
+  scene.patch(handle, { frameId: 3, transforms: { indices: new Uint32Array([2]), transforms: abortMoved } }, abortCmd);
+  scene.syncDerivedInstances(handle, abortCmd);
+  abortCmd.abort();
+  const afterAbort = scene.syncDerivedInstances(handle);
+  assert.equal(afterAbort.flushedSlots, 0);
+  const phys2 = dom.physicalSlots[2];
+  assert.equal(hotView.getFloat32(phys2 * GPU_FRAME_INSTANCE_STRIDE + 12, true), 100, "aborted patch restores hotInstances");
+  assert.equal(bndView.getFloat32(phys2 * GPU_WORLD_INSTANCE_BOUNDS_STRIDE, true), 100, "aborted patch restores worldBounds");
+
+  // Negative control 2: Removed instance zeroes generation & flags in hotInstances and worldBounds
+  const remPhys = dom.physicalSlots[5];
+  const remCmd = makeCmd();
+  scene.remove(handle, new Uint32Array([5]), remCmd);
+  scene.syncDerivedInstances(handle, remCmd);
+  remCmd.submit();
+  assert.equal(hotView.getUint32(remPhys * GPU_FRAME_INSTANCE_STRIDE + 56, true), 0, "removed slot generation zeroed");
+  assert.equal(hotView.getUint32(remPhys * GPU_FRAME_INSTANCE_STRIDE + 52, true), 0, "removed slot flags zeroed");
+  assert.equal(bndView.getUint32(remPhys * GPU_WORLD_INSTANCE_BOUNDS_STRIDE + 12, true), 0, "removed slot bounds flags zeroed");
+
+  scene.destroy();
+  assets.destroy();
 });

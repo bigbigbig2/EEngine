@@ -102,8 +102,7 @@ export class ShadowGeometryWork {
       false,
       existing?.execution,
       "opaque",
-      main.instances,
-      main
+      main.instances
     );
     let bounds: ShadowMeshletBounds;
     try {

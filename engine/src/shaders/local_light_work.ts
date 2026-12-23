@@ -21,7 +21,7 @@ ${VIEW_GEOMETRY_WGSL}
 ${transparentReceiverBoundsWgsl(5)}
 struct WorkSettings {
   bounds: u32, task_counts: u32, task_prefix: u32, counts: u32,
-  cursors: u32, occupancy: u32, indirect_width: u32, reserved: u32,
+  cursors: u32, occupancy: u32, indirect_width: u32, instance_generation: u32,
 }
 @group(0) @binding(0) var<uniform> parameters: LocalLightParameters;
 @group(0) @binding(1) var<uniform> settings: WorkSettings;
@@ -44,7 +44,8 @@ fn transparent_occupancy(@builtin(global_invocation_id) id: vec3u) {
   let record = work.refs[slot];
   if record.instance_slot >= arrayLength(&instances) { return; }
   let instance = instances[record.instance_slot];
-  if instance.generation != work.control.generation { return; }
+  let expected_inst_gen = select(work.control.generation, settings.instance_generation, settings.instance_generation != 0u);
+  if instance.generation != expected_inst_gen { return; }
   let transform = hot_instance_object_to_world(instance);
   let bound = transparent_receiver_bounds(record, vec3f(0.0), vec3f(0.0));
   let local_center = (bound.low + bound.high) * 0.5;

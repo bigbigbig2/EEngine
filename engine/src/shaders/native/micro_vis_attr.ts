@@ -316,7 +316,7 @@ fn micro_vis_attr_interpolate(
           dec0.instance_slot < arrayLength(&frame_instances) &&
           dec0.descriptor_slot != 0u &&
           dec0.descriptor_slot < dcap &&
-          frame_instances[dec0.instance_slot].generation == settings.dimensions.w
+          frame_instances[dec0.instance_slot].generation == select(settings.dimensions.w, settings.source.y, settings.source.y != 0u)
         ) {
           let cl = hot_raster_cluster_read(&source_heap, dec0.descriptor_slot);
           let v_cnt = hot_raster_vertex_count(cl);
@@ -511,7 +511,7 @@ fn micro_vis_attr_interpolate(
   }
   let inst_slot = decoded.instance_slot;
   let desc_slot = decoded.descriptor_slot;
-  if (frame_instances[inst_slot].generation != settings.dimensions.w) {
+  if (frame_instances[inst_slot].generation != select(settings.dimensions.w, settings.source.y, settings.source.y != 0u)) {
     micro_attrs[local_idx].v0 = vec4u(0u);
     return;
   }

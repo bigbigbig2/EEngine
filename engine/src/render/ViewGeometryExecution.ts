@@ -33,7 +33,7 @@ import type { GpuSceneBindings } from "../gpu/GpuScene.js";
 import type { GpuNativeMaterialPublication } from "../gpu/GpuNativeMaterialPublication.js";
 import type { GeometryHierarchyView } from "../geometry/GeometryHierarchy.js";
 import type { ResourceHandle } from "../gpu/ResourceAccounting.js";
-import { GPU_FRAME_INSTANCE_STRIDE } from "../gpu/GpuFrameInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE, worldHotInstanceGeneration } from "../gpu/GpuFrameInstanceAbi.js";
 import { activeGeometryBankCount } from "../gpu/GeometryProductBytePool.js";
 import {
   GPU_INSTANCE_FLAGS,
@@ -83,7 +83,7 @@ import {
   geometryCapabilityKey,
   type WebGpuGeometryCapabilities
 } from "../shaders/subgroup_primitives.js";
-import { VIEW_GEOMETRY_INSTANCES_WGSL } from "../shaders/view_geometry_instances.js";
+import { VIEW_GEOMETRY_INSTANCE_REVS_WGSL } from "../shaders/view_geometry_instances.js";
 import {
   VIEW_CULL_SETTINGS_BYTES,
   VIEW_CULL_SETTINGS_WORDS,
@@ -141,10 +141,9 @@ interface PipelinePack {
   };
   readonly cullGroups: PreparedComputePipeline;
   readonly prepareCullInstances: PreparedComputePipeline;
-  readonly prepareSnapshot: PreparedComputePipeline;
   readonly cullInstances: PreparedComputePipeline;
   readonly cullInstancesShadow: PreparedComputePipeline;
-  readonly instance: PreparedComputePipeline;
+  readonly instanceRevs: PreparedComputePipeline;
   readonly prepareLevel1: PreparedComputePipeline;
   readonly traverseLevel1: PreparedComputePipeline;
   readonly prepareLevel2: PreparedComputePipeline;
@@ -211,7 +210,7 @@ export function viewGeometryLayoutEntries(banks: number, specA = false) {
     write(8),
     write(9)
   ];
-  const instance = [uniform(0, 16), read(1), read(2), write(3), read(4), write(5)];
+  const instance = [uniform(0, 16), read(1), read(2), read(3), write(4)];
   // 3 storage buffers in Group 0 + 1 in dispatchLayout = 4 storage buffers total.
   const selectionPrep = [uniform(0, 256), uniform(1, 144), write(5), write(6), read(9)];
   // 6 storage buffers in Group 0 + 2 in hzbLayout = 8 storage buffers total (WebGPU Core <= 8).
@@ -416,8 +415,8 @@ function pipelinePack(
     label: "Geometry/shadow instance pre-cull"
   });
   const instanceModule = device.createShaderModule({
-    code: VIEW_GEOMETRY_INSTANCES_WGSL,
-    label: "Geometry/frozen instance snapshot"
+    code: VIEW_GEOMETRY_INSTANCE_REVS_WGSL,
+    label: "Geometry/delta instance revisions"
   });
   const selectionPrepareModule = device.createShaderModule({
     code: viewGeometrySelectionPrepareWgsl(true),
@@ -502,12 +501,6 @@ function pipelinePack(
     "prepare_cull_instances_dispatch",
     [cullPrepareLayout]
   );
-  const prepareSnapshot = compute(
-    "Geometry/prepare_snapshot_dispatch",
-    cullPrepareModule,
-    "prepare_snapshot_dispatch",
-    [cullPrepareLayout]
-  );
   const cullInstances = compute(
     "Geometry/cull_instances",
     cullInstancesModule,
@@ -520,7 +513,7 @@ function pipelinePack(
     "cull_instances",
     [cullInstancesLayout]
   );
-  const instance = compute("Geometry/instance snapshot", instanceModule, "main", [instanceLayout]);
+  const instanceRevs = compute("Geometry/delta instance revisions", instanceModule, "main", [instanceLayout]);
 
   const prepareLevel1 = compute(
     "Geometry/prepare_level1_traversal",
@@ -634,10 +627,9 @@ function pipelinePack(
   const ready = Promise.all([
     cullGroups.prepare(),
     prepareCullInstances.prepare(),
-    prepareSnapshot.prepare(),
     cullInstances.prepare(),
     cullInstancesShadow.prepare(),
-    instance.prepare(),
+    instanceRevs.prepare(),
     prepareLevel1.prepare(),
     traverseLevel1.prepare(),
     prepareLevel2.prepare(),
@@ -685,10 +677,9 @@ function pipelinePack(
     swMergeDescriptor,
     cullGroups,
     prepareCullInstances,
-    prepareSnapshot,
     cullInstances,
     cullInstancesShadow,
-    instance,
+    instanceRevs,
     prepareLevel1,
     traverseLevel1,
     prepareLevel2,
@@ -890,16 +881,20 @@ export class ViewGeometryExecution {
     asset: GeometryTraversalAsset;
     roleExcluded?: boolean;
   }>;
-  // Instance role membership is recomputed only when the GPU scene or the
-  // role's required/excluded flags change (review 10.20: no camera proof).
+  // Instance role membership is recomputed incrementally from InstanceDelta
+  // (only visibility/structural changes touch roleExcluded; transform-only deltas skip O(N) scan).
   #rolesRevision = -1;
+  #rolesContentRevision = -1;
+  #rolesResourceEpoch = -1;
   #rolesRequiredFlags = -1;
   #rolesExcludedFlags = -1;
+  readonly #slotToPlanInput = new Map<number, number>();
   readonly #nodeCapacity: number;
   readonly #needsSecondLevel2: boolean;
   readonly #needsDeepBvhFallback: boolean;
   readonly #directRefs: boolean;
-  readonly #mainForPatch?: ViewGeometryExecution;
+  readonly #instanceGeneration: number;
+  #worldBounds: GPUBuffer;
   readonly #boundsRevisions = new Map<GeometryTraversalAsset["bounds"], number>();
   #frontierWord = 0;
   #slotBatchWord = 0;
@@ -944,6 +939,9 @@ export class ViewGeometryExecution {
   }
   get currentGeneration(): number {
     return this.#currentGeneration;
+  }
+  get instanceGeneration(): number {
+    return this.#instanceGeneration;
   }
   get visibleBitmap(): GPUBuffer {
     return this.#visibleBitmap;
@@ -992,13 +990,24 @@ export class ViewGeometryExecution {
   readonly #cullDispatch: GPUBuffer;
   readonly #emptyBitmap: GPUBuffer;
   readonly #dummyInstanceRevs: GPUBuffer;
-  #boundInstanceRevs?: GPUBuffer;
+  #revDeltaSlots?: GPUBuffer;
+  #revDeltaSlotsCapacity = 0;
+  #revDeltaUpload = new Uint32Array(0);
+  #revDeltaBindGroup?: GPUBindGroup;
+  #revFullBindGroup?: GPUBindGroup;
+  #boundRevFullActiveSlots?: GPUBuffer;
+  #boundRevFullBuffer?: GPUBuffer;
+  #boundRevDeltaSlots?: GPUBuffer;
+  #boundRevDeltaBuffer?: GPUBuffer;
+  #revHalfSyncedRevision: [number, number] = [-1, -1];
+  #revHalfSyncedBuffer: [GPUBuffer | undefined, GPUBuffer | undefined] = [undefined, undefined];
+  #revHalfSyncedEpoch: [number, number] = [-1, -1];
   #visibleGroups!: GPUBuffer;
   #visibleGroupsCapacity = 0;
   #visibleSlots!: GPUBuffer;
   #visibleSlotsCapacity = 0;
-  #patchSlots!: GPUBuffer;
-  #patchSlotsCapacity = 0;
+  #impostorSlots!: GPUBuffer;
+  #impostorSlotsCapacity = 0;
   #visibleBitmap!: GPUBuffer;
   #visibleBitmapWords = 0;
   #impostorDrawArgs?: GPUBuffer;
@@ -1011,8 +1020,9 @@ export class ViewGeometryExecution {
   #cullInstanceBindGroup?: GPUBindGroup;
   #boundGroupsBuffer?: GPUBuffer;
   #boundMembersBuffer?: GPUBuffer;
+  #boundWorldBoundsBuffer?: GPUBuffer;
   #boundCullShadowTiles?: GPUBuffer;
-  #boundMainBitmap?: GPUBuffer;
+  #boundImpostorPrevBitmap?: GPUBuffer;
   #settings!: GPUBuffer;
   #settingsBytes!: Uint8Array<ArrayBuffer>;
   #settingsView!: DataView;
@@ -1035,7 +1045,6 @@ export class ViewGeometryExecution {
   readonly #emptyGroup1: GPUBindGroup;
   readonly #demandActive: GPUBuffer;
   readonly #demandMask: GPUBuffer;
-  #instanceGroup!: GPUBindGroup;
   readonly #routePrepGroup: GPUBindGroup;
   readonly #routePrepRecoveryGroup: GPUBindGroup;
   readonly #routeGroup: GPUBindGroup;
@@ -1112,29 +1121,19 @@ export class ViewGeometryExecution {
     previous?: ViewGeometryExecution,
     readonly role: "opaque" | "transparent" = "opaque",
     sharedInstances?: GPUBuffer,
-    mainForPatch?: ViewGeometryExecution,
+    _mainForPatch?: ViewGeometryExecution,
     capabilityOverrides?: Partial<WebGpuGeometryCapabilities>
   ) {
     const device = graphics.device,
       product = runtime.virtualGeometry;
     if (!product || !runtime.nativeMaterials)
       throw new Error("View geometry requires admitted G5 and native material owners");
-    if (mainForPatch !== undefined) {
-      if (mainForPatch.camera !== camera) {
-        throw new Error("Shadow patch snapshot requires sharing the main view camera buffer");
-      }
-      if (sharedInstances !== mainForPatch.instances) {
-        throw new Error("Shadow patch snapshot requires sharing the main view frame instances buffer");
-      }
-    }
-    this.#mainForPatch = mainForPatch;
     this.#pack = pipelinePack(graphics, product.banks.length, capabilityOverrides);
     this.#pack.cullGroups.requirePrepared();
     this.#pack.prepareCullInstances.requirePrepared();
-    this.#pack.prepareSnapshot.requirePrepared();
     this.#pack.cullInstances.requirePrepared();
     this.#pack.cullInstancesShadow.requirePrepared();
-    this.#pack.instance.requirePrepared();
+    this.#pack.instanceRevs.requirePrepared();
     this.#pack.prepareLevel1.requirePrepared();
     this.#pack.traverseLevel1.requirePrepared();
     this.#pack.prepareLevel2.requirePrepared();
@@ -1196,11 +1195,13 @@ export class ViewGeometryExecution {
         (flags & initialRequiredFlags) !== initialRequiredFlags ||
         (flags & initialExcludedFlags) !== 0;
       const roleExcluded = (flags & GPU_INSTANCE_FLAGS.Active) === 0 || roleMismatch;
+      const inputIndex = this.#planInputs.length;
       this.#planInputs.push({
         ...member,
         asset,
         roleExcluded
       });
+      this.#slotToPlanInput.set(member.instance, inputIndex);
       if (!roleMismatch) {
         if (potentialRefs < VIEW_GEOMETRY_REF_QUEUE_CAPACITY) {
           potentialRefs += geometryTraversalClusterUpperBound(asset);
@@ -1237,6 +1238,8 @@ export class ViewGeometryExecution {
     );
     try {
       this.resident = product.residentClusters;
+      const derived = graphics.gpu_scene.syncDerivedInstances(runtime.instanceHandle);
+      this.#worldBounds = derived.worldBounds;
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
       const buffer = (label: string, bytes: number, usage = storage) => this.allocate(label, bytes, usage);
       this.refs = buffer(
@@ -1244,12 +1247,8 @@ export class ViewGeometryExecution {
         VIEW_GEOMETRY_CONTROL_BYTES + this.capacity.refs * VIEW_CLUSTER_REF_BYTES,
         storage | GPUBufferUsage.INDIRECT
       );
-      this.instances =
-        sharedInstances ??
-        buffer(
-          "View frozen frame instance records",
-          Math.max(1, scene.highWaterCount) * GPU_FRAME_INSTANCE_STRIDE
-        );
+      this.instances = sharedInstances ?? derived.hotInstances;
+      this.#instanceGeneration = worldHotInstanceGeneration(this.instances) || derived.instanceGeneration;
       this.hwClusters = buffer(
         "View compacted HW cluster refs",
         raster ? this.capacity.hwClustersBytes : 16
@@ -1381,17 +1380,16 @@ export class ViewGeometryExecution {
         "View visible physical instance slots",
         4 + this.#visibleSlotsCapacity * 4
       );
-      this.#patchSlotsCapacity = mainForPatch !== undefined ? this.#visibleSlotsCapacity : 1;
-      this.#patchSlots = buffer(
-        "View offscreen shadow patch slots",
-        4 + this.#patchSlotsCapacity * 4
+      this.#impostorSlotsCapacity = 1;
+      this.#impostorSlots = buffer(
+        "View visible impostor slots",
+        4 + this.#impostorSlotsCapacity * 4
       );
       this.#visibleBitmapWords = Math.max(1, Math.ceil(Math.max(scene.highWaterCount, initialGroups.highWater) / 32));
       this.#visibleBitmap = buffer(
         "View visible physical slot bitmap",
         this.#visibleBitmapWords * 4
       );
-      this.rebuildInstanceBindGroup();
       this.configureTraversal();
       const pageCount = Math.max(1, product.pageCount);
       this.#demandActive = buffer("View bounded page demand accumulation", 32 + pageCount * 32);
@@ -1502,8 +1500,10 @@ export class ViewGeometryExecution {
       this.#vtFeedbackBundles = builtRoutes.vtFeedbackBundles;
       this.#windVelocityRoutes = builtRoutes.windVelocityRoutes;
       this.#windVelocityGroup1Layout = builtRoutes.windVelocityGroup1Layout;
+      // Only raster main views consume transparent packets; non-raster shadow/local-VSM/precipitation
+      // views exclude transparent instances and never consume `.transparent`, avoiding dead 245 passes.
       this.transparent =
-        role === "opaque" && publication.transparentRoutes.length > 0
+        raster && role === "opaque" && publication.transparentRoutes.length > 0
           ? new ViewGeometryExecution(
               graphics,
               runtime,
@@ -1532,7 +1532,8 @@ export class ViewGeometryExecution {
     const device = this.graphics.device;
     const product = this.runtime.virtualGeometry!;
     if (view) {
-      const revision = this.graphics.gpu_scene.queryBindings(command).mutationSerial;
+      const queryBindings = this.graphics.gpu_scene.queryBindings(command);
+      const revision = queryBindings.mutationSerial;
       const requiredFlags = (frame!.requiredFlags ?? 0) >>> 0;
       const excludedFlags = (frame!.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent) >>> 0;
       if (
@@ -1540,30 +1541,82 @@ export class ViewGeometryExecution {
         requiredFlags !== this.#rolesRequiredFlags ||
         excludedFlags !== this.#rolesExcludedFlags
       ) {
-        // Batches depend only on which instances take part in this role; the
-        // GPU frustum/LOD predicates decide visibility and capacity overflow.
-        const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
-        for (let inputIndex = 0; inputIndex < this.#planInputs.length; inputIndex++) {
-          const input = this.#planInputs[inputIndex]!;
-          const flags = records.getUint32(
-            input.ordinal * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
-            true
-          );
-          const excluded =
-            (flags & GPU_INSTANCE_FLAGS.Active) === 0 ||
-            (flags & requiredFlags) !== requiredFlags ||
-            (flags & excludedFlags) !== 0;
-          if (excluded !== input.roleExcluded) {
-            input.roleExcluded = excluded;
-            this.plan.invalidateInput(inputIndex);
+        const prevRolesRevision = this.#rolesRevision;
+        const prevRolesContentRevision = this.#rolesContentRevision;
+        const prevRolesResourceEpoch = this.#rolesResourceEpoch;
+        const prevRequiredFlags = this.#rolesRequiredFlags;
+        const prevExcludedFlags = this.#rolesExcludedFlags;
+        const sameRoleFilter =
+          requiredFlags === this.#rolesRequiredFlags &&
+          excludedFlags === this.#rolesExcludedFlags &&
+          queryBindings.resourceEpoch === this.#rolesResourceEpoch &&
+          this.#rolesContentRevision >= 0;
+        let incrementalHandled = false;
+        let invalidatedAny = false;
+        if (sameRoleFilter) {
+          const delta = this.graphics.gpu_scene.changesSince(this.#rolesContentRevision, command);
+          if (delta.kind === "ok" && !delta.entries.some((e) => e.kind === "structural")) {
+            incrementalHandled = true;
+            const roleTouched = delta.entries.filter((e) => e.kind === "visibility" || e.kind === "material");
+            if (roleTouched.length > 0) {
+              const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
+              for (let i = 0; i < roleTouched.length; i++) {
+                const inputIndex = this.#slotToPlanInput.get(roleTouched[i]!.physicalSlot);
+                if (inputIndex === undefined) continue;
+                const input = this.#planInputs[inputIndex]!;
+                const flags = records.getUint32(
+                  input.ordinal * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
+                  true
+                );
+                const excluded =
+                  (flags & GPU_INSTANCE_FLAGS.Active) === 0 ||
+                  (flags & requiredFlags) !== requiredFlags ||
+                  (flags & excludedFlags) !== 0;
+                if (excluded !== input.roleExcluded) {
+                  input.roleExcluded = excluded;
+                  this.plan.invalidateInput(inputIndex);
+                  invalidatedAny = true;
+                }
+              }
+            }
+            this.#rolesContentRevision = delta.toRevision;
           }
         }
+        if (!incrementalHandled) {
+          // Batches depend only on which instances take part in this role; the
+          // GPU frustum/LOD predicates decide visibility and capacity overflow.
+          const records = this.graphics.gpu_scene.geometryTraversalRecords(this.runtime.instanceHandle);
+          for (let inputIndex = 0; inputIndex < this.#planInputs.length; inputIndex++) {
+            const input = this.#planInputs[inputIndex]!;
+            const flags = records.getUint32(
+              input.ordinal * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
+              true
+            );
+            const excluded =
+              (flags & GPU_INSTANCE_FLAGS.Active) === 0 ||
+              (flags & requiredFlags) !== requiredFlags ||
+              (flags & excludedFlags) !== 0;
+            if (excluded !== input.roleExcluded) {
+              input.roleExcluded = excluded;
+              this.plan.invalidateInput(inputIndex);
+              invalidatedAny = true;
+            }
+          }
+          this.#rolesContentRevision = this.graphics.gpu_scene.changesSince(0, command).toRevision;
+        }
         this.#rolesRevision = revision;
+        this.#rolesResourceEpoch = queryBindings.resourceEpoch;
         this.#rolesRequiredFlags = requiredFlags;
         this.#rolesExcludedFlags = excludedFlags;
         command?.onAborted.addOne(() => {
-          this.#rolesRevision = -1;
-          this.plan.invalidateAll();
+          this.#rolesRevision = prevRolesRevision;
+          this.#rolesContentRevision = prevRolesContentRevision;
+          this.#rolesResourceEpoch = prevRolesResourceEpoch;
+          this.#rolesRequiredFlags = prevRequiredFlags;
+          this.#rolesExcludedFlags = prevExcludedFlags;
+          if (invalidatedAny) {
+            this.plan.invalidateAll();
+          }
         });
       }
     }
@@ -1802,21 +1855,74 @@ export class ViewGeometryExecution {
     }
   }
 
-  private rebuildInstanceBindGroup(revBuffer?: GPUBuffer): void {
-    const slotSource = this.#mainForPatch !== undefined ? this.#patchSlots : this.#visibleSlots;
-    const revs = revBuffer ?? this.#boundInstanceRevs ?? this.#dummyInstanceRevs;
-    this.#boundInstanceRevs = revs;
-    this.#instanceGroup = this.graphics.device.createBindGroup({
+  private obtainRevBindGroup(
+    slotsBuffer: GPUBuffer,
+    revBuffer: GPUBuffer,
+    isFullActive: boolean
+  ): GPUBindGroup {
+    if (isFullActive) {
+      if (
+        this.#revFullBindGroup !== undefined &&
+        this.#boundRevFullActiveSlots === slotsBuffer &&
+        this.#boundRevFullBuffer === revBuffer
+      ) {
+        return this.#revFullBindGroup;
+      }
+      this.#boundRevFullActiveSlots = slotsBuffer;
+      this.#boundRevFullBuffer = revBuffer;
+      this.#revFullBindGroup = this.graphics.device.createBindGroup({
+        layout: this.#pack.instanceLayout,
+        entries: [
+          this.#instanceSettings,
+          this.scene.instances,
+          slotsBuffer,
+          this.runtime.nativeMaterials!.publication.data,
+          revBuffer
+        ].map((value, binding) => ({ binding, resource: { buffer: value } }))
+      });
+      return this.#revFullBindGroup;
+    }
+    if (
+      this.#revDeltaBindGroup !== undefined &&
+      this.#boundRevDeltaSlots === slotsBuffer &&
+      this.#boundRevDeltaBuffer === revBuffer
+    ) {
+      return this.#revDeltaBindGroup;
+    }
+    this.#boundRevDeltaSlots = slotsBuffer;
+    this.#boundRevDeltaBuffer = revBuffer;
+    this.#revDeltaBindGroup = this.graphics.device.createBindGroup({
       layout: this.#pack.instanceLayout,
       entries: [
         this.#instanceSettings,
         this.scene.instances,
-        slotSource,
-        this.instances,
+        slotsBuffer,
         this.runtime.nativeMaterials!.publication.data,
-        revs
+        revBuffer
       ].map((value, binding) => ({ binding, resource: { buffer: value } }))
     });
+    return this.#revDeltaBindGroup;
+  }
+
+  private ensureRevDeltaSlotsBuffer(neededCount: number, command: GPUCommandContext): GPUBuffer {
+    if (this.#revDeltaSlots !== undefined && this.#revDeltaSlotsCapacity >= neededCount) {
+      return this.#revDeltaSlots;
+    }
+    const previous = this.#revDeltaSlots;
+    const nextCap = Math.max(256, neededCount, this.#revDeltaSlotsCapacity * 2);
+    this.#revDeltaSlotsCapacity = nextCap;
+    this.#revDeltaSlots = this.allocate(
+      "View delta revision physical slots",
+      nextCap * 4,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
+    if (this.#revDeltaUpload.length < nextCap) {
+      this.#revDeltaUpload = new Uint32Array(nextCap);
+    }
+    if (previous !== undefined) {
+      command.destroyAfterGpuDone({ destroy: () => this.releaseBuffer(previous) });
+    }
+    return this.#revDeltaSlots;
   }
 
   private rebuildBatchTraverseGroups(): void {
@@ -1861,7 +1967,7 @@ export class ViewGeometryExecution {
       return null;
     }
     return {
-      visibleSlots: this.#patchSlots,
+      visibleSlots: this.#impostorSlots,
       drawArgs: this.#impostorDrawArgs,
       sourceInstances: this.scene.instances
     };
@@ -1874,12 +1980,10 @@ export class ViewGeometryExecution {
   ): GpuInstanceGroupBindings {
     const device = this.graphics.device;
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const derived = this.graphics.gpu_scene.syncDerivedInstances(this.runtime.instanceHandle, command);
+    this.#worldBounds = derived.worldBounds;
     const groups = this.graphics.gpu_scene.instanceGroups(this.runtime.instanceHandle, command);
     const shadowTiles = frame.shadowTiles ?? this.#emptyShadowTiles;
-    const canReuseMain =
-      this.#mainForPatch !== undefined &&
-      this.#mainForPatch.currentGeneration === frame.generation &&
-      frame.generation !== 0;
 
     const retireLater = (previous: GPUBuffer) => {
       command.destroyAfterGpuDone({ destroy: () => this.releaseBuffer(previous) });
@@ -1887,7 +1991,7 @@ export class ViewGeometryExecution {
 
     let visibleGroupsChanged = false;
     let visibleSlotsChanged = false;
-    let patchSlotsChanged = false;
+    let impostorSlotsChanged = false;
     let visibleBitmapChanged = false;
 
     if (groups.groupCount > this.#visibleGroupsCapacity) {
@@ -1915,16 +2019,16 @@ export class ViewGeometryExecution {
       visibleSlotsChanged = true;
     }
 
-    if ((this.#mainForPatch !== undefined || impostorActive) && neededSlots > this.#patchSlotsCapacity) {
-      const previous = this.#patchSlots;
-      this.#patchSlotsCapacity = Math.max(neededSlots, this.#patchSlotsCapacity * 2);
-      this.#patchSlots = this.allocate(
-        impostorActive ? "View visible impostor slots" : "View offscreen shadow patch slots",
-        4 + this.#patchSlotsCapacity * 4,
+    if (impostorActive && neededSlots > this.#impostorSlotsCapacity) {
+      const previous = this.#impostorSlots;
+      this.#impostorSlotsCapacity = Math.max(neededSlots, this.#impostorSlotsCapacity * 2);
+      this.#impostorSlots = this.allocate(
+        "View visible impostor slots",
+        4 + this.#impostorSlotsCapacity * 4,
         storage
       );
       retireLater(previous);
-      patchSlotsChanged = true;
+      impostorSlotsChanged = true;
     }
 
     const neededBitmapWords = Math.max(1, Math.ceil(Math.max(this.scene.highWaterCount, groups.highWater) / 32));
@@ -1962,15 +2066,10 @@ export class ViewGeometryExecution {
       }
     }
 
-    const mainBitmap = impostorActive
+    const impostorPrevBitmap = impostorActive
       ? this.#impostorBitmaps![this.#impostorReadIndex]!
-      : canReuseMain
-        ? this.#mainForPatch!.visibleBitmap
-        : this.#emptyBitmap;
+      : this.#emptyBitmap;
 
-    if (visibleSlotsChanged || patchSlotsChanged) {
-      this.rebuildInstanceBindGroup();
-    }
     if (visibleSlotsChanged) {
       this.rebuildBatchTraverseGroups();
     }
@@ -1997,7 +2096,7 @@ export class ViewGeometryExecution {
       this.#cullPrepareBindGroup === undefined ||
       visibleGroupsChanged ||
       visibleSlotsChanged ||
-      patchSlotsChanged
+      impostorSlotsChanged
     ) {
       this.#cullPrepareBindGroup = device.createBindGroup({
         layout: this.#pack.cullPrepareLayout,
@@ -2005,7 +2104,7 @@ export class ViewGeometryExecution {
           { binding: 0, resource: { buffer: this.#cullSettings } },
           { binding: 1, resource: { buffer: this.#visibleGroups } },
           { binding: 2, resource: { buffer: this.#visibleSlots } },
-          { binding: 3, resource: { buffer: this.#patchSlots } },
+          { binding: 3, resource: { buffer: this.#impostorSlots } },
           { binding: 4, resource: { buffer: this.#cullDispatch } }
         ]
       });
@@ -2014,11 +2113,12 @@ export class ViewGeometryExecution {
     if (
       this.#cullInstanceBindGroup === undefined ||
       groups.members !== this.#boundMembersBuffer ||
+      this.#worldBounds !== this.#boundWorldBoundsBuffer ||
       shadowTiles !== this.#boundCullShadowTiles ||
-      mainBitmap !== this.#boundMainBitmap ||
+      impostorPrevBitmap !== this.#boundImpostorPrevBitmap ||
       visibleGroupsChanged ||
       visibleSlotsChanged ||
-      patchSlotsChanged ||
+      impostorSlotsChanged ||
       visibleBitmapChanged
     ) {
       this.#cullInstanceBindGroup = device.createBindGroup({
@@ -2027,12 +2127,12 @@ export class ViewGeometryExecution {
           { binding: 0, resource: { buffer: this.#view } },
           { binding: 1, resource: { buffer: this.#cullSettings } },
           { binding: 2, resource: { buffer: groups.members } },
-          { binding: 3, resource: { buffer: this.scene.instances } },
+          { binding: 3, resource: { buffer: this.#worldBounds } },
           { binding: 4, resource: { buffer: shadowTiles } },
           { binding: 5, resource: { buffer: this.#visibleGroups } },
-          { binding: 6, resource: { buffer: mainBitmap } },
+          { binding: 6, resource: { buffer: impostorPrevBitmap } },
           { binding: 7, resource: { buffer: this.#visibleSlots } },
-          { binding: 8, resource: { buffer: this.#patchSlots } },
+          { binding: 8, resource: { buffer: this.#impostorSlots } },
           { binding: 9, resource: { buffer: this.#visibleBitmap } }
         ]
       });
@@ -2040,8 +2140,9 @@ export class ViewGeometryExecution {
 
     this.#boundGroupsBuffer = groups.groups;
     this.#boundMembersBuffer = groups.members;
+    this.#boundWorldBoundsBuffer = this.#worldBounds;
     this.#boundCullShadowTiles = shadowTiles;
-    this.#boundMainBitmap = mainBitmap;
+    this.#boundImpostorPrevBitmap = impostorPrevBitmap;
     return groups;
   }
 
@@ -2736,10 +2837,10 @@ export class ViewGeometryExecution {
       excludedFlags: 0
     });
     this.configureTraversal(command, frame);
-    const patchMode = this.#mainForPatch !== undefined;
     const shadowMode = frame.shadowTiles !== undefined;
+    const isShadowView = !this.raster && this.role === "opaque";
     const impostorActive =
-      !patchMode &&
+      this.raster &&
       !shadowMode &&
       this.role === "opaque" &&
       frame.hierarchyView.kind === "perspective" &&
@@ -2798,38 +2899,86 @@ export class ViewGeometryExecution {
 
     const requiredFlags = (frame.requiredFlags ?? 0) >>> 0;
     const excludedFlags = (frame.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent) >>> 0;
-    const slotCapacity = patchMode ? this.#patchSlotsCapacity : this.#visibleSlotsCapacity;
+    const slotCapacity = this.#visibleSlotsCapacity;
     const windPad = shadowMode ? 0 : Math.max(0, frame.windMaxDisplacement ?? 0);
     this.#cullWords[0] = instanceGroups.groupCount;
     this.#cullWords[1] = Math.max(this.scene.highWaterCount, instanceGroups.highWater);
     this.#cullWords[2] = maxGroupsPerDim;
-    this.#cullWords[3] = (patchMode ? 1 : 0) | (shadowMode ? 2 : 0);
+    this.#cullWords[3] = (shadowMode ? 2 : 0) | (impostorActive ? 4 : 0);
     this.#cullWords[4] = requiredFlags;
     this.#cullWords[5] = excludedFlags;
     this.#cullWords[6] = this.#visibleGroupsCapacity;
     this.#cullWords[7] = slotCapacity;
     this.#cullFloats[8] = windPad;
     this.#cullFloats[9] =
-      (!patchMode && !shadowMode && this.role === "opaque" && frame.hierarchyView.kind === "perspective") || shadowMode
+      (this.raster && !shadowMode && this.role === "opaque" && frame.hierarchyView.kind === "perspective") || shadowMode
         ? Math.max(0, frame.minInstancePixels ?? 0)
         : 0;
     this.#cullFloats[10] = impostorActive ? frame.impostorSwitchPixels! : 0;
     this.#cullFloats[11] = impostorActive ? (frame.impostorHysteresis ?? 0.15) : 0;
     device.queue.writeBuffer(this.#cullSettings, 0, this.#cullWords);
 
-    this.#instanceWords[0] = slotCapacity;
-    this.#instanceWords[1] = frame.generation;
-    if (!patchMode && this.role === "opaque" && frame.temporalRevs !== undefined) {
-      if (this.#boundInstanceRevs !== frame.temporalRevs.buffer) {
-        this.rebuildInstanceBindGroup(frame.temporalRevs.buffer);
+    // Delta-driven temporal identity rev_table update (Main Opaque only; 0 dispatches on static frames).
+    let revStampCount = 0;
+    let revStampBindGroup: GPUBindGroup | undefined;
+    let revHalfIndex = -1;
+    let prevRevHalfRevision = -1;
+    let prevRevHalfBuffer: GPUBuffer | undefined;
+    let prevRevHalfEpoch = -1;
+    if (this.raster && this.role === "opaque" && frame.temporalRevs !== undefined && frame.temporalRevs.capacity > 0) {
+      const revs = frame.temporalRevs;
+      revHalfIndex = revs.currBase === 0 ? 0 : 1;
+      prevRevHalfRevision = this.#revHalfSyncedRevision[revHalfIndex]!;
+      prevRevHalfBuffer = this.#revHalfSyncedBuffer[revHalfIndex];
+      prevRevHalfEpoch = this.#revHalfSyncedEpoch[revHalfIndex]!;
+      const qb = this.graphics.gpu_scene.queryBindings(command);
+      const sameTarget =
+        prevRevHalfBuffer === revs.buffer &&
+        prevRevHalfEpoch === qb.resourceEpoch &&
+        prevRevHalfRevision >= 0;
+      let deltaHandled = false;
+      if (sameTarget) {
+        const delta = this.graphics.gpu_scene.changesSince(prevRevHalfRevision, command);
+        if (delta.kind === "ok" && !delta.entries.some((e) => e.kind === "structural")) {
+          deltaHandled = true;
+          if (delta.entries.length > 0) {
+            const seen = new Set<number>();
+            let write = 0;
+            const deltaBuf = this.ensureRevDeltaSlotsBuffer(delta.entries.length, command);
+            for (let i = 0; i < delta.entries.length; i++) {
+              const physSlot = delta.entries[i]!.physicalSlot;
+              if (!seen.has(physSlot)) {
+                seen.add(physSlot);
+                this.#revDeltaUpload[write++] = physSlot;
+              }
+            }
+            if (write > 0) {
+              command.writeBuffer(deltaBuf, 0, this.#revDeltaUpload.buffer, 0, write * 4);
+              revStampCount = write;
+              revStampBindGroup = this.obtainRevBindGroup(deltaBuf, revs.buffer, false);
+            }
+          }
+          this.#revHalfSyncedRevision[revHalfIndex] = delta.toRevision;
+        }
       }
-      this.#instanceWords[2] = frame.temporalRevs.capacity >>> 0;
-      this.#instanceWords[3] = frame.temporalRevs.currBase >>> 0;
-    } else {
-      this.#instanceWords[2] = 0;
-      this.#instanceWords[3] = 0;
+      if (!deltaHandled) {
+        const domain = this.graphics.gpu_scene.domain(this.runtime.instanceHandle);
+        if (domain.count > 0) {
+          revStampCount = domain.count;
+          revStampBindGroup = this.obtainRevBindGroup(domain.activeSlots, revs.buffer, true);
+        }
+        this.#revHalfSyncedRevision[revHalfIndex] = this.graphics.gpu_scene.changesSince(0, command).toRevision;
+        this.#revHalfSyncedBuffer[revHalfIndex] = revs.buffer;
+        this.#revHalfSyncedEpoch[revHalfIndex] = qb.resourceEpoch;
+      }
+      if (revStampCount > 0) {
+        this.#instanceWords[0] = revStampCount >>> 0;
+        this.#instanceWords[1] = 0;
+        this.#instanceWords[2] = revs.capacity >>> 0;
+        this.#instanceWords[3] = revs.currBase >>> 0;
+        device.queue.writeBuffer(this.#instanceSettings, 0, this.#instanceWords);
+      }
     }
-    device.queue.writeBuffer(this.#instanceSettings, 0, this.#instanceWords);
     if (this.raster) {
       const vpW = Math.min(65535, Math.max(1, Math.round(frame.viewportWidth)));
       const vpH = Math.min(65535, Math.max(1, Math.round(actualViewportHeight)));
@@ -2849,7 +2998,7 @@ export class ViewGeometryExecution {
       this.#routeHeadWords[0] = this.capacity.refs;
       this.#routeHeadWords[1] = this.capacity.bins;
       this.#routeHeadWords[2] = maxGroupsPerDim;
-      this.#routeHeadWords[3] = frame.generation;
+      this.#routeHeadWords[3] = this.#instanceGeneration;
       this.#routeHeadWords[4] = vpW;
       this.#routeHeadWords[5] = vpH;
       this.#routeHeadWords[6] = allowSw ? this.#swTargetClearGroups : 0;
@@ -2949,7 +3098,6 @@ export class ViewGeometryExecution {
     if (
       this.raster &&
       this.role === "opaque" &&
-      !patchMode &&
       !shadowMode &&
       frame.previousHzb !== null &&
       vp !== undefined &&
@@ -3006,7 +3154,7 @@ export class ViewGeometryExecution {
               : 1
             : 0;
         settings.setUint32(at + 28, hzbMode, true);
-        settings.setUint32(at + 32, frame.generation, true);
+        settings.setUint32(at + 32, this.#instanceGeneration, true);
         settings.setUint32(at + 36, frame.requiredFlags ?? 0, true);
         settings.setUint32(at + 40, frame.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent, true);
         settings.setUint32(at + 44, frame.feedbackFrame, true);
@@ -3029,49 +3177,54 @@ export class ViewGeometryExecution {
 
     encoder.clearBuffer(this.#visibleGroups, 0, 4);
     encoder.clearBuffer(this.#visibleSlots, 0, 4);
-    if (patchMode || impostorActive) {
-      encoder.clearBuffer(this.#patchSlots, 0, 4);
+    if (impostorActive) {
+      encoder.clearBuffer(this.#impostorSlots, 0, 4);
     }
     encoder.clearBuffer(this.#visibleBitmap, 0, this.#visibleBitmapWords * 4);
 
-    if (instanceGroups.groupCount > 0) {
-      const passLabel = patchMode
-        ? "Geometry/shadow pre-cull and patch transforms"
+    if (instanceGroups.groupCount > 0 || revStampCount > 0) {
+      const passLabel = isShadowView
+        ? "Geometry/shadow pre-cull"
         : this.role === "transparent"
-          ? "Geometry/transparent pre-cull and transforms"
-          : "Geometry/frozen instance transforms";
+          ? "Geometry/transparent pre-cull"
+          : "Geometry/main pre-cull";
       const pass = beginNativeComputePass(encoder, 245, {
         label: passLabel
       });
-      const groupWorkgroups = Math.ceil(instanceGroups.groupCount / 64);
-      pass.setPipeline(this.#pack.cullGroups.requirePrepared());
-      pass.setBindGroup(0, this.#cullGroupBindGroup!);
-      pass.dispatchWorkgroups(
-        Math.min(groupWorkgroups, maxGroupsPerDim),
-        Math.ceil(groupWorkgroups / maxGroupsPerDim)
-      );
-      pass.setPipeline(this.#pack.prepareCullInstances.requirePrepared());
-      pass.setBindGroup(0, this.#cullPrepareBindGroup!);
-      pass.dispatchWorkgroups(1);
-      pass.setPipeline(
-        (patchMode || shadowMode ? this.#pack.cullInstancesShadow : this.#pack.cullInstances).requirePrepared()
-      );
-      pass.setBindGroup(0, this.#cullInstanceBindGroup!);
-      pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 0);
-      pass.setPipeline(this.#pack.prepareSnapshot.requirePrepared());
-      pass.setBindGroup(0, this.#cullPrepareBindGroup!);
-      pass.dispatchWorkgroups(1);
-      pass.setPipeline(this.#pack.instance.requirePrepared());
-      pass.setBindGroup(0, this.#instanceGroup);
-      pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 16);
+      if (instanceGroups.groupCount > 0) {
+        const groupWorkgroups = Math.ceil(instanceGroups.groupCount / 64);
+        pass.setPipeline(this.#pack.cullGroups.requirePrepared());
+        pass.setBindGroup(0, this.#cullGroupBindGroup!);
+        pass.dispatchWorkgroups(
+          Math.min(groupWorkgroups, maxGroupsPerDim),
+          Math.ceil(groupWorkgroups / maxGroupsPerDim)
+        );
+        pass.setPipeline(this.#pack.prepareCullInstances.requirePrepared());
+        pass.setBindGroup(0, this.#cullPrepareBindGroup!);
+        pass.dispatchWorkgroups(1);
+        pass.setPipeline(
+          (isShadowView || shadowMode ? this.#pack.cullInstancesShadow : this.#pack.cullInstances).requirePrepared()
+        );
+        pass.setBindGroup(0, this.#cullInstanceBindGroup!);
+        pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 0);
+      }
+      if (revStampCount > 0 && revStampBindGroup !== undefined) {
+        const revGroups = Math.ceil(revStampCount / 64);
+        pass.setPipeline(this.#pack.instanceRevs.requirePrepared());
+        pass.setBindGroup(0, revStampBindGroup);
+        pass.dispatchWorkgroups(
+          Math.min(revGroups, maxGroupsPerDim),
+          Math.ceil(revGroups / maxGroupsPerDim)
+        );
+      }
       pass.end();
 
-      if (impostorActive) {
+      if (impostorActive && instanceGroups.groupCount > 0) {
         frame.impostorPass!.encodePrepareIndirect(encoder, {
-          visibleImpostors: this.#patchSlots,
+          visibleImpostors: this.#impostorSlots,
           indirectArgs: this.#impostorDrawArgs!,
           nextBitmap: this.#impostorBitmaps![this.#impostorReadIndex ^ 1]!,
-          maxInstances: this.#patchSlotsCapacity,
+          maxInstances: this.#impostorSlotsCapacity,
           bitmapWords: this.#impostorBitmapWords
         });
       }
@@ -3101,6 +3254,11 @@ export class ViewGeometryExecution {
         this.#impostorActiveThisFrame = false;
         this.#staticHzbSettledFrames = 0;
         this.#skipRecoveryThisFrame = false;
+        if (revHalfIndex >= 0) {
+          this.#revHalfSyncedRevision[revHalfIndex] = prevRevHalfRevision;
+          this.#revHalfSyncedBuffer[revHalfIndex] = prevRevHalfBuffer;
+          this.#revHalfSyncedEpoch[revHalfIndex] = prevRevHalfEpoch;
+        }
       },
       failed: () => {}
     });

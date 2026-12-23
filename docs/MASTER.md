@@ -16,13 +16,13 @@ verifies:
 
 # EEngine 总控：只在此处推进进度
 
-**R0 与 R1 全阶段已闭合提交，R2 阶段施工进行中（已完成 R2.01–R2.03，推进至 R2.04）。** 设计：[通用架构书](design/eengine-universal-rendering-2026-12-22.md)；依赖、改法与验收：[Runbook](design/eengine-universal-runbook.md)。历史模块号只定位源码/回归域，不是施工阶段。门禁依据[测量规约](performance/README.md)。
+**R0 与 R1 全阶段已闭合提交，R2 阶段施工进行中（已完成 R2.01–R2.04，推进至 R2.05）。** 设计：[通用架构书](design/eengine-universal-rendering-2026-12-22.md)；依赖、改法与验收：[Runbook](design/eengine-universal-runbook.md)。历史模块号只定位源码/回归域，不是施工阶段。门禁依据[测量规约](performance/README.md)。
 
 ## 当前指针
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R2.04](design/eengine-universal-runbook.md#r204) | READY | R2.03（R0、R1 全阶段 + R2.01–R2.02 闭合 + R2.03 门 X 实测否决交负证） | `C:geometry-query-cut` + `U:gi-scene-lease-recovery` 11/11 PASS；真机 GTX 1650 Ti K08 串行 ABBA（`r203-cold-page-isolation.json`，`gpuErrors=0 / scopedGpuErrors=0 / pageErrors=0 / failedRequests=0`，`console=2`：1×403 + 1×`powerPreference`）：62,720 三角 / 1,012 簇 / 10 页 / 16,384 射线（0 错配、`maxDistErr=0`），A/A 噪声 `p50=0.0629 ms / mean=0.6436 ms`；策略 U（V5 直解）`4.7243 vs 1.1633 ms`（`4.061×`）；策略 C（页外冷批解 36 B + 间接续算）在 10%/50%/100% 冷率下首触 `1.2018 / 2.1871 / 3.2906 ms` vs 常驻策略 H `0.9787 / 0.9379 / 0.9782 ms`（`1.228× / 2.332× / 3.364×`），即使热复访无解码仍 `1.207× / 2.280× / 3.274×`，且峰值工作集 `4.33 / 4.36 / 4.39 MB > 4.18 MB`（`-3.42% / -4.24% / -4.81%` 负节余），加之 9/10 现役内联 CWBVH-8 消费者无法分拆三 pass 续算，依门 X 止损规则诚实否决并保留既有 `FINE_ERROR_LADDER` + 36 B/tri 缓存 / `uncached` 路径 | 按 Runbook R2.04 启动一次世界变化发布（门 P）：读 `ScenePublication.ts`、`ViewGeometryExecution.ts`（注意保护并行 hunks）、`ShadowGeometryWork.ts` 与 `U:view-geometry-r2` 推演共享 `InstanceDelta` |
+| [R2.05](design/eengine-universal-runbook.md#r205) | READY | R2.04（R0、R1 全阶段 + R2.01–R2.04，其中 R2.03 门 X 诚实否决） | L0 点名 5 文件 38/38 PASS；6 项真机 GPU 正确性 Oracle 全过（`view-geometry-precull`、`view-geometry-coverage`、`view-geometry-cluster-recovery`、`native-execution-bins`、`separate-translucency-vsm`、`native-temporal-identity`，全部 `gpuErrors=0 / pageErrors=0 / failedRequests=0`）；Atrium K12 三环运动 `1920×1080` `scale=0.67` 五腿串行 ABBA（`r204-k12-abba.json`，`A0->A1->B1->B2->A2`，每腿 `pageErrors=0 / failedReq=0 / console=1`[Windows `powerPreference`]，21/21 基线文件隔离验证）：`slotUpdatesPerFrame=3.0000`（3 个旋转环每帧全视图只更新 1 次、`384 B/f`），非光栅视图死 `transparent` 子执行清零（`245` 次数 `6 -> 4`），`245` 均值 **`0.4136 -> 0.1692 ms`（`-0.2444 ms / -59.10%`，95% CI `[-0.2568, -0.2321]`，`20.4×` A/A 噪声 `0.0114 ms`）**，`245+247+248` 均值 **`1.4249 -> 1.2039 ms`（`-0.2210 ms / -15.51%`，95% CI `[-0.2676, -0.1745]`，`25.3×` A/A 噪声 `0.0069 ms`）**，整帧 `commandMs` `57.7248 -> 57.3942 ms`（`-0.3305 ms / -0.57%`，两对均负 `-0.2712 / -0.3898 ms`，A/A 噪声 `0.2889 ms`，帧级 95% CI `[-0.8135, +0.1525]`）；视觉自审三环/阴影/玻璃轮廓无偏，热图低频块与基线 A1↔A2 GI 随机噪声（`meanAbsRgb=3.48 / ssim=0.9752`）同量级（A↔B `meanAbsRgb=3.76 / ssim=0.9740`） | 按 Runbook R2.05 启动短树与静态胜者复用（门 X）：读 `ViewGeometryExecution.ts:1171`（注意保护并行 hunks）、`NativeExecutionBins.ts`、`NativeSurface.ts` 与 `C:native-execution-bins`，完成源码推演后再做实测评估 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，R2 接手基点 0f13d27b7，仍有 4 个并行引擎改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`）；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮授权覆盖 R2.01–R2.12 逐卡施工、本地独立中文提交及 R2 阶段末集中 L2 复核；不推送、不跑全库、不进 R3。
 
@@ -35,17 +35,13 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- **R2.03（冷页解码隔离 · 门 X）已完成实机 K08 串行 ABBA 评估，依止损条件诚实否决（交付可复现负证 Oracle，保留现有生产路径）**：
-  - **对比方案（同一 10 资产 / 10 张 256 KiB 页 / 1,012 外簇 / 62,720 三角 / 16,384 射线，`r203-cold-page-isolation-gpu.mjs`）**：
-    - **策略 H（现役常驻热缓存）**：36 B/tri + 2 级 4-三角微叶 sub-BVH（`4,184,384 B` 工作集）。
-    - **策略 U（统一 V5 直接按页解码，`0 B` 额外工作集）**：`4.7243 ms`（`p50=3.8514 ms`）vs 策略 H `1.1633 ms`（`p50=0.9761 ms`），**慢 `4.061×`**（`hVsUMismatches=0`）。
-    - **策略 C（R2.03 页外冷批转 36 B + 间接续算，热循环零 V5 解码器）**：Pass 1 热遍历（遇冷叶去重标记并原子挂接每射线冷工作链表）→ Pass 2 间接页外将触达冷叶从 V5 批转为 36 B/tri 暂存 scratch → Pass 3 间接按射线冷续算合并最近命中；全 4 档冷率 `0% / 10% / 50% / 100%` 均 `0` 错配、`maxDistErr=0`、`overflow=0`。
-  - **否决依据（GTX 1650 Ti 实测，`.local/validation/R2.03/r203-cold-page-isolation.json`，`gpuErrors=0 / scopedGpuErrors=0 / pageErrors=0 / failedRequests=0`，如实记录 `console=2`：1×403 + 1×`powerPreference`；A/A 噪声 `p50=0.0629 ms / mean=0.6436 ms`）**：
-    1. **完整查询严重回退（非解码本身，而是冷叶缺失 2 级微叶 sub-BVH 的续算与链表开销）**：尽管纯页外批转耗时很低（`0.0205 / 0.0487 / 0.0884 ms`），且策略 C 精简版热遍历在 `0%` 冷率占先 `-0.220 ms`（`0.7656 vs 0.9856 ms`，因未含 R2.02 溢出栈/alpha 分支），但一旦触达冷叶，未细分 64–128 三角冷续算立即拖垮整查询：
-       - `10%` 冷：`1.2018 ± 0.0093 ms` vs H `0.9787 ± 0.0868 ms`（`+0.2231 ms / 1.228×`，热无解码 `1.207×`）；
-       - `50%` 冷：`2.1871 ± 0.0710 ms` vs H `0.9379 ± 0.0085 ms`（`+1.2492 ms / 2.332×`，95% 下界 `+1.178 ms > noiseAA.mean`，热无解码 `2.280×`）；
-       - `100%` 冷：`3.2906 ± 0.0831 ms` vs H `0.9782 ± 0.0592 ms`（`+2.3124 ms / 3.364×`，95% 下界 `+2.229 ms > noiseAA.mean`，热无解码 `3.274×`）。
-    2. **活跃工作集峰值反而上升**：`permHot + transientScratch (40 B/tri) + coldQueue (16 B/workItem)` 在 `10% / 50% / 100%` 分别为 `4.33 / 4.36 / 4.39 MB`，高于常驻策略 H `4.18 MB`（净节余 `-3.42% / -4.24% / -4.81%`）；若在页外再建 2 级 sub-BVH 消除 `2.3×–3.3×` 续算退化，瞬时显存与构建尖峰会进一步扩大。
-    3. **架构约束**：10 个现役 CWBVH-8 消费者中有 9 个（阴影/MegaLights/玻璃/焦散/雾/反射/GI 屏幕探针与表面缓存）为着色器内联遍历，直接读取 `shi_cwbvh8_tris`，无法拆成三 pass 并承担 1080p 数百 MB 级冷续算队列；而冷页体积控制已由现有 `GiSceneLease` `FINE_ERROR_LADDER`（`GeometryQueryCut`）与 `GiSceneQuery` 的 `uncached` 预算回退覆盖。
-  - **L0 核对**：`C:geometry-query-cut` + `U:gi-scene-lease-recovery` 11/11 PASS（`0 s`）。
-- **并行文件保护**：4 个并行改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，合计 51+/8-）本卡未触碰，完整保留。
+- **R2.04（一次世界变化发布 · 门 P）已完成实现、全套 L0/GPU 正确性验证、Atrium K12 串行 ABBA 与视觉自审**：
+  - **架构收口**：
+    1. 在 `GpuFrameInstanceAbi.ts` 新增 64 B `EEngineWorldInstanceBounds` 与无分配单遍 `packWorldDerivedInstanceSlot`（严格 WGSL 守卫：`2^-19` AABB、`2^-20` 球/Gershgorin 半径），并在 `GpuScene.ts` 惰性发布世界级 `hotInstances`（64 B）与 `worldBounds`（64 B）；每次 `InstanceDelta` 仅按变更/移除物理槽位增量写一次，同帧其余视角 `O(1)` 复用（`flushedSlots = 0`），支持 `aborted` CPU 镜像回滚与 `grow()`/`destroy()` 锁步管理，零视角消费时 `0 B` 分配。
+    2. 在 `view_geometry_cull.ts` 彻底删除每视图 160 B `EEngineInstanceRecord` 读取、mat4 世界 AABB 变换、`hierarchy_transform_sphere` 双球变换与 `prepare_snapshot_dispatch`/`patchMode`；在 `view_geometry_instances.ts` 改为仅在主视图不透明链增量刷新变更槽位的 `rev_table`（静止帧 0 dispatch）；在 `ViewGeometryExecution.ts` 修复非光栅视图（方向/局部 VSM 与降水）错误构建并每帧执行 `this.transparent` 的缺陷（消除每帧 2–3 次无效 `245` pass），并以 `changesSince` 在纯变换更新时跳过 CPU `O(N)` `#planInputs` 扫描。
+    3. 保持每 view 独立的 frustum、SSE、写域与每帧 `refs.control.generation`，同时通过 `worldHotInstanceGeneration` 为全部 7 处消费者（`view_geometry_selection`、`view_geometry_route`、`native_execution_bins`、`native_surface`、`micro_vis_attr`、`local_light_work`、`render_debug_view`、`vsm_geometry`）校验世界实例代，零破坏独立单测夹具。
+  - **实测证据（GTX 1650 Ti，`.local/validation/R2.04/`）**：
+    - L0 5 项点名严格测试 38/38 PASS（`1 s`）；6 项真机正确性 Oracle（`view-geometry-precull`、`view-geometry-coverage`、`view-geometry-cluster-recovery`、`native-execution-bins`、`separate-translucency-vsm`、`native-temporal-identity`）全部 PASS（`gpuErrors=0 / pageErrors=0 / failedRequests=0`）；另如实记录 `local-vsm` Gate 2 预存 1 页 Halton 边界抖动与 `vsm-local-invalidation` gutter 失败（转 R2.06/R2.09 排查）、`geometry-shadow-view` 预存旧 forward 钩子不适配默认 deferred opaque。
+    - Atrium K12 三环运动五腿串行 ABBA（`r204-k12-abba.json`，`1920×1080 scale=0.67 fixedExposure=1`，每腿 `pageErrors=0 / failedReq=0 / console=1`[Windows `powerPreference`]）：`slotUpdatesPerFrame = 3.0000`（`384 B/f`）；`245` 次数 `6 -> 4`，均值 **`0.4136 -> 0.1692 ms`（`-59.10%`，95% CI `[-0.2568, -0.2321]`，`noiseAA=0.0114 ms`）**；`245+247+248` **`1.4249 -> 1.2039 ms`（`-15.51%`，95% CI `[-0.2676, -0.1745]`，`noiseAA=0.0069 ms`）**；`247` `0.8462 -> 0.8711 ms`（95% CI `[-0.0172, +0.0669]`，噪声内）；整帧 `commandMs` `57.7248 -> 57.3942 ms`（`-0.3305 ms / -0.57%`，两对均负 `-0.2712 / -0.3898 ms`，`noiseAA=0.2889 ms`，帧级 95% CI `[-0.8135, +0.1525]`）。
+    - 视觉自审（`atrium-r204-{baseline,new,diff-heat8x,worst-crop4x,rings-crop4x}.png` 与 A1↔A2 对照 `atrium-r204-gi-aa-heat8x.png`）：三环轮廓、背墙/吊环阴影与透明玻璃块无偏差；热图在右下方夹层墙面、柱面与水面倒影出现低频亮块（A↔B `meanAbsRgb=3.7584 / p95=14 / p99=41 / ssim=0.9740`），实测证实与基线 `73ac6318f` 自身 A1↔A2 跨启 GI 随机辐射度缓存噪声完全同构同量级（`meanAbsRgb=3.4811 / p95=14 / p99=28 / ssim=0.9752`，因异步冷启暂停帧号 `51` vs `39` 不同），如实记录不宣称静态零差。
+- **并行文件保护**：4 个并行改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，合计 51+/8-）已通过分 hunk 精确暂存完整保留在工作树未暂存区。

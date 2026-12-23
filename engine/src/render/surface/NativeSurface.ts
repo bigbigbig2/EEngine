@@ -7,6 +7,7 @@ import {
   type PhysicalLightingDiagnostic
 } from "../environment/PhysicalEnvironmentState.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+import { worldHotInstanceGeneration } from "../../gpu/GpuFrameInstanceAbi.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -2000,6 +2001,7 @@ export class NativeSurface {
       const words = this.settingsWords;
       const floats = this.settingsFloats;
       words.fill(0, 0, 8);
+      words[1] = worldHotInstanceGeneration(frame.geometry.instances);
       words[2] = Number(
         frame.background === undefined &&
           state.bins.queue === null &&

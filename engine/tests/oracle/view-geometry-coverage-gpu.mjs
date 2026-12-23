@@ -166,7 +166,8 @@ async function runCoverage(clusterRecovery, rejectPressure = false, injected = n
       const slots = renderer.graphics.gpu_scene.domain(renderer.graphics.render_world.runtime(scene).instanceHandle).physicalSlots;
       for (let i = 0; i < matrices.length; i++) {
         const at = slots[i] * GPU_FRAME_INSTANCE_STRIDE, matrix = matrices[i];
-        assert.equal(frozen.getUint32(at + FRAME.generation, true), control[2]);
+        assert.equal(frozen.getUint32(at + FRAME.generation, true), execution.instanceGeneration);
+        assert.ok(control[2] >= 1, "per-frame cluster queue generation remains active");
         for (const [axis, offset] of [FRAME.affine0, FRAME.affine1, FRAME.affine2].entries()) {
           for (let component = 0; component < 4; component++) {
             const expected = component === 3 ? matrix[12 + axis] : matrix[axis * 4 + component];

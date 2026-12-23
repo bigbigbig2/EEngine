@@ -1,6 +1,7 @@
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { worldHotInstanceGeneration } from "../../gpu/GpuFrameInstanceAbi.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import {
@@ -738,6 +739,11 @@ export class LocalLightWorkGenerator {
     if (inputs?.transparent) {
       endPass();
       const receiver = inputs.transparent;
+      const instGen = worldHotInstanceGeneration(receiver.geometry.instances);
+      if (instGen !== 0) {
+        const instGenWord = new Uint32Array([instGen]);
+        command.writeBuffer(allocation.settings, 28, instGenWord.buffer, 0, 4);
+      }
       receiver.execution.selectBatches(command, () => {
         const dispatchBuffer = command.allocateTransientBuffer(
           GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,

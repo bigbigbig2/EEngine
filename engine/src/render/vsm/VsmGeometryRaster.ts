@@ -19,6 +19,7 @@ import {
   type VsmSwRasterPlan
 } from "../../gpu/GpuVsmGeometryAbi.js";
 import { vsmSourcePrepareWgsl, vsmTriangleStreamWgsl } from "../../shaders/vsm/vsm_geometry.js";
+import { worldHotInstanceGeneration } from "../../gpu/GpuFrameInstanceAbi.js";
 import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import { VSM_ATLAS_SW_FLUSH_WGSL } from "../../shaders/vsm/vsm_atlas_raster.js";
 import {
@@ -489,6 +490,7 @@ export class VsmGeometryRaster {
         new Uint32Array(profile.flags)
       );
       this.coverageView = buffer("coverage camera", 80, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+      const instanceGeneration = worldHotInstanceGeneration(input.geometry.instances);
       const chunkData = new Uint32Array((this.plan.chunkCount * alignment) / 4);
       for (let chunk = 0; chunk < this.plan.chunkCount; chunk++) {
         const word = (chunk * alignment) / 4;
@@ -500,6 +502,7 @@ export class VsmGeometryRaster {
           [swPlan.swPageCapacity, swPlan.pageTexels, swPlan.pitch, swPlan.layerStrideWords],
           word + 4
         );
+        chunkData[word + 8] = instanceGeneration;
         chunkData.set(
           [bins, input.workCapacity, gridStride, this.plan.chunkCount],
           word + 12

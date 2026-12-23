@@ -432,8 +432,7 @@ export class LocalVsmPass {
       false,
       existing?.execution,
       "opaque",
-      inputs.mainExecution.instances,
-      inputs.mainExecution
+      inputs.mainExecution.instances
     );
     this.geometryStates.set(inputs.cameraBuffer, { main: inputs.mainExecution, execution });
     if (existing) {

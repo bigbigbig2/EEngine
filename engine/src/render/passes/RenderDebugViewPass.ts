@@ -8,6 +8,7 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import { worldHotInstanceGeneration } from "../../gpu/GpuFrameInstanceAbi.js";
 import type { CachedRenderPipelineDescriptor } from "../../gpu/GPUDescriptorCaches.js";
 import {
   GPU_SHADING_SURFACE_LITE_PROFILE,
@@ -370,7 +371,7 @@ export class RenderDebugViewPass {
                   lookup.geometryRecordCount,
                   lookup.materialCapacity,
                   data.packedMaterialOnly ? 1 : 0,
-                  0
+                  worldHotInstanceGeneration(lookup.instances)
                 ]
           ).buffer,
           GPUBufferUsage.UNIFORM

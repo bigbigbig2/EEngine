@@ -276,7 +276,8 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
         let base_bin = material.raster_class * 2u + select(0u, 1u, (work.packed_raster_flags & 16u) != 0u);
         let bin_offset = select(0u, u32(constants.wpo_params.w), separate && is_dynamic_wpo);
         let target_bin = base_bin + bin_offset;
-        if instance.generation != status.source_generation || material.valid == 0u ||
+        let expected_inst_gen = select(status.source_generation, settings.source_payload.x, settings.source_payload.x != 0u);
+        if instance.generation != expected_inst_gen || material.valid == 0u ||
           target_bin >= settings.control.x ||
           (instance.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u {
           atomicOr(&status.failure, 2u);

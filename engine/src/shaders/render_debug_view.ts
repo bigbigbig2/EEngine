@@ -347,7 +347,7 @@ ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_SHADING_MATERIAL_WGSL}
 struct R5DebugSettings {
   output_size: vec2u, meshlet_record_count: u32, instance_record_count: u32,
-  geometry_record_count: u32, material_capacity: u32, debug_mode: u32, reserved: u32,
+  geometry_record_count: u32, material_capacity: u32, debug_mode: u32, instance_generation: u32,
 }
 @group(0) @binding(0) var visibility_keys: texture_2d<u32>;
 @group(0) @binding(1) var<storage, read> descriptors: array<u32>;
@@ -364,7 +364,8 @@ ${DEBUG_HASH_WGSL}
   if decoded.empty != 0u { return vec4f(0.0, 0.0, 0.0, 1.0); }
   if decoded.valid == 0u || decoded.descriptor_slot >= descriptors[0] ||
       decoded.instance_slot >= arrayLength(&instances) || frame.control.status != 0u ||
-      frame.control.generation == 0u || instances[decoded.instance_slot].generation != frame.control.generation {
+      frame.control.generation == 0u ||
+      instances[decoded.instance_slot].generation != select(frame.control.generation, settings.instance_generation, settings.instance_generation != 0u) {
     return vec4f(1.0, 0.0, 1.0, 1.0);
   }
   let raster = hot_raster_cluster_read(&descriptors, decoded.descriptor_slot);

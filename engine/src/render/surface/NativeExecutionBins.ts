@@ -1,5 +1,6 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { worldHotInstanceGeneration } from "../../gpu/GpuFrameInstanceAbi.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -522,6 +523,7 @@ export class NativeExecutionBins {
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         mappedAtCreation: true,
       });
+    const instanceGeneration = worldHotInstanceGeneration(inputs.frameInstances);
     if (reusedSettings === undefined) {
       const metadataWords = this.bins.length * NATIVE_EXECUTION_BIN_WORDS;
       new Uint32Array(settings.getMappedRange()).set([
@@ -536,10 +538,13 @@ export class NativeExecutionBins {
         this.plan.pixels,
         this.plan.maxGroups,
         0xffffffff,
-        0,
+        instanceGeneration,
       ]);
       settings.unmap();
       this.track(settings);
+    } else {
+      this.generationWord[0] = instanceGeneration;
+      this.device.queue.writeBuffer(settings, 44, this.generationWord);
     }
     try {
       const group = this.bindGroups.create(this.device, {

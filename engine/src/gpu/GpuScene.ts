@@ -25,6 +25,12 @@ import {
   GPU_INSTANCE_GROUP_RECORD_STRIDE,
   type GpuInstanceGroupBindings
 } from "./GpuInstanceGroups.js";
+import {
+  GPU_FRAME_INSTANCE_STRIDE,
+  GPU_WORLD_INSTANCE_BOUNDS_STRIDE,
+  packWorldDerivedInstanceSlot,
+  registerWorldHotInstancesBuffer
+} from "./GpuFrameInstanceAbi.js";
 import { recordGpuQueueUpload } from "./GpuQueueEvidence.js";
 import type { ResourceAccounting, ResourceHandle as AccountingResourceHandle } from "./ResourceAccounting.js";
 
@@ -317,6 +323,30 @@ type EntryState =
   | "released"
   | "aborted";
 
+export interface GpuDerivedInstanceBindings {
+  readonly hotInstances: GPUBuffer;
+  readonly worldBounds: GPUBuffer;
+  readonly instanceGeneration: number;
+  readonly highWater: number;
+  readonly revision: number;
+  readonly flushedSlots: number;
+}
+
+export interface GpuDerivedInstanceEvidence {
+  readonly allocated: boolean;
+  readonly revision: number;
+  readonly flushCount: number;
+  readonly slotUpdateCount: number;
+  readonly zeroedSlotCount: number;
+  readonly uploadedBytes: number;
+}
+
+interface DerivedInstanceBackup {
+  readonly physicalSlots: readonly number[];
+  readonly previousHotBytes: Uint8Array<ArrayBuffer>;
+  readonly previousBoundsBytes: Uint8Array<ArrayBuffer>;
+}
+
 interface InstanceGroupIndexBackup {
   readonly groupIds: readonly number[];
   readonly previousBytes: Uint8Array<ArrayBuffer>;
@@ -343,6 +373,10 @@ interface InstanceSetEntry {
   readonly dirtyGroupLocals: Set<number>;
   pendingPatchDirtyLocals: number[] | null;
   pendingPatchGroupBackup: InstanceGroupIndexBackup | null;
+  allDerivedDirty: boolean;
+  readonly dirtyDerivedLocals: Set<number>;
+  pendingPatchDirtyDerivedLocals: number[] | null;
+  pendingPatchDerivedBackup: DerivedInstanceBackup | null;
   readonly count: number;
   readonly bytes: Uint8Array<ArrayBuffer>;
   readonly lastTransformFrame: Uint32Array;
@@ -366,6 +400,10 @@ interface BufferReplacement {
   readonly next: GPUBuffer;
   readonly previousIdentity: GPUBuffer;
   readonly nextIdentity: GPUBuffer;
+  readonly previousHotInstances?: GPUBuffer;
+  readonly nextHotInstances?: GPUBuffer;
+  readonly previousWorldBounds?: GPUBuffer;
+  readonly nextWorldBounds?: GPUBuffer;
 }
 
 interface MutationUpload {
@@ -391,6 +429,17 @@ export class GpuScene {
   private readonly motionScratch = createGpuInstanceMotionScratch();
   private buffer: GPUBuffer;
   private identityBuffer: GPUBuffer;
+  private hotInstancesBuffer: GPUBuffer | null = null;
+  private worldBoundsBuffer: GPUBuffer | null = null;
+  private hotInstancesBytes: Uint8Array<ArrayBuffer> | null = null;
+  private worldBoundsBytes: Uint8Array<ArrayBuffer> | null = null;
+  private readonly hotInstanceGeneration = 1;
+  private derivedRevision = 0;
+  private derivedFlushCount = 0;
+  private derivedSlotUpdateCount = 0;
+  private derivedZeroedSlotCount = 0;
+  private derivedUploadedBytes = 0;
+  private readonly dirtyRemovedDerivedSlots = new Set<number>();
   private readonly slots: SlotState[] = [{ generation: 0 }];
   private readonly freeSlots: number[] = [];
   private readonly physical: InstanceSlotTable;
@@ -400,6 +449,11 @@ export class GpuScene {
     groupIndex: InstanceGroupIndexEntry | null;
     physicalSlots: Uint32Array;
     bytes: Uint8Array<ArrayBuffer>;
+    allDerivedDirty: boolean;
+    changedDerivedLocals: Uint32Array | null;
+    removedDerivedSlots: Uint32Array | null;
+    derivedFlushed: boolean;
+    derivedBackup: DerivedInstanceBackup | null;
   } | null = null;
   private groupIndexRevision = 0;
   private activeInstanceCount = 0;
@@ -579,6 +633,10 @@ export class GpuScene {
         dirtyGroupLocals: new Set(),
         pendingPatchDirtyLocals: null,
         pendingPatchGroupBackup: null,
+        allDerivedDirty: true,
+        dirtyDerivedLocals: new Set(),
+        pendingPatchDirtyDerivedLocals: null,
+        pendingPatchDerivedBackup: null,
         count: source.count,
         bytes: records,
         nextLocalId: source.count,
@@ -637,6 +695,7 @@ export class GpuScene {
         aborted: () => {
           if (entry.state !== "pending") return;
           entry.state = "aborted";
+          this.rollbackPendingPatchDerived(entry);
           reserved.abort();
           this.destroyBuffer(entry.activeSlots);
           this.destroyGroupIndex(entry.groupIndex);
@@ -700,6 +759,7 @@ export class GpuScene {
       bytes.set(entry.bytes.subarray(0, entry.count * GPU_INSTANCE_RECORD_STRIDE));
       bytes.set(appended, entry.count * GPU_INSTANCE_RECORD_STRIDE);
       const view = new DataView(bytes.buffer);
+      const remappedLocals: number[] = [];
       for (let index = 0; index < entry.count; index++) {
         const offset = index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.material_handle;
         const next = previousMaterialHandles[index]!;
@@ -713,6 +773,7 @@ export class GpuScene {
             offset,
             4
           );
+          remappedLocals.push(index);
           remapCount++;
         }
       }
@@ -739,7 +800,21 @@ export class GpuScene {
       physicalGenerations.set(entry.physicalGenerations.subarray(0, entry.count));
       physicalGenerations.set(reservation.generations, entry.count);
       activeSlots = this.createActiveSlots(physicalSlots, command);
-      const candidate = { handle, activeSlots, groupIndex: null as InstanceGroupIndexEntry | null, physicalSlots, bytes };
+      const appendDirtyLocals = new Uint32Array(remappedLocals.length + source.count);
+      for (let i = 0; i < remappedLocals.length; i++) appendDirtyLocals[i] = remappedLocals[i]!;
+      for (let i = 0; i < source.count; i++) appendDirtyLocals[remappedLocals.length + i] = entry.count + i;
+      const candidate = {
+        handle,
+        activeSlots,
+        groupIndex: null as InstanceGroupIndexEntry | null,
+        physicalSlots,
+        bytes,
+        allDerivedDirty: entry.allDerivedDirty,
+        changedDerivedLocals: appendDirtyLocals,
+        removedDerivedSlots: null as Uint32Array | null,
+        derivedFlushed: false,
+        derivedBackup: null as DerivedInstanceBackup | null
+      };
       this.candidateDomain = candidate;
       const lastTransformFrame = new Uint32Array(physicalSlots.length).fill(NEVER_PATCHED_FRAME);
       lastTransformFrame.set(entry.lastTransformFrame.subarray(0, entry.count));
@@ -754,6 +829,10 @@ export class GpuScene {
         dirtyGroupLocals: new Set(),
         pendingPatchDirtyLocals: null,
         pendingPatchGroupBackup: null,
+        allDerivedDirty: false,
+        dirtyDerivedLocals: new Set(),
+        pendingPatchDirtyDerivedLocals: null,
+        pendingPatchDerivedBackup: null,
         lastTransformFrame,
         nextLocalId,
         state: "resident"
@@ -771,6 +850,16 @@ export class GpuScene {
           reserved.commit();
           previous.state = "released";
           nextEntry.groupIndex = candidate.groupIndex;
+          if (!candidate.derivedFlushed) {
+            nextEntry.allDerivedDirty = candidate.allDerivedDirty;
+            for (const localIndex of previous.dirtyDerivedLocals) nextEntry.dirtyDerivedLocals.add(localIndex);
+            if (candidate.changedDerivedLocals !== null) {
+              for (let i = 0; i < candidate.changedDerivedLocals.length; i++) {
+                nextEntry.dirtyDerivedLocals.add(candidate.changedDerivedLocals[i]!);
+              }
+            }
+          }
+          candidate.derivedBackup = null;
           this.slots[previous.slot]!.entry = nextEntry;
           this.candidateDomain = null;
           this.activeInstanceCount += source.count;
@@ -804,6 +893,8 @@ export class GpuScene {
         },
         aborted: () => {
           if (previous.state !== "pending-append") return;
+          this.restoreDerivedBackup(candidate.derivedBackup);
+          candidate.derivedBackup = null;
           previous.state = "resident";
           reserved.abort();
           this.candidateDomain = null;
@@ -1131,7 +1222,18 @@ export class GpuScene {
           uploadedBytes += size;
         }
       }
-      const candidate = { handle, activeSlots, groupIndex: null as InstanceGroupIndexEntry | null, physicalSlots, bytes };
+      const candidate = {
+        handle,
+        activeSlots,
+        groupIndex: null as InstanceGroupIndexEntry | null,
+        physicalSlots,
+        bytes,
+        allDerivedDirty: previous.allDerivedDirty,
+        changedDerivedLocals: null as Uint32Array | null,
+        removedDerivedSlots: null as Uint32Array | null,
+        derivedFlushed: false,
+        derivedBackup: null as DerivedInstanceBackup | null
+      };
       this.candidateDomain = candidate;
       const target = replacement?.next ?? this.buffer;
       const changedRecords: number[] = [];
@@ -1154,8 +1256,9 @@ export class GpuScene {
         if (changed) changedRecords.push(index);
       }
       changedRecords.sort((a, b) => physicalSlots[a]! - physicalSlots[b]!);
+      const changedLocalArray = Uint32Array.from(changedRecords);
       const changedSlots = Uint32Array.from(changedRecords, (index) => physicalSlots[index]!);
-      const changedBytes = copyRecords(bytes, Uint32Array.from(changedRecords));
+      const changedBytes = copyRecords(bytes, changedLocalArray);
       calls += this.writeScatteredRecords(
         command,
         target,
@@ -1176,6 +1279,8 @@ export class GpuScene {
       uploadedBytes += addedCount * GPU_INSTANCE_IDENTITY_STRIDE;
       const removed = Uint32Array.from(removedSlots);
       const removedLifetimes = Uint32Array.from(removedGenerations);
+      candidate.changedDerivedLocals = changedLocalArray;
+      candidate.removedDerivedSlots = removed;
       const zero = new Uint8Array(removed.length * GPU_INSTANCE_RECORD_STRIDE);
       calls += this.writeScatteredRecords(
         command,
@@ -1195,6 +1300,10 @@ export class GpuScene {
         dirtyGroupLocals: new Set(),
         pendingPatchDirtyLocals: null,
         pendingPatchGroupBackup: null,
+        allDerivedDirty: false,
+        dirtyDerivedLocals: new Set(),
+        pendingPatchDirtyDerivedLocals: null,
+        pendingPatchDerivedBackup: null,
         lastTransformFrame,
         count: source.count,
         nextLocalId,
@@ -1212,6 +1321,21 @@ export class GpuScene {
           reserved.commit();
           old.state = "released";
           next.groupIndex = candidate.groupIndex;
+          if (!candidate.derivedFlushed) {
+            if (candidate.allDerivedDirty || old.dirtyDerivedLocals.size > 0) {
+              next.allDerivedDirty = true;
+            } else if (candidate.changedDerivedLocals !== null) {
+              for (let i = 0; i < candidate.changedDerivedLocals.length; i++) {
+                next.dirtyDerivedLocals.add(candidate.changedDerivedLocals[i]!);
+              }
+            }
+            if (candidate.removedDerivedSlots !== null) {
+              for (let i = 0; i < candidate.removedDerivedSlots.length; i++) {
+                this.dirtyRemovedDerivedSlots.add(candidate.removedDerivedSlots[i]!);
+              }
+            }
+          }
+          candidate.derivedBackup = null;
           this.slots[old.slot]!.entry = next;
           this.candidateDomain = null;
           this.activeInstanceCount += next.count - old.count;
@@ -1240,6 +1364,8 @@ export class GpuScene {
           );
         },
         aborted: () => {
+          this.restoreDerivedBackup(candidate.derivedBackup);
+          candidate.derivedBackup = null;
           restoreCpu?.();
           old.state = "resident";
           reserved.abort();
@@ -1651,6 +1777,8 @@ export class GpuScene {
       }
       entry.pendingPatchDirtyLocals = pendingDirtyLocals.length > 0 ? pendingDirtyLocals : null;
       entry.pendingPatchGroupBackup = null;
+      entry.pendingPatchDirtyDerivedLocals = dirtyIndices.length > 0 ? Array.from(dirtyIndices) : null;
+      entry.pendingPatchDerivedBackup = null;
 
       const sourceBytes =
         staticUploadedBytes +
@@ -1770,6 +1898,13 @@ export class GpuScene {
           }
           entry.pendingPatchDirtyLocals = null;
           entry.pendingPatchGroupBackup = null;
+          if (entry.pendingPatchDirtyDerivedLocals !== null) {
+            for (let i = 0; i < entry.pendingPatchDirtyDerivedLocals.length; i++) {
+              entry.dirtyDerivedLocals.add(entry.pendingPatchDirtyDerivedLocals[i]!);
+            }
+          }
+          entry.pendingPatchDirtyDerivedLocals = null;
+          entry.pendingPatchDerivedBackup = null;
           this.patchBatchCount++;
           this.patchedTransformCount += result.transformCount;
           this.patchedMaterialCount += result.materialCount;
@@ -1792,6 +1927,7 @@ export class GpuScene {
           if (entry.state !== "pending-patch") return;
           restoreRecords(entry.bytes, dirtyIndices, previousRecords);
           this.rollbackPendingPatchGroups(entry);
+          this.rollbackPendingPatchDerived(entry);
           for (let cursor = 0; cursor < transformOrders.length; cursor++) {
             const order = transformOrders[cursor]!;
             entry.lastTransformFrame[transformIndices![order]!] = previousFrames[cursor]!;
@@ -1908,7 +2044,12 @@ export class GpuScene {
         activeSlots: entry.activeSlots,
         groupIndex: null as InstanceGroupIndexEntry | null,
         physicalSlots: remainingSlots,
-        bytes: entry.bytes
+        bytes: entry.bytes,
+        allDerivedDirty: entry.allDerivedDirty,
+        changedDerivedLocals: null as Uint32Array | null,
+        removedDerivedSlots: removedSlots,
+        derivedFlushed: false,
+        derivedBackup: null as DerivedInstanceBackup | null
       };
       this.candidateDomain = candidate;
       command.observeSubmission({
@@ -1920,15 +2061,26 @@ export class GpuScene {
             return;
           }
           entry.state = "released";
-          this.slots[entry.slot]!.entry = {
+          const nextEntry: InstanceSetEntry = {
             ...entry,
             count,
             groupIndex: candidate.groupIndex,
             dirtyGroupLocals: new Set(),
             pendingPatchDirtyLocals: null,
             pendingPatchGroupBackup: null,
+            allDerivedDirty: !candidate.derivedFlushed && (entry.allDerivedDirty || entry.dirtyDerivedLocals.size > 0),
+            dirtyDerivedLocals: new Set(),
+            pendingPatchDirtyDerivedLocals: null,
+            pendingPatchDerivedBackup: null,
             state: "resident"
           };
+          if (!candidate.derivedFlushed) {
+            for (let i = 0; i < removedSlots.length; i++) {
+              this.dirtyRemovedDerivedSlots.add(removedSlots[i]!);
+            }
+          }
+          candidate.derivedBackup = null;
+          this.slots[entry.slot]!.entry = nextEntry;
           this.candidateDomain = null;
           this.pendingMutation = null;
           this.activeInstanceCount -= selected.length;
@@ -1952,6 +2104,8 @@ export class GpuScene {
         },
         aborted: () => {
           if (entry.state === "pending-remove") {
+            this.restoreDerivedBackup(candidate.derivedBackup);
+            candidate.derivedBackup = null;
             this.destroyGroupIndex(candidate.groupIndex);
             candidate.groupIndex = null;
             restore();
@@ -2021,6 +2175,11 @@ export class GpuScene {
           this.retireBuffer(entry.activeSlots, command.gpuDone);
           this.retireGroupIndex(entry.groupIndex, command.gpuDone);
           entry.groupIndex = null;
+          if (this.hotInstancesBuffer !== null) {
+            for (let i = 0; i < physicalSlots.length; i++) {
+              this.dirtyRemovedDerivedSlots.add(physicalSlots[i]!);
+            }
+          }
         },
         aborted: () => {
           if (entry.state !== "pending-release") return;
@@ -2156,6 +2315,299 @@ export class GpuScene {
       groupCount: groupIndex.groupCount,
       highWater: this.physical.evidence().highWater,
       revision: groupIndex.revision
+    });
+  }
+
+  /**
+   * Single world-scoped InstanceDelta publication for all views (Main, Transparent, Sun VSM,
+   * Local VSM, Precipitation). Lazily allocates world-persistent 64 B `hotInstances` and
+   * 64 B `worldBounds` buffers on first view request and flushes ONLY changed/removed physical
+   * slots once per world delta; subsequent views in the same frame return in O(1) with 0 updates.
+   */
+  syncDerivedInstances(
+    handle: InstanceSetHandle,
+    command?: GPUCommandContext | GpuSceneCommand
+  ): GpuDerivedInstanceBindings {
+    const entry = this.requireEntry(
+      handle,
+      "pending",
+      "resident",
+      "pending-patch",
+      "pending-append",
+      "pending-remove",
+      "pending-reconcile"
+    );
+    const pending = this.pendingMutation !== null;
+    const activeMainBuffer = pending ? (this.pendingReplacement?.next ?? this.buffer) : this.buffer;
+    const requiredSlots = Math.max(
+      1,
+      Math.ceil(Math.max(activeMainBuffer.size, this.buffer.size) / GPU_INSTANCE_RECORD_STRIDE)
+    );
+    if (this.hotInstancesBuffer === null || this.worldBoundsBuffer === null) {
+      this.hotInstancesBuffer = this.createZeroBuffer(
+        "GpuScene/world-hot-instances",
+        requiredSlots * GPU_FRAME_INSTANCE_STRIDE
+      );
+      registerWorldHotInstancesBuffer(this.hotInstancesBuffer, this.hotInstanceGeneration);
+      this.worldBoundsBuffer = this.createZeroBuffer(
+        "GpuScene/world-instance-bounds",
+        requiredSlots * GPU_WORLD_INSTANCE_BOUNDS_STRIDE
+      );
+      this.hotInstancesBytes = new Uint8Array(requiredSlots * GPU_FRAME_INSTANCE_STRIDE);
+      this.worldBoundsBytes = new Uint8Array(requiredSlots * GPU_WORLD_INSTANCE_BOUNDS_STRIDE);
+      this.dirtyRemovedDerivedSlots.clear();
+      for (const slot of this.slots) {
+        if (slot.entry !== undefined && slot.entry.state !== "released" && slot.entry.state !== "aborted") {
+          slot.entry.allDerivedDirty = true;
+          slot.entry.dirtyDerivedLocals.clear();
+          slot.entry.pendingPatchDirtyDerivedLocals = null;
+        }
+      }
+      if (this.candidateDomain !== null) {
+        this.candidateDomain.allDerivedDirty = true;
+        this.candidateDomain.derivedFlushed = false;
+      }
+    }
+
+    const targetHot =
+      pending && this.pendingReplacement?.nextHotInstances !== undefined
+        ? this.pendingReplacement.nextHotInstances
+        : this.hotInstancesBuffer;
+    const targetBounds =
+      pending && this.pendingReplacement?.nextWorldBounds !== undefined
+        ? this.pendingReplacement.nextWorldBounds
+        : this.worldBoundsBuffer;
+    const targetSlots = Math.max(
+      1,
+      Math.floor(targetHot.size / GPU_FRAME_INSTANCE_STRIDE)
+    );
+    if (this.hotInstancesBytes === null || this.hotInstancesBytes.byteLength < targetSlots * GPU_FRAME_INSTANCE_STRIDE) {
+      const nextHotBytes = new Uint8Array(targetSlots * GPU_FRAME_INSTANCE_STRIDE);
+      if (this.hotInstancesBytes !== null) nextHotBytes.set(this.hotInstancesBytes);
+      this.hotInstancesBytes = nextHotBytes;
+    }
+    if (
+      this.worldBoundsBytes === null ||
+      this.worldBoundsBytes.byteLength < targetSlots * GPU_WORLD_INSTANCE_BOUNDS_STRIDE
+    ) {
+      const nextBoundsBytes = new Uint8Array(targetSlots * GPU_WORLD_INSTANCE_BOUNDS_STRIDE);
+      if (this.worldBoundsBytes !== null) nextBoundsBytes.set(this.worldBoundsBytes);
+      this.worldBoundsBytes = nextBoundsBytes;
+    }
+
+    const hotBytes = this.hotInstancesBytes;
+    const boundsBytes = this.worldBoundsBytes;
+    const hotView = new DataView(hotBytes.buffer, hotBytes.byteOffset, hotBytes.byteLength);
+    const boundsView = new DataView(boundsBytes.buffer, boundsBytes.byteOffset, boundsBytes.byteLength);
+
+    const candidate = this.candidateDomain?.handle === handle ? this.candidateDomain : null;
+    const isInFlight =
+      candidate !== null || entry.state === "pending" || entry.state === "pending-patch";
+    const activeBytes = candidate !== null ? candidate.bytes : entry.bytes;
+    const activePhysicalSlots = candidate !== null ? candidate.physicalSlots : entry.physicalSlots;
+    const activeCount = candidate !== null ? candidate.physicalSlots.length : entry.count;
+
+    // 1. Collect dirty active local indices to pack.
+    const dirtyLocalList: number[] = [];
+    const seenLocals = new Set<number>();
+    const pushLocal = (localIndex: number) => {
+      if (localIndex >= 0 && localIndex < activeCount && !seenLocals.has(localIndex)) {
+        seenLocals.add(localIndex);
+        dirtyLocalList.push(localIndex);
+      }
+    };
+    if (candidate !== null) {
+      if (!candidate.derivedFlushed) {
+        if (candidate.allDerivedDirty) {
+          for (let i = 0; i < activeCount; i++) pushLocal(i);
+        } else {
+          for (const localIndex of entry.dirtyDerivedLocals) pushLocal(localIndex);
+          if (candidate.changedDerivedLocals !== null) {
+            for (let i = 0; i < candidate.changedDerivedLocals.length; i++) {
+              pushLocal(candidate.changedDerivedLocals[i]!);
+            }
+          }
+        }
+      }
+    } else if (entry.allDerivedDirty) {
+      for (let i = 0; i < activeCount; i++) pushLocal(i);
+    } else {
+      for (const localIndex of entry.dirtyDerivedLocals) pushLocal(localIndex);
+      if (entry.pendingPatchDirtyDerivedLocals !== null) {
+        for (let i = 0; i < entry.pendingPatchDirtyDerivedLocals.length; i++) {
+          pushLocal(entry.pendingPatchDirtyDerivedLocals[i]!);
+        }
+      }
+    }
+
+    // Map dirty locals -> unique physical slots being written.
+    const writtenPhysSet = new Set<number>();
+    for (let i = 0; i < dirtyLocalList.length; i++) {
+      writtenPhysSet.add(activePhysicalSlots[dirtyLocalList[i]!]!);
+    }
+
+    // 2. Collect removed physical slots to zero (excluding any slot overwritten right now).
+    const zeroPhysList: number[] = [];
+    const seenZero = new Set<number>();
+    const pushZero = (slot: number) => {
+      if (slot >= 0 && slot < targetSlots && !writtenPhysSet.has(slot) && !seenZero.has(slot)) {
+        seenZero.add(slot);
+        zeroPhysList.push(slot);
+      }
+    };
+    for (const slot of this.dirtyRemovedDerivedSlots) pushZero(slot);
+    if (candidate !== null && !candidate.derivedFlushed && candidate.removedDerivedSlots !== null) {
+      for (let i = 0; i < candidate.removedDerivedSlots.length; i++) {
+        pushZero(candidate.removedDerivedSlots[i]!);
+      }
+    }
+
+    let flushedSlots = 0;
+    let zeroedSlots = 0;
+    let uploadedBytes = 0;
+
+    if (dirtyLocalList.length > 0 || zeroPhysList.length > 0) {
+      // Save CPU mirror backup when flushing an in-flight transaction so abort restores cleanly.
+      if (isInFlight) {
+        const needsBackup =
+          candidate !== null ? candidate.derivedBackup === null : entry.pendingPatchDerivedBackup === null;
+        if (needsBackup) {
+          const allBackupSlots: number[] = [];
+          for (const slot of writtenPhysSet) {
+            if (slot < targetSlots) allBackupSlots.push(slot);
+          }
+          for (let i = 0; i < zeroPhysList.length; i++) allBackupSlots.push(zeroPhysList[i]!);
+          const previousHotBytes = new Uint8Array(allBackupSlots.length * GPU_FRAME_INSTANCE_STRIDE);
+          const previousBoundsBytes = new Uint8Array(allBackupSlots.length * GPU_WORLD_INSTANCE_BOUNDS_STRIDE);
+          for (let i = 0; i < allBackupSlots.length; i++) {
+            const slot = allBackupSlots[i]!;
+            previousHotBytes.set(
+              hotBytes.subarray(slot * GPU_FRAME_INSTANCE_STRIDE, (slot + 1) * GPU_FRAME_INSTANCE_STRIDE),
+              i * GPU_FRAME_INSTANCE_STRIDE
+            );
+            previousBoundsBytes.set(
+              boundsBytes.subarray(slot * GPU_WORLD_INSTANCE_BOUNDS_STRIDE, (slot + 1) * GPU_WORLD_INSTANCE_BOUNDS_STRIDE),
+              i * GPU_WORLD_INSTANCE_BOUNDS_STRIDE
+            );
+          }
+          const backup: DerivedInstanceBackup = {
+            physicalSlots: allBackupSlots,
+            previousHotBytes,
+            previousBoundsBytes
+          };
+          if (candidate !== null) candidate.derivedBackup = backup;
+          else entry.pendingPatchDerivedBackup = backup;
+        }
+      }
+
+      const srcView = new DataView(activeBytes.buffer, activeBytes.byteOffset, activeBytes.byteLength);
+      const dirtyPhysSlots: number[] = [];
+      for (let i = 0; i < dirtyLocalList.length; i++) {
+        const localIndex = dirtyLocalList[i]!;
+        const physSlot = activePhysicalSlots[localIndex]!;
+        if (physSlot >= targetSlots) continue;
+        packWorldDerivedInstanceSlot(
+          srcView,
+          localIndex * GPU_INSTANCE_RECORD_STRIDE,
+          hotView,
+          physSlot * GPU_FRAME_INSTANCE_STRIDE,
+          boundsView,
+          physSlot * GPU_WORLD_INSTANCE_BOUNDS_STRIDE,
+          this.hotInstanceGeneration
+        );
+        dirtyPhysSlots.push(physSlot);
+      }
+      flushedSlots = dirtyPhysSlots.length;
+
+      for (let i = 0; i < zeroPhysList.length; i++) {
+        const physSlot = zeroPhysList[i]!;
+        hotBytes.fill(0, physSlot * GPU_FRAME_INSTANCE_STRIDE, (physSlot + 1) * GPU_FRAME_INSTANCE_STRIDE);
+        boundsBytes.fill(0, physSlot * GPU_WORLD_INSTANCE_BOUNDS_STRIDE, (physSlot + 1) * GPU_WORLD_INSTANCE_BOUNDS_STRIDE);
+        dirtyPhysSlots.push(physSlot);
+      }
+      zeroedSlots = zeroPhysList.length;
+
+      // Upload contiguous physical-slot runs in one coalesced pass.
+      dirtyPhysSlots.sort((a, b) => a - b);
+      for (let first = 0; first < dirtyPhysSlots.length; ) {
+        const startSlot = dirtyPhysSlots[first]!;
+        let end = first + 1;
+        while (end < dirtyPhysSlots.length && dirtyPhysSlots[end] === startSlot + (end - first)) {
+          end++;
+        }
+        const runSlots = end - first;
+        const hotOffset = startSlot * GPU_FRAME_INSTANCE_STRIDE;
+        const hotLen = runSlots * GPU_FRAME_INSTANCE_STRIDE;
+        const boundsOffset = startSlot * GPU_WORLD_INSTANCE_BOUNDS_STRIDE;
+        const boundsLen = runSlots * GPU_WORLD_INSTANCE_BOUNDS_STRIDE;
+        if (command !== undefined) {
+          command.writeBuffer(targetHot, hotOffset, hotBytes.buffer, hotBytes.byteOffset + hotOffset, hotLen);
+          command.writeBuffer(targetBounds, boundsOffset, boundsBytes.buffer, boundsBytes.byteOffset + boundsOffset, boundsLen);
+        } else {
+          this.device.queue.writeBuffer(targetHot, hotOffset, hotBytes.buffer, hotBytes.byteOffset + hotOffset, hotLen);
+          this.device.queue.writeBuffer(
+            targetBounds,
+            boundsOffset,
+            boundsBytes.buffer,
+            boundsBytes.byteOffset + boundsOffset,
+            boundsLen
+          );
+        }
+        uploadedBytes += hotLen + boundsLen;
+        first = end;
+      }
+
+      recordGpuQueueUpload(this.device.queue, "GpuScene/world-derived-instances", uploadedBytes);
+      this.derivedRevision++;
+      this.derivedFlushCount++;
+      this.derivedSlotUpdateCount += flushedSlots;
+      this.derivedZeroedSlotCount += zeroedSlots;
+      this.derivedUploadedBytes += uploadedBytes;
+    }
+
+    if (this.dirtyRemovedDerivedSlots.size > 0) {
+      if (command !== undefined && isInFlight) {
+        const readd = Array.from(this.dirtyRemovedDerivedSlots);
+        command.observeSubmission({
+          submitted: () => {},
+          aborted: () => {
+            for (let i = 0; i < readd.length; i++) this.dirtyRemovedDerivedSlots.add(readd[i]!);
+          },
+          failed: () => {}
+        });
+      }
+      this.dirtyRemovedDerivedSlots.clear();
+    }
+    if (candidate !== null) {
+      candidate.allDerivedDirty = false;
+      candidate.changedDerivedLocals = null;
+      candidate.removedDerivedSlots = null;
+      candidate.derivedFlushed = true;
+    } else {
+      entry.allDerivedDirty = false;
+      entry.dirtyDerivedLocals.clear();
+      entry.pendingPatchDirtyDerivedLocals = null;
+    }
+
+    return Object.freeze({
+      hotInstances: targetHot,
+      worldBounds: targetBounds,
+      instanceGeneration: this.hotInstanceGeneration,
+      highWater: pending ? this.physical.evidence().highWater : this.publishedCursorCount,
+      revision: this.derivedRevision,
+      flushedSlots
+    });
+  }
+
+  /** Diagnostics seam for R2.04 once-per-delta world publication verification. */
+  derivedInstanceEvidence(): GpuDerivedInstanceEvidence {
+    return Object.freeze({
+      allocated: this.hotInstancesBuffer !== null && this.worldBoundsBuffer !== null,
+      revision: this.derivedRevision,
+      flushCount: this.derivedFlushCount,
+      slotUpdateCount: this.derivedSlotUpdateCount,
+      zeroedSlotCount: this.derivedZeroedSlotCount,
+      uploadedBytes: this.derivedUploadedBytes
     });
   }
 
@@ -2395,6 +2847,11 @@ export class GpuScene {
       slot.entry = undefined;
     }
     this.freeSlots.length = 0;
+    this.hotInstancesBuffer = null;
+    this.worldBoundsBuffer = null;
+    this.hotInstancesBytes = null;
+    this.worldBoundsBytes = null;
+    this.dirtyRemovedDerivedSlots.clear();
     this.activeInstanceCount = 0;
     this.instanceSetCount = 0;
     this.cpuShadowBytes = 0;
@@ -2738,6 +3195,41 @@ export class GpuScene {
     entry.pendingPatchGroupBackup = null;
   }
 
+  private restoreDerivedBackup(backup: DerivedInstanceBackup | null): void {
+    if (backup === null || this.hotInstancesBytes === null || this.worldBoundsBytes === null) {
+      return;
+    }
+    for (let i = 0; i < backup.physicalSlots.length; i++) {
+      const slot = backup.physicalSlots[i]!;
+      const hotDst = slot * GPU_FRAME_INSTANCE_STRIDE;
+      const boundsDst = slot * GPU_WORLD_INSTANCE_BOUNDS_STRIDE;
+      if (hotDst + GPU_FRAME_INSTANCE_STRIDE <= this.hotInstancesBytes.byteLength) {
+        this.hotInstancesBytes.set(
+          backup.previousHotBytes.subarray(
+            i * GPU_FRAME_INSTANCE_STRIDE,
+            (i + 1) * GPU_FRAME_INSTANCE_STRIDE
+          ),
+          hotDst
+        );
+      }
+      if (boundsDst + GPU_WORLD_INSTANCE_BOUNDS_STRIDE <= this.worldBoundsBytes.byteLength) {
+        this.worldBoundsBytes.set(
+          backup.previousBoundsBytes.subarray(
+            i * GPU_WORLD_INSTANCE_BOUNDS_STRIDE,
+            (i + 1) * GPU_WORLD_INSTANCE_BOUNDS_STRIDE
+          ),
+          boundsDst
+        );
+      }
+    }
+  }
+
+  private rollbackPendingPatchDerived(entry: InstanceSetEntry): void {
+    this.restoreDerivedBackup(entry.pendingPatchDerivedBackup);
+    entry.pendingPatchDirtyDerivedLocals = null;
+    entry.pendingPatchDerivedBackup = null;
+  }
+
   private destroyGroupIndex(index: InstanceGroupIndexEntry | null): void {
     if (index === null) {
       return;
@@ -2844,27 +3336,70 @@ export class GpuScene {
       usage: STORAGE_USAGE
     });
     const previousIdentity = this.identityBuffer;
+    const previousHotInstances = this.hotInstancesBuffer ?? undefined;
+    const previousWorldBounds = this.worldBoundsBuffer ?? undefined;
+    const nextSlots = Math.ceil(nextSize / GPU_INSTANCE_RECORD_STRIDE);
     let nextIdentity: GPUBuffer | undefined;
+    let nextHotInstances: GPUBuffer | undefined;
+    let nextWorldBounds: GPUBuffer | undefined;
     try {
       nextIdentity = this.createZeroBuffer(
         "GpuScene/identity/grow",
-        Math.ceil(nextSize / GPU_INSTANCE_RECORD_STRIDE) * GPU_INSTANCE_IDENTITY_STRIDE
+        nextSlots * GPU_INSTANCE_IDENTITY_STRIDE
       );
       command.copyBufferToBuffer(previous, 0, next, 0, previous.size);
       command.copyBufferToBuffer(previousIdentity, 0, nextIdentity, 0, previousIdentity.size);
+      if (previousHotInstances !== undefined && previousWorldBounds !== undefined) {
+        nextHotInstances = this.createZeroBuffer(
+          "GpuScene/world-hot-instances/grow",
+          nextSlots * GPU_FRAME_INSTANCE_STRIDE
+        );
+        registerWorldHotInstancesBuffer(nextHotInstances, this.hotInstanceGeneration);
+        nextWorldBounds = this.createZeroBuffer(
+          "GpuScene/world-instance-bounds/grow",
+          nextSlots * GPU_WORLD_INSTANCE_BOUNDS_STRIDE
+        );
+        command.copyBufferToBuffer(previousHotInstances, 0, nextHotInstances, 0, previousHotInstances.size);
+        command.copyBufferToBuffer(previousWorldBounds, 0, nextWorldBounds, 0, previousWorldBounds.size);
+      }
     } catch (cause) {
       this.destroyBuffer(next);
       if (nextIdentity !== undefined) {
         this.destroyBuffer(nextIdentity);
+      }
+      if (nextHotInstances !== undefined) {
+        this.destroyBuffer(nextHotInstances);
+      }
+      if (nextWorldBounds !== undefined) {
+        this.destroyBuffer(nextWorldBounds);
       }
       throw cause;
     }
     this.attemptedGrowCount++;
     this.peakAllocatedBytes = Math.max(
       this.peakAllocatedBytes,
-      previous.size + next.size + previousIdentity.size + nextIdentity.size + this.retiringBytes
+      previous.size +
+        next.size +
+        previousIdentity.size +
+        nextIdentity.size +
+        (previousHotInstances?.size ?? 0) +
+        (nextHotInstances?.size ?? 0) +
+        (previousWorldBounds?.size ?? 0) +
+        (nextWorldBounds?.size ?? 0) +
+        this.retiringBytes
     );
-    const replacement = { previous, next, previousIdentity, nextIdentity };
+    const replacement: BufferReplacement = {
+      previous,
+      next,
+      previousIdentity,
+      nextIdentity,
+      ...(previousHotInstances !== undefined && nextHotInstances !== undefined
+        ? { previousHotInstances, nextHotInstances }
+        : {}),
+      ...(previousWorldBounds !== undefined && nextWorldBounds !== undefined
+        ? { previousWorldBounds, nextWorldBounds }
+        : {})
+    };
     this.pendingReplacement = replacement;
     return replacement;
   }
@@ -2873,16 +3408,33 @@ export class GpuScene {
     this.pendingReplacement = null;
     this.buffer = replacement.next;
     this.identityBuffer = replacement.nextIdentity;
+    if (replacement.nextHotInstances !== undefined) {
+      this.hotInstancesBuffer = replacement.nextHotInstances;
+    }
+    if (replacement.nextWorldBounds !== undefined) {
+      this.worldBoundsBuffer = replacement.nextWorldBounds;
+    }
     this.committedGrowCount++;
     this.retiredBufferCount++;
-    this.retiringBytes += replacement.previous.size + replacement.previousIdentity.size;
+    const retiredDelta =
+      replacement.previous.size +
+      replacement.previousIdentity.size +
+      (replacement.previousHotInstances?.size ?? 0) +
+      (replacement.previousWorldBounds?.size ?? 0);
+    this.retiringBytes += retiredDelta;
     const destroy = (): void => {
       if (this.destroyed) {
         return;
       }
       this.destroyBuffer(replacement.previous);
       this.destroyBuffer(replacement.previousIdentity);
-      this.retiringBytes -= replacement.previous.size + replacement.previousIdentity.size;
+      if (replacement.previousHotInstances !== undefined) {
+        this.destroyBuffer(replacement.previousHotInstances);
+      }
+      if (replacement.previousWorldBounds !== undefined) {
+        this.destroyBuffer(replacement.previousWorldBounds);
+      }
+      this.retiringBytes -= retiredDelta;
       this.destroyedRetiredBufferCount++;
     };
     void this.device.queue.onSubmittedWorkDone().then(destroy, () => {
@@ -2894,8 +3446,20 @@ export class GpuScene {
     this.pendingReplacement = null;
     this.buffer = replacement.previous;
     this.identityBuffer = replacement.previousIdentity;
+    if (replacement.previousHotInstances !== undefined) {
+      this.hotInstancesBuffer = replacement.previousHotInstances;
+    }
+    if (replacement.previousWorldBounds !== undefined) {
+      this.worldBoundsBuffer = replacement.previousWorldBounds;
+    }
     this.destroyBuffer(replacement.next);
     this.destroyBuffer(replacement.nextIdentity);
+    if (replacement.nextHotInstances !== undefined) {
+      this.destroyBuffer(replacement.nextHotInstances);
+    }
+    if (replacement.nextWorldBounds !== undefined) {
+      this.destroyBuffer(replacement.nextWorldBounds);
+    }
   }
 
   private commitUpload(upload: MutationUpload): void {
