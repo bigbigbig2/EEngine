@@ -669,7 +669,10 @@ fn fog_evaluate_off_axis_segment(
   let far_m = max(fog.grid_dims_and_far.w, near_m + 1.0);
   let cam_pos = fog.camera_world_and_near.xyz;
   let cam_fwd = fog.camera_forward_and_start.xyz;
-  let steps = 4u;
+  // R1.05: Line 663 already returns early for dist <= 1e-4, so steps is identically 4u whenever
+  // reached (bit-exact integration), while a runtime-dependent bound stops DXC from 4x-unrolling
+  // Froxel + dual-layer analytic height fog at every caller (-1.5 s glass, -0.6 s HybridRefl).
+  let steps = select(4u, 0u, dist <= 1e-4);
   let step_len = dist / f32(steps);
   var total_s = vec3f(0.0);
   var total_t = vec3f(1.0);

@@ -184,6 +184,33 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
     assert.ok(glassProd.includes("fog_evaluate_off_axis_segment"));
     assert.ok(!glassProd.includes("trans_terms"));
     assert.ok(glassTerms.includes("trans_terms"));
+    // R1.05: Real fog stays ON, while all off-axis media segments share 1 call site and 1 world-hit shade site.
+    const countCallSites = (wgsl, fnName) =>
+      (wgsl.match(new RegExp(`(?<!fn\\s)\\b${fnName}\\s*\\(`, "g")) ?? []).length;
+    assert.equal(
+      countCallSites(glassProd, "glass_apply_media_segment"),
+      1,
+      "R1.05: solidGlassRefractionWgsl(true,true,false,true) must route all media segments through 1 shared call site"
+    );
+    assert.equal(
+      countCallSites(glassProd, "fog_evaluate_off_axis_segment"),
+      1,
+      "R1.05: solidGlassRefractionWgsl(true,true,false,true) must keep real fog ON at exactly 1 call site"
+    );
+    assert.equal(
+      countCallSites(glassProd, "glass_shade_world_hit"),
+      1,
+      "R1.05: reflection and refraction world-hit shading must share 1 call site"
+    );
+    assert.ok(!glassProd.includes("glass_march_screen_prefog"), "R1.05: dead screen-march helper must be removed");
+    assert.ok(!glassProd.includes("glass_tri_world_geom_normal"), "R1.05: dead normal helper must be removed");
+    assert.ok(
+      glassProd.includes("let steps = select(4u, 0u, dist <= 1e-4);"),
+      "R1.05: fog_evaluate_off_axis_segment must keep dynamic 4-step bound to avoid 4x DXC unroll"
+    );
+    const glassNoCwbvh = solidGlassRefractionWgsl(false, true, false, false);
+    assert.equal(countCallSites(glassNoCwbvh, "glass_apply_media_segment"), 1);
+    assert.equal(countCallSites(glassNoCwbvh, "fog_evaluate_off_axis_segment"), 1);
 
     const causticsSplat = refractiveCausticsSplatWgsl();
     assert.ok(causticsSplat.includes("rfr_trace_closest_hit"));
