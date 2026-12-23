@@ -20,7 +20,11 @@ import {
   swRasterSpecAWgsl,
   swRasterSpecBWgsl
 } from "../../.test-dist/shaders/view_geometry_sw_raster.js";
-import { viewGeometrySelectionWgsl } from "../../.test-dist/shaders/view_geometry_selection.js";
+import {
+  viewGeometrySelectionPrepareWgsl,
+  viewGeometrySelectionWgsl
+} from "../../.test-dist/shaders/view_geometry_selection.js";
+import { SHADOW_TILE_QUERY_WGSL } from "../../.test-dist/shaders/shadow_tile_domain.js";
 import {
   viewGeometryCullGroupsWgsl,
   viewGeometryCullInstancesWgsl
@@ -126,8 +130,8 @@ test("Wave 4 capability specialization matrix covers subgroups, atomic-vec2u-min
               const windVel = nativeWindVelocityShader(4, { indirectFirstInstance, immediateData }).source;
               assert.ok(windVel.includes("vertex_index") && windVel.includes("instance_index"));
 
-              const vsm = vsmTriangleStreamWgsl(16, 4096, false, false, 4, caps);
-              assert.equal(vsm.includes("enable subgroups;"), subgroups);
+              const vsm = vsmTriangleStreamWgsl(16, 4096, false, false, 4);
+              assert.ok(!vsm.includes("enable subgroups;"), "VSM prefix_bins stays subgroup-independent (R0.12)");
               assert.ok(vsm.includes("@workgroup_size(64)"), "VSM prefix_bins upgraded off @workgroup_size(1)");
             }
           }
@@ -174,4 +178,62 @@ test("R2 resolveRendererGeometryProductsConfig preserves explicit ceilings acros
   const autoPortable = resolveRendererGeometryProductsConfig(portableLimits, {});
   const portablePlan = selectGeometryProductResidencyProfileV1(portableLimits, autoPortable?.residency);
   assert.equal(portablePlan.capacityBytes, 128 * MiB);
+});
+
+test("R1.03 selection shader eliminates duplicate traverse_level1_bvh expansion, shadow loops, and unused deep fallback", () => {
+  const caps = mockCaps({ subgroups: true, subgroupId: true, subgroupUniformity: true });
+  const prod = viewGeometrySelectionWgsl(1, caps, {
+    shadowDomain: true,
+    hzbOcclusion: true,
+    includeDeepFallback: false,
+    includePrepareEntries: false
+  });
+  const l1Start = prod.indexOf("fn traverse_level1_bvh(");
+  const l2Start = prod.indexOf("fn traverse_level2_bvh(");
+  assert.ok(l1Start > 0 && l2Start > l1Start, "must contain both traverse_level1_bvh and traverse_level2_bvh");
+  const l1Body = prod.slice(l1Start, l2Start);
+
+  // Single evaluate_bvh_node_resolved call site, single resolve_asset call site, zero r0_asset live struct, single push loop.
+  assert.equal(l1Body.split("evaluate_bvh_node_resolved(").length - 1, 1, "traverse_level1_bvh must inline evaluate_bvh_node_resolved once");
+  assert.equal(l1Body.split("evaluate_bvh_node(").length - 1, 0, "traverse_level1_bvh must not duplicate evaluate_bvh_node");
+  assert.equal(l1Body.split("eengine_geometry_product_resolve_asset_v1(").length - 1, 1, "traverse_level1_bvh must resolve asset once");
+  assert.ok(!l1Body.includes("r0_asset"), "r0_asset 15-word live struct must be removed");
+  assert.equal(l1Body.split("wg_queue[(cur_tail + pos) & 255u]").length - 1, 1, "children and extra roots share one queue push loop");
+
+  // Single selection_demand CAS call site inside evaluate_bvh_node_resolved.
+  const evalStart = prod.indexOf("fn evaluate_bvh_node_resolved(");
+  const evalEnd = prod.indexOf("fn evaluate_bvh_node(", evalStart);
+  const evalBody = prod.slice(evalStart, evalEnd);
+  assert.equal(evalBody.split("selection_demand(").length - 1, 1, "evaluate_bvh_node_resolved must call selection_demand once");
+
+  // Production normal-depth module omits deep fallback and prepare entries; standalone prepare module owns prep/finish kernels.
+  assert.ok(!prod.includes("fn traverse_deep_bvh_fallback("), "normal-depth selection module omits traverse_deep_bvh_fallback");
+  assert.ok(!prod.includes("fn prepare_level1_traversal("), "production selection module separates @workgroup_size(1) prep kernels");
+  const prep = viewGeometrySelectionPrepareWgsl(true);
+  for (const entry of [
+    "fn prepare_level1_traversal(",
+    "fn prepare_level2_traversal(",
+    "fn prepare_deep_bvh_fallback(",
+    "fn prepare_select_groups(",
+    "fn finish_groups("
+  ]) {
+    assert.ok(prep.includes(entry), `standalone prepare module must define ${entry}`);
+  }
+  assert.ok(!prep.includes("SHADOW_TILE") && !prep.includes("hzb_footprint_min_depth"), "prepare module must stay lightweight");
+
+  // Projection and HZB specialization options strip unreachable code trees cleanly.
+  const mainOnly = viewGeometrySelectionWgsl(1, caps, { shadowDomain: false, hzbOcclusion: true, includeDeepFallback: false });
+  assert.ok(!mainOnly.includes("shadow_domain_hit_layer") && !mainOnly.includes("hierarchy_shadow_error"));
+  const shadowOnly = viewGeometrySelectionWgsl(1, caps, { shadowDomain: true, hzbOcclusion: false, includeDeepFallback: false });
+  assert.ok(!shadowOnly.includes("selection_occluded_clip") && !shadowOnly.includes("hzb_footprint_min_depth"));
+
+  // Closed-form shadow_pyramid_offset matches sum_{l=0}^{mip-1} (64 >> l)^2 for every mip 0..8 and shadow tile query uses runtime clip_count.
+  assert.ok(!SHADOW_TILE_QUERY_WGSL.includes("for (var level = 0u; level < mip;"), "shadow_pyramid_offset must be loop-free closed form");
+  assert.ok(SHADOW_TILE_QUERY_WGSL.includes("shadow_domain_clip_count()"), "shadow domain loops must be runtime clip-count bounded");
+  for (let mip = 0; mip <= 8; mip++) {
+    let ref = 0;
+    for (let l = 0; l < mip; l++) ref += (64 >>> l) * (64 >>> l);
+    const closed = mip < 7 ? 5461 - (5461 >>> (mip * 2)) : 5461;
+    assert.equal(closed, ref, `shadow_pyramid_offset(${mip}) closed form must match loop sum`);
+  }
 });

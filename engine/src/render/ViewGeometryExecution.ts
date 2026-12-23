@@ -67,7 +67,10 @@ import {
   VIEW_GEOMETRY_SW_MERGE_DRAW_BYTE_OFFSET,
   type ViewGeometryCapacity
 } from "../gpu/ViewGeometryAbi.js";
-import { viewGeometrySelectionWgsl } from "../shaders/view_geometry_selection.js";
+import {
+  viewGeometrySelectionPrepareWgsl,
+  viewGeometrySelectionWgsl
+} from "../shaders/view_geometry_selection.js";
 import { viewGeometryHwCullWgsl, viewGeometryRouteWgsl } from "../shaders/view_geometry_route.js";
 import {
   swRasterClearWgsl,
@@ -148,6 +151,7 @@ interface PipelinePack {
   readonly traverseLevel2: PreparedComputePipeline;
   readonly prepareDeepFallback: PreparedComputePipeline;
   readonly traverseDeepFallback: PreparedComputePipeline;
+  readonly ensureDeepFallback: () => Promise<void>;
   readonly prepareSelectGroups: PreparedComputePipeline;
   readonly selectGroups: PreparedComputePipeline;
   readonly finishGroups: PreparedComputePipeline;
@@ -415,10 +419,34 @@ function pipelinePack(
     code: VIEW_GEOMETRY_INSTANCES_WGSL,
     label: "Geometry/frozen instance snapshot"
   });
+  const selectionPrepareModule = device.createShaderModule({
+    code: viewGeometrySelectionPrepareWgsl(true),
+    label: "Geometry/2-level traversal dispatch prepare"
+  });
   const selectionModule = device.createShaderModule({
-    code: viewGeometrySelectionWgsl(banks, capabilities),
+    code: viewGeometrySelectionWgsl(banks, capabilities, {
+      shadowDomain: true,
+      hzbOcclusion: true,
+      includeDeepFallback: false,
+      includePrepareEntries: false
+    }),
     label: "Geometry/2-level LDS BVH8 traversal"
   });
+  let deepFallbackModule: GPUShaderModule | undefined;
+  const getDeepFallbackModule = () => {
+    if (!deepFallbackModule) {
+      deepFallbackModule = device.createShaderModule({
+        code: viewGeometrySelectionWgsl(banks, capabilities, {
+          shadowDomain: true,
+          hzbOcclusion: true,
+          includeDeepFallback: true,
+          includePrepareEntries: false
+        }),
+        label: "Geometry/deep BVH8 fallback (>12 levels)"
+      });
+    }
+    return deepFallbackModule;
+  };
   const routeModule = device.createShaderModule({
     code: viewGeometryRouteWgsl(capabilities),
     label: "Geometry/SW+HW cluster routing"
@@ -498,39 +526,57 @@ function pipelinePack(
   );
   const instance = compute("Geometry/instance snapshot", instanceModule, "main", [instanceLayout]);
 
-  const prepareLevel1 = compute("Geometry/prepare_level1_traversal", selectionModule, "prepare_level1_traversal", [
-    selectionPrepLayout,
-    emptyGroup1Layout,
-    dispatchLayout
-  ]);
+  const prepareLevel1 = compute(
+    "Geometry/prepare_level1_traversal",
+    selectionPrepareModule,
+    "prepare_level1_traversal",
+    [selectionPrepLayout, emptyGroup1Layout, dispatchLayout]
+  );
   const traverseLevel1 = compute("Geometry/traverse_level1_bvh", selectionModule, "traverse_level1_bvh", [
     traverseLayout,
     hzbLayout
   ]);
-  const prepareLevel2 = compute("Geometry/prepare_level2_traversal", selectionModule, "prepare_level2_traversal", [
-    selectionPrepLayout,
-    emptyGroup1Layout,
-    dispatchLayout
-  ]);
+  const prepareLevel2 = compute(
+    "Geometry/prepare_level2_traversal",
+    selectionPrepareModule,
+    "prepare_level2_traversal",
+    [selectionPrepLayout, emptyGroup1Layout, dispatchLayout]
+  );
   const traverseLevel2 = compute("Geometry/traverse_level2_bvh", selectionModule, "traverse_level2_bvh", [
     traverseLayout,
     hzbLayout
   ]);
   const prepareDeepFallback = compute(
     "Geometry/prepare_deep_bvh_fallback",
-    selectionModule,
+    selectionPrepareModule,
     "prepare_deep_bvh_fallback",
     [selectionPrepLayout, emptyGroup1Layout, dispatchLayout]
   );
-  const traverseDeepFallback = compute(
-    "Geometry/traverse_deep_bvh_fallback",
-    selectionModule,
-    "traverse_deep_bvh_fallback",
-    [traverseLayout, hzbLayout]
-  );
+  let traverseDeepFallbackPipeline: PreparedComputePipeline | undefined;
+  const getTraverseDeepFallback = () => {
+    if (!traverseDeepFallbackPipeline) {
+      traverseDeepFallbackPipeline = compute(
+        "Geometry/traverse_deep_bvh_fallback",
+        getDeepFallbackModule(),
+        "traverse_deep_bvh_fallback",
+        [traverseLayout, hzbLayout]
+      );
+    }
+    return traverseDeepFallbackPipeline;
+  };
+  let deepFallbackReady: Promise<void> | undefined;
+  const ensureDeepFallback = () => {
+    if (!deepFallbackReady) {
+      deepFallbackReady = Promise.all([
+        prepareDeepFallback.prepare(),
+        getTraverseDeepFallback().prepare()
+      ]).then(() => undefined);
+    }
+    return deepFallbackReady;
+  };
   const prepareSelectGroups = compute(
     "Geometry/prepare_select_groups",
-    selectionModule,
+    selectionPrepareModule,
     "prepare_select_groups",
     [selectionPrepLayout, emptyGroup1Layout, dispatchLayout]
   );
@@ -538,7 +584,7 @@ function pipelinePack(
     selectGroupsLayout,
     hzbLayout
   ]);
-  const finishGroups = compute("Geometry/finish_groups", selectionModule, "finish_groups", [
+  const finishGroups = compute("Geometry/finish_groups", selectionPrepareModule, "finish_groups", [
     selectGroupsLayout,
     hzbLayout
   ]);
@@ -600,8 +646,6 @@ function pipelinePack(
     traverseLevel1.prepare(),
     prepareLevel2.prepare(),
     traverseLevel2.prepare(),
-    prepareDeepFallback.prepare(),
-    traverseDeepFallback.prepare(),
     prepareSelectGroups.prepare(),
     selectGroups.prepare(),
     finishGroups.prepare(),
@@ -654,7 +698,10 @@ function pipelinePack(
     prepareLevel2,
     traverseLevel2,
     prepareDeepFallback,
-    traverseDeepFallback,
+    get traverseDeepFallback() {
+      return getTraverseDeepFallback();
+    },
+    ensureDeepFallback,
     prepareSelectGroups,
     selectGroups,
     finishGroups,
@@ -819,8 +866,16 @@ export interface ViewGeometryImpostorBindings {
  * No submit or same-frame visibility readback. World topology and material
  * changes recreate this owner only at a submitted retirement boundary. */
 export class ViewGeometryExecution {
-  static preparePipelines(graphics: GraphicsContext, banks?: number): Promise<void> {
-    return pipelinePack(graphics, banks).ready;
+  static preparePipelines(
+    graphics: GraphicsContext,
+    banks?: number,
+    options?: Readonly<{ includeDeepFallback?: boolean }>
+  ): Promise<void> {
+    const pack = pipelinePack(graphics, banks);
+    if (options?.includeDeepFallback) {
+      return Promise.all([pack.ready, pack.ensureDeepFallback()]).then(() => undefined);
+    }
+    return pack.ready;
   }
   static prepareRasterPipelines(
     graphics: GraphicsContext,
@@ -1169,6 +1224,10 @@ export class ViewGeometryExecution {
     this.#nodeCapacity = boundedCapacity(potentialNodes, effectiveMaxNodeCapacity);
     this.#needsSecondLevel2 = runtime.hierarchyMaxDepth > 4;
     this.#needsDeepBvhFallback = runtime.hierarchyMaxDepth > 12;
+    if (this.#needsDeepBvhFallback) {
+      this.#pack.prepareDeepFallback.requirePrepared();
+      this.#pack.traverseDeepFallback.requirePrepared();
+    }
     this.capacity = viewGeometryCapacity(
       boundedCapacity(potentialRefs, VIEW_GEOMETRY_REF_QUEUE_CAPACITY),
       bins

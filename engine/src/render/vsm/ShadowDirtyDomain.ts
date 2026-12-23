@@ -82,7 +82,7 @@ export class ShadowDirtyDomain {
     const bytes = packVsmProjection(frame);
     const words = new Uint32Array(bytes);
     const floats = new Float32Array(bytes);
-    words.set([0, VSM_VIRTUAL_PAGES_PER_AXIS, 0, 0], 80);
+    words.set([Math.min(16, frame.clipOriginExtent.length), VSM_VIRTUAL_PAGES_PER_AXIS, 0, 0], 80);
     // Always publish camera/wpo origin in .xyz so distance-tiered foliage shadow culling works
     // even when wpo.enabled is false (.w stays 0 so vsm_wpo_weight stays identically 0).
     const origin = wpo.enabled ? wpo.origin : frame.cameraPosition;

@@ -6,7 +6,7 @@ import {
   viewGeometryWideCounterAdd
 } from "../gpu/ViewGeometryAbi.js";
 import { VIRTUAL_GEOMETRY_PRODUCT_WGSL } from "./virtual_geometry_product.js";
-import { hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
+import { HIERARCHY_LOD_WGSL, hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
 import { HZB_FOOTPRINT_WGSL } from "./hzb_footprint.js";
 import { RESIDENT_CLUSTER_WGSL } from "../gpu/ResidentClusterAbi.js";
 import { GEOMETRY_PAGE_DEMAND_WGSL } from "../gpu/GeometryPageDemandAbiV1.js";
@@ -50,24 +50,18 @@ const DEFAULT_SELECTION_CAPS: Pick<
  * Storage buffers per stage: strictly <= 10 (`traverseLayout` 7 + `hzbLayout` 3 = 10;
  * `selectGroupsLayout` 7 + `hzbLayout` 3 = 10).
  */
-export function viewGeometrySelectionWgsl(
-  _banks = 1,
-  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity"> = DEFAULT_SELECTION_CAPS
-): string {
-  const wTrav = VIEW_GEOMETRY_DISPATCH_OFFSETS.traversal / 4;
-  const wGroups = VIEW_GEOMETRY_DISPATCH_OFFSETS.selectGroups / 4;
+export interface ViewGeometrySelectionOptions {
+  /** Include VSM shadow dirty-domain & shadow-texel LOD branches (default true). */
+  readonly shadowDomain?: boolean;
+  /** Include HZB occlusion & recovery rejection branches (default true). */
+  readonly hzbOcclusion?: boolean;
+  /** Include isolated >12-level `traverse_deep_bvh_fallback` entry point (default true). */
+  readonly includeDeepFallback?: boolean;
+  /** Include `@workgroup_size(1)` prepare/finish indirect dispatch entry points (default true). */
+  readonly includePrepareEntries?: boolean;
+}
 
-  return /* wgsl */ `
-${subgroupDirectivesWgsl(caps)}${GPU_INSTANCE_RECORD_WGSL}
-${GPU_FRAME_INSTANCE_WGSL}
-${VIEW_GEOMETRY_WGSL}
-${VIRTUAL_GEOMETRY_PRODUCT_WGSL}
-${hierarchyShadowLodWgsl()}
-${HZB_FOOTPRINT_WGSL}
-${RESIDENT_CLUSTER_WGSL}
-${GEOMETRY_PAGE_DEMAND_WGSL}
-${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(1) @binding(3)")}
-
+const SELECTION_SETTINGS_AND_TASKS_WGSL = /* wgsl */ `
 struct SelectionSettings {
   // x: batch_filter (0xffffffff = all), y: visible_slots_capacity, z: ref_capacity, w: mode (0 first, 1 recovery)
   batch: vec4u,
@@ -91,6 +85,151 @@ struct VisibleIndexListRead {
   count: u32,
   items: array<u32>,
 }
+`;
+
+function selectionPrepareEntriesWgsl(includeDeepFallback: boolean): string {
+  const wTrav = VIEW_GEOMETRY_DISPATCH_OFFSETS.traversal / 4;
+  const wGroups = VIEW_GEOMETRY_DISPATCH_OFFSETS.selectGroups / 4;
+  return /* wgsl */ `
+fn selection_dispatch(at: u32, count: u32, width: u32) {
+  let groups = (count + width - 1u) / width;
+  let x = min(groups, view.limits.x);
+  dispatch_arguments[at] = x;
+  dispatch_arguments[at + 1u] = select(0u, (groups + max(x, 1u) - 1u) / max(x, 1u), groups != 0u);
+  dispatch_arguments[at + 2u] = select(0u, 1u, groups != 0u);
+  dispatch_arguments[at + 3u] = 0u;
+}
+
+@compute @workgroup_size(1)
+fn prepare_level1_traversal() {
+  atomicStore(&output.control.count, 0u);
+  atomicStore(&tasks.words[0], 0u);
+  atomicStore(&tasks.words[1], 0u);
+  atomicStore(&tasks.words[2], 0u);
+  atomicStore(&tasks.words[3], 0u);
+  atomicStore(&tasks.words[4], 0u);
+  var count = 0u;
+  if (selection.batch.w == 0u) {
+    count = min(visible_slots.count, selection.batch.y);
+  } else {
+    count = min(atomicLoad(&tasks.words[rej_word_at(selection.reject.z)]), selection.reject.y);
+  }
+  atomicStore(&tasks.words[5], count);
+  selection_dispatch(${wTrav}u, count, 64u);
+  selection_dispatch(${wGroups}u, 0u, 8u);
+}
+
+@compute @workgroup_size(1)
+fn prepare_level2_traversal() {
+  let node_cap = selection.tasks.x;
+  let pass_idx = atomicLoad(&tasks.words[4]);
+  let src = pass_idx & 1u;
+  let dst = src ^ 1u;
+  let raw_count = atomicLoad(&tasks.words[src]);
+  let count = min(raw_count, node_cap);
+  atomicStore(&tasks.words[dst], 0u);
+  atomicStore(&tasks.words[3], src);
+  atomicStore(&tasks.words[5], count);
+  atomicStore(&tasks.words[4], pass_idx + 1u);
+  // 16 overflow seeds per WG -> 16 * 8 = 128 fits inside wg_queue[256] with 2x headroom; 0 -> (0,0,0) skipped!
+  selection_dispatch(${wTrav}u, count, 16u);
+}
+${
+  includeDeepFallback
+    ? /* wgsl */ `
+@compute @workgroup_size(1)
+fn prepare_deep_bvh_fallback() {
+  let node_cap = selection.tasks.x;
+  let pass_idx = atomicLoad(&tasks.words[4]);
+  let src = pass_idx & 1u;
+  let dst = src ^ 1u;
+  let raw_count = atomicLoad(&tasks.words[src]);
+  let count = min(raw_count, node_cap);
+  atomicStore(&tasks.words[dst], 0u);
+  atomicStore(&tasks.words[3], src);
+  atomicStore(&tasks.words[5], count);
+  atomicStore(&tasks.words[4], pass_idx + 1u);
+  // 0 workgroups (0.00 ms skipped) for all standard BVH trees with depth <= 12.
+  selection_dispatch(${wTrav}u, count, 64u);
+}
+`
+    : ""
+}
+@compute @workgroup_size(1)
+fn prepare_select_groups() {
+  let pass_idx = atomicLoad(&tasks.words[4]);
+  let final_dst = pass_idx & 1u;
+  let leftover = atomicLoad(&tasks.words[final_dst]);
+  if (leftover != 0u) {
+    atomicAdd(&output.control.traversal_dropped, leftover);
+  }
+  let group_count = min(atomicLoad(&tasks.words[2]), selection.tasks.x);
+  atomicAdd(&output.control.group_tasks, group_count);
+  selection_dispatch(${wGroups}u, group_count, 8u);
+}
+
+@compute @workgroup_size(1)
+fn finish_groups() {
+  let count = atomicLoad(&output.control.count);
+  if (count > selection.batch.z) {
+    atomicAdd(&output.control.traversal_dropped, count - selection.batch.z);
+    atomicStore(&output.control.count, selection.batch.z);
+  }
+}
+`;
+}
+
+/** Lightweight standalone WGSL module for the @workgroup_size(1) indirect dispatch prep/finish kernels. */
+export function viewGeometrySelectionPrepareWgsl(includeDeepFallback = true): string {
+  return /* wgsl */ `
+struct EEngineHierarchyView {
+  camera_position: vec4f,
+  frustum_planes: array<vec4f, 6>,
+  sse: vec4f,
+  orthographic: vec4f,
+  scene: vec4u,
+  limits: vec4u,
+  world_to_clip: mat4x4f,
+  hzb: vec4u,
+}
+${VIEW_GEOMETRY_WGSL}
+${SELECTION_SETTINGS_AND_TASKS_WGSL}
+
+@group(0) @binding(0) var<uniform> view: EEngineHierarchyView;
+@group(0) @binding(1) var<uniform> selection: SelectionSettings;
+@group(0) @binding(5) var<storage, read_write> tasks: TraversalTasks;
+@group(0) @binding(6) var<storage, read_write> output: ViewClusterQueue;
+@group(0) @binding(9) var<storage, read> visible_slots: VisibleIndexListRead;
+@group(2) @binding(0) var<storage, read_write> dispatch_arguments: array<u32>;
+
+fn rej_word_at(off: u32) -> u32 {
+  return 16u + selection.batch_map.z + off;
+}
+${selectionPrepareEntriesWgsl(includeDeepFallback)}
+`;
+}
+
+export function viewGeometrySelectionWgsl(
+  _banks = 1,
+  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity"> = DEFAULT_SELECTION_CAPS,
+  options: ViewGeometrySelectionOptions = {}
+): string {
+  const shadowDomain = options.shadowDomain ?? true;
+  const hzbOcclusion = options.hzbOcclusion ?? true;
+  const includeDeepFallback = options.includeDeepFallback ?? true;
+  const includePrepareEntries = options.includePrepareEntries ?? true;
+
+  return /* wgsl */ `
+${subgroupDirectivesWgsl(caps)}${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
+${VIEW_GEOMETRY_WGSL}
+${VIRTUAL_GEOMETRY_PRODUCT_WGSL}
+${shadowDomain ? hierarchyShadowLodWgsl() : HIERARCHY_LOD_WGSL}
+${hzbOcclusion ? HZB_FOOTPRINT_WGSL : ""}
+${RESIDENT_CLUSTER_WGSL}
+${GEOMETRY_PAGE_DEMAND_WGSL}
+${shadowDomain ? SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(1) @binding(3)") : ""}
+${SELECTION_SETTINGS_AND_TASKS_WGSL}
 
 // Group 0: Traverse pipelines omit binding 3 (resident_heap); select_groups omits binding 9 (visible_slots).
 // Total storage buffers per entry point <= 8 (6 in Group 0 + 2 in Group 1; shadow_tiles is uniform).
@@ -108,8 +247,12 @@ struct VisibleIndexListRead {
 @group(1) @binding(1) var<storage, read_write> demand: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> demand_mask: EEngineGeometryPageDemandMaskV1;
 
-// Bound only by prepare_* dispatches (never by indirect consumers).
-@group(2) @binding(0) var<storage, read_write> dispatch_arguments: array<u32>;
+${
+  includePrepareEntries
+    ? `// Bound only by prepare_* dispatches (never by indirect consumers).
+@group(2) @binding(0) var<storage, read_write> dispatch_arguments: array<u32>;`
+    : ""
+}
 
 // 4 KiB bounded circular LDS queue for <= 4 local BFS steps (deadlock-free, no persistent spin).
 var<workgroup> wg_queue: array<vec4u, 256>;
@@ -209,12 +352,16 @@ fn selection_bounds_visible_precomputed(
     abs_t2 * extent.z +
     absolute * 0.0000019073486328125 +
     vec3f(wind_pad);
-  if (
+${
+  shadowDomain
+    ? `  if (
     view.orthographic.w != 0.0 &&
     !hierarchy_shadow_requested_layer(EEngineWorldSphere(world, length(radius)), static_only)
   ) {
     return false;
-  }
+  }`
+    : ""
+}
   for (var i = 0u; i < 6u; i++) {
     let plane = view.frustum_planes[i];
     let guard = (dot(abs(plane.xyz), abs(world)) + abs(plane.w)) * 0.0000019073486328125;
@@ -246,6 +393,9 @@ fn selection_cone_occluded(low: vec3f, high: vec3f, cone: u32, eye_obj: vec3f) -
   return dot(to_center, unpacked.xyz) >= unpacked.w * dist + radius + guard;
 }
 
+${
+  hzbOcclusion
+    ? /* wgsl */ `
 fn selection_hzb_clip_matrix(slot: u32, instance: EEngineFrameInstanceRecord, transform: mat4x4f) -> mat4x4f {
   if (selection.batch.w != 0u) {
     return view.world_to_clip * transform;
@@ -266,31 +416,23 @@ fn selection_occluded_clip(low: vec3f, high: vec3f, clip_mat: mat4x4f) -> bool {
   var uv_min = vec2f(1.0);
   var uv_max = vec2f(0.0);
   var nearest = 0.0;
-  for (var zi = 0u; zi < 2u; zi++) {
-    let base = select(c000, c000 + dz, zi != 0u);
-    let c0 = base;
-    let c1 = base + dx;
-    let c2 = base + dy;
-    let c3 = c1 + dy;
-    if (
-      any(abs(c0) >= vec4f(3.402823466e38)) || any(c0 != c0) || c0.w <= 1e-6 || c0.z > c0.w || c0.z < 0.0 ||
-      any(abs(c1) >= vec4f(3.402823466e38)) || any(c1 != c1) || c1.w <= 1e-6 || c1.z > c1.w || c1.z < 0.0 ||
-      any(abs(c2) >= vec4f(3.402823466e38)) || any(c2 != c2) || c2.w <= 1e-6 || c2.z > c2.w || c2.z < 0.0 ||
-      any(abs(c3) >= vec4f(3.402823466e38)) || any(c3 != c3) || c3.w <= 1e-6 || c3.z > c3.w || c3.z < 0.0
-    ) {
-      return false;
-    }
-    let iw0 = 1.0 / c0.w;
-    let uv0 = c0.xy * iw0 * vec2f(0.5, -0.5) + vec2f(0.5);
-    let iw1 = 1.0 / c1.w;
-    let uv1 = c1.xy * iw1 * vec2f(0.5, -0.5) + vec2f(0.5);
-    let iw2 = 1.0 / c2.w;
-    let uv2 = c2.xy * iw2 * vec2f(0.5, -0.5) + vec2f(0.5);
-    let iw3 = 1.0 / c3.w;
-    let uv3 = c3.xy * iw3 * vec2f(0.5, -0.5) + vec2f(0.5);
-    uv_min = min(uv_min, min(min(uv0, uv1), min(uv2, uv3)));
-    uv_max = max(uv_max, max(max(uv0, uv1), max(uv2, uv3)));
-    nearest = max(nearest, max(max(c0.z * iw0, c1.z * iw1), max(c2.z * iw2, c3.z * iw3)));
+  var invalid_corner = false;
+  for (var ci = 0u; ci < 8u; ci++) {
+    let c =
+      c000 +
+      select(vec4f(0.0), dx, (ci & 1u) != 0u) +
+      select(vec4f(0.0), dy, (ci & 2u) != 0u) +
+      select(vec4f(0.0), dz, (ci & 4u) != 0u);
+    let bad = any(!(abs(c) < vec4f(3.402823466e38))) | !(c.w > 1e-6) | !(c.z <= c.w) | !(c.z >= 0.0);
+    invalid_corner = invalid_corner | bad;
+    let iw = 1.0 / max(c.w, 1e-6);
+    let uv = c.xy * iw * vec2f(0.5, -0.5) + vec2f(0.5);
+    uv_min = min(uv_min, uv);
+    uv_max = max(uv_max, uv);
+    nearest = max(nearest, c.z * iw);
+  }
+  if (invalid_corner) {
+    return false;
   }
   // Clamp screen-edge AABBs into [0, 1]^2 with a conservative 0.5-HZB-texel guard band
   // instead of failing open; keep interior AABBs tight so they test at the finest HZB mip.
@@ -306,6 +448,8 @@ fn selection_occluded_clip(low: vec3f, high: vec3f, clip_mat: mat4x4f) -> bool {
     return false;
   }
   return nearest + 1e-6 < hzb_footprint_min_depth(hzb, clamped_min, clamped_max);
+}`
+    : ""
 }
 
 fn selection_group_word(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32) -> u32 {
@@ -368,15 +512,6 @@ fn selection_reject(instance_slot: u32, geometry: u32, node: u32, mask: vec4u, k
   return true;
 }
 
-fn selection_dispatch(at: u32, count: u32, width: u32) {
-  let groups = (count + width - 1u) / width;
-  let x = min(groups, view.limits.x);
-  dispatch_arguments[at] = x;
-  dispatch_arguments[at + 1u] = select(0u, (groups + max(x, 1u) - 1u) / max(x, 1u), groups != 0u);
-  dispatch_arguments[at + 2u] = select(0u, 1u, groups != 0u);
-  dispatch_arguments[at + 3u] = 0u;
-}
-
 // Evaluates a single BVH8 node with an already-resolved asset: returns vec3u(children_count, child_begin, is_group_task).
 fn evaluate_bvh_node_resolved(
   seed: vec4u,
@@ -402,7 +537,9 @@ fn evaluate_bvh_node_resolved(
     return vec3u(0u);
   }
   let transform = hot_instance_object_to_world(instance);
-  let shadow_mode = view.orthographic.w != 0.0;
+${
+  shadowDomain
+    ? `  let shadow_mode = view.orthographic.w != 0.0;
   let effective_sse = select(
     view.sse.x,
     view.sse.x * shadow_alpha_tested_lod_scale(),
@@ -414,7 +551,11 @@ fn evaluate_bvh_node_resolved(
     let node_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.flags);
     node_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * node_shadow_wpo;
     node_static_only = node_shadow_wpo <= 0.0;
-  }
+  }`
+    : `  let effective_sse = view.sse.x;
+  let node_wind_pad = selection_wind_pad(instance.flags);
+  let node_static_only = false;`
+}
   if (!selection_bounds_visible(node.bounds_min, node.bounds_max, transform, node_wind_pad, node_static_only)) {
     return vec3u(0u);
   }
@@ -431,7 +572,9 @@ fn evaluate_bvh_node_resolved(
   ) {
     return vec3u(0u);
   }
-  if (
+${
+  hzbOcclusion
+    ? `  if (
     (selection.batch.w != 0u || selection.reject.w != 0u) &&
     selection_wind_pad(instance.flags) <= 0.0 &&
     (selection.batch.w != 0u || hot_instance_motion_valid(instance)) &&
@@ -443,7 +586,9 @@ fn evaluate_bvh_node_resolved(
     if (selection_reject(seed.x, seed.y, seed.z, vec4u(0xffffffffu), 0u)) {
       return vec3u(0u);
     }
-  }
+  }`
+    : ""
+}
   if (eengine_virtual_node_is_group_v1(node)) {
     let group_id = eengine_virtual_node_group_id_v1(node);
     let group = eengine_virtual_group_v1(&metadata, asset, group_id);
@@ -458,11 +603,11 @@ fn evaluate_bvh_node_resolved(
     );
     if (error_pixels > effective_sse) {
       let location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, group.page_id);
-      if ((group.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u && location.valid) {
-        selection_demand(asset, group.page_id, true, error_pixels);
+      let effective = (group.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u && location.valid;
+      selection_demand(asset, group.page_id, effective, error_pixels);
+      if (effective) {
         return vec3u(0u, 0u, 1u);
       }
-      selection_demand(asset, group.page_id, false, error_pixels);
     }
     return vec3u(0u);
   }
@@ -487,25 +632,7 @@ fn evaluate_bvh_node(seed: vec4u, proj: EEngineHierarchyProjParams) -> vec3u {
   let asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, geom_gen);
   return evaluate_bvh_node_resolved(seed, instance, asset, proj);
 }
-
-@compute @workgroup_size(1)
-fn prepare_level1_traversal() {
-  atomicStore(&output.control.count, 0u);
-  atomicStore(&tasks.words[0], 0u);
-  atomicStore(&tasks.words[1], 0u);
-  atomicStore(&tasks.words[2], 0u);
-  atomicStore(&tasks.words[3], 0u);
-  atomicStore(&tasks.words[4], 0u);
-  var count = 0u;
-  if (selection.batch.w == 0u) {
-    count = min(visible_slots.count, selection.batch.y);
-  } else {
-    count = min(atomicLoad(&tasks.words[rej_word_at(selection.reject.z)]), selection.reject.y);
-  }
-  atomicStore(&tasks.words[5], count);
-  selection_dispatch(${wTrav}u, count, 64u);
-  selection_dispatch(${wGroups}u, 0u, 8u);
-}
+${includePrepareEntries ? selectionPrepareEntriesWgsl(includeDeepFallback) : ""}
 
 @compute @workgroup_size(64)
 fn traverse_level1_bvh(
@@ -527,13 +654,10 @@ fn traverse_level1_bvh(
   // Round 0: Pull 64 visible instances (or rejected nodes on recovery) directly — zero emit_visible_seeds pass!
   var seed = vec4u(0u);
   var has_seed = false;
-  var has_r0_asset = false;
-  var r0_asset = EEngineGeometryProductResolvedAssetV1(false, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-  var extra_root_begin = 0u;
-  var extra_root_count = 0u;
+  var needs_root = false;
   let at = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
   if (at < input_count) {
-    if (selection.batch.w != 0u) {
+    if (${hzbOcclusion ? "selection.batch.w != 0u" : "false"}) {
       let r_off = selection.reject.x + at * 8u;
       let r_at = rej_word_at(r_off);
       seed = vec4u(
@@ -550,30 +674,9 @@ fn traverse_level1_bvh(
         (slot < selection.batch_map.y && selection_slot_batch(slot) == selection.batch.x);
       if (in_batch && slot < arrayLength(&source_instances)) {
         let src_inst = source_instances[slot];
-        let geometry = src_inst.geometry_record_index;
-        let asset = eengine_geometry_product_resolve_asset_v1(
-          &metadata,
-          geometry,
-          eengine_instance_geometry_generation(src_inst)
-        );
-        if (
-          asset.valid &&
-          asset.root_word_offset <= arrayLength(&metadata) &&
-          asset.root_count <= arrayLength(&metadata) - asset.root_word_offset
-        ) {
-          if (asset.root_count > 0u) {
-            seed = vec4u(slot, geometry, metadata[asset.root_word_offset], 0u);
-            has_seed = true;
-            has_r0_asset = true;
-            r0_asset = asset;
-            if (asset.root_count > 1u) {
-              extra_root_begin = asset.root_word_offset + 1u;
-              extra_root_count = asset.root_count - 1u;
-            }
-          }
-        } else {
-          atomicOr(&output.control.status, 1u);
-        }
+        seed = vec4u(slot, src_inst.geometry_record_index, 0u, 0u);
+        has_seed = true;
+        needs_root = true;
       }
     }
   }
@@ -592,8 +695,7 @@ fn traverse_level1_bvh(
       if (has_seed) {
         seed = wg_queue[(cur_head + lane) & 255u];
       }
-      has_r0_asset = false;
-      extra_root_count = 0u;
+      needs_root = false;
       workgroupBarrier();
       if (lane == 0u) {
         wg_head = cur_head + take;
@@ -604,25 +706,51 @@ fn traverse_level1_bvh(
     var children = 0u;
     var child_begin = 0u;
     var is_group = false;
+    var extra_root_begin = 0u;
+    var extra_root_count = 0u;
     if (has_seed) {
-      atomicAdd(&wg_visited_sum, 1u);
-      var res = vec3u(0u);
-      if (has_r0_asset) {
-        let inst = instances[seed.x];
-        let valid =
-          hot_instance_active(inst) &&
-          inst.generation == selection.frame.x &&
-          (inst.flags & selection.frame.y) == selection.frame.y &&
-          (inst.flags & selection.frame.z) == 0u;
-        if (valid) {
-          res = evaluate_bvh_node_resolved(seed, inst, r0_asset, proj_params);
+      let inst = instances[seed.x];
+      let inst_valid =
+        hot_instance_active(inst) &&
+        inst.generation == selection.frame.x &&
+        (inst.flags & selection.frame.y) == selection.frame.y &&
+        (inst.flags & selection.frame.z) == 0u;
+      if (needs_root || inst_valid) {
+        let geom_gen = eengine_instance_geometry_generation(source_instances[seed.x]);
+        let eval_asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, geom_gen);
+        var eval_ready = true;
+        if (needs_root) {
+          if (
+            eval_asset.valid &&
+            eval_asset.root_word_offset <= arrayLength(&metadata) &&
+            eval_asset.root_count <= arrayLength(&metadata) - eval_asset.root_word_offset
+          ) {
+            if (eval_asset.root_count > 0u) {
+              seed.z = metadata[eval_asset.root_word_offset];
+              if (eval_asset.root_count > 1u) {
+                extra_root_begin = eval_asset.root_word_offset + 1u;
+                extra_root_count = eval_asset.root_count - 1u;
+              }
+            } else {
+              eval_ready = false;
+            }
+          } else {
+            atomicOr(&output.control.status, 1u);
+            eval_ready = false;
+          }
+        }
+        if (eval_ready) {
+          atomicAdd(&wg_visited_sum, 1u);
+          if (inst_valid) {
+            let res = evaluate_bvh_node_resolved(seed, inst, eval_asset, proj_params);
+            children = res.x;
+            child_begin = res.y;
+            is_group = res.z != 0u;
+          }
         }
       } else {
-        res = evaluate_bvh_node(seed, proj_params);
+        atomicAdd(&wg_visited_sum, 1u);
       }
-      children = res.x;
-      child_begin = res.y;
-      is_group = res.z != 0u;
     }
 
     // Immediate 0-barrier subgroup (or 2-barrier Core) leaf group compaction.
@@ -658,21 +786,13 @@ fn traverse_level1_bvh(
       }
     }
     let spill_base = workgroupUniformLoad(&wg_spill_base);
-    for (var i = 0u; i < children; i++) {
+    for (var i = 0u; i < push_count; i++) {
       let pos = push_off + i;
-      let rec = vec4u(seed.xy, child_begin + i, 0u);
-      if (pos < fit_lds) {
-        wg_queue[(cur_tail + pos) & 255u] = rec;
-      } else {
-        let dst = spill_base + (pos - fit_lds);
-        if (dst < node_cap) {
-          task_rec_store(dst, rec);
-        }
+      var node_id = child_begin + i;
+      if (i >= children) {
+        node_id = metadata[extra_root_begin + (i - children)];
       }
-    }
-    for (var r = 0u; r < extra_root_count; r++) {
-      let pos = push_off + children + r;
-      let rec = vec4u(seed.xy, metadata[extra_root_begin + r], 0u);
+      let rec = vec4u(seed.xy, node_id, 0u);
       if (pos < fit_lds) {
         wg_queue[(cur_tail + pos) & 255u] = rec;
       } else {
@@ -718,22 +838,6 @@ fn traverse_level1_bvh(
       atomicAdd(&output.control.visited_nodes, visited);
     }
   }
-}
-
-@compute @workgroup_size(1)
-fn prepare_level2_traversal() {
-  let node_cap = selection.tasks.x;
-  let pass_idx = atomicLoad(&tasks.words[4]);
-  let src = pass_idx & 1u;
-  let dst = src ^ 1u;
-  let raw_count = atomicLoad(&tasks.words[src]);
-  let count = min(raw_count, node_cap);
-  atomicStore(&tasks.words[dst], 0u);
-  atomicStore(&tasks.words[3], src);
-  atomicStore(&tasks.words[5], count);
-  atomicStore(&tasks.words[4], pass_idx + 1u);
-  // 16 overflow seeds per WG -> 16 * 8 = 128 fits inside wg_queue[256] with 2x headroom; 0 -> (0,0,0) skipped!
-  selection_dispatch(${wTrav}u, count, 16u);
 }
 
 @compute @workgroup_size(64)
@@ -876,22 +980,9 @@ fn traverse_level2_bvh(
   }
 }
 
-@compute @workgroup_size(1)
-fn prepare_deep_bvh_fallback() {
-  let node_cap = selection.tasks.x;
-  let pass_idx = atomicLoad(&tasks.words[4]);
-  let src = pass_idx & 1u;
-  let dst = src ^ 1u;
-  let raw_count = atomicLoad(&tasks.words[src]);
-  let count = min(raw_count, node_cap);
-  atomicStore(&tasks.words[dst], 0u);
-  atomicStore(&tasks.words[3], src);
-  atomicStore(&tasks.words[5], count);
-  atomicStore(&tasks.words[4], pass_idx + 1u);
-  // 0 workgroups (0.00 ms skipped) for all standard BVH trees with depth <= 12.
-  selection_dispatch(${wTrav}u, count, 64u);
-}
-
+${
+  includeDeepFallback
+    ? /* wgsl */ `
 // Isolated indirect deep-BVH fallback (>12 levels): keeps stk_cur[16]/stk_end[16] completely out
 // of traverse_level2_bvh's register file so normal trees pay 0 VGPR overhead while deep trees never blank.
 @compute @workgroup_size(64)
@@ -960,27 +1051,8 @@ fn traverse_deep_bvh_fallback(
     }
   }
 }
-
-@compute @workgroup_size(1)
-fn prepare_select_groups() {
-  let pass_idx = atomicLoad(&tasks.words[4]);
-  let final_dst = pass_idx & 1u;
-  let leftover = atomicLoad(&tasks.words[final_dst]);
-  if (leftover != 0u) {
-    atomicAdd(&output.control.traversal_dropped, leftover);
-  }
-  let group_count = min(atomicLoad(&tasks.words[2]), selection.tasks.x);
-  atomicAdd(&output.control.group_tasks, group_count);
-  selection_dispatch(${wGroups}u, group_count, 8u);
-}
-
-@compute @workgroup_size(1)
-fn finish_groups() {
-  let count = atomicLoad(&output.control.count);
-  if (count > selection.batch.z) {
-    atomicAdd(&output.control.traversal_dropped, count - selection.batch.z);
-    atomicStore(&output.control.count, selection.batch.z);
-  }
+`
+    : ""
 }
 
 @compute @workgroup_size(64)
@@ -1035,7 +1107,9 @@ fn select_groups(
       let c2 = inst.affine_2.xyz;
       let n0 = cross(c1, c2);
       let det = dot(c0, n0);
-      let shadow_mode = view.orthographic.w != 0.0;
+${
+  shadowDomain
+    ? `      let shadow_mode = view.orthographic.w != 0.0;
       let effective_group_sse = select(
         view.sse.x,
         view.sse.x * shadow_alpha_tested_lod_scale(),
@@ -1047,7 +1121,11 @@ fn select_groups(
         let group_shadow_wpo = shadow_wpo_weight(transform[3].xyz, inst.flags);
         group_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * group_shadow_wpo;
         group_static_only = group_shadow_wpo <= 0.0;
-      }
+      }`
+    : `      let effective_group_sse = view.sse.x;
+      let group_wind_pad = selection_wind_pad(inst.flags);
+      let group_static_only = false;`
+}
       let cone_enabled =
         (view.hzb.w & 1u) != 0u &&
         view.orthographic.y <= 0.5 &&
@@ -1062,14 +1140,19 @@ fn select_groups(
       }
       let cluster_count = select(0u, min(count, 128u), group_valid);
       let table_group_base = metadata[metadata[4u] + asset.product_table_slot * 16u + 8u];
-      let hzb_enabled =
+${
+  hzbOcclusion
+    ? `      let hzb_enabled =
         (selection.batch.w != 0u || selection.reject.w != 0u) &&
         selection_wind_pad(inst.flags) <= 0.0 &&
         (selection.batch.w != 0u || hot_instance_motion_valid(inst));
       var hzb_clip_mat = mat4x4f();
       if (hzb_enabled && cluster_count > 0u) {
         hzb_clip_mat = selection_hzb_clip_matrix(s.x, inst, transform);
-      }
+      }`
+    : `      let hzb_enabled = false;
+      let hzb_clip_mat = mat4x4f();`
+}
       let packed_flags =
         select(0u, 1u, group_valid) |
         select(0u, 2u, cone_enabled) |
@@ -1186,13 +1269,17 @@ fn select_groups(
       }
       if (selected) {
         vertices = resident_heap[c_slot * HOT_RASTER_CLUSTER_WORDS + 3u] & 255u;
-        if (hzb_enabled && selection_occluded_clip(c_min, c_max, hzb_clip_mat)) {
+${
+  hzbOcclusion
+    ? `        if (hzb_enabled && selection_occluded_clip(c_min, c_max, hzb_clip_mat)) {
           if (selection.batch.w == 0u && selection.reject.w == 1u) {
             atomicOr(&rejected_mask[mask_base + local / 32u], 1u << (local & 31u));
             rejected_here = true;
           }
           selected = false;
-        }
+        }`
+    : ""
+}
       }
     }
     if (selected) {

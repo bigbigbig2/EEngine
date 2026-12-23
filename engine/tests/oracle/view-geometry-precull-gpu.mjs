@@ -9,7 +9,80 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { viewGeometryControlSnapshot, VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
+import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import {
+  buildVirtualGeometrySceneSourceV1,
+  mergeVirtualGeometryProductSceneSourcesV1
+} from "../../.test-dist/assets/geometry-product/VirtualGeometrySceneSourceV1.js";
+import {
+  triangleProductFixture,
+  TRIANGLE_PRODUCT_PAYLOAD_BYTES
+} from "../helpers/geometry-product-fixture.mjs";
+import { attachTriangleQuerySection } from "../helpers/geometry-query-fixture.mjs";
+import { productModelFixture } from "../helpers/product-model-fixture.mjs";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
+
+// Irregular multi-root forest (rootCount = 3 -> extra_root_count = 2 on step 0):
+//   root 0 -> internal node with 2 leaf children [3, 4] (groups 0, 1; depth 2)
+//   root 1 -> direct leaf node (group 2; depth 1)
+//   root 2 -> direct leaf node (group 3; depth 1)
+// Expected exact traversal outcome: visitedNodes=5, groupTasks=4, selectedClusters=4, status=0.
+function irregularExtraRootProductFixture() {
+  const { descriptor, page: originalPage } = triangleProductFixture();
+  const groupCount = 4;
+  const nodeCount = 5;
+  const page = new Uint8Array(groupCount * TRIANGLE_PRODUCT_PAYLOAD_BYTES);
+  const triangle = originalPage.slice(0, TRIANGLE_PRODUCT_PAYLOAD_BYTES);
+  new DataView(triangle.buffer).setFloat32(40, 3.4028234663852886e38, true);
+  for (let g = 0; g < groupCount; g++) {
+    page.set(triangle, g * TRIANGLE_PRODUCT_PAYLOAD_BYTES);
+  }
+  descriptor.rootNodeIds = new Uint32Array([0, 1, 2]);
+  descriptor.hierarchyNodes = new Uint8Array(nodeCount * 48);
+  const nodes = new DataView(descriptor.hierarchyNodes.buffer);
+  const packed = [
+    ((2 << 28) | (3 << 1)) >>> 0, // node 0 (root 0): internal, 2 children at [3, 4]
+    1 | (2 << 1),                 // node 1 (extra root 1): leaf group 2
+    1 | (3 << 1),                 // node 2 (extra root 2): leaf group 3
+    1 | (0 << 1),                 // node 3 (child 0 of root 0): leaf group 0
+    1 | (1 << 1)                  // node 4 (child 1 of root 0): leaf group 1
+  ];
+  for (let i = 0; i < nodeCount; i++) {
+    nodes.setFloat32(i * 48 + 12, 1, true);
+    nodes.setFloat32(i * 48 + 16, -0.5, true);
+    nodes.setFloat32(i * 48 + 20, -0.5, true);
+    nodes.setFloat32(i * 48 + 24, -0.5, true);
+    nodes.setFloat32(i * 48 + 28, 0.5, true);
+    nodes.setFloat32(i * 48 + 32, 0.5, true);
+    nodes.setFloat32(i * 48 + 36, 0.5, true);
+    nodes.setFloat32(i * 48 + 40, 3.4028234663852886e38, true);
+    nodes.setUint32(i * 48 + 44, packed[i], true);
+  }
+  descriptor.groupDirectory = new Uint8Array(groupCount * 16);
+  const groups = new DataView(descriptor.groupDirectory.buffer);
+  for (let g = 0; g < groupCount; g++) {
+    groups.setUint32(g * 16 + 0, 0, true);
+    groups.setUint32(g * 16 + 4, g * TRIANGLE_PRODUCT_PAYLOAD_BYTES, true);
+    groups.setUint32(g * 16 + 8, TRIANGLE_PRODUCT_PAYLOAD_BYTES, true);
+    groups.setUint32(g * 16 + 12, 1, true);
+  }
+  const asset = new DataView(descriptor.assetRecords.buffer);
+  asset.setUint32(72, 0, true);
+  asset.setUint32(76, 3, true);          // rootCount = 3
+  asset.setUint32(80, 0, true);
+  asset.setUint32(84, nodeCount, true);  // hierarchyCount = 5
+  asset.setUint32(88, 0, true);
+  asset.setUint32(92, groupCount, true); // groupCount = 4
+  asset.setUint32(104, groupCount, true);
+  asset.setUint32(108, groupCount, true);
+  asset.setUint32(112, groupCount, true);
+  const pageRec = new DataView(descriptor.pageRecords.buffer);
+  pageRec.setUint32(20, groupCount, true);
+  pageRec.setUint32(24, page.length, true);
+  attachTriangleQuerySection(descriptor, page);
+  return { descriptor, page };
+}
 
 function makeQuadGeometry(sourceId, halfWidth, halfDepth) {
   const positions = new Float32Array([
@@ -379,10 +452,252 @@ export async function runViewGeometryPrecullGpu() {
     rendererB.destroy();
   }
 
+  // --- Part C: Small tree + Irregular multi-root (extra_root_count = 2) ---
+  const rendererC = new Renderer({
+    imageTextureKernels: kernels,
+    enableVsm: false,
+    enablePhysicalEnvironment: false,
+    ambientOcclusion: { enabled: false },
+    screenSpaceReflections: { enabled: false },
+    globalIllumination: { enabled: false },
+    autoExposure: false,
+    fixedExposure: 1
+  });
+  let extraRootStats;
+  let multiC;
+  try {
+    await rendererC.initialize();
+    const device = rendererC.device;
+    device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
+    rendererC.resize(width, height);
+    rendererC.fsr3_enabled = false;
+    rendererC.bloom_enabled = false;
+    rendererC.temporal_jitter_enabled = false;
+    rendererC.packed_visibility_hzb_enabled = false;
+
+    let preparedVis = null;
+    const origPrepare = rendererC._visibilityFeature.prepare.bind(rendererC._visibilityFeature);
+    rendererC._visibilityFeature.prepare = (...args) => {
+      preparedVis = origPrepare(...args);
+      return preparedVis;
+    };
+
+    const { descriptor, page } = irregularExtraRootProductFixture();
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", page)).subarray(0, 16);
+    descriptor.pageRecords.set(hash);
+    multiC = new GeometryProductMultiRuntimeV1(device, { slotCapacity: 1 });
+    const shard = await multiC.load({
+      descriptor,
+      async readPage(pageId) {
+        return {
+          productId: descriptor.productId,
+          revision: 0,
+          pageId,
+          decodedHash128: hash,
+          decodedPageHash128: hash,
+          bytes: page.slice().buffer,
+          queryBytes: descriptor.queryPages[pageId].slice().buffer
+        };
+      },
+      release() {}
+    });
+    const extraMat = new StandardMaterial();
+    extraMat.is_unlit = true;
+    extraMat.albedo_color = [0.2, 0.9, 0.3];
+    const mapped = buildVirtualGeometrySceneSourceV1(
+      descriptor,
+      [{ hasAuthoredVertexColor: false, hasUv0: false, hasUv1: false, hasUv2: false, hasNormal: false, hasTangent: false }],
+      [{
+        assetIndex: 0,
+        materialIndex: 0,
+        flags: GPU_INSTANCE_FLAGS.DoubleSided,
+        transform: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+      }],
+      [extraMat]
+    );
+    const merged = mergeVirtualGeometryProductSceneSourcesV1([{
+      source: mapped.source,
+      productTableSlot: shard.productTableSlot,
+      productGeneration: shard.productGeneration,
+      assetReferenceBegin: shard.assetReferenceBegin
+    }]);
+    const modelFixture = await productModelFixture(merged, multiC.activeResidencies(), multiC);
+    const extraScene = new Scene();
+    extraScene.add(...modelFixture.instances);
+
+    const extraCam = new PerspectiveCamera();
+    extraCam.aspect = width / height;
+    extraCam.fov = 45;
+    extraCam.near = 0.1;
+    extraCam.far = 100;
+    extraCam.position.set(0, 0, 4);
+    extraCam.lookAt({ x: 0, y: 0, z: 0 });
+    extraCam.update();
+
+    await rendererC.prepare(extraScene);
+    for (let i = 0; i < 3; i++) {
+      rendererC.render(extraScene, extraCam);
+      await device.queue.onSubmittedWorkDone();
+    }
+    assert.ok(preparedVis, "Extra-root visibility must prepare");
+    const extraWords = await readBufferU32(device, preparedVis.execution.refs, VIEW_GEOMETRY_CONTROL_BYTES);
+    const extraControl = viewGeometryControlSnapshot(extraWords.buffer);
+    assert.equal(extraControl.status, 0, "Irregular extra-root traversal must finish with status 0");
+    assert.equal(extraControl.traversalDropped, 0, "Irregular extra-root traversal must drop 0 nodes");
+    assert.equal(extraControl.visitedNodes, 5, `Irregular 3-root tree must visit all 5 nodes (got ${extraControl.visitedNodes})`);
+    assert.equal(extraControl.groupTasks, 4, `Irregular 3-root tree must emit all 4 leaf groups (got ${extraControl.groupTasks})`);
+    assert.equal(extraControl.selectedClusters, 4, `Irregular 3-root tree must select all 4 clusters (got ${extraControl.selectedClusters})`);
+    extraRootStats = {
+      visitedNodes: extraControl.visitedNodes,
+      groupTasks: extraControl.groupTasks,
+      selectedClusters: extraControl.selectedClusters
+    };
+  } finally {
+    rendererC.destroy();
+    multiC?.destroy();
+  }
+
+  // --- Part D: HZB Occlusion Prediction + Single-Frame HZB Recovery ---
+  const rendererD = new Renderer({
+    imageTextureKernels: kernels,
+    enableVsm: false,
+    enablePhysicalEnvironment: false,
+    ambientOcclusion: { enabled: false },
+    screenSpaceReflections: { enabled: false },
+    globalIllumination: { enabled: false },
+    autoExposure: false,
+    fixedExposure: 1
+  });
+  let hzbRecoveryStats;
+  try {
+    await rendererD.initialize();
+    const device = rendererD.device;
+    device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
+    rendererD.resize(width, height);
+    rendererD.fsr3_enabled = false;
+    rendererD.bloom_enabled = false;
+    rendererD.temporal_jitter_enabled = false;
+    rendererD.packed_visibility_hzb_enabled = true;
+
+    let preparedVis = null;
+    const origPrepare = rendererD._visibilityFeature.prepare.bind(rendererD._visibilityFeature);
+    rendererD._visibilityFeature.prepare = (...args) => {
+      preparedVis = origPrepare(...args);
+      return preparedVis;
+    };
+    let lastSurfaceOutput = null;
+    const surface = rendererD._defaultViewState.surface;
+    const origPrepareSurface = surface.prepareFrameNow.bind(surface);
+    surface.prepareFrameNow = (frame, ...rest) => {
+      lastSurfaceOutput = frame.output;
+      return origPrepareSurface(frame, ...rest);
+    };
+
+    const occluderMat = new StandardMaterial();
+    occluderMat.is_unlit = true;
+    occluderMat.diffuse_color.set(0.15, 0.15, 0.15, 1);
+    const targetMat = new StandardMaterial();
+    targetMat.is_unlit = true;
+    targetMat.diffuse_color.set(0.1, 0.9, 0.1, 1);
+
+    const occluderGeom = makeBoxGeometry("hzb-occluder", 4.0, 4.0, 0.25);
+    const targetGeom = makeBoxGeometry("hzb-target", 1.2, 1.2, 1.2);
+    const occluderMesh = Mesh.from(occluderGeom, occluderMat, [
+      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -3, 1
+    ]);
+    const targetMesh = Mesh.from(targetGeom, targetMat, [
+      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -8, 1
+    ]);
+
+    const hzbScene = new Scene();
+    hzbScene.add(occluderMesh, targetMesh);
+
+    const hzbCam = new PerspectiveCamera();
+    hzbCam.aspect = width / height;
+    hzbCam.fov = 45;
+    hzbCam.near = 0.5;
+    hzbCam.far = 100;
+    hzbCam.position.set(0, 0, 2);
+    hzbCam.lookAt({ x: 0, y: 0, z: -8 });
+    hzbCam.update();
+
+    await rendererD.prepare(hzbScene);
+    let occludedControl = null;
+    const hzbStart = performance.now();
+    let hzbFrames = 0;
+    while (hzbFrames < 4 && performance.now() - hzbStart < 25000) {
+      const prevFrame = rendererD.frame_count;
+      rendererD.render(hzbScene, hzbCam);
+      await device.queue.onSubmittedWorkDone();
+      if (preparedVis !== null && rendererD.frame_count > prevFrame) {
+        hzbFrames++;
+        const words = await readBufferU32(device, preparedVis.execution.refs, VIEW_GEOMETRY_CONTROL_BYTES);
+        occludedControl = viewGeometryControlSnapshot(words.buffer);
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    assert.ok(occludedControl !== null, "HZB occluded scene must render at least 4 frames");
+    assert.equal(occludedControl.status, 0, "HZB occluded frame must finish with status 0");
+    assert.ok(
+      occludedControl.predictedNodes > 0,
+      `Foreground wall must trigger HZB node rejection on hidden target (predictedNodes=${occludedControl.predictedNodes})`
+    );
+
+    const occHdr = await readRgba16fTexture(device, lastSurfaceOutput, width, height);
+    const cx = Math.floor(width * 0.5);
+    const cy = Math.floor(height * 0.5);
+    const occIdx = cy * occHdr.rowStrideU16 + cx * 4;
+    const occR = decodeFloat16(occHdr.raw[occIdx]);
+    const occG = decodeFloat16(occHdr.raw[occIdx + 1]);
+    const occB = decodeFloat16(occHdr.raw[occIdx + 2]);
+    assert.ok(
+      occG < 0.3 && Math.abs(occR - occG) < 0.05,
+      `Occluded center pixel must show dark grey occluder (rgb=${occR.toFixed(3)},${occG.toFixed(3)},${occB.toFixed(3)})`
+    );
+
+    // Move occluder off-screen on the very next frame; current-HZB recovery must immediately reveal the green target.
+    occluderMesh.position.set(40, 0, -3);
+    const beforeRec = rendererD.frame_count;
+    while (rendererD.frame_count === beforeRec && performance.now() - hzbStart < 25000) {
+      rendererD.render(hzbScene, hzbCam);
+      await device.queue.onSubmittedWorkDone();
+      if (rendererD.frame_count === beforeRec) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const recWords = await readBufferU32(device, preparedVis.execution.refs, VIEW_GEOMETRY_CONTROL_BYTES);
+    const recControl = viewGeometryControlSnapshot(recWords.buffer);
+    assert.equal(recControl.status, 0, "HZB recovery frame must finish with status 0");
+    assert.ok(
+      recControl.recoveredNodes > 0,
+      `Disoccluded target must be recovered in the same frame via HZB recovery (recoveredNodes=${recControl.recoveredNodes})`
+    );
+
+    const recHdr = await readRgba16fTexture(device, lastSurfaceOutput, width, height);
+    const idx = cy * recHdr.rowStrideU16 + cx * 4;
+    const r = decodeFloat16(recHdr.raw[idx]);
+    const g = decodeFloat16(recHdr.raw[idx + 1]);
+    const b = decodeFloat16(recHdr.raw[idx + 2]);
+    assert.ok(
+      g > 0.5 && g > r * 2.0 && g > b * 3.0,
+      `Disoccluded green target must be visible immediately with zero 1-frame blanking (rgb=${r.toFixed(3)},${g.toFixed(3)},${b.toFixed(3)})`
+    );
+    hzbRecoveryStats = {
+      occludedPredictedNodes: occludedControl.predictedNodes,
+      occludedCenterRgb: [Number(occR.toFixed(3)), Number(occG.toFixed(3)), Number(occB.toFixed(3))],
+      recoveryPredictedNodes: recControl.predictedNodes,
+      recoveredNodes: recControl.recoveredNodes,
+      centerRgb: [Number(r.toFixed(3)), Number(g.toFixed(3)), Number(b.toFixed(3))]
+    };
+  } finally {
+    rendererD.destroy();
+  }
+
   assert.deepEqual(errors, [], `Zero GPU validation/uncaptured errors expected: ${errors.join("; ")}`);
   return {
     passed: true,
     offscreenShadowStats,
-    scaleStats
+    scaleStats,
+    extraRootStats,
+    hzbRecoveryStats
   };
 }

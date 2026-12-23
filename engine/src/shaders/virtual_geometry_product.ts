@@ -118,13 +118,12 @@ fn eengine_virtual_hierarchy_node_v1(
     bitcast<f32>((*heap)[at + 9u])
   );
   let parent_error = bitcast<f32>((*heap)[at + 10u]);
-  let finite = all(sphere == sphere) && all(bounds_min == bounds_min) &&
-    all(bounds_max == bounds_max) && parent_error == parent_error &&
-    all(abs(sphere) <= vec4f(3.402823466e38)) &&
-    all(abs(bounds_min) <= vec3f(3.402823466e38)) &&
-    all(abs(bounds_max) <= vec3f(3.402823466e38)) &&
-    abs(parent_error) <= 3.402823466e38 && sphere.w >= 0.0 &&
-    all(bounds_min <= bounds_max) && parent_error >= 0.0;
+  // IEEE-754 abs(x) <= FLT_MAX rejects NaN, +/-Inf, and overflow simultaneously without short-circuit CFG blocks.
+  let finite = all(abs(sphere) <= vec4f(3.402823466e38)) &
+    all(abs(bounds_min) <= vec3f(3.402823466e38)) &
+    all(abs(bounds_max) <= vec3f(3.402823466e38)) &
+    (abs(parent_error) <= 3.402823466e38) & (sphere.w >= 0.0) &
+    all(bounds_min <= bounds_max) & (parent_error >= 0.0);
   return EEngineVirtualHierarchyNodeV1(
     finite, sphere, bounds_min, bounds_max, parent_error, (*heap)[at + 11u]
   );

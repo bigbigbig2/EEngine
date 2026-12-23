@@ -220,7 +220,9 @@ export class PackedVisibilityPass {
     _late: boolean
   ): Promise<void> {
     if (!runtime.product) throw new Error("Renderer geometry inputs must be cooked into G5");
-    await ViewGeometryExecution.preparePipelines(this.graphics, runtime.banks);
+    await ViewGeometryExecution.preparePipelines(this.graphics, runtime.banks, {
+      includeDeepFallback: runtime.hierarchyMaxDepth > 12
+    });
   }
   validatePublication(
     runtime: GpuRenderWorldRuntime,

@@ -11,10 +11,9 @@ export const SHADOW_TILE_STATIC_WORD_OFFSET = VSM_MAX_CLIP_LEVELS * SHADOW_TILE_
 export const SHADOW_TILE_DOMAIN_BYTES =
   VSM_SHADOW_DOMAIN_HEADER_BYTES + SHADOW_TILE_STATIC_WORD_OFFSET * 2 * 4;
 const MATH = /* wgsl */ `
+// Closed-form sum_{l=0}^{mip-1} (64 >> l)^2 = (4^7 - 1)/3 * (1 - 4^-mip) = 5461 - (5461 >> 2*mip) for mip < 7.
 fn shadow_pyramid_offset(mip: u32) -> u32 {
-  var bits = 0u;
-  for (var level = 0u; level < mip; level++) { bits += (64u >> level) * (64u >> level); }
-  return bits;
+  return select(5461u, 5461u - (5461u >> (mip * 2u)), mip < 7u);
 }
 fn shadow_pyramid_bit(world: vec2i, mip: u32) -> u32 {
   let axis = 64u >> mip;
@@ -60,15 +59,19 @@ fn shadow_domain_separate_static_dynamic() -> bool {
 fn shadow_domain_layer_offset(static_only: bool) -> u32 {
   return select(0u, ${SHADOW_TILE_STATIC_WORD_OFFSET}u, static_only && shadow_domain_separate_static_dynamic());
 }
+fn shadow_domain_clip_count() -> u32 {
+  return select(${VSM_MAX_CLIP_LEVELS}u, min(shadow_tiles.control.x, ${VSM_MAX_CLIP_LEVELS}u), shadow_tiles.control.x != 0u);
+}
 fn shadow_domain_hit_layer(light: vec2f, radius: vec2f, level: u32, coarse: bool, layer_offset: u32) -> bool {
   if any(light != light) || any(radius != radius) || any(radius < vec2f(0.0)) { return true; }
   let cell = shadow_tiles.clips[level].z / select(64.0, 2.0, coarse);
   let rounding = (abs(light) + radius + vec2f(1.0)) * 0.000004;
   let padded_radius = radius + vec2f(cell * (4.0 / 64.0)) + rounding;
   let domain_axis = select(64.0, 4.0, coarse);
+  let clip_base = layer_offset + level * ${SHADOW_TILE_WORDS_PER_CLIP}u;
   if max(padded_radius.x, padded_radius.y) * 2.0 >= cell * domain_axis {
     let root_bit = select(5460u, 20u, coarse);
-    let root_word = layer_offset + level * ${SHADOW_TILE_WORDS_PER_CLIP}u + select(root_bit / 32u, 172u, coarse);
+    let root_word = clip_base + select(root_bit >> 5u, 172u, coarse);
     return (shadow_tile_row(root_word) & (1u << (root_bit & 31u))) != 0u;
   }
   let diameter = max(padded_radius.x, padded_radius.y) * 2.0 / cell;
@@ -79,15 +82,18 @@ fn shadow_domain_hit_layer(light: vec2f, radius: vec2f, level: u32, coarse: bool
   if any(abs(lo_float) > vec2f(1e9)) || any(abs(hi_float) > vec2f(1e9)) { return true; }
   let lo = vec2i(lo_float);
   let hi = vec2i(hi_float);
+  let axis = select(64u, 4u, coarse) >> mip;
+  let mask = axis - 1u;
+  let base_bit = select(
+    shadow_pyramid_offset(mip),
+    select(select(20u, 16u, mip == 1u), 0u, mip == 0u),
+    coarse
+  );
   for (var y = lo.y; y <= hi.y; y++) {
+    let row_bit = base_bit + (u32(y) & mask) * axis;
     for (var x = lo.x; x <= hi.x; x++) {
-      var bit = shadow_pyramid_bit(vec2i(x, y), mip);
-      if coarse {
-        let axis = 4u >> mip;
-        bit = select(select(20u, 16u, mip == 1u), 0u, mip == 0u) +
-          (u32(y) & (axis - 1u)) * axis + (u32(x) & (axis - 1u));
-      }
-      let word = layer_offset + level * ${SHADOW_TILE_WORDS_PER_CLIP}u + select(bit / 32u, 172u, coarse);
+      let bit = row_bit + (u32(x) & mask);
+      let word = clip_base + select(bit >> 5u, 172u, coarse);
       if (shadow_tile_row(word) & (1u << (bit & 31u))) != 0u { return true; }
     }
   }
@@ -103,11 +109,15 @@ fn hierarchy_shadow_texel_layer(sphere: EEngineWorldSphere, static_only: bool) -
     length(vec3f(shadow_tiles.light_view[0].x, shadow_tiles.light_view[1].x, shadow_tiles.light_view[2].x)),
     length(vec3f(shadow_tiles.light_view[0].y, shadow_tiles.light_view[1].y, shadow_tiles.light_view[2].y)));
   var finest = 3.402823466e38;
-  for (var level = 0u; level < ${VSM_MAX_CLIP_LEVELS}u; level++) {
+  let slot_count = shadow_domain_clip_count() * 2u;
+  for (var slot = 0u; slot < slot_count; slot++) {
+    let level = slot >> 1u;
+    let coarse = (slot & 1u) != 0u;
     let clip = shadow_tiles.clips[level];
     if clip.z <= 0.0 { continue; }
-    if shadow_domain_hit_layer(light, radius, level, false, layer_offset) { finest = min(finest, clip.w); }
-    if shadow_domain_hit_layer(light, radius, level, true, layer_offset) { finest = min(finest, clip.w * 32.0); }
+    if shadow_domain_hit_layer(light, radius, level, coarse, layer_offset) {
+      if coarse { finest = min(finest, clip.w * 32.0); } else { finest = min(finest, clip.w); }
+    }
   }
   return finest;
 }
@@ -124,7 +134,8 @@ fn hierarchy_shadow_selected(sphere: EEngineWorldSphere) -> bool {
   return hierarchy_shadow_requested(sphere);
 }
 fn shadow_domain_any_selected() -> bool {
-  for (var level = 0u; level < ${VSM_MAX_CLIP_LEVELS}u; level++) {
+  let clip_count = shadow_domain_clip_count();
+  for (var level = 0u; level < clip_count; level++) {
     if shadow_tiles.clips[level].z <= 0.0 { continue; }
     let base = level * ${SHADOW_TILE_WORDS_PER_CLIP}u;
     if ((shadow_tile_row(base + 170u) | shadow_tile_row(base + 172u)) & (1u << 20u)) != 0u {
@@ -142,10 +153,11 @@ fn hierarchy_shadow_aabb_requested_layer(world_min: vec3f, world_max: vec3f, sta
     abs(shadow_tiles.light_view[0].xy) * extent.x +
     abs(shadow_tiles.light_view[1].xy) * extent.y +
     abs(shadow_tiles.light_view[2].xy) * extent.z;
-  for (var level = 0u; level < ${VSM_MAX_CLIP_LEVELS}u; level++) {
+  let slot_count = shadow_domain_clip_count() * 2u;
+  for (var slot = 0u; slot < slot_count; slot++) {
+    let level = slot >> 1u;
     if shadow_tiles.clips[level].z <= 0.0 { continue; }
-    if shadow_domain_hit_layer(light, radius, level, false, layer_offset) ||
-       shadow_domain_hit_layer(light, radius, level, true, layer_offset) {
+    if shadow_domain_hit_layer(light, radius, level, (slot & 1u) != 0u, layer_offset) {
       return true;
     }
   }
@@ -158,7 +170,8 @@ fn hierarchy_shadow_aabb_requested(world_min: vec3f, world_max: vec3f) -> bool {
 // resolution any selected page can raster at.
 fn hierarchy_shadow_coarsest_texel() -> f32 {
   var coarsest = 0.0;
-  for (var level = 0u; level < ${VSM_MAX_CLIP_LEVELS}u; level++) {
+  let clip_count = shadow_domain_clip_count();
+  for (var level = 0u; level < clip_count; level++) {
     let clip = shadow_tiles.clips[level];
     if clip.z > 0.0 { coarsest = max(coarsest, clip.w * 32.0); }
   }
