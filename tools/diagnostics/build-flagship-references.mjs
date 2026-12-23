@@ -59,6 +59,7 @@ const { values } = parseArgs({
     "max-bounces": { type: "string", default: "8" },
     "timeout-ms": { type: "string", default: String(30 * 60_000) },
     "skip-render": { type: "boolean", default: false },
+    "force-canonical": { type: "boolean", default: false },
     backend: { type: "string", default: "AUTO" },
     cpu: { type: "boolean", default: false }
   }
@@ -99,13 +100,20 @@ try {
     if (!values["skip-render"]) {
       const cpuArg = values.cpu ? ["--cpu"] : ["--backend", values.backend];
       const seedList = values.seeds.split(",").map(s => s.trim()).filter(Boolean);
+      const currentGlbHash = existsSync(glbPath) ? sha256File(glbPath) : null;
+      const currentInfoHash = existsSync(infoPath) ? sha256File(infoPath) : null;
       const seedReady = (prefix, seed) => {
+        if (prefix === "canonical" && values["force-canonical"]) return false;
         const metaFp = join(outDir, `${prefix}_s${seed}_meta.json`);
         const f32Fp = join(outDir, `${prefix}_s${seed}.f32`);
         if (!existsSync(metaFp) || !existsSync(f32Fp)) return false;
         try {
           const sm = JSON.parse(readFileSync(metaFp, "utf8"));
           const expected = sm.outputs?.[`${prefix}_s${seed}.f32`];
+          if (prefix === "canonical") {
+            if (!sm.canonicalGlbSha256 || sm.canonicalGlbSha256 !== currentGlbHash) return false;
+            if (!sm.sceneInfoSha256 || sm.sceneInfoSha256 !== currentInfoHash) return false;
+          }
           return (
             sm.samplesPerSeed === samples &&
             sm.maxBounces === maxBounces &&

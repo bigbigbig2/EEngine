@@ -350,16 +350,36 @@ def load_calibration(path):
     return dict(LIGHT_SCALE)
 
 
-def build_canonical_scene(scene_info, glb_path):
+def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
     """Reconstruct B / T1-canonical independently from the published GLB + scene-info.json."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     bpy.ops.import_scene.gltf(filepath=glb_path)
 
+    # Propagate EEngine glTF node.extras.castShadow = false to Cycles visible_shadow
+    shadowless_names = set()
+    try:
+        import struct
+        with open(glb_path, "rb") as gf:
+            header = gf.read(20)
+            if len(header) == 20 and header[:4] == b"glTF":
+                json_len, json_type = struct.unpack_from("<II", header, 12)
+                if json_type == 0x4E4F534A:
+                    gltf_doc = json.loads(gf.read(json_len).decode("utf-8"))
+                    for node in gltf_doc.get("nodes", ()):
+                        extras = node.get("extras")
+                        if isinstance(extras, dict) and extras.get("castShadow") is False and node.get("name"):
+                            shadowless_names.add(str(node["name"]))
+    except Exception:
+        pass
+
     # Remove any cameras or lights imported from glTF so scene-info.json is the sole authority.
     for ob in list(bpy.data.objects):
         if ob.type in ("CAMERA", "LIGHT"):
             bpy.data.objects.remove(ob, do_unlink=True)
+        elif ob.type == "MESH":
+            if ob.name in shadowless_names or ob.get("castShadow") is False:
+                ob.visible_shadow = False
 
     res = scene_info["resolution"]
     scene.render.resolution_x = int(res[0])
@@ -388,16 +408,27 @@ def build_canonical_scene(scene_info, glb_path):
     scene.view_settings.exposure = float(vs.get("exposure", 0.0))
     scene.view_settings.gamma = float(vs.get("gamma", 1.0))
 
-    # Camera: exact active camera published to main.ts (position, target, vertical fovDegrees, near, far)
+    # Camera: exact active camera published to main.ts (position, target, vertical fovDegrees, lens shift, near, far)
     cam_spec = next(c for c in scene_info["cameras"] if c.get("active"))
     pos = Vector(e2b(cam_spec["position"]))
     tgt = Vector(e2b(cam_spec["target"]))
     cam_data = bpy.data.cameras.new(cam_spec["id"])
     cam_data.type = "PERSP"
-    cam_data.sensor_fit = "VERTICAL"
-    cam_data.sensor_height = 24.0
+    aspect = (float(res[0]) * float(pa[0])) / max(1e-6, float(res[1]) * float(pa[1]))
+    sensor_fit = cam_spec.get("sensorFit") or "AUTO"
+    cam_data.sensor_fit = sensor_fit
     fov_y = math.radians(float(cam_spec["fovDegrees"]))
-    cam_data.lens = 24.0 / (2.0 * math.tan(fov_y * 0.5))
+    if sensor_fit == "VERTICAL" or (sensor_fit == "AUTO" and aspect < 1.0):
+        cam_data.sensor_height = 24.0
+        cam_data.sensor_width = 24.0 * aspect
+        cam_data.lens = 24.0 / (2.0 * math.tan(fov_y * 0.5))
+    else:
+        cam_data.sensor_width = 36.0
+        cam_data.sensor_height = 36.0 / aspect
+        cam_data.lens = (36.0 / aspect) / (2.0 * math.tan(fov_y * 0.5))
+    shift = cam_spec.get("shift") or [0.0, 0.0]
+    cam_data.shift_x = float(shift[0])
+    cam_data.shift_y = float(shift[1])
     cam_data.clip_start = float(cam_spec["near"])
     cam_data.clip_end = float(cam_spec["far"])
     cam_ob = bpy.data.objects.new(cam_spec["id"], cam_data)
@@ -444,6 +475,19 @@ def build_canonical_scene(scene_info, glb_path):
             sky.sun_intensity = float(wspec["sunIntensity"])
         nt.links.new(sky.outputs["Color"], bg.inputs["Color"])
         bg.inputs["Strength"].default_value = float(wspec.get("bgStrength", 1.0))
+    elif wspec["kind"] == "environment-map":
+        env_file = wspec.get("file") or ""
+        env_path = os.path.join(os.path.dirname(os.path.abspath(scene_info_path)), env_file) if scene_info_path else env_file
+        if not os.path.isfile(env_path):
+            raise FileNotFoundError(f"Canonical environment map not found: {env_path}")
+        env = nt.nodes.new("ShaderNodeTexEnvironment")
+        env.image = bpy.data.images.load(env_path, check_existing=True)
+        try:
+            env.image.colorspace_settings.name = "Linear Rec.709"
+        except Exception:
+            pass
+        nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+        bg.inputs["Strength"].default_value = float(wspec.get("strength", 1.0))
     else:
         raise ValueError(f"Unsupported canonical world kind: {wspec['kind']}")
 
@@ -627,7 +671,7 @@ def main():
     else:
         if not args.glb or not os.path.isfile(args.glb):
             raise FileNotFoundError(f"Canonical GLB not found: {args.glb}")
-        scene = build_canonical_scene(scene_info, os.path.abspath(args.glb))
+        scene = build_canonical_scene(scene_info, os.path.abspath(args.glb), args.scene_info)
 
     device = setup_device(scene, args.cpu, args.backend)
     run_seeds = [args.single_seed] if args.single_seed is not None else seeds
@@ -674,6 +718,8 @@ def main():
             "width": int(w),
             "height": int(h),
             "camera": scene.camera.name if scene.camera else None,
+            "canonicalGlbSha256": sha256_file(args.glb) if args.mode == "canonical" and args.glb and os.path.isfile(args.glb) else None,
+            "sceneInfoSha256": sha256_file(args.scene_info) if args.scene_info and os.path.isfile(args.scene_info) else None,
             "viewSettings": {
                 "display": scene.display_settings.display_device,
                 "viewTransform": scene.view_settings.view_transform,

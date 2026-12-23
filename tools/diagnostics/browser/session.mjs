@@ -66,12 +66,16 @@ export async function openSession({ viewport = [1920, 1080], headed = false, por
  * Read several AOV channels in ONE readback call (one queue-idle wait, one pre-exposure read). Float channels
  * decode to { data, stride }; the uint32 probe channel decodes to { words }.
  */
-export async function captureChannels(session, names, { float32 = true } = {}) {
-  const res = await session.ecp("visual", "capture_aov_float", { channels: names, float32 });
+export async function captureChannels(session, names, { float32 = true, includeBinary = true } = {}) {
+  const res = await session.ecp("visual", "capture_aov_float", { channels: names, float32, includeBinary });
   const out = {};
   for (const name of names) {
     const c = res.channels?.[name];
     if (!c || !c.available) { out[name] = { available: false, reason: c?.reason ?? "missing", meta: res }; continue; }
+    if (!includeBinary) {
+      out[name] = { available: true, width: c.width, height: c.height, components: c.components ?? 4, colorSpace: c.colorSpace, probe: c.probe ?? null, meta: res };
+      continue;
+    }
     const bytes = Buffer.from(c.dataBase64, "base64");
     if (c.dtype === "uint32") {
       const words = new Uint32Array(bytes.byteLength / 4);

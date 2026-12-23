@@ -99,7 +99,15 @@ try {
       }
       await session.ecp("session", "pause");
       const activeCam = metaCheck.camera;
-      const sample = { position: activeCam.position, target: activeCam.target, fov: activeCam.fovDegrees };
+      const aspect = w / h;
+      const shiftNdc = activeCam.shiftNdc
+        ? activeCam.shiftNdc
+        : activeCam.shift
+          ? (activeCam.sensorFit === "VERTICAL" || ((activeCam.sensorFit ?? "AUTO") === "AUTO" && aspect < 1)
+              ? [(2 * activeCam.shift[0]) / aspect, 2 * activeCam.shift[1]]
+              : [2 * activeCam.shift[0], 2 * activeCam.shift[1] * aspect])
+          : [0, 0];
+      const sample = { position: activeCam.position, target: activeCam.target, fov: activeCam.fovDegrees, shift: shiftNdc };
       const step = async (cut) =>
         session.page.evaluate(
           async ({ sample, cut }) => {

@@ -31,15 +31,16 @@ export function shortOptions(command, args) {
     options.event = values.event ?? "original-stop";
     if (!values.size) options.viewport = [640, 360];
     if (options.pose !== "original" || options.event !== "original-stop" || options.mode !== "ordinary" || command !== "quick" ||
-        options.seed !== 0 || options.viewport[0] * options.viewport[1] > 960 * 540) throw new Error("invalid flagship probe");
+        options.seed !== 0 || options.viewport[0] * options.viewport[1] > 1920 * 1080) throw new Error("invalid flagship probe");
     options.size = options.viewport.join("x");
   }
+  const maxTimeout = hero ? 300000 : 120000;
   if ((!hero && (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose))) ||
       (!hero && !["rings", "static", "stop", "pan-stop", "work-cycle", "coat"].includes(options.event)) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
       ![241, 378, 379, 390, 393, 396].includes(options.scope) || options.viewport.length !== 2 ||
       !options.viewport.every(side => Number.isInteger(side) && side >= 320 && side <= 4096) ||
       !Number.isInteger(options.frames) || options.frames < 1 || options.frames > 48 ||
-      !Number.isInteger(options.timeout) || options.timeout <= 0 || options.timeout > 120000 ||
+      !Number.isInteger(options.timeout) || options.timeout <= 0 || options.timeout > maxTimeout ||
       !Number.isSafeInteger(options.seed) || options.seed < 0 || options.seed > 65535 ||
       !(options.scale > 0 && options.scale <= 1) || values.left || values.right) throw new Error("invalid short probe input");
   if (options.event === "coat" && (command !== "quick" || options.mode !== "ordinary" || options.pose !== "atrium" ||
@@ -71,7 +72,10 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
   const step = async (index, record) => {
     const phase = event === "pan-stop" || event === "work-cycle" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
     const sample = { position: preset.position, target: preset.target, fov: preset.fovDegrees, animT: (seed + phase + 1) / 60 };
-    if (pose === "original") delete sample.animT;
+    if (pose === "original") {
+      delete sample.animT;
+      if (preset.shiftNdc) sample.shift = preset.shiftNdc;
+    }
     const rendererIndex = renderer.frame_count;
     if (event === "work-cycle" && index >= 1) sample.sun = [8, 64];
     host.apply(sample, index === -1 || (event === "work-cycle" && index === 2));
@@ -200,7 +204,11 @@ export async function shortBench(command, args, inspectScene) {
   const scene = options.pose === "original" ? inspectScene(options.scene) : null;
   if (scene) {
     if (scene.files !== "READY") throw new Error("missing flagship release: " + scene.id);
-    Object.assign(options, { page: scene.page, inputHash: scene.inputHash });
+    Object.assign(options, {
+      page: scene.page,
+      inputHash: scene.inputHash,
+      reference: options.reference ?? (scene.reference === "READY" ? (scene.sourceKey ?? "READY") : null)
+    });
   }
   const start = Date.now();
   const report = { options, command, status: "INVALID", legs: [] };
@@ -226,7 +234,7 @@ export async function shortBench(command, args, inspectScene) {
       }
       await preparePage(session, options, report);
       report.prepareMs = Date.now() - start;
-      if (scene) report.baseline = await heroBaseline(session, scene, join(directory, scene.id + "-" + start));
+      if (scene) report.baseline = await heroBaseline(session, scene, join(directory, scene.id + "-" + start), options.frames >= 32 ? 32 : 8);
       if (options.event === "coat") {
         const path = "/@fs/" + REPO_ROOT.replaceAll("\\", "/") + "/engine/src/render/reflections/SssrAbi.ts";
         report.coat = await session.page.evaluate(async path => {

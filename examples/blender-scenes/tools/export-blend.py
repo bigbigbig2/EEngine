@@ -173,7 +173,43 @@ def extract_light_node_modulation(ld):
     return strength, color
 
 
-def extract_scene_meta(scene, scene_id):
+def bake_world_equirect_hdr(orig_scene, out_hdr_path, width=1024, height=512):
+    """Bake Blender's exact World shader (e.g., mixed Sky + Sunset ImageTexture) into a Radiance .hdr
+    with orientation matching Blender's ShaderNodeTexEnvironment (PANO +X forward, +Z up)."""
+    bs = bpy.data.scenes.new("__EEngineBakeWorld")
+    bs.world = orig_scene.world
+    cd = bpy.data.cameras.new("__EEnginePanoCam")
+    cd.type = "PANO"
+    cd.panorama_type = "EQUIRECTANGULAR"
+    cd.latitude_min = -math.pi * 0.5
+    cd.latitude_max = math.pi * 0.5
+    cd.longitude_min = -math.pi
+    cd.longitude_max = math.pi
+    co = bpy.data.objects.new("__EEnginePanoCam", cd)
+    co.rotation_euler = (math.pi * 0.5, 0.0, -math.pi * 0.5)
+    bs.collection.objects.link(co)
+    bs.camera = co
+    bs.render.engine = "CYCLES"
+    bs.cycles.device = "CPU"
+    bs.cycles.samples = 1
+    bs.cycles.use_denoising = False
+    bs.cycles.use_adaptive_sampling = False
+    bs.render.resolution_x = int(width)
+    bs.render.resolution_y = int(height)
+    bs.render.resolution_percentage = 100
+    bs.render.use_compositing = False
+    bs.render.image_settings.file_format = "HDR"
+    os.makedirs(os.path.dirname(os.path.abspath(out_hdr_path)), exist_ok=True)
+    bs.render.filepath = os.path.abspath(out_hdr_path)
+    try:
+        bpy.ops.render.render(write_still=True, scene=bs.name)
+    finally:
+        bpy.data.scenes.remove(bs)
+        bpy.data.objects.remove(co, do_unlink=True)
+        bpy.data.cameras.remove(cd, do_unlink=True)
+
+
+def extract_scene_meta(scene, scene_id, out_meta_path=None):
     res_x = max(1, int(scene.render.resolution_x))
     res_y = max(1, int(scene.render.resolution_y))
     pixel_aspect = [float(scene.render.pixel_aspect_x), float(scene.render.pixel_aspect_y)]
@@ -191,6 +227,14 @@ def extract_scene_meta(scene, scene_id):
         pos_b = mw.translation
         fwd_b = (mw.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
         tgt_b = pos_b + fwd_b * 5.0
+        fit = str(cd.sensor_fit)
+        sx, sy = float(cd.shift_x), float(cd.shift_y)
+        vertical_fit = fit == "VERTICAL" or (fit == "AUTO" and aspect < 1.0)
+        shift_ndc = (
+            [round(2.0 * sx / aspect, 8), round(2.0 * sy, 8)]
+            if vertical_fit
+            else [round(2.0 * sx, 8), round(2.0 * sy * aspect, 8)]
+        )
         cameras.append({
             "id": obj.name,
             "label": obj.name,
@@ -199,7 +243,9 @@ def extract_scene_meta(scene, scene_id):
             "target": b2e_vec(tgt_b),
             "up": b2e_vec((mw.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()),
             "projection": cd.type,
-            "shift": [float(cd.shift_x), float(cd.shift_y)],
+            "sensorFit": fit,
+            "shift": [sx, sy],
+            "shiftNdc": shift_ndc,
             "dof": bool(cd.dof.use_dof),
             "fovDegrees": camera_vertical_fov_deg(cd, aspect),
             "near": float(cd.clip_start),
@@ -210,22 +256,29 @@ def extract_scene_meta(scene, scene_id):
 
     lights = []
     sun_info = None
-    for obj in scene.objects:
-        if obj.type != "LIGHT" or obj.hide_render:
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for inst in depsgraph.object_instances:
+        obj = inst.object
+        if obj is None or obj.type != "LIGHT" or obj.hide_render:
             continue
         ld = obj.data
         if bool(getattr(ld, "is_portal", False)):
             continue
+        light_name = (
+            f"{safe_name(inst.parent, 'inst')}__{obj.name}"
+            if inst.is_instance and inst.parent is not None
+            else obj.name
+        )
         if getattr(ld, "use_nodes", False):
-            issues.append("light-node-modulation-unverified:" + obj.name)
+            issues.append("light-node-modulation-unverified:" + light_name)
         if not getattr(ld, "normalize", True):
-            issues.append("unnormalized-emitter:" + obj.name)
+            issues.append("unnormalized-emitter:" + light_name)
         node_strength, node_color = extract_light_node_modulation(ld)
         col = [float(ld.color[i]) * node_color[i] for i in range(3)]
         eff_energy = float(ld.energy) * node_strength
         if eff_energy <= 0:
             continue
-        mw = obj.matrix_world
+        mw = inst.matrix_world
         rot = mw.to_3x3().normalized()
         emit_dir_b = (rot @ Vector((0.0, 0.0, -1.0))).normalized()
         right_b = (rot @ Vector((1.0, 0.0, 0.0))).normalized()
@@ -243,7 +296,7 @@ def extract_scene_meta(scene, scene_id):
                 issues.append("unshadowed-sun")
             sun_rec = {
                 "angularDiameter": float(ld.angle),
-                "name": obj.name,
+                "name": light_name,
                 "directionToSun": [round(x, 6) for x in dir_to_sun_e],
                 "color": col,
                 "energy": eff_energy,
@@ -252,7 +305,7 @@ def extract_scene_meta(scene, scene_id):
                 sun_info = sun_rec
         elif ld.type == "POINT":
             lights.append({
-                "name": obj.name,
+                "name": light_name,
                 "type": "point",
                 "position": pos_e,
                 "castsShadow": bool(ld.use_shadow),
@@ -265,7 +318,7 @@ def extract_scene_meta(scene, scene_id):
             cone = math.cos(half_angle)
             penumbra = 1.0 - math.acos(cone + float(ld.spot_blend) * (1.0 - cone)) / half_angle
             lights.append({
-                "name": obj.name,
+                "name": light_name,
                 "type": "spot",
                 "position": pos_e,
                 "castsShadow": bool(ld.use_shadow),
@@ -283,7 +336,7 @@ def extract_scene_meta(scene, scene_id):
             w = float(getattr(ld, "size", 1.0)) * abs(float(scale_vec.x))
             h = float(getattr(ld, "size_y", w) if shape in ("RECTANGLE", "ELLIPSE") else getattr(ld, "size", 1.0)) * abs(float(scale_vec.y))
             lights.append({
-                "name": obj.name,
+                "name": light_name,
                 "type": "rect",
                 "position": pos_e,
                 "castsShadow": bool(ld.use_shadow),
@@ -351,7 +404,29 @@ def extract_scene_meta(scene, scene_id):
                 img_branch = (bn, col_node, bw)
             elif col_node is None:
                 solid_branch = (bn, bw)
-        if sky_branch is not None:
+        if img_branch is not None and out_meta_path:
+            env_filename = "world-env.hdr"
+            env_path = os.path.join(os.path.dirname(os.path.abspath(out_meta_path)), env_filename)
+            bake_world_equirect_hdr(scene, env_path, width=1024, height=512)
+            print(f"[export] Baked mixed World shader to {env_path}", flush=True)
+            world_meta = {
+                "kind": "environment-map",
+                "file": env_filename,
+                "strength": 1.0,
+            }
+            if sky_branch is not None:
+                _, sky_node, _ = sky_branch
+                elev = float(getattr(sky_node, "sun_elevation", math.radians(45.0)))
+                rot = float(getattr(sky_node, "sun_rotation", 0.0))
+                cos_e = math.cos(elev)
+                sb = Vector((math.sin(rot) * cos_e, -math.cos(rot) * cos_e, math.sin(elev))).normalized()
+                if sky_node.sky_type in ("PREETHAM", "HOSEK_WILKIE"):
+                    sb = Vector(sky_node.sun_direction).normalized()
+                    elev = math.asin(max(-1.0, min(1.0, float(sb.z))))
+                world_meta["skyType"] = str(getattr(sky_node, "sky_type", "NISHITA"))
+                world_meta["sunElevationDeg"] = round(math.degrees(elev), 2)
+                world_meta["directionToSun"] = [round(x, 6) for x in b2e_vec(sb)]
+        elif sky_branch is not None:
             bg_node, sky_node, branch_w = sky_branch
             elev = float(getattr(sky_node, "sun_elevation", math.radians(45.0)))
             rot = float(getattr(sky_node, "sun_rotation", 0.0))
@@ -549,7 +624,114 @@ def find_upstream_mapping(tex_node):
     return None
 
 
-def eval_color_default(sock, fallback=(0.55, 0.55, 0.55), group_bindings=None):
+def mix_rgba_inputs(node):
+    """Return (fac_sock, a_sock, b_sock) for both Blender 4/5 ShaderNodeMix(RGBA) and legacy ShaderNodeMixRGB."""
+    if node.bl_idname == "ShaderNodeMixRGB":
+        return node.inputs.get("Fac"), node.inputs.get("Color1"), node.inputs.get("Color2")
+    if node.bl_idname == "ShaderNodeMix":
+        if getattr(node, "data_type", "RGBA") == "RGBA" and len(node.inputs) >= 8:
+            return node.inputs[0], node.inputs[6], node.inputs[7]
+        if getattr(node, "data_type", "") == "FLOAT" and len(node.inputs) >= 4:
+            return node.inputs[0], node.inputs[2], node.inputs[3]
+    return None, None, None
+
+
+def srgb_to_linear_np(x):
+    x = np.clip(x, 0.0, 1.0)
+    return np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4))
+
+
+def linear_to_srgb_np(x):
+    x = np.clip(x, 0.0, 1.0)
+    return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(np.maximum(x, 1e-12), 1.0 / 2.4) - 0.055)
+
+
+def apply_hsv_np(rgb, hue, sat, val, fac):
+    """Exact Cycles svm_hsv in linear RGB (matches intern/cycles/kernel/svm/hsv.h)."""
+    if abs(fac) < 1e-6 or (abs(hue - 0.5) < 1e-5 and abs(sat - 1.0) < 1e-5 and abs(val - 1.0) < 1e-5):
+        return rgb
+    orig = rgb
+    c = np.maximum(rgb, 0.0)
+    r, g, b = c[..., 0], c[..., 1], c[..., 2]
+    cmax = np.maximum(np.maximum(r, g), b)
+    cmin = np.minimum(np.minimum(r, g), b)
+    delta = cmax - cmin
+    s = np.where(cmax > 1e-8, delta / np.maximum(cmax, 1e-8), 0.0)
+    h = np.zeros_like(cmax)
+    nz = delta > 1e-8
+    inv_d = np.where(nz, 1.0 / np.maximum(delta, 1e-8), 0.0)
+    h = np.where(nz & (cmax == r), ((g - b) * inv_d) % 6.0, h)
+    h = np.where(nz & (cmax == g) & (cmax != r), (b - r) * inv_d + 2.0, h)
+    h = np.where(nz & (cmax == b) & (cmax != r) & (cmax != g), (r - g) * inv_d + 4.0, h)
+    h = (h / 6.0 + hue + 0.5) % 1.0
+    s = np.clip(s * sat, 0.0, 1.0)
+    v = np.maximum(cmax * val, 0.0)
+    h6 = h * 6.0
+    hi = np.floor(h6).astype(np.int32) % 6
+    f = h6 - np.floor(h6)
+    p = v * (1.0 - s)
+    q = v * (1.0 - f * s)
+    t = v * (1.0 - (1.0 - f) * s)
+    out = np.empty_like(rgb)
+    out[..., 0] = np.select([hi == 0, hi == 1, hi == 2, hi == 3, hi == 4, hi == 5], [v, q, p, p, t, v])
+    out[..., 1] = np.select([hi == 0, hi == 1, hi == 2, hi == 3, hi == 4, hi == 5], [t, v, v, q, p, p])
+    out[..., 2] = np.select([hi == 0, hi == 1, hi == 2, hi == 3, hi == 4, hi == 5], [p, p, t, v, v, q])
+    f_clamped = max(0.0, min(1.0, float(fac)))
+    return orig * (1.0 - f_clamped) + np.maximum(out, 0.0) * f_clamped
+
+
+def apply_mix_np(a, b, fac, blend_type, clamp_result=False):
+    f = max(0.0, min(1.0, float(fac)))
+    bt = str(blend_type or "MIX")
+    if bt == "MIX":
+        out = a * (1.0 - f) + b * f
+    elif bt == "MULTIPLY":
+        out = a * (1.0 - f) + (a * b) * f
+    elif bt == "ADD":
+        out = a + b * f
+    elif bt == "SUBTRACT":
+        out = a - b * f
+    elif bt == "SCREEN":
+        out = a * (1.0 - f) + (1.0 - (1.0 - a) * (1.0 - b)) * f
+    elif bt == "DARKEN":
+        out = a * (1.0 - f) + np.minimum(a, b) * f
+    elif bt == "LIGHTEN":
+        out = a * (1.0 - f) + np.maximum(a, b) * f
+    elif bt == "OVERLAY":
+        ov = np.where(a < 0.5, 2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b))
+        out = a * (1.0 - f) + ov * f
+    elif bt == "SOFT_LIGHT":
+        sc = 1.0 - (1.0 - a) * (1.0 - b)
+        sl = a * ((1.0 - a) * b + sc)
+        out = a * (1.0 - f) + sl * f
+    else:
+        out = a * (1.0 - f) + b * f
+    if clamp_result:
+        out = np.clip(out, 0.0, 1.0)
+    return out
+
+
+def eval_rgb_curve_np(node, rgb, fac):
+    """Evaluate Blender ShaderNodeRGBCurve via 256-entry LUT per channel."""
+    try:
+        node.mapping.initialize()
+        curves = node.mapping.curves
+        if len(curves) < 4:
+            return rgb
+        xs = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+        c_lut = np.array([node.mapping.evaluate(curves[3], float(x)) for x in xs], dtype=np.float32)
+        out = np.empty_like(rgb)
+        for ch in range(3):
+            ch_lut = np.array([node.mapping.evaluate(curves[ch], float(x)) for x in xs], dtype=np.float32)
+            v = np.interp(np.clip(rgb[..., ch], 0.0, 1.0), xs, c_lut)
+            out[..., ch] = np.interp(np.clip(v, 0.0, 1.0), xs, ch_lut)
+        f = max(0.0, min(1.0, float(fac)))
+        return rgb * (1.0 - f) + out * f
+    except Exception:
+        return rgb
+
+
+def eval_color_default(sock, fallback=(0.55, 0.55, 0.55), group_bindings=None, visited=None):
     sock, group_bindings = resolve_group_input_socket(sock, group_bindings)
     if sock is None:
         return list(fallback)
@@ -557,28 +739,251 @@ def eval_color_default(sock, fallback=(0.55, 0.55, 0.55), group_bindings=None):
         v = sock.default_value
         if hasattr(v, "__len__") and len(v) >= 3:
             return [float(v[0]), float(v[1]), float(v[2])]
+        if isinstance(v, (int, float)):
+            fv = float(v)
+            return [fv, fv, fv]
         return list(fallback)
+    if visited is None:
+        visited = set()
     node = sock.links[0].from_node
+    if node in visited:
+        return list(fallback)
+    visited = visited | {node}
+    if node.bl_idname == "NodeReroute":
+        return eval_color_default(node.inputs[0], fallback, group_bindings, visited)
     if node.bl_idname == "ShaderNodeRGB":
         v = node.outputs[0].default_value
         return [float(v[0]), float(v[1]), float(v[2])]
+    if node.bl_idname == "ShaderNodeValue":
+        fv = float(node.outputs[0].default_value)
+        return [fv, fv, fv]
+    if node.bl_idname == "ShaderNodeBlackbody":
+        temp = eval_scalar_default(node.inputs.get("Temperature"), 5000.0, group_bindings)
+        return blackbody_to_rgb(temp)
     if node.bl_idname == "ShaderNodeValToRGB":
-        elems = node.color_ramp.elements
-        if elems:
-            mid = elems[len(elems) // 2].color
-            return [float(mid[0]), float(mid[1]), float(mid[2])]
+        cr = node.color_ramp
+        if cr.elements:
+            samples = [cr.evaluate(t) for t in (0.1, 0.3, 0.5, 0.7, 0.9)]
+            return [sum(float(s[ch]) for s in samples) / len(samples) for ch in range(3)]
     if node.bl_idname in ("ShaderNodeMix", "ShaderNodeMixRGB"):
-        for k in ("A", "Color1", "B", "Color2"):
-            inp = node.inputs.get(k)
-            if inp is not None:
-                c = eval_color_default(inp, fallback, group_bindings)
-                if c != list(fallback):
-                    return c
+        fac_s, a_s, b_s = mix_rgba_inputs(node)
+        if a_s is not None and b_s is not None:
+            fac = eval_scalar_default(fac_s, 0.5, group_bindings)
+            ca = np.array(eval_color_default(a_s, fallback, group_bindings, visited), dtype=np.float32)
+            cb = np.array(eval_color_default(b_s, fallback, group_bindings, visited), dtype=np.float32)
+            out = apply_mix_np(ca, cb, fac, getattr(node, "blend_type", "MIX"), getattr(node, "clamp_result", False))
+            return [float(out[0]), float(out[1]), float(out[2])]
     if node.bl_idname == "ShaderNodeHueSaturation":
-        c = eval_color_default(node.inputs.get("Color"), fallback, group_bindings)
-        val = float(node.inputs["Value"].default_value)
-        return [max(0.0, min(1.0, x * val)) for x in c]
+        c = np.array(eval_color_default(node.inputs.get("Color"), fallback, group_bindings, visited), dtype=np.float32)
+        h = eval_scalar_default(node.inputs.get("Hue"), 0.5, group_bindings)
+        s = eval_scalar_default(node.inputs.get("Saturation"), 1.0, group_bindings)
+        v = eval_scalar_default(node.inputs.get("Value"), 1.0, group_bindings)
+        f = eval_scalar_default(node.inputs.get("Fac"), 1.0, group_bindings)
+        out = apply_hsv_np(c, h, s, v, f)
+        return [float(out[0]), float(out[1]), float(out[2])]
+    if node.bl_idname == "ShaderNodeBrightContrast":
+        c = np.array(eval_color_default(node.inputs.get("Color"), fallback, group_bindings, visited), dtype=np.float32)
+        br = eval_scalar_default(node.inputs.get("Bright"), 0.0, group_bindings)
+        ct = eval_scalar_default(node.inputs.get("Contrast"), 0.0, group_bindings)
+        a = 1.0 + ct
+        b = br - ct * 0.5
+        out = np.maximum(c * a + b, 0.0)
+        return [float(out[0]), float(out[1]), float(out[2])]
+    if node.bl_idname == "ShaderNodeGamma":
+        c = np.array(eval_color_default(node.inputs.get("Color"), fallback, group_bindings, visited), dtype=np.float32)
+        gm = max(1e-4, eval_scalar_default(node.inputs.get("Gamma"), 1.0, group_bindings))
+        out = np.power(np.maximum(c, 0.0), gm)
+        return [float(out[0]), float(out[1]), float(out[2])]
+    if node.bl_idname == "ShaderNodeInvert":
+        c = np.array(eval_color_default(node.inputs.get("Color"), fallback, group_bindings, visited), dtype=np.float32)
+        f = max(0.0, min(1.0, eval_scalar_default(node.inputs.get("Fac"), 1.0, group_bindings)))
+        out = c * (1.0 - f) + (1.0 - c) * f
+        return [float(out[0]), float(out[1]), float(out[2])]
+    if node.bl_idname == "ShaderNodeRGBCurve":
+        c = np.array(eval_color_default(node.inputs.get("Color"), fallback, group_bindings, visited), dtype=np.float32)
+        f = eval_scalar_default(node.inputs.get("Fac"), 1.0, group_bindings)
+        out = eval_rgb_curve_np(node, c, f)
+        return [float(out[0]), float(out[1]), float(out[2])]
+    if node.bl_idname == "ShaderNodeTexSky":
+        return [0.82, 0.90, 1.0]
     return list(fallback)
+
+
+MODULATED_TEX_CACHE = {}
+
+
+def socket_reaches_node(sock, target_node, group_bindings=None, visited=None):
+    sock, group_bindings = resolve_group_input_socket(sock, group_bindings)
+    if sock is None or not sock.is_linked:
+        return False
+    if visited is None:
+        visited = set()
+    node = sock.links[0].from_node
+    if node == target_node:
+        return True
+    if node in visited:
+        return False
+    visited = visited | {node}
+    for inp in node.inputs:
+        if inp.is_linked and socket_reaches_node(inp, target_node, group_bindings, visited):
+            return True
+    return False
+
+
+def socket_reaches_type(sock, target_type, group_bindings=None, visited=None):
+    sock, group_bindings = resolve_group_input_socket(sock, group_bindings)
+    if sock is None or not sock.is_linked:
+        return False
+    if visited is None:
+        visited = set()
+    node = sock.links[0].from_node
+    if node.bl_idname == target_type:
+        return True
+    if node in visited:
+        return False
+    visited = visited | {node}
+    for inp in node.inputs:
+        if inp.is_linked and socket_reaches_type(inp, target_type, group_bindings, visited):
+            return True
+    return False
+
+
+def collect_color_ops(sock, target_node, group_bindings=None, visited=None):
+    """Collect ordered linear-space color transform ops from target_node up to sock."""
+    sock, group_bindings = resolve_group_input_socket(sock, group_bindings)
+    if sock is None or not sock.is_linked:
+        return []
+    if visited is None:
+        visited = set()
+    node = sock.links[0].from_node
+    if node == target_node or node in visited:
+        return []
+    visited = visited | {node}
+    bt = node.bl_idname
+    if bt == "NodeReroute":
+        return collect_color_ops(node.inputs[0], target_node, group_bindings, visited)
+    if bt == "ShaderNodeHueSaturation":
+        inner = collect_color_ops(node.inputs.get("Color"), target_node, group_bindings, visited)
+        h = eval_scalar_default(node.inputs.get("Hue"), 0.5, group_bindings)
+        s = eval_scalar_default(node.inputs.get("Saturation"), 1.0, group_bindings)
+        v = eval_scalar_default(node.inputs.get("Value"), 1.0, group_bindings)
+        f = eval_scalar_default(node.inputs.get("Fac"), 1.0, group_bindings)
+        if abs(f) > 1e-5 and (abs(h - 0.5) > 1e-4 or abs(s - 1.0) > 1e-4 or abs(v - 1.0) > 1e-4):
+            inner.append(("hsv", round(h, 4), round(s, 4), round(v, 4), round(f, 4)))
+        return inner
+    if bt == "ShaderNodeBrightContrast":
+        inner = collect_color_ops(node.inputs.get("Color"), target_node, group_bindings, visited)
+        br = eval_scalar_default(node.inputs.get("Bright"), 0.0, group_bindings)
+        ct = eval_scalar_default(node.inputs.get("Contrast"), 0.0, group_bindings)
+        if abs(br) > 1e-4 or abs(ct) > 1e-4:
+            inner.append(("bc", round(br, 4), round(ct, 4)))
+        return inner
+    if bt == "ShaderNodeGamma":
+        inner = collect_color_ops(node.inputs.get("Color"), target_node, group_bindings, visited)
+        gm = eval_scalar_default(node.inputs.get("Gamma"), 1.0, group_bindings)
+        if abs(gm - 1.0) > 1e-4:
+            inner.append(("gamma", round(gm, 4)))
+        return inner
+    if bt == "ShaderNodeInvert":
+        inner = collect_color_ops(node.inputs.get("Color"), target_node, group_bindings, visited)
+        f = eval_scalar_default(node.inputs.get("Fac"), 1.0, group_bindings)
+        if f > 1e-4:
+            inner.append(("invert", round(f, 4)))
+        return inner
+    if bt == "ShaderNodeRGBCurve":
+        inner = collect_color_ops(node.inputs.get("Color"), target_node, group_bindings, visited)
+        f = eval_scalar_default(node.inputs.get("Fac"), 1.0, group_bindings)
+        if f > 1e-4:
+            sig = tuple((round(p.location[0], 3), round(p.location[1], 3)) for c in node.mapping.curves for p in c.points)
+            inner.append(("curve", round(f, 4), sig, node))
+        return inner
+    if bt in ("ShaderNodeMix", "ShaderNodeMixRGB"):
+        fac_s, a_s, b_s = mix_rgba_inputs(node)
+        if a_s is not None and b_s is not None:
+            a_hits = socket_reaches_node(a_s, target_node, group_bindings)
+            b_hits = socket_reaches_node(b_s, target_node, group_bindings)
+            fac = eval_scalar_default(fac_s, 0.5, group_bindings)
+            blend = str(getattr(node, "blend_type", "MIX"))
+            clamp = bool(getattr(node, "clamp_result", False))
+            if a_hits and not b_hits:
+                inner = collect_color_ops(a_s, target_node, group_bindings, visited)
+                # Do not wash out a texture with fallback 0.5 grey when mixed with another TexImage or vertex Attribute
+                if find_upstream_tex_image(b_s, group_bindings=group_bindings) is not None or socket_reaches_type(b_s, "ShaderNodeAttribute", group_bindings):
+                    return inner
+                other = eval_color_default(b_s, (0.5, 0.5, 0.5), group_bindings)
+                inner.append(("mix_a", blend, round(fac, 4), tuple(round(x, 4) for x in other), clamp))
+                return inner
+            if b_hits and not a_hits:
+                inner = collect_color_ops(b_s, target_node, group_bindings, visited)
+                if find_upstream_tex_image(a_s, group_bindings=group_bindings) is not None or socket_reaches_type(a_s, "ShaderNodeAttribute", group_bindings):
+                    return inner
+                other = eval_color_default(a_s, (0.5, 0.5, 0.5), group_bindings)
+                inner.append(("mix_b", blend, round(fac, 4), tuple(round(x, 4) for x in other), clamp))
+                return inner
+            if a_hits and b_hits:
+                return collect_color_ops(a_s, target_node, group_bindings, visited)
+    return []
+
+
+def bake_modulated_texture(sock, tex_node, group_bindings=None, extra_lift=None):
+    """Apply upstream Cycles linear color modifiers (HSV/Mix/RGBCurve/BrightContrast/Gamma) onto tex_node.image."""
+    if tex_node is None or not is_valid_image(tex_node.image):
+        return None
+    src_img = tex_node.image
+    ops = collect_color_ops(sock, tex_node, group_bindings)
+    if extra_lift is not None and any(x > 1e-4 for x in extra_lift):
+        ops.append(("lift", tuple(round(float(x), 4) for x in extra_lift)))
+    if not ops:
+        return src_img
+    # Build hashable cache key (drop node object reference from curve op)
+    sig = (src_img.name, tuple(op[:3] if op[0] == "curve" else op for op in ops))
+    cached = MODULATED_TEX_CACHE.get(sig)
+    if cached is not None:
+        return cached
+    try:
+        w, h = int(src_img.size[0]), int(src_img.size[1])
+        pixels = np.empty(w * h * 4, dtype=np.float32)
+        src_img.pixels.foreach_get(pixels)
+        rgba = pixels.reshape(h, w, 4)
+        is_srgb = getattr(src_img.colorspace_settings, "name", "sRGB") == "sRGB"
+        rgb = srgb_to_linear_np(rgba[:, :, :3]) if is_srgb else rgba[:, :, :3].copy()
+        for op in ops:
+            kind = op[0]
+            if kind == "hsv":
+                rgb = apply_hsv_np(rgb, op[1], op[2], op[3], op[4])
+            elif kind == "bc":
+                a = 1.0 + op[2]
+                b = op[1] - op[2] * 0.5
+                rgb = np.maximum(rgb * a + b, 0.0)
+            elif kind == "gamma":
+                rgb = np.power(np.maximum(rgb, 0.0), max(1e-4, op[1]))
+            elif kind == "invert":
+                f = max(0.0, min(1.0, op[1]))
+                rgb = rgb * (1.0 - f) + (1.0 - rgb) * f
+            elif kind == "curve":
+                rgb = eval_rgb_curve_np(op[3], rgb, op[1])
+            elif kind == "mix_a":
+                other = np.array(op[3], dtype=np.float32).reshape(1, 1, 3)
+                rgb = apply_mix_np(rgb, other, op[2], op[1], op[4])
+            elif kind == "mix_b":
+                other = np.array(op[3], dtype=np.float32).reshape(1, 1, 3)
+                rgb = apply_mix_np(other, rgb, op[2], op[1], op[4])
+            elif kind == "lift":
+                lift = np.array(op[1], dtype=np.float32).reshape(1, 1, 3)
+                rgb = np.clip(rgb + lift, 0.0, 0.92)
+        out = np.empty_like(rgba)
+        out[:, :, :3] = linear_to_srgb_np(rgb)
+        out[:, :, 3] = rgba[:, :, 3]
+        new_name = f"__ee_mod_{src_img.name[:24]}_{len(MODULATED_TEX_CACHE)}"
+        has_alpha = src_img.channels == 4
+        mod_img = bpy.data.images.new(new_name, width=w, height=h, alpha=has_alpha, float_buffer=False)
+        mod_img.colorspace_settings.name = "sRGB"
+        mod_img.pixels.foreach_set(np.ascontiguousarray(out, dtype=np.float32).ravel())
+        mod_img.pack()
+        MODULATED_TEX_CACHE[sig] = mod_img
+        return mod_img
+    except Exception:
+        return src_img
 
 
 def eval_scalar_default(sock, fallback=0.5, group_bindings=None):
@@ -758,7 +1163,8 @@ def normalize_material(mat):
         bc_in = p.inputs.get("Base Color")
         t = find_upstream_tex_image(bc_in, group_bindings=pb)
         if t is not None:
-            base_tex, base_map = t.image, find_upstream_mapping(t)
+            base_tex = bake_modulated_texture(bc_in, t, pb)
+            base_map = find_upstream_mapping(t)
         else:
             base_col = eval_color_default(bc_in, (0.65, 0.65, 0.65), pb)
         r_in = p.inputs.get("Roughness")
@@ -803,14 +1209,16 @@ def normalize_material(mat):
         has_gloss = "ShaderNodeBsdfGlossy" in by_type or "ShaderNodeBsdfAnisotropic" in by_type
         has_glass = "ShaderNodeBsdfGlass" in by_type or "ShaderNodeBsdfRefraction" in by_type
         has_transp = "ShaderNodeBsdfTransparent" in by_type
+        has_translucent = "ShaderNodeBsdfTranslucent" in by_type
         has_emit = "ShaderNodeEmission" in by_type
         name_l = mat.name.lower()
 
         gloss_nodes = [(n, b) for n, _, b in by_type.get("ShaderNodeBsdfGlossy", []) + by_type.get("ShaderNodeBsdfAnisotropic", [])]
         diff_nodes = [(n, b) for n, _, b in by_type.get("ShaderNodeBsdfDiffuse", [])]
         glass_nodes = [(n, b) for n, _, b in by_type.get("ShaderNodeBsdfGlass", []) + by_type.get("ShaderNodeBsdfRefraction", [])]
+        translucent_nodes = [(n, b) for n, _, b in by_type.get("ShaderNodeBsdfTranslucent", [])]
 
-        if has_glass or (has_transp and has_gloss and not has_diff) or ("glass" in name_l and (has_glass or has_transp)):
+        if has_glass or (has_transp and has_gloss and not has_diff and not has_translucent) or ("glass" in name_l and (has_glass or has_transp)):
             # Architectural / frosted glass -> Solid Glass Transmission
             g, gb = glass_nodes[0] if glass_nodes else (gloss_nodes[0] if gloss_nodes else (None, None))
             base_col = eval_color_default(g.inputs.get("Color"), (0.94, 0.97, 0.96), gb) if g else [0.94, 0.97, 0.96]
@@ -823,12 +1231,13 @@ def normalize_material(mat):
             if g:
                 normal_src = extract_normal_source(g.inputs.get("Normal"), gb)
             kind = "legacy-glass"
-        elif has_emit and not has_diff and not has_gloss:
+        elif has_emit and not has_diff and not has_gloss and not has_translucent:
             e, _, eb = by_type["ShaderNodeEmission"][0]
             base_col = [0.0, 0.0, 0.0]
             et = find_upstream_tex_image(e.inputs.get("Color"), group_bindings=eb)
             if et is not None:
-                base_tex, base_map = et.image, find_upstream_mapping(et)
+                base_tex = bake_modulated_texture(e.inputs.get("Color"), et, eb)
+                base_map = find_upstream_mapping(et)
                 emit_col = [1.0, 1.0, 1.0]
             else:
                 emit_col = eval_color_default(e.inputs.get("Color"), (1.0, 0.95, 0.85), eb)
@@ -842,12 +1251,32 @@ def normalize_material(mat):
                 if alpha_tex is None and base_tex is not None and base_tex.channels == 4:
                     alpha_tex, alpha_map = base_tex, base_map
             kind = "legacy-emission"
+        elif has_translucent and not has_diff:
+            # Pure Translucent (+ optional Glossy), e.g., candle wax
+            tr, tb = translucent_nodes[0]
+            t = find_upstream_tex_image(tr.inputs.get("Color"), group_bindings=tb)
+            if t is not None:
+                base_tex = bake_modulated_texture(tr.inputs.get("Color"), t, tb)
+                base_map = find_upstream_mapping(t)
+            else:
+                base_col = eval_color_default(tr.inputs.get("Color"), (0.85, 0.78, 0.65), tb)
+            metal_val = 0.0
+            trans_val = 0.55
+            ior_val = 1.44
+            rough_val = 0.35
+            if has_gloss:
+                g, gb = gloss_nodes[0]
+                coat_val = 0.25
+                coat_rough = max(0.05, min(0.35, eval_scalar_default(g.inputs.get("Roughness"), 0.1, gb)))
+            normal_src = extract_normal_source(tr.inputs.get("Normal"), tb)
+            kind = "legacy-translucent"
         elif has_gloss and not has_diff:
             # Pure metal / chrome / mirror / water
             g, gb = gloss_nodes[0]
             t = find_upstream_tex_image(g.inputs.get("Color"), group_bindings=gb)
             if t is not None:
-                base_tex, base_map = t.image, find_upstream_mapping(t)
+                base_tex = bake_modulated_texture(g.inputs.get("Color"), t, gb)
+                base_map = find_upstream_mapping(t)
             else:
                 base_col = eval_color_default(g.inputs.get("Color"), (0.82, 0.82, 0.82), gb)
             if "water" in name_l or "pool" in name_l:
@@ -855,6 +1284,9 @@ def normalize_material(mat):
                 trans_val = 0.85
                 ior_val = 1.333
                 rough_val = min(0.04, eval_scalar_default(g.inputs.get("Roughness"), 0.02, gb))
+            elif any(w in name_l for w in ("plastic", "plastique", "rubber", "leather", "wood")):
+                metal_val = 0.0
+                rough_val = max(0.18, min(0.65, eval_scalar_default(g.inputs.get("Roughness"), 0.3, gb)))
             else:
                 metal_val = 1.0
                 rough_val = max(0.03, min(0.65, eval_scalar_default(g.inputs.get("Roughness"), 0.15, gb)))
@@ -862,9 +1294,24 @@ def normalize_material(mat):
             kind = "legacy-metal"
         elif has_diff:
             d, db = diff_nodes[0]
+            if has_transp:
+                for mn, _, mb in by_type.get("ShaderNodeMixShader", []):
+                    at = find_upstream_tex_image(mn.inputs[0], group_bindings=mb)
+                    if at is not None:
+                        alpha_tex, alpha_map = at.image, find_upstream_mapping(at)
+                        break
+            tr_lift = None
+            tr_col = None
+            if has_translucent:
+                tr, tb = translucent_nodes[0]
+                tr_col = eval_color_default(tr.inputs.get("Color"), (0.5, 0.5, 0.5), tb)
+                if alpha_tex is not None:
+                    # Alpha-masked backlit foliage: preserve mask opacity (no refractive glass), bake conservative backlit tint lift
+                    tr_lift = [c * 0.25 for c in tr_col]
             t = find_upstream_tex_image(d.inputs.get("Color"), group_bindings=db)
             if t is not None:
-                base_tex, base_map = t.image, find_upstream_mapping(t)
+                base_tex = bake_modulated_texture(d.inputs.get("Color"), t, db, extra_lift=tr_lift)
+                base_map = find_upstream_mapping(t)
             else:
                 base_col = eval_color_default(d.inputs.get("Color"), (0.65, 0.65, 0.65), db)
             normal_src = extract_normal_source(d.inputs.get("Normal"), db)
@@ -875,7 +1322,7 @@ def normalize_material(mat):
                 g_rough = eval_scalar_default(g.inputs.get("Roughness"), 0.25, gb)
                 mix_fac = by_type.get("ShaderNodeMixShader", [(None, 0.2, None)])[0][1]
                 # Blend matte diffuse & glossy lobe into realistic dielectric roughness
-                if any(w in name_l for w in ("metal", "chrome", "steel", "brass", "iron", "gold", "copper", "alu")) and mix_fac >= 0.45:
+                if any(w in name_l for w in ("metal", "chrome", "steel", "brass", "iron", "gold", "copper", "alu")) and not any(w in name_l for w in ("plastic", "plastique")) and mix_fac >= 0.45:
                     metal_val = 0.9
                     rough_val = max(0.08, min(0.55, g_rough))
                 else:
@@ -886,13 +1333,13 @@ def normalize_material(mat):
                         coat_rough = max(0.04, min(0.25, g_rough))
             else:
                 rough_val = 0.85
-            if has_transp:
-                # Check if MixShader factor is driven by an image alpha/mask
-                for mn, _, mb in by_type.get("ShaderNodeMixShader", []):
-                    at = find_upstream_tex_image(mn.inputs[0], group_bindings=mb)
-                    if at is not None:
-                        alpha_tex, alpha_map = at.image, find_upstream_mapping(at)
-                        break
+            if has_translucent and alpha_tex is None and "ShaderNodeAddShader" in by_type and tr_col is not None:
+                tr_luma = 0.2126 * tr_col[0] + 0.7152 * tr_col[1] + 0.0722 * tr_col[2]
+                if tr_luma >= 0.20 and ("lotus" in name_l or "petal" in name_l or "flower" in name_l):
+                    # Thin backlit petals (e.g. Barcelona lotus): thin-walled rough transmission preserves sunset backlight
+                    trans_val = 0.45
+                    ior_val = 1.05
+                    rough_val = max(rough_val, 0.55)
             if has_emit:
                 e, _, eb = by_type["ShaderNodeEmission"][0]
                 emit_col = eval_color_default(e.inputs.get("Color"), (1.0, 0.95, 0.85), eb)
@@ -1006,37 +1453,49 @@ def normalize_material(mat):
             nt.links.new(n_tex.outputs["Color"], nm.inputs["Color"])
             nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
 
-    # Glass and thin architectural elements benefit from double-sided flag when single-sheet
-    if trans_val > 0.5:
+    # Glass, thin architectural elements, and emissive portal cards benefit from double-sided flag when single-sheet
+    if trans_val > 0.5 or kind == "legacy-emission":
         mat.use_backface_culling = False
     if alpha_masked:
         mat["__ee_alpha_mask"] = 1
     return kind, fidelity
 
 
-def patch_glb_alpha_masks(glb_path, masked_names):
-    """Guarantee glTF alphaMode='MASK' + alphaCutoff=0.5 for cutout materials across Blender 4/5."""
-    if not masked_names:
-        return 0
+def patch_glb_semantics(glb_path, masked_names, shadowless_nodes=None):
+    """Guarantee glTF alphaMode='MASK' + alphaCutoff=0.5 and EEngine node.extras.castShadow=false."""
+    shadowless_nodes = set(shadowless_nodes or ())
+    if not masked_names and not shadowless_nodes:
+        return 0, 0
     import struct
     with open(glb_path, "rb") as f:
         data = f.read()
     if len(data) < 20 or data[:4] != b"glTF":
-        return 0
+        return 0, 0
     version, _total_len = struct.unpack_from("<II", data, 4)
     json_len, json_type = struct.unpack_from("<II", data, 12)
     if json_type != 0x4E4F534A:
-        return 0
+        return 0, 0
     gltf = json.loads(data[20:20 + json_len].decode("utf-8"))
     rest = data[20 + json_len:]
-    patched = 0
+    patched_masks = 0
     for mat in gltf.get("materials", ()):
         if mat.get("name") in masked_names and mat.get("alphaMode") != "MASK":
             mat["alphaMode"] = "MASK"
             mat["alphaCutoff"] = 0.5
-            patched += 1
-    if patched == 0:
-        return 0
+            patched_masks += 1
+    patched_shadowless = 0
+    if shadowless_nodes:
+        for node in gltf.get("nodes", ()):
+            if node.get("name") in shadowless_nodes:
+                extras = node.get("extras")
+                if not isinstance(extras, dict):
+                    extras = {}
+                    node["extras"] = extras
+                if extras.get("castShadow") is not False:
+                    extras["castShadow"] = False
+                    patched_shadowless += 1
+    if patched_masks == 0 and patched_shadowless == 0:
+        return 0, 0
     new_json = json.dumps(gltf, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     pad = (4 - (len(new_json) % 4)) % 4
     new_json += b" " * pad
@@ -1046,7 +1505,7 @@ def patch_glb_alpha_masks(glb_path, masked_names):
         f.write(header)
         f.write(new_json)
         f.write(rest)
-    return patched
+    return patched_masks, patched_shadowless
 
 
 def is_cycles_portal_helper_material(mat):
@@ -1082,13 +1541,17 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
                 continue
         if ob.data is None:
             continue
-        ob_mats = [m for m in getattr(ob.data, "materials", ()) if m is not None]
-        if ob_mats and all(is_cycles_portal_helper_material(m) for m in ob_mats):
+        # Preserve object-linked material slot overrides (e.g. classroom ceilingLamp_light & bulletin drawings!)
+        slot_mats = [sl.material for sl in ob.material_slots]
+        eff_mats = [m for m in slot_mats if m is not None] if slot_mats else [m for m in getattr(ob.data, "materials", ()) if m is not None]
+        # Skip invisible Cycles window light-portal helper cards ONLY when hidden from camera rays
+        if eff_mats and all(is_cycles_portal_helper_material(m) for m in eff_mats) and not ob.visible_camera:
             continue
 
-        # Key deduplication by evaluated data pointer + modifier count/types while ob is live
+        # Key deduplication by evaluated data pointer + modifier types + effective slot materials
         mod_sig = tuple(m.type for m in ob.modifiers) if ob.modifiers else ()
-        cache_key = (ob.data.as_pointer(), mod_sig)
+        slot_sig = tuple(m.as_pointer() if m is not None else 0 for m in slot_mats)
+        cache_key = (ob.data.as_pointer(), mod_sig, slot_sig)
         clean_mesh = mesh_cache.get(cache_key)
         if clean_mesh is None:
             try:
@@ -1102,6 +1565,13 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
                     bpy.data.meshes.remove(clean_mesh)
                 mesh_cache[cache_key] = False
                 continue
+            # Apply object-linked material slot overrides onto the exported mesh data block
+            for s_idx, s_mat in enumerate(slot_mats):
+                if s_mat is not None:
+                    if s_idx < len(clean_mesh.materials):
+                        clean_mesh.materials[s_idx] = s_mat
+                    else:
+                        clean_mesh.materials.append(s_mat)
             clean_mesh.name = f"M_{safe_name(ob.data, 'mesh')[:48]}"
             clean_mesh.calc_loop_triangles()
             mesh_cache[cache_key] = clean_mesh
@@ -1110,11 +1580,12 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
 
         mw = inst.matrix_world.copy()
         ob_name = safe_name(ob, "mesh")
+        casts_shadow = bool(getattr(ob, "visible_shadow", True))
         if inst.is_instance and inst.parent is not None:
             ek = safe_name(inst.parent, "emitter")
-            emitter_buckets.setdefault(ek, []).append((clean_mesh, mw, ob_name))
+            emitter_buckets.setdefault(ek, []).append((clean_mesh, mw, ob_name, casts_shadow))
         else:
-            all_insts.append((clean_mesh, mw, ob_name))
+            all_insts.append((clean_mesh, mw, ob_name, casts_shadow))
 
     kept_emitter_stats = {}
     for ek, items in emitter_buckets.items():
@@ -1125,15 +1596,18 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
         else:
             sampled = items
         kept_emitter_stats[ek] = {"total": n, "kept": len(sampled)}
-        for idx, (clean_mesh, mw, ob_name) in enumerate(sampled):
-            all_insts.append((clean_mesh, mw, f"{ek}__{ob_name}_{idx}"))
+        for idx, (clean_mesh, mw, ob_name, casts_shadow) in enumerate(sampled):
+            all_insts.append((clean_mesh, mw, f"{ek}__{ob_name}_{idx}", casts_shadow))
 
     total_tris = 0
     total_objs = 0
-    for clean_mesh, mw, obj_name in all_insts:
+    shadowless_nodes = set()
+    for clean_mesh, mw, obj_name, casts_shadow in all_insts:
         total_tris += len(clean_mesh.loop_triangles)
         new_ob = bpy.data.objects.new(obj_name[:60], clean_mesh)
         new_ob.matrix_world = mw
+        if not casts_shadow:
+            shadowless_nodes.add(new_ob.name)
         export_scene.collection.objects.link(new_ob)
         total_objs += 1
 
@@ -1142,8 +1616,9 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
         "uniqueMeshes": unique_count,
         "exportedInstances": total_objs,
         "exportedTriangles": total_tris,
+        "shadowlessInstances": len(shadowless_nodes),
         "emitterSampling": kept_emitter_stats,
-    }
+    }, shadowless_nodes
 
 
 def main():
@@ -1155,11 +1630,11 @@ def main():
     print(f"[export] Relinked {fixed_imgs} textures; still missing: {len(missing_imgs)} {missing_imgs[:8]}", flush=True)
 
     # 2. Extract exact original cameras, lights, world & view_settings
-    meta = extract_scene_meta(orig_scene, args.scene_id)
+    meta = extract_scene_meta(orig_scene, args.scene_id, args.out_meta)
 
     # 3. Build deduplicated export scene BEFORE make_local (make_local on legacy linked libs
     # can introduce dangling object names; evaluated depsgraph already resolves all linked meshes/materials).
-    export_scene, geom_stats = build_clean_export_scene(orig_scene, args.max_per_emitter)
+    export_scene, geom_stats, shadowless_nodes = build_clean_export_scene(orig_scene, args.max_per_emitter)
 
     # 4. Make exported meshes and their materials local so materials can be normalized in place
     copied_mats = {}
@@ -1215,9 +1690,14 @@ def main():
         export_animations=False,
         export_skins=False,
     )
-    patched_masks = patch_glb_alpha_masks(os.path.abspath(args.out_glb), masked_names)
-    if patched_masks:
-        print(f"[export] Patched {patched_masks} cutout materials to alphaMode=MASK", flush=True)
+    patched_masks, patched_shadowless = patch_glb_semantics(
+        os.path.abspath(args.out_glb), masked_names, shadowless_nodes
+    )
+    if patched_masks or patched_shadowless:
+        print(
+            f"[export] Patched GLB semantics: {patched_masks} cutout masks, {patched_shadowless} shadowless nodes",
+            flush=True,
+        )
 
     meta["exportStats"] = {
         **geom_stats,

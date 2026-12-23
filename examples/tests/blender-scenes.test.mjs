@@ -85,15 +85,34 @@ test("source lighting keeps a black world dark and preserves perpendicular irrad
   assert.deepEqual(sourceLighting({ world: { ...world, strength: 2 } }).background, [2, 2, 2]);
   assert.ok(sourceLighting({ world: { kind: "physical-sky", skyType: "PREETHAM", directionToSun: [0, 1, 0] } })
     .differences.includes("sky-proxy:PREETHAM"));
+  const envLight = sourceLighting({ world: { kind: "environment-map", file: "world-env.hdr", strength: 1.5 } });
+  assert.equal(envLight.envFile, "world-env.hdr");
+  assert.equal(envLight.envStrength, 1.5);
+  assert.equal(envLight.background, null);
 });
 
-test("the source gate preserves square projections and rejects a wrong view", async () => {
+test("the source gate preserves square projections, lens shift, and rejects a wrong view", async () => {
   const { sourceFrame, sourceCamera } = await import("../blender-scenes/source-input.ts");
-  const info = { resolution: [1440, 1080], cameras: [{ id: "original", fovDegrees: 60, near: 1.12, far: 200 }] };
+  const { PerspectiveCamera } = await import("../../engine/src/camera/PerspectiveCamera.ts");
+  const info = { resolution: [1440, 1080], cameras: [{ id: "original", fovDegrees: 60, near: 1.12, far: 200, sensorFit: "AUTO", shift: [0, 0.071] }] };
   const gate = sourceFrame(info, 1920, 1080);
   assert.deepEqual(gate, { width: 1440, height: 1080, aspect: 4 / 3 });
-  const tangent = Math.tan(sourceCamera(info, "original").view.fovDegrees * Math.PI / 360);
+  const parsed = sourceCamera(info, "original");
+  const tangent = Math.tan(parsed.view.fovDegrees * Math.PI / 360);
   assert.equal(gate.width / gate.aspect / tangent, gate.height / tangent);
+  assert.ok(Math.abs(parsed.shiftNdc[0]) < 1e-12);
+  assert.ok(Math.abs(parsed.shiftNdc[1] - (2 * 0.071 * (4 / 3))) < 1e-9);
+  assert.ok(!parsed.differences.includes("lens-shift"));
+  const cam = new PerspectiveCamera({ fovDegrees: 60, aspect: 4 / 3, near: 1.12, far: 200, shiftX: parsed.shiftNdc[0], shiftY: parsed.shiftNdc[1] });
+  cam.updateProjection();
+  assert.ok(Math.abs(cam.projectionMatrix[8]) < 1e-6);
+  assert.ok(Math.abs(cam.projectionMatrix[9] - parsed.shiftNdc[1]) < 1e-6);
+  // Center ray (0,0,-1) maps to y_ndc = -projectionMatrix[9], matching Blender world_to_camera_view v = 0.5 - shift_y * aspect
+  assert.ok(Math.abs((-cam.projectionMatrix[9] + 1) * 0.5 - (0.5 - 0.071 * (4 / 3))) < 1e-6);
+  const copy = new PerspectiveCamera();
+  copy.copy(cam);
+  assert.equal(copy.equals(cam), true);
+  assert.ok(Math.abs(copy.shiftY - parsed.shiftNdc[1]) < 1e-9);
   assert.deepEqual(sourceFrame({ ...info, resolution: [720, 1080], pixelAspect: [2, 1] }, 1920, 1080), gate);
   assert.throws(() => sourceCamera(info, "unknown"), /camera/);
 });

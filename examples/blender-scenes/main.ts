@@ -28,6 +28,7 @@ import { BLENDER_SCENES, findBlenderScene } from "./registry.ts";
 import { Texture, TextureImage } from "../../engine/src/index.ts";
 import { Sampler2D } from "../../engine/src/texture/Sampler2D.ts";
 import { encodeFloat16 } from "../../engine/src/core/Float16.ts";
+import { decodeRgbe } from "../../engine/src/loaders/rgbe.ts";
 import { sourceCamera, sourceLighting, sourceFrame, type BlenderSceneMeta, type Vec3 } from "./source-input.ts";
 
 const RESOURCE_BUDGET = Object.freeze({
@@ -176,10 +177,82 @@ function orientNodePlusZ(node: Node3D, forward: Vec3, rightHint?: Vec3): void {
   node.quaternion.set(qx, qy, qz, qw);
 }
 
-function applyBlenderSceneLighting(info: BlenderSceneMeta): void {
-  const { background, direction, direct, skySunScale } = sourceLighting(info);
+/** Reproject a Blender equirectangular HDR (PANO +X forward, +Z up) into EEngine's
+ * exact `environment_ibl.ts` octahedral mapping (`oct_decode` in Y-up world space). */
+async function loadBlenderWorldHdr(url: URL, strength: number, signal: AbortSignal): Promise<Texture> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error(`World HDR load failed: HTTP ${res.status} (${url.pathname})`);
+  const decoded = decodeRgbe(await res.arrayBuffer());
+  const sw = decoded.width;
+  const sh = decoded.height;
+  const src = decoded.data;
+  const octRes = Math.min(512, Math.max(256, sh));
+  const sampler = Sampler2D.uint16(4, octRes, octRes);
+  const dst = sampler.data;
+  const oneHalf = encodeFloat16(1);
+  const sampleBilinear = (u: number, v: number): [number, number, number] => {
+    const fu = (((u % 1) + 1) % 1) * sw - 0.5;
+    const fv = Math.max(0, Math.min(1, v)) * sh - 0.5;
+    const x0 = ((Math.floor(fu) % sw) + sw) % sw;
+    const x1 = (x0 + 1) % sw;
+    const y0 = Math.max(0, Math.min(sh - 1, Math.floor(fv)));
+    const y1 = Math.max(0, Math.min(sh - 1, y0 + 1));
+    const tx = fu - Math.floor(fu);
+    const ty = fv - Math.floor(fv);
+    const w00 = (1 - tx) * (1 - ty);
+    const w10 = tx * (1 - ty);
+    const w01 = (1 - tx) * ty;
+    const w11 = tx * ty;
+    const i00 = (y0 * sw + x0) * 4;
+    const i10 = (y0 * sw + x1) * 4;
+    const i01 = (y1 * sw + x0) * 4;
+    const i11 = (y1 * sw + x1) * 4;
+    return [
+      Math.max(0, (src[i00]! * w00 + src[i10]! * w10 + src[i01]! * w01 + src[i11]! * w11) * strength),
+      Math.max(0, (src[i00 + 1]! * w00 + src[i10 + 1]! * w10 + src[i01 + 1]! * w01 + src[i11 + 1]! * w11) * strength),
+      Math.max(0, (src[i00 + 2]! * w00 + src[i10 + 2]! * w10 + src[i01 + 2]! * w01 + src[i11 + 2]! * w11) * strength)
+    ];
+  };
+  for (let ty = 0; ty < octRes; ty++) {
+    const py = ((ty + 0.5) / octRes) * 2 - 1;
+    for (let tx = 0; tx < octRes; tx++) {
+      const px = ((tx + 0.5) / octRes) * 2 - 1;
+      // Exact match to `environment_ibl.ts:oct_decode` (z-folded Y-up world direction)
+      let dx = px;
+      let dy = py;
+      const dz = 1 - Math.abs(px) - Math.abs(py);
+      if (dz < 0) {
+        const corr = -dz;
+        dx += dx > 0 ? -corr : corr;
+        dy += dy > 0 ? -corr : corr;
+      }
+      const invLen = 1 / (Math.hypot(dx, dy, dz) || 1);
+      const ex = dx * invLen;
+      const ey = dy * invLen;
+      const ez = dz * invLen;
+      // EEngine Y-up (ex, ey, ez) -> Blender Z-up (bx=ex, by=-ez, bz=ey)
+      const u = 0.5 - Math.atan2(-ez, ex) / (2 * Math.PI);
+      const v = Math.acos(Math.max(-1, Math.min(1, ey))) / Math.PI;
+      const [r, g, b] = sampleBilinear(u, v);
+      const outOff = (ty * octRes + tx) * 4;
+      dst[outOff] = encodeFloat16(Math.min(65504, r));
+      dst[outOff + 1] = encodeFloat16(Math.min(65504, g));
+      dst[outOff + 2] = encodeFloat16(Math.min(65504, b));
+      dst[outOff + 3] = oneHalf;
+    }
+  }
+  const image = TextureImage.fromSampler2D(sampler);
+  image.color_space = 2;
+  return Texture.from(image);
+}
+
+async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL): Promise<void> {
+  const { background, envFile, envStrength, direction, direct, skySunScale } = sourceLighting(info);
   const environment = scene.physical_environment;
-  if (background) {
+  if (envFile) {
+    scene.lights.environment = await loadBlenderWorldHdr(new URL(`cooked/${envFile}`, assetBase), envStrength, abort.signal);
+    environment.setSource("authored");
+  } else if (background) {
     const sampler = Sampler2D.uint16(4, 16, 16);
     const pixel = [...background.map(encodeFloat16), encodeFloat16(1)];
     for (let offset = 0; offset < sampler.data.length; offset++) sampler.data[offset] = pixel[offset % 4]!;
@@ -253,16 +326,20 @@ function selectCameraView(id: string): void {
     const c = framing.center;
     const r = framing.radius;
     camera.fovDegrees = 45;
+    camera.shiftX = 0;
+    camera.shiftY = 0;
     setCamera([c[0] - r * 1.15, c[1] + r * 0.85, c[2] + r * 1.15], c);
     panel?.invalidate();
     return;
   }
   if (!meta) throw new Error("Missing source metadata");
-  const { view } = sourceCamera(meta, id);
+  const { view, shiftNdc } = sourceCamera(meta, id);
   activeView = id;
   camera.fovDegrees = view.fovDegrees;
   camera.near = view.near;
   camera.far = view.far;
+  camera.shiftX = shiftNdc[0];
+  camera.shiftY = shiftNdc[1];
   setCamera(view.position, view.target);
   panel?.invalidate();
 }
@@ -489,7 +566,7 @@ async function start(): Promise<void> {
   }
   meta = (await infoRes.json()) as BlenderSceneMeta;
   if (meta.sceneId !== sceneSpec.id) throw new Error("Blender scene identity mismatch");
-  applyBlenderSceneLighting(meta);
+  await applyBlenderSceneLighting(meta, assetBase);
 
   cooked = await loadCookedScene(
     renderer,

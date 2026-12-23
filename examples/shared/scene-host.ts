@@ -6,6 +6,7 @@ export interface SceneSample {
   position: readonly [number, number, number];
   target: readonly [number, number, number];
   fov?: number;
+  shift?: readonly [number, number];
   sun?: readonly [number, number];
   animT?: number;
 }
@@ -34,6 +35,10 @@ export function createSceneHost(
       const active = renderer();
       if (!active || !requested) throw new Error("scene host not initialized");
       if (sample.fov !== undefined) camera.fovDegrees = sample.fov;
+      if (sample.shift !== undefined) {
+        camera.shiftX = sample.shift[0]!;
+        camera.shiftY = sample.shift[1]!;
+      }
       previousFrame = active.inspectAuditProducts()?.frameIndex ?? 0;
       setCamera(sample.position, sample.target, cut);
       if (sample.sun || sample.animT !== undefined) {
@@ -53,7 +58,7 @@ export function createSceneHost(
         id, event, viewFrame: products.frameIndex, overrides, preset: requested.preset,
         resolution: active.resolutionEvidence(),
         camera: { position: [camera.position.x, camera.position.y, camera.position.z], view: Array.from(camera.viewMatrix),
-          fov: camera.fovDegrees, aspect: camera.aspect, near: camera.near, far: camera.far },
+          fov: camera.fovDegrees, shift: [camera.shiftX ?? 0, camera.shiftY ?? 0], aspect: camera.aspect, near: camera.near, far: camera.far },
         lighting: { sun: environment.sunDirectionWorld, irradiance: environment.sunIrradiance,
           enabled: environment.solarEnabled, sky: environment.skyLuminanceScale, source: environment.source,
           local: world.lights.elements.map((light) => ({ name: light.name, intensity: light.intensity,

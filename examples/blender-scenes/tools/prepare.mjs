@@ -137,6 +137,13 @@ async function prepareOne(spec, blenderExe, skipBuild) {
   };
   await writeFile(resolve(paths.root, "scene-info.json"), JSON.stringify(combinedInfo, null, 2) + "\n");
   await copyFile(metaPath, resolve(paths.root, "scene-meta.json"));
+  if (meta.world?.kind === "environment-map" && meta.world.file) {
+    const srcEnv = resolve(dir, meta.world.file);
+    if (!existsSync(srcEnv)) {
+      throw new Error(`Exported environment map missing: ${srcEnv}`);
+    }
+    await copyFile(srcEnv, resolve(paths.root, meta.world.file));
+  }
   const release = JSON.parse(await readFile(resolve(paths.root, "release.json"), "utf8"));
   const audit = auditSceneIdentity(combinedInfo, release);
   const sha256File = async (filePath) => createHash("sha256").update(await readFile(filePath)).digest("hex");

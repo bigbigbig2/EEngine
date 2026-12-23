@@ -384,7 +384,29 @@ export function attributeTemporalRegion(mask, width, bbox, live, settled) {
  *
  * Input `frames`: Array<{ hdr: Float32Array(N*3), velocity?: Float32Array(N*2), dist?: Float32Array(N) }> (>= 3 frames).
  */
-export function detectMotionShimmer({ width, height, frames }, options = {}) {
+class Float32GrowList {
+  constructor(initialCap = 65536) {
+    this.data = new Float32Array(initialCap);
+    this.length = 0;
+  }
+  push(v) {
+    if (this.length >= this.data.length) {
+      const next = new Float32Array(this.data.length * 2);
+      next.set(this.data);
+      this.data = next;
+    }
+    this.data[this.length++] = v;
+  }
+  percentile(p) {
+    if (this.length === 0) return null;
+    const view = this.data.subarray(0, this.length);
+    view.sort();
+    const rank = Math.min(this.length - 1, Math.max(0, Math.ceil((p / 100) * this.length) - 1));
+    return view[rank];
+  }
+}
+
+export function createMotionShimmerAccumulator({ width, height }, options = {}) {
   const o = {
     ...TEMPORAL_DEFAULTS,
     depthRelTol: 0.06,
@@ -394,16 +416,8 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
     velocitySign: 1, // +1 when velocity = currentPx - prevPx (prevPx = currentPx - velocity)
     ...options
   };
-  if (!Array.isArray(frames) || frames.length < 3) throw new Error("detectMotionShimmer needs >= 3 frames");
-  const n = width * height, T = frames.length;
-  for (const [index, frame] of frames.entries()) {
-    if (frame.hdr?.length !== n * 3 || frame.velocity?.length !== n * 2 || frame.dist?.length !== n ||
-        (frame.velocityValid && frame.velocityValid.length !== n) || (frame.instanceId && frame.instanceId.length !== n) ||
-        (frame.frame !== undefined && frame.frame !== index)) throw new Error("invalid temporal support at frame " + index);
-  }
-  const exposure = options.exposure ?? referenceExposure(frames[0].hdr);
-  const lums = frames.map((f) => displayPlanes(f.hdr, exposure).lum);
-
+  const n = width * height;
+  let exposure = options.exposure ?? null;
   const sampleBilinear = (plane, fx, fy) => {
     const x0 = Math.floor(fx), y0 = Math.floor(fy);
     if (x0 < 0 || y0 < 0 || x0 + 1 >= width || y0 + 1 >= height) return NaN;
@@ -416,8 +430,6 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
       plane[i11] * wx * wy
     );
   };
-
-  // V2 fix: zero-allocation 4x4 bicubic Catmull-Rom luminance resampling eliminates bilinear subpixel attenuation false shimmer.
   const sampleCatmullRom = (plane, fx, fy) => {
     const x0 = Math.floor(fx);
     const y0 = Math.floor(fy);
@@ -429,7 +441,6 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
     const wx1 = 1.0 - 2.5 * tx2 + 1.5 * tx3;
     const wx2 = 0.5 * tx + 2.0 * tx2 - 1.5 * tx3;
     const wx3 = -0.5 * tx2 + 0.5 * tx3;
-
     const ty = fy - y0;
     const ty2 = ty * ty;
     const ty3 = ty2 * ty;
@@ -437,19 +448,16 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
     const wy1 = 1.0 - 2.5 * ty2 + 1.5 * ty3;
     const wy2 = 0.5 * ty + 2.0 * ty2 - 1.5 * ty3;
     const wy3 = -0.5 * ty2 + 0.5 * ty3;
-
     const r0 = (y0 - 1) * width + x0;
     const r1 = y0 * width + x0;
     const r2 = (y0 + 1) * width + x0;
     const r3 = (y0 + 2) * width + x0;
-
     const v10 = plane[r1], v11 = plane[r1 + 1];
     const v20 = plane[r2], v21 = plane[r2 + 1];
     let cmin = v10 < v11 ? v10 : v11;
     let cmax = v10 > v11 ? v10 : v11;
     if (v20 < cmin) cmin = v20; else if (v20 > cmax) cmax = v20;
     if (v21 < cmin) cmin = v21; else if (v21 > cmax) cmax = v21;
-
     const s0 = plane[r0 - 1] * wx0 + plane[r0] * wx1 + plane[r0 + 1] * wx2 + plane[r0 + 2] * wx3;
     const s1 = plane[r1 - 1] * wx0 + v10 * wx1 + v11 * wx2 + plane[r1 + 2] * wx3;
     const s2 = plane[r2 - 1] * wx0 + v20 * wx1 + v21 * wx2 + plane[r2 + 2] * wx3;
@@ -462,109 +470,140 @@ export function detectMotionShimmer({ width, height, frames }, options = {}) {
   const sumSq = new Float32Array(n);
   const countValid = new Uint16Array(n);
   const prevDelta = new Float32Array(n).fill(NaN);
+  const nextDelta = new Float32Array(n);
   let totalPairs = 0, totalSq = 0, flipOpportunities = 0, flipCount = 0;
-  const allAbsDeltas = [];
-  const allAbsLumDeltas = [];
-  const movingAbsLumDeltas = [];
+  const allAbsDeltas = new Float32GrowList(Math.min(1 << 20, Math.max(65536, Math.ceil(n / 5))));
+  const allAbsLumDeltas = new Float32GrowList(Math.min(1 << 20, Math.max(65536, Math.ceil(n / 5))));
+  const movingAbsLumDeltas = new Float32GrowList(Math.min(1 << 19, Math.max(32768, Math.ceil(n / 10))));
   let movingPairs = 0;
+  let frameCount = 0;
+  let prevLum = null, prevDist = null, prevId = null;
 
-  for (let t = 1; t < T; t++) {
-    const cur = frames[t], prv = frames[t - 1];
-    if (cur.cut) { prevDelta.fill(NaN); continue; }
-    const band =
-      cur.dist && cur.velocity
-        ? disocclusionBand(width, height, cur.dist, cur.velocity, {
-            ...o,
-            prevDist: prv.dist ?? null,
-            currId: cur.instanceId ?? null,
-            prevId: prv.instanceId ?? null
-          }).band
-        : null;
-    const nextDelta = new Float32Array(n).fill(NaN);
-    const vel = cur.velocity;
-    for (let y = 1; y < height - 1; y++) {
-      for (let x = 1; x < width - 1; x++) {
-        const i = y * width + x;
-        if (band && band[i]) continue;
-        if (cur.velocityValid && cur.velocityValid[i] !== 1) continue;
-        if (cur.dist && !(cur.dist[i] > 0 && cur.dist[i] < 1e4)) continue;
-        const vx = vel ? vel[i * 2] * o.velocitySign : 0;
-        const vy = vel ? vel[i * 2 + 1] * o.velocitySign : 0;
-        const px = x - vx, py = y - vy;
-        if (px < 1 || py < 1 || px >= width - 2 || py >= height - 2) continue;
-        if (cur.dist && prv.dist) {
-          const pd = sampleBilinear(prv.dist, px, py);
-          if (!Number.isFinite(pd) || pd <= 0 || pd >= 1e4) continue;
-          if (Math.abs(cur.dist[i] - pd) / Math.max(cur.dist[i], 0.1) > o.depthRelTol) continue;
-        }
-        const prevLum = sampleCatmullRom(lums[t - 1], px, py);
-        if (!Number.isFinite(prevLum)) continue;
-        const absLumDelta = Math.abs(lums[t][i] - prevLum);
-        const dLog = Math.log2(lums[t][i] + o.lumaEps) - Math.log2(prevLum + o.lumaEps);
-        nextDelta[i] = dLog;
-        const sq = dLog * dLog;
-        sumSq[i] += sq;
-        countValid[i]++;
-        totalSq += sq;
-        totalPairs++;
-        const moving = Math.hypot(vx, vy) >= 0.05;
-        if (moving) movingPairs++;
-        if ((i + t) % 5 === 0) {
-          allAbsDeltas.push(Math.abs(dLog));
-          allAbsLumDeltas.push(absLumDelta);
-          if (moving) {
-            movingAbsLumDeltas.push(absLumDelta);
+  return {
+    push(cur) {
+      const t = frameCount;
+      if (cur.hdr?.length !== n * 3 || cur.velocity?.length !== n * 2 || cur.dist?.length !== n ||
+          (cur.velocityValid && cur.velocityValid.length !== n) || (cur.instanceId && cur.instanceId.length !== n) ||
+          (cur.frame !== undefined && cur.frame !== t)) throw new Error("invalid temporal support at frame " + t);
+      if (exposure === null) exposure = referenceExposure(cur.hdr);
+      const curLum = displayPlanes(cur.hdr, exposure).lum;
+      if (t > 0) {
+        if (cur.cut) {
+          prevDelta.fill(NaN);
+        } else {
+          const band =
+            cur.dist && cur.velocity
+              ? disocclusionBand(width, height, cur.dist, cur.velocity, {
+                  ...o,
+                  prevDist,
+                  currId: cur.instanceId ?? null,
+                  prevId
+                }).band
+              : null;
+          nextDelta.fill(NaN);
+          const vel = cur.velocity;
+          for (let y = 1; y < height - 1; y++) {
+            for (let x = 1; x < width - 1; x++) {
+              const i = y * width + x;
+              if (band && band[i]) continue;
+              if (cur.velocityValid && cur.velocityValid[i] !== 1) continue;
+              if (cur.dist && !(cur.dist[i] > 0 && cur.dist[i] < 1e4)) continue;
+              const vx = vel ? vel[i * 2] * o.velocitySign : 0;
+              const vy = vel ? vel[i * 2 + 1] * o.velocitySign : 0;
+              const px = x - vx, py = y - vy;
+              if (px < 1 || py < 1 || px >= width - 2 || py >= height - 2) continue;
+              if (cur.dist && prevDist) {
+                const pd = sampleBilinear(prevDist, px, py);
+                if (!Number.isFinite(pd) || pd <= 0 || pd >= 1e4) continue;
+                if (Math.abs(cur.dist[i] - pd) / Math.max(cur.dist[i], 0.1) > o.depthRelTol) continue;
+              }
+              const pLum = sampleCatmullRom(prevLum, px, py);
+              if (!Number.isFinite(pLum)) continue;
+              const absLumDelta = Math.abs(curLum[i] - pLum);
+              const dLog = Math.log2(curLum[i] + o.lumaEps) - Math.log2(pLum + o.lumaEps);
+              nextDelta[i] = dLog;
+              const sq = dLog * dLog;
+              sumSq[i] += sq;
+              countValid[i]++;
+              totalSq += sq;
+              totalPairs++;
+              const moving = Math.hypot(vx, vy) >= 0.05;
+              if (moving) movingPairs++;
+              if ((i + t) % 5 === 0) {
+                allAbsDeltas.push(Math.abs(dLog));
+                allAbsLumDeltas.push(absLumDelta);
+                if (moving) movingAbsLumDeltas.push(absLumDelta);
+              }
+              const pIdx = Math.round(py) * width + Math.round(px);
+              const pdLog = prevDelta[pIdx];
+              if (Number.isFinite(pdLog)) {
+                flipOpportunities++;
+                if (Math.abs(dLog) >= o.flipDeadbandLog2 && Math.abs(pdLog) >= o.flipDeadbandLog2 && dLog * pdLog < 0) {
+                  flipCount++;
+                }
+              }
+            }
           }
-        }
-
-        const pIdx = Math.round(py) * width + Math.round(px);
-        const pdLog = prevDelta[pIdx];
-        if (Number.isFinite(pdLog)) {
-          flipOpportunities++;
-          if (Math.abs(dLog) >= o.flipDeadbandLog2 && Math.abs(pdLog) >= o.flipDeadbandLog2 && dLog * pdLog < 0) {
-            flipCount++;
-          }
+          prevDelta.set(nextDelta);
         }
       }
-    }
-    prevDelta.set(nextDelta);
-  }
-
-  const rmsMap = new Float32Array(n);
-  const hotMask = new Uint8Array(n);
-  let hotspotPx = 0;
-  for (let i = 0; i < n; i++) {
-    if (countValid[i] < 2) continue;
-    rmsMap[i] = Math.sqrt(sumSq[i] / countValid[i]);
-    if (rmsMap[i] > o.hotspotThresholdLog2) {
-      hotMask[i] = 1;
-      hotspotPx++;
-    }
-  }
-  const comps = connectedComponents(hotMask, width, height, { minArea: o.minComponentPx, weight: rmsMap });
-  return {
-    metrics: {
-      frames: T,
-      evaluatedPairs: totalPairs,
-      movingPairs,
-      movingPercentileSamples: movingAbsLumDeltas.length,
-      shimmerLog2Rms: totalPairs ? round(Math.sqrt(totalSq / totalPairs), 4) : null,
-      shimmerP99Log2: allAbsDeltas.length ? round(percentile(allAbsDeltas, 99), 4) : null,
-      flickerP99: allAbsLumDeltas.length ? round(percentile(allAbsLumDeltas, 99), 4) : null,
-      movingFlickerP99: movingAbsLumDeltas.length ? round(percentile(movingAbsLumDeltas, 99), 4) : null,
-      signFlipRate: flipOpportunities ? round(flipCount / flipOpportunities, 4) : null,
-      hotspotPx,
-      hotspotFraction: round(hotspotPx / n, 5),
-      hotspotMaxComponentPx: comps[0]?.area ?? 0
+      prevLum = curLum;
+      prevDist = cur.dist ?? null;
+      prevId = cur.instanceId ?? null;
+      frameCount++;
     },
-    maps: { rmsMap, hotMask },
-    findings: comps.slice(0, o.maxFindings).map((c) => ({
-      kind: "temporal-shimmer",
-      score: c.area,
-      bbox: c.bbox,
-      detail: { areaPx: c.area, maxRmsLog2: round(c.maxWeight, 4) }
-    }))
+    finish() {
+      if (frameCount < 3) throw new Error("detectMotionShimmer needs >= 3 frames");
+      prevLum = null;
+      prevDist = null;
+      prevId = null;
+      const rmsMap = new Float32Array(n);
+      const hotMask = new Uint8Array(n);
+      let hotspotPx = 0;
+      for (let i = 0; i < n; i++) {
+        if (countValid[i] < 2) continue;
+        rmsMap[i] = Math.sqrt(sumSq[i] / countValid[i]);
+        if (rmsMap[i] > o.hotspotThresholdLog2) {
+          hotMask[i] = 1;
+          hotspotPx++;
+        }
+      }
+      const comps = connectedComponents(hotMask, width, height, { minArea: o.minComponentPx, weight: rmsMap });
+      const p99Log2 = allAbsDeltas.percentile(99);
+      const p99Lum = allAbsLumDeltas.percentile(99);
+      const p99Moving = movingAbsLumDeltas.percentile(99);
+      return {
+        metrics: {
+          frames: frameCount,
+          evaluatedPairs: totalPairs,
+          movingPairs,
+          movingPercentileSamples: movingAbsLumDeltas.length,
+          shimmerLog2Rms: totalPairs ? round(Math.sqrt(totalSq / totalPairs), 4) : null,
+          shimmerP99Log2: p99Log2 !== null ? round(p99Log2, 4) : null,
+          flickerP99: p99Lum !== null ? round(p99Lum, 4) : null,
+          movingFlickerP99: p99Moving !== null ? round(p99Moving, 4) : null,
+          signFlipRate: flipOpportunities ? round(flipCount / flipOpportunities, 4) : null,
+          hotspotPx,
+          hotspotFraction: round(hotspotPx / n, 5),
+          hotspotMaxComponentPx: comps[0]?.area ?? 0
+        },
+        maps: { rmsMap, hotMask },
+        findings: comps.slice(0, o.maxFindings).map((c) => ({
+          kind: "temporal-shimmer",
+          score: c.area,
+          bbox: c.bbox,
+          detail: { areaPx: c.area, maxRmsLog2: round(c.maxWeight, 4) }
+        }))
+      };
+    }
   };
+}
+
+export function detectMotionShimmer({ width, height, frames }, options = {}) {
+  if (!Array.isArray(frames) || frames.length < 3) throw new Error("detectMotionShimmer needs >= 3 frames");
+  const acc = createMotionShimmerAccumulator({ width, height }, options);
+  for (const frame of frames) acc.push(frame);
+  return acc.finish();
 }
 
 function round(v, d = 3) {
