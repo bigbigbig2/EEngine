@@ -1099,6 +1099,27 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
       let ray = gi_sc_rays[rIdx];
       let ch = gi_sc_hits[rIdx];
       let hKind = ch.info.x & 3u;
+      // Single shared SHaRC + sky dispatch per ray (1x core, 1x bilinear_only, 1x irradiance, 1x gi_environment).
+      var wantCore = false;
+      var wantBil = false;
+      var preferBil = false;
+      var wantIrr = false;
+      var wantEnv = false;
+      var clampRad = false;
+      var qP = vec3f(0.0);
+      var qN = vec3f(0.0, 1.0, 0.0);
+      var qCreate = 0u;
+      var qMask = GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT;
+      var bilP = vec3f(0.0);
+      var bilN = vec3f(0.0, 1.0, 0.0);
+      var irrP = vec3f(0.0);
+      var irrN = vec3f(0.0, 1.0, 0.0);
+      var envO = ray.origin;
+      var envD = ray.dir;
+      var baseLo = vec3f(0.0);
+      var bounceScale = vec3f(1.0);
+      var requireReady = false;
+
       if hKind == 1u {
         // Static triangle hit: exact surface point nudged 1 mm to the air side so faces on exact cell planes
         // (e.g. x = +-5.0 = +-40 * 0.125) never split 50/50 across two adjacent cell layers.
@@ -1108,32 +1129,20 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
         let hitN = gi_sc_oct_decode(unpack2x16snorm(ch.info.y));
         let hitP = ray.origin + ray.dir * hitT + hitN * 0.001;
         let wallShifted = !revertEnergy && ch.surf.w != 0u;
-        let queryP = select(hitP, bitcast<vec3f>(ch.surf.xyz), wallShifted);
-        let createFlags = select(0u, 1u, wasDirect || earlyConverge) | select(0u, 4u, wallShifted);
-        var rad: GiWorldRadianceResult;
-        if queueFixBounce {
-          rad = gi_world_radiance_bounce(queryP, hitN, createFlags);
-        } else {
-          rad = gi_world_radiance_ex(queryP, hitN, 1u | select(0u, 4u, wallShifted));
-        }
-        if !rad.ready && revertEnergy {
-          rad = gi_world_radiance_bilinear_lookup(hitP, hitN);
-        }
-        if rad.ready {
-          validRays++;
-          bounceSum += rad.Lo;
-          let rayLum = dot(max(rad.Lo, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-          if rayLum > brightThresh {
-            let b16 = gi_surface_cache_dir_block16(cellAxis, ray.dir);
-            if b16 >= 0 { brightHotMask |= 1u << u32(b16); }
-          }
-        }
+        qP = select(hitP, bitcast<vec3f>(ch.surf.xyz), wallShifted);
+        qN = hitN;
+        qCreate = select(1u, select(0u, 1u, wasDirect || earlyConverge), queueFixBounce) | select(0u, 4u, wallShifted);
+        qMask = select(GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT, GI_SURFACE_CACHE_QUERIED_BIT, queueFixBounce);
+        wantCore = true;
+        wantBil = revertEnergy;
+        bilP = hitP;
+        bilN = hitN;
+        requireReady = true;
       } else if hKind == 2u {
         // Dynamic triangle hit: exact OpenPBR surfaceMeta + CWBVH-8 sun shadow + local lights + 1-bounce indirect.
         let hitT = bitcast<f32>(ch.info.z);
         let hitP = ray.origin + ray.dir * hitT;
         let hitN = gi_sc_oct_decode(unpack2x16snorm(ch.info.y));
-        var sampleLo = vec3f(0.0);
         if !revertDynShading {
           let dAlb = unpack4x8unorm(ch.surf.x).rgb;
           let dEmissive = gi_sc_unpack_rgb9e5(ch.surf.y);
@@ -1150,49 +1159,87 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
             (bitcast<u32>(ray.dir.y) * 2654435761u) ^
             (bitcast<u32>(ray.dir.z) * 2246822519u);
           let dLocalLo = (dynAlbedos.directBounce / GI_SURFACE_CACHE_PI) * gi_dyn_eval_local_irradiance(hitP, hitN, dynSeed);
+          baseLo = dEmissive + dSunLo + dLocalLo;
+          bounceScale = dynAlbedos.bounce;
           let indKind = (ch.surf.w >> 1u) & 3u;
-          var dIndLo = vec3f(0.0);
           if indKind == 1u {
             let indT = unpack2x16float(ch.surf.w >> 16u).x;
             let indN = gi_sc_oct_decode(unpack2x16snorm(ch.info.w));
             let wInd = gi_dyn_cosine_sample(hitN, dynSeed);
             let indP = hitP + hitN * 0.015 + wInd * indT + indN * 0.001;
-            var indRad = gi_world_radiance_bilinear_lookup(indP, indN);
-            if !indRad.ready {
-              indRad = gi_world_radiance_ex(indP, indN, 0u);
-            }
-            if indRad.ready {
-              dIndLo = dynAlbedos.bounce * max(indRad.Lo, vec3f(0.0));
-            } else {
-              let amb = gi_world_irradiance(indP, indN);
-              dIndLo = select(vec3f(0.0), dynAlbedos.bounce * max(amb.diffuse, vec3f(0.0)), amb.ready);
-            }
+            wantCore = true;
+            qP = indP;
+            qN = indN;
+            wantBil = true;
+            preferBil = true;
+            bilP = indP;
+            bilN = indN;
+            wantIrr = true;
+            irrP = indP;
+            irrN = indN;
+            clampRad = true;
           } else if indKind == 3u {
-            let wInd = gi_dyn_cosine_sample(hitN, dynSeed);
-            dIndLo = dynAlbedos.bounce * max(gi_environment(hitP, wInd), vec3f(0.0));
+            envO = hitP;
+            envD = gi_dyn_cosine_sample(hitN, dynSeed);
+            wantEnv = true;
           } else {
-            let amb = gi_world_irradiance(hitP, hitN);
-            dIndLo = select(vec3f(0.0), dynAlbedos.bounce * max(amb.diffuse, vec3f(0.0)), amb.ready);
+            wantIrr = true;
+            irrP = hitP;
+            irrN = hitN;
           }
-          sampleLo = dEmissive + dSunLo + dLocalLo + dIndLo;
         } else {
-          let dynRad = gi_world_radiance_bilinear_lookup(hitP, hitN);
-          sampleLo = select(vec3f(0.0), dynRad.Lo, dynRad.ready);
-        }
-        validRays++;
-        bounceSum += sampleLo;
-        let rayLum = dot(max(sampleLo, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-        if rayLum > brightThresh {
-          let b16 = gi_surface_cache_dir_block16(cellAxis, ray.dir);
-          if b16 >= 0 { brightHotMask |= 1u << u32(b16); }
+          wantCore = true;
+          qP = hitP;
+          qN = hitN;
+          wantBil = true;
+          preferBil = true;
+          bilP = hitP;
+          bilN = hitN;
         }
       } else if hKind == 3u {
-        let envL = gi_environment(ray.origin, ray.dir);
-        validRays++;
-        bounceSum += envL;
-        if dot(max(envL, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) > 0.01 {
-          let b16 = gi_surface_cache_dir_block16(cellAxis, ray.dir);
-          if b16 >= 0 { skyHotMask |= 1u << u32(b16); }
+        wantEnv = true;
+      }
+
+      if hKind == 1u || hKind == 2u || hKind == 3u {
+        var sampleLo = baseLo;
+        var sampleValid = !requireReady;
+        if wantEnv {
+          let envL = gi_environment(envO, envD);
+          sampleLo = select(baseLo + bounceScale * max(envL, vec3f(0.0)), envL, hKind == 3u);
+        } else {
+          var rad = GiWorldRadianceResult(vec3f(0.0), false);
+          if wantCore {
+            rad = gi_world_radiance_core(qP, qN, qCreate, qMask);
+          }
+          if wantBil && (preferBil || !rad.ready) {
+            let bil = gi_world_radiance_bilinear_only(bilP, bilN);
+            if bil.ready {
+              rad = bil;
+            }
+          }
+          if rad.ready {
+            sampleLo = baseLo + bounceScale * select(rad.Lo, max(rad.Lo, vec3f(0.0)), clampRad);
+            sampleValid = true;
+          } else if wantIrr {
+            let amb = gi_world_irradiance(irrP, irrN);
+            if amb.ready {
+              sampleLo = baseLo + bounceScale * max(amb.diffuse, vec3f(0.0));
+            }
+          }
+        }
+        if sampleValid {
+          validRays++;
+          bounceSum += sampleLo;
+          let rayLum = dot(max(sampleLo, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+          if hKind == 3u {
+            if rayLum > 0.01 {
+              let b16 = gi_surface_cache_dir_block16(cellAxis, ray.dir);
+              if b16 >= 0 { skyHotMask |= 1u << u32(b16); }
+            }
+          } else if rayLum > brightThresh {
+            let b16 = gi_surface_cache_dir_block16(cellAxis, ray.dir);
+            if b16 >= 0 { brightHotMask |= 1u << u32(b16); }
+          }
         }
       }
     }

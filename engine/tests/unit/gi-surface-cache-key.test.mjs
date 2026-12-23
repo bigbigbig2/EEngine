@@ -23,7 +23,11 @@ import {
   giSurfaceCacheQuantize,
   giSurfaceCacheSeed,
 } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
-import { giScreenProbeOctSpatialShWgsl } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
+import {
+  giScreenProbeOctSpatialShWgsl,
+  giScreenProbeWorldShadeCwbvh8Wgsl,
+} from "../../.test-dist/shaders/gi/gi_screen_probe.js";
+import { giSurfaceCacheSplitShadeWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
 
 test("giSurfaceCacheCellSize: s0 inside d0, doubles each log2 band, clamps at level 4", () => {
   assert.equal(giSurfaceCacheCellSize(0), GI_SURFACE_CACHE_S0, "closer than d0 clamps to level 0");
@@ -266,4 +270,33 @@ test("C2 SHaRC 2.0 contract: 8,192-word active bitset, in-place compactQueues in
   assert.match(octFeedbackWgsl, /0\.9375/);
   assert.match(octFeedbackWgsl, /0\.078125/);
   assert.match(octFeedbackWgsl, /0\.234375/);
+});
+
+test("R1.04 SHaRC call-tree compression: single dispatch site in split_shade, world_shade, and update_trace", () => {
+  const countMatches = (src, re) => (src.match(re) ?? []).length;
+
+  // 1. gi_sc_split_shade: single shared SHaRC + sky dispatch site per bounce ray
+  const splitSrc = giSurfaceCacheSplitShadeWgsl(true);
+  const splitEntry = splitSrc.slice(splitSrc.indexOf("fn gi_sc_split_shade("));
+  assert.equal(countMatches(splitEntry, /gi_world_radiance_core\(/g), 1);
+  assert.equal(countMatches(splitEntry, /gi_world_radiance_bilinear_only\(/g), 1);
+  assert.equal(countMatches(splitEntry, /gi_world_irradiance\(/g), 1);
+  assert.equal(countMatches(splitEntry, /gi_environment\(/g), 1);
+  assert.equal(countMatches(splitEntry, /gi_world_radiance_bilinear_lookup\(|gi_world_radiance_bounce\(|gi_world_radiance_ex\(/g), 0);
+
+  // 2. gi_screen_probe_world_shade_cwbvh8: static path keeps unified probe_ex + bilinear_only (R1.04 stop-loss: avoids DXC single-use inline bloat)
+  const worldShadeSrc = giScreenProbeWorldShadeCwbvh8Wgsl(true);
+  const worldShadeEntry = worldShadeSrc.slice(worldShadeSrc.indexOf("fn gi_screen_probe_world_shade_cwbvh8("));
+  assert.equal(countMatches(worldShadeEntry, /gi_world_radiance_probe_bilinear_only\(/g), 1);
+
+  // 3. gi_surface_cache_update_trace: single shared SHaRC lookup + single gi_world_trace_occluded call site
+  const ownerSrc = giSurfaceCacheOwnerWgsl(true, true);
+  const utStart = ownerSrc.indexOf("fn gi_surface_cache_update_trace(");
+  const utEnd = ownerSrc.indexOf("fn gi_surface_cache_diffuse_coplanar_indirect(", utStart);
+  assert.ok(utStart > 0 && utEnd > utStart);
+  const utBody = ownerSrc.slice(utStart, utEnd);
+  assert.equal(countMatches(utBody, /gi_world_radiance_core\(/g), 1);
+  assert.equal(countMatches(utBody, /gi_world_radiance_bilinear_only\(/g), 1);
+  assert.equal(countMatches(utBody, /gi_world_trace_occluded\(/g), 1);
+  assert.equal(countMatches(utBody, /gi_world_radiance_bilinear_lookup\(|gi_world_radiance_bounce\(|gi_world_radiance_ex\(|gi_world_radiance_lookup\(/g), 0);
 });

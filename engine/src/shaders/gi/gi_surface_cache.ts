@@ -1311,6 +1311,52 @@ fn gi_surface_cache_compose_pos(nAxis: u32, pn: f32, pu: f32, pv: f32) -> vec3f 
   return vec3f(pu, pv, pn);
 }
 
+/** Pure 2x2 coplanar tangent-plane bilinear SurfaceCache radiance lookup (no center lookup, no sunSpec).
+ * Shared by gi_world_radiance_bilinear_ex and single-site SHaRC shade/trace dispatchers. */
+fn gi_world_radiance_bilinear_only(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let axis = gi_surface_cache_axis(n);
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let baseCell = vec3i(floor(posCell));
+  let nAxis = axis >> 1u;
+  let baseN = select(select(baseCell.z, baseCell.y, nAxis == 1u), baseCell.x, nAxis == 0u);
+  let uF = select(posCell.x, posCell.y, nAxis == 0u) - 0.5;
+  let vF = select(posCell.z, posCell.y, nAxis == 2u) - 0.5;
+  let u0 = i32(floor(uF));
+  let v0 = i32(floor(vF));
+  let fu = uF - f32(u0);
+  let fv = vF - f32(v0);
+
+  var acc = vec3f(0.0);
+  var wSum = 0.0;
+  for (var dv = 0; dv <= 1; dv++) {
+    for (var du = 0; du <= 1; du++) {
+      let c = gi_surface_cache_compose_cell(nAxis, baseN, u0 + du, v0 + dv);
+      let slot = gi_surface_cache_find_ready_readonly_cell(c, axis, lod);
+      if slot < 0 {
+        continue;
+      }
+      let geometry = gi_surface_cache_read_geometry(u32(slot));
+      if dot(geometry.normal, n) < 0.75 || abs(dot(geometry.position - p, n)) > 0.40 * s {
+        continue;
+      }
+      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
+      if bw <= 1e-4 {
+        continue;
+      }
+      acc += gi_surface_cache_eval_slot_radiance(u32(slot), geometry.normal) * bw;
+      wSum += bw;
+    }
+  }
+  if wSum > 1e-4 {
+    return GiWorldRadianceResult(acc / wSum, true);
+  }
+  return GiWorldRadianceResult(vec3f(0.0), false);
+}
+
 /** 2x2 coplanar tangent-plane bilinear SurfaceCache radiance lookup for mirror SDF reflections:
  * eliminates blocky 0.25 m voxel quantization on flat walls/ceilings while staying edge-sharp
  * across corners and doorways via normal + plane-distance gating. */
@@ -3959,20 +4005,32 @@ struct GiLocalCellEval {
   diag: u32,
 }
 
-/** Shared unbiased RIS local-light evaluator for both regular 'update_trace' and event-driven 'step_burst_local'. */
-fn gi_surface_cache_eval_local_light_cell(
+struct GiLocalLightRayPick {
+  needRay: bool,
+  valid: bool,
+  irradiance: vec3f,
+  dir: vec3f,
+  tMax: f32,
+  wScale: f32,
+}
+
+/** Shared unbiased RIS local-light candidate selector (decoupled from gi_world_trace_occluded so
+ * update_trace shares a single SDF occlusion call site across sun and local-light shadow rays). */
+fn gi_surface_cache_pick_local_light_ray(
   position: vec3f,
   normal: vec3f,
-  origin: vec3f,
   rayBias: f32,
   seed: u32,
   surfaceActive: bool,
   screenMatchedLocal: bool
-) -> GiLocalCellEval {
-  var out: GiLocalCellEval;
-  out.valid = false;
-  out.irradiance = vec3f(0.0);
-  out.diag = 0u;
+) -> GiLocalLightRayPick {
+  var pickOut: GiLocalLightRayPick;
+  pickOut.needRay = false;
+  pickOut.valid = false;
+  pickOut.irradiance = vec3f(0.0);
+  pickOut.dir = vec3f(0.0, 1.0, 0.0);
+  pickOut.tMax = 0.02;
+  pickOut.wScale = 1.0;
   let totalLights = gi_light_grid_uniform.counts.x;
   if totalLights > 0u && surfaceActive {
     let dim = gi_light_grid_uniform.counts.w;
@@ -4055,41 +4113,62 @@ fn gi_surface_cache_eval_local_light_cell(
         // M1 R6: stop short of the emitter as well as off the receiver (same bias at both ends, at least the emitter
         // radius): an SDF surface within the hit threshold of a ceiling / wall-mounted light used to occlude it.
         let lightEnd = select(0.0, max(chosenEnd, rayBias), screenMatchedLocal);
-        let tMax = max(chosenDist - rayBias - lightEnd, 0.02);
-        let lHit = gi_world_trace_occluded(origin, chosenDir, tMax);
-        out.diag |= ${1 << 16}u;
-        if length(origin + chosenDir * tMax - gi_surface_cache_world.referenceCamera.xyz) > GI_SURFACE_CACHE_FINE_ZONE {
-          out.diag |= ${1 << 19}u;
-        }
-        if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-          out.diag |= ${1 << 17}u;
-          if lHit.t > tMax - 0.5 { out.diag |= ${1 << 18}u; }
-        } else if lHit.kind == ${GI_WORLD_TRACE_KIND.unknown}u {
-          out.diag |= ${1 << 20}u;
-        }
-        // Only ESCAPE (1u) or explicit CLEAR_TO_END (3u) proves an unobstructed shadow ray; UNKNOWN (2u)
-        // from PAGE_UNKNOWN, PAGE_PARTIAL_BIT, or S_max exhaustion must never leak local light through walls.
-        let lightClear = lHit.kind == ${GI_WORLD_TRACE_KIND.escape}u || lHit.kind == ${GI_WORLD_TRACE_KIND.clearToEnd}u;
-        if lightClear {
-          out.valid = true;
-          out.irradiance = chosenIrr * (wSum / max(chosenW, 1e-7));
-        } else if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-          out.valid = true;
-          out.irradiance = vec3f(0.0);
-        }
-      } else {
-        out.valid = true;
-        out.irradiance = vec3f(0.0);
+        pickOut.needRay = true;
+        pickOut.irradiance = chosenIrr;
+        pickOut.dir = chosenDir;
+        pickOut.tMax = max(chosenDist - rayBias - lightEnd, 0.02);
+        pickOut.wScale = wSum / max(chosenW, 1e-7);
+        return pickOut;
       }
-    } else {
-      out.valid = true;
-      out.irradiance = vec3f(0.0);
     }
+    pickOut.valid = true;
   } else if surfaceActive {
     // Card F1: when the last local light turns off (totalLights == 0u), explicitly commit
     // zero local irradiance so dirty cells flush stale E_loc instead of glowing indefinitely.
+    pickOut.valid = true;
+  }
+  return pickOut;
+}
+
+/** Shared unbiased RIS local-light evaluator for event-driven 'step_burst_local'. */
+fn gi_surface_cache_eval_local_light_cell(
+  position: vec3f,
+  normal: vec3f,
+  origin: vec3f,
+  rayBias: f32,
+  seed: u32,
+  surfaceActive: bool,
+  screenMatchedLocal: bool
+) -> GiLocalCellEval {
+  var out: GiLocalCellEval;
+  out.valid = false;
+  out.irradiance = vec3f(0.0);
+  out.diag = 0u;
+  let pick = gi_surface_cache_pick_local_light_ray(position, normal, rayBias, seed, surfaceActive, screenMatchedLocal);
+  if pick.needRay {
+    let lHit = gi_world_trace_occluded(origin, pick.dir, pick.tMax);
+    out.diag |= ${1 << 16}u;
+    if length(origin + pick.dir * pick.tMax - gi_surface_cache_world.referenceCamera.xyz) > GI_SURFACE_CACHE_FINE_ZONE {
+      out.diag |= ${1 << 19}u;
+    }
+    if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
+      out.diag |= ${1 << 17}u;
+      if lHit.t > pick.tMax - 0.5 { out.diag |= ${1 << 18}u; }
+    } else if lHit.kind == ${GI_WORLD_TRACE_KIND.unknown}u {
+      out.diag |= ${1 << 20}u;
+    }
+    // Only ESCAPE (1u) or explicit CLEAR_TO_END (3u) proves an unobstructed shadow ray; UNKNOWN (2u)
+    // from PAGE_UNKNOWN, PAGE_PARTIAL_BIT, or S_max exhaustion must never leak local light through walls.
+    let lightClear = lHit.kind == ${GI_WORLD_TRACE_KIND.escape}u || lHit.kind == ${GI_WORLD_TRACE_KIND.clearToEnd}u;
+    if lightClear {
+      out.valid = true;
+      out.irradiance = pick.irradiance * pick.wScale;
+    } else if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
+      out.valid = true;
+      out.irradiance = vec3f(0.0);
+    }
+  } else if pick.valid {
     out.valid = true;
-    out.irradiance = vec3f(0.0);
   }
   return out;
 }
@@ -4165,20 +4244,8 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     diag |= ${1 << 12}u;
     if sunFromVsm { diag |= ${1 << 13}u; }
   }
-  if sunFromVsm {
-  } else if ndotl > 0.0 && surfaceActive {
-    let sunHit = gi_world_trace_occluded(origin, gi_surface_cache_world.sunDirection.xyz, GI_SURFACE_CACHE_RAY_T_MAX);
-    if sunHit.kind == ${0}u {
-      flags |= GI_SURFACE_CACHE_SUN_VALID;
-    } else if sunHit.kind == ${1}u {
-      if (cloudSunVis < 0.9999) {
-        sunFraction = clamp(cloudSunVis, 0.0, 1.0);
-        flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VSM;
-      } else {
-        flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VISIBLE;
-      }
-    }
-  } else {
+  let needSunRay = !sunFromVsm && ndotl > 0.0 && surfaceActive;
+  if !sunFromVsm && !needSunRay {
     // Facing away from sun or zero albedo: sun visibility is deterministically 0;
     // stamp currentEpoch in apply so staleSun clears immediately with zero rays.
     flags |= GI_SURFACE_CACHE_SUN_VALID;
@@ -4215,34 +4282,43 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       // read-only retry (it used to create a second / third cell 0.06–0.20 m off the surface, born VOID).
       let bounceN = gi_world_hit_facing_normal(bounceHit, bounceDirection);
       let isDynamicHit = (u32(bounceHit.reserved3) & 8u) != 0u;
-      if isDynamicHit {
-        // Card F5: dynamic occluder hit (e.g. closing skylight shutter or moving cobalt box).
-        // Never pollute static SurfaceCache with moving VOID cells, and never drop the ray as UNKNOWN:
-        // commit a valid finite occluder immediately (blocking sky/sunlight on frame 0).
-        let dynRad = gi_world_radiance_bilinear_lookup(bounceHit.position, bounceN);
-        rayValid = true;
-        rayRadiance = select(vec3f(0.0), dynRad.Lo, dynRad.ready);
-      } else {
-        let bounceP = gi_world_hit_cache_point(bounceHit, bounceDirection);
-        let rawCreate = u32(bounceP.w + 0.5);
-        var radiance: GiWorldRadianceResult;
-        if queueFixBounce {
-          let wasDirect = (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_WAS_DIRECT_BIT) != 0u;
-          let earlyConverge = ((rayControl >> 16u) & 0xffu) > 0u;
-          radiance = gi_world_radiance_bounce(bounceP.xyz, bounceN, select(0u, rawCreate, wasDirect || earlyConverge));
-          if !radiance.ready {
-            radiance = gi_world_radiance_bounce(bounceHit.position, bounceN, 0u);
-          }
-        } else {
-          radiance = gi_world_radiance_ex(bounceP.xyz, bounceN, rawCreate);
-          if !radiance.ready {
-            radiance = gi_world_radiance_lookup(bounceHit.position, bounceN);
-          }
-        }
+      // Single shared SHaRC lookup dispatch per bounce ray (1x core + 1x bilinear_only, zero 5x call-tree expansion).
+      // R4a: create the cell on the projected surface point only; the air-side stand-off point is a
+      // read-only retry. Card F5: dynamic occluder hits never pollute static SHaRC and commit immediately.
+      var radiance = GiWorldRadianceResult(vec3f(0.0), false);
+      let bounceP = gi_world_hit_cache_point(bounceHit, bounceDirection);
+      let rawCreate = u32(bounceP.w + 0.5);
+      let wasDirect = (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_WAS_DIRECT_BIT) != 0u;
+      let earlyConverge = ((rayControl >> 16u) & 0xffu) > 0u;
+      let firstCreate = select(
+        select(rawCreate, select(0u, rawCreate, wasDirect || earlyConverge), queueFixBounce),
+        0u,
+        isDynamicHit
+      );
+      let qMask = select(
+        select(GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT, GI_SURFACE_CACHE_QUERIED_BIT, queueFixBounce),
+        GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT,
+        isDynamicHit
+      );
+      let maxAttempts = select(2u, 1u, isDynamicHit);
+      for (var attempt = 0u; attempt < maxAttempts; attempt++) {
+        let qP = select(bounceHit.position, bounceP.xyz, !isDynamicHit && attempt == 0u);
+        let qCreate = select(0u, firstCreate, attempt == 0u);
+        radiance = gi_world_radiance_core(qP, bounceN, qCreate, qMask);
         if radiance.ready {
-          rayValid = true;
-          rayRadiance = radiance.Lo;
+          break;
         }
+      }
+      if isDynamicHit {
+        let bil = gi_world_radiance_bilinear_only(bounceHit.position, bounceN);
+        if bil.ready {
+          radiance = bil;
+        }
+        rayValid = true;
+        rayRadiance = select(vec3f(0.0), radiance.Lo, radiance.ready);
+      } else if radiance.ready {
+        rayValid = true;
+        rayRadiance = radiance.Lo;
       }
     } else if bounceHit.kind == 1u {
       rayValid = true;
@@ -4273,19 +4349,53 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     atomicOr(&gi_surface_cache_life[cellIndex], GI_SURFACE_CACHE_QUERIED_BIT);
   }
   let screenMatchedLocal = (rayControl & GI_SURFACE_CACHE_LOCAL_LIGHT) != 0u;
-  let localEval = gi_surface_cache_eval_local_light_cell(
+  let locPick = gi_surface_cache_pick_local_light_ray(
     geometry.position,
     geometry.normal,
-    origin,
     rayBias,
     seed,
     surfaceActive,
     screenMatchedLocal
   );
-  diag |= localEval.diag;
-  if localEval.valid {
+  if locPick.valid {
     flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-    localIrradiance = localEval.irradiance;
+  }
+  // Single shared gi_world_trace_occluded call site for sun + local-light shadow rays (eliminates 2x SDF trace IR tree).
+  let occlCount = select(0u, 2u, needSunRay || locPick.needRay);
+  for (var oc = 0u; oc < occlCount; oc++) {
+    if (oc == 0u && !needSunRay) || (oc == 1u && !locPick.needRay) {
+      continue;
+    }
+    let oDir = select(locPick.dir, gi_surface_cache_world.sunDirection.xyz, oc == 0u);
+    let oMax = select(locPick.tMax, GI_SURFACE_CACHE_RAY_T_MAX, oc == 0u);
+    let oHit = gi_world_trace_occluded(origin, oDir, oMax);
+    if oc == 0u {
+      if oHit.kind == ${0}u {
+        flags |= GI_SURFACE_CACHE_SUN_VALID;
+      } else if oHit.kind == ${1}u {
+        if (cloudSunVis < 0.9999) {
+          sunFraction = clamp(cloudSunVis, 0.0, 1.0);
+          flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VSM;
+        } else {
+          flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VISIBLE;
+        }
+      }
+    } else {
+      diag |= ${1 << 16}u;
+      if length(origin + locPick.dir * locPick.tMax - gi_surface_cache_world.referenceCamera.xyz) > GI_SURFACE_CACHE_FINE_ZONE {
+        diag |= ${1 << 19}u;
+      }
+      if oHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
+        diag |= ${1 << 17}u;
+        if oHit.t > locPick.tMax - 0.5 { diag |= ${1 << 18}u; }
+        flags |= GI_SURFACE_CACHE_LOCAL_VALID;
+      } else if oHit.kind == ${GI_WORLD_TRACE_KIND.escape}u || oHit.kind == ${GI_WORLD_TRACE_KIND.clearToEnd}u {
+        flags |= GI_SURFACE_CACHE_LOCAL_VALID;
+        localIrradiance = locPick.irradiance * locPick.wScale;
+      } else if oHit.kind == ${GI_WORLD_TRACE_KIND.unknown}u {
+        diag |= ${1 << 20}u;
+      }
+    }
   }
 
   // Flags travel as an exact small integer (bits[0:8) flags, bits[8:12) valid bounce rays), not a bitcast denormal.
