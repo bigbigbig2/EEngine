@@ -51,21 +51,33 @@ fn gi_stamp_unresolved(index: u32, isCoverage: bool, reason: u32) {
 }
 
 @compute @workgroup_size(64)
-fn gi_clear_material_counters(@builtin(global_invocation_id) id: vec3u) {
+fn gi_clear_material_counters(
+  @builtin(workgroup_id) wg: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  if (wg.x != 0u || wg.y != 0u || wg.z != 0u) {
+    return;
+  }
   let n = arrayLength(&gi_counts);
-  for (var i = id.x; i < n; i += 64u) {
+  for (var i = lid; i < n; i += 64u) {
     atomicStore(&gi_counts[i], 0u);
   }
 }
 
 @compute @workgroup_size(64)
-fn gi_clear_material_indirect(@builtin(global_invocation_id) id: vec3u) {
+fn gi_clear_material_indirect(
+  @builtin(workgroup_id) wg: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  if (wg.x != 0u || wg.y != 0u || wg.z != 0u) {
+    return;
+  }
   let nc = arrayLength(&gi_counts);
-  for (var i = id.x; i < nc; i += 64u) {
+  for (var i = lid; i < nc; i += 64u) {
     atomicStore(&gi_counts[i], 0u);
   }
   let n = arrayLength(&gi_dispatch);
-  for (var i = id.x; i < n; i += 64u) {
+  for (var i = lid; i < n; i += 64u) {
     gi_dispatch[i] = vec4u(0u);
   }
 }
@@ -115,7 +127,13 @@ fn gi_classify_material(@builtin(global_invocation_id) id: vec3u) {
 var<workgroup> wg_route_scan: array<u32, ${GI_SCENE_MATERIAL_SCAN_WORKGROUP}>;
 
 @compute @workgroup_size(${GI_SCENE_MATERIAL_SCAN_WORKGROUP})
-fn gi_finalize_material(@builtin(local_invocation_index) lid: u32) {
+fn gi_finalize_material(
+  @builtin(workgroup_id) wg: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  if (wg.x != 0u || wg.y != 0u || wg.z != 0u) {
+    return;
+  }
   let numRoutes = gi_settings.range.x;
   let cap = gi_settings.range.z;
   var base = 0u;

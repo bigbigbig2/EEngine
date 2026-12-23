@@ -71,7 +71,12 @@ export function sssrMirrorQueueCapacity(tiles: number): number {
 export const SSSR_COUNT_BYTES = 1600;
 export const SSSR_TRACE_ARGS_BYTES = 16;
 export const REFL_RAY_ENTRY_BYTES = 8;
-export const REFL_HITLIGHT_CHUNK_SIZE = 8192;
+/** HitLight chunk size (24,576 = 3 x 8,192):
+ *  - Reduces overflow chunk count 3x (72 -> 24 @ 1080p, 36 -> 12 @ 0.67x) to cut empty ExecuteIndirect barriers
+ *    and merge small-chunk CWBVH-8 / DirectShadow / MirrorBounce straggler tails into higher-occupancy waves.
+ *  - Preserves 0 B extra hitWorkBuf at 4K (16.32 MiB rayAndMiss > 4.59 MiB chunk), +1.13 MiB total @ 1080p,
+ *    4K full-rate ordinaryChunks = 88 > 72, hlChunkCap << 98,304 MATERIAL_ENTRIES, and ceil(24576/32) = 768 << 65,535. */
+export const REFL_HITLIGHT_CHUNK_SIZE = 24576;
 // Core WebGPU guarantees 64 KiB of uniform binding; each batch has two 16 B records.
 export const REFL_HITLIGHT_MAX_CHUNKS = Math.floor((65536 - 144) / 32);
 export function reflectionChunkCount(capacity: number): number {

@@ -2003,6 +2003,7 @@ export class HybridReflectionsRuntime {
 
     if (route.cwbvh) {
       encoder.clearBuffer(set.l23Args);
+      wf!.materials!.resetGatedDispatchArgs(pending.command!);
       const chunkUniformBinding = { buffer: set.chunkUniforms, offset: 0, size: 16 };
       const hlGeoRange = { buffer: set.hlScratch, offset: 0, size: set.hlChunkCap * REFL_CWBVH_GEO_MAT_BYTES };
       const hlMatRange = {
@@ -2160,7 +2161,9 @@ export class HybridReflectionsRuntime {
           "Refl/HitLight",
           cwbvhPass,
           0,
-          set.hlTexGeoBytes
+          set.hlTexGeoBytes,
+          set.args,
+          off64
         );
 
         cwbvhPass.setPipeline(directEvalPipe!);

@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.20](design/eengine-universal-runbook.md#r020) | IN_PROGRESS | R0.19（含稳态吞吐与清漆 SSSR 返工） | R0.19 返工已通过 K04/Card-G/中庭实测（`364+193#1+344+345` 由 `16.264 -> 7.797 ms`，`-8.467 ms/帧`，视觉自审通过） | 1) 修复中庭 `396 Refl/HitLightOverflow` 33 空分块并重采中庭 A；2) 修复三旗舰 `A↔B` 导出/加载缺陷并补 §14.2 32 帧原分辨率短轨迹；3) 收口 R0 后再重做 R1.01 |
+| [R0.20](design/eengine-universal-runbook.md#r020) | IN_PROGRESS | R0.19（含吞吐/清漆 SSSR 返工）+ 中庭 `396 Refl/HitLightOverflow` 返工 | `396` `0.67×` `11.975 -> 1.067 ms`、`1.0×` `28.819 -> 9.087 ms`；干净归因中庭 A：`0.67×` **`64.487 ms`**、`1.0×` **`104.137 ms`**（双阶段合计 `-34.4 ms` @ 1080p） | 1) 修复三旗舰 `A↔B` 导出/加载缺陷并补 §14.2 32 帧原分辨率短轨迹；2) 收口 R0 后再重做 R1.01 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,12 +35,11 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- **R0.19 返工二期已完成并验收收口（消除 `+11.04 ms` 稳态回归与清漆 SSSR 不可见缺陷）**：
-  - **架构与算法根修**：① `pre_alloc_extended_tiles` 增加 3 档 Wave-0 优先级分区（`COAT` 占满 `s1_cap`、`SLAB2` 占 `75%`、普通 EON 软上限 `6.25%`），保证清漆 tile 100% 驻留 Wave 0、供 `HybridReflectionsRuntime` 与 Wave-0 VBAO/Half-GI 直接消费（Atrium 波次 VBAO/Half-GI 降为 `0`），同时维持 `maxWaves <= 9` 数学有界；② `plan_spill_wave` 将 1 万线程全局 CAS 自旋锁替换为工作组 `lane 0` LDS 二分前缀预留（每 64 tile 最多 1 次 CAS）+ 64-tile 批量队列追加，并拆分紧凑 `full_route_tiles[]` 与 `coat_tiles[]` 间接槽；③ 新增零纹理零顶点设置的 `fill_wave_const_eon_tiles`（`CONST_EON` 常量 EON 走 `raster_directory.w` 位精确直写 Slab 1，免去 11,285 tile 的 Compute 纹理重算，并将 Atrium 92.8% EON 剥离留待 R3.03）；④ `closure_pool_write_fragment` 用 `PREALLOC_COMPLETE` 单次加载快退，`env/local` Wave 0 跳过 `SPILL_PENDING` 像素免除重复光照，Wave Spill 跳过重复写 `RT0..RT2`。
-  - **实测与视觉自审**：L0 单测 `card-g-surface-closure-vt.test.mjs` + `material-closure-v2.test.mjs` 10/10 通过；GPU `sparse-closure-k04`（`.local/validation/R0.19/sparse-closure-k04-final.json`）与 `card-g-surface-closure-vt`（`.local/validation/R0.19/card-g-surface-closure-vt-final.json`）全部 0 错配通过（保持 12.5% 稀疏显存、4K `<= 128 MiB`、首帧与次帧 `maxDiffF1F2 = 0`、关闭态 `0 B`、零 `bit31==0` 回退）；真实中庭 `0.67×` 12 帧实测（`.local/validation/short-bench/quick-1797993040486.json` vs 基线 `quick-1797966615928.json`）：`193#1` 由 `11.038 -> 4.393 ms`（`-6.645 ms / -60.2%`）、`345#0` 由 `2.153 -> 0.748 ms`、`344#0` 由 `1.366 -> 1.041 ms`、`364#0` 由 `1.707 -> 1.616 ms`，`364+193#1+344+345` 合计 **`16.264 -> 7.797 ms`（净省 `-8.467 ms/帧`）**，0 WebGPU 报错；稳态原图与 4× 裁片（青铜横梁、吊环、混凝土 EON 墙面、K04 热图）目视自审通过，同时查清早先第 6 帧截图的暗块为 `SSSR` 管线编译未就绪瞬态而非闭包池缺陷。
+- **Phase 2 中庭 `396 Refl/HitLightOverflow` 返工与干净归因中庭 A 已完成并验收收口**：
+  - **根因与架构修复**：① `SssrAbi.ts` 将 `REFL_HITLIGHT_CHUNK_SIZE` 从 `8192` 提升至 `24576`（`3×`），使溢出分块数减为 1/3（`0.67×` `36 -> 12`、`1.0×` `72 -> 24`、4K 全率 `262 -> 88 > 72`），中庭 `0.67×` 合并为 1 活跃分块、`1.0×` 合并为 2 活跃分块，同时消除小分块长尾与 2/3 空分块 `ExecuteIndirect` 屏障（1080p 仅 `+1.13 MiB`，4K `hitWorkBuf` `+0 B`）；② `gi_scene_material.ts` 给 `gi_clear_material_counters`、`gi_clear_material_indirect` 与 `gi_finalize_material` 增加 workgroup-uniform 守卫 `if (wg.x != 0u || wg.y != 0u || wg.z != 0u) return;`；③ `HybridReflectionsRuntime.ts` 在 `cwbvhPass` 前调用 `materials.resetGatedDispatchArgs(command)` 并在分块循环向 `materials.encode` 传入 `set.args, off64` 作为 `sharedNonEmptyIndirect`，消除多路由场景下每个空分块的无条件 `dispatchWorkgroups(1)` 停顿。
+  - **实测与视觉自审**：`tsc --noEmit` 0 错，`sssr.test.mjs` + `gi-scene-materials-routes.test.mjs` 12/12 通过；GPU 判例 `reflection-queue-addresses`、`reflection-hit-rank`、`reflection-hit-material-smoke`（`counts=[49152,49152]`、`samples=13104`）全过；3 路由实卡核对（`.local/validation/R0.20/refl396-multiroute-gated.json`，`routeCounts=[3,0]`、`44,144` 射线 = 2 活跃 + 2 空分块）门控 vs 非门控 `rawAndAux` 严格 `0 bit` 差异（`33,041` 非零像素 `diffPx=0`、0 WebGPU 报错）；中庭 `0.67×` 12 帧实测（`.local/validation/short-bench/quick-1797997084668.json` vs `quick-1797993040486.json`）：`396` **`11.975 -> 1.067 ms`（`-91.1%`）**、`390+393+392+396` **`17.492 -> 8.167 ms`（`-9.325 ms / -53.3%`）**、整帧 `commandMs` 中位 **`74.281 -> 64.487 ms`（`-9.794 ms`）**；中庭 `1.0×` 12 帧实测（`.local/validation/short-bench/quick-1797997222099.json` vs `quick-1797966667500.json`）：`396` **`28.819 -> 9.087 ms`（`-68.5%`）**、`390+393+392+396` **`33.969 -> 16.740 ms`（`-17.229 ms / -50.7%`）**、叠加 Phase 1 整帧 `commandMs` 中位 **`138.531 -> 104.137 ms`（`-34.394 ms / -24.8%`）**；稳态 Atrium 原图、对比 `b6ff1e131` 的 8× 热图及反射水池/青铜/金属环 4× 裁片（`.local/validation/R0.20/visual-refl396/`）目视自审通过。
 - **待续接的剩余 R0 回修项（完成后再重做 R1.01）**：
-  1. 修复中庭 `396 Refl/HitLightOverflow`（`11.42 ms` / 33 个空分块直接派发），跑通反射队列/排序/命中材质 GPU 判例与中庭 ABBA，重采干净归因的中庭 A（`0.67×` & `1.0×`）。
-  2. 修复 R0.20 三座旗舰已定位 `A↔B` 导出/加载缺陷（`classroom` 4 盏吸顶灯与磨砂门自发光、`lone-monk` `shift_y=+0.071` 与 `SINGLE_SCATTERING` 天空强度、`barcelona` `DSC_8129.JPG@0.3` 晚霞/莲花/透光树叶），重烘焙并仅重建受影响 `B` 参考，复核三联图/热图/4× 裁片，补齐三座旗舰原分辨率 32 帧 §14.2 短轨迹并关联 `READY` 参考。
-  3. 上述 R0 全部收口提交后，按纯零稳态开销、真实异步阶段归属、真实 DAG 依赖边、统一 7 处绕过管线与 Atrium + 全栈 Bistro 验证重写 R1.01。
-- 近期已闭环提交：R0.18 返工（`68bd534a3`）、R0.19 一期（`d676cf5ec`）、R0.20 初版（`8d419feaf`），本提交为 R0.19 稳态吞吐与清漆 SSSR 返工。
+  1. 修复 R0.20 三座旗舰已定位 `A↔B` 导出/加载缺陷（`classroom` 4 盏吸顶灯与磨砂门自发光、`lone-monk` `shift_y=+0.071` 与 `SINGLE_SCATTERING` 天空强度、`barcelona` `DSC_8129.JPG@0.3` 晚霞/莲花/透光树叶），重烘焙并仅重建受影响 `B` 参考，复核三联图/热图/4× 裁片，补齐三座旗舰原分辨率 32 帧 §14.2 短轨迹并关联 `READY` 参考。
+  2. 上述 R0 全部收口提交后，按纯零稳态开销、真实异步阶段归属、真实 DAG 依赖边、统一 7 处绕过管线与 Atrium + 全栈 Bistro 验证重写 R1.01。
+- 近期已闭环提交：R0.18 返工（`68bd534a3`）、R0.19 一期（`d676cf5ec`）、R0.20 初版（`8d419feaf`）、R0.19 返工二期（`b6ff1e131`），本提交为中庭 `396 Refl/HitLightOverflow` 返工与干净归因中庭 A 收口。
 - 4 个并行改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`）与全部用户文件均保持原样未暂存。
