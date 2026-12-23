@@ -37,6 +37,10 @@ export interface VsmGenerationInput {
 export interface VsmGenerationState {
   readonly generation: number;
   readonly projectionEpoch: number;
+  /** Advances when caster spatial coverage (footprint/clip/WPO config) may change. */
+  readonly coverageEpoch: number;
+  /** Advances when caster shadow content (transforms, residency, wind phase, masks) may change. */
+  readonly contentEpoch: number;
   readonly frameSerial: number;
   readonly deviceEpoch: number;
   readonly sceneRevision: number;
@@ -78,6 +82,8 @@ function advance(value: number): number {
 export class VsmGeneration {
   private generation = 1;
   private projectionEpoch = 1;
+  private coverageEpoch = 1;
+  private contentEpoch = 1;
   private frameSerial = 0;
   private previous: VsmGenerationInput | null = null;
   private pending: { state: VsmGenerationState; input: VsmGenerationInput } | null = null;
@@ -89,6 +95,12 @@ export class VsmGeneration {
   }
   get currentProjectionEpoch(): number {
     return this.projectionEpoch;
+  }
+  get currentCoverageEpoch(): number {
+    return this.coverageEpoch;
+  }
+  get currentContentEpoch(): number {
+    return this.contentEpoch;
   }
   /** Snap sunDirection to the last committed direction while within angular hysteresis (prevents cache thrash & swimming). */
   resolveSunDirection(
@@ -207,9 +219,14 @@ export class VsmGeneration {
                     : input.cameraCut
                       ? "camera-cut"
                       : "none";
+    const rebuildDepth = fullInvalidate || casterChanged || windInvalidation;
+    const coverageChangedEpoch =
+      fullInvalidate || pageQuantumChanged || wpoConfigChanged || casterChanged;
     const state: VsmGenerationState = Object.freeze({
       generation: fullInvalidate ? advance(this.generation) : this.generation,
       projectionEpoch: fullInvalidate ? advance(this.projectionEpoch) : this.projectionEpoch,
+      coverageEpoch: coverageChangedEpoch ? advance(this.coverageEpoch) : this.coverageEpoch,
+      contentEpoch: rebuildDepth ? advance(this.contentEpoch) : this.contentEpoch,
       frameSerial: advance(this.frameSerial),
       deviceEpoch: input.deviceEpoch,
       sceneRevision: input.sceneRevision,
@@ -217,7 +234,7 @@ export class VsmGeneration {
       reason,
       reasonMask: vsmInvalidationReasonMask(reason),
       fullInvalidate,
-      rebuildDepth: fullInvalidate || casterChanged || windInvalidation,
+      rebuildDepth,
       rebuildDepthRange:
         fullInvalidate ||
         (previous !== null &&
@@ -253,6 +270,8 @@ export class VsmGeneration {
     this.previous = this.pending.input;
     this.generation = state.generation;
     this.projectionEpoch = state.projectionEpoch;
+    this.coverageEpoch = state.coverageEpoch;
+    this.contentEpoch = state.contentEpoch;
     this.frameSerial = state.frameSerial;
     this.pending = null;
     this.forced = this.preparedInvalidationSerial !== this.invalidationSerial;

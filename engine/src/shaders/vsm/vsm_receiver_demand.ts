@@ -394,36 +394,62 @@ fn mark_support_rectangle(level: u32, minimum: vec2i, maximum: vec2i, pages: u32
   }
 }
 
+@compute @workgroup_size(1)
+fn prepare_support() {
+  let total = atomicLoad(&demand_words[3]);
+  let groups = (total + 1u) / 2u;
+  receiver_dispatch[0] = min(groups, 65535u);
+  receiver_dispatch[1] = select(0u, (groups + 65534u) / 65535u, groups != 0u);
+  receiver_dispatch[2] = select(0u, 1u, groups != 0u);
+  receiver_dispatch[3] = total;
+}
+
 @compute @workgroup_size(64)
-fn expand_support(@builtin(global_invocation_id) id: vec3u) {
-  if (constants.viewport.w == 0.0 || id.x >= arrayLength(&receiver_seeds)) { return; }
-  var bits = receiver_seeds[id.x];
+fn expand_support(
+  @builtin(workgroup_id) workgroup: vec3u,
+  @builtin(num_workgroups) grid: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  if (constants.viewport.w == 0.0) { return; }
+  let total = atomicLoad(&demand_words[3]);
+  let wg_idx = workgroup.x + workgroup.y * grid.x;
+  let active_slot = wg_idx * 2u + (lane >> 5u);
+  if (active_slot >= total) { return; }
+  let summaries = (arrayLength(&receiver_seeds) + 31u) / 32u;
+  let word = atomicLoad(&demand_words[4u + summaries + active_slot]);
+  if (word >= arrayLength(&receiver_seeds)) { return; }
+  let bit = lane & 31u;
+  if ((receiver_seeds[word] & (1u << bit)) == 0u) { return; }
   let pages = constants.dimensions.w;
-  while (bits != 0u) {
-    let bit = firstTrailingBit(bits);
-    bits &= bits - 1u;
-    let page = id.x * 32u + bit;
-    let coordinates = vsm_page_entry_coordinates(page, pages);
-    if (coordinates.y != 0u || coordinates.x >= constants.control.x) { continue; }
-    let blur = bitcast<f32>(atomicLoad(&receiver_minimum_depth[page]));
-    if (!(blur > 0.0)) { continue; }
-    let clip = constants.clip_origin_extent[coordinates.x];
-    let texel = clip.z / f32(pages * constants.dimensions.z);
-    let light_size = constants.viewport.z;
-    let spacing = 0.015 + (texel - 0.00390625) * (0.035 - 0.015) / (0.022949219 - 0.00390625);
-    let radius = spacing * blur + texel;
-    let window = vsm_window_minimum(clip, 0u, pages);
-    let world = window + vec2i(
-      i32(vsm_floor_mod(i32(coordinates.z) - window.x, pages)),
-      i32(vsm_floor_mod(i32(coordinates.w) - window.y, pages)));
-    let expansion = i32(min(ceil(radius / (clip.z / f32(pages))), f32(pages)));
-    mark_support_rectangle(coordinates.x, world - vec2i(expansion), world + vec2i(expansion), pages);
-    let page_world = clip.z / f32(pages);
+  let page = word * 32u + bit;
+  let coordinates = vsm_page_entry_coordinates(page, pages);
+  if (coordinates.y != 0u || coordinates.x >= constants.control.x) { return; }
+  let blur = bitcast<f32>(atomicLoad(&receiver_minimum_depth[page]));
+  if (!(blur > 0.0)) { return; }
+  let clip = constants.clip_origin_extent[coordinates.x];
+  let page_world = clip.z / f32(pages);
+  let texel = page_world / f32(constants.dimensions.z);
+  let light_size = constants.viewport.z;
+  let spacing = 0.015 + (texel - 0.00390625) * (0.035 - 0.015) / (0.022949219 - 0.00390625);
+  let radius = spacing * blur + texel;
+  let window = vsm_window_minimum(clip, 0u, pages);
+  let world = window + vec2i(
+    i32(vsm_floor_mod(i32(coordinates.z) - window.x, pages)),
+    i32(vsm_floor_mod(i32(coordinates.w) - window.y, pages)));
+  let expansion = i32(min(ceil(radius / page_world), f32(pages)));
+  let box_lo = world - vec2i(expansion);
+  let box_hi = world + vec2i(expansion);
+  mark_support_rectangle(coordinates.x, box_lo, box_hi, pages);
+  // D3D_SAMPLE_POINT_POSITIONS max(|x|,|y|) == 0.875; skip the 8-tap loop completely whenever
+  // the entire sun-disc tap hull already lies inside [world - expansion, world + expansion].
+  let max_tap_ext = i32(ceil((0.875 * light_size + texel) / page_world));
+  if (max_tap_ext > expansion) {
+    let margin = texel / page_world;
     for (var tap = 0u; tap < 8u; tap++) {
       let offset = D3D_SAMPLE_POINT_POSITIONS[tap] * light_size / page_world;
-      let margin = texel / page_world;
       let first = world + vec2i(floor(offset - vec2f(margin)));
       let last = world + vec2i(ceil(offset + vec2f(margin)));
+      if (all(first >= box_lo) && all(last <= box_hi)) { continue; }
       mark_support_rectangle(coordinates.x, first, last, pages);
     }
   }

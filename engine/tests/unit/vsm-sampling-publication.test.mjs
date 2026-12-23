@@ -151,3 +151,86 @@ test("sampling capacity and device loss reject before importing graph products",
   assert.equal(f.imports.length, 0);
   owner.destroy();
 });
+
+test("R2.06 VsmGeneration separates projection/coverage/content epochs and VsmSamplingPublicationPass drops legacy dirty PSOs", async () => {
+  const { VsmGeneration } = await import("../../.test-dist/render/vsm/VsmGeneration.js");
+  const gen = new VsmGeneration();
+  const scene = {};
+  const clips = [
+    [-32, -32, 64, 64 / 8192],
+    [-64, -64, 128, 128 / 8192]
+  ];
+  const baseInput = {
+    deviceEpoch: 1,
+    scene,
+    sceneRevision: 1,
+    casterRevision: 1,
+    instanceRevision: 1,
+    sourceRevision: 1,
+    sunDirection: [0, 1, 0],
+    cameraCut: false,
+    clipOriginExtent: clips,
+    width: 1280,
+    height: 720,
+    windWpoActive: true,
+    windGeneration: 1
+  };
+  const s0 = gen.prepare(baseInput);
+  gen.commit(s0);
+  assert.equal(s0.fullInvalidate, true);
+
+  // Static frame: none of projection/coverage/content epochs advance
+  const sStatic = gen.prepare(baseInput);
+  gen.commit(sStatic);
+  assert.equal(sStatic.projectionEpoch, s0.projectionEpoch);
+  assert.equal(sStatic.coverageEpoch, s0.coverageEpoch);
+  assert.equal(sStatic.contentEpoch, s0.contentEpoch);
+  assert.equal(sStatic.rebuildDepth, false);
+
+  // Wind phase tick only: contentEpoch advances, projectionEpoch & coverageEpoch stay stable
+  const sWind = gen.prepare({ ...baseInput, windGeneration: 2 });
+  gen.commit(sWind);
+  assert.equal(sWind.projectionEpoch, s0.projectionEpoch);
+  assert.equal(sWind.coverageEpoch, s0.coverageEpoch);
+  assert.equal(sWind.contentEpoch, s0.contentEpoch + 1);
+  assert.equal(sWind.rebuildDepth, true);
+
+  // Local caster motion: coverageEpoch & contentEpoch advance, projectionEpoch stays stable
+  const sMove = gen.prepare({ ...baseInput, windGeneration: 2, instanceRevision: 2, casterRevision: 2 });
+  gen.commit(sMove);
+  assert.equal(sMove.projectionEpoch, s0.projectionEpoch);
+  assert.equal(sMove.coverageEpoch, s0.coverageEpoch + 1);
+  assert.equal(sMove.contentEpoch, sWind.contentEpoch + 1);
+  assert.equal(sMove.fullInvalidate, false);
+
+  // Clip remap: coverageEpoch advances, projectionEpoch stays stable
+  const shiftedClips = clips.map(([x, y, e, t]) => [x + 1, y, e, t]);
+  const sRemap = gen.prepare({
+    ...baseInput,
+    windGeneration: 2,
+    instanceRevision: 2,
+    casterRevision: 2,
+    clipOriginExtent: shiftedClips
+  });
+  gen.commit(sRemap);
+  assert.equal(sRemap.projectionEpoch, s0.projectionEpoch);
+  assert.equal(sRemap.pageQuantumChanged, true);
+  assert.equal(sRemap.coverageEpoch, sMove.coverageEpoch + 1);
+
+  // VsmSamplingPublicationPass compiles 4 production PSOs (0 legacy dirty PSOs) and skips 1542-WG full refresh on incremental delta
+  const createdLabels = [];
+  const f = fixture();
+  const origCreate = f.device.createComputePipelineAsync;
+  f.device.createComputePipelineAsync = async (desc) => {
+    createdLabels.push(desc.label);
+    return origCreate(desc);
+  };
+  const owner = new VsmSamplingPublicationPass(f.device);
+  await owner.preparePipelines();
+  assert.equal(createdLabels.length, 4, "must compile only 4 production PSOs without legacy dirty variants");
+  assert.equal(createdLabels.some((l) => /legacy/i.test(l)), false, "no legacy dirty PSOs remain");
+  owner.addToGraph(f.graph, f.input);
+  f.encode().submit();
+  assert.deepEqual(f.encode().dispatches, [49]);
+  owner.destroy();
+});

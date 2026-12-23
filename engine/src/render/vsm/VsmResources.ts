@@ -17,6 +17,7 @@ export type VsmBufferKey =
   | "receiverSeeds"
   | "receiverMinimumDepth"
   | "spatialCoverage"
+  | "spatialCoverageCounts"
   | "receiverPriority"
   | "receiverPeakPriority"
   | "admittedPages"
@@ -84,6 +85,7 @@ export class VsmResources {
   private destroyed = false;
   private readonly demandReuse = new WeakMap<object, boolean>();
   private readonly spatialUpdates = new WeakSet<object>();
+  private readonly spatialDeltas = new WeakSet<object>();
 
   /** Toggle shared-atlas physical slot partitioning between Sun VSM and Local VSM.
    * Returns true when the partition transitioned and callers should bump projectionEpoch. */
@@ -135,6 +137,8 @@ export class VsmResources {
 
   noteSpatialUpdate(command: object): void { this.spatialUpdates.add(command); }
   spatialUpdated(command: object): boolean { return this.spatialUpdates.has(command); }
+  noteSpatialDelta(command: object): void { this.spatialDeltas.add(command); }
+  spatialDelta(command: object): boolean { return this.spatialDeltas.has(command); }
 
   recordDemandReuse(command: object, reused: boolean): void {
     this.demandReuse.set(command, reused);
@@ -202,7 +206,15 @@ export class VsmResources {
       capabilities.cullAuxLayout.totalBytes,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     );
+    // Conservative uninitialized spatial coverage: header [0..3] = 0, bitmap words = 0xffffffff
+    // so standalone receiver demand (e.g. G:vsm-n3) never treats unbuilt coverage as "zero casters";
+    // VsmDepthBoundsPass clears and publishes exact coverage on its first fullSpatialRebuild.
+    const spatialWords = 4 + Math.ceil(capabilities.requestedPagesBytes / 4) * 2;
+    const spatialInit = new Uint32Array(spatialWords);
+    spatialInit.fill(0xffffffff, 4);
     this.createBuffer("spatialCoverage", 16 + capabilities.requestedPagesBytes * 2,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC, spatialInit);
+    this.createBuffer("spatialCoverageCounts", capabilities.virtualEntryCount * 8,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.createBuffer(
       "descriptorMutations",
@@ -429,7 +441,7 @@ export class VsmResources {
     key: VsmBufferKey,
     requestedSize: number,
     usage: GPUBufferUsageFlags,
-    initial?: readonly number[]
+    initial?: ArrayLike<number>
   ): void {
     const size = Math.max(4, Math.ceil(requestedSize / 4) * 4);
     if (

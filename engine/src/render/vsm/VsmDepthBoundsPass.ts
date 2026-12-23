@@ -49,7 +49,11 @@ export class VsmDepthBoundsPass {
       this.publishPipeline.prepare(),
       this.dirtyPipeline.prepare(),
       this.spatialPipeline.prepare(),
-      this.spatialPublication.prepare()
+      this.spatialPublication.prepare(),
+      this.spatialReceiverPipeline.prepare(),
+      this.spatialPrepareDeltaPipeline.prepare(),
+      this.spatialDeltaCountsPipeline.prepare(),
+      this.spatialDeltaSyncPipeline.prepare()
     ]);
   }
 
@@ -72,6 +76,7 @@ export class VsmDepthBoundsPass {
   private submittedInstanceCount = -1;
   private submittedSpatialKey = "";
   private readonly dirtyConstants: GPUBuffer;
+  private readonly spatialDeltaIndirect: GPUBuffer;
   private readonly dirtyLayout: GPUBindGroupLayout;
   private readonly dirtyPipeline: PreparedComputePipeline;
   private readonly layout: GPUBindGroupLayout;
@@ -79,6 +84,10 @@ export class VsmDepthBoundsPass {
   private readonly publishPipeline: PreparedComputePipeline;
   private readonly spatialPipeline: PreparedComputePipeline;
   private readonly spatialPublication: PreparedComputePipeline;
+  private readonly spatialReceiverPipeline: PreparedComputePipeline;
+  private readonly spatialPrepareDeltaPipeline: PreparedComputePipeline;
+  private readonly spatialDeltaCountsPipeline: PreparedComputePipeline;
+  private readonly spatialDeltaSyncPipeline: PreparedComputePipeline;
   constructor(
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting
@@ -112,6 +121,12 @@ export class VsmDepthBoundsPass {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     this.accounting?.trackBuffer(this.dirtyConstants, "VsmDepthBoundsPass", "resident");
+    this.spatialDeltaIndirect = device.createBuffer({
+      label: "VSM/spatial delta indirect",
+      size: 32,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+    });
+    this.accounting?.trackBuffer(this.spatialDeltaIndirect, "VsmDepthBoundsPass", "work-cache");
     this.layout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -165,6 +180,18 @@ export class VsmDepthBoundsPass {
     });
     this.spatialPublication = new PreparedComputePipeline(device, {
       layout: "auto", compute: { module: spatialModule, entryPoint: "publish" }
+    });
+    this.spatialReceiverPipeline = new PreparedComputePipeline(device, {
+      layout: "auto", compute: { module: spatialModule, entryPoint: "receiver_farthest_only" }
+    });
+    this.spatialPrepareDeltaPipeline = new PreparedComputePipeline(device, {
+      layout: "auto", compute: { module: spatialModule, entryPoint: "prepare_delta" }
+    });
+    this.spatialDeltaCountsPipeline = new PreparedComputePipeline(device, {
+      layout: "auto", compute: { module: spatialModule, entryPoint: "delta_counts" }
+    });
+    this.spatialDeltaSyncPipeline = new PreparedComputePipeline(device, {
+      layout: "auto", compute: { module: spatialModule, entryPoint: "delta_sync_bits" }
     });
   }
   private createStorage(label: string, size: number): GPUBuffer {
@@ -400,6 +427,7 @@ export class VsmDepthBoundsPass {
       input.resources.getBuffer("descriptorMutations")!
     );
     const spatial = graph.import_resource("VSM/spatial coverage", { kind: "imported" }, input.resources.getBuffer("spatialCoverage")!);
+    const spatialCountsRes = graph.import_resource("VSM/spatial coverage counts", { kind: "imported" }, input.resources.getBuffer("spatialCoverageCounts")!);
     const produce = graph.add("VSM/caster content invalidation", input, (data, resolved, context) => {
       if (data.firstView === false) {
         return;
@@ -414,9 +442,16 @@ export class VsmDepthBoundsPass {
         ? `${wpo.origin[0].toFixed(2)},${wpo.origin[1].toFixed(2)},${wpo.origin[2].toFixed(2)}/${wpo.disableDistance}/${wpo.maxDisplacement}`
         : "off";
       const spatialKey = `${data.frame.namespace}/${data.frame.projectionEpoch}/${data.frame.settings?.lightSize ?? 1}/${deferral}/${wpoSpatialKey}/${data.frame.clipOriginExtent.flat().join(",")}`;
-      const spatialChanged = spatialKey !== this.submittedSpatialKey || data.state.rebuildDepthRange || data.state.pageQuantumChanged ||
-        data.state.wpoConfigChanged || remap !== undefined;
-      if (!data.state.rebuildDepth && !spatialChanged) {
+      // R2.06: Split full spatial coverage rebuild (projection/clip/lightSize/deferral/WPO-config)
+      // from incremental per-page refcounted local deltas (caster motion, addition, removal).
+      const fullSpatialRebuild =
+        spatialKey !== this.submittedSpatialKey ||
+        data.state.fullInvalidate ||
+        data.state.pageQuantumChanged ||
+        data.state.wpoConfigChanged;
+      const incrementalSpatialDelta =
+        !fullSpatialRebuild && (data.state.rebuildDepth || data.state.rebuildDepthRange || remap !== undefined);
+      if (!data.state.rebuildDepth && !fullSpatialRebuild && !incrementalSpatialDelta) {
         (context.encoder as GPUCommandContext).diagnostics?.counterNotApplicable(
           "vsmDirtyPagesInvalidated",
           "Unchanged caster source: invalidation producer intentionally skipped"
@@ -540,7 +575,8 @@ export class VsmDepthBoundsPass {
 
       let spatialUniform: GPUBuffer | null = null;
       let spatialCoverage: GPUBuffer | null = null;
-      if (spatialChanged) {
+      let spatialCounts: GPUBuffer | null = null;
+      if (fullSpatialRebuild || incrementalSpatialDelta) {
         const spatialConstants = packVsmProjection(data.frame);
         const spatialWords = new Uint32Array(spatialConstants);
         const spatialFloats = new Float32Array(spatialConstants);
@@ -560,7 +596,14 @@ export class VsmDepthBoundsPass {
         spatialUniform = command.allocateTransientBuffer(GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, spatialConstants.byteLength);
         command.writeBuffer(spatialUniform, 0, spatialConstants, 0, spatialConstants.byteLength);
         spatialCoverage = resolved.get(spatial) as GPUBuffer;
-        command.clearBuffer(spatialCoverage);
+        spatialCounts = resolved.get(spatialCountsRes) as GPUBuffer;
+        if (fullSpatialRebuild) {
+          command.clearBuffer(spatialCoverage);
+          command.clearBuffer(spatialCounts);
+        } else if (deferral !== 0) {
+          // Incremental path preserves all refcounted bits; clear only the 8-byte receiver_farthest/unknown header.
+          command.clearBuffer(spatialCoverage, 4, 8);
+        }
       }
 
       const pass = beginNativeComputePass(command, 202, { label: "VSM/caster bounds & dirty slots" });
@@ -574,14 +617,15 @@ export class VsmDepthBoundsPass {
           pass.dispatchWorkgroups(1);
         }
       }
-      if (spatialChanged && spatialUniform !== null && spatialCoverage !== null) {
+      if (fullSpatialRebuild && spatialUniform !== null && spatialCoverage !== null && spatialCounts !== null) {
         const pipeline = this.spatialPipeline.requirePrepared();
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
           { binding: 0, resource: { buffer: spatialUniform } },
           { binding: 1, resource: { buffer: resolved.get(data.instances) as GPUBuffer } },
           { binding: 2, resource: { buffer: resolved.get(activeSlots) as GPUBuffer } },
-          { binding: 3, resource: { buffer: spatialCoverage } }
+          { binding: 3, resource: { buffer: spatialCoverage } },
+          { binding: 4, resource: { buffer: spatialCounts } }
         ] }));
         pass.dispatchWorkgroups(Math.max(1, Math.ceil(data.instanceCount / 64)));
         const publication = this.spatialPublication.requirePrepared();
@@ -592,6 +636,52 @@ export class VsmDepthBoundsPass {
         pass.dispatchWorkgroups(Math.ceil(Math.ceil(caps.virtualEntryCount / 32) / 64));
         data.resources.noteSpatialUpdate(command);
         command.onFinished.addOne(() => { this.submittedSpatialKey = spatialKey; });
+      } else if (incrementalSpatialDelta && spatialUniform !== null && spatialCoverage !== null && spatialCounts !== null) {
+        if (deferral !== 0) {
+          const rxPipe = this.spatialReceiverPipeline.requirePrepared();
+          pass.setPipeline(rxPipe);
+          pass.setBindGroup(0, this.device.createBindGroup({ layout: rxPipe.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: spatialUniform } },
+            { binding: 1, resource: { buffer: resolved.get(data.instances) as GPUBuffer } },
+            { binding: 2, resource: { buffer: resolved.get(activeSlots) as GPUBuffer } },
+            { binding: 3, resource: { buffer: spatialCoverage } }
+          ] }));
+          pass.dispatchWorkgroups(Math.max(1, Math.ceil(data.instanceCount / 64)));
+        }
+        const prepPipe = this.spatialPrepareDeltaPipeline.requirePrepared();
+        pass.setPipeline(prepPipe);
+        pass.setBindGroup(0, this.device.createBindGroup({ layout: prepPipe.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: spatialUniform } },
+          { binding: 3, resource: { buffer: spatialCoverage } },
+          { binding: 5, resource: { buffer: this.damages } },
+          { binding: 6, resource: { buffer: this.spatialDeltaIndirect } }
+        ] }));
+        pass.dispatchWorkgroups(1);
+        const countPipe = this.spatialDeltaCountsPipeline.requirePrepared();
+        pass.setPipeline(countPipe);
+        pass.setBindGroup(0, this.device.createBindGroup({ layout: countPipe.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: spatialUniform } },
+          { binding: 4, resource: { buffer: spatialCounts } },
+          { binding: 5, resource: { buffer: this.damages } }
+        ] }));
+        pass.dispatchWorkgroupsIndirect(this.spatialDeltaIndirect, 0);
+        const syncPipe = this.spatialDeltaSyncPipeline.requirePrepared();
+        pass.setPipeline(syncPipe);
+        pass.setBindGroup(0, this.device.createBindGroup({ layout: syncPipe.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: spatialUniform } },
+          { binding: 3, resource: { buffer: spatialCoverage } },
+          { binding: 4, resource: { buffer: spatialCounts } },
+          { binding: 5, resource: { buffer: this.damages } },
+          { binding: 7, resource: { buffer: data.resources.getBuffer("descriptorMutations")! } }
+        ] }));
+        pass.dispatchWorkgroupsIndirect(this.spatialDeltaIndirect, 0);
+        const publication = this.spatialPublication.requirePrepared();
+        pass.setPipeline(publication);
+        pass.setBindGroup(0, this.device.createBindGroup({ layout: publication.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: spatialUniform } }, { binding: 3, resource: { buffer: spatialCoverage } }
+        ] }));
+        pass.dispatchWorkgroupsIndirect(this.spatialDeltaIndirect, 16);
+        data.resources.noteSpatialDelta(command);
       }
       pass.setPipeline(this.dirtyPipeline.requirePrepared());
       pass.setBindGroup(
@@ -620,6 +710,7 @@ export class VsmDepthBoundsPass {
     produce.read(activeSlots);
     produce.write(mutation);
     produce.write(spatial);
+    produce.write(spatialCountsRes);
     produce.write(pages);
     produce.write(metas);
     produce.make_side_effect();
@@ -634,7 +725,8 @@ export class VsmDepthBoundsPass {
       this.sources,
       this.influences,
       this.damages,
-      this.dirtyConstants
+      this.dirtyConstants,
+      this.spatialDeltaIndirect
     ]) {
       this.accounting?.destroyedPhysical(buffer);
       buffer.destroy();
