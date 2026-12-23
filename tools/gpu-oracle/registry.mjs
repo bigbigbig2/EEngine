@@ -2081,6 +2081,17 @@ entry: "runPineMaterialGpu",
       "R2.02 K08 finite-stack closest-hit Lab: forced narrow stack (depth 1/2), near surface in later page behind overlapping decoys, multi-wave QueryHeader conservation, overflow negative controls, and inline :3139 / Core8 / shadow truncation checks."
   }),
   Object.freeze({
+    name: "r203-cold-page-isolation",
+    file: "engine/tests/oracle/r203-cold-page-isolation-gpu.mjs",
+    entry: "runR203ColdPageIsolationGpu",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 180000,
+    description:
+      "R2.03 Gate X K08 Lab: same 16,384-ray dump across 0%/10%/50%/100% cold ratios comparing permanent hot 36 B/tri cache (H) vs unified V5 direct-bank (U) vs off-page cold batch decode + cold continuation (C) with hardware GPU timestamps, serial ABBA, A/A noise bound, and exact arena peak bytes."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
