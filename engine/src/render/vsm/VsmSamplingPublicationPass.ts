@@ -34,15 +34,18 @@ export class VsmSamplingPublicationPass {
       this.pipeline.prepare(),
       this.initialize.prepare(),
       this.refresh.prepare(),
-      this.finish.prepare()
+      this.finish.prepare(),
+      this.auditDebt.prepare()
     ]);
   }
 
   private readonly layout: GPUBindGroupLayout;
+  private readonly auditLayout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
   private readonly initialize: PreparedComputePipeline;
   private readonly refresh: PreparedComputePipeline;
   private readonly finish: PreparedComputePipeline;
+  private readonly auditDebt: PreparedComputePipeline;
   private readonly groups = new GpuBindGroupCache();
   private destroyed = false;
   private readonly initializedEpochs = new WeakMap<GPUBuffer, number>();
@@ -61,7 +64,20 @@ export class VsmSamplingPublicationPass {
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
+    this.auditLayout = device.createBindGroupLayout({
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", minBindingSize: VSM_PROJECTION_CONSTANT_BYTES }
+        },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
+    const auditPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [this.auditLayout] });
     const module = device.createShaderModule({ code: VSM_SAMPLING_PUBLICATION_WGSL });
     this.pipeline = new PreparedComputePipeline(device, {
       label: "VSM/sampling descriptor publication",
@@ -84,6 +100,11 @@ export class VsmSamplingPublicationPass {
       label: "VSM/finish descriptor initialization",
       layout,
       compute: { module, entryPoint: "finish_initialization" }
+    });
+    this.auditDebt = new PreparedComputePipeline(device, {
+      label: "VSM/audit sampled debt",
+      layout: auditPipelineLayout,
+      compute: { module, entryPoint: "audit_sampled_debt" }
     });
     void device.lost.then(() => this.destroy());
   }
@@ -132,6 +153,15 @@ export class VsmSamplingPublicationPass {
     );
     let output = persistent;
     const spatial = graph.import_resource("VSM/descriptor spatial coverage", { kind: "imported" }, input.resources.getBuffer("spatialCoverage")!);
+    const requestedPagesBuf = input.resources.requestedPages ?? null;
+    const overflowCountersBuf = input.resources.overflowCounters ?? null;
+    const hasDebtAudit = requestedPagesBuf !== null && overflowCountersBuf !== null;
+    const requestedPagesRes = hasDebtAudit
+      ? graph.import_resource("VSM/debt audit requested pages", { kind: "imported" }, requestedPagesBuf)
+      : null;
+    const overflowCountersRes = hasDebtAudit
+      ? graph.import_resource("VSM/debt audit overflow counters", { kind: "imported" }, overflowCountersBuf)
+      : null;
     const publish = graph.add("VSM/sampling descriptor publication", input, (data, resources, context) => {
       if (this.destroyed) {
         throw new Error("VSM sampling publication was destroyed before encoding");
@@ -157,6 +187,7 @@ export class VsmSamplingPublicationPass {
       const descriptorBuffer = resources.get(output) as GPUBuffer;
       const epoch = data.resources.samplingDescriptorEpoch;
       const initialize = this.initializedEpochs.get(descriptorBuffer) !== epoch;
+      const wordGroups = Math.ceil(Math.ceil(count / 32) / 64);
       if (initialize) {
         pass.setPipeline(this.initialize.requirePrepared());
         pass.setBindGroup(0, group);
@@ -168,13 +199,27 @@ export class VsmSamplingPublicationPass {
       }
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(Math.ceil(Math.ceil(count / 32) / 64));
+      pass.dispatchWorkgroups(wordGroups);
       if (initialize) {
         pass.setPipeline(this.finish.requirePrepared());
         pass.dispatchWorkgroups(1);
         (context.encoder as GPUCommandContext).onFinished.addOne(() =>
           this.initializedEpochs.set(descriptorBuffer, epoch)
         );
+      }
+      if (requestedPagesRes !== null && overflowCountersRes !== null) {
+        const auditGroup = this.groups.create(this.device, {
+          layout: this.auditLayout,
+          entries: [
+            { binding: 0, resource: { buffer: resources.get(data.constants) as GPUBuffer } },
+            { binding: 2, resource: { buffer: descriptorBuffer } },
+            { binding: 5, resource: { buffer: resources.get(requestedPagesRes) as GPUBuffer } },
+            { binding: 6, resource: { buffer: resources.get(overflowCountersRes) as GPUBuffer } }
+          ]
+        });
+        pass.setPipeline(this.auditDebt.requirePrepared());
+        pass.setBindGroup(0, auditGroup);
+        pass.dispatchWorkgroups(wordGroups);
       }
       pass.end();
     });
@@ -183,7 +228,13 @@ export class VsmSamplingPublicationPass {
     publish.read(input.pageTable);
     // The version is an ordering product: never use allocation as content-ready.
     publish.read(input.contentVersion);
+    if (requestedPagesRes !== null) {
+      publish.read(requestedPagesRes);
+    }
     publish.write(input.mutations);
+    if (overflowCountersRes !== null) {
+      publish.write(overflowCountersRes);
+    }
     output = publish.write(persistent);
     if (input.target) {
       const target = input.target;

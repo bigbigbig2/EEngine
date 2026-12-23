@@ -9,7 +9,7 @@ import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { VsmGenerationState } from "./VsmGeneration.js";
-import type { VsmResources } from "./VsmResources.js";
+import { VSM_DEBT_RESET_BYTES, type VsmResources } from "./VsmResources.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { VSM_INVALIDATION_WGSL } from "../../shaders/vsm/vsm_invalidation.js";
 import { packVsmProjection, type VsmDirectionalFrameConstants } from "./VsmProjection.js";
@@ -121,9 +121,13 @@ export class VsmInvalidationPass {
         state.frameSerial
       ]);
       command.writeBuffer(generationBuffer, 0, header.buffer, 0, header.byteLength);
-      // Keep diagnostics frame-local while preserving the GPU-only control
-      // path. Allocation and caster passes overwrite their own ranges.
-      command.clearBuffer(overflowBuffer);
+      // Keep per-serial diagnostics frame-local while preserving generation-monotonic
+      // peaks [17..20] across frames; fullInvalidate clears the entire 256 B buffer.
+      if (state.fullInvalidate) {
+        command.clearBuffer(overflowBuffer);
+      } else {
+        command.clearBuffer(overflowBuffer, 0, VSM_DEBT_RESET_BYTES);
+      }
       command.clearBuffer(resources.get(contentResource) as GPUBuffer, 4, 4);
       if (state.fullInvalidate || state.pageQuantumChanged) {
         const packed = packVsmProjection(data.frame);

@@ -17,7 +17,7 @@ import { VSM_CULL_AUX_BUILD_WGSL } from "../../shaders/vsm/vsm_cull_aux.js";
 import { VSM_DEMAND_SCAN_WGSL } from "../../shaders/vsm/vsm_demand_scan.js";
 import { VSM_ADMISSION_WGSL } from "../../shaders/vsm/vsm_admission.js";
 import type { VsmAllocationFrame } from "./VsmResidency.js";
-import type { VsmResources, VsmBufferKey } from "./VsmResources.js";
+import { VSM_DEBT_RESET_BYTES, type VsmResources, type VsmBufferKey } from "./VsmResources.js";
 import type { VsmDirectionalFrameConstants } from "./VsmProjection.js";
 import {
   packVsmDirtyPageBudgets,
@@ -399,7 +399,9 @@ export class VsmAllocatePagesPass {
         );
         const reuseAdmission = owner.reusesDemand(command);
         if (!reuseAdmission) command.clearBuffer(owner.getBuffer("admissionStatistics")!);
-        command.clearBuffer(owner.overflowCounters!, 0, 16);
+        // R2.07: Strictly reset all per-serial telemetry/debt words [0..16] every frameSerial;
+        // words [17..20] hold generation-monotonic peaks cleared on fullInvalidate / epoch reset.
+        command.clearBuffer(owner.overflowCounters!, 0, VSM_DEBT_RESET_BYTES);
         const pass = beginNativeComputePass(command, 198, {
           label: "VSM/complete demand and ordered residency"
         });

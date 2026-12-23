@@ -346,6 +346,8 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
 
   var counts03 = vec4u(0u);
   var counts45 = vec2u(0u);
+  var lane_aged = 0u;
+  var lane_max_age = 0u;
   for (var word = begin; word < end; word++) {
     var dirty_bits = atomicLoad(&descriptor_mutations[dirty_word_offset() + word]);
     while (dirty_bits != 0u) {
@@ -355,22 +357,42 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       if (slot >= constants.control.z) { continue; }
 
       let tier = dirty_tier(slot);
-      if (tier < 6u && slot != oldest_selected) {
-        if (tier < 4u) {
-          counts03[tier]++;
-        } else if (tier == 4u) {
-          counts45.x++;
-        } else {
-          counts45.y++;
+      if (tier < 6u) {
+        let since = metas[slot].dirty_since;
+        if (since != 0u && since < constants.dimensions.w) {
+          lane_aged++;
+          lane_max_age = max(lane_max_age, constants.dimensions.w - since);
+        }
+        if (slot != oldest_selected) {
+          if (tier < 4u) {
+            counts03[tier]++;
+          } else if (tier == 4u) {
+            counts45.x++;
+          } else {
+            counts45.y++;
+          }
         }
       }
     }
   }
 
   let base03 = scan_lanes(lane, counts03);
-  let total03 = prefix[63];
+  let total03 = workgroupUniformLoad(&prefix[63]);
   let base45 = scan_lanes_extra(lane, counts45);
-  let total45 = prefix_extra[63];
+  let total45 = workgroupUniformLoad(&prefix_extra[63]);
+  // Reduce aged count (sum) and max age across all 64 lanes into prefix[0].xy.
+  prefix[lane] = vec4u(lane_aged, lane_max_age, 0u, 0u);
+  workgroupBarrier();
+  for (var stride = 32u; stride > 0u; stride /= 2u) {
+    if (lane < stride) {
+      let other = prefix[lane + stride].xy;
+      let cur = prefix[lane].xy;
+      prefix[lane] = vec4u(cur.x + other.x, max(cur.y, other.y), 0u, 0u);
+    }
+    workgroupBarrier();
+  }
+  let total_aged = prefix[0].x;
+  let max_dirty_age = prefix[0].y;
   let total_dirty = total03.x + total03.y + total03.z + total03.w + total45.x + total45.y + reserved;
 
   // Low 16 bits = static-dirty cap; high 16 bits (when nonzero) = total cap in
@@ -488,6 +510,8 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       } else {
         pages[slot_meta.virtual_page].flags = entry.flags & ~4u;
         metas[slot].flags = slot_meta.flags & ~4u;
+        // R2.07: Ensure deferred unwritten dirty pages publish VSM_QUERY_DIRTY (never stale valid).
+        vsm_mark_descriptor(slot_meta.virtual_page);
       }
     }
   }
@@ -497,104 +521,128 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   // admitting >= 1 page for forward progress. Zero CPU readback, zero extra passes.
   workgroupBarrier();
   let max_tris = constants.budget.x;
-  if (lane == 0u && total_selected > 0u) {
+  if (lane == 0u) {
     var kept = total_selected;
-    if (max_tris > 0u && total_selected > 1u) {
-      let default_tris = max(1u, constants.budget.y);
-      var static_avg = default_tris;
-      if (raster_status.static_dirty_pages > 0u && raster_status.static_triangles > 0u) {
-        static_avg = clamp(raster_status.static_triangles / raster_status.static_dirty_pages, 512u, max_tris);
-      } else if (raster_status.dirty_count > 0u && (raster_status.incidences > 0u || raster_status.incidence_high > 0u)) {
-        let approx_total = select(raster_status.incidences, 0xffffffffu, raster_status.incidence_high > 0u);
-        static_avg = clamp(approx_total / raster_status.dirty_count, 512u, max_tris);
-      }
-      var dynamic_avg = max(256u, static_avg / 4u);
-      if (raster_status.dynamic_only_pages > 0u && raster_status.dynamic_triangles > 0u) {
-        dynamic_avg = clamp(raster_status.dynamic_triangles / raster_status.dynamic_only_pages, 256u, max_tris);
-      }
-      var accum_tris = 0u;
-      kept = 0u;
-      for (var i = 0u; i < total_selected; i++) {
-        let rec = allocation.records[i];
-        let is_dyn_only = (rec.flags & 32u) != 0u;
-        let is_coarse = (rec.flags & 16u) != 0u;
-        let page_tris = select(select(static_avg, static_avg * 2u, is_coarse), dynamic_avg, is_dyn_only);
-        if (i > 0u && accum_tris + page_tris > max_tris) {
-          break;
+    if (total_selected > 0u) {
+      if (max_tris > 0u && total_selected > 1u) {
+        let default_tris = max(1u, constants.budget.y);
+        var static_avg = default_tris;
+        if (raster_status.static_dirty_pages > 0u && raster_status.static_triangles > 0u) {
+          static_avg = clamp(raster_status.static_triangles / raster_status.static_dirty_pages, 512u, max_tris);
+        } else if (raster_status.dirty_count > 0u && (raster_status.incidences > 0u || raster_status.incidence_high > 0u)) {
+          let approx_total = select(raster_status.incidences, 0xffffffffu, raster_status.incidence_high > 0u);
+          static_avg = clamp(approx_total / raster_status.dirty_count, 512u, max_tris);
         }
-        accum_tris += page_tris;
-        kept = i + 1u;
-      }
-      if (kept < total_selected) {
-        for (var j = kept; j < total_selected; j++) {
-          let drop = allocation.records[j];
-          pages[drop.virtual_page].flags = pages[drop.virtual_page].flags & ~4u;
-          metas[drop.slot].flags = metas[drop.slot].flags & ~4u;
+        var dynamic_avg = max(256u, static_avg / 4u);
+        if (raster_status.dynamic_only_pages > 0u && raster_status.dynamic_triangles > 0u) {
+          dynamic_avg = clamp(raster_status.dynamic_triangles / raster_status.dynamic_only_pages, 256u, max_tris);
         }
-        allocation.written = kept;
-        indirect[${VSM_RESIDENCY_INDIRECT.dirtyCommit / 4}] = (kept + 63u) / 64u;
-        atomicStore(&telemetry[7], total_dirty - kept);
+        var accum_tris = 0u;
+        kept = 0u;
+        for (var i = 0u; i < total_selected; i++) {
+          let rec = allocation.records[i];
+          let is_dyn_only = (rec.flags & 32u) != 0u;
+          let is_coarse = (rec.flags & 16u) != 0u;
+          let page_tris = select(select(static_avg, static_avg * 2u, is_coarse), dynamic_avg, is_dyn_only);
+          if (i > 0u && accum_tris + page_tris > max_tris) {
+            break;
+          }
+          accum_tris += page_tris;
+          kept = i + 1u;
+        }
+        if (kept < total_selected) {
+          for (var j = kept; j < total_selected; j++) {
+            let drop = allocation.records[j];
+            pages[drop.virtual_page].flags = pages[drop.virtual_page].flags & ~4u;
+            metas[drop.slot].flags = metas[drop.slot].flags & ~4u;
+            // R2.07: Re-mark truncated dirty pages so descriptor publication revokes any stale valid bit.
+            vsm_mark_descriptor(drop.virtual_page);
+          }
+          allocation.written = kept;
+          indirect[${VSM_RESIDENCY_INDIRECT.dirtyCommit / 4}] = (kept + 63u) / 64u;
+        }
+      }
+
+      // Card H2 (VSM 2.0): On-demand paired composite_slot allocation inside the single physical pool
+      // when separated static/dynamic WPO caching is active (0 extra atlas texture, 1 slot for static pages).
+      let comp_base = constants.control.z;
+      let comp_end = constants.budget.z;
+      if (comp_end > comp_base) {
+        for (var i = 0u; i < kept; i++) {
+          let rec = allocation.records[i];
+          let vp = rec.virtual_page;
+          let existing_p1 = pages[vp].fallback_mip >> 16u;
+          var comp_slot = VSM_INVALID_SLOT;
+          if (existing_p1 != 0u) {
+            let cand = existing_p1 - 1u;
+            if (cand >= comp_base && cand < comp_end &&
+                metas[cand].virtual_page == vp &&
+                metas[cand].generation == constants.control.x &&
+                (metas[cand].flags & 9u) == 9u) {
+              comp_slot = cand;
+            }
+          }
+          if (comp_slot == VSM_INVALID_SLOT) {
+            var best_slot = comp_base;
+            var best_age = 0xffffffffu;
+            for (var cs = comp_base; cs < comp_end; cs++) {
+              let cm = metas[cs];
+              if ((cm.flags & 9u) != 9u || cm.generation != constants.control.x) {
+                best_slot = cs;
+                break;
+              }
+              if (cm.last_visited < best_age) {
+                best_age = cm.last_visited;
+                best_slot = cs;
+              }
+            }
+            let prev_meta = metas[best_slot];
+            if ((prev_meta.flags & 9u) == 9u && prev_meta.virtual_page < constants.dimensions.z &&
+                prev_meta.virtual_page != vp) {
+              let prev_vp = prev_meta.virtual_page;
+              if ((pages[prev_vp].fallback_mip >> 16u) == best_slot + 1u) {
+                pages[prev_vp].fallback_mip = pages[prev_vp].fallback_mip & 0xffffu;
+                vsm_mark_descriptor(prev_vp);
+              }
+            }
+            comp_slot = best_slot;
+          }
+          metas[comp_slot] = VsmMetaEntry(
+            vp,
+            pages[vp].mip,
+            constants.dimensions.w,
+            9u | 128u,
+            constants.control.x,
+            comp_slot,
+            0u,
+            0u
+          );
+          pages[vp].fallback_mip = (pages[vp].fallback_mip & 0xffffu) | ((comp_slot + 1u) << 16u);
+          allocation.records[i].flags = (rec.flags & 0xffffu) | ((comp_slot + 1u) << 16u);
+        }
       }
     }
 
-    // Card H2 (VSM 2.0): On-demand paired composite_slot allocation inside the single physical pool
-    // when separated static/dynamic WPO caching is active (0 extra atlas texture, 1 slot for static pages).
-    let comp_base = constants.control.z;
-    let comp_end = constants.budget.z;
-    if (comp_end > comp_base) {
-      for (var i = 0u; i < kept; i++) {
-        let rec = allocation.records[i];
-        let vp = rec.virtual_page;
-        let existing_p1 = pages[vp].fallback_mip >> 16u;
-        var comp_slot = VSM_INVALID_SLOT;
-        if (existing_p1 != 0u) {
-          let cand = existing_p1 - 1u;
-          if (cand >= comp_base && cand < comp_end &&
-              metas[cand].virtual_page == vp &&
-              metas[cand].generation == constants.control.x &&
-              (metas[cand].flags & 9u) == 9u) {
-            comp_slot = cand;
-          }
-        }
-        if (comp_slot == VSM_INVALID_SLOT) {
-          var best_slot = comp_base;
-          var best_age = 0xffffffffu;
-          for (var cs = comp_base; cs < comp_end; cs++) {
-            let cm = metas[cs];
-            if ((cm.flags & 9u) != 9u || cm.generation != constants.control.x) {
-              best_slot = cs;
-              break;
-            }
-            if (cm.last_visited < best_age) {
-              best_age = cm.last_visited;
-              best_slot = cs;
-            }
-          }
-          let prev_meta = metas[best_slot];
-          if ((prev_meta.flags & 9u) == 9u && prev_meta.virtual_page < constants.dimensions.z &&
-              prev_meta.virtual_page != vp) {
-            let prev_vp = prev_meta.virtual_page;
-            if ((pages[prev_vp].fallback_mip >> 16u) == best_slot + 1u) {
-              pages[prev_vp].fallback_mip = pages[prev_vp].fallback_mip & 0xffffu;
-              vsm_mark_descriptor(prev_vp);
-            }
-          }
-          comp_slot = best_slot;
-        }
-        metas[comp_slot] = VsmMetaEntry(
-          vp,
-          pages[vp].mip,
-          constants.dimensions.w,
-          9u | 128u,
-          constants.control.x,
-          comp_slot,
-          0u,
-          0u
-        );
-        pages[vp].fallback_mip = (pages[vp].fallback_mip & 0xffffu) | ((comp_slot + 1u) << 16u);
-        allocation.records[i].flags = (rec.flags & 0xffffu) | ((comp_slot + 1u) << 16u);
+    // R2.07: Real per-serial debt telemetry (always stamped, even on static 0-dirty frames).
+    var continuation = 0u;
+    for (var i = 0u; i < kept; i++) {
+      let since = metas[allocation.records[i].slot].dirty_since;
+      if (since != 0u && since < constants.dimensions.w) {
+        continuation++;
       }
     }
+    let pending = total_dirty - kept;
+    atomicStore(&telemetry[7], pending);
+    atomicStore(&telemetry[8], constants.dimensions.w);
+    atomicStore(&telemetry[9], total_dirty);
+    atomicStore(&telemetry[10], kept);
+    atomicStore(&telemetry[11], total_aged);
+    atomicStore(&telemetry[12], max_dirty_age);
+    atomicStore(&telemetry[13], continuation);
+    atomicStore(&telemetry[16], constants.control.x);
+    atomicMax(&telemetry[17], total_dirty);
+    atomicMax(&telemetry[18], pending);
+    atomicMax(&telemetry[19], max_dirty_age);
   }
 }
 `;

@@ -34,11 +34,56 @@ export type VsmBufferKey =
   | "vsmCullAux";
 let nextContentNamespace = 1;
 
+/**
+ * R2.07 Directional VSM per-serial debt telemetry ABI inside `overflowCounters` (256 B = 64 u32).
+ * Words [0..16] (68 B = VSM_DEBT_RESET_BYTES) strictly reset on every frameSerial.
+ * Words [17..20] hold generation-monotonic peaks, reset on fullInvalidate / clearForDeviceEpoch.
+ */
+export const VSM_DEBT_TELEMETRY_WORDS = Object.freeze({
+  missOverflow: 0,
+  evictions: 1,
+  touches: 2,
+  coarseFailures: 3,
+  pending: 7,
+  frameSerial: 8,
+  demand: 9,
+  issued: 10,
+  aged: 11,
+  maxAge: 12,
+  continuation: 13,
+  sampledMissing: 14,
+  sampledUnresolved: 15,
+  generation: 16,
+  peakDemand: 17,
+  peakPending: 18,
+  peakAge: 19,
+  peakSampledMissing: 20
+} as const);
+
+export const VSM_DEBT_RESET_BYTES = 17 * 4;
+
 /** GPU-resident diagnostic locations. Consumers must not map them to steer work. */
 export interface VsmDiagnostics {
   readonly generation: GPUBuffer;
   readonly pageDemand: Readonly<{ buffer: GPUBuffer; byteOffset: number }>;
   readonly allocationFailure: Readonly<{ buffer: GPUBuffer; byteOffset: number }>;
+  readonly debt: Readonly<{
+    buffer: GPUBuffer;
+    frameSerialByteOffset: number;
+    demandByteOffset: number;
+    issuedByteOffset: number;
+    pendingByteOffset: number;
+    agedByteOffset: number;
+    maxAgeByteOffset: number;
+    continuationByteOffset: number;
+    sampledMissingByteOffset: number;
+    sampledUnresolvedByteOffset: number;
+    generationByteOffset: number;
+    peakDemandByteOffset: number;
+    peakPendingByteOffset: number;
+    peakAgeByteOffset: number;
+    peakSampledMissingByteOffset: number;
+  }>;
   readonly dirtyPages: Readonly<{
     buffer: GPUBuffer;
     byteOffset: number;
@@ -83,6 +128,8 @@ export class VsmResources {
   private _partitionEpoch = 0;
   private readonly buffers = new Map<VsmBufferKey, GPUBuffer>();
   private destroyed = false;
+  private retired = false;
+  private pendingRetirement: Promise<void> | null = null;
   private readonly demandReuse = new WeakMap<object, boolean>();
   private readonly spatialUpdates = new WeakSet<object>();
   private readonly spatialDeltas = new WeakSet<object>();
@@ -395,9 +442,26 @@ export class VsmResources {
     return Object.freeze({
       generation,
       pageDemand: Object.freeze({ buffer: pageDemand, byteOffset: 0 }),
-      // Allocation words: fine/coarse misses, evictions, touches, coarse failures.
-      // Caster/raster occupy words 4..5. Query counters are not produced.
+      // Allocation words: [0..3] fine/coarse misses, evictions, touches, coarse failures.
+      // Word 7: pending unwritten dirty pages. Words [8..16]: per-serial debt telemetry; [17..20]: peaks.
       allocationFailure: Object.freeze({ buffer: allocationFailure, byteOffset: 0 }),
+      debt: Object.freeze({
+        buffer: allocationFailure,
+        frameSerialByteOffset: VSM_DEBT_TELEMETRY_WORDS.frameSerial * 4,
+        demandByteOffset: VSM_DEBT_TELEMETRY_WORDS.demand * 4,
+        issuedByteOffset: VSM_DEBT_TELEMETRY_WORDS.issued * 4,
+        pendingByteOffset: VSM_DEBT_TELEMETRY_WORDS.pending * 4,
+        agedByteOffset: VSM_DEBT_TELEMETRY_WORDS.aged * 4,
+        maxAgeByteOffset: VSM_DEBT_TELEMETRY_WORDS.maxAge * 4,
+        continuationByteOffset: VSM_DEBT_TELEMETRY_WORDS.continuation * 4,
+        sampledMissingByteOffset: VSM_DEBT_TELEMETRY_WORDS.sampledMissing * 4,
+        sampledUnresolvedByteOffset: VSM_DEBT_TELEMETRY_WORDS.sampledUnresolved * 4,
+        generationByteOffset: VSM_DEBT_TELEMETRY_WORDS.generation * 4,
+        peakDemandByteOffset: VSM_DEBT_TELEMETRY_WORDS.peakDemand * 4,
+        peakPendingByteOffset: VSM_DEBT_TELEMETRY_WORDS.peakPending * 4,
+        peakAgeByteOffset: VSM_DEBT_TELEMETRY_WORDS.peakAge * 4,
+        peakSampledMissingByteOffset: VSM_DEBT_TELEMETRY_WORDS.peakSampledMissing * 4
+      }),
       dirtyPages: Object.freeze({
         buffer: dirtyPages,
         byteOffset: 16,
@@ -470,9 +534,35 @@ export class VsmResources {
     buffer.unmap();
   }
 
+  get isRetired(): boolean {
+    return this.retired;
+  }
+
+  get isDestroyed(): boolean {
+    return this.destroyed;
+  }
+
+  /** Fence-safe retirement: retains GPU backing buffers and atlas until `fence` settles. */
+  retireAfterFence(fence: Promise<void>): Promise<void> {
+    this.retired = true;
+    if (this.destroyed) {
+      return Promise.resolve();
+    }
+    if (this.pendingRetirement !== null) {
+      return this.pendingRetirement;
+    }
+    this.pendingRetirement = Promise.resolve(fence)
+      .catch(() => undefined)
+      .then(() => {
+        this.destroy();
+      });
+    return this.pendingRetirement;
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.retired = true;
     this.accounting?.destroyedPhysical(this.atlasDepth);
     this.atlasDepth?.destroy();
     for (const buffer of this.buffers.values()) {

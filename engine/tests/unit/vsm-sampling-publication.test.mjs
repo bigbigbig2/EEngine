@@ -217,7 +217,7 @@ test("R2.06 VsmGeneration separates projection/coverage/content epochs and VsmSa
   assert.equal(sRemap.pageQuantumChanged, true);
   assert.equal(sRemap.coverageEpoch, sMove.coverageEpoch + 1);
 
-  // VsmSamplingPublicationPass compiles 4 production PSOs (0 legacy dirty PSOs) and skips 1542-WG full refresh on incremental delta
+  // VsmSamplingPublicationPass compiles 5 production PSOs (0 legacy dirty PSOs, +R2.07 audit_sampled_debt) and skips 1542-WG full refresh on incremental delta
   const createdLabels = [];
   const f = fixture();
   const origCreate = f.device.createComputePipelineAsync;
@@ -227,10 +227,33 @@ test("R2.06 VsmGeneration separates projection/coverage/content epochs and VsmSa
   };
   const owner = new VsmSamplingPublicationPass(f.device);
   await owner.preparePipelines();
-  assert.equal(createdLabels.length, 4, "must compile only 4 production PSOs without legacy dirty variants");
+  assert.equal(createdLabels.length, 5, "must compile only 5 production PSOs without legacy dirty variants");
   assert.equal(createdLabels.some((l) => /legacy/i.test(l)), false, "no legacy dirty PSOs remain");
+  assert.equal(createdLabels.some((l) => /audit sampled debt/i.test(l)), true, "R2.07 sampled debt audit PSO prepared");
   owner.addToGraph(f.graph, f.input);
   f.encode().submit();
   assert.deepEqual(f.encode().dispatches, [49]);
+  owner.destroy();
+});
+
+test("R2.07 sampling publication deletes stale dirty-valid reuse and audits sampled debt when requested/overflow buffers exist", async () => {
+  const { VSM_SAMPLING_PUBLICATION_WGSL } = await import(
+    "../../.test-dist/shaders/vsm/vsm_sampling_publication.js"
+  );
+  assert.doesNotMatch(VSM_SAMPLING_PUBLICATION_WGSL, /retain_committed_dirty/u, "unwritten dirty pages must never retain stale valid bits");
+  assert.match(VSM_SAMPLING_PUBLICATION_WGSL, /entry\.reserved_0\s*==\s*0u/u);
+  assert.match(VSM_SAMPLING_PUBLICATION_WGSL, /fn audit_sampled_debt/u);
+
+  const f = fixture();
+  f.resources.requestedPages = { size: 16384 };
+  f.resources.overflowCounters = { size: 256 };
+  const owner = new VsmSamplingPublicationPass(f.device);
+  await owner.preparePipelines();
+  owner.addToGraph(f.graph, f.input);
+  assert.equal(f.imports.length, 4, "imports requestedPages and overflowCounters for post-commit debt audit");
+  const initRun = f.encode();
+  assert.deepEqual(initRun.dispatches, [1542, 49, 1, 49], "initialization publishes then runs audit_sampled_debt");
+  initRun.submit();
+  assert.deepEqual(f.encode().dispatches, [49, 49], "steady frame updates mutated descriptors then runs audit_sampled_debt");
   owner.destroy();
 });

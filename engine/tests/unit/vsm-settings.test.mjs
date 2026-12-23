@@ -221,3 +221,101 @@ test("sunDirectionHysteresisRad snaps sub-threshold sun drift without invalidati
   assert.equal(s2.fullInvalidate, true);
   owner.commit(s2);
 });
+
+test("R2.07 VsmResources exposes per-serial debt ABI and enforces fence-safe retirement", async () => {
+  const { VsmResources, VSM_DEBT_TELEMETRY_WORDS, VSM_DEBT_RESET_BYTES } = await import(
+    "../../.test-dist/render/vsm/VsmResources.js"
+  );
+  assert.equal(VSM_DEBT_RESET_BYTES, 68);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.pending, 7);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.frameSerial, 8);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.demand, 9);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.issued, 10);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.aged, 11);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.maxAge, 12);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.continuation, 13);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.sampledMissing, 14);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.sampledUnresolved, 15);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.generation, 16);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.peakDemand, 17);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.peakPending, 18);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.peakAge, 19);
+  assert.equal(VSM_DEBT_TELEMETRY_WORDS.peakSampledMissing, 20);
+
+  // Fence-safe retirement test with a mock device: GPU resources must remain alive until fence settles.
+  globalThis.GPUTextureUsage ??= { RENDER_ATTACHMENT: 16, TEXTURE_BINDING: 4 };
+  globalThis.GPUBufferUsage ??= { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4, UNIFORM: 64, INDIRECT: 256 };
+  let destroyedCount = 0;
+  const mockDevice = {
+    createTexture: () => ({
+      width: 512,
+      height: 512,
+      createView: () => ({}),
+      destroy: () => { destroyedCount++; }
+    }),
+    createBuffer: ({ size }) => {
+      const ab = new ArrayBuffer(size);
+      return {
+        size,
+        getMappedRange: () => ab,
+        unmap: () => {},
+        destroy: () => { destroyedCount++; }
+      };
+    }
+  };
+  const caps = {
+    profile: "vsm-directional-high",
+    clipLevels: 2,
+    virtualPagesPerAxis: 16,
+    pageSize: 64,
+    border: 4,
+    atlasPagesPerAxis: 8,
+    atlasWidth: 512,
+    atlasHeight: 512,
+    atlasDimension: 512,
+    residentSlots: 64,
+    coarseReservedSlots: 8,
+    localReservedSlots: 0,
+    sunSlotsWhenLocalActive: 64,
+    dynamicCompositeReservedSlots: 0,
+    virtualEntryCount: 520,
+    pageTableBytes: 520 * 48,
+    metaTableBytes: 64 * 32,
+    demandCapacity: 64,
+    demandBytes: 16 + 64 * 16,
+    allocationBytes: 16 + 64 * 32,
+    requestedPagesBytes: Math.ceil(520 / 32) * 4,
+    receiverPriorityBytes: 520 * 4,
+    demandWordsBytes: 256,
+    demandScanBytes: 1024,
+    slotCandidatesBytes: 16 + 64 * 4,
+    cullAuxLayout: {
+      hpbOffsetWords: 0,
+      dilatedMaskOffsetWords: 64,
+      dilatedDepthOffsetWords: 128,
+      pageHzbOffsetWords: 192,
+      totalBytes: 1024
+    },
+    limits: { maxStorageBufferBindingSize: 1 << 27, maxBufferSize: 1 << 28 }
+  };
+  const res = VsmResources.create(mockDevice, caps);
+  const diag = res.diagnostics();
+  assert.ok(diag && diag.debt);
+  assert.equal(diag.debt.frameSerialByteOffset, 32);
+  assert.equal(diag.debt.sampledMissingByteOffset, 56);
+  assert.equal(diag.debt.peakSampledMissingByteOffset, 80);
+
+  let releaseFence;
+  const fence = new Promise((r) => { releaseFence = r; });
+  const retired = res.retireAfterFence(fence);
+  assert.equal(res.isRetired, true);
+  assert.equal(res.isDestroyed, false);
+  assert.equal(destroyedCount, 0, "old VSM pages/buffers must stay alive while GPU fence is pending");
+  releaseFence();
+  await retired;
+  assert.equal(res.isDestroyed, true);
+  assert.ok(destroyedCount > 10, "old VSM pages/buffers destroyed once GPU fence settles");
+  const afterCount = destroyedCount;
+  res.destroy();
+  assert.equal(destroyedCount, afterCount, "double destroy is idempotent");
+});
