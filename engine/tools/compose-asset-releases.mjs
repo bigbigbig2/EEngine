@@ -104,7 +104,8 @@ export async function composeAssetReleases(inputs, output, extras = {}) {
           "image",
           "image-product",
           "exact-alpha",
-          "mesh-sdf"
+          "mesh-sdf",
+          "sw-omm-n3"
         ].includes(row.kind)
       )
         continue;

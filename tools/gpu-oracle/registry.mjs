@@ -2014,6 +2014,21 @@ entry: "runPineMaterialGpu",
       "R0.19 K04 first-frame lossless sparse closure pool gate: closed 0 B tax, 0 B Slab 2 when absent, 100% Slab 1 + Slab 2 + multi-bin mixed + HW/SW merge dense per-pixel parity, >65,535 tile list 2D indirect dispatch bounds, and production Renderer Frame-1 full-screen extended coverage."
   }),
   Object.freeze({
+    name: "r107-omm-sidecar",
+    file: "engine/tests/oracle/r107-omm-sidecar-gpu.mjs",
+    entry: "runR107OmmSidecarGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/",
+      ".local/validation/R1.07/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "R1.07 K06 + cooked-release Lab oracle: real sw-omm-n3 sidecar Wave-0 transparent skip & Unknown exact Native coverage fallback across multi-meshlet CLOD, KHR_texture_transform, UV1, address modes, mirrored handedness, wrong-generation rejection, and browser V7-not-sidecar negative controls."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

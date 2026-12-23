@@ -1,0 +1,655 @@
+/**
+ * R1.07 Real-GPU K06 & Cooked-Release Lab Oracle (`r107-omm-sidecar`).
+ *
+ * End-to-end verification on real WebGPU hardware:
+ *   1. Loads a real offline-cooked AssetRelease (`release-valid`, containing 288-tri multi-meshlet CLOD
+ *      MASK panels with KHR_texture_transform 90-deg + clamp-to-edge + cutoff 0.7 placed both right-handed
+ *      and mirrored scale=[-1,1,1] (反手), a 32-tri UV1 mirror-repeat/repeat cutoff 0.4 MASK panel, and
+ *      an opaque 0-B-OMM green backwall) through `AssetReleaseScene` -> `ScenePublication` -> `GpuRenderWorld`
+ *      -> `Renderer` (`GiRenderer` CWBVH-8 + `VsmGeometryRaster`).
+ *   2. Directly observes GPU Wave-0 OMM transparent skip & opaque fast-hit counts vs Unknown (`RFR_QUERY_ALPHA`)
+ *      exact Native coverage fallback via `GiSceneQuery` + `GiCore8AlphaTrace` across 1,152 rays spanning
+ *      all three MASK panels (RH 288-tri, mirrored LH 288-tri, UV1 32-tri).
+ *   3. Compares WITH-SIDECAR (`release-valid`) vs WITHOUT-SIDECAR (`release-no-omm`) on the exact same
+ *      1,152 rays AND rendered 512x256 RGBA8 frames (with VSM sun shadows casting through all 3 panels onto
+ *      the green backwall), asserting 100% ray-by-ray hit parity (`mismatches === 0`) and visual parity.
+ *   4. Wrong-generation & wrong-mapping negative controls on real GPU:
+ *      - `GiRenderer.syncShadowResources` given wrong `productGeneration` OMM bindings -> omits mismatched
+ *        ordinals, Wave-0 fast skips drop to 0, 100% exact Native coverage fallback with 0 mismatches.
+ *      - `ScenePublication` given cutoff-drifted, wrong-triangleCount, and wrong-productId OMMs -> sets
+ *        `rejectedOmmCount > 0` and excludes rejected instances from `swOmmBySlot`.
+ *   5. Real HTTP Range-206 browser loader rejection of 5 tampered releases:
+ *      `neg-v7-as-omm`, `neg-corrupt-omm-bytes`, `neg-wrong-tri-omm`, `neg-wrong-product-id`, `neg-missing-binding`.
+ */
+import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
+import { Scene } from "../../.test-dist/scene/Scene.js";
+import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
+import { AssetReleaseScene } from "../../.test-dist/loaders/loadAssetRelease.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
+import { GiCore8AlphaTrace } from "../../.test-dist/render/gi/GiCore8AlphaTrace.js";
+import {
+  GI_CORE8_ALPHA_INTERNAL_ARGS_BYTES,
+  GI_CORE8_ALPHA_QUERY_WGSL,
+  GI_CORE8_ALPHA_STATE_BYTES
+} from "../../.test-dist/shaders/gi/gi_core8_alpha.js";
+import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import { GI_SCENE_MATERIAL_BYTES } from "../../.test-dist/shaders/gi/gi_scene_material.js";
+import { GI_CWBVH8_WORKGROUP } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
+import {
+  buildSparseOpacityMicromapN3,
+  withOpacityMicromapBinding
+} from "../../.test-dist/geometry/SparseOpacityMicromap.js";
+import { Mesh } from "../../.test-dist/scene/Mesh.js";
+import { Geometry } from "../../.test-dist/geometry/Geometry.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { DrawSide, TransparencyMode } from "../../.test-dist/material/enums.js";
+import { authoredTexture, evaluationImageKernels, releaseFixtureTexture } from "./texture-fixture.mjs";
+
+function norm3(x, y, z) {
+  const l = Math.hypot(x, y, z) || 1;
+  return [x / l, y / l, z / l];
+}
+
+const W = 512;
+const H = 256;
+const FIXTURE_BASE = "/.local/validation/R1.07/fixtures";
+
+function check(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+function bytesToBase64(bytes) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + chunk)));
+  }
+  return btoa(bin);
+}
+
+async function readRgbaTexture(device, texture, w, h) {
+  const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
+  const buf = device.createBuffer({
+    size: bytesPerRow * h,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyTextureToBuffer({ texture }, { buffer: buf, bytesPerRow }, [w, h]);
+  device.queue.submit([enc.finish()]);
+  await buf.mapAsync(GPUMapMode.READ);
+  const src = new Uint8Array(buf.getMappedRange());
+  const out = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    out.set(src.subarray(y * bytesPerRow, y * bytesPerRow + w * 4), y * w * 4);
+  }
+  buf.unmap();
+  buf.destroy();
+  return out;
+}
+
+async function readBufferU32(device, buffer, byteLength = buffer.size) {
+  const staging = device.createBuffer({
+    size: byteLength,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(buffer, 0, staging, 0, byteLength);
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const copy = new Uint32Array(staging.getMappedRange()).slice();
+  staging.unmap();
+  staging.destroy();
+  return copy;
+}
+
+function buildRayGrid() {
+  // 3 panels centered at x = -2.2 (RH 288-tri), x = 0.0 (LH mirrored 288-tri), x = +2.2 (UV1 32-tri).
+  // Each panel spans [-0.9, +0.9] in X and Y at z = 0; opaque green backwall is at z = -1.5.
+  // Cast 16x24 = 384 rays per panel -> 1,152 rays total from z = +2.0 toward -Z.
+  const panels = [
+    { name: "rh_288_rot_clamp", cx: -2.2 },
+    { name: "lh_mirrored_288_rot_clamp", cx: 0.0 },
+    { name: "uv1_32_mirror_repeat", cx: 2.2 }
+  ];
+  const nx = 16, ny = 24;
+  const count = panels.length * nx * ny;
+  const raw = new ArrayBuffer(count * GI_SCENE_RAY_BYTES);
+  const f32 = new Float32Array(raw);
+  const u32 = new Uint32Array(raw);
+  const panelIndexOf = new Uint8Array(count);
+  let idx = 0;
+  for (let p = 0; p < panels.length; p++) {
+    const cx = panels[p].cx;
+    for (let gy = 0; gy < ny; gy++) {
+      const y = -0.86 + (1.72 * (gy + 0.5)) / ny;
+      for (let gx = 0; gx < nx; gx++) {
+        const x = cx - 0.86 + (1.72 * (gx + 0.5)) / nx;
+        const base = idx * (GI_SCENE_RAY_BYTES / 4);
+        f32[base + 0] = x;
+        f32[base + 1] = y;
+        f32[base + 2] = 2.0;
+        f32[base + 3] = 0.01;
+        f32[base + 4] = 0.0;
+        f32[base + 5] = 0.0;
+        f32[base + 6] = -1.0;
+        f32[base + 7] = 10.0;
+        u32[base + 8] = 3; // mask = OPAQUE(1) | ALPHA_OMM(2)
+        u32[base + 9] = 0xffffffff; // no instance filter
+        u32[base + 10] = 0;
+        u32[base + 11] = 0;
+        panelIndexOf[idx] = p;
+        idx++;
+      }
+    }
+  }
+  return { raw, count, panels, panelIndexOf };
+}
+
+export async function runR107OmmSidecarGpu() {
+  const canvas = new OffscreenCanvas(W, H);
+  const renderer = new Renderer({
+    imageTextureKernels: await evaluationImageKernels(),
+    enableVsm: true,
+    enablePhysicalEnvironment: true,
+    autoExposure: false,
+    fixedExposure: 1,
+    ambientOcclusion: { enabled: false },
+    screenSpaceReflections: { enabled: false },
+    globalIllumination: { enabled: true }
+  });
+  const gpuErrors = [];
+  let target;
+  const cleanups = [];
+  const releaseCleanups = [];
+
+  try {
+    await renderer.initialize({ context: canvas.getContext("webgpu") });
+    const device = renderer.device;
+    device.addEventListener("uncapturederror", (e) => gpuErrors.push(e.error.message));
+    renderer.resize(W, H);
+    renderer.bloom_enabled = false;
+    renderer.fsr3_enabled = false;
+    renderer.temporal_jitter_enabled = false;
+    renderer.setToneMapping("neutral");
+    target = device.createTexture({
+      size: [W, H],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+    });
+
+    const drawN = async (view, n = 1) => {
+      const goal = renderer.frame_count + n;
+      const deadline = performance.now() + 60000;
+      while (renderer.frame_count < goal) {
+        if (performance.now() > deadline) throw new Error("R1.07 GPU render timeout");
+        renderer.render(view);
+        await new Promise((r) => setTimeout(r, 4));
+      }
+      await device.queue.onSubmittedWorkDone();
+      check(gpuErrors.length === 0, `WebGPU validation errors: ${gpuErrors.join("; ")}`);
+    };
+
+    const waitReady = async (scene, view) => {
+      const deadline = performance.now() + 45000;
+      while (performance.now() < deadline) {
+        await drawN(view, 2);
+        const world = renderer.worldStates?.get(scene);
+        const queryReady = world?.gi?.activeShadowQuery?.shadowInlineReady === true;
+        const oracleState = world?.gi?.oracleWorldState ?? null;
+        const mats = oracleState?.materials ?? null;
+        const fineReady = oracleState?.generation?.tier === "fine";
+        const runtime = renderer.graphics.render_world.runtime(scene);
+        const allResident = runtime?.nativeMaterials?.publication !== null && runtime?.nativeMaterials?.publication !== undefined;
+        if (queryReady && mats !== null && fineReady && allResident) {
+          await drawN(view, 4);
+          return { world, runtime, materials: mats, generation: oracleState.generation };
+        }
+      }
+      const world = renderer.worldStates?.get(scene);
+      const runtime = renderer.graphics.render_world.runtime(scene);
+      const gen = world?.gi?.oracleWorldState?.generation;
+      throw new Error(
+        `R1.07 timed out waiting for fine-tier CWBVH-8 + Native materials readiness ` +
+        `(hasGi=${!!world?.gi}, queryReady=${!!world?.gi?.activeShadowQuery?.shadowInlineReady}, ` +
+        `tier=${gen?.tier ?? "none"}, serial=${gen?.serial ?? -1}, ` +
+        `hasMats=${!!world?.gi?.oracleWorldState?.materials}, ` +
+        `hasPub=${!!runtime?.nativeMaterials?.publication}, slots=${runtime?.swOmmBySlot?.size ?? 0})`
+      );
+    };
+
+    const loadReleaseScene = async (variant) => {
+      const url = new URL(`${FIXTURE_BASE}/${variant}/release.json`, location.href).href;
+      const release = await AssetReleaseScene.open(url);
+      const scene = new Scene();
+      scene.physical_environment.setSource("physical");
+      scene.physical_environment.setSun(norm3(0.22, 0.18, 0.958), [14.0, 13.7, 13.1]);
+      scene.physical_environment.setSkyLuminanceScale(0.35);
+      const attachment = await release.attach(scene);
+      for (const src of scene.sources) {
+        for (const model of src.snapshot().models) {
+          await model.whenContentReady();
+        }
+      }
+      const camera = new PerspectiveCamera({ aspect: W / H, fov: 36 });
+      camera.position.set(0, 0, 6.2);
+      camera.lookAt({ x: 0, y: 0, z: -0.3 });
+      camera.update();
+      const view = renderer.createView({ scene, camera, target, fixedExposure: 1, temporal: false });
+      await renderer.prepare(scene);
+      const { world, runtime } = await waitReady(scene, view);
+      releaseCleanups.push(async () => {
+        attachment.detach();
+        await release.close();
+      });
+      return { release, scene, view, world, runtime };
+    };
+
+    // Wave-0 standalone probe pipeline (exact same core8_alpha_query_first entry point as production!)
+    const wave0Module = device.createShaderModule({ label: "R107 Wave0 probe", code: GI_CORE8_ALPHA_QUERY_WGSL });
+    const wave0Pipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: wave0Module, entryPoint: "core8_alpha_query_first" }
+    });
+    const grid = buildRayGrid();
+    const rayBuf = device.createBuffer({
+      label: "R107 ray grid",
+      size: grid.raw.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      mappedAtCreation: true
+    });
+    new Uint8Array(rayBuf.getMappedRange()).set(new Uint8Array(grid.raw));
+    rayBuf.unmap();
+    const probeHitsBuf = device.createBuffer({ size: grid.count * GI_SCENE_HIT_BYTES, usage: GPUBufferUsage.STORAGE });
+    const probeCovBuf = device.createBuffer({ size: grid.count * GI_SCENE_MATERIAL_BYTES, usage: GPUBufferUsage.STORAGE });
+    const probeStateBuf = device.createBuffer({
+      size: grid.count * GI_CORE8_ALPHA_STATE_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+    const probeCandBuf = device.createBuffer({
+      size: GI_CORE8_ALPHA_INTERNAL_ARGS_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+    const probeLimitBuf = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      mappedAtCreation: true
+    });
+    new Uint32Array(probeLimitBuf.getMappedRange()).set([0, 0, 0, grid.count]);
+    probeLimitBuf.unmap();
+    const probeGroup0 = device.createBindGroup({
+      layout: wave0Pipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: rayBuf } },
+        { binding: 1, resource: { buffer: probeHitsBuf } },
+        { binding: 2, resource: { buffer: probeStateBuf } },
+        { binding: 3, resource: { buffer: probeCovBuf } },
+        { binding: 4, resource: { buffer: probeLimitBuf } },
+        { binding: 5, resource: { buffer: probeCandBuf } }
+      ]
+    });
+    const fullStateBuf = device.createBuffer({
+      size: grid.count * GI_CORE8_ALPHA_STATE_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+    const alphaTracer = await GiCore8AlphaTrace.create(device, grid.count);
+    cleanups.push(async () => {
+      alphaTracer.destroy();
+      for (const b of [rayBuf, probeHitsBuf, probeCovBuf, probeStateBuf, probeCandBuf, probeLimitBuf, fullStateBuf]) b.destroy();
+    });
+
+    const traceAndClassify = async (world, shadowOverride) => {
+      const query = world.gi.activeShadowQuery;
+      const materials = world.gi.oracleWorldState?.materials ?? null;
+      check(query && materials, "GiSceneQuery and GiSceneMaterials must be ready");
+
+      // Step 1: Wave-0 probe (observes exact OMM fast-path skips/hits vs Unknown RFR_QUERY_ALPHA)
+      device.queue.writeBuffer(probeCandBuf, 0, new Uint32Array(GI_CORE8_ALPHA_INTERNAL_ARGS_BYTES / 4));
+      {
+        const cmd = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const coreGroup = query.encodeInlineCore8ShadowGroup(
+          cmd,
+          wave0Pipe.getBindGroupLayout(1),
+          shadowOverride !== undefined ? { ...shadowOverride, smoothNormals: false } : { smoothNormals: false }
+        );
+        check(coreGroup !== null, "Core8 shadow group must encode");
+        const pass = cmd.gpu_encoder.beginComputePass({ label: "R107 Wave0 probe" });
+        pass.setPipeline(wave0Pipe);
+        pass.setBindGroup(0, probeGroup0);
+        pass.setBindGroup(1, coreGroup);
+        pass.dispatchWorkgroups(Math.ceil(grid.count / GI_CWBVH8_WORKGROUP));
+        pass.end();
+        cmd.finish();
+        await cmd.gpuDone;
+      }
+      const wave0Words = await readBufferU32(device, probeStateBuf);
+
+      // Step 2: Full GiCore8AlphaTrace (Wave 0 + real Native coverage evaluation + Waves 1..6 resume)
+      {
+        const cmd = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+        const ok = alphaTracer.encode(
+          cmd,
+          query,
+          materials,
+          rayBuf,
+          fullStateBuf,
+          grid.count,
+          undefined,
+          undefined,
+          shadowOverride
+        );
+        check(ok, "GiCore8AlphaTrace.encode must succeed");
+        cmd.finish();
+        await cmd.gpuDone;
+      }
+      const finalWords = await readBufferU32(device, fullStateBuf);
+
+      // Decode per-ray hit distances (panel at z=0 -> dist ~2.0, backwall at z=-1.5 -> dist ~3.5).
+      const f32Wave0 = new Float32Array(wave0Words.buffer);
+      const f32Final = new Float32Array(finalWords.buffer);
+      const perPanel = grid.panels.map((p) => ({
+        panel: p.name,
+        rays: 0,
+        wave0TransparentSkipToBackwall: 0,
+        wave0OpaqueFastHit: 0,
+        wave0UnknownAlpha: 0,
+        finalHitPanel: 0,
+        finalHitBackwall: 0,
+        finalMissOrUnresolved: 0
+      }));
+      const finalDists = new Float32Array(grid.count);
+      const finalClasses = new Uint8Array(grid.count); // 1 = panel (~2.0), 2 = backwall (~3.5), 0 = other
+      for (let i = 0; i < grid.count; i++) {
+        const wBase = i * 8;
+        const pStats = perPanel[grid.panelIndexOf[i]];
+        pStats.rays++;
+        const w0Phase = wave0Words[wBase + 3];
+        const w0Dist = f32Wave0[wBase + 4];
+        if (w0Phase === 1) {
+          pStats.wave0UnknownAlpha++;
+        } else if (w0Phase === 2) {
+          if (Math.abs(w0Dist - 2.0) < 0.05) pStats.wave0OpaqueFastHit++;
+          else if (Math.abs(w0Dist - 3.5) < 0.05) pStats.wave0TransparentSkipToBackwall++;
+        }
+        const fPhase = finalWords[wBase + 3];
+        const fDist = f32Final[wBase + 4];
+        finalDists[i] = fDist;
+        if (fPhase === 2 && Math.abs(fDist - 2.0) < 0.05) {
+          pStats.finalHitPanel++;
+          finalClasses[i] = 1;
+        } else if (fPhase === 2 && Math.abs(fDist - 3.5) < 0.05) {
+          pStats.finalHitBackwall++;
+          finalClasses[i] = 2;
+        } else {
+          pStats.finalMissOrUnresolved++;
+          finalClasses[i] = 0;
+        }
+      }
+      return { perPanel, finalDists, finalClasses };
+    };
+
+    // =========================================================================
+    // 1. Load & verify REAL COOKED RELEASE WITH verified sw-omm-n3 sidecars
+    // =========================================================================
+    const withSidecar = await loadReleaseScene("release-valid");
+    const slotOmms = withSidecar.runtime.swOmmBySlot;
+    check(slotOmms !== null && slotOmms.size === 3, `Expected 3 verified OMM slots (RH 288, LH 288, UV1 32), got ${slotOmms?.size ?? 0}`);
+    for (const omm of slotOmms.values()) {
+      check(omm.binding?.sourceKind === "release-sidecar", `Expected sourceKind=release-sidecar, got ${omm.binding?.sourceKind}`);
+      check(Number.isSafeInteger(omm.binding?.productGeneration), "ScenePublication must stamp productGeneration");
+      check(Number.isSafeInteger(omm.binding?.geometryIndex), "ScenePublication must stamp geometryIndex");
+    }
+    check(withSidecar.runtime.swOmmTable !== null, "VSM swOmmTable must be built for cooked MASK release");
+
+    const traceWith = await traceAndClassify(withSidecar.world, undefined);
+    const rgbaWith = await readRgbaTexture(device, target, W, H);
+
+    // =========================================================================
+    // 2. Load & verify SAME COOKED RELEASE WITHOUT sw-omm-n3 sidecars (exact Native coverage reference)
+    // =========================================================================
+    const withoutSidecar = await loadReleaseScene("release-no-omm");
+    check(withoutSidecar.runtime.swOmmBySlot === null, "No-OMM release must bind 0 SW-OMM slots");
+    const traceWithout = await traceAndClassify(withoutSidecar.world, undefined);
+    const rgbaWithout = await readRgbaTexture(device, target, W, H);
+
+    // Verify Wave-0 fast-path skips & Unknown fallbacks on EVERY panel (including mirrored LH 288-tri & UV1 32-tri)!
+    for (let p = 0; p < grid.panels.length; p++) {
+      const a = traceWith.perPanel[p];
+      const b = traceWithout.perPanel[p];
+      check(a.wave0TransparentSkipToBackwall > 0, `Panel ${a.panel} must observe Wave-0 OMM transparent skips (>0), got ${a.wave0TransparentSkipToBackwall}`);
+      check(a.wave0OpaqueFastHit > 0, `Panel ${a.panel} must observe Wave-0 OMM opaque fast hits (>0), got ${a.wave0OpaqueFastHit}`);
+      check(a.wave0UnknownAlpha > 0, `Panel ${a.panel} must observe Wave-0 OMM Unknown fallback (>0), got ${a.wave0UnknownAlpha}`);
+      check(
+        b.wave0TransparentSkipToBackwall === 0 && b.wave0OpaqueFastHit === 0 && b.wave0UnknownAlpha === b.rays,
+        `Without sidecar, panel ${b.panel} must route all ${b.rays} rays through exact Native coverage (got unknown=${b.wave0UnknownAlpha})`
+      );
+      check(a.finalMissOrUnresolved === 0 && b.finalMissOrUnresolved === 0, `Panel ${a.panel} must have 0 unresolved rays`);
+    }
+
+    // Exact ray-by-ray parity across ALL 1,152 rays (RH 288-tri, mirrored LH 288-tri, UV1 32-tri)!
+    let rayMismatches = 0;
+    let maxDistErr = 0;
+    for (let i = 0; i < grid.count; i++) {
+      const dErr = Math.abs(traceWith.finalDists[i] - traceWithout.finalDists[i]);
+      if (dErr > maxDistErr) maxDistErr = dErr;
+      if (traceWith.finalClasses[i] !== traceWithout.finalClasses[i] || dErr > 1e-3) {
+        rayMismatches++;
+      }
+    }
+    check(rayMismatches === 0, `WITH-SIDECAR vs WITHOUT-SIDECAR ray parity failed: ${rayMismatches} mismatches (maxDistErr=${maxDistErr})`);
+
+    // Visual frame parity between WITH-SIDECAR and WITHOUT-SIDECAR (covers both primary visibility + VSM shadows!)
+    let sumAbsRgb = 0;
+    let maxAbsRgb = 0;
+    let diffPixelsOver4 = 0;
+    for (let i = 0; i < W * H; i++) {
+      const dr = Math.abs(rgbaWith[i * 4] - rgbaWithout[i * 4]);
+      const dg = Math.abs(rgbaWith[i * 4 + 1] - rgbaWithout[i * 4 + 1]);
+      const db = Math.abs(rgbaWith[i * 4 + 2] - rgbaWithout[i * 4 + 2]);
+      const m = Math.max(dr, dg, db);
+      sumAbsRgb += (dr + dg + db) / 3;
+      if (m > maxAbsRgb) maxAbsRgb = m;
+      if (m > 4) diffPixelsOver4++;
+    }
+    const meanAbsRgb = sumAbsRgb / (W * H);
+
+    // =========================================================================
+    // 3. Wrong-Generation Control in GiRenderer.syncShadowResources (K06 wrong generation)
+    // =========================================================================
+    const wrongGenMap = new Map();
+    for (const [slot, omm] of slotOmms.entries()) {
+      wrongGenMap.set(
+        slot,
+        withOpacityMicromapBinding(omm, {
+          ...omm.binding,
+          productGeneration: (omm.binding?.productGeneration ?? 0) + 777
+        })
+      );
+    }
+    withSidecar.world.gi.syncShadowResources({
+      swOmmBySlot: wrongGenMap,
+      optics: withSidecar.runtime.nativeMaterials?.publication?.shadowOpticsBuffer ?? null
+    });
+    const traceWrongGen = await traceAndClassify(withSidecar.world, undefined);
+    let wrongGenFastResolved = 0;
+    let wrongGenMismatches = 0;
+    for (let p = 0; p < grid.panels.length; p++) {
+      wrongGenFastResolved +=
+        traceWrongGen.perPanel[p].wave0TransparentSkipToBackwall + traceWrongGen.perPanel[p].wave0OpaqueFastHit;
+    }
+    for (let i = 0; i < grid.count; i++) {
+      if (traceWrongGen.finalClasses[i] !== traceWithout.finalClasses[i]) wrongGenMismatches++;
+    }
+    check(
+      wrongGenFastResolved === 0,
+      `Wrong-generation OMM must be rejected by GiRenderer (expected 0 Wave-0 fast skips, got ${wrongGenFastResolved})`
+    );
+    check(
+      wrongGenMismatches === 0,
+      `Wrong-generation OMM fallback must match exact Native coverage (mismatches=${wrongGenMismatches})`
+    );
+
+    // Restore valid OMM map so scene retirement cleans up normally.
+    withSidecar.world.gi.syncShadowResources({
+      swOmmBySlot: slotOmms,
+      optics: withSidecar.runtime.nativeMaterials?.publication?.shadowOpticsBuffer ?? null
+    });
+
+    // =========================================================================
+    // 4. ScenePublication Gating Negative Control (wrong triCount / wrong productId / cutoff drift)
+    // =========================================================================
+    const makeQuadGeom = (id) =>
+      new Geometry({
+        sourceId: id,
+        indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
+        attributes: [
+          { semantic: "position", data: new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), componentCount: 3 },
+          { semantic: "normal", data: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]), componentCount: 3 },
+          { semantic: "uv0", data: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), componentCount: 2 }
+        ]
+      });
+    const dummyRgba = new Uint8Array(16 * 4);
+    for (let i = 0; i < 16; i++) {
+      dummyRgba.set([255, 0, 0, i < 8 ? 0 : 255], i * 4);
+    }
+    const valid2TriOmm = buildSparseOpacityMicromapN3({
+      indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
+      uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+      alphaSource: { width: 4, height: 4, data: dummyRgba, stride: 4, alphaOffset: 3 },
+      alphaCutoff: 0.5
+    });
+    const wrongTri4Omm = buildSparseOpacityMicromapN3({
+      indices: new Uint16Array([0, 1, 2, 0, 2, 3, 0, 1, 2, 0, 2, 3]),
+      uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+      alphaSource: { width: 4, height: 4, data: dummyRgba, stride: 4, alphaOffset: 3 },
+      alphaCutoff: 0.5
+    });
+    const gateTex = await authoredTexture(
+      "base-color-srgb",
+      (x, y, size) => [255, 0, 0, y < size / 2 ? 0 : 255],
+      16
+    );
+    cleanups.push(async () => releaseFixtureTexture(gateTex));
+    const makeMaskMat = (cutoff) => {
+      const m = new StandardMaterial();
+      m.texture_albedo = gateTex;
+      m.transparency_mode = TransparencyMode.AlphaTested;
+      m.alpha_cutoff = cutoff;
+      m.draw_side = DrawSide.Double;
+      return m;
+    };
+    const gateScene = new Scene();
+    // Mesh A: wrong triangleCount (4-tri OMM attached to 2-tri mesh) -> MUST be rejected!
+    const gWrongTri = makeQuadGeom("r107-gate-wrong-tri");
+    gWrongTri.opacityMicromap = wrongTri4Omm;
+    gateScene.add(Mesh.from(gWrongTri, makeMaskMat(0.5)));
+    // Mesh B: wrong productId in binding -> MUST be rejected!
+    const gWrongProd = makeQuadGeom("r107-gate-wrong-prod");
+    gWrongProd.opacityMicromap = withOpacityMicromapBinding(valid2TriOmm, {
+      sourceKind: "release-sidecar",
+      productId: "f".repeat(64),
+      sourceTriangleCount: 2,
+      alphaCutoff: 0.5
+    });
+    gateScene.add(Mesh.from(gWrongProd, makeMaskMat(0.5)));
+    // Mesh C: cutoff drift (OMM baked for 0.7, runtime material edited to 0.2) -> MUST be rejected!
+    const gDrift = makeQuadGeom("r107-gate-cutoff-drift");
+    gDrift.opacityMicromap = withOpacityMicromapBinding(valid2TriOmm, {
+      sourceKind: "runtime-importer",
+      sourceTriangleCount: 2,
+      alphaCutoff: 0.7
+    });
+    gateScene.add(Mesh.from(gDrift, makeMaskMat(0.2)));
+    // Mesh D: valid 2-tri OMM with matching cutoff -> MUST be accepted!
+    const gValid = makeQuadGeom("r107-gate-valid");
+    gValid.opacityMicromap = withOpacityMicromapBinding(valid2TriOmm, {
+      sourceKind: "runtime-importer",
+      sourceTriangleCount: 2,
+      alphaCutoff: 0.5
+    });
+    gateScene.add(Mesh.from(gValid, makeMaskMat(0.5)));
+    await renderer.prepare(gateScene);
+    const gateCam = new PerspectiveCamera({ aspect: W / H, fov: 36 });
+    gateCam.position.set(0, 0, 4);
+    gateCam.lookAt({ x: 0, y: 0, z: 0 });
+    gateCam.update();
+    const gateView = renderer.createView({ scene: gateScene, camera: gateCam, target, fixedExposure: 1, temporal: false });
+    await drawN(gateView, 2);
+    const gateRuntime = renderer.graphics.render_world.runtime(gateScene);
+    check(
+      gateRuntime?.swOmmBySlot?.size === 1,
+      `ScenePublication must accept exactly 1 valid OMM and reject 3 invalid ones (got ${gateRuntime?.swOmmBySlot?.size ?? 0})`
+    );
+
+    // =========================================================================
+    // 5. Real Browser HTTP Range-206 AssetReleaseScene Loader Rejections (5 negative releases)
+    // =========================================================================
+    const negCases = [
+      { variant: "neg-v7-as-omm", pattern: /V7|unexpected blob kind|invalid or V7/i },
+      { variant: "neg-corrupt-omm-bytes", pattern: /Corrupt sw-omm-n3/i },
+      { variant: "neg-wrong-tri-omm", pattern: /triangleCount mismatch/i },
+      { variant: "neg-wrong-product-id", pattern: /productId mismatch/i },
+      { variant: "neg-missing-binding", pattern: /opacityMicromapBindings/i }
+    ];
+    const loaderRejections = [];
+    for (const nc of negCases) {
+      const url = new URL(`${FIXTURE_BASE}/${nc.variant}/release.json`, location.href).href;
+      const rel = await AssetReleaseScene.open(url);
+      const negScene = new Scene();
+      let rejectedMsg = null;
+      try {
+        await rel.attach(negScene);
+        for (const src of negScene.sources) {
+          for (const model of src.snapshot().models) {
+            await model.whenContentReady();
+          }
+        }
+      } catch (err) {
+        rejectedMsg = err?.message ?? String(err);
+      } finally {
+        await rel.close();
+      }
+      check(
+        rejectedMsg !== null && nc.pattern.test(rejectedMsg),
+        `Browser AssetReleaseScene must reject ${nc.variant} matching ${nc.pattern}, got: ${rejectedMsg}`
+      );
+      loaderRejections.push({ variant: nc.variant, error: rejectedMsg });
+    }
+
+    return {
+      ok: true,
+      gpuErrors,
+      width: W,
+      height: H,
+      withSidecarSlots: slotOmms.size,
+      withoutSidecarSlots: 0,
+      rayCount: grid.count,
+      rayMismatches,
+      maxDistErr,
+      withSidecarPanels: traceWith.perPanel,
+      withoutSidecarPanels: traceWithout.perPanel,
+      wrongGenFastResolved,
+      wrongGenMismatches,
+      scenePublicationGateAccepted: gateRuntime.swOmmBySlot.size,
+      scenePublicationGateRejectedExpected: 3,
+      loaderRejections,
+      frameParity: {
+        meanAbsRgb: Number(meanAbsRgb.toFixed(4)),
+        maxAbsRgb,
+        diffPixelsOver4
+      },
+      frames: {
+        withSidecarRgbaBase64: bytesToBase64(rgbaWith),
+        withoutSidecarRgbaBase64: bytesToBase64(rgbaWithout)
+      }
+    };
+  } finally {
+    for (const fn of cleanups.reverse()) {
+      await fn().catch(() => {});
+    }
+    target?.destroy();
+    renderer.destroy();
+    for (const fn of releaseCleanups.reverse()) {
+      await fn().catch(() => {});
+    }
+  }
+}

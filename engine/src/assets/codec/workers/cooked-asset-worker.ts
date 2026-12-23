@@ -409,7 +409,7 @@ async function prepare(
         phaseMs.attributesSetup += attributeTiming.setupMs - attributeTiming.indexMs;
         phaseMs.attributes += performance.now() - phaseAt - attributeTiming.setupMs;
         phaseAt = performance.now();
-        const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes);
+        const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes, decoded.queryBytes);
         phaseMs.draw += performance.now() - phaseAt;
         const prepared = Object.freeze({ ...numeric, draw });
         transfer.add(draw.rasterRows.buffer);

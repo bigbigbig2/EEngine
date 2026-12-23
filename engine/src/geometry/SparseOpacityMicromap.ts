@@ -41,6 +41,32 @@ export const SW_OMM_SUB_STATE = Object.freeze({
 export type SwOmmTriState = (typeof SW_OMM_TRI_STATE)[keyof typeof SW_OMM_TRI_STATE];
 export type SwOmmSubState = (typeof SW_OMM_SUB_STATE)[keyof typeof SW_OMM_SUB_STATE];
 
+export type SwOmmAddressMode = "repeat" | "clamp-to-edge" | "mirror-repeat";
+
+/**
+ * Verifiable identity binding tying an N=3 SW-OMM sidecar to a specific geometry asset
+ * and coverage configuration (R1.07). Release sidecars and runtime importers carry distinct
+ * `sourceKind` tags; V7 geometry pages never masquerade as release sidecars.
+ */
+export interface SparseOpacityMicromapBinding {
+  readonly sourceKind?: "release-sidecar" | "runtime-importer";
+  readonly productId?: string;
+  readonly assetIndex?: number;
+  readonly assetId?: string;
+  readonly sourceTriangleCount?: number;
+  readonly uvSet?: 0 | 1;
+  readonly alphaCutoff?: number;
+  readonly addressU?: SwOmmAddressMode;
+  readonly addressV?: SwOmmAddressMode;
+  /** ECOV/Appearance affine UV transform `[a, b, c, d, e, f]`: `u' = a*u + b*v + e`, `v' = c*u + d*v + f`. */
+  readonly uvAffine?: readonly [number, number, number, number, number, number];
+  readonly coverageHash?: string;
+  /** Runtime publication generation identity stamped by `ScenePublication` for query consumers. */
+  readonly productTableSlot?: number;
+  readonly productGeneration?: number;
+  readonly geometryIndex?: number;
+}
+
 export interface AlphaTextureSampleSource {
   readonly width: number;
   readonly height: number;
@@ -48,8 +74,8 @@ export interface AlphaTextureSampleSource {
   readonly data: Uint8Array;
   readonly stride?: number;
   readonly alphaOffset?: number;
-  readonly addressU?: "repeat" | "clamp-to-edge" | "mirror-repeat";
-  readonly addressV?: "repeat" | "clamp-to-edge" | "mirror-repeat";
+  readonly addressU?: SwOmmAddressMode;
+  readonly addressV?: SwOmmAddressMode;
 }
 
 export interface SparseOpacityMicromapN3 {
@@ -66,6 +92,8 @@ export interface SparseOpacityMicromapN3 {
   /** Fraction of sub-triangles across the mesh resolved without VT alpha sampling (`00` or `01`). */
   readonly theoreticalSkipRate: number;
   readonly bytesPerTriangle: number;
+  /** Optional verifiable asset/generation/coverage provenance attached by release loader, importer, or publication. */
+  readonly binding?: SparseOpacityMicromapBinding;
 }
 
 /** Exact branchless 7-ALU barycentric-to-N=3-subtriangle bijection (`0..63`), bit-exact with WGSL. */
@@ -400,7 +428,8 @@ export function buildSparseOpacityMicromapN3(options: {
           for (let tx = xMin; tx <= xMax; tx++) {
             const px = tx + 0.5;
             const py = ty + 0.5;
-            if (!pointInTriangle2D(px, py, ax, ay, bx, by, cx, cy, padEps)) {
+            const areaCross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            if (Math.abs(areaCross) > 1e-6 && !pointInTriangle2D(px, py, ax, ay, bx, by, cx, cy, padEps)) {
               continue;
             }
             const a = rawTexelAlpha(tx, ty);
@@ -427,7 +456,9 @@ export function buildSparseOpacityMicromapN3(options: {
         const gx1 = Math.floor(xMax / s);
         const gy0 = Math.floor(yMin / s);
         const gy1 = Math.floor(yMax / s);
-        if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) <= 512) {
+        const npotWrapUnsafe =
+          (w % s !== 0 && (xMin < 0 || xMax >= w)) || (h % s !== 0 && (yMin < 0 || yMax >= h));
+        if (!npotWrapUnsafe && (gx1 - gx0 + 1) * (gy1 - gy0 + 1) <= 512) {
           const ax = cu0 * w;
           const ay = cv0 * h;
           const bx = cu1 * w;
@@ -756,6 +787,228 @@ export function decodeSparseOpacityMicromapN3(packedWords: Uint32Array): SparseO
     theoreticalSkipRate: resolvedSubtris / Math.max(triangleCount * SW_OMM_SUBTRIS_PER_BLOCK, 1),
     bytesPerTriangle: exactWords.byteLength / triangleCount
   });
+}
+
+const SW_OMM_ADDRESS_MODES = new Set<SwOmmAddressMode>(["repeat", "clamp-to-edge", "mirror-repeat"]);
+const HEX64 = /^[0-9a-f]{64}$/;
+// Magic prefixes of V7 geometry/query artifacts that must never masquerade as a release sw-omm-n3 sidecar.
+const OEGPACK_MAGIC_LO = 0x5047454f; // "OEGP"
+const OEGPACK_MAGIC_HI = 0x004b4341; // "ACK\0"
+const OQP5_MAGIC = 0x3550514f; // "OQP5"
+
+/** Maps `Texture.wrapS` / `Texture.wrapT` (0=clamp, 1=repeat, 2=mirror) to `SwOmmAddressMode`. */
+export function textureWrapToAddressMode(wrap: number | undefined): SwOmmAddressMode {
+  if (wrap === 0) return "clamp-to-edge";
+  if (wrap === 2) return "mirror-repeat";
+  return "repeat";
+}
+
+/** Exact `[a, b, c, d, e, f]` affine matching `AppearanceGraphEvaluation.ts` for `KHR_texture_transform`. */
+export function materialBaseColorUvAffine(
+  offset: readonly [number, number],
+  scale: readonly [number, number],
+  rotation: number
+): readonly [number, number, number, number, number, number] {
+  const c = Math.cos(rotation);
+  const s = Math.sin(rotation);
+  return Object.freeze([c * scale[0], -s * scale[1], s * scale[0], c * scale[1], offset[0], offset[1]]);
+}
+
+/** Returns a frozen copy of `omm` with `binding` attached while preserving `packedWords` identity for table deduplication. */
+export function withOpacityMicromapBinding(
+  omm: SparseOpacityMicromapN3,
+  binding: SparseOpacityMicromapBinding
+): SparseOpacityMicromapN3 {
+  return Object.freeze({
+    ...omm,
+    binding: Object.freeze({
+      ...binding,
+      ...(binding.uvAffine !== undefined
+        ? { uvAffine: Object.freeze([...binding.uvAffine]) as readonly [number, number, number, number, number, number] }
+        : {})
+    })
+  });
+}
+
+/**
+ * Validates one release `opacityMicromapBindings[assetIndex]` entry against its Geometry Product asset record.
+ * Throws on any identity, triangle-count, UV-set, address-mode, cutoff, or affine mismatch.
+ */
+export function validateReleaseOpacityMicromapBinding(
+  raw: unknown,
+  expected: {
+    readonly productId: string;
+    readonly assetIndex: number;
+    readonly assetId: string;
+    readonly sourceTriangleCount: number;
+    readonly attributeMask?: number;
+  }
+): SparseOpacityMicromapBinding {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Geometry release SW-OMM binding[${expected.assetIndex}] is missing or invalid`);
+  }
+  const b = raw as Record<string, unknown>;
+  if (b.productId !== expected.productId) {
+    throw new Error(
+      `Geometry release SW-OMM binding[${expected.assetIndex}] productId mismatch (${String(b.productId)} != ${expected.productId})`
+    );
+  }
+  if (b.assetIndex !== expected.assetIndex) {
+    throw new Error(
+      `Geometry release SW-OMM binding[${expected.assetIndex}] assetIndex mismatch (${String(b.assetIndex)})`
+    );
+  }
+  if (typeof b.assetId !== "string" || !HEX64.test(b.assetId) || b.assetId !== expected.assetId) {
+    throw new Error(`Geometry release SW-OMM binding[${expected.assetIndex}] assetId mismatch`);
+  }
+  if (
+    !Number.isSafeInteger(b.sourceTriangleCount) ||
+    (b.sourceTriangleCount as number) <= 0 ||
+    b.sourceTriangleCount !== expected.sourceTriangleCount
+  ) {
+    throw new Error(
+      `Geometry release SW-OMM binding[${expected.assetIndex}] triangle count mismatch (${String(b.sourceTriangleCount)} != ${expected.sourceTriangleCount})`
+    );
+  }
+  if (b.uvSet !== 0 && b.uvSet !== 1) {
+    throw new Error(`Geometry release SW-OMM binding[${expected.assetIndex}] has invalid uvSet ${String(b.uvSet)}`);
+  }
+  if (expected.attributeMask !== undefined) {
+    const requiredBit = b.uvSet === 0 ? 8 : 16;
+    if ((expected.attributeMask & requiredBit) === 0) {
+      throw new Error(
+        `Geometry release SW-OMM binding[${expected.assetIndex}] requires uv${b.uvSet} absent from asset vertex format`
+      );
+    }
+  }
+  if (
+    typeof b.alphaCutoff !== "number" ||
+    !Number.isFinite(b.alphaCutoff) ||
+    b.alphaCutoff < 0 ||
+    b.alphaCutoff > 1
+  ) {
+    throw new Error(`Geometry release SW-OMM binding[${expected.assetIndex}] has invalid alphaCutoff`);
+  }
+  if (
+    typeof b.addressU !== "string" ||
+    !SW_OMM_ADDRESS_MODES.has(b.addressU as SwOmmAddressMode) ||
+    typeof b.addressV !== "string" ||
+    !SW_OMM_ADDRESS_MODES.has(b.addressV as SwOmmAddressMode)
+  ) {
+    throw new Error(`Geometry release SW-OMM binding[${expected.assetIndex}] has invalid address mode`);
+  }
+  if (
+    !Array.isArray(b.uvAffine) ||
+    b.uvAffine.length !== 6 ||
+    !b.uvAffine.every((v) => typeof v === "number" && Number.isFinite(v))
+  ) {
+    throw new Error(`Geometry release SW-OMM binding[${expected.assetIndex}] has invalid uvAffine`);
+  }
+  if (typeof b.coverageHash !== "string" || !HEX64.test(b.coverageHash)) {
+    throw new Error(`Geometry release SW-OMM binding[${expected.assetIndex}] has invalid coverageHash`);
+  }
+  return Object.freeze({
+    sourceKind: "release-sidecar" as const,
+    productId: b.productId,
+    assetIndex: b.assetIndex,
+    assetId: b.assetId,
+    sourceTriangleCount: b.sourceTriangleCount as number,
+    uvSet: b.uvSet as 0 | 1,
+    alphaCutoff: b.alphaCutoff,
+    addressU: b.addressU as SwOmmAddressMode,
+    addressV: b.addressV as SwOmmAddressMode,
+    uvAffine: Object.freeze(b.uvAffine.slice(0, 6)) as readonly [number, number, number, number, number, number],
+    coverageHash: b.coverageHash
+  });
+}
+
+/**
+ * Strict binary decoder and structural verifier for serialized `sw-omm-n3` sidecar payloads.
+ * Throws on truncation, trailing garbage, V7 geometry/query page headers, inconsistent chunk prefixes,
+ * non-zero unused tail bits, or triangle-count mismatches against `expectedTriangleCount`.
+ */
+export function decodeSparseOpacityMicromapN3Strict(
+  input: Uint8Array | Uint32Array,
+  options?: {
+    readonly expectedTriangleCount?: number;
+    readonly binding?: SparseOpacityMicromapBinding;
+  }
+): SparseOpacityMicromapN3 {
+  let words: Uint32Array;
+  if (input instanceof Uint32Array) {
+    words = input.slice();
+  } else {
+    if (input.byteLength < SW_OMM_HEADER_WORDS * 4 || (input.byteLength & 3) !== 0) {
+      throw new Error(`Invalid sw-omm-n3 byte length (${input.byteLength})`);
+    }
+    const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+    const wordCount = input.byteLength >>> 2;
+    words = new Uint32Array(wordCount);
+    for (let i = 0; i < wordCount; i++) {
+      words[i] = view.getUint32(i * 4, true);
+    }
+  }
+  if (words.length < SW_OMM_HEADER_WORDS) {
+    throw new Error(`Truncated sw-omm-n3 header (${words.length} words)`);
+  }
+  if (
+    (words[0] === OEGPACK_MAGIC_LO && words[1] === OEGPACK_MAGIC_HI) ||
+    words[0] === OQP5_MAGIC
+  ) {
+    throw new Error("V7 geometry/query page payload cannot masquerade as a release sw-omm-n3 sidecar");
+  }
+  const triangleCount = words[0]!;
+  const chunkCount = words[1]!;
+  const mixedBlockCount = words[2]!;
+  const mixedBlocksWordOffset = words[3]!;
+  const expectedChunkCount = Math.ceil(triangleCount / SW_OMM_CHUNK_TRIS);
+  const expectedMixedOffset = SW_OMM_HEADER_WORDS + expectedChunkCount * SW_OMM_CHUNK_HEADER_WORDS;
+  const expectedWords = expectedMixedOffset + mixedBlockCount * SW_OMM_BLOCK_WORDS;
+  if (
+    triangleCount === 0 ||
+    chunkCount !== expectedChunkCount ||
+    mixedBlocksWordOffset !== expectedMixedOffset ||
+    !Number.isSafeInteger(expectedWords) ||
+    words.length !== expectedWords
+  ) {
+    throw new Error(
+      `Corrupt sw-omm-n3 layout (tris=${triangleCount}, chunks=${chunkCount}, mixed=${mixedBlockCount}, words=${words.length}, expected=${expectedWords})`
+    );
+  }
+  if (
+    options?.expectedTriangleCount !== undefined &&
+    triangleCount !== options.expectedTriangleCount
+  ) {
+    throw new Error(
+      `sw-omm-n3 triangleCount mismatch (${triangleCount} != expected ${options.expectedTriangleCount})`
+    );
+  }
+  let runningMixed = 0;
+  for (let c = 0; c < chunkCount; c++) {
+    const chunkBase = SW_OMM_HEADER_WORDS + c * SW_OMM_CHUNK_HEADER_WORDS;
+    const mixedBase = words[chunkBase]!;
+    const lo = words[chunkBase + 1]!;
+    const hi = words[chunkBase + 2]!;
+    if (mixedBase !== runningMixed) {
+      throw new Error(`Corrupt sw-omm-n3 chunk ${c} mixedBase (${mixedBase} != ${runningMixed})`);
+    }
+    const validTris = Math.min(SW_OMM_CHUNK_TRIS, triangleCount - c * SW_OMM_CHUNK_TRIS);
+    if (validTris < SW_OMM_CHUNK_TRIS) {
+      const unusedMask = (~((1 << validTris) - 1)) >>> 0;
+      if (((lo & unusedMask) | (hi & unusedMask)) !== 0) {
+        throw new Error(`Corrupt sw-omm-n3 tail bits set beyond triangleCount (${triangleCount})`);
+      }
+    }
+    runningMixed += popcount32((hi & ~lo) >>> 0);
+  }
+  if (runningMixed !== mixedBlockCount) {
+    throw new Error(`Corrupt sw-omm-n3 mixedBlockCount (${mixedBlockCount} != counted ${runningMixed})`);
+  }
+  const decoded = decodeSparseOpacityMicromapN3(words);
+  if (decoded.packedWords.length !== expectedWords || decoded.triangleCount !== triangleCount) {
+    throw new Error("Failed strict sw-omm-n3 decode");
+  }
+  return options?.binding !== undefined ? withOpacityMicromapBinding(decoded, options.binding) : decoded;
 }
 
 /**

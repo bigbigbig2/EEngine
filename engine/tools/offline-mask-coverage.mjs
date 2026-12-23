@@ -17,10 +17,25 @@ import { contentHash } from "./asset-compiler-store.mjs";
 import { readOfflineSourceImage } from "./offline-source-image.mjs";
 import { decodeOfflineImageBase } from "./offline-image-canonical.mjs";
 import { evaluateCoverage, encodeEcov, decodeEcov } from "./vegetation/coverage-descriptor.mjs";
-import { buildSparseOpacityMicromapN3 } from "../.test-dist/geometry/SparseOpacityMicromap.js";
+import {
+  buildSparseOpacityMicromapN3,
+  decodeSparseOpacityMicromapN3Strict
+} from "../.test-dist/geometry/SparseOpacityMicromap.js";
 import { compileCanonicalMaterial } from "../.test-dist/material/CanonicalMaterial.js";
 import { selectAppearanceProductProgram } from "../.test-dist/material/AppearanceGraphCompiler.js";
 import { gltfTextureSourceIndex } from "../.test-dist/loaders/gltf/GltfTextureSource.js";
+import { assetBlockChecksum } from "../.test-dist/assets/AssetBlocks.js";
+import { decodeGroupHeaderV4 } from "../.test-dist/assets/GeometryAbiV4.js";
+import {
+  decodeMeshletHeaderV5,
+  GEOMETRY_V5_ASSET_FLAGS,
+  GEOMETRY_V5_MESHLET_HEADER_BYTES
+} from "../.test-dist/assets/GeometryAbiV5.js";
+import {
+  decodeGeometryQueryPage,
+  geometryQueryPrimitiveIdentity
+} from "../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
+import { descriptorFromOegPack } from "../.test-dist/assets/geometry-product/OegPackDescriptor.js";
 
 /** glTF sampler wrap -> ECOV wrap (CoverageWrapV5: 0 repeat, 1 clamp, 2 mirror). */
 const WRAP = new Map([
@@ -160,9 +175,81 @@ export async function stageDomainMaskCoverage(coverages, domain, store, work) {
 }
 
 const WRAP_TO_ADDRESS = ["repeat", "clamp-to-edge", "mirror-repeat"];
+const INVALID_ID = 0xffffffff;
+const ASSET_DOMAIN_MASK = GEOMETRY_V5_ASSET_FLAGS.assemblyDomain | GEOMETRY_V5_ASSET_FLAGS.scatterPatch;
+
+let offlineGeometryZstdPromise;
+async function offlineGeometryZstdDecoder() {
+  if (!offlineGeometryZstdPromise) {
+    offlineGeometryZstdPromise = (async () => {
+      const manifest = JSON.parse(
+        await readFile(new URL("../.test-dist/assets/codec/vendor/geometry-zstd/source.json", import.meta.url), "utf8")
+      );
+      const wasm = new Uint8Array(
+        await readFile(new URL("../.test-dist/assets/codec/vendor/geometry-zstd/geometry_zstd.wasm", import.meta.url))
+      );
+      if (contentHash(wasm) !== manifest.hashes["geometry_zstd.wasm"] || manifest.memoryBytes !== 4194304) {
+        throw new Error("Offline Geometry Zstd binary identity mismatch");
+      }
+      const { default: create } = await import("../.test-dist/assets/codec/vendor/geometry-zstd/geometry_zstd.js");
+      return create({ wasmBinary: wasm });
+    })().catch((error) => {
+      offlineGeometryZstdPromise = undefined;
+      throw error;
+    });
+  }
+  return offlineGeometryZstdPromise;
+}
+
+async function decodeOfflineAssetBlock(block, encoded) {
+  if (
+    encoded.byteLength !== block.encodedBytes ||
+    assetBlockChecksum(encoded) !== block.checksum ||
+    contentHash(encoded) !== block.blobId
+  ) {
+    throw new Error("Asset block content identity mismatch");
+  }
+  if (block.codec === 0) {
+    return encoded.slice();
+  }
+  const module = await offlineGeometryZstdDecoder();
+  const input = module._malloc(encoded.length);
+  const output = module._malloc(block.decodedBytes);
+  if (!input || !output) {
+    if (input) module._free(input);
+    if (output) module._free(output);
+    throw new RangeError("Offline Geometry Zstd heap exhausted");
+  }
+  try {
+    module.HEAPU8.set(encoded, input);
+    const result =
+      block.codec === 2
+        ? module._geometry_mesh_zstd_decode(input, encoded.length, output, block.decodedBytes)
+        : module._geometry_zstd_decode(input, encoded.length, output, block.decodedBytes);
+    if (result !== 0) {
+      throw new Error(`Offline Geometry Zstd frame rejected (${result})`);
+    }
+    return module.HEAPU8.slice(output, output + block.decodedBytes);
+  } finally {
+    module._free(output);
+    module._free(input);
+  }
+}
+
+/** Exact IEEE-754 float16 -> float32 decode matching WGSL `unpack2x16float` (`frame_vertex_uv_v5`). */
+function decodeFloat16(bits) {
+  const sign = (bits & 0x8000) !== 0 ? -1 : 1;
+  const exp = (bits >>> 10) & 0x1f;
+  const mant = bits & 0x3ff;
+  if (exp === 0) return sign * mant * 5.960464477539063e-8; // 2^-24
+  if (exp === 31) return mant === 0 ? sign * Infinity : NaN;
+  return sign * (1 + mant / 1024) * 2 ** (exp - 15);
+}
 
 /**
- * M1 offline N=3 SW-OMM baker from a domain's indices, UVs, and cooked `.ecov` coverage blob.
+ * Offline N=3 SW-OMM baker from original-triangle-ordered indices, UVs, and cooked `.ecov` coverage blob.
+ * Applies the canonical ECOV affine `[a, b, c, d, e, f]` (`u' = a*u + b*v + e`, `v' = c*u + d*v + f`,
+ * matching `AlphaCoverage.ts` and `Cardify.cpp`), exact wrap modes, and cutoff.
  * Returns raw little-endian `Uint8Array` bytes for `eengine-geometry-release-v1` `opacityMicromaps`, or `null`.
  */
 export function bakeOfflineMaskOmmN3({ indices, uvs, ecovBytes }) {
@@ -170,8 +257,8 @@ export function bakeOfflineMaskOmmN3({ indices, uvs, ecovBytes }) {
     return null;
   }
   const cov = decodeEcov(ecovBytes);
-  const [a, b, tx, c, d, ty] = cov.affine;
-  const isIdentity = a === 1 && b === 0 && tx === 0 && c === 0 && d === 1 && ty === 0;
+  const [a, b, c, d, tx, ty] = cov.affine;
+  const isIdentity = a === 1 && b === 0 && c === 0 && d === 1 && tx === 0 && ty === 0;
   let transformedUvs = uvs;
   if (!isIdentity) {
     transformedUvs = new Float32Array(uvs.length);
@@ -199,4 +286,141 @@ export function bakeOfflineMaskOmmN3({ indices, uvs, ecovBytes }) {
   });
   if (omm.packedWords.length === 0) return null;
   return new Uint8Array(omm.packedWords.buffer, omm.packedWords.byteOffset, omm.packedWords.byteLength).slice();
+}
+
+/**
+ * Bakes verifiable `sw-omm-n3` sidecar bytes + bindings for every MASK asset in an OEGPACK 7 pack.
+ *
+ * Extracts the exact leaf meshlets (`refineGroupId === 0xffffffff`) and their bijective original-triangle
+ * IDs from the pack's own `geometry` + `query` blocks (`OQP5`), restoring the exact unrotated corner order
+ * `(v0, v1, v2)` and V5 f16 UV set (`uv0` / `uv1`) that GPU CWBVH-8 and Native coverage consume.
+ */
+export async function bakePackOpacityMicromapsN3({ pack, readBlockBytes, assetCoverages }) {
+  const assetCount = pack.assets.length;
+  if (!Array.isArray(assetCoverages) || assetCoverages.length !== assetCount) {
+    throw new Error("Pack SW-OMM baker requires one coverage entry or null per pack asset");
+  }
+  const results = new Array(assetCount).fill(null);
+  const activeAssets = new Map();
+  for (let assetIndex = 0; assetIndex < assetCount; assetIndex++) {
+    const entry = assetCoverages[assetIndex];
+    if (!entry) continue;
+    const asset = pack.assets[assetIndex];
+    if (!asset || (asset.flags & ASSET_DOMAIN_MASK) !== 0 || asset.sourceTriangleCount === 0) continue;
+    const cov = decodeEcov(entry.ecovBytes);
+    if (cov.uvSet !== 0 && cov.uvSet !== 1) continue;
+    activeAssets.set(assetIndex, {
+      asset,
+      cov,
+      ecovBytes: entry.ecovBytes,
+      ecovHash: entry.ecovHash,
+      triCount: asset.sourceTriangleCount,
+      seen: new Uint8Array(Math.ceil(asset.sourceTriangleCount / 8)),
+      seenCount: 0,
+      indices: new Uint32Array(asset.sourceTriangleCount * 3),
+      uvs: [],
+      missingUv: false
+    });
+  }
+  if (activeAssets.size === 0) return results;
+
+  const descriptor = descriptorFromOegPack(pack);
+  const qView = new DataView(pack.queryIndex.buffer, pack.queryIndex.byteOffset, pack.queryIndex.byteLength);
+  // Decode only pages that contain at least one group owned by an active MASK asset.
+  const pageIds = new Set();
+  for (const [assetIndex, state] of activeAssets) {
+    const end = state.asset.groupBegin + state.asset.groupCount;
+    for (let g = state.asset.groupBegin; g < end; g++) {
+      const group = pack.groups[g];
+      if (!group || group.pageId === INVALID_ID) continue;
+      pageIds.add(group.pageId);
+    }
+  }
+  for (const pageId of [...pageIds].sort((a, b) => a - b)) {
+    const page = pack.pages[pageId];
+    const encodedGeom = await readBlockBytes(page.geometry);
+    const encodedQuery = await readBlockBytes(page.query);
+    const decodedGeom = await decodeOfflineAssetBlock(page.geometry, encodedGeom);
+    const decodedQuery = await decodeOfflineAssetBlock(page.query, encodedQuery);
+    const queryBuf = decodedQuery.buffer.slice(decodedQuery.byteOffset, decodedQuery.byteOffset + decodedQuery.byteLength);
+    const queryPage = decodeGeometryQueryPage(descriptor, pageId, queryBuf);
+    const pageView = new DataView(decodedGeom.buffer, decodedGeom.byteOffset, decodedGeom.byteLength);
+
+    for (let g = page.firstGroup; g < page.firstGroup + page.groupCount; g++) {
+      const group = pack.groups[g];
+      if (!group || group.pageId !== pageId) continue;
+      const owner = qView.getUint32(128 + g * 64 + 4, true);
+      const state = activeAssets.get(owner);
+      if (!state || state.missingUv) continue;
+      const clusterBegin = qView.getUint32(128 + g * 64 + 8, true);
+      const gOff = group.offsetInDecodedPage;
+      const header = decodeGroupHeaderV4(pageView, gOff);
+      const format = pack.vertexFormats[header.vertexFormatId];
+      const requiredUvBit = state.cov.uvSet === 0 ? 8 : 16;
+      if (!format || (format.attributeMask & requiredUvBit) === 0) {
+        state.missingUv = true;
+        continue;
+      }
+      const uvOffset = state.cov.uvSet === 0 ? format.uv0Offset : format.uv1Offset;
+      for (let m = 0; m < header.meshletCount; m++) {
+        const meshlet = decodeMeshletHeaderV5(pageView, gOff + header.meshletHeaderOffset + m * GEOMETRY_V5_MESHLET_HEADER_BYTES);
+        if (meshlet.refineGroupId !== INVALID_ID) continue;
+        const cluster = clusterBegin + m;
+        const n = meshlet.vertexCount;
+        const uvBase = gOff + meshlet.vertexByteOffset + uvOffset * n;
+        const vertBase = state.uvs.length / 2;
+        for (let v = 0; v < n; v++) {
+          const word = pageView.getUint32(uvBase + v * 4, true);
+          state.uvs.push(decodeFloat16(word & 0xffff), decodeFloat16(word >>> 16));
+        }
+        const triBase = gOff + meshlet.triangleByteOffset;
+        for (let t = 0; t < meshlet.triangleCount; t++) {
+          const origTri = geometryQueryPrimitiveIdentity(queryPage, cluster, t);
+          if (origTri >= state.triCount || (state.seen[origTri >>> 3] & (1 << (origTri & 7))) !== 0) {
+            throw new Error(
+              `Pack ${pack.header.productId} asset ${owner} exact leaf mapping is not bijective (tri=${origTri}, count=${state.triCount})`
+            );
+          }
+          state.seen[origTri >>> 3] |= 1 << (origTri & 7);
+          state.seenCount++;
+          // Unrotated source corner order restored by GeometryCooker.cpp:1195-1200.
+          state.indices[origTri * 3] = vertBase + decodedGeom[triBase + t * 3];
+          state.indices[origTri * 3 + 1] = vertBase + decodedGeom[triBase + t * 3 + 1];
+          state.indices[origTri * 3 + 2] = vertBase + decodedGeom[triBase + t * 3 + 2];
+        }
+      }
+    }
+  }
+
+  for (const [assetIndex, state] of activeAssets) {
+    if (state.missingUv) continue;
+    if (state.seenCount !== state.triCount) {
+      throw new Error(
+        `Pack ${pack.header.productId} asset ${assetIndex} exact leaves omitted original triangles (${state.seenCount} != ${state.triCount})`
+      );
+    }
+    const bytes = bakeOfflineMaskOmmN3({
+      indices: state.indices,
+      uvs: Float32Array.from(state.uvs),
+      ecovBytes: state.ecovBytes
+    });
+    if (!bytes) continue;
+    decodeSparseOpacityMicromapN3Strict(bytes, { expectedTriangleCount: state.triCount });
+    results[assetIndex] = {
+      bytes,
+      binding: {
+        productId: pack.header.productId,
+        assetIndex,
+        assetId: state.asset.assetId,
+        sourceTriangleCount: state.triCount,
+        uvSet: state.cov.uvSet,
+        alphaCutoff: state.cov.cutoff,
+        addressU: WRAP_TO_ADDRESS[state.cov.wrapU] ?? "repeat",
+        addressV: WRAP_TO_ADDRESS[state.cov.wrapV] ?? "repeat",
+        uvAffine: [...state.cov.affine],
+        coverageHash: state.ecovHash
+      }
+    };
+  }
+  return results;
 }

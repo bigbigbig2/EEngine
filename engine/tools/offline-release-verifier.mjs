@@ -10,6 +10,12 @@ import { mapOfflineWork } from "./offline-work.mjs";
 import { acquireOfflineSourceLease } from "./offline-source-lease.mjs";
 import { NATIVE_COOKER_PATH } from "./native-compiler.mjs";
 import { planReleaseStartup } from "../.test-dist/assets/ReleaseStartup.js";
+import { openOegPackV7 } from "../.test-dist/assets/OegPackV7.js";
+import { MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
+import {
+  decodeSparseOpacityMicromapN3Strict,
+  validateReleaseOpacityMicromapBinding
+} from "../.test-dist/geometry/SparseOpacityMicromap.js";
 
 /** A build may share authenticated immutable bytes with its accounting stage.
  * This receipt never persists and independent verification always reads anew. */
@@ -214,10 +220,24 @@ export async function verifyAssetRelease(
       }
     }
   }
+  const readBlobBytes = async (id, maxBytes) => {
+    const dep = byId.get(id);
+    if (!dep || dep.bytes > maxBytes) throw new Error(`Release dependency exceeds validation budget: ${id}`);
+    const f = await open(child(output, dep.uri), "r");
+    try {
+      const buf = Buffer.alloc(dep.bytes);
+      if ((await f.read(buf, 0, buf.length, Number(BigInt(dep.offset)))).bytesRead !== buf.length)
+        throw new Error(`Short release dependency read: ${id}`);
+      return buf;
+    } finally {
+      await f.close();
+    }
+  };
   const requireBlob = (id, kind) => {
     const row = byId.get(id);
     if (!row || !(row.kinds ?? [row.kind]).includes(kind))
       throw new Error(`Missing or cross-kind typed dependency: ${kind}/${id}`);
+    return row;
   };
   requireBlob(root.scene, "scene");
 
@@ -299,10 +319,69 @@ export async function verifyAssetRelease(
           if (!Array.isArray(value.meshSdf)) throw new Error("Invalid Geometry release mesh SDF pages");
           for (const page of value.meshSdf) requireBlob(page, "mesh-sdf");
         }
+        if (value.opacityMicromapBindings !== undefined && value.opacityMicromaps === undefined) {
+          throw new Error("Geometry release SW-OMM bindings declared without opacityMicromaps");
+        }
         if (value.opacityMicromaps !== undefined) {
-          if (!Array.isArray(value.opacityMicromaps)) throw new Error("Invalid Geometry release SW-OMM list");
-          for (const omm of value.opacityMicromaps) {
-            if (omm !== null) requireBlob(omm, "sw-omm-n3");
+          if (!Array.isArray(value.opacityMicromaps) || !value.opacityMicromaps.some((omm) => omm !== null)) {
+            throw new Error("Invalid Geometry release SW-OMM list");
+          }
+          if (
+            !Array.isArray(value.opacityMicromapBindings) ||
+            value.opacityMicromapBindings.length !== value.opacityMicromaps.length
+          ) {
+            throw new Error("Geometry release SW-OMM list lacks matching opacityMicromapBindings");
+          }
+          const metadataBytes = await readBlobBytes(value.metadata, 64 * 1024 ** 2);
+          const pack = await openOegPackV7(new MemoryRangeReadablePackV6(metadataBytes));
+          if (pack.header.productId !== value.productId || value.pages.length !== pack.pages.length) {
+            throw new Error("Geometry release productId/page count disagrees with its metadata");
+          }
+          if (value.opacityMicromaps.length !== pack.assets.length) {
+            throw new Error(
+              `Geometry release SW-OMM slot count (${value.opacityMicromaps.length}) disagrees with pack assets (${pack.assets.length})`
+            );
+          }
+          const qView = new DataView(pack.queryIndex.buffer, pack.queryIndex.byteOffset, pack.queryIndex.byteLength);
+          const pageIds = new Set([
+            value.metadata,
+            ...value.pages.flatMap((p) => [p.geometry, p.query]),
+            ...(value.meshSdf ?? [])
+          ]);
+          for (let oi = 0; oi < value.opacityMicromaps.length; oi++) {
+            const omm = value.opacityMicromaps[oi];
+            const bindingRaw = value.opacityMicromapBindings[oi];
+            if (omm === null) {
+              if (bindingRaw !== null) {
+                throw new Error(`Geometry release SW-OMM binding[${oi}] must be null when sidecar is null`);
+              }
+              continue;
+            }
+            if (typeof omm !== "string" || pageIds.has(omm)) {
+              throw new Error(`Geometry release SW-OMM[${oi}] references a V7 geometry/query/metadata blob`);
+            }
+            const ommRow = requireBlob(omm, "sw-omm-n3");
+            const ommKinds = ommRow.kinds ?? [ommRow.kind];
+            if (ommKinds.some((k) => k === "geometry" || k === "query" || k === "geometry-metadata")) {
+              throw new Error(`Geometry release SW-OMM[${oi}] collides with a V7 page kind`);
+            }
+            const asset = pack.assets[oi];
+            let attributeMask = 3;
+            for (let g = asset.groupBegin; g < asset.groupBegin + asset.groupCount; g++) {
+              const formatIdx = qView.getUint32(128 + g * 64 + 16, true);
+              attributeMask |= pack.vertexFormats[formatIdx]?.attributeMask ?? 0;
+            }
+            validateReleaseOpacityMicromapBinding(bindingRaw, {
+              productId: pack.header.productId,
+              assetIndex: oi,
+              assetId: asset.assetId,
+              sourceTriangleCount: asset.sourceTriangleCount,
+              attributeMask
+            });
+            const ommBytes = await readBlobBytes(omm, 16 * 1024 ** 2);
+            decodeSparseOpacityMicromapN3Strict(ommBytes, {
+              expectedTriangleCount: asset.sourceTriangleCount
+            });
           }
         }
       } else if (row.kind === "material") {

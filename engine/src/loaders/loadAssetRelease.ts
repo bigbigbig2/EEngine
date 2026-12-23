@@ -20,7 +20,8 @@ import { meshSdfSourceFromBlobsV1 } from "../assets/geometry-product/GeometryMes
 import type { CookedGeometryRegistration, CookedRangeSpan } from "../assets/codec/CookedAssetProtocol.js";
 import { mat4Identity } from "../core/math/Mat4.js";
 import {
-  decodeSparseOpacityMicromapN3,
+  decodeSparseOpacityMicromapN3Strict,
+  validateReleaseOpacityMicromapBinding,
   type SparseOpacityMicromapN3
 } from "../geometry/SparseOpacityMicromap.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
@@ -68,8 +69,10 @@ interface GeometryProduct {
   pages: { geometry: string; query: string }[];
   /** Mesh SDF page blobs in pack order (GI P2-1); absent when the pack has no SDF section. */
   meshSdf?: string[];
-  /** Optional per-asset N=3 SW-OMM binary blobs (M1); null/absent for pure opaque assets (0 B). */
+  /** Optional per-asset N=3 SW-OMM binary blobs (M1/R1.07); null/absent for pure opaque assets (0 B). */
   opacityMicromaps?: (string | null)[];
+  /** Required per-asset identity bindings when `opacityMicromaps` is present (R1.07). */
+  opacityMicromapBindings?: (Record<string, unknown> | null)[];
 }
 interface PreparedReleaseGeometry {
   readonly product: GeometryProduct;
@@ -568,7 +571,9 @@ export class AssetReleaseScene {
             product.schema !== "eengine-geometry-release-v1" ||
             !Array.isArray(product.pages) ||
             (product.meshSdf !== undefined && !Array.isArray(product.meshSdf)) ||
-            (product.opacityMicromaps !== undefined && !Array.isArray(product.opacityMicromaps))
+            (product.opacityMicromaps !== undefined && !Array.isArray(product.opacityMicromaps)) ||
+            (product.opacityMicromapBindings !== undefined &&
+              (product.opacityMicromaps === undefined || !Array.isArray(product.opacityMicromapBindings)))
           )
             throw new Error("Invalid geometry release product");
           const location = await this.release.location(product.metadata, combined);
@@ -619,24 +624,62 @@ export class AssetReleaseScene {
             )
           );
           let opacityMicromaps: readonly (SparseOpacityMicromapN3 | undefined)[] | undefined;
-          if (product.opacityMicromaps !== undefined && product.opacityMicromaps.length > 0) {
-            const decodedOmms: (SparseOpacityMicromapN3 | undefined)[] = new Array(product.opacityMicromaps.length);
-            for (let oi = 0; oi < product.opacityMicromaps.length; oi++) {
+          if (product.opacityMicromaps !== undefined) {
+            if (
+              product.opacityMicromaps.length !== pack.assets.length ||
+              !product.opacityMicromaps.some((entry) => entry !== null)
+            ) {
+              throw new Error(
+                `Geometry release SW-OMM slot count (${product.opacityMicromaps.length}) disagrees with pack assets (${pack.assets.length})`
+              );
+            }
+            if (
+              !Array.isArray(product.opacityMicromapBindings) ||
+              product.opacityMicromapBindings.length !== pack.assets.length
+            ) {
+              throw new Error("Geometry release SW-OMM sidecars lack matching opacityMicromapBindings");
+            }
+            const v7BlobIds = new Set<string>([
+              product.metadata,
+              ...product.pages.flatMap((page) => [page.geometry, page.query]),
+              ...(product.meshSdf ?? [])
+            ]);
+            const decodedOmms: (SparseOpacityMicromapN3 | undefined)[] = new Array(pack.assets.length);
+            for (let oi = 0; oi < pack.assets.length; oi++) {
               const ommId = product.opacityMicromaps[oi];
-              if (typeof ommId !== "string" || ommId.length === 0) continue;
+              const bindingRaw = product.opacityMicromapBindings[oi];
+              if (ommId === null) {
+                if (bindingRaw !== null) {
+                  throw new Error(`Geometry release SW-OMM binding[${oi}] must be null when sidecar is null`);
+                }
+                continue;
+              }
+              if (typeof ommId !== "string" || ommId.length === 0 || v7BlobIds.has(ommId)) {
+                throw new Error(`Geometry release SW-OMM[${oi}] references an invalid or V7 page blob`);
+              }
+              const ommLoc = await this.release.location(ommId, combined);
+              combined.throwIfAborted();
+              if (ommLoc.kind !== "sw-omm-n3") {
+                throw new Error(
+                  `Geometry release SW-OMM[${oi}] has unexpected blob kind '${ommLoc.kind}' (V7 pages cannot masquerade as release sidecars)`
+                );
+              }
+              const asset = pack.assets[oi]!;
+              const binding = validateReleaseOpacityMicromapBinding(bindingRaw, {
+                productId: pack.header.productId,
+                assetIndex: oi,
+                assetId: asset.assetId,
+                sourceTriangleCount: asset.sourceTriangleCount,
+                attributeMask: masks[oi]
+              });
               const raw = await this.release.read(ommId, 16 * 1024 ** 2, combined);
               combined.throwIfAborted();
-              if (raw.byteLength >= 16 && (raw.byteLength & 3) === 0) {
-                const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2).slice();
-                const parsed = decodeSparseOpacityMicromapN3(words);
-                if (parsed.packedWords.length > 0) {
-                  decodedOmms[oi] = parsed;
-                }
-              }
+              decodedOmms[oi] = decodeSparseOpacityMicromapN3Strict(raw, {
+                expectedTriangleCount: asset.sourceTriangleCount,
+                binding
+              });
             }
-            if (decodedOmms.some((entry) => entry !== undefined)) {
-              opacityMicromaps = Object.freeze(decodedOmms);
-            }
+            opacityMicromaps = Object.freeze(decodedOmms);
           }
           return { product, pack, profiles, ...(opacityMicromaps !== undefined ? { opacityMicromaps } : {}) };
         } catch (error) {

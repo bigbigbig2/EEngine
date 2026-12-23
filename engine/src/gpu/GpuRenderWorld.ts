@@ -109,6 +109,10 @@ export interface VirtualGeometrySceneSource {
   readonly impostorLayers?: ReadonlyMap<number, number>;
   /** Optional per-instance N=3 SW-OMM table for VirtualGeometry InstanceSet primitives. */
   readonly instanceOmms?: readonly (SparseOpacityMicromapN3 | undefined)[];
+  /** Set by `ScenePublication` when `instanceOmms` already went through strict triangle/generation gating. */
+  readonly validatedInstanceOmms?: boolean;
+  /** Number of candidate OMMs rejected by `ScenePublication` due to mapping/generation/material mismatch. */
+  readonly rejectedOmmCount?: number;
 }
 
 export interface PackedSceneMaterialPatch {
@@ -485,7 +489,9 @@ export class GpuRenderWorld {
         const slotOmms = new Map<number, SparseOpacityMicromapN3>();
         for (let i = 0; i < source.count; i++) {
           const mat = source.materials[source.materialIndices[i]!]!;
-          const omm = source.instanceOmms?.[i] ?? source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap;
+          const omm = source.validatedInstanceOmms
+            ? source.instanceOmms?.[i]
+            : (source.instanceOmms?.[i] ?? source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap);
           if (omm !== undefined && omm.packedWords.length > 0) {
             slotOmms.set(dom.physicalSlots[i]!, omm);
           }
@@ -512,7 +518,9 @@ export class GpuRenderWorld {
         const slotOmms = new Map<number, SparseOpacityMicromapN3>();
         for (let i = 0; i < source.count; i++) {
           const mat = source.materials[source.materialIndices[i]!]!;
-          const omm = source.instanceOmms?.[i] ?? source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap;
+          const omm = source.validatedInstanceOmms
+            ? source.instanceOmms?.[i]
+            : (source.instanceOmms?.[i] ?? source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap);
           if (omm !== undefined && omm.packedWords.length > 0) {
             slotOmms.set(dom.physicalSlots[i]!, omm);
           }

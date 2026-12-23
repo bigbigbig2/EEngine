@@ -370,11 +370,24 @@ export class ShadowAccelerationOwner {
         }
         const ordinalOmms = new Map<number, SparseOpacityMicromapN3>();
         const physSlots = generation!.source.physicalSlots;
+        const geomKeys = generation!.source.geometryKeys;
         for (let ord = 0; ord < physSlots.length; ord++) {
           const omm = swOmmBySlot.get(physSlots[ord]!);
-          if (omm !== undefined && omm.packedWords.length > 0) {
-            ordinalOmms.set(ord, omm);
+          if (omm === undefined || omm.packedWords.length === 0) continue;
+          const binding = omm.binding;
+          if (binding !== undefined && ord * 3 + 2 < geomKeys.length) {
+            const keySlot = geomKeys[ord * 3]!;
+            const keyGen = geomKeys[ord * 3 + 1]!;
+            const keyGeom = geomKeys[ord * 3 + 2]!;
+            if (
+              (binding.productTableSlot !== undefined && binding.productTableSlot !== keySlot) ||
+              (binding.productGeneration !== undefined && binding.productGeneration !== keyGen) ||
+              (binding.geometryIndex !== undefined && binding.geometryIndex !== keyGeom)
+            ) {
+              continue;
+            }
           }
+          ordinalOmms.set(ord, omm);
         }
         const packed = packInstanceSwOmmTable(ordinalOmms);
         if (packed !== null) {

@@ -1636,7 +1636,7 @@ export class VirtualGeometryResidency {
   async preparePageForUpload(page: GeometryPageProductV1): Promise<void> {
     const prepared = this.#prepareResidentPage(page);
     if (prepared.draw) return;
-    const draw = await prepareResidentDrawPage(this.#descriptor, page.pageId, page.bytes);
+    const draw = await prepareResidentDrawPage(this.#descriptor, page.pageId, page.bytes, page.queryBytes);
     if (this.#destroyed || page.revision !== this.#descriptor.revision) {
       throw new Error("Resident draw preparation completed for an obsolete owner");
     }

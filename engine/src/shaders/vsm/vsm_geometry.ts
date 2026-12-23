@@ -447,7 +447,8 @@ fn vsm_sw_raster_triangle(
   double_sided: bool,
   is_dynamic_layer: bool,
   omm_base_word: u32,
-  omm_tri_idx: u32
+  omm_tri_idx: u32,
+  mirrored_12: bool
 ) -> bool {
   if (page_index >= settings.source.x || (page.flags & 16u) != 0u) {
     return false;
@@ -478,7 +479,7 @@ fn vsm_sw_raster_triangle(
     return true;
   }
   var det_fb = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-  var swapped_12 = false;
+  var swapped_12 = mirrored_12;
   if (det_fb >= 0.0) {
     if (!double_sided || det_fb == 0.0) {
       return true;
@@ -490,7 +491,7 @@ fn vsm_sw_raster_triangle(
     z1 = z2;
     z2 = tmp_z;
     det_fb = -det_fb;
-    swapped_12 = true;
+    swapped_12 = !swapped_12;
   }
   let q0 = vec2i(round(p0 * 256.0));
   let q1 = vec2i(round(p1 * 256.0));
@@ -751,16 +752,19 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
       let base_w = sw_omm_buf[1u + header.instance_slot * 2u];
       let tri_base = sw_omm_buf[2u + header.instance_slot * 2u];
       if (base_w != 0xffffffffu && base_w < arrayLength(&sw_omm_buf)) {
-        // M1: include per-cluster asset triangle offset (ColdClusterMeta.reserved) so multi-cluster meshes never collide on 0..127.
+        // R1.07: ColdClusterMeta.reserved stores a verified exact-leaf sequential original-triangle base,
+        // or 0xffffffff when the cluster is simplified (LOD>0) or non-sequentially remapped.
         let cold_meta = cold_cluster_meta_read(&source_heap, header.descriptor_slot);
-        tri_omm_idx = tri_base + cold_meta.reserved + triangle;
-        let t_state = vsm_sw_omm_tri_state(base_w, tri_omm_idx);
-        if (t_state == SW_OMM_TRI_TRANSPARENT) {
-          tri_omm_discard = true;
-        } else if (t_state == SW_OMM_TRI_OPAQUE) {
-          tri_omm_solid = true;
-        } else if (t_state == SW_OMM_TRI_MIXED) {
-          tri_omm_base = base_w;
+        if (cold_meta.reserved != 0xffffffffu) {
+          tri_omm_idx = tri_base + cold_meta.reserved + triangle;
+          let t_state = vsm_sw_omm_tri_state(base_w, tri_omm_idx);
+          if (t_state == SW_OMM_TRI_TRANSPARENT) {
+            tri_omm_discard = true;
+          } else if (t_state == SW_OMM_TRI_OPAQUE) {
+            tri_omm_solid = true;
+          } else if (t_state == SW_OMM_TRI_MIXED) {
+            tri_omm_base = base_w;
+          }
         }
       }
     }
@@ -800,7 +804,8 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
                   double_sided,
                   is_dynamic_layer,
                   select(tri_omm_base, 0xffffffffu, is_opaque || tri_omm_solid),
-                  tri_omm_idx
+                  tri_omm_idx,
+                  wg_mirror != 0u
                 );
               }
               if (handled_sw) {

@@ -23,13 +23,21 @@ import {
 } from "../scene/RenderSource.js";
 import { mat4Multiply } from "../core/math/Mat4.js";
 import { StandardMaterial } from "../material/StandardMaterial.js";
+import { TransparencyMode } from "../material/enums.js";
 import { createProceduralModel, proceduralModelKey } from "../assets/geometry-product/ProceduralModel.js";
 import { geometryProductWorkload } from "../assets/geometry-product/GeometryProductWorkload.js";
 import { GpuModelResidency } from "./GpuModelResidency.js";
 import type { Texture } from "../texture/Texture.js";
 import { publishGeometrySceneDelta, type GeometryRowEdit } from "./GeometrySceneDelta.js";
 import { WorldModelDirectory } from "./WorldModelDirectory.js";
-import type { SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
+import {
+  SW_OMM_HEADER_WORDS,
+  materialBaseColorUvAffine,
+  textureWrapToAddressMode,
+  withOpacityMicromapBinding,
+  type SparseOpacityMicromapN3
+} from "../geometry/SparseOpacityMicromap.js";
+import { bytesToHex } from "../assets/GeometryAbiV5.js";
 import type {
   SceneAdmissionEvidence,
   SceneStreamingEvidence,
@@ -119,6 +127,110 @@ interface PreparedPublication {
   commit(command: GPUCommandContext, retirement?: Promise<void>): void;
 }
 const DEFAULT_FLAGS = 7;
+
+/**
+ * Validates and stamps a candidate `SparseOpacityMicromapN3` for one published scene instance (R1.07).
+ * Rejects triangle-count mismatches, wrong productId/assetId/generation bindings, non-MASK materials,
+ * and standard-material cutoff/UV/wrap/affine drift so wrong mappings never cause false skips.
+ */
+function resolveVerifiedInstanceOmm(
+  row: Row,
+  geometryIndex: number
+): { readonly omm?: SparseOpacityMicromapN3; readonly rejected: boolean } {
+  const candidate =
+    row.primitive.opacityMicromap ??
+    row.part?.appearance.opacityMicromaps?.[row.localAsset] ??
+    row.material.opacity_micromap;
+  if (candidate === undefined || candidate.packedWords.length === 0) {
+    return { rejected: false };
+  }
+  if (row.part === undefined || row.material.transparency_mode !== TransparencyMode.AlphaTested) {
+    return { rejected: true };
+  }
+  const shard = row.part.shard;
+  const assetOffset = row.localAsset * 128;
+  const assetRecords = shard.descriptor.assetRecords;
+  if (assetOffset + 128 > assetRecords.byteLength) {
+    return { rejected: true };
+  }
+  const record = new DataView(assetRecords.buffer, assetRecords.byteOffset + assetOffset, 128);
+  const sourceTriangleCount = record.getUint32(104, true);
+  if (
+    sourceTriangleCount === 0 ||
+    candidate.packedWords.length < SW_OMM_HEADER_WORDS ||
+    candidate.triangleCount !== sourceTriangleCount ||
+    candidate.packedWords[0] !== sourceTriangleCount
+  ) {
+    return { rejected: true };
+  }
+  const binding = candidate.binding;
+  if (binding !== undefined) {
+    if (binding.sourceTriangleCount !== undefined && binding.sourceTriangleCount !== sourceTriangleCount) {
+      return { rejected: true };
+    }
+    if (binding.assetIndex !== undefined && binding.assetIndex !== row.localAsset) {
+      return { rejected: true };
+    }
+    if (binding.productId !== undefined && binding.productId !== bytesToHex(shard.descriptor.productId)) {
+      return { rejected: true };
+    }
+    if (
+      binding.assetId !== undefined &&
+      binding.assetId !== bytesToHex(assetRecords.subarray(assetOffset, assetOffset + 32))
+    ) {
+      return { rejected: true };
+    }
+    if (binding.productGeneration !== undefined && binding.productGeneration !== shard.productGeneration) {
+      return { rejected: true };
+    }
+    if (binding.productTableSlot !== undefined && binding.productTableSlot !== shard.productTableSlot) {
+      return { rejected: true };
+    }
+    if (binding.geometryIndex !== undefined && binding.geometryIndex !== geometryIndex) {
+      return { rejected: true };
+    }
+    if (row.material.appearance_definition == null) {
+      const expectedCutoff = row.material.alpha_cutoff ?? 0.5;
+      if (binding.alphaCutoff !== undefined && Math.abs(binding.alphaCutoff - expectedCutoff) > 1e-4) {
+        return { rejected: true };
+      }
+      if (binding.uvSet !== undefined && binding.uvSet !== row.material.base_color_uv_set) {
+        return { rejected: true };
+      }
+      const albedo = row.material.texture_albedo;
+      if (albedo !== undefined) {
+        if (binding.addressU !== undefined && binding.addressU !== textureWrapToAddressMode(albedo.wrapS)) {
+          return { rejected: true };
+        }
+        if (binding.addressV !== undefined && binding.addressV !== textureWrapToAddressMode(albedo.wrapT)) {
+          return { rejected: true };
+        }
+        if (binding.uvAffine !== undefined) {
+          const matAffine = materialBaseColorUvAffine(
+            row.material.base_color_uv_offset,
+            row.material.base_color_uv_scale,
+            row.material.base_color_uv_rotation
+          );
+          for (let k = 0; k < 6; k++) {
+            if (Math.abs(binding.uvAffine[k]! - matAffine[k]!) > 1e-3) {
+              return { rejected: true };
+            }
+          }
+        }
+      }
+    }
+  }
+  return {
+    rejected: false,
+    omm: withOpacityMicromapBinding(candidate, {
+      ...(binding ?? {}),
+      sourceTriangleCount,
+      productTableSlot: shard.productTableSlot,
+      productGeneration: shard.productGeneration,
+      geometryIndex
+    })
+  };
+}
 /** A source change while row construction yields is retryable even
  * before build returns its prepared transaction. Preserve the frozen witness
  * across row rollback; ordinary command or data failures remain terminal. */
@@ -1822,6 +1934,7 @@ export class ScenePublication {
     }
     let impostorLayers: Map<number, number> | undefined;
     let instanceOmms: Array<SparseOpacityMicromapN3 | undefined> | undefined;
+    let rejectedOmmCount = 0;
     for (let i = 0; i < count; i++) {
       const row = rows[i]!;
       const layer = row.primitive.impostorLayer;
@@ -1829,12 +1942,12 @@ export class ScenePublication {
         impostorLayers ??= new Map<number, number>();
         impostorLayers.set(geometryIndices[i]!, layer);
       }
-      const omm =
-        row.primitive.opacityMicromap ??
-        row.part?.appearance.opacityMicromaps?.[row.localAsset];
-      if (omm !== undefined && omm.packedWords.length > 0) {
+      const resolvedOmm = resolveVerifiedInstanceOmm(row, geometryIndices[i]!);
+      if (resolvedOmm.rejected) {
+        rejectedOmmCount++;
+      } else if (resolvedOmm.omm !== undefined) {
         instanceOmms ??= new Array(count);
-        instanceOmms[i] = omm;
+        instanceOmms[i] = resolvedOmm.omm;
       }
     }
     const source: VirtualGeometrySceneSource = {
@@ -1863,6 +1976,8 @@ export class ScenePublication {
       boundsSpheres,
       boundsMin,
       boundsMax,
+      validatedInstanceOmms: true,
+      ...(rejectedOmmCount > 0 ? { rejectedOmmCount } : {}),
       ...(impostorLayers !== undefined ? { impostorLayers } : {}),
       ...(instanceOmms !== undefined ? { instanceOmms } : {}),
     };

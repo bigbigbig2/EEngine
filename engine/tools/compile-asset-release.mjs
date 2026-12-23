@@ -21,6 +21,11 @@ import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 import { MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
+import { offlineMaskCoverages, bakePackOpacityMicromapsN3 } from "./offline-mask-coverage.mjs";
+import {
+  decodeSparseOpacityMicromapN3Strict,
+  validateReleaseOpacityMicromapBinding
+} from "../.test-dist/geometry/SparseOpacityMicromap.js";
 import { mapOfflineWork } from "./offline-work.mjs";
 import { readImagePayloadIndex } from "./image-payloads.mjs";
 import { ImageTextureSource } from "../.test-dist/assets/ImageTextureSource.js";
@@ -34,6 +39,7 @@ import { OfflineInstanceSpool } from "./offline-instance-spool.mjs";
 export async function compileAssetRelease({
   output,
   cas = DEFAULT_ASSET_COMPILER_STORE,
+  lodCas,
   compiled,
   catalog,
   imageProducts = [],
@@ -123,6 +129,48 @@ export async function compileAssetRelease({
         blobs.findLast((blob) => blob.id === id),
         hints
       );
+    const materialInputs = catalog?.document ? offlineMaterialInputs(catalog.document) : { materials: [] };
+    const coverageStore = new AssetCompilerStore(lodCas ?? cas, signal);
+    // Resolve unambiguous per-(pack, assetRecordIndex) MASK coverages so every release MASK asset
+    // produces a verified sw-omm-n3 sidecar; shared assets with conflicting materials stay null.
+    const packAssetCoverages = new Map();
+    if (compiled.packs.length > 0 && catalog?.document && Array.isArray(compiled.prototypes) && compiled.prototypes.length > 0) {
+      const maskCoverages = await offlineMaskCoverages({ catalog, materialInputs, store: coverageStore, signal });
+      if (maskCoverages.size > 0) {
+        const boundByPackAsset = new Map();
+        for (const prototype of compiled.prototypes) {
+          for (const domain of prototype.domains ?? []) {
+            const asset = compiled.assets?.[domain.asset];
+            if (!asset) continue;
+            const key = `${asset.pack}/${asset.assetRecordIndex}`;
+            const cov = maskCoverages.get(domain.material);
+            const candidate = cov?.reducible && cov.exactness !== "texel-centre" ? cov : null;
+            if (!boundByPackAsset.has(key)) {
+              boundByPackAsset.set(key, candidate);
+            } else {
+              const prev = boundByPackAsset.get(key);
+              if (prev === null || candidate === null || prev.id !== candidate.id) {
+                boundByPackAsset.set(key, null);
+              }
+            }
+          }
+        }
+        const ecovCache = new Map();
+        for (const [key, cov] of boundByPackAsset) {
+          if (!cov) continue;
+          const [packIdxStr, assetIdxStr] = key.split("/");
+          const pIdx = Number(packIdxStr), aIdx = Number(assetIdxStr);
+          let ecovBytes = ecovCache.get(cov.id);
+          if (!ecovBytes) {
+            ecovBytes = await coverageStore.readBlob(cov.id, cov.bytes);
+            ecovCache.set(cov.id, ecovBytes);
+          }
+          let list = packAssetCoverages.get(pIdx);
+          if (!list) packAssetCoverages.set(pIdx, (list = new Map()));
+          list.set(aIdx, { ecovBytes, ecovHash: cov.id });
+        }
+      }
+    }
     const geometry = [],
       geometryBounds = [];
     let pagesCompleted = 0,
@@ -233,17 +281,81 @@ export async function compileAssetRelease({
         }
         const packMeta = compiled.packs[packIndex];
         const opacityMicromaps = [];
+        const opacityMicromapBindings = [];
         if (Array.isArray(packMeta?.opacityMicromaps)) {
-          for (const entry of packMeta.opacityMicromaps) {
-            if (!entry || !(entry instanceof Uint8Array || ArrayBuffer.isView(entry)) || entry.byteLength < 16) {
+          if (packMeta.opacityMicromaps.length !== pack.assets.length) {
+            throw new Error(
+              `Explicit pack opacityMicromaps length (${packMeta.opacityMicromaps.length}) disagrees with pack assets (${pack.assets.length})`
+            );
+          }
+          const explicitBindings = packMeta.opacityMicromapBindings;
+          if (!Array.isArray(explicitBindings) || explicitBindings.length !== pack.assets.length) {
+            throw new Error("Explicit pack opacityMicromaps requires matching opacityMicromapBindings");
+          }
+          for (let a = 0; a < pack.assets.length; a++) {
+            const entry = packMeta.opacityMicromaps[a];
+            const bindingRaw = explicitBindings[a];
+            if (entry === null || entry === undefined) {
+              if (bindingRaw !== null && bindingRaw !== undefined) {
+                throw new Error(`Unexpected SW-OMM binding for null opacityMicromaps[${a}]`);
+              }
               opacityMicromaps.push(null);
+              opacityMicromapBindings.push(null);
             } else {
-              opacityMicromaps.push(
-                await put(Buffer.from(entry.buffer, entry.byteOffset, entry.byteLength), "sw-omm-n3", 0)
-              );
+              if (!(entry instanceof Uint8Array || ArrayBuffer.isView(entry))) {
+                throw new Error(`Invalid explicit SW-OMM buffer at asset ${a}`);
+              }
+              const bytes = Buffer.from(entry.buffer, entry.byteOffset, entry.byteLength);
+              const validatedBinding = validateReleaseOpacityMicromapBinding(bindingRaw, {
+                productId: pack.header.productId,
+                assetIndex: a,
+                assetId: pack.assets[a].assetId,
+                sourceTriangleCount: pack.assets[a].sourceTriangleCount
+              });
+              decodeSparseOpacityMicromapN3Strict(bytes, {
+                expectedTriangleCount: pack.assets[a].sourceTriangleCount
+              });
+              const ommId = await put(bytes, "sw-omm-n3", 0);
+              layout(ommId, { dependencyGroup, firstUseClass: 1 });
+              opacityMicromaps.push(ommId);
+              opacityMicromapBindings.push({
+                productId: validatedBinding.productId,
+                assetIndex: validatedBinding.assetIndex,
+                assetId: validatedBinding.assetId,
+                sourceTriangleCount: validatedBinding.sourceTriangleCount,
+                uvSet: validatedBinding.uvSet,
+                alphaCutoff: validatedBinding.alphaCutoff,
+                addressU: validatedBinding.addressU,
+                addressV: validatedBinding.addressV,
+                uvAffine: [...validatedBinding.uvAffine],
+                coverageHash: validatedBinding.coverageHash
+              });
+            }
+          }
+        } else {
+          const perAsset = packAssetCoverages.get(packIndex);
+          if (perAsset && perAsset.size > 0) {
+            const assetCoverages = Array.from({ length: pack.assets.length }, (_, a) => perAsset.get(a) ?? null);
+            const baked = await bakePackOpacityMicromapsN3({
+              pack,
+              readBlockBytes: (block) => read(block.offset, block.encodedBytes),
+              assetCoverages
+            });
+            for (const item of baked) {
+              if (!item) {
+                opacityMicromaps.push(null);
+                opacityMicromapBindings.push(null);
+              } else {
+                const ommId = await put(Buffer.from(item.bytes.buffer, item.bytes.byteOffset, item.bytes.byteLength), "sw-omm-n3", 0);
+                layout(ommId, { dependencyGroup, firstUseClass: 1 });
+                opacityMicromaps.push(ommId);
+                opacityMicromapBindings.push(item.binding);
+              }
             }
           }
         }
+        const hasOmm = opacityMicromaps.some((id) => id !== null);
+        const ommDeps = hasOmm ? opacityMicromaps.filter((id) => id !== null) : [];
         geometry.push(
           await put(
             Buffer.from(
@@ -253,7 +365,7 @@ export async function compileAssetRelease({
                 metadata,
                 pages,
                 ...(pack.meshSdf ? { meshSdf } : {}),
-                ...(opacityMicromaps.some((id) => id !== null) ? { opacityMicromaps } : {})
+                ...(hasOmm ? { opacityMicromaps, opacityMicromapBindings } : {})
               })
             ),
             "geometry-product",
@@ -263,7 +375,7 @@ export async function compileAssetRelease({
         layout(geometry.at(-1), {
           dependencyGroup,
           firstUseClass: 0,
-          dependencies: [metadata, ...bootstrap]
+          dependencies: [metadata, ...ommDeps, ...bootstrap]
         });
         onProgress?.({
           phase: "prepare-publication-geometry",
@@ -320,7 +432,6 @@ export async function compileAssetRelease({
       }
       layout(id, { dependencyGroup, firstUseClass: 0, dependencies: bootstrap });
     }
-    const materialInputs = catalog?.document ? offlineMaterialInputs(catalog.document) : { materials: [] };
     const sourceMaterials = preparedMaterials ?? materialInputs.materials;
     const liveMaterials = compiled.prototypes.length
       ? [

@@ -479,6 +479,7 @@ export async function cookOfflineScene(options) {
     verificationSession,
     signal,
     cas: options.cas,
+    lodCas: options.lodCas,
     layout: options.layout,
     startupIndex,
     spatialCellSize: options.spatialCellSize,

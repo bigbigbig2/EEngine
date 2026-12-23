@@ -9,6 +9,9 @@ import { TransparencyMode } from "../material/enums.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import {
   buildSparseOpacityMicromapN3,
+  materialBaseColorUvAffine,
+  textureWrapToAddressMode,
+  withOpacityMicromapBinding,
   type SparseOpacityMicromapN3
 } from "../geometry/SparseOpacityMicromap.js";
 import {
@@ -110,20 +113,67 @@ function tryBuildGltfMaskOmm(
     return undefined;
   }
   const tex = material.texture_albedo;
-  const src = tex?.image as
-    | { readonly width?: number; readonly height?: number; readonly data?: Uint8Array | Uint8ClampedArray }
+  const img = tex?.image as
+    | {
+        readonly width?: number;
+        readonly height?: number;
+        readonly data?: Uint8Array | Uint8ClampedArray;
+        readonly source?: {
+          readonly width?: number;
+          readonly height?: number;
+          readonly itemSize?: number;
+          readonly data?: Uint8Array | Uint8ClampedArray;
+        };
+      }
     | undefined;
-  if (!src || !src.data || !(src.width && src.height) || src.data.byteLength < src.width * src.height * 4) {
+  const src = img?.source?.data ? img.source : img;
+  const width = src?.width ?? img?.width;
+  const height = src?.height ?? img?.height;
+  const stride = (src && "itemSize" in src && typeof src.itemSize === "number" ? src.itemSize : 4);
+  if (
+    !src ||
+    !src.data ||
+    !(width && height) ||
+    (stride !== 4 && stride !== 1) ||
+    src.data.byteLength < width * height * stride
+  ) {
     return undefined;
   }
-  const uvAttr = source.attributes.get("uv0") ?? source.attributes.get("uv");
+  const uvSet = material.base_color_uv_set;
+  if (uvSet !== 0 && uvSet !== 1) {
+    return undefined;
+  }
+  const uvAttr =
+    uvSet === 0
+      ? (source.attributes.get("uv0") ?? source.attributes.get("uv"))
+      : source.attributes.get("uv1");
   if (!uvAttr || uvAttr.componentCount < 2) {
     return undefined;
   }
-  const uvs =
+  const rawUvs =
     uvAttr.data instanceof Float32Array
       ? uvAttr.data
       : Float32Array.from(uvAttr.data as ArrayLike<number>);
+  const uvAffine = materialBaseColorUvAffine(
+    material.base_color_uv_offset,
+    material.base_color_uv_scale,
+    material.base_color_uv_rotation
+  );
+  const [a, b, c, d, tx, ty] = uvAffine;
+  const isIdentity = a === 1 && b === 0 && c === 0 && d === 1 && tx === 0 && ty === 0;
+  let uvs = rawUvs;
+  if (!isIdentity) {
+    uvs = new Float32Array(rawUvs.length);
+    for (let i = 0; i < rawUvs.length; i += 2) {
+      const u = rawUvs[i]!;
+      const v = rawUvs[i + 1]!;
+      uvs[i] = a * u + b * v + tx;
+      uvs[i + 1] = c * u + d * v + ty;
+    }
+  }
+  const addressU = textureWrapToAddressMode(tex?.wrapS);
+  const addressV = textureWrapToAddressMode(tex?.wrapT);
+  const alphaCutoff = material.alpha_cutoff ?? 0.5;
   const data =
     src.data instanceof Uint8Array
       ? src.data
@@ -132,17 +182,28 @@ function tryBuildGltfMaskOmm(
     indices: source.indices,
     uvs,
     alphaSource: {
-      width: src.width,
-      height: src.height,
+      width,
+      height,
       data,
-      stride: 4,
-      alphaOffset: 3
+      stride,
+      alphaOffset: stride === 4 ? 3 : 0,
+      addressU,
+      addressV
     },
-    alphaCutoff: material.alpha_cutoff ?? 0.5,
+    alphaCutoff,
     alphaFactor: material.diffuse_color.a,
     isAlphaTested: true
   });
-  return omm.packedWords.length > 0 ? omm : undefined;
+  if (omm.packedWords.length === 0) return undefined;
+  return withOpacityMicromapBinding(omm, {
+    sourceKind: "runtime-importer",
+    sourceTriangleCount: omm.triangleCount,
+    uvSet,
+    alphaCutoff,
+    addressU,
+    addressV,
+    uvAffine
+  });
 }
 
 export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {

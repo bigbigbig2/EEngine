@@ -13,6 +13,11 @@ import {
   GEOMETRY_CONTROL_CLUSTER_BYTES,
   GEOMETRY_CONTROL_GROUP_BYTES
 } from "./GeometryControlIndex.js";
+import {
+  decodeGeometryQueryPage,
+  geometryQueryPageRecord,
+  type GeometryQueryPage
+} from "./GeometryQueryProduct.js";
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import {
   generateProvokingMeshlet8Bit,
@@ -161,7 +166,7 @@ export async function prepareResidentClusterPage(
   descriptor: GeometryProductDescriptorV1,
   pageId: number,
   bytes: ArrayBuffer,
-  options?: { readonly skipProvoking?: boolean }
+  options?: { readonly skipProvoking?: boolean; readonly queryBytes?: ArrayBuffer }
 ): Promise<ResidentClusterPage> {
   const control = geometryControlIndex(descriptor);
   const directory = new DataView(
@@ -275,9 +280,15 @@ export async function prepareResidentClusterPage(
   const coldRows = new Uint32Array(count * COLD_CLUSTER_META_WORDS);
   let cursor = 0;
 
-  // Precompute per-cluster triangle prefix within each asset (for multi-cluster VSM SW-OMM indexing in ColdClusterMeta.reserved).
+  // Precompute verified exact-leaf sequential original-triangle bases for VSM SW-OMM (ColdClusterMeta.reserved).
+  // Non-leaf LOD>0 clusters or clusters with non-sequential query remapping get 0xffffffff so VSM never indexes
+  // a wrong triangle in the LOD0 OMM sidecar (falls back cleanly to exact HW alpha-tested VSM rasterization).
   const assetTriCursor = new Map<number, number>();
   const clusterFirstTri = new Uint32Array(count);
+  let queryPage: GeometryQueryPage | undefined;
+  if (options?.queryBytes !== undefined) {
+    queryPage = decodeGeometryQueryPage(descriptor, pageId, options.queryBytes);
+  }
   {
     let cIdx = 0;
     for (let localGroup = 0; localGroup < groups; localGroup++) {
@@ -288,13 +299,26 @@ export async function prepareResidentClusterPage(
       const clusterBegin = control.view.getUint32(groupAt + 8, true);
       const mCount = control.view.getUint32(groupAt + 12, true);
       for (let local = 0; local < mCount; local++, cIdx++) {
-        const tCnt = control.view.getUint32(control.clusters + (clusterBegin + local) * 16 + 4, true) & 65535;
-        if (lodLevel === 0) {
-          const prev = assetTriCursor.get(assetId) ?? 0;
-          clusterFirstTri[cIdx] = prev;
-          assetTriCursor.set(assetId, prev + tCnt);
+        const clusterId = clusterBegin + local;
+        const clusterAt = control.clusters + clusterId * 16;
+        const refineGroupId = control.view.getUint32(clusterAt, true);
+        const tCnt = control.view.getUint32(clusterAt + 4, true) & 65535;
+        if (lodLevel === 0 && refineGroupId === 0xffffffff) {
+          if (queryPage !== undefined) {
+            const record = geometryQueryPageRecord(queryPage, clusterId);
+            const at = 64 + record * 20;
+            const primitiveMode = queryPage.view.getUint32(at + 4, true);
+            const base = queryPage.view.getUint32(at + 8, true);
+            clusterFirstTri[cIdx] = primitiveMode === 0 ? base : 0xffffffff;
+          } else if (descriptor.producerKind === "offline-native") {
+            clusterFirstTri[cIdx] = 0xffffffff;
+          } else {
+            const prev = assetTriCursor.get(assetId) ?? 0;
+            clusterFirstTri[cIdx] = prev;
+            assetTriCursor.set(assetId, prev + tCnt);
+          }
         } else {
-          clusterFirstTri[cIdx] = 0;
+          clusterFirstTri[cIdx] = 0xffffffff;
         }
       }
     }

@@ -1905,7 +1905,9 @@ fn gi_cwbvh8_shadow_trace(
           break;
         }
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
-          var ommState = 1u;
+          // Default to UnknownOpaque when no verified OMM sidecar is bound so unbaked or
+          // rejected-generation MASK instances fall back to exact coverage instead of solid occlusion.
+          var ommState = SW_OMM_STATE_UNKNOWN_OPAQUE;
           var ommBase = 0xffffffffu;
           var ommTriBase = 0u;
           // M1: prefer per-instance OMM table (magic "OMM3") when present so multi-asset MASK material sharing never collides.

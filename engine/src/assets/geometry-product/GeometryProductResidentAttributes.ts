@@ -24,8 +24,12 @@ const drawPages = new WeakMap<ArrayBuffer, Promise<ResidentClusterPage>>();
 export function prepareResidentDrawPage(
   descriptor: GeometryProductDescriptorV1,
   pageId: number,
-  bytes: ArrayBuffer
+  bytes: ArrayBuffer,
+  queryBytes?: ArrayBuffer
 ): Promise<ResidentClusterPage> {
+  if (queryBytes !== undefined) {
+    return prepareResidentClusterPage(descriptor, pageId, bytes, { queryBytes });
+  }
   let pending = drawPages.get(bytes);
   if (!pending) {
     pending = prepareResidentClusterPage(descriptor, pageId, bytes);
