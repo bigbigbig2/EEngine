@@ -2051,7 +2051,8 @@ fn gi_screen_probe_world_trace_cwbvh8(
       }
       break;
     } else if dynPhase == 1u {
-      if !hit.hit {
+      // R2.02: Only proven-escaped shadow rays grant sun visibility; unresolved stays unlit.
+      if hit.escaped {
         out.surf.w |= 1u;
       }
       dynPhase = 2u;

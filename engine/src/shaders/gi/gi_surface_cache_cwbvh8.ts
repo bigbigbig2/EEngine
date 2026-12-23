@@ -929,7 +929,8 @@ fn gi_sc_split_cwbvh8_trace(
           out.info = vec4u(3u, 0u, 0u, 0u);
         }
       } else {
-        out.info = vec4u(select(3u, 1u, hit.hit), 0u, 0u, 0u);
+        // R2.02: Never treat unresolved (!hit && !escaped) shadow rays as clear/lit (3u).
+        out.info = vec4u(select(select(0u, 3u, hit.escaped), 1u, hit.hit), 0u, 0u, 0u);
       }
       break;
     } else if stepIsWallCheck {
@@ -954,7 +955,8 @@ fn gi_sc_split_cwbvh8_trace(
       }
       break;
     } else if dynPhase == 1u {
-      if !hit.hit {
+      // R2.02: Only proven-escaped shadow rays grant sun visibility; unresolved stays unlit.
+      if hit.escaped {
         out.surf.w |= 1u;
       }
       dynPhase = 2u;

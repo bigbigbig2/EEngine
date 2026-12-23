@@ -4,10 +4,26 @@ import { GI_SCENE_INSTANCE_LIMIT, GI_SCENE_QUERY_WORKGROUP } from "../../.test-d
 import {
   GI_CWBVH8_LDS_STACK_DEPTH,
   GI_CWBVH8_NODE_BYTES,
+  GI_CWBVH8_SHADOW_OPAQUE_OMM_WGSL,
   GI_CWBVH8_TRIANGLE_BYTES,
   GI_CWBVH8_WORKGROUP,
+  giCwbvh8RefractTraceCore8InlineWgsl,
+  giCwbvh8RefractTraceInlineWgsl,
   giCwbvh8TraceWgsl,
 } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
+import {
+  buildQueryHeaderInitWords,
+  computeQueryArenaLayout,
+  decodeQueryHeaders,
+  QUERY_HEADER_BYTES,
+  QUERY_HEADER_WORDS,
+  QUERY_HEADER_WORD_OFFSETS,
+  QUERY_KIND,
+  verifyQueryWaveConservation,
+} from "../../.test-dist/gpu/QueryQueueAbi.js";
+import { giSurfaceCacheSplitCwbvh8TraceWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
+import { giScreenProbeWorldTraceCwbvh8Wgsl } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
+import { reflCwbvhMirrorBounceWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
 import { giExactLeafWgsl } from "../../.test-dist/shaders/gi/gi_exact_leaf.js";
 import {
   GI_MASK_CONTINUATION_WGSL,
@@ -181,4 +197,241 @@ test("C4 counterexample 3: multi-layer co-planar & stacked MASK continuation adv
   assert.match(leafWgsl, /front = hit\.front != mirrored/);
   assert.match(leafWgsl, /fn gi_exact_leaf_continuation/);
   assert.match(GI_MASK_CONTINUATION_WGSL, /fn gi_step_mask/);
+});
+
+test("R2.02 QueryHeader ABI layout and wave input conservation positive & negative controls", () => {
+  assert.equal(QUERY_HEADER_WORDS, 16);
+  assert.equal(QUERY_HEADER_BYTES, 64);
+
+  const layout = computeQueryArenaLayout(64, 256, 4);
+  const words = buildQueryHeaderInitWords(layout, {
+    kind: QUERY_KIND.CLOSEST_HIT,
+    layoutEpoch: 0x1234abcd,
+    wave0Count: 100,
+    indirectWave0: false,
+  });
+
+  // Positive control: 3-wave lossless handoff (100 -> 35 -> 7 -> 0).
+  const setWave = (w, count, resolved, continued, explicitUnresolved, overflow = 0) => {
+    const off = w * QUERY_HEADER_WORDS;
+    words[off + QUERY_HEADER_WORD_OFFSETS.count] = count;
+    words[off + QUERY_HEADER_WORD_OFFSETS.resolved] = resolved;
+    words[off + QUERY_HEADER_WORD_OFFSETS.continued] = continued;
+    words[off + QUERY_HEADER_WORD_OFFSETS.explicitUnresolved] = explicitUnresolved;
+    words[off + QUERY_HEADER_WORD_OFFSETS.overflow] = overflow;
+  };
+  setWave(0, 100, 60, 35, 5);
+  setWave(1, 35, 28, 7, 0);
+  setWave(2, 7, 6, 0, 1);
+  setWave(3, 0, 0, 0, 0);
+  words[QUERY_HEADER_WORD_OFFSETS.spillUsed] = 84;
+
+  const decoded = decodeQueryHeaders(words, 4);
+  assert.equal(decoded[0].kind, QUERY_KIND.CLOSEST_HIT);
+  assert.equal(decoded[0].layoutEpoch, 0x1234abcd);
+  const okReport = verifyQueryWaveConservation(decoded);
+  assert.equal(okReport.valid, true, okReport.violations.join("; "));
+  assert.equal(okReport.totalReceivedWave0, 100);
+  assert.equal(okReport.totalResolved, 94);
+  assert.equal(okReport.totalExplicitUnresolved, 6);
+  assert.equal(okReport.maxWaveReached, 2);
+  assert.equal(okReport.spillUsed, 84);
+
+  // Negative control 1: silently dropped ray on wave 1 breaks wave conservation.
+  setWave(1, 35, 27, 7, 0);
+  const badSum = verifyQueryWaveConservation(decodeQueryHeaders(words, 4));
+  assert.equal(badSum.valid, false);
+
+  // Negative control 2: wave 2 received count disagrees with wave 1 continued count.
+  setWave(1, 35, 28, 7, 0);
+  setWave(2, 6, 6, 0, 0);
+  const badHandoff = verifyQueryWaveConservation(decodeQueryHeaders(words, 4));
+  assert.equal(badHandoff.valid, false);
+
+  // Negative control 3: final wave emits continuation with no downstream wave.
+  setWave(2, 7, 6, 1, 0);
+  setWave(3, 1, 0, 1, 0);
+  const badFinal = verifyQueryWaveConservation(decodeQueryHeaders(words, 4));
+  assert.equal(badFinal.valid, false);
+});
+
+/** Exact CPU reference mirror of R2.02 multi-wave finite-stack spill-pool LIFO closest-hit traversal. */
+function simulateFiniteStackMultiWave(nodes, stackDepth, maxWaves, spillCapacity) {
+  // Each node: { nearT, farT, children?: number[], leafTris?: { t: number, id: number }[] }
+  const spillPool = [];
+  const headers = Array.from({ length: maxWaves }, (_, w) => ({
+    waveIndex: w,
+    count: w === 0 ? 1 : 0,
+    resolved: 0,
+    continued: 0,
+    explicitUnresolved: 0,
+    overflow: 0,
+    spillUsed: 0,
+  }));
+
+  let cont = {
+    requestId: 0,
+    bestT: 100.0,
+    bestId: -1,
+    unresT: Infinity,
+    nodeGroup: [0], // pending siblings at current level
+    spillHead: -1,
+    nearBound: 0.0,
+  };
+
+  let finalResult = null;
+  for (let w = 0; w < maxWaves && cont !== null; w++) {
+    const hdr = headers[w];
+    let { bestT, bestId, unresT, nodeGroup, spillHead, nearBound } = cont;
+    const ldsStack = [];
+    cont = null;
+
+    while (true) {
+      if (nodeGroup.length > 0) {
+        const cur = nodeGroup[0];
+        const rem = nodeGroup.slice(1);
+        if (rem.length > 0) {
+          if (ldsStack.length < stackDepth) {
+            ldsStack.push(rem);
+          } else if (w + 1 < maxWaves && spillPool.length + ldsStack.length + 1 <= spillCapacity) {
+            let prev = spillHead;
+            for (const entry of ldsStack) {
+              spillPool.push({ entry, prev });
+              prev = spillPool.length - 1;
+            }
+            spillPool.push({ entry: rem, prev });
+            prev = spillPool.length - 1;
+            headers[0].spillUsed = spillPool.length;
+            hdr.continued++;
+            headers[w + 1].count++;
+            cont = { requestId: 0, bestT, bestId, unresT, nodeGroup: [cur], spillHead: prev, nearBound };
+            break;
+          } else {
+            hdr.overflow++;
+            unresT = Math.min(unresT, nearBound);
+          }
+        }
+        nodeGroup = [];
+        const node = nodes[cur];
+        if (node.nearT > bestT) {
+          continue;
+        }
+        if (node.leafTris) {
+          for (const tri of node.leafTris) {
+            if (tri.t < bestT) {
+              bestT = tri.t;
+              bestId = tri.id;
+            }
+          }
+        }
+        if (node.children && node.children.length > 0) {
+          const hitChildren = node.children
+            .filter((cid) => nodes[cid].nearT <= bestT)
+            .sort((a, b) => nodes[a].nearT - nodes[b].nearT);
+          if (hitChildren.length > 0) {
+            const first = hitChildren[0];
+            const rest = hitChildren.slice(1);
+            if (rest.length > 0) {
+              if (ldsStack.length < stackDepth) {
+                ldsStack.push(rest);
+              } else if (w + 1 < maxWaves && spillPool.length + ldsStack.length + 1 <= spillCapacity) {
+                let prev = spillHead;
+                for (const entry of ldsStack) {
+                  spillPool.push({ entry, prev });
+                  prev = spillPool.length - 1;
+                }
+                spillPool.push({ entry: rest, prev });
+                prev = spillPool.length - 1;
+                headers[0].spillUsed = spillPool.length;
+                hdr.continued++;
+                headers[w + 1].count++;
+                cont = { requestId: 0, bestT, bestId, unresT, nodeGroup: [first], spillHead: prev, nearBound };
+                break;
+              } else {
+                hdr.overflow++;
+                unresT = Math.min(unresT, nearBound);
+              }
+            }
+            nodeGroup = [first];
+          }
+        }
+      } else if (ldsStack.length > 0) {
+        nodeGroup = ldsStack.pop();
+      } else if (spillHead >= 0) {
+        nodeGroup = spillPool[spillHead].entry;
+        spillHead = spillPool[spillHead].prev;
+      } else {
+        if (unresT <= bestT) {
+          hdr.explicitUnresolved++;
+          finalResult = { status: "UNRESOLVED", bestT, bestId: -1 };
+        } else if (bestId >= 0) {
+          hdr.resolved++;
+          finalResult = { status: "HIT", bestT, bestId };
+        } else {
+          hdr.resolved++;
+          finalResult = { status: "CLEAR", bestT, bestId: -1 };
+        }
+        break;
+      }
+    }
+  }
+  return { finalResult, headers };
+}
+
+test("R2.02 finite-stack LIFO spill finds nearer hit in later branch under stackDepth=1 and never finalizes truncated candidate on overflow", () => {
+  // Deep tree: near-AABB branch descends first and hits FAR triangle (t=8.0), while a deeper
+  // sibling branch (spilled under stackDepth=1!) holds the true NEAR triangle (t=2.0).
+  const nodes = [
+    { nearT: 1.0, farT: 10.0, children: [1, 2] }, // 0: root
+    { nearT: 1.0, farT: 10.0, children: [3, 4] }, // 1: near-AABB subtree
+    { nearT: 1.5, farT: 4.0, leafTris: [{ t: 2.0, id: 99 }] }, // 2: later branch with NEAR triangle (t=2.0)!
+    { nearT: 1.0, farT: 9.0, children: [5, 6] }, // 3: deeper decoy
+    { nearT: 1.2, farT: 9.0, leafTris: [{ t: 7.5, id: 44 }] }, // 4
+    { nearT: 1.0, farT: 9.0, leafTris: [{ t: 8.0, id: 10 }] }, // 5: first visited leaf (FAR t=8.0)
+    { nearT: 1.1, farT: 9.0, leafTris: [{ t: 6.5, id: 20 }] }, // 6
+  ];
+
+  // Positive control: stackDepth=1 spills across waves and converges to exact nearest hit t=2.0 (id=99)!
+  const ok = simulateFiniteStackMultiWave(nodes, 1, 8, 64);
+  assert.deepEqual(ok.finalResult, { status: "HIT", bestT: 2.0, bestId: 99 });
+  assert.ok(ok.headers[0].continued === 1, "stackDepth=1 must trigger wave continuation");
+  assert.ok(verifyQueryWaveConservation(ok.headers).valid);
+
+  // Negative control: maxWaves=1 cannot spill -> MUST report UNRESOLVED, never finalize decoy t=8.0 and never CLEAR!
+  const capped = simulateFiniteStackMultiWave(nodes, 1, 1, 64);
+  assert.equal(capped.finalResult.status, "UNRESOLVED");
+  assert.equal(capped.headers[0].explicitUnresolved, 1);
+  assert.ok(verifyQueryWaveConservation(capped.headers).valid);
+
+  // Negative control: spillCapacity=0 -> overflow recorded and reports UNRESOLVED, never decoy hit!
+  const noSpill = simulateFiniteStackMultiWave(nodes, 1, 8, 0);
+  assert.equal(noSpill.finalResult.status, "UNRESOLVED");
+  assert.ok(noSpill.headers[0].overflow > 0);
+  assert.ok(verifyQueryWaveConservation(noSpill.headers).valid);
+});
+
+test("R2.02 WGSL contracts: :3139 forbids finalizing truncated candidates, multi-wave trace emits continue entry, shadow & callers never treat unresolved as lit", () => {
+  const multiWaveWgsl = giCwbvh8TraceWgsl(true, 1, false, 2, true);
+  assert.match(multiWaveWgsl, /var<workgroup> wg_blas_stack: array<u32, 128>;/);
+  assert.match(multiWaveWgsl, /fn gi_try_spill_and_yield/);
+  assert.match(multiWaveWgsl, /fn gi_cwbvh8_trace_continue/);
+  assert.match(multiWaveWgsl, /QUERY_HDR_RESOLVED/);
+  assert.match(multiWaveWgsl, /QUERY_HDR_CONTINUED/);
+  assert.match(multiWaveWgsl, /QUERY_HDR_EXPLICIT_UNRESOLVED/);
+
+  const inlineWgsl = giCwbvh8RefractTraceInlineWgsl(64, 1, true, 6);
+  assert.match(inlineWgsl, /let unresolvedBeforeBest = unresT < 3\.0e38 && \(bestOrdinal == 0xffffffffu \|\| unresT <= bestT\);/);
+  assert.match(inlineWgsl, /let hitFound = bestOrdinal != 0xffffffffu && !unresolvedBeforeBest;/);
+  assert.match(inlineWgsl, /result\.escaped = !hitFound && !truncated && !unresolvedBeforeBest;/);
+
+  const core8Wgsl = giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 5);
+  assert.match(core8Wgsl, /let unresolvedBeforeBest = unresT < 3\.0e38 && \(best\.status == RFR_QUERY_MISS \|\| unresT <= bitcast<f32>\(best\.key\.x\)\);/);
+
+  assert.match(GI_CWBVH8_SHADOW_OPAQUE_OMM_WGSL, /blasSteps >= sh_limits\.y[\s\S]{0,120}statusHit\.x \|= 8u/);
+
+  const scTrace = giSurfaceCacheSplitCwbvh8TraceWgsl();
+  assert.match(scTrace, /select\(select\(0u, 3u, hit\.escaped\), 1u, hit\.hit\)/);
+  assert.match(scTrace, /if hit\.escaped \{\s*out\.surf\.w \|= 1u;/);
+  assert.match(giScreenProbeWorldTraceCwbvh8Wgsl(), /if hit\.escaped \{\s*out\.surf\.w \|= 1u;/);
+  assert.match(reflCwbvhMirrorBounceWgsl(), /if \(tr\.escaped\) \{\s*b2Rad \+= b2Tp \* diffSun2;/);
 });

@@ -1602,7 +1602,8 @@ fn main(
         }
       }
     } else {
-      if (!tr.hit) {
+      // R2.02: Only proven-escaped sun shadow rays contribute; unresolved stays occluded.
+      if (tr.escaped) {
         b2Rad += b2Tp * diffSun2;
       }
       state = 2u;

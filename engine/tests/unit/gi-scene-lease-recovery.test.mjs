@@ -651,7 +651,7 @@ test("R2.01 CWBVH-8 shaders never forge escape on uninitialized TLAS, missing in
 
   const inlineWgsl = giCwbvh8RefractTraceInlineWgsl();
   assert.match(inlineWgsl, /if \(rootNode == 0xffffffffu \|\| !trValid\)\s*\{\s*unresT = min\(unresT, worldBox\.x\);/);
-  assert.match(inlineWgsl, /result\.escaped = !hitFound && !truncated && !missingBeforeBest;/);
+  assert.match(inlineWgsl, /result\.escaped = !hitFound && !truncated && !unresolvedBeforeBest;/);
 
   assert.match(GI_CWBVH8_SHADOW_TRACE_WGSL, /if \(sh_limits\.w == 0u\)/);
   assert.match(GI_CWBVH8_SHADOW_TRACE_WGSL, /if \(rootNode == 0xffffffffu \|\| !trValid\)/);

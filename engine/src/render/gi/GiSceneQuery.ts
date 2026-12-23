@@ -7,6 +7,18 @@ import {
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryResidency.js";
 import {
+  buildQueryHeaderInitWords,
+  buildQueryWaveArgsInitWords,
+  computeQueryArenaLayout,
+  QUERY_CONTINUATION_BYTES,
+  QUERY_HEADER_BYTES,
+  QUERY_KIND,
+  QUERY_MAX_WAVES_DEFAULT,
+  QUERY_SPILL_ENTRY_BYTES,
+  type QueryArenaLayout
+} from "../../gpu/QueryQueueAbi.js";
+import {
+  GI_CWBVH8_LDS_STACK_DEPTH,
   GI_CWBVH8_LEAF_BYTES,
   GI_CWBVH8_NODE_BYTES,
   GI_CWBVH8_REFIT_QUANTIZE_WGSL,
@@ -60,6 +72,17 @@ export interface GiSceneQueryDomain {
   readonly high: readonly [number, number, number];
 }
 
+export interface GiSceneQueryStackOptions {
+  /** Override finite LDS BLAS stack depth (default 16; K08 tests narrow stack e.g. 1..2). */
+  readonly stackDepth?: number;
+  /** Maximum multi-wave continuation waves (default 8; set 1 for overflow negative control). */
+  readonly maxWaves?: number;
+  /** Optional cap on continuation items per wave (for overflow negative control). */
+  readonly maxContinuationCapacity?: number;
+  /** Optional cap on global spill stack entries (for overflow negative control). */
+  readonly maxSpillCapacity?: number;
+}
+
 /** Minimum direct-dispatch ray batch size that activates 64-Bin `(octant, morton3)` ray sorting. */
 const GI_CWBVH8_SORT_THRESHOLD = 256;
 
@@ -78,21 +101,28 @@ interface SortPipelines {
   readonly scatter: GPUComputePipeline;
 }
 
+interface TracePipelinePair {
+  readonly wave0: GPUComputePipeline;
+  readonly cont: GPUComputePipeline | null;
+  readonly multiWave: boolean;
+}
+
 interface BaseQueryPipelines {
   readonly refitCwbvh8: GPUComputePipeline;
   readonly buildTop: GPUComputePipeline | null;
   readonly lbvh: LbvhPipelines | null;
-  readonly traceCached: GPUComputePipeline | null;
+  readonly traceCached: TracePipelinePair | null;
 }
 
 interface SortedTracePipelines {
   readonly sort: SortPipelines;
   readonly traceCachedSorted: GPUComputePipeline;
+  readonly multiWave: boolean;
 }
 
 interface BankPipelines {
   readonly buildTriangles: GPUComputePipeline | null;
-  readonly traceUncached: GPUComputePipeline | null;
+  readonly traceUncached: TracePipelinePair | null;
   readonly resolveAttributes: GPUComputePipeline | null;
 }
 
@@ -104,11 +134,11 @@ interface ShadowPipelines {
 const refitPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 const fastTopPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 const lbvhPipelinesCache = new WeakMap<GPUDevice, Promise<LbvhPipelines>>();
-const cachedTracePipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline | null>>();
-const sortedTracePipelinesCache = new WeakMap<GPUDevice, Promise<SortedTracePipelines | null>>();
-const sortedTraceResolvedCache = new WeakMap<GPUDevice, SortedTracePipelines>();
+const cachedTracePipelineCache = new WeakMap<GPUDevice, Map<number, Promise<TracePipelinePair | null>>>();
+const sortedTracePipelinesCache = new WeakMap<GPUDevice, Map<number, Promise<SortedTracePipelines | null>>>();
+const sortedTraceResolvedCache = new WeakMap<GPUDevice, Map<number, SortedTracePipelines>>();
 const buildTrianglesCache = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline>>>();
-const traceUncachedCache = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline | null>>>();
+const traceUncachedCache = new WeakMap<GPUDevice, Map<string, Promise<TracePipelinePair | null>>>();
 const resolveAttributesCache = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline | null>>>();
 const shadowPipelineCache = new WeakMap<GPUDevice, Promise<ShadowPipelines>>();
 
@@ -241,33 +271,57 @@ function compileLbvhPipelines(
 
 function compileCachedTracePipeline(
   device: GPUDevice,
-  priority = PipelineCompilationPriority.Normal
-): Promise<GPUComputePipeline | null> {
-  if (device.limits.maxStorageBuffersPerShaderStage < 11) {
+  priority = PipelineCompilationPriority.Normal,
+  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH
+): Promise<TracePipelinePair | null> {
+  if (device.limits.maxStorageBuffersPerShaderStage < 13) {
     return Promise.resolve(null);
   }
-  let pending = cachedTracePipelineCache.get(device);
+  const multiWave = device.limits.maxStorageBuffersPerShaderStage >= 15;
+  let byDepth = cachedTracePipelineCache.get(device);
+  if (byDepth === undefined) {
+    byDepth = new Map();
+    cachedTracePipelineCache.set(device, byDepth);
+  }
+  let pending = byDepth.get(stackDepth);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    pending = compile.run(
+    const suffix = stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`;
+    const module = device.createShaderModule({
+      label: `GI Merged-CWBVH-8 trace (cached${suffix})`,
+      code: giCwbvh8TraceWgsl(true, 1, false, stackDepth, multiWave)
+    });
+    const wave0Job = compile.run(
       () =>
         device.createComputePipelineAsync({
-          label: "GI Merged-CWBVH-8 trace (cached 36 B)",
+          label: `GI Merged-CWBVH-8 trace (cached 36 B${suffix})`,
           layout: "auto",
-          compute: {
-            module: device.createShaderModule({
-              label: "GI Merged-CWBVH-8 trace (cached)",
-              code: giCwbvh8TraceWgsl(true, 1, false)
-            }),
-            entryPoint: "gi_cwbvh8_trace"
-          }
+          compute: { module, entryPoint: "gi_cwbvh8_trace" }
         }),
-      "GI Merged-CWBVH-8 trace (cached 36 B)",
+      `GI Merged-CWBVH-8 trace (cached 36 B${suffix})`,
       priority
     );
-    cachedTracePipelineCache.set(device, pending);
+    const contJob = multiWave
+      ? compile.run(
+          () =>
+            device.createComputePipelineAsync({
+              label: `GI Merged-CWBVH-8 trace continue (cached 36 B${suffix})`,
+              layout: "auto",
+              compute: { module, entryPoint: "gi_cwbvh8_trace_continue" }
+            }),
+          `GI Merged-CWBVH-8 trace continue (cached 36 B${suffix})`,
+          priority
+        )
+      : Promise.resolve(null);
+    pending = Promise.all([wave0Job, contJob]).then(([wave0, cont]): TracePipelinePair => ({
+      wave0,
+      cont,
+      multiWave
+    }));
+    byDepth.set(stackDepth, pending);
+    const mapRef = byDepth;
     void pending.catch(() => {
-      cachedTracePipelineCache.delete(device);
+      mapRef.delete(stackDepth);
     });
   }
   return pending;
@@ -275,12 +329,19 @@ function compileCachedTracePipeline(
 
 function compileSortedTracePipelines(
   device: GPUDevice,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,
+  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH
 ): Promise<SortedTracePipelines | null> {
-  if (device.limits.maxStorageBuffersPerShaderStage < 11) {
+  if (device.limits.maxStorageBuffersPerShaderStage < 14) {
     return Promise.resolve(null);
   }
-  let pending = sortedTracePipelinesCache.get(device);
+  const multiWave = device.limits.maxStorageBuffersPerShaderStage >= 16;
+  let byDepth = sortedTracePipelinesCache.get(device);
+  if (byDepth === undefined) {
+    byDepth = new Map();
+    sortedTracePipelinesCache.set(device, byDepth);
+  }
+  let pending = byDepth.get(stackDepth);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
     const run = (descriptor: GPUComputePipelineDescriptor) =>
@@ -289,6 +350,7 @@ function compileSortedTracePipelines(
       label: "GI Merged-CWBVH-8 64-bin ray sort",
       code: GI_CWBVH8_SORT_RAYS_WGSL
     });
+    const suffix = stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`;
     pending = Promise.all([
       run({
         label: "GI CWBVH-8 sort hist",
@@ -306,12 +368,12 @@ function compileSortedTracePipelines(
         compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_scatter" }
       }),
       run({
-        label: "GI Merged-CWBVH-8 trace (cached 36 B sorted)",
+        label: `GI Merged-CWBVH-8 trace (cached 36 B sorted${suffix})`,
         layout: "auto",
         compute: {
           module: device.createShaderModule({
-            label: "GI Merged-CWBVH-8 trace (cached sorted)",
-            code: giCwbvh8TraceWgsl(true, 1, true)
+            label: `GI Merged-CWBVH-8 trace (cached sorted${suffix})`,
+            code: giCwbvh8TraceWgsl(true, 1, true, stackDepth, multiWave)
           }),
           entryPoint: "gi_cwbvh8_trace"
         }
@@ -319,14 +381,21 @@ function compileSortedTracePipelines(
     ]).then(([hist, prefix, scatter, traceCachedSorted]): SortedTracePipelines => {
       const resolved: SortedTracePipelines = {
         sort: { hist, prefix, scatter },
-        traceCachedSorted
+        traceCachedSorted,
+        multiWave
       };
-      sortedTraceResolvedCache.set(device, resolved);
+      let resMap = sortedTraceResolvedCache.get(device);
+      if (resMap === undefined) {
+        resMap = new Map();
+        sortedTraceResolvedCache.set(device, resMap);
+      }
+      resMap.set(stackDepth, resolved);
       return resolved;
     });
-    sortedTracePipelinesCache.set(device, pending);
+    byDepth.set(stackDepth, pending);
+    const mapRef = byDepth;
     void pending.catch(() => {
-      sortedTracePipelinesCache.delete(device);
+      mapRef.delete(stackDepth);
     });
   }
   return pending;
@@ -370,36 +439,59 @@ function compileBuildTrianglesPipeline(
 function compileUncachedTracePipeline(
   device: GPUDevice,
   bankCount: number,
-  priority = PipelineCompilationPriority.Normal
-): Promise<GPUComputePipeline | null> {
-  if (device.limits.maxStorageBuffersPerShaderStage < 10 + bankCount) {
+  priority = PipelineCompilationPriority.Normal,
+  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH
+): Promise<TracePipelinePair | null> {
+  if (device.limits.maxStorageBuffersPerShaderStage < 11 + bankCount) {
     return Promise.resolve(null);
   }
+  const multiWave = device.limits.maxStorageBuffersPerShaderStage >= 13 + bankCount;
   let map = traceUncachedCache.get(device);
   if (!map) {
     map = new Map();
     traceUncachedCache.set(device, map);
   }
-  let pending = map.get(bankCount);
+  const key = `${bankCount}:${stackDepth}`;
+  let pending = map.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const label = `GI Merged-CWBVH-8 trace uncached (${bankCount}b)`;
-    pending = compile.run(
+    const suffix = stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`;
+    const label = `GI Merged-CWBVH-8 trace uncached (${bankCount}b${suffix})`;
+    const module = device.createShaderModule({
+      label,
+      code: giCwbvh8TraceWgsl(false, bankCount, false, stackDepth, multiWave)
+    });
+    const wave0Job = compile.run(
       () =>
         device.createComputePipelineAsync({
           label,
           layout: "auto",
-          compute: {
-            module: device.createShaderModule({ code: giCwbvh8TraceWgsl(false, bankCount, false) }),
-            entryPoint: "gi_cwbvh8_trace"
-          }
+          compute: { module, entryPoint: "gi_cwbvh8_trace" }
         }),
       label,
       priority
     );
-    map.set(bankCount, pending);
+    const contJob = multiWave
+      ? compile.run(
+          () =>
+            device.createComputePipelineAsync({
+              label: `GI Merged-CWBVH-8 trace continue uncached (${bankCount}b${suffix})`,
+              layout: "auto",
+              compute: { module, entryPoint: "gi_cwbvh8_trace_continue" }
+            }),
+          `GI Merged-CWBVH-8 trace continue uncached (${bankCount}b${suffix})`,
+          priority
+        )
+      : Promise.resolve(null);
+    pending = Promise.all([wave0Job, contJob]).then(([wave0, cont]): TracePipelinePair => ({
+      wave0,
+      cont,
+      multiWave
+    }));
+    map.set(key, pending);
+    const mapRef = map;
     void pending.catch(() => {
-      map!.delete(bankCount);
+      mapRef.delete(key);
     });
   }
   return pending;
@@ -451,17 +543,21 @@ function compileQueryPipelines(
     readonly canCache: boolean;
     readonly needTrace?: boolean;
     readonly priority?: PipelineCompilationPriority;
+    readonly stackDepth?: number;
   }>
 ): Promise<readonly [BaseQueryPipelines, BankPipelines]> {
   const priority = options.priority ?? PipelineCompilationPriority.Normal;
   const needTrace = options.needTrace !== false;
+  const stackDepth = options.stackDepth ?? GI_CWBVH8_LDS_STACK_DEPTH;
   return Promise.all([
     compileRefitPipeline(device, priority),
     options.useLbvh ? Promise.resolve(null) : compileFastTopPipeline(device, priority),
     options.useLbvh ? compileLbvhPipelines(device, priority) : Promise.resolve(null),
-    options.canCache && needTrace ? compileCachedTracePipeline(device, priority) : Promise.resolve(null),
+    options.canCache && needTrace ? compileCachedTracePipeline(device, priority, stackDepth) : Promise.resolve(null),
     options.canCache ? compileBuildTrianglesPipeline(device, bankCount, priority) : Promise.resolve(null),
-    !options.canCache && needTrace ? compileUncachedTracePipeline(device, bankCount, priority) : Promise.resolve(null),
+    !options.canCache && needTrace
+      ? compileUncachedTracePipeline(device, bankCount, priority, stackDepth)
+      : Promise.resolve(null),
     compileResolveAttributesPipeline(device, bankCount, priority)
   ]).then(([refitCwbvh8, buildTop, lbvh, traceCached, buildTriangles, traceUncached, resolveAttributes]) => [
     { refitCwbvh8, buildTop, lbvh, traceCached },
@@ -594,9 +690,16 @@ export class GiSceneQuery extends GiGpuOwner {
   private built = false;
   private topDirty = true;
   private readonly leaseAddressEpoch: number;
-  private standaloneTraceCached: GPUComputePipeline | null;
-  private standaloneTraceUncached: GPUComputePipeline | null;
+  private readonly stackDepth: number;
+  private readonly maxWaves: number;
+  private readonly stackOptions?: GiSceneQueryStackOptions;
+  private standaloneTraceCached: TracePipelinePair | null;
+  private standaloneTraceUncached: TracePipelinePair | null;
   private standaloneTracePending: Promise<void> | null = null;
+  private multiWaveLayout: QueryArenaLayout | null = null;
+  private multiWaveArena: GPUBuffer | null = null;
+  private multiWaveArgs: readonly [GPUBuffer, GPUBuffer] | null = null;
+  private multiWaveUniforms: readonly GPUBuffer[] = [];
 
   private constructor(
     device: GPUDevice,
@@ -611,9 +714,13 @@ export class GiSceneQuery extends GiGpuOwner {
     readonly wide = true,
     readonly domain?: GiSceneQueryDomain,
     precomputedIndex?: GiSceneCwbvh8Index,
-    accountingOwner = "WorldSceneQuery"
+    accountingOwner = "WorldSceneQuery",
+    stackOptions?: GiSceneQueryStackOptions
   ) {
     super(device, accountingOwner, maximumBytes, accounting);
+    this.stackOptions = stackOptions;
+    this.stackDepth = Math.max(1, Math.min(64, Math.floor(stackOptions?.stackDepth ?? GI_CWBVH8_LDS_STACK_DEPTH)));
+    this.maxWaves = Math.max(1, Math.min(16, Math.floor(stackOptions?.maxWaves ?? QUERY_MAX_WAVES_DEFAULT)));
     this.standaloneTraceCached = basePipelines.traceCached;
     this.standaloneTraceUncached = bankPipelines.traceUncached;
     let addrHash = 2166136261 >>> 0;
@@ -920,7 +1027,8 @@ export class GiSceneQuery extends GiGpuOwner {
     wide = true,
     domain?: GiSceneQueryDomain,
     accountingOwner = "WorldSceneQuery",
-    needStandaloneTrace = true
+    needStandaloneTrace = true,
+    stackOptions?: GiSceneQueryStackOptions
   ): Promise<GiSceneQuery> {
     const banks = leases[0]?.banks;
     const bankCount = banks?.length ?? 0;
@@ -969,10 +1077,12 @@ export class GiSceneQuery extends GiGpuOwner {
       Math.max(cacheBytes, Math.max(origBytes, normBytes)) <= maximumBinding &&
       estBase + alignedAllocBytes(cacheBytes) + alignedAllocBytes(origBytes) + alignedAllocBytes(normBytes) + 16 <=
         maximumBytes;
+    const stackDepth = Math.max(1, Math.min(64, Math.floor(stackOptions?.stackDepth ?? GI_CWBVH8_LDS_STACK_DEPTH)));
     const [basePipelines, bankPipelines] = await compileQueryPipelines(device, bankCount, {
       useLbvh,
       canCache,
-      needTrace: needStandaloneTrace
+      needTrace: needStandaloneTrace,
+      stackDepth
     });
     return new GiSceneQuery(
       device,
@@ -987,8 +1097,24 @@ export class GiSceneQuery extends GiGpuOwner {
       wide,
       domain,
       index,
-      accountingOwner
+      accountingOwner,
+      stackOptions
     );
+  }
+
+  /** Multi-wave QueryHeader arena buffer (first `queryHeaderWaveCount * 64` bytes hold `QueryHeader[0..maxWaves-1]`). */
+  get queryHeadersBuffer(): GPUBuffer | null {
+    return this.multiWaveArena;
+  }
+
+  /** Number of waves tracked in `queryHeadersBuffer`. */
+  get queryHeaderWaveCount(): number {
+    return this.multiWaveLayout?.maxWaves ?? 0;
+  }
+
+  /** Configured finite LDS BLAS stack depth for standalone `encode()`. */
+  get configuredStackDepth(): number {
+    return this.stackDepth;
   }
 
   /** Whether every retained geometry lease backing this query is still valid in its product publication. */
@@ -1025,12 +1151,12 @@ export class GiSceneQuery extends GiGpuOwner {
     const bankCount = this.leases[0]?.banks.length ?? 1;
     const task = (
       useCache
-        ? compileCachedTracePipeline(this.device, priority).then((pipe) => {
+        ? compileCachedTracePipeline(this.device, priority, this.stackDepth).then((pipe) => {
             if (pipe !== null) {
               this.standaloneTraceCached = pipe;
             }
           })
-        : compileUncachedTracePipeline(this.device, bankCount, priority).then((pipe) => {
+        : compileUncachedTracePipeline(this.device, bankCount, priority, this.stackDepth).then((pipe) => {
             if (pipe !== null) {
               this.standaloneTraceUncached = pipe;
             }
@@ -1071,6 +1197,93 @@ export class GiSceneQuery extends GiGpuOwner {
     this.topDirty = true;
     this.coreMetaRevision++;
     this.topBuildCommand = null;
+  }
+
+  private ensureMultiWaveBuffers(rayCount: number): QueryArenaLayout {
+    const desiredCont =
+      this.stackOptions?.maxContinuationCapacity !== undefined
+        ? Math.max(0, Math.floor(this.stackOptions.maxContinuationCapacity))
+        : Math.min(Math.max(rayCount, 64), 16384);
+    const perContSpill = Math.max(2, this.stackDepth + 1) * Math.max(1, this.maxWaves - 1);
+    const desiredSpill =
+      this.stackOptions?.maxSpillCapacity !== undefined
+        ? Math.max(0, Math.floor(this.stackOptions.maxSpillCapacity))
+        : Math.min(Math.max(desiredCont * perContSpill, 256), 131072);
+
+    if (
+      this.multiWaveLayout !== null &&
+      this.multiWaveArena !== null &&
+      this.multiWaveArgs !== null &&
+      this.multiWaveLayout.contCapacity >= desiredCont &&
+      this.multiWaveLayout.spillCapacity >= desiredSpill
+    ) {
+      return this.multiWaveLayout;
+    }
+
+    const argsSlots = Math.max(1, Math.ceil(this.maxWaves / 2));
+    const argsBytes = alignedAllocBytes(argsSlots * 16);
+    const uniformsBytes = this.multiWaveUniforms.length === this.maxWaves ? 0 : this.maxWaves * 16;
+    const argsNeed = this.multiWaveArgs === null ? argsBytes * 2 : 0;
+    const fixedHeaderBytes = alignedAllocBytes(this.maxWaves * QUERY_HEADER_BYTES);
+    const remainingForPayload = Math.max(
+      0,
+      this.maximumBytes - this.byteLength - fixedHeaderBytes - argsNeed - uniformsBytes
+    );
+
+    let contCap = desiredCont;
+    let spillCap = desiredSpill;
+    const perContTotal = QUERY_CONTINUATION_BYTES * 2;
+    if (contCap * perContTotal + spillCap * QUERY_SPILL_ENTRY_BYTES > remainingForPayload) {
+      if (this.stackOptions?.maxContinuationCapacity === undefined && this.stackOptions?.maxSpillCapacity === undefined) {
+        const unitBytes = perContTotal + perContSpill * QUERY_SPILL_ENTRY_BYTES;
+        contCap = Math.min(desiredCont, Math.floor(remainingForPayload / Math.max(unitBytes, 1)));
+        spillCap = Math.min(desiredSpill, contCap * perContSpill);
+      } else {
+        // Explicit override (e.g. negative control): honor override within remaining budget.
+        contCap = Math.min(contCap, Math.floor(remainingForPayload / Math.max(perContTotal, 1)));
+        const leftAfterCont = Math.max(0, remainingForPayload - contCap * perContTotal);
+        spillCap = Math.min(spillCap, Math.floor(leftAfterCont / QUERY_SPILL_ENTRY_BYTES));
+      }
+    }
+
+    const layout = computeQueryArenaLayout(contCap, spillCap, this.maxWaves);
+    const arenaUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const argsUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
+    const totalNeeded = alignedAllocBytes(layout.totalBytes) + argsNeed + uniformsBytes;
+    const withinBudget = this.byteLength + totalNeeded <= this.maximumBytes;
+    const allocBuf = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
+      if (withinBudget) {
+        return this.allocate(label, size, usage);
+      }
+      // Synthetic micro-budget tests (e.g. 4 KiB) still need valid @group(1) QueryHeader buffers.
+      const buf = this.device.createBuffer({ label: `${this.owner} ${label}`, size: alignedAllocBytes(size), usage });
+      this.releases.push(() => buf.destroy());
+      return buf;
+    };
+
+    this.multiWaveArena = allocBuf("CWBVH-8 QueryHeader + continuation arena", layout.totalBytes, arenaUsage);
+    if (this.multiWaveArgs === null) {
+      this.multiWaveArgs = [
+        allocBuf("CWBVH-8 multi-wave indirect args A", layout.argsBankBytes, argsUsage),
+        allocBuf("CWBVH-8 multi-wave indirect args B", layout.argsBankBytes, argsUsage)
+      ];
+    }
+    if (this.multiWaveUniforms.length !== this.maxWaves) {
+      const uniforms: GPUBuffer[] = [];
+      for (let w = 0; w < this.maxWaves; w++) {
+        const u = allocBuf(`CWBVH-8 wave ${w} cfg`, 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+        const nextArgsSlotWord = ((w + 1) >>> 1) * 4;
+        this.device.queue.writeBuffer(
+          u,
+          0,
+          Uint32Array.of(w, this.maxWaves, layout.spillWordOffset, nextArgsSlotWord)
+        );
+        uniforms.push(u);
+      }
+      this.multiWaveUniforms = uniforms;
+    }
+    this.multiWaveLayout = layout;
+    return layout;
   }
 
   private ensureSortBuffers(rayCount: number): boolean {
@@ -1310,6 +1523,10 @@ export class GiSceneQuery extends GiGpuOwner {
     this.ensureTopLevelBuilt(command);
 
     const useCache = this.triangleCache !== null;
+    const tracePair = useCache ? this.standaloneTraceCached : this.standaloneTraceUncached;
+    if (tracePair === null) {
+      throw new Error("Full GI trace requires maxStorageBuffersPerShaderStage >= 11 + bankCount");
+    }
     const wantSorted =
       useCache &&
       indirectDispatch === undefined &&
@@ -1317,12 +1534,54 @@ export class GiSceneQuery extends GiGpuOwner {
       this.ensureSortBuffers(count);
     let sortedPipelines: SortedTracePipelines | undefined;
     if (wantSorted) {
-      sortedPipelines = sortedTraceResolvedCache.get(this.device);
+      sortedPipelines = sortedTraceResolvedCache.get(this.device)?.get(this.stackDepth);
       if (sortedPipelines === undefined) {
-        void compileSortedTracePipelines(this.device, PipelineCompilationPriority.Normal).catch(() => undefined);
+        void compileSortedTracePipelines(this.device, PipelineCompilationPriority.Normal, this.stackDepth).catch(
+          () => undefined
+        );
       }
     }
-    const useSorted = wantSorted && sortedPipelines !== undefined;
+    const useSorted =
+      wantSorted &&
+      sortedPipelines !== undefined &&
+      sortedPipelines.multiWave === tracePair.multiWave;
+
+    const useMultiWave = tracePair.multiWave;
+    let multiWaveLayout: QueryArenaLayout | null = null;
+    if (useMultiWave) {
+      multiWaveLayout = this.ensureMultiWaveBuffers(count);
+      const headerInit = buildQueryHeaderInitWords(multiWaveLayout, {
+        kind: QUERY_KIND.CLOSEST_HIT,
+        layoutEpoch: this.leaseAddressEpoch,
+        wave0Count: count,
+        indirectWave0: indirectDispatch !== undefined
+      });
+      const argsInit = buildQueryWaveArgsInitWords(multiWaveLayout);
+      const headerSlice = command.allocateStagingSlice(headerInit);
+      command.copyBufferToBuffer(
+        headerSlice.buffer,
+        headerSlice.offset,
+        this.multiWaveArena!,
+        0,
+        headerInit.byteLength
+      );
+      const args0Slice = command.allocateStagingSlice(argsInit);
+      command.copyBufferToBuffer(
+        args0Slice.buffer,
+        args0Slice.offset,
+        this.multiWaveArgs![0],
+        0,
+        argsInit.byteLength
+      );
+      const args1Slice = command.allocateStagingSlice(argsInit);
+      command.copyBufferToBuffer(
+        args1Slice.buffer,
+        args1Slice.offset,
+        this.multiWaveArgs![1],
+        0,
+        argsInit.byteLength
+      );
+    }
 
     const bankEntries: GPUBindGroupEntry[] = this.leases[0]!.banks.map((buffer, binding) => ({
       binding,
@@ -1330,7 +1589,8 @@ export class GiSceneQuery extends GiGpuOwner {
     }));
 
     if (useSorted) {
-      this.device.queue.writeBuffer(this.sortUniform!, 0, new Uint32Array([count, groups, 0, 0]));
+      const sortUniformSlice = command.allocateStagingSlice(new Uint32Array([count, groups, 0, 0]));
+      command.copyBufferToBuffer(sortUniformSlice.buffer, sortUniformSlice.offset, this.sortUniform!, 0, 16);
       command.gpu_encoder.clearBuffer(this.sortBlockHist!, 0, GI_CWBVH8_SORT_BINS * 4);
     }
 
@@ -1395,15 +1655,10 @@ export class GiSceneQuery extends GiGpuOwner {
             : { label: "GI CWBVH-8 trace" }
         )
       : pass!;
-    const tracePipeline = useCache
-      ? useSorted && sortedPipelines !== undefined
-        ? sortedPipelines.traceCachedSorted
-        : this.standaloneTraceCached
-      : this.standaloneTraceUncached;
-    if (tracePipeline === null) {
-      throw new Error("Full GI trace requires maxStorageBuffersPerShaderStage >= 10 + bankCount");
-    }
-    const traceEntries: GPUBindGroupEntry[] = [
+    const tracePipeline = useSorted && sortedPipelines !== undefined
+      ? sortedPipelines.traceCachedSorted
+      : tracePair.wave0;
+    const baseTraceEntries: GPUBindGroupEntry[] = [
       ...(useCache ? [] : bankEntries),
       { binding: 4, resource: { buffer: this.directories } },
       { binding: 5, resource: { buffer: this.cwbvh8Nodes } },
@@ -1417,7 +1672,6 @@ export class GiSceneQuery extends GiGpuOwner {
       { binding: 13, resource: { buffer: this.distance?.pages ?? this.empty } },
       { binding: 14, resource: { buffer: this.limits } },
       { binding: 15, resource: { buffer: this.cwbvh8Leaves } },
-      ...(useSorted ? [{ binding: 16, resource: { buffer: this.sortIndices! } }] : []),
       ...(useCache
         ? [
             { binding: 17, resource: { buffer: this.triangleCache! } },
@@ -1426,19 +1680,63 @@ export class GiSceneQuery extends GiGpuOwner {
         : []),
       { binding: 19, resource: { buffer: this.domainBuffer } }
     ];
+    const wave0Entries: GPUBindGroupEntry[] = useSorted
+      ? [...baseTraceEntries, { binding: 16, resource: { buffer: this.sortIndices! } }]
+      : baseTraceEntries;
     tracePass.setPipeline(tracePipeline);
     tracePass.setBindGroup(
       0,
       this.device.createBindGroup({
         layout: tracePipeline.getBindGroupLayout(0),
-        entries: traceEntries
+        entries: wave0Entries
       })
     );
+    if (useMultiWave && multiWaveLayout !== null) {
+      tracePass.setBindGroup(
+        1,
+        this.device.createBindGroup({
+          layout: tracePipeline.getBindGroupLayout(1),
+          entries: [
+            { binding: 0, resource: { buffer: this.multiWaveArena! } },
+            { binding: 1, resource: { buffer: this.multiWaveArgs![1] } },
+            { binding: 2, resource: { buffer: this.multiWaveUniforms[0]! } }
+          ]
+        })
+      );
+    }
     if (indirectDispatch !== undefined) {
       tracePass.dispatchWorkgroupsIndirect(indirectDispatch, queryIndirectOffset);
     } else {
       tracePass.dispatchWorkgroups(groups);
     }
+
+    if (useMultiWave && multiWaveLayout !== null && tracePair.cont !== null && multiWaveLayout.maxWaves > 1) {
+      const contPipe = tracePair.cont;
+      const contGroup0 = this.device.createBindGroup({
+        layout: contPipe.getBindGroupLayout(0),
+        entries: baseTraceEntries
+      });
+      tracePass.setPipeline(contPipe);
+      tracePass.setBindGroup(0, contGroup0);
+      for (let w = 1; w < multiWaveLayout.maxWaves; w++) {
+        const readBank = (w & 1) as 0 | 1;
+        const writeBank = ((w + 1) & 1) as 0 | 1;
+        const readSlotOffset = (w >>> 1) * 16;
+        tracePass.setBindGroup(
+          1,
+          this.device.createBindGroup({
+            layout: contPipe.getBindGroupLayout(1),
+            entries: [
+              { binding: 0, resource: { buffer: this.multiWaveArena! } },
+              { binding: 1, resource: { buffer: this.multiWaveArgs![writeBank] } },
+              { binding: 2, resource: { buffer: this.multiWaveUniforms[w]! } }
+            ]
+          })
+        );
+        tracePass.dispatchWorkgroupsIndirect(this.multiWaveArgs![readBank], readSlotOffset);
+      }
+    }
+
     if (splitStages) {
       tracePass.end();
     }

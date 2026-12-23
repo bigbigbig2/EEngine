@@ -2071,6 +2071,16 @@ entry: "runPineMaterialGpu",
       "R2.01 unified WorldSceneQuery Lab: zero-consumer 0 B negative control, same 64-ray dump bit-exact across GI ON -> GI OFF toggle with zero BVH rebuild, glass & reflections reachable with GI OFF, geometry/page swap epoch alignment, and missing-asset/unready query never forging escape across Core8/inline/shadow."
   }),
   Object.freeze({
+    name: "r202-finite-stack-closest-hit",
+    file: "engine/tests/oracle/r202-finite-stack-closest-hit-gpu.mjs",
+    entry: "runR202FiniteStackClosestHitGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description:
+      "R2.02 K08 finite-stack closest-hit Lab: forced narrow stack (depth 1/2), near surface in later page behind overlapping decoys, multi-wave QueryHeader conservation, overflow negative controls, and inline :3139 / Core8 / shadow truncation checks."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

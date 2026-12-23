@@ -1,0 +1,776 @@
+import assert from "node:assert/strict";
+import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
+import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
+import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
+import {
+  GPU_INSTANCE_FLAGS,
+  GPU_INSTANCE_RECORD_STRIDE,
+  packGpuInstanceRecord,
+} from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import {
+  decodeQueryHeaders,
+  QUERY_HEADER_BYTES,
+  verifyQueryWaveConservation,
+} from "../../.test-dist/gpu/QueryQueueAbi.js";
+import {
+  createDefaultWebGeometryCookerModule,
+  encodeWebCanonicalGeometryV1,
+  encodeWebGeometryCookRecipeV1,
+  WEB_GEOMETRY_ATTRIBUTE_POSITION,
+  WEB_GEOMETRY_ATTRIBUTE_UV0,
+  WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS,
+  WEB_GEOMETRY_MESHLET_OPAQUE,
+} from "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js";
+import { cookWasmGeometryProductRevisionV1 } from "../../.test-dist/assets/geometry-product/WasmGeometryProductV1.js";
+import {
+  geometryQueryClusterGroup,
+  geometryQueryIndex,
+} from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
+import { geometryQueryTransformsWgsl } from "../../.test-dist/shaders/geometry_query_instances.js";
+import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import {
+  GI_CWBVH8_SHADOW_HIT_BYTES,
+  GI_CWBVH8_SHADOW_RAY_BYTES,
+  GI_CWBVH8_SHADOW_UNKNOWN,
+  giCwbvh8RefractTraceCore8InlineWgsl,
+  giCwbvh8RefractTraceInlineWgsl,
+} from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
+import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
+
+/**
+ * R2.02 Real-GPU K08 Lab: Finite-Stack Closest-Hit & QueryHeader Wave Conservation
+ *
+ * Constructs an adversarial multi-cluster, multi-page cooked geometry asset whose CWBVH-8
+ * BLAS exceeds stackDepth=1 and stackDepth=2 AND places a nearer surface inside a later
+ * geometry page / later spilled BLAS branch behind larger overlapping decoy AABBs:
+ *   - Part A (Positive control): forced narrow stack (stackDepth=1 & stackDepth=2) vs default
+ *     stackDepth=16 AND exact CPU brute-force reference over all triangles. Verifies real GPU
+ *     multi-wave spill + indirect resume (0 CPU round-trips, same frame), exact QueryHeader
+ *     conservation on every wave, and 0 closest-hit mismatches (near surface in later page wins).
+ *   - Part B (Negative control): maxWaves=1 and spillCapacity=0 on the exact same narrow stack
+ *     force overflow -> verifies QueryHeader conservation + explicit GI_LEAF_UNKNOWN (never
+ *     finalizes farther decoy candidate, never reports sky/clear).
+ *   - Part C (Inline :3139 + Core8 + Shadow truncation): runs giCwbvh8RefractTraceInlineWgsl(stackDepth=1)
+ *     and giCwbvh8RefractTraceCore8InlineWgsl(stackDepth=1) directly on GPU against the same deep BLAS
+ *     -> proves candidate + truncated NEVER finalizes as hit and NEVER reports escaped/sky; and
+ *     verifies gi_cwbvh8_shadow_trace sets GI_CWBVH8_SHADOW_UNKNOWN on stack/step truncation.
+ */
+
+function buildAdversarialMultiPageGeometry() {
+  // Build 18 separate spatial sheets (many clusters -> multi-level CWBVH-8 BLAS + sub-BVH,
+  // and enough geometry to span multiple VirtualGeometry pages when cooked with small page target):
+  // - Sheets 0..15: wide 24x24 grids (576 quads = 1,152 tris each -> 18,432 tris total -> >144 clusters,
+  //   spanning multiple 256 KiB pages!) placed at x = 6.0 .. 9.5, each carrying an anchor corner at
+  //   x = 0.8 (extending their cluster AABB forward to x = 0.8 so BVH visits them FIRST!), while
+  //   leaving the central ray corridor y in [0.2, 0.8], z in [0.2, 0.8] only hit at x = 6.0 .. 9.5!
+  // - Sheet 16 (placed LAST in the mesh so its clusters live in a LATER page!): a compact dense grid
+  //   strictly inside x = 1.65, y in [0.15, 0.85], z in [0.15, 0.85] -> TRUE NEAREST HIT at t = 1.65!
+  // - Sheet 17 (isolated at y in [4.0, 5.0], z in [0.1, 0.9], x = 2.5): shallow non-overflow target
+  //   so we also verify positive hits in Part C!
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+  const cpuTriangles = []; // { v0, v1, v2, prim }
+  let vertBase = 0;
+
+  const pushTri = (p0, p1, p2, u0, u1, u2) => {
+    const prim = indices.length / 3;
+    positions.push(...p0, ...p1, ...p2);
+    uvs.push(...u0, ...u1, ...u2);
+    indices.push(vertBase, vertBase + 1, vertBase + 2);
+    vertBase += 3;
+    cpuTriangles.push({ v0: p0, v1: p1, v2: p2, prim });
+  };
+
+  const addGridSheet = (xPlane, y0, y1, z0, z1, nx, ny, frontAnchorX = null) => {
+    const dy = (y1 - y0) / ny;
+    const dz = (z1 - z0) / nx;
+    for (let iy = 0; iy < ny; iy++) {
+      for (let iz = 0; iz < nx; iz++) {
+        const ya = y0 + iy * dy;
+        const yb = ya + dy;
+        const za = z0 + iz * dz;
+        const zb = za + dz;
+        pushTri(
+          [xPlane, ya, za],
+          [xPlane, yb, zb],
+          [xPlane, yb, za],
+          [0, 0],
+          [1, 1],
+          [0, 1]
+        );
+        pushTri(
+          [xPlane, ya, za],
+          [xPlane, ya, zb],
+          [xPlane, yb, zb],
+          [0, 0],
+          [1, 0],
+          [1, 1]
+        );
+      }
+    }
+    if (frontAnchorX !== null) {
+      // Tiny off-corridor sliver at y in [-2.0, -1.9] reaching forward to frontAnchorX so
+      // this sheet's cluster/subtree AABB starts nearer than x = 1.65 while NOT blocking the corridor!
+      pushTri(
+        [frontAnchorX, -2.0, 0.0],
+        [xPlane, -1.9, 0.1],
+        [frontAnchorX, -1.9, 0.0],
+        [0, 0],
+        [1, 1],
+        [0, 1]
+      );
+    }
+  };
+
+  // 10 low-Y multi-page padding sheets at x = 0.5 .. 2.75 (ensure >= 2 real 256 KiB pages before the near sheet!)
+  for (let p = 0; p < 10; p++) {
+    addGridSheet(0.5 + p * 0.25, -5.5, -2.5, -1.5, 1.8, 22, 22, null);
+  }
+  // 6 decoy far sheets overlapping the ray corridor at x = 3.25 .. 4.75 with off-corridor anchor
+  // reaching x = 11.2 so BVH descends into them FIRST when rays shoot -X from x = 12.0, while
+  // staying strictly within the 768-triangle uncached budget!
+  for (let s = 0; s < 6; s++) {
+    const xFar = 3.25 + s * 0.3;
+    addGridSheet(xFar, -1.5, 1.8, -1.5, 1.8, 18, 18, 11.2 - s * 0.03);
+  }
+  // Later-page near sheet at highest Morton X (x = 10.35 -> strictly later page ID!) covering y,z in [0.1, 0.9]
+  addGridSheet(10.35, 0.1, 0.9, 0.1, 0.9, 8, 8, null);
+  // Extra far backing wall at x = 0.2 covering y,z in [-2, 2]
+  addGridSheet(0.2, -2.0, 2.0, -2.0, 2.0, 6, 6, null);
+
+  const vertCount = vertBase;
+  const vertices = new Float32Array(vertCount * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS);
+  for (let i = 0; i < vertCount; i++) {
+    const b = i * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS;
+    vertices[b] = positions[i * 3];
+    vertices[b + 1] = positions[i * 3 + 1];
+    vertices[b + 2] = positions[i * 3 + 2];
+    vertices[b + 10] = uvs[i * 2];
+    vertices[b + 11] = uvs[i * 2 + 1];
+  }
+  const canonical = encodeWebCanonicalGeometryV1([
+    {
+      materialId: 11,
+      vertices,
+      indices: new Uint32Array(indices),
+      generateNormals: true,
+      meshletFlags: WEB_GEOMETRY_MESHLET_OPAQUE,
+      attributeMask: WEB_GEOMETRY_ATTRIBUTE_POSITION | WEB_GEOMETRY_ATTRIBUTE_UV0,
+    },
+  ]);
+  return { canonical, cpuTriangles };
+}
+
+function cpuRayTri(ro, rd, tMin, tMax, tri) {
+  const e1 = [tri.v1[0] - tri.v0[0], tri.v1[1] - tri.v0[1], tri.v1[2] - tri.v0[2]];
+  const e2 = [tri.v2[0] - tri.v0[0], tri.v2[1] - tri.v0[1], tri.v2[2] - tri.v0[2]];
+  const px = rd[1] * e2[2] - rd[2] * e2[1];
+  const py = rd[2] * e2[0] - rd[0] * e2[2];
+  const pz = rd[0] * e2[1] - rd[1] * e2[0];
+  const det = e1[0] * px + e1[1] * py + e1[2] * pz;
+  if (Math.abs(det) <= 1e-12) return null;
+  const invDet = 1 / det;
+  const tx = ro[0] - tri.v0[0];
+  const ty = ro[1] - tri.v0[1];
+  const tz = ro[2] - tri.v0[2];
+  const u = (tx * px + ty * py + tz * pz) * invDet;
+  if (u < -1e-6 || u > 1 + 1e-6) return null;
+  const qx = ty * e1[2] - tz * e1[1];
+  const qy = tz * e1[0] - tx * e1[2];
+  const qz = tx * e1[1] - ty * e1[0];
+  const v = (rd[0] * qx + rd[1] * qy + rd[2] * qz) * invDet;
+  if (v < -1e-6 || u + v > 1 + 1e-6) return null;
+  const t = (e2[0] * qx + e2[1] * qy + e2[2] * qz) * invDet;
+  if (t < tMin || t > tMax) return null;
+  return t;
+}
+
+function bruteForceReference(rays, instanceTriangles) {
+  return rays.map((ray) => {
+    if (ray.invalid) {
+      return { status: 2, distance: 0, ordinal: 0xffffffff, prim: 0xffffffff };
+    }
+    let bestT = ray.tMax;
+    let bestOrd = 0xffffffff;
+    let bestPrim = 0xffffffff;
+    for (const inst of instanceTriangles) {
+      for (const tri of inst.triangles) {
+        const t = cpuRayTri(ray.origin, ray.dir, ray.tMin, bestT, tri);
+        if (
+          t !== null &&
+          (bestOrd === 0xffffffff ||
+            t < bestT - 1e-6 ||
+            (Math.abs(t - bestT) <= 1e-6 &&
+              (inst.ordinal < bestOrd || (inst.ordinal === bestOrd && tri.prim < bestPrim))))
+        ) {
+          bestT = t;
+          bestOrd = inst.ordinal;
+          bestPrim = tri.prim;
+        }
+      }
+    }
+    return bestOrd === 0xffffffff
+      ? { status: 0, distance: ray.tMax, ordinal: 0xffffffff, prim: 0xffffffff }
+      : { status: 1, distance: bestT, ordinal: bestOrd, prim: bestPrim };
+  });
+}
+
+function buildTestRays() {
+  const rays = [];
+  // 1) 48 rays shooting -X from x = 12.0 through the corridor hitting the near later-page sheet at x = 10.35 (t = 1.65)
+  //    while 16 decoy far sheets at x = 1.0..4.75 have overlapping AABBs reaching x = 11.2!
+  for (let iy = 0; iy < 6; iy++) {
+    for (let iz = 0; iz < 8; iz++) {
+      const y = 0.18 + iy * 0.11;
+      const z = 0.18 + iz * 0.085;
+      rays.push({ origin: [12.0, y, z], dir: [-1, 0, 0], tMin: 0.01, tMax: 20.0, kind: "near-later-page" });
+    }
+  }
+  // 2) 16 rays just outside the near sheet (y in [1.05, 1.55]) hitting the decoy sheets at x = 4.75 (t = 7.25)!
+  for (let iy = 0; iy < 4; iy++) {
+    for (let iz = 0; iz < 4; iz++) {
+      const y = 1.05 + iy * 0.15;
+      const z = 0.15 + iz * 0.2;
+      rays.push({ origin: [12.0, y, z], dir: [-1, 0, 0], tMin: 0.01, tMax: 20.0, kind: "far-sheet" });
+    }
+  }
+  // 3) 8 reverse rays from x = -1.0 shooting +X: hit backing wall at x = 0.2 (t = 1.2).
+  for (let i = 0; i < 8; i++) {
+    rays.push({
+      origin: [-1.0, 0.2 + i * 0.07, 0.5],
+      dir: [1, 0, 0],
+      tMin: 0.01,
+      tMax: 20.0,
+      kind: "reverse-backing",
+    });
+  }
+  // 4) 8 rays starting AFTER the near sheet (tMin = 2.0 from x = 12.0 -> x <= 10.0) -> must hit decoy sheet at x = 4.75!
+  for (let i = 0; i < 8; i++) {
+    rays.push({
+      origin: [12.0, 0.2 + i * 0.08, 0.5],
+      dir: [-1, 0, 0],
+      tMin: 2.0,
+      tMax: 20.0,
+      kind: "behind-near-tMin",
+    });
+  }
+  // 5) 8 sky/miss rays shooting away from all geometry.
+  for (let i = 0; i < 8; i++) {
+    rays.push({
+      origin: [14.0, 0.5 + i * 0.1, 0.5],
+      dir: [1, 0, 0],
+      tMin: 0.01,
+      tMax: 20.0,
+      kind: "sky",
+    });
+  }
+  // 6) 4 invalid rays (zero direction / inverted interval) -> explicit unresolved!
+  rays.push({ origin: [12, 0.5, 0.5], dir: [0, 0, 0], tMin: 0.01, tMax: 20.0, kind: "invalid", invalid: true });
+  rays.push({ origin: [12, 0.5, 0.5], dir: [-1, 0, 0], tMin: 10.0, tMax: 5.0, kind: "invalid", invalid: true });
+  rays.push({ origin: [12, 0.5, 0.5], dir: [-1, 0, 0], tMin: -1.0, tMax: 5.0, kind: "invalid", invalid: true });
+  rays.push({ origin: [12, 0.5, 0.5], dir: [0, 0, 0], tMin: 0.01, tMax: 1.0, kind: "invalid", invalid: true });
+  return rays;
+}
+
+export async function runR202FiniteStackClosestHitGpu(device) {
+  const graphics = new GraphicsContext(device);
+  const products = new GeometryProductMultiRuntimeV1(device, {
+    metadataBytes: 4 * 1024 * 1024,
+    residency: { configuredCapacityBytes: 16 * 1024 * 1024 },
+  });
+  const allocations = [];
+  const queries = [];
+  let lease = null;
+  const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+  const mkBuf = (label, size, usage, data) => {
+    const b = device.createBuffer({ label, size: Math.max(16, Math.ceil(size / 4) * 4), usage });
+    allocations.push(b);
+    if (data) device.queue.writeBuffer(b, 0, data);
+    return b;
+  };
+
+  try {
+    const cooker = await createDefaultWebGeometryCookerModule();
+    const { canonical, cpuTriangles } = buildAdversarialMultiPageGeometry();
+    const cooked = await cookWasmGeometryProductRevisionV1(
+      cooker,
+      canonical,
+      encodeWebGeometryCookRecipeV1(),
+      {
+        producerId: "r202-finite-stack-k08",
+        producerVersion: "1",
+        revision: 1,
+        sourceIdentityKind: "content-sha256",
+        sourceIdentityHash: new Uint8Array(32).fill(0x22),
+        maxDecodedProductBytes: 16 * 1024 * 1024,
+      }
+    );
+    const loaded = await products.load({
+      descriptor: cooked.product,
+      readPage: cooked.readPage.bind(cooked),
+      release: cooked.release.bind(cooked),
+    });
+    lease = loaded.residency.retainQueryGeometry(undefined, 8 * 1024 * 1024);
+
+    // Instance 0: identity transform at origin (uses the multi-cluster, multi-page adversarial mesh).
+    const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const sourceBytes = new Uint8Array(GPU_INSTANCE_RECORD_STRIDE);
+    sourceBytes.set(
+      packGpuInstanceRecord({
+        geometryRecordIndex: lease.assetReferenceBegin,
+        geometryGeneration: lease.productGeneration,
+        productTableSlot: lease.productTableSlot,
+        instanceLifetimeGeneration: 1,
+        materialHandle: 11,
+        flags:
+          GPU_INSTANCE_FLAGS.Active |
+          GPU_INSTANCE_FLAGS.VirtualGeometry |
+          GPU_INSTANCE_FLAGS.CastsShadow |
+          GPU_INSTANCE_FLAGS.DoubleSided,
+        debugId: 1,
+        boundsSphere: [5.5, -1.5, 0, 10],
+        boundsMin: [0.1, -5.6, -2.1],
+        boundsMax: [11.3, 2.1, 2.1],
+        currentObjectToWorld: identityMat,
+        previousObjectToWorld: identityMat,
+      }),
+      0
+    );
+
+    const source = {
+      sourceSnapshot: mkBuf("R202 source", sourceBytes.byteLength, storage, sourceBytes),
+      count: 1,
+      records: mkBuf("R202 affines", 256, storage),
+      bounds: mkBuf("R202 bounds", 64, storage),
+    };
+    const lineage = mkBuf("R202 lineage", 16, storage, Uint32Array.of(1, 1, 0, 1));
+    const trPipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: {
+        module: device.createShaderModule({ code: geometryQueryTransformsWgsl() }),
+        entryPoint: "main",
+      },
+    });
+    const trGroup = device.createBindGroup({
+      layout: trPipe.getBindGroupLayout(0),
+      entries: [source.sourceSnapshot, lineage, source.records, source.bounds].map((buffer, binding) => ({
+        binding,
+        resource: { buffer },
+      })),
+    });
+
+    const rays = buildTestRays();
+    const refHits = bruteForceReference(rays, [{ ordinal: 0, triangles: cpuTriangles }]);
+    const rayData = new Float32Array((rays.length * GI_SCENE_RAY_BYTES) / 4);
+    for (let i = 0; i < rays.length; i++) {
+      const r = rays[i];
+      const base = (i * GI_SCENE_RAY_BYTES) / 4;
+      rayData.set([...r.origin, r.tMin, ...r.dir, r.tMax], base);
+    }
+    const rayBuf = mkBuf("R202 rays", rayData.byteLength, storage, rayData);
+    const hitBytes = rays.length * GI_SCENE_HIT_BYTES;
+
+    const runQueryConfig = async (label, stackOptions, cacheTriangles = true) => {
+      const q = await GiSceneQuery.create(
+        device,
+        source,
+        [lease],
+        12 * 1024 * 1024,
+        undefined,
+        undefined,
+        cacheTriangles,
+        true,
+        undefined,
+        "WorldSceneQuery",
+        true,
+        stackOptions
+      );
+      queries.push(q);
+      const outBuf = mkBuf(`R202 hits ${label}`, hitBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+      const readHits = mkBuf(`R202 readHits ${label}`, hitBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+      const maxWaves = stackOptions.maxWaves ?? 8;
+      const hdrBytes = maxWaves * QUERY_HEADER_BYTES;
+      const readHdr = mkBuf(`R202 readHdr ${label}`, hdrBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+
+      const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+      try {
+        const tp = cmd.gpu_encoder.beginComputePass({ label: "R202 transforms" });
+        tp.setPipeline(trPipe);
+        tp.setBindGroup(0, trGroup);
+        tp.dispatchWorkgroups(1);
+        tp.end();
+        q.encode(cmd, rayBuf, outBuf, rays.length);
+        cmd.copyBufferToBuffer(outBuf, 0, readHits, 0, hitBytes);
+        assert.ok(q.queryHeadersBuffer !== null, `${label}: multi-wave QueryHeader buffer must be active`);
+        cmd.copyBufferToBuffer(q.queryHeadersBuffer, 0, readHdr, 0, hdrBytes);
+        cmd.finish();
+        await cmd.gpuDone;
+      } finally {
+        if (!cmd.closed) cmd.abort();
+      }
+
+      await Promise.all([readHits.mapAsync(GPUMapMode.READ), readHdr.mapAsync(GPUMapMode.READ)]);
+      const hitWords = new Uint32Array(readHits.getMappedRange().slice(0));
+      const hitFloats = new Float32Array(hitWords.buffer);
+      const hdrWords = new Uint32Array(readHdr.getMappedRange().slice(0));
+      readHits.unmap();
+      readHdr.unmap();
+
+      const headers = decodeQueryHeaders(hdrWords, maxWaves);
+      const conservation = verifyQueryWaveConservation(headers);
+      const parsed = rays.map((_, i) => {
+        const at = (i * GI_SCENE_HIT_BYTES) / 4;
+        return {
+          status: hitWords[at],
+          ordinal: hitWords[at + 1],
+          prim: hitWords[at + 6],
+          cluster: hitWords[at + 7],
+          distance: hitFloats[at + 8],
+          reason: hitWords[at + 19],
+        };
+      });
+      return { query: q, parsed, headers, conservation };
+    };
+
+    // --- PART A: Positive Controls (Forced Narrow Stack stackDepth=1 & 2 vs stackDepth=16 & CPU Brute Force) ---
+    const res16 = await runQueryConfig("stack16", { stackDepth: 16, maxWaves: 8 }, true);
+    const res2 = await runQueryConfig("stack2", { stackDepth: 2, maxWaves: 12 }, true);
+    const res1 = await runQueryConfig("stack1", { stackDepth: 1, maxWaves: 16 }, true);
+    const res1Uncached = await runQueryConfig("stack1-uncached", { stackDepth: 1, maxWaves: 16 }, false);
+
+    // Verify genuine multi-page layout AND that near-surface hits reside on a later page than the earliest decoy page!
+    assert.ok(lease.retainedPageCount >= 2, `Expected multi-page product (>= 2 pages), got ${lease.retainedPageCount}`);
+    const qIdx = geometryQueryIndex(cooked.product);
+    const pageOfCluster = (clusterId) => {
+      const grp = geometryQueryClusterGroup(qIdx, clusterId);
+      return qIdx.view.getUint32(qIdx.groups + grp * 64, true);
+    };
+    const allCutPages = lease.cut.clusters.map(pageOfCluster);
+    const minCutPage = Math.min(...allCutPages);
+    const maxCutPage = Math.max(...allCutPages);
+    assert.ok(maxCutPage > minCutPage, `Cut clusters must span distinct page IDs (${minCutPage}..${maxCutPage})`);
+
+    for (const [name, res] of [
+      ["stack16", res16],
+      ["stack2", res2],
+      ["stack1", res1],
+      ["stack1-uncached", res1Uncached],
+    ]) {
+      assert.equal(res.conservation.valid, true, `${name} wave conservation failed: ${res.conservation.violations.join("; ")}`);
+      assert.equal(res.conservation.totalReceivedWave0, rays.length, `${name} wave0 count mismatch`);
+      assert.equal(res.conservation.totalOverflow, 0, `${name} unexpected overflow`);
+      let maxDistErr = 0;
+      for (let i = 0; i < rays.length; i++) {
+        const got = res.parsed[i];
+        const exp = refHits[i];
+        assert.equal(got.status, exp.status, `${name} ray ${i} (${rays[i].kind}) status ${got.status} !== ${exp.status}`);
+        if (exp.status === 1) {
+          const err = Math.abs(got.distance - exp.distance);
+          if (err > maxDistErr) maxDistErr = err;
+          assert.ok(err < 2e-4, `${name} ray ${i} (${rays[i].kind}) dist ${got.distance} !== ${exp.distance}`);
+          assert.equal(got.ordinal, exp.ordinal, `${name} ray ${i} ordinal`);
+        }
+      }
+      assert.ok(maxDistErr < 2e-4, `${name} maxDistErr=${maxDistErr}`);
+    }
+
+    // Verify forced narrow stack genuinely triggered multi-wave continuation & spill!
+    assert.ok(
+      res1.headers[0].continued > 0 && res1.conservation.maxWaveReached >= 1 && res1.conservation.spillUsed > 0,
+      `stack1 must trigger multi-wave continuation (continued=${res1.headers[0].continued}, maxWave=${res1.conservation.maxWaveReached}, spill=${res1.conservation.spillUsed})`
+    );
+    assert.ok(
+      res2.headers[0].continued > 0 && res2.conservation.maxWaveReached >= 1,
+      `stack2 must trigger multi-wave continuation (continued=${res2.headers[0].continued}, maxWave=${res2.conservation.maxWaveReached})`
+    );
+    assert.ok(
+      res1Uncached.headers[0].continued > 0 && res1Uncached.conservation.maxWaveReached >= 1,
+      `stack1-uncached must trigger multi-wave continuation (continued=${res1Uncached.headers[0].continued}, maxWave=${res1Uncached.conservation.maxWaveReached})`
+    );
+    // Check near-hit cluster page IDs directly from GPU hit output (clusterId = hitWords[at + 7])
+    const nearHitPages = new Set();
+    const farHitPages = new Set();
+    for (let i = 0; i < rays.length; i++) {
+      if (rays[i].kind === "near-later-page") {
+        nearHitPages.add(pageOfCluster(res1.parsed[i].cluster));
+      } else if (rays[i].kind === "far-sheet") {
+        farHitPages.add(pageOfCluster(res1.parsed[i].cluster));
+      }
+    }
+    const maxNearPage = Math.max(...nearHitPages);
+    const minCutPageAll = minCutPage;
+    assert.ok(
+      maxNearPage > minCutPageAll,
+      `Near surface hit must reside in a later page than earliest retained page (nearPages=${[...nearHitPages]}, cutPages=${minCutPage}..${maxCutPage}, farPages=${[...farHitPages]})`
+    );
+
+    // --- PART B: Negative Controls (maxWaves=1 and spillCapacity=0 on stackDepth=1) ---
+    const negWaveCap = await runQueryConfig("neg-maxWaves1", { stackDepth: 1, maxWaves: 1 }, true);
+    const negNoSpill = await runQueryConfig(
+      "neg-noSpill",
+      { stackDepth: 1, maxWaves: 8, maxSpillCapacity: 0 },
+      true
+    );
+    for (const [name, neg] of [
+      ["neg-maxWaves1", negWaveCap],
+      ["neg-noSpill", negNoSpill],
+    ]) {
+      assert.equal(neg.conservation.valid, true, `${name} conservation failed: ${neg.conservation.violations.join("; ")}`);
+      assert.ok(
+        neg.conservation.totalExplicitUnresolved > 4,
+        `${name} must mark overflowing rays explicitUnresolved (got ${neg.conservation.totalExplicitUnresolved})`
+      );
+      let falseFarHits = 0;
+      let falseSky = 0;
+      for (let i = 0; i < rays.length; i++) {
+        const got = neg.parsed[i];
+        const exp = refHits[i];
+        if (rays[i].kind === "near-later-page") {
+          if (got.status === 0) falseSky++;
+          // NEVER finalize a farther decoy hit (t > 2.0)! Either exact near hit (1.65) or explicit UNKNOWN (2).
+          if (got.status === 1 && Math.abs(got.distance - exp.distance) > 2e-4) {
+            falseFarHits++;
+          }
+        }
+      }
+      assert.equal(falseFarHits, 0, `${name} finalized farther decoy candidate under truncation!`);
+      assert.equal(falseSky, 0, `${name} reported truncated ray as CLEAR/SKY!`);
+    }
+    assert.ok(negNoSpill.conservation.totalOverflow > 0, "neg-noSpill must record overflow > 0 in QueryHeader");
+
+    // --- PART C: Inline :3139 rfr_trace_ray(stackDepth=1) + Core8(stackDepth=1) + Shadow truncation ---
+    const baseQuery = res16.query;
+    const inlineCode = /* wgsl */ `
+${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 1)}
+@group(0) @binding(0) var<storage, read> test_rays: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> test_out: array<vec4u>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lid: u32) {
+  let n = arrayLength(&test_out);
+  if (id.x >= n) { return; }
+  let ro = test_rays[id.x * 2u];
+  let rd = test_rays[id.x * 2u + 1u];
+  let h = rfr_trace_ray(ro.xyz, rd.xyz, ro.w, rd.w, 7u, 0xffffffffu, false, false, false, lid);
+  test_out[id.x] = vec4u(select(0u, 1u, h.hit), select(0u, 1u, h.escaped), bitcast<u32>(h.hitT), h.ordinal);
+}
+`;
+    const core8Code = /* wgsl */ `
+${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 1)}
+@group(0) @binding(0) var<storage, read> test_rays: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> test_out: array<vec4u>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lid: u32) {
+  let n = arrayLength(&test_out);
+  if (id.x >= n) { return; }
+  let ro = test_rays[id.x * 2u];
+  let rd = test_rays[id.x * 2u + 1u];
+  let r = rfr_trace_with_alpha_candidate(ro.xyz, rd.xyz, ro.w, rd.w, 7u, 0xffffffffu, false, false, false, lid, vec3u(0u));
+  test_out[id.x] = vec4u(r.status, r.key.x, r.key.y, r.key.z);
+}
+`;
+    const [inlinePipe, core8Pipe] = await Promise.all([
+      device.createComputePipelineAsync({
+        layout: "auto",
+        compute: { module: device.createShaderModule({ code: inlineCode }), entryPoint: "main" },
+      }),
+      device.createComputePipelineAsync({
+        layout: "auto",
+        compute: { module: device.createShaderModule({ code: core8Code }), entryPoint: "main" },
+      }),
+    ]);
+
+    const simpleRayData = new Float32Array(rays.length * 8);
+    for (let i = 0; i < rays.length; i++) {
+      const r = rays[i];
+      simpleRayData.set([...r.origin, r.tMin, ...r.dir, r.tMax], i * 8);
+    }
+    const simpleRayBuf = mkBuf("R202 inline rays", simpleRayData.byteLength, storage, simpleRayData);
+    const outInline = mkBuf("R202 outInline", rays.length * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const outCore8 = mkBuf("R202 outCore8", rays.length * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const readInline = mkBuf("R202 readInline", rays.length * 16, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+    const readCore8 = mkBuf("R202 readCore8", rays.length * 16, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+
+    // Shadow truncation test (shadow rays through the same deep mesh with sh_limits.y untouched vs stack)
+    await baseQuery.prepareShadow();
+    const shRayData = new ArrayBuffer(rays.length * GI_CWBVH8_SHADOW_RAY_BYTES);
+    const shF32 = new Float32Array(shRayData);
+    const shU32 = new Uint32Array(shRayData);
+    for (let i = 0; i < rays.length; i++) {
+      const r = rays[i];
+      const b = i * 16;
+      shF32.set([...r.origin, r.tMin, ...r.dir, r.tMax, 0, 1, 0, 0], b);
+      shU32.set([7, 0, 0, 0], b + 12);
+    }
+    const shRaysBuf = mkBuf("R202 shRays", shRayData.byteLength, storage, shRayData);
+    const shHitsBuf = mkBuf("R202 shHits", rays.length * GI_CWBVH8_SHADOW_HIT_BYTES, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const shRead = mkBuf("R202 shRead", rays.length * GI_CWBVH8_SHADOW_HIT_BYTES, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+
+    const cmdC = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    try {
+      const inlineG1 = baseQuery.encodeInlineShadowGroup(cmdC, inlinePipe.getBindGroupLayout(1));
+      const core8G1 = baseQuery.encodeInlineCore8ShadowGroup(cmdC, core8Pipe.getBindGroupLayout(1));
+      assert.ok(inlineG1 !== null && core8G1 !== null, "Inline / Core8 bind groups must be ready");
+
+      const p = cmdC.gpu_encoder.beginComputePass({ label: "R202 inline + core8 narrow stack" });
+      p.setPipeline(inlinePipe);
+      p.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: inlinePipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: simpleRayBuf } },
+            { binding: 1, resource: { buffer: outInline } },
+          ],
+        })
+      );
+      p.setBindGroup(1, inlineG1);
+      p.dispatchWorkgroups(Math.ceil(rays.length / 64));
+
+      p.setPipeline(core8Pipe);
+      p.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: core8Pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: simpleRayBuf } },
+            { binding: 1, resource: { buffer: outCore8 } },
+          ],
+        })
+      );
+      p.setBindGroup(1, core8G1);
+      p.dispatchWorkgroups(Math.ceil(rays.length / 64));
+      p.end();
+
+      // Also test shadow trace with valid budget & forced tiny BLAS step limit (1 step -> must mark UNKNOWN!)
+      device.queue.writeBuffer(baseQuery.topLevelCandidates.limits, 0, Uint32Array.of(1, 1, 768, 1));
+      baseQuery.encodeShadow(cmdC, shRaysBuf, shHitsBuf, rays.length, false);
+
+      cmdC.copyBufferToBuffer(outInline, 0, readInline, 0, rays.length * 16);
+      cmdC.copyBufferToBuffer(outCore8, 0, readCore8, 0, rays.length * 16);
+      cmdC.copyBufferToBuffer(shHitsBuf, 0, shRead, 0, rays.length * GI_CWBVH8_SHADOW_HIT_BYTES);
+      cmdC.finish();
+      await cmdC.gpuDone;
+    } finally {
+      if (!cmdC.closed) cmdC.abort();
+    }
+
+    await Promise.all([
+      readInline.mapAsync(GPUMapMode.READ),
+      readCore8.mapAsync(GPUMapMode.READ),
+      shRead.mapAsync(GPUMapMode.READ),
+    ]);
+    const inW = new Uint32Array(readInline.getMappedRange().slice(0));
+    const inF = new Float32Array(inW.buffer);
+    const c8W = new Uint32Array(readCore8.getMappedRange().slice(0));
+    const c8F = new Float32Array(c8W.buffer);
+    const shW = new Uint32Array(shRead.getMappedRange().slice(0));
+    readInline.unmap();
+    readCore8.unmap();
+    shRead.unmap();
+
+    let inlineUnresolved = 0;
+    let inlineFalseFarHits = 0;
+    let inlineFalseSky = 0;
+    let core8Unresolved = 0;
+    let core8FalseFarHits = 0;
+    let core8FalseSky = 0;
+    let shadowUnknownCount = 0;
+
+    for (let i = 0; i < rays.length; i++) {
+      const r = rays[i];
+      const exp = refHits[i];
+      const iHit = inW[i * 4] === 1;
+      const iEsc = inW[i * 4 + 1] === 1;
+      const iT = inF[i * 4 + 2];
+      const cStatus = c8W[i * 4]; // 0=HIT, 1=ALPHA, 2=UNRESOLVED, 3=MISS
+      const cT = c8F[i * 4 + 1];
+      const shStatus = shW[i * 8 + 4];
+
+      if (r.kind === "near-later-page") {
+        if (!iHit && !iEsc) inlineUnresolved++;
+        if (iEsc) inlineFalseSky++;
+        if (iHit && Math.abs(iT - exp.distance) > 2e-4) inlineFalseFarHits++;
+
+        if (cStatus === 2) core8Unresolved++;
+        if (cStatus === 3) core8FalseSky++;
+        if (cStatus === 0 && Math.abs(cT - exp.distance) > 2e-4) core8FalseFarHits++;
+
+        if ((shStatus & GI_CWBVH8_SHADOW_UNKNOWN) !== 0) shadowUnknownCount++;
+      } else if (r.kind === "sky") {
+        assert.equal(iHit, false, `inline sky ray ${i} hit`);
+        assert.equal(iEsc, true, `inline sky ray ${i} must escape`);
+        assert.equal(cStatus, 3, `core8 sky ray ${i} must be RFR_QUERY_MISS`);
+      }
+    }
+
+    assert.equal(inlineFalseFarHits, 0, "Inline :3139 finalized farther candidate under stackDepth=1 truncation!");
+    assert.equal(inlineFalseSky, 0, "Inline :3139 reported truncated ray as escaped sky!");
+    assert.ok(inlineUnresolved > 0, "Inline :3139 narrow-stack positive trigger expected unresolved > 0");
+    assert.equal(core8FalseFarHits, 0, "Core8 finalized farther candidate under stackDepth=1 truncation!");
+    assert.equal(core8FalseSky, 0, "Core8 reported truncated ray as MISS!");
+    assert.ok(core8Unresolved > 0, "Core8 narrow-stack positive trigger expected unresolved > 0");
+    assert.ok(shadowUnknownCount > 0, "Shadow trace with blasSteps limit=1 must set GI_CWBVH8_SHADOW_UNKNOWN!");
+
+    return {
+      passed: true,
+      triangleCount: cpuTriangles.length,
+      retainedPages: lease.retainedPageCount,
+      pageIdSpan: [minCutPage, maxCutPage],
+      nearHitPages: [...nearHitPages].sort((a, b) => a - b),
+      farHitPages: [...farHitPages].sort((a, b) => a - b),
+      clusters: lease.cut.clusters.length,
+      rayCount: rays.length,
+      stack16: {
+        waves: res16.conservation.maxWaveReached + 1,
+        wave0Continued: res16.headers[0].continued,
+        resolved: res16.conservation.totalResolved,
+        explicitUnresolved: res16.conservation.totalExplicitUnresolved,
+        conservationValid: res16.conservation.valid,
+      },
+      stack2: {
+        waves: res2.conservation.maxWaveReached + 1,
+        wave0Continued: res2.headers[0].continued,
+        spillUsed: res2.conservation.spillUsed,
+        resolved: res2.conservation.totalResolved,
+        explicitUnresolved: res2.conservation.totalExplicitUnresolved,
+        conservationValid: res2.conservation.valid,
+      },
+      stack1: {
+        waves: res1.conservation.maxWaveReached + 1,
+        wave0Continued: res1.headers[0].continued,
+        spillUsed: res1.conservation.spillUsed,
+        resolved: res1.conservation.totalResolved,
+        explicitUnresolved: res1.conservation.totalExplicitUnresolved,
+        conservationValid: res1.conservation.valid,
+      },
+      stack1Uncached: {
+        waves: res1Uncached.conservation.maxWaveReached + 1,
+        wave0Continued: res1Uncached.headers[0].continued,
+        spillUsed: res1Uncached.conservation.spillUsed,
+        conservationValid: res1Uncached.conservation.valid,
+      },
+      negativeControls: {
+        maxWaves1ExplicitUnresolved: negWaveCap.conservation.totalExplicitUnresolved,
+        noSpillOverflow: negNoSpill.conservation.totalOverflow,
+        noSpillExplicitUnresolved: negNoSpill.conservation.totalExplicitUnresolved,
+      },
+      inlinePartC: {
+        inlineUnresolved,
+        inlineFalseFarHits,
+        inlineFalseSky,
+        core8Unresolved,
+        core8FalseFarHits,
+        core8FalseSky,
+        shadowUnknownCount,
+      },
+    };
+  } finally {
+    await device.queue.onSubmittedWorkDone();
+    await Promise.all(queries.map((q) => q.retire()));
+    lease?.release();
+    for (const b of allocations) b.destroy();
+    products.destroy();
+    graphics.destroy();
+  }
+}
