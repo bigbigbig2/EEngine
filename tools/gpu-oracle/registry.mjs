@@ -2029,6 +2029,20 @@ entry: "runPineMaterialGpu",
       "R1.07 K06 + cooked-release Lab oracle: real sw-omm-n3 sidecar Wave-0 transparent skip & Unknown exact Native coverage fallback across multi-meshlet CLOD, KHR_texture_transform, UV1, address modes, mirrored handedness, wrong-generation rejection, and browser V7-not-sidecar negative controls."
   }),
   Object.freeze({
+    name: "r108-foliage-coverage",
+    file: "engine/tests/oracle/r108-foliage-coverage-gpu.mjs",
+    entry: "runR108FoliageCoverageGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "R1.08 foliage coverage & occlusion parity oracle: real BC7 GPU mip coverage calibration (1/0/0/0 single-leaf, sparse twigs, lacy/dense crowns, baked AlphaTested tree), receding mip_lod [0.4..3.25] crossing 2.5 with backlit transmission & occluded cave negative control, and main-view + Impostor VSM shadow cutoff synchronization (0.25/0.45/0.75)."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

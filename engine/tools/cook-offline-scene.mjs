@@ -233,8 +233,16 @@ export async function cookOfflineScene(options) {
         virtualMaterialSet.has(sourceMaterials[index]?.name ?? "") &&
         property === "texture_albedo";
       const virtual = (tiled || forceVirtual) && !sourceBinding.residentPrimary;
+      const preserveFlag = sourceMaterials[index].extras?.eengineFoliage?.preserveCoverage;
+      const autoMaskCoverage =
+        preserveFlag !== false &&
+        material.transparency_mode === 1 &&
+        material.diffuse_color.a === 1 &&
+        material.alpha_cutoff > 0 &&
+        material.alpha_cutoff <= 1 &&
+        material.appearance_definition == null;
       if (exact.has(texture) && property === "texture_albedo" &&
-          sourceMaterials[index].extras?.eengineFoliage?.preserveCoverage === true) {
+          (preserveFlag === true || autoMaskCoverage)) {
         if (material.diffuse_color.a !== 1) throw new Error("Foliage coverage requires alpha factor one");
         const finalFoliage = materialInputs.foliageProfiles[index];
         options.coverageProfile = finalFoliage

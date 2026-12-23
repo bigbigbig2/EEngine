@@ -29,12 +29,14 @@ export interface ImpostorVsmShadowInputs {
   readonly vsmConstants: GPUBuffer;
   readonly allocation: GPUBuffer;
   readonly sourceInstances: GPUBuffer;
+  readonly activeSlots: GPUBuffer;
   readonly instanceCount: number;
   readonly atlas: OctahedralImpostorAtlasBindings;
   readonly cameraPosition: readonly [number, number, number];
   readonly alphaTestedShadowMaxDistance: number;
   readonly separatedStaticDynamic: boolean;
   readonly atlasDimension: number;
+  readonly atlasHeight?: number;
   readonly targetAtlasView: GPUTextureView;
 }
 
@@ -419,7 +421,8 @@ export class OctahedralImpostorPass {
         { binding: 4, resource: { buffer: inputs.atlas.geometryToLayerBuffer } },
         { binding: 5, resource: { buffer: inputs.atlas.metaBuffer } },
         { binding: 6, resource: { buffer: this.shadowPairsBuf! } },
-        { binding: 7, resource: { buffer: this.shadowIndirectBuf! } }
+        { binding: 7, resource: { buffer: this.shadowIndirectBuf! } },
+        { binding: 8, resource: { buffer: inputs.activeSlots } }
       ]
     });
     if (!this.shadowCullPipe || !this.shadowClampPipe || !this.shadowRasterPipe) {
@@ -469,8 +472,10 @@ export class OctahedralImpostorPass {
           depthStoreOp: "store"
         }
       });
-      rp.setViewport(0, 0, inputs.atlasDimension, inputs.atlasDimension, 0, 1);
-      rp.setScissorRect(0, 0, inputs.atlasDimension, inputs.atlasDimension);
+      const atlasW = inputs.atlasDimension;
+      const atlasH = inputs.atlasHeight ?? inputs.atlasDimension;
+      rp.setViewport(0, 0, atlasW, atlasH, 0, 1);
+      rp.setScissorRect(0, 0, atlasW, atlasH);
       rp.setPipeline(this.shadowRasterPipe!);
       rp.setBindGroup(0, rasterG0);
       rp.setBindGroup(1, rasterG1);
@@ -856,7 +861,8 @@ export class OctahedralImpostorPass {
         { binding: 4, visibility: C, buffer: { type: "read-only-storage" } },
         { binding: 5, visibility: C, buffer: { type: "read-only-storage" } },
         { binding: 6, visibility: C, buffer: { type: "storage" } },
-        { binding: 7, visibility: C, buffer: { type: "storage" } }
+        { binding: 7, visibility: C, buffer: { type: "storage" } },
+        { binding: 8, visibility: C, buffer: { type: "read-only-storage" } }
       ]
     });
     const cullPipeLayout = this.device.createPipelineLayout({

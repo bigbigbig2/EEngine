@@ -11,6 +11,17 @@ const {
   computeImpostorFrameBasisCpu,
   computeImpostorTriangleCpu,
   decideImpostorTrackCpu,
+  effectiveImpostorCutoffCpu,
+  measureImpostorCellCoverageCpu,
+  downsampleImpostorCellAlphaCpu,
+  calibrateImpostorCellMipCpu,
+  evaluateImpostorCanopyTransmissionCpu,
+  IMPOSTOR_MIP_WGSL,
+  IMPOSTOR_VISIBILITY_RASTER_WGSL,
+  IMPOSTOR_VSM_SHADOW_RASTER_WGSL,
+  IMPOSTOR_CELL_COVERAGE_TARGET_WGSL,
+  IMPOSTOR_CELL_COVERAGE_CALIBRATE_WGSL,
+  octahedralImpostorShadeWgsl,
   IMPOSTOR_VIEW_UNIFORM_BYTES,
   IMPOSTOR_META_STRIDE
 } = await import("../../.test-dist/shaders/foliage/octahedral_impostor.js");
@@ -186,4 +197,160 @@ test("M2 Scene & Mesh impostor API validation and ABI constants", () => {
   assert.throws(() => atlas.ensureLayerCapacity(1, 1, 128), RangeError);
   assert.throws(() => atlas.ensureLayerCapacity(1, 8, 96), RangeError); // non-POT cellSize
   atlas.destroy();
+});
+
+test("R1.08 single-leaf 1/0/0/0 survives mip 1..2 without vanishing or bloating", () => {
+  const cell0 = 32;
+  const mip0 = new Float32Array(cell0 * cell0);
+  // Isolated 1/0/0/0 single leaf pixels placed inside distinct 2x2 parent blocks
+  const coords = [
+    [6, 6],
+    [14, 10],
+    [22, 18],
+    [10, 24]
+  ];
+  for (const [x, y] of coords) {
+    mip0[y * cell0 + x] = 1.0;
+  }
+  const cutoff = 0.45;
+  const target = measureImpostorCellCoverageCpu(mip0, cell0, cutoff);
+  assert.ok(target > 0, `mip0 single-leaf target coverage must be > 0, got ${target}`);
+
+  // Confirm the retired local boost (0.263125 < 0.44) vanished all 4 isolated 1/0/0/0 leaves on mip 1
+  const mip1Raw = downsampleImpostorCellAlphaCpu(mip0, cell0);
+  assert.equal(mip1Raw[3 * 16 + 3], 0.25);
+  const uncalibratedCov1 = measureImpostorCellCoverageCpu(mip1Raw, 16, cutoff);
+  assert.equal(uncalibratedCov1, 0, "Uncalibrated 0.25 parent texel vanishes at cutoff 0.45");
+
+  // R1.08 per-cell calibration restores target coverage on mip 1 AND mip 2 while keeping empty pixels strictly 0
+  const cal1 = calibrateImpostorCellMipCpu(mip1Raw, 16, target, cutoff);
+  assert.ok(cal1.afterCoverage > 0, "Calibrated mip 1 single-leaf 1/0/0/0 must survive");
+  assert.ok(
+    Math.abs(cal1.afterCoverage - target) <= 0.005,
+    `Calibrated mip 1 coverage ${cal1.afterCoverage} drifted from target ${target}`
+  );
+  for (let i = 0; i < mip1Raw.length; i++) {
+    if (mip1Raw[i] === 0) assert.equal(cal1.alpha[i], 0, "Empty background must stay strictly 0");
+  }
+
+  // Advance from UNCALIBRATED physical mip 1 -> mip 2 (no compounding bias).
+  // At 8x8 a 1/16-texel speck cannot be lit without 6.5x area bloat, so honest L1
+  // calibration keeps error minimal (<= 0.004) instead of inflating background.
+  const mip2Raw = downsampleImpostorCellAlphaCpu(mip1Raw, 16);
+  assert.equal(mip2Raw[1 * 8 + 1], 0.0625);
+  const cal2 = calibrateImpostorCellMipCpu(mip2Raw, 8, target, cutoff);
+  assert.ok(
+    Math.abs(cal2.afterCoverage - target) <= 0.005,
+    `Calibrated mip 2 isolated 1/16-texel speck bloated error: after=${cal2.afterCoverage} vs target=${target}`
+  );
+
+  // Realistic 64x64 foliage cell with sparse 1/0/0/0 twig leaves (2x2 spaced sprigs):
+  // retired local boost (0.263125 < 0.44) wiped mip 1 to 0, while R1.08 calibration
+  // preserves mip-0 integral coverage across mip 1 AND mip 2 without bloating background.
+  const cell64 = 64;
+  const twig0 = new Float32Array(cell64 * cell64);
+  for (let by = 4; by < 28; by += 2) {
+    for (let bx = 4; bx < 28; bx += 2) {
+      const dx = bx - 16;
+      const dy = by - 16;
+      if (dx * dx + dy * dy <= 11 * 11) {
+        // Strict 1/0/0/0 in each 2x2 block + sparse 2x1 stem bridge every 3rd twig
+        twig0[(by * 2) * cell64 + (bx * 2)] = 1.0;
+        if (((bx + by) % 6) === 0) {
+          twig0[(by * 2) * cell64 + (bx * 2 + 1)] = 1.0;
+        }
+      }
+    }
+  }
+  const twigTarget = measureImpostorCellCoverageCpu(twig0, cell64, cutoff);
+  assert.ok(twigTarget > 0.02 && twigTarget < 0.2, `Expected sparse twig target, got ${twigTarget}`);
+  const twig1Raw = downsampleImpostorCellAlphaCpu(twig0, cell64);
+  const twig2Raw = downsampleImpostorCellAlphaCpu(twig1Raw, 32);
+  const twigCal1 = calibrateImpostorCellMipCpu(twig1Raw, 32, twigTarget, cutoff);
+  const twigCal2 = calibrateImpostorCellMipCpu(twig2Raw, 16, twigTarget, cutoff);
+  assert.ok(twigCal1.afterCoverage > 0 && Math.abs(twigCal1.afterCoverage - twigTarget) <= 0.015,
+    `Twig mip 1 failed: after=${twigCal1.afterCoverage} target=${twigTarget}`);
+  assert.ok(twigCal2.afterCoverage > 0 && Math.abs(twigCal2.afterCoverage - twigTarget) <= 0.02,
+    `Twig mip 2 failed: after=${twigCal2.afterCoverage} target=${twigTarget}`);
+  for (let i = 0; i < twig1Raw.length; i++) {
+    if (twig1Raw[i] === 0) assert.equal(twigCal1.alpha[i], 0, "Twig mip 1 empty pixel must stay 0");
+  }
+});
+
+test("R1.08 species-view mip calibration conserves lacy and dense crown coverage across mip 0..4", () => {
+  const makeCrownCell = (dim, density, seed) => {
+    const out = new Float32Array(dim * dim);
+    const half = dim * 0.5;
+    const rad = dim * 0.42;
+    for (let y = 0; y < dim; y++) {
+      for (let x = 0; x < dim; x++) {
+        const dx = x + 0.5 - half;
+        const dy = y + 0.5 - half;
+        const r = Math.hypot(dx, dy) / rad;
+        if (r > 1.0) continue;
+        // Deterministic multi-frequency twig/leaf hash
+        const h = Math.sin((x * 12.9898 + y * 78.233 + seed * 37.719) * 1.0) * 43758.5453;
+        const n = h - Math.floor(h);
+        const edge = 1.0 - Math.max(0, (r - 0.65) / 0.35);
+        out[y * dim + x] = n < density * (0.45 + 0.55 * edge) ? 1.0 : 0.0;
+      }
+    }
+    return out;
+  };
+
+  const cases = [
+    { name: "lacy-birch-cutoff-0.30", density: 0.48, cutoff: 0.3, seed: 1 },
+    { name: "mid-oak-cutoff-0.45", density: 0.68, cutoff: 0.45, seed: 2 },
+    { name: "dense-pine-cutoff-0.65", density: 0.88, cutoff: 0.65, seed: 3 }
+  ];
+  for (const c of cases) {
+    let raw = makeCrownCell(64, c.density, c.seed);
+    let dim = 64;
+    const target = measureImpostorCellCoverageCpu(raw, dim, c.cutoff);
+    assert.ok(target > 0.12 && target < 0.75, `${c.name}: unexpected mip0 target ${target}`);
+    for (let mip = 1; mip <= 4; mip++) {
+      raw = downsampleImpostorCellAlphaCpu(raw, dim);
+      dim >>= 1;
+      const cal = calibrateImpostorCellMipCpu(raw, dim, target, c.cutoff);
+      const tol = mip <= 3 ? 0.025 : 0.06;
+      assert.ok(
+        Math.abs(cal.afterCoverage - target) <= tol,
+        `${c.name} mip ${mip}: after=${cal.afterCoverage.toFixed(4)} vs target=${target.toFixed(4)} (before=${cal.beforeCoverage.toFixed(4)}, scale=${cal.scale.toFixed(3)})`
+      );
+    }
+  }
+});
+
+test("R1.08 unified cutoff & calibrated canopy transmission invariants across main view, VSM, and bake", () => {
+  assert.equal(effectiveImpostorCutoffCpu(0.3), 0.3);
+  assert.equal(effectiveImpostorCutoffCpu(0.01), 0.05);
+  assert.equal(effectiveImpostorCutoffCpu(0.99), 0.95);
+
+  // Source-of-truth contract: no uncalibrated local boost or mismatched hardcoded cutoff floors remain
+  assert.doesNotMatch(IMPOSTOR_MIP_WGSL, /pass_count\s*\*\s*0\.25|avg_alpha\s*\*\s*1\.15/);
+  assert.doesNotMatch(IMPOSTOR_VISIBILITY_RASTER_WGSL, /max\(imp_meta\.grid\.w,\s*0\.44\)/);
+  assert.doesNotMatch(IMPOSTOR_VSM_SHADOW_RASTER_WGSL, /max\(imp_meta\.grid\.w,\s*0\.42\)/);
+  assert.match(IMPOSTOR_VISIBILITY_RASTER_WGSL, /impostor_effective_cutoff/);
+  assert.match(IMPOSTOR_VISIBILITY_RASTER_WGSL, /impostor_sharpen_weights/);
+  assert.match(IMPOSTOR_VSM_SHADOW_RASTER_WGSL, /impostor_effective_cutoff/);
+  assert.match(IMPOSTOR_CELL_COVERAGE_TARGET_WGSL, /impostor_effective_cutoff/);
+  assert.match(IMPOSTOR_CELL_COVERAGE_CALIBRATE_WGSL, /impostor_effective_cutoff/);
+  const shadeWgsl = octahedralImpostorShadeWgsl({
+    vsmFilter: "stable-pcf",
+    temporal: true,
+    physicalSun: true,
+    hasLights: false
+  });
+  assert.match(shadeWgsl, /impostor_effective_cutoff/);
+  assert.match(shadeWgsl, /impostor_sharpen_weights/);
+  assert.match(shadeWgsl, /impostor_canopy_transmission/);
+  assert.doesNotMatch(shadeWgsl, /occ_a\s*>\s*0\.22/);
+
+  // Physical Beer-Lambert backlit transmission bounds & monotonicity
+  assert.equal(evaluateImpostorCanopyTransmissionCpu(0, 1, 0.4, 0.5), 1.0);
+  const thin = evaluateImpostorCanopyTransmissionCpu(0.2, 0.8, 0.25, 0.6);
+  const thick = evaluateImpostorCanopyTransmissionCpu(0.2, 0.8, 0.85, 0.6);
+  const deep = evaluateImpostorCanopyTransmissionCpu(0.6, 0.8, 0.25, 0.6);
+  assert.ok(thin > thick && thick > 0 && thin < 1, `Expected 0 < thick(${thick}) < thin(${thin}) < 1`);
+  assert.ok(deep < thin && deep > 0, `Expected deeper path (${deep}) < shallow (${thin})`);
 });

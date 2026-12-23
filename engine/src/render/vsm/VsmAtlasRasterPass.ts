@@ -37,6 +37,7 @@ import type { VsmDirectionalFrameConstants } from "./VsmReceiverDemandPass.js";
 import type { VsmResources } from "./VsmResources.js";
 import { VSM_CONTENT_VERSION_WGSL } from "../../shaders/vsm/vsm_content_version.js";
 import { VsmSamplingPublicationPass } from "./VsmSamplingPublicationPass.js";
+import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 
 export interface VsmAtlasRasterInputs {
   readonly meshletWork: ResourceId;
@@ -78,6 +79,7 @@ export interface VsmAtlasRasterInputs {
   readonly productBanks?: readonly ResourceId[];
   readonly windField?: ResourceId;
   readonly wpo?: VsmFoliageWpoFrame;
+  readonly impostors?: OctahedralImpostorPass;
 }
 const CONSTANT_BYTES = VSM_ABI_BYTES;
 
@@ -523,6 +525,23 @@ export class VsmAtlasRasterPass {
           true
         );
       });
+      const impostorAtlas = data.impostors ? this.graphics.impostorAtlas.bindings : null;
+      if (data.impostors && impostorAtlas && data.publication.runtime.instanceCount > 0) {
+        data.impostors.encodeVsmShadows(command.gpu_encoder, {
+          vsmConstants: this.constants,
+          allocation: allocationBuffer,
+          sourceInstances: resolved.get(data.instances) as GPUBuffer,
+          activeSlots: data.publication.runtime.activeSlots,
+          instanceCount: data.publication.runtime.instanceCount,
+          atlas: impostorAtlas,
+          cameraPosition: data.cameraPosition,
+          alphaTestedShadowMaxDistance: data.frame.settings?.alphaTestedShadowMaxDistance ?? 0,
+          separatedStaticDynamic: mode === "separated",
+          atlasDimension: data.resources.capabilities.atlasWidth,
+          atlasHeight: data.resources.capabilities.atlasHeight,
+          targetAtlasView: atlasView
+        });
+      }
       if (data.publication.streaming) {
         const frame = data.publication.demandFrame;
         if (frame === undefined) throw new Error("Shadow demand requires a frame epoch");

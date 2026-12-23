@@ -186,8 +186,183 @@ export function decideImpostorTrackCpu(
   return wasImpostor ? projectedHeightPx <= high : projectedHeightPx < low;
 }
 
-/** Shared WGSL hemi-octahedral encoding, basis, and SmartImposter half-texel atlasUV. */
+/** Canonical species alpha cutoff shared identically by bake, mip coverage calibration, main vis, VSM, and canopy self-shadow. */
+export function effectiveImpostorCutoffCpu(metaCutoff: number): number {
+  const c = Number.isFinite(metaCutoff) ? metaCutoff : 0.45;
+  return Math.max(0.05, Math.min(0.95, c));
+}
+
+/**
+ * Exact 4x4 bilinear quadrature coverage of one cell inside the hardware clamped
+ * texel-center domain [0, cellSize - 1]^2 (matches `impostor_atlas_uv` clamp and
+ * NVTT FloatImage::alphaTestCoverage 8-bit quantized contract).
+ */
+export function measureImpostorCellCoverageCpu(
+  alpha01: ArrayLike<number>,
+  cellSize: number,
+  cutoff: number,
+  scale = 1.0,
+  quantized = true
+): number {
+  const tau = effectiveImpostorCutoffCpu(cutoff);
+  const q = (raw: number): number => {
+    const v = Math.max(0, Math.min(1, raw * scale));
+    return quantized ? Math.floor(v * 255 + 0.5) / 255 : v;
+  };
+  if (cellSize <= 1) {
+    return q(alpha01[0] ?? 0) >= tau ? 1 : 0;
+  }
+  const quads = cellSize - 1;
+  let covered = 0;
+  for (let y = 0; y < quads; y++) {
+    for (let x = 0; x < quads; x++) {
+      const a00 = q(alpha01[y * cellSize + x] ?? 0);
+      const a10 = q(alpha01[y * cellSize + x + 1] ?? 0);
+      const a01 = q(alpha01[(y + 1) * cellSize + x] ?? 0);
+      const a11 = q(alpha01[(y + 1) * cellSize + x + 1] ?? 0);
+      const lo = Math.min(a00, a10, a01, a11);
+      if (lo >= tau) {
+        covered += 16;
+        continue;
+      }
+      const hi = Math.max(a00, a10, a01, a11);
+      if (hi < tau) {
+        continue;
+      }
+      for (let sy = 0; sy < 4; sy++) {
+        const fy = (sy + 0.5) * 0.25;
+        const iy = 1 - fy;
+        for (let sx = 0; sx < 4; sx++) {
+          const fx = (sx + 0.5) * 0.25;
+          const v = (a00 * (1 - fx) + a10 * fx) * iy + (a01 * (1 - fx) + a11 * fx) * fy;
+          if (v >= tau) {
+            covered++;
+          }
+        }
+      }
+    }
+  }
+  return covered / (quads * quads * 16);
+}
+
+/** Pure physical 2x2 area-averaged alpha downsample (zero uncalibrated local boost). */
+export function downsampleImpostorCellAlphaCpu(
+  srcAlpha01: ArrayLike<number>,
+  srcCellSize: number
+): Float32Array {
+  const dstSize = Math.max(1, srcCellSize >> 1);
+  const out = new Float32Array(dstSize * dstSize);
+  for (let y = 0; y < dstSize; y++) {
+    const sy0 = Math.min(y * 2, srcCellSize - 1);
+    const sy1 = Math.min(y * 2 + 1, srcCellSize - 1);
+    for (let x = 0; x < dstSize; x++) {
+      const sx0 = Math.min(x * 2, srcCellSize - 1);
+      const sx1 = Math.min(x * 2 + 1, srcCellSize - 1);
+      const sum =
+        (srcAlpha01[sy0 * srcCellSize + sx0] ?? 0) +
+        (srcAlpha01[sy0 * srcCellSize + sx1] ?? 0) +
+        (srcAlpha01[sy1 * srcCellSize + sx0] ?? 0) +
+        (srcAlpha01[sy1 * srcCellSize + sx1] ?? 0);
+      out[y * dstSize + x] = Math.max(0, Math.min(1, sum * 0.25));
+    }
+  }
+  return out;
+}
+
+/**
+ * Per-species, per-octahedral-view-cell 12-step quantized bisection matching
+ * `IMPOSTOR_CELL_COVERAGE_CALIBRATE_WGSL` identically.
+ */
+export function calibrateImpostorCellMipCpu(
+  rawMipAlpha01: ArrayLike<number>,
+  cellSize: number,
+  targetCoverage: number,
+  cutoff: number
+): {
+  readonly alpha: Float32Array;
+  readonly scale: number;
+  readonly beforeCoverage: number;
+  readonly afterCoverage: number;
+} {
+  const tau = effectiveImpostorCutoffCpu(cutoff);
+  const count = cellSize * cellSize;
+  const beforeCoverage = measureImpostorCellCoverageCpu(rawMipAlpha01, cellSize, tau, 1.0, true);
+  let maxA = 0;
+  for (let i = 0; i < count; i++) {
+    const a = rawMipAlpha01[i] ?? 0;
+    if (a > maxA) maxA = a;
+  }
+  let bestScale = 1.0;
+  if (targetCoverage > 1e-6 && targetCoverage < 0.99999 && maxA > 0.002) {
+    let lo = 0.0;
+    let hi = Math.max(4.0, Math.min(16.0, (tau / Math.max(maxA, 1 / 255)) * 2.0));
+    let bestErr = Math.abs(beforeCoverage - targetCoverage);
+    for (let iter = 0; iter < 12; iter++) {
+      const mid = 0.5 * (lo + hi);
+      const cur = measureImpostorCellCoverageCpu(rawMipAlpha01, cellSize, tau, mid, true);
+      const err = Math.abs(cur - targetCoverage);
+      if (err < bestErr) {
+        bestErr = err;
+        bestScale = mid;
+      }
+      if (cur < targetCoverage) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+  }
+  const alpha = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const v = Math.max(0, Math.min(1, (rawMipAlpha01[i] ?? 0) * bestScale));
+    alpha[i] = Math.floor(v * 255 + 0.5) / 255;
+  }
+  const afterCoverage = measureImpostorCellCoverageCpu(alpha, cellSize, tau, 1.0, true);
+  return { alpha, scale: bestScale, beforeCoverage, afterCoverage };
+}
+
+/** Species-calibrated Beer-Lambert canopy transmission matching `impostor_canopy_transmission` in WGSL. */
+export function evaluateImpostorCanopyTransmissionCpu(
+  penetration: number,
+  occCoverage: number,
+  subsurfaceThickness: number,
+  canopyAo: number
+): number {
+  const pen = Math.max(0, penetration);
+  const cov = Math.max(0, Math.min(1, occCoverage));
+  const thick = Math.max(0, Math.min(1, subsurfaceThickness));
+  const ao = Math.max(0, Math.min(1, canopyAo));
+  const sigmaT = (2.5 + (10.0 - 2.5) * thick) * (1.35 + (0.65 - 1.35) * ao);
+  return Math.exp(-pen * sigmaT * cov);
+}
+
+/** Shared WGSL hemi-octahedral encoding, basis, SmartImposter half-texel atlasUV, and species coverage/transmission helpers. */
 export const OCTAHEDRAL_IMPOSTOR_MATH_WGSL = /* wgsl */ `
+fn impostor_effective_cutoff(meta_cutoff: f32) -> f32 {
+  return clamp(meta_cutoff, 0.05, 0.95);
+}
+
+fn impostor_parallax_fade(mip_lod: f32) -> f32 {
+  return 1.0 - smoothstep(1.6, 2.5, mip_lod);
+}
+
+fn impostor_blend_sharpness(mip_lod: f32) -> f32 {
+  return mix(5.5, 28.0, smoothstep(1.8, 2.5, mip_lod));
+}
+
+// Max-normalized power sharpening: dominant entry is always 1^p = 1, preventing
+// f32 underflow when sharpness -> 28 near mip_lod = 2.5 (e.g. w=(0.45,0.45,0.10)).
+fn impostor_sharpen_weights(w_raw: vec3f, mip_lod: f32) -> vec3f {
+  let wn = max(w_raw, vec3f(0.0));
+  let w_max = max(max(wn.x, wn.y), max(wn.z, 1e-6));
+  let wp = pow(wn / w_max, vec3f(impostor_blend_sharpness(mip_lod)));
+  return wp / max(wp.x + wp.y + wp.z, 1.0);
+}
+
+fn impostor_canopy_transmission(pen: f32, occ_cov: f32, thickness: f32, canopy_ao: f32) -> f32 {
+  let sigma_t = mix(2.5, 10.0, saturate(thickness)) * mix(1.35, 0.65, saturate(canopy_ao));
+  return exp(-max(pen, 0.0) * sigma_t * saturate(occ_cov));
+}
 fn octa_hemi_encode(dir_in: vec3f) -> vec2f {
   let d = normalize(vec3f(dir_in.x, max(dir_in.y, 1e-4), dir_in.z));
   let sum = abs(d.x) + abs(d.y) + abs(d.z);
@@ -406,7 +581,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     self_b.dir * (1.0 - 2.0 * z_lin);
   let obj_n = normalize(nd.xyz * 2.0 - vec3f(1.0));
 
-  let cutoff = max(bitcast<f32>(cfg.alpha_cutoff_bits), 0.12);
+  let cutoff = impostor_effective_cutoff(bitcast<f32>(cfg.alpha_cutoff_bits));
   let bias = max(1.6 / cell_f, 0.018);
   let is_foliage = orm.w > 0.01;
 
@@ -519,7 +694,7 @@ fn eval_canopy_voxel(linear_idx: u32) -> vec2f {
   let max_idx = max(grid_f - 1.0, 1.0);
   let cell_f = f32(cfg.cell_size);
   let max_local = i32(cfg.cell_size) - 1;
-  let cutoff = max(bitcast<f32>(cfg.alpha_cutoff_bits), 0.12);
+  let cutoff = impostor_effective_cutoff(bitcast<f32>(cfg.alpha_cutoff_bits));
   let bias = max(2.0 / cell_f, 0.025);
 
   var ao_sum = 0.0;
@@ -671,10 +846,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 /**
- * Cell-clamped AlphaCoverage-preserving mip downsample compute pass.
- * Downsamples strictly within each octahedral cell, weighting RGB/Normal/ORM/CanopyVis
- * by valid coverage, boosting mip alpha to preserve silhouette density at distance,
- * and propagating true Toksvig/SmartImposter vector-averaged normal spread.
+ * Cell-clamped physical mip downsample compute pass (R1.08):
+ * Downsamples strictly within each octahedral cell with pure linear area-averaged alpha
+ * (zero uncalibrated local boost), linear-light coverage-weighted RGB/Normal/ORM/CanopyVis,
+ * and true hierarchical Toksvig/SmartImposter normal spread. Per-cell coverage conservation
+ * is applied separately by `IMPOSTOR_CELL_COVERAGE_CALIBRATE_WGSL` against mip-0 target coverage.
  */
 export const IMPOSTOR_MIP_WGSL = /* wgsl */ `
 struct MipUniform {
@@ -709,7 +885,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var sum_vis = vec4f(0.0);
   var cov_w = 0.0;
   var alpha_sum = 0.0;
-  var pass_count = 0.0;
   var fallback_rgb = vec3f(0.0);
   var fallback_nd = vec4f(0.0);
   var fallback_orm = vec4f(0.0);
@@ -722,9 +897,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let o = textureLoad(src_orm, q, 0);
       let v = textureLoad(src_vis, q, 0);
       alpha_sum += a.a;
-      if (a.a >= 0.40) {
-        pass_count += 1.0;
-      }
       fallback_rgb += a.rgb * 0.25;
       fallback_nd += nd * 0.25;
       fallback_orm += o * 0.25;
@@ -743,11 +915,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
     }
   }
-  // Conservative AlphaCoverage preservation: keeps distant crowns full without bloating
-  // lacy deciduous silhouettes (birch, oak, linden) into solid spheres on mip 1-3.
-  let avg_alpha = alpha_sum * 0.25;
-  let cov_boost = mix(avg_alpha, max(avg_alpha, pass_count * 0.25), 0.18);
-  let out_alpha = saturate(mix(cov_boost, min(1.0, avg_alpha * 1.15), 0.35));
+  let out_alpha = saturate(alpha_sum * 0.25);
   if (cov_w > 1e-4) {
     let inv_w = 1.0 / cov_w;
     let avg_n_vec = sum_n * inv_w;
@@ -765,6 +933,258 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     textureStore(dst_normal_depth, p, fallback_nd);
     textureStore(dst_orm, p, fallback_orm);
     textureStore(dst_vis, p, fallback_vis);
+  }
+}
+`;
+
+const IMPOSTOR_BILINEAR_CELL_QUAD_WGSL = /* wgsl */ `
+fn impostor_quantize_alpha8(raw: f32, scale: f32) -> f32 {
+  let v = clamp(raw * scale, 0.0, 1.0);
+  return floor(v * 255.0 + 0.5) * (1.0 / 255.0);
+}
+
+fn impostor_quad_coverage16(a00: f32, a10: f32, a01: f32, a11: f32, cutoff: f32) -> u32 {
+  let lo = min(min(a00, a10), min(a01, a11));
+  if (lo >= cutoff) {
+    return 16u;
+  }
+  let hi = max(max(a00, a10), max(a01, a11));
+  if (hi < cutoff) {
+    return 0u;
+  }
+  var count = 0u;
+  for (var sy = 0u; sy < 4u; sy = sy + 1u) {
+    let fy = (f32(sy) + 0.5) * 0.25;
+    let iy = 1.0 - fy;
+    for (var sx = 0u; sx < 4u; sx = sx + 1u) {
+      let fx = (f32(sx) + 0.5) * 0.25;
+      let val = (a00 * (1.0 - fx) + a10 * fx) * iy + (a01 * (1.0 - fx) + a11 * fx) * fy;
+      if (val >= cutoff) {
+        count = count + 1u;
+      }
+    }
+  }
+  return count;
+}
+`;
+
+/**
+ * R1.08: Measures exact mip-0 bilinear alpha-test coverage per octahedral view cell
+ * (1 workgroup per cell `(gx, gy)`), writing target coverage into `cell_targets[gy * grid + gx]`.
+ */
+export const IMPOSTOR_CELL_COVERAGE_TARGET_WGSL = /* wgsl */ `
+${OCTAHEDRAL_IMPOSTOR_MATH_WGSL}
+${IMPOSTOR_BILINEAR_CELL_QUAD_WGSL}
+
+struct CellCoverageTargetUniform {
+  grid_size: u32,
+  cell_size: u32,
+  cutoff_bits: u32,
+  _pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: CellCoverageTargetUniform;
+@group(0) @binding(1) var src_albedo: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> cell_targets: array<f32>;
+
+var<workgroup> wg_sum: array<u32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  if (wg_id.x >= cfg.grid_size || wg_id.y >= cfg.grid_size) {
+    return;
+  }
+  let cutoff = impostor_effective_cutoff(bitcast<f32>(cfg.cutoff_bits));
+  let cell_dim = max(cfg.cell_size, 1u);
+  let origin = vec2i(i32(wg_id.x * cell_dim), i32(wg_id.y * cell_dim));
+  let quads = max(cell_dim - 1u, 1u);
+  let total_quads = quads * quads;
+  var local_cov = 0u;
+  if (cell_dim == 1u) {
+    if (lid == 0u) {
+      let a = impostor_quantize_alpha8(textureLoad(src_albedo, origin, 0).a, 1.0);
+      local_cov = select(0u, 16u, a >= cutoff);
+    }
+  } else {
+    var idx = lid;
+    while (idx < total_quads) {
+      let x = i32(idx % quads);
+      let y = i32(idx / quads);
+      let p = origin + vec2i(x, y);
+      let a00 = impostor_quantize_alpha8(textureLoad(src_albedo, p, 0).a, 1.0);
+      let a10 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(1, 0), 0).a, 1.0);
+      let a01 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(0, 1), 0).a, 1.0);
+      let a11 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(1, 1), 0).a, 1.0);
+      local_cov = local_cov + impostor_quad_coverage16(a00, a10, a01, a11, cutoff);
+      idx = idx + 64u;
+    }
+  }
+  wg_sum[lid] = local_cov;
+  workgroupBarrier();
+  for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+    if (lid < stride) {
+      wg_sum[lid] = wg_sum[lid] + wg_sum[lid + stride];
+    }
+    workgroupBarrier();
+  }
+  if (lid == 0u) {
+    let cell_idx = wg_id.y * cfg.grid_size + wg_id.x;
+    cell_targets[cell_idx] = f32(wg_sum[0]) / f32(total_quads * 16u);
+  }
+}
+`;
+
+/**
+ * R1.08: Per-species, per-view-cell 12-step quantized bisection calibrating mip `m >= 1`
+ * alpha so each octahedral view cell conserves mip-0 bilinear alpha-test coverage at
+ * `impostor_effective_cutoff(alphaCutoff)` without inflating solid/dense regions or dropping
+ * single 1/0/0/0 leaves. RGB is preserved bit-for-bit.
+ */
+export const IMPOSTOR_CELL_COVERAGE_CALIBRATE_WGSL = /* wgsl */ `
+${OCTAHEDRAL_IMPOSTOR_MATH_WGSL}
+${IMPOSTOR_BILINEAR_CELL_QUAD_WGSL}
+
+struct CellCoverageCalibrateUniform {
+  grid_size: u32,
+  cell_size: u32,
+  cutoff_bits: u32,
+  _pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: CellCoverageCalibrateUniform;
+@group(0) @binding(1) var src_albedo: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> cell_targets: array<f32>;
+@group(0) @binding(3) var dst_albedo: texture_storage_2d<rgba8unorm, write>;
+
+var<workgroup> wg_sum: array<u32, 64>;
+var<workgroup> wg_max_a: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  if (wg_id.x >= cfg.grid_size || wg_id.y >= cfg.grid_size) {
+    return;
+  }
+  let cutoff = impostor_effective_cutoff(bitcast<f32>(cfg.cutoff_bits));
+  let cell_dim = max(cfg.cell_size, 1u);
+  let origin = vec2i(i32(wg_id.x * cell_dim), i32(wg_id.y * cell_dim));
+  let total_px = cell_dim * cell_dim;
+  let quads = max(cell_dim - 1u, 1u);
+  let total_quads = quads * quads;
+  let denom = f32(total_quads * 16u);
+  let cell_idx = wg_id.y * cfg.grid_size + wg_id.x;
+  let desired = cell_targets[cell_idx];
+
+  // Pass 1: workgroup max raw alpha inside this view cell.
+  var local_max = 0.0;
+  var px_i = lid;
+  while (px_i < total_px) {
+    let p = origin + vec2i(i32(px_i % cell_dim), i32(px_i / cell_dim));
+    local_max = max(local_max, textureLoad(src_albedo, p, 0).a);
+    px_i = px_i + 64u;
+  }
+  wg_max_a[lid] = local_max;
+  workgroupBarrier();
+  for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+    if (lid < stride) {
+      wg_max_a[lid] = max(wg_max_a[lid], wg_max_a[lid + stride]);
+    }
+    workgroupBarrier();
+  }
+  let max_a = wg_max_a[0];
+
+  // Uniform baseline coverage at scale = 1.0 (matches CPU bisection initial best_err).
+  var base_cov = 0u;
+  if (cell_dim == 1u) {
+    if (lid == 0u) {
+      let a = impostor_quantize_alpha8(textureLoad(src_albedo, origin, 0).a, 1.0);
+      base_cov = select(0u, 16u, a >= cutoff);
+    }
+  } else {
+    var qi = lid;
+    while (qi < total_quads) {
+      let p = origin + vec2i(i32(qi % quads), i32(qi / quads));
+      let a00 = impostor_quantize_alpha8(textureLoad(src_albedo, p, 0).a, 1.0);
+      let a10 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(1, 0), 0).a, 1.0);
+      let a01 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(0, 1), 0).a, 1.0);
+      let a11 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(1, 1), 0).a, 1.0);
+      base_cov = base_cov + impostor_quad_coverage16(a00, a10, a01, a11, cutoff);
+      qi = qi + 64u;
+    }
+  }
+  wg_sum[lid] = base_cov;
+  workgroupBarrier();
+  for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+    if (lid < stride) {
+      wg_sum[lid] = wg_sum[lid] + wg_sum[lid + stride];
+    }
+    workgroupBarrier();
+  }
+
+  var best_scale = 1.0;
+  let needs_fit = desired > 1e-6 && desired < 0.99999 && max_a > 0.002;
+  var lo = 0.0;
+  var hi = clamp(max(4.0, (cutoff / max(max_a, 1.0 / 255.0)) * 2.0), 4.0, 16.0);
+  var best_err = abs(f32(wg_sum[0]) / denom - desired);
+  // Loop count is uniform across all lanes so workgroupBarrier() remains strictly in uniform control flow.
+  for (var iter = 0u; iter < 12u; iter = iter + 1u) {
+    let mid = 0.5 * (lo + hi);
+    var iter_cov = 0u;
+    if (needs_fit) {
+      if (cell_dim == 1u) {
+        if (lid == 0u) {
+          let a = impostor_quantize_alpha8(textureLoad(src_albedo, origin, 0).a, mid);
+          iter_cov = select(0u, 16u, a >= cutoff);
+        }
+      } else {
+        var qi = lid;
+        while (qi < total_quads) {
+          let p = origin + vec2i(i32(qi % quads), i32(qi / quads));
+          let a00 = impostor_quantize_alpha8(textureLoad(src_albedo, p, 0).a, mid);
+          let a10 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(1, 0), 0).a, mid);
+          let a01 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(0, 1), 0).a, mid);
+          let a11 = impostor_quantize_alpha8(textureLoad(src_albedo, p + vec2i(1, 1), 0).a, mid);
+          iter_cov = iter_cov + impostor_quad_coverage16(a00, a10, a01, a11, cutoff);
+          qi = qi + 64u;
+        }
+      }
+    }
+    wg_sum[lid] = iter_cov;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+      if (lid < stride) {
+        wg_sum[lid] = wg_sum[lid] + wg_sum[lid + stride];
+      }
+      workgroupBarrier();
+    }
+    if (needs_fit) {
+      let cur = f32(wg_sum[0]) / denom;
+      let err = abs(cur - desired);
+      if (err < best_err) {
+        best_err = err;
+        best_scale = mid;
+      }
+      if (cur < desired) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+  }
+
+  // Write calibrated alpha while preserving RGB verbatim (empty alpha == 0 remains strictly 0).
+  px_i = lid;
+  while (px_i < total_px) {
+    let p = origin + vec2i(i32(px_i % cell_dim), i32(px_i / cell_dim));
+    let src = textureLoad(src_albedo, p, 0);
+    let cal_a = impostor_quantize_alpha8(src.a, best_scale);
+    textureStore(dst_albedo, p, vec4f(src.rgb, cal_a));
+    px_i = px_i + 64u;
   }
 }
 `;
@@ -813,10 +1233,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let nd = textureLoad(src_normal_depth, q, 0);
       let o = textureLoad(src_orm, q, 0);
       if (a.a > 0.01) {
-        // Every surviving subpixel passed alpha-test in fs_bake; preserve its fractional
-        // 2x2 geometric coverage so 2/4-covered pine needles and twigs are not thinned out.
-        let sub_cov = mix(1.0, a.a, 0.25);
-        alpha_sum += sub_cov;
+        // Every surviving subpixel passed alpha-test in fs_bake; record exact 1/4 geometric coverage.
+        alpha_sum += 1.0;
         let lin_rgb = pow(max(a.rgb, vec3f(0.0)), vec3f(2.2));
         let raw_n = normalize(nd.xyz * 2.0 - vec3f(1.0));
         sum_rgb += lin_rgb * a.a;
@@ -1155,17 +1573,15 @@ fn fs_impostor_vis(in: VsOut) -> VisFsOut {
   let cell_res = in.frame2_mip.w;
   let mip_lod = in.frame2_mip.z;
   let imp_meta = impostor_metas[in.layer_index];
-  // 2x2 SSAA produces fractional coverage (0.25/0.50/0.75/1.0); clamping the floor to 0.44
-  // rejects 1/4-subpixel fringes so lacy birch/oak gaps stay crisp instead of puffing out.
-  let cutoff = max(max(imp_meta.grid.w, 0.44), imp_view.viewport_params.z);
+  // R1.08: Shared species cutoff synchronized identically with mip coverage calibration, VSM shadow raster, and self-shadow.
+  let base_cutoff = impostor_effective_cutoff(imp_meta.grid.w);
+  let cutoff = select(base_cutoff, impostor_effective_cutoff(imp_view.viewport_params.z), imp_view.viewport_params.z > 0.0);
   let w_raw = in.weights;
-  // High-exponent C1 sharpening preserves crisp dominant-view leaf clusters instead of
-  // triple-smearing neighboring cells into blurry pixel mud while avoiding hard view-popping.
-  let wp = pow(max(w_raw, vec3f(0.0)), vec3f(5.5));
-  let w = wp / max(wp.x + wp.y + wp.z, 1e-5);
+  // Continuous C1 weight sharpening + parallax fade toward mip_lod=2.5 eliminates any hard LOD pop.
+  let w = impostor_sharpen_weights(w_raw, mip_lod);
   let cam_pos = imp_view.camera_pos_exposure.xyz;
 
-  let depth_scale = in.par2_scale.z * imp_view.viewport_params.w;
+  let depth_scale = in.par2_scale.z * imp_view.viewport_params.w * impostor_parallax_fade(mip_lod);
   var depth_norm = 0.5;
 
   if (mip_lod >= 2.5) {
@@ -1401,10 +1817,9 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   let mip_exact = log2(max(cell_res / max(proj_px, 1.0), 1.0));
   let mip_lod = clamp(mip_exact + imp_view.options.w, 0.0, max(imp_meta.grid.z - 1.0, 0.0));
 
-  let depth_scale = imp_meta.subsurface_params.z * imp_view.viewport_params.w;
+  let depth_scale = imp_meta.subsurface_params.z * imp_view.viewport_params.w * impostor_parallax_fade(mip_lod);
   let layer_i32 = i32(layer);
-  let wp = pow(max(w, vec3f(0.0)), vec3f(5.5));
-  let ws = wp / max(wp.x + wp.y + wp.z, 1e-5);
+  let ws = impostor_sharpen_weights(w, mip_lod);
   var p_world = quad_world;
 
   var srgb_alb = vec3f(0.0);
@@ -1666,8 +2081,14 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
           : ""
       }
       // Crisp 3-tap PCF directional canopy self-shadowing from the sun-facing octahedral cell:
-      // casts true dappled canopy shadows onto lower boughs AND trunks (matching 3D VSM self-shadowing).
+      // separates external shadow visibility (vsm_vis) from internal canopy penetration (pen_avg)
+      // using the same species cutoff (impostor_effective_cutoff) and capped mip depth so distant
+      // canopies neither self-blackout nor flash white, while keeping backlit transmission physically calibrated.
+      let vsm_vis = sun_vis;
       var sun_self_shadow = 1.0;
+      var canopy_pen_avg = 0.0;
+      var canopy_occ_cov = 0.0;
+      let occ_cutoff = impostor_effective_cutoff(imp_meta.grid.w);
       let sun_dir_obj = normalize(inv_rot * sun_dir);
       if (sun_dir_obj.y > 0.02) {
         let sg = clamp(octa_hemi_encode(sun_dir_obj) * max_idx, vec2f(0.0), vec2f(max_idx));
@@ -1677,30 +2098,35 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
         let sv = 0.5 - dot(rel_obj_n, sb.up) * 0.5;
         let sz = 0.5 - dot(rel_obj_n, sb.dir) * 0.5;
         if (su >= 0.0 && su <= 1.0 && sv >= 0.0 && sv <= 1.0) {
-          let sun_mip = max(mip_lod, 0.25);
+          let sun_mip = min(max(mip_lod, 0.25), 2.0);
           let dt = 1.25 / max(cell_res, 32.0);
           let self_bias = select(0.010, 0.014, is_foliage);
-          let self_floor = select(0.0, 0.0, is_foliage);
           var offs = array<vec2f, 3>(
             vec2f(0.0, 0.0),
             vec2f(dt, dt * 0.45),
             vec2f(-dt * 0.6, -dt * 0.8)
           );
           var acc_vis = 0.0;
+          var acc_pen = 0.0;
+          var acc_cov = 0.0;
           for (var ti = 0u; ti < 3u; ti = ti + 1u) {
             let suv = clamp(vec2f(su, sv) + offs[ti], vec2f(0.0), vec2f(1.0));
             let sun_auv = impostor_atlas_uv(s_cell, suv, grid_n, cell_res, sun_mip);
             let occ_a = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, sun_auv, layer_i32, sun_mip).a;
             let occ_z = textureSampleLevel(impostor_normal_depth, impostor_sampler, sun_auv, layer_i32, sun_mip).w;
             var tap_vis = 1.0;
-            if (occ_a > 0.22 && occ_z < sz - self_bias) {
+            if (occ_a >= occ_cutoff && occ_z < sz - self_bias) {
               let pen = sz - occ_z - self_bias;
-              let beer = exp(-pen * 26.0 * saturate(occ_a * 1.5));
-              tap_vis = select(mix(self_floor, 1.0, beer), 0.0, beer < 0.04);
+              let beer = exp(-pen * 26.0 * saturate(occ_a));
+              tap_vis = select(beer, 0.0, beer < 0.04);
+              acc_pen += pen;
+              acc_cov += saturate(occ_a);
             }
             acc_vis += tap_vis;
           }
           sun_self_shadow = acc_vis * (1.0 / 3.0);
+          canopy_pen_avg = acc_pen * (1.0 / 3.0);
+          canopy_occ_cov = acc_cov * (1.0 / 3.0);
           if (sun_self_shadow < 0.03) {
             sun_self_shadow = 0.0;
           }
@@ -1714,9 +2140,9 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
         let micro_aperture = inverseSqrt(1.0000001 - ao);
         let ndl_micro = select(saturate(dot(shade_normal, sun_dir)), abs(dot(shade_normal, sun_dir)), is_foliage);
         let micro_vis = clamp((ndl_micro + 0.1) * micro_aperture, 0.0, 1.0);
-        sun_vis = min(sun_vis, min(micro_vis, sun_self_shadow));
+        sun_vis = min(vsm_vis, min(micro_vis, sun_self_shadow));
       } else {
-        sun_vis = min(sun_vis, sun_self_shadow);
+        sun_vis = min(vsm_vis, sun_self_shadow);
       }
       // Exact 1:1 parity with 3D native_surface.ts: evaluate direct BRDF/SSS with geometric shadow
       // visibility ONLY, then carve deep sunlit-vs-shaded interior crown contrast via canopy_ao.
@@ -1725,6 +2151,40 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
       apply_direct_physical_visible(sun_irr, sun_vis, response, &sun_reflected);
       reflected.diffuse += sun_reflected.diffuse * crown_self_vis;
       reflected.specular += sun_reflected.specular * crown_self_vis;
+      if (is_foliage && response.has_subsurface && canopy_pen_avg > 0.0) {
+        // R1.08: Evaluate external VSM occlusion at the sun-facing canopy entry plane along the pixel's
+        // sun ray so the tree's own VSM depth never self-extinguishes through-canopy backlit SSS,
+        // while external walls/caves/neighbors still drive entry_vis -> 0 (strictly zero cave glow).
+        var entry_vis = vsm_vis;
+        ${
+          useVsm
+            ? `if ((instance.flags & 4u) != 0u && vsm_vis < 0.99) {
+          var inc_entry: GpuPrimitiveTypeTable;
+          inc_entry.direction = sun_dir;
+          inc_entry.color = vec3f(1.0);
+          inc_entry.radius = 0.0;
+          inc_entry.distance = 0.0;
+          let entry_step = max(world_radius * 1.08 - dot(p_world - world_center, sun_dir), min(world_radius * 0.05, 0.24));
+          let canopy_entry_pos = p_world + sun_dir * entry_step;
+          entry_vis = vsm_sample_directional(canopy_entry_pos, sun_dir, inc_entry, id.xy);
+        }`
+            : ""
+        }
+        if (entry_vis > 0.0) {
+          let canopy_trans = impostor_canopy_transmission(canopy_pen_avg, canopy_occ_cov, mat.subsurfaceThickness, canopy_ao);
+          let trans_vis_canopy = entry_vis * canopy_trans;
+          let trans_vis_refl = select(
+            0.0,
+            mix(sun_vis, 1.0, 0.15 * (1.0 - response.subsurface_thickness)),
+            sun_vis > 0.0
+          );
+          let extra_trans_vis = max(trans_vis_canopy - trans_vis_refl, 0.0);
+          if (extra_trans_vis > 1e-4) {
+            let scattered = response.translucency * (response.subsurface * RECIPROCAL_PI);
+            reflected.diffuse += sun_irr * scattered * extra_trans_vis * response.base_attenuation * crown_self_vis;
+          }
+        }
+      }
       if (is_foliage) {
         // Restrained sub-pixel wrap only for very far mips so mid/far mountain forests retain
         // deep dramatic shadow contrast instead of washing out into flat light-green blobs.
@@ -1735,9 +2195,10 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
           let diff_delta = (ndl_soft - response.no_l) * sun_vis * crown_self_vis * RECIPROCAL_PI;
           reflected.diffuse = max(reflected.diffuse + sun_irr * mat.diffuse * diff_delta, vec3f(0.0));
         }
-        // Subtle albedo-tinted grazing crown rim sheen (broadened roughness prevents white glare).
+        // Subtle albedo-tinted grazing crown rim sheen attenuated by hierarchical normal coherence (no distant flash).
         let sheen = foliage_crown_fresnel_sheen(shade_normal, view_dir, sun_dir, roughness, dielectric_f0);
-        reflected.specular += sun_irr * sun_vis * crown_self_vis * canopy_ao * sheen * (albedo * 0.52);
+        let sheen_coherence = 0.35 + 0.65 * normal_spread;
+        reflected.specular += sun_irr * sun_vis * crown_self_vis * canopy_ao * sheen * sheen_coherence * (albedo * 0.52);
       }
     }
   }`
@@ -1838,6 +2299,7 @@ struct ImpostorVsmShadowConfig {
 @group(0) @binding(5) var<storage, read> impostor_metas: array<OctahedralImpostorMeta>;
 @group(0) @binding(6) var<storage, read_write> shadow_pairs: array<vec2u>;
 @group(0) @binding(7) var<storage, read_write> shadow_indirect: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read> active_slots: array<u32>;
 
 var<workgroup> wg_page_count: atomic<u32>;
 var<workgroup> wg_page_indices: array<u32, 64>;
@@ -1854,14 +2316,18 @@ fn cull_shadow_pairs(
     return;
   }
 
-  let slot = gid.x;
+  let active_idx = gid.x;
+  var slot = 0u;
   var has_tree = false;
   var is_forced_imp = false;
   var light_xy = vec2f(0.0);
   var world_radius = 0.0;
   var cam_dist = 0.0;
 
-  if (slot < shadow_cfg.counts.x && slot < arrayLength(&source_instances)) {
+  if (active_idx < shadow_cfg.counts.x && active_idx < arrayLength(&active_slots)) {
+    slot = active_slots[active_idx];
+  }
+  if (slot > 0u && slot < arrayLength(&source_instances)) {
     let instance = source_instances[slot];
     let want_flags = ${GPU_INSTANCE_FLAGS.HasImpostor | GPU_INSTANCE_FLAGS.CastsShadow}u;
     let skip_flags = ${GPU_INSTANCE_FLAGS.ImpostorProxyFollower | GPU_INSTANCE_FLAGS.DisableImpostorSwitch}u;
@@ -2081,12 +2547,13 @@ fn vs_impostor_vsm(
 
   let page_px = f32(constants.dimensions.y);
   let border_px = f32(constants.dimensions.z);
-  let atlas_px = f32(constants.dimensions.w);
+  let atlas_w = f32(constants.dimensions.w);
+  let atlas_h = f32(select(constants.dimensions.w, constants.control.z, constants.control.z != 0u));
   let atlas_origin = vec2f(f32(rec.atlas_origin & 0xffffu), f32(rec.atlas_origin >> 16u));
   let page_uv = light_pos.xy / rec.cell - vec2f(rec.world);
   let texel = atlas_origin + page_uv * page_px;
-  let ndc_x = texel.x / atlas_px * 2.0 - 1.0;
-  let ndc_y = 1.0 - texel.y / atlas_px * 2.0;
+  let ndc_x = texel.x / atlas_w * 2.0 - 1.0;
+  let ndc_y = 1.0 - texel.y / atlas_h * 2.0;
   let ndc_z = clamp((constants.depth_range.y - light_center.z) * constants.depth_range.z, 0.0, 1.0);
 
   let texel_size = rec.cell / max(page_px, 1.0);
@@ -2104,7 +2571,7 @@ fn vs_impostor_vsm(
     atlas_origin.x + page_px + border_px,
     atlas_origin.y + page_px + border_px
   );
-  out.depth_params = vec4f(light_center.z, world_radius, max(imp_meta.grid.w, 0.42), mip_lod);
+  out.depth_params = vec4f(light_center.z, world_radius, impostor_effective_cutoff(imp_meta.grid.w), mip_lod);
   return out;
 }
 

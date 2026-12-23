@@ -210,3 +210,72 @@ test("alpha mip ceiling changes sampling resources without multiplying programs 
   const ordinary = createNativeMaterialBindings(source);
   assert.ok(!ordinary.program.source.includes("fn image_texture_sample_capped("));
 });
+
+test("R1.08 offline cooker fits nvtt-bilinear-coverage-v1 automatically on standard glTF MASK without extras.eengineFoliage", async () => {
+  const { mkdtemp, writeFile, readFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join, resolve } = await import("node:path");
+  const { createRequire } = await import("node:module");
+  const { cookRangeScene } = await import("../../tools/cook-range-gltf-scene.mjs");
+  const { verifyAssetRelease } = await import("../../tools/offline-release-verifier.mjs");
+  const sharp = createRequire(resolve(".local/offline-cook-deps/package.json"))("sharp");
+
+  const root = await mkdtemp(join(tmpdir(), "eengine-r108-auto-mask-"));
+  const input = join(root, "scene.gltf");
+  const output = join(root, "out");
+  const cas = join(root, "cas");
+  const positions = Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer);
+  const uv = Buffer.from(new Float32Array([0, 0, 1, 0, 0, 1]).buffer);
+  await writeFile(join(root, "mesh.bin"), Buffer.concat([positions, uv]));
+  const raw = Buffer.alloc(4 * 4 * 4);
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 4; x++) {
+      const i = (y * 4 + x) * 4;
+      raw[i] = 60;
+      raw[i + 1] = 150;
+      raw[i + 2] = 40;
+      raw[i + 3] = (x % 2 === 0 && y % 2 === 0) ? 255 : 0;
+    }
+  }
+  await writeFile(join(root, "leaf.png"), await sharp(raw, { raw: { width: 4, height: 4, channels: 4 } }).png().toBuffer());
+  const document = {
+    asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
+    buffers: [{ uri: "mesh.bin", byteLength: positions.length + uv.length }],
+    bufferViews: [
+      { buffer: 0, byteLength: positions.length },
+      { buffer: 0, byteOffset: positions.length, byteLength: uv.length }
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, type: "VEC3", count: 3, min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5126, type: "VEC2", count: 3 }
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
+    images: [{ uri: "leaf.png" }],
+    textures: [{ source: 0 }],
+    materials: [{
+      alphaMode: "MASK",
+      alphaCutoff: 0.35,
+      doubleSided: true,
+      pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0 }
+    }]
+  };
+  await writeFile(input, JSON.stringify(document));
+  await cookRangeScene({
+    input, output, cas, workers: 1, tiled: true, cookMode: "fixed",
+    memoryLimit: 1024 ** 3, assemblyMemoryBudget: 1024 ** 3, domainCapacityBytes: 128 * 1024 ** 2
+  });
+  const verified = await verifyAssetRelease(output);
+  const imageRow = verified.rows.find((row) => row.kind === "image-product");
+  assert.ok(imageRow, "Must produce image-product row");
+  const shard = await readFile(join(output, imageRow.uri));
+  const off = Number(BigInt(imageRow.offset));
+  const dir = readImageTextureDirectory(new Uint8Array(shard.subarray(off, off + imageRow.bytes)));
+  assert.deepEqual(dir.coverageProfile, {
+    method: "nvtt-bilinear-coverage-v1",
+    cutoff: 0.35,
+    alphaFactor: 1,
+    addressU: "repeat",
+    addressV: "repeat"
+  });
+  assert.ok(verified.rows.some((row) => row.kind === "exact-alpha"), "Must emit resident exact-alpha plane");
+});

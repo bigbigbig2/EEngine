@@ -10,6 +10,8 @@ import {
   computeImpostorFrameBasisCpu,
   IMPOSTOR_BAKE_WGSL,
   IMPOSTOR_CANOPY_VOLUME_WGSL,
+  IMPOSTOR_CELL_COVERAGE_CALIBRATE_WGSL,
+  IMPOSTOR_CELL_COVERAGE_TARGET_WGSL,
   IMPOSTOR_DILATE_WGSL,
   IMPOSTOR_MIP_WGSL,
   IMPOSTOR_RAYTRACE_AO_WGSL,
@@ -1070,7 +1072,8 @@ export function bakeOctahedralImpostor(
   };
   copyLayerMip(curAlb, curNd, curOrm, curVis, 0, atlasSize);
 
-  // Generate AlphaCoverage + NormalSpread preserving mip levels 1..mipCount-1 strictly within cells.
+  // Generate physically linear mip levels 1..mipCount-1 strictly within cells, then calibrate each
+  // octahedral view cell's mip alpha against its exact mip-0 bilinear coverage at `alphaCutoff` (R1.08).
   if (mipCount > 1) {
     const mipModule = device.createShaderModule({
       label: "OctahedralImpostorBaker/mipShader",
@@ -1083,6 +1086,58 @@ export function bakeOctahedralImpostor(
     });
     const mipLayout = mipPipeline.getBindGroupLayout(0);
 
+    const covTargetModule = device.createShaderModule({
+      label: "OctahedralImpostorBaker/covTargetShader",
+      code: IMPOSTOR_CELL_COVERAGE_TARGET_WGSL
+    });
+    const covTargetPipeline = device.createComputePipeline({
+      label: "OctahedralImpostorBaker/covTargetPipe",
+      layout: "auto",
+      compute: { module: covTargetModule, entryPoint: "main" }
+    });
+    const covCalModule = device.createShaderModule({
+      label: "OctahedralImpostorBaker/covCalShader",
+      code: IMPOSTOR_CELL_COVERAGE_CALIBRATE_WGSL
+    });
+    const covCalPipeline = device.createComputePipeline({
+      label: "OctahedralImpostorBaker/covCalPipe",
+      layout: "auto",
+      compute: { module: covCalModule, entryPoint: "main" }
+    });
+    const covCalLayout = covCalPipeline.getBindGroupLayout(0);
+
+    const cellTargetsBuf = device.createBuffer({
+      label: "OctahedralImpostorBaker/cellCoverageTargets",
+      size: Math.max(16, gridSize * gridSize * 4),
+      usage: GPUBufferUsage.STORAGE
+    });
+    tempBuffers.push(cellTargetsBuf);
+
+    const targetUbo = device.createBuffer({
+      label: "OctahedralImpostorBaker/covTargetUbo",
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    device.queue.writeBuffer(targetUbo, 0, new Uint32Array([gridSize, cellSize, cutoffBits, 0]));
+    tempBuffers.push(targetUbo);
+
+    const targetBg = device.createBindGroup({
+      layout: covTargetPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: targetUbo } },
+        { binding: 1, resource: curAlb.createView() },
+        { binding: 2, resource: { buffer: cellTargetsBuf } }
+      ]
+    });
+    {
+      const cp = encoder.beginComputePass({ label: "OctahedralImpostorBaker/mip0CellCoverageTarget" });
+      cp.setPipeline(covTargetPipeline);
+      cp.setBindGroup(0, targetBg);
+      cp.dispatchWorkgroups(gridSize, gridSize, 1);
+      cp.end();
+    }
+
+    // Keep `srcAlb` on the uncalibrated physical linear downsample chain so higher mips never compound bias.
     let srcAlb = curAlb;
     let srcNd = curNd;
     let srcOrm = curOrm;
@@ -1094,6 +1149,7 @@ export function bakeOctahedralImpostor(
       const dstDim = srcDim >> 1;
       dstCell = dstCell >> 1;
       const dstAlb = makeTemp2d(`OctahedralImpostorBaker/mipAlb-${mip}`, dstDim, computeUsage);
+      const calAlb = makeTemp2d(`OctahedralImpostorBaker/mipCalAlb-${mip}`, dstDim, computeUsage);
       const dstNd = makeTemp2d(`OctahedralImpostorBaker/mipNd-${mip}`, dstDim, computeUsage);
       const dstOrm = makeTemp2d(`OctahedralImpostorBaker/mipOrm-${mip}`, dstDim, computeUsage);
       const dstVis = makeTemp2d(`OctahedralImpostorBaker/mipVis-${mip}`, dstDim, computeUsage);
@@ -1120,14 +1176,41 @@ export function bakeOctahedralImpostor(
           { binding: 8, resource: dstVis.createView() }
         ]
       });
-      const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/mip-${mip}` });
-      cp.setPipeline(mipPipeline);
-      cp.setBindGroup(0, mipBg);
-      const wg = Math.max(1, Math.ceil(dstDim / 8));
-      cp.dispatchWorkgroups(wg, wg, 1);
-      cp.end();
+      {
+        const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/mip-${mip}` });
+        cp.setPipeline(mipPipeline);
+        cp.setBindGroup(0, mipBg);
+        const wg = Math.max(1, Math.ceil(dstDim / 8));
+        cp.dispatchWorkgroups(wg, wg, 1);
+        cp.end();
+      }
 
-      copyLayerMip(dstAlb, dstNd, dstOrm, dstVis, mip, dstDim);
+      const calUbo = device.createBuffer({
+        label: `OctahedralImpostorBaker/mipCalUbo-${mip}`,
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+      device.queue.writeBuffer(calUbo, 0, new Uint32Array([gridSize, dstCell, cutoffBits, 0]));
+      tempBuffers.push(calUbo);
+
+      const calBg = device.createBindGroup({
+        layout: covCalLayout,
+        entries: [
+          { binding: 0, resource: { buffer: calUbo } },
+          { binding: 1, resource: dstAlb.createView() },
+          { binding: 2, resource: { buffer: cellTargetsBuf } },
+          { binding: 3, resource: calAlb.createView() }
+        ]
+      });
+      {
+        const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/mipCalibrate-${mip}` });
+        cp.setPipeline(covCalPipeline);
+        cp.setBindGroup(0, calBg);
+        cp.dispatchWorkgroups(gridSize, gridSize, 1);
+        cp.end();
+      }
+
+      copyLayerMip(calAlb, dstNd, dstOrm, dstVis, mip, dstDim);
       srcAlb = dstAlb;
       srcNd = dstNd;
       srcOrm = dstOrm;
@@ -1282,6 +1365,11 @@ export function uploadPrebakedOctahedralImpostors(
 
   let mipPipeline: GPUComputePipeline | undefined;
   let mipLayout: GPUBindGroupLayout | undefined;
+  let covTargetPipeline: GPUComputePipeline | undefined;
+  let covTargetLayout: GPUBindGroupLayout | undefined;
+  let covCalPipeline: GPUComputePipeline | undefined;
+  let covCalLayout: GPUBindGroupLayout | undefined;
+  let cellTargetsBuf: GPUBuffer | undefined;
   const mipUbos: GPUBuffer[] = [];
   if (mipCount > 1) {
     const mipModule = device.createShaderModule({
@@ -1294,6 +1382,32 @@ export function uploadPrebakedOctahedralImpostors(
       compute: { module: mipModule, entryPoint: "main" }
     });
     mipLayout = mipPipeline.getBindGroupLayout(0);
+    const covTargetModule = device.createShaderModule({
+      label: "OctahedralImpostorBaker/prebakedCovTargetShader",
+      code: IMPOSTOR_CELL_COVERAGE_TARGET_WGSL
+    });
+    covTargetPipeline = device.createComputePipeline({
+      label: "OctahedralImpostorBaker/prebakedCovTargetPipe",
+      layout: "auto",
+      compute: { module: covTargetModule, entryPoint: "main" }
+    });
+    covTargetLayout = covTargetPipeline.getBindGroupLayout(0);
+    const covCalModule = device.createShaderModule({
+      label: "OctahedralImpostorBaker/prebakedCovCalShader",
+      code: IMPOSTOR_CELL_COVERAGE_CALIBRATE_WGSL
+    });
+    covCalPipeline = device.createComputePipeline({
+      label: "OctahedralImpostorBaker/prebakedCovCalPipe",
+      layout: "auto",
+      compute: { module: covCalModule, entryPoint: "main" }
+    });
+    covCalLayout = covCalPipeline.getBindGroupLayout(0);
+    cellTargetsBuf = device.createBuffer({
+      label: "OctahedralImpostorBaker/prebakedCellCoverageTargets",
+      size: Math.max(16, gridSize * gridSize * 4),
+      usage: GPUBufferUsage.STORAGE
+    });
+    tempBuffers.push(cellTargetsBuf);
     let srcDim = atlasSize;
     let dstCell = cellSize;
     for (let mip = 1; mip < mipCount; mip++) {
@@ -1508,21 +1622,27 @@ export function uploadPrebakedOctahedralImpostors(
 
   const mipChainTargets: {
     alb: GPUTexture;
+    calAlb: GPUTexture;
     nd: GPUTexture;
     orm: GPUTexture;
     vis: GPUTexture;
     dim: number;
+    cellDim: number;
   }[] = [];
   if (mipCount > 1) {
     let dim = atlasSize;
+    let cellDim = cellSize;
     for (let mip = 1; mip < mipCount; mip++) {
       dim = dim >> 1;
+      cellDim = cellDim >> 1;
       mipChainTargets.push({
         alb: makeTemp2d(`OctahedralImpostorBaker/prebakedDstAlb-${mip}`, dim, computeUsage),
+        calAlb: makeTemp2d(`OctahedralImpostorBaker/prebakedDstCalAlb-${mip}`, dim, computeUsage),
         nd: makeTemp2d(`OctahedralImpostorBaker/prebakedDstNd-${mip}`, dim, computeUsage),
         orm: makeTemp2d(`OctahedralImpostorBaker/prebakedDstOrm-${mip}`, dim, computeUsage),
         vis: makeTemp2d(`OctahedralImpostorBaker/prebakedDstVis-${mip}`, dim, computeUsage),
-        dim
+        dim,
+        cellDim
       });
     }
   }
@@ -1744,7 +1864,30 @@ export function uploadPrebakedOctahedralImpostors(
         cp.end();
       }
 
-      if (mipCount > 1 && mipPipeline && mipLayout) {
+      if (mipCount > 1 && mipPipeline && mipLayout && covTargetPipeline && covTargetLayout && covCalPipeline && covCalLayout && cellTargetsBuf) {
+        const targetUbo = device.createBuffer({
+          label: `OctahedralImpostorBaker/prebakedCovTargetUbo-${i}`,
+          size: 16,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        });
+        device.queue.writeBuffer(targetUbo, 0, new Uint32Array([gridSize, cellSize, cutoffBits, 0]));
+        tempBuffers.push(targetUbo);
+        const targetBg = device.createBindGroup({
+          layout: covTargetLayout,
+          entries: [
+            { binding: 0, resource: { buffer: targetUbo } },
+            { binding: 1, resource: src0Alb.createView() },
+            { binding: 2, resource: { buffer: cellTargetsBuf } }
+          ]
+        });
+        {
+          const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/prebakedCovTarget-${i}` });
+          cp.setPipeline(covTargetPipeline);
+          cp.setBindGroup(0, targetBg);
+          cp.dispatchWorkgroups(gridSize, gridSize, 1);
+          cp.end();
+        }
+
         let curAlb = src0Alb;
         let curNd = src0Nd;
         let curOrm = mip0OrmSrc;
@@ -1766,21 +1909,47 @@ export function uploadPrebakedOctahedralImpostors(
               { binding: 8, resource: dst.vis.createView() }
             ]
           });
-          const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/prebakedMip-${i}-${mipLevel}` });
-          cp.setPipeline(mipPipeline);
-          cp.setBindGroup(0, bg);
-          const wg = Math.max(1, Math.ceil(dst.dim / 8));
-          cp.dispatchWorkgroups(wg, wg, 1);
-          cp.end();
+          {
+            const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/prebakedMip-${i}-${mipLevel}` });
+            cp.setPipeline(mipPipeline);
+            cp.setBindGroup(0, bg);
+            const wg = Math.max(1, Math.ceil(dst.dim / 8));
+            cp.dispatchWorkgroups(wg, wg, 1);
+            cp.end();
+          }
+
+          const calUbo = device.createBuffer({
+            label: `OctahedralImpostorBaker/prebakedCovCalUbo-${i}-${mipLevel}`,
+            size: 16,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+          });
+          device.queue.writeBuffer(calUbo, 0, new Uint32Array([gridSize, dst.cellDim, cutoffBits, 0]));
+          tempBuffers.push(calUbo);
+          const calBg = device.createBindGroup({
+            layout: covCalLayout,
+            entries: [
+              { binding: 0, resource: { buffer: calUbo } },
+              { binding: 1, resource: dst.alb.createView() },
+              { binding: 2, resource: { buffer: cellTargetsBuf } },
+              { binding: 3, resource: dst.calAlb.createView() }
+            ]
+          });
+          {
+            const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/prebakedMipCal-${i}-${mipLevel}` });
+            cp.setPipeline(covCalPipeline);
+            cp.setBindGroup(0, calBg);
+            cp.dispatchWorkgroups(gridSize, gridSize, 1);
+            cp.end();
+          }
 
           if (useBc7) {
-            encodeBc7Plane(encoder, dst.alb, targetAtlas.albedoAlpha, layerIndex, mipLevel, dst.dim);
+            encodeBc7Plane(encoder, dst.calAlb, targetAtlas.albedoAlpha, layerIndex, mipLevel, dst.dim);
             encodeBc7Plane(encoder, dst.nd, targetAtlas.normalDepth, layerIndex, mipLevel, dst.dim);
             encodeBc7Plane(encoder, dst.orm, targetAtlas.ormSss, layerIndex, mipLevel, dst.dim);
             encodeBc7Plane(encoder, dst.vis, targetAtlas.canopyVis, layerIndex, mipLevel, dst.dim);
           } else {
             encoder.copyTextureToTexture(
-              { texture: dst.alb },
+              { texture: dst.calAlb },
               { texture: targetAtlas.albedoAlpha, mipLevel, origin: dstOrigin },
               [dst.dim, dst.dim, 1]
             );
@@ -1800,6 +1969,7 @@ export function uploadPrebakedOctahedralImpostors(
               [dst.dim, dst.dim, 1]
             );
           }
+          // Advance uncalibrated physical linear alpha chain to avoid cumulative mip bias.
           curAlb = dst.alb;
           curNd = dst.nd;
           curOrm = dst.orm;

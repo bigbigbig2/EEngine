@@ -948,7 +948,8 @@ function compileSceneGraph(
           productHeap: virtualMetadata,
           productBanks: virtualBanks,
           windField,
-          wpo: bindings.vsmWpo
+          wpo: bindings.vsmWpo,
+          impostors: request.hasImpostors ? owners.impostors : undefined
         }))
       )
     );
