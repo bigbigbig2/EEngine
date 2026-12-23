@@ -52,12 +52,16 @@ import {
   SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
   SPARSE_CLOSURE_POOL_META_BYTES,
   SPARSE_CLOSURE_WAVE_CLEAR_INDIRECT_OFFSET,
+  SPARSE_CLOSURE_WAVE_COAT_INDIRECT_OFFSET,
+  SPARSE_CLOSURE_WAVE_CONST_EON_INDIRECT_OFFSET,
+  SPARSE_CLOSURE_WAVE_FULL_ROUTE_INDIRECT_OFFSET,
   SPARSE_CLOSURE_WAVE_INDIRECT_BYTES,
   SPARSE_CLOSURE_WAVE_PLAN_INDIRECT_OFFSET,
   SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET,
   sparseClosureCtrlInitWords,
   sparseClosurePoolMetaWords,
   TILE_CLOSURE_PRE_ALLOC_WGSL,
+  TILE_CLOSURE_WAVE_CONST_EON_WGSL,
   TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL,
   TILE_CLOSURE_WAVE_PLAN_WGSL,
   TILE_CLOSURE_WAVE_PREPARE_WGSL,
@@ -379,19 +383,23 @@ export class NativeSurface {
   private closureWavePipelines: {
     readonly prepareLayout: GPUBindGroupLayout;
     readonly planLayout: GPUBindGroupLayout;
+    readonly constEonLayout: GPUBindGroupLayout;
     readonly preparePipeline: GPUComputePipeline;
     readonly finalizePipeline: GPUComputePipeline;
     readonly clearPipeline: GPUComputePipeline;
     readonly planPipeline: GPUComputePipeline;
+    readonly constEonPipeline: GPUComputePipeline;
   } | null = null;
   private closureWavePromise:
     | Promise<{
         readonly prepareLayout: GPUBindGroupLayout;
         readonly planLayout: GPUBindGroupLayout;
+        readonly constEonLayout: GPUBindGroupLayout;
         readonly preparePipeline: GPUComputePipeline;
         readonly finalizePipeline: GPUComputePipeline;
         readonly clearPipeline: GPUComputePipeline;
         readonly planPipeline: GPUComputePipeline;
+        readonly constEonPipeline: GPUComputePipeline;
       }>
     | null = null;
   private closureWaveMicroPipelines: {
@@ -761,10 +769,12 @@ export class NativeSurface {
   private prepareClosureWavePipelines(): Promise<{
     readonly prepareLayout: GPUBindGroupLayout;
     readonly planLayout: GPUBindGroupLayout;
+    readonly constEonLayout: GPUBindGroupLayout;
     readonly preparePipeline: GPUComputePipeline;
     readonly finalizePipeline: GPUComputePipeline;
     readonly clearPipeline: GPUComputePipeline;
     readonly planPipeline: GPUComputePipeline;
+    readonly constEonPipeline: GPUComputePipeline;
   }> {
     if (this.closureWavePipelines !== null) {
       return Promise.resolve(this.closureWavePipelines);
@@ -787,11 +797,23 @@ export class NativeSurface {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
       ]
     };
+    const constEonLayoutDesc: GPUBindGroupLayoutDescriptor = {
+      label: "NativeSurface/TileClosureWaveConstEon layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
+      ]
+    };
     const promise = (async () => {
       if (this.graphics !== undefined) {
         const prepareLayout = this.graphics.pipeline_layouts.obtainBindGroupLayout(prepareLayoutDesc);
         const planLayout = this.graphics.pipeline_layouts.obtainBindGroupLayout(planLayoutDesc);
-        const [preparePipeline, finalizePipeline, clearPipeline, planPipeline] = await Promise.all([
+        const constEonLayout = this.graphics.pipeline_layouts.obtainBindGroupLayout(constEonLayoutDesc);
+        const [preparePipeline, finalizePipeline, clearPipeline, planPipeline, constEonPipeline] = await Promise.all([
           this.graphics.compute_pipelines.prepare({
             layout: { bindGroupLayouts: [prepareLayoutDesc] },
             compute: { module: { code: TILE_CLOSURE_WAVE_PREPARE_WGSL }, entryPoint: "prepare_wave_clear_indirect" }
@@ -807,20 +829,27 @@ export class NativeSurface {
           this.graphics.compute_pipelines.prepare({
             layout: { bindGroupLayouts: [planLayoutDesc] },
             compute: { module: { code: TILE_CLOSURE_WAVE_PLAN_WGSL }, entryPoint: "plan_spill_wave" }
+          }),
+          this.graphics.compute_pipelines.prepare({
+            layout: { bindGroupLayouts: [constEonLayoutDesc] },
+            compute: { module: { code: TILE_CLOSURE_WAVE_CONST_EON_WGSL }, entryPoint: "fill_wave_const_eon_tiles" }
           })
         ]);
         this.closureWavePipelines = {
           prepareLayout,
           planLayout,
+          constEonLayout,
           preparePipeline,
           finalizePipeline,
           clearPipeline,
-          planPipeline
+          planPipeline,
+          constEonPipeline
         };
         return this.closureWavePipelines;
       }
       const prepareLayout = this.device.createBindGroupLayout(prepareLayoutDesc);
       const planLayout = this.device.createBindGroupLayout(planLayoutDesc);
+      const constEonLayout = this.device.createBindGroupLayout(constEonLayoutDesc);
       const prepareMod = this.device.createShaderModule({
         label: "NativeSurface/TileClosureWavePrepare",
         code: TILE_CLOSURE_WAVE_PREPARE_WGSL
@@ -829,9 +858,14 @@ export class NativeSurface {
         label: "NativeSurface/TileClosureWavePlan",
         code: TILE_CLOSURE_WAVE_PLAN_WGSL
       });
+      const constEonMod = this.device.createShaderModule({
+        label: "NativeSurface/TileClosureWaveConstEon",
+        code: TILE_CLOSURE_WAVE_CONST_EON_WGSL
+      });
       const preparePl = this.device.createPipelineLayout({ bindGroupLayouts: [prepareLayout] });
       const planPl = this.device.createPipelineLayout({ bindGroupLayouts: [planLayout] });
-      const [preparePipeline, finalizePipeline, clearPipeline, planPipeline] = await Promise.all([
+      const constEonPl = this.device.createPipelineLayout({ bindGroupLayouts: [constEonLayout] });
+      const [preparePipeline, finalizePipeline, clearPipeline, planPipeline, constEonPipeline] = await Promise.all([
         this.device.createComputePipelineAsync({
           layout: preparePl,
           compute: { module: prepareMod, entryPoint: "prepare_wave_clear_indirect" }
@@ -847,15 +881,21 @@ export class NativeSurface {
         this.device.createComputePipelineAsync({
           layout: planPl,
           compute: { module: planMod, entryPoint: "plan_spill_wave" }
+        }),
+        this.device.createComputePipelineAsync({
+          layout: constEonPl,
+          compute: { module: constEonMod, entryPoint: "fill_wave_const_eon_tiles" }
         })
       ]);
       this.closureWavePipelines = {
         prepareLayout,
         planLayout,
+        constEonLayout,
         preparePipeline,
         finalizePipeline,
         clearPipeline,
-        planPipeline
+        planPipeline,
+        constEonPipeline
       };
       return this.closureWavePipelines;
     })();
@@ -3153,6 +3193,17 @@ export class NativeSurface {
             { binding: 1, resource: { buffer: state.deferredGbuf.closureCtrl } }
           ]
         });
+        const constEonBg = this.bindGroups.create(this.device, {
+          layout: wavePipes.constEonLayout,
+          entries: [
+            { binding: 0, resource: { buffer: state.settings } },
+            { binding: 1, resource: createNativeTextureView(state.visibility) },
+            { binding: 2, resource: { buffer: state.geometry.instances } },
+            { binding: 3, resource: { buffer: state.publication.rasterDirectory } },
+            { binding: 4, resource: { buffer: state.deferredGbuf.closurePool } },
+            { binding: 5, resource: { buffer: state.deferredGbuf.closureCtrl } }
+          ]
+        });
         const nonMicroWaveRoutes = state.routes.filter((r) => !r.microVisAttr && !r.unlit && r.waveGroup2 !== undefined);
         const microWaveRoutes = state.routes
           .map((r, bin) => ({ route: r, bin }))
@@ -3206,13 +3257,17 @@ export class NativeSurface {
           spillPass.setBindGroup(0, prepareBg);
           spillPass.dispatchWorkgroups(1);
 
+          spillPass.setPipeline(wavePipes.constEonPipeline);
+          spillPass.setBindGroup(0, constEonBg);
+          spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_CONST_EON_INDIRECT_OFFSET);
+
           for (const route of nonMicroWaveRoutes) {
             spillPass.setPipeline(route.pipeline);
             spillPass.setBindGroup(0, route.groups[0]!);
             spillPass.setBindGroup(1, route.groups[1]!);
             spillPass.setBindGroup(2, route.waveGroup2!);
             spillPass.setBindGroup(3, route.groups[3]!);
-            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_FULL_ROUTE_INDIRECT_OFFSET);
           }
 
           if (hasWaveMicro && waveMicroBg !== null) {
@@ -3223,7 +3278,7 @@ export class NativeSurface {
 
             spillPass.setPipeline(wm.countPipeline);
             spillPass.setBindGroup(0, waveMicroBg);
-            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_FULL_ROUTE_INDIRECT_OFFSET);
 
             spillPass.setPipeline(wm.finalizePipeline);
             spillPass.setBindGroup(0, waveMicroBg);
@@ -3231,7 +3286,7 @@ export class NativeSurface {
 
             spillPass.setPipeline(wm.scatterPipeline);
             spillPass.setBindGroup(0, waveMicroBg);
-            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
+            spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_FULL_ROUTE_INDIRECT_OFFSET);
 
             const micro = state.microVisAttr!;
             for (let c = 0; c < waveMicroChunks; c++) {
@@ -3256,7 +3311,8 @@ export class NativeSurface {
             spillPass,
             spillCtx,
             waveIndirect,
-            SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET
+            SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET,
+            SPARSE_CLOSURE_WAVE_COAT_INDIRECT_OFFSET
           );
         }
         spillPass.end();

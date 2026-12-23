@@ -1950,6 +1950,18 @@ export class GpuNativeMaterialScene {
         (hasTrans ? 4 : 0) |
         (foliageOptics ? 8 : 0) |
         (hasEon || hasThinFilm ? 16 : 0);
+      const constEonOnly =
+        !this.surfaceWeather &&
+        !foliageOptics &&
+        mat.appearance_definition === undefined &&
+        hasEon &&
+        !hasEmissive &&
+        !hasCoat &&
+        !hasThinFilm &&
+        !hasSlab2;
+      const constEonU8 = constEonOnly
+        ? Math.min(255, Math.max(0, Math.round(Math.min(1, Math.max(0, mat.diffuse_roughness_factor)) * 255)))
+        : 0;
       sources.push({
         materialSlot: source.materialSlot,
         sides: mp.sides,
@@ -1979,7 +1991,8 @@ export class GpuNativeMaterialScene {
             ? {
                 extendedSlab1: true,
                 extendedSlab2: hasSlab2,
-                extendedTileFlags: extTileFlagsHint
+                extendedTileFlags: extTileFlagsHint,
+                ...(constEonU8 > 0 ? { constEonU8 } : {})
               }
             : {})
         },

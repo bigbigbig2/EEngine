@@ -146,7 +146,7 @@ test("G.3: SparseTileClosurePool allocates 0 B without extended materials and pa
   assert.equal(slab1Only.slab2Cap, 0);
   assert.equal(slab1Only.mixedNodesCap, 0);
   assert.equal(slab1Only.mixedTilesCap, 240 * 135);
-  assert.ok(slab1Only.maxWaves >= 1 && slab1Only.maxWaves <= 8, `expected <= 8 waves, got ${slab1Only.maxWaves}`);
+  assert.ok(slab1Only.maxWaves >= 1 && slab1Only.maxWaves <= 9, `expected <= 9 waves, got ${slab1Only.maxWaves}`);
 
   const slab1And2 = planSparseTileClosurePool(1920, 1080, true, true);
   assert.equal(slab1And2.slab1Cap, slab1Only.slab1Cap);
@@ -154,7 +154,7 @@ test("G.3: SparseTileClosurePool allocates 0 B without extended materials and pa
   assert.equal(slab1And2.mixedNodesCap, 0);
   assert.ok(slab1Only.totalBytes < slab1And2.totalBytes, "Slab 2 must allocate 0 B when absent");
   assert.ok(slab1And2.totalBytes < legacyRt31080p * 0.35, `1080p Slab 1+2 sparse pool (${slab1And2.totalBytes} B) must remain well below retired RT3 (${legacyRt31080p} B)`);
-  assert.ok(slab1And2.maxWaves <= 8);
+  assert.ok(slab1And2.maxWaves <= 9);
 
   // R0.19: 4K (3840x2160) Slab 1 + Slab 2 must stay strictly <= 128 MiB WebGPU Core maxStorageBufferBindingSize
   // AND dynamically adapt on tighter device storage limits via wave spill without throwing.
@@ -164,7 +164,7 @@ test("G.3: SparseTileClosurePool allocates 0 B without extended materials and pa
   assert.ok(plan4k.totalBytes <= maxCoreStorage, `4K pool (${plan4k.totalBytes} B) must fit <= 128 MiB Core limit`);
   assert.ok(plan4k.ctrlBytes <= maxCoreStorage, `4K ctrl (${plan4k.ctrlBytes} B) must fit <= 128 MiB Core limit`);
   assert.ok(plan4k.totalBytes < 40 * 1024 * 1024, `4K sparse pool (${plan4k.totalBytes} B) should be compact (~35.6 MiB)`);
-  assert.ok(plan4k.maxWaves <= 8, `4K sparse pool wave bound should be <= 8, got ${plan4k.maxWaves}`);
+  assert.ok(plan4k.maxWaves <= 9, `4K sparse pool wave bound should be <= 9, got ${plan4k.maxWaves}`);
 
   const plan4kTight = planSparseTileClosurePool(3840, 2160, true, true, { maxStorageBytes: 16 * 1024 * 1024 });
   assert.ok(plan4kTight.totalBytes <= 16 * 1024 * 1024);

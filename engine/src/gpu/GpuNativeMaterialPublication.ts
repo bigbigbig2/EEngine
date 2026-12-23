@@ -88,6 +88,8 @@ export interface NativeMaterialPublicationSource {
     extendedSlab1?: boolean;
     extendedSlab2?: boolean;
     extendedTileFlags?: number;
+    /** Non-zero quantized diffuseRoughness (1..255) when statically proven pure constant EON-only (no emissive/coat/Slab2/weather/foliage/custom graph). */
+    constEonU8?: number;
   }>;
   /** Scheme 2B HW Large-Tri MRT descriptor (strictly `RT0..RT2`, `16 B <= 32 B` Core WebGPU;
    * `extended-sparse` writes Slab 1/2 lock-free into the 8x8 Sparse Tile Closure Pool with `RT3 = 0 B`). */
@@ -155,6 +157,9 @@ export const NATIVE_RASTER_FLAG_EXT_SLAB1 = 16;
 export const NATIVE_RASTER_FLAG_EXT_SLAB2 = 32;
 /** 5-bit closure tile-flags hint (`EMISSIVE=1, COAT=2, TRANSLUCENCY=4, CANOPY=8, EON/THIN_FILM=16`) in bits [6..10]. */
 export const NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT = 6;
+/** Packed into `NativeRasterDirectoryEntry.valid` (`.w`, keeping bit 0 = 1 so all `valid != 0u` checks stay invariant):
+ *  bit 1 = pure constant EON-only material; bits [8..15] = quantized `diffuseRoughness` byte (1..255). */
+export const NATIVE_RASTER_VALID_CONST_EON_FLAG = 2;
 export const NATIVE_MRT_CLASS_SHIFT = 16;
 export const NATIVE_MRT_CLASS_NONE = 0xffff;
 export const NATIVE_MRT_MAX_CLASSES = 64;
@@ -527,7 +532,12 @@ export class GpuNativeMaterialPublication {
           (extTFlags << NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT) |
           ((mrtClass & 0xffff) << NATIVE_MRT_CLASS_SHIFT)) >>>
         0;
-      rasterEntries.push([rasterBase, rasterClass, rasterFlags, 1]);
+      const constEonU8 = source.raster?.constEonU8 ?? 0;
+      const validWord =
+        constEonU8 > 0
+          ? (1 | NATIVE_RASTER_VALID_CONST_EON_FLAG | ((constEonU8 & 0xff) << 8)) >>> 0
+          : 1;
+      rasterEntries.push([rasterBase, rasterClass, rasterFlags, validWord]);
       const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);
       const coverageBits = new Uint32Array(Float32Array.from(rasterValues.slice(rasterBase)).buffer);
       // These hashes only reject temporal reuse after changes. They are not exact identity,

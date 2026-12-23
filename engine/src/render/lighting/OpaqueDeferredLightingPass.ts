@@ -1162,7 +1162,8 @@ export class OpaqueDeferredLightingPass {
         read(6),
         ...(localShadows ? [read(8)] : []),
         rw(9),
-        rw(10)
+        rw(10),
+        read(11)
       ]
     });
     const g1Layout = this.device.createBindGroupLayout({
@@ -3930,6 +3931,8 @@ export class OpaqueDeferredLightingPass {
             pass.dispatchWorkgroups(groupsX, groupsY);
           }
           if (canRunFast && extRes !== null) {
+            const waveLocalReady = this.getReadyLocalOrKickAsync(localProfile)?.wavePipeline !== undefined;
+            const fastClosureCtrl = waveLocalReady ? closureCtrlBuffer : this.ensureDummyClosureCtrlBuffer();
             const fastG0 = this.bindGroups.create(this.device, {
               layout: compiledLocalFast!.layouts[0]!,
               entries: [
@@ -3942,7 +3945,8 @@ export class OpaqueDeferredLightingPass {
                 { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
                 ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visOutBuffer } }] : []),
                 { binding: 9, resource: { buffer: extRes.tilesBuffer } },
-                { binding: 10, resource: { buffer: extRes.indirectBuffer } }
+                { binding: 10, resource: { buffer: extRes.indirectBuffer } },
+                { binding: 11, resource: { buffer: fastClosureCtrl } }
               ]
             });
             const fastG1 = this.bindGroups.create(this.device, {
@@ -4467,7 +4471,8 @@ export class OpaqueDeferredLightingPass {
     pass: GPUComputePassEncoder,
     ctx: OpaqueDeferredWaveSpillContext,
     waveIndirect: GPUBuffer,
-    tileIndirectByteOffset: number
+    tileIndirectByteOffset: number,
+    coatIndirectByteOffset = tileIndirectByteOffset
   ): void {
     if (ctx.local !== undefined) {
       pass.setPipeline(ctx.local.pipeline);
@@ -4478,13 +4483,13 @@ export class OpaqueDeferredLightingPass {
     if (ctx.vbao !== undefined) {
       pass.setPipeline(ctx.vbao.pipeline);
       pass.setBindGroup(0, ctx.vbao.g0);
-      pass.dispatchWorkgroupsIndirect(waveIndirect, tileIndirectByteOffset);
+      pass.dispatchWorkgroupsIndirect(waveIndirect, coatIndirectByteOffset);
     }
     if (ctx.halfGi !== undefined) {
       pass.setPipeline(ctx.halfGi.pipeline);
       pass.setBindGroup(0, ctx.halfGi.g0);
       pass.setBindGroup(1, ctx.halfGi.g1);
-      pass.dispatchWorkgroupsIndirect(waveIndirect, tileIndirectByteOffset);
+      pass.dispatchWorkgroupsIndirect(waveIndirect, coatIndirectByteOffset);
     }
     if (ctx.env !== undefined) {
       pass.setPipeline(ctx.env.pipeline);

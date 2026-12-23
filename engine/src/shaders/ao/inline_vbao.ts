@@ -18,6 +18,7 @@
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import {
   CLOSURE_PIXEL_FLAG_COAT,
+  CLOSURE_TILE_FLAG_COAT,
   SPARSE_CLOSURE_DISPATCH_X_STRIDE,
   SPARSE_CLOSURE_POOL_META_V4,
   SPARSE_CLOSURE_TILE_HEADER_V4
@@ -853,6 +854,9 @@ ${DEFERRED_OCT_CODEC_WGSL}
 ${INLINE_VBAO_MATH_WGSL}
 ${vbao16TapCoreWgsl("vbao_u", { ldsSide, constSlices: sConst, constSteps: kConst, constRevert: revertFixes })}
 
+var<workgroup> wg_vbao_wave_tile: u32;
+var<workgroup> wg_vbao_wave_ok: u32;
+
 @compute @workgroup_size(8, 8)
 fn main(
   @builtin(global_invocation_id) id: vec3u,
@@ -866,20 +870,32 @@ fn main(
   var wg_lds_origin = vec2i(wg_id.xy * 16u) - vec2i(${ldsHalo});
   var wave_active = true;
   if (CLOSURE_WAVE_SPILL) {
-    let tiles_x = vbao_closure_pool[0u].x;
-    let wave_count = vbao_closure_ctrl[3u];
-    let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
-    if (linear_wg < wave_count && tiles_x != 0u) {
-      let wt_base = vbao_closure_ctrl[7u];
-      let tile_idx = vbao_closure_ctrl[wt_base + linear_wg];
-      let tile_xy = vec2u(tile_idx % tiles_x, tile_idx / tiles_x);
-      half_px = tile_xy * 4u + local_id.xy;
-      wg_lds_origin = vec2i(tile_xy * 8u) - vec2i(${ldsHalo});
-      wave_active = local_id.x < 4u && local_id.y < 4u;
-    } else {
-      wg_lds_origin = vec2i(-${ldsHalo});
-      wave_active = false;
+    if (lid == 0u) {
+      let tiles_x = vbao_closure_pool[0u].x;
+      let coat_count = vbao_closure_ctrl[8u];
+      let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
+      var ok = 0u;
+      var t_idx = 0u;
+      if (linear_wg < coat_count && tiles_x != 0u) {
+        let ct_base = vbao_closure_ctrl[5u] + vbao_closure_ctrl[6u] * 2u;
+        t_idx = vbao_closure_ctrl[ct_base + linear_wg];
+        let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + t_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+        if (h_v4 < arrayLength(&vbao_closure_pool) && (vbao_closure_pool[h_v4].w & ${CLOSURE_TILE_FLAG_COAT}u) != 0u) {
+          ok = 1u;
+        }
+      }
+      wg_vbao_wave_tile = t_idx;
+      wg_vbao_wave_ok = ok;
     }
+    if (workgroupUniformLoad(&wg_vbao_wave_ok) == 0u) {
+      return;
+    }
+    let tiles_x = vbao_closure_pool[0u].x;
+    let tile_idx = workgroupUniformLoad(&wg_vbao_wave_tile);
+    let tile_xy = vec2u(tile_idx % tiles_x, tile_idx / tiles_x);
+    half_px = tile_xy * 4u + local_id.xy;
+    wg_lds_origin = vec2i(tile_xy * 8u) - vec2i(${ldsHalo});
+    wave_active = local_id.x < 4u && local_id.y < 4u;
   }
   let hi_full = vec2i(full_dims) - vec2i(1);
   // Preload coalesced ${ldsSide}x${ldsSide} full-res depth tile (${ldsSide * ldsSide * 4} B LDS).

@@ -44,6 +44,9 @@ import {
   CLOSURE_PIXEL_FLAG_COAT,
   CLOSURE_PIXEL_FLAG_SLAB2,
   CLOSURE_PIXEL_FLAG_THIN_FILM,
+  CLOSURE_TILE_FLAG_COAT,
+  SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
+  SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS,
   SPARSE_CLOSURE_DISPATCH_X_STRIDE,
   SPARSE_CLOSURE_POOL_META_V4,
   SPARSE_CLOSURE_TILE_HEADER_V4,
@@ -259,9 +262,11 @@ fn deferred_surface_write(
     shading_view.frame_index,
     select(0u, shading_view.frame_index, settings.source.w != 0u)
   );
-  textureStore(deferred_rt0, vec2i(pixel), packed.rt0);
-  textureStore(deferred_rt1, vec2i(pixel), packed.rt1);
-  textureStore(deferred_rt2, vec2i(pixel), vec4u(packed.rt2, 0u, 0u));
+  if (route.w == 0u) {
+    textureStore(deferred_rt0, vec2i(pixel), packed.rt0);
+    textureStore(deferred_rt1, vec2i(pixel), packed.rt1);
+    textureStore(deferred_rt2, vec2i(pixel), vec4u(packed.rt2, 0u, 0u));
+  }
   return packed;
 }
 `;
@@ -387,8 +392,23 @@ ${
     if (any(pixel >= dims) || !closure_pool_active() || !closure_pool_load_slab1(pixel).valid) {
       return;
     }
-  } else if (any(pixel >= dims)) {
-    return;
+  } else {
+    if (any(pixel >= dims)) {
+      return;
+    }
+    let tiles_x = deferred_closure_pool[0u].x;
+    if (tiles_x != 0u) {
+      let tile_idx = wg_id.y * tiles_x + wg_id.x;
+      if (tile_idx < deferred_closure_ctrl[6u]) {
+        let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+        if (deferred_closure_ctrl[st] == 2u) {
+          let tbit = (local_id.y << 3u) | local_id.x;
+          if (closure_mask_has_bit(deferred_closure_ctrl[st + 1u], deferred_closure_ctrl[st + 2u], tbit)) {
+            return;
+          }
+        }
+      }
+    }
   }`
     : `fn main(@builtin(global_invocation_id) id: vec3u) {
   let dims = settings.dimensions.xy;
@@ -516,6 +536,7 @@ ${DEFERRED_LOCAL_UNPACK_WGSL}
 @group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<vec2u>;" : ""}
 @group(0) @binding(9) var<storage, read_write> local_ext_tiles: array<u32>;
 @group(0) @binding(10) var<storage, read_write> local_ext_indirect: array<atomic<u32>>;
+@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;
 
 @group(1) @binding(0) var<storage, read> node: array<u32>;
 @group(1) @binding(1) var<uniform> local_parameters: LocalLightParameters;
@@ -538,6 +559,8 @@ var<workgroup> wg_d_use_lds_u: u32;
 var<workgroup> wg_d_cnt_u: u32;
 var<workgroup> wg_d_dir_mask_u: u32;
 var<workgroup> wg_d_has_ext: atomic<u32>;
+var<workgroup> wg_d_spill_lo: u32;
+var<workgroup> wg_d_spill_hi: u32;
 
 fn eval_fast_punctual_brdf(
   inc_dir: vec3f,
@@ -624,6 +647,26 @@ fn main(
     wg_d_use_lds_u = select(0u, 1u, ok && local_data.mode == 1u && local_data.admitted <= 16u);
     wg_d_cnt_u = select(0u, min(local_data.admitted, 16u), ok);
     atomicStore(&wg_d_has_ext, 0u);
+    var s_lo = 0u;
+    var s_hi = 0u;
+    let tiles_x = deferred_closure_pool[0u].x;
+    if (tiles_x != 0u) {
+      let tile_idx = group_id.y * tiles_x + group_id.x;
+      if (tile_idx < deferred_closure_ctrl[6u]) {
+        let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+        if (deferred_closure_ctrl[st] == 2u) {
+          s_lo = deferred_closure_ctrl[st + 1u];
+          s_hi = deferred_closure_ctrl[st + 2u];
+        }
+      }
+    }
+    wg_d_spill_lo = s_lo;
+    wg_d_spill_hi = s_hi;
+  }
+  let spill_lo = workgroupUniformLoad(&wg_d_spill_lo);
+  let spill_hi = workgroupUniformLoad(&wg_d_spill_hi);
+  if (spill_lo == 0xffffffffu && spill_hi == 0xffffffffu) {
+    return;
   }
   let abi_ok = workgroupUniformLoad(&wg_d_abi_ok_u) != 0u;
   let dir_mask_init = workgroupUniformLoad(&wg_d_dir_mask_u);
@@ -666,7 +709,12 @@ fn main(
 
   if (all(id.xy < dims)) {
     let pixel = id.xy;
-    let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
+    let tile_bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
+    let is_spilled = (spill_lo | spill_hi) != 0u && closure_mask_has_bit(spill_lo, spill_hi, tile_bit);
+    var reverse_z = 0.0;
+    if (!is_spilled) {
+      reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
+    }
     if (reverse_z > 0.0 && reverse_z <= 1.0) {
       let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
       if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
@@ -2644,13 +2692,17 @@ fn main(
   var half_px = id.xy;
   if (CLOSURE_WAVE_SPILL) {
     let tiles_x = half_closure_pool[0u].x;
-    let wave_count = half_closure_ctrl[3u];
+    let coat_count = half_closure_ctrl[8u];
     let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
-    if (linear_wg >= wave_count || tiles_x == 0u || local_id.x >= 4u || local_id.y >= 4u) {
+    if (linear_wg >= coat_count || tiles_x == 0u || local_id.x >= 4u || local_id.y >= 4u) {
       return;
     }
-    let wt_base = half_closure_ctrl[7u];
-    let tile_idx = half_closure_ctrl[wt_base + linear_wg];
+    let ct_base = half_closure_ctrl[5u] + half_closure_ctrl[6u] * 2u;
+    let tile_idx = half_closure_ctrl[ct_base + linear_wg];
+    let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+    if (h_v4 >= arrayLength(&half_closure_pool) || (half_closure_pool[h_v4].w & ${CLOSURE_TILE_FLAG_COAT}u) == 0u) {
+      return;
+    }
     let tile_xy = vec2u(tile_idx % tiles_x, tile_idx / tiles_x);
     half_px = tile_xy * 4u + local_id.xy;
   }
@@ -3598,6 +3650,9 @@ fn deferred_upsample_half_gi(
     : ""
 }
 
+var<workgroup> wg_env_spill_lo: u32;
+var<workgroup> wg_env_spill_hi: u32;
+
 @compute @workgroup_size(8, 8)
 fn main(
   @builtin(global_invocation_id) id: vec3u,
@@ -3608,6 +3663,8 @@ fn main(
   let dims = settings.dimensions.xy;
   var tile_xy = wg_id.xy;
   var wave_active = true;
+  var spill_lo = 0u;
+  var spill_hi = 0u;
   if (CLOSURE_WAVE_SPILL) {
     let tiles_x = deferred_closure_pool[0u].x;
     let wave_count = deferred_closure_ctrl[3u];
@@ -3619,6 +3676,29 @@ fn main(
     } else {
       tile_xy = vec2u(0u);
       wave_active = false;
+    }
+  } else {
+    if (lid == 0u) {
+      var s_lo = 0u;
+      var s_hi = 0u;
+      let tiles_x = deferred_closure_pool[0u].x;
+      if (tiles_x != 0u) {
+        let tile_idx = wg_id.y * tiles_x + wg_id.x;
+        if (tile_idx < deferred_closure_ctrl[6u]) {
+          let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+          if (deferred_closure_ctrl[st] == 2u) {
+            s_lo = deferred_closure_ctrl[st + 1u];
+            s_hi = deferred_closure_ctrl[st + 2u];
+          }
+        }
+      }
+      wg_env_spill_lo = s_lo;
+      wg_env_spill_hi = s_hi;
+    }
+    spill_lo = workgroupUniformLoad(&wg_env_spill_lo);
+    spill_hi = workgroupUniformLoad(&wg_env_spill_hi);
+    if (spill_lo == 0xffffffffu && spill_hi == 0xffffffffu) {
+      return;
     }
   }
   ${
@@ -3692,6 +3772,12 @@ fn main(
   let pixel = select(id.xy, tile_xy * 8u + local_id.xy, CLOSURE_WAVE_SPILL);
   if (!wave_active || any(pixel >= dims)) {
     return;
+  }
+  if (!CLOSURE_WAVE_SPILL && (spill_lo | spill_hi) != 0u) {
+    let tbit = (local_id.y << 3u) | local_id.x;
+    if (closure_mask_has_bit(spill_lo, spill_hi, tbit)) {
+      return;
+    }
   }
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {

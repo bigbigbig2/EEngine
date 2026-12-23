@@ -16,13 +16,13 @@ verifies:
 
 # EEngine 总控：只在此处推进进度
 
-**R0 已闭合（R0.01–R0.20 全部收口），等待用户授权启动 R1；工具与生产能力按下表分别核实。** 设计：[通用架构书](design/eengine-universal-rendering-2026-12-22.md)；依赖、改法与验收：[Runbook](design/eengine-universal-runbook.md)。历史模块号只定位源码/回归域，不是施工阶段。门禁依据[测量规约](performance/README.md)。
+**R0 返工收口中（暂停 R1.01，先清偿回审发现的 R0.19 吞吐/清漆 SSSR 回归、中庭 `396 Refl/HitLightOverflow` 空分块与 R0.20 旗舰 `A↔B` 导出及 §14.2 短轨迹缺口，全部实测收口后再重做 R1.01）。** 设计：[通用架构书](design/eengine-universal-rendering-2026-12-22.md)；依赖、改法与验收：[Runbook](design/eengine-universal-runbook.md)。历史模块号只定位源码/回归域，不是施工阶段。门禁依据[测量规约](performance/README.md)。
 
 ## 当前指针
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R1.01](design/eengine-universal-runbook.md#r101) | READY | R0.20 | R0 全阶段（R0.01–R0.20 含 R0.18/R0.19 返工、三座旗舰 256 spp Cycles A/B/C 实测对账、首份无插桩中庭 A 及 K01–K07/K13/K16/E1 AVIF 阶段末复核）已正式闭合提交 | 等待用户授权启动 R1（冷启动与离线交付，首卡 R1.01） |
+| [R0.20](design/eengine-universal-runbook.md#r020) | IN_PROGRESS | R0.19（含稳态吞吐与清漆 SSSR 返工） | R0.19 返工已通过 K04/Card-G/中庭实测（`364+193#1+344+345` 由 `16.264 -> 7.797 ms`，`-8.467 ms/帧`，视觉自审通过） | 1) 修复中庭 `396 Refl/HitLightOverflow` 33 空分块并重采中庭 A；2) 修复三旗舰 `A↔B` 导出/加载缺陷并补 §14.2 32 帧原分辨率短轨迹；3) 收口 R0 后再重做 R1.01 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，示例已交接，仍有并行引擎改动；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。本轮已授权 R0 逐卡自主施工并独立提交，不推送、不跑全库；GPU 独占短测，长任务另审。
 
@@ -35,14 +35,12 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- **R0.20 与 R0 阶段已正式闭合提交（指针推进至 `R1.01 READY`，不越界启动 R1）**：
-  - **独立 Cycles A/B 参考链落地与实机生成**：新增 `tools/diagnostics/oracles/t1-cycles/render_flagship_refs.py`（支持 `--mode source/canonical`、`--single-seed` 单种子显存隔离、`use_animated_seed=False` 强制独立种子与 512×512 分块）、`tools/diagnostics/build-flagship-references.mjs`、`tools/diagnostics/capture-flagship-live-c.mjs` 与 `tools/diagnostics/compare-flagship-abc.py`，并升级 `tools/diagnostics/bench.mjs`（校验 `eengine-reference-v2` 密钥/哈希/输出字节后升级 `reference: READY`，同步补 `diagnostics-gate.test.mjs` 合约断言）。
-  - **三座旗舰全员 `files: READY / conversion: MATCH / reference: READY`**（`omittedInstances = 0`、`unsupported = 0`、`texturesMissing = 0`；每场 `A` 与 `B` 均为 128 spp × 2 种子 = 256 spp 无降噪无 clamp 集成，6 组种间自噪下界全部非零闭合，收据位于 `.local/validation/references/<scene>/original/manifest.json` 与 `.local/validation/R0.20/parity/<scene>/report.json`；三联图、全图热图与 4× 裁片已逐一目视自审）：
-    - `classroom`（`1920×1080`）：`A` 自噪 `meanAbsLum=0.00187 (relRmse 8.3%)`、`B` 自噪 `0.1055`；`A↔B` `lumRatio=0.849 / FLIP=0.420 / JOD=5.07`（定位 `export-blend.py` 剥离 4 盏吸顶灯与门玻璃自发光）；`B↔C` `lumRatio=0.967 / FLIP=0.365 / JOD=5.32`（黑板 GI 光晕与窗边百叶闪烁 `stopWorst=109.99@(582,21)` 转 **R5.07 / R3**）；`A↔C` `lumRatio=0.820 / FLIP=0.539 / JOD=4.83`。
-    - `barcelona`（`1280×720`，全量 `20,000/20,000` 石子）：`A` 自噪 `0.00759`、`B` 自噪 `0.0100`；`A↔B` `lumRatio=0.757 / FLIP=0.270 / JOD=6.70`（隔离 `DSC_8129.JPG@0.3` 晚霞天空、莲花与透光树叶）；`B↔C` `lumRatio=0.259 / FLIP=0.551 / JOD=5.24`（`C` 天空偏暗 4×、水面/玻璃反射偏暗与立柱闪烁 `stopWorst=1.243` 转 **R4.06 / R6**）；`A↔C` `lumRatio=0.196 / FLIP=0.651 / JOD=4.58`。
-    - `lone-monk`（`1440×1080` 4:3）：`A` 自噪 `0.0425`、`B` 自噪 `0.184`；`A↔B` `lumRatio=4.483 / FLIP=0.758 / JOD=3.32`（隔离 `shift_y=+0.071` 镜头偏移与 `SINGLE_SCATTERING` 天空强度差，且实证原 `.blend` 合成器 `Exposure(+7)` 在 Blender 5.3 下冲白，确证应以合成器前线性 `A` 为物理真值）；`B↔C` `lumRatio=0.0093 / FLIP=0.840 / JOD=3.77`、`A↔C` `lumRatio=0.0416 / FLIP=0.510 / JOD=3.04`（无独立太阳灯时天空辐照偏暗 24× 与 `-2 EV/Filmic` 对齐转 **R6 / R7.01**）。
-  - **第一份无插桩、无错误捷径中庭 A（GTX 1650 Ti，0 报错）**：`hello-standard / atrium / rings / ordinary` 12 帧实测——`scale=0.67`（内 `1280×720`→出 `1920×1080`）GPU 中位 `77.47 ms`（`.local/validation/short-bench/quick-1797966615928.json`）；`scale=1`（`1920×1080`）GPU 中位 `138.53 ms`（`.local/validation/short-bench/quick-1797966667500.json`）。
-  - **R0 阶段末全套复核**：当前 HEAD 上 K01/K03/K05/K07 5 项 GPU 复验全过（`.local/validation/R0.20/`）、最新 K02/K06（R0.18 `68bd534a3`）与 K04（R0.19 `d676cf5ec`）全过；K13/K16 8 份点名单测 91/91 通过、`blender-scenes.test.mjs` 6/6 通过；本地 14 项 E1 AVIF 夹具已生成，合约 `image-texture-product.test.mjs` 9/9 通过、`image-data-decode` GPU 复验 12,288 次比对 `maxError=0`。
-  - **已声明能力包络边界（R0.11 `46ccb8c82` 锁定，见 `docs/WEBGPU.md`）**：`indirect-first-instance` 可选；`texture-compression-bc` 可选到设备级、BC 目标资产在无 BC 设备分配前显式拒收；`texture-formats-tier1` 为现役 SDF/时域/透明/FSR3 必需格式能力。未来扩展无 Tier 1 或无 BC 替代资产属跨阶段能力包络扩展，不阻断 R0 收口。
-- 近期已闭环提交：R0.18 返工（`68bd534a3`）、R0.19 返工（`d676cf5ec`）、R0.20 资产转换修复（`d8c4266d9`）。
+- **R0.19 返工二期已完成并验收收口（消除 `+11.04 ms` 稳态回归与清漆 SSSR 不可见缺陷）**：
+  - **架构与算法根修**：① `pre_alloc_extended_tiles` 增加 3 档 Wave-0 优先级分区（`COAT` 占满 `s1_cap`、`SLAB2` 占 `75%`、普通 EON 软上限 `6.25%`），保证清漆 tile 100% 驻留 Wave 0、供 `HybridReflectionsRuntime` 与 Wave-0 VBAO/Half-GI 直接消费（Atrium 波次 VBAO/Half-GI 降为 `0`），同时维持 `maxWaves <= 9` 数学有界；② `plan_spill_wave` 将 1 万线程全局 CAS 自旋锁替换为工作组 `lane 0` LDS 二分前缀预留（每 64 tile 最多 1 次 CAS）+ 64-tile 批量队列追加，并拆分紧凑 `full_route_tiles[]` 与 `coat_tiles[]` 间接槽；③ 新增零纹理零顶点设置的 `fill_wave_const_eon_tiles`（`CONST_EON` 常量 EON 走 `raster_directory.w` 位精确直写 Slab 1，免去 11,285 tile 的 Compute 纹理重算，并将 Atrium 92.8% EON 剥离留待 R3.03）；④ `closure_pool_write_fragment` 用 `PREALLOC_COMPLETE` 单次加载快退，`env/local` Wave 0 跳过 `SPILL_PENDING` 像素免除重复光照，Wave Spill 跳过重复写 `RT0..RT2`。
+  - **实测与视觉自审**：L0 单测 `card-g-surface-closure-vt.test.mjs` + `material-closure-v2.test.mjs` 10/10 通过；GPU `sparse-closure-k04`（`.local/validation/R0.19/sparse-closure-k04-final.json`）与 `card-g-surface-closure-vt`（`.local/validation/R0.19/card-g-surface-closure-vt-final.json`）全部 0 错配通过（保持 12.5% 稀疏显存、4K `<= 128 MiB`、首帧与次帧 `maxDiffF1F2 = 0`、关闭态 `0 B`、零 `bit31==0` 回退）；真实中庭 `0.67×` 12 帧实测（`.local/validation/short-bench/quick-1797993040486.json` vs 基线 `quick-1797966615928.json`）：`193#1` 由 `11.038 -> 4.393 ms`（`-6.645 ms / -60.2%`）、`345#0` 由 `2.153 -> 0.748 ms`、`344#0` 由 `1.366 -> 1.041 ms`、`364#0` 由 `1.707 -> 1.616 ms`，`364+193#1+344+345` 合计 **`16.264 -> 7.797 ms`（净省 `-8.467 ms/帧`）**，0 WebGPU 报错；稳态原图与 4× 裁片（青铜横梁、吊环、混凝土 EON 墙面、K04 热图）目视自审通过，同时查清早先第 6 帧截图的暗块为 `SSSR` 管线编译未就绪瞬态而非闭包池缺陷。
+- **待续接的剩余 R0 回修项（完成后再重做 R1.01）**：
+  1. 修复中庭 `396 Refl/HitLightOverflow`（`11.42 ms` / 33 个空分块直接派发），跑通反射队列/排序/命中材质 GPU 判例与中庭 ABBA，重采干净归因的中庭 A（`0.67×` & `1.0×`）。
+  2. 修复 R0.20 三座旗舰已定位 `A↔B` 导出/加载缺陷（`classroom` 4 盏吸顶灯与磨砂门自发光、`lone-monk` `shift_y=+0.071` 与 `SINGLE_SCATTERING` 天空强度、`barcelona` `DSC_8129.JPG@0.3` 晚霞/莲花/透光树叶），重烘焙并仅重建受影响 `B` 参考，复核三联图/热图/4× 裁片，补齐三座旗舰原分辨率 32 帧 §14.2 短轨迹并关联 `READY` 参考。
+  3. 上述 R0 全部收口提交后，按纯零稳态开销、真实异步阶段归属、真实 DAG 依赖边、统一 7 处绕过管线与 Atrium + 全栈 Bistro 验证重写 R1.01。
+- 近期已闭环提交：R0.18 返工（`68bd534a3`）、R0.19 一期（`d676cf5ec`）、R0.20 初版（`8d419feaf`），本提交为 R0.19 稳态吞吐与清漆 SSSR 返工。
 - 4 个并行改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`）与全部用户文件均保持原样未暂存。

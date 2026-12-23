@@ -2449,17 +2449,57 @@ ${microMaterial}
   var lane_active = false;
   var packed_xy = 0x4000u;
   var pixel_count = 0u;
+  var lane_key = EENGINE_VISIBILITY_KEY_EMPTY;
   ${
     deferred
       ? `if (route.w != 0u) {
     let tiles_x = deferred_closure_pool[0u].x;
-    let wave_count = atomicLoad(&deferred_closure_ctrl[3u]);
+    let wave_count = atomicLoad(&deferred_closure_ctrl[14u]);
     let linear_wg = group.y * 256u + group.x;
     if (linear_wg < wave_count && tiles_x != 0u) {
-      let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
-      let tile_idx = atomicLoad(&deferred_closure_ctrl[wt_base + linear_wg]);
+      let fr_base = atomicLoad(&deferred_closure_ctrl[5u]) + atomicLoad(&deferred_closure_ctrl[6u]);
+      let tile_idx = atomicLoad(&deferred_closure_ctrl[fr_base + linear_wg]);
       pixel = vec2u((tile_idx % tiles_x) * 8u + (lane & 7u), (tile_idx / tiles_x) * 8u + (lane >> 3u));
       lane_active = all(pixel < settings.dimensions.xy) && closure_pool_tile_has_bit(pixel);
+    }
+    if (lane_active) {
+      let raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+      lane_key = select(raw_key, vec2u(raw_key.x, raw_key.y & 0x7fffffffu), !all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY));
+    }
+    if (lane == 0u) {
+      wg_tile_broadcast = 0u;
+      atomicStore(&wg_group_mixed, 0u);
+      wg_representative_key = lane_key;
+    }
+    workgroupBarrier();
+    if (!lane_active || all(lane_key == EENGINE_VISIBILITY_KEY_EMPTY) || any(lane_key != wg_representative_key)) {
+      atomicOr(&wg_group_mixed, 1u);
+    }
+    workgroupBarrier();
+    if (lane == 0u && (linear_wg >= wave_count || tiles_x == 0u)) {
+      wg_tile_broadcast = 2u;
+    }
+    if (lane == 0u && atomicLoad(&wg_group_mixed) == 0u && geometry_frame.control.generation == settings.dimensions.w) {
+      let rep_decoded = eengine_visibility_key_decode(wg_representative_key);
+      if (rep_decoded.valid != 0u && geometry_key_in_range(rep_decoded)) {
+        let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
+        if (
+          rep_work.instance_slot < arrayLength(&frame_instances) &&
+          frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+          rep_work.material_slot_or_range < native_material_count()
+        ) {
+          let rep_entry = native_material_entry(rep_work.material_slot_or_range);
+          if (rep_entry.execution_bin == route.x${profile.finalPixel ? " && rep_entry.program_index != 0xffffffffu" : ""}) {
+            wg_tile_broadcast = 1u;
+          } else {
+            wg_tile_broadcast = 2u;
+          }
+        } else {
+          wg_tile_broadcast = 2u;
+        }
+      } else {
+        wg_tile_broadcast = 2u;
+      }
     }
   } else {
     let record = (route.x + route.z) * 8u;
@@ -2469,6 +2509,35 @@ ${microMaterial}
     packed_xy = select(0x4000u, native_tiles[native_tiles[record] + work_index], in_work);
     lane_active = in_work && (packed_xy & 0x4000u) == 0u;
     pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);
+    if (lane == 0u) {
+      wg_tile_broadcast = 0u;
+      if (lane_active && (packed_xy & 0x80000000u) != 0u && geometry_frame.control.generation == settings.dimensions.w) {
+        let rep_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+        let rep_decoded = eengine_visibility_key_decode(rep_key);
+        if (rep_decoded.valid != 0u && geometry_key_in_range(rep_decoded)) {
+          let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
+          if (
+            rep_work.instance_slot < arrayLength(&frame_instances) &&
+            frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+            rep_work.material_slot_or_range < native_material_count()
+          ) {
+            let rep_entry = native_material_entry(rep_work.material_slot_or_range);
+            if (rep_entry.execution_bin == route.x${profile.finalPixel ? " && rep_entry.program_index != 0xffffffffu" : ""}) {
+              wg_representative_key = rep_key;
+              wg_tile_broadcast = 1u;
+            }
+          }
+        }
+      }
+    }
+  }
+  let tb_mode = workgroupUniformLoad(&wg_tile_broadcast);
+  if (tb_mode == 2u) {
+    return;
+  }
+  let tile_broadcast = tb_mode == 1u;
+  if (route.w == 0u && !tile_broadcast && lane_active) {
+    lane_key = textureLoad(visibility, vec2i(pixel), 0).xy;
   }`
       : `let record = (route.x + route.z) * 8u;
   pixel_count = native_tiles[record + 1u];
@@ -2476,12 +2545,11 @@ ${microMaterial}
   let in_work = work_index < pixel_count;
   packed_xy = select(0x4000u, native_tiles[native_tiles[record] + work_index], in_work);
   lane_active = in_work && (packed_xy & 0x4000u) == 0u;
-  pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);`
-  }
+  pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);
 
   if (lane == 0u) {
     wg_tile_broadcast = 0u;
-    if (${deferred ? "route.w == 0u && " : ""}lane_active && (packed_xy & 0x80000000u) != 0u && geometry_frame.control.generation == settings.dimensions.w) {
+    if (lane_active && (packed_xy & 0x80000000u) != 0u && geometry_frame.control.generation == settings.dimensions.w) {
       let rep_key = textureLoad(visibility, vec2i(pixel), 0).xy;
       let rep_decoded = eengine_visibility_key_decode(rep_key);
       if (rep_decoded.valid != 0u && geometry_key_in_range(rep_decoded)) {
@@ -2501,10 +2569,9 @@ ${microMaterial}
     }
   }
   let tile_broadcast = workgroupUniformLoad(&wg_tile_broadcast) != 0u;
-  var lane_key = EENGINE_VISIBILITY_KEY_EMPTY;
   if (!tile_broadcast && lane_active) {
-    let raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
-    lane_key = ${deferred ? "select(raw_key, vec2u(raw_key.x, raw_key.y & 0x7fffffffu), route.w != 0u && !all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY))" : "raw_key"};
+    lane_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+  }`
   }
 ${sharedCachePopulate}
 
@@ -2516,11 +2583,11 @@ ${sharedCachePopulate}
     deferred
       ? `if (route.w != 0u) {
     let tiles_x = deferred_closure_pool[0u].x;
-    let wave_count = atomicLoad(&deferred_closure_ctrl[3u]);
+    let wave_count = atomicLoad(&deferred_closure_ctrl[14u]);
     let linear_wg = group.y * 256u + group.x;
     if (linear_wg < wave_count && tiles_x != 0u) {
-      let wt_base = atomicLoad(&deferred_closure_ctrl[7u]);
-      let tile_idx = atomicLoad(&deferred_closure_ctrl[wt_base + linear_wg]);
+      let fr_base = atomicLoad(&deferred_closure_ctrl[5u]) + atomicLoad(&deferred_closure_ctrl[6u]);
+      let tile_idx = atomicLoad(&deferred_closure_ctrl[fr_base + linear_wg]);
       pixel = vec2u((tile_idx % tiles_x) * 8u + (lane & 7u), (tile_idx / tiles_x) * 8u + (lane >> 3u));
       in_bounds = all(pixel < settings.dimensions.xy) && closure_pool_tile_has_bit(pixel);
     } else {
