@@ -13,11 +13,12 @@ import {
 } from "../../../engine/src/index.ts";
 import type { ExampleCameraView } from "../../shared/example-app.ts";
 import {
-  bakeAtriumMaterials,
   createBeveledRingPart,
   createSculpturalTorusGeometry,
   createSmoothSpherePart,
-  createTrackSpotFixtureGeometry
+  createTrackSpotFixtureGeometry,
+  loadAtriumMaterialsFromRelease,
+  type AtriumMaterialReleaseInfo
 } from "./procedural-assets.ts";
 
 export const HELLO_STANDARD_VIEWS: Readonly<Record<string, ExampleCameraView>> = Object.freeze({
@@ -141,20 +142,28 @@ function aimNodePlusZ(
 /** Canonical Hillaire 2020 top-of-atmosphere solar irradiance ratio. */
 const HILLAIRE_SUN_BASE: readonly [number, number, number] = [1.474, 1.8504, 1.91198];
 
+export interface HelloStandardSceneOptions {
+  readonly releaseUrl?: string;
+  readonly signal?: AbortSignal;
+}
+
 export interface HelloStandardSceneHandle {
   readonly scene: Scene;
   readonly updateAnimation: (elapsedSeconds: number, animateSculpture: boolean) => void;
   readonly setSunAngles: (elevationDeg: number, azimuthDeg: number) => void;
   readonly setClouds: (enabled: boolean, coverage: number) => void;
   readonly bakeSummary: { readonly bakeMs: number; readonly textureCount: number };
+  readonly releaseSummary: AtriumMaterialReleaseInfo;
+  readonly dispose: () => Promise<void>;
 }
 
 /**
- * Builds "Atelier Lumière" — a 360° fully enclosed zero-download modernist architectural museum
- * atrium inspired by Tadao Ando & Peter Zumthor's Therme Vals, engineered specifically for
- * EEngine's calibrated `preset: "standard"` pipeline:
- * - Board-formed cast concrete walls, honed Vals quartzite ashlar slabs, oiled smoked-walnut acoustic
- *   slats, dark basalt coping, and patinated brushed bronze reveals (zero external downloads)
+ * Builds "Atelier Lumière" — a 360° fully enclosed modernist architectural museum atrium inspired
+ * by Tadao Ando & Peter Zumthor's Therme Vals, engineered specifically for EEngine's calibrated
+ * `preset: "standard"` pipeline:
+ * - Prebaked offline AssetRelease PBR materials (board-formed cast concrete, honed Vals quartzite
+ *   ashlar slabs, oiled smoked-walnut acoustic slats, dark basalt coping, warm clay plaster) with
+ *   zero online procedural GPU bake or readback on startup
  * - Floating Tadao Ando "Light Wall" backed by an open perimeter skylight light-chamber (multi-bounce GI)
  * - 18-blade angled architectural skylight louvers casting crisp diagonal sunbeams & framing azure sky
  * - Two-story cantilevered mezzanine gallery with frameless low-iron glass balustrades & 20-tread
@@ -164,9 +173,16 @@ export interface HelloStandardSceneHandle {
  * - Optical crystal prism monoliths (solid-glass refraction & dispersion) + deep oxblood clearcoat torus
  * - Motivated Heitz LTC RectAreaLight linear architectural wall-washers + local VSM soft-pcss SpotLights
  */
-export async function createHelloStandardScene(device?: GPUDevice): Promise<HelloStandardSceneHandle> {
+export async function createHelloStandardScene(
+  options?: HelloStandardSceneOptions
+): Promise<HelloStandardSceneHandle> {
   const scene = new Scene();
-  const mats = await bakeAtriumMaterials(device);
+  const mats = await loadAtriumMaterialsFromRelease(options?.releaseUrl, options?.signal);
+  const releaseSummary = mats.release;
+  if (!releaseSummary) {
+    await mats.dispose?.();
+    throw new Error("hello-standard scene requires an authenticated offline material release");
+  }
 
   const addBox = (
     name: string,
@@ -801,6 +817,8 @@ export async function createHelloStandardScene(device?: GPUDevice): Promise<Hell
     updateAnimation,
     setSunAngles,
     setClouds,
-    bakeSummary: { bakeMs: mats.bakeMs, textureCount: mats.textureCount }
+    bakeSummary: { bakeMs: mats.bakeMs, textureCount: mats.textureCount },
+    releaseSummary,
+    dispose: mats.dispose ?? (async () => {})
   };
 }

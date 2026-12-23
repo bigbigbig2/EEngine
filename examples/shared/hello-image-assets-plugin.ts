@@ -8,7 +8,7 @@ export function helloImageAssetsPlugin(examplesRoot: string): Plugin[] {
   const route = "modules/hello-hdr-gltf/assets/";
   const root = resolve(examplesRoot, route);
   return [
-    localCookedAssets(examplesRoot, ["hello-hdr-gltf"]),
+    localCookedAssets(examplesRoot, ["hello-hdr-gltf", "hello-standard"]),
     {
       ...localAssetMounts("hello-authored-assets", [
         { route: "/" + route + "venice_sunset_1k.hdr", file: resolve(root, "venice_sunset_1k.hdr") },

@@ -122,6 +122,35 @@ export async function buildReleaseStartupIndex(sceneId, read) {
       cells.push({ ...entry, blocks });
     }
   }
+  // Standalone material/image releases (0 geometry cells) still index every scene
+  // image directory and resident/virtual-tail payload so startup avoids per-prefix locator RTTs.
+  for (const image of scene.images ?? []) {
+    if (preparedImages.has(image)) continue;
+    metadata.add(image);
+    const directory = readImageTextureDirectory(await read(image));
+    const pages = new ImageTexturePages(directory);
+    const promotedSmallBc =
+      directory.width <= 1024 &&
+      directory.height <= 1024 &&
+      directory.items.length > 0 &&
+      directory.items.every((item) => item.kind === "bc-page");
+    for (const item of directory.items) {
+      if (directory.planes[item.plane].mode === "resident" || promotedSmallBc) {
+        metadata.add(item.sha256);
+      }
+    }
+    for (let plane = 0; plane < directory.planes.length; plane++) {
+      if (
+        directory.planes[plane].mode !== "virtual" ||
+        directory.planes[plane].constants.every((value) => value !== null)
+      )
+        continue;
+      for (const level of pages.tail(plane).levels) {
+        for (const owner of level.page.owners) metadata.add(directory.items[owner].sha256);
+      }
+    }
+    preparedImages.add(image);
+  }
   return {
     index: {
       schema: "eengine-release-startup-v1",

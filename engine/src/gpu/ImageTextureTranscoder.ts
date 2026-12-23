@@ -440,6 +440,141 @@ export class ImageTextureTranscoder {
     }
   }
 
+  /**
+   * Explicit offline authoring helper: encodes a batch of RGBA8 pages (e.g. 144x144 VT pages)
+   * into tightly packed BC4/BC5/BC7 block payloads using the exact same MIT GPU kernels.
+   * Never invoked on normal runtime startup.
+   */
+  async encodeRgbaPagesToBc(
+    pages: readonly Uint8Array[],
+    width: number,
+    height: number,
+    target: ImageEncoderVariant,
+    constants: readonly (number | null)[] = [null, null, null, null]
+  ): Promise<Uint8Array[]> {
+    if (this.#disposed) {
+      throw new Error("Image transcoder is disposed/device lost");
+    }
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 4 || height < 4 || width % 4 !== 0 || height % 4 !== 0) {
+      throw new RangeError("BC page dimensions must be positive multiples of 4");
+    }
+    const expectedRgba = width * height * 4;
+    for (const page of pages) {
+      if (page.byteLength !== expectedRgba) {
+        throw new RangeError("RGBA page byte length mismatch");
+      }
+    }
+    if (pages.length === 0) {
+      return [];
+    }
+    await this.prepareVariants([target]);
+    const blockBytes = target === "bc4-r" ? 8 : 16;
+    const levels = layoutMipLevels(
+      width,
+      height,
+      1,
+      blockBytes,
+      this.#device.limits.minStorageBufferOffsetAlignment
+    );
+    const layout = levels[0]!;
+    const isBc7 = target === "bc7-rgb" || target === "bc7-rgba";
+    const stride = Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment);
+    const totalUniformSlots = 1 + (isBc7 ? 5 : 1);
+    const slot = this.#acquireSlot(
+      `offline/${width}/${height}/${target}`,
+      width,
+      height,
+      levels,
+      totalUniformSlots,
+      isBc7
+    );
+    if (!slot) {
+      throw new Error("Offline BC encoder slot budget exceeded");
+    }
+    const paramBuffer = new ArrayBuffer(slot.params.size);
+    const view = new DataView(paramBuffer);
+    for (let channel = 0; channel < 4; channel++) {
+      view.setInt32(channel * 4, constants[channel] ?? -1, true);
+    }
+    if (isBc7) {
+      this.#writeBc7Params(view, stride, stride, layout, target === "bc7-rgba" ? 1.0 : 0.0);
+    } else {
+      this.#writeBc45Params(view, stride, layout, 0);
+    }
+    this.#device.queue.writeBuffer(slot.params, 0, paramBuffer);
+
+    const tightRgbaRow = width * 4;
+    const paddedRgbaRow = Math.ceil(tightRgbaRow / 256) * 256;
+    const paddedRgbaPage = paddedRgbaRow * height;
+    const tightBcRow = layout.blocksX * blockBytes;
+    const tightBcPage = tightBcRow * layout.blocksY;
+
+    const uploadBuf = this.#device.createBuffer({
+      label: "ImageTranscoder/offline-rgba-batch",
+      size: Math.max(256, paddedRgbaPage * pages.length),
+      usage: GPUBufferUsage.COPY_SRC,
+      mappedAtCreation: true
+    });
+    const uploadDst = new Uint8Array(uploadBuf.getMappedRange());
+    for (let p = 0; p < pages.length; p++) {
+      const src = pages[p]!;
+      const base = p * paddedRgbaPage;
+      for (let y = 0; y < height; y++) {
+        uploadDst.set(src.subarray(y * tightRgbaRow, (y + 1) * tightRgbaRow), base + y * paddedRgbaRow);
+      }
+    }
+    uploadBuf.unmap();
+
+    const readback = this.#device.createBuffer({
+      label: "ImageTranscoder/offline-bc-batch",
+      size: Math.max(256, layout.bytes * pages.length),
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+    });
+    try {
+      const sourceView = slot.textures[0]!.createView({ usage: GPUTextureUsage.TEXTURE_BINDING });
+      const encoder = this.#device.createCommandEncoder({ label: "ImageTranscoder/offline-bc-batch" });
+      for (let p = 0; p < pages.length; p++) {
+        encoder.copyBufferToTexture(
+          {
+            buffer: uploadBuf,
+            offset: p * paddedRgbaPage,
+            bytesPerRow: paddedRgbaRow,
+            rowsPerImage: height
+          },
+          { texture: slot.upload },
+          { width, height }
+        );
+        this.#encodeRestorePass(encoder, slot, width, height);
+        const pass = encoder.beginComputePass({ label: `Offline MIT ${target} #${p}` });
+        if (isBc7) {
+          this.#dispatchBc7(pass, slot, sourceView, layout, target === "bc7-rgba", stride, stride);
+        } else {
+          this.#dispatchBc45(pass, slot, sourceView, layout, target, stride);
+        }
+        pass.end();
+        encoder.copyBufferToBuffer(slot.blocks, layout.offset, readback, p * layout.bytes, layout.bytes);
+      }
+      this.#device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const mapped = new Uint8Array(readback.getMappedRange());
+      const out: Uint8Array[] = [];
+      for (let p = 0; p < pages.length; p++) {
+        const packed = new Uint8Array(tightBcPage);
+        const pageBase = p * layout.bytes;
+        for (let r = 0; r < layout.blocksY; r++) {
+          const srcAt = pageBase + r * layout.bytesPerRow;
+          packed.set(mapped.subarray(srcAt, srcAt + tightBcRow), r * tightBcRow);
+        }
+        out.push(packed);
+      }
+      readback.unmap();
+      return out;
+    } finally {
+      uploadBuf.destroy();
+      readback.destroy();
+    }
+  }
+
   #addEncoderJobs(
     variant: ImageEncoderVariant,
     jobs: Set<PreparedComputePipeline | PreparedRenderPipeline>

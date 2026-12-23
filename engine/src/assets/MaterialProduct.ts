@@ -57,6 +57,8 @@ export interface MaterialProduct {
       readonly attenuationDistance: number | null;
       readonly thicknessFactor: number;
     }>;
+    /** Optional Oren-Nayar / EON diffuse roughness in (0, 1] (omitted when 0). */
+    readonly diffuseRoughness?: number;
   }[];
 }
 
@@ -238,6 +240,9 @@ export function compileMaterialProduct(
               thicknessFactor: Math.max(0, material.thickness_factor)
             }
           }
+        : {}),
+      ...(material.diffuse_roughness_factor > 0
+        ? { diffuseRoughness: Math.min(1, Math.max(0, Math.fround(material.diffuse_roughness_factor))) }
         : {})
     };
   });
@@ -303,6 +308,11 @@ export function instantiateMaterialProduct(
           ? instance.optical.attenuationDistance
           : Infinity;
       material.thickness_factor = Math.max(0, instance.optical.thicknessFactor ?? 0);
+    }
+    if (instance.diffuseRoughness !== undefined) {
+      if (!Number.isFinite(instance.diffuseRoughness) || instance.diffuseRoughness < 0 || instance.diffuseRoughness > 1)
+        throw new Error("Invalid material diffuse roughness");
+      material.diffuse_roughness_factor = instance.diffuseRoughness;
     }
     const nodes: AppearanceNode[] = definition.nodes.map((node, index) => {
       if (node.kind === "parameter") return { ...node, value: values[index]!.map(bitsFloat) };

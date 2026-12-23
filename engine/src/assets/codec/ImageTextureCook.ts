@@ -619,7 +619,7 @@ function addressedCoord(
   return wrapped < size ? wrapped : period - 1 - wrapped;
 }
 
-function extractVirtualRegionRgba(
+export function extractVirtualRegionRgba(
   inputs: readonly CanonicalImageMip[],
   mipIndex: number,
   x: number,

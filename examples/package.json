@@ -19,7 +19,8 @@
     "prepare:procedural-frontier": "node integrated/procedural-frontier/prepare.mjs",
     "prepare:zorah": "node integrated/zorah-virtual-geometry/prepare.mjs",
     "cook:zorah": "node integrated/zorah-virtual-geometry/cook.mjs",
-    "cook:hello-hdr-gltf": "node tools/cook-scene.mjs hello-hdr-gltf"
+    "cook:hello-hdr-gltf": "node tools/cook-scene.mjs hello-hdr-gltf",
+    "cook:hello-standard": "node tools/cook-hello-standard.mjs"
   },
   "dependencies": {
     "astronomy-engine": "2.1.19"

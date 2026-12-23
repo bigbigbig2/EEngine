@@ -1,5 +1,5 @@
 import { AssetRelease, type AssetAccessObserver } from "../assets/AssetRelease.js";
-import { readImageTextureDirectory } from "../assets/ImageTextureProduct.js";
+import { imageTextureHash, readImageTextureDirectory } from "../assets/ImageTextureProduct.js";
 import { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import { instantiateMaterialProduct, type MaterialProduct } from "../assets/MaterialProduct.js";
 import { readInstanceProduct } from "../assets/InstanceProduct.js";
@@ -24,7 +24,7 @@ import {
   type SparseOpacityMicromapN3
 } from "../geometry/SparseOpacityMicromap.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
-import type { ReleaseStartupPlan } from "../assets/ReleaseStartup.js";
+import { planReleaseStartup, type ReleaseStartupPlan } from "../assets/ReleaseStartup.js";
 
 interface SceneProduct {
   schema: "eengine-scene-product-v1";
@@ -189,6 +189,105 @@ export class AssetReleaseScene {
     return [...this.#materialInstances].sort(([a], [b]) => a - b).map(([, material]) => material);
   }
 
+  /**
+   * Authenticates and instantiates prebaked StandardMaterials (and their offline
+   * ImageTextureSource dependencies) directly from this release's MaterialProduct,
+   * using the startup index + coalesced HTTP Range batching when available.
+   * Lifetime remains owned by this AssetReleaseScene until `close()`.
+   */
+  async loadMaterials(
+    indices?: readonly number[],
+    signal?: AbortSignal
+  ): Promise<readonly StandardMaterial[]> {
+    if (this.#closed) {
+      throw new Error("Asset release scene is closed");
+    }
+    const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
+    combined.throwIfAborted();
+    const selected =
+      indices === undefined
+        ? this.materialProduct.instances.map((_, index) => index)
+        : [...indices];
+    for (const index of selected) {
+      if (!Number.isInteger(index) || index < 0 || index >= this.materialProduct.instances.length) {
+        throw new RangeError(`Material index ${index} is out of range`);
+      }
+    }
+    if (this.release.root.startup && !this.#startup && !this.#startupPlanning) {
+      if (this.product.cellPages.length === 0) {
+        await this.#prepareStandaloneStartup(combined);
+      } else {
+        await this.prepareStartup(new Array(24).fill(0), 0, combined);
+      }
+      combined.throwIfAborted();
+    }
+    const imageIds = new Set<string>();
+    for (const index of selected) {
+      const instance = this.materialProduct.instances[index]!;
+      const table = this.materialProduct.bindings[instance.bindings];
+      if (!table) throw new Error("Material binding table missing");
+      for (const binding of table) {
+        if (binding.image !== null) {
+          if (!this.product.images.includes(binding.image)) {
+            throw new Error("Material references an undeclared scene image");
+          }
+          imageIds.add(binding.image);
+        }
+      }
+    }
+    const missing = [...imageIds].filter((id) => !this.#images.has(id) && !this.#imageLoads.has(id));
+    if (missing.length > 0) {
+      const payloadIds: string[] = [];
+      for (let at = 0; at < missing.length; at += 64) {
+        const batch = missing.slice(at, at + 64);
+        const blobs = await this.release.readMany(batch, combined);
+        combined.throwIfAborted();
+        for (const id of batch) {
+          if (this.#images.has(id)) continue;
+          const bytes = blobs.get(id);
+          if (!bytes) throw new Error("Release image product blob missing");
+          const charge = bytes.byteLength * 12;
+          if (this.#imageMetadataBytes + charge > 64 * 1024 ** 2) {
+            throw new RangeError(
+              "Release Image CPU metadata exceeds 64MiB; reduce active image working set"
+            );
+          }
+          this.#imageMetadataBytes += charge;
+          this.#imageCharges.set(id, charge);
+          try {
+            const directory = readImageTextureDirectory(bytes);
+            const itemHashes = directory.items.map((item) => item.sha256);
+            const locations = await this.release.locations(itemHashes, combined);
+            combined.throwIfAborted();
+            const source = ImageTextureSource.fromDirectory(id, this.release.url, directory, locations);
+            if (this.#startup) source.setRangeReader(this.release.readRange);
+            if (this.release.observeAccess) source.observeAccess(this.release.observeAccess);
+            this.#images.set(id, source);
+            this.#imageLoads.set(id, Promise.resolve(source));
+            const promotedSmallBc =
+              directory.width <= 1024 &&
+              directory.height <= 1024 &&
+              directory.items.length > 0 &&
+              directory.items.every((item) => item.kind === "bc-page");
+            for (const item of directory.items) {
+              if (directory.planes[item.plane]?.mode === "resident" || promotedSmallBc) {
+                payloadIds.push(item.sha256);
+              }
+            }
+          } catch (error) {
+            this.#imageMetadataBytes -= charge;
+            this.#imageCharges.delete(id);
+            throw error;
+          }
+        }
+      }
+      if (this.#startup && payloadIds.length > 0) {
+        this.release.prioritizeStartup(payloadIds);
+      }
+    }
+    return await Promise.all(selected.map((index) => this.#material(index)));
+  }
+
   /** Overlaps startup index parsing, locator installation, and startup dependency
    * prefetch with caller-side GPU initialization. Adopted transparently by
    * `attachForRendering()` when called with the same frustum. */
@@ -222,6 +321,34 @@ export class AssetReleaseScene {
    * in the cooked worker; CPU locator installation yields in 3ms slices. Rejects an
    * absent/invalid index, cancellation, closure or repeated preparation. No GPU owner
    * is created. Closing this scene cancels its release and shared range transport. */
+  async #prepareStandaloneStartup(signal?: AbortSignal): Promise<ReleaseStartupPlan> {
+    if (this.#closed || this.#startup || this.#startupPlanning) {
+      throw new Error("Startup planning requires a new live release scene");
+    }
+    this.#startupPlanning = true;
+    try {
+      const combined = AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])]);
+      const bytes = await this.release.startupIndexBytes(combined);
+      if ((await imageTextureHash(bytes)) !== this.release.root.startup!.id) {
+        throw new Error("Release startup index hash mismatch");
+      }
+      const plan = planReleaseStartup(
+        JSON.parse(new TextDecoder().decode(bytes)),
+        new Array(24).fill(0),
+        0
+      );
+      if (plan.scene !== this.release.root.scene) {
+        throw new Error("Startup receipt scene mismatch");
+      }
+      combined.throwIfAborted();
+      await this.release.installStartupLocations(plan.locations);
+      this.#startup = plan;
+      return plan;
+    } finally {
+      this.#startupPlanning = false;
+    }
+  }
+
   async prepareStartup(
     frustum: readonly number[],
     marginMeters = 2,

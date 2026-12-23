@@ -666,7 +666,7 @@ function getOrCreateBakerPipelines(device: GPUDevice): Promise<BakerDevicePipeli
         }),
         compute: { module: evalModule, entryPoint: "main" }
       }),
-    { label: "procedural-pbr-eval-pipeline", caller: "ProceduralMaterialBaker", phase: "initialize" }
+    { label: "procedural-pbr-eval-pipeline", caller: "ProceduralMaterialBaker", phase: "runtime-demand" }
   );
   const normalTracked = queue.runTracked(
     () =>
@@ -681,7 +681,7 @@ function getOrCreateBakerPipelines(device: GPUDevice): Promise<BakerDevicePipeli
     {
       label: "procedural-pbr-normal-pipeline",
       caller: "ProceduralMaterialBaker",
-      phase: "initialize",
+      phase: "runtime-demand",
       dependencies: [evalTracked.jobId]
     }
   );
@@ -701,9 +701,10 @@ function getOrCreateBakerPipelines(device: GPUDevice): Promise<BakerDevicePipeli
 }
 
 /**
- * WebGPU Compute procedural PBR material baker.
- * Bakes arbitrary batches of tileable Albedo (sRGB) + Normal (OpenGL tangent) + ORM (AO/Rough/Metal)
- * sets in a single GPU command submission with zero external image downloads and non-blocking async PSO compile.
+ * Explicit offline/authoring WebGPU Compute procedural PBR material baker.
+ * Runtime example startup must load prebaked immutable AssetReleases via `loadAssetRelease`
+ * instead of invoking online bake + GPU->CPU `mapAsync` readbacks during scene setup.
+ * Retained for explicit authoring CLIs (e.g. `cook:hello-standard`) and asset tools.
  */
 export class ProceduralMaterialBaker {
   readonly #device: GPUDevice;

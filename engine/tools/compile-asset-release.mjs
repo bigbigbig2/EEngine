@@ -290,12 +290,19 @@ export async function compileAssetRelease({
       const payloadSource = directory.items.length
         ? await store.openFileSlices(payloadIndex.path, payloadIndex.bytes)
         : null;
-      const dependencyGroup = `image/${id}`,
+      const standaloneMaterialRelease = compiled.prototypes.length === 0;
+      const promotedSmallBc =
+        standaloneMaterialRelease &&
+        directory.width <= 1024 &&
+        directory.height <= 1024 &&
+        directory.items.length > 0 &&
+        directory.items.every((item) => item.kind === "bc-page");
+      const dependencyGroup = standaloneMaterialRelease ? "scene-root" : `image/${id}`,
         bootstrap = [],
         firstUse = imageBootstrapPayloads(directory);
       images.push(id);
       for (const item of directory.items) {
-        const isBootstrap = firstUse.has(item.sha256);
+        const isBootstrap = firstUse.has(item.sha256) || promotedSmallBc;
         const payload = payloadIndex.items.get(item.sha256);
         if (!payload || payload.bytes !== item.bytes) throw new Error("Image compiler payload changed");
         const blob = store.registerSlice(payloadSource, item.sha256, item.bytes, BigInt(payload.offset));
@@ -313,17 +320,19 @@ export async function compileAssetRelease({
       }
       layout(id, { dependencyGroup, firstUseClass: 0, dependencies: bootstrap });
     }
-    const materialInputs = offlineMaterialInputs(catalog.document);
+    const materialInputs = catalog?.document ? offlineMaterialInputs(catalog.document) : { materials: [] };
     const sourceMaterials = preparedMaterials ?? materialInputs.materials;
-    const liveMaterials = [
-      ...new Set(
-        compiled.prototypes.flatMap((prototype) => prototype.domains.map((domain) => domain.material))
-      )
-    ].sort((a, b) => a - b);
+    const liveMaterials = compiled.prototypes.length
+      ? [
+          ...new Set(
+            compiled.prototypes.flatMap((prototype) => prototype.domains.map((domain) => domain.material))
+          )
+        ].sort((a, b) => a - b)
+      : sourceMaterials.map((_, index) => index);
     const materialMap = new Map(liveMaterials.map((index, slot) => [index, slot]));
     const materials = liveMaterials.map((index) => sourceMaterials[index]);
     for (const index of liveMaterials) {
-      const profile = catalog.document.materials?.[index]?.extras?.eengineFoliage?.alphaHash;
+      const profile = catalog?.document?.materials?.[index]?.extras?.eengineFoliage?.alphaHash;
       if (!profile) continue;
       const owner = sourceMaterials[index];
       const original = owner.texture_albedo;
@@ -516,6 +525,7 @@ export async function compileAssetRelease({
       cellPages.push(
         await put(Buffer.from(canonicalJson(cellEntries.slice(at, at + 256))), "cell-directory", 0)
       );
+    const sceneBounds = compiled.modelPlacements.length ? bounds : [0, 0, 0, 0, 0, 0];
     const sceneProduct = {
       schema: "eengine-scene-product-v1",
       material: materialId,
@@ -524,16 +534,16 @@ export async function compileAssetRelease({
       cellPages,
       cellCount: cellEntries.length,
       placements: compiled.modelPlacements.length,
-      sourcePlacements: catalog.placements.length,
-      sourceTriangles: compiled.sourceTriangles,
-      bounds,
+      sourcePlacements: catalog?.placements?.length ?? 0,
+      sourceTriangles: compiled.sourceTriangles ?? 0,
+      bounds: sceneBounds,
       source: {
-        path: catalog.input,
-        bytes: catalog.sourceBytes,
-        sha256: catalog.sourceHash,
-        triangles: compiled.sourceTriangles,
-        meshes: new Set(compiled.jobs.map((job) => job.mesh)).size,
-        primitives: compiled.jobs.length,
+        path: catalog?.input ?? "procedural-material-release",
+        bytes: catalog?.sourceBytes ?? 0,
+        sha256: catalog?.sourceHash ?? contentHash(Buffer.from(canonicalJson({ material: materialId, images }))),
+        triangles: compiled.sourceTriangles ?? 0,
+        meshes: new Set((compiled.jobs ?? []).map((job) => job.mesh)).size,
+        primitives: (compiled.jobs ?? []).length,
         materials: materials.length,
         textures: textureProducts.size,
         images: images.length
@@ -551,7 +561,7 @@ export async function compileAssetRelease({
       firstUseClass: 0,
       dependencies: [materialId, ...cellPages]
     });
-    await catalog.assertSnapshot();
+    await catalog?.assertSnapshot?.();
     await metadataFile.sync();
     const metadataSource = await store.openFileSlices(metadataPath, metadataOffset);
     for (const blob of metadataSlices.values())
@@ -586,7 +596,7 @@ export async function compileAssetRelease({
       layout: packageLayout,
       startup,
       beforePublish: async () => {
-        await catalog.assertSnapshot();
+        await catalog?.assertSnapshot?.();
         await beforePublish?.();
       },
       signal,

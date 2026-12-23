@@ -294,6 +294,173 @@ export class TextureResidency {
                 for (const lease of leases) lease.close();
                 throw new Error("Promoted virtual image requires one lease per requested fragment");
               }
+              const allBcPage = chunkItems.every((item) => item.kind === "bc-page");
+              if (allBcPage) {
+                const blockBytes = profile.target === "bc4-r" ? 8 : 16;
+                const srcRowBlocks = 36;
+                const expectedBytes = srcRowBlocks * srcRowBlocks * blockBytes;
+                const copies: Array<{
+                  readonly srcBytes: Uint8Array;
+                  readonly srcBlockX: number;
+                  readonly srcBlockY: number;
+                  readonly blocksX: number;
+                  readonly blocksY: number;
+                  readonly rowBytes: number;
+                  readonly pitch: number;
+                  readonly offset: number;
+                  readonly dstMip: number;
+                  readonly dstX: number;
+                  readonly dstY: number;
+                }> = [];
+                let totalStagingBytes = 0;
+                let totalRegions = 0;
+                let totalBytes = 0;
+                try {
+                  for (let idx = 0; idx < chunkItems.length; idx++) {
+                    const item = chunkItems[idx]!;
+                    const lease = leases[idx]!;
+                    abort.signal.throwIfAborted();
+                    if (command.closed || this.destroyed) throw new Error("Image bootstrap was cancelled");
+                    if (lease.result.representation !== "exact-bytes") {
+                      throw new Error("Promoted bc-page item requires exact decoded BC blocks");
+                    }
+                    if (lease.result.bytes.byteLength !== expectedBytes) {
+                      throw new Error("Promoted bc-page byte extent mismatch");
+                    }
+                    const srcBytes = new Uint8Array(lease.result.bytes);
+                    const regions: ImageEncodeRegion[] = [];
+                    if (item.mip === tailFirst) {
+                      for (let m = tailFirst; m < dir.mipCount; m++) {
+                        const origin = IMAGE_TAIL_ORIGINS[m - tailFirst]!;
+                        const mw = Math.max(1, Math.floor(dir.width / 2 ** m));
+                        const mh = Math.max(1, Math.floor(dir.height / 2 ** m));
+                        regions.push({
+                          srcX: origin[0] + IMAGE_PAGE_GUTTER,
+                          srcY: origin[1] + IMAGE_PAGE_GUTTER,
+                          width: mw,
+                          height: mh,
+                          destination: {
+                            texture: allocation.segment.texture!,
+                            mip: m,
+                            layer: allocation.layer,
+                            x: 0,
+                            y: 0
+                          }
+                        });
+                      }
+                    } else {
+                      const mipW = Math.max(1, Math.floor(dir.width / 2 ** item.mip));
+                      const mipH = Math.max(1, Math.floor(dir.height / 2 ** item.mip));
+                      const w = Math.min(item.width - 2 * IMAGE_PAGE_GUTTER, mipW - item.x);
+                      const h = Math.min(item.height - 2 * IMAGE_PAGE_GUTTER, mipH - item.y);
+                      regions.push({
+                        srcX: IMAGE_PAGE_GUTTER,
+                        srcY: IMAGE_PAGE_GUTTER,
+                        width: w,
+                        height: h,
+                        destination: {
+                          texture: allocation.segment.texture!,
+                          mip: item.mip,
+                          layer: allocation.layer,
+                          x: item.x,
+                          y: item.y
+                        }
+                      });
+                    }
+                    for (const region of regions) {
+                      if (region.srcX % 4 !== 0 || region.srcY % 4 !== 0) {
+                        throw new Error("Promoted bc-page gutter crop must be 4px block aligned");
+                      }
+                      const blocksX = Math.ceil(region.width / 4);
+                      const blocksY = Math.ceil(region.height / 4);
+                      const rowBytes = blocksX * blockBytes;
+                      const pitch = Math.ceil(rowBytes / 256) * 256;
+                      const offset = Math.ceil(totalStagingBytes / 256) * 256;
+                      copies.push({
+                        srcBytes,
+                        srcBlockX: region.srcX / 4,
+                        srcBlockY: region.srcY / 4,
+                        blocksX,
+                        blocksY,
+                        rowBytes,
+                        pitch,
+                        offset,
+                        dstMip: region.destination.mip,
+                        dstX: region.destination.x,
+                        dstY: region.destination.y
+                      });
+                      totalStagingBytes = offset + pitch * blocksY;
+                      totalRegions++;
+                      totalBytes += blocksX * blocksY * blockBytes;
+                    }
+                  }
+                  const staging = this.graphics.device.createBuffer({
+                    label: "TextureResidency/promoted-bc-page-chunk",
+                    size: Math.max(256, totalStagingBytes),
+                    usage: GPUBufferUsage.COPY_SRC,
+                    mappedAtCreation: true
+                  });
+                  const dstBytes = new Uint8Array(staging.getMappedRange());
+                  for (const copy of copies) {
+                    for (let r = 0; r < copy.blocksY; r++) {
+                      const srcAt = ((copy.srcBlockY + r) * srcRowBlocks + copy.srcBlockX) * blockBytes;
+                      dstBytes.set(
+                        copy.srcBytes.subarray(srcAt, srcAt + copy.rowBytes),
+                        copy.offset + r * copy.pitch
+                      );
+                    }
+                  }
+                  staging.unmap();
+                  let destroyed = false;
+                  const destroyStaging = () => {
+                    if (destroyed) return;
+                    destroyed = true;
+                    staging.destroy();
+                  };
+                  try {
+                    await batch((hidden) => {
+                      abort.signal.throwIfAborted();
+                      if (command.closed || this.destroyed) {
+                        throw new Error("Image bootstrap was cancelled before recording");
+                      }
+                      for (const copy of copies) {
+                        hidden.gpu_encoder.copyBufferToTexture(
+                          {
+                            buffer: staging,
+                            offset: copy.offset,
+                            bytesPerRow: copy.pitch,
+                            rowsPerImage: copy.blocksY
+                          },
+                          {
+                            texture: allocation.segment.texture!,
+                            mipLevel: copy.dstMip,
+                            origin: { x: copy.dstX, y: copy.dstY, z: allocation.layer }
+                          },
+                          { width: copy.blocksX * 4, height: copy.blocksY * 4 }
+                        );
+                      }
+                      hidden.observeSubmission({
+                        submitted: (completion) => {
+                          void completion.then(destroyStaging, destroyStaging);
+                        },
+                        aborted: destroyStaging,
+                        failed: destroyStaging
+                      });
+                      return "recorded";
+                    });
+                  } catch (error) {
+                    destroyStaging();
+                    throw error;
+                  }
+                  this.mipUploads += totalRegions;
+                  this.uploadBytes += totalBytes;
+                  this.physicalCopyBytes += totalBytes;
+                  this.copyOperations += totalRegions;
+                } finally {
+                  for (const lease of leases) lease.close();
+                }
+                continue;
+              }
               for (let idx = 0; idx < chunkItems.length; idx++) {
                 const item = chunkItems[idx]!;
                 const lease = leases[idx]!;

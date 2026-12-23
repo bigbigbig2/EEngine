@@ -1,16 +1,20 @@
 import { runExampleApp } from "../../shared/example-app.ts";
+import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { createHelloStandardScene, HELLO_STANDARD_VIEWS } from "./scene.ts";
 
 /**
  * EEngine Golden Quickstart · Standard Pipeline (`preset: "standard"`).
- * Zero external downloads, zero post-init overrides: pure calibrated engine defaults out of the box
+ * Loads prebaked offline AssetRelease PBR materials (zero online procedural GPU bake or readback)
  * inside "Atelier Lumière" — a 360° modernist architectural light atrium & reflection cloister.
  */
 runExampleApp({
   id: "hello-standard",
   title: "Hello Standard · 现代清水石材艺术中庭标准全栈范例",
   mode: "procedural",
-  renderer: { preset: "standard" },
+  renderer: async () => ({
+    preset: "standard",
+    imageTextureKernels: await exampleImageKernels()
+  }),
   camera: {
     near: 0.05,
     far: 320,
@@ -33,11 +37,18 @@ runExampleApp({
     defaultDirectory: "场景",
     postProcess: true
   },
-  async setup({ renderer, query, panel, setPhase }) {
-    setPhase("程序化烘焙清水混凝土、石材与胡桃木 PBR 材质…");
-    const { scene, updateAnimation, setSunAngles, setClouds, bakeSummary } = await createHelloStandardScene(
-      renderer.device
-    );
+  async setup({ query, panel, setPhase }) {
+    setPhase("加载离线首屏 PBR 材质发布包…");
+    const releaseParam = query.get("release") ?? undefined;
+    const {
+      scene,
+      updateAnimation,
+      setSunAngles,
+      setClouds,
+      bakeSummary,
+      releaseSummary,
+      dispose: disposeSceneRelease
+    } = await createHelloStandardScene(releaseParam ? { releaseUrl: releaseParam } : undefined);
 
     const bootDusk = query.get("view") === "dusk";
     let animateSculpture = true;
@@ -103,7 +114,16 @@ runExampleApp({
     return {
       scene,
       framing: () => ({ center: [0, 3.2, -3.0], radius: 13.5 }),
-      report: () => ({ proceduralBakeMs: bakeSummary.bakeMs, proceduralTextures: bakeSummary.textureCount }),
+      report: () => ({
+        proceduralBakeMs: bakeSummary.bakeMs,
+        proceduralTextures: bakeSummary.textureCount,
+        onlineBakeUsed: releaseSummary.onlineBakeUsed,
+        releaseId: releaseSummary.releaseId,
+        releaseLoadMs: Number(releaseSummary.loadMs.toFixed(2)),
+        releaseRangeReads: releaseSummary.rangeReads,
+        releaseFetchedBytes: releaseSummary.fetchedBytes
+      }),
+      onDispose: disposeSceneRelease,
       onSelectView(viewId) {
         if (viewId === "dusk") {
           sunElevation = 8;

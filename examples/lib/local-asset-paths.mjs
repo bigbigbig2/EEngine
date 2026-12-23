@@ -20,6 +20,7 @@ export const localAssetScenes = {
   weather: { route: "modules/weather/assets/cooked/", command: "prepare:weather" },
   "sea-island": { route: "modules/sea-island/assets/cooked/", command: "prepare:sea-island" },
   "hello-hdr-gltf": { route: "modules/hello-hdr-gltf/assets/cooked/", command: "cook:hello-hdr-gltf" },
+  "hello-standard": { route: "modules/hello-standard/assets/cooked/", command: "cook:hello-standard" },
   bistro: { route: "assets/local-bistro/cooked/", command: "cook:bistro" },
   "bistro-smoke": { route: "assets/local-bistro/cooked-smoke/", command: "cook:bistro-smoke" },
   dungeon: {
