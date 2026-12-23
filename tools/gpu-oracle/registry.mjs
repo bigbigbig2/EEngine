@@ -2043,6 +2043,20 @@ entry: "runPineMaterialGpu",
       "R1.08 foliage coverage & occlusion parity oracle: real BC7 GPU mip coverage calibration (1/0/0/0 single-leaf, sparse twigs, lacy/dense crowns, baked AlphaTested tree), receding mip_lod [0.4..3.25] crossing 2.5 with backlit transmission & occluded cave negative control, and main-view + Impostor VSM shadow cutoff synchronization (0.25/0.45/0.75)."
   }),
   Object.freeze({
+    name: "r110-runtime-submissions",
+    file: "engine/tests/oracle/r110-runtime-submissions-gpu.mjs",
+    entry: "runR110RuntimeSubmissionsGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "engine/src/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 120000,
+    description:
+      "R1.10 runtime submission unification Lab: same-frame atlas grow (4->8) + 8 distinct-color BC7 layers in 1 coordinator submit with delayed-fence retirement safety, zero cross-layer bleed, GpuRadiometryPass OFF (0 copy/map) vs frame-tail ring ON (0 extra submits) vs standalone debug-readback, and standalone 4-layer BC7 tool batch in 1 submit."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

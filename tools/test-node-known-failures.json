@@ -470,18 +470,6 @@
       "reason": "Native exit 1: eengine-asset-cooker: Cannot create Catalog placement spool\r"
     },
     {
-      "file": "engine/tests/contract/renderer-submission-count.test.mjs",
-      "test": "multi-View frame counts actual submission and settles all observation histories atomically",
-      "category": "unclassified",
-      "reason": "Cannot read properties of undefined (reading 'volumetrics')"
-    },
-    {
-      "file": "engine/tests/contract/renderer-submission-count.test.mjs",
-      "test": "post-submit observer failure never rolls back or double-counts a multi-View frame",
-      "category": "unclassified",
-      "reason": "The input did not match the regular expression /observer/. Input:"
-    },
-    {
       "file": "engine/tests/contract/user-world-foundation.test.mjs",
       "test": "material numeric changes leave geometry cook input stable; actual UV profile changes do not",
       "category": "unclassified",

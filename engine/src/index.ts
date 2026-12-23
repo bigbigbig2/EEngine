@@ -112,6 +112,7 @@ export {
   type OctahedralImpostorMip0Readback,
   type PrebakedOctahedralImpostorBundle,
   type PrebakedOctahedralImpostorLayer,
+  type UploadPrebakedOctahedralImpostorsOptions,
 } from "./render/foliage/OctahedralImpostorBaker.js";
 export {
   octaHemiEncodeCpu,

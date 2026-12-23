@@ -320,7 +320,7 @@ export class GpuRenderWorld {
     const validateRows = trustedDelta?.edits.map((edit) => edit.index);
     validateVirtualSource(source, undefined, validateRows);
     if (source.impostorLayers !== undefined && source.impostorLayers.size > 0) {
-      this.graphics.impostorAtlas.syncGeometryLayerMapping(source.assetCount, source.impostorLayers);
+      this.graphics.impostorAtlas.syncGeometryLayerMapping(source.assetCount, source.impostorLayers, command);
     }
     const maximumBinding = Math.min(
       this.graphics.device.limits.maxStorageBufferBindingSize,

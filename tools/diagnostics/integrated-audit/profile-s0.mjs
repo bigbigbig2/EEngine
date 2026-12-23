@@ -477,10 +477,73 @@ async function main() {
     // 1. Fresh Chrome cold-start + 0.67x GPU timestamp capture + live pacing/toggles
     log("session-067-open");
     session067 = await openSession({ viewport: VIEWPORT, headed: false });
+    const net067 = {
+      requests: 0,
+      range206: 0,
+      totalBytes: 0,
+      cookedRequests: 0,
+      cookedBytes: 0,
+      failedStatus: []
+    };
+    session067.page.on("response", (res) => {
+      try {
+        const url = res.url();
+        const status = res.status();
+        const headers = res.headers();
+        const cl = Number(headers["content-length"] ?? 0);
+        const bytes = Number.isFinite(cl) && cl > 0 ? cl : 0;
+        net067.requests++;
+        if (status === 206) net067.range206++;
+        if (status >= 400) net067.failedStatus.push({ url, status });
+        net067.totalBytes += bytes;
+        if (
+          url.includes("/cooked/") ||
+          url.endsWith(".oepack") ||
+          url.endsWith(".oelc") ||
+          url.endsWith(".bin")
+        ) {
+          net067.cookedRequests++;
+          net067.cookedBytes += bytes;
+        }
+      } catch {}
+    });
     const url067 = `${session067.origin}/modules/hello-standard/index.html?ecp=1`;
     log("cold-start-067-begin", { url: url067 });
     const startup067 = await waitFirstFrameAndStartupEvidence(session067.page, url067);
     const startupSummary = summarizeStartup(startup067);
+    const l2Audit067 = await session067.page.evaluate(() => {
+      const b = globalThis.__EENGINE_ECP__;
+      const r = b?.renderer;
+      const sc = b?.scene;
+      if (!r || !sc) return null;
+      const init = typeof r.initializationEvidence === "function" ? r.initializationEvidence(sc) : null;
+      const comps = init?.pipelines?.compilations ?? [];
+      const bakerJobs = comps.filter((c) => /ProceduralMaterialBaker|procedural.*bake/i.test(c.label ?? "")).length;
+      const transcoderJobs = comps.filter((c) => /ImageTextureTranscoder|bc7/i.test(c.label ?? "")).length;
+      const mem = typeof r.memoryEvidence === "function" ? r.memoryEvidence() : null;
+      const sub = typeof r.frameSubmissionEvidence === "function" ? r.frameSubmissionEvidence() : null;
+      const resEntries = performance.getEntriesByType("resource");
+      let perfTransferBytes = 0;
+      let perfEncodedBytes = 0;
+      for (const e of resEntries) {
+        perfTransferBytes += Number(e.transferSize ?? 0);
+        perfEncodedBytes += Number(e.encodedBodySize ?? 0);
+      }
+      return {
+        bakerJobs,
+        transcoderJobs,
+        frameCount: Number(r.frame_count ?? 0),
+        frameSubmission: sub,
+        stagingOwnerBytes: mem?.owners?.GPUStagingBufferAllocator ?? null,
+        totalAllocatedBytes: mem?.allocatedBytes ?? null,
+        retiringBytes: mem?.retiringBytes ?? null,
+        peakAccountedBytes: mem?.accounting?.peakBytes ?? null,
+        perfResourceCount: resEntries.length,
+        perfTransferBytes,
+        perfEncodedBytes
+      };
+    });
+    const networkAtColdReady = { ...net067, failedStatus: [...net067.failedStatus] };
     log("cold-start-067-done", {
       navWallHostMs: startupSummary.navWallHostMs,
       firstCompletedAtMs: startupSummary.firstCompletedAtMs,
@@ -510,6 +573,7 @@ async function main() {
         mode: "startup-only",
         viewport: VIEWPORT,
         coldStart067: startupSummary,
+        l2Audit067: { ...l2Audit067, networkAtColdReady },
         steadyStateObserverCheck,
         consoleErrors: { scale067: consoleErrors067 }
       };
@@ -567,6 +631,7 @@ async function main() {
       scene: "hello-standard",
       viewport: VIEWPORT,
       coldStart067: startupSummary,
+      l2Audit067: { ...l2Audit067, networkAtColdReady },
       steadyStateObserverCheck,
       gpu067,
       gpu100,

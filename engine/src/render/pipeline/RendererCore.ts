@@ -111,7 +111,8 @@ import {
   type BakeOctahedralImpostorOptions,
   type ImpostorBakeSubmesh,
   type OctahedralImpostorMip0Readback,
-  type PrebakedOctahedralImpostorBundle
+  type PrebakedOctahedralImpostorBundle,
+  type UploadPrebakedOctahedralImpostorsOptions
 } from "../foliage/OctahedralImpostorBaker.js";
 import type { OctahedralImpostorHandle } from "../foliage/OctahedralImpostorAtlas.js";
 import type { Geometry } from "../../geometry/Geometry.js";
@@ -3352,13 +3353,29 @@ export class Renderer {
       present.setExposure(value);
     }
   }
-  /** One-shot GPU exposure diagnostics; no automatic/per-frame readback. */
-  readExposureDiagnostics(view?: View) {
+  /** GPU exposure diagnostics; default one-shot classified debug readback, or
+   * `{ mode: "next-frame" }` to attach a zero-extra-submit copy at the next visible frame tail. */
+  readExposureDiagnostics(view?: View, options?: { readonly mode?: "one-shot" | "next-frame" }) {
     const state = view ? this.viewStates.get(view) : this._defaultViewState;
     if (!state) {
       throw new Error("View has not been rendered");
     }
-    return state.exposure.readDiagnostics();
+    return options?.mode === "next-frame"
+      ? state.exposure.requestFrameDiagnostics()
+      : state.exposure.readDiagnostics();
+  }
+  /** Enables or disables the frame-tail async exposure diagnostic ring (default false: 0 copy/map). */
+  setExposureDiagnosticsRingEnabled(enabled: boolean, view?: View): void {
+    const state = view ? this.viewStates.get(view) : this._defaultViewState;
+    if (!state) {
+      throw new Error("View has not been rendered");
+    }
+    state.exposure.setDiagnosticsRingEnabled(enabled);
+  }
+  /** Latest async frame-tail exposure diagnostic snapshot, or null when not enabled/sampled. */
+  latestExposureDiagnostics(view?: View) {
+    const state = view ? this.viewStates.get(view) : this._defaultViewState;
+    return state?.exposure.latestDiagnostics ?? null;
   }
   /** Read-only history lifecycle evidence; no GPU readback or rendering changes. */
   temporalHistoryEvidence(view?: View) {
@@ -6334,7 +6351,7 @@ export class Renderer {
       }
       // V2-W1: VSM fullInvalidate (e.g. moving sun) invalidates shadow pages only;
       // never wipe NativeTemporalSeed (which would also reset TAA, SSSR, and ReSTIR histories every frame).
-      state.exposure.prepareFrame(timeDeltaSeconds, precipFlags.exposureHold);
+      state.exposure.prepareFrame(timeDeltaSeconds, precipFlags.exposureHold, command);
       const seedCamera = view.gpu_camera_state;
       const hasImpostorsDynamic =
         runtime.hasImpostors &&
@@ -7761,12 +7778,13 @@ export class Renderer {
    * renderer's OctahedralImpostorAtlas and builds AlphaCoverage mipmaps on GPU in one batch.
    */
   uploadPrebakedOctahedralImpostors(
-    bundle: PrebakedOctahedralImpostorBundle
+    bundle: PrebakedOctahedralImpostorBundle,
+    options?: UploadPrebakedOctahedralImpostorsOptions
   ): readonly OctahedralImpostorHandle[] {
     if (!this._graphics) {
       throw new Error("Renderer must be initialized before uploading prebaked octahedral impostors");
     }
-    return uploadPrebakedOctahedralImpostors(this._graphics, bundle);
+    return uploadPrebakedOctahedralImpostors(this._graphics, bundle, options);
   }
 
   /** Offline tooling helper: reads back mip-0 atlas planes of a baked octahedral impostor layer. */

@@ -101,7 +101,7 @@ export function renderEmptySceneFrame(
     weatherSnap.controls.exposureHoldEnabled &&
     weatherSnap.lightning.exposureHold;
   state.radiometry.beginFrame(scene.physical_environment.revision);
-  state.exposure.prepareFrame(deltaSeconds, exposureHold);
+  state.exposure.prepareFrame(deltaSeconds, exposureHold, command);
   gpuView.setViewportSize(state.width, state.height, state.lastFence);
   gpuView.setJitter(0, 0);
   gpuView.update(command);

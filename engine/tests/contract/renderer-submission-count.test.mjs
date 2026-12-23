@@ -56,32 +56,48 @@ function harness(failure) {
     }
   };
   const renderer = new Renderer();
+  renderer.device = { lost: new Promise(() => {}) };
   renderer._frameCoordinator = new FrameCoordinator({}, () => command);
   renderer.beginDiagnostics = () => null;
   renderer.observationsCurrent = () => true;
   renderer.encodeObservationOutput = () => {};
-  renderer.renderFrame = function* (observation, batch) {
-    batch.aborts.push(() => aborts.push(observation));
-    if (failure === "encode" && observation === 2) {
+  renderer.renderFrame = function (observation, batch) {
+    batch.aborts.push(() => aborts.push(observation.id));
+    if (failure === "encode" && observation.id === 2) {
       throw error;
     }
-    batch.commits.push(() => commits.push(observation));
+    batch.commits.push(() => commits.push(observation.id));
     return true;
   };
-  return { renderer, error, commits, aborts };
+  const mockScene = {
+    volumetrics: {
+      enabled: false,
+      heightFog: { froxelEnabled: false, froxelMaxDistance: 100 },
+      snapshot: () => ({ enabled: false })
+    },
+    physical_environment: {
+      source: "legacy",
+      snapshot: () => ({ optical: { aerialStartDistanceKm: 0 } }),
+      weather: { snapshot: () => ({ enabled: false }) }
+    }
+  };
+  const observations = [
+    { id: 1, scene: mockScene, view: { id: 1 } },
+    { id: 2, scene: mockScene, view: { id: 2 } }
+  ];
+  return { renderer, error, commits, aborts, observations };
 }
 
 test("multi-View frame counts actual submission and settles all observation histories atomically", () => {
   for (const failure of ["encode", "submit-before", "submit-after", "none"]) {
-    const { renderer, error, commits, aborts } = harness(failure);
-    const frame = renderer.renderViewsFrame([1, 2], 1 / 60);
+    const { renderer, error, commits, aborts, observations } = harness(failure);
     const notifications = [];
     renderer.onFrameFinished.add((count) => notifications.push(count));
     if (failure === "none") {
-      assert.deepEqual(frame.next(), { done: true, value: true });
+      assert.equal(renderer.renderViewsFrame(observations, 1 / 60), true);
     } else {
       assert.throws(
-        () => frame.next(),
+        () => renderer.renderViewsFrame(observations, 1 / 60),
         (cause) => cause === error
       );
     }
@@ -95,13 +111,13 @@ test("multi-View frame counts actual submission and settles all observation hist
 });
 
 test("post-submit observer failure never rolls back or double-counts a multi-View frame", () => {
-  const { renderer, commits } = harness("none");
+  const { renderer, commits, observations } = harness("none");
   renderer.onFrameFinished = {
     send1() {
       throw new Error("observer");
     }
   };
-  assert.throws(() => renderer.renderViewsFrame([1, 2], 1 / 60).next(), /observer/);
+  assert.throws(() => renderer.renderViewsFrame(observations, 1 / 60), /observer/);
   assert.equal(renderer.frame_count, 1);
   assert.deepEqual(commits, [1, 2]);
 });

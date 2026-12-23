@@ -103,6 +103,7 @@ export class GraphicsContext {
   private imageTranscoderValue: Promise<ImageTextureTranscoder> | undefined;
   private imageTranscoderResolved: ImageTextureTranscoder | undefined;
   private readonly assetStoreOptions: Readonly<GpuAssetStoreOptions>;
+  private readonly pendingFrameUploads: Array<(command: GPUCommandContext) => void> = [];
   private timerIncrementValue = 0;
   private destroyed = false;
 
@@ -332,7 +333,32 @@ export class GraphicsContext {
     // exported static asset catalog is not a dependency of this device owner.
   }
 
+  /** Queues an upload task to execute inside the next coordinator frame submission.
+   * If that frame aborts before submit, the task is restored in order for retry. */
+  enqueueFrameUpload(task: (command: GPUCommandContext) => void): void {
+    if (this.destroyed) {
+      throw new Error("GraphicsContext is destroyed");
+    }
+    this.pendingFrameUploads.push(task);
+  }
+
   encodeFrameMaintenance(command: GPUCommandContext, sampleCollectionLimits = false): void {
+    if (this.pendingFrameUploads.length > 0) {
+      const drained = this.pendingFrameUploads.splice(0, this.pendingFrameUploads.length);
+      command.observeSubmission({
+        submitted: () => {},
+        aborted: () => {
+          if (!this.destroyed) {
+            this.pendingFrameUploads.unshift(...drained);
+          }
+        },
+        failed: () => {}
+      });
+      for (const task of drained) {
+        task(command);
+      }
+    }
+    this.impostorAtlas.prepareFrame(command);
     this.textures.update(command);
     this.bind_groups.update();
     this.increment_time();

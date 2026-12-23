@@ -239,6 +239,36 @@ try {
       capture.errors.push({ type: "console", message: message.text() });
     }
   });
+  const networkAudit = {
+    requests: 0,
+    range206: 0,
+    totalBytes: 0,
+    streamingRequests: 0,
+    streamingBytes: 0,
+    failedStatus: []
+  };
+  page.on("response", (res) => {
+    try {
+      const url = res.url();
+      const status = res.status();
+      const cl = Number(res.headers()["content-length"] ?? 0);
+      const bytes = Number.isFinite(cl) && cl > 0 ? cl : 0;
+      networkAudit.requests++;
+      if (status === 206) networkAudit.range206++;
+      if (status >= 400) networkAudit.failedStatus.push({ url, status });
+      networkAudit.totalBytes += bytes;
+      if (
+        url.endsWith(".oepack") ||
+        url.endsWith(".oelc") ||
+        url.endsWith(".bin") ||
+        url.includes("/cooked/") ||
+        url.includes("/shards/")
+      ) {
+        networkAudit.streamingRequests++;
+        networkAudit.streamingBytes += bytes;
+      }
+    } catch {}
+  });
   await page.addInitScript(installTrace);
   capture.viewport = [viewportWidth, viewportHeight];
   await page.setViewportSize({ width: viewportWidth, height: viewportHeight });
@@ -321,8 +351,31 @@ try {
     const report = window[global]?.report?.() ?? null;
     const load = report?.load ?? null;
     const { rendererInitialization, ...rest } = load ?? {};
-    return { trace: window.__psoTrace(), initialization: rendererInitialization ?? null, load: load ? rest : null };
+    const dt = window.rendererDevTools;
+    let r = null;
+    try { r = dt?.inspectRenderer?.() ?? null; } catch {}
+    const comps = rendererInitialization?.pipelines?.compilations ?? [];
+    const bakerJobs = comps.filter((c) => /ProceduralMaterialBaker|procedural.*bake/i.test(c.label ?? "")).length;
+    const transcoderJobs = comps.filter((c) => /ImageTextureTranscoder/i.test(c.label ?? "")).length;
+    const mem = r && typeof r.memoryEvidence === "function" ? r.memoryEvidence() : null;
+    const sub = r && typeof r.frameSubmissionEvidence === "function" ? r.frameSubmissionEvidence() : null;
+    return {
+      trace: window.__psoTrace(),
+      initialization: rendererInitialization ?? null,
+      load: load ? rest : null,
+      l2RuntimeAudit: {
+        bakerJobs,
+        transcoderJobs,
+        frameCount: r ? Number(r.frame_count ?? 0) : null,
+        frameSubmission: sub,
+        stagingOwnerBytes: mem?.owners?.GPUStagingBufferAllocator ?? null,
+        totalAllocatedBytes: mem?.allocatedBytes ?? null,
+        retiringBytes: mem?.retiringBytes ?? null,
+        peakAccountedBytes: mem?.accounting?.peakBytes ?? null
+      }
+    };
   }, spec.global);
+  capture.l2RuntimeAudit = { ...result.l2RuntimeAudit, network: networkAudit };
   capture.steadyStateObserverCheck = await page.evaluate(
     () =>
       new Promise((resolve) => {

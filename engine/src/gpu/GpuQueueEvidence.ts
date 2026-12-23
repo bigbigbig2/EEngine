@@ -16,7 +16,13 @@ const GPU_SUBMIT_OWNER_BY_LABEL = new Map<string, GpuSubmitOwnerKind>([
   ["Renderer/hidden-image-batch", "tool"],
   ["Renderer/GpuRenderWorld/multi-product-append", "tool"],
   ["Renderer/GpuRenderWorld/release-transaction", "tool"],
-  ["Renderer/View/release", "tool"]
+  ["Renderer/View/release", "tool"],
+  ["OctahedralImpostorBaker/bake", "tool"],
+  ["OctahedralImpostorBaker/upload-prebaked", "tool"],
+  ["OctahedralImpostorBaker/readback", "debug-readback"],
+  ["OctahedralImpostorAtlas/grow", "tool"],
+  ["OctahedralImpostorAtlas/canopy-volume", "tool"],
+  ["GpuRadiometryPass/read-diagnostics", "debug-readback"]
 ]);
 
 export function classifyGpuSubmitLabel(label: string): GpuSubmitOwnerKind | undefined {
@@ -30,6 +36,7 @@ interface QueueFacts {
   unknownTextureUploads: number;
   unknownSourceFootprints: number;
   readbackBytes: number;
+  submitsByKind: Record<GpuSubmitOwnerKind, number>;
 }
 const queueFacts = new WeakMap<GPUQueue, QueueFacts>();
 function facts(queue: GPUQueue): QueueFacts {
@@ -41,7 +48,14 @@ function facts(queue: GPUQueue): QueueFacts {
       sourceFootprintBytes: 0,
       unknownTextureUploads: 0,
       unknownSourceFootprints: 0,
-      readbackBytes: 0
+      readbackBytes: 0,
+      submitsByKind: {
+        "render-frame": 0,
+        "one-shot": 0,
+        tool: 0,
+        "debug-readback": 0,
+        recovery: 0
+      }
     };
     queueFacts.set(queue, value);
   }
@@ -49,18 +63,21 @@ function facts(queue: GPUQueue): QueueFacts {
 }
 /** Cumulative queue-owned facts, never attributed to a current/next frame. Stage 4 consumes observations. */
 export function gpuQueueFacts(queue: GPUQueue): Readonly<QueueFacts> {
-  return { ...facts(queue) };
+  const value = facts(queue);
+  return { ...value, submitsByKind: { ...value.submitsByKind } };
 }
 export function submitGpuCommands(
   device: GPUDevice,
   label: string,
   commands: readonly GPUCommandBuffer[]
 ): { serial: number; issuedAtHostMs: number } {
-  if (classifyGpuSubmitLabel(label) === undefined)
+  const kind = classifyGpuSubmitLabel(label);
+  if (kind === undefined)
     throw new Error("Unclassified GPU submit owner label '" + label + "'");
   const state = facts(device.queue);
   if (state.serial === Number.MAX_SAFE_INTEGER) throw new RangeError("Queue submission serial exhausted");
   device.queue.submit(commands);
+  state.submitsByKind[kind]++;
   return { serial: ++state.serial, issuedAtHostMs: performance.now() };
 }
 export function recordGpuReadback(device: GPUDevice, _label: string, bytes: number): void {

@@ -1,6 +1,7 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
+import { recordGpuReadback, submitGpuCommands, writeGpuBuffer } from "../../gpu/GpuQueueEvidence.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -268,6 +269,14 @@ export class GpuRadiometryPass {
   private holdUpwardAdaptation = false;
   private resetPending = true;
   private destroyed = false;
+  private diagnosticsRingEnabled = false;
+  private readonly diagnosticRing: Array<{ buffer: GPUBuffer; busy: boolean }> = [];
+  private readonly pendingFrameDiagnosticWaiters: Array<{
+    resolve: (value: ExposureDiagnostics) => void;
+    reject: (reason: unknown) => void;
+  }> = [];
+  private latestFrameDiagnostic: ExposureDiagnostics | null = null;
+  private static readonly MAX_DIAGNOSTIC_RING_SLOTS = 3;
   private policy: Readonly<ExposureSettings>;
   /** Policy snapshot of the prepared frame; both passes of one frame see the same one. */
   private active: Readonly<ExposureSettings>;
@@ -390,8 +399,10 @@ export class GpuRadiometryPass {
 
   /** Exposure roles survive color/TAA resets, resizing and camera cuts.
    * A cut uses normal metering/adaptation; only resetExposure requests a reset.
-   * `holdUpwardAdaptation` (Anchor A7) freezes upward adaptation during transient lightning flashes. */
-  prepareFrame(deltaTime = 1 / 60, holdUpwardAdaptation = false): void {
+   * `holdUpwardAdaptation` (Anchor A7) freezes upward adaptation during transient lightning flashes.
+   * When `command` is supplied, frame-tail diagnostic readback attaches ONLY when diagnostics are
+   * explicitly enabled or requested (strictly 0 extra copy / buffer / map / submit when off). */
+  prepareFrame(deltaTime = 1 / 60, holdUpwardAdaptation = false, command?: GPUCommandContext): void {
     if (this.destroyed || this.prepared) {
       throw new Error("GPU radiometry unavailable or already prepared");
     }
@@ -400,8 +411,58 @@ export class GpuRadiometryPass {
     this.deltaTime = Number.isFinite(deltaTime) ? Math.max(0, Math.min(1, deltaTime)) : 1 / 60;
     this.holdUpwardAdaptation = Boolean(holdUpwardAdaptation);
     if (this.resetPending) {
-      this.device.queue.writeBuffer(this.readBuffer(), 0, this.initialState);
+      if (command !== undefined) {
+        const slice = command.allocateStagingSlice(this.initialState, 4);
+        command.copyBufferToBuffer(slice.buffer, slice.offset, this.readBuffer(), 0, EXPOSURE_STATE_BYTES);
+      } else {
+        writeGpuBuffer(
+          this.device.queue,
+          "GpuRadiometryPass/reset",
+          this.readBuffer(),
+          0,
+          this.initialState
+        );
+      }
     }
+    if (command !== undefined && (this.diagnosticsRingEnabled || this.pendingFrameDiagnosticWaiters.length > 0)) {
+      command.onBeforeFinish.addOne((cmd: GPUCommandContext) => {
+        this.encodeFrameTailDiagnostics(cmd);
+      });
+    }
+  }
+
+  /** Enables or disables the frame-tail async diagnostic ring. Default false (zero copy/map/VRAM). */
+  setDiagnosticsRingEnabled(enabled: boolean): void {
+    if (this.destroyed) {
+      throw new Error("GPU radiometry is destroyed");
+    }
+    const next = Boolean(enabled);
+    if (this.diagnosticsRingEnabled === next) {
+      return;
+    }
+    this.diagnosticsRingEnabled = next;
+    if (!next) {
+      this.destroyIdleDiagnosticRingSlots();
+    }
+  }
+
+  get diagnosticsRingActive(): boolean {
+    return this.diagnosticsRingEnabled;
+  }
+
+  get latestDiagnostics(): ExposureDiagnostics | null {
+    return this.latestFrameDiagnostic;
+  }
+
+  /** Queues an async diagnostic snapshot to be captured at the tail of the next visible frame's
+   * coordinator submission (zero extra `queue.submit`, tagged on the frame's command diagnostics). */
+  requestFrameDiagnostics(): Promise<ExposureDiagnostics> {
+    if (this.destroyed) {
+      return Promise.reject(new Error("GPU radiometry is destroyed"));
+    }
+    return new Promise<ExposureDiagnostics>((resolve, reject) => {
+      this.pendingFrameDiagnosticWaiters.push({ resolve, reject });
+    });
   }
 
   resetExposure(): void {
@@ -514,11 +575,23 @@ export class GpuRadiometryPass {
     return values.buffer;
   }
 
-  /** Explicit one-shot diagnostic. One 32-byte copy/readback; never frame control.
-   * Returns the last submitted state; device loss propagates as a rejected promise. */
-  async readDiagnostics(): Promise<ExposureDiagnostics> {
+  /**
+   * Explicit GPU exposure diagnostic readback; never frame control.
+   * - When `command` is provided, encodes a 32-byte copy at `command.onBeforeFinish` inside the
+   *   active frame submission (zero extra `queue.submit`) and maps asynchronously after submit.
+   * - When omitted, executes a standalone classified `"GpuRadiometryPass/read-diagnostics"`
+   *   (`debug-readback`) submission and accounts readback bytes in `GpuQueueEvidence`.
+   */
+  async readDiagnostics(command?: GPUCommandContext): Promise<ExposureDiagnostics> {
     if (this.destroyed) {
       throw new Error("GPU radiometry is destroyed");
+    }
+    if (command !== undefined) {
+      return new Promise<ExposureDiagnostics>((resolve, reject) => {
+        command.onBeforeFinish.addOne((cmd: GPUCommandContext) => {
+          this.encodeFrameTailDiagnostics(cmd, { resolve, reject });
+        });
+      });
     }
     const historyValid = this.historyValid;
     const source = this.readBuffer();
@@ -529,29 +602,153 @@ export class GpuRadiometryPass {
     });
     this.accounting?.trackBuffer(staging, "GpuRadiometryPass", "readback");
     try {
-      const encoder = this.device.createCommandEncoder({ label: "Radiometry/one-shot diagnostic" });
+      const encoder = this.device.createCommandEncoder({ label: "GpuRadiometryPass/read-diagnostics" });
       encoder.copyBufferToBuffer(source, 0, staging, 0, EXPOSURE_STATE_BYTES);
-      this.device.queue.submit([encoder.finish()]);
+      recordGpuReadback(this.device, "GpuRadiometryPass/read-diagnostics", EXPOSURE_STATE_BYTES);
+      submitGpuCommands(this.device, "GpuRadiometryPass/read-diagnostics", [encoder.finish()]);
       await staging.mapAsync(GPUMapMode.READ);
       const v = new Float32Array(staging.getMappedRange());
-      return Object.freeze({
-        autoExposure: this.autoExposure,
-        historyValid,
-        exposure: v[0]!,
-        adaptedLuminance: v[1]!,
-        meteredLuminance: v[2]!,
-        adaptedLogLuminance: v[3]!,
-        targetLogLuminance: v[4]!,
-        highlightLuminance: v[5]!,
-        selectedSamples: v[6]!,
-        validSamples: v[7]!,
-        // P = key * 2^EV / L, so the applied EV is recoverable without a GPU word.
-        compensationEv: this.autoExposure ? Math.log2((v[0]! * v[1]!) / this.policy.keyValue) : 0
-      });
+      return this.unpackDiagnostics(v, historyValid);
     } finally {
       this.accounting?.destroyedPhysical(staging);
       staging.destroy();
     }
+  }
+
+  private unpackDiagnostics(v: Float32Array, historyValid: boolean): ExposureDiagnostics {
+    return Object.freeze({
+      autoExposure: this.autoExposure,
+      historyValid,
+      exposure: v[0]!,
+      adaptedLuminance: v[1]!,
+      meteredLuminance: v[2]!,
+      adaptedLogLuminance: v[3]!,
+      targetLogLuminance: v[4]!,
+      highlightLuminance: v[5]!,
+      selectedSamples: v[6]!,
+      validSamples: v[7]!,
+      // P = key * 2^EV / L, so the applied EV is recoverable without a GPU word.
+      compensationEv: this.autoExposure ? Math.log2((v[0]! * v[1]!) / this.policy.keyValue) : 0
+    });
+  }
+
+  private acquireDiagnosticRingSlot(
+    allowEphemeral: boolean
+  ): { slot: { buffer: GPUBuffer; busy: boolean }; ephemeral: boolean } | null {
+    for (const slot of this.diagnosticRing) {
+      if (!slot.busy) {
+        slot.busy = true;
+        return { slot, ephemeral: false };
+      }
+    }
+    if (this.diagnosticRing.length < GpuRadiometryPass.MAX_DIAGNOSTIC_RING_SLOTS) {
+      const buffer = this.device.createBuffer({
+        label: `Radiometry/frame-diagnostic-ring-${this.diagnosticRing.length}`,
+        size: EXPOSURE_STATE_BYTES,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+      });
+      this.accounting?.trackBuffer(buffer, "GpuRadiometryPass", "readback");
+      const slot = { buffer, busy: true };
+      this.diagnosticRing.push(slot);
+      return { slot, ephemeral: false };
+    }
+    if (!allowEphemeral) {
+      return null;
+    }
+    const buffer = this.device.createBuffer({
+      label: "Radiometry/frame-diagnostic-overflow",
+      size: EXPOSURE_STATE_BYTES,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+    });
+    this.accounting?.trackBuffer(buffer, "GpuRadiometryPass", "readback");
+    return { slot: { buffer, busy: true }, ephemeral: true };
+  }
+
+  private destroyIdleDiagnosticRingSlots(): void {
+    for (let i = this.diagnosticRing.length - 1; i >= 0; i--) {
+      const slot = this.diagnosticRing[i]!;
+      if (!slot.busy) {
+        this.diagnosticRing.splice(i, 1);
+        this.accounting?.destroyedPhysical(slot.buffer);
+        slot.buffer.destroy();
+      }
+    }
+  }
+
+  private encodeFrameTailDiagnostics(
+    command: GPUCommandContext,
+    directWaiter?: { resolve: (value: ExposureDiagnostics) => void; reject: (reason: unknown) => void }
+  ): void {
+    if (this.destroyed) {
+      directWaiter?.reject(new Error("GPU radiometry is destroyed"));
+      return;
+    }
+    const queuedWaiters =
+      this.pendingFrameDiagnosticWaiters.length > 0
+        ? this.pendingFrameDiagnosticWaiters.splice(0, this.pendingFrameDiagnosticWaiters.length)
+        : [];
+    const waiters = directWaiter ? [...queuedWaiters, directWaiter] : queuedWaiters;
+    if (!this.diagnosticsRingEnabled && waiters.length === 0) {
+      return;
+    }
+    const acquired = this.acquireDiagnosticRingSlot(waiters.length > 0);
+    if (acquired === null) {
+      return;
+    }
+    const { slot, ephemeral } = acquired;
+    const source = this.prepared && this.autoExposure ? this.writeBuffer() : this.readBuffer();
+    const historyValid = this.prepared ? true : this.historyValid;
+    command.recordReadback("GpuRadiometryPass/frame-diagnostics", EXPOSURE_STATE_BYTES);
+    recordGpuReadback(this.device, "GpuRadiometryPass/frame-diagnostics", EXPOSURE_STATE_BYTES);
+    command.copyBufferToBuffer(source, 0, slot.buffer, 0, EXPOSURE_STATE_BYTES);
+
+    const releaseSlot = (): void => {
+      slot.busy = false;
+      if (ephemeral || this.destroyed || !this.diagnosticsRingEnabled) {
+        const index = this.diagnosticRing.indexOf(slot);
+        if (index >= 0) {
+          this.diagnosticRing.splice(index, 1);
+        }
+        this.accounting?.destroyedPhysical(slot.buffer);
+        slot.buffer.destroy();
+      }
+    };
+
+    command.observeSubmission({
+      submitted: () => {
+        void slot.buffer
+          .mapAsync(GPUMapMode.READ)
+          .then(() => {
+            const view = new Float32Array(slot.buffer.getMappedRange());
+            const snapshot = this.unpackDiagnostics(view, historyValid);
+            slot.buffer.unmap();
+            this.latestFrameDiagnostic = snapshot;
+            for (const waiter of waiters) {
+              waiter.resolve(snapshot);
+            }
+          })
+          .catch((error: unknown) => {
+            for (const waiter of waiters) {
+              waiter.reject(error);
+            }
+          })
+          .finally(() => {
+            releaseSlot();
+          });
+      },
+      aborted: (cause) => {
+        releaseSlot();
+        if (queuedWaiters.length > 0 && !this.destroyed) {
+          this.pendingFrameDiagnosticWaiters.unshift(...queuedWaiters);
+        }
+        directWaiter?.reject(cause);
+      },
+      failed: (cause) => {
+        for (const waiter of waiters) {
+          waiter.reject(cause);
+        }
+      }
+    });
   }
 
   readBuffer(): GPUBuffer {
@@ -657,6 +854,12 @@ export class GpuRadiometryPass {
       return;
     }
     this.destroyed = true;
+    this.diagnosticsRingEnabled = false;
+    const destroyError = new Error("GPU radiometry is destroyed");
+    for (const waiter of this.pendingFrameDiagnosticWaiters.splice(0, this.pendingFrameDiagnosticWaiters.length)) {
+      waiter.reject(destroyError);
+    }
+    this.destroyIdleDiagnosticRingSlots();
     this.bindGroups.clear();
     for (const buffer of this.buffers) {
       this.accounting?.destroyedPhysical(buffer);

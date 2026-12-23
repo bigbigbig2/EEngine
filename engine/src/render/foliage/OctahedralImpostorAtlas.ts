@@ -1,4 +1,6 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { submitGpuCommands, writeGpuBuffer } from "../../gpu/GpuQueueEvidence.js";
 import { IMPOSTOR_META_STRIDE } from "../../shaders/foliage/octahedral_impostor.js";
 import {
   CANOPY_VOLUME_BYTES_PER_LAYER,
@@ -119,7 +121,13 @@ export class OctahedralImpostorAtlas {
   private canopyVolumeBuf: GPUBuffer | undefined;
   private canopyVolumeBytes = 0;
   private canopyVolumeDirty = false;
-  private readonly handles: ResourceHandle[] = [];
+  private readonly resourceHandles = new Map<GPUTexture | GPUBuffer, ResourceHandle>();
+  private readonly retiringResources = new Set<GPUTexture | GPUBuffer>();
+  private lastSubmittedFence: Promise<void> | undefined;
+  private pendingReservedLayers = 0;
+  private pendingGridSize: number | undefined;
+  private pendingCellSize: number | undefined;
+  private pendingFormat: OctahedralImpostorAtlasFormat | undefined;
   private geometryMapDirty = false;
   private destroyed = false;
 
@@ -133,7 +141,51 @@ export class OctahedralImpostorAtlas {
   }
 
   get hasLayers(): boolean {
-    return this.layers.length > 0;
+    return this.layers.length + this.pendingReservedLayers > 0;
+  }
+
+  /** Current allocated 2D-array layer capacity (0 before first allocation). */
+  get capacity(): number {
+    return this.layerCapacity;
+  }
+
+  /** Number of replaced GPU resources still waiting on an in-flight completion fence. */
+  get retiringResourceCount(): number {
+    return this.retiringResources.size;
+  }
+
+  /** Tracks the latest submission fence known to reference this atlas's GPU resources. */
+  noteSubmittedFence(fence: Promise<void>): void {
+    const settled = fence.then(
+      () => undefined,
+      () => undefined
+    );
+    this.lastSubmittedFence =
+      this.lastSubmittedFence !== undefined
+        ? Promise.allSettled([this.lastSubmittedFence, settled]).then(() => undefined)
+        : settled;
+  }
+
+  /**
+   * Frame-start hook invoked from `GraphicsContext.encodeFrameMaintenance(command)`.
+   * Records the frame's completion fence for retirement safety and rebuilds any dirty
+   * geometry-to-layer / canopy volume table directly inside `command` (zero private submit).
+   */
+  prepareFrame(command: GPUCommandContext): void {
+    if (this.destroyed || this.layers.length === 0) {
+      return;
+    }
+    command.observeSubmission({
+      submitted: (fence) => this.noteSubmittedFence(fence),
+      aborted: () => {},
+      failed: () => {}
+    });
+    if (this.geometryToLayerBuffer === undefined) {
+      this.syncGeometryLayerMapping(16, new Map(), command);
+    }
+    if (this.canopyVoxelStore !== undefined && (this.canopyVolumeBuf === undefined || this.canopyVolumeDirty)) {
+      this.rebuildCanopyVolumeBuffer(command);
+    }
   }
 
   get currentAtlasSize(): number {
@@ -180,13 +232,17 @@ export class OctahedralImpostorAtlas {
 
   /**
    * Ensures the atlas texture arrays and canopy voxel store have capacity for `requiredLayers`
-   * with the requested `(gridSize, cellSize)` layout.
+   * with the requested `(gridSize, cellSize)` layout. When `command` is provided, any array
+   * growth copies encode directly into `command` (zero private `queue.submit`), old resources
+   * retire strictly behind `command`'s completion fence (plus any earlier tracked frame fence),
+   * and an aborted command rolls back to the previous live generation without destroying it.
    */
   ensureLayerCapacity(
     requiredLayers: number,
     gridSize = this.gridSize,
     cellSize = this.cellSize,
-    preferredFormat?: OctahedralImpostorAtlasFormat
+    preferredFormat?: OctahedralImpostorAtlasFormat,
+    command?: GPUCommandContext
   ): {
     readonly albedoAlpha: GPUTexture;
     readonly normalDepth: GPUTexture;
@@ -224,7 +280,7 @@ export class OctahedralImpostorAtlas {
       this.atlasSize = requestedSize;
       this.mipCount = mipLevelCount(this.atlasSize, this.cellSize);
       this.format = preferredFormat ?? "rgba8unorm";
-      this.allocateArrays(Math.max(4, requiredLayers));
+      this.allocateArrays(Math.max(4, requiredLayers), command);
     } else if (requestedSize !== this.atlasSize || gridSize !== this.gridSize) {
       throw new RangeError(
         `OctahedralImpostorAtlas already initialized at ${this.gridSize}x${this.gridSize} (${this.atlasSize}px); cannot mix ${gridSize}x${gridSize} (${requestedSize}px) in the same array`
@@ -234,7 +290,7 @@ export class OctahedralImpostorAtlas {
         this.device.limits.maxTextureArrayLayers,
         Math.max(requiredLayers, this.layerCapacity * 2)
       );
-      this.growArrays(nextCap);
+      this.growArrays(nextCap, command);
     }
 
     return {
@@ -249,10 +305,121 @@ export class OctahedralImpostorAtlas {
     };
   }
 
+  /**
+   * Reserves immutable handles for a deferred in-frame upload without allocating or
+   * mutating GPU textures until the coordinator's next frame executes.
+   */
+  reservePendingLayers(
+    entries: readonly Omit<OctahedralImpostorHandle, "layerIndex" | "mipCount">[],
+    gridSize: number,
+    cellSize: number,
+    preferredFormat: OctahedralImpostorAtlasFormat
+  ): readonly OctahedralImpostorHandle[] {
+    if (this.destroyed) {
+      throw new Error("OctahedralImpostorAtlas is destroyed");
+    }
+    if (entries.length === 0) {
+      return [];
+    }
+    if (!Number.isInteger(gridSize) || gridSize < 2 || gridSize > 32) {
+      throw new RangeError(`Impostor gridSize must be an integer in [2, 32]; got ${gridSize}`);
+    }
+    if (!Number.isInteger(cellSize) || cellSize < 16 || (cellSize & (cellSize - 1)) !== 0) {
+      throw new RangeError(`Impostor cellSize must be a power of two >= 16; got ${cellSize}`);
+    }
+    const requestedSize = gridSize * cellSize;
+    if (requestedSize > this.device.limits.maxTextureDimension2D) {
+      throw new RangeError(
+        `Impostor atlas size ${requestedSize} exceeds device maxTextureDimension2D (${this.device.limits.maxTextureDimension2D})`
+      );
+    }
+    const baseLayer = this.layers.length + this.pendingReservedLayers;
+    const requiredLayers = baseLayer + entries.length;
+    if (requiredLayers > this.device.limits.maxTextureArrayLayers) {
+      throw new RangeError(
+        `Impostor layer count ${requiredLayers} exceeds device maxTextureArrayLayers (${this.device.limits.maxTextureArrayLayers})`
+      );
+    }
+    if (this.albedoAlphaTex !== undefined) {
+      if (requestedSize !== this.atlasSize || gridSize !== this.gridSize) {
+        throw new RangeError(
+          `OctahedralImpostorAtlas already initialized at ${this.gridSize}x${this.gridSize} (${this.atlasSize}px); cannot mix ${gridSize}x${gridSize} (${requestedSize}px) in the same array`
+        );
+      }
+    } else if (this.pendingReservedLayers > 0) {
+      if (gridSize !== this.pendingGridSize || cellSize !== this.pendingCellSize) {
+        throw new RangeError(
+          `OctahedralImpostorAtlas already has pending layers at ${this.pendingGridSize}x${this.pendingGridSize} (${this.pendingCellSize}px); cannot mix ${gridSize}x${gridSize} (${cellSize}px)`
+        );
+      }
+    } else {
+      this.pendingGridSize = gridSize;
+      this.pendingCellSize = cellSize;
+      this.pendingFormat = preferredFormat;
+    }
+    const resolvedMipCount =
+      this.albedoAlphaTex !== undefined ? this.mipCount : mipLevelCount(requestedSize, cellSize);
+    const handles: OctahedralImpostorHandle[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      handles.push(
+        Object.freeze({
+          ...entry,
+          gridSize,
+          cellSize,
+          mipCount: resolvedMipCount,
+          layerIndex: baseLayer + i,
+          center: Object.freeze([...entry.center] as [number, number, number]),
+          subsurfaceColor: Object.freeze([...entry.subsurfaceColor] as [number, number, number])
+        })
+      );
+    }
+    this.pendingReservedLayers += handles.length;
+    return handles;
+  }
+
+  /** Commits a previously reserved handle into `this.layers` inside `command` (rolls back on abort). */
+  commitReservedLayer(handle: OctahedralImpostorHandle, command: GPUCommandContext): void {
+    if (this.destroyed) {
+      throw new Error("OctahedralImpostorAtlas is destroyed");
+    }
+    if (handle.layerIndex !== this.layers.length) {
+      throw new RangeError(
+        `Reserved impostor layer ${handle.layerIndex} committed out of order (expected ${this.layers.length})`
+      );
+    }
+    const prevDirty = this.canopyVolumeDirty;
+    this.layers.push(handle);
+    this.pendingReservedLayers = Math.max(0, this.pendingReservedLayers - 1);
+    if (this.pendingReservedLayers === 0) {
+      this.pendingGridSize = undefined;
+      this.pendingCellSize = undefined;
+      this.pendingFormat = undefined;
+    }
+    this.uploadLayerMeta(handle, command);
+    this.canopyVolumeDirty = true;
+    command.observeSubmission({
+      submitted: () => {},
+      aborted: () => {
+        if (this.layers[handle.layerIndex] === handle) {
+          this.layers.length = handle.layerIndex;
+          this.pendingReservedLayers++;
+          this.canopyVolumeDirty = prevDirty;
+        }
+      },
+      failed: () => {}
+    });
+  }
+
   /** Allocates the next layer index and writes its 64-byte GPU metadata entry. */
-  registerLayer(entry: Omit<OctahedralImpostorHandle, "layerIndex">): OctahedralImpostorHandle {
+  registerLayer(
+    entry: Omit<OctahedralImpostorHandle, "layerIndex">,
+    command?: GPUCommandContext,
+    preferredFormat?: OctahedralImpostorAtlasFormat
+  ): OctahedralImpostorHandle {
     const layerIndex = this.layers.length;
-    this.ensureLayerCapacity(layerIndex + 1, entry.gridSize, entry.cellSize);
+    this.ensureLayerCapacity(layerIndex + 1, entry.gridSize, entry.cellSize, preferredFormat, command);
+    const prevDirty = this.canopyVolumeDirty;
     const handle: OctahedralImpostorHandle = Object.freeze({
       ...entry,
       mipCount: this.mipCount,
@@ -261,19 +428,45 @@ export class OctahedralImpostorAtlas {
       subsurfaceColor: Object.freeze([...entry.subsurfaceColor] as [number, number, number])
     });
     this.layers.push(handle);
-    this.uploadLayerMeta(handle);
+    this.uploadLayerMeta(handle, command);
     this.canopyVolumeDirty = true;
+    if (command !== undefined) {
+      command.observeSubmission({
+        submitted: () => {},
+        aborted: () => {
+          if (this.layers[layerIndex] === handle) {
+            this.layers.length = layerIndex;
+            this.canopyVolumeDirty = prevDirty;
+          }
+        },
+        failed: () => {}
+      });
+    }
     return handle;
   }
 
   /** Refreshes the 64-byte GPU metadata entry for an existing layer handle. */
-  updateLayerMeta(entry: OctahedralImpostorHandle): void {
+  updateLayerMeta(entry: OctahedralImpostorHandle, command?: GPUCommandContext): void {
     if (this.destroyed || entry.layerIndex < 0 || entry.layerIndex >= this.layers.length) {
       return;
     }
+    const prev = this.layers[entry.layerIndex]!;
+    const prevDirty = this.canopyVolumeDirty;
     this.layers[entry.layerIndex] = entry;
-    this.uploadLayerMeta(entry);
+    this.uploadLayerMeta(entry, command);
     this.canopyVolumeDirty = true;
+    if (command !== undefined) {
+      command.observeSubmission({
+        submitted: () => {},
+        aborted: () => {
+          if (this.layers[entry.layerIndex] === entry) {
+            this.layers[entry.layerIndex] = prev;
+            this.canopyVolumeDirty = prevDirty;
+          }
+        },
+        failed: () => {}
+      });
+    }
   }
 
   getLayer(layerIndex: number): OctahedralImpostorHandle | undefined {
@@ -314,13 +507,20 @@ export class OctahedralImpostorAtlas {
   }
 
   /** Updates the `geometry_record_index -> impostorLayerIndex` lookup table (4 B/asset). */
-  syncGeometryLayerMapping(assetCount: number, mapping: ReadonlyMap<number, number>): void {
+  syncGeometryLayerMapping(
+    assetCount: number,
+    mapping: ReadonlyMap<number, number>,
+    command?: GPUCommandContext
+  ): void {
     if (this.destroyed) {
       return;
     }
     const needed = Math.max(4, assetCount);
     let resized = false;
     if (needed > this.geometryToLayerCapacity || this.geometryToLayerBuffer === undefined) {
+      const oldBuf = this.geometryToLayerBuffer;
+      const oldCap = this.geometryToLayerCapacity;
+      const oldCpu = this.geometryToLayerCpu;
       const nextCap = Math.max(needed, this.geometryToLayerCapacity * 2, 16);
       const nextCpu = new Int32Array(nextCap);
       nextCpu.fill(-1);
@@ -329,14 +529,15 @@ export class OctahedralImpostorAtlas {
       }
       this.geometryToLayerCpu = nextCpu;
       this.geometryToLayerCapacity = nextCap;
-      this.geometryToLayerBuffer?.destroy();
       const bytes = nextCap * 4;
-      this.geometryToLayerBuffer = this.device.createBuffer({
+      const nextBuf = this.device.createBuffer({
         label: "OctahedralImpostorAtlas/geometryToLayer",
         size: bytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       });
-      this.handles.push(
+      this.geometryToLayerBuffer = nextBuf;
+      this.trackResource(
+        nextBuf,
         this.accounting.created(
           {
             kind: "buffer",
@@ -345,9 +546,36 @@ export class OctahedralImpostorAtlas {
             bytes,
             label: "OctahedralImpostorAtlas/geometryToLayer"
           },
-          this.geometryToLayerBuffer
+          nextBuf
         )
       );
+      if (command !== undefined) {
+        command.observeSubmission({
+          submitted: (fence) => {
+            if (oldBuf !== undefined) {
+              const gate = this.chainFence(fence);
+              this.retireResourcesAfterFence([oldBuf], gate);
+            }
+            this.noteSubmittedFence(fence);
+          },
+          aborted: () => {
+            if (this.geometryToLayerBuffer === nextBuf) {
+              this.geometryToLayerBuffer = oldBuf;
+              this.geometryToLayerCapacity = oldCap;
+              this.geometryToLayerCpu = oldCpu;
+              this.geometryMapDirty = true;
+            }
+            this.destroyTracked(nextBuf);
+          },
+          failed: () => {}
+        });
+      } else if (oldBuf !== undefined) {
+        const drain =
+          typeof this.device.queue.onSubmittedWorkDone === "function"
+            ? this.device.queue.onSubmittedWorkDone()
+            : Promise.resolve();
+        this.retireResourcesAfterFence([oldBuf], this.chainFence(drain));
+      }
       resized = true;
     }
 
@@ -360,27 +588,49 @@ export class OctahedralImpostorAtlas {
       }
     }
     if (changed || this.geometryMapDirty) {
-      this.device.queue.writeBuffer(
-        this.geometryToLayerBuffer!,
-        0,
-        this.geometryToLayerCpu.buffer,
-        this.geometryToLayerCpu.byteOffset,
-        this.geometryToLayerCpu.byteLength
-      );
+      if (command !== undefined) {
+        const slice = command.allocateStagingSlice(this.geometryToLayerCpu, 4);
+        command.copyBufferToBuffer(
+          slice.buffer,
+          slice.offset,
+          this.geometryToLayerBuffer!,
+          0,
+          this.geometryToLayerCpu.byteLength
+        );
+      } else {
+        writeGpuBuffer(
+          this.device.queue,
+          "OctahedralImpostorAtlas/geometryToLayer",
+          this.geometryToLayerBuffer!,
+          0,
+          this.geometryToLayerCpu.buffer,
+          this.geometryToLayerCpu.byteOffset,
+          this.geometryToLayerCpu.byteLength
+        );
+      }
       this.geometryMapDirty = false;
       this.canopyVolumeDirty = true;
+    }
+    if (command !== undefined && this.layers.length > 0 && this.canopyVoxelStore !== undefined && this.canopyVolumeDirty) {
+      this.rebuildCanopyVolumeBuffer(command);
     }
   }
 
   /**
    * Rebuilds the single packed `canopyVolumeBuffer` consumed by NativeSurface at
-   * Group 1 `@binding(25)`. If `encoder` is supplied, encodes the GPU voxel copy into
-   * the caller's command buffer (zero extra submit); otherwise submits immediately.
+   * Group 1 `@binding(25)`. When `target` is a `GPUCommandContext`, prefix upload and voxel
+   * copy both encode transactionally inside the caller's command (zero private submit, fence-safe
+   * old-buffer retirement, abort rollback). Standalone calls without an encoder submit under
+   * the classified `"OctahedralImpostorAtlas/canopy-volume"` tool owner.
    */
-  rebuildCanopyVolumeBuffer(encoder?: GPUCommandEncoder): void {
+  rebuildCanopyVolumeBuffer(target?: GPUCommandContext | GPUCommandEncoder): void {
     if (this.destroyed || this.layers.length === 0 || this.canopyVoxelStore === undefined) {
       return;
     }
+    const command = isCommandContext(target) ? target : undefined;
+    const externalEncoder: GPUCommandEncoder | undefined = command
+      ? command.gpu_encoder
+      : (target as GPUCommandEncoder | undefined);
     const layerCount = this.layers.length;
     const geomMapCount = Math.max(this.geometryToLayerCapacity, 16);
     const prefixWords = CANOPY_VOLUME_HEADER_WORDS + geomMapCount + layerCount * 4;
@@ -389,14 +639,17 @@ export class OctahedralImpostorAtlas {
 
     if (this.canopyVolumeBuf === undefined || totalBytes > this.canopyVolumeBytes) {
       const oldBuf = this.canopyVolumeBuf;
+      const oldBytes = this.canopyVolumeBytes;
       const allocBytes = Math.max(totalBytes, this.canopyVolumeBytes * 2);
-      this.canopyVolumeBuf = this.device.createBuffer({
+      const nextBuf = this.device.createBuffer({
         label: "OctahedralImpostorAtlas/canopyVolumePacked",
         size: allocBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       });
+      this.canopyVolumeBuf = nextBuf;
       this.canopyVolumeBytes = allocBytes;
-      this.handles.push(
+      this.trackResource(
+        nextBuf,
         this.accounting.created(
           {
             kind: "buffer",
@@ -405,15 +658,33 @@ export class OctahedralImpostorAtlas {
             bytes: allocBytes,
             label: "OctahedralImpostorAtlas/canopyVolumePacked"
           },
-          this.canopyVolumeBuf
+          nextBuf
         )
       );
-      if (oldBuf !== undefined) {
-        if (typeof this.device.queue.onSubmittedWorkDone === "function") {
-          void this.device.queue.onSubmittedWorkDone().finally(() => oldBuf.destroy());
-        } else {
-          oldBuf.destroy();
-        }
+      if (command !== undefined) {
+        command.observeSubmission({
+          submitted: (fence) => {
+            if (oldBuf !== undefined) {
+              this.retireResourcesAfterFence([oldBuf], this.chainFence(fence));
+            }
+            this.noteSubmittedFence(fence);
+          },
+          aborted: () => {
+            if (this.canopyVolumeBuf === nextBuf) {
+              this.canopyVolumeBuf = oldBuf;
+              this.canopyVolumeBytes = oldBytes;
+              this.canopyVolumeDirty = true;
+            }
+            this.destroyTracked(nextBuf);
+          },
+          failed: () => {}
+        });
+      } else if (oldBuf !== undefined) {
+        const drain =
+          typeof this.device.queue.onSubmittedWorkDone === "function"
+            ? this.device.queue.onSubmittedWorkDone()
+            : Promise.resolve();
+        this.retireResourcesAfterFence([oldBuf], this.chainFence(drain));
       }
     }
 
@@ -442,7 +713,31 @@ export class OctahedralImpostorAtlas {
       prefixF32[off + 3] = layer.radius;
     }
 
-    this.device.queue.writeBuffer(
+    if (command !== undefined) {
+      const slice = command.allocateStagingSlice(prefixU32, 4);
+      command.copyBufferToBuffer(slice.buffer, slice.offset, this.canopyVolumeBuf, 0, prefixU32.byteLength);
+      command.copyBufferToBuffer(
+        this.canopyVoxelStore,
+        0,
+        this.canopyVolumeBuf,
+        prefixWords * 4,
+        voxelWords * 4
+      );
+      const prevDirty = this.canopyVolumeDirty;
+      this.canopyVolumeDirty = false;
+      command.observeSubmission({
+        submitted: () => {},
+        aborted: () => {
+          this.canopyVolumeDirty = prevDirty || true;
+        },
+        failed: () => {}
+      });
+      return;
+    }
+
+    writeGpuBuffer(
+      this.device.queue,
+      "OctahedralImpostorAtlas/canopyVolumePrefix",
       this.canopyVolumeBuf,
       0,
       prefixU32.buffer,
@@ -450,11 +745,11 @@ export class OctahedralImpostorAtlas {
       prefixU32.byteLength
     );
 
-    const ownEncoder = encoder === undefined;
+    const ownEncoder = externalEncoder === undefined;
     const enc =
-      encoder ??
+      externalEncoder ??
       this.device.createCommandEncoder({
-        label: "OctahedralImpostorAtlas/rebuildCanopyVolume"
+        label: "OctahedralImpostorAtlas/canopy-volume"
       });
     enc.copyBufferToBuffer(
       this.canopyVoxelStore,
@@ -464,7 +759,10 @@ export class OctahedralImpostorAtlas {
       voxelWords * 4
     );
     if (ownEncoder) {
-      this.device.queue.submit([enc.finish()]);
+      submitGpuCommands(this.device, "OctahedralImpostorAtlas/canopy-volume", [enc.finish()]);
+      if (typeof this.device.queue.onSubmittedWorkDone === "function") {
+        this.noteSubmittedFence(this.device.queue.onSubmittedWorkDone());
+      }
     }
     this.canopyVolumeDirty = false;
   }
@@ -497,19 +795,26 @@ export class OctahedralImpostorAtlas {
       return;
     }
     this.destroyed = true;
-    this.albedoAlphaTex?.destroy();
-    this.normalDepthTex?.destroy();
-    this.ormSssTex?.destroy();
-    this.canopyVisTex?.destroy();
-    this.metaBuffer?.destroy();
-    this.geometryToLayerBuffer?.destroy();
-    this.canopyVoxelStore?.destroy();
-    this.canopyVolumeBuf?.destroy();
-    for (const handle of this.handles) {
-      this.accounting.destroyed(handle);
+    const active: Array<GPUTexture | GPUBuffer | undefined> = [
+      this.albedoAlphaTex,
+      this.normalDepthTex,
+      this.ormSssTex,
+      this.canopyVisTex,
+      this.metaBuffer,
+      this.geometryToLayerBuffer,
+      this.canopyVoxelStore,
+      this.canopyVolumeBuf
+    ];
+    for (const resource of active) {
+      if (resource !== undefined && !this.retiringResources.has(resource)) {
+        this.destroyTracked(resource);
+      }
     }
-    this.handles.length = 0;
     this.layers.length = 0;
+    this.pendingReservedLayers = 0;
+    this.pendingGridSize = undefined;
+    this.pendingCellSize = undefined;
+    this.pendingFormat = undefined;
     this.albedoAlphaTex = undefined;
     this.normalDepthTex = undefined;
     this.ormSssTex = undefined;
@@ -529,6 +834,51 @@ export class OctahedralImpostorAtlas {
     this.geometryToLayerCapacity = 0;
   }
 
+  private trackResource(resource: GPUTexture | GPUBuffer, handle: ResourceHandle): void {
+    this.resourceHandles.set(resource, handle);
+  }
+
+  private destroyTracked(resource: GPUTexture | GPUBuffer): void {
+    this.retiringResources.delete(resource);
+    const handle = this.resourceHandles.get(resource);
+    if (handle !== undefined) {
+      this.resourceHandles.delete(resource);
+      this.accounting.destroyed(handle);
+    }
+    resource.destroy();
+  }
+
+  private chainFence(fence: Promise<void>): Promise<void> {
+    const settled = fence.then(
+      () => undefined,
+      () => undefined
+    );
+    return this.lastSubmittedFence !== undefined
+      ? Promise.allSettled([this.lastSubmittedFence, settled]).then(() => undefined)
+      : settled;
+  }
+
+  private retireResourcesAfterFence(
+    resources: readonly (GPUTexture | GPUBuffer)[],
+    fence: Promise<void>
+  ): void {
+    for (const res of resources) {
+      this.retiringResources.add(res);
+      const handle = this.resourceHandles.get(res);
+      if (handle !== undefined) {
+        this.accounting.setRetired(handle, true);
+      }
+    }
+    const finish = (): void => {
+      for (const res of resources) {
+        if (this.resourceHandles.has(res) || this.retiringResources.has(res)) {
+          this.destroyTracked(res);
+        }
+      }
+    };
+    void fence.then(finish, finish);
+  }
+
   private createArrayTexture(label: string, layers: number): GPUTexture {
     const tex = this.device.createTexture({
       label,
@@ -538,7 +888,8 @@ export class OctahedralImpostorAtlas {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
     });
     const bytes = textureArrayBytes(this.atlasSize, layers, this.mipCount, this.format);
-    this.handles.push(
+    this.trackResource(
+      tex,
       this.accounting.created(
         {
           kind: "texture",
@@ -560,7 +911,8 @@ export class OctahedralImpostorAtlas {
       size: bytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     });
-    this.handles.push(
+    this.trackResource(
+      buf,
       this.accounting.created(
         {
           kind: "buffer",
@@ -575,13 +927,43 @@ export class OctahedralImpostorAtlas {
     return buf;
   }
 
-  private allocateArrays(layers: number): void {
+  private createMetaBuffer(layers: number): GPUBuffer {
+    const metaBytes = layers * IMPOSTOR_META_STRIDE;
+    const buf = this.device.createBuffer({
+      label: "OctahedralImpostorAtlas/meta",
+      size: metaBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    });
+    this.trackResource(
+      buf,
+      this.accounting.created(
+        {
+          kind: "buffer",
+          category: "resident",
+          owner: "OctahedralImpostorAtlas",
+          bytes: metaBytes,
+          label: "OctahedralImpostorAtlas/meta"
+        },
+        buf
+      )
+    );
+    return buf;
+  }
+
+  private allocateArrays(layers: number, command?: GPUCommandContext): void {
     this.layerCapacity = layers;
-    this.albedoAlphaTex = this.createArrayTexture("OctahedralImpostorAtlas/albedoAlpha", layers);
-    this.normalDepthTex = this.createArrayTexture("OctahedralImpostorAtlas/normalDepth", layers);
-    this.ormSssTex = this.createArrayTexture("OctahedralImpostorAtlas/ormSss", layers);
-    this.canopyVisTex = this.createArrayTexture("OctahedralImpostorAtlas/canopyVis", layers);
-    this.canopyVoxelStore = this.createVoxelStore(layers);
+    const alb = this.createArrayTexture("OctahedralImpostorAtlas/albedoAlpha", layers);
+    const nd = this.createArrayTexture("OctahedralImpostorAtlas/normalDepth", layers);
+    const orm = this.createArrayTexture("OctahedralImpostorAtlas/ormSss", layers);
+    const vis = this.createArrayTexture("OctahedralImpostorAtlas/canopyVis", layers);
+    const voxels = this.createVoxelStore(layers);
+    const meta = this.createMetaBuffer(layers);
+    this.albedoAlphaTex = alb;
+    this.normalDepthTex = nd;
+    this.ormSssTex = orm;
+    this.canopyVisTex = vis;
+    this.canopyVoxelStore = voxels;
+    this.metaBuffer = meta;
     this.refreshViews();
     this.sampler ??= this.device.createSampler({
       label: "OctahedralImpostorAtlas/linearClamp",
@@ -591,27 +973,33 @@ export class OctahedralImpostorAtlas {
       magFilter: "linear",
       mipmapFilter: "linear"
     });
-    const metaBytes = layers * IMPOSTOR_META_STRIDE;
-    this.metaBuffer = this.device.createBuffer({
-      label: "OctahedralImpostorAtlas/meta",
-      size: metaBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    });
-    this.handles.push(
-      this.accounting.created(
-        {
-          kind: "buffer",
-          category: "resident",
-          owner: "OctahedralImpostorAtlas",
-          bytes: metaBytes,
-          label: "OctahedralImpostorAtlas/meta"
+    if (command !== undefined) {
+      command.observeSubmission({
+        submitted: (fence) => this.noteSubmittedFence(fence),
+        aborted: () => {
+          if (this.albedoAlphaTex === alb) {
+            this.albedoAlphaTex = undefined;
+            this.normalDepthTex = undefined;
+            this.ormSssTex = undefined;
+            this.canopyVisTex = undefined;
+            this.canopyVoxelStore = undefined;
+            this.metaBuffer = undefined;
+            this.albedoAlphaView = undefined;
+            this.normalDepthView = undefined;
+            this.ormSssView = undefined;
+            this.canopyVisView = undefined;
+            this.layerCapacity = 0;
+          }
+          for (const res of [alb, nd, orm, vis, voxels, meta]) {
+            this.destroyTracked(res);
+          }
         },
-        this.metaBuffer
-      )
-    );
+        failed: () => {}
+      });
+    }
   }
 
-  private growArrays(nextLayers: number): void {
+  private growArrays(nextLayers: number, command?: GPUCommandContext): void {
     const oldLayers = this.layerCapacity;
     const oldAlb = this.albedoAlphaTex!;
     const oldNd = this.normalDepthTex!;
@@ -619,14 +1007,19 @@ export class OctahedralImpostorAtlas {
     const oldVis = this.canopyVisTex!;
     const oldVoxels = this.canopyVoxelStore!;
     const oldMeta = this.metaBuffer!;
+    const oldDirty = this.canopyVolumeDirty;
 
     const nextAlb = this.createArrayTexture("OctahedralImpostorAtlas/albedoAlpha", nextLayers);
     const nextNd = this.createArrayTexture("OctahedralImpostorAtlas/normalDepth", nextLayers);
     const nextOrm = this.createArrayTexture("OctahedralImpostorAtlas/ormSss", nextLayers);
     const nextVis = this.createArrayTexture("OctahedralImpostorAtlas/canopyVis", nextLayers);
     const nextVoxels = this.createVoxelStore(nextLayers);
+    const nextMeta = this.createMetaBuffer(nextLayers);
 
-    const enc = this.device.createCommandEncoder({ label: "OctahedralImpostorAtlas/grow" });
+    const enc =
+      command !== undefined
+        ? command.gpu_encoder
+        : this.device.createCommandEncoder({ label: "OctahedralImpostorAtlas/grow" });
     let dim = this.atlasSize;
     for (let mip = 0; mip < this.mipCount; mip++) {
       enc.copyTextureToTexture({ texture: oldAlb, mipLevel: mip }, { texture: nextAlb, mipLevel: mip }, [
@@ -652,19 +1045,8 @@ export class OctahedralImpostorAtlas {
       dim = Math.max(1, dim >> 1);
     }
     enc.copyBufferToBuffer(oldVoxels, 0, nextVoxels, 0, oldLayers * CANOPY_VOLUME_BYTES_PER_LAYER);
-    this.device.queue.submit([enc.finish()]);
-    const retireOld = () => {
-      oldAlb.destroy();
-      oldNd.destroy();
-      oldOrm.destroy();
-      oldVis.destroy();
-      oldVoxels.destroy();
-      oldMeta.destroy();
-    };
-    if (typeof this.device.queue.onSubmittedWorkDone === "function") {
-      void this.device.queue.onSubmittedWorkDone().finally(retireOld);
-    } else {
-      retireOld();
+    if (this.layers.length > 0) {
+      enc.copyBufferToBuffer(oldMeta, 0, nextMeta, 0, this.layers.length * IMPOSTOR_META_STRIDE);
     }
 
     this.layerCapacity = nextLayers;
@@ -673,30 +1055,55 @@ export class OctahedralImpostorAtlas {
     this.ormSssTex = nextOrm;
     this.canopyVisTex = nextVis;
     this.canopyVoxelStore = nextVoxels;
+    this.metaBuffer = nextMeta;
     this.refreshViews();
-
-    const metaBytes = nextLayers * IMPOSTOR_META_STRIDE;
-    this.metaBuffer = this.device.createBuffer({
-      label: "OctahedralImpostorAtlas/meta",
-      size: metaBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    });
-    this.handles.push(
-      this.accounting.created(
-        {
-          kind: "buffer",
-          category: "resident",
-          owner: "OctahedralImpostorAtlas",
-          bytes: metaBytes,
-          label: "OctahedralImpostorAtlas/meta"
-        },
-        this.metaBuffer
-      )
-    );
-    for (const layer of this.layers) {
-      this.uploadLayerMeta(layer);
-    }
     this.canopyVolumeDirty = true;
+
+    const oldResources: readonly (GPUTexture | GPUBuffer)[] = [
+      oldAlb,
+      oldNd,
+      oldOrm,
+      oldVis,
+      oldVoxels,
+      oldMeta
+    ];
+
+    if (command !== undefined) {
+      command.observeSubmission({
+        submitted: (fence) => {
+          const gate = this.chainFence(fence);
+          this.noteSubmittedFence(fence);
+          this.retireResourcesAfterFence(oldResources, gate);
+        },
+        aborted: () => {
+          if (this.albedoAlphaTex === nextAlb) {
+            this.layerCapacity = oldLayers;
+            this.albedoAlphaTex = oldAlb;
+            this.normalDepthTex = oldNd;
+            this.ormSssTex = oldOrm;
+            this.canopyVisTex = oldVis;
+            this.canopyVoxelStore = oldVoxels;
+            this.metaBuffer = oldMeta;
+            this.canopyVolumeDirty = oldDirty;
+            this.refreshViews();
+          }
+          for (const res of [nextAlb, nextNd, nextOrm, nextVis, nextVoxels, nextMeta]) {
+            this.destroyTracked(res);
+          }
+        },
+        failed: () => {}
+      });
+      return;
+    }
+
+    submitGpuCommands(this.device, "OctahedralImpostorAtlas/grow", [enc.finish()]);
+    const submitFence =
+      typeof this.device.queue.onSubmittedWorkDone === "function"
+        ? this.device.queue.onSubmittedWorkDone()
+        : Promise.resolve();
+    const gate = this.chainFence(submitFence);
+    this.noteSubmittedFence(submitFence);
+    this.retireResourcesAfterFence(oldResources, gate);
   }
 
   private refreshViews(): void {
@@ -713,7 +1120,7 @@ export class OctahedralImpostorAtlas {
     this.canopyVisView = this.canopyVisTex!.createView(desc);
   }
 
-  private uploadLayerMeta(entry: OctahedralImpostorHandle): void {
+  private uploadLayerMeta(entry: OctahedralImpostorHandle, command?: GPUCommandContext): void {
     const data = new Float32Array(IMPOSTOR_META_STRIDE / 4);
     data[0] = entry.center[0];
     data[1] = entry.center[1];
@@ -735,7 +1142,21 @@ export class OctahedralImpostorAtlas {
     data[14] = entry.depthScale;
     data[15] = 0;
 
-    this.device.queue.writeBuffer(
+    if (command !== undefined) {
+      const slice = command.allocateStagingSlice(data, 4);
+      command.copyBufferToBuffer(
+        slice.buffer,
+        slice.offset,
+        this.metaBuffer!,
+        entry.layerIndex * IMPOSTOR_META_STRIDE,
+        IMPOSTOR_META_STRIDE
+      );
+      return;
+    }
+
+    writeGpuBuffer(
+      this.device.queue,
+      "OctahedralImpostorAtlas/meta",
       this.metaBuffer!,
       entry.layerIndex * IMPOSTOR_META_STRIDE,
       data.buffer,
@@ -743,4 +1164,8 @@ export class OctahedralImpostorAtlas {
       data.byteLength
     );
   }
+}
+
+function isCommandContext(target: GPUCommandContext | GPUCommandEncoder | undefined): target is GPUCommandContext {
+  return target !== undefined && (target as GPUCommandContext).isGPUCommandContext === true;
 }

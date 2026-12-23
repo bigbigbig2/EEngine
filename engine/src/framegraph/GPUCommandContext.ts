@@ -50,6 +50,14 @@ export interface CommandSubmissionObserver {
   failed(cause: unknown): void;
 }
 
+/** Independent non-overlapping staging sub-range owned by a single GPUCommandContext
+ * and retained until its submission fence settles (or immediately reclaimed on abort). */
+export interface StagingSlice {
+  readonly buffer: GPUBuffer;
+  readonly offset: number;
+  readonly size: number;
+}
+
 let openContextCount = 0;
 let nextContextId = 0;
 let openContextWarningCount = 0;
@@ -65,6 +73,9 @@ export class GPUCommandContext {
   #graphics!: GraphicsContext;
   #transientBuffers: GPUBuffer[] = [];
   #stagingBuffers: GPUBuffer[] = [];
+  #activeStagingBuffer: GPUBuffer | undefined;
+  #activeStagingOffset = 0;
+  #activeStagingCapacity = 0;
   readonly #graphResources: FrameGraphResourceManager[] = [];
   readonly #releasedTransientBuffers = new Set<GPUBuffer>();
   #finished = false;
@@ -463,6 +474,99 @@ export class GPUCommandContext {
     return staging;
   }
 
+  /**
+   * Allocates an independent, non-overlapping aligned staging slice backed by this
+   * command context's pooled staging slabs. Every caller receives a disjoint
+   * `[offset, offset + size)` range so multiple ordered copies in one submission
+   * never overwrite each other's source data, and the backing buffer stays retained
+   * until this submission's completion fence settles.
+   */
+  allocateStagingSlice(
+    data: ArrayBuffer | ArrayBufferView,
+    alignment = 256,
+    hintTotalBytes?: number
+  ): StagingSlice {
+    if (this.#finished) {
+      throw new Error("Cannot allocate a staging slice on a closed command context");
+    }
+    const view =
+      data instanceof ArrayBuffer
+        ? new Uint8Array(data)
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const byteLength = view.byteLength;
+    if (byteLength === 0) {
+      throw new RangeError("Staging slice requires non-empty data");
+    }
+    const align = Math.max(4, alignment);
+    const alignedSize = Math.ceil(byteLength / 4) * 4;
+    const maxBufferSize = this.device.limits.maxBufferSize;
+    if (alignedSize > maxBufferSize) {
+      throw new RangeError(
+        `Staging slice ${alignedSize} B exceeds device maxBufferSize (${maxBufferSize} B)`
+      );
+    }
+    let offset = Math.ceil(this.#activeStagingOffset / align) * align;
+    if (this.#activeStagingBuffer === undefined || offset + alignedSize > this.#activeStagingCapacity) {
+      const slabCap = Math.min(maxBufferSize, 32 * 1024 * 1024);
+      const desired = Math.max(alignedSize, Math.min(hintTotalBytes ?? alignedSize, slabCap));
+      const staging = this.#graphics.buffer_allocator_staging.get(desired);
+      this.#stagingBuffers.push(staging);
+      this.#activeStagingBuffer = staging;
+      this.#activeStagingCapacity = staging.size;
+      this.#activeStagingOffset = 0;
+      offset = 0;
+    }
+    if ((byteLength & 3) === 0) {
+      this.device.queue.writeBuffer(
+        this.#activeStagingBuffer,
+        offset,
+        view.buffer as ArrayBuffer,
+        view.byteOffset,
+        byteLength
+      );
+    } else {
+      const padded = new Uint8Array(alignedSize);
+      padded.set(view);
+      this.device.queue.writeBuffer(this.#activeStagingBuffer, offset, padded);
+    }
+    this.#activeStagingOffset = offset + alignedSize;
+    this.diagnostics?.add(RendererMetric.BufferUploadBytes, byteLength);
+    return {
+      buffer: this.#activeStagingBuffer,
+      offset,
+      size: byteLength
+    };
+  }
+
+  /**
+   * Retires replaced resources only after BOTH any supplied `priorFence` and this
+   * command's submission fence settle (or, if this command aborts before submit,
+   * after the queue drains any earlier submission that may still reference them).
+   */
+  retireAfterGpuDone(retire: () => void, priorFence?: Promise<void>): void {
+    let retired = false;
+    const finish = (): void => {
+      if (retired) return;
+      retired = true;
+      retire();
+    };
+    const settleAfter = (fence: Promise<void>): void => {
+      const gate = priorFence ? Promise.allSettled([priorFence, fence]) : fence;
+      void gate.then(finish, finish);
+    };
+    this.observeSubmission({
+      submitted: (fence) => settleAfter(fence),
+      aborted: () => {
+        const drain =
+          typeof this.device.queue.onSubmittedWorkDone === "function"
+            ? this.device.queue.onSubmittedWorkDone()
+            : Promise.resolve();
+        settleAfter(drain);
+      },
+      failed: () => {}
+    });
+  }
+
   /** All contexts belong to one queue submission. Trailers execute after this
    * context's consumers, allowing a world transaction to replace records only
    * after the frame which still uses the committed world. */
@@ -646,5 +750,8 @@ export class GPUCommandContext {
     }
     this.#transientBuffers.length = 0;
     this.#stagingBuffers.length = 0;
+    this.#activeStagingBuffer = undefined;
+    this.#activeStagingOffset = 0;
+    this.#activeStagingCapacity = 0;
   }
 }
