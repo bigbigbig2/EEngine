@@ -1,4 +1,4 @@
-import {giInlineShadowAlphaAppendWgsl,giInlineShadowAlphaReadWgsl} from "../gi/gi_inline_shadow_alpha.js";
+import {giInlineShadowAlphaAppendWgsl,giInlineShadowAlphaReadWgsl,giInlineShadowAlphaReplayWgsl} from "../gi/gi_inline_shadow_alpha.js";
 import { OEGPACK_V4_GROUP_HEADER_BYTES } from "../../assets/GeometryAbiV4.js";
 import { GEOMETRY_LAYOUT_V5 } from "../../assets/GeometryLayoutV5.generated.js";
 import {
@@ -20,6 +20,7 @@ import {
   GI_CWBVH8_MASK_OPAQUE,
   GI_CWBVH8_MASK_TRANSPARENT_TINT,
   giCwbvh8RefractTraceInlineWgsl,
+  giCwbvh8RefractTraceCore8InlineWgsl,
   giCwbvh8ShadowInlineWgsl
 } from "../gi/gi_cwbvh8.js";
 import { GI_HIT_FOOTPRINT_WGSL } from "../gi/gi_hit_material.js";
@@ -1235,6 +1236,11 @@ fn main(
   hit_work_u32[slot_base] = vec4u(bitcast<u32>(shadowOrigin.x), bitcast<u32>(shadowOrigin.y), bitcast<u32>(shadowOrigin.z), bitcast<u32>(localTMax));
   hit_work_u32[slot_base + 1u] = vec4u(pack2x16snorm(deferred_oct_encode(localDir)), localRad9e5, sunRad9e5, coatWord);
   hit_work_u32[slot_base + 2u] = vec4u(bitcast<u32>(hit_dist), metaFlags, refl2_oct, u32((geo.w&0x10000000u)!=0u));
+  // Preserve the ray footprint in an unused word of the existing HitLight chunk,
+  // including spread from both sampled glossy lobes. No extra hit buffer.
+  let mirrorPixel=abs(frame.inv_projection[1][1])*(2.0/max(f32(frame.dimensions.y),1.0));
+  let mirrorFirst=0.5*primary_r*primary_r;let mirrorSecond=0.5*r_hit*r_hit;
+  hit_work_u32[slot_base+3u].w=bitcast<u32>(sqrt(mirrorPixel*mirrorPixel+mirrorFirst*mirrorFirst+mirrorSecond*mirrorSecond));
 }
 `;
 }
@@ -1459,9 +1465,9 @@ fn main(@builtin(global_invocation_id) gid:vec3u) {
 }
 `;
 }
-export function reflCwbvhMirrorBounceWgsl(): string {
+export function reflCwbvhMirrorBounceWgsl(replay:boolean|null=null): string {
   const rayMask = `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
-  const inlineCwbvh = giCwbvh8RefractTraceInlineWgsl(64, 1, true, 8, {
+  const inlineCwbvh = replay!==null?giCwbvh8RefractTraceCore8InlineWgsl(64,1):giCwbvh8RefractTraceInlineWgsl(64, 1, true, 8, {
     leanOpaque: true,
     needGeoAttrs: false,
     allowAnyHit: true
@@ -1472,6 +1478,7 @@ ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${DEFERRED_RGB9E5_CODEC_WGSL}
 ${inlineCwbvh}
+${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,6,false)}
 
 struct ReflGiWorldUniform {
   sunDirection: vec4f,
@@ -1513,7 +1520,8 @@ fn main(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  let idx = (group.y * groups.x + group.x) * 64u + lane;
+  let replayLane=(group.x+groups.x*(group.y+groups.y*group.z))*64u+lane;
+  let idx=${replay===null?"replayLane":"replay_begin(replayLane)"};
   let c_idx = chunk.info.x;
   let c_off = (${REFL_MIRROR_ARGS_SLOT}u + c_idx) * 4u;
   if ((c_off + 3u) >= arrayLength(&mirror_args)) {
@@ -1574,6 +1582,7 @@ fn main(
   var hop = 0u;
   var state = 0u;
   var bouncePending=false;
+  var coneSlope=bitcast<f32>(hit_work_u32[slot_base+15u]);
 
   for (var iter = 0u; iter < 6u; iter++) {
     if (state >= 2u) {
@@ -1581,7 +1590,7 @@ fn main(
     }
     let qDir = select(sunDir, curDir, state == 0u);
     let qAnyHit = state == 1u;
-    let tr = rfr_trace_ray(curOrg, qDir, 0.004, 256.0, mask, 0xffffffffu, false, qAnyHit, qAnyHit, lane);
+    ${replay===null?`let tr = rfr_trace_ray(curOrg, qDir, 0.004, 256.0, mask, 0xffffffffu, false, qAnyHit, qAnyHit, lane);`:`let exact=replay_query(replayLane,idx,iter,curOrg,qDir,0.004,256.0,mask,qAnyHit,qAnyHit,select(coneSlope,0.0,qAnyHit),lane);if exact.waiting {return;} let tr=exact.hit;`}
     if (state == 0u) {
       if (tr.escaped) {
         b2Kind = 2u;
@@ -1599,8 +1608,8 @@ fn main(
         var dEm = vec3f(0.0);
         var dF0 = vec3f(0.04);
         var dRough = 0.85;
-        if (tr.matSlot < arrayLength(&shi_optics)) {
-          let surfMeta = shi_optics[tr.matSlot].surfaceMeta;
+        if (tr.matSlot < ${replay===null?"arrayLength(&shi_optics)":"shi_optics_count()"}) {
+          let surfMeta = ${replay===null?"shi_optics[tr.matSlot]":"shi_load_optics(tr.matSlot)"}.surfaceMeta;
           dAlb = unpack4x8unorm(surfMeta.x).rgb;
           dEm = select(deferred_unpack_rgb9e5(surfMeta.y), vec3f(0.0), disableEmit);
           let sp = unpack4x8unorm(surfMeta.z);
@@ -1620,6 +1629,7 @@ fn main(
           b2Tp = nextTp;
           curOrg = p2 + n2 * 0.003;
           curDir = normalize(reflect(curDir, n2));
+          let spread=0.5*dRough*dRough;coneSlope=sqrt(coneSlope*coneSlope+spread*spread);
           hop += 1u;
         } else {
           let indWeight = clamp(dAlb * (vec3f(1.0) - fdEnv2) + fEnv2, vec3f(0.0), vec3f(1.0));
@@ -1659,6 +1669,7 @@ fn main(
   hit_work_u32[slot_base + 9u] = b2NormOct;
   hit_work_u32[slot_base + 10u] = deferred_pack_rgb9e5(clamp(b2Tp, vec3f(0.0), vec3f(1.0)));
   hit_work_u32[slot_base + 11u] = 0u;
+  ${replay===null?"":"replay_end(replayLane);"}
 }
 `;
 }

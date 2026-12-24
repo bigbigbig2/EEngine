@@ -1,3 +1,4 @@
+import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "./GiInlineAlphaReplay.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -121,6 +122,7 @@ interface ScreenProbeOctPipelines {
 
 const corePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCorePipelines>>();
 const cwbvh8TracePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCwbvh8TracePipeline | null>>();
+const cwbvh8AlphaReplayCache=new WeakMap<GPUDevice,Promise<GiInlineAlphaReplayPipelines>>();
 const cwbvh8ShadePipelineCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
 const sdfWorldTraceCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 const octPipelineCache = new WeakMap<GPUDevice, Map<4 | 8, Promise<ScreenProbeOctPipelines>>>();
@@ -492,6 +494,7 @@ export class GiScreenProbes {
   private noiseHandle: ResourceHandle | null = null;
   private pipelines: ScreenProbeCorePipelines | null = null;
   private cwbvh8Pipeline: ScreenProbeCwbvh8TracePipeline | null = null;
+  private cwbvh8AlphaReplay:GiInlineAlphaReplayPipelines|null=null;
   private readonly cwbvh8ShadePipelines = new Map<boolean, GPUComputePipeline>();
   private sdfWorldTracePipeline: GPUComputePipeline | null = null;
   private readonly octPipelines = new Map<4 | 8, ScreenProbeOctPipelines>();
@@ -624,6 +627,21 @@ export class GiScreenProbes {
     } else {
       this.ensureSdfWorldTrace();
     }
+  }
+
+  private ensureCwbvh8AlphaReplay(g0:GPUBindGroupLayout):void {
+    const key="cwbvh8-alpha-replay";
+    if(this.stopped||this.cwbvh8AlphaReplay!==null||this.pendingVariants.has(key))return;
+    this.pendingVariants.add(key);
+    let task=cwbvh8AlphaReplayCache.get(this.device);
+    if(task===undefined){
+      task=compileGiInlineAlphaReplay(this.device,"GI/Screen exact path",g0,
+        "gi_screen_probe_world_trace_cwbvh8",giScreenProbeWorldTraceCwbvh8Wgsl,4);
+      cwbvh8AlphaReplayCache.set(this.device,task);
+      void task.catch(()=>cwbvh8AlphaReplayCache.delete(this.device));
+    }
+    this.trackJob(task.then(p=>{if(!this.stopped)this.cwbvh8AlphaReplay=p;})
+      .finally(()=>this.pendingVariants.delete(key)),key);
   }
 
   private ensureCwbvh8Trace(): void {
@@ -1768,6 +1786,13 @@ export class GiScreenProbes {
     const worldTraceCwbvhG1 = cwbvh8Active
       ? input.query!.encodeInlineShadowGroup(command, cwbvhPipe!.g1Layout)
       : null;
+    const alphaSource=cwbvh8Active&&input.query!.hasAlphaTestedGeometry
+      ?input.query!.resolveInlineShadowAlpha(command,state.maxRays):null;
+    if(cwbvh8Active&&input.query!.hasAlphaTestedGeometry)this.ensureCwbvh8AlphaReplay(cwbvhPipe!.g0Layout);
+    const alphaPlan=alphaSource!==null&&this.cwbvh8AlphaReplay!==null
+      ?prepareGiInlineAlphaReplay(this.device,command,input.query!,alphaSource,this.cwbvh8AlphaReplay,
+        {capacity:state.maxRays,counts:state.counters,word:0}):null;
+    if(alphaPlan!==null)alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
     const shadePipe = cwbvh8Active ? cwbvhShadePipe : null;
     const worldShadeCwbvhG0 = shadePipe !== null
       ? this.bindGroups.create(this.device, {
@@ -2041,10 +2066,13 @@ export class GiScreenProbes {
       worldShadeCwbvhG1 !== null &&
       worldShadeCwbvhG2 !== null
     ) {
-      pass.setPipeline(cwbvhPipe!.tracePipeline);
-      pass.setBindGroup(0, worldTraceCwbvhG0);
-      pass.setBindGroup(1, worldTraceCwbvhG1);
-      pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
+      if(alphaPlan!==null)alphaPlan.encode(pass,worldTraceCwbvhG0);
+      else {
+        pass.setPipeline(cwbvhPipe!.tracePipeline);
+        pass.setBindGroup(0, worldTraceCwbvhG0);
+        pass.setBindGroup(1, worldTraceCwbvhG1);
+        pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
+      }
 
       pass.setPipeline(shadePipe);
       pass.setBindGroup(0, worldShadeCwbvhG0);

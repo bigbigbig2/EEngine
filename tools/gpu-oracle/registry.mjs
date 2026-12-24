@@ -2186,6 +2186,26 @@ entry: "runPineMaterialGpu",
     description: "R0.27 RT2-only water film in both local light routes with no Slab allocation."
   }),
   Object.freeze({
+    name: "r214-gi-alpha-replay",
+    file: "engine/tests/oracle/r214-gi-alpha-replay-gpu.mjs",
+    entry: "runR214GiAlphaReplayGpu",
+    requiredLimits: {maxStorageBuffersPerShaderStage:16},
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 150000,
+    description: "Actual GI world and screen probe sparse Native alpha replay through a perforated canopy."
+  }),
+  Object.freeze({
+    name: "r214-secondary-alpha",
+    file: "engine/tests/oracle/r214-secondary-alpha-gpu.mjs",
+    entry: "runR214SecondaryAlphaGpu",
+    requiredLimits: {maxStorageBuffersPerShaderStage:16},
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 150000,
+    description: "Actual off-screen mirror L2/L3 Native alpha replay through two MASK layers."
+  }),
+  Object.freeze({
     name: "r214-reflection-alpha",
     file: "engine/tests/oracle/r214-reflection-alpha-gpu.mjs",
     entry: "runR214ReflectionAlphaGpu",

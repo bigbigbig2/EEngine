@@ -150,3 +150,78 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@buil
 }
 `;
 }
+
+/** A compact per-request replay journal. Only unqualified paths enter it. The original
+ * consumer keeps control of its geometric path and transport; each actual Native Alpha
+ * result is remembered by query phase, so a replay cannot again sample a completed hit.
+ * The shared journal is partitioned to the same admitted lanes as Core8 and is never
+ * a screen/cache sized allocation. A resolved or invalid lane is disabled before reuse. */
+/** Reset the next-round high water after publishing exact indirect extent.
+ * A completed sparse phase schedules zero subsequent traversal/material lanes. */
+export const GI_INLINE_ALPHA_REPLAY_ADVANCE_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage,read_write> args:array<u32>;
+@group(0) @binding(1) var<storage,read_write> next:array<u32>;
+@compute @workgroup_size(1)
+fn main(){
+  let high=next[0];let count=next[1];
+  args[0]=(high+63u)/64u;args[3]=high;
+  args[4]=(high+31u)/32u;
+  args[10]=count;args[11]=high;
+  next[0]=0u;next[1]=0u;
+}
+`;
+
+export function giInlineShadowAlphaReplayWgsl(resume:boolean, steps:number, partitioned=true):string {
+  const stride=steps+1;
+  return /* wgsl */ `
+@group(2) @binding(0) var<storage,read_write> replay_requests:array<vec4u>;
+${resume?`@group(2) @binding(1) var<uniform> replay_count:vec4u;
+@group(2) @binding(2) var<storage,read> replay_exact:array<vec4u>;
+@group(2) @binding(5) var<storage,read_write> replay_next:array<atomic<u32>>;`:
+`@group(2) @binding(1) var<storage,read_write> replay_args:array<atomic<u32>>;`}
+@group(2) @binding(3) var<storage,read_write> replay_journal:array<vec4u>;
+${!resume&&partitioned?'@group(2) @binding(4) var<uniform> replay_partition:vec4u;':''}
+const REPLAY_STRIDE=${stride}u;
+const REPLAY_INVALID=0xffffffffu;
+struct QualifiedReplayHit {hit:GiCwbvh8RefractHit,waiting:bool,}
+fn replay_begin(lane:u32)->u32 {
+  ${resume?`if lane>=replay_count.w || lane>=arrayLength(&replay_journal)/REPLAY_STRIDE {return REPLAY_INVALID;}
+  let b=lane*REPLAY_STRIDE;var m=replay_journal[b];
+  if m.w!=1u || m.z>=${steps}u {return REPLAY_INVALID;}
+  replay_journal[b+1u+m.z]=replay_exact[lane*2u+1u];
+  m.y|=1u<<m.z;m.w=0u;replay_journal[b]=m;
+  return m.x;`: `return lane${partitioned?'+replay_partition.w':''};`}
+}
+fn replay_end(lane:u32) {
+  ${resume?`replay_requests[lane*3u+2u].x=${GI_CORE8_ALPHA_FLAGS.skipQualified}u;replay_journal[lane*REPLAY_STRIDE].w=0u;`:''}
+}
+fn replay_query(lane:u32,item:u32,phase:u32,origin:vec3f,direction:vec3f,near:f32,far:f32,
+  mask:u32,anyHit:bool,castsShadow:bool,coneSlope:f32,lid:u32)->QualifiedReplayHit {
+  ${resume?`let b=lane*REPLAY_STRIDE;
+  if (replay_journal[b].y&(1u<<phase))!=0u {
+    return QualifiedReplayHit(rfr_decode_compact_hit(replay_journal[b+1u+phase],direction),false);
+  }`:''}
+  let result=rfr_trace_with_alpha_candidate(origin,direction,near,far,mask,0xffffffffu,false,anyHit,castsShadow,lid,vec3u(0u));
+  let hit=rfr_decode_compact_hit(rfr_pack_compact(result,far),direction);
+  if result.status!=RFR_QUERY_ALPHA {return QualifiedReplayHit(hit,false);}
+  let capacity=arrayLength(&replay_requests)/4u;
+  ${resume?'let slot=lane;':`let slot=atomicAdd(&replay_args[8u],1u);
+  if slot>=capacity || slot>=arrayLength(&replay_journal)/REPLAY_STRIDE {
+    atomicAdd(&replay_args[9u],1u);return QualifiedReplayHit(hit,false);
+  }`}
+  let jb=slot*REPLAY_STRIDE;
+  ${resume?`replay_journal[jb].z=phase;replay_journal[jb].w=1u;atomicMax(&replay_next[0],slot+1u);atomicAdd(&replay_next[1],1u);`:
+  `replay_journal[jb]=vec4u(item,0u,phase,1u);`}
+  replay_requests[slot*3u]=bitcast<vec4u>(vec4f(origin,near));
+  replay_requests[slot*3u+1u]=bitcast<vec4u>(vec4f(direction,far));
+  let flags=(mask&7u)|select(0u,${GI_CORE8_ALPHA_FLAGS.anyHit}u,anyHit)|
+    select(0u,${GI_CORE8_ALPHA_FLAGS.requireCastsShadow}u,castsShadow);
+  replay_requests[slot*3u+2u]=vec4u(flags,0xffffffffu,bitcast<u32>(coneSlope),item);
+  ${!resume?`let end=slot+1u;
+  atomicMax(&replay_args[0u],(end+${GI_CWBVH8_WORKGROUP-1}u)/${GI_CWBVH8_WORKGROUP}u);
+  atomicMax(&replay_args[3u],end);
+  atomicMax(&replay_args[4u],(end+${GI_SCENE_MATERIAL_WORKGROUP-1}u)/${GI_SCENE_MATERIAL_WORKGROUP}u);`:''}
+  return QualifiedReplayHit(hit,true);
+}
+`;
+}

@@ -1,3 +1,4 @@
+import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "../gi/GiInlineAlphaReplay.js";
 import { SSSR_LOBE_BYTES, SSSR_LOBE_FORMAT } from "../../shaders/sssr/sssr_surface_lobes.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
@@ -410,6 +411,8 @@ export class HybridReflectionsRuntime {
   private readonly linearSampler: GPUSampler;
   private readonly emptyBindGroup: GPUBindGroup;
   private readonly programs: HybridReflectionsPrograms;
+  private mirrorAlphaReplay:GiInlineAlphaReplayPipelines|null=null;
+  private mirrorAlphaPending=false;
   private readonly initializationFence: Promise<void>;
   private readonly opticalPreparation = new Map<string, Promise<void>>();
   private readonly scratch = new ArrayBuffer(SSSR_UNIFORM_BYTES);
@@ -968,6 +971,15 @@ export class HybridReflectionsRuntime {
       runtime.destroy();
       throw error;
     }
+  }
+
+  private ensureMirrorAlphaReplay():void {
+    if(this.destroyed||this.lost||this.mirrorAlphaReplay!==null||this.mirrorAlphaPending)return;
+    this.mirrorAlphaPending=true;
+    void compileGiInlineAlphaReplay(this.device,"Refl/Mirror exact path",this.programs.mirrorBounceG0Layout,
+      "main",reflCwbvhMirrorBounceWgsl,6,false).then(p=>{if(!this.destroyed&&!this.lost)this.mirrorAlphaReplay=p;},
+        error=>{if(!this.destroyed&&!this.lost)console.error("Refl/Mirror exact alpha compile failed:",error);})
+      .finally(()=>{this.mirrorAlphaPending=false;});
   }
 
   private compileStage(
@@ -1923,6 +1935,7 @@ export class HybridReflectionsRuntime {
     const directEvalPipe = this.programs.pipelines.directEval ?? null;
     const alphaSource = cwbvhPipe!==null && shadowQuery?.hasAlphaTestedGeometry && pending.command && this.device.limits.maxStorageBuffersPerShaderStage>=15
       ? shadowQuery.resolveInlineShadowAlpha(pending.command,set.hlChunkCap*2) : null;
+    if(alphaSource!==null)this.ensureMirrorAlphaReplay();
     const alphaShadowStage=(shadowStage+"Alpha") as Stage;
     if(alphaSource!==null) for(const stage of [alphaShadowStage,"directShadowAlphaResolve","gatherWorldAlpha","resolveWorldAlpha"] as const)
       if(this.programs.pipelines[stage]===undefined)void this.compileStage(stage).catch(()=>undefined);
@@ -2174,7 +2187,9 @@ export class HybridReflectionsRuntime {
     if (route.cwbvh) {
       encoder.clearBuffer(set.l23Args);
       materials!.resetGatedDispatchArgs(pending.command!);
-      if(useAlpha&&alphaSource!.coverage.materials!==materials)alphaSource!.coverage.materials.resetGatedDispatchArgs(pending.command!);
+      const mirrorAlphaPlan=alphaSource!==null&&alphaSource.batch.capacity>=set.hlChunkCap&&this.mirrorAlphaReplay!==null
+        ?prepareGiInlineAlphaReplay(this.device,pending.command!,shadowQuery!,alphaSource,this.mirrorAlphaReplay):null;
+      if((useAlpha||mirrorAlphaPlan!==null)&&alphaSource!.coverage.materials!==materials)alphaSource!.coverage.materials.resetGatedDispatchArgs(pending.command!);
       let worldUniformBuf: GPUBuffer;
       if (wf !== null) {
         worldUniformBuf = wf.surfaceCache.lookupResources.worldUniform;
@@ -2407,7 +2422,9 @@ export class HybridReflectionsRuntime {
           }
         }
 
-        if (mirrorBouncePipe !== null) {
+        if(mirrorAlphaPlan!==null)mirrorAlphaPlan.encode(cwbvhPass,mirrorBounceG0,[dynOff],
+          {buffer:set.l23Args,offset:reflectionMirrorArgsOffset(c)});
+        else if (mirrorBouncePipe !== null) {
           cwbvhPass.setPipeline(mirrorBouncePipe);
           cwbvhPass.setBindGroup(0, mirrorBounceG0, [dynOff]);
           cwbvhPass.setBindGroup(1, cwbvhG1!);

@@ -147,7 +147,7 @@ async function checkGlassNativeAlphaConsumer(device, graphics, query, materials,
       { buffer: records }, { buffer: env }].map((resource, binding) => ({ binding, resource }));
     for (const [index, [rounds, tileBase]] of [[4, 0], [5, 0], [7, 1]].entries()) {
       const remaining = owner.encodeSlice(command, query, materials, globals, first, tileBase, rounds,
-        { smoothNormals: false, optics });
+        { smoothNormals: false, optics, opticsEpoch: 1 });
       assert.ok(remaining, "fixture must retain Core8 geometry through the optical waves");
       const at = index * (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES);
       command.copyBufferToBuffer(records, tileBase * GLASS_TRACE_TILE_BYTES, results, at, GLASS_TRACE_RECORD_BYTES);

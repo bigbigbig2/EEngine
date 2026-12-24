@@ -5,6 +5,7 @@ import {
   GI_INLINE_SHADOW_ALPHA_ARGS_BYTES,
   GI_INLINE_SHADOW_ALPHA_REQUEST_BYTES,
   GI_INLINE_SHADOW_ALPHA_RESET_WGSL,
+  GI_INLINE_ALPHA_REPLAY_ADVANCE_WGSL,
   giInlineShadowAlphaPartitionWgsl
 } from "../../shaders/gi/gi_inline_shadow_alpha.js";
 import { GI_CORE8_ALPHA_STATE_BYTES } from "../../shaders/gi/gi_core8_alpha.js";
@@ -13,7 +14,7 @@ import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiSceneMaterials } from "./GiSceneMaterials.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
 
-const resets = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeline,GPUComputePipeline]>>();
+const resets = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeline,GPUComputePipeline,GPUComputePipeline]>>();
 
 export interface GiInlineShadowAlphaPartition {
   readonly args: GPUBuffer; readonly stride: number; readonly chunks: number;
@@ -31,10 +32,14 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
   private readonly resetGroup: GPUBindGroup;
   private readonly partitionConfig: GPUBuffer;
   private partitionArgs: GPUBuffer | null = null;
+  private replayJournal: GPUBuffer | null = null;
+  private replayNext:GPUBuffer|null=null;
+  private replayAdvanceGroup:GPUBindGroup|null=null;
 
   private constructor(device: GPUDevice, readonly capacity: number,
     private readonly tracer: GiCore8AlphaTrace, private readonly resetPipeline: GPUComputePipeline,
     private readonly partitionPipeline: GPUComputePipeline,
+    private readonly replayAdvancePipeline:GPUComputePipeline,
     accounting?: ResourceAccounting) {
     super(device, "World/inline alpha batch",
       capacity * (GI_INLINE_SHADOW_ALPHA_REQUEST_BYTES + GI_CORE8_ALPHA_STATE_BYTES) +
@@ -59,6 +64,32 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
     }
   }
 
+  /** A shared bounded scratch journal, allocated only when a multi-query path needs exact replay. */
+  prepareReplayJournal(command: GPUCommandContext,steps:number): GPUBuffer {
+    const bytes=this.capacity*(steps+1)*16;
+    if(!Number.isSafeInteger(steps)||steps<1||steps>31||
+      bytes>Math.min(this.device.limits.maxBufferSize,this.device.limits.maxStorageBufferBindingSize))
+      throw new RangeError("Inline exact alpha replay journal exceeds device");
+    this.observe(command);
+    if(this.replayJournal===null||this.replayJournal.size<bytes) {
+      if(this.replayJournal!==null)this.deferRelease([this.replayJournal]);
+      this.replayJournal=this.allocate("sparse qualified replay journal",bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+    }
+    if(this.replayNext===null){
+      this.replayNext=this.allocate("next sparse replay count",16,GPUBufferUsage.STORAGE);
+      this.replayAdvanceGroup=this.device.createBindGroup({layout:this.replayAdvancePipeline.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:this.args}},{binding:1,resource:{buffer:this.replayNext}}
+      ]});
+    }
+    return this.replayJournal;
+  }
+
+  get replayNextCount():GPUBuffer {if(this.replayNext===null)throw new Error("Sparse replay not prepared");return this.replayNext;}
+  advanceReplay(pass:GPUComputePassEncoder):void {
+    if(this.replayAdvanceGroup===null)throw new Error("Sparse replay not prepared");
+    pass.setPipeline(this.replayAdvancePipeline);pass.setBindGroup(0,this.replayAdvanceGroup);pass.dispatchWorkgroups(1);
+  }
+
   get resultGeometry(): GPUBuffer {return this.tracer.resultGeometry;}
 
   get ownedBytes(): number { return this.byteLength + this.tracer.byteLength; }
@@ -69,19 +100,20 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
       const stride = Math.max(16,device.limits.minUniformBufferOffsetAlignment);
       const definitions = [
         ["Inline exact alpha batch reset", GI_INLINE_SHADOW_ALPHA_RESET_WGSL],
-        ["Inline exact alpha partition",giInlineShadowAlphaPartitionWgsl(stride/4)]
+        ["Inline exact alpha partition",giInlineShadowAlphaPartitionWgsl(stride/4)],
+        ["Inline exact alpha replay advance",GI_INLINE_ALPHA_REPLAY_ADVANCE_WGSL]
       ] as const;
       reset = Promise.all(definitions.map(([label,code]) => {
         const module=device.createShaderModule({label,code});
         return PipelineCompilationQueue.forDevice(device).run(
           () => device.createComputePipelineAsync({label,layout:"auto",compute:{module,entryPoint:"main"}}),label);
-      })) as Promise<[GPUComputePipeline,GPUComputePipeline]>;
+      })) as Promise<[GPUComputePipeline,GPUComputePipeline,GPUComputePipeline]>;
       resets.set(device,reset);
       void reset.catch(() => resets.delete(device));
     }
-    const [pipeline, partition] = await reset;
+    const [pipeline, partition,advance] = await reset;
     const tracer = await GiCore8AlphaTrace.create(device,capacity,accounting);
-    return new GiInlineShadowAlphaBatch(device,capacity,tracer,pipeline,partition,accounting);
+    return new GiInlineShadowAlphaBatch(device,capacity,tracer,pipeline,partition,advance,accounting);
   }
 
   prepare(command: GPUCommandContext, query: GiSceneQuery): boolean {

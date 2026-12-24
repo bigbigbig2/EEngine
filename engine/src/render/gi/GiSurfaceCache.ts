@@ -1,3 +1,4 @@
+import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "./GiInlineAlphaReplay.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
@@ -66,6 +67,7 @@ interface SplitCwbvh8Pipelines {
 }
 const splitPipelinesCache = new WeakMap<GPUDevice, Map<string, Promise<SplitCwbvh8Pipelines>>>();
 const splitTraceSharedCache = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline]>>();
+const splitAlphaReplayCache=new WeakMap<GPUDevice,Promise<GiInlineAlphaReplayPipelines>>();
 
 /** World-trace compilation mode selected from real scene/query capability (R1.02). */
 export type GiWorldTraceMode = "auto" | "cwbvh8" | "sdf" | "deferred";
@@ -789,6 +791,8 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly splitG0Prep: GPUBindGroup;
   private readonly splitG0Raygen: GPUBindGroup;
   private readonly splitG0Trace: GPUBindGroup;
+  private splitAlphaReplay:GiInlineAlphaReplayPipelines|null=null;
+  private splitAlphaPending=false;
   private readonly splitG0Shade: GPUBindGroup;
   private readonly splitG3Shade: GPUBindGroup;
   private readonly bindGroups = new GpuBindGroupCache(64);
@@ -1096,6 +1100,20 @@ export class GiSurfaceCache extends GiGpuOwner {
           this.pendingStepBurstPhysical.delete(physical);
         })
     );
+  }
+
+  private ensureSplitAlphaReplay():void {
+    if(this.stopped||this.splitAlphaReplay!==null||this.splitAlphaPending)return;
+    this.splitAlphaPending=true;
+    let task=splitAlphaReplayCache.get(this.device);
+    if(task===undefined){
+      task=compileGiInlineAlphaReplay(this.device,"GI/World exact path",sharedBufferLayouts(this.device).splitGroup0Trace,
+        "gi_sc_split_cwbvh8_trace",giSurfaceCacheSplitCwbvh8TraceWgsl,3);
+      splitAlphaReplayCache.set(this.device,task);
+      void task.catch(()=>splitAlphaReplayCache.delete(this.device));
+    }
+    this.trackJob(task.then(p=>{if(!this.stopped)this.splitAlphaReplay=p;},
+      error=>this.reportCompileFailure("native alpha path",error)).finally(()=>{this.splitAlphaPending=false;}));
   }
 
   private ensureSplitVariant(
@@ -1919,6 +1937,13 @@ export class GiSurfaceCache extends GiGpuOwner {
       : null;
 
     if (useCwbvh8Split && splitCwbvhG1 !== null) {
+      const alphaSource=input.query.hasAlphaTestedGeometry
+        ?input.query.resolveInlineShadowAlpha(command,GI_SC_SPLIT_MAX_RAYS):null;
+      if(input.query.hasAlphaTestedGeometry)this.ensureSplitAlphaReplay();
+      const alphaPlan=alphaSource!==null&&this.splitAlphaReplay!==null
+        ?prepareGiInlineAlphaReplay(this.device,command,input.query,alphaSource,this.splitAlphaReplay,
+          {capacity:GI_SC_SPLIT_MAX_RAYS,counts:this.splitCounters,word:0}):null;
+      if(alphaPlan!==null)alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
       const g3SplitRaygen = this.bindGroups.create(this.device, {
         layout: splitUsesVsm ? layouts.splitGroup3RaygenVsm : layouts.splitGroup3Raygen,
         entries: [
@@ -2022,10 +2047,13 @@ export class GiSurfaceCache extends GiGpuOwner {
         pass.setPipeline(splitPipes!.sortScatter);
         pass.dispatchWorkgroupsIndirect(this.splitIndirect, 0);
 
-        pass.setPipeline(splitPipes!.cwbvh8Trace);
-        pass.setBindGroup(0, this.splitG0Trace);
-        pass.setBindGroup(1, splitCwbvhG1);
-        pass.dispatchWorkgroupsIndirect(this.splitIndirect, 0);
+        if(alphaPlan!==null)alphaPlan.encode(pass,this.splitG0Trace);
+        else {
+          pass.setPipeline(splitPipes!.cwbvh8Trace);
+          pass.setBindGroup(0, this.splitG0Trace);
+          pass.setBindGroup(1, splitCwbvhG1);
+          pass.dispatchWorkgroupsIndirect(this.splitIndirect, 0);
+        }
 
         pass.setPipeline(splitPipes!.shade);
         pass.setBindGroup(0, this.splitG0Shade);

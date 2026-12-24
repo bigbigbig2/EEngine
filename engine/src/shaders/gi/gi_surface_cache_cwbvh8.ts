@@ -1,3 +1,4 @@
+import {giInlineShadowAlphaReplayWgsl} from "./gi_inline_shadow_alpha.js";
 /**
  * M3 3-Stage Cascaded Merged-CWBVH-8 Surface Cache Update Shaders (`GI/world cache update`).
  *
@@ -26,6 +27,7 @@ import {
   GI_CWBVH8_MASK_ALPHA_OMM,
   GI_CWBVH8_MASK_OPAQUE,
   giCwbvh8RefractTraceInlineWgsl,
+  giCwbvh8RefractTraceCore8InlineWgsl,
 } from "./gi_cwbvh8.js";
 import {
   GI_SURFACE_CACHE_D0,
@@ -796,7 +798,7 @@ fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> vec3f {
  * Stage 2 module: `gi_sc_split_cwbvh8_trace`.
  * Pure Merged-CWBVH-8 traversal over 64-bin sorted cache rays (2 bind groups, 15 SBs <= 16, 3.5 KiB LDS, ~44 VGPRs).
  */
-export function giSurfaceCacheSplitCwbvh8TraceWgsl(): string {
+export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null): string {
   return /* wgsl */ `
 ${SPLIT_COMMON_STRUCTS_WGSL}
 ${giDynamicBounceMathWgsl()}
@@ -814,18 +816,20 @@ struct GiScWorldSun {
 @group(0) @binding(4) var<storage, read> gi_dynamic_mask: array<u32>;
 @group(0) @binding(5) var<uniform> gi_sc_world_sun: GiScWorldSun;
 
-${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true })}
+${replay===null?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true }):giCwbvh8RefractTraceCore8InlineWgsl(64,1)}
+${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,3)}
 
 @compute @workgroup_size(64)
 fn gi_sc_split_cwbvh8_trace(
   @builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
+  let workIndex=${replay===null?"id.x":"replay_begin(id.x)"};
   let rayCount = gi_sc_counters[0];
-  if id.x >= rayCount || id.x >= arrayLength(&gi_sc_sorted_indices) {
+  if workIndex >= rayCount || workIndex >= arrayLength(&gi_sc_sorted_indices) {
     return;
   }
-  let origIdx = gi_sc_sorted_indices[id.x];
+  let origIdx = gi_sc_sorted_indices[workIndex];
   if origIdx >= arrayLength(&gi_sc_rays) || origIdx >= arrayLength(&gi_sc_hits) {
     return;
   }
@@ -835,6 +839,7 @@ fn gi_sc_split_cwbvh8_trace(
   var out: GiScSplitHit;
   out.info = vec4u(0u);
   out.surf = vec4u(0u);
+  var waiting=false;
 
   // Single rfr_trace_ray call site (zero DXC multi-inlining compile stall / VGPR bloat):
   // step 0 = bounce closest-hit (rayKind == 0) OR shadow early-exit any-hit (rayKind != 0);
@@ -854,7 +859,7 @@ fn gi_sc_split_cwbvh8_trace(
   var savedS = ${GI_SURFACE_CACHE_S0};
   for (var step = 0u; step < 3u; step++) {
     let curTMin = select(0.004, 0.0005, stepIsWallCheck);
-    let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, rayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);
+    ${replay===null?`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, rayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);`:`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,rayMask,isAnyHit,isAnyHit,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
     // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
     if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
     if step == 0u {
@@ -877,8 +882,8 @@ fn gi_sc_split_cwbvh8_trace(
             0u
           );
           if isDynamic {
-            if hit.matSlot < arrayLength(&shi_optics) {
-              out.surf = shi_optics[hit.matSlot].surfaceMeta;
+            if hit.matSlot < ${replay===null?"arrayLength(&shi_optics)":"shi_optics_count()"} {
+              out.surf = ${replay===null?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.surfaceMeta;
             }
             out.surf.w = 0u;
             savedHitP = ray.origin + ray.dir * hit.hitT;
@@ -985,6 +990,7 @@ fn gi_sc_split_cwbvh8_trace(
     }
   }
   gi_sc_hits[origIdx] = out;
+  ${replay===null?"":"if !waiting { replay_end(id.x); }"}
 }
 `;
 }

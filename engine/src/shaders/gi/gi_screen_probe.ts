@@ -1,3 +1,4 @@
+import {giInlineShadowAlphaReplayWgsl} from "./gi_inline_shadow_alpha.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import type { GlobalIlluminationProfile } from "../../render/gi/GlobalIlluminationSettings.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
@@ -11,6 +12,7 @@ import {
   GI_CWBVH8_MASK_OPAQUE,
   GI_CWBVH8_MASK_TRANSPARENT_TINT,
   giCwbvh8RefractTraceInlineWgsl,
+  giCwbvh8RefractTraceCore8InlineWgsl,
 } from "./gi_cwbvh8.js";
 import {
   GI_SURFACE_CACHE_CAPACITY,
@@ -1861,7 +1863,7 @@ fn gi_screen_probe_sort_misses(
  * 2 bind groups, 14 storage buffers (<= 16), 3.5 KiB LDS (<= 16 KiB). Traces closest-hit opaque/alpha triangles
  * at cm-scale bias (zero 5 cm thin-wall/louver leak) and evaluates exact CWBVH-8 sun shadows + material surfaceMeta
  * for dynamic instances (deleting hardcoded amb.diffuse * 0.35 fake fill). */
-export function giScreenProbeWorldTraceCwbvh8Wgsl(): string {
+export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null): string {
   return /* wgsl */ `
 ${SHARED_STRUCTS_WGSL}
 ${giDynamicBounceMathWgsl()}
@@ -1883,23 +1885,26 @@ struct GiScreenProbeWorldSun {
 @group(0) @binding(3) var<storage, read> gi_dynamic_mask: array<u32>;
 @group(0) @binding(4) var<uniform> gi_probe_world_sun: GiScreenProbeWorldSun;
 
-${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true })}
+${replay===null?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true }):giCwbvh8RefractTraceCore8InlineWgsl(64,1)}
+${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,4)}
 
 @compute @workgroup_size(64)
 fn gi_screen_probe_world_trace_cwbvh8(
   @builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
+  let workIndex=${replay===null?"id.x":"replay_begin(id.x)"};
   let count = gi_probe_counters[0];
-  if id.x >= count || id.x >= arrayLength(&gi_probe_ray_queue) || id.x >= arrayLength(&gi_probe_cwbvh_hits) {
+  if workIndex >= count || workIndex >= arrayLength(&gi_probe_ray_queue) || workIndex >= arrayLength(&gi_probe_cwbvh_hits) {
     return;
   }
-  let item = gi_probe_ray_queue[id.x];
+  let item = gi_probe_ray_queue[workIndex];
   let opaqueRayMask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
   var curRayMask = opaqueRayMask | ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u;
   var out: GiScreenProbeCwbvhHit;
   out.info = vec4u(0u);
   out.surf = vec4u(0u);
+  var waiting=false;
 
   // Single rfr_trace_ray call site (zero DXC multi-inlining compile stall / VGPR bloat):
   // primaryPhase = true: closest-hit primary miss ray (includes 1-step White-Furnace-conserving
@@ -1920,19 +1925,19 @@ fn gi_screen_probe_world_trace_cwbvh8(
   var savedHitN = vec3f(0.0, 1.0, 0.0);
   var dynBounceDir = vec3f(0.0, 1.0, 0.0);
   var savedS = ${GI_SURFACE_CACHE_S0};
-  for (var step = 0u; step < 3u; step++) {
+  for (var step = 0u; step < 4u; step++) {
     let curTMin = select(0.004, 0.0005, stepIsWallCheck);
-    let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);
+    ${replay===null?`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);`:`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,curRayMask,isAnyHit,isAnyHit,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
     // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
     if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
     if primaryPhase {
       if hit.hit {
-        let isTransHit = (shi_instances[hit.ordinal].flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
+        let isTransHit = (${replay===null?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"} & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
         if isTransHit && glassTintPacked == 0u && step == 0u {
           // 1-step energy-conserving colored-glass transmission (White Furnace: albedo=1, sigma=0 -> tint=1.0 exact).
           var gTint = vec3f(1.0);
-          if hit.matSlot < arrayLength(&shi_optics) {
-            let optG = shi_optics[hit.matSlot];
+          if hit.matSlot < ${replay===null?"arrayLength(&shi_optics)":"shi_optics_count()"} {
+            let optG = ${replay===null?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"};
             let sG = unpack4x8unorm(optG.surfaceMeta.x);
             let trG = clamp(bitcast<f32>(optG.optMeta.w), 0.0, 1.0);
             let slabG = max(bitcast<f32>(optG.optMeta.x), 0.0);
@@ -1975,8 +1980,8 @@ fn gi_screen_probe_world_trace_cwbvh8(
           select(glassTintPacked, 0u, isDynamic)
         );
         if isDynamic {
-          if hit.matSlot < arrayLength(&shi_optics) {
-            out.surf = shi_optics[hit.matSlot].surfaceMeta;
+          if hit.matSlot < ${replay===null?"arrayLength(&shi_optics)":"shi_optics_count()"} {
+            out.surf = ${replay===null?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.surfaceMeta;
           }
           out.surf.w = 0u;
           savedHitP = item.point + item.vector * totalHitT;
@@ -2080,7 +2085,8 @@ fn gi_screen_probe_world_trace_cwbvh8(
       break;
     }
   }
-  gi_probe_cwbvh_hits[id.x] = out;
+  gi_probe_cwbvh_hits[workIndex] = out;
+  ${replay===null?"":"if !waiting { replay_end(id.x); }"}
 }
 `;
 }
