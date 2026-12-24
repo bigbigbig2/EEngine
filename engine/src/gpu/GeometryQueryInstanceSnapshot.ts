@@ -12,9 +12,10 @@ export class GeometryQueryInstanceSnapshot {
   readonly count: number;
   readonly geometryKeys: Uint32Array;
   readonly instanceFlags: Uint32Array;
+  private readonly lifetimeGenerations: Uint32Array;
   readonly contentRevision: number;
   private source: GpuSceneQueryBindings;
-  private readonly domain: ReturnType<GpuScene["domain"]>;
+  private domain: ReturnType<GpuScene["domain"]>;
   private readonly handles: ResourceHandle[] = [];
   private encodedCommand: GPUCommandContext | null = null;
   private copied = false;
@@ -46,10 +47,13 @@ export class GeometryQueryInstanceSnapshot {
     private mutationCommand?: GPUCommandContext
   ) {
     this.source = scene.queryBindings(mutationCommand);
-    this.domain = scene.domain(world);
+    const domain = scene.domain(world);
+    // Physical slots are immutable snapshot truth, not a view into a mutable scene entry.
+    this.domain = { ...domain, physicalSlots: domain.physicalSlots.slice() };
     this.count = this.domain.count;
     this.geometryKeys = scene.queryGeometryKeys(world, mutationCommand);
     this.instanceFlags = scene.queryInstanceFlags(world, mutationCommand);
+    this.lifetimeGenerations = scene.queryInstanceLifetimeGenerations(world, mutationCommand);
     this.contentRevision = scene.effectiveContentRevision(mutationCommand);
     const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
     if (
@@ -251,14 +255,39 @@ export class GeometryQueryInstanceSnapshot {
     );
   }
 
-  /** Re-copies instance records in place for non-structural patches (transform/material/visibility). */
-  refreshInPlace(command: GPUCommandContext): boolean {
-    if (!this.canRefreshInPlace(command)) return false;
+  /** Re-copy the same physical instances; material publication may remap all
+   * directory handles and replace the active-slot buffer without changing the
+   * query's geometry. In that case prove every ordinal, Product generation and
+   * lifetime before reusing the AS. No geometry/identity change is tolerated. */
+  refreshInPlace(command: GPUCommandContext, proveMaterialRemap = false): boolean {
+    let nextFlags: Uint32Array | null = null;
+    if (!proveMaterialRemap) {
+      if (!this.canRefreshInPlace(command)) return false;
+    } else {
+      if (!this.valid || !this.copied || command.closed || command.device !== this.device ||
+          !this.scene.hasDomain(this.world) || !this.scene.queryBindingsReadable(command)) return false;
+      const same = (a: Uint32Array, b: Uint32Array): boolean =>
+        a.length === b.length && a.every((value, i) => value === b[i]);
+      const nextDomain = this.scene.domain(this.world);
+      if (nextDomain.count !== this.count || !same(nextDomain.physicalSlots, this.domain.physicalSlots) ||
+          !same(this.scene.queryGeometryKeys(this.world, command), this.geometryKeys) ||
+          !same(this.scene.queryInstanceLifetimeGenerations(this.world, command), this.lifetimeGenerations)) return false;
+      nextFlags = this.scene.queryInstanceFlags(this.world, command);
+      if (nextFlags.length !== this.instanceFlags.length) return false;
+    }
     const current = this.scene.queryBindings(command);
     const effectiveRev = this.scene.effectiveContentRevision(command);
     const prevSource = this.source;
     const prevPublished = this.publishedRevision;
+    const prevDomain = this.domain;
+    const prevFlags = nextFlags === null ? null : this.instanceFlags.slice();
     this.source = current;
+    if (nextFlags !== null) {
+      const domain = this.scene.domain(this.world);
+      this.domain = { ...domain, physicalSlots: domain.physicalSlots.slice() };
+      this.instanceFlags.set(nextFlags);
+      command.onBeforeFinish.addOne(() => this.assertCurrent(command));
+    }
     this.publishedRevision = effectiveRev;
     this.encodedCommand = command;
     command.onFinished.addOne(() => {
@@ -275,6 +304,8 @@ export class GeometryQueryInstanceSnapshot {
       },
       aborted: () => {
         this.source = prevSource;
+        this.domain = prevDomain;
+        if (prevFlags !== null) this.instanceFlags.set(prevFlags);
         this.publishedRevision = prevPublished;
         this.encodedCommand = null;
       },
@@ -295,6 +326,13 @@ export class GeometryQueryInstanceSnapshot {
         first * GPU_INSTANCE_RECORD_STRIDE,
         (end - first) * GPU_INSTANCE_RECORD_STRIDE
       );
+      if (nextFlags !== null) {
+        command.copyBufferToBuffer(
+          current.identities, slot * GPU_INSTANCE_IDENTITY_STRIDE,
+          this.identitySnapshot, first * GPU_INSTANCE_IDENTITY_STRIDE,
+          (end - first) * GPU_INSTANCE_IDENTITY_STRIDE
+        );
+      }
       first = end;
     }
     return true;

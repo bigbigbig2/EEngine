@@ -759,6 +759,15 @@ export class WorldSceneQuery {
 
     this.encodedSerial = serial;
 
+    const native = input.runtime.nativeMaterials;
+    const pub = native?.publication;
+    const opticsIdentity = native?.identity ?? -1;
+    const opticsRevision = native?.revision ?? 0;
+    // A newly published material directory can move every handle even when
+    // the scene's geometry/lifetimes are unchanged. Try a proven same-command
+    // remap instead of sampling an old compact snapshot with new optics.
+    let allowMaterialRemap = opticsIdentity !== this.lastOpticsIdentity ||
+      opticsRevision !== this.lastOpticsRevision || (pub?.shadowOpticsBuffer ?? null) !== this.lastOpticsBuffer;
     const gpuScene = this.graphics.gpu_scene;
     const readable = gpuScene.queryBindingsReadable(command);
     const sceneRevNow = readable ? gpuScene.effectiveContentRevision(command) : this.lastSceneRevision;
@@ -769,6 +778,7 @@ export class WorldSceneQuery {
         let structural = false;
         for (let i = 0; i < changes.entries.length; i++) {
           const kind = changes.entries[i]!.kind;
+          if (kind === "material") allowMaterialRemap = true;
           if (kind !== "transform" && kind !== "material") {
             structural = true;
             break;
@@ -787,6 +797,7 @@ export class WorldSceneQuery {
       window: { center: input.cameraPosition, half: WORLD_SCENE_QUERY_HALF_EXTENT },
       trailingTransactions: input.trailingTransactions,
       allowInPlaceRefresh,
+      allowMaterialRemap,
       maxQueryBytes:
         demand.profile === "quality"
           ? GI_LEASE_MAX_BYTES_QUALITY
@@ -797,10 +808,6 @@ export class WorldSceneQuery {
     this.syncMaterials(command, input.runtime, needFullMaterials, input.pipelineDependencies);
 
     const rawGeneration = this.lease.generation;
-    const native = input.runtime.nativeMaterials;
-    const pub = native?.publication;
-    const opticsIdentity = native?.identity ?? -1;
-    const opticsRevision = native?.revision ?? 0;
 
     if (rawGeneration === null) {
       const snap = this.buildUnreadySnapshot(command, serial, demand, "building", opticsIdentity, opticsRevision);
@@ -809,7 +816,7 @@ export class WorldSceneQuery {
     }
 
     // Never bind a generation whose retained product page leases were invalidated (e.g. during page/product swap).
-    if (!rawGeneration.query.leasesValid) {
+    if (!rawGeneration.query.leasesValid || !rawGeneration.source.isCurrent(command)) {
       const snap = this.buildUnreadySnapshot(command, serial, demand, "stale-epoch", opticsIdentity, opticsRevision);
       this.lastSnapshot = snap;
       return snap;

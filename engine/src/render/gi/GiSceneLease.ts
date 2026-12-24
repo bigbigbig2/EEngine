@@ -268,6 +268,8 @@ export class GiSceneLease {
     readonly trailingTransactions: boolean;
     /** When true (G3a non-structural patch), attempt in-place snapshot/transform refresh instead of lease rebuild. */
     readonly allowInPlaceRefresh?: boolean;
+    /** Material directory replacement can reuse AS only after ordinal/key/lifetime proof. */
+    readonly allowMaterialRemap?: boolean;
     /** Admitted GPU byte budget for GiSceneQuery metadata + BVH + optional triangle cache. */
     readonly maxQueryBytes?: number;
   }): void {
@@ -300,10 +302,10 @@ export class GiSceneLease {
     if (
       stale &&
       !productMismatch &&
-      input.allowInPlaceRefresh === true &&
+      (input.allowInPlaceRefresh === true || input.allowMaterialRemap === true) &&
       !input.trailingTransactions &&
       this.current !== null &&
-      this.current.source.refreshInPlace(command)
+      this.current.source.refreshInPlace(command, input.allowMaterialRemap === true)
     ) {
       // Refresh the live generation's transforms & TLAS in place even when `outside` is true:
       // `this.current` still serves shadow/GI rays until a centered replacement promotes, so
@@ -354,9 +356,9 @@ export class GiSceneLease {
       // non-structural rigid-body motion; refresh the pending snapshot in place instead.
       if (
         !(
-          input.allowInPlaceRefresh === true &&
+          (input.allowInPlaceRefresh === true || input.allowMaterialRemap === true) &&
           !input.trailingTransactions &&
-          pending.source.refreshInPlace(command)
+          pending.source.refreshInPlace(command, input.allowMaterialRemap === true)
         )
       ) {
         this.abandon(pending);

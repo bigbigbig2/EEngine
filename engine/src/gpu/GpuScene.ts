@@ -2659,6 +2659,23 @@ export class GpuScene {
     return flags;
   }
 
+  /** Non-ABA identity proof for a material-only remap of an existing query.
+   * Reads the same frame-admitted CPU instance records as the geometry keys. */
+  queryInstanceLifetimeGenerations(handle: InstanceSetHandle, command?: GPUCommandContext): Uint32Array {
+    this.queryBindings(command);
+    const entry = this.requireEntry(
+      handle, "pending", "resident", "pending-patch", "pending-append", "pending-remove", "pending-reconcile"
+    );
+    const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
+    const count = domain === entry ? entry.count : domain.physicalSlots.length;
+    const view = new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
+    const generations = new Uint32Array(count);
+    for (let i = 0; i < count; i++) {
+      generations[i] = view.getUint32(i * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation, true);
+    }
+    return generations;
+  }
+
   hasDomain(handle: InstanceSetHandle): boolean {
     const runtime = HANDLE_STATE.get(handle as object);
     const entry = runtime?.scene === this ? this.slots[runtime.slot]?.entry : undefined;

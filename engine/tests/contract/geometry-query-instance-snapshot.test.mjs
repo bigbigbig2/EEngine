@@ -32,6 +32,7 @@ function fixture() {
   };
   const world = {};
   const domain = { activeSlots: {}, count: 3, physicalSlots: Uint32Array.of(0, 1, 2) };
+  const keys = new Uint32Array(domain.count * 3), flags = new Uint32Array(domain.count), lifetimes = Uint32Array.of(1, 2, 3);
   // Mirrors GpuScene: an uncommitted mutation is readable only by its owner.
   let pendingOwner = null;
   const scene = {
@@ -41,9 +42,12 @@ function fixture() {
       return binding;
     },
     queryBindingsReadable: (owner) => pendingOwner === null || owner === pendingOwner,
-    domain: () => domain,
+    domain: () => Object.freeze({ ...domain }),
     hasDomain: () => true,
-    queryGeometryKeys: () => new Uint32Array(domain.count * 4)
+    effectiveContentRevision: () => binding.contentRevision,
+    queryGeometryKeys: () => keys.slice(),
+    queryInstanceFlags: () => flags.slice(),
+    queryInstanceLifetimeGenerations: () => lifetimes.slice()
   };
   const command = () => ({
     device,
@@ -66,8 +70,17 @@ function fixture() {
     buffers,
     command,
     mutate() {
-      binding = { ...binding, contentRevision: binding.contentRevision + 1 };
+      binding = { ...binding, contentRevision: binding.contentRevision + 1, mutationSerial: binding.mutationSerial + 1 };
     },
+    remapMaterial() {
+      binding = { ...binding, contentRevision: binding.contentRevision + 1, mutationSerial: binding.mutationSerial + 1,
+        instances: { size: 3 * 176 }, identities: { size: 3 * 16 } };
+      domain.activeSlots = {};
+      flags[1] = 72;
+    },
+    changeLifetime() { lifetimes[1]++; },
+    changeGeometry() { keys[4]++; },
+    changePhysical() { domain.physicalSlots = Uint32Array.of(0, 2, 1); },
     beginMutation(owner) {
       pendingOwner = owner;
     },
@@ -197,4 +210,44 @@ test("candidate query copy is tied to its mutation command and detects an aborte
   serial++;
   assert.throws(() => stale.encode(f.command()), /GpuScene changed/);
   stale.destroy();
+});
+
+test("material remap refreshes identical ordinal, geometry and lifetime even after table replacement", () => {
+  const f = fixture();
+  const snapshot = new GeometryQueryInstanceSnapshot(f.device, f.scene, f.world);
+  const producer = f.command();
+  snapshot.encode(producer);
+  producer.closed = true;
+  producer.onFinished.send1(producer);
+  f.remapMaterial();
+  const consumer = f.command();
+  assert.equal(snapshot.isCurrent(consumer), false);
+  assert.equal(snapshot.refreshInPlace(consumer), false, "ordinary fast path cannot assume replacement identity");
+  assert.equal(snapshot.refreshInPlace(consumer, true), true);
+  assert.equal(snapshot.isCurrent(consumer), true, "same-command remap must be publishable");
+  assert.equal(snapshot.instanceFlags[1], 72);
+  assert.equal(consumer.copies.length, 2, "real compact source and parallel lineage are refreshed");
+  assert.deepEqual(consumer.copies.map(c => c[4]), [3 * 176, 3 * 16]);
+  consumer.observers[0].aborted(new Error("cancel material"));
+  assert.equal(snapshot.instanceFlags[1], 0, "rollback recovers the original classification");
+  assert.equal(snapshot.isCurrent(f.command()), false, "aborted remap does not claim the new directory");
+  snapshot.destroy();
+});
+
+test("material remap refuses geometry, physical slot and lifetime ABA changes", () => {
+  for (const mutation of ["changeLifetime", "changeGeometry", "changePhysical"]) {
+    const f = fixture();
+    const snapshot = new GeometryQueryInstanceSnapshot(f.device, f.scene, f.world);
+    const producer = f.command();
+    snapshot.encode(producer);
+    producer.closed = true;
+    producer.onFinished.send1(producer);
+    f.remapMaterial();
+    f[mutation]();
+    const c = f.command();
+    assert.equal(snapshot.refreshInPlace(c, true), false, mutation);
+    assert.equal(c.copies.length, 0, mutation);
+    assert.equal(snapshot.isCurrent(c), false, mutation);
+    snapshot.destroy();
+  }
 });
