@@ -855,6 +855,8 @@ fn gi_sc_split_cwbvh8_trace(
   for (var step = 0u; step < 3u; step++) {
     let curTMin = select(0.004, 0.0005, stepIsWallCheck);
     let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, rayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);
+    // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
+    if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
     if step == 0u {
       if rayKind == 0u {
         if hit.hit {
@@ -1064,10 +1066,12 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
     let locKind = gi_sc_hits[localRayIdx].info.x & 3u;
     if locKind == 3u {
       flags |= GI_SC_LOCAL_VALID;
-    } else {
+    } else if locKind == 1u {
       flags |= GI_SC_LOCAL_VALID;
       localIrradiance = vec3f(0.0);
       diag |= ${GI_SURFACE_CACHE_DIAG.localBlocked}u;
+    } else {
+      flags &= ~GI_SC_LOCAL_VALID;
     }
   }
 

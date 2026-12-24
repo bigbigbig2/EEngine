@@ -22,11 +22,15 @@
  *      `neg-v7-as-omm`, `neg-corrupt-omm-bytes`, `neg-wrong-tri-omm`, `neg-wrong-product-id`, `neg-missing-binding`.
  */
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
+import {RectAreaLight} from "../../.test-dist/light/RectAreaLight.js";
+import {armCaptureOverrides,clearCaptureOverrides} from "../../.test-dist/devtools/CaptureOverrides.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { AssetReleaseScene } from "../../.test-dist/loaders/loadAssetRelease.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GiCore8AlphaTrace } from "../../.test-dist/render/gi/GiCore8AlphaTrace.js";
+import { GiInlineShadowAlphaBatch } from "../../.test-dist/render/gi/GiInlineShadowAlphaBatch.js";
+import {giInlineShadowAlphaAppendWgsl,giInlineShadowAlphaReadWgsl} from "../../.test-dist/shaders/gi/gi_inline_shadow_alpha.js";
 import {
   GI_CORE8_ALPHA_INTERNAL_ARGS_BYTES,
   GI_CORE8_ALPHA_QUERY_WGSL,
@@ -34,7 +38,7 @@ import {
 } from "../../.test-dist/shaders/gi/gi_core8_alpha.js";
 import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../.test-dist/shaders/gi/gi_scene_material.js";
-import { GI_CWBVH8_WORKGROUP } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
+import { GI_CWBVH8_WORKGROUP, giCwbvh8ShadowInlineWgsl } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import {
   buildSparseOpacityMicromapN3,
   withOpacityMicromapBinding
@@ -165,6 +169,10 @@ export async function runR107OmmSidecarGpu() {
   try {
     await renderer.initialize({ context: canvas.getContext("webgpu") });
     const device = renderer.device;
+    const sunOwner = renderer._sunShadowPass;
+    sunOwner.traceAuditEnabled = true;
+    sunOwner.certAuditForceTrace = true;
+    sunOwner.alphaBatchLanesForTesting = 16384;
     device.addEventListener("uncapturederror", (e) => gpuErrors.push(e.error.message));
     renderer.resize(W, H);
     renderer.bloom_enabled = false;
@@ -215,6 +223,41 @@ export async function runR107OmmSidecarGpu() {
         `hasMats=${!!world?.worldQuery?.materials}, ` +
         `hasPub=${!!runtime?.nativeMaterials?.publication}, slots=${runtime?.swOmmBySlot?.size ?? 0})`
       );
+    };
+
+    // Actual production Stage2/Stage3/consumer audit on the existing engine owner:
+    // force enough geometric work to cross an ordinary bounded chunk, not a debug
+    // fake ray source. The cold counters add zero operations in normal frames.
+    const waitSunCoverage = async (view,label,requireUnknown) => {
+      const deadline=performance.now()+35000;
+      let last=null;
+      while(performance.now()<deadline) {
+        await drawN(view,2);
+        const audit=sunOwner.tileEvidenceAudit;
+        if(!audit.traceAuditBuffer || !audit.alphaChunkArgs || !audit.rawVisDistBuffer)continue;
+        const counters=Array.from(await readBufferU32(device,audit.traceAuditBuffer));
+        const raw=await readBufferU32(device,audit.rawVisDistBuffer,audit.width*audit.height*4);
+        const pending=raw.reduce((n,v)=>n+Number((v&0x80000000)!==0),0);
+        const args=Array.from(await readBufferU32(device,audit.alphaChunkArgs));
+        const stride=device.limits.minUniformBufferOffsetAlignment/4;
+        const chunkCount=args.length/stride;
+        let nonemptyChunks=0;
+        for(let i=0;i<chunkCount;i++)if(args[i*stride]>0)nonemptyChunks++;
+        last={label,requested:counters[9],admitted:counters[10],resolved:counters[11],
+          unresolved:counters[12],structural:counters[13],overflow:counters[14],rawPending:pending,
+          productionRays:counters[1],nonemptyChunks,chunkCount};
+        if(counters[9]!==counters[10]||counters[10]!==counters[11]||pending!==0||
+          counters[12]+counters[13]+counters[14]!==0||(requireUnknown&&counters[9]===0))continue;
+        const vs=[...renderer.viewStates.values()].at(-1);
+        const mask=vs?.surface?.lastProducts?.deferredLightingAudit?.sunShadowMask;
+        if(!mask)continue;
+        const rgba=await readRgbaTexture(device,mask,audit.width,audit.height);
+        const outputPending=rgba.reduce((n,v,i)=>n+Number(i%4===3&&v>0&&v<128),0);
+        check(outputPending===0,"R2.14 final Sun output contains unresolved sample despite producer receipt");
+        check(nonemptyChunks>1,"R2.14 real production exact admission must exercise multiple chunks");
+        return {...last,outputPending};
+      }
+      throw new Error("R2.14 production Sun coverage never settled: "+JSON.stringify(last));
     };
 
     const loadReleaseScene = async (variant) => {
@@ -400,7 +443,106 @@ export async function runR107OmmSidecarGpu() {
     }
     check(withSidecar.runtime.swOmmTable !== null, "VSM swOmmTable must be built for cooked MASK release");
 
+
+    // R2.14: The SAME generated production inline visibility kernel, on the same
+    // physical geometry/mask/UV lookup and ray grid as Core8 exact Native coverage.
+    // Stop before the backwall so only the panel can block. A majority OMM hint,
+    // absent OMM, or wrong product identity cannot replace the exact alpha test.
+    const inlineOutput = device.createBuffer({
+      size: grid.count * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+    const inlineBatch = await GiInlineShadowAlphaBatch.create(device,grid.count);
+    cleanups.push(async () => {inlineOutput.destroy(); await inlineBatch.retire();});
+    const inlineG0 = device.createBindGroupLayout({ entries: [
+      {binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}},
+      {binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:"storage"}},
+      {binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:"storage"}},
+      {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:"storage"}}
+    ] });
+    const inlineG1 = device.createBindGroupLayout({ entries: Array.from({length:11},(_,binding)=>({
+      binding,visibility:GPUShaderStage.COMPUTE,buffer:{type:binding===9?"uniform":"read-only-storage"}
+    })) });
+    const inlineLayout = device.createPipelineLayout({bindGroupLayouts:[inlineG0,inlineG1]});
+    const inlineGroup0 = device.createBindGroup({layout:inlineG0,entries:[
+      {binding:0,resource:{buffer:rayBuf}},
+      {binding:1,resource:{buffer:inlineOutput}},
+      {binding:2,resource:{buffer:inlineBatch.requests}},
+      {binding:3,resource:{buffer:inlineBatch.args}}
+    ]});
+    const inlinePipelines = new Map();
+    for (const hasOmm of [true,false]) {
+      const module = device.createShaderModule({label:"R2.14 generated inline exact-alpha negative",
+        code: giCwbvh8ShadowInlineWgsl(true,64,1,true,true,false,hasOmm,true) + giInlineShadowAlphaAppendWgsl(0,2,3) + `
+        struct TestRay {originNear:vec4f,directionFar:vec4f,rules:vec4u}
+        @group(0) @binding(0) var<storage,read> rays:array<TestRay>;
+        @group(0) @binding(1) var<storage,read_write> results:array<vec4f>;
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) lane:u32) {
+          if(gid.x>=arrayLength(&rays)) {return;}
+          let r=rays[gid.x];
+          let q=sh_trace_shadow_ray(r.originNear.xyz,r.directionFar.xyz,r.originNear.w,2.5,r.rules.x,lane);
+          results[gid.x]=q;
+          if shi_alpha_pending(q) { _ = shi_append_alpha(q,r.originNear.xyz,r.directionFar.xyz,r.originNear.w,2.5,r.rules.x,false,gid.x); }
+        }`
+      });
+      inlinePipelines.set(hasOmm,await device.createComputePipelineAsync({layout:inlineLayout,compute:{module,entryPoint:"main"}}));
+    }
+    const resolveModule=device.createShaderModule({label:"R2.14 sparse shared exact merge",code:giInlineShadowAlphaReadWgsl(1,0,1,2)+`
+      @group(0) @binding(0) var<storage,read_write> result:array<vec4f>;
+      @compute @workgroup_size(64)
+      fn main(@builtin(global_invocation_id) gid:vec3u) {
+        if gid.x>=shi_alpha_count.w { return; }
+        result[shi_alpha_resolve_id(gid.x)] = shi_alpha_resolve_value(gid.x);
+      }`});
+    const resolvePipe=await device.createComputePipelineAsync({layout:"auto",compute:{module:resolveModule,entryPoint:"main"}});
+    const resolveG0=device.createBindGroup({layout:resolvePipe.getBindGroupLayout(0),entries:[
+      {binding:0,resource:{buffer:inlineOutput}}]});
+    const resolveG1=device.createBindGroup({layout:resolvePipe.getBindGroupLayout(1),entries:[
+      {binding:0,resource:{buffer:inlineBatch.requests}},
+      {binding:1,resource:{buffer:inlineBatch.state}},
+      {binding:2,resource:{buffer:inlineBatch.args,size:16}}]});
+    const inlineCoverageEvidence = [];
+    const traceInline = async (world, reference, label, hasOmm=true) => {
+      const query=world.worldQuery.activeInlineQuery;
+      const cmd=GPUCommandContext.create(renderer.graphics,"Renderer/visibility-frame");
+      const materials=world.worldQuery.materials;
+      materials.resetGatedDispatchArgs(cmd);
+      const g1=query.encodeInlineShadowGroup(cmd,inlineG1);
+      check(g1!==null,"R2.14 actual inline bind group must encode");
+      const pass=cmd.gpu_encoder.beginComputePass({label:"R2.14 real inline coverage"});
+      inlineBatch.reset(cmd,pass);
+      pass.setPipeline(inlinePipelines.get(hasOmm)); pass.setBindGroup(0,inlineGroup0); pass.setBindGroup(1,g1);
+      pass.dispatchWorkgroups(Math.ceil(grid.count/64));
+      check(inlineBatch.encode(cmd,pass,query,materials), "R2.14 shared native alpha must encode");
+      pass.setPipeline(resolvePipe);pass.setBindGroup(0,resolveG0);pass.setBindGroup(1,resolveG1);
+      pass.dispatchWorkgroupsIndirect(inlineBatch.args,0);pass.end();
+      cmd.finish(); await cmd.gpuDone;
+      const words=await readBufferU32(device,inlineOutput);
+      const values=new Float32Array(words.buffer);
+      const args=await readBufferU32(device,inlineBatch.args);
+      const stats={label,hasOmm,rays:grid.count,requests:args[8],admitted:args[3],overflow:args[9],referenceBlockers:0,referenceClear:0,falseClear:0,falseBlocked:0,
+        fractional:0,pending:0,wrongNearest:0,nonFinite:0,wrong:0};
+      for(let i=0;i<grid.count;i++){
+        const c=reference.finalClasses[i];
+        check(c===1||c===2,"R2.14 exact reference is unresolved");
+        const expected=c===1?0:1;
+        const v=values.subarray(4*i,4*i+4);
+        if(c===1)stats.referenceBlockers++;else stats.referenceClear++;
+        if(!v.every(Number.isFinite)){stats.nonFinite++;stats.wrong++;continue;}
+        if(v[3]<0){stats.pending++;stats.wrong++;continue;}
+        if(c===1&&v[0]===1)stats.falseClear++;
+        if(c===2&&v[0]===0)stats.falseBlocked++;
+        if(v[0]>0&&v[0]<1)stats.fractional++;
+        const nearestWrong=c===1?Math.abs(v[3]-reference.finalDists[i])>1e-3:v[3]!==65000;
+        if(nearestWrong)stats.wrongNearest++;
+        if(v[0]!==expected||v[1]!==expected||v[2]!==expected||nearestWrong)stats.wrong++;
+      }
+      check(args[8]===args[3] && args[9]===0,"R2.14 sparse continuation admission mismatch");
+      inlineCoverageEvidence.push(stats);
+    };
+    const sunWith = await waitSunCoverage(withSidecar.view,"with-sidecar",false);
     const traceWith = await traceAndClassify(withSidecar.world, undefined);
+    await traceInline(withSidecar.world,traceWith,'with-sidecar');
     const rgbaWith = await readRgbaTexture(device, target, W, H);
 
     // =========================================================================
@@ -408,8 +550,59 @@ export async function runR107OmmSidecarGpu() {
     // =========================================================================
     const withoutSidecar = await loadReleaseScene("release-no-omm");
     check(withoutSidecar.runtime.swOmmBySlot === null, "No-OMM release must bind 0 SW-OMM slots");
+    const sunWithout = await waitSunCoverage(withoutSidecar.view,"without-sidecar",true);
     const traceWithout = await traceAndClassify(withoutSidecar.world, undefined);
+    await traceInline(withoutSidecar.world,traceWithout,'without-sidecar');
+    await traceInline(withoutSidecar.world,traceWithout,'no-omm-pipeline',false);
     const rgbaWithout = await readRgbaTexture(device, target, W, H);
+    // Real rect-light / volume readers, not an isolated shadow compute test.
+    // Add identical authored lights/fog only after preserving original frames.
+    const productionOtherCoverage=[];
+    const exerciseOtherCoverage=async(fixture,label,dense=false)=>{
+      const rect=new RectAreaLight();
+      rect.width=1.1;rect.height=1.1;rect.intensity=900;rect.distance=22;rect.casts_shadow=true;
+      rect.position.set(0,0,2.8);rect.lookAt({x:0,y:0,z:-1.5});
+      fixture.scene.add(rect);
+      fixture.scene.volumetrics.configureHeight({enabled:true,froxelEnabled:true,shadows:true,density:0.02});
+      if(dense)armCaptureOverrides(["revert.m2-megalights-roofline"]);
+      try {
+        await renderer.prepare(fixture.scene);
+        const deadline=performance.now()+30000;
+        let last=null;
+        while(performance.now()<deadline){
+          await drawN(fixture.view,2);
+          const state=renderer.viewStates.get(fixture.view);
+          const req=state?.surface?.lastProducts?.deferredLightingAudit?.megaLightsV2RayReq;
+          const shv=state?.sharedShadowVolume;
+          if(!req||!shv?.paramsBuffer)continue;
+          const words=await readBufferU32(device,req);
+          const status=(await readBufferU32(device,shv.paramsBuffer))[59];
+          let traced=0,resolved=0,pending=0,resolvedLit=0,resolvedBlocked=0;
+          for(let i=0;i<words.length;i+=4){
+            const f=words[i+1];
+            if(f&(1<<19))traced++;
+            if(f&(1<<22))pending++;
+            if(f&(1<<23)){resolved++;if(words[i]===0)resolvedBlocked++;else resolvedLit++;}
+          }
+          last={label,dense,traced,resolved,pending,resolvedLit,resolvedBlocked,
+            shvHadPending:(status&0x40000000)!==0,shvRemaining:status&0x3fffffff,
+            shvAllocatedBytes:shv.allocatedBytes};
+          if(resolved>0&&pending===0&&last.shvHadPending&&last.shvRemaining===0&&resolvedLit>0&&resolvedBlocked>0){
+            productionOtherCoverage.push(last);return;
+          }
+        }
+        throw new Error("R2.14 real local/volume alpha coverage never settled: "+JSON.stringify(last));
+      } finally {
+        if(dense)clearCaptureOverrides();
+        fixture.scene.remove(rect);fixture.scene.volumetrics.configureHeight({enabled:false});
+        await renderer.prepare(fixture.scene);
+        await drawN(fixture.view,2);
+      }
+    };
+    await exerciseOtherCoverage(withSidecar,"with-sidecar");
+    await exerciseOtherCoverage(withoutSidecar,"without-sidecar");
+    await exerciseOtherCoverage(withoutSidecar,"without-sidecar-dense",true);
+
 
     // Verify Wave-0 fast-path skips & Unknown fallbacks on EVERY panel (including mirrored LH 288-tri & UV1 32-tri)!
     for (let p = 0; p < grid.panels.length; p++) {
@@ -470,6 +663,7 @@ export async function runR107OmmSidecarGpu() {
       optics: withSidecar.runtime.nativeMaterials?.publication?.shadowOpticsBuffer ?? null
     });
     const traceWrongGen = await traceAndClassify(withSidecar.world, undefined);
+    await traceInline(withSidecar.world,traceWrongGen,'wrong-generation');
     let wrongGenFastResolved = 0;
     let wrongGenMismatches = 0;
     for (let p = 0; p < grid.panels.length; p++) {
@@ -835,7 +1029,11 @@ export async function runR107OmmSidecarGpu() {
       loaderRejections.push({ variant: nc.variant, error: rejectedMsg });
     }
 
+    check(inlineCoverageEvidence.every(e=>e.wrong===0), "R2.14 exact coverage inline failures: "+JSON.stringify(inlineCoverageEvidence));
     return {
+      inlineCoverageEvidence,
+      productionSunCoverage:[sunWith,sunWithout],
+      productionOtherCoverage,
       ok: true,
       gpuErrors,
       width: W,

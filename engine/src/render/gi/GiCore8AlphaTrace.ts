@@ -53,6 +53,9 @@ export interface GiCore8AlphaEncodeOptions {
  * indirect slots only when wave 0 emitted at least one alpha candidate. */
 export class GiCore8AlphaTrace extends GiGpuOwner {
   private readonly hits: GPUBuffer;
+  /** Actual directory/triangle record for a qualified compact hit; identity.x
+   * is coverage-activity, use state.compact.y to qualify the final result. */
+  get resultGeometry(): GPUBuffer { return this.hits; }
   private readonly coverage: GPUBuffer;
   private readonly indirect: readonly [GPUBuffer, GPUBuffer];
   private readonly directLimit: GPUBuffer;
@@ -218,6 +221,14 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     return created;
   }
 
+  /** Freeze the actual Core8 source copies and groups before a consumer opens a
+   * shared compute pass; first-use metadata copies must not occur inside it. */
+  prepare(command: GPUCommandContext, query: GiSceneQuery,
+    shadow?: Parameters<GiSceneQuery["encodeInlineCore8ShadowGroup"]>[2]): boolean {
+    const options = shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false } : { smoothNormals: false };
+    return query.encodeInlineCore8ShadowGroup(command,this.pipelines[0].getBindGroupLayout(1),options) !== null &&
+      query.encodeInlineCore8ShadowGroup(command,this.pipelines[1].getBindGroupLayout(1),options) !== null;
+  }
   /** Writes a compact query result in each state record. The caller owns admission
    * and keeps its geometry and Native material generations frozen until submission.
    * A GPU producer may supply immutable first-wave args. The first vec4u contains

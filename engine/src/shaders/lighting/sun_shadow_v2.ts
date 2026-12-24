@@ -46,6 +46,7 @@ import {
   GI_CWBVH8_MASK_TRANSPARENT_TINT,
   giCwbvh8ShadowInlineWgsl
 } from "../gi/gi_cwbvh8.js";
+import { giInlineShadowAlphaAppendWgsl, giInlineShadowAlphaReadWgsl } from "../gi/gi_inline_shadow_alpha.js";
 import { DEFERRED_SETTINGS_AND_VIEW_WGSL } from "../opaque_deferred_lighting.js";
 import { vsmCullAuxReadWgsl } from "../vsm/vsm_cull_aux.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
@@ -148,6 +149,8 @@ export function unpackSunShadowTileEvidenceCpu(
 }
 
 export interface SunShadowV2ParamsInput {
+  /** Existing world alpha batch tiles admitted per dispatch (0 when inactive). */
+  readonly alphaTilesPerBatch?: number;
   readonly sunDirectionToLight: readonly [number, number, number];
   /** Half-angle tangent `tan(theta_sun_half_rad)`. Physical 0.533 deg sun => ~0.00465. */
   readonly tanSunAngularRadius: number;
@@ -425,7 +428,7 @@ export function packSunShadowV2Params(
   }
   const dispatchWord = movBoxesBase + SUN_SHADOW_V2_MAX_MOVING_BOXES * 8;
   u32[dispatchWord] = dispatchLimit >>> 0;
-  u32[dispatchWord + 1] = 0;
+  u32[dispatchWord + 1] = input.alphaTilesPerBatch ?? 0;
   u32[dispatchWord + 2] = 0;
   u32[dispatchWord + 3] = 0;
   return target;
@@ -1752,7 +1755,8 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   transmissive: boolean,
   hasRt2 = true,
   hasAlphaOmm = true,
-  traceAudit = false
+  traceAudit = false,
+  alphaBatch = false
 ): string {
   const tintBinding = transmissive
     ? `@group(0) @binding(6) var<storage, read_write> raw_tint_out: array<u32>;`
@@ -1808,6 +1812,7 @@ ${SUN_SHADOW_V2_COMMON_WGSL}
 ${SUN_SHADOW_COMPACT_LIST_WGSL}
 ${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
 ${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, true, true, hasAlphaOmm, traceAudit)}
+${alphaBatch ? giInlineShadowAlphaAppendWgsl(0,8,9) : ""}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
@@ -1817,6 +1822,7 @@ ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
 @group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
 ${tintBinding}
 ${auditBinding}
+${alphaBatch ? "@group(0) @binding(10) var<uniform> alpha_chunk: vec4u;" : ""}
 
 @compute @workgroup_size(64)
 fn main(
@@ -1824,7 +1830,9 @@ fn main(
   @builtin(num_workgroups) wg_count: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  let compact_idx = sun_compact_group_index(wg_id, wg_count);
+  let local_idx = sun_compact_group_index(wg_id, wg_count);
+  let compact_idx = local_idx ${alphaBatch ? "+ alpha_chunk.w" : ""};
+  ${alphaBatch ? "if (local_idx >= sun_params.dispatch_limits.y) { return; }" : ""}
   let eligible = active_tiles[${transmissive ? "1u" : "0u"}];
   let max_tiles = sun_params.flags_frame.z;
   if (eligible > max_tiles || compact_idx >= eligible) { return; }
@@ -1899,12 +1907,25 @@ fn main(
   );
   ${auditRecordWgsl}
 
+  if (tr.w < 0.0) {
+    // Raw pending bit survives until actual same-frame Native coverage has resolved.
+    ${traceAudit ? "atomicAdd(&trace_audit[9],1u); if tr.w == -1.0 { atomicAdd(&trace_audit[13],1u); }" : ""}
+    ${alphaBatch ? `
+    if shi_alpha_pending(tr) {
+      let exactOrigin = ray_origin + select(vec3f(0.0), -sun_face * select(0.0, 0.015, is_translucent), dot(ray_dir,sun_face) < 0.0);
+      let admitted = shi_append_alpha(tr, exactOrigin, ray_dir, sun_params.range_params.x, ray_t_max, eff_ray_mask, false,
+        pixel_idx | select(0u, 0x80000000u, wpo_near));
+      ${traceAudit ? "if admitted { atomicAdd(&trace_audit[10],1u); } else { atomicAdd(&trace_audit[14],1u); }" : "_ = admitted;"}
+    }` : ""}
+    return;
+  }
+
   let cwbvh_luma = max(tr.x, max(tr.y, tr.z));
   var final_vis = cwbvh_luma;
   var final_dist = tr.w;
   ${transmissive ? "var final_tint = select(vec3f(1.0), tr.xyz / max(cwbvh_luma, 1.0e-4), cwbvh_luma > 1.0e-4);" : ""}
 
-  if (wpo_near || (flags & SUN_FLAG_HAS_UNBACKED_ALPHA) != 0u) {
+  if (wpo_near) {
     let raw_word = raw_vis_dist[pixel_idx];
     let vsm_vis = sun_unpack_raw_vis(raw_word);
     if (vsm_vis < final_vis) {
@@ -1915,6 +1936,69 @@ fn main(
 
   raw_vis_dist[pixel_idx] = sun_pack_raw(final_vis, final_dist, false);
   ${tintWrite}
+}
+`;
+}
+
+/** Derive bounded alpha-admitted chunks from the actual GPU compact lists.
+ * Each record is both a valid 3D indirect argument and an immutable chunk base. */
+export function sunShadowAlphaPartitionWgsl(strideWords: number): string {
+  return /* wgsl */ `
+${SUN_SHADOW_V2_COMMON_WGSL}
+@group(0) @binding(0) var<storage,read> active_tiles:array<u32>;
+@group(0) @binding(1) var<storage,read_write> args:array<u32>;
+@group(0) @binding(2) var<uniform> sun_params:SunShadowV2Params;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3u) {
+  let cap = sun_params.dispatch_limits.y;
+  if cap == 0u { return; }
+  let tiles = sun_params.flags_frame.z;
+  let chunks = (tiles + cap - 1u) / cap;
+  if gid.x >= chunks * 2u { return; }
+  let kind = gid.x / chunks;
+  let first = (gid.x % chunks) * cap;
+  let eligible = active_tiles[kind];
+  var n = 0u;
+  if eligible <= tiles && eligible > first { n = min(cap, eligible - first); }
+  let limit = sun_params.dispatch_limits.x;
+  let x = min(n,limit);
+  let y = min(max(1u,(n+max(x,1u)-1u)/max(x,1u)),limit);
+  let z = max(1u,(n+max(x*y,1u)-1u)/max(x*y,1u));
+  let dst=gid.x*${strideWords}u;
+  args[dst]=x; args[dst+1u]=y; args[dst+2u]=z; args[dst+3u]=first;
+}
+`;
+}
+
+/** Writes only sparse destinations whose actual exact query completed. For a
+ * transparent ray preserve its proved tint if Native finds no opaque blocker. */
+export function sunShadowInlineAlphaResolveWgsl(transmissive: boolean, audit=false): string {
+  return /* wgsl */ `
+${SUN_SHADOW_V2_COMMON_WGSL}
+${giInlineShadowAlphaReadWgsl(1,0,1,2)}
+@group(0) @binding(0) var<storage,read_write> raw_vis_dist:array<u32>;
+${transmissive ? "@group(0) @binding(1) var<storage,read_write> raw_tint:array<u32>;" : ""}
+${audit ? "@group(0) @binding(2) var<storage,read_write> trace_audit:array<atomic<u32>>;" : ""}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3u) {
+  if gid.x >= shi_alpha_count.w { return; }
+  let dst=shi_alpha_resolve_id(gid.x);
+  let pixel=dst & 0x7fffffffu;
+  if pixel>=arrayLength(&raw_vis_dist) { return; }
+  let value=shi_alpha_resolve_value(gid.x);
+  if value.w < 0.0 { ${audit ? "atomicAdd(&trace_audit[12],1u);" : ""} return; }
+  ${audit ? "atomicAdd(&trace_audit[11],1u);" : ""}
+  let luma=max(value.x,max(value.y,value.z));
+  var vis=luma;
+  var dist=value.w;
+  if (dst & 0x80000000u) != 0u {
+    let raw=raw_vis_dist[pixel];
+    if sun_unpack_raw_vis(raw)<vis {
+      vis=sun_unpack_raw_vis(raw); dist=min(dist,sun_unpack_raw_dist(raw));
+    }
+  }
+  raw_vis_dist[pixel] = sun_pack_raw(vis,dist,false);
+  ${transmissive ? "let tint=select(vec3f(1.0),value.rgb/max(luma,1e-4),luma>1e-4); raw_tint[pixel]=pack4x8unorm(vec4f(tint,1.0));": ""}
 }
 `;
 }
@@ -2175,6 +2259,13 @@ fn main(
     } else {
       valid_surf = true;
       let raw_word = raw_vis_dist[pixel_idx];
+      if ((raw_word & 0x80000000u) != 0u) {
+        // No completed current sample: exclude it from history and prevent hard
+        // tile short-circuit. The explicit zero-weight token survives to output.
+        valid_surf = false;
+        curr_history[pixel_idx] = sun_pack_history(0.0, SUN_NO_HIT_DIST, 0.0);
+        atomicOr(&wg_out_vis_flags,3u);
+      } else {
       raw_vis = sun_unpack_raw_vis(raw_word);
       raw_dist = sun_unpack_raw_dist(raw_word);
       prev_data = vec3f(raw_vis, raw_dist, 0.0);
@@ -2294,6 +2385,7 @@ ${movingReprojBlock}
       if (revert_m2f_edge && reproj_ok && dyn_reproj && abs(raw_vis - prev_data.x) > 0.04) {
         atomicStore(&wg_need_clamp_a, 1u);
       }
+      }
     }
   }
   workgroupBarrier();
@@ -2308,9 +2400,10 @@ ${movingReprojBlock}
       let ly = i32(idx / 10u);
       let sp = clamp(tile_origin + vec2i(lx, ly), vec2i(0), max(dims_i - vec2i(1), vec2i(0)));
       let srz = textureLoad(contact_depth, sp, 0);
-      if (srz > 0.0 && srz <= 1.0) {
+      let halo_word = raw_vis_dist[u32(sp.y) * dims.x + u32(sp.x)];
+      if (srz > 0.0 && srz <= 1.0 && (halo_word & 0x80000000u) == 0u) {
         wg_raw_linz[idx] = sun_view_z_from_rz(srz, settings.inverse_view_projection);
-        wg_raw_vis[idx] = sun_unpack_raw_vis(raw_vis_dist[u32(sp.y) * dims.x + u32(sp.x)]);
+        wg_raw_vis[idx] = sun_unpack_raw_vis(halo_word);
       } else {
         wg_raw_linz[idx] = -1.0;
         wg_raw_vis[idx] = 1.0;
@@ -2570,7 +2663,8 @@ fn main(
     let spx = clamp(base_px + vec2i(tx, ty), vec2i(0), vec2i(dims) - vec2i(1));
     wg_hist[idx] = curr_history[u32(spx.y) * dims.x + u32(spx.x)];
     let rz = textureLoad(contact_depth, spx, 0);
-    wg_linz[idx] = select(-1.0, sun_view_z_from_rz(rz, settings.inverse_view_projection), rz > 0.0 && rz <= 1.0);
+    wg_linz[idx] = select(-1.0, sun_view_z_from_rz(rz, settings.inverse_view_projection),
+      rz > 0.0 && rz <= 1.0 && (wg_hist[idx] >> 26u) != 0u);
   }
   workgroupBarrier();
 
@@ -2639,7 +2733,11 @@ fn main(
     let span_5x5 = f32(max(v_max_q, v_min_q) - v_min_q) * (1.0 / 4095.0);
     let dil_dist = min(sun_decode_d14(min_d14), 65000.0);
     dilated_meta_out[pixel_idx] = pack2x16float(vec2f(dil_dist, span_5x5));
-    if (span_5x5 >= 1.0e-3 && dil_dist < SUN_NO_HIT_DIST * 0.5) {
+    if ((wg_hist[cidx] >> 26u) == 0u) {
+      // A pending visibility is not a black sample. Mark it on the existing
+      // output alpha lane, distinct from normal (0) and VSM debug (1).
+      textureStore(sun_shadow_out,vec2i(id.xy),vec4f(0.0,0.0,0.0,0.25));
+    } else if (span_5x5 >= 1.0e-3 && dil_dist < SUN_NO_HIT_DIST * 0.5) {
       atomicStore(&wg_need_sigma, 1u);
     } else {
       let u_vis = f32(wg_hist[cidx] & 0xfffu) * (1.0 / 4095.0);
@@ -2937,6 +3035,7 @@ fn sigma_sample_level(
         : ""
     }
     let h = sun_unpack_history(curr_history[u32(spx.y) * dims.x + u32(spx.x)]);
+    if h.z == 0.0 { return vec3f(1.0,0.0,0.0); }
     let lz = sun_view_z_from_rz(rz, settings.inverse_view_projection);
     return vec3f(h.x, lz, nw);
   }
@@ -2975,6 +3074,7 @@ fn main(
   }
   let pixel_idx = pixel.y * dims.x + pixel.x;
   let ch = sun_unpack_history(curr_history[pixel_idx]);
+  if ch.z == 0.0 { textureStore(sun_shadow_out,vec2i(pixel),vec4f(0.0,0.0,0.0,0.25));return; }
   let dmeta = unpack2x16float(dilated_meta[pixel_idx]);
   let dilated_hit = dmeta.x;
   let span_5x5 = dmeta.y;

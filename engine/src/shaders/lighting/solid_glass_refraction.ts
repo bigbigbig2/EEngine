@@ -721,7 +721,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   if (lid == 0u) {
     var rv = -1.0;
     if ((params.dims_flags.z & 4u) != 0u && shared_shadow_volume_is_active(shared_shadow_params)) {
-      rv = clamp(textureSampleLevel(shared_shadow_vol, linear_sampler, vec3f(0.5, 0.5, 0.30), 0.0).a, 0.0, 1.0);
+      let q=shared_shadow_volume_sample_checked(vec3f(0.5,0.5,0.30),shared_shadow_vol,linear_sampler,(bitcast<u32>(shared_shadow_params.ranges.w)&0x3fffffffu)!=0u); rv=select(-1.0,clamp(q.a,0.0,1.0),all(q>=vec4f(0.0)));
     }
     wg_ep_room_v_sky = rv;
   }
@@ -2480,7 +2480,7 @@ fn glass_apply_media_segment(rad_rec2020: vec3f, p_start: vec3f, p_end: vec3f) -
 fn glass_eval_sun_vis(p_world: vec3f) -> vec3f {
   if ((params.dims_flags.z & 4u) != 0u && shared_shadow_volume_is_active(shared_shadow_params)) {
     let d_cam = max(length(p_world - params.camera_pos_exposure.xyz), 0.05);
-    return shared_shadow_volume_sample_world(p_world, d_cam, shared_shadow_params, shared_shadow_vol, linear_sampler).rgb;
+    let q=shared_shadow_volume_sample_world(p_world,d_cam,shared_shadow_params,shared_shadow_vol,linear_sampler); return select(vec3f(0.0),q.rgb,all(q>=vec4f(0.0)));
   }
   return vec3f(1.0);
 }

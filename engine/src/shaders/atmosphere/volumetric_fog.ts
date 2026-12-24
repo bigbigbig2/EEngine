@@ -1438,7 +1438,7 @@ fn main(
       let sv_uv = jittered_uv;
       let sv_depth = jittered_depth;
       shv_val = shared_shadow_volume_sample_uvw(sv_uv, sv_depth, shared_shadow_params, shared_shadow_volume, linear_sampler);
-      shv_sampled = true;
+      shv_sampled = all(shv_val>=vec4f(0.0));
     }`
         : ""
     }

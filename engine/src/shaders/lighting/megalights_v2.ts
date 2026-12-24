@@ -29,6 +29,7 @@
  *     * Unbiased deterministic `historyAlpha` adaptation on `lightRevision` changes for lag-free
  *       moving lights.
  */
+import { giInlineShadowAlphaAppendWgsl, giInlineShadowAlphaReadWgsl } from "../gi/gi_inline_shadow_alpha.js";
 import {
   FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL,
   NATIVE_TEMPORAL_SEED_VIEW_WGSL
@@ -136,7 +137,9 @@ export const MEGALIGHTS_V2_REQ_FLAGS = Object.freeze({
   updSpec: 1 << 18,
   traceRay: 1 << 19,
   localVsm: 1 << 20,
-  misSpec: 1 << 21
+  misSpec: 1 << 21,
+  visibilityPending: 1 << 22,
+  alphaResolved: 1 << 23
 } as const);
 
 export interface MegaLightsV2ParamsInput {
@@ -422,6 +425,8 @@ const ML_REQ_UPD_SPEC: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.updSpec}u;
 const ML_REQ_TRACE_RAY: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.traceRay}u;
 const ML_REQ_LOCAL_VSM: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.localVsm}u;
 const ML_REQ_MIS_SPEC: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.misSpec}u;
+const ML_REQ_VIS_PENDING: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.visibilityPending}u;
+const ML_REQ_ALPHA_RESOLVED: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.alphaResolved}u;
 
 fn ml_pack_rgb9e5_vis(rgb: vec3f) -> u32 {
   let c = clamp(rgb, vec3f(0.0), vec3f(1.0));
@@ -2393,12 +2398,15 @@ fn main() {
 export function megaLightsV2Cwbvh8TraceWgsl(
   transmissive: boolean,
   compactSort = true,
-  hasAlphaOmm = true
+  hasAlphaOmm = true,
+  alphaBatch = false
 ): string {
   const rayMask = transmissive
     ? `${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM | GI_CWBVH8_MASK_TRANSPARENT_TINT}u`
     : `${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u`;
 
+  const alphaBindings = alphaBatch ? giInlineShadowAlphaAppendWgsl(0,8,9) +
+    "@group(0) @binding(10) var<uniform> alpha_chunk:vec4u;" : "";
   if (!compactSort) {
     return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
@@ -2406,6 +2414,7 @@ ${DEFERRED_OCT_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
 ${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false, hasAlphaOmm)}
+${alphaBindings}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
@@ -2413,13 +2422,17 @@ ${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false, hasAlphaOmm)
 @group(0) @binding(3) var<uniform> ml_params: MegaLightsV2Params;
 @group(0) @binding(4) var<storage, read_write> ml_ray_req: array<vec4u>;
 
-@compute @workgroup_size(8, 8)
+@compute ${alphaBatch ? "@workgroup_size(64)" : "@workgroup_size(8, 8)"}
 fn main(
-  @builtin(global_invocation_id) id: vec3u,
+  ${alphaBatch ? "@builtin(workgroup_id) wg:vec3u, @builtin(num_workgroups) ext:vec3u," : "@builtin(global_invocation_id) id: vec3u,"}
   @builtin(local_invocation_index) lid: u32
 ) {
   let dims = settings.dimensions.xy;
   let half_w = (dims.x + 1u) >> 1u;
+  ${alphaBatch ? `let chunkLane=(wg.x+ext.x*(wg.y+ext.y*wg.z))*64u+lid;
+  if chunkLane>=arrayLength(&shi_alpha_requests)/4u {return;}
+  let linear=alpha_chunk.w+chunkLane;
+  let id=vec3u(linear%half_w,linear/half_w,0u);` : ""}
   if (id.x >= half_w || id.y >= dims.y) {
     return;
   }
@@ -2460,8 +2473,14 @@ fn main(
     t_max = max(0.002, unpack2x16float(req_y & 0xffffu).x - ml_params.params0.x);
   }
 
-  let vis_rgb = sh_trace_shadow_ray(ray_orig, ray_dir, 0.002, t_max, ${rayMask}, lid).xyz;
-  ml_ray_req[half_idx].x = ml_pack_rgb9e5_vis(vis_rgb);
+  let vis = sh_trace_shadow_ray(ray_orig, ray_dir, 0.002, t_max, ${rayMask}, lid);
+  if vis.w < 0.0 {
+    ml_ray_req[half_idx].y |= ML_REQ_VIS_PENDING;
+    ml_ray_req[half_idx].x = 0u;
+    ${alphaBatch ? `if shi_alpha_pending(vis) { _ = shi_append_alpha(vis,ray_orig,ray_dir,0.002,t_max,${rayMask},true,half_idx); }` : ""}
+  } else {
+    ml_ray_req[half_idx].x = ml_pack_rgb9e5_vis(vis.rgb);
+  }
 }
 `;
   }
@@ -2472,6 +2491,7 @@ ${DEFERRED_OCT_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
 ${giCwbvh8ShadowInlineWgsl(transmissive, 32, 1, true, false, false, hasAlphaOmm)}
+${alphaBindings}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
@@ -2488,7 +2508,7 @@ var<workgroup> wg_lit_base: u32;
 // 1 single 32-thread warp per workgroup: 0 cross-warp barrier tail stall + 1.0 KiB LDS!
 @compute @workgroup_size(32)
 fn main(
-  @builtin(global_invocation_id) gid: vec3u,
+  ${alphaBatch ? "@builtin(workgroup_id) wg:vec3u, @builtin(num_workgroups) ext:vec3u," : "@builtin(global_invocation_id) gid: vec3u,"}
   @builtin(local_invocation_index) lid: u32
 ) {
   if (lid == 0u) {
@@ -2500,10 +2520,12 @@ fn main(
   var is_lit = false;
   var half_idx = 0u;
 
-  if (gid.x < total_trace) {
+  ${alphaBatch ? `let chunkLane=(wg.x+ext.x*(wg.y+ext.y*wg.z))*32u+lid;
+  let compactIndex=alpha_chunk.w+chunkLane;` : "let compactIndex=gid.x;"}
+  if (compactIndex < total_trace ${alphaBatch ? "&& chunkLane<arrayLength(&shi_alpha_requests)/4u" : ""}) {
     let dims = settings.dimensions.xy;
     let half_w = (dims.x + 1u) >> 1u;
-    half_idx = ml_sorted_ids[gid.x];
+    half_idx = ml_sorted_ids[compactIndex];
     let qy = half_idx / half_w;
     let qx = half_idx - qy * half_w;
     let frame_idx = ml_params.flags_frame.x;
@@ -2532,10 +2554,16 @@ fn main(
           ray_dir = deferred_oct_decode(unpack2x16snorm(ml_ray_req[half_idx].x));
           t_max = max(0.002, unpack2x16float(req_y & 0xffffu).x - ml_params.params0.x);
         }
-        let vis_rgb = sh_trace_shadow_ray(ray_orig, ray_dir, 0.002, t_max, ${rayMask}, lid).xyz;
-        let vis_pk = ml_pack_rgb9e5_vis(vis_rgb);
-        ml_ray_req[half_idx].x = vis_pk;
-        is_lit = vis_pk != 0u;
+        let vis = sh_trace_shadow_ray(ray_orig, ray_dir, 0.002, t_max, ${rayMask}, lid);
+        if vis.w < 0.0 {
+          ml_ray_req[half_idx].y |= ML_REQ_VIS_PENDING;
+          ml_ray_req[half_idx].x = 0u;
+          ${alphaBatch ? `if shi_alpha_pending(vis) { _ = shi_append_alpha(vis,ray_orig,ray_dir,0.002,t_max,${rayMask},true,half_idx); }` : ""}
+        } else {
+          let vis_pk=ml_pack_rgb9e5_vis(vis.rgb);
+          ml_ray_req[half_idx].x=vis_pk;
+          is_lit=vis_pk!=0u;
+        }
       } else {
         ml_ray_req[half_idx].x = 0u;
       }
@@ -2557,6 +2585,34 @@ fn main(
   if (is_lit) {
     ml_lit_ids[wg_lit_base + lit_rank] = half_idx;
   }
+}
+`;
+}
+
+/** Same-frame resolve of only pending alpha rays, after their Native coverage
+ * query and before the existing lit compaction finalize/lighting/history. */
+export function megaLightsV2InlineAlphaResolveWgsl(compactSort: boolean): string {
+  return /* wgsl */ `
+${DEFERRED_OCT_CODEC_WGSL}
+${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
+${giInlineShadowAlphaReadWgsl(1,0,1,2)}
+@group(0) @binding(0) var<storage,read_write> ml_ray_req:array<vec4u>;
+${compactSort ? "@group(0) @binding(1) var<storage,read_write> ml_counts:array<atomic<u32>>; @group(0) @binding(2) var<storage,read_write> ml_lit_ids:array<u32>;" : ""}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3u) {
+  if gid.x>=shi_alpha_count.w {return;}
+  let dst=shi_alpha_resolve_id(gid.x);
+  if dst>=arrayLength(&ml_ray_req) {return;}
+  let value=shi_alpha_resolve_value(gid.x);
+  if value.w<0.0 {return;}
+  let packed=ml_pack_rgb9e5_vis(value.rgb);
+  ${compactSort ? `if packed!=0u {
+    let li=atomicAdd(&ml_counts[1u],1u);
+    if li>=arrayLength(&ml_lit_ids) {return;}
+    ml_lit_ids[li]=dst;
+  }` : ""}
+  ml_ray_req[dst].x=packed;
+  ml_ray_req[dst].y = (ml_ray_req[dst].y & ~ML_REQ_VIS_PENDING) | ML_REQ_ALPHA_RESOLVED;
 }
 `;
 }
@@ -3343,6 +3399,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   let half_w = (dims.x + 1u) >> 1u;
   let req = ml_ray_req_in[(id.y >> 1u) * half_w + (id.x >> 1u)];
+  if (req.y & ML_REQ_VIS_PENDING) != 0u { hist_io[px_idx]=vec2u(ML_HOLE_SENTINEL);return; }
   if ((req.y & ML_REQ_HAS_STOCH) == 0u) {
     hist_io[px_idx] = vec2u(0u);
     return;
@@ -3459,6 +3516,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     compact_quad
   );
   let req = ml_ray_req_in[req_idx];
+  if (req.y & ML_REQ_VIS_PENDING) != 0u {curr_hist_out[px_idx]=vec2u(ML_HOLE_SENTINEL);return;}
   if ((req.y & ML_REQ_HAS_STOCH) == 0u) {
     curr_hist_out[px_idx] = vec2u(0u);
     return;

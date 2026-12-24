@@ -11,7 +11,9 @@ export const GI_CORE8_ALPHA_NONEMPTY_ARGS_OFFSET = 32;
 export const GI_CORE8_ALPHA_FLAGS = {
   requireRefractive: 1 << 3,
   anyHit: 1 << 4,
-  requireCastsShadow: 1 << 5
+  requireCastsShadow: 1 << 5,
+  skipQualified: 1 << 6,
+  retainGeometry: 1 << 7
 } as const;
 
 const GI_CORE8_ALPHA_STATE_WGSL = /* wgsl */ `
@@ -41,6 +43,11 @@ ${giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP, 1, undefined, true)}
 fn core8_alpha_trace_lane(lane: u32, lid: u32, afterKey: vec3u) {
   let ray = rays[lane];
   let flags = ray.rules.x;
+  if (flags & ${GI_CORE8_ALPHA_FLAGS.skipQualified}u) != 0u && (flags & 7u) == 0u {
+    // A known sibling component of a paired shadow-volume request needs no BVH.
+    state[lane].compact=vec4u(bitcast<u32>(ray.directionFar.w),0xffffffffu,0u,0u);
+    state[lane].afterAndPhase=vec4u(0u,0u,0u,CORE_ALPHA_DONE);return;
+  }
   let result = rfr_trace_with_alpha_candidate(
     ray.originNear.xyz, ray.directionFar.xyz, ray.originNear.w, ray.directionFar.w,
     flags & 7u, ray.rules.y, (flags & ${GI_CORE8_ALPHA_FLAGS.requireRefractive}u) != 0u,
@@ -49,6 +56,7 @@ fn core8_alpha_trace_lane(lane: u32, lid: u32, afterKey: vec3u) {
   );
   state[lane].compact = rfr_pack_compact(result, ray.directionFar.w);
   if (result.status != RFR_QUERY_ALPHA) {
+    if result.status == RFR_QUERY_HIT && (flags & ${GI_CORE8_ALPHA_FLAGS.retainGeometry}u)!=0u { hits[lane] = rfr_alpha_candidate_hit(result); }
     state[lane].afterAndPhase = vec4u(0u, 0u, 0u, CORE_ALPHA_DONE);
     return;
   }

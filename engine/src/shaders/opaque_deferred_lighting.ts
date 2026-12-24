@@ -3856,6 +3856,9 @@ fn main(
       vsm_debug_active = true;
       vsm_debug_rgb = shadow_sample.rgb;
       run_sun = false;
+    } else if (shadow_sample.a > 0.0) {
+      // Explicit unresolved visibility, not a valid transmission sample.
+      run_sun = false;
     } else {
       sun_shadow_rgb = shadow_sample.rgb;
     }`

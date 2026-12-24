@@ -49,6 +49,8 @@ import {
   GI_SCENE_TOP_LEVEL_WGSL
 } from "../../shaders/gi/gi_scene_query.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
+import type { GiInlineShadowAlphaBatch } from "./GiInlineShadowAlphaBatch.js";
+import type { ActiveCoverageMaterials } from "../WorldSceneQuery.js";
 import { giSceneIndex, type GiSceneCwbvh8Index } from "./GiSceneIndex.js";
 
 export interface GiSceneQuerySource {
@@ -639,6 +641,33 @@ function alignedAllocBytes(bytes: number): number {
  * dual-mode `SW-OMM + universal glass Fresnel/Beer` shadow entry).
  */
 export class GiSceneQuery extends GiGpuOwner {
+  /** The world publishes this command's single Native coverage batch. No
+   * consumer may reuse a different command's materials or acceleration epoch. */
+  private readonly inlineAlphaProviders = new WeakMap<GPUCommandContext, (lanes: number) => GiInlineShadowAlphaBatch | null>();
+  private readonly inlineAlphaMaterials = new WeakMap<GPUCommandContext, ActiveCoverageMaterials>();
+
+  registerInlineShadowAlpha(command: GPUCommandContext, coverage: ActiveCoverageMaterials,
+    provider: (lanes: number) => GiInlineShadowAlphaBatch | null): void {
+    this.inlineAlphaProviders.set(command, provider);
+    this.inlineAlphaMaterials.set(command, coverage);
+  }
+
+  resolveInlineShadowAlpha(command: GPUCommandContext, wantedLanes: number): {
+    readonly batch: GiInlineShadowAlphaBatch;
+    readonly coverage: ActiveCoverageMaterials;
+    readonly feedback: GPUBuffer | undefined;
+  } | null {
+    const coverage = this.inlineAlphaMaterials.get(command);
+    const provider = this.inlineAlphaProviders.get(command);
+    if (coverage === undefined || provider === undefined || command.closed || !this.leasesValid ||
+      !coverage.materials.valid || !coverage.materials.lease.isCurrent(command)) return null;
+    const batch = provider(wantedLanes);
+    if (batch === null || !batch.valid || batch.capacity > coverage.materials.capacity) return null;
+    const feedback = coverage.acquireVtQueryFeedback(command);
+    if ((coverage.materials.coverageVirtual && feedback === undefined) || !batch.prepare(command,this)) return null;
+    return { batch, coverage, feedback };
+  }
+
   private readonly directories: GPUBuffer;
   private readonly cwbvh8Nodes: GPUBuffer;
   private readonly cwbvh8Leaves: GPUBuffer;
@@ -1859,6 +1888,7 @@ export class GiSceneQuery extends GiGpuOwner {
   private shadowOmmWords: GPUBuffer | null = null;
   private shadowOpticsBuffer: GPUBuffer | null = null;
   private shadowHasTransparentCasters = false;
+  private shadowHasAlphaTestedGeometry = false;
   private shadowHasAlphaTestedCasters = false;
   private shadowHasUnbackedAlphaTestedCasters = false;
   private shadowOpticsEpochValue = 0;
@@ -1871,6 +1901,7 @@ export class GiSceneQuery extends GiGpuOwner {
     readonly ommWords?: GPUBuffer | null;
     readonly optics?: GPUBuffer | null;
     readonly hasTransparentCasters?: boolean;
+    readonly hasAlphaTestedGeometry?: boolean;
     readonly hasAlphaTestedCasters?: boolean;
     readonly hasUnbackedAlphaTestedCasters?: boolean;
     readonly opticsEpoch?: number;
@@ -1892,6 +1923,7 @@ export class GiSceneQuery extends GiGpuOwner {
     this.shadowOpticsBuffer = nextOptics;
     this.shadowHasTransparentCasters = options.hasTransparentCasters === true;
     this.shadowHasAlphaTestedCasters = options.hasAlphaTestedCasters === true;
+    this.shadowHasAlphaTestedGeometry = options.hasAlphaTestedGeometry ?? this.shadowHasAlphaTestedCasters;
     this.shadowHasUnbackedAlphaTestedCasters = options.hasUnbackedAlphaTestedCasters === true;
   }
 
@@ -1909,6 +1941,10 @@ export class GiSceneQuery extends GiGpuOwner {
 
   get hasAlphaOmmShadowCasters(): boolean {
     return this.shadowOmmWords !== null;
+  }
+
+  get hasAlphaTestedGeometry(): boolean {
+    return this.shadowHasAlphaTestedGeometry;
   }
 
   get hasAlphaTestedShadowCasters(): boolean {

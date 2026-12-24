@@ -2684,6 +2684,9 @@ fn sh_trace_shadow_ray(
 
   ${transmissive ? "var transmittance = vec3f(1.0);" : "var transmittance = 1.0;"}
   ${wantHitDist ? "var bestHitDist = 65000.0;" : ""}
+  // Minimum geometric hit requiring the exact Native coverage service. Monotonic,
+  // so deterministic traversal replay cannot double-count or lose it.
+  var unknownAlphaT = 3.0e38;
   var inBlas = false;
   var instPacked = 0u;
   var localOrigin = vec3f(0.0);
@@ -2763,23 +2766,12 @@ fn sh_trace_shadow_ray(
               }`
                   : ""
               }
-              ${
-                hasAlphaOmm
-                  ? `let isAlpha = (srcFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
+              let isAlpha = (srcFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
               let instClassMask = select(
                 select(${GI_CWBVH8_MASK_OPAQUE}u, ${GI_CWBVH8_MASK_ALPHA_OMM}u, isAlpha),
                 ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,
                 isTransparent
-              );`
-                  : `let isAlpha = (srcFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
-              // R2.10: Never forge solid OPAQUE on unbacked AlphaTested (MASK) casters without an OMM sidecar;
-              // skip them in inline CWBVH-8 so VSM SMRT resolves their exact native alpha-test texture cutout.
-              let instClassMask = select(
-                select(${GI_CWBVH8_MASK_OPAQUE}u, 0u, isAlpha),
-                ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,
-                isTransparent
-              );`
-              }
+              );
               let effMask = ${transmissive ? "rayMask" : `(rayMask & (${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u))`};
               if ((srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u &&
                   (srcFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u &&
@@ -2900,14 +2892,13 @@ fn sh_trace_shadow_ray(
           bBounds.y = min(bBounds.y, bestHitDist);
           continue;`
             : "return vec4f(0.0);"}
-        }${
-          hasAlphaOmm
-            ? `
+        }
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
+          // No sidecar, rejected owner stamp, or Unknown all require the very same
+          // native hit/UV/coverage query. OMM states 2/3 are hints, never attenuation.
+          var ommState = 3u;${hasAlphaOmm ? `
+          if (triIdx >= arrayLength(&shi_cwbvh8_tri_orig)) { return shi_unresolved_visibility(); }
           let origTriIdx = shi_cwbvh8_tri_orig[triIdx] >> 7u;
-          // R2.10: Default to 0 (skip -> resolved by VSM native alpha-test cutout) when this instance
-          // has no OMM entry instead of forging solid opaque (1) across cutout holes.
-          var ommState = 0u;
           var ommBase = 0xffffffffu;
           var ommTriBase = 0u;
           let ommWords = arrayLength(&shi_omm_words);
@@ -2919,25 +2910,16 @@ fn sh_trace_shadow_ray(
           }
           if (ommWords >= 4u && ommBase <= ommWords - 4u && origTriIdx >= ommTriBase) {
             ommState = shi_omm_eval_n3(ommBase, origTriIdx - ommTriBase, h.y, h.z);
-          }
-          if (ommState == 0u) {
-            continue;
-          }
+          }` : ""}
+          if (ommState == 0u) { continue; }
           if (ommState == 1u) {
-            ${wantHitDist
-              ? `bestHitDist = min(bestHitDist, h.x);
+            ${wantHitDist ? `bestHitDist = min(bestHitDist, h.x);
             transmittance = ${zeroTransmittance};
             bBounds.y = min(bBounds.y, bestHitDist);
-            continue;`
-              : "return vec4f(0.0);"}
+            continue;` : "return vec4f(0.0);"}
           }
-          // Unknown OMM sub-triangle uses its baked majority-coverage hint (2=UnknownTransparent -> 75% T, 3=UnknownOpaque -> 25% T) without VT stall.
-          ${wantHitDist ? "bestHitDist = min(bestHitDist, h.x);" : ""}
-          transmittance *= select(0.25, 0.75, ommState == 2u);
-          ${wantHitDist ? "" : `if (${fullyBlocked}) { return vec4f(0.0); }`}
+          unknownAlphaT = min(unknownAlphaT, h.x);
           continue;
-        }`
-            : ""
         }${glassHitTrack}
       }
     } else if (nodeGroup >= 0x01000000u) {
@@ -3061,11 +3043,13 @@ fn sh_trace_shadow_ray(
     }
   }
 
-  return ${
-    transmissive
-      ? `vec4f(transmittance, ${wantHitDist ? "bestHitDist" : "65000.0"})`
-      : `vec4f(transmittance, transmittance, transmittance, ${wantHitDist ? "bestHitDist" : "65000.0"})`
-  };
+  let knownDist = ${wantHitDist ? "bestHitDist" : "65000.0"};
+  // Proved black with a closer known blocker may legitimately finish. Otherwise
+  // retain the proven tint and nearest known distance for exact same-frame alpha.
+  // Distance <= -2 is separate from the structural -1 sentinel.
+  let needsAlpha = unknownAlphaT < 3.0e38 ${wantHitDist ? `&& (!(${fullyBlocked}) || unknownAlphaT < knownDist)` : ""};
+  let resultDist = select(knownDist, -(knownDist + 2.0), needsAlpha);
+  return ${transmissive ? "vec4f(transmittance, resultDist)" : "vec4f(vec3f(transmittance), resultDist)"};
 }
 `;
 }
@@ -3446,7 +3430,7 @@ fn rfr_trace_ray(
         if (triHit.x > 0.0 && triHit.x < bestT) {
           if (curIsAlpha) {
             let origTri = shi_cwbvh8_tri_orig[triIdx] >> 7u;
-            var ommState = 1u;
+            var ommState = 3u;
             var ommBase = 0xffffffffu;
             var ommTriBase = 0u;
             let ommWords = arrayLength(&shi_omm_words);
@@ -3459,9 +3443,11 @@ fn rfr_trace_ray(
             if (ommWords >= 4u && ommBase <= ommWords - 4u && origTri >= ommTriBase) {
               ommState = shi_omm_eval_n3(ommBase, origTri - ommTriBase, triHit.y, triHit.z);
             }
-            // Skip both guaranteed Transparent (0u) and majority-transparent UnknownTransparent (2u, <50% opaque)
-            // so N=3 SW-OMM cutouts in reflections & GI preserve exact open-area coverage without VT texture stalls.
-            if ((ommState & 1u) == 0u) {
+            if (ommState == 0u) {continue;}
+            if (ommState != 1u) {
+              // A closer possible MASK intersection cannot be replaced by either
+              // majority hint. Keep it unresolved for actual Native coverage.
+              unresT=min(unresT,triHit.x);
               continue;
             }
           }
@@ -3912,10 +3898,12 @@ struct RfrQueryResult {
 ${withAlphaCandidateHit ? /* wgsl */ `
 fn rfr_alpha_candidate_hit(candidate: RfrQueryResult) -> GiSceneHit {
   var hit: GiSceneHit;
-  if (candidate.status != RFR_QUERY_ALPHA || candidate.directoryBase == 0xffffffffu) { return hit; }
+  if ((candidate.status != RFR_QUERY_ALPHA && candidate.status != RFR_QUERY_HIT) || candidate.directoryBase == 0xffffffffu) { return hit; }
   let ordinal = candidate.key.y;
   let instance = shi_core_cfg.offsets0.z + ordinal * ${GPU_INSTANCE_RECORD_STRIDE / 4}u;
-  hit.identity = vec4u(1u, ordinal, shi_inst_mat_slot(ordinal), shi_inst_flags(ordinal));
+  // Known hits retain exact identity/address in the existing record but are not
+  // candidates for the Native coverage route.
+  hit.identity = vec4u(select(0u,1u,candidate.status==RFR_QUERY_ALPHA), ordinal, shi_inst_mat_slot(ordinal), shi_inst_flags(ordinal));
   hit.geometry = vec4u(
     shi_core_meta[instance + ${GPU_INSTANCE_RECORD_OFFSETS.product_table_slot / 4}u],
     shi_core_meta[instance + ${GPU_INSTANCE_RECORD_OFFSETS.bounds_min / 4 + 3}u],

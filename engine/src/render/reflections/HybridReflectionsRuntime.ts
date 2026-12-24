@@ -31,6 +31,7 @@ import {
   reflCompactWorldMiss64BinWgsl,
   reflCwbvhDirectEvalWgsl,
   reflCwbvhDirectShadowWgsl,
+  reflCwbvhDirectAlphaResolveWgsl,
   reflCwbvhMirrorBounceWgsl,
   reflCwbvhResolveAttrsWgsl,
   reflPrefix64Wgsl,
@@ -40,6 +41,7 @@ import {
   reflShadeWorldSdfWgsl,
   reflTraceHizGeomWgsl,
   reflTraceWorldCwbvh8Wgsl,
+  reflResolveWorldExactAlphaWgsl,
   reflTraceWorldSdfWgsl
 } from "../../shaders/sssr/sssr_intersect.js";
 import {
@@ -212,6 +214,8 @@ type Stage =
   | "directShadowOpaqueOmm"
   | "directShadowTrans"
   | "directShadowTransOmm"
+  | "directShadowOpaqueAlpha" | "directShadowOpaqueOmmAlpha" | "directShadowTransAlpha" | "directShadowTransOmmAlpha"
+  | "directShadowAlphaResolve" | "gatherWorldAlpha" | "resolveWorldAlpha"
   | "mirrorBounce"
   | "shadeCwbvhNone"
   | "shadeCwbvhAir"
@@ -298,6 +302,12 @@ interface HybridReflectionsPrograms {
   readonly directEvalTexG0Layout: GPUBindGroupLayout;
   readonly directEvalG1Layout: GPUBindGroupLayout;
   readonly directShadowG0Layout: GPUBindGroupLayout;
+  readonly directShadowAlphaG0Layout: GPUBindGroupLayout;
+  readonly alphaDirectResolveG0: GPUBindGroupLayout;
+  readonly alphaReadG1: GPUBindGroupLayout;
+  readonly alphaWorldGatherG0: GPUBindGroupLayout;
+  readonly alphaWorldResolveG0: GPUBindGroupLayout;
+  readonly alphaWorldReadG1: GPUBindGroupLayout;
   readonly mirrorBounceG0Layout: GPUBindGroupLayout;
   readonly sdfG0Layout: GPUBindGroupLayout;
   readonly sdfG1Layout: GPUBindGroupLayout;
@@ -694,6 +704,15 @@ export class HybridReflectionsRuntime {
           storage(6, true)
         ]
       });
+      const directShadowAlphaG0Layout=device.createBindGroupLayout({label:"Refl/HitLight alpha direct",entries:[
+        uniform(0),uniform(1),uniformDynamic(2),uniform(3),storage(4,false),storage(5,true),storage(6,true),storage(7,true),storage(8,true)]});
+      const alphaDirectResolveG0=device.createBindGroupLayout({entries:[storage(0,true)]});
+      const alphaReadG1=device.createBindGroupLayout({entries:[storage(0,false),storage(1,false),uniform(2)]});
+      const alphaWorldReadG1=device.createBindGroupLayout({entries:[storage(0,false),storage(1,false),uniform(2),storage(3,false)]});
+      const alphaWorldGatherG0=device.createBindGroupLayout({entries:[
+        uniform(0),uniform(1),uniformDynamic(2),storage(3,false),storage(4,false),storage(5,false),
+        sampled(6,"uint"),sampled(7,"depth"),storage(8,true),storage(9,true),storage(10,true),storage(11,true),sampled(12,"unfilterable-float")]});
+      const alphaWorldResolveG0=device.createBindGroupLayout({entries:[storage(0,true),storage(1,true),storage(2,false)]});
       // MirrorBounce dispatches indirectly from `set.l23Args` while reading `mirror_args[c_off + 3]`:
       // binding 6 MUST be `read-only-storage` so Indirect + ReadOnlyStorage stay in the read-only usage scope!
       const mirrorBounceG0Layout = device.createBindGroupLayout({
@@ -904,7 +923,7 @@ export class HybridReflectionsRuntime {
         resolveAttrsG1Layouts,
         directEvalTexG0Layout,
         directEvalG1Layout,
-        directShadowG0Layout,
+        directShadowG0Layout,directShadowAlphaG0Layout,alphaDirectResolveG0,alphaReadG1,alphaWorldGatherG0,alphaWorldResolveG0,alphaWorldReadG1,
         mirrorBounceG0Layout,
         sdfG0Layout,
         sdfG1Layout,
@@ -1040,14 +1059,30 @@ export class HybridReflectionsRuntime {
         case "directShadowOpaqueOmm":
         case "directShadowTrans":
         case "directShadowTransOmm":
-          code = reflCwbvhDirectShadowWgsl(
-            stage === "directShadowTrans" || stage === "directShadowTransOmm",
-            stage === "directShadowOpaqueOmm" || stage === "directShadowTransOmm"
-          );
-          layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.programs.directShadowG0Layout, this.programs.cwbvhG1Layout]
-          });
+        case "directShadowOpaqueAlpha":
+        case "directShadowOpaqueOmmAlpha":
+        case "directShadowTransAlpha":
+        case "directShadowTransOmmAlpha": {
+          const alpha=stage.endsWith("Alpha");
+          code=reflCwbvhDirectShadowWgsl(stage.includes("Trans"),stage.includes("Omm"),alpha);
+          layout=this.device.createPipelineLayout({bindGroupLayouts:[alpha?this.programs.directShadowAlphaG0Layout:this.programs.directShadowG0Layout,this.programs.cwbvhG1Layout]});
           break;
+        }
+        case "directShadowAlphaResolve": {
+          code=reflCwbvhDirectAlphaResolveWgsl();
+          layout=this.device.createPipelineLayout({bindGroupLayouts:[this.programs.alphaDirectResolveG0,this.programs.alphaReadG1]});
+          break;
+        }
+        case "gatherWorldAlpha": {
+          code=reflTraceWorldCwbvh8Wgsl(true);
+          layout=this.device.createPipelineLayout({bindGroupLayouts:[this.programs.alphaWorldGatherG0]});
+          break;
+        }
+        case "resolveWorldAlpha": {
+          code=reflResolveWorldExactAlphaWgsl();
+          layout=this.device.createPipelineLayout({bindGroupLayouts:[this.programs.alphaWorldResolveG0,this.programs.alphaWorldReadG1]});
+          break;
+        }
         case "mirrorBounce":
           code = reflCwbvhMirrorBounceWgsl();
           layout = this.device.createPipelineLayout({
@@ -1886,7 +1921,14 @@ export class HybridReflectionsRuntime {
     const cwbvhPipe = captureAmortizationOff("revert.p1-refl-hit-light") ? null : worldCaps.cwbvhPipe;
     const resolveAttrsPipe = resolveStage === null ? null : this.programs.pipelines[resolveStage] ?? null;
     const directEvalPipe = this.programs.pipelines.directEval ?? null;
-    const directShadowPipe = this.programs.pipelines[shadowStage] ?? null;
+    const alphaSource = cwbvhPipe!==null && shadowQuery?.hasAlphaTestedGeometry && pending.command && this.device.limits.maxStorageBuffersPerShaderStage>=15
+      ? shadowQuery.resolveInlineShadowAlpha(pending.command,set.hlChunkCap*2) : null;
+    const alphaShadowStage=(shadowStage+"Alpha") as Stage;
+    if(alphaSource!==null) for(const stage of [alphaShadowStage,"directShadowAlphaResolve","gatherWorldAlpha","resolveWorldAlpha"] as const)
+      if(this.programs.pipelines[stage]===undefined)void this.compileStage(stage).catch(()=>undefined);
+    const useAlpha=alphaSource!==null&&alphaSource.batch.capacity>=set.hlChunkCap*2&&this.programs.pipelines[alphaShadowStage]!==undefined&&
+      this.programs.pipelines.directShadowAlphaResolve!==undefined&&this.programs.pipelines.gatherWorldAlpha!==undefined&&this.programs.pipelines.resolveWorldAlpha!==undefined;
+    const directShadowPipe = this.programs.pipelines[useAlpha?alphaShadowStage:shadowStage] ?? null;
     const mirrorBouncePipe = this.programs.pipelines.mirrorBounce ?? null;
     if (cwbvhPipe !== null) {
       for (const stage of [resolveStage, "directEval", shadowStage, "mirrorBounce"] as const) {
@@ -2132,6 +2174,7 @@ export class HybridReflectionsRuntime {
     if (route.cwbvh) {
       encoder.clearBuffer(set.l23Args);
       materials!.resetGatedDispatchArgs(pending.command!);
+      if(useAlpha&&alphaSource!.coverage.materials!==materials)alphaSource!.coverage.materials.resetGatedDispatchArgs(pending.command!);
       let worldUniformBuf: GPUBuffer;
       if (wf !== null) {
         worldUniformBuf = wf.surfaceCache.lookupResources.worldUniform;
@@ -2208,7 +2251,7 @@ export class HybridReflectionsRuntime {
         ]
       });
       const directShadowG0 = this.groups.create(this.device, {
-        layout: this.programs.directShadowG0Layout,
+        layout: useAlpha?this.programs.directShadowAlphaG0Layout:this.programs.directShadowG0Layout,
         entries: [
           { binding: 0, resource: { buffer: set.uniform } },
           { binding: 1, resource: { buffer: set.args } },
@@ -2216,7 +2259,8 @@ export class HybridReflectionsRuntime {
           { binding: 3, resource: { buffer: worldUniformBuf } },
           { binding: 4, resource: hlGeoRange },
           { binding: 5, resource: { buffer: set.hitWorkBuf } },
-          { binding: 6, resource: { buffer: set.l23Args } }
+          { binding: 6, resource: { buffer: set.l23Args } },
+          ...(useAlpha?[{binding:7,resource:{buffer:alphaSource!.batch.requests}},{binding:8,resource:{buffer:alphaSource!.batch.args}}]:[])
         ]
       });
       const mirrorBounceG0 = this.groups.create(this.device, {
@@ -2273,6 +2317,25 @@ export class HybridReflectionsRuntime {
           { binding: 6, resource: { buffer: geoAttrs!.sourceSnapshot } }
         ]
       });
+      const alphaBatch=useAlpha?alphaSource!.batch:null;
+      const alphaDirectResolve=alphaBatch!==null?this.groups.create(this.device,{layout:this.programs.alphaDirectResolveG0,entries:[{binding:0,resource:{buffer:set.hitWorkBuf}}]}):null;
+      const alphaEntries=alphaBatch!==null?[
+        {binding:0,resource:{buffer:alphaBatch.requests}},
+        {binding:1,resource:{buffer:alphaBatch.state}},
+        {binding:2,resource:{buffer:alphaBatch.args,size:16}}
+      ]:[];
+      const alphaRead=alphaBatch!==null?this.groups.create(this.device,{layout:this.programs.alphaReadG1,entries:alphaEntries}):null;
+      const alphaWorldRead=alphaBatch!==null?this.groups.create(this.device,{layout:this.programs.alphaWorldReadG1,entries:[...alphaEntries,{binding:3,resource:{buffer:alphaBatch.resultGeometry}}]}):null;
+      const alphaWorldGather=alphaBatch!==null?this.groups.create(this.device,{layout:this.programs.alphaWorldGatherG0,entries:[
+        {binding:0,resource:{buffer:set.uniform}}, {binding:1,resource:{buffer:set.args}}, {binding:2,resource:chunkUniformBinding},
+        {binding:3,resource:{buffer:set.rawAndAux}},{binding:4,resource:{buffer:set.rayAndMissBuf}},{binding:5,resource:{buffer:set.secondaryBase}},
+        {binding:6,resource:this.view(input.gbufRt2)},{binding:7,resource:this.view(input.depth)}, {binding:8,resource:hlGeoRange},{binding:9,resource:{buffer:set.hitWorkBuf}},
+        {binding:10,resource:{buffer:alphaBatch.requests}},{binding:11,resource:{buffer:alphaBatch.args}},{binding:12,resource:this.view(input.gbufRt1)}
+      ]}):null;
+      const alphaWorldResolve=alphaBatch!==null?this.groups.create(this.device,{layout:this.programs.alphaWorldResolveG0,entries:[
+        {binding:0,resource:hlGeoRange},{binding:1,resource:{buffer:set.hitWorkBuf}},{binding:2,resource:{buffer:geoAttrs!.sourceSnapshot}}
+      ]}):null;
+
       const numChunks = set.capacity.ordinaryChunks;
       let cwbvhPass = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
       for (let c = 0; c < numChunks; c++) {
@@ -2292,6 +2355,15 @@ export class HybridReflectionsRuntime {
         if (c === 0) {
           cwbvhPass.end();
           cwbvhPass = beginNativeComputePass(encoder, 393, { label: "Refl/HitLight" });
+        }
+        if(useAlpha && alphaWorldGather!==null && alphaWorldResolve!==null && alphaWorldRead!==null){
+          const batch=alphaSource!.batch;batch.reset(pending.command!,cwbvhPass);
+          cwbvhPass.setPipeline(this.programs.pipelines.gatherWorldAlpha!);cwbvhPass.setBindGroup(0,alphaWorldGather,[dynOff]);
+          cwbvhPass.dispatchWorkgroupsIndirect(set.args,off64);
+          if(batch.encode(pending.command!,cwbvhPass,shadowQuery!,alphaSource!.coverage.materials,alphaSource!.feedback)){
+            cwbvhPass.setPipeline(this.programs.pipelines.resolveWorldAlpha!);cwbvhPass.setBindGroup(0,alphaWorldResolve);cwbvhPass.setBindGroup(1,alphaWorldRead);
+            cwbvhPass.dispatchWorkgroupsIndirect(batch.args,0);
+          }
         }
         cwbvhPass.setPipeline(resolveAttrsPipe!);
         cwbvhPass.setBindGroup(0, resolveG0, [dynOff]);
@@ -2322,10 +2394,18 @@ export class HybridReflectionsRuntime {
         cwbvhPass.setBindGroup(1, directEvalG1);
         cwbvhPass.dispatchWorkgroupsIndirect(set.args, off64);
 
+        if(useAlpha)alphaSource!.batch.reset(pending.command!,cwbvhPass);
         cwbvhPass.setPipeline(directShadowPipe!);
         cwbvhPass.setBindGroup(0, directShadowG0, [dynOff]);
         cwbvhPass.setBindGroup(1, cwbvhG1!);
         cwbvhPass.dispatchWorkgroupsIndirect(set.args, off64);
+        if(useAlpha&&alphaDirectResolve!==null&&alphaRead!==null){
+          const batch=alphaSource!.batch;
+          if(batch.encode(pending.command!,cwbvhPass,shadowQuery!,alphaSource!.coverage.materials,alphaSource!.feedback)){
+            cwbvhPass.setPipeline(this.programs.pipelines.directShadowAlphaResolve!);cwbvhPass.setBindGroup(0,alphaDirectResolve);cwbvhPass.setBindGroup(1,alphaRead);
+            cwbvhPass.dispatchWorkgroupsIndirect(batch.args,0);
+          }
+        }
 
         if (mirrorBouncePipe !== null) {
           cwbvhPass.setPipeline(mirrorBouncePipe);

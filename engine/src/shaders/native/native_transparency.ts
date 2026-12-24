@@ -1137,7 +1137,7 @@ ${
         ? `if (shared_shadow_volume_is_active(shared_shadow_params)) {
       let shv_lin_depth = max(-(view.view_matrix * vec4f(position, 1.0)).z, 0.0);
       let shv_sample = shared_shadow_volume_sample_world(position, shv_lin_depth, shared_shadow_params, shared_shadow_volume, air_sampler);
-      sun_visibility = clamp(dot(shv_sample.rgb, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+      sun_visibility = select(0.0,clamp(dot(shv_sample.rgb, vec3f(0.2126,0.7152,0.0722)),0.0,1.0),all(shv_sample>=vec4f(0.0)));
     } else if (vsm_constants.depth_range.w != 0.0) {
       var incident: GpuPrimitiveTypeTable;
       incident.direction = normalize(native_physical_sun.sun_direction_world);

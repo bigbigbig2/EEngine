@@ -19,6 +19,7 @@ import {
   SHARED_SHADOW_VOLUME_DIMS,
   SHARED_SHADOW_VOLUME_FORMAT,
   SHARED_SHADOW_VOLUME_PARAMS_BYTES,
+  SHARED_SHADOW_VOLUME_STATUS_RESET_WGSL,
   sharedShadowVolumeWgsl
 } from "../../shaders/lighting/shared_shadow_volume.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
@@ -64,6 +65,7 @@ export interface SharedShadowVolumeEncodeInput {
 
 export class SharedShadowVolumePass {
   private readonly pipelines = new Map<string, PipelineEntry>();
+  private statusReset: PipelineEntry | null = null;
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly tracked = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private readonly paramsData = new ArrayBuffer(SHARED_SHADOW_VOLUME_PARAMS_BYTES);
@@ -211,7 +213,7 @@ export class SharedShadowVolumePass {
       this.paramsBuf = this.device.createBuffer({
         label: "SharedShadowVolume/params (256 B)",
         size: SHARED_SHADOW_VOLUME_PARAMS_BYTES,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       });
       this.track(this.paramsBuf, "buffer", SHARED_SHADOW_VOLUME_PARAMS_BYTES, this.paramsBuf.label);
       this.ping = 0;
@@ -226,12 +228,30 @@ export class SharedShadowVolumePass {
     };
   }
 
-  private pipelineKey(vsm: boolean, clouds: boolean, cwbvh: boolean, transmissive: boolean): string {
-    return `${Number(vsm)}/${Number(clouds)}/${Number(cwbvh)}/${Number(transmissive)}`;
+  private canQualifyStatus(vsm:boolean,cwbvh:boolean):boolean {
+    return this.device.limits.maxStorageBuffersPerShaderStage >= (cwbvh?10:0)+(vsm?1:0)+1;
+  }
+
+  private pipelineKey(vsm:boolean,clouds:boolean,cwbvh:boolean,transmissive:boolean,
+    mode:"base"|"append"|"resolve"="base",status=this.canQualifyStatus(vsm,cwbvh)):string {
+    return `${Number(vsm)}/${Number(clouds)}/${Number(cwbvh)}/${Number(transmissive)}/${mode}/${Number(status)}`;
+  }
+
+  private ensureStatusReset():PipelineEntry {
+    if(this.statusReset!==null)return this.statusReset;
+    const layouts=[this.device.createBindGroupLayout({entries:[{binding:0,visibility:COMPUTE,buffer:{type:"storage"}}]})];
+    const module=this.device.createShaderModule({label:"SharedShadowVolume/qualification reset",code:SHARED_SHADOW_VOLUME_STATUS_RESET_WGSL});
+    const entry:PipelineEntry={layouts,ready:Promise.resolve()};
+    const ready=PipelineCompilationQueue.forDevice(this.device).run(
+      ()=>this.device.createComputePipelineAsync({label:"SharedShadowVolume/qualification reset",layout:this.device.createPipelineLayout({bindGroupLayouts:layouts}),compute:{module,entryPoint:"main"}}),
+      "SharedShadowVolume/qualification reset").then(p=>{entry.pipeline=p;});
+    Object.assign(entry,{ready});this.statusReset=entry;
+    void ready.catch(()=>{if(this.statusReset===entry)this.statusReset=null;});
+    return entry;
   }
 
   prepare(
-    options: { readonly vsm: boolean; readonly clouds: boolean; readonly cwbvh: boolean; readonly transmissive?: boolean },
+    options: { readonly vsm: boolean; readonly clouds: boolean; readonly cwbvh: boolean; readonly transmissive?: boolean; readonly alphaMode?:"base"|"append"|"resolve" },
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
     if (this.destroyed) {
@@ -239,13 +259,16 @@ export class SharedShadowVolumePass {
     }
     const allowCwbvh = options.cwbvh && (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 11;
     const transmissive = allowCwbvh && options.transmissive === true;
-    const key = this.pipelineKey(options.vsm, options.clouds, allowCwbvh, transmissive);
+    const mode=options.alphaMode??"base";
+    const status=this.canQualifyStatus(options.vsm,allowCwbvh);
+    const key = this.pipelineKey(options.vsm, options.clouds, allowCwbvh, transmissive,mode,status);
+    if(status) this.ensureStatusReset();
     const existing = this.pipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
     }
     const g0Entries: GPUBindGroupLayoutEntry[] = [
-      { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+      { binding: 0, visibility: COMPUTE, buffer: { type: status?"storage":"uniform" } },
       { binding: 1, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
       { binding: 2, visibility: COMPUTE, sampler: { type: "filtering" } },
       {
@@ -268,10 +291,19 @@ export class SharedShadowVolumePass {
         { binding: 9, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } }
       );
     }
+    if(mode==="append") g0Entries.push(
+      {binding:10,visibility:COMPUTE,buffer:{type:"storage"}},
+      {binding:11,visibility:COMPUTE,buffer:{type:"storage"}},
+      {binding:12,visibility:COMPUTE,buffer:{type:"uniform",hasDynamicOffset:true,minBindingSize:16}});
     const layouts: GPUBindGroupLayout[] = [
       this.device.createBindGroupLayout({ label: `SharedShadowVolume/g0/${key}`, entries: g0Entries })
     ];
-    if (allowCwbvh) {
+    if(mode==="resolve") {
+      layouts.push(this.device.createBindGroupLayout({entries:[
+        {binding:0,visibility:COMPUTE,buffer:{type:"read-only-storage"}},
+        {binding:1,visibility:COMPUTE,buffer:{type:"read-only-storage"}},
+        {binding:2,visibility:COMPUTE,buffer:{type:"uniform"}}]}));
+    } else if (allowCwbvh) {
       const read = (binding: number): GPUBindGroupLayoutEntry => ({
         binding,
         visibility: COMPUTE,
@@ -300,7 +332,7 @@ export class SharedShadowVolumePass {
       vsm: options.vsm,
       clouds: options.clouds,
       cwbvh: allowCwbvh,
-      transmissive
+      transmissive,alphaMode:mode,qualifiedStatus:status
     });
     const entry: PipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = PipelineCompilationQueue.forDevice(this.device)
@@ -342,16 +374,26 @@ export class SharedShadowVolumePass {
     const hasClouds = input.clouds != null;
     const hasCwbvh = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 11 && input.shadowQuery != null && input.shadowQuery.shadowInlineReady;
     const transmissive = hasCwbvh && Boolean(input.shadowQuery?.hasTransparentShadowCasters);
-    const key = this.pipelineKey(hasVsm, hasClouds, hasCwbvh, transmissive);
-    const entry = this.pipelines.get(key);
-    if (entry === undefined || entry.pipeline === undefined) {
-      void this.prepare(
-        { vsm: hasVsm, clouds: hasClouds, cwbvh: hasCwbvh, transmissive },
-        PipelineCompilationPriority.Material
-      ).catch(() => undefined);
+    const status=this.canQualifyStatus(hasVsm,hasCwbvh);
+    const key = this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"base",status);
+    const base=this.pipelines.get(key);
+    if(base?.pipeline===undefined || (status && this.ensureStatusReset().pipeline===undefined)) {
+      void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive},PipelineCompilationPriority.Material).catch(()=>undefined);
       return false;
     }
-
+    const domain=SHARED_SHADOW_VOLUME_DIMS[0]*SHARED_SHADOW_VOLUME_DIMS[1]*SHARED_SHADOW_VOLUME_DIMS[2];
+    const source=hasCwbvh && input.shadowQuery!.hasAlphaTestedShadowCasters && status &&
+      this.device.limits.maxStorageBuffersPerShaderStage>=14 ? input.shadowQuery!.resolveInlineShadowAlpha(input.command,domain*2):null;
+    const appendKey=this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"append",status);
+    const resolveKey=this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"resolve",status);
+    const append=source!==null?this.pipelines.get(appendKey):null;
+    const resolve=source!==null?this.pipelines.get(resolveKey):null;
+    if(source!==null) {
+      if(append?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,alphaMode:"append"},PipelineCompilationPriority.Material).catch(()=>undefined);
+      if(resolve?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,alphaMode:"resolve"},PipelineCompilationPriority.Material).catch(()=>undefined);
+    }
+    const useAlpha=source!==null&&append?.pipeline!==undefined&&resolve?.pipeline!==undefined;
+    const entry=useAlpha?append!:base;
     const res = this.ensureResources();
     // Invalidate temporal history on pipeline feature transitions (e.g. CWBVH-8 becoming ready on cold start)
     // so pre-CWBVH v_sky=1.0 froxels never linger inside sealed rooms for ~96 frames.
@@ -375,7 +417,15 @@ export class SharedShadowVolumePass {
       },
       this.paramsData
     );
-    this.device.queue.writeBuffer(res.paramsBuf, 0, packed);
+    if(status) {
+      // Keep the previous GPU pending counter in the reserved 32-bit word; the
+      // first dispatch moves it to the previous-validity bit, zeroes current.
+      this.device.queue.writeBuffer(res.paramsBuf,0,packed,0,236);
+      this.device.queue.writeBuffer(res.paramsBuf,240,packed,240,16);
+    } else {
+      new Uint32Array(packed)[59]=1; // low-binding variant checks every actual tap
+      this.device.queue.writeBuffer(res.paramsBuf,0,packed);
+    }
 
     const g0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: res.paramsBuf } },
@@ -404,31 +454,48 @@ export class SharedShadowVolumePass {
         { binding: 9, resource: input.clouds.bsm }
       );
     }
+    const batch=useAlpha?source!.batch:null;
+    const partition=batch!==null?batch.partition(input.command,domain,64,2):null;
+    if(partition!==null)source!.coverage.materials.resetGatedDispatchArgs(input.command);
     const g0 = this.bindGroups.create(this.device, {
-      layout: entry.layouts[0]!,
-      entries: g0Entries
+      layout:entry.layouts[0]!,
+      entries:[...g0Entries,...(partition!==null?[
+        {binding:10,resource:{buffer:batch!.requests}},
+        {binding:11,resource:{buffer:batch!.args}},
+        {binding:12,resource:{buffer:partition.args,size:16}}
+      ]:[])]
     });
-    const g1 =
-      hasCwbvh && entry.layouts[1] !== undefined
-        ? input.shadowQuery!.encodeInlineShadowGroup(input.command, entry.layouts[1]!)
-        : null;
-    if (hasCwbvh && g1 === null) {
-      return false;
+    const g1 = hasCwbvh&&entry.layouts[1]!==undefined
+      ? input.shadowQuery!.encodeInlineShadowGroup(input.command,entry.layouts[1]!):null;
+    if(hasCwbvh&&g1===null)return false;
+    const pass=beginNativeComputePass(input.command.gpu_encoder,381,{label:"SharedShadowVolume/froxel"});
+    if(status) {
+      const reset=this.ensureStatusReset();
+      const resetGroup=this.bindGroups.create(this.device,{layout:reset.layouts[0]!,entries:[{binding:0,resource:{buffer:res.paramsBuf}}]});
+      pass.setPipeline(reset.pipeline!);pass.setBindGroup(0,resetGroup);pass.dispatchWorkgroups(1);
     }
-
-    const pass = beginNativeComputePass(input.command.gpu_encoder, 381, {
-      label: "SharedShadowVolume/froxel"
-    });
-    pass.setPipeline(entry.pipeline);
-    pass.setBindGroup(0, g0);
-    if (g1 !== null) {
-      pass.setBindGroup(1, g1);
+    if(partition!==null&&batch!==null&&source!==null&&resolve?.pipeline!==undefined&&g1!==null) {
+      const r0=this.bindGroups.create(this.device,{layout:resolve.layouts[0]!,entries:g0Entries});
+      const r1=this.bindGroups.create(this.device,{layout:resolve.layouts[1]!,entries:[
+        {binding:0,resource:{buffer:batch.requests}},
+        {binding:1,resource:{buffer:batch.state}},
+        {binding:2,resource:{buffer:batch.args,size:16}}
+      ]});
+      partition.encode(pass);
+      for(let i=0;i<partition.chunks;i++) {
+        const offset=i*partition.stride;
+        batch.reset(input.command,pass);
+        pass.setPipeline(entry.pipeline!);pass.setBindGroup(0,g0,[offset]);pass.setBindGroup(1,g1);
+        pass.dispatchWorkgroupsIndirect(partition.args,offset);
+        if(batch.encode(input.command,pass,input.shadowQuery!,source.coverage.materials,source.feedback)) {
+          pass.setPipeline(resolve.pipeline);pass.setBindGroup(0,r0);pass.setBindGroup(1,r1);pass.dispatchWorkgroupsIndirect(batch.args,0);
+        }
+      }
+    } else {
+      pass.setPipeline(entry.pipeline!);pass.setBindGroup(0,g0);
+      if(g1!==null)pass.setBindGroup(1,g1);
+      pass.dispatchWorkgroups(Math.ceil(SHARED_SHADOW_VOLUME_DIMS[0]/4),Math.ceil(SHARED_SHADOW_VOLUME_DIMS[1]/4),Math.ceil(SHARED_SHADOW_VOLUME_DIMS[2]/4));
     }
-    pass.dispatchWorkgroups(
-      Math.ceil(SHARED_SHADOW_VOLUME_DIMS[0] / 4),
-      Math.ceil(SHARED_SHADOW_VOLUME_DIMS[1] / 4),
-      Math.ceil(SHARED_SHADOW_VOLUME_DIMS[2] / 4)
-    );
     pass.end();
 
     for (let i = 0; i < 16; i++) {

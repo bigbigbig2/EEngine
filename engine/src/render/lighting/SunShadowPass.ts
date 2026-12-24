@@ -28,6 +28,8 @@ import {
   packSunShadowV2Params,
   sunShadowClassifyAndPreMarchWgsl,
   sunShadowCwbvh8ActiveTilesWgsl,
+  sunShadowAlphaPartitionWgsl,
+  sunShadowInlineAlphaResolveWgsl,
   sunShadowDilateAndPyr0Wgsl,
   sunShadowSigmaResolveWgsl,
   sunShadowTemporalAccumWgsl,
@@ -175,6 +177,8 @@ const STAGE1_NOVSM_BINDINGS = new Set([4, 12]);
 export class SunShadowPass {
   private readonly classifyPipelines = new Map<string, PipelineEntry>();
   private readonly cwbvhPipelines = new Map<string, PipelineEntry>();
+  private readonly alphaPipelines = new Map<string, PipelineEntry>();
+  private alphaChunkArgs: GPUBuffer | null = null;
   private readonly temporalPipelines = new Map<string, PipelineEntry>();
   private readonly dilatePyr0Pipelines = new Map<boolean, PipelineEntry>();
   private readonly sigmaPipelines = new Map<string, PipelineEntry>();
@@ -202,6 +206,8 @@ export class SunShadowPass {
   public splitSigmaPassForTiming = false;
   /** Diagnostic lower limit only; production uses the actual device limit. */
   public dispatchLimitForTesting: number | null = null;
+  /** Cold oracle only: request smaller ordinary alpha admission; never drop lanes. */
+  public alphaBatchLanesForTesting: number | null = null;
   private destroyed = false;
   private lastUseCwbvh = false;
   private movingInstanceHold = 0;
@@ -255,6 +261,7 @@ export class SunShadowPass {
     sigmaIndirectBuffer: GPUBuffer | null;
     tileFlagsBuffer: GPUBuffer | null;
     traceAuditBuffer: GPUBuffer | null;
+    alphaChunkArgs: GPUBuffer | null;
   }> {
     const [w, h] = this.size;
     return {
@@ -269,7 +276,8 @@ export class SunShadowPass {
       tileIndirectBuffer: this.tileIndirectBuffer,
       sigmaIndirectBuffer: this.sigmaIndirectBuffer,
       tileFlagsBuffer: this.tileFlagsBuffer,
-      traceAuditBuffer: this.traceAuditBuffer
+      traceAuditBuffer: this.traceAuditBuffer,
+      alphaChunkArgs: this.alphaChunkArgs
     };
   }
 
@@ -457,9 +465,10 @@ export class SunShadowPass {
     hasRt2: boolean,
     hasAlphaOmm: boolean,
     traceAudit = false,
-    priority = PipelineCompilationPriority.Normal
+    priority = PipelineCompilationPriority.Normal,
+    alphaBatch = false
   ): PipelineEntry {
-    const key = `${Number(transmissive)}/${Number(hasRt2)}/${Number(hasAlphaOmm)}/${Number(traceAudit)}`;
+    const key = `${Number(transmissive)}/${Number(hasRt2)}/${Number(hasAlphaOmm)}/${Number(traceAudit)}/${Number(alphaBatch)}`;
     let entry = this.cwbvhPipelines.get(key);
     if (entry !== undefined) {
       return entry;
@@ -478,6 +487,11 @@ export class SunShadowPass {
     if (traceAudit) {
       g0Entries.push({ binding: 7, visibility: COMPUTE, buffer: { type: "storage" } });
     }
+    if (alphaBatch) {
+      g0Entries.push({ binding:8,visibility:COMPUTE,buffer:{type:"storage"} },
+        { binding:9,visibility:COMPUTE,buffer:{type:"storage"} },
+        { binding:10,visibility:COMPUTE,buffer:{type:"uniform",hasDynamicOffset:true,minBindingSize:16} });
+    }
     const layouts = [
       this.device.createBindGroupLayout({
         label: `SunShadow/cwbvh8-g0/${key}`,
@@ -488,7 +502,7 @@ export class SunShadowPass {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const mod = this.device.createShaderModule({
       label: `SunShadow/cwbvh8/${key}`,
-      code: sunShadowCwbvh8ActiveTilesWgsl(transmissive, hasRt2, hasAlphaOmm, traceAudit)
+      code: sunShadowCwbvh8ActiveTilesWgsl(transmissive, hasRt2, hasAlphaOmm, traceAudit, alphaBatch)
     });
     const created: PipelineEntry = {
       layouts,
@@ -515,6 +529,33 @@ export class SunShadowPass {
     };
     this.cwbvhPipelines.set(key, created);
     return created;
+  }
+
+  private ensureAlphaPipeline(kind: "partition" | "opaque" | "trans", stride: number, audit=false): PipelineEntry {
+    const key = `inline-alpha/${kind}/${stride}/${Number(audit)}`;
+    const existing = this.alphaPipelines.get(key);
+    if (existing !== undefined) return existing;
+    const module = this.device.createShaderModule({label: key,
+      code: kind === "partition" ? sunShadowAlphaPartitionWgsl(stride / 4) : sunShadowInlineAlphaResolveWgsl(kind === "trans",audit)});
+    const entry: PipelineEntry = {ready: PipelineCompilationQueue.forDevice(this.device).run(
+      () => this.device.createComputePipelineAsync({label:key,layout:"auto",compute:{module,entryPoint:"main"}}), key
+    ).then(p => {entry.pipeline = p;})};
+    this.alphaPipelines.set(key,entry);
+    return entry;
+  }
+
+  private ensureAlphaChunkArgs(chunks: number, stride: number): void {
+    const bytes = chunks * 2 * stride;
+    if (this.alphaChunkArgs !== null && this.alphaChunkArgs.size !== bytes) {
+      this.releaseTracked(this.alphaChunkArgs);
+      this.alphaChunkArgs = null;
+    }
+    if (bytes > 0 && this.alphaChunkArgs === null) {
+      this.alphaChunkArgs = this.trackBuffer(this.device.createBuffer({
+        label:"SunShadow/exact alpha chunk arguments",size:bytes,
+        usage:GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
+      }),"SunShadow/exact alpha chunk arguments");
+    }
   }
 
   private ensureTemporalPipeline(
@@ -1051,6 +1092,8 @@ export class SunShadowPass {
     this.releaseTracked(this.pyr1DimsBuffer);
     this.releaseTracked(this.pyr2DimsBuffer);
     this.releaseTracked(this.tileIndirectBuffer);
+    this.releaseTracked(this.alphaChunkArgs);
+    this.alphaChunkArgs = null;
     this.releaseTracked(this.sigmaIndirectBuffer);
     this.releaseTracked(this.traceAuditBuffer);
     this.releaseTracked(this.dummyCullAux);
@@ -1288,9 +1331,25 @@ export class SunShadowPass {
     // `useCwbvh` is false -> `needFarSmrt` activates real VSM SMRT fallback instead of dropping shadows
     // to 1.0, and the `useCwbvh` transition resets temporal history so bootstrap frames never bleed in.
     const auditActive = this.traceAuditEnabled;
-    const cwbvhOpaqueEntry =
+    // A scene without active MASK never allocates the continuation batch or binds
+    // its scratch. When coverage is warming up the real inline path retains its
+    // pending marker rather than silently using absent OMM as clear.
+    const alphaSource = hasAlphaTested && (this.device.limits.maxStorageBuffersPerShaderStage >= 16)
+      ? shadowQuery!.resolveInlineShadowAlpha(command, this.alphaBatchLanesForTesting ?? Math.ceil(w/8) * Math.ceil(h/8) * 64)
+      : null;
+    const alphaStride = Math.max(16,this.device.limits.minUniformBufferOffsetAlignment);
+    const alphaPartitionEntry = alphaSource !== null ? this.ensureAlphaPipeline("partition",alphaStride) : null;
+    const alphaOpaqueResolveEntry = alphaSource !== null ? this.ensureAlphaPipeline("opaque",alphaStride,auditActive) : null;
+    const alphaTransResolveEntry = alphaSource !== null && transmissive ? this.ensureAlphaPipeline("trans",alphaStride,auditActive) : null;
+    const alphaReady = alphaSource !== null && alphaPartitionEntry?.pipeline !== undefined &&
+      alphaOpaqueResolveEntry?.pipeline !== undefined && (!transmissive || alphaTransResolveEntry?.pipeline !== undefined);
+    const exactOpaqueEntry = alphaReady ? this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true) : null;
+    const exactTransEntry = alphaReady && transmissive ? this.ensureCwbvhPipeline(true,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true) : null;
+    const useAlphaBatch = alphaReady && exactOpaqueEntry?.pipeline !== undefined &&
+      (!transmissive || exactTransEntry?.pipeline !== undefined);
+    const cwbvhOpaqueEntry = useAlphaBatch ? exactOpaqueEntry :
       shadowQuery !== null ? this.ensureCwbvhPipeline(false, hasRt2, hasAlphaOmm, auditActive) : null;
-    const cwbvhTransEntry =
+    const cwbvhTransEntry = useAlphaBatch ? exactTransEntry :
       shadowQuery !== null && transmissive ? this.ensureCwbvhPipeline(true, hasRt2, hasAlphaOmm, auditActive) : null;
     const useCwbvh = shadowQuery !== null && cwbvhOpaqueEntry?.pipeline !== undefined;
     const useTransCwbvh = useCwbvh && transmissive && cwbvhTransEntry?.pipeline !== undefined;
@@ -1365,6 +1424,8 @@ export class SunShadowPass {
     }
 
     this.ensureResources(w, h, useTint);
+    const alphaChunks = useAlphaBatch ? Math.ceil(this.maxActiveTiles / (alphaSource!.batch.capacity / 64)) : 0;
+    this.ensureAlphaChunkArgs(alphaChunks, alphaStride);
 
     const currJitter: readonly [number, number] = inputs.temporalJitter ?? [0, 0];
     const prevJitter: readonly [number, number] = this.historyValid ? this.prevJitter : currJitter;
@@ -1446,6 +1507,7 @@ export class SunShadowPass {
         hasUnbackedAlpha,
         certAuditForceTrace: this.certAuditForceTrace,
         disableTileEvidence: this.disableTileEvidence,
+        alphaTilesPerBatch: useAlphaBatch ? alphaSource!.batch.capacity / 64 : 0,
         dispatchLimit
       },
       this.paramsData
@@ -1530,6 +1592,7 @@ export class SunShadowPass {
     }
 
     // Stage 2: Indirect Merged-CWBVH-8 uncertain 8x8 tile sun trace (R2.11 unified 1-SPP: opaque + transmissive).
+    if (useAlphaBatch) alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
     if (useCwbvh && cwbvhOpaqueG1 !== null) {
       const cwbvhBaseG0Entries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: inputs.settings } },
@@ -1542,33 +1605,71 @@ export class SunShadowPass {
           ? [{ binding: 7, resource: { buffer: this.traceAuditBuffer } }]
           : [])
       ];
+      const source = useAlphaBatch ? alphaSource! : null;
+      const batch = source?.batch;
+      const alphaBindings: GPUBindGroupEntry[] = batch !== undefined ? [
+        {binding:8,resource:{buffer:batch.requests}},
+        {binding:9,resource:{buffer:batch.args}},
+        {binding:10,resource:{buffer:this.alphaChunkArgs!,size:16}}
+      ] : [];
       const cwbvhOpaqueG0 = this.device.createBindGroup({
         label: "SunShadow/cwbvh8-opaque-g0",
         layout: cwbvhOpaqueEntry!.layouts![0]!,
-        entries: cwbvhBaseG0Entries
+        entries: [...cwbvhBaseG0Entries,...alphaBindings]
       });
+      const cwbvhTransG0 = useTransCwbvh && cwbvhTransG1 !== null ? this.device.createBindGroup({
+        label:"SunShadow/cwbvh8-trans-g0",
+        layout:cwbvhTransEntry!.layouts![0]!,
+        entries:[...cwbvhBaseG0Entries,{binding:6,resource:{buffer:this.rawTint!}},...alphaBindings]
+      }) : null;
       const pass2 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_CWBVH8, {
         label: "SunShadow/CWBVH-8 active tiles"
       });
-      pass2.setPipeline(cwbvhOpaqueEntry!.pipeline!);
-      pass2.setBindGroup(0, cwbvhOpaqueG0);
-      pass2.setBindGroup(1, cwbvhOpaqueG1);
-      pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!, 0);
-
-      if (useTransCwbvh && cwbvhTransG1 !== null) {
-        const cwbvhTintG0Entries: GPUBindGroupEntry[] = [
-          ...cwbvhBaseG0Entries,
-          { binding: 6, resource: { buffer: this.rawTint! } }
-        ];
-        const cwbvhTransG0 = this.device.createBindGroup({
-          label: "SunShadow/cwbvh8-trans-g0",
-          layout: cwbvhTransEntry!.layouts![0]!,
-          entries: cwbvhTintG0Entries
-        });
-        pass2.setPipeline(cwbvhTransEntry!.pipeline!);
-        pass2.setBindGroup(0, cwbvhTransG0);
-        pass2.setBindGroup(1, cwbvhTransG1);
-        pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!, 16);
+      if (batch === undefined || source === null) {
+        pass2.setPipeline(cwbvhOpaqueEntry!.pipeline!);
+        pass2.setBindGroup(0,cwbvhOpaqueG0);
+        pass2.setBindGroup(1,cwbvhOpaqueG1);
+        pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!,0);
+        if (cwbvhTransG0 !== null && cwbvhTransG1 !== null) {
+          pass2.setPipeline(cwbvhTransEntry!.pipeline!);
+          pass2.setBindGroup(0,cwbvhTransG0);
+          pass2.setBindGroup(1,cwbvhTransG1);
+          pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!,16);
+        }
+      } else {
+        const partition = alphaPartitionEntry!.pipeline!;
+        const partitionGroup = this.device.createBindGroup({layout:partition.getBindGroupLayout(0),entries:[
+          {binding:0,resource:{buffer:this.activeTilesBuffer!}},
+          {binding:1,resource:{buffer:this.alphaChunkArgs!}},
+          {binding:2,resource:{buffer:this.paramsBuffer!}}
+        ]});
+        pass2.setPipeline(partition); pass2.setBindGroup(0,partitionGroup);
+        pass2.dispatchWorkgroups(Math.ceil(alphaChunks * 2 / 64));
+        const run = (kind: number, p: GPUComputePipeline, g0: GPUBindGroup, g1: GPUBindGroup, resolve: GPUComputePipeline) => {
+          const resolveG0 = this.device.createBindGroup({layout:resolve.getBindGroupLayout(0),entries:[
+            {binding:0,resource:{buffer:this.rawVisDistBuffer!}},
+            ...(kind===1?[{binding:1,resource:{buffer:this.rawTint!}}]:[]),
+            ...(auditActive?[{binding:2,resource:{buffer:this.traceAuditBuffer!}}]:[])
+          ]});
+          const resolveG1 = this.device.createBindGroup({layout:resolve.getBindGroupLayout(1),entries:[
+            {binding:0,resource:{buffer:batch.requests}},
+            {binding:1,resource:{buffer:batch.state}},
+            {binding:2,resource:{buffer:batch.args,size:16}}
+          ]});
+          for(let chunk=0;chunk<alphaChunks;chunk++) {
+            const offset=(kind*alphaChunks+chunk)*alphaStride;
+            batch.reset(command,pass2);
+            pass2.setPipeline(p);pass2.setBindGroup(0,g0,[offset]);pass2.setBindGroup(1,g1);
+            pass2.dispatchWorkgroupsIndirect(this.alphaChunkArgs!,offset);
+            if (batch.encode(command,pass2,shadowQuery!,source.coverage.materials,source.feedback)) {
+              pass2.setPipeline(resolve);pass2.setBindGroup(0,resolveG0);pass2.setBindGroup(1,resolveG1);
+              pass2.dispatchWorkgroupsIndirect(batch.args,0);
+            }
+          }
+        };
+        run(0,cwbvhOpaqueEntry!.pipeline!,cwbvhOpaqueG0,cwbvhOpaqueG1,alphaOpaqueResolveEntry!.pipeline!);
+        if (cwbvhTransG0 !== null && cwbvhTransG1 !== null)
+          run(1,cwbvhTransEntry!.pipeline!,cwbvhTransG0,cwbvhTransG1,alphaTransResolveEntry!.pipeline!);
       }
       pass2.end();
     }
@@ -1755,6 +1856,7 @@ export class SunShadowPass {
     this.releaseResources();
     this.classifyPipelines.clear();
     this.cwbvhPipelines.clear();
+    this.alphaPipelines.clear();
     this.temporalPipelines.clear();
     this.dilatePyr0Pipelines.clear();
     this.sigmaPipelines.clear();

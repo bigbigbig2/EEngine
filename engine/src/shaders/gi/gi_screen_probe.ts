@@ -1923,6 +1923,8 @@ fn gi_screen_probe_world_trace_cwbvh8(
   for (var step = 0u; step < 3u; step++) {
     let curTMin = select(0.004, 0.0005, stepIsWallCheck);
     let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);
+    // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
+    if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
     if primaryPhase {
       if hit.hit {
         let isTransHit = (shi_instances[hit.ordinal].flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;

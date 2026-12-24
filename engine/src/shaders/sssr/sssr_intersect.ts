@@ -1,3 +1,6 @@
+import {giInlineShadowAlphaAppendWgsl,giInlineShadowAlphaReadWgsl} from "../gi/gi_inline_shadow_alpha.js";
+import {GI_SCENE_RAY_WGSL} from "../gi/gi_scene_query.js";
+import {GPU_INSTANCE_RECORD_WGSL} from "../../gpu/GpuInstanceAbi.js";
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
 import { SSSR_SURFACE_LOBES_WGSL } from "./sssr_surface_lobes.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
@@ -23,6 +26,7 @@ import {
   REFL_CWBVH_SHADED_WGSL,
   reflCwbvhDirectEvalWgsl,
   reflCwbvhDirectShadowWgsl,
+  reflCwbvhDirectAlphaResolveWgsl,
   reflCwbvhMirrorBounceWgsl,
   reflCwbvhResolveAttrsWgsl
 } from "./refl_hit_light.js";
@@ -41,6 +45,7 @@ export {
   reflCwbvhResolveAttrsWgsl,
   reflCwbvhDirectEvalWgsl,
   reflCwbvhDirectShadowWgsl,
+  reflCwbvhDirectAlphaResolveWgsl,
   reflCwbvhMirrorBounceWgsl
 };
 
@@ -1547,7 +1552,7 @@ fn main(
  * Scope 390: 64-lane closest-hit traversal consumes the compacted queue and stores one geometry record per ray.
  * ResolveAttrs and the native hit material evaluator consume the same record for every batch.
  */
-export function reflTraceWorldCwbvh8Wgsl(): string {
+export function reflTraceWorldCwbvh8Wgsl(gatherExact=false): string {
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
@@ -1556,7 +1561,7 @@ ${REFL_OCT8_CODEC_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
-${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12, { leanOpaque: true, needGeoAttrs: true, allowAnyHit: false })}
+${gatherExact ? giInlineShadowAlphaAppendWgsl(0,10,11) : giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12, { leanOpaque: true, needGeoAttrs: true, allowAnyHit: false })}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
@@ -1568,6 +1573,7 @@ ${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 12, { leanOpaque: true, needGeoAtt
 @group(0) @binding(7) var final_depth: texture_depth_2d;
 @group(0) @binding(8) var<storage, read_write> refl_cwbvh_geo: array<vec4u>;
 @group(0) @binding(9) var<storage, read_write> hit_work_u32: array<vec4u>;
+${gatherExact ? "@group(0) @binding(12) var exact_rt1:texture_2d<f32>;" : ""}
 @compute @workgroup_size(64)
 fn main(
   @builtin(workgroup_id) group: vec3u,
@@ -1578,6 +1584,7 @@ fn main(
   let c_idx = chunk.info.x;
   let chunk_cnt = work_args.chunk64[c_idx].w;
   if (local_i < chunk_cnt && local_i < arrayLength(&refl_cwbvh_geo)) {
+    ${gatherExact ? "if (refl_cwbvh_geo[local_i].w & 0x08000000u)==0u {return;}" : ""}
     let miss_idx = chunk.info.y + local_i;
     if (miss_idx >= arrayLength(&ray_miss_buf)) {
       refl_cwbvh_geo[local_i] = vec4u(0u);
@@ -1619,6 +1626,15 @@ fn main(
       let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
       let ray_origin = world_origin + surf_n * bias;
       let ray_mask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
+      ${gatherExact ? `
+      // Match the existing ResolveAttrs ray cone, including the primary coat
+      // sampling proxy; actual Native coverage still uses the same source UVs.
+      let baseR=deferred_decode_roughness(textureLoad(exact_rt1,vec2i(chosen_pixel),0).a);
+      let alpha=select(baseR*baseR,min(baseR*baseR,0.0025),!is_secondary&&frame.physical.y>0.5&&(rt2.y&${OPAQUE_DEFERRED_FLAG_COAT}u)!=0u);
+      let pixelAngle=abs(frame.inv_projection[1][1])*(2.0/max(f32(frame.dimensions.y),1.0));
+      let ggx=0.5*alpha;let cone=sqrt(pixelAngle*pixelAngle+ggx*ggx);
+      _=shi_append_geometry_exact(ray_origin,world_dir,0.005,512.0,ray_mask,cone,local_i);
+      ` : `
       let hit = rfr_trace_closest_hit(ray_origin, world_dir, 0.005, 512.0, ray_mask, 0xffffffffu, false, lane);
 
       if (hit.hit) {
@@ -1639,10 +1655,39 @@ fn main(
         // Bit 26 = proven sky escape (zero HitLight needed, shaded directly via gi_environment in ShadeWorldCwbvh).
         refl_cwbvh_geo[local_i] = vec4u(0u, 0u, 0u, 0x04000000u);
       } else {
-        refl_cwbvh_geo[local_i] = vec4u(0u);
-      }
+        refl_cwbvh_geo[local_i] = vec4u(0u,0u,0u,0x08000000u);
+      }`}
     }
   }
+}
+`;
+}
+
+/** Resolve pending real world-geometry hits from the existing Core8 final
+ * compact key and the retained candidate's true directory/local triangle. */
+export function reflResolveWorldExactAlphaWgsl():string {
+  return /* wgsl */`
+${GI_SCENE_RAY_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${giInlineShadowAlphaReadWgsl(1,0,1,2)}
+@group(0) @binding(0) var<storage,read_write> geo:array<vec4u>;
+@group(0) @binding(1) var<storage,read_write> hit_work:array<vec4u>;
+@group(0) @binding(2) var<storage,read> instances:array<EEngineInstanceRecord>;
+@group(1) @binding(3) var<storage,read> exact_hit:array<GiSceneHit>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3u) {
+  let slot=gid.x;if slot>=shi_alpha_count.w {return;}
+  let dst=shi_alpha_resolve_id(slot);
+  if dst>=arrayLength(&geo)||dst*12u+2u>=arrayLength(&hit_work) {return;}
+  let key=shi_alpha_state[slot*2u+1u];
+  if key.y==0xfffffffeu {return;}
+  if key.y==0xffffffffu {geo[dst]=vec4u(0u,0u,0u,0x04000000u);return;}
+  let h=exact_hit[slot];
+  if key.y>=arrayLength(&instances)||h.identity.y!=key.y||h.work.z==0xffffffffu {return;}
+  let inst=instances[key.y];
+  let dynamic=select(0u,1u,eengine_instance_motion_valid(inst)&&!eengine_instance_motion_identity(inst));
+  geo[dst]=vec4u(h.work.z,bitcast<u32>(h.uvUnknown.w),key.w,(key.y&0x00ffffffu)|0x01000000u|(dynamic<<25u)|0x10000000u);
+  hit_work[dst*12u+2u]=vec4u(key.x,0u,0u,0u);
 }
 `;
 }
@@ -1759,6 +1804,11 @@ fn main(
   let s1 = hit_work_u32[slot_base];
   let s2 = hit_work_u32[slot_base + 1u];
   let s3 = hit_work_u32[slot_base + 2u];
+  if ((s0.x==0u && (s0.w&0x08000000u)!=0u) || (s0.x!=0u && (s1.w&64u)!=0u)) {
+    // Actual material/visibility remains unresolved; do not replace the known
+    // hit by a GI oct radiance or publish it as a complete reflection.
+    refl_write_raw_output(is_secondary,trace_idx,trace_xy,sub,vec3f(0.0),0.0,-1.0,false,false,0.0,0xffffffu,exp_cur);return;
+  }
 
   var rad709 = vec3f(0.0);
   var conf = 0.0;

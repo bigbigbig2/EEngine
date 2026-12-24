@@ -52,6 +52,7 @@ import {
   MEGALIGHTS_V2_RAY_END_BIAS_M,
   MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL,
   megaLightsV2Cwbvh8TraceWgsl,
+  megaLightsV2InlineAlphaResolveWgsl,
   megaLightsV2DetDirectWgsl,
   megaLightsV2LitIndirectFinalizeWgsl,
   megaLightsV2LocalVsmStochWgsl,
@@ -236,6 +237,7 @@ export class OpaqueDeferredLightingPass {
   private megaLightsV2LitFinalizePipeline: LocalPipelineEntry | null = null;
   private megaLightsV2LocalVsmStochPipeline: LocalPipelineEntry | null = null;
   private readonly megaLightsV2TracePipelines = new Map<string, LocalPipelineEntry>();
+  private readonly megaLightsAlphaResolve = new Map<boolean,LocalPipelineEntry>();
   private readonly megaLightsV2ShadeLitStochPipelines = new Map<string, LocalPipelineEntry>();
   private readonly megaLightsV2TemporalPipelines = new Map<boolean, LocalPipelineEntry>();
   private megaLightsV2ReblurPipeline: LocalPipelineEntry | null = null;
@@ -1595,17 +1597,18 @@ export class OpaqueDeferredLightingPass {
     transmissive: boolean,
     compactSort = true,
     hasAlphaOmm = false,
-    priority = PipelineCompilationPriority.Normal
+    priority = PipelineCompilationPriority.Normal,
+    alphaBatch = false
   ): Promise<void> {
     if (!this.canUseInlineShadowCwbvh()) {
       return Promise.resolve();
     }
-    const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}`;
+    const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}/${Number(alphaBatch)}`;
     const existing = this.megaLightsV2TracePipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
     }
-    const { layouts, source } = this.buildMegaLightsV2TraceResources(transmissive, compactSort, hasAlphaOmm);
+    const { layouts, source } = this.buildMegaLightsV2TraceResources(transmissive, compactSort, hasAlphaOmm,alphaBatch);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = this.compileComputePipeline(
       `Opaque deferred MegaLightsV2 Cwbvh8Trace/${key}`,
@@ -1625,6 +1628,22 @@ export class OpaqueDeferredLightingPass {
     Object.assign(entry, { ready });
     this.megaLightsV2TracePipelines.set(key, entry);
     return ready;
+  }
+
+  private getReadyMegaLightsAlphaResolve(compactSort: boolean): LocalPipelineEntry | null {
+    let existing=this.megaLightsAlphaResolve.get(compactSort);
+    if(existing!==undefined)return existing.pipeline!==undefined?existing:null;
+    const storage=(binding:number,type:GPUBufferBindingType):GPUBindGroupLayoutEntry=>({binding,visibility:COMPUTE,buffer:{type}});
+    const layouts=[
+      this.device.createBindGroupLayout({entries:[storage(0,"storage"),...(compactSort?[storage(1,"storage"),storage(2,"storage")]:[])]}),
+      this.device.createBindGroupLayout({entries:[storage(0,"read-only-storage"),storage(1,"read-only-storage"),storage(2,"uniform")]})
+    ];
+    const entry:LocalPipelineEntry={layouts,ready:Promise.resolve()};
+    const ready=this.compileComputePipeline("MegaLights/Exact Native alpha resolve",layouts,megaLightsV2InlineAlphaResolveWgsl(compactSort),PipelineCompilationPriority.Material)
+      .then(p=>{entry.pipeline=p;}).catch(error=>{this.megaLightsAlphaResolve.delete(compactSort);throw error;});
+    Object.assign(entry,{ready});this.megaLightsAlphaResolve.set(compactSort,entry);
+    void ready.catch(()=>undefined);
+    return null;
   }
 
   private prepareMegaLightsV2Temporal(
@@ -1908,7 +1927,8 @@ export class OpaqueDeferredLightingPass {
   private buildMegaLightsV2TraceResources(
     transmissive: boolean,
     compactSort = true,
-    hasAlphaOmm = false
+    hasAlphaOmm = false,
+    alphaBatch = false
   ): {
     readonly layouts: GPUBindGroupLayout[];
     readonly source: string;
@@ -1943,7 +1963,8 @@ export class OpaqueDeferredLightingPass {
             texture(2, "uint"),
             uniform(3),
             rw(4),
-            ...(compactSort ? [read(5), rw(6), rw(7)] : [])
+            ...(compactSort ? [read(5), rw(6), rw(7)] : []),
+            ...(alphaBatch ? [rw(8),rw(9),{binding:10,visibility:COMPUTE,buffer:{type:"uniform" as const,hasDynamicOffset:true,minBindingSize:16}}] : [])
           ]
         }),
         this.device.createBindGroupLayout({
@@ -1963,7 +1984,7 @@ export class OpaqueDeferredLightingPass {
           ]
         })
       ],
-      source: megaLightsV2Cwbvh8TraceWgsl(transmissive, compactSort, hasAlphaOmm)
+      source: megaLightsV2Cwbvh8TraceWgsl(transmissive, compactSort, hasAlphaOmm,alphaBatch)
     };
   }
 
@@ -2142,9 +2163,10 @@ export class OpaqueDeferredLightingPass {
   private getReadyMegaLightsV2TraceOrKickAsync(
     transmissive: boolean,
     compactSort = true,
-    hasAlphaOmm = false
+    hasAlphaOmm = false,
+    alphaBatch = false
   ): LocalPipelineEntry | null {
-    const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}`;
+    const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}/${Number(alphaBatch)}`;
     const existing = this.megaLightsV2TracePipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -2153,7 +2175,7 @@ export class OpaqueDeferredLightingPass {
       transmissive,
       compactSort,
       hasAlphaOmm,
-      PipelineCompilationPriority.Material
+      PipelineCompilationPriority.Material,alphaBatch
     ).catch(() => undefined);
     return null;
   }
@@ -3376,7 +3398,13 @@ export class OpaqueDeferredLightingPass {
         const compiledTraceFinalize = compactSort ? this.getReadyMegaLightsV2TraceFinalizeOrKickAsync() : null;
         const compiledLitFinalize = compactSort ? this.getReadyMegaLightsV2LitFinalizeOrKickAsync() : null;
         const hasAlphaOmm = cwbvhReady && Boolean(frame.shadowQuery?.hasAlphaOmmShadowCasters);
-        const compiledTrace = cwbvhReady
+        const alphaDomain=Math.ceil(frame.width/2)*(compactSort?Math.ceil(frame.height/2):frame.height);
+        const alphaSource=cwbvhReady && frame.shadowQuery!.hasAlphaTestedShadowCasters && this.device.limits.maxStorageBuffersPerShaderStage>=16
+          ? frame.shadowQuery!.resolveInlineShadowAlpha(frame.command!,alphaDomain):null;
+        const alphaResolve=alphaSource!==null?this.getReadyMegaLightsAlphaResolve(compactSort):null;
+        const exactTrace=alphaResolve!==null?this.getReadyMegaLightsV2TraceOrKickAsync(transmissive,compactSort,hasAlphaOmm,true):null;
+        const useExactAlpha=alphaSource!==null&&alphaResolve!==null&&exactTrace!==null;
+        const compiledTrace = useExactAlpha ? exactTrace : cwbvhReady
           ? this.getReadyMegaLightsV2TraceOrKickAsync(transmissive, compactSort, hasAlphaOmm)
           : null;
         const shadeLitLocalVsm = localShadows && !transmissive && allStochastic && compactSort;
@@ -3608,6 +3636,8 @@ export class OpaqueDeferredLightingPass {
           // Stage 2A (Scope 380): MegaLights/Cwbvh8Trace (Compact Indirect 64-bin sorted rays + lit compaction)
           // + optional decoupled 28-VGPR LocalVsmStoch for ALL_STOCHASTIC Local VSM lights.
           const runVsmStoch = shadeLitLocalVsm && compiledLocalVsmStoch !== null;
+          const alphaPartition = useExactAlpha && runTrace ? alphaSource!.batch.partition(frame.command!,alphaDomain,compactSort?32:64,1,compactSort?hist.countsBuffer:undefined) : null;
+          if(alphaPartition!==null) alphaSource!.coverage.materials.resetGatedDispatchArgs(frame.command!);
           if ((runTrace && compiledTrace !== null && traceG1 !== null) || runVsmStoch) {
             const tracePass = beginNativeComputePass(encoder, 380, {
               label: "MegaLights/Cwbvh8Trace"
@@ -3627,28 +3657,47 @@ export class OpaqueDeferredLightingPass {
                         { binding: 6, resource: { buffer: hist.countsBuffer } },
                         { binding: 7, resource: { buffer: hist.litIdsBuffer } }
                       ]
-                    : [])
+                    : []),
+                  ...(alphaPartition!==null ? [
+                    {binding:8,resource:{buffer:alphaSource!.batch.requests}},
+                    {binding:9,resource:{buffer:alphaSource!.batch.args}},
+                    {binding:10,resource:{buffer:alphaPartition.args,size:16}}
+                  ] : [])
                 ]
               });
-              tracePass.setPipeline(compiledTrace.pipeline!);
-              tracePass.setBindGroup(0, traceG0);
-              tracePass.setBindGroup(1, traceG1);
-              if (compactSort) {
-                tracePass.dispatchWorkgroupsIndirect(hist.indirectBuffer, 0);
-                if (compiledLitFinalize !== null) {
-                  const finG0 = this.bindGroups.create(this.device, {
-                    layout: compiledLitFinalize.layouts[0]!,
-                    entries: [
-                      { binding: 0, resource: { buffer: hist.countsBuffer } },
-                      { binding: 1, resource: { buffer: hist.indirectBuffer } }
-                    ]
-                  });
-                  tracePass.setPipeline(compiledLitFinalize.pipeline!);
-                  tracePass.setBindGroup(0, finG0);
-                  tracePass.dispatchWorkgroups(1);
+              if(alphaPartition!==null && alphaSource!==null && alphaResolve!==null) {
+                const batch=alphaSource.batch;
+                const r0=this.bindGroups.create(this.device,{layout:alphaResolve.layouts[0]!,entries:[
+                  {binding:0,resource:{buffer:hist.rayReqBuffer}},
+                  ...(compactSort?[{binding:1,resource:{buffer:hist.countsBuffer}},{binding:2,resource:{buffer:hist.litIdsBuffer}}]:[])
+                ]});
+                const r1=this.bindGroups.create(this.device,{layout:alphaResolve.layouts[1]!,entries:[
+                  {binding:0,resource:{buffer:batch.requests}},{binding:1,resource:{buffer:batch.state}},{binding:2,resource:{buffer:batch.args,size:16}}
+                ]});
+                alphaPartition.encode(tracePass);
+                for(let c=0;c<alphaPartition.chunks;c++) {
+                  const offset=c*alphaPartition.stride;
+                  batch.reset(frame.command!,tracePass);
+                  tracePass.setPipeline(compiledTrace.pipeline!);tracePass.setBindGroup(0,traceG0,[offset]);tracePass.setBindGroup(1,traceG1);
+                  tracePass.dispatchWorkgroupsIndirect(alphaPartition.args,offset);
+                  if(batch.encode(frame.command!,tracePass,frame.shadowQuery!,alphaSource.coverage.materials,alphaSource.feedback)) {
+                    tracePass.setPipeline(alphaResolve.pipeline!);tracePass.setBindGroup(0,r0);tracePass.setBindGroup(1,r1);
+                    tracePass.dispatchWorkgroupsIndirect(batch.args,0);
+                  }
                 }
               } else {
-                tracePass.dispatchWorkgroups(halfGroupsX, groupsY, 1);
+                tracePass.setPipeline(compiledTrace.pipeline!);
+                tracePass.setBindGroup(0, traceG0);
+                tracePass.setBindGroup(1, traceG1);
+                if (compactSort) tracePass.dispatchWorkgroupsIndirect(hist.indirectBuffer, 0);
+                else tracePass.dispatchWorkgroups(halfGroupsX, groupsY, 1);
+              }
+              if(compactSort && compiledLitFinalize!==null) {
+                const finG0=this.bindGroups.create(this.device,{layout:compiledLitFinalize.layouts[0]!,entries:[
+                  {binding:0,resource:{buffer:hist.countsBuffer}},
+                  {binding:1,resource:{buffer:hist.indirectBuffer}}
+                ]});
+                tracePass.setPipeline(compiledLitFinalize.pipeline!);tracePass.setBindGroup(0,finG0);tracePass.dispatchWorkgroups(1);
               }
             }
             if (runVsmStoch) {
@@ -4540,6 +4589,7 @@ export class OpaqueDeferredLightingPass {
     this.megaLightsV2LitFinalizePipeline = null;
     this.megaLightsV2LocalVsmStochPipeline = null;
     this.megaLightsV2TracePipelines.clear();
+    this.megaLightsAlphaResolve.clear();
     this.megaLightsV2ShadeLitStochPipelines.clear();
     this.megaLightsV2TemporalPipelines.clear();
     this.megaLightsV2ReblurPipeline = null;

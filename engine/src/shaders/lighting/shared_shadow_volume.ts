@@ -23,6 +23,7 @@ import {
   GI_CWBVH8_MASK_TRANSPARENT_TINT,
   giCwbvh8ShadowInlineWgsl
 } from "../gi/gi_cwbvh8.js";
+import { giInlineShadowAlphaAppendWgsl,giInlineShadowAlphaReadWgsl } from "../gi/gi_inline_shadow_alpha.js";
 import { cloudBindingsWgsl } from "../clouds.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 
@@ -203,6 +204,29 @@ fn shared_shadow_volume_depth_to_slice(linear_depth: f32, p: SharedShadowVolumeP
   return clamp(log(d / near_d) * p.ranges.x, 0.0, 1.0);
 }
 
+// Hardware trilinear is exact on a proved valid volume. If any texel is still
+// pending, test every actually weighted tap; a missing tap never becomes sky.
+fn shared_shadow_volume_sample_checked(uvw:vec3f,vol:texture_3d<f32>,samp:sampler,pending:bool)->vec4f {
+  if !pending {return textureSampleLevel(vol,samp,uvw,0.0);}
+  let dims=vec3i(textureDimensions(vol,0));
+  let c=clamp(uvw*vec3f(dims)-vec3f(0.5),vec3f(0.0),vec3f(dims-vec3i(1)));
+  let base=vec3i(floor(c));let f=fract(c);
+  var total=vec4f(0.0);
+  for(var z=0u;z<2u;z++){
+    for(var y=0u;y<2u;y++){
+      for(var x=0u;x<2u;x++){
+        let w=select(1.0-f.x,f.x,x==1u)*select(1.0-f.y,f.y,y==1u)*select(1.0-f.z,f.z,z==1u);
+        if w>0.0 {
+          let tap=textureLoad(vol,min(base+vec3i(i32(x),i32(y),i32(z)),dims-vec3i(1)),0);
+          if any(tap<vec4f(0.0)){return vec4f(-1.0);}
+          total+=tap*w;
+        }
+      }
+    }
+  }
+  return total;
+}
+
 fn shared_shadow_volume_sample_uvw(
   screen_uv: vec2f,
   linear_depth: f32,
@@ -212,7 +236,7 @@ fn shared_shadow_volume_sample_uvw(
 ) -> vec4f {
   let w_coord = shared_shadow_volume_depth_to_slice(linear_depth, p);
   let uvw = vec3f(clamp(screen_uv, vec2f(0.0), vec2f(1.0)), w_coord);
-  return textureSampleLevel(vol, lin_sampler, uvw, 0.0);
+  return shared_shadow_volume_sample_checked(uvw,vol,lin_sampler,(bitcast<u32>(p.ranges.w)&0x3fffffffu)!=0u);
 }
 
 fn shared_shadow_volume_sample_world(
@@ -224,7 +248,7 @@ fn shared_shadow_volume_sample_world(
 ) -> vec4f {
   let clip = p.curr_view_proj * vec4f(world_pos, 1.0);
   if (clip.w <= 1.0e-5) {
-    let c_back = textureSampleLevel(vol, lin_sampler, vec3f(0.5, 0.5, 0.30), 0.0);
+    let c_back = shared_shadow_volume_sample_checked(vec3f(0.5,0.5,0.30),vol,lin_sampler,(bitcast<u32>(p.ranges.w)&0x3fffffffu)!=0u);
     return vec4f(vec3f(c_back.a), c_back.a);
   }
   let ndc = clip.xy / clip.w;
@@ -233,7 +257,8 @@ fn shared_shadow_volume_sample_world(
   let s_in = shared_shadow_volume_sample_uvw(uv, view_z, p, vol, lin_sampler);
   let out_dist = max(max(-uv.x, uv.x - 1.0), max(-uv.y, uv.y - 1.0));
   if (out_dist > 0.0) {
-    let c_ref = textureSampleLevel(vol, lin_sampler, vec3f(0.5, 0.5, 0.30), 0.0);
+    let c_ref = shared_shadow_volume_sample_checked(vec3f(0.5,0.5,0.30),vol,lin_sampler,(bitcast<u32>(p.ranges.w)&0x3fffffffu)!=0u);
+    if any(s_in<vec4f(0.0)) || any(c_ref<vec4f(0.0)) {return vec4f(-1.0);}
     let w_out = clamp(out_dist * 6.0, 0.0, 1.0);
     return mix(s_in, vec4f(vec3f(c_ref.a), c_ref.a), w_out);
   }
@@ -241,13 +266,25 @@ fn shared_shadow_volume_sample_world(
 }
 `;
 
+/** Reuse the reserved ranges.w word in the existing 256B owner. During
+ * production high bit is previous invalidity, low bits current pending count. */
+export const SHARED_SHADOW_VOLUME_STATUS_RESET_WGSL=/* wgsl */`
+@group(0) @binding(0) var<storage,read_write> params:array<atomic<u32>>;
+@compute @workgroup_size(1)
+fn main(){let old=atomicLoad(&params[59u])&0x3fffffffu; atomicStore(&params[59u],select(0u,0x80000000u,old!=0u));}
+`;
+
 export function sharedShadowVolumeWgsl(options: {
   readonly vsm: boolean;
   readonly clouds: boolean;
   readonly cwbvh: boolean;
   readonly transmissive: boolean;
+  readonly alphaMode?: "base"|"append"|"resolve";
+  readonly qualifiedStatus?: boolean;
 }): string {
   const { vsm, clouds, cwbvh, transmissive } = options;
+  const mode=options.alphaMode??"base";
+  const status=options.qualifiedStatus===true;
   const rayMask = transmissive
     ? `${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM | GI_CWBVH8_MASK_TRANSPARENT_TINT}u`
     : `${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u`;
@@ -270,15 +307,27 @@ ${vsmSamplingWgsl(false, "point")}
 
   const cloudBlock = clouds ? cloudBindingsWgsl(0, 8, true) : "";
 
-  const cwbvhBlock = cwbvh ? giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false) : "";
+  const cwbvhBlock = cwbvh && mode!=="resolve" ? giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false) : "";
 
   return /* wgsl */ `
 ${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
 ${vsmBlock}
 ${cloudBlock}
 ${cwbvhBlock}
+${mode==="append" ? giInlineShadowAlphaAppendWgsl(0,10,11)+"@group(0) @binding(12) var<uniform> alpha_chunk:vec4u;" : ""}
+${mode==="resolve" ? giInlineShadowAlphaReadWgsl(1,0,1,2) : ""}
+${status ? `
+struct ShvStorageParams {
+  inv_view_proj:mat4x4f,prev_view_proj:mat4x4f,curr_view_proj:mat4x4f,
+  camera_near:vec4f,sun_dir_far:vec4f,ranges_xyz:vec3f,status:atomic<u32>,dims_flags:vec4u
+}
+@group(0) @binding(0) var<storage,read_write> shv_storage:ShvStorageParams;
+var<private> shv_params:SharedShadowVolumeParams;
+fn shv_load_params(){
+  shv_params=SharedShadowVolumeParams(shv_storage.inv_view_proj,shv_storage.prev_view_proj,shv_storage.curr_view_proj,
+    shv_storage.camera_near,shv_storage.sun_dir_far,vec4f(shv_storage.ranges_xyz,bitcast<f32>(atomicLoad(&shv_storage.status))),shv_storage.dims_flags);
+}` : "@group(0) @binding(0) var<uniform> shv_params:SharedShadowVolumeParams;"}
 
-@group(0) @binding(0) var<uniform> shv_params: SharedShadowVolumeParams;
 @group(0) @binding(1) var prev_shadow_volume: texture_3d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var curr_shadow_volume: texture_storage_3d<rgba16float, write>;
@@ -311,12 +360,23 @@ fn shv_hash3(c: vec3u, frame: u32) -> f32 {
   return f32((x ^ (x >> 16u)) & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
-@compute @workgroup_size(4, 4, 4)
-fn main(
-  @builtin(global_invocation_id) id: vec3u,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let dims = shv_params.dims_flags.xyz;
+${mode==="base" ? `@compute @workgroup_size(4,4,4)
+fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32) {` :
+mode==="append" ? `@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@builtin(local_invocation_index) lid:u32) {` :
+`@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) lid:u32) {`}
+  ${status ? "shv_load_params();" : ""}
+  let dims=shv_params.dims_flags.xyz;
+  ${mode==="append" ? `let local_i=(wg.x+ext.x*(wg.y+ext.y*wg.z))*64u+lid;
+  let cap=(arrayLength(&shi_alpha_requests)/8u/64u)*64u;
+  if local_i>=cap {return;}
+  let linear=alpha_chunk.w+local_i;
+  let id=vec3u(linear%dims.x,(linear/dims.x)%dims.y,linear/(dims.x*dims.y));` :
+  mode==="resolve" ? `if gid.x>=shi_alpha_count.w || (gid.x&1u)!=0u {return;}
+  let linear=shi_alpha_resolve_id(gid.x);
+  let id=vec3u(linear%dims.x,(linear/dims.x)%dims.y,linear/(dims.x*dims.y));` : ""}
+
   if (any(id >= dims)) {
     return;
   }
@@ -343,8 +403,8 @@ fn main(
       let prev_uv = vec2f(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
       let prev_slice = shared_shadow_volume_depth_to_slice(prev_clip.w, shv_params);
       if (all(prev_uv >= vec2f(0.0)) && all(prev_uv <= vec2f(1.0)) && prev_slice >= 0.0 && prev_slice <= 1.0) {
-        prev_val = textureSampleLevel(prev_shadow_volume, linear_sampler, vec3f(prev_uv, prev_slice), 0.0);
-        prev_valid = true;
+        prev_val = shared_shadow_volume_sample_checked(vec3f(prev_uv,prev_slice),prev_shadow_volume,linear_sampler,${status ? "(bitcast<u32>(shv_params.ranges.w)&0x80000000u)!=0u" : "true"});
+        prev_valid = all(prev_val>=vec4f(0.0));
       }
     }
   }
@@ -357,6 +417,9 @@ fn main(
 
   var vis_rgb = vec3f(1.0);
   var v_sky_a = 1.0;
+  var sunResult=vec4f(1.0,1.0,1.0,65000.0);
+  var skyResult=vec4f(1.0,1.0,1.0,65000.0);
+  var skyDir=vec3f(0.0,1.0,0.0);
   var sky_ray_sampled = false;
   let cwbvh_max_d = shv_params.ranges.y;
   let cwbvh_handoff_start = max(cwbvh_max_d - 6.0, 0.0);
@@ -375,7 +438,8 @@ fn main(
   ${
     cwbvh
       ? `if (use_cwbvh) {
-    let cwbvh_res = sh_trace_shadow_ray(world_pos, sun_dir, 0.02, 48.0, ${rayMask}, lid);
+    let cwbvh_res = ${mode==="resolve" ? "shi_alpha_resolve_value(gid.x)" : `sh_trace_shadow_ray(world_pos,sun_dir,0.02,48.0,${rayMask},lid)`};
+    sunResult=cwbvh_res;
     let handoff = smoothstep(cwbvh_handoff_start, max(cwbvh_max_d, cwbvh_handoff_start + 0.5), linear_depth);
     // Inside [0, 39 m] short-range CWBVH-8 delivers exact opaque + Beer-Lambert RGB tinted glass shadows
     // (colored volumetric light shafts!), then smoothly blends into VSM 2.0 over [39 m, 45 m].
@@ -386,17 +450,13 @@ fn main(
       sky_ray_sampled = true;
       let sky_phi = shv_hash3(id ^ vec3u(17u, 53u, 97u), frame) * 6.2831853;
       let sky_dir = normalize(vec3f(cos(sky_phi) * 0.52, 0.85, sin(sky_phi) * 0.52));
-      let sky_res = sh_trace_shadow_ray(
-        world_pos,
-        sky_dir,
-        0.08,
-        22.0,
-        ${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u,
-        lid
-      );
+      skyDir=sky_dir;
+      let sky_res=${mode==="resolve" ? "shi_alpha_resolve_value(gid.x+1u)" : `sh_trace_shadow_ray(world_pos,sky_dir,0.08,22.0,${GI_CWBVH8_MASK_OPAQUE|GI_CWBVH8_MASK_ALPHA_OMM}u,lid)`};
+      skyResult=sky_res;
       v_sky_a = mix(clamp(dot(sky_res.xyz, vec3f(0.33333334)), 0.0, 1.0), 1.0, handoff);
     } else {
       v_sky_a = prev_val.a;
+      skyResult=vec4f(vec3f(v_sky_a),65000.0);
     }
   }`
       : ""
@@ -409,11 +469,21 @@ fn main(
       : ""
   }
 
+  if sunResult.w<0.0 || skyResult.w<0.0 {
+    ${mode==="append" ? `if sunResult.w!=-1.0 && skyResult.w!=-1.0 {
+      _=shi_append_alpha_pair(sunResult,skyResult,world_pos,sun_dir,skyDir,${rayMask},${GI_CWBVH8_MASK_OPAQUE|GI_CWBVH8_MASK_ALPHA_OMM}u,
+        (id.z*dims.y+id.y)*dims.x+id.x);
+    }` : ""}
+    textureStore(curr_shadow_volume,vec3i(id),vec4f(-1.0));
+    ${status && mode!=="resolve" ? "atomicOr(&shv_storage.status,0x40000000u); atomicAdd(&shv_storage.status,1u);" : ""}
+    return;
+  }
   let curr_val = vec4f(clamp(vis_rgb, vec3f(0.0), vec3f(1.0)), clamp(v_sky_a, 0.0, 1.0));
   let alpha = select(1.0, shv_params.ranges.z, prev_valid);
   let alpha_sky = select(alpha, max(alpha, 0.5), prev_valid && sky_ray_sampled && abs(curr_val.a - prev_val.a) > 0.35);
   let blended = vec4f(mix(prev_val.rgb, curr_val.rgb, alpha), mix(prev_val.a, curr_val.a, alpha_sky));
   textureStore(curr_shadow_volume, vec3i(id), blended);
+  ${mode==="resolve" && status ? "atomicSub(&shv_storage.status,1u);" : ""}
 }
 `;
 }

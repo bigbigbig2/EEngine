@@ -1,3 +1,4 @@
+import {giInlineShadowAlphaAppendWgsl,giInlineShadowAlphaReadWgsl} from "../gi/gi_inline_shadow_alpha.js";
 import { OEGPACK_V4_GROUP_HEADER_BYTES } from "../../assets/GeometryAbiV4.js";
 import { GEOMETRY_LAYOUT_V5 } from "../../assets/GeometryLayoutV5.generated.js";
 import {
@@ -889,7 +890,7 @@ fn main(
   let geo = refl_cwbvh_geo_mat[local_i];
   // Preserve sky-escape flag (bit 26 = 0x04000000u) intact for ShadeWorldCwbvh.
   if ((geo.w & 0x01000000u) == 0u) {
-    if ((geo.w & 0x04000000u) == 0u) {
+    if ((geo.w & 0x0c000000u) == 0u) {
       refl_cwbvh_geo_mat[local_i] = vec4u(0u);
     }
     hit_work_u32[slot_base] = vec4u(0u);
@@ -1233,7 +1234,7 @@ fn main(
     select(0u, 1u << 27u, mid_bounce);
   hit_work_u32[slot_base] = vec4u(bitcast<u32>(shadowOrigin.x), bitcast<u32>(shadowOrigin.y), bitcast<u32>(shadowOrigin.z), bitcast<u32>(localTMax));
   hit_work_u32[slot_base + 1u] = vec4u(pack2x16snorm(deferred_oct_encode(localDir)), localRad9e5, sunRad9e5, coatWord);
-  hit_work_u32[slot_base + 2u] = vec4u(bitcast<u32>(hit_dist), metaFlags, refl2_oct, 0u);
+  hit_work_u32[slot_base + 2u] = vec4u(bitcast<u32>(hit_dist), metaFlags, refl2_oct, u32((geo.w&0x10000000u)!=0u));
 }
 `;
 }
@@ -1245,7 +1246,7 @@ fn main(
  *   - Workgroup-compacts active `want_bounce2` lanes into `hit_work_u32` tail and populates per-chunk indirect
  *     `mirror_args[c_idx]` so `MirrorBounce` launches 0 workgroups on non-mirror chunks and 100% packed warps!
  */
-export function reflCwbvhDirectShadowWgsl(transmissive = false, hasAlphaOmm = true): string {
+export function reflCwbvhDirectShadowWgsl(transmissive = false, hasAlphaOmm = true, alphaBatch=false): string {
   const rayMask = transmissive
     ? `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u | ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u`
     : `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
@@ -1256,6 +1257,7 @@ ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${DEFERRED_RGB9E5_CODEC_WGSL}
 ${inlineCwbvh}
+${alphaBatch ? giInlineShadowAlphaAppendWgsl(0,7,8) : ""}
 
 struct ReflGiWorldUniform {
   sunDirection: vec4f,
@@ -1316,6 +1318,7 @@ fn main(
       for (var k = 0u; k < 12u; k++) {
         hit_work_u32[slot_base + k] = 0u;
       }
+      ${alphaBatch ? "hit_work_u32[slot_base + 14u] = 0u;" : ""}
     } else {
       let w0 = vec4u(
         hit_work_u32[slot_base],
@@ -1349,6 +1352,10 @@ fn main(
       let mask = ${rayMask};
 
       var totalDirect = vec3f(0.0);
+      var pendingDirect=false;
+      ${alphaBatch ? `var sunResult=vec4f(1.0,1.0,1.0,65000.0);
+      var localResult=vec4f(1.0,1.0,1.0,65000.0);
+      var usedSunRad=0u; var usedLocalRad=0u;` : ""}
       // Single textual sh_trace_shadow_ray call site inside a 2-step loop (Sun then RIS Local -> ~36 VGPRs!).
       for (var passIdx = 0u; passIdx < 2u; passIdx++) {
         let rad9e5 = select(localRad9e5, sunRad9e5, passIdx == 0u);
@@ -1360,16 +1367,22 @@ fn main(
         // Strip TRANSPARENT_TINT on secondary local-light shadow rays so opaque+alphaOMM subtrees prune glass BLASes
         // while keeping full colored-glass sun shadow tint on passIdx == 0u!
         let passMask = select(mask & ~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u, mask, passIdx == 0u);
-        let vis = sh_trace_shadow_ray(origin, rayDir, 0.015, tMax, passMask, lane).rgb;
-        totalDirect += deferred_unpack_rgb9e5(rad9e5) * vis;
+        let vis = sh_trace_shadow_ray(origin, rayDir, 0.015, tMax, passMask, lane);
+        ${alphaBatch ? `if passIdx==0u {sunResult=vis;usedSunRad=rad9e5;} else {localResult=vis;usedLocalRad=rad9e5;}` : ""}
+        if vis.w<0.0 {pendingDirect=true;} else {totalDirect+=deferred_unpack_rgb9e5(rad9e5)*vis.rgb;}
       }
 
+      ${alphaBatch ? `if pendingDirect && sunResult.w!=-1.0 && localResult.w!=-1.0 {
+        _=shi_append_alpha_pair_intervals(sunResult,localResult,origin,gi_world.sunDirection.xyz,refl_shadow_oct_decode(unpack2x16snorm(w1.x)),mask,mask&~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,vec2f(0.015,256.0),vec2f(0.015,localTMax),local_i);
+        hit_work_u32[slot_base+12u]=usedSunRad;hit_work_u32[slot_base+13u]=usedLocalRad;
+      }` : ""}
       // Bit 3 (8u) = MirrorBounce, bit 4 (16u) = 4-hop sharp mirror chain, bit 5 (32u) = 2-hop glossy->mirror chain.
       let b2Meta =
         (is_dyn << 2u) |
         select(0u, 8u, want_bounce2) |
         select(0u, 16u, deep_bounce) |
         select(0u, 32u, mid_bounce) |
+        select(0u,64u,pendingDirect) |
         ((ordinal & 0x00ffffffu) << 8u);
       hit_work_u32[slot_base] = deferred_pack_rgb9e5(totalDirect);
       hit_work_u32[slot_base + 1u] = coatWord;
@@ -1383,6 +1396,7 @@ fn main(
       hit_work_u32[slot_base + 9u] = 0u;
       hit_work_u32[slot_base + 10u] = 0u;
       hit_work_u32[slot_base + 11u] = refl2_oct;
+      ${alphaBatch ? "hit_work_u32[slot_base + 14u] = w2.w;" : ""}
       if (want_bounce2) {
         active_mb = true;
         local_mb_off = atomicAdd(&wg_mb_cnt, 1u);
@@ -1423,6 +1437,28 @@ fn main(
  *   - Physical hop budget: sharp mirror->mirror (`deep_bounce`) traces up to 5 hops (6 total bounces);
  *     glossy primary or mirror->rough glossy traces exact 1 hop + terminal sun shadow + SHaRC!
  */
+/** Pending direct-light pair qualifies both light components before mirror/shade.
+ * Existing per-hit work slots 12/13 retain the original two radiance factors;
+ * no extra per-hit storage or concurrent packed-word accumulation. */
+export function reflCwbvhDirectAlphaResolveWgsl():string {
+  return /* wgsl */`
+${DEFERRED_RGB9E5_CODEC_WGSL}
+${giInlineShadowAlphaReadWgsl(1,0,1,2)}
+@group(0) @binding(0) var<storage,read_write> hit_work_u32:array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3u) {
+  if gid.x>=shi_alpha_count.w || (gid.x&1u)!=0u {return;}
+  let slot=shi_alpha_resolve_id(gid.x)*48u;
+  if slot+13u>=arrayLength(&hit_work_u32){return;}
+  let sun=shi_alpha_resolve_value(gid.x);let local=shi_alpha_resolve_value(gid.x+1u);
+  if sun.w<0.0||local.w<0.0{return;}
+  let total=deferred_unpack_rgb9e5(hit_work_u32[slot+12u])*sun.rgb+
+    deferred_unpack_rgb9e5(hit_work_u32[slot+13u])*local.rgb;
+  hit_work_u32[slot]=deferred_pack_rgb9e5(total);
+  hit_work_u32[slot+3u]=(hit_work_u32[slot+3u]&~64u)|128u;
+}
+`;
+}
 export function reflCwbvhMirrorBounceWgsl(): string {
   const rayMask = `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
   const inlineCwbvh = giCwbvh8RefractTraceInlineWgsl(64, 1, true, 8, {
@@ -1504,7 +1540,7 @@ fn main(
     hit_work_u32[slot_base + 2u],
     hit_work_u32[slot_base + 3u]
   );
-  if ((s0.w & 8u) == 0u) {
+  if ((s0.w & 8u) == 0u || (s0.w & 64u)!=0u) {
     return;
   }
   let s1 = vec4u(
@@ -1537,6 +1573,7 @@ fn main(
   var diffSun2 = vec3f(0.0);
   var hop = 0u;
   var state = 0u;
+  var bouncePending=false;
 
   for (var iter = 0u; iter < 6u; iter++) {
     if (state >= 2u) {
@@ -1551,7 +1588,7 @@ fn main(
         b2PosOrDir = curDir;
         state = 2u;
       } else if (!tr.hit) {
-        state = 2u;
+        bouncePending=true;state = 2u;
       } else {
         let p2 = curOrg + curDir * tr.hitT;
         var n2 = tr.worldNormal;
@@ -1605,7 +1642,7 @@ fn main(
       // R2.02: Only proven-escaped sun shadow rays contribute; unresolved stays occluded.
       if (tr.escaped) {
         b2Rad += b2Tp * diffSun2;
-      }
+      } else if !tr.hit {bouncePending=true;}
       state = 2u;
     }
   }
@@ -1613,7 +1650,7 @@ fn main(
   hit_work_u32[slot_base] = s0.x;
   hit_work_u32[slot_base + 1u] = s0.y;
   hit_work_u32[slot_base + 2u] = deferred_pack_rgb9e5(clamp(b2Rad, vec3f(0.0), vec3f(65000.0)));
-  hit_work_u32[slot_base + 3u] = (s0.w & 0xffffffc4u) | (b2Kind & 3u);
+  hit_work_u32[slot_base + 3u] = (s0.w & 0xffffffc4u) | (b2Kind & 3u) | select(0u,64u,bouncePending);
   hit_work_u32[slot_base + 4u] = bitcast<u32>(b2PosOrDir.x);
   hit_work_u32[slot_base + 5u] = bitcast<u32>(b2PosOrDir.y);
   hit_work_u32[slot_base + 6u] = bitcast<u32>(b2PosOrDir.z);

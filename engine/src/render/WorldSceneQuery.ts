@@ -14,6 +14,8 @@ import {
   type GiSceneGeneration
 } from "./gi/GiSceneLease.js";
 import { GiSceneMaterials } from "./gi/GiSceneMaterials.js";
+import { GiInlineShadowAlphaBatch } from "./gi/GiInlineShadowAlphaBatch.js";
+import { GI_SCENE_HIT_BYTES } from "../shaders/gi/gi_scene_query.js";
 import type { GiSceneQuery } from "./gi/GiSceneQuery.js";
 
 const WORLD_MATERIAL_ENTRIES = 98304;
@@ -134,6 +136,9 @@ export class WorldSceneQuery {
   private lastOpticsRevision = 0;
   private opticsEpoch = 0;
 
+  private inlineAlphaBatch: GiInlineShadowAlphaBatch | null = null;
+  private inlineAlphaPending: Promise<void> | null = null;
+  private inlineAlphaDemand = false;
   private materialsOwner: GiSceneMaterials | null = null;
   private materialsMode: "none" | "coverage" | "full" = "none";
   private materialLease: { release(): void } | null = null;
@@ -217,8 +222,36 @@ export class WorldSceneQuery {
     return (
       (this.lease?.generation?.query.byteLength ?? 0) +
       (this.materialsOwner?.byteLength ?? 0) +
+      (this.inlineAlphaBatch?.ownedBytes ?? 0) +
       (this.ordinalOmmBuffer?.size ?? 0)
     );
+  }
+
+  /** The batch grows only to actual consumer-domain admission, constrained by
+   * the existing Native coverage capacity and hardware storage/dispatch limits.
+   * Multiple views and all direct shadow consumers serialize reuse in their
+   * existing frame command, never own a second geometry/material publication. */
+  private ensureInlineAlphaBatch(wanted: number, coverage: ActiveCoverageMaterials): GiInlineShadowAlphaBatch | null {
+    if (this.stopped || !this.inlineAlphaDemand || !Number.isSafeInteger(wanted) || wanted < 1) return null;
+    const device = this.graphics.device;
+    const limit = Math.min(coverage.materials.capacity,
+      Math.floor(Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize) / GI_SCENE_HIT_BYTES),
+      device.limits.maxComputeWorkgroupsPerDimension * 32);
+    const capacity = Math.min(Math.ceil(wanted / 64) * 64, Math.floor(limit / 64) * 64);
+    if (capacity < 64) return null;
+    const previous = this.inlineAlphaBatch;
+    if ((previous === null || previous.capacity < capacity) && this.inlineAlphaPending === null) {
+      const task = GiInlineShadowAlphaBatch.create(device, capacity, this.graphics.resource_accounting)
+        .then((created) => {
+          if (this.stopped || !this.inlineAlphaDemand) { void created.retire(); return; }
+          const old = this.inlineAlphaBatch;
+          this.inlineAlphaBatch = created;
+          if (old !== null) this.scheduleRetire(() => old.retire());
+        }, (error) => { this.failure = error; })
+        .finally(() => { if (this.inlineAlphaPending === task) this.inlineAlphaPending = null; });
+      this.inlineAlphaPending = task;
+    }
+    return previous !== null && previous.valid && previous.capacity <= coverage.materials.capacity ? previous : null;
   }
 
   resolveActiveCoverageMaterials(command: GPUCommandContext): ActiveCoverageMaterials | null {
@@ -618,6 +651,7 @@ export class WorldSceneQuery {
     }
 
     const activeOmmBuffer = this.ordinalOmmBuffer;
+    let hasAlphaTestedGeometry = false;
     let hasAlphaTestedCasters = false;
     let hasUnbackedAlphaTestedCasters = false;
     const instFlags = generation?.source.instanceFlags;
@@ -626,15 +660,15 @@ export class WorldSceneQuery {
     if (instFlags !== undefined && physSlots !== undefined) {
       for (let ord = 0; ord < instFlags.length; ord++) {
         const f = instFlags[ord]!;
+        const geometryReq = GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.AlphaTested;
+        if ((f & geometryReq) === geometryReq) hasAlphaTestedGeometry = true;
         if ((f & alphaReq) === alphaReq && (f & GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow) === 0) {
           hasAlphaTestedCasters = true;
           if (activeOmmBuffer === null) {
             hasUnbackedAlphaTestedCasters = true;
-            break;
           }
           if (this.ordinalOmmBuffer !== null && !(this.ordinalOmmCoveredOrdinals?.has(ord) ?? false)) {
             hasUnbackedAlphaTestedCasters = true;
-            break;
           }
         }
       }
@@ -644,6 +678,7 @@ export class WorldSceneQuery {
       ommWords: activeOmmBuffer,
       optics: nextOptics,
       hasTransparentCasters: options.hasTransparentCasters === true,
+      hasAlphaTestedGeometry,
       hasAlphaTestedCasters,
       hasUnbackedAlphaTestedCasters,
       opticsEpoch: this.opticsEpoch,
@@ -819,6 +854,17 @@ export class WorldSceneQuery {
         : "none";
 
     const coverageMaterials = this.resolveActiveCoverageMaterials(command);
+    this.inlineAlphaDemand = inlineQuery !== null &&
+      ((demand.shadows && query.hasAlphaTestedShadowCasters) ||
+       ((demand.reflections || demand.gi) && query.hasAlphaTestedGeometry));
+    if (this.inlineAlphaDemand && coverageMaterials !== null && inlineQuery !== null) {
+      inlineQuery.registerInlineShadowAlpha(command, coverageMaterials,
+        (wanted) => this.ensureInlineAlphaBatch(wanted, coverageMaterials));
+    } else if (!this.inlineAlphaDemand && this.inlineAlphaBatch !== null) {
+      const stale = this.inlineAlphaBatch;
+      this.inlineAlphaBatch = null;
+      this.scheduleRetire(() => stale.retire());
+    }
     const fullMaterials = this.resolveActiveFullMaterials(command);
 
     const epochs: WorldSceneQueryEpochs = Object.freeze({
@@ -906,6 +952,9 @@ export class WorldSceneQuery {
     const omm = this.ordinalOmmBuffer;
     const ommHandle = this.ordinalOmmHandle;
     const materials = this.materialsOwner;
+    const inlineAlphaBatch = this.inlineAlphaBatch;
+    this.inlineAlphaDemand = false;
+    this.inlineAlphaBatch = null;
     const materialLease = this.materialLease;
     const releaseDemand = this.releaseQueryDemand;
     const extra = this.pendingRetire.splice(0, this.pendingRetire.length);
@@ -927,6 +976,7 @@ export class WorldSceneQuery {
       .then(async () => {
         releaseDemand?.();
         await materials?.retire();
+        await inlineAlphaBatch?.retire();
         materialLease?.release();
         if (ommHandle !== null) {
           this.graphics.resource_accounting?.destroyed(ommHandle);
