@@ -17,6 +17,8 @@ const { values } = parseArgs({
     scenes: { type: "string", default: "classroom,barcelona,lone-monk" },
     settle: { type: "string", default: "16" },
     timeout: { type: "string", default: "120000" },
+    "reference-dir": { type: "string", default: ".local/validation/references" },
+    "output-dir": { type: "string", default: ".local/validation/R0.20/parity" },
     "run-parity": { type: "boolean", default: true }
   }
 });
@@ -24,6 +26,8 @@ const { values } = parseArgs({
 const scenes = values.scenes.split(",").map(s => s.trim()).filter(Boolean);
 const settle = Number(values.settle);
 const timeout = Number(values.timeout);
+const referenceRoot = resolve(REPO_ROOT, values["reference-dir"]);
+const outputRoot = resolve(REPO_ROOT, values["output-dir"]);
 if (!Number.isSafeInteger(settle) || settle < 0 || !Number.isFinite(timeout) || timeout <= 0) throw new Error("invalid capture sampling/deadline");
 const manifestToolchain = JSON.parse(readFileSync(resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json"), "utf8"));
 const pythonExe = manifestToolchain.pythonAudit?.exe;
@@ -69,12 +73,12 @@ try {
   for (const id of scenes) {
     const info = JSON.parse(readFileSync(resolve(REPO_ROOT, `.local/assets/blender-${id}/scene-info.json`), "utf8"));
     const [w, h] = info.resolution;
-    const referenceDirectory = resolve(REPO_ROOT, ".local/validation/references", id, "original");
+    const referenceDirectory = resolve(referenceRoot, id, "original");
     const reference = JSON.parse(readFileSync(join(referenceDirectory, "manifest.json"), "utf8"));
     verifyFlagshipManifest(referenceDirectory, reference);
     const implementation = sourceIdentity(REPO_ROOT);
     const camId = heroEvents[id].camera;
-    const outDir = resolve(REPO_ROOT, ".local/validation/R0.20/parity", id);
+    const outDir = resolve(outputRoot, id);
     mkdirSync(outDir, { recursive: true });
 
     const session = await openSession({ viewport: [w, h] });
@@ -181,7 +185,7 @@ try {
 if (values["run-parity"] && pythonExe && existsSync(pythonExe)) {
   const results = [];
   for (const item of captured) {
-    const refDir = resolve(REPO_ROOT, ".local/validation/references", item.id, "original");
+    const refDir = resolve(referenceRoot, item.id, "original");
     const r = spawnSync(
       pythonExe,
       [

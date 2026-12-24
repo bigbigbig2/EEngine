@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { openSession, REPO_ROOT } from "./browser/session.mjs";
@@ -15,7 +15,7 @@ const digest = data => createHash("sha256").update(data).digest("hex");
 const git = (...args) => execFileSync("git", args, { cwd: REPO_ROOT, maxBuffer: 16777216 });
 
 export function shortOptions(command, args) {
-  const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference"];
+  const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference", "reference-dir"];
   const { values } = parseArgs({ args, options: Object.fromEntries(fields.map(key => [key, { type: "string" }])) });
   if (command === "compare") {
     if (!values.left || !values.right || Object.keys(values).length !== 2) throw new Error("compare --left receipt --right receipt");
@@ -34,6 +34,7 @@ export function shortOptions(command, args) {
         options.seed !== 0 || options.viewport[0] * options.viewport[1] > 1920 * 1080) throw new Error("invalid flagship probe");
     options.size = options.viewport.join("x");
   }
+  if (!hero && options["reference-dir"]) throw new Error("reference-dir requires a flagship probe");
   const maxTimeout = hero ? 300000 : 120000;
   if ((!hero && (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose))) ||
       (!hero && !["rings", "static", "stop", "pan-stop", "work-cycle", "coat"].includes(options.event)) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
@@ -201,9 +202,12 @@ export async function shortBench(command, args, inspectScene) {
     console.log(JSON.stringify({ ...compareShort(left, right), event }));
     return;
   }
-  const scene = options.pose === "original" ? inspectScene(options.scene) : null;
+  const scene = options.pose === "original" ? inspectScene(options.scene, {
+    referenceRoot: options["reference-dir"] ? resolve(REPO_ROOT, options["reference-dir"]) : undefined
+  }) : null;
   if (scene) {
     if (scene.files !== "READY") throw new Error("missing flagship release: " + scene.id);
+    if (options["reference-dir"] && scene.reference !== "READY") throw new Error("selected flagship reference is not verified: " + scene.referenceReason);
     Object.assign(options, {
       page: scene.page,
       inputHash: scene.inputHash,

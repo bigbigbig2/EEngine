@@ -286,3 +286,41 @@ test("R0.07b: slow translation then stop, attribution requires paired upstream e
   frames[2].view++;
   assert.throws(trace, /invalid evidence/);
 });
+
+test("R0.30 disk-backed replay preserves the native grid, track and rendered diagnostics", async () => {
+  const { mkdtempSync, readFileSync, readdirSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { heroReplaySpool } = await import("../diagnostics/lib/hero-baseline.mjs");
+  const { traceTemporalEvent, saveTemporalReplay } = await import("../diagnostics/lib/temporal-replay.mjs");
+  const path = mkdtempSync(join(tmpdir(), "eengine-native-replay-"));
+  const width = 7;
+  const height = 5;
+  const count = width * height;
+  const spool = heroReplaySpool(path, width, height);
+  try {
+    const frames = Array.from({ length: 5 }, (_, frame) => ({
+      frame, view: 12 + frame,
+      hdr: Float32Array.from({ length: count * 3 }, (_, i) => i === 63 && frame === 2 ? 15 : i / 4096),
+      velocity: Float32Array.from({ length: count * 2 }, (_, i) => i % 2 ? 0 : 0.25),
+      instanceId: new Uint32Array(count).fill(0xfedcba98), velocityValid: new Uint8Array(count).fill(1)
+    }));
+    for (const frame of frames) spool.push(frame);
+    assert.equal(spool.bytesPerFrame, count * 25);
+    const reference = frames.map(({ frame }) => ({ frame, hdr: frames.at(-1).hdr }));
+    const grid = { width, height, fps: 60, domain: "physical.composite", reference };
+    const expected = traceTemporalEvent({ ...grid, frames });
+    const actual = traceTemporalEvent({ ...grid, frames: spool.frames, readFrame: spool.read });
+    assert.deepEqual(actual, expected);
+    assert.deepEqual(actual.worst, { index: 2, serial: 14, time: 2 / 60, peak: 15 - 63 / 4096, x: 0, y: 3 });
+    saveTemporalReplay(join(path, "memory"), expected, frames, reference, 1);
+    saveTemporalReplay(join(path, "spool"), actual, spool.frames, reference, 1, { readFrame: spool.read });
+    for (const file of readdirSync(join(path, "memory"))) {
+      assert.deepEqual(readFileSync(join(path, "spool", file)), readFileSync(join(path, "memory", file)));
+    }
+  } finally {
+    spool.destroy();
+    assert.ok(readdirSync(path).every((file) => !file.startsWith(".replay-")));
+    rmSync(path, { recursive: true });
+  }
+});

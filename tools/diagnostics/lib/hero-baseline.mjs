@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { mkdirSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { captureChannels, pick } from "../browser/session.mjs";
 import { signalIdentity } from "./signal-identity.mjs";
 import { resamplePlane, resampleUint32Nearest } from "./resample.mjs";
@@ -11,6 +11,48 @@ export const heroEvents = Object.freeze({
   barcelona: { camera: "Camera", focus: "glossy edges / reflections", owner: "R4.06" },
   "lone-monk": { camera: "cam.001", focus: "arcade edges / courtyard", owner: "R7.01" }
 });
+
+/** Bounded replay working set: one source frame, the last-frame HDR proxy and small metadata. */
+export function heroReplaySpool(directory, width, height) {
+  const count = width * height;
+  if (![width, height, count].every((value) => Number.isSafeInteger(value) && value > 0)) throw new Error("invalid hero replay grid");
+  const temporary = mkdtempSync(join(directory, ".replay-"));
+  const frames = [];
+  const names = [];
+  const fieldSizes = [count * 12, count * 8, count * 4, count];
+  const bytesPerFrame = fieldSizes.reduce((sum, value) => sum + value, 0);
+  return {
+    frames,
+    bytesPerFrame,
+    push(frame) {
+      const { hdr, velocity, instanceId, velocityValid, ...identity } = frame;
+      if (identity.frame !== frames.length || [hdr, velocity, instanceId, velocityValid].some((field, i) =>
+        field.byteLength !== fieldSizes[i])) throw new Error("invalid hero replay frame");
+      const file = join(temporary, identity.frame + ".bin");
+      const descriptor = openSync(file, "wx");
+      names.push(file);
+      try {
+        for (const field of [hdr, velocity, instanceId, velocityValid]) {
+          writeFileSync(descriptor, new Uint8Array(field.buffer, field.byteOffset, field.byteLength));
+        }
+      } finally { closeSync(descriptor); }
+      frames.push(identity);
+    },
+    read(index) {
+      const bytes = readFileSync(names[index]);
+      if (bytes.byteLength !== bytesPerFrame) throw new Error("incomplete hero replay frame");
+      const { buffer, byteOffset } = bytes;
+      return { ...frames[index], hdr: new Float32Array(buffer, byteOffset, count * 3),
+        velocity: new Float32Array(buffer, byteOffset + fieldSizes[0], count * 2),
+        instanceId: new Uint32Array(buffer, byteOffset + fieldSizes[0] + fieldSizes[1], count),
+        velocityValid: new Uint8Array(buffer, byteOffset + bytesPerFrame - count, count) };
+    },
+    destroy() {
+      for (const file of names) unlinkSync(file);
+      rmdirSync(temporary);
+    }
+  };
+}
 
 export function originalPath(id, camera, height, totalFrames = 8) {
   if (!camera?.active || heroEvents[id]?.camera !== camera.id || !Number.isSafeInteger(height) || height <= 0) {
@@ -55,7 +97,7 @@ export async function heroBaseline(session, scene, directory, totalFrames = 8) {
   const [width, height] = source.sceneInput.resolution.output;
   const path = originalPath(scene.id, source.camera, height, totalFrames);
   const stopAt = path.length >= 32 ? 8 : Math.floor(path.length / 2);
-  const stopped = [], stamps = [];
+  const stamps = [];
   const shimmer = createMotionShimmerAccumulator({ width, height }, { exposure: 1 });
   let lastView = 0;
   const step = async (sample, cut) => session.page.evaluate(async ({ sample, cut }) => {
@@ -66,77 +108,83 @@ export async function heroBaseline(session, scene, directory, totalFrames = 8) {
     return host.evidence();
   }, { sample, cut });
   mkdirSync(directory, { recursive: true });
+  const spool = heroReplaySpool(directory, width, height);
   try {
-    await session.ecp("visual", "set_capture_taps", { taps: ["physical.composite", "present.input"] });
-    await step(path[0], true);
-    for (let warm = 0; warm < 8; warm++) await step(path[0], false);
-    for (const [frame, sample] of path.entries()) {
-      const actual = await step(sample, false);
-      const channels = await captureChannels(session, ["physical_composite", "velocity", "instance_id", "depth_linear"], { float32: false });
-      const presentMeta = await captureChannels(session, ["post_translucency_hdr"], { float32: false, includeBinary: false });
-      const physical = signalIdentity("physical_composite", channels.physical_composite);
-      const present = signalIdentity("post_translucency_hdr", presentMeta.post_translucency_hdr);
-      const { velocity, instance_id: ids, depth_linear: depth } = channels;
-      if (actual.viewFrame !== physical.view || present.view !== physical.view || (frame && lastView + 1 !== present.view) ||
-          physical.serial === present.serial || velocity.stride !== 4 || !ids.words || !depth.available ||
-          actual.camera.position.some((value, axis) => Math.abs(value - sample.position[axis]) > 1e-5)) throw new Error("unaligned hero frame " + frame);
-      lastView = present.view;
-      const nearest = { mode: "nearest" };
-      const rawValid = resamplePlane(pick(velocity, [2]), velocity.width, velocity.height, width, height, 1, nearest);
-      const velocityValid = new Uint8Array(rawValid.length);
-      for (let i = 0; i < rawValid.length; i++) velocityValid[i] = rawValid[i] === 1 ? 1 : 0;
-      const row = {
-        frame,
-        view: actual.viewFrame,
-        hdr: pick(channels.physical_composite, [0, 1, 2]),
-        dist: resamplePlane(pick(depth, [0]), depth.width, depth.height, width, height, 1, nearest),
-        velocity: resamplePlane(pick(velocity, [0, 1]), velocity.width, velocity.height, width, height, 2,
-          { ...nearest, scaleValues: [width / velocity.width, height / velocity.height] }),
-        velocityValid,
-        instanceId: resampleUint32Nearest(ids.words, ids.width, ids.height, width, height)
-      };
-      shimmer.push(row);
-      if (frame >= stopAt) {
-        // Release depth plane immediately after motion-shimmer accumulation; traceTemporalEvent does not use dist.
-        stopped.push({
-          frame: frame - stopAt,
-          view: row.view,
-          hdr: row.hdr,
-          velocity: row.velocity,
-          velocityValid: row.velocityValid,
-          instanceId: row.instanceId
-        });
+    try {
+      await session.ecp("visual", "set_capture_taps", { taps: ["physical.composite", "present.input"] });
+      await step(path[0], true);
+      for (let warm = 0; warm < 8; warm++) await step(path[0], false);
+      for (const [frame, sample] of path.entries()) {
+        const actual = await step(sample, false);
+        const channels = await captureChannels(session, ["physical_composite", "velocity", "instance_id", "depth_linear"], { float32: false });
+        const presentMeta = await captureChannels(session, ["post_translucency_hdr"], { float32: false, includeBinary: false });
+        const physical = signalIdentity("physical_composite", channels.physical_composite);
+        const present = signalIdentity("post_translucency_hdr", presentMeta.post_translucency_hdr);
+        const { velocity, instance_id: ids, depth_linear: depth } = channels;
+        if (actual.viewFrame !== physical.view || present.view !== physical.view || (frame && lastView + 1 !== present.view) ||
+            physical.serial === present.serial || velocity.stride !== 4 || !ids.words || !depth.available ||
+            actual.camera.position.some((value, axis) => Math.abs(value - sample.position[axis]) > 1e-5)) throw new Error("unaligned hero frame " + frame);
+        lastView = present.view;
+        const nearest = { mode: "nearest" };
+        const rawValid = resamplePlane(pick(velocity, [2]), velocity.width, velocity.height, width, height, 1, nearest);
+        const velocityValid = new Uint8Array(rawValid.length);
+        for (let i = 0; i < rawValid.length; i++) velocityValid[i] = rawValid[i] === 1 ? 1 : 0;
+        const row = {
+          frame,
+          view: actual.viewFrame,
+          hdr: pick(channels.physical_composite, [0, 1, 2]),
+          dist: resamplePlane(pick(depth, [0]), depth.width, depth.height, width, height, 1, nearest),
+          velocity: resamplePlane(pick(velocity, [0, 1]), velocity.width, velocity.height, width, height, 2,
+            { ...nearest, scaleValues: [width / velocity.width, height / velocity.height] }),
+          velocityValid,
+          instanceId: resampleUint32Nearest(ids.words, ids.width, ids.height, width, height)
+        };
+        shimmer.push(row);
+        if (frame >= stopAt) {
+          spool.push({
+            frame: frame - stopAt,
+            view: row.view,
+            hdr: row.hdr,
+            velocity: row.velocity,
+            velocityValid: row.velocityValid,
+            instanceId: row.instanceId
+          });
+        }
+        stamps.push({ frame, physical, present, camera: actual.camera });
+        if (frame === 0 || frame === stopAt || frame === path.length - 1) await session.page.locator("#viewport").screenshot({ path: join(directory, frame + "-canvas.png"), timeout: 5000 });
       }
-      stamps.push({ frame, physical, present, camera: actual.camera });
-      if (frame === 0 || frame === stopAt || frame === path.length - 1) await session.page.locator("#viewport").screenshot({ path: join(directory, frame + "-canvas.png"), timeout: 5000 });
+    } finally {
+      const off = await session.ecp("visual", "clear_capture_taps");
+      if (off.armed || off.stagingBytes !== 0) throw new Error("retained hero taps");
     }
-  } finally {
-    const off = await session.ecp("visual", "clear_capture_taps");
-    if (off.armed || off.stagingBytes !== 0) throw new Error("retained hero taps");
-  }
-  if (stamps.slice(stopAt).some(row => JSON.stringify(row.camera) !== JSON.stringify(stamps[stopAt].camera))) {
-    throw new Error("camera did not stop");
-  }
-  const motion = shimmer.finish();
-  const reference = stopped.map(row => ({ frame: row.frame, hdr: stopped.at(-1).hdr }));
-  const replay = traceTemporalEvent({ width, height, frames: stopped, reference, fps: 60, domain: "physical.composite" });
-  const identity = {
-    case: scene.id,
-    pose: "original",
-    event: "pan-stop",
-    input: scene.inputHash,
-    reference: scene.reference === "READY" ? `ready-static-cycles:${scene.sourceKey ?? "verified"}+last-stop-frame-proxy` : "last-stop-frame-only",
-    staticReferenceKey: scene.reference === "READY" ? (scene.sourceKey ?? null) : null,
-    totalFrames: path.length,
-    preEventFrames: stopAt,
-    eventFrame: stopAt,
-    postEventFrames: path.length - stopAt - 1,
-    frameOffset: stopAt
-  };
-  saveTemporalReplay(directory, { ...replay, ...identity }, stopped, reference, 1);
-  return { ...identity, source, path, stamps, directory, focus: heroEvents[scene.id].focus, candidateOwner: heroEvents[scene.id].owner,
-    status: scene.reference === "READY" ? "TRACKED_BASELINE" : "UNCOVERED", referenceStatus: scene.reference, rootCause: "unmatched", conversion: scene.conversion,
-    motion: motion.metrics, stop: { worst: replay.worst, timeline: replay.timeline, track: replay.track } };
+    if (stamps.slice(stopAt).some(row => JSON.stringify(row.camera) !== JSON.stringify(stamps[stopAt].camera))) {
+      throw new Error("camera did not stop");
+    }
+    const motion = shimmer.finish();
+    const stopped = spool.frames;
+    const lastHdr = spool.read(stopped.length - 1).hdr;
+    const reference = stopped.map(({ frame }) => ({ frame, hdr: lastHdr }));
+    const replay = traceTemporalEvent({ width, height, frames: stopped, reference, fps: 60, domain: "physical.composite",
+      readFrame: spool.read });
+    const identity = {
+      case: scene.id,
+      pose: "original",
+      event: "pan-stop",
+      input: scene.inputHash,
+      reference: scene.reference === "READY" ? `ready-static-cycles:${scene.sourceKey ?? "verified"}+last-stop-frame-proxy` : "last-stop-frame-only",
+      staticReferenceKey: scene.reference === "READY" ? (scene.sourceKey ?? null) : null,
+      totalFrames: path.length,
+      preEventFrames: stopAt,
+      eventFrame: stopAt,
+      postEventFrames: path.length - stopAt - 1,
+      frameOffset: stopAt,
+      temporaryReplayBytes: stopped.length * spool.bytesPerFrame
+    };
+    saveTemporalReplay(directory, { ...replay, ...identity }, stopped, reference, 1, { readFrame: spool.read });
+    return { ...identity, source, path, stamps, directory, focus: heroEvents[scene.id].focus, candidateOwner: heroEvents[scene.id].owner,
+      status: scene.reference === "READY" ? "TRACKED_BASELINE" : "UNCOVERED", referenceStatus: scene.reference, rootCause: "unmatched", conversion: scene.conversion,
+      motion: motion.metrics, stop: { worst: replay.worst, timeline: replay.timeline, track: replay.track } };
+  } finally { spool.destroy(); }
 }
 
 export function compareHero(left, right) {

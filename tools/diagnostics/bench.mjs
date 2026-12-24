@@ -65,7 +65,8 @@ export function inspectRelease(directory) {
   return { releaseId, metadataBytes, payloadBytes, shardCount: shards.size, payloadHashes: "UNVERIFIED" };
 }
 
-export function inspectScene(id, { repo = root, catalog = EXAMPLE_CATALOG, expected = {} } = {}) {
+export function inspectScene(id, { repo = root, catalog = EXAMPLE_CATALOG, expected = {},
+  referenceRoot = join(repo, ".local/validation/references") } = {}) {
   const hero = heroes.includes(id);
   const key = hero ? "blender-" + id : id;
   const item = catalog.find((entry) => entry.id === key);
@@ -88,7 +89,7 @@ export function inspectScene(id, { repo = root, catalog = EXAMPLE_CATALOG, expec
         if (hero && metadata.sceneId !== id) check("STALE", "scene metadata mismatch");
         result.metadataHash = contentHash(canonicalJson(metadata));
         if (hero) {
-          const snapshot = join(repo, ".local/validation/references", id, "original", "source-snapshot.json");
+          const snapshot = join(referenceRoot, id, "original", "source-snapshot.json");
           result.snapshot = existsSync(snapshot) ? readJson(snapshot) : null;
           result.conversion = auditSceneIdentity(metadata, readJson(join(directory, "release.json")), result.snapshot);
           result.glbHash = metadata.cook?.source?.sha256 ?? null;
@@ -100,7 +101,7 @@ export function inspectScene(id, { repo = root, catalog = EXAMPLE_CATALOG, expec
     if (expected.inputHash && expected.inputHash !== result.inputHash) check("STALE", "configuration drift");
     result.files = "READY";
     if (hero) {
-      const refDir = join(repo, ".local/validation/references", id, "original");
+      const refDir = join(referenceRoot, id, "original");
       const reference = join(refDir, "manifest.json");
       result.reference = "MISSING";
       if (existsSync(reference)) {

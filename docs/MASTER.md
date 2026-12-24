@@ -30,6 +30,8 @@ R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡�
 
 ## 当前交接
 
+- **R0.30 原尺寸回放与 A/B 重建**。三个 release 和转换身份均匹配；旧 A/B manifest 缺依赖绑定，旧 C 缺当前实现身份，均保留为历史定位。`.local/validation/R0.30/cycles-ab.log` 的独立 128 spp 两种子重建写入 `R0.30/references`，旧目录未改。32 帧停止段按帧暂存，最坏像素、追踪与裁片保持原尺寸；Classroom 临时峰值 1,244,160,000 B，完成或异常时清理。新旧回放逐字对照通过，点名 gate/temporal/reference 共 58 项、文档检查通过。重建期间不启动其他 GPU 任务。
+
 - **R0.29 Core8 换代与释放**。已登记的 optics/OMM 从生产者继承 epoch，独立覆盖必须明示版本。同一 encoder 不会覆写已交付的旧 arena，退役以实际 fence 为准。`.local/validation/R0.29/core8-generation-before.log` 两个负控失败，修复后 11/11（含 fence）；`core8-same-encoder.json` 中 D3D12 GPU 交错派发实际读到新旧版本 401/501，正反顺序、异长表均吻合。能力、f16 与材质路由三个点名文件另有 10/10；这些 CPU 合同不替代无 BC 资产或低绑定实机。
 - **R0.29 已实测的能力范围**。`no-first-instance.json`、`no-bc-untextured.json`、`core-bindings-no-subgroup.json` 的独立原几何参考各四组。最后一组设备实际只有 8 个 storage bindings，无 subgroup、BC 和 indirect-first-instance。`micro-ntc-tail.json` 在有、无 subgroup 两个真实设备配置上对同 payload 的 CPU 参考，法线误差均 0.4784°；未知宽度的 fallback 仍单列为 CPU 合同。
 - **R0.29 无 BC 普通纹理**。`resident-texture-no-bc-compare3.json` 用同一 7×5 图像资产，在实际有 BC / 无 BC 设备发布、读回全部 mip。sRGB 各 42 texel 逐值一致；BC5/BC4 对应最大通道差 0.00850/0.01054，格式分别为 `rg16unorm` 与 `r16unorm`。普通纹理驻留合同 9 项、布局合同 2 项通过。

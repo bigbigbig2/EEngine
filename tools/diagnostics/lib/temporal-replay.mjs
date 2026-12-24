@@ -2,15 +2,17 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { encodePng } from "./png.mjs";
 
-export function traceTemporalEvent({ width, height, frames, reference, fps, domain, radius = 3, tolerance = null }) {
+export function traceTemporalEvent({ width, height, frames, reference, fps, domain, radius = 3, tolerance = null,
+  readFrame = (index) => frames[index], readReference = (index) => reference[index] }) {
   const count = width * height;
   if (![width, height, count].every(value => Number.isSafeInteger(value) && value > 0) || !domain || !Number.isFinite(fps) || fps <= 0 ||
       !Number.isSafeInteger(radius) || radius < 1 || frames.length < 3 || frames.length !== reference.length ||
       (tolerance !== null && (!Number.isFinite(tolerance) || tolerance < 0))) throw new Error("invalid clip identity");
   const timeline = [];
   let worst = null;
-  for (const [index, row] of frames.entries()) {
-    const truth = reference[index];
+  for (let index = 0; index < frames.length; index++) {
+    const row = readFrame(index);
+    const truth = readReference(index);
     if (row.frame !== index || truth.frame !== index || !Number.isSafeInteger(row.view) || row.view < 1 ||
         (index && (row.view <= frames[index - 1].view || (!row.cut && row.view !== frames[index - 1].view + 1))) ||
         row.hdr.length !== 3 * count || truth.hdr.length !== 3 * count || row.velocity?.length !== 2 * count ||
@@ -29,8 +31,8 @@ export function traceTemporalEvent({ width, height, frames, reference, fps, doma
   const start = Math.max(0, worst.index - radius), end = Math.min(frames.length - 1, worst.index + radius);
   const track = [];
   let { x, y } = worst;
+  let row = readFrame(worst.index);
   for (let index = worst.index; index >= start; index--) {
-    const row = frames[index];
     const pixel = Math.round(y) * width + Math.round(x);
     const identity = row.instanceId[pixel];
     const point = { index, x, y, identity, serial: row.view };
@@ -41,13 +43,14 @@ export function traceTemporalEvent({ width, height, frames, reference, fps, doma
     y -= row.velocity[pixel * 2 + 1];
     if (!(x >= 0 && y >= 0 && x <= width - 1 && y <= height - 1)) { point.stop = "offscreen"; break; }
     const previous = Math.round(y) * width + Math.round(x);
-    if (frames[index - 1].instanceId[previous] !== identity) { point.stop = "disoccluded"; break; }
+    row = readFrame(index - 1);
+    if (row.instanceId[previous] !== identity) { point.stop = "disoccluded"; break; }
   }
   let first = null;
   if (tolerance !== null) {
     for (const hit of timeline) {
       if (hit.peak <= tolerance) continue;
-      const row = frames[hit.index], truth = reference[hit.index];
+      const row = readFrame(hit.index), truth = readReference(hit.index);
       const offset = (hit.y * width + hit.x) * 3;
       const pre = row.pre, expected = truth.pre;
       let stage = "unmatched";
@@ -64,7 +67,9 @@ export function traceTemporalEvent({ width, height, frames, reference, fps, doma
     status: tolerance === null ? "UNSCORED" : first ? "OBSERVED" : "NO_INJECTION", rootCause: "unmatched" };
 }
 
-export function saveTemporalReplay(directory, report, frames, reference, exposure) {
+export function saveTemporalReplay(directory, report, frames, reference, exposure, {
+  readFrame = (index) => frames[index], readReference = (index) => reference[index]
+} = {}) {
   if (!Number.isFinite(exposure) || exposure <= 0) throw new Error("invalid replay exposure");
   mkdirSync(directory, { recursive: true });
   const { width, height, start, end, worst, fps } = report;
@@ -73,13 +78,15 @@ export function saveTemporalReplay(directory, report, frames, reference, exposur
   const top = Math.max(0, Math.min(height - side, worst.y - Math.floor(side / 2)));
   const mapped = value => Math.round(255 * Math.max(0, value * exposure) / (1 + Math.max(0, value * exposure)));
   for (let index = start; index <= end; index++) {
+    const liveHdr = readFrame(index).hdr;
+    const referenceHdr = readReference(index).hdr;
     const pixels = new Uint8Array(3 * side * side * 4).fill(255);
     for (let row = 0; row < side; row++) for (let col = 0; col < side; col++) {
       const base = ((top + row) * width + left + col) * 3;
       const dest = (row * side * 3 + col) * 4;
       let heat = 0;
       for (let channel = 0; channel < 3; channel++) {
-        const live = frames[index].hdr[base + channel], truth = reference[index].hdr[base + channel];
+        const live = liveHdr[base + channel], truth = referenceHdr[base + channel];
         pixels[dest + channel] = mapped(live);
         pixels[dest + side * 4 + channel] = mapped(truth);
         heat = Math.max(heat, Math.abs(live - truth));
