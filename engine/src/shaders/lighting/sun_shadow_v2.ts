@@ -2332,7 +2332,7 @@ fn main(
       prev_tf_c = select(0u, tile_flags[prev_tbase + tile_idx] & 3u, (flags & SUN_FLAG_TEMPORAL_VALID) != 0u);
       // R2.12: Certificate-driven hard-shadow direct write (works with moving casters, moving camera, and glass!).
       //   fast_mode == 1: certified ALL_LIT or pure sky (0 reads, instant 0-frame invalidation on occlusion flip).
-      //   fast_mode == 2: 3x3-interior certified ALL_DARK (0 reads, writes TileEvidence minBlockerM).
+      //   fast_mode == 2: 3x3-interior certified ALL_DARK (0 reads, no distance demand).
       //   fast_mode == 3: 1-tile ALL_DARK halo next to a penumbra tile (1 coalesced raw_vis_dist read to preserve
       //                   exact per-pixel blocker_dist for adjacent DilateAndPyr0 halo with 0 seams).
       if ((flags & (SUN_FLAG_DISABLE_TILE_EVIDENCE | SUN_FLAG_DISABLE_HARD_HISTORY_AUDIT)) == 0u) {
@@ -2382,10 +2382,13 @@ fn main(
       if (is_lit) {
         packed_u = sun_pack_history(1.0, SUN_NO_HIT_DIST, n_out);
       } else if (fast_mode == 2u) {
-        let d_tile = max(sun_decode_d14((center_s0 >> 8u) & 0x3fffu), 0.05);
-        packed_u = sun_pack_history(0.0, d_tile, n_out);
+        // This tile proves black, not a nearest distance. The interior has no
+        // local SIGMA distance demand. Publish unavailable distance instead of
+        // a proxy that could be blended into a real edge in a later frame.
+        packed_u = sun_pack_history(0.0, SUN_NO_HIT_DIST, n_out);
       } else {
-        let d_px = max(sun_unpack_raw_dist(raw_vis_dist[pidx]), 0.05);
+        let rw=raw_vis_dist[pidx];
+        let d_px=select(max(sun_unpack_raw_dist(rw),0.05),SUN_NO_HIT_DIST,(rw&SUN_RAW_VSM_UNQUALIFIED)!=0u);
         packed_u = sun_pack_history(0.0, d_px, n_out);
       }
       curr_history[pidx] = packed_u;
@@ -2410,6 +2413,7 @@ fn main(
   var valid_surf = false;
   var raw_vis = 1.0;
   var raw_dist = SUN_NO_HIT_DIST;
+  var raw_distance_unproved=false;
   var reproj_ok = false;
   var prev_data = vec3f(1.0, SUN_NO_HIT_DIST, 0.0);
   ${transmissive ? "var prev_tint_accum = vec3f(1.0);" : ""}
@@ -2430,7 +2434,8 @@ fn main(
         atomicOr(&wg_out_vis_flags,3u);
       } else {
       raw_vis = sun_unpack_raw_vis(raw_word);
-      raw_dist = sun_unpack_raw_dist(raw_word);
+      raw_distance_unproved=(raw_word&SUN_RAW_VSM_UNQUALIFIED)!=0u;
+      raw_dist=select(sun_unpack_raw_dist(raw_word),SUN_NO_HIT_DIST,raw_distance_unproved);
       prev_data = vec3f(raw_vis, raw_dist, 0.0);
       ${
         hasMovingInstances
@@ -2680,7 +2685,9 @@ ${movingReprojBlock}
       }
     }
 
-    let packed_h = sun_pack_history(mean_vis, hit_dist, n_eff);
+    // The visibility certificate is compatible with accumulating visibility;
+    // its absent nearest distance must not inherit a previous finite sample.
+    let packed_h = sun_pack_history(mean_vis, select(hit_dist,SUN_NO_HIT_DIST,raw_distance_unproved), n_eff);
     curr_history[pixel_idx] = packed_h;
     let vq = packed_h & 0xfffu;
     atomicOr(&wg_out_vis_flags, select(0u, 1u, vq > 0u) | select(0u, 2u, vq < 4095u));

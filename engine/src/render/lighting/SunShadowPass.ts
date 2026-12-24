@@ -844,7 +844,7 @@ export class SunShadowPass {
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, true, priority).ready,
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, false, priority).ready,
       ...(canCwbvh
-        ? [this.ensureCwbvhPipeline(false, true, false, false, priority).ready,...(mode==="smrt"?[this.ensureDistanceHaloPipeline(false,priority).ready]:[])]
+        ? [this.ensureCwbvhPipeline(false, true, false, false, priority).ready,...(mode==="smrt"&&vsmActive?[this.ensureDistanceHaloPipeline(false,priority).ready]:[])]
         : []),
       this.ensureTemporalPipeline(false, false, priority).ready,
       this.ensureTemporalPipeline(false, true, priority).ready,
@@ -1463,7 +1463,7 @@ export class SunShadowPass {
       hasRt2,
       needFarSmrt,PipelineCompilationPriority.Normal,this.certPixelAuditEnabled&&classifyMode==="smrt"
     );
-    const haloEntry=classifyMode==="smrt"&&useCwbvh&&!this.certAuditForceTrace&&!this.disableTileEvidence
+    const haloEntry=classifyMode==="smrt"&&inputs.vsmActive&&useCwbvh&&!this.certAuditForceTrace&&!this.disableTileEvidence
       ? this.ensureDistanceHaloPipeline(this.certPixelAuditEnabled) : null;
     const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(useTint, hasMovingInstances) : null;
     const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(useTint) : [null, null];

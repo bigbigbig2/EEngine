@@ -583,6 +583,10 @@ test("R2.12 Selective shadow history: certificate-driven direct write works with
   const tMovTrans = sunShadowTemporalAccumWgsl(true, true);
   assert.match(tMovTrans, /fn sun_s0_hard_cls\(/);
   assert.match(tMovTrans, /fast_mode = select\(3u, 2u, all_dark_3x3\);/);
+  // A black interior has no distance consumer: it publishes an unavailable
+  // distance sentinel, not HZB proxy data that contaminates future reprojection.
+  assert.match(tMovTrans,/packed_u = sun_pack_history\(0\.0, SUN_NO_HIT_DIST, n_out\)/);
+  assert.match(tMovTrans,/select\(hit_dist,SUN_NO_HIT_DIST,raw_distance_unproved\)/);
   assert.match(tMovTrans, /let n_out = select\(max_n, 1\.0, is_sky_tile \|\| is_dyn_tile \|\| prev_tf_c != expect_tf\);/);
   assert.match(tMovTrans, /if \(tile_any_dyn && !dyn_instant/);
   assert.match(tMovTrans, /wg_out_has_tint_u/);
