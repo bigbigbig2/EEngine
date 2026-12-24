@@ -1285,15 +1285,6 @@ export class SolidGlassRefractionPass {
       9984
     );
 
-    // The environment probe is frame-wide and independent of the active slice.
-    const envProbePass = beginNativeComputePass(input.command.gpu_encoder, 386, {
-      label: "Transparency/SolidGlassRefract"
-    });
-    envProbePass.setPipeline(envProbeEntry.pipeline);
-    envProbePass.setBindGroup(0, envProbeG0);
-    envProbePass.dispatchWorkgroups(1);
-    envProbePass.end();
-
     this.lastAlphaTelemetry = {
       active: false,
       tileCapacity: this.alphaContinuation?.tileCapacity ?? 0,
@@ -1306,6 +1297,7 @@ export class SolidGlassRefractionPass {
       lastOverflowLanes: this.alphaLastOverflowLanes
     };
 
+    let firstSlice = true;
     for (const slice of slices) {
       const slicePacked = packSolidGlassParams(
         {
@@ -1323,17 +1315,25 @@ export class SolidGlassRefractionPass {
       classifyPass.setPipeline(classifyEntry.pipeline);
       classifyPass.setBindGroup(0, classifyG0);
       classifyPass.dispatchWorkgroups(slice.groupXCount, slice.groupYCount);
+      if (firstSlice) {
+        classifyPass.setPipeline(envProbeEntry.pipeline);
+        classifyPass.setBindGroup(0, envProbeG0);
+        classifyPass.dispatchWorkgroups(1);
+        firstSlice = false;
+      }
       classifyPass.end();
 
       if (withCwbvh && alphaContinuationToRun !== null && traceGlobals !== null && shadowOpts !== null) {
-        const requestedDeferredSlices = input.alphaContinuationMaxDeferredSlices ?? this.alphaObservedDeferredSlices;
+        const ownerCapacity = Math.max(1, alphaContinuationToRun.owner.tileCapacity);
+        const boundedDeferredSlices = Math.ceil(slice.tile8Count / ownerCapacity);
+        const requestedDeferredSlices = input.alphaContinuationMaxDeferredSlices ?? boundedDeferredSlices;
         const frameResult = alphaContinuationToRun.owner.encodeFrame(
           input.command,
           input.shadowQuery!,
           alphaContinuationToRun.materials.materials,
           traceGlobals,
           res.indirectArgsBuf,
-          traceRec.maxTiles,
+          slice.tile8Count,
           alphaContinuationToRun.waves,
           shadowOpts,
           alphaContinuationToRun.feedback,
@@ -1343,12 +1343,68 @@ export class SolidGlassRefractionPass {
         if (frameResult === null) {
           return false;
         }
+        // Readback remains telemetry only. Same-frame correctness is already covered by boundedDeferredSlices.
+        if (frameResult.deferredStatus !== null && input.alphaContinuationMaxDeferredSlices === undefined) {
+          const slots = this.ensureDeferredReadback();
+          const readSlot = slots.find((candidate) => !candidate.inFlight);
+          if (readSlot !== undefined) {
+            readSlot.inFlight = true;
+            input.command.copyBufferToBuffer(
+              frameResult.deferredStatus.buffer,
+              frameResult.deferredStatus.offset,
+              readSlot.buffer,
+              0,
+              16
+            );
+            const maxRequired = boundedDeferredSlices;
+            const slotsRef = slots;
+            readSlot.pending = input.command.gpuDone
+              .then(async () => {
+                if (this.destroyed || this.alphaDeferredReadbackRetired || this.alphaDeferredReadback !== slotsRef) {
+                  return;
+                }
+                await readSlot.buffer.mapAsync(GPUMapMode.READ);
+                try {
+                  if (this.destroyed || this.alphaDeferredReadbackRetired || this.alphaDeferredReadback !== slotsRef) {
+                    return;
+                  }
+                  const words = new Uint32Array(readSlot.buffer.getMappedRange());
+                  const deferredTiles = words[0]!;
+                  const overflowLanes = words[1]!;
+                  this.alphaLastDeferredTiles = deferredTiles;
+                  this.alphaLastOverflowLanes = overflowLanes;
+                  if (deferredTiles === 0) {
+                    if (this.alphaObservedDeferredSlices > 0) {
+                      this.alphaZeroDeferredStreak++;
+                      if (this.alphaZeroDeferredStreak >= 4) {
+                        this.alphaObservedDeferredSlices = 0;
+                        this.alphaZeroDeferredStreak = 0;
+                      }
+                    }
+                  } else {
+                    this.alphaZeroDeferredStreak = 0;
+                    const needed = Math.ceil(deferredTiles / ownerCapacity);
+                    this.alphaObservedDeferredSlices = Math.min(maxRequired, needed);
+                  }
+                } finally {
+                  readSlot.buffer.unmap();
+                }
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                readSlot.inFlight = false;
+              });
+          }
+        }
+        const reportedDeferredSlices = input.alphaContinuationMaxDeferredSlices !== undefined || this.alphaLastDeferredTiles > 0
+          ? frameResult.deferredSlices
+          : 0;
         this.lastAlphaTelemetry = {
           active: true,
           tileCapacity: alphaContinuationToRun.owner.tileCapacity,
           maxDeferredTiles: alphaContinuationToRun.owner.maxDeferredTiles,
-          encodedSlices: frameResult.encodedSlices,
-          deferredSlices: frameResult.deferredSlices,
+          encodedSlices: 1 + reportedDeferredSlices,
+          deferredSlices: reportedDeferredSlices,
           wavesPerSlice: frameResult.wavesPerSlice,
           scratchBytes: alphaContinuationToRun.owner.byteLength,
           lastDeferredTiles: this.alphaLastDeferredTiles,

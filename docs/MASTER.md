@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.25](design/eengine-universal-runbook.md#r025) | VERIFIED_UNCOMMITTED | 8×8 trace 与 16×16 classify 已按矩形 slice 分离，超额 ID 不再 atomicMin 静默截断，当前片串行完成 classify→trace→shade | [GPU 收据](../.local/validation/R0.25/card-i-m6-media-glass-gpu.json)；CPU 6/6；`npm --prefix engine run typecheck`；`npm run check:docs` | 提交本卡后进入 R0.26，继续核对首帧 alpha 续批同帧闭合 |
+| [R0.26](design/eengine-universal-runbook.md#r026) | VERIFIED_UNCOMMITTED | R0.25 分片闭合；alpha continuation 改为当前片上界驱动的同帧有界续批，旧回读只保留 telemetry | [GPU 收据](../.local/validation/R0.26/glass-main-frame-alpha-gpu-retry2.json)；`npm --prefix engine run typecheck`；`npm run check:docs` | 提交本卡后进入 R0.27，核对 sparse closure 在 SSSR、局部光、Half-GI、环境着色之前闭合 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，R2 接手基点 0f13d27b7，仍有 4 个并行引擎改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，合计 51+/8-）；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。R2 授权施工已全部完成；未经新授权禁止推送、跑全库或进入 R3。
 
@@ -56,9 +56,15 @@ verifies:
   - 已读链路：tools/diagnostics/lib/short-frame.mjs、tools/diagnostics/lib/signal-identity.mjs、tools/diagnostics/lib/roofline-model.mjs、两份点名测试、NativeScopeCatalog.ts。
   - 当前 CPU 证据：short-bench 5/5、roofline 11/11；`.local/validation/R0.23/cpu-summary.json`；未签 GPU 净胜、未运行 GPU。
 
-- **R0.25 · VERIFIED_UNCOMMITTED**：
+- **R0.25 · 已提交 `ef8c4b2bb`**：
   - 根因位置：`solid_glass_refraction.ts:415–445,537–564` 通过 `atomicMin` 静默截断 8×8/16×16 tile ID，`SolidGlassRefractionPass.ts:619–645,1277–1410` 共享固定工作域。
   - 修复链：新增 `planSolidGlassTileSlices`，扩展玻璃参数 ABI 携带 slice origin，分类器按全局 group 坐标写入当前片，8×8/16×16 两个容量分别受控，超额路径写显式 overflow bit。Pass 逐片重置 indirect args，串行编码 classify、trace/alpha continuation 和 shade，记录池只承载当前片。
   - CPU 证据：`card-i-m6-media-glass.test.mjs` 6/6，覆盖 255/256/257、35,840±1、9,984±1、y=75/76 和最小容量拒绝。
   - GPU 证据：`.local/validation/R0.25/card-i-m6-media-glass-gpu.json`，`status=passed`，`gpuErrors=0`，玻璃中心 RGB、焦散、雾、term_media、term_transmission 和 0 B 关闭态均通过。
   - 未修改：四个用户保护文件保持原样。`FrameProgramLowering.ts` 的 pipeline warm-up fallback 仍存在，但当前容量超额不再通过该路径丢失 glass ID。未在本卡运行全库测试，未改阈值。
+
+- **R0.26 · VERIFIED_UNCOMMITTED**：
+  - 根因：默认首帧把 `alphaObservedDeferredSlices` 当成续批开关，异步回读之前为 0，导致 cap+1 和高覆盖玻璃首帧留下 `GLASS_DEFERRED`。
+  - 修复链：`SolidGlassRefractionPass` 按当前 slice 的 tile 上界和 continuation `tileCapacity` 预录有界 deferred slices，同帧执行。旧 16B 回读只更新 telemetry 和成本提示，不再决定 `requestedDeferredSlices`。显式 `alphaContinuationMaxDeferredSlices` 负控保持原语义。
+  - GPU 证据：`.local/validation/R0.26/glass-main-frame-alpha-gpu-retry2.json`，`status=passed`，`gpuErrors=0`。覆盖 0 候选空片、cap+1、四空→多片、最后一片耗尽、首帧未决清零和 ABBA 3-pass 结构。
+  - 未运行全库测试，未修改四个用户保护文件，未启动 Blender。
