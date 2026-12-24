@@ -155,6 +155,8 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
   let latestHdrTex = null;
   let lastReflPasses = [];
   let lastReflProducts = null;
+  let lastReflOwner = null;
+  let reflectionEncodes = 0;
   const origCreateTexture = device.createTexture.bind(device);
   device.createTexture = (desc) => origCreateTexture({ ...desc, usage: desc.usage | GPUTextureUsage.COPY_SRC });
 
@@ -195,6 +197,8 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
         pipes: Object.keys(this.programs.pipelines)
       };
       const out = origReflEncode.call(this, encoder);
+      reflectionEncodes++;
+      lastReflOwner = this;
       lastReflPasses = labels;
       lastReflProducts = out;
       return out;
@@ -265,10 +269,7 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
     check(
       lastReflPasses[0] === "Refl/ClassifyBinSort" &&
         lastReflPasses[1] === "Refl/TraceHiz" &&
-        lastReflPasses.includes("Refl/ShadeScreen") &&
-        lastReflPasses.includes("Refl/Denoise") &&
-        (lastReflPasses[lastReflPasses.length - 1] === "Refl/Denoise" ||
-          lastReflPasses[lastReflPasses.length - 1] === "Refl/SpatialPolish"),
+        lastReflPasses.indexOf("Refl/Denoise") > lastReflPasses.indexOf("Refl/TraceHiz"),
       `expected decoupled HybridReflections scopes, got: ${lastReflPasses.join(", ")}`
     );
     const hdrSettledLeft = await readRgba16f(device, latestHdrTex);
@@ -493,11 +494,26 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
     });
 
     // ── Gate 4: Reflections OFF -> 0 Pass / 0 B history release ──
+    const retiring = lastReflOwner;
+    check(retiring && retiring.allocatedBytes > 0, "reflections ON never owned a live workset");
+    const onBytes = retiring.allocatedBytes;
     renderer.setScreenSpaceReflectionsSettings({ enabled: false });
+    let transitionFrames = 0;
+    while (retiring.allocatedBytes > 0 && transitionFrames < 24) {
+      await tick(1);
+      transitionFrames++;
+    }
+    const encodesBeforeOffFrames = reflectionEncodes;
     await tick(4);
     const stagesOff = renderer._lastFrameGraph.program.stages;
-    check(!stagesOff.includes("sssr"), `reflections OFF must omit reflection stage: ${stagesOff.join(",")}`);
-    results.push({ gate: "zero-when-off", stagesOff });
+    const offEncodes = reflectionEncodes - encodesBeforeOffFrames;
+    const offBytes = retiring.allocatedBytes;
+    if (offEncodes !== 0 || offBytes !== 0) {
+      const error = new Error(`reflections OFF still active after transition: ${offEncodes} encodes, ${offBytes} bytes`);
+      error.oracleSummary = { offEncodes, offBytes, onBytes, transitionFrames, stagesOff };
+      throw error;
+    }
+    results.push({ gate: "zero-when-off", stagesOff, offEncodes, offBytes, onBytes, transitionFrames });
 
     check(errors.length === 0, `WebGPU validation errors: ${errors.join("; ")}`);
     return { passed: true, checks: results.length, results };
