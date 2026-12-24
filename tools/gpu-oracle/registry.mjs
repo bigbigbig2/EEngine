@@ -1917,6 +1917,14 @@ entry: "runPineMaterialGpu",
     description: "Single odd-width MicroNTC tile: portable and subgroup devices, decoded PBR planes."
   }),
   Object.freeze({
+    name: "portable-bc-decode",
+    file: "engine/tests/oracle/portable-bc-decode-gpu.mjs",
+    entry: "runPortableBcDecodeGpu",
+    requiredFeatures: ["texture-compression-bc"],
+    timeoutMs: 40000,
+    description: "Portable BC4/5/7 decoding against hardware texture samples for identical blocks."
+  }),
+  Object.freeze({
     name: "mit-gpu-bc-encoder",
     file: "engine/tests/oracle/mit-gpu-bc-encoder-gpu.mjs",
     entry: "runMitGpuBcEncoderOracle",
