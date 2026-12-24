@@ -177,7 +177,7 @@ function regionDiff(a, b, width, x0, y0, x1, y1) {
   return { changedPx, maxDelta, meanDelta: sumDelta / Math.max(1, count), count };
 }
 
-export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=false,fullFilter=false}={}) {
+export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=false,fullFilter=false,overlayAudit=false}={}) {
   const W = 512;
   const H = 384;
   const errors = [];
@@ -343,10 +343,10 @@ export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=fal
     const result=buf.getMappedRange().slice(0);buf.unmap();buf.destroy();
     const data=new Uint32Array(result),view=[...renderer.viewStates.values()].at(-1),audit=view.surface.lastProducts?.deferredLightingAudit;
     assert.ok(audit?.sunShadowMaskUnaliased&&audit.sunShadowMask,"actual deferred Sun mask unavailable");
-    const rgba=await readTextureRgba8(dev,audit.sunShadowMask,W,H);let mismatch=0;
-    for(let i=0;i<W*H;i++){const v=data[i*3+2];for(let k=0;k<4;k++)if(((v>>>(8*k))&255)!==rgba[i*4+k])mismatch++;}
+    const rgba=await readTextureRgba8(dev,audit.sunShadowMask,W,H);let mismatch=0,pending=0,otherAlpha=0;
+    for(let i=0;i<W*H;i++){const v=data[i*3+2],alpha=v>>>24;pending+=Number(alpha===64);otherAlpha+=Number(alpha!==0&&alpha!==64);for(let k=0;k<4;k++)if(((v>>>(8*k))&255)!==rgba[i*4+k])mismatch++;}
     assert.equal(mismatch,0,"actual Sun producer and deferred consumer disagree");
-    return {u:data,f:new Float32Array(result),mismatch};
+    return {u:data,f:new Float32Array(result),mismatch,pending,otherAlpha};
   };
   const shadowDiff=(a,b)=>{
     if(!a||!b)return null;
@@ -354,9 +354,9 @@ export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=fal
     const rgb=(v,k)=>(v>>>(k*8))&255;
     for(let i=0;i<W*H;i++){const j=i*3;if(!a.u[j]||a.u[j]!==b.u[j]||a.f[j+1]<=0||Math.abs(a.f[j+1]-b.f[j+1])/Math.max(1e-6,a.f[j+1])>.001)continue;
       stableReceivers++;const d=Math.max(...[0,1,2].map(k=>Math.abs(rgb(a.u[j+2],k)-rgb(b.u[j+2],k))));
-      if(d>8)changed++;maxRgb=Math.max(maxRgb,d);if(rgb(a.u[j+2],3)>127||rgb(b.u[j+2],3)>127)unresolved++;
+      if(d>8)changed++;maxRgb=Math.max(maxRgb,d);if(rgb(a.u[j+2],3)!==0||rgb(b.u[j+2],3)!==0)unresolved++;
     }
-    return {stableReceivers,changed,maxRgb,unresolved,producerConsumerMismatch:a.mismatch+b.mismatch};
+    return {stableReceivers,changed,maxRgb,unresolved,pendingA:a.pending,pendingB:b.pending,otherAlphaA:a.otherAlpha,otherAlphaB:b.otherAlpha,producerConsumerMismatch:a.mismatch+b.mismatch};
   };
   const captureActiveWind=async(work=false)=>{
     const rt=renderer.devtools,cap=rt.capacities,frames=work?4:8;
@@ -577,8 +577,42 @@ export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=fal
       scene.wind.configure({speed:14,gust:2.6,timeSeconds:0});await renderN(4);const ordinary=await captureActiveWind(false);
       scene.wind.configure({timeSeconds:0});await renderN(4);const work=await captureActiveWind(true);
       l2={filter:fullFilter?"stable-pcf":"point",giEnabled:renderer.globalIlluminationSettings.enabled,gi:renderer.globalIlluminationEvidence(scene),shadowAudits,ordinary,work};}
+    let overlayEvidence=null;
+    if(overlayAudit){
+      const legs=[],locked={};
+      for(const label of ["A0","A1","B1","B2","A2"]){
+        const split=label.startsWith("B");renderer.setVsmSettings({separateStaticDynamicCache:split});
+        scene.wind.configure({speed:14,gust:2.6,timeSeconds:0});
+        await settleVsm(16);await renderN(8);
+        const ordinary=await captureActiveWind(false);const work=await readVsmStatus(renderer.device,renderer);
+        if(label==="A1"||label==="B1"){
+          const saved=sunOwner.encode;sunOwner.encode=function(command,input){return saved.call(this,command,{...input,frameIndex:17,temporalReset:true});};
+          auditWanted=true;setSunShadowAuditCapture(true);
+          try{scene.wind.configure({timeSeconds:6.55});await renderN(1);locked[label]=await readShadow();}
+          finally{auditWanted=false;setSunShadowAuditCapture(false);sunOwner.encode=saved;}
+        }
+        legs.push({label,split,ordinary,work});
+      }
+      const A=locked.A1,B=locked.B1;let matched=0,unmatched=0,sky=0,maskMismatch=0,maxRgb=0,pending=0,unknownAlpha=0;
+      for(let i=0;i<W*H;i++){const j=i*3;if(A.u[j]!==B.u[j]||A.u[j+1]!==B.u[j+1]){unmatched++;continue;}if(A.u[j]===0||A.f[j+1]<=0){sky++;continue;}matched++;
+        const a=A.u[j+2],b=B.u[j+2];const d=Math.max(...[0,1,2].map(k=>Math.abs(((a>>>(k*8))&255)-((b>>>(k*8))&255))));
+        maskMismatch+=Number(d!==0);maxRgb=Math.max(maxRgb,d);const alphaA=a>>>24,alphaB=b>>>24;pending+=Number(alphaA===64||alphaB===64);unknownAlpha+=Number((alphaA!==0&&alphaA!==64)||(alphaB!==0&&alphaB!==64));}
+      const avg=a=>a.reduce((n,x)=>n+x,0)/a.length;
+      const summary={};for(const metric of ["command","directionalVsm","s362","s378","s379"]){
+        const v=legs.map(l=>l.ordinary.metrics.map(m=>m[metric]));
+        if(!v.every(series=>series.every(Number.isFinite))){summary[metric]={state:"missing"};continue;}
+        const values=v.map(avg),meanA=avg([values[1],values[4]]),meanB=avg([values[2],values[3]]),delta=meanB-meanA,
+         noiseAA=Math.max(Math.abs(values[1]-values[0]),Math.abs(values[4]-values[1])),half=Math.abs((values[2]-values[1])-(values[3]-values[4]))/2;
+        summary[metric]={values,meanA,meanB,delta,noiseAA,pairHalfSpread:half,observedBeyondNoise:delta<0&&-delta-half>noiseAA};
+      }
+      const encodeWordBuffer=u=>{const b=new Uint8Array(u.buffer,u.byteOffset,u.byteLength);let x="";for(let i=0;i<b.length;i+=8192)x+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(x);};
+      overlayEvidence={legs,summary,lockedReceivers:{width:W,height:H,format:"u32 identity, f32 depth bits, rgba8 mask; three words per pixel",A1:encodeWordBuffer(A.u),B1:encodeWordBuffer(B.u)},quality:{matched,unmatched,sky,maskMismatch,maxRgb,pending,unknownAlpha,allPendingA:A.pending,allPendingB:B.pending,allOtherAlphaA:A.otherAlpha,allOtherAlphaB:B.otherAlpha,producerConsumerMismatch:A.mismatch+B.mismatch}};
+      console.log("R2.08 real wind overlay ABBA "+JSON.stringify({summary,quality:overlayEvidence.quality,actualWork:legs.map(x=>({label:x.label,work:x.work}))}));
+      assert.ok(matched>0&&A.mismatch===0&&B.mismatch===0,"actual overlay producer/consumer comparison missing");
+    }
     return {
       passed: true,
+      overlayEvidence,
       l2,
       statusA,
       phaseBSteady: phaseBStatuses[phaseBStatuses.length - 1],
@@ -623,3 +657,4 @@ export async function runR219WindFullGiGpu() {
   const strip=({images,...x})=>x;
   return {passed:true,off:strip(off),on:strip(on),images:[...off.images.map(x=>({...x,name:x.name+"-full-gi-off"})),...on.images.map(x=>({...x,name:x.name+"-full-gi-on"}))]};
 }
+export async function runR208RealWindOverlayGpu(){const result=await runVsmFoliageStaticDynamicGpu({giEnabled:true,l2Audit:true,fullFilter:true,overlayAudit:true});return result;}

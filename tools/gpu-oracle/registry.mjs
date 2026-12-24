@@ -1699,6 +1699,16 @@ entry: "runPineMaterialGpu",
     description: "Real WPO same scene with soft production Sun/SIGMA and temporal view; GI off/on, real mask and separate ordinary/work capture."
   }),
   Object.freeze({
+    name: "r208-real-wind-overlay",
+    file: "engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs",
+    entry: "runR208RealWindOverlayGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1","timestamp-query"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 240000,
+    description: "Real WPO exact current dynamic overlay versus unified ordinary ABBA; independent locked-phase actual receiver/mask comparison."
+  }),
+  Object.freeze({
     name: "r219-real-wind-gi",
     file: "engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs",
     entry: "runR219WindGiGpu",
