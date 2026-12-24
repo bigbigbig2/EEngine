@@ -514,7 +514,6 @@ export class WorldSceneQuery {
    */
   syncShadowResources(options: {
     readonly swOmmBySlot?: ReadonlyMap<number, SparseOpacityMicromapN3> | null;
-    readonly fallbackOmmWords?: GPUBuffer | null;
     readonly optics?: GPUBuffer | null;
     readonly hasTransparentCasters?: boolean;
     readonly opticsIdentity?: number;
@@ -551,18 +550,12 @@ export class WorldSceneQuery {
           const omm = swOmmBySlot.get(physSlots[ord]!);
           if (omm === undefined || omm.packedWords.length === 0) continue;
           const binding = omm.binding;
-          if (binding !== undefined && ord * 3 + 2 < geomKeys.length) {
-            const keySlot = geomKeys[ord * 3]!;
-            const keyGen = geomKeys[ord * 3 + 1]!;
-            const keyGeom = geomKeys[ord * 3 + 2]!;
-            if (
-              (binding.productTableSlot !== undefined && binding.productTableSlot !== keySlot) ||
-              (binding.productGeneration !== undefined && binding.productGeneration !== keyGen) ||
-              (binding.geometryIndex !== undefined && binding.geometryIndex !== keyGeom)
-            ) {
-              continue;
-            }
-          }
+          // All accepted production instance maps are stamped by ScenePublication.
+          // Absence or a partial/mismatched stamp is no authoritative coverage.
+          if (binding === undefined || ord * 3 + 2 >= geomKeys.length ||
+              binding.productTableSlot !== geomKeys[ord * 3] ||
+              binding.productGeneration !== geomKeys[ord * 3 + 1] ||
+              binding.geometryIndex !== geomKeys[ord * 3 + 2]) continue;
           ordinalOmms.set(ord, omm);
         }
         const packed = packInstanceSwOmmTable(ordinalOmms);
@@ -591,7 +584,7 @@ export class WorldSceneQuery {
             ) ?? null;
         }
       }
-    } else if (this.ordinalOmmBuffer !== null) {
+    } else if (this.ordinalOmmSource !== null || this.ordinalOmmSerial !== -1 || this.ordinalOmmBuffer !== null) {
       const prev = this.ordinalOmmBuffer;
       const prevHandle = this.ordinalOmmHandle;
       this.ordinalOmmBuffer = null;
@@ -624,7 +617,7 @@ export class WorldSceneQuery {
       this.opticsEpoch++;
     }
 
-    const activeOmmBuffer = this.ordinalOmmBuffer ?? options.fallbackOmmWords ?? null;
+    const activeOmmBuffer = this.ordinalOmmBuffer;
     let hasAlphaTestedCasters = false;
     let hasUnbackedAlphaTestedCasters = false;
     const instFlags = generation?.source.instanceFlags;
@@ -797,7 +790,6 @@ export class WorldSceneQuery {
     if (pub !== undefined) {
       this.syncShadowResources({
         swOmmBySlot: input.runtime.swOmmBySlot,
-        fallbackOmmWords: pub.ommWordsBuffer,
         optics: pub.shadowOpticsBuffer,
         hasTransparentCasters: pub.hasTransparentShadowOptics,
         opticsIdentity,
@@ -806,7 +798,6 @@ export class WorldSceneQuery {
     } else {
       this.syncShadowResources({
         swOmmBySlot: null,
-        fallbackOmmWords: null,
         optics: null,
         hasTransparentCasters: false,
         opticsIdentity,

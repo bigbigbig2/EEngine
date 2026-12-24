@@ -2148,7 +2148,8 @@ export class GiSceneQuery extends GiGpuOwner {
     if (this.triangleCache === null) {
       throw new Error("GiSceneQuery.encodeShadow requires the compact 36 B/tri CWBVH-8 triangle cache");
     }
-    const pipeline = options?.mode === "opaque-omm" ? this.shadowPipelines.opaqueOmm : this.shadowPipelines.full;
+    const opaqueOmm = options?.mode === "opaque-omm";
+    const pipeline = opaqueOmm ? this.shadowPipelines.opaqueOmm : this.shadowPipelines.full;
     const rayOffset = options?.rayOffset ?? 0;
     const hitOffset = options?.hitOffset ?? 0;
     const raySize = count * GI_CWBVH8_SHADOW_RAY_BYTES;
@@ -2172,7 +2173,8 @@ export class GiSceneQuery extends GiGpuOwner {
         { binding: 7, resource: { buffer: rays, offset: rayOffset, size: raySize } },
         { binding: 8, resource: { buffer: hits, offset: hitOffset, size: hitSize } },
         { binding: 9, resource: { buffer: options?.ommWords ?? this.empty } },
-        { binding: 10, resource: { buffer: options?.optics ?? this.emptyShadowOptics } },
+        // Opaque-OMM shader now has no material optics references; auto-layout omits binding 10.
+        ...(opaqueOmm ? [] : [{ binding: 10, resource: { buffer: options?.optics ?? this.emptyShadowOptics } }]),
         { binding: 11, resource: { buffer: this.limits } },
         { binding: 12, resource: { buffer: this.triangleOrig! } }
       ]

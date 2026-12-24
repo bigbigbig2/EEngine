@@ -65,7 +65,7 @@ export const GI_CWBVH8_SHADOW_UNKNOWN = 8;
 
 export const GI_CWBVH8_SHADOW_RAY_BYTES = 64;
 export const GI_CWBVH8_SHADOW_HIT_BYTES = 32;
-/** Per-material optics record for shadow tint: `[sigma_a.r, sigma_a.g, sigma_a.b, ior]` + `[minThickness, ommWordOffset, ommTriBase, 0]`. */
+/** Per-material optics for shadow tint and optical transport; SW-OMM is a separate instance-ordinal resource. */
 export const GI_CWBVH8_SHADOW_OPTICS_BYTES = 48;
 
 export const GI_COMPACT_HIT_WGSL = /* wgsl */ `
@@ -1862,7 +1862,7 @@ struct GiCwbvh8ShadowHit {
 
 struct GiCwbvh8ShadowOptics {
   sigmaAIor: vec4f,   // rgb = Beer absorption sigma_a (1/m), w = refractive index IOR
-  optMeta: vec4u,     // x = bitcast<u32>(minSlabThicknessM), y = ommWordOffset (0xffffffffu = none), z = ommTriBase, w = bitcast<u32>(transmission)
+  optMeta: vec4u,     // minSlabThickness, legacy reserved word, dispersion, transmission (no material OMM lookup)
   surfaceMeta: vec4u, // x = pack4x8unorm(vec4f(albedo, 1.0)), y = pack_rgb9e5(emissive), z = 0u, w = 0u
 }
 
@@ -2138,20 +2138,15 @@ fn gi_cwbvh8_shadow_trace(
           var ommState = SW_OMM_STATE_UNKNOWN_OPAQUE;
           var ommBase = 0xffffffffu;
           var ommTriBase = 0u;
-          // M1: prefer per-instance OMM table (magic "OMM3") when present so multi-asset MASK material sharing never collides.
-          if (arrayLength(&sh_omm_words) >= 4u && sh_omm_words[0u] == 0x4f4d4d33u) {
-            if (ordinal < sh_omm_words[1u]) {
+          // Coverage identity belongs to the instance ordinal, never the material slot.
+          let ommWords = arrayLength(&sh_omm_words);
+          if (ommWords >= 4u && sh_omm_words[0u] == 0x4f4d4d33u) {
+            if (ordinal < min(sh_omm_words[1u], (ommWords - 2u) / 2u)) {
               ommBase = sh_omm_words[2u + ordinal * 2u];
               ommTriBase = sh_omm_words[3u + ordinal * 2u];
             }
-          } else {
-            let matSlot = sh_instances[ordinal].material_handle;
-            if (matSlot < arrayLength(&sh_optics)) {
-              ommBase = sh_optics[matSlot].optMeta.y;
-              ommTriBase = sh_optics[matSlot].optMeta.z;
-            }
           }
-          if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&sh_omm_words)) {
+          if (ommWords >= 4u && ommBase <= ommWords - 4u && origTriIdx >= ommTriBase) {
             ommState = sh_omm_eval_n3(ommBase, origTriIdx - ommTriBase, h.y, h.z);
           }
           if (ommState == 0u) {
@@ -2740,19 +2735,14 @@ fn sh_trace_shadow_ray(
           var ommState = 0u;
           var ommBase = 0xffffffffu;
           var ommTriBase = 0u;
-          if (arrayLength(&shi_omm_words) >= 4u && shi_omm_words[0u] == 0x4f4d4d33u) {
-            if (ordinal < shi_omm_words[1u]) {
+          let ommWords = arrayLength(&shi_omm_words);
+          if (ommWords >= 4u && shi_omm_words[0u] == 0x4f4d4d33u) {
+            if (ordinal < min(shi_omm_words[1u], (ommWords - 2u) / 2u)) {
               ommBase = shi_omm_words[2u + ordinal * 2u];
               ommTriBase = shi_omm_words[3u + ordinal * 2u];
             }
-          } else {
-            let matSlot = shi_instances[ordinal].material_handle;
-            if (matSlot < arrayLength(&shi_optics)) {
-              ommBase = shi_optics[matSlot].optMeta.y;
-              ommTriBase = shi_optics[matSlot].optMeta.z;
-            }
           }
-          if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&shi_omm_words)) {
+          if (ommWords >= 4u && ommBase <= ommWords - 4u && origTriIdx >= ommTriBase) {
             ommState = shi_omm_eval_n3(ommBase, origTriIdx - ommTriBase, h.y, h.z);
           }
           if (ommState == 0u) {
@@ -3279,19 +3269,14 @@ fn rfr_trace_ray(
             var ommState = 1u;
             var ommBase = 0xffffffffu;
             var ommTriBase = 0u;
-            if (arrayLength(&shi_omm_words) >= 4u && shi_omm_words[0u] == 0x4f4d4d33u) {
-              if (curOrd < shi_omm_words[1u]) {
+            let ommWords = arrayLength(&shi_omm_words);
+            if (ommWords >= 4u && shi_omm_words[0u] == 0x4f4d4d33u) {
+              if (curOrd < min(shi_omm_words[1u], (ommWords - 2u) / 2u)) {
                 ommBase = shi_omm_words[2u + curOrd * 2u];
                 ommTriBase = shi_omm_words[3u + curOrd * 2u];
               }
-            } else {
-              let cm = shi_instances[curOrd].material_handle;
-              if (cm < arrayLength(&shi_optics)) {
-                ommBase = shi_optics[cm].optMeta.y;
-                ommTriBase = shi_optics[cm].optMeta.z;
-              }
             }
-            if (ommBase != 0xffffffffu && ommBase + 4u <= arrayLength(&shi_omm_words)) {
+            if (ommWords >= 4u && ommBase <= ommWords - 4u && origTri >= ommTriBase) {
               ommState = shi_omm_eval_n3(ommBase, origTri - ommTriBase, triHit.y, triHit.z);
             }
             // Skip both guaranteed Transparent (0u) and majority-transparent UnknownTransparent (2u, <50% opaque)
@@ -3650,13 +3635,6 @@ fn rfr_alpha_omm_state(ordinal: u32, triangle: u32, barycentric: vec2f) -> u32 {
     if (ordinal < min(sw_omm_word_at(1u), (omm_len - 2u) / 2u)) {
       base = sw_omm_word_at(2u + ordinal * 2u);
       first = sw_omm_word_at(3u + ordinal * 2u);
-    }
-  } else {
-    let slot = shi_inst_mat_slot(ordinal);
-    if (slot < shi_optics_count()) {
-      let optics = shi_load_optics(slot);
-      base = optics.optMeta.y;
-      first = optics.optMeta.z;
     }
   }
   if (omm_len < 4u || base > omm_len - 4u || original < first) {

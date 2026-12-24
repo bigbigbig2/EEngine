@@ -540,7 +540,9 @@ export async function runCardH2V2UltraShadowsGpu() {
     await drawN(viewOmm, 8);
 
     const ommRuntime = renderer.graphics.render_world.runtime(sceneOmm);
-    assert.ok(ommRuntime?.nativeMaterials?.publication?.ommWordsBuffer !== null, "ommWordsBuffer must be published end-to-end");
+    const ommQuery = renderer.worldStates.get(sceneOmm)?.worldQuery?.activeInlineQuery;
+    assert.ok(ommQuery?.hasAlphaOmmShadowCasters && ommRuntime?.swOmmBySlot?.size > 0,
+      "Verified instance-ordinal OMM must reach the actual WorldSceneQuery end-to-end");
     assert.ok(ommRuntime?.swOmmTable !== null, "VSM swOmmTable must be built end-to-end");
 
     const vsOmm = [...renderer.viewStates.values()].at(-1);

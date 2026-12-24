@@ -137,12 +137,11 @@ function resolveVerifiedInstanceOmm(
   row: Row,
   geometryIndex: number
 ): { readonly omm?: SparseOpacityMicromapN3; readonly rejected: boolean } {
-  const candidate =
-    row.primitive.opacityMicromap ??
-    row.part?.appearance.opacityMicromaps?.[row.localAsset] ??
-    row.material.opacity_micromap;
+  // Coverage is authored for a primitive/asset UV chart, never for material identity alone.
+  // A material can be shared by two equal-triangle-count but different geometries.
+  const candidate = row.primitive.opacityMicromap ?? row.part?.appearance.opacityMicromaps?.[row.localAsset];
   if (candidate === undefined || candidate.packedWords.length === 0) {
-    return { rejected: false };
+    return { rejected: (row.material.opacity_micromap?.packedWords.length ?? 0) > 0 };
   }
   if (row.part === undefined || row.material.transparency_mode !== TransparencyMode.AlphaTested) {
     return { rejected: true };

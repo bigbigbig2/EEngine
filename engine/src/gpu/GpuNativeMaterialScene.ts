@@ -9,7 +9,6 @@ import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { appearanceCoatIsAbsent } from "../material/AppearanceGraphCompiler.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
-import type { SparseOpacityMicromapN3 } from "../geometry/SparseOpacityMicromap.js";
 import {
   computeBeerLambertSigmaA,
   isMaterialWindAnimated,
@@ -82,7 +81,6 @@ export interface NativeSceneMaterialSource {
   readonly textureBindingSetId: number;
   readonly graph: CompiledAppearanceGraph;
   readonly textureRefs: ReadonlyMap<Texture, number>;
-  readonly opacityMicromap?: SparseOpacityMicromapN3;
 }
 
 interface Snapshot {
@@ -2427,15 +2425,7 @@ export class GpuNativeMaterialScene {
         );
       }
       variants.set(key, descriptor);
-      const matOmm = this.materialProfiles[index]!.masked
-        ? (this.materialSources[index]!.opacityMicromap ?? this.materialSources[index]!.material.opacity_micromap)
-        : undefined;
-      complete.push({
-        ...source,
-        ...descriptor,
-        surfaceSummary,
-        ...(matOmm !== undefined ? { opacityMicromap: matOmm } : {})
-      });
+      complete.push({ ...source, ...descriptor, surfaceSummary });
     }
     this.descriptors = descriptors;
     const publication = new GpuNativeMaterialPublication(

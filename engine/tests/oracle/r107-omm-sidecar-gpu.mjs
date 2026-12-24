@@ -497,30 +497,30 @@ export async function runR107OmmSidecarGpu() {
     // =========================================================================
     // 4. ScenePublication Gating Negative Control (wrong triCount / wrong productId / cutoff drift)
     // =========================================================================
-    const makeQuadGeom = (id) =>
+    const makeQuadGeom = (id, flipV = false, flipU = false) =>
       new Geometry({
         sourceId: id,
         indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
         attributes: [
           { semantic: "position", data: new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), componentCount: 3 },
           { semantic: "normal", data: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]), componentCount: 3 },
-          { semantic: "uv0", data: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), componentCount: 2 }
+          { semantic: "uv0", data: new Float32Array(flipV ? (flipU ? [1, 1, 0, 1, 0, 0, 1, 0] : [0, 1, 1, 1, 1, 0, 0, 0]) : [0, 0, 1, 0, 1, 1, 0, 1]), componentCount: 2 }
         ]
       });
-    const dummyRgba = new Uint8Array(16 * 4);
-    for (let i = 0; i < 16; i++) {
-      dummyRgba.set([255, 0, 0, i < 8 ? 0 : 255], i * 4);
+    const dummyRgba = new Uint8Array(16 * 16 * 4);
+    for (let i = 0; i < 16 * 16; i++) {
+      dummyRgba.set([255, 0, 0, i < 16 * 8 ? 0 : 255], i * 4);
     }
     const valid2TriOmm = buildSparseOpacityMicromapN3({
       indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
       uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
-      alphaSource: { width: 4, height: 4, data: dummyRgba, stride: 4, alphaOffset: 3 },
+      alphaSource: { width: 16, height: 16, data: dummyRgba, stride: 4, alphaOffset: 3 },
       alphaCutoff: 0.5
     });
     const wrongTri4Omm = buildSparseOpacityMicromapN3({
       indices: new Uint16Array([0, 1, 2, 0, 2, 3, 0, 1, 2, 0, 2, 3]),
       uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
-      alphaSource: { width: 4, height: 4, data: dummyRgba, stride: 4, alphaOffset: 3 },
+      alphaSource: { width: 16, height: 16, data: dummyRgba, stride: 4, alphaOffset: 3 },
       alphaCutoff: 0.5
     });
     const gateTex = await authoredTexture(
@@ -538,10 +538,19 @@ export async function runR107OmmSidecarGpu() {
       return m;
     };
     const gateScene = new Scene();
+    const sharedMask = makeMaskMat(0.5);
+    // Material-authored map has no geometry/asset identity. It is not transferable to a distinct UV chart.
+    sharedMask.opacity_micromap = valid2TriOmm;
+    const place = (geometry, material, x) => {
+      const mesh = Mesh.from(geometry, material);
+      mesh.position.set(x, 0, 0);
+      gateScene.add(mesh);
+      return mesh;
+    };
     // Mesh A: wrong triangleCount (4-tri OMM attached to 2-tri mesh) -> MUST be rejected!
     const gWrongTri = makeQuadGeom("r107-gate-wrong-tri");
     gWrongTri.opacityMicromap = wrongTri4Omm;
-    gateScene.add(Mesh.from(gWrongTri, makeMaskMat(0.5)));
+    place(gWrongTri, sharedMask, 6);
     // Mesh B: wrong productId in binding -> MUST be rejected!
     const gWrongProd = makeQuadGeom("r107-gate-wrong-prod");
     gWrongProd.opacityMicromap = withOpacityMicromapBinding(valid2TriOmm, {
@@ -550,7 +559,7 @@ export async function runR107OmmSidecarGpu() {
       sourceTriangleCount: 2,
       alphaCutoff: 0.5
     });
-    gateScene.add(Mesh.from(gWrongProd, makeMaskMat(0.5)));
+    place(gWrongProd, sharedMask, 2.2);
     // Mesh C: cutoff drift (OMM baked for 0.7, runtime material edited to 0.2) -> MUST be rejected!
     const gDrift = makeQuadGeom("r107-gate-cutoff-drift");
     gDrift.opacityMicromap = withOpacityMicromapBinding(valid2TriOmm, {
@@ -558,7 +567,7 @@ export async function runR107OmmSidecarGpu() {
       sourceTriangleCount: 2,
       alphaCutoff: 0.7
     });
-    gateScene.add(Mesh.from(gDrift, makeMaskMat(0.2)));
+    place(gDrift, makeMaskMat(0.2), 8);
     // Mesh D: valid 2-tri OMM with matching cutoff -> MUST be accepted!
     const gValid = makeQuadGeom("r107-gate-valid");
     gValid.opacityMicromap = withOpacityMicromapBinding(valid2TriOmm, {
@@ -566,19 +575,102 @@ export async function runR107OmmSidecarGpu() {
       sourceTriangleCount: 2,
       alphaCutoff: 0.5
     });
-    gateScene.add(Mesh.from(gValid, makeMaskMat(0.5)));
+    const gateMesh = place(gValid, sharedMask, -2.2);
+    // Mesh E: same material, same triangle count, distinct mirrored V UVs, no geometry OMM.
+    // A material-only fallback must NOT create an apparently valid instance map.
+    place(makeQuadGeom("r113-same-material-mirrored-v", true), sharedMask, 0);
+    const wallMat = new StandardMaterial();
+    const wall = Mesh.from(makeQuadGeom("r113-backwall"), wallMat);
+    wall.position.set(0, 0, -1.5);
+    wall.scale.set(4, 1.4, 1);
+    gateScene.add(wall);
     await renderer.prepare(gateScene);
     const gateCam = new PerspectiveCamera({ aspect: W / H, fov: 36 });
-    gateCam.position.set(0, 0, 4);
+    gateCam.position.set(0, 0, 6.2);
     gateCam.lookAt({ x: 0, y: 0, z: 0 });
     gateCam.update();
     const gateView = renderer.createView({ scene: gateScene, camera: gateCam, target, fixedExposure: 1, temporal: false });
-    await drawN(gateView, 2);
-    const gateRuntime = renderer.graphics.render_world.runtime(gateScene);
-    check(
-      gateRuntime?.swOmmBySlot?.size === 1,
-      `ScenePublication must accept exactly 1 valid OMM and reject 3 invalid ones (got ${gateRuntime?.swOmmBySlot?.size ?? 0})`
-    );
+    const { world: gateWorld, runtime: gateRuntime } = await waitReady(gateScene, gateView);
+    const gateSlots = gateRuntime.swOmmBySlot ?? new Map();
+    const gatePub = gateRuntime.nativeMaterials?.publication;
+    const gateWith = await traceAndClassify(gateWorld, undefined);
+    gateWorld.worldQuery.syncShadowResources({ swOmmBySlot: null, optics: gatePub?.shadowOpticsBuffer ?? null });
+    const gateExact = await traceAndClassify(gateWorld, undefined);
+    check(gateExact.finalClasses.every(c => c === 1 || c === 2), "R1.13 exact baseline must hit a panel or backwall");
+    const forged = new Map([...gateSlots].map(([slot, omm]) => [slot, withOpacityMicromapBinding(omm, {
+      ...omm.binding, productGeneration: (omm.binding?.productGeneration ?? 0) + 777
+    })]));
+    // Match production sync input, including any untrusted material publication fallback.
+    gateWorld.worldQuery.syncShadowResources({ swOmmBySlot: forged,
+      fallbackOmmWords: gatePub?.ommWordsBuffer ?? null, optics: gatePub?.shadowOpticsBuffer ?? null });
+    const gateRejected = await traceAndClassify(gateWorld, undefined);
+    const mismatches = (a,b) => a.finalClasses.reduce((n,c,i) => n + Number(c !== b.finalClasses[i]), 0);
+    const fastCount = a => a.perPanel.reduce((n,p) => n+p.wave0OpaqueFastHit+p.wave0TransparentSkipToBackwall,0);
+    const sameMaterialEvidence = { slots: gateSlots.size, materialFallbackPresent: !!gatePub?.ommWordsBuffer,
+      initialMismatches: mismatches(gateWith,gateExact), rejectedMismatches: mismatches(gateRejected,gateExact),
+      rejectedFastResolved: fastCount(gateRejected), initialPanels: gateWith.perPanel, exactPanels: gateExact.perPanel,
+      rejectedPanels: gateRejected.perPanel };
+    check(sameMaterialEvidence.slots === 1 && sameMaterialEvidence.initialMismatches === 0 &&
+      sameMaterialEvidence.rejectedMismatches === 0 && sameMaterialEvidence.rejectedFastResolved === 0,
+      "R1.13 instance OMM identity violation: " + JSON.stringify(sameMaterialEvidence));
+    gateWorld.worldQuery.syncShadowResources({ swOmmBySlot: gateSlots, optics: gatePub?.shadowOpticsBuffer ?? null });
+
+    // Replace the same live scene instance's geometry with a genuinely different UV chart,
+    // forcing a new admitted Product and physical page lease. Never synthesize generation keys.
+    const oldSlot = [...gateSlots.keys()][0];
+    const oldMap = gateSlots.get(oldSlot);
+    const priorGeneration = gateWorld.worldQuery.generation;
+    const binding = oldMap.binding;
+    const oldKey = [binding.productTableSlot, binding.productGeneration, binding.geometryIndex];
+    const pagesFor = (generation, key) => generation.leases
+      .filter(lease => lease.productTableSlot === key[0] && lease.productGeneration === key[1])
+      .flatMap(lease => lease.pages.map(p => ({ pageId: p.pageId, bankIndex: p.location.bankIndex,
+        byteOffset: p.location.byteOffset, descriptorGeneration: p.location.descriptorGeneration ?? null })));
+    const oldPages = pagesFor(priorGeneration, oldKey);
+    const keyRecords = generation => [...generation.source.physicalSlots].map((slot,i) =>
+      ({ slot, key: Array.from(generation.source.geometryKeys.slice(i*3,i*3+3)) }));
+    const beforeKeys = keyRecords(priorGeneration);
+    gateMesh.geometry = makeQuadGeom("r113-reinstall-new-uv", true, true);
+    await renderer.prepare(gateScene);
+    const deadline = performance.now() + 45000;
+    let replacement = null;
+    let lastObserved = null;
+    while (performance.now() < deadline) {
+      await drawN(gateView, 2);
+      const world = renderer.worldStates.get(gateScene);
+      const generation = world?.worldQuery?.generation;
+      if (!generation) continue;
+      const keys = keyRecords(generation);
+      const runtime = renderer.graphics.render_world.runtime(gateScene);
+      const newKeys = keys.filter(rec=>!beforeKeys.some(old=>old.key.every((v,i)=>v===rec.key[i])));
+      lastObserved = { serial: generation.serial, tier: generation.tier, sameWorld: world === gateWorld,
+        keys, slots: runtime?.swOmmBySlot?.size ?? 0, newKeys, leases: generation.leases.map(lease=>
+          ({ productTableSlot: lease.productTableSlot, productGeneration: lease.productGeneration, pages: lease.pages.length })) };
+      if (generation.tier !== "fine" || generation === priorGeneration || !generation.query.shadowInlineReady ||
+          newKeys.length !== 1 || lastObserved.slots !== 0) continue;
+      const key = newKeys[0].key;
+      const pages = pagesFor(generation, key);
+      if (pages.length === 0) continue;
+      replacement = { world, serial: generation.serial, slot: newKeys[0].slot, key, pages,
+        optics: runtime.nativeMaterials?.publication?.shadowOpticsBuffer ?? null };
+      break;
+    }
+    check(replacement !== null && oldPages.length > 0, "R1.13 replacement must observe new real Product/pages: " +
+      JSON.stringify({oldSlot,oldKey,oldPages,oldSerial:priorGeneration.serial,beforeKeys,lastObserved}));
+    const reloadExact = await traceAndClassify(replacement.world, undefined);
+    // Inject a stale old identity at the actual current physical slot. This remains a negative
+    // even if the instance allocator intentionally retired and replaced the old slot.
+    replacement.world.worldQuery.syncShadowResources({ swOmmBySlot: new Map([[replacement.slot,oldMap]]), optics: replacement.optics });
+    const reloadStale = await traceAndClassify(replacement.world, undefined);
+    const replacementProductEvidence = { oldPhysicalSlot: oldSlot, newPhysicalSlot: replacement.slot,
+      oldSerial: priorGeneration.serial, newSerial: replacement.serial, sameWorld: replacement.world === gateWorld,
+      oldKey, newKey: replacement.key, oldPages, newPages: replacement.pages,
+      exactFastResolved: fastCount(reloadExact), staleFastResolved: fastCount(reloadStale),
+      mismatches: mismatches(reloadStale, reloadExact), exactUnknown: reloadExact.perPanel.reduce((n,p)=>n+p.wave0UnknownAlpha,0) };
+    check(reloadExact.finalClasses.every(c=>c===1||c===2) && replacementProductEvidence.exactUnknown === grid.count &&
+      replacementProductEvidence.exactFastResolved === 0 && replacementProductEvidence.staleFastResolved === 0 &&
+      replacementProductEvidence.mismatches === 0,
+      "Stale OMM after actual Product page installation: " + JSON.stringify(replacementProductEvidence));
 
     // =========================================================================
     // 5. Real Browser HTTP Range-206 AssetReleaseScene Loader Rejections (5 negative releases)
@@ -629,8 +721,10 @@ export async function runR107OmmSidecarGpu() {
       withoutSidecarPanels: traceWithout.perPanel,
       wrongGenFastResolved,
       wrongGenMismatches,
-      scenePublicationGateAccepted: gateRuntime.swOmmBySlot.size,
-      scenePublicationGateRejectedExpected: 3,
+      scenePublicationGateAccepted: gateSlots.size,
+      scenePublicationGateRejectedExpected: 4,
+      sameMaterialEvidence,
+      replacementProductEvidence,
       loaderRejections,
       frameParity: {
         meanAbsRgb: Number(meanAbsRgb.toFixed(4)),

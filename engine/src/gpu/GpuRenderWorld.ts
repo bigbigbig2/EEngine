@@ -488,10 +488,8 @@ export class GpuRenderWorld {
         activeSlots = dom.activeSlots;
         const slotOmms = new Map<number, SparseOpacityMicromapN3>();
         for (let i = 0; i < source.count; i++) {
-          const mat = source.materials[source.materialIndices[i]!]!;
-          const omm = source.validatedInstanceOmms
-            ? source.instanceOmms?.[i]
-            : (source.instanceOmms?.[i] ?? source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap);
+          // Only the instance map validated by ScenePublication owns shadow coverage.
+          const omm = source.validatedInstanceOmms ? source.instanceOmms?.[i] : undefined;
           if (omm !== undefined && omm.packedWords.length > 0) {
             slotOmms.set(dom.physicalSlots[i]!, omm);
           }
@@ -517,10 +515,8 @@ export class GpuRenderWorld {
         activeSlots = dom.activeSlots;
         const slotOmms = new Map<number, SparseOpacityMicromapN3>();
         for (let i = 0; i < source.count; i++) {
-          const mat = source.materials[source.materialIndices[i]!]!;
-          const omm = source.validatedInstanceOmms
-            ? source.instanceOmms?.[i]
-            : (source.instanceOmms?.[i] ?? source.meshes?.[i]?.geometry?.opacityMicromap ?? mat.opacity_micromap);
+          // Only the instance map validated by ScenePublication owns shadow coverage.
+          const omm = source.validatedInstanceOmms ? source.instanceOmms?.[i] : undefined;
           if (omm !== undefined && omm.packedWords.length > 0) {
             slotOmms.set(dom.physicalSlots[i]!, omm);
           }
@@ -539,17 +535,6 @@ export class GpuRenderWorld {
     command.onBeforeFinish.addOne(prepareInstances);
     const handle = Object.freeze({}) as GpuRenderWorldHandle;
     let uploaded = false;
-    const meshOmmByMat = new Map<StandardMaterial, SparseOpacityMicromapN3>();
-    if (source.meshes !== undefined) {
-      for (let i = 0; i < source.meshes.length; i++) {
-        const mesh = source.meshes[i]!;
-        const omm = mesh.geometry?.opacityMicromap;
-        const mat = source.materials[source.materialIndices[i]!];
-        if (omm !== undefined && omm.packedWords.length > 0 && mat !== undefined && !meshOmmByMat.has(mat)) {
-          meshOmmByMat.set(mat, omm);
-        }
-      }
-    }
     const appearance: NativePreparation = {
       bindingSets: reuseAppearance
         ? previousAppearance!.bindingSets
@@ -562,14 +547,12 @@ export class GpuRenderWorld {
         ? previousAppearance!.sources
         : Object.freeze(
             (associationPlan?.sources ?? []).map((association, index) => {
-              const omm = association.material.opacity_micromap ?? meshOmmByMat.get(association.material);
               return Object.freeze({
                 materialSlot: materialStage!.associationSlots[index]!,
                 material: association.material,
                 textureBindingSetId: association.textureBindingSetId,
                 graph: materialStage!.appearancePrograms[index]!,
                 textureRefs: textureStage!.materialTextureRoutingRefs.get(association.material)!,
-                ...(omm !== undefined ? { opacityMicromap: omm } : {}),
               });
             }),
           ),

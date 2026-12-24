@@ -21,6 +21,7 @@ import {
   GI_CWBVH8_SHADOW_TRANSMISSIVE
 } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
+import { decodeSparseOpacityMicromapN3, packInstanceSwOmmTable } from "../../.test-dist/geometry/SparseOpacityMicromap.js";
 import {
   createDefaultWebGeometryCookerModule,
   encodeWebCanonicalGeometryV1,
@@ -298,7 +299,10 @@ async function runPartACwbvh8AndPartBShadow(device) {
       }))
     });
 
-    query = await GiSceneQuery.create(device, source, leases, 4096, undefined, undefined, true, true);
+    // This correctness fixture requires the actual cache; the query estimate already reserves
+    // 4096 bytes for base bookkeeping alone. Keep the benchmark's budget/thresholds unchanged.
+    query = await GiSceneQuery.create(device, source, leases, 64 * 1024, undefined, undefined, true, true);
+    assert.ok(query.hasTriangleCache, "Part A/B must exercise real compact triangle and shadow caches");
     await query.prepareShadow();
 
     // --- Part A: 32,768 coherent + 32,768 incoherent rays with 64-Bin ray sort ---
@@ -435,7 +439,9 @@ async function runPartACwbvh8AndPartBShadow(device) {
 
     // Build sparse N=3 SW-OMM buffer covering up to 16 triangles (every triangle uses half-split 32 transparent / 32 opaque subtris)
     // so ommTriBase = 0 works cleanly regardless of exact cluster packing offset!
-    const ommWordsData = buildHalfSplitMixedOmmWords(16);
+    // The exact OMM is tied to instance ordinal 1, not to a shared material slot.
+    const ommWordsData = packInstanceSwOmmTable(new Map([[1, decodeSparseOpacityMicromapN3(buildHalfSplitMixedOmmWords(16))]]));
+    assert.ok(ommWordsData !== null);
     const ommBuf = mkBuf("sw-omm words", ommWordsData.byteLength, storage, ommWordsData);
 
     // Per-material optics table (4 slots: 0 unused, 1 opaque, 2 alpha-OMM, 3 cyan colored glass).
@@ -446,8 +452,8 @@ async function runPartACwbvh8AndPartBShadow(device) {
     const optU32 = new Uint32Array(opticsRaw);
     // Slot 1: opaque (no OMM)
     optU32[1 * 12 + 5] = 0xffffffff;
-    // Slot 2: alpha-OMM (ommWordOffset = 0, ommTriBase = 0)
-    optU32[2 * 12 + 5] = 0;
+    // Slot 2: optics only; coverage lives in the instance table.
+    optU32[2 * 12 + 5] = 0xffffffff;
     optU32[2 * 12 + 6] = 0;
     // Slot 3: colored glass (sigma_a, ior=1.5, minSlab=0.01 m)
     optF32[3 * 12 + 0] = sigmaA[0];
