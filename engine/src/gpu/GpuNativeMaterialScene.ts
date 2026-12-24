@@ -40,6 +40,8 @@ import type { Texture } from "../texture/Texture.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import {
   GpuNativeMaterialPublication,
+  packNativeLightingRecord,
+  sameNativeLightingRecord,
   type NativeMaterialPublicationSource
 } from "./GpuNativeMaterialPublication.js";
 import {
@@ -83,6 +85,130 @@ export interface NativeSceneMaterialSource {
   readonly textureRefs: ReadonlyMap<Texture, number>;
 }
 
+/** Capture the actual immutable query inputs once, before any value-equality
+ * or snapshot reuse decision. No independent approximation or fallback row. */
+function nativeMaterialLightingRecord(
+  source:NativeSceneMaterialSource,
+  profile:Readonly<{transparent:boolean;masked:boolean;unlit:boolean}>,
+  program:NativeMaterialPublicationSource["program"]
+):Pick<NativeMaterialPublicationSource,"shadowOptics"|"surfaceSummary"> {
+  const matObj = source.material;
+  const baseR = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.r) ? matObj.diffuse_color.r : 0.8));
+  const baseG = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.g) ? matObj.diffuse_color.g : 0.8));
+  const baseB = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.b) ? matObj.diffuse_color.b : 0.8));
+  const metallicVal = Math.max(0, Math.min(1, Number.isFinite(matObj.metallic_factor) ? matObj.metallic_factor : 0));
+  const rawRoughnessVal = Math.max(0.002, Math.min(1, Number.isFinite(matObj.roughness_factor) ? matObj.roughness_factor : 0.88));
+  const coatFactorVal = Math.max(0, Math.min(1, Number.isFinite(matObj.clearcoat_factor) ? matObj.clearcoat_factor : 0));
+  const coatRoughnessVal = Math.max(
+    0.002,
+    Math.min(1, Number.isFinite(matObj.clearcoat_roughness_factor) ? matObj.clearcoat_roughness_factor : 0.08)
+  );
+  const iorVal = Math.max(1.0, Number.isFinite(matObj.ior_factor) ? matObj.ior_factor : 1.5);
+  // OpenPBR coat-modified base IOR & specular roughness broadening (matches lighting_brdf.ts & gi_hit_material.ts).
+  const etaS = iorVal + (iorVal / 1.5 - iorVal) * coatFactorVal;
+  const specFacVal = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_factor) ? matObj.specular_factor : 1));
+  const dielecF0Scalar = ((etaS - 1) / (etaS + 1)) ** 2 * specFacVal;
+  const rb2 = rawRoughnessVal * rawRoughnessVal;
+  const rc2 = coatRoughnessVal * coatRoughnessVal;
+  const roughnessVal =
+    coatFactorVal > 0
+      ? Math.max(0.002, Math.min(1, Math.pow(rb2 * rb2 + 2 * coatFactorVal * rc2 * rc2, 0.25)))
+      : rawRoughnessVal;
+  const specColR = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.r) ? matObj.specular_color_factor.r : 1));
+  const specColG = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.g) ? matObj.specular_color_factor.g : 1));
+  const specColB = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.b) ? matObj.specular_color_factor.b : 1));
+  const oneMinusM = 1 - metallicVal;
+  let effAlbR = baseR * oneMinusM;
+  let effAlbG = baseG * oneMinusM;
+  let effAlbB = baseB * oneMinusM;
+  // Fold OpenPBR 1.1 Zeltner 2022 microfiber sheen hemisphere-averaged albedo E_fuzz = int_0^1 R(mu, r_f) dmu
+  // into secondary bounce surfaceSummary (0 GPU cost, 0 B VRAM, exact 1.000000 white-furnace conservation).
+  const fuzzW = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_weight) ? matObj.fuzz_weight : 0));
+  if (fuzzW > 1e-4) {
+    const fy = Math.max(0.01, Math.min(1, Number.isFinite(matObj.fuzz_roughness) ? matObj.fuzz_roughness : 0.5));
+    const fs = (fy * (0.0206607 + 1.58491 * fy)) / (0.0379424 + fy * (1.32227 + fy));
+    const fm = (fy * (-0.193854 + fy * (-1.14885 + fy * (1.7932 - 0.95943 * fy * fy)))) / (0.046391 + fy);
+    const fo = (fy * (0.000654023 + (-0.0207818 + 0.119681 * fy) * fy)) / (1.26264 + fy * (-1.92021 + fy));
+    const invDenom = 1 / (Math.max(fs, 1e-5) * 2.50662827463);
+    let eFuzzAvg = 0;
+    for (let qi = 0; qi < 8; qi++) {
+      const mu = (qi + 0.5) * 0.125;
+      const u = (mu - fm) / Math.max(fs, 1e-5);
+      eFuzzAvg += Math.max(0, Math.min(1, Math.exp(-0.5 * u * u) * invDenom + fo));
+    }
+    eFuzzAvg *= 0.125;
+    const fcR = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.r) ? matObj.fuzz_color.r : 1));
+    const fcG = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.g) ? matObj.fuzz_color.g : 1));
+    const fcB = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.b) ? matObj.fuzz_color.b : 1));
+    const fcMax = Math.max(fcR, Math.max(fcG, fcB));
+    const fuzzAtten = Math.max(0, Math.min(1, 1 - fuzzW * fcMax * eFuzzAvg));
+    const fuzzAdd = fuzzW * eFuzzAvg;
+    effAlbR = Math.min(1, effAlbR * fuzzAtten + fcR * fuzzAdd);
+    effAlbG = Math.min(1, effAlbG * fuzzAtten + fcG * fuzzAdd);
+    effAlbB = Math.min(1, effAlbB * fuzzAtten + fcB * fuzzAdd);
+  }
+  // Untextured opaque StandardMaterials have bit-exact `surfaceSummary` in `shi_optics` (GiSceneMaterial
+  // only evaluates albedo/emissive/normal/f0/roughness/coat, so untextured fuzz/thinFilm/anisotropy match 1:1).
+  const exactConstant =
+    matObj.appearance_definition === undefined &&
+    source.graph.samples.length === 0 &&
+    program.virtualTextures !== true &&
+    !profile.transparent &&
+    !profile.masked &&
+    !profile.unlit &&
+    !(matObj.transmission_factor > 0);
+  const surfaceSummary = Object.freeze({
+    albedo: [effAlbR, effAlbG, effAlbB] as const,
+    alpha: Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.a) ? matObj.diffuse_color.a : 1)),
+    emissive: [
+      Math.max(0, Number.isFinite(matObj.emissive_factor.r) ? matObj.emissive_factor.r : 0),
+      Math.max(0, Number.isFinite(matObj.emissive_factor.g) ? matObj.emissive_factor.g : 0),
+      Math.max(0, Number.isFinite(matObj.emissive_factor.b) ? matObj.emissive_factor.b : 0)
+    ] as const,
+    f0: [
+      Math.min(1, dielecF0Scalar * specColR * oneMinusM + baseR * metallicVal),
+      Math.min(1, dielecF0Scalar * specColG * oneMinusM + baseG * metallicVal),
+      Math.min(1, dielecF0Scalar * specColB * oneMinusM + baseB * metallicVal)
+    ] as const,
+    roughness: roughnessVal,
+    metallic: metallicVal,
+    coatFactor: coatFactorVal,
+    coatRoughness: coatRoughnessVal,
+    exactConstant
+  });
+  if (profile.transparent) {
+    const mat = matObj;
+    const medium = materialOpticalMedium(mat);
+    const transmission = Math.min(Math.max(mat.transmission_factor, 0), 1);
+    const isRefractive = transmission > 0;
+    const hasVolumeAtten = Number.isFinite(medium.attenuationDistance) && medium.attenuationDistance > 0;
+    const thinThickness = isRefractive
+      ? Math.max(0, medium.thicknessFactor)
+      : Math.max(medium.thicknessFactor, 0.02);
+    const sigmaA: readonly [number, number, number] = hasVolumeAtten
+      ? medium.absorptionSigmaA
+      : isRefractive
+        ? [0, 0, 0]
+        : computeBeerLambertSigmaA(
+            [
+              Math.max(0.02, Math.min(1, mat.diffuse_color.r)),
+              Math.max(0.02, Math.min(1, mat.diffuse_color.g)),
+              Math.max(0.02, Math.min(1, mat.diffuse_color.b))
+            ],
+            Math.max(thinThickness, 0.04)
+          );
+    const shadowOptics = Object.freeze({
+      sigmaA,
+      ior: medium.ior,
+      minSlabThicknessM: thinThickness,
+      transmission,
+      dispersion: medium.dispersion
+    });
+    return {surfaceSummary,shadowOptics};
+  }
+  return {surfaceSummary};
+}
+
 interface Snapshot {
   readonly bootstrap: boolean;
   readonly surfaceDiagnostic: boolean;
@@ -95,11 +221,15 @@ interface Snapshot {
   readonly vsmFilter: VsmFilterMode;
   readonly ambientOcclusion: AmbientOcclusionConsumer;
   readonly revision: number;
+  /** Independently exact content identity of the Native hit/coverage evaluator. */
+  readonly queryMaterialRevision:number;
   readonly giContentRevision: number;
   readonly publication: GpuNativeMaterialPublication;
   readonly sources: readonly NativeMaterialPublicationSource[];
   readonly bindings: readonly NativeMaterialBindings[];
   readonly values: readonly Float32Array<ArrayBuffer>[];
+  readonly lightingRecords: readonly Uint32Array[];
+  readonly lightingOnlyBaseRevision?:number;
   readonly unlit: readonly boolean[];
   readonly routes: readonly NativeSurfaceRoute[];
   readonly viewDependentCoverage: boolean;
@@ -120,7 +250,7 @@ interface MaterialBindingSnapshot {
  * quarantines the snapshot until device/owner teardown. */
 interface NativeSceneResourceLease {
   readonly valid: boolean;
-  /** Current frame publication identity, separate from retained resource life. */
+  /** Current frame material-evaluator identity, separate from retained resource life and optical record revision. */
   isCurrent(command: GPUCommandContext): boolean;
   readonly revision: number;
   readonly publication: GpuNativeMaterialPublication;
@@ -234,6 +364,10 @@ export class GpuNativeMaterialScene {
   private nextRevision = 1;
   private giContentVersion = 1;
   private dirty = true;
+  // Only actual transparent lighting rows forbid old-value optical fallback.
+  // Ordinary material/PSO refresh retains its existing async contract.
+  private readonly observedTransparentLighting=new Set<number>();
+  private readonly staleTransparentLighting=new Set<number>();
   private reflections: SssrProfile = "off";
   private vsmFilter: VsmFilterMode = "stable-pcf";
   private ambientOcclusion: AmbientOcclusionConsumer = "scalar";
@@ -320,8 +454,16 @@ export class GpuNativeMaterialScene {
         this.giContentVersion++;
         this.dirty = true;
       };
-      for (const source of materialSources)
-        this.detachMutations.push(observeNativeMaterial(source.material, changed));
+      for(let index=0;index<materialSources.length;index++){
+        const source=materialSources[index]!;
+        this.detachMutations.push(observeNativeMaterial(source.material,()=>{
+          changed();
+          if(this.materialProfiles[index]!.transparent){
+            this.observedTransparentLighting.add(index);
+            this.reconcileTransparentLighting(index,this.active);
+          }
+        }));
+      }
       const residency = graphics.texture_residency;
       // A texture-free native publication has no dependency on unrelated model
       // texture-directory generations. Resnapshotting it on every arrival
@@ -367,6 +509,7 @@ export class GpuNativeMaterialScene {
         if (!initial) throw new Error("Native material preparation did not finish");
         initial.publication.commit();
         this.active = initial;
+        this.reconcileCommittedLighting(initial);
         this.candidate = null;
         this.resident = true;
         this.lastCompletion = command.gpuDone;
@@ -390,6 +533,10 @@ export class GpuNativeMaterialScene {
 
   get revision(): number {
     return (this.prepared ?? this.candidate ?? this.active)?.revision ?? 0;
+  }
+
+  get queryMaterialRevision():number {
+    return (this.prepared??this.active??this.candidate)?.queryMaterialRevision??0;
   }
 
   get bindings(): readonly NativeMaterialBindings[] {
@@ -457,11 +604,13 @@ export class GpuNativeMaterialScene {
         !owner.stopped &&
         !frameCommand.closed &&
         frameCommand.device === this.graphics.device &&
-        (this.prepared === null
-          ? this.active === snapshot
-          : this.prepared === snapshot &&
-            // A trailer of the preparing frame reads the same unchanged snapshot.
-            (this.preparedCommand === frameCommand || this.active === snapshot)),
+        publication.valid&&textures.valid&&
+        // This lease supplies only immutable material/coverage evaluator inputs;
+        // actual current optics is published separately by WorldSceneQuery.
+        (this.prepared===null
+          ? this.active?.queryMaterialRevision===snapshot.queryMaterialRevision
+          : this.prepared.queryMaterialRevision===snapshot.queryMaterialRevision&&
+            (this.preparedCommand===frameCommand||this.active?.queryMaterialRevision===snapshot.queryMaterialRevision)),
       revision: snapshot.revision,
       publication: snapshot.publication,
       sources: snapshot.sources,
@@ -986,7 +1135,7 @@ export class GpuNativeMaterialScene {
   /** Revision that advances only on authored material content changes or bootstrap->full
    * upgrade, ignoring consumer-only toggles (debug view, AO, VSM, SSSR, clouds). */
   get giContentRevision(): number {
-    return this.active?.giContentRevision ?? 0;
+    return (this.prepared??this.active)?.giContentRevision??0;
   }
 
   get reflectionProfile(): SssrProfile {
@@ -995,6 +1144,22 @@ export class GpuNativeMaterialScene {
 
   get bootstrapShading(): boolean {
     return (this.prepared ?? this.candidate ?? this.active)?.bootstrap ?? false;
+  }
+
+  private reconcileTransparentLighting(index:number,snapshot:Snapshot|null):void {
+    const captured=snapshot?.sources[index];
+    if(!captured)return;
+    const row=packNativeLightingRecord(nativeMaterialLightingRecord(this.materialSources[index]!,this.materialProfiles[index]!,captured.program));
+    if(sameNativeLightingRecord(row,snapshot!.lightingRecords[index]))this.staleTransparentLighting.delete(index);
+    else this.staleTransparentLighting.add(index);
+  }
+
+  private reconcileCommittedLighting(snapshot:Snapshot):void {
+    for(const index of this.observedTransparentLighting){
+      this.reconcileTransparentLighting(index,snapshot);
+      if(!this.staleTransparentLighting.has(index))this.observedTransparentLighting.delete(index);
+    }
+    if(this.staleTransparentLighting.size>0)this.dirty=true;
   }
 
   get committedBootstrapShading(): boolean {
@@ -1007,6 +1172,7 @@ export class GpuNativeMaterialScene {
       this.active !== null &&
       this.active.ready &&
       !this.active.bootstrap &&
+      this.staleTransparentLighting.size===0&&
       this.error === undefined &&
       !this.stopped
     );
@@ -1094,19 +1260,17 @@ export class GpuNativeMaterialScene {
     const diagnosticMismatch = current.surfaceDiagnostic !== this.surfaceDiagnostic;
     const weatherMismatch = current.surfaceWeather !== this.surfaceWeather;
     const structuralMismatch = reflectionMismatch || aoMismatch || diagnosticMismatch || weatherMismatch;
-    if (this.refresh) {
-      return !structuralMismatch;
-    }
-    if (!this.dirty) {
-      return current.ready && !structuralMismatch;
-    }
+    const staleLighting=this.staleTransparentLighting.size>0;
+    if(this.refresh)return !structuralMismatch&&!staleLighting;
+    if(!this.dirty&&staleLighting&&current===this.active)this.dirty=true;
+    if(!this.dirty)return current.ready&&!structuralMismatch&&(!staleLighting||current!==this.active);
     if (this.budgetedPreparation) {
       if (!this.refresh) {
         this.refresh = this.refreshSnapshot().finally(() => {
           this.refresh = undefined;
         });
       }
-      return !structuralMismatch;
+      return !structuralMismatch&&!staleLighting;
     }
     const next = this.snapshot(this.candidate ?? this.active!);
     this.dirty = false;
@@ -1474,14 +1638,20 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  /** True when a non-boot candidate publication is ready to replace the active publication. */
+  private hasCurrentLightingOnlySwitch():boolean {
+    const next=this.candidate,active=this.active;
+    return next!==null&&next.ready&&active!==null&&active.ready&&!active.bootstrap&&
+      next.lightingOnlyBaseRevision===active.revision&&
+      next.publication.hasSameReadyPipelines(active.publication);
+  }
+  /** True only for a ready candidate requiring a real PSO switch. */
   hasReadyCandidateSwitch(): boolean {
     return (
       this.candidate !== null &&
       this.candidate.ready &&
       this.active !== null &&
       !this.active.bootstrap &&
-      this.candidate !== this.active
+      this.candidate !== this.active&&!this.hasCurrentLightingOnlySwitch()
     );
   }
 
@@ -1502,6 +1672,7 @@ export class GpuNativeMaterialScene {
   prepareFrame(command: GPUCommandContext, allowCandidateSwitch = true): boolean {
     const deferSwitch =
       !allowCandidateSwitch &&
+      !this.hasCurrentLightingOnlySwitch()&&
       this.candidate !== null &&
       this.active !== null &&
       this.active.ready &&
@@ -1509,6 +1680,9 @@ export class GpuNativeMaterialScene {
     const selected = deferSwitch ? this.active : (this.candidate ?? this.active);
     if (selected === null || !selected.ready || this.prepared !== null || command.closed) {
       throw new Error("Native scene frame requires a completely ready publication");
+    }
+    if(selected===this.active&&!selected.bootstrap&&this.staleTransparentLighting.size>0){
+      throw new Error("Native frame cannot consume a stale transparent lighting record");
     }
     this.prepared = selected;
     this.preparedCommand = command;
@@ -1525,6 +1699,7 @@ export class GpuNativeMaterialScene {
           );
         }
         this.active = selected;
+        this.reconcileCommittedLighting(selected);
         if (this.candidate === selected) {
           this.candidate = null;
         }
@@ -1560,6 +1735,7 @@ export class GpuNativeMaterialScene {
     const unlit: boolean[] = [];
     const sources: Omit<NativeMaterialPublicationSource, "bindingSet" | "descriptor">[] = [];
     const values: Float32Array<ArrayBuffer>[] = [];
+    const lightingRecords:Uint32Array[]=[];
     const bindingSets = this.bindingSets();
     const foliageOpticsFor = (sourceIndex: number): boolean => {
       if (this.hasImpostors) {
@@ -1890,16 +2066,19 @@ export class GpuNativeMaterialScene {
           ? sourceIndex
           : (previous?.sources.findIndex((entry) => entry.materialSlot === source.materialSlot) ?? -1);
       const old = oldIndex < 0 ? undefined : previous!.sources[oldIndex];
+      const mp=this.materialProfiles[sourceIndex]!;
+      const lighting=nativeMaterialLightingRecord(source,mp,program);
+      const lightingRecord=packNativeLightingRecord(lighting);lightingRecords.push(lightingRecord);
       const unchanged =
         old !== undefined &&
         previous!.bindings[oldIndex] === bound &&
         previous!.values[oldIndex]!.length === data.length &&
-        previous!.values[oldIndex]!.every((value, index) => Object.is(value, data[index]));
+        previous!.values[oldIndex]!.every((value, index) => Object.is(value, data[index]))&&
+        sameNativeLightingRecord(previous!.lightingRecords[oldIndex],lightingRecord);
       const valueRevision = unchanged ? old!.valueRevision! : (old?.valueRevision ?? 0) + 1;
       if (valueRevision > 0xffffffff) {
         throw new RangeError("Native material revision exhausted; republish the scene");
       }
-      const mp = this.materialProfiles[sourceIndex]!;
       const mat = source.material;
       const foliageOptics = foliageOpticsFor(sourceIndex);
       const isDeferredMrtCandidate =
@@ -1993,6 +2172,7 @@ export class GpuNativeMaterialScene {
         parameters,
         inputs,
         valueRevision,
+        ...lighting,
         ...(bound.coverage
           ? {
               coverage: {
@@ -2061,7 +2241,7 @@ export class GpuNativeMaterialScene {
           : this.surfaceWeather
             ? "base-coat"
             : "base";
-    if (
+    const sameNonLighting=
       previous !== undefined &&
       previous.bootstrap === bootstrap &&
       previous.surfaceDiagnostic === this.surfaceDiagnostic &&
@@ -2083,10 +2263,17 @@ export class GpuNativeMaterialScene {
         (data, index) =>
           previous.values[index]!.length === data.length &&
           previous.values[index]!.every((value, word) => Object.is(value, data[word]))
-      )
-    ) {
-      return previous;
-    }
+      );
+    if(sameNonLighting&&lightingRecords.every((row,index)=>sameNativeLightingRecord(row,previous!.lightingRecords[index])))return previous!;
+    const lightingOnlyBaseRevision=sameNonLighting?(previous===this.active?previous!.revision:previous!.lightingOnlyBaseRevision??previous!.revision):undefined;
+    // The evaluator excludes transparent materials. Reuse is allowed only
+    // after exact program/constants/bindings equality AND the only changed
+    // words are transparent optics (not opaque or shared surface summaries).
+    const sameQueryEvaluator=sameNonLighting&&lightingRecords.every((row,index)=>{
+      const old=previous!.lightingRecords[index]!;
+      return sameNativeLightingRecord(row,old)||(this.materialProfiles[index]!.transparent&&
+        row.subarray(8).every((value,word)=>value===old[word+8]));
+    });
     const physicalSets: (readonly GPUBindGroupEntry[])[] = [];
     const routedSources = sources.map((source, index) => {
       const bound = bindings[index]!;
@@ -2129,118 +2316,10 @@ export class GpuNativeMaterialScene {
         sliceAt = performance.now();
       }
       const source = routedSources[index]!;
-      const matObj = this.materialSources[index]!.material;
-      const baseR = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.r) ? matObj.diffuse_color.r : 0.8));
-      const baseG = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.g) ? matObj.diffuse_color.g : 0.8));
-      const baseB = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.b) ? matObj.diffuse_color.b : 0.8));
-      const metallicVal = Math.max(0, Math.min(1, Number.isFinite(matObj.metallic_factor) ? matObj.metallic_factor : 0));
-      const rawRoughnessVal = Math.max(0.002, Math.min(1, Number.isFinite(matObj.roughness_factor) ? matObj.roughness_factor : 0.88));
-      const coatFactorVal = Math.max(0, Math.min(1, Number.isFinite(matObj.clearcoat_factor) ? matObj.clearcoat_factor : 0));
-      const coatRoughnessVal = Math.max(
-        0.002,
-        Math.min(1, Number.isFinite(matObj.clearcoat_roughness_factor) ? matObj.clearcoat_roughness_factor : 0.08)
-      );
-      const iorVal = Math.max(1.0, Number.isFinite(matObj.ior_factor) ? matObj.ior_factor : 1.5);
-      // OpenPBR coat-modified base IOR & specular roughness broadening (matches lighting_brdf.ts & gi_hit_material.ts).
-      const etaS = iorVal + (iorVal / 1.5 - iorVal) * coatFactorVal;
-      const specFacVal = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_factor) ? matObj.specular_factor : 1));
-      const dielecF0Scalar = ((etaS - 1) / (etaS + 1)) ** 2 * specFacVal;
-      const rb2 = rawRoughnessVal * rawRoughnessVal;
-      const rc2 = coatRoughnessVal * coatRoughnessVal;
-      const roughnessVal =
-        coatFactorVal > 0
-          ? Math.max(0.002, Math.min(1, Math.pow(rb2 * rb2 + 2 * coatFactorVal * rc2 * rc2, 0.25)))
-          : rawRoughnessVal;
-      const specColR = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.r) ? matObj.specular_color_factor.r : 1));
-      const specColG = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.g) ? matObj.specular_color_factor.g : 1));
-      const specColB = Math.max(0, Math.min(1, Number.isFinite(matObj.specular_color_factor.b) ? matObj.specular_color_factor.b : 1));
-      const oneMinusM = 1 - metallicVal;
-      let effAlbR = baseR * oneMinusM;
-      let effAlbG = baseG * oneMinusM;
-      let effAlbB = baseB * oneMinusM;
-      // Fold OpenPBR 1.1 Zeltner 2022 microfiber sheen hemisphere-averaged albedo E_fuzz = int_0^1 R(mu, r_f) dmu
-      // into secondary bounce surfaceSummary (0 GPU cost, 0 B VRAM, exact 1.000000 white-furnace conservation).
-      const fuzzW = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_weight) ? matObj.fuzz_weight : 0));
-      if (fuzzW > 1e-4) {
-        const fy = Math.max(0.01, Math.min(1, Number.isFinite(matObj.fuzz_roughness) ? matObj.fuzz_roughness : 0.5));
-        const fs = (fy * (0.0206607 + 1.58491 * fy)) / (0.0379424 + fy * (1.32227 + fy));
-        const fm = (fy * (-0.193854 + fy * (-1.14885 + fy * (1.7932 - 0.95943 * fy * fy)))) / (0.046391 + fy);
-        const fo = (fy * (0.000654023 + (-0.0207818 + 0.119681 * fy) * fy)) / (1.26264 + fy * (-1.92021 + fy));
-        const invDenom = 1 / (Math.max(fs, 1e-5) * 2.50662827463);
-        let eFuzzAvg = 0;
-        for (let qi = 0; qi < 8; qi++) {
-          const mu = (qi + 0.5) * 0.125;
-          const u = (mu - fm) / Math.max(fs, 1e-5);
-          eFuzzAvg += Math.max(0, Math.min(1, Math.exp(-0.5 * u * u) * invDenom + fo));
-        }
-        eFuzzAvg *= 0.125;
-        const fcR = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.r) ? matObj.fuzz_color.r : 1));
-        const fcG = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.g) ? matObj.fuzz_color.g : 1));
-        const fcB = Math.max(0, Math.min(1, Number.isFinite(matObj.fuzz_color.b) ? matObj.fuzz_color.b : 1));
-        const fcMax = Math.max(fcR, Math.max(fcG, fcB));
-        const fuzzAtten = Math.max(0, Math.min(1, 1 - fuzzW * fcMax * eFuzzAvg));
-        const fuzzAdd = fuzzW * eFuzzAvg;
-        effAlbR = Math.min(1, effAlbR * fuzzAtten + fcR * fuzzAdd);
-        effAlbG = Math.min(1, effAlbG * fuzzAtten + fcG * fuzzAdd);
-        effAlbB = Math.min(1, effAlbB * fuzzAtten + fcB * fuzzAdd);
-      }
-      // Untextured opaque StandardMaterials have bit-exact `surfaceSummary` in `shi_optics` (GiSceneMaterial
-      // only evaluates albedo/emissive/normal/f0/roughness/coat, so untextured fuzz/thinFilm/anisotropy match 1:1).
-      const exactConstant =
-        matObj.appearance_definition === undefined &&
-        this.materialSources[index]!.graph.samples.length === 0 &&
-        source.program.virtualTextures !== true &&
-        !this.materialProfiles[index]!.transparent &&
-        !this.materialProfiles[index]!.masked &&
-        !this.materialProfiles[index]!.unlit &&
-        !(matObj.transmission_factor > 0);
-      const surfaceSummary = Object.freeze({
-        albedo: [effAlbR, effAlbG, effAlbB] as const,
-        alpha: Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.a) ? matObj.diffuse_color.a : 1)),
-        emissive: [
-          Math.max(0, Number.isFinite(matObj.emissive_factor.r) ? matObj.emissive_factor.r : 0),
-          Math.max(0, Number.isFinite(matObj.emissive_factor.g) ? matObj.emissive_factor.g : 0),
-          Math.max(0, Number.isFinite(matObj.emissive_factor.b) ? matObj.emissive_factor.b : 0)
-        ] as const,
-        f0: [
-          Math.min(1, dielecF0Scalar * specColR * oneMinusM + baseR * metallicVal),
-          Math.min(1, dielecF0Scalar * specColG * oneMinusM + baseG * metallicVal),
-          Math.min(1, dielecF0Scalar * specColB * oneMinusM + baseB * metallicVal)
-        ] as const,
-        roughness: roughnessVal,
-        metallic: metallicVal,
-        coatFactor: coatFactorVal,
-        coatRoughness: coatRoughnessVal,
-        exactConstant
-      });
-      if (this.materialProfiles[index]!.transparent) {
-        const mat = matObj;
-        const medium = materialOpticalMedium(mat);
-        const transmission = Math.min(Math.max(mat.transmission_factor, 0), 1);
-        const isRefractive = transmission > 0;
-        const hasVolumeAtten = Number.isFinite(medium.attenuationDistance) && medium.attenuationDistance > 0;
-        const thinThickness = isRefractive
-          ? Math.max(0, medium.thicknessFactor)
-          : Math.max(medium.thicknessFactor, 0.02);
-        const sigmaA: readonly [number, number, number] = hasVolumeAtten
-          ? medium.absorptionSigmaA
-          : isRefractive
-            ? [0, 0, 0]
-            : computeBeerLambertSigmaA(
-                [
-                  Math.max(0.02, Math.min(1, mat.diffuse_color.r)),
-                  Math.max(0.02, Math.min(1, mat.diffuse_color.g)),
-                  Math.max(0.02, Math.min(1, mat.diffuse_color.b))
-                ],
-                Math.max(thinThickness, 0.04)
-              );
-        const shadowOptics = Object.freeze({
-          sigmaA,
-          ior: medium.ior,
-          minSlabThicknessM: thinThickness,
-          transmission,
-          dispersion: medium.dispersion
-        });
+      const surfaceSummary=source.surfaceSummary!;
+      if(this.materialProfiles[index]!.transparent){
+        const shadowOptics=source.shadowOptics!;
+        const isRefractive=(shadowOptics.transmission??0)>0;
         if (bootstrap) {
           complete.push({
             ...source,
@@ -2443,9 +2522,11 @@ export class GpuNativeMaterialScene {
         unlit: this.materialProfiles[sourceIndex]!.unlit
       };
     });
+    const revision=this.nextRevision++;
     return {
       bootstrap,
-      revision: this.nextRevision++,
+      revision,
+      queryMaterialRevision:sameQueryEvaluator?previous!.queryMaterialRevision:revision,
       giContentRevision: this.giContentVersion * 2 + (bootstrap ? 0 : 1),
       surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
@@ -2460,6 +2541,8 @@ export class GpuNativeMaterialScene {
       sources: complete,
       bindings,
       values,
+      lightingRecords,
+      lightingOnlyBaseRevision,
       unlit,
       routes,
       hasLit: this.materialProfiles.some((profile) => !profile.unlit),

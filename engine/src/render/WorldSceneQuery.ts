@@ -146,6 +146,7 @@ export class WorldSceneQuery {
   private materialsContentRevision = -1;
   private materialsIdentity = -1;
   private latestMaterialsRevision = 0;
+  private latestMaterialsContentRevision=0;
   private latestMaterialsIdentity = -1;
   private materialsPending: Promise<void> | null = null;
   private materialsPendingMode: "none" | "coverage" | "full" = "none";
@@ -351,11 +352,12 @@ export class WorldSceneQuery {
   ): void {
     const native = runtime.nativeMaterials;
     const hasMask = native?.hasMask === true;
-    const revision = native?.revision ?? 0;
-    const contentRevision = native?.giContentRevision ?? revision;
+    const revision=native?.queryMaterialRevision??0;
+    const contentRevision=native?.giContentRevision??revision;
     const identity = native?.identity ?? -1;
     this.latestMaterialsIdentity = identity;
     this.latestMaterialsRevision = revision;
+    this.latestMaterialsContentRevision=contentRevision;
 
     const desiredMode: "none" | "coverage" | "full" =
       native === null || native === undefined || revision === 0
@@ -411,6 +413,7 @@ export class WorldSceneQuery {
     const stale =
       revision !== this.materialsRevision || identity !== this.materialsIdentity || !modeSatisfied;
 
+    if(!stale&&this.materialsOwner?.lease.isCurrent(command))this.materialsContentRevision=contentRevision;
     if (stale && (this.materialsPending === null || (desiredMode === "full" && this.materialsPendingMode !== "full"))) {
       const buildFull = desiredMode === "full";
       const coverageOnly = !buildFull;
@@ -447,7 +450,7 @@ export class WorldSceneQuery {
             if (
               this.stopped ||
               identity !== this.latestMaterialsIdentity ||
-              revision < this.latestMaterialsRevision ||
+              revision !== this.latestMaterialsRevision ||
               (coverageOnly && !materials.hasCoverage)
             ) {
               void materials.retire();
@@ -470,7 +473,7 @@ export class WorldSceneQuery {
             this.materialsMode = buildFull ? "full" : "coverage";
             this.materialLease = lease;
             this.materialsRevision = revision;
-            this.materialsContentRevision = contentRevision;
+            this.materialsContentRevision=this.latestMaterialsContentRevision;
             this.materialsIdentity = identity;
             if (previous !== null || previousLease !== null) {
               this.scheduleRetire(async () => {

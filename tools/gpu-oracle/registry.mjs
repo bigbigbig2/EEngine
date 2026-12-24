@@ -2216,6 +2216,16 @@ entry: "runPineMaterialGpu",
     description:"Actual event F0 and same sampled reset F0 with raw RGB, ID/depth, N_eff and production deferred solar terms."
   }),
   Object.freeze({
+    name:"r218-same-slot-optics-gi",
+    file:"engine/tests/oracle/r218-solar-first-exposure-gpu.mjs",
+    entry:"runR218SameSlotOpticsGiGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:180000,
+    description:"Same-slot optical value publication on first accepted frame with actual GI and Native MASK coverage demands."
+  }),
+  Object.freeze({
     name:"r216-solar-pixel-certificate",
     file:"engine/tests/oracle/r216-solar-pixel-certificate-gpu.mjs",
     entry:"runR216SolarPixelCertificateGpu",

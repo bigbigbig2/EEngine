@@ -102,6 +102,78 @@ export interface NativeMaterialPublicationSource {
   }>;
 }
 
+/** Exact 48-byte lighting record consumed by the native query shaders.
+ * The immutable publication and value-identity test share this single packer. */
+const packUnorm8x4 = (r: number, g: number, b: number, a: number): number => {
+  const cr = Math.round(Math.min(Math.max(Number.isFinite(r) ? r : 0, 0), 1) * 255) & 0xff;
+  const cg = Math.round(Math.min(Math.max(Number.isFinite(g) ? g : 0, 0), 1) * 255) & 0xff;
+  const cb = Math.round(Math.min(Math.max(Number.isFinite(b) ? b : 0, 0), 1) * 255) & 0xff;
+  const ca = Math.round(Math.min(Math.max(Number.isFinite(a) ? a : 1, 0), 1) * 255) & 0xff;
+  return (cr | (cg << 8) | (cb << 16) | (ca << 24)) >>> 0;
+};
+const packRgb9e5 = (rIn: number, gIn: number, bIn: number): number => {
+  const r = Number.isFinite(rIn) && rIn > 0 ? Math.min(rIn, 65408) : 0;
+  const g = Number.isFinite(gIn) && gIn > 0 ? Math.min(gIn, 65408) : 0;
+  const b = Number.isFinite(bIn) && bIn > 0 ? Math.min(bIn, 65408) : 0;
+  const maxC = Math.max(r, g, b);
+  if (!(maxC > 1e-7)) {
+    return 0;
+  }
+  let expShared = Math.max(-16, Math.floor(Math.log2(maxC))) + 16;
+  let denom = Math.pow(2, expShared - 24);
+  let maxM = Math.floor(maxC / denom + 0.5);
+  if (maxM === 512) {
+    expShared += 1;
+    denom *= 2;
+  }
+  const e = Math.min(Math.max(expShared, 0), 31);
+  const rm = Math.min(511, Math.floor(r / denom + 0.5));
+  const gm = Math.min(511, Math.floor(g / denom + 0.5));
+  const bm = Math.min(511, Math.floor(b / denom + 0.5));
+  return ((rm & 0x1ff) | ((gm & 0x1ff) << 9) | ((bm & 0x1ff) << 18) | ((e & 0x1f) << 27)) >>> 0;
+};
+
+export const NATIVE_LIGHTING_RECORD_WORDS=12;
+export function packNativeLightingRecord(
+  source: Pick<NativeMaterialPublicationSource,"shadowOptics"|"surfaceSummary">,
+  optU32=new Uint32Array(NATIVE_LIGHTING_RECORD_WORDS),
+  base=0,
+  optF32=new Float32Array(optU32.buffer,optU32.byteOffset,optU32.length)
+):Uint32Array {
+  optU32.fill(0,base,base+NATIVE_LIGHTING_RECORD_WORDS);
+  optF32[base+3]=1.5; optF32[base+4]=0.01;
+  // Absent material OMM sentinel is retained; instance OMM owns the real mask.
+  optU32[base+5]=0xffffffff;optU32[base+8]=0xffcccccc;
+  const opt = source.shadowOptics;
+  if (opt) {
+    optF32[base + 0] = Math.max(0, Number.isFinite(opt.sigmaA[0]) ? opt.sigmaA[0] : 0);
+    optF32[base + 1] = Math.max(0, Number.isFinite(opt.sigmaA[1]) ? opt.sigmaA[1] : 0);
+    optF32[base + 2] = Math.max(0, Number.isFinite(opt.sigmaA[2]) ? opt.sigmaA[2] : 0);
+    optF32[base + 3] = Math.max(1.0, Number.isFinite(opt.ior) ? opt.ior : 1.5);
+    optF32[base + 4] = Math.max(0.0, Number.isFinite(opt.minSlabThicknessM) ? opt.minSlabThicknessM : 0.0);
+    optF32[base + 6] = Math.min(Math.max(Number.isFinite(opt.dispersion) ? opt.dispersion! : 0, 0), 2.0);
+    optF32[base + 7] = Math.min(Math.max(Number.isFinite(opt.transmission) ? opt.transmission! : 0, 0), 1);
+  }
+  const surf = source.surfaceSummary;
+  if (surf) {
+    optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], surf.alpha ?? 1);
+    optU32[base + 9] = packRgb9e5(surf.emissive[0], surf.emissive[1], surf.emissive[2]);
+    const f0r = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[0] ?? 0.04)));
+    const f0g = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[1] ?? 0.04)));
+    const f0b = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[2] ?? 0.04)));
+    const rSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.roughness ?? 0.88)));
+    const met = Math.max(0, Math.min(1, surf.metallic ?? 0));
+    const coatF = Math.max(0, Math.min(1, surf.coatFactor ?? 0));
+    const coatRSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.coatRoughness ?? 0.08)));
+    optU32[base + 10] = packUnorm8x4(f0r, f0g, f0b, rSqrt);
+    optU32[base + 11] = packUnorm8x4(met, coatF, coatRSqrt, surf.exactConstant ? 1 : 0);
+  }
+  return optU32;
+}
+export function sameNativeLightingRecord(a:Uint32Array|undefined,b:Uint32Array|undefined):boolean {
+  return a===b||(a!==undefined&&b!==undefined&&a.length===b.length&&a.every((word,index)=>word===b[index]));
+}
+
 export interface NativeMaterialPublishedEntry {
   readonly materialSlot: number;
   readonly constantBase: number;
@@ -822,74 +894,8 @@ export class GpuNativeMaterialPublication {
         buffers.push(this.shadowOpticsBuffer);
         const optF32 = new Float32Array(this.shadowOpticsBuffer.getMappedRange());
         const optU32 = new Uint32Array(optF32.buffer);
-        const packUnorm8x4 = (r: number, g: number, b: number, a: number): number => {
-          const cr = Math.round(Math.min(Math.max(Number.isFinite(r) ? r : 0, 0), 1) * 255) & 0xff;
-          const cg = Math.round(Math.min(Math.max(Number.isFinite(g) ? g : 0, 0), 1) * 255) & 0xff;
-          const cb = Math.round(Math.min(Math.max(Number.isFinite(b) ? b : 0, 0), 1) * 255) & 0xff;
-          const ca = Math.round(Math.min(Math.max(Number.isFinite(a) ? a : 1, 0), 1) * 255) & 0xff;
-          return (cr | (cg << 8) | (cb << 16) | (ca << 24)) >>> 0;
-        };
-        const packRgb9e5 = (rIn: number, gIn: number, bIn: number): number => {
-          const r = Number.isFinite(rIn) && rIn > 0 ? Math.min(rIn, 65408) : 0;
-          const g = Number.isFinite(gIn) && gIn > 0 ? Math.min(gIn, 65408) : 0;
-          const b = Number.isFinite(bIn) && bIn > 0 ? Math.min(bIn, 65408) : 0;
-          const maxC = Math.max(r, g, b);
-          if (!(maxC > 1e-7)) {
-            return 0;
-          }
-          let expShared = Math.max(-16, Math.floor(Math.log2(maxC))) + 16;
-          let denom = Math.pow(2, expShared - 24);
-          let maxM = Math.floor(maxC / denom + 0.5);
-          if (maxM === 512) {
-            expShared += 1;
-            denom *= 2;
-          }
-          const e = Math.min(Math.max(expShared, 0), 31);
-          const rm = Math.min(511, Math.floor(r / denom + 0.5));
-          const gm = Math.min(511, Math.floor(g / denom + 0.5));
-          const bm = Math.min(511, Math.floor(b / denom + 0.5));
-          return ((rm & 0x1ff) | ((gm & 0x1ff) << 9) | ((bm & 0x1ff) << 18) | ((e & 0x1f) << 27)) >>> 0;
-        };
-        // Neutral optics; historical material OMM offset remains the absent sentinel for ABI compatibility.
-        for (let slot = 0; slot < directoryCount; slot++) {
-          const base = slot * 12;
-          optF32[base + 3] = 1.5;
-          optF32[base + 4] = 0.01;
-          optU32[base + 5] = 0xffffffff;
-          optU32[base + 6] = 0;
-          optU32[base + 7] = 0;
-          optU32[base + 8] = 0xffcccccc;
-          optU32[base + 9] = 0;
-          optU32[base + 10] = 0;
-          optU32[base + 11] = 0;
-        }
-        for (const source of sources) {
-          const base = source.materialSlot * 12;
-          const opt = source.shadowOptics;
-          if (opt) {
-            optF32[base + 0] = Math.max(0, Number.isFinite(opt.sigmaA[0]) ? opt.sigmaA[0] : 0);
-            optF32[base + 1] = Math.max(0, Number.isFinite(opt.sigmaA[1]) ? opt.sigmaA[1] : 0);
-            optF32[base + 2] = Math.max(0, Number.isFinite(opt.sigmaA[2]) ? opt.sigmaA[2] : 0);
-            optF32[base + 3] = Math.max(1.0, Number.isFinite(opt.ior) ? opt.ior : 1.5);
-            optF32[base + 4] = Math.max(0.0, Number.isFinite(opt.minSlabThicknessM) ? opt.minSlabThicknessM : 0.0);
-            optF32[base + 6] = Math.min(Math.max(Number.isFinite(opt.dispersion) ? opt.dispersion! : 0, 0), 2.0);
-            optF32[base + 7] = Math.min(Math.max(Number.isFinite(opt.transmission) ? opt.transmission! : 0, 0), 1);
-          }
-          const surf = source.surfaceSummary;
-          if (surf) {
-            optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], surf.alpha ?? 1);
-            optU32[base + 9] = packRgb9e5(surf.emissive[0], surf.emissive[1], surf.emissive[2]);
-            const f0r = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[0] ?? 0.04)));
-            const f0g = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[1] ?? 0.04)));
-            const f0b = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[2] ?? 0.04)));
-            const rSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.roughness ?? 0.88)));
-            const met = Math.max(0, Math.min(1, surf.metallic ?? 0));
-            const coatF = Math.max(0, Math.min(1, surf.coatFactor ?? 0));
-            const coatRSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.coatRoughness ?? 0.08)));
-            optU32[base + 10] = packUnorm8x4(f0r, f0g, f0b, rSqrt);
-            optU32[base + 11] = packUnorm8x4(met, coatF, coatRSqrt, surf.exactConstant ? 1 : 0);
-          }
-        }
+        for(let slot=0;slot<directoryCount;slot++)packNativeLightingRecord({},optU32,slot*NATIVE_LIGHTING_RECORD_WORDS,optF32);
+        for(const source of sources)packNativeLightingRecord(source,optU32,source.materialSlot*NATIVE_LIGHTING_RECORD_WORDS,optF32);
         this.shadowOpticsBuffer.unmap();
       } else {
         this.shadowOpticsBuffer = null;
@@ -987,6 +993,15 @@ export class GpuNativeMaterialPublication {
       throw new Error("Native transparency temporal pipeline is not ready");
     }
     return result;
+  }
+
+  /** Immutable cache object identity, not equality of a derived hash. */
+  hasSameReadyPipelines(other:GpuNativeMaterialPublication):boolean {
+    return this.pipelines!==null&&other.pipelines!==null&&
+      this.pipelines.length===other.pipelines.length&&this.pipelines.every((value,index)=>value===other.pipelines![index])&&
+      this.renderPipelines.length===other.renderPipelines.length&&this.renderPipelines.every((value,index)=>value===other.renderPipelines[index])&&
+      this.transparentRoutes.length===other.transparentRoutes.length&&this.transparentRoutes.every((value,index)=>
+        value.order===other.transparentRoutes[index]!.order&&value.refractive===other.transparentRoutes[index]!.refractive);
   }
 
   get deferredLightingProfiles(): readonly NonNullable<AppearanceProgramDescriptor["deferredLighting"]>[] {

@@ -839,3 +839,52 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
   assert.ok(f.buffers.every((buffer) => buffer.destroyed));
   f.registry.destroy();
 });
+
+// Non-refractive BLEND attenuation is a real query product even when no main
+// native program constant changes. The old publication must not own F0.
+test("transparent same-slot lighting words publish atomically before the first accepted frame",async()=>{
+  const f=fixture();let computeCreates=0,renderCreates=0;
+  f.device.createComputePipelineAsync=async()=>{computeCreates++;return {};};
+  f.device.createRenderPipelineAsync=async()=>{renderCreates++;return {};};
+  f.graphics.texture_residency.retainQuery=()=>({valid:true,release(){},async releaseAfter(){}});
+  const material=new StandardMaterial();material.transparency_mode=TransparencyMode.Transparent;
+  material.diffuse_color.set(1,.05,.05,.35);material.roughness_factor=.05;
+  material.attenuation_color.set(1,.02,.04);material.attenuation_distance=.18;material.thickness_factor=.2;
+  const graph=compileAppearanceGraph(lowerStandardAppearanceGraph(material,[]));
+  const upload=f.command(),set={id:0,generation:1,textureBanks:[],bankDescriptors:[]};
+  const scene=new GpuNativeMaterialScene(f.graphics,[{materialSlot:3,material,graph,textureBindingSetId:0,textureRefs:new Map()}],()=>[set],new Map(),new Map(),upload,true,"off",false,"stable-pcf","off",false,undefined,true);
+  let releaseOldFence,oldEval;try{
+    await scene.ready;upload.onBeforeFinish.send1(upload);upload.onFinished.send1(upload);
+    await scene.beginFullUpgrade();assert.equal(scene.canPrepareFrame(),true);
+    const full=f.command();full.gpuDone=new Promise(resolve=>{releaseOldFence=resolve;});scene.prepareFrame(full);full.onFinished.send1(full);
+    const old=scene.active,base=3*12,oldWords=new Uint32Array(old.publication.shadowOpticsBuffer.bytes).slice(base,base+12);
+    oldEval=scene.retainGiResources();const originalRevision=old.publication.entries[0].valueRevision,oldProgram=old.publication.forwardPipeline(0),counts=[computeCreates,renderCreates];
+    material.attenuation_color.set(1,.65,.35);
+    assert.equal(scene.canPrepareFrame(),false,"old optical row cannot satisfy the first frame");
+    assert.equal(scene.activeSnapshotReady,false,"hot fallback cannot consume old optics");
+    await scene.waitForPendingRefresh();assert.equal(scene.canPrepareFrame(),true);
+    const candidate=scene.candidate;assert.ok(candidate,"new lighting-only publication required");
+    assert.equal(candidate.queryMaterialRevision,old.queryMaterialRevision);
+    assert.equal(candidate.publication.entries[0].valueRevision,originalRevision+1);assert.deepEqual(candidate.values[0],old.values[0]);
+    assert.notEqual(candidate.publication.shadowOpticsBuffer,old.publication.shadowOpticsBuffer);
+    assert.equal(candidate.publication.forwardPipeline(0),oldProgram);assert.deepEqual([computeCreates,renderCreates],counts);
+    assert.equal(scene.hasReadyCandidateSwitch(),false,"no PSO switch for an exact value-only replacement");
+    const sigma=new Float32Array(candidate.publication.shadowOpticsBuffer.bytes).slice(base,base+3);
+    assert.deepEqual(Array.from(sigma),[0,Math.fround(-Math.log(.65)/.18),Math.fround(-Math.log(.35)/.18)]);
+    const abort=f.command();scene.prepareFrame(abort,false);assert.equal(scene.prepared,candidate);abort.onAborted.send1(abort);assert.equal(scene.active,old);assert.equal(scene.activeSnapshotReady,false);
+    const retry=f.command();scene.prepareFrame(retry,false);assert.equal(oldEval.isCurrent(retry),true,"pure optics cannot invalidate unchanged coverage/full evaluator");retry.onFinished.send1(retry);assert.equal(scene.active,candidate);assert.equal(scene.activeSnapshotReady,true);
+    assert.deepEqual(new Uint32Array(old.publication.shadowOpticsBuffer.bytes).slice(base,base+12),oldWords);assert.equal(old.publication.shadowOpticsBuffer.destroyed,false);
+    releaseOldFence();await tick();assert.equal(old.publication.shadowOpticsBuffer.destroyed,false,"retained evaluator still pins its exact publication");
+    assert.equal(oldEval.isCurrent(f.command()),true);oldEval.release();await tick();assert.equal(old.publication.shadowOpticsBuffer.destroyed,true);
+    const allocations=f.buffers.length;material.attenuation_color.set(1,.01,.02);material.attenuation_color.set(1,.65,.35);
+    scene.canPrepareFrame();await scene.waitForPendingRefresh();assert.equal(scene.canPrepareFrame(),true);assert.equal(scene.activeSnapshotReady,true);assert.equal(scene.candidate,null);assert.equal(f.buffers.length,allocations);
+    const evaluator=scene.retainGiResources();
+    try{
+      material.diffuse_color.set(.3,.1,.1,.35);
+      assert.equal(scene.canPrepareFrame(),false);await scene.waitForPendingRefresh();assert.equal(scene.canPrepareFrame(),true);
+      assert.notEqual(scene.candidate.queryMaterialRevision,scene.active.queryMaterialRevision,"actual evaluator input change requires a different identity");
+      const changed=f.command();scene.prepareFrame(changed);assert.equal(evaluator.isCurrent(changed),false,"lease cannot cross a genuine evaluator change");changed.onAborted.send1(changed);
+      assert.equal(evaluator.isCurrent(f.command()),true,"abort must restore the previous actual evaluator");
+    }finally{evaluator.release();}
+  }finally{oldEval?.release();releaseOldFence?.();scene.destroy();f.registry.destroy();}
+});

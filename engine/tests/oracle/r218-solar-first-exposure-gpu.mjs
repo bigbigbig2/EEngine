@@ -102,9 +102,10 @@ function analyze(name,a,b,c){
  for(const g of Object.values(r.groups)){g.maskMae/=g.n;g.sunMae/=Math.max(1,g.consumed);}
  return r;
 }
-export async function runR218SolarFirstExposureGpu(){
+export async function runR218SolarFirstExposureGpu(options={}){
+ const giEnabled=options.giEnabled===true;
  const renderer=new Renderer({enableVsm:true,enablePhysicalEnvironment:true,autoExposure:false,fixedExposure:1,vsmResourceBudget:{atlasMiB:64},
-  globalIllumination:{enabled:false},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false}});
+  globalIllumination:{enabled:giEnabled},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false}});
  const errs=[]; let target,out,outRef,cfg,refMask;const refBuffers=new Map();
  try{
   setLightingTermsCapture(true);
@@ -136,6 +137,7 @@ export async function runR218SolarFirstExposureGpu(){
   const glassmat=glassMat(.02,.04),glassNew=glassMat(.65,.35),glassCasterNew=glassMat(.35,.25);
   const glassMesh=box([-3.1,1.3,1.2],[1.9,.22,1.8],glassmat);
   box([60,1.3,60],[.2,.2,.2],glassNew,false);
+  if(giEnabled){const mask=new StandardMaterial();mask.transparency_mode=TransparencyMode.AlphaTested;mask.diffuse_color.set(.33,.7,.14,.8);mask.alpha_cutoff=.5;box([3.4,1.4,2.3],[.5,2.8,1.1],mask);}
   const camera=new PerspectiveCamera({aspect:W/H,fovDegrees:55,near:.1,far:130});
   const cam=x=>{camera.position.set(x,6.5,8);camera.lookAt({x:x*.35,y:0,z:0});camera.update();};cam(0);
   const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:true});
@@ -153,7 +155,8 @@ export async function runR218SolarFirstExposureGpu(){
    lastOwner={result,tint:!!this.rawTint,currId:!!input.currentIdentityTexture,prevId:!!input.previousIdentityTexture,prevDepth:!!input.previousDepthTexture,reset:!!input.temporalReset};
    if(!result||!capture||!this.rawTint||!input.currentIdentityTexture||!input.previousIdentityTexture||!input.previousDepthTexture)return result;
    const idx=this.historyIndex,params=new Uint32Array(this.paramsData),pf=new Float32Array(this.paramsData),a=this.tileEvidenceAudit;
-   route={frame:renderer.frame_count,resetInput:!!input.temporalReset,forcedReset:reset,injected:inject,hasMoving:!!input.hasMovingInstances,
+   const ws=renderer.worldStates.get(scene)?.worldQuery?.currentSnapshot;
+   route={world:ws?{ready:ws.ready,inlineReady:ws.inlineReady,coverage:!!ws.coverageMaterials,full:!!ws.fullMaterials,coverageRevision:ws.coverageMaterials?.revision??null,fullRevision:ws.fullMaterials?.revision??null,fullContentRevision:ws.fullMaterials?.contentRevision??null,coverageLeaseCurrent:ws.coverageMaterials?.materials.lease.isCurrent(cmd)??null,fullLeaseCurrent:ws.fullMaterials?.materials.lease.isCurrent(cmd)??null,sameCommand:ws.command===cmd,epochs:ws.epochs}:null,frame:renderer.frame_count,resetInput:!!input.temporalReset,forcedReset:reset,injected:inject,hasMoving:!!input.hasMovingInstances,
     movingBounds:input.movingCasterBounds??null,queryTrans:!!input.shadowQuery?.hasTransparentShadowCasters,opticsEpoch:input.shadowQuery?.shadowOpticsEpoch,
     flags:params[13],phase:params[12],maxNeff:pf[19],idx,format:input.outputTexture.format};
    const tx=t=>t.createView(),buf=b=>({buffer:b});
@@ -203,13 +206,14 @@ export async function runR218SolarFirstExposureGpu(){
    return result;
   };
   const renderN=async(n=1)=>{
-   await renderer.prepare(scene);const goal=renderer.frame_count+n,end=performance.now()+45000;
-   while(renderer.frame_count<goal){renderer.render(view);await new Promise(r=>setTimeout(r,3));check(performance.now()<end,"frame deadline");}
-   await dev.queue.onSubmittedWorkDone();check(!errs.length,"GPU validation: "+errs.join(";"));
+   await renderer.prepare(scene);const goal=renderer.frame_count+n,end=performance.now()+45000;let attempts=0,deferred=0;
+   while(renderer.frame_count<goal){const old=renderer.frame_count;attempts++;renderer.render(view);if(renderer.frame_count===old)deferred++;await new Promise(r=>setTimeout(r,3));check(performance.now()<end,"frame deadline");}
+   await dev.queue.onSubmittedWorkDone();check(!errs.length,"GPU validation: "+errs.join(";"));return {attempts,deferred,accepted:n};
   };
   const take=async(force=false,stale=false)=>{
    capture=true;reset=force;inject=stale;route=null;
-   try{await renderN();check(route,"actual solar temporal input unavailable "+JSON.stringify(lastOwner));
+   try{const admission=await renderN();check(route,"actual solar temporal input unavailable "+JSON.stringify(lastOwner));route.admission=admission;
+    if(giEnabled)route.gi=renderer.globalIlluminationEvidence(scene);
     const products=[...renderer.viewStates.values()].at(-1).surface.lastProducts;
     const terms=products?.deferredLightingAudit?.lightingTerms;
     check(terms?.buffer&&terms.width===W&&terms.height===H,"real lighting terms unavailable");
@@ -231,6 +235,18 @@ export async function runR218SolarFirstExposureGpu(){
    A();await renderN(warm);if(beforeEvent)await beforeEvent();B();if(stop)await renderN();const c=await take(true);
    const r=analyze(name,a,b,c);r.prior=a.route;r.F1=analyze(name,a,f1,f1);r.F2=analyze(name,a,f2,f2);return r;
   };
+  if(giEnabled){
+    let ready=false;for(let k=0;k<240;k++){const w=renderer.worldStates.get(scene)?.worldQuery?.currentSnapshot,e=renderer.globalIlluminationEvidence(scene);if(w?.coverageMaterials&&w.fullMaterials&&w.inlineReady&&e.worldReady&&e.worldUpdates>0){ready=true;break;}await renderN();}
+    check(ready,"actual GI and MASK query material warmup unavailable");
+    const inPlace=await pair("gb-in-place-publication",()=>glassmat.attenuation_color.set(1,.02,.04),()=>glassmat.attenuation_color.set(1,.65,.35));
+    const evidence={ok:true,giEnabled,inPlace,gpuErrors:errs};console.log("R1.12 GI MASK optical F0 "+JSON.stringify(evidence));
+    const frames=[inPlace.prior,inPlace.actualF0,inPlace.F1.actualF0,inPlace.F2.actualF0];
+    check(frames[0].world.coverage&&frames[0].world.full&&frames[0].gi.worldReady,"GI/MASK real prior routes absent");
+    check(frames[1].opticsEpoch>frames[0].opticsEpoch&&frames.slice(1).every(q=>q.opticsEpoch===frames[1].opticsEpoch),"actual F0 optics epoch not published");
+    check(inPlace.gbOnly>0&&inPlace.rawTintChanged>0&&inPlace.groups.gbOnly?.maskGt32===0,"actual in-place RGB optical event mismatch");
+    check(frames.slice(1).every(q=>q.world?.sameCommand&&q.world.coverage&&q.world.full&&q.world.coverageLeaseCurrent&&q.world.fullLeaseCurrent&&q.gi.worldReady),"same-frame GI/MASK evaluator lost on optical value-only publication "+JSON.stringify(frames.map(q=>({world:q.world,gi:q.gi,admission:q.admission}))));
+    return evidence;
+  }
   const reports=[];
   reports.push(await pair("mover",()=>mover.position.set(2.6,1.2,-.8),()=>mover.position.set(.2,1.2,-.5)));
   const inPlace=await pair("gb-in-place-publication",()=>glassmat.attenuation_color.set(1,.02,.04),()=>glassmat.attenuation_color.set(1,.65,.35));
@@ -259,7 +275,16 @@ export async function runR218SolarFirstExposureGpu(){
   check(reports.every(r=>Object.values(r.groups).every(g=>g.consumed>0)),"actual deferred consumption absent "+JSON.stringify(reports));
   check(injected.groups.firstRevealUnknown?.maskGt32===0&&injected.groups.firstRevealUnknown?.rgbHistoryMax<=2/255&&injected.groups.firstRevealUnknown?.nonUnitWeight===0,"injected stale history accepted by first reveal "+JSON.stringify(injected));
   const remapOk=r=>[r.prior,r.actualF0,r.resetF0,r.F1.actualF0,r.F2.actualF0].every(q=>q.materialAudit?.rows.length>0&&q.materialAudit.rows.every(x=>x.query.id===x.current.id&&x.query.slot===x.current.slot));
-  check(remapOk(reports[1])&&remapOk(gbColored),"actual material slot/identity remap lost "+JSON.stringify([reports[1],gbColored]));
+  check(remapOk(reports[1])&&remapOk(gbColored)&&remapOk(inPlace),"actual material slot/identity remap lost "+JSON.stringify([reports[1],gbColored,inPlace]));
+  const opticalFrames=[inPlace.prior,inPlace.actualF0,inPlace.F1.actualF0,inPlace.F2.actualF0];
+  const glassRows=opticalFrames.map(q=>q.materialAudit.rows.find(x=>x.query.id===4));
+  check(glassRows.every(x=>x?.query.slot===glassRows[0].query.slot),"in-place edit replaced the material slot");
+  check(opticalFrames[1].opticsEpoch>opticalFrames[0].opticsEpoch&&opticalFrames.slice(1).every(q=>q.opticsEpoch===opticalFrames[1].opticsEpoch),"in-place optical epoch not committed exactly before F0 "+JSON.stringify(opticalFrames));
+  for(let i=1;i<opticalFrames.length;i++){
+    const q=opticalFrames[i],opt=q.materialAudit.optics.find(x=>x.slot===glassRows[i].query.slot);
+    check(opt&&Math.abs(opt.sigma[1]+Math.log(.65)/.18)<1e-5&&Math.abs(opt.sigma[2]+Math.log(.35)/.18)<1e-5,"accepted in-place frame consumed stale GPU sigma");
+  }
+  check(inPlace.gbOnly>0&&inPlace.rawTintChanged>0&&inPlace.groups.gbOnly?.rgbHistoryMax<=2/255&&inPlace.groups.gbOnly?.maskGt32===0&&inPlace.stableNonreset>0&&inPlace.identityDepthMismatch===0&&inPlace.rawMismatch===0,"in-place actual optical F0 mismatch "+JSON.stringify(inPlace));
   for(const [r,g,b] of [[reports[1],.65,.35],[gbColored,.35,.25]]){const q=r.actualF0.materialAudit;const glass=q.rows.find(x=>x.query.id===4);const opt=q.optics.find(x=>x.slot===glass.query.slot);check(opt&&Math.abs(opt.sigma[1]+Math.log(g)/.18)<1e-5&&Math.abs(opt.sigma[2]+Math.log(b)/.18)<1e-5,"actual optical coefficients do not match authored G/B");}
   check(moverSlow.brightToDark>0&&moverSlow.darkToBright>0&&moverSlow.groups.brightToDark.maskGt32===0&&moverSlow.groups.darkToBright.maskGt32===0,"1x actual motion control failed "+JSON.stringify(moverSlow));
   check(gbColored.gbOnly>0&&gbColored.rawTintedNow>0&&gbColored.groups.gbOnly?.rgbHistoryMax<=2/255&&gbColored.groups.gbOnly?.maskGt32===0,"real colored optical event unresolved "+JSON.stringify(gbColored));
@@ -267,3 +292,5 @@ export async function runR218SolarFirstExposureGpu(){
   return {ok:true,phase:PHASE,reports,moverSlow,inPlace,gbColored,injected,rodStable,gpuErrors:errs};
  }finally{setLightingTermsCapture(false);out?.destroy();outRef?.destroy();refMask?.destroy();for(const b of refBuffers.values())b.destroy();cfg?.destroy();target?.destroy();await renderer.shutdown();}
 }
+
+export function runR218SameSlotOpticsGiGpu(){return runR218SolarFirstExposureGpu({giEnabled:true});}
