@@ -477,6 +477,7 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
       hasMask: false,
       identity: 42,
       revision: 9,
+      opticsRevision:9,
       queryMaterialRevision:9,
       giContentRevision: 9,
       retainGiResources: () => ({ valid: true, isCurrent: () => true, release: () => {}, publication: { materialSlotCount: 1 } }),

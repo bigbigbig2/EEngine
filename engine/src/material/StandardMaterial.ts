@@ -12,6 +12,7 @@ import type { AppearanceMaterialDefinition } from "./AppearanceMaterialDefinitio
 import { AppearanceRuntimeInputs } from "./AppearanceRuntimeInputs.js";
 import { ChangeSignal } from "../core/Signal.js";
 import { materialCoverageMode } from "./CanonicalMaterial.js";
+import { notifyNativeMaterialValue } from "./NativeMaterialMutation.js";
 
 function refOrDeepEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -170,8 +171,8 @@ export class StandardMaterial extends Material {
     super();
     let coverage = materialCoverageMode(this);
     let windAnimated = isMaterialWindAnimated(this);
-    const changed = () => {
-      this.onChanged.send1(this);
+    const onValueChanged=(opticalValueOnly:boolean)=>{
+      notifyNativeMaterialValue(this,opticalValueOnly,()=>this.onChanged.send1(this));
       const next = materialCoverageMode(this);
       const nextWind = isMaterialWindAnimated(this);
       if (next !== coverage || nextWind !== windAnimated) {
@@ -180,6 +181,8 @@ export class StandardMaterial extends Material {
         this.onStructureChanged.send1(this);
       }
     };
+    const changed=()=>onValueChanged(false);
+    const opticalChanged=()=>onValueChanged(true);
     // Install once on authored fields, preserving direct assignment semantics.
     // Stable rendering observes this signal, never a full numeric snapshot.
     const resources = new Set([
@@ -228,17 +231,20 @@ export class StandardMaterial extends Material {
       let value = observeArray(this[key]) as this[typeof key];
       const signal = (entry: typeof value): ChangeSignal | undefined =>
         entry instanceof Color || entry instanceof LinearModifier ? entry.onChanged : undefined;
-      signal(value)?.add(changed);
+      // These authored values are consumed only by the optical lighting record,
+      // not the Native appearance parameters, route selection, or geometry.
+      const notify=key==="attenuation_color"||key==="attenuation_distance"?opticalChanged:changed;
+      signal(value)?.add(notify);
       Object.defineProperty(this, key, {
         enumerable: true,
         configurable: false,
         get: () => value,
         set: (next: typeof value) => {
           if (!Object.is(next, value)) {
-            signal(value)?.remove(changed);
+            signal(value)?.remove(notify);
             value = observeArray(next) as this[typeof key];
-            signal(value)?.add(changed);
-            changed();
+            signal(value)?.add(notify);
+            notify();
             if (
               resources.has(String(key)) ||
               String(key).startsWith("texture_") ||

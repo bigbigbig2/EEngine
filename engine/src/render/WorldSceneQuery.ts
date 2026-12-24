@@ -765,7 +765,7 @@ export class WorldSceneQuery {
     const native = input.runtime.nativeMaterials;
     const pub = native?.publication;
     const opticsIdentity = native?.identity ?? -1;
-    const opticsRevision = native?.revision ?? 0;
+    const opticsRevision=native?.opticsRevision??0;
     // A newly published material directory can move every handle even when
     // the scene's geometry/lifetimes are unchanged. Try a proven same-command
     // remap instead of sampling an old compact snapshot with new optics.

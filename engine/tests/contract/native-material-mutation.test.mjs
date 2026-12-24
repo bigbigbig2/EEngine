@@ -38,3 +38,17 @@ test("shared authored components, replacement, numeric inputs and detachment not
   shared.a = 0.2;
   assert.deepEqual([first, second], [5, 2]);
 });
+
+// Cause is internal and exact, including nested general edits from a listener.
+test("native optical value notification never tags unrelated or nested edits",()=>{
+  const material=new StandardMaterial(),observed=[];
+  let nested=false;
+  material.onChanged.add(()=>{if(nested){nested=false;material.roughness_factor=.31;}});
+  const detach=observeNativeMaterial(material,only=>observed.push(only));
+  material.attenuation_color.set(1,.4,.2);
+  material.attenuation_distance=.6;
+  material.diffuse_color.r=.3;
+  nested=true;material.attenuation_color.g=.35;
+  assert.deepEqual(observed,[true,true,false,false,true]);
+  detach();material.attenuation_color.g=.36;assert.equal(observed.length,5);
+});

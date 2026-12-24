@@ -221,6 +221,9 @@ interface Snapshot {
   readonly vsmFilter: VsmFilterMode;
   readonly ambientOcclusion: AmbientOcclusionConsumer;
   readonly revision: number;
+  /** Ordered optical content can advance without a new appearance/PSO directory. */
+  readonly opticsRevision:number;
+  readonly opticalPatches?:readonly Readonly<{slot:number;row:Uint32Array}>[];
   /** Independently exact content identity of the Native hit/coverage evaluator. */
   readonly queryMaterialRevision:number;
   readonly giContentRevision: number;
@@ -273,7 +276,7 @@ export class GpuNativeMaterialScene {
       throw new Error("Surface diagnostics require a live frame boundary");
     if (enabled !== this.surfaceDiagnostic) {
       this.surfaceDiagnostic = enabled;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
   private static nextIdentity = 1;
@@ -293,31 +296,31 @@ export class GpuNativeMaterialScene {
   setCloudProfile(enabled: boolean): void {
     if (enabled !== this.clouds) {
       this.clouds = enabled;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
   setFogProfile(enabled: boolean): void {
     if (enabled !== this.fog) {
       this.fog = enabled;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
   setSurfaceWeatherProfile(enabled: boolean): void {
     if (enabled !== this.surfaceWeather) {
       this.surfaceWeather = enabled;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
   setHasImpostorsProfile(enabled: boolean): void {
     if (enabled !== this.hasImpostors) {
       this.hasImpostors = enabled;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
   setLocalLights(enabled: boolean): void {
     if (enabled !== this.localLights) {
       this.localLights = enabled;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
   private active: Snapshot | null = null;
@@ -362,12 +365,15 @@ export class GpuNativeMaterialScene {
     };
   }
   private nextRevision = 1;
+  private nextOpticsRevision=1;
   private giContentVersion = 1;
   private dirty = true;
   // Only actual transparent lighting rows forbid old-value optical fallback.
   // Ordinary material/PSO refresh retains its existing async contract.
   private readonly observedTransparentLighting=new Set<number>();
   private readonly staleTransparentLighting=new Set<number>();
+  private onlyFastOpticalChanges=false;
+  private markFullDirty():void{this.dirty=true;this.onlyFastOpticalChanges=false;}
   private reflections: SssrProfile = "off";
   private vsmFilter: VsmFilterMode = "stable-pcf";
   private ambientOcclusion: AmbientOcclusionConsumer = "scalar";
@@ -452,12 +458,17 @@ export class GpuNativeMaterialScene {
     try {
       const changed = () => {
         this.giContentVersion++;
-        this.dirty = true;
+        this.markFullDirty();
       };
       for(let index=0;index<materialSources.length;index++){
         const source=materialSources[index]!;
-        this.detachMutations.push(observeNativeMaterial(source.material,()=>{
-          changed();
+        this.detachMutations.push(observeNativeMaterial(source.material,(opticalValueOnly)=>{
+          if(opticalValueOnly&&this.materialProfiles[index]!.transparent&&this.active?.ready&&!this.active.bootstrap&&
+            this.refresh===undefined&&this.candidateTask===undefined&&!this.upgrading){
+            const exactPending=this.dirty?this.onlyFastOpticalChanges:
+              (this.candidate===null||this.hasCurrentLightingOnlySwitch());
+            this.giContentVersion++;this.dirty=true;this.onlyFastOpticalChanges=exactPending;
+          }else changed();
           if(this.materialProfiles[index]!.transparent){
             this.observedTransparentLighting.add(index);
             this.reconcileTransparentLighting(index,this.active);
@@ -533,6 +544,10 @@ export class GpuNativeMaterialScene {
 
   get revision(): number {
     return (this.prepared ?? this.candidate ?? this.active)?.revision ?? 0;
+  }
+
+  get opticsRevision():number {
+    return (this.prepared??this.candidate??this.active)?.opticsRevision??0;
   }
 
   get queryMaterialRevision():number {
@@ -1097,7 +1112,7 @@ export class GpuNativeMaterialScene {
     }
     if (this.reflections !== profile) {
       this.reflections = profile;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
 
@@ -1107,7 +1122,7 @@ export class GpuNativeMaterialScene {
     }
     if (this.ambientOcclusion !== profile) {
       this.ambientOcclusion = profile;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
   get ambientOcclusionProfile(): AmbientOcclusionConsumer {
@@ -1120,7 +1135,7 @@ export class GpuNativeMaterialScene {
     }
     if (this.vsmFilter !== mode) {
       this.vsmFilter = mode;
-      this.dirty = true;
+      this.markFullDirty();
     }
   }
 
@@ -1223,6 +1238,50 @@ export class GpuNativeMaterialScene {
     return this.upgradeError;
   }
 
+  private discardCandidate():void{
+    if(this.candidate!==null&&this.candidate.publication!==this.active?.publication)this.candidate.publication.abort();
+  }
+
+  /** Value-only optical animation cannot chase an async PSO task forever.
+   * Only the exact attenuation notification is allowed here; any other change
+   * invalidates the proof and retains normal budgeted preparation. The exact
+   * current row is written only by the first world's existing frame command,
+   * before its optical consumers. The previous submitted command retains queue
+   * ordering, and an aborted command drops the staged copies. */
+  private tryPrepareImmediateLightingValues():boolean {
+    const active=this.active;
+    if(!this.onlyFastOpticalChanges||active===null||active.bootstrap||!active.ready||
+      this.refresh!==undefined||this.candidateTask!==undefined||
+      (this.candidate!==null&&!this.hasCurrentLightingOnlySwitch()))return false;
+    const sources=active.sources.slice(),lightingRecords=active.lightingRecords.slice();
+    const patches:{slot:number;row:Uint32Array}[]=[];
+    for(const index of this.observedTransparentLighting){
+      const source=this.materialSources[index],captured=active.sources[index],old=active.lightingRecords[index];
+      if(!source||!captured||!old||!this.materialProfiles[index]!.transparent)return false;
+      const lighting=nativeMaterialLightingRecord(source,this.materialProfiles[index]!,captured.program);
+      const row=packNativeLightingRecord(lighting);
+      if(sameNativeLightingRecord(row,old))continue;
+      // Attenuation edits may change absorption only. Any other actual physical
+      // word change is a failed narrow proof and must use the full publisher.
+      if(!row.subarray(3).every((word,i)=>word===old[i+3]))return false;
+      // Main/coverage material data and its value revision are unchanged.
+      sources[index]={...captured,...lighting};
+      lightingRecords[index]=row;patches.push({slot:captured.materialSlot,row});
+    }
+    if(patches.length===0){
+      this.discardCandidate();this.candidate=null;this.dirty=false;this.onlyFastOpticalChanges=false;
+      this.reconcileCommittedLighting(active);return true;
+    }
+    if(active.publication.shadowOpticsBuffer===null)return false;
+    // Do not invalidate the VSM/GraphKey by inventing a new immutable
+    // appearance directory for an absorption-only change.
+    const next:Snapshot={...active,opticsRevision:this.nextOpticsRevision++,opticalPatches:patches,
+      giContentRevision:this.giContentVersion*2+1,lightingOnlyBaseRevision:active.revision,
+      sources,lightingRecords,ready:true};
+    this.discardCandidate();this.candidate=next;this.dirty=false;this.onlyFastOpticalChanges=false;
+    return true;
+  }
+
   /** No GPU work/control readback. A not-yet-ready candidate defers the entire tick. */
   canPrepareFrame(allowFullUpgrade = true): boolean {
     if (this.error !== undefined) {
@@ -1233,7 +1292,7 @@ export class GpuNativeMaterialScene {
     }
     if (this.active!.bootstrap) {
       if (this.dirty && this.candidate !== null) {
-        this.candidate.publication.abort();
+        this.discardCandidate();
         this.candidate = null;
       }
       if (this.upgrade?.ready) {
@@ -1252,6 +1311,7 @@ export class GpuNativeMaterialScene {
       }
       return true;
     }
+    if(this.dirty&&this.tryPrepareImmediateLightingValues())return true;
     const current = this.candidate ?? this.active!;
     const reflectionMismatch =
       (this.reflections === "off") !== (current.reflections === "off") &&
@@ -1273,9 +1333,9 @@ export class GpuNativeMaterialScene {
       return !structuralMismatch&&!staleLighting;
     }
     const next = this.snapshot(this.candidate ?? this.active!);
-    this.dirty = false;
+    this.dirty = false;this.onlyFastOpticalChanges=false;
     if (next !== this.candidate && next !== this.active) {
-      this.candidate?.publication.abort();
+      this.discardCandidate();
       this.candidate = next;
       const task = Promise.all([next.publication.ready, this.prepareRasterPrograms(next)]).then(
         () => {
@@ -1488,7 +1548,7 @@ export class GpuNativeMaterialScene {
         builtSnapshot.publication.abort();
         throw new Error("Native material scene stopped during hot-swap");
       }
-      this.candidate?.publication.abort();
+      this.discardCandidate();
       builtSnapshot.ready = true;
       this.candidate = builtSnapshot;
       if (bootstrap && this.upgrade) {
@@ -1517,7 +1577,7 @@ export class GpuNativeMaterialScene {
 
   private async refreshSnapshot(): Promise<void> {
     let snapshot: Snapshot | undefined;
-    this.dirty = false;
+    this.dirty = false;this.onlyFastOpticalChanges=false;
     const refreshScope: CompilationScope = {
       caller: "GpuNativeMaterialScene.refresh",
       phase: "material-upgrade",
@@ -1541,7 +1601,7 @@ export class GpuNativeMaterialScene {
       if (this.stopped || this.dirty) {
         return;
       }
-      this.candidate?.publication.abort();
+      this.discardCandidate();
       snapshot.ready = true;
       this.candidate = snapshot;
     } catch (error) {
@@ -1574,7 +1634,7 @@ export class GpuNativeMaterialScene {
       return;
     }
     this.upgrading = true;
-    this.dirty = false;
+    this.dirty = false;this.onlyFastOpticalChanges=false;
     const upgradeScope: CompilationScope = {
       caller: "GpuNativeMaterialScene.fullUpgrade",
       phase: "material-upgrade",
@@ -1684,14 +1744,20 @@ export class GpuNativeMaterialScene {
     if(selected===this.active&&!selected.bootstrap&&this.staleTransparentLighting.size>0){
       throw new Error("Native frame cannot consume a stale transparent lighting record");
     }
+    const opticalUpdate=selected!==this.active&&selected.publication===this.active?.publication;
+    if(opticalUpdate){
+      const destination=selected.publication.shadowOpticsBuffer;
+      if(!destination||!selected.opticalPatches)throw new Error("Optical transaction has no exact update row");
+      command.uploadRegions(selected.opticalPatches.map(({slot,row})=>({destination,destinationOffset:slot*48,bytes:new Uint8Array(row.buffer,row.byteOffset,row.byteLength)})));
+    }
     this.prepared = selected;
     this.preparedCommand = command;
     const changed = selected !== this.active;
     command.onFinished.addOne(() => {
       if (selected !== this.active) {
-        selected.publication.commit();
+        if(!opticalUpdate)selected.publication.commit();
         const previous = this.active;
-        if (previous !== null) {
+        if (previous !== null&&!opticalUpdate) {
           this.retiring.add(previous);
           void previous.publication.retire(this.lastCompletion).then(
             () => this.retiring.delete(previous),
@@ -2526,6 +2592,7 @@ export class GpuNativeMaterialScene {
     return {
       bootstrap,
       revision,
+      opticsRevision:this.nextOpticsRevision++,
       queryMaterialRevision:sameQueryEvaluator?previous!.queryMaterialRevision:revision,
       giContentRevision: this.giContentVersion * 2 + (bootstrap ? 0 : 1),
       surfaceDiagnostic: this.surfaceDiagnostic,
@@ -2799,10 +2866,10 @@ export class GpuNativeMaterialScene {
     if (this.error === undefined) {
       return;
     }
-    this.candidate?.publication.abort();
+    this.discardCandidate();
     this.candidate = null;
     this.error = undefined;
-    this.dirty = true;
+    this.markFullDirty();
   }
 
   private async prepareRasterProfile(snapshot: Snapshot): Promise<void> {
@@ -2835,23 +2902,18 @@ export class GpuNativeMaterialScene {
     retiringBytes: number;
     stagingBytes: number;
   }> {
-    const residentBytes =
-      (this.active?.publication.allocatedBytes ?? 0) + (this.products?.physicalBytes ?? 0);
-    const stagingBytes =
-      (this.candidate?.publication.allocatedBytes ?? 0) +
-      (this.upgrade?.publication.allocatedBytes ?? 0) +
-      (this.refreshingSnapshot?.publication.allocatedBytes ?? 0);
-    let retiringBytes = [...this.retiring].reduce(
-      (bytes, snapshot) => bytes + snapshot.publication.allocatedBytes,
-      0
-    );
-    // A raster retirement fence may complete before the last query consumer.
-    // Such snapshots have left `retiring` but still own physical GPU buffers.
-    for (const snapshot of this.querySnapshots.keys()) {
-      if (snapshot !== this.active && snapshot !== this.candidate && !this.retiring.has(snapshot)) {
-        retiringBytes += snapshot.publication.allocatedBytes;
-      }
-    }
+    const seen=new Set<GpuNativeMaterialPublication>();
+    const account=(snapshot:Snapshot|null|undefined):number=>{
+      const pub=snapshot?.publication;
+      if(!pub||seen.has(pub))return 0;seen.add(pub);return pub.allocatedBytes;
+    };
+    const residentBytes=account(this.active)+(this.products?.physicalBytes??0);
+    const stagingBytes=account(this.candidate)+account(this.upgrade)+account(this.refreshingSnapshot);
+    let retiringBytes=0;
+    for(const snapshot of this.retiring)retiringBytes+=account(snapshot);
+    // A logical optical transaction may share the same physical publication.
+    // An evaluator lease still pins the underlying owner, counted once.
+    for(const snapshot of this.querySnapshots.keys())retiringBytes+=account(snapshot);
     return {
       allocatedBytes: residentBytes + stagingBytes + retiringBytes,
       residentBytes,

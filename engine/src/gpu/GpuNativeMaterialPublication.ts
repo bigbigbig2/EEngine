@@ -292,7 +292,9 @@ export class GpuNativeMaterialPublication {
   readonly rasterDirectory: GPUBuffer;
   readonly vtFeedbackTable: GPUBuffer;
   readonly hasVtFeedback: boolean;
-  /** Per-material optics and surface summary (48 B/slot); no geometry coverage payload. */
+  /** Per-material optics/surface summary (48 B/slot). The Native scene may
+   * publish an exact absorption-only row through an ordered frame command;
+   * appearance/evaluator constants and programs remain immutable. */
   readonly shadowOpticsBuffer: GPUBuffer | null;
   readonly hasTransparentShadowOptics: boolean;
   readonly materialSlotCount: number;
@@ -888,7 +890,7 @@ export class GpuNativeMaterialPublication {
         this.shadowOpticsBuffer = device.createBuffer({
           label: "Native/shadow optics (GiCwbvh8ShadowOptics)",
           size: opticsBytes,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
           mappedAtCreation: true
         });
         buffers.push(this.shadowOpticsBuffer);
