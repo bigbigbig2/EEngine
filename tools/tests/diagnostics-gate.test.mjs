@@ -13,6 +13,7 @@ import { DECISION_PROTOCOL, dualVerdict, evaluateMetrics } from "../diagnostics/
 import { coverageDecision, EVIDENCE_PROTOCOL, productPlan } from "../diagnostics/lib/product-coverage.mjs";
 import { core8PassEvidence } from "../diagnostics/m5-physical-gates.mjs";
 import { benchPlan, inspectScene } from "../diagnostics/bench.mjs";
+import { flagshipFixture } from "./helpers/flagship-fixture.mjs";
 import { CACHE_PROTOCOL, canonicalKey, sourceKey } from "../diagnostics/lib/reference-cache.mjs";
 import { canonicalJson, contentHash } from "../../engine/tools/asset-compiler-store.mjs";
 import { writeReleaseLocators } from "../../engine/src/assets/ReleaseLocator.ts";
@@ -55,30 +56,17 @@ test("bench doctor separates file readiness, stale configuration, missing pages 
     assert.equal(ready.reference, "MISSING");
     const refDir = join(repo, ".local/validation/references/classroom/original");
     mkdirSync(refDir, { recursive: true });
-    const srcId = { sourceHash: "a".repeat(64), externalFiles: [], camera: "renderCam", lighting: "l", time: 0, quality: { s: 128 }, blender: "5.3.0" };
-    const canId = { sceneHash: "b".repeat(64), cameraHash: "c".repeat(64), blender: "5.3.0" };
-    writeFileSync(join(refDir, "source_linear.f32"), Buffer.alloc(12));
-    writeFileSync(join(refDir, "manifest.json"), JSON.stringify({
-      protocol: CACHE_PROTOCOL,
-      source: srcId,
-      linearKey: sourceKey(srcId),
-      canonical: canId,
-      canonicalKey: canonicalKey(canId),
-      outputs: { "source_linear.f32": { bytes: 12, sha256: "0".repeat(64) } },
-      verified: true
-    }));
+    const fixture = flagshipFixture(refDir, { infoPath: join(dir, "scene-info.json"), snapshotPath: join(refDir, "source-snapshot.json") });
     assert.equal(inspect().reference, "READY");
-    writeFileSync(join(refDir, "source_linear.f32"), Buffer.alloc(4));
+    const output = join(refDir, "source_linear.f32");
+    const original = readFileSync(output);
+    const sameLength = Buffer.from(original); sameLength[0] ^= 1;
+    writeFileSync(output, sameLength);
+    assert.equal(inspect().reference, "INVALID", "same-length corruption must not be READY");
+    writeFileSync(output, Buffer.alloc(4));
     assert.equal(inspect().reference, "INVALID");
-    writeFileSync(join(refDir, "manifest.json"), JSON.stringify({
-      protocol: CACHE_PROTOCOL,
-      source: srcId,
-      linearKey: "stale",
-      canonical: canId,
-      canonicalKey: canonicalKey(canId),
-      outputs: { "source_linear.f32": { bytes: 4, sha256: "0".repeat(64) } },
-      verified: true
-    }));
+    writeFileSync(output, original);
+    writeFileSync(join(refDir, "manifest.json"), JSON.stringify({ ...fixture.manifest, linearKey: "stale" }));
     assert.equal(inspect().reference, "STALE");
     assert.equal(inspect({ inputHash: "wrong" }).files, "STALE");
     bytes[0] ^= 1;
