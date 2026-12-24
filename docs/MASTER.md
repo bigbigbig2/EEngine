@@ -30,6 +30,8 @@ R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡�
 
 ## 当前交接
 
+- **R0.30 原件捕获与评分事务**。此前 C 的 canvas/display state 未进入绑定，离线 CLI 即使遇到已签名辅助文件同长度改写仍报 VALID。现捕获先写完四份原件再签、比较入口核全部已绑定文件；保留旧两文件身份而不重签、不改 Cycles 生成器。`.local/validation/R0.30/live-artifacts-before.log` 负控失败、`live-artifacts-after.json` 点名 CPU 23/23。JOD 可走 CUDA，capture 外层 GPU 锁现持有至评分完成。Lone Monk 原尺寸 1440×1080 / 32 帧短轨迹已于 `f597de32` 实机记录：`.local/validation/short-bench/quick-1798120149057.json`，实际工作树差异哈希相符、32 帧逐帧机位匹配、临时文件释放；末帧代理仅 TRACKED_BASELINE，归因 unmatched。待三座静态 C 当前实现采集及集中复核，不签 R0。
+
 - **R0.30 相机像素身份反例及修复**。原方向点积阈值可使完整 32 帧微移/停止轨迹冻结在首帧仍被验收，且不检滚转或 view 平移。以 0.25 px 步进的四分之一（0.0625 px）核实际完帧相机中心及四角投影，静态 C 与运动段共用身份谓词，此为机位校验、非画质阈值。`.local/validation/R0.30/pose-pixel-negative-before-dot.json` 原负控 21 通过/1 失败，`pose-pixel-after.json` 两个点名测试 42/42 通过；`pose-pixel-replay.json` 三座静态 manifest/已绑定 C 原件哈希及机位复核通过，Classroom、Barcelona 两份既有 32 帧实录均逐帧匹配，冻结反例各仅帧 0 通过。保留原捕获 HEAD/dirtyHash；辅助 canvas/display state 仅于复核时记录哈希，未冒充原捕获绑定；没有重新采集 GPU 数据或签发阶段。
 
 - **R0.30 Barcelona 原包核对**。官网 ZIP 与本地原包 SHA-256 相同（`0a85bf512329f1780563069512b934d679a6c543eeb1a4ec4f60cddeab706697`）。`barcelona-image-users.json` 证明缺失的 `water bump.jpg` 只被零使用者的旧 `ImageTexture` 引用，实际水材质使用原包已有的 `water-raindrop.jpg`。`barcelona-dependency-controls.log` 核实原水图进入依赖，故意使原水图缺失仍失败。保留源 .blend，未替换贴图。参考生成脚本变更后，先重跑 Barcelona、Lone Monk，再重签 Classroom 的生成器身份。

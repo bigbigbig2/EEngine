@@ -137,6 +137,41 @@ test("R0.22: actual A/B/C CLI validates content, frame, camera and display befor
   writeFileSync(join(directory, "controls.json"), JSON.stringify({ protocol: "eengine-r022-cpu-controls-v1", gpuRuns: 0, outcomes }, null, 2));
 });
 
+
+test("R0.30: live A/B/C reader checks every bound capture artifact, not only scored pixels", () => {
+  const directory = mkdtempSync(join(tmpdir(), "ee-r030-live-artifacts-"));
+  try {
+    const fixture = flagshipFixture(directory);
+    const canvas = join(directory, "live_canvas.png");
+    const state = join(directory, "live_display_state.json");
+    writeFileSync(canvas, encodePng(16, 16, new Uint8Array(16 * 16 * 4).fill(128)));
+    writeFileSync(state, JSON.stringify({ viewFrame: fixture.meta.viewFrame }));
+    const meta = fixture.readMeta();
+    meta.outputs["live_canvas.png"] = referenceFile(canvas);
+    meta.outputs["live_display_state.json"] = referenceFile(state);
+    fixture.resealLive(meta);
+    const python = auditPython();
+    const verify = (expected) => {
+      const run = spawnSync(python.exe, [join(ROOT, "tools/diagnostics/compare-flagship-abc.py"), "--scene", fixture.sceneId,
+        "--ref-dir", directory, "--live-f32", fixture.liveF32, "--live-png", fixture.livePng, "--out-dir", join(directory, "report"), "--cpu-metrics", "--validate-only"],
+      { cwd: ROOT, env: python.env, encoding: "utf8", timeout: 10000 });
+      assert.equal(run.error, undefined);
+      assert.equal(JSON.parse(run.stdout).status, expected, run.stdout + run.stderr);
+      assert.equal(run.status, expected === "VALID" ? 0 : 2);
+    };
+    verify("VALID");
+    for (const file of [state, canvas]) {
+      const original = readFileSync(file);
+      const mutated = Buffer.from(original);
+      mutated[mutated.length - 1] ^= 1;
+      try {
+        writeFileSync(file, mutated);
+        verify("INVALID");
+      } finally { writeFileSync(file, original); }
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("R0.22: installed CPU FLIP returns scalar zero for identical images and correct known distributions", () => {
   const python = auditPython();
   const code = [

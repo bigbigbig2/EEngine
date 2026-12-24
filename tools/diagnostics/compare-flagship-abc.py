@@ -28,7 +28,7 @@ if os.path.isdir(SITE_DIR) and SITE_DIR not in sys.path:
 import cv2
 import numpy as np
 
-from lib.flagship_contract import validate_comparison
+from lib.flagship_contract import validate_comparison, verify_outputs
 
 flip = None
 torch = None
@@ -162,8 +162,14 @@ def main():
     p.add_argument("--cpu-metrics", action="store_true")
     args = p.parse_args()
 
-    manifest, live_meta = validate_comparison(args.scene, args.ref_dir, args.live_f32, args.live_png,
-                                              args.live_meta or os.path.join(os.path.dirname(args.live_f32), "live_meta.json"))
+    meta_path = args.live_meta or os.path.join(os.path.dirname(args.live_f32), "live_meta.json")
+    manifest, live_meta = validate_comparison(args.scene, args.ref_dir, args.live_f32, args.live_png, meta_path)
+    # The shared reference producer validates the two scored planes. Any additional
+    # committed live artifacts are part of the same capture and must also verify.
+    auxiliary = {name: record for name, record in live_meta["outputs"].items()
+                 if name not in ("live_linear.f32", "live_engine_display.png")}
+    if auxiliary:
+        verify_outputs(os.path.dirname(meta_path), auxiliary, list(auxiliary))
     if args.validate_only:
         print(json.dumps({"status": "VALID", "sceneId": args.scene, "resolution": manifest["resolution"], "captureKey": live_meta["captureKey"]}))
         return

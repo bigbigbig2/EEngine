@@ -172,47 +172,51 @@ try {
       const dispPath = join(outDir, "live_engine_display.png");
       writeFileSync(dispPath, encodePng(w, h, rgba));
       if (JSON.stringify(sourceIdentity(REPO_ROOT)) !== JSON.stringify(implementation)) throw new Error("source changed during live capture");
+      const displayStatePath = join(outDir, "live_display_state.json");
+      writeFileSync(displayStatePath, JSON.stringify(displayState, null, 2) + "\n");
       const capMeta = flagshipLiveMeta({ sceneId: id, reference, camera: activeCam, actual, signal: physSig,
         displayTransform: engineView.info, implementation, sampling: { settleFrames: settle, dt: 1 / 60 },
-        outputs: { "live_linear.f32": referenceFile(f32Path), "live_engine_display.png": referenceFile(dispPath) } });
+        outputs: { "live_linear.f32": referenceFile(f32Path), "live_engine_display.png": referenceFile(dispPath),
+          "live_canvas.png": referenceFile(join(outDir, "live_canvas.png")), "live_display_state.json": referenceFile(displayStatePath) } });
       writeFileSync(join(outDir, "live_meta.json"), JSON.stringify(capMeta, null, 2) + "\n");
-      writeFileSync(join(outDir, "live_display_state.json"), JSON.stringify(displayState, null, 2) + "\n");
       captured.push({ id, outDir, f32Path, dispPath, w, h });
       console.log(`[live-c] Captured ${id} ${w}x${h} viewFrame=${actual.viewFrame}`);
     } finally {
       await session.close();
     }
   }
+
+  // JOD evaluation may use CUDA. Keep the same device lock through the entire
+  // capture/score transaction, including the Python child process.
+  if (values["run-parity"] && pythonExe && existsSync(pythonExe)) {
+    const results = [];
+    for (const item of captured) {
+      const refDir = resolve(referenceRoot, item.id, "original");
+      const r = spawnSync(
+        pythonExe,
+        [
+          resolve(REPO_ROOT, "tools/diagnostics/compare-flagship-abc.py"),
+          "--scene",
+          item.id,
+          "--ref-dir",
+          refDir,
+          "--live-f32",
+          item.f32Path,
+          "--live-png",
+          item.dispPath,
+          "--out-dir",
+          item.outDir
+        ],
+        { cwd: REPO_ROOT, encoding: "utf8", timeout: 180000 }
+      );
+      if (r.status !== 0) {
+        throw new Error(`compare-flagship-abc.py failed for ${item.id}:\n${r.stderr}\n${r.stdout}`);
+      }
+      results.push(JSON.parse(r.stdout));
+    }
+    console.log("\n========== FLAGSHIP A <-> B <-> C PARITY ==========");
+    console.log(JSON.stringify(results, null, 2));
+  }
 } finally {
   lock.release();
-}
-
-if (values["run-parity"] && pythonExe && existsSync(pythonExe)) {
-  const results = [];
-  for (const item of captured) {
-    const refDir = resolve(referenceRoot, item.id, "original");
-    const r = spawnSync(
-      pythonExe,
-      [
-        resolve(REPO_ROOT, "tools/diagnostics/compare-flagship-abc.py"),
-        "--scene",
-        item.id,
-        "--ref-dir",
-        refDir,
-        "--live-f32",
-        item.f32Path,
-        "--live-png",
-        item.dispPath,
-        "--out-dir",
-        item.outDir
-      ],
-      { cwd: REPO_ROOT, encoding: "utf8", timeout: 180000 }
-    );
-    if (r.status !== 0) {
-      throw new Error(`compare-flagship-abc.py failed for ${item.id}:\n${r.stderr}\n${r.stdout}`);
-    }
-    results.push(JSON.parse(r.stdout));
-  }
-  console.log("\n========== FLAGSHIP A <-> B <-> C PARITY ==========");
-  console.log(JSON.stringify(results, null, 2));
 }
