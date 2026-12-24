@@ -2186,6 +2186,16 @@ entry: "runPineMaterialGpu",
     description: "R0.27 RT2-only water film in both local light routes with no Slab allocation."
   }),
   Object.freeze({
+    name:"r218-solar-first-exposure",
+    file:"engine/tests/oracle/r218-solar-first-exposure-gpu.mjs",
+    entry:"runR218SolarFirstExposureGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:180000,
+    description:"Actual event F0 and same sampled reset F0 with raw RGB, ID/depth, N_eff and production deferred solar terms."
+  }),
+  Object.freeze({
     name:"r216-solar-pixel-certificate",
     file:"engine/tests/oracle/r216-solar-pixel-certificate-gpu.mjs",
     entry:"runR216SolarPixelCertificateGpu",

@@ -87,7 +87,8 @@ export const SUN_SHADOW_V2_FLAGS = Object.freeze({
   hasUnbackedAlpha: 1 << 18,
   certAuditForceTrace: 1 << 19,
   disableTileEvidence: 1 << 20,
-  transparentPending:1<<21
+  transparentPending:1<<21,
+  opticsChanged:1<<22
 } as const);
 
 /** R2.10 explicit 8x8 tile solar shadow certificate ABI (`16 B / tile`: state/reasons, blocker [min,max] m, receiver span m). */
@@ -178,6 +179,8 @@ export interface SunShadowV2ParamsInput {
   readonly contactSteps?: number;
   readonly hasTransparent: boolean;
   readonly transparentPending?:boolean;
+  /** A freshly published optical epoch may invalidate affected RGB history. */
+  readonly opticsChanged?:boolean;
   readonly bypassSigma: boolean;
   readonly hasRt2: boolean;
   readonly temporalValid: boolean;
@@ -273,6 +276,7 @@ export function packSunShadowV2Params(
     flags |= SUN_SHADOW_V2_FLAGS.hasTransparent;
   }
   if(input.transparentPending===true)flags|=SUN_SHADOW_V2_FLAGS.transparentPending;
+  if(input.opticsChanged===true)flags|=SUN_SHADOW_V2_FLAGS.opticsChanged;
   if (input.bypassSigma) {
     flags |= SUN_SHADOW_V2_FLAGS.bypassSigma;
   }
@@ -543,6 +547,7 @@ const SUN_FLAG_CWBVH: u32 = ${SUN_SHADOW_V2_FLAGS.cwbvhActive}u;
 const SUN_FLAG_WPO: u32 = ${SUN_SHADOW_V2_FLAGS.wpoActive}u;
 const SUN_FLAG_CONTACT: u32 = ${SUN_SHADOW_V2_FLAGS.contactEnabled}u;
 const SUN_FLAG_TRANSPARENT: u32 = ${SUN_SHADOW_V2_FLAGS.hasTransparent}u;
+const SUN_FLAG_OPTICS_CHANGED:u32=${SUN_SHADOW_V2_FLAGS.opticsChanged}u;
 const SUN_FLAG_TRANSPARENT_PENDING:u32=${SUN_SHADOW_V2_FLAGS.transparentPending}u;
 const SUN_FLAG_BYPASS_SIGMA: u32 = ${SUN_SHADOW_V2_FLAGS.bypassSigma}u;
 const SUN_FLAG_HAS_RT2: u32 = ${SUN_SHADOW_V2_FLAGS.hasRt2}u;
@@ -2104,12 +2109,12 @@ export function sunShadowTemporalAccumWgsl(
 
   const movingReprojBlock = hasMovingInstances
     ? /* wgsl */ `
-        var curr_id = 0u;
-        var check_id = false;
+        // Camera motion can reveal a different receiver with nearly identical
+        // depth. Identity is independent of the scene's rigid motion flag.
+        let curr_id = textureLoad(curr_identity, vec2i(pixel), 0).x;
+        let check_id = curr_id != 0u;
         var is_moving_body = false;
         if (has_moving_inst) {
-          curr_id = textureLoad(curr_identity, vec2i(pixel), 0).x;
-          check_id = curr_id != 0u;
           if (curr_id >= 1u && curr_id < ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
             let slot = curr_id - 1u;
             if (slot < arrayLength(&source_instances)) {
@@ -2453,6 +2458,17 @@ ${movingReprojBlock}
           }
         }
       }
+      ${transmissive ? /* wgsl */ `// An actual optical publication is an event, not STBN noise.
+      // Reject the old RGB only on affected transparent routes, including a
+      // previous colored sample whose current ray has become white.
+      if (reproj_ok && (flags & SUN_FLAG_OPTICS_CHANGED) != 0u &&
+          (tile_has_raw_tint || any(prev_tint_accum < vec3f(0.996)))) {
+        let current_t_word = select(0u, raw_tint_in[pixel_idx], tile_has_raw_tint);
+        let current_t = select(vec3f(1.0), unpack4x8unorm(current_t_word).rgb, current_t_word != 0u);
+        if (any(abs(current_t * raw_vis - prev_tint_accum * prev_data.x) > vec3f(1.0 / 255.0))) {
+          reproj_ok = false;
+        }
+      }` : ""}
       if (revert_m2f_edge && reproj_ok && dyn_reproj && abs(raw_vis - prev_data.x) > 0.04) {
         atomicStore(&wg_need_clamp_a, 1u);
       }

@@ -244,6 +244,7 @@ export class SunShadowPass {
   private historyValid = false;
   private prevJitter: readonly [number, number] = [0, 0];
   private prevSunDir: readonly [number, number, number] | null = null;
+  private prevShadowOpticsEpoch: number | null = null;
 
   constructor(
     private readonly device: GPUDevice,
@@ -1264,7 +1265,21 @@ export class SunShadowPass {
       this.movingUnboundedHold--;
     }
     const instancesMoving = this.movingInstanceHold > 0;
-    const hasMovingInstances = hasDynamicReproj && instancesMoving;
+    // Receiver identity must be checked on camera motion too. Reuse the
+    // already-warmed identity/motion variant; the rigid affine branch remains
+    // gated by actual moving instances. Static camera retains the lean PSO.
+    const currVp = inputs.unjitteredViewProjMatrix ?? null;
+    let cameraBitIdentical = false;
+    if (this.historyValid && currVp != null && currVp.length >= 16 && this.prevUnjitteredVp !== null) {
+      cameraBitIdentical = true;
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(currVp[i]! - this.prevUnjitteredVp[i]!) > 1e-6) {
+          cameraBitIdentical = false;
+          break;
+        }
+      }
+    }
+    const hasMovingInstances = hasDynamicReproj && (instancesMoving || (this.historyValid && !cameraBitIdentical));
     let movingAabbMin: readonly [number, number, number] | null = null;
     let movingAabbMax: readonly [number, number, number] | null = null;
     let movingBoxesPadded:
@@ -1462,19 +1477,8 @@ export class SunShadowPass {
       inputs.previousDepthTexture !== null &&
       inputs.previousDepthTexture !== inputs.contactDepthTexture;
 
-    const currVp = inputs.unjitteredViewProjMatrix ?? null;
-    let cameraBitIdentical = false;
-    if (this.historyValid && currVp != null && currVp.length >= 16 && this.prevUnjitteredVp !== null) {
-      cameraBitIdentical = true;
-      for (let i = 0; i < 16; i++) {
-        if (Math.abs(currVp[i]! - this.prevUnjitteredVp[i]!) > 1e-6) {
-          cameraBitIdentical = false;
-          break;
-        }
-      }
-    }
     const staticCamera =
-      cameraBitIdentical &&
+      this.historyValid && cameraBitIdentical &&
       !hasMovingInstances &&
       !useTint &&
       dynamicMaxNeff >= SUN_SHADOW_V2_MAX_NEFF - 0.01 &&
@@ -1502,6 +1506,8 @@ export class SunShadowPass {
         maxNeff: dynamicMaxNeff,
         hasTransparent:transparentDemand,
         transparentPending:transparentDemand&&!useTint,
+        opticsChanged: useTint && shadowQuery !== null && this.prevShadowOpticsEpoch !== null &&
+          shadowQuery.shadowOpticsEpoch !== this.prevShadowOpticsEpoch,
         bypassSigma,
         hasRt2: inputs.deferredRt2View !== undefined && inputs.deferredRt2View !== null,
         temporalValid: this.historyValid && inputs.temporalSeedView !== undefined && inputs.temporalSeedView !== null,
@@ -1857,6 +1863,7 @@ export class SunShadowPass {
     this.historyValid = true;
     this.prevJitter = [currJitter[0], currJitter[1]];
     this.prevSunDir = sNorm;
+    this.prevShadowOpticsEpoch = shadowQuery?.shadowOpticsEpoch ?? null;
     if (currVp != null && currVp.length >= 16) {
       if (this.prevUnjitteredVp === null) {
         this.prevUnjitteredVp = new Float32Array(16);
