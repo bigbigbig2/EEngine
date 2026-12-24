@@ -343,10 +343,11 @@ async function runMicroNtcGpuCheck(device, short = false) {
     );
   }
 
-  const texUsage = GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING;
-  const texP0 = device.createTexture({ size: [tileW, tileH, tileCount], format: "bc7-rgba-unorm-srgb", usage: texUsage });
-  const texP1 = device.createTexture({ size: [tileW, tileH, tileCount], format: "bc5-rg-unorm", usage: texUsage });
-  const texP2 = device.createTexture({ size: [tileW, tileH, tileCount], format: "bc7-rgba-unorm", usage: texUsage });
+  const bc = device.features.has("texture-compression-bc");
+  const texUsage = GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (bc ? 0 : GPUTextureUsage.RENDER_ATTACHMENT);
+  const texP0 = device.createTexture({ size: [tileW, tileH, tileCount], format: bc ? "bc7-rgba-unorm-srgb" : "rgba8unorm-srgb", usage: texUsage });
+  const texP1 = device.createTexture({ size: [tileW, tileH, tileCount], format: bc ? "bc5-rg-unorm" : "rg16unorm", usage: texUsage });
+  const texP2 = device.createTexture({ size: [tileW, tileH, tileCount], format: bc ? "bc7-rgba-unorm" : "rgba8unorm", usage: texUsage });
 
   const requests = payloads.map((payload, i) => ({
     payload,
@@ -620,6 +621,11 @@ export async function runMicroNtcTailGpuOracle() {
     try { outputs.push({ deviceSubgroups: useSubgroups, ...await runMicroNtcGpuCheck(device, true) }); }
     finally { device.destroy(); }
   }
+  const portableAdapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+  const device = await portableAdapter.requestDevice({ requiredFeatures: ["core-features-and-limits", "texture-formats-tier1",
+    ...(portableAdapter.features.has("shader-f16") ? ["shader-f16"] : [])] });
+  try { outputs.push({ deviceSubgroups: false, noBc: true, ...await runMicroNtcGpuCheck(device, true) }); }
+  finally { device.destroy(); }
   return { outputs };
 }
 

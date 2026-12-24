@@ -1917,6 +1917,23 @@ entry: "runPineMaterialGpu",
     description: "Single odd-width MicroNTC tile: portable and subgroup devices, decoded PBR planes."
   }),
   Object.freeze({
+    name: "oprc-no-bc",
+    file: "engine/tests/oracle/image-texture-residency-gpu.mjs",
+    entry: "runOprcNoBcGpu",
+    allowPrefixes: ["engine/tools/extreme-web-asset/packed-source.mjs", "engine/tools/image-payload-index.mjs"],
+    timeoutMs: 50000,
+    description: "Grouped procedural color, normal and data pages on BC and portable destinations."
+  }),
+  Object.freeze({
+    name: "virtual-texture-no-bc",
+    file: "engine/tests/oracle/image-texture-residency-gpu.mjs",
+    entry: "runVirtualTextureNoBcGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/tools/extreme-web-asset/packed-source.mjs",
+      "engine/tools/image-payload-index.mjs"],
+    timeoutMs: 70000,
+    description: "BC and no-BC texture sampling through real VT tail, primary feedback and query feedback."
+  }),
+  Object.freeze({
     name: "resident-texture-no-bc",
     file: "engine/tests/oracle/image-texture-residency-gpu.mjs",
     entry: "runResidentTextureNoBcGpu",

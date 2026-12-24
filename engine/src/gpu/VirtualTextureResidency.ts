@@ -35,7 +35,7 @@ import {
   type VirtualTextureMipRoute,
 } from "./VirtualTextureAbi.js";
 import { VirtualTextureFeedback, type VirtualTextureObservation } from "./VirtualTextureFeedback.js";
-import type { ResourceHandle } from "./ResourceAccounting.js";
+import { textureBlockInfo, type ResourceHandle } from "./ResourceAccounting.js";
 import { VirtualTextureAtlasPreview, type VirtualTextureAtlasInput } from "./VirtualTextureAtlasPreview.js";
 import { predictVirtualTextureMotion, type VirtualTextureMotion } from "./VirtualTexturePrediction.js";
 
@@ -180,6 +180,18 @@ interface AtlasUpload {
   readonly src: Uint8Array;
   readonly blockRows: number;
   readonly rowBytes: number;
+}
+
+function atlasPageBytes(format: GPUTextureFormat): number {
+  const block = textureBlockInfo(format);
+  if (!block) {
+    throw new Error(`No VT allocation geometry for ${format}`);
+  }
+  return Math.ceil(VT_TILE_SIZE / block.width) * Math.ceil(VT_TILE_SIZE / block.height) * block.bytes;
+}
+
+function portableAtlas(format: GPUTextureFormat): boolean {
+  return !format.startsWith("bc") && format !== "r8unorm";
 }
 interface Upload {
   readonly page: Page;
@@ -520,11 +532,6 @@ export class VirtualTextureResidency {
     let totalCpuBytes = 0;
     for (const src of sources) {
       const profiles = src.directory.planes;
-      if (!this.graphics.device.features.has("texture-compression-bc") && profiles.some(
-        plane => plane.mode === "virtual" && plane.target !== "r8" && !imagePlaneConstant(plane)
-      )) {
-        throw new Error("VT source requires texture-compression-bc: " + src.identity);
-      }
       const tails = new Map(
         profiles.flatMap((plane, index) =>
           plane.mode === "virtual" && !imagePlaneConstant(plane)
@@ -629,7 +636,7 @@ export class VirtualTextureResidency {
         let localOffset = 0;
         for (const [index, profile] of profiles.entries()) {
           if (profile.mode !== "virtual" || imagePlaneConstant(profile)) continue;
-          const pool = this.pool(imageGpuFormat(profile.semantic));
+          const pool = this.pool(imageGpuFormat(profile.semantic, this.graphics.device.features.has("texture-compression-bc")));
           const mips: VirtualTextureMipRoute[] = [];
           const tail = plan.tails.get(index)!;
           let tailId = -1;
@@ -902,8 +909,15 @@ export class VirtualTextureResidency {
           !imagePlaneConstant(plane) &&
           source.directory.items.some((item) => item.plane === planeIndex && item.kind === "oprc-procedural-bc"),
       );
-      if (needsImageTranscoder || needsMicroNtcTranscoder || needsOprcProceduralTranscoder) {
+      const portableSemantics = source.directory.planes.filter((plane) =>
+        plane.mode === "virtual" && plane.target !== "r8" && !imagePlaneConstant(plane) &&
+        !this.graphics.device.features.has("texture-compression-bc")
+      ).map((plane) => plane.semantic);
+      if (needsImageTranscoder || needsMicroNtcTranscoder || needsOprcProceduralTranscoder || portableSemantics.length > 0) {
         this.transcoder ??= await this.graphics.prepareImageTranscoder();
+        if (portableSemantics.length > 0) {
+          await this.transcoder.preparePortableBc(portableSemantics);
+        }
         if (needsImageTranscoder) {
           await this.transcoder.prepare(
             source.directory.planes.filter(
@@ -1795,11 +1809,13 @@ export class VirtualTextureResidency {
   }
   private pageStagingLayout(page: Page, lease: ImageTextureLease) {
     const exact = page.pool.texture.format === "r8unorm";
-    const blockBytes = exact ? 1 : page.pool.texture.format === "bc4-r-unorm" ? 8 : 16;
+    const format = page.pool.texture.format;
+    const blockBytes = exact ? 1 : format === "bc4-r-unorm" || format === "r16unorm" ? 8 : 16;
     const blockRows = exact ? 144 : 36;
     const rowBytes = exact ? 144 : 36 * blockBytes;
     const pitch = Math.ceil(rowBytes / 256) * 256;
-    const stagingBytes = pitch * blockRows;
+    const alignment = portableAtlas(format) ? Math.max(256, this.graphics.device.limits.minStorageBufferOffsetAlignment) : 256;
+    const stagingBytes = Math.ceil(pitch * blockRows / alignment) * alignment;
     if (lease.item.decodedBytes !== rowBytes * blockRows) {
       throw new Error("Virtual BC page decoded byte contract mismatch");
     }
@@ -1810,8 +1826,13 @@ export class VirtualTextureResidency {
       return;
     }
     const pools = new Map<Pool, AtlasUpload[]>();
+    const portable: AtlasUpload[] = [];
     for (const upload of uploads) {
       const pool = upload.page.pool;
+      if (portableAtlas(pool.texture.format)) {
+        portable.push(upload);
+        continue;
+      }
       let members = pools.get(pool);
       if (!members) {
         members = [];
@@ -1837,7 +1858,14 @@ export class VirtualTextureResidency {
         first = end;
       }
     }
-    const staging = this.staging(command, size);
+    const alignment = Math.max(256, this.graphics.device.limits.minStorageBufferOffsetAlignment);
+    const portableRegions = portable.map((upload) => {
+      const pitch = Math.ceil(upload.rowBytes / 256) * 256;
+      const offset = Math.ceil(size / alignment) * alignment;
+      size = offset + pitch * upload.blockRows;
+      return { upload, pitch, offset };
+    });
+    const staging = this.staging(command, size, portable.length > 0);
     const mapped = new Uint8Array(staging.getMappedRange());
     for (const run of runs) {
       for (let index = run.first; index < run.end; index++) {
@@ -1847,6 +1875,12 @@ export class VirtualTextureResidency {
           const start = row * upload.rowBytes;
           mapped.set(upload.src.subarray(start, start + upload.rowBytes), run.offset + row * run.pitch + column);
         }
+      }
+    }
+    for (const { upload, pitch, offset } of portableRegions) {
+      for (let row = 0; row < upload.blockRows; row++) {
+        const start = row * upload.rowBytes;
+        mapped.set(upload.src.subarray(start, start + upload.rowBytes), offset + row * pitch);
       }
     }
     staging.unmap();
@@ -1859,6 +1893,13 @@ export class VirtualTextureResidency {
         [(run.end - run.first) * VT_TILE_SIZE, VT_TILE_SIZE, 1],
       );
     }
+    if (portableRegions.length > 0) {
+      this.transcoder!.recordPortableBc(command, portableRegions.map(({ upload, pitch, offset }) => ({
+        semantic: upload.lease.directory.planes[upload.lease.item.plane]!.semantic,
+        blocks: staging, offset, pitch, width: VT_TILE_SIZE, height: VT_TILE_SIZE,
+        destination: { ...this.destination(upload.page, upload.slot), mip: 0 }
+      })));
+    }
     for (const upload of uploads) {
       this.countPageUpload(upload.page, upload.lease.item.decodedBytes);
     }
@@ -1866,9 +1907,7 @@ export class VirtualTextureResidency {
   /** Cumulative recorded work, including commands later aborted. */
   private countPageUpload(page: Page, decodedBytes: number): void {
     this.uploadedBytes += decodedBytes;
-    const format = page.pool.texture.format;
-    this.physicalCopyBytes +=
-      format === "r8unorm" ? 144 * 144 : 36 * 36 * (format === "bc4-r-unorm" ? 8 : 16);
+    this.physicalCopyBytes += atlasPageBytes(page.pool.texture.format);
   }
   private resolveSnapshotPages(
     snapshot: readonly (Page | undefined)[],
@@ -2841,12 +2880,11 @@ export class VirtualTextureResidency {
   private pool(format: GPUTextureFormat): Pool {
     const prior = this.pools.get(format);
     if (prior) return prior;
-    const scalar = format === "bc4-r-unorm" || format === "r8unorm";
-    const bytesPerLayer = 16 * 16 * (format === "r8unorm" ? 144 * 144 : 36 * 36 * (scalar ? 8 : 16));
+    const bytesPerLayer = VT_ATLAS_TILES ** 2 * atlasPageBytes(format);
     const category = (value: GPUTextureFormat) =>
-      value === "bc4-r-unorm" || value === "r8unorm" ? "scalar" : value.endsWith("srgb") ? "color" : "linear";
+      value === "bc4-r-unorm" || value === "r8unorm" || value === "r16unorm" ? "scalar" : value.endsWith("srgb") ? "color" : "linear";
     const group = category(format);
-    const budget = scalar
+    const budget = group === "scalar"
       ? this.settings.scalarBytes
       : group === "color"
         ? this.settings.colorBytes
@@ -2905,7 +2943,8 @@ export class VirtualTextureResidency {
       label: `VT/${format} atlas`,
       size: [VT_ATLAS_SIZE, VT_ATLAS_SIZE, layers],
       format,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+        (portableAtlas(format) ? GPUTextureUsage.RENDER_ATTACHMENT : 0),
     });
     const capacity = layers * 256;
     const pool: Pool = {
@@ -2926,7 +2965,7 @@ export class VirtualTextureResidency {
     pool.generations[slot] = value;
     return value;
   }
-  private staging(command: GPUCommandContext, size: number): GPUBuffer {
+  private staging(command: GPUCommandContext, size: number, portable = false): GPUBuffer {
     const maxSingleBuffer = Math.max(256 * 1024, this.settings.uploadBytes);
     const maxLiveStaging = Math.max(16 * 1024 ** 2, this.settings.uploadBytes * 2);
     if (this.stagingBytes + size > maxLiveStaging ||
@@ -2936,7 +2975,7 @@ export class VirtualTextureResidency {
     const buffer = this.graphics.device.createBuffer({
       label: "VT/transaction staging",
       size,
-      usage: GPUBufferUsage.COPY_SRC,
+      usage: GPUBufferUsage.COPY_SRC | (portable ? GPUBufferUsage.STORAGE : 0),
       mappedAtCreation: true,
     });
     const accounting = this.graphics.resource_accounting?.created(
@@ -3341,10 +3380,7 @@ export class VirtualTextureResidency {
     let residentBytes = 0;
     let pinnedBytes = 0;
     for (const page of this.resident) {
-      const bytes =
-        page.pool.texture.format === "r8unorm"
-          ? 144 * 144
-          : 36 * 36 * (page.pool.texture.format === "bc4-r-unorm" ? 8 : 16);
+      const bytes = atlasPageBytes(page.pool.texture.format);
       residentBytes += bytes;
       if (page.pinned) {
         pinnedBytes += bytes;

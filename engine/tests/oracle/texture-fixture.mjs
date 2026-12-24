@@ -104,7 +104,7 @@ function encodeTestBcPage(input, target) {
 /** Authored mips become lossless image items, never CPU BC blocks. Only the
  * cold producer is injected; source registration, Worker decode, ready leases
  * and GPU encoding remain production code. Dispose after the final GPU fence. */
-export async function fixtureImageSource(semantic, inputs, { exactAlpha = false, virtual = false } = {}) {
+export async function fixtureImageSource(semantic, inputs, { exactAlpha = false, virtual = false, preencoded = false } = {}) {
   const payloads = new Map();
   const result = await cookImageTexture({
     semantic, inputs, quality: "high", mode: virtual ? "virtual" : "resident",
@@ -113,6 +113,26 @@ export async function fixtureImageSource(semantic, inputs, { exactAlpha = false,
     toolHash: await imageTextureHash(new TextEncoder().encode("oracle-lossless-png-v1"))
   }, {
     imageCodec: "png", encodeAvif: encodeCanonicalPng,
+    ...(preencoded ? { async encodeBcPlane({ width, height, tailFirst, target }) {
+      const result = [];
+      // A fixed nonzero block grid covers every page and packed tail; varying the
+      // color by mip makes an incorrect tail/child choice visible in a real sample.
+      for (let mip = 0; mip <= tailFirst; mip++) {
+        const w = Math.max(1, width >> mip);
+        const h = Math.max(1, height >> mip);
+        for (let y = 0; y < h; y += 128) {
+          for (let x = 0; x < w; x += 128) {
+            const rgba = new Uint8Array(144 * 144 * 4);
+            for (let i = 0; i < rgba.length; i += 4) rgba.set([82 + mip * 30, 126, 168, 254], i);
+            const { bytes } = encodeTestBcPage({ width: 144, height: 144, rgba }, target);
+            const sha256 = await imageTextureHash(bytes);
+            payloads.set(sha256, bytes.buffer);
+            result.push({ mip, x, y, codec: "raw", bytes: bytes.byteLength, decodedBytes: bytes.byteLength, sha256 });
+          }
+        }
+      }
+      return result;
+    } } : {}),
     async put(hash, bytes, kind) {
       payloads.set(hash, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
       return hash + (kind === "exact" ? ".bin" : ".png");

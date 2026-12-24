@@ -18,6 +18,8 @@ import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_mate
 import { openPackedImageSource } from "../../tools/extreme-web-asset/packed-source.mjs";
 import { checkLogicalImageSampling } from "./image-texture-sampling-gpu.mjs";
 import { checkVirtualImageDemand } from "./image-texture-demand-gpu.mjs";
+import { fixtureImageSource } from "./texture-fixture.mjs";
+import { ImageTextureTranscoder } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
 
 const local = "/.local/extreme-web-asset/";
 
@@ -126,6 +128,140 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     for (const source of sources) source.close();
     preparation.dispose();
   }
+}
+
+export async function runVirtualTextureNoBcGpu() {
+  const inputs = Array.from({ length: 9 }, (_, level) => {
+    const side = 256 >> level;
+    const rgba = Uint8Array.from({ length: side * side * 4 }, (_, i) => i % 4 === 3 ? 255 : (i * 17 + level * 31) % 251);
+    return { width: side, height: side, rgba };
+  });
+  const evidence = [];
+  for (const preencoded of [true, false]) {
+    const { source, preparation } = await fixtureImageSource("color-rgba", inputs, { virtual: true, preencoded });
+    try {
+      const legs = [];
+      for (const bc of [true, false]) {
+        const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+        const device = await adapter.requestDevice({ requiredFeatures: ["core-features-and-limits", "texture-formats-tier1",
+          ...(bc ? ["texture-compression-bc"] : [])] });
+        const graphics = new GraphicsContext(device);
+        const owner = new VirtualTextureResidency(graphics);
+        try {
+          const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+          const route = owner.stage(source, publication).get(0);
+          assert.equal(route.atlas.format, bc ? "bc7-rgba-unorm-srgb" : "rgba8unorm-srgb");
+          assert.ok(source.directory.items.every((item) => item.kind === (preencoded ? "bc-page" : "image")));
+          await owner.bootstrap(source, publication, undefined, async (record) => {
+            const command = GPUCommandContext.create(graphics, "Renderer/hidden-image-batch");
+            record(command);
+            command.finish();
+            await command.gpuDone;
+          });
+          publication.finish();
+          await publication.gpuDone;
+          const demand = await checkVirtualImageDemand(graphics, owner, route, { captureSamples: true });
+          const { resident, pinned, residentBytes, physicalCopyBytes } = owner.evidence();
+          const pageBytes = 144 * 144 * (bc ? 1 : 4);
+          assert.equal(residentBytes, resident * pageBytes);
+          assert.ok(pinned > 0 && physicalCopyBytes >= residentBytes);
+          legs.push({ bc, demand, resident, pinned, residentBytes });
+        } finally {
+          owner.destroy();
+          device.destroy();
+        }
+      }
+      const [reference, portable] = legs;
+      let maxAbs = 0;
+      for (const name of ["primary", "query"]) {
+        for (const stage of ["firstSample", "fineSample"]) {
+          const a = reference.demand[name][stage];
+          const b = portable.demand[name][stage];
+          assert.equal(a[4], b[4], `${name}: mip identity changed`);
+          assert.ok(a.slice(0, 3).some((x) => x > 0.01));
+          maxAbs = Math.max(maxAbs, ...a.slice(0, 4).map((x, i) => Math.abs(x - b[i])));
+        }
+      }
+      assert.ok(maxAbs <= 1e-4, `VT ${preencoded ? "preencoded" : "image"} sample drift ${maxAbs}`);
+      evidence.push({ preencoded, maxAbs, legs });
+    } finally {
+      source.close();
+      preparation.dispose();
+    }
+  }
+  return { evidence };
+}
+
+export async function runOprcNoBcGpu() {
+  const snapshots = [];
+  for (const bc of [true, false]) {
+    const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+    const device = await adapter.requestDevice({ requiredFeatures: ["core-features-and-limits", "texture-formats-tier1",
+      ...(bc ? ["texture-compression-bc"] : [])] });
+    const transcoder = await ImageTextureTranscoder.create(device);
+    const textures = (bc ? ["bc7-rgba-unorm-srgb", "bc5-rg-unorm", "bc7-rgba-unorm"] :
+      ["rgba8unorm-srgb", "rg16unorm", "rgba8unorm"]).map((format) =>
+      device.createTexture({ size: [144, 144], format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+        (bc ? 0 : GPUTextureUsage.RENDER_ATTACHMENT) }));
+    const out = device.createBuffer({ size: 96, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const readback = device.createBuffer({ size: 96, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    try {
+      await transcoder.prepareOprcProceduralBc();
+      const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { entryPoint: "main",
+        module: device.createShaderModule({ code: `
+@group(0) @binding(0) var color: texture_2d<f32>;
+@group(0) @binding(1) var normal: texture_2d<f32>;
+@group(0) @binding(2) var data: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<vec4f>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let pixel = vec2i(select(3, 139, id.x != 0u), select(5, 134, id.x != 0u));
+  out[id.x * 3u] = textureLoad(color, pixel, 0);
+  out[id.x * 3u + 1u] = textureLoad(normal, pixel, 0);
+  out[id.x * 3u + 2u] = textureLoad(data, pixel, 0);
+}` }) } });
+      const command = device.createCommandEncoder();
+      const observers = [];
+      const baseGridWords = new Uint32Array(19 * 19 * 2);
+      for (let i = 0; i < baseGridWords.length; i += 2) {
+        baseGridWords.set([0xff806040, 0x00908080], i);
+      }
+      const destination = textures.map((texture) => ({ texture, mip: 0, layer: 0, x: 0, y: 0 }));
+      assert.equal(transcoder.recordOprcProceduralBc({ gpu_encoder: command, observeSubmission: (observer) => observers.push(observer) }, [{
+        payload: { flags: 0, width: 144, height: 144, gridW: 19, gridH: 19, splatCount: 0, tileOriginX: -8,
+          tileOriginY: -8, mipLevel: 0, materialSeed: 1, gritDiffuse: 0.02, gritNormal: 0.015, woodAmp: 0,
+          normalGain: 1, baseGridWords, splatWords: new Uint32Array(), sdfWords: new Uint32Array() },
+        destPlane0: destination[0], destPlane1: destination[1], destPlane2: destination[2]
+      }]), "recorded");
+      const pass = command.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+        ...textures.map((texture, binding) => ({ binding, resource: texture.createView() })),
+        { binding: 3, resource: { buffer: out } }
+      ] }));
+      pass.dispatchWorkgroups(2);
+      pass.end();
+      command.copyBufferToBuffer(out, 0, readback, 0, 96);
+      device.queue.submit([command.finish()]);
+      const fence = device.queue.onSubmittedWorkDone();
+      for (const observer of observers) observer.submitted?.(fence);
+      await readback.mapAsync(GPUMapMode.READ);
+      snapshots.push([...new Float32Array(readback.getMappedRange())]);
+      readback.unmap();
+      await fence;
+    } finally {
+      transcoder.dispose();
+      out.destroy();
+      readback.destroy();
+      for (const texture of textures) texture.destroy();
+      device.destroy();
+    }
+  }
+  const [reference, portable] = snapshots;
+  const maxAbs = Math.max(...reference.map((value, i) => Math.abs(value - portable[i])));
+  assert.ok(reference[0] > 0.01 && reference[4] > 0.01 && reference[8] > 0.01);
+  assert.ok(maxAbs <= 0.03 + 2 / 65535, `OPRC output drift ${maxAbs}`);
+  return { maxAbs, reference, portable };
 }
 
 async function openSource(preparation, path) {

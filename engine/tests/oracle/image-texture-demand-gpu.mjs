@@ -3,7 +3,7 @@ import { VIRTUAL_TEXTURE_SAMPLE_WGSL, VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "../.
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { VT_COMPACT_WORDS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
 
-export async function checkVirtualImageDemand(graphics, owner, route) {
+export async function checkVirtualImageDemand(graphics, owner, route, { captureSamples = false } = {}) {
   const device = graphics.device;
   const uvOffset = VT_COMPACT_WORDS;
   const values = new Float32Array(uvOffset + 2);
@@ -54,6 +54,7 @@ fn main() {
       const uv = query ? [0.17, 0.83] : [-0.07, 1.03];
       device.queue.writeBuffer(constants, uvOffset * 4, new Float32Array(uv));
       let reachedFine = false;
+      let firstSample;
       for (let attempt = 0; attempt < 80; attempt++) {
         const command = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
         owner.prepareFrame(command, frame++, query ? "query" : "primary");
@@ -72,12 +73,14 @@ fn main() {
         const values = [...new Float32Array(readback.getMappedRange())];
         readback.unmap();
         assert.ok(values.every(Number.isFinite));
+        firstSample ??= values;
         if (query && attempt === 0) {
           assert.ok(values[4] > 0, "Query-only fine page was already resident before query demand");
         }
         if (values[4] === 0 && values[6] > 0) {
           reachedFine = true;
-          result[query ? "query" : "primary"] = { frames: attempt + 1, fineSlot: values[5] };
+          result[query ? "query" : "primary"] = { frames: attempt + 1, fineSlot: values[5],
+            ...(captureSamples ? { firstSample, fineSample: values } : {}) };
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 20));

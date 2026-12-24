@@ -179,11 +179,6 @@ export class TextureResidency {
     let product = this.imageSources.get(image);
     if (!product) {
       const compressed = this.graphics.device.features.has("texture-compression-bc");
-      if (!compressed && image.directory.planes.some(
-        plane => plane.mode === "virtual" && !imagePlaneConstant(plane) && plane.target !== "r8"
-      )) {
-        throw new Error("Image source requires texture-compression-bc: " + image.identity);
-      }
       const planes = image.directory.planes.flatMap((plane, index) =>
         plane.mode === "resident" && !imagePlaneConstant(plane)
           ? [
@@ -771,7 +766,9 @@ export class TextureResidency {
     }
     // Zero-recook <=1K POT virtual -> resident 2D array promotion (V2-W1: supports zero-decode bc-page & image).
     const promotedLayouts = new Map<string, ImageTextureResidentLayout>();
+    const compressed = this.graphics.device.features.has("texture-compression-bc");
     if (
+      compressed &&
       this.vtSettings.promoteSmallVirtualTextures &&
       this.vtSettings.smallPromotionBudgetBytes > 0
     ) {
@@ -911,7 +908,7 @@ export class TextureResidency {
                 if (image) {
                   for (const pl of image.directory.planes) {
                     if (pl.mode === "virtual" && !imagePlaneConstant(pl)) {
-                      vtFormats.add(imageGpuFormat(pl.semantic));
+                      vtFormats.add(imageGpuFormat(pl.semantic, compressed));
                     }
                   }
                 }
@@ -1072,7 +1069,7 @@ export class TextureResidency {
           return (
             image.directory.planes
               .filter((plane) => plane.mode === "virtual" && !imagePlaneConstant(plane))
-              .map((plane) => imageGpuFormat(plane.semantic)) ?? []
+              .map((plane) => imageGpuFormat(plane.semantic, compressed)) ?? []
           );
         })
       );
@@ -1227,7 +1224,7 @@ export class TextureResidency {
           const approxPages = Math.max(1, Math.ceil(dir.width / 128) * Math.ceil(dir.height / 128));
           for (const pl of dir.planes) {
             if (pl.mode !== "virtual" || imagePlaneConstant(pl)) continue;
-            const fmt = imageGpuFormat(pl.semantic);
+            const fmt = imageGpuFormat(pl.semantic, compressed);
             const entry = poolDemand.get(fmt);
             if (entry) {
               entry.sources += 1;
@@ -1235,7 +1232,7 @@ export class TextureResidency {
             } else {
               poolDemand.set(fmt, { sources: 1, totalPages: approxPages });
             }
-            if (fmt === "bc5-rg-unorm" || fmt === "bc7-rgba-unorm") {
+            if (fmt === "bc5-rg-unorm" || fmt === "bc7-rgba-unorm" || fmt === "rg16unorm" || fmt === "rgba8unorm") {
               linearDemand.set(fmt, (linearDemand.get(fmt) ?? 0) + approxPages);
             }
           }

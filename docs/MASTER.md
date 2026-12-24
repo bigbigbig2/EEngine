@@ -22,7 +22,7 @@ verifies:
 
 | 大卡 | 当前任务与状态 | 恢复点 |
 |---|---|---|
-| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.29 能力包络与同帧绑定反证](design/eengine-universal-runbook.md#r029)，**BLOCKED**：无 BC 的普通纹理已实测；VT 资产还缺便携驻留 | 接页、尾 mip、分组解码与分配账，再完成 R0 集中复核 |
+| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.30 旗舰与无捷径基线重签](design/eengine-universal-runbook.md#r030)，**BLOCKED**：尚未重核三座旗舰身份与集中原件 | 逐项识别可复用及缺失原件，先核 fixed exposure 下的机位、天空与入射，再归因各效果 |
 
 恢复时核对 HEAD、工作树与作用域内 AGENTS。当前保留四个并行源改动 `GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，禁止覆盖、编辑或暂存。回归基点为 `96cc09a4a`，独立审计见 `.local/validation/R0-R2-independent-audit.md`。
 
@@ -32,7 +32,8 @@ R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡�
 
 - **R0.29 Core8 换代与释放**。已登记的 optics/OMM 从生产者继承 epoch，独立覆盖必须明示版本。同一 encoder 不会覆写已交付的旧 arena，退役以实际 fence 为准。`.local/validation/R0.29/core8-generation-before.log` 两个负控失败，修复后 11/11（含 fence）；`core8-same-encoder.json` 中 D3D12 GPU 交错派发实际读到新旧版本 401/501，正反顺序、异长表均吻合。能力、f16 与材质路由三个点名文件另有 10/10；这些 CPU 合同不替代无 BC 资产或低绑定实机。
 - **R0.29 已实测的能力范围**。`no-first-instance.json`、`no-bc-untextured.json`、`core-bindings-no-subgroup.json` 的独立原几何参考各四组。最后一组设备实际只有 8 个 storage bindings，无 subgroup、BC 和 indirect-first-instance。`micro-ntc-tail.json` 在有、无 subgroup 两个真实设备配置上对同 payload 的 CPU 参考，法线误差均 0.4784°；未知宽度的 fallback 仍单列为 CPU 合同。
-- **R0.29 无 BC 普通纹理**。`resident-texture-no-bc-compare3.json` 用同一 7×5 图像资产，在实际有 BC / 无 BC 设备发布、读回全部 mip。sRGB 各 42 texel 逐值一致；BC5/BC4 对应最大通道差 0.00850/0.01054，格式分别为 `rg16unorm` 与 `r16unorm`。普通纹理驻留合同 9 项、布局合同 2 项通过。当前非 R8 VT 仍明确拒绝；待接精确 BC 页、图像 super-tile、MicroNTC/OPRC 输出及页预算与尾 mip，不能用普通纹理通过替代。
+- **R0.29 无 BC 普通纹理**。`resident-texture-no-bc-compare3.json` 用同一 7×5 图像资产，在实际有 BC / 无 BC 设备发布、读回全部 mip。sRGB 各 42 texel 逐值一致；BC5/BC4 对应最大通道差 0.00850/0.01054，格式分别为 `rg16unorm` 与 `r16unorm`。普通纹理驻留合同 9 项、布局合同 2 项通过。
+- **R0.29 准出（提交前 VERIFIED_UNCOMMITTED，随本次提交签发）**。`virtual-texture-no-bc.json` 核预编码 BC 页与由图像编码的页；两个实际设备对尾页及主渲染、查询反馈的首次细页逐值一致。四个驻留页为 82,944 B / 331,776 B，预算按实际物理块计。`micro-ntc-no-bc.json` 无 BC 配置对同 payload 的 CPU 参考，法线 0.4562°；`oprc-no-bc.json` 的三个平面最大通道差 0.0002594（BC5 法线），其他通道逐值一致。VT 驻留合同 12 项通过；本组签能力正确性，不签流送长尾吞吐。
 - **R0.29 便携块解码**。`portable-bc-decode-spec.json` 对每格式 64 块、1024 texel。BC7 八模式与硬件相差至多 5.96e-8；BC4/5 对独立插值小于 7.5e-8，硬件对规范的端点相关界零违例。首份 `portable-bc-decode.json` 错以 UNORM8 一档当作 BC4/5 硬件误差界，保留失败原件。后续将块结果接到物理 mip/页写入及预算；本条不证明资产已能加载。
 
 - **原故障与已有候选**。R0.28 的原始 901 项负控显示目标副瓣可因抢槽顺序消失，见 `.local/validation/R0.28/distant-placement-sssr-secondary-cliff.json`。提交 `c62e6d51e` 保留 900 槽并引入同帧批次。它是本轮继续复核的候选。

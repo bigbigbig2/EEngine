@@ -795,7 +795,7 @@ ${PORTABLE_BC_DECODE_WGSL}
     encoder: GPUCommandEncoder,
     semantic: ImageTextureSemantic,
     blocks: GPUBuffer,
-    level: Level,
+    level: Pick<Level, "offset" | "bytes" | "width" | "height">,
     destination: ImageEncodeDestination,
     params: GPUBuffer,
     paramOffset: number
@@ -815,6 +815,73 @@ ${PORTABLE_BC_DECODE_WGSL}
     pass.setScissorRect(destination.x, destination.y, level.width, level.height);
     pass.draw(3);
     pass.end();
+  }
+
+  preparePortableBc(semantics: readonly ImageTextureSemantic[]): Promise<void[]> {
+    return Promise.all(semantics.filter((semantic) => semantic !== "exact-r")
+      .map((semantic) => this.#unpackPipeline(semantic).prepare()));
+  }
+
+  recordPortableBc(
+    command: ImageRecordCommand,
+    entries: readonly {
+      semantic: ImageTextureSemantic;
+      blocks: GPUBuffer;
+      offset: number;
+      pitch: number;
+      width: number;
+      height: number;
+      destination: ImageEncodeDestination;
+    }[]
+  ): void {
+    if (entries.length === 0) {
+      return;
+    }
+    const stride = Math.max(16, this.#device.limits.minUniformBufferOffsetAlignment);
+    const size = (entries.length - 1) * stride + 16;
+    if (this.#blockBytes + size > this.#blockLimit || size > this.#device.limits.maxBufferSize) {
+      throw new RangeError("Portable BC upload parameters exceed image scratch capacity");
+    }
+    for (const { semantic, blocks, offset, pitch, width, height, destination } of entries) {
+      const blockBytes = imageTarget(semantic) === "bc4-r" ? 8 : 16;
+      const span = pitch * Math.ceil(height / 4);
+      this.#unpackPipeline(semantic).requirePrepared();
+      if (semantic === "exact-r" || destination.texture.format !== imageGpuFormat(semantic, false) ||
+          !(destination.texture.usage & GPUTextureUsage.RENDER_ATTACHMENT) || !(blocks.usage & GPUBufferUsage.STORAGE) ||
+          offset % this.#device.limits.minStorageBufferOffsetAlignment !== 0 || pitch % blockBytes !== 0 ||
+          Math.ceil(width / 4) * blockBytes > pitch || span > this.#device.limits.maxStorageBufferBindingSize ||
+          offset + span > blocks.size || width < 1 || height < 1 || destination.x < 0 || destination.y < 0 ||
+          destination.x + width > Math.max(1, destination.texture.width >> destination.mip) ||
+          destination.y + height > Math.max(1, destination.texture.height >> destination.mip)) {
+        throw new RangeError("Portable BC upload exceeds its block or destination extent");
+      }
+    }
+    const params = this.#device.createBuffer({ label: "Portable BC upload params", size,
+      usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true });
+    const words = new Uint32Array(params.getMappedRange());
+    for (const [i, entry] of entries.entries()) {
+      const blockBytes = imageTarget(entry.semantic) === "bc4-r" ? 8 : 16;
+      words.set([entry.pitch / blockBytes, entry.destination.x, entry.destination.y, 0], i * stride / 4);
+    }
+    params.unmap();
+    this.#blockBytes += size;
+    const retire = () => {
+      if (this.#exactRetire.delete(retire)) {
+        params.destroy();
+        this.#blockBytes -= size;
+      }
+    };
+    this.#exactRetire.add(retire);
+    try {
+      command.observeSubmission({ submitted: (fence) => { void fence.then(retire, retire); }, aborted: retire, failed: retire });
+    } catch (error) {
+      retire();
+      throw error;
+    }
+    for (const [i, { semantic, blocks, offset, pitch, width, height, destination }] of entries.entries()) {
+      this.#recordUnpack(command.gpu_encoder, semantic, blocks, { offset, bytes: pitch * Math.ceil(height / 4), width, height },
+        destination, params, i * stride);
+    }
   }
 
   /**
@@ -880,7 +947,9 @@ ${PORTABLE_BC_DECODE_WGSL}
     }
     const isBc7 = target === "bc7-rgb" || target === "bc7-rgba";
     const paramsPerRegion = isBc7 ? 5 : 1;
-    const totalUniformSlots = 1 + localRegions.length * paramsPerRegion;
+    const compressed = this.#device.features.has("texture-compression-bc");
+    const unpackBase = 1 + localRegions.length * paramsPerRegion;
+    const totalUniformSlots = unpackBase + (compressed ? 0 : localRegions.length);
     const key = `reg/${bboxW}/${bboxH}/${isBc7 ? "bc7" : "bc45"}`;
     const slot = this.#acquireSlot(
       key,
@@ -921,6 +990,12 @@ ${PORTABLE_BC_DECODE_WGSL}
         } else {
           this.#writeBc45Params(view, (1 + i) * stride, layout, 0);
         }
+        if (!compressed) {
+          const at = (unpackBase + i) * stride;
+          view.setUint32(at, layout.bytesPerRow / blockBytesPerBlock, true);
+          view.setUint32(at + 4, regions[i]!.destination.x, true);
+          view.setUint32(at + 8, regions[i]!.destination.y, true);
+        }
       }
       this.#device.queue.writeBuffer(slot.params, 0, paramBuffer);
 
@@ -952,6 +1027,10 @@ ${PORTABLE_BC_DECODE_WGSL}
       for (let i = 0; i < regions.length; i++) {
         const layout = levels[i]!;
         const destination = regions[i]!.destination;
+        if (!compressed) {
+          this.#recordUnpack(encoder, plane.semantic, slot.blocks, layout, destination, slot.params, (unpackBase + i) * stride);
+          continue;
+        }
         encoder.copyBufferToTexture(
           { buffer: slot.blocks, offset: layout.offset, bytesPerRow: layout.bytesPerRow },
           {
@@ -1485,7 +1564,7 @@ ${PORTABLE_BC_DECODE_WGSL}
     checkedImageInteger(destination.layer, 0, texture.depthOrArrayLayers - 1);
     const width = Math.max(1, Math.floor(texture.width / 2 ** destination.mip));
     const height = Math.max(1, Math.floor(texture.height / 2 ** destination.mip));
-    const compressed = this.#device.features.has("texture-compression-bc") || plane.mode === "virtual";
+    const compressed = this.#device.features.has("texture-compression-bc");
     const block = plane.target === "r8" || !compressed ? 1 : 4;
     checkedImageInteger(
       destination.x,
@@ -1664,6 +1743,9 @@ ${PORTABLE_BC_DECODE_WGSL}
       ring.pipelineMode56 ? ring.pipelineMode56.prepare() : Promise.resolve(),
       ring.pipelineMode6 ? ring.pipelineMode6.prepare() : Promise.resolve()
     ]);
+    if (!this.#device.features.has("texture-compression-bc")) {
+      await this.preparePortableBc(["color-rgba", "normal-xy", "data-rgb"]);
+    }
     if (this.#disposed) {
       throw new Error("MicroNTC pipeline preparation outlived its device/owner");
     }
@@ -1843,10 +1925,7 @@ ${PORTABLE_BC_DECODE_WGSL}
       const copyH = blocksY * 4;
       const validateDest = (dest: ImageEncodeDestination, expectedKind: "bc7" | "bc5") => {
         const fmt = dest.texture.format;
-        const okFmt =
-          expectedKind === "bc5"
-            ? fmt === "bc5-rg-unorm" || fmt === "bc5-rg-snorm"
-            : fmt === "bc7-rgba-unorm" || fmt === "bc7-rgba-unorm-srgb";
+        const okFmt = this.#groupedBcDestinationKind(fmt, expectedKind);
         if (!okFmt) {
           throw new Error(`MicroNTC destination format mismatch: expected ${expectedKind}, got ${fmt}`);
         }
@@ -1872,7 +1951,9 @@ ${PORTABLE_BC_DECODE_WGSL}
       validateDest(req.destPlane2, "bc7");
       const rowStrideBytes = Math.ceil((blocksX * 16) / 256) * 256;
       const rowStrideVec4 = rowStrideBytes / 16;
-      const planeVec4 = rowStrideVec4 * blocksY;
+      const outputAlignment = this.#device.features.has("texture-compression-bc") ? 1 :
+        Math.max(1, this.#device.limits.minStorageBufferOffsetAlignment / 16);
+      const planeVec4 = Math.ceil(rowStrideVec4 * blocksY / outputAlignment) * outputAlignment;
       const needInputWords =
         p.ghiWords.length + p.l0Words.length + p.l1Words.length + p.guideP0Words.length + p.guideP2Words.length;
       if (
@@ -2034,8 +2115,8 @@ ${PORTABLE_BC_DECODE_WGSL}
     this.#microNtcDispatches += plan.length;
     pass.end();
 
+    const portable: Parameters<ImageTextureTranscoder["recordPortableBc"]>[1][number][] = [];
     for (const entry of plan) {
-      const p = entry.req.payload;
       const copyW = entry.blocksX * 4;
       const copyH = entry.blocksY * 4;
       const copies: readonly [number, ImageEncodeDestination][] = [
@@ -2044,6 +2125,11 @@ ${PORTABLE_BC_DECODE_WGSL}
         [entry.p2ByteOff, entry.req.destPlane2]
       ];
       for (const [byteOff, dest] of copies) {
+        if (!this.#device.features.has("texture-compression-bc")) {
+          portable.push({ semantic: this.#groupedBcSemantic(dest.texture.format), blocks: ring.outputBuffer,
+            offset: byteOff, pitch: entry.rowStrideBytes, width: copyW, height: copyH, destination: dest });
+          continue;
+        }
         command.gpu_encoder.copyBufferToTexture(
           {
             buffer: ring.outputBuffer,
@@ -2059,8 +2145,8 @@ ${PORTABLE_BC_DECODE_WGSL}
           [copyW, copyH, 1]
         );
       }
-      void p;
     }
+    this.recordPortableBc(command, portable);
     this.#records += plan.length;
     return "recorded";
   }
@@ -2102,10 +2188,25 @@ ${PORTABLE_BC_DECODE_WGSL}
     }
     const ring = this.#ensureOprcProceduralRing();
     await ring.pipeline.prepare();
+    if (!this.#device.features.has("texture-compression-bc")) {
+      await this.preparePortableBc(["color-rgba", "normal-xy", "data-rgb"]);
+    }
     if (this.#disposed) {
       throw new Error("OPRC procedural pipeline preparation outlived its device/owner");
     }
     ring.prepared = true;
+  }
+
+  #groupedBcDestinationKind(format: GPUTextureFormat, kind: "bc7" | "bc5"): boolean {
+    if (this.#device.features.has("texture-compression-bc")) {
+      return kind === "bc5" ? format === "bc5-rg-unorm" || format === "bc5-rg-snorm" :
+        format === "bc7-rgba-unorm" || format === "bc7-rgba-unorm-srgb";
+    }
+    return kind === "bc5" ? format === "rg16unorm" : format === "rgba8unorm" || format === "rgba8unorm-srgb";
+  }
+
+  #groupedBcSemantic(format: GPUTextureFormat): ImageTextureSemantic {
+    return format === "rg16unorm" ? "normal-xy" : format === "rgba8unorm-srgb" ? "color-rgba" : "data-rgb";
   }
 
   #ensureOprcProceduralRing(): OprcProceduralRingState {
@@ -2272,10 +2373,7 @@ ${PORTABLE_BC_DECODE_WGSL}
         [req.destPlane2, "bc7"]
       ] as const) {
         const fmt = dest.texture.format;
-        const okFmt =
-          kind === "bc5"
-            ? fmt === "bc5-rg-unorm" || fmt === "bc5-rg-snorm"
-            : fmt === "bc7-rgba-unorm" || fmt === "bc7-rgba-unorm-srgb";
+        const okFmt = this.#groupedBcDestinationKind(fmt, kind);
         if (!okFmt) {
           throw new Error(`OPRC destination format mismatch: expected ${kind}, got ${fmt}`);
         }
@@ -2299,7 +2397,9 @@ ${PORTABLE_BC_DECODE_WGSL}
 
       const rowStrideBytes = Math.ceil((blocksX * 16) / 256) * 256;
       const rowStrideVec4 = rowStrideBytes / 16;
-      const planeVec4 = rowStrideVec4 * blocksY;
+      const outputAlignment = this.#device.features.has("texture-compression-bc") ? 1 :
+        Math.max(1, this.#device.limits.minStorageBufferOffsetAlignment / 16);
+      const planeVec4 = Math.ceil(rowStrideVec4 * blocksY / outputAlignment) * outputAlignment;
       const needWords =
         p.baseGridWords.length + p.splatWords.length + p.sdfWords.length;
       if (
@@ -2443,6 +2543,7 @@ ${PORTABLE_BC_DECODE_WGSL}
     this.#oprcDispatches += plan.length;
     pass.end();
 
+    const portable: Parameters<ImageTextureTranscoder["recordPortableBc"]>[1][number][] = [];
     for (const entry of plan) {
       const copyW = entry.blocksX * 4;
       const copyH = entry.blocksY * 4;
@@ -2452,6 +2553,11 @@ ${PORTABLE_BC_DECODE_WGSL}
         [entry.p2Vec4 * 16, entry.req.destPlane2]
       ];
       for (const [byteOff, dest] of copies) {
+        if (!this.#device.features.has("texture-compression-bc")) {
+          portable.push({ semantic: this.#groupedBcSemantic(dest.texture.format), blocks: slot.outputBuffer,
+            offset: byteOff, pitch: entry.rowStrideBytes, width: copyW, height: copyH, destination: dest });
+          continue;
+        }
         command.gpu_encoder.copyBufferToTexture(
           {
             buffer: slot.outputBuffer,
@@ -2468,6 +2574,7 @@ ${PORTABLE_BC_DECODE_WGSL}
         );
       }
     }
+    this.recordPortableBc(command, portable);
     this.#records += plan.length;
     return "recorded";
   }
