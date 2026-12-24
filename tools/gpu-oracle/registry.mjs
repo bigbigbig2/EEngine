@@ -658,6 +658,14 @@ entry: "runPineMaterialGpu",
     description: "Production coverage on a device without BC for an untextured release."
   }),
   Object.freeze({
+    name: "view-geometry-core-bindings",
+    file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
+    entry: "runViewGeometryCoreBindingsGpuOracle",
+    allowPrefixes: ["engine/src/render/assets/", ".local/extreme-web-asset/"],
+    timeoutMs: 85000,
+    description: "Original-source coverage with eight storage bindings and no subgroup feature."
+  }),
+  Object.freeze({
     name: "view-geometry-cluster-recovery",
     file: "engine/tests/oracle/view-geometry-coverage-gpu.mjs",
     entry: "runViewGeometryClusterRecoveryGpuOracle",

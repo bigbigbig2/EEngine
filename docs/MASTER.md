@@ -31,6 +31,8 @@ R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡�
 ## 当前交接
 
 - **R0.29 Core8 换代与释放**。已登记的 optics/OMM 从生产者继承 epoch，独立覆盖必须明示版本。同一 encoder 不会覆写已交付的旧 arena，退役以实际 fence 为准。`.local/validation/R0.29/core8-generation-before.log` 两个负控失败，修复后 11/11（含 fence）；`core8-same-encoder.json` 中 D3D12 GPU 交错派发实际读到新旧版本 401/501，正反顺序、异长表均吻合。能力、f16 与材质路由三个点名文件另有 10/10；这些 CPU 合同不替代无 BC 资产或低绑定实机。
+- **R0.29 已实测的能力范围**。`no-first-instance.json`、`no-bc-untextured.json`、`core-bindings-no-subgroup.json` 的独立原几何参考各四组。最后一组设备实际只有 8 个 storage bindings，无 subgroup、BC 和 indirect-first-instance。`micro-ntc-tail.json` 在有、无 subgroup 两个真实设备配置上对同 payload 的 CPU 参考，法线误差均 0.4784°；未知宽度的 fallback 仍单列为 CPU 合同。
+- **R0.29 无 BC 纹理阻断**。`TextureResidency.source`、`VirtualTextureResidency.stageInternal`、`ImageTextureTranscoder.prepare` 明确拒绝非 R8 的 BC 资产，三个点名 storage/纹理合同 22 项通过并保留此负控。无纹理和精确 R8 的成功不能签彩色、法线和材料图。沿现有格式选择入口推导 uncompressed 物理驻留，必须同时处理普通纹理、VT 页与尾 mip、MicroNTC/预编码页、采样及实际字节预算；不以关闭材质或改变支持声明绕过。
 
 - **原故障与已有候选**。R0.28 的原始 901 项负控显示目标副瓣可因抢槽顺序消失，见 `.local/validation/R0.28/distant-placement-sssr-secondary-cliff.json`。提交 `c62e6d51e` 保留 900 槽并引入同帧批次。它是本轮继续复核的候选。
 - **旧收据的覆盖范围**。`.local/validation/R0.28/sssr-secondary-cliff.json` 保存 899、900 和两组 901 的申请统计与目标方向，四组均为相位 0。探针将首末采样的 `raw_and_aux` 第 9 位做并集，末次采样已可能取到着色后的距离位。收据只能用于定位，无法签实际射线数、逐批守恒、命中、写回与合成。见 [cliff 探针](../engine/tests/oracle/sssr-algorithm-gpu.mjs)和[着色后的 aux 布局](../engine/src/shaders/sssr/sssr_common.ts)。

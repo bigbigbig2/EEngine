@@ -199,7 +199,8 @@ async function runCoverage(clusterRecovery, rejectPressure = false, injected = n
     assert.ok(samples.some((sample) => sample.control[7] > 0),
       `moving camera must recover predicted hidden geometry: ${JSON.stringify(samples)}`);
     return { status: "passed", samples, sourceInstances: 130, packetRefs: 128, sameFrameReadbackControl: false,
-      indirectFirstInstance: device.features.has("indirect-first-instance"), bc: device.features.has("texture-compression-bc") };
+      indirectFirstInstance: device.features.has("indirect-first-instance"), bc: device.features.has("texture-compression-bc"),
+      subgroups: device.features.has("subgroups"), storageBindings: device.limits.maxStorageBuffersPerShaderStage };
   } finally { renderer.destroy(); resources.forEach((value) => value.destroy()); }
 }
 
@@ -226,6 +227,20 @@ export async function runViewGeometryNoBcGpuOracle() {
   try {
     const result = await runCoverage(false, false, { adapter, device });
     assert.equal(result.bc, false);
+    return result;
+  } finally { device.destroy(); }
+}
+
+export async function runViewGeometryCoreBindingsGpuOracle() {
+  const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+  const device = await adapter.requestDevice({
+    requiredFeatures: ["core-features-and-limits", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 8, maxSampledTexturesPerShaderStage: 16 }
+  });
+  try {
+    const result = await runCoverage(false, false, { adapter, device });
+    assert.equal(result.storageBindings, 8);
+    assert.equal(result.subgroups, false);
     return result;
   } finally { device.destroy(); }
 }
