@@ -14,6 +14,7 @@ import {
 } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { CLOSURE_PIXEL_FLAG_COAT } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
 import { SSSR_LOBE_FORMAT } from "../../.test-dist/shaders/sssr/sssr_surface_lobes.js";
+import { reflClassifyBinHistWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 import {
   OPAQUE_DEFERRED_FLAG_COAT,
   OPAQUE_DEFERRED_FLAG_VALID,
@@ -391,10 +392,24 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       const tilesX = width / 16;
       const tileCount = tilesX * (height / 16);
       const targetTile = 22 * tilesX + 40;
+      // Use production classification in two dispatches. The test-only entry mapping
+      // guarantees the same receiver is classified after the other 900 tiles.
+      const targetGroup = `vec2u(${targetTile % tilesX}u, ${Math.floor(targetTile / tilesX)}u)`;
+      const classifyLayout = device.createPipelineLayout({ bindGroupLayouts: [runtime.programs.classifyG0Layout, runtime.programs.classifyG1Layout] });
+      const makeOrderedClassify = async (targetOnly) => {
+        const code = reflClassifyBinHistWgsl()
+          .replace("@builtin(workgroup_id) group: vec3u", "@builtin(workgroup_id) dispatched: vec3u")
+          .replace("  atomicStore(&wg_bin_hist[lane], 0u);", `  let group = ${targetOnly ? `vec3u(${targetGroup}, 0u)` : "dispatched"};
+  ${targetOnly ? "" : `if (all(group.xy == ${targetGroup})) { return; }`}
+  atomicStore(&wg_bin_hist[lane], 0u);`);
+        return device.createComputePipelineAsync({ layout: classifyLayout, compute: { module: device.createShaderModule({ code }), entryPoint: "main" } });
+      };
+      const [remoteClassify, targetClassify] = await Promise.all([makeOrderedClassify(false), makeOrderedClassify(true)]);
       const evidence = [];
-      for (const [candidates, placement] of [[899, "early"], [900, "early"], [901, "early"], [901, "late"]]) {
+      const cases = [[899, "early"], [900, "early"], [901, "early"], [901, "late"]];
+      for (const [candidates, placement, wantedPhase] of [0, 1].flatMap((phase) => cases.map(([n, place]) => [n, place, phase]))) {
         runtime.invalidate();
-        const phase = runtime.phase;
+        const caseResources = resources.length;
         const tiles = new Set([targetTile, targetTile + 1]);
         for (let rank = 0; tiles.size < candidates; rank++) {
           tiles.add(placement === "early" ? rank : tileCount - 1 - rank);
@@ -405,13 +420,29 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
           height,
           frameIndex: 7,
           roughnessFn: (x, y) => tiles.has(tileAt(x, y)) ? 0.16 : 0.95,
-          normalFn: () => [0, 0.6, 0.8],
-          prevLitRgbFn: (x) => x === 320 ? [12, 4, 1] : [0.1, 0.1, 0.1],
+          // Orthographic reverse Z: the base lobe points +X and toward the camera,
+          // above the receiver until it reaches the camera-facing edge of the stripe.
+          // The coat points in +Y instead. The stripe is outside both measured tiles.
+          normalFn: (x) => x >= 688 && x < 696 ? [-1, 0, 0] : [0.6, 0, 0.8],
+          depthFn: (x) => x >= 688 && x < 696 ? 0.51 : 0.5,
+          prevLitRgbFn: (x) => x >= 344 && x < 348 ? [12, 4, 1] : [0, 0, 0],
           coatFn: (x, y) => tiles.has(tileAt(x, y))
-            ? { factor: 0.85, roughness: 0.065, normal: [0.6, 0, 0.8] }
+            ? { factor: 0.85, roughness: 0.065, normal: [0, 0.6, 0.8] }
             : null,
           allowCoat: true
         });
+        if (wantedPhase !== 0) {
+          check(runtime.prepare({ ...fixture, reset: true }), "secondary cliff warmup prepare failed");
+          const warmup = device.createCommandEncoder({ label: "R0.28 advance submitted phase" });
+          runtime.encode(warmup);
+          device.queue.submit([warmup.finish()]);
+          const warmupDone = device.queue.onSubmittedWorkDone();
+          runtime.commit(warmupDone);
+          await warmupDone;
+        }
+        const phase = runtime.phase;
+        check(phase === wantedPhase, "fixture did not advance the submitted phase");
+        const injectSpatial = phase === 0;
         check(runtime.prepare({ ...fixture, reset: true }), "secondary cliff prepare failed");
         const frame = runtime.frame;
         const { capacity } = frame;
@@ -452,6 +483,23 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         let poolRead;
         const { rawAndAux, rayAndMissBuf } = runtime.pending.set;
         encoder.beginComputePass = function (descriptor) {
+          if (descriptor?.label === "Refl/ClassifyBinSort" && candidates === 901 && placement === "late") {
+            const pass = beginComputePass.call(this, descriptor);
+            const dispatch = pass.dispatchWorkgroups;
+            let classified = false;
+            pass.dispatchWorkgroups = function (x, y = 1, z = 1) {
+              if (!classified) {
+                classified = true;
+                this.setPipeline(remoteClassify);
+                dispatch.call(this, x, y, z);
+                this.setPipeline(targetClassify);
+                dispatch.call(this, 1, 1, 1);
+              } else {
+                dispatch.call(this, x, y, z);
+              }
+            };
+            return pass;
+          }
           if (descriptor?.label === "Refl/TraceHiz") {
             // Read after scatter and before TraceHiz or A-Trous reuses queue storage.
             classifyRead ??= readBuffer(this, rawAndAux, capacity.tracePixels * 8);
@@ -470,11 +518,13 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
               args: readBuffer(this, frame.args, REFL_SEC_DENOISE_ARGS_OFFSET + 16),
               temporal: readBuffer(this, base, historyBytes, historyOffset)
             });
-            this.copyBufferToBuffer(injectedHistory, 0, base, historyOffset, historyBytes);
+            if (injectSpatial) this.copyBufferToBuffer(injectedHistory, 0, base, historyOffset, historyBytes);
           }
           if (descriptor?.label !== "Refl/SecondaryTemporalBatch") return beginComputePass.call(this, descriptor);
-          this.copyBufferToBuffer(markers, 0, frame.statistics, 0, frame.statistics.size);
-          this.copyBufferToBuffer(markers, 0, frame.resolved.secondaryBase, capacity.secondaryLayout.skyOffsetWords * 4, skyWords * 4);
+          if (injectSpatial) {
+            this.copyBufferToBuffer(markers, 0, frame.statistics, 0, frame.statistics.size);
+            this.copyBufferToBuffer(markers, 0, frame.resolved.secondaryBase, capacity.secondaryLayout.skyOffsetWords * 4, skyWords * 4);
+          }
           const before = capturePrimary();
           const pass = beginComputePass.call(this, descriptor);
           const end = pass.end;
@@ -494,6 +544,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         const raw = new Uint32Array(await (await classifyRead)());
         const classified = new Uint32Array(await (await poolRead)());
         const secondaryByTile = new Map();
+        const targetBatches = new Set();
         const seen = new Uint8Array(capacity.tracePixels);
         const faults = { unexpected: 0, duplicate: 0, sub: 0, bin: 0, primaryInTail: 0 };
         const batchCounts = [];
@@ -528,6 +579,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
             if (sub !== ((raw[2 * trace + 1] >>> 6) & 3)) faults.sub++;
             if (bin !== ((raw[2 * trace + 1] >>> 10) & 63)) faults.bin++;
             secondaryByTile.set(tile, (secondaryByTile.get(tile) ?? 0) + 1);
+            if (tile === targetTile) targetBatches.add(batch);
           }
           for (let bin = 0; bin < 64; bin++) {
             if (histogram[bin] !== counts[4 + bin]) faults.bin++;
@@ -553,6 +605,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
           }
         }
         const targetRays = secondaryByTile.get(targetTile) ?? 0;
+        faults.targetDidNotSpill = Number(candidates === 901 && placement === "late" && !targetBatches.has(1));
         const primaryWrites = { statistics: 0, sky: 0 };
         check(primaryProducts.length === batches.length - 1, "missing primary product snapshots for continuation");
         for (const { before, after } of primaryProducts) {
@@ -560,7 +613,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
             const oldWords = new Uint32Array(await (await before[field])());
             const newWords = new Uint32Array(await (await after[field])());
             for (let i = 0; i < oldWords.length; i++) {
-              check(oldWords[i] === probeMarker, "missing primary write-domain marker");
+              if (injectSpatial) check(oldWords[i] === probeMarker, "missing primary write-domain marker");
               primaryWrites[field] += Number(oldWords[i] !== newWords[i]);
             }
           }
@@ -578,24 +631,33 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         faults.spatialChangedHistory = 0;
         faults.spatialCoverage = 0;
         const actualTemporal = new Uint32Array(await (await filter.temporal)());
-        for (let i = 0; i < temporalInput.length; i++) {
-          faults.spatialChangedHistory += Number(temporalInput[i] !== product[historyOffset / 4 + i]);
-          faults.spatialCoverage += Number(Boolean(temporalInput[i]) !== Boolean(product[directionOffset / 4 + i]));
+        const spatialInput = injectSpatial ? temporalInput : actualTemporal;
+        for (let i = 0; i < spatialInput.length; i++) {
+          faults.spatialChangedHistory += Number(spatialInput[i] !== product[historyOffset / 4 + i]);
+          faults.spatialCoverage += Number(Boolean(spatialInput[i]) !== Boolean(product[directionOffset / 4 + i]));
         }
         const interior = targetTraceY * capacity.traceWidth + targetTraceX;
         const edge = interior + 7;
         const filteredInterior = product[directionOffset / 4 + interior];
         const filteredEdge = product[directionOffset / 4 + edge];
         const decodeRed = (word) => (word & 511) * 2 ** ((word >>> 27) - 24);
-        faults.spatialIgnoredNeighbor = Number(!(decodeRed(filteredEdge) > decodeRed(filteredInterior)));
-        const targetTemporalHits = Array.from({ length: 64 }, (_, i) => actualTemporal[interior + (i & 7) + (i >>> 3) * capacity.traceWidth]).filter(Boolean).length;
-        evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetDirections, targetTemporalHits, filteredInterior, filteredEdge, batches: batchCounts, faults });
+        faults.spatialIgnoredNeighbor = Number(injectSpatial && !(decodeRed(filteredEdge) > decodeRed(filteredInterior)));
+        const targetWords = (words, offset) => Array.from({ length: 64 }, (_, i) => words[offset + interior + (i & 7) + (i >>> 3) * capacity.traceWidth]);
+        const targetTemporal = targetWords(actualTemporal, 0);
+        const targetSpatial = targetWords(product, directionOffset / 4);
+        const targetTemporalHits = targetTemporal.filter(Boolean).length;
+        const targetTemporalPeak = Math.max(...targetTemporal.map(decodeRed));
+        faults.missingBrightStripe = Number(targetTemporalHits === 0 || targetTemporalPeak <= 0.5);
+        evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetBatches: [...targetBatches], targetDirections, targetTemporal, targetSpatial, targetTemporalHits, targetTemporalPeak, filteredInterior, filteredEdge, batches: batchCounts, faults });
+        for (const resource of resources.splice(caseResources)) resource.destroy();
       }
       check(errors.length === 0, errors.join("; "));
-      const firstDirections = evidence[0].targetDirections;
-      const directionDrift = evidence.some((sample) => sample.targetDirections.some((direction, i) => direction !== firstDirections[i]));
-      const spatialDrift = evidence.some((sample) => sample.filteredEdge !== evidence[0].filteredEdge || sample.filteredInterior !== evidence[0].filteredInterior);
-      if (directionDrift || spatialDrift || evidence.some(({ missing, pending, faults }) =>
+      const targetDrift = evidence.some((sample) => {
+        const reference = evidence.find(({ phase }) => phase === sample.phase);
+        return ["targetDirections", "targetTemporal", "targetSpatial"].some((field) =>
+          sample[field].some((value, i) => value !== reference[field][i]));
+      });
+      if (targetDrift || evidence.some(({ missing, pending, faults }) =>
         missing.length !== 0 || pending.length !== 0 || Object.values(faults).some(Boolean))) {
         const error = new Error("Ray coverage or product ownership failed at the production capacity cliff");
         error.oracleSummary = { capacity: 900, evidence };
