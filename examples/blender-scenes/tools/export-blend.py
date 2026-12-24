@@ -1195,6 +1195,29 @@ def collect_bsdfs(sock, visited=None, out=None, group_bindings=None):
     return out
 
 
+def has_face_dependent_emission(by_type):
+    """A geometry-side transparent/emission mix is not a bounded constant emissive
+    material. Retain the existing approximate export only with an explicit
+    unresolved source issue until all ray consumers can evaluate that law."""
+    if "ShaderNodeEmission" not in by_type or "ShaderNodeBsdfTransparent" not in by_type:
+        return False
+    for mix_node, _, bindings in by_type.get("ShaderNodeMixShader", ()):
+        socket, bindings = resolve_group_input_socket(mix_node.inputs[0], bindings)
+        visited = set()
+        while socket is not None and socket.is_linked:
+            link = socket.links[0]
+            node = link.from_node
+            if node in visited:
+                break
+            visited.add(node)
+            if node.bl_idname == "ShaderNodeNewGeometry" and link.from_socket.name == "Backfacing":
+                return True
+            if node.bl_idname != "NodeReroute":
+                break
+            socket, bindings = resolve_group_input_socket(node.inputs[0], bindings)
+    return False
+
+
 def normalize_material(mat):
     """Rewrite mat.node_tree in place into a clean glTF-compatible Principled BSDF graph."""
     if mat is None or not mat.use_nodes or mat.node_tree is None:
@@ -1424,7 +1447,8 @@ def normalize_material(mat):
         else:
             kind = "legacy-fallback"
 
-    if kind == "legacy-fallback":
+    face_dependent_emission = kind == "legacy-emission" and has_face_dependent_emission(by_type)
+    if kind == "legacy-fallback" or face_dependent_emission:
         fidelity = "unsupported"
     elif normal_src is not None and normal_src[0] == "bump":
         fidelity = "baked"
@@ -1534,6 +1558,8 @@ def normalize_material(mat):
         mat.use_backface_culling = False
     if alpha_masked:
         mat["__ee_alpha_mask"] = 1
+    if face_dependent_emission:
+        return "legacy-face-dependent-emission", fidelity
     return kind, fidelity
 
 
@@ -1738,12 +1764,16 @@ def main():
     mat_summary = {}
     fidelity_census = {"exact": 0, "baked": 0, "bounded": 0, "unsupported": 0}
     masked_names = set()
+    unresolved_face_emission = []
     for mat in used_mats:
         kind, fidelity = normalize_material(mat)
         mat_summary[kind] = mat_summary.get(kind, 0) + 1
         fidelity_census[fidelity] = fidelity_census.get(fidelity, 0) + 1
+        if kind == "legacy-face-dependent-emission":
+            unresolved_face_emission.append("material-face-dependent-emission-unresolved:" + mat.name)
         if mat.get("__ee_alpha_mask"):
             masked_names.add(mat.name)
+    meta["sourceIssues"].extend(sorted(unresolved_face_emission))
 
     # 6. Switch active window scene to export_scene and export binary .glb
     bpy.context.window.scene = export_scene
