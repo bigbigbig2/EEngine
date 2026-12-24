@@ -12,6 +12,17 @@ export const heroEvents = Object.freeze({
   "lone-monk": { camera: "cam.001", focus: "arcade edges / courtyard", owner: "R7.01" }
 });
 
+/** Each RPC ships only one full-grid payload. The caller keeps the view paused
+ * and verifies the frame identity of every returned plane before using it. */
+export async function captureHeroChannels(session) {
+  const result = {};
+  for (const name of ["physical_composite", "velocity", "instance_id", "depth_linear"]) {
+    const channels = await captureChannels(session, [name], { float32: false });
+    result[name] = channels[name];
+  }
+  return result;
+}
+
 /** Bounded replay working set: one source frame, the last-frame HDR proxy and small metadata. */
 export function heroReplaySpool(directory, width, height) {
   const count = width * height;
@@ -116,7 +127,7 @@ export async function heroBaseline(session, scene, directory, totalFrames = 8) {
       for (let warm = 0; warm < 8; warm++) await step(path[0], false);
       for (const [frame, sample] of path.entries()) {
         const actual = await step(sample, false);
-        const channels = await captureChannels(session, ["physical_composite", "velocity", "instance_id", "depth_linear"], { float32: false });
+        const channels = await captureHeroChannels(session);
         const presentMeta = await captureChannels(session, ["post_translucency_hdr"], { float32: false, includeBinary: false });
         const physical = signalIdentity("physical_composite", channels.physical_composite);
         const present = signalIdentity("post_translucency_hdr", presentMeta.post_translucency_hdr);

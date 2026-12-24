@@ -25,6 +25,20 @@ test("AOV readback keeps identity without retaining encoded frame payloads", asy
   for (const channel of Object.values(channels)) assert.deepEqual(channel.meta, { viewFrame: 9, frameCount: 17 });
 });
 
+test("flagship readback transports one plane at a time and keeps each observed frame", async () => {
+  const { captureHeroChannels } = await import("../diagnostics/lib/hero-baseline.mjs");
+  const calls = [];
+  const session = { ecp: async (_domain, _action, args) => {
+    assert.equal(args.channels.length, 1);
+    const name = args.channels[0];
+    calls.push(name);
+    return { viewFrame: calls.length, frameCount: 30 + calls.length, channels: {} };
+  } };
+  const captured = await captureHeroChannels(session);
+  assert.deepEqual(calls, ["physical_composite", "velocity", "instance_id", "depth_linear"]);
+  assert.deepEqual(Object.values(captured).map(({ meta }) => meta.viewFrame), [1, 2, 3, 4]);
+});
+
 /** Deterministic textured scene: grey walls with a red panel and fine stripes. */
 function scene({ shift = 0, red = 1 } = {}) {
   const hdr = new Float32Array(N * 3);
