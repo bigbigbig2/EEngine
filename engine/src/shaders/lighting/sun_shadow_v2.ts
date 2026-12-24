@@ -1856,19 +1856,26 @@ var<workgroup> changed:atomic<u32>;
   let max_tiles=sun_params.flags_frame.z;
   if(tile>=max_tiles){return;}
   if(lid==0u){
-    let tf=atomicLoad(&tile_flags[tile]);var need=false;
+    let tf=atomicLoad(&tile_flags[tile]);var neighbor_mask=0u;
     if((tf&0x00400000u)!=0u){
-      for(var y=-1;y<=1&&!need;y++){for(var x=-1;x<=1;x++){
+      for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
         let p=clamp(vec2i(g.xy)+vec2i(x,y),vec2i(0),vec2i(grid)-1);
         let word=atomicLoad(&tile_flags[u32(p.y)*grid.x+u32(p.x)]);
-        if(((word>>2u)&3u)!=SUN_CERT_ALL_DARK){need=true;break;}
+        if(((word>>2u)&3u)!=SUN_CERT_ALL_DARK){neighbor_mask|=1u<<u32((y+1)*3+x+1);}
       }}
     }
-    promote=select(0u,1u,need);atomicStore(&changed,0u);
+    promote=neighbor_mask;atomicStore(&changed,0u);
   }
-  if(workgroupUniformLoad(&promote)==0u){return;}
-  let pixel=g.xy*8u+vec2u(lid&7u,lid>>3u);
-  if(all(pixel<dims)){
+  let neighbor_mask=workgroupUniformLoad(&promote);
+  if(neighbor_mask==0u){return;}
+  let x=lid&7u;let y=lid>>3u;
+  let pixel=g.xy*8u+vec2u(x,y);
+  // Radius 4 nearest-distance dilation can affect a filtered pixel only when
+  // radius 2 of that pixel contains potentially nonblack history. Tighten the
+  // conservative tile halo to its actual Chebyshev radius-6 support.
+  let x_mask=2u|select(0u,1u,x<=5u)|select(0u,4u,x>=2u);
+  let support=(x_mask<<3u)|select(0u,x_mask,y<=5u)|select(0u,x_mask<<6u,y>=2u);
+  if(all(pixel<dims)&&(neighbor_mask&support)!=0u){
     let i=pixel.y*dims.x+pixel.x;let word=raw[i];
     // Bit15 with completed black means distance provenance; with pending it
     // remains the existing VSM-invalid receipt. Convert exactly this proved
@@ -2561,6 +2568,10 @@ ${movingReprojBlock}
           reproj_ok = false;
         }
       }` : ""}
+      // A wholly certified black tile may need exact distance on its edge,
+      // but its proved current visibility must remain black immediately even
+      // on the slow (distance-promoted) history path.
+      if(reproj_ok&&((center_s0>>2u)&3u)==SUN_CERT_ALL_DARK&&raw_vis==0.0&&prev_data.x>0.0){reproj_ok=false;}
       if (revert_m2f_edge && reproj_ok && dyn_reproj && abs(raw_vis - prev_data.x) > 0.04) {
         atomicStore(&wg_need_clamp_a, 1u);
       }

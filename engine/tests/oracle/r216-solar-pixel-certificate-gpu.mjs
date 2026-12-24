@@ -44,7 +44,7 @@ function classify(record,raw,tileBytes,boxes){
  const u=new Uint32Array(record),f=new Float32Array(record);
  const report={pixels:N,eligible:0,excluded:0,short:0,queued:0,stage2:0,traced:0,handed:0,finalPending:0,routePending:0,routeLost:0,transparentExact:0,transparentTinted:0,
    shortLit:0,shortDark:0,mixedUnknownTiles:0,mixedShort:0,falseLit:0,falseGlassSelf:0,falseGlassExternal:0,falseDark:0,shortWithoutProof:0,
-   shortFinalWrong:0,eligibleLost:0,duplicate:0,queueUnseen:0,referenceTraced:0,traceFalseClear:0,traceFalseDark:0,distancePromoted:0,promotedDistanceCompared:0,promotedDistanceError:0,promotedDistanceMaxAbsM:0,
+   shortFinalWrong:0,eligibleLost:0,duplicate:0,queueUnseen:0,referenceTraced:0,traceFalseClear:0,traceFalseDark:0,distancePromoted:0,promotedDistanceCompared:0,promotedDistanceError:0,promotedProofError:0,promotedDistanceMaxAbsM:0,
    firstErrors:[],actualTriangleTests:u[4],actualTlasNodes:u[2],actualBlasNodes:u[3]};
  const tilesX=Math.ceil(W/8),tilesY=Math.ceil(H/8),mix=new Uint32Array(tilesX*tilesY*2),detail=[];
  const error=(kind,i,origin,dir,hit,glass,vis,flags)=>{
@@ -68,6 +68,7 @@ function classify(record,raw,tileBytes,boxes){
   let hit=Infinity,glass=false,glassSelf=false;
   for(const box of boxes){const t=intersect(origin,dir,near,far,box);if(box.glass){glass||=Number.isFinite(t);glassSelf||=Number.isFinite(t)&&origin.every((x,k)=>x>=box.min[k]&&x<=box.max[k]);}else hit=Math.min(hit,t);}
   const blocked=Number.isFinite(hit);
+  if((flags&F.distancePromoted)&&(!blocked||pending||vis>.001)){report.promotedProofError++;error("promoted black certificate",i,origin,dir,hit,glass,vis,flags);}
   if((flags&F.distancePromoted)&&!pending&&!glass&&blocked&&(flags&F.traced)){
     const surface=Math.min(...boxes.filter(b=>!b.glass).map(b=>intersectSurface(origin,dir,near,far,b)));const distance=decodeFloat16((raw[i]>>>16)&0x7fff),d=Math.abs(distance-surface);
     report.promotedDistanceCompared++;report.promotedDistanceMaxAbsM=Math.max(report.promotedDistanceMaxAbsM,d);
@@ -169,7 +170,7 @@ export async function runR216SolarPixelCertificateGpu(){
    sun.certAuditForceTrace=false;
    const report={name,normal:n,forced:fr,normalRouting,cold,forcedRouting:routing,forcedDisagreement,forcedTintDisagreement,forcedMissing,traceSavings:fr.traced-n.traced,triangleSavings:fr.actualTriangleTests-n.actualTriangleTests};
    check(n.short>0&&n.mixedShort>0,"Mixed UNKNOWN tile short-circuit control absent "+JSON.stringify(report));
-   check(n.eligibleLost===0&&n.duplicate===0&&n.queueUnseen===0&&n.routeLost===0&&n.falseLit===0&&n.falseDark===0&&n.shortWithoutProof===0&&n.shortFinalWrong===0&&n.promotedDistanceError===0&&n.traceFalseClear===0&&n.traceFalseDark===0&&forcedDisagreement===0&&forcedTintDisagreement===0,
+   check(n.eligibleLost===0&&n.duplicate===0&&n.queueUnseen===0&&n.routeLost===0&&n.falseLit===0&&n.falseDark===0&&n.shortWithoutProof===0&&n.shortFinalWrong===0&&n.promotedDistanceError===0&&n.promotedProofError===0&&n.traceFalseClear===0&&n.traceFalseDark===0&&forcedDisagreement===0&&forcedTintDisagreement===0,
      "Actual certificate failure against independent authored geometry "+JSON.stringify(report));
    return report;
   };

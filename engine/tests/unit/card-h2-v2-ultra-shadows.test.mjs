@@ -606,3 +606,21 @@ test("R2.12 Selective shadow history: certificate-driven direct write works with
   assert.match(sigTrans, /pyr1:/);
   assert.match(sigTrans, /pyr2:/);
 });
+
+/** The filter can use nearest distance only within 4 pixels of a pixel whose
+ * 2-pixel visibility neighborhood may be nonblack. Certify the tight 6-pixel
+ * support against every position and adjacent tile, including diagonals. */
+test("R2.11 exact certificate distance support is at most six pixels",async()=>{
+ const {sunShadowDistanceHaloWgsl}=await import("../../.test-dist/shaders/lighting/sun_shadow_v2.js");
+ const shader=sunShadowDistanceHaloWgsl(false);
+ assert.match(shader,/x_mask=2u\|select\(0u,1u,x<=5u\)\|select\(0u,4u,x>=2u\)/);
+ assert.match(shader,/neighbor_mask&support/);
+ assert.equal((shader.match(/var<storage,/g)||[]).length,5);
+ for(let y=0;y<8;y++)for(let x=0;x<8;x++){
+  const xm=2|(x<=5?1:0)|(x>=2?4:0),support=(xm<<3)|(y<=5?xm:0)|(y>=2?xm<<6:0);
+  for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+   let nearest=Infinity;for(let py=dy*8;py<dy*8+8;py++)for(let px=dx*8;px<dx*8+8;px++)nearest=Math.min(nearest,Math.max(Math.abs(px-x),Math.abs(py-y)));
+   assert.equal(!!(support&(1<<((dy+1)*3+dx+1))),nearest<=6);
+  }
+ }
+});
