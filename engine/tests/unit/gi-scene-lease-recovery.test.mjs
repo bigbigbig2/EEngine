@@ -749,6 +749,9 @@ test("Core8 same-layout immutable optics replacement copies only the changed ran
   assert.equal(a.arena.words[a.offsets[4]],41);
   const next=make("new immutable optics",48);next.words[0]=73;
   query.setShadowResources({optics:next,ommWords:omm,opticsEpoch:2,ommEpoch:1});
+  const originalBudget=query.maximumBytes;query.maximumBytes=query.byteLength+80;
+  assert.equal(query.canEncodeCoreMeta(next,omm),true,"preflight must admit same-layout reuse when a new full arena would exceed budget");
+  query.maximumBytes=originalBudget;
   const second=commands(),b=query.prepareCoreMeta(second);
   assert.equal(b.arena,a.arena,"same layout must reuse one arena");
   assert.deepEqual(second.copyLabels,["new immutable optics"]);second.replay();assert.equal(b.arena.words[b.offsets[4]],73);

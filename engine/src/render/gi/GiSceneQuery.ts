@@ -1958,6 +1958,13 @@ export class GiSceneQuery extends GiGpuOwner {
     return this.shadowHasUnbackedAlphaTestedCasters;
   }
 
+  private coreMetaLayoutMatches(item:CoreMetaSnapshot,sources:readonly GPUBuffer[],bytes:number):boolean {
+    if(item.layoutBytes!==bytes||item.offsets.length!==sources.length||
+      !item.staticSources.every((source,index)=>source===sources[index+6]))return false;
+    let offset=0;for(let i=0;i<sources.length;i++){if(item.offsets[i]!==offset/4)return false;offset+=sources[i]!.size;}
+    return true;
+  }
+
   /** Authoritative check that Core8 merged meta arena & uniform config fit device binding and owner byte limits. */
   canEncodeCoreMeta(opticsOverride?: GPUBuffer | null, ommOverride?: GPUBuffer | null): boolean {
     if (!this.shadowInlineReady) {
@@ -1965,20 +1972,19 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     const optics = opticsOverride ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics;
     const omm = ommOverride ?? this.shadowOmmWords ?? this.empty;
-    const existing = this.coreMetaSnapshots.find((item) => item.optics === optics && item.omm === omm);
-    if (existing !== undefined) {
-      return existing.configs.size >= 2 || this.byteLength + 80 <= this.maximumBytes;
-    }
-    const bytes =
-      this.top.size +
-      this.instanceCwbvh.size +
-      this.source.sourceSnapshot.size +
-      this.source.records.size +
-      optics.size +
-      omm.size +
-      this.triangleOrig!.size +
-      this.triangleNormals!.size +
-      this.physToOrdinal.size;
+    const sources=[this.top,this.instanceCwbvh,this.source.sourceSnapshot,this.source.records,
+      optics,omm,this.triangleOrig!,this.triangleNormals!,this.physToOrdinal];
+    let bytes=0;for(const source of sources)bytes+=source.size;
+    const current=this.coreMetaCommand;
+    const reusable=this.coreMetaSnapshots.find(item=>this.coreMetaLayoutMatches(item,sources,bytes)&&
+      (current===null||item.lastCommand!==current||
+        // A current-encoder generation is reusable only if its registered
+        // inputs/epochs are still exactly those requested.
+        (item.optics===optics&&item.omm===omm&&item.optics=== (this.shadowOpticsBuffer??this.emptyShadowOptics)&&
+          item.omm===(this.shadowOmmWords??this.empty)&&item.revision===this.coreMetaRevision&&
+          item.opticsEpoch===this.shadowOpticsEpochValue&&item.ommEpoch===this.shadowOmmEpochValue&&
+          item.dynamicSources.every((source,index)=>source===sources[index]))));
+    if(reusable)return reusable.configs.size>=2||this.byteLength+80<=this.maximumBytes;
     return (
       bytes <= this.device.limits.maxStorageBufferBindingSize &&
       bytes <= this.device.limits.maxBufferSize &&
@@ -2040,12 +2046,7 @@ export class GiSceneQuery extends GiGpuOwner {
     const sources = [this.top, this.instanceCwbvh, this.source.sourceSnapshot, this.source.records,
       optics, omm, this.triangleOrig, this.triangleNormals, this.physToOrdinal];
     let bytes=0;for(const source of sources)bytes+=source.size;
-    const sameLayout=(item:CoreMetaSnapshot):boolean=>{
-      if(item.layoutBytes!==bytes||item.offsets.length!==sources.length||
-        !item.staticSources.every((source,index)=>source===sources[index+6]))return false;
-      let offset=0;for(let i=0;i<sources.length;i++){if(item.offsets[i]!==offset/4)return false;offset+=sources[i]!.size;}
-      return true;
-    };
+    const sameLayout=(item:CoreMetaSnapshot):boolean=>this.coreMetaLayoutMatches(item,sources,bytes);
     const sameDynamic=(item:CoreMetaSnapshot):boolean=>item.dynamicSources.every((source,index)=>source===sources[index]);
     const sameSources=(item:CoreMetaSnapshot):boolean=>item.optics===optics&&item.omm===omm;
     const owned=this.coreMetaSnapshots.find(item=>

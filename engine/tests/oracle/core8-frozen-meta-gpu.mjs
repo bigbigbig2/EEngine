@@ -125,7 +125,10 @@ export async function runCore8FrozenMetaGpu(device) {
     await fence;
     // New immutable source but identical arena layout, across submitted commands.
     const freshOptics=source(12,601);overrides.push({optics:freshOptics,opticsEpoch:3,ommWords:ommA,smoothNormals:true});expected.push([601,102,19,1]);
+    const originalBudget=query.maximumBytes;query.maximumBytes=query.byteLength+80;
+    assert.equal(query.canEncodeCoreMeta(freshOptics,ommA),true,"physically reusable Core8 arena must pass preflight at the exact budget");
     const opticalBefore=copyBytes,immutableOptics=await run([3],1),opticalBytes=copyBytes-opticalBefore;assert.equal(opticalBytes,48);
+    query.maximumBytes=originalBudget;
     const freshOmm=source(4,701);overrides.push({optics:freshOptics,opticsEpoch:3,ommWords:freshOmm,ommEpoch:2,smoothNormals:true});expected.push([601,701,19,1]);
     const ommBefore=copyBytes,immutableOmm=await run([4],1),ommBytes=copyBytes-ommBefore;assert.equal(ommBytes,16);
     const resized=await run([2],9);
