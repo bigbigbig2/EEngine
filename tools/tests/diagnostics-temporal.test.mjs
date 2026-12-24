@@ -6,6 +6,25 @@ import { parseVideoArgs } from "../diagnostics/video-parity.mjs";
 
 const W = 160, H = 120, N = W * H;
 
+test("AOV readback keeps identity without retaining encoded frame payloads", async () => {
+  const { captureChannels } = await import("../diagnostics/browser/session.mjs");
+  const floats = Buffer.alloc(8);
+  floats.writeFloatLE(0.5, 0);
+  floats.writeFloatLE(2, 4);
+  const ids = Buffer.alloc(8);
+  ids.writeUInt32LE(0xfedcba98, 0);
+  ids.writeUInt32LE(7, 4);
+  const res = { viewFrame: 9, frameCount: 17, channels: {
+    depth_linear: { available: true, width: 2, height: 1, dtype: "float32", dataBase64: floats.toString("base64") },
+    instance_id: { available: true, width: 2, height: 1, dtype: "uint32", dataBase64: ids.toString("base64") }
+  } };
+  const session = { ecp: async () => res };
+  const channels = await captureChannels(session, ["depth_linear", "instance_id", "missing"]);
+  assert.deepEqual([...channels.depth_linear.data], [0.5, 2]);
+  assert.deepEqual([...channels.instance_id.words], [0xfedcba98, 7]);
+  for (const channel of Object.values(channels)) assert.deepEqual(channel.meta, { viewFrame: 9, frameCount: 17 });
+});
+
 /** Deterministic textured scene: grey walls with a red panel and fine stripes. */
 function scene({ shift = 0, red = 1 } = {}) {
   const hdr = new Float32Array(N * 3);

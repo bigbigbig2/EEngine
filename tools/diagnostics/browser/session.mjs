@@ -68,19 +68,20 @@ export async function openSession({ viewport = [1920, 1080], headed = false, por
  */
 export async function captureChannels(session, names, { float32 = true, includeBinary = true } = {}) {
   const res = await session.ecp("visual", "capture_aov_float", { channels: names, float32, includeBinary });
+  const { channels, ...meta } = res;
   const out = {};
   for (const name of names) {
-    const c = res.channels?.[name];
-    if (!c || !c.available) { out[name] = { available: false, reason: c?.reason ?? "missing", meta: res }; continue; }
+    const c = channels?.[name];
+    if (!c || !c.available) { out[name] = { available: false, reason: c?.reason ?? "missing", meta }; continue; }
     if (!includeBinary) {
-      out[name] = { available: true, width: c.width, height: c.height, components: c.components ?? 4, colorSpace: c.colorSpace, probe: c.probe ?? null, meta: res };
+      out[name] = { available: true, width: c.width, height: c.height, components: c.components ?? 4, colorSpace: c.colorSpace, probe: c.probe ?? null, meta };
       continue;
     }
     const bytes = Buffer.from(c.dataBase64, "base64");
     if (c.dtype === "uint32") {
       const words = new Uint32Array(bytes.byteLength / 4);
       new Uint8Array(words.buffer).set(bytes);
-      out[name] = { available: true, width: c.width, height: c.height, components: c.components ?? 1, words, probe: c.probe ?? null, meta: res };
+      out[name] = { available: true, width: c.width, height: c.height, components: c.components ?? 1, words, probe: c.probe ?? null, meta };
       continue;
     }
     let data;
@@ -95,7 +96,7 @@ export async function captureChannels(session, names, { float32 = true, includeB
     }
     const stride = data.length / (c.width * c.height);
     if (!Number.isInteger(stride)) throw new Error(`capture ${name}: ${data.length} floats do not tile ${c.width}x${c.height}`);
-    out[name] = { available: true, width: c.width, height: c.height, stride, data, colorSpace: c.colorSpace, probe: c.probe ?? null, meta: res };
+    out[name] = { available: true, width: c.width, height: c.height, stride, data, colorSpace: c.colorSpace, probe: c.probe ?? null, meta };
   }
   return out;
 }

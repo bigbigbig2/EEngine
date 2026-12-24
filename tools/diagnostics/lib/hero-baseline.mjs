@@ -121,8 +121,12 @@ export async function heroBaseline(session, scene, directory, totalFrames = 8) {
         const physical = signalIdentity("physical_composite", channels.physical_composite);
         const present = signalIdentity("post_translucency_hdr", presentMeta.post_translucency_hdr);
         const { velocity, instance_id: ids, depth_linear: depth } = channels;
+        const sameFrame = [velocity, ids, depth].every(({ meta }) =>
+          meta?.viewFrame === physical.view && meta.frameCount === physical.frame);
         if (actual.viewFrame !== physical.view || present.view !== physical.view || (frame && lastView + 1 !== present.view) ||
-            physical.serial === present.serial || velocity.stride !== 4 || !ids.words || !depth.available ||
+            present.frame !== physical.frame || present.preExposure !== physical.preExposure || present.displayExposure !== physical.displayExposure ||
+            physical.grid[0] !== width || physical.grid[1] !== height || present.grid[0] !== width || present.grid[1] !== height ||
+            !sameFrame || physical.serial === present.serial || velocity.stride !== 4 || !ids.words || !depth.available ||
             actual.camera.position.some((value, axis) => Math.abs(value - sample.position[axis]) > 1e-5)) throw new Error("unaligned hero frame " + frame);
         lastView = present.view;
         const nearest = { mode: "nearest" };
