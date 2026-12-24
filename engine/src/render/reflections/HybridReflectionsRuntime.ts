@@ -34,6 +34,7 @@ import {
   reflCwbvhMirrorBounceWgsl,
   reflCwbvhResolveAttrsWgsl,
   reflPrefix64Wgsl,
+  reflPrepareSecondaryBatchWgsl,
   reflPrepareWorldArgsWgsl,
   reflShadeWorldCwbvhWgsl,
   reflShadeWorldSdfWgsl,
@@ -193,6 +194,7 @@ type OpticalProfile = "none" | "air" | "cloud";
 type Stage =
   | "classify"
   | "prefix64"
+  | "prepareSecondaryBatch"
   | "scatter"
   | "traceHizNone"
   | "traceHizAir"
@@ -249,6 +251,7 @@ interface Workset {
   readonly hlTexGeoBytes: number;
   readonly hlChunkCap: number;
   readonly secondaryBase: GPUBuffer;
+  readonly secondaryBatchIndices: GPUBuffer;
   readonly activeTiles: GPUBuffer;
   readonly glossyTiles: GPUBuffer;
   readonly l23Args: GPUBuffer;
@@ -282,6 +285,7 @@ interface HybridReflectionsPrograms {
   readonly classifyG0Layout: GPUBindGroupLayout;
   readonly classifyG1Layout: GPUBindGroupLayout;
   readonly prefixG0Layout: GPUBindGroupLayout;
+  readonly prepareSecondaryBatchG0Layout: GPUBindGroupLayout;
   readonly scatterG0Layout: GPUBindGroupLayout;
   readonly traceHizG0Layout: GPUBindGroupLayout;
   readonly traceHizG3Layout: GPUBindGroupLayout;
@@ -538,6 +542,10 @@ export class HybridReflectionsRuntime {
       const prefixG0Layout = device.createBindGroupLayout({
         label: "Refl/prefix64 g0",
         entries: [uniform(0), storage(1, true), storage(2, true)]
+      });
+      const prepareSecondaryBatchG0Layout = device.createBindGroupLayout({
+        label: "Refl/prepare secondary batch g0",
+        entries: [storage(0, true), storage(1, true), storage(2, true), storage(3, true), uniform(4), uniform(5)]
       });
       const scatterG0Layout = device.createBindGroupLayout({
         label: "Refl/scatter g0",
@@ -883,6 +891,7 @@ export class HybridReflectionsRuntime {
         classifyG0Layout,
         classifyG1Layout,
         prefixG0Layout,
+        prepareSecondaryBatchG0Layout,
         scatterG0Layout,
         traceHizG0Layout,
         traceHizG3Layout,
@@ -963,6 +972,10 @@ export class HybridReflectionsRuntime {
         case "prefix64":
           code = reflPrefix64Wgsl();
           layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.programs.prefixG0Layout] });
+          break;
+        case "prepareSecondaryBatch":
+          code = reflPrepareSecondaryBatchWgsl();
+          layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.programs.prepareSecondaryBatchG0Layout] });
           break;
         case "scatter":
           code = reflBinScatterWgsl();
@@ -1161,6 +1174,7 @@ export class HybridReflectionsRuntime {
       const requiredStages: Stage[] = [
         "classify",
         "prefix64",
+        "prepareSecondaryBatch",
         "scatter",
         traceHizStageFor(profile),
         "prepareWorldArgs",
@@ -1655,6 +1669,17 @@ export class HybridReflectionsRuntime {
         capacity.secondaryLayout.maxSecondaryTiles
       ]);
       this.device.queue.writeBuffer(secondaryBase, 0, secHeader);
+      const secondaryBatchCount = Math.max(1, Math.ceil(capacity.traceTiles / Math.max(1, capacity.secondaryLayout.maxSecondaryTiles)));
+      const secondaryBatchIndices = makeBuf(
+        "secondary continuation batch indices",
+        secondaryBatchCount * 256,
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
+      const secondaryBatchData = new Uint32Array(secondaryBatchCount * 64);
+      for (let i = 0; i < secondaryBatchCount; i++) {
+        secondaryBatchData[i * 64] = i;
+      }
+      this.device.queue.writeBuffer(secondaryBatchIndices, 0, secondaryBatchData);
       const activeTiles = makeBuf(
         "active trace tile list",
         Math.max(1, capacity.traceTiles) * 4,
@@ -1710,6 +1735,7 @@ export class HybridReflectionsRuntime {
         hlTexGeoBytes,
         hlChunkCap,
         secondaryBase,
+        secondaryBatchIndices,
         activeTiles,
         glossyTiles,
         l23Args,
@@ -1757,6 +1783,16 @@ export class HybridReflectionsRuntime {
     const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
     const debug = { buffer: diagnostic, size: input.diagnostic ? set.capacity.workPixels * 4 : 4 };
     encoder.clearBuffer(set.counts);
+    encoder.clearBuffer(
+      set.secondaryBase,
+      set.capacity.secondaryLayout.historyOffsetWords * 4 + write * set.capacity.secondaryLayout.historyBankWords * 4,
+      set.capacity.secondaryLayout.historyBankWords * 4
+    );
+    encoder.clearBuffer(
+      set.secondaryBase,
+      set.capacity.secondaryLayout.directionOffsetWords * 4,
+      set.capacity.tracePixels * 4 * 2
+    );
 
     const opticalProfile: OpticalProfile =
       input.atmosphere && input.fog !== null
@@ -1796,6 +1832,7 @@ export class HybridReflectionsRuntime {
 
     const classifyPipe = this.programs.pipelines.classify;
     const prefixPipe = this.programs.pipelines.prefix64;
+    const prepareSecondaryPipe = this.programs.pipelines.prepareSecondaryBatch;
     const scatterPipe = this.programs.pipelines.scatter;
     const traceHizPipe =
       this.programs.pipelines[traceHizStage] ??
@@ -1810,6 +1847,7 @@ export class HybridReflectionsRuntime {
     if (
       !classifyPipe ||
       !prefixPipe ||
+      !prepareSecondaryPipe ||
       !scatterPipe ||
       !traceHizPipe ||
       !prepareWorldPipe ||
@@ -1820,6 +1858,8 @@ export class HybridReflectionsRuntime {
         ? "classify"
         : !prefixPipe
           ? "prefix64"
+          : !prepareSecondaryPipe
+            ? "prepareSecondaryBatch"
           : !scatterPipe
             ? "scatter"
             : !traceHizPipe
@@ -1981,6 +2021,23 @@ export class HybridReflectionsRuntime {
         { binding: 2, resource: { buffer: set.args } }
       ]
     });
+    const secondaryBatchCount = Math.max(
+      1,
+      Math.ceil(set.capacity.traceTiles / Math.max(1, set.capacity.secondaryLayout.maxSecondaryTiles))
+    );
+    const prepareSecondaryGroups = Array.from({ length: secondaryBatchCount }, (_, batchIndex) =>
+      this.groups.create(this.device, {
+        layout: this.programs.prepareSecondaryBatchG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.counts } },
+          { binding: 1, resource: { buffer: set.activeTiles } },
+          { binding: 2, resource: { buffer: set.rawAndAux } },
+          { binding: 3, resource: { buffer: set.secondaryBase } },
+          { binding: 4, resource: { buffer: set.uniform } },
+          { binding: 5, resource: { buffer: set.secondaryBatchIndices, offset: batchIndex * 256, size: 4 } }
+        ]
+      })
+    );
     const scatterG0 = this.groups.create(this.device, {
       layout: this.programs.scatterG0Layout,
       entries: [
@@ -2053,6 +2110,7 @@ export class HybridReflectionsRuntime {
       ]
     });
 
+    const encodeTraceAndWorld = (): void => {
     const traceHizPass = beginNativeComputePass(encoder, 184, { label: "Refl/TraceHiz" });
     traceHizPass.setPipeline(traceHizPipe);
     traceHizPass.setBindGroup(0, traceHizG0);
@@ -2353,6 +2411,9 @@ export class HybridReflectionsRuntime {
       shadeSdfPass.end();
     }
 
+    };
+    encodeTraceAndWorld();
+
     // ── Pass Scope 4 (Scope 185): Refl/Denoise (Full-Res Temporal + R9 + Secondary Clearcoat Temporal) ──
     const prevDepthTex =
       input.previousDepth &&
@@ -2425,6 +2486,7 @@ export class HybridReflectionsRuntime {
     const secAtrous3Pipe = this.programs.pipelines.secAtrous3;
     let outRadiance = set.radiance[write];
     let secPoolBank: 0 | 1 = write;
+    let secAtrousG0: GPUBindGroup | null = null;
     const runAtrous =
       !captureAmortizationOff("revert.refl-spatial-polish") &&
       atrous1Pipe !== undefined &&
@@ -2527,6 +2589,7 @@ export class HybridReflectionsRuntime {
             { binding: 7, resource: { buffer: set.hitWorkBuf } }
           ]
         });
+        secAtrousG0 = secG0;
         polishPass.setPipeline(secAtrous1Pipe);
         polishPass.setBindGroup(0, secG0);
         polishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
@@ -2543,6 +2606,57 @@ export class HybridReflectionsRuntime {
       polishPass.end();
       outRadiance = set.radiance[this.readIndex];
     }
+
+    // R0.28 bounded same-frame continuation. The first pass already completed primary temporal/spatial
+    // work. Each continuation reuses the 900-slot pool for one stable pending-tile batch and writes its
+    // secondary history into the full trace-pixel bank before the next batch can overwrite the pool.
+    const maxSecondaryTiles = set.capacity.secondaryLayout.maxSecondaryTiles;
+    for (let batchIndex = 1; batchIndex < secondaryBatchCount; batchIndex++) {
+      encoder.clearBuffer(set.counts, 0, 12);
+      encoder.clearBuffer(set.counts, 16, 784);
+      encoder.clearBuffer(set.counts, 1572, 12);
+
+      const secondaryPreparePass = beginNativeComputePass(encoder, 388, { label: "Refl/PrepareSecondaryBatch" });
+      secondaryPreparePass.setPipeline(prepareSecondaryPipe!);
+      secondaryPreparePass.setBindGroup(0, prepareSecondaryGroups[batchIndex - 1]!);
+      secondaryPreparePass.dispatchWorkgroups(maxSecondaryTiles, 1, 1);
+      secondaryPreparePass.end();
+
+      const secondaryPrefixPass = beginNativeComputePass(encoder, 388, { label: "Refl/PrefixSecondaryBatch" });
+      secondaryPrefixPass.setPipeline(prefixPipe);
+      secondaryPrefixPass.setBindGroup(0, prefixG0);
+      secondaryPrefixPass.dispatchWorkgroups(1, 1, 1);
+      secondaryPrefixPass.end();
+
+      const secondaryScatterPass = beginNativeComputePass(encoder, 388, { label: "Refl/ScatterSecondaryBatch" });
+      secondaryScatterPass.setPipeline(scatterPipe);
+      secondaryScatterPass.setBindGroup(0, scatterG0);
+      secondaryScatterPass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
+      secondaryScatterPass.end();
+      encodeTraceAndWorld();
+
+      const secondaryDenoisePass = beginNativeComputePass(encoder, 185, { label: "Refl/SecondaryTemporalBatch" });
+      secondaryDenoisePass.setPipeline(denoisePipe);
+      secondaryDenoisePass.setBindGroup(0, denoiseG0);
+      secondaryDenoisePass.setBindGroup(1, denoiseG1);
+      secondaryDenoisePass.dispatchWorkgroupsIndirect(set.args, SSSR_SPARSE_DENOISE_ARGS_OFFSET);
+      secondaryDenoisePass.end();
+
+      if (secAtrousG0 && secAtrous1Pipe && secAtrous2Pipe && secAtrous3Pipe) {
+        const secondaryPolishPass = beginNativeComputePass(encoder, 394, { label: "Refl/SecondarySpatialBatch" });
+        secondaryPolishPass.setPipeline(secAtrous1Pipe);
+        secondaryPolishPass.setBindGroup(0, secAtrousG0);
+        secondaryPolishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
+        secondaryPolishPass.setPipeline(secAtrous2Pipe);
+        secondaryPolishPass.setBindGroup(0, secAtrousG0);
+        secondaryPolishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
+        secondaryPolishPass.setPipeline(secAtrous3Pipe);
+        secondaryPolishPass.setBindGroup(0, secAtrousG0);
+        secondaryPolishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
+        secondaryPolishPass.end();
+      }
+    }
+    secPoolBank = write;
 
     pending.outRadiance = outRadiance;
     pending.secPoolBank = secPoolBank;

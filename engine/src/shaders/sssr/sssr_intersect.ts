@@ -5,6 +5,8 @@ import {
   REFL_TRACE_DIAGNOSTICS,
   REFL_HIT_KIND,
   REFL_HITLIGHT_CHUNK_SIZE,
+  REFL_SECONDARY_NOT_REQUESTED,
+  REFL_SECONDARY_PENDING,
   REFL_SECONDARY_POOL_WGSL,
   SSSR_INDIRECT_LAYOUT_WGSL
 } from "../../render/reflections/SssrAbi.js";
@@ -248,6 +250,7 @@ export function reflClassifyBinHistWgsl(): string {
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${SSSR_VNDF_WGSL}
+${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 
@@ -453,16 +456,24 @@ fn main(
     if (tile_idx < tiles_total) {
       let prev_slot = secondary_base[4u + r_bank * tiles_total + tile_idx];
       if (tile_active) {
-        var sec_slot = 0x7fffffffu;
+        var sec_slot = ${REFL_SECONDARY_NOT_REQUESTED}u;
         if (atomicLoad(&wg_tile_dual_sharp) != 0u) {
           let claimed = atomicAdd(&counts[3], 1u);
           if (claimed < max_sec) {
             sec_slot = claimed;
+            atomicAdd(&counts[393u], 1u);
             let sky_row_words = (secondary_base[0] + 3u) >> 2u;
             let sky_words = sky_row_words * secondary_base[1];
             let list_off = 4u + tiles_total * 2u + max_sec * 128u + sky_words + claimed;
             if (list_off < arrayLength(&secondary_base)) {
               secondary_base[list_off] = (group.x & 0xffffu) | ((group.y & 0xffffu) << 16u);
+            }
+          } else {
+            sec_slot = ${REFL_SECONDARY_PENDING}u;
+            let pending_idx = atomicAdd(&counts[392u], 1u);
+            let pending_off = refl_secondary_pending_offset_words();
+            if (pending_idx < tiles_total && pending_off + pending_idx < arrayLength(&secondary_base)) {
+              secondary_base[pending_off + pending_idx] = (group.x & 0xffffu) | ((group.y & 0xffffu) << 16u);
             }
           }
         }
@@ -525,16 +536,28 @@ fn main(
     atomicAdd(&wg_bin_hist[bin], 1u);
 
     var sec_flag = 0u;
-    if (chosen.dual_sharp && tile_sec_slot < max_sec) {
+    if (chosen.dual_sharp) {
       let base_vn = sssr_normalize((frame.view * vec4f(chosen.base_normal, 0.0)).xyz);
       let base_rv = sssr_reflection(sssr_normalize(view_origin), base_vn, chosen.base_alpha_prime, vec2f(rnd.y, rnd.x));
       let base_wd = sssr_normalize((frame.inv_view * vec4f(base_rv, 0.0)).xyz);
       let sec_bin = refl_64_bin_key(base_wd, view_depth, chosen.base_alpha_prime);
-      atomicAdd(&wg_bin_hist[sec_bin], 1u);
-      sec_flag = (1u << 9u) | ((sec_bin & 0x3fu) << 10u);
-      let sw = refl_secondary_pool_word_bank(trace_xy, tiles_x, secondary_base[1], max_sec, tile_sec_slot, w_bank);
-      if (sw != 0u && sw < arrayLength(&secondary_base)) {
-        secondary_base[sw] = pack2x16snorm(clamp(deferred_oct_encode(base_wd), vec2f(-1.0), vec2f(1.0)));
+      let packed_sec_dir = pack2x16snorm(clamp(deferred_oct_encode(base_wd), vec2f(-1.0), vec2f(1.0)));
+      let dir_word = refl_secondary_direction_word(trace_xy);
+      if (dir_word < arrayLength(&secondary_base)) {
+        secondary_base[dir_word] = packed_sec_dir;
+      }
+      let candidate_word = refl_secondary_candidate_word(trace_xy);
+      if (candidate_word < arrayLength(&secondary_base)) {
+        secondary_base[candidate_word] = sec_bin + 1u;
+      }
+      sec_flag = ((sec_bin & 0x3fu) << 10u) | (1u << 17u);
+      if (tile_sec_slot < max_sec) {
+        atomicAdd(&wg_bin_hist[sec_bin], 1u);
+        sec_flag |= 1u << 9u;
+        let sw = refl_secondary_pool_word_bank(trace_xy, tiles_x, secondary_base[1], max_sec, tile_sec_slot, w_bank);
+        if (sw != 0u && sw < arrayLength(&secondary_base)) {
+          secondary_base[sw] = packed_sec_dir;
+        }
       }
     }
     let packed_dir = pack2x16snorm(clamp(deferred_oct_encode(world_dir), vec2f(-1.0), vec2f(1.0)));
@@ -626,10 +649,95 @@ fn main(@builtin(local_invocation_index) lane: u32) {
     args.compact_args = vec4u(0u);
     args.world_shade_args = vec4u(0u);
     args.reserved_args = vec4u(0u);
-    let sec_tiles = counts[3];
+    let sec_tiles = counts[393];
     let st_x = min(sec_tiles, max_x);
     let st_y = select(0u, (sec_tiles + max(st_x, 1u) - 1u) / max(st_x, 1u), sec_tiles != 0u);
     args.sec_denoise_args = vec4u(st_x, st_y, select(0u, 1u, sec_tiles != 0u), sec_tiles);
+    args.reserved_args = vec4u(counts[395], 0u, 0u, 0u);
+  }
+}
+`;
+}
+
+/**
+ * Same-frame bounded secondary continuation. Each dispatch consumes one 900-slot batch from the stable
+ * pending tile queue, copies the precomputed secondary directions into the transient pool, and re-enables
+ * only the secondary bit in `raw_and_aux`. Primary classification and primary radiance are never replayed.
+ */
+export function reflPrepareSecondaryBatchWgsl(): string {
+  return /* wgsl */ `
+${SSSR_FRAME_WGSL}
+${SSSR_MATH_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
+${REFL_SECONDARY_POOL_WGSL}
+
+@group(0) @binding(0) var<storage, read_write> counts: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> active_tiles: array<u32>;
+@group(0) @binding(2) var<storage, read_write> raw_and_aux: array<vec2u>;
+@group(0) @binding(3) var<storage, read_write> secondary_base: array<u32>;
+@group(0) @binding(4) var<uniform> frame: SssrFrame;
+@group(0) @binding(5) var<uniform> secondary_batch_index: u32;
+
+fn refl_secondary_write_bank_local() -> u32 {
+  return (frame.work.z >> 6u) & 1u;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let max_sec = secondary_base[3];
+  let tiles_x = secondary_base[2];
+  let tiles_y = (secondary_base[1] + 7u) >> 3u;
+  let tiles_total = max(tiles_x * tiles_y, 1u);
+  let pending_count = atomicLoad(&counts[392u]);
+  let batch_index = secondary_batch_index;
+  let batch_start = batch_index * max_sec;
+  let batch_count = select(0u, min(max_sec, pending_count - batch_start), batch_start < pending_count);
+  let batch_slot = group.x;
+  if (batch_slot >= batch_count) {
+    return;
+  }
+
+  let pending_off = refl_secondary_pending_offset_words();
+  let packed_tile = secondary_base[pending_off + batch_start + batch_slot];
+  let tile_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
+  let tile_flat = tile_xy.y * tiles_x + tile_xy.x;
+  let w_bank = refl_secondary_write_bank_local();
+  if (lane == 0u) {
+    active_tiles[batch_slot] = packed_tile;
+    if (tile_flat < tiles_total) {
+      secondary_base[4u + w_bank * tiles_total + tile_flat] = batch_slot;
+    }
+    if (batch_slot == 0u) {
+      atomicStore(&counts[0], batch_count);
+      atomicStore(&counts[393u], batch_count);
+      atomicStore(&counts[395u], 1u);
+    }
+  }
+  let trace_xy = tile_xy * 8u + local_id.xy;
+  let tdims = refl_trace_dims();
+  if (all(trace_xy < tdims)) {
+    let trace_idx = refl_trace_index(trace_xy);
+    let aux = raw_and_aux[trace_idx];
+    let dir_word = refl_secondary_direction_word(trace_xy);
+    let candidate_word = refl_secondary_candidate_word(trace_xy);
+    let pool_word = 4u + tiles_total * 2u + w_bank * max_sec * 64u + batch_slot * 64u +
+      ((trace_xy.y & 7u) * 8u + (trace_xy.x & 7u));
+    if (dir_word < arrayLength(&secondary_base) && pool_word < arrayLength(&secondary_base)) {
+      secondary_base[pool_word] = secondary_base[dir_word];
+    }
+    var candidate = 0u;
+    if (candidate_word < arrayLength(&secondary_base)) {
+      candidate = secondary_base[candidate_word];
+    }
+    let sec_bin = select((aux.y >> 10u) & 0x3fu, candidate - 1u, candidate != 0u);
+    if (candidate != 0u) {
+      raw_and_aux[trace_idx] = vec2u(aux.x, aux.y | (1u << 9u));
+      atomicAdd(&counts[4u + sec_bin], 1u);
+    }
   }
 }
 `;
@@ -690,7 +798,8 @@ fn main(
     has_primary = (aux_y & (1u << 8u)) != 0u;
     has_secondary = (aux_y & (1u << 9u)) != 0u;
     sub = (aux_y >> 6u) & 3u;
-    if (has_primary) {
+    let secondary_only = work_args.reserved_args.x != 0u;
+    if (has_primary && !secondary_only) {
       p_bin = aux_y & 0x3fu;
       p_local = atomicAdd(&wg_bin_cnt[p_bin], 1u);
     }

@@ -1058,6 +1058,16 @@ entry: "runPineMaterialGpu",
     timeoutMs: 180000
   }),
   Object.freeze({
+    name: "sssr-secondary-cliff",
+    file: "engine/tests/oracle/sssr-algorithm-gpu.mjs",
+    entry: "runSssrSecondaryCliffGpuOracle",
+    allowPrefixes: ["engine/src/render/assets/sssr/"],
+    requiredFeatures: ["texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    description: "R0.28 production classifier counts and independent ray coverage at 899/900/901 secondary tiles.",
+    timeoutMs: 120000
+  }),
+  Object.freeze({
     name: "ao-functionality",
     file: "engine/tests/oracle/ao-functionality-gpu.mjs",
     entry: "runAoFunctionalityGpuOracle",

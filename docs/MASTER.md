@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| R0.28 | READY | R0.27 同帧闭包及 sparse/dense 对账已闭合 | `.local/validation/R0.27/` 下 `acceptance-*`、`mixed-coat-*`、`fixed-weather-water-*`、`local-vsm-restored-*` | 固定非共面双瓣与遮挡窄亮带，沿 SSSR 副瓣资格、排队、命中和合成核对 899/900/901 |
+| R0.29 | READY | R0.28 已提交 `da51d7c3`，900 槽有界同帧续批与稳定 history 已闭合 | `.local/validation/R0.28/sssr-secondary-cliff.json`、点名 CPU 10/10 + 8/8、`npm run check:docs` | 读取 R0.29 能力包络与同帧绑定反证，先做 CPU/静态负控 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，R2 接手基点 0f13d27b7，仍有 4 个并行引擎改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，合计 51+/8-）；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。R2 授权施工已全部完成；未经新授权禁止推送、跑全库或进入 R3。
 
@@ -75,3 +75,10 @@ verifies:
   - 生产修复：硬件 MRT 与 Compute 在回收前发布同帧属性，SSSR、VBAO 和 Half-GI 改读稳定记录。最新 K04 在 `Refl/TraceHiz` 前读取 Scheme 2B、纯 Compute 与真实 GI producer 的生产射线，三种路径清漆像素及射线均全覆盖、属性不匹配 0。GI producer 收据包含 `Opaque deferred/GI half-res resolve`，且位于环境 pass 之前。K04 有 9 个水膜与帧标识已知答案、错帧接受 0。H2 在恢复 LocalVsmStoch 的采样帧索引后重新通过，收据为 `local-vsm-restored-card-h2-v2-ultra-shadows.json`，GPU errors 0。
   - MegaLights 同帧顺序：RayGen 读取生产清漆属性并保持原全视图采样域；DetDirect/ShadeLit 在各自 Slab 波次消费，Temporal/ReBlur 读取全部样本。发生实际 spill 时，用原 tile 掩码按波重建环境所需的 Slab。保留 `ordered-local-waves-*` 与 `before-shade-*` 负控。着色前还有 448 个 request 的灯 ID/PDF 不同，定位到 CDF 总权重读取与原地覆写竞争，补同步后逐字一致。重建材质的额外开销未测。
   - 验证：全屏清漆真实 8 波对单波，131,072 个 MegaLights 着色请求、524,288 像素 FP16 局部光/HDR、清漆字和射线方向全等。8 灯 Direct 首帧和 64 灯各向异性第二帧各写齐 524,288 个 Slab 1/2，全像素对账差异 0。约 1% 清漆在两条路由均为 5,248 像素、1,344 条射线、1 波。天气固定输入后，两条路由的零 Slab 水膜均为 524,288 像素、131,072 条射线，逐字无差异。Half-GI 在 active GI world 的 8 波生产帧实际写满 diffuse、specular 与 meta；该收据只证明生产输出，未比较独立 GI 历史。旧 `sssr-algorithm` 仍引用已移除的 `resolved.workSurface`，本卡使用生产 K04 起射读回。两处已授权接线保留原流送改动。
+
+- **R0.28 · 已提交 `da51d7c3`**：
+  - 根因：`reflClassifyBinHistWgsl` 让原子申请名次同时决定副瓣资格和 900 槽，超过容量的 tile 没有任何消费者。主瓣 trace 还会覆盖 `raw_and_aux`，所以 pending 资格不能只放在临时 aux 字段里。
+  - 生产修复：保持 900 槽作为当前批次工作区。分类阶段把每像素副瓣方向、bin 和资格写入 `secondaryBase` 稳定尾区，并把超额 tile 写入有界 pending 队列。`prepareSecondaryBatch` 按稳定 tile ID 装载下一批，重新建立副瓣 ray queue，主瓣不重放。所有批次在同一个 command buffer 中依次经过 trace、world/hit 写回、secondary temporal 和 A-Trous。
+  - 历史与合成：新增两个完整 trace-pixel history bank。temporal 和 L3 A-Trous 将每批结果按稳定 trace pixel 写入当前 history bank，Pass 2B 从该 bank 读取，跨帧不再依赖 900 槽是否恰好承载上一帧 tile。`NOT_REQUESTED`、`PENDING` 和有效 slot 保持独立。
+  - GPU 证据：`sssr-secondary-cliff` 通过，容量 900，899/900/901 以及 early/late 四组均 `missing=[]`、`pending=[]`，目标 tile 每组 64 条射线，稳定方向逐字一致，GPU errors 0。收据写入 `.local/validation/R0.28/sssr-secondary-cliff.json`。
+  - CPU 证据：`engine/tests/contract/sssr.test.mjs` 10/10，`engine/tests/unit/card-h-m7-hybrid-reflections.test.mjs` 8/8，`npm run check:docs` PASS。未运行全库测试，未启动额外 GPU 实验。

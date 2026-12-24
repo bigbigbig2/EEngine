@@ -151,11 +151,11 @@ test("Adaptive reflection grids account for all buffers and honor the requested 
   assert.equal(scaledFull.traceMode, 2);
   assert.equal(scaledFull.traceWidth, 643);
   assert.equal(scaledFull.traceHeight, 362);
-  assert.equal(scaledFull.ownedBytes, 21757396);
-  assert.equal(p.ownedBytes, 39403524);
+  assert.equal(scaledFull.ownedBytes, 25496556);
+  assert.equal(p.ownedBytes, 47730564);
 
   const nativeLow = planSssrCapacity(1920, 1080, limits);
-  assert.equal(nativeLow.ownedBytes, 26861932);
+  assert.equal(nativeLow.ownedBytes, 35188972);
   const ceiling = { maxBytes: nativeLow.activeBytes };
   const atNative = resolveReflectionCapacity(1920, 1080, limits, ceiling, "low-rate");
   const scaled = resolveReflectionCapacity(1286, 724, limits, ceiling, "low-rate");

@@ -223,7 +223,7 @@ test("Card H/M7: Dual-lobe clearcoat separation detector & Pass 2B coat-blur hac
 test("Card H/M7: Secondary pool layout alignment handles odd workWidth (643x362 @ 0.67x) & WGSL structural gates", () => {
   const odd = planHybridReflectionsSecondaryLayout(Math.ceil(643 / 8) * Math.ceil(362 / 8), 643, 362);
   const expectedRowWords = Math.ceil(643 / 4);
-  assert.equal(odd.totalBytes, (odd.skyOffsetWords + expectedRowWords * 362 + odd.maxSecondaryTiles) * 4);
+  assert.equal(odd.totalBytes, (odd.historyOffsetWords + odd.historyBankWords * 2) * 4);
 
   // Structural verification of decoupled pipeline
   assert.ok(reflClassifyBinHistWgsl().includes("wg_bin_hist: array<atomic<u32>, 64>"));
@@ -285,12 +285,12 @@ test("Step 1 (P0): Mixed-tile aux distance pollution, inactive-tile vmotion clea
 
   // P0-1b: Full 8x8 tile transition from active (0x7fffffffu or 0..max_sec-1) to inactive (0xffffffffu) clears virtual_motion_clear once.
   assert.ok(classify.includes("var<workgroup> wg_clear_vmotion: u32;"));
-  assert.ok(classify.includes("var sec_slot = 0x7fffffffu;"));
+  assert.match(classify, /var sec_slot = \d+u;/);
   assert.ok(classify.includes("prev_slot != 0xffffffffu"));
 
   // P0-1c: Workgroup-synchronized wg_sec_slot + single canonical secondary ray direction across all stages (0 re-sampling).
   assert.ok(classify.includes("var<workgroup> wg_sec_slot: u32;"));
-  assert.ok(classify.includes("secondary_base[sw] = pack2x16snorm(clamp(deferred_oct_encode(base_wd), vec2f(-1.0), vec2f(1.0)));"));
+  assert.ok(classify.includes("secondary_base[sw] = packed_sec_dir;"));
   for (const [name, src] of [
     ["TraceHiz", traceHiz],
     ["TraceWorldCwbvh8", traceCwbvh],

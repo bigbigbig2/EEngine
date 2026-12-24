@@ -152,15 +152,26 @@ export interface HybridReflectionsSecondaryLayout {
   readonly poolOffsetWords: number;
   readonly poolBankWords: number;
   readonly skyOffsetWords: number;
+  readonly directionOffsetWords: number;
+  readonly candidateOffsetWords: number;
+  readonly pendingOffsetWords: number;
+  readonly historyOffsetWords: number;
+  readonly historyBankWords: number;
   readonly totalBytes: number;
 }
 
+export const REFL_SECONDARY_NOT_REQUESTED = 0x7fffffff;
+export const REFL_SECONDARY_PENDING = 0x7ffffffe;
+
 /** Computes exact packed layout of `refl_secondary_base: array<u32>` (ping-pong temporal + 3-level A-Trous):
  *  - `[0..3]`: header `(trace_w, trace_h, trace_tiles_x, max_sec_tiles)`
- *  - `[4 .. 4 + 2*mapBankWords - 1]`: 2 ping-pong banks of `u16`-packed tile maps (`0xffffu` = absent, `0..maxSec-1` = slot)
+ *  - `[4 .. 4 + 2*mapBankWords - 1]`: two u32 tile-map banks. A value below maxSec is a slot.
+ *    Inactive tiles, active tiles without a request, and pending secondary tiles have distinct sentinels.
  *  - `[poolOffsetWords .. skyOffsetWords - 1]`: 2 ping-pong banks of `64 u32/tile` packed `rgb9e5` (sentinel `0xffffffffu`)
  *    -> `bank[write]` holds untouched temporal history; `bank[read]` holds 3-level A-Trous denoised output for Pass 2B!
- *  - `[skyOffsetWords .. end]`: 4-px packed `u8` `sky_frac` per trace pixel (`term_env_spec` vs `term_gi_spec` split). */
+ *  - `[skyOffsetWords ..]`: 4-px packed `u8` `sky_frac` per trace pixel (`term_env_spec` vs `term_gi_spec` split),
+ *    followed by one stable secondary direction per trace pixel, a bounded pending-tile queue, and two full
+ *    per-trace-pixel history banks. The 900-slot pool remains a current-batch workspace. */
 export function planHybridReflectionsSecondaryLayout(
   tiles: number,
   workWidth: number,
@@ -181,8 +192,14 @@ export function planHybridReflectionsSecondaryLayout(
   const skyOffsetWords = poolOffsetWords + poolBankWords * 2;
   const skyRowWords = Math.max(1, Math.ceil(Math.max(1, workWidth) / 4));
   const skyWords = Math.max(1, skyRowWords * Math.max(1, workHeight));
-  // Tail list of active secondary tile (tile_x | tile_y<<16) for O(1) sparse 3-level A-Trous on secondary_base (~4 KiB).
-  const totalBytes = (skyOffsetWords + skyWords + maxSecondaryTiles) * 4;
+  // Tail list of active secondary tile (tile_x | tile_y<<16) for O(1) sparse 3-level A-Trous on secondary_base.
+  const directionOffsetWords = skyOffsetWords + skyWords + maxSecondaryTiles;
+  const tracePixels = Math.max(1, workWidth * workHeight);
+  const candidateOffsetWords = directionOffsetWords + tracePixels;
+  const pendingOffsetWords = candidateOffsetWords + tracePixels;
+  const historyOffsetWords = pendingOffsetWords + safeTiles;
+  const historyBankWords = tracePixels;
+  const totalBytes = (historyOffsetWords + historyBankWords * 2) * 4;
   return Object.freeze({
     maxSecondaryTiles,
     mapOffsetWords,
@@ -190,6 +207,11 @@ export function planHybridReflectionsSecondaryLayout(
     poolOffsetWords,
     poolBankWords,
     skyOffsetWords,
+    directionOffsetWords,
+    candidateOffsetWords,
+    pendingOffsetWords,
+    historyOffsetWords,
+    historyBankWords,
     totalBytes
   });
 }
@@ -198,6 +220,41 @@ export function reflSecondaryPoolWgsl(bufName = "secondary_base"): string {
   return /* wgsl */ `
 fn refl_secondary_map_bank_words(tiles_total: u32) -> u32 {
   return max(tiles_total, 1u);
+}
+
+fn refl_secondary_sky_offset_words() -> u32 {
+  let tiles_total = max(${bufName}[2] * ((${bufName}[1] + 7u) >> 3u), 1u);
+  let map_words = refl_secondary_map_bank_words(tiles_total) * 2u;
+  return 4u + map_words + ${bufName}[3] * 128u;
+}
+
+fn refl_secondary_direction_offset_words() -> u32 {
+  let sky_row_words = (${bufName}[0] + 3u) >> 2u;
+  return refl_secondary_sky_offset_words() + sky_row_words * ${bufName}[1] + ${bufName}[3];
+}
+
+fn refl_secondary_pending_offset_words() -> u32 {
+  let trace_pixels = max(${bufName}[0] * ${bufName}[1], 1u);
+  return refl_secondary_direction_offset_words() + trace_pixels * 2u;
+}
+
+fn refl_secondary_candidate_word(trace_coord: vec2u) -> u32 {
+  return refl_secondary_direction_offset_words() +
+    max(${bufName}[0] * ${bufName}[1], 1u) + trace_coord.y * ${bufName}[0] + trace_coord.x;
+}
+
+fn refl_secondary_history_offset_words(bank: u32) -> u32 {
+  let trace_pixels = max(${bufName}[0] * ${bufName}[1], 1u);
+  return refl_secondary_pending_offset_words() +
+    max(${bufName}[2] * ((${bufName}[1] + 7u) >> 3u), 1u) + bank * trace_pixels;
+}
+
+fn refl_secondary_direction_word(trace_coord: vec2u) -> u32 {
+  return refl_secondary_direction_offset_words() + trace_coord.y * ${bufName}[0] + trace_coord.x;
+}
+
+fn refl_secondary_history_word(trace_coord: vec2u, bank: u32) -> u32 {
+  return refl_secondary_history_offset_words(bank) + trace_coord.y * ${bufName}[0] + trace_coord.x;
 }
 
 fn refl_secondary_read_slot(
@@ -222,18 +279,11 @@ fn refl_secondary_read_base(
     return vec4f(0.0);
   }
   let c = min(trace_coord, vec2u(work_w - 1u, work_h - 1u));
-  let tile_xy = c >> vec2u(3u);
-  let tile_idx = tile_xy.y * tiles_x + tile_xy.x;
-  let tiles_y = (work_h + 7u) >> 3u;
-  let tiles_total = max(tiles_x * tiles_y, 1u);
-  let slot = refl_secondary_read_slot(tile_idx, tiles_total, map_bank);
-  if (slot >= max_sec) {
+  let history_word = refl_secondary_history_word(c, pool_bank & 1u);
+  if (history_word >= arrayLength(&${bufName})) {
     return vec4f(0.0);
   }
-  let map_words = refl_secondary_map_bank_words(tiles_total) * 2u;
-  let pool_base = 4u + map_words + (pool_bank & 1u) * max_sec * 64u;
-  let local_idx = (c.y & 7u) * 8u + (c.x & 7u);
-  let packed = ${bufName}[pool_base + slot * 64u + local_idx];
+  let packed = ${bufName}[history_word];
   if (packed == ${REFL_RADIANCE_INVALID_U32}u) {
     return vec4f(0.0);
   }

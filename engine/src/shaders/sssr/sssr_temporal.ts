@@ -303,6 +303,7 @@ fn main(
   let tile_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
   let work_xy = refl_denoise_work_xy(tile_xy, group.z, local_id.xy);
   let valid = all(work_xy < frame.work.xy);
+  let secondary_only = work_args.reserved_args.x != 0u;
   let tm = refl_trace_mode();
   let rate_u = refl_work_rate();
   let tdims = refl_trace_dims();
@@ -372,7 +373,7 @@ fn main(
   var accepted = false;
   var reason = 1u;
 
-  if (valid && surf.eligible) {
+  if (valid && surf.eligible && !secondary_only) {
     let exp_cur = current_exposure[0];
     let curr_normal = surf.normal;
     let curr_alpha = surf.alpha;
@@ -816,7 +817,7 @@ fn main(
     }
   }
 
-  if (valid) {
+  if (valid && !secondary_only) {
     let out_packed = select(
       refl_pack_rad_u32_dither(result, result_valid, refl_hash_u01(work_xy, frame.state.x)),
       refl_pack_rad_u32(result, result_valid),
@@ -852,10 +853,13 @@ fn main(
     let max_sec = secondary_base[3];
     let tile_flat = tile_xy.y * tiles_x + tile_xy.x;
     let cur_slot = secondary_base[4u + w_bank * tiles_total + tile_flat];
+    let cur_word = refl_secondary_pool_word_bank(t_xy_z0, tiles_x, secondary_base[1], max_sec, cur_slot, w_bank);
+    var cur_p = REFL_RADIANCE_INVALID;
+    if (cur_slot < max_sec && cur_word < arrayLength(&secondary_base)) {
+      cur_p = secondary_base[cur_word];
+    }
     let revert_sec_denoise = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-secondary-temporal"]}u) != 0u;
     if (!revert_sec_denoise && cur_slot < max_sec && frame.state.z != 0u) {
-      let cur_word = refl_secondary_pool_word_bank(t_xy_z0, tiles_x, secondary_base[1], max_sec, cur_slot, w_bank);
-      let cur_p = secondary_base[cur_word];
       if (cur_p != REFL_RADIANCE_INVALID) {
         let cur_sub = refl_aux_sub(aux_z0.y);
         let cur_fpx = refl_trace_to_full_pixel(t_xy_z0, cur_sub);
@@ -907,13 +911,11 @@ fn main(
                     continue;
                   }
                   let p_txy = vec2u(clamp(p0 + vec2i(tx, ty), vec2i(0), tmax_i));
-                  let p_tile_flat = (p_txy.y >> 3u) * tiles_x + (p_txy.x >> 3u);
-                  let p_slot = secondary_base[4u + r_bank * tiles_total + p_tile_flat];
-                  if (p_slot >= max_sec) {
-                    continue;
+                  let p_word = refl_secondary_history_word(p_txy, r_bank);
+                  var p_val = REFL_RADIANCE_INVALID;
+                  if (p_word < arrayLength(&secondary_base)) {
+                    p_val = secondary_base[p_word];
                   }
-                  let p_word = refl_secondary_pool_word_bank(p_txy, tiles_x, secondary_base[1], max_sec, p_slot, r_bank);
-                  let p_val = secondary_base[p_word];
                   if (p_val == REFL_RADIANCE_INVALID) {
                     continue;
                   }
@@ -938,10 +940,8 @@ fn main(
               }
             } else {
               let prev_txy = vec2u(clamp(vec2i(floor(prev_uv * vec2f(tdims))), vec2i(0), vec2i(tdims) - vec2i(1)));
-              let prev_tile_flat = (prev_txy.y >> 3u) * tiles_x + (prev_txy.x >> 3u);
-              let prev_slot = secondary_base[4u + r_bank * tiles_total + prev_tile_flat];
-              if (prev_slot < max_sec) {
-                let prev_word = refl_secondary_pool_word_bank(prev_txy, tiles_x, secondary_base[1], max_sec, prev_slot, r_bank);
+              let prev_word = refl_secondary_history_word(prev_txy, r_bank);
+              if (prev_word < arrayLength(&secondary_base)) {
                 let prev_p = secondary_base[prev_word];
                 if (prev_p != REFL_RADIANCE_INVALID) {
                   let p_fpx = vec2i(refl_trace_to_full_pixel(prev_txy, 0u));
@@ -987,6 +987,12 @@ fn main(
             }
           }
         }
+      }
+    }
+    if (cur_slot < max_sec && cur_p != REFL_RADIANCE_INVALID && cur_word < arrayLength(&secondary_base)) {
+      let hist_word = refl_secondary_history_word(t_xy_z0, w_bank);
+      if (hist_word < arrayLength(&secondary_base)) {
+        secondary_base[hist_word] = secondary_base[cur_word];
       }
     }
   }
@@ -1680,6 +1686,7 @@ export function reflSecondaryAtrousWgsl(level: 1 | 2 | 3): string {
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
+${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -1846,7 +1853,11 @@ fn main(
   ${
     level === 2
       ? `if (out_word_scratch < arrayLength(&sec_scratch)) { sec_scratch[out_word_scratch] = out_packed; }`
-      : `if (out_word_pool < arrayLength(&secondary_base)) { secondary_base[out_word_pool] = out_packed; }`
+      : `if (out_word_pool < arrayLength(&secondary_base)) {
+    secondary_base[out_word_pool] = out_packed;
+    let hist_word = refl_secondary_history_word(trace_xy, w_bank);
+    if (hist_word < arrayLength(&secondary_base)) { secondary_base[hist_word] = out_packed; }
+  }`
   }
 }
 `;

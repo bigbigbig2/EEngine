@@ -6,17 +6,11 @@ import {
 import {
   SSSR_COUNT_BYTES,
   SSSR_INDIRECT_ARGS_BYTES,
-  SSSR_WORK_SURFACE_BYTES
+  SSSR_WORK_SURFACE_BYTES,
+  REFL_SECONDARY_PENDING
 } from "../../.test-dist/render/reflections/SssrAbi.js";
-import {
-  CLOSURE_PIXEL_FLAG_COAT,
-  CLOSURE_TILE_FLAG_COAT,
-  planSparseTileClosurePool,
-  SPARSE_CLOSURE_POOL_META_WORDS,
-  SPARSE_CLOSURE_SLAB_WORDS,
-  SPARSE_CLOSURE_TILE_HEADER_WORDS,
-  sparseClosurePoolMetaWords
-} from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
+import { CLOSURE_PIXEL_FLAG_COAT } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
+import { SSSR_LOBE_FORMAT } from "../../.test-dist/shaders/sssr/sssr_surface_lobes.js";
 import {
   OPAQUE_DEFERRED_FLAG_COAT,
   OPAQUE_DEFERRED_FLAG_VALID,
@@ -102,7 +96,11 @@ function packUnorm8x4(r, g, b, a) {
  *   5. Roughness-adaptive pre-temporal bilateral (mirror bypass) + FFX dual-motion temporal accumulation,
  *      exposure ratio rescaling, identity/reset invalidation, abort/retry phase stability, and diagnostics.
  */
-export async function runSssrAlgorithmGpuOracle(device) {
+export function runSssrSecondaryCliffGpuOracle(device) {
+  return runSssrAlgorithmGpuOracle(device, { secondaryCliff: true });
+}
+
+export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false } = {}) {
   const errors = [];
   device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
   const runtime = await HybridReflectionsRuntime.create(device);
@@ -222,72 +220,39 @@ export async function runSssrAlgorithmGpuOracle(device) {
     const pixels = width * height;
     const rt1Data = new Uint8Array(pixels * 4);
     const rt2Data = new Uint32Array(pixels * 2);
-    const poolPlan = planSparseTileClosurePool(width, height, true, false, { slab1Ratio: 1.0 });
-    const poolWords = new Uint32Array(poolPlan.totalBytes / 4);
-    poolWords.set(sparseClosurePoolMetaWords(poolPlan), 0);
-    let slab1Cursor = 0;
+    const lobes = new Uint32Array(pixels * 2);
     const depthF32 = new Float32Array(pixels);
     const idData = new Uint32Array(pixels);
     const prevIdData = new Uint32Array(pixels);
     const seedData = new Uint32Array(pixels * 2);
 
-    for (let ty = 0; ty < poolPlan.tilesY; ty++) {
-      for (let tx = 0; tx < poolPlan.tilesX; tx++) {
-        let m1Lo = 0;
-        let m1Hi = 0;
-        const tileSlabs = [];
-        for (let ly = 0; ly < 8; ly++) {
-          const y = ty * 8 + ly;
-          if (y >= height) continue;
-          for (let lx = 0; lx < 8; lx++) {
-            const x = tx * 8 + lx;
-            if (x >= width) continue;
-            const i = y * width + x;
-            const r = roughnessFn(x, y);
-            const n = normalFn(x, y);
-            const coat = coatFn ? coatFn(x, y) : null;
-            rt1Data.set([128, 128, 128, Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, r)) * 255)))], i * 4);
-            rt2Data.set([packOct16Snorm(n[0], n[1], n[2]), packRt2Flags(frameIndex, n, { coat: !!coat })], i * 2);
-            if (coat) {
-              const bit = (ly << 3) | lx;
-              if (bit < 32) m1Lo = (m1Lo | (1 << bit)) >>> 0;
-              else m1Hi = (m1Hi | (1 << (bit - 32))) >>> 0;
-              const cn = coat.normal ?? n;
-              const w1 = packUnorm8x4(coat.factor, Math.sqrt(Math.max(0, coat.roughness)), 1, 1 / 3);
-              const w2 = ((packOct8(cn[0], cn[1], cn[2]) & 0xffff) | (CLOSURE_PIXEL_FLAG_COAT << 24)) >>> 0;
-              tileSlabs.push([0, w1, w2, 0xffff]);
-            }
-            depthF32[i] = depthFn(x, y);
-            idData[i] = idFn(x, y);
-            prevIdData[i] = (prevIdFn ?? idFn)(x, y);
-            const linearDepth = 4 * (1 - depthF32[i]);
-            const packedSeed = packTemporalSeedCpu(0, 0, linearDepth);
-            seedData[i * 2] = packedSeed[0];
-            seedData[i * 2 + 1] = packedSeed[1];
-          }
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = y * width + x;
+        const r = roughnessFn(x, y);
+        const n = normalFn(x, y);
+        const coat = coatFn?.(x, y);
+        rt1Data.set([128, 128, 128, Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, r)) * 255)))], i * 4);
+        rt2Data.set([packOct16Snorm(n[0], n[1], n[2]), packRt2Flags(frameIndex, n, { coat: !!coat })], i * 2);
+        if (coat) {
+          const cn = coat.normal ?? n;
+          const params = packUnorm8x4(coat.factor, Math.sqrt(Math.max(0, coat.roughness)), 0, 0);
+          lobes[i * 2] = params | (packOct8(cn[0], cn[1], cn[2]) << 16);
+          lobes[i * 2 + 1] = CLOSURE_PIXEL_FLAG_COAT << 24;
         }
-        if (tileSlabs.length > 0 && slab1Cursor + tileSlabs.length <= poolPlan.slab1Cap) {
-          const tileIdx = ty * poolPlan.tilesX + tx;
-          const h = SPARSE_CLOSURE_POOL_META_WORDS + tileIdx * SPARSE_CLOSURE_TILE_HEADER_WORDS;
-          poolWords[h] = m1Lo >>> 0;
-          poolWords[h + 1] = m1Hi >>> 0;
-          poolWords[h + 2] = slab1Cursor >>> 0;
-          poolWords[h + 3] = CLOSURE_TILE_FLAG_COAT;
-          for (const s of tileSlabs) {
-            const wAt = poolPlan.slab1WordBase + slab1Cursor * SPARSE_CLOSURE_SLAB_WORDS;
-            poolWords[wAt] = s[0];
-            poolWords[wAt + 1] = s[1];
-            poolWords[wAt + 2] = s[2];
-            poolWords[wAt + 3] = s[3];
-            slab1Cursor++;
-          }
-        }
+        depthF32[i] = depthFn(x, y);
+        idData[i] = idFn(x, y);
+        prevIdData[i] = (prevIdFn ?? idFn)(x, y);
+        const linearDepth = 4 * (1 - depthF32[i]);
+        const packedSeed = packTemporalSeedCpu(0, 0, linearDepth);
+        seedData.set(packedSeed, i * 2);
       }
     }
 
     const gbufRt1 = makeTexture("oracle/rt1", width, height, OPAQUE_DEFERRED_RT1_FORMAT);
     const gbufRt2 = makeTexture("oracle/rt2", width, height, OPAQUE_DEFERRED_RT2_FORMAT);
-    const gbufClosurePool = makeBuffer("oracle/closure-pool", poolPlan.totalBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, poolWords);
+    const gbufReflectionLobes = makeTexture("oracle/reflection lobes", width, height, SSSR_LOBE_FORMAT);
+    device.queue.writeTexture({ texture: gbufReflectionLobes }, lobes, { bytesPerRow: width * 8 }, [width, height]);
     const depth = makeTexture("oracle/depth", width, height, "depth32float", 1, GPUTextureUsage.RENDER_ATTACHMENT);
     const depthUpload = makeTexture("oracle/depth-src", width, height, "r32float");
     const identity = makeTexture("oracle/id", width, height, NATIVE_TEMPORAL_IDENTITY_FORMAT);
@@ -389,7 +354,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
       height,
       gbufRt1,
       gbufRt2,
-      gbufClosurePool,
+      gbufReflectionLobes,
       gbufFrameIndex: frameIndex,
       depth,
       nearestDepth,
@@ -415,6 +380,105 @@ export async function runSssrAlgorithmGpuOracle(device) {
   };
 
   try {
+    if (secondaryCliff) {
+      const width = 1280;
+      const height = 720;
+      const tilesX = width / 16;
+      const tileCount = tilesX * (height / 16);
+      const targetTile = 22 * tilesX + 40;
+      const evidence = [];
+      for (const [candidates, placement] of [[899, "early"], [900, "early"], [901, "early"], [901, "late"]]) {
+        runtime.invalidate();
+        const phase = runtime.phase;
+        const tiles = new Set([targetTile]);
+        for (let rank = 0; tiles.size < candidates; rank++) {
+          tiles.add(placement === "early" ? rank : tileCount - 1 - rank);
+        }
+        const tileAt = (x, y) => Math.floor(y / 16) * tilesX + Math.floor(x / 16);
+        const fixture = buildSceneFixture({
+          width,
+          height,
+          frameIndex: 7,
+          roughnessFn: (x, y) => tiles.has(tileAt(x, y)) ? 0.16 : 0.95,
+          normalFn: () => [0, 0.6, 0.8],
+          prevLitRgbFn: (x) => x === 320 ? [12, 4, 1] : [0.1, 0.1, 0.1],
+          coatFn: (x, y) => tiles.has(tileAt(x, y))
+            ? { factor: 0.85, roughness: 0.065, normal: [0.6, 0, 0.8] }
+            : null,
+          allowCoat: true
+        });
+        check(runtime.prepare({ ...fixture, reset: true }), "secondary cliff prepare failed");
+        const frame = runtime.frame;
+        const { capacity } = frame;
+        check(capacity.secondaryLayout.maxSecondaryTiles === 900, "expected production 720p low-rate capacity");
+        const encoder = device.createCommandEncoder({ label: "R0.28 secondary cliff" });
+        const beginComputePass = encoder.beginComputePass;
+        let countsRead;
+        let rawFirstRead;
+        let rawLastRead;
+        let secondaryRead;
+        encoder.beginComputePass = function (descriptor) {
+          if (descriptor?.label === "Refl/TraceHiz") {
+            countsRead ??= readBuffer(this, frame.counts, SSSR_COUNT_BYTES);
+            rawFirstRead ??= readBuffer(this, runtime.pending.set.rawAndAux, capacity.tracePixels * 8);
+            rawLastRead = readBuffer(this, runtime.pending.set.rawAndAux, capacity.tracePixels * 8);
+            secondaryRead = readBuffer(this, frame.resolved.secondaryBase);
+          }
+          return beginComputePass.call(this, descriptor);
+        };
+        runtime.encode(encoder);
+        device.queue.submit([encoder.finish()]);
+        const done = device.queue.onSubmittedWorkDone();
+        runtime.commit(done);
+        await done;
+        check(countsRead && rawFirstRead && rawLastRead && secondaryRead, "missing production classify-to-trace readback");
+        const counts = new Uint32Array(await (await countsRead)());
+        const rawFirst = new Uint32Array(await (await rawFirstRead)());
+        const rawLast = new Uint32Array(await (await rawLastRead)());
+        const secondaryByTile = new Map();
+        for (let i = 0; i < capacity.tracePixels; i++) {
+          if (((rawFirst[i * 2 + 1] | rawLast[i * 2 + 1]) & (1 << 9)) === 0) continue;
+          const x = i % capacity.traceWidth;
+          const y = Math.floor(i / capacity.traceWidth);
+          const tile = Math.floor(y / 8) * tilesX + Math.floor(x / 8);
+          secondaryByTile.set(tile, (secondaryByTile.get(tile) ?? 0) + 1);
+        }
+        check(counts[3] === candidates, `wrong request population: ${counts[3]} vs ${candidates}`);
+        const missing = [...tiles].filter((tile) => secondaryByTile.get(tile) !== 64);
+        const product = new Uint32Array(await (await secondaryRead)());
+        const layout = capacity.secondaryLayout;
+        const bank = frame.resolved.secMapBank;
+        const mapBase = layout.mapOffsetWords + bank * layout.mapBankWords;
+        const pending = [];
+        for (let tile = 0; tile < layout.mapBankWords; tile++) {
+          if (product[mapBase + tile] === REFL_SECONDARY_PENDING) pending.push(tile);
+        }
+        const targetTraceX = (targetTile % tilesX) * 8;
+        const targetTraceY = Math.floor(targetTile / tilesX) * 8;
+        check(pending.length === missing.length && pending.every((tile) => missing.includes(tile)),
+          `unprocessed tiles differ from the pending map: ${missing.join(", ")} vs ${pending.join(", ")}; counts3=${counts[3]}`);
+        const slot = product[mapBase + targetTile];
+        let targetDirections = [];
+        for (let ly = 0; ly < 8; ly++) {
+          for (let lx = 0; lx < 8; lx++) {
+            const traceIndex = (targetTraceY + ly) * capacity.traceWidth + targetTraceX + lx;
+            targetDirections.push(product[layout.directionOffsetWords + traceIndex]);
+          }
+        }
+        const targetRays = secondaryByTile.get(targetTile) ?? 0;
+        check(targetDirections.length === targetRays, "target slot and queue accepted different ray populations");
+        evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetDirections });
+      }
+      check(errors.length === 0, errors.join("; "));
+      const firstDirections = evidence[0].targetDirections;
+      const directionDrift = evidence.some((sample) => sample.targetDirections.some((direction, i) => direction !== firstDirections[i]));
+      if (directionDrift || evidence.some((sample) => sample.missing.length !== 0)) {
+        const error = new Error("Secondary ray coverage or direction changed at the production capacity cliff");
+        error.oracleSummary = { capacity: 900, evidence };
+        throw error;
+      }
+      return { capacity: 900, evidence };
+    }
     // 1. Single-lobe half-res MRT ingestion, 2-Pass scopes, clearcoat priority, and HiZ screen hit
     {
       const W = 64;
