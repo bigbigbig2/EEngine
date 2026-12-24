@@ -22,9 +22,9 @@ verifies:
 
 | 大卡 | 当前任务与状态 | 恢复点 |
 |---|---|---|
-| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.30 旗舰与无捷径基线重签](design/eengine-universal-runbook.md#r030)，**BLOCKED**：原尺寸三座已采，源灯衰减未等价与集中证据未齐 | 核 Classroom 原光源语义并完成余下实测，保留 Lone Monk 环境项及轨迹未决；中庭 A 不签发 |
+| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.30 旗舰与无捷径基线重签](design/eengine-universal-runbook.md#r030)，**BLOCKED**：课堂真实 A/仅受影响 B 候选已采，C 完整光积分与窗门户方向发光输入未解；R1/R2 未准出 | 先裁定 R0 私有资料/输入完整路由（不得提前公开ABI/新算法）和实际首光学帧同命令 receipt owner；保留 Lone Monk 环境项、轨迹未决、中庭无 A、R2 原 P/X 红灯 |
 
-恢复时核对 HEAD、工作树与作用域内 AGENTS。当前保留四个并行源改动 `GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，禁止覆盖、编辑或暂存。回归基点为 `96cc09a4a`，独立审计见 `.local/validation/R0-R2-independent-audit.md`。
+恢复时核对 HEAD、工作树与作用域内 AGENTS。当前保留四个并行源改动 `GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts` 及 `docs/performance/README.md` 的其他 owner 实际内容差异，禁止覆盖、编辑或暂存。回归基点为 `96cc09a4a`，独立审计见 `.local/validation/R0-R2-independent-audit.md`。
 
 R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡。按明确授权完成卡内独立修复与提交，全量验证及推送按用户授权范围执行。后续只更新本表和当前交接。
 
