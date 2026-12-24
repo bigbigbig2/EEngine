@@ -36,16 +36,18 @@ export function imageTextureResidentLayout(
   planeIndex: number,
   limits: Pick<GPUSupportedLimits, "maxTextureDimension2D">,
   unaligned: boolean,
-  allowVirtual = false
+  allowVirtual = false,
+  compressed = true
 ): ImageTextureResidentLayout {
   checkedImageInteger(planeIndex, 0, directory.planes.length - 1);
   const plane = directory.planes[planeIndex]!;
   if (plane.mode !== "resident" && !(allowVirtual && plane.mode === "virtual")) {
     throw new Error("Resident texture layout requires a resident image plane");
   }
-  const format = imageGpuFormat(plane.semantic);
-  const block = plane.target === "r8" ? 1 : 4;
-  const bytesPerBlock = plane.target === "r8" ? 1 : plane.target === "bc4-r" ? 8 : 16;
+  const format = imageGpuFormat(plane.semantic, compressed);
+  const block = plane.target === "r8" || !compressed ? 1 : 4;
+  const bytesPerBlock = plane.target === "r8" ? 1 : !compressed ? (plane.target === "bc4-r" ? 2 : 4)
+    : plane.target === "bc4-r" ? 8 : 16;
   const width = unaligned ? directory.width : Math.ceil(directory.width / block) * block;
   const height = unaligned ? directory.height : Math.ceil(directory.height / block) * block;
   if (Math.max(width, height) > limits.maxTextureDimension2D) {

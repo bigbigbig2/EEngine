@@ -20,6 +20,114 @@ import { checkLogicalImageSampling } from "./image-texture-sampling-gpu.mjs";
 import { checkVirtualImageDemand } from "./image-texture-demand-gpu.mjs";
 
 const local = "/.local/extreme-web-asset/";
+
+export async function runResidentTextureNoBcGpu() {
+  const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
+  assert.ok(adapter?.features.has("texture-formats-tier1"));
+  const preparation = new CookedAssetPreparation({ maxWorkers: 2 });
+  const sources = [];
+  const readings = [];
+  try {
+    for (const semantic of ["color-rgba", "normal-xy", "scalar-r"]) {
+      const rgba = Uint8Array.from({ length: 7 * 5 * 4 }, (_, i) => i % 4 === 3 ? 255 : (i * 19) % 251);
+      const { source } = await ImageTextureSource.importWeb({ input: rgba.buffer, width: 7, height: 5, semantic,
+        addressU: "repeat", addressV: "repeat" }, undefined, preparation);
+      sources.push(source);
+    }
+    for (const bc of [true, false]) {
+      const selected = bc ? adapter : await navigator.gpu.requestAdapter({ featureLevel: "core" });
+      const device = await selected.requestDevice({ requiredFeatures: ["core-features-and-limits", "texture-formats-tier1",
+        ...(bc ? ["texture-compression-bc"] : [])] });
+      const graphics = new GraphicsContext(device);
+      const residency = new TextureResidency(graphics);
+      const allocations = [];
+      const create = device.createTexture.bind(device);
+      device.createTexture = (desc) => {
+        const texture = create(desc);
+        allocations.push(texture);
+        return texture;
+      };
+      try {
+        await residency.prepare();
+        const records = [];
+        for (const [i, source] of sources.entries()) {
+          const material = new StandardMaterial();
+          const texture = Texture.fromImageSource(source);
+          if (i === 0) material.texture_albedo = texture;
+          if (i === 1) material.texture_normal = texture;
+          if (i === 2) material.texture_orm = texture;
+          const publication = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
+          const staged = residency.stage([material], publication);
+          await residency.uploadImages(staged.materials, publication, async (record) => {
+            const command = GPUCommandContext.create(graphics, "Renderer/hidden-image-batch");
+            record(command);
+            command.finish();
+            await command.gpuDone;
+          });
+          publication.finish();
+          await publication.gpuDone;
+          assert.ok(residency.fullyResident(staged.materials));
+          const ledger = residency.evidence().textureLedger.find((entry) => entry.assetIdentity === source.identity);
+          assert.ok(ledger);
+          assert.equal(ledger.format, (bc ? ["bc7-rgba-unorm-srgb", "bc5-rg-unorm", "bc4-r-unorm"] :
+            ["rgba8unorm-srgb", "rg16unorm", "r16unorm"])[i]);
+          const gpuTexture = allocations.find((item) => item.format === ledger.format && item.width === ledger.gpuWidth);
+          assert.ok(gpuTexture);
+          const values = [];
+          for (let mip = 0; mip < ledger.mipLevelCount; mip++) {
+            const w = Math.max(1, ledger.sourceWidth >> mip);
+            const h = Math.max(1, ledger.sourceHeight >> mip);
+            const bytes = w * h * 16;
+            const out = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+            const readback = device.createBuffer({ size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+            try {
+              const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { entryPoint: "main",
+                module: device.createShaderModule({ code: `
+@group(0) @binding(0) var input: texture_2d_array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4f>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  out[id.y * ${w}u + id.x] = textureLoad(input, vec2i(id.xy), ${ledger.layer}, ${mip});
+}` }) } });
+              const encoder = device.createCommandEncoder();
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pipeline);
+              pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+                { binding: 0, resource: gpuTexture.createView({ dimension: "2d-array" }) },
+                { binding: 1, resource: { buffer: out } }
+              ] }));
+              pass.dispatchWorkgroups(w, h);
+              pass.end();
+              encoder.copyBufferToBuffer(out, 0, readback, 0, bytes);
+              device.queue.submit([encoder.finish()]);
+              await readback.mapAsync(GPUMapMode.READ);
+              values.push(...new Float32Array(readback.getMappedRange()));
+              readback.unmap();
+            } finally { out.destroy(); readback.destroy(); }
+          }
+          records.push({ format: ledger.format, values, residentBytes: ledger.residentBytes });
+        }
+        readings.push(records);
+      } finally {
+        device.createTexture = create;
+        residency.destroy();
+        device.destroy();
+      }
+    }
+    return { surfaces: readings[1].map(({ format, values, residentBytes }, i) => {
+      const reference = readings[0][i].values;
+      assert.equal(values.length, reference.length);
+      const maxAbs = Math.max(...values.map((value, at) => Math.abs(value - reference[at])));
+      assert.ok(maxAbs < (i === 0 ? 0.0001 : 0.03 + 2 / 65535), `${format}: ${maxAbs}`);
+      assert.ok(values.some((value, at) => at % 4 === 0 && value > 0.01));
+      return { format, texels: values.length / 4, maxAbs, residentBytes };
+    }) };
+  } finally {
+    for (const source of sources) source.close();
+    preparation.dispose();
+  }
+}
+
 async function openSource(preparation, path) {
   const url = new URL(local + path + "/directory.json", location.href).href;
   const response = await fetch(url);

@@ -34,6 +34,7 @@ import type { MicroNtcTilePayload } from "../assets/codec/MicroNtcGuidedBc.js";
 import type { OprcProceduralTilePayload } from "../assets/oprc/OprcProceduralBc.js";
 
 import { PreparedComputePipeline, PreparedRenderPipeline } from "./PreparedPipeline.js";
+import { PORTABLE_BC_DECODE_WGSL } from "../shaders/gpu_bc_encoder/portable_bc_decode.js";
 
 export type ImageEncoderVariant = "bc7-rgb" | "bc7-rgba" | "bc5-rg" | "bc4-r";
 export type ImageBc7Quality = "full" | "fast";
@@ -176,20 +177,20 @@ export interface ImageTextureTranscoderOptions {
   readonly bc7Quality?: ImageBc7Quality;
 }
 
-export function imageGpuFormat(semantic: ImageTextureSemantic): GPUTextureFormat {
+export function imageGpuFormat(semantic: ImageTextureSemantic, compressed = true): GPUTextureFormat {
   switch (semantic) {
     case "color-rgb":
     case "color-rgba":
-      return "bc7-rgba-unorm-srgb";
+      return compressed ? "bc7-rgba-unorm-srgb" : "rgba8unorm-srgb";
     case "data-rgb":
     case "data-rgba":
     case "moment-xyz":
-      return "bc7-rgba-unorm";
+      return compressed ? "bc7-rgba-unorm" : "rgba8unorm";
     case "data-rg":
     case "normal-xy":
-      return "bc5-rg-unorm";
+      return compressed ? "bc5-rg-unorm" : "rg16unorm";
     case "scalar-r":
-      return "bc4-r-unorm";
+      return compressed ? "bc4-r-unorm" : "r16unorm";
     case "exact-r":
       return "r8unorm";
   }
@@ -211,6 +212,7 @@ export class ImageTextureTranscoder {
   readonly #bc4Encode: PreparedComputePipeline;
   readonly #mipCompute: PreparedComputePipeline;
   readonly #restore: PreparedComputePipeline;
+  readonly #unpackPipelines = new Map<GPUTextureFormat, PreparedRenderPipeline>();
   readonly #sampler: GPUSampler;
   readonly #fragmentMips: Readonly<Record<"rgba8unorm" | "rgba8unorm-srgb", PreparedRenderPipeline>>;
   readonly #mipProfile: "compute" | "fragment";
@@ -402,14 +404,14 @@ export class ImageTextureTranscoder {
 
   /** Prepare declared product demand before recording; no compiler work in encode. */
   async prepare(planes: readonly ImageTexturePlane[]): Promise<void> {
-    if (!this.#device.features.has("texture-compression-bc") && planes.some(plane => plane.target !== "r8")) {
-      throw new Error("BC image encoding requires texture-compression-bc");
-    }
     const jobs = new Set<PreparedComputePipeline | PreparedRenderPipeline>();
     for (const plane of planes) {
       if (plane.target !== "r8") {
         jobs.add(this.#restore);
         this.#addEncoderJobs(plane.target, jobs);
+        if (!this.#device.features.has("texture-compression-bc")) {
+          jobs.add(this.#unpackPipeline(plane.semantic));
+        }
       }
       if (plane.mips === "runtime") {
         if (this.#mipProfile === "fragment") {
@@ -425,6 +427,44 @@ export class ImageTextureTranscoder {
     if (this.#disposed) {
       throw new Error("Image pipeline preparation outlived its device/owner");
     }
+  }
+
+  #unpackPipeline(semantic: ImageTextureSemantic): PreparedRenderPipeline {
+    const format = imageGpuFormat(semantic, false);
+    const previous = this.#unpackPipelines.get(format);
+    if (previous) {
+      return previous;
+    }
+    const color = format === "rgba8unorm-srgb";
+    const scalar = format === "r16unorm";
+    const dual = format === "rg16unorm";
+    const decoder = scalar ? "vec4f(bc4_decode(block.xy, texel), 0.0, 0.0, 1.0)" : dual
+      ? "vec4f(bc4_decode(block.xy, texel), bc4_decode(block.zw, texel), 0.0, 1.0)" : "bc7_decode(block, texel)";
+    const module = this.#device.createShaderModule({ code: /* wgsl */ `
+${PORTABLE_BC_DECODE_WGSL}
+@group(0) @binding(0) var<storage, read> blocks: array<vec${scalar ? 2 : 4}u>;
+@group(0) @binding(1) var<uniform> params: vec4u; // blocks per row, destination x/y, padding
+@vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+  return vec4f(array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0))[index], 0.0, 1.0);
+}
+@fragment fn fragment(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+  let xy = vec2u(pixel.xy) - params.yz;
+  let index = (xy.y >> 2u) * params.x + (xy.x >> 2u);
+  let block = blocks[index];
+  let texel = (xy.x & 3u) + (xy.y & 3u) * 4u;
+  let rgba = ${decoder};
+  ${color ? `// The sRGB render target re-encodes these linear values for the unchanged sampler.
+  let linear_rgb = select(rgba.rgb / 12.92, pow((rgba.rgb + 0.055) / 1.055, vec3f(2.4)), rgba.rgb > vec3f(0.04045));
+  return vec4f(linear_rgb, rgba.a);` : "return rgba;"}
+}` });
+    const pipeline = new PreparedRenderPipeline(this.#device, {
+      label: `Decode BC to ${format}`,
+      layout: "auto",
+      vertex: { module, entryPoint: "vertex" },
+      fragment: { module, entryPoint: "fragment", targets: [{ format }] }
+    });
+    this.#unpackPipelines.set(format, pipeline);
+    return pipeline;
   }
 
   /** Prepare a specific set of BC variants (e.g., for VT residency bootstrap). */
@@ -626,6 +666,7 @@ export class ImageTextureTranscoder {
       throw new Error("Image encode destinations must cover the complete admitted domain");
     }
     const target = plane.target as ImageEncoderVariant;
+    const compressed = this.#device.features.has("texture-compression-bc");
     const blockBytesPerBlock = target === "bc4-r" ? 8 : 16;
     const levels = layoutMipLevels(
       item.width,
@@ -641,7 +682,8 @@ export class ImageTextureTranscoder {
     const height = levels[0]!.height;
     const isBc7 = target === "bc7-rgb" || target === "bc7-rgba";
     const paramsPerLevel = isBc7 ? 5 : 1;
-    const totalUniformSlots = 1 + Math.max(0, mipCount - 1) + mipCount * paramsPerLevel;
+    const unpackBase = mipCount + mipCount * paramsPerLevel;
+    const totalUniformSlots = unpackBase + (compressed ? 0 : mipCount);
     const key = `mip/${width}/${height}/${mipCount}/${target}`;
     const slot = this.#acquireSlot(key, width, height, levels, totalUniformSlots, isBc7);
     if (!slot) {
@@ -687,6 +729,13 @@ export class ImageTextureTranscoder {
         } else {
           this.#writeBc45Params(view, (encodeSlotBase + level) * stride, layout, 0);
         }
+        if (!compressed) {
+          const destination = destinations[level]!;
+          const at = (unpackBase + level) * stride;
+          view.setUint32(at, layout.bytesPerRow / blockBytesPerBlock, true);
+          view.setUint32(at + 4, destination.x, true);
+          view.setUint32(at + 8, destination.y, true);
+        }
       }
       this.#device.queue.writeBuffer(slot.params, 0, paramBuffer);
 
@@ -719,6 +768,10 @@ export class ImageTextureTranscoder {
       for (let level = 0; level < mipCount; level++) {
         const layout = levels[level]!;
         const destination = destinations[level]!;
+        if (!compressed) {
+          this.#recordUnpack(encoder, plane.semantic, slot.blocks, layout, destination, slot.params, (unpackBase + level) * stride);
+          continue;
+        }
         encoder.copyBufferToTexture(
           { buffer: slot.blocks, offset: layout.offset, bytesPerRow: layout.bytesPerRow },
           {
@@ -736,6 +789,32 @@ export class ImageTextureTranscoder {
       lease.close();
       throw error;
     }
+  }
+
+  #recordUnpack(
+    encoder: GPUCommandEncoder,
+    semantic: ImageTextureSemantic,
+    blocks: GPUBuffer,
+    level: Level,
+    destination: ImageEncodeDestination,
+    params: GPUBuffer,
+    paramOffset: number
+  ): void {
+    const pipeline = this.#unpackPipeline(semantic).requirePrepared();
+    const view = destination.texture.createView({ dimension: "2d", baseMipLevel: destination.mip, mipLevelCount: 1,
+      baseArrayLayer: destination.layer, arrayLayerCount: 1 });
+    const group = this.#device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: blocks, offset: level.offset, size: level.bytes } },
+      { binding: 1, resource: { buffer: params, offset: paramOffset, size: 16 } }
+    ] });
+    const pass = beginNativeRenderPass(encoder, 108, { label: "Portable BC mip decode", colorAttachments: [
+      { view, loadOp: "load", storeOp: "store" }
+    ] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.setScissorRect(destination.x, destination.y, level.width, level.height);
+    pass.draw(3);
+    pass.end();
   }
 
   /**
@@ -1406,7 +1485,8 @@ export class ImageTextureTranscoder {
     checkedImageInteger(destination.layer, 0, texture.depthOrArrayLayers - 1);
     const width = Math.max(1, Math.floor(texture.width / 2 ** destination.mip));
     const height = Math.max(1, Math.floor(texture.height / 2 ** destination.mip));
-    const block = plane.target === "r8" ? 1 : 4;
+    const compressed = this.#device.features.has("texture-compression-bc") || plane.mode === "virtual";
+    const block = plane.target === "r8" || !compressed ? 1 : 4;
     checkedImageInteger(
       destination.x,
       0,
@@ -1418,8 +1498,9 @@ export class ImageTextureTranscoder {
       Math.ceil(height / block) * block - Math.ceil(level.height / block) * block
     );
     if (
-      (plane.target !== "r8" && (destination.x % 4 || destination.y % 4)) ||
-      texture.format !== imageGpuFormat(plane.semantic) ||
+      (block === 4 && (destination.x % 4 || destination.y % 4)) ||
+      texture.format !== imageGpuFormat(plane.semantic, compressed) ||
+      (!compressed && (texture.usage & GPUTextureUsage.RENDER_ATTACHMENT) === 0) ||
       !(texture.usage & GPUTextureUsage.COPY_DST) ||
       texture.dimension !== "2d" ||
       texture.sampleCount !== 1 ||

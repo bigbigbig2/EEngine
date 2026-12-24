@@ -553,6 +553,8 @@ const FORMAT_BYTES: Readonly<Record<string, number>> = {
   "bgra8unorm-srgb": 4,
   r16float: 2,
   rg16float: 4,
+  r16unorm: 2,
+  rg16unorm: 4,
   rgba16float: 8,
   r16uint: 2,
   r16sint: 2,

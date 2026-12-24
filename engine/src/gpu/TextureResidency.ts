@@ -178,8 +178,9 @@ export class TextureResidency {
     if (!image) throw new Error("Material texture requires a schema6 image source before staging");
     let product = this.imageSources.get(image);
     if (!product) {
-      if (!this.graphics.device.features.has("texture-compression-bc") && image.directory.planes.some(
-        plane => !imagePlaneConstant(plane) && plane.target !== "r8"
+      const compressed = this.graphics.device.features.has("texture-compression-bc");
+      if (!compressed && image.directory.planes.some(
+        plane => plane.mode === "virtual" && !imagePlaneConstant(plane) && plane.target !== "r8"
       )) {
         throw new Error("Image source requires texture-compression-bc: " + image.identity);
       }
@@ -190,7 +191,9 @@ export class TextureResidency {
                 image.directory,
                 index,
                 this.graphics.device.limits,
-                this.graphics.device.features.has("texture-compression-unaligned" as GPUFeatureName)
+                this.graphics.device.features.has("texture-compression-unaligned" as GPUFeatureName),
+                false,
+                compressed
               )
             ]
           : []
@@ -671,8 +674,10 @@ export class TextureResidency {
                   : this.transcoder!.record(hidden, lease, destinations);
               });
               this.mipUploads += destinations.length;
-              const block = profile.target === "r8" ? 1 : 4;
-              const blockBytes = profile.target === "r8" ? 1 : profile.target === "bc4-r" ? 8 : 16;
+              const compressed = layout.format.startsWith("bc");
+              const block = compressed ? 4 : 1;
+              const blockBytes = compressed ? (profile.target === "bc4-r" ? 8 : 16)
+                : layout.format === "r8unorm" ? 1 : layout.format === "r16unorm" ? 2 : 4;
               const bytes =
                 profile.mips === "runtime"
                   ? layout.bytesPerLayer
@@ -1181,7 +1186,8 @@ export class TextureResidency {
           size: [segment.plane.width, segment.plane.height, segment.capacity],
           format: segment.plane.format,
           mipLevelCount: segment.plane.mipCount,
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC |
+            (!segment.plane.format.startsWith("bc") && segment.plane.format !== "r8unorm" ? GPUTextureUsage.RENDER_ATTACHMENT : 0)
         });
         this.segments.add(segment);
         this.allocated += segment.bytes;

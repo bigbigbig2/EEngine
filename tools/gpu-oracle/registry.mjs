@@ -1917,6 +1917,15 @@ entry: "runPineMaterialGpu",
     description: "Single odd-width MicroNTC tile: portable and subgroup devices, decoded PBR planes."
   }),
   Object.freeze({
+    name: "resident-texture-no-bc",
+    file: "engine/tests/oracle/image-texture-residency-gpu.mjs",
+    entry: "runResidentTextureNoBcGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/tools/extreme-web-asset/packed-source.mjs",
+      "engine/tools/image-payload-index.mjs"],
+    timeoutMs: 55000,
+    description: "Identical color, normal and scalar resident mip products on BC and no-BC devices."
+  }),
+  Object.freeze({
     name: "portable-bc-decode",
     file: "engine/tests/oracle/portable-bc-decode-gpu.mjs",
     entry: "runPortableBcDecodeGpu",
