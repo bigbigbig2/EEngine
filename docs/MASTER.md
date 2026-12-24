@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.22](design/eengine-universal-runbook.md#r022) | VERIFIED_UNCOMMITTED | R0.21 已提交 663f6aacc；R0.22 CPU 身份/内容/标量 FLIP 门闭合，未签 GPU | [复核记录](performance/README.md#recheck-evidence)；reference-cost 21/21、gate 20/20、evidence-set 13/13、check:docs 通过；`.local/validation/R0.22/cpu-abc/controls.json` | R0.23：逐帧 identity 与实际工作计量 |
+| [R0.24](design/eengine-universal-runbook.md#r024) | IN_PROGRESS | R0.23 CPU identity/work-count gate verified; no GPU net-win signed | [复核记录](performance/README.md#recheck-evidence)；R0.23 short-bench 5/5、roofline 11/11；`.local/validation/R0.23/cpu-summary.json` | 核对 R0.24 ABBA/复算归约；不挑腿、不签尾时延 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，R2 接手基点 0f13d27b7，仍有 4 个并行引擎改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，合计 51+/8-）；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。R2 授权施工已全部完成；未经新授权禁止推送、跑全库或进入 R3。
 
@@ -41,9 +41,14 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- **R0.22 · VERIFIED_UNCOMMITTED（参考身份与单通道评分 CPU 门 E）**：
+- **R0.22 · 已提交（参考身份与单通道评分 CPU 门 E）**：
   - **根因**：seed 复用只看输出长度；B key 不绑定质量/输入；C 文件未绑定 capture receipt、参考键、帧、相机和显示变换；FLIP 默认 applyMagma=true 导致伪彩参与 p95/p99。
   - **修复链**：reference-cache.mjs 引入依赖绑定、逐 seed content hash、实际 Cycles settings、A/B quality/input keys、manifest output/resolution 校验和 live frame contract；Cycles producer 写 request/dependency receipts；live producer 写 eengine-flagship-live-v2；compare Python 先校验 A/B/C 内容和 identity，再用 applyMagma=False 的单通道 FLIP scalar map；display LUT 只改变 display key，不重烤线性输出。
   - **CPU 证据**：diagnostics-reference-cost.test.mjs 21/21；diagnostics-gate.test.mjs 20/20；diagnostics-evidence-set.test.mjs 13/13；npm run check:docs PASS；已知答案同图 FLIP mean/median/p95/p99=0，单像素和分布统计有界且 coverage 正确；完整 A/B/C CPU 闭合残差 0，FLIP 全零，JOD=10。
   - **未验证**：没有启动 Blender、浏览器或 GPU；未签真实三座旗舰重烤/实机画质。缺旧 manifest binding 的参考明确 UNVERIFIED，不能沿用历史 PASS。
   - **工作树**：R0.22 提交只包含 diagnostics 工具、CPU 测试夹具和 MASTER 指针；四个并行 engine 文件未触碰，R0.25 候选不在提交内。
+
+- **R0.23 · VERIFIED_UNCOMMITTED（CPU identity/work gate）**：
+  - 当前假设：shortFrame/checkSequence 已锁定 session/device/submit/view/occurrence，但仍需沿真实生产归约核对 scope catalog、dispatch grid、实际 work counts 和 command/union/unattributed 三个分母；不能把单测通过当作生产归约通过。
+  - 已读链路：tools/diagnostics/lib/short-frame.mjs、tools/diagnostics/lib/signal-identity.mjs、tools/diagnostics/lib/roofline-model.mjs、两份点名测试、NativeScopeCatalog.ts。
+  - 当前 CPU 证据：short-bench 5/5、roofline 11/11；`.local/validation/R0.23/cpu-summary.json`；未签 GPU 净胜、未运行 GPU。
