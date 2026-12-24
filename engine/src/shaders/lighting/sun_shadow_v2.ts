@@ -623,9 +623,13 @@ fn sun_pack_raw(vis: f32, dist_m: f32, needs_cwbvh: bool) -> u32 {
   return v16 | (d15 << 16u) | select(0u, 0x80000000u, needs_cwbvh);
 }
 
+// Visibility is nonnegative f16. Its otherwise unused sign bit is the VSM
+// qualification receipt; bit 31 remains the unfinished-current-sample bit.
+const SUN_RAW_VSM_UNQUALIFIED:u32=0x8000u;
 fn sun_unpack_raw_vis(word: u32) -> f32 {
-  return unpack2x16float(word & 0xffffu).x;
+  return unpack2x16float(word & 0x7fffu).x;
 }
+fn sun_raw_vsm_unqualified(word:u32)->bool{return (word&SUN_RAW_VSM_UNQUALIFIED)!=0u;}
 
 fn sun_unpack_raw_dist(word: u32) -> f32 {
   return unpack2x16float((word >> 16u) & 0x7fffu).x;
@@ -1290,9 +1294,14 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
   var incident: GpuPrimitiveTypeTable;
   incident.direction = sun_dir;
   incident.color = vec3f(1.0);
-  let raw_vsm = select(1.0, vsm_sample_directional(position, sun_bias_n, incident, pixel), receives_shadow && vsm_constants.depth_range.w != 0.0);
-  let dbg = clamp(vsm_debug_color(position, receives_shadow, raw_vsm), vec3f(0.0), vec3f(1.0));
-  raw_vis_dist[pixel_idx] = sun_pack_raw(raw_vsm, SUN_NO_HIT_DIST, false);
+  var raw_vsm=1.0;
+  if receives_shadow {
+    let sample=vsm_sample_qualified_directional(position,sun_bias_n,incident,pixel);
+    vsm_pending=!sample.qualified;raw_vsm=select(0.0,sample.visibility,sample.qualified);
+  }
+  let dbg = select(clamp(vsm_debug_color(position, receives_shadow, raw_vsm), vec3f(0.0), vec3f(1.0)),
+    vec3f(1.0,0.0,1.0),vsm_pending);
+  raw_vis_dist[pixel_idx] = sun_pack_raw(raw_vsm, SUN_NO_HIT_DIST, vsm_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);
   textureStore(direct_out, vec2i(pixel), vec4f(dbg, 1.0));
 `
       : isPoint
@@ -1300,29 +1309,32 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
   if (backface_culled) {
     vis = 0.0;
     blocker_dist = 0.05;
-  } else if (receives_shadow && vsm_constants.depth_range.w != 0.0) {
+  } else if (receives_shadow && contact_vis>0.0) {
     var incident: GpuPrimitiveTypeTable;
     incident.direction = sun_dir;
     incident.color = vec3f(1.0);
-    let vsm_v = vsm_sample_directional(position, select(sun_bias_n, -sun_face, is_translucent && sun_ndl_g < 0.0), incident, pixel);
-    vis = min(contact_vis, vsm_v * term_fade);
-    blocker_dist = select(SUN_NO_HIT_DIST, min(contact_dist, 1.0), vis < 0.999);
+    let vsm_v = vsm_sample_qualified_directional(position, select(sun_bias_n, -sun_face, is_translucent && sun_ndl_g < 0.0), incident, pixel);
+    vsm_pending=!vsm_v.qualified;
+    if vsm_v.qualified {
+      vis = min(contact_vis, vsm_v.visibility * term_fade);
+      blocker_dist = select(SUN_NO_HIT_DIST, min(contact_dist, 1.0), vis < 0.999);
+    }
   }
 `
         : needFarSmrt
           ? /* wgsl */ `
   let need_vsm_now =
     receives_shadow &&
-    vsm_constants.depth_range.w != 0.0 &&
+    contact_vis>0.0 &&
     !hzb_short_circuit &&
-    (!needs_cwbvh || wpo_near || (flags & SUN_FLAG_HAS_UNBACKED_ALPHA) != 0u || cam_dist >= sun_params.range_params.y);
+    (!needs_cwbvh || wpo_near || cam_dist >= sun_params.range_params.y);
   if (backface_culled) {
     vis = 0.0;
     blocker_dist = 0.05;
   } else if (need_vsm_now) {
     let smrt_bn = sun_stbn_2d(pixel, sun_params.flags_frame.x);
     let smrt_disk = sun_concentric_disk(smrt_bn);
-    let smrt = vsm_sample_smrt_directional(
+    let smrt = vsm_sample_qualified_smrt(
       position,
       select(sun_bias_n, -sun_face, is_translucent && sun_ndl_g < 0.0),
       sun_dir,
@@ -1330,8 +1342,14 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
       sun_params.sun_dir_tan.w,
       smrt_bn.y
     );
-    vis = min(contact_vis, smrt.x * term_fade);
-    blocker_dist = select(contact_dist, min(contact_dist, smrt.y), smrt.x < 0.999);
+    vsm_pending=!smrt.qualified;
+    if smrt.qualified {
+      vis = min(contact_vis, smrt.visibility * term_fade);
+      blocker_dist = select(contact_dist, min(contact_dist, smrt.distance), smrt.visibility < 0.999);
+    } else {
+      px_cert_reasons|=SUN_CERT_REASON_MISSING_PAGE;
+      px_cert_state=SUN_CERT_UNKNOWN;
+    }
   }
 `
           : /* wgsl */ `
@@ -1542,6 +1560,7 @@ fn main(
 
       var vis = contact_vis;
       var blocker_dist = contact_dist;
+      var vsm_pending=false;
       let wpo_near = (flags & SUN_FLAG_WPO) != 0u && cam_dist <= sun_params.range_params.w;
       var needs_cwbvh = ${
         isSmrt
@@ -1610,14 +1629,14 @@ fn main(
         isDebug
           ? ""
           : isPoint
-            ? `raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, false);
-      let v_out = saturate(vis);
-      textureStore(direct_out, vec2i(pixel), vec4f(v_out, v_out, v_out, 0.0));`
+            ? `raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, vsm_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);
+      let v_out = select(saturate(vis),0.0,vsm_pending);
+      textureStore(direct_out, vec2i(pixel), vec4f(v_out, v_out, v_out, select(0.0,0.25,vsm_pending)));`
             : `if (needs_cwbvh) {
         atomicOr(&wg_tile_needs_cwbvh, select(1u, 2u, trans_hit_px));
       } else {
         let vf_px = select(0u, 1u, vis > 0.001) | select(0u, 2u, vis < 0.999);
-        atomicOr(&wg_tile_vis_flags, vf_px);
+        atomicOr(&wg_tile_vis_flags, select(vf_px,3u,vsm_pending));
       }
       if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u) {
         let st_bits =
@@ -1632,7 +1651,7 @@ fn main(
         th_min_blk = max(px_blk_min, 0.0);
         th_max_blk = max(px_blk_max, 0.0);
       }
-      raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, needs_cwbvh);`
+      raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, needs_cwbvh||vsm_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);`
       }
     }
   }
@@ -1862,9 +1881,14 @@ fn main(
 
   let flags = sun_params.flags_frame.y;
   let wpo_near = (flags & SUN_FLAG_WPO) != 0u && cam_dist <= sun_params.range_params.w;
+  let vsm_pending=sun_raw_vsm_unqualified(raw_vis_dist[pixel_idx]);
+  // A distant missing VSM value may share a tile with a near native request.
+  // Do not reinterpret it as admitted near geometry. WPO needs its actual
+  // current displaced raster; a rest-pose triangle trace is not equivalent.
+  if vsm_pending && (cam_dist>sun_params.range_params.z || wpo_near || (flags&SUN_FLAG_CWBVH)==0u) { return; }
   let handoff_start = sun_params.range_params.y;
   let stbn = sun_stbn_2d(pixel, sun_params.flags_frame.x);
-  if (cam_dist >= handoff_start) {
+  if (cam_dist >= handoff_start && !vsm_pending) {
     let blend = smoothstep(handoff_start, sun_params.range_params.z, cam_dist);
     if (stbn.y < blend) {
       let raw_word = raw_vis_dist[pixel_idx];

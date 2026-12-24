@@ -1931,7 +1931,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let receives_shadow = (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
   let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
   var sun_shadow = 1.0;
-  if ((direct_enabled || vsm_constants.identity.z == 1u) && receives_shadow && (vsm_debug_mode || vsm_constants.depth_range.w != 0.0)) {
+  if ((direct_enabled || vsm_constants.identity.z == 1u) && receives_shadow) {
     let is_translucent = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
     let geometry_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
     let shading_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
@@ -1949,22 +1949,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     } else if (is_translucent && sun_ndl_g < 0.0) {
       // Backlit translucent foliage: bias VSM lookup toward the sun-facing back of the thin leaf
       // so the leaf never self-shadows while opaque blockers behind it still cast full shadow (0 cave glow).
-      sun_shadow = vsm_sample_directional(position, -sun_face, incident, pixel);
+      sun_shadow = vsm_sample_qualified_directional(position, -sun_face, incident, pixel).visibility;
     } else {
       let sun_term_gap = max(dot(shading_normal, incident.direction) - sun_ndl_g, 0.0);
       let sun_bias_n_raw = mix(sun_face, shading_normal, saturate(sun_term_gap * 2.5) * 0.5);
       let sun_bias_n = select(sun_face, normalize(sun_bias_n_raw), dot(sun_bias_n_raw, sun_bias_n_raw) > 1e-6);
-      sun_shadow = vsm_sample_directional(position, sun_bias_n, incident, pixel);
+      sun_shadow = vsm_sample_qualified_directional(position, sun_bias_n, incident, pixel).visibility;
       if (!vsm_debug_mode && !is_translucent && sun_ndl_g < 0.06) {
         sun_shadow *= smoothstep(-sun_back_tol, max(sun_back_tol * 0.5, 0.03), sun_ndl_g);
       }
     }
   }
   if (vsm_debug_mode) {
-    let dbg = clamp(vsm_debug_color(position, receives_shadow, sun_shadow), vec3f(0.0), vec3f(1.0));
+    let dbg = select(vec3f(1.0,0.0,1.0),clamp(vsm_debug_color(position, receives_shadow, sun_shadow), vec3f(0.0), vec3f(1.0)),sun_shadow>=0.0);
     textureStore(sun_shadow_out, vec2i(pixel), vec4f(dbg, 1.0));
   } else {
-    textureStore(sun_shadow_out, vec2i(pixel), vec4f(saturate(sun_shadow), 0.0, 0.0, 0.0));
+    textureStore(sun_shadow_out, vec2i(pixel), vec4f(saturate(sun_shadow), 0.0, 0.0, select(0.25,0.0,sun_shadow>=0.0)));
   }
 }
 `;
@@ -1983,6 +1983,7 @@ export const SUN_SHADOW_PROBE_FLAGS = Object.freeze({
   vsmActive: 1 << 25,
   evaluated: 1 << 26,
   transitionBlend: 1 << 27,
+  unqualified:1<<28,
   /** status value when no VSM query ran (not a receiver, VSM inactive, or invalid pixel). */
   statusNotQueried: 7,
   /** selected-level value when the distance selector returned VSM_INVALID_SLOT. */
@@ -2070,7 +2071,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var selected_level = ${F.selectedInvalid}u;
   var blended = false;
   if (receives_shadow && vsm_active) {
-    vis_filtered = vsm_sample_directional(position, sun_face, incident, pixel);
+    vis_filtered = vsm_sample_qualified_directional(position, sun_face, incident, pixel).visibility;
     let light = (vsm_constants.light_view * vec4f(position, 1.0)).xyz;
     let distance = length(position - vsm_constants.selector.xyz);
     let selected = vsm_clip_level(distance);
@@ -2105,6 +2106,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (receives_shadow) { flags = flags | ${F.receivesShadow >>> 0}u; }
   if (vsm_active) { flags = flags | ${F.vsmActive >>> 0}u; }
   if (blended) { flags = flags | ${F.transitionBlend >>> 0}u; }
+  if vis_filtered<0.0 {flags|=${F.unqualified>>>0}u;}
   probe_out[out_index] = vec4u(bitcast<u32>(vis_filtered), bitcast<u32>(vis_unfiltered), bitcast<u32>(aux_vis), flags);
 }
 `;

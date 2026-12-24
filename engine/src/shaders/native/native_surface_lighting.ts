@@ -77,7 +77,7 @@ ${
 ${clouds ? cloudBindingsWgsl(1, 21, true) : ""}
 
 fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f, instance_flags: u32, sun_visibility: f32) -> vec3f {
-  if (!direct_physical_can_contribute(response)) {
+  if (!direct_physical_can_contribute(response) || !(sun_visibility>=0.0)) {
     return vec3f(0.0);
   }
   ${

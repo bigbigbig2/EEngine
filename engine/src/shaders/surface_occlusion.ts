@@ -32,6 +32,7 @@ fn native_micro_visibility(light_direction: vec3f, occlusion: NativeSurfaceOcclu
 fn native_light_visibility(geometric_visibility: f32, micro_visibility: f32) -> f32 {
   // Both estimate occlusion of the same incident light. Do not multiply the
   // same contact blocker twice; a fully shadowed light always remains zero.
+  if !(geometric_visibility>=0.0) {return -1.0;}
   return min(clamp(geometric_visibility, 0.0, 1.0), micro_visibility);
 }
 `;

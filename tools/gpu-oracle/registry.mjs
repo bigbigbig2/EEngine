@@ -2186,6 +2186,24 @@ entry: "runPineMaterialGpu",
     description: "R0.27 RT2-only water film in both local light routes with no Slab allocation."
   }),
   Object.freeze({
+    name:"r215-real-vsm-taps",
+    file:"engine/tests/oracle/r215-real-vsm-taps-gpu.mjs",
+    entry:"runR215RealVsmTapsGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:180000,
+    description:"Real renderer page boundary thin caster, constrained dirty budget, last-caster removal and WPO atlas tap changes."
+  }),
+  Object.freeze({
+    name: "r215-vsm-tap-qualification",
+    file: "engine/tests/oracle/r215-vsm-tap-qualification-gpu.mjs",
+    entry: "runR215VsmTapQualificationGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:60000,
+    description: "Actual published fine/coarse/adjacent atlas depth taps and lean/full SMRT qualification, including missing and empty-filter debt."
+  }),
+  Object.freeze({
     name: "r214-gi-alpha-replay",
     file: "engine/tests/oracle/r214-gi-alpha-replay-gpu.mjs",
     entry: "runR214GiAlphaReplayGpu",

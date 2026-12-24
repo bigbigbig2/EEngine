@@ -1,4 +1,4 @@
-import { VSM_MAX_CLIP_LEVELS } from "../../gpu/GpuVsmProjectionAbi.js";
+import { VSM_MAX_CLIP_LEVELS,VSM_SPATIAL_VALID,VSM_SPATIAL_EMPTY_FILTER } from "../../gpu/GpuVsmProjectionAbi.js";
 import { VSM_SAMPLING_TYPES_WGSL } from "./vsm_sampling.js";
 import { VSM_SPATIAL_FLAGS_WGSL } from "./vsm_spatial_coverage.js";
 
@@ -6,7 +6,7 @@ import { VSM_SPATIAL_FLAGS_WGSL } from "./vsm_spatial_coverage.js";
  * persistent 16B descriptors after raster/content commit. Window rejection is
  * owned by the sampling query, so an unused ring address remains MISSING.
  * R2.07: Strict per-page commitment & generation publication — unwritten dirty
- * or uncommitted pages NEVER reuse stale valid bits (always VSM_QUERY_DIRTY). */
+ * or uncommitted pages NEVER reuse stale valid bits (DIRTY and UNWRITTEN differ). */
 export const VSM_SAMPLING_PUBLICATION_WGSL = /* wgsl */ `
 ${VSM_SAMPLING_TYPES_WGSL}
 @group(0) @binding(0) var<uniform> constants: VsmSamplingConstants;
@@ -60,7 +60,9 @@ fn vsm_publish_descriptor(index: u32) {
       } else if (entry.mip != mip || !vsm_key_matches(entry, world, constants.identity) ||
           !vsm_page_is_current(entry, constants.control.y)) {
         result.status = VSM_QUERY_STALE;
-      } else if (entry.reserved_0 == 0u || (entry.flags & 6u) != 0u) {
+      } else if (entry.reserved_0 == 0u) {
+        result.status=VSM_QUERY_UNWRITTEN;
+      } else if ((entry.flags & 6u) != 0u) {
         result.status = VSM_QUERY_DIRTY;
       }
     }
@@ -89,7 +91,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 fn finish_initialization() { atomicStore(&mutations[0], 1u); }
 
 fn vsm_descriptor_is_empty(reserved: u32) -> bool {
-  return (reserved & 5u) == 5u; // VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_FILTER
+  return (reserved & ${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_FILTER}u)==${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_FILTER}u;
 }
 
 fn vsm_descriptor_valid_at(level: u32, mip: u32, center_xy: vec2f, pages: u32, count: u32) -> bool {

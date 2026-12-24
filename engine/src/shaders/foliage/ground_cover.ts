@@ -1157,7 +1157,7 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
       ? `let gc_shadow_sample = textureLoad(sun_shadow_mask, pixel_i, 0);
   let pending_sun = gc_shadow_sample.a > 0.0 && gc_shadow_sample.a <= 0.5;
   let sun_shadow_rgb = select(select(gc_shadow_sample.rgb, vec3f(1.0), gc_shadow_sample.a > 0.5), vec3f(0.0), pending_sun);
-  let sun_shadow_vis = max(sun_shadow_rgb.r, max(sun_shadow_rgb.g, sun_shadow_rgb.b));`
+  let sun_shadow_vis = select(max(sun_shadow_rgb.r, max(sun_shadow_rgb.g, sun_shadow_rgb.b)),-1.0,pending_sun);`
       : `let sun_shadow_rgb = vec3f(1.0);
   let sun_shadow_vis = 1.0;`
   }
@@ -1268,7 +1268,7 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
         inc.radius = 0.0;
         inc.distance = 0.0;
         let shadow_pos = p_world + ev_curr.ground_normal * 0.04;
-        sun_vis = vsm_sample_directional(shadow_pos, ev_curr.ground_normal, inc, id.xy);
+        sun_vis = vsm_sample_qualified_directional(shadow_pos, ev_curr.ground_normal, inc, id.xy).visibility;
       }`
             : ""
       }
@@ -1682,7 +1682,7 @@ fn fs_ground_cover_mesh_shade(
       ? `let gc_shadow_sample = textureLoad(sun_shadow_mask, pixel_i, 0);
   let pending_sun = gc_shadow_sample.a > 0.0 && gc_shadow_sample.a <= 0.5;
   let sun_shadow_rgb = select(select(gc_shadow_sample.rgb, vec3f(1.0), gc_shadow_sample.a > 0.5), vec3f(0.0), pending_sun);
-  let sun_shadow_vis = max(sun_shadow_rgb.r, max(sun_shadow_rgb.g, sun_shadow_rgb.b));`
+  let sun_shadow_vis = select(max(sun_shadow_rgb.r, max(sun_shadow_rgb.g, sun_shadow_rgb.b)),-1.0,pending_sun);`
       : `let sun_shadow_rgb = vec3f(1.0);
   let sun_shadow_vis = 1.0;`
   }
@@ -1791,7 +1791,7 @@ fn fs_ground_cover_mesh_shade(
         inc.radius = 0.0;
         inc.distance = 0.0;
         let shadow_pos = p_world + ground_n * 0.04;
-        sun_vis = vsm_sample_directional(shadow_pos, ground_n, inc, pixel_u);
+        sun_vis = vsm_sample_qualified_directional(shadow_pos, ground_n, inc, pixel_u).visibility;
       }`
             : ""
       }

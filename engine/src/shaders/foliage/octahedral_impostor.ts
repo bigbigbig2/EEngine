@@ -2076,7 +2076,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
         inc.distance = 0.0;
         let vsm_bias = select(min(world_radius * 0.025, 0.10), min(world_radius * 0.05, 0.24), is_foliage);
         let shadow_pos = p_world + sun_dir * vsm_bias;
-        sun_vis = vsm_sample_directional(shadow_pos, select(shade_normal, sun_dir, is_foliage), inc, id.xy);
+        sun_vis = vsm_sample_qualified_directional(shadow_pos, select(shade_normal, sun_dir, is_foliage), inc, id.xy).visibility;
       }`
           : ""
       }
@@ -2166,7 +2166,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
           inc_entry.distance = 0.0;
           let entry_step = max(world_radius * 1.08 - dot(p_world - world_center, sun_dir), min(world_radius * 0.05, 0.24));
           let canopy_entry_pos = p_world + sun_dir * entry_step;
-          entry_vis = vsm_sample_directional(canopy_entry_pos, sun_dir, inc_entry, id.xy);
+          entry_vis = vsm_sample_qualified_directional(canopy_entry_pos, sun_dir, inc_entry, id.xy).visibility;
         }`
             : ""
         }
@@ -2185,7 +2185,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
           }
         }
       }
-      if (is_foliage) {
+      if (is_foliage && sun_vis>=0.0) {
         // Restrained sub-pixel wrap only for very far mips so mid/far mountain forests retain
         // deep dramatic shadow contrast instead of washing out into flat light-green blobs.
         let dist_wrap = smoothstep(1.2, 3.0, mip_lod) * (1.0 - normal_spread) * 0.06;

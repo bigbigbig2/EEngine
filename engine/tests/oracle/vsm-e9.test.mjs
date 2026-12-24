@@ -160,13 +160,13 @@ test("VSM profile preflight covers complete demand, coarse reserve and device li
   );
 });
 
-test("receiver dispatch covers odd extents and sampling fails open for invalid pages", () => {
+test("receiver dispatch covers odd extents and invalid sampling retains qualification", () => {
   assert.deepEqual(vsmReceiverDispatch(17, 9), [3, 2]);
   assert.deepEqual(vsmReceiverDispatch(1, 1), [1, 1]);
   assert.throws(() => vsmReceiverDispatch(0, 9), /extent/);
   assert.match(
     VSM_RECEIVER_DEMAND_WGSL,
-    /id\.x >= constants\.dimensions\.x \|\| id\.y >= constants\.dimensions\.y/u
+    /px_coord\.x >= constants\.dimensions\.x \|\| px_coord\.y >= constants\.dimensions\.y/u
   );
   const current = { flags: VSM_PAGE_FLAGS.allocated | VSM_PAGE_FLAGS.generationValid, generation: 7 };
   assert.equal(vsmPageGenerationMatches(current, 7), true);
@@ -174,7 +174,10 @@ test("receiver dispatch covers odd extents and sampling fails open for invalid p
   assert.equal(vsmPageGenerationMatches({ ...current, flags: 0 }, 7), false);
   assert.match(VSM_SAMPLING_PUBLICATION_WGSL, /entry\.mip != mip/u);
   assert.match(VSM_SAMPLING_WGSL, /VSM_QUERY_DIRTY/u);
-  assert.match(VSM_SAMPLING_WGSL, /return 1\.0;/u);
+  // Raw compatibility sampler values cannot be consumed without a receipt.
+  assert.match(VSM_SAMPLING_WGSL, /VSM_QUERY_UNWRITTEN/u);
+  assert.match(VSM_SAMPLING_WGSL, /vsm_sampling_complete = false;/u);
+  assert.match(VSM_SAMPLING_WGSL, /VsmVisibilitySample\(select\(-1\.0,value,vsm_visibility_qualified\)/u);
   assert.match(VSM_PAGE_TABLE_WGSL, /vsm_page_entry_coordinates/u);
 });
 

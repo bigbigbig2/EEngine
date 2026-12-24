@@ -651,6 +651,8 @@ fn apply_direct_physical_visible(
   response: DirectPhysicalResponse,
   reflected: ptr<function, ReflectedLight>
 ) {
+  // A missing visibility receipt cannot contribute irradiance.
+  if !(visibility>=0.0) {return;}
   let vis = saturate(visibility);
   let base_attenuation = response.base_attenuation;
   let direct_diffuse_brdf = response.diffuse * RECIPROCAL_PI;

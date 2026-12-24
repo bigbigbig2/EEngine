@@ -391,7 +391,7 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
       ((vsmQuery.status == VSM_QUERY_FINE && vsmQuery.level == vsm_clip_level(vsmDist)) || vsmQuery.status == VSM_QUERY_EMPTY);
     var vsmVis = 1.0;
     if vsmFine {
-      vsmVis = vsm_sample_directional(vsmP, geometry.normal, incident, vec2f(f32(cellKey & 1023u), f32((cellKey >> 10u) & 1023u)));
+      vsmVis = vsm_sample_qualified_directional(vsmP, geometry.normal, incident, vec2f(f32(cellKey & 1023u), f32((cellKey >> 10u) & 1023u))).visibility;
     }
     if cellDist <= GI_SC_FINE_ZONE {
       if !vsmFine { diag |= ${GI_SURFACE_CACHE_DIAG.vsmPage}u; } else if !vsm_visibility_qualified { diag |= ${GI_SURFACE_CACHE_DIAG.vsmUnqualified}u; }

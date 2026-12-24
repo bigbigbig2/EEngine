@@ -476,7 +476,15 @@ ${VSM_SAMPLING_WGSL}
     minimumDepth[seedPage] = new Uint32Array(new Float32Array([0.5]).buffer)[0];
     const seedBuffer = buffer(seeds.byteLength, storage, seeds);
     const minimumBuffer = buffer(minimumDepth.byteLength, storage, minimumDepth);
-    const activity = buffer(1024, storage);
+    // Current receiver producer preserves the compact active seed-word list.
+    // Supply the one actual word the isolated expand_support dispatch consumes,
+    // rather than the old pre-compaction zero buffer. The 3x3 expected support
+    // below is unchanged (same negative/wrapped coordinates and blur).
+    const summaryWords=Math.ceil(seeds.length/32);
+    const activityWords=new Uint32Array(4+summaryWords+seeds.length);
+    activityWords[3]=1;
+    activityWords[4+summaryWords]=seedPage>>>5;
+    const activity = buffer(activityWords.byteLength, storage, activityWords);
     const coverageWords = new Uint32Array(4 + seeds.length * 2).fill(0xffffffff);
     const coverage = buffer(coverageWords.byteLength, storage, coverageWords);
     constants.set([-256, -256, 512, 1], 20);

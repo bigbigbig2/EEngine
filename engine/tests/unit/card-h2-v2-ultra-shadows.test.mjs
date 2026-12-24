@@ -508,8 +508,15 @@ test("R2.10 Solar TileEvidence ABI, depth32float precision floors, unbacked Alph
 
   const noOmmInline = giCwbvh8ShadowInlineWgsl(false, 64, 1, true, true, true, false);
   const withOmmInline = giCwbvh8ShadowInlineWgsl(false, 64, 1, true, true, true, true);
-  assert.match(noOmmInline, /select\(1u, 0u, isAlpha\)|select\(\d+u, 0u, isAlpha\)/);
-  assert.match(withOmmInline, /var ommState = 0u;/);
+  // MASK belongs to the same physical query class with or without an OMM.
+  // Only a proved 0/1 state can fast resolve; otherwise exact Native work is owed.
+  for(const code of [noOmmInline,withOmmInline]){
+    assert.match(code,/select\(1u, 2u, isAlpha\)/);
+    assert.match(code,/var ommState = 3u;/);
+    assert.match(code,/unknownAlphaT = min\(unknownAlphaT, h\.x\)/);
+    assert.match(code,/select\(knownDist, -\(knownDist \+ 2\.0\), needsAlpha\)/);
+    assert.doesNotMatch(code,/var ommState = 0u;/);
+  }
 });
 
 test("R2.11 Certificate-driven selective sun trace deletes wide dynamic 4-SPP brute force and exposes cold traceAudit", async () => {

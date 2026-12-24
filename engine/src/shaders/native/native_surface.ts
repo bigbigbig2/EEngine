@@ -2444,8 +2444,8 @@ ${microMaterial}
   }
 ` : /* wgsl */ `
   if (vsm_constants.identity.z != 0u) {
-    output_radiance = eengine_linear_rec709_to_rec2020(vsm_debug_color(resolved_position,
-      (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u, sun_visibility));
+    output_radiance = eengine_linear_rec709_to_rec2020(select(vec3f(1.0,0.0,1.0),vsm_debug_color(resolved_position,
+      (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u, sun_visibility),sun_visibility>=0.0));
   }
 `
       : "";
@@ -2973,8 +2973,8 @@ ${
     var incident: GpuPrimitiveTypeTable;
     incident.direction = normalize(native_physical_sun.sun_direction_world);
     incident.color = vec3f(1.0);
-    sun_visibility = vsm_sample_directional(resolved_position,
-      native_face_normal(resolved.world_plane.xyz, resolved_position), incident, pixel);
+    sun_visibility = vsm_sample_qualified_directional(resolved_position,
+      native_face_normal(resolved.world_plane.xyz, resolved_position), incident, pixel).visibility;
   }`
       : ""
   }

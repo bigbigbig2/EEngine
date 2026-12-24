@@ -417,6 +417,7 @@ fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index
 
   var vis_rgb = vec3f(1.0);
   var v_sky_a = 1.0;
+  var vsm_pending=false;
   var sunResult=vec4f(1.0,1.0,1.0,65000.0);
   var skyResult=vec4f(1.0,1.0,1.0,65000.0);
   var skyDir=vec3f(0.0,1.0,0.0);
@@ -426,12 +427,13 @@ fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index
   let use_cwbvh = ${cwbvh ? `(flags & ${SHARED_SHADOW_VOLUME_FLAGS.cwbvhActive}u) != 0u && linear_depth <= cwbvh_max_d` : "false"};
   ${
     vsm
-      ? `if ((!use_cwbvh || linear_depth > cwbvh_handoff_start) && (flags & ${SHARED_SHADOW_VOLUME_FLAGS.vsmActive}u) != 0u && vsm_constants.depth_range.w != 0.0) {
+      ? `if ((!use_cwbvh || linear_depth > cwbvh_handoff_start) && (flags & ${SHARED_SHADOW_VOLUME_FLAGS.vsmActive}u) != 0u) {
     var inc: GpuPrimitiveTypeTable;
     inc.direction = sun_dir;
     inc.color = vec3f(1.0);
-    let vsm_vis = vsm_sample_directional(world_pos, sun_dir, inc, vec2f(id.xy));
-    vis_rgb = vec3f(vsm_vis);
+    let vsm_vis = vsm_sample_qualified_directional(world_pos, sun_dir, inc, vec2f(id.xy));
+    vsm_pending=!vsm_vis.qualified;
+    if vsm_vis.qualified {vis_rgb=vec3f(vsm_vis.visibility);}
   }`
       : ""
   }
@@ -469,6 +471,8 @@ fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index
       : ""
   }
 
+  // A missing VSM endpoint cannot be replaced by an unproven blend of the near ray.
+  if vsm_pending {sunResult.w=-1.0;}
   if sunResult.w<0.0 || skyResult.w<0.0 {
     ${mode==="append" ? `if sunResult.w!=-1.0 && skyResult.w!=-1.0 {
       _=shi_append_alpha_pair(sunResult,skyResult,world_pos,sun_dir,skyDir,${rayMask},${GI_CWBVH8_MASK_OPAQUE|GI_CWBVH8_MASK_ALPHA_OMM}u,
