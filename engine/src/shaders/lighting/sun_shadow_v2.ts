@@ -102,7 +102,7 @@ export const SUN_CERT_PIXEL_AUDIT_HEADER_WORDS=256;
 export const SUN_CERT_PIXEL_AUDIT_STRIDE_WORDS=12;
 export const SUN_CERT_PIXEL_AUDIT_FLAGS=Object.freeze({
   surface:1,eligible:2,excluded:4,short:8,queued:16,stage2:32,traced:64,
-  everPending:128,resolved:256,handoff:512,proofLit:1024,proofDark:2048,vsmPending:4096,alphaPending:8192,routePending:16384
+  everPending:128,resolved:256,handoff:512,proofLit:1024,proofDark:2048,vsmPending:4096,alphaPending:8192,routePending:16384,distancePromoted:32768
 });
 
 export const SUN_SHADOW_CERT_STATE = Object.freeze({
@@ -660,12 +660,13 @@ fn sun_pack_raw(vis: f32, dist_m: f32, needs_cwbvh: bool) -> u32 {
 }
 
 // Visibility is nonnegative f16. Its otherwise unused sign bit is the VSM
-// qualification receipt; bit 31 remains the unfinished-current-sample bit.
+// qualification receipt when pending; for completed proved-black samples it
+// marks approximate blocker distance. Bit 31 still denotes an unfinished sample.
 const SUN_RAW_VSM_UNQUALIFIED:u32=0x8000u;
 fn sun_unpack_raw_vis(word: u32) -> f32 {
   return unpack2x16float(word & 0x7fffu).x;
 }
-fn sun_raw_vsm_unqualified(word:u32)->bool{return (word&SUN_RAW_VSM_UNQUALIFIED)!=0u;}
+fn sun_raw_vsm_unqualified(word:u32)->bool{return (word&0x80008000u)==0x80008000u;}
 
 fn sun_unpack_raw_dist(word: u32) -> f32 {
   return unpack2x16float((word >> 16u) & 0x7fffu).x;
@@ -1611,7 +1612,7 @@ fn main(
       var trans_component_pending=trans_hit_px&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u;
       ${isSmrt?"if trans_hit_px&&!trans_component_pending&&(flags&SUN_FLAG_CWBVH)!=0u {needs_cwbvh=true;}":""}
       var hzb_short_circuit = false;
-      ${certPixelAudit&&isSmrt?"let cert_was_eligible=needs_cwbvh;":""}
+      ${isSmrt?"let cert_was_eligible=needs_cwbvh;":""}
       ${
         isSmrt
           ? `let moving_unbounded =
@@ -1668,7 +1669,12 @@ fn main(
             ? `raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, component_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);
       let v_out = select(saturate(vis),0.0,component_pending);
       textureStore(direct_out, vec2i(pixel), vec4f(v_out, v_out, v_out, select(0.0,0.25,component_pending)));`
-            : `if (needs_cwbvh) {
+            : `// A completed visibility proof may still have only a proxy blocker distance.
+      // Promote only pixels admitted to the same exact query in the forced control.
+      let distance_approx=cert_was_eligible&&hzb_short_circuit&&px_cert_state==SUN_CERT_ALL_DARK&&vis==0.0&&!component_pending&&
+        (flags&SUN_FLAG_DISABLE_TILE_EVIDENCE)==0u&&!(trans_hit_px&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u);
+      if(distance_approx){atomicOr(&wg_tile_needs_cwbvh,4u|select(0u,8u,trans_hit_px));}
+      if (needs_cwbvh) {
         atomicOr(&wg_tile_needs_cwbvh, select(1u, 2u, trans_hit_px));
       } else {
         let vf_px = select(0u, 1u, vis > 0.001) | select(0u, 2u, vis < 0.999);
@@ -1687,7 +1693,7 @@ fn main(
         th_min_blk = max(px_blk_min, 0.0);
         th_max_blk = max(px_blk_max, 0.0);
       }
-      raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, needs_cwbvh||component_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);
+      raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, needs_cwbvh||component_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending||distance_approx);
       ${certPixelAudit?`
       let ab=256u+pixel_idx*12u;
       let pending_now=needs_cwbvh||component_pending;
@@ -1728,7 +1734,12 @@ fn main(
     let tiles_x = (dims.x + 7u) >> 3u;
     let tidx = wg_id.y * tiles_x + wg_id.x;
     let max_tiles = sun_params.flags_frame.z;
-    let cb_mask = atomicLoad(&wg_tile_needs_cwbvh);
+    let cb_receipt=atomicLoad(&wg_tile_needs_cwbvh);
+    let has_approx=(cb_receipt&4u)!=0u;
+    let has_approx_trans=(cb_receipt&8u)!=0u;
+    // An existing opaque list entry must also be able to resolve any later
+    // promoted glass lane. A tile is still appended only once.
+    let cb_mask = (cb_receipt&3u)|select(0u,2u,(cb_receipt&3u)!=0u&&has_approx_trans);
     var out_vf = 3u;
     if (cb_mask != 0u) {
       let packed = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
@@ -1800,7 +1811,9 @@ fn main(
         select(0u, 32u, (states & 32u) != 0u) |
         select(0u, 64u, (cb_mask & 2u) != 0u) |
         select(0u, 128u, cb_mask != 0u) |
-        ((min_blk_d14 & 0x3fffu) << 8u);
+        ((min_blk_d14 & 0x3fffu) << 8u) |
+        select(0u,0x00400000u,has_approx) |
+        select(0u,0x00800000u,has_approx_trans);
     } else if (tidx < max_tiles) {
       tile_flags[tidx] =
         (out_vf & 3u) |
@@ -1810,6 +1823,75 @@ fn main(
     }
   }`
       : ""
+  }
+}
+`;
+}
+
+/** Visibility certificates do not prove the nearest blocker distance used by
+ * SIGMA. Only 5x5 change support + 9x9 distance dilation consumes that distance
+ * (the coarse pyramid sampling consumes visibility/depth, not its hit field).
+ * One 8-pixel tile halo around a non-ALL_DARK tile therefore covers every
+ * potentially consumed certified-dark distance. A hard interior cannot affect
+ * that local footprint. Reuse the existing raw sign receipt and compact lists;
+ * no extra full-resolution allocation, binding on consumers, or submit. */
+export function sunShadowDistanceHaloWgsl(audit=false):string {
+  return /* wgsl */ `
+${SUN_SHADOW_V2_COMMON_WGSL}
+${SUN_SHADOW_COMPACT_LIST_WGSL}
+@group(0) @binding(0) var<uniform> sun_params:SunShadowV2Params;
+@group(0) @binding(1) var<storage,read_write> raw:array<u32>;
+@group(0) @binding(2) var<storage,read_write> tile_flags:array<atomic<u32>>;
+@group(0) @binding(3) var<storage,read_write> active_tiles:array<atomic<u32>>;
+@group(0) @binding(4) var<storage,read_write> tile_indirect:array<atomic<u32>>;
+@group(0) @binding(5) var<storage,read_write> evidence:array<atomic<u32>>;
+${audit?"@group(0) @binding(6) var<storage,read_write> trace_audit:array<atomic<u32>>;":""}
+var<workgroup> promote:u32;
+var<workgroup> changed:atomic<u32>;
+@compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lid:u32){
+  // screen_params.xy contain the exact internal width/height from the common owner.
+  let dims=vec2u(sun_params.screen_params.xy);
+  let grid=(dims+vec2u(7u))>>vec2u(3u);
+  let tile=g.y*grid.x+g.x;
+  let max_tiles=sun_params.flags_frame.z;
+  if(tile>=max_tiles){return;}
+  if(lid==0u){
+    let tf=atomicLoad(&tile_flags[tile]);var need=false;
+    if((tf&0x00400000u)!=0u){
+      for(var y=-1;y<=1&&!need;y++){for(var x=-1;x<=1;x++){
+        let p=clamp(vec2i(g.xy)+vec2i(x,y),vec2i(0),vec2i(grid)-1);
+        let word=atomicLoad(&tile_flags[u32(p.y)*grid.x+u32(p.x)]);
+        if(((word>>2u)&3u)!=SUN_CERT_ALL_DARK){need=true;break;}
+      }}
+    }
+    promote=select(0u,1u,need);atomicStore(&changed,0u);
+  }
+  if(workgroupUniformLoad(&promote)==0u){return;}
+  let pixel=g.xy*8u+vec2u(lid&7u,lid>>3u);
+  if(all(pixel<dims)){
+    let i=pixel.y*dims.x+pixel.x;let word=raw[i];
+    // Bit15 with completed black means distance provenance; with pending it
+    // remains the existing VSM-invalid receipt. Convert exactly this proved
+    // lane to real near-query pending, clearing the provenance tag.
+    if((word&0x8000ffffu)==SUN_RAW_VSM_UNQUALIFIED){
+      raw[i]=(word&~SUN_RAW_VSM_UNQUALIFIED)|0x80000000u;
+      atomicOr(&changed,1u);
+      ${audit?`let ab=256u+i*12u; if(ab<arrayLength(&trace_audit)){atomicAnd(&trace_audit[ab],~(8u|256u));atomicOr(&trace_audit[ab],16u|128u|32768u);}`:""}
+    }
+  }
+  workgroupBarrier();
+  if(lid==0u&&atomicLoad(&changed)!=0u){
+    let tf=atomicLoad(&tile_flags[tile]);
+    let trans=(tf&0x00800000u)!=0u;
+    let previous=atomicOr(&tile_flags[tile],128u|3u|select(0u,64u,trans));
+    atomicOr(&evidence[tile*4u],1u<<21u);
+    // A pre-existing opaque/transmissive tile already owns these promoted
+    // lanes. Only a previously unqueued tile appends, so capacity is unchanged.
+    if((previous&128u)==0u){
+      let packed=(g.x&0xffffu)|((g.y&0xffffu)<<16u);
+      if(trans){sun_compact_append(&active_tiles,&tile_indirect,1u,4u,SUN_ACTIVE_HEADER_WORDS+max_tiles,max_tiles,sun_params.dispatch_limits.x,packed);}
+      else{sun_compact_append(&active_tiles,&tile_indirect,0u,0u,SUN_ACTIVE_HEADER_WORDS,max_tiles,sun_params.dispatch_limits.x,packed);}
+    }
   }
 }
 `;

@@ -28,6 +28,7 @@ import {
   SUN_SHADOW_V2_PARAMS_BYTES,
   packSunShadowV2Params,
   sunShadowClassifyAndPreMarchWgsl,
+  sunShadowDistanceHaloWgsl,
   sunShadowCwbvh8ActiveTilesWgsl,
   sunShadowAlphaPartitionWgsl,
   sunShadowInlineAlphaResolveWgsl,
@@ -177,6 +178,7 @@ const STAGE1_NOVSM_BINDINGS = new Set([4, 12]);
  */
 export class SunShadowPass {
   private readonly classifyPipelines = new Map<string, PipelineEntry>();
+  private readonly distanceHaloPipelines = new Map<boolean,PipelineEntry>();
   private readonly cwbvhPipelines = new Map<string, PipelineEntry>();
   private readonly alphaPipelines = new Map<string, PipelineEntry>();
   private alphaChunkArgs: GPUBuffer | null = null;
@@ -466,6 +468,26 @@ export class SunShadowPass {
         })
     };
     this.classifyPipelines.set(key, created);
+    return created;
+  }
+
+  private ensureDistanceHaloPipeline(audit:boolean,priority=PipelineCompilationPriority.Normal):PipelineEntry {
+    const existing=this.distanceHaloPipelines.get(audit);
+    if(existing!==undefined)return existing;
+    const entries:GPUBindGroupLayoutEntry[]=[
+      {binding:0,visibility:COMPUTE,buffer:{type:"uniform"}},
+      ...Array.from({length:audit?6:5},(_,i):GPUBindGroupLayoutEntry=>({binding:i+1,visibility:COMPUTE,buffer:{type:"storage"}}))
+    ];
+    const layouts=[this.device.createBindGroupLayout({label:"SunShadow/distance-halo-g0",entries})] as const;
+    const module=this.device.createShaderModule({label:"SunShadow/distance-halo",code:sunShadowDistanceHaloWgsl(audit)});
+    const created:PipelineEntry={layouts,ready:PipelineCompilationQueue.forDevice(this.device).run(
+      ()=>this.device.createComputePipelineAsync({label:"SunShadow/distance-halo",layout:this.device.createPipelineLayout({bindGroupLayouts:layouts}),compute:{module,entryPoint:"main"}}),
+      "SunShadow/distance-halo",priority
+    ).then(p=>{created.pipeline=p;}).catch(error=>{
+      if(this.destroyed&&error instanceof PipelineDeviceDestroyedError)return;
+      throw error;
+    })};
+    this.distanceHaloPipelines.set(audit,created);
     return created;
   }
 
@@ -822,7 +844,7 @@ export class SunShadowPass {
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, true, priority).ready,
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, false, priority).ready,
       ...(canCwbvh
-        ? [this.ensureCwbvhPipeline(false, true, false, false, priority).ready]
+        ? [this.ensureCwbvhPipeline(false, true, false, false, priority).ready,...(mode==="smrt"?[this.ensureDistanceHaloPipeline(false,priority).ready]:[])]
         : []),
       this.ensureTemporalPipeline(false, false, priority).ready,
       this.ensureTemporalPipeline(false, true, priority).ready,
@@ -1441,12 +1463,15 @@ export class SunShadowPass {
       hasRt2,
       needFarSmrt,PipelineCompilationPriority.Normal,this.certPixelAuditEnabled&&classifyMode==="smrt"
     );
+    const haloEntry=classifyMode==="smrt"&&useCwbvh&&!this.certAuditForceTrace&&!this.disableTileEvidence
+      ? this.ensureDistanceHaloPipeline(this.certPixelAuditEnabled) : null;
     const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(useTint, hasMovingInstances) : null;
     const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(useTint) : [null, null];
     const sigmaEntry = !bypassSigma ? this.ensureSigmaPipeline(useTint, hasRt2) : null;
 
     if (
       classifyEntry.pipeline === undefined ||
+      (haloEntry!==null&&haloEntry.pipeline===undefined)||
       (!bypassSigma &&
         (temporalEntry?.pipeline === undefined ||
           dilateEntry?.pipeline === undefined ||
@@ -1611,6 +1636,19 @@ export class SunShadowPass {
     pass1.setBindGroup(0, classifyG0);
     pass1.setBindGroup(1, classifyG1);
     pass1.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+    if(haloEntry!==null){
+      const haloGroup=this.device.createBindGroup({label:"SunShadow/distance-halo-g0",layout:haloEntry.layouts![0]!,entries:[
+        {binding:0,resource:{buffer:this.paramsBuffer!}},
+        {binding:1,resource:{buffer:this.rawVisDistBuffer!}},
+        {binding:2,resource:{buffer:this.tileFlagsBuffer!}},
+        {binding:3,resource:{buffer:this.activeTilesBuffer!}},
+        {binding:4,resource:{buffer:this.tileIndirectBuffer!}},
+        {binding:5,resource:{buffer:this.tileEvidenceBuffer!}},
+        ...(this.certPixelAuditEnabled?[{binding:6,resource:{buffer:this.traceAuditBuffer!}}]:[])
+      ]});
+      pass1.setPipeline(haloEntry.pipeline!);pass1.setBindGroup(0,haloGroup);
+      pass1.dispatchWorkgroups(Math.ceil(w/8),Math.ceil(h/8));
+    }
     pass1.end();
 
     if (bypassSigma) {
@@ -1883,6 +1921,7 @@ export class SunShadowPass {
     this.destroyed = true;
     this.releaseResources();
     this.classifyPipelines.clear();
+    this.distanceHaloPipelines.clear();
     this.cwbvhPipelines.clear();
     this.alphaPipelines.clear();
     this.temporalPipelines.clear();
