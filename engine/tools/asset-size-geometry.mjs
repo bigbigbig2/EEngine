@@ -13,6 +13,7 @@ import {
   geometryPositionHighOffsetV5
 } from "../.test-dist/assets/GeometryAbiV5.js";
 import { decodeMeshSdfSectionV1, meshSdfSectionLayoutV1 } from "../.test-dist/assets/MeshSdfFormatV1.js";
+import { inspectOfflineProvokingMeshlet8Bit, offlineProvokingBlobBytes } from "../.test-dist/geometry/ProvokingMeshlet8Bit.js";
 
 // Reuse the production V5 layout (OEGPACK 7); this tool never creates or rewrites a pack.
 const layout = { meshletHeaderBytes: GEOMETRY_V5_MESHLET_HEADER_BYTES };
@@ -31,6 +32,7 @@ const fields = [
   "colorBytes",
   "vertexBytes",
   "triangleBytes",
+  "provokingBytes",
   "meshletHeaderBytes",
   "groupHeaderBytes",
   "vertexAlignmentBytes",
@@ -45,6 +47,27 @@ export function addCounts(target, source) {
     target[key] = sum;
   }
 }
+// The V5 producer optionally appends resident-ready provoking data to each
+// word-aligned triangle stream. These are physical payload bytes, not padding.
+export function accountMeshletTriangleStreamV5(view, meshlet, vertexAt) {
+  const { triangleCount, vertexCount, triangleByteOffset, flags } = meshlet;
+  const rawBytes = Math.ceil(triangleCount * 3 / 4) * 4;
+  if (
+    triangleCount < 1 || triangleCount > 128 || vertexCount < 1 || vertexCount > 128 ||
+    triangleByteOffset < 0 || triangleByteOffset % 4 || vertexAt > view.byteLength ||
+    triangleByteOffset + rawBytes > vertexAt
+  ) throw new Error("Invalid meshlet triangle extent");
+  if (!(flags & GEOMETRY_V5_MESHLET_FLAGS.provoking8Bit)) return { streamBytes: rawBytes, provokingBytes: 0 };
+  const provoking = inspectOfflineProvokingMeshlet8Bit(view, triangleByteOffset, triangleCount, vertexCount, vertexAt);
+  if (
+    !provoking || provoking.totalSlots > triangleCount + vertexCount - 1 ||
+    provoking.clonedProvokingCount >= triangleCount
+  ) throw new Error("Invalid meshlet provoking extent");
+  const streamBytes = offlineProvokingBlobBytes(triangleCount, provoking.totalSlots);
+  if (triangleByteOffset + streamBytes > vertexAt) throw new Error("Invalid meshlet provoking extent");
+  return { streamBytes, provokingBytes: streamBytes - rawBytes };
+}
+
 function requireCount(value, label) {
   if (!Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid accounting extent: ${label}`);
   return value;
@@ -480,6 +503,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
             !vertices ||
             vertices > 128 ||
             !triangles ||
+            triangles > 128 ||
             meshlet.vertexByteOffset !== vertexCursor ||
             meshlet.vertexByteOffset + vertexBytes > bytes ||
             meshlet.triangleByteOffset < triangleAt ||
@@ -488,7 +512,9 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
             geometryPositionHighOffsetV5(vertices, format) > vertexBytes
           )
             throw new Error("Invalid meshlet extent");
-          triangleCursor += Math.ceil((triangles * 3) / 4) * 4;
+          const triangleStream = accountMeshletTriangleStreamV5(groupView, meshlet, vertexAt);
+          triangleCursor += triangleStream.streamBytes;
+          row.provokingBytes += triangleStream.provokingBytes;
           vertexCursor += vertexBytes;
           row.vertices += vertices;
           row.triangles += triangles;
@@ -513,7 +539,7 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
           row.colorBytes;
         row.vertexAlignmentBytes = row.vertexBytes - attributes;
         row.internalAlignmentBytes =
-          bytes - attributes - row.triangleBytes - row.meshletHeaderBytes - row.groupHeaderBytes;
+          bytes - attributes - row.triangleBytes - row.provokingBytes - row.meshletHeaderBytes - row.groupHeaderBytes;
         if (Math.ceil(triangleCursor / 16) * 16 !== vertexAt || Math.ceil(vertexCursor / 16) * 16 !== bytes)
           throw new Error("Group stream accounting disagrees with its layout");
         if (row.internalAlignmentBytes < 0) throw new Error("Geometry byte components overlap");

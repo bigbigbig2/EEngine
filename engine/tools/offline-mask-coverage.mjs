@@ -29,6 +29,7 @@ import { decodeGroupHeaderV4 } from "../.test-dist/assets/GeometryAbiV4.js";
 import {
   decodeMeshletHeaderV5,
   GEOMETRY_V5_ASSET_FLAGS,
+  GEOMETRY_V5_MESHLET_FLAGS,
   GEOMETRY_V5_MESHLET_HEADER_BYTES
 } from "../.test-dist/assets/GeometryAbiV5.js";
 import {
@@ -36,6 +37,7 @@ import {
   geometryQueryPrimitiveIdentity
 } from "../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import { descriptorFromOegPack } from "../.test-dist/assets/geometry-product/OegPackDescriptor.js";
+import { inspectOfflineProvokingMeshlet8Bit } from "../.test-dist/geometry/ProvokingMeshlet8Bit.js";
 
 /** glTF sampler wrap -> ECOV wrap (CoverageWrapV5: 0 repeat, 1 clamp, 2 mirror). */
 const WRAP = new Map([
@@ -374,6 +376,24 @@ export async function bakePackOpacityMicromapsN3({ pack, readBlockBytes, assetCo
           state.uvs.push(decodeFloat16(word & 0xffff), decodeFloat16(word >>> 16));
         }
         const triBase = gOff + meshlet.triangleByteOffset;
+        const vertexAt = gOff + header.vertexDataOffset;
+        const nextMeshlet = m + 1 < header.meshletCount
+          ? decodeMeshletHeaderV5(pageView, gOff + header.meshletHeaderOffset + (m + 1) * GEOMETRY_V5_MESHLET_HEADER_BYTES)
+          : null;
+        const triangleLimit = nextMeshlet ? gOff + nextMeshlet.triangleByteOffset : vertexAt;
+        if (
+          triBase < gOff + header.triangleDataOffset || triangleLimit > vertexAt ||
+          vertexAt > gOff + group.payloadBytes || vertexAt > pageView.byteLength ||
+          triBase + meshlet.triangleCount * 3 > triangleLimit
+        ) throw new Error("SW-OMM leaf triangle extent escapes its group");
+        const hasProvoking = (meshlet.flags & GEOMETRY_V5_MESHLET_FLAGS.provoking8Bit) !== 0;
+        const provoking = hasProvoking
+          ? inspectOfflineProvokingMeshlet8Bit(pageView, triBase, meshlet.triangleCount, n, triangleLimit)
+          : undefined;
+        if (hasProvoking && (!provoking || provoking.totalSlots > meshlet.triangleCount + n - 1 ||
+          provoking.clonedProvokingCount >= meshlet.triangleCount)) {
+          throw new Error("SW-OMM leaf provoking extent is invalid");
+        }
         for (let t = 0; t < meshlet.triangleCount; t++) {
           const origTri = geometryQueryPrimitiveIdentity(queryPage, cluster, t);
           if (origTri >= state.triCount || (state.seen[origTri >>> 3] & (1 << (origTri & 7))) !== 0) {
@@ -383,10 +403,19 @@ export async function bakePackOpacityMicromapsN3({ pack, readBlockBytes, assetCo
           }
           state.seen[origTri >>> 3] |= 1 << (origTri & 7);
           state.seenCount++;
-          // Unrotated source corner order restored by GeometryCooker.cpp:1195-1200.
-          state.indices[origTri * 3] = vertBase + decodedGeom[triBase + t * 3];
-          state.indices[origTri * 3 + 1] = vertBase + decodedGeom[triBase + t * 3 + 1];
-          state.indices[origTri * 3 + 2] = vertBase + decodedGeom[triBase + t * 3 + 2];
+          // The producer restores the exact source order before serialization,
+          // then its optional offline provoking encoder cyclically rotates it.
+          // Recover the source corners from the persisted 2-bit rotation so OMM
+          // coverage is indexed in the same barycentric basis as Native queries.
+          const rotation = provoking
+            ? (pageView.getUint32(provoking.rotCodesByteOffset + 4 * (t >>> 4), true) >>> ((t & 15) * 2)) & 3
+            : 0;
+          if (rotation === 3) throw new Error("SW-OMM leaf has an invalid provoking rotation");
+          for (let corner = 0; corner < 3; corner++) {
+            const index = decodedGeom[triBase + t * 3 + (corner + 3 - rotation) % 3];
+            if (index >= n) throw new Error("SW-OMM leaf triangle index is invalid");
+            state.indices[origTri * 3 + corner] = vertBase + index;
+          }
         }
       }
     }

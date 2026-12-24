@@ -3,7 +3,9 @@ import test from "node:test";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deflateSync } from "node:zlib";
+import { deflateSync, zstdDecompressSync } from "node:zlib";
+import { decodeMeshTransport } from "../../tools/decode-asset-transport.mjs";
+import { GEOMETRY_V5_MESHLET_FLAGS, GEOMETRY_V5_MESHLET_HEADER_BYTES } from "../../.test-dist/assets/GeometryAbiV5.js";
 import { createHash } from "node:crypto";
 import { readOfflineCatalog } from "../../tools/offline-asset-catalog.mjs";
 import { compileOfflineGeometry } from "../../tools/compile-offline-geometry.mjs";
@@ -524,6 +526,51 @@ test("end-to-end offline cook -> sw-omm-n3 sidecar -> origTri mapping -> verifie
   // Inspect every geometry-product in the release and cross-check every single original triangle!
   const geomProducts = verified.rows.filter((r) => r.kind === "geometry-product");
   assert.ok(geomProducts.length >= 2);
+  const accounting = JSON.parse(await readFile(join(output, "size-accounting.json"), "utf8"));
+  let provokingTotal = 0, multiMeshlet = 0;
+  for (const row of geomProducts) {
+    const product = JSON.parse(await readBlob(row.id));
+    const pack = await openOegPackV7(new MemoryRangeReadablePackV6(await readBlob(product.metadata)));
+    const expected = [0, 0];
+    for (const [pageId, page] of pack.pages.entries()) {
+      const encoded = await readBlob(product.pages[pageId].geometry);
+      const decoded = Buffer.from(page.geometry.codec === 0 ? encoded : page.geometry.codec === 1
+        ? zstdDecompressSync(encoded) : await decodeMeshTransport(encoded, page.decodedBytes));
+      for (const group of pack.groups.filter(g => g.pageId === pageId)) {
+        const data = decoded.subarray(group.offsetInDecodedPage, group.offsetInDecodedPage + group.payloadBytes);
+        const count = data.readUInt16LE(44);
+        if (count > 1) multiMeshlet++;
+        let cursor = data.readUInt32LE(52);
+        for (let m = 0; m < count; m++) {
+          const at = 64 + m * GEOMETRY_V5_MESHLET_HEADER_BYTES, triangles = data[at + 1];
+          const storedOffset = data.readUInt32LE(at + 8), flags = data.readUInt16LE(at + 2);
+          assert.equal(storedOffset, cursor);
+          const indices = Math.ceil(triangles * 3 / 4) * 4;
+          cursor += indices;
+          if (flags & GEOMETRY_V5_MESHLET_FLAGS.provoking8Bit) {
+            const slots = data.readUInt16LE(cursor);
+            // Independent physical C++ producer formula: header, u16 pairs,
+            // u8 slot remap and 2-bit rotation codes, each word bounded.
+            const bytes = 4 + 4 * Math.ceil(triangles / 2) + 4 * Math.ceil(slots / 4) + 4 * Math.ceil(triangles / 16);
+            expected[data[46] === 0 ? 0 : 1] += bytes;
+            cursor += bytes;
+          }
+        }
+        assert.equal(Math.ceil(cursor / 16) * 16, data.readUInt32LE(56));
+      }
+    }
+    const measured = accounting.geometry.packs.find(p => p.productId === product.productId);
+    assert.ok(measured, "Physical accounting must include every real geometry Product");
+    for (const [index, details] of [measured.leaf, measured.parent].entries()) {
+      assert.equal(details.provokingBytes, expected[index], "Actual provoking tables must not be classified as padding");
+      const attributes = ["positionBytes", "normalBytes", "tangentBytes", "tangentSignBytes", "uv0Bytes", "uv1Bytes", "colorBytes"].reduce((sum, key) => sum + details[key], 0);
+      assert.equal(details.payloadBytes, attributes + details.triangleBytes + details.provokingBytes +
+        details.meshletHeaderBytes + details.groupHeaderBytes + details.internalAlignmentBytes);
+    }
+    provokingTotal += expected[0] + expected[1];
+  }
+  assert.ok(provokingTotal > 0 && multiMeshlet > 0, "Real producer fixture must cover embedded provoking data and consecutive meshlets");
+  assert.equal(accounting.geometry.leaf.provokingBytes + accounting.geometry.parent.provokingBytes, provokingTotal);
   let verified288 = false;
   let verified32Uv1 = false;
   let verifiedOpaqueZero = false;
