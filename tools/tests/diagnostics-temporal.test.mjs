@@ -39,6 +39,30 @@ test("flagship readback transports one plane at a time and keeps each observed f
   assert.deepEqual(Object.values(captured).map(({ meta }) => meta.viewFrame), [1, 2, 3, 4]);
 });
 
+test("R0.30 hero camera rejects frozen subpixel pan and accepts all actual requested poses", async () => {
+  const { originalPath, heroCameraAligned } = await import("../diagnostics/lib/hero-baseline.mjs");
+  const grid = [1920, 1080];
+  const camera = { id: "renderCam", active: true, position: [0, 1, 3], target: [0, 1, 0],
+    up: [0, 1, 0], fovDegrees: 50, shiftNdc: [0, 0], near: 0.1, far: 100 };
+  const path = originalPath("classroom", camera, grid[1], 32);
+  assert.equal(path.length, 32);
+  const actualOf = sample => {
+    const dx = sample.target[0] - camera.position[0], dz = sample.target[2] - camera.position[2];
+    const length = Math.hypot(dx, dz), fx = dx / length, fz = dz / length;
+    const rx = -fz, rz = fx, zx = -fx, zz = -fz;
+    return { position: camera.position, view: [rx, 0, zx, 0, 0, 1, 0, 0, rz, 0, zz, 0, -3 * rz, -1, -3 * zz, 1].map(Math.fround),
+      fov: camera.fovDegrees, shift: camera.shiftNdc, near: camera.near, far: camera.far, aspect: grid[0] / grid[1] };
+  };
+  const frozen = actualOf(path[0]);
+  for (const [index, sample] of path.entries()) {
+    assert.equal(heroCameraAligned(camera, sample, actualOf(sample), grid), true, "expected pose " + index);
+    assert.equal(heroCameraAligned(camera, sample, frozen, grid), index === 0, "frozen pose " + index);
+  }
+  const staleTranslation = { ...frozen, view: [...frozen.view] };
+  staleTranslation.view[12] += 0.01;
+  assert.equal(heroCameraAligned(camera, path[0], staleTranslation, grid), false);
+});
+
 /** Deterministic textured scene: grey walls with a red panel and fine stripes. */
 function scene({ shift = 0, red = 1 } = {}) {
   const hdr = new Float32Array(N * 3);

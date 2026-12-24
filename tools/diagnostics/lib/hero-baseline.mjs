@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { captureChannels, pick } from "../browser/session.mjs";
 import { signalIdentity } from "./signal-identity.mjs";
+import { FLAGSHIP_PAN_STEP_PX, flagshipCameraAligned } from "./reference-cache.mjs";
 import { resamplePlane, resampleUint32Nearest } from "./resample.mjs";
 import { traceTemporalEvent, saveTemporalReplay } from "./temporal-replay.mjs";
 import { createMotionShimmerAccumulator } from "../detectors/temporal.mjs";
@@ -78,12 +79,21 @@ export function originalPath(id, camera, height, totalFrames = 8) {
   const focal = height / (2 * Math.tan(camera.fovDegrees * Math.PI / 360));
   if (!horizontal || !Number.isFinite(focal) || focal <= 0) throw new Error("invalid source projection");
   return Array.from({ length: count }, (_, frame) => {
-    const shift = Math.min(frame, stopAt) * 0.25 * Math.hypot(...forward) / (focal * horizontal);
+    const shift = Math.min(frame, stopAt) * FLAGSHIP_PAN_STEP_PX * Math.hypot(...forward) / (focal * horizontal);
     const [right, up, depth] = camera.target;
     const pose = { position: camera.position, target: [right - shift * forward[2], up, depth + shift * forward[0]], fov: camera.fovDegrees };
     if (camera.shiftNdc) pose.shift = camera.shiftNdc;
     return pose;
   });
+}
+
+/** Apply exactly the static flagship pose predicate to the requested pan
+ * sample, retaining the original near/far and roll contract. */
+export function heroCameraAligned(sourceCamera, sample, actualCam, grid) {
+  return flagshipCameraAligned({
+    ...sourceCamera, position: sample.position, target: sample.target,
+    fovDegrees: sample.fov, shiftNdc: sample.shift ?? [0, 0]
+  }, actualCam, grid);
 }
 
 export async function heroBaseline(session, scene, directory, totalFrames = 8, { onCleanup } = {}) {
@@ -121,22 +131,6 @@ export async function heroBaseline(session, scene, directory, totalFrames = 8, {
   mkdirSync(directory, { recursive: true });
   const spool = heroReplaySpool(directory, width, height);
   onCleanup?.(() => spool.destroy());
-  const expectedAspect = width / height;
-  const cameraAligned = (actualCam, sample) => {
-    if (!actualCam || !Array.isArray(actualCam.position) || !Array.isArray(actualCam.view) || actualCam.view.length !== 16) return false;
-    if (actualCam.position.some((value, axis) => Math.abs(value - sample.position[axis]) > 1e-5)) return false;
-    if (!Number.isFinite(actualCam.fov) || Math.abs(actualCam.fov - sample.fov) > 1e-4) return false;
-    if (!Number.isFinite(actualCam.aspect) || Math.abs(actualCam.aspect - expectedAspect) > 1e-4) return false;
-    const expectedShift = sample.shift ?? [0, 0];
-    if (!Array.isArray(actualCam.shift) || Math.abs(actualCam.shift[0] - expectedShift[0]) > 1e-5 || Math.abs(actualCam.shift[1] - expectedShift[1]) > 1e-5) return false;
-    const dx = sample.target[0] - sample.position[0];
-    const dy = sample.target[1] - sample.position[1];
-    const dz = sample.target[2] - sample.position[2];
-    const len = Math.hypot(dx, dy, dz);
-    const fx = -actualCam.view[2], fy = -actualCam.view[6], fz = -actualCam.view[10];
-    const flen = Math.hypot(fx, fy, fz);
-    return len > 1e-6 && flen > 1e-6 && ((dx * fx + dy * fy + dz * fz) / (len * flen)) > 1 - 1e-5;
-  };
   try {
     try {
       await session.ecp("visual", "set_capture_taps", { taps: ["physical.composite", "present.input"] });
@@ -155,7 +149,7 @@ export async function heroBaseline(session, scene, directory, totalFrames = 8, {
             present.frame !== physical.frame || present.preExposure !== physical.preExposure || present.displayExposure !== physical.displayExposure ||
             physical.grid[0] !== width || physical.grid[1] !== height || present.grid[0] !== width || present.grid[1] !== height ||
             !sameFrame || physical.serial === present.serial || velocity.stride !== 4 || !ids.words || !depth.available ||
-            !cameraAligned(actual.camera, sample)) throw new Error("unaligned hero frame " + frame);
+            !heroCameraAligned(source.camera, sample, actual.camera, [width, height])) throw new Error("unaligned hero frame " + frame);
         lastView = present.view;
         const nearest = { mode: "nearest" };
         const rawValid = resamplePlane(pick(velocity, [2]), velocity.width, velocity.height, width, height, 1, nearest);

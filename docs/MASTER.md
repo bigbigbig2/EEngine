@@ -30,6 +30,8 @@ R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡�
 
 ## 当前交接
 
+- **R0.30 相机像素身份反例及修复**。原方向点积阈值可使完整 32 帧微移/停止轨迹冻结在首帧仍被验收，且不检滚转或 view 平移。以 0.25 px 步进的四分之一（0.0625 px）核实际完帧相机中心及四角投影，静态 C 与运动段共用身份谓词，此为机位校验、非画质阈值。`.local/validation/R0.30/pose-pixel-negative-before-dot.json` 原负控 21 通过/1 失败，`pose-pixel-after.json` 两个点名测试 42/42 通过；`pose-pixel-replay.json` 三座静态 manifest/已绑定 C 原件哈希及机位复核通过，Classroom、Barcelona 两份既有 32 帧实录均逐帧匹配，冻结反例各仅帧 0 通过。保留原捕获 HEAD/dirtyHash；辅助 canvas/display state 仅于复核时记录哈希，未冒充原捕获绑定；没有重新采集 GPU 数据或签发阶段。
+
 - **R0.30 Barcelona 原包核对**。官网 ZIP 与本地原包 SHA-256 相同（`0a85bf512329f1780563069512b934d679a6c543eeb1a4ec4f60cddeab706697`）。`barcelona-image-users.json` 证明缺失的 `water bump.jpg` 只被零使用者的旧 `ImageTexture` 引用，实际水材质使用原包已有的 `water-raindrop.jpg`。`barcelona-dependency-controls.log` 核实原水图进入依赖，故意使原水图缺失仍失败。保留源 .blend，未替换贴图。参考生成脚本变更后，先重跑 Barcelona、Lone Monk，再重签 Classroom 的生成器身份。
 
 - **R0.30 原尺寸回放与 A/B 重建**。三个 release 和转换身份均匹配；旧 A/B manifest 缺依赖绑定，旧 C 缺当前实现身份，均保留为历史定位。`.local/validation/R0.30/cycles-ab.log` 的独立 128 spp 两种子重建写入 `R0.30/references`，旧目录未改。32 帧停止段按帧暂存，最坏像素、追踪与裁片保持原尺寸；Classroom 临时峰值 1,244,160,000 B，完成或异常时清理。新旧回放逐字对照通过，点名 gate/temporal/reference 共 58 项、文档检查通过。重建期间不启动其他 GPU 任务。

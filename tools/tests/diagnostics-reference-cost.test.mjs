@@ -686,6 +686,34 @@ test("R0.30: flagshipLiveMeta rejects camera orientation, shift, and aspect drif
       actual: { ...baseArgs.actual, camera: { ...baseArgs.actual.camera, aspect: 16 / 9 } }
     }), /differs from reference pose/);
 
+
+    // The real hero pans by 0.25 output pixels per frame. A dot-product epsilon
+    // that accepts a stationary camera misses the entire short trajectory.
+    const width = 1920, height = 1080;
+    const focal = height / (2 * Math.tan(50 * Math.PI / 360));
+    const yaw = Math.atan(0.25 / focal);
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const largeArgs = {
+      ...baseArgs,
+      signal: { ...baseArgs.signal, grid: [width, height] },
+      actual: { ...baseArgs.actual, camera: { ...baseArgs.actual.camera, aspect: width / height } }
+    };
+    assert.ok(flagshipLiveMeta(largeArgs).captureKey);
+    assert.throws(() => flagshipLiveMeta({
+      ...largeArgs,
+      actual: { ...largeArgs.actual, camera: {
+        ...largeArgs.actual.camera, view: [c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, 3 * s, -1, -3 * c, 1]
+      } }
+    }), /differs from reference pose/, "a quarter-pixel yaw must not count as the original pose");
+    const roll = Math.atan(0.25 / Math.hypot(width / 2, height / 2));
+    const cr = Math.cos(roll), sr = Math.sin(roll);
+    assert.throws(() => flagshipLiveMeta({
+      ...largeArgs,
+      actual: { ...largeArgs.actual, camera: {
+        ...largeArgs.actual.camera, view: [cr, -sr, 0, 0, sr, cr, 0, 0, 0, 0, 1, 0, -sr, -cr, -3, 1]
+      } }
+    }), /differs from reference pose/, "roll shifts the corner even when forward is unchanged");
+
     // Spool cleanup is idempotent even when called twice after a failure
     const spool = heroReplaySpool(dir, 4, 4);
     spool.push({

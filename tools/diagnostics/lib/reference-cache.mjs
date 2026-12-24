@@ -128,30 +128,69 @@ export function flagshipKeyDocuments(manifest) {
   return result;
 }
 
-export function flagshipLiveMeta({ sceneId, reference, camera, actual, signal, displayTransform, implementation, outputs, sampling }) {
-  // Both exported camera values and GPU camera storage are binary32. Compare that representation, not an arbitrary epsilon.
+/** The hero's smallest intended change is 0.25 output pixels per frame.
+ * A pose check may consume at most one quarter of that step; this is a
+ * capture-identity tolerance, not a rendering quality threshold. */
+export const FLAGSHIP_PAN_STEP_PX = 0.25;
+const FLAGSHIP_POSE_TOLERANCE_PX = FLAGSHIP_PAN_STEP_PX / 4;
+
+const vector3 = value => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+function unit3(value) {
+  const length = Math.hypot(...value);
+  return Number.isFinite(length) && length > 1e-6 ? value.map(x => x / length) : null;
+}
+
+/** Check the actual view from the completed frame, at the real output grid.
+ * The old direction-dot epsilon could swallow all 2 pixels of a 32-frame
+ * hero pan, and could not detect roll at all. Project the center and four
+ * corners of the expected symmetric frustum with both near-plane points
+ * (translation + orientation) and directions (orientation). Shift/FOV/aspect
+ * have independent equality checks, so the shared shifted principal point
+ * cancels out of the reprojection error. */
+export function flagshipCameraAligned(camera, actualCam, grid) {
   const sameFloat = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.fround(a) === Math.fround(b);
+  if (!Array.isArray(grid) || grid.length !== 2 || !grid.every(x => Number.isSafeInteger(x) && x > 0) ||
+      !vector3(camera?.position) || !vector3(camera?.target) || !vector3(actualCam?.position) ||
+      !camera.position.every((value, axis) => sameFloat(value, actualCam.position[axis])) ||
+      !sameFloat(camera.fovDegrees, actualCam.fov) || !sameFloat(camera.near, actualCam.near) ||
+      !sameFloat(camera.far, actualCam.far) || !sameFloat(grid[0] / grid[1], actualCam.aspect) ||
+      camera.near <= 0 || camera.fovDegrees <= 0 || camera.fovDegrees >= 180) return false;
   const expectedShift = camera.shiftNdc ?? [0, 0];
-  const expectedAspect = signal.grid[0] / signal.grid[1];
-  const actualCam = actual.camera;
-  const viewMat = actualCam?.view;
-  let forwardOk = false;
-  if (Array.isArray(viewMat) && viewMat.length === 16 && viewMat.every(Number.isFinite) && Array.isArray(camera.target)) {
-    const dx = camera.target[0] - camera.position[0];
-    const dy = camera.target[1] - camera.position[1];
-    const dz = camera.target[2] - camera.position[2];
-    const len = Math.hypot(dx, dy, dz);
-    // Column-major view matrix row 2 is [view[2], view[6], view[10]] = -forward (camera looks down -Z).
-    const fx = -viewMat[2], fy = -viewMat[6], fz = -viewMat[10];
-    const flen = Math.hypot(fx, fy, fz);
-    forwardOk = len > 1e-6 && flen > 1e-6 && ((dx * fx + dy * fy + dz * fz) / (len * flen)) > 1 - 1e-5;
+  if (!Array.isArray(expectedShift) || expectedShift.length !== 2 || !Array.isArray(actualCam.shift) ||
+      actualCam.shift.length !== 2 || !expectedShift.every((value, i) => sameFloat(value, actualCam.shift[i]))) return false;
+  const m = actualCam.view;
+  if (!Array.isArray(m) || m.length !== 16 || !m.every(Number.isFinite) ||
+      m[3] !== 0 || m[7] !== 0 || m[11] !== 0 || m[15] !== 1) return false;
+  const forward = unit3(camera.target.map((value, axis) => value - camera.position[axis]));
+  const sourceUp = camera.up ?? [0, 1, 0];
+  if (!forward || !vector3(sourceUp)) return false;
+  const right = unit3(cross3(forward, sourceUp));
+  if (!right) return false;
+  const up = cross3(right, forward);
+  const actualRight = [m[0], m[4], m[8]], actualUp = [m[1], m[5], m[9]], actualForward = [-m[2], -m[6], -m[10]];
+  const [width, height] = grid;
+  const focal = height / (2 * Math.tan(camera.fovDegrees * Math.PI / 360));
+  if (!Number.isFinite(focal) || focal <= 0) return false;
+  const projectedNearEnough = (value, position, px, py) => {
+    const z = dot3(actualForward, value) - (position ? m[14] : 0);
+    if (!(z > 0)) return false;
+    const x = focal * (dot3(actualRight, value) + (position ? m[12] : 0)) / z;
+    const y = focal * (dot3(actualUp, value) + (position ? m[13] : 0)) / z;
+    return Math.hypot(x - px, y - py) <= FLAGSHIP_POSE_TOLERANCE_PX;
+  };
+  for (const [px, py] of [[0, 0], [-width / 2, -height / 2], [-width / 2, height / 2], [width / 2, -height / 2], [width / 2, height / 2]]) {
+    const direction = forward.map((value, i) => value + (right[i] * px + up[i] * py) / focal);
+    const point = camera.position.map((value, i) => value + camera.near * direction[i]);
+    if (!projectedNearEnough(direction, false, px, py) || !projectedNearEnough(point, true, px, py)) return false;
   }
-  const shiftOk = Array.isArray(actualCam?.shift) && actualCam.shift.length === 2 &&
-    sameFloat(expectedShift[0], actualCam.shift[0]) && sameFloat(expectedShift[1], actualCam.shift[1]);
-  const aspectOk = Number.isFinite(actualCam?.aspect) && Math.abs(actualCam.aspect - expectedAspect) <= 1e-4;
-  if (actual.viewFrame !== signal.view || !camera.position.every((value, axis) => sameFloat(value, actualCam?.position?.[axis])) ||
-      !sameFloat(camera.fovDegrees, actualCam?.fov) || !sameFloat(camera.near, actualCam?.near) || !sameFloat(camera.far, actualCam?.far) ||
-      !shiftOk || !aspectOk || !forwardOk) {
+  return true;
+}
+
+export function flagshipLiveMeta({ sceneId, reference, camera, actual, signal, displayTransform, implementation, outputs, sampling }) {
+  const actualCam = actual?.camera;
+  if (actual?.viewFrame !== signal.view || !flagshipCameraAligned(camera, actualCam, signal.grid)) {
     throw new Error("INVALID: actual live camera/frame differs from reference pose");
   }
   const identity = { sceneId, pose: "original", resolution: signal.grid, camera,
