@@ -688,7 +688,7 @@ fn refl_hl_eval_rect_mis(
 
   let area = max(4.0 * halfW * halfH, 1.0e-6);
   let sides = select(1.0, 2.0, twoSided);
-  let lRect = rec.colorRange.xyz * (rangeWin / (REFL_HL_PI * sides * area));
+  let lRect = rec.colorRange.xyz * (rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_light_grid_data, rec.posOrDirType.w)) / (REFL_HL_PI * sides * area));
   let pdfArea = max(dist2, 0.04) / max(area * cosL, 1.0e-8);
 
   // Exact Dupuy & Benyoub (2023) Eq. 14 Bounded Spherical-Cap VNDF PDF / D(h):
@@ -771,7 +771,7 @@ fn refl_hl_eval_local_light(
   result.distance = 0.0;
   result.endBias = 0.0;
   result.angularRadius = 0.0;
-  let ltype = u32(rec.posOrDirType.w + 0.5);
+  let ltype = (u32(rec.posOrDirType.w) & 3u);
   if (ltype == 2u) {
     let toLight = normalize(rec.posOrDirType.xyz);
     let ndl = max(dot(normal, toLight), 0.0);
@@ -829,7 +829,7 @@ fn refl_hl_eval_local_light(
       return result;
     }
     let sides = select(1.0, 2.0, twoSided);
-    let atten = (cosL * ndl * rangeWin) / (REFL_HL_PI * sides * max(dist2, 0.04));
+    let atten = (cosL * ndl * rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_light_grid_data, rec.posOrDirType.w))) / (REFL_HL_PI * sides * max(dist2, 0.04));
     result.irradiance = rec.colorRange.xyz * atten;
     result.direction = toLight;
     result.distance = dist;
@@ -1106,7 +1106,7 @@ fn main(
           f32(refl_hl_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
           f32(refl_hl_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
         );
-        let recType = u32(rec.posOrDirType.w + 0.5);
+        let recType = (u32(rec.posOrDirType.w) & 3u);
         if (recType == 3u && useRectMis) {
           let uStrat = f32(refl_hl_mix32(rng ^ 0x94d049bbu)) * (1.0 / 4294967295.0);
           let rm = refl_hl_eval_rect_mis(

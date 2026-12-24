@@ -30,6 +30,7 @@ import { Sampler2D } from "../../engine/src/texture/Sampler2D.ts";
 import { encodeFloat16 } from "../../engine/src/core/Float16.ts";
 import { decodeRgbe } from "../../engine/src/loaders/rgbe.ts";
 import { sourceCamera, sourceLighting, sourceFrame, type BlenderSceneMeta, type Vec3 } from "./source-input.ts";
+import { setInternalLightRadiometry } from "../../engine/src/light/InternalLightRadiometry.ts";
 
 const RESOURCE_BUDGET = Object.freeze({
   // All three Blender scenes have <= 26 MiB cooked geometry; 128 MiB unified pool leaves >4x headroom
@@ -275,6 +276,7 @@ async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL)
       p.casts_shadow = lightSpec.castsShadow ?? true;
       p.radius = lightSpec.radius ?? 0;
       p.position.set(lightSpec.position[0], lightSpec.position[1], lightSpec.position[2]);
+      setInternalLightRadiometry(p, lightSpec.radiometricFalloff);
       scene.add(p);
     } else if (lightSpec.type === "spot") {
       const s = new SpotLight();
@@ -288,6 +290,7 @@ async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL)
       s.radius = lightSpec.radius ?? 0;
       s.position.set(lightSpec.position[0], lightSpec.position[1], lightSpec.position[2]);
       if (lightSpec.direction) orientNodePlusZ(s, lightSpec.direction);
+      setInternalLightRadiometry(s, lightSpec.radiometricFalloff);
       scene.add(s);
     } else if (lightSpec.type === "rect") {
       const r = new RectAreaLight();
@@ -300,6 +303,7 @@ async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL)
       r.casts_shadow = lightSpec.castsShadow ?? true;
       r.position.set(lightSpec.position[0], lightSpec.position[1], lightSpec.position[2]);
       if (lightSpec.direction) orientNodePlusZ(r, lightSpec.direction, lightSpec.right);
+      setInternalLightRadiometry(r, lightSpec.radiometricFalloff);
       scene.add(r);
     }
   }

@@ -1456,6 +1456,13 @@ entry: "runPineMaterialGpu",
     timeoutMs: 120000
   }),
   Object.freeze({
+    name: "r030-quadratic-smooth-samples",
+    file: "engine/tests/oracle/lighting-boundaries-gpu.mjs",
+    entry: "runQuadraticSmoothSampleGpuOracle",
+    description: "R0.30 actual finite emitter sampler and exact distance-dependent factor.",
+    timeoutMs: 120000
+  }),
+  Object.freeze({
     name: "geometry-shadow-view",
     file: "engine/tests/oracle/geometry-shadow-resident-gpu.mjs",
     entry: "runGeometryShadowViewGpuOracle",

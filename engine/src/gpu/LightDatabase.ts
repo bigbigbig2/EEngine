@@ -15,6 +15,7 @@ import { StructType } from "../core/WgslStruct.js";
 import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { DirectionalLight } from "../light/DirectionalLight.js";
 import type { Light } from "../light/Light.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryReady } from "../light/InternalLightRadiometry.js";
 import type { PointLight } from "../light/PointLight.js";
 import type { RectAreaLight } from "../light/RectAreaLight.js";
 import type { SpotLight } from "../light/SpotLight.js";
@@ -55,6 +56,7 @@ export type PointLightRecord = {
   flags: number;
   near_clip_distance: number;
   shadow_id: number;
+  quadratic_smooth: number;
 };
 
 export type SpotLightRecord = PointLightRecord & {
@@ -73,6 +75,7 @@ export type RectAreaLightRecord = {
   flags: number;
   near_clip_distance: number;
   shadow_id: number;
+  quadratic_smooth: number;
 };
 
 export type ShadowSpotRecord = {
@@ -101,6 +104,7 @@ export const POINT_LIGHT_RECORD_TYPE = StructType.from(
     flags: WGSL_u32,
     near_clip_distance: WGSL_f32,
     shadow_id: WGSL_u32,
+    quadratic_smooth: WGSL_f32,
   },
   "AtlasPacker",
 ).pack();
@@ -116,6 +120,7 @@ export const SPOT_LIGHT_RECORD_TYPE = StructType.from({
   flags: WGSL_u32,
   near_clip_distance: WGSL_f32,
   shadow_id: WGSL_u32,
+    quadratic_smooth: WGSL_f32,
 }).pack();
 
 export const RECT_AREA_LIGHT_RECORD_TYPE = StructType.from({
@@ -128,6 +133,7 @@ export const RECT_AREA_LIGHT_RECORD_TYPE = StructType.from({
   flags: WGSL_u32,
   near_clip_distance: WGSL_f32,
   shadow_id: WGSL_u32,
+    quadratic_smooth: WGSL_f32,
 }).pack();
 
 export const SHADOW_SPOT_RECORD_TYPE = StructType.from(
@@ -436,7 +442,7 @@ fn sample_point_light_record(
     result.distance = ray_distance;
     result.direction = normalize(sampled_vector);
     result.pdf = 1.0;
-    result.emission = light.color * attenuation;
+    result.emission = light.color * attenuation * light_quadratic_smooth_factor(dot(sampled_vector, sampled_vector), light.quadratic_smooth);
     return result;
 }
 
@@ -468,7 +474,7 @@ fn sample_spot_light_record(
     result.distance = ray_distance;
     result.direction = normalize(sampled_vector);
     result.pdf = 1.0;
-    result.emission = light.color * attenuation;
+    result.emission = light.color * attenuation * light_quadratic_smooth_factor(dot(sampled_vector, sampled_vector), light.quadratic_smooth);
     return result;
 }
 `,
@@ -635,6 +641,7 @@ export function packPointLightRecord(light: PointLight): PointLightRecord {
     flags: lightFlags(castsShadow),
     near_clip_distance: light.near_clip_distance,
     shadow_id: castsShadow ? light._gpu_shadowmap_id : 0,
+    quadratic_smooth: internalQuadraticSmooth(light),
   };
 }
 
@@ -660,6 +667,7 @@ export function packSpotLightRecord(light: SpotLight): SpotLightRecord {
     flags: lightFlags(castsShadow),
     near_clip_distance: light.near_clip_distance,
     shadow_id: castsShadow ? light._gpu_shadowmap_id : 0,
+    quadratic_smooth: internalQuadraticSmooth(light),
   };
 }
 
@@ -749,6 +757,7 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
     flags,
     near_clip_distance: light.near_clip_distance,
     shadow_id: hasVsm ? light._gpu_shadowmap_id : 0xffffffff,
+    quadratic_smooth: internalQuadraticSmooth(light),
   };
 }
 
@@ -877,6 +886,7 @@ export class GPULightCollection {
     // Directional authored shadows remain owned by Physical Sun VSM;
     // Point and Spot shadow IDs are owned and assigned by LocalVsmDirector.
     for (const light of this.source.elements) {
+      assertInternalLightRadiometryReady(light);
       if (hasShadow(light) && (light as DirectionalLight).isDirectionalLight) {
         throw new Error(
           `Unsupported authored shadow reference for ${light.type}: ${light._gpu_shadowmap_id}`,

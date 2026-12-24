@@ -3033,7 +3033,7 @@ fn ml_eval_rect_mis_spec_fast(
   if (pdf_mis <= 1.0e-8) {
     return;
   }
-  let inc_col = (src.color * rw) / pdf_mis;
+  let inc_col = (src.color * rw * light_quadratic_smooth_factor(ray_dist * ray_dist, src.quadratic_smooth)) / pdf_mis;
   var dummy_d = vec3f(0.0);
   ml_eval_brdf_standard_fast(ray_dir, inc_col, 0.0, normal, view_dir, vec3f(0.0), mat_f0, roughness, &dummy_d, spec_acc);
 }
@@ -3119,7 +3119,7 @@ fn ml_eval_rect_mis_spec_full(
   if (pdf_mis <= 1.0e-8) {
     return;
   }
-  let inc_col = (src.color * rw) / pdf_mis;
+  let inc_col = (src.color * rw * light_quadratic_smooth_factor(ray_dist * ray_dist, src.quadratic_smooth)) / pdf_mis;
   var dummy_d = vec3f(0.0);
   ml_eval_brdf_direct(ray_dir, inc_col, 0.0, cl, normal, view_dir, mat_diff, mat_f0, roughness, &dummy_d, spec_acc);
 }
@@ -3177,7 +3177,7 @@ fn ml_eval_rect_area_brdf_fast(
   }
   let area = 4.0 * length(src.right_half) * length(src.up_half);
   let pdf_area = (ray_dist * ray_dist) / max(area * cos_l, 1.0e-8);
-  let inc_col = (src.color * rw) / pdf_area;
+  let inc_col = (src.color * rw * light_quadratic_smooth_factor(ray_dist * ray_dist, src.quadratic_smooth)) / pdf_area;
   var ld_tmp = vec3f(0.0);
   var ls_tmp = vec3f(0.0);
   ml_eval_brdf_standard_fast(ray_dir, inc_col, 0.0, normal, view_dir, mat_diff, mat_f0, roughness, &ld_tmp, &ls_tmp);
@@ -3240,7 +3240,7 @@ fn ml_eval_rect_area_brdf_full(
   }
   let area = 4.0 * length(src.right_half) * length(src.up_half);
   let pdf_area = (ray_dist * ray_dist) / max(area * cos_l, 1.0e-8);
-  let inc_col = (src.color * rw) / pdf_area;
+  let inc_col = (src.color * rw * light_quadratic_smooth_factor(ray_dist * ray_dist, src.quadratic_smooth)) / pdf_area;
   var ld_tmp = vec3f(0.0);
   var ls_tmp = vec3f(0.0);
   ml_eval_brdf_direct(ray_dir, inc_col, 0.0, cl, normal, view_dir, mat_diff, mat_f0, roughness, &ld_tmp, &ls_tmp);

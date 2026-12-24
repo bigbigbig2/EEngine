@@ -4,6 +4,22 @@
  * drift from what the screen shades for the same light.
  */
 export const LIGHT_ATTENUATION_WGSL = /* wgsl */ `
+// Smooth is the authored Cycles Quadratic node law in square metres. Apply
+// it to the actual emitter sample distance, never an arbitrary center bound.
+fn light_quadratic_smooth_factor(sample_distance_squared: f32, smooth_m2: f32) -> f32 {
+    if (smooth_m2 <= 0.0) { return 1.0; }
+    return sample_distance_squared / (sample_distance_squared + smooth_m2);
+}
+
+// The existing GI light-grid type tag carries a one-based sparse profile
+// ordinal, limited by CPU packing to an exact integer. Zero tag bits mean
+// no profile load. Nonzero ordinals are written at the same gridData suffix.
+fn light_grid_quadratic_smooth(grid: ptr<storage, array<u32>, read>, type_tag: f32) -> f32 {
+    let profile_id = u32(type_tag) >> 2u;
+    if (profile_id == 0u) { return 0.0; }
+    return bitcast<f32>((*grid)[arrayLength(grid) - profile_id]);
+}
+
 fn light_pow2(value: f32) -> f32 {
     return value * value;
 }

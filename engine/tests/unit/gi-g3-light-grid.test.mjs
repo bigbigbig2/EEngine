@@ -4,6 +4,7 @@ import {
   GI_LIGHT_GRID_COARSE_SPAN,
   GI_LIGHT_GRID_GLOBAL_MAX,
   GI_LIGHT_GRID_K_LIGHT,
+  GI_LIGHT_GRID_RECORD_WORDS,
   GI_LIGHT_TYPE_DIRECTIONAL,
   GI_LIGHT_TYPE_POINT,
   GI_LIGHT_TYPE_SPOT,
@@ -151,7 +152,7 @@ test("B3 multi-light boundaries (31/32/33 per-page, 63/64/65 global, 1100 > 1024
   const built1100 = giBuildLightGridCpu(manyLights, origin);
   assert.equal(built1100.lightCount, 1100, "All 1,100 lights must be uploaded without 1024-cap truncation");
   assert.equal(built1100.recordOverflow, 0);
-  assert.equal(built1100.recordData.length, 1100 * 16);
+  assert.equal(built1100.recordData.length, 1100 * GI_LIGHT_GRID_RECORD_WORDS);
   let tail1100Acc = 0;
   for (let t = 0; t < 16000; t++) {
     tail1100Acc += giTwoTierRisSampleCpu(built1100, slot0, (idx) => (idx === 1099 ? 4.0 : 0.1), nextU32);

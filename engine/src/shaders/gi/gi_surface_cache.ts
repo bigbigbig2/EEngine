@@ -3870,7 +3870,7 @@ fn gi_eval_local_light_irradiance(
   result.direction = vec3f(0.0, 1.0, 0.0);
   result.distance = 0.0;
   result.endBias = 0.0;
-  let ltype = u32(rec.posOrDirType.w + 0.5);
+  let ltype = (u32(rec.posOrDirType.w) & 3u);
   if (ltype == 2u) {
     let toLight = normalize(rec.posOrDirType.xyz);
     let ndl = max(dot(normal, toLight), 0.0);
@@ -3928,7 +3928,7 @@ fn gi_eval_local_light_irradiance(
       return result;
     }
     let sides = select(1.0, 2.0, twoSided);
-    let atten = (cosL * ndl * rangeWin) / (GI_SURFACE_CACHE_PI * sides * max(dist2, 0.04));
+    let atten = (cosL * ndl * rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_light_grid_data, rec.posOrDirType.w))) / (GI_SURFACE_CACHE_PI * sides * max(dist2, 0.04));
     result.irradiance = rec.colorRange.xyz * atten;
     result.direction = toLight;
     result.distance = dist;

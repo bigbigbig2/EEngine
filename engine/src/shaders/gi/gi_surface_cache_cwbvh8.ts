@@ -246,7 +246,7 @@ fn gi_sc_eval_local_light(rec: GiLightRecord, pos: vec3f, normal: vec3f, xi: vec
   result.direction = vec3f(0.0, 1.0, 0.0);
   result.distance = 0.0;
   result.endBias = 0.0;
-  let ltype = u32(rec.posOrDirType.w + 0.5);
+  let ltype = (u32(rec.posOrDirType.w) & 3u);
   if (ltype == 2u) {
     let toLight = normalize(rec.posOrDirType.xyz);
     let ndl = max(dot(normal, toLight), 0.0);
@@ -290,7 +290,7 @@ fn gi_sc_eval_local_light(rec: GiLightRecord, pos: vec3f, normal: vec3f, xi: vec
     let cosL = select(max(rawCosL, 0.0), abs(rawCosL), twoSided);
     if (cosL <= 0.0) { return result; }
     let sides = select(1.0, 2.0, twoSided);
-    let atten = (cosL * ndl * rangeWin) / (GI_SURFACE_CACHE_PI * sides * max(dist2, 0.04));
+    let atten = (cosL * ndl * rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_light_grid_data, rec.posOrDirType.w))) / (GI_SURFACE_CACHE_PI * sides * max(dist2, 0.04));
     result.irradiance = rec.colorRange.xyz * atten;
     result.direction = toLight;
     result.distance = dist;
@@ -661,7 +661,7 @@ struct GiDynLightRecord {
 @group(${groupIdx}) @binding(${dataBinding}) var<storage, read> gi_dyn_light_grid_data: array<u32>;
 
 fn gi_dyn_eval_single_light(rec: GiDynLightRecord, pos: vec3f, normal: vec3f, xi: vec2f) -> vec3f {
-  let ltype = u32(rec.posOrDirType.w + 0.5);
+  let ltype = (u32(rec.posOrDirType.w) & 3u);
   if (ltype == 2u) {
     let toLight = normalize(rec.posOrDirType.xyz);
     return rec.colorRange.xyz * max(dot(normal, toLight), 0.0);
@@ -699,7 +699,7 @@ fn gi_dyn_eval_single_light(rec: GiDynLightRecord, pos: vec3f, normal: vec3f, xi
     let cosL = select(max(rawCosL, 0.0), abs(rawCosL), twoSided);
     if (cosL <= 0.0) { return vec3f(0.0); }
     let sides = select(1.0, 2.0, twoSided);
-    return rec.colorRange.xyz * ((cosL * ndl * rangeWin) / (3.14159265359 * sides * max(dist2, 0.04)));
+    return rec.colorRange.xyz * ((cosL * ndl * rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_dyn_light_grid_data, rec.posOrDirType.w))) / (3.14159265359 * sides * max(dist2, 0.04)));
   }
   let delta = rec.posOrDirType.xyz - pos;
   let dist2 = dot(delta, delta);

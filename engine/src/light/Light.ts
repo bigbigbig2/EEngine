@@ -4,6 +4,7 @@
 
 import { Color } from "../core/Color.js";
 import { Node3D } from "../scene/Node3D.js";
+import { copyInternalLightRadiometry } from "./InternalLightRadiometry.js";
 
 export class Light extends Node3D {
   declare readonly isLight: boolean;
@@ -40,6 +41,7 @@ export class Light extends Node3D {
     this.radius = other.radius;
     this.near_clip_distance = other.near_clip_distance;
     this.casts_shadow = other.casts_shadow;
+    copyInternalLightRadiometry(this, other);
     // The clone has its own runtime association, never the source's GPU ID.
     this.notifyChanged();
   }

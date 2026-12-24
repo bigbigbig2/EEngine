@@ -1,4 +1,5 @@
 import { ATMOSPHERE_LUMINANCE_SCALE } from "../../engine/src/render/environment/PhysicalEnvironmentState.ts";
+import type { QuadraticSmoothProfile } from "../../engine/src/light/InternalLightRadiometry.ts";
 
 export type Vec3 = readonly [number, number, number];
 
@@ -43,6 +44,7 @@ interface BlenderLightMeta {
   readonly penumbra?: number;
   readonly castsShadow?: boolean;
   readonly radius?: number;
+  readonly radiometricFalloff?: QuadraticSmoothProfile;
 }
 
 export interface BlenderSceneMeta {

@@ -1,4 +1,5 @@
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryReady } from "../../light/InternalLightRadiometry.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import type { PointLight } from "../../light/PointLight.js";
@@ -30,6 +31,10 @@ export const GI_LIGHT_GRID_INITIAL_TAIL_WORDS = 4096;
 /** RIS candidate draws per updated cell (design §6.4.2). */
 export const GI_LIGHT_GRID_RIS_CANDIDATES = 4;
 
+// Keep the existing 64-byte record; nonzero profiles alone occupy a compact
+// sparse suffix of the same owner gridData, addressed by the exact type tag.
+export const GI_LIGHT_GRID_RECORD_WORDS = 16;
+export const GI_LIGHT_GRID_RECORD_BYTES = GI_LIGHT_GRID_RECORD_WORDS * 4;
 export const GI_LIGHT_TYPE_POINT = 0;
 export const GI_LIGHT_TYPE_SPOT = 1;
 export const GI_LIGHT_TYPE_DIRECTIONAL = 2;
@@ -49,6 +54,7 @@ export interface GiLightCpuRecord {
   readonly coneCos: number;
   readonly penumbraCos: number;
   readonly radius: number;
+  readonly quadraticSmooth?: number;
   /** Unit right axis for GI_LIGHT_TYPE_RECT_AREA (up = cross(spotDir, rectRight)). */
   readonly rectRight?: readonly [number, number, number];
   /** Half-width in meters for GI_LIGHT_TYPE_RECT_AREA. */
@@ -71,6 +77,8 @@ export interface GiLightGridBuildResult {
   readonly displacedImportance: number;
   readonly compensatedImportance: number;
   readonly recordData: Float32Array;
+  /** Nonzero authored profiles, in reverse ordinal order at gridData suffix. */
+  readonly profileData: Float32Array;
   readonly pageCounts: Uint32Array;
   readonly pageIndices: Uint32Array;
   readonly globalIndices: Uint32Array;
@@ -79,6 +87,8 @@ export interface GiLightGridBuildResult {
   /** Compact overflow index pool: `[globalTail (0..globalTailCount), ...pageTail slices]`. */
   readonly tailPool: Uint32Array;
 }
+
+const EMPTY_LIGHT_PROFILES = new Float32Array(0);
 
 const lum709 = (r: number, g: number, b: number): number => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
@@ -105,8 +115,8 @@ export function giBuildLightGridCpu(
   const lightCount = lights.length;
   const recordOverflow = 0;
 
-  // 16 floats (64 B) per light record — uploads all active lights without 1024-cap dropping.
-  const recordData = new Float32Array(new ArrayBuffer(Math.max(1, lightCount) * 64));
+  // Same existing physical record; no data or allocation for zero profiles.
+  const recordData = new Float32Array(new ArrayBuffer(Math.max(1, lightCount) * GI_LIGHT_GRID_RECORD_BYTES));
   const pageCounts = new Uint32Array(new ArrayBuffer(slots * 4));
   const pageIndices = new Uint32Array(new ArrayBuffer(slots * kLight * 4));
   const globalIndices = new Uint32Array(new ArrayBuffer(globalMax * 4));
@@ -123,14 +133,23 @@ export function giBuildLightGridCpu(
 
   const touched = new Map<number, { idx: number; imp: number; id: number }[]>();
   const globalList: { idx: number; imp: number; id: number }[] = [];
+  let profiles: number[] | null = null;
 
   for (let i = 0; i < lightCount; i++) {
     const l = lights[i]!;
-    const o = i * 16;
+    const o = i * GI_LIGHT_GRID_RECORD_WORDS;
     recordData[o] = l.posOrDir[0];
     recordData[o + 1] = l.posOrDir[1];
     recordData[o + 2] = l.posOrDir[2];
-    recordData[o + 3] = l.type;
+    const smooth = l.quadraticSmooth ?? 0;
+    if (smooth > 0) {
+      (profiles ??= []).push(smooth);
+      const tag = l.type + 4 * profiles.length;
+      if (tag > 0xffffff) throw new RangeError("GI light radiometry profile ordinal exceeds exact packed integer");
+      recordData[o + 3] = tag;
+    } else {
+      recordData[o + 3] = l.type;
+    }
     recordData[o + 4] = l.colorIntensity[0];
     recordData[o + 5] = l.colorIntensity[1];
     recordData[o + 6] = l.colorIntensity[2];
@@ -258,6 +277,7 @@ export function giBuildLightGridCpu(
     displacedImportance,
     compensatedImportance,
     recordData,
+    profileData: profiles === null ? EMPTY_LIGHT_PROFILES : Float32Array.from(profiles.reverse()),
     pageCounts,
     pageIndices,
     globalIndices,
@@ -370,6 +390,7 @@ function sameLightRecord(a: GiLightCpuRecord, b: GiLightCpuRecord): boolean {
   const br = b.rectRight ?? [1, 0, 0];
   return (
     a.type === b.type &&
+    (a.quadraticSmooth ?? 0) === (b.quadraticSmooth ?? 0) &&
     Math.abs(a.posOrDir[0] - b.posOrDir[0]) <= 1e-4 &&
     Math.abs(a.posOrDir[1] - b.posOrDir[1]) <= 1e-4 &&
     Math.abs(a.posOrDir[2] - b.posOrDir[2]) <= 1e-4 &&
@@ -427,7 +448,8 @@ export function giDiffLightSnapshots(
       const newLum = lum709(l.colorIntensity[0], l.colorIntensity[1], l.colorIntensity[2]);
       const maxLum = Math.max(oldLum, newLum, 1e-4);
       const maxRange = Math.max(old.range, l.range, 1e-4);
-      if (Math.abs(newLum - oldLum) > 0.25 * maxLum || Math.abs(l.range - old.range) > 0.25 * maxRange) {
+      if ((old.quadraticSmooth ?? 0) !== (l.quadraticSmooth ?? 0) ||
+          Math.abs(newLum - oldLum) > 0.25 * maxLum || Math.abs(l.range - old.range) > 0.25 * maxRange) {
         hadStep = true;
         lightHadStep = true;
       }
@@ -484,6 +506,8 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
   const out: GiLightCpuRecord[] = [];
   let fallbackId = 1;
   for (const el of lights.source.elements) {
+    assertInternalLightRadiometryReady(el);
+    const quadraticSmooth = internalQuadraticSmooth(el);
     const id = typeof (el as { id?: number }).id === "number" ? (el as { id: number }).id : fallbackId++;
     const intensity = Math.max(0, Number((el as { intensity?: number }).intensity ?? 1));
     const col = (el as { color?: { r: number; g: number; b: number } }).color ?? { r: 1, g: 1, b: 1 };
@@ -508,6 +532,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         type: GI_LIGHT_TYPE_POINT,
         posOrDir: [pos.x, pos.y, pos.z],
         colorIntensity: ci,
+        quadraticSmooth,
         range,
         spotDir: [0, -1, 0],
         coneCos: -1,
@@ -545,6 +570,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         type: GI_LIGHT_TYPE_SPOT,
         posOrDir: [pos.x, pos.y, pos.z],
         colorIntensity: ci,
+        quadraticSmooth,
         range,
         spotDir: [dx, dy, dz],
         coneCos,
@@ -604,6 +630,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         type: GI_LIGHT_TYPE_RECT_AREA,
         posOrDir: [px, py, pz],
         colorIntensity: ci,
+        quadraticSmooth,
         range,
         spotDir: [dx, dy, dz],
         coneCos: 0,
@@ -637,6 +664,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         type: GI_LIGHT_TYPE_DIRECTIONAL,
         posOrDir: [-dx, -dy, -dz],
         colorIntensity: ci,
+        quadraticSmooth,
         range: 0,
         spotDir: [0, -1, 0],
         coneCos: -1,
@@ -708,7 +736,7 @@ export class GiLightGrid {
     const u = this.createTrackedBuffer("GI light grid uniform", 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.uniform = u.buf;
     this.uniformHandle = u.handle;
-    const rec = this.createTrackedBuffer("GI light grid records", this.recordCapacity * 64, st);
+    const rec = this.createTrackedBuffer("GI light grid records", this.recordCapacity * GI_LIGHT_GRID_RECORD_BYTES, st);
     this.records = rec.buf;
     this.recordsHandle = rec.handle;
     const gd = this.createTrackedBuffer("GI light grid packed data", this.gridDataWordsCapacity * 4, st);
@@ -815,14 +843,14 @@ export class GiLightGrid {
       const nextRecCap = nextCapacity(this.recordCapacity, built.lightCount);
       const prevBuf = this.records;
       const prevHandle = this.recordsHandle;
-      const rec = this.createTrackedBuffer("GI light grid records", nextRecCap * 64, st);
+      const rec = this.createTrackedBuffer("GI light grid records", nextRecCap * GI_LIGHT_GRID_RECORD_BYTES, st);
       this.records = rec.buf;
       this.recordsHandle = rec.handle;
       this.recordCapacity = nextRecCap;
       this.retireBufferAfterQueue(prevBuf, prevHandle);
     }
 
-    const neededGridWords = GI_LIGHT_GRID_TAIL_POOL_OFFSET + built.tailPool.length;
+    const neededGridWords = GI_LIGHT_GRID_TAIL_POOL_OFFSET + built.tailPool.length + built.profileData.length;
     if (neededGridWords > this.gridDataWordsCapacity) {
       const nextWordsCap = nextCapacity(this.gridDataWordsCapacity, neededGridWords);
       const prevBuf = this.gridData;
@@ -853,8 +881,12 @@ export class GiLightGrid {
         0,
         built.recordData.buffer as ArrayBuffer,
         built.recordData.byteOffset,
-        built.lightCount * 64
+        built.lightCount * GI_LIGHT_GRID_RECORD_BYTES
       );
+    }
+    if (built.profileData.length > 0) {
+      this.device.queue.writeBuffer(this.gridData, (this.gridDataWordsCapacity - built.profileData.length) * 4,
+        built.profileData.buffer as ArrayBuffer, built.profileData.byteOffset, built.profileData.byteLength);
     }
     if (built.globalCount > 0) {
       this.device.queue.writeBuffer(
