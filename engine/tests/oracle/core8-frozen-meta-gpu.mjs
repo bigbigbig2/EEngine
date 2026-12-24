@@ -46,12 +46,12 @@ export async function runCore8FrozenMetaGpu(device) {
       compute: { module: device.createShaderModule({ code }), entryPoint: "main" } });
   };
   const shadowPipe = await pipeline(shadow), shadePipe = await pipeline(shade);
-  let copies = 0;
+  let copies=0,copyBytes=0;
   const enter = () => {
     const encoder = device.createCommandEncoder();
     const observers = [];
     return { encoder, device, observers,
-      copyBufferToBuffer(...arguments_) { copies++; encoder.copyBufferToBuffer(...arguments_); },
+      copyBufferToBuffer(...arguments_) { copies++;copyBytes+=arguments_[4];encoder.copyBufferToBuffer(...arguments_); },
       observeSubmission(observer) { observers.push(observer); }
     };
   };
@@ -64,7 +64,7 @@ export async function runCore8FrozenMetaGpu(device) {
   const run = async (order, expectedCopies) => {
     const command = enter();
     const began = copies;
-    const readback = buffer(48, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+    const readback = buffer(order.length*16, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
     const outputs = order.map(() => buffer(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC));
     for (const [ordinal, index] of order.entries()) {
       const isShade = ordinal === 1;
@@ -123,7 +123,13 @@ export async function runCore8FrozenMetaGpu(device) {
     readback.unmap();
     assert.deepEqual(sameEncoder, [401, 102, 19, 1, 101, 102, 19, 1, 501, 102, 19, 1, 501, 102, 19, 1]);
     await fence;
-    return { forward, reverse, refreshed, sameEncoder, copies, allocatedBytes: query.byteLength };
+    // New immutable source but identical arena layout, across submitted commands.
+    const freshOptics=source(12,601);overrides.push({optics:freshOptics,opticsEpoch:3,ommWords:ommA,smoothNormals:true});expected.push([601,102,19,1]);
+    const opticalBefore=copyBytes,immutableOptics=await run([3],1),opticalBytes=copyBytes-opticalBefore;assert.equal(opticalBytes,48);
+    const freshOmm=source(4,701);overrides.push({optics:freshOptics,opticsEpoch:3,ommWords:freshOmm,ommEpoch:2,smoothNormals:true});expected.push([601,701,19,1]);
+    const ommBefore=copyBytes,immutableOmm=await run([4],1),ommBytes=copyBytes-ommBefore;assert.equal(ommBytes,16);
+    const resized=await run([2],9);
+    return { forward, reverse, refreshed, sameEncoder, immutableOptics,immutableOmm,opticalBytes,ommBytes,resized,copies, allocatedBytes: query.byteLength };
   } finally {
     for (const item of [...buffers, ...query.buffers]) item.destroy();
   }

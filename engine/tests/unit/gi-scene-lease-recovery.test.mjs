@@ -667,9 +667,9 @@ function coreMetaGenerationFixture() {
   device.createBindGroup = ({ entries }) => entries.map(({ resource }) => resource.buffer);
   const commands = () => {
     const command = createMockCommand();
-    const copyOps = [];
+    const copyOps = [];command.copyLabels=[];
     command.copyBufferToBuffer = (src, start, dst, offset, bytes) => {
-      copyOps.push(() => dst.words.set(src.words.subarray(start / 4, (start + bytes) / 4), offset / 4));
+      command.copyLabels.push(src.label);copyOps.push(() => dst.words.set(src.words.subarray(start / 4, (start + bytes) / 4), offset / 4));
     };
     command.writeOptics = (value) => copyOps.push(() => { optics.words[0] = value; });
     command.replay = () => copyOps.forEach((operation) => operation());
@@ -738,4 +738,28 @@ test("R2.01 CWBVH-8 shaders never forge escape on uninitialized TLAS, missing in
 
   assert.match(GI_CWBVH8_SHADOW_TRACE_WGSL, /if \(sh_limits\.w == 0u\)/);
   assert.match(GI_CWBVH8_SHADOW_TRACE_WGSL, /if \(rootNode == 0xffffffffu \|\| !trValid\)/);
+});
+
+/** Fresh immutable optical rows do not invalidate the static Core8 geometry
+ * arena. A different source handle in another submitted command is a range
+ * update, not a new full arena; in the same command generations remain disjoint. */
+test("Core8 same-layout immutable optics replacement copies only the changed range across submitted commands",async()=>{
+  const {query,optics,omm,make,commands}=coreMetaGenerationFixture();
+  optics.words[0]=41;const first=commands(),a=query.prepareCoreMeta(first);first.replay();first.flushSubmitted();
+  assert.equal(a.arena.words[a.offsets[4]],41);
+  const next=make("new immutable optics",48);next.words[0]=73;
+  query.setShadowResources({optics:next,ommWords:omm,opticsEpoch:2,ommEpoch:1});
+  const second=commands(),b=query.prepareCoreMeta(second);
+  assert.equal(b.arena,a.arena,"same layout must reuse one arena");
+  assert.deepEqual(second.copyLabels,["new immutable optics"]);second.replay();assert.equal(b.arena.words[b.offsets[4]],73);
+  // Another source pair handed out before submission cannot overwrite b even
+  // with an identical layout; its consumer may dispatch later in this encoder.
+  const other=make("independent optics",48);other.words[0]=99;
+  const c=query.prepareCoreMeta(second,{optics:other,opticsEpoch:3});
+  assert.notEqual(c.arena,b.arena);second.replay();assert.equal(b.arena.words[b.offsets[4]],73);assert.equal(c.arena.words[c.offsets[4]],99);
+  second.flushSubmitted();
+  const larger=make("larger optics",96);larger.words[0]=105;
+  query.setShadowResources({optics:larger,ommWords:omm,opticsEpoch:4,ommEpoch:1});
+  const third=commands(),d=query.prepareCoreMeta(third);assert.notEqual(d.arena,b.arena);assert.equal(third.copyLabels.length,9);
+  third.replay();assert.equal(d.arena.words[d.offsets[4]],105);third.flushSubmitted();
 });

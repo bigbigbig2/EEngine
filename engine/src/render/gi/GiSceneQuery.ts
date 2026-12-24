@@ -609,10 +609,13 @@ function compileShadowPipelines(
 }
 
 interface CoreMetaSnapshot {
-  readonly optics: GPUBuffer;
-  readonly omm: GPUBuffer;
+  optics: GPUBuffer;
+  omm: GPUBuffer;
   readonly arena: GPUBuffer;
   readonly offsets: Uint32Array;
+  readonly layoutBytes:number;
+  readonly staticSources:readonly GPUBuffer[];
+  dynamicSources:readonly GPUBuffer[];
   readonly configs: Map<boolean, GPUBuffer>;
   readonly shadowGroups: Map<GPUBindGroupLayout, Map<boolean, GPUBindGroup>>;
   readonly shadeGroups: Map<GPUBindGroupLayout, Map<boolean, GPUBindGroup>>;
@@ -2034,28 +2037,35 @@ export class GiSceneQuery extends GiGpuOwner {
     if (effectiveOpticsEpoch === undefined || effectiveOmmEpoch === undefined) {
       return null;
     }
-    const sameSources = (item: CoreMetaSnapshot): boolean => item.optics === optics && item.omm === omm;
-    const owned = this.coreMetaSnapshots.find((item) =>
-      sameSources(item) && item.lastCommand === command && item.revision === this.coreMetaRevision &&
-      item.opticsEpoch === effectiveOpticsEpoch && item.ommEpoch === effectiveOmmEpoch
-    );
-    // Copies recorded for another generation in this encoder cannot overwrite an arena
-    // already handed to a consumer, whose actual dispatch may be recorded much later.
-    let snapshot = owned ?? this.coreMetaSnapshots.find((item) => sameSources(item) && item.lastCommand !== command);
     const sources = [this.top, this.instanceCwbvh, this.source.sourceSnapshot, this.source.records,
       optics, omm, this.triangleOrig, this.triangleNormals, this.physToOrdinal];
-    if (!snapshot) {
-      const sizes = new Uint32Array(sources.length);
-      let bytes = 0;
-      for (const [index, source] of sources.entries()) {
-        sizes[index] = bytes / 4;
-        bytes += source.size;
-      }
-      if (bytes > this.device.limits.maxStorageBufferBindingSize ||
-          bytes > this.device.limits.maxBufferSize || this.byteLength + bytes + 160 > this.maximumBytes) return null;
-      const arena = this.allocate("Core8 merged CWBVH meta arena", bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-      snapshot = { optics, omm, arena, offsets: sizes, configs: new Map(), shadowGroups: new Map(), shadeGroups: new Map(),
-        revision: -1, opticsEpoch: -2, ommEpoch: -2, lastCommand: null };
+    let bytes=0;for(const source of sources)bytes+=source.size;
+    const sameLayout=(item:CoreMetaSnapshot):boolean=>{
+      if(item.layoutBytes!==bytes||item.offsets.length!==sources.length||
+        !item.staticSources.every((source,index)=>source===sources[index+6]))return false;
+      let offset=0;for(let i=0;i<sources.length;i++){if(item.offsets[i]!==offset/4)return false;offset+=sources[i]!.size;}
+      return true;
+    };
+    const sameDynamic=(item:CoreMetaSnapshot):boolean=>item.dynamicSources.every((source,index)=>source===sources[index]);
+    const sameSources=(item:CoreMetaSnapshot):boolean=>item.optics===optics&&item.omm===omm;
+    const owned=this.coreMetaSnapshots.find(item=>
+      sameSources(item)&&sameLayout(item)&&sameDynamic(item)&&item.lastCommand===command&&item.revision===this.coreMetaRevision&&
+      item.opticsEpoch===effectiveOpticsEpoch&&item.ommEpoch===effectiveOmmEpoch);
+    // A later encoder is ordered after the previous submitted consumers. Its
+    // exact same-layout arena can update only changed source ranges; a second
+    // generation in THIS encoder must never overwrite an already-bound arena.
+    let snapshot=owned??this.coreMetaSnapshots.find(item=>sameSources(item)&&sameLayout(item)&&item.lastCommand!==command)??
+      this.coreMetaSnapshots.find(item=>sameLayout(item)&&item.lastCommand!==command);
+    const opticsSourceChanged=snapshot!==undefined&&snapshot.optics!==optics;
+    const ommSourceChanged=snapshot!==undefined&&snapshot.omm!==omm;
+    const dynamicSourcesChanged=snapshot!==undefined&&!sameDynamic(snapshot);
+    if(!snapshot){
+      if(bytes>this.device.limits.maxStorageBufferBindingSize||
+         bytes>this.device.limits.maxBufferSize||this.byteLength+bytes+160>this.maximumBytes)return null;
+      const arena=this.allocate("Core8 merged CWBVH meta arena",bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+      const offsets=new Uint32Array(sources.length);let offset=0;for(let i=0;i<sources.length;i++){offsets[i]=offset/4;offset+=sources[i]!.size;}
+      snapshot={optics,omm,arena,offsets,layoutBytes:bytes,staticSources:sources.slice(6),dynamicSources:sources.slice(0,4),configs:new Map(),shadowGroups:new Map(),shadeGroups:new Map(),
+        revision:-1,opticsEpoch:-2,ommEpoch:-2,lastCommand:null};
       this.coreMetaSnapshots.push(snapshot);
     }
     if (this.coreMetaCommand === null) {
@@ -2094,9 +2104,9 @@ export class GiSceneQuery extends GiGpuOwner {
       });
     }
     const firstUse = snapshot.revision < 0;
-    const dynamicDirty = snapshot.revision !== this.coreMetaRevision;
-    const opticsDirty = firstUse || snapshot.opticsEpoch !== effectiveOpticsEpoch;
-    const ommDirty = firstUse || snapshot.ommEpoch !== effectiveOmmEpoch;
+    const dynamicDirty=snapshot.revision!==this.coreMetaRevision||dynamicSourcesChanged;
+    const opticsDirty=firstUse||opticsSourceChanged||snapshot.opticsEpoch!==effectiveOpticsEpoch;
+    const ommDirty=firstUse||ommSourceChanged||snapshot.ommEpoch!==effectiveOmmEpoch;
     if (firstUse || dynamicDirty || opticsDirty || ommDirty) {
       for (const [index, source] of sources.entries()) {
         const shouldCopy =
@@ -2108,6 +2118,7 @@ export class GiSceneQuery extends GiGpuOwner {
           command.copyBufferToBuffer(source, 0, snapshot.arena, snapshot.offsets[index]! * 4, source.size);
         }
       }
+      snapshot.optics=optics;snapshot.omm=omm;if(dynamicSourcesChanged)snapshot.dynamicSources=sources.slice(0,4);
       snapshot.revision = this.coreMetaRevision;
       snapshot.opticsEpoch = effectiveOpticsEpoch;
       snapshot.ommEpoch = effectiveOmmEpoch;
