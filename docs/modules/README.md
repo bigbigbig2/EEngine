@@ -16,7 +16,7 @@ verifies:
 
 # M0–M7 回归域查询
 
-**没有独立顺序、状态或裁决阈值。** 先看 [MASTER](../MASTER.md)，再按 [Runbook](../design/eengine-universal-runbook.md) 的单一卡片取本表。旧实验与失败保存在冻结快照，历史标签不构成验收。
+**没有独立顺序、状态或裁决阈值。** 先看 [MASTER](../MASTER.md)，再按 [Runbook](../design/eengine-universal-runbook.md) 的当前大卡与所需验收条款取本表。旧实验与失败保存在冻结快照，历史标签不构成验收。
 
 | 回归域 | 关联阶段（非依赖） | 场景 |
 |---|---|---|

@@ -15,11 +15,11 @@ verifies:
 
 **现役行为以源码及直接消费者为准；设计不是上线证明，相对改进也不是通过。**
 
-1. [MASTER](MASTER.md) 只维护唯一当前 Task、授权边界和交接。
-2. [Runbook](design/eengine-universal-runbook.md) 只维护任务、依赖、单次提交与准出；[通用架构书](design/eengine-universal-rendering-2026-12-22.md) 是唯一目标设计与证据详解。
+1. [MASTER](MASTER.md) 只维护当前大卡、活动 Task、授权边界和交接。
+2. [Runbook](design/eengine-universal-runbook.md) 维护五张大卡的依赖、交付、验收条款与集中复核；[通用架构书](design/eengine-universal-rendering-2026-12-22.md) 是唯一目标设计与证据详解。
 3. [模块索引](modules/README.md) 只按回归域查 owner 和靶场；[领域事实](domains/README.md)、[测量](performance/README.md)、[验证](VALIDATION.md) 不各排一份工作线。
 
-> 新会话先读 MASTER、Runbook 公共协议、分层快检及当前一张卡，按 § 定点加载设计与直接消费者。不从旧报告的“下一步”开工。
+> 新会话先读 MASTER、Runbook 公共协议、分层快检及当前大卡，按活动 Task 定点查条款、设计 § 和直接消费者。不从旧报告的“下一步”开工。
 
 ---
 

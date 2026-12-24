@@ -31,7 +31,7 @@ verifies:
 
 ## 终局对标的证据边界
 
-[MASTER](MASTER.md) 是唯一进度指针；[Runbook](design/eengine-universal-runbook.md) 是唯一任务顺序。脚本退出码与[产品裁决](performance/README.md)分列，历史脚本尚待 R0 迁移。旧失败保留，不以旧总分自动拦截新架构，也不把分数降级当作缺证豁免。
+[MASTER](MASTER.md) 是唯一进度指针；[Runbook](design/eengine-universal-runbook.md) 定义五张大卡的施工范围、依赖和验收。脚本退出码与[产品裁决](performance/README.md)分列，未迁移的脚本只作为原始诊断。旧失败保留，不以旧总分自动拦截新架构，也不把分数降级当作缺证豁免。
 
 | 要回答的问题 | 对照 | 当前限制 |
 |---|---|---|
@@ -42,7 +42,7 @@ verifies:
 
 ## 先定位，再决定是否重采
 
-1. 先读[施工手册的分层快检](design/eengine-universal-runbook.md#只测本次决策需要的证据)。先报依赖、缓存、预计墙时和字节，先 CPU，必要时一条短轨迹。bench 系列是待实现接口，不能把计划写成已执行的测试。不要用默认视频、2400 帧稳定、全机位或重烘 Blender 验证一个局部假设。
+1. 先读[施工手册的分层快检](design/eengine-universal-runbook.md#只测本次决策需要的证据)。先报依赖、缓存、预计墙时和字节，先 CPU，必要时一条短轨迹。现役 bench 的 doctor / affected 只供选例。按条款选择具名检查与已实现的短探针，Lab 输入需核对实际支持。不要用默认视频、2400 帧稳定、全机位或重烘 Blender 验证一个局部假设。
 2. [架构书 §13.3–14](design/eengine-universal-rendering-2026-12-22.md) 的 A/B 分别是原始与规范化 Cycles；只在对应输入变化时重建。C/D 是生产与引擎参考。明确参考类型、缓存键和实际机位，旧缓存不能证明新版本通过。
 3. 动态问题必须保存可重放事件、最坏连续段、原速对照和异常首层，分别查稳动、揭露、反射/透明和暗部。没有量到、没有有效像素、掩码错误和未加载消费者一律不能当成零误差。既有缺陷先复现、单变量修复、同片和邻近反例再验；发现新缺陷即阻断。
 
@@ -76,7 +76,7 @@ verifies:
 
 ## 闭合与发布资格
 
-- **Task / 阶段**：单卡按 Runbook 的 L0/L1 和止损操作；阶段末做一次针对生产消费者的 L2。只在明确授权时运行全量 L3。跨提交只复用身份严格一致且未受改动影响的输入。
+- **Task / 大卡**。一个因果问题用 L0/L1 验证。L2 按大卡组织，保留各 R 阶段的判据与基础依赖。跨条款引用同次采集的有效子记录，跨提交仅复用身份一致且未受影响的输入。普通计时与诊断分开。第五张大卡的 L3 和发布各按授权范围执行。
 - **场景与效果**：用对应 Case 或 lab，绑定到实际资产与当前 Task。[GI 画面与闭合工具](../validation/labs/gi-visual/README.md)只用于 GI，不是全引擎默认流程。
 - **发布资格**：全栈场景、声明能力覆盖与实际分发包分列。`test:bundle`、`test:distribution` 等只在用户明确要求时跑，不属于单卡或常规阶段验收。
 - **宿主**：`node validation/labs/host/host.mjs start|status|stop` 可复用支持该宿主的 lab 的 Vite/Chrome；它仍新开页面。`EENGINE_LAB_HOST=off|require` 选冷启动或要求宿主。不要同时跑宿主和冷启动 GPU 用例。
