@@ -85,6 +85,24 @@ test("source lighting keeps a black world dark and preserves perpendicular irrad
   assert.deepEqual(sourceLighting({ world: { ...world, strength: 2 } }).background, [2, 2, 2]);
   assert.ok(sourceLighting({ world: { kind: "physical-sky", skyType: "PREETHAM", directionToSun: [0, 1, 0] } })
     .differences.includes("sky-proxy:PREETHAM"));
+  // Blender SINGLE_SCATTERING (elev=53°, rot=150°): sun at Blender (+sin(150)cos(53), +cos(150)cos(53), sin(53))
+  // => EEngine Y-up (+0.300908, +0.798636, +0.521187), converted from EV100-normalized Hillaire to Cycles W/m² (1 / (683 * ATMOSPHERE_LUMINANCE_SCALE)).
+  const { BLENDER_PHYSICAL_SKY_UNIT_SCALE } = await import("../blender-scenes/source-input.ts");
+  const loneMonkSky = sourceLighting({
+    world: {
+      kind: "physical-sky",
+      skyType: "SINGLE_SCATTERING",
+      sunElevationDeg: 53,
+      sunRotationDeg: 150,
+      directionToSun: [0.300908, 0.798636, -0.521187],
+      sunIntensity: 1,
+      bgStrength: 1
+    }
+  });
+  assert.ok(Math.abs(loneMonkSky.direction[0] - 0.300908) < 1e-4);
+  assert.ok(Math.abs(loneMonkSky.direction[1] - 0.798636) < 1e-4);
+  assert.ok(Math.abs(loneMonkSky.direction[2] - 0.521187) < 1e-4, `expected +Z sun behind camera, got ${loneMonkSky.direction}`);
+  assert.ok(Math.abs(loneMonkSky.skySunScale - BLENDER_PHYSICAL_SKY_UNIT_SCALE) < 1e-9);
   const envLight = sourceLighting({ world: { kind: "environment-map", file: "world-env.hdr", strength: 1.5 } });
   assert.equal(envLight.envFile, "world-env.hdr");
   assert.equal(envLight.envStrength, 1.5);

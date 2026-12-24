@@ -419,7 +419,8 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
                 elev = float(getattr(sky_node, "sun_elevation", math.radians(45.0)))
                 rot = float(getattr(sky_node, "sun_rotation", 0.0))
                 cos_e = math.cos(elev)
-                sb = Vector((math.sin(rot) * cos_e, -math.cos(rot) * cos_e, math.sin(elev))).normalized()
+                # Blender Nishita/Single-Scattering azimuth: 0° = +Y (North), 90° = +X (East), 180° = -Y (South).
+                sb = Vector((math.sin(rot) * cos_e, math.cos(rot) * cos_e, math.sin(elev))).normalized()
                 if sky_node.sky_type in ("PREETHAM", "HOSEK_WILKIE"):
                     sb = Vector(sky_node.sun_direction).normalized()
                     elev = math.asin(max(-1.0, min(1.0, float(sb.z))))
@@ -431,11 +432,12 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
             elev = float(getattr(sky_node, "sun_elevation", math.radians(45.0)))
             rot = float(getattr(sky_node, "sun_rotation", 0.0))
             cos_e = math.cos(elev)
-            sb = Vector((math.sin(rot) * cos_e, -math.cos(rot) * cos_e, math.sin(elev))).normalized()
+            # Blender Nishita/Single-Scattering azimuth: 0° = +Y (North), 90° = +X (East), 180° = -Y (South).
+            sb = Vector((math.sin(rot) * cos_e, math.cos(rot) * cos_e, math.sin(elev))).normalized()
             if sky_node.sky_type in ("PREETHAM", "HOSEK_WILKIE"):
                 sb = Vector(sky_node.sun_direction).normalized()
                 elev = math.asin(max(-1.0, min(1.0, float(sb.z))))
-                rot = math.atan2(float(sb.x), -float(sb.y))
+                rot = math.atan2(float(sb.x), float(sb.y))
             dir_e = b2e_vec(sb)
             eff_strength = float(bg_node.inputs["Strength"].default_value) * branch_w
             if img_branch is not None:

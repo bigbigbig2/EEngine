@@ -778,7 +778,8 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 
 const ATMOSPHERE_SUN_ANGULAR_RADIUS = 0.004675;
 const ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE = [98242.786222, 69954.398112, 66475.012354] as const;
-const ATMOSPHERE_LUMINANCE_SCALE = 0.000013207021769386792;
+/** Scale mapping photometric cd/m² / lux into EEngine's default EV100-normalized physical atmosphere units. */
+export const ATMOSPHERE_LUMINANCE_SCALE = 0.000013207021769386792;
 
 /**
  * Converts top-of-atmosphere spectral `sunIrradiance` into ground-level linear RGB

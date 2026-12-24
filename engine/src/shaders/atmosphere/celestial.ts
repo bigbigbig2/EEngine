@@ -43,9 +43,14 @@ fn atmosphere_sun_coverage(
 }
 
 fn atmosphere_solar_luminance(irradiance: vec3f) -> vec3f {
-  return irradiance / (3.141592653589793 *
-    ATMOSPHERE_SUN_ANGULAR_RADIUS * ATMOSPHERE_SUN_ANGULAR_RADIUS) *
-    vec3f(98242.786222, 69954.398112, 66475.012354) * ATMOSPHERE_LUMINANCE_SCALE;
+  // Cap to rgba16float finite max (65504) so SI-unit physical skies never inject +Inf on direct sun-disc pixels;
+  // default EV100-normalized irradiance (~27,850) stays bit-identical.
+  return min(
+    irradiance / (3.141592653589793 *
+      ATMOSPHERE_SUN_ANGULAR_RADIUS * ATMOSPHERE_SUN_ANGULAR_RADIUS) *
+      vec3f(98242.786222, 69954.398112, 66475.012354) * ATMOSPHERE_LUMINANCE_SCALE,
+    vec3f(65504.0)
+  );
 }
 
 // Full-resolution physical Mie inner solar corona (restores only the sharp 0.3-4 deg forward
