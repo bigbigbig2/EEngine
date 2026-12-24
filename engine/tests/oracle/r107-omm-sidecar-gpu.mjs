@@ -672,6 +672,134 @@ export async function runR107OmmSidecarGpu() {
       replacementProductEvidence.mismatches === 0,
       "Stale OMM after actual Product page installation: " + JSON.stringify(replacementProductEvidence));
 
+
+    // Actual ordinary same-Product fine-page streaming lifecycle. Use a dense runtime
+    // authored MASK panel to require multiple geometry pages, no synthetic keys or pages.
+    const side=192, vertices=(side+1)*(side+1);
+    const densePositions=new Float32Array(vertices*3), denseNormals=new Float32Array(vertices*3), denseUvs=new Float32Array(vertices*2);
+    const denseIndices=new Uint32Array(side*side*6);
+    for(let y=0;y<=side;y++)for(let x=0;x<=side;x++){
+      const i=y*(side+1)+x,u=x/side,v=y/side;
+      densePositions.set([2*u-1,2*v-1,0],i*3);denseNormals.set([0,0,1],i*3);denseUvs.set([u,v],i*2);
+    }
+    let di=0;
+    for(let y=0;y<side;y++)for(let x=0;x<side;x++){
+      const a=y*(side+1)+x,b=a+side+1;
+      denseIndices.set([a,a+1,b+1,a,b+1,b],di);di+=6;
+    }
+    const denseGeometry=new Geometry({sourceId:"r113-same-product-streaming",indices:denseIndices,attributes:[
+      {semantic:"position",data:densePositions,componentCount:3},
+      {semantic:"normal",data:denseNormals,componentCount:3},
+      {semantic:"uv0",data:denseUvs,componentCount:2}
+    ]});
+    denseGeometry.opacityMicromap=withOpacityMicromapBinding(buildSparseOpacityMicromapN3({
+      indices:denseIndices,uvs:denseUvs,alphaSource:{width:16,height:16,data:dummyRgba,stride:4,alphaOffset:3},alphaCutoff:0.5
+    }),{sourceKind:"runtime-importer",sourceTriangleCount:denseIndices.length/3,alphaCutoff:0.5});
+    gateMesh.geometry=denseGeometry;
+    await renderer.prepare(gateScene);
+    let streamedBefore=null;
+    const streamBeforeDeadline=performance.now()+90000;
+    while(performance.now()<streamBeforeDeadline){
+      await drawN(gateView,2);
+      const world=renderer.worldStates.get(gateScene),gen=world?.worldQuery?.generation;
+      const runtime=renderer.graphics.render_world.runtime(gateScene);
+      const map=runtime?.swOmmBySlot;
+      if(!gen||gen.tier!=="fine"||!gen.query.shadowInlineReady||map?.size!==1)continue;
+      const [slot,omm]=[...map][0];
+      if(omm.triangleCount!==denseIndices.length/3)continue;
+      const key=[omm.binding.productTableSlot,omm.binding.productGeneration,omm.binding.geometryIndex];
+      const ordinal=gen.source.physicalSlots.indexOf(slot);
+      if(ordinal<0||key.some((v,i)=>v!==gen.source.geometryKeys[ordinal*3+i]))continue;
+      const product=gen.products?.find(p=>p.productTableSlot===key[0]&&p.productGeneration===key[1]);
+      if(!product)continue;
+      const count=product.descriptor.pageRecords.byteLength/32;
+      const queryPages=pagesFor(gen,key);
+      const finePages=queryPages.filter(p=>!product.pagePinned(p.pageId)&&product.pageLocation(p.pageId));
+      if(count<=1||finePages.length===0)continue;
+      streamedBefore={world,gen,runtime,map,slot,omm,key,product,count,queryPages,finePages};
+      break;
+    }
+    check(streamedBefore!==null,"R1.13 same-Product fixture requires active verified OMM and real nonpinned fine query pages");
+    const beforeStreamTrace=await traceAndClassify(streamedBefore.world,undefined);
+    const savedShadows=renderer.shadowVisibilityEnabled,savedGi=renderer.globalIlluminationSettings.enabled;
+    const oldEvicted=streamedBefore.product.evidence().evictedPages;
+    let selectedPage=null,removedObserved=false,afterRetire=null;
+    try {
+      // Ordinary owner demand retirement lets immutable query-page readers release behind
+      // their actual fence; the scene instance, geometry product and material stay attached.
+      renderer.setGlobalIlluminationSettings({enabled:false});
+      renderer.shadowVisibilityEnabled=false;
+      const retireDeadline=performance.now()+45000;
+      while(performance.now()<retireDeadline){
+        await drawN(gateView,2);
+        if(renderer.worldStates.get(gateScene)?.worldQuery===null&&streamedBefore.product.evidence().queryPages===0)break;
+      }
+      check(renderer.worldStates.get(gateScene)?.worldQuery===null&&streamedBefore.product.evidence().queryPages===0,
+        "R1.13 actual owner must release query leases before normal physical page reclaim");
+      const streaming=renderer._modelResidency?.streaming;
+      check(!!streaming,"R1.13 requires the actual renderer geometry stream owner");
+      const candidates=streamedBefore.product.replacementCandidates(renderer.frame_count)
+        .filter(p=>streamedBefore.finePages.some(f=>f.pageId===p.pageId));
+      // Prefer the ordinary eviction policy's eligible page; an explicit retirePages request
+      // still uses the production readiness gate and next normal frame revocation.
+      const pageId=candidates[0]?.pageId??streamedBefore.finePages[0].pageId;
+      const loc=streamedBefore.product.pageLocation(pageId);
+      check(loc!==undefined&&!streamedBefore.product.pagePinned(pageId),"R1.13 must choose a real resident nonpinned page");
+      selectedPage={pageId,old:{descriptorGeneration:loc.descriptorGeneration??null,bankIndex:loc.bankIndex,byteOffset:loc.byteOffset}};
+      streaming.retirePages([pageId],streamedBefore.product);
+      const revokeDeadline=performance.now()+45000;
+      while(performance.now()<revokeDeadline){
+        await drawN(gateView,1);
+        const state=streamedBefore.product.evidence(),l=streamedBefore.product.pageLocation(pageId);
+        if(l===undefined)removedObserved=true;
+        if(state.evictedPages>oldEvicted){
+          afterRetire={evictedPages:state.evictedPages,queryPages:state.queryPages,
+            location:l?{descriptorGeneration:l.descriptorGeneration??null,bankIndex:l.bankIndex,byteOffset:l.byteOffset}:null};
+          break;
+        }
+      }
+      check(afterRetire!==null,"R1.13 explicit ordinary streaming retire must physically reclaim the chosen fine page");
+    } finally {
+      renderer.setGlobalIlluminationSettings({enabled:savedGi});renderer.shadowVisibilityEnabled=savedShadows;
+    }
+    let streamedAfter=null;
+    const reloadDeadline=performance.now()+90000;
+    while(performance.now()<reloadDeadline){
+      await drawN(gateView,2);
+      const world=renderer.worldStates.get(gateScene),gen=world?.worldQuery?.generation;
+      const runtime=renderer.graphics.render_world.runtime(gateScene),map=runtime?.swOmmBySlot;
+      const loc=streamedBefore.product.pageLocation(selectedPage.pageId);
+      if(!loc||!gen||gen.tier!=="fine"||!gen.query.shadowInlineReady||map?.size!==1)continue;
+      const [slot,omm]=[...map][0],key=[omm.binding.productTableSlot,omm.binding.productGeneration,omm.binding.geometryIndex];
+      if(key.some((v,i)=>v!==streamedBefore.key[i]))continue;
+      const pages=pagesFor(gen,key);
+      if(!pages.some(p=>p.pageId===selectedPage.pageId))continue;
+      const now={descriptorGeneration:loc.descriptorGeneration??null,bankIndex:loc.bankIndex,byteOffset:loc.byteOffset};
+      if(now.descriptorGeneration===selectedPage.old.descriptorGeneration&&now.bankIndex===selectedPage.old.bankIndex&&now.byteOffset===selectedPage.old.byteOffset)continue;
+      streamedAfter={world,gen,runtime,map,slot,omm,key,pages,now};
+      break;
+    }
+    check(streamedAfter!==null,"R1.13 must observe the same Product key reloaded into a newly published physical page generation");
+    const postStreamTrace=await traceAndClassify(streamedAfter.world,undefined);
+    const streamOptics=streamedAfter.runtime.nativeMaterials?.publication?.shadowOpticsBuffer??null;
+    streamedAfter.world.worldQuery.syncShadowResources({swOmmBySlot:null,optics:streamOptics});
+    const postStreamExact=await traceAndClassify(streamedAfter.world,undefined);
+    // Old per-instance sidecar is still legitimate for identical original triangles/UVs,
+    // after its real page relocation; a fresh ordinal map is built from the current lease.
+    streamedAfter.world.worldQuery.syncShadowResources({swOmmBySlot:new Map([[streamedAfter.slot,streamedBefore.omm]]),optics:streamOptics});
+    const postStreamOldStamp=await traceAndClassify(streamedAfter.world,undefined);
+    const sameProductReloadEvidence={triangles:denseIndices.length/3,productPages:streamedBefore.count,
+      key:streamedAfter.key,oldQuerySerial:streamedBefore.gen.serial,newQuerySerial:streamedAfter.gen.serial,
+      oldSlot:streamedBefore.slot,newSlot:streamedAfter.slot,page:selectedPage,newPage:streamedAfter.now,removedObserved,
+      evictedDelta:afterRetire.evictedPages-oldEvicted,afterRetire,
+      beforeFast:fastCount(beforeStreamTrace),afterFast:fastCount(postStreamTrace),oldStampFast:fastCount(postStreamOldStamp),
+      beforeAfterMismatch:mismatches(beforeStreamTrace,postStreamTrace),afterExactMismatch:mismatches(postStreamTrace,postStreamExact),
+      oldStampExactMismatch:mismatches(postStreamOldStamp,postStreamExact),exactFast:fastCount(postStreamExact)};
+    check(sameProductReloadEvidence.beforeFast>0&&sameProductReloadEvidence.afterFast>0&&sameProductReloadEvidence.oldStampFast>0&&
+      sameProductReloadEvidence.evictedDelta>0&&sameProductReloadEvidence.beforeAfterMismatch===0&&
+      sameProductReloadEvidence.afterExactMismatch===0&&sameProductReloadEvidence.oldStampExactMismatch===0&&sameProductReloadEvidence.exactFast===0,
+      "R1.13 real ordinary same-Product reload parity "+JSON.stringify(sameProductReloadEvidence));
+
     // =========================================================================
     // 5. Real Browser HTTP Range-206 AssetReleaseScene Loader Rejections (5 negative releases)
     // =========================================================================
@@ -725,6 +853,7 @@ export async function runR107OmmSidecarGpu() {
       scenePublicationGateRejectedExpected: 4,
       sameMaterialEvidence,
       replacementProductEvidence,
+      sameProductReloadEvidence,
       loaderRejections,
       frameParity: {
         meanAbsRgb: Number(meanAbsRgb.toFixed(4)),
