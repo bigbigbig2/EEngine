@@ -9,6 +9,7 @@ import {
   SSSR_WORK_SURFACE_BYTES,
   SSSR_TRACE_RAYS_ARGS_OFFSET,
   REFL_RAY_ENTRY_BYTES,
+  REFL_SEC_DENOISE_ARGS_OFFSET,
   REFL_SECONDARY_PENDING
 } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { CLOSURE_PIXEL_FLAG_COAT } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
@@ -383,6 +384,8 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
 
   try {
     if (secondaryCliff) {
+      // The test must exercise the downstream filter even when background compilation loses the race.
+      await Promise.all([1, 2, 3].map((level) => runtime.compileStage(`secAtrous${level}`)));
       const width = 1280;
       const height = 720;
       const tilesX = width / 16;
@@ -392,7 +395,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       for (const [candidates, placement] of [[899, "early"], [900, "early"], [901, "early"], [901, "late"]]) {
         runtime.invalidate();
         const phase = runtime.phase;
-        const tiles = new Set([targetTile]);
+        const tiles = new Set([targetTile, targetTile + 1]);
         for (let rank = 0; tiles.size < candidates; rank++) {
           tiles.add(placement === "early" ? rank : tileCount - 1 - rank);
         }
@@ -417,6 +420,23 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         const beginComputePass = encoder.beginComputePass;
         const batches = [];
         const primaryProducts = [];
+        const spatial = [];
+        const { secondaryLayout } = capacity;
+        const historyBytes = secondaryLayout.historyBankWords * 4;
+        const historyOffset = secondaryLayout.historyOffsetWords * 4 + frame.resolved.secMapBank * historyBytes;
+        const directionOffset = secondaryLayout.directionOffsetWords * 4;
+        // Known linear grey step at the shared edge; last stage must see it independently of
+        // actual tracing and of whether either tile happened to land in the tail batch.
+        const temporalInput = new Uint32Array(capacity.tracePixels);
+        const grey = (mantissa) => ((16 << 27) | (mantissa << 18) | (mantissa << 9) | mantissa) >>> 0;
+        for (let y = 0; y < capacity.traceHeight; y++) {
+          for (let x = 0; x < capacity.traceWidth; x++) {
+            const tile = Math.floor(y / 8) * tilesX + Math.floor(x / 8);
+            if (tiles.has(tile)) temporalInput[y * capacity.traceWidth + x] = grey(tile === targetTile + 1 ? 128 : 96);
+          }
+        }
+        const injectedHistory = makeBuffer("oracle/spatial input", historyBytes,
+          GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, temporalInput);
         const skyWords = Math.ceil(capacity.traceWidth / 4) * capacity.traceHeight;
         // The fixture can produce zero for miss-only pixels. Seed distinctly nonzero primary
         // products at this boundary so an unauthorized write of zero remains observable.
@@ -442,6 +462,16 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
               queue: readBuffer(this, rayAndMissBuf, capacity.rayQueueCapacity * REFL_RAY_ENTRY_BYTES)
             });
           }
+          if (descriptor?.label === "Refl/SecondarySpatialPolish") {
+            const base = frame.resolved.secondaryBase;
+            spatial.push({
+              pendingTailCount: primaryProducts.length,
+              requested: readBuffer(this, base, candidates * 4, secondaryLayout.secondaryTilesOffsetWords * 4),
+              args: readBuffer(this, frame.args, REFL_SEC_DENOISE_ARGS_OFFSET + 16),
+              temporal: readBuffer(this, base, historyBytes, historyOffset)
+            });
+            this.copyBufferToBuffer(injectedHistory, 0, base, historyOffset, historyBytes);
+          }
           if (descriptor?.label !== "Refl/SecondaryTemporalBatch") return beginComputePass.call(this, descriptor);
           this.copyBufferToBuffer(markers, 0, frame.statistics, 0, frame.statistics.size);
           this.copyBufferToBuffer(markers, 0, frame.resolved.secondaryBase, capacity.secondaryLayout.skyOffsetWords * 4, skyWords * 4);
@@ -454,7 +484,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
           };
           return pass;
         };
-        runtime.encode(encoder);
+        const resolved = runtime.encode(encoder);
         const secondaryRead = readBuffer(encoder, frame.resolved.secondaryBase);
         device.queue.submit([encoder.finish()]);
         const done = device.queue.onSubmittedWorkDone();
@@ -536,14 +566,38 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
           }
         }
         Object.assign(faults, { primaryStatisticsChanged: primaryWrites.statistics, primarySkyChanged: primaryWrites.sky });
-        evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetDirections, batches: batchCounts, faults });
+        check(spatial.length === 1 && resolved.secFiltered, "missing published secondary spatial product");
+        const [filter] = spatial;
+        check(filter.pendingTailCount === batches.length - 1, "spatial pass preceded temporal continuation");
+        const requested = new Uint32Array(await (await filter.requested)());
+        const args = new Uint32Array(await (await filter.args)()).slice(REFL_SEC_DENOISE_ARGS_OFFSET / 4);
+        check(args[3] === candidates && args[0] * args[1] >= candidates && args[2] === 1, "spatial dispatch missed requested tiles");
+        const requestedTiles = new Set();
+        for (const packed of requested) requestedTiles.add((packed >>> 16) * tilesX + (packed & 0xffff));
+        faults.spatialMissingTile = [...tiles].filter((tile) => !requestedTiles.has(tile)).length;
+        faults.spatialChangedHistory = 0;
+        faults.spatialCoverage = 0;
+        const actualTemporal = new Uint32Array(await (await filter.temporal)());
+        for (let i = 0; i < temporalInput.length; i++) {
+          faults.spatialChangedHistory += Number(temporalInput[i] !== product[historyOffset / 4 + i]);
+          faults.spatialCoverage += Number(Boolean(temporalInput[i]) !== Boolean(product[directionOffset / 4 + i]));
+        }
+        const interior = targetTraceY * capacity.traceWidth + targetTraceX;
+        const edge = interior + 7;
+        const filteredInterior = product[directionOffset / 4 + interior];
+        const filteredEdge = product[directionOffset / 4 + edge];
+        const decodeRed = (word) => (word & 511) * 2 ** ((word >>> 27) - 24);
+        faults.spatialIgnoredNeighbor = Number(!(decodeRed(filteredEdge) > decodeRed(filteredInterior)));
+        const targetTemporalHits = Array.from({ length: 64 }, (_, i) => actualTemporal[interior + (i & 7) + (i >>> 3) * capacity.traceWidth]).filter(Boolean).length;
+        evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetDirections, targetTemporalHits, filteredInterior, filteredEdge, batches: batchCounts, faults });
       }
       check(errors.length === 0, errors.join("; "));
       const firstDirections = evidence[0].targetDirections;
       const directionDrift = evidence.some((sample) => sample.targetDirections.some((direction, i) => direction !== firstDirections[i]));
-      if (directionDrift || evidence.some(({ missing, pending, faults }) =>
+      const spatialDrift = evidence.some((sample) => sample.filteredEdge !== evidence[0].filteredEdge || sample.filteredInterior !== evidence[0].filteredInterior);
+      if (directionDrift || spatialDrift || evidence.some(({ missing, pending, faults }) =>
         missing.length !== 0 || pending.length !== 0 || Object.values(faults).some(Boolean))) {
-        const error = new Error("Ray coverage, direction or primary write ownership failed at the production capacity cliff");
+        const error = new Error("Ray coverage or product ownership failed at the production capacity cliff");
         error.oracleSummary = { capacity: 900, evidence };
         throw error;
       }

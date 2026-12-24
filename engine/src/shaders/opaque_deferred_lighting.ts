@@ -4526,8 +4526,8 @@ fn main(
       let allow_coat = HAS_COAT_SSSR && ((l_flags & 1u) != 0u);
       let revert_c1 = (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-confidence-composite"]}u) != 0u;
       let trace_mode = (l_flags >> 2u) & 3u;
-      let sec_map_bank = (l_flags >> 4u) & 1u;
-      let sec_pool_bank = (l_flags >> 5u) & 1u;
+      let sec_history_bank = (l_flags >> 4u) & 1u;
+      let sec_filtered = ((l_flags >> 5u) & 1u) != 0u;
       let revert_sec_narrow = (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-secondary-consumer"]}u) != 0u;
       let revert_sec_fallback = (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-clearcoat-overflow-fallback"]}u) != 0u;
       let base_alpha = mat_roughness * mat_roughness;
@@ -4557,8 +4557,8 @@ fn main(
           // M4 dual-lobe clearcoat: consume temporal + 3-level A-Trous denoised secondary_base across full roughness range.
           if (HAS_COAT_SSSR && lighting_mode != 7u && select(base_alpha < max_alpha, mat_roughness < 0.22, revert_sec_narrow)) {
             let sec_base = select(
-              refl_secondary_read_base_bilinear(refl_work_coord, trace_mode, sec_map_bank, sec_pool_bank),
-              refl_secondary_read_base(refl_trace_coord, sec_map_bank, sec_pool_bank),
+              refl_secondary_read_base_bilinear(refl_work_coord, trace_mode, sec_history_bank, sec_filtered),
+              refl_secondary_read_base(refl_trace_coord, sec_history_bank, sec_filtered),
               (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-secondary-bilinear"]}u) != 0u
             );
             if (sec_base.a > 1.0e-3) {

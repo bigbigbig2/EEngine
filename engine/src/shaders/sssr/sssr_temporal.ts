@@ -1678,10 +1678,9 @@ fn main(
 
 /**
  * Scope 394B (`Refl/SecondaryAtrous` — Sparse 3-Level À-Trous for Clearcoat `secondary_base`, Task 5):
- *   - Runs strictly over `sec_denoise_args` (`counts[3]` active clearcoat tiles -> 0 workgroups if no clearcoat!).
- *   - L1 (`s=1`): `pool[w_bank]` -> `pool[r_bank]` (same `secondary_base` buffer, disjoint banks, `pool[w_bank]` untouched!).
- *   - L2 (`s=2`): `pool[r_bank]` -> `sec_scratch` (`hitWorkBuf`, 100% free after primary L3!).
- *   - L3 (`s=4`): `sec_scratch` -> `pool[r_bank]`! Pass 2B reads `map[w_bank]` + `pool[r_bank]`!
+ *   - All three levels run after the last batch over the complete requested-tile list.
+ *   - L1: current temporal bank -> first trace-sized scratch plane; L2: first -> second plane.
+ *   - L3: second scratch plane -> retired direction plane for Pass 2B. Temporal history is read-only.
  */
 export function reflSecondaryAtrousWgsl(level: 1 | 2 | 3): string {
   const stride = level === 1 ? 1 : level === 2 ? 2 : 4;
@@ -1704,28 +1703,20 @@ ${REFL_CHUNK_AND_QUEUE_WGSL}
 fn sec_read_at(
   txy: vec2i,
   tdims: vec2i,
-  tiles_x: u32,
-  tiles_total: u32,
-  max_sec: u32,
-  w_bank: u32,
-  read_bank: u32
+  w_bank: u32
 ) -> u32 {
   if (any(txy < vec2i(0)) || any(txy >= tdims)) {
     return REFL_RADIANCE_INVALID;
   }
   let uxy = vec2u(txy);
-  let tile_flat = (uxy.y >> 3u) * tiles_x + (uxy.x >> 3u);
-  let slot = secondary_base[4u + w_bank * tiles_total + tile_flat];
-  if (slot >= max_sec) {
-    return REFL_RADIANCE_INVALID;
-  }
-  let local_i = (uxy.y & 7u) * 8u + (uxy.x & 7u);
+  // Unrequested and invalid pixels are zero in the current temporal bank. Scratch is sparse,
+  // so test that bank before reading either scratch plane, even for cross-batch neighbors.
+  let temporal = secondary_base[refl_secondary_history_word(uxy, w_bank)];
+  if (temporal == REFL_RADIANCE_INVALID) { return REFL_RADIANCE_INVALID; }
   ${
-    level === 3
-      ? `let idx = slot * 64u + local_i;
-  return select(REFL_RADIANCE_INVALID, sec_scratch[idx], idx < arrayLength(&sec_scratch));`
-      : `let w = 4u + tiles_total * 2u + read_bank * max_sec * 64u + slot * 64u + local_i;
-  return select(REFL_RADIANCE_INVALID, secondary_base[w], w < arrayLength(&secondary_base));`
+    level === 1
+      ? "return temporal;"
+      : `return sec_scratch[refl_trace_index(uxy)${level === 3 ? " + u32(tdims.x * tdims.y)" : ""}];`
   }
 }
 
@@ -1733,52 +1724,27 @@ fn sec_read_at(
 fn main(
   @builtin(workgroup_id) group: vec3u,
   @builtin(num_workgroups) groups: vec3u,
-  @builtin(local_invocation_id) local_id: vec3u,
-  @builtin(local_invocation_index) lane: u32
+  @builtin(local_invocation_id) local_id: vec3u
 ) {
   let slot = group.y * groups.x + group.x;
   let sec_cnt = work_args.sec_denoise_args.w;
   let w_w = secondary_base[0];
   let w_h = secondary_base[1];
-  let tiles_x = secondary_base[2];
-  let max_sec = secondary_base[3];
-  if (slot >= sec_cnt || slot >= max_sec || w_w == 0u || w_h == 0u) {
+  if (slot >= sec_cnt || w_w == 0u || w_h == 0u) {
     return;
   }
-  let tiles_y = (w_h + 7u) >> 3u;
-  let tiles_total = max(tiles_x * tiles_y, 1u);
-  let sky_row_words = (w_w + 3u) >> 2u;
-  let list_off = 4u + tiles_total * 2u + max_sec * 128u + sky_row_words * w_h + slot;
-  if (list_off >= arrayLength(&secondary_base)) {
-    return;
-  }
-  let packed_tile = secondary_base[list_off];
+  let packed_tile = secondary_base[refl_secondary_tiles_offset_words() + slot];
   let tile_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
   let trace_xy = tile_xy * 8u + local_id.xy;
   let tdims = vec2i(i32(w_w), i32(w_h));
   let w_bank = refl_sec_write_bank();
-  let r_bank = 1u - w_bank;
-  let read_bank = ${level === 1 ? "w_bank" : "r_bank"};
-
-  let out_word_pool = 4u + tiles_total * 2u + r_bank * max_sec * 64u + slot * 64u + lane;
-  let out_word_scratch = slot * 64u + lane;
-
   if (any(vec2i(trace_xy) >= tdims)) {
-    ${
-      level === 2
-        ? `if (out_word_scratch < arrayLength(&sec_scratch)) { sec_scratch[out_word_scratch] = REFL_RADIANCE_INVALID; }`
-        : `if (out_word_pool < arrayLength(&secondary_base)) { secondary_base[out_word_pool] = REFL_RADIANCE_INVALID; }`
-    }
     return;
   }
 
-  let center_p = sec_read_at(vec2i(trace_xy), tdims, tiles_x, tiles_total, max_sec, w_bank, read_bank);
+  let center_p = sec_read_at(vec2i(trace_xy), tdims, w_bank);
   if (center_p == REFL_RADIANCE_INVALID) {
-    ${
-      level === 2
-        ? `if (out_word_scratch < arrayLength(&sec_scratch)) { sec_scratch[out_word_scratch] = REFL_RADIANCE_INVALID; }`
-        : `if (out_word_pool < arrayLength(&secondary_base)) { secondary_base[out_word_pool] = REFL_RADIANCE_INVALID; }`
-    }
+    ${level === 3 ? "secondary_base[refl_secondary_direction_word(trace_xy)] = REFL_RADIANCE_INVALID;" : ""}
     return;
   }
 
@@ -1812,7 +1778,7 @@ fn main(
         }
         let wx = select(0.25, 0.5, ox == 0);
         let n_txy = vec2i(trace_xy) + vec2i(ox * ${stride}, oy * ${stride});
-        let np = sec_read_at(n_txy, tdims, tiles_x, tiles_total, max_sec, w_bank, read_bank);
+        let np = sec_read_at(n_txy, tdims, w_bank);
         if (np == REFL_RADIANCE_INVALID) {
           continue;
         }
@@ -1854,13 +1820,9 @@ fn main(
   }
 
   ${
-    level === 2
-      ? `if (out_word_scratch < arrayLength(&sec_scratch)) { sec_scratch[out_word_scratch] = out_packed; }`
-      : `if (out_word_pool < arrayLength(&secondary_base)) {
-    secondary_base[out_word_pool] = out_packed;
-    let hist_word = refl_secondary_history_word(trace_xy, w_bank);
-    if (hist_word < arrayLength(&secondary_base)) { secondary_base[hist_word] = out_packed; }
-  }`
+    level === 3
+      ? "secondary_base[refl_secondary_direction_word(trace_xy)] = out_packed;"
+      : `sec_scratch[refl_trace_index(trace_xy)${level === 2 ? " + w_w * w_h" : ""}] = out_packed;`
   }
 }
 `;

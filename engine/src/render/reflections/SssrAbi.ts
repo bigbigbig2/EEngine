@@ -154,7 +154,7 @@ export interface HybridReflectionsSecondaryLayout {
   readonly skyOffsetWords: number;
   readonly directionOffsetWords: number;
   readonly candidateOffsetWords: number;
-  readonly pendingOffsetWords: number;
+  readonly secondaryTilesOffsetWords: number;
   readonly historyOffsetWords: number;
   readonly historyBankWords: number;
   readonly totalBytes: number;
@@ -168,10 +168,11 @@ export const REFL_SECONDARY_PENDING = 0x7ffffffe;
  *  - `[4 .. 4 + 2*mapBankWords - 1]`: two u32 tile-map banks. A value below maxSec is a slot.
  *    Inactive tiles, active tiles without a request, and pending secondary tiles have distinct sentinels.
  *  - `[poolOffsetWords .. skyOffsetWords - 1]`: 2 ping-pong banks of `64 u32/tile` packed `rgb9e5` (sentinel `0xffffffffu`)
- *    -> `bank[write]` holds untouched temporal history; `bank[read]` holds 3-level A-Trous denoised output for Pass 2B!
+ *    Batch-local direction/radiance workspace, indexed by the current tile map.
  *  - `[skyOffsetWords ..]`: 4-px packed `u8` `sky_frac` per trace pixel (`term_env_spec` vs `term_gi_spec` split),
- *    followed by one stable secondary direction per trace pixel, a bounded pending-tile queue, and two full
- *    per-trace-pixel history banks. The 900-slot pool remains a current-batch workspace. */
+ *    followed by one stable secondary direction and candidate per trace pixel, a list of all requested
+ *    tiles, and two full per-trace-pixel temporal history banks. After the final trace, the direction
+ *    plane becomes the spatial result consumed by Pass 2B. */
 export function planHybridReflectionsSecondaryLayout(
   tiles: number,
   workWidth: number,
@@ -192,12 +193,11 @@ export function planHybridReflectionsSecondaryLayout(
   const skyOffsetWords = poolOffsetWords + poolBankWords * 2;
   const skyRowWords = Math.max(1, Math.ceil(Math.max(1, workWidth) / 4));
   const skyWords = Math.max(1, skyRowWords * Math.max(1, workHeight));
-  // Tail list of active secondary tile (tile_x | tile_y<<16) for O(1) sparse 3-level A-Trous on secondary_base.
-  const directionOffsetWords = skyOffsetWords + skyWords + maxSecondaryTiles;
+  const directionOffsetWords = skyOffsetWords + skyWords;
   const tracePixels = Math.max(1, workWidth * workHeight);
   const candidateOffsetWords = directionOffsetWords + tracePixels;
-  const pendingOffsetWords = candidateOffsetWords + tracePixels;
-  const historyOffsetWords = pendingOffsetWords + safeTiles;
+  const secondaryTilesOffsetWords = candidateOffsetWords + tracePixels;
+  const historyOffsetWords = secondaryTilesOffsetWords + safeTiles;
   const historyBankWords = tracePixels;
   const totalBytes = (historyOffsetWords + historyBankWords * 2) * 4;
   return Object.freeze({
@@ -209,7 +209,7 @@ export function planHybridReflectionsSecondaryLayout(
     skyOffsetWords,
     directionOffsetWords,
     candidateOffsetWords,
-    pendingOffsetWords,
+    secondaryTilesOffsetWords,
     historyOffsetWords,
     historyBankWords,
     totalBytes
@@ -230,10 +230,10 @@ fn refl_secondary_sky_offset_words() -> u32 {
 
 fn refl_secondary_direction_offset_words() -> u32 {
   let sky_row_words = (${bufName}[0] + 3u) >> 2u;
-  return refl_secondary_sky_offset_words() + sky_row_words * ${bufName}[1] + ${bufName}[3];
+  return refl_secondary_sky_offset_words() + sky_row_words * ${bufName}[1];
 }
 
-fn refl_secondary_pending_offset_words() -> u32 {
+fn refl_secondary_tiles_offset_words() -> u32 {
   let trace_pixels = max(${bufName}[0] * ${bufName}[1], 1u);
   return refl_secondary_direction_offset_words() + trace_pixels * 2u;
 }
@@ -245,7 +245,7 @@ fn refl_secondary_candidate_word(trace_coord: vec2u) -> u32 {
 
 fn refl_secondary_history_offset_words(bank: u32) -> u32 {
   let trace_pixels = max(${bufName}[0] * ${bufName}[1], 1u);
-  return refl_secondary_pending_offset_words() +
+  return refl_secondary_tiles_offset_words() +
     max(${bufName}[2] * ((${bufName}[1] + 7u) >> 3u), 1u) + bank * trace_pixels;
 }
 
@@ -268,8 +268,8 @@ fn refl_secondary_read_slot(
 
 fn refl_secondary_read_base(
   trace_coord: vec2u,
-  map_bank: u32,
-  pool_bank: u32
+  history_bank: u32,
+  filtered: bool
 ) -> vec4f {
   let work_w = ${bufName}[0];
   let work_h = ${bufName}[1];
@@ -279,11 +279,11 @@ fn refl_secondary_read_base(
     return vec4f(0.0);
   }
   let c = min(trace_coord, vec2u(work_w - 1u, work_h - 1u));
-  let history_word = refl_secondary_history_word(c, pool_bank & 1u);
-  if (history_word >= arrayLength(&${bufName})) {
+  let result_word = select(refl_secondary_history_word(c, history_bank & 1u), refl_secondary_direction_word(c), filtered);
+  if (result_word >= arrayLength(&${bufName})) {
     return vec4f(0.0);
   }
-  let packed = ${bufName}[history_word];
+  let packed = ${bufName}[result_word];
   if (packed == ${REFL_RADIANCE_INVALID_U32}u) {
     return vec4f(0.0);
   }
@@ -293,11 +293,11 @@ fn refl_secondary_read_base(
 fn refl_secondary_read_base_bilinear(
   work_coord: vec2u,
   trace_mode: u32,
-  map_bank: u32,
-  pool_bank: u32
+  history_bank: u32,
+  filtered: bool
 ) -> vec4f {
   if (trace_mode == 0u) {
-    return refl_secondary_read_base(work_coord, map_bank, pool_bank);
+    return refl_secondary_read_base(work_coord, history_bank, filtered);
   }
   let work_w = ${bufName}[0];
   let work_h = ${bufName}[1];
@@ -313,10 +313,10 @@ fn refl_secondary_read_base_bilinear(
   let c10 = vec2u(clamp(t0 + vec2i(1, 0), vec2i(0), tmax));
   let c01 = vec2u(clamp(t0 + vec2i(0, 1), vec2i(0), tmax));
   let c11 = vec2u(clamp(t0 + vec2i(1, 1), vec2i(0), tmax));
-  let s00 = refl_secondary_read_base(c00, map_bank, pool_bank);
-  let s10 = refl_secondary_read_base(c10, map_bank, pool_bank);
-  let s01 = refl_secondary_read_base(c01, map_bank, pool_bank);
-  let s11 = refl_secondary_read_base(c11, map_bank, pool_bank);
+  let s00 = refl_secondary_read_base(c00, history_bank, filtered);
+  let s10 = refl_secondary_read_base(c10, history_bank, filtered);
+  let s01 = refl_secondary_read_base(c01, history_bank, filtered);
+  let s11 = refl_secondary_read_base(c11, history_bank, filtered);
   let w00 = (1.0 - f.x) * (1.0 - f.y) * s00.a;
   let w10 = f.x * (1.0 - f.y) * s10.a;
   let w01 = (1.0 - f.x) * f.y * s01.a;
@@ -609,6 +609,7 @@ export function planSssrCapacity(
     Math.ceil(width / 8) > groupLimit ||
     Math.ceil(height / 8) > groupLimit ||
     Math.ceil(rayQueueCapacity / 64) > groupLimit * groupLimit ||
+    traceTiles > groupLimit * groupLimit ||
     groupLimit < Math.ceil(REFL_HITLIGHT_CHUNK_SIZE / 32)
   ) {
     throw new RangeError("SSSR dispatch exceeds two-dimensional capacity");

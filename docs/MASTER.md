@@ -34,7 +34,8 @@ R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡�
 - **旧收据的覆盖范围**。`.local/validation/R0.28/sssr-secondary-cliff.json` 保存 899、900 和两组 901 的申请统计与目标方向，四组均为相位 0。探针将首末采样的 `raw_and_aux` 第 9 位做并集，末次采样已可能取到着色后的距离位。收据只能用于定位，无法签实际射线数、逐批守恒、命中、写回与合成。见 [cliff 探针](../engine/tests/oracle/sssr-algorithm-gpu.mjs)和[着色后的 aux 布局](../engine/src/shaders/sssr/sssr_common.ts)。
 - **队列反例与修复证据**（`e0df3f76`）。按每批 Scatter 后的有效长度直接读射线。`queue-before-fix.json` 的两组 901 各有 67 次 bin 或位址检查失败。Prepare 和 Scatter 改用持久候选的 bin、sub，且续批不写主瓣；`queue-after-fix.json` 的四组均无遗漏、重复、sub/bin 漂移或主瓣混入，两组 901 尾批各有 64 条独立射线。两份原件在 `.local/validation/R0.28/`，均为相位 0；不签最终写回或整卡。
 - **主瓣写域反例与修复证据**。`primary-write-domain-before.json` 在续批入口预填并核对非零标记，两组 901 各改写 32 个主瓣统计字及 16 个天空占比字，899/900 对照均为零。`primary-write-domain-after.json` 在首批独占上述写回后，四组改写均为零，尾批射线仍各 64 条。第一次未预填的 `primary-products-before.json` 不能区分零覆盖零。
-- **下一次施工验证**。继续核副瓣 hit metadata 与时间历史的真实读者，以及相邻 tile 跨批时空间滤波的写域、对照值与最终合成。覆盖非零提交相位、空帧、尾批和 VT 未就绪；带历史跑变化帧，比较当前帧与重开。
+- **副瓣空间滤波反例与修复证据**。`secondary-spatial-before.json` 的两组 901 都显示实际续批 tile 与滤波读取的 tile 不同。改为全列表在续批结束后统一滤波；`secondary-spatial-after.json` 的固定灰阶输入覆盖完整申请集合、边缘读到邻 tile、四组结果逐字一致，且 temporal bank 没有一字被改。原夹具目标副瓣真实命中数为零，当前证据只签滤波域与历史分离，不签真实窄亮带及生产合成。
+- **下一次施工验证**。继续核副瓣 hit metadata 与时间历史的真实读者。用有已知命中的非共面窄亮带锁定真实副瓣输入、跨批邻域和最终合成。覆盖非零提交相位、空帧和 VT 未就绪；带历史跑变化帧，比较当前帧与重开。
 - **关闭态与成本缺证**。H/M7 先遇到已退役的 ShadeScreen 名称断言，临时调整后仍报关闭时图包含 sssr。后续按实际 pass、资源和 fence 归因。`c62e6d51e` 的 1080p low-rate 合同里，计划 `ownedBytes` 从 39,403,524 B 增至 47,730,564 B，约增 21.1%。批次参数的实际分配还须和容量账对齐，之后测无溢出帧的编排成本与同时驻留峰值。 [容量合同](../engine/tests/contract/sssr.test.mjs)
 
 ## 可复用证据入口

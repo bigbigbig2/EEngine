@@ -112,7 +112,7 @@ export interface HybridReflectionsResolvedProduct {
   readonly rate: 1 | 2 | 4;
   readonly traceMode: ReflTraceMode;
   readonly secMapBank: 0 | 1;
-  readonly secPoolBank: 0 | 1;
+  readonly secFiltered: boolean;
   readonly maxAlpha: number;
   readonly strength: number;
   readonly allowCoat: boolean;
@@ -277,7 +277,7 @@ interface PendingFrame {
   encoded: boolean;
   attached: boolean;
   outRadiance?: GPUTexture;
-  secPoolBank?: 0 | 1;
+  secFiltered?: boolean;
   command?: GPUCommandContext;
 }
 
@@ -2487,8 +2487,6 @@ export class HybridReflectionsRuntime {
     const secAtrous2Pipe = this.programs.pipelines.secAtrous2;
     const secAtrous3Pipe = this.programs.pipelines.secAtrous3;
     let outRadiance = set.radiance[write];
-    let secPoolBank: 0 | 1 = write;
-    let secAtrousG0: GPUBindGroup | null = null;
     const runAtrous =
       !captureAmortizationOff("revert.refl-spatial-polish") &&
       atrous1Pipe !== undefined &&
@@ -2577,34 +2575,6 @@ export class HybridReflectionsRuntime {
       polishPass.setBindGroup(1, atrousL3G1);
       polishPass.dispatchWorkgroupsIndirect(set.l23Args, 0);
 
-      if (!pending.revertAtrousClearcoat && secAtrous1Pipe && secAtrous2Pipe && secAtrous3Pipe) {
-        const secG0 = this.groups.create(this.device, {
-          layout: this.programs.secAtrousG0Layout,
-          entries: [
-            { binding: 0, resource: { buffer: set.uniform } },
-            { binding: 1, resource: { buffer: set.args } },
-            { binding: 2, resource: { buffer: input.currentExposure, size: 4 } },
-            { binding: 3, resource: this.view(input.depth) },
-            { binding: 4, resource: this.view(input.gbufRt1) },
-            { binding: 5, resource: this.view(input.gbufRt2) },
-            { binding: 6, resource: { buffer: set.secondaryBase } },
-            { binding: 7, resource: { buffer: set.hitWorkBuf } }
-          ]
-        });
-        secAtrousG0 = secG0;
-        polishPass.setPipeline(secAtrous1Pipe);
-        polishPass.setBindGroup(0, secG0);
-        polishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
-
-        polishPass.setPipeline(secAtrous2Pipe);
-        polishPass.setBindGroup(0, secG0);
-        polishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
-
-        polishPass.setPipeline(secAtrous3Pipe);
-        polishPass.setBindGroup(0, secG0);
-        polishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
-        secPoolBank = this.readIndex;
-      }
       polishPass.end();
       outRadiance = set.radiance[this.readIndex];
     }
@@ -2644,24 +2614,37 @@ export class HybridReflectionsRuntime {
       secondaryDenoisePass.dispatchWorkgroupsIndirect(set.args, SSSR_SPARSE_DENOISE_ARGS_OFFSET);
       secondaryDenoisePass.end();
 
-      if (secAtrousG0 && secAtrous1Pipe && secAtrous2Pipe && secAtrous3Pipe) {
-        const secondaryPolishPass = beginNativeComputePass(encoder, 394, { label: "Refl/SecondarySpatialBatch" });
-        secondaryPolishPass.setPipeline(secAtrous1Pipe);
-        secondaryPolishPass.setBindGroup(0, secAtrousG0);
-        secondaryPolishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
-        secondaryPolishPass.setPipeline(secAtrous2Pipe);
-        secondaryPolishPass.setBindGroup(0, secAtrousG0);
-        secondaryPolishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
-        secondaryPolishPass.setPipeline(secAtrous3Pipe);
-        secondaryPolishPass.setBindGroup(0, secAtrousG0);
-        secondaryPolishPass.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
-        secondaryPolishPass.end();
-      }
     }
-    secPoolBank = write;
+
+    let secFiltered = false;
+    if (input.allowCoat && runAtrous && !pending.revertAtrousClearcoat && secAtrous1Pipe && secAtrous2Pipe && secAtrous3Pipe) {
+      // All ray consumers are finished. hitWorkBuf has at least 8 bytes per trace pixel for
+      // two distinct u32 filter planes, and L3 publishes into the retired direction plane.
+      const secG0 = this.groups.create(this.device, {
+        layout: this.programs.secAtrousG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.args } },
+          { binding: 2, resource: { buffer: input.currentExposure, size: 4 } },
+          { binding: 3, resource: this.view(input.depth) },
+          { binding: 4, resource: this.view(input.gbufRt1) },
+          { binding: 5, resource: this.view(input.gbufRt2) },
+          { binding: 6, resource: { buffer: set.secondaryBase } },
+          { binding: 7, resource: { buffer: set.hitWorkBuf } }
+        ]
+      });
+      const secondaryPolish = beginNativeComputePass(encoder, 394, { label: "Refl/SecondarySpatialPolish" });
+      secondaryPolish.setBindGroup(0, secG0);
+      for (const pipe of [secAtrous1Pipe, secAtrous2Pipe, secAtrous3Pipe]) {
+        secondaryPolish.setPipeline(pipe);
+        secondaryPolish.dispatchWorkgroupsIndirect(set.args, REFL_SEC_DENOISE_ARGS_OFFSET);
+      }
+      secondaryPolish.end();
+      secFiltered = true;
+    }
 
     pending.outRadiance = outRadiance;
-    pending.secPoolBank = secPoolBank;
+    pending.secFiltered = secFiltered;
     pending.encoded = true;
     return {
       radiance: outRadiance,
@@ -2673,7 +2656,7 @@ export class HybridReflectionsRuntime {
       rate: set.capacity.rate,
       traceMode: set.capacity.traceMode,
       secMapBank: write,
-      secPoolBank,
+      secFiltered,
       maxAlpha,
       strength,
       allowCoat: input.allowCoat,
@@ -2809,7 +2792,7 @@ export class HybridReflectionsRuntime {
     const { set, write, maxAlpha, strength, input } = pending;
     const radiance = set.radiance[write];
     const resolvedRadiance = pending.outRadiance ?? radiance;
-    const secPoolBank = pending.secPoolBank ?? write;
+    const secFiltered = pending.secFiltered ?? false;
     return {
       radiance,
       virtualMotion: set.virtualMotion,
@@ -2833,7 +2816,7 @@ export class HybridReflectionsRuntime {
         rate: set.capacity.rate,
         traceMode: set.capacity.traceMode,
         secMapBank: write,
-        secPoolBank,
+        secFiltered,
         maxAlpha,
         strength,
         allowCoat: input.allowCoat,

@@ -4327,7 +4327,7 @@ export class OpaqueDeferredLightingPass {
           refl.compositeDiagnosticBits |
           ((refl.traceMode & 3) << 2) |
           ((refl.secMapBank & 1) << 4) |
-          ((refl.secPoolBank & 1) << 5) |
+          (Number(refl.secFiltered) << 5) |
           (((refl.frameTag ?? 0) & 0xfff) << 16)) >>>
         0;
       this.paramsUints[1] = refl.rate;

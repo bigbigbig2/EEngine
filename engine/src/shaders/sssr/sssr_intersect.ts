@@ -459,22 +459,14 @@ fn main(
         var sec_slot = ${REFL_SECONDARY_NOT_REQUESTED}u;
         if (atomicLoad(&wg_tile_dual_sharp) != 0u) {
           let claimed = atomicAdd(&counts[3], 1u);
+          if (claimed < tiles_total) {
+            secondary_base[refl_secondary_tiles_offset_words() + claimed] = (group.x & 0xffffu) | ((group.y & 0xffffu) << 16u);
+          }
           if (claimed < max_sec) {
             sec_slot = claimed;
             atomicAdd(&counts[393u], 1u);
-            let sky_row_words = (secondary_base[0] + 3u) >> 2u;
-            let sky_words = sky_row_words * secondary_base[1];
-            let list_off = 4u + tiles_total * 2u + max_sec * 128u + sky_words + claimed;
-            if (list_off < arrayLength(&secondary_base)) {
-              secondary_base[list_off] = (group.x & 0xffffu) | ((group.y & 0xffffu) << 16u);
-            }
           } else {
             sec_slot = ${REFL_SECONDARY_PENDING}u;
-            let pending_idx = atomicAdd(&counts[392u], 1u);
-            let pending_off = refl_secondary_pending_offset_words();
-            if (pending_idx < tiles_total && pending_off + pending_idx < arrayLength(&secondary_base)) {
-              secondary_base[pending_off + pending_idx] = (group.x & 0xffffu) | ((group.y & 0xffffu) << 16u);
-            }
           }
         }
         secondary_base[4u + w_bank * tiles_total + tile_idx] = sec_slot;
@@ -650,7 +642,7 @@ fn main(@builtin(local_invocation_index) lane: u32) {
     args.compact_args = vec4u(0u);
     args.world_shade_args = vec4u(0u);
     args.reserved_args = vec4u(0u);
-    let sec_tiles = counts[393];
+    let sec_tiles = counts[3];
     let st_x = min(sec_tiles, max_x);
     let st_y = select(0u, (sec_tiles + max(st_x, 1u) - 1u) / max(st_x, 1u), sec_tiles != 0u);
     args.sec_denoise_args = vec4u(st_x, st_y, select(0u, 1u, sec_tiles != 0u), sec_tiles);
@@ -690,17 +682,16 @@ fn main(
   let tiles_x = secondary_base[2];
   let tiles_y = (secondary_base[1] + 7u) >> 3u;
   let tiles_total = max(tiles_x * tiles_y, 1u);
-  let pending_count = atomicLoad(&counts[392u]);
+  let requested_count = atomicLoad(&counts[3]);
   let batch_index = secondary_batch_index;
-  let batch_start = batch_index * max_sec;
-  let batch_count = select(0u, min(max_sec, pending_count - batch_start), batch_start < pending_count);
+  let batch_start = (batch_index + 1u) * max_sec;
+  let batch_count = select(0u, min(max_sec, requested_count - batch_start), batch_start < requested_count);
   let batch_slot = group.x;
   if (batch_slot >= batch_count) {
     return;
   }
 
-  let pending_off = refl_secondary_pending_offset_words();
-  let packed_tile = secondary_base[pending_off + batch_start + batch_slot];
+  let packed_tile = secondary_base[refl_secondary_tiles_offset_words() + batch_start + batch_slot];
   let tile_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
   let tile_flat = tile_xy.y * tiles_x + tile_xy.x;
   let w_bank = refl_secondary_write_bank_local();
