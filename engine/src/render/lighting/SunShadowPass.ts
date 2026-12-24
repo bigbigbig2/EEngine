@@ -203,6 +203,7 @@ export class SunShadowPass {
   /** R2.10/R2.11/R2.12 diagnostic switches (default false; 0 B and 0 runtime overhead when false). */
   public certAuditForceTrace = false;
   public disableTileEvidence = false;
+  public disableHardHistoryForAudit = false; // isolates R2.12, not Stage1/2 certificates
   public traceAuditEnabled = false;
   /** Explicit cold per-pixel certificate receipts; no extra production storage. */
   public certPixelAuditEnabled=false;
@@ -1531,6 +1532,7 @@ export class SunShadowPass {
         hasUnbackedAlpha,
         certAuditForceTrace: this.certAuditForceTrace,
         disableTileEvidence: this.disableTileEvidence,
+        disableHardHistoryForAudit: this.disableHardHistoryForAudit,
         alphaTilesPerBatch: useAlphaBatch ? alphaSource!.batch.capacity / 64 : 0,
         dispatchLimit
       },

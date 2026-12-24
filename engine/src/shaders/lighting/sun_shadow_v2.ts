@@ -88,7 +88,8 @@ export const SUN_SHADOW_V2_FLAGS = Object.freeze({
   certAuditForceTrace: 1 << 19,
   disableTileEvidence: 1 << 20,
   transparentPending:1<<21,
-  opticsChanged:1<<22
+  opticsChanged:1<<22,
+  disableHardHistoryAudit:1<<23
 } as const);
 
 /** R2.10 explicit 8x8 tile solar shadow certificate ABI (`16 B / tile`: state/reasons, blocker [min,max] m, receiver span m). */
@@ -232,6 +233,7 @@ export interface SunShadowV2ParamsInput {
   readonly certAuditForceTrace?: boolean;
   /** R2.10 ABBA isolation switch: skips writing TileEvidence to measure its isolated generation cost. */
   readonly disableTileEvidence?: boolean;
+  readonly disableHardHistoryForAudit?: boolean;
   /** Actual device per-dimension indirect dispatch bound (diagnostic lower limit may be used). */
   readonly dispatchLimit?: number;
 }
@@ -328,6 +330,7 @@ export function packSunShadowV2Params(
   if (input.certAuditForceTrace) {
     flags |= SUN_SHADOW_V2_FLAGS.certAuditForceTrace;
   }
+  if (input.disableHardHistoryForAudit) flags |= SUN_SHADOW_V2_FLAGS.disableHardHistoryAudit;
   if (input.disableTileEvidence) {
     flags |= SUN_SHADOW_V2_FLAGS.disableTileEvidence;
   }
@@ -565,6 +568,7 @@ const SUN_FLAG_MOVING_BOUNDED: u32 = ${SUN_SHADOW_V2_FLAGS.hasMovingBounds}u;
 const SUN_FLAG_HAS_ALPHA_TESTED: u32 = ${SUN_SHADOW_V2_FLAGS.hasAlphaTested}u;
 const SUN_FLAG_HAS_UNBACKED_ALPHA: u32 = ${SUN_SHADOW_V2_FLAGS.hasUnbackedAlpha}u;
 const SUN_FLAG_CERT_AUDIT_FORCE_TRACE: u32 = ${SUN_SHADOW_V2_FLAGS.certAuditForceTrace}u;
+const SUN_FLAG_DISABLE_HARD_HISTORY_AUDIT:u32=${SUN_SHADOW_V2_FLAGS.disableHardHistoryAudit}u;
 const SUN_FLAG_DISABLE_TILE_EVIDENCE: u32 = ${SUN_SHADOW_V2_FLAGS.disableTileEvidence}u;
 const SUN_NO_HIT_DIST: f32 = 65000.0;
 
@@ -1858,6 +1862,7 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   atomicAdd(&trace_audit[2], shi_audit_tlas);
   atomicAdd(&trace_audit[3], shi_audit_blas);
   atomicAdd(&trace_audit[4], shi_audit_tris);
+  atomicAdd(&trace_audit[15], shi_audit_replays);
   atomicMax(&trace_audit[5], shi_audit_tris);
   atomicAdd(&trace_audit[${transmissive ? 7 : 6}], 1u);
   if (
@@ -2248,7 +2253,7 @@ fn main(
       //   fast_mode == 2: 3x3-interior certified ALL_DARK (0 reads, writes TileEvidence minBlockerM).
       //   fast_mode == 3: 1-tile ALL_DARK halo next to a penumbra tile (1 coalesced raw_vis_dist read to preserve
       //                   exact per-pixel blocker_dist for adjacent DilateAndPyr0 halo with 0 seams).
-      if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u) {
+      if ((flags & (SUN_FLAG_DISABLE_TILE_EVIDENCE | SUN_FLAG_DISABLE_HARD_HISTORY_AUDIT)) == 0u) {
         let hc = sun_s0_hard_cls(s0_center);
         if (hc == 1u) {
           fast_mode = 1u;

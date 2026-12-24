@@ -1689,6 +1689,26 @@ entry: "runPineMaterialGpu",
       "M3 Bend Studio wavefront screen-space contact shadows proof: sub-VSM-texel crisp contact shadows on ground & grass, zero false striations on open sunlit surfaces, zero screen-border artifacts, and off-screen + on-screen sun stability."
   }),
   Object.freeze({
+    name: "r219-real-wind-full-gi",
+    file: "engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs",
+    entry: "runR219WindFullGiGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1","timestamp-query"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 240000,
+    description: "Real WPO same scene with soft production Sun/SIGMA and temporal view; GI off/on, real mask and separate ordinary/work capture."
+  }),
+  Object.freeze({
+    name: "r219-real-wind-gi",
+    file: "engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs",
+    entry: "runR219WindGiGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1","timestamp-query"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 240000,
+    description: "Same real WPO trees GI off/on with actual same-receiver deferred sun mask, original overlay gates, ordinary hardware timing and separate work receipts."
+  }),
+  Object.freeze({
     name: "vsm-foliage-static-dynamic",
     file: "engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs",
     entry: "runVsmFoliageStaticDynamicGpu",

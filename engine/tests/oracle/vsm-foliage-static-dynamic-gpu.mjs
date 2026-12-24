@@ -1,3 +1,6 @@
+import {setSunShadowAuditCapture} from "../../.test-dist/devtools/LightingTermsCapture.js";
+import {prepareRendererProfile} from "../../.test-dist/devtools/RendererInstrumentation.js";
+import {gpuFrameIntervals} from "../../.test-dist/devtools/FrameQueries.js";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -103,6 +106,10 @@ async function readVsmStatus(device, renderer) {
     await staging.mapAsync(GPUMapMode.READ);
     const words = new Uint32Array(staging.getMappedRange().slice(0));
     staging.unmap();
+    const debtStaging=device.createBuffer({size:64,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const debtCmd=device.createCommandEncoder();debtCmd.copyBufferToBuffer(diag.debt.buffer,0,debtStaging,0,64);device.queue.submit([debtCmd.finish()]);
+    await debtStaging.mapAsync(GPUMapMode.READ);const debtWords=new Uint32Array(debtStaging.getMappedRange().slice(0));debtStaging.unmap();debtStaging.destroy();
+    const debt={pending:debtWords[diag.debt.pendingByteOffset/4],sampledMissing:debtWords[diag.debt.sampledMissingByteOffset/4],sampledUnresolved:debtWords[diag.debt.sampledUnresolvedByteOffset/4]};
     return {
       failure: words[0],
       dirtyCount: words[5],
@@ -114,7 +121,8 @@ async function readVsmStatus(device, renderer) {
       dynamicOnlyPages: words[15],
       staticTriangles: words[16],
       dynamicTriangles: words[17],
-      staticAtlasBytes: diag.staticAtlasBytes
+      staticAtlasBytes: diag.staticAtlasBytes,
+      debt
     };
   } finally {
     staging.destroy();
@@ -169,7 +177,7 @@ function regionDiff(a, b, width, x0, y0, x1, y1) {
   return { changedPx, maxDelta, meanDelta: sumDelta / Math.max(1, count), count };
 }
 
-export async function runVsmFoliageStaticDynamicGpu() {
+export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=false,fullFilter=false}={}) {
   const W = 512;
   const H = 384;
   const errors = [];
@@ -183,17 +191,17 @@ export async function runVsmFoliageStaticDynamicGpu() {
     enablePhysicalEnvironment: true,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    globalIllumination: { enabled: false }
+    globalIllumination: { enabled: giEnabled }
   });
   const context = new OffscreenCanvas(W, H).getContext("webgpu");
   await renderer.initialize({ context });
   renderer.device.addEventListener("uncapturederror", (e) => errors.push(`M4-VSM: ${e.error.message}`));
   renderer.resize(W, H);
-  renderer.fsr3_enabled = false;
+  renderer.fsr3_enabled = fullFilter;
   renderer.bloom_enabled = false;
   renderer.temporal_jitter_enabled = false;
   renderer.setVsmSettings({
-    filterMode: "point",
+    filterMode: fullFilter ? "stable-pcf" : "point",
     wpoDisableDistance: 35,
     separateStaticDynamicCache: true
   });
@@ -279,17 +287,101 @@ export async function runVsmFoliageStaticDynamicGpu() {
     timeSeconds: 0.0
   });
 
-  const view = renderer.createView({ scene, camera, target, fixedExposure: 1.5, temporal: false });
+  const view = renderer.createView({ scene, camera, target, fixedExposure: 1.5, temporal: fullFilter });
 
   const renderN = async (n = 1) => {
     await renderer.prepare(scene);
     const goal = renderer.frame_count + n;
     while (renderer.frame_count < goal) {
+      if(l2Audit&&auditWanted) auditReady=false;
       renderer.render(view);
       await new Promise((r) => setTimeout(r, 8));
     }
     await renderer.device.queue.onSubmittedWorkDone();
     assert.deepEqual(errors, []);
+  };
+
+  // R2.19 extra consumer audit uses the actual Sun output before reuse and
+  // the real deferred consumer's unaliased copy. It is disabled for ordinary
+  // hardware performance captures; original GI-off controls remain intact.
+  let auditBuffer=null,auditWanted=false,auditReady=false,auditPipeline=null,originalSunEncode=null;
+  const sunOwner=renderer._sunShadowPass;
+  if (l2Audit) {
+    const dev=renderer.device;
+    auditBuffer=dev.createBuffer({size:W*H*12,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+    const module=dev.createShaderModule({code:[
+      "@group(0) @binding(0) var ident:texture_2d<u32>;",
+      "@group(0) @binding(1) var depth:texture_depth_2d;",
+      "@group(0) @binding(2) var mask:texture_2d<f32>;",
+      "@group(0) @binding(3) var<storage,read_write> dst:array<u32>;",
+      "@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) g:vec3u){",
+      " let dim=textureDimensions(mask);if(any(g.xy>=dim)){return;}let p=vec2i(g.xy);let i=(g.y*dim.x+g.x)*3u;",
+      " dst[i]=textureLoad(ident,p,0).x;dst[i+1u]=bitcast<u32>(textureLoad(depth,p,0));dst[i+2u]=pack4x8unorm(textureLoad(mask,p,0));}"
+    ].join("\n")});
+    auditPipeline=await dev.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"main"}});
+    originalSunEncode=sunOwner.encode;
+    sunOwner.encode=function(command,input){
+      const result=originalSunEncode.call(this,command,input);
+      if(result&&auditWanted&&input.currentIdentityTexture&&input.outputTexture.width===W&&input.outputTexture.height===H){
+        const g=dev.createBindGroup({layout:auditPipeline.getBindGroupLayout(0),entries:[
+          {binding:0,resource:input.currentIdentityTexture.createView()},
+          {binding:1,resource:input.contactDepthTexture.createView()},
+          {binding:2,resource:input.outputTexture.createView()},
+          {binding:3,resource:{buffer:auditBuffer}}]});
+        const p=command.beginComputePass({label:"R2.19 real WPO receiver/mask audit"});
+        p.setPipeline(auditPipeline);p.setBindGroup(0,g);p.dispatchWorkgroups(W/8,H/8);p.end();auditReady=true;
+      }
+      return result;
+    };
+    auditWanted=true;setSunShadowAuditCapture(true);
+  }
+  const readShadow=async()=>{
+    if(!l2Audit)return null;
+    assert.ok(auditReady,"actual Sun receiver/mask not encoded");
+    const dev=renderer.device,buf=dev.createBuffer({size:auditBuffer.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const enc=dev.createCommandEncoder();enc.copyBufferToBuffer(auditBuffer,0,buf,0,buf.size);dev.queue.submit([enc.finish()]);await buf.mapAsync(GPUMapMode.READ);
+    const result=buf.getMappedRange().slice(0);buf.unmap();buf.destroy();
+    const data=new Uint32Array(result),view=[...renderer.viewStates.values()].at(-1),audit=view.surface.lastProducts?.deferredLightingAudit;
+    assert.ok(audit?.sunShadowMaskUnaliased&&audit.sunShadowMask,"actual deferred Sun mask unavailable");
+    const rgba=await readTextureRgba8(dev,audit.sunShadowMask,W,H);let mismatch=0;
+    for(let i=0;i<W*H;i++){const v=data[i*3+2];for(let k=0;k<4;k++)if(((v>>>(8*k))&255)!==rgba[i*4+k])mismatch++;}
+    assert.equal(mismatch,0,"actual Sun producer and deferred consumer disagree");
+    return {u:data,f:new Float32Array(result),mismatch};
+  };
+  const shadowDiff=(a,b)=>{
+    if(!a||!b)return null;
+    let stableReceivers=0,changed=0,maxRgb=0,unresolved=0;
+    const rgb=(v,k)=>(v>>>(k*8))&255;
+    for(let i=0;i<W*H;i++){const j=i*3;if(!a.u[j]||a.u[j]!==b.u[j]||a.f[j+1]<=0||Math.abs(a.f[j+1]-b.f[j+1])/Math.max(1e-6,a.f[j+1])>.001)continue;
+      stableReceivers++;const d=Math.max(...[0,1,2].map(k=>Math.abs(rgb(a.u[j+2],k)-rgb(b.u[j+2],k))));
+      if(d>8)changed++;maxRgb=Math.max(maxRgb,d);if(rgb(a.u[j+2],3)>127||rgb(b.u[j+2],3)>127)unresolved++;
+    }
+    return {stableReceivers,changed,maxRgb,unresolved,producerConsumerMismatch:a.mismatch+b.mismatch};
+  };
+  const captureActiveWind=async(work=false)=>{
+    const rt=renderer.devtools,cap=rt.capacities,frames=work?4:8;
+    if(rt.captureState==="finalized"||rt.captureState==="partial")rt.releaseCapture();
+    const profileId=prepareRendererProfile(rt,{mode:"capture",timestampEveryAttempts:1,commandSpan:true,
+      geometryHeaders:work,vsmHeaders:work,producerGroups:work?["work","weather"]:[]});
+    rt.startCapture({profileId,warmupSuccessfulFrames:0,conditions:{scene:"r219-real-WPO",camera:"near hero",residency:"observed",thermal:"uncontrolled"},
+      limits:{maxFrames:frames,maxBytes:cap.budgetBytes,maxSpansPerFrame:cap.spansPerFrame,maxMetricSamplesPerFrame:cap.metricsPerFrame,
+      maxJobs:cap.maxJobs,maxTopologyVersions:cap.maxTopologies,prepareTimeoutMs:60000,warmupTimeoutMs:60000,maxRecordDurationMs:60000,drainTimeoutMs:15000}});
+    rt.capturePrepared();renderer.observeDevToolsResources();
+    const sequence=[];
+    for(let i=0;i<frames;i++){const phase=2+i*.65;scene.wind.configure({timeSeconds:phase});const index=renderer.frame_count;await renderN(1);
+      sequence.push({phase,index,camera:Array.from(camera.worldMatrix),gi:renderer.globalIlluminationSettings.enabled});}
+    const deadline=performance.now()+16000;
+    while(rt.captureState!=="finalized"&&rt.captureState!=="partial"&&performance.now()<deadline){rt.poll();await new Promise(r=>setTimeout(r,10));}
+    const document=rt.captureDocument(), state=rt.captureState;
+    const metrics=document.frames.map(frame=>{const intervals=gpuFrameIntervals(rt.catalog,frame),sum=ids=>{
+      const rows=frame.timings.filter(x=>ids.includes(x.scopeId));if(!rows.length||rows.some(x=>x.status!=="available"||x.rawStartNs==null||x.rawEndNs==null))return null;
+      return rows.reduce((n,x)=>n+Number(BigInt(x.rawEndNs)-BigInt(x.rawStartNs))/1e6,0);};
+      return {key:frame.key,context:frame.context,complete:intervals.complete,command:intervals.commandMs,geo245:sum([245]),geo247:sum([247]),
+        directionalVsm:sum([127,128,198,199,200,202,205,206,209,210,300,336]),localVsm:sum([341,342,343]),s362:sum([362]),s378:sum([378]),s379:sum([379])};});
+    assert.equal(document.frames.length,frames,"ordinary/work capture dropped frame identities");
+    assert.ok(metrics.every(m=>m.complete&&m.command>0),"actual hardware command timing incomplete");
+    rt.releaseCapture();
+    return {state,sequence,metrics,document};
   };
 
   const settleVsm = async (maxFrames = 16) => {
@@ -309,6 +401,8 @@ export async function runVsmFoliageStaticDynamicGpu() {
     const statusA = settledA.status;
     assert.equal(statusA.dirtyCount, 0, `Phase A cold backlog did not settle to 0 dirty pages: ${JSON.stringify(statusA)}`);
     assert.equal(statusA.staticAtlasBytes, 0, `VSM 2.0 single pool retires second _staticAtlasDepth, got ${statusA.staticAtlasBytes}`);
+    if(l2Audit&&giEnabled){for(let i=0;i<90&&!renderer.globalIlluminationEvidence(scene)?.worldReady;i++)await renderN();assert.ok(renderer.globalIlluminationEvidence(scene)?.worldReady,"GI actual world query not ready");}
+    const shadowT0=await readShadow(),shadowAudits=[];
     const frameT0 = await readTextureRgba8(renderer.device, target, W, H);
     images.push({ name: "m4-vsm-wind-t0", png: await encodePngBase64(frameT0, W, H) });
 
@@ -336,6 +430,7 @@ export async function runVsmFoliageStaticDynamicGpu() {
       );
       const frameStep = await readTextureRgba8(renderer.device, target, W, H);
       const nearDiff = regionDiff(frameT0, frameStep, W, 160, 70, 440, 340);
+      if(l2Audit)shadowAudits.push({phase:step*.65,status:st,...shadowDiff(shadowT0,await readShadow())});
       if (nearDiff.changedPx > maxNearChangedPx) {
         maxNearChangedPx = nearDiff.changedPx;
         maxNearDelta = nearDiff.maxDelta;
@@ -477,8 +572,14 @@ export async function runVsmFoliageStaticDynamicGpu() {
 
     assert.deepEqual(errors, []);
 
+    let l2=null;
+    if(l2Audit){assert.ok(shadowAudits.some(x=>x.stableReceivers>0&&x.changed>0&&x.producerConsumerMismatch===0),"real WPO produced no changed shadow on same receiver");auditWanted=false;setSunShadowAuditCapture(false);
+      scene.wind.configure({speed:14,gust:2.6,timeSeconds:0});await renderN(4);const ordinary=await captureActiveWind(false);
+      scene.wind.configure({timeSeconds:0});await renderN(4);const work=await captureActiveWind(true);
+      l2={filter:fullFilter?"stable-pcf":"point",giEnabled:renderer.globalIlluminationSettings.enabled,gi:renderer.globalIlluminationEvidence(scene),shadowAudits,ordinary,work};}
     return {
       passed: true,
+      l2,
       statusA,
       phaseBSteady: phaseBStatuses[phaseBStatuses.length - 1],
       phaseCSteady: phaseCStatuses[phaseCStatuses.length - 1],
@@ -496,8 +597,29 @@ export async function runVsmFoliageStaticDynamicGpu() {
       images
     };
   } finally {
+    if(l2Audit){setSunShadowAuditCapture(false);if(originalSunEncode)sunOwner.encode=originalSunEncode;auditBuffer?.destroy();}
     view.dispose();
     target.destroy();
     renderer.destroy();
   }
+}
+
+/** Same authored tree geometry, sun, camera, wind phases and native consumer
+ * with GI off/on. Ordinary timestamps and separate work receipts retained. */
+export async function runR219WindGiGpu() {
+  const off=await runVsmFoliageStaticDynamicGpu({giEnabled:false,l2Audit:true});
+  const on=await runVsmFoliageStaticDynamicGpu({giEnabled:true,l2Audit:true});
+  assert.equal(off.l2.giEnabled,false);assert.equal(on.l2.giEnabled,true);
+  assert.ok(on.l2.gi?.worldReady,"GI true label is not an actual ready world");
+  const strip=({images,...x})=>x;
+  return {passed:true,off:strip(off),on:strip(on),images:[...off.images.map(x=>({...x,name:x.name+"-gi-off"})),...on.images.map(x=>({...x,name:x.name+"-gi-on"}))]};
+}
+/** Ordinary production soft Sun filtering (not the original point-only VSM
+ * isolation), exactly the same wind scene and GI-on/off options within a leg. */
+export async function runR219WindFullGiGpu() {
+  const off=await runVsmFoliageStaticDynamicGpu({giEnabled:false,l2Audit:true,fullFilter:true});
+  const on=await runVsmFoliageStaticDynamicGpu({giEnabled:true,l2Audit:true,fullFilter:true});
+  assert.equal(off.l2.giEnabled,false);assert.equal(on.l2.giEnabled,true);assert.ok(on.l2.gi?.worldReady);
+  const strip=({images,...x})=>x;
+  return {passed:true,off:strip(off),on:strip(on),images:[...off.images.map(x=>({...x,name:x.name+"-full-gi-off"})),...on.images.map(x=>({...x,name:x.name+"-full-gi-on"}))]};
 }
