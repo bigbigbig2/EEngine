@@ -93,21 +93,19 @@ export interface OpaqueDeferredWaveSpillContext {
     readonly g0: GPUBindGroup;
     readonly g1: GPUBindGroup;
   }>;
-  readonly vbao?: Readonly<{
-    readonly pipeline: GPUComputePipeline;
-    readonly g0: GPUBindGroup;
-  }>;
-  readonly halfGi?: Readonly<{
-    readonly pipeline: GPUComputePipeline;
-    readonly g0: GPUBindGroup;
-    readonly g1: GPUBindGroup;
-  }>;
+  readonly replayEnvironment: boolean;
   readonly env?: Readonly<{
     readonly pipeline: GPUComputePipeline;
     readonly g0: GPUBindGroup;
     readonly g1: GPUBindGroup;
   }>;
 }
+
+export type ClosureWaveConsumer = (
+  pass: GPUComputePassEncoder,
+  indirect: GPUBuffer,
+  tileIndirectByteOffset: number
+) => void;
 
 export interface OpaqueDeferredPrepareDemand {
   /** Active local (point/spot/area) light count; omitted prepares all applicable modes. */
@@ -497,6 +495,7 @@ export class OpaqueDeferredLightingPass {
     sunShadowMaskUnaliased: boolean;
     sunShadowInputs: Readonly<SunShadowProbeInputs>;
     lightingTerms: Readonly<{ buffer: GPUBuffer; extBuffer: GPUBuffer | null; width: number; height: number; frame: number }> | null;
+    megaLightsV2RayReq: GPUBuffer | null;
   }> {
     const hasUnaliasedCopy = this.auditSunShadowMaskTexture !== null && this.auditSunShadowMaskFrame >= 0;
     return {
@@ -509,7 +508,8 @@ export class OpaqueDeferredLightingPass {
       lightingTerms:
         this.lightingTermsBuffer !== null && this.lightingTermsInfo !== null
           ? { buffer: this.lightingTermsBuffer, extBuffer: this.lightingTermsExtBuffer, ...this.lightingTermsInfo }
-          : null
+          : null,
+      megaLightsV2RayReq: this.megaV2RayReqBuffer
     };
   }
 
@@ -1347,14 +1347,15 @@ export class OpaqueDeferredLightingPass {
     }
     const { layouts, source } = this.buildMegaLightsV2DetDirectResources(localShadows, hasDetRect);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.compileComputePipeline(
-      `Opaque deferred MegaLightsV2 DetDirect/${key}`,
-      layouts,
-      source,
-      priority
-    )
-      .then((pipeline) => {
+    const ready = Promise.all([
+      this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirect/${key}`, layouts, source, priority),
+      this.compileComputePipeline(
+        `Opaque deferred MegaLightsV2 DetDirect wave/${key}`, layouts, source, priority, { CLOSURE_WAVE_SPILL: 1 }
+      )
+    ])
+      .then(([pipeline, wavePipeline]) => {
         entry.pipeline = pipeline;
+        entry.wavePipeline = wavePipeline;
       })
       .catch((error) => {
         if (this.megaLightsV2DetDirectPipelines.get(key) === entry) {
@@ -1378,10 +1379,7 @@ export class OpaqueDeferredLightingPass {
     const { layouts, source } = this.buildMegaLightsV2StochRayGenResources(compactSort);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = this.compileComputePipeline(
-      `Opaque deferred MegaLightsV2 StochRayGen/${Number(compactSort)}`,
-      layouts,
-      source,
-      priority
+      `Opaque deferred MegaLightsV2 StochRayGen/${Number(compactSort)}`, layouts, source, priority
     )
       .then((pipeline) => {
         entry.pipeline = pipeline;
@@ -1567,14 +1565,16 @@ export class OpaqueDeferredLightingPass {
       hasPunctualLights
     );
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
-    const ready = this.compileComputePipeline(
-      `Opaque deferred MegaLightsV2 ShadeLitStoch/${key}`,
-      layouts,
-      source,
-      priority
-    )
-      .then((pipeline) => {
+    const ready = Promise.all([
+      this.compileComputePipeline(`Opaque deferred MegaLightsV2 ShadeLitStoch/${key}`, layouts, source, priority),
+      this.compileComputePipeline(
+        `Opaque deferred MegaLightsV2 ShadeLitStoch wave/${key}`,
+        layouts, megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights, true), priority
+      )
+    ])
+      .then(([pipeline, wavePipeline]) => {
         entry.pipeline = pipeline;
+        entry.wavePipeline = wavePipeline;
       })
       .catch((error) => {
         if (this.megaLightsV2ShadeLitStochPipelines.get(key) === entry) {
@@ -1743,7 +1743,8 @@ export class OpaqueDeferredLightingPass {
       texture(4, "uint"),
       uniform(5),
       read(6),
-      rw(7)
+      rw(7),
+      read(10)
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       read(0),
@@ -1820,7 +1821,7 @@ export class OpaqueDeferredLightingPass {
             texture(2, "unfilterable-float"),
             texture(3, "uint"),
             uniform(4),
-            read(5),
+            texture(5, "uint"),
             rw(6),
             ...(compactSort ? [rw(7), rw(8), rw(9)] : [])
           ]
@@ -1875,6 +1876,7 @@ export class OpaqueDeferredLightingPass {
             uniform(5),
             read(6),
             rw(7),
+            read(10),
             ...(compactSort ? [read(8), read(9)] : [])
           ]
         }),
@@ -2245,7 +2247,7 @@ export class OpaqueDeferredLightingPass {
             ? "MegaLightsV2/ray req quad-res (transient 16 B/2x2-quad)"
             : "MegaLightsV2/ray req half-res (transient 16 B/half-px)",
           size: rayReqBytes,
-          usage: GPUBufferUsage.STORAGE
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
         }),
         rayReqBytes,
         compactSort
@@ -2505,8 +2507,7 @@ export class OpaqueDeferredLightingPass {
       ...(lightingTerms
         ? [{ binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }]
         : []),
-      { binding: 13, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
-      { binding: 14, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+      texture(13, "uint")
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -2540,13 +2541,9 @@ export class OpaqueDeferredLightingPass {
     const baseLabel = lightingTerms
       ? `Opaque deferred/GI half-res resolve/${precision}/terms`
       : `Opaque deferred/GI half-res resolve/${precision}`;
-    const ready = Promise.all([
-      this.compileComputePipeline(baseLabel, layouts, source, priority, { CLOSURE_WAVE_SPILL: 0 }),
-      this.compileComputePipeline(`${baseLabel} (wave spill)`, layouts, source, priority, { CLOSURE_WAVE_SPILL: 1 })
-    ])
-      .then(([pipeline, wavePipeline]) => {
+    const ready = this.compileComputePipeline(baseLabel, layouts, source, priority)
+      .then((pipeline) => {
         entry.pipeline = pipeline;
-        entry.wavePipeline = wavePipeline;
       })
       .catch((error) => {
         if (lightingTerms) {
@@ -3228,9 +3225,11 @@ export class OpaqueDeferredLightingPass {
         readonly rt0View: GPUTextureView;
         readonly rt1View: GPUTextureView;
         readonly rt2View: GPUTextureView;
+        readonly reflectionLobesView: GPUTextureView;
         readonly closurePoolBuffer: GPUBuffer;
         readonly closureCtrlBuffer?: GPUBuffer;
       };
+      readonly consumeLocalClosureWaves?: (consume: ClosureWaveConsumer) => void;
       readonly deferredLocalDirect?: GPUTexture;
       readonly depth: GPUTexture;
       readonly depthPyramid?: GPUTexture;
@@ -3282,8 +3281,7 @@ export class OpaqueDeferredLightingPass {
     const depthView = createNativeTextureView(frame.depth);
     const closureCtrlBuffer = frame.deferredGbuf.closureCtrlBuffer ?? this.ensureDummyClosureCtrlBuffer();
     let waveLocal: OpaqueDeferredWaveSpillContext["local"];
-    let waveVbao: OpaqueDeferredWaveSpillContext["vbao"];
-    let waveHalfGi: OpaqueDeferredWaveSpillContext["halfGi"];
+    let replayEnvironment = false;
     const debugView = frame.hasDebugView ?? frame.profile.debugView ?? false;
     const termsBytes = frame.width * frame.height * OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES;
     const termsExtBytes = frame.width * frame.height * OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BYTES;
@@ -3539,7 +3537,7 @@ export class OpaqueDeferredLightingPass {
               { binding: 2, resource: frame.deferredGbuf.rt1View },
               { binding: 3, resource: frame.deferredGbuf.rt2View },
               { binding: 4, resource: { buffer: paramsBuf } },
-              { binding: 5, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
+              { binding: 5, resource: frame.deferredGbuf.reflectionLobesView },
               { binding: 6, resource: { buffer: hist.rayReqBuffer } },
               ...(compactSort
                 ? [
@@ -3555,10 +3553,10 @@ export class OpaqueDeferredLightingPass {
             layout: compiledRayGen.layouts[1]!,
             entries: frame.lightingEntries.filter((entry) => stochG1Wanted.has(entry.binding))
           });
-
           const prepPass = beginNativeComputePass(encoder, 382, {
             label: "MegaLights/PrepAndDirect"
           });
+          let megaDetWave: OpaqueDeferredWaveSpillContext["local"];
           if (hasDetWork && compiledDetDirect !== null) {
             const detG0 = this.bindGroups.create(this.device, {
               layout: compiledDetDirect.layouts[0]!,
@@ -3570,7 +3568,8 @@ export class OpaqueDeferredLightingPass {
                 { binding: 4, resource: frame.deferredGbuf.rt2View },
                 { binding: 5, resource: { buffer: paramsBuf } },
                 { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-                { binding: 7, resource: { buffer: hist.detBuffer } }
+                { binding: 7, resource: { buffer: hist.detBuffer } },
+                { binding: 10, resource: { buffer: closureCtrlBuffer } }
               ]
             });
             const detG1 = this.bindGroups.create(this.device, {
@@ -3585,6 +3584,7 @@ export class OpaqueDeferredLightingPass {
             prepPass.setBindGroup(0, detG0);
             prepPass.setBindGroup(1, detG1);
             prepPass.dispatchWorkgroups(groupsX, groupsY);
+            megaDetWave = { pipeline: compiledDetDirect.wavePipeline!, g0: detG0, g1: detG1 };
           }
           prepPass.setPipeline(compiledRayGen.pipeline!);
           prepPass.setBindGroup(0, rayGenG0);
@@ -3693,6 +3693,7 @@ export class OpaqueDeferredLightingPass {
               { binding: 5, resource: { buffer: paramsBuf } },
               { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
               { binding: 7, resource: { buffer: hist.rayReqBuffer } },
+              { binding: 10, resource: { buffer: closureCtrlBuffer } },
               ...(compactSort
                 ? [
                     { binding: 8, resource: { buffer: hist.litIdsBuffer } },
@@ -3717,6 +3718,18 @@ export class OpaqueDeferredLightingPass {
             shadeLitPass.dispatchWorkgroups(halfGroupsX, groupsY, 1);
           }
           shadeLitPass.end();
+
+          if (frame.consumeLocalClosureWaves !== undefined) {
+            const shadeWave = { pipeline: compiledShadeLit.wavePipeline!, g0: shadeLitG0, g1: shadeLitG1 };
+            // Complete the frame's samples before either temporal or spatial filtering reads them.
+            frame.consumeLocalClosureWaves((pass, indirect, offset) => {
+              if (megaDetWave !== undefined) {
+                this.dispatchClosureWave(pass, megaDetWave, indirect, offset);
+              }
+              this.dispatchClosureWave(pass, shadeWave, indirect, offset);
+            });
+            replayEnvironment = true;
+          }
 
           // Stage 3 (Scope 374): Clean split TemporalAccum (in-place 75%-skip on static camera vs full ping-pong
           // on motion) + standalone 16x16 ReBLUR-lite (18x18 LDS, <= 24 VGPR, 0 L2 thrash, packed vec2u history).
@@ -4024,7 +4037,7 @@ export class OpaqueDeferredLightingPass {
           pass.end();
         }
       }
-      if (waveLocal === undefined) {
+      if (!useMegaLightsV2 && waveLocal === undefined) {
         const compiledWaveLocal = this.getReadyLocalOrKickAsync(localProfile);
         if (compiledWaveLocal !== null && compiledWaveLocal.wavePipeline !== undefined) {
           const visBuf =
@@ -4286,13 +4299,9 @@ export class OpaqueDeferredLightingPass {
             { binding: 3, resource: frame.deferredGbuf.rt2View },
             { binding: 4, resource: { buffer: vbaoRes.uniformBuffer } },
             { binding: 5, resource: vbaoRes.view },
-            { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-            { binding: 7, resource: { buffer: closureCtrlBuffer } }
+            { binding: 6, resource: frame.deferredGbuf.reflectionLobesView }
           ]
         });
-        if (compiledVbaoHalf.wavePipeline !== undefined) {
-          waveVbao = { pipeline: compiledVbaoHalf.wavePipeline, g0: vbaoBg };
-        }
         const vbaoPass = beginNativeComputePass(encoder, 377, {
           label: "Opaque deferred/VBAO half-res"
         });
@@ -4387,8 +4396,7 @@ export class OpaqueDeferredLightingPass {
               : this.ensureDummyGiEnvShView()
         },
         ...(envHalfGi !== null ? [{ binding: 12, resource: { buffer: envHalfGi } }] : []),
-        { binding: 13, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-        { binding: 14, resource: { buffer: closureCtrlBuffer } }
+        { binding: 13, resource: frame.deferredGbuf.reflectionLobesView }
       ];
       const halfGiG0 = this.bindGroups.create(this.device, {
         layout: compiledHalfGi.layouts[0]!,
@@ -4399,9 +4407,6 @@ export class OpaqueDeferredLightingPass {
         layout: compiledHalfGi.layouts[1]!,
         entries: frame.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
       });
-      if (compiledHalfGi.wavePipeline !== undefined) {
-        waveHalfGi = { pipeline: compiledHalfGi.wavePipeline, g0: halfGiG0, g1: halfGiG1 };
-      }
       const halfGiPass = beginNativeComputePass(encoder, 372, {
         label: "Opaque deferred/GI half-res resolve"
       });
@@ -4469,8 +4474,7 @@ export class OpaqueDeferredLightingPass {
         : undefined;
     return {
       ...(waveLocal !== undefined ? { local: waveLocal } : {}),
-      ...(waveVbao !== undefined ? { vbao: waveVbao } : {}),
-      ...(waveHalfGi !== undefined ? { halfGi: waveHalfGi } : {}),
+      replayEnvironment,
       ...(waveEnv !== undefined ? { env: waveEnv } : {})
     };
   }
@@ -4480,32 +4484,26 @@ export class OpaqueDeferredLightingPass {
     pass: GPUComputePassEncoder,
     ctx: OpaqueDeferredWaveSpillContext,
     waveIndirect: GPUBuffer,
-    tileIndirectByteOffset: number,
-    coatIndirectByteOffset = tileIndirectByteOffset
+    tileIndirectByteOffset: number
   ): void {
     if (ctx.local !== undefined) {
-      pass.setPipeline(ctx.local.pipeline);
-      pass.setBindGroup(0, ctx.local.g0);
-      pass.setBindGroup(1, ctx.local.g1);
-      pass.dispatchWorkgroupsIndirect(waveIndirect, tileIndirectByteOffset);
-    }
-    if (ctx.vbao !== undefined) {
-      pass.setPipeline(ctx.vbao.pipeline);
-      pass.setBindGroup(0, ctx.vbao.g0);
-      pass.dispatchWorkgroupsIndirect(waveIndirect, coatIndirectByteOffset);
-    }
-    if (ctx.halfGi !== undefined) {
-      pass.setPipeline(ctx.halfGi.pipeline);
-      pass.setBindGroup(0, ctx.halfGi.g0);
-      pass.setBindGroup(1, ctx.halfGi.g1);
-      pass.dispatchWorkgroupsIndirect(waveIndirect, coatIndirectByteOffset);
+      this.dispatchClosureWave(pass, ctx.local, waveIndirect, tileIndirectByteOffset);
     }
     if (ctx.env !== undefined) {
-      pass.setPipeline(ctx.env.pipeline);
-      pass.setBindGroup(0, ctx.env.g0);
-      pass.setBindGroup(1, ctx.env.g1);
-      pass.dispatchWorkgroupsIndirect(waveIndirect, tileIndirectByteOffset);
+      this.dispatchClosureWave(pass, ctx.env, waveIndirect, tileIndirectByteOffset);
     }
+  }
+
+  private dispatchClosureWave(
+    pass: GPUComputePassEncoder,
+    dispatch: NonNullable<OpaqueDeferredWaveSpillContext["local"]>,
+    indirect: GPUBuffer,
+    offset: number
+  ): void {
+    pass.setPipeline(dispatch.pipeline);
+    pass.setBindGroup(0, dispatch.g0);
+    pass.setBindGroup(1, dispatch.g1);
+    pass.dispatchWorkgroupsIndirect(indirect, offset);
   }
 
   releaseHalfGiTargets(): void {
@@ -4634,8 +4632,7 @@ export class OpaqueDeferredLightingPass {
             visibility: COMPUTE,
             storageTexture: { format: INLINE_VBAO_HALF_TEX_FORMAT, access: "write-only" }
           },
-          { binding: 6, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 7, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+          { binding: 6, visibility: COMPUTE, texture: { sampleType: "uint" } }
         ]
       });
     }
@@ -4659,25 +4656,11 @@ export class OpaqueDeferredLightingPass {
       ready: Promise.resolve()
     };
     const vbaoSource = vbaoHalfResComputeWgsl(slices, steps, revertFixes);
-    const ready = Promise.all([
-      this.compileComputePipeline(
-        `Opaque deferred/VBAO half-res (${key})`,
-        entry.layouts,
-        vbaoSource,
-        priority,
-        { CLOSURE_WAVE_SPILL: 0 }
-      ),
-      this.compileComputePipeline(
-        `Opaque deferred/VBAO half-res (${key} wave spill)`,
-        entry.layouts,
-        vbaoSource,
-        priority,
-        { CLOSURE_WAVE_SPILL: 1 }
-      )
-    ])
-      .then(([pipeline, wavePipeline]) => {
+    const ready = this.compileComputePipeline(
+      `Opaque deferred/VBAO half-res (${key})`, entry.layouts, vbaoSource, priority
+    )
+      .then((pipeline) => {
         entry.pipeline = pipeline;
-        entry.wavePipeline = wavePipeline;
       })
       .catch((error) => {
         if (this.vbaoHalfPipelines.get(key) === entry) {

@@ -1,3 +1,4 @@
+import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
 import type { AmbientOcclusionConsumer } from "../../render/ao/AmbientOcclusionSettings.js";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../../debug/NativeSurfaceDebug.js";
 import { cloudLayoutEntries } from "../../render/environment/CloudResources.js";
@@ -1129,6 +1130,7 @@ export function nativeSurfaceBindingGroups(
     const surfaceWeather = profile.surfaceWeather !== false;
     const foliageOptics = profile.foliageOptics !== false;
     const microGeometry: GPUBindGroupLayoutEntry[] = [
+      sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE),
       uniform(0),
       read(1),
       ...(foliageOptics ? [read(4)] : []),
@@ -1183,6 +1185,7 @@ export function nativeSurfaceBindingGroups(
     texture(5, "uint"),
     ...(deferred
       ? [
+          sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE),
           {
             binding: OPAQUE_DEFERRED_RT0_BINDING,
             visibility: COMPUTE,
@@ -1511,6 +1514,7 @@ struct NativeShadingView {
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${OPAQUE_DEFERRED_PACK_WGSL}
+${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
 `;
     const deferredMaterial = /* wgsl */ `
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
@@ -1667,6 +1671,9 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   cl_tflags = select(0u, deferred_packed.tile_flags, deferred_packed.has_slab1);
   cl_s1 = select(vec4u(0u), deferred_packed.slab1, deferred_packed.has_slab1);
   cl_s2 = select(vec4u(0u), deferred_packed.slab2, deferred_packed.has_slab1 && deferred_packed.has_slab2);
+  if (route.w == 0u) {
+    publish_reflection_lobes(pixel, cl_s1, cl_s2);
+  }
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }

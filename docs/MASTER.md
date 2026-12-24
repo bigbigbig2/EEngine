@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.26](design/eengine-universal-runbook.md#r026) | VERIFIED_UNCOMMITTED | R0.25 分片闭合；alpha continuation 改为当前片上界驱动的同帧有界续批，旧回读只保留 telemetry | [GPU 收据](../.local/validation/R0.26/glass-main-frame-alpha-gpu-retry2.json)；`npm --prefix engine run typecheck`；`npm run check:docs` | 提交本卡后进入 R0.27，核对 sparse closure 在 SSSR、局部光、Half-GI、环境着色之前闭合 |
+| R0.28 | READY | R0.27 同帧闭包及 sparse/dense 对账已闭合 | `.local/validation/R0.27/` 下 `acceptance-*`、`mixed-coat-*`、`fixed-weather-water-*`、`local-vsm-restored-*` | 固定非共面双瓣与遮挡窄亮带，沿 SSSR 副瓣资格、排队、命中和合成核对 899/900/901 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，R2 接手基点 0f13d27b7，仍有 4 个并行引擎改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，合计 51+/8-）；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。R2 授权施工已全部完成；未经新授权禁止推送、跑全库或进入 R3。
 
@@ -63,8 +63,15 @@ verifies:
   - GPU 证据：`.local/validation/R0.25/card-i-m6-media-glass-gpu.json`，`status=passed`，`gpuErrors=0`，玻璃中心 RGB、焦散、雾、term_media、term_transmission 和 0 B 关闭态均通过。
   - 未修改：四个用户保护文件保持原样。`FrameProgramLowering.ts` 的 pipeline warm-up fallback 仍存在，但当前容量超额不再通过该路径丢失 glass ID。未在本卡运行全库测试，未改阈值。
 
-- **R0.26 · VERIFIED_UNCOMMITTED**：
+- **R0.26 · 已提交 `03116c88`**：
   - 根因：默认首帧把 `alphaObservedDeferredSlices` 当成续批开关，异步回读之前为 0，导致 cap+1 和高覆盖玻璃首帧留下 `GLASS_DEFERRED`。
   - 修复链：`SolidGlassRefractionPass` 按当前 slice 的 tile 上界和 continuation `tileCapacity` 预录有界 deferred slices，同帧执行。旧 16B 回读只更新 telemetry 和成本提示，不再决定 `requestedDeferredSlices`。显式 `alphaContinuationMaxDeferredSlices` 负控保持原语义。
-  - GPU 证据：`.local/validation/R0.26/glass-main-frame-alpha-gpu-retry2.json`，`status=passed`，`gpuErrors=0`。覆盖 0 候选空片、cap+1、四空→多片、最后一片耗尽、首帧未决清零和 ABBA 3-pass 结构。
-  - 未运行全库测试，未修改四个用户保护文件，未启动 Blender。
+  - GPU 证据：`.local/validation/R0.26/glass-main-frame-alpha-gpu-retry2.json`，`status=passed`，`gpuErrors=0`。
+
+- **R0.27 · 已提交**：
+  - 已验证的子问题：`deferred_pack_mrt` 和 `deferred_pack_mrt_fast_coat` 显式编码零 Slab 水膜，给共享读取端区分缺 Slab 清漆与真实水膜。生产 packer 的 7 个样本通过，含四级水膜、无 Slab 清漆及错帧拒绝。点名 CPU 合同与单测 22/22。K04 原生产场景关闭反射，首两帧最大 1 LSB，首帧 8 波。
+  - 原始负控：`clear_prev_wave_headers` 清掉前一波 tile 头，后续波复用 Slab 地址；旧 `FrameProgramLowering` 在补波前给 `HybridReflectionsRuntime` 绑定该池。全屏清漆只有 65,600 / 524,288 像素、16,400 / 131,072 条清漆射线有记录。保存 indirect 参数的试验已撤回，留存早期失败收据。
+  - 反射子链已具备可单独验证的读契约。`sssr_read_coat_lobe` 统一初选、Hi-Z、时域和空间滤波的就绪判断。`sssr_pack_lobes` 保留既有清漆权重、粗糙度、法线和各向异性强度、切线量化。K04 实验室把属性写进 `rg32uint` 并跨 9 波留存，393,216 像素与 dense 逐字比对，差异 0。读契约 9 例含待补、四级水膜、双法线、各向异性和错帧拒绝。
+  - 生产修复：硬件 MRT 与 Compute 在回收前发布同帧属性，SSSR、VBAO 和 Half-GI 改读稳定记录。最新 K04 在 `Refl/TraceHiz` 前读取 Scheme 2B、纯 Compute 与真实 GI producer 的生产射线，三种路径清漆像素及射线均全覆盖、属性不匹配 0。GI producer 收据包含 `Opaque deferred/GI half-res resolve`，且位于环境 pass 之前。K04 有 9 个水膜与帧标识已知答案、错帧接受 0。H2 在恢复 LocalVsmStoch 的采样帧索引后重新通过，收据为 `local-vsm-restored-card-h2-v2-ultra-shadows.json`，GPU errors 0。
+  - MegaLights 同帧顺序：RayGen 读取生产清漆属性并保持原全视图采样域；DetDirect/ShadeLit 在各自 Slab 波次消费，Temporal/ReBlur 读取全部样本。发生实际 spill 时，用原 tile 掩码按波重建环境所需的 Slab。保留 `ordered-local-waves-*` 与 `before-shade-*` 负控。着色前还有 448 个 request 的灯 ID/PDF 不同，定位到 CDF 总权重读取与原地覆写竞争，补同步后逐字一致。重建材质的额外开销未测。
+  - 验证：全屏清漆真实 8 波对单波，131,072 个 MegaLights 着色请求、524,288 像素 FP16 局部光/HDR、清漆字和射线方向全等。8 灯 Direct 首帧和 64 灯各向异性第二帧各写齐 524,288 个 Slab 1/2，全像素对账差异 0。约 1% 清漆在两条路由均为 5,248 像素、1,344 条射线、1 波。天气固定输入后，两条路由的零 Slab 水膜均为 524,288 像素、131,072 条射线，逐字无差异。Half-GI 在 active GI world 的 8 波生产帧实际写满 diffuse、specular 与 meta；该收据只证明生产输出，未比较独立 GI 历史。旧 `sssr-algorithm` 仍引用已移除的 `resolved.workSurface`，本卡使用生产 K04 起射读回。两处已授权接线保留原流送改动。

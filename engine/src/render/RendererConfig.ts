@@ -43,6 +43,8 @@ export interface RendererDiagnosticExperiment {
   readonly nativeVtProbe?: NativeSurfaceVtProbe;
   /** Disable Scheme 2B HW Large-Tri MRT (routes all opaque clusters through Compute VisBuffer; parity oracle only). */
   readonly disableScheme2B?: boolean;
+  /** R0.27 validation only: allocate full-screen closure slabs for dense parity against sparse spill. */
+  readonly closurePoolDense?: boolean;
 }
 
 export type RenderQuality = "quality" | "balanced" | "performance";

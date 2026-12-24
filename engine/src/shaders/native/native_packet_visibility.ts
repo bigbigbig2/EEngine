@@ -1,3 +1,4 @@
+import { SSSR_LOBE_FRAGMENT_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import type { NativeMaterialProgram } from "./native_material.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
@@ -834,7 +835,8 @@ ${
   isExtendedSparse
     ? `@group(1) @binding(${NATIVE_MRT_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<vec4u>;
 @group(1) @binding(${NATIVE_MRT_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
-${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL}`
+${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL}
+${sssrLobeWriterWgsl(1, SSSR_LOBE_FRAGMENT_BINDING)}`
     : ""
 }
 @group(2) @binding(0) var<storage, read> native_constants: array<u32>;
@@ -1220,6 +1222,7 @@ fn native_visibility_fragment(
     view.mrt_params.y,
     select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u)
   );
+  publish_reflection_lobes(pixel, packed.slab1, packed.slab2);
   closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2);
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
       : `let packed = deferred_pack_mrt_fast_coat(
@@ -1275,7 +1278,8 @@ fn native_visibility_fragment(
     ...(isExtendedSparse
       ? [
           { binding: NATIVE_MRT_CLOSURE_POOL_BINDING, visibility: 2, buffer: { type: "storage" as const } },
-          { binding: NATIVE_MRT_CLOSURE_CTRL_BINDING, visibility: 2, buffer: { type: "storage" as const } }
+          { binding: NATIVE_MRT_CLOSURE_CTRL_BINDING, visibility: 2, buffer: { type: "storage" as const } },
+          sssrLobeStorageLayout(SSSR_LOBE_FRAGMENT_BINDING, 2)
         ]
       : [])
   ];

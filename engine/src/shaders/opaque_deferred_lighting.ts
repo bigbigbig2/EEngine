@@ -1,3 +1,4 @@
+import { SSSR_SURFACE_LOBES_WGSL } from "./sssr/sssr_surface_lobes.js";
 /**
  * Wave 1 G-Buffer-First Compact Deferred Lighting Shaders.
  *
@@ -41,15 +42,11 @@ import {
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { INLINE_VBAO_MATH_WGSL, inlineVbaoPass2BWgsl } from "./ao/inline_vbao.js";
 import {
-  CLOSURE_PIXEL_FLAG_COAT,
   CLOSURE_PIXEL_FLAG_SLAB2,
   CLOSURE_PIXEL_FLAG_THIN_FILM,
-  CLOSURE_TILE_FLAG_COAT,
   SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
   SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS,
   SPARSE_CLOSURE_DISPATCH_X_STRIDE,
-  SPARSE_CLOSURE_POOL_META_V4,
-  SPARSE_CLOSURE_TILE_HEADER_V4,
   SPARSE_CLOSURE_POOL_READ_WGSL
 } from "../gpu/SparseTileClosurePoolAbi.js";
 import {
@@ -2157,55 +2154,8 @@ struct HalfGiProbeGeom {
 @group(0) @binding(11) var gi_env_sh1: texture_2d<u32>;${T(`
 // Capture-only storage buffer (16 B/half-res px, 0 B in production) keeps HalfResGi strictly at 3 storage textures <= 4.
 @group(0) @binding(12) var<storage, read_write> out_half_env: array<vec4u>;`)}
-@group(0) @binding(13) var<storage, read> half_closure_pool: array<vec4u>;
-@group(0) @binding(14) var<storage, read> half_closure_ctrl: array<u32>;
-
-override CLOSURE_WAVE_SPILL: bool = false;
-
-fn half_gi_read_coat_roughness(pixel: vec2u) -> f32 {
-  let meta0 = half_closure_pool[0u];
-  let tiles_x = meta0.x;
-  if (tiles_x == 0u) {
-    return 0.36;
-  }
-  let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
-  let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-  if (h_v4 >= arrayLength(&half_closure_pool)) {
-    return 0.36;
-  }
-  let h0 = half_closure_pool[h_v4];
-  if (h0.w == 0u) {
-    return 0.36;
-  }
-  let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
-  var has_bit = false;
-  var rank = 0u;
-  if (bit < 32u) {
-    has_bit = (h0.x & (1u << bit)) != 0u;
-    let m = select((1u << bit) - 1u, 0u, bit == 0u);
-    rank = countOneBits(h0.x & m);
-  } else {
-    let sub = bit - 32u;
-    has_bit = (h0.y & (1u << sub)) != 0u;
-    let m = select((1u << sub) - 1u, 0u, sub == 0u);
-    rank = countOneBits(h0.x) + countOneBits(h0.y & m);
-  }
-  if (!has_bit) {
-    return 0.36;
-  }
-  let idx1 = h0.z + rank;
-  let s1_cap = half_closure_pool[1u].x;
-  let s1_at = (meta0.w >> 2u) + idx1;
-  if (idx1 >= s1_cap || s1_at >= arrayLength(&half_closure_pool)) {
-    return 0.36;
-  }
-  let s1 = half_closure_pool[s1_at];
-  if (((s1.z >> 24u) & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) {
-    return 0.36;
-  }
-  let enc = unpack4x8unorm(s1.y).y;
-  return max(0.002, enc * enc);
-}
+@group(0) @binding(13) var reflection_lobes: texture_2d<u32>;
+${SSSR_SURFACE_LOBES_WGSL}
 
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
 @group(1) @binding(5) var environment_diffuse: texture_2d<f32>;
@@ -2682,30 +2632,10 @@ fn half_gi_eval_sh_spec(
 }
 
 @compute @workgroup_size(8, 8)
-fn main(
-  @builtin(global_invocation_id) id: vec3u,
-  @builtin(workgroup_id) wg_id: vec3u,
-  @builtin(local_invocation_id) local_id: vec3u
-) {
+fn main(@builtin(global_invocation_id) id: vec3u) {
   let dims = settings.dimensions.xy;
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
-  var half_px = id.xy;
-  if (CLOSURE_WAVE_SPILL) {
-    let tiles_x = half_closure_pool[0u].x;
-    let coat_count = half_closure_ctrl[8u];
-    let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
-    if (linear_wg >= coat_count || tiles_x == 0u || local_id.x >= 4u || local_id.y >= 4u) {
-      return;
-    }
-    let ct_base = half_closure_ctrl[5u] + half_closure_ctrl[6u] * 2u;
-    let tile_idx = half_closure_ctrl[ct_base + linear_wg];
-    let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-    if (h_v4 >= arrayLength(&half_closure_pool) || (half_closure_pool[h_v4].w & ${CLOSURE_TILE_FLAG_COAT}u) == 0u) {
-      return;
-    }
-    let tile_xy = vec2u(tile_idx % tiles_x, tile_idx / tiles_x);
-    half_px = tile_xy * 4u + local_id.xy;
-  }
+  let half_px = id.xy;
   if (any(half_px >= half_dims)) {
     return;
   }
@@ -2849,9 +2779,10 @@ fn main(
       rep_r = deferred_decode_roughness(textureLoad(deferred_rt1, vec2i(rep_pixel), 0).a);
       eff_spec_r = rep_r;
       if (rep_has_coat && !revert_m3_half) {
-        // M3 real clearcoat roughness from sparse closure pool (strictly on coated pixels):
-        // smooth coat (r=0.30) uses true reflection R and r=0.30 oct cone; rough coat (r=0.85) keeps rough lobe.
-        eff_spec_r = min(rep_r, half_gi_read_coat_roughness(rep_pixel));
+        let coat = sssr_read_coat_lobe(rep_pixel, rep_rt2.y, smooth_normal);
+        if (!coat.pending && coat.weight > 0.0) {
+          eff_spec_r = min(rep_r, coat.roughness);
+        }
       }
       rep_a = eff_spec_r * eff_spec_r;
       let dom_f = (1.0 - rep_a) * (sqrt(max(1.0 - rep_a, 0.0)) + rep_a);
@@ -3811,7 +3742,8 @@ fn main(
     return;
   }
   let has_ext = env_s1.valid;
-  let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+  let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u &&
+    (env_s1.valid || deferred_is_water_coat(flags));
   let has_translucent = HAS_TRANSLUCENCY && (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext;
   let lighting_mode = shading_view.lighting_mode;
   ${
@@ -4870,7 +4802,7 @@ ${T(`      let t_pre_fill = direct;
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.roughness}u: {
         var eff_dbg_r = mat_roughness;
-        if (!env_s1.valid && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+        if (deferred_is_water_coat(flags)) {
           let dbg_wc = deferred_decode_water_coat(flags);
           eff_dbg_r = mix(mat_roughness, dbg_wc.y, dbg_wc.x);
         }

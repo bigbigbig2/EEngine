@@ -2,7 +2,7 @@ import { SSSR_FRAME_WGSL, SSSR_MATH_WGSL } from "./sssr_common.js";
 import { REFL_TRACE_DIAGNOSTICS, REFL_SECONDARY_POOL_WGSL, SSSR_INDIRECT_LAYOUT_WGSL } from "../../render/reflections/SssrAbi.js";
 import { REFL_CHUNK_AND_QUEUE_WGSL } from "./refl_hit_light.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
-import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAbi.js";
+import { SSSR_SURFACE_LOBES_WGSL } from "./sssr_surface_lobes.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import {
   NATIVE_TEMPORAL_SEED_VIEW_WGSL,
@@ -63,22 +63,14 @@ fn refl_denoise_read_surface(pixel: vec2u) -> ReflDenoiseSurf {
   s.z = z;
   s.motion_valid = motion_valid;
   if (allow_coat && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
-    var s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-    if (closure_pool_active()) {
-      s1 = closure_pool_load_slab1(vec2u(px));
-    }
-    let wc = deferred_decode_water_coat(rt2.y);
-    let coat_w = select(wc.x, closure_slab1_coat_weight(s1), s1.valid);
-    if (coat_w > 0.02) {
-      let coat_r = select(wc.y, closure_slab1_coat_roughness(s1), s1.valid);
-      let coat_a = coat_r * coat_r;
-      if (coat_a < max_alpha) {
-        s.normal = select(base_n, closure_slab1_coat_normal(s1, base_n), s1.valid);
-        s.alpha = coat_a;
-        s.lobe = 1u;
-        s.eligible = true;
-        return s;
-      }
+    let coat = sssr_read_coat_lobe(vec2u(px), rt2.y, base_n);
+    let coat_alpha = coat.roughness * coat.roughness;
+    if (!coat.pending && coat.weight > 0.02 && coat_alpha < max_alpha) {
+      s.normal = coat.normal;
+      s.alpha = coat_alpha;
+      s.lobe = 1u;
+      s.eligible = true;
+      return s;
     }
   }
   if (base_a < max_alpha) {
@@ -107,7 +99,7 @@ ${SSSR_MATH_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
+${SSSR_SURFACE_LOBES_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
@@ -125,7 +117,7 @@ ${REFL_TILE_TO_WORK_XY_WGSL}
 @group(0) @binding(8) var gbuf_rt0: texture_2d<f32>;
 @group(0) @binding(9) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(10) var gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(11) var<storage, read> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(11) var reflection_lobes: texture_2d<u32>;
 
 @group(1) @binding(0) var history_signal: texture_2d<u32>;
 @group(1) @binding(1) var<storage, read> history_stats: array<u32>;
@@ -1097,7 +1089,7 @@ export function reflAtrousWgsl(level: 1 | 2 | 3): string {
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
+${SSSR_SURFACE_LOBES_WGSL}
 ${REFL_HALF_ROW_HELPER_WGSL}
 ${REFL_TILE_TO_WORK_XY_WGSL}
 
@@ -1108,7 +1100,7 @@ ${REFL_TILE_TO_WORK_XY_WGSL}
 @group(0) @binding(4) var final_depth: texture_depth_2d;
 @group(0) @binding(5) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(6) var gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(7) var<storage, read> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(7) var reflection_lobes: texture_2d<u32>;
 @group(0) @binding(8) var<storage, read> stats_curr: array<u32>;
 
 ${

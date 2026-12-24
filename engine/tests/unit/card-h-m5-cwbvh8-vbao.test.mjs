@@ -240,8 +240,9 @@ test("H/M5 Track B: Inline 32-bit VBAO bitmask, zero-overlap W_micro(rho), Bitma
   const vbaoHalfWgsl = vbaoHalfResComputeWgsl();
   assert.match(vbaoHalfWgsl, /var<workgroup> wg_vbao_depth: array<f32, 256>;/);
   assert.match(vbaoHalfWgsl, /var vbao_depth_pyramid: texture_2d<f32>;/);
-  assert.match(vbaoHalfWgsl, /vbao_closure_pool/);
-  assert.match(vbaoHalfWgsl, /vbao_read_coat_roughness/);
+  assert.match(vbaoHalfWgsl, /var reflection_lobes: texture_2d<u32>/);
+  assert.match(vbaoHalfWgsl, /sssr_read_coat_lobe\(full_px/);
+  assert.doesNotMatch(vbaoHalfWgsl, /CLOSURE_WAVE_SPILL/);
   assert.match(vbaoHalfWgsl, /vbao_bitmask_ggx_slice/);
   assert.match(vbaoHalfWgsl, /texture_storage_2d<rg32uint, write>/);
 
@@ -270,6 +271,8 @@ test("H/M5 Track B: Inline 32-bit VBAO bitmask, zero-overlap W_micro(rho), Bitma
   assert.doesNotMatch(wgslOff, /wg_vbao_half|vbao_half_in|vbao_upsample_half/);
 
   const halfGiWgsl = opaqueDeferredHalfResGiWgsl("", false);
+  assert.match(halfGiWgsl, /sssr_read_coat_lobe\(rep_pixel/);
+  assert.doesNotMatch(halfGiWgsl, /CLOSURE_WAVE_SPILL/);
   assert.match(halfGiWgsl, /pack2x16float\(vec2f\(clamp\(view_depth/);
   assert.match(inlineVbaoDiagnosticWgsl(), /fn inline_vbao_diagnostic/);
 });

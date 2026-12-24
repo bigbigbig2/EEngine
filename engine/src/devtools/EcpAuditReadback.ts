@@ -393,7 +393,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let rt0 = textureLoad(rt0_tex, sc, 0);
   let rt1 = textureLoad(rt1_tex, sc, 0);
   let rt2 = textureLoad(rt2_tex, sc, 0);
-  let valid = f32(rt2.y & 1u);
+  let valid = select(0.0, 1.0, deferred_has_pixel(rt2.y));
   let diffuse = rt0.rgb * rt0.rgb;
   let mat_occ = rt0.a;
   let f0 = rt1.rgb * rt1.rgb;

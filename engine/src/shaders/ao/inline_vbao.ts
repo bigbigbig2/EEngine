@@ -16,20 +16,13 @@
  * - When AO is disabled, the half-res pass and `rg32uint` texture release strictly to `0 Pass / 0 B`.
  */
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
-import {
-  CLOSURE_PIXEL_FLAG_COAT,
-  CLOSURE_TILE_FLAG_COAT,
-  SPARSE_CLOSURE_DISPATCH_X_STRIDE,
-  SPARSE_CLOSURE_POOL_META_V4,
-  SPARSE_CLOSURE_TILE_HEADER_V4
-} from "../../gpu/SparseTileClosurePoolAbi.js";
+import { SSSR_SURFACE_LOBES_WGSL } from "../sssr/sssr_surface_lobes.js";
 import {
   AO_PROFILES,
   type AmbientOcclusionMode
 } from "../../render/ao/AmbientOcclusionSettings.js";
 import {
-  DEFERRED_OCT_CODEC_WGSL,
-  OPAQUE_DEFERRED_FLAG_COAT
+  DEFERRED_OCT_CODEC_WGSL
 } from "../deferred_surface_read.js";
 
 export const INLINE_VBAO_PARAMS_BYTES = 48;
@@ -800,62 +793,12 @@ struct VbaoHalfUniforms {
 @group(0) @binding(3) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(4) var<uniform> vbao_u: VbaoHalfUniforms;
 @group(0) @binding(5) var out_vbao_half: texture_storage_2d<rg32uint, write>;
-@group(0) @binding(6) var<storage, read> vbao_closure_pool: array<vec4u>;
-@group(0) @binding(7) var<storage, read> vbao_closure_ctrl: array<u32>;
-
-override CLOSURE_WAVE_SPILL: bool = false;
-
-fn vbao_read_coat_roughness(pixel: vec2u) -> f32 {
-  let meta0 = vbao_closure_pool[0u];
-  let tiles_x = meta0.x;
-  if (tiles_x == 0u) {
-    return 0.114;
-  }
-  let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
-  let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-  if (h_v4 >= arrayLength(&vbao_closure_pool)) {
-    return 0.114;
-  }
-  let h0 = vbao_closure_pool[h_v4];
-  if (h0.w == 0u) {
-    return 0.114;
-  }
-  let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
-  var has_bit = false;
-  var rank = 0u;
-  if (bit < 32u) {
-    has_bit = (h0.x & (1u << bit)) != 0u;
-    let m = select((1u << bit) - 1u, 0u, bit == 0u);
-    rank = countOneBits(h0.x & m);
-  } else {
-    let sub = bit - 32u;
-    has_bit = (h0.y & (1u << sub)) != 0u;
-    let m = select((1u << sub) - 1u, 0u, sub == 0u);
-    rank = countOneBits(h0.x) + countOneBits(h0.y & m);
-  }
-  if (!has_bit) {
-    return 0.114;
-  }
-  let idx1 = h0.z + rank;
-  let s1_cap = vbao_closure_pool[1u].x;
-  let s1_at = (meta0.w >> 2u) + idx1;
-  if (idx1 >= s1_cap || s1_at >= arrayLength(&vbao_closure_pool)) {
-    return 0.114;
-  }
-  let s1 = vbao_closure_pool[s1_at];
-  if (((s1.z >> 24u) & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) {
-    return 0.114;
-  }
-  let enc = unpack4x8unorm(s1.y).y;
-  return max(0.002, enc * enc);
-}
+@group(0) @binding(6) var reflection_lobes: texture_2d<u32>;
 
 ${DEFERRED_OCT_CODEC_WGSL}
+${SSSR_SURFACE_LOBES_WGSL}
 ${INLINE_VBAO_MATH_WGSL}
 ${vbao16TapCoreWgsl("vbao_u", { ldsSide, constSlices: sConst, constSteps: kConst, constRevert: revertFixes })}
-
-var<workgroup> wg_vbao_wave_tile: u32;
-var<workgroup> wg_vbao_wave_ok: u32;
 
 @compute @workgroup_size(8, 8)
 fn main(
@@ -866,37 +809,8 @@ fn main(
 ) {
   let half_dims = vbao_u.dims_info.xy;
   let full_dims = vbao_u.dims_info.zw;
-  var half_px = id.xy;
-  var wg_lds_origin = vec2i(wg_id.xy * 16u) - vec2i(${ldsHalo});
-  var wave_active = true;
-  if (CLOSURE_WAVE_SPILL) {
-    if (lid == 0u) {
-      let tiles_x = vbao_closure_pool[0u].x;
-      let coat_count = vbao_closure_ctrl[8u];
-      let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
-      var ok = 0u;
-      var t_idx = 0u;
-      if (linear_wg < coat_count && tiles_x != 0u) {
-        let ct_base = vbao_closure_ctrl[5u] + vbao_closure_ctrl[6u] * 2u;
-        t_idx = vbao_closure_ctrl[ct_base + linear_wg];
-        let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + t_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-        if (h_v4 < arrayLength(&vbao_closure_pool) && (vbao_closure_pool[h_v4].w & ${CLOSURE_TILE_FLAG_COAT}u) != 0u) {
-          ok = 1u;
-        }
-      }
-      wg_vbao_wave_tile = t_idx;
-      wg_vbao_wave_ok = ok;
-    }
-    if (workgroupUniformLoad(&wg_vbao_wave_ok) == 0u) {
-      return;
-    }
-    let tiles_x = vbao_closure_pool[0u].x;
-    let tile_idx = workgroupUniformLoad(&wg_vbao_wave_tile);
-    let tile_xy = vec2u(tile_idx % tiles_x, tile_idx / tiles_x);
-    half_px = tile_xy * 4u + local_id.xy;
-    wg_lds_origin = vec2i(tile_xy * 8u) - vec2i(${ldsHalo});
-    wave_active = local_id.x < 4u && local_id.y < 4u;
-  }
+  let half_px = id.xy;
+  let wg_lds_origin = vec2i(wg_id.xy * 16u) - vec2i(${ldsHalo});
   let hi_full = vec2i(full_dims) - vec2i(1);
   // Preload coalesced ${ldsSide}x${ldsSide} full-res depth tile (${ldsSide * ldsSide * 4} B LDS).
   for (var i = 0u; i < ${ldsPasses}u; i++) {
@@ -908,7 +822,7 @@ fn main(
   }
   workgroupBarrier();
 
-  if (!wave_active || any(half_px >= half_dims)) {
+  if (any(half_px >= half_dims)) {
     return;
   }
   // 2x2 frame-jittered Checkerboard sub-pixel offset: TSR v2 converges full-res 1-px crevices across 4 frames.
@@ -924,9 +838,9 @@ fn main(
   let rt2 = textureLoad(deferred_rt2, vec2i(full_px), 0).xy;
   let world_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let roughness = max(0.002, rt1.a * rt1.a);
-  let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
-  var coat_roughness = 0.114;
-  ${revertFixes ? "" : "if (has_coat) {\n    coat_roughness = vbao_read_coat_roughness(full_px);\n  }"}
+  let coat = sssr_read_coat_lobe(full_px, rt2.y, world_n);
+  let has_coat = !coat.pending && coat.weight > 0.0;
+  let coat_roughness = ${revertFixes ? "0.114" : "coat.roughness"};
 
   let res = vbao_eval_16tap_hzb(
     full_px, half_px, wg_lds_origin, full_dims,

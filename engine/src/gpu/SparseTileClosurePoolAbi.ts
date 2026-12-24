@@ -1456,6 +1456,28 @@ fn finalize_wave_tile_indirect() {
   pool[2u] = vec4u(m2.x, m2.y, atomicLoad(&ctrl[16u]), atomicLoad(&ctrl[17u]));
   pool[3u] = vec4u(atomicLoad(&ctrl[15u]), wave_active, 1u, 1u);
 }
+
+// MegaLights must finish all material samples before its frame-wide history filter.
+// If it consumed more than one wave, start the environment resolve from the
+// immutable tile masks; the previous material payload addresses have expired.
+@compute @workgroup_size(1)
+fn prepare_wave_replay() {
+  let replay = atomicLoad(&ctrl[15u]) > 1u;
+  let tile_cap = atomicLoad(&ctrl[6u]);
+  let groups = select(0u, (tile_cap + 63u) >> 6u, replay);
+  wave_indirect[0u] = min(groups, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u);
+  wave_indirect[1u] = (groups + ${SPARSE_CLOSURE_DISPATCH_X_STRIDE - 1}u) >> 8u;
+  wave_indirect[2u] = select(0u, 1u, groups != 0u);
+  if (replay) {
+    atomicStore(&ctrl[2u], tile_cap);
+    atomicStore(&ctrl[3u], 0u);
+    atomicStore(&ctrl[11u], 0u);
+    atomicStore(&ctrl[15u], 0u);
+    atomicStore(&ctrl[16u], 0u);
+    atomicStore(&ctrl[17u], 0u);
+    atomicStore(&ctrl[19u], 0u);
+  }
+}
 `;
 
 /** Indirect 2-binding wave execution kernels (`[pool, ctrl]` ONLY — zero `wave_indirect` binding!). */
@@ -1511,6 +1533,26 @@ fn clear_prev_wave_headers(
   pool[h_v4 + 1u] = vec4u(0u);
   let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
   _ = atomicCompareExchangeWeak(&ctrl[st], 1u, 3u);
+}
+
+@compute @workgroup_size(64)
+fn requeue_wave_tiles(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let tile = ((group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x) << 6u) + lane;
+  if (tile >= atomicLoad(&ctrl[6u])) { return; }
+  let state = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+  let mask = atomicLoad(&ctrl[state + 1u]) | atomicLoad(&ctrl[state + 2u]);
+  if (mask != 0u) {
+    let header = ${SPARSE_CLOSURE_POOL_META_V4}u + tile * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+    pool[header] = vec4u(0u);
+    pool[header + 1u] = vec4u(0u);
+    atomicStore(&ctrl[state], 2u);
+  }
+  // The next planner already skips empty masks. Each lane owns one queue
+  // slot, so replay never needs an atomic append or a second tile list.
+  atomicStore(&ctrl[atomicLoad(&ctrl[4u]) + tile], tile);
 }
 
 @compute @workgroup_size(64)

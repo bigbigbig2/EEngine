@@ -31,7 +31,7 @@ import {
  *       `32 B/tile` dual-bitmap POPC headers + variable `16 B Slab 1` + on-demand `16 B Slab 2`.
  *
  * `RT2.y` (`flags`) bit allocation (32 bits, zero overlap):
- *   - bit  0      : OPAQUE_DEFERRED_FLAG_VALID (`0x00000001`)
+ *   - bit  0      : ordinary valid pixel. COAT without bit 0 denotes valid, zero-slab water film.
  *   - bit  1      : OPAQUE_DEFERRED_FLAG_TRANSLUCENT (`0x00000002`)
  *   - bit  2      : OPAQUE_DEFERRED_FLAG_COAT (`0x00000004`)
  *   - bits 3..5   : `seed_meta` (3 bits: motion_valid + 2-bit coverage code)
@@ -65,7 +65,6 @@ export const OPAQUE_DEFERRED_FLAG_CANOPY = 128;
 export const OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW = 0x01000000;
 export const OPAQUE_DEFERRED_FRAME_TAG_SHIFT = 25;
 export const OPAQUE_DEFERRED_FRAME_TAG_MASK = 0x7f;
-export const OPAQUE_DEFERRED_VALID_TAG_MASK = 0xfe000001;
 
 /** Sparse closure presence bitmask (only ~5-15% of pixels touch closure_pool). */
 export const OPAQUE_DEFERRED_EXT_MASK =
@@ -113,12 +112,17 @@ fn deferred_unpack_oct8(packed16: u32) -> vec3f {
   return deferred_oct_decode(e);
 }
 
-fn deferred_expected_valid_flags(frame_index: u32) -> u32 {
-  return ${OPAQUE_DEFERRED_FLAG_VALID}u | ((frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u);
+fn deferred_is_water_coat(flags: u32) -> bool {
+  return (flags & ${OPAQUE_DEFERRED_FLAG_VALID | OPAQUE_DEFERRED_FLAG_COAT}u) == ${OPAQUE_DEFERRED_FLAG_COAT}u;
+}
+
+fn deferred_has_pixel(flags: u32) -> bool {
+  return (flags & ${OPAQUE_DEFERRED_FLAG_VALID}u) != 0u || deferred_is_water_coat(flags);
 }
 
 fn deferred_is_valid_pixel(flags: u32, frame_index: u32) -> bool {
-  return (flags & ${OPAQUE_DEFERRED_VALID_TAG_MASK}u) == deferred_expected_valid_flags(frame_index);
+  return deferred_has_pixel(flags) &&
+    (flags >> ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u) == (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u);
 }
 
 // Floorless quadratic UNORM8 roughness codec: u = round(sqrt(r) * 255), r = max(0.002, (u/255)^2).
@@ -133,9 +137,8 @@ fn deferred_decode_roughness(enc: f32) -> f32 {
 }
 
 // M5 Zero-Slab Physical Water-Film Clearcoat Codec (IOR = 1.333 -> F0 = 0.02037, 0 B SparseTileClosurePool):
-// On pixels without a SparseTileClosurePool Slab 1 record (!s1.valid), RT2.y bits 6 (EMISSIVE) & 7 (CANOPY)
-// are guaranteed 0. When OPAQUE_DEFERRED_FLAG_COAT (bit 2) is set and !s1.valid, {bit 6, bit 7} carry a 2-bit
-// water-film level q in 0..3 -> vec2f(coat_weight, coat_roughness).
+// Only the producer can declare a zero-slab water film: COAT=1 and VALID=0.
+// In that encoding, bits 6 and 7 are the water level, including q=0.
 fn deferred_encode_water_coat_bits(water_coat: f32) -> u32 {
   if (!(water_coat > 0.02)) {
     return 0u;
@@ -145,6 +148,9 @@ fn deferred_encode_water_coat_bits(water_coat: f32) -> u32 {
 }
 
 fn deferred_decode_water_coat(flags: u32) -> vec2f {
+  if (!deferred_is_water_coat(flags)) {
+    return vec2f(0.0, 1.0);
+  }
   let q = ((flags >> 6u) & 1u) | (((flags >> 7u) & 1u) << 1u);
   let w = select(select(0.28, 0.56, q == 1u), select(0.82, 1.00, q == 3u), q >= 2u);
   let r = select(select(0.140, 0.085, q == 1u), select(0.045, 0.020, q == 3u), q >= 2u);
@@ -251,7 +257,7 @@ fn deferred_pack_mrt(
   let zero_slab_coat_bits = select(deferred_encode_water_coat_bits(zero_slab_water_coat), 0u, has_slab1);
   let frame_tag = (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
   let geom_oct8 = deferred_pack_oct8(geometry_normal);
-  let flags = ${OPAQUE_DEFERRED_FLAG_VALID}u |
+  let flags = select(${OPAQUE_DEFERRED_FLAG_VALID}u, 0u, zero_slab_coat_bits != 0u) |
     frame_tag |
     select(0u, ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u, receives_shadow) |
     select(0u, ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u, has_translucency) |
@@ -405,7 +411,10 @@ fn deferred_pack_mrt_fast_coat(
     frame_index,
     dither_frame
   );
-  p.rt2.y |= deferred_encode_water_coat_bits(water_coat);
+  let water_bits = deferred_encode_water_coat_bits(water_coat);
+  if (water_bits != 0u) {
+    p.rt2.y = (p.rt2.y & ~${OPAQUE_DEFERRED_FLAG_VALID}u) | water_bits;
+  }
   return p;
 }
 `;
@@ -526,7 +535,7 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
         mat.subsurfacePower = closure_slab2_subsurface_power(s2);
       }
     }
-  } else if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+  } else if (deferred_is_water_coat(flags)) {
     let wc = deferred_decode_water_coat(flags);
     mat.coatFactor = wc.x;
     mat.coatRoughness = wc.y;
@@ -710,7 +719,7 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
       }
     }
   }
-  if (!has_s1_valid && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+  if (!has_s1_valid && deferred_is_water_coat(flags)) {
     let wc = deferred_decode_water_coat(flags);
     mat.coatFactor = wc.x;
     mat.coatRoughness = wc.y;

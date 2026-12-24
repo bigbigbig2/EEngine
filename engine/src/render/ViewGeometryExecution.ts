@@ -1,3 +1,4 @@
+import { SSSR_LOBE_FRAGMENT_BINDING } from "../shaders/sssr/sssr_surface_lobes.js";
 import {
   nativePacketDepthIdPipelineDescriptor,
   nativePacketMrtPipelineDescriptor,
@@ -754,6 +755,7 @@ export interface ViewGeometryScheme2BOptions {
   readonly clearRt2: boolean;
   readonly onRt2Cleared?: () => void;
   readonly onClosureCleared?: () => void;
+  readonly initializeReflectionLobes: (encoder: GPUCommandEncoder) => void;
   readonly vtFeedbackTarget?: ViewGeometryVtFeedbackTarget;
   readonly surfaceWeatherUniform?: GPUBuffer;
   readonly precipitationOcclusionPacked?: GPUBuffer;
@@ -3385,7 +3387,8 @@ export class ViewGeometryExecution {
           {
             binding: NATIVE_MRT_CLOSURE_CTRL_BINDING,
             resource: { buffer: opts.mrt.closureCtrlBuffer }
-          }
+          },
+          { binding: SSSR_LOBE_FRAGMENT_BINDING, resource: opts.mrt.reflectionLobesView }
         );
       }
       return this.#mrtBindGroups.create(this.graphics.device, { layout: route.group1Layout, entries });
@@ -3523,6 +3526,7 @@ export class ViewGeometryExecution {
         }
 
         if (scheme2bActive) {
+          scheme2b.initializeReflectionLobes(encoder);
           // Step 1b: 8x8 Dual-Bitmap POPC Pre-Allocation for Scheme 2B Extended-Sparse HW MRT (0 Pass when no extended MRT routes).
           if (
             !recovery &&

@@ -2014,6 +2014,126 @@ entry: "runPineMaterialGpu",
       "R0.19 K04 first-frame lossless sparse closure pool gate: closed 0 B tax, 0 B Slab 2 when absent, 100% Slab 1 + Slab 2 + multi-bin mixed + HW/SW merge dense per-pixel parity, >65,535 tile list 2D indirect dispatch bounds, and production Renderer Frame-1 full-screen extended coverage."
   }),
   Object.freeze({
+    name: "sparse-closure-k04-reflection-input",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04ReflectionInputGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 90000,
+    description: "R0.27 production first-frame SSSR input coverage for a full-screen authored coat."
+  }),
+  Object.freeze({
+    name: "sparse-closure-k04-half-gi-input",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04HalfGiInputGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 90000,
+    description: "R0.27 first-frame Half-GI and environment dispatch with complete production SSSR coat input."
+  }),
+  Object.freeze({
+    name: "sparse-closure-k04-megalights-wave",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04MegaLightsWaveGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 120000,
+    description: "R0.27 production MegaLights routing and same-frame sparse closure spill execution."
+  }),
+  Object.freeze({
+    name: "sparse-closure-k04-megalights-dense-parity",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04MegaLightsDenseParityGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 180000,
+    description: "R0.27 sparse MegaLights spill versus dense closure same-input pixel parity."
+  }),
+  Object.freeze({
+    name: "sparse-closure-k04-closure-dense-parity",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04ClosureDenseParityGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 180000,
+    description: "R0.27 Direct local light parity for sparse and dense anisotropic closures."
+  }),
+  Object.freeze({
+    name: "sparse-closure-k04-megalights-aniso",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04MegaLightsAnisoGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 120000,
+    description: "R0.27 MegaLights second-frame parity with anisotropic Slab 2 and spill."
+  }),
+  Object.freeze({
+    name: "sparse-closure-k04-mixed-coat",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04MixedCoatGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 120000,
+    description: "R0.27 sparse and dense parity for about 1% coat coverage in Direct and MegaLights."
+  }),
+  Object.freeze({
+    name: "sparse-closure-k04-water-coat",
+    file: "engine/tests/oracle/sparse-closure-k04-gpu.mjs",
+    entry: "runSparseClosureK04WaterCoatGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: [
+      "tools/diagnostics/detectors/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 120000,
+    description: "R0.27 RT2-only water film in both local light routes with no Slab allocation."
+  }),
+  Object.freeze({
     name: "r107-omm-sidecar",
     file: "engine/tests/oracle/r107-omm-sidecar-gpu.mjs",
     entry: "runR107OmmSidecarGpu",

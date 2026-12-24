@@ -36,6 +36,9 @@ import {
 import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../../gpu/GpuLocalLightWorkAbi.js";
 import {
   CLOSURE_PIXEL_FLAG_SLAB2,
+  SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
+  SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS,
+  SPARSE_CLOSURE_DISPATCH_X_STRIDE,
   SPARSE_CLOSURE_POOL_READ_WGSL
 } from "../../gpu/SparseTileClosurePoolAbi.js";
 import {
@@ -63,6 +66,7 @@ import {
 } from "../gi/gi_cwbvh8.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import { ltcGgxWgsl } from "../ltc_ggx.js";
+import { SSSR_SURFACE_LOBES_WGSL } from "../sssr/sssr_surface_lobes.js";
 import { DEFERRED_SETTINGS_AND_VIEW_WGSL } from "../opaque_deferred_lighting.js";
 import {
   NATIVE_LOCAL_VSM_SAMPLER_BINDING,
@@ -606,6 +610,32 @@ fn ml_light_is_stochastic(tuple: u32, local_shadow_cnt: u32) -> bool {
 
 // Hoisted per-pixel closure cache: loads Slab 1 / Slab 2 AT MOST ONCE per pixel instead of
 // 3x per rect light + 1x per punctual light + 1x for canopy attenuation.
+const ML_CLOSURE_WAVE_WGSL = /* wgsl */ `
+@group(0) @binding(10) var<storage, read> deferred_closure_ctrl: array<u32>;
+
+fn ml_waiting_for_closure(pixel: vec2u) -> bool {
+  let tiles_x = deferred_closure_pool[0u].x;
+  let tile = (pixel.y / 8u) * tiles_x + pixel.x / 8u;
+  if (tiles_x == 0u || tile >= deferred_closure_ctrl[6u]) {
+    return false;
+  }
+  let state = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+  let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
+  return deferred_closure_ctrl[state] == 2u &&
+    closure_mask_has_bit(deferred_closure_ctrl[state + 1u], deferred_closure_ctrl[state + 2u], bit);
+}
+
+fn ml_wave_pixel(group: vec2u, lane: vec2u) -> vec2u {
+  let tiles_x = deferred_closure_pool[0u].x;
+  let slot = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+  if (tiles_x == 0u || slot >= deferred_closure_ctrl[3u]) {
+    return settings.dimensions.xy;
+  }
+  let tile = deferred_closure_ctrl[deferred_closure_ctrl[7u] + slot];
+  return vec2u(tile % tiles_x, tile / tiles_x) * 8u + lane;
+}
+`;
+
 const ML_PIXEL_CLOSURE_WGSL = /* wgsl */ `
 struct MlPixelClosure {
   s1: ClosureSlab1Load,
@@ -651,7 +681,7 @@ fn ml_load_pixel_closure(pixel: vec2u, rt2_y: u32, normal: vec3f) -> MlPixelClos
   c.fuzz_rough = 0.5;
   c.fuzz_color = vec3f(1.0);
   if (!closure_pool_active()) {
-    if ((rt2_y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+    if (deferred_is_water_coat(rt2_y)) {
       let wc = deferred_decode_water_coat(rt2_y);
       c.has_coat = true;
       c.coat_weight = wc.x;
@@ -665,7 +695,7 @@ fn ml_load_pixel_closure(pixel: vec2u, rt2_y: u32, normal: vec3f) -> MlPixelClos
   let s1 = closure_pool_load_slab1(pixel);
   c.s1 = s1;
   if (!s1.valid) {
-    if ((rt2_y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+    if (deferred_is_water_coat(rt2_y)) {
       let wc = deferred_decode_water_coat(rt2_y);
       c.has_coat = true;
       c.coat_weight = wc.x;
@@ -1194,16 +1224,29 @@ ${localVsmDecl}
 
 ${ML_LIGHT_HELPERS_WGSL}
 ${ML_PIXEL_CLOSURE_WGSL}
+${ML_CLOSURE_WAVE_WGSL}
 ${ML_EVAL_BRDF_DIRECT_WGSL}
 ${ltcHelper}
 
+override CLOSURE_WAVE_SPILL: bool = false;
+
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_id) lane: vec3u
+) {
   let dims = settings.dimensions.xy;
-  if (any(id.xy >= dims)) {
+  var pixel = id.xy;
+  if (CLOSURE_WAVE_SPILL) {
+    pixel = ml_wave_pixel(group.xy, lane.xy);
+  }
+  if (any(pixel >= dims)) {
     return;
   }
-  let pixel = id.xy;
+  if (!CLOSURE_WAVE_SPILL && ml_waiting_for_closure(pixel)) {
+    return;
+  }
   let out_idx = pixel.y * dims.x + pixel.x;
   let lighting_mode = shading_view.lighting_mode;
   if (lighting_mode != 0u && lighting_mode != 4u) {
@@ -1412,7 +1455,7 @@ fn ml_local_lookup(index: u32) -> LocalLightLookup {
   return LocalLightLookup(lighting_directory[at], lighting_directory[at + 1u]);
 }
 ${localLightConsumerHelpersWgsl("local_data", "local_light")}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
+${SSSR_SURFACE_LOBES_WGSL}
 ${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
 ${HEITZ_VNDF_WGSL}
 
@@ -1421,7 +1464,7 @@ ${HEITZ_VNDF_WGSL}
 @group(0) @binding(2) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(3) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(4) var<uniform> ml_params: MegaLightsV2Params;
-@group(0) @binding(5) var<storage, read> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(5) var reflection_lobes: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read_write> ml_ray_req_out: array<vec4u>;
 ${compactBindings}
 
@@ -1657,6 +1700,7 @@ fn main(
   @builtin(workgroup_id) wg_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
+  let frame_idx = ml_params.flags_frame.x;
   wg_stoch_cdf[lid] = 0.0;
   wg_stoch_cdf[lid + 64u] = 0.0;
   if (lid == 0u) {
@@ -1668,7 +1712,6 @@ fn main(
 
   let dims = settings.dimensions.xy;
   let half_w = (dims.x + 1u) >> 1u;
-  let frame_idx = ml_params.flags_frame.x;
   let ml_flags = ml_params.flags_frame.y;
   ${
     compactSort
@@ -1859,6 +1902,8 @@ fn main(
       workgroupBarrier();
     }
     let w_total = select(wg_stoch_cdf[stoch_n - 1u], wg_stoch_cdf_tmp[stoch_n - 1u], parity == 1u);
+    // Every lane needs the unnormalized total before any lane overwrites the CDF.
+    workgroupBarrier();
     if (lid == 0u) {
       wg_stoch_total_ok = select(0u, 1u, w_total > 0.0);
     }
@@ -1892,6 +1937,7 @@ fn main(
     wg_stoch_cdf[lid + 64u] = v1;
     workgroupBarrier();
     let w_total = wg_stoch_cdf[stoch_n - 1u];
+    workgroupBarrier();
     if (lid == 0u) {
       wg_stoch_total_ok = select(0u, 1u, w_total > 0.0);
     }
@@ -1939,18 +1985,16 @@ fn main(
       var coat_r = roughness;
       var has_coat_lobe = false;
       var has_distinct_coat_n = false;
-      if (has_coat_flag && closure_pool_active()) {
-        let s1 = closure_pool_load_slab1(pixel);
-        let cw = closure_slab1_coat_weight(s1);
-        let cr = closure_slab1_coat_roughness(s1);
-        if (cw > 1.0e-4) {
+      if (has_coat_flag) {
+        let coat = sssr_read_coat_lobe(pixel, rt2_y, normal);
+        if (!coat.pending && coat.weight > 1.0e-4) {
           has_coat_lobe = true;
-          coat_n = closure_slab1_coat_normal(s1, normal);
-          coat_r = cr;
+          coat_n = coat.normal;
+          coat_r = coat.roughness;
           has_distinct_coat_n = true;
-          if (cw > 0.25 && cr < roughness) {
+          if (coat.weight > 0.25 && coat_r < roughness) {
             vndf_n = coat_n;
-            vndf_r = cr;
+            vndf_r = coat_r;
           }
         }
       }
@@ -2626,7 +2670,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 export function megaLightsV2ShadeLitStochWgsl(
   compactSort = true,
   hasRectAreaLights = true,
-  hasPunctualLights = true
+  hasPunctualLights = true,
+  waveSpill = false
 ): string {
   const compactBindings = compactSort
     ? /* wgsl */ `
@@ -2635,7 +2680,23 @@ export function megaLightsV2ShadeLitStochWgsl(
 `
     : "";
 
-  const entryHeader = compactSort
+  const entryHeader = waveSpill
+    ? /* wgsl */ `
+@compute @workgroup_size(8, 8)
+fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) lane: vec3u) {
+  let pixel = ml_wave_pixel(group.xy, lane.xy);
+  let dims = settings.dimensions.xy;
+  if (any(pixel >= dims) || !closure_pool_load_slab1(pixel).valid) { return; }
+  let frame_idx = ml_params.flags_frame.x;
+  let qx = pixel.x >> 1u;
+  let qy = ${compactSort ? "pixel.y >> 1u" : "pixel.y"};
+  if ((pixel.x & 1u) != ((frame_idx ^ qy) & 1u)) { return; }
+  ${compactSort ? "if ((pixel.y & 1u) != (((frame_idx >> 1u) ^ qx) & 1u)) { return; }" : ""}
+  let half_idx = qy * ((dims.x + 1u) >> 1u) + qx;
+  let req = ml_ray_req[half_idx];
+  if (req.x == 0u || (req.y & ML_REQ_HAS_STOCH) == 0u) { return; }
+`
+    : compactSort
     ? /* wgsl */ `
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -2693,7 +2754,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   const shadeBody = !hasRectAreaLights
     ? /* wgsl */ `
-  let use_fast_std = !closure_pool_active() || !closure_pool_load_slab1(pixel).valid;
+  let use_fast_std = !deferred_is_water_coat(rt2_px.y) && !closure_pool_load_slab1(pixel).valid;
   if (use_fast_std) {
     var inc: GpuPrimitiveTypeTable;
     if (kind == 0u) {
@@ -2716,7 +2777,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     : !hasPunctualLights
       ? /* wgsl */ `
   if (kind == 2u) {
-    let use_fast_rect = !closure_pool_active() || !closure_pool_load_slab1(pixel).valid;
+    let use_fast_rect = !deferred_is_water_coat(rt2_px.y) && !closure_pool_load_slab1(pixel).valid;
     if (use_mis_spec) {
       if (use_fast_rect) {
         ml_eval_rect_mis_spec_fast(slot, pixel, frame_idx, world_pos, rt2_px.y, normal, view_dir, mat_f0, roughness, &ls);
@@ -2761,7 +2822,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }`
       : /* wgsl */ `
-  let use_fast_std = !closure_pool_active() || !closure_pool_load_slab1(pixel).valid;
+  let use_fast_std = !deferred_is_water_coat(rt2_px.y) && !closure_pool_load_slab1(pixel).valid;
   if (use_fast_std) {
     if (kind == 2u) {
       if (use_mis_spec) {
@@ -3165,11 +3226,13 @@ ${compactBindings}
 @group(1) @binding(0) var<storage, read> node: array<u32>;
 
 ${ML_PIXEL_CLOSURE_WGSL}
+${ML_CLOSURE_WAVE_WGSL}
 ${hasPunctualLights || hasRectAreaLights ? ML_EVAL_BRDF_DIRECT_WGSL : ""}
 ${hasRectAreaLights ? ML_EVAL_RECT_ANALYTIC_WGSL : ""}
 ${rectMisHelpers}
 
 ${entryHeader}
+  ${waveSpill ? "" : "if (ml_waiting_for_closure(pixel)) { return; }"}
   let rz = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(rz > 0.0 && rz <= 1.0)) {
     ml_ray_req[half_idx].z = 0u;

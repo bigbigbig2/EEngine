@@ -36,6 +36,7 @@ import {
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native/native_surface_lighting.js";
+import { selectLocalLightRouting } from "../../shaders/lighting/megalights_v2.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -197,6 +198,19 @@ function compileSceneGraph(
     bindSeed("view-buffer", (owner) => owner.frame.viewBuffer)
   );
   const usesDeferred = frameUsesDeferredGBuffer(request);
+  const reflectionsActive = usesDeferred && isSssrProfile(request.reflectionProfile);
+  const needsFrameLobes = (frame: SceneFrameBindings, hasCoat: boolean): boolean => {
+    if (reflectionsActive) return true;
+    if (!hasCoat) return false;
+    const lights = frame.view.environment.lights;
+    return request.aoProfile !== "off" || request.globalIllumination !== undefined ||
+      selectLocalLightRouting({
+        localLightCount: lights.activeLocalLightIds.length,
+        hasDirectionalLights: lights.directionalLights.count > 0,
+        hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights,
+        hasLocalShadows: Boolean(frame.localVsm?.active)
+      }) === "megaLightsV2";
+  };
   const nativeFrame = bind("native-surface-frame", (bindings) => ({ bindings }));
   const vtResources: ResourceId[] = [];
   let vtFeedback: ResourceId | undefined;
@@ -387,7 +401,8 @@ function compileSceneGraph(
               request.internalHeight,
               hasExt,
               frame.frameIndex,
-              hasSlab2
+              hasSlab2,
+              needsFrameLobes(frame, material.hasDeferredCoat)
             );
             const [neutralWeatherUniform, neutralWeatherOcc] =
               owners.surface.neutralSurfaceWeatherGpuBuffers;
@@ -395,6 +410,7 @@ function compileSceneGraph(
             const poId = weatherIds?.precipitationOcclusionPacked ?? precipitationOcclusionPacked;
             return {
               mrt: acquired.mrt,
+              initializeReflectionLobes: (encoder: GPUCommandEncoder) => owners.surface.initializeReflectionLobes(encoder, acquired.mrt),
               clearRt2: !recovery && acquired.needsRt2Clear,
               onRt2Cleared: !recovery
                 ? () => owners.surface.markDeferredRt2ClearedByScheme2B(frame.frameIndex)
@@ -1575,6 +1591,7 @@ function compileSceneGraph(
       hasActiveLocalShadows: Boolean(frame.localVsm?.active),
       hasActiveLocalContactShadows: false,
       hasDeferredExtended: material.hasDeferredExtended,
+      publishReflectionLobes: needsFrameLobes(frame, material.hasDeferredCoat),
       hasDeferredSlab2: material.hasDeferredSlab2,
       hasDeferredCoat: material.hasDeferredCoat,
       hasDeferredTranslucency: material.hasDeferredTranslucency,
@@ -1597,7 +1614,6 @@ function compileSceneGraph(
     request.debugView === RenderDebugViewValue.Velocity ||
     request.debugView === RenderDebugViewValue.HistoryValidity ||
     request.debugView === RenderDebugViewValue.Reactive;
-  const reflectionsActive = usesDeferred && isSssrProfile(request.reflectionProfile);
   // Color resolve, SunShadow, Reflections, MIP de-occlusion, and demanded debug share one exact history import.
   const previousIdentity =
     temporalPolicy !== "bypass" || temporalDebug || reflectionsActive || request.hasSunShadow
@@ -2002,7 +2018,7 @@ function compileSceneGraph(
               gbufRt0: mrt.rt0,
               gbufRt1: mrt.rt1,
               gbufRt2: mrt.rt2,
-              gbufClosurePool: mrt.closurePoolBuffer,
+              gbufReflectionLobes: mrt.reflectionLobes,
               gbufFrameIndex: frame.frameIndex,
               depth: texture(result.frame.depth),
               previousDepth: frame.previousDepth?.gpu_texture,

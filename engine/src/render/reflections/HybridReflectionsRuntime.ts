@@ -1,3 +1,4 @@
+import { SSSR_LOBE_BYTES, SSSR_LOBE_FORMAT } from "../../shaders/sssr/sssr_surface_lobes.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -15,7 +16,6 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
-import { SPARSE_CLOSURE_POOL_META_BYTES } from "../../gpu/SparseTileClosurePoolAbi.js";
 import { CLOUD_PARAMETERS_BYTES } from "../../shaders/clouds.js";
 import {
   OPAQUE_DEFERRED_RT0_FORMAT,
@@ -126,7 +126,7 @@ export interface HybridReflectionsFrameInput {
   readonly gbufRt0?: GPUTexture;
   readonly gbufRt1: GPUTexture;
   readonly gbufRt2: GPUTexture;
-  readonly gbufClosurePool: GPUBuffer;
+  readonly gbufReflectionLobes: GPUTexture | null;
   readonly gbufFrameIndex: number;
   readonly depth: GPUTexture;
   /** Previous frame full-res depth for zero-`work_surface` temporal disocclusion validation. */
@@ -383,6 +383,7 @@ export class HybridReflectionsRuntime {
   private readonly dummyAuthoredEnv: GPUTexture;
   private readonly dummyAuthoredEnvView: GPUTextureView;
   private readonly dummyRt0: GPUTexture;
+  private readonly dummyReflectionLobes: GPUTexture;
   private readonly dummyPrevDepth: GPUTexture;
   private readonly dummyCloudParams: GPUBuffer;
   private readonly dummyCloudBsm: GPUTexture;
@@ -479,6 +480,13 @@ export class HybridReflectionsRuntime {
     this.dummyAuthoredEnvView = this.dummyAuthoredEnv.createView();
     this.dummyRt0 = device.createTexture({ label: "Refl/dummy RT0", size: [1, 1], format: OPAQUE_DEFERRED_RT0_FORMAT, usage: GPUTextureUsage.TEXTURE_BINDING });
     this.track(this.dummyRt0, "texture", 4);
+    this.dummyReflectionLobes = device.createTexture({
+      label: "Refl/no extended lobes",
+      size: [1, 1],
+      format: SSSR_LOBE_FORMAT,
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.track(this.dummyReflectionLobes, "texture", SSSR_LOBE_BYTES);
     this.dummyPrevDepth = device.createTexture({ label: "Refl/dummy prev depth", size: [1, 1], format: "depth32float", usage: GPUTextureUsage.TEXTURE_BINDING });
     this.track(this.dummyPrevDepth, "texture", 4);
     this.dummyCloudParams = device.createBuffer({ label: "Refl/dummy cloud params", size: CLOUD_PARAMETERS_BYTES, usage: GPUBufferUsage.UNIFORM });
@@ -508,7 +516,7 @@ export class HybridReflectionsRuntime {
           uniform(0),
           sampled(1, "unfilterable-float"),
           sampled(2, "uint"),
-          storage(3, false),
+          sampled(3, "uint"),
           sampled(4, "depth"),
           sampled(5, "unfilterable-float"),
           sampled(6, "uint"),
@@ -552,7 +560,7 @@ export class HybridReflectionsRuntime {
           sampled(4, "unfilterable-float"),
           sampled(5, "uint"),
           storage(6, false),
-          storage(7, false),
+          sampled(7, "uint"),
           uniform(8),
           sampled(9, "float"),
           sampled(10, "unfilterable-float"),
@@ -803,7 +811,7 @@ export class HybridReflectionsRuntime {
           sampled(8, "unfilterable-float"),
           sampled(9, "unfilterable-float"),
           sampled(10, "uint"),
-          storage(11, false)
+          sampled(11, "uint")
         ]
       });
       const denoiseG1Layout = device.createBindGroupLayout({
@@ -834,7 +842,7 @@ export class HybridReflectionsRuntime {
           sampled(4, "depth"),
           sampled(5, "unfilterable-float"),
           sampled(6, "uint"),
-          storage(7, false),
+          sampled(7, "uint"),
           storage(8, false)
         ]
       });
@@ -1330,11 +1338,16 @@ export class HybridReflectionsRuntime {
         throw new RangeError(`Refl input ${format} does not match viewport/usage`);
       }
     }
-    if (
-      (input.gbufClosurePool.usage & GPUBufferUsage.STORAGE) === 0 ||
-      input.gbufClosurePool.size < SPARSE_CLOSURE_POOL_META_BYTES
-    ) {
-      throw new RangeError("Refl input sparse closure pool does not match storage buffer contract");
+    const lobes = input.gbufReflectionLobes;
+    if (lobes !== null && (
+      lobes.width !== Math.max(2, input.width) ||
+      lobes.height !== input.height ||
+      lobes.depthOrArrayLayers !== 1 ||
+      lobes.sampleCount !== 1 ||
+      lobes.format !== SSSR_LOBE_FORMAT ||
+      (lobes.usage & GPUTextureUsage.TEXTURE_BINDING) === 0
+    )) {
+      throw new RangeError("Refl input lobe texture does not match viewport/usage");
     }
     if (
       input.seed.format !== NATIVE_TEMPORAL_SEED_FORMAT ||
@@ -1737,6 +1750,7 @@ export class HybridReflectionsRuntime {
       throw new Error("Hybrid Reflections frame was already encoded");
     }
     const { input, set, write, maxAlpha, strength } = pending;
+    const reflectionLobes = this.view(input.gbufReflectionLobes ?? this.dummyReflectionLobes);
     if (input.diagnostic) {
       encoder.clearBuffer(input.diagnostic.buffer, 0, set.capacity.workPixels * 4);
     }
@@ -1940,7 +1954,7 @@ export class HybridReflectionsRuntime {
         { binding: 0, resource: { buffer: set.uniform } },
         { binding: 1, resource: this.view(input.gbufRt1) },
         { binding: 2, resource: this.view(input.gbufRt2) },
-        { binding: 3, resource: { buffer: input.gbufClosurePool } },
+        { binding: 3, resource: reflectionLobes },
         { binding: 4, resource: this.view(input.depth) },
         { binding: 5, resource: this.view(input.nearestDepth) },
         { binding: 6, resource: this.view(input.identity) },
@@ -2003,7 +2017,7 @@ export class HybridReflectionsRuntime {
         { binding: 4, resource: this.view(input.nearestDepth) },
         { binding: 5, resource: this.view(input.identity) },
         { binding: 6, resource: { buffer: input.currentExposure, size: 4 } },
-        { binding: 7, resource: { buffer: input.gbufClosurePool } },
+        { binding: 7, resource: reflectionLobes },
         { binding: 8, resource: { buffer: set.args } },
         { binding: 9, resource: input.prevLit.hdrView },
         { binding: 10, resource: input.prevLit.depthView },
@@ -2360,7 +2374,7 @@ export class HybridReflectionsRuntime {
         { binding: 8, resource: this.view(input.gbufRt0 ?? this.dummyRt0) },
         { binding: 9, resource: this.view(input.gbufRt1) },
         { binding: 10, resource: this.view(input.gbufRt2) },
-        { binding: 11, resource: { buffer: input.gbufClosurePool } }
+        { binding: 11, resource: reflectionLobes }
       ]
     });
     const denoiseG1 = this.groups.create(this.device, {
@@ -2433,7 +2447,7 @@ export class HybridReflectionsRuntime {
           { binding: 4, resource: this.view(input.depth) },
           { binding: 5, resource: this.view(input.gbufRt1) },
           { binding: 6, resource: this.view(input.gbufRt2) },
-          { binding: 7, resource: { buffer: input.gbufClosurePool } },
+          { binding: 7, resource: reflectionLobes },
           { binding: 8, resource: { buffer: set.statistics[write] } }
         ]
       });
@@ -2447,7 +2461,7 @@ export class HybridReflectionsRuntime {
           { binding: 4, resource: this.view(input.depth) },
           { binding: 5, resource: this.view(input.gbufRt1) },
           { binding: 6, resource: this.view(input.gbufRt2) },
-          { binding: 7, resource: { buffer: input.gbufClosurePool } },
+          { binding: 7, resource: reflectionLobes },
           { binding: 8, resource: { buffer: set.statistics[write] } }
         ]
       });
@@ -2777,6 +2791,7 @@ export class HybridReflectionsRuntime {
       this.releaseResource(this.dummyGiProbeGeom);
       this.releaseResource(this.dummyAuthoredEnv);
       this.releaseResource(this.dummyRt0);
+      this.releaseResource(this.dummyReflectionLobes);
       this.releaseResource(this.dummyPrevDepth);
       this.releaseResource(this.dummyCloudParams);
       this.releaseResource(this.dummyCloudBsm);

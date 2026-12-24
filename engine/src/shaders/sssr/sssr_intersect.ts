@@ -1,5 +1,5 @@
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
-import { CLOSURE_PIXEL_FLAG_SLAB2, SPARSE_CLOSURE_POOL_READ_WGSL } from "../../gpu/SparseTileClosurePoolAbi.js";
+import { SSSR_SURFACE_LOBES_WGSL } from "./sssr_surface_lobes.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import {
   REFL_TRACE_DIAGNOSTICS,
@@ -249,12 +249,12 @@ ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${SSSR_VNDF_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
+${SSSR_SURFACE_LOBES_WGSL}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(2) var gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(3) var<storage, read> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(3) var reflection_lobes: texture_2d<u32>;
 @group(0) @binding(4) var final_depth: texture_depth_2d;
 @group(0) @binding(5) var depth_hierarchy: texture_2d<f32>;
 @group(0) @binding(6) var work_identity: texture_2d<u32>;
@@ -320,19 +320,14 @@ fn sssr_read_mrt_candidate(pixel: vec2u, revert_sec_narrow: bool) -> SssrCandida
   }
   let base_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
   if (has_coat_flag) {
-    var s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-    if (closure_pool_active()) {
-      s1 = closure_pool_load_slab1(pixel);
-    }
-    let wc = deferred_decode_water_coat(rt2.y);
-    let coat_w = select(wc.x, closure_slab1_coat_weight(s1), s1.valid);
+    let coat = sssr_read_coat_lobe(pixel, rt2.y, base_n);
     base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(pixel), 0).a);
     base_alpha = base_r * base_r;
-    if (coat_w > 0.02) {
-      let coat_r = select(wc.y, closure_slab1_coat_roughness(s1), s1.valid);
+    if (!coat.pending && coat.weight > 0.02) {
+      let coat_r = coat.roughness;
       let coat_alpha = coat_r * coat_r;
       if (coat_alpha < max_alpha) {
-        c.normal = select(base_n, closure_slab1_coat_normal(s1, base_n), s1.valid);
+        c.normal = coat.normal;
         c.base_normal = base_n;
         c.alpha = coat_alpha;
         c.base_alpha_prime = base_alpha;
@@ -514,17 +509,12 @@ fn main(
     let rnd = refl_blue_noise_from_word(noise_tables[bn_idx >> 1u], bn_idx, frame.state.x);
     var reflected_view: vec3f;
     var used_aniso = false;
-    if (chosen.lobe == 0u && closure_pool_active() && deferred_closure_pool[1u].z != 0u) {
-      let s1_a = closure_pool_load_slab1(chosen_pixel);
-      if (s1_a.valid && (s1_a.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
-        let s2_a = closure_pool_load_slab2(s1_a);
-        let aniso_s = closure_slab2_anisotropy_strength(s2_a);
-        if (aniso_s > 1.0e-3) {
-          let t_world = closure_slab2_aniso_tangent(s2_a, vec3f(0.0));
-          let view_t = sssr_normalize((frame.view * vec4f(t_world, 0.0)).xyz);
-          reflected_view = sssr_reflection_aniso(sssr_normalize(view_origin), view_normal, view_t, chosen.alpha, aniso_s, rnd);
-          used_aniso = true;
-        }
+    if (chosen.lobe == 0u) {
+      let aniso = sssr_read_anisotropy(chosen_pixel);
+      if (aniso.strength > 1.0e-3) {
+        let view_t = sssr_normalize((frame.view * vec4f(aniso.tangent, 0.0)).xyz);
+        reflected_view = sssr_reflection_aniso(sssr_normalize(view_origin), view_normal, view_t, chosen.alpha, aniso.strength, rnd);
+        used_aniso = true;
       }
     }
     if (!used_aniso) {
@@ -752,7 +742,7 @@ ${SSSR_VNDF_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
+${SSSR_SURFACE_LOBES_WGSL}
 ${giWorldEnvironmentWgsl(air)}
 ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 
@@ -763,7 +753,7 @@ ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 @group(0) @binding(4) var depth_hierarchy: texture_2d<f32>;
 @group(0) @binding(5) var work_identity: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read> current_exposure: array<f32>;
-@group(0) @binding(7) var<storage, read> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(7) var reflection_lobes: texture_2d<u32>;
 @group(0) @binding(8) var<uniform> work_args: SssrIndirectWork;
 @group(0) @binding(9) var prev_lit_hdr: texture_2d<f32>;
 @group(0) @binding(10) var prev_lit_depth: texture_2d<f32>;
@@ -1058,19 +1048,11 @@ fn main(
     let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(chosen_pixel), 0).a);
     var chosen_alpha = base_r * base_r;
     if (!is_secondary && frame.physical.y > 0.5 && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
-      var s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-      if (closure_pool_active()) {
-        s1 = closure_pool_load_slab1(chosen_pixel);
-      }
-      let wc = deferred_decode_water_coat(rt2.y);
-      let coat_w = select(wc.x, closure_slab1_coat_weight(s1), s1.valid);
-      if (coat_w > 0.02) {
-        let coat_r = select(wc.y, closure_slab1_coat_roughness(s1), s1.valid);
-        let coat_a = coat_r * coat_r;
-        if (coat_a < frame.settings.x) {
-          chosen_normal = select(chosen_normal, closure_slab1_coat_normal(s1, chosen_normal), s1.valid);
-          chosen_alpha = coat_a;
-        }
+      let coat = sssr_read_coat_lobe(chosen_pixel, rt2.y, chosen_normal);
+      let coat_alpha = coat.roughness * coat.roughness;
+      if (!coat.pending && coat.weight > 0.02 && coat_alpha < frame.settings.x) {
+        chosen_normal = coat.normal;
+        chosen_alpha = coat_alpha;
       }
     }
 
