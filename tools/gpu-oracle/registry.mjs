@@ -2291,6 +2291,16 @@ entry: "runPineMaterialGpu",
     description: "Actual GI world and screen probe sparse Native alpha replay through a perforated canopy."
   }),
   Object.freeze({
+    name: "r112-first-optical-gi-fade",
+    file: "engine/tests/oracle/r214-gi-alpha-replay-gpu.mjs",
+    entry: "runR112FirstOpticalGiFadeGpu",
+    requiredLimits: {maxStorageBuffersPerShaderStage:16},
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 150000,
+    description: "Actual GI world and screen probe sparse Native alpha replay through a perforated canopy."
+  }),
+  Object.freeze({
     name: "r214-secondary-alpha",
     file: "engine/tests/oracle/r214-secondary-alpha-gpu.mjs",
     entry: "runR214SecondaryAlphaGpu",

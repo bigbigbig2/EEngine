@@ -11,6 +11,9 @@ import {StandardMaterial} from "../../.test-dist/material/StandardMaterial.js";
 import {TransparencyMode,DrawSide} from "../../.test-dist/material/enums.js";
 import {GPUCommandContext} from "../../.test-dist/framegraph/GPUCommandContext.js";
 import {GiInlineShadowAlphaBatch} from "../../.test-dist/render/gi/GiInlineShadowAlphaBatch.js";
+import {GiRenderer} from "../../.test-dist/render/gi/GiRenderer.js";
+import {NativeSurface} from "../../.test-dist/render/surface/NativeSurface.js";
+import {NATIVE_SURFACE_DEBUG_WORDS} from "../../.test-dist/debug/NativeSurfaceDebug.js";
 import {authoredTexture,evaluationImageKernels,releaseFixtureTexture} from "./texture-fixture.mjs";
 
 const W=160,H=112;
@@ -22,7 +25,11 @@ function canopy() {
   ]});
 }
 function check(ok,msg){if(!ok)throw new Error(msg);}
-export async function runR214GiAlphaReplayGpu(){
+export async function runR214GiAlphaReplayGpu(options={}){
+  const startupAudit=options?.startupAudit===true;
+  const giFrames=[],surfaceFrames=[],startupRows=[],seenCommands=new Set(),scopeByRaw=new WeakMap(),rawByCommand=new WeakMap(),surfacePrepared=new WeakMap();
+  let firstMark=null,firstFullFade=null;
+  const originalGiPrepare=GiRenderer.prototype.prepareFrame,originalSurfacePrepare=NativeSurface.prototype.prepareFrameNow,originalRawPass=GPUCommandEncoder.prototype.beginComputePass,originalGBufferEncode=NativeSurface.prototype.encodeGBuffer;
   const renderer=new Renderer({imageTextureKernels:await evaluationImageKernels(),enableVsm:true,enablePhysicalEnvironment:true,
     autoExposure:false,fixedExposure:1,globalIllumination:{enabled:true,profile:"performance"},ambientOcclusion:{enabled:false},
     screenSpaceReflections:{enabled:false}});
@@ -31,6 +38,12 @@ export async function runR214GiAlphaReplayGpu(){
   const originalJournal=GiInlineShadowAlphaBatch.prototype.prepareReplayJournal;
   const originalPass=GPUCommandContext.prototype.beginComputePass;
   try{
+    if(startupAudit){
+      GPUCommandEncoder.prototype.beginComputePass=function(desc){const pass=originalRawPass.call(this,desc);if(desc?.label){let tags=scopeByRaw.get(this);if(!tags){tags=[];scopeByRaw.set(this,tags);}tags.push(desc.label);}return pass;};
+      GiRenderer.prototype.prepareFrame=function(input){const frame=originalGiPrepare.call(this,input);rawByCommand.set(frame.command,frame.command.gpu_encoder);giFrames.push(frame);return frame;};
+      NativeSurface.prototype.prepareFrameNow=function(frame){const result=originalSurfacePrepare.call(this,frame);const bits=this.settingsWords[NATIVE_SURFACE_DEBUG_WORDS.borders]>>>16;const row={serial:frame.frameIndex,command:frame.command,raw:null,giWorldCandidate:frame.giWorldCandidate,giFade:frame.giFade,encodedFade:bits/65535,encodedBits:bits};surfaceFrames.push(row);surfacePrepared.set(this,row);return result;};
+      NativeSurface.prototype.encodeGBuffer=function(encoder){const row=surfacePrepared.get(this);if(row)row.raw=encoder;return originalGBufferEncode.call(this,encoder);};
+    }
     await renderer.initialize({context:new OffscreenCanvas(W,H).getContext("webgpu")});
     const device=renderer.device;device.addEventListener("uncapturederror",e=>errors.push(e.error.message));
     renderer.resize(W,H);renderer.bloom_enabled=false;renderer.fsr3_enabled=false;renderer.temporal_jitter_enabled=false;
@@ -78,6 +91,19 @@ export async function runR214GiAlphaReplayGpu(){
       const serial=renderer.frame_count;
       while(renderer.frame_count===serial){renderer.render(view);await new Promise(r=>setTimeout(r,4));check(performance.now()<deadline,"GI replay frame timeout");}
       await device.queue.onSubmittedWorkDone();frames++;
+      if(startupAudit){
+        await Promise.resolve();
+        const submitted=giFrames.filter(g=>g.command.submittedAtMs!=null&&!seenCommands.has(g.command));
+        for(const g of submitted){seenCommands.add(g.command);const rawEncoder=rawByCommand.get(g.command),surface=surfaceFrames.filter(x=>x.raw===rawEncoder&&x.serial===g.serial).at(-1);const scopes=scopeByRaw.get(rawByCommand.get(g.command))??[];
+          const row={frame:renderer.frame_count,serial:g.serial,submitMs:g.command.submittedAtMs,active:g.active,fade:g.fade,computeReady:g.computeReady,lightingResponse:g.lightingResponse,
+            worldReady:renderer.globalIlluminationEvidence(scene)?.worldReady,firstFullMaterial:renderer.startup.firstFullMaterialCompletedAtMs,firstFullOptical:renderer.startup.firstFullOpticalCompletedAtMs,
+            actualNativeSurface:surface?{serial:surface.serial,giWorldCandidate:surface.giWorldCandidate,giFade:surface.giFade,encodedFade:surface.encodedFade,encodedBits:surface.encodedBits,sameCommand:surface.raw===rawEncoder}:null,
+            actualGIResolve:scopes.includes("Opaque deferred/GI half-res resolve"),actualDeferredEnv:scopes.includes("Opaque deferred/GI & environment")};startupRows.push(row);
+          if(row.firstFullOptical!=null&&!firstMark)firstMark=row;
+          if(startupRows.length<=20 || (firstMark===row))console.log("R112_GI_ACTUAL "+JSON.stringify(row));
+          if(g.active&&g.fade===1&&row.actualDeferredEnv&&row.actualNativeSurface?.encodedBits===65535&&!firstFullFade)firstFullFade=row;
+        }
+      }
       check(errors.length===0,"GPU validation errors "+errors.join(";"));
       for(const c of captures.splice(0)){
         await c.b.mapAsync(GPUMapMode.READ);
@@ -100,12 +126,19 @@ export async function runR214GiAlphaReplayGpu(){
       if(a&&b&&a.count>0&&b.count>0&&a.hit+b.hit>0&&a.miss+b.miss>0){
         for(const [key,r] of Object.entries(best))check(r.count===r.requested&&r.overflow===0&&r.remaining===0&&r.remainingHigh===0&&r.unfinished===0&&r.unresolved===0&&r.phases>=r.count,
           "Native GI replay incomplete "+key+" "+JSON.stringify(r));
-        return {ok:true,frames,...best,gpuErrors:errors};
+        if(!startupAudit)return {ok:true,frames,...best,gpuErrors:errors};
+        if(firstMark&&firstFullFade){
+          const early=!!(firstMark&&firstFullFade&&firstMark.serial<firstFullFade.serial&&firstMark.active&&firstMark.fade<1&&firstMark.actualDeferredEnv&&firstMark.actualNativeSurface?.encodedBits<65535&&firstMark.actualNativeSurface?.sameCommand);
+          return {ok:true,frames,...best,gpuErrors:errors,startupAudit:{firstMark,firstFullFade,observedPrematureFullOptical:early,gateClosed:false,rows:startupRows}};
+        }
       }
     }
     throw new Error("Production GI alpha replay controls not established: "+JSON.stringify(best));
   }finally{
     active=false;GiInlineShadowAlphaBatch.prototype.prepareReplayJournal=originalJournal;GPUCommandContext.prototype.beginComputePass=originalPass;
+    GiRenderer.prototype.prepareFrame=originalGiPrepare;NativeSurface.prototype.prepareFrameNow=originalSurfacePrepare;GPUCommandEncoder.prototype.beginComputePass=originalRawPass;NativeSurface.prototype.encodeGBuffer=originalGBufferEncode;
     for(const c of captures)c.b.destroy();target?.destroy();renderer.destroy();if(texture)releaseFixtureTexture(texture);
   }
 }
+
+export async function runR112FirstOpticalGiFadeGpu(){return runR214GiAlphaReplayGpu({startupAudit:true});}
