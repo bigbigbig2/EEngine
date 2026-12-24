@@ -27,6 +27,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../lib")))
@@ -155,7 +156,53 @@ def relink_missing_images(source_root):
     return sorted(set(external)), relinked
 
 
+def mute_scene_seed_animation(scene):
+    """Only the judge's random-seed controls may override authored animation.
+
+    Blender can keep an authored cycles.seed FCurve active after assigning
+    the RNA value. Mute just these sampling controls in the active action
+    slot, leaving every physical scene/camera/material curve untouched. The
+    source .blend is never saved. Unsupported competing animation is caught
+    by the evaluated settings check rather than silently accepted.
+    """
+    data = scene.animation_data
+    if not data:
+        return []
+    paths = {"cycles.seed", "cycles.use_animated_seed"}
+    found = []
+    def mute(curves):
+        for curve in curves:
+            if curve.data_path in paths:
+                curve.mute = True
+                found.append(curve.data_path)
+    mute(data.drivers)
+    action = data.action
+    if action is not None:
+        for layer in getattr(action, "layers", ()):
+            for strip in layer.strips:
+                for bag in getattr(strip, "channelbags", ()):
+                    if bag.slot_handle == data.action_slot_handle:
+                        mute(bag.fcurves)
+        if hasattr(action, "fcurves"):
+            mute(action.fcurves)
+    return sorted(set(found))
+
+
+def evaluated_judge_settings(scene):
+    if bpy.context.scene != scene:
+        raise RuntimeError("Reference renderer scene is not the active scene")
+    evaluated = bpy.context.evaluated_depsgraph_get().scene_eval
+    if evaluated.original != scene:
+        raise RuntimeError("Reference evaluated scene identity mismatch")
+    actual = {k: getattr(evaluated.cycles, k) for k in JUDGE_SETTINGS
+              if hasattr(evaluated.cycles, k)}
+    if hasattr(evaluated.cycles, "use_animated_seed") and evaluated.cycles.use_animated_seed:
+        raise RuntimeError("Reference evaluated scene still uses animated seed")
+    return actual
+
+
 def configure_cycles_unbiased(scene, samples, seed, max_bounces):
+    muted_seed_paths = mute_scene_seed_animation(scene)
     scene.render.engine = "CYCLES"
     scene.cycles.samples = int(samples)
     if hasattr(scene.cycles, "use_animated_seed"):
@@ -189,7 +236,18 @@ def configure_cycles_unbiased(scene, samples, seed, max_bounces):
         scene.render.use_persistent_data = False
     scene.render.resolution_percentage = 100
     scene.render.film_transparent = False
-    settings = {k: getattr(scene.cycles, k) for k in JUDGE_SETTINGS if hasattr(scene.cycles, k)}
+    # Re-evaluate at the exact same authored frame/subframe. Reading only
+    # scene.cycles.seed cannot establish the value actually consumed by Cycles.
+    requested = {k: getattr(scene.cycles, k) for k in JUDGE_SETTINGS if hasattr(scene.cycles, k)}
+    frame, subframe = scene.frame_current, scene.frame_subframe
+    scene.update_tag()
+    scene.frame_set(frame, subframe=subframe)
+    settings = evaluated_judge_settings(scene)
+    for k, v in requested.items():
+        if settings.get(k) != v:
+            raise RuntimeError(f"Cycles evaluated setting differs from judge input: {k}={settings.get(k)!r}, expected={v!r}")
+    if scene.frame_current != frame or scene.frame_subframe != subframe:
+        raise RuntimeError("Reference scene time changed while evaluating judge settings")
     expect = {
         "samples": int(samples),
         "seed": int(seed),
@@ -206,6 +264,8 @@ def configure_cycles_unbiased(scene, samples, seed, max_bounces):
         ok = abs(got - v) <= 1e-6 if isinstance(v, float) and isinstance(got, (int, float)) else got == v
         if not ok:
             raise RuntimeError(f"Cycles post-condition failed for {k}: got={got!r}, want={v!r}")
+    settings["evaluatedSeedVerified"] = True
+    settings["mutedSeedAnimationCurves"] = muted_seed_paths
     return settings
 
 
@@ -215,8 +275,13 @@ def render_linear_rgb(scene, out_dir, tag, save_composited_png=None):
     directly on CompositorNodeRLayers -> Image, while optionally preserving the scene's original
     compositor output into save_composited_png on the same render pass.
     """
-    tmp = os.path.join(out_dir, f"_tmp_{tag}")
-    os.makedirs(tmp, exist_ok=True)
+    requested_seed = int(scene.cycles.seed)
+    rendered_frame = (scene.frame_current, scene.frame_subframe)
+    if evaluated_judge_settings(scene).get("seed") != requested_seed:
+        raise RuntimeError("Reference pre-render evaluated seed differs")
+    # Unique directory: a failed/cancelled earlier seed may not provide a
+    # stale file to the next successful render.
+    tmp = tempfile.mkdtemp(prefix=f"_tmp_{tag}_", dir=out_dir)
     orig_ng = getattr(scene, "compositing_node_group", None)
     orig_use_nodes = bool(getattr(scene, "use_nodes", False))
     orig_use_comp = bool(scene.render.use_compositing)
@@ -258,51 +323,73 @@ def render_linear_rgb(scene, out_dir, tag, save_composited_png=None):
     scene.render.image_settings.color_depth = "8"
     scene.render.filepath = save_composited_png if save_composited_png else os.path.join(tmp, "unused.png")
 
+    verified_pre = False
+    def verify_render_seed(render_scene):
+        nonlocal verified_pre
+        if (render_scene != scene or int(render_scene.cycles.seed) != requested_seed
+                or (render_scene.frame_current, render_scene.frame_subframe) != rendered_frame):
+            raise RuntimeError("Reference render-pre scene/seed/time identity mismatch")
+        verified_pre = True
+    bpy.app.handlers.render_pre.append(verify_render_seed)
     t0 = time.time()
-    bpy.ops.render.render(write_still=bool(save_composited_png))
-    seconds = time.time() - t0
-
-    # Clean up temporary compositor tap nodes so scene stays clean between seeds.
-    if created_ng is not None:
-        scene.compositing_node_group = orig_ng
-        bpy.data.node_groups.remove(created_ng)
-    else:
-        for lnk in added_links:
-            try:
-                ng.links.remove(lnk)
-            except Exception:
-                pass
-        for node in added_nodes:
-            try:
-                ng.nodes.remove(node)
-            except Exception:
-                pass
     try:
-        scene.use_nodes = orig_use_nodes
-    except Exception:
-        pass
-    scene.render.use_compositing = orig_use_comp
-
-    files = sorted(glob.glob(os.path.join(tmp, "linear*.exr")))
-    if not files:
-        raise RuntimeError(f"Expected 32-bit linear EXR output in {tmp}, found none")
-    inp = oiio.ImageInput.open(files[0])
-    spec = inp.spec()
-    pix = np.asarray(inp.read_image(0, 0, 0, spec.nchannels, oiio.FLOAT), dtype=np.float32).reshape(
-        spec.height, spec.width, spec.nchannels
-    )
-    inp.close()
-    rgb = np.ascontiguousarray(pix[:, :, :3], dtype=np.float32)
-    for f in glob.glob(os.path.join(tmp, "*")):
         try:
-            os.remove(f)
-        except OSError:
-            pass
-    try:
-        os.rmdir(tmp)
-    except OSError:
-        pass
-    return seconds, rgb
+            bpy.ops.render.render(write_still=bool(save_composited_png), scene=scene.name)
+        finally:
+            bpy.app.handlers.render_pre.remove(verify_render_seed)
+        seconds = time.time() - t0
+        if (not verified_pre or int(scene.cycles.seed) != requested_seed
+                or evaluated_judge_settings(scene).get("seed") != requested_seed
+                or (scene.frame_current, scene.frame_subframe) != rendered_frame):
+            raise RuntimeError("Reference completed render does not identify requested seed/time")
+
+        files = sorted(glob.glob(os.path.join(tmp, "linear*.exr")))
+        if len(files) != 1:
+            raise RuntimeError(f"Expected exactly one fresh 32-bit linear EXR output in {tmp}, got {len(files)}")
+        inp = oiio.ImageInput.open(files[0])
+        if inp is None:
+            raise RuntimeError("Cannot open reference EXR output")
+        try:
+            spec = inp.spec()
+            pix = np.asarray(inp.read_image(0, 0, 0, spec.nchannels, oiio.FLOAT), dtype=np.float32).reshape(
+                spec.height, spec.width, spec.nchannels
+            )
+        finally:
+            inp.close()
+        return seconds, np.ascontiguousarray(pix[:, :, :3], dtype=np.float32)
+    finally:
+        # Cleanup exact temporary compositor nodes and only this fresh
+        # directory, even when a seed/time guard or render/read fails.
+        try:
+            if created_ng is not None:
+                scene.compositing_node_group = orig_ng
+                bpy.data.node_groups.remove(created_ng)
+            else:
+                for lnk in added_links:
+                    try:
+                        ng.links.remove(lnk)
+                    except Exception:
+                        pass
+                for node in added_nodes:
+                    try:
+                        ng.nodes.remove(node)
+                    except Exception:
+                        pass
+            try:
+                scene.use_nodes = orig_use_nodes
+            except Exception:
+                pass
+            scene.render.use_compositing = orig_use_comp
+        finally:
+            for f in glob.glob(os.path.join(tmp, "*")):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(tmp)
+            except OSError:
+                pass
 
 
 def save_ocio_display_png(scene, rgb_linear, png_path):
