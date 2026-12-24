@@ -105,8 +105,8 @@ function createMockCommand() {
     },
     clearBuffer() {},
     copyBufferToBuffer() {},
-    flushSubmitted() {
-      for (const s of submissions) s.submitted?.(Promise.resolve());
+    flushSubmitted(fence = Promise.resolve()) {
+      for (const s of submissions) s.submitted?.(fence);
     },
   };
 }
@@ -641,6 +641,87 @@ test("R2.01 Core8 prepareCoreMeta copies updated optics/omm on in-place epoch bu
   query.prepareCoreMeta(cmd4);
   assert.deepEqual(copies.map((c) => c.label), ["omm"]);
   cmd4.flushSubmitted();
+});
+
+function coreMetaGenerationFixture() {
+  const { device } = createMockDevice({ maxBufferSize: 1024 * 1024 });
+  const make = (label, size = 16) => ({ ...device.createBuffer({ label, size, usage: 0 }), words: new Uint32Array(size / 4) });
+  const optics = make("optics", 48);
+  const omm = make("omm");
+  const query = Object.assign(Object.create(GiSceneQuery.prototype), {
+    device, maximumBytes: 1024 * 1024, buffers: [], textures: [],
+    top: make("top"), instanceCwbvh: make("inst"),
+    source: { sourceSnapshot: make("snapshot"), records: make("records"), count: 1 },
+    triangleCache: make("triCache"), triangleOrig: make("triOrig"),
+    triangleNormals: make("triNormals"), physToOrdinal: make("physToOrdinal"),
+    cwbvh8Nodes: make("nodes"), cwbvh8Leaves: make("leaves"), physToOrdinalCount: 1,
+    index: { primitives: 1 },
+    shadowOpticsBuffer: optics, shadowOmmWords: omm, shadowOpticsEpochValue: 1, shadowOmmEpochValue: 1,
+    emptyShadowOptics: make("default optics", 48), empty: make("default omm"),
+    coreMetaSnapshots: [], coreMetaRevision: 1, coreMetaCommand: null,
+    observe: () => {}, ensureTopLevelBuilt: () => {}, allocate: make,
+    releaseAfterFence: (buffers, fence) => { void fence.then(() => buffers.forEach((buffer) => buffer.destroy())); }
+  });
+  device.createBindGroup = ({ entries }) => entries.map(({ resource }) => resource.buffer);
+  const commands = () => {
+    const command = createMockCommand();
+    const copyOps = [];
+    command.copyBufferToBuffer = (src, start, dst, offset, bytes) => {
+      copyOps.push(() => dst.words.set(src.words.subarray(start / 4, (start + bytes) / 4), offset / 4));
+    };
+    command.writeOptics = (value) => copyOps.push(() => { optics.words[0] = value; });
+    command.replay = () => copyOps.forEach((operation) => operation());
+    return command;
+  };
+  return { query, optics, omm, make, commands };
+}
+
+test("R0.29 registered Core8 overrides inherit the producer epoch across submitted frames", () => {
+  const { query, optics, omm, commands } = coreMetaGenerationFixture();
+  const first = commands();
+  first.writeOptics(41);
+  query.prepareCoreMeta(first, { optics, ommWords: omm });
+  first.replay();
+  first.flushSubmitted();
+  const second = commands();
+  second.writeOptics(73);
+  query.setShadowResources({ optics, ommWords: omm, opticsEpoch: 2, ommEpoch: 1 });
+  const snapshot = query.prepareCoreMeta(second, { optics, ommWords: omm });
+  second.replay();
+  assert.equal(snapshot.arena.words[snapshot.offsets[4]], 73);
+});
+
+test("R0.29 Core8 groups prepared in one encoder retain their respective generations", async () => {
+  const { query, optics, omm, commands } = coreMetaGenerationFixture();
+  const command = commands();
+  const shadeLayout = {};
+  const shadowLayout = {};
+  command.writeOptics(17);
+  const oldShade = query.encodeInlineCore8ShadeGroup(command, shadeLayout, { optics, opticsEpoch: 1 });
+  command.writeOptics(29);
+  const newShadow = query.encodeInlineCore8ShadowGroup(command, shadowLayout, { optics, opticsEpoch: 2 });
+  const oldShadow = query.encodeInlineCore8ShadowGroup(command, shadowLayout, { optics, opticsEpoch: 1 });
+  command.replay();
+  const opticsWord = 4 * 16 / 4;
+  assert.deepEqual([oldShade[1].words[opticsWord], newShadow[3].words[opticsWord], oldShadow[3].words[opticsWord]], [17, 29, 17]);
+  let complete;
+  const fence = new Promise((resolve) => { complete = resolve; });
+  command.flushSubmitted(fence);
+  assert.equal(oldShade[1].destroyed, false);
+  assert.equal(oldShade[2].destroyed, false);
+  complete();
+  await fence;
+  assert.equal(oldShade[1].destroyed, true);
+  assert.equal(oldShade[2].destroyed, true);
+  assert.equal(newShadow[3].destroyed, false);
+});
+
+test("R0.29 Core8 rejects an independent override without its own epoch", () => {
+  const { query, make, commands } = coreMetaGenerationFixture();
+  const command = commands();
+  const independent = make("independent optics", 48);
+  assert.equal(query.prepareCoreMeta(command, { optics: independent }), null);
+  assert.ok(query.prepareCoreMeta(command, { optics: independent, opticsEpoch: 1 }));
 });
 
 test("R2.01 CWBVH-8 shaders never forge escape on uninitialized TLAS, missing instance root, or invalid transform", () => {

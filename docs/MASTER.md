@@ -22,13 +22,15 @@ verifies:
 
 | 大卡 | 当前任务与状态 | 恢复点 |
 |---|---|---|
-| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.29 能力包络与同帧绑定反证](design/eengine-universal-runbook.md#r029)，**BLOCKED**：Core8 无版本覆盖可能复用已失效读域，待以同一 encoder 原地换代证伪 | 先核 Core8 producer 与三个直接消费者，补同 buffer、无 epoch 和 fence 对照，再完成能力包络与 R0 集中复核 |
+| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.29 能力包络与同帧绑定反证](design/eengine-universal-runbook.md#r029)，**BLOCKED**：Core8 换代已修；无 BC 的资产等价路径尚未证明 | 核 BC 资产入口、低绑定与缺少 subgroup/间接首实例的实际消费者，再完成 R0 集中复核 |
 
 恢复时核对 HEAD、工作树与作用域内 AGENTS。当前保留四个并行源改动 `GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，禁止覆盖、编辑或暂存。回归基点为 `96cc09a4a`，独立审计见 `.local/validation/R0-R2-independent-audit.md`。
 
 R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡。按明确授权完成卡内独立修复与提交，全量验证及推送按用户授权范围执行。后续只更新本表和当前交接。
 
 ## 当前交接
+
+- **R0.29 Core8 换代与释放**。已登记的 optics/OMM 从生产者继承 epoch，独立覆盖必须明示版本。同一 encoder 不会覆写已交付的旧 arena，退役以实际 fence 为准。`.local/validation/R0.29/core8-generation-before.log` 两个负控失败，修复后 11/11（含 fence）；`core8-same-encoder.json` 中 D3D12 GPU 交错派发实际读到新旧版本 401/501，正反顺序、异长表均吻合。能力、f16 与材质路由三个点名文件另有 10/10；这些 CPU 合同不替代无 BC 资产或低绑定实机。
 
 - **原故障与已有候选**。R0.28 的原始 901 项负控显示目标副瓣可因抢槽顺序消失，见 `.local/validation/R0.28/distant-placement-sssr-secondary-cliff.json`。提交 `c62e6d51e` 保留 900 槽并引入同帧批次。它是本轮继续复核的候选。
 - **旧收据的覆盖范围**。`.local/validation/R0.28/sssr-secondary-cliff.json` 保存 899、900 和两组 901 的申请统计与目标方向，四组均为相位 0。探针将首末采样的 `raw_and_aux` 第 9 位做并集，末次采样已可能取到着色后的距离位。收据只能用于定位，无法签实际射线数、逐批守恒、命中、写回与合成。见 [cliff 探针](../engine/tests/oracle/sssr-algorithm-gpu.mjs)和[着色后的 aux 布局](../engine/src/shaders/sssr/sssr_common.ts)。

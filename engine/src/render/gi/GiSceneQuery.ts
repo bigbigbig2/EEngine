@@ -1989,11 +1989,23 @@ export class GiSceneQuery extends GiGpuOwner {
     this.ensureTopLevelBuilt(command);
     const optics = override?.optics ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics;
     const omm = override?.ommWords ?? this.shadowOmmWords ?? this.empty;
-    const effectiveOpticsEpoch =
-      override?.opticsEpoch ?? (override?.optics !== undefined ? -1 : this.shadowOpticsEpochValue);
-    const effectiveOmmEpoch =
-      override?.ommEpoch ?? (override?.ommWords !== undefined ? -1 : this.shadowOmmEpochValue);
-    let snapshot = this.coreMetaSnapshots.find(item => item.optics === optics && item.omm === omm);
+    const effectiveOpticsEpoch = override?.opticsEpoch ??
+      (optics === (this.shadowOpticsBuffer ?? this.emptyShadowOptics) ? this.shadowOpticsEpochValue : undefined);
+    const effectiveOmmEpoch = override?.ommEpoch ??
+      (omm === (this.shadowOmmWords ?? this.empty) ? this.shadowOmmEpochValue : undefined);
+    // The registered buffers inherit the producer's generation even when a consumer
+    // passes the same handle explicitly. An independent override must name its generation.
+    if (effectiveOpticsEpoch === undefined || effectiveOmmEpoch === undefined) {
+      return null;
+    }
+    const sameSources = (item: CoreMetaSnapshot): boolean => item.optics === optics && item.omm === omm;
+    const owned = this.coreMetaSnapshots.find((item) =>
+      sameSources(item) && item.lastCommand === command && item.revision === this.coreMetaRevision &&
+      item.opticsEpoch === effectiveOpticsEpoch && item.ommEpoch === effectiveOmmEpoch
+    );
+    // Copies recorded for another generation in this encoder cannot overwrite an arena
+    // already handed to a consumer, whose actual dispatch may be recorded much later.
+    let snapshot = owned ?? this.coreMetaSnapshots.find((item) => sameSources(item) && item.lastCommand !== command);
     const sources = [this.top, this.instanceCwbvh, this.source.sourceSnapshot, this.source.records,
       optics, omm, this.triangleOrig, this.triangleNormals, this.physToOrdinal];
     if (!snapshot) {
@@ -2017,7 +2029,13 @@ export class GiSceneQuery extends GiGpuOwner {
           this.coreMetaCommand = null;
           for (let index = this.coreMetaSnapshots.length - 1; index >= 0; index--) {
             const item = this.coreMetaSnapshots[index]!;
-            if (item.lastCommand === command) continue;
+            // Keep the last newly captured generation of each source pair. Older
+            // arenas are still live until this encoder's consumers reach the fence.
+            const superseded = this.coreMetaSnapshots.some((candidate, candidateIndex) =>
+              candidateIndex > index && candidate.lastCommand === command &&
+              candidate.optics === item.optics && candidate.omm === item.omm
+            );
+            if (item.lastCommand === command && !superseded) continue;
             this.coreMetaSnapshots.splice(index, 1);
             this.releaseAfterFence([item.arena, ...item.configs.values()], fence);
           }
@@ -2041,8 +2059,8 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     const firstUse = snapshot.revision < 0;
     const dynamicDirty = snapshot.revision !== this.coreMetaRevision;
-    const opticsDirty = firstUse || (effectiveOpticsEpoch >= 0 && snapshot.opticsEpoch !== effectiveOpticsEpoch);
-    const ommDirty = firstUse || (effectiveOmmEpoch >= 0 && snapshot.ommEpoch !== effectiveOmmEpoch);
+    const opticsDirty = firstUse || snapshot.opticsEpoch !== effectiveOpticsEpoch;
+    const ommDirty = firstUse || snapshot.ommEpoch !== effectiveOmmEpoch;
     if (firstUse || dynamicDirty || opticsDirty || ommDirty) {
       for (const [index, source] of sources.entries()) {
         const shouldCopy =

@@ -25,7 +25,7 @@ export async function runCore8FrozenMetaGpu(device) {
     triangleCache: source(9, 5), triangleOrig: source(4, 6), triangleNormals: source(4, 7), physToOrdinal: source(4, 8),
     cwbvh8Nodes: source(20, 9), cwbvh8Leaves: source(4, 10),
     index: { primitives: 19 }, physToOrdinalCount: 4, leafCount: 32,
-    shadowOpticsBuffer: opticsA, shadowOmmWords: ommA,
+    shadowOpticsBuffer: opticsA, shadowOmmWords: ommA, shadowOpticsEpochValue: 1, shadowOmmEpochValue: 1,
     observe() {}, ensureTopLevelBuilt() {}
   });
   const read = (binding, type = "read-only-storage") => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } });
@@ -57,8 +57,8 @@ export async function runCore8FrozenMetaGpu(device) {
   };
   const overrides = [
     { optics: opticsA, ommWords: ommA, smoothNormals: true },
-    { optics: opticsB, ommWords: ommA, smoothNormals: false },
-    { optics: opticsC, ommWords: ommB, smoothNormals: true }
+    { optics: opticsB, opticsEpoch: 1, ommWords: ommA, smoothNormals: false },
+    { optics: opticsC, opticsEpoch: 1, ommWords: ommB, ommEpoch: 1, smoothNormals: true }
   ];
   const expected = [[101, 102, 19, 1], [201, 102, 0, 1], [301, 302, 19, 1]];
   const run = async (order, expectedCopies) => {
@@ -94,7 +94,36 @@ export async function runCore8FrozenMetaGpu(device) {
     const reverse = await run([2, 0, 1], 0);
     query.invalidateTopLevel();
     const refreshed = await run([1, 2, 0], 12);
-    return { forward, reverse, refreshed, copies, allocatedBytes: query.byteLength };
+    const command = enter();
+    const before = query.encodeInlineCore8ShadeGroup(command, shade, { optics: opticsA });
+    const update = source(12, 401);
+    const mutableOpts = buffer(48, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, [501]);
+    const initial = query.encodeInlineCore8ShadeGroup(command, shade, { optics: mutableOpts, opticsEpoch: 1 });
+    command.copyBufferToBuffer(update, 0, mutableOpts, 0, 48);
+    const next = query.encodeInlineCore8ShadowGroup(command, shadow, { optics: mutableOpts, opticsEpoch: 2 });
+    const again = query.encodeInlineCore8ShadowGroup(command, shadow, { optics: mutableOpts, opticsEpoch: 1 });
+    assert.equal(query.encodeInlineCore8ShadowGroup(command, shadow, { optics: mutableOpts }), null);
+    const readback = buffer(64, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+    for (const [i, [group, pipe]] of [[next, shadowPipe], [before, shadePipe], [again, shadowPipe], [initial, shadePipe]].entries()) {
+      assert.ok(group);
+      const out = buffer(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+      const pass = command.encoder.beginComputePass();
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, group);
+      pass.setBindGroup(1, device.createBindGroup({ layout: outputLayout, entries: [{ binding: 0, resource: { buffer: out } }] }));
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      command.encoder.copyBufferToBuffer(out, 0, readback, i * 16, 16);
+    }
+    device.queue.submit([command.encoder.finish()]);
+    const fence = device.queue.onSubmittedWorkDone();
+    command.observers.forEach(observer => observer.submitted?.(fence));
+    await readback.mapAsync(GPUMapMode.READ);
+    const sameEncoder = Array.from(new Uint32Array(readback.getMappedRange()));
+    readback.unmap();
+    assert.deepEqual(sameEncoder, [401, 102, 19, 1, 101, 102, 19, 1, 501, 102, 19, 1, 501, 102, 19, 1]);
+    await fence;
+    return { forward, reverse, refreshed, sameEncoder, copies, allocatedBytes: query.byteLength };
   } finally {
     for (const item of [...buffers, ...query.buffers]) item.destroy();
   }
