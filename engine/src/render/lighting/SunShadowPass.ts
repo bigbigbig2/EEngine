@@ -20,6 +20,7 @@ import {
   SUN_SHADOW_PYR_DOWN_WGSL,
   SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS,
   SUN_SHADOW_TILE_EVIDENCE_BYTES,
+  SUN_CERT_PIXEL_AUDIT_HEADER_WORDS,SUN_CERT_PIXEL_AUDIT_STRIDE_WORDS,
   SUN_SHADOW_V2_DEFAULT_CONTACT_MAX_DIST_M,
   SUN_SHADOW_V2_DEFAULT_CWBVH_START_M,
   SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M,
@@ -162,7 +163,7 @@ interface PipelineEntry {
 // Two indirect dispatch structs: dimensions only. Exact counts live in the shared active tile header.
 const TILE_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
 const ACTIVE_TILE_HEADER_RESET = new Uint32Array(SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS);
-const TRACE_AUDIT_BYTES = 256 * 4;
+const TRACE_AUDIT_BYTES = SUN_CERT_PIXEL_AUDIT_HEADER_WORDS * 4;
 const STAGE1_VSM_SMRT_BINDINGS = new Set([2, 4, 8, 9, 10, 12]);
 const STAGE1_VSM_FILTER_BINDINGS = new Set([2, 4, 8, 9, 10, 12, 16]);
 const STAGE1_NOVSM_BINDINGS = new Set([4, 12]);
@@ -203,6 +204,8 @@ export class SunShadowPass {
   public certAuditForceTrace = false;
   public disableTileEvidence = false;
   public traceAuditEnabled = false;
+  /** Explicit cold per-pixel certificate receipts; no extra production storage. */
+  public certPixelAuditEnabled=false;
   public splitSigmaPassForTiming = false;
   /** Diagnostic lower limit only; production uses the actual device limit. */
   public dispatchLimitForTesting: number | null = null;
@@ -261,6 +264,7 @@ export class SunShadowPass {
     sigmaIndirectBuffer: GPUBuffer | null;
     tileFlagsBuffer: GPUBuffer | null;
     traceAuditBuffer: GPUBuffer | null;
+    certPixelAuditWords:number;
     alphaChunkArgs: GPUBuffer | null;
   }> {
     const [w, h] = this.size;
@@ -277,6 +281,7 @@ export class SunShadowPass {
       sigmaIndirectBuffer: this.sigmaIndirectBuffer,
       tileFlagsBuffer: this.tileFlagsBuffer,
       traceAuditBuffer: this.traceAuditBuffer,
+      certPixelAuditWords:this.certPixelAuditEnabled?SUN_CERT_PIXEL_AUDIT_STRIDE_WORDS:0,
       alphaChunkArgs: this.alphaChunkArgs
     };
   }
@@ -377,11 +382,12 @@ export class SunShadowPass {
     mode: SunShadowClassifyMode,
     hasRt2: boolean,
     needFarSmrt = true,
-    priority = PipelineCompilationPriority.Normal
+    priority = PipelineCompilationPriority.Normal,
+    certPixelAudit=false
   ): PipelineEntry {
     const effectiveFilter = mode === "smrt" ? "smrt" : mode === "point" ? "point" : vsmFilter;
     const effFar = mode === "smrt" ? needFarSmrt : true;
-    const key = `${effectiveFilter}/${Number(vsmActive)}/${mode}/${Number(hasRt2)}/${Number(effFar)}`;
+    const key = `${effectiveFilter}/${Number(vsmActive)}/${mode}/${Number(hasRt2)}/${Number(effFar)}/${Number(certPixelAudit)}`;
     let entry = this.classifyPipelines.get(key);
     if (entry !== undefined) {
       return entry;
@@ -401,7 +407,8 @@ export class SunShadowPass {
             { binding: 6, visibility: COMPUTE, buffer: { type: "storage" as const } },
             { binding: 7, visibility: COMPUTE, buffer: { type: "storage" as const } },
             { binding: 9, visibility: COMPUTE, buffer: { type: "storage" as const } },
-            { binding: 10, visibility: COMPUTE, buffer: { type: "storage" as const } }
+            { binding: 10, visibility: COMPUTE, buffer: { type: "storage" as const } },
+            ...(certPixelAudit?[{binding:11,visibility:COMPUTE,buffer:{type:"storage" as const}}]:[])
           ]
         : [{ binding: 8, visibility: COMPUTE, storageTexture: { access: "write-only" as const, format: "rgba8unorm" as const } }])
     ];
@@ -431,7 +438,7 @@ export class SunShadowPass {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const mod = this.device.createShaderModule({
       label: `SunShadow/classify/${key}`,
-      code: sunShadowClassifyAndPreMarchWgsl(vsmFilter, vsmActive, mode, hasRt2, effFar)
+      code: sunShadowClassifyAndPreMarchWgsl(vsmFilter, vsmActive, mode, hasRt2, effFar,certPixelAudit)
     });
     const created: PipelineEntry = {
       layouts,
@@ -1031,12 +1038,16 @@ export class SunShadowPass {
       this.releaseTintResources();
     }
 
-    if (this.traceAuditEnabled) {
-      if (this.traceAuditBuffer === null) {
+    if (this.traceAuditEnabled||this.certPixelAuditEnabled) {
+      const bytes=TRACE_AUDIT_BYTES+(this.certPixelAuditEnabled?width*height*SUN_CERT_PIXEL_AUDIT_STRIDE_WORDS*4:0);
+      if(bytes>Math.min(this.device.limits.maxBufferSize,this.device.limits.maxStorageBufferBindingSize))
+        throw new RangeError("Certificate pixel diagnostic exceeds device buffer limits");
+      if (this.traceAuditBuffer === null||this.traceAuditBuffer.size!==bytes) {
+        this.releaseTracked(this.traceAuditBuffer);
         this.traceAuditBuffer = this.trackBuffer(
           this.device.createBuffer({
             label: "SunShadow/trace audit",
-            size: TRACE_AUDIT_BYTES,
+            size:bytes,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
           }),
           "SunShadow/trace audit"
@@ -1160,6 +1171,11 @@ export class SunShadowPass {
     // Any receiver pixel p (p.y >= sceneMinY) whose ray p + t*s hits [bmin, bmax] satisfies
     // t <= min(50, (bmax.y - sceneMinY) / s.y) when s.y > 0.05, so all colored-glass shadow
     // receivers lie inside sweepBox = union(glassBox, glassBox - s * tMax) +/- penumbra pad.
+    // Current receiver bounds are a demand receipt, NOT proof that the
+    // asynchronous transmissive kernel/Native owner can serve this frame.
+    // Keep demand independently so a cold pipeline cannot certify its cone clear.
+    let transparentDemand=inputs.transparentCasterBounds!=null||
+      (inputs.transparentCasterBounds===undefined&&inputs.shadowQuery?.hasTransparentShadowCasters===true);
     let transmissive = shadowQuery !== null && shadowQuery.hasTransparentShadowCasters;
     let transAabbMin: readonly [number, number, number] | null = null;
     let transAabbMax: readonly [number, number, number] | null = null;
@@ -1168,7 +1184,8 @@ export class SunShadowPass {
       | undefined;
     if (inputs.transparentCasterBounds === null) {
       transmissive = false;
-    } else if (transmissive && inputs.transparentCasterBounds !== undefined) {
+      transparentDemand=false;
+    } else if (transparentDemand && inputs.transparentCasterBounds !== undefined) {
       const tb = inputs.transparentCasterBounds;
       const pad = Math.max(0.5, 45.0 * inputs.tanSunAngularRadius);
       transAabbMin = [tb.min[0] - pad, tb.min[1] - pad, tb.min[2] - pad];
@@ -1210,7 +1227,7 @@ export class SunShadowPass {
           outsidePlane(r2x, r2y, r2z, r2w) ||
           outsidePlane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w)
         ) {
-          transmissive = false;
+          transmissive = false;transparentDemand=false;
         }
       }
     }
@@ -1330,7 +1347,7 @@ export class SunShadowPass {
     // When an on-demand variant (e.g. first `hasAlphaOmm=true` scene) is compiling asynchronously,
     // `useCwbvh` is false -> `needFarSmrt` activates real VSM SMRT fallback instead of dropping shadows
     // to 1.0, and the `useCwbvh` transition resets temporal history so bootstrap frames never bleed in.
-    const auditActive = this.traceAuditEnabled;
+    const auditActive = this.traceAuditEnabled||this.certPixelAuditEnabled;
     // A scene without active MASK never allocates the continuation batch or binds
     // its scratch. When coverage is warming up the real inline path retains its
     // pending marker rather than silently using absent OMM as clear.
@@ -1406,7 +1423,7 @@ export class SunShadowPass {
       inputs.vsmActive,
       classifyMode,
       hasRt2,
-      needFarSmrt
+      needFarSmrt,PipelineCompilationPriority.Normal,this.certPixelAuditEnabled&&classifyMode==="smrt"
     );
     const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(useTint, hasMovingInstances) : null;
     const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(useTint) : [null, null];
@@ -1483,7 +1500,8 @@ export class SunShadowPass {
           : SUN_SHADOW_V2_DEFAULT_CONTACT_MAX_DIST_M,
         cwbvhStartM: SUN_SHADOW_V2_DEFAULT_CWBVH_START_M,
         maxNeff: dynamicMaxNeff,
-        hasTransparent: useTint,
+        hasTransparent:transparentDemand,
+        transparentPending:transparentDemand&&!useTint,
         bypassSigma,
         hasRt2: inputs.deferredRt2View !== undefined && inputs.deferredRt2View !== null,
         temporalValid: this.historyValid && inputs.temporalSeedView !== undefined && inputs.temporalSeedView !== null,
@@ -1497,9 +1515,9 @@ export class SunShadowPass {
         historyPing: prevIdx,
         revertM2fEdge,
         jitterDeltaPx,
-        transparentAabbMin: useTint ? transAabbMin : null,
-        transparentAabbMax: useTint ? transAabbMax : null,
-        transparentBoxes: useTint ? transBoxesPadded : undefined,
+        transparentAabbMin: transparentDemand ? transAabbMin : null,
+        transparentAabbMax: transparentDemand ? transAabbMax : null,
+        transparentBoxes: transparentDemand ? transBoxesPadded : undefined,
         movingAabbMin: movingBounded ? movingAabbMin : null,
         movingAabbMax: movingBounded ? movingAabbMax : null,
         movingBoxes: movingBounded ? movingBoxesPadded : undefined,
@@ -1547,7 +1565,8 @@ export class SunShadowPass {
             { binding: 6, resource: { buffer: this.activeTilesBuffer! } },
             { binding: 7, resource: { buffer: this.tileIndirectBuffer! } },
             { binding: 9, resource: { buffer: this.tileFlagsBuffer! } },
-            { binding: 10, resource: { buffer: this.tileEvidenceBuffer! } }
+            { binding: 10, resource: { buffer: this.tileEvidenceBuffer! } },
+            ...(this.certPixelAuditEnabled?[{binding:11,resource:{buffer:this.traceAuditBuffer!}}]:[])
           ]
         : [{ binding: 8, resource: outView }])
     ];

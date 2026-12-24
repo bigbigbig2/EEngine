@@ -2186,6 +2186,16 @@ entry: "runPineMaterialGpu",
     description: "R0.27 RT2-only water film in both local light routes with no Slab allocation."
   }),
   Object.freeze({
+    name:"r216-solar-pixel-certificate",
+    file:"engine/tests/oracle/r216-solar-pixel-certificate-gpu.mjs",
+    entry:"runR216SolarPixelCertificateGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:180000,
+    description:"Real per-pixel solar certificate decisions, mixed UNKNOWN tiles, independent analytic geometry and fixed-phase forced differential."
+  }),
+  Object.freeze({
     name:"r215-real-vsm-taps",
     file:"engine/tests/oracle/r215-real-vsm-taps-gpu.mjs",
     entry:"runR215RealVsmTapsGpu",

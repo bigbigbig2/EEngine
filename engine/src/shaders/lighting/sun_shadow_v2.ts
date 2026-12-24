@@ -86,12 +86,22 @@ export const SUN_SHADOW_V2_FLAGS = Object.freeze({
   hasAlphaTested: 1 << 17,
   hasUnbackedAlpha: 1 << 18,
   certAuditForceTrace: 1 << 19,
-  disableTileEvidence: 1 << 20
+  disableTileEvidence: 1 << 20,
+  transparentPending:1<<21
 } as const);
 
 /** R2.10 explicit 8x8 tile solar shadow certificate ABI (`16 B / tile`: state/reasons, blocker [min,max] m, receiver span m). */
 export const SUN_SHADOW_TILE_EVIDENCE_WORDS = 4;
 export const SUN_SHADOW_TILE_EVIDENCE_BYTES = SUN_SHADOW_TILE_EVIDENCE_WORDS * 4;
+
+/** Cold per-pixel path receipts. Stored only on explicit oracle demand after
+ * the existing 256 trace-audit words; no production allocation or operations. */
+export const SUN_CERT_PIXEL_AUDIT_HEADER_WORDS=256;
+export const SUN_CERT_PIXEL_AUDIT_STRIDE_WORDS=12;
+export const SUN_CERT_PIXEL_AUDIT_FLAGS=Object.freeze({
+  surface:1,eligible:2,excluded:4,short:8,queued:16,stage2:32,traced:64,
+  everPending:128,resolved:256,handoff:512,proofLit:1024,proofDark:2048,vsmPending:4096,alphaPending:8192,routePending:16384
+});
 
 export const SUN_SHADOW_CERT_STATE = Object.freeze({
   unknown: 0,
@@ -167,6 +177,7 @@ export interface SunShadowV2ParamsInput {
   readonly contactThicknessM?: number;
   readonly contactSteps?: number;
   readonly hasTransparent: boolean;
+  readonly transparentPending?:boolean;
   readonly bypassSigma: boolean;
   readonly hasRt2: boolean;
   readonly temporalValid: boolean;
@@ -261,6 +272,7 @@ export function packSunShadowV2Params(
   if (input.hasTransparent) {
     flags |= SUN_SHADOW_V2_FLAGS.hasTransparent;
   }
+  if(input.transparentPending===true)flags|=SUN_SHADOW_V2_FLAGS.transparentPending;
   if (input.bypassSigma) {
     flags |= SUN_SHADOW_V2_FLAGS.bypassSigma;
   }
@@ -531,6 +543,7 @@ const SUN_FLAG_CWBVH: u32 = ${SUN_SHADOW_V2_FLAGS.cwbvhActive}u;
 const SUN_FLAG_WPO: u32 = ${SUN_SHADOW_V2_FLAGS.wpoActive}u;
 const SUN_FLAG_CONTACT: u32 = ${SUN_SHADOW_V2_FLAGS.contactEnabled}u;
 const SUN_FLAG_TRANSPARENT: u32 = ${SUN_SHADOW_V2_FLAGS.hasTransparent}u;
+const SUN_FLAG_TRANSPARENT_PENDING:u32=${SUN_SHADOW_V2_FLAGS.transparentPending}u;
 const SUN_FLAG_BYPASS_SIGMA: u32 = ${SUN_SHADOW_V2_FLAGS.bypassSigma}u;
 const SUN_FLAG_HAS_RT2: u32 = ${SUN_SHADOW_V2_FLAGS.hasRt2}u;
 const SUN_FLAG_TEMPORAL_VALID: u32 = ${SUN_SHADOW_V2_FLAGS.temporalValid}u;
@@ -615,6 +628,20 @@ fn sun_build_basis(n: vec3f) -> mat2x3<f32> {
   let t = vec3f(1.0 + sign_z * n.x * n.x * a, sign_z * b, -sign_z * n.x);
   let bt = vec3f(b, sign_z + n.y * n.y * a, -n.y);
   return mat2x3<f32>(t, bt);
+}
+
+struct SunQueryRay { originNear:vec4f,directionFar:vec4f, }
+fn sun_geometry_query_ray(position:vec3f,sun_face:vec3f,mapped_face:vec3f,cam_dist:f32,stbn:vec2f,
+  p:SunShadowV2Params,flags:u32,hasRt2:bool)->SunQueryRay{
+  let sun_dir=p.sun_dir_tan.xyz;
+  let disk=sun_concentric_disk(stbn)*p.sun_dir_tan.w;
+  let basis=sun_build_basis(sun_dir);
+  let ray_dir=normalize(sun_dir+basis[0]*disk.x+basis[1]*disk.y);
+  let revert=(flags&SUN_FLAG_REVERT_M2F_EDGE)!=0u;
+  let grazing=1.0-max(dot(sun_face,sun_dir),0.0);
+  let curve=select(clamp((1.0-max(dot(sun_face,mapped_face),0.0))*20.0,0.0,1.0),1.0,revert||!hasRt2);
+  let lift=max(0.0015,cam_dist*0.00025)+max(0.0095,cam_dist*0.00095)*grazing*grazing*curve;
+  return SunQueryRay(vec4f(position+sun_face*lift,p.range_params.x),vec4f(ray_dir,max(p.range_params.z,45.0)));
 }
 
 fn sun_pack_raw(vis: f32, dist_m: f32, needs_cwbvh: bool) -> u32 {
@@ -795,7 +822,8 @@ export function sunShadowClassifyAndPreMarchWgsl(
   vsmActive: boolean,
   mode: SunShadowClassifyMode = "smrt",
   hasRt2 = true,
-  needFarSmrt = true
+  needFarSmrt = true,
+  certPixelAudit=false
 ): string {
   const isSmrt = mode === "smrt";
   const isPoint = mode === "point";
@@ -1252,7 +1280,7 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
                   if (px_cert_reasons == 0u) {
                     px_cert_state = SUN_CERT_ALL_DARK;
                   }
-                  if (allow_short_circuit) {
+                  if (allow_short_circuit&&px_cert_state==SUN_CERT_ALL_DARK) {
                     needs_cwbvh = false;
                     hzb_short_circuit = true;
                     vis = 0.0;
@@ -1404,6 +1432,7 @@ ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
 ${vsmActive && isSmrt ? "@group(0) @binding(4) var<storage, read> vsm_cull_aux: array<u32>;" : ""}
 @group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
 ${isSmrt ? "@group(0) @binding(6) var<storage, read_write> active_tiles: array<atomic<u32>>;\n@group(0) @binding(7) var<storage, read_write> tile_indirect: array<atomic<u32>>;\n@group(0) @binding(9) var<storage, read_write> tile_flags: array<u32>;\n@group(0) @binding(10) var<storage, read_write> tile_evidence: array<SunShadowTileEvidence>;" : ""}
+${certPixelAudit&&isSmrt?"@group(0) @binding(11) var<storage,read_write> trace_audit:array<atomic<u32>>;":""}
 ${isSmrt ? "" : "@group(0) @binding(8) var direct_out: texture_storage_2d<rgba8unorm, write>;"}
 
 ${group1Wgsl}
@@ -1457,6 +1486,7 @@ fn main(
     let reverse_z = textureLoad(contact_depth, vec2i(pixel), 0);
     if (!(reverse_z > 0.0 && reverse_z <= 1.0) || !evaluate_sun) {
       raw_vis_dist[pixel_idx] = sun_pack_raw(1.0, SUN_NO_HIT_DIST, false);
+      ${certPixelAudit&&isSmrt?`atomicStore(&trace_audit[256u+pixel_idx*12u],260u);`:""}
       ${isSmrt ? "atomicOr(&wg_tile_vis_flags, 1u);\n      th_cert_packed = 128u;" : "textureStore(direct_out, vec2i(pixel), vec4f(1.0, 1.0, 1.0, 0.0));"}
     } else {
       let cam_pos = settings.camera_position_exposure.xyz;
@@ -1567,7 +1597,12 @@ fn main(
           ? "receives_shadow && !backface_culled && contact_vis > 0.0 && (flags & SUN_FLAG_CWBVH) != 0u && cam_dist <= sun_params.range_params.z"
           : "false"
       };
+      let trans_hit_px=receives_shadow&&!backface_culled&&contact_vis>0.0&&
+        (flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_dir,sun_params,max(sun_params.range_params.z,45.0),flags);
+      var trans_component_pending=trans_hit_px&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u;
+      ${isSmrt?"if trans_hit_px&&!trans_component_pending&&(flags&SUN_FLAG_CWBVH)!=0u {needs_cwbvh=true;}":""}
       var hzb_short_circuit = false;
+      ${certPixelAudit&&isSmrt?"let cert_was_eligible=needs_cwbvh;":""}
       ${
         isSmrt
           ? `let moving_unbounded =
@@ -1579,16 +1614,6 @@ fn main(
         cam_dist <= sun_params.range_params.z &&
         (flags & SUN_FLAG_MOVING_BOUNDED) != 0u &&
         sun_ray_hits_moving_aabb(
-          position,
-          sun_dir,
-          sun_params,
-          sun_params.range_params.z,
-          flags
-        );
-      let trans_hit_px =
-        needs_cwbvh &&
-        (flags & SUN_FLAG_TRANSPARENT) != 0u &&
-        sun_ray_hits_trans_aabb(
           position,
           sun_dir,
           sun_params,
@@ -1623,20 +1648,22 @@ fn main(
       }
 
       ${hzbClassifyWgsl}
+      ${isSmrt?"if trans_component_pending&&hzb_short_circuit&&px_cert_state==SUN_CERT_ALL_DARK {trans_component_pending=false;} if trans_component_pending {needs_cwbvh=false;}":""}
       ${vsmEvalWgsl}
+      let component_pending=vsm_pending||trans_component_pending;
 
       ${
         isDebug
           ? ""
           : isPoint
-            ? `raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, vsm_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);
-      let v_out = select(saturate(vis),0.0,vsm_pending);
-      textureStore(direct_out, vec2i(pixel), vec4f(v_out, v_out, v_out, select(0.0,0.25,vsm_pending)));`
+            ? `raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, component_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);
+      let v_out = select(saturate(vis),0.0,component_pending);
+      textureStore(direct_out, vec2i(pixel), vec4f(v_out, v_out, v_out, select(0.0,0.25,component_pending)));`
             : `if (needs_cwbvh) {
         atomicOr(&wg_tile_needs_cwbvh, select(1u, 2u, trans_hit_px));
       } else {
         let vf_px = select(0u, 1u, vis > 0.001) | select(0u, 2u, vis < 0.999);
-        atomicOr(&wg_tile_vis_flags, select(vf_px,3u,vsm_pending));
+        atomicOr(&wg_tile_vis_flags, select(vf_px,3u,component_pending));
       }
       if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u) {
         let st_bits =
@@ -1651,7 +1678,23 @@ fn main(
         th_min_blk = max(px_blk_min, 0.0);
         th_max_blk = max(px_blk_max, 0.0);
       }
-      raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, needs_cwbvh||vsm_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);`
+      raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, needs_cwbvh||component_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending);
+      ${certPixelAudit?`
+      let ab=256u+pixel_idx*12u;
+      let pending_now=needs_cwbvh||component_pending;
+      let receipt=1u|select(4u,2u,cert_was_eligible)|select(0u,8u,hzb_short_circuit)|
+        select(0u,16u,needs_cwbvh)|select(256u,128u,pending_now)|
+        select(0u,1024u,px_cert_state==SUN_CERT_ALL_LIT)|select(0u,2048u,px_cert_state==SUN_CERT_ALL_DARK)|
+        select(0u,4096u,vsm_pending)|select(0u,16384u,trans_component_pending);
+      atomicStore(&trace_audit[ab],receipt);atomicStore(&trace_audit[ab+1u],px_cert_reasons);
+      let audit_face=select(shading_normal,-shading_normal,dot(geometry_normal,view_dir)<0.0);
+      let audit_ray=sun_geometry_query_ray(position,sun_face,audit_face,cam_dist,sun_stbn_2d(pixel,sun_params.flags_frame.x),sun_params,flags,${hasRt2?"true":"false"});
+      let audit_origin=audit_ray.originNear.xyz+select(vec3f(0.0),-sun_face*select(0.0,0.015,is_translucent),dot(audit_ray.directionFar.xyz,sun_face)<0.0);
+      let ar0=bitcast<vec4u>(vec4f(audit_origin,audit_ray.originNear.w));
+      let ar1=bitcast<vec4u>(audit_ray.directionFar);
+      for(var k=0u;k<4u;k++){atomicStore(&trace_audit[ab+2u+k],ar0[k]);atomicStore(&trace_audit[ab+6u+k],ar1[k]);}
+      atomicStore(&trace_audit[ab+10u],raw_vis_dist[pixel_idx]);atomicStore(&trace_audit[ab+11u],0xffffffffu);
+      `:""}`
       }
     }
   }
@@ -1868,7 +1911,7 @@ fn main(
     ${transmissive ? "raw_tint_out[pixel_idx] = 0xffffffffu;" : ""}
     return;
   }
-  ${traceAudit ? "atomicAdd(&trace_audit[0], 1u);" : ""}
+  ${traceAudit ? "atomicAdd(&trace_audit[0], 1u);if arrayLength(&trace_audit)>256u+pixel_idx*12u {atomicOr(&trace_audit[256u+pixel_idx*12u],32u);}" : ""}
 
   let reverse_z = textureLoad(contact_depth, vec2i(pixel), 0);
   let cam_pos = settings.camera_position_exposure.xyz;
@@ -1881,6 +1924,8 @@ fn main(
 
   let flags = sun_params.flags_frame.y;
   let wpo_near = (flags & SUN_FLAG_WPO) != 0u && cam_dist <= sun_params.range_params.w;
+  let trans_needed=(flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_params.sun_dir_tan.xyz,sun_params,max(sun_params.range_params.z,45.0),flags);
+  if trans_needed&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u {return;}
   let vsm_pending=sun_raw_vsm_unqualified(raw_vis_dist[pixel_idx]);
   // A distant missing VSM value may share a tile with a near native request.
   // Do not reinterpret it as admitted near geometry. WPO needs its actual
@@ -1888,32 +1933,22 @@ fn main(
   if vsm_pending && (cam_dist>sun_params.range_params.z || wpo_near || (flags&SUN_FLAG_CWBVH)==0u) { return; }
   let handoff_start = sun_params.range_params.y;
   let stbn = sun_stbn_2d(pixel, sun_params.flags_frame.x);
-  if (cam_dist >= handoff_start && !vsm_pending) {
+  if (cam_dist >= handoff_start && !vsm_pending && !trans_needed) {
     let blend = smoothstep(handoff_start, sun_params.range_params.z, cam_dist);
     if (stbn.y < blend) {
       let raw_word = raw_vis_dist[pixel_idx];
       raw_vis_dist[pixel_idx] = raw_word & 0x7fffffffu;
+      ${traceAudit?"if arrayLength(&trace_audit)>256u+pixel_idx*12u {atomicOr(&trace_audit[256u+pixel_idx*12u],768u);}":""}
       ${transmissive ? "raw_tint_out[pixel_idx] = 0xffffffffu;" : ""}
       return;
     }
   }
 
-  let sun_dir = sun_params.sun_dir_tan.xyz;
-  let disk = sun_concentric_disk(stbn) * sun_params.sun_dir_tan.w;
-  let basis = sun_build_basis(sun_dir);
-  let ray_dir = normalize(sun_dir + basis[0] * disk.x + basis[1] * disk.y);
-
-  let revert_m2f_edge = (flags & SUN_FLAG_REVERT_M2F_EDGE) != 0u;
-  let grazing_t = 1.0 - max(dot(sun_face, sun_dir), 0.0);
-  let curve_fac = select(
-    clamp((1.0 - max(dot(sun_face, mapped_face), 0.0)) * 20.0, 0.0, 1.0),
-    1.0,
-    revert_m2f_edge || ${hasRt2 ? "false" : "true"}
-  );
-  let normal_lift = max(0.0015, cam_dist * 0.00025)
-    + max(0.0095, cam_dist * 0.00095) * (grazing_t * grazing_t) * curve_fac;
-  let ray_origin = position + sun_face * normal_lift;
-  let ray_t_max = max(sun_params.range_params.z, 45.0);
+  let sun_dir=sun_params.sun_dir_tan.xyz;
+  let ray=sun_geometry_query_ray(position,sun_face,mapped_face,cam_dist,stbn,sun_params,flags,${hasRt2?"true":"false"});
+  let ray_dir=ray.directionFar.xyz;
+  let ray_origin=ray.originNear.xyz;
+  let ray_t_max=ray.directionFar.w;
   let eff_ray_mask = ${
     transmissive
       ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, ray_dir, sun_params, ray_t_max, flags))`
@@ -1930,6 +1965,16 @@ fn main(
     lid
   );
   ${auditRecordWgsl}
+  ${traceAudit?`
+  let ab=256u+pixel_idx*12u;
+  if arrayLength(&trace_audit)>ab+11u{
+    atomicOr(&trace_audit[ab],64u|select(256u,128u,tr.w<0.0));
+    let actual_origin=ray_origin+select(vec3f(0.0),-sun_face*select(0.0,0.015,is_translucent),dot(ray_dir,sun_face)<0.0);
+    let ar0=bitcast<vec4u>(vec4f(actual_origin,ray.originNear.w));
+    let ar1=bitcast<vec4u>(ray.directionFar);
+    for(var k=0u;k<4u;k++){atomicStore(&trace_audit[ab+2u+k],ar0[k]);atomicStore(&trace_audit[ab+6u+k],ar1[k]);}
+  }
+  `:""}
 
   if (tr.w < 0.0) {
     // Raw pending bit survives until actual same-frame Native coverage has resolved.
@@ -1938,8 +1983,8 @@ fn main(
     if shi_alpha_pending(tr) {
       let exactOrigin = ray_origin + select(vec3f(0.0), -sun_face * select(0.0, 0.015, is_translucent), dot(ray_dir,sun_face) < 0.0);
       let admitted = shi_append_alpha(tr, exactOrigin, ray_dir, sun_params.range_params.x, ray_t_max, eff_ray_mask, false,
-        pixel_idx | select(0u, 0x80000000u, wpo_near));
-      ${traceAudit ? "if admitted { atomicAdd(&trace_audit[10],1u); } else { atomicAdd(&trace_audit[14],1u); }" : "_ = admitted;"}
+        pixel_idx | select(0u, 0x80000000u, wpo_near||(trans_needed&&cam_dist>=sun_params.range_params.y)));
+      ${traceAudit ? "if admitted { atomicAdd(&trace_audit[10],1u);if arrayLength(&trace_audit)>256u+pixel_idx*12u {atomicOr(&trace_audit[256u+pixel_idx*12u],8192u);} } else { atomicAdd(&trace_audit[14],1u); }" : "_ = admitted;"}
     }` : ""}
     return;
   }
@@ -1949,7 +1994,7 @@ fn main(
   var final_dist = tr.w;
   ${transmissive ? "var final_tint = select(vec3f(1.0), tr.xyz / max(cwbvh_luma, 1.0e-4), cwbvh_luma > 1.0e-4);" : ""}
 
-  if (wpo_near) {
+  if (wpo_near||(trans_needed&&cam_dist>=sun_params.range_params.y)) {
     let raw_word = raw_vis_dist[pixel_idx];
     let vsm_vis = sun_unpack_raw_vis(raw_word);
     if (vsm_vis < final_vis) {
@@ -1960,6 +2005,7 @@ fn main(
 
   raw_vis_dist[pixel_idx] = sun_pack_raw(final_vis, final_dist, false);
   ${tintWrite}
+  ${traceAudit&&transmissive?"if arrayLength(&trace_audit)>256u+pixel_idx*12u+11u {atomicStore(&trace_audit[256u+pixel_idx*12u+11u],pack4x8unorm(vec4f(clamp(final_tint,vec3f(0.0),vec3f(1.0)),1.0)));}":""}
 }
 `;
 }
@@ -2011,7 +2057,7 @@ fn main(@builtin(global_invocation_id) gid:vec3u) {
   if pixel>=arrayLength(&raw_vis_dist) { return; }
   let value=shi_alpha_resolve_value(gid.x);
   if value.w < 0.0 { ${audit ? "atomicAdd(&trace_audit[12],1u);" : ""} return; }
-  ${audit ? "atomicAdd(&trace_audit[11],1u);" : ""}
+  ${audit ? "atomicAdd(&trace_audit[11],1u);if arrayLength(&trace_audit)>256u+pixel*12u {atomicOr(&trace_audit[256u+pixel*12u],256u);}" : ""}
   let luma=max(value.x,max(value.y,value.z));
   var vis=luma;
   var dist=value.w;
@@ -2023,6 +2069,7 @@ fn main(@builtin(global_invocation_id) gid:vec3u) {
   }
   raw_vis_dist[pixel] = sun_pack_raw(vis,dist,false);
   ${transmissive ? "let tint=select(vec3f(1.0),value.rgb/max(luma,1e-4),luma>1e-4); raw_tint[pixel]=pack4x8unorm(vec4f(tint,1.0));": ""}
+  ${audit&&transmissive?"if arrayLength(&trace_audit)>256u+pixel*12u+11u {atomicStore(&trace_audit[256u+pixel*12u+11u],raw_tint[pixel]);}":""}
 }
 `;
 }
