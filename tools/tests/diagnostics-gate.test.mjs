@@ -6,9 +6,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { caseResult, changedFiles, finish, requestedCases, ruleFor, rulesFor, selectCases } from "../diagnostics/gate.mjs";
-import { summarize } from "../diagnostics/lib/evidence-set.mjs";
-import { DECISION_PROTOCOL, dualVerdict } from "../diagnostics/verdict.mjs";
-import { coverageDecision, productPlan } from "../diagnostics/lib/product-coverage.mjs";
+import { buildReceipt, evidenceReference, sourceIdentity, summarize } from "../diagnostics/lib/evidence-set.mjs";
+import { buildParityEvidence } from "../diagnostics/parity.mjs";
+import { PHENOMENA_KEYS } from "../diagnostics/lib/phenomena.mjs";
+import { DECISION_PROTOCOL, dualVerdict, evaluateMetrics } from "../diagnostics/verdict.mjs";
+import { coverageDecision, EVIDENCE_PROTOCOL, productPlan } from "../diagnostics/lib/product-coverage.mjs";
 import { core8PassEvidence } from "../diagnostics/m5-physical-gates.mjs";
 import { benchPlan, inspectScene } from "../diagnostics/bench.mjs";
 import { CACHE_PROTOCOL, canonicalKey, sourceKey } from "../diagnostics/lib/reference-cache.mjs";
@@ -124,25 +126,183 @@ test("each render domain adds its own probes and the integrated canary without d
   assert.throws(() => productPlan(ROOT, unregistered));
 });
 
-test("versioned coverage rejects missing cases, capabilities, events, stale inputs and unversioned results", () => {
-  const plan = productPlan(ROOT, map);
-  const identity = { head: "synthetic", dirtyHash: "abc" };
-  const items = plan.required.map((id) => ({ id, evidenceId: "fixture/" + id, status: "PASS",
-    decision: { protocol: DECISION_PROTOCOL, status: "PASS", issues: [] } }));
-  const check = (rows, source = identity) => coverageDecision(plan, { protocol: plan.protocol, identity, items: rows }, source);
-  assert.equal(check(items).status, "PASS");
-  for (const id of ["scene:full-stack", "scene:barcelona", "case:pg-lighting-parity/floor", "capability:device-plan", "event:wpo"]) {
-    const missing = check(items.filter((item) => item.id !== id));
-    assert.equal(missing.status, "UNCOVERED", id);
-    assert.equal(missing.issues[0].id, id);
-  }
-  assert.equal(check(items, { ...identity, dirtyHash: "changed" }).status, "INVALID");
-  assert.equal(check([...items, items[0]]).status, "INVALID");
-  assert.equal(check([{ ...items[0], decision: undefined }, ...items.slice(1)]).status, "INVALID");
-  assert.equal(check([{ ...items[0], status: "FAIL" }, ...items.slice(1)]).status, "FAIL");
-  const command = spawnSync(process.execPath, [GATE, "product"], { cwd: ROOT, encoding: "utf8" });
+test("R0.21: product replays native receipts; all negative controls stop PASS", () => {
+  const directory = join(ROOT, ".local/validation/R0.21/controls");
+  mkdirSync(directory, { recursive: true });
+  const identity = sourceIdentity(ROOT);
+  const fullPlan = productPlan(ROOT, map);
+  const pass = { protocol: DECISION_PROTOCOL, status: "PASS", issues: [] };
+  const caseId = "pg-range-weather-glass";
+  const caseDir = join(ROOT, "validation/labs/proving-ground", caseId);
+  const parity = JSON.parse(readFileSync(join(caseDir, "thresholds.json"), "utf8")).parity;
+  const poses = ["glass-caustics-optical", "glass-thin-nested-interior"];
+  const required = poses.map(pose => `case:${caseId}/${pose}`).concat("event:light-toggle", "event:sun-weather-step");
+  const plan = { protocol: fullPlan.protocol, required, review: [] };
+  const pose = id => ({ id, metrics: { engine: {
+    jod: 10, flipMean: 0, flipMedian: 0, pixelsBelow0_1: 1, flipP95: 0,
+    local: { flipP95: 0, worstRoiMean: 0, edgeBand: { mean: 0, p95: 0 } }
+  }, displaySelfCheck: { pass: true } }, phenomena: {
+    protocol: "eengine-phenomena-v1", poseId: id,
+    items: Object.fromEntries(PHENOMENA_KEYS.map(key => [key, { s: "到位" }]))
+  } });
+  const captureReceipt = buildReceipt({ repoRoot: ROOT, caseDir, thresholdsFile: join(caseDir, "thresholds.json"), args: {
+    caseId, poses, eventFrames: { "light-toggle": [0], "sun-weather-step": [1] }
+  } });
+  const original = buildParityEvidence({
+    caseId, receipt: captureReceipt, parity, metrics: { requested: poses, poses: poses.map(pose) },
+    contexts: ["light-toggle", "sun-weather-step"].map((event, index) => ({
+      event, frame: index, scene: caseId, case: caseId, pose: poses[index], resultId: poses[index],
+      producer: "tools/diagnostics/compare-renderers.mjs", consumer: "tools/diagnostics/parity.mjs"
+    }))
+  });
+  const outcomes = [];
+  const control = (name, expected, mutate = () => {}) => {
+    const rawFile = join(directory, name + "-original.json");
+    const indexFile = join(directory, name + "-index.json");
+    const source = structuredClone(original);
+    const index = { protocol: EVIDENCE_PROTOCOL, identity, records: required.map(id => ({ id })) };
+    const receipt = { protocol: plan.protocol, identity, items: required.map(id => ({ id, status: "PASS", decision: pass })) };
+    const actions = mutate({ source, index, receipt }) ?? {};
+    source.inputs = {};
+    for (const [role, data] of Object.entries({ metrics: source.metrics, report: source.report,
+      summary: { receipt: source.receipt, requested: source.receipt.args.poses, contexts: source.contexts } })) {
+      const file = join(directory, name + "-" + role + ".json");
+      writeFileSync(file, JSON.stringify(data));
+      source.inputs[role] = evidenceReference(ROOT, file);
+    }
+    writeFileSync(rawFile, JSON.stringify(source));
+    const reference = evidenceReference(ROOT, rawFile);
+    for (const row of index.records) row.original = reference;
+    writeFileSync(indexFile, JSON.stringify(index));
+    const locator = evidenceReference(ROOT, indexFile);
+    for (const row of receipt.items) {
+      row.evidenceId ??= locator.path;
+      row.evidenceHash ??= locator.sha256;
+    }
+    actions.afterSeal?.(rawFile, indexFile, receipt);
+    const result = coverageDecision(plan, receipt, identity, ROOT);
+    outcomes.push({ name, expected, status: result.status });
+    writeFileSync(join(directory, name + "-coverage.json"), JSON.stringify(receipt, null, 2));
+    writeFileSync(join(directory, name + "-decision.json"), JSON.stringify(result, null, 2));
+    assert.equal(result.status, expected, `${name}: ${JSON.stringify(result)}`);
+  };
+  control("positive-multiple-events-and-items", "PASS");
+  control("missing-original", "UNCOVERED", ({ receipt }) => {
+    for (const row of receipt.items) row.evidenceId = ".local/validation/R0.21/DOES_NOT_EXIST.json";
+  });
+  control("empty-evidence", "INVALID", ({ receipt }) => { receipt.items[0].evidenceId = ""; });
+  control("missing-required", "UNCOVERED", ({ receipt }) => { receipt.items.pop(); });
+  control("unexpected-item", "INVALID", ({ receipt }) => { receipt.items.push({ ...receipt.items[0], id: "event:unexpected" }); });
+  control("wrong-scene", "INVALID", ({ source }) => { source.contexts[0].scene = "wrong-scene"; });
+  control("wrong-event", "UNCOVERED", ({ source }) => { source.contexts[0].event = "sun-weather-step"; });
+  control("wrong-pose", "INVALID", ({ source }) => { source.contexts[0].pose = "wrong-pose"; });
+  control("wrong-frame", "UNCOVERED", ({ source }) => { source.contexts[0].frame = 2; });
+  control("wrong-producer", "INVALID", ({ source }) => { source.contexts[0].producer = "invented"; });
+  control("wrong-consumer", "INVALID", ({ source }) => { source.contexts[0].consumer = "invented"; });
+  control("wrong-head", "INVALID", ({ source }) => { source.receipt.head = "wrong-head"; });
+  control("wrong-dirtyHash", "INVALID", ({ source }) => { source.receipt.dirtyHash = "wrong-dirty"; });
+  control("wrong-receipt-protocol", "INVALID", ({ source }) => { source.receipt.protocol = "wrong"; });
+  control("wrong-index-protocol", "INVALID", ({ index }) => { index.protocol = "wrong"; });
+  control("wrong-coverage-protocol", "INVALID", ({ receipt }) => { receipt.protocol = "wrong"; });
+  control("raw-pass-content-fail", "FAIL", ({ source }) => { source.metrics.poses[0].metrics.engine.local.worstRoiMean = 1; });
+  control("missing-required-subrecord", "UNCOVERED", ({ index }) => { index.records.pop(); });
+  control("delete-subrecord", "INVALID", ({ source }) => { source.metrics.poses.pop(); });
+  control("delete-failed-frame", "FAIL", ({ source }) => {
+    source.metrics.poses[1].metrics.engine.local.worstRoiMean = 1;
+    source.report = buildParityEvidence({ caseId, receipt: captureReceipt, parity, metrics: source.metrics }).report;
+    source.metrics.poses.pop();
+  });
+  control("same-length-tamper", "INVALID", () => ({ afterSeal(file) {
+    const bytes = readFileSync(file, "utf8");
+    const changed = bytes.replace("light-toggle", "wrong-toggle");
+    assert.equal(Buffer.byteLength(changed), Buffer.byteLength(bytes));
+    writeFileSync(file, changed);
+  } }));
+  control("missing-attachment", "UNCOVERED", ({ source }) => { source.attachments = [{ path: ".local/validation/R0.21/absent-attachment.bin", sha256: "0".repeat(64) }]; });
+  control("wrong-tools", "INVALID", ({ source }) => { source.receipt.tools = "wrong-tools"; });
+  control("wrong-threshold-identity", "INVALID", ({ source }) => { source.receipt.thresholds = "wrong-threshold"; });
+  control("wrong-result-binding", "INVALID", ({ source }) => { source.contexts[0].resultId = poses[1]; });
+  control("duplicate-index-binding", "INVALID", ({ index }) => { index.records.push({ ...index.records[0] }); });
+  control("unsupported-original-format", "UNCOVERED", ({ source }) => { source.protocol = "unknown-original-v99"; });
+  control("embedded-metrics-disagree", "INVALID", () => ({ afterSeal(file, indexFile, receipt) {
+    const document = JSON.parse(readFileSync(file, "utf8"));
+    document.metrics.poses[0].metrics.engine.jod = 1;
+    writeFileSync(file, JSON.stringify(document));
+    const index = JSON.parse(readFileSync(indexFile, "utf8"));
+    for (const record of index.records) record.original = evidenceReference(ROOT, file);
+    writeFileSync(indexFile, JSON.stringify(index));
+    for (const item of receipt.items) item.evidenceHash = evidenceReference(ROOT, indexFile).sha256;
+  } }));
+  control("missing-raw-original", "UNCOVERED", () => ({ afterSeal(_file, indexFile, receipt) {
+    const index = JSON.parse(readFileSync(indexFile, "utf8"));
+    for (const record of index.records) record.original.path = ".local/validation/R0.21/absent-raw-original.json";
+    writeFileSync(indexFile, JSON.stringify(index));
+    for (const item of receipt.items) item.evidenceHash = evidenceReference(ROOT, indexFile).sha256;
+  } }));
+  control("legacy-unsealed-id", "UNCOVERED", () => ({ afterSeal(_file, _index, receipt) { delete receipt.items[0].evidenceHash; } }));
+  const missing = fullPlan.required.map(id => ({ id, evidenceId: ".local/validation/R0.21/DOES_NOT_EXIST.json", evidenceHash: "0".repeat(64), status: "PASS", decision: pass }));
+  const full = coverageDecision(fullPlan, { protocol: fullPlan.protocol, identity, items: missing }, identity, ROOT);
+  assert.equal(fullPlan.required.length, 158);
+  assert.equal(full.status, "UNCOVERED");
+  outcomes.push({ name: "full-158-same-missing-id", expected: "UNCOVERED", status: full.status });
+  const singleReceipt = JSON.parse(readFileSync(join(directory, "positive-multiple-events-and-items-coverage.json"), "utf8"));
+  singleReceipt.items = singleReceipt.items.slice(0, 1);
+  const single = coverageDecision({ ...plan, required: [required[0]] }, singleReceipt, identity, ROOT);
+  assert.equal(single.status, "PASS", "a native positive single item remains usable");
+  outcomes.push({ name: "positive-single-item", expected: "PASS", status: single.status });
+  writeFileSync(join(directory, "positive-single-item-coverage.json"), JSON.stringify(singleReceipt, null, 2));
+  writeFileSync(join(directory, "positive-single-item-decision.json"), JSON.stringify(single, null, 2));
+  writeFileSync(join(directory, "summary.json"), JSON.stringify({ protocol: "eengine-r021-cpu-controls-v1", identity, required: fullPlan.required.length, outcomes, gpuRuns: 0 }, null, 2));
+  const command = spawnSync(process.execPath, [GATE, "product"], { cwd: ROOT, encoding: "utf8", timeout: 15000 });
   assert.equal(command.status, 4, command.stderr);
   assert.equal(JSON.parse(command.stdout).decision.status, "UNCOVERED");
+  const partial = spawnSync(process.execPath, [GATE, "product", "--receipt", join(directory, "positive-multiple-events-and-items-coverage.json")], {
+    cwd: ROOT, encoding: "utf8", timeout: 15000
+  });
+  assert.equal(partial.status, 4, partial.stderr);
+  const partialReport = JSON.parse(partial.stdout);
+  assert.equal(partialReport.decision.status, "UNCOVERED", "a valid subset cannot sign the full product plan");
+  assert.equal(partialReport.decision.issues.some(row => ["INVALID", "FAIL"].includes(row.status)), false);
+  writeFileSync(join(directory, "cli-partial-decision.json"), partial.stdout);
+  const malformed = join(directory, "malformed-receipt.json");
+  writeFileSync(malformed, "{");
+  for (const [path, expectedStatus, exit] of [[malformed, "INVALID", 2], [malformed + ".absent", "UNCOVERED", 4]]) {
+    const result = spawnSync(process.execPath, [GATE, "product", "--receipt", path], { cwd: ROOT, encoding: "utf8", timeout: 15000 });
+    assert.equal(result.status, exit, result.stderr);
+    assert.equal(JSON.parse(result.stdout).decision.status, expectedStatus);
+  }
+});
+
+test("R0.21: existing ledger schema replays numerical checks and remains raw-only PENDING", () => {
+  const directory = join(ROOT, ".local/validation/R0.21/legacy");
+  mkdirSync(directory, { recursive: true });
+  const identity = sourceIdentity(ROOT);
+  const caseId = "pg-t3-white-furnace";
+  const caseDir = join(ROOT, "validation/labs/proving-ground", caseId);
+  const thresholds = JSON.parse(readFileSync(join(caseDir, "thresholds.json"), "utf8"));
+  const metrics = { numeric: { nan: 0, inf: 0, negative: 0 }, furnace: { maxAbsError: 0, maxEnergyGain: 0, meanAbsErrorMax: 0 } };
+  const evidence = summarize([{ id: "front", status: "PASS" }], ["front"]);
+  const original = { protocol: "eengine-diagnostics-ledger-v1", case: { id: caseId },
+    receipt: buildReceipt({ repoRoot: ROOT, caseDir, thresholdsFile: join(caseDir, "thresholds.json"), args: { caseId, poses: ["front"] } }),
+    poses: [{ id: "front", metrics, invalidReasons: [], verdict: evaluateMetrics(metrics, thresholds) }], evidence, verdict: evidence.status };
+  const file = join(directory, "ledger.json");
+  writeFileSync(file, JSON.stringify(original));
+  const id = `case:${caseId}/front`;
+  const indexFile = join(directory, "index.json");
+  const putIndex = () => writeFileSync(indexFile, JSON.stringify({ protocol: EVIDENCE_PROTOCOL, identity, records: [{ id, original: evidenceReference(ROOT, file) }] }));
+  putIndex();
+  const check = () => {
+    const ref = evidenceReference(ROOT, indexFile);
+    return coverageDecision({ protocol: "eengine-product-coverage-v1", required: [id], review: [] }, {
+      protocol: "eengine-product-coverage-v1", identity,
+      items: [{ id, evidenceId: ref.path, evidenceHash: ref.sha256, status: "PASS", decision: evidence.decision }]
+    }, identity, ROOT);
+  };
+  assert.equal(check().status, "PENDING", "old raw PASS must not gain automatic product PASS");
+  original.poses[0].metrics.furnace.maxAbsError = 1;
+  writeFileSync(file, JSON.stringify(original));
+  putIndex();
+  assert.equal(check().status, "FAIL", "original PASS cannot mask numeric failure after replay");
 });
 
 test("Core8 requires actual production timings, not allocations or culled graph entries", () => {

@@ -184,8 +184,19 @@ function main() {
     if (args.base || args.files || args.knobs) throw new Error("product requires the full declared coverage");
     const plan = productPlan(REPO_ROOT, MAP);
     const identity = sourceIdentity(REPO_ROOT);
-    const receipt = args.receipt ? JSON.parse(readFileSync(args.receipt, "utf8")) : { protocol: plan.protocol, identity, items: [] };
-    const decision = coverageDecision(plan, receipt, identity);
+    let receipt = { protocol: plan.protocol, identity, items: [] };
+    if (args.receipt) {
+      try {
+        receipt = JSON.parse(readFileSync(args.receipt, "utf8"));
+      } catch (error) {
+        const status = error.code === "ENOENT" ? "UNCOVERED" : "INVALID";
+        const decision = { protocol: DECISION_PROTOCOL, status,
+          issues: [{ id: "receipt", status, reason: error.code === "ENOENT" ? "coverage receipt does not exist" : "coverage receipt is unreadable or malformed" }] };
+        console.log(JSON.stringify({ stage: "product-coverage", plan, identity, decision }));
+        return exitCodeFor(status);
+      }
+    }
+    const decision = coverageDecision(plan, receipt, identity, REPO_ROOT);
     console.log(JSON.stringify({ stage: "product-coverage", plan, identity, decision }));
     return exitCodeFor(decision.status);
   }

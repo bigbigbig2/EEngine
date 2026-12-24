@@ -7,13 +7,34 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { combine, evaluateMetrics, exitCodeFor, statusForExitCode } from "../diagnostics/verdict.mjs";
-import { buildReceipt, expectedResultIds, receiptMismatch, selectPoses, summarize } from "../diagnostics/lib/evidence-set.mjs";
+import { buildReceipt, evidenceReference, expectedResultIds, readEvidence, receiptMismatch, selectPoses, summarize } from "../diagnostics/lib/evidence-set.mjs";
 import { gate, judgeScorecard } from "../diagnostics/parity.mjs";
 import { PHENOMENA_KEYS } from "../diagnostics/lib/phenomena.mjs";
 import { ACCEPTS, CHECKS, effective, parse, termsArgs } from "../diagnostics/quick/run.mjs";
 import { parseArgs as ledgerArgs } from "../diagnostics/component-ledger.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
+
+test("R0.21: evidence bytes are pinned before JSON consumption; same-length mutation and missing data fail closed", () => {
+  const root = mkdtempSync(join(tmpdir(), "ee-evidence-bytes-"));
+  try {
+    const file = join(root, "original.json");
+    writeFileSync(file, '{"value":1}');
+    const reference = evidenceReference(root, file);
+    const cache = new Map();
+    assert.equal(JSON.parse(readEvidence(root, reference, cache).bytes).value, 1);
+    assert.equal(cache.size, 1);
+    assert.equal(readEvidence(root, reference, cache).sha256, reference.sha256);
+    writeFileSync(file, '{"value":2}');
+    assert.throws(() => readEvidence(root, reference), /digest mismatch/);
+    assert.throws(() => readEvidence(root, { path: "absent.json", sha256: reference.sha256 }), /UNCOVERED/);
+    assert.throws(() => readEvidence(root, { path: "original.json" }), /INVALID/);
+    assert.throws(() => readEvidence(root, { path: "../outside.json", sha256: reference.sha256 }), /escapes/);
+    assert.throws(() => readEvidence(root, null), /empty/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("state contract: empty and INFO-only are UNCOVERED, FAIL outranks INVALID, unknown states throw", () => {
   assert.equal(combine([]), "UNCOVERED");

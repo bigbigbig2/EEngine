@@ -6,13 +6,44 @@
 // a short HEAD alone does not identify the build (same HEAD, different dirty tree, thresholds or tools).
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { dualVerdict } from "../verdict.mjs";
 
 /** Paths whose content changes what a diagnostics run measures (docs edits do not invalidate evidence). */
 export const RECEIPT_PATHS = Object.freeze(["engine", "examples", "tools", "validation", "package.json", "package-lock.json"]);
 export const RECEIPT_PROTOCOL = "eengine-diagnostics-receipt-v1";
+
+/** Read the exact bytes named by an evidence locator. No parse error or hash failure has a PASS fallback. */
+export function readEvidence(root, reference, cache = new Map()) {
+  if (!reference || typeof reference.path !== "string" || !reference.path.trim()) {
+    throw new Error("INVALID: empty evidence path");
+  }
+  const file = resolve(root, reference.path);
+  const rel = relative(resolve(root), file);
+  if (isAbsolute(rel) || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\")) {
+    throw new Error("INVALID: evidence path escapes root");
+  }
+  if (!existsSync(file)) throw new Error("UNCOVERED: evidence file does not exist: " + reference.path);
+  const actualRelative = relative(realpathSync(root), realpathSync(file));
+  if (isAbsolute(actualRelative) || actualRelative === ".." || actualRelative.startsWith("../") || actualRelative.startsWith("..\\")) {
+    throw new Error("INVALID: evidence symlink escapes root");
+  }
+  if (!/^[0-9a-f]{64}$/.test(reference.sha256 ?? "")) throw new Error("INVALID: evidence requires a SHA-256 digest");
+  let entry = cache.get(file);
+  if (!entry) {
+    const bytes = readFileSync(file);
+    entry = { file, directory: dirname(file), bytes, sha256: sha(bytes) };
+    cache.set(file, entry);
+  }
+  if (entry.sha256 !== reference.sha256) throw new Error("INVALID: evidence content digest mismatch: " + reference.path);
+  return entry;
+}
+
+export function evidenceReference(root, file) {
+  const path = relative(resolve(root), resolve(file)).replaceAll("\\", "/");
+  return { path, sha256: sha(readFileSync(file)) };
+}
 
 /**
  * Resolve the requested pose ids of one case. Throws on unknown or duplicated requested ids and on an empty

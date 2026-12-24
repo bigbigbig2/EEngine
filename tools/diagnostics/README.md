@@ -24,7 +24,11 @@
 
 **R0.02 覆盖裁决**：`npm run diag:plan -- --files engine/src/render/gi/GiRenderer.ts` 输出旧诊断选择和另外的 product 清单。旧 `diag:full` 仍只执行原四个 runner 用例，不签发产品结论；独立 parity 需要单独收据，不自动启动 Blender。未知归属必须先 review。
 
-`npm run diag:product` 只列当前完整需求与源码身份；无收据退出 4。`npm run diag:product -- --receipt <file>` 是 CPU 覆盖核验入口，只消费 `eengine-product-coverage-v1` 的 identity、items（每项有 id、evidenceId、原始 status 及 R0.01 的 decision）。每项 ID 来自 plan.required，包含姿态、能力、事件及综合实景；历史动态台账不是本次收据。CI 使用本命令的版本化 decision 及相应退出码，不使用旧 raw PASS。此处只验证集合和身份，不代替原始证据复核与 R8 发布签发。
+`npm run diag:product` 只列当前完整需求与源码身份；无收据退出 4。`npm run diag:product -- --receipt <file>` 保留 `eengine-product-coverage-v1` 的 identity/items；每项的 `evidenceId` 是仓库内证据索引路径，`evidenceHash` 是该文件 SHA-256，原始 status/decision 只作交叉核对。没有摘要的旧 ID 显式返回 UNCOVERED，需要补原件，不能沿用旧 PASS。
+
+索引协议为 `eengine-product-evidence-v1`，结构为 `{ protocol, identity, records: [{ id, original: { path, sha256 }, results?: [子记录ID] }] }`。同一原件可以覆盖多个 item，但每项都核对子记录。支持原生 `eengine-diagnostics-ledger-v1` 和 parity 生产者的 `eengine-diagnostics-parity-evidence-v1`：按当前用例、阈值、工具摘要重放 metrics 和完整请求集合，核对原始报告及必需附件。事件另核对原件声明的全部 frame、scene、pose、producer/consumer；源内的失败子记录不能通过 selector 隐藏。
+
+`compare-renderers.mjs` 在采集前生成 receipt；`parity.mjs` 在 `product-source.json` 中绑定实际 `summary.json / metrics.json / gate.json` 的摘要。复算旧 metrics 时不会重签当前源码身份；缺 capture receipt 只记录 product 缺证。旧 raw-only ledger 保持 PENDING。尚无受支持原件适配器的 scene/capability 等项返回 UNCOVERED，158 项 required 集合不缩减；CPU 单项或多事件夹具不签全产品和画质通过。
 
 G-SR1 的旧绝对分数只保留诊断意义；两路压力区域缺测、能力/尾帧未测、配对身份缺失均不得用其他域补齐。设备名只展示，预算由调用方显式声明。快照与锐化单列，缺同帧聚合时不可据独立分位数推断总时。
 

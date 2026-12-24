@@ -20,6 +20,7 @@ import { encodePng } from "./lib/png.mjs";
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
 import { L1_BUDGET_MS, withBudget } from "./lib/l1-budget.mjs";
 import { exitCodeFor } from "./verdict.mjs";
+import { buildReceipt } from "./lib/evidence-set.mjs";
 
 const DEFAULT_POSES = ["t1-specular-floor", "t1-specular", "t1-cornell", "t1-pillars"];
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));
@@ -407,7 +408,14 @@ async function main() {
   if (!args.readyOnly) {
     mkdirSync(outRoot, { recursive: true });
   }
+  const captureReceipt = args.readyOnly ? null : buildReceipt({
+    repoRoot: REPO_ROOT,
+    caseDir: resolve(REPO_ROOT, "validation/labs/proving-ground", args.caseId),
+    thresholdsFile: resolve(REPO_ROOT, "validation/labs/proving-ground", args.caseId, caseDef.thresholds ?? "thresholds.json"),
+    args: { ...args, caseId: args.caseId, poses: poseIds, referenceOptions: t1Options }
+  });
   const summary = await runComparison(caseDef, args, poseIds, outRoot, t1Options);
+  if (captureReceipt) summary.receipt = captureReceipt;
   if (args.readyOnly) {
     log("ready-only", summary);
     process.exitCode = exitCodeFor(summary.status);

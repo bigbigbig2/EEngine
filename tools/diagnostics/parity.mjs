@@ -14,7 +14,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { REPO_ROOT, DEFAULT_CHROME } from "./browser/session.mjs";
 import { CARD_STATES, PHENOMENA_KEYS } from "./lib/phenomena.mjs";
-import { summarize } from "./lib/evidence-set.mjs";
+import { evidenceReference, summarize } from "./lib/evidence-set.mjs";
 import { combine, exitCodeFor, parityDecision } from "./verdict.mjs";
 
 const MANIFEST = resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json");
@@ -321,6 +321,25 @@ export function gate(metrics, parity, scorecard, { expected = null, requireJudge
   return { reference: metrics.reference ?? null, status: evidence.status, pass: evidence.status === "PASS", raw: evidence.raw, decision: evidence.decision, thresholds: parity, poses: rows, evidence };
 }
 
+/** The saved source carries metrics and the original capture receipt, never a fresh identity for old samples. */
+export function buildParityEvidence({ caseId, receipt, metrics, parity, options = {}, scorecard = null, contexts = [], inputs = null, attachments = [] }) {
+  return {
+    protocol: "eengine-diagnostics-parity-evidence-v1",
+    caseId,
+    scene: caseId,
+    producer: "tools/diagnostics/compare-renderers.mjs",
+    consumer: "tools/diagnostics/parity.mjs",
+    receipt,
+    metrics,
+    options,
+    scorecard,
+    contexts,
+    inputs,
+    attachments,
+    report: gate(metrics, parity, scorecard, { ...options, expected: receipt.args.poses })
+  };
+}
+
 async function main() {
   const args = parseParityArgs(process.argv.slice(2));
   const pf = preflight({ fix: !args.check && args.buildReferences === true });
@@ -414,6 +433,25 @@ async function main() {
     minSeedCount: args.seedCount
   });
   writeFileSync(join(dir, "gate.json"), JSON.stringify(g, null, 2));
+  const summaryFile = join(dir, "summary.json");
+  const summary = existsSync(summaryFile) ? JSON.parse(readFileSync(summaryFile, "utf8")) : {};
+  if (summary.receipt) {
+    const source = buildParityEvidence({
+      caseId: args.caseId,
+      receipt: summary.receipt,
+      metrics,
+      parity,
+      options: { requireJudge: args.requireJudge, requireScorecard: args.requireScorecard, minSeedCount: args.seedCount },
+      scorecard,
+      contexts: summary.contexts ?? [],
+      inputs: Object.fromEntries([["summary", "summary.json"], ["metrics", "metrics.json"], ["report", "gate.json"]].map(([role, file]) => [role, evidenceReference(REPO_ROOT, join(dir, file))])),
+      attachments: ["summary.json", "metrics.json", "gate.json"].map(file => evidenceReference(REPO_ROOT, join(dir, file)))
+    });
+    source.report = g;
+    writeFileSync(join(dir, "product-source.json"), JSON.stringify(source, null, 2));
+  } else {
+    log("product-source-uncovered", { reason: "legacy capture has no source receipt; recapture before product reuse" });
+  }
   for (const r of g.poses) {
     log("gate-pose", r);
   }

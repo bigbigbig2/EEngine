@@ -524,6 +524,30 @@ verifies:
 
 ## R3 · 闭包分类与光源一致性
 
+<a id="recheck"></a>
+
+## R0–R2 回归与 R3 入口
+
+从总控指定卡按本节顺序执行，原 R0.01–R2.12 保留为功能合同与负控来源。这里的插卡承接已落地代码，替代直接从 R2.12 跳到 R3.01 的顺序。R3.01 起接下文原卡，禁止再维护一套进度。参见[复核记录](../performance/README.md#recheck-evidence)。
+
+<a id="r021"></a>
+
+### R0.21 产品裁决核对原始证据
+
+- 前置：返工入口，复核 R0.01/02/02a；门 E，CPU。沿 gate.mjs 的 product 分支、lib/product-coverage.mjs、evidence-set.mjs 和 verdict.mjs 追到实际生产者。
+- 删除仅非空 evidenceId 即信任自报 decision 的路径。按原件摘要和子记录定位，核对输入、工具、原始 verdict 和必需附件，重算决策。禁止 producer 直接签自己声明的 PASS。保留原始退出码和问题 ID。
+- T:diagnostics-gate、T:diagnostics-evidence-set。真实 productPlan 全行指同一不存在 ID、错事件、同长篡改、删失败帧、错 dirtyHash 分测；有效多事件原件及真实单项为正控。
+- 准出：坏例不能 PASS，缺项与畸形分列，空清单不通过。单卡夹具不能签全产品。无需跑完整产品场景。
+
+<a id="r022"></a>
+
+### R0.22 参考身份与单通道评分
+
+- 前置：R0.21；门 E，R0.02b/04/04c/05/06。build-flagship-references.mjs、lib/reference-cache.mjs、bench.mjs、capture-flagship-live-c.mjs、compare-flagship-abc.py。
+- A 源、B 转换、C 引擎分别核实际文件内容、外部依赖、灯光、镜头、种子和质量、变换、版本及尺寸。删除只看长度的复用和正式对照静默 resize。线性与显示分键，FLIP 标量图显式关闭 applyMagma。
+- T:diagnostics-reference-cost。逐次置换同长字节、光源、seed、C 帧、尺寸和显示变换；同图、单像素及已知分布校验均值、中位、p95/p99 和覆盖。
+- 准出：同图全零，伪彩不入统计，改显示不重烤线性，旧参考按依赖选择性失效。不可转换或缺真值明确阻断对应对照。
+
 <a id="r301"></a>
 
 ### R3.01 灯身份与参与域
