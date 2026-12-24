@@ -7,6 +7,8 @@ import {
   SSSR_COUNT_BYTES,
   SSSR_INDIRECT_ARGS_BYTES,
   SSSR_WORK_SURFACE_BYTES,
+  SSSR_TRACE_RAYS_ARGS_OFFSET,
+  REFL_RAY_ENTRY_BYTES,
   REFL_SECONDARY_PENDING
 } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { CLOSURE_PIXEL_FLAG_COAT } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
@@ -413,37 +415,73 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         check(capacity.secondaryLayout.maxSecondaryTiles === 900, "expected production 720p low-rate capacity");
         const encoder = device.createCommandEncoder({ label: "R0.28 secondary cliff" });
         const beginComputePass = encoder.beginComputePass;
-        let countsRead;
-        let rawFirstRead;
-        let rawLastRead;
-        let secondaryRead;
+        const batches = [];
+        let classifyRead;
+        let poolRead;
+        const { rawAndAux, rayAndMissBuf } = runtime.pending.set;
         encoder.beginComputePass = function (descriptor) {
           if (descriptor?.label === "Refl/TraceHiz") {
-            countsRead ??= readBuffer(this, frame.counts, SSSR_COUNT_BYTES);
-            rawFirstRead ??= readBuffer(this, runtime.pending.set.rawAndAux, capacity.tracePixels * 8);
-            rawLastRead = readBuffer(this, runtime.pending.set.rawAndAux, capacity.tracePixels * 8);
-            secondaryRead = readBuffer(this, frame.resolved.secondaryBase);
+            // Read after scatter and before TraceHiz or A-Trous reuses queue storage.
+            classifyRead ??= readBuffer(this, rawAndAux, capacity.tracePixels * 8);
+            poolRead ??= readBuffer(this, frame.resolved.secondaryBase);
+            batches.push({
+              counts: readBuffer(this, frame.counts, SSSR_COUNT_BYTES),
+              args: readBuffer(this, frame.args, SSSR_TRACE_RAYS_ARGS_OFFSET + 16),
+              queue: readBuffer(this, rayAndMissBuf, capacity.rayQueueCapacity * REFL_RAY_ENTRY_BYTES)
+            });
           }
           return beginComputePass.call(this, descriptor);
         };
         runtime.encode(encoder);
+        const secondaryRead = readBuffer(encoder, frame.resolved.secondaryBase);
         device.queue.submit([encoder.finish()]);
         const done = device.queue.onSubmittedWorkDone();
         runtime.commit(done);
         await done;
-        check(countsRead && rawFirstRead && rawLastRead && secondaryRead, "missing production classify-to-trace readback");
-        const counts = new Uint32Array(await (await countsRead)());
-        const rawFirst = new Uint32Array(await (await rawFirstRead)());
-        const rawLast = new Uint32Array(await (await rawLastRead)());
+        check(batches.length > 0 && classifyRead && poolRead, "missing production classify-to-trace readback");
+        const raw = new Uint32Array(await (await classifyRead)());
+        const classified = new Uint32Array(await (await poolRead)());
         const secondaryByTile = new Map();
-        for (let i = 0; i < capacity.tracePixels; i++) {
-          if (((rawFirst[i * 2 + 1] | rawLast[i * 2 + 1]) & (1 << 9)) === 0) continue;
-          const x = i % capacity.traceWidth;
-          const y = Math.floor(i / capacity.traceWidth);
-          const tile = Math.floor(y / 8) * tilesX + Math.floor(x / 8);
-          secondaryByTile.set(tile, (secondaryByTile.get(tile) ?? 0) + 1);
+        const seen = new Uint8Array(capacity.tracePixels);
+        const faults = { unexpected: 0, duplicate: 0, sub: 0, bin: 0, primaryInTail: 0 };
+        const batchCounts = [];
+        for (const [batch, capture] of batches.entries()) {
+          const counts = new Uint32Array(await (await capture.counts)());
+          const args = new Uint32Array(await (await capture.args)());
+          const queue = new Uint32Array(await (await capture.queue)());
+          const count = args[SSSR_TRACE_RAYS_ARGS_OFFSET / 4 + 3];
+          check(count === counts[68] && count <= capacity.rayQueueCapacity, "inconsistent trace extent");
+          check(counts[3] === candidates, "wrong request population");
+          const histogram = new Uint32Array(64);
+          let secondaryRays = 0;
+          for (let slot = 0; slot < count; slot++) {
+            const trace = queue[2 * slot];
+            const meta = queue[2 * slot + 1];
+            const sub = meta & 3;
+            const bin = (meta >>> 2) & 63;
+            const secondary = (meta & 256) !== 0;
+            histogram[bin]++;
+            if (slot < counts[72 + bin] || slot >= counts[136 + bin]) faults.bin++;
+            if (batch > 0 && !secondary) faults.primaryInTail++;
+            if (!secondary) continue;
+            secondaryRays++;
+            const x = trace % capacity.traceWidth;
+            const y = Math.floor(trace / capacity.traceWidth);
+            const tile = Math.floor(y / 8) * tilesX + Math.floor(x / 8);
+            if (trace >= capacity.tracePixels || !tiles.has(tile) || (meta >>> 9) !== 0) {
+              faults.unexpected++;
+              continue;
+            }
+            if (seen[trace]++) faults.duplicate++;
+            if (sub !== ((raw[2 * trace + 1] >>> 6) & 3)) faults.sub++;
+            if (bin !== ((raw[2 * trace + 1] >>> 10) & 63)) faults.bin++;
+            secondaryByTile.set(tile, (secondaryByTile.get(tile) ?? 0) + 1);
+          }
+          for (let bin = 0; bin < 64; bin++) {
+            if (histogram[bin] !== counts[4 + bin]) faults.bin++;
+          }
+          batchCounts.push({ count, secondaryRays, tiles: counts[393] });
         }
-        check(counts[3] === candidates, `wrong request population: ${counts[3]} vs ${candidates}`);
         const missing = [...tiles].filter((tile) => secondaryByTile.get(tile) !== 64);
         const product = new Uint32Array(await (await secondaryRead)());
         const layout = capacity.secondaryLayout;
@@ -455,24 +493,21 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         }
         const targetTraceX = (targetTile % tilesX) * 8;
         const targetTraceY = Math.floor(targetTile / tilesX) * 8;
-        check(pending.length === missing.length && pending.every((tile) => missing.includes(tile)),
-          `unprocessed tiles differ from the pending map: ${missing.join(", ")} vs ${pending.join(", ")}; counts3=${counts[3]}`);
-        const slot = product[mapBase + targetTile];
-        let targetDirections = [];
+        const targetDirections = [];
         for (let ly = 0; ly < 8; ly++) {
           for (let lx = 0; lx < 8; lx++) {
             const traceIndex = (targetTraceY + ly) * capacity.traceWidth + targetTraceX + lx;
-            targetDirections.push(product[layout.directionOffsetWords + traceIndex]);
+            targetDirections.push(classified[layout.directionOffsetWords + traceIndex]);
           }
         }
         const targetRays = secondaryByTile.get(targetTile) ?? 0;
-        check(targetDirections.length === targetRays, "target slot and queue accepted different ray populations");
-        evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetDirections });
+        evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetDirections, batches: batchCounts, faults });
       }
       check(errors.length === 0, errors.join("; "));
       const firstDirections = evidence[0].targetDirections;
       const directionDrift = evidence.some((sample) => sample.targetDirections.some((direction, i) => direction !== firstDirections[i]));
-      if (directionDrift || evidence.some((sample) => sample.missing.length !== 0)) {
+      if (directionDrift || evidence.some(({ missing, pending, faults }) =>
+        missing.length !== 0 || pending.length !== 0 || Object.values(faults).some(Boolean))) {
         const error = new Error("Secondary ray coverage or direction changed at the production capacity cliff");
         error.oracleSummary = { capacity: 900, evidence };
         throw error;

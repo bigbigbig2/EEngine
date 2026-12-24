@@ -548,7 +548,8 @@ fn main(
       }
       let candidate_word = refl_secondary_candidate_word(trace_xy);
       if (candidate_word < arrayLength(&secondary_base)) {
-        secondary_base[candidate_word] = sec_bin + 1u;
+        // Zero means no secondary ray. The request outlives primary shading and A-Trous scratch.
+        secondary_base[candidate_word] = ((sec_bin << 2u) | chosen_sub) + 1u;
       }
       sec_flag = ((sec_bin & 0x3fu) << 10u) | (1u << 17u);
       if (tile_sec_slot < max_sec) {
@@ -660,9 +661,7 @@ fn main(@builtin(local_invocation_index) lane: u32) {
 }
 
 /**
- * Same-frame bounded secondary continuation. Each dispatch consumes one 900-slot batch from the stable
- * pending tile queue, copies the precomputed secondary directions into the transient pool, and re-enables
- * only the secondary bit in `raw_and_aux`. Primary classification and primary radiance are never replayed.
+ * Same-frame continuation loads one bounded batch of pending tiles and counts its persistent secondary requests.
  */
 export function reflPrepareSecondaryBatchWgsl(): string {
   return /* wgsl */ `
@@ -673,7 +672,6 @@ ${REFL_SECONDARY_POOL_WGSL}
 
 @group(0) @binding(0) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read_write> active_tiles: array<u32>;
-@group(0) @binding(2) var<storage, read_write> raw_and_aux: array<vec2u>;
 @group(0) @binding(3) var<storage, read_write> secondary_base: array<u32>;
 @group(0) @binding(4) var<uniform> frame: SssrFrame;
 @group(0) @binding(5) var<uniform> secondary_batch_index: u32;
@@ -720,23 +718,15 @@ fn main(
   let trace_xy = tile_xy * 8u + local_id.xy;
   let tdims = refl_trace_dims();
   if (all(trace_xy < tdims)) {
-    let trace_idx = refl_trace_index(trace_xy);
-    let aux = raw_and_aux[trace_idx];
     let dir_word = refl_secondary_direction_word(trace_xy);
     let candidate_word = refl_secondary_candidate_word(trace_xy);
     let pool_word = 4u + tiles_total * 2u + w_bank * max_sec * 64u + batch_slot * 64u +
       ((trace_xy.y & 7u) * 8u + (trace_xy.x & 7u));
-    if (dir_word < arrayLength(&secondary_base) && pool_word < arrayLength(&secondary_base)) {
-      secondary_base[pool_word] = secondary_base[dir_word];
-    }
-    var candidate = 0u;
-    if (candidate_word < arrayLength(&secondary_base)) {
-      candidate = secondary_base[candidate_word];
-    }
-    let sec_bin = select((aux.y >> 10u) & 0x3fu, candidate - 1u, candidate != 0u);
+    let candidate = secondary_base[candidate_word];
+    secondary_base[pool_word] = REFL_RADIANCE_INVALID;
     if (candidate != 0u) {
-      raw_and_aux[trace_idx] = vec2u(aux.x, aux.y | (1u << 9u));
-      atomicAdd(&counts[4u + sec_bin], 1u);
+      secondary_base[pool_word] = secondary_base[dir_word];
+      atomicAdd(&counts[4u + ((candidate - 1u) >> 2u)], 1u);
     }
   }
 }
@@ -752,6 +742,7 @@ ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
+${REFL_SECONDARY_POOL_WGSL}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<storage, read> active_tiles: array<u32>;
@@ -759,6 +750,7 @@ ${REFL_CHUNK_AND_QUEUE_WGSL}
 @group(0) @binding(3) var<storage, read> raw_and_aux: array<vec2u>;
 @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> ray_miss_buf: array<vec2u>;
+@group(0) @binding(6) var<storage, read> secondary_base: array<u32>;
 
 var<workgroup> wg_bin_cnt: array<atomic<u32>, 64>;
 var<workgroup> wg_bin_base: array<u32, 64>;
@@ -794,17 +786,25 @@ fn main(
 
   if (valid) {
     trace_idx = refl_trace_index(trace_xy);
-    let aux_y = raw_and_aux[trace_idx].y;
-    has_primary = (aux_y & (1u << 8u)) != 0u;
-    has_secondary = (aux_y & (1u << 9u)) != 0u;
-    sub = (aux_y >> 6u) & 3u;
-    let secondary_only = work_args.reserved_args.x != 0u;
-    if (has_primary && !secondary_only) {
+    if (work_args.reserved_args.x != 0u) {
+      let candidate = secondary_base[refl_secondary_candidate_word(trace_xy)];
+      has_secondary = candidate != 0u;
+      if (has_secondary) {
+        sub = (candidate - 1u) & 3u;
+        s_bin = (candidate - 1u) >> 2u;
+      }
+    } else {
+      let aux_y = raw_and_aux[trace_idx].y;
+      has_primary = (aux_y & (1u << 8u)) != 0u;
+      has_secondary = (aux_y & (1u << 9u)) != 0u;
+      sub = (aux_y >> 6u) & 3u;
       p_bin = aux_y & 0x3fu;
+      s_bin = (aux_y >> 10u) & 0x3fu;
+    }
+    if (has_primary) {
       p_local = atomicAdd(&wg_bin_cnt[p_bin], 1u);
     }
     if (has_secondary) {
-      s_bin = (aux_y >> 10u) & 0x3fu;
       s_local = atomicAdd(&wg_bin_cnt[s_bin], 1u);
     }
   }

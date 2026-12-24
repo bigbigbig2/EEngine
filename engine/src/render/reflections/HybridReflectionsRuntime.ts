@@ -545,7 +545,7 @@ export class HybridReflectionsRuntime {
       });
       const prepareSecondaryBatchG0Layout = device.createBindGroupLayout({
         label: "Refl/prepare secondary batch g0",
-        entries: [storage(0, true), storage(1, true), storage(2, true), storage(3, true), uniform(4), uniform(5)]
+        entries: [storage(0, true), storage(1, true), storage(3, true), uniform(4), uniform(5)]
       });
       const scatterG0Layout = device.createBindGroupLayout({
         label: "Refl/scatter g0",
@@ -555,7 +555,8 @@ export class HybridReflectionsRuntime {
           uniform(2),
           storage(3, false),
           storage(4, true),
-          storage(5, true)
+          storage(5, true),
+          storage(6, false)
         ]
       });
       const traceHizG0Layout = device.createBindGroupLayout({
@@ -2031,7 +2032,6 @@ export class HybridReflectionsRuntime {
         entries: [
           { binding: 0, resource: { buffer: set.counts } },
           { binding: 1, resource: { buffer: set.activeTiles } },
-          { binding: 2, resource: { buffer: set.rawAndAux } },
           { binding: 3, resource: { buffer: set.secondaryBase } },
           { binding: 4, resource: { buffer: set.uniform } },
           { binding: 5, resource: { buffer: set.secondaryBatchIndices, offset: batchIndex * 256, size: 4 } }
@@ -2046,7 +2046,8 @@ export class HybridReflectionsRuntime {
         { binding: 2, resource: { buffer: set.args } },
         { binding: 3, resource: { buffer: set.rawAndAux } },
         { binding: 4, resource: { buffer: set.counts } },
-        { binding: 5, resource: { buffer: set.rayAndMissBuf } }
+        { binding: 5, resource: { buffer: set.rayAndMissBuf } },
+        { binding: 6, resource: { buffer: set.secondaryBase } }
       ]
     });
 
