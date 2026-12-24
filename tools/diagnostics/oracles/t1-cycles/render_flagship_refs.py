@@ -356,11 +356,23 @@ def load_calibration(path):
 
 def input_dependencies():
     paths = set()
+    users = None
     for image in bpy.data.images:
         if image.packed_file is not None or not image.filepath:
             continue
         path = bpy.path.abspath(image.filepath, library=image.library)
         if not os.path.isfile(path):
+            # Old Blender Internal image textures can survive as orphan ID blocks.
+            # Keep this exception narrow: a missing image used by any material,
+            # world, node tree, or non-orphan texture still blocks the reference.
+            if users is None:
+                users = bpy.data.user_map()
+            owners = users.get(image, ())
+            if (owners and not image.use_fake_user and not image.use_extra_user
+                    and all(isinstance(owner, bpy.types.ImageTexture)
+                            and owner.users == 0 and owner.library is None for owner in owners)):
+                print(f"[flagship-cycles] Ignoring missing image of orphan legacy texture: {path}", flush=True)
+                continue
             raise FileNotFoundError("Unresolved reference image: " + path)
         paths.add(os.path.abspath(path))
     for library in bpy.data.libraries:
