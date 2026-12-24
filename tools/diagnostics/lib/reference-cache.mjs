@@ -131,12 +131,31 @@ export function flagshipKeyDocuments(manifest) {
 export function flagshipLiveMeta({ sceneId, reference, camera, actual, signal, displayTransform, implementation, outputs, sampling }) {
   // Both exported camera values and GPU camera storage are binary32. Compare that representation, not an arbitrary epsilon.
   const sameFloat = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.fround(a) === Math.fround(b);
-  if (actual.viewFrame !== signal.view || !camera.position.every((value, axis) => sameFloat(value, actual.camera?.position?.[axis])) ||
-      !sameFloat(camera.fovDegrees, actual.camera?.fov) || !sameFloat(camera.near, actual.camera?.near) || !sameFloat(camera.far, actual.camera?.far)) {
+  const expectedShift = camera.shiftNdc ?? [0, 0];
+  const expectedAspect = signal.grid[0] / signal.grid[1];
+  const actualCam = actual.camera;
+  const viewMat = actualCam?.view;
+  let forwardOk = false;
+  if (Array.isArray(viewMat) && viewMat.length === 16 && viewMat.every(Number.isFinite) && Array.isArray(camera.target)) {
+    const dx = camera.target[0] - camera.position[0];
+    const dy = camera.target[1] - camera.position[1];
+    const dz = camera.target[2] - camera.position[2];
+    const len = Math.hypot(dx, dy, dz);
+    // Column-major view matrix row 2 is [view[2], view[6], view[10]] = -forward (camera looks down -Z).
+    const fx = -viewMat[2], fy = -viewMat[6], fz = -viewMat[10];
+    const flen = Math.hypot(fx, fy, fz);
+    forwardOk = len > 1e-6 && flen > 1e-6 && ((dx * fx + dy * fy + dz * fz) / (len * flen)) > 1 - 1e-5;
+  }
+  const shiftOk = Array.isArray(actualCam?.shift) && actualCam.shift.length === 2 &&
+    sameFloat(expectedShift[0], actualCam.shift[0]) && sameFloat(expectedShift[1], actualCam.shift[1]);
+  const aspectOk = Number.isFinite(actualCam?.aspect) && Math.abs(actualCam.aspect - expectedAspect) <= 1e-4;
+  if (actual.viewFrame !== signal.view || !camera.position.every((value, axis) => sameFloat(value, actualCam?.position?.[axis])) ||
+      !sameFloat(camera.fovDegrees, actualCam?.fov) || !sameFloat(camera.near, actualCam?.near) || !sameFloat(camera.far, actualCam?.far) ||
+      !shiftOk || !aspectOk || !forwardOk) {
     throw new Error("INVALID: actual live camera/frame differs from reference pose");
   }
   const identity = { sceneId, pose: "original", resolution: signal.grid, camera,
-    observed: { camera: actual.camera, lighting: actual.lighting, photography: actual.photography, event: actual.event },
+    observed: { camera: actualCam, lighting: actual.lighting, photography: actual.photography, event: actual.event },
     viewFrame: actual.viewFrame, signal, displayTransform, implementation, outputs, sampling,
     referenceKeys: { linearKey: reference.linearKey, canonicalKey: reference.canonicalKey } };
   const identityJson = canonicalJson(identity);

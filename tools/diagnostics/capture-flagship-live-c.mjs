@@ -50,9 +50,12 @@ async function waitReady(session, deadlineMs) {
         !queued &&
         !active &&
         (!requested || (gi?.worldReady === true && (gi?.screens ?? 0) > 0 && (gi?.worldUpdates ?? 0) > 0));
-      return { ready, frame: renderer.frame_count, bootstrap, queued, active, failed, capacityFailure: gi?.capacityFailure, compileError: gi?.worldSdf?.compileError ?? null, worldReady: gi?.worldReady ?? null, hasLive: Boolean(live) };
+      const demo = globalThis.blenderDemo?.report?.();
+      const gpuErrors = demo?.gpuErrors ?? [];
+      const demoFailure = demo?.failure ?? null;
+      return { ready, frame: renderer.frame_count, bootstrap, queued, active, failed, capacityFailure: gi?.capacityFailure, compileError: gi?.worldSdf?.compileError ?? null, worldReady: gi?.worldReady ?? null, hasLive: Boolean(live), ...(gpuErrors.length ? { gpuErrors } : {}), ...(demoFailure ? { demoFailure } : {}) };
     });
-    if (session.consoleErrors.length || status.failed || status.capacityFailure || status.compileError) {
+    if (session.consoleErrors.length || status.failed || status.capacityFailure || status.compileError || status.gpuErrors?.length || status.demoFailure) {
       throw new Error(`live C preparation failed: ${JSON.stringify({ status, console: session.consoleErrors.slice(-3) })}`);
     }
     if (status.ready) return status;
@@ -102,6 +105,8 @@ try {
         panelFrameControl(globalThis.__EENGINE_ECP__.renderer).paused = true;
         const rep = globalThis.blenderDemo.report();
         if (rep.failure || rep.gpuErrors.length) throw new Error(rep.failure ?? rep.gpuErrors[0]);
+        globalThis.__EENGINE_ECP__.renderer.bloom_enabled = false;
+        globalThis.__EENGINE_ECP__.renderer.lens_flare_enabled = false;
         return { sceneId: rep.sceneId, sceneInput: rep.sceneInput, camera: rep.meta.cameras.find(c => c.active) };
       });
       if (metaCheck.sceneId !== id || metaCheck.sceneInput.photography.auto || metaCheck.sceneInput.photography.fixed !== 1) {

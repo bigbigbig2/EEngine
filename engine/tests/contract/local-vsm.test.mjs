@@ -479,6 +479,8 @@ test("R2.09 Local VSM static + sparse dynamic overlay ABI, quota, and shader con
     VSM_LOCAL_CULL_WGSL,
     VSM_LOCAL_FLUSH_SCRATCH_WGSL,
     vsmLocalRasterWgsl,
+    vsmLocalMaskedRasterWgsl,
+    LOCAL_VSM_STATIC_MASKED_OFFSET,
     LOCAL_VSM_DYN_BACK_OFFSET,
     LOCAL_VSM_DYN_MASKED_OFFSET,
     LOCAL_VSM_DYN_MASKED_CAPACITY
@@ -506,4 +508,35 @@ test("R2.09 Local VSM static + sparse dynamic overlay ABI, quota, and shader con
   assert.match(VSM_LOCAL_COPY_STATIC_WGSL, /fn copy_static_to_scratch\(/);
   assert.match(VSM_LOCAL_FLUSH_SCRATCH_WGSL, /fn flush_vs\(/);
   assert.match(vsmLocalRasterWgsl(true, LOCAL_VSM_DYN_BACK_OFFSET, 2, true), /work\.local_slot >> 16u/);
+
+  // Masked Local VSM rasterizer (static + dynamic composite, cutoff + hashed) must match NativeMaterialInputs / native_coverage_* ABI
+  const stubProgram = {
+    source: [
+      "struct NativeMaterialInputs { center: array<vec4f, 2>, x: array<vec4f, 2>, y: array<vec4f, 2>, }",
+      "fn native_material_evaluate(material_base: u32, inputs: NativeMaterialInputs) -> array<f32, 1> { return array<f32, 1>(inputs.center[0u].x + native_material_constant(material_base, 0u)); }"
+    ].join("\n"),
+    inputs: [{ name: "uv0", domain: "vertex" }, { name: "worldNormal", domain: "vertex" }],
+    constants: [0.5],
+    outputs: { alpha: [0] },
+    inputCount: 2,
+    instanceInputs: false
+  };
+  for (const [offset, useComposite, hashed] of [
+    [LOCAL_VSM_STATIC_MASKED_OFFSET, false, false],
+    [LOCAL_VSM_DYN_MASKED_OFFSET, true, false],
+    [LOCAL_VSM_STATIC_MASKED_OFFSET, false, true],
+    [LOCAL_VSM_DYN_MASKED_OFFSET, true, true]
+  ]) {
+    const wgsl = vsmLocalMaskedRasterWgsl(stubProgram, false, offset, 1, hashed, 2, useComposite);
+    assert.doesNotMatch(wgsl, /\bhot_instance_world_normal\b/);
+    assert.doesNotMatch(wgsl, /\bNativeMaterialInputSamples\b/);
+    assert.doesNotMatch(wgsl, /\bnative_evaluate_coverage\b/);
+    assert.match(wgsl, /\bvar inputs: NativeMaterialInputs;/);
+    assert.match(wgsl, /\bnative_coverage_alpha\(/);
+    assert.equal(wgsl.match(/\bfn alpha_hash_instance_seed\b/g)?.length ?? 0, hashed ? 1 : 0);
+    const defined = new Set([...wgsl.matchAll(/\bfn\s+(hot_instance_[a-z0-9_]+)\s*\(/g)].map((m) => m[1]));
+    for (const match of wgsl.matchAll(/\b(hot_instance_[a-z0-9_]+)\s*\(/g)) {
+      assert.ok(defined.has(match[1]), `Unresolved helper ${match[1]} in LocalVSM masked raster WGSL`);
+    }
+  }
 });

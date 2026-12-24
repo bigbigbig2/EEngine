@@ -9,8 +9,9 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { abbaNetWin, buildViewportContext, computeScopeRoofline, evaluateAbba, resolveGpuProfile } from "../diagnostics/lib/roofline-model.mjs";
 import { renderT1, verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
-import { CACHE_PROTOCOL, canonicalKey, checkT2Manifest, displayKey, flagshipRequest, frameFile, readT2Frame, renderingKeys, sourceKey,
+import { CACHE_PROTOCOL, canonicalKey, checkT2Manifest, displayKey, flagshipLiveMeta, flagshipRequest, frameFile, readT2Frame, renderingKeys, sourceKey,
   verifyFlagshipInput, verifyFlagshipManifest, verifyFlagshipSeed, referenceFile } from "../diagnostics/lib/reference-cache.mjs";
+import { heroReplaySpool } from "../diagnostics/lib/hero-baseline.mjs";
 import { flagshipFixture } from "./helpers/flagship-fixture.mjs";
 import { engineDisplayTransform } from "../diagnostics/lib/engine-display.mjs";
 import { encodePng } from "../diagnostics/lib/png.mjs";
@@ -636,5 +637,68 @@ test("Q14 single-variable T1 variant comparator: enforces fixed seed & single ax
     assert.equal(compareSingleVariableVariant(base, multiAxis, { axis: "diffuse" }).status, "INVALID");
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("R0.30: flagshipLiveMeta rejects camera orientation, shift, and aspect drift; heroReplaySpool destroy is idempotent", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ee-r030-cam-"));
+  try {
+    const fixture = flagshipFixture(dir);
+    const baseArgs = {
+      sceneId: fixture.sceneId,
+      reference: fixture.manifest,
+      camera: fixture.info.cameras[0],
+      actual: {
+        viewFrame: 5,
+        camera: {
+          position: [0, 1, 3],
+          view: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, -3, 1],
+          fov: 50,
+          shift: [0, 0],
+          aspect: 1,
+          near: 0.1,
+          far: 100
+        },
+        lighting: { source: "authored" },
+        photography: { auto: false, fixed: 1 },
+        event: 5
+      },
+      signal: { name: "physical_composite", grid: [16, 16], view: 5, frame: 8, ownerFrame: 4, stage: "physical.composite", serial: 9, units: "linear-rec709-cdm2" },
+      displayTransform: fixture.manifest.displayTransform,
+      implementation: { head: "1".repeat(40), dirtyHash: "2".repeat(64) },
+      sampling: { settleFrames: 16, dt: 1 / 60 },
+      outputs: { "live_linear.f32": referenceFile(fixture.liveF32), "live_engine_display.png": referenceFile(fixture.livePng) }
+    };
+    assert.ok(flagshipLiveMeta(baseArgs).captureKey);
+    // Flipped camera forward (-Z -> +Z)
+    assert.throws(() => flagshipLiveMeta({
+      ...baseArgs,
+      actual: { ...baseArgs.actual, camera: { ...baseArgs.actual.camera, view: [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, -1, 3, 1] } }
+    }), /differs from reference pose/);
+    // Wrong lens shift
+    assert.throws(() => flagshipLiveMeta({
+      ...baseArgs,
+      actual: { ...baseArgs.actual, camera: { ...baseArgs.actual.camera, shift: [0, 0.1] } }
+    }), /differs from reference pose/);
+    // Wrong aspect ratio
+    assert.throws(() => flagshipLiveMeta({
+      ...baseArgs,
+      actual: { ...baseArgs.actual, camera: { ...baseArgs.actual.camera, aspect: 16 / 9 } }
+    }), /differs from reference pose/);
+
+    // Spool cleanup is idempotent even when called twice after a failure
+    const spool = heroReplaySpool(dir, 4, 4);
+    spool.push({
+      frame: 0,
+      view: 1,
+      hdr: new Float32Array(4 * 4 * 3),
+      velocity: new Float32Array(4 * 4 * 2),
+      instanceId: new Uint32Array(4 * 4),
+      velocityValid: new Uint8Array(4 * 4)
+    });
+    spool.destroy();
+    spool.destroy();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

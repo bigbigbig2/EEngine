@@ -394,9 +394,16 @@ function report() {
 function fail(error: unknown): void {
   loader.fail(error);
   if (closing) return;
-  failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  if (error instanceof Error) {
+    failure = error.stack ?? error.message;
+  } else if (typeof error === "object" && error !== null && "message" in error && typeof (error as { message: unknown }).message === "string") {
+    const name = (error as { constructor?: { name?: string } }).constructor?.name ?? "Error";
+    failure = `${name}: ${(error as { message: string }).message}`;
+  } else {
+    failure = String(error);
+  }
   panel?.showError(failure);
-  console.error(error);
+  console.error(failure);
   void release().catch(console.error);
 }
 

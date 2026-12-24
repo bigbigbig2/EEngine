@@ -86,7 +86,8 @@ export function flagshipFixture(directory, { infoPath = join(directory, "scene-i
   writeFileSync(liveF32, linear);
   writeFileSync(livePng, display);
   const meta = flagshipLiveMeta({ sceneId, reference: manifest, camera,
-    actual: { viewFrame: 5, camera: { position: camera.position, fov: camera.fovDegrees, near: camera.near, far: camera.far },
+    actual: { viewFrame: 5, camera: { position: camera.position, view: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, -3, 1],
+      fov: camera.fovDegrees, shift: [0, 0], aspect: 1, near: camera.near, far: camera.far },
       lighting: { source: "authored" }, photography: { auto: false, fixed: 1 }, event: 5 },
     signal: { name: "physical_composite", grid: [16, 16], view: 5, frame: 8, ownerFrame: 4, stage: "physical.composite", serial: 9, units: "linear-rec709-cdm2" },
     displayTransform: transform, implementation: { head: "1".repeat(40), dirtyHash: "2".repeat(64) }, sampling: { settleFrames: 16, dt: 1 / 60 },

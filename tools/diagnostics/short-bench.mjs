@@ -151,13 +151,17 @@ async function preparePage(session, options, report) {
         steps: gi.worldUpdates, screenCount: gi.screens };
       const requested = renderer.globalIlluminationSettings.enabled;
       const ready = renderer.frame_count >= 15 && !bootstrap && !queued && !active && (!requested || (gi?.worldReady === true && owners?.screenCount > 0 && owners.steps > 0));
+      const demo = globalThis.blenderDemo?.report?.();
+      const gpuErrors = demo?.gpuErrors ?? [];
+      const demoFailure = demo?.failure ?? null;
       return { ready, phase, owners, frame: renderer.frame_count, bootstrap, queued, active, failed, activeLabel,
-        requested, world: gi?.worldReady ?? null, backlog: gi?.buildBacklog, capacityFailure: gi?.capacityFailure, generation: gi?.leaseGeneration };
+        requested, world: gi?.worldReady ?? null, backlog: gi?.buildBacklog, capacityFailure: gi?.capacityFailure, generation: gi?.leaseGeneration,
+        ...(gpuErrors.length ? { gpuErrors } : {}), ...(demoFailure ? { demoFailure } : {}) };
     });
     report.lastWait = status;
     const elapsed = Date.now() - began;
     if (elapsed >= report.wait.length * 5000) report.wait.push({ elapsed, ...status });
-    if (session.consoleErrors.length || status.failed || status.capacityFailure) throw new Error("page preparation failed: " + JSON.stringify(status));
+    if (session.consoleErrors.length || status.failed || status.capacityFailure || status.gpuErrors?.length || status.demoFailure) throw new Error("page preparation failed: " + JSON.stringify(status));
     if (status.ready) break;
     if (status.owners?.compileError) throw new Error("GI compilation failure: " + status.owners.compileError);
     if (elapsed >= options.timeout) throw new Error("page preparation timeout");
@@ -222,6 +226,7 @@ export async function shortBench(command, args, inspectScene) {
   const file = join(directory, command + "-" + start + ".json");
   const lock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: options.card, waitMs: 0, command: "bench " + command });
   let session, timer;
+  const cleanups = [];
   try {
     mkdirSync(directory, { recursive: true });
     report.head = git("rev-parse", "HEAD").toString().trim();
@@ -238,7 +243,9 @@ export async function shortBench(command, args, inspectScene) {
       }
       await preparePage(session, options, report);
       report.prepareMs = Date.now() - start;
-      if (scene) report.baseline = await heroBaseline(session, scene, join(directory, scene.id + "-" + start), options.frames >= 32 ? 32 : 8);
+      if (scene) report.baseline = await heroBaseline(session, scene, join(directory, scene.id + "-" + start), options.frames >= 32 ? 32 : 8, {
+        onCleanup: fn => cleanups.push(fn)
+      });
       if (options.event === "coat") {
         const path = "/@fs/" + REPO_ROOT.replaceAll("\\", "/") + "/engine/src/render/reflections/SssrAbi.ts";
         report.coat = await session.page.evaluate(async path => {
@@ -274,6 +281,7 @@ export async function shortBench(command, args, inspectScene) {
     process.exitCode = 1;
   } finally {
     clearTimeout(timer);
+    for (const cleanup of cleanups) { try { cleanup(); } catch {} }
     try { await session?.close(); } finally {
       lock.release();
       report.wallMs = Date.now() - start;

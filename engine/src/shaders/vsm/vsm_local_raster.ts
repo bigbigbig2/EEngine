@@ -14,7 +14,6 @@ import { RESIDENT_CLUSTER_WGSL } from "../../gpu/ResidentClusterAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
 import { nativeCoverageEvaluationWgsl } from "../native/native_coverage.js";
-import { ALPHA_HASH_WGSL } from "../alpha_hash.js";
 import { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS } from "../../render/vsm/LocalVsmResources.js";
 
 // 6 disjoint bins inside LOCAL_VSM_MAX_DRAW_ITEMS (262,144 items, 0 extra VRAM):
@@ -821,7 +820,6 @@ ${GPU_VISIBILITY_KEY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${residentGeometryBanks(0, 4, bankCount)}
 ${RESIDENT_GEOMETRY_WGSL}
-${hashed ? ALPHA_HASH_WGSL : ""}
 
 struct LocalVsmConstants {
   inverse_view_proj: mat4x4f,
@@ -864,7 +862,7 @@ ${clipField}  @location(0) uv01: vec4f,
   @location(4) obj_pos: vec3f,
   @location(5) world_normal: vec3f,
 ${boundsField}  @location(7) @interpolate(flat) mat_slot: u32,
-}
+${hashed ? "  @location(8) @interpolate(flat) hash_seed: u32,\n" : ""}}
 
 struct MaskedFragIn {
   @builtin(position) position: vec4f,
@@ -875,7 +873,7 @@ struct MaskedFragIn {
   @location(4) obj_pos: vec3f,
   @location(5) world_normal: vec3f,
 ${boundsField}  @location(7) @interpolate(flat) mat_slot: u32,
-}
+${hashed ? "  @location(8) @interpolate(flat) hash_seed: u32,\n" : ""}}
 
 @vertex
 fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> MaskedOut {
@@ -938,9 +936,13 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Mas
   out.vcolor = select(vec4f(1.0), resident_color(cluster, vert_id), resident_has_vertex_color(cluster));
   out.world_pos = world_pos;
   out.obj_pos = local_pos;
-  out.world_normal = hot_instance_world_normal(frame_inst, resident_normal(cluster, vert_id));
+  out.world_normal = hot_instance_transform_normal(
+    frame_inst,
+    resident_normal(cluster, vert_id),
+    vec3f(0.0, 1.0, 0.0)
+  );
   out.mat_slot = mat_slot;
-  return out;
+${hashed ? "  out.hash_seed = alpha_hash_instance_seed(rec.instance_slot, frame_inst.generation);\n" : ""}  return out;
 }
 
 @fragment
@@ -948,10 +950,15 @@ fn fs(in: MaskedFragIn) {
   ${boundsDiscard}if (in.mat_slot >= arrayLength(&raster_directory)) { discard; }
   let entry = raster_directory[in.mat_slot];
   if (entry.valid == 0u) { discard; }
-  var inputs: NativeMaterialInputSamples;
+  var inputs: NativeMaterialInputs;
   ${inputs}
-  if (!native_evaluate_coverage(entry, inputs, in.position.xy)) {
-    discard;
+  let alpha = native_coverage_alpha(entry.constant_base, inputs);
+  ${
+    hashed
+      ? `let threshold = native_coverage_hash_threshold(entry.constant_base, in.obj_pos,
+    dpdx(in.obj_pos), dpdy(in.obj_pos), in.hash_seed);
+  if (alpha < threshold) { discard; }`
+      : "if (alpha < native_coverage_cutoff(entry.constant_base)) { discard; }"
   }
 }
 `;
