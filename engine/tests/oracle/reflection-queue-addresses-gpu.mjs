@@ -262,7 +262,110 @@ export async function runReflectionQueueAddressesGpu(device) {
     for (let index = compactCount * 2; index < input.length; index++) {
       if (actual[index] !== input[index]) throw new Error("SDF tail or queue gap changed during compaction");
     }
-    return { cases: totals, capacity, compactedLobes: seen.size, sdfTail: histogram[2] };
+
+    // R0.30/K01: cover the original declared count cliffs, including the
+    // 2^22 +/- 1 dispatch boundary. Use the actual production argument emitter
+    // and 64-bin compactor, rather than extrapolating from the 130-entry fixture.
+    const k01Counts = [253952, 253953, 262144, 589824, 589825, 593920, 593921,
+      2 ** 22 - 1, 2 ** 22, 2 ** 22 + 1];
+    const tailCount = 3, gapCount = 5;
+    const maxCapacity = k01Counts.at(-1) + tailCount + gapCount;
+    const maxWords = maxCapacity * 2;
+    const largeInput = new Uint32Array(maxWords);
+    const largePoison = new Uint32Array(maxWords).fill(poison);
+    const largeUnsorted = make(largeInput.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    const largeSorted = make(largeInput.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+    const largeRead = make(SSSR_INDIRECT_ARGS_BYTES + largeInput.byteLength, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+    const largeGroup = bind(compact, [frame, args, largeUnsorted, counts, largeSorted]);
+    const seenIds = new Uint8Array(k01Counts.at(-1));
+    const traceBase = 0x01000000;
+    const deviceLimit = device.limits.maxComputeWorkgroupsPerDimension;
+    const k01 = [];
+    for (const [count, flat] of [...k01Counts.map(count => [count, false]), [k01Counts.at(-1), true]]) {
+      const requestCapacity = count + tailCount + gapCount;
+      const wordCount = requestCapacity * 2;
+      largeInput.fill(poison, 0, wordCount);
+      seenIds.fill(0, 0, count);
+      const histogram = new Uint32Array(SSSR_COUNT_BYTES / 4);
+      histogram[1] = count;
+      histogram[2] = tailCount;
+      for (let id = 0; id < count; id++) {
+        const bin = (id * 31) & 63;
+        largeInput[2 * id] = traceBase + (id >>> 1);
+        largeInput[2 * id + 1] = (id & 3) | (bin << 2) | ((id & 1) << 8);
+        histogram[200 + bin]++;
+      }
+      for (let index = requestCapacity - tailCount; index < requestCapacity; index++) {
+        largeInput[index * 2] = 0x02000000 + index;
+        largeInput[index * 2 + 1] = 0;
+      }
+      const frameWords = new Uint32Array(SSSR_UNIFORM_BYTES / 4);
+      frameWords[13] = deviceLimit;
+      frameWords[15] = requestCapacity;
+      if (flat) frameWords[23] = 512; // frame.work.w, bypass bin sorting without dropping requests
+      device.queue.writeBuffer(frame, 0, frameWords);
+      device.queue.writeBuffer(largeUnsorted, 0, largeInput, 0, wordCount);
+      device.queue.writeBuffer(largeSorted, 0, largePoison, 0, wordCount);
+      device.queue.writeBuffer(counts, 0, histogram);
+      device.queue.writeBuffer(args, 0, new Uint32Array(SSSR_INDIRECT_ARGS_BYTES / 4).fill(poison));
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(prepare);
+      pass.setBindGroup(0, prepGroup);
+      pass.dispatchWorkgroups(1);
+      pass.setPipeline(compact);
+      pass.setBindGroup(0, largeGroup);
+      pass.dispatchWorkgroupsIndirect(args, REFL_COMPACT_ARGS_OFFSET);
+      pass.end();
+      encoder.copyBufferToBuffer(args, 0, largeRead, 0, SSSR_INDIRECT_ARGS_BYTES);
+      encoder.copyBufferToBuffer(largeSorted, 0, largeRead, SSSR_INDIRECT_ARGS_BYTES, wordCount * 4);
+      device.queue.submit([encoder.finish()]);
+      await largeRead.mapAsync(GPUMapMode.READ, 0, SSSR_INDIRECT_ARGS_BYTES + wordCount * 4);
+      try {
+        const words = new Uint32Array(largeRead.getMappedRange(0, SSSR_INDIRECT_ARGS_BYTES + wordCount * 4));
+        const argumentWords = SSSR_INDIRECT_ARGS_BYTES / 4;
+        const checkArgs = (offset, expected) => expected.forEach((value, lane) => {
+          if (words[offset / 4 + lane] !== value) {
+            throw new Error("K01 count=" + count + " indirect word=" + (offset / 4 + lane));
+          }
+        });
+        const dispatchFor = n => {
+          const groups = Math.ceil(n / 64);
+          const x = Math.min(groups, deviceLimit);
+          return [x, Math.ceil(groups / Math.max(x, 1)), Number(n > 0), n];
+        };
+        checkArgs(REFL_COMPACT_ARGS_OFFSET, dispatchFor(count + tailCount));
+        // Ordinary CWBVH batches have a distinct exact count even when a tail is present.
+        let sum = 0;
+        const chunks = Math.ceil(requestCapacity / REFL_HITLIGHT_CHUNK_SIZE);
+        for (let batch = 0; batch < chunks; batch++) {
+          const size = Math.min(REFL_HITLIGHT_CHUNK_SIZE, Math.max(0, count - batch * REFL_HITLIGHT_CHUNK_SIZE));
+          checkArgs(REFL_CHUNK64_ARGS_OFFSET + batch * 16, [Math.ceil(size / 64), Number(size > 0), Number(size > 0), size]);
+          checkArgs(REFL_CHUNK32_ARGS_OFFSET + batch * 16, [Math.ceil(size / 32), Number(size > 0), Number(size > 0), size]);
+          sum += size;
+        }
+        if (sum !== count) throw new Error("K01 CWBVH request conservation");
+        let lastBin = -1;
+        for (let index = 0; index < count; index++) {
+          const trace = words[argumentWords + 2 * index], meta = words[argumentWords + 2 * index + 1];
+          const source = (trace - traceBase) * 2 + ((meta >>> 8) & 1);
+          const bin = (meta >>> 2) & 63;
+          if (source < 0 || source >= count || seenIds[source] || largeInput[source * 2 + 1] !== meta ||
+              (flat ? source !== index : bin < lastBin)) {
+            throw new Error("K01 count=" + count + " invalid/duplicate request at " + index + " source=" + source);
+          }
+          seenIds[source] = 1;
+          lastBin = bin;
+        }
+        for (let index = count * 2; index < wordCount; index++) {
+          if (words[argumentWords + index] !== largeInput[index]) throw new Error("K01 tail/gap modified: " + count + "/" + index);
+        }
+        k01.push({ count, variant: flat ? "flat-copy" : "64-bin", requestCapacity, checkedRequestIds: count,
+          checkedChunks: chunks, compactDispatch: dispatchFor(count + tailCount), sdfTail: tailCount,
+          untouchedGapWords: gapCount * 2 });
+      } finally { largeRead.unmap(); }
+    }
+    return { cases: totals, capacity, compactedLobes: seen.size, sdfTail: histogram[2], k01 };
   } finally {
     for (const buffer of resources) buffer.destroy();
   }

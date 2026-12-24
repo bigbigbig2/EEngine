@@ -22,13 +22,17 @@ verifies:
 
 | 大卡 | 当前任务与状态 | 恢复点 |
 |---|---|---|
-| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.30 旗舰与无捷径基线重签](design/eengine-universal-runbook.md#r030)，**BLOCKED**：尚未重核三座旗舰身份与集中原件 | 逐项识别可复用及缺失原件，先核 fixed exposure 下的机位、天空与入射，再归因各效果 |
+| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.30 旗舰与无捷径基线重签](design/eengine-universal-runbook.md#r030)，**BLOCKED**：原尺寸三座已采，源灯衰减未等价与集中证据未齐 | 核 Classroom 原光源语义并完成余下实测，保留 Lone Monk 环境项及轨迹未决；中庭 A 不签发 |
 
 恢复时核对 HEAD、工作树与作用域内 AGENTS。当前保留四个并行源改动 `GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，禁止覆盖、编辑或暂存。回归基点为 `96cc09a4a`，独立审计见 `.local/validation/R0-R2-independent-audit.md`。
 
 R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡。按明确授权完成卡内独立修复与提交，全量验证及推送按用户授权范围执行。后续只更新本表和当前交接。
 
 ## 当前交接
+
+- **R0.30 当前原件及集中复核**。`.local/validation/R0.30/original-29-recheck-4569f17e.json` 为 29 个原条款逐项证据索引（重算 13、复用 5、补采 7、阻断 4，行动分类非准出）。三座静态 C 在 `4569f17e` 同 dirtyHash 真机原尺寸采集与 A/B 比较均 MEASURED（`parity-4569f17e`，保留原捕获身份，不签视觉通过）。K01 扩展既有实机 oracle，原十处请求断点及最大 flat-copy 对照共核 19,914,756 requestId，2^22±1 实际 65535×2 派发，32/64 分批、SDF 尾和 gap 均守恒；`k01-k02-current/reflection-queue-addresses-retry.json` 通过，初次 map 范围错误原件保留；同目录 K02 通过。8 个点名 CPU 合同 69/69（`consolidated-cpu-evidence-4569f17e.json`）；`current-gpu-4569f17e` 的玻璃有源/无源、sky-radiometry、k-cal0 通过，额外 PP1 GPU oracle 的 LUT 误差和旧性能门失败原样保留。
+
+- **R0.30 仍未准出**。真实 Classroom 吸顶点灯 Smooth=1.0、黑板 AREA Smooth≈0.005 的 Quadratic Falloff（`classroom-light-node-inspection.log`），Blender 安装版 OSL 明确乘 d²/(Smooth+d²)，现 exporter 只读 Strength，标准及镜面/GI/玻璃消费者未发布此语义。不得用半径或补光冒充等价，需统一受支持的光源表示，或明确裁决保留转换差异。A 自噪种子差异异常小，原网格 ROI 0/1/17、view-layer 降噪关闭与 AUTOMATIC sampler 对照均未定位，原件保留不宣称已证独立统计。Lone Monk 拱廊在 `lone-monk-first-bounce-4569f17e/roi-decomposition.json`：固定同完帧原生 ROI 的环境项约 82.76%，有限距离 GI 项为零；环境项含 GI 逃逸路由，不能直接断言根因，待 R5/R6 和灯/阴影身份判例。保留四个并行源文件与已修改的测量账本，未覆盖或暂存；不得将中庭 A 或 R0 阶段签发。
 
 - **R0.30 原件捕获与评分事务**。此前 C 的 canvas/display state 未进入绑定，离线 CLI 即使遇到已签名辅助文件同长度改写仍报 VALID。现捕获先写完四份原件再签、比较入口核全部已绑定文件；保留旧两文件身份而不重签、不改 Cycles 生成器。`.local/validation/R0.30/live-artifacts-before.log` 负控失败、`live-artifacts-after.json` 点名 CPU 23/23。JOD 可走 CUDA，capture 外层 GPU 锁现持有至评分完成。Lone Monk 原尺寸 1440×1080 / 32 帧短轨迹已于 `f597de32` 实机记录：`.local/validation/short-bench/quick-1798120149057.json`，实际工作树差异哈希相符、32 帧逐帧机位匹配、临时文件释放；末帧代理仅 TRACKED_BASELINE，归因 unmatched。待三座静态 C 当前实现采集及集中复核，不签 R0。
 
