@@ -130,9 +130,9 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
     resources.push(tex);
     return tex;
   };
-  const readBuffer = async (encoder, source, size = source.size) => {
+  const readBuffer = async (encoder, source, size = source.size, offset = 0) => {
     const staging = makeBuffer("oracle/readbuf", size, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
-    encoder.copyBufferToBuffer(source, 0, staging, 0, size);
+    encoder.copyBufferToBuffer(source, offset, staging, 0, size);
     return async () => {
       await staging.mapAsync(GPUMapMode.READ);
       const copy = staging.getMappedRange().slice(0);
@@ -416,6 +416,18 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         const encoder = device.createCommandEncoder({ label: "R0.28 secondary cliff" });
         const beginComputePass = encoder.beginComputePass;
         const batches = [];
+        const primaryProducts = [];
+        const skyWords = Math.ceil(capacity.traceWidth / 4) * capacity.traceHeight;
+        // The fixture can produce zero for miss-only pixels. Seed distinctly nonzero primary
+        // products at this boundary so an unauthorized write of zero remains observable.
+        const probeMarker = 0x7a625b49;
+        const markerSize = Math.max(frame.statistics.size, skyWords * 4);
+        const markers = makeBuffer("oracle/primary write-domain marker", markerSize,
+          GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, new Uint32Array(markerSize / 4).fill(probeMarker));
+        const capturePrimary = () => ({
+          statistics: readBuffer(encoder, frame.statistics),
+          sky: readBuffer(encoder, frame.resolved.secondaryBase, skyWords * 4, capacity.secondaryLayout.skyOffsetWords * 4)
+        });
         let classifyRead;
         let poolRead;
         const { rawAndAux, rayAndMissBuf } = runtime.pending.set;
@@ -430,7 +442,17 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
               queue: readBuffer(this, rayAndMissBuf, capacity.rayQueueCapacity * REFL_RAY_ENTRY_BYTES)
             });
           }
-          return beginComputePass.call(this, descriptor);
+          if (descriptor?.label !== "Refl/SecondaryTemporalBatch") return beginComputePass.call(this, descriptor);
+          this.copyBufferToBuffer(markers, 0, frame.statistics, 0, frame.statistics.size);
+          this.copyBufferToBuffer(markers, 0, frame.resolved.secondaryBase, capacity.secondaryLayout.skyOffsetWords * 4, skyWords * 4);
+          const before = capturePrimary();
+          const pass = beginComputePass.call(this, descriptor);
+          const end = pass.end;
+          pass.end = function () {
+            end.call(this);
+            primaryProducts.push({ before, after: capturePrimary() });
+          };
+          return pass;
         };
         runtime.encode(encoder);
         const secondaryRead = readBuffer(encoder, frame.resolved.secondaryBase);
@@ -501,6 +523,19 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
           }
         }
         const targetRays = secondaryByTile.get(targetTile) ?? 0;
+        const primaryWrites = { statistics: 0, sky: 0 };
+        check(primaryProducts.length === batches.length - 1, "missing primary product snapshots for continuation");
+        for (const { before, after } of primaryProducts) {
+          for (const field of Object.keys(primaryWrites)) {
+            const oldWords = new Uint32Array(await (await before[field])());
+            const newWords = new Uint32Array(await (await after[field])());
+            for (let i = 0; i < oldWords.length; i++) {
+              check(oldWords[i] === probeMarker, "missing primary write-domain marker");
+              primaryWrites[field] += Number(oldWords[i] !== newWords[i]);
+            }
+          }
+        }
+        Object.assign(faults, { primaryStatisticsChanged: primaryWrites.statistics, primarySkyChanged: primaryWrites.sky });
         evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetDirections, batches: batchCounts, faults });
       }
       check(errors.length === 0, errors.join("; "));
@@ -508,7 +543,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       const directionDrift = evidence.some((sample) => sample.targetDirections.some((direction, i) => direction !== firstDirections[i]));
       if (directionDrift || evidence.some(({ missing, pending, faults }) =>
         missing.length !== 0 || pending.length !== 0 || Object.values(faults).some(Boolean))) {
-        const error = new Error("Secondary ray coverage or direction changed at the production capacity cliff");
+        const error = new Error("Ray coverage, direction or primary write ownership failed at the production capacity cliff");
         error.oracleSummary = { capacity: 900, evidence };
         throw error;
       }

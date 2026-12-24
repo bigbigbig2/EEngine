@@ -1606,9 +1606,10 @@ export class HybridReflectionsRuntime {
       ];
       const statsRowWords = Math.ceil(capacity.halfWidth / 2);
       const statsBufBytes = Math.max(4, statsRowWords * capacity.halfHeight * 4);
+      const statsUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
       const statistics: readonly [GPUBuffer, GPUBuffer] = [
-        makeBuf("stats0 u16 half", statsBufBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
-        makeBuf("stats1 u16 half", statsBufBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)
+        makeBuf("stats0 u16 half", statsBufBytes, statsUsage),
+        makeBuf("stats1 u16 half", statsBufBytes, statsUsage)
       ];
       const virtualMotion = makeTex(
         "virtual motion R9/R4",

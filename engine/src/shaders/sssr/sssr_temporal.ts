@@ -844,8 +844,10 @@ fn main(
   if (t_valid_z0) {
     let t_idx_z0 = refl_trace_index(t_xy_z0);
     let aux_z0 = raw_and_aux[t_idx_z0];
-    let sky_f = select(0.0, refl_aux_sky_frac(aux_z0.y), aux_z0.x != REFL_RADIANCE_INVALID);
-    wg_sky_u8[lane] = u32(round(clamp(sky_f, 0.0, 1.0) * 255.0)) & 0xffu;
+    if (!secondary_only) {
+      let sky_f = select(0.0, refl_aux_sky_frac(aux_z0.y), aux_z0.x != REFL_RADIANCE_INVALID);
+      wg_sky_u8[lane] = u32(round(clamp(sky_f, 0.0, 1.0) * 255.0)) & 0xffu;
+    }
 
     let tiles_x = secondary_base[2];
     let tiles_y = (secondary_base[1] + 7u) >> 3u;
@@ -999,8 +1001,9 @@ fn main(
 
   workgroupBarrier();
 
+  // The first batch owns primary statistics and sky fraction; a continuation only owns secondary history.
   // Lock-free row-aligned 2-half-px packed u16 statistics store (0 atomics, odd-width safe!).
-  if (valid) {
+  if (valid && !secondary_only) {
     let hdims = refl_half_dims();
     let rw = (hdims.x + 1u) >> 1u;
     if (rate_u == 1u) {
@@ -1049,7 +1052,7 @@ fn main(
   }
 
   // Lock-free 4-px packed u8 sky_frac store into secondary_base tail (group.z == 0 only).
-  if (t_valid_z0 && (local_id.x & 3u) == 0u) {
+  if (t_valid_z0 && !secondary_only && (local_id.x & 3u) == 0u) {
     let w_w = secondary_base[0];
     let w_h = secondary_base[1];
     let tiles_x = secondary_base[2];
