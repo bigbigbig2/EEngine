@@ -191,18 +191,30 @@ def extract_light_node_modulation(ld):
     """Extract extra Emission strength and color (incl. Blackbody) from Cycles light node trees."""
     strength = 1.0
     color = [1.0, 1.0, 1.0]
+    falloff = None
+    issue = None
     if not getattr(ld, "use_nodes", False) or ld.node_tree is None:
-        return strength, color
+        return strength, color, falloff, issue
     nt = ld.node_tree
     em = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeEmission"), None)
     if em is None:
-        return strength, color
+        return strength, color, falloff, issue
     # Strength (follow simple LightFalloff if linked)
     st_in = em.inputs["Strength"]
     if st_in.is_linked:
         src = st_in.links[0].from_node
         if src.bl_idname == "ShaderNodeLightFalloff":
             strength = float(src.inputs["Strength"].default_value)
+            smooth = float(src.inputs["Smooth"].default_value)
+            socket = st_in.links[0].from_socket
+            if (socket.name != "Quadratic" or src.inputs["Strength"].is_linked
+                    or src.inputs["Smooth"].is_linked or not math.isfinite(smooth) or smooth < 0):
+                issue = "unsupported-falloff-" + socket.name
+            elif smooth > 0:
+                if ld.type in ("POINT", "SPOT", "AREA"):
+                    falloff = {"kind": "quadratic-smooth", "smooth": smooth}
+                else:
+                    issue = "quadratic-smooth-nonfinite-emitter"
         elif src.bl_idname == "ShaderNodeValue":
             strength = float(src.outputs[0].default_value)
         else:
@@ -221,7 +233,7 @@ def extract_light_node_modulation(ld):
     else:
         c = col_in.default_value
         color = [float(c[0]), float(c[1]), float(c[2])]
-    return strength, color
+    return strength, color, falloff, issue
 
 
 def bake_world_equirect_hdr(orig_scene, out_hdr_path, width=1024, height=512):
@@ -324,7 +336,9 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
             issues.append("light-node-modulation-unverified:" + light_name)
         if not getattr(ld, "normalize", True):
             issues.append("unnormalized-emitter:" + light_name)
-        node_strength, node_color = extract_light_node_modulation(ld)
+        node_strength, node_color, falloff, falloff_issue = extract_light_node_modulation(ld)
+        if falloff_issue:
+            issues.append("light-falloff-unverified:" + light_name + ":" + falloff_issue)
         col = [float(ld.color[i]) * node_color[i] for i in range(3)]
         eff_energy = float(ld.energy) * node_strength
         # Blender light datablock RGB is bounded; move any HDR factor into
@@ -364,6 +378,7 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
             lights.append({
                 "name": light_name,
                 "type": "point",
+                **({"radiometricFalloff": falloff} if falloff else {}),
                 "position": pos_e,
                 "castsShadow": bool(ld.use_shadow),
                 "color": col,
@@ -377,6 +392,7 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
             lights.append({
                 "name": light_name,
                 "type": "spot",
+                **({"radiometricFalloff": falloff} if falloff else {}),
                 "position": pos_e,
                 "castsShadow": bool(ld.use_shadow),
                 "direction": [round(x, 6) for x in b2e_vec(emit_dir_b)],
@@ -395,6 +411,7 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
             lights.append({
                 "name": light_name,
                 "type": "rect",
+                **({"radiometricFalloff": falloff} if falloff else {}),
                 "position": pos_e,
                 "castsShadow": bool(ld.use_shadow),
                 "direction": [round(x, 6) for x in b2e_vec(emit_dir_b)],

@@ -467,6 +467,29 @@ def input_dependencies():
     return [file_record(path) for path in sorted(paths)]
 
 
+def apply_canonical_light_falloff(light, profile):
+    """Reconstruct the authored distance-dependent emission law; no range,
+    radius, strength or scene-level correction may substitute for it."""
+    if profile is None:
+        return
+    if (set(profile) != {"kind", "smooth"} or profile["kind"] != "quadratic-smooth"
+            or not isinstance(profile["smooth"], (float, int)) or isinstance(profile["smooth"], bool)
+            or not math.isfinite(profile["smooth"]) or profile["smooth"] <= 0
+            or light.type not in ("POINT", "SPOT", "AREA")):
+        raise ValueError("Unsupported canonical radiometric falloff: " + str(profile))
+    light.use_nodes = True
+    nt = light.node_tree
+    nt.nodes.clear()
+    emission = nt.nodes.new("ShaderNodeEmission")
+    emission.inputs["Color"].default_value = (1, 1, 1, 1)
+    falloff = nt.nodes.new("ShaderNodeLightFalloff")
+    falloff.inputs["Strength"].default_value = 1
+    falloff.inputs["Smooth"].default_value = float(profile["smooth"])
+    output = nt.nodes.new("ShaderNodeOutputLight")
+    nt.links.new(falloff.outputs["Quadratic"], emission.inputs["Strength"])
+    nt.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+
+
 def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
     """Reconstruct B / T1-canonical independently from the published GLB + scene-info.json."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -633,6 +656,7 @@ def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
             ld.energy = float(l["intensity"]) * 4.0 * math.pi * LIGHT_SCALE["point"]
             ld.shadow_soft_size = max(float(l.get("radius", 0.0) or 0.0), 0.01)
             ld.use_shadow = bool(l.get("castsShadow", True))
+            apply_canonical_light_falloff(ld, l.get("radiometricFalloff"))
             lo = bpy.data.objects.new(ld.name, ld)
             lo.location = e2b(l["position"])
             bpy.context.collection.objects.link(lo)
@@ -647,6 +671,7 @@ def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
             ld.spot_blend = max(0.0, min(1.0, (inner - cone) / max(1.0 - cone, 1e-6)))
             ld.shadow_soft_size = max(float(l.get("radius", 0.0) or 0.0), 0.01)
             ld.use_shadow = bool(l.get("castsShadow", True))
+            apply_canonical_light_falloff(ld, l.get("radiometricFalloff"))
             lo = bpy.data.objects.new(ld.name, ld)
             lo.location = e2b(l["position"])
             d = Vector(e2b(l["direction"])).normalized()
@@ -668,6 +693,7 @@ def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
             if hasattr(ld, "spread"):
                 ld.spread = math.pi
             ld.use_shadow = bool(l.get("castsShadow", True))
+            apply_canonical_light_falloff(ld, l.get("radiometricFalloff"))
             lo = bpy.data.objects.new(ld.name, ld)
             lo.matrix_world = Matrix(
                 (
