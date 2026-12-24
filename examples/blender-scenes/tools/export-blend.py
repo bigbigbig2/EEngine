@@ -69,6 +69,57 @@ def blackbody_to_rgb(kelvin):
     return [c / mx for c in lin]
 
 
+# Cycles 5.3 scene-linear Rec.709 Blackbody node approximation.
+# Numerical coefficients: Blender Foundation (2011–2022), Apache-2.0,
+# kernel/tables.h and kernel/svm/math_util.h in the bundled Cycles source.
+# The authored node radiance is NOT normalized to max=1; the existing
+# light color×energy ABI must keep both its chromaticity and magnitude.
+_CYCLES_BLACKBODY_R = (
+    (1.61919106e3, -2.05010916e-3, 5.02995757),
+    (2.48845471e3, -1.11330907e-3, 3.22621544),
+    (3.34143193e3, -4.86551192e-4, 1.76486769),
+    (4.09461742e3, -1.27446582e-4, 7.25731635e-1),
+    (4.67028036e3, 2.91258199e-5, 1.26703442e-1),
+    (4.59509185e3, 2.87495649e-5, 1.50345020e-1),
+    (3.78717450e3, 9.35907826e-6, 3.99075871e-1),
+)
+_CYCLES_BLACKBODY_G = (
+    (-4.88999748e2, 6.04330754e-4, -7.55807526e-2),
+    (-7.55994277e2, 3.16730098e-4, 4.78306139e-1),
+    (-1.02363977e3, 1.20223470e-4, 9.36662319e-1),
+    (-1.26571316e3, 4.87340896e-6, 1.27054498),
+    (-1.42529332e3, -4.01150431e-5, 1.43972784),
+    (-1.17554822e3, -2.16378048e-5, 1.30408023),
+    (-5.00799571e2, -4.59832026e-6, 1.09098763),
+)
+_CYCLES_BLACKBODY_B = (
+    (5.96945309e-11, -4.85742887e-8, -9.70622247e-5, -4.07936148e-3),
+    (2.40430366e-11, 5.55021075e-8, -1.98503712e-4, 2.89312858e-2),
+    (-1.40949732e-11, 1.89878968e-7, -3.56632824e-4, 9.10767778e-2),
+    (-3.61460868e-11, 2.84822009e-7, -4.93211319e-4, 1.56723440e-1),
+    (-1.97075738e-11, 1.75359352e-7, -2.50542825e-4, -2.22783266e-2),
+    (-1.61997957e-13, -1.64216008e-8, 3.86216271e-4, -7.38077418e-1),
+    (6.72650283e-13, -2.73078809e-8, 4.24098264e-4, -7.52335691e-1),
+)
+
+
+def cycles_light_blackbody_rgb(kelvin):
+    t = float(kelvin)
+    if not math.isfinite(t):
+        raise ValueError("Non-finite authored Blackbody temperature")
+    if t < 800:
+        return [5.413294490189271, 0.0, 0.0]
+    if t >= 12000:
+        return [0.8262954810464208, 0.9945080501520986, 1.566307710274283]
+    i = sum(t >= limit for limit in (965, 1167, 1449, 1902, 3315, 6365))
+    r, g, b = _CYCLES_BLACKBODY_R[i], _CYCLES_BLACKBODY_G[i], _CYCLES_BLACKBODY_B[i]
+    return [
+        max(0.0, r[0] / t + r[1] * t + r[2]),
+        max(0.0, g[0] / t + g[1] * t + g[2]),
+        max(0.0, ((b[0] * t + b[1]) * t + b[2]) * t + b[3]),
+    ]
+
+
 def relink_images(source_root):
     """Index all image files under source_root and relink missing or relative linked-library images."""
     exts = {".png", ".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff", ".webp", ".hdr", ".exr"}
@@ -163,7 +214,7 @@ def extract_light_node_modulation(ld):
     if col_in.is_linked:
         src = col_in.links[0].from_node
         if src.bl_idname == "ShaderNodeBlackbody":
-            color = blackbody_to_rgb(src.inputs["Temperature"].default_value)
+            color = cycles_light_blackbody_rgb(src.inputs["Temperature"].default_value)
         elif src.bl_idname == "ShaderNodeRGB":
             c = src.outputs[0].default_value
             color = [float(c[0]), float(c[1]), float(c[2])]
@@ -276,6 +327,12 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
         node_strength, node_color = extract_light_node_modulation(ld)
         col = [float(ld.color[i]) * node_color[i] for i in range(3)]
         eff_energy = float(ld.energy) * node_strength
+        # Blender light datablock RGB is bounded; move any HDR factor into
+        # the existing energy scalar instead of clamping/normalizing radiance.
+        color_scale = max(1.0, *col)
+        if color_scale > 1.0:
+            col = [c / color_scale for c in col]
+            eff_energy *= color_scale
         if eff_energy <= 0:
             continue
         mw = inst.matrix_world
