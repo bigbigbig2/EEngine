@@ -30,6 +30,8 @@ R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡�
 
 ## 当前交接
 
+- **R0.30 阻断下的独立 R1.11 证据根因（不推进当前任务指针）**。旧 `computeDagSummary()` 将逻辑资源边的重叠 driver 服务窗相加，不是实际等待。`.local/validation/R1.11/logical-overlap-before.log` 旧并发逆序最小负控失败；现由实际同队列 `awaitTracked` promise 产生等待收据，逻辑拓扑、逆序、服务窗口重叠、slot 队列等待、驱动完成与 continuation 恢复区间分账。GeometryQueryWorkingSet 与 LocalLightWork 已有串行 await 接入，GI/后续 PSO 仍并行。三个点名合同 `compile-wait-final-cpu.json` 28/28；旧 Bistro 重算 `bistro-dag-legacy-replay-v2.json`：255 job、6141 逻辑边中 45 服务重叠/29 逆序，150→151 重叠 367.345 ms、逆序 1084.625 ms；原先 12.082 s 逻辑路径不是墙时；旧真实 await 无证保持 null，新已证 job span 下界不作实际首屏等待。尚缺首非空执行、实际提交完成与新冷启动收据，不签 R1.11 或 R1。
+
 - **R0.30 当前原件及集中复核**。`.local/validation/R0.30/original-29-recheck-4569f17e.json` 为 29 个原条款逐项证据索引（重算 13、复用 5、补采 7、阻断 4，行动分类非准出）。三座静态 C 在 `4569f17e` 同 dirtyHash 真机原尺寸采集与 A/B 比较均 MEASURED（`parity-4569f17e`，保留原捕获身份，不签视觉通过）。K01 扩展既有实机 oracle，原十处请求断点及最大 flat-copy 对照共核 19,914,756 requestId，2^22±1 实际 65535×2 派发，32/64 分批、SDF 尾和 gap 均守恒；`k01-k02-current/reflection-queue-addresses-retry.json` 通过，初次 map 范围错误原件保留；同目录 K02 通过。8 个点名 CPU 合同 69/69（`consolidated-cpu-evidence-4569f17e.json`）；`current-gpu-4569f17e` 的玻璃有源/无源、sky-radiometry、k-cal0 通过，额外 PP1 GPU oracle 的 LUT 误差和旧性能门失败原样保留。
 
 - **R0.30 仍未准出**。真实 Classroom 吸顶点灯 Smooth=1.0、黑板 AREA Smooth≈0.005 的 Quadratic Falloff（`classroom-light-node-inspection.log`），Blender 安装版 OSL 明确乘 d²/(Smooth+d²)，现 exporter 只读 Strength，标准及镜面/GI/玻璃消费者未发布此语义。不得用半径或补光冒充等价，需统一受支持的光源表示，或明确裁决保留转换差异。A 自噪种子差异异常小，原网格 ROI 0/1/17、view-layer 降噪关闭与 AUTOMATIC sampler 对照均未定位，原件保留不宣称已证独立统计。Lone Monk 拱廊在 `lone-monk-first-bounce-4569f17e/roi-decomposition.json`：固定同完帧原生 ROI 的环境项约 82.76%，有限距离 GI 项为零；环境项含 GI 逃逸路由，不能直接断言根因，待 R5/R6 和灯/阴影身份判例。保留四个并行源文件与已修改的测量账本，未覆盖或暂存；不得将中庭 A 或 R0 阶段签发。

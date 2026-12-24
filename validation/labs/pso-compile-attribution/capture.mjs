@@ -13,6 +13,7 @@ import { createServer } from "../../../examples/node_modules/vite/dist/node/inde
 import { chromium } from "../../node_modules/playwright-core/index.mjs";
 import { launchChrome } from "../../../tools/gpu-oracle/browser.mjs";
 import { acquireGpuLock } from "../../../tools/ecp/gpu-lock.mjs";
+import { sourceIdentity } from "../../../tools/diagnostics/lib/evidence-set.mjs";
 import { analyzeCapture } from "./analyze.mjs";
 
 const args = process.argv.slice(2);
@@ -54,7 +55,7 @@ const capture = {
   started: new Date().toISOString(),
   scene,
   source: {
-    head: git("rev-parse", "HEAD").trim(),
+    ...sourceIdentity(root),
     status: git("status", "--porcelain=v1", "--untracked-files=all")
   },
   machine: { cpu: os.cpus()[0]?.model, logicalProcessors: os.cpus().length, ramBytes: os.totalmem(), os: os.version() },
@@ -206,7 +207,7 @@ let chrome;
 let releaseGpuLock;
 const save = () => writeFile(resolve(output, "capture.json"), JSON.stringify(capture, null, 2));
 try {
-  releaseGpuLock = await acquireGpuLock({ owner: `pso-compile-attribution:${scene}`, timeoutMs: 60000 });
+  releaseGpuLock = await acquireGpuLock({ repoRoot: root, owner: `pso-compile-attribution:${scene}`, waitMs: 0 });
   server = await createServer({
     configFile: resolve(root, "examples/vite.config.ts"),
     clearScreen: false,
@@ -442,7 +443,7 @@ try {
       serviceTimeSumMs: initPipes.serviceTimeSumMs,
       queueWaitSumMs: initPipes.queueWaitSumMs,
       firstUseObservedCount: initPipes.firstUseObservedCount,
-      unusedCompletedCount: initPipes.unusedCompletedCount,
+      unobservedBoundCount: initPipes.unobservedBoundCount ?? initPipes.unusedCompletedCount ?? null,
       firstUseObservationActive: initPipes.firstUseObservationActive,
       encoderWrapCount: initPipes.encoderWrapCount,
       nullPhaseCount: comps.filter((c) => !c.phase).length,
@@ -459,6 +460,10 @@ try {
   }
   for (const [index, source] of result.trace.sources.entries()) {
     await writeFile(resolve(output, "sources", `${String(index).padStart(3, "0")}.wgsl`), source);
+  }
+  const currentIdentity = sourceIdentity(root);
+  if (currentIdentity.head !== capture.source.head || currentIdentity.dirtyHash !== capture.source.dirtyHash) {
+    throw new Error("Source changed during PSO capture");
   }
   capture.finished = new Date().toISOString();
   await save();

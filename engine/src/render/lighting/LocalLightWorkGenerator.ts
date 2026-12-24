@@ -2,7 +2,7 @@ import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { worldHotInstanceGeneration } from "../../gpu/GpuFrameInstanceAbi.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationQueue, type CompilationJobOptions, type CompilationWaitWitness } from "../../gpu/PipelineCompilationQueue.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import {
   LOCAL_LIGHT_ABI_VERSION,
@@ -211,16 +211,25 @@ export class LocalLightWorkGenerator {
   private async createPipelines(): Promise<void> {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const scope = queue.captureScope();
+    let priorWait: CompilationWaitWitness | null = null;
     const jobOpts = (label: string) => ({
       label,
       caller: "LocalLightWorkGenerator",
       phase: scope?.phase ?? ("initialize" as const),
-      dependencies: scope?.dependencies
+      dependencies: scope?.dependencies,
+      waitedOn: priorWait ? [priorWait] : []
     });
+    // Observe already-existing serial waits before enqueuing the other jobs;
+    // the later stage/scan PSOs retain their original concurrent scheduling.
+    const serialRun = async (compile: () => Promise<GPUComputePipeline>, opts: CompilationJobOptions) => {
+      const { value, wait } = await queue.awaitTracked(queue.runTracked(compile, opts));
+      priorWait = wait;
+      return value;
+    };
     const mediaModule = this.device.createShaderModule({ code: LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL });
     this.pipelines.set(
       "media_occupancy",
-      await queue.run(
+      await serialRun(
         () =>
           this.device.createComputePipelineAsync({
             layout: "auto",
@@ -234,7 +243,7 @@ export class LocalLightWorkGenerator {
     });
     this.pipelines.set(
       "transparent_prepare",
-      await queue.run(
+      await serialRun(
         () =>
           this.device.createComputePipelineAsync({
             layout: "auto",
@@ -245,7 +254,7 @@ export class LocalLightWorkGenerator {
     );
     this.pipelines.set(
       "transparent_occupancy",
-      await queue.run(
+      await serialRun(
         () =>
           this.device.createComputePipelineAsync({
             layout: "auto",

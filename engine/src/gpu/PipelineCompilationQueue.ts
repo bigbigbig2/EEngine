@@ -21,7 +21,15 @@ export interface CompilationScope {
   readonly dependencies?: readonly number[];
 }
 
+export interface CompilationWaitWitness {
+  readonly jobId: number;
+  readonly waitStartedAt: number;
+  readonly resumedAt: number;
+}
+
 export interface CompilationJobOptions extends CompilationScope {
+  /** Only witnesses returned by awaitTracked from this queue are accepted. */
+  readonly waitedOn?: readonly CompilationWaitWitness[];
   readonly label?: string;
   readonly priority?: PipelineCompilationPriority;
 }
@@ -32,7 +40,9 @@ export interface CompilationRecord {
   readonly caller: string;
   readonly phase: CompilationPhase;
   readonly priority: number;
+  /** Logical producer/resource relation, not proof of a PSO await. */
   readonly dependencies: readonly number[];
+  readonly waitedOn: readonly CompilationWaitWitness[];
   readonly status: CompilationJobStatus;
   readonly enqueuedAt: number;
   /** Backwards-compatible alias of `enqueuedAt`. */
@@ -49,11 +59,24 @@ export interface CompilationRecord {
 }
 
 export interface CompilationDagSummary {
+  readonly protocol: "eengine-compilation-dag-v2";
   readonly jobCount: number;
   readonly edgeCount: number;
   readonly rootCount: number;
   readonly maxDepth: number;
+  readonly logicalServiceOverlapEdges: number;
+  readonly logicalFinishReversedEdges: number;
+  readonly logicalUnprovenEdges: number;
+  readonly waitEdgeCount: number;
+  readonly observedWaitEventCount: number;
+  /** Compiler-blocked interval union, excluding continuation scheduling delay. Legacy is unknown. */
+  readonly observedWaitUnionMs: number | null;
+  readonly callerAwaitUnionMs: number | null;
+  readonly criticalPathStatus: "OBSERVED_WAIT_PATH_LOWER_BOUND" | "NO_PROVEN_WAIT_EDGES" | "LEGACY_UNOBSERVED";
+  /** Sum of disjoint known job wall windows linked by proven awaits; not end-to-end startup. */
   readonly criticalPathMs: number;
+  readonly criticalPathServiceMs: number;
+  readonly criticalPathQueueMs: number;
   readonly criticalPathJobIds: readonly number[];
 }
 
@@ -80,6 +103,7 @@ interface MutableCompilationRecord {
   readonly phase: CompilationPhase;
   readonly priority: number;
   readonly dependencies: readonly number[];
+  readonly waitedOn: readonly CompilationWaitWitness[];
   status: CompilationJobStatus;
   readonly enqueuedAt: number;
   startedAt: number | null;
@@ -91,6 +115,9 @@ interface MutableCompilationRecord {
   firstUseLagMs: number | null;
   firstUseTracked: boolean;
 }
+
+type CompilationTimingRecord = Pick<CompilationRecord, "jobId" | "dependencies" | "status" | "enqueuedAt" | "startedAt" | "finishedAt"> &
+  Partial<Pick<CompilationRecord, "waitedOn">>;
 
 const deviceQueues = new WeakMap<GPUDevice, PipelineCompilationQueue>();
 /** Disarm cold-start pass `setPipeline` observation after 64 consecutive idle frames with no new compiles or first-use hits. */
@@ -156,94 +183,107 @@ function mergeIntervalUnionMs(intervals: readonly (readonly [number, number])[])
   return total;
 }
 
-function computeDagSummary(records: readonly MutableCompilationRecord[]): CompilationDagSummary {
-  if (records.length === 0) {
-    return Object.freeze({
-      jobCount: 0,
-      edgeCount: 0,
-      rootCount: 0,
-      maxDepth: 0,
-      criticalPathMs: 0,
-      criticalPathJobIds: Object.freeze([])
-    });
-  }
-  const byId = new Map<number, MutableCompilationRecord>();
-  for (const rec of records) byId.set(rec.jobId, rec);
-
-  let edgeCount = 0;
-  let rootCount = 0;
-  const memoCost = new Map<number, number>();
-  const memoDepth = new Map<number, number>();
-  const memoPrev = new Map<number, number | null>();
-  const visiting = new Set<number>();
-
-  const solve = (id: number): { cost: number; depth: number } => {
-    const cachedCost = memoCost.get(id);
-    if (cachedCost !== undefined) {
-      return { cost: cachedCost, depth: memoDepth.get(id)! };
-    }
-    const rec = byId.get(id);
-    if (!rec || visiting.has(id)) {
-      return { cost: 0, depth: 0 };
-    }
-    visiting.add(id);
-    let bestDepCost = 0;
-    let bestDepDepth = 0;
-    let bestPrev: number | null = null;
-    for (const depId of rec.dependencies) {
-      if (depId === id || !byId.has(depId) || visiting.has(depId)) continue;
-      const dep = solve(depId);
-      if (dep.cost > bestDepCost || (dep.cost === bestDepCost && dep.depth > bestDepDepth)) {
-        bestDepCost = dep.cost;
-        bestDepDepth = dep.depth;
-        bestPrev = depId;
-      }
-    }
-    visiting.delete(id);
-    const selfDuration = Math.max(0, rec.durationMs);
-    const totalCost = bestDepCost + selfDuration;
-    const totalDepth = bestDepDepth + 1;
-    memoCost.set(id, totalCost);
-    memoDepth.set(id, totalDepth);
-    memoPrev.set(id, bestPrev);
-    return { cost: totalCost, depth: totalDepth };
-  };
-
-  let bestEndId: number | null = null;
-  let bestCost = -1;
-  let maxDepth = 0;
+export function summarizeCompilationDag(records: readonly CompilationTimingRecord[]): CompilationDagSummary {
+  const byId = new Map(records.map(rec => [rec.jobId, rec]));
+  const logicalDeps = new Map<number, number[]>();
+  const waits = new Map<number, CompilationWaitWitness[]>();
+  let edgeCount = 0, rootCount = 0, waitEdgeCount = 0;
+  let logicalServiceOverlapEdges = 0, logicalFinishReversedEdges = 0, logicalUnprovenEdges = 0;
+  const waitIntervals = new Map<string, [number, number]>();
+  const callerAwaitIntervals = new Map<string, [number, number]>();
+  const legacyUnobserved = records.some(r => !Array.isArray(r.waitedOn));
+  const completed = (r: CompilationTimingRecord | undefined): r is CompilationTimingRecord & {startedAt: number; finishedAt: number} =>
+    !!r && r.status === "succeeded" && r.startedAt !== null && r.finishedAt !== null &&
+    r.enqueuedAt <= r.startedAt && r.startedAt <= r.finishedAt;
   for (const rec of records) {
-    let validDeps = 0;
-    for (const depId of rec.dependencies) {
-      if (depId !== rec.jobId && byId.has(depId)) validDeps++;
+    const deps = [...new Set(rec.dependencies)].filter(id => id !== rec.jobId && byId.has(id));
+    logicalDeps.set(rec.jobId, deps);
+    edgeCount += deps.length;
+    if (!deps.length) rootCount++;
+    const proven: CompilationWaitWitness[] = [];
+    for (const w of rec.waitedOn ?? []) {
+      const dep = byId.get(w.jobId);
+      // Old receipts contain only logical dependencies. Timestamp order alone
+      // never proves an await. New witnesses are from the awaited tracked promise.
+      if (w.jobId === rec.jobId || proven.some(item => item.jobId === w.jobId) || !completed(dep) ||
+          !Number.isFinite(w.waitStartedAt) || !Number.isFinite(w.resumedAt) ||
+          w.waitStartedAt < dep.enqueuedAt || w.waitStartedAt > dep.finishedAt || dep.finishedAt > w.resumedAt || w.resumedAt > rec.enqueuedAt) continue;
+      proven.push(w);
+      const key = w.jobId + ":" + w.waitStartedAt + ":" + w.resumedAt;
+      waitIntervals.set(key, [w.waitStartedAt, dep.finishedAt]);
+      callerAwaitIntervals.set(key, [w.waitStartedAt, w.resumedAt]);
     }
-    edgeCount += validDeps;
-    if (validDeps === 0) rootCount++;
-    const { cost, depth } = solve(rec.jobId);
-    if (depth > maxDepth) maxDepth = depth;
-    if (cost > bestCost || (cost === bestCost && bestEndId !== null && depth > (memoDepth.get(bestEndId) ?? 0))) {
-      bestCost = cost;
-      bestEndId = rec.jobId;
+    waits.set(rec.jobId, proven);
+    waitEdgeCount += proven.length;
+    for (const id of deps) {
+      const dep = byId.get(id);
+      if (completed(dep) && completed(rec)) {
+        if (dep.startedAt < rec.finishedAt && rec.startedAt < dep.finishedAt) logicalServiceOverlapEdges++;
+        if (dep.finishedAt > rec.finishedAt) logicalFinishReversedEdges++;
+      }
+      if (!proven.some(w => w.jobId === id)) logicalUnprovenEdges++;
     }
   }
+  // Logical topology is still useful for resource/caller attribution, but
+  // cannot contribute a millisecond to a proven waiting path.
+  const depthMemo = new Map<number, number>();
+  const visiting = new Set<number>();
+  const depth = (id: number): number => {
+    const known = depthMemo.get(id);
+    if (known !== undefined) return known;
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    let value = 1;
+    for (const dep of logicalDeps.get(id) ?? []) value = Math.max(value, 1 + depth(dep));
+    visiting.delete(id);
+    depthMemo.set(id, value);
+    return value;
+  };
+  let maxDepth = 0;
+  for (const rec of records) maxDepth = Math.max(maxDepth, depth(rec.jobId));
 
-  const criticalPath: number[] = [];
-  const seen = new Set<number>();
-  let cursor = bestEndId;
-  while (cursor !== null && !seen.has(cursor)) {
-    seen.add(cursor);
-    criticalPath.push(cursor);
-    cursor = memoPrev.get(cursor) ?? null;
+  // A proven chain sums disjoint job wall intervals (enqueue -> finish).
+  // Queue credits and driver service are separately reported; unobserved gaps
+  // and the startup caller's end-to-end waiting time are not invented.
+  type Path = { wall: number; service: number; queue: number; ids: number[] };
+  const paths = new Map<number, Path>();
+  let best: Path = { wall: 0, service: 0, queue: 0, ids: [] };
+  const preferable = (a: Path, b: Path) => a.wall > b.wall || (a.wall === b.wall && a.ids.length > b.ids.length);
+  for (const rec of [...records].sort((a, b) => a.enqueuedAt - b.enqueuedAt || a.jobId - b.jobId)) {
+    if (!completed(rec)) continue;
+    const service = rec.finishedAt - rec.startedAt;
+    const queue = rec.startedAt - rec.enqueuedAt;
+    const path: Path = { wall: service + queue, service, queue, ids: [rec.jobId] };
+    let longest = path;
+    for (const w of waits.get(rec.jobId) ?? []) {
+      const prior = paths.get(w.jobId);
+      if (!prior) continue;
+      const candidate = { wall: prior.wall + path.wall, service: prior.service + service,
+        queue: prior.queue + queue, ids: [...prior.ids, rec.jobId] };
+      if (preferable(candidate, longest)) longest = candidate;
+    }
+    paths.set(rec.jobId, longest);
+    if (preferable(longest, best)) best = longest;
   }
-  criticalPath.reverse();
-
   return Object.freeze({
+    protocol: "eengine-compilation-dag-v2",
     jobCount: records.length,
     edgeCount,
     rootCount,
     maxDepth,
-    criticalPathMs: Math.max(0, bestCost),
-    criticalPathJobIds: Object.freeze(criticalPath)
+    logicalServiceOverlapEdges,
+    logicalFinishReversedEdges,
+    logicalUnprovenEdges,
+    waitEdgeCount,
+    observedWaitEventCount: waitIntervals.size,
+    observedWaitUnionMs: legacyUnobserved && !waitEdgeCount ? null : mergeIntervalUnionMs([...waitIntervals.values()]),
+    callerAwaitUnionMs: legacyUnobserved && !waitEdgeCount ? null : mergeIntervalUnionMs([...callerAwaitIntervals.values()]),
+    criticalPathStatus: waitEdgeCount > 0 ? "OBSERVED_WAIT_PATH_LOWER_BOUND"
+      : legacyUnobserved ? "LEGACY_UNOBSERVED" : "NO_PROVEN_WAIT_EDGES",
+    criticalPathMs: best.wall,
+    criticalPathServiceMs: best.service,
+    criticalPathQueueMs: best.queue,
+    criticalPathJobIds: Object.freeze(best.ids)
   });
 }
 
@@ -314,6 +354,8 @@ export class PipelineCompilationQueue {
   /** Full unbounded compilation record history (R1.01 removes the legacy 256-entry cap). */
   private readonly records: MutableCompilationRecord[] = [];
   private readonly recordsById = new Map<number, MutableCompilationRecord>();
+  private readonly trackedPromises = new WeakMap<Promise<unknown>, number>();
+  private readonly waitWitnesses = new WeakSet<CompilationWaitWitness>();
   private readonly scopeStack: CompilationScope[] = [];
   private readonly stageTrackers: number[][] = [];
   private readonly pipelineToRecord = new WeakMap<object, MutableCompilationRecord>();
@@ -524,6 +566,11 @@ export class PipelineCompilationQueue {
     depSet.delete(jobId);
     const dependencies = Object.freeze([...depSet]);
     const enqueuedAt = performance.now();
+    const waitedOn = Object.freeze([...(opts.waitedOn ?? [])]);
+    if (waitedOn.some(w => !this.waitWitnesses.has(w) || w.resumedAt > enqueuedAt) ||
+        new Set(waitedOn.map(w => w.jobId)).size !== waitedOn.length) {
+      throw new Error("Compilation await witness is not from a completed tracked await on this queue");
+    }
 
     const record: MutableCompilationRecord = {
       jobId,
@@ -532,6 +579,7 @@ export class PipelineCompilationQueue {
       phase,
       priority,
       dependencies,
+      waitedOn,
       status: "queued",
       enqueuedAt,
       startedAt: null,
@@ -651,7 +699,26 @@ export class PipelineCompilationQueue {
       this.pump();
     });
 
+    this.trackedPromises.set(promise, jobId);
     return { jobId, promise };
+  }
+
+  /** Await this exact already-enqueued promise; record only an actual blocking interval.
+   * A fulfilled promise or an arbitrary logical job ID cannot become a wait witness. */
+  async awaitTracked<T>(job: { readonly jobId: number; readonly promise: Promise<T> }): Promise<{ value: T; wait: CompilationWaitWitness | null }> {
+    if (job.jobId === 0) return { value: await job.promise, wait: null };
+    if (this.trackedPromises.get(job.promise) !== job.jobId) throw new Error("Untracked compilation promise");
+    const rec = this.recordsById.get(job.jobId)!;
+    const pending = rec.status === "queued" || rec.status === "active";
+    const waitStartedAt = performance.now();
+    const value = await job.promise;
+    const resumedAt = performance.now();
+    if (!pending || rec.status !== "succeeded" || rec.finishedAt === null || rec.finishedAt < waitStartedAt || rec.finishedAt > resumedAt) {
+      return { value, wait: null };
+    }
+    const wait = Object.freeze({ jobId: job.jobId, waitStartedAt, resumedAt });
+    this.waitWitnesses.add(wait);
+    return { value, wait };
   }
 
   run<T>(
@@ -681,6 +748,7 @@ export class PipelineCompilationQueue {
         phase: r.phase,
         priority: r.priority,
         dependencies: r.dependencies,
+        waitedOn: r.waitedOn,
         status: r.status,
         enqueuedAt: r.enqueuedAt,
         queuedAt: r.enqueuedAt,
@@ -698,7 +766,7 @@ export class PipelineCompilationQueue {
       this.records.length > 0 && maxFinished > 0 && Number.isFinite(minEnqueued)
         ? Math.max(0, maxFinished - minEnqueued)
         : 0;
-    const dag = computeDagSummary(this.records);
+    const dag = summarizeCompilationDag(this.records);
     const byPhase = computePhaseSummaries(this.records);
 
     return Object.freeze({
@@ -723,6 +791,9 @@ export class PipelineCompilationQueue {
       activeElapsedMs: this.active ? performance.now() - this.activeSince : 0,
       stopped: this.failure !== null,
       firstUseObservedCount: this.firstUseObservedCount,
+      /** Never observed a tracked bind; after disarm this is not evidence of no consumer. */
+      unobservedBoundCount: Math.max(0, this.pendingFirstUseCount),
+      // Legacy alias retained for previous receipt consumers; never means proven unused.
       unusedCompletedCount: Math.max(0, this.pendingFirstUseCount),
       firstUseObservationActive: this.shouldObserveFirstUse,
       encoderWrapCount: this.encoderWrapCount,

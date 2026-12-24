@@ -225,7 +225,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
             dependencies: scope?.dependencies
           }
         );
-        const initialize = await initJob.promise;
+        const { value: initialize, wait: initializeWait } = await queue.awaitTracked(initJob);
         const reduce = await queue.run(
           () =>
             device.createComputePipelineAsync({
@@ -237,7 +237,8 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
             label: "Geometry/query working-set reduce",
             caller: scope?.caller ?? "GeometryQueryWorkingSet",
             phase: scope?.phase ?? "gi-world",
-            dependencies: [...(scope?.dependencies ?? []), initJob.jobId]
+            dependencies: [...(scope?.dependencies ?? []), initJob.jobId],
+            waitedOn: initializeWait ? [initializeWait] : []
           }
         );
         return { layout, initialize, reduce };

@@ -379,8 +379,8 @@ export class GiRenderer {
     const worldMode: GiWorldTraceMode = options.worldMode ?? "auto";
     const sunVsm = options.sunVsm ?? options.physical;
     const cacheTriangles = worldMode === "cwbvh8";
-    // Real GI production DAG: World SDF + Scene Query -> Surface Cache -> Screen Probes.
-    // Still enqueued in the same tick so LPT credits schedule heavy shaders immediately while preserving dependency edges.
+    // Logical GI resource order: World SDF + Scene Query -> Surface Cache -> Screen Probes.
+    // PSO jobs are intentionally enqueued in the same tick: these resource edges are not compile awaits.
     const worldStage = queue.trackStage(
       { caller: "GiRenderer.prewarmPipelines", phase: "gi-world" },
       () => [

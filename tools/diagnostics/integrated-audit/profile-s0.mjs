@@ -116,7 +116,7 @@ async function measureSteadyStateZeroWrap(page, { waitFrames = 80, checkFrames =
               wrapsAfter: ev.encoderWrapCount ?? 0,
               steadyStateWrapDelta: (ev.encoderWrapCount ?? 0) - wrapsBefore,
               firstUseObservedCount: ev.firstUseObservedCount ?? 0,
-              unusedCompletedCount: ev.unusedCompletedCount ?? 0
+              unobservedBoundCount: ev.unobservedBoundCount ?? ev.unusedCompletedCount ?? null
             });
             return;
           }
@@ -439,7 +439,7 @@ function summarizeStartup(startupRaw) {
           serviceTimeSumMs: r(p.serviceTimeSumMs ?? p.compileMs),
           queueWaitSumMs: r(p.queueWaitSumMs ?? p.queueMs),
           firstUseObservedCount: p.firstUseObservedCount ?? 0,
-          unusedCompletedCount: p.unusedCompletedCount ?? 0,
+          unobservedBoundCount: p.unobservedBoundCount ?? p.unusedCompletedCount ?? null,
           firstUseObservationActive: Boolean(p.firstUseObservationActive),
           encoderWrapCount: p.encoderWrapCount ?? 0,
           nullPhaseCount,
@@ -455,7 +455,8 @@ function summarizeStartup(startupRaw) {
       caller: c.caller,
       phase: c.phase,
       priority: c.priority,
-      dependenciesCount: c.dependencies?.length ?? 0,
+      logicalDependenciesCount: c.dependencies?.length ?? 0,
+      observedWaits: c.waitedOn ?? null,
       durationMs: r(c.durationMs),
       queueWaitMs: r(c.queueWaitMs),
       enqueuedAt: r(c.enqueuedAt ?? c.queuedAt),
@@ -470,7 +471,7 @@ function summarizeStartup(startupRaw) {
 }
 
 async function main() {
-  const releaseLock = await acquireGpuLock({ owner: "profile-s0", timeoutMs: 60000 });
+  const releaseLock = await acquireGpuLock({ repoRoot: REPO_ROOT, owner: "profile-s0", waitMs: 0 });
   let session067 = null;
   let session100 = null;
   try {
@@ -557,7 +558,9 @@ async function main() {
       firstUseObservedCount: startupSummary.pipelinesMeta?.firstUseObservedCount,
       dagEdges: startupSummary.dag?.edgeCount,
       dagMaxDepth: startupSummary.dag?.maxDepth,
-      dagCriticalPathMs: startupSummary.dag?.criticalPathMs
+      dagCriticalPathStatus: startupSummary.dag?.criticalPathStatus ?? "LEGACY_UNOBSERVED",
+      dagWaitEdges: startupSummary.dag?.waitEdgeCount ?? null,
+      dagKnownCompilePathMs: startupSummary.dag?.protocol === "eengine-compilation-dag-v2" ? startupSummary.dag.criticalPathMs : null
     });
 
     const steadyStateObserverCheck = await measureSteadyStateZeroWrap(session067.page);

@@ -242,7 +242,6 @@ test("K14: 300-job multi-stage DAG retains all jobs, preserves out-of-order crit
   assert.ok(ev.activeWallUnionMs <= ev.serviceTimeSumMs + 0.05);
 
   // Verify every single record's timestamps, phase, caller, and firstUse invariants
-  const byId = new Map(ev.compilations.map((c) => [c.jobId, c]));
   for (const c of ev.compilations) {
     assert.ok(c.phase !== null && c.phase.length > 0, `Job ${c.jobId} missing phase`);
     assert.ok(c.caller && c.caller !== "unknown", `Job ${c.jobId} missing caller`);
@@ -254,14 +253,19 @@ test("K14: 300-job multi-stage DAG retains all jobs, preserves out-of-order crit
     assert.ok(c.firstUseLagMs !== null && c.firstUseLagMs >= 0);
   }
 
-  // Verify DAG topology & exact analytical critical path
+  // Preserve the logical graph, but not its invalid overlapping service sum.
   assert.equal(ev.dag.jobCount, 300);
   assert.equal(ev.dag.rootCount, 30);
   assert.equal(ev.dag.edgeCount, 270);
   assert.equal(ev.dag.maxDepth, 4);
-  assert.deepEqual(ev.dag.criticalPathJobIds, spine, "Critical path must identify the 4-stage heavy spine despite out-of-order completion");
-  const expectedCriticalMs = spine.reduce((sum, id) => sum + byId.get(id).durationMs, 0);
-  assert.ok(Math.abs(ev.dag.criticalPathMs - expectedCriticalMs) < 0.01);
+  assert.equal(ev.dag.logicalUnprovenEdges, 270);
+  assert.ok(ev.dag.logicalFinishReversedEdges > 0);
+  assert.equal(ev.dag.waitEdgeCount, 0);
+  assert.equal(ev.dag.criticalPathStatus, "NO_PROVEN_WAIT_EDGES");
+  const longest = Math.max(...ev.compilations.map(c => c.finishedAt - c.enqueuedAt));
+  assert.equal(ev.dag.criticalPathJobIds.length, 1);
+  assert.ok(Math.abs(ev.dag.criticalPathMs - longest) < 0.01);
+  assert.ok(Math.abs(ev.dag.criticalPathServiceMs + ev.dag.criticalPathQueueMs - longest) < 0.01);
 
   // Verify byPhase covers all 4 phases with exact job counts and non-overlapping active wall union <= service sum
   const phaseCounts = Object.fromEntries(ev.byPhase.map((p) => [p.phase, p.count]));
@@ -276,6 +280,67 @@ test("K14: 300-job multi-stage DAG retains all jobs, preserves out-of-order crit
     assert.equal(p.firstUsed, p.count);
     assert.ok(p.activeWallUnionMs <= p.serviceTimeSumMs + 0.05);
   }
+});
+
+
+test("R1.11: overlapping logical dependencies cannot extend the observed compile wall path", async () => {
+  const queue = PipelineCompilationQueue.forDevice({ lost: new Promise(() => {}) });
+  const a = Promise.withResolvers();
+  const b = Promise.withResolvers();
+  const left = queue.runTracked(() => a.promise, { label: "logical-producer" });
+  const right = queue.runTracked(() => b.promise, { label: "logical-consumer", dependencies: [left.jobId] });
+  // Both are active. The logical consumer actually finishes first.
+  await new Promise(resolve => setTimeout(resolve, 30));
+  b.resolve(makeFakePipeline("consumer"));
+  await right.promise;
+  await new Promise(resolve => setTimeout(resolve, 5));
+  a.resolve(makeFakePipeline("producer"));
+  await left.promise;
+  const ev = queue.evidence();
+  const [producer, consumer] = ev.compilations;
+  assert.ok(consumer.finishedAt < producer.finishedAt);
+  assert.ok(ev.dag.criticalPathMs <= ev.activeWallUnionMs + 0.5,
+    "overlapping logical jobs must not sum their service windows as non-overlapping wall time");
+  assert.equal(ev.dag.waitEdgeCount, 0);
+  assert.equal(ev.dag.logicalFinishReversedEdges, 1);
+  assert.equal(ev.dag.criticalPathJobIds.length, 1);
+});
+
+test("R1.11: actual tracked serial await contributes one disjoint critical path; fulfilled or fabricated waits do not", async () => {
+  const queue = PipelineCompilationQueue.forDevice({ lost: new Promise(() => {}) });
+  const a = Promise.withResolvers();
+  const left = queue.runTracked(() => a.promise, { label: "real-producer" });
+  const waiting = queue.awaitTracked(left);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const initialized = makeFakePipeline("initialized");
+  a.resolve(initialized);
+  const { value, wait } = await waiting;
+  assert.equal(value, initialized);
+  assert.ok(wait);
+  const b = Promise.withResolvers();
+  const right = queue.runTracked(() => b.promise, {
+    label: "real-consumer", dependencies: [left.jobId], waitedOn: [wait]
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  b.resolve(makeFakePipeline("consumer"));
+  await right.promise;
+  const ev = queue.evidence();
+  const [producer, consumer] = ev.compilations;
+  assert.ok(producer.finishedAt <= wait.resumedAt && wait.resumedAt <= consumer.enqueuedAt);
+  assert.deepEqual(consumer.waitedOn, [wait]);
+  assert.equal(ev.dag.waitEdgeCount, 1);
+  assert.equal(ev.dag.logicalUnprovenEdges, 0);
+  assert.equal(ev.dag.logicalFinishReversedEdges, 0);
+  assert.equal(ev.dag.criticalPathStatus, "OBSERVED_WAIT_PATH_LOWER_BOUND");
+  assert.deepEqual(ev.dag.criticalPathJobIds, [left.jobId, right.jobId]);
+  assert.ok(Math.abs(ev.dag.criticalPathServiceMs - producer.durationMs - consumer.durationMs) < 0.01);
+  assert.ok(Math.abs(ev.dag.criticalPathQueueMs - producer.queueWaitMs - consumer.queueWaitMs) < 0.01);
+  assert.ok(ev.dag.criticalPathMs <= ev.enqueuedWallSpanMs + 0.01);
+  assert.ok(Math.abs(ev.dag.observedWaitUnionMs - (producer.finishedAt - wait.waitStartedAt)) < 0.01);
+  assert.ok(Math.abs(ev.dag.callerAwaitUnionMs - (wait.resumedAt - wait.waitStartedAt)) < 0.01);
+  assert.equal((await queue.awaitTracked(left)).wait, null);
+  await assert.rejects(queue.awaitTracked({ jobId: right.jobId, promise: left.promise }), /Untracked compilation promise/);
+  assert.throws(() => queue.runTracked(() => Promise.resolve(), { waitedOn: [{ ...wait }] }), /await witness/);
 });
 
 test("K14 steady-state negative control: strictly 0 encoder/pass wraps after disarm and clean re-arm on demand", async () => {
