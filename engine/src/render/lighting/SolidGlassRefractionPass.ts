@@ -23,6 +23,7 @@ import {
   solidGlassEnvProbeWgsl,
   solidGlassRefractionWgsl,
   solidGlassTraceWgsl,
+  planSolidGlassTileSlices,
   type SolidGlassPunctualLightInput
 } from "../../shaders/lighting/solid_glass_refraction.js";
 import { SHARED_SHADOW_VOLUME_PARAMS_BYTES } from "../../shaders/lighting/shared_shadow_volume.js";
@@ -1031,8 +1032,7 @@ export class SolidGlassRefractionPass {
     const res = this.ensureResources();
     const traceRec = this.ensureTraceRecordsBuffer(input.width, input.height, withCwbvh ? input.maxActiveTilesHint : 64);
     const revert = input.revertGlassImprovements === true;
-    const packed = packSolidGlassParams(
-      {
+    const paramsInput = {
         inverseViewProjection: input.inverseViewProjection,
         viewProjection: input.viewProjection,
         cameraPosition: input.cameraPosition,
@@ -1057,6 +1057,11 @@ export class SolidGlassRefractionPass {
         prevViewProjection: input.prevViewProjection ?? null,
         hasReflVirtualMotionIn: input.reflectionVirtualMotion != null,
         revertOpticalVmotion: input.revertOpticalVmotion === true
+      } as const;
+    const packed = packSolidGlassParams(
+      {
+        ...paramsInput,
+        sliceGroupOrigin: [0, 0]
       },
       this.paramsData
     );
@@ -1273,19 +1278,22 @@ export class SolidGlassRefractionPass {
       ]
     });
 
-    // Stage 1: Lightweight 8x8 tile classifier (~10 VGPR, 0 BVH) + 1-WG frame-wide 64-probe env cube.
-    const classifyPass = beginNativeComputePass(input.command.gpu_encoder, 386, {
+    const slices = planSolidGlassTileSlices(
+      input.width,
+      input.height,
+      Math.min(traceRec.maxTiles, 35840),
+      9984
+    );
+
+    // The environment probe is frame-wide and independent of the active slice.
+    const envProbePass = beginNativeComputePass(input.command.gpu_encoder, 386, {
       label: "Transparency/SolidGlassRefract"
     });
-    classifyPass.setPipeline(classifyEntry.pipeline);
-    classifyPass.setBindGroup(0, classifyG0);
-    classifyPass.dispatchWorkgroups(Math.ceil(input.width / 16), Math.ceil(input.height / 16));
-    classifyPass.setPipeline(envProbeEntry.pipeline);
-    classifyPass.setBindGroup(0, envProbeG0);
-    classifyPass.dispatchWorkgroups(1);
-    classifyPass.end();
+    envProbePass.setPipeline(envProbeEntry.pipeline);
+    envProbePass.setBindGroup(0, envProbeG0);
+    envProbePass.dispatchWorkgroups(1);
+    envProbePass.end();
 
-    // Stage 2A: Pure geometry & Fresnel CWBVH-8 refraction/reflection trace (0 samplers, 0 SHaRC, 0 Froxel -> zero VGPR spill).
     this.lastAlphaTelemetry = {
       active: false,
       tileCapacity: this.alphaContinuation?.tileCapacity ?? 0,
@@ -1297,118 +1305,83 @@ export class SolidGlassRefractionPass {
       lastDeferredTiles: this.alphaLastDeferredTiles,
       lastOverflowLanes: this.alphaLastOverflowLanes
     };
-    if (withCwbvh && alphaContinuationToRun !== null && traceGlobals !== null && shadowOpts !== null) {
-      const requestedDeferredSlices =
-        input.alphaContinuationMaxDeferredSlices ?? this.alphaObservedDeferredSlices;
-      const frameResult = alphaContinuationToRun.owner.encodeFrame(
-        input.command,
-        input.shadowQuery!,
-        alphaContinuationToRun.materials.materials,
-        traceGlobals,
-        res.indirectArgsBuf,
-        traceRec.maxTiles,
-        alphaContinuationToRun.waves,
-        shadowOpts,
-        alphaContinuationToRun.feedback,
-        requestedDeferredSlices,
-        (label) => beginNativeComputePass(input.command.gpu_encoder, 386, { label })
+
+    for (const slice of slices) {
+      const slicePacked = packSolidGlassParams(
+        {
+          ...paramsInput,
+          sliceGroupOrigin: [slice.groupXStart, slice.groupYStart]
+        },
+        this.paramsData
       );
-      if (frameResult === null) {
-        return false;
-      }
-      // Non-blocking 16-byte async deferred-tile telemetry: keeps deferredSlices = 0 on 0-overflow frames
-      // and dynamically scales up to 100% of viewport on high-coverage glass (eliminating the 3.2% ceiling).
-      if (frameResult.deferredStatus !== null && input.alphaContinuationMaxDeferredSlices === undefined) {
-        const slots = this.ensureDeferredReadback();
-        const readSlot = slots.find((s) => !s.inFlight);
-        if (readSlot !== undefined) {
-          readSlot.inFlight = true;
-          input.command.copyBufferToBuffer(
-            frameResult.deferredStatus.buffer,
-            frameResult.deferredStatus.offset,
-            readSlot.buffer,
-            0,
-            16
-          );
-          const ownerCap = alphaContinuationToRun.owner.tileCapacity;
-          const maxRequired = Math.max(0, Math.ceil(traceRec.maxTiles / Math.max(1, ownerCap)));
-          const slotsRef = slots;
-          readSlot.pending = input.command.gpuDone
-            .then(async () => {
-              if (this.destroyed || this.alphaDeferredReadbackRetired || this.alphaDeferredReadback !== slotsRef) {
-                return;
-              }
-              await readSlot.buffer.mapAsync(GPUMapMode.READ);
-              try {
-                if (this.destroyed || this.alphaDeferredReadbackRetired || this.alphaDeferredReadback !== slotsRef) {
-                  return;
-                }
-                const w = new Uint32Array(readSlot.buffer.getMappedRange());
-                const deferredTiles = w[0]!;
-                const overflowLanes = w[1]!;
-                this.alphaLastDeferredTiles = deferredTiles;
-                this.alphaLastOverflowLanes = overflowLanes;
-                if (deferredTiles === 0) {
-                  if (this.alphaObservedDeferredSlices > 0) {
-                    this.alphaZeroDeferredStreak++;
-                    if (this.alphaZeroDeferredStreak >= 4) {
-                      this.alphaObservedDeferredSlices = 0;
-                      this.alphaZeroDeferredStreak = 0;
-                    }
-                  }
-                } else {
-                  this.alphaZeroDeferredStreak = 0;
-                  const needed = Math.ceil(deferredTiles / Math.max(1, ownerCap));
-                  this.alphaObservedDeferredSlices = Math.min(maxRequired, needed);
-                }
-              } finally {
-                readSlot.buffer.unmap();
-              }
-            })
-            .catch(() => undefined)
-            .finally(() => {
-              readSlot.inFlight = false;
-            });
-        }
-      }
-      this.lastAlphaTelemetry = {
-        active: true,
-        tileCapacity: alphaContinuationToRun.owner.tileCapacity,
-        maxDeferredTiles: alphaContinuationToRun.owner.maxDeferredTiles,
-        encodedSlices: frameResult.encodedSlices,
-        deferredSlices: frameResult.deferredSlices,
-        wavesPerSlice: frameResult.wavesPerSlice,
-        scratchBytes: alphaContinuationToRun.owner.byteLength,
-        lastDeferredTiles: this.alphaLastDeferredTiles,
-        lastOverflowLanes: this.alphaLastOverflowLanes
-      };
-      input.onAlphaContinuationEncoded?.(frameResult, traceRec.buf, res.indirectArgsBuf);
-    } else if (withCwbvh && traceEntry?.pipeline !== undefined && traceG0 !== null && traceG1 !== null) {
-      const tracePass = beginNativeComputePass(input.command.gpu_encoder, 386, {
+      input.command.writeBuffer(res.paramsBuf, 0, slicePacked, 0, SOLID_GLASS_PARAMS_BYTES);
+      input.command.writeBuffer(res.indirectArgsBuf, 0, INDIRECT_RESET.buffer, 0, INDIRECT_ARGS_BYTES);
+
+      const classifyPass = beginNativeComputePass(input.command.gpu_encoder, 386, {
         label: "Transparency/SolidGlassRefract"
       });
-      tracePass.setPipeline(traceEntry.pipeline);
-      tracePass.setBindGroup(0, traceG0);
-      tracePass.setBindGroup(1, traceG1);
-      tracePass.dispatchWorkgroupsIndirect(res.indirectArgsBuf, 0);
-      tracePass.end();
+      classifyPass.setPipeline(classifyEntry.pipeline);
+      classifyPass.setBindGroup(0, classifyG0);
+      classifyPass.dispatchWorkgroups(slice.groupXCount, slice.groupYCount);
+      classifyPass.end();
+
+      if (withCwbvh && alphaContinuationToRun !== null && traceGlobals !== null && shadowOpts !== null) {
+        const requestedDeferredSlices = input.alphaContinuationMaxDeferredSlices ?? this.alphaObservedDeferredSlices;
+        const frameResult = alphaContinuationToRun.owner.encodeFrame(
+          input.command,
+          input.shadowQuery!,
+          alphaContinuationToRun.materials.materials,
+          traceGlobals,
+          res.indirectArgsBuf,
+          traceRec.maxTiles,
+          alphaContinuationToRun.waves,
+          shadowOpts,
+          alphaContinuationToRun.feedback,
+          requestedDeferredSlices,
+          (label) => beginNativeComputePass(input.command.gpu_encoder, 386, { label })
+        );
+        if (frameResult === null) {
+          return false;
+        }
+        this.lastAlphaTelemetry = {
+          active: true,
+          tileCapacity: alphaContinuationToRun.owner.tileCapacity,
+          maxDeferredTiles: alphaContinuationToRun.owner.maxDeferredTiles,
+          encodedSlices: frameResult.encodedSlices,
+          deferredSlices: frameResult.deferredSlices,
+          wavesPerSlice: frameResult.wavesPerSlice,
+          scratchBytes: alphaContinuationToRun.owner.byteLength,
+          lastDeferredTiles: this.alphaLastDeferredTiles,
+          lastOverflowLanes: this.alphaLastOverflowLanes
+        };
+        input.onAlphaContinuationEncoded?.(frameResult, traceRec.buf, res.indirectArgsBuf);
+      } else if (withCwbvh && traceEntry?.pipeline !== undefined && traceG0 !== null && traceG1 !== null) {
+        const tracePass = beginNativeComputePass(input.command.gpu_encoder, 386, {
+          label: "Transparency/SolidGlassRefract"
+        });
+        tracePass.setPipeline(traceEntry.pipeline);
+        tracePass.setBindGroup(0, traceG0);
+        tracePass.setBindGroup(1, traceG1);
+        tracePass.dispatchWorkgroupsIndirect(res.indirectArgsBuf, 0);
+        tracePass.end();
+      }
+
+      const shadePass = beginNativeComputePass(input.command.gpu_encoder, 386, {
+        label: "Transparency/SolidGlassRefract"
+      });
+      shadePass.setPipeline(entry.pipeline);
+      shadePass.setBindGroup(0, g0);
+      shadePass.setBindGroup(1, g1);
+      if (g2 !== null) {
+        shadePass.setBindGroup(2, g2);
+      }
+      if (gSharc !== null) {
+        shadePass.setBindGroup(sharcGroupIdx, gSharc);
+      }
+      shadePass.dispatchWorkgroupsIndirect(res.indirectArgsBuf, 0);
+      shadePass.end();
     }
 
-    // Stage 2B: Zero-BVH active-tile post-trace shading (Core-8 3-binding geometry decode + SHaRC 2.0 + Froxel media).
-    const pass = beginNativeComputePass(input.command.gpu_encoder, 386, {
-      label: "Transparency/SolidGlassRefract"
-    });
-    pass.setPipeline(entry.pipeline);
-    pass.setBindGroup(0, g0);
-    pass.setBindGroup(1, g1);
-    if (g2 !== null) {
-      pass.setBindGroup(2, g2);
-    }
-    if (gSharc !== null) {
-      pass.setBindGroup(sharcGroupIdx, gSharc);
-    }
-    pass.dispatchWorkgroupsIndirect(res.indirectArgsBuf, 0);
-    pass.end();
     this.opticalVirtualMotionPopulated = input.opticalVirtualMotionOut != null;
     return true;
   }

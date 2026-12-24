@@ -9,6 +9,7 @@ import {
 import {
   evaluateSolidGlassRefractionCpu,
   fresnelDielectricExactCpu,
+  planSolidGlassTileSlices,
   solidGlassRefractionWgsl,
   solidGlassTraceWgsl
 } from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
@@ -138,6 +139,33 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
     assert.equal(tir.totalInternalReflection, true);
     assert.equal(tir.fresnelExit, 1.0);
     assert.deepEqual(tir.totalTransmittance, [0, 0, 0]);
+  });
+
+  it("glass slice planning keeps 8x8 trace and 16x16 classify domains within separate capacities", () => {
+    for (const [max8, max16] of [[255, 256], [256, 257], [257, 255], [35839, 9983], [35840, 9984], [35841, 9985]]) {
+      const slices = planSolidGlassTileSlices(2048, 2048, max8, max16);
+      assert.ok(slices.length > 1, `${max8}/${max16} must split`);
+      for (const slice of slices) {
+        assert.ok(slice.tile8Count <= max8, `${slice.tile8Count} > ${max8}`);
+        assert.ok(slice.tile16Count <= max16, `${slice.tile16Count} > ${max16}`);
+        assert.equal(slice.tile8XCount * slice.tile8YCount, slice.tile8Count);
+        assert.equal(slice.groupXCount * slice.groupYCount, slice.tile16Count);
+      }
+      assert.equal(slices.reduce((sum, slice) => sum + slice.tile8Count, 0), 65536);
+      assert.equal(slices.reduce((sum, slice) => sum + slice.tile16Count, 0), 16384);
+    }
+    assert.throws(() => planSolidGlassTileSlices(2048, 2048, 3, 1), /capacity/);
+    for (const height of [75, 76]) {
+      const slices = planSolidGlassTileSlices(128, height, 4, 4);
+      assert.equal(
+        slices.reduce((sum, slice) => sum + slice.tile8Count, 0),
+        Math.ceil(128 / 8) * Math.ceil(height / 8)
+      );
+      assert.equal(
+        slices.reduce((sum, slice) => sum + slice.tile16Count, 0),
+        Math.ceil(128 / 16) * Math.ceil(height / 16)
+      );
+    }
   });
 
   it("Refractive caustic flux deposition conserves total transmitted photon energy", () => {

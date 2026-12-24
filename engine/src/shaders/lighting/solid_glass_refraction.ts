@@ -45,7 +45,7 @@ import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 
 export const SOLID_GLASS_MAX_PUNCTUAL_LIGHTS = 3;
-export const SOLID_GLASS_PARAMS_BYTES = 448; // mat4 invVP (64) + mat4 VP (64) + 4 vec4 (64) + 12 vec4 punctual lights (192) + mat4 prevVP (64)
+export const SOLID_GLASS_PARAMS_BYTES = 464; // previous 448 B plus one vec4u slice origin/count payload
 export const SOLID_GLASS_ENV_CUBE_BYTES = 128; // 6 x vec4f env cube faces + 1 x vec4f meta (x = room_v_sky)
 
 export interface SolidGlassPunctualLightInput {
@@ -87,6 +87,85 @@ export interface SolidGlassParamsInput {
   readonly prevViewProjection?: Float32Array | null;
   readonly hasReflVirtualMotionIn?: boolean;
   readonly revertOpticalVmotion?: boolean;
+  /** 16x16 classifier-group origin for the current rectangular slice. */
+  readonly sliceGroupOrigin?: readonly [number, number];
+}
+
+export interface SolidGlassTileSlice {
+  readonly groupXStart: number;
+  readonly groupYStart: number;
+  readonly groupXCount: number;
+  readonly groupYCount: number;
+  readonly tile8XStart: number;
+  readonly tile8YStart: number;
+  readonly tile8XCount: number;
+  readonly tile8YCount: number;
+  readonly tile8Count: number;
+  readonly tile16Count: number;
+}
+
+/**
+ * Partitions the 16x16 classifier domain and the 8x8 trace domain together.
+ * Every slice is independently admissible by both fixed texture regions.
+ */
+export function planSolidGlassTileSlices(
+  width: number,
+  height: number,
+  maxTiles8: number,
+  maxGroups16: number
+): readonly SolidGlassTileSlice[] {
+  if (
+    !Number.isSafeInteger(width) || width < 1 ||
+    !Number.isSafeInteger(height) || height < 1 ||
+    !Number.isSafeInteger(maxTiles8) || maxTiles8 < 1 ||
+    !Number.isSafeInteger(maxGroups16) || maxGroups16 < 1
+  ) {
+    throw new RangeError("glass slice dimensions and capacities must be positive integers");
+  }
+  const tiles8X = Math.ceil(width / 8);
+  const tiles8Y = Math.ceil(height / 8);
+  const groups16X = Math.ceil(width / 16);
+  const groups16Y = Math.ceil(height / 16);
+  const slices: SolidGlassTileSlice[] = [];
+  for (let groupYStart = 0; groupYStart < groups16Y;) {
+    const maxTile8Y = Math.min(tiles8Y - groupYStart * 2, 2);
+    const maxTile8X = Math.max(1, Math.floor(maxTiles8 / maxTile8Y));
+    const maxGroupX = Math.max(1, Math.min(groups16X, Math.floor(maxTile8X / 2), maxGroups16));
+    let groupYCount = 0;
+    while (groupYStart + groupYCount < groups16Y) {
+      const nextGroupYCount = groupYCount + 1;
+      const tile8YCount = Math.min(tiles8Y, (groupYStart + nextGroupYCount) * 2) - groupYStart * 2;
+      if (groupYCount > 0 && (maxGroupX * nextGroupYCount > maxGroups16 || maxGroupX * 2 * tile8YCount > maxTiles8)) {
+        break;
+      }
+      if (maxGroupX * nextGroupYCount > maxGroups16 || maxGroupX * 2 * tile8YCount > maxTiles8) {
+        throw new RangeError("glass slice capacity is smaller than one classifier tile");
+      }
+      groupYCount = nextGroupYCount;
+    }
+    for (let groupXStart = 0; groupXStart < groups16X;) {
+      const groupXCount = Math.min(maxGroupX, groups16X - groupXStart);
+      const tile8XStart = groupXStart * 2;
+      const tile8YStart = groupYStart * 2;
+      const tile8XCount = Math.min(tiles8X, (groupXStart + groupXCount) * 2) - tile8XStart;
+      const tile8YCount = Math.min(tiles8Y, (groupYStart + groupYCount) * 2) - tile8YStart;
+      slices.push({
+        groupXStart,
+        groupYStart,
+        groupXCount,
+        groupYCount,
+        tile8XStart,
+        tile8YStart,
+        tile8XCount,
+        tile8YCount,
+        tile8Count: tile8XCount * tile8YCount,
+        tile16Count: groupXCount * groupYCount
+      });
+      groupXStart += groupXCount;
+    }
+    groupYStart += groupYCount;
+  }
+  return slices;
 }
 
 export function packSolidGlassParams(
@@ -161,6 +240,10 @@ export function packSolidGlassParams(
   if (input.prevViewProjection != null) {
     f32.set(input.prevViewProjection.subarray(0, 16), 96);
   }
+  u32[112] = input.sliceGroupOrigin?.[0] ?? 0;
+  u32[113] = input.sliceGroupOrigin?.[1] ?? 0;
+  u32[114] = 0;
+  u32[115] = 0;
   return out;
 }
 
@@ -348,6 +431,7 @@ struct SolidGlassParams {
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
   prev_view_proj: mat4x4f,
+  slice_origin_counts: vec4u,
 }
 
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
@@ -386,7 +470,8 @@ fn main(
   workgroupBarrier();
 
   let dims = params.dims_flags.xy;
-  let base_px = id.xy * 2u;
+  let group_xy = params.slice_origin_counts.xy + wg_id.xy;
+  let base_px = group_xy * 16u + local_id.xy * 2u;
   var has_glass = false;
   for (var oy = 0u; oy < 2u; oy++) {
     for (var ox = 0u; ox < 2u; ox++) {
@@ -409,7 +494,7 @@ fn main(
 
   let mask = atomicLoad(&wg_sub_mask);
   if (lid < 4u && (mask & (1u << lid)) != 0u) {
-    let tile_xy = vec2u(wg_id.x * 2u + (lid & 1u), wg_id.y * 2u + (lid >> 1u));
+    let tile_xy = vec2u(group_xy.x * 2u + (lid & 1u), group_xy.y * 2u + (lid >> 1u));
     if (tile_xy.x * 8u < dims.x && tile_xy.y * 8u < dims.y) {
       let max_tiles = min(max(params.dims_flags.w >> 16u, 64u), 35840u);
       let slot = atomicAdd(&indirect_args[0], 1u);
@@ -420,11 +505,11 @@ fn main(
           vec4u((tile_xy.y << 16u) | tile_xy.x, 0u, 0u, 0u)
         );
       } else {
-        atomicMin(&indirect_args[0], max_tiles);
+        atomicOr(&indirect_args[3], 1u);
       }
     }
   }
-  if (lid == 0u && wg_id.x * 16u < dims.x && wg_id.y * 16u < dims.y) {
+  if (lid == 0u && group_xy.x * 16u < dims.x && group_xy.y * 16u < dims.y) {
     if (mask != 0u) {
       let slot16 = atomicAdd(&indirect_args[7], 1u);
       if (slot16 < 9984u) {
@@ -434,13 +519,13 @@ fn main(
         textureStore(
           active_tiles_out,
           vec2i(i32(slot16 & 255u), 140 + i32(slot16 >> 8u)),
-          vec4u((wg_id.y << 16u) | wg_id.x, 0u, 0u, 0u)
+          vec4u((group_xy.y << 16u) | group_xy.x, 0u, 0u, 0u)
         );
         if (wg_id.x < 256u && 180u + wg_id.y < 256u) {
           textureStore(active_tiles_out, vec2i(i32(wg_id.x), i32(180u + wg_id.y)), vec4u(slot16 + 1u, 0u, 0u, 0u));
         }
       } else {
-        atomicMin(&indirect_args[7], 9984u);
+        atomicOr(&indirect_args[3], 2u);
       }
     } else if (wg_id.x < 256u && 180u + wg_id.y < 256u) {
       textureStore(active_tiles_out, vec2i(i32(wg_id.x), i32(180u + wg_id.y)), vec4u(0u));
@@ -466,6 +551,7 @@ struct SolidGlassParams {
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
   prev_view_proj: mat4x4f,
+  slice_origin_counts: vec4u,
 }
 
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
@@ -493,7 +579,8 @@ fn main(
   workgroupBarrier();
 
   let dims = params.dims_flags.xy;
-  let base_px = id.xy * 2u;
+  let group_xy = params.slice_origin_counts.xy + wg_id.xy;
+  let base_px = group_xy * 16u + local_id.xy * 2u;
   var has_g = false;
   for (var oy = 0u; oy < 2u; oy++) {
     for (var ox = 0u; ox < 2u; ox++) {
@@ -535,30 +622,30 @@ fn main(
 
   let mask = atomicLoad(&wg_sub_mask_lt);
   if (lid < 4u && (mask & (1u << lid)) != 0u) {
-    let tile_xy = vec2u(wg_id.x * 2u + (lid & 1u), wg_id.y * 2u + (lid >> 1u));
+    let tile_xy = vec2u(group_xy.x * 2u + (lid & 1u), group_xy.y * 2u + (lid >> 1u));
     if (tile_xy.x * 8u < dims.x && tile_xy.y * 8u < dims.y) {
       let max_tiles = min(max(params.dims_flags.w >> 16u, 64u), 35840u);
       let slot = atomicAdd(&indirect_args[0], 1u);
       if (slot < max_tiles) {
         textureStore(active_tiles_out, vec2i(i32(slot & 255u), i32(slot >> 8u)), vec4u((tile_xy.y << 16u) | tile_xy.x, 0u, 0u, 0u));
       } else {
-        atomicMin(&indirect_args[0], max_tiles);
+        atomicOr(&indirect_args[3], 1u);
       }
     }
   }
-  if (lid == 0u && wg_id.x * 16u < dims.x && wg_id.y * 16u < dims.y) {
+  if (lid == 0u && group_xy.x * 16u < dims.x && group_xy.y * 16u < dims.y) {
     if (mask != 0u) {
       let slot16 = atomicAdd(&indirect_args[7], 1u);
       if (slot16 < 9984u) {
         if ((slot16 & 3u) == 0u) {
           atomicAdd(&indirect_args[4], 1u);
         }
-        textureStore(active_tiles_out, vec2i(i32(slot16 & 255u), 140 + i32(slot16 >> 8u)), vec4u((wg_id.y << 16u) | wg_id.x, 0u, 0u, 0u));
+        textureStore(active_tiles_out, vec2i(i32(slot16 & 255u), 140 + i32(slot16 >> 8u)), vec4u((group_xy.y << 16u) | group_xy.x, 0u, 0u, 0u));
         if (wg_id.x < 256u && 180u + wg_id.y < 256u) {
           textureStore(active_tiles_out, vec2i(i32(wg_id.x), i32(180u + wg_id.y)), vec4u(slot16 + 1u, 0u, 0u, 0u));
         }
       } else {
-        atomicMin(&indirect_args[7], 9984u);
+        atomicOr(&indirect_args[3], 2u);
       }
     } else if (wg_id.x < 256u && 180u + wg_id.y < 256u) {
       textureStore(active_tiles_out, vec2i(i32(wg_id.x), i32(180u + wg_id.y)), vec4u(0u));
@@ -596,6 +683,7 @@ struct SolidGlassParams {
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
   prev_view_proj: mat4x4f,
+  slice_origin_counts: vec4u,
 }
 
 struct SolidGlassEnvCube {
@@ -822,6 +910,7 @@ struct SolidGlassParams {
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
   prev_view_proj: mat4x4f,
+  slice_origin_counts: vec4u,
 }
 
 struct SolidGlassEnvCube {
@@ -2260,6 +2349,7 @@ struct SolidGlassParams {
   dims_flags: vec4u,
   punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
   prev_view_proj: mat4x4f,
+  slice_origin_counts: vec4u,
 }
 
 struct SolidGlassEnvCube {
