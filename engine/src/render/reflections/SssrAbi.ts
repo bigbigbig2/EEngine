@@ -485,6 +485,7 @@ export interface SssrCapacity {
   readonly rayQueueCapacity: number;
   readonly ordinaryChunks: number;
   readonly chunkUniformStride: number;
+  readonly secondaryContinuationCount: number;
   readonly bounceArgsBytes: number;
   readonly secondaryLayout: HybridReflectionsSecondaryLayout;
   readonly mipCount: number;
@@ -580,6 +581,8 @@ export function planSssrCapacity(
   const mirrorQueueCapacity = rayQueueCapacity;
   const ordinaryChunks = reflectionChunkCount(rayQueueCapacity);
   const chunkUniformStride = Math.max(16, limits.minUniformBufferOffsetAlignment ?? 256);
+  const secondaryContinuationCount = Math.ceil(traceTiles / secondaryLayout.maxSecondaryTiles) - 1;
+  const secondaryIndexBytes = secondaryContinuationCount * chunkUniformStride;
   const bounceArgsBytes = reflectionMirrorArgsOffset(ordinaryChunks);
   const chunkUniformBytes = ordinaryChunks * chunkUniformStride;
   const rayAndMissBytes = Math.max(8, rayQueueCapacity * REFL_RAY_ENTRY_BYTES);
@@ -595,7 +598,7 @@ export function planSssrCapacity(
     pixels > 0xffffffff ||
     ordinaryChunks > REFL_HITLIGHT_MAX_CHUNKS ||
     SSSR_INDIRECT_ARGS_BYTES > limits.maxUniformBufferBindingSize ||
-    chunkUniformBytes > limits.maxBufferSize ||
+    Math.max(chunkUniformBytes, secondaryIndexBytes) > limits.maxBufferSize ||
     Math.max(
       workPixels * 4,
       rawAndAuxBytes,
@@ -660,7 +663,8 @@ export function planSssrCapacity(
     SSSR_UNIFORM_BYTES +
     SSSR_COUNT_BYTES +
     SSSR_INDIRECT_ARGS_BYTES +
-    chunkUniformBytes;
+    chunkUniformBytes +
+    secondaryIndexBytes;
   const activeBytes =
     ownedBytes + (debug ? 4 * workPixels : 0) + (signalCapture ? 8 * workPixels : 0);
   if (activeBytes > resolveSssrMemorySettings(memory).maxBytes) {
@@ -693,6 +697,7 @@ export function planSssrCapacity(
     rayQueueCapacity,
     ordinaryChunks,
     chunkUniformStride,
+    secondaryContinuationCount,
     bounceArgsBytes,
     secondaryLayout,
     mipCount,

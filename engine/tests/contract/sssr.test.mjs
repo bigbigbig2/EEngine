@@ -152,11 +152,13 @@ test("Adaptive reflection grids account for all buffers and honor the requested 
   assert.equal(scaledFull.traceWidth, 643);
   assert.equal(scaledFull.traceHeight, 362);
   // The old bounded tile list is gone; the full request list is shared across trace and spatial passes.
-  assert.equal(scaledFull.ownedBytes, 25496556 - scaledFull.secondaryLayout.maxSecondaryTiles * 4);
-  assert.equal(p.ownedBytes, 47730564 - p.secondaryLayout.maxSecondaryTiles * 4);
+  assert.equal(p.secondaryContinuationCount, 7);
+  assert.equal(scaledFull.secondaryContinuationCount, 3);
+  assert.equal(scaledFull.ownedBytes, 25496556 - scaledFull.secondaryLayout.maxSecondaryTiles * 4 + 3 * 256);
+  assert.equal(p.ownedBytes, 47730564 - p.secondaryLayout.maxSecondaryTiles * 4 + 7 * 256);
 
   const nativeLow = planSssrCapacity(1920, 1080, limits);
-  assert.equal(nativeLow.ownedBytes, 35188972 - nativeLow.secondaryLayout.maxSecondaryTiles * 4);
+  assert.equal(nativeLow.ownedBytes, 35188972 - nativeLow.secondaryLayout.maxSecondaryTiles * 4 + 7 * 256);
   const ceiling = { maxBytes: nativeLow.activeBytes };
   const atNative = resolveReflectionCapacity(1920, 1080, limits, ceiling, "low-rate");
   const scaled = resolveReflectionCapacity(1286, 724, limits, ceiling, "low-rate");
@@ -168,6 +170,7 @@ test("Adaptive reflection grids account for all buffers and honor the requested 
   assert.throws(() => resolveReflectionCapacity(3840, 2160, limits, { maxBytes: 4 * 1024 ** 2 }, "low-rate"), /memory ceiling/);
 
   assert.equal(planSssrCapacity(1, 1, limits).mipCount, 1);
+  assert.equal(planSssrCapacity(1, 1, limits).secondaryContinuationCount, 0);
   assert.throws(
     () => planSssrCapacity(3840, 2160, { ...limits, maxStorageBufferBindingSize: 4 * 1024 ** 2 }),
     /binding capacity/

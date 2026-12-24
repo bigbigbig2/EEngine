@@ -251,7 +251,7 @@ interface Workset {
   readonly hlTexGeoBytes: number;
   readonly hlChunkCap: number;
   readonly secondaryBase: GPUBuffer;
-  readonly secondaryBatchIndices: GPUBuffer;
+  readonly secondaryBatchIndices: GPUBuffer | null;
   readonly activeTiles: GPUBuffer;
   readonly glossyTiles: GPUBuffer;
   readonly l23Args: GPUBuffer;
@@ -1671,17 +1671,18 @@ export class HybridReflectionsRuntime {
         capacity.secondaryLayout.maxSecondaryTiles
       ]);
       this.device.queue.writeBuffer(secondaryBase, 0, secHeader);
-      const secondaryBatchCount = Math.max(1, Math.ceil(capacity.traceTiles / Math.max(1, capacity.secondaryLayout.maxSecondaryTiles)));
-      const secondaryBatchIndices = makeBuf(
-        "secondary continuation batch indices",
-        secondaryBatchCount * 256,
-        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-      );
-      const secondaryBatchData = new Uint32Array(secondaryBatchCount * 64);
-      for (let i = 0; i < secondaryBatchCount; i++) {
-        secondaryBatchData[i * 64] = i;
+      const { secondaryContinuationCount } = capacity;
+      const secondaryBatchIndices = secondaryContinuationCount > 0
+        ? makeBuf("secondary continuation batch indices", secondaryContinuationCount * chunkUniformStride,
+          GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
+        : null;
+      if (secondaryBatchIndices) {
+        const secondaryBatchData = new Uint32Array(secondaryContinuationCount * chunkUniformWords);
+        for (let i = 0; i < secondaryContinuationCount; i++) {
+          secondaryBatchData[i * chunkUniformWords] = i;
+        }
+        this.device.queue.writeBuffer(secondaryBatchIndices, 0, secondaryBatchData);
       }
-      this.device.queue.writeBuffer(secondaryBatchIndices, 0, secondaryBatchData);
       const activeTiles = makeBuf(
         "active trace tile list",
         Math.max(1, capacity.traceTiles) * 4,
@@ -2023,11 +2024,7 @@ export class HybridReflectionsRuntime {
         { binding: 2, resource: { buffer: set.args } }
       ]
     });
-    const secondaryBatchCount = Math.max(
-      1,
-      Math.ceil(set.capacity.traceTiles / Math.max(1, set.capacity.secondaryLayout.maxSecondaryTiles))
-    );
-    const prepareSecondaryGroups = Array.from({ length: secondaryBatchCount }, (_, batchIndex) =>
+    const prepareSecondaryGroups = Array.from({ length: set.capacity.secondaryContinuationCount }, (_, batchIndex) =>
       this.groups.create(this.device, {
         layout: this.programs.prepareSecondaryBatchG0Layout,
         entries: [
@@ -2035,7 +2032,7 @@ export class HybridReflectionsRuntime {
           { binding: 1, resource: { buffer: set.activeTiles } },
           { binding: 3, resource: { buffer: set.secondaryBase } },
           { binding: 4, resource: { buffer: set.uniform } },
-          { binding: 5, resource: { buffer: set.secondaryBatchIndices, offset: batchIndex * 256, size: 4 } }
+          { binding: 5, resource: { buffer: set.secondaryBatchIndices!, offset: batchIndex * set.capacity.chunkUniformStride, size: 4 } }
         ]
       })
     );
@@ -2583,14 +2580,14 @@ export class HybridReflectionsRuntime {
     // work. Each continuation reuses the 900-slot pool for one stable pending-tile batch and writes its
     // secondary history into the full trace-pixel bank before the next batch can overwrite the pool.
     const maxSecondaryTiles = set.capacity.secondaryLayout.maxSecondaryTiles;
-    for (let batchIndex = 1; batchIndex < secondaryBatchCount; batchIndex++) {
+    for (const batchGroup of prepareSecondaryGroups) {
       encoder.clearBuffer(set.counts, 0, 12);
       encoder.clearBuffer(set.counts, 16, 784);
       encoder.clearBuffer(set.counts, 1572, 12);
 
       const secondaryPreparePass = beginNativeComputePass(encoder, 388, { label: "Refl/PrepareSecondaryBatch" });
       secondaryPreparePass.setPipeline(prepareSecondaryPipe!);
-      secondaryPreparePass.setBindGroup(0, prepareSecondaryGroups[batchIndex - 1]!);
+      secondaryPreparePass.setBindGroup(0, batchGroup);
       secondaryPreparePass.dispatchWorkgroups(maxSecondaryTiles, 1, 1);
       secondaryPreparePass.end();
 

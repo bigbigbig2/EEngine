@@ -407,6 +407,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       const [remoteClassify, targetClassify] = await Promise.all([makeOrderedClassify(false), makeOrderedClassify(true)]);
       const evidence = [];
       const cases = [[899, "early"], [900, "early"], [901, "early"], [901, "late"]];
+      let recovery;
       const trials = [
         ...[0, 1].flatMap((phase) => cases.map(([n, place]) => [n, place, phase, "cold"])),
         [901, "late", 1, "history"],
@@ -465,6 +466,9 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         const frame = runtime.frame;
         check(frame.historyValid === (mode !== "cold"), "history fixture took the wrong branch");
         const { capacity } = frame;
+        const workset = runtime.pending.set;
+        check(workset.secondaryBatchIndices?.size === capacity.secondaryContinuationCount * capacity.chunkUniformStride,
+          "actual secondary uniform allocation differs from the capacity plan");
         check(capacity.secondaryLayout.maxSecondaryTiles === 900, "expected production 720p low-rate capacity");
         const encoder = device.createCommandEncoder({ label: "R0.28 secondary cliff" });
         const beginComputePass = encoder.beginComputePass;
@@ -675,6 +679,36 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         const targetTemporalPeak = Math.max(...targetTemporal.map(decodeRed));
         faults.missingBrightStripe = Number(targetTemporalHits === 0 || targetTemporalPeak <= 0.5);
         evidence.push({ candidates, placement, phase, mode, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetBatches: [...targetBatches], targetDirections, targetTemporal, targetSpatial, targetTemporalHits, targetTemporalPeak, filteredInterior, filteredEdge, batches: batchCounts, faults });
+        if (mode === "history") {
+          const emptyDepth = makeTexture("oracle/empty depth", width, height, "depth32float");
+          const missingLobes = makeTexture("oracle/pending coat closure", width, height, SSSR_LOBE_FORMAT);
+          recovery = [];
+          for (const [event, overrides] of [
+            ["empty", { depth: emptyDepth }],
+            ["pending-coat", { gbufReflectionLobes: missingLobes }],
+            ["reopen", {}]
+          ]) {
+            check(runtime.prepare({ ...fixture, ...overrides }), `secondary recovery prepare failed: ${event}`);
+            check(runtime.frame.historyValid, `secondary recovery must reuse history transaction: ${event}`);
+            const recoverEncoder = device.createCommandEncoder({ label: `R0.28 ${event}` });
+            const recovered = runtime.encode(recoverEncoder);
+            check(recovered.secFiltered, "missing recovered spatial product");
+            const history = readBuffer(recoverEncoder, recovered.secondaryBase, historyBytes,
+              (layout.historyOffsetWords + recovered.secMapBank * layout.historyBankWords) * 4);
+            const filtered = readBuffer(recoverEncoder, recovered.secondaryBase, historyBytes, directionOffset);
+            const requests = readBuffer(recoverEncoder, runtime.frame.counts, 4, 12);
+            device.queue.submit([recoverEncoder.finish()]);
+            const recoveryDone = device.queue.onSubmittedWorkDone();
+            runtime.commit(recoveryDone);
+            await recoveryDone;
+            const historyWords = new Uint32Array(await (await history)());
+            const filteredWords = new Uint32Array(await (await filtered)());
+            recovery.push({ event, phase: runtime.phase - 1, requests: new Uint32Array(await (await requests)())[0],
+              historyPixels: historyWords.reduce((n, x) => n + Number(x !== 0), 0),
+              spatialPixels: filteredWords.reduce((n, x) => n + Number(x !== 0), 0),
+              targetPeak: Math.max(...targetWords(filteredWords, 0).map(decodeRed)) });
+          }
+        }
         for (const resource of resources.splice(caseResources)) resource.destroy();
       }
       check(errors.length === 0, errors.join("; "));
@@ -686,13 +720,16 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       const warm = evidence.find(({ mode }) => mode === "history");
       const cold = evidence.find(({ mode, phase }) => mode === "cold" && phase === warm.phase);
       const warmHistoryChanged = warm.targetTemporal.some((value, i) => value !== cold.targetTemporal[i]);
-      if (!warmHistoryChanged || targetDrift || evidence.some(({ missing, pending, faults }) =>
+      const recoveryFailed = recovery.some(({ event, requests, historyPixels, spatialPixels, targetPeak }) => event === "reopen"
+        ? requests !== 901 || historyPixels === 0 || spatialPixels !== historyPixels || targetPeak <= 0.5
+        : requests !== 0 || historyPixels !== 0 || spatialPixels !== 0 || targetPeak !== 0);
+      if (!warmHistoryChanged || targetDrift || recoveryFailed || evidence.some(({ missing, pending, faults }) =>
         missing.length !== 0 || pending.length !== 0 || Object.values(faults).some(Boolean))) {
         const error = new Error("Ray coverage or product ownership failed at the production capacity cliff");
-        error.oracleSummary = { capacity: 900, warmHistoryChanged, targetDrift, evidence };
+        error.oracleSummary = { capacity: 900, warmHistoryChanged, targetDrift, recovery, evidence };
         throw error;
       }
-      return { capacity: 900, warmHistoryChanged, targetDrift, evidence };
+      return { capacity: 900, warmHistoryChanged, targetDrift, recovery, evidence };
     }
     // 1. Single-lobe half-res MRT ingestion, 2-Pass scopes, clearcoat priority, and HiZ screen hit
     {
