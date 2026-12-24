@@ -444,6 +444,8 @@ try {
       queueWaitSumMs: initPipes.queueWaitSumMs,
       firstUseObservedCount: initPipes.firstUseObservedCount,
       unobservedBoundCount: initPipes.unobservedBoundCount ?? initPipes.unusedCompletedCount ?? null,
+      firstNonEmptySubmittedCount: initPipes.firstNonEmptySubmittedCount ?? null,
+      unresolvedNonEmptyWorkCount: initPipes.unresolvedNonEmptyWorkCount ?? null,
       firstUseObservationActive: initPipes.firstUseObservationActive,
       encoderWrapCount: initPipes.encoderWrapCount,
       nullPhaseCount: comps.filter((c) => !c.phase).length,
@@ -465,11 +467,13 @@ try {
   if (currentIdentity.head !== capture.source.head || currentIdentity.dirtyHash !== capture.source.dirtyHash) {
     throw new Error("Source changed during PSO capture");
   }
+  capture.status = capture.timedOut ? "UNCOVERED" : "MEASURED";
   capture.finished = new Date().toISOString();
   await save();
   const analysis = await analyzeCapture(root, capture, result.trace.sources);
   await writeFile(resolve(output, "analysis.json"), JSON.stringify(analysis, null, 2));
-  console.log(JSON.stringify({ stage: "done", output, dagSummary: capture.dagSummary ?? null, summary: analysis.summary }, null, 2));
+  console.log(JSON.stringify({ stage: "done", status: capture.status, output, dagSummary: capture.dagSummary ?? null, summary: analysis.summary }, null, 2));
+  if (capture.timedOut) process.exitCode = 4;
 } catch (error) {
   capture.failure = String(error.stack ?? error);
   await save();

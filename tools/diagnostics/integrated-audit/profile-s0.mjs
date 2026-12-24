@@ -116,7 +116,9 @@ async function measureSteadyStateZeroWrap(page, { waitFrames = 80, checkFrames =
               wrapsAfter: ev.encoderWrapCount ?? 0,
               steadyStateWrapDelta: (ev.encoderWrapCount ?? 0) - wrapsBefore,
               firstUseObservedCount: ev.firstUseObservedCount ?? 0,
-              unobservedBoundCount: ev.unobservedBoundCount ?? ev.unusedCompletedCount ?? null
+              unobservedBoundCount: ev.unobservedBoundCount ?? ev.unusedCompletedCount ?? null,
+              firstNonEmptySubmittedCount: ev.firstNonEmptySubmittedCount ?? null,
+              unresolvedNonEmptyWorkCount: ev.unresolvedNonEmptyWorkCount ?? null
             });
             return;
           }
@@ -440,6 +442,8 @@ function summarizeStartup(startupRaw) {
           queueWaitSumMs: r(p.queueWaitSumMs ?? p.queueMs),
           firstUseObservedCount: p.firstUseObservedCount ?? 0,
           unobservedBoundCount: p.unobservedBoundCount ?? p.unusedCompletedCount ?? null,
+          firstNonEmptySubmittedCount: p.firstNonEmptySubmittedCount ?? null,
+          unresolvedNonEmptyWorkCount: p.unresolvedNonEmptyWorkCount ?? null,
           firstUseObservationActive: Boolean(p.firstUseObservationActive),
           encoderWrapCount: p.encoderWrapCount ?? 0,
           nullPhaseCount,
@@ -464,7 +468,15 @@ function summarizeStartup(startupRaw) {
       finishedAt: r(c.finishedAt),
       firstUseAt: r(c.firstUseAt),
       firstUseFrame: c.firstUseFrame ?? null,
-      firstUseLagMs: r(c.firstUseLagMs)
+      firstUseLagMs: r(c.firstUseLagMs),
+      firstBoundAt: r(c.firstBoundAt ?? c.firstUseAt),
+      firstNonEmptyEncodedAt: r(c.firstNonEmptyEncodedAt),
+      firstNonEmptyWorkAt: r(c.firstNonEmptyWorkAt),
+      firstNonEmptySubmittedAt: r(c.firstNonEmptySubmittedAt),
+      firstNonEmptyGpuCompletedAt: r(c.firstNonEmptyGpuCompletedAt),
+      firstNonEmptyGpuCompletionError: c.firstNonEmptyGpuCompletionError ?? null,
+      firstIndirectEncodedAt: r(c.firstIndirectEncodedAt),
+      firstIndirectSubmittedAt: r(c.firstIndirectSubmittedAt)
     })),
     psoByOwner: ownerSummary.slice(0, 25)
   };

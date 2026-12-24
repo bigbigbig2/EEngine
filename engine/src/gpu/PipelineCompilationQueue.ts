@@ -56,6 +56,19 @@ export interface CompilationRecord {
   readonly firstUseAt: number | null;
   readonly firstUseFrame: number | null;
   readonly firstUseLagMs: number | null;
+  /** First actual binding is independent of whether a pass has positive work. */
+  readonly firstBoundAt: number | null;
+  readonly firstBoundFrame: number | null;
+  readonly firstNonEmptyEncodedAt: number | null;
+  readonly firstNonEmptyEncodedFrame: number | null;
+  /** First observed positive direct draw/dispatch whose existing context submitted. Indirect args remain unqualified. */
+  readonly firstNonEmptyWorkAt: number | null;
+  readonly firstNonEmptyWorkFrame: number | null;
+  readonly firstNonEmptySubmittedAt: number | null;
+  readonly firstNonEmptyGpuCompletedAt: number | null;
+  readonly firstNonEmptyGpuCompletionError: string | null;
+  readonly firstIndirectEncodedAt: number | null;
+  readonly firstIndirectSubmittedAt: number | null;
 }
 
 export interface CompilationDagSummary {
@@ -113,14 +126,28 @@ interface MutableCompilationRecord {
   firstUseAt: number | null;
   firstUseFrame: number | null;
   firstUseLagMs: number | null;
+  firstNonEmptyEncodedAt: number | null;
+  firstNonEmptyEncodedFrame: number | null;
+  firstNonEmptyWorkAt: number | null;
+  firstNonEmptyWorkFrame: number | null;
+  firstNonEmptySubmittedAt: number | null;
+  firstNonEmptyGpuCompletedAt: number | null;
+  firstNonEmptyGpuCompletionError: string | null;
+  firstIndirectEncodedAt: number | null;
+  firstIndirectSubmittedAt: number | null;
   firstUseTracked: boolean;
 }
 
 type CompilationTimingRecord = Pick<CompilationRecord, "jobId" | "dependencies" | "status" | "enqueuedAt" | "startedAt" | "finishedAt"> &
   Partial<Pick<CompilationRecord, "waitedOn">>;
 
+interface CompilationSubmissionContext {
+  readonly submittedAtMs?: number | null;
+  observeSubmission(observer: { submitted(fence: Promise<void>): void; aborted(cause: unknown): void; failed(cause: unknown): void }): void;
+}
+
 const deviceQueues = new WeakMap<GPUDevice, PipelineCompilationQueue>();
-/** Disarm cold-start pass `setPipeline` observation after 64 consecutive idle frames with no new compiles or first-use hits. */
+/** Disarm cold-start bind/work observation after 64 consecutive idle frames without new compilation or observed work. */
 export const FIRST_USE_IDLE_DISARM_FRAMES = 64;
 
 export class PipelineDeviceDestroyedError extends Error {}
@@ -360,7 +387,9 @@ export class PipelineCompilationQueue {
   private readonly stageTrackers: number[][] = [];
   private readonly pipelineToRecord = new WeakMap<object, MutableCompilationRecord>();
   private pendingFirstUseCount = 0;
+  private pendingFirstWorkCount = 0;
   private firstUseObservedCount = 0;
+  private firstNonEmptySubmittedCount = 0;
   private currentFrameIndex = 0;
   private idleFramesSinceActivity = 0;
   private encoderWrapCount = 0;
@@ -419,11 +448,11 @@ export class PipelineCompilationQueue {
     }
   }
 
-  /** True only while pipelines are compiling or recently compiled and still awaiting their first GPU `pass.setPipeline`.
-   * Automatically disarms to `false` in steady state so steady-state frames incur strictly 0 encoder/pass wrapping and 0 closures. */
+  /** Observe during active compilation or recent pending bind/nonempty work.
+   * Idle disarm preserves zero encoder/pass wrapping and zero closures in steady state. */
   get shouldObserveFirstUse(): boolean {
     if (this.active > 0 || this.waiting.length > 0) return true;
-    if (this.pendingFirstUseCount <= 0) return false;
+    if (this.pendingFirstUseCount <= 0 && this.pendingFirstWorkCount <= 0) return false;
     return this.idleFramesSinceActivity < FIRST_USE_IDLE_DISARM_FRAMES;
   }
 
@@ -435,7 +464,7 @@ export class PipelineCompilationQueue {
   /** Advance frame counter for `firstUseFrame` attribution and steady-state observation auto-disarm. */
   setCurrentFrame(frameIndex: number): void {
     this.currentFrameIndex = frameIndex;
-    if (this.active === 0 && this.waiting.length === 0 && this.pendingFirstUseCount > 0) {
+    if (this.active === 0 && this.waiting.length === 0 && (this.pendingFirstUseCount > 0 || this.pendingFirstWorkCount > 0)) {
       if (this.idleFramesSinceActivity < FIRST_USE_IDLE_DISARM_FRAMES) {
         this.idleFramesSinceActivity++;
       }
@@ -444,22 +473,89 @@ export class PipelineCompilationQueue {
     }
   }
 
-  /** Attach a cold-start-only `pass.setPipeline` observer to `encoder`. Callers MUST guard with `if (queue.shouldObserveFirstUse)` so steady-state frames do 0 wraps. */
-  attachEncoderFirstUseObserver(encoder: GPUCommandEncoder): void {
+/** Cold-start observer. A setPipeline proves only a bind; positive direct
+   * counts prove encoded work, and only the existing submission/fence proves
+   * that command's completion. GPU-written indirect counts remain unknown. */
+  attachEncoderFirstUseObserver(encoder: GPUCommandEncoder, context?: CompilationSubmissionContext): void {
     if (!this.shouldObserveFirstUse) return;
     const queue = this;
     const rawCompute = encoder.beginComputePass.bind(encoder);
     const rawRender = encoder.beginRenderPass.bind(encoder);
     this.encoderWrapCount++;
+    const direct = context ? new Map<MutableCompilationRecord, { at: number; frame: number }>() : null;
+    const indirect = context ? new Set<MutableCompilationRecord>() : null;
+    const recordWork = (pipeline: object | null, nonempty: boolean, isIndirect = false): void => {
+      if (!pipeline) return;
+      const rec = queue.pipelineToRecord.get(pipeline);
+      if (!rec) return;
+      const at = performance.now(), frame = queue.currentFrameIndex;
+      if (isIndirect) {
+        if (rec.firstIndirectEncodedAt === null) {
+          rec.firstIndirectEncodedAt = at;
+          queue.idleFramesSinceActivity = 0;
+        }
+        if (rec.firstIndirectSubmittedAt === null) indirect?.add(rec);
+      } else if (nonempty) {
+        if (rec.firstNonEmptyEncodedAt === null) {
+          rec.firstNonEmptyEncodedAt = at;
+          rec.firstNonEmptyEncodedFrame = frame;
+          queue.idleFramesSinceActivity = 0;
+        }
+        if (rec.firstNonEmptyWorkAt === null && direct && !direct.has(rec)) direct.set(rec, { at, frame });
+      }
+    };
+    if (context && direct && indirect) {
+      context.observeSubmission({
+        submitted(fence) {
+          const submittedAt = context.submittedAtMs ?? performance.now();
+          for (const rec of indirect) {
+            rec.firstIndirectSubmittedAt ??= submittedAt;
+          }
+          for (const [rec, observed] of direct) {
+            if (rec.firstNonEmptyWorkAt !== null) continue;
+            rec.firstNonEmptyWorkAt = observed.at;
+            rec.firstNonEmptyWorkFrame = observed.frame;
+            rec.firstNonEmptySubmittedAt = submittedAt;
+            queue.firstNonEmptySubmittedCount++;
+            if (rec.firstUseTracked && queue.pendingFirstWorkCount > 0) queue.pendingFirstWorkCount--;
+            queue.idleFramesSinceActivity = 0;
+            void fence.then(
+              () => { rec.firstNonEmptyGpuCompletedAt = performance.now(); },
+              (error) => { rec.firstNonEmptyGpuCompletionError = String(error); }
+            );
+          }
+        },
+        // An abandoned command never upgrades an encoded attempt to submitted work.
+        aborted() {},
+        failed() {}
+      });
+    }
 
     encoder.beginComputePass = ((descriptor?: GPUComputePassDescriptor): GPUComputePassEncoder => {
       const pass = rawCompute(descriptor);
       if (queue.shouldObserveFirstUse) {
+        let pipeline: GPUComputePipeline | null = null;
         const rawSet = pass.setPipeline.bind(pass);
-        pass.setPipeline = ((pipeline: GPUComputePipeline): void => {
-          queue.recordFirstUse(pipeline);
-          rawSet(pipeline);
+        pass.setPipeline = ((value: GPUComputePipeline): void => {
+          rawSet(value);
+          pipeline = value;
+          queue.recordFirstUse(value);
         }) as typeof pass.setPipeline;
+        if (typeof pass.dispatchWorkgroups === "function") {
+          const raw = pass.dispatchWorkgroups.bind(pass);
+          pass.dispatchWorkgroups = ((...args: Parameters<GPUComputePassEncoder["dispatchWorkgroups"]>) => {
+            raw(...args);
+            const [x, y = 1, z = 1] = args;
+            recordWork(pipeline, x > 0 && y > 0 && z > 0);
+          }) as typeof pass.dispatchWorkgroups;
+        }
+        if (typeof pass.dispatchWorkgroupsIndirect === "function") {
+          const raw = pass.dispatchWorkgroupsIndirect.bind(pass);
+          pass.dispatchWorkgroupsIndirect = ((...args: Parameters<GPUComputePassEncoder["dispatchWorkgroupsIndirect"]>) => {
+            raw(...args);
+            recordWork(pipeline, false, true);
+          }) as typeof pass.dispatchWorkgroupsIndirect;
+        }
       }
       return pass;
     }) as typeof encoder.beginComputePass;
@@ -467,11 +563,43 @@ export class PipelineCompilationQueue {
     encoder.beginRenderPass = ((descriptor: GPURenderPassDescriptor): GPURenderPassEncoder => {
       const pass = rawRender(descriptor);
       if (queue.shouldObserveFirstUse) {
+        let pipeline: GPURenderPipeline | null = null;
         const rawSet = pass.setPipeline.bind(pass);
-        pass.setPipeline = ((pipeline: GPURenderPipeline): void => {
-          queue.recordFirstUse(pipeline);
-          rawSet(pipeline);
+        pass.setPipeline = ((value: GPURenderPipeline): void => {
+          rawSet(value);
+          pipeline = value;
+          queue.recordFirstUse(value);
         }) as typeof pass.setPipeline;
+        if (typeof pass.draw === "function") {
+          const raw = pass.draw.bind(pass);
+          pass.draw = ((...args: Parameters<GPURenderPassEncoder["draw"]>) => {
+            raw(...args);
+            const [vertices, instances = 1] = args;
+            recordWork(pipeline, vertices > 0 && instances > 0);
+          }) as typeof pass.draw;
+        }
+        if (typeof pass.drawIndexed === "function") {
+          const raw = pass.drawIndexed.bind(pass);
+          pass.drawIndexed = ((...args: Parameters<GPURenderPassEncoder["drawIndexed"]>) => {
+            raw(...args);
+            const [indices, instances = 1] = args;
+            recordWork(pipeline, indices > 0 && instances > 0);
+          }) as typeof pass.drawIndexed;
+        }
+        if (typeof pass.drawIndirect === "function") {
+          const raw = pass.drawIndirect.bind(pass);
+          pass.drawIndirect = ((...args: Parameters<GPURenderPassEncoder["drawIndirect"]>) => {
+            raw(...args);
+            recordWork(pipeline, false, true);
+          }) as typeof pass.drawIndirect;
+        }
+        if (typeof pass.drawIndexedIndirect === "function") {
+          const raw = pass.drawIndexedIndirect.bind(pass);
+          pass.drawIndexedIndirect = ((...args: Parameters<GPURenderPassEncoder["drawIndexedIndirect"]>) => {
+            raw(...args);
+            recordWork(pipeline, false, true);
+          }) as typeof pass.drawIndexedIndirect;
+        }
       }
       return pass;
     }) as typeof encoder.beginRenderPass;
@@ -515,6 +643,7 @@ export class PipelineCompilationQueue {
       if (!rec.firstUseTracked) {
         rec.firstUseTracked = true;
         this.pendingFirstUseCount++;
+        this.pendingFirstWorkCount++;
         this.idleFramesSinceActivity = 0;
       }
     }
@@ -589,6 +718,15 @@ export class PipelineCompilationQueue {
       firstUseAt: null,
       firstUseFrame: null,
       firstUseLagMs: null,
+      firstNonEmptyEncodedAt: null,
+      firstNonEmptyEncodedFrame: null,
+      firstNonEmptyWorkAt: null,
+      firstNonEmptyWorkFrame: null,
+      firstNonEmptySubmittedAt: null,
+      firstNonEmptyGpuCompletedAt: null,
+      firstNonEmptyGpuCompletionError: null,
+      firstIndirectEncodedAt: null,
+      firstIndirectSubmittedAt: null,
       firstUseTracked: false
     };
     this.records.push(record);
@@ -758,7 +896,18 @@ export class PipelineCompilationQueue {
         durationMs: r.durationMs,
         firstUseAt: r.firstUseAt,
         firstUseFrame: r.firstUseFrame,
-        firstUseLagMs: r.firstUseLagMs
+        firstUseLagMs: r.firstUseLagMs,
+        firstBoundAt: r.firstUseAt,
+        firstBoundFrame: r.firstUseFrame,
+        firstNonEmptyEncodedAt: r.firstNonEmptyEncodedAt,
+        firstNonEmptyEncodedFrame: r.firstNonEmptyEncodedFrame,
+        firstNonEmptyWorkAt: r.firstNonEmptyWorkAt,
+        firstNonEmptyWorkFrame: r.firstNonEmptyWorkFrame,
+        firstNonEmptySubmittedAt: r.firstNonEmptySubmittedAt,
+        firstNonEmptyGpuCompletedAt: r.firstNonEmptyGpuCompletedAt,
+        firstNonEmptyGpuCompletionError: r.firstNonEmptyGpuCompletionError,
+        firstIndirectEncodedAt: r.firstIndirectEncodedAt,
+        firstIndirectSubmittedAt: r.firstIndirectSubmittedAt
       });
     }
     const activeWallUnionMs = mergeIntervalUnionMs(intervals);
@@ -793,6 +942,8 @@ export class PipelineCompilationQueue {
       firstUseObservedCount: this.firstUseObservedCount,
       /** Never observed a tracked bind; after disarm this is not evidence of no consumer. */
       unobservedBoundCount: Math.max(0, this.pendingFirstUseCount),
+      unresolvedNonEmptyWorkCount: Math.max(0, this.pendingFirstWorkCount),
+      firstNonEmptySubmittedCount: this.firstNonEmptySubmittedCount,
       // Legacy alias retained for previous receipt consumers; never means proven unused.
       unusedCompletedCount: Math.max(0, this.pendingFirstUseCount),
       firstUseObservationActive: this.shouldObserveFirstUse,

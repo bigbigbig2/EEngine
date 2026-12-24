@@ -27,6 +27,7 @@ function makeFakeEncoder() {
   const rawBeginComputePass = () => {
     computePassCalls++;
     return {
+      dispatchWorkgroups() {},
       setPipeline(pipeline) {
         bound.push(pipeline);
       },
@@ -35,6 +36,7 @@ function makeFakeEncoder() {
   const rawBeginRenderPass = () => {
     renderPassCalls++;
     return {
+      draw() {},
       setPipeline(pipeline) {
         bound.push(pipeline);
       },
@@ -215,15 +217,18 @@ test("K14: 300-job multi-stage DAG retains all jobs, preserves out-of-order crit
   queue.setCurrentFrame(7);
   await new Promise((r) => setTimeout(r, 5));
   const fake = makeFakeEncoder();
-  queue.attachEncoderFirstUseObserver(fake.encoder);
+  const observers = [];
+  queue.attachEncoderFirstUseObserver(fake.encoder, { observeSubmission: observer => observers.push(observer) });
   const cpass = fake.encoder.beginComputePass();
   const rpass = fake.encoder.beginRenderPass();
   for (const id of allIds) {
     const val = pipelines.get(id);
     const p = val.pipeline ?? (val.pipelines ? val.pipelines[0] : val);
-    if (id % 2 === 0) cpass.setPipeline(p);
-    else rpass.setPipeline(p);
+    if (id % 2 === 0) { cpass.setPipeline(p); cpass.dispatchWorkgroups(1); }
+    else { rpass.setPipeline(p); rpass.draw(3, 1); }
   }
+  observers[0].submitted(Promise.resolve());
+  await Promise.resolve();
   // Binding a second time on frame 12 must NOT overwrite firstUseFrame or double-count!
   queue.setCurrentFrame(12);
   const cpass2 = fake.encoder.beginComputePass();
@@ -234,7 +239,8 @@ test("K14: 300-job multi-stage DAG retains all jobs, preserves out-of-order crit
   assert.equal(ev.compilations.length, 300);
   assert.equal(ev.firstUseObservedCount, 300);
   assert.equal(ev.unusedCompletedCount, 0);
-  assert.equal(ev.firstUseObservationActive, false, "Auto-disarms immediately when all tracked pipelines observed firstUse");
+  assert.equal(ev.firstNonEmptySubmittedCount, 300);
+  assert.equal(ev.firstUseObservationActive, false, "Auto-disarms immediately when all tracked jobs observed binding and nonempty submitted work");
   assert.equal(ev.encoderWrapCount, 1);
 
   // Non-overlapping wall union MUST be <= overlapping service sum
@@ -343,6 +349,69 @@ test("R1.11: actual tracked serial await contributes one disjoint critical path;
   assert.throws(() => queue.runTracked(() => Promise.resolve(), { waitedOn: [{ ...wait }] }), /await witness/);
 });
 
+
+test("R1.11: binding, zero work, unresolved indirect, abort and completed nonempty work are distinct", async () => {
+  const queue = PipelineCompilationQueue.forDevice({ lost: new Promise(() => {}) });
+  const pipeline = makeFakePipeline("consumer");
+  await queue.run(() => Promise.resolve(pipeline));
+  const makeContext = () => {
+    const observers = [];
+    const passes = {
+      setPipeline() {},
+      dispatchWorkgroups() {},
+      dispatchWorkgroupsIndirect() {}
+    };
+    const encoder = { beginComputePass: () => passes, beginRenderPass: () => ({ setPipeline() {} }) };
+    queue.attachEncoderFirstUseObserver(encoder, { observeSubmission: observer => observers.push(observer) });
+    return { observers, pass: encoder.beginComputePass() };
+  };
+  queue.setCurrentFrame(1);
+  let frame = makeContext();
+  frame.pass.setPipeline(pipeline);
+  frame.pass.dispatchWorkgroups(0);
+  assert.equal(frame.observers.length, 1, "first-use observation must attach to the context's existing submission");
+  let rec = queue.evidence().compilations[0];
+  assert.ok(Number.isFinite(rec.firstBoundAt));
+  assert.equal(rec.firstNonEmptyEncodedAt, null);
+  assert.equal(rec.firstNonEmptyWorkAt, null);
+  assert.equal(rec.firstNonEmptyGpuCompletedAt, null);
+  frame.pass.dispatchWorkgroupsIndirect({}, 0);
+  frame.observers[0].submitted(Promise.resolve());
+  await Promise.resolve();
+  rec = queue.evidence().compilations[0];
+  assert.ok(Number.isFinite(rec.firstIndirectEncodedAt));
+  assert.ok(Number.isFinite(rec.firstIndirectSubmittedAt));
+  assert.equal(rec.firstNonEmptyWorkAt, null, "GPU-generated indirect arguments may represent zero work");
+  assert.equal(rec.firstNonEmptyGpuCompletedAt, null);
+
+  queue.setCurrentFrame(2);
+  frame = makeContext();
+  frame.pass.setPipeline(pipeline);
+  frame.pass.dispatchWorkgroups(1);
+  frame.observers[0].aborted("discarded");
+  rec = queue.evidence().compilations[0];
+  assert.equal(rec.firstNonEmptyEncodedFrame, 2);
+  assert.equal(rec.firstNonEmptyWorkAt, null, "aborted encoded work was never submitted");
+
+  queue.setCurrentFrame(3);
+  frame = makeContext();
+  frame.pass.setPipeline(pipeline);
+  frame.pass.dispatchWorkgroups(1);
+  const fence = Promise.withResolvers();
+  frame.observers[0].submitted(fence.promise);
+  rec = queue.evidence().compilations[0];
+  assert.equal(rec.firstNonEmptyWorkFrame, 3);
+  assert.ok(Number.isFinite(rec.firstNonEmptySubmittedAt));
+  assert.equal(rec.firstNonEmptyGpuCompletedAt, null, "submit is not completion");
+  fence.resolve();
+  await Promise.resolve();
+  rec = queue.evidence().compilations[0];
+  assert.ok(rec.firstNonEmptyGpuCompletedAt >= rec.firstNonEmptySubmittedAt);
+  assert.equal(rec.firstBoundFrame, 1);
+  assert.equal(queue.evidence().firstNonEmptySubmittedCount, 1);
+  assert.equal(queue.shouldObserveFirstUse, false);
+});
+
 test("K14 steady-state negative control: strictly 0 encoder/pass wraps after disarm and clean re-arm on demand", async () => {
   const queue = PipelineCompilationQueue.forDevice({ lost: new Promise(() => {}) });
   assert.equal(queue.shouldObserveFirstUse, false, "Idle queue starts disarmed");
@@ -377,9 +446,14 @@ test("K14 steady-state negative control: strictly 0 encoder/pass wraps after dis
   queue.armFirstUseObservation();
   assert.equal(queue.shouldObserveFirstUse, true);
   const fake2 = makeFakeEncoder();
-  queue.attachEncoderFirstUseObserver(fake2.encoder);
-  fake2.encoder.beginComputePass().setPipeline(unused);
+  const observers = [];
+  queue.attachEncoderFirstUseObserver(fake2.encoder, { observeSubmission: observer => observers.push(observer) });
+  const pass = fake2.encoder.beginComputePass();
+  pass.setPipeline(unused);
+  pass.dispatchWorkgroups(1);
+  observers[0].submitted(Promise.resolve());
   assert.equal(queue.evidence().firstUseObservedCount, 1);
+  assert.equal(queue.evidence().firstNonEmptySubmittedCount, 1);
   assert.equal(queue.shouldObserveFirstUse, false);
 });
 
