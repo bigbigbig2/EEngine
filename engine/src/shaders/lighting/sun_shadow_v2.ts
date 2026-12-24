@@ -53,7 +53,8 @@ import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 export const SUN_SHADOW_V2_MAX_TRANS_BOXES = 12;
 export const SUN_SHADOW_V2_MAX_MOVING_BOXES = 8;
 export const SUN_SHADOW_V2_PARAMS_BYTES =
-  144 + SUN_SHADOW_V2_MAX_TRANS_BOXES * 32 + SUN_SHADOW_V2_MAX_MOVING_BOXES * 32;
+  160 + SUN_SHADOW_V2_MAX_TRANS_BOXES * 32 + SUN_SHADOW_V2_MAX_MOVING_BOXES * 32;
+export const SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS = 4;
 // 1.5 cm CWBVH-8 ray start (decoupled from Stage 1A 0-25 cm contact pre-march):
 // closes the [1.5 cm, 25 cm] corner light-leak gap without collapsing grass/slender-leg contact shadows.
 export const SUN_SHADOW_V2_DEFAULT_CWBVH_START_M = 0.015;
@@ -214,6 +215,8 @@ export interface SunShadowV2ParamsInput {
   readonly certAuditForceTrace?: boolean;
   /** R2.10 ABBA isolation switch: skips writing TileEvidence to measure its isolated generation cost. */
   readonly disableTileEvidence?: boolean;
+  /** Actual device per-dimension indirect dispatch bound (diagnostic lower limit may be used). */
+  readonly dispatchLimit?: number;
 }
 
 export function packSunShadowV2Params(
@@ -415,6 +418,16 @@ export function packSunShadowV2Params(
       f32[base + 7] = 0.0;
     }
   }
+  const dispatchLimit = input.dispatchLimit ?? 65535;
+  if (!Number.isSafeInteger(dispatchLimit) || dispatchLimit < 1 || dispatchLimit > 0xffffffff ||
+      input.maxActiveTiles > dispatchLimit * dispatchLimit * dispatchLimit) {
+    throw new RangeError("SunShadow active tile grid exceeds complete indirect dispatch domain");
+  }
+  const dispatchWord = movBoxesBase + SUN_SHADOW_V2_MAX_MOVING_BOXES * 8;
+  u32[dispatchWord] = dispatchLimit >>> 0;
+  u32[dispatchWord + 1] = 0;
+  u32[dispatchWord + 2] = 0;
+  u32[dispatchWord + 3] = 0;
   return target;
 }
 
@@ -466,6 +479,35 @@ export function computeSunShadowHandoffWeightCpu(
   return t * t * (3 - 2 * t);
 }
 
+// The three mutually exclusive compact lists share one buffer with separate exact counts
+// (opaque, transmissive, SIGMA). SIGMA reuses the opaque payload only after Stage 2.
+// Indirect args are monotonic dimensions and are never themselves a request count.
+export const SUN_SHADOW_COMPACT_LIST_WGSL = /* wgsl */ `
+const SUN_ACTIVE_HEADER_WORDS: u32 = 4u;
+fn sun_compact_append(list: ptr<storage, array<atomic<u32>>, read_write>,
+                      args: ptr<storage, array<atomic<u32>>, read_write>,
+                      countWord: u32, argBase: u32, listBase: u32, capacity: u32,
+                      maxDim: u32, packedTile: u32) {
+  let slot = atomicAdd(&(*list)[countWord], 1u);
+  // One append per producer workgroup and capacity=actual grid; overflow is an
+  // invalid header (consumers check it), rather than silently wrapping identities.
+  if (slot >= capacity) { return; }
+  atomicStore(&(*list)[listBase + slot], packedTile);
+  if (slot < maxDim) {
+    atomicAdd(&(*args)[argBase], 1u);
+  } else if (slot % maxDim == 0u) {
+    let row = slot / maxDim;
+    atomicMax(&(*args)[argBase + 1u], min(row + 1u, maxDim));
+    if (row >= maxDim && row % maxDim == 0u) {
+      atomicMax(&(*args)[argBase + 2u], row / maxDim + 1u);
+    }
+  }
+}
+fn sun_compact_group_index(id: vec3u, extent: vec3u) -> u32 {
+  return id.x + extent.x * (id.y + extent.y * id.z);
+}
+`;
+
 const SUN_SHADOW_V2_COMMON_WGSL = /* wgsl */ `
 struct SunShadowV2Params {
   sun_dir_tan: vec4f,           // xyz = unit dir toward sun, w = tan(sun_angular_radius)
@@ -479,6 +521,7 @@ struct SunShadowV2Params {
   moving_aabb_max: vec4f,       // xyz = world max of moving casters, w = bitcast<f32>(moving_box_count)
   trans_boxes: array<vec4f, ${SUN_SHADOW_V2_MAX_TRANS_BOXES * 2}>,   // [2*i] = min, [2*i+1] = max (solar-cone padded)
   moving_boxes: array<vec4f, ${SUN_SHADOW_V2_MAX_MOVING_BOXES * 2}>, // [2*i] = min, [2*i+1] = max (solar-cone padded)
+  dispatch_limits: vec4u,      // x = actual maxComputeWorkgroupsPerDimension
 }
 
 const SUN_FLAG_CWBVH: u32 = ${SUN_SHADOW_V2_FLAGS.cwbvhActive}u;
@@ -1329,6 +1372,7 @@ ${DEFERRED_OCT_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
 ${SUN_SHADOW_V2_COMMON_WGSL}
+${isSmrt ? SUN_SHADOW_COMPACT_LIST_WGSL : ""}
 ${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
 ${vsmDirectoryWgsl}
 
@@ -1338,7 +1382,7 @@ ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
 @group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
 ${vsmActive && isSmrt ? "@group(0) @binding(4) var<storage, read> vsm_cull_aux: array<u32>;" : ""}
 @group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
-${isSmrt ? "@group(0) @binding(6) var<storage, read_write> active_tiles: array<u32>;\n@group(0) @binding(7) var<storage, read_write> tile_indirect: array<atomic<u32>>;\n@group(0) @binding(9) var<storage, read_write> tile_flags: array<u32>;\n@group(0) @binding(10) var<storage, read_write> tile_evidence: array<SunShadowTileEvidence>;" : ""}
+${isSmrt ? "@group(0) @binding(6) var<storage, read_write> active_tiles: array<atomic<u32>>;\n@group(0) @binding(7) var<storage, read_write> tile_indirect: array<atomic<u32>>;\n@group(0) @binding(9) var<storage, read_write> tile_flags: array<u32>;\n@group(0) @binding(10) var<storage, read_write> tile_evidence: array<SunShadowTileEvidence>;" : ""}
 ${isSmrt ? "" : "@group(0) @binding(8) var direct_out: texture_storage_2d<rgba8unorm, write>;"}
 
 ${group1Wgsl}
@@ -1615,17 +1659,11 @@ fn main(
     if (cb_mask != 0u) {
       let packed = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
       if ((cb_mask & 2u) != 0u) {
-        // Uncertain transmissive-glass tiles append to 2nd half (tile_indirect[4..6]).
-        let tslot = atomicAdd(&tile_indirect[4], 1u);
-        if (tslot < max_tiles) {
-          active_tiles[max_tiles + tslot] = packed;
-        }
+        // Uncertain transmissive-glass tiles append to the second payload.
+        sun_compact_append(&active_tiles, &tile_indirect, 1u, 4u, SUN_ACTIVE_HEADER_WORDS + max_tiles, max_tiles, sun_params.dispatch_limits.x, packed);
       } else {
-        // Uncertain opaque 1-SPP tiles append to 1st half (tile_indirect[0..2], <= 44 VGPR zero-tint!).
-        let slot = atomicAdd(&tile_indirect[0], 1u);
-        if (slot < max_tiles) {
-          active_tiles[slot] = packed;
-        }
+        // Uncertain opaque tiles append to the first payload.
+        sun_compact_append(&active_tiles, &tile_indirect, 0u, 0u, SUN_ACTIVE_HEADER_WORDS, max_tiles, sun_params.dispatch_limits.x, packed);
       }
       if (tidx < max_tiles) {
         out_vf = 3u;
@@ -1767,6 +1805,7 @@ ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 ${DEFERRED_OCT_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${SUN_SHADOW_V2_COMMON_WGSL}
+${SUN_SHADOW_COMPACT_LIST_WGSL}
 ${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
 ${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, true, true, hasAlphaOmm, traceAudit)}
 
@@ -1782,12 +1821,15 @@ ${auditBinding}
 @compute @workgroup_size(64)
 fn main(
   @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(num_workgroups) wg_count: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  let tile_idx_in = ${transmissive ? "sun_params.flags_frame.z + wg_id.x" : "wg_id.x"};
-  if (tile_idx_in >= arrayLength(&active_tiles)) {
-    return;
-  }
+  let compact_idx = sun_compact_group_index(wg_id, wg_count);
+  let eligible = active_tiles[${transmissive ? "1u" : "0u"}];
+  let max_tiles = sun_params.flags_frame.z;
+  if (eligible > max_tiles || compact_idx >= eligible) { return; }
+  let tile_idx_in = SUN_ACTIVE_HEADER_WORDS + ${transmissive ? "max_tiles + compact_idx" : "compact_idx"};
+  if (tile_idx_in >= arrayLength(&active_tiles)) { return; }
   let packed_tile = active_tiles[tile_idx_in];
   let pixel = vec2u((packed_tile & 0xffffu) * 8u + (lid & 7u), (packed_tile >> 16u) * 8u + (lid >> 3u));
   let dims = settings.dimensions.xy;
@@ -2425,6 +2467,7 @@ ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 ${DEFERRED_OCT_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${SUN_SHADOW_V2_COMMON_WGSL}
+${SUN_SHADOW_COMPACT_LIST_WGSL}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var contact_depth: texture_depth_2d;
@@ -2432,7 +2475,7 @@ ${SUN_SHADOW_V2_COMMON_WGSL}
 @group(0) @binding(3) var<storage, read_write> dilated_meta_out: array<u32>;
 @group(0) @binding(4) var<storage, read_write> pyr0_out: array<vec2u>;
 @group(0) @binding(5) var sun_shadow_out: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(6) var<storage, read_write> sigma_active_tiles: array<u32>;
+@group(0) @binding(6) var<storage, read_write> sigma_active_tiles: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> sigma_indirect: array<atomic<u32>>;
 ${tintBinding}
 @group(0) @binding(9) var<uniform> sun_params: SunShadowV2Params;
@@ -2651,13 +2694,8 @@ fn main(
   workgroupBarrier();
 
   if (flat_lid == 0u && atomicLoad(&wg_need_sigma) != 0u) {
-    let slot = atomicAdd(&sigma_indirect[0], 1u);
-    if (slot < arrayLength(&sigma_active_tiles)) {
-      sigma_active_tiles[slot] =
-        (wg_id.x & 0x7fffu) |
-        ((wg_id.y & 0x7fffu) << 15u) |
-        select(0u, 0x80000000u, center_has_tint);
-    }
+    let packed_tile = (wg_id.x & 0x7fffu) | ((wg_id.y & 0x7fffu) << 15u) | select(0u, 0x80000000u, center_has_tint);
+    sun_compact_append(&sigma_active_tiles, &sigma_indirect, 2u, 0u, SUN_ACTIVE_HEADER_WORDS, sun_params.flags_frame.z, sun_params.dispatch_limits.x, packed_tile);
   }
 }
 `;
@@ -2788,6 +2826,7 @@ ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 ${DEFERRED_OCT_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${SUN_SHADOW_V2_COMMON_WGSL}
+${SUN_SHADOW_COMPACT_LIST_WGSL}
 ${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
@@ -2916,12 +2955,15 @@ fn sigma_sample_level(
 @compute @workgroup_size(64)
 fn main(
   @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(num_workgroups) wg_count: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  if (wg_id.x >= arrayLength(&sigma_active_tiles)) {
-    return;
-  }
-  let packed_tile = sigma_active_tiles[wg_id.x];
+  let compact_idx = sun_compact_group_index(wg_id, wg_count);
+  let eligible = sigma_active_tiles[2u];
+  if (eligible > sun_params.flags_frame.z || compact_idx >= eligible) { return; }
+  let tile_idx = SUN_ACTIVE_HEADER_WORDS + compact_idx;
+  if (tile_idx >= arrayLength(&sigma_active_tiles)) { return; }
+  let packed_tile = sigma_active_tiles[tile_idx];
   let tile_has_tint = (packed_tile & 0x80000000u) != 0u;
   let pixel = vec2u(
     (packed_tile & 0x7fffu) * 8u + (lid & 7u),

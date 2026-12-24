@@ -18,6 +18,7 @@ import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import {
   SUN_SHADOW_PYR_DOWN_WGSL,
+  SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS,
   SUN_SHADOW_TILE_EVIDENCE_BYTES,
   SUN_SHADOW_V2_DEFAULT_CONTACT_MAX_DIST_M,
   SUN_SHADOW_V2_DEFAULT_CWBVH_START_M,
@@ -156,8 +157,9 @@ interface PipelineEntry {
   layouts?: readonly GPUBindGroupLayout[];
 }
 
-// Two indirect dispatch structs (R2.11 unified 1-SPP): [0..2]=opaque uncertain, [4..6]=transmissive uncertain.
+// Two indirect dispatch structs: dimensions only. Exact counts live in the shared active tile header.
 const TILE_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
+const ACTIVE_TILE_HEADER_RESET = new Uint32Array(SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS);
 const TRACE_AUDIT_BYTES = 256 * 4;
 const STAGE1_VSM_SMRT_BINDINGS = new Set([2, 4, 8, 9, 10, 12]);
 const STAGE1_VSM_FILTER_BINDINGS = new Set([2, 4, 8, 9, 10, 12, 16]);
@@ -198,6 +200,8 @@ export class SunShadowPass {
   public disableTileEvidence = false;
   public traceAuditEnabled = false;
   public splitSigmaPassForTiming = false;
+  /** Diagnostic lower limit only; production uses the actual device limit. */
+  public dispatchLimitForTesting: number | null = null;
   private destroyed = false;
   private lastUseCwbvh = false;
   private movingInstanceHold = 0;
@@ -246,6 +250,7 @@ export class SunShadowPass {
     tileCount: number;
     tileEvidenceBuffer: GPUBuffer | null;
     rawVisDistBuffer: GPUBuffer | null;
+    activeTilesBuffer: GPUBuffer | null;
     tileIndirectBuffer: GPUBuffer | null;
     sigmaIndirectBuffer: GPUBuffer | null;
     tileFlagsBuffer: GPUBuffer | null;
@@ -260,6 +265,7 @@ export class SunShadowPass {
       tileCount: this.maxActiveTiles,
       tileEvidenceBuffer: this.tileEvidenceBuffer,
       rawVisDistBuffer: this.rawVisDistBuffer,
+      activeTilesBuffer: this.activeTilesBuffer,
       tileIndirectBuffer: this.tileIndirectBuffer,
       sigmaIndirectBuffer: this.sigmaIndirectBuffer,
       tileFlagsBuffer: this.tileFlagsBuffer,
@@ -903,8 +909,8 @@ export class SunShadowPass {
       this.activeTilesBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: "SunShadow/active tiles",
-          size: Math.max(16, this.maxActiveTiles * 8),
-          usage: GPUBufferUsage.STORAGE
+          size: SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS * 4 + this.maxActiveTiles * 8,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
         }),
         "SunShadow/active tiles"
       );
@@ -1078,6 +1084,12 @@ export class SunShadowPass {
   encode(command: GPUCommandContext, inputs: SunShadowEncodeInputs): boolean {
     const w = Math.max(1, inputs.width);
     const h = Math.max(1, inputs.height);
+    const actualLimit = this.device.limits.maxComputeWorkgroupsPerDimension;
+    const dispatchLimit = this.dispatchLimitForTesting ?? actualLimit;
+    if (!Number.isSafeInteger(dispatchLimit) || dispatchLimit < 1 || dispatchLimit > actualLimit ||
+        Math.ceil(w / 8) * Math.ceil(h / 8) > dispatchLimit * dispatchLimit * dispatchLimit) {
+      throw new RangeError("SunShadow active tile grid exceeds complete indirect dispatch domain");
+    }
     const classifyMode: SunShadowClassifyMode = inputs.vsmDebugActive
       ? "debug"
       : inputs.vsmActive && inputs.vsmFilter === "point"
@@ -1433,13 +1445,15 @@ export class SunShadowPass {
         hasAlphaTested,
         hasUnbackedAlpha,
         certAuditForceTrace: this.certAuditForceTrace,
-        disableTileEvidence: this.disableTileEvidence
+        disableTileEvidence: this.disableTileEvidence,
+        dispatchLimit
       },
       this.paramsData
     );
 
     // Upload params & reset indirect tile counters BEFORE opening compute passes (WebGPU rule).
     command.writeBuffer(this.paramsBuffer!, 0, this.paramsData, 0, SUN_SHADOW_V2_PARAMS_BYTES);
+    command.writeBuffer(this.activeTilesBuffer!, 0, ACTIVE_TILE_HEADER_RESET.buffer, 0, ACTIVE_TILE_HEADER_RESET.byteLength);
     command.writeBuffer(this.tileIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 32);
     command.writeBuffer(this.sigmaIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 16);
     if (auditActive && this.traceAuditBuffer !== null) {

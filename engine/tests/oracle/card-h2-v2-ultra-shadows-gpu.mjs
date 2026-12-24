@@ -1,3 +1,4 @@
+import { SUN_SHADOW_COMPACT_LIST_WGSL, SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS } from "../../.test-dist/shaders/lighting/sun_shadow_v2.js";
 /**
  * Card H2 (`V2-H2-Ultra` Shadow Endgame) Real-GPU End-to-End Oracle.
  *
@@ -557,6 +558,139 @@ export async function runCardH2V2UltraShadowsGpu() {
       `End-to-end N=3 SW-OMM must occlude opaque half (<0.25) and transmit transparent half (>0.80) (opaque=${underOmmOpaque.r.toFixed(3)}, transp=${underOmmTransp.r.toFixed(3)})`
     );
 
+
+    // R2.17: actual producer and all real consumers at simulated limit 10.
+    const sunOwner=renderer._sunShadowPass;
+    assert.ok(sunOwner,"R2.17 requires the actual SunShadowPass owner");
+    const lowLimit=10;
+    const readBufferWords=async(buffer,bytes)=>{
+      const rb=renderer.device.createBuffer({size:bytes,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const enc=renderer.device.createCommandEncoder();
+      enc.copyBufferToBuffer(buffer,0,rb,0,bytes);
+      renderer.device.queue.submit([enc.finish()]);await rb.mapAsync(GPUMapMode.READ);
+      const words=Array.from(new Uint32Array(rb.getMappedRange().slice(0)));rb.unmap();rb.destroy();return words;
+    };
+    const expectedArgs=(n,limit)=>{
+      if(n===0)return [0,1,1,0];
+      const rows=Math.ceil(n/limit);
+      return [Math.min(n,limit),Math.min(rows,limit),Math.ceil(rows/limit),0];
+    };
+    const checkActualPass=async(scene,view)=>{
+      await renderer.prepare(scene);assert.equal(await waitForCwbvhReady(view,scene),true);await drawN(view,8);
+      const audit=sunOwner.tileEvidenceAudit;
+      assert.ok(audit.activeTilesBuffer&&audit.tileIndirectBuffer&&audit.sigmaIndirectBuffer&&audit.tileEvidenceBuffer&&audit.rawVisDistBuffer);
+      const list=await readBufferWords(audit.activeTilesBuffer,audit.activeTilesBuffer.size);
+      const tileArgs=await readBufferWords(audit.tileIndirectBuffer,32);
+      const sigmaArgs=await readBufferWords(audit.sigmaIndirectBuffer,16);
+      const evidence=await readBufferWords(audit.tileEvidenceBuffer,audit.tileCount*16);
+      const raw=await readBufferWords(audit.rawVisDistBuffer,audit.width*audit.height*4);
+      const needs=evidence.filter((v,i)=>i%4===0&&(v&(1<<21))!==0).length;
+      const pending=raw.filter(v=>(v&0x80000000)!==0).length;
+      const opaque=list[0],trans=list[1],sigma=list[2];
+      assert.equal(opaque+trans,needs,"Actual compact request count must match tile evidence");
+      assert.deepEqual(tileArgs.slice(0,4),expectedArgs(opaque,lowLimit));
+      assert.deepEqual(tileArgs.slice(4,8),expectedArgs(trans,lowLimit));
+      assert.deepEqual(sigmaArgs,expectedArgs(sigma,lowLimit));
+      assert.equal(pending,0,"Actual inline dispatch must consume every requested lane, including padded tail");
+      const checkIds=(ids,decode,name)=>{
+        const xy=ids.map(decode);
+        assert.ok(xy.every(([x,y])=>x<audit.tilesX&&y<audit.tilesY),name+" tile coordinates");
+        assert.equal(new Set(xy.map(([x,y])=>y*audit.tilesX+x)).size,ids.length,name+" duplicate tiles");
+      };
+      // Sigma reuses opaque payload after Stage 2; independent counts, transmissive
+      // payload and final Sigma payload are still observable in the same frame.
+      checkIds(list.slice(4+audit.tileCount,4+audit.tileCount+trans),v=>[v&65535,v>>>16],"trans");
+      checkIds(list.slice(4,4+sigma),v=>[v&32767,(v>>>15)&32767],"Sigma");
+      return {lowLimit,tiles:audit.tileCount,needs,opaque,trans,sigma,pending,tileArgs,sigmaArgs};
+    };
+    sunOwner.dispatchLimitForTesting=lowLimit;sunOwner.certAuditForceTrace=true;sunOwner.traceAuditEnabled=false;
+    const r217Opaque=await checkActualPass(sceneSun,viewSun);
+    // Gate 4 intentionally removed redSlab to verify teardown; restore the actual caster for this separate diagnostic.
+    sceneGlass.add(redSlab);
+    const r217Trans=await checkActualPass(sceneGlass,viewGlass);
+    sceneGlass.remove(redSlab);
+    assert.ok(r217Opaque.opaque>100,"Opaque real grid must cross the Z plane under limit 10");
+    assert.ok(r217Trans.trans>0,"Actual transmissive compaction must be exercised");
+    assert.ok(r217Opaque.sigma+r217Trans.sigma>0,"Actual Sigma compaction must be exercised");
+    sunOwner.dispatchLimitForTesting=null;sunOwner.certAuditForceTrace=false;
+
+    // Isolated actual shared WGSL helpers. No 4K color buffers, CPU-written indirect
+    // counts, or GPU timing claim; every generated list item is dispatched/read back.
+    const dev=renderer.device,deviceLimit=dev.limits.maxComputeWorkgroupsPerDimension;
+    const boundaryLimit=Math.min(deviceLimit,65535),cap=Math.max(129600,boundaryLimit+1);
+    const storage=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
+    const argsBuf=dev.createBuffer({size:48,usage:storage|GPUBufferUsage.INDIRECT});
+    const listBuf=dev.createBuffer({size:(4+cap*3)*4,usage:storage});
+    const hitsBuf=dev.createBuffer({size:(cap*3+1)*4,usage:storage});
+    const params=dev.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+    const consumeParams=Array.from({length:3},(_,i)=>{
+      const b=dev.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+      dev.queue.writeBuffer(b,0,Uint32Array.of(i,cap,0,0));return b;
+    });
+    const appendCode=SUN_SHADOW_COMPACT_LIST_WGSL+[
+      "@group(0) @binding(0) var<uniform> cfg:vec4u;",
+      "@group(0) @binding(1) var<storage,read_write> items:array<atomic<u32>>;",
+      "@group(0) @binding(2) var<storage,read_write> args:array<atomic<u32>>;",
+      "@compute @workgroup_size(64)",
+      "fn main(@builtin(global_invocation_id) gid:vec3u){",
+      " for(var i=0u;i<3u;i++){if(gid.x<cfg[i]){sun_compact_append(&items,&args,i,i*4u,SUN_ACTIVE_HEADER_WORDS+i*"+cap+"u,"+cap+"u,cfg.w,gid.x);}}",
+      "}"
+    ].join("\n");
+    const consumeCode=SUN_SHADOW_COMPACT_LIST_WGSL+[
+      "@group(0) @binding(0) var<uniform> cfg:vec4u;",
+      "@group(0) @binding(1) var<storage,read> items:array<u32>;",
+      "@group(0) @binding(2) var<storage,read_write> hits:array<atomic<u32>>;",
+      "@compute @workgroup_size(1)",
+      "fn main(@builtin(workgroup_id) id:vec3u,@builtin(num_workgroups) dims:vec3u){",
+      " let i=sun_compact_group_index(id,dims);let count=items[cfg.x];if(i>=count){return;}",
+      " let identity=items[SUN_ACTIVE_HEADER_WORDS+cfg.x*cfg.y+i];",
+      " if(identity>=cfg.y){atomicAdd(&hits[3u*cfg.y],1u);return;}",
+      " atomicAdd(&hits[cfg.x*cfg.y+identity],1u);",
+      "}"
+    ].join("\n");
+    const appendPipe=await dev.createComputePipelineAsync({layout:"auto",compute:{module:dev.createShaderModule({code:appendCode}),entryPoint:"main"}});
+    const consumePipe=await dev.createComputePipelineAsync({layout:"auto",compute:{module:dev.createShaderModule({code:consumeCode}),entryPoint:"main"}});
+    const appendBg=dev.createBindGroup({layout:appendPipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:params}},{binding:1,resource:{buffer:listBuf}},{binding:2,resource:{buffer:argsBuf}}]});
+    const consumeBg=consumeParams.map(b=>dev.createBindGroup({layout:consumePipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:b}},{binding:1,resource:{buffer:listBuf}},{binding:2,resource:{buffer:hitsBuf}}]}));
+    assert.equal(SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS,4);
+    const cases=[
+      {name:"device-boundary",limit:boundaryLimit,counts:[boundaryLimit-1,boundaryLimit,boundaryLimit+1]},
+      {name:"4K actual tile cardinality",limit:boundaryLimit,counts:[129600,129600,129600]},
+      {name:"full to empty",limit:boundaryLimit,counts:[0,0,0]},
+      {name:"simulated limit boundary",limit:10,counts:[9,10,11]},
+      {name:"simulated plane boundary",limit:10,counts:[99,100,101]},
+      {name:"simulated cube and tail",limit:10,counts:[768,1000,999]},
+      {name:"simulated full to empty",limit:10,counts:[0,0,0]}
+    ];
+    const compactControls=[];
+    try {
+      for(const c of cases){
+        dev.queue.writeBuffer(params,0,Uint32Array.of(...c.counts,c.limit));
+        dev.queue.writeBuffer(listBuf,0,new Uint32Array(4));
+        dev.queue.writeBuffer(argsBuf,0,Uint32Array.of(0,1,1,0,0,1,1,0,0,1,1,0));
+        const rb=dev.createBuffer({size:64+hitsBuf.size,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+        const enc=dev.createCommandEncoder();enc.clearBuffer(hitsBuf);
+        const p=enc.beginComputePass();p.setPipeline(appendPipe);p.setBindGroup(0,appendBg);
+        p.dispatchWorkgroups(Math.ceil(Math.max(...c.counts)/64));p.end();
+        const p2=enc.beginComputePass();p2.setPipeline(consumePipe);
+        for(let i=0;i<3;i++){p2.setBindGroup(0,consumeBg[i]);p2.dispatchWorkgroupsIndirect(argsBuf,i*16);}p2.end();
+        enc.copyBufferToBuffer(argsBuf,0,rb,0,48);enc.copyBufferToBuffer(listBuf,0,rb,48,16);
+        enc.copyBufferToBuffer(hitsBuf,0,rb,64,hitsBuf.size);dev.queue.submit([enc.finish()]);await rb.mapAsync(GPUMapMode.READ);
+        const w=new Uint32Array(rb.getMappedRange());const actualArgs=Array.from(w.slice(0,12));const actualCounts=Array.from(w.slice(12,15));
+        let missing=0,duplicates=0,unexpected=0;
+        for(let j=0;j<3;j++)for(let i=0;i<cap;i++){
+          const count=w[16+j*cap+i];
+          if(i<c.counts[j]){if(count===0)missing++;if(count>1)duplicates++;}else if(count!==0)unexpected++;
+        }
+        const invalidIds=w[16+3*cap];rb.unmap();rb.destroy();
+        const row={...c,args:actualArgs,actualCounts,missing,duplicates,unexpected,invalidIds};compactControls.push(row);
+        assert.deepEqual(actualCounts,c.counts,JSON.stringify(row));assert.deepEqual(actualArgs,c.counts.flatMap(n=>expectedArgs(n,c.limit)),JSON.stringify(row));
+        assert.ok(missing===0&&duplicates===0&&unexpected===0&&invalidIds===0,JSON.stringify(row));
+      }
+    }finally{for(const b of [argsBuf,listBuf,hitsBuf,params,...consumeParams])b.destroy();}
+    const r217Result={actual:{opaque:r217Opaque,transmissive:r217Trans},deviceLimit,compactControls,checkedRequestIds:cases.reduce((n,c)=>n+c.counts.reduce((a,b)=>a+b,0),0)};
+    assert.deepEqual(errors,[]);
+
     return {
       ok: true,
       vsmStaticAtlasBytes: staticAtlasBytes,
@@ -576,6 +710,7 @@ export async function runCardH2V2UltraShadowsGpu() {
       glassRbRatio: Number(rbRatio.toFixed(2)),
       sharedShadowVolumeBytesOn: shvBytesOn,
       sharedShadowVolumeBytesOff: shvBytesReleased,
+      r217Result,
       swOmmSkipRate: Number(pineOmm.theoreticalSkipRate.toFixed(4)),
       swOmmOpaqueShadowVis: Number(underOmmOpaque.r.toFixed(3)),
       swOmmTranspLitVis: Number(underOmmTransp.r.toFixed(3)),

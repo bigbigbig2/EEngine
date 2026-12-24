@@ -529,7 +529,12 @@ test("R2.11 Certificate-driven selective sun trace deletes wide dynamic 4-SPP br
   assert.doesNotMatch(s1, /\blit_m_raw\b|\ball_lit\b|tile_indirect\[8\]|tile_indirect\[12\]/);
   assert.match(s1, /wg_r_bounds: array<vec4f, 64>/);
   assert.match(s1, /allow_spatial_empty/);
-  assert.match(s1, /tile_indirect\[4\]/);
+  // R2.17 preserves two separate queues; count headers are independent of indirect dimensions.
+  assert.match(s1, /sun_compact_append\(&active_tiles, &tile_indirect, 0u, 0u, SUN_ACTIVE_HEADER_WORDS/);
+  assert.match(s1, /sun_compact_append\(&active_tiles, &tile_indirect, 1u, 4u, SUN_ACTIVE_HEADER_WORDS \+ max_tiles/);
+  assert.match(s2Prod, /let eligible = active_tiles\[0u\]/);
+  assert.match(s2Prod, /sun_compact_group_index\(wg_id, wg_count\)/);
+  assert.match(s4, /let eligible = sigma_active_tiles\[2u\]/);
 
   // Stage 2: 4-SPP brute force deleted; production has zero trace_audit bindings; cold audit enables exact counters
   assert.doesNotMatch(s2Prod, /SUN_VOGEL|wg_cwbvh_mixed|dyn_4spp_px|trace_audit|shi_audit_/);
