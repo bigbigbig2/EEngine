@@ -376,6 +376,15 @@ export function giSceneIndex(
     }
   }
 
+  // The finite inline continuation stores 32 child slots. The median-split outer
+  // topology cannot add more depth than its binary tree; GPU micro trees add <= 2.
+  // Reject impossible topology before publishing any packed 24-bit node/leaf identity.
+  if (cwbvhNodes.some(node => node.level + 2 >= 32) ||
+      cwbvhNodes.length + cwbvhLeaves.length * 5 >= 0x00ffffff ||
+      cwbvhLeaves.length * 33 >= 0x00ffffff) {
+    throw new RangeError("GI merged geometry exceeds finite packed traversal domain");
+  }
+
   // Pack 80 B Merged-CWBVH-8 nodes (initial conservative quantization; tightened on GPU by gi_cwbvh8_refit_quantize).
   const nodeCount = Math.max(1, cwbvhNodes.length);
   const nodeWords = new Uint32Array(nodeCount * GI_CWBVH8_NODE_WORDS);

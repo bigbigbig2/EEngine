@@ -5,6 +5,7 @@ import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProd
 import {
   GPU_INSTANCE_FLAGS,
   GPU_INSTANCE_RECORD_STRIDE,
+  GPU_INSTANCE_RECORD_OFFSETS,
   packGpuInstanceRecord,
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import {
@@ -34,6 +35,7 @@ import {
   GI_CWBVH8_SHADOW_UNKNOWN,
   giCwbvh8RefractTraceCore8InlineWgsl,
   giCwbvh8RefractTraceInlineWgsl,
+  giCwbvh8ShadowInlineWgsl,
 } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 
@@ -541,6 +543,70 @@ export async function runR202FiniteStackClosestHitGpu(device) {
 
     // --- PART C: Inline :3139 rfr_trace_ray(stackDepth=1) + Core8(stackDepth=1) + Shadow truncation ---
     const baseQuery = res16.query;
+
+    // R2.13 uses the actual inline SHADOW generator, not the closest-hit or standalone oracle.
+    // Restrict the near-later-page rays before all decoy geometry. The only real blocker
+    // lies behind misleading overlapping boxes and in a potentially discarded sibling.
+    const shadowRays = rays.map(r=>r.kind==="near-later-page" ? {...r,tMax:2.0} : {...r});
+    const shadowReference = bruteForceReference(shadowRays,[{ordinal:0,triangles:cpuTriangles}]);
+    assert.ok(shadowReference.slice(0,48).every(r=>r.status===1 && Math.abs(r.distance-1.65)<2e-4),
+      "R2.13 requires 48 rays with the sole near blocker before decoys");
+    const shadowDirectData = new Float32Array(shadowRays.length*8);
+    shadowRays.forEach((r,i)=>shadowDirectData.set([...r.origin,r.tMin,...r.dir,r.tMax],i*8));
+    const shadowDirectRays = mkBuf("R213 actual inline rays",shadowDirectData.byteLength,storage,shadowDirectData);
+    const runActualInlineShadow = async (depth,wantDistance=true,custom={})=>{
+      const activeRays=custom.rays??shadowRays, activeReference=custom.reference??shadowReference;
+      const activeQuery=custom.query??baseQuery, activeBuffer=custom.buffer??shadowDirectRays;
+      const code = `
+${giCwbvh8ShadowInlineWgsl(true,64,1,true,wantDistance,false,true,true,depth)}
+@group(0) @binding(0) var<storage,read> input:array<vec4f>;
+@group(0) @binding(1) var<storage,read_write> output:array<vec4u>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32){
+ if(id.x>=arrayLength(&output)/2u){return;}
+ let ro=input[id.x*2u];let rd=input[id.x*2u+1u];
+ let tr=sh_trace_shadow_ray(ro.xyz,rd.xyz,ro.w,rd.w,7u,lid);
+ output[id.x*2u]=bitcast<vec4u>(tr);
+ output[id.x*2u+1u]=vec4u(shi_audit_tlas,shi_audit_blas,shi_audit_tris,shi_audit_replays);
+}
+`;
+      const pipeline=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code}),entryPoint:"main"}});
+      const output=mkBuf("R213 actual inline result "+depth,activeRays.length*32,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+      const read=mkBuf("R213 actual inline read "+depth,activeRays.length*32,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST);
+      const cmd=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+      const group=activeQuery.encodeInlineShadowGroup(cmd,pipeline.getBindGroupLayout(1),custom.optics ? {optics:custom.optics} : undefined);
+      assert.ok(group,"Actual inline shadow resources must be available");
+      const pass=cmd.gpu_encoder.beginComputePass({label:"R213 original inline shadow narrow stack"});
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:activeBuffer}},{binding:1,resource:{buffer:output}}]}));
+      pass.setBindGroup(1,group);pass.dispatchWorkgroups(Math.ceil(activeRays.length/64));pass.end();
+      cmd.copyBufferToBuffer(output,0,read,0,activeRays.length*32);cmd.finish();await cmd.gpuDone;
+      await read.mapAsync(GPUMapMode.READ);
+      const words=new Uint32Array(read.getMappedRange().slice(0));read.unmap();
+      const floats=new Float32Array(words.buffer);
+      return activeRays.map((r,i)=>({kind:r.kind,ref:activeReference[i],vis:Array.from(floats.slice(i*8,i*8+3)),
+        distance:floats[i*8+3],tlas:words[i*8+4],blas:words[i*8+5],tris:words[i*8+6],replays:words[i*8+7]}));
+    };
+    const shadowNormal=await runActualInlineShadow(6);
+    const shadowNarrow=await runActualInlineShadow(1);
+    const shadowAnyHit=await runActualInlineShadow(1,false);
+    const summarizeActual = (rows,wantDistance=true)=>({rays:rows.length,
+      falseClear:rows.filter(r=>r.ref.status===1&&r.distance>=0&&Math.max(...r.vis)>1e-5).length,
+      falseOcclusion:rows.filter(r=>r.ref.status===0&&r.distance>=0&&Math.min(...r.vis)<0.99999).length,
+      wrongNearest:wantDistance?rows.filter(r=>r.ref.status===1&&r.distance>=0&&Math.max(...r.vis)<=1e-5&&Math.abs(r.distance-r.ref.distance)>2e-4).length:0,
+      soleBlockerFalseClear:rows.filter(r=>r.kind==="near-later-page"&&r.distance>=0&&Math.max(...r.vis)>1e-5).length,
+      unresolvedValid:rows.filter(r=>r.ref.status!==2&&r.distance<0).length,
+      invalidResolved:rows.filter(r=>r.ref.status===2&&r.distance>=0).length,
+      replayed:rows.filter(r=>r.replays>0).length, replayCount:rows.reduce((n,r)=>n+r.replays,0),
+      sample:rows.filter(r=>(r.ref.status!==2&&r.distance<0)||r.ref.status===1&&r.distance>=0&&
+       (Math.max(...r.vis)>1e-5||(wantDistance&&Math.abs(r.distance-r.ref.distance)>2e-4))).slice(0,8)});
+    const r213ActualInline={defaultStack:summarizeActual(shadowNormal),narrowStack:summarizeActual(shadowNarrow),
+      narrowAnyHit:summarizeActual(shadowAnyHit,false)};
+    const checkR213=(name,s)=>assert.ok(s.falseClear===0&&s.falseOcclusion===0&&s.wrongNearest===0&&s.unresolvedValid===0&&s.invalidResolved===0,
+      "R2.13 actual inline shadow fails finite traversal "+name+" "+JSON.stringify(s));
+    for(const [name,summary] of Object.entries(r213ActualInline))checkR213(name,summary);
+    assert.ok(r213ActualInline.narrowStack.replayed>0,"Narrow stack must really invoke finite continuation");
     const inlineCode = /* wgsl */ `
 ${giCwbvh8RefractTraceInlineWgsl(64, 1, true, 1)}
 @group(0) @binding(0) var<storage, read> test_rays: array<vec4f>;
@@ -712,6 +778,80 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     assert.ok(core8Unresolved > 0, "Core8 narrow-stack positive trigger expected unresolved > 0");
     assert.ok(shadowUnknownCount > 0, "Shadow trace with blasSteps limit=1 must set GI_CWBVH8_SHADOW_UNKNOWN!");
 
+    // Existing Part C deliberately set BLAS fast-work limit=1. This actual inline variant
+    // must finish the real rays by replay, not reset the request to transparent or black.
+    const shadowStepLimit=await runActualInlineShadow(6);
+    r213ActualInline.fastStepLimitOne=summarizeActual(shadowStepLimit);
+    checkR213("fast step limit 1",r213ActualInline.fastStepLimitOne);
+    assert.ok(r213ActualInline.fastStepLimitOne.replayed>0,"Forced finite work limit must actually continue");
+    r213ActualInline.rawRows={defaultStack:shadowNormal,narrowStack:shadowNarrow,narrowAnyHit:shadowAnyHit,fastStepLimitOne:shadowStepLimit};
+
+    // The same real multi-page BLAS, now a tinted transmissive instance. Exact CPU
+    // entry/exit distances and the published two-interface Fresnel+Beer model provide
+    // a reference; a replay must not multiply a tentative per-instance slab twice.
+    const beforeFlags=new DataView(sourceBytes.buffer).getUint32(GPU_INSTANCE_RECORD_OFFSETS.flags,true);
+    device.queue.writeBuffer(source.sourceSnapshot,GPU_INSTANCE_RECORD_OFFSETS.flags,Uint32Array.of(beforeFlags|GPU_INSTANCE_FLAGS.Transparent));
+    baseQuery.invalidateTopLevel();
+    const sigmaA=[0.15,0.55,0.8];
+    const glassBytes=new ArrayBuffer(12*48);const gf=new Float32Array(glassBytes),gu=new Uint32Array(glassBytes);
+    gf.set([...sigmaA,1.5,0.01],11*12);gu[11*12+5]=0xffffffff;
+    const glassOptics=mkBuf("R213 actual colored optics",glassBytes.byteLength,storage,new Uint8Array(glassBytes));
+    const colorRef=shadowRays.map((ray,i)=>{
+      if(ray.invalid)return {status:2,distance:0,vis:null};
+      let near=Infinity,far=-Infinity;
+      for(const tri of cpuTriangles){const v=cpuRayTri(ray.origin,ray.dir,ray.tMin,ray.tMax,tri);if(v!==null){near=Math.min(near,v);far=Math.max(far,v);}}
+      if(!Number.isFinite(near))return {status:0,distance:ray.tMax,vis:[1,1,1]};
+      assert.ok(Math.abs(near-shadowReference[i].distance)<2e-4,"Independent closest trace must agree");
+      return {status:1,distance:near,exit:far,vis:sigmaA.map(sig=>Math.exp(-sig*Math.max(0.01,far-near))*0.96*0.96)};
+    });
+    device.queue.writeBuffer(baseQuery.topLevelCandidates.limits,0,Uint32Array.of(1,256,768,1));
+    const colorDefault=await runActualInlineShadow(6,true,{reference:colorRef,optics:glassOptics});
+    const colorNarrow=await runActualInlineShadow(1,true,{reference:colorRef,optics:glassOptics});
+    device.queue.writeBuffer(baseQuery.topLevelCandidates.limits,0,Uint32Array.of(1,1,768,1));
+    const colorStep=await runActualInlineShadow(6,true,{reference:colorRef,optics:glassOptics});
+    const colorSummary=rows=>{let maxRgbError=0,maxNearError=0,incorrect=0;for(const sample of rows){
+      if(sample.ref.status===2){if(sample.distance>=0)incorrect++;continue;}
+      if(sample.distance<0){incorrect++;continue;}
+      maxRgbError=Math.max(maxRgbError,...sample.vis.map((v,i)=>Math.abs(v-sample.ref.vis[i])));
+      if(sample.ref.status===1)maxNearError=Math.max(maxNearError,Math.abs(sample.distance-sample.ref.distance));
+    }return {rays:rows.length,incorrect,maxRgbError,maxNearError,replayed:rows.filter(r=>r.replays>0).length};};
+    r213ActualInline.colored={defaultStack:colorSummary(colorDefault),narrowStack:colorSummary(colorNarrow),fastStepLimitOne:colorSummary(colorStep)};
+    for(const [name,summary] of Object.entries(r213ActualInline.colored))
+      assert.ok(summary.incorrect===0&&summary.maxRgbError<=5e-4&&summary.maxNearError<=2e-4,"R2.13 replay tint mismatch "+name+JSON.stringify(summary));
+    assert.ok(r213ActualInline.colored.narrowStack.replayed>0&&r213ActualInline.colored.fastStepLimitOne.replayed>0,"Color control must exercise actual continuation");
+    r213ActualInline.coloredRows={defaultStack:colorDefault,narrowStack:colorNarrow,fastStepLimitOne:colorStep};
+    device.queue.writeBuffer(source.sourceSnapshot,GPU_INSTANCE_RECORD_OFFSETS.flags,Uint32Array.of(beforeFlags));
+
+    // A real >1024-node TLAS search, with 1300 instances sharing exactly the same BLAS.
+    // All broad conservative AABBs intersect. Decoys are rigidly displaced +100m;
+    // only the final real instance can intersect the 2m segment (no geometry replication).
+    const manyCount=1300, manyBytes=new Uint8Array(manyCount*GPU_INSTANCE_RECORD_STRIDE), lineageData=new Uint32Array(manyCount*4);
+    for(let i=0;i<manyCount;i++){
+      const dx=i===manyCount-1?0:100;const mat=new Float32Array(identityMat);mat[12]=dx;
+      manyBytes.set(packGpuInstanceRecord({geometryRecordIndex:lease.assetReferenceBegin,geometryGeneration:lease.productGeneration,
+        productTableSlot:lease.productTableSlot,instanceLifetimeGeneration:1,materialHandle:11,flags:beforeFlags,debugId:i+1,
+        boundsSphere:[55.7-dx,-1.5,0,60],boundsMin:[0.1-dx,-5.6,-2.1],boundsMax:[111.3-dx,2.1,2.1],
+        currentObjectToWorld:mat,previousObjectToWorld:mat}),i*GPU_INSTANCE_RECORD_STRIDE);
+      lineageData.set([i+1,1,0,1],i*4);
+    }
+    const manySource={sourceSnapshot:mkBuf("R213 TLAS source",manyBytes.byteLength,storage,manyBytes),count:manyCount,
+      records:mkBuf("R213 TLAS affine",manyCount*128,storage),bounds:mkBuf("R213 TLAS bounds",manyCount*32,storage)};
+    const manyLineage=mkBuf("R213 TLAS lineage",lineageData.byteLength,storage,lineageData);
+    const manyGroup=device.createBindGroup({layout:trPipe.getBindGroupLayout(0),entries:[manySource.sourceSnapshot,manyLineage,manySource.records,manySource.bounds].map((buffer,binding)=>({binding,resource:{buffer}}))});
+    const manyCmd=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    const manyPass=manyCmd.gpu_encoder.beginComputePass({label:"R213 TLAS transforms"});manyPass.setPipeline(trPipe);manyPass.setBindGroup(0,manyGroup);
+    manyPass.dispatchWorkgroups(Math.ceil(manyCount/128));manyPass.end();manyCmd.finish();await manyCmd.gpuDone;
+    const manyQuery=await GiSceneQuery.create(device,manySource,[lease],12*1024*1024,undefined,undefined,true,true,undefined,"WorldSceneQuery",true,{stackDepth:16,maxWaves:8});
+    queries.push(manyQuery);
+    const manyRay={origin:[12,0.5,0.5],dir:[-1,0,0],tMin:0.01,tMax:2,kind:"TLAS >1024 unique blocker"};
+    const manyRef=bruteForceReference([manyRay],[{ordinal:manyCount-1,triangles:cpuTriangles}]);
+    assert.equal(manyRef[0].status,1,"Large TLAS control needs real unique blocker");
+    const manyRaysBuf=mkBuf("R213 TLAS sole ray",32,storage,Float32Array.of(...manyRay.origin,manyRay.tMin,...manyRay.dir,manyRay.tMax));
+    const largeTlas=await runActualInlineShadow(6,true,{query:manyQuery,rays:[manyRay],reference:manyRef,buffer:manyRaysBuf});
+    r213ActualInline.largeTlas={instanceCount:manyCount,actual:largeTlas[0]};
+    assert.ok(largeTlas[0].tlas>1024&&largeTlas[0].distance>=0&&Math.max(...largeTlas[0].vis)<=1e-5&&
+      Math.abs(largeTlas[0].distance-manyRef[0].distance)<=2e-4,"R2.13 large TLAS not complete: "+JSON.stringify(r213ActualInline.largeTlas));
+
     return {
       passed: true,
       triangleCount: cpuTriangles.length,
@@ -755,6 +895,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         noSpillOverflow: negNoSpill.conservation.totalOverflow,
         noSpillExplicitUnresolved: negNoSpill.conservation.totalExplicitUnresolved,
       },
+      r213ActualInline,
       inlinePartC: {
         inlineUnresolved,
         inlineFalseFarHits,

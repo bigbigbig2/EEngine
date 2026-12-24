@@ -2305,8 +2305,12 @@ export function giCwbvh8ShadowInlineWgsl(
   wantHitDist = true,
   hasBackBias = true,
   hasAlphaOmm = true,
-  auditCounters = false
+  auditCounters = false,
+  stackDepth = GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH
 ): string {
+  const effectiveStackDepth = Math.max(1, Math.min(64, Math.floor(stackDepth)));
+  const fullyBlocked = transmissive ? "all(transmittance == vec3f(0.0))" : "transmittance == 0.0";
+  const zeroTransmittance = transmissive ? "vec3f(0.0)" : "0.0";
   // Turing-optimal 2.00 KiB LDS layout for opaque (`6 * 64 * 4 = 1536 B` stack + `2 * 64 * 4 = 512 B` TLAS ctx):
   //   0: tlasNode (bits 0..19) | topSteps (bits 20..31)
   //   1: tlasBitstack
@@ -2403,9 +2407,7 @@ fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
           // 2-interface transmission weight trWeight^2 matches Principled BSDF (entry trWeight * exit trWeight; 1^2 = 1 for pure glass).
           transmittance *= surfAlbedo * beer * (tF0 * tF1 * trWeight * trWeight * roughPass);
         }
-        if (max(transmittance.r, max(transmittance.g, transmittance.b)) <= 1.0e-4) {
-          return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "bestHitDist" : "0.0"});
-        }
+        ${wantHitDist ? "" : "if (all(transmittance == vec3f(0.0))) { return vec4f(0.0); }"}
       }`
     : "";
 
@@ -2435,13 +2437,16 @@ struct GiCwbvh8ShadowOptics {
 
 ${hasAlphaOmm ? swOmmEvalTriN3ForBufferWgsl("shi_omm_words", "shi_omm_eval_n3") : ""}
 
-var<workgroup> wg_shi_stack: array<u32, ${wgSize * GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}>;
+var<workgroup> wg_shi_stack: array<u32, ${wgSize * effectiveStackDepth}>;
 var<workgroup> wg_shi_ctx: array<u32, ${wgSize * ctxSlots}>;${
     auditCounters
       ? `
 var<private> shi_audit_tlas: u32 = 0u;
 var<private> shi_audit_blas: u32 = 0u;
-var<private> shi_audit_tris: u32 = 0u;`
+var<private> shi_audit_tris: u32 = 0u;
+var<private> shi_audit_replays: u32 = 0u;
+var<private> shi_audit_replay_slots: u32 = 0u;
+var<private> shi_audit_replay_walks: u32 = 0u;`
       : ""
   }
 ${fresnelHelper}
@@ -2512,6 +2517,124 @@ fn shi_intersect_tri(
   return vec4f(t, clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0), 1.0);
 }
 
+
+/* Rare finite continuation: deterministic path replay rather than a larger LDS stack.
+ * CPU outer BLAS builds a median-split tree and then collapses it to 8-wide nodes. The
+ * optional per-cluster micro tree adds at most two edges. A 32-slot cursor represents
+ * each actual descent (4 bits/slot, 16 B private), with an explicit limit check.
+ * The cursor scans each slot once, and reconstructs an ancestor from the exact path
+ * only on ascent. No additional GPU buffer, cache, submission or geometry owner. */
+const SHI_REPLAY_END: u32 = 0xfffffffeu;
+const SHI_REPLAY_UNRESOLVED: u32 = 0xffffffffu;
+const SHI_PATH_CAPACITY: u32 = 32u;
+struct ShiReplayCursor {
+  path: vec4u,
+  depth: u32,
+  node: u32,
+  slot: u32,
+  remaining: u32,
+}
+fn shi_path_read(path: vec4u, depth: u32) -> u32 {
+  return (path[depth >> 3u] >> ((depth & 7u) * 4u)) & 7u;
+}
+fn shi_path_write(path: vec4u, depth: u32, slot: u32) -> vec4u {
+  var p = path;
+  let word = depth >> 3u;
+  let shift = (depth & 7u) * 4u;
+  p[word] = (p[word] & ~(0xfu << shift)) | ((slot & 7u) << shift);
+  return p;
+}
+fn shi_node_slot_meta(node: GiCwbvh8Node, slot: u32) -> u32 {
+  return (node.base_meta[2u + (slot >> 2u)] >> ((slot & 3u) * 8u)) & 0xffu;
+}
+fn shi_replay_child(nodeIdx: u32, slot: u32) -> u32 {
+  if (nodeIdx >= arrayLength(&shi_cwbvh8_nodes) || slot >= 8u) { return SHI_REPLAY_UNRESOLVED; }
+  let node = shi_cwbvh8_nodes[nodeIdx];
+  let slotMeta = shi_node_slot_meta(node, slot);
+  if (slotMeta == 0u) { return SHI_REPLAY_UNRESOLVED; }
+  let off = slotMeta & 0x1fu;
+  if ((slotMeta & ${GI_CWBVH8_META_INTERNAL_BIT}u) != 0u) {
+    return (node.base_meta.x & 0x00ffffffu) + off;
+  }
+  let leafIdx = (node.base_meta.y & 0x00ffffffu) + off;
+  if (leafIdx >= arrayLength(&shi_cwbvh8_leaves)) { return SHI_REPLAY_UNRESOLVED; }
+  let count = shi_cwbvh8_leaves[leafIdx].triCount;
+  if ((count & 0x80000000u) == 0u) { return SHI_REPLAY_UNRESOLVED; }
+  return count & 0x00ffffffu;
+}
+fn shi_replay_ancestor(root: u32, path: vec4u, depth: u32) -> u32 {
+  var n = root;
+  for (var d = 0u; d < depth; d++) {${auditCounters ? "\n    shi_audit_replay_walks += 1u;" : ""}
+    n = shi_replay_child(n, shi_path_read(path, d));
+    if (n >= arrayLength(&shi_cwbvh8_nodes)) { return SHI_REPLAY_UNRESOLVED; }
+  }
+  return n;
+}
+fn shi_replay_slot_hit(node: GiCwbvh8Node, slot: u32, localOrigin: vec3f, localInvDir: vec3f, bounds: vec2f) -> bool {
+  let p_e = node.p_e_imask;
+  let o = (bitcast<vec3f>(p_e.xyz) - localOrigin) * localInvDir;
+  let step = vec3f(
+    bitcast<f32>((p_e.w & 0xffu) << 23u),
+    bitcast<f32>(((p_e.w >> 8u) & 0xffu) << 23u),
+    bitcast<f32>(((p_e.w >> 16u) & 0xffu) << 23u)) * localInvDir;
+  let half = slot >> 2u;
+  let shift = (slot & 3u) * 8u;
+  let lo = vec3f(f32((node.q_x[half] >> shift) & 0xffu), f32((node.q_y[half] >> shift) & 0xffu), f32((node.q_z[half] >> shift) & 0xffu));
+  let hi = vec3f(f32((node.q_x[half+2u] >> shift) & 0xffu), f32((node.q_y[half+2u] >> shift) & 0xffu), f32((node.q_z[half+2u] >> shift) & 0xffu));
+  let neg = step < vec3f(0.0);
+  let sn = select(lo, hi, neg) * step + o;
+  let sf = select(hi, lo, neg) * step + o;
+  let near = max(bounds.x, max(sn.x, max(sn.y, sn.z)));
+  let far = min(bounds.y, min(sf.x, min(sf.y, sf.z))) * 1.00000024;
+  return near <= far;
+}
+fn shi_replay_next_leaf(cursor: ptr<function, ShiReplayCursor>, root: u32, localOrigin: vec3f, localInvDir: vec3f, bounds: vec2f) -> u32 {
+  // Every visited node has eight candidate slots plus one ascent. Invalid cyclic,
+  // missing or excessively deep topology is unresolved, not a forged clear ray.
+  loop {
+    if ((*cursor).remaining == 0u || (*cursor).node >= arrayLength(&shi_cwbvh8_nodes)) {
+      return SHI_REPLAY_UNRESOLVED;
+    }
+    (*cursor).remaining -= 1u;
+    if ((*cursor).slot >= 8u) {
+      if ((*cursor).depth == 0u) { return SHI_REPLAY_END; }
+      (*cursor).depth -= 1u;
+      let slot = shi_path_read((*cursor).path, (*cursor).depth);
+      (*cursor).node = shi_replay_ancestor(root, (*cursor).path, (*cursor).depth);
+      (*cursor).slot = slot + 1u;
+      continue;
+    }
+    let slot = (*cursor).slot;
+    (*cursor).slot += 1u;${auditCounters ? "\n    shi_audit_replay_slots += 1u;\n    if (slot == 0u) { shi_audit_blas += 1u; }" : ""}
+    let node = shi_cwbvh8_nodes[(*cursor).node];
+    let slotMeta = shi_node_slot_meta(node, slot);
+    if (slotMeta == 0u || !shi_replay_slot_hit(node, slot, localOrigin, localInvDir, bounds)) { continue; }
+    let off = slotMeta & 0x1fu;
+    var child: u32;
+    if ((slotMeta & ${GI_CWBVH8_META_INTERNAL_BIT}u) != 0u) {
+      child = (node.base_meta.x & 0x00ffffffu) + off;
+    } else {
+      let leafIdx = (node.base_meta.y & 0x00ffffffu) + off;
+      if (leafIdx >= arrayLength(&shi_cwbvh8_leaves)) { return SHI_REPLAY_UNRESOLVED; }
+      let count = shi_cwbvh8_leaves[leafIdx].triCount;
+      if ((count & 0x80000000u) == 0u) { return leafIdx; }
+      child = count & 0x00ffffffu;
+    }
+    if ((*cursor).depth >= SHI_PATH_CAPACITY || child >= arrayLength(&shi_cwbvh8_nodes)) {
+      return SHI_REPLAY_UNRESOLVED;
+    }
+    (*cursor).path = shi_path_write((*cursor).path, (*cursor).depth, slot);
+    (*cursor).depth += 1u;
+    (*cursor).node = child;
+    (*cursor).slot = 0u;
+  }
+  return SHI_REPLAY_UNRESOLVED;
+}
+fn shi_unresolved_visibility() -> vec4f {
+  // Negative distance is a dedicated unresolved token, never a valid visibility.
+  return vec4f(0.0, 0.0, 0.0, -1.0);
+}
+
 fn sh_trace_shadow_ray(
   rayOrigin: vec3f,
   rayDir: vec3f,
@@ -2521,17 +2644,24 @@ fn sh_trace_shadow_ray(
   lid: u32
 ) -> vec4f {
   let tMin = max(tMinIn, 0.0);
-  let tMax = max(tMin, tMaxIn);${
+  let tMax = tMaxIn;${
     auditCounters
       ? `
   shi_audit_tlas = 0u;
   shi_audit_blas = 0u;
-  shi_audit_tris = 0u;`
+  shi_audit_tris = 0u;
+  shi_audit_replays = 0u;
+  shi_audit_replay_slots = 0u;
+  shi_audit_replay_walks = 0u;`
       : ""
   }
-  if (!gi_cwbvh8_finite(tMax) || tMax <= tMin || all(rayDir == vec3f(0.0)) || shi_limits.w == 0u) {
-    return vec4f(1.0, 1.0, 1.0, 65000.0);
-  }
+  if (!gi_cwbvh8_finite(tMinIn) || !gi_cwbvh8_finite(tMax) || tMinIn < 0.0 || tMax < tMin ||
+      all(rayDir == vec3f(0.0))) { return shi_unresolved_visibility(); }
+  if (tMax == tMin || shi_limits.x == 0u) { return vec4f(1.0, 1.0, 1.0, 65000.0); }
+  if (shi_limits.w == 0u || shi_limits.w > arrayLength(&shi_top) / 2u) { return shi_unresolved_visibility(); }
+  // A complete heap has precisely 2*leafCount-1 visitable nodes. No 1024-node
+  // correctness cap: exhausting this structural budget while still pending is invalid.
+  var remainingTop = shi_limits.w * 2u - 1u;
   let origin = ${hasBackBias ? "rayOrigin + select(vec3f(0.0), -normalG * backBiasM, dot(rayDir, normalG) < 0.0)" : "rayOrigin"};
   // Respect caller's exact rayMask (e.g. SunShadow clears bit 2 when sun_ray_hits_trans_aabb == false so opaque
   // shadow rays never descend into transparent TLAS subtrees or load shi_optics).
@@ -2565,8 +2695,29 @@ fn sh_trace_shadow_ray(
   var sp = 0u;
   var blasSteps = 0u;
   var runLoop = true;
+  var replayActive = false;
+  var replayRequested = false;
+  var instanceRoot = 0u;
+  var replayCursor: ShiReplayCursor;
+  ${transmissive ? "var instanceStartTrans = vec3f(1.0);" : "var instanceStartTrans = 1.0;"}
+  ${wantHitDist ? "var instanceStartBest = 65000.0;" : ""}
+  var instanceStartMax = 0.0;
 
   while (runLoop) {
+    if (replayRequested) {${auditCounters ? "\n      shi_audit_replays += 1u;" : ""}
+      // Roll back only this instance's tentative optical contribution. Already
+      // completed instances stay committed. Replay the entire same instance once
+      // using the ordered finite cursor, so no partial opacity is counted twice.
+      replayRequested = false;
+      replayActive = true;
+      transmittance = instanceStartTrans;
+      ${wantHitDist ? "bestHitDist = instanceStartBest;" : ""}
+      bBounds.y = instanceStartMax;
+      replayCursor = ShiReplayCursor(vec4u(0u), 0u, instanceRoot, 0u, arrayLength(&shi_cwbvh8_nodes) * 9u + 1u);
+      triGroup = 0u;
+      nodeGroup = 0u;
+      sp = 0u;${glassInit}
+    }
     if (!inBlas) {
       // Compute worldInvDir/worldOriginInv strictly inside TLAS scope (-6 VGPRs across hot BLAS/triangle inner loop).
       let safeWorldDir = select(
@@ -2576,26 +2727,23 @@ fn sh_trace_shadow_ray(
       );
       let worldInvDir = vec3f(1.0) / safeWorldDir;
       let worldOriginInv = origin * worldInvDir;
-      let topLimit = clamp(shi_limits.w * 2u, 128u, 1024u);
+      let topTMax = ${wantHitDist ? `select(tMax, min(tMax, bestHitDist), ${fullyBlocked})` : "tMax"};
       let packed0 = wg_shi_ctx[lid];
       var tlasNode = packed0 & 0x000fffffu;
-      var topSteps = packed0 >> 20u;
       var tlasBitstack = wg_shi_ctx[${wgSize}u + lid];
       // Tight register-resident TLAS loop (0 LDS reads/writes per TLAS node; saves/restores
       // context to wg_shi_ctx ONLY when entering a BLAS so BLAS VGPR budget stays minimal).
       loop {
-        if (topSteps >= topLimit) {
-          runLoop = false;
-          break;
-        }
-        topSteps++;${auditCounters ? "\n        shi_audit_tlas += 1u;" : ""}
+        if (remainingTop == 0u || tlasNode >= arrayLength(&shi_top)) { return shi_unresolved_visibility(); }
+        remainingTop -= 1u;${auditCounters ? "\n        shi_audit_tlas += 1u;" : ""}
         var descend = false;
         let topN = shi_top[tlasNode];
         if ((topN.occupied & 8u) != 0u && (topN.occupied & shOccMask) != 0u) {
           if (tlasNode >= shi_limits.w) {
-            let worldBox = shi_box_span_inv(worldOriginInv, worldInvDir, topN.low, topN.high, vec2f(tMin, tMax));
+            let worldBox = shi_box_span_inv(worldOriginInv, worldInvDir, topN.low, topN.high, vec2f(tMin, topTMax));
             if (worldBox.x <= worldBox.y) {
               let ordinal = topN.instance;
+              if (ordinal >= arrayLength(&shi_instances) || ordinal >= arrayLength(&shi_instance_cwbvh) || ordinal >= arrayLength(&shi_transforms)) { return shi_unresolved_visibility(); }
               let srcFlags = shi_instances[ordinal].flags;
               var isTransparent = (srcFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
               ${
@@ -2638,7 +2786,11 @@ fn sh_trace_shadow_ray(
                   (effMask & instClassMask) != 0u) {
                 let rootNode = shi_instance_cwbvh[ordinal].x;
                 let trMaskFlags = shi_transforms[ordinal].shardGenerationMaskFlags;
-                if (rootNode < 0xfffffffeu && trMaskFlags[2] != 0u && (trMaskFlags[3] & 0x80000000u) == 0u) {
+                if (rootNode == 0xffffffffu || trMaskFlags[2] == 0u || (trMaskFlags[3] & 0x80000000u) != 0u) {
+                  return shi_unresolved_visibility();
+                }
+                if (rootNode != 0xfffffffeu) {
+                  if (rootNode >= arrayLength(&shi_cwbvh8_nodes)) { return shi_unresolved_visibility(); }
                   let r0 = vec4f(shi_transforms[ordinal].worldToObject[0], shi_transforms[ordinal].worldToObject[4], shi_transforms[ordinal].worldToObject[8], shi_transforms[ordinal].worldToObject[3]);
                   localOrigin.x = dot(r0.xyz, origin) + r0.w;
                   localDir.x = dot(r0.xyz, rayDir);
@@ -2649,6 +2801,11 @@ fn sh_trace_shadow_ray(
                   localOrigin.z = dot(r2.xyz, origin) + r2.w;
                   localDir.z = dot(r2.xyz, rayDir);
                   bBounds = worldBox;
+                  instanceRoot = rootNode;
+                  instanceStartTrans = transmittance;
+                  ${wantHitDist ? "instanceStartBest = bestHitDist;" : ""}
+                  instanceStartMax = bBounds.y;
+                  replayActive = false;
                   instPacked = (ordinal & 0x0fffffffu) | (instClassMask << 28u);${glassInit}
                   let safeDir = select(
                     localDir,
@@ -2660,7 +2817,7 @@ fn sh_trace_shadow_ray(
                   triGroup = 0u;
                   sp = 0u;
                   blasSteps = 0u;
-                  wg_shi_ctx[lid] = (topSteps << 20u) | (tlasNode & 0x000fffffu);
+                  wg_shi_ctx[lid] = tlasNode & 0x000fffffu;
                   wg_shi_ctx[${wgSize}u + lid] = tlasBitstack;
                   inBlas = true;
                   break;
@@ -2670,8 +2827,8 @@ fn sh_trace_shadow_ray(
           } else {
             let li = tlasNode * 2u;
             let ri = li + 1u;
-            let ls = shi_top_span_inv(worldOriginInv, worldInvDir, vec2f(tMin, tMax), li, shOccMask);
-            let rs = shi_top_span_inv(worldOriginInv, worldInvDir, vec2f(tMin, tMax), ri, shOccMask);
+            let ls = shi_top_span_inv(worldOriginInv, worldInvDir, vec2f(tMin, topTMax), li, shOccMask);
+            let rs = shi_top_span_inv(worldOriginInv, worldInvDir, vec2f(tMin, topTMax), ri, shOccMask);
             let hl = ls.x <= ls.y;
             let hr = rs.x <= rs.y;
             if (hl && hr) {
@@ -2695,16 +2852,28 @@ fn sh_trace_shadow_ray(
           tlasBitstack = (tlasBitstack >> tz) ^ 1u;
         }
       }
-    } else if (triGroup >= 0x01000000u) {
-      let shLeafBase = triGroup & 0x00ffffffu;
-      let lMask = triGroup >> 24u;
-      let lb = countTrailingZeros(lMask);
-      triGroup = shLeafBase | ((lMask & ~(1u << lb)) << 24u);
-
-      let leaf = shi_cwbvh8_leaves[shLeafBase + lb];
+    } else if (replayActive || triGroup >= 0x01000000u) {
+      var leafIdx: u32;
+      if (replayActive) {
+        leafIdx = shi_replay_next_leaf(&replayCursor, instanceRoot, localOrigin, localInvDir, bBounds);
+        if (leafIdx == SHI_REPLAY_END) {
+          replayActive = false;
+          continue;
+        }
+        if (leafIdx == SHI_REPLAY_UNRESOLVED) { return shi_unresolved_visibility(); }
+      } else {
+        let shLeafBase = triGroup & 0x00ffffffu;
+        let lMask = triGroup >> 24u;
+        let lb = countTrailingZeros(lMask);
+        triGroup = shLeafBase | ((lMask & ~(1u << lb)) << 24u);
+        leafIdx = shLeafBase + lb;
+      }
+      if (leafIdx >= arrayLength(&shi_cwbvh8_leaves)) { return shi_unresolved_visibility(); }
+      let leaf = shi_cwbvh8_leaves[leafIdx];
       if ((leaf.triCount & 0x80000000u) != 0u) {
         let subRoot = leaf.triCount & 0x00ffffffu;
-        if (nodeGroup >= 0x01000000u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
+        if (nodeGroup >= 0x01000000u) {
+          if (sp >= ${effectiveStackDepth}u) { replayRequested = true; continue; }
           wg_shi_stack[sp * ${wgSize}u + lid] = nodeGroup;
           sp++;
         }
@@ -2714,6 +2883,7 @@ fn sh_trace_shadow_ray(
       let ordinal = instPacked & 0x0fffffffu;
       let instClassMask = instPacked >> 28u;
 
+      if (leaf.firstTri > arrayLength(&shi_cwbvh8_tris) || leaf.triCount > arrayLength(&shi_cwbvh8_tris) - leaf.firstTri) { return shi_unresolved_visibility(); }
       for (var ci = 0u; ci < leaf.triCount; ci++) {${auditCounters ? "\n        shi_audit_tris += 1u;" : ""}
         let triIdx = leaf.firstTri + ci;
         let v0 = vec3f(shi_cwbvh8_tris[triIdx].v0x, shi_cwbvh8_tris[triIdx].v0y, shi_cwbvh8_tris[triIdx].v0z);
@@ -2724,7 +2894,12 @@ fn sh_trace_shadow_ray(
           continue;
         }
         if (instClassMask == ${GI_CWBVH8_MASK_OPAQUE}u) {
-          return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "min(bestHitDist, h.x)" : "0.0"});
+          ${wantHitDist
+            ? `bestHitDist = min(bestHitDist, h.x);
+          transmittance = ${zeroTransmittance};
+          bBounds.y = min(bBounds.y, bestHitDist);
+          continue;`
+            : "return vec4f(0.0);"}
         }${
           hasAlphaOmm
             ? `
@@ -2749,14 +2924,17 @@ fn sh_trace_shadow_ray(
             continue;
           }
           if (ommState == 1u) {
-            return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "min(bestHitDist, h.x)" : "0.0"});
+            ${wantHitDist
+              ? `bestHitDist = min(bestHitDist, h.x);
+            transmittance = ${zeroTransmittance};
+            bBounds.y = min(bBounds.y, bestHitDist);
+            continue;`
+              : "return vec4f(0.0);"}
           }
           // Unknown OMM sub-triangle uses its baked majority-coverage hint (2=UnknownTransparent -> 75% T, 3=UnknownOpaque -> 25% T) without VT stall.
           ${wantHitDist ? "bestHitDist = min(bestHitDist, h.x);" : ""}
           transmittance *= select(0.25, 0.75, ommState == 2u);
-          if (${transmissive ? "max(transmittance.r, max(transmittance.g, transmittance.b)) <= 0.05" : "transmittance <= 0.05"}) {
-            return vec4f(0.0, 0.0, 0.0, ${wantHitDist ? "bestHitDist" : "0.0"});
-          }
+          ${wantHitDist ? "" : `if (${fullyBlocked}) { return vec4f(0.0); }`}
           continue;
         }`
             : ""
@@ -2764,8 +2942,7 @@ fn sh_trace_shadow_ray(
       }
     } else if (nodeGroup >= 0x01000000u) {
       if (blasSteps >= shi_limits.y) {
-        nodeGroup = 0u;
-        sp = 0u;
+        replayRequested = true;
         continue;
       }
       blasSteps++;${auditCounters ? "\n      shi_audit_blas += 1u;" : ""}
@@ -2774,11 +2951,13 @@ fn sh_trace_shadow_ray(
       let nMask = nodeGroup >> 24u;
       let nb = countTrailingZeros(nMask);
       let remN = nMask & ~(1u << nb);
-      if (remN != 0u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
+      if (remN != 0u) {
+        if (sp >= ${effectiveStackDepth}u) { replayRequested = true; continue; }
         wg_shi_stack[sp * ${wgSize}u + lid] = baseN | (remN << 24u);
         sp++;
       }
       let curNode = baseN + nb;
+      if (curNode >= arrayLength(&shi_cwbvh8_nodes)) { return shi_unresolved_visibility(); }
       nodeGroup = 0u;
 
       var adjO: vec3f;
@@ -2866,7 +3045,8 @@ fn sh_trace_shadow_ray(
       if (hitIntMask != 0u) {
         let childBase = shi_cwbvh8_nodes[curNode].base_meta.x & 0x00ffffffu;
         let rem = hitIntMask & ~(1u << bestBit);
-        if (rem != 0u && sp < ${GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH}u) {
+        if (rem != 0u) {
+          if (sp >= ${effectiveStackDepth}u) { replayRequested = true; continue; }
           wg_shi_stack[sp * ${wgSize}u + lid] = childBase | (rem << 24u);
           sp++;
         }
