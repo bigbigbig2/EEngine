@@ -1,5 +1,11 @@
 import { SSSR_FRAME_WGSL, SSSR_MATH_WGSL } from "./sssr_common.js";
-import { REFL_TRACE_DIAGNOSTICS, REFL_SECONDARY_POOL_WGSL, SSSR_INDIRECT_LAYOUT_WGSL } from "../../render/reflections/SssrAbi.js";
+import {
+  REFL_SECONDARY_POOL_WGSL,
+  REFL_SECONDARY_REQUEST_BITS,
+  REFL_SECONDARY_REQUEST_MASK,
+  REFL_TRACE_DIAGNOSTICS,
+  SSSR_INDIRECT_LAYOUT_WGSL
+} from "../../render/reflections/SssrAbi.js";
 import { REFL_CHUNK_AND_QUEUE_WGSL } from "./refl_hit_light.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { SSSR_SURFACE_LOBES_WGSL } from "./sssr_surface_lobes.js";
@@ -323,7 +329,7 @@ fn main(
   var trace_idx = 0u;
   var raw_entry = vec2u(REFL_RADIANCE_INVALID, 0u);
 
-  if (valid) {
+  if (valid && !secondary_only) {
     trace_xy = refl_work_to_trace(work_xy);
     trace_idx = refl_trace_index(trace_xy);
     raw_entry = raw_and_aux[trace_idx];
@@ -339,7 +345,7 @@ fn main(
     }
   }
   let t_max = vec2i(tdims) - vec2i(1);
-  if (tm == 2u && lane < 36u) {
+  if (!secondary_only && tm == 2u && lane < 36u) {
     let wg_t_base = vec2i(tile_xy * 8u + vec2u((group.z & 1u) * 4u, (group.z >> 1u) * 4u));
     let gx = i32(lane % 6u);
     let gy = i32(lane / 6u);
@@ -842,9 +848,8 @@ fn main(
   let t_xy_z0 = tile_xy * 8u + local_id.xy;
   let t_valid_z0 = (group.z == 0u) && all(t_xy_z0 < tdims);
   if (t_valid_z0) {
-    let t_idx_z0 = refl_trace_index(t_xy_z0);
-    let aux_z0 = raw_and_aux[t_idx_z0];
     if (!secondary_only) {
+      let aux_z0 = raw_and_aux[refl_trace_index(t_xy_z0)];
       let sky_f = select(0.0, refl_aux_sky_frac(aux_z0.y), aux_z0.x != REFL_RADIANCE_INVALID);
       wg_sky_u8[lane] = u32(round(clamp(sky_f, 0.0, 1.0) * 255.0)) & 0xffu;
     }
@@ -856,14 +861,16 @@ fn main(
     let tile_flat = tile_xy.y * tiles_x + tile_xy.x;
     let cur_slot = secondary_base[4u + w_bank * tiles_total + tile_flat];
     let cur_word = refl_secondary_pool_word_bank(t_xy_z0, tiles_x, secondary_base[1], max_sec, cur_slot, w_bank);
+    let sec_meta = secondary_base[refl_secondary_candidate_word(t_xy_z0)];
+    let sec_request = sec_meta & ${REFL_SECONDARY_REQUEST_MASK}u;
     var cur_p = REFL_RADIANCE_INVALID;
-    if (cur_slot < max_sec && cur_word < arrayLength(&secondary_base)) {
+    if (sec_request != 0u && cur_slot < max_sec && cur_word < arrayLength(&secondary_base)) {
       cur_p = secondary_base[cur_word];
     }
     let revert_sec_denoise = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-secondary-temporal"]}u) != 0u;
     if (!revert_sec_denoise && cur_slot < max_sec && frame.state.z != 0u) {
       if (cur_p != REFL_RADIANCE_INVALID) {
-        let cur_sub = refl_aux_sub(aux_z0.y);
+        let cur_sub = (sec_request - 1u) & 3u;
         let cur_fpx = refl_trace_to_full_pixel(t_xy_z0, cur_sub);
         let cz = textureLoad(final_depth, vec2i(cur_fpx), 0);
         let cid = textureLoad(work_identity, vec2i(cur_fpx), 0).x;
@@ -875,7 +882,7 @@ fn main(
           let uv_s = sssr_uv(vec2i(cur_fpx));
           var sec_mot_unjit = rep.motion - sec_jit_delta;
           var use_virt_sec = false;
-          let d_hit_s = refl_aux_hit_dist(aux_z0.y);
+          let d_hit_s = refl_unpack_hit_dist10((sec_meta >> ${REFL_SECONDARY_REQUEST_BITS}u) & 1023u);
           if (!revert_m4_sec_mov && d_hit_s > 0.0 && d_hit_s < 500.0 && cz > 0.0 && cz <= 1.0) {
             let vp_s = sssr_unproject(vec3f(uv_s, cz), frame.inv_projection);
             let wp_s = (frame.inv_view * vec4f(vp_s, 1.0)).xyz;

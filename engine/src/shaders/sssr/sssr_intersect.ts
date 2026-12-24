@@ -7,6 +7,8 @@ import {
   REFL_HITLIGHT_CHUNK_SIZE,
   REFL_SECONDARY_NOT_REQUESTED,
   REFL_SECONDARY_PENDING,
+  REFL_SECONDARY_REQUEST_BITS,
+  REFL_SECONDARY_REQUEST_MASK,
   REFL_SECONDARY_POOL_WGSL,
   SSSR_INDIRECT_LAYOUT_WGSL
 } from "../../render/reflections/SssrAbi.js";
@@ -231,6 +233,9 @@ fn refl_write_raw_output(
       let w = refl_secondary_pool_word_bank(trace_xy, tiles_x, secondary_base[1], max_sec, slot, bank);
       if (w != 0u && w < arrayLength(&secondary_base)) {
         secondary_base[w] = packed_rad;
+        let candidate_word = refl_secondary_candidate_word(trace_xy);
+        let request = secondary_base[candidate_word] & ${REFL_SECONDARY_REQUEST_MASK}u;
+        secondary_base[candidate_word] = request | (refl_pack_hit_dist10(dist_m, is_sky) << ${REFL_SECONDARY_REQUEST_BITS}u);
       }
     }
   }
@@ -713,7 +718,7 @@ fn main(
     let candidate_word = refl_secondary_candidate_word(trace_xy);
     let pool_word = 4u + tiles_total * 2u + w_bank * max_sec * 64u + batch_slot * 64u +
       ((trace_xy.y & 7u) * 8u + (trace_xy.x & 7u));
-    let candidate = secondary_base[candidate_word];
+    let candidate = secondary_base[candidate_word] & ${REFL_SECONDARY_REQUEST_MASK}u;
     secondary_base[pool_word] = REFL_RADIANCE_INVALID;
     if (candidate != 0u) {
       secondary_base[pool_word] = secondary_base[dir_word];
@@ -778,7 +783,7 @@ fn main(
   if (valid) {
     trace_idx = refl_trace_index(trace_xy);
     if (work_args.reserved_args.x != 0u) {
-      let candidate = secondary_base[refl_secondary_candidate_word(trace_xy)];
+      let candidate = secondary_base[refl_secondary_candidate_word(trace_xy)] & ${REFL_SECONDARY_REQUEST_MASK}u;
       has_secondary = candidate != 0u;
       if (has_secondary) {
         sub = (candidate - 1u) & 3u;

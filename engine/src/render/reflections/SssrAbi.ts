@@ -162,6 +162,9 @@ export interface HybridReflectionsSecondaryLayout {
 
 export const REFL_SECONDARY_NOT_REQUESTED = 0x7fffffff;
 export const REFL_SECONDARY_PENDING = 0x7ffffffe;
+// The lower nine bits store 1 + (bin * 4 + sub); zero means no request.
+export const REFL_SECONDARY_REQUEST_BITS = 9;
+export const REFL_SECONDARY_REQUEST_MASK = (1 << REFL_SECONDARY_REQUEST_BITS) - 1;
 
 /** Computes exact packed layout of `refl_secondary_base: array<u32>` (ping-pong temporal + 3-level A-Trous):
  *  - `[0..3]`: header `(trace_w, trace_h, trace_tiles_x, max_sec_tiles)`

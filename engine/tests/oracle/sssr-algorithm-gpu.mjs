@@ -407,7 +407,12 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       const [remoteClassify, targetClassify] = await Promise.all([makeOrderedClassify(false), makeOrderedClassify(true)]);
       const evidence = [];
       const cases = [[899, "early"], [900, "early"], [901, "early"], [901, "late"]];
-      for (const [candidates, placement, wantedPhase] of [0, 1].flatMap((phase) => cases.map(([n, place]) => [n, place, phase]))) {
+      const trials = [
+        ...[0, 1].flatMap((phase) => cases.map(([n, place]) => [n, place, phase, "cold"])),
+        [901, "late", 1, "history"],
+        [901, "late", 1, "poisonPrimaryAux"]
+      ];
+      for (const [candidates, placement, wantedPhase, mode] of trials) {
         runtime.invalidate();
         const caseResources = resources.length;
         const tiles = new Set([targetTile, targetTile + 1]);
@@ -415,7 +420,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
           tiles.add(placement === "early" ? rank : tileCount - 1 - rank);
         }
         const tileAt = (x, y) => Math.floor(y / 16) * tilesX + Math.floor(x / 16);
-        const fixture = buildSceneFixture({
+        const scene = {
           width,
           height,
           frameIndex: 7,
@@ -430,11 +435,24 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
             ? { factor: 0.85, roughness: 0.065, normal: [0, 0.6, 0.8] }
             : null,
           allowCoat: true
-        });
+        };
+        const fixture = buildSceneFixture(scene);
         if (wantedPhase !== 0) {
-          check(runtime.prepare({ ...fixture, reset: true }), "secondary cliff warmup prepare failed");
+          const warmFixture = mode === "cold" ? fixture : buildSceneFixture({ ...scene,
+            prevLitRgbFn: (x) => x >= 344 && x < 348 ? [24, 8, 2] : [0, 0, 0]
+          });
+          check(runtime.prepare({ ...warmFixture, reset: true }), "secondary cliff warmup prepare failed");
           const warmup = device.createCommandEncoder({ label: "R0.28 advance submitted phase" });
-          runtime.encode(warmup);
+          const warmResult = runtime.encode(warmup);
+          if (mode !== "cold") {
+            // Isolate secondary motion from the primary sample-age ramp: the same known
+            // nonzero previous age in both histories makes valid history influence the result.
+            const age8 = 8 << 5;
+            const stats = makeBuffer("oracle/history age", warmResult.statistics.size,
+              GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+              new Uint32Array(warmResult.statistics.size / 4).fill(age8 | (age8 << 16)));
+            warmup.copyBufferToBuffer(stats, 0, warmResult.statistics, 0, stats.size);
+          }
           device.queue.submit([warmup.finish()]);
           const warmupDone = device.queue.onSubmittedWorkDone();
           runtime.commit(warmupDone);
@@ -443,8 +461,9 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         const phase = runtime.phase;
         check(phase === wantedPhase, "fixture did not advance the submitted phase");
         const injectSpatial = phase === 0;
-        check(runtime.prepare({ ...fixture, reset: true }), "secondary cliff prepare failed");
+        check(runtime.prepare({ ...fixture, reset: mode === "cold" }), "secondary cliff prepare failed");
         const frame = runtime.frame;
+        check(frame.historyValid === (mode !== "cold"), "history fixture took the wrong branch");
         const { capacity } = frame;
         check(capacity.secondaryLayout.maxSecondaryTiles === 900, "expected production 720p low-rate capacity");
         const encoder = device.createCommandEncoder({ label: "R0.28 secondary cliff" });
@@ -482,6 +501,12 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         let classifyRead;
         let poolRead;
         const { rawAndAux, rayAndMissBuf } = runtime.pending.set;
+        const poisonWords = new Uint32Array(capacity.tracePixels * 2);
+        // A primary distance of 2 m in the public logarithmic auxiliary encoding.
+        const distance2m = 1 + Math.round(Math.log2(2 * 250) * 1021 / 17);
+        for (let i = 1; i < poisonWords.length; i += 2) poisonWords[i] = (distance2m << 2) | 3;
+        const poison = mode === "poisonPrimaryAux" ? makeBuffer("oracle/invalid primary aux dependency",
+          poisonWords.byteLength, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, poisonWords) : null;
         encoder.beginComputePass = function (descriptor) {
           if (descriptor?.label === "Refl/ClassifyBinSort" && candidates === 901 && placement === "late") {
             const pass = beginComputePass.call(this, descriptor);
@@ -521,6 +546,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
             if (injectSpatial) this.copyBufferToBuffer(injectedHistory, 0, base, historyOffset, historyBytes);
           }
           if (descriptor?.label !== "Refl/SecondaryTemporalBatch") return beginComputePass.call(this, descriptor);
+          if (poison) this.copyBufferToBuffer(poison, 0, rawAndAux, 0, poison.size);
           if (injectSpatial) {
             this.copyBufferToBuffer(markers, 0, frame.statistics, 0, frame.statistics.size);
             this.copyBufferToBuffer(markers, 0, frame.resolved.secondaryBase, capacity.secondaryLayout.skyOffsetWords * 4, skyWords * 4);
@@ -648,22 +674,25 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         const targetTemporalHits = targetTemporal.filter(Boolean).length;
         const targetTemporalPeak = Math.max(...targetTemporal.map(decodeRed));
         faults.missingBrightStripe = Number(targetTemporalHits === 0 || targetTemporalPeak <= 0.5);
-        evidence.push({ candidates, placement, phase, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetBatches: [...targetBatches], targetDirections, targetTemporal, targetSpatial, targetTemporalHits, targetTemporalPeak, filteredInterior, filteredEdge, batches: batchCounts, faults });
+        evidence.push({ candidates, placement, phase, mode, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetBatches: [...targetBatches], targetDirections, targetTemporal, targetSpatial, targetTemporalHits, targetTemporalPeak, filteredInterior, filteredEdge, batches: batchCounts, faults });
         for (const resource of resources.splice(caseResources)) resource.destroy();
       }
       check(errors.length === 0, errors.join("; "));
       const targetDrift = evidence.some((sample) => {
-        const reference = evidence.find(({ phase }) => phase === sample.phase);
+        const reference = evidence.find(({ phase, mode }) => phase === sample.phase && mode === (sample.mode === "cold" ? "cold" : "history"));
         return ["targetDirections", "targetTemporal", "targetSpatial"].some((field) =>
           sample[field].some((value, i) => value !== reference[field][i]));
       });
-      if (targetDrift || evidence.some(({ missing, pending, faults }) =>
+      const warm = evidence.find(({ mode }) => mode === "history");
+      const cold = evidence.find(({ mode, phase }) => mode === "cold" && phase === warm.phase);
+      const warmHistoryChanged = warm.targetTemporal.some((value, i) => value !== cold.targetTemporal[i]);
+      if (!warmHistoryChanged || targetDrift || evidence.some(({ missing, pending, faults }) =>
         missing.length !== 0 || pending.length !== 0 || Object.values(faults).some(Boolean))) {
         const error = new Error("Ray coverage or product ownership failed at the production capacity cliff");
-        error.oracleSummary = { capacity: 900, evidence };
+        error.oracleSummary = { capacity: 900, warmHistoryChanged, targetDrift, evidence };
         throw error;
       }
-      return { capacity: 900, evidence };
+      return { capacity: 900, warmHistoryChanged, targetDrift, evidence };
     }
     // 1. Single-lobe half-res MRT ingestion, 2-Pass scopes, clearcoat priority, and HiZ screen hit
     {
