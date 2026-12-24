@@ -2848,6 +2848,36 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
  * when Sun VSM is active — zero VSM VGPR pressure inside Pass 2B) + Half-Res GI 4-tap
  * Joint-Bilateral Upsample + IBL + 4-tap bilateral ContactAO + Option A Inline Reflections + HDR.
  */
+// Shared by Pass 2B and the capacity-cliff oracle. The fourth component is
+// the reflection weight; a negative value identifies a missing secondary.
+export const OPAQUE_DEFERRED_SECONDARY_COMPOSITE_WGSL = /* wgsl */ `
+fn deferred_composite_secondary(
+  work_coord: vec2u,
+  trace_coord: vec2u,
+  trace_mode: u32,
+  history_bank: u32,
+  filtered: bool,
+  nearest: bool,
+  revert_confidence: bool,
+  route_w: f32,
+  inv_exposure: f32,
+  background: vec3f
+) -> vec4f {
+  var signal: vec4f;
+  if (nearest) {
+    signal = refl_secondary_read_base(trace_coord, history_bank, filtered);
+  } else {
+    signal = refl_secondary_read_base_bilinear(work_coord, trace_mode, history_bank, filtered);
+  }
+  if (signal.a <= 1.0e-3) {
+    return vec4f(background, -1.0);
+  }
+  let weight = clamp(signal.a, 0.0, 1.0) * route_w;
+  let reflection = max(eengine_linear_rec2020_to_rec709(signal.rgb) * inv_exposure, vec3f(0.0));
+  return vec4f(background * (1.0 - weight) + reflection * select(weight, route_w, revert_confidence), weight);
+}
+`;
+
 export function opaqueDeferredEnvGiWgsl(
   profile: OpaqueDeferredLightingDescriptorProfile,
   _giDiffuseWgsl = "",
@@ -3010,10 +3040,11 @@ ${
   reflections
     ? /* wgsl */ `struct DeferredReflectionParams {
   settings: vec4f,    // x = max_alpha, y = strength, z = work_w, w = work_h
-  layout_info: vec4u, // x = flags (b0=coat, b1=revC1, b2..3=traceMode, b4=secMap, b5=secPool, b6=revSec), y = rate, z = work_w_u, w = work_h_u
+  layout_info: vec4u, // x = flags (b0=coat, b1=revC1, b2..3=traceMode, b4=secondary history bank, b5=spatial product, b6=revSec), y = rate, z/w = work size
 }
 ${SSSR_ROUGHNESS_ROUTING_WGSL}
 ${reflSecondaryPoolWgsl("refl_secondary_base")}
+${OPAQUE_DEFERRED_SECONDARY_COMPOSITE_WGSL}
 @group(0) @binding(5) var refl_resolved: texture_2d<u32>;
 @group(0) @binding(6) var<uniform> deferred_refl: DeferredReflectionParams;
 @group(0) @binding(${OPAQUE_DEFERRED_REFL_SECONDARY_BINDING}) var<storage, read> refl_secondary_base: array<u32>;
@@ -4556,19 +4587,15 @@ fn main(
           coat_rad_packed = deferred_pack_rgb9e5(deferred_unpack_rgb9e5(coat_rad_packed) * keep + refl_709 * add_w);${T("\n          t_coat_rad_env = t_coat_rad_env * keep + refl_709 * (refl_sky_f * add_w);")}
           // M4 dual-lobe clearcoat: consume temporal + 3-level A-Trous denoised secondary_base across full roughness range.
           if (HAS_COAT_SSSR && lighting_mode != 7u && select(base_alpha < max_alpha, mat_roughness < 0.22, revert_sec_narrow)) {
-            let sec_base = select(
-              refl_secondary_read_base_bilinear(refl_work_coord, trace_mode, sec_history_bank, sec_filtered),
-              refl_secondary_read_base(refl_trace_coord, sec_history_bank, sec_filtered),
-              (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-secondary-bilinear"]}u) != 0u
+            let secondary = deferred_composite_secondary(
+              refl_work_coord, refl_trace_coord, trace_mode, sec_history_bank, sec_filtered,
+              (l_flags & ${REFL_COMPOSITE_DIAGNOSTICS["revert.m4-secondary-bilinear"]}u) != 0u,
+              revert_c1,
+              sssr_roughness_weight(base_alpha, max_alpha) * refl_strength, inv_exp, radiance
             );
-            if (sec_base.a > 1.0e-3) {
-              let base_route_w = sssr_roughness_weight(base_alpha, max_alpha) * refl_strength;
-              let base_refl_709 = max(eengine_linear_rec2020_to_rec709(sec_base.rgb) * inv_exp, vec3f(0.0));
-              let base_eff_conf = saturate(sec_base.a) * base_route_w;
-              let base_keep = 1.0 - base_eff_conf;
-              let base_add_w = select(base_eff_conf, base_route_w, revert_c1);
-              sssr_base_conf = base_eff_conf;
-              radiance = radiance * base_keep + base_refl_709 * base_add_w;${T("\n              t_rad_env *= base_keep;")}
+            if (secondary.a >= 0.0) {
+              sssr_base_conf = secondary.a;
+              radiance = secondary.rgb;${T("\n              t_rad_env *= 1.0 - secondary.a;")}
             } else if (!revert_sec_fallback && eff_conf > 1.0e-3) {
               // M4 secondary tile pool overflow fallback: when >maxSecondaryTiles (1024) dual-lobe clearcoat
               // tiles exist on screen, reuse coplanar primary raytraced reflection blurred by 4-tap L1 footprint

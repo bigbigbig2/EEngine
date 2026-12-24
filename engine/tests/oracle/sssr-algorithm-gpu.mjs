@@ -10,12 +10,16 @@ import {
   SSSR_TRACE_RAYS_ARGS_OFFSET,
   REFL_RAY_ENTRY_BYTES,
   REFL_SEC_DENOISE_ARGS_OFFSET,
-  REFL_SECONDARY_PENDING
+  REFL_SECONDARY_PENDING,
+  reflSecondaryPoolWgsl
 } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { CLOSURE_PIXEL_FLAG_COAT } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
 import { SSSR_LOBE_FORMAT } from "../../.test-dist/shaders/sssr/sssr_surface_lobes.js";
 import { reflClassifyBinHistWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { OPAQUE_DEFERRED_SECONDARY_COMPOSITE_WGSL } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
+import { LINEAR_REC2020_TO_REC709_WGSL } from "../../.test-dist/shaders/working_color.js";
 import {
+  DEFERRED_RGB9E5_CODEC_WGSL,
   OPAQUE_DEFERRED_FLAG_COAT,
   OPAQUE_DEFERRED_FLAG_VALID,
   OPAQUE_DEFERRED_FRAME_TAG_MASK,
@@ -392,6 +396,44 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       const tilesX = width / 16;
       const tileCount = tilesX * (height / 16);
       const targetTile = 22 * tilesX + 40;
+      const targetX = (targetTile % tilesX) * 16;
+      const targetY = Math.floor(targetTile / tilesX) * 16;
+      const composedBytes = 16 * 16 * 16;
+      const composePipeline = await device.createComputePipelineAsync({
+        layout: "auto",
+        compute: { module: device.createShaderModule({ code: `
+          @group(0) @binding(0) var<storage, read> refl_secondary_base: array<u32>;
+          @group(0) @binding(1) var<uniform> product: vec4u; // rate, trace mode, history bank, filtered
+          @group(0) @binding(2) var<storage, read_write> output: array<vec4f>;
+          ${DEFERRED_RGB9E5_CODEC_WGSL}
+          ${LINEAR_REC2020_TO_REC709_WGSL}
+          ${reflSecondaryPoolWgsl("refl_secondary_base")}
+          ${OPAQUE_DEFERRED_SECONDARY_COMPOSITE_WGSL}
+          @compute @workgroup_size(8, 8)
+          fn main(@builtin(global_invocation_id) id: vec3u) {
+            let work = (vec2u(${targetX}u, ${targetY}u) + id.xy) / product.x;
+            let trace = work >> vec2u(select(0u, 1u, product.y >= 1u), select(0u, 1u, product.y == 2u));
+            output[id.y * 16u + id.x] = deferred_composite_secondary(
+              work, trace, product.y, product.z, product.w != 0u, false, false,
+              0.75, 1.0, vec3f(0.125, 0.25, 0.5)
+            );
+          }` }), entryPoint: "main" }
+      });
+      const composeRegion = (encoder, resolved) => {
+        const output = makeBuffer("oracle/linear composed ROI", composedBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+        const params = makeBuffer("oracle/composite input", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+          new Uint32Array([resolved.rate, resolved.traceMode, resolved.secMapBank, Number(resolved.secFiltered)]));
+        const pass = encoder.beginComputePass({ label: "R0.28 production secondary composite" });
+        pass.setPipeline(composePipeline);
+        pass.setBindGroup(0, device.createBindGroup({ layout: composePipeline.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: resolved.secondaryBase } },
+          { binding: 1, resource: { buffer: params } },
+          { binding: 2, resource: { buffer: output } }
+        ] }));
+        pass.dispatchWorkgroups(2, 2);
+        pass.end();
+        return readBuffer(encoder, output);
+      };
       // Use production classification in two dispatches. The test-only entry mapping
       // guarantees the same receiver is classified after the other 900 tiles.
       const targetGroup = `vec2u(${targetTile % tilesX}u, ${Math.floor(targetTile / tilesX)}u)`;
@@ -408,6 +450,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       const evidence = [];
       const cases = [[899, "early"], [900, "early"], [901, "early"], [901, "late"]];
       let recovery;
+      let cost;
       const trials = [
         ...[0, 1].flatMap((phase) => cases.map(([n, place]) => [n, place, phase, "cold"])),
         [901, "late", 1, "history"],
@@ -565,6 +608,7 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
           return pass;
         };
         const resolved = runtime.encode(encoder);
+        const composited = composeRegion(encoder, resolved);
         const secondaryRead = readBuffer(encoder, frame.resolved.secondaryBase);
         device.queue.submit([encoder.finish()]);
         const done = device.queue.onSubmittedWorkDone();
@@ -677,8 +721,63 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
         const targetSpatial = targetWords(product, directionOffset / 4);
         const targetTemporalHits = targetTemporal.filter(Boolean).length;
         const targetTemporalPeak = Math.max(...targetTemporal.map(decodeRed));
+        const composed = new Float32Array(await (await composited)());
+        faults.invalidComposite = Number(composed.some((value, i) => !Number.isFinite(value) || (i % 4 === 3 && value !== -1 && value !== 0.75)));
+        faults.missingComposite = Number(!composed.some((value, i) => i % 4 === 0 && value > (injectSpatial ? 0.125 : 0.5)));
         faults.missingBrightStripe = Number(targetTemporalHits === 0 || targetTemporalPeak <= 0.5);
-        evidence.push({ candidates, placement, phase, mode, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetBatches: [...targetBatches], targetDirections, targetTemporal, targetSpatial, targetTemporalHits, targetTemporalPeak, filteredInterior, filteredEdge, batches: batchCounts, faults });
+        evidence.push({ candidates, placement, phase, mode, allocatedTiles: secondaryByTile.size, missing, pending, targetTile, targetRays, targetBatches: [...targetBatches], targetDirections, targetTemporal, targetSpatial, targetComposed: Array.from(composed), targetTemporalHits, targetTemporalPeak, filteredInterior, filteredEdge, batches: batchCounts, faults });
+        if (candidates === 899 && phase === 1 && mode === "cold") {
+          check(batchCounts.slice(1).every(({ count, tiles }) => count === 0 && tiles === 0), "cost fixture has nonempty continuations");
+          const timing = device.createQuerySet({ type: "timestamp", count: 2 });
+          resources.push(timing);
+          const timestamps = makeBuffer("oracle/continuation timestamps", 16, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
+          const samples = [];
+          for (let sample = 0; sample < 10; sample++) {
+            check(runtime.prepare({ ...fixture, reset: true }), "no-overflow replay did not prepare");
+            const timingEncoder = device.createCommandEncoder();
+            const beginPass = timingEncoder.beginComputePass;
+            let first = true;
+            let continuationEnds = 0;
+            timingEncoder.beginComputePass = function (descriptor) {
+              if (first && descriptor?.label === "Refl/PrepareSecondaryBatch") {
+                first = false;
+                return beginPass.call(this, { ...descriptor, timestampWrites: { querySet: timing, beginningOfPassWriteIndex: 0 } });
+              }
+              if (descriptor?.label === "Refl/SecondaryTemporalBatch" && ++continuationEnds === capacity.secondaryContinuationCount) {
+                return beginPass.call(this, { ...descriptor, timestampWrites: { querySet: timing, endOfPassWriteIndex: 1 } });
+              }
+              return beginPass.call(this, descriptor);
+            };
+            const beginCpu = performance.now();
+            runtime.encode(timingEncoder);
+            const encodeWallMs = performance.now() - beginCpu;
+            check(!first && continuationEnds === capacity.secondaryContinuationCount, "invalid continuation timing extent");
+            timingEncoder.resolveQuerySet(timing, 0, 2, timestamps, 0);
+            const time = readBuffer(timingEncoder, timestamps);
+            const queued = readBuffer(timingEncoder, runtime.frame.counts, 4, 12);
+            device.queue.submit([timingEncoder.finish()]);
+            const timeDone = device.queue.onSubmittedWorkDone();
+            runtime.commit(timeDone);
+            await timeDone;
+            const ticks = new BigUint64Array(await (await time)());
+            check(ticks[1] > ticks[0] && new Uint32Array(await (await queued)())[0] === 899, "invalid no-overflow measurement");
+            if (sample >= 2) samples.push({ continuationWindowMs: Number(ticks[1] - ticks[0]) / 1e6, encodeWallMs });
+          }
+          const oldBytes = runtime.allocatedBytes;
+          const resized = buildSceneFixture({ width: 1920, height: 1080, allowCoat: false, roughnessFn: () => 0.95 });
+          check(runtime.prepare({ ...resized, reset: true }), "replacement workset did not fit");
+          const peakBytes = runtime.allocatedBytes;
+          const resizeEncoder = device.createCommandEncoder();
+          runtime.encode(resizeEncoder);
+          device.queue.submit([resizeEncoder.finish()]);
+          const resizeDone = device.queue.onSubmittedWorkDone();
+          runtime.commit(resizeDone);
+          const inFlightBytes = runtime.allocatedBytes;
+          await resizeDone;
+          const settledBytes = runtime.allocatedBytes;
+          check(peakBytes === inFlightBytes && peakBytes > Math.max(oldBytes, settledBytes), "missing simultaneous workset lifetime");
+          cost = { candidates, warmup: 2, samples, emptyBatches: capacity.secondaryContinuationCount, oldBytes, peakBytes, inFlightBytes, settledBytes };
+        }
         if (mode === "history") {
           const emptyDepth = makeTexture("oracle/empty depth", width, height, "depth32float");
           const missingLobes = makeTexture("oracle/pending coat closure", width, height, SSSR_LOBE_FORMAT);
@@ -697,15 +796,19 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
               (layout.historyOffsetWords + recovered.secMapBank * layout.historyBankWords) * 4);
             const filtered = readBuffer(recoverEncoder, recovered.secondaryBase, historyBytes, directionOffset);
             const requests = readBuffer(recoverEncoder, runtime.frame.counts, 4, 12);
+            const composite = composeRegion(recoverEncoder, recovered);
             device.queue.submit([recoverEncoder.finish()]);
             const recoveryDone = device.queue.onSubmittedWorkDone();
             runtime.commit(recoveryDone);
             await recoveryDone;
             const historyWords = new Uint32Array(await (await history)());
             const filteredWords = new Uint32Array(await (await filtered)());
+            const compositeWords = new Float32Array(await (await composite)());
             recovery.push({ event, phase: runtime.phase - 1, requests: new Uint32Array(await (await requests)())[0],
               historyPixels: historyWords.reduce((n, x) => n + Number(x !== 0), 0),
               spatialPixels: filteredWords.reduce((n, x) => n + Number(x !== 0), 0),
+              composedPixels: compositeWords.filter((x, i) => i % 4 === 3 && x === 0.75).length,
+              backgroundDrift: compositeWords.filter((x, i) => x !== [0.125, 0.25, 0.5, -1][i % 4]).length,
               targetPeak: Math.max(...targetWords(filteredWords, 0).map(decodeRed)) });
           }
         }
@@ -714,22 +817,22 @@ export async function runSssrAlgorithmGpuOracle(device, { secondaryCliff = false
       check(errors.length === 0, errors.join("; "));
       const targetDrift = evidence.some((sample) => {
         const reference = evidence.find(({ phase, mode }) => phase === sample.phase && mode === (sample.mode === "cold" ? "cold" : "history"));
-        return ["targetDirections", "targetTemporal", "targetSpatial"].some((field) =>
+        return ["targetDirections", "targetTemporal", "targetSpatial", "targetComposed"].some((field) =>
           sample[field].some((value, i) => value !== reference[field][i]));
       });
       const warm = evidence.find(({ mode }) => mode === "history");
       const cold = evidence.find(({ mode, phase }) => mode === "cold" && phase === warm.phase);
       const warmHistoryChanged = warm.targetTemporal.some((value, i) => value !== cold.targetTemporal[i]);
-      const recoveryFailed = recovery.some(({ event, requests, historyPixels, spatialPixels, targetPeak }) => event === "reopen"
-        ? requests !== 901 || historyPixels === 0 || spatialPixels !== historyPixels || targetPeak <= 0.5
-        : requests !== 0 || historyPixels !== 0 || spatialPixels !== 0 || targetPeak !== 0);
+      const recoveryFailed = recovery.some(({ event, requests, historyPixels, spatialPixels, targetPeak, composedPixels, backgroundDrift }) => event === "reopen"
+        ? requests !== 901 || historyPixels === 0 || spatialPixels !== historyPixels || targetPeak <= 0.5 || composedPixels === 0
+        : requests !== 0 || historyPixels !== 0 || spatialPixels !== 0 || targetPeak !== 0 || composedPixels !== 0 || backgroundDrift !== 0);
       if (!warmHistoryChanged || targetDrift || recoveryFailed || evidence.some(({ missing, pending, faults }) =>
         missing.length !== 0 || pending.length !== 0 || Object.values(faults).some(Boolean))) {
         const error = new Error("Ray coverage or product ownership failed at the production capacity cliff");
-        error.oracleSummary = { capacity: 900, warmHistoryChanged, targetDrift, recovery, evidence };
+        error.oracleSummary = { capacity: 900, warmHistoryChanged, targetDrift, recovery, cost, evidence };
         throw error;
       }
-      return { capacity: 900, warmHistoryChanged, targetDrift, recovery, evidence };
+      return { capacity: 900, warmHistoryChanged, targetDrift, recovery, cost, evidence };
     }
     // 1. Single-lobe half-res MRT ingestion, 2-Pass scopes, clearcoat priority, and HiZ screen hit
     {

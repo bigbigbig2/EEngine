@@ -22,7 +22,7 @@ verifies:
 
 | 大卡 | 当前任务与状态 | 恢复点 |
 |---|---|---|
-| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.28 副瓣从申请到合成保持同义](design/eengine-universal-runbook.md#r028)，**BLOCKED**。续批实际射线身份已核对，最终光照与历史仍缺有效准出证据 | 按反例修写回和历史，完成 R0.28 准出后继续 R0.29–30 及 R1、R2 的复核 |
+| [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | [R0.29 能力包络与同帧绑定反证](design/eengine-universal-runbook.md#r029)，**BLOCKED**：Core8 无版本覆盖可能复用已失效读域，待以同一 encoder 原地换代证伪 | 先核 Core8 producer 与三个直接消费者，补同 buffer、无 epoch 和 fence 对照，再完成能力包络与 R0 集中复核 |
 
 恢复时核对 HEAD、工作树与作用域内 AGENTS。当前保留四个并行源改动 `GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，禁止覆盖、编辑或暂存。回归基点为 `96cc09a4a`，独立审计见 `.local/validation/R0-R2-independent-audit.md`。
 
@@ -38,9 +38,9 @@ R0、R1、R2 保留各自的集中复核，R2.19 齐备后才进第二张大卡�
 - **真实窄亮带及尾批对照**（`7feba101` 的生产路径）。`secondary-real-forced-tail.json` 用非共面两瓣和带深度的亮带作正控。两个已提交相位各核 899/900/901，强制尾批由测试专用分类派发排序，原始射线队列证明目标确实在批 1。相位 0/1 分别有 63/64 个有效目标写回，同相位下方向、时间写回与空间结果逐字相同。相位 1 空间滤波使用真实追踪输入；两相位均未复用上一帧时间历史。尚未覆盖实际 Env/GI 合成。
 - **热历史独立于主瓣辅助数据**。`secondary-history-before.json` 中同一热历史、同一尾批目标只改变主瓣 aux，副瓣峰值从 5.09375 变为 5.59375。副瓣着色改用已有候选字写入自己的命中距离，Temporal 只取该副瓣子样本和距离。`secondary-history-after.json` 中暖帧仍与同相位冷帧不同，正常与污染两组的目标时间与空间产品逐字相同，峰值均 5.09375。
 - **无产品与恢复**。`secondary-empty-pending-reopen.json` 在同一 owner 保留帧事务，空深度与清漆未发布两帧均为零申请、零时间输出、零空间输出；恢复当帧 901 项，两个产品各有 3,345 个有效像素。清漆未发布是 SSSR 的 VT 未就绪输入反例，不是完整 VT 流送验收。
-- **下一次施工验证**。继续核副瓣 hit metadata 与时间历史的真实读者。用有已知命中的非共面窄亮带锁定真实副瓣输入、跨批邻域和最终合成。覆盖非零提交相位、空帧和 VT 未就绪；带历史跑变化帧，比较当前帧与重开。
-- **生产合成与关闭态**。`production-off-after-fence.json` 的 H/M7 通过移动物体反射、双瓣场景、离屏 CWBVH 和关闭态。实际 owner 由 8,866,692 B 降为 0，切换窗口后的四帧没有反射 encode。切换窗口到达 24 帧上限，只签稳定关闭态，未精确定位首次关闭帧。这组生产合成与 899/900/901 压力夹具是独立证据，尚缺同目标的最终合成对照。
-- **容量与开销**。当前 1080p low-rate 计划 `ownedBytes` 为 47,728,260 B（返工前 39,403,524 B）。续批索引按设备对齐及实际批数计入规划，`secondary-allocation-after.json` 核实实际分配与计划一致；无溢出帧编排成本、同时驻留峰值仍缺实测。 [容量合同](../engine/tests/contract/sssr.test.mjs)
+- **R0.28 准出（提交前 VERIFIED_UNCOMMITTED，随本次提交签发）**。`secondary-composite-cost.json` 对同一非共面亮带执行 Pass 2B 共用的生产副瓣消费与混合代码，256 个目标像素在同相位下逐值一致。空帧和未发布清漆保持背景，恢复当帧 244/256 像素消费新产品。`production-composite-after.json` 复核实际主帧接线、双瓣、离屏世界查询与关闭态。SSSR 合同 10 项、HitLight 6 项均通过。
+- **生产关闭态**。`production-off-after-fence.json` 的 H/M7 中，实际 owner 由 8,866,692 B 降为 0，切换窗口后的四帧没有反射 encode。只签稳定关闭态，未精确定位首次关闭帧。
+- **容量与开销**。当前 1080p rate 1 / 2×2 trace 计划 `ownedBytes` 为 47,728,260 B（返工前 39,403,524 B）。`secondary-composite-cost.json` 中 720p 899 项的三波空续批 GPU 窗口为 0.702–0.985 ms（8 样本），同一 owner 换到 1080p 后旧版工作集跨 fence 的同时驻留为 54,853,540 B，稳定 35,186,672 B（rate 2）。这是短窗分段计时与分配账，非整帧 ABBA 或驱动显存实测；空批净胜按 R4.05 裁决。 [容量合同](../engine/tests/contract/sssr.test.mjs)
 
 ## 可复用证据入口
 

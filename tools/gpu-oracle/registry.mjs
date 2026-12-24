@@ -1062,7 +1062,7 @@ entry: "runPineMaterialGpu",
     file: "engine/tests/oracle/sssr-algorithm-gpu.mjs",
     entry: "runSssrSecondaryCliffGpuOracle",
     allowPrefixes: ["engine/src/render/assets/sssr/"],
-    requiredFeatures: ["texture-formats-tier1"],
+    requiredFeatures: ["texture-formats-tier1", "timestamp-query"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     description: "R0.28 production classifier counts and independent ray coverage at 899/900/901 secondary tiles.",
     timeoutMs: 120000
