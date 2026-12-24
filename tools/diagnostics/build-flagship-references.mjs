@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { CACHE_PROTOCOL, canonicalKey, displayKey, sourceKey } from "./lib/reference-cache.mjs";
+import { CACHE_PROTOCOL, FLAGSHIP_BINDING, canonicalKey, displayKey, flagshipKeyDocuments, flagshipRequest, sourceKey, verifyFlagshipInput, verifyFlagshipManifest, verifyFlagshipSeed, verifyReferenceOutputs } from "./lib/reference-cache.mjs";
 import { engineDisplayTransform } from "./lib/engine-display.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { blenderExe, blenderVersion } from "./oracles/t1-cycles/index.mjs";
@@ -50,6 +50,7 @@ function runBlender(exe, args, timeoutMs) {
   }
 }
 
+async function main() {
 const { values } = parseArgs({
   args: process.argv.slice(2),
   options: {
@@ -59,22 +60,34 @@ const { values } = parseArgs({
     "max-bounces": { type: "string", default: "8" },
     "timeout-ms": { type: "string", default: String(30 * 60_000) },
     "skip-render": { type: "boolean", default: false },
+    "display-state": { type: "string" },
     "force-canonical": { type: "boolean", default: false },
     backend: { type: "string", default: "AUTO" },
     cpu: { type: "boolean", default: false }
   }
 });
 
+await buildFlagshipReferences(values);
+}
+
+export async function buildFlagshipReferences(values, {
+  sceneRegistry = SCENES,
+  referenceRoot = resolve(REPO_ROOT, ".local/validation/references"),
+  calibrationPath = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json")
+} = {}) {
 const sceneList = values.scenes.split(",").map(s => s.trim()).filter(Boolean);
 const samples = Number(values.samples);
 const maxBounces = Number(values["max-bounces"]);
 const timeoutMs = Number(values["timeout-ms"]);
-const exe = blenderExe(REPO_ROOT);
+const exe = values["skip-render"] ? null : blenderExe(REPO_ROOT);
 const bVer = blenderVersion(REPO_ROOT);
-const calPath = resolve(REPO_ROOT, ".local/diagnostics/t1-calibration.json");
-const engineView = await engineDisplayTransform(REPO_ROOT, { fixedExposure: 1, displayExposure: 1 });
+const calPath = calibrationPath;
+const displayState = values["display-state"] ? JSON.parse(readFileSync(resolve(values["display-state"]), "utf8")) : { fixedExposure: 1, displayExposure: 1 };
+const engineView = await engineDisplayTransform(REPO_ROOT, displayState);
+const seedList = values.seeds.split(",").map(seed => Number(seed.trim()));
+if (seedList.length < 2 || seedList.some(seed => !Number.isSafeInteger(seed) || seed < 0) || new Set(seedList).size !== seedList.length) throw new Error("Need distinct integer seeds");
 
-const lock = await acquireGpuLock({
+const lock = values["skip-render"] ? { release() {} } : await acquireGpuLock({
   repoRoot: REPO_ROOT,
   owner: "R0.20-flagship-cycles",
   waitMs: 0,
@@ -84,47 +97,43 @@ const lock = await acquireGpuLock({
 const summary = [];
 try {
   for (const id of sceneList) {
-    const spec = SCENES[id];
+    const spec = sceneRegistry[id];
     if (!spec) throw new Error(`Unknown flagship scene: ${id}`);
     const blendPath = resolve(REPO_ROOT, spec.blend);
     const sourceRoot = resolve(REPO_ROOT, spec.sourceRoot);
     const glbPath = resolve(REPO_ROOT, spec.glb);
     const infoPath = resolve(REPO_ROOT, spec.assetDir, "scene-info.json");
-    const outDir = resolve(REPO_ROOT, ".local/validation/references", id, "original");
+    const outDir = resolve(referenceRoot, id, "original");
     const snapshotPath = join(outDir, "source-snapshot.json");
     if (!existsSync(snapshotPath)) {
       throw new Error(`Missing source-snapshot.json for ${id}: run prepare.mjs first`);
     }
     mkdirSync(outDir, { recursive: true });
 
+    const requests = Object.fromEntries(["source", "canonical"].map(mode => [mode, flagshipRequest({
+      root: REPO_ROOT, sceneId: id, mode, blendPath, glbPath, infoPath, snapshotPath, calibrationPath: calPath,
+      blender: bVer, samples, maxBounces, backend: values.cpu ? "CPU" : (values.backend ?? "AUTO")
+    })]));
+    const requestPaths = {};
+    for (const prefix of ["source", "canonical"]) {
+      requestPaths[prefix] = join(outDir, `${prefix}_request.json`);
+      writeFileSync(requestPaths[prefix], JSON.stringify(requests[prefix], null, 2));
+    }
+    const seedReady = (prefix, seed) => {
+      if (prefix === "canonical" && values["force-canonical"]) return false;
+      try { verifyFlagshipSeed(outDir, prefix, seed, requests[prefix]); return true; } catch { return false; }
+    };
+    const aggregateReady = prefix => {
+      try {
+        const meta = JSON.parse(readFileSync(join(outDir, `${prefix}_meta.json`), "utf8"));
+        verifyFlagshipInput(meta.input, requests[prefix]);
+        if (JSON.stringify(meta.seeds) !== JSON.stringify(seedList)) return false;
+        verifyReferenceOutputs(outDir, meta.outputs, [`${prefix}_linear.f32`, ...seedList.map(seed => `${prefix}_s${seed}.f32`)]);
+        return true;
+      } catch { return false; }
+    };
     if (!values["skip-render"]) {
       const cpuArg = values.cpu ? ["--cpu"] : ["--backend", values.backend];
-      const seedList = values.seeds.split(",").map(s => s.trim()).filter(Boolean);
-      const currentGlbHash = existsSync(glbPath) ? sha256File(glbPath) : null;
-      const currentInfoHash = existsSync(infoPath) ? sha256File(infoPath) : null;
-      const seedReady = (prefix, seed) => {
-        if (prefix === "canonical" && values["force-canonical"]) return false;
-        const metaFp = join(outDir, `${prefix}_s${seed}_meta.json`);
-        const f32Fp = join(outDir, `${prefix}_s${seed}.f32`);
-        if (!existsSync(metaFp) || !existsSync(f32Fp)) return false;
-        try {
-          const sm = JSON.parse(readFileSync(metaFp, "utf8"));
-          const expected = sm.outputs?.[`${prefix}_s${seed}.f32`];
-          if (prefix === "canonical") {
-            if (!sm.canonicalGlbSha256 || sm.canonicalGlbSha256 !== currentGlbHash) return false;
-            if (!sm.sceneInfoSha256 || sm.sceneInfoSha256 !== currentInfoHash) return false;
-          }
-          return (
-            sm.samplesPerSeed === samples &&
-            sm.maxBounces === maxBounces &&
-            expected &&
-            statSync(f32Fp).size === expected.bytes
-          );
-        } catch {
-          return false;
-        }
-      };
-
       console.log(`\n========== [${id}] Rendering A / T1-source (${samples} spp x seeds ${values.seeds}) ==========`);
       for (const seed of seedList) {
         if (seedReady("source", seed)) {
@@ -141,6 +150,8 @@ try {
             "--python",
             SCRIPT,
             "--",
+            "--request",
+            requestPaths.source,
             "--mode",
             "source",
             "--scene-id",
@@ -166,7 +177,7 @@ try {
           timeoutMs
         );
       }
-      runBlender(
+      if (!aggregateReady("source")) runBlender(
         exe,
         [
           "-b",
@@ -176,6 +187,8 @@ try {
           "--python",
           SCRIPT,
           "--",
+          "--request",
+          requestPaths.source,
           "--mode",
           "source",
           "--scene-id",
@@ -213,6 +226,8 @@ try {
             "--python",
             SCRIPT,
             "--",
+            "--request",
+            requestPaths.canonical,
             "--mode",
             "canonical",
             "--scene-id",
@@ -238,7 +253,7 @@ try {
           timeoutMs
         );
       }
-      runBlender(
+      if (!aggregateReady("canonical")) runBlender(
         exe,
         [
           "-b",
@@ -248,6 +263,8 @@ try {
           "--python",
           SCRIPT,
           "--",
+          "--request",
+          requestPaths.canonical,
           "--mode",
           "canonical",
           "--scene-id",
@@ -270,6 +287,10 @@ try {
       );
     }
 
+    for (const prefix of ["source", "canonical"]) {
+      for (const seed of seedList) verifyFlagshipSeed(outDir, prefix, seed, requests[prefix]);
+      if (!aggregateReady(prefix)) throw new Error("UNVERIFIED: stale or incomplete " + prefix + " ensemble; no display-only re-signing");
+    }
     const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
     const sceneInfo = JSON.parse(readFileSync(infoPath, "utf8"));
     const sourceMeta = JSON.parse(readFileSync(join(outDir, "source_meta.json"), "utf8"));
@@ -295,13 +316,14 @@ try {
       sourceHash: snapshot.sourceHash,
       externalFiles: sourceMeta.externalFiles,
       camera: {
-        id: activeCam.id,
-        resolution: sceneInfo.resolution,
-        pixelAspect: sceneInfo.pixelAspect ?? [1, 1],
+        id: sourceMeta.camera,
+        resolution: requests.source.resolution,
+        pixelAspect: snapshot.identity.pixelAspect ?? [1, 1],
         cameraHash: snapshot.identity.cameraHash
       },
       lighting: snapshot.identity.lightHash,
-      time: 0,
+      time: sourceMeta.sceneTime,
+      input: sourceMeta.input,
       quality: {
         samplesPerSeed: sourceMeta.samplesPerSeed,
         seeds: sourceMeta.seeds,
@@ -316,7 +338,9 @@ try {
     };
     const canonicalIdentity = {
       sceneHash: sceneInfo.cook.source.sha256,
-      cameraHash: snapshot.identity.cameraHash,
+      cameraHash: createHash("sha256").update(JSON.stringify(activeCam)).digest("hex"),
+      input: canonicalMeta.input,
+      quality: { ...requests.canonical.quality, seeds: canonicalMeta.seeds },
       blender: canonicalMeta.blenderVersion
     };
 
@@ -329,6 +353,8 @@ try {
     };
     const manifest = {
       protocol: CACHE_PROTOCOL,
+      bindingProtocol: FLAGSHIP_BINDING,
+      displayTransform: engineView.info,
       sceneId: id,
       pose: "original",
       resolution: [w, h],
@@ -358,6 +384,8 @@ try {
       outputs: allOutputs,
       verified: true
     };
+    manifest.keyDocuments = flagshipKeyDocuments(manifest);
+    verifyFlagshipManifest(outDir, manifest);
     writeFileSync(join(outDir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
     const totalBytes = Object.values(allOutputs).reduce((s, r) => s + r.bytes, 0);
     summary.push({
@@ -378,3 +406,10 @@ try {
 
 console.log("\n========== FLAGSHIP REFERENCES SUMMARY ==========");
 console.log(JSON.stringify(summary, null, 2));
+return summary;
+
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  await main();
+}

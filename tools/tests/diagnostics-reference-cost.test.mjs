@@ -1,14 +1,20 @@
 // A3 reference identity, cost attribution and dynamic coverage (refactoring plan V2 §2.2 steps 5–7). CPU only.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { abbaNetWin, buildViewportContext, computeScopeRoofline, evaluateAbba, resolveGpuProfile } from "../diagnostics/lib/roofline-model.mjs";
 import { renderT1, verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
-import { CACHE_PROTOCOL, canonicalKey, checkT2Manifest, displayKey, frameFile, readT2Frame, renderingKeys, sourceKey } from "../diagnostics/lib/reference-cache.mjs";
+import { CACHE_PROTOCOL, canonicalKey, checkT2Manifest, displayKey, flagshipRequest, frameFile, readT2Frame, renderingKeys, sourceKey,
+  verifyFlagshipInput, verifyFlagshipManifest, verifyFlagshipSeed, referenceFile } from "../diagnostics/lib/reference-cache.mjs";
+import { flagshipFixture } from "./helpers/flagship-fixture.mjs";
+import { engineDisplayTransform } from "../diagnostics/lib/engine-display.mjs";
+import { encodePng } from "../diagnostics/lib/png.mjs";
+import { buildFlagshipReferences } from "../diagnostics/build-flagship-references.mjs";
 import { auditSceneIdentity } from "../diagnostics/lib/scene-identity.mjs";
 import { compareScaleInputs, frameIdentity, referenceIdentity, rendererInput, scaleRequest, verifyInput } from "../diagnostics/lib/capture-identity.mjs";
 import { precisionGate, withBudget } from "../diagnostics/lib/l1-budget.mjs";
@@ -18,6 +24,181 @@ import { compareSingleVariableVariant } from "../diagnostics/t1-variant-delta.mj
 import { lightingParityAdapter } from "../diagnostics/browser/adapters.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
+
+test("R0.22: native seed and manifest consumers reject same-length mutations and invalidate only affected dependencies", () => {
+  const directory = mkdtempSync(join(tmpdir(), "ee-r022-reference-"));
+  try {
+    const fixture = flagshipFixture(directory);
+    const request = mode => flagshipRequest({ root: ROOT, ...fixture.paths, sceneId: fixture.sceneId, mode, blender: "5.3.0", samples: 128, maxBounces: 8 });
+    const seed = prefix => verifyFlagshipSeed(directory, prefix, 0, request(prefix));
+    verifyFlagshipManifest(directory, fixture.manifest);
+    seed("source"); seed("canonical");
+    const mutate = (file, change, check) => {
+      const before = readFileSync(file);
+      try { writeFileSync(file, change(before)); check(); } finally { writeFileSync(file, before); }
+    };
+    mutate(join(directory, "source_s0.f32"), bytes => { const changed = Buffer.from(bytes); changed[0] ^= 1; return changed; }, () => {
+      assert.throws(() => seed("source"), /content changed/);
+      assert.throws(() => verifyFlagshipManifest(directory, fixture.manifest), /content changed/);
+      seed("canonical");
+    });
+    mutate(fixture.texture, () => "texture-b", () => {
+      assert.throws(() => seed("source"), /dependency content changed/);
+      seed("canonical");
+    });
+    mutate(fixture.environment, () => "environment-b", () => {
+      assert.throws(() => seed("canonical"), /dependency content changed/);
+      seed("source");
+    });
+    mutate(join(directory, "canonical_s0.f32"), bytes => { const changed = Buffer.from(bytes); changed[0] ^= 1; return changed; }, () => {
+      assert.throws(() => seed("canonical"), /content changed/);
+      seed("source");
+    });
+    mutate(fixture.paths.blendPath, bytes => Buffer.from(bytes.toString().replace("input", "inpuX")), () => {
+      assert.throws(() => seed("source"), /snapshot/);
+      seed("canonical");
+    });
+    mutate(fixture.paths.glbPath, bytes => Buffer.from(bytes.toString().replace("input", "inpuX")), () => {
+      assert.throws(() => seed("canonical"), /GLB/);
+      seed("source");
+    });
+    mutate(fixture.paths.infoPath, bytes => { const info = JSON.parse(bytes); info.lights[0].intensity++; return JSON.stringify(info); }, () => {
+      assert.throws(() => seed("canonical"), /request changed/);
+      seed("source");
+    });
+    mutate(fixture.paths.calibrationPath, () => '{"scale":{"point":2}}', () => {
+      assert.throws(() => seed("canonical"), /request changed/);
+      seed("source");
+    });
+    const canonicalBefore = request("canonical");
+    mutate(fixture.paths.infoPath, bytes => { const info = JSON.parse(bytes); info.viewSettings.exposure = 2; return JSON.stringify(info); }, () => {
+      assert.deepEqual(request("canonical"), canonicalBefore, "display does not invalidate B linear input");
+      seed("canonical"); seed("source");
+    });
+    for (const change of [{ seed: 1 }, { quality: { ...fixture.requests.source.quality, samplesPerSeed: 256 } },
+      { quality: { ...fixture.requests.source.quality, maxBounces: 9 } }, { blender: "5.4" }, { resolution: [8, 8] }]) {
+      assert.throws(() => verifyFlagshipInput({ ...fixture.inputs.source, request: { ...fixture.requests.source, seed: 0 } },
+        { ...fixture.requests.source, seed: 0, ...change }), /request changed/);
+    }
+    mutate(join(directory, "source_s0_meta.json"), bytes => { const meta = JSON.parse(bytes); meta.seed = 1; return JSON.stringify(meta); }, () => {
+      assert.throws(() => seed("source"), /identity/);
+    });
+    mutate(join(directory, "source_s0_meta.json"), bytes => { const meta = JSON.parse(bytes); meta.settings.use_denoising = true; return JSON.stringify(meta); }, () => {
+      assert.throws(() => seed("source"), /actual Cycles settings/);
+    });
+    const legacy = structuredClone(fixture.manifest); delete legacy.bindingProtocol;
+    assert.throws(() => verifyFlagshipManifest(directory, legacy), /UNVERIFIED/);
+    verifyFlagshipManifest(directory, fixture.manifest);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+function auditPython() {
+  const manifest = JSON.parse(readFileSync(join(ROOT, ".local/tools/toolchain-manifest.json"), "utf8")).pythonAudit;
+  return { exe: process.env.EENGINE_PYTHON ?? manifest.exe, env: { ...process.env, PYTHONPATH: manifest.sitePackages, CUDA_VISIBLE_DEVICES: "", PYTHONIOENCODING: "utf-8" } };
+}
+
+test("R0.22: actual A/B/C CLI validates content, frame, camera and display before scoring, with no resize", () => {
+  const directory = join(ROOT, ".local/validation/R0.22/cpu-abc");
+  const fixture = flagshipFixture(directory);
+  const python = auditPython();
+  const outcomes = [];
+  const check = (name, expected, change = () => {}) => {
+    const before = new Map([fixture.liveMeta, fixture.liveF32, fixture.livePng, join(directory, "manifest.json"), join(directory, "source_s1_meta.json")].map(file => [file, readFileSync(file)]));
+    try {
+      change();
+      const run = spawnSync(python.exe, [join(ROOT, "tools/diagnostics/compare-flagship-abc.py"), "--scene", fixture.sceneId,
+        "--ref-dir", directory, "--live-f32", fixture.liveF32, "--live-png", fixture.livePng, "--out-dir", join(directory, "report"), "--cpu-metrics", "--validate-only"],
+      { cwd: ROOT, env: python.env, encoding: "utf8", timeout: 10000 });
+      assert.equal(run.error, undefined, name);
+      const result = JSON.parse(run.stdout);
+      outcomes.push({ name, expected, status: result.status, reason: result.reason ?? null, exitCode: run.status });
+      writeFileSync(join(directory, name + "-live-meta.json"), readFileSync(fixture.liveMeta));
+      assert.equal(result.status, expected, `${name}: ${run.stdout} ${run.stderr}`);
+      assert.equal(run.status, expected === "VALID" ? 0 : expected === "UNCOVERED" ? 4 : 2, name);
+    } finally { for (const [file, bytes] of before) writeFileSync(file, bytes); }
+  };
+  check("positive", "VALID");
+  check("wrong-c-frame", "INVALID", () => { const meta = fixture.readMeta(); meta.viewFrame++; writeFileSync(fixture.liveMeta, JSON.stringify(meta)); });
+  check("wrong-implementation", "INVALID", () => { const meta = fixture.readMeta(); meta.implementation.head = "unknown"; fixture.resealLive(meta); });
+  check("wrong-reference", "INVALID", () => { const meta = fixture.readMeta(); meta.referenceKeys.linearKey = "0".repeat(64); fixture.resealLive(meta); });
+  check("wrong-display", "INVALID", () => { const meta = fixture.readMeta(); meta.displayTransform.exposure = 2; fixture.resealLive(meta); });
+  check("wrong-camera", "INVALID", () => { const meta = fixture.readMeta(); meta.camera.id = "other"; fixture.resealLive(meta); });
+  check("same-length-live-content", "INVALID", () => { const bytes = readFileSync(fixture.liveF32); bytes[0] ^= 1; writeFileSync(fixture.liveF32, bytes); });
+  check("wrong-display-size", "INVALID", () => {
+    writeFileSync(fixture.livePng, encodePng(8, 8, new Uint8Array(8 * 8 * 4).fill(255)));
+    const meta = fixture.readMeta(); meta.outputs["live_engine_display.png"] = referenceFile(fixture.livePng); fixture.resealLive(meta);
+  });
+  check("legacy-reference", "UNCOVERED", () => { const meta = structuredClone(fixture.manifest); delete meta.bindingProtocol; writeFileSync(join(directory, "manifest.json"), JSON.stringify(meta)); });
+  check("mixed-seed-dependencies", "INVALID", () => {
+    const file = join(directory, "source_s1_meta.json"); const meta = JSON.parse(readFileSync(file, "utf8"));
+    meta.input.dependencies = []; writeFileSync(file, JSON.stringify(meta));
+  });
+  writeFileSync(join(directory, "controls.json"), JSON.stringify({ protocol: "eengine-r022-cpu-controls-v1", gpuRuns: 0, outcomes }, null, 2));
+});
+
+test("R0.22: installed CPU FLIP returns scalar zero for identical images and correct known distributions", () => {
+  const python = auditPython();
+  const code = [
+    "import sys, importlib.util, numpy as np, json, math",
+    "sys.path.insert(0, sys.argv[1])",
+    "spec=importlib.util.spec_from_file_location('flagship_abc',sys.argv[2]); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+    "a=np.zeros((16,16,3),dtype=np.uint8); same=m.compute_flip(a,a)",
+    "assert all(same[k]==0 for k in ['mean','median','p95','p99']); assert same['pixelsBelow0_1']==1 and same['channels']==1 and same['pixels']==256",
+    "b=a.copy(); b[8,8,:]=255; pixel=m.compute_flip(a,b); assert 0<pixel['mean']<=1 and pixel['channels']==1",
+    "known=m.scalar_error_stats(np.array([[0,.25],[.5,1]])); assert known['mean']==.4375 and known['median']==.375 and math.isclose(known['p95'],.925) and math.isclose(known['p99'],.985) and known['pixelsBelow0_1']==.25",
+    "try: m.scalar_error_stats(np.zeros((2,2,3)))",
+    "except ValueError: pass",
+    "else: raise AssertionError('pseudocolor accepted')",
+    "assert m.linear_stats(np.zeros((1,1,3)),np.zeros((1,1,3)))['meanAbsRgb']==0",
+    "print(json.dumps({'same':same,'singlePixel':pixel,'known':known,'pseudocolorRejected':True,'gpuRuns':0}))"
+  ].join("\n");
+  const run = spawnSync(python.exe, ["-c", code, join(ROOT, "tools/diagnostics"), join(ROOT, "tools/diagnostics/compare-flagship-abc.py")],
+    { env: python.env, encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, run.stderr);
+  mkdirSync(join(ROOT, ".local/validation/R0.22"), { recursive: true });
+  writeFileSync(join(ROOT, ".local/validation/R0.22/flip-scalar.json"), run.stdout);
+});
+
+test("R0.22: actual grading LUT content changes only the display key", async () => {
+  const source = sourceKey({ sourceHash: "source", externalFiles: [], camera: "camera", lighting: "light", time: 0, quality: {}, blender: "5.3" });
+  const first = await engineDisplayTransform(ROOT, { fixedExposure: 1, post: { colorGrading: { saturation: 1 } } });
+  const changed = await engineDisplayTransform(ROOT, { fixedExposure: 1, post: { colorGrading: { saturation: 0 } } });
+  assert.notEqual(first.info.lutHash, changed.info.lutHash);
+  assert.notEqual(displayKey(source, first.info), displayKey(source, changed.info));
+  assert.equal(sourceKey({ sourceHash: "source", externalFiles: [], camera: "camera", lighting: "light", time: 0, quality: {}, blender: "5.3" }), source);
+});
+
+test("R0.22: actual display-only producer reuses verified A/B linear files and refuses to re-sign corrupt seeds", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "ee-r022-display-"));
+  const savedLog = console.log;
+  try {
+    const references = join(directory, "references");
+    const fixture = flagshipFixture(join(references, "classroom/original"));
+    const values = { scenes: "classroom", samples: "128", seeds: "0,1", "max-bounces": "8", "timeout-ms": "2000", "skip-render": true };
+    const options = { referenceRoot: references, calibrationPath: fixture.paths.calibrationPath,
+      sceneRegistry: { classroom: { blend: fixture.paths.blendPath, glb: fixture.paths.glbPath, sourceRoot: fixture.directory, assetDir: fixture.directory } } };
+    const files = ["source_s0.f32", "source_s1.f32", "source_linear.f32", "canonical_s0.f32", "canonical_s1.f32", "canonical_linear.f32"];
+    const before = files.map(name => ({ name, bytes: readFileSync(join(fixture.directory, name)), modified: statSync(join(fixture.directory, name)).mtimeMs }));
+    console.log = () => {};
+    await buildFlagshipReferences(values, options);
+    const first = JSON.parse(readFileSync(join(fixture.directory, "manifest.json"), "utf8"));
+    const displayState = join(directory, "display-state.json");
+    writeFileSync(displayState, JSON.stringify({ fixedExposure: 1, post: { colorGrading: { saturation: 0 } } }));
+    await buildFlagshipReferences({ ...values, "display-state": displayState }, options);
+    const second = JSON.parse(readFileSync(join(fixture.directory, "manifest.json"), "utf8"));
+    assert.equal(first.linearKey, second.linearKey);
+    assert.equal(first.canonicalKey, second.canonicalKey);
+    assert.notEqual(first.displayKeys.sourceEngine, second.displayKeys.sourceEngine);
+    for (const prior of before) {
+      assert.deepEqual(readFileSync(join(fixture.directory, prior.name)), prior.bytes);
+      assert.equal(statSync(join(fixture.directory, prior.name)).mtimeMs, prior.modified, "linear file must not even be rewritten");
+    }
+    const bad = Buffer.from(before[0].bytes); bad[0] ^= 1;
+    writeFileSync(join(fixture.directory, before[0].name), bad);
+    await assert.rejects(buildFlagshipReferences(values, options), /content changed/);
+    assert.deepEqual(JSON.parse(readFileSync(join(fixture.directory, "manifest.json"), "utf8")), second, "bad inputs must not replace the last valid manifest");
+  } finally { console.log = savedLog; rmSync(directory, { recursive: true, force: true }); }
+});
 
 test("R0.04c: original, converted, live, frozen and display keys have separate invalidation boundaries", () => {
   const source = { sourceHash: "blend", externalFiles: ["albedo"], camera: [1, 2, 3], lighting: "day", time: 0, quality: [1, 2], blender: "5.3" };

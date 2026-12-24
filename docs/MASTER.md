@@ -22,7 +22,7 @@ verifies:
 
 | 当前 Task | 状态 | 已闭合至 | 当前提交/证据 | 下一动作 |
 |---|---|---|---|---|
-| [R0.22](design/eengine-universal-runbook.md#r022) | READY | R0.21 随本提交闭合（CPU 工具门 E），未签全产品 | [复核记录](performance/README.md#recheck-evidence)；R0.21 gate 20/20、evidence-set 13/13、32 个控制符合预期 | 按用户授权连续执行 R0.22；不启动 GPU 或全库 |
+| [R0.22](design/eengine-universal-runbook.md#r022) | VERIFIED_UNCOMMITTED | R0.21 已提交 663f6aacc；R0.22 CPU 身份/内容/标量 FLIP 门闭合，未签 GPU | [复核记录](performance/README.md#recheck-evidence)；reference-cost 21/21、gate 20/20、evidence-set 13/13、check:docs 通过；`.local/validation/R0.22/cpu-abc/controls.json` | R0.23：逐帧 identity 与实际工作计量 |
 
 审计基点 06c355553，R0 施工基点 090ab287b，R2 接手基点 0f13d27b7，仍有 4 个并行引擎改动文件（`GeometryPageStreamingRuntime.ts`、`ViewGeometryExecution.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`，合计 51+/8-）；恢复必须重新核对 `git status --short --branch`、HEAD 和作用域内 AGENTS。禁止暂存、覆盖或借用并行改动作为本卡成果。R2 授权施工已全部完成；未经新授权禁止推送、跑全库或进入 R3。
 
@@ -41,11 +41,9 @@ verifies:
 
 ## 交接槽（原位替换，不累积第二份日志）
 
-- **R0.21 · 随本提交闭合（CPU 工具门 E）**：
-  - **假设**：非空 ID、自报 verdict/decision 不能证明原始证据存在、内容完整或与当前输入绑定。原始入口在 `tools/diagnostics/lib/product-coverage.mjs` 只聚合 caller items，因此 158 项同一不存在 ID 可 PASS；本轮早先把另一份自报 JSON 当原件的实现与 VERIFIED 声明已纠正。
-  - **能解释 / 不能解释**：能解释无原件、错事件和原始 FAIL 被自报 PASS 掩盖；不能据此推断任何历史人员造假，也不能证明渲染画质/性能修复。最小反证是同一原件的内容摘要、子记录和当前身份独立置换。
-  - **源码链**：`productPlan/coverageDecision → readEvidence/evidenceReference → replayOriginal → parity.gate/evaluateMetrics → summarize/dualVerdict`。`compare-renderers.main` 在采集前 buildReceipt，`parity.main/buildParityEvidence` 保存绑定 summary/metrics/gate 的原件；旧 metrics 只沿用采集时 identity，缺 receipt 不重签。
-  - **覆盖与兼容**：required 仍为 158；单原件允许多 item，但 case/pose、完整 event frame 集、producer/consumer 逐项核对。旧覆盖 schema 保留；无 evidenceHash 明确 UNCOVERED，旧 native ledger 重放 raw 数值且保持 PENDING；没有受支持 adapter 的 scene/capability 仍 UNCOVERED。新增生产者发证路径经过 CPU 已知答案构造/重放，未声称采了新的 GPU 多事件实景。
-  - **证据与验证**：`.local/validation/R0.21/controls/summary.json` 及同目录各原件/索引/覆盖收据/decision；32 项全部与预期相符（2 个正控 PASS；负控 18 INVALID、10 UNCOVERED、2 FAIL）。点名 `tools/tests/diagnostics-gate.test.mjs` 20/20（6 s）、`tools/tests/diagnostics-evidence-set.test.mjs` 13/13（2 s）；`npm run check:docs` 与 `git diff --check` 通过。测试内部 90 s、CLI 子进程 15 s 超时；证据 <1 MiB。失败保留负控，只撤本卡候选，不动用户文件、不升级 GPU/全库。
-  - **未推进与工作树整理**：R0.22/R0.25 提前候选已保存为 `.local/validation/R0.21/deferred-candidates.patch` 并撤出工作树，不计闭合。R0.23/R0.24 既有点名单测通过不构成卡验收，未更改其状态。后续继续按 Runbook 原顺序。
-  - **保护与操作**：四个并行源码逐字节 hash 与本轮开始时一致，见 `.local/validation/R0.21/protected-before.json`；本提交仅包含 R0.21 和必要文档入口，四个并行文件未暂存；没有推送、新 GPU 运行或全库测试。构建过的撤出候选产物不作当前卡验收依据。
+- **R0.22 · VERIFIED_UNCOMMITTED（参考身份与单通道评分 CPU 门 E）**：
+  - **根因**：seed 复用只看输出长度；B key 不绑定质量/输入；C 文件未绑定 capture receipt、参考键、帧、相机和显示变换；FLIP 默认 applyMagma=true 导致伪彩参与 p95/p99。
+  - **修复链**：reference-cache.mjs 引入依赖绑定、逐 seed content hash、实际 Cycles settings、A/B quality/input keys、manifest output/resolution 校验和 live frame contract；Cycles producer 写 request/dependency receipts；live producer 写 eengine-flagship-live-v2；compare Python 先校验 A/B/C 内容和 identity，再用 applyMagma=False 的单通道 FLIP scalar map；display LUT 只改变 display key，不重烤线性输出。
+  - **CPU 证据**：diagnostics-reference-cost.test.mjs 21/21；diagnostics-gate.test.mjs 20/20；diagnostics-evidence-set.test.mjs 13/13；npm run check:docs PASS；已知答案同图 FLIP mean/median/p95/p99=0，单像素和分布统计有界且 coverage 正确；完整 A/B/C CPU 闭合残差 0，FLIP 全零，JOD=10。
+  - **未验证**：没有启动 Blender、浏览器或 GPU；未签真实三座旗舰重烤/实机画质。缺旧 manifest binding 的参考明确 UNVERIFIED，不能沿用历史 PASS。
+  - **工作树**：R0.22 提交只包含 diagnostics 工具、CPU 测试夹具和 MASTER 指针；四个并行 engine 文件未触碰，R0.25 候选不在提交内。

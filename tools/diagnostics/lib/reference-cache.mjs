@@ -1,16 +1,146 @@
 import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { canonicalJson, contentHash } from "../../../engine/tools/asset-compiler-store.mjs";
 
 export const CACHE_PROTOCOL = "eengine-reference-v2";
 const key = (domain, fields) => contentHash(canonicalJson({ protocol: CACHE_PROTOCOL, domain, fields }));
 
-export function sourceKey({ sourceHash, externalFiles, camera, lighting, time, quality, blender }) {
-  return key("A", { sourceHash, externalFiles, camera, lighting, time, quality, blender });
+export function sourceKey({ sourceHash, externalFiles, camera, lighting, time, quality, blender, input }) {
+  return key("A", { sourceHash, externalFiles, camera, lighting, time, quality, blender, ...(input ? { input } : {}) });
 }
 
-export function canonicalKey({ sceneHash, cameraHash, blender }) {
-  return key("B", { sceneHash, cameraHash, blender });
+export function canonicalKey({ sceneHash, cameraHash, blender, input, quality }) {
+  return key("B", { sceneHash, cameraHash, blender, ...(input ? { input } : {}), ...(quality ? { quality } : {}) });
+}
+
+export const FLAGSHIP_BINDING = "eengine-flagship-binding-v1";
+
+export function referenceFile(path) {
+  const bytes = readFileSync(path);
+  return { path: resolve(path).replaceAll("\\", "/"), bytes: bytes.length, sha256: contentHash(bytes) };
+}
+
+export function linearSceneInfo(info) {
+  return Object.fromEntries(["sceneId", "resolution", "pixelAspect", "cameras", "world", "sun", "lights"]
+    .filter(field => info[field] !== undefined).map(field => [field, info[field]]));
+}
+
+/** A reads the original blend; B reads the converted scene and calibrated lighting. Display is derived separately. */
+export function flagshipRequest({ root, sceneId, mode, blendPath, glbPath, infoPath, snapshotPath, calibrationPath, blender, samples, maxBounces, backend = "AUTO" }) {
+  if (!["source", "canonical"].includes(mode) || !Number.isSafeInteger(samples) || samples < 1 || !Number.isSafeInteger(maxBounces) || maxBounces < 1) {
+    throw new Error("invalid flagship request");
+  }
+  const info = JSON.parse(readFileSync(infoPath, "utf8"));
+  const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
+  const primary = referenceFile(mode === "source" ? blendPath : glbPath);
+  if (primary.sha256 !== (mode === "source" ? snapshot.sourceHash : info.cook?.source?.sha256)) {
+    throw new Error("STALE: source snapshot or converted GLB identity mismatch");
+  }
+  const files = [primary,
+    referenceFile(resolve(root, "tools/diagnostics/oracles/t1-cycles/render_flagship_refs.py")),
+    referenceFile(resolve(root, "tools/diagnostics/lib/flagship_contract.py"))];
+  if (mode === "canonical") files.push(referenceFile(calibrationPath));
+  return {
+    protocol: FLAGSHIP_BINDING, mode, sceneId, blender, backend,
+    resolution: mode === "source" ? snapshot.identity.resolution : info.resolution,
+    quality: { samplesPerSeed: samples, maxBounces, denoise: false, adaptiveSampling: false, clamp: [0, 0], filterGlossy: 0, caustics: true },
+    files,
+    ...(mode === "canonical" ? { sceneInfo: { path: resolve(infoPath).replaceAll("\\", "/"), linear: linearSceneInfo(info) } } : {})
+  };
+}
+
+export function verifyFlagshipInput(input, expected = null) {
+  if (input?.request?.protocol !== FLAGSHIP_BINDING || !Array.isArray(input.dependencies) ||
+      !Array.isArray(input.request.files) || input.request.files.length < 3) throw new Error("UNVERIFIED: legacy reference has no dependency identity");
+  if (expected && !isDeepStrictEqual(input.request, expected)) throw new Error("STALE: reference request changed");
+  for (const file of [...input.request.files, ...input.dependencies]) {
+    const actual = referenceFile(file.path);
+    if (actual.sha256 !== file.sha256 || actual.bytes !== file.bytes) throw new Error("STALE: dependency content changed: " + file.path);
+  }
+  const scene = input.request.sceneInfo;
+  if (scene && !isDeepStrictEqual(linearSceneInfo(JSON.parse(readFileSync(scene.path, "utf8"))), scene.linear)) {
+    throw new Error("STALE: converted scene lighting/camera/input changed");
+  }
+}
+
+export function verifyReferenceOutputs(directory, outputs, required) {
+  if (!outputs || !Object.keys(outputs).length) throw new Error("UNVERIFIED: missing output manifest");
+  for (const name of required) if (!outputs[name]) throw new Error("UNVERIFIED: missing required reference: " + name);
+  for (const [name, record] of Object.entries(outputs)) {
+    if (!/^[a-zA-Z0-9_.-]+$/.test(name)) throw new Error("INVALID: output path escapes reference directory");
+    const actual = referenceFile(join(directory, name));
+    if (actual.sha256 !== record.sha256 || actual.bytes !== record.bytes) throw new Error("INVALID: reference output content changed: " + name);
+  }
+}
+
+export function verifyFlagshipSeed(directory, prefix, seed, request) {
+  const meta = JSON.parse(readFileSync(join(directory, `${prefix}_s${seed}_meta.json`), "utf8"));
+  verifyFlagshipInput(meta.input, { ...request, seed });
+  if (meta.protocol !== "eengine-flagship-cycles-seed-v1" || meta.seed !== seed || meta.mode !== prefix || meta.sceneId !== request.sceneId ||
+      meta.samplesPerSeed !== request.quality.samplesPerSeed || meta.maxBounces !== request.quality.maxBounces ||
+      meta.blenderVersion !== request.blender || !isDeepStrictEqual([meta.width, meta.height], request.resolution)) {
+    throw new Error("INVALID: seed identity/quality/grid mismatch");
+  }
+  const settings = { samples: request.quality.samplesPerSeed, seed, max_bounces: request.quality.maxBounces,
+    use_denoising: false, use_adaptive_sampling: false, sample_clamp_direct: 0, sample_clamp_indirect: 0,
+    blur_glossy: 0, caustics_reflective: true, caustics_refractive: true };
+  if (!Object.entries(settings).every(([field, value]) => isDeepStrictEqual(meta.settings?.[field], value))) throw new Error("INVALID: actual Cycles settings mismatch");
+  verifyReferenceOutputs(directory, meta.outputs, [`${prefix}_s${seed}.f32`]);
+  if (meta.outputs[`${prefix}_s${seed}.f32`].bytes !== meta.width * meta.height * 12) throw new Error("INVALID: seed RGB extent mismatch");
+  return meta;
+}
+
+export function verifyFlagshipManifest(directory, manifest) {
+  if (manifest?.protocol !== CACHE_PROTOCOL || manifest.bindingProtocol !== FLAGSHIP_BINDING) throw new Error("UNVERIFIED: legacy flagship reference requires dependency-bound receipts");
+  if (sourceKey(manifest.source) !== manifest.linearKey || canonicalKey(manifest.canonical) !== manifest.canonicalKey) throw new Error("STALE: reference key mismatch");
+  const required = [];
+  for (const [prefix, identity] of [["source", manifest.source], ["canonical", manifest.canonical]]) {
+    verifyFlagshipInput(identity.input);
+    const request = identity.input.request;
+    if (request.mode !== prefix || request.sceneId !== manifest.sceneId || identity.blender !== request.blender ||
+        (prefix === "source" ? identity.sourceHash : identity.sceneHash) !== request.files[0].sha256 ||
+        !Object.entries(request.quality).every(([field, value]) => isDeepStrictEqual(identity.quality?.[field], value)) ||
+        !isDeepStrictEqual(request.resolution, manifest.resolution)) throw new Error("INVALID: reference scene/grid/quality mismatch");
+    const seeds = identity.quality?.seeds;
+    if (!Array.isArray(seeds) || seeds.length < 2 || new Set(seeds).size !== seeds.length) throw new Error("INVALID: reference seed set missing");
+    for (const seed of seeds) {
+      const meta = verifyFlagshipSeed(directory, prefix, seed, request);
+      if (!isDeepStrictEqual(meta.input.dependencies, identity.input.dependencies)) throw new Error("INVALID: seed ensemble dependency mismatch");
+    }
+    required.push(...seeds.map(seed => `${prefix}_s${seed}.f32`), `${prefix}_linear.f32`, `${prefix}_engine_display.png`);
+  }
+  for (const [prefix, linear] of [["source", manifest.linearKey], ["canonical", manifest.canonicalKey]]) {
+    if (manifest.displayKeys?.[prefix + "Engine"] !== displayKey(linear, manifest.displayTransform)) throw new Error("INVALID: display transform key mismatch");
+  }
+  verifyReferenceOutputs(directory, manifest.outputs, required);
+}
+
+/** Exact serialized key documents let the Python consumer verify JS keys without reformatting floating-point JSON. */
+export function flagshipKeyDocuments(manifest) {
+  const result = {
+    linearKey: canonicalJson({ protocol: CACHE_PROTOCOL, domain: "A", fields: manifest.source }),
+    canonicalKey: canonicalJson({ protocol: CACHE_PROTOCOL, domain: "B", fields: manifest.canonical })
+  };
+  for (const [prefix, linear] of [["source", manifest.linearKey], ["canonical", manifest.canonicalKey]]) {
+    result[prefix + "Engine"] = canonicalJson({ protocol: CACHE_PROTOCOL, domain: "display", fields: { linear, transform: manifest.displayTransform } });
+  }
+  return result;
+}
+
+export function flagshipLiveMeta({ sceneId, reference, camera, actual, signal, displayTransform, implementation, outputs, sampling }) {
+  // Both exported camera values and GPU camera storage are binary32. Compare that representation, not an arbitrary epsilon.
+  const sameFloat = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.fround(a) === Math.fround(b);
+  if (actual.viewFrame !== signal.view || !camera.position.every((value, axis) => sameFloat(value, actual.camera?.position?.[axis])) ||
+      !sameFloat(camera.fovDegrees, actual.camera?.fov) || !sameFloat(camera.near, actual.camera?.near) || !sameFloat(camera.far, actual.camera?.far)) {
+    throw new Error("INVALID: actual live camera/frame differs from reference pose");
+  }
+  const identity = { sceneId, pose: "original", resolution: signal.grid, camera,
+    observed: { camera: actual.camera, lighting: actual.lighting, photography: actual.photography, event: actual.event },
+    viewFrame: actual.viewFrame, signal, displayTransform, implementation, outputs, sampling,
+    referenceKeys: { linearKey: reference.linearKey, canonicalKey: reference.canonicalKey } };
+  const identityJson = canonicalJson(identity);
+  return { protocol: "eengine-flagship-live-v2", ...identity, identityJson, captureKey: contentHash(identityJson) };
 }
 
 export function renderingKeys({ scene, implementation, device, sampling, trajectory, output, live, reference, display }) {

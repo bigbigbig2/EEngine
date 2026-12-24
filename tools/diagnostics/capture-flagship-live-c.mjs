@@ -4,7 +4,9 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
 import { captureChannels, openSession, pick, REPO_ROOT } from "./browser/session.mjs";
-import { engineDisplayTransform } from "./lib/engine-display.mjs";
+import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
+import { flagshipLiveMeta, referenceFile, verifyFlagshipManifest } from "./lib/reference-cache.mjs";
+import { sourceIdentity } from "./lib/evidence-set.mjs";
 import { heroEvents } from "./lib/hero-baseline.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { signalIdentity } from "./lib/signal-identity.mjs";
@@ -22,7 +24,7 @@ const { values } = parseArgs({
 const scenes = values.scenes.split(",").map(s => s.trim()).filter(Boolean);
 const settle = Number(values.settle);
 const timeout = Number(values.timeout);
-const engineView = await engineDisplayTransform(REPO_ROOT, { fixedExposure: 1, displayExposure: 1 });
+if (!Number.isSafeInteger(settle) || settle < 0 || !Number.isFinite(timeout) || timeout <= 0) throw new Error("invalid capture sampling/deadline");
 const manifestToolchain = JSON.parse(readFileSync(resolve(REPO_ROOT, ".local/tools/toolchain-manifest.json"), "utf8"));
 const pythonExe = manifestToolchain.pythonAudit?.exe;
 
@@ -67,6 +69,10 @@ try {
   for (const id of scenes) {
     const info = JSON.parse(readFileSync(resolve(REPO_ROOT, `.local/assets/blender-${id}/scene-info.json`), "utf8"));
     const [w, h] = info.resolution;
+    const referenceDirectory = resolve(REPO_ROOT, ".local/validation/references", id, "original");
+    const reference = JSON.parse(readFileSync(join(referenceDirectory, "manifest.json"), "utf8"));
+    verifyFlagshipManifest(referenceDirectory, reference);
+    const implementation = sourceIdentity(REPO_ROOT);
     const camId = heroEvents[id].camera;
     const outDir = resolve(REPO_ROOT, ".local/validation/R0.20/parity", id);
     mkdirSync(outDir, { recursive: true });
@@ -126,6 +132,7 @@ try {
       let actual;
       let linRgb;
       let physSig;
+      let displayState;
       try {
         await session.ecp("visual", "set_capture_taps", { taps: ["physical.composite"] });
         actual = await step(false);
@@ -141,6 +148,8 @@ try {
           throw new Error(`grid mismatch on ${id}: ${channels.physical_composite.width}x${channels.physical_composite.height} !== ${w}x${h}`);
         }
         linRgb = pick(channels.physical_composite, [0, 1, 2]);
+        displayState = await captureDisplayState(session);
+        if (displayState.viewFrame !== physSig.view) throw new Error("display state belongs to another view");
         await session.page.locator("#viewport").screenshot({ path: join(outDir, "live_canvas.png"), timeout: 10000 });
       } finally {
         const off = await session.ecp("visual", "clear_capture_taps");
@@ -149,19 +158,16 @@ try {
 
       const f32Path = join(outDir, "live_linear.f32");
       writeFileSync(f32Path, Buffer.from(linRgb.buffer, linRgb.byteOffset, linRgb.byteLength));
+      const engineView = await engineDisplayTransform(REPO_ROOT, displayState);
       const rgba = engineView.apply(linRgb, w, h);
       const dispPath = join(outDir, "live_engine_display.png");
       writeFileSync(dispPath, encodePng(w, h, rgba));
-      const capMeta = {
-        sceneId: id,
-        resolution: [w, h],
-        camera: activeCam.id,
-        viewFrame: actual.viewFrame,
-        signal: physSig,
-        photography: actual.photography,
-        settleFrames: settle
-      };
+      if (JSON.stringify(sourceIdentity(REPO_ROOT)) !== JSON.stringify(implementation)) throw new Error("source changed during live capture");
+      const capMeta = flagshipLiveMeta({ sceneId: id, reference, camera: activeCam, actual, signal: physSig,
+        displayTransform: engineView.info, implementation, sampling: { settleFrames: settle, dt: 1 / 60 },
+        outputs: { "live_linear.f32": referenceFile(f32Path), "live_engine_display.png": referenceFile(dispPath) } });
       writeFileSync(join(outDir, "live_meta.json"), JSON.stringify(capMeta, null, 2) + "\n");
+      writeFileSync(join(outDir, "live_display_state.json"), JSON.stringify(displayState, null, 2) + "\n");
       captured.push({ id, outDir, f32Path, dispPath, w, h });
       console.log(`[live-c] Captured ${id} ${w}x${h} viewFrame=${actual.viewFrame}`);
     } finally {

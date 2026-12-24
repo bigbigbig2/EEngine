@@ -28,23 +28,19 @@ if os.path.isdir(SITE_DIR) and SITE_DIR not in sys.path:
 import cv2
 import numpy as np
 
-try:
-    import flip_evaluator as flip
-except Exception:
-    flip = None
+from lib.flagship_contract import validate_comparison
 
-try:
-    import torch
-    import pycvvdp
-except Exception:
-    torch = None
-    pycvvdp = None
+flip = None
+torch = None
+pycvvdp = None
 
 
 def load_f32(path, w, h):
     arr = np.fromfile(path, dtype="<f4")
     if arr.size != w * h * 3:
         raise ValueError(f"{path}: size {arr.size} != {w}*{h}*3")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"INVALID: nonfinite linear RGB: {path}")
     return arr.reshape(h, w, 3)
 
 
@@ -80,8 +76,8 @@ def linear_stats(ref, test):
     mean_t = float(np.mean(lt))
     # 16x16 tile max error for worst ROI localization
     h, w = lr.shape
-    th, tw = max(1, h // 16), max(1, w // 16)
-    crop = log_diff[: th * 16, : tw * 16].reshape(th, 16, tw, 16).mean(axis=(1, 3))
+    # Include partial border tiles: ROI localization must use the same full pixel domain as the statistics.
+    crop = np.array([[np.mean(log_diff[y:y + 16, x:x + 16]) for x in range(0, w, 16)] for y in range(0, h, 16)])
     wy, wx = np.unravel_index(np.argmax(crop), crop.shape)
     return {
         "refMeanLum": round(mean_r, 6),
@@ -98,17 +94,28 @@ def linear_stats(ref, test):
     }
 
 
+def scalar_error_stats(error_map):
+    values = np.asarray(error_map, dtype=np.float64)
+    if values.ndim == 3 and values.shape[2] == 1:
+        values = values[:, :, 0]
+    if values.ndim != 2 or not values.size or not np.all(np.isfinite(values)) or np.min(values) < 0 or np.max(values) > 1:
+        raise ValueError("INVALID: FLIP requires a finite [0,1] single-channel scalar map")
+    return {"mean": float(np.mean(values)), "median": float(np.median(values)),
+            "p95": float(np.percentile(values, 95)), "p99": float(np.percentile(values, 99)),
+            "pixelsBelow0_1": float(np.mean(values < 0.1)), "pixels": int(values.size), "channels": 1}
+
+
 def compute_flip(ref_srgb_u8, test_srgb_u8):
+    global flip
     if flip is None:
-        return None
+        import flip_evaluator as flip
+    if ref_srgb_u8.shape != test_srgb_u8.shape:
+        raise ValueError("INVALID: FLIP grids differ")
     r = ref_srgb_u8.astype(np.float32) / 255.0
     t = test_srgb_u8.astype(np.float32) / 255.0
-    err_map, mean_val, _ = flip.evaluate(r, t, "LDR")
-    return {
-        "mean": round(float(mean_val), 5),
-        "p95": round(float(np.percentile(err_map, 95)), 5),
-        "p99": round(float(np.percentile(err_map, 99)), 5),
-    }
+    # One scalar sample per pixel. Never aggregate the three-channel visualization returned by default.
+    err_map, _, _ = flip.evaluate(r, t, "LDR", applyMagma=False, computeMeanError=False)
+    return scalar_error_stats(err_map)
 
 
 def compute_jod(ref_srgb_u8, test_srgb_u8, metric):
@@ -132,6 +139,7 @@ def make_heatmap(ref_u8, test_u8, gain=3.0):
 
 def make_crop4x_panel(imgs_u8, cx, cy, cw=96, ch=96):
     h, w, _ = imgs_u8[0].shape
+    cw, ch = min(cw, w), min(ch, h)
     x0 = max(0, min(w - cw, int(cx - cw // 2)))
     y0 = max(0, min(h - ch, int(cy - ch // 2)))
     strips = []
@@ -148,29 +156,44 @@ def main():
     p.add_argument("--ref-dir", required=True)
     p.add_argument("--live-f32", required=True)
     p.add_argument("--live-png", required=True)
+    p.add_argument("--live-meta")
+    p.add_argument("--validate-only", action="store_true")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--cpu-metrics", action="store_true")
     args = p.parse_args()
 
+    manifest, live_meta = validate_comparison(args.scene, args.ref_dir, args.live_f32, args.live_png,
+                                              args.live_meta or os.path.join(os.path.dirname(args.live_f32), "live_meta.json"))
+    if args.validate_only:
+        print(json.dumps({"status": "VALID", "sceneId": args.scene, "resolution": manifest["resolution"], "captureKey": live_meta["captureKey"]}))
+        return
     os.makedirs(args.out_dir, exist_ok=True)
-    manifest = json.load(open(os.path.join(args.ref_dir, "manifest.json"), "r", encoding="utf-8"))
     w, h = manifest["resolution"]
 
-    a_s0 = load_f32(os.path.join(args.ref_dir, "source_s0.f32"), w, h)
-    a_s1 = load_f32(os.path.join(args.ref_dir, "source_s1.f32"), w, h)
+    a_seeds = manifest["source"]["quality"]["seeds"]
+    b_seeds = manifest["canonical"]["quality"]["seeds"]
+    a_s0 = load_f32(os.path.join(args.ref_dir, f"source_s{a_seeds[0]}.f32"), w, h)
+    a_s1 = load_f32(os.path.join(args.ref_dir, f"source_s{a_seeds[1]}.f32"), w, h)
     a_lin = load_f32(os.path.join(args.ref_dir, "source_linear.f32"), w, h)
-    b_s0 = load_f32(os.path.join(args.ref_dir, "canonical_s0.f32"), w, h)
-    b_s1 = load_f32(os.path.join(args.ref_dir, "canonical_s1.f32"), w, h)
+    b_s0 = load_f32(os.path.join(args.ref_dir, f"canonical_s{b_seeds[0]}.f32"), w, h)
+    b_s1 = load_f32(os.path.join(args.ref_dir, f"canonical_s{b_seeds[1]}.f32"), w, h)
     b_lin = load_f32(os.path.join(args.ref_dir, "canonical_linear.f32"), w, h)
     c_lin = load_f32(args.live_f32, w, h)
 
     a_disp = load_png_rgb(os.path.join(args.ref_dir, "source_engine_display.png"))
     b_disp = load_png_rgb(os.path.join(args.ref_dir, "canonical_engine_display.png"))
     c_disp = load_png_rgb(args.live_png)
-    if c_disp.shape[:2] != (h, w):
-        c_disp = cv2.resize(c_disp, (w, h), interpolation=cv2.INTER_AREA)
+    if any(image.shape[:2] != (h, w) for image in (a_disp, b_disp, c_disp)):
+        raise ValueError("INVALID: A/B/C display resolution mismatch; formal comparison never resizes")
 
     # Display-domain images for seed pairs (approx sRGB via simple engine-matching check or direct linear->sRGB clamp)
+    global torch, pycvvdp
+    try:
+        import torch
+        import pycvvdp
+    except ImportError:
+        torch = None
+        pycvvdp = None
     metric = None
     if pycvvdp is not None and torch is not None:
         dev = torch.device("cpu" if args.cpu_metrics or not torch.cuda.is_available() else "cuda")
@@ -215,7 +238,12 @@ def main():
 
     report = {
         "protocol": "eengine-flagship-abc-parity-v1",
+        "status": "MEASURED" if all(value is not None for value in (ab_jod, bc_jod, ac_jod)) else "UNCOVERED",
+        "issues": [] if all(value is not None for value in (ab_jod, bc_jod, ac_jod)) else ["JOD unavailable; linear and FLIP results retained"],
         "sceneId": args.scene,
+        "metricProtocol": "FLIP-scalar-v1",
+        "captureKey": live_meta["captureKey"],
+        "implementation": live_meta["implementation"],
         "resolution": [w, h],
         "referenceKeys": {
             "linearKey": manifest["linearKey"],
@@ -249,7 +277,15 @@ def main():
         json.dump(report, f, indent=2)
         f.write("\n")
     print(json.dumps(report, indent=2))
+    if report["status"] == "UNCOVERED":
+        sys.exit(4)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        message = str(error)
+        status = "UNCOVERED" if isinstance(error, FileNotFoundError) or message.startswith("UNVERIFIED:") else "INVALID"
+        print(json.dumps({"status": status, "reason": message}))
+        sys.exit(4 if status == "UNCOVERED" else 2)

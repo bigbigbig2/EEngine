@@ -5,10 +5,12 @@
 // Not implemented (all off in the comparison ranges; reported if active): chromatic aberration, local exposure,
 // bloom / lens dirt, vignette, film grain. Dither is skipped (sub-LSB).
 // The grading math is imported from the compiled engine (engine/.test-dist), never re-derived here.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { contentHash } from "../../../engine/tools/asset-compiler-store.mjs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { unsupportedDisplayEffects } from "./display-guard.mjs";
+import { verifyTestBuild } from "../../test-build.mjs";
 
 const M709_TO_2020 = [
   [0.627404, 0.329282, 0.0433136],
@@ -52,6 +54,7 @@ export async function captureDisplayState(session) {
 let modules = null;
 async function engineModules(repoRoot) {
   if (modules) return modules;
+  await verifyTestBuild(repoRoot);
   const dist = resolve(repoRoot, "engine/.test-dist");
   const grading = resolve(dist, "render/surface/DisplayColorGrading.js");
   if (!existsSync(grading)) throw new Error("engine/.test-dist missing: run `npm --prefix engine run build:test`");
@@ -96,7 +99,8 @@ export async function engineDisplayTransform(repoRoot, state, mode = "standard")
   // An effect the CPU transform does not reproduce would be applied to the engine frame only: the comparison would be
   // silently invalid. Reporting is not enough (plan V2 §2.9 R0 guard fix).
   if (unsupported.length) throw new Error(`INVALID display state: unsupported effects active: ${unsupported.join(", ")}`);
-  const info = { exposure, toneMapping: state.toneMapping ?? "engine", rcasStrength: rcas, lutSize: N, unsupported };
+  const info = { exposure, toneMapping: state.toneMapping ?? "engine", rcasStrength: rcas, lutSize: N, unsupported,
+    lutHash: contentHash(lut), implementationHash: contentHash(readFileSync(import.meta.filename)) };
 
   const sample = (r, gg, b, out, o) => {
     const fx = r * (N - 1), fy = gg * (N - 1), fz = b * (N - 1);

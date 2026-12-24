@@ -29,6 +29,9 @@ import os
 import sys
 import time
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../lib")))
+from flagship_contract import file_record, read_json, validate_input, validate_seed
+
 import bpy
 import numpy as np
 import OpenImageIO as oiio
@@ -85,6 +88,7 @@ def parse_args():
     p.add_argument("--source-root", default="")
     p.add_argument("--glb", default="")
     p.add_argument("--scene-info", required=True)
+    p.add_argument("--request", required=True, help="CPU-planned dependency-bound linear request")
     p.add_argument("--calibration", default="")
     p.add_argument("--samples", type=int, default=128)
     p.add_argument("--seeds", default="0,1")
@@ -143,8 +147,8 @@ def relink_missing_images(source_root):
             img.filepath = cand
             try:
                 img.reload()
-            except Exception:
-                pass
+            except Exception as error:
+                raise ValueError("Failed to relink reference texture: " + cand) from error
             relinked.append(os.path.relpath(cand, source_root).replace("\\", "/"))
             external.append(os.path.relpath(cand, source_root).replace("\\", "/"))
     external.sort()
@@ -350,6 +354,20 @@ def load_calibration(path):
     return dict(LIGHT_SCALE)
 
 
+def input_dependencies():
+    paths = set()
+    for image in bpy.data.images:
+        if image.packed_file is not None or not image.filepath:
+            continue
+        path = bpy.path.abspath(image.filepath, library=image.library)
+        if not os.path.isfile(path):
+            raise FileNotFoundError("Unresolved reference image: " + path)
+        paths.add(os.path.abspath(path))
+    for library in bpy.data.libraries:
+        paths.add(os.path.abspath(bpy.path.abspath(library.filepath)))
+    return [file_record(path) for path in sorted(paths)]
+
+
 def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
     """Reconstruct B / T1-canonical independently from the published GLB + scene-info.json."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -460,8 +478,8 @@ def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
         sky_type = wspec.get("skyType", "NISHITA")
         try:
             sky.sky_type = sky_type
-        except Exception:
-            sky.sky_type = "NISHITA"
+        except Exception as error:
+            raise ValueError("Unsupported canonical sky model: " + sky_type) from error
         if hasattr(sky, "sun_elevation") and "sunElevationDeg" in wspec:
             sky.sun_elevation = math.radians(float(wspec["sunElevationDeg"]))
         if hasattr(sky, "sun_rotation") and "sunRotationDeg" in wspec:
@@ -484,8 +502,8 @@ def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
         env.image = bpy.data.images.load(env_path, check_existing=True)
         try:
             env.image.colorspace_settings.name = "Linear Rec.709"
-        except Exception:
-            pass
+        except Exception as error:
+            raise ValueError("Unsupported canonical environment color space") from error
         nt.links.new(env.outputs["Color"], bg.inputs["Color"])
         bg.inputs["Strength"].default_value = float(wspec.get("strength", 1.0))
     else:
@@ -573,8 +591,20 @@ def main():
         scene_info = json.load(f)
     scales = load_calibration(args.calibration)
     seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
-    if len(seeds) < 2:
+    if len(seeds) < 2 or len(set(seeds)) != len(seeds):
         raise ValueError("Need at least 2 seeds for unbiased seed-pair noise floor")
+
+    request = read_json(args.request)
+    validate_input({"request": request, "dependencies": []})
+    if (request["mode"] != args.mode or request["sceneId"] != args.scene_id
+            or request["blender"] != bpy.app.version_string.split()[0]
+            or (not args.finalize_only and request["backend"] != ("CPU" if args.cpu else args.backend))
+            or request["quality"]["samplesPerSeed"] != args.samples
+            or request["quality"]["maxBounces"] != args.max_bounces):
+        raise ValueError("Reference request does not match actual renderer/quality")
+    if args.mode == "canonical" and not args.finalize_only and (os.path.normcase(os.path.abspath(args.glb)) != os.path.normcase(os.path.abspath(request["files"][0]["path"]))
+            or os.path.normcase(os.path.abspath(args.scene_info)) != os.path.normcase(os.path.abspath(request["sceneInfo"]["path"]))):
+        raise ValueError("Canonical files differ from planned inputs")
 
     prefix = "source" if args.mode == "source" else "canonical"
 
@@ -605,8 +635,9 @@ def main():
         outputs = {}
         for seed in seeds:
             sm_path = os.path.join(out_dir, f"{prefix}_s{seed}_meta.json")
-            with open(sm_path, "r", encoding="utf-8") as f:
-                sm = json.load(f)
+            sm = validate_seed(out_dir, prefix, seed, request)
+            if seed_metas and sm["input"]["dependencies"] != seed_metas[0]["input"]["dependencies"]:
+                raise ValueError("Seed ensemble has different dependency sets")
             seed_metas.append(sm)
             w, h = int(sm["width"]), int(sm["height"])
             fn = f"{prefix}_s{seed}.f32"
@@ -652,6 +683,8 @@ def main():
             "totalRenderSeconds": round(sum(render_secs), 3),
             "noiseFloor": noise,
             "outputs": outputs,
+            "input": {"request": request, "dependencies": sm0["input"]["dependencies"]},
+            "sceneTime": sm0.get("sceneTime"),
         }
         meta_fp = os.path.join(out_dir, f"{prefix}_meta.json")
         with open(meta_fp, "w", encoding="utf-8") as f:
@@ -673,6 +706,13 @@ def main():
             raise FileNotFoundError(f"Canonical GLB not found: {args.glb}")
         scene = build_canonical_scene(scene_info, os.path.abspath(args.glb), args.scene_info)
 
+    if args.mode == "source" and os.path.normcase(os.path.abspath(bpy.data.filepath)) != os.path.normcase(os.path.abspath(request["files"][0]["path"])):
+        raise ValueError("Source blend differs from planned primary input")
+    expected_grid = [int(scene.render.resolution_x * scene.render.resolution_percentage / 100),
+                     int(scene.render.resolution_y * scene.render.resolution_percentage / 100)]
+    if expected_grid != request["resolution"]:
+        raise ValueError("Reference camera resolution differs from request")
+    dependencies = input_dependencies()
     device = setup_device(scene, args.cpu, args.backend)
     run_seeds = [args.single_seed] if args.single_seed is not None else seeds
     seed_rgbs = []
@@ -733,7 +773,10 @@ def main():
             "relinkedTextures": relinked,
             "renderSeconds": round(sec, 3),
             "outputs": seed_outputs,
+            "input": {"request": dict(request, seed=int(seed)), "dependencies": dependencies},
+            "sceneTime": {"frame": scene.frame_current, "subframe": float(scene.frame_subframe)},
         }
+        validate_input(seed_meta["input"])
         with open(os.path.join(out_dir, f"{prefix}_s{seed}_meta.json"), "w", encoding="utf-8") as f:
             json.dump(seed_meta, f, indent=2)
             f.write("\n")
@@ -788,6 +831,8 @@ def main():
         "totalRenderSeconds": round(sum(seed_seconds), 3),
         "noiseFloor": noise,
         "outputs": outputs,
+        "input": {"request": request, "dependencies": dependencies},
+        "sceneTime": {"frame": scene.frame_current, "subframe": float(scene.frame_subframe)},
     }
     meta_fp = os.path.join(out_dir, f"{prefix}_meta.json")
     with open(meta_fp, "w", encoding="utf-8") as f:

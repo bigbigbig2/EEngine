@@ -7,7 +7,7 @@ import { canonicalJson, contentHash } from "../../engine/tools/asset-compiler-st
 import { changedFiles, selectCases } from "./gate.mjs";
 import { productPlan } from "./lib/product-coverage.mjs";
 import { auditSceneIdentity } from "./lib/scene-identity.mjs";
-import { CACHE_PROTOCOL, canonicalKey, sourceKey } from "./lib/reference-cache.mjs";
+import { verifyFlagshipManifest } from "./lib/reference-cache.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -105,28 +105,15 @@ export function inspectScene(id, { repo = root, catalog = EXAMPLE_CATALOG, expec
       result.reference = "MISSING";
       if (existsSync(reference)) {
         const manifest = readJson(reference);
-        if (manifest.protocol !== CACHE_PROTOCOL || !manifest.source) {
-          result.reference = "INVALID";
-        } else {
-          result.sourceKey = sourceKey(manifest.source);
-          const linearOk = manifest.linearKey === result.sourceKey;
-          const snapshotOk = !result.snapshot || manifest.source.sourceHash === result.snapshot.sourceHash;
-          const hasCanonical = Boolean(manifest.canonical && manifest.canonicalKey);
-          const canonicalOk = !hasCanonical || (
-            manifest.canonicalKey === canonicalKey(manifest.canonical) &&
-            (!result.glbHash || manifest.canonical.sceneHash === result.glbHash)
-          );
-          if (!linearOk || !snapshotOk || !canonicalOk) {
-            result.reference = "STALE";
-          } else if (manifest.verified === true && manifest.outputs && Object.keys(manifest.outputs).length > 0 && hasCanonical) {
-            const outputsOk = Object.entries(manifest.outputs).every(([file, rec]) => {
-              const fp = join(refDir, file);
-              return existsSync(fp) && statSync(fp).isFile() && statSync(fp).size === rec?.bytes;
-            });
-            result.reference = outputsOk ? "READY" : "INVALID";
-          } else {
-            result.reference = "UNVERIFIED";
-          }
+        try {
+          verifyFlagshipManifest(refDir, manifest);
+          if (manifest.sceneId !== id || !result.snapshot || manifest.source.sourceHash !== result.snapshot.sourceHash ||
+              manifest.canonical.sceneHash !== result.glbHash) check("STALE", "reference source/converted scene mismatch");
+          result.reference = "READY";
+          result.sourceKey = manifest.linearKey;
+        } catch (error) {
+          result.reference = error.code === "ENOENT" ? "MISSING" : /^(STALE|UNVERIFIED):/.exec(error.message)?.[1] ?? error.status ?? "INVALID";
+          result.referenceReason = error.message;
         }
       }
       delete result.snapshot;
