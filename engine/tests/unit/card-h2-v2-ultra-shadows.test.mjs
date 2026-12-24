@@ -551,3 +551,42 @@ test("R2.11 Certificate-driven selective sun trace deletes wide dynamic 4-SPP br
   assert.match(s4, /if \(n_eff < 1\.5 && sigma_perp >= 1\.25\)/);
   assert.match(s4, /let w_center = select\(1\.0, 0\.25, n_eff < 1\.5 && mip_lo >= 1u\);/);
 });
+
+test("R2.12 Selective shadow history: certificate-driven direct write works with moving casters & glass, preserves 1-tile halo & 3-level pyramid", async () => {
+  const {
+    sunShadowClassifyAndPreMarchWgsl,
+    sunShadowTemporalAccumWgsl,
+    sunShadowDilateAndPyr0Wgsl,
+    sunShadowSigmaResolveWgsl
+  } = await import("../../.test-dist/shaders/lighting/sun_shadow_v2.js");
+
+  // Stage 1 packs verified cert_state + any_dyn + any_trans + d14 minBlockerM into tile_flags Slice 0
+  const s1 = sunShadowClassifyAndPreMarchWgsl("stable-pcf", true, "smrt", true, false);
+  assert.match(s1, /let min_blk_d14 = sun_encode_d14\(min_blk\);/);
+  assert.match(s1, /\(\(cert_state & 3u\) << 2u\)/);
+
+  // Stage 3A TemporalAccum: certificate-driven hard-shadow direct write is ACTIVE even when
+  // transmissive=true && hasMovingInstances=true (deletes global fast-path ban!), preserves
+  // 1-tile ALL_DARK halo (fast_mode == 3), gates moving AABB by tile_any_dyn, and stays <= 8 storage buffers!
+  const tMovTrans = sunShadowTemporalAccumWgsl(true, true);
+  assert.match(tMovTrans, /fn sun_s0_hard_cls\(/);
+  assert.match(tMovTrans, /fast_mode = select\(3u, 2u, all_dark_3x3\);/);
+  assert.match(tMovTrans, /let n_out = select\(max_n, 1\.0, is_sky_tile \|\| is_dyn_tile \|\| prev_tf_c != expect_tf\);/);
+  assert.match(tMovTrans, /if \(tile_any_dyn && !dyn_instant/);
+  assert.match(tMovTrans, /wg_out_has_tint_u/);
+  const tempStorageCount = (tMovTrans.match(/var<storage,/g) || []).length;
+  assert.ok(tempStorageCount <= 8, `TemporalAccum(true, true) storage buffers ${tempStorageCount} > 8 WebGPU Core limit`);
+
+  // Stage 3B DilateAndPyr0 & Stage 4 SigmaResolve: sparse bit-2/bit-31 tint gating without dropping pyr0/pyr1/pyr2
+  const dTrans = sunShadowDilateAndPyr0Wgsl(true);
+  assert.match(dTrans, /wg_center_tint/);
+  assert.match(dTrans, /0x80000000u/);
+  assert.match(dTrans, /pyr0_out\[out_idx\] = pyr_pack\(/);
+
+  const sigTrans = sunShadowSigmaResolveWgsl(true, true);
+  assert.match(sigTrans, /let tile_has_tint = \(packed_tile & 0x80000000u\) != 0u;/);
+  assert.match(sigTrans, /if \(tile_has_tint\)/);
+  assert.match(sigTrans, /pyr0:/);
+  assert.match(sigTrans, /pyr1:/);
+  assert.match(sigTrans, /pyr2:/);
+});

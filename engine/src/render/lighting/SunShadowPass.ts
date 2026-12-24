@@ -193,10 +193,11 @@ export class SunShadowPass {
   private sigmaIndirectBuffer: GPUBuffer | null = null;
   private traceAuditBuffer: GPUBuffer | null = null;
   private maxActiveTiles = 0;
-  /** R2.10/R2.11 diagnostic switches (default false; 0 B and 0 runtime overhead when false). */
+  /** R2.10/R2.11/R2.12 diagnostic switches (default false; 0 B and 0 runtime overhead when false). */
   public certAuditForceTrace = false;
   public disableTileEvidence = false;
   public traceAuditEnabled = false;
+  public splitSigmaPassForTiming = false;
   private destroyed = false;
   private lastUseCwbvh = false;
   private movingInstanceHold = 0;
@@ -246,6 +247,7 @@ export class SunShadowPass {
     tileEvidenceBuffer: GPUBuffer | null;
     rawVisDistBuffer: GPUBuffer | null;
     tileIndirectBuffer: GPUBuffer | null;
+    sigmaIndirectBuffer: GPUBuffer | null;
     tileFlagsBuffer: GPUBuffer | null;
     traceAuditBuffer: GPUBuffer | null;
   }> {
@@ -259,6 +261,7 @@ export class SunShadowPass {
       tileEvidenceBuffer: this.tileEvidenceBuffer,
       rawVisDistBuffer: this.rawVisDistBuffer,
       tileIndirectBuffer: this.tileIndirectBuffer,
+      sigmaIndirectBuffer: this.sigmaIndirectBuffer,
       tileFlagsBuffer: this.tileFlagsBuffer,
       traceAuditBuffer: this.traceAuditBuffer
     };
@@ -826,7 +829,7 @@ export class SunShadowPass {
         this.device.createBuffer({
           label: "SunShadow/sigma indirect",
           size: 16,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
         }),
         "SunShadow/sigma indirect"
       );
@@ -1439,10 +1442,6 @@ export class SunShadowPass {
     command.writeBuffer(this.paramsBuffer!, 0, this.paramsData, 0, SUN_SHADOW_V2_PARAMS_BYTES);
     command.writeBuffer(this.tileIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 32);
     command.writeBuffer(this.sigmaIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 16);
-    if (useTint && this.rawTint !== null) {
-      // Clear rawTint to 0 (decoded as vec3f(1.0) white transmittance for skipped tiles).
-      command.clearBuffer(this.rawTint);
-    }
     if (auditActive && this.traceAuditBuffer !== null) {
       command.clearBuffer(this.traceAuditBuffer);
     }
@@ -1495,6 +1494,11 @@ export class SunShadowPass {
       useTransCwbvh && shadowQuery !== null
         ? shadowQuery.encodeInlineShadowGroup(command, cwbvhTransEntry!.layouts![1]!)
         : null;
+    // R2.12: Stage 2 transmissive writes all 64 in-bounds pixels of every (cb_mask & 2) tile and
+    // TemporalAccum gates raw_tint reads on that bit, so normal frames skip the 3.7 MB full-screen clear.
+    if (useTint && this.rawTint !== null && cwbvhTransG1 === null) {
+      command.clearBuffer(this.rawTint);
+    }
 
     // Stage 1: Classify + 0-25 cm groundCoverDepth Pre-March + VSM 2.0 SMRT.
     const pass1 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_CLASSIFY, {
@@ -1659,28 +1663,61 @@ export class SunShadowPass {
 
     const [, , p1w, p1h, p2w, p2h] = this.pyrDims;
 
-    const pass3 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_SIGMA, {
-      label: "SunShadow/SIGMA-Pyramid"
-    });
-    pass3.setPipeline(temporalEntry!.pipeline!);
-    pass3.setBindGroup(0, temporalBg);
-    pass3.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+    if (this.splitSigmaPassForTiming) {
+      // Diagnostic-only split timing (default false): exposes per-dispatch GPU timestamps (occ 0..4) for R2.12 Lab.
+      const pTemp = beginNativeComputePass(command, SCOPE_SUN_SHADOW_SIGMA, { label: "SunShadow/TemporalAccum" });
+      pTemp.setPipeline(temporalEntry!.pipeline!);
+      pTemp.setBindGroup(0, temporalBg);
+      pTemp.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+      pTemp.end();
 
-    pass3.setPipeline(dilateEntry!.pipeline!);
-    pass3.setBindGroup(0, dilateBg);
-    pass3.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+      const pDil = beginNativeComputePass(command, SCOPE_SUN_SHADOW_SIGMA, { label: "SunShadow/DilateAndPyr0" });
+      pDil.setPipeline(dilateEntry!.pipeline!);
+      pDil.setBindGroup(0, dilateBg);
+      pDil.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+      pDil.end();
 
-    pass3.setPipeline(pyrDownEntry!.pipeline!);
-    pass3.setBindGroup(0, pyr1Bg);
-    pass3.dispatchWorkgroups(Math.ceil(p1w / 8), Math.ceil(p1h / 8));
+      const pPyr1 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_SIGMA, { label: "SunShadow/PyrDown1" });
+      pPyr1.setPipeline(pyrDownEntry!.pipeline!);
+      pPyr1.setBindGroup(0, pyr1Bg);
+      pPyr1.dispatchWorkgroups(Math.ceil(p1w / 8), Math.ceil(p1h / 8));
+      pPyr1.end();
 
-    pass3.setBindGroup(0, pyr2Bg);
-    pass3.dispatchWorkgroups(Math.ceil(p2w / 8), Math.ceil(p2h / 8));
+      const pPyr2 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_SIGMA, { label: "SunShadow/PyrDown2" });
+      pPyr2.setPipeline(pyrDownEntry!.pipeline!);
+      pPyr2.setBindGroup(0, pyr2Bg);
+      pPyr2.dispatchWorkgroups(Math.ceil(p2w / 8), Math.ceil(p2h / 8));
+      pPyr2.end();
 
-    pass3.setPipeline(sigmaEntry!.pipeline!);
-    pass3.setBindGroup(0, sigmaBg);
-    pass3.dispatchWorkgroupsIndirect(this.sigmaIndirectBuffer!, 0);
-    pass3.end();
+      const pSig = beginNativeComputePass(command, SCOPE_SUN_SHADOW_SIGMA, { label: "SunShadow/SigmaResolve" });
+      pSig.setPipeline(sigmaEntry!.pipeline!);
+      pSig.setBindGroup(0, sigmaBg);
+      pSig.dispatchWorkgroupsIndirect(this.sigmaIndirectBuffer!, 0);
+      pSig.end();
+    } else {
+      const pass3 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_SIGMA, {
+        label: "SunShadow/SIGMA-Pyramid"
+      });
+      pass3.setPipeline(temporalEntry!.pipeline!);
+      pass3.setBindGroup(0, temporalBg);
+      pass3.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+
+      pass3.setPipeline(dilateEntry!.pipeline!);
+      pass3.setBindGroup(0, dilateBg);
+      pass3.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+
+      pass3.setPipeline(pyrDownEntry!.pipeline!);
+      pass3.setBindGroup(0, pyr1Bg);
+      pass3.dispatchWorkgroups(Math.ceil(p1w / 8), Math.ceil(p1h / 8));
+
+      pass3.setBindGroup(0, pyr2Bg);
+      pass3.dispatchWorkgroups(Math.ceil(p2w / 8), Math.ceil(p2h / 8));
+
+      pass3.setPipeline(sigmaEntry!.pipeline!);
+      pass3.setBindGroup(0, sigmaBg);
+      pass3.dispatchWorkgroupsIndirect(this.sigmaIndirectBuffer!, 0);
+      pass3.end();
+    }
 
     this.historyIndex = currIdx;
     this.historyValid = true;

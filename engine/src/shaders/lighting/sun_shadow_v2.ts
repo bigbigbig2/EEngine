@@ -588,13 +588,17 @@ fn sun_unpack_raw_dist(word: u32) -> f32 {
 // Packs (mean_vis[12b], log_hit_dist[14b], n_eff_x4[6b]) into 1 u32 (4 B/px).
 const SUN_HIST_LOG_DENOM: f32 = 12.0003521; // log2(1.0 + 256.0 * 16.0)
 
-fn sun_pack_history(mean_vis: f32, hit_dist_m: f32, n_eff: f32) -> u32 {
-  let v12 = u32(round(sun_saturate(mean_vis) * 4095.0)) & 0xfffu;
-  var d14 = 16383u;
+fn sun_encode_d14(hit_dist_m: f32) -> u32 {
   if (hit_dist_m < 255.9) {
     let norm = clamp(log2(1.0 + max(hit_dist_m, 0.0) * 16.0) / SUN_HIST_LOG_DENOM, 0.0, 1.0);
-    d14 = min(u32(round(norm * 16382.0)), 16382u);
+    return min(u32(round(norm * 16382.0)), 16382u);
   }
+  return 16383u;
+}
+
+fn sun_pack_history(mean_vis: f32, hit_dist_m: f32, n_eff: f32) -> u32 {
+  let v12 = u32(round(sun_saturate(mean_vis) * 4095.0)) & 0xfffu;
+  let d14 = sun_encode_d14(hit_dist_m);
   let n6 = min(u32(round(clamp(n_eff, 0.0, 15.75) * 4.0)), 63u);
   return v12 | (d14 << 12u) | (n6 << 26u);
 }
@@ -1504,7 +1508,9 @@ fn main(
         (flags & SUN_FLAG_HAS_MOVING_INSTANCES) != 0u &&
         (flags & SUN_FLAG_MOVING_BOUNDED) == 0u;
       let moving_hit =
-        needs_cwbvh &&
+        receives_shadow &&
+        !backface_culled &&
+        cam_dist <= sun_params.range_params.z &&
         (flags & SUN_FLAG_MOVING_BOUNDED) != 0u &&
         sun_ray_hits_moving_aabb(
           position,
@@ -1573,7 +1579,7 @@ fn main(
           select(0u, 2u, px_cert_state == SUN_CERT_ALL_DARK) |
           select(0u, 8u, px_cert_state == SUN_CERT_UNKNOWN) |
           select(0u, 16u, needs_cwbvh) |
-          select(0u, 32u, moving_hit || moving_unbounded || sun_params.jitter_contact_params.w <= 1.5) |
+          select(0u, 32u, moving_hit || moving_unbounded || (cam_dist > sun_params.range_params.z && (flags & SUN_FLAG_MOVING_BOUNDED) != 0u) || sun_params.jitter_contact_params.w <= 1.5) |
           select(0u, 64u, trans_hit_px);
         th_cert_packed |= st_bits | ((px_cert_reasons & 0xffu) << 8u);
         th_min_blk = max(px_blk_min, 0.0);
@@ -1622,12 +1628,11 @@ fn main(
         }
       }
       if (tidx < max_tiles) {
-        tile_flags[tidx] = 3u;
+        out_vf = 3u;
       }
     } else if (tidx < max_tiles) {
       let vf = atomicLoad(&wg_tile_vis_flags) & 3u;
       out_vf = select(3u, vf, vf != 0u);
-      tile_flags[tidx] = out_vf;
     }
     if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u && tidx < max_tiles && tidx < arrayLength(&tile_evidence)) {
       let p = wg_r_packed[0];
@@ -1673,6 +1678,23 @@ fn main(
         select(0u, 1u << 22u, (states & 32u) != 0u) |
         select(0u, 1u << 23u, (states & 64u) != 0u);
       tile_evidence[tidx] = SunShadowTileEvidence(meta_bits, min_blk, max_blk, recv_span);
+      // R2.12: pack verified certificate state, dynamic/trans cone bits, and d14 minBlockerM into
+      // tile_flags Slice 0 (zero new storage bindings; TemporalAccum stays <= 8 storage buffers Core).
+      let min_blk_d14 = sun_encode_d14(min_blk);
+      tile_flags[tidx] =
+        (out_vf & 3u) |
+        ((cert_state & 3u) << 2u) |
+        select(0u, 16u, any_surf) |
+        select(0u, 32u, (states & 32u) != 0u) |
+        select(0u, 64u, (cb_mask & 2u) != 0u) |
+        select(0u, 128u, cb_mask != 0u) |
+        ((min_blk_d14 & 0x3fffu) << 8u);
+    } else if (tidx < max_tiles) {
+      tile_flags[tidx] =
+        (out_vf & 3u) |
+        32u |
+        select(0u, 64u, (cb_mask & 2u) != 0u) |
+        select(0u, 128u, cb_mask != 0u);
     }
   }`
       : ""
@@ -1938,13 +1960,12 @@ export function sunShadowTemporalAccumWgsl(
 
   const tintAccum = transmissive
     ? /* wgsl */ `
-  let raw_t_word = raw_tint_in[pixel_idx];
+  let raw_t_word = select(0u, raw_tint_in[pixel_idx], tile_has_raw_tint);
   let raw_t = select(vec3f(1.0), unpack4x8unorm(raw_t_word).rgb, raw_t_word != 0u);
-  var acc_t = raw_t;
-  if (reproj_ok) {
-    acc_t = mix(prev_tint_accum, raw_t, alpha);
+  acc_t = select(raw_t, mix(prev_tint_accum, raw_t, alpha), reproj_ok);
+  if (any(acc_t < vec3f(0.996))) {
+    atomicStore(&wg_out_has_tint, 1u);
   }
-  curr_tint_out[pixel_idx] = pack4x8unorm(vec4f(clamp(acc_t, vec3f(0.0), vec3f(1.0)), 1.0));
 `
     : "";
 
@@ -1971,8 +1992,27 @@ var<workgroup> wg_raw_vis: array<f32, 100>;
 var<workgroup> wg_raw_linz: array<f32, 100>;
 var<workgroup> wg_need_clamp_a: atomic<u32>;
 var<workgroup> wg_need_clamp_u: u32;
-var<workgroup> wg_fast_uniform: u32;
+var<workgroup> wg_fast_mode: u32;
+var<workgroup> wg_tile_s0: u32;
+var<workgroup> wg_prev_tf: u32;
 var<workgroup> wg_out_vis_flags: atomic<u32>;
+${transmissive ? "var<workgroup> wg_out_has_tint: atomic<u32>;\nvar<workgroup> wg_out_has_tint_u: u32;" : ""}
+
+fn sun_s0_hard_cls(w: u32) -> u32 {
+  if ((w & 128u) != 0u) {
+    return 0u;
+  }
+  let cs = (w >> 2u) & 3u;
+  if (cs == 2u) {
+    return 2u;
+  }
+  let no_trans = (w & 64u) == 0u;
+  let is_sky = (w & 16u) == 0u && (w & 3u) == 1u;
+  if (no_trans && (cs == 1u || is_sky)) {
+    return 1u;
+  }
+  return 0u;
+}
 
 @compute @workgroup_size(8, 8)
 fn main(
@@ -1994,53 +2034,76 @@ fn main(
   if (lid == 0u) {
     atomicStore(&wg_need_clamp_a, 0u);
     atomicStore(&wg_out_vis_flags, 0u);
-    var fast_u = 0u;
-    ${
-      !transmissive && !hasMovingInstances
-        ? `if ((flags & SUN_FLAG_STATIC_CAMERA) != 0u && tile_idx < max_tiles) {
-      let rf = tile_flags[tile_idx];
-      let pf = tile_flags[prev_tbase + tile_idx];
-      if ((rf == 1u || rf == 2u) && rf == pf) {
-        var all_match = true;
-        let tx_i = i32(group_id.x);
-        let ty_i = i32(group_id.y);
-        let max_tx = i32(tiles_x) - 1;
-        let max_ty = i32(tiles_y) - 1;
-        for (var dy = -1; dy <= 1 && all_match; dy++) {
-          let ny = u32(clamp(ty_i + dy, 0, max_ty));
-          for (var dx = -1; dx <= 1 && all_match; dx++) {
-            let nx = u32(clamp(tx_i + dx, 0, max_tx));
-            let nidx = ny * tiles_x + nx;
-            if (tile_flags[nidx] != rf || tile_flags[prev_tbase + nidx] != rf) {
-              all_match = false;
+    ${transmissive ? "atomicStore(&wg_out_has_tint, 0u);" : ""}
+    var fast_mode = 0u;
+    var s0_center = 32u;
+    var prev_tf_c = 0u;
+    if (tile_idx < max_tiles) {
+      s0_center = tile_flags[tile_idx];
+      prev_tf_c = select(0u, tile_flags[prev_tbase + tile_idx] & 3u, (flags & SUN_FLAG_TEMPORAL_VALID) != 0u);
+      // R2.12: Certificate-driven hard-shadow direct write (works with moving casters, moving camera, and glass!).
+      //   fast_mode == 1: certified ALL_LIT or pure sky (0 reads, instant 0-frame invalidation on occlusion flip).
+      //   fast_mode == 2: 3x3-interior certified ALL_DARK (0 reads, writes TileEvidence minBlockerM).
+      //   fast_mode == 3: 1-tile ALL_DARK halo next to a penumbra tile (1 coalesced raw_vis_dist read to preserve
+      //                   exact per-pixel blocker_dist for adjacent DilateAndPyr0 halo with 0 seams).
+      if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u) {
+        let hc = sun_s0_hard_cls(s0_center);
+        if (hc == 1u) {
+          fast_mode = 1u;
+        } else if (hc == 2u) {
+          var all_dark_3x3 = true;
+          let tx_i = i32(group_id.x);
+          let ty_i = i32(group_id.y);
+          let max_tx = i32(tiles_x) - 1;
+          let max_ty = i32(tiles_y) - 1;
+          for (var dy = -1; dy <= 1 && all_dark_3x3; dy++) {
+            let ny = u32(clamp(ty_i + dy, 0, max_ty));
+            for (var dx = -1; dx <= 1 && all_dark_3x3; dx++) {
+              let nx = u32(clamp(tx_i + dx, 0, max_tx));
+              let nidx = ny * tiles_x + nx;
+              if (nidx >= max_tiles || sun_s0_hard_cls(tile_flags[nidx]) != 2u) {
+                all_dark_3x3 = false;
+              }
             }
           }
-        }
-        if (all_match) {
-          fast_u = rf;
+          fast_mode = select(3u, 2u, all_dark_3x3);
         }
       }
-    }`
-        : ""
     }
-    wg_fast_uniform = fast_u;
+    wg_fast_mode = fast_mode;
+    wg_tile_s0 = s0_center;
+    wg_prev_tf = prev_tf_c;
   }
-  let fast_u = workgroupUniformLoad(&wg_fast_uniform);
+  let fast_mode = workgroupUniformLoad(&wg_fast_mode);
+  let center_s0 = workgroupUniformLoad(&wg_tile_s0);
+  let prev_tf_c = workgroupUniformLoad(&wg_prev_tf);
   let in_bounds = all(id.xy < dims);
-  if (fast_u != 0u) {
-    // 3x3-verified static-camera uniform tile (~75% of screen): 0 reads of contact_depth,
-    // prev_depth, raw_vis_dist, and prev_history (-33 MB DRAM traffic)!
+  if (fast_mode != 0u) {
     if (in_bounds) {
       let max_n = max(sun_params.jitter_contact_params.w, 1.0);
-      let packed_u = select(
-        sun_pack_history(0.0, 0.25, max_n),
-        sun_pack_history(1.0, SUN_NO_HIT_DIST, max_n),
-        fast_u == 1u
-      );
-      curr_history[id.y * dims.x + id.x] = packed_u;
+      let is_lit = fast_mode == 1u;
+      let expect_tf = select(2u, 1u, is_lit);
+      let is_sky_tile = (center_s0 & 16u) == 0u;
+      let is_dyn_tile = (center_s0 & 32u) != 0u;
+      // Preserve converged max_n on static hard-shadow halos (matches SIGMA width); snap to 1.0 on
+      // sky, dynamic cones, or occlusion flips (prev_tf_c != expect_tf) for 0-frame lag!
+      let n_out = select(max_n, 1.0, is_sky_tile || is_dyn_tile || prev_tf_c != expect_tf);
+      let pidx = id.y * dims.x + id.x;
+      var packed_u: u32;
+      if (is_lit) {
+        packed_u = sun_pack_history(1.0, SUN_NO_HIT_DIST, n_out);
+      } else if (fast_mode == 2u) {
+        let d_tile = max(sun_decode_d14((center_s0 >> 8u) & 0x3fffu), 0.05);
+        packed_u = sun_pack_history(0.0, d_tile, n_out);
+      } else {
+        let d_px = max(sun_unpack_raw_dist(raw_vis_dist[pidx]), 0.05);
+        packed_u = sun_pack_history(0.0, d_px, n_out);
+      }
+      curr_history[pidx] = packed_u;
     }
     if (lid == 0u && tile_idx < max_tiles) {
-      tile_flags[curr_tbase + tile_idx] = fast_u;
+      // Bit 2 (4u) == 0 -> white tint; downstream passes skip curr_tint reads completely.
+      tile_flags[curr_tbase + tile_idx] = select(2u, 1u, fast_mode == 1u);
     }
     return;
   }
@@ -2052,7 +2115,8 @@ fn main(
   let revert_m2f_edge = (flags & SUN_FLAG_REVERT_M2F_EDGE) != 0u;
   let max_n_param = max(sun_params.jitter_contact_params.w, 1.0);
   let dyn_instant = !revert_m2f_edge && max_n_param <= 1.5;
-  ${hasMovingInstances ? "let has_moving_inst = dyn_reproj && (flags & SUN_FLAG_HAS_MOVING_INSTANCES) != 0u;" : ""}
+  ${hasMovingInstances ? "let has_moving_inst = dyn_reproj && (flags & SUN_FLAG_HAS_MOVING_INSTANCES) != 0u;\n  let tile_any_dyn = (center_s0 & 32u) != 0u;" : ""}
+  ${transmissive ? "let tile_has_raw_tint = (center_s0 & 64u) != 0u;\n  var acc_t = vec3f(1.0);" : ""}
 
   var valid_surf = false;
   var raw_vis = 1.0;
@@ -2066,7 +2130,6 @@ fn main(
     if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
       curr_history[pixel_idx] = sun_pack_history(1.0, SUN_NO_HIT_DIST, 1.0);
       atomicOr(&wg_out_vis_flags, 1u);
-      ${transmissive ? "curr_tint_out[pixel_idx] = 0xffffffffu;" : ""}
     } else {
       valid_surf = true;
       let raw_word = raw_vis_dist[pixel_idx];
@@ -2076,7 +2139,7 @@ fn main(
       ${
         hasMovingInstances
           ? `var px_moving_cone = false;
-      if (!dyn_instant && !revert_m2f_edge && (flags & SUN_FLAG_MOVING_BOUNDED) != 0u) {
+      if (tile_any_dyn && !dyn_instant && !revert_m2f_edge && (flags & SUN_FLAG_MOVING_BOUNDED) != 0u) {
         let wpos_m = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
         px_moving_cone = sun_ray_hits_moving_aabb(
           wpos_m,
@@ -2125,7 +2188,15 @@ ${movingReprojBlock}
                 let prev_idx = u32(prev_px.y) * dims.x + u32(prev_px.x);
                 prev_data = sun_unpack_history(prev_history[prev_idx]);
                 reproj_ok = prev_data.z >= 0.25;
-                ${transmissive ? "let ptw = prev_tint_in[prev_idx]; prev_tint_accum = select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u);" : ""}
+                ${
+                  transmissive
+                    ? `let p_tidx = (u32(prev_px.y) >> 3u) * tiles_x + (u32(prev_px.x) >> 3u);
+                if (p_tidx < max_tiles && (tile_flags[prev_tbase + p_tidx] & 4u) != 0u) {
+                  let ptw = prev_tint_in[prev_idx];
+                  prev_tint_accum = select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u);
+                }`
+                    : ""
+                }
               }
             } else {
               let base_px = vec2i(floor(prev_pos));
@@ -2154,7 +2225,17 @@ ${movingReprojBlock}
                     vis_sum += pd.x * wk;
                     neff_sum += pd.z * wk;
                     dist_min = min(dist_min, pd.y);
-                    ${transmissive ? "let ptw = prev_tint_in[tidx]; t_sum += select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u) * wk;" : ""}
+                    ${
+                      transmissive
+                        ? `let p_tidx = (u32(tp.y) >> 3u) * tiles_x + (u32(tp.x) >> 3u);
+                    if (p_tidx < max_tiles && (tile_flags[prev_tbase + p_tidx] & 4u) != 0u) {
+                      let ptw = prev_tint_in[tidx];
+                      t_sum += select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u) * wk;
+                    } else {
+                      t_sum += vec3f(wk);
+                    }`
+                        : ""
+                    }
                   }
                 }
               }
@@ -2297,9 +2378,20 @@ ${movingReprojBlock}
     ${tintAccum}
   }
   workgroupBarrier();
-  if (lid == 0u && tile_idx < max_tiles) {
+  if (lid == 0u) {
     let oflags = atomicLoad(&wg_out_vis_flags) & 3u;
-    tile_flags[curr_tbase + tile_idx] = select(3u, oflags, oflags != 0u);
+    let has_tint = ${transmissive ? "atomicLoad(&wg_out_has_tint) != 0u" : "false"};
+    ${transmissive ? "wg_out_has_tint_u = select(0u, 1u, has_tint);" : ""}
+    if (tile_idx < max_tiles) {
+      tile_flags[curr_tbase + tile_idx] = select(3u, oflags, oflags != 0u) | select(0u, 4u, has_tint);
+    }
+  }
+  ${
+    transmissive
+      ? `if (workgroupUniformLoad(&wg_out_has_tint_u) != 0u && in_bounds) {
+    curr_tint_out[pixel_idx] = pack4x8unorm(vec4f(clamp(acc_t, vec3f(0.0), vec3f(1.0)), 1.0));
+  }`
+      : ""
   }
 }
 `;
@@ -2319,9 +2411,13 @@ export function sunShadowDilateAndPyr0Wgsl(transmissive = false): string {
     ? `@group(0) @binding(8) var<storage, read> curr_tint: array<u32>;`
     : "";
   const uniformOutWrite = transmissive
-    ? `let tv_w = curr_tint[pixel_idx];
-      let tv_rgb = select(vec3f(1.0), unpack4x8unorm(tv_w).rgb, tv_w != 0u);
-      textureStore(sun_shadow_out, vec2i(id.xy), vec4f(clamp(tv_rgb * u_vis, vec3f(0.0), vec3f(1.0)), 0.0));`
+    ? `if (center_has_tint) {
+        let tv_w = curr_tint[pixel_idx];
+        let tv_rgb = select(vec3f(1.0), unpack4x8unorm(tv_w).rgb, tv_w != 0u);
+        textureStore(sun_shadow_out, vec2i(id.xy), vec4f(clamp(tv_rgb * u_vis, vec3f(0.0), vec3f(1.0)), 0.0));
+      } else {
+        textureStore(sun_shadow_out, vec2i(id.xy), vec4f(u_vis, u_vis, u_vis, 0.0));
+      }`
     : `textureStore(sun_shadow_out, vec2i(id.xy), vec4f(u_vis, u_vis, u_vis, 0.0));`;
 
   return /* wgsl */ `
@@ -2347,6 +2443,7 @@ var<workgroup> wg_linz: array<f32, 256>;
 var<workgroup> wg_row_hit: array<u32, 128>;
 var<workgroup> wg_row_vm: array<u32, 128>;
 var<workgroup> wg_tile_uniform: u32;
+var<workgroup> wg_center_tint: u32;
 var<workgroup> wg_need_sigma: atomic<u32>;
 
 fn pyr_pack(v: vec4f) -> vec2u {
@@ -2376,17 +2473,24 @@ fn main(
     let tx_i = i32(wg_id.x);
     let ty_i = i32(wg_id.y);
     var tf_or = 0u;
+    var center_tint = 0u;
     for (var dy = -1; dy <= 1; dy++) {
       let ny = u32(clamp(ty_i + dy, 0, max_ty));
       for (var dx = -1; dx <= 1; dx++) {
         let nx = u32(clamp(tx_i + dx, 0, max_tx));
         let nidx = ny * tiles_x + nx;
-        tf_or |= select(3u, tile_flags[curr_tbase + nidx], nidx < max_tiles);
+        let tf_w = select(3u, tile_flags[curr_tbase + nidx], nidx < max_tiles);
+        tf_or |= (tf_w & 3u);
+        if (dx == 0 && dy == 0) {
+          center_tint = select(0u, 1u, (tf_w & 4u) != 0u);
+        }
       }
     }
     wg_tile_uniform = select(0u, tf_or, tf_or == 1u || tf_or == 2u);
+    wg_center_tint = center_tint;
   }
   let fast_tf = workgroupUniformLoad(&wg_tile_uniform);
+  let center_has_tint = workgroupUniformLoad(&wg_center_tint) != 0u;
 
   if (fast_tf != 0u) {
     // 3x3-tile uniform fast path (~80% of screen): ZERO curr_history reads (-33 MB L2 / -8.3 MB DRAM!),
@@ -2549,7 +2653,10 @@ fn main(
   if (flat_lid == 0u && atomicLoad(&wg_need_sigma) != 0u) {
     let slot = atomicAdd(&sigma_indirect[0], 1u);
     if (slot < arrayLength(&sigma_active_tiles)) {
-      sigma_active_tiles[slot] = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
+      sigma_active_tiles[slot] =
+        (wg_id.x & 0x7fffu) |
+        ((wg_id.y & 0x7fffu) << 15u) |
+        select(0u, 0x80000000u, center_has_tint);
     }
   }
 }
@@ -2667,8 +2774,11 @@ export function sunShadowSigmaResolveWgsl(transmissive: boolean, hasRt2 = true):
     ? `@group(0) @binding(9) var<storage, read> curr_tint: array<u32>;`
     : "";
   const tintApply = transmissive
-    ? `let tint_word = curr_tint[pixel_idx];
-  let tint_rgb = select(vec3f(1.0), unpack4x8unorm(tint_word).rgb, tint_word != 0u);
+    ? `var tint_rgb = vec3f(1.0);
+  if (tile_has_tint) {
+    let tint_word = curr_tint[pixel_idx];
+    tint_rgb = select(vec3f(1.0), unpack4x8unorm(tint_word).rgb, tint_word != 0u);
+  }
   let out_rgb = clamp(tint_rgb * final_vis, vec3f(0.0), vec3f(1.0));`
     : `let v_sat = sun_saturate(final_vis);
   let out_rgb = vec3f(v_sat, v_sat, v_sat);`;
@@ -2812,7 +2922,11 @@ fn main(
     return;
   }
   let packed_tile = sigma_active_tiles[wg_id.x];
-  let pixel = vec2u((packed_tile & 0xffffu) * 8u + (lid & 7u), (packed_tile >> 16u) * 8u + (lid >> 3u));
+  let tile_has_tint = (packed_tile & 0x80000000u) != 0u;
+  let pixel = vec2u(
+    (packed_tile & 0x7fffu) * 8u + (lid & 7u),
+    ((packed_tile >> 15u) & 0x7fffu) * 8u + (lid >> 3u)
+  );
   let dims = settings.dimensions.xy;
   if (any(pixel >= dims)) {
     return;
