@@ -505,6 +505,8 @@ test("R2.09 Local VSM static + sparse dynamic overlay ABI, quota, and shader con
   assert.match(VSM_LOCAL_CLEAR_WGSL, /if \(\(work\.flags & LOCAL_VSM_FLAG_DYNAMIC_ONLY\) != 0u\)/);
   assert.match(VSM_LOCAL_CULL_WGSL, /if \(!is_dynamic_caster && dirty_pages\.static_dirty_count == 0u\)/);
   assert.match(VSM_LOCAL_CULL_WGSL, /if \(!is_dynamic_caster && is_dyn_only_page\)/);
+  assert.match(VSM_LOCAL_CULL_WGSL, /let mat_slot = hot_instance_material\(hot_inst\)/);
+  assert.doesNotMatch(VSM_LOCAL_CULL_WGSL, /let mat_slot = cold_cluster_material/);
   assert.match(VSM_LOCAL_COPY_STATIC_WGSL, /fn copy_static_to_scratch\(/);
   assert.match(VSM_LOCAL_FLUSH_SCRATCH_WGSL, /fn flush_vs\(/);
   assert.match(vsmLocalRasterWgsl(true, LOCAL_VSM_DYN_BACK_OFFSET, 2, true), /work\.local_slot >> 16u/);
@@ -528,6 +530,9 @@ test("R2.09 Local VSM static + sparse dynamic overlay ABI, quota, and shader con
     [LOCAL_VSM_DYN_MASKED_OFFSET, true, true]
   ]) {
     const wgsl = vsmLocalMaskedRasterWgsl(stubProgram, false, offset, 1, hashed, 2, useComposite);
+    assert.match(wgsl, /let mat_slot = hot_instance_material\(frame_inst\)/);
+    assert.doesNotMatch(wgsl, /let mat_slot = cold_cluster_material/);
+    if (useComposite) assert.match(wgsl, /let unified = \(work\.flags & LOCAL_VSM_WORK_UNIFIED\) != 0u/);
     assert.doesNotMatch(wgsl, /\bhot_instance_world_normal\b/);
     assert.doesNotMatch(wgsl, /\bNativeMaterialInputSamples\b/);
     assert.doesNotMatch(wgsl, /\bnative_evaluate_coverage\b/);

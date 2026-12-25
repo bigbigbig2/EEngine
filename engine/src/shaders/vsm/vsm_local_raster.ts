@@ -462,7 +462,9 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
   let double_sided = (hot_inst.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
   var is_masked = false;
   if ((hot_inst.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
-    let mat_slot = cold_cluster_material(cold_cluster_meta_read(&source_heap, rec.descriptor_slot));
+    // The actual frame instance publishes the material association; the
+    // shared resident meshlet's baked material index is not that identity.
+    let mat_slot = hot_instance_material(hot_inst);
     if (mat_slot < arrayLength(&raster_directory)) {
       let mat_entry = raster_directory[mat_slot];
       is_masked = mat_entry.valid != 0u && mat_entry.raster_class != 0u;
@@ -890,7 +892,9 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Mas
   if (item_idx >= arrayLength(&draw_items)) { return out; }
   let item = draw_items[item_idx];
   let rec = queue.refs[item.meshlet_index];
-  let mat_slot = cold_cluster_material(cold_cluster_meta_read(&source_heap, rec.descriptor_slot));
+  if (rec.instance_slot >= arrayLength(&frame_instances)) { return out; }
+  let frame_inst = frame_instances[rec.instance_slot];
+  let mat_slot = hot_instance_material(frame_inst);
   if (mat_slot >= arrayLength(&raster_directory)) { return out; }
   let mat_entry = raster_directory[mat_slot];
   if (mat_entry.valid == 0u || mat_entry.raster_class != ${targetRasterClass}u) { return out; }
@@ -900,7 +904,6 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Mas
   let tri_idx = vid / 3u;
   if (tri_idx >= tri_count) { return out; }
 
-  let frame_inst = frame_instances[rec.instance_slot];
   var tri = resident_triangle(cluster, tri_idx);
   if (hot_instance_mirrored(frame_inst.flags)) {
     tri = tri.xzy;
