@@ -312,7 +312,8 @@ ${inlineVbaoPass2BWgsl(OPAQUE_DEFERRED_VBAO_HALF_BINDING)}
  */
 export function opaqueDeferredLocalLightWgsl(
   profile: OpaqueDeferredLightingDescriptorProfile,
-  includeWaveCtrl = true
+  includeWaveCtrl = true,
+  assumeBaseRoute = false
 ): string {
   const includeRect = profile.hasRectAreaLights !== false;
   const lighting = nativeLocalLighting(
@@ -323,7 +324,8 @@ export function opaqueDeferredLocalLightWgsl(
     true,
     includeRect,
     profile.localShadows,
-    !includeWaveCtrl
+    !includeWaveCtrl,
+    assumeBaseRoute
   );
   // Capture-only (lighting terms, M1 measurement fix 2026-12-10): the local pass also hands the composition the
   // luminance of its DIFFUSE part in local_direct_out.a (production writes 0 there and nothing reads it), so the
@@ -845,12 +847,87 @@ fn main(
 `;
 }
 
+/** Rect-capable base Direct PSO. Classify each real receiver once and append the
+ * exact non-spill extended mask to the existing three-word tile queue. The
+ * base shading function cannot reach full closure unpack or re_direct_physical.
+ * Unlike a second full-screen invocation, all base work uses this single pass.
+ */
+export function opaqueDeferredLocalRectFastWgsl(profile: OpaqueDeferredLightingDescriptorProfile): string {
+  if (profile.hasRectAreaLights === false || profile.lightingTerms === true) {
+    throw new Error("Rect Fast requires ordinary Rect direct profile");
+  }
+  const src=opaqueDeferredLocalLightWgsl({...profile,lightingTerms:false},true,true);
+  const entry="@compute @workgroup_size(8, 8)\nfn main(";
+  const begin=src.indexOf(entry);
+  const body=src.indexOf("  let lighting_mode = shading_view.lighting_mode;",begin);
+  if(begin<0||body<0) throw new Error("Rect Direct base entry anchor missing");
+  const tail=src.slice(body).trimEnd();
+  if(!tail.endsWith("}"))throw new Error("Rect Direct base tail anchor missing");
+  const classifyAnchor="  let mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));";
+  if(tail.split(classifyAnchor).length!==2)throw new Error("Rect Direct receiver anchor missing");
+  // Reuse the actual generic entry's finalized local ABI, empty-cluster,
+  // depth/frame-tag, projection, pre-exposure and output rules unchanged.
+  const classify=tail.slice(0,-1).replaceAll("return;","return false;")
+    .replace(classifyAnchor,"  if (deferred_local_requires_extended(pixel,rt2.y)) { return true; }\n"+classifyAnchor);
+  return src.slice(0,begin)+/* wgsl */ `
+@group(0) @binding(9) var<storage,read_write> local_ext_tiles:array<u32>;
+@group(0) @binding(10) var<storage,read_write> local_ext_indirect:array<atomic<u32>>;
+var<workgroup> rect_ext_lo:atomic<u32>;
+var<workgroup> rect_ext_hi:atomic<u32>;
+
+fn shade_classified_base(pixel:vec2u,wg_id:vec3u,local_id:vec3u)->bool {
+  let dims=settings.dimensions.xy;
+  if (any(pixel>=dims)) { return false; }
+  let tiles_x=deferred_closure_pool[0u].x;
+  if tiles_x!=0u {
+    let tile_idx=wg_id.y*tiles_x+wg_id.x;
+    if tile_idx<deferred_closure_ctrl[6u] {
+      let st=${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u+tile_idx*${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+      if deferred_closure_ctrl[st]==2u {
+        let tbit=(local_id.y<<3u)|local_id.x;
+        // Existing same-frame closure replay is the sole owner of pending pixels.
+        if closure_mask_has_bit(deferred_closure_ctrl[st+1u],deferred_closure_ctrl[st+2u],tbit) { return false; }
+      }
+    }
+  }
+${classify}
+  return false;
+}
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) id:vec3u,@builtin(workgroup_id) group_id:vec3u,
+    @builtin(local_invocation_id) local_id:vec3u,@builtin(local_invocation_index) lid:u32) {
+  if lid==0u {atomicStore(&rect_ext_lo,0u);atomicStore(&rect_ext_hi,0u);}
+  workgroupBarrier();
+  if shade_classified_base(id.xy,group_id,local_id) {
+    let bit=(local_id.y<<3u)|local_id.x;
+    if bit<32u {atomicOr(&rect_ext_lo,1u<<bit);} else {atomicOr(&rect_ext_hi,1u<<(bit-32u));}
+  }
+  workgroupBarrier();
+  if lid==0u {
+    let lo=atomicLoad(&rect_ext_lo);let hi=atomicLoad(&rect_ext_hi);
+    if (lo|hi)!=0u {
+      let slot_idx=atomicAdd(&local_ext_indirect[3u],1u);
+      let base=slot_idx*3u;
+      // CPU queue capacity is one entry per screen tile. The only append per
+      // tile writes its own complete, disjoint receiver mask.
+      if base+2u<arrayLength(&local_ext_tiles) {
+        local_ext_tiles[base]=(group_id.x&0xffffu)|((group_id.y&0xffffu)<<16u);
+        local_ext_tiles[base+1u]=lo;local_ext_tiles[base+2u]=hi;
+        atomicMax(&local_ext_indirect[0u],min(slot_idx+1u,${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
+        atomicMax(&local_ext_indirect[1u],slot_idx/${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u+1u);
+      }
+    }
+  }
+}
+`;
+}
+
 /**
  * Compact-Indirect Extended-Closure Fallback (0 WG / 0.00 ms when no coat/fuzz/aniso/thin-film/SSS pixel
  * is visible; runs exact full OpenPBR 1.1 `re_direct_physical` only on tiles emitted by Fast pass).
  */
 export function opaqueDeferredLocalLightExtWgsl(profile: OpaqueDeferredLightingDescriptorProfile): string {
-  const base = opaqueDeferredLocalLightWgsl({ ...profile, hasRectAreaLights: false, lightingTerms: false }, false);
+  const base = opaqueDeferredLocalLightWgsl({ ...profile, lightingTerms: false }, false);
   return base
     .replace(
       "@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;",

@@ -37,6 +37,7 @@ import {
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
   opaqueDeferredLocalLightFastWgsl,
+  opaqueDeferredLocalRectFastWgsl,
   opaqueDeferredLocalLightExtWgsl,
   opaqueDeferredLocalVsmClassifyWgsl,
   opaqueDeferredLocalVsmDenoiseWgsl,
@@ -715,9 +716,23 @@ export class OpaqueDeferredLightingPass {
               )
             );
           }
-          if (hasLocalShadows) {
+          if (routing === "direct" && hasRect && profile.lightingTerms !== true) {
+            const directRect = { ...noContact, localShadows: hasLocalShadows, hasRectAreaLights: true };
             jobs.push(
-              this.prepareLocalVsmMask(PipelineCompilationPriority.Material),
+              this.prepareLocalFast(hasLocalShadows, false, PipelineCompilationPriority.Material, directRect),
+              this.prepareLocalExt(directRect, PipelineCompilationPriority.Material)
+            );
+            if (hasLocalShadows && profile.localContactShadows && demand?.hasLocalContactShadows === true) {
+              const contactRect = { ...profile, localShadows: true, hasRectAreaLights: true };
+              jobs.push(
+                this.prepareLocalFast(true, true, PipelineCompilationPriority.Material, contactRect),
+                this.prepareLocalExt(contactRect, PipelineCompilationPriority.Material)
+              );
+            }
+          }
+          if (hasLocalShadows) {
+            jobs.push(this.prepareLocalVsmMask(PipelineCompilationPriority.Material));
+            if (!hasRect) jobs.push(
               this.prepareLocalFast(true, false, PipelineCompilationPriority.Material),
               this.prepareLocalExt({ ...noContact, localShadows: true, hasRectAreaLights: false }, PipelineCompilationPriority.Material)
             );
@@ -1160,9 +1175,11 @@ export class OpaqueDeferredLightingPass {
   private prepareLocalFast(
     localShadows: boolean,
     localContactShadows: boolean,
-    priority = PipelineCompilationPriority.Normal
+    priority = PipelineCompilationPriority.Normal,
+    rectProfile?: OpaqueDeferredLightingDescriptorProfile
   ): Promise<void> {
-    const key = `${Number(localShadows)}/${Number(localContactShadows)}`;
+    const hasRect = rectProfile !== undefined;
+    const key = `${Number(localShadows)}/${Number(localContactShadows)}/${Number(hasRect)}`;
     const existing = this.localFastPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -1194,6 +1211,10 @@ export class OpaqueDeferredLightingPass {
         read(3),
         uniform(4),
         uniform(9),
+        ...(hasRect ? [
+          { binding: NATIVE_LTC_LUT_BINDING, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "2d-array" as const } },
+          { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, visibility: COMPUTE, sampler: { type: "filtering" as const } }
+        ] : []),
         ...(localContactShadows
           ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
           : [])
@@ -1204,7 +1225,7 @@ export class OpaqueDeferredLightingPass {
     const ready = this.compileComputePipeline(
       `Opaque deferred local-fast/${key}`,
       layouts,
-      opaqueDeferredLocalLightFastWgsl(localShadows, localContactShadows),
+      hasRect ? opaqueDeferredLocalRectFastWgsl({ ...rectProfile!, localShadows, localContactShadows, hasRectAreaLights: true, lightingTerms: false }) : opaqueDeferredLocalLightFastWgsl(localShadows, localContactShadows),
       priority
     )
       .then((pipeline) => {
@@ -1221,13 +1242,13 @@ export class OpaqueDeferredLightingPass {
     return ready;
   }
 
-  private getReadyLocalFastOrKickAsync(localShadows: boolean, localContactShadows: boolean): LocalPipelineEntry | null {
-    const key = `${Number(localShadows)}/${Number(localContactShadows)}`;
+  private getReadyLocalFastOrKickAsync(localShadows: boolean, localContactShadows: boolean, rectProfile?: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry | null {
+    const key = `${Number(localShadows)}/${Number(localContactShadows)}/${Number(rectProfile !== undefined)}`;
     const existing = this.localFastPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    void this.prepareLocalFast(localShadows, localContactShadows, PipelineCompilationPriority.Material).catch(() => undefined);
+    void this.prepareLocalFast(localShadows, localContactShadows, PipelineCompilationPriority.Material, rectProfile).catch(() => undefined);
     return null;
   }
 
@@ -1235,7 +1256,7 @@ export class OpaqueDeferredLightingPass {
     profile: OpaqueDeferredLightingDescriptorProfile,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const p: OpaqueDeferredLightingDescriptorProfile = { ...profile, hasRectAreaLights: false, lightingTerms: false };
+    const p: OpaqueDeferredLightingDescriptorProfile = { ...profile, lightingTerms: false };
     const key = localProfileKey(p);
     const existing = this.localExtPipelines.get(key);
     if (existing !== undefined) {
@@ -1265,6 +1286,10 @@ export class OpaqueDeferredLightingPass {
         read(3),
         uniform(4),
         uniform(9),
+        ...(p.hasRectAreaLights !== false ? [
+          { binding: NATIVE_LTC_LUT_BINDING, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "2d-array" as const } },
+          { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, visibility: COMPUTE, sampler: { type: "filtering" as const } }
+        ] : []),
         ...(p.localContactShadows
           ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
           : [])
@@ -1293,7 +1318,7 @@ export class OpaqueDeferredLightingPass {
   }
 
   private getReadyLocalExtOrKickAsync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry | null {
-    const p: OpaqueDeferredLightingDescriptorProfile = { ...profile, hasRectAreaLights: false, lightingTerms: false };
+    const p: OpaqueDeferredLightingDescriptorProfile = { ...profile, lightingTerms: false };
     const key = localProfileKey(p);
     const existing = this.localExtPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
@@ -3892,27 +3917,28 @@ export class OpaqueDeferredLightingPass {
       } else {
         // Direct (N <= 8 shadowed or N <= 16 unshadowed, no shadowed RectAreaLight): immediately release MegaLightsV2 VRAM.
         this.destroyMegaLightsV2History();
-        const useFastPunctual = localProfile.hasRectAreaLights === false && !localTerms;
-        const compiledLocalFast = useFastPunctual
-          ? this.getReadyLocalFastOrKickAsync(localProfile.localShadows, localProfile.localContactShadows)
+        // Direct Rect is no longer an all-pixels extended-capable generic kernel.
+        // Both compact base and exact extended queue are admitted atomically;
+        // generic Direct remains the complete cold/terms fallback and spill owner.
+        const useFastDirect = !localTerms;
+        const rectProfile = hasRectLights ? localProfile : undefined;
+        const compiledLocalFast = useFastDirect
+          ? this.getReadyLocalFastOrKickAsync(localProfile.localShadows, localProfile.localContactShadows, rectProfile)
           : null;
-        const compiledLocalExt = useFastPunctual
-          ? this.getReadyLocalExtOrKickAsync(localProfile)
-          : null;
-        const compiledLocal =
-          !useFastPunctual || compiledLocalFast === null || compiledLocalExt === null
-            ? this.getReadyLocalOrKickAsync(localProfile)
-            : null;
+        const compiledLocalExt = useFastDirect ? this.getReadyLocalExtOrKickAsync(localProfile) : null;
+        const genericDirect = this.getReadyLocalOrKickAsync(localProfile);
+        const canRunFast = useFastDirect && compiledLocalFast !== null && compiledLocalExt !== null &&
+          (!hasRectLights || genericDirect?.wavePipeline !== undefined);
+        const compiledLocal = canRunFast ? null : genericDirect;
         const compiledLocalVsmMask = localProfile.localShadows
           ? this.getReadyLocalVsmMaskOrKickAsync()
           : null;
         if (!localProfile.localShadows) {
           this.destroyLocalVsmVisBuffer();
         }
-        if (!useFastPunctual) {
+        if (!useFastDirect) {
           this.destroyLocalExtResources();
         }
-        const canRunFast = useFastPunctual && compiledLocalFast !== null && compiledLocalExt !== null;
         if ((!canRunFast && compiledLocal === null) || (localProfile.localShadows && compiledLocalVsmMask === null)) {
           ranLocalPass = false;
         } else {
@@ -4046,7 +4072,10 @@ export class OpaqueDeferredLightingPass {
             });
             const fastG1 = this.bindGroups.create(this.device, {
               layout: compiledLocalFast!.layouts[1]!,
-              entries: frame.lightingEntries.filter((entry) => localShadeG1Wanted.has(entry.binding))
+              entries: [
+                ...frame.lightingEntries.filter((entry) => localShadeG1Wanted.has(entry.binding)),
+                ...(hasRectLights ? this.ensureLtcLutEntries() : [])
+              ]
             });
             pass.setPipeline(compiledLocalFast!.pipeline!);
             pass.setBindGroup(0, fastG0);
@@ -4070,7 +4099,10 @@ export class OpaqueDeferredLightingPass {
             });
             const extG1 = this.bindGroups.create(this.device, {
               layout: compiledLocalExt!.layouts[1]!,
-              entries: frame.lightingEntries.filter((entry) => localShadeG1Wanted.has(entry.binding))
+              entries: [
+                ...frame.lightingEntries.filter((entry) => localShadeG1Wanted.has(entry.binding)),
+                ...(hasRectLights ? this.ensureLtcLutEntries() : [])
+              ]
             });
             pass.setPipeline(compiledLocalExt!.pipeline!);
             pass.setBindGroup(0, extG0);

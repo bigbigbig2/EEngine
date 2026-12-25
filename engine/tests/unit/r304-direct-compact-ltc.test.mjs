@@ -14,3 +14,20 @@ test('R3.04 generic Direct uses one actual route payload and reuses already deco
  const term=opaqueDeferredLocalLightWgsl({...p,lightingTerms:true});assert.match(term,/let can_terms = local_sample.a/);
  const ext=opaqueDeferredLocalLightExtWgsl({...p,hasRectAreaLights:false});assert.match(ext,/NativeLocalClosureRoute\(true,closure_pool_load_slab1\(pixel_u\)\)/);
 });
+import {opaqueDeferredLocalRectFastWgsl} from '../../.test-dist/shaders/opaque_deferred_lighting.js';
+test('R3.04 Rect Fast emits exactly one real receiver classification and disjoint exact ext masks',()=>{
+ const fast=opaqueDeferredLocalRectFastWgsl(p);
+ const base=fast.slice(fast.indexOf('fn native_local_accumulate_base('),fast.indexOf('// Group 0: Split Unified MRT'));
+ assert.match(base,/re_direct_standard_fast\(/);
+ assert.doesNotMatch(base,/ensure_direct_extended_surface|re_direct_physical\(/);
+ assert.doesNotMatch(fast,/fn ensure_direct_extended_surface\(/);
+ const entry=fast.slice(fast.indexOf('fn shade_classified_base('));
+ assert.equal((entry.match(/deferred_local_requires_extended\(/g)||[]).length,1);
+ assert.match(entry,/deferred_local_requires_extended\(pixel,rt2.y\)\) \{ return true; \}/);
+ assert.match(entry,/closure_mask_has_bit\(deferred_closure_ctrl\[st\+1u\],deferred_closure_ctrl\[st\+2u\],tbit\)/);
+ assert.match(entry,/local_ext_tiles\[base\+1u\]=lo;local_ext_tiles\[base\+2u\]=hi/);
+ const ext=opaqueDeferredLocalLightExtWgsl(p);
+ assert.match(ext,/NativeLocalClosureRoute\(true,closure_pool_load_slab1\(pixel_u\)\)/);
+ assert.match(ext,/closure_mask_has_bit\(local_ext_tiles\[base\+1u\],local_ext_tiles\[base\+2u\],bit\)/);
+ assert.match(ext,/ltc_prepare_pixel/);
+});

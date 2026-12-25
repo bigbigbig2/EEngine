@@ -23,7 +23,7 @@ import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 
 /** Classification is the actual direct closure, not storage residency.
  * EON and emissive-only pixels use base; zero-slab water coat remains extended.
- * Tile headers are immutable during a consumer wave; h1 already proves Slab2 per pixel. */
+ * Tile headers are immutable during a consumer wave; actual Slab1 flags prove complex material routes. */
 export const DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL = /* wgsl */ `
 fn deferred_local_requires_extended_from_s1(flags:u32,s1:ClosureSlab1Load) -> bool {
   return (flags & ${OPAQUE_DEFERRED_FLAG_COAT|OPAQUE_DEFERRED_FLAG_TRANSLUCENT|OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u ||
@@ -40,13 +40,12 @@ fn deferred_local_requires_extended(pixel: vec2u, flags: u32) -> bool {
   let hi = ${SPARSE_CLOSURE_POOL_META_V4}u + ((pixel.y >> 3u) * m.x + (pixel.x >> 3u)) * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
   let header = deferred_closure_pool[hi];
   if (!closure_mask_has_bit(header.x, header.y, bit)) { return false; }
-  if ((header.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u) {
-    let h1 = deferred_closure_pool[hi + 1u];
-    if (closure_mask_has_bit(h1.x, h1.y, bit)) { return true; }
-  }
-  if ((header.w & ${CLOSURE_TILE_FLAG_THIN_FILM|CLOSURE_TILE_FLAG_INDEPENDENT}u) != 0u) {
+  // Header reservations are conservative for dynamic material values. The
+  // accepted Slab1's actual per-pixel flags, not reserved Slab2 membership,
+  // determine the precise direct closure; match deferred_local_load_route.
+  if ((header.w & ${CLOSURE_TILE_FLAG_SLAB2|CLOSURE_TILE_FLAG_THIN_FILM|CLOSURE_TILE_FLAG_INDEPENDENT}u) != 0u) {
     let s1 = closure_pool_load_slab1(pixel);
-    if ((s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM|CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u) { return true; }
+    if ((s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2|CLOSURE_PIXEL_FLAG_THIN_FILM|CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u) { return true; }
   }
   return false;
 }
@@ -140,7 +139,8 @@ export function nativeLocalLighting(
   deferredPacked = false,
   includeRectLights = true,
   precomputedLocalVsmMask = false,
-  assumeExtendedRoute = false
+  assumeExtendedRoute = false,
+  assumeBaseRoute = false
 ): { declarations: string; source: string } {
   const lookupDeclaration = finalPixel
     ? ""
@@ -340,10 +340,7 @@ export function nativeLocalLighting(
   } else `
     : "";
 
-  const shadingBody = deferredPacked
-    ? /* wgsl */ `
-${DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL}
-${DEFERRED_LOCAL_BASE_BRDF_WGSL}
+  const fastSurfaceWgsl = /* wgsl */ `
 // Compact pixel surface cache (base+EON, vs ~70-float StandardMaterial) loaded ONCE lazily
 // per pixel across all lights; eliminates Turing local-memory register spills on 8+ local lights.
 struct NativeFastLocalSurface {
@@ -395,6 +392,137 @@ fn re_direct_standard_fast(incident: GpuPrimitiveTypeTable,n: vec3f,v: vec3f,sur
   re_direct_base_eon(incident,n,v,surf.diffuse,surf.f0,surf.roughness,surf.base_alpha,surf.ms_comp,surf.no_v,surf.eon,reflected);
 }
 
+`;
+
+  // Rect Fast is a physically classified base receiver. No extended material
+  // unpack or full BRDF is reachable in this PSO. The same light count/order,
+  // exact finite-support tests, LUT context and accumulation equations as the
+  // generic Direct consumer are retained.
+  const baseRect = /* wgsl */ `
+  if (kind == 2u) {
+    let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    if (!any(source.color != vec3f(0.0))) { return; }
+    let two_sided = (source.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    let to_point = world_pos - source.position;
+    if (!two_sided && dot(to_point, source.direction) <= 0.0) { return; }
+    let max_z_n = dot(-to_point,mapped_normal)+abs(dot(source.right_half,mapped_normal))+abs(dot(source.up_half,mapped_normal));
+    if (max_z_n <= 0.0) { return; }
+    let rx = max(dot(source.right_half,source.right_half),1.0e-8);
+    let ry = max(dot(source.up_half,source.up_half),1.0e-8);
+    let u = clamp(dot(to_point,source.right_half)/rx,-1.0,1.0);
+    let v = clamp(dot(to_point,source.up_half)/ry,-1.0,1.0);
+    let closest = source.position+source.right_half*u+source.up_half*v;
+    let to_closest_vec = closest-world_pos;
+    let dist2 = dot(to_closest_vec,to_closest_vec);
+    if (source.distance>0.0 && source.distance<1.0e18 && dist2>=source.distance*source.distance) { return; }
+    light_flags=source.flags; light_shadow_id=source.shadow_id; light_pos=source.position;
+    var shadow=1.0;
+    ${localContactEval}
+    ${localShadowEval}
+    if (shadow<=0.0) { return; }
+    native_ensure_fast_surface(pixel_u,mapped_normal,view_dir,fast_surf);
+    if (!ltc_ctx_ready(*ltc_ctx)) {
+      *ltc_ctx=ltc_prepare_base_pixel(mapped_normal,view_dir,(*fast_surf).roughness,(*fast_surf).f0);
+    }
+    let inv_dist=inverseSqrt(max(dist2,1.0e-10));
+    var range_window=1.0;
+    if (source.distance>0.0 && source.distance<1.0e18) {
+      let ratio=(dist2*inv_dist)/source.distance;
+      let r2=ratio*ratio;
+      let w=saturate(1.0-r2*r2);
+      range_window=w*w;
+    }
+    let to_closest_dir=select(-source.direction,to_closest_vec*inv_dist,dist2>1.0e-10);
+    let visibility=native_light_visibility(shadow,native_micro_aperture(dot(mapped_normal,to_closest_dir),(*fast_surf).occ_vis));
+    let eff_radiance=source.color*(visibility*range_window);
+    let ctx=*ltc_ctx;
+    let d_center=source.position-world_pos;
+    let behind=dot(d_center,cross(source.right_half,source.up_half))<0.0;
+    let f_diff=ltc_eval_rect_world(d_center,source.right_half,source.up_half,mapped_normal,view_dir,vec4f(1.0,0.0,0.0,1.0),behind,true);
+    var f_spec=f_diff;
+    if ltc_ctx_need_spec_full(ctx) {
+      f_spec=ltc_eval_rect_world(d_center,source.right_half,source.up_half,mapped_normal,view_dir,ltc_ctx_inv_m(ctx),behind,false);
+    }
+    let spec_fresnel=ltc_ctx_spec_fresnel(ctx);
+    let base_atten=ltc_ctx_base_attenuation(ctx);
+    let total_diff=eff_radiance*(*fast_surf).diffuse*(f_diff*base_atten);
+    let total_spec=eff_radiance*spec_fresnel*(f_spec*base_atten);
+    let contrib=total_diff+total_spec;
+    if all(vec3<bool>(finite_f32(contrib.x),finite_f32(contrib.y),finite_f32(contrib.z))) {
+      (*reflected).diffuse+=total_diff;
+      (*reflected).specular+=total_spec;
+    }
+    return;
+  }
+`;
+  if (assumeBaseRoute && (!deferredPacked || !includeRectLights || assumeExtendedRoute)) {
+    throw new Error("native Local Rect Fast requires classified packed base receiver");
+  }
+  const shadingBody = assumeBaseRoute
+    ? /* wgsl */ `
+${DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL}
+${DEFERRED_LOCAL_BASE_BRDF_WGSL}
+${fastSurfaceWgsl}
+fn native_local_accumulate_base(tuple:u32,pixel_u:vec2u,rt2:vec2u,world_pos:vec3f,mapped_normal:vec3f,view_dir:vec3f,
+    fast_surf:ptr<function,NativeFastLocalSurface>,ltc_ctx:ptr<function,LtcPixelContext>,reflected:ptr<function,ReflectedLight>) {
+  let slot=tuple & 0xffffffu;
+  let kind=tuple >> 24u;
+  var light_flags=0u;
+  var light_shadow_id=0u;
+  var light_pos=vec3f(0.0);
+${baseRect}
+  var inc_punctual:GpuPrimitiveTypeTable;
+  if kind==0u {
+    let source=${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);
+    light_flags=source.flags;light_shadow_id=source.shadow_id;light_pos=source.position;
+    inc_punctual=get_point_light_info(source,world_pos);
+  } else {
+    let source=${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);
+    light_flags=source.flags;light_shadow_id=source.shadow_id;light_pos=source.position;
+    inc_punctual=get_spot_light_info(source,world_pos);
+  }
+  if (!any(inc_punctual.color!=vec3f(0.0)) || dot(mapped_normal,inc_punctual.direction)<=0.0) { return; }
+  var shadow=1.0;
+  ${localContactEval}
+  ${localShadowEval}
+  if shadow<=0.0 { return; }
+  native_ensure_fast_surface(pixel_u,mapped_normal,view_dir,fast_surf);
+  inc_punctual.color*=native_light_visibility(shadow,native_micro_aperture(dot(mapped_normal,inc_punctual.direction),(*fast_surf).occ_vis));
+  re_direct_standard_fast(inc_punctual,mapped_normal,view_dir,*fast_surf,reflected);
+}
+fn shade_standard_material_direct(pixel_u:vec2u,dims:vec2u,reverse_z:f32,rt2:vec2u,world_pos:vec3f,mapped_normal:vec3f,view_dir:vec3f,view_depth:f32)->vec4f {
+  var reflected:ReflectedLight;
+  var fast_surf=NativeFastLocalSurface(vec3f(0.0),0.5,vec3f(0.04),0.25,vec3f(1.0),0.5,1.0,0.0,0u);
+  var directional_mask=directional_lights_iteration_mask(&node);
+  if directional_mask!=0u {
+    native_ensure_fast_surface(pixel_u,mapped_normal,view_dir,&fast_surf);
+    while directional_mask!=0u {
+      let slot=countTrailingZeros(directional_mask);directional_mask&=~(1u<<slot);
+      let source=${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);
+      var incident=get_directional_light_info(source);
+      incident.color*=native_light_visibility(1.0,native_micro_aperture(dot(mapped_normal,incident.direction),fast_surf.occ_vis));
+      re_direct_standard_fast(incident,mapped_normal,view_dir,fast_surf,&reflected);
+    }
+  }
+  if local_data.abi != 1u || local_data.epoch != local_parameters.context.x || local_data.frame != local_parameters.context.y || local_data.frame != shading_view.frame_index || local_parameters.grid.x != shading_view.width || local_parameters.grid.y != shading_view.height || local_data.publication != local_parameters.context.z || local_data.admitted != local_parameters.context.w || (local_data.flags & 12u) != 0u {
+    return vec4f(vec3f(3.402823e38),1.0);
+  }
+  var ltc_ctx:LtcPixelContext;ltc_ctx.flags_coat_f=0u;
+  var range=LocalLightLookup(0u,0u);
+  if local_data.mode==2u {range=${lookup};}
+  let total_local=local_light_receiver_count(range.count);
+  for(var i=0u;i<total_local;i++) {
+    let tuple=local_light_receiver_tuple(i,range.offset,range.count);
+    native_local_accumulate_base(tuple,pixel_u,rt2,world_pos,mapped_normal,view_dir,&fast_surf,&ltc_ctx,&reflected);
+  }
+  return vec4f(reflected.diffuse+reflected.specular,1.0);
+}
+`
+    : deferredPacked
+    ? /* wgsl */ `
+${DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL}
+${DEFERRED_LOCAL_BASE_BRDF_WGSL}
+${fastSurfaceWgsl}
 // Extended material identity and decode are fixed once, lazily at the first eligible light.
 fn ensure_direct_extended_surface(pixel_u:vec2u,rt2:vec2u,s1:ClosureSlab1Load,
   surf:ptr<function,DeferredLocalSurfaceUnpacked>,ready:ptr<function,u32>) {
