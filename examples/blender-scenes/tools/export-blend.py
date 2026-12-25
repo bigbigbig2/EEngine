@@ -1662,7 +1662,7 @@ def extract_directional_sky_portal(mat):
         return None
     try:
         mapping = rgb.mapping
-        return {
+        profile = {
             "kind": "backface-reflection-hosek-sky-v1",
             "material": mat.name,
             "sky": {"type": sky.sky_type, "sunDirectionBlender": list(sky.sun_direction),
@@ -1676,6 +1676,21 @@ def extract_directional_sky_portal(mat):
             "strength": value(emit, "Strength"),
             "transparentColor": value(transparent, "Color"),
         }
+        # Keep the exact authored graph even when the local source evaluator is
+        # unavailable; the engine must not silently substitute a constant.
+        try:
+            import importlib.util
+            source_path = os.path.join(os.path.dirname(__file__), "authored_sky.py")
+            spec = importlib.util.spec_from_file_location("_eengine_authored_sky", source_path)
+            source = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(source)
+            profile["evaluation"] = source.source_evaluation(profile["sky"], mapping)
+            import hashlib
+            with open(source_path, "rb") as source_file:
+                profile["evaluation"]["extractorSha256"] = hashlib.sha256(source_file.read()).hexdigest()
+        except (ValueError, ImportError, OSError, AttributeError, TypeError) as error:
+            profile["evaluationUnavailable"] = str(error)
+        return profile
     except (ValueError, AttributeError, TypeError):
         return None
 
@@ -1821,6 +1836,89 @@ def bind_directional_portal_export_nodes(profiles, nodes):
             inst["nodeName"] = matches[0]["nodeName"]
 
 
+def bind_directional_portal_product_materials(export_scene, profiles):
+    """Publish exact source ray visibility as distinct cooked material roles,
+    and admit only actual rectangle components proved from source triangles."""
+    from mathutils import Vector
+    def rectangles(ob):
+        mesh = ob.data
+        mesh.calc_loop_triangles()
+        tris = [tuple(int(v) for v in tri.vertices) for tri in mesh.loop_triangles]
+        remaining = set(range(len(tris)))
+        result = []
+        while remaining:
+            component = {min(remaining)}
+            vertices = set(tris[next(iter(component))])
+            while True:
+                found = {i for i in remaining if vertices.intersection(tris[i])}
+                if found == component:
+                    break
+                component = found
+                vertices.update(v for i in found for v in tris[i])
+            remaining.difference_update(component)
+            if len(component) != 2 or len(vertices) != 4:
+                return None
+            counts = {}
+            directed = []
+            for i in sorted(component):
+                t = tris[i]
+                for a,b in zip(t,t[1:]+t[:1]):
+                    edge = tuple(sorted((a,b)))
+                    counts[edge] = counts.get(edge,0)+1
+                    directed.append((a,b))
+            boundary = {(a,b) for a,b in directed if counts[tuple(sorted((a,b)))]==1}
+            if len(boundary)!=4 or len([x for x in counts.values() if x==2])!=1:
+                return None
+            v0=min(vertices); order=[v0]
+            for j in range(3):
+                nexts=[b for a,b in boundary if a==order[-1] and b not in order]
+                if len(nexts)!=1:
+                    return None
+                order.append(nexts[0])
+            if (order[-1],order[0]) not in boundary:
+                return None
+            p=[ob.matrix_world @ mesh.vertices[v].co for v in order]
+            e=[p[(j+1)%4]-p[j] for j in range(4)]
+            w,h=e[0].length,e[1].length
+            tol=max(w,h)*1e-5
+            if min(w,h)<=1e-6 or (e[0]+e[2]).length>tol or (e[1]+e[3]).length>tol or abs(e[0].dot(e[1]))>w*h*1e-5:
+                return None
+            n=e[0].cross(e[1]).normalized()
+            source_area=0.0
+            for i in component:
+                a,b,c=[ob.matrix_world @ mesh.vertices[v].co for v in tris[i]]
+                cross=(b-a).cross(c-a)
+                if cross.length<=0 or cross.normalized().dot(n)<1-1e-5:
+                    return None
+                source_area+=cross.length*.5
+            if abs(source_area-w*h)>w*h*1e-5:
+                return None
+            result.append({"sourceTriangleIndices":sorted(component),"corners": [b2e_vec(v) for v in p],
+                           "authoredNormal":b2e_vec(n),"area":source_area})
+        return result
+    for profile in profiles:
+        variants={}
+        for inst in profile["instances"]:
+            ob=export_scene.objects.get(inst["nodeName"])
+            if ob is None or len(ob.data.materials)!=1 or ob.data.materials[0].name!=profile["material"]:
+                raise ValueError("Missing bound directional portal source material "+inst["nodeName"])
+            flags=inst["rayVisibility"]
+            # The current private material path explicitly handles primary/non-camera
+            # and mesh castShadow; other source-class differences must not be guessed.
+            if not all(flags[k] for k in ("visible_diffuse","visible_glossy","visible_transmission","visible_volume_scatter")):
+                raise ValueError("Unadmitted authored directional portal ray class")
+            inst["rectProposals"]=rectangles(ob)
+            variant=variants.get((flags["visible_camera"],flags["visible_shadow"]))
+            if variant is None:
+                variant=ob.data.materials[0].copy()
+                variant.name="__ee_portal_"+profile["material"]+("_primary" if flags["visible_camera"] else "_noncamera")+("_shadow" if flags["visible_shadow"] else "_noshadow")
+                variants[(flags["visible_camera"],flags["visible_shadow"])]=variant
+            if ob.data.users>1:
+                ob.data=ob.data.copy()
+            ob.data.materials[0]=variant
+            inst["exportMaterial"]=variant.name
+
+
 def main():
     args = parse_args()
     orig_scene = bpy.context.scene
@@ -1836,6 +1934,7 @@ def main():
     # can introduce dangling object names; evaluated depsgraph already resolves all linked meshes/materials).
     export_scene, geom_stats, shadowless_nodes = build_clean_export_scene(orig_scene, args.max_per_emitter)
     bind_directional_portal_export_nodes(meta.get("directionalPortalProfiles", []), geom_stats.get("directionalPortalNodes", []))
+    bind_directional_portal_product_materials(export_scene, meta.get("directionalPortalProfiles", []))
 
     # 4. Make exported meshes and their materials local so materials can be normalized in place
     copied_mats = {}

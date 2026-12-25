@@ -499,18 +499,29 @@ def restore_canonical_directional_portals(profiles):
     for profile in profiles:
         if profile.get("kind") != "backface-reflection-hosek-sky-v1":
             raise ValueError("Unsupported directional portal profile " + str(profile.get("kind")))
-        mat = bpy.data.materials.get(profile["material"])
-        if mat is None or not profile["instances"]:
+        if not profile["instances"]:
             raise ValueError("Missing actual normalized directional portal material/node")
+        mat = bpy.data.materials.get(profile["instances"][0].get("exportMaterial", profile["material"]))
+        if mat is None:
+            raise ValueError("Missing actual normalized directional portal material")
         for instance in profile["instances"]:
             ob = bpy.data.objects.get(instance["nodeName"])
             flags = instance["rayVisibility"]
-            if ob is None or ob.type != "MESH" or len(ob.material_slots) != 1 or ob.material_slots[0].material != mat:
+            actual = bpy.data.materials.get(instance.get("exportMaterial", profile["material"]))
+            if actual is None or ob is None or ob.type != "MESH" or len(ob.material_slots) != 1 or ob.material_slots[0].material != actual:
                 raise ValueError("Missing exact directional portal node " + instance["nodeName"])
+            # Restore original authored graph; cooked C separates real visibility roles.
+            if ob.data.users > 1:
+                ob.data = ob.data.copy()
+            ob.material_slots[0].material = mat
             if set(flags) != expected or any(type(v) is not bool for v in flags.values()):
                 raise ValueError("Invalid directional portal ray visibility")
             for key, val in flags.items():
                 setattr(ob, key, val)
+        if mat.name != profile["material"]:
+            if bpy.data.materials.get(profile["material"]) is not None:
+                raise ValueError("Unexpected duplicate authored source material")
+            mat.name = profile["material"]
         mat.use_nodes = True
         mat.use_backface_culling = False
         nt = mat.node_tree
