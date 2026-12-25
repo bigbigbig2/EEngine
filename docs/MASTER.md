@@ -16,17 +16,31 @@ verifies:
 
 # EEngine 总控
 
-从当前工作恢复，整张大卡由 [Runbook](design/eengine-universal-runbook.md#card1) 编排。产品方向与跨模块语义见[架构书](design/eengine-universal-rendering-2026-12-22.md)，裁决按[测量规约](performance/README.md)。R 编号是验收索引，内部根因按生产依赖施工，整卡连续交付。
+当前停在下一张大卡入口，整张大卡由 [Runbook](design/eengine-universal-runbook.md#card3) 编排。产品方向与跨模块语义见[架构书](design/eengine-universal-rendering-2026-12-22.md)，裁决按[测量规约](performance/README.md)。R 编号是验收索引，内部根因按生产依赖施工，整卡连续交付。
 
 ## 当前工作
 
 | 大卡 | 状态 | 当前关键路径 |
 |---|---|---|
 | [第一张 · 引擎基础架构与正确性](design/eengine-universal-runbook.md#card1) | **第一大卡按明确物理支持域及正式R3/R6依赖裁决准出（R0→R1→R2）**。 | R0源真值/参考、R1同命令、新R2集中真实同质量普通净胜及原E/C/P/X原件齐备。未签完整C对原Blender视觉等价或引擎最终性能，后续必修保留；开放R3。 |
+| [第二张 · 材质与直接光照](design/eengine-universal-runbook.md#card2) | **R3 按原 Runbook 独立 C/P/X 合同及明确现役支持域准出**。 | 统一源身份/采样与统一闭包/直光/AO 两产品均已实际验证；两项独立 P 原合同通过，当前源 fc53347a。 |
+| [第三张 · 反射与全局光照](design/eengine-universal-runbook.md#card3) | **入口就绪，尚未施工**。 | 按 R4→R5 重新获得施工授权；继承本卡真实源、直接照明、闭包及 AO 原件，不重复有效 R0–R3。 |
+
+## 第二张大卡 R3 · 两个产品及一次集中准出
+
+- **A / 统一光源与多灯估计。** R3.01/01a/01b/01c/02/02a：稳定完整 typed identity、版本、参与域和物理源；真实候选离散区间及 f32 反概率同源，不截128前缀/低位碰撞/4096帽。实际 K09 12 个条件（含1/8192、8/9、24/25、64/65、128/129、256尾灯、260碰撞及129 DIRECT回退），每例真实 ShadeLit 131072；旧25表示量子的原 INVALID 留存，只按实际固定 WGSL 除法精度复算其原件。实际 Rect role/单双面/range 统一主像/OIT/Fog，bound/unbound 源 GI、无slot authored 阴影与真实镜像弱灯/同数灯历史分别验证。太阳遮住弱灯保持、双遮挡=0；同数换灯首帧无旧色，不用每帧清空。
+- **B / 统一材质、局部直光与 AO。** R3.03 已从真实源恢复独立闭包与纯 Glass 本卡物理输入，默认课堂 release `1f189a...b19b`（原发布完整保留）。原1080p Classroom 默认真实 C，838实例/606140三角/159 Native slots、28/28源图和实际材料绑定，五光学产品共消费，无 OOM，完整原件与真实 AO 运动。纯 EON 分离量化字节、无 Slab1/2；混合纹理 EON/film/coat 独立实际覆盖无漏。R3.04 实际普通 Direct 的基础+EON 与精确扩展使用互斥真实接收者掩码，同一闭包补波 payload 单取；冷 noRect Fast/Ext 真实 PSO ready，5灯 actual C 921600像素逐字节。R3.05 的跨不同 Rect/接收者积分几何无可证重用，X 有证否决而非降低质量；R3.05a 原 AO 邻域身份/零权重 bent packet 错误已真实运动修正，接触仍保留；R3.06 同支撑重复遮挡根修，243实际 GPU 独立物理控制通过，不额外采用未证融合。
+- **独立 P / R3.03。** 同质量实际96普通帧，EON 整帧净省1.8411ms，原ABBA upper−1.19804ms（A/A .21306）；524288实际EON像素量化及HDR逐字节相同、峰值实净减525312B。最终 R3.04 容量建议仅已知预算、真实完成 singleSlab 溢出时生效，纯EON/未知预算/双slab无新增资源或控制读回。
+- **独立 P / R3.04。** 真五动灯四Rect Lab 同物理1280×720，冻结原A实际WGSL，B生产源 fc53347a。普通144有效帧：A1 18.38358ms → B 14.83107ms，净省3.55252ms（约19.3%），两方向−3.36351/−3.74152ms，配对95%上界−3.31031ms（真实A/A .83625ms），原ABBA **PASS**（严格上界−1.88002ms）。真实已知4GiB预算，实际完成需求338400后容量从115264自动适配339200（质量窗）；223136原补波→0，实际921600像素全部3686400通道与同帧A及旧容量同frame24原件逐字节相同。普通A96帧cap115264、B48帧cap339904，真实跟踪峰235640841B、无pressure；3个A→B转换腿的首普通计时帧实际继续增长，全部保留，未挑样本。新真实突增控制 509760需求>339200固定当帧容量，170568个实际补波、2740 spilled tiles，全部逐字节同物理、零丢失/重复照明/未决，原同帧精确回退保留。
+- **原件裁决：** 冻结 runner `P_UNCOVERED` 的额外局部组条件不改签：162/267/344 诊断组遗漏真实193补波，工作移至344，组成本+0.62592ms，不能把不完整局部组当整卡新P门。按原 Runbook 未插桩整个 ordinary command（含分类、halo、PSO、补波和消费者）独立严格净胜正式通过，不相加局部收益、不降低画质/置信/原样本门。先前自然中庭实际全Mega普通P未判、旧泛型及LDS候选失败原件全部保留；真实自然中庭分项/同帧C、Classroom实际C/AO、稠密K09与白炉组合满足本卡L2，不声称自然中庭已达到最终引擎预算。
+- **范围与交接。** 已证明支持的现役源语义统一而非所有后继算法等价：原 authored-shadow OIT/Separate 不提供未实现的精确片元可见性（明确 fail-closed）；普通Rect反射旧近场 regularization 等按瓣命中积分与可见性在 R4 对账，方向入射及GI工作重分配 R5，世界/次级高度导数与完整介质输运 R6，反射历史/总装视觉和硬件挑战预算分别后续必修。不宣称全反射/Blender T1 等价。点名严格CPU 70/70，额外 native-surface 3个历史红在 d1dc6ada/aacfc3be 两原版逐项相同复现，保留不冒称新回归。
+- **集中真实原件索引：** `R3.04/current-card-r3-decision-fc53347a.json`（相对 `.local/validation`，逐原件SHA）；最终适配P/增需C原24个GPU raw文件、旧容量3份、18个普通计时腿已离线逐SHA核验。未推送、未跑整仓测试；保护文件仅已协调R3必要非重叠hunks独立提交，旧 owner 原差异保留。停止于第三张入口，等待明确新授权。
+
+## 第一张大卡历史施工纪律
 
 核对 HEAD 与作用域 AGENTS。R1.12/R2.08 已获 RendererCore.ts、FrameProgramLowering.ts 的必需非重叠 hunks 授权，独立提交且原 owner +/- 原样；其余 owner 的 GeometryPageStreamingRuntime.ts、ViewGeometryExecution.ts、GiSurfaceCache.ts、docs/performance/README.md 及两共同文件余差异未覆盖/暂存。R0 普通 winner 必需非重叠接管已获批准；根修实际位于干净 NativeSurface owner，无需修改保护的 ViewGeometryExecution。R0 必需 RendererCore 私有光源实际 route/半径/Smooth 接入、FrameProgramLowering Glass 真实版本别名修复均已获明确批准且只提交非重叠 hunks；各原 owner +/- 原字节复核。
 
-## 当前三个架构产品及集中门
+## 第一张大卡已准出的三个架构产品及集中门
 
 - **A / R0：实际源合同与参考。** 原真实 Classroom 838实例、606140实例三角、28源材质图/槽位完整保存且默认发布已验；真实1080p C 在目标4GB GPU正常首完整43.46s（3798MiB峰），新真实B两128种、原A和真实Atelier A 16普通帧原件齐。按授权只转交尚未支持的真实独立闭包/delta/世界导数与完整积分R3/R6必修，不冒签视觉等价或丢原输入；A/B +17.59% 原失败及独立DOF归因保持。
 - **B / R1：实际同帧产品完成。** Bistro自然frame204全需求共消费同一GPU fence，M7实际热OFF零工作，原负例和本新Classroom实际首完整证据保留，正式阶段顺序不变。
