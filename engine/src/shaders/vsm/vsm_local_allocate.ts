@@ -820,7 +820,10 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   let slot_xy = slot_to_atlas_xy(local_slot);
-  let new_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | LOCAL_VSM_FLAG_STATIC_CACHED;
+  // With overlay disabled the static draw bins include dynamic casters; that
+  // unified depth is valid but never an immutable static-cache product.
+  let new_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID |
+    select(0u, LOCAL_VSM_FLAG_STATIC_CACHED, comp_pool_count_const() > 0u);
   page_table[entry] = LocalVsmPageEntry(
     (local_slot & 0xffffu) | ((new_flags & 0xffu) << 16u) | ((mip & 0xffu) << 24u),
     proj.face_info.z ^ proj.face_info.w
@@ -943,6 +946,27 @@ var<workgroup> wg_run_overlay: u32;
 var<workgroup> wg_need_scan: atomic<u32>;
 var<workgroup> wg_run_scan: u32;
 
+// A new dynamic-hit page which cannot enter this command's bounded overlay
+// set still has all current static depth in its original slot. The actual
+// dynamic draw uses the original slot, never a skipped / old composite.
+// This must be sticky across geometry batches and removes immutable-cache
+// eligibility so the next old/new swept damage triggers exact full redraw.
+fn qualify_unified_work(i: u32, static_slot: u32, comp_p1: u32) {
+  let work = dirty_pages.works[i];
+  if (comp_p1 != 0u) {
+    free_paired_comp_slot(static_slot, comp_p1);
+  }
+  meta_table[static_slot].reserved0 = 0u;
+  meta_table[static_slot].flags &= ~LOCAL_VSM_FLAG_STATIC_CACHED;
+  let pe = page_table[work.virtual_entry];
+  page_table[work.virtual_entry].slot_and_flags = pe.slot_and_flags & ~(LOCAL_VSM_FLAG_STATIC_CACHED << 16u);
+  dirty_pages.works[i].local_slot = static_slot;
+  dirty_pages.works[i].flags = (work.flags & ~LOCAL_VSM_FLAG_STATIC_CACHED) | LOCAL_VSM_WORK_UNIFIED;
+  let xy = slot_to_atlas_xy(static_slot);
+  sampling_descriptors[work.virtual_entry] =
+    local_vsm_pack_descriptor(xy.x, xy.y, work.mip, LOCAL_VSM_DESC_VALID);
+}
+
 // Runs right after cull_and_bin in the same compute pass: allocates sparse composite slots on demand
 // from the unified physical pool ONLY for dirty pages actually hit by >= 1 dynamic caster (0 slots
 // reserved on static frames!), skips meta_table scan when all active pages already own paired slots,
@@ -977,6 +1001,9 @@ fn prepare_dynamic_overlay(@builtin(local_invocation_index) lane: u32) {
           break;
         }
         let w = dirty_pages.works[idx];
+        if ((w.flags & LOCAL_VSM_WORK_UNIFIED) != 0u) {
+          continue;
+        }
         let s_slot = w.local_slot & 0xffffu;
         var cp1 = w.local_slot >> 16u;
         if (cp1 == 0u && s_slot < slot_count) {
@@ -1043,6 +1070,28 @@ fn prepare_dynamic_overlay(@builtin(local_invocation_index) lane: u32) {
   var active_count = 0u;
   let mask_words = min((dirty_count + 31u) >> 5u, 32u);
 
+  // Previously seeded overlay pages own current-frame dynamic contributions.
+  // Never evict/demote them, even if a later geometry batch brings more pages.
+  // Reserve their bounded scratch eligibility before admitting new pages.
+  var seeded_pairs = 0u;
+  for (var w_idx = 0u; w_idx < mask_words; w_idx++) {
+    var seeded = atomicLoad(&dirty_face_mask[OVERLAY_SEEDED_MASK_BASE + w_idx]);
+    while (seeded != 0u) {
+      let b = countTrailingZeros(seeded);
+      seeded &= ~(1u << b);
+      let i = w_idx * 32u + b;
+      if (i >= dirty_count) {
+        break;
+      }
+      let work = dirty_pages.works[i];
+      if ((work.flags & LOCAL_VSM_WORK_UNIFIED) == 0u && (work.local_slot >> 16u) != 0u) {
+        seeded_pairs += 1u;
+      }
+    }
+  }
+  var new_pairs = 0u;
+  let new_pair_budget = comp_cap - min(comp_cap, seeded_pairs);
+
   for (var w_idx = 0u; w_idx < mask_words; w_idx++) {
     let bm = atomicLoad(&dirty_face_mask[OVERLAY_BATCH_MASK_BASE + w_idx]);
     let fm = atomicLoad(&dirty_face_mask[OVERLAY_FRAME_MASK_BASE + w_idx]);
@@ -1057,7 +1106,11 @@ fn prepare_dynamic_overlay(@builtin(local_invocation_index) lane: u32) {
       }
       let bit = 1u << b;
       let in_batch = (bm & bit) != 0u;
+      let was_seeded = (sm & bit) != 0u;
       let work = dirty_pages.works[i];
+      if ((work.flags & LOCAL_VSM_WORK_UNIFIED) != 0u) {
+        continue;
+      }
       let is_dyn_only = (work.flags & LOCAL_VSM_FLAG_DYNAMIC_ONLY) != 0u;
       if (!in_batch && is_dyn_only) {
         continue;
@@ -1078,6 +1131,13 @@ fn prepare_dynamic_overlay(@builtin(local_invocation_index) lane: u32) {
             meta_table[cs].last_visited = frame_serial;
           }
         }
+      }
+      if (!was_seeded && new_pairs >= new_pair_budget) {
+        // This page cannot contain a previous batch's current-frame dynamic
+        // depth. The original slot is still exact static depth, so draw all
+        // current dynamic items there and revoke static-cache eligibility.
+        qualify_unified_work(i, static_slot, comp_p1);
+        continue;
       }
       if (comp_p1 == 0u) {
         while (cursor < total_avail_comp) {
@@ -1136,8 +1196,22 @@ fn prepare_dynamic_overlay(@builtin(local_invocation_index) lane: u32) {
           break;
         }
         if (comp_p1 == 0u) {
-          atomicAdd(&diagnostics[6], 1u);
+          // Physical composite pool exhausted. Exact original-slot merge is
+          // still available; no false VALID cached-static-only descriptor.
+          // A seeded work has a protected live pair, so cannot enter here.
+          // If its internal identity is broken, explicitly fail qualification;
+          // do not claim the original slot has previous-batch dynamic depth.
+          if (was_seeded) {
+            atomicAdd(&diagnostics[6], 1u);
+            sampling_descriptors[work.virtual_entry] = 0u;
+            continue;
+          }
+          qualify_unified_work(i, static_slot, 0u);
+          continue;
         }
+      }
+      if (!was_seeded) {
+        new_pairs += 1u;
       }
       if (comp_p1 != 0u && active_count < comp_cap) {
         let cs = comp_p1 - 1u;
@@ -1147,6 +1221,11 @@ fn prepare_dynamic_overlay(@builtin(local_invocation_index) lane: u32) {
           local_vsm_pack_descriptor(comp_xy.x, comp_xy.y, work.mip, LOCAL_VSM_DESC_VALID);
         atomicStore(&dirty_face_mask[OVERLAY_ACTIVE_LIST_BASE + active_count], i);
         active_count += 1u;
+      } else {
+        // With valid producer work the sticky seeded/new budget proves this
+        // branch unreachable. Never publish a skipped composite as VALID.
+        atomicAdd(&diagnostics[6], 1u);
+        sampling_descriptors[work.virtual_entry] = 0u;
       }
     }
   }

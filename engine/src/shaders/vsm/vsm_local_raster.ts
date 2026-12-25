@@ -605,14 +605,15 @@ fn fs(in: RasterOut) {
 `;
   const resolveSlotXy = useComposite
     ? /* wgsl */ `  let comp_p1 = work.local_slot >> 16u;
-  if (comp_p1 == 0u) {
+  let unified = (work.flags & LOCAL_VSM_WORK_UNIFIED) != 0u;
+  if (comp_p1 == 0u && !unified) {
     out.position = vec4f(0.0, 0.0, 0.0, 0.0);
     return out;
   }
-  let global_c = constants.atlas_and_frame.y + (comp_p1 - 1u);
+  let global_c = constants.atlas_and_frame.y + (max(comp_p1, 1u) - 1u);
   let atlas_axis = max(constants.atlas_and_frame.x, 1u);
-  let slot_x = f32(global_c % atlas_axis);
-  let slot_y = f32(global_c / atlas_axis);`
+  let slot_x = select(f32(global_c % atlas_axis), f32(work.slot_xy & 0xffffu), unified);
+  let slot_y = select(f32(global_c / atlas_axis), f32(work.slot_xy >> 16u), unified);`
     : /* wgsl */ `  let slot_x = f32(work.slot_xy & 0xffffu);
   let slot_y = f32(work.slot_xy >> 16u);`;
 
@@ -796,11 +797,12 @@ export function vsmLocalMaskedRasterWgsl(
     : `if (in.position.x < in.slot_bounds_px.x || in.position.x >= in.slot_bounds_px.z || in.position.y < in.slot_bounds_px.y || in.position.y >= in.slot_bounds_px.w) { discard; }\n  `;
   const resolveSlotXy = useComposite
     ? `let comp_p1 = work.local_slot >> 16u;
-  if (comp_p1 == 0u) { return out; }
-  let global_c = constants.atlas_and_frame.y + (comp_p1 - 1u);
+  let unified = (work.flags & LOCAL_VSM_WORK_UNIFIED) != 0u;
+  if (comp_p1 == 0u && !unified) { return out; }
+  let global_c = constants.atlas_and_frame.y + (max(comp_p1, 1u) - 1u);
   let atlas_axis = max(constants.atlas_and_frame.x, 1u);
-  let slot_x = f32(global_c % atlas_axis);
-  let slot_y = f32(global_c / atlas_axis);`
+  let slot_x = select(f32(global_c % atlas_axis), f32(work.slot_xy & 0xffffu), unified);
+  let slot_y = select(f32(global_c / atlas_axis), f32(work.slot_xy >> 16u), unified);`
     : `let slot_x = f32(work.slot_xy & 0xffffu);
   let slot_y = f32(work.slot_xy >> 16u);`;
 
