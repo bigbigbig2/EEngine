@@ -4,6 +4,7 @@
 // open, realpath per request); keep recently used files open and serve
 // ranges with positional reads instead.
 import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
 import { open, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { localAssetPaths, localAssetScenes } from "./local-asset-paths.mjs";
@@ -178,6 +179,78 @@ export function localAssetMounts(name, mounts) {
   };
 }
 
+// Source material sidecars are part of this scene's authenticated publishing
+// closure, not arbitrary files from a cook directory. Verify source graph
+// digests, original image bytes and every referenced exact-height EIMG item.
+export async function sourceMaterialAssetClosure(root, meta) {
+  const files = new Map(), imageIds = new Map(), heightIds = new Map();
+  const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const isHash = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  async function accept(uri, sha, length) {
+    if (!isHash(sha) || !Number.isSafeInteger(length) || length <= 0 ||
+        !/^source-material-assets\/(?:[a-f0-9]{64}\.(?:png|jpg)|height-[a-f0-9]{64}\/(?:[rgb]\.eimg|[a-f0-9]{64}\.blob))$/.test(uri))
+      throw new Error("Invalid source material asset identity");
+    const old = files.get(uri);
+    if (old) {
+      if (old.sha !== sha || old.source.length !== length) throw new Error("Conflicting source material asset");
+      return old.source;
+    }
+    const path = resolve(root, uri), realRoot = await realpath(root), realSource = await realpath(path);
+    if (!isWithin(realRoot, realSource)) throw new Error("Source material asset escaped scene root");
+    const source = await readFile(path);
+    if (source.length !== length || digest(source) !== sha) throw new Error("Stale source material asset: " + uri);
+    files.set(uri, { source, sha });
+    return source;
+  }
+  async function image(image) {
+    if (!image?.asset) return;
+    const ext = image.encoding === "image/png" ? "png" : image.encoding === "image/jpeg" ? "jpg" : null;
+    if (!ext || image.asset !== "source-material-assets/" + image.sha256 + "." + ext)
+      throw new Error("Source material original image identity mismatch");
+    await accept(image.asset, image.sha256, image.bytes);
+    imageIds.set(image.sha256, image);
+  }
+  for (const envelope of meta.sourceMaterialContracts ?? []) {
+    if (typeof envelope.payload !== "string" || digest(envelope.payload) !== envelope.digest)
+      throw new Error("Stale source material graph payload");
+    const source = JSON.parse(envelope.payload);
+    if (source.schema !== "eengine-source-material-contract-v1" || source.material !== envelope.material)
+      throw new Error("Source material graph identity mismatch");
+    for (const node of source.sourceNodes ?? []) await image(node.image);
+    if (source.kind === "pure-glass" && source.height) {
+      const original = source.height.image;
+      await image(original);
+      if (!imageIds.has(original.sha256)) throw new Error("Missing source height original asset");
+      heightIds.set(original.sha256, original);
+    }
+  }
+  const products = meta.authoredHeightProducts ?? [];
+  if (products.length !== heightIds.size) throw new Error("Missing/extraneous source height product");
+  if (products.length) {
+    const { readImageTextureDirectory } = await import(new URL("../../engine/.test-dist/assets/ImageTextureProduct.js", import.meta.url).href);
+    const published = new Set();
+    for (const prod of products) {
+      const image = heightIds.get(prod.sourceSha256);
+      if (!image || published.has(prod.sourceSha256) || prod.schema !== "eengine-authored-height-product-v1" ||
+          prod.width !== image.size[0] || prod.height !== image.size[1] || prod.channels?.length !== 3)
+        throw new Error("Source height product identity mismatch");
+      published.add(prod.sourceSha256);
+      const prefix = "source-material-assets/height-" + image.sha256 + "/";
+      for (let k = 0; k < 3; k++) {
+        const c = prod.channels[k];
+        if (c.channel !== k || c.directory !== prefix + ["r", "g", "b"][k] + ".eimg")
+          throw new Error("Source height channel identity mismatch");
+        const dir = readImageTextureDirectory(await accept(c.directory, c.sha256, c.bytes));
+        if (dir.width !== prod.width || dir.height !== prod.height ||
+            !dir.planes.some((plane) => plane.semantic === "exact-r" && plane.target === "r8"))
+          throw new Error("Source height exact-r plane missing");
+        for (const item of dir.items) await accept(prefix + item.sha256 + ".blob", item.sha256, item.bytes);
+      }
+    }
+  }
+  return files;
+}
+
 export function localCookedAssets(examplesRoot, scenes) {
   const entries = scenes.map((scene) => {
     const definition = localAssetScenes[scene];
@@ -194,6 +267,10 @@ export function localCookedAssets(examplesRoot, scenes) {
             hint: `Run npm run ${entry.command}.`
           }
         ]
+      : []),
+    ...(entry.sourceMaterialRoute
+      ? [{ route: "/" + entry.sourceMaterialRoute, root: resolve(entry.root, "source-material-assets"),
+           hint: `Run npm run ${entry.command}.` }]
       : [])
   ]);
   return {
@@ -208,6 +285,10 @@ export function localCookedAssets(examplesRoot, scenes) {
         } catch (cause) {
           throw new Error(`Invalid local release at ${entry.root}; run npm run ${entry.command}`, { cause });
         }
+        const metadata = entry.metadataRoute ? await readFile(resolve(entry.root, "scene-info.json")) : null;
+        const sidecars = entry.sourceMaterialRoute
+          ? await sourceMaterialAssetClosure(entry.root, JSON.parse(metadata.toString("utf8")))
+          : new Map();
         this.emitFile({
           type: "asset",
           fileName: entry.route + "release.json",
@@ -220,9 +301,12 @@ export function localCookedAssets(examplesRoot, scenes) {
           this.emitFile({
             type: "asset",
             fileName: entry.metadataRoute,
-            source: await readFile(resolve(entry.root, "scene-info.json"))
+            source: metadata
           });
         }
+        for (const [uri, item] of sidecars)
+          this.emitFile({ type: "asset", fileName: entry.sourceMaterialRoute + uri.slice("source-material-assets/".length),
+                          source: item.source });
       }
     }
   };

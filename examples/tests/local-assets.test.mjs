@@ -6,7 +6,8 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { localAssetPaths, localAssetScenes } from "../lib/local-asset-paths.mjs";
-import { localAssetMounts, localCookedAssets } from "../lib/local-assets-plugin.mjs";
+import { localAssetMounts, localCookedAssets, sourceMaterialAssetClosure } from "../lib/local-assets-plugin.mjs";
+import { createHash } from "node:crypto";
 import { AssetCompilerStore } from "../../engine/tools/asset-compiler-store.mjs";
 import { planAssetRelease, verifyAssetRelease } from "../../engine/tools/asset-package-planner.mjs";
 
@@ -157,5 +158,43 @@ test("static builds emit the complete authenticated model release, not its cook 
     assert(emitted.every((asset) => !asset.fileName.includes(".cook/")));
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("source material publication closes authenticated raw graph, exact height directories and item blobs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "eengine-source-material-publication-"));
+  const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  try {
+    const { cookImageTexture } = await import("../../engine/.test-dist/assets/codec/ImageTextureCook.js");
+    const { encodeCanonicalPng } = await import("../../engine/.test-dist/assets/codec/ImageTextureImport.js");
+    const { writeImageTextureDirectory } = await import("../../engine/.test-dist/assets/ImageTextureProduct.js");
+    const rgb = new Uint8Array([10,20,30,255,15,25,35,255,40,50,60,255,70,80,90,255]), original = await encodeCanonicalPng({width:2,height:2,rgba:rgb});
+    const sha256 = digest(original), dir = join(root, "source-material-assets", "height-"+sha256);
+    await mkdir(dir, {recursive:true});
+    const image = {encoding:"image/png", asset:"source-material-assets/"+sha256+".png",sha256,bytes:original.length,size:[2,2]};
+    await writeFile(join(root,image.asset),original);
+    const payload = JSON.stringify({schema:"eengine-source-material-contract-v1",material:"source-glass",kind:"pure-glass",sourceNodes:[{image}],height:{image}});
+    const channels=[];
+    for (let k=0;k<3;k++) {
+      const sample={width:2,height:2,rgba:new Uint8Array([0,0,0,rgb[k],0,0,0,rgb[4+k],0,0,0,rgb[8+k],0,0,0,rgb[12+k]])};
+      const mip={width:1,height:1,rgba:new Uint8Array([0,0,0,Math.round((rgb[k]+rgb[4+k]+rgb[8+k]+rgb[12+k])/4)])};
+      const cooked=await cookImageTexture({semantic:"data-rgba",channelMask:8,inputs:[sample,mip],exactCoverage:[sample,mip],quality:"high",mode:"resident",mips:"provided",toolHash:"a".repeat(64),addressU:"repeat",addressV:"repeat"},
+        {imageCodec:"png",encodeAvif:encodeCanonicalPng,put:async(id,bytes)=>{await writeFile(join(dir,id+".blob"),bytes);return id;}});
+      const bytes=writeImageTextureDirectory({...cooked.directory,items:cooked.directory.items.map(x=>x.kind==="image"?{...x,codec:"png"}:x)});
+      const name=["r","g","b"][k]+".eimg";
+      await writeFile(join(dir,name),bytes);
+      channels.push({channel:k,directory:"source-material-assets/height-"+sha256+"/"+name,sha256:digest(bytes),bytes:bytes.length});
+    }
+    const meta={sourceMaterialContracts:[{material:"source-glass",payload,digest:digest(payload)}],authoredHeightProducts:[{schema:"eengine-authored-height-product-v1",sourceSha256:sha256,width:2,height:2,channels}]};
+    const files=await sourceMaterialAssetClosure(root,meta);
+    assert(files.has(image.asset));
+    assert(channels.every(c=>files.has(c.directory)));
+    assert(files.size>4);
+    const blob=[...files.keys()].find(key=>key.endsWith(".blob"));
+    await writeFile(join(root,blob),"corrupt");
+    await assert.rejects(sourceMaterialAssetClosure(root,meta),/Stale source material asset/);
+    await assert.rejects(sourceMaterialAssetClosure(root,{...meta,authoredHeightProducts:[]}),/Missing\/extraneous source height product/);
+  } finally {
+    await rm(root,{recursive:true,force:true});
   }
 });

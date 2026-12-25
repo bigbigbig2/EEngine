@@ -44,16 +44,19 @@ export const localAssetScenes = {
   "blender-classroom": {
     route: "blender-scenes/assets/classroom/cooked/",
     metadataRoute: "blender-scenes/assets/classroom/scene-info.json",
+    sourceMaterialRoute: "blender-scenes/assets/classroom/source-material-assets/",
     command: "cook:blender -- classroom"
   },
   "blender-barcelona": {
     route: "blender-scenes/assets/barcelona/cooked/",
     metadataRoute: "blender-scenes/assets/barcelona/scene-info.json",
+    sourceMaterialRoute: "blender-scenes/assets/barcelona/source-material-assets/",
     command: "cook:blender -- barcelona"
   },
   "blender-lone-monk": {
     route: "blender-scenes/assets/lone-monk/cooked/",
     metadataRoute: "blender-scenes/assets/lone-monk/scene-info.json",
+    sourceMaterialRoute: "blender-scenes/assets/lone-monk/source-material-assets/",
     command: "cook:blender -- lone-monk"
   }
 };
