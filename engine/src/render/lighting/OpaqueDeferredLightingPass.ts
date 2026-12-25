@@ -3298,6 +3298,8 @@ export class OpaqueDeferredLightingPass {
       readonly vbaoParams?: InlineVbaoParamsInput;
     }
   ): OpaqueDeferredWaveSpillContext | null {
+    // A failed/partial encode must not advertise the preceding capture.
+    this.lightingTermsInfo = null;
     const groupsX = Math.ceil(frame.width / 8);
     const groupsY = Math.ceil(frame.height / 8);
     const depthView = createNativeTextureView(frame.depth);
@@ -4262,7 +4264,7 @@ export class OpaqueDeferredLightingPass {
           this.device.createBuffer({
             label: "Opaque deferred/lighting terms (capture-only)",
             size: termsBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
           }),
           termsBytes,
           "Opaque deferred/lighting terms (capture-only)",
@@ -4276,7 +4278,7 @@ export class OpaqueDeferredLightingPass {
           this.device.createBuffer({
             label: "Opaque deferred/lighting terms ext (capture-only)",
             size: termsExtBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
           }),
           termsExtBytes,
           "Opaque deferred/lighting terms ext (capture-only)",
@@ -4284,7 +4286,10 @@ export class OpaqueDeferredLightingPass {
           "profiler"
         );
       }
-      this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
+      // Early exits and undispatched spill tiles are uncovered, not previous-frame terms.
+      // Clear once before the main environment dispatch; spill replays preserve its writes.
+      encoder.clearBuffer(this.lightingTermsBuffer);
+      encoder.clearBuffer(this.lightingTermsExtBuffer);
       envG0Entries.push(
         { binding: OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING, resource: { buffer: this.lightingTermsBuffer } },
         {
@@ -4517,6 +4522,9 @@ export class OpaqueDeferredLightingPass {
     pass.setBindGroup(1, envG1);
     pass.dispatchWorkgroups(groupsX, groupsY);
     pass.end();
+    if (lightingTerms) {
+      this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
+    }
     const waveEnv =
       compiledEnv.wavePipeline !== undefined
         ? { pipeline: compiledEnv.wavePipeline, g0: envG0, g1: envG1 }
