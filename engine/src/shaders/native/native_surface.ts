@@ -1418,6 +1418,7 @@ export const GEOMETRY_INPUTS: Readonly<Record<string, number>> = Object.freeze({
   [RAY_MATERIAL_INPUT.outgoing]: 15,
   [RAY_MATERIAL_INPUT.geometricNormal]: 16,
   [RAY_MATERIAL_INPUT.front]: 17,
+  [RAY_MATERIAL_INPUT.primary]: 18,
 });
 
 /** Shared native PBR/IBL/solar math. Raster profiles supply geometry and inputs;

@@ -282,7 +282,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let rawCross = cross(first, second);
   let crossLen2 = dot(rawCross, rawCross);
   let rawGeo = select(vec3f(0.0, 1.0, 0.0), rawCross * inverseSqrt(crossLen2), crossLen2 > 1.0e-20);
-  let geometric = select(rawGeo, -rawGeo, dot(rawGeo, world_dir) > 0.0);
+  let backFacing = dot(rawGeo, world_dir) > 0.0;
+  let geometric = select(rawGeo, -rawGeo, backFacing);
+  // The same reconstructed compact reflection direction used by the actual
+  // trace, including secondary lobes, not the application camera. Invalid
+  // geometry cannot produce a qualifying directional context.
+  let materialOutgoing = select(vec3f(0.0), -world_dir, crossLen2 > 1.0e-20 && crossLen2 < 1.0e20);
 
   let objectNormal = frame_vertex_normal_v5(vertex, meshlet, format, corners.x) * weights.x +
     frame_vertex_normal_v5(vertex, meshlet, format, corners.y) * weights.y +
@@ -331,7 +336,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let uv1_2 = frame_vertex_uv_v5(vertex, meshlet, format, corners.z, 1u);
   let d0_1 = uv1_1 - uv1_0;
   let d1_1 = uv1_2 - uv1_0;
-  let uv1Center = vec4f(uv1_0 + d0_1 * bary.x + d1_1 * bary.y, 0.0, 0.0);
+  let uv1Center = vec4f(uv1_0 + d0_1 * bary.x + d1_1 * bary.y, materialOutgoing.yz);
   let uv1Footprint = vec4f(d0_1 * neighbors.x + d1_1 * neighbors.y, d0_1 * neighbors.z + d1_1 * neighbors.w);
   let color = frame_vertex_color_v5(vertex, meshlet, format, corners.x) * weights.x +
     frame_vertex_color_v5(vertex, meshlet, format, corners.y) * weights.y +
@@ -340,13 +345,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var outHit: GiSceneHit;
   outHit.identity = vec4u(1u, ordinal, inst.material_handle, inst.flags);
   outHit.geometry = vec4u(0u);
-  outHit.surface = vec4f(hit_t, bary.x, bary.y, 0.0);
+  outHit.surface = vec4f(hit_t, bary.x, bary.y, f32(!backFacing));
   outHit.uvUnknown = vec4f(interpUv0.x, interpUv0.y, 0.0, 0.0);
   outHit.work = vec4u(0u, 0u, dirBase, 0u);
   outHit.attributes = GiSceneAttributes(
     color,
     vec4f(geometric, 1.0),
-    vec4f(normal, 0.0),
+    vec4f(normal, materialOutgoing.x),
     finalTangent,
     uv0Footprint,
     uv1Center,

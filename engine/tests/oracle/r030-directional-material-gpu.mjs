@@ -13,6 +13,7 @@ import { AppearanceMaterialDefinition } from "../../.test-dist/material/Appearan
 import { TransparencyMode, DrawSide } from "../../.test-dist/material/enums.js";
 import { RAY_MATERIAL_INPUT } from "../../.test-dist/shaders/native/native_ray_material_context.js";
 import { GI_SCENE_RAY_BYTES, GI_SCENE_HIT_BYTES, GI_SCENE_HIT_RAY_CONTEXT_WORDS } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { GI_SCENE_MATERIAL_BYTES, GI_SCENE_MATERIAL_STATUS } from "../../.test-dist/shaders/gi/gi_scene_material.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
@@ -24,8 +25,8 @@ import { GiExactTrace } from "../../.test-dist/render/gi/GiExactTrace.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 const materialName="r030-private-ray-material";
 const W=144,H=96;
-function portalMaterial(){
-  const m=new StandardMaterial();m.name=materialName;m.transparency_mode=TransparencyMode.AlphaTested;
+export function portalMaterial(cameraInvisible=false){
+  const m=new StandardMaterial();m.name=materialName+(cameraInvisible?"-camera-invisible":"");m.transparency_mode=TransparencyMode.AlphaTested;
   m.draw_side=DrawSide.Double;m.alpha_cutoff=.5;m.weather_response=false;
   const b=new AppearanceGraphBuilder(), one=b.constant(1), zero=b.constant(0);
   const range={low:-1,high:1}, outgoing=b.input(RAY_MATERIAL_INPUT.outgoing,3,"geometry",range),
@@ -33,20 +34,21 @@ function portalMaterial(){
     front=b.input(RAY_MATERIAL_INPUT.front,1,"geometry",{low:0,high:1});
   const add=(a,c)=>b.operation("add",a,c), mul=(a,c)=>b.operation("multiply",a,c),
     ch=(x,i)=>b.swizzle(x,[i]), back=b.operation("subtract",one,front);
+  const alpha=cameraInvisible?mul(back,b.operation("subtract",one,b.input(RAY_MATERIAL_INPUT.primary,1,"geometry",{low:0,high:1}))):back;
   const offset=(x,c)=>mul(ch(outgoing,x),b.constant(c));
   const emission=b.combine(
     mul(back,add(add(b.constant(.4),offset(0,.25)),mul(ch(n,2),b.constant(.1)))),
     mul(back,add(b.constant(.6),offset(1,.2))),
     mul(back,add(b.constant(.9),offset(2,.15))));
-  for(const [key,value] of Object.entries({baseColor:b.constant([0,0,0]),alpha:back,metallic:zero,
+  for(const [key,value] of Object.entries({baseColor:b.constant([0,0,0]),alpha,metallic:zero,
     roughness:b.constant(.8),occlusion:one,emissive:emission,normalTS:b.constant([0,0,1]),ior:one,
     specularWeight:zero,specularColor:b.constant([0,0,0]),coatWeight:zero,coatRoughness:b.constant(.1),
     coatNormalTS:b.constant([0,0,1])}))b.output(key,value);
   m.appearance_definition=new AppearanceMaterialDefinition(b.build());return m;
 }
-function plane(id,reverse=false){
+function plane(id,reverse=false,half=.9){
   return new Geometry({sourceId:id, indices:new Uint16Array(reverse?[0,2,1,0,3,2]:[0,1,2,0,2,3]),attributes:[
-    {semantic:"position",data:new Float32Array([-.9,-.9,0,.9,-.9,0,.9,.9,0,-.9,.9,0]),componentCount:3},
+    {semantic:"position",data:new Float32Array([-half,-half,0,half,-half,0,half,half,0,-half,half,0]),componentCount:3},
     {semantic:"normal",data:new Float32Array(Array.from({length:4},()=>[0,0,reverse?-1:1]).flat()),componentCount:3},
     {semantic:"uv0",data:new Float32Array([0,0,1,0,1,1,0,1]),componentCount:2}
   ]});
@@ -99,7 +101,7 @@ async function readHdrRois(device,tex){
   assert.ok(tex&&tex.format==="rgba16float","real NativeSurface HDR capture");const pitch=Math.ceil(tex.width*8/256)*256;const b=device.createBuffer({size:pitch*tex.height,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
   const e=device.createCommandEncoder();e.copyTextureToBuffer({texture:tex},{buffer:b,bytesPerRow:pitch},[tex.width,tex.height]);device.queue.submit([e.finish()]);await device.queue.onSubmittedWorkDone();await b.mapAsync(GPUMapMode.READ);const v=new DataView(b.getMappedRange());
   const roi=(cx,cy)=>{const a=[0,0,0];let n=0;for(let y=cy-2;y<=cy+2;y++)for(let x=cx-2;x<=cx+2;x++){for(let k=0;k<3;k++)a[k]+=decodeFloat16(v.getUint16(y*pitch+x*8+k*2,true));n++;}const [r,g,bl]=a.map(x=>x/n);return {raw:[r,g,bl],rgb709:[1.660490394*r-.587639093*g-.072851598*bl,-.12454997*r+1.13289988*g-.008347965*bl,-.018151119*r-.100578725*g+1.11872983*bl]};};
-  const result={size:[tex.width,tex.height],through:roi(53,48),reverse:roi(94,48)};b.unmap();b.destroy();return result;
+  const result={size:[tex.width,tex.height],through:roi(53,48),reverse:roi(94,48),hidden:roi(72,48)};b.unmap();b.destroy();return result;
 }
 function close(a,b,t,msg){assert.ok(Math.abs(a-b)<t,msg+": "+a+" / "+b);}
 export async function runR030DirectionalMaterialGpu(){
@@ -126,6 +128,9 @@ export async function runR030DirectionalMaterialGpu(){
     const witnessMat=new StandardMaterial();witnessMat.name="r030-witness";witnessMat.diffuse_color.set(0,0,0,1);
     witnessMat.emissive_factor.set(1.6,.22,.08,1);witnessMat.roughness_factor=1;witnessMat.specular_factor=0;witnessMat.draw_side=DrawSide.Double;
     const witness=Mesh.from(plane("r030-witness-geometry"),witnessMat);witness.position.set(-1.2,0,-1);scene.add(witness);
+    const hidden=Mesh.from(plane("r030-hidden-camera-portal",true,.23),portalMaterial(true));hidden.position.set(0,0,0);hidden.castShadow=false;scene.add(hidden);
+    const green=new StandardMaterial();green.name="r030-hidden-camera-witness";green.diffuse_color.set(0,0,0,1);green.emissive_factor.set(.05,1.3,.08,1);green.specular_factor=0;green.roughness_factor=1;green.draw_side=DrawSide.Double;
+    const centerWitness=Mesh.from(plane("r030-hidden-camera-witness-geometry",false,.31),green);centerWitness.position.set(0,0,-1);scene.add(centerWitness);
     const camera=new PerspectiveCamera({aspect:W/H,fov:55,near:.1,far:60});camera.position.set(0,0,5);camera.lookAt({x:0,y:0,z:0});camera.update();
     const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
     await renderer.prepare(scene);
@@ -150,6 +155,8 @@ export async function runR030DirectionalMaterialGpu(){
       aimed("back-oblique-y",p,[0,.5,1],.5),
       aimed("reversed-winding-same-camera-direction",q,[0,0,-1],2),
       aimed("reversed-front",q,[0,0,1],.5),
+      aimed("camera-hidden-real-noncamera-from-camera-direction",[0,0,0],[0,0,-1],2),
+      aimed("camera-hidden-real-noncamera-front",[0,0,0],[0,0,1],.5),
     ];
     const rays=new Float32Array(reqs.length*GI_SCENE_RAY_BYTES/4), rayU=new Uint32Array(rays.buffer);
     for(const [i,r]of reqs.entries()){const at=i*GI_SCENE_RAY_BYTES/4;rays.set([...r.origin,r.near,...r.direction,r.limit],at);rayU[at+9]=1;rays[at+10]=.01;}
@@ -172,7 +179,7 @@ export async function runR030DirectionalMaterialGpu(){
     const ctx=GI_SCENE_HIT_RAY_CONTEXT_WORDS,rows=reqs.map((r,i)=>{
       const at=i*GI_SCENE_HIT_BYTES/4,o=mo+i*GI_SCENE_MATERIAL_BYTES/4;
       const front=f[at+ctx.front]===1,n=Array.from(f.slice(at+ctx.geometric,at+ctx.geometric+3)).map(v=>front?v:-v);
-      return {name:r.name,status:u[at],instance:u[at+1],material:u[at+2],product:u[at+4],generation:u[at+5],primitive:u[at+6],distance:f[at+8],front,outgoing:[f[at+ctx.outgoingX],f[at+ctx.outgoingY],f[at+ctx.outgoingZ]],authoredNormal:n,valid:u[at]===1?f[at+ctx.valid]:0,rawAttributesValid:f[at+ctx.valid],lightingValid:f[o+3],emission:Array.from(f.slice(o+4,o+7)),diffuse:Array.from(f.slice(o,o+3))};
+      return {name:r.name,status:u[at],instance:u[at+1],material:u[at+2],product:u[at+4],generation:u[at+5],primitive:u[at+6],flags:u[at+3],distance:f[at+8],front,outgoing:[f[at+ctx.outgoingX],f[at+ctx.outgoingY],f[at+ctx.outgoingZ]],authoredNormal:n,valid:u[at]===1?f[at+ctx.valid]:0,rawAttributesValid:f[at+ctx.valid],lightingValid:f[o+3],emission:Array.from(f.slice(o+4,o+7)),diffuse:Array.from(f.slice(o,o+3))};
     });
     read.unmap();
     assert.equal(rows[0].status,1,JSON.stringify(rows));assert.equal(rows[1].status,1);
@@ -186,11 +193,14 @@ export async function runR030DirectionalMaterialGpu(){
       row.expectedEmission=expected(wo,n);
       for(let k=0;k<3;k++){close(row.authoredNormal[k],n[k],1e-4,"authored winding");close(row.outgoing[k],wo[k],1e-5,"actual direction");close(row.emission[k],row.expectedEmission[k],1e-4,"actual directional native emission");close(row.diffuse[k],0,1e-4,"no diffuse leakage");}
     }
-    assert.equal(rows[6].status,0,"reversed front should pass through");assert.ok(rows[3].emission[0]!==rows[4].emission[0],"different same-point direction must differ");assert.equal(errors.length,0,errors.join(";"));
+    assert.equal(rows[6].status,0,"reversed front should pass through");
+    const hiddenHit=rows[7];assert.equal(hiddenHit.status,1,"real noncamera must see camera-hidden emitter");assert.equal(hiddenHit.lightingValid,GI_SCENE_MATERIAL_STATUS.rayDependent);assert.equal(hiddenHit.front,false);assert.equal(hiddenHit.flags & GPU_INSTANCE_FLAGS.CastsShadow,0,"authored shadow invisibility preserved");
+    const hideExpected=expected([0,0,1],[0,0,-1]);hideExpected.forEach((v,k)=>close(hiddenHit.emission[k],v,1e-4,"noncamera ray hidden emitter exact Le"));assert.equal(rows[8].status,0,"hidden emitter primary class must not make actual world front opaque");assert.ok(rows[3].emission[0]!==rows[4].emission[0],"different same-point direction must differ");assert.equal(errors.length,0,errors.join(";"));
     const cacheAudit=await auditBirthEntry(device,state,hits,products);
-    scene.remove(window);let baselineFrames=0;const primaryDeadline=performance.now()+25000;while(baselineFrames<8&&performance.now()<primaryDeadline){const serial=renderer.frame_count;while(renderer.frame_count===serial&&performance.now()<primaryDeadline){renderer.render(view);await new Promise(r=>setTimeout(r,4));}assert.ok(renderer.frame_count>serial,"actual removed-window frame submit");await device.queue.onSubmittedWorkDone();baselineFrames++;}assert.equal(baselineFrames,8);
+    scene.remove(window);scene.remove(hidden);let baselineFrames=0;const primaryDeadline=performance.now()+25000;while(baselineFrames<8&&performance.now()<primaryDeadline){const serial=renderer.frame_count;while(renderer.frame_count===serial&&performance.now()<primaryDeadline){renderer.render(view);await new Promise(r=>setTimeout(r,4));}assert.ok(renderer.frame_count>serial,"actual removed-window frame submit");await device.queue.onSubmittedWorkDone();baselineFrames++;}assert.equal(baselineFrames,8);
     const primaryWithoutWindow=await readHdrRois(device,latestHdr);
     const before=primaryWithWindow.through.rgb709,after=primaryWithoutWindow.through.rgb709,back=primaryWithWindow.reverse.rgb709;
+    const hiddenBefore=primaryWithWindow.hidden.rgb709,hiddenAfter=primaryWithoutWindow.hidden.rgb709;assert.ok(hiddenBefore[1]>.6&&hiddenBefore[1]>5*hiddenBefore[0],"actual camera-hidden witness must be visible "+JSON.stringify(primaryWithWindow.hidden));for(let k=0;k<3;k++)close(hiddenBefore[k],hiddenAfter[k],.025,"actual camera hidden emitter retained world geometry but not camera hit");
     assert.ok(before[0]>.8&&before[0]>before[2]*5,"actual front witness not visible "+JSON.stringify(primaryWithWindow));
     assert.ok(back[2]>.2&&back[2]>back[0]*2,"actual reverse directional radiance not visible "+JSON.stringify(primaryWithWindow));
     for(let k=0;k<3;k++)close(before[k],after[k],.025,"same actual primary front witness with/without window");

@@ -401,7 +401,8 @@ export function nativeSurfaceAttributeWgsl(
         14: `vec4f((settings.view_matrix * vec4f(normal_${point.name}, 0.0)).xyz, ${point.name}_normal.w)`,
         15: `vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position_${point.name}.xyz, settings.view_projection, settings.view_matrix),0.0)`,
         16: "vec4f(geometric,0.0)",
-        17: `vec4f(f32(dot(geometric, native_primary_ray_outgoing(settings.camera_position_exposure.xyz,position_${point.name}.xyz,settings.view_projection,settings.view_matrix))>=0.0),0.0,0.0,0.0)`
+        17: `vec4f(f32(dot(geometric, native_primary_ray_outgoing(settings.camera_position_exposure.xyz,position_${point.name}.xyz,settings.view_projection,settings.view_matrix))>=0.0),0.0,0.0,0.0)`,
+        18: "vec4f(1.0,0.0,0.0,0.0)"
       };
       for (const kind of point.kinds) {
         if (expressions[kind]) {

@@ -148,6 +148,9 @@ export function nativePacketVisibilityShader(
     viewNormal: "view.view_matrix * vec4f(normal, 0.0)",
     [RAY_MATERIAL_INPUT.outgoing]: "vec4f(native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix),0.0)",
     [RAY_MATERIAL_INPUT.front]: "vec4f(f32(authored_front),0.0,0.0,0.0)",
+    // Native view/card capture supplies its own view; only instance camera
+    // raster has primary-camera visibility. A capture is not a camera ray.
+    [RAY_MATERIAL_INPUT.primary]: vertexSpace === "instance" ? "vec4f(1.0,0.0,0.0,0.0)" : "vec4f(0.0)",
     [RAY_MATERIAL_INPUT.geometricNormal]: "vec4f(select(-geometric,geometric,authored_front),0.0)",
   };
   for (const [index, name] of ["uv0", "uv1", "uv2"].entries()) {
@@ -734,6 +737,7 @@ export function nativePacketMrtShader(
     viewNormal: "view.view_matrix * vec4f(normal, 0.0)",
     [RAY_MATERIAL_INPUT.outgoing]: "vec4f(native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix),0.0)",
     [RAY_MATERIAL_INPUT.front]: "vec4f(f32(front_facing != hot_instance_mirrored(fragment.flags)),0.0,0.0,0.0)",
+    [RAY_MATERIAL_INPUT.primary]: "vec4f(1.0,0.0,0.0,0.0)",
     [RAY_MATERIAL_INPUT.geometricNormal]: "vec4f(select(unflipped_geometric,-unflipped_geometric,hot_instance_mirrored(fragment.flags)),0.0)",
   };
   for (const [index, name] of ["uv0", "uv1", "uv2"].entries()) {

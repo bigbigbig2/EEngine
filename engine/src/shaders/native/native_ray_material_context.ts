@@ -6,6 +6,8 @@ export const RAY_MATERIAL_INPUT = Object.freeze({
   outgoing: "_eeRayOutgoing",
   geometricNormal: "_eeRayGeometricNormal",
   front: "_eeRayFront",
+  /** Actual primary camera visibility, not the location/direction of a world ray. */
+  primary: "_eeRayPrimary",
 } as const);
 export const RAY_MATERIAL_INPUT_NAMES: readonly string[] = Object.freeze(Object.values(RAY_MATERIAL_INPUT));
 

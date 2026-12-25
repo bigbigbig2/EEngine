@@ -37,6 +37,7 @@ fn native_geometry_input(corners: GeometryCompletion, weights: vec3f, kind: u32)
     case 15u: { return vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix), 0.0); }
     case 16u: { return vec4f(geometric, 0.0); }
     case 17u: { return vec4f(f32(dot(geometric, native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix)) >= 0.0), 0.0, 0.0, 0.0); }
+    case 18u: { return vec4f(1.0,0.0,0.0,0.0); }
     default: { return vec4f(0.0); }
   }
 }
@@ -179,6 +180,7 @@ export function nativeGeometryInputsWgsl(
     15: "vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix),0.0)",
     16: "vec4f(geometric,0.0)",
     17: "vec4f(f32(dot(geometric,native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix))>=0.0),0.0,0.0,0.0)",
+    18: "vec4f(1.0,0.0,0.0,0.0)",
   };
 
   const sampleExpressions: Record<number, string> = {
@@ -198,7 +200,8 @@ export function nativeGeometryInputsWgsl(
     14: "vec4f((settings.view_matrix * vec4f(sample.normal, 0.0)).xyz, sample.normal_w)",
     15: "vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz,sample.position.xyz,settings.view_projection,settings.view_matrix),0.0)",
     16: "vec4f(sample.ray_geometric,0.0)",
-    17: "vec4f(f32(dot(sample.ray_geometric,native_primary_ray_outgoing(settings.camera_position_exposure.xyz,sample.position.xyz,settings.view_projection,settings.view_matrix))>=0.0),0.0,0.0,0.0)"
+    17: "vec4f(f32(dot(sample.ray_geometric,native_primary_ray_outgoing(settings.camera_position_exposure.xyz,sample.position.xyz,settings.view_projection,settings.view_matrix))>=0.0),0.0,0.0,0.0)",
+    18: "vec4f(1.0,0.0,0.0,0.0)"
   };
   const parts = [prefix];
   const centerSample = nativeGeometryUsesSample(centerKinds);

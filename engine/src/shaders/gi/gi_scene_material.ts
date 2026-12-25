@@ -200,6 +200,9 @@ export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: bo
     [RAY_MATERIAL_INPUT.outgoing]: "vec4f(gi_hit_ray_outgoing(hit), 0.0)",
     [RAY_MATERIAL_INPUT.geometricNormal]: "vec4f(gi_hit_authored_geometric_normal(hit), 0.0)",
     [RAY_MATERIAL_INPUT.front]: "vec4f(f32(gi_hit_authored_front(hit)), 0.0, 0.0, 0.0)",
+    // This owner evaluates actual world/secondary/coverage rays, even when a
+    // ray happens to originate at the view camera. Never primary camera raster.
+    [RAY_MATERIAL_INPUT.primary]: "vec4f(0.0)",
   } as Readonly<Record<string, string>>;
   const assignments = program.inputs.flatMap((input, index) => {
     const rayExpression = rayExpressions[input.name];

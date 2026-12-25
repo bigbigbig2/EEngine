@@ -757,6 +757,7 @@ export function vsmLocalMaskedRasterWgsl(
   const rayFront = program.inputs.some(input => input.name === RAY_MATERIAL_INPUT.front);
   const expressions: Record<string, string> = {
     [RAY_MATERIAL_INPUT.front]: "vec4f(f32(front_facing != (in.ray_mirrored!=0u)),0.0,0.0,0.0)",
+    [RAY_MATERIAL_INPUT.primary]: "vec4f(0.0)",
     uv0: "vec4f(in.uv01.xy, 0.0, 0.0)",
     uv1: "vec4f(in.uv01.zw, 0.0, 0.0)",
     uv2: "vec4f(in.uv2, 0.0, 0.0)",

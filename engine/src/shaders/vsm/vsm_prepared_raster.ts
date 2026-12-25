@@ -102,6 +102,7 @@ export function vsmPreparedRasterShader(
     ? {
         cameraPosition: "vec4f(coverage_view.camera_position.xyz, 1.0)",
         [RAY_MATERIAL_INPUT.front]: "vec4f(f32(front_facing != (fragment.ray_mirrored!=0u)),0.0,0.0,0.0)",
+        [RAY_MATERIAL_INPUT.primary]: "vec4f(0.0)",
         uv0: hasUv01 ? "vec4f(fragment.uv01.xy, 0.0, 0.0)" : "",
         uv1: hasUv01 ? "vec4f(fragment.uv01.zw, 0.0, 0.0)" : "",
         uv2: hasUv2 ? "vec4f(fragment.uv2, 0.0, 0.0)" : "",
@@ -113,6 +114,7 @@ export function vsmPreparedRasterShader(
         viewPosition: "view_matrix * world",
         cameraPosition: "vec4f(camera_position.xyz, 1.0)",
         [RAY_MATERIAL_INPUT.front]: "vec4f(f32(front_facing != hot_instance_mirrored(frame_instances[prepared[record.meshlet].instance_slot].flags)),0.0,0.0,0.0)",
+        [RAY_MATERIAL_INPUT.primary]: "vec4f(0.0)",
         normal: "vec4f(normal, authored_normal.w)",
         worldNormal: "vec4f(normal, authored_normal.w)",
         viewNormal: "view_matrix * vec4f(normal, 0.0)",

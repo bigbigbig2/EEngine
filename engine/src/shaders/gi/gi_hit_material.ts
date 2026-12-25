@@ -5,7 +5,7 @@ import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "../virtual_texture.js";
 
 export const GI_HIT_INPUTS = [
   "uv0", "uv1", "vertexColor",
-  RAY_MATERIAL_INPUT.outgoing, RAY_MATERIAL_INPUT.geometricNormal, RAY_MATERIAL_INPUT.front,
+  RAY_MATERIAL_INPUT.outgoing, RAY_MATERIAL_INPUT.geometricNormal, RAY_MATERIAL_INPUT.front, RAY_MATERIAL_INPUT.primary,
 ] as const;
 
 export const GI_HIT_FOOTPRINT_WGSL = /* wgsl */ `

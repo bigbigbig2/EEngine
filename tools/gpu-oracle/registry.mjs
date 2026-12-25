@@ -2347,6 +2347,16 @@ entry: "runPineMaterialGpu",
     description: "Actual off-screen reflection MASK Native hit identity and paired direct visibility, GI off."
   }),
   Object.freeze({
+    name: "r030-directional-reflection",
+    file: "engine/tests/oracle/r030-directional-reflection-gpu.mjs",
+    entry: "runR030DirectionalReflectionGpu",
+    requiredLimits: {maxStorageBuffersPerShaderStage:16},
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 150000,
+    description: "Actual off-screen reflection MASK Native hit identity and paired direct visibility, GI off."
+  }),
+  Object.freeze({
     name: "r107-omm-sidecar",
     file: "engine/tests/oracle/r107-omm-sidecar-gpu.mjs",
     entry: "runR107OmmSidecarGpu",
