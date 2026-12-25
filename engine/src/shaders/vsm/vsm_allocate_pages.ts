@@ -285,8 +285,7 @@ fn detach_work_comp(i: u32, comp_base: u32, comp_end: u32) {
   }
   allocation.records[i].flags &= 0xffffu;
 }
-fn qualify_full_unified(i: u32, comp_base: u32, comp_end: u32) {
-  detach_work_comp(i, comp_base, comp_end);
+fn publish_full_unified(i: u32) {
   let work = allocation.records[i];
   // Rebuild both caster layers in the original slot. No partial cache can
   // survive this path; future dynamic damage must request full rebuild.
@@ -294,6 +293,10 @@ fn qualify_full_unified(i: u32, comp_base: u32, comp_end: u32) {
   pages[work.virtual_page].flags &= ~96u;
   metas[work.slot].flags &= ~96u;
   vsm_mark_descriptor(work.virtual_page);
+}
+fn qualify_full_unified(i: u32, comp_base: u32, comp_end: u32) {
+  detach_work_comp(i, comp_base, comp_end);
+  publish_full_unified(i);
 }
 fn publish_comp_pair(i: u32, cs: u32) {
   let work = allocation.records[i];
@@ -640,20 +643,27 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
     // any pair until every lane has finished its qualification reads.
     for (var i = lane; i < kept; i += 64u) {
       let rec = allocation.records[i];
-      var retained = false;
+      var resolved = false;
+      let vp = rec.virtual_page;
+      let existing_p1 = pages[vp].fallback_mip >> 16u;
       if (i < pair_limit && ((rec.flags & 32u) == 0u || (rec.flags & 64u) != 0u)) {
-        let vp = rec.virtual_page;
-        let existing_p1 = pages[vp].fallback_mip >> 16u;
         if (existing_p1 != 0u) {
           let cs = existing_p1 - 1u;
           if (cs >= comp_base && cs < comp_end && metas[cs].virtual_page == vp &&
               live_comp_backlink(cs)) {
             allocation.records[i].flags = (rec.flags & 0xffffu) | (existing_p1 << 16u);
-            retained = true;
+            resolved = true;
           }
         }
+      } else if (existing_p1 == 0u) {
+        // An already unpaired forced-unified page has no composite ownership
+        // to detach. Mark only its own record now; publish its page/base slot
+        // after all lanes finish reading reciprocal ownership. This is the
+        // steady-state path for work beyond the actual SW capacity.
+        allocation.records[i].flags = (rec.flags & 0xffffu & ~96u) | VSM_WORK_FULL_UNIFIED;
+        resolved = true;
       }
-      if (!retained) {
+      if (!resolved) {
         atomicAdd(&nonretained_pair_count, 1u);
       }
     }
@@ -665,6 +675,10 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       let comp_p1 = allocation.records[i].flags >> 16u;
       if (comp_p1 != 0u) {
         publish_comp_pair(i, comp_p1 - 1u);
+      } else if ((allocation.records[i].flags & VSM_WORK_FULL_UNIFIED) != 0u) {
+        // Phase 1a proved no old backlink: this writes only the unique
+        // virtual page and base slot, disjoint from every retained pair.
+        publish_full_unified(i);
       }
     }
     storageBarrier();
@@ -678,7 +692,7 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       // monotone free scan. Foreign/clean sampled owners remain untouched.
       for (var i = 0u; i < kept; i++) {
         let rec = allocation.records[i];
-        if ((rec.flags >> 16u) != 0u) { continue; }
+        if ((rec.flags >> 16u) != 0u || (rec.flags & VSM_WORK_FULL_UNIFIED) != 0u) { continue; }
         if (i >= pair_limit || ((rec.flags & 32u) != 0u && (rec.flags & 64u) == 0u)) {
           qualify_full_unified(i, comp_base, comp_end);
         } else {
