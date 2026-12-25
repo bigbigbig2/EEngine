@@ -10,6 +10,7 @@ import {
 } from "../../engine/src/index.ts";
 import { geometryProductGpuBudgetEvidence } from "../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import { readDevToolsFrames, nativeScopeSummary } from "../../engine/src/devtools/index.ts";
+import { loadAssetRelease } from "../../engine/src/loaders/loadAssetRelease.ts";
 import { loadCookedScene } from "../lib/cooked-scene.ts";
 import { ExampleDebugPanel } from "../shared/debug-panel.ts";
 import {
@@ -30,7 +31,10 @@ import { Sampler2D } from "../../engine/src/texture/Sampler2D.ts";
 import { encodeFloat16 } from "../../engine/src/core/Float16.ts";
 import { decodeRgbe } from "../../engine/src/loaders/rgbe.ts";
 import { sourceCamera, sourceLighting, sourceFrame, type BlenderSceneMeta, type Vec3 } from "./source-input.ts";
-import { setInternalLightRadiometry } from "../../engine/src/light/InternalLightRadiometry.ts";
+import { StandardMaterial } from "../../engine/src/material/StandardMaterial.ts";
+import { configureAuthoredPortalMaterial } from "../../engine/src/material/InternalAuthoredPortalMaterial.ts";
+import { planAuthoredPortals,bindAuthoredPortalProduct } from "./authored-portal-plan.ts";
+import { setInternalAuthoredDirectionalEmitter, setInternalLightRadiometry } from "../../engine/src/light/InternalLightRadiometry.ts";
 
 const RESOURCE_BUDGET = Object.freeze({
   // All three Blender scenes have <= 26 MiB cooked geometry; 128 MiB unified pool leaves >4x headroom
@@ -578,7 +582,38 @@ async function start(): Promise<void> {
   meta = (await infoRes.json()) as BlenderSceneMeta;
   if (meta.sceneId !== sceneSpec.id) throw new Error("Blender scene identity mismatch");
   if (meta.directionalPortalProfiles?.length || meta.sourceIssues?.some(x => x.startsWith("material-face-dependent-emission-unresolved:"))) {
-    throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: exact source portal profile is retained; complete GI/direct transport is not yet admitted. Refusing the constant material substitution.");
+    const plan = planAuthoredPortals(meta.directionalPortalProfiles ?? []);
+    // Build the exact source input; do not attach or render a partially admitted C.
+    const materials = plan.variants.map(v => {
+      const material = new StandardMaterial(); material.name=v.exportMaterial;
+      configureAuthoredPortalMaterial(material,v.profile,v.cameraVisible); return material;
+    });
+    const proposals = plan.rects.map(p => {
+      const light=new RectAreaLight();light.name=p.identity;light.width=p.width;light.height=p.height;
+      light.position.set(...p.position);orientNodePlusZ(light,p.direction,p.right);
+      light.areaRole="direct";light.casts_shadow=true;light.twoSided=false;light.radiance=1;
+      setInternalAuthoredDirectionalEmitter(light,{profile:p.profile,geometryIdentity:p.identity,corners:p.corners,authoredNormal:p.normal});
+      return light;
+    });
+    let bindingStatus="unverified cooked material mapping";
+    if (meta.authoredPortalBinding) {
+      const source=await loadAssetRelease(new URL("cooked/release.json",assetBase).href,abort.signal);
+      try {
+        if(source.product.source.sha256!==meta.cook?.source?.sha256)throw new Error("Authored portal release source mismatch");
+        const mapping=bindAuthoredPortalProduct(plan,meta.authoredPortalBinding,{releaseId:source.release.root.releaseId,
+          sourceSha256:source.product.source.sha256,materialId:source.product.material});
+        const slots=[...mapping.keys()];
+        const cookedMaterials=await source.loadMaterials(slots,abort.signal);
+        // Same callback body for eventual attachment. The actual cooked material
+        // instance is configured now, by the compiler's authenticated slot.
+        cookedMaterials.forEach((m,i)=>{
+          const v=mapping.get(slots[i]!)!;
+          configureAuthoredPortalMaterial(m,v.profile,v.cameraVisible);
+        });
+        bindingStatus="actual cooked material slots configured; awaiting complete transport";
+      } finally {await source.close();}
+    }
+    throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: "+materials.length+" exact source material variants / "+proposals.length+" actual Rect proposals built; "+bindingStatus+". Refusing partial GI/direct transport.");
   }
   await applyBlenderSceneLighting(meta, assetBase);
 

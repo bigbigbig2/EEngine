@@ -1,0 +1,134 @@
+[
+  {
+    "sourceName": "hallWindow",
+    "rayVisibility": {
+      "visible_camera": true,
+      "visible_shadow": true,
+      "visible_diffuse": true,
+      "visible_glossy": true,
+      "visible_transmission": true,
+      "visible_volume_scatter": true
+    },
+    "nodeName": "hallWindow.001",
+    "rectProposals": [
+      {
+        "sourceTriangleIndices": [
+          0,
+          1
+        ],
+        "corners": [
+          [
+            -5.665119171142578,
+            2.5468852519989014,
+            -1.1259286403656006
+          ],
+          [
+            -5.665119171142578,
+            1.834371232689591e-07,
+            -1.1259289979934692
+          ],
+          [
+            -5.665119171142578,
+            7.046720540415663e-09,
+            -0.04325246065855026
+          ],
+          [
+            -5.665119171142578,
+            2.5468850135803223,
+            -0.04325204715132713
+          ]
+        ],
+        "authoredNormal": [
+          -1.0,
+          -0.0,
+          -0.0
+        ],
+        "area": 2.757452749502875
+      },
+      {
+        "sourceTriangleIndices": [
+          2,
+          3
+        ],
+        "corners": [
+          [
+            -5.665119171142578,
+            -3.574492666302831e-07,
+            2.1940078735351562
+          ],
+          [
+            -5.665119171142578,
+            2.546884775161743,
+            2.1940083503723145
+          ],
+          [
+            -5.665119171142578,
+            2.546884775161743,
+            1.111331820487976
+          ],
+          [
+            -5.665119171142578,
+            -1.810588798889512e-07,
+            1.1113314628601074
+          ]
+        ],
+        "authoredNormal": [
+          -1.0,
+          0.0,
+          -0.0
+        ],
+        "area": 2.7574524901128257
+      }
+    ],
+    "exportMaterial": "__ee_portal_dayLight_portal_primary_shadow"
+  },
+  {
+    "sourceName": "windows",
+    "rayVisibility": {
+      "visible_camera": false,
+      "visible_shadow": false,
+      "visible_diffuse": true,
+      "visible_glossy": true,
+      "visible_transmission": true,
+      "visible_volume_scatter": true
+    },
+    "nodeName": "windows.001",
+    "rectProposals": [
+      {
+        "sourceTriangleIndices": [
+          0,
+          1
+        ],
+        "corners": [
+          [
+            3.784358501434326,
+            0.9326766133308411,
+            4.395454406738281
+          ],
+          [
+            3.784358501434326,
+            0.9326766133308411,
+            -3.497636079788208
+          ],
+          [
+            3.784358501434326,
+            2.7060611248016357,
+            -3.497636079788208
+          ],
+          [
+            3.784358501434326,
+            2.7060611248016357,
+            4.395454406738281
+          ]
+        ],
+        "authoredNormal": [
+          1.0,
+          0.0,
+          -0.0
+        ],
+        "area": 13.997484253596697
+      }
+    ],
+    "exportMaterial": "__ee_portal_dayLight_portal_noncamera_noshadow"
+  }
+]

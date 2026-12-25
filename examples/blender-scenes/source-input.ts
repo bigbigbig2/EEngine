@@ -54,6 +54,8 @@ export interface BlenderSceneMeta {
   readonly sourceIssues?: readonly string[];
   /** Private exact authored material input; C may only admit a complete transport implementation. */
   readonly directionalPortalProfiles?: readonly unknown[];
+  readonly authoredPortalBinding?: import("./authored-portal-plan.ts").PortalProductBinding;
+  readonly cook?: {readonly source?: {readonly sha256?:string}};
   readonly viewSettings?: { viewTransform: string; look: string; gamma: number; exposure: number };
   readonly sceneId: string;
   readonly blendFile: string;

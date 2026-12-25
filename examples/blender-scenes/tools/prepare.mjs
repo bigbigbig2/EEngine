@@ -124,11 +124,20 @@ async function prepareOne(spec, blenderExe, skipBuild) {
     }
   );
 
-  const published = await publishScenePackage(paths.cook, paths.root, { prune: true });
   const meta = JSON.parse(await readFile(metaPath, "utf8"));
   const receipt = JSON.parse(await readFile(resolve(paths.cook, "cook-receipt.json"), "utf8"));
+  const compilerReceipt = meta.directionalPortalProfiles?.length
+    ? JSON.parse(await readFile(resolve(paths.cook,"compiler-release.json"),"utf8")) : undefined;
+  const authoredPortalBinding = compilerReceipt?.authoredPortalBinding;
+  if (meta.directionalPortalProfiles?.length && (!authoredPortalBinding ||
+      authoredPortalBinding.releaseId !== compilerReceipt.root.releaseId ||
+      authoredPortalBinding.sourceSha256 !== receipt.source.sha256 ||
+      authoredPortalBinding.materialId !== compilerReceipt.sceneProduct.material))
+    throw new Error("Authored portal source/product mapping missing or stale");
+  const published = await publishScenePackage(paths.cook, paths.root, { prune: true });
   const combinedInfo = {
     ...meta,
+    ...(authoredPortalBinding ? {authoredPortalBinding} : {}),
     cook: {
       source: receipt.source,
       evidence: receipt.evidence,

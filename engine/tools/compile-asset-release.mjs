@@ -442,6 +442,13 @@ export async function compileAssetRelease({
       : sourceMaterials.map((_, index) => index);
     const materialMap = new Map(liveMaterials.map((index, slot) => [index, slot]));
     const materials = liveMaterials.map((index) => sourceMaterials[index]);
+    // Private source provenance only for exported authored portal variants.
+    const portalVariants = liveMaterials.flatMap(sourceIndex => {
+      const exportMaterial = catalog?.document?.materials?.[sourceIndex]?.name;
+      return typeof exportMaterial === "string" && exportMaterial.startsWith("__ee_portal_")
+        ? [{sourceIndex, exportMaterial, productIndex: materialMap.get(sourceIndex)}] : [];
+    });
+    const portalPlacements = [];
     for (const index of liveMaterials) {
       const profile = catalog?.document?.materials?.[index]?.extras?.eengineFoliage?.alphaHash;
       if (!profile) continue;
@@ -571,6 +578,15 @@ export async function compileAssetRelease({
           worldBounds[axis + 3] = Math.max(worldBounds[axis + 3], value);
           bounds[axis] = Math.min(bounds[axis], value);
           bounds[axis + 3] = Math.max(bounds[axis + 3], value);
+        }
+      }
+      if (portalVariants.length) {
+        const productMaterials = modelPrototypes[instance.prototype].model.materials;
+        if (productMaterials.some(slot => portalVariants.some(v => v.productIndex === slot))) {
+          const nodeName = catalog.document.nodes?.[instance.node]?.name;
+          if (!nodeName) throw new Error("Authored portal placement lacks source node identity");
+          portalPlacements.push({nodeName, sourceNode:instance.node, instanceId:instanceIndex,
+            productMaterials, flags:instance.flags | 1});
         }
       }
       await instanceSpool.append(groupKey, cell, modelIndex, {
@@ -715,7 +731,17 @@ export async function compileAssetRelease({
       verificationSession,
       onProgress
     });
-    await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result }) + "\n");
+    let authoredPortalBinding;
+    if (portalVariants.length) {
+      const sourceMap = JSON.parse(await readFile(join(output,"source-map.json"),"utf8"));
+      if (sourceMap.count !== instanceIndex || !/^[a-f0-9]{64}$/.test(sourceMap.sha256))
+        throw new Error("Authored portal source-map identity missing");
+      authoredPortalBinding = {schema:"eengine-authored-portal-product-v1",
+        releaseId:result.root.releaseId,sourceSha256:catalog.sourceHash,materialId,
+        sourceMapSha256:sourceMap.sha256,variants:portalVariants,placements:portalPlacements};
+    }
+    await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result,
+      ...(authoredPortalBinding ? {authoredPortalBinding} : {}) }) + "\n");
     return result;
   } finally {
     for (const source of sourceOwners) source.close();
