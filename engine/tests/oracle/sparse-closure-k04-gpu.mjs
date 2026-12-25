@@ -1584,7 +1584,7 @@ async function runProductionFirstFrameTest({
           size: rawAndAux.size,
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
         });
-        snapshot = { buffer, rays, frameIndex: input.gbufFrameIndex, tracePixels: capacity.tracePixels, raysCopied: false };
+        snapshot = { buffer, rays, frameIndex: input.gbufFrameIndex, tracePixels: capacity.tracePixels, raysCopied: false, traceBoundaryCount: 0 };
         const surfaceTexture = waterOnly ? input.gbufRt2 : input.gbufReflectionLobes;
         assert.ok(surfaceTexture, "SSSR fixture is missing its source texture");
         encoder.copyTextureToBuffer(
@@ -1595,9 +1595,15 @@ async function runProductionFirstFrameTest({
         const beginComputePass = encoder.beginComputePass;
         encoder.beginComputePass = function (descriptor) {
           if (descriptor?.label === "Refl/TraceHiz") {
-            // Classify wrote the octahedral ray direction and aux word. Trace will reuse that memory.
-            this.copyBufferToBuffer(rawAndAux, 0, rays, 0, rays.size);
-            snapshot.raysCopied = true;
+            snapshot.traceBoundaryCount++;
+            if (!snapshot.raysCopied) {
+              // Only the first boundary belongs to primary Classify. The same-frame
+              // secondary continuations also encode Refl/TraceHiz, after rawAndAux
+              // has been consumed/aliased as shade + denoise scratch. Their bytes
+              // are not primary request records; never overwrite this receipt.
+              this.copyBufferToBuffer(rawAndAux, 0, rays, 0, rays.size);
+              snapshot.raysCopied = true;
+            }
           }
           return beginComputePass.call(this, descriptor);
         };
@@ -1678,6 +1684,8 @@ async function runProductionFirstFrameTest({
           mixedCoat,
           waterOnly,
           frameIndex: snapshot.frameIndex,
+          primaryTraceBoundary: 1,
+          traceBoundaryCount: snapshot.traceBoundaryCount,
           lightingFrameIndex,
           disableScheme2B,
           authoredCoatPixels,
