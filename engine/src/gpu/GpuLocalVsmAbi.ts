@@ -57,6 +57,8 @@ export const LOCAL_VSM_PAGE_FLAGS = Object.freeze({
  * Sticky for all geometry batches in the current command. A work can only
  * use its original slot when the static cache is explicitly made non-reusable. */
 export const LOCAL_VSM_WORK_UNIFIED = 1 << 8;
+/** Same exact unified depth, selected before cull by measured work cost. */
+export const LOCAL_VSM_WORK_COST_UNIFIED = 1 << 9;
 
 /** Max per-batch dynamic overlay scratch pages for Local VSM (unified atlas pool: 0 slots carved from static cache). */
 export function localVsmCompositeSlotQuota(localSlotCount: number): number {
@@ -309,6 +311,7 @@ const LOCAL_VSM_FLAG_DYNAMIC_ONLY: u32 = ${LOCAL_VSM_PAGE_FLAGS.dynamicOnly}u;
 const LOCAL_VSM_FLAG_STATIC_CACHED: u32 = ${LOCAL_VSM_PAGE_FLAGS.staticCached}u;
 const LOCAL_VSM_FLAG_COMPOSITE_SLOT: u32 = ${LOCAL_VSM_PAGE_FLAGS.compositeSlot}u;
 const LOCAL_VSM_WORK_UNIFIED: u32 = ${LOCAL_VSM_WORK_UNIFIED}u;
+const LOCAL_VSM_WORK_COST_UNIFIED: u32 = ${LOCAL_VSM_WORK_COST_UNIFIED}u;
 
 struct LocalVsmLightHeader {
   info: vec4u,   // first_face, face_count, filter_mode, flags_and_contact

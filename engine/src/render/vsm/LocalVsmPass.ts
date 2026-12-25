@@ -789,7 +789,7 @@ export class LocalVsmPass {
     allocPass.setPipeline(touchPipe);
     allocPass.setBindGroup(
       0,
-      makeAllocGroup(touchPipe, "LocalVSM/touch", [0, 1, 2, 4, 5, 6, 9, 11])
+      makeAllocGroup(touchPipe, "LocalVSM/touch", [0, 1, 2, 4, 5, 6, 8, 9, 11])
     );
     allocPass.dispatchWorkgroups(Math.ceil(totalWords / 64));
 

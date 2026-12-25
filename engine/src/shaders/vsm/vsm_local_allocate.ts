@@ -13,7 +13,7 @@
  */
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { LOCAL_VSM_ABI_WGSL } from "../../gpu/GpuLocalVsmAbi.js";
-import { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS } from "../../render/vsm/LocalVsmResources.js";
+import { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS, LOCAL_VSM_STATIC_COST_BASE_WORDS } from "../../render/vsm/LocalVsmResources.js";
 
 export const LOCAL_VSM_MAX_CASTER_DAMAGES_WGSL = 512;
 
@@ -84,6 +84,12 @@ const DIRTY_FACE_BITSET_BASE: u32 = 256u;
 const DIRTY_FACE_NEXT_BASE: u32 = 256u + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS;
 
 const OVERLAY_STATE_BASE: u32 = ${LOCAL_VSM_OVERLAY_STATE_BASE_WORDS}u;
+const STATIC_COST_BASE: u32 = ${LOCAL_VSM_STATIC_COST_BASE_WORDS}u;
+// Private transient refresh request: previous unified depth is not a static-cache product.
+const REBUILD_IN_PLACE: u32 = 64u;
+const SCRATCH_STATIC_DRAW_SUM: u32 = 7u;
+const SCRATCH_STATIC_DRAW_KNOWN: u32 = 8u;
+const SCRATCH_STATIC_DRAW_UNKNOWN: u32 = 9u;
 const OVERLAY_BATCH_ACTIVE_COUNT: u32 = OVERLAY_STATE_BASE + 0u;
 const OVERLAY_COMP_CURSOR: u32 = OVERLAY_STATE_BASE + 1u;
 const OVERLAY_FREE_COMP_COUNT: u32 = OVERLAY_STATE_BASE + 2u;
@@ -462,11 +468,9 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
         }
       }
       if (!static_stale) {
-        let can_overlay =
-          dynamic_hit &&
-          comp_pool_count_const() > 0u &&
-          (slot_meta.flags & LOCAL_VSM_FLAG_STATIC_CACHED) != 0u;
-        if (dynamic_hit && !can_overlay) {
+        let can_refresh = dynamic_hit && comp_pool_count_const() > 1u;
+        let can_overlay = dynamic_hit && comp_pool_count_const() > 0u && (slot_meta.flags & LOCAL_VSM_FLAG_STATIC_CACHED) != 0u;
+        if (dynamic_hit && !can_overlay && !can_refresh) {
           static_stale = true;
         } else {
           // Preserve immutable cached static depth slot! On dynamic-only hit, flag DIRTY | DYNAMIC_ONLY
@@ -474,7 +478,7 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
           meta_table[local_slot].static_version = proj.face_info.w;
           let next_flags = select(
             slot_meta.flags,
-            slot_meta.flags | LOCAL_VSM_FLAG_DIRTY | LOCAL_VSM_FLAG_DYNAMIC_ONLY,
+            slot_meta.flags | LOCAL_VSM_FLAG_DIRTY | select(REBUILD_IN_PLACE, LOCAL_VSM_FLAG_DYNAMIC_ONLY, can_overlay),
             dynamic_hit
           );
           if (dynamic_hit) {
@@ -487,7 +491,9 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
               if (dynamic_hit) {
                 let mip_bits = pe_keep.slot_and_flags & 0xff000000u;
                 page_table[entry_keep].slot_and_flags =
-                  (local_slot & 0xffffu) | ((next_flags & 0xffu) << 16u) | mip_bits;
+                  (local_slot & 0xffffu) | ((next_flags & 0x3fu) << 16u) | mip_bits;
+                // Old unified depth cannot certify a pending refresh before actual draw.
+                if ((next_flags & REBUILD_IN_PLACE) != 0u) { sampling_descriptors[entry_keep] = 0u; }
               }
               page_table[entry_keep].gen_and_version = proj.face_info.z ^ proj.face_info.w;
             }
@@ -574,11 +580,18 @@ fn touch_and_collect_misses(@builtin(global_invocation_id) gid: vec3u) {
           handled = true;
           atomicAdd(&diagnostics[1], 1u);
         } else if (
-          (slot_meta.flags & (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED)) ==
-            (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED) &&
+          ((slot_meta.flags & (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED)) ==
+            (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED) || (slot_meta.flags & REBUILD_IN_PLACE) != 0u) &&
           comp_pool_count_const() > 0u
         ) {
           handled = true;
+          let cost = atomicLoad(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + local_slot]);
+          if (cost == 0u) {
+            atomicAdd(&scratch[SCRATCH_STATIC_DRAW_UNKNOWN], 1u);
+          } else {
+            atomicAdd(&scratch[SCRATCH_STATIC_DRAW_KNOWN], 1u);
+            atomicAdd(&scratch[SCRATCH_STATIC_DRAW_SUM], min(cost - 1u, 257u));
+          }
           let d_idx = atomicAdd(&scratch[6], 1u);
           if (d_idx < 4096u) {
             atomicStore(&scratch[SCRATCH_DYN_ONLY_BASE + d_idx], entry);
@@ -701,8 +714,15 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
   let frame_serial = constants.atlas_and_frame.w;
   let slot_count = constants.atlas_and_frame.z;
 
+  // Measured low-work region: below the small-domain crossing (~213 saved draw items across
+  // 17–22 affected pages). Unknown or middle/high complexity stays on immutable overlay;
+  // capacity-one stays on the existing bounded fallback path. No screen/quality shortcut.
+  let known_cost = atomicLoad(&scratch[SCRATCH_STATIC_DRAW_KNOWN]);
+  let static_draw_sum = atomicLoad(&scratch[SCRATCH_STATIC_DRAW_SUM]);
+  let prefer_unified = comp_pool_count_const() > 1u && known_cost > 0u &&
+    atomicLoad(&scratch[SCRATCH_STATIC_DRAW_UNKNOWN]) == 0u && static_draw_sum <= 256u && static_draw_sum <= 12u * known_cost;
   // Priority Tier 2 (after root/coarse static misses): cached-static dynamic-only overlay refreshes.
-  // Preserves static depth slot verbatim; NEVER increments static_dirty_count!
+  // High-cost cached pages preserve immutable static; low-cost or formerly unified pages rebuild exactly.
   if (work_idx >= coarse_total && work_idx < before_fine) {
     let entry = atomicLoad(&scratch[SCRATCH_DYN_ONLY_BASE + (work_idx - coarse_total)]);
     let coords = decode_entry_coords(entry);
@@ -731,7 +751,15 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
         meta_table[cs].last_visited = frame_serial;
       }
     }
-    let clean_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | LOCAL_VSM_FLAG_STATIC_CACHED;
+    let cached_static = (old_meta.flags & LOCAL_VSM_FLAG_STATIC_CACHED) != 0u;
+    let full_rebuild = prefer_unified || !cached_static;
+    if (full_rebuild) {
+      free_paired_comp_slot(local_slot, comp_p1);
+      meta_table[local_slot].reserved0 = 0u;
+      comp_p1 = 0u;
+      atomicStore(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + local_slot], select(0u, 1u, comp_pool_count_const() > 1u));
+    }
+    let clean_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | select(LOCAL_VSM_FLAG_STATIC_CACHED, 0u, prefer_unified);
     page_table[entry] = LocalVsmPageEntry(
       (local_slot & 0xffffu) | ((clean_flags & 0xffu) << 16u) | ((mip & 0xffu) << 24u),
       proj.face_info.z ^ proj.face_info.w
@@ -741,11 +769,17 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
     meta_table[local_slot].static_version = proj.face_info.w;
 
     let slot_xy = slot_to_atlas_xy(local_slot);
-    let work_flags = clean_flags | LOCAL_VSM_FLAG_DYNAMIC_ONLY;
+    let work_flags = clean_flags | select(LOCAL_VSM_FLAG_DYNAMIC_ONLY, select(0u, LOCAL_VSM_WORK_UNIFIED | LOCAL_VSM_WORK_COST_UNIFIED, prefer_unified), full_rebuild);
+    if (full_rebuild) {
+      sampling_descriptors[entry] = local_vsm_pack_descriptor(slot_xy.x, slot_xy.y, mip, LOCAL_VSM_DESC_VALID);
+      atomicAdd(&dirty_pages.static_dirty_count, 1u);
+      atomicAdd(&diagnostics[3], 1u);
+    } else {
+      atomicAdd(&dirty_pages.dynamic_only_count, 1u);
+      atomicAdd(&diagnostics[4], 1u);
+    }
     let dirty_idx = atomicAdd(&dirty_pages.dirty_count, 1u);
-    atomicAdd(&dirty_pages.dynamic_only_count, 1u);
     atomicAdd(&diagnostics[2], 1u);
-    atomicAdd(&diagnostics[4], 1u);
     if (dirty_idx < constants.atlas_and_frame.z) {
       dirty_pages.works[dirty_idx] = LocalVsmDirtyWork(
         face,
@@ -823,7 +857,7 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
   // With overlay disabled the static draw bins include dynamic casters; that
   // unified depth is valid but never an immutable static-cache product.
   let new_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID |
-    select(0u, LOCAL_VSM_FLAG_STATIC_CACHED, comp_pool_count_const() > 0u);
+    select(0u, LOCAL_VSM_FLAG_STATIC_CACHED, comp_pool_count_const() > 0u && !prefer_unified);
   page_table[entry] = LocalVsmPageEntry(
     (local_slot & 0xffffu) | ((new_flags & 0xffu) << 16u) | ((mip & 0xffu) << 24u),
     proj.face_info.z ^ proj.face_info.w
@@ -839,6 +873,7 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
     0u
   );
   sampling_descriptors[entry] = local_vsm_pack_descriptor(slot_xy.x, slot_xy.y, mip, LOCAL_VSM_DESC_VALID);
+  atomicStore(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + local_slot], select(0u, 1u, comp_pool_count_const() > 1u));
 
   let dirty_idx = atomicAdd(&dirty_pages.dirty_count, 1u);
   atomicAdd(&dirty_pages.static_dirty_count, 1u);
@@ -853,7 +888,7 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
       (slot_xy.x & 0xffffu) | ((slot_xy.y & 0xffffu) << 16u),
       local_slot & 0xffffu,
       entry,
-      new_flags,
+      new_flags | select(0u, LOCAL_VSM_WORK_UNIFIED | LOCAL_VSM_WORK_COST_UNIFIED, prefer_unified),
       proj.face_info.z
     );
     link_dirty_work(dirty_idx, face, entry);

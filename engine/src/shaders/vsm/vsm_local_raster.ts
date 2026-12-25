@@ -15,7 +15,7 @@ import { RESIDENT_CLUSTER_WGSL } from "../../gpu/ResidentClusterAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
 import { nativeCoverageEvaluationWgsl } from "../native/native_coverage.js";
-import { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS } from "../../render/vsm/LocalVsmResources.js";
+import { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS, LOCAL_VSM_STATIC_COST_BASE_WORDS } from "../../render/vsm/LocalVsmResources.js";
 
 // 6 disjoint bins inside LOCAL_VSM_MAX_DRAW_ITEMS (262,144 items, 0 extra VRAM):
 //   Static:  back [0..98304), none [98304..163840), masked [163840..196608)
@@ -324,6 +324,7 @@ const DIRTY_FACE_HEAD_BASE: u32 = 128u;
 const DIRTY_FACE_NEXT_BASE: u32 = 256u + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS;
 const OVERLAY_BATCH_MASK_BASE: u32 = ${OVERLAY_BASE + 4}u;
 const OVERLAY_FRAME_MASK_BASE: u32 = ${OVERLAY_BASE + 36}u;
+const STATIC_COST_BASE: u32 = ${LOCAL_VSM_STATIC_COST_BASE_WORDS}u;
 
 const BIN_STATIC_BACK_OFFSET: u32 = ${LOCAL_VSM_STATIC_BACK_OFFSET}u;
 const BIN_STATIC_BACK_CAP: u32 = ${LOCAL_VSM_STATIC_BACK_CAPACITY}u;
@@ -441,7 +442,8 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let overlay_enabled = (constants.partition_and_flags.z >> 16u) > 0u;
-  let is_dynamic_caster = overlay_enabled && (hot_inst.flags & CASTER_DYNAMIC_FLAGS) != 0u;
+  let authored_dynamic = (hot_inst.flags & CASTER_DYNAMIC_FLAGS) != 0u;
+  let is_dynamic_caster = overlay_enabled && authored_dynamic;
   // Fast exit: when every dirty page this frame is DYNAMIC_ONLY, static casters have 0 target pages!
   if (!is_dynamic_caster && dirty_pages.static_dirty_count == 0u) {
     return;
@@ -508,7 +510,7 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
       let page_v1 = (py + 1.0) * inv_axis + border_uv;
 
       if (uv_bounds.z >= page_u0 && uv_bounds.x <= page_u1 && uv_bounds.w >= page_v0 && uv_bounds.y <= page_v1) {
-        if (is_dynamic_caster) {
+        if (is_dynamic_caster && (work.flags & LOCAL_VSM_WORK_COST_UNIFIED) == 0u) {
           if (dirty_idx < 1024u) {
             let w_off = dirty_idx >> 5u;
             let bit = 1u << (dirty_idx & 31u);
@@ -542,23 +544,26 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
             let dst = atomicAdd(&indirect_args[13], 1u);
             if (dst < BIN_STATIC_MASKED_CAP) {
               draw_items[BIN_STATIC_MASKED_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
+              if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicAdd(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 1u); }
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[10], 1u);
-            }
+            } else if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
           } else if (double_sided) {
             let dst = atomicAdd(&indirect_args[9], 1u);
             if (dst < BIN_STATIC_NONE_CAP) {
               draw_items[BIN_STATIC_NONE_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
+              if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicAdd(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 1u); }
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[9], 1u);
-            }
+            } else if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
           } else {
             let dst = atomicAdd(&indirect_args[5], 1u);
             if (dst < BIN_STATIC_BACK_CAP) {
               draw_items[BIN_STATIC_BACK_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
+              if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicAdd(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 1u); }
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[8], 1u);
-            }
+            } else if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
           }
         }
       }

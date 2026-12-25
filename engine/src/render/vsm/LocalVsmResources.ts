@@ -50,6 +50,8 @@ export const LOCAL_VSM_CASTER_DAMAGES_BYTES = 16 + LOCAL_VSM_MAX_CASTER_DAMAGES 
 /** Fixed word offset inside dirtyFaceMask where sparse dynamic overlay state lives (0 extra bind group slots). */
 export const LOCAL_VSM_OVERLAY_STATE_BASE_WORDS = 256 + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS + 4096;
 export const LOCAL_VSM_OVERLAY_STATE_WORDS = 3172;
+/** Persistent per-physical-slot measured static draw count + 1; 0 = no proven current estimate. */
+export const LOCAL_VSM_STATIC_COST_BASE_WORDS = LOCAL_VSM_OVERLAY_STATE_BASE_WORDS + LOCAL_VSM_OVERLAY_STATE_WORDS;
 
 export class LocalVsmResources {
   private readonly buffers = new Map<LocalVsmBufferKey, GPUBuffer>();
@@ -103,8 +105,8 @@ export class LocalVsmResources {
     const dirtyFaceMaskBytes =
       Math.max(
         256 + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS + localSlotCount,
-        LOCAL_VSM_OVERLAY_STATE_BASE_WORDS + LOCAL_VSM_OVERLAY_STATE_WORDS
-      ) * 4;
+        LOCAL_VSM_STATIC_COST_BASE_WORDS
+      ) * 4 + localSlotCount * 4;
     const compQuota = localVsmCompositeSlotQuota(localSlotCount);
     const scratchDepthBytes = Math.max(
       16,
