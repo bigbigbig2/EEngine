@@ -3715,6 +3715,17 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
   let cellIndex = gi_surface_cache_birth_queue[i];
   if cellIndex == GI_SURFACE_CACHE_SENTINEL { return; }
   let hit = gi_surface_cache_birth_hits[i];
+  // A real hit's directional Le/closure is valid at that ray, not a cell's
+  // reusable material fact. Reject cache admission before any material write;
+  // remove a prior packed value if this slot has been reborn after mutation.
+  if hit.identity.x == 1u && gi_surface_cache_birth_materials[i].diffuse.w == GI_MATERIAL_RAY_DEPENDENT {
+    let materialBase = cellIndex * ${GI_SURFACE_CACHE_MATERIAL_WORDS}u;
+    gi_surface_cache_material[materialBase] = 0u;
+    gi_surface_cache_material[materialBase + 1u] = 0u;
+    gi_surface_cache_material[materialBase + 2u] = 0u;
+    gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_VOID, false);
+    return; // other actual rays still owe an exact directional evaluation
+  }
   let wideBirth = (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_WIDE_BIRTH_BIT) != 0u;
   // R4a + M3: reject single-sided backface birth hits (hit.surface.w < 0.5) on both wide AND exact births
   // so inside-out cells pointing into solid wall/sphere interiors can never enter READY and spawn ghost copies.

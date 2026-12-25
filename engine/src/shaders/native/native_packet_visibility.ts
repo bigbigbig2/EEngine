@@ -1,3 +1,4 @@
+import { RAY_MATERIAL_INPUT, NATIVE_PRIMARY_RAY_CONTEXT_WGSL } from "./native_ray_material_context.js";
 import { SSSR_LOBE_FRAGMENT_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import type { NativeMaterialProgram } from "./native_material.js";
@@ -115,7 +116,11 @@ export function nativePacketVisibilityShader(
       )
       .map((input) => input.name)
   );
+  const rayGeom = dependencies.has(RAY_MATERIAL_INPUT.geometricNormal);
+  const rayFront = dependencies.has(RAY_MATERIAL_INPUT.front) || rayGeom;
+  const rayOutgoing = dependencies.has(RAY_MATERIAL_INPUT.outgoing);
   const needsNormal =
+    rayGeom ||
     !!forward?.lit ||
     !!forward?.needsNormal ||
     ["normal", "worldNormal", "viewNormal", "tangent", "worldTangent", "viewDirection"].some((name) =>
@@ -125,7 +130,7 @@ export function nativePacketVisibilityShader(
     (forward?.needsTangent ?? !!forward?.lit) || dependencies.has("tangent") || dependencies.has("worldTangent");
   const needsPosition =
     (forward !== undefined && forward.needsWorldPosition !== false) ||
-    needsNormal ||
+    needsNormal || rayOutgoing ||
     ["position", "worldPosition", "viewPosition"].some((name) => dependencies.has(name));
   const fields: string[] = [];
   const vertexInputs: string[] = [];
@@ -140,7 +145,10 @@ export function nativePacketVisibilityShader(
       "vec4f(native_visibility_normal(view.camera_position.xyz - fragment.world_position.xyz, normal), 0.0)",
     cameraPosition: "vec4f(view.camera_position.xyz, 1.0)",
     viewPosition: "view.view_matrix * fragment.world_position",
-    viewNormal: "view.view_matrix * vec4f(normal, 0.0)"
+    viewNormal: "view.view_matrix * vec4f(normal, 0.0)",
+    [RAY_MATERIAL_INPUT.outgoing]: "vec4f(native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix),0.0)",
+    [RAY_MATERIAL_INPUT.front]: "vec4f(f32(authored_front),0.0,0.0,0.0)",
+    [RAY_MATERIAL_INPUT.geometricNormal]: "vec4f(select(-geometric,geometric,authored_front),0.0)",
   };
   for (const [index, name] of ["uv0", "uv1", "uv2"].entries()) {
     const implicitUv0 = index === 0 && needsTangent;
@@ -166,6 +174,9 @@ export function nativePacketVisibilityShader(
     vertexInputs.push(`let authored_normal = surface_source_vertex_normal(local_vertex);
     output.normal = vec4f(hot_instance_normal_matrix(instance) * authored_normal.xyz, authored_normal.w);
     output.flags = instance.flags;`);
+  } else if (rayFront) {
+    fields.push("@location(10) @interpolate(flat) flags: u32,");
+    vertexInputs.push("output.flags = instance.flags;");
   }
   if (needsTangent) {
     fields.push("@location(9) tangent: vec4f,");
@@ -336,6 +347,7 @@ fn native_visibility_vertex(
   }
   return output;
 }
+${rayOutgoing ? NATIVE_PRIMARY_RAY_CONTEXT_WGSL : ""}
 ${
   needsNormal
     ? `fn native_visibility_normal(value: vec3f, fallback: vec3f) -> vec3f {
@@ -346,9 +358,10 @@ ${
     : ""
 }
 @fragment
-fn native_visibility_fragment(fragment: NativeVisibilityVertex${usePrimitiveIndex ? ", @builtin(primitive_index) primitive_index: u32" : ""})${forward?.voidOutput ? "" : ` -> ${forward ? "NativeOitOutput" : "NativeVisibilityOutput"}`} {
+fn native_visibility_fragment(fragment: NativeVisibilityVertex${usePrimitiveIndex ? ", @builtin(primitive_index) primitive_index: u32" : ""}${rayFront?", @builtin(front_facing) front_facing: bool":""})${forward?.voidOutput ? "" : ` -> ${forward ? "NativeOitOutput" : "NativeVisibilityOutput"}`} {
   ${program !== null && program.source.includes("eengine_mip_bias_grad_scale") ? "eengine_mip_bias_grad_scale = exp2(bitcast<f32>(view.payload.x));" : ""}
   ${program === null ? "" : "let entry = native_directory[fragment.material];"}
+  ${rayFront ? "let authored_front = front_facing != hot_instance_mirrored(fragment.flags);" : ""}
   ${
     needsNormal
       ? `let pos_dx = dpdx(fragment.world_position.xyz);
@@ -718,7 +731,10 @@ export function nativePacketMrtShader(
       "vec4f(native_safe_normal(view.camera_position.xyz - fragment.world_position.xyz, normal), 0.0)",
     cameraPosition: "vec4f(view.camera_position.xyz, 1.0)",
     viewPosition: "view.view_matrix * fragment.world_position",
-    viewNormal: "view.view_matrix * vec4f(normal, 0.0)"
+    viewNormal: "view.view_matrix * vec4f(normal, 0.0)",
+    [RAY_MATERIAL_INPUT.outgoing]: "vec4f(native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix),0.0)",
+    [RAY_MATERIAL_INPUT.front]: "vec4f(f32(front_facing != hot_instance_mirrored(fragment.flags)),0.0,0.0,0.0)",
+    [RAY_MATERIAL_INPUT.geometricNormal]: "vec4f(select(unflipped_geometric,-unflipped_geometric,hot_instance_mirrored(fragment.flags)),0.0)",
   };
   for (const [index, name] of ["uv0", "uv1", "uv2"].entries()) {
     const implicitUv0 = index === 0 && needsTangent;
@@ -806,6 +822,7 @@ struct NativeMrtView {
   payload: vec4u,
   mrt_params: vec4u, // x=bitcast<u32>(mipBias), y=frameIndex, z=lightingMode, w=vtFlags(bit0=temporal,bit1=feedback)
 }
+${dependencies.has(RAY_MATERIAL_INPUT.outgoing) ? NATIVE_PRIMARY_RAY_CONTEXT_WGSL : ""}
 struct NativeMrtVtSettings {
   source: vec4u,
 }

@@ -1,3 +1,4 @@
+import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
 import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
 import type { AmbientOcclusionConsumer } from "../../render/ao/AmbientOcclusionSettings.js";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../../debug/NativeSurfaceDebug.js";
@@ -1413,7 +1414,10 @@ export const GEOMETRY_INPUTS: Readonly<Record<string, number>> = Object.freeze({
   worldNormal: 11,
   worldTangent: 12,
   viewPosition: 13,
-  viewNormal: 14
+  viewNormal: 14,
+  [RAY_MATERIAL_INPUT.outgoing]: 15,
+  [RAY_MATERIAL_INPUT.geometricNormal]: 16,
+  [RAY_MATERIAL_INPUT.front]: 17,
 });
 
 /** Shared native PBR/IBL/solar math. Raster profiles supply geometry and inputs;

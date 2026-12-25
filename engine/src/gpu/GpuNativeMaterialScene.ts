@@ -1,3 +1,4 @@
+import { RAY_MATERIAL_INPUT_NAMES } from "../shaders/native/native_ray_material_context.js";
 import { PipelineCompilationQueue, type CompilationScope } from "./PipelineCompilationQueue.js";
 import { sameAlphaHash } from "../material/AlphaHash.js";
 import { nativeTransparencyDescriptor } from "../shaders/native/native_transparency.js";
@@ -2622,7 +2623,7 @@ export class GpuNativeMaterialScene {
           source.coverage?.program.inputs.some(
             (input) =>
               input.domain === "view" ||
-              ["cameraPosition", "viewDirection", "viewPosition", "viewNormal"].includes(input.name)
+              ["cameraPosition", "viewDirection", "viewPosition", "viewNormal", ...RAY_MATERIAL_INPUT_NAMES].includes(input.name)
           )
       ),
       ready: false

@@ -1,3 +1,4 @@
+import { RAY_MATERIAL_INPUT, RAY_MATERIAL_INPUT_NAMES } from "../native/native_ray_material_context.js";
 /**
  * Local Light VSM Clear, Meshlet-to-DirtyPage Culling, Static->Scratch Depth Copy,
  * Scratch->Composite Flush, and Perspective Page Rasterization WGSL (R2.09).
@@ -753,7 +754,9 @@ export function vsmLocalMaskedRasterWgsl(
   useComposite = false
 ): string {
   const enableClip = clipDistances ? "enable clip_distances;\n" : "";
+  const rayFront = program.inputs.some(input => input.name === RAY_MATERIAL_INPUT.front);
   const expressions: Record<string, string> = {
+    [RAY_MATERIAL_INPUT.front]: "vec4f(f32(front_facing != (in.ray_mirrored!=0u)),0.0,0.0,0.0)",
     uv0: "vec4f(in.uv01.xy, 0.0, 0.0)",
     uv1: "vec4f(in.uv01.zw, 0.0, 0.0)",
     uv2: "vec4f(in.uv2, 0.0, 0.0)",
@@ -774,6 +777,7 @@ export function vsmLocalMaskedRasterWgsl(
           : `frame_inputs[${slot}u]`
         : expressions[input.name];
       if (!value) {
+        if (RAY_MATERIAL_INPUT_NAMES.includes(input.name)) throw new RangeError(`Unsupported local VSM ray coverage input ${input.name}`);
         return "";
       }
       return `let input_${slot} = ${value};
@@ -862,7 +866,7 @@ ${clipField}  @location(0) uv01: vec4f,
   @location(4) obj_pos: vec3f,
   @location(5) world_normal: vec3f,
 ${boundsField}  @location(7) @interpolate(flat) mat_slot: u32,
-${hashed ? "  @location(8) @interpolate(flat) hash_seed: u32,\n" : ""}}
+${hashed ? "  @location(8) @interpolate(flat) hash_seed: u32,\n" : ""}${rayFront?"  @location(9) @interpolate(flat) ray_mirrored: u32,\n":""}}
 
 struct MaskedFragIn {
   @builtin(position) position: vec4f,
@@ -873,7 +877,7 @@ struct MaskedFragIn {
   @location(4) obj_pos: vec3f,
   @location(5) world_normal: vec3f,
 ${boundsField}  @location(7) @interpolate(flat) mat_slot: u32,
-${hashed ? "  @location(8) @interpolate(flat) hash_seed: u32,\n" : ""}}
+${hashed ? "  @location(8) @interpolate(flat) hash_seed: u32,\n" : ""}${rayFront?"  @location(9) @interpolate(flat) ray_mirrored: u32,\n":""}}
 
 @vertex
 fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> MaskedOut {
@@ -942,11 +946,12 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Mas
     vec3f(0.0, 1.0, 0.0)
   );
   out.mat_slot = mat_slot;
+  ${rayFront?"out.ray_mirrored=u32(hot_instance_mirrored(frame_inst.flags));":""}
 ${hashed ? "  out.hash_seed = alpha_hash_instance_seed(rec.instance_slot, frame_inst.generation);\n" : ""}  return out;
 }
 
 @fragment
-fn fs(in: MaskedFragIn) {
+fn fs(in: MaskedFragIn${rayFront?", @builtin(front_facing) front_facing: bool":""}) {
   ${boundsDiscard}if (in.mat_slot >= arrayLength(&raster_directory)) { discard; }
   let entry = raster_directory[in.mat_slot];
   if (entry.valid == 0u) { discard; }

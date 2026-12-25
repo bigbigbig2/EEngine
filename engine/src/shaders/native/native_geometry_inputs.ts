@@ -1,5 +1,7 @@
+import { NATIVE_PRIMARY_RAY_CONTEXT_WGSL } from "./native_ray_material_context.js";
 /** Shared exact raster CXY material semantics for Native Surface. */
 export const NATIVE_GEOMETRY_INPUTS_WGSL = /* wgsl */ `
+${NATIVE_PRIMARY_RAY_CONTEXT_WGSL}
 fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let length2 = dot(value, value);
   if length2 > 1e-20 {
@@ -32,12 +34,15 @@ fn native_geometry_input(corners: GeometryCompletion, weights: vec3f, kind: u32)
     case 9u: { return vec4f(settings.camera_position_exposure.xyz, 1.0); }
     case 13u: { return settings.view_matrix * position; }
     case 14u: { return vec4f((settings.view_matrix * vec4f(normal, 0.0)).xyz, raw.w); }
+    case 15u: { return vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix), 0.0); }
+    case 16u: { return vec4f(geometric, 0.0); }
+    case 17u: { return vec4f(f32(dot(geometric, native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix)) >= 0.0), 0.0, 0.0, 0.0); }
     default: { return vec4f(0.0); }
   }
 }
 `;
 
-const SAMPLE_KINDS = new Set([5, 6, 7, 8, 10, 11, 12, 13, 14]);
+const SAMPLE_KINDS = new Set([5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17]);
 const NORMAL_KINDS = new Set([5, 6, 8, 11, 12, 14]);
 const TANGENT_KINDS = new Set([6, 12]);
 
@@ -68,6 +73,8 @@ interface SamplePlan {
 
 function samplePlan(kinds: ReadonlySet<number>): SamplePlan {
   const needNormal = hasAny(kinds, NORMAL_KINDS);
+  const needRayGeom = kinds.has(16) || kinds.has(17);
+  const rayGeomPrelude = needRayGeom && !needNormal ? "  let geometric = native_safe_normal(corners.world_plane.xyz, vec3f(0.0, 0.0, 1.0));\n" : "";
   const needTangent = hasAny(kinds, TANGENT_KINDS);
   const needUV = kinds.has(1) || kinds.has(2);
   const needUV2 = kinds.has(3);
@@ -97,15 +104,17 @@ function samplePlan(kinds: ReadonlySet<number>): SamplePlan {
   return {
     fields: [
       "  position: vec4f,",
+      ...(needRayGeom ? ["  ray_geometric: vec3f,"] : []),
       ...(needNormal ? ["  normal: vec3f,", "  normal_w: f32,"] : []),
       ...(needTangent ? ["  tangent: vec3f,", "  tangent_w: f32,"] : []),
       ...(needUV ? ["  uv: vec4f,"] : []),
       ...(needUV2 ? ["  uv2: vec4f,"] : []),
       ...(needColor ? ["  color: vec4f,"] : [])
     ],
-    prelude: normalPrelude + tangentPrelude + uvPrelude + uv2Prelude + colorPrelude,
+    prelude: rayGeomPrelude + normalPrelude + tangentPrelude + uvPrelude + uv2Prelude + colorPrelude,
     arguments: [
       "    position,",
+      ...(needRayGeom ? ["    geometric,"] : []),
       ...(needNormal ? ["    normal,", "    normal_w,"] : []),
       ...(needTangent ? ["    oriented_tangent,", "    tangent_w,"] : []),
       ...(needUV ? ["    uv,"] : []),
@@ -167,6 +176,9 @@ export function nativeGeometryInputsWgsl(
     12: "vec4f(select(tangent, -tangent, flip), raw_tangent.w)",
     13: "settings.view_matrix * position",
     14: "vec4f((settings.view_matrix * vec4f(normal, 0.0)).xyz, raw.w)",
+    15: "vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix),0.0)",
+    16: "vec4f(geometric,0.0)",
+    17: "vec4f(f32(dot(geometric,native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix))>=0.0),0.0,0.0,0.0)",
   };
 
   const sampleExpressions: Record<number, string> = {
@@ -183,7 +195,10 @@ export function nativeGeometryInputsWgsl(
     11: "vec4f(sample.normal, sample.normal_w)",
     12: "vec4f(sample.tangent, sample.tangent_w)",
     13: "settings.view_matrix * sample.position",
-    14: "vec4f((settings.view_matrix * vec4f(sample.normal, 0.0)).xyz, sample.normal_w)"
+    14: "vec4f((settings.view_matrix * vec4f(sample.normal, 0.0)).xyz, sample.normal_w)",
+    15: "vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz,sample.position.xyz,settings.view_projection,settings.view_matrix),0.0)",
+    16: "vec4f(sample.ray_geometric,0.0)",
+    17: "vec4f(f32(dot(sample.ray_geometric,native_primary_ray_outgoing(settings.camera_position_exposure.xyz,sample.position.xyz,settings.view_projection,settings.view_matrix))>=0.0),0.0,0.0,0.0)"
   };
   const parts = [prefix];
   const centerSample = nativeGeometryUsesSample(centerKinds);

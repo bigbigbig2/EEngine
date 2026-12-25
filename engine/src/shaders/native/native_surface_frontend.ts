@@ -1,3 +1,4 @@
+import { NATIVE_PRIMARY_RAY_CONTEXT_WGSL } from "./native_ray_material_context.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
@@ -189,7 +190,7 @@ export function nativeSurfaceAttributeWgsl(
     body.push(`  let attr_mask = hot_raster_attr_mask(surface_cluster);`);
     for (const point of points) {
       body.push(`  let weights_${point.name} = ${point.weights};`);
-      if (needs(point.kinds, [5, 6, 7, 8, 10, 11, 12, 13, 14])) {
+      if (needs(point.kinds, [5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 17])) {
         body.push(`  let position_${point.name} = setup.position.p0 * weights_${point.name}.x +
     setup.position.p1 * weights_${point.name}.y + setup.position.p2 * weights_${point.name}.z;`);
       }
@@ -397,7 +398,10 @@ export function nativeSurfaceAttributeWgsl(
         10: `position_${point.name}`,
         11: `vec4f(normal_${point.name}, ${point.name}_normal.w)`,
         13: `settings.view_matrix * position_${point.name}`,
-        14: `vec4f((settings.view_matrix * vec4f(normal_${point.name}, 0.0)).xyz, ${point.name}_normal.w)`
+        14: `vec4f((settings.view_matrix * vec4f(normal_${point.name}, 0.0)).xyz, ${point.name}_normal.w)`,
+        15: `vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position_${point.name}.xyz, settings.view_projection, settings.view_matrix),0.0)`,
+        16: "vec4f(geometric,0.0)",
+        17: `vec4f(f32(dot(geometric, native_primary_ray_outgoing(settings.camera_position_exposure.xyz,position_${point.name}.xyz,settings.view_projection,settings.view_matrix))>=0.0),0.0,0.0,0.0)`
       };
       for (const kind of point.kinds) {
         if (expressions[kind]) {
@@ -410,6 +414,7 @@ export function nativeSurfaceAttributeWgsl(
   const centerFields = centerKinds.size ? fields(centerKinds) : "  unused: u32,";
   const neighborFields = neighborKinds.size ? fields(neighborKinds) : "  unused: u32,";
   return /* wgsl */ `
+${[...centerKinds,...neighborKinds].some(kind=>kind===15||kind===17)?NATIVE_PRIMARY_RAY_CONTEXT_WGSL:""}
 struct NativeSurfaceCenter {
 ${centerFields}
 }

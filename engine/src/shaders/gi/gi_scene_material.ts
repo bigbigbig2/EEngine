@@ -1,9 +1,13 @@
+import { RAY_MATERIAL_INPUT, RAY_MATERIAL_INPUT_NAMES } from "../native/native_ray_material_context.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
 import { giHitMaterialWgsl } from "./gi_hit_material.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
 
 export const GI_SCENE_MATERIAL_BYTES = 48;
+// diffuse.w is a shading-product qualification, not opacity. Both are exact
+// at this ray; only the former may enter a direction-independent cell.
+export const GI_SCENE_MATERIAL_STATUS = Object.freeze({ cacheable: 1, rayDependent: 2 });
 export const GI_SCENE_MATERIAL_WORKGROUP = 32;
 export const GI_SCENE_MATERIAL_SCAN_WORKGROUP = 256;
 
@@ -20,6 +24,8 @@ export const GI_MATERIAL_UNRESOLVED_REASON = Object.freeze({
 export const GI_MATERIAL_UNRESOLVED_TAG = 0x80000000;
 
 export const GI_SCENE_MATERIAL_WGSL = /* wgsl */ `
+const GI_MATERIAL_CACHEABLE: f32 = ${GI_SCENE_MATERIAL_STATUS.cacheable}.0;
+const GI_MATERIAL_RAY_DEPENDENT: f32 = ${GI_SCENE_MATERIAL_STATUS.rayDependent}.0;
 struct GiSceneMaterial {
   diffuse: vec4f,
   emission: vec4f,
@@ -189,7 +195,20 @@ export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: bo
   const reportUnresolved = (reason: string) => coverage
     ? `gi_materials[index].emission.w = -f32(${reason});`
     : `gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${reason}));`;
+  const needsRayContext = program.inputs.some(input => RAY_MATERIAL_INPUT_NAMES.includes(input.name));
+  const rayExpressions = {
+    [RAY_MATERIAL_INPUT.outgoing]: "vec4f(gi_hit_ray_outgoing(hit), 0.0)",
+    [RAY_MATERIAL_INPUT.geometricNormal]: "vec4f(gi_hit_authored_geometric_normal(hit), 0.0)",
+    [RAY_MATERIAL_INPUT.front]: "vec4f(f32(gi_hit_authored_front(hit)), 0.0, 0.0, 0.0)",
+  } as Readonly<Record<string, string>>;
   const assignments = program.inputs.flatMap((input, index) => {
+    const rayExpression = rayExpressions[input.name];
+    if (input.domain === "geometry" && rayExpression !== undefined) {
+      // Directional radiance is evaluated at this actual ray; no artificial
+      // camera-oriented derivatives or different ray direction for a UV neighbor.
+      return [`inputs.center[${index}u] = ${rayExpression};`,
+        `inputs.x[${index}u] = inputs.center[${index}u];`, `inputs.y[${index}u] = inputs.center[${index}u];`];
+    }
     if (input.domain === "dynamic") {
       const values = Array.from({ length: 4 }, (_, component) =>
         `native_material_constant(base, ${program.constants.length + 2 + index * 4 + component}u)`).join(", ");
@@ -268,6 +287,10 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
     hit = gi_hits[index];
     base = gi_base[hit.identity.z];
   }
+  ${needsRayContext ? `if (!gi_hit_ray_context_valid(hit)) {
+    if index < arrayLength(&gi_materials) { ${reportUnresolved("1u")} }
+    return;
+  }` : ""}
   var inputs: NativeMaterialInputs;
   ${assignments.join("\n  ")}
   ${coverage ? `gi_materials[index].emission.w = f32(gi_hit_coverage(base, inputs) + 1u);` : /* wgsl */ `
@@ -281,7 +304,7 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
   if lengthSquared > 1.0e-20 && lengthSquared < 1.0e20 {
     mapped = raw * inverseSqrt(lengthSquared);
   }
-  gi_materials[index].diffuse = vec4f(material.diffuse, 1.0);
+  gi_materials[index].diffuse = vec4f(material.diffuse, ${needsRayContext ? "GI_MATERIAL_RAY_DEPENDENT" : "GI_MATERIAL_CACHEABLE"});
   gi_materials[index].emission = vec4f(material.emission, material.packedCoat);
   gi_materials[index].normal = vec4f(mapped, material.packedSpec);
 `}

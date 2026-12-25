@@ -464,6 +464,10 @@ struct GiSceneAttributes {
 // The same world ray and authored winding, independent of camera, shading normal,
 // one/double-sided material acceptance or proposal direction. Consumers qualify
 // the resolved attributes before reading this context.
+fn gi_hit_ray_context_valid(hit: GiSceneHit) -> bool {
+  let d = vec3f(hit.attributes.normal.w, hit.attributes.uv1Center.zw);
+  return hit.identity.x == 1u && hit.attributes.geometric.w != 0.0 && dot(d,d) > 1.0e-20 && dot(d,d) < 1.0e20;
+}
 fn gi_hit_ray_outgoing(hit: GiSceneHit) -> vec3f {
   return normalize(vec3f(hit.attributes.normal.w, hit.attributes.uv1Center.zw));
 }

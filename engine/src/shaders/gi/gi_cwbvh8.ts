@@ -1631,6 +1631,7 @@ ${input?.load ?? /* wgsl */ `
   let anyOpaqueHit = (ray.rules.y & 4u) != 0u && (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u;
   let wantFullAttrs = (ray.rules.y & 1u) != 0u || (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
   if (anyOpaqueHit && !wantFullAttrs) {
+    gi_hits[id.x].attributes.geometric.w = 0.0;
     return;
   }
   let leafPacked = bitcast<u32>(hit.uvUnknown.w);
@@ -1661,6 +1662,7 @@ ${input?.load ?? /* wgsl */ `
   gi_hits[id.x].uvUnknown.y = interpUv0.y;
 
   if (!wantFullAttrs) {
+    gi_hits[id.x].attributes.geometric.w = 0.0;
     return;
   }
 

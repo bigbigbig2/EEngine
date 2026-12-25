@@ -1,3 +1,4 @@
+import { RAY_MATERIAL_INPUT } from "../native/native_ray_material_context.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
 import type { NativeVisibilityShader } from "../native/native_coverage.js";
 import { nativeCoverageEvaluationWgsl } from "../native/native_coverage.js";
@@ -84,6 +85,9 @@ export function vsmPreparedRasterShader(
 ): NativeVisibilityShader {
   const needsColdInstances = windEnabled || hashed;
   const mask = vsmCoverageAttributes(program, hashed);
+  const rayFront = program?.inputs.some(input => input.name === RAY_MATERIAL_INPUT.front) ?? false;
+  // Private sided coverage requires only actual triangle orientation. Other
+  // ray inputs are not silently replaced by a light/camera representative.
   // R3: When coverage depends only on affine vertex attributes (uv0/uv1/uv2/color/object)
   // and never on world/normal/tangent, interpolate attributes directly from the vertex stage
   // instead of re-fetching 3 resident vertices + transforms + wind WPO per fragment.
@@ -97,6 +101,7 @@ export function vsmPreparedRasterShader(
   const expressions: Record<string, string> = fastInterpolated
     ? {
         cameraPosition: "vec4f(coverage_view.camera_position.xyz, 1.0)",
+        [RAY_MATERIAL_INPUT.front]: "vec4f(f32(front_facing != (fragment.ray_mirrored!=0u)),0.0,0.0,0.0)",
         uv0: hasUv01 ? "vec4f(fragment.uv01.xy, 0.0, 0.0)" : "",
         uv1: hasUv01 ? "vec4f(fragment.uv01.zw, 0.0, 0.0)" : "",
         uv2: hasUv2 ? "vec4f(fragment.uv2, 0.0, 0.0)" : "",
@@ -107,6 +112,7 @@ export function vsmPreparedRasterShader(
         worldPosition: "world",
         viewPosition: "view_matrix * world",
         cameraPosition: "vec4f(camera_position.xyz, 1.0)",
+        [RAY_MATERIAL_INPUT.front]: "vec4f(f32(front_facing != hot_instance_mirrored(frame_instances[prepared[record.meshlet].instance_slot].flags)),0.0,0.0,0.0)",
         normal: "vec4f(normal, authored_normal.w)",
         worldNormal: "vec4f(normal, authored_normal.w)",
         viewNormal: "view_matrix * vec4f(normal, 0.0)",
@@ -143,7 +149,8 @@ export function vsmPreparedRasterShader(
         hasUv2 ? "@location(2) uv2: vec2f," : "",
         hasColor ? "@location(3) color: vec4f," : "",
         hasObject ? "@location(4) object_pos: vec3f," : "",
-        hasObject ? "@location(5) @interpolate(flat) hash_seed: u32," : ""
+        hasObject ? "@location(5) @interpolate(flat) hash_seed: u32," : "",
+        rayFront ? "@location(6) @interpolate(flat) ray_mirrored: u32," : ""
       ]
         .filter(Boolean)
         .join("\n  ")
@@ -154,6 +161,7 @@ export function vsmPreparedRasterShader(
           "let fast_header = prepared[record.meshlet];",
           "output.material = fast_header.material;"
         ];
+        if (rayFront) lines.push("output.ray_mirrored = u32(hot_instance_mirrored(frame_instances[fast_header.instance_slot].flags));");
         if (hasUv01 || hasUv2 || hasColor || hasObject) {
           lines.push("let fast_cluster = hot_raster_cluster_read(&source_heap, fast_header.descriptor_slot);");
         }
@@ -333,7 +341,7 @@ struct Fragment {
   ${fastVaryingDecls}
 }
 @fragment
-fn native_visibility_fragment(fragment: Fragment) {
+fn native_visibility_fragment(fragment: Fragment${rayFront?", @builtin(front_facing) front_facing: bool":""}) {
   let entry = directory[fragment.material];
   var inputs: NativeMaterialInputs;
   ${inputs}
@@ -382,7 +390,7 @@ fn vsm_resident_attribute(meshlet: u32, vertex: u32, slot: u32) -> vec4f {
 }
 struct Fragment { @builtin(position) position: vec4f, @location(0) @interpolate(flat) record: vec3u, }
 @fragment
-fn native_visibility_fragment(fragment: Fragment) {
+fn native_visibility_fragment(fragment: Fragment${rayFront?", @builtin(front_facing) front_facing: bool":""}) {
   let record = VsmTrianglePage(fragment.record.x, fragment.record.y, fragment.record.z);
   let ids = vec3u(record.triangle & 255u, (record.triangle >> 8u) & 255u, (record.triangle >> 16u) & 255u);
   let page = allocation.records[record.page];

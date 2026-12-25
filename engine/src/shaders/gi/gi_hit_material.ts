@@ -1,9 +1,11 @@
+import { RAY_MATERIAL_INPUT } from "../native/native_ray_material_context.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
 import { nativeCoverageEvaluationWgsl } from "../native/native_coverage.js";
 import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "../virtual_texture.js";
 
 export const GI_HIT_INPUTS = [
   "uv0", "uv1", "vertexColor",
+  RAY_MATERIAL_INPUT.outgoing, RAY_MATERIAL_INPUT.geometricNormal, RAY_MATERIAL_INPUT.front,
 ] as const;
 
 export const GI_HIT_FOOTPRINT_WGSL = /* wgsl */ `
