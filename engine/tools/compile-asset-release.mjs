@@ -449,6 +449,17 @@ export async function compileAssetRelease({
         ? [{sourceIndex, exportMaterial, productIndex: materialMap.get(sourceIndex)}] : [];
     });
     const portalPlacements = [];
+    // Bind the authored source truth to the actual live product material slot.
+    // The source GLB carries only a private digest; raw source payload is
+    // separately verified by the example publisher, not injected into normal assets.
+    const sourceMaterialEntries = liveMaterials.flatMap(sourceIndex => {
+      const source = catalog?.document?.materials?.[sourceIndex];
+      const digest = source?.extras?.eengineSourceMaterialContract;
+      if (digest === undefined) return [];
+      if (!/^[a-f0-9]{64}$/.test(digest) || typeof source.name !== "string")
+        throw new Error("Invalid source material contract identity");
+      return [{sourceIndex, exportMaterial:source.name, productIndex:materialMap.get(sourceIndex), digest}];
+    });
     for (const index of liveMaterials) {
       const profile = catalog?.document?.materials?.[index]?.extras?.eengineFoliage?.alphaHash;
       if (!profile) continue;
@@ -740,8 +751,13 @@ export async function compileAssetRelease({
         releaseId:result.root.releaseId,sourceSha256:catalog.sourceHash,materialId,
         sourceMapSha256:sourceMap.sha256,variants:portalVariants,placements:portalPlacements};
     }
+    const sourceMaterialBinding = sourceMaterialEntries.length ? {
+      schema:"eengine-source-material-product-v1",releaseId:result.root.releaseId,
+      sourceSha256:catalog.sourceHash,materialId,entries:sourceMaterialEntries
+    } : undefined;
     await writeFile(join(output, "compiler-release.json"), canonicalJson({ sceneProduct, ...result,
-      ...(authoredPortalBinding ? {authoredPortalBinding} : {}) }) + "\n");
+      ...(authoredPortalBinding ? {authoredPortalBinding} : {}),
+      ...(sourceMaterialBinding ? {sourceMaterialBinding} : {}) }) + "\n");
     return result;
   } finally {
     for (const source of sourceOwners) source.close();

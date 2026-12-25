@@ -126,7 +126,7 @@ async function prepareOne(spec, blenderExe, skipBuild) {
 
   const meta = JSON.parse(await readFile(metaPath, "utf8"));
   const receipt = JSON.parse(await readFile(resolve(paths.cook, "cook-receipt.json"), "utf8"));
-  const compilerReceipt = meta.directionalPortalProfiles?.length
+  const compilerReceipt = (meta.directionalPortalProfiles?.length || meta.sourceMaterialContracts?.length)
     ? JSON.parse(await readFile(resolve(paths.cook,"compiler-release.json"),"utf8")) : undefined;
   const authoredPortalBinding = compilerReceipt?.authoredPortalBinding;
   if (meta.directionalPortalProfiles?.length && (!authoredPortalBinding ||
@@ -134,10 +134,53 @@ async function prepareOne(spec, blenderExe, skipBuild) {
       authoredPortalBinding.sourceSha256 !== receipt.source.sha256 ||
       authoredPortalBinding.materialId !== compilerReceipt.sceneProduct.material))
     throw new Error("Authored portal source/product mapping missing or stale");
+  const sourceMaterialBinding = compilerReceipt?.sourceMaterialBinding;
+  if (meta.sourceMaterialContracts?.length) {
+    if (!sourceMaterialBinding || sourceMaterialBinding.releaseId!==compilerReceipt.root.releaseId ||
+        sourceMaterialBinding.sourceSha256!==receipt.source.sha256 ||
+        sourceMaterialBinding.materialId!==compilerReceipt.sceneProduct.material)
+      throw new Error("Source material contract product mapping missing or stale");
+    const contracts=new Map(meta.sourceMaterialContracts.map(p=>[p.material,p]));
+    if (meta.sourceMaterialContracts.some(p=>typeof p.payload!=="string" ||
+        createHash("sha256").update(p.payload).digest("hex")!==p.digest ||
+        JSON.parse(p.payload).material!==p.material) ||
+        sourceMaterialBinding.entries.some(e=>contracts.get(e.exportMaterial)?.digest!==e.digest) ||
+        sourceMaterialBinding.entries.length!==contracts.size)
+      throw new Error("Source material contract GLB/product slots differ");
+  }
   const published = await publishScenePackage(paths.cook, paths.root, { prune: true });
+  // Source payloads are content-addressed and lossless; they remain separate
+  // from normal product images, and only a qualified actual consumer fetches.
+  for (const envelope of meta.sourceMaterialContracts ?? []) {
+    const contract=JSON.parse(envelope.payload);
+    for (const node of contract.sourceNodes ?? []) {
+      const image=node.image;
+      if (!image?.asset) continue;
+      if (!/^source-material-assets\/[a-f0-9]{64}\.(png|jpg)$/.test(image.asset) ||
+          !image.asset.includes(image.sha256)) throw new Error("Invalid source material image identity");
+      const source=resolve(metaPath,"..",image.asset), bytes=await readFile(source);
+      if (bytes.length!==image.bytes || createHash("sha256").update(bytes).digest("hex")!==image.sha256)
+        throw new Error("Stale source material image");
+      await mkdir(resolve(paths.root,"source-material-assets"),{recursive:true});
+      await writeFile(resolve(paths.root,image.asset),bytes);
+    }
+  }
+  const heightProducts=[];
+  const heightImages=new Map();
+  for(const envelope of meta.sourceMaterialContracts??[]){
+    const contract=JSON.parse(envelope.payload);
+    if(contract.kind==="pure-glass"&&contract.height)heightImages.set(contract.height.image.sha256,contract.height.image);
+  }
+  if(heightImages.size){
+    const {cookAuthoredHeightProduct}=await import("./authored-height-product.mjs");
+    const resampler=nativeEnv.EENGINE_NATIVE_TOOL_DIR?resolve(nativeEnv.EENGINE_NATIVE_TOOL_DIR,"image-resample.exe"):undefined;
+    for(const image of heightImages.values())heightProducts.push(await cookAuthoredHeightProduct(paths.root,image,resampler));
+  }
   const combinedInfo = {
     ...meta,
+    ...(heightProducts.length?{authoredHeightProducts:heightProducts}:{}),
     ...(authoredPortalBinding ? {authoredPortalBinding} : {}),
+    ...(sourceMaterialBinding ? {sourceMaterialBinding} : {}),
     cook: {
       source: receipt.source,
       evidence: receipt.evidence,

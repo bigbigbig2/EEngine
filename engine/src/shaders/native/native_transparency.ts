@@ -5,6 +5,8 @@ import {
   SHARED_SHADOW_VOLUME_CONSUMER_WGSL
 } from "../lighting/shared_shadow_volume.js";
 import { projectNativeMaterial, type NativeMaterialProgram } from "./native_material.js";
+import { AUTHORED_HEIGHT_OUTPUT, AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_STRENGTH, AUTHORED_HEIGHT_DISTANCE } from "../../material/InternalAuthoredHeightMaterial.js";
+import { AUTHORED_HEIGHT_BUMP_WGSL } from "../authored_height_bump.js";
 import { nativePacketVisibilityShader } from "./native_packet_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
@@ -791,6 +793,7 @@ export function nativeTransparencyDescriptor(
 ): AppearanceRenderDescriptor {
   const isSeparate = profile.layers === "separate";
   const isRefractive = profile.layers === "refractive";
+  const hasAuthoredHeight = isRefractive && program.outputs[AUTHORED_HEIGHT_OUTPUT] !== undefined;
   const isShadingPhase = profile.layers === "shade" || isSeparate;
   const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
   // Project insert and temporal phases to alpha only; refractive front G-Buffer keeps baseColor, roughness, normalTS.
@@ -799,7 +802,7 @@ export function nativeTransparencyDescriptor(
     : isRefractive
       ? projectNativeMaterial(
           program,
-          ["baseColor", "roughness", "normalTS", "alpha"].filter((k) => program.outputs[k] !== undefined)
+          ["baseColor", "roughness", "alpha", ...(hasAuthoredHeight ? AUTHORED_HEIGHT_OUTPUTS : ["normalTS"])].filter((k) => program.outputs[k] !== undefined)
         )
       : program;
   const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
@@ -1000,6 +1003,7 @@ ${separateTranslucencyDirectWgsl(shading.physicalSun)}`
     : ""
 }
 ${isShadingPhase ? OPTICAL_TRANSPORT_WGSL : ""}
+${hasAuthoredHeight ? AUTHORED_HEIGHT_BUMP_WGSL : ""}
 ${phaseNeedsFeedback ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
 ${profile.layers === "shade" ? NATIVE_OIT_WEIGHT_WGSL : ""}
 ${
@@ -1074,9 +1078,12 @@ ${
       ? `vec3f(values[${effectiveProgram.outputs.baseColor[0]}u], values[${effectiveProgram.outputs.baseColor[1]}u], values[${effectiveProgram.outputs.baseColor[2]}u])`
       : "vec3f(1.0)"
   };
-  let rough = clamp(${scalar("roughness", "0.05")}, 0.002, 1.0);
+  let rough = clamp(${scalar("roughness", "0.05")}, ${hasAuthoredHeight ? "0.0" : "0.002"}, 1.0);
   ${
-    effectiveProgram.outputs.normalTS
+    hasAuthoredHeight
+      ? `let authored_h = vec3f(${effectiveProgram.outputs[AUTHORED_HEIGHT_OUTPUT]!.map(ref=>`values[${ref}u]`).join(", ")});
+  let n_sh = ee_authored_height_normal(normal, pos_dx, pos_dy, authored_h, ${scalar(AUTHORED_HEIGHT_STRENGTH, "0.0")}, ${scalar(AUTHORED_HEIGHT_DISTANCE, "0.0")}, 1.0);`
+      : effectiveProgram.outputs.normalTS
       ? `let basis_r = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);
   let n_ts = vec3f(values[${effectiveProgram.outputs.normalTS[0]}u], values[${effectiveProgram.outputs.normalTS[1]}u], values[${effectiveProgram.outputs.normalTS[2]}u]);
   let n_sh_raw = basis_r * n_ts;

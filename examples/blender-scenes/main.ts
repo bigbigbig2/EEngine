@@ -33,6 +33,7 @@ import { decodeRgbe } from "../../engine/src/loaders/rgbe.ts";
 import { sourceCamera, sourceLighting, sourceFrame, type BlenderSceneMeta, type Vec3 } from "./source-input.ts";
 import { configureAuthoredPortalMaterial } from "../../engine/src/material/InternalAuthoredPortalMaterial.ts";
 import { planAuthoredPortals,bindAuthoredPortalProduct } from "./authored-portal-plan.ts";
+import { bindSourceMaterialProduct,applySourceMaterialProduct } from "./source-material-plan.ts";
 import { setInternalAuthoredDirectionalEmitter, setInternalLightRadiometry } from "../../engine/src/light/InternalLightRadiometry.ts";
 
 const RESOURCE_BUDGET = Object.freeze({
@@ -73,6 +74,7 @@ let disposeDevTools: (() => void) | undefined;
 let resizeObserver: ResizeObserver | undefined;
 let ready = false;
 let closing = false;
+let closeSourceMaterials:(()=>void)|undefined;
 let initialized = false;
 let frameId = 0;
 let previousSubmit: number | null = null;
@@ -443,6 +445,8 @@ async function releaseAll(): Promise<void> {
     cooked = undefined;
   } finally {
     active?.destroy();
+    closeSourceMaterials?.();
+    closeSourceMaterials=undefined;
     initialized = false;
   }
 }
@@ -581,6 +585,7 @@ async function start(): Promise<void> {
   meta = (await infoRes.json()) as BlenderSceneMeta;
   if (meta.sceneId !== sceneSpec.id) throw new Error("Blender scene identity mismatch");
   let portalMaterials: ReturnType<typeof bindAuthoredPortalProduct> | undefined;
+  let sourceMaterials: Awaited<ReturnType<typeof bindSourceMaterialProduct>>["materials"] | undefined;
   let portalRelease: ReturnType<typeof loadAssetRelease> | undefined;
   if (meta.directionalPortalProfiles?.length || meta.sourceIssues?.some(x => x.startsWith("material-face-dependent-emission-unresolved:"))) {
     if (!meta.directionalPortalProfiles?.length || !meta.authoredPortalBinding)
@@ -607,6 +612,18 @@ async function start(): Promise<void> {
       for (const proposal of proposals) scene.add(proposal);
     } catch (error) { await source.close(); throw error; }
   }
+  if (meta.sourceMaterialContracts?.length) {
+    if (!meta.sourceMaterialBinding) throw new Error("Missing authenticated source material product mapping");
+    portalRelease ??= loadAssetRelease(new URL("cooked/release.json",assetBase).href,abort.signal);
+    const source=await portalRelease;
+    try {
+      if(source.product.source.sha256!==meta.cook?.source?.sha256)throw new Error("Source material release source mismatch");
+      const bound=await bindSourceMaterialProduct(meta.sourceMaterialContracts,meta.sourceMaterialBinding,{
+        releaseId:source.release.root.releaseId,sourceSha256:source.product.source.sha256,materialId:source.product.material
+      },meta.authoredHeightProducts??[],assetBase,abort.signal);
+      sourceMaterials=bound.materials;closeSourceMaterials=bound.close;
+    } catch(error){await source.close();throw error;}
+  }
   await applyBlenderSceneLighting(meta, assetBase);
 
   cooked = await loadCookedScene(
@@ -616,9 +633,12 @@ async function start(): Promise<void> {
     abort.signal,
     setPhase,
     RESOURCE_BUDGET.geometryCapacityBytes,
-    portalMaterials && ((materials,slot) => {
-      const variant=slot===undefined?undefined:portalMaterials!.get(slot);
+    (portalMaterials||sourceMaterials) && ((materials,slot) => {
+      const variant=slot===undefined?undefined:portalMaterials?.get(slot);
+      const source=slot===undefined?undefined:sourceMaterials?.get(slot);
+      if(variant&&source)throw new Error("Conflicting authored material contracts");
       if(variant) for(const material of materials) configureAuthoredPortalMaterial(material,variant.profile,variant.cameraVisible);
+      if(source) for(const material of materials) applySourceMaterialProduct(material,source);
     }),
     undefined,undefined,undefined,undefined,portalRelease
   );

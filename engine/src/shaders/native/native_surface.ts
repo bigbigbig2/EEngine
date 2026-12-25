@@ -1,4 +1,5 @@
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
+import { AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_OUTPUT } from "../../material/InternalAuthoredHeightMaterial.js";
 import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
 import type { AmbientOcclusionConsumer } from "../../render/ao/AmbientOcclusionSettings.js";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../../debug/NativeSurfaceDebug.js";
@@ -1008,6 +1009,9 @@ export function nativeSurfaceMaterialGraph(
   );
   if (transparent) {
     consumed.add("alpha");
+    if (graph.outputs[AUTHORED_HEIGHT_OUTPUT] !== undefined) {
+      for (const field of AUTHORED_HEIGHT_OUTPUTS) consumed.add(field);
+    }
   }
   const isLiteral = (name: string, expected: readonly number[]): boolean => {
     const refs = graph.outputs[name];

@@ -1,5 +1,6 @@
 import { AUTHORED_SKY_INPUT, authoredDirectionalSkyWgsl } from "../../material/InternalAuthoredDirectionalSky.js";
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
+import { AUTHORED_HEIGHT_OUTPUT } from "../../material/InternalAuthoredHeightMaterial.js";
 import type {
   CompiledAppearanceGraph,
   CompiledAppearanceInput
@@ -94,7 +95,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   }
   const count = program.instructions.length;
   const neighbors = new Uint8Array(count);
-  const pending: number[] = [];
+  const pending: number[] = [...(program.outputs[AUTHORED_HEIGHT_OUTPUT] ?? [])];
   for (const sample of program.samples) {
     pending.push(...sample.uv);
   }
@@ -303,10 +304,13 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   const result: string[] = [];
   for (const [name, refs] of Object.entries(program.outputs)) {
     outputs[name] = Object.freeze(
-      refs.map((ref) => {
-        const slot = result.length;
-        result.push(expression(ref, 0));
-        return slot;
+      refs.flatMap((ref) => {
+        const count = name === AUTHORED_HEIGHT_OUTPUT ? 3 : 1;
+        return Array.from({length:count}, (_, point) => {
+          const slot = result.length;
+          result.push(expression(ref, point));
+          return slot;
+        });
       })
     );
   }

@@ -41,11 +41,30 @@ export function flagshipRequest({ root, sceneId, mode, blendPath, glbPath, infoP
     referenceFile(resolve(root, "tools/diagnostics/oracles/t1-cycles/render_flagship_refs.py")),
     referenceFile(resolve(root, "tools/diagnostics/lib/flagship_contract.py"))];
   if (mode === "canonical") files.push(referenceFile(calibrationPath));
+  // Source A remains bound to the unchanged original producer. An authored
+  // source contract changes only canonical B, with additional exact files.
+  const sourceMaterialContract = mode === "canonical" && Boolean(info.sourceMaterialContracts?.length);
+  if (sourceMaterialContract) {
+    files.push(referenceFile(resolve(root,"tools/diagnostics/oracles/t1-cycles/render_flagship_source_contract_refs.py")), referenceFile(infoPath));
+    const imagePaths=new Set();
+    for(const envelope of info.sourceMaterialContracts) {
+      const source=JSON.parse(envelope.payload);
+      if(contentHash(Buffer.from(envelope.payload))!==envelope.digest) throw new Error("Invalid source material contract payload");
+      if(source.kind==="pure-glass"&&source.height) {
+        const image=source.height.image, path=resolve(infoPath,"..",image.asset);
+        if(!(/^source-material-assets\/[a-f0-9]{64}\.png$/).test(image.asset))throw Error("Invalid authored height path");
+        const file=referenceFile(path);
+        if(file.sha256!==image.sha256||file.bytes!==image.bytes)throw Error("Stale authored height");
+        if(!imagePaths.has(file.path)){imagePaths.add(file.path);files.push(file);}
+      }
+    }
+  }
   return {
     protocol: FLAGSHIP_BINDING, mode, sceneId, blender, backend,
     resolution: mode === "source" ? snapshot.identity.resolution : info.resolution,
     quality: { samplesPerSeed: samples, maxBounces, denoise: false, adaptiveSampling: false, clamp: [0, 0], filterGlossy: 0, caustics: true },
     files,
+    ...(sourceMaterialContract?{sourceMaterialContract:true}:{}),
     ...(mode === "canonical" ? { sceneInfo: { path: resolve(infoPath).replaceAll("\\", "/"), linear: linearSceneInfo(info) } } : {})
   };
 }

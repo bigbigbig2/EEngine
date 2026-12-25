@@ -13,6 +13,7 @@ Headless CPU-only Blender 5.3+ exporter for EEngine offline cooking:
 Zero Cycles render passes are executed.
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -1223,7 +1224,100 @@ def has_face_dependent_emission(by_type):
     return False
 
 
-def normalize_material(mat):
+def source_material_contract(mat, asset_dir):
+    """Preserve raw authored source semantics before the destructive glTF
+    normalization. This is a private source-fidelity receipt, not a promise
+    that a legacy closure can already be evaluated by every renderer path.
+    Only supported scalar inputs or a verified direct height leaf are admitted.
+    """
+    if mat is None or not mat.use_nodes or mat.node_tree is None:
+        return None
+    nt = mat.node_tree
+    output = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial" and n.is_active_output), None)
+    if output is None or not output.inputs["Surface"].is_linked:
+        return None
+    surface = output.inputs["Surface"].links[0].from_node
+    items = collect_bsdfs(output.inputs["Surface"])
+    types = [item[0] for item in items]
+    pure = surface.bl_idname == "ShaderNodeBsdfGlass" and types == ["ShaderNodeBsdfGlass"]
+    mixed = surface.bl_idname == "ShaderNodeMixShader" and len(types) == 3 and set(types) == {"ShaderNodeMixShader","ShaderNodeBsdfDiffuse","ShaderNodeBsdfAnisotropic"}
+    if not pure and not mixed:
+        return None
+    def val(v):
+        if isinstance(v, (str, bool, int, float)):
+            return v
+        try:
+            return [float(x) for x in v]
+        except (TypeError, ValueError):
+            return None
+    def unlinked_value(node, socket):
+        s = node.inputs.get(socket)
+        if s is None or s.is_linked:
+            return None
+        return val(getattr(s,"default_value",None))
+    def image_record(image):
+        path = bpy.path.abspath(image.filepath, library=image.library)
+        raw = bytes(image.packed_file.data) if image.packed_file else (open(path,"rb").read() if os.path.isfile(path) else None)
+        info = {"name":image.name, "source":image.source,"colorSpace":image.colorspace_settings.name,"size":list(image.size)}
+        if raw is None:
+            return info
+        digest = hashlib.sha256(raw).hexdigest()
+        suffix = ".png" if raw.startswith(b"\x89PNG\r\n\x1a\n") else ".jpg" if raw.startswith(b"\xff\xd8") else None
+        if suffix is None:
+            return {**info,"sha256":digest,"bytes":len(raw),"encoding":"unadmitted"}
+        os.makedirs(asset_dir,exist_ok=True)
+        filename = digest+suffix
+        dest = os.path.join(asset_dir,filename)
+        if not os.path.isfile(dest) or hashlib.sha256(open(dest,"rb").read()).hexdigest()!=digest:
+            with open(dest,"wb") as f: f.write(raw)
+        return {**info,"sha256":digest,"bytes":len(raw),"asset":"source-material-assets/"+filename,"encoding":"image/png" if suffix==".png" else "image/jpeg"}
+    image_records = {}
+    records=[]
+    for node in sorted(nt.nodes,key=lambda n:n.name):
+        record={"name":node.name,"type":node.bl_idname,
+            "inputs":[{"socket":s.name,"identifier":s.identifier,"value":val(getattr(s,"default_value",None)),
+            "links":[[l.from_node.name,l.from_socket.identifier] for l in s.links]} for s in node.inputs]}
+        for attr in ("operation","distribution","extension","interpolation","projection","space","invert"):
+            if hasattr(node,attr): record[attr]=getattr(node,attr)
+        if getattr(node,"color_ramp",None):
+            ramp=node.color_ramp
+            record["colorRamp"]={"interpolation":ramp.interpolation,"colorMode":ramp.color_mode,"hueInterpolation":ramp.hue_interpolation,
+                "elements":[{"position":float(e.position),"color":list(e.color)} for e in ramp.elements]}
+        if node.bl_idname=="ShaderNodeTexImage" and node.image:
+            if node.image.name not in image_records: image_records[node.image.name]=image_record(node.image)
+            record["image"]=image_records[node.image.name]
+        records.append(record)
+    contract={"schema":"eengine-source-material-contract-v1","material":mat.name,
+        "surfaceNode":surface.name,"sourceNodes":records,
+        "displacementMethod":getattr(mat,"displacement_method","UNKNOWN")}
+    if pure:
+        color=unlinked_value(surface,"Color"); rough=unlinked_value(surface,"Roughness"); ior=unlinked_value(surface,"IOR")
+        if not isinstance(color,list) or not all(math.isfinite(x) and 0<=x<=1 for x in color[:3]) or not isinstance(rough,(int,float)) or not 0<=rough<=1 or not isinstance(ior,(int,float)) or not 1<=ior<=2.5:
+            return {**contract,"kind":"unsupported-glass-source","unresolved":["scalar-source-expression"]}
+        contract.update(kind="pure-glass",scalar={"color":color[:3],"roughness":rough,"ior":ior,"transmission":1.0,"distribution":surface.distribution})
+        unresolved = ["embedded-world-height-derivative","delta-glass-integral"] if rough==0 and surface.inputs["Normal"].is_linked else []
+        if surface.inputs["Normal"].is_linked:
+            bump=surface.inputs["Normal"].links[0].from_node
+            if bump.bl_idname=="ShaderNodeBump" and not bump.inputs["Normal"].is_linked and bump.inputs["Height"].is_linked:
+                tex=bump.inputs["Height"].links[0].from_node
+                st=unlinked_value(bump,"Strength"); dist=unlinked_value(bump,"Distance"); width=unlinked_value(bump,"Filter Width")
+                if tex.bl_idname=="ShaderNodeTexImage" and tex.image and not tex.inputs["Vector"].is_linked and tex.extension=="REPEAT" and tex.interpolation=="Linear" and tex.projection=="FLAT" and tex.image.colorspace_settings.name=="Non-Color" and isinstance(st,(int,float)) and st>=0 and isinstance(dist,(int,float)) and width==1 and not bump.invert:
+                    image=image_records[tex.image.name]
+                    if image.get("asset") and image["encoding"]=="image/png":
+                        contract["height"]={"image":image,"strength":st,"distance":dist,"filterWidth":width,"uvSet":0}
+            if "height" not in contract: unresolved.append("height-source-expression")
+        if surface.distribution!="GGX" and rough!=0: unresolved.append("specular-distribution")
+        contract["unresolved"]=sorted(set(unresolved))
+    else:
+        factor=unlinked_value(surface,surface.inputs[0].name)
+        # Preserve the actual order; Mix Shader's factor is the weight of input 2.
+        contract.update(kind="independent-closure-mix",factor=factor,
+            lobes=[{"slot":i,"node":s.links[0].from_node.name} for i,s in enumerate(surface.inputs) if s.type=="SHADER" and s.is_linked],
+            unresolved=["independent-closure-transport","height-source-expression"])
+    return contract
+
+
+def normalize_material(mat, source_contract=None):
     """Rewrite mat.node_tree in place into a clean glTF-compatible Principled BSDF graph."""
     if mat is None or not mat.use_nodes or mat.node_tree is None:
         return "skipped", "unsupported"
@@ -1262,7 +1356,20 @@ def normalize_material(mat):
     coat_val = 0.0
     coat_rough = 0.1
 
-    if "ShaderNodeBsdfPrincipled" in by_type:
+    pure_glass_source = source_contract is not None and source_contract.get("kind") == "pure-glass"
+    if pure_glass_source:
+        # A real standalone Glass closure has no dielectric diffuse substrate.
+        # Preserve exact unlinked source values, including zero roughness,
+        # rather than name heuristics or an invented reflectance/transmission.
+        g = by_type["ShaderNodeBsdfGlass"][0][0]
+        scalar = source_contract["scalar"]
+        base_col = scalar["color"]
+        trans_val = scalar["transmission"]
+        ior_val = scalar["ior"]
+        rough_val = scalar["roughness"]
+        normal_src = extract_normal_source(g.inputs.get("Normal"))
+        kind = "authored-pure-glass-source"
+    elif "ShaderNodeBsdfPrincipled" in by_type:
         p, _, pb = by_type["ShaderNodeBsdfPrincipled"][0]
         bc_in = p.inputs.get("Base Color")
         t = find_upstream_tex_image(bc_in, group_bindings=pb)
@@ -1453,7 +1560,7 @@ def normalize_material(mat):
             kind = "legacy-fallback"
 
     face_dependent_emission = kind == "legacy-emission" and has_face_dependent_emission(by_type)
-    if kind == "legacy-fallback" or face_dependent_emission:
+    if kind == "legacy-fallback" or face_dependent_emission or (source_contract and source_contract.get("unresolved")):
         fidelity = "unsupported"
     elif normal_src is not None and normal_src[0] == "bump":
         fidelity = "baked"
@@ -1495,7 +1602,7 @@ def normalize_material(mat):
         r_node = wire_tex_with_mapping(nt, rough_tex, "Non-Color", rough_map)
         nt.links.new(r_node.outputs["Color"], bsdf.inputs["Roughness"])
     else:
-        bsdf.inputs["Roughness"].default_value = max(0.02, min(1.0, rough_val))
+        bsdf.inputs["Roughness"].default_value = rough_val if pure_glass_source else max(0.02, min(1.0, rough_val))
 
     if metal_tex is not None and is_valid_image(metal_tex):
         m_node = wire_tex_with_mapping(nt, metal_tex, "Non-Color", metal_map)
@@ -1568,10 +1675,11 @@ def normalize_material(mat):
     return kind, fidelity
 
 
-def patch_glb_semantics(glb_path, masked_names, shadowless_nodes=None):
+def patch_glb_semantics(glb_path, masked_names, shadowless_nodes=None, source_contracts=None):
     """Guarantee glTF alphaMode='MASK' + alphaCutoff=0.5 and EEngine node.extras.castShadow=false."""
     shadowless_nodes = set(shadowless_nodes or ())
-    if not masked_names and not shadowless_nodes:
+    source_contracts = source_contracts or {}
+    if not masked_names and not shadowless_nodes and not source_contracts:
         return 0, 0
     import struct
     with open(glb_path, "rb") as f:
@@ -1585,8 +1693,14 @@ def patch_glb_semantics(glb_path, masked_names, shadowless_nodes=None):
     gltf = json.loads(data[20:20 + json_len].decode("utf-8"))
     rest = data[20 + json_len:]
     patched_masks = 0
+    patched_contracts = set()
     for mat in gltf.get("materials", ()):
-        if mat.get("name") in masked_names and mat.get("alphaMode") != "MASK":
+        name = mat.get("name")
+        if name in source_contracts:
+            extras = mat.setdefault("extras", {})
+            extras["eengineSourceMaterialContract"] = source_contracts[name]["digest"]
+            patched_contracts.add(name)
+        if name in masked_names and mat.get("alphaMode") != "MASK":
             mat["alphaMode"] = "MASK"
             mat["alphaCutoff"] = 0.5
             patched_masks += 1
@@ -1601,7 +1715,9 @@ def patch_glb_semantics(glb_path, masked_names, shadowless_nodes=None):
                 if extras.get("castShadow") is not False:
                     extras["castShadow"] = False
                     patched_shadowless += 1
-    if patched_masks == 0 and patched_shadowless == 0:
+    if patched_contracts != set(source_contracts):
+        raise ValueError("Source material contract has no actual GLB slot: "+str(set(source_contracts)-patched_contracts))
+    if patched_masks == 0 and patched_shadowless == 0 and not patched_contracts:
         return 0, 0
     new_json = json.dumps(gltf, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     pad = (4 - (len(new_json) % 4)) % 4
@@ -1963,8 +2079,20 @@ def main():
     fidelity_census = {"exact": 0, "baked": 0, "bounded": 0, "unsupported": 0}
     masked_names = set()
     unresolved_face_emission = []
-    for mat in used_mats:
-        kind, fidelity = normalize_material(mat)
+    source_contracts = {}
+    material_conversion = []
+    asset_dir=os.path.join(os.path.dirname(os.path.abspath(args.out_meta)),"source-material-assets")
+    for mat in sorted(used_mats,key=lambda m:m.name):
+        contract=source_material_contract(mat,asset_dir)
+        kind, fidelity = normalize_material(mat,contract)
+        material_conversion.append({"material":mat.name,"conversion":kind,"fidelity":fidelity})
+        if contract:
+            contract["conversion"]=kind
+            contract["fidelity"]=fidelity
+            payload=json.dumps(contract,sort_keys=True,separators=(",",":"),ensure_ascii=True)
+            contract["digest"]=hashlib.sha256(payload.encode()).hexdigest()
+            contract["payload"]=payload
+            source_contracts[mat.name]=contract
         mat_summary[kind] = mat_summary.get(kind, 0) + 1
         fidelity_census[fidelity] = fidelity_census.get(fidelity, 0) + 1
         if kind == "legacy-face-dependent-emission":
@@ -1972,6 +2100,11 @@ def main():
         if mat.get("__ee_alpha_mask"):
             masked_names.add(mat.name)
     meta["sourceIssues"].extend(sorted(unresolved_face_emission))
+    if source_contracts:
+        meta["sourceMaterialContracts"]=list(source_contracts.values())
+        for contract in source_contracts.values():
+            meta["sourceIssues"].extend("source-material-unresolved:"+contract["material"]+":"+issue for issue in contract.get("unresolved",[]))
+    meta["materialConversion"]=material_conversion
 
     # 6. Switch active window scene to export_scene and export binary .glb
     bpy.context.window.scene = export_scene
@@ -1995,7 +2128,7 @@ def main():
         export_skins=False,
     )
     patched_masks, patched_shadowless = patch_glb_semantics(
-        os.path.abspath(args.out_glb), masked_names, shadowless_nodes
+        os.path.abspath(args.out_glb), masked_names, shadowless_nodes, source_contracts
     )
     if patched_masks or patched_shadowless:
         print(

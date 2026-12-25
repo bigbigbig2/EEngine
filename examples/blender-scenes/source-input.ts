@@ -55,6 +55,9 @@ export interface BlenderSceneMeta {
   /** Private exact authored material input; C may only admit a complete transport implementation. */
   readonly directionalPortalProfiles?: readonly unknown[];
   readonly authoredPortalBinding?: import("./authored-portal-plan.ts").PortalProductBinding;
+  readonly sourceMaterialContracts?: readonly import("./source-material-plan.ts").SourceMaterialEnvelope[];
+  readonly sourceMaterialBinding?: import("./source-material-plan.ts").SourceMaterialBinding;
+  readonly authoredHeightProducts?: readonly import("./source-material-plan.ts").AuthoredHeightProduct[];
   readonly cook?: {readonly source?: {readonly sha256?:string}};
   readonly viewSettings?: { viewTransform: string; look: string; gamma: number; exposure: number };
   readonly sceneId: string;
