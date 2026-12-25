@@ -316,6 +316,9 @@ export function opaqueDeferredLocalLightWgsl(
   assumeBaseRoute = false
 ): string {
   const includeRect = profile.hasRectAreaLights !== false;
+  // A real spill receiver already has to prove its actual Slab1 payload valid.
+  // Pass that same payload through classification and full lighting, not a second read.
+  const usePreloadedWaveSlab1 = includeWaveCtrl && !assumeBaseRoute;
   const lighting = nativeLocalLighting(
     true,
     profile.localShadows,
@@ -325,7 +328,8 @@ export function opaqueDeferredLocalLightWgsl(
     includeRect,
     profile.localShadows,
     !includeWaveCtrl,
-    assumeBaseRoute
+    assumeBaseRoute,
+    usePreloadedWaveSlab1
   );
   // Capture-only (lighting terms, M1 measurement fix 2026-12-10): the local pass also hands the composition the
   // luminance of its DIFFUSE part in local_direct_out.a (production writes 0 there and nothing reads it), so the
@@ -379,6 +383,7 @@ ${
 ) {
   let dims = settings.dimensions.xy;
   var pixel = id.xy;
+  ${usePreloadedWaveSlab1 ? "var wave_s1 = ClosureSlab1Load(false,vec4u(0u),0u,0u,0u);" : ""}
   if (CLOSURE_WAVE_SPILL) {
     let tiles_x = deferred_closure_pool[0u].x;
     let wave_count = deferred_closure_ctrl[3u];
@@ -389,9 +394,8 @@ ${
     let wt_base = deferred_closure_ctrl[7u];
     let tile_idx = deferred_closure_ctrl[wt_base + linear_wg];
     pixel = vec2u((tile_idx % tiles_x) * 8u + local_id.x, (tile_idx / tiles_x) * 8u + local_id.y);
-    if (any(pixel >= dims) || !closure_pool_active() || !closure_pool_load_slab1(pixel).valid) {
-      return;
-    }
+    if (any(pixel >= dims) || !closure_pool_active()) { return; }
+    ${usePreloadedWaveSlab1 ? "wave_s1=closure_pool_load_slab1(pixel); if (!wave_s1.valid) { return; }" : "if (!closure_pool_load_slab1(pixel).valid) { return; }"}
   } else {
     if (any(pixel >= dims)) {
       return;
@@ -476,7 +480,7 @@ ${
     position,
     mapped_normal,
     direction,
-    view_depth
+    view_depth${usePreloadedWaveSlab1 ? ", wave_s1, CLOSURE_WAVE_SPILL" : ""}
   );
   let local_direct = local_sample.rgb * local_sample.a;
 
@@ -900,6 +904,7 @@ ${classify}
 fn main(@builtin(global_invocation_id) id:vec3u,@builtin(workgroup_id) group_id:vec3u,
     @builtin(local_invocation_id) local_id:vec3u,@builtin(local_invocation_index) lid:u32) {
   if lid==0u {atomicStore(&rect_ext_lo,0u);atomicStore(&rect_ext_hi,0u);}
+  native_prepare_base_local_cache(lid);
   workgroupBarrier();
   if shade_classified_base(id.xy,group_id,local_id) {
     let bit=(local_id.y<<3u)|local_id.x;

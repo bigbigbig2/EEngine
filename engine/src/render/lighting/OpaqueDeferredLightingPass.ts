@@ -437,8 +437,10 @@ export class OpaqueDeferredLightingPass {
     for (const entry of this.envPipelines.values()) {
       if (entry.pipeline === undefined) jobs.push(entry.ready);
     }
-    for (const entry of this.localPipelines.values()) {
-      if (entry.pipeline === undefined) jobs.push(entry.ready);
+    for (const entries of [this.localPipelines, this.localFastPipelines, this.localExtPipelines]) {
+      for (const entry of entries.values()) {
+        if (entry.pipeline === undefined) jobs.push(entry.ready);
+      }
     }
     for (const entry of this.megaLightsV2DetDirectPipelines.values()) {
       if (entry.pipeline === undefined) {
@@ -716,23 +718,23 @@ export class OpaqueDeferredLightingPass {
               )
             );
           }
-          if (routing === "direct" && hasRect && profile.lightingTerms !== true) {
-            const directRect = { ...noContact, localShadows: hasLocalShadows, hasRectAreaLights: true };
+          if (routing === "direct" && profile.lightingTerms !== true) {
+            const directProfile = { ...noContact, localShadows: hasLocalShadows, hasRectAreaLights: hasRect };
             jobs.push(
-              this.prepareLocalFast(hasLocalShadows, false, PipelineCompilationPriority.Material, directRect),
-              this.prepareLocalExt(directRect, PipelineCompilationPriority.Material)
+              this.prepareLocalFast(hasLocalShadows, false, PipelineCompilationPriority.Material, hasRect ? directProfile : undefined),
+              this.prepareLocalExt(directProfile, PipelineCompilationPriority.Material)
             );
             if (hasLocalShadows && profile.localContactShadows && demand?.hasLocalContactShadows === true) {
-              const contactRect = { ...profile, localShadows: true, hasRectAreaLights: true };
+              const contactProfile = { ...profile, localShadows: true, hasRectAreaLights: hasRect };
               jobs.push(
-                this.prepareLocalFast(true, true, PipelineCompilationPriority.Material, contactRect),
-                this.prepareLocalExt(contactRect, PipelineCompilationPriority.Material)
+                this.prepareLocalFast(true, true, PipelineCompilationPriority.Material, hasRect ? contactProfile : undefined),
+                this.prepareLocalExt(contactProfile, PipelineCompilationPriority.Material)
               );
             }
           }
           if (hasLocalShadows) {
             jobs.push(this.prepareLocalVsmMask(PipelineCompilationPriority.Material));
-            if (!hasRect) jobs.push(
+            if (routing !== "direct" && !hasRect) jobs.push(
               this.prepareLocalFast(true, false, PipelineCompilationPriority.Material),
               this.prepareLocalExt({ ...noContact, localShadows: true, hasRectAreaLights: false }, PipelineCompilationPriority.Material)
             );

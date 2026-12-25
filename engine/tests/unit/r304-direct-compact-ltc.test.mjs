@@ -6,7 +6,7 @@ test('R3.04 generic Direct uses one actual route payload and reuses already deco
  const s=opaqueDeferredLocalLightWgsl(p); const a=s.slice(s.indexOf('fn native_local_accumulate_rect('),s.indexOf('fn shade_standard_material_direct('));
  const b=s.slice(s.indexOf('fn shade_standard_material_direct('),s.indexOf('// Group 0: Split Unified MRT'));
  assert.match(a,/if \(!extended\) \{\s*\*ltc_ctx = ltc_prepare_base_pixel\(mapped_normal,view_dir,\(\*fast_surf\).roughness,\(\*fast_surf\).f0\);\s*\} else \{\s*ensure_direct_extended_surface/);
- assert.equal((b.match(/let route = deferred_local_load_route\(/g)||[]).length,1);
+ assert.equal((b.match(/route\s*=\s*deferred_local_load_route\(/g)||[]).length,1);
  assert.match(b,/let local_s1 = route\.s1/);
  assert.match(b,/return vec4f\(reflected.diffuse \+ reflected.specular,canopy_atten\)/);
  assert.match(s,/let local_direct = local_sample.rgb \* local_sample.a/);
@@ -43,4 +43,18 @@ test('R3.04 Rect geometry retains the same record and nearest physical support a
  assert.match(fast,/let center_d = sqrt\(dist2\)/);
  assert.match(fast,/let l_dir = to_l \/ max\(center_d, 1.0e-7\)/);
  assert.match(fast,/inc_col = ld.col_rad.xyz \* spot_attenuation;\s*inc_col \*= light_sphere_distance_attenuation/);
+});
+
+test('R3.04 Rect Fast shares the complete actual DIRECT list and reuses the existing barrier',()=>{
+ const s=opaqueDeferredLocalRectFastWgsl(p);
+ const cache=s.slice(s.indexOf('fn native_prepare_base_local_cache('),s.indexOf('fn native_local_accumulate_base('));
+ assert.match(cache,/local_data\.mode==1u && local_data\.admitted<=16u/);
+ assert.match(cache,/local_light_receiver_tuple\(lid,0u,0u\)/);
+ assert.match(cache,/wg_base_point\[lid\]/);assert.match(cache,/wg_base_spot\[lid\]/);assert.match(cache,/wg_base_rect\[lid\]/);
+ assert.match(s,/if cached \{tuple=wg_base_tuples\[i\];\}\s*else \{tuple=local_light_receiver_tuple\(i,range.offset,range.count\);\}/);
+ assert.match(s,/native_prepare_base_local_cache\(lid\);\s*workgroupBarrier\(\);/);
+ const generic=opaqueDeferredLocalLightWgsl(p);
+ assert.match(generic,/wave_s1=closure_pool_load_slab1\(pixel\); if \(!wave_s1.valid\) \{ return; \}/);
+ assert.match(generic,/if wave_preloaded \{\s*route=NativeLocalClosureRoute\(deferred_local_requires_extended_from_s1\(rt2.y,wave_s1\),wave_s1\);\s*\} else \{\s*route=deferred_local_load_route\(pixel_u,rt2.y\);/);
+ assert.match(generic,/view_depth, wave_s1, CLOSURE_WAVE_SPILL/);
 });
