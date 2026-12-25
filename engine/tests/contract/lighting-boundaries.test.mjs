@@ -6,6 +6,7 @@ import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import "../webgpu-test-globals.mjs";
 import {
   GPULightCollection,
+  LIGHT_FLAG_SOURCE_SHADOW, LIGHT_FLAG_CASTS_SHADOW,
   packPointLightRecord,
   packSpotLightRecord,
   packDirectionalLightRecord
@@ -32,20 +33,26 @@ test("default casts_shadow with no published provider ID is not a shadow request
     const light = new Type();
     assert.equal(light.casts_shadow, true);
     assert.equal(light._gpu_shadowmap_id, -1);
-    assert.equal(pack(light).flags, 0);
+    const flags=pack(light).flags;
+    assert.equal(flags & LIGHT_FLAG_CASTS_SHADOW,0);
+    assert.equal((flags & LIGHT_FLAG_SOURCE_SHADOW)!==0, Type!==DirectionalLight);
   }
 });
 
-test("unsupported authored shadow publication fails before mutating the LightDatabase owner", () => {
-  for (const Type of [PointLight, SpotLight, DirectionalLight]) {
-    const light = new Type();
-    light._gpu_shadowmap_id = 0;
-    const owner = Object.create(GPULightCollection.prototype);
-    owner.source = { elements: [light] };
-    owner.lightingRevision = 7;
-    assert.throws(() => owner.build({}), /unsupported.*shadow/i);
-    assert.equal(owner.lightingRevision, 7);
+test("R2 local VSM providers publish Point/Spot while unsupported authored Directional still fails before mutation", () => {
+  for (const [Type,pack] of [[PointLight,packPointLightRecord],[SpotLight,packSpotLightRecord]]) {
+    const light=new Type();light._gpu_shadowmap_id=0;
+    assert.equal(pack(light).shadow_id,0);
+    assert.ok((pack(light).flags & LIGHT_FLAG_CASTS_SHADOW)!==0);
+    assert.ok((pack(light).flags & LIGHT_FLAG_SOURCE_SHADOW)!==0);
   }
+  const light = new DirectionalLight();
+  light._gpu_shadowmap_id = 0;
+  const owner = Object.create(GPULightCollection.prototype);
+  owner.source = { elements: [light] };
+  owner.lightingRevision = 7;
+  assert.throws(() => owner.build({}), /unsupported.*shadow/i);
+  assert.equal(owner.lightingRevision, 7);
 });
 
 test("local-light identity rejects unrepresentable slots without truncation", async () => {

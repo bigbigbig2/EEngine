@@ -89,16 +89,18 @@ export interface AuthoredLightConsumerDemand {
   readonly fogLocal: boolean;
 }
 /** Consumer qualification, not a proof of the existing integrator's accuracy.
- * Never admit an authored input into a deterministic center/LTC, OIT, or fog
- * path that would silently erase its actual distance/directional law.
+ * Deterministic direct with no real sampler and shadowed forward/OIT remain
+ * unqualified. Fog validates its actual inline visibility at encode time.
  */
 export function assertInternalLightRadiometryReady(light: Light, demand?:AuthoredLightConsumerDemand): void {
   const smooth = internalQuadraticSmooth(light), directional = internalAuthoredDirectionalEmitter(light);
   if (smooth === 0 && !directional) return;
   assertInternalLightRadiometryInput(light);
-  const rect=light as Light & {isRectAreaLight?:boolean;areaRole?:string};
-  if (!demand || demand.opaqueLocal === "direct" || demand.forwardOrTransparency || demand.fogLocal ||
-      (rect.isRectAreaLight && (!light.casts_shadow || rect.areaRole === "ambientFill"))) {
+  // Fog has a private actual sampled emitter path and validates source-shadow
+  // visibility against the actual FogView encode variant rather than demand alone.
+  // Forward supports the exact sampled unshadowed source only; no fragment world
+  // shadow query is implicit in micro-visibility.
+  if (!demand || demand.opaqueLocal === "direct" || (demand.forwardOrTransparency && light.casts_shadow)) {
     throw new Error((smooth>0?"UNRESOLVED_QUADRATIC_SMOOTH: ":"UNRESOLVED_DIRECTIONAL_EMISSION: ") + light.name +
       " has a demanded consumer without its actual radiance/distance sample");
   }

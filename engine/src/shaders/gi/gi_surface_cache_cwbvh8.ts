@@ -246,7 +246,7 @@ fn gi_sc_eval_local_light(rec: GiLightRecord, pos: vec3f, normal: vec3f, xi: vec
   result.direction = vec3f(0.0, 1.0, 0.0);
   result.distance = 0.0;
   result.endBias = 0.0;
-  let ltype = (u32(rec.posOrDirType.w) & 3u);
+  let ltype = (light_grid_decode_tag(rec.posOrDirType.w) & 3u);
 
   let authoredSmooth=light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w);
   if(ltype<2u && authoredSmooth>0.0){
@@ -323,7 +323,7 @@ fn gi_sc_eval_local_light(rec: GiLightRecord, pos: vec3f, normal: vec3f, xi: vec
     if (ndlS <= 0.0) { return result; }
     var attenS = light_sphere_distance_attenuation(dist, radius, cutoff);
     if (ltype == 1u) {
-      attenS *= light_get_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLightS, rec.spotDirCone.xyz));
+      attenS *= light_get_sphere_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLightS, rec.spotDirCone.xyz), radius / max(dist, max(radius, 1e-2)));
     }
     if (attenS <= 0.0) { return result; }
     result.irradiance = rec.colorRange.xyz * (attenS * ndlS);
@@ -470,6 +470,7 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
       var chosenIrr = vec3f(0.0);
       var chosenDist = 0.0;
       var chosenW = 0.0;
+      var chosenCastsShadow = true;
       var chosenEnd = 0.0;
       var rng = seed ^ 0x517cc1b7u;
       for (var m = 0u; m < draws; m++) {
@@ -509,6 +510,7 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
           chosenDir = evalRes.direction;
           chosenDist = evalRes.distance;
           chosenW = targetPdf;
+          chosenCastsShadow = light_grid_casts_shadow(rec.posOrDirType.w);
           chosenEnd = evalRes.endBias;
         }
       }
@@ -516,7 +518,7 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
         let stopMargin = max(rayBias, chosenEnd);
         let maxT = chosenDist - stopMargin;
         let estIrr = chosenIrr * (wSum / chosenW);
-        if maxT <= 0.02 {
+        if !chosenCastsShadow || maxT <= 0.02 {
           flags |= GI_SC_LOCAL_VALID;
           localIrradiance = estIrr;
         } else {
@@ -674,7 +676,7 @@ struct GiDynLightRecord {
 @group(${groupIdx}) @binding(${dataBinding}) var<storage, read> gi_dyn_light_grid_data: array<u32>;
 
 fn gi_dyn_eval_single_light(rec: GiDynLightRecord, pos: vec3f, normal: vec3f, xi: vec2f) -> vec3f {
-  let ltype = (u32(rec.posOrDirType.w) & 3u);
+  let ltype = (light_grid_decode_tag(rec.posOrDirType.w) & 3u);
 
   let authoredSmooth=light_grid_quadratic_smooth(&gi_dyn_light_grid_data,rec.posOrDirType.w);
   if(ltype<2u && authoredSmooth>0.0){
@@ -740,7 +742,7 @@ fn gi_dyn_eval_single_light(rec: GiDynLightRecord, pos: vec3f, normal: vec3f, xi
   if (ndl <= 0.0) { return vec3f(0.0); }
   var atten = light_sphere_distance_attenuation(dist, radius, cutoff);
   if (ltype == 1u) {
-    atten *= light_get_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLight, rec.spotDirCone.xyz));
+    atten *= light_get_sphere_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLight, rec.spotDirCone.xyz), radius / max(dist, max(radius, 1e-2)));
   }
   return rec.colorRange.xyz * (atten * ndl);
 }

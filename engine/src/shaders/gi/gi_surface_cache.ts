@@ -3881,7 +3881,7 @@ fn gi_eval_local_light_irradiance(
   result.direction = vec3f(0.0, 1.0, 0.0);
   result.distance = 0.0;
   result.endBias = 0.0;
-  let ltype = (u32(rec.posOrDirType.w) & 3u);
+  let ltype = (light_grid_decode_tag(rec.posOrDirType.w) & 3u);
 
   let authoredSmooth=light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w);
   if(ltype<2u && authoredSmooth>0.0){
@@ -3981,7 +3981,7 @@ fn gi_eval_local_light_irradiance(
     }
     var attenS = light_sphere_distance_attenuation(dist, radius, cutoff);
     if (ltype == 1u) {
-      attenS *= light_get_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLightS, rec.spotDirCone.xyz));
+      attenS *= light_get_sphere_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLightS, rec.spotDirCone.xyz), radius / max(dist, max(radius, 1e-2)));
     }
     if (attenS <= 0.0) {
       return result;
@@ -4091,6 +4091,7 @@ fn gi_surface_cache_pick_local_light_ray(
       var chosenDir = vec3f(0.0, 1.0, 0.0);
       var chosenDist = 0.0;
       var chosenW = 0.0;
+      var chosenCastsShadow = true;
       var chosenEnd = 0.0;
       var rng = seed ^ 0x517cc1b7u;
       for (var m = 0u; m < draws; m++) {
@@ -4130,6 +4131,7 @@ fn gi_surface_cache_pick_local_light_ray(
           chosenDir = evalRes.direction;
           chosenDist = evalRes.distance;
           chosenW = targetPdf;
+          chosenCastsShadow = light_grid_casts_shadow(rec.posOrDirType.w);
           chosenEnd = evalRes.endBias;
         }
       }
@@ -4137,11 +4139,12 @@ fn gi_surface_cache_pick_local_light_ray(
         // M1 R6: stop short of the emitter as well as off the receiver (same bias at both ends, at least the emitter
         // radius): an SDF surface within the hit threshold of a ceiling / wall-mounted light used to occlude it.
         let lightEnd = select(0.0, max(chosenEnd, rayBias), screenMatchedLocal);
-        pickOut.needRay = true;
+        pickOut.needRay = chosenCastsShadow;
+        pickOut.valid = !chosenCastsShadow;
         pickOut.irradiance = chosenIrr;
         pickOut.dir = chosenDir;
         pickOut.tMax = max(chosenDist - rayBias - lightEnd, 0.02);
-        pickOut.wScale = wSum / max(chosenW, 1e-7);
+        pickOut.wScale = wSum / chosenW;
         return pickOut;
       }
     }
@@ -4193,6 +4196,7 @@ fn gi_surface_cache_eval_local_light_cell(
     }
   } else if pick.valid {
     out.valid = true;
+    out.irradiance = pick.irradiance * pick.wScale;
   }
   return out;
 }
@@ -4383,6 +4387,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   );
   if locPick.valid {
     flags |= GI_SURFACE_CACHE_LOCAL_VALID;
+    localIrradiance = locPick.irradiance * locPick.wScale;
   }
   // Single shared gi_world_trace_occluded call site for sun + local-light shadow rays (eliminates 2x SDF trace IR tree).
   let occlCount = select(0u, 2u, needSunRay || locPick.needRay);

@@ -29,7 +29,11 @@ test("private authored falloff is copied exactly, defaults unchanged, and cannot
   assert.doesNotThrow(()=>assertInternalLightRadiometryReady(b,sampleDemand));
   assert.throws(()=>assertInternalLightRadiometryReady(b,{...sampleDemand,opaqueLocal:"direct"}),/UNRESOLVED_QUADRATIC_SMOOTH/);
   assert.throws(()=>assertInternalLightRadiometryReady(b,{...sampleDemand,forwardOrTransparency:true}),/UNRESOLVED_QUADRATIC_SMOOTH/);
-  assert.throws(()=>assertInternalLightRadiometryReady(b,{...sampleDemand,fogLocal:true}),/UNRESOLVED_QUADRATIC_SMOOTH/);
+  // Fog guards the actual Core8/alpha binding in FogView.encode.
+  assert.doesNotThrow(()=>assertInternalLightRadiometryReady(b,{...sampleDemand,fogLocal:true}));
+  b.casts_shadow=false;
+  assert.doesNotThrow(()=>assertInternalLightRadiometryReady(b,{...sampleDemand,forwardOrTransparency:true}));
+  b.casts_shadow=true;
   setInternalLightRadiometry(r, { kind: "quadratic-smooth", smooth: 0.005 });
   assert.equal(packRectAreaLightRecord(r).quadratic_smooth, Math.fround(0.005));
   assert.throws(() => assertInternalLightRadiometryReady(r), /UNRESOLVED_QUADRATIC_SMOOTH/);

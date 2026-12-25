@@ -777,7 +777,7 @@ fn refl_hl_eval_local_light(
   result.distance = 0.0;
   result.endBias = 0.0;
   result.angularRadius = 0.0;
-  let ltype = (u32(rec.posOrDirType.w) & 3u);
+  let ltype = (light_grid_decode_tag(rec.posOrDirType.w) & 3u);
 
   let authoredSmooth=light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w);
   if(ltype<2u && authoredSmooth>0.0){
@@ -874,7 +874,7 @@ fn refl_hl_eval_local_light(
   }
   var atten = light_sphere_distance_attenuation(dist, radius, cutoff);
   if (ltype == 1u) {
-    atten *= light_get_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLight, rec.spotDirCone.xyz));
+    atten *= light_get_sphere_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-toLight, rec.spotDirCone.xyz), radius / max(dist, max(radius, 1e-2)));
   }
   if (atten <= 0.0) {
     return result;
@@ -1076,6 +1076,7 @@ fn main(
       var chosenDir = vec3f(0.0, 1.0, 0.0);
       var chosenDist = 0.0;
       var chosenW = 0.0;
+      var chosenCastsShadow = true;
       var chosenEnd = 0.0;
       var chosenAng = 0.0;
       var rng = baseRng;
@@ -1125,7 +1126,7 @@ fn main(
           f32(refl_hl_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
           f32(refl_hl_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
         );
-        let recType = (u32(rec.posOrDirType.w) & 3u);
+        let recType = (light_grid_decode_tag(rec.posOrDirType.w) & 3u);
         if (recType == 3u && useRectMis) {
           let uStrat = f32(refl_hl_mix32(rng ^ 0x94d049bbu)) * (1.0 / 4294967295.0);
           let rm = refl_hl_eval_rect_mis(
@@ -1155,6 +1156,7 @@ fn main(
             chosenDir = rm.direction;
             chosenDist = rm.distance;
             chosenW = targetPdf;
+            chosenCastsShadow = light_grid_casts_shadow(rec.posOrDirType.w);
             chosenEnd = rm.endBias;
             chosenAng = 0.0;
           }
@@ -1181,6 +1183,7 @@ fn main(
           chosenDir = evalRes.direction;
           chosenDist = evalRes.distance;
           chosenW = targetPdf;
+          chosenCastsShadow = light_grid_casts_shadow(rec.posOrDirType.w);
           chosenEnd = evalRes.endBias;
           chosenAng = evalRes.angularRadius;
         }
@@ -1202,25 +1205,18 @@ fn main(
           chosenPreLo,
           chosenIsPre
         );
-        localLo = chosenLo * (wSum / max(chosenW, 1.0e-7));
+        localLo = chosenLo * (wSum / chosenW);
         localDir = chosenDir;
-        localTMax = max(chosenDist - shadowBias - chosenEnd, 0.02);
+        localTMax = select(-1.0, max(chosenDist - shadowBias - chosenEnd, 0.02), chosenCastsShadow);
       }
     }
   }
 
-  // Cull negligible GGX-tail shadow rays (< 5e-4 linear, < 0.05% of unit radiance -> invisible even at 10x exposure)
-  // AND skip invisible daylight local-light secondary shadow rays whose unshadowed radiance is < 1.5% of the hit's own
-  // sunlit direct radiance (in dark interiors where sunPeak == 0, localShadowThresh stays strictly at 5e-4!).
-  let sunPeak = max(sunLo.x, max(sunLo.y, sunLo.z));
-  let localPeak = max(localLo.x, max(localLo.y, localLo.z));
-  let sunRad9e5 = select(0u, deferred_pack_rgb9e5(sunLo), sunPeak > 5.0e-4);
-  let localShadowThresh = max(5.0e-4, sunPeak * 0.015);
-  let localRad9e5 = select(
-    0u,
-    deferred_pack_rgb9e5(localLo),
-    localTMax > 0.0 && localPeak > localShadowThresh
-  );
+  // Visibility is evaluated after selection. A bright unoccluded proposal is
+  // no upper bound on another light's visible contribution. Retain every
+  // representable positive proposal, including a weak light behind a blocked sun.
+  let sunRad9e5 = deferred_pack_rgb9e5(sunLo);
+  let localRad9e5 = select(0u, deferred_pack_rgb9e5(localLo), localTMax != 0.0);
 
   // Flag sharp mirrors (r_hit < 0.22) AND sharp-mirror-on-glossy-metal hits (primary_r < 0.08 && r_hit <= 0.45)
   // for exact CWBVH-8 2nd-bounce specular (excludes r=0.11 glossy marble floors from 2nd-bounce rays off rough lattices!).
@@ -1385,7 +1381,16 @@ fn main(
       for (var passIdx = 0u; passIdx < 2u; passIdx++) {
         let rad9e5 = select(localRad9e5, sunRad9e5, passIdx == 0u);
         let tMax = select(localTMax, 256.0, passIdx == 0u);
-        if (rad9e5 == 0u || !(tMax > 0.0)) {
+        if (rad9e5 == 0u) {
+          continue;
+        }
+        // Explicit unshadowed source is already visible by contract.
+        if (passIdx == 1u && tMax < 0.0) {
+          totalDirect += deferred_unpack_rgb9e5(rad9e5);
+          ${alphaBatch ? "usedLocalRad=rad9e5;" : ""}
+          continue;
+        }
+        if (!(tMax > 0.0)) {
           continue;
         }
         let rayDir = select(refl_shadow_oct_decode(unpack2x16snorm(w1.x)), gi_world.sunDirection.xyz, passIdx == 0u);
@@ -1398,7 +1403,7 @@ fn main(
       }
 
       ${alphaBatch ? `if pendingDirect && sunResult.w!=-1.0 && localResult.w!=-1.0 {
-        _=shi_append_alpha_pair_intervals(sunResult,localResult,origin,gi_world.sunDirection.xyz,refl_shadow_oct_decode(unpack2x16snorm(w1.x)),mask,mask&~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,vec2f(0.015,256.0),vec2f(0.015,localTMax),local_i);
+        _=shi_append_alpha_pair_intervals(sunResult,localResult,origin,gi_world.sunDirection.xyz,refl_shadow_oct_decode(unpack2x16snorm(w1.x)),mask,mask&~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,vec2f(0.015,256.0),vec2f(0.015,max(localTMax,0.02)),local_i);
         hit_work_u32[slot_base+12u]=usedSunRad;hit_work_u32[slot_base+13u]=usedLocalRad;
       }` : ""}
       // Bit 3 (8u) = MirrorBounce, bit 4 (16u) = 4-hop sharp mirror chain, bit 5 (32u) = 2-hop glossy->mirror chain.

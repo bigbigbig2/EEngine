@@ -3,8 +3,10 @@
  * NOT a full MegaLights visibility or direct/indirect integration gate. */
 import assert from "node:assert/strict";
 import { RectAreaLight } from "../../.test-dist/light/RectAreaLight.js";
-import { setInternalAuthoredDirectionalEmitter } from "../../.test-dist/light/InternalLightRadiometry.js";
-import { LIGHT_DATABASE_READ_WGSL, RECT_AREA_LIGHT_DESCRIPTOR, GPULightCollection } from "../../.test-dist/gpu/LightDatabase.js";
+import { setInternalAuthoredDirectionalEmitter, internalAuthoredDirectionalEmitter } from "../../.test-dist/light/InternalLightRadiometry.js";
+import { LIGHT_DATABASE_READ_WGSL, RECT_AREA_LIGHT_DESCRIPTOR, GPULightCollection, packRectAreaLightRecord } from "../../.test-dist/gpu/LightDatabase.js";
+
+import { evaluateAuthoredDirectionalSky } from "../../.test-dist/material/InternalAuthoredDirectionalSky.js";
 
 const center = [-1.2,0,0], half = .9;
 const corners = [-1,1].flatMap(x=>[-1,1].map(y=>[center[0]+half*x,half*y,0]));
@@ -30,11 +32,31 @@ export async function auditAuthoredRectProposal({renderer,scene,device,rows,reqs
   const tuple=owner.activeLocalLightIds[0]; assert.equal(tuple>>>24,2,"real Rect tuple");
   const slot=tuple&0xffffff;
   assert.equal(owner.activeShadowedRectAreaLightCount,1,"genuinely shadowed proposal route");
-  const controls=[2,3,4,0].map(i=>({row:rows[i],request:reqs[i]}));
+  const controls=[2,3,4,0].map(i=>({row:rows[i],request:reqs[i],xi:[.5,.5]}));
+  const primarySource=scene.lights.elements.find(l=>internalAuthoredDirectionalEmitter(l));
+  assert.ok(primarySource,"same actual authored emitter owner");
+  const profile=internalAuthoredDirectionalEmitter(primarySource).profile;
+  const rect=packRectAreaLightRecord(primarySource);
+  const pos=controls[0].request.origin;
+  const toCenter=center.map((v,i)=>v-pos[i]);
+  const receiverN=toCenter.map(v=>v/Math.hypot(...toCenter));
+  const offCenter=Array.from({length:36},(_,i)=>[(i%6+.5)/6,(Math.floor(i/6)+.5)/6]).map((xi,i)=>{
+    const q=Array.from(rect.position,(v,k)=>v+rect.right_half[k]*(2*xi[0]-1)+rect.up_half[k]*(2*xi[1]-1));
+    const delta=q.map((v,k)=>v-pos[k]);const dist=Math.hypot(...delta);
+    const wi=delta.map(v=>v/dist),wo=wi.map(v=>-v);
+    const cosine=wo.reduce((v,x,k)=>v+x*rect.direction[k],0);
+    const area=4*Math.hypot(...rect.right_half)*Math.hypot(...rect.up_half);
+    assert.ok(cosine>0,"actual emitting half-space");
+    const pdf=dist*dist/(area*cosine);
+    const le=evaluateAuthoredDirectionalSky(profile,wo,[0,0,1],0);
+    const cosR=Math.max(0,wi.reduce((v,x,k)=>v+x*receiverN[k],0));
+    return {xi,q,wi,wo,dist,pdf,le,cosR,label:"off-center-"+i};
+  });
+  const samples=[...controls,...offCenter.map(c=>({row:null,request:{origin:pos,direction:c.wi},xi:c.xi}))];
   const source=`
 ${LIGHT_DATABASE_READ_WGSL}
 @group(0) @binding(0) var<storage,read> liveLights:array<u32>;
-struct Input { posSlot:vec4f, wo:vec4f };
+struct Input { posSlot:vec4f, wo:vec4f, xiPad:vec4f };
 struct Output { directLe:vec4f, sampledLe:vec4f, dirDist:vec4f, endpointPdf:vec4f };
 @group(0) @binding(1) var<storage,read> inputs:array<Input>;
 @group(0) @binding(2) var<storage,read_write> output:array<Output>;
@@ -44,7 +66,7 @@ struct Output { directLe:vec4f, sampledLe:vec4f, dirDist:vec4f, endpointPdf:vec4
  let rec=${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&liveLights,slot);
  let direct=authored_rect_le(&liveLights,slot,rec,i.wo.xyz);
  // Existing actual explicit area proposal at center to overlap actual world hits.
- let sample=authored_rect_sample_incident(&liveLights,slot,rec,i.posSlot.xyz,vec2f(.5));
+ let sample=authored_rect_sample_incident(&liveLights,slot,rec,i.posSlot.xyz,i.xiPad.xy);
  let area=4.0*length(rec.right_half)*length(rec.up_half);
  let cosine=dot(-sample.direction,rec.direction);
  var pdf=0.0;
@@ -56,18 +78,18 @@ struct Output { directLe:vec4f, sampledLe:vec4f, dirDist:vec4f, endpointPdf:vec4
   const buffers=[];
   const make=(label,size,usage)=>{const b=device.createBuffer({label,size,usage});buffers.push(b);return b;};
   try{
-    const input=make("actual source proposal controls",controls.length*32,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
-    const values=new Float32Array(controls.length*8);
-    for(const [i,c] of controls.entries()) values.set([...c.request.origin,slot,...c.request.direction.map(x=>-x),0],i*8);
+    const input=make("actual source proposal controls",samples.length*48,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+    const values=new Float32Array(samples.length*12);
+    for(const [i,c] of samples.entries()) values.set([...c.request.origin,slot,...c.request.direction.map(x=>-x),0,...c.xi,0,0],i*12);
     device.queue.writeBuffer(input,0,values);
-    const out=make("actual source direct sample Le",controls.length*64,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+    const out=make("actual source direct sample Le",samples.length*64,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
     const read=make("source direct readback",out.size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);
     const m=device.createShaderModule({label:"production authored Le/sample from actual renderer light collection",code:source});
     const info=await m.getCompilationInfo();assert.equal(info.messages.filter(x=>x.type==="error").length,0,JSON.stringify(info.messages.map(x=>x.message)));
     const pipe=await device.createComputePipelineAsync({layout:"auto",compute:{module:m,entryPoint:"main"}});
     const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[[0,owner.buffer_data],[1,input],[2,out]].map(([binding,buffer])=>({binding,resource:{buffer}}))});
     const enc=device.createCommandEncoder();const pass=enc.beginComputePass();
-    pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);pass.end();
+    pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(samples.length/4));pass.end();
     enc.copyBufferToBuffer(out,0,read,0,out.size);device.queue.submit([enc.finish()]);await read.mapAsync(GPUMapMode.READ);
     const f=new Float32Array(read.getMappedRange().slice(0));read.unmap();
     const records=controls.map((c,i)=>{
@@ -89,6 +111,24 @@ struct Output { directLe:vec4f, sampledLe:vec4f, dirDist:vec4f, endpointPdf:vec4
       assert.ok(Math.abs(r.nominalPackedR-r.directLe[0])>1e-3,"nominal proposal color must not replace authored radiance");
     }
     assert.notDeepEqual(records[1].directLe,records[2].directLe,"oblique directional source must vary");
-    return {ok:true,publicationRevision:owner.publicationRevision,slot,tuple,records,scope:"real renderer-published light DB + production Rect radiometry/proposal + same scene actual GiExactTrace world hit; fixture geometry, actual Classroom authored source profile; NOT full renderer integrator/visibility gate"};
+    // Thirty-six deterministic true area points, no synthetic center direction.
+    // Independent CPU directional source and analytic area-to-solid-angle PDF
+    // form the same finite quadrature; not claimed as a converged full integral.
+    const meanCpu=[0,0,0],meanGpu=[0,0,0],actualSamples=[];
+    for(const [i,c] of offCenter.entries()){
+      const a=(controls.length+i)*16,pdf=f[a+15];
+      near(pdf,c.pdf,2e-4,"off-center area PDF");
+      const actual=Array.from(f.slice(a+4,a+7));
+      for(let k=0;k<3;k++){
+        near(f[a+12+k],c.q[k],2e-4,"actual point");
+        near(f[a+8+k],c.wi[k],2e-4,"actual sampled direction");
+        near(actual[k],c.le[k],2e-4,"off-center authored Le recovered");
+        meanCpu[k]+=c.le[k]*c.cosR/c.pdf/offCenter.length;
+        meanGpu[k]+=actual[k]*c.cosR/pdf/offCenter.length;
+      }
+      actualSamples.push({xi:c.xi,position:c.q,pdfGpu:pdf,pdfCpu:c.pdf,leGpu:actual,leCpu:c.le});
+    }
+    for(let k=0;k<3;k++)near(meanGpu[k],meanCpu[k],2e-4,"finite diffuse integral sum");
+    return {ok:true,publicationRevision:owner.publicationRevision,slot,tuple,records,actualSamples,meanGpu,meanCpu,scope:"real renderer-published light DB + production Rect radiometry/proposal + same scene actual GiExactTrace world hit; fixture geometry, actual Classroom authored source profile; NOT full renderer integrator/visibility gate"};
   }finally{for(const b of buffers)b.destroy();}
 }

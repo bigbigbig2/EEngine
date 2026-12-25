@@ -1253,6 +1253,12 @@ export class FogView {
       wantAlphaResolve = false;
     }
 
+    const needsExactAuthoredVisibility = withLocalLights &&
+      localLightWork?.request.publication.hasShadowedAuthoredRadiometry === true;
+    if (needsExactAuthoredVisibility && (!wantShadowCwbvh || (hasAlphaCandidate && !wantAlphaResolve))) {
+      throw new Error("UNRESOLVED_AUTHORED_FOG_VISIBILITY: source demands exact sampled Core8/alpha, no SDF or unshadowed substitution");
+    }
+
     const key = `${withShadows ? 1 : 0}/${withLocalLights ? 1 : 0}/${withSharedShadowVolume ? 1 : 0}/${withGiCoupling ? 1 : 0}/${wantShadowCwbvh ? 1 : 0}/${wantAlphaResolve ? 1 : 0}`;
     if (
       !this.preparedInjectKeys.has(key) ||
@@ -1286,6 +1292,9 @@ export class FogView {
       wantShadowCwbvh,
       wantAlphaResolve
     ).requirePrepared();
+    if (needsExactAuthoredVisibility && shadowCwbvhProbeGroup === null) {
+      throw new Error("UNRESOLVED_AUTHORED_FOG_VISIBILITY: actual Core8 visibility binding missing");
+    }
     const integratePipe = this.getIntegratePipeline().requirePrepared();
 
     const set = this.volumeSet;

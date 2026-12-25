@@ -16,17 +16,22 @@ fn light_quadratic_smooth_factor(sample_distance_squared: f32, smooth_m2: f32) -
 // The existing GI light-grid type tag carries a one-based sparse profile
 // ordinal, limited by CPU packing to an exact integer. Zero tag bits mean
 // no profile load. Nonzero ordinals are written at the same gridData suffix.
+// Signed exact integer tag additionally records unshadowed participation.
+fn light_grid_decode_tag(type_tag:f32)->u32 {
+    return u32(select(type_tag, -1.0-type_tag, type_tag<0.0));
+}
+fn light_grid_casts_shadow(type_tag:f32)->bool { return type_tag>=0.0; }
 fn light_grid_quadratic_smooth(grid: ptr<storage, array<u32>, read>, type_tag: f32) -> f32 {
-    let tag=u32(type_tag);
+    let tag=light_grid_decode_tag(type_tag);
     let profile_id=(tag & 0x7fffffu) >> 2u;
     if (profile_id == 0u) { return 0.0; }
     if ((tag & 0x800000u) != 0u) { return bitcast<f32>((*grid)[arrayLength(grid)-profile_id+${AUTHORED_SKY_WORDS}u]); }
     return bitcast<f32>((*grid)[arrayLength(grid) - profile_id]);
 }
 
-fn light_grid_has_authored_sky(type_tag:f32)->bool{return (u32(type_tag)&0x800000u)!=0u;}
+fn light_grid_has_authored_sky(type_tag:f32)->bool{return (light_grid_decode_tag(type_tag)&0x800000u)!=0u;}
 fn light_grid_authored_sky_le(grid:ptr<storage,array<u32>,read>, type_tag:f32, wo:vec3f, emitter_direction:vec3f)->vec3f {
-    let offset=(u32(type_tag)&0x7fffffu)>>2u;
+    let offset=(light_grid_decode_tag(type_tag)&0x7fffffu)>>2u;
     let base=arrayLength(grid)-offset;
     return ee_authored_sky_le(grid,base,wo,-emitter_direction,select(1.0,0.0,dot(wo,emitter_direction)>0.0));
 }

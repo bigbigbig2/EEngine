@@ -28,11 +28,7 @@ import type { GraphicsContext } from "./GraphicsContext.js";
 import { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
 import {
   AMBIENT_FILL_UNIFORM_BYTES,
-  AMBIENT_FILL_UNIFORM_WORDS,
-  classifyRectAreaLightRole,
-  MAX_AMBIENT_FILL_LIGHTS,
-  packAmbientFillUniform,
-  type AmbientFillLightSpec
+  AMBIENT_FILL_UNIFORM_WORDS
 } from "../shaders/ambient_fill.js";
 import { LIGHT_ATTENUATION_WGSL } from "../shaders/light_attenuation.js";
 
@@ -40,6 +36,8 @@ export { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightC
 export const LIGHT_FLAG_CASTS_SHADOW = 1;
 export const LIGHT_FLAG_TWO_SIDED = 2;
 export const LIGHT_FLAG_AUTHORED_DIRECTIONAL = 4;
+/** Explicit source shadow participation, independent of the current VSM slot. */
+export const LIGHT_FLAG_SOURCE_SHADOW = 8;
 
 export type DirectionalLightRecord = {
   direction: ArrayLike<number>;
@@ -241,6 +239,15 @@ const lightIncidentChunk = CodeChunk.from(
   `
 ${LIGHT_ATTENUATION_WGSL}
 
+fn authored_light_hash(v:u32)->u32 {
+    let state=v*747796405u+2891336453u;
+    let word=((state>>((state>>28u)+4u))^state)*277803737u;
+    return (word>>22u)^word;
+}
+fn authored_light_sample_xi(pixel:vec2u,frame:u32,tuple:u32)->vec2f {
+    let h=authored_light_hash(pixel.x^authored_light_hash(pixel.y)^authored_light_hash(frame)^authored_light_hash(tuple));
+    return vec2f(f32(h>>8u),f32(authored_light_hash(h^0xa511e9b3u)>>8u))*(1.0/16777216.0);
+}
 fn authored_rect_needs_sample(light:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref})->bool{
     return (light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u)!=0u || light.quadratic_smooth>0.0;
 }
@@ -328,7 +335,13 @@ fn authored_rect_sample_incident(database:ptr<storage,array<u32>,read>,slot:u32,
  // Existing uniform area proposal, with physical source radiance on q.
  let pdf=d2/max(area*cosine,1.0e-12);
  var window=1.0;if(src.distance>0.0 && src.distance<1e18){
-  let ratio=d2/(src.distance*src.distance);let w=max(0.0,1.0-ratio*ratio);window=w*w;
+  // Rect range is a receiver-to-emitting-surface law, independent of which
+  // rectangle point the actual directional sample chose.
+  let rel=pos-src.position;
+  let u=clamp(dot(rel,src.right_half)/max(dot(src.right_half,src.right_half),1e-12),-1.0,1.0);
+  let v=clamp(dot(rel,src.up_half)/max(dot(src.up_half,src.up_half),1e-12),-1.0,1.0);
+  let dc=src.position+src.right_half*u+src.up_half*v-pos;
+  let ratio=dot(dc,dc)/(src.distance*src.distance);let w=max(0.0,1.0-ratio*ratio);window=w*w;
  }
  result.direction=wi;result.distance=d;
  result.color=authored_rect_le(database,slot,src,-wi)*(window*light_quadratic_smooth_factor(d2,src.quadratic_smooth)/pdf);
@@ -687,7 +700,7 @@ export function packPointLightRecord(light: PointLight): PointLightRecord {
     color: pointColorScratch,
     distance: light.distance,
     radius: light.radius,
-    flags: lightFlags(castsShadow),
+    flags: lightFlags(castsShadow) | (light.casts_shadow ? LIGHT_FLAG_SOURCE_SHADOW : 0),
     near_clip_distance: light.near_clip_distance,
     shadow_id: castsShadow && hasShadow(light) ? light._gpu_shadowmap_id : smooth>0?0xffffffff:0,
     quadratic_smooth: smooth,
@@ -714,7 +727,7 @@ export function packSpotLightRecord(light: SpotLight): SpotLightRecord {
     radius: light.radius,
     coneCos: Math.cos(light.angle),
     penumbraCos: Math.cos(light.angle * (1 - light.penumbra)),
-    flags: lightFlags(castsShadow),
+    flags: lightFlags(castsShadow) | (light.casts_shadow ? LIGHT_FLAG_SOURCE_SHADOW : 0),
     near_clip_distance: light.near_clip_distance,
     shadow_id: castsShadow && hasShadow(light) ? light._gpu_shadowmap_id : smooth>0?0xffffffff:0,
     quadratic_smooth: smooth,
@@ -798,10 +811,10 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
   const castsShadow = light.casts_shadow;
   const authored=internalAuthoredDirectionalEmitter(light);
   if(authored){
-    if(light.twoSided||!castsShadow||light.areaRole!=="direct")throw new Error("Authored directional rect needs the real one-sided sampled visibility route");
+    if(light.twoSided)throw new Error("Authored directional rect requires its actual one-sided geometry");
     assertAuthoredRectGeometry(light,rectPositionScratch,rectDirectionScratch,rectRightHalfScratch,rectUpHalfScratch);
   }
-  const flags = lightFlags(castsShadow) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0) | (authored ? LIGHT_FLAG_AUTHORED_DIRECTIONAL : 0);
+  const flags = lightFlags(castsShadow) | (castsShadow ? LIGHT_FLAG_SOURCE_SHADOW : 0) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0) | (authored ? LIGHT_FLAG_AUTHORED_DIRECTIONAL : 0);
   return {
     position: rectPositionScratch,
     direction: rectDirectionScratch,
@@ -828,14 +841,15 @@ export class GPULightCollection {
   private lightingRevision = 0;
   private topologyRevision = 0;
   private lastTopologySignature = "";
-  private activeAmbientFillCount = 0;
   private activeShadowedRectAreaCount = 0;
   private activeUnshadowedRectAreaCount = 0;
+  private shadowedAuthoredRadiometry = false;
+  get hasShadowedAuthoredRadiometry(): boolean { return this.shadowedAuthoredRadiometry; }
   private readonly publishingCommands = new WeakSet<GPUCommandContext>();
   get publicationRevision(): number {
     return this.lightingRevision;
   }
-  /** Increments only when active light topology/slot mapping or ambientFill partition changes (preserves ReSTIR history on intensity/position edits). */
+  /** Increments only when active light topology/slot mapping or active slot owner changes (preserves ReSTIR history on intensity/position edits). */
   get publicationTopologyRevision(): number {
     return this.topologyRevision;
   }
@@ -843,10 +857,10 @@ export class GPULightCollection {
     return this.ambientFillBuffer;
   }
   get ambientFillCount(): number {
-    return this.activeAmbientFillCount;
+    return 0;
   }
   get hasAmbientFill(): boolean {
-    return this.activeAmbientFillCount > 0;
+    return false;
   }
   get hasShadowedRectAreaLights(): boolean {
     return this.activeShadowedRectAreaCount > 0;
@@ -868,7 +882,7 @@ export class GPULightCollection {
   private readonly hasAuthoredProfileTable: boolean;
   private activeLocalIds: Uint32Array = new Uint32Array(0);
 
-  /** Staged DB local-light tuples with positive packed radiance; zero-intensity lights and folded AmbientFill planes are skipped. */
+  /** Staged DB local-light tuples with positive packed radiance; zero-intensity lights are skipped. */
   get activeLocalLightIds(): Uint32Array {
     return this.activeLocalIds;
   }
@@ -886,10 +900,12 @@ export class GPULightCollection {
       definition: this.hasAuthoredProfileTable?AUTHORED_LIGHT_DATABASE_DEFINITION:LIGHT_DATABASE_DEFINITION,
     });
     this.ambientFillBuffer = device.createBuffer({
-      label: "Lights/AmbientFill uniform (272 B)",
+      label: "Lights/retired AmbientFill neutral binding",
       size: AMBIENT_FILL_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    // Fixed legacy transparent binding is neutral; no per-frame fold or upload.
+    device.queue.writeBuffer(this.ambientFillBuffer, 0, this.ambientFillWords);
     this.authoredIbl = new GpuAuthoredEnvironment(graphics);
   }
 
@@ -954,9 +970,9 @@ export class GPULightCollection {
     const previousRevision = this.lightingRevision;
     const previousTopologyRevision = this.topologyRevision;
     const previousTopologySignature = this.lastTopologySignature;
-    const previousAmbientFillCount = this.activeAmbientFillCount;
     const previousShadowedRectAreaCount = this.activeShadowedRectAreaCount;
     const previousUnshadowedRectAreaCount = this.activeUnshadowedRectAreaCount;
+    const previousShadowedAuthoredRadiometry = this.shadowedAuthoredRadiometry;
     const previousSourceVersion = this.lastSourceVersion;
     const previousCounts = [
       this.previousPointCount,
@@ -973,9 +989,9 @@ export class GPULightCollection {
         this.lightingRevision = previousRevision;
         this.topologyRevision = previousTopologyRevision;
         this.lastTopologySignature = previousTopologySignature;
-        this.activeAmbientFillCount = previousAmbientFillCount;
         this.activeShadowedRectAreaCount = previousShadowedRectAreaCount;
         this.activeUnshadowedRectAreaCount = previousUnshadowedRectAreaCount;
+        this.shadowedAuthoredRadiometry = previousShadowedAuthoredRadiometry;
         this.lastSourceVersion = previousSourceVersion;
         [
           this.previousPointCount,
@@ -1004,7 +1020,10 @@ export class GPULightCollection {
     const activeSpotIds: number[] = [];
     const activeRectAreaIds: number[] = [];
     let shadowedRectAreaCount = 0;
-    const ambientFillEntries: AmbientFillLightSpec[] = [];
+    const pointIdentities: number[] = [];
+    const spotIdentities: number[] = [];
+    const rectIdentities: number[] = [];
+    const directionalIdentities: number[] = [];
 
     let requestedDirectionalCount = 0;
     for (const light of lights) {
@@ -1017,15 +1036,18 @@ export class GPULightCollection {
     for (const light of lights) {
       if ((light as PointLight).isPointLight === true) {
         const slot = pointCount++;
+        pointIdentities.push(light.id);
         const record = packPointLightRecord(light as PointLight);
         pointTable.set(slot, record);
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
           activePointIds.push(localLightId(slot, 0));
         }
       } else if ((light as DirectionalLight).isDirectionalLight === true) {
+        directionalIdentities.push(light.id);
         directionalTable.set(directionalCount++, packDirectionalLightRecord(light as DirectionalLight));
       } else if ((light as SpotLight).isSpotLight === true) {
         const slot = spotCount++;
+        spotIdentities.push(light.id);
         const record = packSpotLightRecord(light as SpotLight);
         spotTable.set(slot, record);
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
@@ -1035,33 +1057,10 @@ export class GPULightCollection {
         const rectLight = light as RectAreaLight;
         const record = packRectAreaLightRecord(rectLight);
         const hasRadiance = record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0;
-        const role = classifyRectAreaLightRole({
-          areaRole: rectLight.areaRole ?? "auto",
-          castsShadow: (record.flags & LIGHT_FLAG_CASTS_SHADOW) !== 0,
-          distance: record.distance,
-          width: rectLight.width,
-          height: rectLight.height,
-        });
-        if (role === "ambientFill" && ambientFillEntries.length < MAX_AMBIENT_FILL_LIGHTS) {
-          if (hasRadiance) {
-            const rx = record.right_half[0]!;
-            const ry = record.right_half[1]!;
-            const rz = record.right_half[2]!;
-            const hw = Math.hypot(rx, ry, rz) || 1e-4;
-            const hh = Math.hypot(record.up_half[0]!, record.up_half[1]!, record.up_half[2]!) || 1e-4;
-            ambientFillEntries.push({
-              position: [record.position[0]!, record.position[1]!, record.position[2]!],
-              direction: [record.direction[0]!, record.direction[1]!, record.direction[2]!],
-              rightUnit: [rx / hw, ry / hw, rz / hw],
-              halfWidth: hw,
-              halfHeight: hh,
-              radiance: [record.color[0]!, record.color[1]!, record.color[2]!],
-              twoSided: (record.flags & LIGHT_FLAG_TWO_SIDED) !== 0,
-            });
-          }
-          continue;
-        }
+        // A Rect has one physical record independent of role, rank and other lights.
+        // The old first-four analytical fold changed both model and participation.
         const slot = rectAreaCount++;
+        rectIdentities.push(light.id);
         const authored=internalAuthoredDirectionalEmitter(rectLight);
         if(authored){
           if(!authoredTable)throw new Error("Authored emitter must be admitted before creation of its actual light database");
@@ -1092,13 +1091,16 @@ export class GPULightCollection {
       nextActiveIds[rectOffset + i] = activeRectAreaIds[i]!;
     }
     this.activeLocalIds = nextActiveIds;
-    this.activeAmbientFillCount = ambientFillEntries.length;
+    this.shadowedAuthoredRadiometry = lights.some(l => l.casts_shadow &&
+      (internalQuadraticSmooth(l)>0 || internalAuthoredDirectionalEmitter(l)!==undefined));
     this.activeShadowedRectAreaCount = shadowedRectAreaCount;
     this.activeUnshadowedRectAreaCount = activeRectAreaIds.length - shadowedRectAreaCount;
-    packAmbientFillUniform(ambientFillEntries, this.ambientFillWords);
-    this.device.queue.writeBuffer(this.ambientFillBuffer, 0, this.ambientFillWords);
 
-    const nextTopologySig = `${pointCount}:${spotCount}:${rectAreaCount}:${directionalCount}:${ambientFillEntries.length}:${nextActiveIds.join(",")}`;
+    // Slots are the GPU addressing ABI, not stable scene identities. A same-count
+    // replacement or same-kind reorder invalidates reservoirs carrying old slots.
+    // An edit to one existing light retains the slot owner and temporal revision.
+    const nextTopologySig = [pointIdentities, spotIdentities, rectIdentities,
+      directionalIdentities, nextActiveIds].map(ids => ids.join(",")).join(":");
     if (nextTopologySig !== this.lastTopologySignature) {
       this.lastTopologySignature = nextTopologySig;
       this.topologyRevision = (this.topologyRevision + 1) >>> 0;

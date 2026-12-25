@@ -66,6 +66,7 @@ export function localLightPublication(lights: GPULightCollection): LocalLightPub
   return {
     buffer: lights.buffer_data,
     revision: lights.publicationRevision,
+    hasShadowedAuthoredRadiometry: lights.hasShadowedAuthoredRadiometry,
     ids,
     currentRevision: () => lights.publicationRevision
   };
@@ -74,6 +75,8 @@ export function localLightPublication(lights: GPULightCollection): LocalLightPub
 export interface LocalLightPublication {
   readonly buffer: GPUBuffer;
   readonly revision: number;
+  /** Actual staged authored sources that require a true visibility route. */
+  readonly hasShadowedAuthoredRadiometry?: boolean;
   /** Exact staged-or-active DB slots; no old filtered list. */
   readonly ids: Uint32Array;
   readonly currentRevision: () => number;

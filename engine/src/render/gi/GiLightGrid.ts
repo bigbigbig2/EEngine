@@ -1,5 +1,5 @@
 import type { AuthoredDirectionalSky } from "../../material/InternalAuthoredDirectionalSky.js";
-import type { GPULightCollection } from "../../gpu/LightDatabase.js";
+import { type GPULightCollection, packDirectionalLightRecord, packPointLightRecord, packSpotLightRecord, packRectAreaLightRecord } from "../../gpu/LightDatabase.js";
 import { internalQuadraticSmooth, assertInternalLightRadiometryInput,internalAuthoredDirectionalEmitter } from "../../light/InternalLightRadiometry.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
@@ -55,6 +55,8 @@ export interface GiLightCpuRecord {
   readonly coneCos: number;
   readonly penumbraCos: number;
   readonly radius: number;
+  /** Source participation: false is an explicit authored unshadowed light. */
+  readonly castsShadow?: boolean;
   readonly quadraticSmooth?: number;
   readonly authoredSky?: AuthoredDirectionalSky;
   /** Unit right axis for GI_LIGHT_TYPE_RECT_AREA (up = cross(spotDir, rectRight)). */
@@ -159,6 +161,9 @@ export function giBuildLightGridCpu(
     } else {
       recordData[o + 3] = l.type;
     }
+    // Signed integer tag preserves the full positive profile address. -1
+    // denotes unshadowed Point without requiring a second buffer or -0.
+    if (l.castsShadow === false) recordData[o + 3] = -1 - recordData[o + 3]!;
     recordData[o + 4] = l.colorIntensity[0];
     recordData[o + 5] = l.colorIntensity[1];
     recordData[o + 6] = l.colorIntensity[2];
@@ -395,32 +400,25 @@ function lightAabb(l: GiLightCpuRecord, smoothMotion = false): GiDirtyBox | null
 }
 
 function sameLightRecord(a: GiLightCpuRecord, b: GiLightCpuRecord): boolean {
-  const ar = a.rectRight ?? [1, 0, 0];
-  const br = b.rectRight ?? [1, 0, 0];
-  return (
-    a.type === b.type &&
-    (a.quadraticSmooth ?? 0) === (b.quadraticSmooth ?? 0) &&
-    a.authoredSky?.key===b.authoredSky?.key &&
-    Math.abs(a.posOrDir[0] - b.posOrDir[0]) <= 1e-4 &&
-    Math.abs(a.posOrDir[1] - b.posOrDir[1]) <= 1e-4 &&
-    Math.abs(a.posOrDir[2] - b.posOrDir[2]) <= 1e-4 &&
-    Math.abs(a.colorIntensity[0] - b.colorIntensity[0]) <= 1e-4 &&
-    Math.abs(a.colorIntensity[1] - b.colorIntensity[1]) <= 1e-4 &&
-    Math.abs(a.colorIntensity[2] - b.colorIntensity[2]) <= 1e-4 &&
-    Math.abs(a.range - b.range) <= 1e-4 &&
-    Math.abs((a.radius ?? 0) - (b.radius ?? 0)) <= 1e-4 &&
-    Math.abs(a.spotDir[0] - b.spotDir[0]) <= 1e-4 &&
-    Math.abs(a.spotDir[1] - b.spotDir[1]) <= 1e-4 &&
-    Math.abs(a.spotDir[2] - b.spotDir[2]) <= 1e-4 &&
-    Math.abs(a.coneCos - b.coneCos) <= 1e-4 &&
-    Math.abs(a.penumbraCos - b.penumbraCos) <= 1e-4 &&
-    Math.abs((a.rectHalfW ?? 0) - (b.rectHalfW ?? 0)) <= 1e-4 &&
-    Math.abs((a.rectHalfH ?? 0) - (b.rectHalfH ?? 0)) <= 1e-4 &&
+  // Compare the values actually represented by the GPU record, not a per-update
+  // epsilon. Small authored edits must not disappear forever as snapshots advance.
+  const same = (x: number, y: number) => Math.fround(x) === Math.fround(y);
+  const same3 = (x: readonly number[], y: readonly number[]) => x.every((v, i) => same(v, y[i]!));
+  return a.type === b.type &&
+    (a.castsShadow !== false) === (b.castsShadow !== false) &&
+    same(a.quadraticSmooth ?? 0, b.quadraticSmooth ?? 0) &&
+    a.authoredSky?.key === b.authoredSky?.key &&
+    same3(a.posOrDir, b.posOrDir) &&
+    same3(a.colorIntensity, b.colorIntensity) &&
+    same(a.range, b.range) &&
+    same(a.radius ?? 0, b.radius ?? 0) &&
+    same3(a.spotDir, b.spotDir) &&
+    same(a.coneCos, b.coneCos) &&
+    same(a.penumbraCos, b.penumbraCos) &&
+    same(a.rectHalfW ?? 0, b.rectHalfW ?? 0) &&
+    same(a.rectHalfH ?? 0, b.rectHalfH ?? 0) &&
     Boolean(a.twoSided) === Boolean(b.twoSided) &&
-    Math.abs(ar[0] - br[0]) <= 1e-4 &&
-    Math.abs(ar[1] - br[1]) <= 1e-4 &&
-    Math.abs(ar[2] - br[2]) <= 1e-4
-  );
+    same3(a.rectRight ?? [1, 0, 0], b.rectRight ?? [1, 0, 0]);
 }
 
 /**
@@ -458,8 +456,10 @@ export function giDiffLightSnapshots(
       const newLum = lum709(l.colorIntensity[0], l.colorIntensity[1], l.colorIntensity[2]);
       const maxLum = Math.max(oldLum, newLum, 1e-4);
       const maxRange = Math.max(old.range, l.range, 1e-4);
-      if ((old.quadraticSmooth ?? 0) !== (l.quadraticSmooth ?? 0) || old.authoredSky?.key!==l.authoredSky?.key ||
-          Math.abs(newLum - oldLum) > 0.25 * maxLum || Math.abs(l.range - old.range) > 0.25 * maxRange) {
+      const changedColor = l.colorIntensity.some((v, i) =>
+        Math.abs(v - old.colorIntensity[i]!) > 0.25 * Math.max(Math.abs(v), Math.abs(old.colorIntensity[i]!), 1e-8));
+      if (old.type !== l.type || (old.castsShadow !== false) !== (l.castsShadow !== false) || (old.quadraticSmooth ?? 0) !== (l.quadraticSmooth ?? 0) || old.authoredSky?.key!==l.authoredSky?.key ||
+          changedColor || Math.abs(newLum - oldLum) > 0.25 * maxLum || Math.abs(l.range - old.range) > 0.25 * maxRange) {
         hadStep = true;
         lightHadStep = true;
       }
@@ -514,175 +514,68 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
     return [];
   }
   const out: GiLightCpuRecord[] = [];
-  let fallbackId = 1;
+  const triple = (v: ArrayLike<number>): [number, number, number] => [v[0]!, v[1]!, v[2]!];
+  const physicalRange = (x: number): number => Number.isFinite(x) && x > 0 && x < 1e18 ? x : 0;
   for (const el of lights.source.elements) {
     assertInternalLightRadiometryInput(el);
     const quadraticSmooth = internalQuadraticSmooth(el);
-    const authoredSky=internalAuthoredDirectionalEmitter(el)?.profile;
-    const id = typeof (el as { id?: number }).id === "number" ? (el as { id: number }).id : fallbackId++;
-    const intensity = Math.max(0, Number((el as { intensity?: number }).intensity ?? 1));
-    const col = (el as { color?: { r: number; g: number; b: number } }).color ?? { r: 1, g: 1, b: 1 };
-    const colLum = lum709(col.r, col.g, col.b);
-    if (colLum <= 1e-6 || intensity <= 1e-6) {
-      continue;
-    }
-    const scale = captureAmortizationOff("revert.gi-cache-local-light") ? intensity / colLum : intensity;
-    const ci: [number, number, number] = [col.r * scale, col.g * scale, col.b * scale];
-    const lum = lum709(ci[0], ci[1], ci[2]);
-    if (lum <= 1e-6) {
-      continue;
-    }
+    const authoredSky = internalAuthoredDirectionalEmitter(el)?.profile;
+    // Match the actual Node3D source identity and packed radiance. Slot/rank is
+    // a per-publication addressing decision, never a GI history owner.
+    const id = el.id;
+    const intensity = el.intensity;
+    const col = el.color;
+    const scale = captureAmortizationOff("revert.gi-cache-local-light") && lum709(col.r, col.g, col.b) > 0
+      ? intensity / lum709(col.r, col.g, col.b) : intensity;
+    const ci: [number, number, number] = [Math.fround(col.r * scale), Math.fround(col.g * scale), Math.fround(col.b * scale)];
+    if (!ci.some(v => v > 0)) continue;
+    const lum = lum709(...ci);
 
     if ((el as PointLight).isPointLight === true) {
-      const p = el as PointLight;
-      const pos = typeof p.getWorldPosition === "function" ? p.getWorldPosition() : p.position;
-      const range = Math.max(0, Number(p.distance ?? 0));
-      const radius = Math.max(0, Number((p as { radius?: number }).radius ?? 0));
+      const r = packPointLightRecord(el as PointLight);
+      const range = physicalRange(r.distance);
+      const radius = Math.max(0, Number(r.radius));
       out.push({
-        id,
-        type: GI_LIGHT_TYPE_POINT,
-        posOrDir: [pos.x, pos.y, pos.z],
-        colorIntensity: ci,
-        quadraticSmooth,
-        range,
-        spotDir: [0, -1, 0],
-        coneCos: -1,
-        penumbraCos: -1,
-        radius,
+        id, type: GI_LIGHT_TYPE_POINT, posOrDir: triple(r.position),
+        colorIntensity: ci, quadraticSmooth, castsShadow: el.casts_shadow, range, spotDir: [0, -1, 0],
+        coneCos: -1, penumbraCos: -1, radius,
         importance: lum * Math.max(range + radius, 1),
       });
     } else if ((el as SpotLight).isSpotLight === true) {
-      const s = el as SpotLight;
-      const wm = s.worldMatrix;
-      const pos = typeof s.getWorldPosition === "function" ? s.getWorldPosition() : s.position;
-      // Match LightDatabase.ts (`packSpotLightRecord`: `light.forward` = normalized +Z column of worldMatrix).
-      const fwd = (s as { forward?: { x: number; y: number; z: number } }).forward;
-      let dx = wm ? wm[8]! : (fwd?.x ?? 0);
-      let dy = wm ? wm[9]! : (fwd?.y ?? -1);
-      let dz = wm ? wm[10]! : (fwd?.z ?? 0);
-      const dLen = Math.hypot(dx, dy, dz);
-      if (dLen > 1e-6) {
-        dx /= dLen;
-        dy /= dLen;
-        dz /= dLen;
-      } else {
-        dx = 0;
-        dy = -1;
-        dz = 0;
-      }
-      const range = Math.max(0, Number(s.distance ?? 0));
-      const radius = Math.max(0, Number((s as { radius?: number }).radius ?? 0));
-      const angle = Number((s as { angle?: number }).angle ?? Math.PI / 4);
-      const penumbra = Number((s as { penumbra?: number }).penumbra ?? 0);
-      const coneCos = Math.cos(angle);
-      const penumbraCos = Math.cos(angle * (1 - Math.max(0, Math.min(1, penumbra))));
+      const r = packSpotLightRecord(el as SpotLight);
+      const range = physicalRange(r.distance);
+      const radius = Math.max(0, Number(r.radius));
       out.push({
-        id,
-        type: GI_LIGHT_TYPE_SPOT,
-        posOrDir: [pos.x, pos.y, pos.z],
-        colorIntensity: ci,
-        quadraticSmooth,
-        range,
-        spotDir: [dx, dy, dz],
-        coneCos,
-        penumbraCos,
-        radius,
+        id, type: GI_LIGHT_TYPE_SPOT, posOrDir: triple(r.position),
+        colorIntensity: ci, quadraticSmooth, castsShadow: el.casts_shadow, range, spotDir: triple(r.direction),
+        coneCos: r.coneCos, penumbraCos: r.penumbraCos, radius,
         importance: lum * Math.max(range + radius, 1),
       });
     } else if ((el as RectAreaLight).isRectAreaLight === true) {
-      const r = el as RectAreaLight;
-      const wm = r.worldMatrix;
-      const px = wm ? wm[12]! : r.position.x;
-      const py = wm ? wm[13]! : r.position.y;
-      const pz = wm ? wm[14]! : r.position.z;
-      let dx = wm ? wm[8]! : 0;
-      let dy = wm ? wm[9]! : -1;
-      let dz = wm ? wm[10]! : 0;
-      const dLen = Math.hypot(dx, dy, dz);
-      if (dLen > 1e-6) {
-        dx /= dLen;
-        dy /= dLen;
-        dz /= dLen;
-      } else {
-        dx = 0;
-        dy = -1;
-        dz = 0;
-      }
-      let rx = wm ? wm[0]! : 1;
-      let ry = wm ? wm[1]! : 0;
-      let rz = wm ? wm[2]! : 0;
-      const rDotD = rx * dx + ry * dy + rz * dz;
-      rx -= dx * rDotD;
-      ry -= dy * rDotD;
-      rz -= dz * rDotD;
-      let rLen = Math.hypot(rx, ry, rz);
-      if (rLen <= 1e-6) {
-        if (Math.abs(dx) < 0.9) {
-          rx = 1 - dx * dx;
-          ry = -dx * dy;
-          rz = -dx * dz;
-        } else {
-          rx = -dy * dx;
-          ry = 1 - dy * dy;
-          rz = -dy * dz;
-        }
-        rLen = Math.hypot(rx, ry, rz) || 1;
-      }
-      rx /= rLen;
-      ry /= rLen;
-      rz /= rLen;
-      const rawDist = Number(r.distance ?? 0);
-      const range = !Number.isFinite(rawDist) || rawDist <= 0 || rawDist >= 1e18 ? 0 : rawDist;
-      const halfW = Math.max(1e-4, Number(r.width ?? 1) * 0.5);
-      const halfH = Math.max(1e-4, Number(r.height ?? 1) * 0.5);
+      const light = el as RectAreaLight;
+      const r = packRectAreaLightRecord(light);
+      // Grid schema stores flux, unlike the direct database's L=Phi/(pi*A*sides).
+      // All grid consumers convert it with the SAME canonical emitter area and side.
+      const right = triple(r.right_half);
+      const halfW = Math.max(1e-4, Math.hypot(...right));
+      const halfH = Math.max(1e-4, Math.hypot(...triple(r.up_half)));
+      const range = physicalRange(r.distance);
       const radius = Math.hypot(halfW, halfH);
       out.push({
-        id,
-        type: GI_LIGHT_TYPE_RECT_AREA,
-        posOrDir: [px, py, pz],
-        colorIntensity: ci,
-        quadraticSmooth,
-        ...(authoredSky?{authoredSky}:{}),
-        range,
-        spotDir: [dx, dy, dz],
-        coneCos: 0,
-        penumbraCos: 0,
-        radius,
-        rectRight: [rx, ry, rz],
-        rectHalfW: halfW,
-        rectHalfH: halfH,
-        twoSided: Boolean(r.twoSided),
+        id, type: GI_LIGHT_TYPE_RECT_AREA, posOrDir: triple(r.position),
+        colorIntensity: ci, quadraticSmooth, castsShadow: el.casts_shadow, ...(authoredSky ? { authoredSky } : {}),
+        range, spotDir: triple(r.direction), coneCos: 0, penumbraCos: 0, radius,
+        rectRight: right.map(v => v / halfW) as [number, number, number],
+        rectHalfW: halfW, rectHalfH: halfH, twoSided: light.twoSided,
         importance: lum * Math.max(range > 0 ? range + radius : 25, 1),
       });
     } else if ((el as DirectionalLight).isDirectionalLight === true) {
-      const d = el as DirectionalLight;
-      const wm = d.worldMatrix;
-      const fwd = (d as { forward?: { x: number; y: number; z: number } }).forward;
-      let dx = wm ? wm[8]! : (fwd?.x ?? 0);
-      let dy = wm ? wm[9]! : (fwd?.y ?? -1);
-      let dz = wm ? wm[10]! : (fwd?.z ?? 0);
-      const dLen = Math.hypot(dx, dy, dz);
-      if (dLen > 1e-6) {
-        dx /= dLen;
-        dy /= dLen;
-        dz /= dLen;
-      } else {
-        dx = 0;
-        dy = -1;
-        dz = 0;
-      }
+      const r = packDirectionalLightRecord(el as DirectionalLight);
       out.push({
-        id,
-        type: GI_LIGHT_TYPE_DIRECTIONAL,
-        posOrDir: [-dx, -dy, -dz],
-        colorIntensity: ci,
-        quadraticSmooth,
-        range: 0,
-        spotDir: [0, -1, 0],
-        coneCos: -1,
-        penumbraCos: -1,
-        radius: 0,
-        importance: lum * 100,
+        id, type: GI_LIGHT_TYPE_DIRECTIONAL,
+        posOrDir: triple(r.direction).map(v => -v) as [number, number, number],
+        colorIntensity: ci, quadraticSmooth, castsShadow: false, range: 0, spotDir: [0, -1, 0],
+        coneCos: -1, penumbraCos: -1, radius: 0, importance: lum * 100,
       });
     }
   }

@@ -6,6 +6,7 @@ import { localLightId } from "../../.test-dist/gpu/GpuLocalLightWorkAbi.js";
 import {
   LIGHT_FLAG_CASTS_SHADOW,
   LIGHT_FLAG_TWO_SIDED,
+  LIGHT_FLAG_SOURCE_SHADOW,
   RECT_AREA_LIGHT_DESCRIPTOR,
   packRectAreaLightRecord,
 } from "../../.test-dist/gpu/LightDatabase.js";
@@ -88,7 +89,7 @@ test("packRectAreaLightRecord produces orthonormal axes and exact Lambertian rad
   // Two-sided surface radiance = Phi / (2 * pi * 36)
   const expectedRadiance = 6500 / (2 * Math.PI * 36);
   assert.ok(Math.abs(rec.color[0] - expectedRadiance) < 1e-3);
-  assert.equal(rec.flags, LIGHT_FLAG_CASTS_SHADOW | LIGHT_FLAG_TWO_SIDED);
+  assert.equal(rec.flags, LIGHT_FLAG_CASTS_SHADOW | LIGHT_FLAG_TWO_SIDED | LIGHT_FLAG_SOURCE_SHADOW);
   assert.equal(rec.shadow_id, 3);
 });
 
@@ -141,7 +142,9 @@ test("volumetric fog local-light kernel fuses RectAreaLight area floor with fini
   assert.match(wgsl, /l_min_dist2\s*=\s*max\(0\.04,\s*area\s*\*\s*0\.25\)/);
   assert.match(wgsl, /dist2\s*\+\s*max\(cell_r\s*\*\s*cell_r,\s*l_min_dist2\)/);
   assert.match(wgsl, /l_cutoff\s*<\s*1e18/);
-  assert.match(wgsl, /mix\(FOG_INV_4PI,\s*fog_hg_phase\(local_g/);
+  assert.match(wgsl, /let phase = fog_hg_phase\(local_g, dot\(view_dir, l_dir_to\)\)/);
+  assert.match(wgsl, /authored_rect_sample_incident/);
+  assert.match(wgsl, /if\(!casts_shadow\)\{return unshadowed;\}/);
 });
 
 test("LTC GGX LUT uses 16 KiB 32x32x2 rgba16float pre-inverted texture_2d_array with hardware filtering", () => {

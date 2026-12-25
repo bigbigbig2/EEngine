@@ -19,12 +19,8 @@ export class RectAreaLight extends Light {
   distance = RECT_AREA_DEFAULT_DISTANCE;
   /** When false (default), emits only into the +forward (+Z) half-space. */
   twoSided = false;
-  /**
-   * Architectural routing role (Wave 5.1):
-   * - `"auto"` (default): folds shadowless unbounded macro bounce planes (`min(w,h) >= 16m && area >= 400m²`) into `AmbientFillUniform`.
-   * - `"direct"`: always stays in direct clustered LTC/ReSTIR lighting.
-   * - `"ambientFill"`: requests analytical folding into Pass 2B `AmbientFillUniform` (max 4; excess overflows to direct).
-   */
+  /** Compatibility authoring hint. R3 uses one physical Rect light path
+   * regardless of role; no first-four fold or rank-dependent illumination. */
   areaRole: RectAreaLightRole = "auto";
 
   override copy(other: RectAreaLight): void {

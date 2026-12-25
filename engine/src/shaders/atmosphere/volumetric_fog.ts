@@ -17,6 +17,7 @@ import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../../gpu
 import {
   LIGHT_DATABASE_READ_CHUNK,
   LIGHT_FLAG_TWO_SIDED,
+  LIGHT_FLAG_SOURCE_SHADOW,
   POINT_LIGHT_DESCRIPTOR,
   RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR,
@@ -753,8 +754,19 @@ fn fog_eval_local_light(
   var l_radius = 0.0;
   var l_atten = 1.0;
   var l_min_dist2 = 0.04;
+  var casts_shadow=false;
+  var sampled=false;
+  var incident:GpuPrimitiveTypeTable;
+
   if (kind == 0u) {
     let l = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
+    casts_shadow=(l.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u;
+    if(l.quadratic_smooth>0.0) {
+      let sample_key=bitcast<vec3u>(sample_world);
+      let xi=authored_light_sample_xi(sample_key.xy, fog.control_and_counts.z ^ sample_key.z, tuple);
+      incident=authored_point_sample_incident(l,sample_world,xi);
+      sampled=true;
+    }
     l_pos = l.position;
     l_color = l.color;
     l_cutoff = l.distance;
@@ -762,6 +774,13 @@ fn fog_eval_local_light(
     l_min_dist2 = max(0.04, l_radius * l_radius);
   } else if (kind == 1u) {
     let l = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
+    casts_shadow=(l.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u;
+    if(l.quadratic_smooth>0.0) {
+      let sample_key=bitcast<vec3u>(sample_world);
+      let xi=authored_light_sample_xi(sample_key.xy, fog.control_and_counts.z ^ sample_key.z, tuple);
+      incident=authored_spot_sample_incident(l,sample_world,xi);
+      sampled=true;
+    }
     l_pos = l.position;
     l_color = l.color;
     l_cutoff = l.distance;
@@ -773,6 +792,13 @@ fn fog_eval_local_light(
     l_atten = light_get_spot_attenuation(l.coneCos, l.penumbraCos, cos_spot);
   } else {
     let l = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
+    casts_shadow=(l.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u;
+    if(authored_rect_needs_sample(l)) {
+      let sample_key=bitcast<vec3u>(sample_world);
+      let xi=authored_light_sample_xi(sample_key.xy, fog.control_and_counts.z ^ sample_key.z, tuple);
+      incident=authored_rect_sample_incident(&light_database,slot,l,sample_world,xi);
+      sampled=true;
+    }
     let to_sample = sample_world - l.position;
     let rx = max(dot(l.right_half, l.right_half), 1e-8);
     let ry = max(dot(l.up_half, l.up_half), 1e-8);
@@ -789,6 +815,15 @@ fn fog_eval_local_light(
     let two_sided = (l.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
     l_atten = select(max(raw_cos, 0.0), abs(raw_cos), two_sided);
   }
+  if(sampled) {
+    // Incident already contains the authored source radiance, sample-specific
+    // Smooth/range and 1/pdf_omega. Retain that sampled point for phase and
+    // visibility, and never multiply another inverse-square or area term.
+    if(!any(incident.color>vec3f(0.0)) || incident.distance<=0.0){return vec3f(0.0);}
+    l_pos=sample_world+incident.direction*incident.distance;
+    l_color=incident.color;
+    l_cutoff=0.0;l_radius=0.0;l_atten=1.0;
+  }
   let delta = l_pos - sample_world;
   let dist2 = dot(delta, delta);
   let has_cutoff = l_cutoff > 0.0 && l_cutoff < 1e18;
@@ -799,8 +834,8 @@ fn fog_eval_local_light(
   if (l_atten <= 1e-5) {
     return vec3f(0.0);
   }
-  let dist = sqrt(max(dist2, 1e-4));
-  let l_dir_to = delta / dist;
+  let dist = select(sqrt(max(dist2, 1e-4)),incident.distance,sampled);
+  let l_dir_to = select(delta / dist,incident.direction,sampled);
   var range_window = 1.0;
   if (has_cutoff) {
     let surface_dist = max(0.0, dist - l_radius);
@@ -812,8 +847,8 @@ fn fog_eval_local_light(
   // Physical finite-froxel softening kernel (bounded by actual light radius & half froxel Z-thickness)
   // + distance-regularized physical Henyey-Greenstein phase + exact light-to-froxel Beer-Lambert transmittance.
   let cell_r = max(froxel_dz * 0.5, max(l_radius, 0.16));
-  let falloff = range_window / (dist2 + max(cell_r * cell_r, l_min_dist2));
-  if (falloff * l_atten <= 2.0e-4) {
+  let falloff = select(range_window / (dist2 + max(cell_r * cell_r, l_min_dist2)),1.0,sampled);
+  if (!sampled && falloff * l_atten <= 2.0e-4) {
     return vec3f(0.0);
   }
   let local_g = clamp(effective_g, -0.78, 0.78) * smoothstep(0.15, 0.9, dist);
@@ -826,26 +861,30 @@ fn fog_eval_local_light(
     let mean_scat = dot(scattering, vec3f(0.33333334));
     let albedo_vol = clamp(mean_scat / max(mean_extinction, 1e-6), 0.0, 1.0);
     let tau_ms = 1.0 - exp(-min(mean_extinction * min(dist + 2.5, 10.0), 8.0));
-    let ms_falloff = range_window / (dist2 + 2.25);
+    let ms_falloff = select(range_window / (dist2 + 2.25),1.0,sampled);
     unshadowed += scattering * l_color * (albedo_vol * tau_ms * ms_falloff * l_atten * FOG_INV_4PI * ms_enable);
   }
   let peak_unshadowed = max(unshadowed.r, max(unshadowed.g, unshadowed.b));
-  if (peak_unshadowed <= 2.5e-4) {
+  if (!sampled && peak_unshadowed <= 2.5e-4) {
     return vec3f(0.0);
   }
+  if(!casts_shadow){return unshadowed;}
   ${
     withGiCoupling
-      ? "var local_vis = 1.0; if (tuple == wg_oct_l0_tuple[oct_idx]) { local_vis = wg_oct_l0_vis[oct_idx]; } else if (peak_unshadowed > 2.0e-3) { local_vis = fog_sdf_local_shadow(sample_world, l_pos, 4u); }"
+      ? "if(sampled){*visibility_pending=true;return vec3f(0.0);} var local_vis = 1.0; if (tuple == wg_oct_l0_tuple[oct_idx]) { local_vis = wg_oct_l0_vis[oct_idx]; } else if (peak_unshadowed > 2.0e-3) { local_vis = fog_sdf_local_shadow(sample_world, l_pos, 4u); }"
       : useAlphaResolve
         ? `var local_vis = 1.0;
-  if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && dist > 0.14) {
-    let t_loc = max(dist - max(l_radius, 0.06), 0.07);
-    let loc_q = rfr_trace_with_alpha_candidate(sample_world, l_dir_to, 0.06, t_loc, 3u, 0xffffffffu, false, true, true, lid, vec3u(0u));
+  if (sampled || ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && dist > 0.14)) {
+    // Volume receiver has no surface self hit; sample route keeps the
+    // open source endpoint with only the numerical 0.1 mm interval offset.
+    let start_loc=select(0.06,0.0001,sampled);
+    let t_loc = select(max(dist - max(l_radius, 0.06), 0.07),max(dist-0.0001,0.0001),sampled);
+    let loc_q = rfr_trace_with_alpha_candidate(sample_world, l_dir_to, start_loc, t_loc, 3u, 0xffffffffu, false, true, true, lid, vec3u(0u));
     if (loc_q.status == RFR_QUERY_MISS) {
       local_vis = 1.0;
     } else if (loc_q.status == RFR_QUERY_ALPHA) {
       local_vis = 0.0;
-      if (!fog_alpha_push_ray(sample_world, 0.06, l_dir_to, t_loc, unshadowed, fog_alpha_head)) {
+      if (!fog_alpha_push_ray(sample_world, start_loc, l_dir_to, t_loc, unshadowed, fog_alpha_head)) {
         *fog_alpha_overflow = true;
       }
     } else {
@@ -857,13 +896,16 @@ fn fog_eval_local_light(
   }`
         : useShadowCwbvh
           ? `var local_vis = 1.0;
-  if ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && dist > 0.14) {
-    let t_loc = max(dist - max(l_radius, 0.06), 0.07);
-    let loc_q = rfr_trace_with_alpha_candidate(sample_world, l_dir_to, 0.06, t_loc, 3u, 0xffffffffu, false, true, true, lid, vec3u(0u));
+  if (sampled || ((fog.control_and_counts.x & FOG_FLAG_REVERT_GI_OFF_BIT) == 0u && dist > 0.14)) {
+    // Volume receiver has no surface self hit; sample route keeps the
+    // open source endpoint with only the numerical 0.1 mm interval offset.
+    let start_loc=select(0.06,0.0001,sampled);
+    let t_loc = select(max(dist - max(l_radius, 0.06), 0.07),max(dist-0.0001,0.0001),sampled);
+    let loc_q = rfr_trace_with_alpha_candidate(sample_world, l_dir_to, start_loc, t_loc, 3u, 0xffffffffu, false, true, true, lid, vec3u(0u));
     local_vis = select(0.0, 1.0, loc_q.status == RFR_QUERY_MISS);
     if loc_q.status==RFR_QUERY_UNRESOLVED||loc_q.status==RFR_QUERY_ALPHA {*visibility_pending=true;}
   }`
-          : "let local_vis = 1.0;"
+          : "if(sampled){*visibility_pending=true;return vec3f(0.0);} let local_vis = 1.0;"
   }
   return unshadowed * local_vis;
 }`

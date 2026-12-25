@@ -45,26 +45,10 @@ export function classifyRectAreaLightRole(params: {
   readonly width: number;
   readonly height: number;
 }): "direct" | "ambientFill" {
-  if (params.areaRole === "direct") {
-    return "direct";
-  }
-  if (params.areaRole === "ambientFill") {
-    return "ambientFill";
-  }
-  const hasFiniteCutoff =
-    Number.isFinite(params.distance) &&
-    params.distance > 0 &&
-    params.distance < AMBIENT_FILL_FINITE_DISTANCE_LIMIT;
-  const w = Math.max(0, params.width);
-  const h = Math.max(0, params.height);
-  if (
-    !params.castsShadow &&
-    !hasFiniteCutoff &&
-    Math.min(w, h) >= AMBIENT_FILL_MIN_EXTENT_M &&
-    w * h >= AMBIENT_FILL_MIN_AREA_M2
-  ) {
-    return "ambientFill";
-  }
+  // Historical role remains accepted as an authoring hint; it must not alter
+  // physical participation or select an approximate different integration model.
+  // All Rects enter the ordinary light database; any future cache is an equivalent
+  // consumer optimization and cannot partition the source by rank.
   return "direct";
 }
 

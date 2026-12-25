@@ -212,7 +212,7 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
   const renderer = new Renderer({
     autoExposure: false,
     fixedExposure: 1,
-    enablePhysicalEnvironment: false,
+    enablePhysicalEnvironment: opts.enablePhysicalEnvironment ?? false,
     enableVsm: opts.enableVsm ?? false
   });
   const canvas = new OffscreenCanvas(W, H);
@@ -372,6 +372,61 @@ function makeBlackMat() {
   m.metallic_factor = 0.0;
   m.roughness_factor = 0.95;
   return m;
+}
+
+/** R3.01b production witness. One real reflected receiver, one weak light,
+ * explicit solar owner, disjoint blockers; no unrelated material matrix. */
+export async function runR301WeakLightGpuOracle() {
+  const h=await createOracleHarness(128,96,{enablePhysicalEnvironment:true,enableVsm:false});
+  const scene=new Scene();
+  scene.lights.environment=makeConstantEnv([0,0,0]);
+  scene.physical_environment.setSource("authored");
+  scene.physical_environment.setSkyLuminanceScale(0);
+  const sunDir=[0.6,0,-0.8], strong=[24,24,24];
+  scene.physical_environment.setSun(sunDir,strong);
+  scene.physical_environment.setSolarEnabled(false);
+  const add=(size,material,pos)=>{
+    const mesh=Mesh.from(new BoxGeometry(...size),material);
+    mesh.position.set(...pos);mesh.updateMatrices();scene.add(mesh);return mesh;
+  };
+  const mirror=add([10,8,.2],makeMirrorMat(),[0,0,-.1]);mirror.castShadow=false;
+  const targetMat=new StandardMaterial();
+  targetMat.base_color_factor.set(.8,.8,.8,1);targetMat.metallic_factor=0;targetMat.roughness_factor=.9;
+  add([4,3,.2],targetMat,[0,0,6.1]);
+  // Solar and point rays are disjoint from the mirror-target sight line.
+  const solarBlock=add([1.4,2.5,.24],makeBlackMat(),[1.5,0,4.0]);
+  const localBlock=add([.8,2,.2],makeBlackMat(),[-8,0,5.0]);
+  const pt=new PointLight();pt.color.set(1,1,1);pt.position.set(-1.5,0,4.0);
+  pt.distance=12;pt.radius=0;pt.intensity=.4;pt.casts_shadow=true;pt.updateMatrices();scene.add(pt);
+  const camera=new PerspectiveCamera({fovDegrees:45,aspect:128/96,near:.1,far:100});
+  camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();
+  const capture=async label=>{
+    const settled=await h.waitWorldReady(scene,camera,120);
+    await h.tick(scene,camera,6);
+    const route=h.getRoute(),passes=h.getPasses();
+    check(passes.includes("Refl/HitLight")&&route?.shadow&&route.materials, label+": missing actual HitLight world route");
+    const roi=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54);
+    return {label,settled,route,passes,luma:luma709(roi.mean),rgb:roi.mean,count:roi.count};
+  };
+  try {
+    armCaptureOverrides(["revert.p1-hl-indirect","revert.p1-hl-emissive"]);
+    const weakOnly=await capture("weak-only");
+    scene.physical_environment.setSolarEnabled(true);
+    const blockedSun=await capture("strong-sun-occluded-weak-visible");
+    localBlock.position.set(-.75,0,5.0);localBlock.updateMatrices();
+    const bothBlocked=await capture("both-occluded");
+    localBlock.position.set(-8,0,5.0);localBlock.updateMatrices();
+    solarBlock.position.set(8,0,4.0);solarBlock.updateMatrices();
+    const sunOpen=await capture("strong-sun-open-control");
+    const records=[weakOnly,blockedSun,bothBlocked,sunOpen];
+    check(weakOnly.luma>1e-4,"weak-only true receiver not lit");
+    check(sunOpen.luma>weakOnly.luma*80,"actual uncensored solar/local radiance ratio does not cross retired 1.5% threshold");
+    check(bothBlocked.luma<weakOnly.luma*.20,"both-blocked negative does not prove occlusion");
+    check(blockedSun.luma>weakOnly.luma*.75 && blockedSun.luma<weakOnly.luma*1.25,
+      "blocked bright solar proposal erased or contaminated visible weak source");
+    check(!h.errors.length,JSON.stringify(h.errors));
+    return {passed:true,records,scope:"Actual production mirror HitLight receiver: weak-local only, bright sun blocked, both blocked, bright sun open. Existing exact ray route."};
+  } finally {clearCaptureOverrides();await h.dispose([scene]);}
 }
 
 export async function runReflectionHitMaterialSmokeGpuOracle() {

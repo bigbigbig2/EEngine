@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
 import { RectAreaLight } from "../../.test-dist/light/RectAreaLight.js";
-import { GPULightCollection } from "../../.test-dist/gpu/LightDatabase.js";
+import { GPULightCollection, packRectAreaLightRecord } from "../../.test-dist/gpu/LightDatabase.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
+import { giExtractLightRecords, giDiffLightSnapshots, giBuildLightGridCpu } from "../../.test-dist/render/gi/GiLightGrid.js";
 import {
   AMBIENT_FILL_UNIFORM_BYTES,
-  MAX_AMBIENT_FILL_LIGHTS,
   classifyRectAreaLightRole,
   evaluateAmbientFillFormFactorCpu,
   packAmbientFillUniform
@@ -167,10 +167,10 @@ function createFakeGraphics() {
   };
 }
 
-test("classifyRectAreaLightRole enforces physical auto thresholds and explicit overrides", () => {
+test("R3 authored role never changes physical source participation", () => {
   assert.equal(
     classifyRectAreaLightRole({ areaRole: "auto", castsShadow: false, distance: 0, width: 74, height: 60 }),
-    "ambientFill"
+    "direct"
   );
   assert.equal(
     classifyRectAreaLightRole({ areaRole: "auto", castsShadow: false, distance: 20, width: 2.4, height: 7.8 }),
@@ -191,18 +191,18 @@ test("classifyRectAreaLightRole enforces physical auto thresholds and explicit o
     classifyRectAreaLightRole({ areaRole: "auto", castsShadow: false, distance: 0, width: 4, height: 4 }),
     "direct"
   );
-  // Explicit overrides always win.
+  // Explicit role is only an authoring hint; finite cutoff must stay intact.
   assert.equal(
     classifyRectAreaLightRole({ areaRole: "direct", castsShadow: false, distance: 0, width: 74, height: 60 }),
     "direct"
   );
   assert.equal(
     classifyRectAreaLightRole({ areaRole: "ambientFill", castsShadow: false, distance: 20, width: 2, height: 2 }),
-    "ambientFill"
+    "direct"
   );
 });
 
-test("Warehouse 14-light fixture auto-folds 2 macro bounce rects, leaves 12 direct, and preserves topology revision on value edits", () => {
+test("Warehouse 14-light fixture retains all sources and preserves topology revision only for value edits", () => {
   const { graphics, command } = createFakeGraphics();
   const scene = new Scene();
   const collection = scene.lights;
@@ -236,9 +236,9 @@ test("Warehouse 14-light fixture auto-folds 2 macro bounce rects, leaves 12 dire
   const gpuLights = new GPULightCollection(graphics, collection);
   gpuLights.build(command);
 
-  assert.equal(gpuLights.ambientFillCount, 2);
-  assert.equal(gpuLights.hasAmbientFill, true);
-  assert.equal(gpuLights.activeLocalLightIds.length, 12);
+  assert.equal(gpuLights.ambientFillCount, 0);
+  assert.equal(gpuLights.hasAmbientFill, false);
+  assert.equal(gpuLights.activeLocalLightIds.length, 14);
   assert.equal(gpuLights.ambientFillUniform.size, AMBIENT_FILL_UNIFORM_BYTES);
   const revAfterInitial = gpuLights.publicationTopologyRevision;
   assert.ok(revAfterInitial >= 1);
@@ -257,13 +257,33 @@ test("Warehouse 14-light fixture auto-folds 2 macro bounce rects, leaves 12 dire
   extra.intensity = 100;
   scene.add(extra);
   gpuLights.build(command);
-  assert.equal(gpuLights.activeLocalLightIds.length, 13);
+  assert.equal(gpuLights.activeLocalLightIds.length, 15);
   assert.equal(gpuLights.publicationTopologyRevision, revAfterInitial + 1);
 
+  const beforeSwap = gpuLights.publicationTopologyRevision;
+  scene.remove(highbays[0]);
+  const replacement = new RectAreaLight();
+  replacement.width=2.4; replacement.height=7.8; replacement.distance=20; replacement.intensity=220;
+  scene.add(replacement);
+  gpuLights.build(command);
+  assert.equal(gpuLights.activeLocalLightIds.length, 15);
+  assert.equal(gpuLights.publicationTopologyRevision, beforeSwap+1, "same count, different slot owners invalidate history");
+  assert.notEqual(highbays[0].id, replacement.id);
+  const beforeReorder=gpuLights.publicationTopologyRevision;
+  scene.remove(highbays[1]); scene.add(highbays[1]);
+  gpuLights.build(command);
+  assert.equal(gpuLights.publicationTopologyRevision, beforeReorder+1, "reorder must not reuse another source's reservoir");
+  // Strength/position edits use the existing publicationRevision path.
+  const beforeEdit=gpuLights.publicationTopologyRevision;
+  const beforePublication=gpuLights.publicationRevision;
+  replacement.intensity=222;
+  gpuLights.build(command);
+  assert.equal(gpuLights.publicationTopologyRevision,beforeEdit);
+  assert.equal(gpuLights.publicationRevision,beforePublication+1);
   gpuLights.destroy();
 });
 
-test("AmbientFill overflow (> 4 macro bounce lights) safely spills excess back to direct local queue", () => {
+test("R3 fourth/fifth/sixth rects retain identical physical route and GI radiometry", () => {
   const { graphics, command } = createFakeGraphics();
   const scene = new Scene();
   const collection = scene.lights;
@@ -271,7 +291,10 @@ test("AmbientFill overflow (> 4 macro bounce lights) safely spills excess back t
     const l = new RectAreaLight();
     l.width = 50;
     l.height = 50;
-    l.distance = 0;
+    l.distance = i===4 ? 50 : 0;
+    l.areaRole = i===4 ? "ambientFill" : "auto";
+    l.casts_shadow = i===5;
+    l.twoSided = i===4;
     l.intensity = 1 + i;
     l.position.set(0, 10 + i, 0);
     scene.add(l);
@@ -279,8 +302,27 @@ test("AmbientFill overflow (> 4 macro bounce lights) safely spills excess back t
   const gpuLights = new GPULightCollection(graphics, collection);
   gpuLights.build(command);
 
-  assert.equal(gpuLights.ambientFillCount, MAX_AMBIENT_FILL_LIGHTS);
-  assert.equal(gpuLights.activeLocalLightIds.length, 6 - MAX_AMBIENT_FILL_LIGHTS);
+  assert.equal(gpuLights.ambientFillCount, 0);
+  assert.equal(gpuLights.activeLocalLightIds.length, 6);
+  const src=collection.elements;
+  const records=giExtractLightRecords(gpuLights);
+  const packed=giBuildLightGridCpu(records,[0,0,0],3);
+  assert.equal(records.length,6);
+  for(let i=0;i<6;i++){
+    const rec=records[i], l=src[i], direct=packRectAreaLightRecord(l);
+    const sides=l.twoSided?2:1;
+    const reconstructedL=rec.colorIntensity[0]/(Math.PI*sides*4*rec.rectHalfW*rec.rectHalfH);
+    assert.ok(Math.abs(reconstructedL-direct.color[0])<1e-7);
+    assert.equal(rec.id,l.id);
+    assert.equal(rec.range,l.distance);
+    assert.equal(rec.castsShadow,l.casts_shadow);
+    assert.equal(packed.recordData[i*16+3],l.casts_shadow?3:-4);
+  }
+  const before=records;
+  src[4].intensity+=0.00001;
+  const after=giExtractLightRecords(gpuLights);
+  const delta=giDiffLightSnapshots(before,after);
+  assert.ok(delta.fullReset||delta.dirtyBoxes.length>0, "A representable small edit cannot vanish on successive snapshots");
   gpuLights.destroy();
 });
 

@@ -28,6 +28,7 @@ import { AMBIENT_FILL_WGSL } from "../ambient_fill.js";
 import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
   LIGHT_FLAG_TWO_SIDED,
+  LIGHT_FLAG_SOURCE_SHADOW,
   POINT_LIGHT_DESCRIPTOR,
   RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
@@ -563,12 +564,20 @@ fn separate_accumulate_light(
   refl_n: vec3f,
   refl_dir: vec3f,
   want_diff: bool,
+  sample_pixel: vec2u,
   reflected: ptr<function, ReflectedLight>
 ) {
   let slot = tuple & 0xffffffu;
   let kind = tuple >> 24u;
   if (kind == 2u) {
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    if (authored_rect_needs_sample(source) && (source.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)==0u) {
+      // Source explicitly unshadowed; use the real solid-angle PDF/Le of the
+      // selected emitter point, not the representative rectangle/center law.
+      let incident=authored_rect_sample_incident(&node,slot,source,geometry.position,authored_light_sample_xi(sample_pixel,shading_view.frame_index,tuple));
+      re_direct_physical(incident,geometry,material,reflected);
+      return;
+    }
     if (!(separate_luma(source.color) > 0.0)) { return; }
     let two_sided = (source.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
     let to_point = geometry.position - source.position;
@@ -650,9 +659,19 @@ fn separate_accumulate_light(
   var incident: GpuPrimitiveTypeTable;
   if (kind == 0u) {
     let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    if (source.quadratic_smooth>0.0 && (source.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)==0u) {
+      incident=authored_point_sample_incident(source,geometry.position,authored_light_sample_xi(sample_pixel,shading_view.frame_index,tuple));
+      re_direct_physical(incident,geometry,material,reflected);
+      return;
+    }
     incident = get_point_light_info(source, geometry.position);
   } else {
     let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    if (source.quadratic_smooth>0.0 && (source.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)==0u) {
+      incident=authored_spot_sample_incident(source,geometry.position,authored_light_sample_xi(sample_pixel,shading_view.frame_index,tuple));
+      re_direct_physical(incident,geometry,material,reflected);
+      return;
+    }
     incident = get_spot_light_info(source, geometry.position);
   }
   if (!(separate_luma(incident.color) > 0.0)) { return; }
@@ -763,7 +782,7 @@ fn separate_translucency_direct(
       }
       if (!dup) {
         var step_light: ReflectedLight;
-        separate_accumulate_light(tuple, geometry, material, occlusion, refl_n, refl_dir, want_diff, &step_light);
+        separate_accumulate_light(tuple, geometry, material, occlusion, refl_n, refl_dir, want_diff, px_u, &step_light);
         let stratum_w = f32(n_s);
         reflected.diffuse += step_light.diffuse * stratum_w;
         reflected.specular += step_light.specular * stratum_w;
