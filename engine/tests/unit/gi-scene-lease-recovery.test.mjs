@@ -136,6 +136,45 @@ test("World lease trusts exact ordinal/product/lifetime source proof when journa
   assert.deepEqual(trailing.proofs,[]);assert.deepEqual(trailing.why(),{valid:false,refreshes:0,tlases:0,begins:0});
 });
 
+test("stale published world generation preserves bounded budget retry ladder until the actual target changes", () => {
+  const {device}=createMockDevice();
+  const scene={queryBindingsReadable:()=>true};
+  const product={publicationActive:true,productTableSlot:3,productGeneration:4};
+  const input={world:{},products:[product],window:{center:[0,0,0],half:10},trailingTransactions:false};
+  const lease=new GiSceneLease(device,scene,undefined,()=>undefined);
+  lease.current={
+    serial:1,tier:"coarse",domain:{low:[-64,-64,-64],high:[64,64,64]},
+    source:{isCurrent:()=>false,refreshInPlace:()=>false},query:{leasesValid:true},
+    products:[product],leases:[{productTableSlot:3,productGeneration:4}]
+  };
+  const attempts=[];
+  lease.begin=(_command,_input,tier,reason,bytes)=>{
+    attempts.push({tier,reason,step:lease.fineErrorIndex});
+    const pending={
+      tier,reason,window:input.window,queryBytes:bytes,fineErrorIndex:lease.fineErrorIndex,
+      source:{count:1,destroy(){}},products:[product],
+      sets:[{product,set:{retire(){}}}],
+      cuts:[{pages:[0],assets:[],clusters:[],primitiveCount:bytes}],selectedErrors:[0],
+      requested:[true],building:false,abandoned:false
+    };
+    lease.pending=pending;
+    if(tier==="fine")lease.tryBuild(pending); // actual aggregate budget overflow; no page admission
+  };
+  for(let frame=0;frame<5;frame++)lease.frame(createMockCommand(),frame,input);
+  assert.deepEqual(attempts,[
+    {tier:"fine",reason:"refresh",step:0},
+    {tier:"fine",reason:"refresh",step:1},
+    {tier:"fine",reason:"refresh",step:2},
+    {tier:"fine",reason:"refresh",step:3},
+    {tier:"coarse",reason:"refresh",step:4}
+  ]);
+  assert.equal(lease.current.source.isCurrent(),false,"old generation must remain ineligible");
+  // The pending candidate is abandoned after a real product generation change.
+  lease.pending=null;product.productGeneration=5;
+  lease.frame(createMockCommand(),5,input);
+  assert.deepEqual(attempts.at(-1),{tier:"fine",reason:"refresh",step:0});
+});
+
 test("GiSceneLease tryBuild never deadlocks pending.building on transient candidate-state or retirement races", () => {
   const requeued = [];
   let available = false;

@@ -166,6 +166,10 @@ export class GiSceneLease {
   private failure: unknown;
   private fineErrorIndex = 0;
   private coarseSufficient = false;
+  // A stale published generation may span many replacement attempts. Its bounded
+  // budget retry ladder belongs to the recovery target, not to each frame.
+  private recoveringGeneration: GiSceneGeneration | null = null;
+  private recoveryProducts: readonly { product: VirtualGeometryResidency; generation: number; slot: number }[] = [];
   private lastQueryBytes = 0;
   private readonly retiring = new Set<Promise<void>>();
   private readonly accountingOwner: string;
@@ -319,13 +323,28 @@ export class GiSceneLease {
         this.pending.products.some((p, idx) => p !== input.products[idx]);
       if (pendingProductsMismatch || input.products.length === 0) {
         this.abandon(this.pending);
+        this.resetCutRecovery();
       }
     }
-    if ((stale || productMismatch) && this.current !== null) {
-      // Scene content or product set changed (including shrinking from an overflowed/huge domain):
-      // reset fine-cut step-down state so smaller valid domains recover full fine quality.
-      this.fineErrorIndex = 0;
-      this.coarseSufficient = false;
+    if (stale && this.current !== null) {
+      const newTarget =
+        this.recoveringGeneration !== this.current ||
+        this.recoveryProducts.length !== input.products.length ||
+        this.recoveryProducts.some(({ product, generation, slot }, index) =>
+          product !== input.products[index] ||
+          generation !== product.productGeneration ||
+          slot !== product.productTableSlot
+        );
+      if (newTarget) {
+        this.resetCutRecovery();
+        this.recoveringGeneration = this.current;
+        this.recoveryProducts = input.products.map((product) => ({
+          product, generation: product.productGeneration, slot: product.productTableSlot
+        }));
+      }
+    } else {
+      this.recoveringGeneration = null;
+      this.recoveryProducts = [];
     }
     const needsFineUpgrade =
       this.current !== null &&
@@ -359,6 +378,9 @@ export class GiSceneLease {
         )
       ) {
         this.abandon(pending);
+        // The actual candidate source changed structurally. Its next replacement
+        // gets a fresh fine budget ladder; a budget-only retry never comes here.
+        this.resetCutRecovery();
         return;
       }
     }
@@ -615,6 +637,11 @@ export class GiSceneLease {
         this.failure = error;
       }
     );
+  }
+
+  private resetCutRecovery(): void {
+    this.fineErrorIndex = 0;
+    this.coarseSufficient = false;
   }
 
   private stepDownFineCut(pending: Pending): boolean {
