@@ -1,0 +1,34 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import {createAuthoredDirectionalSky} from "../../.test-dist/material/InternalAuthoredDirectionalSky.js";
+import {packAuthoredMaterialProfiles,attachAuthoredMaterialProfile,authoredMaterialProfileForOptics,AUTHORED_MATERIAL_PROFILE_WORDS} from "../../.test-dist/gpu/GpuAuthoredMaterialProfile.js";
+import {packSolidGlassParams,SOLID_GLASS_PARAMS_BYTES} from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
+const fixture=JSON.parse(readFileSync(new URL("../fixtures/r030-authored-sky-source.json",import.meta.url),"utf8"));
+const profile=createAuthoredDirectionalSky(fixture.profile);
+test("sparse actual authored ray source only, exact material slot and optics handle identity",()=>{
+ assert.equal(packAuthoredMaterialProfiles([{materialSlot:7}]).byteLength,0);
+ const words=packAuthoredMaterialProfiles([{materialSlot:7,authoredSky:profile},{materialSlot:21},{materialSlot:91,authoredSky:profile}]);
+ assert.equal(words.length,2*AUTHORED_MATERIAL_PROFILE_WORDS);
+ assert.equal(words[0],7);assert.equal(words[AUTHORED_MATERIAL_PROFILE_WORDS],91);
+ const f=new Float32Array(words.buffer);
+ assert.deepEqual([...f.slice(1,AUTHORED_MATERIAL_PROFILE_WORDS)],profile.words.map(Math.fround));
+ assert.throws(()=>packAuthoredMaterialProfiles([{materialSlot:7,authoredSky:profile},{materialSlot:7,authoredSky:profile}]),/identity/);
+ const optics={},other={},packed={size:words.byteLength};
+ attachAuthoredMaterialProfile(optics,packed);
+ assert.equal(authoredMaterialProfileForOptics(optics),packed);
+ assert.equal(authoredMaterialProfileForOptics(other),null);
+ assert.throws(()=>attachAuthoredMaterialProfile(optics,packed),/owner/);
+});
+test("Glass authored punctual input retains true radius/cutoff and isolated nested mask within old 464B",()=>{
+ const matrix=new Float32Array(16);
+ const common={inverseViewProjection:matrix,viewProjection:matrix,cameraPosition:[0,0,0],preExposure:1,sunDirection:[0,1,0],sunActive:false,sunIrradiance:[0,0,0],hasCwbvh:true,width:1,height:1,hasFog:false,hasSharedShadow:false,skyScale:0,nestedColsMask:0xf1234567};
+ const base={position:[1,2,3],range:0,colorIntensity:[1,1,1],isSpot:false,direction:[0,1,0],cosOuter:-1,invCosRange:1,castsShadow:true,radius:0};
+ const data=packSolidGlassParams({...common,punctualLights:[{...base,smoothM2:1},{...base,smoothM2:.005,radius:.18},{...base}]});
+ assert.equal(data.byteLength,SOLID_GLASS_PARAMS_BYTES);assert.equal(data.byteLength,464);
+ const f=new Float32Array(data),u=new Uint32Array(data);
+ assert.equal(f[51],0);assert.equal(f[62],1);assert.equal(f[63],0);
+ assert.equal(f[78],Math.fround(.005));assert.equal(f[79],Math.fround(.18));assert.equal(f[94],0);assert.equal(f[95],Math.fround(.01));
+ assert.equal(u[114],0xf1234567);
+ assert.throws(()=>packSolidGlassParams({...common,punctualLights:[{...base,smoothM2:-1}]}),/smooth/);
+});

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { RectAreaLight } from "../../.test-dist/light/RectAreaLight.js";
 import {
-  internalQuadraticSmooth, setInternalLightRadiometry, assertInternalLightRadiometryReady
+  internalQuadraticSmooth, setInternalLightRadiometry, assertInternalLightRadiometryReady, assertInternalLightRadiometryInput
 } from "../../.test-dist/light/InternalLightRadiometry.js";
 import {
   POINT_LIGHT_RECORD_TYPE, RECT_AREA_LIGHT_RECORD_TYPE, SPOT_LIGHT_RECORD_TYPE, packPointLightRecord,
@@ -24,6 +24,12 @@ test("private authored falloff is copied exactly, defaults unchanged, and cannot
   assert.equal(packPointLightRecord(b).quadratic_smooth, 1);
   assert.throws(() => assertInternalLightRadiometryReady(a), /UNRESOLVED_QUADRATIC_SMOOTH/);
   assert.throws(() => assertInternalLightRadiometryReady(b), /UNRESOLVED_QUADRATIC_SMOOTH/);
+  const sampleDemand={opaqueLocal:"megaLightsV2",forwardOrTransparency:false,fogLocal:false};
+  assert.doesNotThrow(()=>assertInternalLightRadiometryInput(b));
+  assert.doesNotThrow(()=>assertInternalLightRadiometryReady(b,sampleDemand));
+  assert.throws(()=>assertInternalLightRadiometryReady(b,{...sampleDemand,opaqueLocal:"direct"}),/UNRESOLVED_QUADRATIC_SMOOTH/);
+  assert.throws(()=>assertInternalLightRadiometryReady(b,{...sampleDemand,forwardOrTransparency:true}),/UNRESOLVED_QUADRATIC_SMOOTH/);
+  assert.throws(()=>assertInternalLightRadiometryReady(b,{...sampleDemand,fogLocal:true}),/UNRESOLVED_QUADRATIC_SMOOTH/);
   setInternalLightRadiometry(r, { kind: "quadratic-smooth", smooth: 0.005 });
   assert.equal(packRectAreaLightRecord(r).quadratic_smooth, Math.fround(0.005));
   assert.throws(() => assertInternalLightRadiometryReady(r), /UNRESOLVED_QUADRATIC_SMOOTH/);

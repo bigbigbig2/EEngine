@@ -31,7 +31,6 @@ import { Sampler2D } from "../../engine/src/texture/Sampler2D.ts";
 import { encodeFloat16 } from "../../engine/src/core/Float16.ts";
 import { decodeRgbe } from "../../engine/src/loaders/rgbe.ts";
 import { sourceCamera, sourceLighting, sourceFrame, type BlenderSceneMeta, type Vec3 } from "./source-input.ts";
-import { StandardMaterial } from "../../engine/src/material/StandardMaterial.ts";
 import { configureAuthoredPortalMaterial } from "../../engine/src/material/InternalAuthoredPortalMaterial.ts";
 import { planAuthoredPortals,bindAuthoredPortalProduct } from "./authored-portal-plan.ts";
 import { setInternalAuthoredDirectionalEmitter, setInternalLightRadiometry } from "../../engine/src/light/InternalLightRadiometry.ts";
@@ -581,13 +580,17 @@ async function start(): Promise<void> {
   }
   meta = (await infoRes.json()) as BlenderSceneMeta;
   if (meta.sceneId !== sceneSpec.id) throw new Error("Blender scene identity mismatch");
+  let portalMaterials: ReturnType<typeof bindAuthoredPortalProduct> | undefined;
+  let portalRelease: ReturnType<typeof loadAssetRelease> | undefined;
   if (meta.directionalPortalProfiles?.length || meta.sourceIssues?.some(x => x.startsWith("material-face-dependent-emission-unresolved:"))) {
-    const plan = planAuthoredPortals(meta.directionalPortalProfiles ?? []);
-    // Build the exact source input; do not attach or render a partially admitted C.
-    const materials = plan.variants.map(v => {
-      const material = new StandardMaterial(); material.name=v.exportMaterial;
-      configureAuthoredPortalMaterial(material,v.profile,v.cameraVisible); return material;
-    });
+    if (!meta.directionalPortalProfiles?.length || !meta.authoredPortalBinding)
+      throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: missing authenticated source/product binding");
+    const plan = planAuthoredPortals(meta.directionalPortalProfiles);
+    const variantNames = new Set(plan.variants.map(v=>v.exportMaterial));
+    const unresolvedPrefix="material-face-dependent-emission-unresolved:";
+    if (meta.sourceIssues?.some(x=>x.startsWith(unresolvedPrefix)&&!variantNames.has(x.slice(unresolvedPrefix.length))))
+      throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: unknown source face-dependent material");
+    // Existing sampled Rect proposal for each authenticated source rectangle.
     const proposals = plan.rects.map(p => {
       const light=new RectAreaLight();light.name=p.identity;light.width=p.width;light.height=p.height;
       light.position.set(...p.position);orientNodePlusZ(light,p.direction,p.right);
@@ -595,25 +598,14 @@ async function start(): Promise<void> {
       setInternalAuthoredDirectionalEmitter(light,{profile:p.profile,geometryIdentity:p.identity,corners:p.corners,authoredNormal:p.normal});
       return light;
     });
-    let bindingStatus="unverified cooked material mapping";
-    if (meta.authoredPortalBinding) {
-      const source=await loadAssetRelease(new URL("cooked/release.json",assetBase).href,abort.signal);
-      try {
-        if(source.product.source.sha256!==meta.cook?.source?.sha256)throw new Error("Authored portal release source mismatch");
-        const mapping=bindAuthoredPortalProduct(plan,meta.authoredPortalBinding,{releaseId:source.release.root.releaseId,
-          sourceSha256:source.product.source.sha256,materialId:source.product.material});
-        const slots=[...mapping.keys()];
-        const cookedMaterials=await source.loadMaterials(slots,abort.signal);
-        // Same callback body for eventual attachment. The actual cooked material
-        // instance is configured now, by the compiler's authenticated slot.
-        cookedMaterials.forEach((m,i)=>{
-          const v=mapping.get(slots[i]!)!;
-          configureAuthoredPortalMaterial(m,v.profile,v.cameraVisible);
-        });
-        bindingStatus="actual cooked material slots configured; awaiting complete transport";
-      } finally {await source.close();}
-    }
-    throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: "+materials.length+" exact source material variants / "+proposals.length+" actual Rect proposals built; "+bindingStatus+". Refusing partial GI/direct transport.");
+    portalRelease=loadAssetRelease(new URL("cooked/release.json",assetBase).href,abort.signal);
+    const source = await portalRelease;
+    try {
+      if(source.product.source.sha256!==meta.cook?.source?.sha256)throw new Error("Authored portal release source mismatch");
+      portalMaterials=bindAuthoredPortalProduct(plan,meta.authoredPortalBinding,{releaseId:source.release.root.releaseId,
+        sourceSha256:source.product.source.sha256,materialId:source.product.material});
+      for (const proposal of proposals) scene.add(proposal);
+    } catch (error) { await source.close(); throw error; }
   }
   await applyBlenderSceneLighting(meta, assetBase);
 
@@ -623,7 +615,12 @@ async function start(): Promise<void> {
     new URL("cooked/", assetBase).href,
     abort.signal,
     setPhase,
-    RESOURCE_BUDGET.geometryCapacityBytes
+    RESOURCE_BUDGET.geometryCapacityBytes,
+    portalMaterials && ((materials,slot) => {
+      const variant=slot===undefined?undefined:portalMaterials!.get(slot);
+      if(variant) for(const material of materials) configureAuthoredPortalMaterial(material,variant.profile,variant.cameraVisible);
+    }),
+    undefined,undefined,undefined,undefined,portalRelease
   );
   if (closing) return;
 

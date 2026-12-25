@@ -16,7 +16,7 @@ import { StructType } from "../core/WgslStruct.js";
 import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { DirectionalLight } from "../light/DirectionalLight.js";
 import type { Light } from "../light/Light.js";
-import { internalQuadraticSmooth, assertInternalLightRadiometryReady, internalAuthoredDirectionalEmitter, assertAuthoredRectGeometry } from "../light/InternalLightRadiometry.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryInput, internalAuthoredDirectionalEmitter, assertAuthoredRectGeometry } from "../light/InternalLightRadiometry.js";
 import type { PointLight } from "../light/PointLight.js";
 import type { RectAreaLight } from "../light/RectAreaLight.js";
 import type { SpotLight } from "../light/SpotLight.js";
@@ -944,7 +944,7 @@ export class GPULightCollection {
     // Directional authored shadows remain owned by Physical Sun VSM;
     // Point and Spot shadow IDs are owned and assigned by LocalVsmDirector.
     for (const light of this.source.elements) {
-      assertInternalLightRadiometryReady(light);
+      assertInternalLightRadiometryInput(light);
       if (hasShadow(light) && (light as DirectionalLight).isDirectionalLight) {
         throw new Error(
           `Unsupported authored shadow reference for ${light.type}: ${light._gpu_shadowmap_id}`,

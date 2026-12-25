@@ -2234,6 +2234,7 @@ export class GpuNativeMaterialScene {
         : 0;
       sources.push({
         materialSlot: source.materialSlot,
+        ...(source.graph.authoredSky ? {authoredSky:source.graph.authoredSky}:{}),
         sides: mp.sides,
         program,
         parameters,

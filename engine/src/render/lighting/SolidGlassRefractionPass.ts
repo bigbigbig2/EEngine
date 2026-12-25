@@ -1,3 +1,4 @@
+import { authoredMaterialProfileForOptics } from "../../gpu/GpuAuthoredMaterialProfile.js";
 /**
  * M5 Solid & Thin-Walled Glass Multi-Interface Refraction Pass (`Transparency/SolidGlassRefract`, Scope 386).
  *
@@ -985,10 +986,12 @@ export class SolidGlassRefractionPass {
     }
     const maxStorage = this.device.limits.maxStorageBuffersPerShaderStage;
     const lightingTerms = input.transmissionTermsBuffer != null;
+    const hasAuthoredRayMaterial=authoredMaterialProfileForOptics(input.shadowOpticsBuffer)!==null;
     const withCwbvh =
       input.shadowQuery != null &&
       input.shadowQuery.shadowInlineReady &&
       maxStorage >= 5;
+    if(hasAuthoredRayMaterial&&!withCwbvh)return false;
     const withFog = input.fog != null;
     const minSharcStorage = (withCwbvh ? 2 : 1) + 1 + 4 + (lightingTerms ? 1 : 0);
     const hasSharcData = withCwbvh && input.sharc != null && maxStorage >= minSharcStorage;
@@ -1184,6 +1187,7 @@ export class SolidGlassRefractionPass {
         this.retireAlphaContinuation(false);
       }
 
+      if(hasAuthoredRayMaterial&&alphaContinuationToRun===null)return false;
       if (alphaContinuationToRun === null) {
         traceG1 = input.shadowQuery!.encodeInlineCore8ShadowGroup(input.command, traceEntry.g1Layout, shadowOpts);
         if (traceG1 === null) {

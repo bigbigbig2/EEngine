@@ -69,15 +69,37 @@ export function copyInternalLightRadiometry(target: Light, source: Light): void 
   else smoothByLight.set(target, smooth);
 }
 
-/**
- * Sample receivers already have an exact distance; current integrated LTC,
- * finite-sphere/representative-point, forward and fog paths do not all do so.
- * Until the full demanded routing is proven, a non-zero authored law is
- * explicitly unresolved at the existing light publication boundary.
+/** Validate the private representation separately from admitting its consumers.
+ * Record publication must not discard a valid non-zero source coefficient.
  */
-export function assertInternalLightRadiometryReady(light: Light): void {
-  if (internalQuadraticSmooth(light) > 0) {
-    throw new Error("UNRESOLVED_QUADRATIC_SMOOTH: " + light.name +
-      " requires complete exact-distance light integral routing; refusing to publish a simplified light");
+export function assertInternalLightRadiometryInput(light: Light): void {
+  if (internalQuadraticSmooth(light) === 0 && !internalAuthoredDirectionalEmitter(light)) return;
+  const kind = light as Light & {isPointLight?:boolean;isSpotLight?:boolean;isRectAreaLight?:boolean;
+      distance?:number;areaRole?:string};
+  if (!(kind.isPointLight || kind.isSpotLight || kind.isRectAreaLight) ||
+      !Number.isFinite(light.radius) || light.radius < 0 ||
+      !Number.isFinite(kind.distance) || Number(kind.distance) < 0 ||
+      (internalAuthoredDirectionalEmitter(light) && !kind.isRectAreaLight)) {
+    throw new Error("INVALID_AUTHORED_LIGHT_INPUT: " + light.name);
+  }
+}
+export interface AuthoredLightConsumerDemand {
+  readonly opaqueLocal: "none" | "direct" | "megaLightsV2";
+  readonly forwardOrTransparency: boolean;
+  readonly fogLocal: boolean;
+}
+/** Consumer qualification, not a proof of the existing integrator's accuracy.
+ * Never admit an authored input into a deterministic center/LTC, OIT, or fog
+ * path that would silently erase its actual distance/directional law.
+ */
+export function assertInternalLightRadiometryReady(light: Light, demand?:AuthoredLightConsumerDemand): void {
+  const smooth = internalQuadraticSmooth(light), directional = internalAuthoredDirectionalEmitter(light);
+  if (smooth === 0 && !directional) return;
+  assertInternalLightRadiometryInput(light);
+  const rect=light as Light & {isRectAreaLight?:boolean;areaRole?:string};
+  if (!demand || demand.opaqueLocal === "direct" || demand.forwardOrTransparency || demand.fogLocal ||
+      (rect.isRectAreaLight && (!light.casts_shadow || rect.areaRole === "ambientFill"))) {
+    throw new Error((smooth>0?"UNRESOLVED_QUADRATIC_SMOOTH: ":"UNRESOLVED_DIRECTIONAL_EMISSION: ") + light.name +
+      " has a demanded consumer without its actual radiance/distance sample");
   }
 }

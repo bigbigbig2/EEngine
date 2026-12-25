@@ -27,6 +27,8 @@
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
 import { GI_CORE8_ALPHA_FLAGS } from "../gi/gi_core8_alpha.js";
 import { GLASS_ALPHA_ABI_WGSL, GLASS_ALPHA_TRACE_BINDINGS_WGSL } from "./glass_alpha_resume.js";
+import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
+import { AUTHORED_MATERIAL_PROFILE_WORDS } from "../../gpu/GpuAuthoredMaterialProfile.js";
 import { GLASS_TRACE_RECORD_WGSL } from "./glass_trace_record.js";
 import {
   GI_SURFACE_CACHE_CAPACITY,
@@ -59,6 +61,8 @@ export interface SolidGlassPunctualLightInput {
   readonly invCosRange: number;
   readonly castsShadow: boolean;
   readonly radius?: number;
+  /** Private authored exact-distance law, m2; absent/zero keeps the old estimator. */
+  readonly smoothM2?:number;
 }
 
 export interface SolidGlassParamsInput {
@@ -218,7 +222,9 @@ export function packSolidGlassParams(
     f32[b + 0] = l.position[0];
     f32[b + 1] = l.position[1];
     f32[b + 2] = l.position[2];
-    f32[b + 3] = Math.max(l.range, 0.05);
+    const smooth=l.smoothM2??0;
+    if(!Number.isFinite(smooth)||smooth<0)throw new RangeError("Invalid glass authored smooth input");
+    f32[b + 3] = smooth>0 ? Math.max(0,l.range) : Math.max(l.range, 0.05);
 
     f32[b + 4] = Math.max(l.colorIntensity[0], 0);
     f32[b + 5] = Math.max(l.colorIntensity[1], 0);
@@ -232,17 +238,16 @@ export function packSolidGlassParams(
 
     f32[b + 12] = l.invCosRange;
     f32[b + 13] = l.castsShadow ? 1.0 : 0.0;
-    f32[b + 14] = 0;
-    f32[b + 15] = Math.max(l.radius ?? 0.01, 0.01);
+    f32[b + 14] = smooth;
+    f32[b + 15] = smooth>0 ? Math.max(l.radius ?? 0,0) : Math.max(l.radius ?? 0.01,0.01);
   }
-  u32[48 + 14] = (input.nestedColsMask ?? 0xffffffff) >>> 0;
   // WGSL SolidGlassParams: invVP(0..15) + VP(16..31) + 4*vec4(32..47) + punctual[3](48..95) -> prev_view_proj starts at float 96 (384 B).
   if (input.prevViewProjection != null) {
     f32.set(input.prevViewProjection.subarray(0, 16), 96);
   }
   u32[112] = input.sliceGroupOrigin?.[0] ?? 0;
   u32[113] = input.sliceGroupOrigin?.[1] ?? 0;
-  u32[114] = 0;
+  u32[114] = (input.nestedColsMask ?? 0xffffffff) >>> 0;
   u32[115] = 0;
   return out;
 }
@@ -888,11 +893,37 @@ fn glass_interface_reflect_source(throughput: vec3f, fresnel: f32, incident_radi
 
 export const SOLID_GLASS_MAX_TRACE_STEPS = 13;
 
+/** Shared authored input evaluator for existing Glass light loops only.
+ * Center/absent shadow qualification remains a separately reported integrator
+ * limitation: these samples do NOT certify q visibility. */
+const GLASS_AUTHORED_LIGHT_SAMPLE_WGSL=/* wgsl */ `
+${LIGHT_ATTENUATION_WGSL}
+struct GlassAuthoredIncident { direction:vec3f, color:vec3f, distance:f32 };
+fn glass_authored_xi(p:vec3f, salt:u32)->vec2f{
+ var h=(bitcast<u32>(p.x)*0x9e3779b9u) ^ (bitcast<u32>(p.y)*0x85ebca6bu) ^ (bitcast<u32>(p.z)*0xc2b2ae35u) ^ salt;
+ h^=(h>>16u);h*=0x7feb352du;h^=(h>>15u);h*=0x846ca68bu;h^=(h>>16u);
+ return (vec2f(f32(h&0xffffu),f32(h>>16u))+vec2f(.5))/65536.0;
+}
+fn glass_authored_incident(pl:SolidGlassPunctualLight,p:vec3f,salt:u32)->GlassAuthoredIncident{
+ let q=ee_sample_authored_sphere(p,pl.pos_range.xyz,pl.spot_shadow.w,glass_authored_xi(p,salt));
+ let intensity=pl.color_type.rgb;
+ var col=authored_sphere_sample_incident(q,intensity,pl.spot_shadow.w,pl.pos_range.w,pl.spot_shadow.z);
+ if(pl.color_type.w>0.5){col*=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.dir_cos_outer.w+1.0/max(pl.spot_shadow.x,1e-7),dot(-q.direction,normalize(pl.dir_cos_outer.xyz)));}
+ return GlassAuthoredIncident(q.direction,col,sqrt(q.distance_sq));
+}
+fn glass_authored_sphere_ray_t(origin:vec3f,direction:vec3f,center:vec3f,r:f32)->f32{
+ let o=origin-center;let b=dot(o,direction);let c=dot(o,o)-r*r;let disc=b*b-c;
+ if(!(r>0.0)||disc<0.0){return -1.0;}
+ let root=sqrt(disc);let t_near=-b-root;
+ return select(-b+root,t_near,t_near>0.0);
+}
+`;
 export function solidGlassTraceWgsl(withAlphaResume = false): string {
   return /* wgsl */ `
 ${withAlphaResume ? GLASS_ALPHA_ABI_WGSL : ""}
 ${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 5, withAlphaResume)}
 ${GLASS_TRACE_RECORD_WGSL}
+${GLASS_AUTHORED_LIGHT_SAMPLE_WGSL}
 
 struct SolidGlassPunctualLight {
   pos_range: vec4f,
@@ -1283,7 +1314,10 @@ fn main(
         if ((params.dims_flags.z & 1u) != 0u && (params.dims_flags.z & 16u) == 0u && rough < 0.28) {
           let refl_dir = reflect(-v_dir, n1);
           let r_f0 = select(f1, (2.0 * f1) / max(1.0 + f1, 1.0e-4), thin0);
-          if (room_v_sky < 0.75 || refl_dir.y < 0.35 || r_f0 >= 0.038) {
+          if (shi_core_cfg.offsets2.w != 0u) {
+            // Source ray visibility differs from camera visibility: reuse the existing exact physical ray.
+            need_world_refl = true;
+          } else if (room_v_sky < 0.75 || refl_dir.y < 0.35 || r_f0 >= 0.038) {
             let refl_origin = p_entry + ng1 * 0.002;
             let ssr_px = tr_try_screen_reflection_px(refl_origin, refl_dir, dims);
             if (ssr_px.x >= 0) {
@@ -1334,7 +1368,7 @@ fn main(
           ray_o = p_entry - ng1 * 0.0006;
         }
 
-        let nested_mask = bitcast<u32>(params.punctual[0].spot_shadow.z);
+        let nested_mask = params.slice_origin_counts.z;
         let col_bit = 1u << min((pixel.x * 32u) / max(dims.x, 1u), 31u);
         let has_multi_refr = (params.dims_flags.z & 1024u) != 0u;
         let can_multi =
@@ -1455,7 +1489,7 @@ fn main(
               q_shadow = true;
             }
           }
-        } else if (!in_medium && (primary_flags & 1u) != 0u && slab_idx == 0u) {
+        } else if (!in_medium && (primary_flags & 1u) != 0u && slab_idx == 0u && shi_core_cfg.offsets2.w == 0u) {
           // Thin window / parallel-slab pane (ray_d == -v_dir): project Snell-displaced exit ray onto opaque_depth.
           // When a visible opaque surface lies behind p_exit:
           //   - !allow_next_glass -> sample full-lit pre_fog_hdr directly (0 CWBVH-8 rays!);
@@ -1813,6 +1847,11 @@ fn main(
             let lc_b = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
             for (var li_b = 0u; li_b < lc_b; li_b++) {
               let pl_b = params.punctual[li_b];
+              if(pl_b.spot_shadow.z>0.0){
+                let q=glass_authored_incident(pl_b,p_exit,li_b^0x71u);
+                irr_b+=q.color*max(dot(exit_n_in,q.direction),0.0)*cur_tr;
+                continue;
+              }
               let tl_b = pl_b.pos_range.xyz - p_exit;
               let d2_b = max(dot(tl_b, tl_b), 1.0e-4);
               let d_b = sqrt(d2_b);
@@ -1884,6 +1923,11 @@ fn main(
             let lc_n = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
             for (var li_n = 0u; li_n < lc_n; li_n++) {
               let pl_n = params.punctual[li_n];
+              if(pl_n.spot_shadow.z>0.0){
+                let q=glass_authored_incident(pl_n,p_next,li_n^0x91u);
+                irr_n+=q.color*max(dot(next_n,q.direction),0.0);
+                continue;
+              }
               let tl_n = pl_n.pos_range.xyz - p_next;
               let d2_n = max(dot(tl_n, tl_n), 1.0e-4);
               let d_n = sqrt(d2_n);
@@ -2089,6 +2133,14 @@ fn shi_w2o_elem(ord: u32, idx: u32) -> f32 {
   return bitcast<f32>(shi_core_meta[shi_core_cfg.offsets0.w + ord * 32u + 12u + idx]);
 }
 
+fn glass_authored_profile_base(slot:u32)->u32{
+  let profile_count=shi_core_cfg.offsets2.w;
+  for(var i=0u;i<profile_count;i++){
+    let at=shi_core_cfg.offsets2.z+i*${AUTHORED_MATERIAL_PROFILE_WORDS}u;
+    if(shi_core_meta[at]==slot){return at+1u;}
+  }
+  return 0xffffffffu;
+}
 fn glass_decode_tri_normals(hit: GlassPostHit) -> GlassHitNormals {
   let tri = shi_cwbvh8_tris[hit.triIdx];
   let v0 = vec3f(tri.v0x, tri.v0y, tri.v0z);
@@ -2332,6 +2384,7 @@ ${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
 ${cwbvhBlock}
 ${fogBlock}
 ${sharcBlock}
+${GLASS_AUTHORED_LIGHT_SAMPLE_WGSL}
 
 struct SolidGlassPunctualLight {
   pos_range: vec4f,
@@ -2504,6 +2557,15 @@ ${
   let l_count = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
   for (var li = 0u; li < l_count; li++) {
     let pl = params.punctual[li];
+    if(pl.spot_shadow.z>0.0){
+      let q=glass_authored_incident(pl,p_world,li^0xb1u);
+      // Existing punc0 visibility is a CENTER visibility approximation; not same-q evidence.
+      var approximate_vis=vec3f(1.0);
+      if(li==0u&&(exact_punc0&3u)==1u){approximate_vis=vec3f(0.0);}
+      if(li==0u&&(exact_punc0&3u)==3u){approximate_vis=vec3f(f32((exact_punc0>>8u)&0xffu),f32((exact_punc0>>16u)&0xffu),f32((exact_punc0>>24u)&0xffu))*(0.85/255.0);}
+      irrad+=q.color*approximate_vis*max(dot(n_surf,q.direction),0.0);
+      continue;
+    }
     let to_l = pl.pos_range.xyz - p_world;
     let dist2 = max(dot(to_l, to_l), 1.0e-4);
     let dist = sqrt(dist2);
@@ -2614,6 +2676,15 @@ fn glass_try_project_prefog(p_world: vec3f, rough: f32, dims: vec2u) -> vec4f {
 }
 
 fn glass_shade_world_hit(p_hit: vec3f, view_to_eye: vec3f, mat_slot: u32, nrms: GlassHitNormals, exact_sun: u32, exact_punc0: u32) -> vec3f {
+  let profile_base=glass_authored_profile_base(mat_slot);
+  if(profile_base!=0xffffffffu){
+    // Actual reflected/refracted path direction, decoded from the existing ray record.
+    // The authored geometric winding has not been flipped toward the receiver.
+    let n=nrms.worldGeomNormal;
+    let front=select(0.0,1.0,dot(view_to_eye,n)>0.0);
+    let le=ee_authored_sky_le(&shi_core_meta,profile_base,view_to_eye,n,front);
+    return eengine_linear_rec709_to_rec2020_fp16_safe(le)*params.camera_pos_exposure.w;
+  }
   var albedo = vec3f(0.72);
   var emissive = vec3f(0.0);
   var f0 = vec3f(0.04);
@@ -2811,7 +2882,7 @@ fn main(
         refl_p0 = refl_origin;
         refl_p1 = p_rw;
         let pr_rw = glass_try_project_prefog(p_rw, rough, dims);
-        if (pr_rw.w > 0.5) {
+        if (pr_rw.w > 0.5 && glass_authored_profile_base(shi_inst_mat_slot(post_r.ord)) == 0xffffffffu) {
           refl_rad = pr_rw.rgb;
         } else {
           refl_need_world = true;
@@ -2918,7 +2989,7 @@ fn main(
         trans_p0 = p_exit_px;
         trans_p1 = p_hit_0;
         let pr_f = glass_try_project_prefog(p_hit_0, cur_rough, dims);
-        if (pr_f.w > 0.5) {
+        if (pr_f.w > 0.5 && glass_authored_profile_base(shi_inst_mat_slot(record.ord)) == 0xffffffffu) {
           bg_g = pr_f.rgb;
         } else if ((params.dims_flags.z & 16u) != 0u) {
           bg_g = glass_sample_sky(d_air_px, cur_rough);
@@ -2959,6 +3030,16 @@ fn main(
       for (var li_t = 0u; li_t < lc_t; li_t++) {
         let pl_t = params.punctual[li_t];
         let r_lt = pl_t.spot_shadow.w;
+        if(pl_t.spot_shadow.z>0.0){
+          // The actual refracted ray intersects the actual finite emitter (no center disk proxy).
+          let t=glass_authored_sphere_ray_t(p_exit_px,d_air_px,pl_t.pos_range.xyz,r_lt);
+          if(t>0.02&&t<t_wall_l){
+            var sp=1.0;
+            if(pl_t.color_type.w>0.5){sp=light_get_spot_attenuation(pl_t.dir_cos_outer.w,pl_t.dir_cos_outer.w+1.0/max(pl_t.spot_shadow.x,1e-7),dot(-d_air_px,normalize(pl_t.dir_cos_outer.xyz)));}
+            sphere_light_709+=pl_t.color_type.rgb*(sp*GLASS_INV_PI/(r_lt*r_lt))*light_quadratic_smooth_factor(t*t,pl_t.spot_shadow.z);
+          }
+          continue;
+        }
         if (r_lt >= 0.025) {
           let to_lt = pl_t.pos_range.xyz - p_exit_px;
           let t_prj = dot(to_lt, d_air_px);
@@ -3089,6 +3170,13 @@ fn main(
   let l_count = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
   for (var li = 0u; li < l_count; li++) {
     let pl = params.punctual[li];
+    if(pl.spot_shadow.z>0.0){
+      let q=glass_authored_incident(pl,p_entry,li^0xd1u);
+      direct_diff_irr_709+=q.color*max(dot(n1,q.direction),0.0);
+      let spec=glass_ggx_spec(n1,v_dir,q.direction,rough,vec3f(1.0));
+      direct_spec_rad+=eengine_linear_rec709_to_rec2020_fp16_safe(max(q.color*spec,vec3f(0.0)))*pre_exp;
+      continue;
+    }
     let to_l = pl.pos_range.xyz - p_entry;
     let dist2 = max(dot(to_l, to_l), 1.0e-4);
     let dist = sqrt(dist2);

@@ -1,3 +1,4 @@
+import { authoredMaterialProfileForOptics, AUTHORED_MATERIAL_PROFILE_WORDS } from "../../gpu/GpuAuthoredMaterialProfile.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
@@ -1974,6 +1975,8 @@ export class GiSceneQuery extends GiGpuOwner {
     const omm = ommOverride ?? this.shadowOmmWords ?? this.empty;
     const sources=[this.top,this.instanceCwbvh,this.source.sourceSnapshot,this.source.records,
       optics,omm,this.triangleOrig!,this.triangleNormals!,this.physToOrdinal];
+    const authored=authoredMaterialProfileForOptics(optics);
+    if(authored!==null)sources.push(authored);
     let bytes=0;for(const source of sources)bytes+=source.size;
     const current=this.coreMetaCommand;
     const reusable=this.coreMetaSnapshots.find(item=>this.coreMetaLayoutMatches(item,sources,bytes)&&
@@ -2045,6 +2048,8 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     const sources = [this.top, this.instanceCwbvh, this.source.sourceSnapshot, this.source.records,
       optics, omm, this.triangleOrig, this.triangleNormals, this.physToOrdinal];
+    const authored=authoredMaterialProfileForOptics(optics);
+    if(authored!==null)sources.push(authored);
     let bytes=0;for(const source of sources)bytes+=source.size;
     const sameLayout=(item:CoreMetaSnapshot):boolean=>this.coreMetaLayoutMatches(item,sources,bytes);
     const sameDynamic=(item:CoreMetaSnapshot):boolean=>item.dynamicSources.every((source,index)=>source===sources[index]);
@@ -2148,7 +2153,8 @@ export class GiSceneQuery extends GiGpuOwner {
         this.source.count, 256, 768, this.leafCount,
         ...snapshot.offsets.subarray(0, 8),
         Math.floor(this.instanceCwbvh.size / 16), Math.floor(snapshot.optics.size / 48), snapshot.omm.size / 4,
-        smooth ? this.index.primitives : 0, snapshot.offsets[8]!, this.physToOrdinalCount, 0, 0
+        smooth ? this.index.primitives : 0, snapshot.offsets[8]!, this.physToOrdinalCount,
+        snapshot.offsets[9] ?? 0, (snapshot.staticSources[3]?.size ?? 0)/(4*AUTHORED_MATERIAL_PROFILE_WORDS)
       ]);
       config = this.allocate("Core8 immutable CWBVH meta config", words.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.device.queue.writeBuffer(config, 0, words);

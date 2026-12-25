@@ -1,6 +1,6 @@
 import type { AuthoredDirectionalSky } from "../../material/InternalAuthoredDirectionalSky.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
-import { internalQuadraticSmooth, assertInternalLightRadiometryReady,internalAuthoredDirectionalEmitter } from "../../light/InternalLightRadiometry.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryInput,internalAuthoredDirectionalEmitter } from "../../light/InternalLightRadiometry.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import type { PointLight } from "../../light/PointLight.js";
@@ -516,7 +516,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
   const out: GiLightCpuRecord[] = [];
   let fallbackId = 1;
   for (const el of lights.source.elements) {
-    assertInternalLightRadiometryReady(el);
+    assertInternalLightRadiometryInput(el);
     const quadraticSmooth = internalQuadraticSmooth(el);
     const authoredSky=internalAuthoredDirectionalEmitter(el)?.profile;
     const id = typeof (el as { id?: number }).id === "number" ? (el as { id: number }).id : fallbackId++;

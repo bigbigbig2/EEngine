@@ -76,6 +76,7 @@ import { ViewManager } from "../ViewManager.js";
 import { View, type ViewOptions } from "../View.js";
 import { ViewRenderState, type ReadyHotToggleSnapshot } from "../ViewRenderState.js";
 import { classifyRectAreaLightRole } from "../../shaders/ambient_fill.js";
+import { internalQuadraticSmooth, internalAuthoredDirectionalEmitter, assertInternalLightRadiometryReady } from "../../light/InternalLightRadiometry.js";
 import { ViewOutputPass } from "../ViewOutputPass.js";
 import { WorldRenderState } from "../WorldRenderState.js";
 import type { VsmGenerationState } from "../vsm/VsmGeneration.js";
@@ -549,6 +550,21 @@ export class Renderer {
       hasLocalShadows: localLightDemand.localShadowCasters,
       hasTransmissiveShadowCasters: hasTransmissiveLocalShadows
     });
+    if (!bootstrap && lit && rawLocalLightDemand.authoredRadiometry) {
+      // Require a route stable even if Local VSM is not yet ready; the ordinary
+      // deterministic branch has no authored sample evaluator.
+      const stableMega = localLightRouting === "megaLightsV2" &&
+        (localLightDemand.hasShadowedRectAreaLights || selectLocalLightRouting({
+          localLightCount: localLightDemand.localLightCount, hasDirectionalLights: localLightDemand.hasDirectionalLights,
+          hasShadowedRectAreaLights: false, hasLocalShadows: false
+        }) === "megaLightsV2");
+      const demand = {
+        opaqueLocal: native.hasOpaqueLit ? (stableMega ? "megaLightsV2" as const : "direct" as const) : "none" as const,
+        forwardOrTransparency: hasOit || hasSeparateTranslucency,
+        fogLocal: froxelFogActive && fogLocalLighting
+      };
+      for (const light of rawLocalLightDemand.authoredRadiometry) assertInternalLightRadiometryReady(light,demand);
+    }
     const localLightModeBucket =
       localLightRouting === "none"
         ? `none-${Number(localLightDemand.hasAmbientFill)}`
@@ -976,6 +992,7 @@ export class Renderer {
     readonly activeShadowedRectAreaLightCount: number;
     readonly hasDirectionalLights: boolean;
     readonly hasAmbientFill: boolean;
+    readonly authoredRadiometry?: readonly import("../../light/Light.js").Light[];
   } {
     let localLightCount = 0;
     let localShadowCasters = false;
@@ -986,7 +1003,9 @@ export class Renderer {
     let hasDirectionalLights = false;
     let hasAmbientFill = false;
     let ambientFillCount = 0;
+    let authoredRadiometry: import("../../light/Light.js").Light[] | undefined;
     for (const light of scene.lights.elements) {
+      if (internalQuadraticSmooth(light)>0 || internalAuthoredDirectionalEmitter(light)) (authoredRadiometry ??= []).push(light);
       if ((light as DirectionalLight).isDirectionalLight) {
         hasDirectionalLights = true;
         continue;
@@ -1047,7 +1066,8 @@ export class Renderer {
       hasPunctualLocalLights,
       activeShadowedRectAreaLightCount,
       hasDirectionalLights,
-      hasAmbientFill
+      hasAmbientFill,
+      ...(authoredRadiometry ? {authoredRadiometry} : {})
     };
   }
 
@@ -7343,18 +7363,21 @@ export class Renderer {
             const cosOuter = isSpot ? Math.cos(angle) : -1.0;
             const cosInner = isSpot ? Math.cos(angle * (1 - penumbra)) : -0.99;
             const fwd = anyLight.forward;
+            const smoothM2 = internalQuadraticSmooth(light);
             candidates.push({
               score: peak / Math.max(distSq, 1.0),
               spec: {
                 position: [px, py, pz] as const,
-                range: Number(anyLight.distance ?? 0) > 0 && Number(anyLight.distance ?? 0) < 1e5 ? Number(anyLight.distance) : 4096.0,
+                range: smoothM2 > 0 ? Number(anyLight.distance ?? 0) :
+                  (Number(anyLight.distance ?? 0) > 0 && Number(anyLight.distance ?? 0) < 1e5 ? Number(anyLight.distance) : 4096.0),
                 colorIntensity: [cr, cg, cb] as const,
                 isSpot,
                 direction: isSpot && fwd ? ([fwd.x, fwd.y, fwd.z] as const) : ([0, -1, 0] as const),
                 cosOuter,
                 invCosRange: isSpot ? 1.0 / Math.max(cosInner - cosOuter, 1e-4) : 1.0,
                 castsShadow: Boolean(anyLight.casts_shadow),
-                radius: Math.max(Number(anyLight.radius ?? 0.01), 0.01)
+                radius: smoothM2 > 0 ? Number(anyLight.radius ?? 0) : Math.max(Number(anyLight.radius ?? 0.01), 0.01),
+                smoothM2
               }
             });
           }
