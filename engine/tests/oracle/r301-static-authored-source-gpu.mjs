@@ -31,7 +31,7 @@ export function installR301StaticAuthoredAudit({cacheClass=GiSurfaceCache,maximu
   try{return original.call(this,command,generation,input,sharedPass);}finally{command.beginComputePass=begin;}
  };
  function uninstall(){cacheClass.prototype.step=original;}
- async function read({sourceMeta,unboundNormals=new Map()}={}){
+ async function read({sourceMeta,unboundNormals=new Map(),unboundNormalAt}={}){
   const result=[];
   for(const c of captures){
    await c.readback.mapAsync(GPUMapMode.READ);const data=c.readback.getMappedRange().slice(0);c.readback.unmap();c.readback.destroy();
@@ -44,7 +44,7 @@ export function installR301StaticAuthoredAudit({cacheClass=GiSurfaceCache,maximu
     const h=ph+8*i,r=pr+8*i;
     if((u[h]&3)!==1||(u[h+7]&2)===0)continue;
     const slot=u[h]>>>2,tri=u[h+3],profile=bySlot.get(slot),origin=[f[r],f[r+1],f[r+2]],dir=[f[r+4],f[r+5],f[r+6]],hitT=f[h+2],hitP=origin.map((x,k)=>x+dir[k]*hitT),actual=[f[h+4],f[h+5],f[h+6]],registered=(u[h+7]&4)!==0;
-    const productSlot=profile?.sourceGeometryIdentity?.split(":").at(-1),node=nodes.get(productSlot);let normal=unboundNormals.get(slot);
+    const productSlot=profile?.sourceGeometryIdentity?.split(":").at(-1),node=nodes.get(productSlot);let normal=unboundNormals.get(slot)??unboundNormalAt?.({slot,tri,hitP,dir,profile});
     if(node){const source=rects.find(q=>q.nodeName===node&&q.sourceTriangleIndices.includes(tri));normal=source?.authoredNormal;}
     let expected=null,error=null;
     if(profile&&normal){expected=evaluateAuthoredDirectionalSky(profile,dir.map(x=>-x),normal,dot(dir,normal)<0?1:0);error=Math.max(...actual.map((x,k)=>Math.abs(x-expected[k])/Math.max(1e-5,Math.abs(expected[k]))));maximumRelativeError=Math.max(maximumRelativeError,error);actualLeCompared++;}
@@ -59,7 +59,7 @@ export function installR301StaticAuthoredAudit({cacheClass=GiSurfaceCache,maximu
     const stage=ps+i*8,flags=f[stage]>>>0;if((flags&4)===0)continue;
     const actual=[f[stage+1],f[stage+2],f[stage+3]];
     if(tuple.every(x=>x.registered)&&(u[d+11]&0x80000000)!==0)zeroTuples.push({i,n,actual,allActualSources:tuple.map(x=>({slot:x.slot,tri:x.tri,le:x.actual}))});
-    if(tuple.every(x=>!x.registered)){const expected=[0,1,2].map(k=>tuple.reduce((s,x)=>s+x.actual[k],0)/n);independentTuples.push({i,n,actual,expected});}
+    if(tuple.every(x=>!x.registered)){const expected=[0,1,2].map(k=>tuple.reduce((s,x)=>s+x.actual[k],0)/n);independentTuples.push({i,n,actual,expected,sourceHits:tuple.map(x=>({slot:x.slot,tri:x.tri,hitP:x.hitP,le:x.actual}))});}
    }
    result.push({frame:c.frame,count,sourceHits:rows.length,bound,unbound,actualLeCompared,maximumRelativeError,zeroTuples,independentTuples,rows});
   }
