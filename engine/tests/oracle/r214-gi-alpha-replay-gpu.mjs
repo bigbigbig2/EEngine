@@ -155,4 +155,31 @@ async function checkFrameZeroAndAbort(){
     while(renderer.frame_count===0&&performance.now()<deadline){renderer.render(replacement);await new Promise(r=>setTimeout(r,4));}check(renderer.frame_count===1,"replacement first real frame not submitted");await d.queue.onSubmittedWorkDone();await Promise.resolve();const ev=renderer.initializationEvidence(other);check(ev.firstFullOpticalCompletedAtMs!==null&&ev.lastOpticalReceipt?.complete&&ev.lastOpticalReceipt.frameIndex===0&&ev.lastOpticalReceipt.demanded.length===0,"zero-demand replacement frame zero not certified "+JSON.stringify(ev.lastOpticalReceipt));check(!errors.length,errors.join(";"));return {abortedCommandNotSubmitted:true,replacementFrameZero:ev.lastOpticalReceipt,firstFullOptical:ev.firstFullOpticalCompletedAtMs,gpuErrors:errors};
   }finally{GPUCommandContext.prototype.encodeCompiledGraph=original;target?.destroy();otherTarget?.destroy();renderer.destroy();}
 }
-export async function runR112FirstOpticalGiFadeGpu(){const gi=await runR214GiAlphaReplayGpu({startupAudit:true});return {...gi,frameZeroAbort:await checkFrameZeroAndAbort()};}
+/** Delay only delivery of the genuine first command's fence, never GPU execution or contents. */
+async function checkLateReplacementFence(){
+ const renderer=new Renderer({enableVsm:false,enablePhysicalEnvironment:false,autoExposure:false,fixedExposure:1,globalIllumination:{enabled:false},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false}});
+ let target=null,otherTarget=null,oldCommand=null,gated=null;const errors=[];
+ const proto=GPUCommandContext.prototype,originalEncode=proto.encodeCompiledGraph,originalFence=Object.getOwnPropertyDescriptor(proto,"gpuDone");
+ let release;const gate=new Promise(r=>release=r);
+ try{
+  await renderer.initialize({context:new OffscreenCanvas(W,H).getContext("webgpu")});renderer.resize(W,H);renderer.bloom_enabled=false;renderer.fsr3_enabled=false;renderer.temporal_jitter_enabled=false;
+  const d=renderer.device;d.addEventListener("uncapturederror",e=>errors.push(e.error.message));
+  const createScene=()=>{const scene=new Scene(),m=new StandardMaterial();m.diffuse_color.set(.5,.5,.5,1);scene.add(Mesh.from(new BoxGeometry(1,1,1),m));return scene;};
+  const a=createScene(),b=createScene(),camera=new PerspectiveCamera({aspect:W/H,fov:58,near:.1,far:60});camera.position.set(0,0,4);camera.lookAt({x:0,y:0,z:0});camera.update();
+  const tex=()=>d.createTexture({size:[W,H],format:"rgba8unorm",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING});target=tex();otherTarget=tex();
+  const first=renderer.createView({scene:a,camera,target,fixedExposure:1,temporal:false}),replacement=renderer.createView({scene:b,camera,target:otherTarget,fixedExposure:1,temporal:false});
+  await renderer.prepare(a);await renderer.prepare(b);
+  proto.encodeCompiledGraph=function(compiled,bindings){if(!oldCommand&&bindings.startupOpticalReceipt?.scope.scene===a)oldCommand=this;return originalEncode.call(this,compiled,bindings);};
+  Object.defineProperty(proto,"gpuDone",{...originalFence,get(){const real=originalFence.get.call(this);return this===oldCommand?(gated??=real.then(()=>gate)):real;}});
+  const deadline=performance.now()+45000;
+  async function tick(view){const serial=renderer.frame_count;while(renderer.frame_count===serial){renderer.render(view);await new Promise(r=>setTimeout(r,4));check(performance.now()<deadline,"late replacement frame not admitted");}await d.queue.onSubmittedWorkDone();await Promise.resolve();}
+  await tick(first);
+  check(oldCommand?.submittedAtMs!=null&&gated&&renderer.startup.firstFullOpticalCompletedAtMs===null,"old actual command fence not held");
+  await tick(replacement);
+  const mark=renderer.startup.firstFullOpticalCompletedAtMs,receipt=renderer.startup.lastOpticalReceipt;
+  check(mark!==null&&receipt?.complete&&receipt.frameIndex===1,"replacement did not certify its own real frame "+JSON.stringify(receipt));
+  release();await gated;await Promise.resolve();check(renderer.startup.firstFullOpticalCompletedAtMs===mark&&renderer.startup.lastOpticalReceipt===receipt,"late old actual fence incorrectly certified replacement");check(!errors.length,errors.join(";"));
+  return{oldActualGpuSubmitted:true,replacement:receipt,lateOldFenceRejected:true,gpuErrors:errors};
+ }finally{release();proto.encodeCompiledGraph=originalEncode;Object.defineProperty(proto,"gpuDone",originalFence);target?.destroy();otherTarget?.destroy();renderer.destroy();}
+}
+export async function runR112FirstOpticalGiFadeGpu(){const gi=await runR214GiAlphaReplayGpu({startupAudit:true});return {...gi,frameZeroAbort:await checkFrameZeroAndAbort(),lateReplacementFence:await checkLateReplacementFence()};}
