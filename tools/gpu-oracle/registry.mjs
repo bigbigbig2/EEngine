@@ -2365,6 +2365,13 @@ entry: "runPineMaterialGpu",
   }),
 
   Object.freeze({
+    name: "r209-overlay-quota",
+    file: "engine/tests/oracle/r209-overlay-quota-gpu.mjs",
+    entry: "runR209OverlayQuotaGpu",
+    timeoutMs: 30000,
+    description: "Local VSM production overlay prepare legal quota+1 qualification negative control."
+  }),
+  Object.freeze({
     name: "r107-omm-sidecar",
     file: "engine/tests/oracle/r107-omm-sidecar-gpu.mjs",
     entry: "runR107OmmSidecarGpu",
