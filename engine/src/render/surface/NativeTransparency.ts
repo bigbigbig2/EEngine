@@ -25,9 +25,8 @@ import {
 } from "../../gpu/PipelineCompilationQueue.js";
 import { LINEAR_REC2020_TO_REC709_WGSL } from "../../shaders/working_color.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
-import { NATIVE_AMBIENT_FILL_BINDING, NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
+import { NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
-import { AMBIENT_FILL_UNIFORM_BYTES } from "../../shaders/ambient_fill.js";
 import {
   NATIVE_SHARED_SHADOW_PARAMS_BINDING,
   NATIVE_SHARED_SHADOW_VOLUME_BINDING,
@@ -149,8 +148,6 @@ export class NativeTransparency {
   readonly airSampler: GPUSampler;
   private readonly prepareClearLayers: PreparedComputePipeline;
   private readonly clearLayers: PreparedComputePipeline;
-  private neutralAmbientFillBuffer: GPUBuffer | null = null;
-  private neutralAmbientFillEntry: GPUBindGroupEntry | null = null;
   private neutralSharedShadowTex: GPUTexture | null = null;
   private neutralSharedShadowParams: GPUBuffer | null = null;
   private neutralSharedShadowEntries: readonly GPUBindGroupEntry[] | null = null;
@@ -348,22 +345,6 @@ export class NativeTransparency {
         })
     ]).then(() => undefined);
     return this.compositeReady;
-  }
-
-  private ensureNeutralAmbientFillEntry(): GPUBindGroupEntry {
-    if (this.neutralAmbientFillEntry !== null) {
-      return this.neutralAmbientFillEntry;
-    }
-    this.neutralAmbientFillBuffer = this.graphics.device.createBuffer({
-      label: "Transparency/neutral AmbientFill uniform",
-      size: AMBIENT_FILL_UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM
-    });
-    this.neutralAmbientFillEntry = {
-      binding: NATIVE_AMBIENT_FILL_BINDING,
-      resource: { buffer: this.neutralAmbientFillBuffer }
-    };
-    return this.neutralAmbientFillEntry;
   }
 
   private ensureNeutralSharedShadowEntries(): readonly GPUBindGroupEntry[] {
@@ -584,16 +565,12 @@ export class NativeTransparency {
           const compiled = temporal ? frame.publication.temporalPipeline(bin) : insertion
             ? frame.publication.insertionPipeline(bin)
             : frame.publication.forwardPipeline(bin);
-          const hasAmbientFill = frame.lightingEntries.some(
-            (entry) => entry.binding === NATIVE_AMBIENT_FILL_BINDING
-          );
           const hasSharedShadow = frame.lightingEntries.some(
             (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
           );
           const lightingEntries = [
             ...frame.lightingEntries,
             { binding: 4, resource: { buffer: state.shadingView } },
-            ...(hasAmbientFill ? [] : [this.ensureNeutralAmbientFillEntry()]),
             ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
           ];
           const descriptor = temporal ? route.temporal! : insertion ? route.insertion! : route.descriptor;
@@ -742,16 +719,12 @@ export class NativeTransparency {
     encoder.copyBufferToBuffer(frame.camera, 128, state.separateView, 64, 64);
     encoder.copyBufferToBuffer(frame.camera, 240, state.separateView, 128, 12);
 
-    const hasAmbientFill = frame.lightingEntries.some(
-      (entry) => entry.binding === NATIVE_AMBIENT_FILL_BINDING
-    );
     const hasSharedShadow = frame.lightingEntries.some(
       (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
     );
     const lightingEntries = [
       ...frame.lightingEntries,
       { binding: 4, resource: { buffer: state.separateShadingView } },
-      ...(hasAmbientFill ? [] : [this.ensureNeutralAmbientFillEntry()]),
       ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
     ];
 
@@ -1630,9 +1603,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     for (const state of this.retired) {
       this.release(state);
     }
-    this.neutralAmbientFillBuffer?.destroy();
-    this.neutralAmbientFillBuffer = null;
-    this.neutralAmbientFillEntry = null;
     this.neutralSharedShadowTex?.destroy();
     this.neutralSharedShadowTex = null;
     this.neutralSharedShadowParams?.destroy();
