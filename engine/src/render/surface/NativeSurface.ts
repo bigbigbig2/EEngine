@@ -285,6 +285,22 @@ export interface DeferredGbufSet {
   readonly rt2View: GPUTextureView;
 }
 
+interface OwnedDeferredGbufSlot {
+  readonly width: number;
+  readonly height: number;
+  readonly hasExtended: boolean;
+  readonly hasSlab2: boolean;
+  readonly gbuf: DeferredGbufSet;
+  lastFrameIndex: number;
+}
+
+interface ClosureCapacityObservation {
+  readonly gbuf: DeferredGbufSet;
+  readonly frameIndex: number;
+  readonly slab1Pixels: number;
+  readonly wave0SpilledTiles: number;
+}
+
 interface ExtentState {
   readonly geometry: NativeSurfaceGeometry;
   readonly visibility: GPUTexture;
@@ -379,15 +395,15 @@ export class NativeSurface {
   private currentHasActivePunctualLights = true;
   private currentHasActiveRectAreaLights = true;
   private currentMicroDispatch: NativeMicroDispatchArgs | undefined;
-  private ownedDeferredGbuf: {
-    readonly width: number;
-    readonly height: number;
-    readonly hasExtended: boolean;
-    readonly hasSlab2: boolean;
-    readonly gbuf: DeferredGbufSet;
-    lastFrameIndex: number;
-  } | null = null;
+  private ownedDeferredGbuf: OwnedDeferredGbufSlot | null = null;
   private retiredDeferredGbufBytes = 0;
+  // Optional capacity advisory, never a same-frame product/queue dependency.
+  // One 80 B slot and the existing submission fence; no wait in rendering.
+  private closureCapacityObservation: ClosureCapacityObservation | null = null;
+  private closureCapacityReadback: GPUBuffer | null = null;
+  private closureCapacityReadbackBusy = false;
+  private closureCapacityReadbackRetiring = false;
+  private closureCapacityBoundaryFrame = -1;
   private scheme2bClearedFrameIndex = -1;
   private scheme2bClosureClearedFrameIndex = -1;
   private dummyClosurePool: GPUBuffer | null = null;
@@ -509,6 +525,42 @@ export class NativeSurface {
       plan: gbuf.closurePoolPlan
     };
   }
+  private allocateClosureStorage(
+    plan: SparseTileClosurePoolPlan, maxStorageBytes: number
+  ): { closurePool: GPUBuffer | null; closureCtrl: GPUBuffer | null } {
+    let closurePool: GPUBuffer | null = null;
+    let closureCtrl: GPUBuffer | null = null;
+    if (plan.enabled) {
+      if (plan.totalBytes > maxStorageBytes || plan.ctrlBytes > maxStorageBytes) {
+        throw new RangeError(
+          `NativeSurface/SparseTileClosurePool (${plan.totalBytes} B pool, ${plan.ctrlBytes} B ctrl) exceeds device storage limit (${maxStorageBytes} B)`
+        );
+      }
+      closurePool = this.device.createBuffer({
+        label: "NativeSurface/SparseTileClosurePool",
+        size: plan.totalBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        mappedAtCreation: true
+      });
+      const mapped = new Uint32Array(closurePool.getMappedRange(0, SPARSE_CLOSURE_POOL_META_BYTES));
+      mapped.set(sparseClosurePoolMetaWords(plan));
+      closurePool.unmap();
+      this.track(closurePool, "buffer", plan.totalBytes);
+
+      closureCtrl = this.device.createBuffer({
+        label: "NativeSurface/SparseTileClosureCtrl",
+        size: plan.ctrlBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        mappedAtCreation: true
+      });
+      const ctrlMapped = new Uint32Array(closureCtrl.getMappedRange(0, SPARSE_CLOSURE_CTRL_META_WORDS * 4));
+      ctrlMapped.set(sparseClosureCtrlInitWords(plan));
+      closureCtrl.unmap();
+      this.track(closureCtrl, "buffer", plan.ctrlBytes);
+    }
+    return { closurePool, closureCtrl };
+  }
+
   private allocateDeferredGbufSet(
     width: number,
     height: number,
@@ -550,36 +602,7 @@ export class NativeSurface {
       ...closureProfile,
       ...(denseClosure ? { slab1Ratio: 1, slab2Ratio: hasSlab2 ? 1 : 0 } : {})
     });
-    let closurePool: GPUBuffer | null = null;
-    let closureCtrl: GPUBuffer | null = null;
-    if (plan.enabled) {
-      if (plan.totalBytes > maxStorageBytes || plan.ctrlBytes > maxStorageBytes) {
-        throw new RangeError(
-          `NativeSurface/SparseTileClosurePool (${plan.totalBytes} B pool, ${plan.ctrlBytes} B ctrl) exceeds device storage limit (${maxStorageBytes} B)`
-        );
-      }
-      closurePool = this.device.createBuffer({
-        label: "NativeSurface/SparseTileClosurePool",
-        size: plan.totalBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-        mappedAtCreation: true
-      });
-      const mapped = new Uint32Array(closurePool.getMappedRange(0, SPARSE_CLOSURE_POOL_META_BYTES));
-      mapped.set(sparseClosurePoolMetaWords(plan));
-      closurePool.unmap();
-      this.track(closurePool, "buffer", plan.totalBytes);
-
-      closureCtrl = this.device.createBuffer({
-        label: "NativeSurface/SparseTileClosureCtrl",
-        size: plan.ctrlBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-        mappedAtCreation: true
-      });
-      const ctrlMapped = new Uint32Array(closureCtrl.getMappedRange(0, SPARSE_CLOSURE_CTRL_META_WORDS * 4));
-      ctrlMapped.set(sparseClosureCtrlInitWords(plan));
-      closureCtrl.unmap();
-      this.track(closureCtrl, "buffer", plan.ctrlBytes);
-    }
+    const { closurePool, closureCtrl } = this.allocateClosureStorage(plan, maxStorageBytes);
     this.track(rt0, "texture", width * height * 4);
     this.track(rt1, "texture", width * height * 4);
     this.track(rt2, "texture", width * height * 8);
@@ -645,6 +668,9 @@ export class NativeSurface {
     }
     const stale = this.ownedDeferredGbuf;
     this.ownedDeferredGbuf = null;
+    this.closureCapacityObservation = null;
+    this.closureCapacityBoundaryFrame = -1;
+    this.retireClosureCapacityReadback();
     const bytes = this.deferredGbufBytes(stale.gbuf);
     this.retiredDeferredGbufBytes += bytes;
     const resources: (GPUTexture | GPUBuffer)[] = [stale.gbuf.rt0, stale.gbuf.rt1, stale.gbuf.rt2];
@@ -681,14 +707,7 @@ export class NativeSurface {
     hasSlab2 = true,
     publishReflectionLobes = false,
     closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean} = {hasEon:true,hasSlab1:true}
-  ): {
-    readonly width: number;
-    readonly height: number;
-    readonly hasExtended: boolean;
-    readonly hasSlab2: boolean;
-    readonly gbuf: DeferredGbufSet;
-    lastFrameIndex: number;
-  } {
+  ): OwnedDeferredGbufSlot {
     const effSlab2 = hasExtended && closureProfile.hasSlab1 && hasSlab2;
     const earlyLobes = hasExtended && publishReflectionLobes;
     if (
@@ -708,6 +727,90 @@ export class NativeSurface {
     this.ownedDeferredGbuf = { width, height, hasExtended, hasSlab2: effSlab2, gbuf, lastFrameIndex: -1 };
     return this.ownedDeferredGbuf;
   }
+  private retireClosureCapacityReadback(): void {
+    const buffer = this.closureCapacityReadback;
+    if (buffer === null) return;
+    if (this.closureCapacityReadbackBusy) {
+      this.closureCapacityReadbackRetiring = true;
+      return;
+    }
+    this.closureCapacityReadback = null;
+    this.closureCapacityReadbackRetiring = false;
+    this.releaseResource(buffer);
+  }
+
+  /** Whole Slab1 demand from a completed actual wave, not a predicted material
+   * name/coverage. Adapt only on explicitly budgeted devices; unknown budget or
+   * pressure retains the mathematically bounded existing sparse replay. */
+  private maybeGrowObservedClosurePool(slot: OwnedDeferredGbufSlot, frameIndex: number): OwnedDeferredGbufSlot {
+    const observation = this.closureCapacityObservation;
+    const previous = slot.gbuf.closurePoolPlan;
+    const graphics = this.graphics;
+    const governor = graphics?.vram_governor;
+    if (!observation || observation.gbuf !== slot.gbuf || observation.frameIndex >= frameIndex ||
+        !graphics || !governor || governor.budgetBytes === null || governor.softWatermarkBytes === null ||
+        governor.underPressure || previous.slab1Cap === 0 || previous.slab2Cap !== 0 ||
+        observation.wave0SpilledTiles === 0) return slot;
+    this.closureCapacityObservation = null;
+    const maxStorageBytes = Math.min(
+      Number(this.device.limits.maxBufferSize), Number(this.device.limits.maxStorageBufferBindingSize)
+    );
+    const next = planSparseTileClosurePool(slot.width, slot.height, true, false, {
+      maxStorageBytes, hasEon: previous.eonBytes > 0, hasSlab1: true,
+      observedSingleSlabPixels: observation.slab1Pixels
+    });
+    if (!next.fullSlab1Wave0 ||
+        (previous.fullSlab1Wave0 && next.slab1Cap <= previous.slab1Cap) ||
+        next.slab1Cap < previous.slab1Cap) return slot;
+
+    // The existing frame-role allocation will rebuild its binding recipe. Count
+    // that full transient overlap plus both old/new closure pools before admitting
+    // the growth; keep the original hard/soft device envelope. Reuse the actual
+    // RT0..RT2 and lobe textures (no duplicate full-screen MRT allocation).
+    const oldAllocation = this.state?.allocation;
+    if (!oldAllocation || oldAllocation.deferredGbuf !== slot.gbuf) return slot;
+    const rebuiltBytes = oldAllocation.resources.reduce((total, resource) => total + resource.size, 0) +
+      (oldAllocation.ownedHdr ? slot.width * slot.height * 8 : 0) +
+      (oldAllocation.deferredLocalDirect ? slot.width * slot.height * OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES : 0);
+    const newOverlap = next.totalBytes + next.ctrlBytes + rebuiltBytes;
+    const ceiling = Math.min(governor.budgetBytes, governor.softWatermarkBytes);
+    if (newOverlap > governor.normalTransientOverlapBytes ||
+        graphics.resource_accounting.totalBytes + newOverlap > ceiling) return slot;
+
+    return this.replaceOwnedClosureStorage(slot, next, maxStorageBytes);
+  }
+
+  private replaceOwnedClosureStorage(
+    slot: OwnedDeferredGbufSlot, next: SparseTileClosurePoolPlan, maxStorageBytes: number
+  ): OwnedDeferredGbufSlot {
+    const previous = slot.gbuf.closurePoolPlan;
+    const graphics = this.graphics;
+    const old = slot.gbuf;
+    const { closurePool, closureCtrl } = this.allocateClosureStorage(next, maxStorageBytes);
+    if (closurePool === null || closureCtrl === null) throw new Error("adaptive Slab1 plan missing actual storage");
+    const gbuf: DeferredGbufSet = {
+      ...old, closurePool, closureCtrl, closurePoolBuffer: closurePool, closureCtrlBuffer: closureCtrl,
+      closurePoolPlan: next
+    };
+    const replacement = { ...slot, gbuf };
+    this.ownedDeferredGbuf = replacement;
+    this.bindGroups.clear();
+
+    const staleBuffers = [old.closurePool, old.closureCtrl].filter((buffer): buffer is GPUBuffer => buffer !== null);
+    const staleBytes = previous.totalBytes + previous.ctrlBytes;
+    this.retiredDeferredGbufBytes += staleBytes;
+    for (const resource of staleBuffers) {
+      const handle = this.accountingHandles.get(resource);
+      if (handle) graphics?.resource_accounting.setRetired(handle, true);
+    }
+    const release = () => {
+      this.retiredDeferredGbufBytes = Math.max(0, this.retiredDeferredGbufBytes - staleBytes);
+      staleBuffers.forEach(resource => this.releaseResource(resource));
+    };
+    void this.lastCompletion.then(release, release);
+    return replacement;
+  }
+
   /** Pre-acquire the Split Unified MRT target set before Visibility/Scheme 2B runs; shared directly with `createState`. */
   acquireDeferredMrt(
     width: number,
@@ -721,7 +824,13 @@ export class NativeSurface {
     if (this.destroyed) {
       throw new Error("NativeSurface cannot acquire Split MRT after teardown");
     }
-    const slot = this.ensureOwnedDeferredGbuf(width, height, hasExtended, hasSlab2, publishReflectionLobes, closureProfile);
+    let slot = this.ensureOwnedDeferredGbuf(width, height, hasExtended, hasSlab2, publishReflectionLobes, closureProfile);
+    // Only the first pre-acquisition of the actual frame can replace the pool.
+    // createState and subsequent MRT consumers must retain this exact identity.
+    if (this.closureCapacityBoundaryFrame !== frameIndex) {
+      this.closureCapacityBoundaryFrame = frameIndex;
+      slot = this.maybeGrowObservedClosurePool(slot, frameIndex);
+    }
     const last = slot.lastFrameIndex;
     const needsRt2Clear = last < 0 || frameIndex <= last || (frameIndex >>> 7) !== (last >>> 7);
     return { mrt: slot.gbuf, needsRt2Clear };
@@ -3401,11 +3510,58 @@ export class NativeSurface {
           spillCtx.replayEnvironment ? 0 : 1
         );
       }
+      if (spillCtx !== null) this.observeClosureCapacity(encoder, state.deferredGbuf, resolve?.command, this.currentFrameIndex);
     }
     this.encoded = true;
     recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
     recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);
     return optical;
+  }
+
+  private observeClosureCapacity(
+    encoder: GPUCommandEncoder, gbuf: DeferredGbufSet,
+    command: GPUCommandContext | undefined, frameIndex: number | undefined
+  ): void {
+    const plan = gbuf.closurePoolPlan;
+    const governor = this.graphics?.vram_governor;
+    if (!command || command.gpu_encoder !== encoder || command.closed || frameIndex === undefined ||
+        !Number.isSafeInteger(frameIndex) || frameIndex < 0 || this.destroyed ||
+        this.closureCapacityBoundaryFrame !== frameIndex ||
+        !governor || governor.budgetBytes === null || governor.underPressure ||
+        plan.slab1Cap === 0 || plan.slab2Cap !== 0 || plan.maxWaves <= 1 || gbuf.closureCtrl === null ||
+        this.closureCapacityReadbackBusy || this.closureCapacityReadbackRetiring) return;
+    // ctrl words 0..19 include both pending banks and the final unique committed
+    // count. Environment replays reset the count before reconstructing the same masks.
+    const bytes = 20 * 4;
+    let readback = this.closureCapacityReadback;
+    if (readback === null) {
+      readback = this.device.createBuffer({
+        label: "NativeSurface/optional completed Slab1 capacity advisory",
+        size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+      });
+      this.closureCapacityReadback = readback;
+      this.track(readback, "buffer", bytes);
+    }
+    const buffer = readback;
+    this.closureCapacityReadbackBusy = true;
+    encoder.copyBufferToBuffer(gbuf.closureCtrl, 0, buffer, 0, bytes);
+    void command.gpuDone.then(async () => {
+      if (this.destroyed || this.closureCapacityReadbackRetiring) return;
+      await buffer.mapAsync(GPUMapMode.READ, 0, bytes);
+      const raw = new Uint32Array(buffer.getMappedRange(0, bytes));
+      const complete = raw[2] === 0 && raw[11] === 0 && raw[13] === 0 &&
+        raw[17] === 0 && raw[16]! <= gbuf.rt2.width * gbuf.rt2.height;
+      if (complete && !this.destroyed && !this.closureCapacityReadbackRetiring &&
+          this.ownedDeferredGbuf?.gbuf === gbuf) {
+        this.closureCapacityObservation = {
+          gbuf, frameIndex, slab1Pixels: raw[16]!, wave0SpilledTiles: raw[18]!
+        };
+      }
+    }, () => undefined).catch(() => undefined).finally(() => {
+      if (buffer.mapState === "mapped") buffer.unmap();
+      this.closureCapacityReadbackBusy = false;
+      if (this.destroyed || this.closureCapacityReadbackRetiring) this.retireClosureCapacityReadback();
+    });
   }
 
   private encodeClosureWaves(
@@ -3806,6 +3962,8 @@ export class NativeSurface {
       }
       this.ltcGgxLutHardwareBindEntries = null;
       this.localVsmCompareEntry = null;
+      this.retireClosureCapacityReadback();
+      this.closureCapacityObservation = null;
       this.dummyReflectionLobes?.destroy();
       this.dummyReflectionLobes = null;
       this.reflectionClear = null;

@@ -23,7 +23,7 @@ import { nativePublicationAccessors } from "./NativePublicationAbi.js";
  *       vec4[0] = (tiles_x, tiles_y, headers_word_base=16, slab1_word_base)
  *       vec4[1] = (slab1_cap, slab2_word_base, slab2_cap, mixed_nodes_word_base)
  *       vec4[2] = (eon_word_base_or_zero, mixed_tiles_word_base, total_s1_committed, total_s2_committed)
- *       vec4[3] = (total_waves_executed, last_wave_active_tiles, 1, 1)
+ *       vec4[3] = (total_waves_executed, last_wave_active_tiles, 1, wave0_mode=1 legacy / 2 full single slab)
  *   - Per-Tile Dual-Bitmap Pure-POPC Headers (`2 x vec4u` = 32 B/tile at `vec4` index `4 + tile_idx * 2`):
  *       hdr0 = (slab1_mask_lo, slab1_mask_hi, pool_base1, tile_closure_flags)
  *       hdr1 = (slab2_mask_lo, slab2_mask_hi, pool_base2, 0)
@@ -128,6 +128,8 @@ export interface SparseTileClosurePoolOptions {
   readonly slab1Ratio?: number;
   /** Optional explicit Slab 2 per-wave ratio override in `(0, 1]` (defaults to `slab1Ratio` when `hasSlab2`). */
   readonly slab2Ratio?: number;
+  /** Previous fully consumed actual Slab1 demand, used only for a single-slab default plan. Advisory, never a bound on the next frame. */
+  readonly observedSingleSlabPixels?: number;
 }
 
 export interface SparseTileClosurePoolPlan {
@@ -141,6 +143,8 @@ export interface SparseTileClosurePoolPlan {
   readonly eonBytes: number;
   readonly slab1WordBase: number;
   readonly slab1Cap: number;
+  /** Actual observed single-slab demand plus tile slack fit this capacity; Wave 0 may use the full cap. */
+  readonly fullSlab1Wave0: boolean;
   readonly slab2WordBase: number;
   readonly slab2Cap: number;
   readonly mixedNodesWordBase: number;
@@ -180,6 +184,7 @@ export function planSparseTileClosurePool(
       eonBytes: 0,
       slab1WordBase: SPARSE_CLOSURE_POOL_META_WORDS,
       slab1Cap: 0,
+      fullSlab1Wave0: false,
       slab2WordBase: SPARSE_CLOSURE_POOL_META_WORDS,
       slab2Cap: 0,
       mixedNodesWordBase: SPARSE_CLOSURE_POOL_META_WORDS,
@@ -235,6 +240,13 @@ export function planSparseTileClosurePool(
   if (hasSlab1 && explicitS1 === undefined && slab1Cap + 64 <= maxTilePixels) {
     slab1Cap += 64;
   }
+  // Only a verified previous single-slab demand can increase the default
+  // sparse allocation. It is advisory: the next frame can demand every tile.
+  const observation = options?.observedSingleSlabPixels;
+  const observedSingleSlab = hasSlab1 && !hasSlab2 && explicitS1 === undefined && explicitS2 === undefined &&
+    observation !== undefined && Number.isSafeInteger(observation) && observation > 0 && observation <= maxTilePixels;
+  const observedCap = observedSingleSlab ? Math.min(maxTilePixels, Math.ceil((observation! + 63) / 64) * 64) : 0;
+  if (observedSingleSlab) slab1Cap = Math.max(slab1Cap, observedCap);
   let slab2Cap = hasSlab2
     ? Math.min(maxTilePixels, Math.max(64, Math.ceil((maxTilePixels * s2Ratio) / 64) * 64))
     : 0;
@@ -265,6 +277,10 @@ export function planSparseTileClosurePool(
     }
   }
 
+  // A constrained allocation may fall short; in that case retain existing
+  // tier priorities. Full-screen cap is sufficient even without extra slack.
+  const fullSlab1Wave0 = observedSingleSlab && slab1Cap >= observedCap;
+
   // Mathematical worst-case wave bound:
   // In Wave 0 (`pre_alloc_extended_tiles`), 3-tier priority reserves Wave 0 capacity for SSSR/VBAO/Half-GI:
   //   - Tier 1 (`COAT`): full `[0, slab1Cap)`
@@ -279,7 +295,7 @@ export function planSparseTileClosurePool(
     maxWaves = 1;
   } else if (!hasSlab2 || slab2Cap >= slab1Cap) {
     const s1LowCap = Math.max(64, Math.floor(slab1Cap / 16));
-    const eff0 = Math.max(1, s1LowCap - 63);
+    const eff0 = Math.max(1, (fullSlab1Wave0 ? slab1Cap : s1LowCap) - 63);
     const eff1 = Math.max(1, slab1Cap - 63);
     const remAfterWave0 = Math.max(0, maxTilePixels - eff0);
     maxWaves = Math.min(tileCount, 1 + Math.ceil(remAfterWave0 / eff1));
@@ -333,6 +349,7 @@ export function planSparseTileClosurePool(
     eonBytes,
     slab1WordBase,
     slab1Cap,
+    fullSlab1Wave0,
     slab2WordBase,
     slab2Cap,
     mixedNodesWordBase,
@@ -367,7 +384,7 @@ export function sparseClosurePoolMetaWords(plan: SparseTileClosurePoolPlan): Uin
   words[12] = 0; // total_waves_executed (mirrored from ctrl[15])
   words[13] = 0; // last_wave_active_tiles (mirrored from ctrl[3])
   words[14] = 1; // legacy constant y
-  words[15] = 1; // legacy constant z
+  words[15] = plan.fullSlab1Wave0 ? 2 : 1; // private Wave-0 single-slab capacity mode
   return words;
 }
 
@@ -1345,7 +1362,11 @@ fn pre_alloc_extended_tiles(
         //   Tier 1 (COAT): full [0, s1_cap) -> guarantees 100% of COAT tiles fit in Wave 0 (0 wave VBAO/Half-GI!).
         //   Tier 2 (SLAB2 without COAT): 75% of s1_cap -> guarantees 25% headroom for COAT while keeping anisotropy in Wave 0.
         //   Tier 3 (EON/emissive/canopy): 6.25% soft cap -> prevents bulk EON surfaces from evicting COAT/SLAB2.
-        let sparse_mode = s1_cap < tile_cap * 64u;
+        // Mode 2 is published only after a prior actual single-slab demand fit
+        // the selected cap including tile slack. Never apply it to dual slabs.
+        // Any larger current demand still enters the same exact spill path.
+        let full_single_slab_wave0 = pool[3u].w == 2u && s2_cap == 0u;
+        let sparse_mode = s1_cap < tile_cap * 64u && !full_single_slab_wave0;
         let is_coat_tile = (tf & ${CLOSURE_TILE_FLAG_COAT}u) != 0u;
         let is_s2_tile = (tf & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u;
         let s1_low_cap = max(64u, s1_cap >> 4u);
@@ -1473,7 +1494,7 @@ fn prepare_wave_clear_indirect() {
     atomicStore(&ctrl[14u], 0u);
     let m2 = pool[2u];
     pool[2u] = vec4u(m2.x, m2.y, atomicLoad(&ctrl[16u]), atomicLoad(&ctrl[17u]));
-    pool[3u] = vec4u(atomicLoad(&ctrl[15u]), atomicLoad(&ctrl[3u]), 1u, 1u);
+    pool[3u] = vec4u(atomicLoad(&ctrl[15u]), atomicLoad(&ctrl[3u]), 1u, pool[3u].w);
     return;
   }
   let prev_active = min(atomicLoad(&ctrl[3u]), tile_cap);
@@ -1546,7 +1567,7 @@ fn finalize_wave_tile_indirect() {
 
   let m2 = pool[2u];
   pool[2u] = vec4u(m2.x, m2.y, atomicLoad(&ctrl[16u]), atomicLoad(&ctrl[17u]));
-  pool[3u] = vec4u(atomicLoad(&ctrl[15u]), wave_active, 1u, 1u);
+  pool[3u] = vec4u(atomicLoad(&ctrl[15u]), wave_active, 1u, pool[3u].w);
 }
 
 // MegaLights must finish all material samples before its frame-wide history filter.
