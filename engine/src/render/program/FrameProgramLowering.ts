@@ -3667,7 +3667,7 @@ function compileSceneGraph(
     assertTextureProduct(plan, graph, "ao-preview-radiance", reconstructionInput);
   }
   let reconstructedRadiance = reconstructionInput;
-  let postTaaDepth: ResourceId = result.frame.depth;
+  let postTaaDepth: ResourceId = sceneDepth;
   if (temporalPolicy === "native" || temporalPolicy === "upscale") {
     reconstructedRadiance = graph.withStage("native-taa", "NativeTaa", () =>
       initial.nativeTaa.addToGraph(
@@ -3705,9 +3705,10 @@ function compileSceneGraph(
         (name, resolve) => bind(`native-taa/${name}`, (bindings) => resolve(bindings.nativeTaa))
       )
     );
-    // When GroundCover replaced sceneDepth with transient gcDepthId, copy final sceneDepth back
-    // into persistent depthCurrent after NativeTaa so next frame's depthPrevious sees grass + impostors.
-    if (sceneDepth !== result.frame.depth) {
+    // A new resource version (impostor writes) is not a new physical depth backing.
+    // Only GroundCover's distinct transient backing requires a history copy;
+    // branching a write from the old persistent version creates a dependency cycle.
+    if (graph.getResourceNode(sceneDepth).resource_id !== graph.getResourceNode(result.frame.depth).resource_id) {
       const syncDepthNode = graph.withStage("native-taa", "NativeTaa", () =>
         graph.add("Temporal/sync depth history", nativeFrame, (data, resources, context) => {
           const frame = data.bindings;
