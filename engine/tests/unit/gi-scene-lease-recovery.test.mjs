@@ -113,6 +113,29 @@ function createMockCommand() {
   };
 }
 
+test("World lease trusts exact ordinal/product/lifetime source proof when journal lacks a narrow hint", () => {
+  const {device}=createMockDevice();
+  const scene={queryBindingsReadable:()=>true};
+  const product={publicationActive:true,productTableSlot:3,productGeneration:4};
+  const world={}; const input={world,products:[product],window:{center:[0,0,0],half:10},trailingTransactions:false};
+  const make=(accept)=>{
+    const lease=new GiSceneLease(device,scene,undefined,()=>undefined);
+    let valid=false,refreshes=0,tlases=0,begins=0;const proofs=[];
+    const source={isCurrent:()=>valid,refreshInPlace:(_,proof)=>{proofs.push(proof);if(accept&&proof){valid=true;return true}return false}};
+    lease.current={serial:1,tier:"fine",domain:{low:[-64,-64,-64],high:[64,64,64]},source,transforms:{refresh:()=>{refreshes++}},query:{leasesValid:true,invalidateTopLevel:()=>{tlases++}},products:[product],leases:[{productTableSlot:3,productGeneration:4}]};
+    lease.begin=()=>{begins++};
+    return {lease,proofs,why:()=>({valid,refreshes,tlases,begins})};
+  };
+  const exact=make(true);exact.lease.frame(createMockCommand(),1,input);
+  assert.deepEqual(exact.proofs,[true]);assert.deepEqual(exact.why(),{valid:true,refreshes:1,tlases:1,begins:0});
+  const changed=make(false);changed.lease.frame(createMockCommand(),1,input);
+  assert.deepEqual(changed.proofs,[true]);assert.deepEqual(changed.why(),{valid:false,refreshes:0,tlases:0,begins:1});
+  const invalid=make(true);invalid.lease.current.query.leasesValid=false;invalid.lease.frame(createMockCommand(),1,input);
+  assert.deepEqual(invalid.proofs,[]);assert.deepEqual(invalid.why(),{valid:false,refreshes:0,tlases:0,begins:1});
+  const trailing=make(true);trailing.lease.frame(createMockCommand(),1,{...input,trailingTransactions:true});
+  assert.deepEqual(trailing.proofs,[]);assert.deepEqual(trailing.why(),{valid:false,refreshes:0,tlases:0,begins:0});
+});
+
 test("GiSceneLease tryBuild never deadlocks pending.building on transient candidate-state or retirement races", () => {
   const requeued = [];
   let available = false;

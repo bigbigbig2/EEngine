@@ -297,15 +297,14 @@ export class GiSceneLease {
     }
     const productMismatch =
       this.current !== null && !this.matchesGenerationProducts(this.current, input.products);
-    let stale = this.current !== null && (!this.current.source.isCurrent(command) || productMismatch);
+    const invalidLeases = this.current !== null && !this.current.query.leasesValid;
+    let stale = this.current !== null && (!this.current.source.isCurrent(command) || productMismatch || invalidLeases);
     const outside = this.current === null || !this.contains(input.window);
     if (
       stale &&
-      !productMismatch &&
-      (input.allowInPlaceRefresh === true || input.allowMaterialRemap === true) &&
-      !input.trailingTransactions &&
+      !productMismatch && !invalidLeases &&
       this.current !== null &&
-      this.current.source.refreshInPlace(command, input.allowMaterialRemap === true)
+      this.refreshProvenSource(command, this.current.source, input)
     ) {
       // Refresh the live generation's transforms & TLAS in place even when `outside` is true:
       // `this.current` still serves shadow/GI rays until a centered replacement promotes, so
@@ -356,9 +355,7 @@ export class GiSceneLease {
       // non-structural rigid-body motion; refresh the pending snapshot in place instead.
       if (
         !(
-          (input.allowInPlaceRefresh === true || input.allowMaterialRemap === true) &&
-          !input.trailingTransactions &&
-          pending.source.refreshInPlace(command, input.allowMaterialRemap === true)
+          this.refreshProvenSource(command, pending.source, input)
         )
       ) {
         this.abandon(pending);
@@ -437,6 +434,20 @@ export class GiSceneLease {
         this.failure = error;
       }
     );
+  }
+
+  /** Journal hints permit a cheap refresh. They do not decide structural equivalence.
+   * If the hint is unavailable/coarse, the existing strict ordinal/product-geometry/lifetime
+   * proof can still qualify the current source after a table replacement. Never refresh
+   * across a trailing mutation, a different Product set, or a failed geometry identity proof. */
+  private refreshProvenSource(
+    command: GPUCommandContext, source: GeometryQueryInstanceSnapshot,
+    input: { readonly trailingTransactions: boolean; readonly allowInPlaceRefresh?: boolean; readonly allowMaterialRemap?: boolean }
+  ): boolean {
+    if (input.trailingTransactions) return false;
+    if (input.allowMaterialRemap === true) return source.refreshInPlace(command, true);
+    if (input.allowInPlaceRefresh === true && source.refreshInPlace(command)) return true;
+    return source.refreshInPlace(command, true);
   }
 
   private matchesGenerationProducts(
