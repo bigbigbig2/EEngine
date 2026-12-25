@@ -46,8 +46,8 @@ export function localLightAllTupleCpu(ids: ArrayLike<number>, allOffset: number,
   return (ids[allOffset + index] ?? 0) >>> 0;
 }
 
-export function localLightGlobalTupleCpu(ids: ArrayLike<number>, globalOffset: number, index: number): number {
-  return (ids[globalOffset + index] ?? 0) >>> 0;
+export function localLightGlobalTupleCpu(ids: ArrayLike<number>, globalOffset: number, index: number, allOffset = 0): number {
+  return localLightAllTupleCpu(ids, allOffset, (ids[globalOffset + index] ?? 0) >>> 0);
 }
 
 export function localLightClusterTupleCpu(
@@ -55,8 +55,9 @@ export function localLightClusterTupleCpu(
   indicesOffset: number,
   rangeOffset: number,
   index: number,
+  allOffset = 0,
 ): number {
-  return (ids[indicesOffset + rangeOffset + index] ?? 0) >>> 0;
+  return localLightAllTupleCpu(ids, allOffset, (ids[indicesOffset + rangeOffset + index] ?? 0) >>> 0);
 }
 
 export function localLightReceiverCountCpu(
@@ -88,9 +89,9 @@ export function localLightReceiverTupleCpu(
     return localLightAllTupleCpu(ids, allOffset, index);
   }
   if (index < rangeCount) {
-    return localLightClusterTupleCpu(ids, indicesOffset, rangeOffset, index);
+    return localLightClusterTupleCpu(ids, indicesOffset, rangeOffset, index, allOffset);
   }
-  return localLightGlobalTupleCpu(ids, globalOffset, index - rangeCount);
+  return localLightGlobalTupleCpu(ids, globalOffset, index - rangeCount, allOffset);
 }
 
 /**
@@ -113,12 +114,12 @@ export function localLightTileSliceUnionCpu(params: {
   readonly sliceMask: number;
   readonly maxTileLights?: number;
 }): LocalLightTileUnionCpu {
-  const maxTile = params.maxTileLights ?? 64;
+  const maxTile = params.maxTileLights ?? 128;
   const admitted = params.admitted >>> 0;
   if (admitted === 0 || params.mode === LOCAL_LIGHT_MODE.NONE) {
     return { exactTile: true, overflow: false, tuples: new Uint32Array(0) };
   }
-  if (admitted <= maxTile) {
+  if (admitted <= maxTile || params.mode === LOCAL_LIGHT_MODE.DIRECT) {
     const unique: number[] = [];
     const seen = new Set<number>();
     for (let i = 0; i < admitted; i++) {
@@ -139,41 +140,32 @@ export function localLightTileSliceUnionCpu(params: {
   }
   const unique: number[] = [];
   const seen = new Set<number>();
-  let overflow = false;
   for (let gi = 0; gi < params.globalCount; gi++) {
-    const t = localLightGlobalTupleCpu(params.ids, params.globalOffset, gi);
+    const t = localLightGlobalTupleCpu(params.ids, params.globalOffset, gi, params.allOffset);
     if (seen.has(t)) {
       continue;
-    }
-    if (unique.length >= maxTile) {
-      overflow = true;
-      break;
     }
     seen.add(t);
     unique.push(t);
   }
   const tx = Math.min(Math.max(0, params.tileX | 0), Math.max(0, params.tilesX - 1));
   const ty = Math.min(Math.max(0, params.tileY | 0), Math.max(0, params.tilesY - 1));
-  for (let s = 0; s < LOCAL_LIGHT_DEPTH_SLICES && !overflow; s++) {
+  for (let s = 0; s < LOCAL_LIGHT_DEPTH_SLICES; s++) {
     if (((mask >>> s) & 1) === 0) {
       continue;
     }
     const cluster = tx + (ty + s * params.tilesY) * params.tilesX;
     const range = params.lookups[cluster] ?? { offset: 0, count: 0 };
     for (let ci = 0; ci < range.count; ci++) {
-      const t = localLightClusterTupleCpu(params.ids, params.indicesOffset, range.offset, ci);
+      const t = localLightClusterTupleCpu(params.ids, params.indicesOffset, range.offset, ci, params.allOffset);
       if (seen.has(t)) {
         continue;
-      }
-      if (unique.length >= maxTile) {
-        overflow = true;
-        break;
       }
       seen.add(t);
       unique.push(t);
     }
   }
-  return { exactTile: !overflow, overflow, tuples: Uint32Array.from(unique) };
+  return { exactTile: true, overflow: false, tuples: Uint32Array.from(unique) };
 }
 
 /**
@@ -186,11 +178,19 @@ export function localLightConsumerHelpersWgsl(dataIdent = "local_data", prefix =
 fn ${prefix}_all_tuple(index: u32) -> u32 {
   return ${dataIdent}.ids[${dataIdent}.all_offset + index];
 }
-fn ${prefix}_global_tuple(index: u32) -> u32 {
+// Sparse payload entries are exact publication ordinals; all-list entries
+// remain complete typed tuples. This keeps buffer sizes unchanged.
+fn ${prefix}_global_ordinal(index: u32) -> u32 {
   return ${dataIdent}.ids[${dataIdent}.global_offset + index];
 }
-fn ${prefix}_cluster_tuple(range_offset: u32, index: u32) -> u32 {
+fn ${prefix}_cluster_ordinal(range_offset: u32, index: u32) -> u32 {
   return ${dataIdent}.ids[${dataIdent}.indices_offset + range_offset + index];
+}
+fn ${prefix}_global_tuple(index: u32) -> u32 {
+  return ${prefix}_all_tuple(${prefix}_global_ordinal(index));
+}
+fn ${prefix}_cluster_tuple(range_offset: u32, index: u32) -> u32 {
+  return ${prefix}_all_tuple(${prefix}_cluster_ordinal(range_offset, index));
 }
 fn ${prefix}_receiver_count(range_count: u32) -> u32 {
   if (${dataIdent}.mode == 1u) {

@@ -193,7 +193,9 @@ export async function runLocalLightWorkGpuOracle(device) {
       check(data[1] === 1 && data[2] & 4, "Count/scatter mismatch was not a flagged DIRECT fallback");
     if (invalidSlot) check(data[1] === 1 && data[2] & 8, "Invalid DB slot was not a correctness failure");
     if (data[1] === 2) {
-      const global = new Set(data.slice(32 + data[9], 32 + data[9] + data[8]));
+      const ordinals = data.slice(32 + data[9], 32 + data[9] + data[8]);
+      check(ordinals.every(ordinal => ordinal < count), "Global ordinal out of complete admitted list");
+      const global = new Set(ordinals.map(ordinal => data[32 + data[7] + ordinal]));
       check(global.size === data[8], "Global tail duplicates");
       const finiteAuthored = authored.filter((light) => light.distance > 0);
       const pointIndices = authored.filter((light) => light.isPointLight),
@@ -209,7 +211,9 @@ export async function runLocalLightWorkGpuOracle(device) {
             (Math.floor(y / 32) + slice * Math.ceil(height / 32)) * Math.ceil(width / 32);
           const offset = lookup[cluster * 2],
             length = lookup[cluster * 2 + 1];
-          const tuples = data.slice(32 + data[12] + offset, 32 + data[12] + offset + length);
+          const ordinals = data.slice(32 + data[12] + offset, 32 + data[12] + offset + length);
+          check(ordinals.every(ordinal => ordinal < count), "Cluster ordinal out of complete admitted list");
+          const tuples = ordinals.map(ordinal => data[32 + data[7] + ordinal]);
           check(new Set(tuples).size === length, "Duplicate cluster light");
           check(!tuples.some((tuple) => global.has(tuple)), "Finite/global overlap");
           if (empty) {

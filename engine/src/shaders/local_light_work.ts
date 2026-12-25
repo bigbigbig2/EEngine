@@ -252,7 +252,7 @@ fn bounds(@builtin(global_invocation_id) id: vec3u) {
   }
   if global {
     let slot = atomicAdd(&output[8], 1u);
-    atomicStore(&output[32u + atomicLoad(&output[9]) + slot], tuple);
+    atomicStore(&output[32u + atomicLoad(&output[9]) + slot], light);
     upper = lower;
   }
   let extent = upper - lower;
@@ -369,7 +369,7 @@ var<workgroup> task_sphere: vec4f;
 var<workgroup> task_plane: vec4f;
 var<workgroup> task_lower: vec3u;
 var<workgroup> task_extent: vec3u;
-var<workgroup> task_meta: vec4u; // region_base, regions, tuple, indices_offset
+var<workgroup> task_meta: vec4u; // region_base, regions, publication ordinal, indices_offset
 var<workgroup> task_capacity: u32;
 var<workgroup> wg_slice_z: array<f32, 25>;
 fn pair_task(group: vec3u, lane: u32, scatter: bool) {
@@ -410,7 +410,7 @@ fn pair_task(group: vec3u, lane: u32, scatter: bool) {
       task_meta = vec4u(
         (task - atomicLoad(&scratch[settings.task_prefix + light])) * 64u,
         atomicLoad(&scratch[base + 7u]),
-        task_tuple,
+        light,
         atomicLoad(&output[12])
       );
       task_capacity = atomicLoad(&output[11]);
