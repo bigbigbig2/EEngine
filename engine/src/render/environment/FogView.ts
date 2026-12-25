@@ -1185,12 +1185,12 @@ export class FogView {
     giCoupling?: FogGiCouplingInputs,
     encodeShadowCwbvhGroup?: (layout: GPUBindGroupLayout) => GPUBindGroup | null,
     alphaResolve?: FogAlphaResolveInputs
-  ): void {
+  ): "gi" | "inline" | "shared" | "none" | null {
     if (this.destroyed || !frame.enabled || !frame.froxelEnabled || this.volumeSet === null) {
       if (this.alphaQueue !== null) {
         this.retireAlphaQueue();
       }
-      return;
+      return null;
     }
 
     const withSharedShadowVolume = Boolean(frame.snapshot.height.shadows && sharedShadowVolume !== undefined);
@@ -1276,7 +1276,7 @@ export class FogView {
           });
         this.pendingInjectTasks.add(task);
       }
-      return;
+      return null;
     }
     const injectPipe = this.getInjectPipeline(
       withShadows,
@@ -1631,6 +1631,7 @@ export class FogView {
     integratePass.end();
 
     this.stagedFroxelEncoded = true;
+    return withGiCoupling ? "gi" : wantShadowCwbvh && shadowCwbvhProbeGroup !== null ? "inline" : withSharedShadowVolume ? "shared" : "none";
   }
 
   /** Commits temporal ping-pong flip & previous view-projection after frame submission. */

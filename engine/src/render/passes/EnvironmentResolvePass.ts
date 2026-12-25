@@ -17,6 +17,7 @@ import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
+import type { StartupOpticalReceipt } from "../program/StartupOpticalReceipt.js";
 import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native/native_transparency.js";
 
 /** One output writer; existing atmosphere, W2 unified three-segment fog
@@ -1150,6 +1151,8 @@ export class EnvironmentResolvePass {
       camera: ResourceId;
       preExposure: ResourceId;
       source?: ResourceId;
+      /** Dynamic frame binding, not a captured startup object in graph cache. */
+      startupOptical?: { readonly startupOpticalReceipt?: StartupOpticalReceipt };
       environment?: ResourceId;
       transmittance?: ResourceId;
       skyView?: ResourceId;
@@ -1376,6 +1379,20 @@ export class EnvironmentResolvePass {
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
       pass.end();
+      const receipt = data.startupOptical?.startupOpticalReceipt;
+      if (receipt && data.clouds) {
+        receipt.consume("clouds", "environment", command, [
+          resources.get(data.clouds.luminance) as GPUTexture,
+          resources.get(data.clouds.transmission) as GPUTexture,
+          resources.get(data.clouds.parameters) as GPUBuffer
+        ], true);
+      }
+      if (receipt && hasFog && data.fog) {
+        receipt.consume("fog", "environment", command, [
+          resources.get(data.fog.parameters) as GPUBuffer,
+          resources.get(data.fog.integrated) as GPUTextureView
+        ], true);
+      }
     });
     const output = node.create("Environment/FinalHDR", {
       kind: "transient_texture",

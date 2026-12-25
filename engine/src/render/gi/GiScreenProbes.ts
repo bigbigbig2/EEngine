@@ -1423,11 +1423,12 @@ export class GiScreenProbes {
   }
 
   /** Encodes the coalesced 1-scope Wave 3 Screen Probes + Edge Stabilizer pipeline (`GI/ScreenProbes`). */
-  encode(command: GPUCommandContext, input: GiScreenProbeEncodeInput): void {
+  /** Returns whether this View actually encoded its current final probe products. */
+  encode(command: GPUCommandContext, input: GiScreenProbeEncodeInput): boolean {
     const pipes = this.pipelines;
     const state = this.views.get(input.view);
     if (this.stopped || pipes === null || state === undefined) {
-      return;
+      return false;
     }
     const physical = input.physical !== null;
     const octPipes = this.octPipelines.get(state.octSize);
@@ -1436,7 +1437,7 @@ export class GiScreenProbes {
     if (octPipes === undefined) this.ensureOctVariant(state.octSize);
     if (octSpatialPipe === undefined) this.ensureOctSpatialShVariant(state.octSize, physical);
     if (octPipes === undefined || octSpatialPipe === undefined) {
-      return;
+      return false;
     }
 
     this.ensureViewBindGroups(state, pipes, octPipes, octSpatialPipe);
@@ -2196,6 +2197,7 @@ export class GiScreenProbes {
       },
       failed: () => {},
     });
+    return true;
   }
 
   releaseView(view: GPUViewContext, fence: Promise<void>): void {

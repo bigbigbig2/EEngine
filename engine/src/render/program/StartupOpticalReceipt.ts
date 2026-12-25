@@ -1,0 +1,142 @@
+/** Startup-only, frame-local evidence. A requested optical domain is not
+ * complete because a pipeline/owner exists: its actual encoded product must
+ * reach every required consumer in this command with the same handles.
+ * No GPU bindings, additional submit, readback, or persistent history. */
+export type OpticalDomain = "world" | "gi" | "reflection" | "clouds" | "fog";
+
+export type OpticalIdentity = readonly (object | number | string)[];
+export type OpticalFrameScope = Readonly<{
+  command: object;
+  scene: object;
+  view: object;
+  session: object;
+  frameIndex: number;
+  sceneEpoch: number;
+  deviceEpoch: number;
+}>;
+
+export type OpticalDemands = Readonly<Partial<Record<OpticalDomain, readonly string[]>>>;
+
+type RecordEntry = Readonly<{ identity: OpticalIdentity; valid: boolean; reason: string | null }>;
+type DomainEvidence = {
+  readonly consumers: readonly string[];
+  product: RecordEntry | null;
+  consumed: Map<string, RecordEntry>;
+};
+
+export type OpticalFrameVerdict = Readonly<{
+  scope: OpticalFrameScope;
+  complete: boolean;
+  reasons: readonly string[];
+  demanded: readonly OpticalDomain[];
+  produced: readonly OpticalDomain[];
+  consumed: readonly OpticalDomain[];
+}>;
+
+const sameProduct = (a: OpticalIdentity, b: OpticalIdentity): boolean =>
+  a.length > 0 && a.length === b.length && a.every((value, index) => value === b[index]);
+
+export class StartupOpticalReceipt {
+  readonly scope: OpticalFrameScope;
+  private readonly domains = new Map<OpticalDomain, DomainEvidence>();
+  private sealed = false;
+  private readonly errors: string[] = [];
+
+  constructor(scope: OpticalFrameScope, demand: OpticalDemands) {
+    this.scope = Object.freeze({ ...scope });
+    for (const name of Object.keys(demand) as OpticalDomain[]) {
+      const consumers = demand[name];
+      if (!consumers || consumers.length === 0) continue;
+      const unique = Object.freeze([...new Set(consumers)]);
+      this.domains.set(name, { consumers: unique, product: null, consumed: new Map() });
+    }
+  }
+
+  wants(domain: OpticalDomain): boolean {
+    return this.domains.has(domain);
+  }
+
+  produce(domain: OpticalDomain, command: object, identity: OpticalIdentity, valid: boolean, reason: string | null = null): void {
+    const entry = this.domains.get(domain);
+    if (!entry || this.sealed) return;
+    if (command !== this.scope.command) {
+      this.errors.push(domain + ": wrong producer command");
+      return;
+    }
+    if (entry.product !== null) {
+      this.errors.push(domain + ": duplicate producer");
+      return;
+    }
+    entry.product = { identity: [...identity], valid: valid && identity.length !== 0, reason };
+  }
+
+  consume(domain: OpticalDomain, consumer: string, command: object, identity: OpticalIdentity, valid: boolean, reason: string | null = null): void {
+    const entry = this.domains.get(domain);
+    if (!entry || this.sealed || !entry.consumers.includes(consumer)) return;
+    if (command !== this.scope.command) {
+      this.errors.push(domain + "/" + consumer + ": wrong consumer command");
+      return;
+    }
+    if (entry.product === null) {
+      this.errors.push(domain + "/" + consumer + ": read before production");
+    }
+    const previous = entry.consumed.get(consumer);
+    if (previous !== undefined) {
+      // Multiple material waves may consume the same current product. They
+      // cannot repair an earlier invalid read by recording a later good one.
+      if (!previous.valid || !valid || !sameProduct(previous.identity, identity)) {
+        this.errors.push(domain + "/" + consumer + ": inconsistent repeated consumption");
+      }
+      return;
+    }
+    entry.consumed.set(consumer, { identity: [...identity], valid: valid && identity.length !== 0, reason });
+  }
+
+  seal(baseMaterialReady: boolean, graphEncoded: boolean): OpticalFrameVerdict {
+    if (this.sealed) throw new Error("Startup optical receipt already sealed");
+    this.sealed = true;
+    const failures = [...this.errors];
+    if (!baseMaterialReady) failures.push("material: bootstrap or incomplete current publication");
+    if (!graphEncoded) failures.push("graph: no completed encoding");
+    const demanded: OpticalDomain[] = [];
+    const produced: OpticalDomain[] = [];
+    const consumed: OpticalDomain[] = [];
+    for (const [name, entry] of this.domains) {
+      demanded.push(name);
+      const product = entry.product;
+      if (!product || !product.valid) {
+        failures.push(name + ": " + (product?.reason ?? "no qualified production"));
+      } else {
+        produced.push(name);
+      }
+      let allConsumers = product?.valid === true;
+      for (const consumer of entry.consumers) {
+        const actual = entry.consumed.get(consumer);
+        if (!actual?.valid || !product || !sameProduct(actual.identity, product.identity)) {
+          allConsumers = false;
+          failures.push(name + "/" + consumer + ": " + (actual?.reason ??
+            (actual ? "product identity mismatch or incomplete" : "no actual consumption")));
+        }
+      }
+      if (allConsumers) consumed.push(name);
+    }
+    return Object.freeze({
+      scope: this.scope, complete: failures.length === 0,
+      reasons: Object.freeze(failures), demanded: Object.freeze(demanded),
+      produced: Object.freeze(produced), consumed: Object.freeze(consumed)
+    });
+  }
+}
+
+/** Use only from the already successful submission fence callback. Frames
+ * from a retired/replaced session or scene/view must not certify its successor. */
+export function canCompleteStartupOptical(
+  verdict: OpticalFrameVerdict,
+  current: Omit<OpticalFrameScope, "command" | "frameIndex">
+): boolean {
+  const s = verdict.scope;
+  return verdict.complete &&
+    s.session === current.session && s.scene === current.scene && s.view === current.view &&
+    s.sceneEpoch === current.sceneEpoch && s.deviceEpoch === current.deviceEpoch;
+}
+

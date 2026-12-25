@@ -441,6 +441,11 @@ export class NativeSurface {
     return this.deferredLighting.megaLightsV2HistoryBytes;
   }
   /** Split Unified MRT `RT2` (`rg32uint`, 8 B/px: mapped normal + flags/geom_oct8/frame_tag) for ContactAO & GI. */
+  /** Activation bits actually packed into the current prepared settings upload. */
+  get preparedGiFadeWord(): number {
+    return this.preparedState ? this.settingsWords[NATIVE_SURFACE_DEBUG_WORDS.borders]! >>> 16 : 0;
+  }
+
   get preparedDeferredGbuf(): GPUTexture | undefined {
     return this.preparedState?.deferredGbuf?.rt2;
   }

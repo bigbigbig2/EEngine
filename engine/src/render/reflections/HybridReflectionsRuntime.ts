@@ -121,6 +121,9 @@ export interface HybridReflectionsResolvedProduct {
   readonly allowCoat: boolean;
   readonly compositeDiagnosticBits: number;
   readonly frameTag?: number;
+  /** Actual route of the encoded product, not a requested or cached pipeline. */
+  readonly opticalWorldRoute?: "cwbvh" | "sdf" | "screen";
+  readonly opticalSurfaceCache?: boolean;
 }
 
 export interface HybridReflectionsFrameInput {
@@ -2755,7 +2758,9 @@ export class HybridReflectionsRuntime {
       strength,
       allowCoat: input.allowCoat,
       compositeDiagnosticBits: pending.compositeDiagnosticBits,
-      frameTag: pending.frameTag
+      frameTag: pending.frameTag,
+      opticalWorldRoute: route.cwbvh ? "cwbvh" : route.sdf ? "sdf" : "screen",
+      opticalSurfaceCache: useSurfaceCache
     };
   }
 

@@ -650,7 +650,7 @@ export class GiRenderer {
     } | null;
     /** True when an active pass outside GI (e.g. volumetric Froxel fog) consumes World SDF clipmaps. */
     readonly needWorldSdf?: boolean;
-  }): void {
+  }): boolean {
     void resources;
     const command = frame.command;
     const input = frame.input;
@@ -675,7 +675,7 @@ export class GiRenderer {
       },
       failed: () => {}
     });
-    if (wq === null || this.stopped) return;
+    if (wq === null || this.stopped) return false;
     let flushStepProbeHistoryForScreen = false;
     let envSkyChanged = false;
     if (frame.primary && this.encodedSerial !== frame.serial) {
@@ -1059,7 +1059,7 @@ export class GiRenderer {
               ? 2
               : 0;
       const stepFlushNow = flushStepProbeHistoryForScreen;
-      this.screenProbes.encode(command, {
+      return this.screenProbes.encode(command, {
         view: input.view,
         width: input.width,
         height: input.height,
@@ -1092,6 +1092,7 @@ export class GiRenderer {
         preferCwbvh8: this.resolveWorldMode(input) === "cwbvh8",
       });
     }
+    return false;
   }
 
   /** Read-only World SDF, Surface Cache, and local light grid handles for GI-coupled consumers (Reflections & Fog). */

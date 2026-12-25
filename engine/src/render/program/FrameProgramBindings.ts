@@ -1,5 +1,6 @@
 import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import type { GiRendererFrame } from "../gi/GiRenderer.js";
+import type { StartupOpticalReceipt } from "./StartupOpticalReceipt.js";
 import type { PrevLitHistory } from "../PrevLitHistory.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import type { HybridReflectionsRuntime } from "../reflections/HybridReflectionsRuntime.js";
@@ -26,6 +27,8 @@ import type { VirtualTextureResidency } from "../../gpu/VirtualTextureResidency.
 /** Only physical, frame-local objects belong here; none enter the topology key. */
 export type SceneFrameBindings = Readonly<{
   kind: "scene";
+  /** Allocated only until actual first complete optical frame is committed. */
+  startupOpticalReceipt?: StartupOpticalReceipt;
   /** The only `indirect-diffuse` producer (scheme S GI) of this View. */
   gi?: GiRendererFrame | null;
   /** Shared half-res previous-frame lit HDR + depth history consumed by GI & Reflections. */
