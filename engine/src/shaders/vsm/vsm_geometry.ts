@@ -617,13 +617,20 @@ fn begin_frame() {
   let sw_pages = min(valid_dirty, settings.source.x);
   let sw_words_per_layer = sw_pages * settings.source.y;
   let sw_groups_x = (sw_words_per_layer + 255u) / 256u;
-  let sw_layers = select(1u, 2u, settings.source.w != 0u);
+  // Separated dynamic-only work never writes or flushes its static SW
+  // layer. Clear just the dynamic layer; unified/static fallback still
+  // clears every layer they can actually write.
+  let sw_layers = select(1u, 2u, settings.source.w != 0u && static_pages != 0u);
   indirect[settings.control.w * 3u + 1u] = vec4u(
     sw_groups_x,
     select(0u, sw_layers, sw_groups_x != 0u),
     1u,
     0u
   );
+  // Actual same-command written bounds, not CPU work capacity. The seed
+  // shader still checks its real dynamic page mask for each admitted page.
+  let seed_xy = (settings.source.z + 7u) / 8u;
+  indirect[settings.control.w * 3u + 2u] = vec4u(seed_xy, seed_xy, sw_pages, 0u);
   for (var chunk = 0u; chunk < settings.control.w; chunk++) {
     let first = chunk * settings.chunk.y;
     let count = min(settings.chunk.y, status.source_count - min(first, status.source_count));
@@ -647,7 +654,8 @@ fn clear_sw_depth(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= words_per_layer) {
     return;
   }
-  let layer_base = select(0u, settings.source.w, id.y != 0u);
+  let dynamic_only_clear = settings.source.w != 0u && status.static_dirty_pages == 0u;
+  let layer_base = select(0u, settings.source.w, id.y != 0u || dynamic_only_clear);
   atomicStore(&sw_depth[layer_base + id.x], 0u);
 }
 

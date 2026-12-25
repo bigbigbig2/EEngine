@@ -52,6 +52,8 @@ struct Candidates {
 var<workgroup> prefix: array<vec4u, 64>;
 var<workgroup> prefix_extra: array<vec2u, 64>;
 var<workgroup> oldest_slot: u32;
+var<workgroup> kept_work_count: u32;
+var<workgroup> nonretained_pair_count: atomic<u32>;
 
 fn scan_lanes(lane: u32, value: vec4u) -> vec4u {
   prefix[lane] = value;
@@ -574,8 +576,11 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   // Card D4: GPU cluster-page triangle incidence budget (384k bounded / 768k high).
   // Truncates lowest-priority tail of allocation.records in strict 3-tier order while always
   // admitting >= 1 page for forward progress. Zero CPU readback, zero extra passes.
-  workgroupBarrier();
+  // The selected records and ownership flags were written by different
+  // lanes to storage. Synchronize storage before lane 0 truncates the tail.
+  storageBarrier();
   let max_tris = constants.budget.x;
+  let separated = (constants.budget.w & 0x80000000u) != 0u;
   if (lane == 0u) {
     var kept = total_selected;
     if (total_selected > 0u) {
@@ -618,60 +623,95 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
         }
       }
 
-      // R2.08: qualify exact work BEFORE HPB/scatter. Reserve every existing
-      // eligible pair first; never evict a later kept or clean sampled page.
-      // Monotone cursor over the physical pool gives O(kept + pool span)
-      // rather than rescanning or stealing live slots for each miss.
-      if ((constants.budget.w & 0x80000000u) != 0u) {
-        let comp_base = constants.control.z;
-        let comp_end = min(constants.budget.z, arrayLength(&metas));
-        let pair_limit = min(constants.budget.w & 0x7fffffffu, 1024u);
-        for (var i = 0u; i < kept; i++) {
-          let rec = allocation.records[i];
-          let vp = rec.virtual_page;
-          if (i >= pair_limit || ((rec.flags & 32u) != 0u && (rec.flags & 64u) == 0u)) {
-            qualify_full_unified(i, comp_base, comp_end);
-            continue;
+    }
+    kept_work_count = kept;
+    if (separated) { atomicStore(&nonretained_pair_count, 0u); }
+  }
+  let comp_base = constants.control.z;
+  let comp_end = min(constants.budget.z, arrayLength(&metas));
+  let pair_limit = min(constants.budget.w & 0x7fffffffu, 1024u);
+  if (separated) {
+    // Budget truncation updates storage records and page/meta ownership before
+    // any lane qualifies a retained pair. Unified mode has no pair barriers.
+    storageBarrier();
+    let kept = workgroupUniformLoad(&kept_work_count);
+    // Phase 1a is read-only for page/meta ownership. A stale foreign backlink
+    // may point at another kept page's valid pair, so do not publish/detach
+    // any pair until every lane has finished its qualification reads.
+    for (var i = lane; i < kept; i += 64u) {
+      let rec = allocation.records[i];
+      var retained = false;
+      if (i < pair_limit && ((rec.flags & 32u) == 0u || (rec.flags & 64u) != 0u)) {
+        let vp = rec.virtual_page;
+        let existing_p1 = pages[vp].fallback_mip >> 16u;
+        if (existing_p1 != 0u) {
+          let cs = existing_p1 - 1u;
+          if (cs >= comp_base && cs < comp_end && metas[cs].virtual_page == vp &&
+              live_comp_backlink(cs)) {
+            allocation.records[i].flags = (rec.flags & 0xffffu) | (existing_p1 << 16u);
+            retained = true;
           }
-          let existing_p1 = pages[vp].fallback_mip >> 16u;
-          if (existing_p1 != 0u) {
-            let cs = existing_p1 - 1u;
-            if (cs >= comp_base && cs < comp_end && metas[cs].virtual_page == vp &&
-                live_comp_backlink(cs)) {
-              publish_comp_pair(i, cs);
+        }
+      }
+      if (!retained) {
+        atomicAdd(&nonretained_pair_count, 1u);
+      }
+    }
+    storageBarrier();
+    // Phase 1b: each qualified pair has a unique reciprocal owner and each
+    // kept record has a unique current virtual page/base slot. Keep the full
+    // historical metadata write, now parallel, without any slot stealing.
+    for (var i = lane; i < kept; i += 64u) {
+      let comp_p1 = allocation.records[i].flags >> 16u;
+      if (comp_p1 != 0u) {
+        publish_comp_pair(i, comp_p1 - 1u);
+      }
+    }
+    storageBarrier();
+    workgroupBarrier();
+  }
+  if (lane == 0u) {
+    let kept = kept_work_count;
+    if (separated && atomicLoad(&nonretained_pair_count) != 0u) {
+      // Phase 2: only non-retained work needs ownership mutation or a new
+      // pair. Detach in the original deterministic record order before the
+      // monotone free scan. Foreign/clean sampled owners remain untouched.
+      for (var i = 0u; i < kept; i++) {
+        let rec = allocation.records[i];
+        if ((rec.flags >> 16u) != 0u) { continue; }
+        if (i >= pair_limit || ((rec.flags & 32u) != 0u && (rec.flags & 64u) == 0u)) {
+          qualify_full_unified(i, comp_base, comp_end);
+        } else {
+          detach_work_comp(i, comp_base, comp_end);
+        }
+      }
+      var cursor = comp_base;
+      for (var i = 0u; i < kept; i++) {
+        let rec = allocation.records[i];
+        if ((rec.flags & VSM_WORK_FULL_UNIFIED) != 0u || (rec.flags >> 16u) != 0u) { continue; }
+        var available = VSM_INVALID_SLOT;
+        while (cursor < comp_end) {
+          let cs = cursor;
+          cursor++;
+          let cm = metas[cs];
+          if (cm.virtual_page < constants.dimensions.z) {
+            let entry = pages[cm.virtual_page];
+            // A retained in-flight pair OR any clean written page is live,
+            // even if that page isn't currently requested.
+            if (vsm_page_is_current(entry, constants.control.x) &&
+                (entry.fallback_mip >> 16u) == cs + 1u &&
+                ((entry.flags & 4u) != 0u || ((entry.flags & 6u) == 0u && entry.reserved_0 != 0u))) {
               continue;
             }
           }
-          detach_work_comp(i, comp_base, comp_end);
+          available = cs;
+          break;
         }
-        var cursor = comp_base;
-        for (var i = 0u; i < kept; i++) {
-          let rec = allocation.records[i];
-          if ((rec.flags & VSM_WORK_FULL_UNIFIED) != 0u || (rec.flags >> 16u) != 0u) { continue; }
-          var available = VSM_INVALID_SLOT;
-          while (cursor < comp_end) {
-            let cs = cursor;
-            cursor++;
-            let cm = metas[cs];
-            if (cm.virtual_page < constants.dimensions.z) {
-              let entry = pages[cm.virtual_page];
-              // A retained in-flight pair OR any clean written page is live,
-              // even if that page isn't currently requested.
-              if (vsm_page_is_current(entry, constants.control.x) &&
-                  (entry.fallback_mip >> 16u) == cs + 1u &&
-                  ((entry.flags & 4u) != 0u || ((entry.flags & 6u) == 0u && entry.reserved_0 != 0u))) {
-                continue;
-              }
-            }
-            available = cs;
-            break;
-          }
-          if (available != VSM_INVALID_SLOT) {
-            clear_comp_backlink(available);
-            publish_comp_pair(i, available);
-          } else {
-            qualify_full_unified(i, comp_base, comp_end);
-          }
+        if (available != VSM_INVALID_SLOT) {
+          clear_comp_backlink(available);
+          publish_comp_pair(i, available);
+        } else {
+          qualify_full_unified(i, comp_base, comp_end);
         }
       }
     }

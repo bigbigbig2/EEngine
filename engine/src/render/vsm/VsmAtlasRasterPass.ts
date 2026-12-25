@@ -472,21 +472,16 @@ export class VsmAtlasRasterPass {
                 pass.setBindGroup(0, clearGroup);
                 pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
               },
-              mergeStaticIntoDynamicSw: (cmd: GPUCommandContext) => {
+              mergeStaticIntoDynamicSw: (cmd: GPUCommandContext, indirect: GPUBuffer, offset: number) => {
                 if (!seedGroup) {
                   return;
                 }
-                const swPitch = native!.swPlan.pitch;
                 const seedPass = beginNativeComputePass(cmd, 206, {
                   label: "VSM/single-pool merge static into dynamic sw"
                 });
                 seedPass.setPipeline(this.seedDynamicSwPipeline.requirePrepared());
                 seedPass.setBindGroup(0, seedGroup);
-                seedPass.dispatchWorkgroups(
-                  Math.ceil(swPitch / 8),
-                  Math.ceil(swPitch / 8),
-                  Math.min(pageCapacity, native!.swPlan.swPageCapacity)
-                );
+                seedPass.dispatchWorkgroupsIndirect(indirect, offset);
                 seedPass.end();
               }
             }

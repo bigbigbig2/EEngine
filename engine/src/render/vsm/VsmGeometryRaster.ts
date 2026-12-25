@@ -356,7 +356,7 @@ export class VsmGeometryRaster {
         bins,
         maxSourcesPerChunk
       );
-      const required = plan.chunkCount * (alignment + (bins + 3) * 16) + 32;
+      const required = plan.chunkCount * (alignment + (bins + 3) * 16) + 48;
       if (required <= settingsBytes) {
         break;
       }
@@ -374,7 +374,7 @@ export class VsmGeometryRaster {
     ) {
       throw new RangeError("VSM shared geometry exceeds negotiated source/bin/dispatch limits");
     }
-    const scratchKey = `${plan.sourceBytes}/${plan.streamBytes}/${plan.indexBytes}/${bins}/${plan.chunkCount}/${swPlan.bufferBytes}`;
+    const scratchKey = `${plan.sourceBytes}/${plan.streamBytes}/${plan.indexBytes}/${bins}/${plan.chunkCount}/${swPlan.bufferBytes}/${plan.chunkCount * 48 + 48}`;
     const previous = reuse?.scratch;
     this.scratch =
       previous?.key === scratchKey && !reuse?.destroyed
@@ -451,7 +451,7 @@ export class VsmGeometryRaster {
       );
       this.indirect = buffer(
         "chunk dispatch and clear indirect",
-        this.plan.chunkCount * 48 + 32,
+        this.plan.chunkCount * 48 + 48,
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
         undefined,
         true
@@ -782,7 +782,7 @@ export class VsmGeometryRaster {
     separated?: Readonly<{
       beginStaticRaster: () => GPURenderPassEncoder;
       clearStatic: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void;
-      mergeStaticIntoDynamicSw: (command: GPUCommandContext) => void;
+      mergeStaticIntoDynamicSw: (command: GPUCommandContext, indirect: GPUBuffer, offset: number) => void;
     }>,
     replaceClearWithSwFlush = false
   ): void {
@@ -853,7 +853,7 @@ export class VsmGeometryRaster {
         // Single-pool VSM 2.0: read cached static slots from atlasDepth, merge dynamic SW depth,
         // then flush & rasterize dynamic WPO bundles into paired composite_slots in the SAME atlasDepth.
         if (this.swPlan.enabled) {
-          separated.mergeStaticIntoDynamicSw(command);
+          separated.mergeStaticIntoDynamicSw(command, this.indirect, this.plan.chunkCount * 48 + 32);
         }
         const composedPass = beginRaster();
         if (this.swPlan.enabled) {
