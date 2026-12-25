@@ -35,6 +35,6 @@ test("actual split shaders evaluate Core8 same source ray, terminal sample and a
  const trace=giSurfaceCacheSplitCwbvh8TraceWgsl(true),shade=giSurfaceCacheSplitShadeWgsl(false);
  assert.match(trace,/ee_authored_sky_le\(&shi_core_meta,profileBase,-ray.dir,n,front\)/);
  assert.match(trace,/hit.origTriIdx/);assert.match(trace,/out.surf=vec4u\(bitcast<vec3u>\(le\)/);
- assert.match(shade,/gi_sc_partition_candidate_supported\(ordinal,receiver\)/);
- assert.match(shade,/baseLo\*=1.0-fraction/);assert.match(shade,/validRays\+\+;\s*bounceSum \+= sampleLo/);
+ assert.match(shade,/gi_sc_partition_candidate_supported\(ordinal,selectionPosition\)/);
+ assert.match(shade,/baseLo\*=1.0-fraction/);assert.match(shade,/cellGeom.position,ray.origin,cellGeom.normal,hitP/);assert.match(shade,/validRays\+\+;\s*bounceSum \+= sampleLo/);
 });

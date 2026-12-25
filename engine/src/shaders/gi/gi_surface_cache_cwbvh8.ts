@@ -503,7 +503,11 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
           f32(gi_surface_cache_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
           f32(gi_surface_cache_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
         );
-        let evalRes = gi_sc_eval_local_light(rec, geometry.position, geometry.normal, lightXi, screenMatchedLocal);
+        // Authored source NEE and cosine bounce partition share the actual
+        // biased visibility origin. Ordinary lights keep their original path;
+        // grid candidate membership remains the true unshifted cell domain.
+        let sampleReceiver=select(geometry.position,origin,light_grid_has_authored_sky(rec.posOrDirType.w));
+        let evalRes = gi_sc_eval_local_light(rec, sampleReceiver, geometry.normal, lightXi, screenMatchedLocal);
         let targetPdf = dot(evalRes.irradiance, vec3f(0.2126, 0.7152, 0.0722));
         let weight = targetPdf * tierScale;
         wSum += weight;
@@ -1105,9 +1109,9 @@ fn gi_sc_partition_candidate_supported(ordinal:u32,pos:vec3f)->bool{
  for(var i=0u;i<n;i++){if(gi_dyn_light_grid_data[tailBase+off+i]==ordinal){return true;}}
  return false;
 }
-fn gi_sc_authored_partition_fraction(slot:u32,tri:u32,receiver:vec3f,normal:vec3f,hitP:vec3f)->f32{
+fn gi_sc_authored_partition_fraction(slot:u32,tri:u32,selectionPosition:vec3f,receiver:vec3f,normal:vec3f,hitP:vec3f)->f32{
  let ordinal=light_grid_authored_coverage_record(&gi_dyn_light_grid_data,gi_dyn_light_uniform.origin.w,slot,tri);
- if(ordinal>=gi_dyn_light_uniform.counts.x||!gi_sc_partition_candidate_supported(ordinal,receiver)){return 0.0;}
+ if(ordinal>=gi_dyn_light_uniform.counts.x||!gi_sc_partition_candidate_supported(ordinal,selectionPosition)){return 0.0;}
  let rec=gi_dyn_light_records[ordinal];let delta=hitP-receiver;let dist2=dot(delta,delta);
  if(dist2<=1e-6||dot(normal,delta)<=0.0||dot(-delta,rec.spotDirCone.xyz)<=0.0){return 0.0;}
  let range=rec.colorRange.w;var window=1.0;
@@ -1230,7 +1234,7 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
         baseLo=bitcast<vec3f>(ch.surf.xyz);
         if((ch.surf.w&4u)!=0u&&(direct.flagsDiag.w&0x80000000u)!=0u){
           let hitP=ray.origin+ray.dir*bitcast<f32>(ch.info.z);
-          let fraction=gi_sc_authored_partition_fraction(ch.info.x>>2u,ch.info.w,cellGeom.position,cellGeom.normal,hitP);
+          let fraction=gi_sc_authored_partition_fraction(ch.info.x>>2u,ch.info.w,cellGeom.position,ray.origin,cellGeom.normal,hitP);
           baseLo*=1.0-fraction;
         }
       } else if hKind == 1u {
