@@ -21,6 +21,16 @@ fn light_grid_decode_tag(type_tag:f32)->u32 {
     return u32(select(type_tag, -1.0-type_tag, type_tag<0.0));
 }
 fn light_grid_casts_shadow(type_tag:f32)->bool { return type_tag>=0.0; }
+fn light_grid_global_tail_count(tag:i32)->u32 {return bitcast<u32>(tag)&0x7fffffffu;}
+fn light_grid_authored_coverage_record(grid:ptr<storage,array<u32>,read>,tag:i32,slot:u32,tri:u32)->u32{
+ if((bitcast<u32>(tag)&0x80000000u)==0u){return 0xffffffffu;}
+ let size=arrayLength(grid);let count=(*grid)[size-1u];
+ for(var i=0u;i<count;i++){
+  let at=size-1u-count*3u+i*3u;
+  if((*grid)[at]==slot&&(*grid)[at+1u]==tri){return (*grid)[at+2u];}
+ }
+ return 0xffffffffu;
+}
 fn light_grid_quadratic_smooth(grid: ptr<storage, array<u32>, read>, type_tag: f32) -> f32 {
     let tag=light_grid_decode_tag(type_tag);
     let profile_id=(tag & 0x7fffffu) >> 2u;

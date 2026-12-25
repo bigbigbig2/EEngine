@@ -359,6 +359,38 @@ fn authored_spot_sample_incident(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3
  inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
  inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth)*light_get_spot_attenuation(src.coneCos,src.penumbraCos,dot(-q.direction,src.direction));return inc;
 }
+// R3 exact finite-source option for an independently authored directional
+// BRDF that cannot be convolved with the legacy center-light approximation.
+// Preserve ordinary lighting's nearest emitting surface range, and never
+// double-apply distance or angular normalization to the finite sphere sample.
+fn finite_sphere_receiver_window(centerDistance:f32,radius:f32,range:f32)->f32 {
+ if(range<=0.0 || range>=1e18){return 1.0;}
+ let ratio=max(0.0,centerDistance-radius)/range;
+ let w=max(0.0,1.0-ratio*ratio*ratio*ratio);return w*w;
+}
+fn sample_finite_point_incident(src:${POINT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
+ if(src.quadratic_smooth>0.0){return authored_point_sample_incident(src,pos,xi);}
+ let radius=max(src.radius,0.0);let centerDistance=length(src.position-pos);
+ var inc:${LIGHT_INCIDENT_TYPE.wgsl_ref};inc.color=vec3f(0.0);inc.direction=vec3f(0.0,1.0,0.0);inc.distance=0.0;inc.radius=0.0;
+ // Point intensity is outward spherical radiant intensity I; the one-sided
+ // emitter Le=I/(pi*r^2) has no inward contribution to an interior receiver.
+ if(radius>0.0 && centerDistance<=radius){return inc;}
+ let q=ee_sample_authored_sphere(pos,src.position,radius,xi);if(!q.valid){return inc;}
+ inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);
+ inc.color=authored_sphere_sample_incident(q,src.color,radius,0.0,0.0)*finite_sphere_receiver_window(centerDistance,radius,src.distance);
+ return inc;
+}
+fn sample_finite_spot_incident(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
+ if(src.quadratic_smooth>0.0){return authored_spot_sample_incident(src,pos,xi);}
+ let radius=max(src.radius,0.0);let centerDistance=length(src.position-pos);
+ var inc:${LIGHT_INCIDENT_TYPE.wgsl_ref};inc.color=vec3f(0.0);inc.direction=vec3f(0.0,1.0,0.0);inc.distance=0.0;inc.radius=0.0;
+ if(radius>0.0 && centerDistance<=radius){return inc;}
+ let q=ee_sample_authored_sphere(pos,src.position,radius,xi);if(!q.valid){return inc;}
+ inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);
+ let cone=light_get_spot_attenuation(src.coneCos,src.penumbraCos,dot(-q.direction,src.direction));
+ inc.color=authored_sphere_sample_incident(q,src.color,radius,0.0,0.0)*finite_sphere_receiver_window(centerDistance,radius,src.distance)*cone;
+ return inc;
+}
 fn get_directional_light_info_by_index(database: ptr<storage, array<u32>>, index: u32) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     let light = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(database, index);
     return get_directional_light_info(light);
@@ -844,6 +876,8 @@ export class GPULightCollection {
   private activeShadowedRectAreaCount = 0;
   private activeUnshadowedRectAreaCount = 0;
   private shadowedAuthoredRadiometry = false;
+  private shadowedLocalSources = false;
+  get hasShadowedLocalSources(): boolean { return this.shadowedLocalSources; }
   get hasShadowedAuthoredRadiometry(): boolean { return this.shadowedAuthoredRadiometry; }
   private readonly publishingCommands = new WeakSet<GPUCommandContext>();
   get publicationRevision(): number {
@@ -973,6 +1007,7 @@ export class GPULightCollection {
     const previousShadowedRectAreaCount = this.activeShadowedRectAreaCount;
     const previousUnshadowedRectAreaCount = this.activeUnshadowedRectAreaCount;
     const previousShadowedAuthoredRadiometry = this.shadowedAuthoredRadiometry;
+    const previousShadowedLocalSources = this.shadowedLocalSources;
     const previousSourceVersion = this.lastSourceVersion;
     const previousCounts = [
       this.previousPointCount,
@@ -992,6 +1027,7 @@ export class GPULightCollection {
         this.activeShadowedRectAreaCount = previousShadowedRectAreaCount;
         this.activeUnshadowedRectAreaCount = previousUnshadowedRectAreaCount;
         this.shadowedAuthoredRadiometry = previousShadowedAuthoredRadiometry;
+        this.shadowedLocalSources = previousShadowedLocalSources;
         this.lastSourceVersion = previousSourceVersion;
         [
           this.previousPointCount,
@@ -1020,6 +1056,8 @@ export class GPULightCollection {
     const activeSpotIds: number[] = [];
     const activeRectAreaIds: number[] = [];
     let shadowedRectAreaCount = 0;
+    let shadowedLocalSources=false;
+    let shadowedAuthoredRadiometry=false;
     const pointIdentities: number[] = [];
     const spotIdentities: number[] = [];
     const rectIdentities: number[] = [];
@@ -1041,6 +1079,8 @@ export class GPULightCollection {
         pointTable.set(slot, record);
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
           activePointIds.push(localLightId(slot, 0));
+          shadowedLocalSources ||= light.casts_shadow;
+          shadowedAuthoredRadiometry ||= light.casts_shadow && record.quadratic_smooth>0;
         }
       } else if ((light as DirectionalLight).isDirectionalLight === true) {
         directionalIdentities.push(light.id);
@@ -1052,6 +1092,8 @@ export class GPULightCollection {
         spotTable.set(slot, record);
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
           activeSpotIds.push(localLightId(slot, 1));
+          shadowedLocalSources ||= light.casts_shadow;
+          shadowedAuthoredRadiometry ||= light.casts_shadow && record.quadratic_smooth>0;
         }
       } else if ((light as RectAreaLight).isRectAreaLight === true) {
         const rectLight = light as RectAreaLight;
@@ -1069,6 +1111,8 @@ export class GPULightCollection {
         rectAreaTable.set(slot, record);
         if (hasRadiance) {
           activeRectAreaIds.push(localLightId(slot, 2));
+          shadowedLocalSources ||= light.casts_shadow;
+          shadowedAuthoredRadiometry ||= light.casts_shadow && (record.quadratic_smooth>0 || authored!==undefined);
           if ((record.flags & LIGHT_FLAG_CASTS_SHADOW) !== 0) {
             shadowedRectAreaCount++;
           }
@@ -1091,8 +1135,8 @@ export class GPULightCollection {
       nextActiveIds[rectOffset + i] = activeRectAreaIds[i]!;
     }
     this.activeLocalIds = nextActiveIds;
-    this.shadowedAuthoredRadiometry = lights.some(l => l.casts_shadow &&
-      (internalQuadraticSmooth(l)>0 || internalAuthoredDirectionalEmitter(l)!==undefined));
+    this.shadowedAuthoredRadiometry = shadowedAuthoredRadiometry;
+    this.shadowedLocalSources = shadowedLocalSources;
     this.activeShadowedRectAreaCount = shadowedRectAreaCount;
     this.activeUnshadowedRectAreaCount = activeRectAreaIds.length - shadowedRectAreaCount;
 

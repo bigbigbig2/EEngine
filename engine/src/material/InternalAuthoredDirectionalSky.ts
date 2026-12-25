@@ -9,6 +9,8 @@ const profiles = new WeakMap<AppearanceGraph, AuthoredDirectionalSky>();
 export interface AuthoredDirectionalSky {
   readonly key: string;
   readonly words: readonly number[];
+  /** Authenticated release placement, not a radiometric coefficient. */
+  readonly sourceGeometryIdentity?: string;
 }
 
 /** Packed common evaluator parameters (f32): sky angles[2], configXYZ[27],

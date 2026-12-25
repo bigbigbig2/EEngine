@@ -1,3 +1,5 @@
+import { authoredDirectionalSky } from "../material/InternalAuthoredDirectionalSky.js";
+import { authoredEmitterPlacementIdentity } from "../light/InternalAuthoredEmitterBinding.js";
 import { GPU_INSTANCE_FLAGS } from "./GpuInstanceAbi.js";
 import { shadingGeometryProfileKey } from "./GpuShadingProgramAbi.js";
 import { GeometryPublicationColumns } from "./GeometryPublicationColumns.js";
@@ -69,6 +71,7 @@ interface Placement {
   readonly primitives: readonly Primitive[];
   readonly material?: StandardMaterial;
   readonly source?: RenderSource;
+  readonly authoredEmitterIdentity?: string;
 }
 interface Primitive {
   readonly id: number;
@@ -96,6 +99,10 @@ interface Row {
   readonly localAsset: number;
   readonly profile: VirtualGeometryGeometryProfile;
   readonly material: StandardMaterial;
+}
+function authoredRowFlags(row: Row): number {
+  const key=row.placement.authoredEmitterIdentity, graph=row.material.appearance_definition?.graph;
+  return row.primitive.flags | (key&&graph&&authoredDirectionalSky(graph)?.sourceGeometryIdentity===key?GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement:0);
 }
 interface Candidate {
   readonly revision: number;
@@ -653,11 +660,10 @@ export class ScenePublication {
           moved.add(old.key);
           for (const value of primitive.transform) transforms.push(value);
         }
-        if (primitive.flags !== old.primitive.flags) {
-          flagIndices.push(at);
-          flags.push(old.part ? primitive.flags : primitive.flags | GPU_INSTANCE_FLAGS.GeometryPending);
-        }
-        rowUpdates.set(at, { ...old, placement, primitive });
+        const nextRow={...old,placement,primitive};
+        const oldFlags=authoredRowFlags(old),nextFlags=authoredRowFlags(nextRow);
+        if(nextFlags!==oldFlags){flagIndices.push(at);flags.push(old.part?nextFlags:nextFlags|GPU_INSTANCE_FLAGS.GeometryPending);}
+        rowUpdates.set(at,nextRow);
       }
     }
     const settled: string[] = [];
@@ -1129,6 +1135,7 @@ export class ScenePublication {
       retain(content);
       const definition = content.definition;
       const root = records.transforms.subarray(i * 16, i * 16 + 16);
+      const boundEmitter=definition.primitives.length===1?authoredEmitterPlacementIdentity(source,id,root):undefined;
       const primitives = definition.primitives.map((primitive, ordinal) => {
         const impostorLayer = primitive.impostorLayer;
         return {
@@ -1165,7 +1172,7 @@ export class ScenePublication {
           ),
         };
       });
-      placements.set(id, { key: `${prefix}:${id}`, content, primitives, source });
+      placements.set(id, { key: `${prefix}:${id}`, content, primitives, source,...(boundEmitter?{authoredEmitterIdentity:boundEmitter}:{}) });
     }
     return placements;
   }
@@ -1896,14 +1903,14 @@ export class ScenePublication {
         geometryIndices[i] = 0;
         productTableSlots[i] = 0;
         productGenerations[i] = 0;
-        flags[i] = row.primitive.flags | GPU_INSTANCE_FLAGS.GeometryPending;
+        flags[i] = authoredRowFlags(row) | GPU_INSTANCE_FLAGS.GeometryPending;
         continue;
       }
       const shard = row.part.shard;
       geometryIndices[i] = shard.assetReferenceBegin + row.localAsset;
       productTableSlots[i] = shard.productTableSlot;
       productGenerations[i] = shard.productGeneration;
-      flags[i] = row.primitive.flags;
+      flags[i] = authoredRowFlags(row);
       const record = new DataView(
         shard.descriptor.assetRecords.buffer,
         shard.descriptor.assetRecords.byteOffset + row.localAsset * 128,

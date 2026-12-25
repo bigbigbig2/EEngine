@@ -59,6 +59,7 @@ export interface GiLightCpuRecord {
   readonly castsShadow?: boolean;
   readonly quadraticSmooth?: number;
   readonly authoredSky?: AuthoredDirectionalSky;
+  readonly sourceTriangleIndices?: readonly number[];
   /** Unit right axis for GI_LIGHT_TYPE_RECT_AREA (up = cross(spotDir, rectRight)). */
   readonly rectRight?: readonly [number, number, number];
   /** Half-width in meters for GI_LIGHT_TYPE_RECT_AREA. */
@@ -83,6 +84,7 @@ export interface GiLightGridBuildResult {
   readonly recordData: Float32Array;
   /** Nonzero authored profiles, in reverse ordinal order at gridData suffix. */
   readonly profileData: Float32Array;
+  readonly authoredCoverageCount: number;
   readonly pageCounts: Uint32Array;
   readonly pageIndices: Uint32Array;
   readonly globalIndices: Uint32Array;
@@ -93,6 +95,24 @@ export interface GiLightGridBuildResult {
 }
 
 const EMPTY_LIGHT_PROFILES = new Float32Array(0);
+export interface GiAuthoredMaterialSource { readonly materialSlot:number; readonly authoredSky?:AuthoredDirectionalSky }
+const EMPTY_AUTHORED_SOURCES:readonly GiAuthoredMaterialSource[]=[];
+/** Only the current authenticated source/triangle and actual light-record ordinal
+ * are linked. Arbitrary analytic lights, removed proposals and clones do not
+ * match. No common buffer or ordinary-scene allocation. */
+export function giAuthoredCoverageTable(lights:readonly GiLightCpuRecord[],materials:readonly GiAuthoredMaterialSource[]):number[]{
+  if(!materials.some(m=>m.authoredSky?.sourceGeometryIdentity!==undefined))return [];
+  const slots=new Map<string,number>();
+  for(const m of materials){const key=m.authoredSky?.sourceGeometryIdentity;if(key){if(slots.has(key))throw new Error("Ambiguous authored GI material source identity");slots.set(key,m.materialSlot);}}
+  const rows:number[]=[],seen=new Set<string>();
+  for(const [i,l] of lights.entries()){
+    const key=l.authoredSky?.sourceGeometryIdentity, slot=key===undefined?undefined:slots.get(key);
+    if(slot===undefined||!l.sourceTriangleIndices?.length||l.type!==GI_LIGHT_TYPE_RECT_AREA||l.castsShadow===false||l.twoSided)continue;
+    if(!Number.isSafeInteger(slot)||slot<0||slot>=0xffffffff||i>=0xffffffff)throw new Error("Invalid authored GI coverage address");
+    for(const tri of l.sourceTriangleIndices){const id=slot+":"+tri;if(seen.has(id))throw new Error("Duplicate authored GI proposal partition");seen.add(id);rows.push(slot,tri,i);}
+  }
+  return rows;
+}
 
 const lum709 = (r: number, g: number, b: number): number => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
@@ -113,7 +133,8 @@ export function giBuildLightGridCpu(
   coarseOrigin: GiWorldSdfPageCoord,
   dim = GI_WORLD_SDF_TABLE_DIM,
   kLight = GI_LIGHT_GRID_K_LIGHT,
-  globalMax = GI_LIGHT_GRID_GLOBAL_MAX
+  globalMax = GI_LIGHT_GRID_GLOBAL_MAX,
+  materials:readonly GiAuthoredMaterialSource[]=EMPTY_AUTHORED_SOURCES
 ): GiLightGridBuildResult {
   const slots = dim * dim * dim;
   const lightCount = lights.length;
@@ -137,7 +158,11 @@ export function giBuildLightGridCpu(
 
   const touched = new Map<number, { idx: number; imp: number; id: number }[]>();
   const globalList: { idx: number; imp: number; id: number }[] = [];
-  let profiles: number[] | null = null;
+  const coverage=giAuthoredCoverageTable(lights,materials);
+  const authoredCoverageCount=coverage.length/3;
+  // Reserve a true-u32 suffix table; the actual profile coefficient words
+  // still use the existing reversed f32 layout and backward address.
+  let profiles:number[]|null=coverage.length?new Array(coverage.length+1).fill(0):null;
 
   for (let i = 0; i < lightCount; i++) {
     const l = lights[i]!;
@@ -280,6 +305,8 @@ export function giBuildLightGridCpu(
   }
 
   const tailPool = Uint32Array.from(tailChunks);
+  const profileData=profiles===null?EMPTY_LIGHT_PROFILES:Float32Array.from(profiles.reverse());
+  if(coverage.length){const words=new Uint32Array(profileData.buffer,profileData.byteOffset,profileData.length);words.set(coverage,words.length-coverage.length-1);words[words.length-1]=authoredCoverageCount;}
 
   return {
     lightCount,
@@ -291,7 +318,8 @@ export function giBuildLightGridCpu(
     displacedImportance,
     compensatedImportance,
     recordData,
-    profileData: profiles === null ? EMPTY_LIGHT_PROFILES : Float32Array.from(profiles.reverse()),
+    profileData,
+    authoredCoverageCount,
     pageCounts,
     pageIndices,
     globalIndices,
@@ -408,6 +436,7 @@ function sameLightRecord(a: GiLightCpuRecord, b: GiLightCpuRecord): boolean {
     (a.castsShadow !== false) === (b.castsShadow !== false) &&
     same(a.quadraticSmooth ?? 0, b.quadraticSmooth ?? 0) &&
     a.authoredSky?.key === b.authoredSky?.key &&
+    (a.sourceTriangleIndices===b.sourceTriangleIndices||Boolean(a.sourceTriangleIndices&&b.sourceTriangleIndices&&a.sourceTriangleIndices.length===b.sourceTriangleIndices.length&&a.sourceTriangleIndices.every((v,i)=>v===b.sourceTriangleIndices![i]))) &&
     same3(a.posOrDir, b.posOrDir) &&
     same3(a.colorIntensity, b.colorIntensity) &&
     same(a.range, b.range) &&
@@ -519,7 +548,8 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
   for (const el of lights.source.elements) {
     assertInternalLightRadiometryInput(el);
     const quadraticSmooth = internalQuadraticSmooth(el);
-    const authoredSky = internalAuthoredDirectionalEmitter(el)?.profile;
+    const authoredEmitter=internalAuthoredDirectionalEmitter(el);
+    const authoredSky=authoredEmitter?.profile;
     // Match the actual Node3D source identity and packed radiance. Slot/rank is
     // a per-publication addressing decision, never a GI history owner.
     const id = el.id;
@@ -563,7 +593,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
       const radius = Math.hypot(halfW, halfH);
       out.push({
         id, type: GI_LIGHT_TYPE_RECT_AREA, posOrDir: triple(r.position),
-        colorIntensity: ci, quadraticSmooth, castsShadow: el.casts_shadow, ...(authoredSky ? { authoredSky } : {}),
+        colorIntensity: ci, quadraticSmooth, castsShadow: el.casts_shadow, ...(authoredSky ? { authoredSky } : {}), ...(authoredEmitter?.sourceTriangleIndices?{sourceTriangleIndices:authoredEmitter.sourceTriangleIndices}:{}),
         range, spotDir: triple(r.direction), coneCos: 0, penumbraCos: 0, radius,
         rectRight: right.map(v => v / halfW) as [number, number, number],
         rectHalfW: halfW, rectHalfH: halfH, twoSided: light.twoSided,
@@ -624,6 +654,8 @@ export class GiLightGrid {
   private lastOverrideRevision = -1;
   private lastOrigin: GiWorldSdfPageCoord | null = null;
   private lastSnapshot: GiLightCpuRecord[] = [];
+  private lastMaterialSources:readonly GiAuthoredMaterialSource[]=EMPTY_AUTHORED_SOURCES;
+  private materialCoverageKey="";
   private destroyed = false;
 
   lightCount = 0;
@@ -705,7 +737,8 @@ export class GiLightGrid {
    */
   sync(
     lights: GPULightCollection | undefined,
-    referenceCamera: readonly [number, number, number]
+    referenceCamera: readonly [number, number, number],
+    materialSources:readonly GiAuthoredMaterialSource[]=EMPTY_AUTHORED_SOURCES
   ): { readonly changed: boolean; readonly fullReset: boolean; readonly hadStep: boolean; readonly dirtyBoxes: readonly GiDirtyBox[] } {
     if (this.destroyed) {
       return { changed: false, fullReset: false, hadStep: false, dirtyBoxes: [] };
@@ -719,8 +752,14 @@ export class GiLightGrid {
       this.lastOrigin[2] !== origin[2];
     const overrideRevision = captureOverrideState().revision;
     const revChanged = rev !== this.lastRevision || overrideRevision !== this.lastOverrideRevision;
+    let materialChanged=false;
+    if(materialSources!==this.lastMaterialSources){
+      const key=materialSources.filter(m=>m.authoredSky?.sourceGeometryIdentity!==undefined).map(m=>m.materialSlot+":"+m.authoredSky!.sourceGeometryIdentity).join("|");
+      materialChanged=key!==this.materialCoverageKey;
+      this.materialCoverageKey=key;this.lastMaterialSources=materialSources;
+    }
 
-    if (!revChanged && !originChanged) {
+    if (!revChanged && !originChanged && !materialChanged) {
       return { changed: false, fullReset: false, hadStep: false, dirtyBoxes: [] };
     }
 
@@ -732,7 +771,7 @@ export class GiLightGrid {
 
     const prevLightCount = this.lightCount;
     const prevTailWords = this.tailPoolWords;
-    const built = giBuildLightGridCpu(nextSnapshot, origin);
+    const built = giBuildLightGridCpu(nextSnapshot,origin,GI_WORLD_SDF_TABLE_DIM,GI_LIGHT_GRID_K_LIGHT,GI_LIGHT_GRID_GLOBAL_MAX,materialSources);
     this.lightCount = built.lightCount;
     this.globalCount = built.globalCount;
     this.globalTailCount = built.globalTailCount;
@@ -773,7 +812,7 @@ export class GiLightGrid {
     i32[0] = origin[0];
     i32[1] = origin[1];
     i32[2] = origin[2];
-    i32[3] = built.globalTailCount;
+    u32[3] = built.globalTailCount | (built.authoredCoverageCount>0?0x80000000:0);
     u32[4] = built.lightCount;
     u32[5] = built.globalCount;
     u32[6] = GI_LIGHT_GRID_K_LIGHT;
@@ -845,7 +884,7 @@ export class GiLightGrid {
     this.lastOverrideRevision = overrideRevision;
     this.lastOrigin = origin;
     this.lastSnapshot = nextSnapshot;
-    return { changed: actualChanged, fullReset: diff.fullReset, hadStep: diff.hadStep, dirtyBoxes: diff.dirtyBoxes };
+    return { changed: actualChanged||materialChanged, fullReset: diff.fullReset||materialChanged, hadStep: diff.hadStep||materialChanged, dirtyBoxes: diff.dirtyBoxes };
   }
 
   destroy(): void {

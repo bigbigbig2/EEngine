@@ -765,7 +765,7 @@ export class GiRenderer {
           worldSdf?.invalidateBoxes(g3aStep.sdfDirtyBoxes);
         }
 
-        const lightSync = this.lightGrid?.sync(input.lights, refCam) ?? {
+        const lightSync = this.lightGrid?.sync(input.lights,refCam,materials?.lease.sources) ?? {
           changed: false,
           fullReset: false,
           hadStep: false,

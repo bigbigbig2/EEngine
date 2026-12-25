@@ -1035,7 +1035,7 @@ fn main(
     let slots = dim * dim * dim;
     let kLight = gi_light_grid_uniform.counts.z;
     let globalCount = gi_light_grid_uniform.counts.y;
-    let globalTailCount = u32(max(gi_light_grid_uniform.origin.w, 0));
+    let globalTailCount = light_grid_global_tail_count(gi_light_grid_uniform.origin.w);
     let tailMetaBase = 64u + slots * (1u + kLight);
     let tailPoolBase = tailMetaBase + slots * 2u;
     let halfDim = i32(dim / 2u);

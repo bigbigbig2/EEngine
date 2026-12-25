@@ -45,6 +45,8 @@ import { GeometryAttribute } from "../../.test-dist/geometry/GeometryAttribute.j
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
+import { RectAreaLight } from "../../.test-dist/light/RectAreaLight.js";
+import { MEGALIGHTS_V2_FLAGS } from "../../.test-dist/shaders/lighting/megalights_v2.js";
 import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { Sampler2D } from "../../.test-dist/texture/Sampler2D.js";
 import { TextureFilterType } from "../../.test-dist/texture/TextureFilterType.js";
@@ -374,6 +376,44 @@ function makeBlackMat() {
   return m;
 }
 
+/** Uses the existing actual renderer/harness rather than a second scene setup.
+ * Observe the words actually uploaded to MegaLightsV2's temporal consumer and
+ * the real GI light-grid snapshot; source identity changes are not inferred
+ * from count or a CPU-only mock. */
+async function auditR301LightHistory(h,scene,camera,priorPoint){
+ const makeRect=(color)=>{const light=new RectAreaLight();light.position.set(0,0,4);light.width=2;light.height=2;light.color.set(...color);light.radiance=5;light.casts_shadow=true;light.areaRole="ambientFill";light.updateMatrices();return light;};
+ scene.physical_environment.setSolarEnabled(false);priorPoint.intensity=.005;
+ camera.lookAt({x:0,y:0,z:6});camera.update();
+ const red=makeRect([1,0,0]),green=makeRect([0,1,0]),fill=makeRect([1,1,1]);fill.radiance=.015;fill.casts_shadow=false;scene.add(red,fill);
+ const queue=h.device.queue,original=queue.writeBuffer,records=[];
+ queue.writeBuffer=function(buffer,offset,data,...rest){
+   if(buffer.label==="MegaLightsV2/params"&&offset===0){const bytes=data instanceof ArrayBuffer?data.slice(0):data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength);const u=new Uint32Array(bytes),f=new Float32Array(bytes);records.push({frame:u[4],flags:u[5],count:u[6],alpha:f[1],valid:(u[5]&MEGALIGHTS_V2_FLAGS.temporalValid)!==0,moved:(u[5]&MEGALIGHTS_V2_FLAGS.lightsMoved)!==0});}
+   return original.call(this,buffer,offset,data,...rest);
+ };
+ const world=()=>h.renderer.worldStates.get(scene)?.gi;
+ const row=()=>{const lights=h.renderer._environments.get(scene).lights,grid=world()?.lightGrid;return {topology:lights.publicationTopologyRevision,revision:lights.publicationRevision,ids:[...grid?.lastSnapshot?.map(x=>x.id)??[]],rebuilds:grid?.rebuilds??0,count:grid?.lightCount??0};};
+ const next=async(label)=>{const start=records.length;for(let i=0;i<24&&records.length===start;i++)await h.tick(scene,camera,1);const uploaded=records.slice(start);check(uploaded.length>0,label+": no real MegaLights params published");const capture=uploaded[0];return {label,uploaded,capture,owner:row()};};
+ try{
+  await h.waitWorldReady(scene,camera,120);
+  for(let i=0;i<20&&!records.at(-1)?.valid;i++)await h.tick(scene,camera,1);
+  const old=await next("same-count red source steady"),redRgb=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;
+  check(old.capture.valid&&old.owner.ids.includes(red.id),"baseline history/grid source not actually established");
+  scene.remove(red);scene.add(green);
+  const replaced=await next("same-count identity replacement"),greenFirst=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;
+  check(replaced.owner.count===old.owner.count&&replaced.capture.count===old.capture.count,"fixture changed active light count");
+  check(replaced.owner.topology!==old.owner.topology&&!replaced.capture.valid&&replaced.owner.ids.includes(green.id)&&!replaced.owner.ids.includes(red.id)&&replaced.owner.rebuilds>old.owner.rebuilds,"same count replacement failed real consumer identity/history reset");
+  const steady=await next("unchanged new source");check(steady.capture.valid&&steady.owner.topology===replaced.owner.topology,"unchanged frame unnecessarily reset history");
+  await h.tick(scene,camera,4);const greenRgb=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;
+  check(redRgb[0]>redRgb[1]*1.5&&greenRgb[1]>greenRgb[0]*1.5,"actual direct receiver did not follow physical source color");
+  green.position.x=.25;green.updateMatrices();green.radiance=7;
+  const moved=await next("same identity moved and strength changed");check(moved.owner.topology===steady.owner.topology&&moved.owner.revision!==steady.owner.revision&&moved.capture.valid&&moved.capture.moved&&moved.owner.rebuilds>steady.owner.rebuilds,"small continuous light edit did not preserve identity and actual temporal response");
+  scene.remove(fill);scene.add(fill);
+  const reordered=await next("same Rect identities reordered");check(reordered.owner.count===moved.owner.count&&reordered.owner.ids.includes(priorPoint.id)&&reordered.owner.ids.includes(green.id)&&reordered.owner.ids.includes(fill.id),"reorder lost real source identity");
+  check(reordered.capture.valid===(reordered.owner.topology===moved.owner.topology),"reorder temporal reaction differed from actual slot topology");
+  return {old,replaced,steady,moved,reordered,redRgb,greenFirst,greenRgb,scope:"actual local temporal uniform and GI source-grid consumer, same count, physical direct receiver; no all-frame reset"};
+ } finally {queue.writeBuffer=original;}
+}
+
 /** R3.01b production witness. One real reflected receiver, one weak light,
  * explicit solar owner, disjoint blockers; no unrelated material matrix. */
 export async function runR301WeakLightGpuOracle() {
@@ -425,7 +465,10 @@ export async function runR301WeakLightGpuOracle() {
     check(blockedSun.luma>weakOnly.luma*.75 && blockedSun.luma<weakOnly.luma*1.25,
       "blocked bright solar proposal erased or contaminated visible weak source");
     check(!h.errors.length,JSON.stringify(h.errors));
-    return {passed:true,records,scope:"Actual production mirror HitLight receiver: weak-local only, bright sun blocked, both blocked, bright sun open. Existing exact ray route."};
+    clearCaptureOverrides();
+    const history=await auditR301LightHistory(h,scene,camera,pt);
+    check(!h.errors.length,JSON.stringify(h.errors));
+    return {passed:true,records,history,scope:"Actual production mirror HitLight receiver and same-count direct/GI actual source history."};
   } finally {clearCaptureOverrides();await h.dispose([scene]);}
 }
 

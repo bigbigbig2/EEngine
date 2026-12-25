@@ -16,6 +16,8 @@ export interface AuthoredDirectionalEmitter {
   readonly geometryIdentity:string;
   readonly corners:readonly (readonly [number,number,number])[];
   readonly authoredNormal:readonly [number,number,number];
+  /** Authenticated original primitive triangle support; absent on standalone analytic lights. */
+  readonly sourceTriangleIndices?:readonly number[];
 }
 const directionalByLight = new WeakMap<Light,AuthoredDirectionalEmitter>();
 export const internalAuthoredDirectionalEmitter=(light:Light):AuthoredDirectionalEmitter|undefined=>directionalByLight.get(light);
@@ -23,7 +25,8 @@ export function setInternalAuthoredDirectionalEmitter(light:Light, emitter:Autho
   if(!emitter.geometryIdentity || emitter.corners.length!==4 || emitter.corners.some(v=>v.length!==3||v.some(x=>!Number.isFinite(x))) ||
     emitter.authoredNormal.length!==3 || !emitter.authoredNormal.every(Number.isFinite) || Math.abs(Math.hypot(...emitter.authoredNormal)-1)>1e-5 ||
     emitter.profile.words.length!==AUTHORED_SKY_WORDS) throw new RangeError("Invalid actual rectangular emitter identity");
-  directionalByLight.set(light,Object.freeze({...emitter,corners:Object.freeze(emitter.corners.map(v=>Object.freeze([...v]) as readonly [number,number,number])),authoredNormal:Object.freeze([...emitter.authoredNormal]) as readonly [number,number,number]}));
+  if(emitter.sourceTriangleIndices?.some(x=>!Number.isSafeInteger(x)||x<0||x>=0xffffffff))throw new Error("Invalid authored source triangle identity");
+  directionalByLight.set(light,Object.freeze({...emitter,...(emitter.sourceTriangleIndices?{sourceTriangleIndices:Object.freeze([...emitter.sourceTriangleIndices])}:{}),corners:Object.freeze(emitter.corners.map(v=>Object.freeze([...v]) as readonly [number,number,number])),authoredNormal:Object.freeze([...emitter.authoredNormal]) as readonly [number,number,number]}));
   light.notifyChanged();
 }
 export function assertAuthoredRectGeometry(light:Light,position:ArrayLike<number>,direction:ArrayLike<number>,right:ArrayLike<number>,up:ArrayLike<number>):void{
@@ -64,7 +67,7 @@ export function setInternalLightRadiometry(light: Light, profile?: QuadraticSmoo
 export function copyInternalLightRadiometry(target: Light, source: Light): void {
   const smooth = internalQuadraticSmooth(source);
   const directional=directionalByLight.get(source);
-  if(directional)directionalByLight.set(target,directional);else directionalByLight.delete(target);
+  if(directional){const {sourceTriangleIndices:_sourceTriangles,...physical}=directional;directionalByLight.set(target,Object.freeze(physical));}else directionalByLight.delete(target);
   if (smooth === 0) smoothByLight.delete(target);
   else smoothByLight.set(target, smooth);
 }

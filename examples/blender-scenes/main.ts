@@ -1,3 +1,4 @@
+import { registerAuthoredEmitterPlacements } from "../../engine/src/light/InternalAuthoredEmitterBinding.ts";
 import {
   FirstPersonControls,
   PerspectiveCamera,
@@ -595,21 +596,36 @@ async function start(): Promise<void> {
     const unresolvedPrefix="material-face-dependent-emission-unresolved:";
     if (meta.sourceIssues?.some(x=>x.startsWith(unresolvedPrefix)&&!variantNames.has(x.slice(unresolvedPrefix.length))))
       throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: unknown source face-dependent material");
-    // Existing sampled Rect proposal for each authenticated source rectangle.
-    const proposals = plan.rects.map(p => {
-      const light=new RectAreaLight();light.name=p.identity;light.width=p.width;light.height=p.height;
-      light.position.set(...p.position);orientNodePlusZ(light,p.direction,p.right);
-      light.areaRole="direct";light.casts_shadow=true;light.twoSided=false;light.radiance=1;
-      setInternalAuthoredDirectionalEmitter(light,{profile:p.profile,geometryIdentity:p.identity,corners:p.corners,authoredNormal:p.normal});
-      return light;
-    });
     portalRelease=loadAssetRelease(new URL("cooked/release.json",assetBase).href,abort.signal);
     const source = await portalRelease;
     try {
       if(source.product.source.sha256!==meta.cook?.source?.sha256)throw new Error("Authored portal release source mismatch");
       portalMaterials=bindAuthoredPortalProduct(plan,meta.authoredPortalBinding,{releaseId:source.release.root.releaseId,
         sourceSha256:source.product.source.sha256,materialId:source.product.material});
-      for (const proposal of proposals) scene.add(proposal);
+      const variantNodes=new Map<string,string>();
+      const boundProfiles=new Map<string,import("../../engine/src/material/InternalAuthoredDirectionalSky.ts").AuthoredDirectionalSky>();
+      const placements=new Map<number,string>();
+      const boundMaterials=new Map(portalMaterials);
+      for(const n of plan.nodes){
+        // A product material variant must uniquely identify its original placement;
+        // a cloned/runtime instance is separately identified by actual row lineage.
+        if(variantNodes.has(n.variant))throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: shared source placement variant");
+        variantNodes.set(n.variant,n.nodeName);
+        const placement=meta.authoredPortalBinding.placements.find(p=>p.nodeName===n.nodeName)!;
+        const slot=placement.productMaterials[0]!, variant=boundMaterials.get(slot)!;
+        const key=source.release.root.releaseId+":"+placement.instanceId+":"+slot;
+        const profile=Object.freeze({...variant.profile,key:variant.profile.key+":"+key,sourceGeometryIdentity:key});
+        boundMaterials.set(slot,{...variant,profile});boundProfiles.set(n.nodeName,profile);placements.set(placement.instanceId,key);
+      }
+      portalMaterials=boundMaterials;
+      registerAuthoredEmitterPlacements(source,placements);
+      for(const p of plan.rects){
+        const light=new RectAreaLight();light.name=p.identity;light.width=p.width;light.height=p.height;
+        light.position.set(...p.position);orientNodePlusZ(light,p.direction,p.right);
+        light.areaRole="direct";light.casts_shadow=true;light.twoSided=false;light.radiance=1;
+        setInternalAuthoredDirectionalEmitter(light,{profile:boundProfiles.get(p.nodeName)!,geometryIdentity:p.identity,corners:p.corners,authoredNormal:p.normal,sourceTriangleIndices:p.sourceTriangleIndices});
+        scene.add(light);
+      }
     } catch (error) { await source.close(); throw error; }
   }
   if (meta.sourceMaterialContracts?.length) {

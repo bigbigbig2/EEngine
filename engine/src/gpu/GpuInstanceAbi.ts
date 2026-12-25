@@ -52,7 +52,9 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Diagnostic/authoring flag: lock this HasImpostor instance to full 3D VG geometry and suppress impostor routing. */
   DisableImpostorSwitch: 1 << 23,
   /** Transparent instance that does NOT block local-light VSM shadows (alpha blend, thin sheet, or partial transmission < 0.95). */
-  NonBlockingTransparentShadow: 1 << 24
+  NonBlockingTransparentShadow: 1 << 24,
+  /** Exact authenticated authored-source placement, only on original unmoved product row. */
+  AuthoredEmitterPlacement: 1 << 25
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -75,7 +77,8 @@ export const GPU_INSTANCE_VISIBILITY_FLAGS_MASK =
   GPU_INSTANCE_FLAGS.HasImpostor |
   GPU_INSTANCE_FLAGS.ImpostorProxyFollower |
   GPU_INSTANCE_FLAGS.ForceImpostor |
-  GPU_INSTANCE_FLAGS.DisableImpostorSwitch;
+  GPU_INSTANCE_FLAGS.DisableImpostorSwitch |
+  GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement;
 
 export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
   geometry_record_index: 0,
