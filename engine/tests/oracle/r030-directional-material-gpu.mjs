@@ -104,7 +104,7 @@ async function readHdrRois(device,tex){
   const result={size:[tex.width,tex.height],through:roi(53,48),reverse:roi(94,48),hidden:roi(72,48)};b.unmap();b.destroy();return result;
 }
 function close(a,b,t,msg){assert.ok(Math.abs(a-b)<t,msg+": "+a+" / "+b);}
-export async function runR030DirectionalMaterialGpu(){
+export async function runR030DirectionalMaterialGpu({materialFactory=portalMaterial,expectedEmission=expected,verifyPrimaryBack=rgb=>rgb[2]>.2&&rgb[2]>rgb[0]*2}={}){
   const renderer=new Renderer({imageTextureKernels:await evaluationImageKernels(),enableVsm:true,
     autoExposure:false,fixedExposure:1,globalIllumination:{enabled:true,profile:"performance"},
     ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false}});
@@ -122,13 +122,13 @@ export async function runR030DirectionalMaterialGpu(){
     const scene=new Scene();scene.physical_environment.setSource("authored");
     const black=new TextureImage();black.width=black.height=8;black.depth=1;black.data_type="float32";black.color_space=2;
     const blackPixels=new Float32Array(8*8*4);for(let i=0;i<64;i++)blackPixels[i*4+3]=1;black.source=blackPixels.buffer;scene.lights.environment=Texture.from(black);
-    const portal=portalMaterial();
+    const portal=materialFactory();
     const window=Mesh.from(plane("r030-window-plus"),portal);window.position.set(-1.2,0,0);window.castShadow=true;scene.add(window);
     const reverse=Mesh.from(plane("r030-window-reversed",true),portal);reverse.position.set(1.2,0,0);reverse.castShadow=true;scene.add(reverse);
     const witnessMat=new StandardMaterial();witnessMat.name="r030-witness";witnessMat.diffuse_color.set(0,0,0,1);
     witnessMat.emissive_factor.set(1.6,.22,.08,1);witnessMat.roughness_factor=1;witnessMat.specular_factor=0;witnessMat.draw_side=DrawSide.Double;
     const witness=Mesh.from(plane("r030-witness-geometry"),witnessMat);witness.position.set(-1.2,0,-1);scene.add(witness);
-    const hidden=Mesh.from(plane("r030-hidden-camera-portal",true,.23),portalMaterial(true));hidden.position.set(0,0,0);hidden.castShadow=false;scene.add(hidden);
+    const hidden=Mesh.from(plane("r030-hidden-camera-portal",true,.23),materialFactory(true));hidden.position.set(0,0,0);hidden.castShadow=false;scene.add(hidden);
     const green=new StandardMaterial();green.name="r030-hidden-camera-witness";green.diffuse_color.set(0,0,0,1);green.emissive_factor.set(.05,1.3,.08,1);green.specular_factor=0;green.roughness_factor=1;green.draw_side=DrawSide.Double;
     const centerWitness=Mesh.from(plane("r030-hidden-camera-witness-geometry",false,.31),green);centerWitness.position.set(0,0,-1);scene.add(centerWitness);
     const camera=new PerspectiveCamera({aspect:W/H,fov:55,near:.1,far:60});camera.position.set(0,0,5);camera.lookAt({x:0,y:0,z:0});camera.update();
@@ -190,19 +190,19 @@ export async function runR030DirectionalMaterialGpu(){
       const row=rows[i],n=i===5?[0,0,-1]:[0,0,1],wo=reqs[i].direction.map(v=>-v);
       assert.equal(row.status,1,JSON.stringify(row));assert.equal(row.valid,1);assert.equal(row.lightingValid,GI_SCENE_MATERIAL_STATUS.rayDependent,"exact but cannot be baked into a direction-independent GI cell");
       assert.equal(row.front,false,"physical back side "+row.name);
-      row.expectedEmission=expected(wo,n);
+      row.expectedEmission=expectedEmission(wo,n);
       for(let k=0;k<3;k++){close(row.authoredNormal[k],n[k],1e-4,"authored winding");close(row.outgoing[k],wo[k],1e-5,"actual direction");close(row.emission[k],row.expectedEmission[k],1e-4,"actual directional native emission");close(row.diffuse[k],0,1e-4,"no diffuse leakage");}
     }
     assert.equal(rows[6].status,0,"reversed front should pass through");
     const hiddenHit=rows[7];assert.equal(hiddenHit.status,1,"real noncamera must see camera-hidden emitter");assert.equal(hiddenHit.lightingValid,GI_SCENE_MATERIAL_STATUS.rayDependent);assert.equal(hiddenHit.front,false);assert.equal(hiddenHit.flags & GPU_INSTANCE_FLAGS.CastsShadow,0,"authored shadow invisibility preserved");
-    const hideExpected=expected([0,0,1],[0,0,-1]);hideExpected.forEach((v,k)=>close(hiddenHit.emission[k],v,1e-4,"noncamera ray hidden emitter exact Le"));assert.equal(rows[8].status,0,"hidden emitter primary class must not make actual world front opaque");assert.ok(rows[3].emission[0]!==rows[4].emission[0],"different same-point direction must differ");assert.equal(errors.length,0,errors.join(";"));
+    const hideExpected=expectedEmission([0,0,1],[0,0,-1]);hideExpected.forEach((v,k)=>close(hiddenHit.emission[k],v,1e-4,"noncamera ray hidden emitter exact Le"));assert.equal(rows[8].status,0,"hidden emitter primary class must not make actual world front opaque");assert.ok(rows[3].emission[0]!==rows[4].emission[0],"different same-point direction must differ");assert.equal(errors.length,0,errors.join(";"));
     const cacheAudit=await auditBirthEntry(device,state,hits,products);
     scene.remove(window);scene.remove(hidden);let baselineFrames=0;const primaryDeadline=performance.now()+25000;while(baselineFrames<8&&performance.now()<primaryDeadline){const serial=renderer.frame_count;while(renderer.frame_count===serial&&performance.now()<primaryDeadline){renderer.render(view);await new Promise(r=>setTimeout(r,4));}assert.ok(renderer.frame_count>serial,"actual removed-window frame submit");await device.queue.onSubmittedWorkDone();baselineFrames++;}assert.equal(baselineFrames,8);
     const primaryWithoutWindow=await readHdrRois(device,latestHdr);
     const before=primaryWithWindow.through.rgb709,after=primaryWithoutWindow.through.rgb709,back=primaryWithWindow.reverse.rgb709;
     const hiddenBefore=primaryWithWindow.hidden.rgb709,hiddenAfter=primaryWithoutWindow.hidden.rgb709;assert.ok(hiddenBefore[1]>.6&&hiddenBefore[1]>5*hiddenBefore[0],"actual camera-hidden witness must be visible "+JSON.stringify(primaryWithWindow.hidden));for(let k=0;k<3;k++)close(hiddenBefore[k],hiddenAfter[k],.025,"actual camera hidden emitter retained world geometry but not camera hit");
     assert.ok(before[0]>.8&&before[0]>before[2]*5,"actual front witness not visible "+JSON.stringify(primaryWithWindow));
-    assert.ok(back[2]>.2&&back[2]>back[0]*2,"actual reverse directional radiance not visible "+JSON.stringify(primaryWithWindow));
+    assert.ok(verifyPrimaryBack(back),"actual reverse directional radiance not visible "+JSON.stringify(primaryWithWindow));
     for(let k=0;k<3;k++)close(before[k],after[k],.025,"same actual primary front witness with/without window");
     return {ok:true,frames,rows,cacheAudit,primaryWithWindow,primaryWithoutWindow,baselineFrames,worldSource:"Actual live GiSceneQuery/NativeMaterial/GiExactTrace, not an isolated shader or authored sky equivalence",gpuErrors:errors};
   }finally{NativeSurface.prototype.encode=oldEncode;NativeSurface.prototype.encodeDeferredResolve=oldResolve;if(device&&oldCreateTexture)device.createTexture=oldCreateTexture;if(trace)await trace.retire();for(const b of allocations)b.destroy();target?.destroy();renderer.destroy();}

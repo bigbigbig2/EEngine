@@ -2317,6 +2317,16 @@ entry: "runPineMaterialGpu",
     description: "Actual GI world and screen probe sparse Native alpha replay through a perforated canopy."
   }),
   Object.freeze({
+    name: "r030-authored-sky-input",
+    file: "engine/tests/oracle/r030-authored-sky-input-gpu.mjs",
+    entry: "runR030AuthoredSkyInputGpu",
+    requiredLimits: {maxStorageBuffersPerShaderStage:16},
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 150000,
+    description: "Actual source Blender authored directional material, real Native/world hit and cache qualification; no direct-integral claim"
+  }),
+  Object.freeze({
     name: "r112-first-optical-gi-fade",
     file: "engine/tests/oracle/r214-gi-alpha-replay-gpu.mjs",
     entry: "runR112FirstOpticalGiFadeGpu",

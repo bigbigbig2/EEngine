@@ -1,3 +1,4 @@
+import { AUTHORED_SKY_INPUT } from "../../material/InternalAuthoredDirectionalSky.js";
 import {
   createNativeCoverageBindings,
   createNativeMaterialBindings,
@@ -13,6 +14,9 @@ export function giUnsupportedHitInputs(graph: CompiledAppearanceGraph): string[]
   const unsupported: string[] = [];
   for (const input of graph.inputs) {
     if (input.domain === "dynamic") continue;
+    // This private input lowers exclusively to the real ray/face geometry and immutable
+    // source coefficients. Unbound pseudo-inputs are rejected by the graph compiler.
+    if (input.name === AUTHORED_SKY_INPUT && graph.authoredSky && input.domain === "geometry" && input.width === 3) continue;
     const supported =
       (input.domain === "surface" || input.domain === "geometry") &&
       GI_HIT_INPUTS.some((name) => name === input.name);

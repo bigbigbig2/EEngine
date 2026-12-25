@@ -1,3 +1,4 @@
+import { AUTHORED_SKY_INPUT, authoredDirectionalSky, type AuthoredDirectionalSky } from "./InternalAuthoredDirectionalSky.js";
 import { Color } from "../core/Color.js";
 import {
   APPEARANCE_F32_MAX,
@@ -75,6 +76,7 @@ export interface AppearanceProductRoot {
   readonly sourceSamples: readonly number[];
 }
 export interface CompiledAppearanceGraph {
+  readonly authoredSky?: AuthoredDirectionalSky;
   readonly instructions: readonly AppearanceInstruction[];
   readonly outputs: Readonly<Record<string, readonly number[]>>;
   readonly outputMasks: Readonly<Record<string, number>>;
@@ -154,6 +156,9 @@ export function compileAppearanceGraph(
   graph: AppearanceGraph,
   demands?: Readonly<Record<string, number>>
 ): CompiledAppearanceGraph {
+  const sourceSky = authoredDirectionalSky(graph);
+  const usesSky = graph.nodes.some((node) => node.kind === "input" && node.name === AUTHORED_SKY_INPUT);
+  if (usesSky !== Boolean(sourceSky)) throw new RangeError("Authored directional sky input must have its exact private source");
   const order = validateAndSort(graph);
   const instructions: AppearanceInstruction[] = [];
   const unavailableChannels = new Set<number>();
@@ -464,6 +469,7 @@ export function compileAppearanceGraph(
   );
   const usedInputNames = new Set(finalInstructions.filter((i) => i.kind === "input").map((i) => i.input!));
   return Object.freeze({
+    ...(sourceSky && usedInputNames.has(AUTHORED_SKY_INPUT) ? { authoredSky: sourceSky } : {}),
     instructions: Object.freeze(finalInstructions),
     outputs: Object.freeze(finalOutputs),
     outputMasks: Object.freeze({ ...outputMasks }),
@@ -558,6 +564,7 @@ export function selectAppearanceProductProgram(
     )
   );
   return Object.freeze({
+    ...(program.authoredSky && inputNames.has(AUTHORED_SKY_INPUT) ? { authoredSky: program.authoredSky } : {}),
     instructions: Object.freeze(instructions),
     outputs,
     outputMasks: Object.freeze(

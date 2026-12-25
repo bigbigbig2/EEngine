@@ -1,3 +1,5 @@
+import { AUTHORED_SKY_INPUT, authoredDirectionalSkyWgsl } from "../../material/InternalAuthoredDirectionalSky.js";
+import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
 import type {
   CompiledAppearanceGraph,
   CompiledAppearanceInput
@@ -121,8 +123,20 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   const textureQueries = Array<number>(program.samples.length).fill(0);
   const productQueries = Array<number>(program.productReads?.length ?? 0).fill(0);
   const sampleTransformSlots = Array<number>(program.samples.length).fill(-1);
-  const inputSlots = new Map(program.inputs.map((input, slot) => [input.name, slot]));
-  const inputPointCounts = Array<number>(program.inputs.length).fill(1);
+  // A private authored input is an evaluator, never a caller-provided camera
+  // color. Substitute only its real ray geometry inputs in the native ABI.
+  const inputList: CompiledAppearanceInput[] = program.inputs.filter(input => input.name !== AUTHORED_SKY_INPUT);
+  if (program.authoredSky) {
+    for (const [name, width] of [[RAY_MATERIAL_INPUT.outgoing,3],[RAY_MATERIAL_INPUT.geometricNormal,3],[RAY_MATERIAL_INPUT.front,1]] as const) {
+      if (!inputList.some(input => input.name === name)) inputList.push({name,width,domain:"geometry",range:{low:width===1?0:-1,high:1}});
+    }
+  }
+  const actualInputs = Object.freeze(inputList);
+  const inputSlots = new Map(actualInputs.map((input, slot) => [input.name, slot]));
+  const inputPointCounts = Array<number>(actualInputs.length).fill(1);
+  const skyBase = constants.length;
+  if (program.authoredSky) constants.push(...program.authoredSky.words);
+  const evaluatedSkyPoints = new Map<number, string>();
   const spatial = DEPENDENCY.Surface | DEPENDENCY.Geometry | DEPENDENCY.View | DEPENDENCY.Nonlocal;
   const points = (ref: number): number =>
     neighbors[ref] && (program.instructions[ref]!.dependency & spatial) !== 0 ? 3 : 1;
@@ -257,6 +271,18 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
     expressions.push(
       Array.from({ length: points(ref) }, (_, point) => {
         const name = `n_${ref}_${point}`;
+        if (node.kind === "input" && node.input === AUTHORED_SKY_INPUT) {
+          let value = evaluatedSkyPoints.get(point);
+          if (value === undefined) {
+            value = "ee_sky_ray_" + point;
+            const member = ["center","x","y"][point];
+            const ray = (name:string, swizzle:string) => "inputs."+member+"["+inputSlots.get(name)+"]."+swizzle;
+            lines.push("  let "+value+" = ee_authored_sky_le(material_base+"+skyBase+"u, "+ray(RAY_MATERIAL_INPUT.outgoing,"xyz")+", "+ray(RAY_MATERIAL_INPUT.geometricNormal,"xyz")+", "+ray(RAY_MATERIAL_INPUT.front,"x")+");");
+            evaluatedSkyPoints.set(point,value);
+          }
+          lines.push("  let "+name+": f32 = "+value+"."+"xyz"[node.channel!]+";");
+          return name;
+        }
         const value =
           node.kind === "input"
             ? `inputs.${["center", "x", "y"][point]}[${inputSlots.get(node.input!)}].${"xyzw"[node.channel!]}`
@@ -268,7 +294,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
         return name;
       })
     );
-    if (node.kind === "input") {
+    if (node.kind === "input" && node.input !== AUTHORED_SKY_INPUT) {
       const slot = inputSlots.get(node.input!)!;
       inputPointCounts[slot] = Math.max(inputPointCounts[slot]!, points(ref));
     }
@@ -284,9 +310,10 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
       })
     );
   }
-  const inputCount = Math.max(program.inputs.length, 1);
+  const inputCount = Math.max(actualInputs.length, 1);
   const width = Math.max(result.length, 1);
   const source =
+    (program.authoredSky ? authoredDirectionalSkyWgsl("native_material_constant") : "") +
     (decoded.size ? APPEARANCE_NORMAL_FILTER_WGSL : "") +
     /* wgsl */ `
 fn native_material_rotate(value: vec2f, rotation: vec2f) -> vec2f {
@@ -304,7 +331,7 @@ ${lines.join("\n")}
 `;
   const key = JSON.stringify([
     source,
-    program.inputs.map((input) => [input.name, input.width, input.domain]),
+    actualInputs.map((input) => [input.name, input.width, input.domain]),
     program.samples.map((sample) => [sample.binding.decode, sample.readMask]),
     program.productReads?.map((read) => [read.field.width, read.field.format, read.uv === null]) ?? [],
     outputs
@@ -315,9 +342,9 @@ ${lines.join("\n")}
     constants: Object.freeze(constants),
     outputs: Object.freeze(outputs),
     outputCount: result.length,
-    inputCount: program.inputs.length,
+    inputCount: actualInputs.length,
     inputPointCounts: Object.freeze(inputPointCounts),
-    inputs: program.inputs,
+    inputs: actualInputs,
     parameterSlots: Object.freeze(
       Object.fromEntries(
         Object.entries(parameterSlots).map(([name, slots]) => [
