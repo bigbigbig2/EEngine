@@ -6,8 +6,10 @@ export type AppearanceRef = number;
 export type AppearanceInputDomain = "surface" | "geometry" | "dynamic" | "view" | "nonlocal";
 export type AppearanceDecode = "srgb-rgb" | "linear-rgb" | "linear-alpha";
 export type AppearanceBinaryOp = "add" | "subtract" | "multiply" | "divide" | "min" | "max" | "pow";
-export type AppearanceUnaryOp = "sin" | "cos" | "abs" | "sqrt";
-export type AppearanceOp = AppearanceBinaryOp | AppearanceUnaryOp | "mix" | "clamp";
+export type AppearanceUnaryOp = "sin" | "cos" | "abs" | "sqrt" | "source-srgb" | "source-curve";
+export type AppearanceOp = AppearanceBinaryOp | AppearanceUnaryOp | "mix" | "clamp" | "source-noise-fbm";
+/** Internal exact Cycles BKE curve table, not an approximation LUT. */
+export interface AppearanceSourceCurve { readonly min:number; readonly max:number; readonly extrapolate:boolean; readonly values:readonly number[]; }
 export interface AppearanceRange {
   readonly low: number;
   readonly high: number;
@@ -104,6 +106,7 @@ export type AppearanceNode =
   | (AppearanceNodeBase & {
       readonly kind: "operation";
       readonly op: AppearanceOp;
+      readonly sourceCurve?: AppearanceSourceCurve;
       readonly args: readonly AppearanceRef[];
     });
 
@@ -182,6 +185,11 @@ export class AppearanceGraphBuilder {
     return this.push({ kind: "operation", width, op, args: Object.freeze(args) });
   }
 
+  sourceCurve(arg:AppearanceRef,curve:AppearanceSourceCurve):AppearanceRef {
+    if(this.nodes[arg]?.width!==1)throw new RangeError("Source curve requires one channel");
+    return this.push({kind:"operation",width:1,op:"source-curve",args:Object.freeze([arg]),sourceCurve:Object.freeze({...curve,values:Object.freeze(curve.values.map(Math.fround))})});
+  }
+
   output(name: string, ref: AppearanceRef): void {
     this.outputs[name] = ref;
   }
@@ -215,7 +223,7 @@ export function appearanceNodeArguments(node: AppearanceNode): readonly Appearan
 }
 
 /** f32 scalar semantics shared by constant evaluation and the CPU program oracle. */
-export function evaluateAppearanceOperation(op: AppearanceOp, args: readonly number[]): number {
+export function evaluateAppearanceOperation(op: AppearanceOp, args: readonly number[], sourceCurve?:AppearanceSourceCurve): number {
   const [a, b, c] = args as readonly [number, number, number];
   const f = Math.fround;
   switch (op) {
@@ -241,9 +249,57 @@ export function evaluateAppearanceOperation(op: AppearanceOp, args: readonly num
       return Math.abs(a);
     case "sqrt":
       return f(Math.sqrt(a));
+    case "source-noise-fbm":return evaluateAuthoredNoise(args);
+    case "source-curve": {
+      if(!sourceCurve)throw new RangeError("Missing exact source curve");
+      const {min,max,extrapolate,values}=sourceCurve,u=f(f(a-min)/f(max-min));
+      if(extrapolate&&u<0)return f(values[0]!+f(f(f(values[0]!-values[1]!)*f(-u))*256));
+      if(extrapolate&&u>1)return f(values[256]!+f(f(f(values[256]!-values[255]!)*f(u-1))*256));
+      const x=f(Math.min(1,Math.max(0,u))*256),i=Math.min(255,Math.floor(x)),t=f(x-i);
+      return f(f(f(1-t)*values[i]!)+f(t*values[i+1]!));
+    }
+    case "source-srgb":
+      // Authored Cycles image samples interpolate encoded source bytes before decode.
+      return a <= f(0.04045) ? f(a / f(12.92)) : f(Math.pow(f(f(a + f(0.055)) / f(1.055)), f(2.4)));
     case "clamp":
       return Math.min(Math.max(a, b), c);
     case "mix":
       return f(f(a * f(1 - c)) + f(b * c));
   }
+}
+
+/* Derived from Blender Cycles source commit 02f0899d78e374b63e7181d9061e1f7ab03419cc,
+ * intern/cycles/kernel/svm/noise.h, noisetex.h, fractal_noise.h and util/hash.h.
+ * SPDX-FileCopyrightText: 2009-2010 Sony Pictures Imageworks Inc., et al.
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ * SPDX-License-Identifier: Apache-2.0
+ * Private exact supported source profile: normalized 3D FBM, no distortion, integral detail.
+ */
+const f=Math.fround;
+const rotate=(v:number,n:number)=>(v<<n|v>>>(32-n))>>>0;
+function hashFinal(a:number,b:number,c:number):number{
+ c=((c^b)-rotate(b,14))>>>0;a=((a^c)-rotate(c,11))>>>0;b=((b^a)-rotate(a,25))>>>0;
+ c=((c^b)-rotate(b,16))>>>0;a=((a^c)-rotate(c,4))>>>0;b=((b^a)-rotate(a,14))>>>0;
+ return ((c^b)-rotate(b,24))>>>0;
+}
+const hash3=(x:number,y:number,z:number)=>{const k=(0xdeadbeef+12+13)>>>0;return hashFinal((k+x)>>>0,(k+y)>>>0,(k+z)>>>0);};
+const hash2=(x:number,y:number)=>{const k=(0xdeadbeef+8+13)>>>0;return hashFinal((k+x)>>>0,(k+y)>>>0,k);};
+const bits=(x:number)=>new Uint32Array(new Float32Array([x]).buffer)[0]!;
+const offset=(seed:number,axis:number)=>f(100+f(f(f(hash2(bits(seed),bits(axis)))/4294967296)*100));
+const fade=(t:number)=>f(f(f(t*t)*t)*f(f(t*f(f(t*6)-15))+10));
+const mix=(a:number,b:number,t:number)=>f(f(a*f(1-t))+f(b*t));
+const grad=(h:number,x:number,y:number,z:number)=>{const k=h&15,u=k<8?x:y,v=k<4?y:(k===12||k===14?x:z);return f((k&1?-u:u)+(k&2?-v:v));};
+function signedNoise(x:number,y:number,z:number):number{
+ const p=[x,y,z].map(v=>f(f(v%100000)+(Math.abs(v)>=1000000?.5:0)));
+ const i=p.map(Math.floor),q=p.map((v,j)=>f(v-i[j]!)),u=q.map(fade);
+ const g=(a:number,b:number,c:number)=>grad(hash3(i[0]!+a,i[1]!+b,i[2]!+c),f(q[0]!-a),f(q[1]!-b),f(q[2]!-c));
+ return f(f(.982)*mix(mix(mix(g(0,0,0),g(1,0,0),u[0]!),mix(g(0,1,0),g(1,1,0),u[0]!),u[1]!),mix(mix(g(0,0,1),g(1,0,1),u[0]!),mix(g(0,1,1),g(1,1,1),u[0]!),u[1]!),u[2]!));
+}
+function evaluateAuthoredNoise(args:readonly number[]):number{
+ const [x,y,z,scale,detail,rough,lac,channel]=args as readonly [number,number,number,number,number,number,number,number];
+ if(!Number.isInteger(detail)||detail<0||detail>15||!Number.isInteger(channel)||channel<0||channel>2)throw new RangeError("Unsupported source noise profile");
+ const p=[x,y,z].map((v,i)=>f(f(v*scale)+(channel===0?0:offset(channel+2,i))));
+ let a=1,frequency=1,sum=0,norm=0;
+ for(let i=0;i<=Math.floor(detail);i++){sum=f(sum+f(signedNoise(f(p[0]!*frequency),f(p[1]!*frequency),f(p[2]!*frequency))*a));norm=f(norm+a);a=f(a*rough);frequency=f(frequency*lac);}
+ return f(f(f(.5*sum)/norm)+.5);
 }

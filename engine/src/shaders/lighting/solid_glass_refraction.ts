@@ -917,6 +917,16 @@ fn glass_authored_sphere_ray_t(origin:vec3f,direction:vec3f,center:vec3f,r:f32)-
  let root=sqrt(disc);let t_near=-b-root;
  return select(-b+root,t_near,t_near>0.0);
 }
+// Actual finite emitter ray hit uses the very same range/smooth/spot law
+// as the shared sampled incident product, without a sampling PDF for delta.
+fn glass_authored_sphere_ray_le(pl:SolidGlassPunctualLight,direction:vec3f,t:f32)->vec3f{
+ let r=pl.spot_shadow.w;if(!(r>0.0)||!(t>0.0)){return vec3f(0.0);}
+ let d2=t*t;let cutoff=pl.pos_range.w;var window=1.0;
+ if cutoff>0.0&&cutoff<1e18 {let ratio=d2/(cutoff*cutoff);let w=max(0.0,1.0-ratio*ratio);window=w*w;}
+ var spot=1.0;
+ if pl.color_type.w>0.5 {spot=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.dir_cos_outer.w+1.0/max(pl.spot_shadow.x,1e-7),dot(-direction,normalize(pl.dir_cos_outer.xyz)));}
+ return pl.color_type.rgb*(spot*window*light_quadratic_smooth_factor(d2,pl.spot_shadow.z)/(3.141592653589793*r*r));
+}
 `;
 export function solidGlassTraceWgsl(withAlphaResume = false): string {
   return /* wgsl */ `
@@ -1277,7 +1287,8 @@ fn main(
         let n_geom = tr_oct_decode(unpack2x16snorm(g0.y));
         let br = unpack4x8unorm(g0.z);
         let base_col = br.rgb * br.rgb;
-        let rough = clamp(br.a * br.a, 0.002, 1.0);
+        let delta_glass = br.a == 0.0;
+        let rough = select(clamp(br.a * br.a, 0.002, 1.0),0.0,delta_glass);
 
         let p_entry = tr_reconstruct_world(pixel, dims, g_rz);
         let v_dir = normalize(params.camera_pos_exposure.xyz - p_entry);
@@ -1314,7 +1325,8 @@ fn main(
         if ((params.dims_flags.z & 1u) != 0u && (params.dims_flags.z & 16u) == 0u && rough < 0.28) {
           let refl_dir = reflect(-v_dir, n1);
           let r_f0 = select(f1, (2.0 * f1) / max(1.0 + f1, 1.0e-4), thin0);
-          if (shi_core_cfg.offsets2.w != 0u) {
+          if (delta_glass || shi_core_cfg.offsets2.w != 0u) {
+            // Certified delta requires actual direction, not screen/cube substitute.
             // Source ray visibility differs from camera visibility: reuse the existing exact physical ray.
             need_world_refl = true;
           } else if (room_v_sky < 0.75 || refl_dir.y < 0.35 || r_f0 >= 0.038) {
@@ -1465,7 +1477,7 @@ fn main(
               q_o = p_e_aux + ng1_aux * 0.002;
               q_d = reflect(-v_d_aux, n1_aux);
               q_t_min = 0.002;
-              q_t_max = 24.0;
+              q_t_max = select(24.0,1.0e30,unpack4x8unorm(g_aux.z).a==0.0);
               q_mask = 3u;
               q_filter = 0xffffffffu;
             } else if ((primary_flags & 64u) != 0u) {
@@ -2752,7 +2764,8 @@ fn main(
   let n_geom = glass_oct_decode(unpack2x16snorm(g0.y));
   let br = unpack4x8unorm(g0.z);
   let base_col = br.rgb * br.rgb;
-  let rough = clamp(br.a * br.a, 0.002, 1.0);
+  let delta_glass = br.a == 0.0;
+  let rough = select(clamp(br.a * br.a, 0.002, 1.0),0.0,delta_glass);
   let p_entry = glass_reconstruct_world(pixel, dims, g_rz);
   let v_dir = normalize(cam_pos - p_entry);
   let n1 = select(n_sh, -n_sh, dot(n_sh, v_dir) < 0.0);
@@ -2784,6 +2797,8 @@ fn main(
 
   var refl_rad = vec3f(0.0);
   var refl_resolved = false;
+  var delta_refl_end = -1.0; // No visibility proof until the real trace resolves.
+  var delta_refl_escape = false;
   var refl_has_seg = false;
   var refl_p0 = vec3f(0.0);
   var refl_p1 = vec3f(0.0);
@@ -2852,6 +2867,8 @@ fn main(
     // 1. Front-surface reflection (screen reproject, exact per-pixel CWBVH world hit, or proven sky escape)
     if (refl_code == GLASS_ESCAPED) {
       refl_rad = glass_sample_escaped_sky(refl_dir, rough);
+      delta_refl_end = 1.0e30;
+      delta_refl_escape = true;
       refl_resolved = true;
     } else if (glass_screen_result(refl_code)) {
       let sx = i32(refl_code & 0x7fffu);
@@ -2876,6 +2893,7 @@ fn main(
       post_r = glass_decode_world_record(trace_records_in[rec_base + 4u], shi_core_cfg.counts.x, arrayLength(&shi_cwbvh8_tris));
       if (post_r.valid) {
         vm_refl_dist = post_r.hitT;
+        delta_refl_end = post_r.hitT;
         let p_rw = refl_origin + refl_dir * post_r.hitT;
         p_rw_saved = p_rw;
         refl_has_seg = true;
@@ -3030,13 +3048,11 @@ fn main(
       for (var li_t = 0u; li_t < lc_t; li_t++) {
         let pl_t = params.punctual[li_t];
         let r_lt = pl_t.spot_shadow.w;
-        if(pl_t.spot_shadow.z>0.0){
+        if(delta_glass || pl_t.spot_shadow.z>0.0){
           // The actual refracted ray intersects the actual finite emitter (no center disk proxy).
           let t=glass_authored_sphere_ray_t(p_exit_px,d_air_px,pl_t.pos_range.xyz,r_lt);
           if(t>0.02&&t<t_wall_l){
-            var sp=1.0;
-            if(pl_t.color_type.w>0.5){sp=light_get_spot_attenuation(pl_t.dir_cos_outer.w,pl_t.dir_cos_outer.w+1.0/max(pl_t.spot_shadow.x,1e-7),dot(-d_air_px,normalize(pl_t.dir_cos_outer.xyz)));}
-            sphere_light_709+=pl_t.color_type.rgb*(sp*GLASS_INV_PI/(r_lt*r_lt))*light_quadratic_smooth_factor(t*t,pl_t.spot_shadow.z);
+            sphere_light_709+=glass_authored_sphere_ray_le(pl_t,d_air_px,t);
           }
           continue;
         }
@@ -3157,7 +3173,15 @@ fn main(
   let need_shv_sun = params.sun_dir_active.w > 0.5 && entry_exact_sun == 0u;
   let shv_sun_vis = select(vec3f(1.0), glass_eval_sun_vis(p_entry + ng1 * 0.12), need_shv_sun);
   let entry_sun_vis = select(shv_sun_vis, select(vec3f(0.0), vec3f(1.0), entry_exact_sun == 2u), entry_exact_sun != 0u);
-  if (params.sun_dir_active.w > 0.5) {
+  if (delta_glass && delta_refl_escape && params.sun_dir_active.w > 0.5) {
+    // Physical solar angular support: direct irradiance is integral of uniform disk Le*cos(theta).
+    let solar_radius=0.00465;
+    let cos_sun=dot(refl_dir,normalize(params.sun_dir_active.xyz));
+    if cos_sun>=cos(solar_radius) {
+      direct_spec_rad += eengine_linear_rec709_to_rec2020_fp16_safe(params.sun_irr_sky_scale.rgb*(GLASS_INV_PI/pow(sin(solar_radius),2.0)))*pre_exp;
+    }
+  }
+  if (!delta_glass && params.sun_dir_active.w > 0.5) {
     let sun_dir = normalize(params.sun_dir_active.xyz);
     let ndl_s = max(dot(n1, sun_dir), 0.0);
     if (ndl_s > 1.0e-5) {
@@ -3170,6 +3194,15 @@ fn main(
   let l_count = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
   for (var li = 0u; li < l_count; li++) {
     let pl = params.punctual[li];
+    if(delta_glass){
+      // A zero-width specular closure has support only on the actual reflected ray.
+      let r=pl.spot_shadow.w;
+      let t=glass_authored_sphere_ray_t(refl_origin,refl_dir,pl.pos_range.xyz,r);
+      if(t>0.002 && t<delta_refl_end){
+        direct_spec_rad+=eengine_linear_rec709_to_rec2020_fp16_safe(glass_authored_sphere_ray_le(pl,refl_dir,t))*pre_exp;
+      }
+      continue;
+    }
     if(pl.spot_shadow.z>0.0){
       let q=glass_authored_incident(pl,p_entry,li^0xd1u);
       direct_diff_irr_709+=q.color*max(dot(n1,q.direction),0.0);

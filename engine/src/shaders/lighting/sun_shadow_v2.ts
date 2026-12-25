@@ -34,6 +34,7 @@ import {
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { VSM_SPATIAL_EMPTY_FILTER, VSM_SPATIAL_VALID } from "../../gpu/GpuVsmProjectionAbi.js";
 import { atmosphereRuntimeWgsl } from "../atmosphere/runtime.js";
+import { CLOSURE_PIXEL_FLAG_INDEPENDENT } from "../../gpu/SparseTileClosurePoolAbi.js";
 import {
   DEFERRED_OCT_CODEC_WGSL,
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
@@ -819,6 +820,16 @@ fn sun_reconstruct_normal_2tap(
 }
 `;
 
+const SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL = /* wgsl */ `
+@group(0) @binding(12) var sun_source_lobes: texture_2d<u32>;
+fn sun_source_support_normal(pixel:vec2u,base:vec3f,sun:vec3f)->vec3f {
+  let q=textureLoad(sun_source_lobes,vec2i(pixel),0).xy;
+  if (((q.y>>24u)&${CLOSURE_PIXEL_FLAG_INDEPENDENT}u)==0u) {return base;}
+  let glossy=deferred_oct_decode(unpack2x16snorm(q.x));
+  return select(base,glossy,dot(glossy,sun)>dot(base,sun));
+}
+`;
+
 export type SunShadowClassifyMode = "smrt" | "point" | "debug";
 
 /**
@@ -833,7 +844,8 @@ export function sunShadowClassifyAndPreMarchWgsl(
   mode: SunShadowClassifyMode = "smrt",
   hasRt2 = true,
   needFarSmrt = true,
-  certPixelAudit=false
+  certPixelAudit=false,
+  independentSource=false
 ): string {
   const isSmrt = mode === "smrt";
   const isPoint = mode === "point";
@@ -1437,6 +1449,7 @@ ${vsmDirectoryWgsl}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
+${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
 @group(0) @binding(2) var contact_depth: texture_depth_2d;
 @group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
 ${vsmActive && isSmrt ? "@group(0) @binding(4) var<storage, read> vsm_cull_aux: array<u32>;" : ""}
@@ -1585,7 +1598,8 @@ fn main(
       }`
       }
 
-      let shading_normal = ${hasRt2 ? "select(view_dir, deferred_oct_decode(unpack2x16snorm(rt2_x_packed)), rt2_valid)" : "geometry_normal"};
+      let base_shading_normal = ${hasRt2 ? "select(view_dir, deferred_oct_decode(unpack2x16snorm(rt2_x_packed)), rt2_valid)" : "geometry_normal"};
+      let shading_normal = ${independentSource && hasRt2 ? "select(base_shading_normal,sun_source_support_normal(pixel,base_shading_normal,sun_dir),rt2_valid)" : "base_shading_normal"};
       let sun_cos_gs = clamp(dot(sun_face, shading_normal), 0.0, 1.0);
       let sun_back_tol = clamp(sqrt(max(1.0 - sun_cos_gs * sun_cos_gs, 0.0)) * 0.55, 0.0, 0.12);
       let backface_culled = !is_translucent && sun_ndl_g <= -sun_back_tol;
@@ -1702,7 +1716,7 @@ fn main(
         select(0u,1024u,px_cert_state==SUN_CERT_ALL_LIT)|select(0u,2048u,px_cert_state==SUN_CERT_ALL_DARK)|
         select(0u,4096u,vsm_pending)|select(0u,16384u,trans_component_pending);
       atomicStore(&trace_audit[ab],receipt);atomicStore(&trace_audit[ab+1u],px_cert_reasons);
-      let audit_face=select(shading_normal,-shading_normal,dot(geometry_normal,view_dir)<0.0);
+      let audit_face=select(shading_normal,-shading_normal,${independentSource && hasRt2 ? "dot(shading_normal,view_dir)<0.0" : "dot(geometry_normal,view_dir)<0.0"});
       let audit_ray=sun_geometry_query_ray(position,sun_face,audit_face,cam_dist,sun_stbn_2d(pixel,sun_params.flags_frame.x),sun_params,flags,${hasRt2?"true":"false"});
       let audit_origin=audit_ray.originNear.xyz+select(vec3f(0.0),-sun_face*select(0.0,0.015,is_translucent),dot(audit_ray.directionFar.xyz,sun_face)<0.0);
       let ar0=bitcast<vec4u>(vec4f(audit_origin,audit_ray.originNear.w));
@@ -1916,7 +1930,8 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   hasRt2 = true,
   hasAlphaOmm = true,
   traceAudit = false,
-  alphaBatch = false
+  alphaBatch = false,
+  independentSource=false
 ): string {
   const tintBinding = transmissive
     ? `@group(0) @binding(6) var<storage, read_write> raw_tint_out: array<u32>;`
@@ -1977,6 +1992,7 @@ ${alphaBatch ? giInlineShadowAlphaAppendWgsl(0,8,9) : ""}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
+${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
 @group(0) @binding(2) var contact_depth: texture_depth_2d;
 @group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
 @group(0) @binding(4) var<storage, read> active_tiles: array<u32>;
@@ -2019,7 +2035,8 @@ fn main(
   ${rt2ReadWgsl}
   let view_dir = native_safe_normal(cam_pos - position, geometry_normal);
   let sun_face = select(geometry_normal, -geometry_normal, dot(geometry_normal, view_dir) < 0.0);
-  let mapped_face = select(mapped_normal, -mapped_normal, dot(mapped_normal, view_dir) < 0.0);
+  let source_mapped=${independentSource && hasRt2 ? "sun_source_support_normal(pixel,mapped_normal,sun_params.sun_dir_tan.xyz)" : "mapped_normal"};
+  let mapped_face = select(source_mapped, -source_mapped, dot(source_mapped, view_dir) < 0.0);
 
   let flags = sun_params.flags_frame.y;
   let wpo_near = (flags & SUN_FLAG_WPO) != 0u && cam_dist <= sun_params.range_params.w;

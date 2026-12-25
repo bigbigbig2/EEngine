@@ -1,3 +1,4 @@
+import { sourceIndependentHasHeight,sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT, NATIVE_PRIMARY_RAY_CONTEXT_WGSL } from "./native_ray_material_context.js";
 import { SSSR_LOBE_FRAGMENT_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
@@ -854,7 +855,7 @@ ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${
   isExtendedSparse
-    ? `@group(1) @binding(${NATIVE_MRT_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<vec4u>;
+    ? `@group(1) @binding(${NATIVE_MRT_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;
 @group(1) @binding(${NATIVE_MRT_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
 ${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL}
 ${sssrLobeWriterWgsl(1, SSSR_LOBE_FRAGMENT_BINDING)}`
@@ -869,6 +870,7 @@ fn native_vt_record_hit(page: u32) {}` : ""}
 @group(2) @binding(4) var<uniform> native_frame_inputs: array<vec4f, ${Math.max(program.inputCount, 1)}>;
 ${nativePublicationCachedConstantAccessors("native_constants")}
 ${evaluatorSource}
+${sourceIndependentNormalWgsl(program)}
 var<private> raster_cluster: HotRasterCluster;
 fn surface_source_vertex_position(vertex: u32) -> vec3f { return resident_position(raster_cluster, vertex); }
 fn surface_source_vertex_normal(vertex: u32) -> vec4f { return vec4f(resident_normal(raster_cluster, vertex), 0.0); }
@@ -1011,6 +1013,7 @@ fn native_visibility_fragment(
   let winner_vis = textureLoad(native_visibility_tex, vec2i(pixel), 0);
   let expected_vis = view_geometry_key_encode(fragment.identity.x, fragment.identity.y, fragment.primitive);
   let is_coplanar_winner = winner_vis.x == expected_vis.x && winner_vis.y == (expected_vis.y | VIEW_GEOMETRY_KEY_MRT_BIT);
+  ${sourceIndependentHasHeight(program) ? "let source_pos_dx=dpdx(fragment.world_position.xyz); let source_pos_dy=dpdy(fragment.world_position.xyz);" : ""}
   let values = native_material_evaluate(entry.constant_base, inputs);
   ${
     hasBaseNormal
@@ -1174,6 +1177,7 @@ fn native_visibility_fragment(
   material.anisoTangent = vec3f(0.0);`
   }
   let position = fragment.world_position.xyz;
+  ${sourceIndependentMaterialWgsl(program)}
   ${
     foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
@@ -1243,6 +1247,7 @@ fn native_visibility_fragment(
     view.mrt_params.y,
     select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u)
   );
+  closure_pool_write_eon(pixel, packed.eon_u8);
   publish_reflection_lobes(pixel, packed.slab1, packed.slab2);
   closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2);
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`

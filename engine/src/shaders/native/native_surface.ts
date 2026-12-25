@@ -1,5 +1,7 @@
+import { AUTHORED_SOURCE_CLOSURE_OUTPUTS } from "../../material/InternalAuthoredSourceGraph.js";
+import { sourceIndependentHasHeight, sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
-import { AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_OUTPUT } from "../../material/InternalAuthoredHeightMaterial.js";
+import { AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_OUTPUT, AUTHORED_DELTA_GLASS_OUTPUT } from "../../material/InternalAuthoredHeightMaterial.js";
 import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
 import type { AmbientOcclusionConsumer } from "../../render/ao/AmbientOcclusionSettings.js";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../../debug/NativeSurfaceDebug.js";
@@ -209,7 +211,7 @@ export function canUseMicroVisAttr(
   program: NativeMaterialProgram,
   profile: NativeSurfaceShaderProfile
 ): boolean {
-  if (!isDeferredLightingProfile(profile) || !profile.compact) {
+  if (!isDeferredLightingProfile(profile) || !profile.compact || sourceIndependentHasHeight(program)) {
     return false;
   }
   // MicroVisAttr carries center position/normal/tangent/geom/viewDir/viewPos/viewNormal/cameraPos +
@@ -1007,8 +1009,16 @@ export function nativeSurfaceMaterialGraph(
           "normalTSValidity"
         ]
   );
+  if (!unlit) {
+    for (const name of ["diffuseRoughness","f82Tint","coatTint","coatIor","coatDarkening","thinFilmWeight",
+      "thinFilmThicknessNm","thinFilmIor","fuzzWeight","fuzzRoughness","fuzzColor","anisotropyStrength","anisotropyRotation",
+      ...Object.keys(AUTHORED_SOURCE_CLOSURE_OUTPUTS)]) {
+      if (graph.outputs[name] !== undefined) consumed.add(name);
+    }
+  }
   if (transparent) {
     consumed.add("alpha");
+    if(graph.outputs[AUTHORED_DELTA_GLASS_OUTPUT]!==undefined) consumed.add(AUTHORED_DELTA_GLASS_OUTPUT);
     if (graph.outputs[AUTHORED_HEIGHT_OUTPUT] !== undefined) {
       for (const field of AUTHORED_HEIGHT_OUTPUTS) consumed.add(field);
     }
@@ -1032,6 +1042,14 @@ export function nativeSurfaceMaterialGraph(
   } else if (isLiteral("coatNormalTS", [0, 0, 1])) {
     consumed.delete("coatNormalTS");
     consumed.delete("coatNormalTSValidity");
+  }
+  if (!unlit && graph.outputs._eeClosureDistribution !== undefined) {
+    // Qualified authored closure owns all optical inputs. Do not retain and
+    // sample the old approximate Principled graph merely to overwrite it.
+    consumed.clear();
+    for (const name of Object.keys(AUTHORED_SOURCE_CLOSURE_OUTPUTS)) {
+      if(graph.outputs[name]!==undefined) consumed.add(name);
+    }
   }
   const selected = selectAppearanceProductProgram(
     graph,
@@ -1523,6 +1541,7 @@ struct NativeShadingView {
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${OPAQUE_DEFERRED_PACK_WGSL}
+${sourceIndependentNormalWgsl(program)}
 ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
 `;
     const deferredMaterial = /* wgsl */ `
@@ -1611,6 +1630,7 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
   );`
       : `material.anisoTangent = vec3f(0.0);`
   }
+  ${sourceIndependentMaterialWgsl(program)}
   ${
     foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
@@ -1681,6 +1701,7 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
   cl_s1 = select(vec4u(0u), deferred_packed.slab1, deferred_packed.has_slab1);
   cl_s2 = select(vec4u(0u), deferred_packed.slab2, deferred_packed.has_slab1 && deferred_packed.has_slab2);
   if (route.w == 0u) {
+    closure_pool_write_eon(pixel, deferred_packed.eon_u8);
     publish_reflection_lobes(pixel, cl_s1, cl_s2);
   }
 `;
@@ -1712,6 +1733,7 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
       : ""
     : /* wgsl */ `
 ${localLighting.source}
+${sourceIndependentNormalWgsl(program)}
 ${directionalProduct ? "" : vsmSamplingWgsl(true, profile.vsmFilter ?? "stable-pcf")}
 ${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(costSlice === "G" || costSlice === "K", profile.clouds, directionalProduct) : ""}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
@@ -2043,6 +2065,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   );`
       : `material.anisoTangent = vec3f(0.0);`
   }
+  ${sourceIndependentMaterialWgsl(program)}
   ${
     foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
@@ -2348,7 +2371,7 @@ ${foliageOptics ? "@group(0) @binding(4) var<storage, read> frame_instances: arr
 @group(0) @binding(${OPAQUE_DEFERRED_RT1_BINDING}) var deferred_rt1: texture_storage_2d<${OPAQUE_DEFERRED_RT1_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_RT2_BINDING}) var deferred_rt2: texture_storage_2d<${OPAQUE_DEFERRED_RT2_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
-@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;
 ${foliageOptics ? "@group(0) @binding(16) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
 @group(0) @binding(18) var mip_safety: texture_2d<f32>;
 @group(2) @binding(0) var<storage, read> native_publication: array<u32>;
@@ -2469,7 +2492,7 @@ ${microMaterial}
   ${
     deferred
       ? `if (route.w != 0u) {
-    let tiles_x = deferred_closure_pool[0u].x;
+    let tiles_x = atomicLoad(&deferred_closure_pool[0u]);
     let wave_count = atomicLoad(&deferred_closure_ctrl[14u]);
     let linear_wg = group.y * 256u + group.x;
     if (linear_wg < wave_count && tiles_x != 0u) {
@@ -2598,7 +2621,7 @@ ${sharedCachePopulate}
   ${
     deferred
       ? `if (route.w != 0u) {
-    let tiles_x = deferred_closure_pool[0u].x;
+    let tiles_x = atomicLoad(&deferred_closure_pool[0u]);
     let wave_count = atomicLoad(&deferred_closure_ctrl[14u]);
     let linear_wg = group.y * 256u + group.x;
     if (linear_wg < wave_count && tiles_x != 0u) {
@@ -2664,6 +2687,8 @@ ${inputs.join("\n")}
   let values = native_material_evaluate(entry.constant_base, inputs);
 ${fusedSun ? "" : rasterFlags}
   let position = resolved_position;
+${sourceIndependentHasHeight(program) ? `let source_pos_dx = native_resolved_position_weighted(resolved,pixel+vec2u(1u,0u),interpolation.weights+interpolation.dx)-position;
+  let source_pos_dy = native_resolved_position_weighted(resolved,pixel+vec2u(0u,1u),interpolation.weights+interpolation.dy)-position;` : ""}
 ${normalDecl}${tangentDecl}${material}
 `;
   if (costSlice === "A" || costSlice === "B0" || costSlice === "B" || costSlice === "C") {
@@ -2775,7 +2800,7 @@ ${
 @group(0) @binding(${OPAQUE_DEFERRED_RT1_BINDING}) var deferred_rt1: texture_storage_2d<${OPAQUE_DEFERRED_RT1_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_RT2_BINDING}) var deferred_rt2: texture_storage_2d<${OPAQUE_DEFERRED_RT2_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
-@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<vec4u>;`
+@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;`
     : "@group(0) @binding(7) var hdr: texture_storage_2d<rgba16float, write>;"
 }
 

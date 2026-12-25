@@ -183,7 +183,7 @@ export function localAssetMounts(name, mounts) {
 // closure, not arbitrary files from a cook directory. Verify source graph
 // digests, original image bytes and every referenced exact-height EIMG item.
 export async function sourceMaterialAssetClosure(root, meta) {
-  const files = new Map(), imageIds = new Map(), heightIds = new Map();
+  const files = new Map(), imageIds = new Map(), heightIds = new Map(), closureProducts = new Map();
   const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
   const isHash = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   async function accept(uri, sha, length) {
@@ -216,7 +216,35 @@ export async function sourceMaterialAssetClosure(root, meta) {
     const source = JSON.parse(envelope.payload);
     if (source.schema !== "eengine-source-material-contract-v1" || source.material !== envelope.material)
       throw new Error("Source material graph identity mismatch");
+    if (envelope.nodeSupplement) {
+      const supplement=envelope.nodeSupplement;
+      if (typeof supplement.payload!=="string" || !isHash(supplement.digest) || digest(supplement.payload)!==supplement.digest)
+        throw new Error("Stale source node supplemental payload");
+      const supplemental=JSON.parse(supplement.payload);
+      if (supplemental.schema!=="eengine-source-node-supplement-v1" || supplemental.material!==source.material ||
+          supplemental.contractDigest!==envelope.digest || !isHash(supplemental.blendSha256) || !supplemental.nodeFields)
+        throw new Error("Source node supplemental identity mismatch");
+      for (const qual of [supplemental.geometryUV, supplemental.geometryColor]) {
+        if (qual && (qual.sourceSha256 !== meta.sourceMaterialBinding?.sourceSha256 ||
+            !isHash(qual.proofSha256) || qual.allPrimitivesQualified !== true))
+          throw new Error("Source node geometry qualification mismatch");
+      }
+      if (supplemental.geometryColor && (supplemental.geometryColor.attribute !== "Col" ||
+          supplemental.geometryColor.quantization !== "linear-unorm8"))
+        throw new Error("Source geometry color representation mismatch");
+    }
     for (const node of source.sourceNodes ?? []) await image(node.image);
+    const declaredImages = new Map((source.sourceNodes ?? []).filter(node => node.image).map(node => [node.image.sha256,node.image]));
+    for (const product of envelope.closureTextureProducts ?? []) {
+      const original = declaredImages.get(product.sourceSha256);
+      if (source.kind !== "independent-closure-mix" || !original || original.colorSpace !== "sRGB" ||
+          product.sourceEncodedColor !== true || !isHash(product.decodedRgbaSha256))
+        throw new Error("Unbound exact source closure texture");
+      const previous = closureProducts.get(product.sourceSha256);
+      if (previous && JSON.stringify(previous) !== JSON.stringify(product))
+        throw new Error("Conflicting exact source closure textures");
+      closureProducts.set(product.sourceSha256, product);
+    }
     if (source.kind === "pure-glass" && source.height) {
       const original = source.height.image;
       await image(original);
@@ -224,8 +252,16 @@ export async function sourceMaterialAssetClosure(root, meta) {
       heightIds.set(original.sha256, original);
     }
   }
-  const products = meta.authoredHeightProducts ?? [];
-  if (products.length !== heightIds.size) throw new Error("Missing/extraneous source height product");
+  const heights = meta.authoredHeightProducts ?? [];
+  if (heights.length !== heightIds.size) throw new Error("Missing/extraneous source height product");
+  if (heights.some(p => !heightIds.has(p.sourceSha256))) throw new Error("Unbound source height product");
+  for (const [id] of closureProducts) {
+    if (heightIds.has(id)) throw new Error("Source image used with conflicting encoded-color and height interpretations");
+    const original = imageIds.get(id);
+    if (!original) throw new Error("Missing exact source closure original asset");
+    heightIds.set(id, original);
+  }
+  const products = [...heights, ...closureProducts.values()];
   if (products.length) {
     const { readImageTextureDirectory } = await import(new URL("../../engine/.test-dist/assets/ImageTextureProduct.js", import.meta.url).href);
     const published = new Set();

@@ -62,6 +62,8 @@ export interface NativeMaterialPublicationSource {
     readonly coatFactor?: number;
     readonly coatRoughness?: number;
     readonly exactConstant?: boolean;
+    /** Private summary code: 1/2 true constant authored lobes; 3 requires actual graph evaluation. */
+    readonly independentKind?: number;
   }>;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
@@ -85,11 +87,10 @@ export interface NativeMaterialPublicationSource {
     hasEmissiveTexture?: boolean;
     wind?: boolean;
     unlit?: boolean;
+    extendedEon?: boolean;
     extendedSlab1?: boolean;
     extendedSlab2?: boolean;
     extendedTileFlags?: number;
-    /** Non-zero quantized diffuseRoughness (1..255) when statically proven pure constant EON-only (no emissive/coat/Slab2/weather/foliage/custom graph). */
-    constEonU8?: number;
   }>;
   /** Scheme 2B HW Large-Tri MRT descriptor (strictly `RT0..RT2`, `16 B <= 32 B` Core WebGPU;
    * `extended-sparse` writes Slab 1/2 lock-free into the 8x8 Sparse Tile Closure Pool with `RT3 = 0 B`). */
@@ -164,12 +165,12 @@ export function packNativeLightingRecord(
     const f0r = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[0] ?? 0.04)));
     const f0g = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[1] ?? 0.04)));
     const f0b = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[2] ?? 0.04)));
-    const rSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.roughness ?? 0.88)));
+    const rSqrt = Math.sqrt(Math.max(surf.independentKind===1||surf.independentKind===2?0:0.002, Math.min(1, surf.roughness ?? 0.88)));
     const met = Math.max(0, Math.min(1, surf.metallic ?? 0));
     const coatF = Math.max(0, Math.min(1, surf.coatFactor ?? 0));
     const coatRSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.coatRoughness ?? 0.08)));
     optU32[base + 10] = packUnorm8x4(f0r, f0g, f0b, rSqrt);
-    optU32[base + 11] = packUnorm8x4(met, coatF, coatRSqrt, surf.exactConstant ? 1 : 0);
+    optU32[base + 11] = packUnorm8x4(met, coatF, coatRSqrt, surf.independentKind!==undefined?surf.independentKind/255:surf.exactConstant ? 1 : 0);
   }
   return optU32;
 }
@@ -231,7 +232,6 @@ export const NATIVE_RASTER_FLAG_EXT_SLAB2 = 32;
 export const NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT = 6;
 /** Packed into `NativeRasterDirectoryEntry.valid` (`.w`, keeping bit 0 = 1 so all `valid != 0u` checks stay invariant):
  *  bit 1 = pure constant EON-only material; bits [8..15] = quantized `diffuseRoughness` byte (1..255). */
-export const NATIVE_RASTER_VALID_CONST_EON_FLAG = 2;
 export const NATIVE_MRT_CLASS_SHIFT = 16;
 export const NATIVE_MRT_CLASS_NONE = 0xffff;
 export const NATIVE_MRT_MAX_CLASSES = 64;
@@ -585,12 +585,12 @@ export class GpuNativeMaterialPublication {
         }
       }
       const isExtSparseMrt = mrtClass !== NATIVE_MRT_CLASS_NONE && mrt?.tier === "extended-sparse";
-      const isExtAny = isExtSparseMrt || source.raster?.extendedSlab1 === true;
+      const isExtAny = source.raster?.extendedSlab1 ?? isExtSparseMrt;
       const isExtSlab2 = (isExtSparseMrt && mrt.hasSlab2 === true) || source.raster?.extendedSlab2 === true;
       const extTFlags = isExtSparseMrt
-        ? (mrt.tileFlagsHint ?? 1) & 31
+        ? (mrt.tileFlagsHint ?? 1) & 127
         : isExtAny
-          ? (source.raster?.extendedTileFlags ?? 1) & 31
+          ? (source.raster?.extendedTileFlags ?? 1) & 127
           : 0;
       const rasterFlags =
         ((source.raster?.alphaMask ? NATIVE_RASTER_FLAG_MASK : 0) |
@@ -602,12 +602,7 @@ export class GpuNativeMaterialPublication {
           (extTFlags << NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT) |
           ((mrtClass & 0xffff) << NATIVE_MRT_CLASS_SHIFT)) >>>
         0;
-      const constEonU8 = source.raster?.constEonU8 ?? 0;
-      const validWord =
-        constEonU8 > 0
-          ? (1 | NATIVE_RASTER_VALID_CONST_EON_FLAG | ((constEonU8 & 0xff) << 8)) >>> 0
-          : 1;
-      rasterEntries.push([rasterBase, rasterClass, rasterFlags, validWord]);
+      rasterEntries.push([rasterBase, rasterClass, rasterFlags, 1]);
       const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);
       const coverageBits = new Uint32Array(Float32Array.from(rasterValues.slice(rasterBase)).buffer);
       // These hashes only reject temporal reuse after changes. They are not exact identity,

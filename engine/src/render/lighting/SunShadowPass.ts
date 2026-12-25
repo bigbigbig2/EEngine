@@ -120,6 +120,8 @@ export interface SunShadowEncodeInputs {
   readonly previousIdentityTexture?: GPUTexture | null;
   readonly sourceInstancesBuffer?: GPUBuffer | null;
   readonly deferredRt2View?: GPUTextureView | null;
+  /** Existing real first-winner lobe data, bound only for admitted authored source closures. */
+  readonly independentSourceLobes?: GPUTextureView | null;
   readonly outputTexture: GPUTexture;
   readonly vsmActive: boolean;
   readonly vsmFilter: VsmFilterMode;
@@ -388,11 +390,12 @@ export class SunShadowPass {
     hasRt2: boolean,
     needFarSmrt = true,
     priority = PipelineCompilationPriority.Normal,
-    certPixelAudit=false
+    certPixelAudit=false,
+    independentSource=false
   ): PipelineEntry {
     const effectiveFilter = mode === "smrt" ? "smrt" : mode === "point" ? "point" : vsmFilter;
     const effFar = mode === "smrt" ? needFarSmrt : true;
-    const key = `${effectiveFilter}/${Number(vsmActive)}/${mode}/${Number(hasRt2)}/${Number(effFar)}/${Number(certPixelAudit)}`;
+    const key = `${effectiveFilter}/${Number(vsmActive)}/${mode}/${Number(hasRt2)}/${Number(effFar)}/${Number(certPixelAudit)}/${Number(independentSource)}`;
     let entry = this.classifyPipelines.get(key);
     if (entry !== undefined) {
       return entry;
@@ -401,6 +404,7 @@ export class SunShadowPass {
     const g0Entries: GPUBindGroupLayoutEntry[] = [
       { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
       ...(hasRt2 ? [{ binding: 1, visibility: COMPUTE, texture: { sampleType: "uint" as const } }] : []),
+      ...(independentSource && hasRt2 ? [{ binding: 12, visibility: COMPUTE, texture: { sampleType: "uint" as const } }] : []),
       { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
       { binding: 3, visibility: COMPUTE, buffer: { type: "uniform" } },
       ...(vsmActive && isSmrt
@@ -443,7 +447,7 @@ export class SunShadowPass {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const mod = this.device.createShaderModule({
       label: `SunShadow/classify/${key}`,
-      code: sunShadowClassifyAndPreMarchWgsl(vsmFilter, vsmActive, mode, hasRt2, effFar,certPixelAudit)
+      code: sunShadowClassifyAndPreMarchWgsl(vsmFilter, vsmActive, mode, hasRt2, effFar,certPixelAudit,independentSource)
     });
     const created: PipelineEntry = {
       layouts,
@@ -498,9 +502,10 @@ export class SunShadowPass {
     hasAlphaOmm: boolean,
     traceAudit = false,
     priority = PipelineCompilationPriority.Normal,
-    alphaBatch = false
+    alphaBatch = false,
+    independentSource=false
   ): PipelineEntry {
-    const key = `${Number(transmissive)}/${Number(hasRt2)}/${Number(hasAlphaOmm)}/${Number(traceAudit)}/${Number(alphaBatch)}`;
+    const key = `${Number(transmissive)}/${Number(hasRt2)}/${Number(hasAlphaOmm)}/${Number(traceAudit)}/${Number(alphaBatch)}/${Number(independentSource)}`;
     let entry = this.cwbvhPipelines.get(key);
     if (entry !== undefined) {
       return entry;
@@ -508,6 +513,7 @@ export class SunShadowPass {
     const g0Entries: GPUBindGroupLayoutEntry[] = [
       { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
       ...(hasRt2 ? [{ binding: 1, visibility: COMPUTE, texture: { sampleType: "uint" as const } }] : []),
+      ...(independentSource && hasRt2 ? [{ binding: 12, visibility: COMPUTE, texture: { sampleType: "uint" as const } }] : []),
       { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
       { binding: 3, visibility: COMPUTE, buffer: { type: "uniform" } },
       { binding: 4, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
@@ -534,7 +540,7 @@ export class SunShadowPass {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const mod = this.device.createShaderModule({
       label: `SunShadow/cwbvh8/${key}`,
-      code: sunShadowCwbvh8ActiveTilesWgsl(transmissive, hasRt2, hasAlphaOmm, traceAudit, alphaBatch)
+      code: sunShadowCwbvh8ActiveTilesWgsl(transmissive, hasRt2, hasAlphaOmm, traceAudit, alphaBatch,independentSource)
     });
     const created: PipelineEntry = {
       layouts,
@@ -1176,6 +1182,7 @@ export class SunShadowPass {
         : "smrt";
     const bypassSigma = classifyMode !== "smrt";
     const hasRt2 = inputs.deferredRt2View !== undefined && inputs.deferredRt2View !== null;
+    const independentSource=hasRt2&&inputs.independentSourceLobes!=null;
     const shadowQuery = !bypassSigma && this.canUseInlineCwbvh() && inputs.shadowQuery?.shadowInlineReady ? inputs.shadowQuery : null;
 
     const slen = Math.hypot(
@@ -1399,14 +1406,14 @@ export class SunShadowPass {
     const alphaTransResolveEntry = alphaSource !== null && transmissive ? this.ensureAlphaPipeline("trans",alphaStride,auditActive) : null;
     const alphaReady = alphaSource !== null && alphaPartitionEntry?.pipeline !== undefined &&
       alphaOpaqueResolveEntry?.pipeline !== undefined && (!transmissive || alphaTransResolveEntry?.pipeline !== undefined);
-    const exactOpaqueEntry = alphaReady ? this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true) : null;
-    const exactTransEntry = alphaReady && transmissive ? this.ensureCwbvhPipeline(true,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true) : null;
+    const exactOpaqueEntry = alphaReady ? this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource) : null;
+    const exactTransEntry = alphaReady && transmissive ? this.ensureCwbvhPipeline(true,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource) : null;
     const useAlphaBatch = alphaReady && exactOpaqueEntry?.pipeline !== undefined &&
       (!transmissive || exactTransEntry?.pipeline !== undefined);
     const cwbvhOpaqueEntry = useAlphaBatch ? exactOpaqueEntry :
-      shadowQuery !== null ? this.ensureCwbvhPipeline(false, hasRt2, hasAlphaOmm, auditActive) : null;
+      shadowQuery !== null ? this.ensureCwbvhPipeline(false, hasRt2, hasAlphaOmm, auditActive,PipelineCompilationPriority.Normal,false,independentSource) : null;
     const cwbvhTransEntry = useAlphaBatch ? exactTransEntry :
-      shadowQuery !== null && transmissive ? this.ensureCwbvhPipeline(true, hasRt2, hasAlphaOmm, auditActive) : null;
+      shadowQuery !== null && transmissive ? this.ensureCwbvhPipeline(true, hasRt2, hasAlphaOmm, auditActive,PipelineCompilationPriority.Normal,false,independentSource) : null;
     const useCwbvh = shadowQuery !== null && cwbvhOpaqueEntry?.pipeline !== undefined;
     const useTransCwbvh = useCwbvh && transmissive && cwbvhTransEntry?.pipeline !== undefined;
     const useTint = transmissive && useTransCwbvh;
@@ -1462,7 +1469,7 @@ export class SunShadowPass {
       inputs.vsmActive,
       classifyMode,
       hasRt2,
-      needFarSmrt,PipelineCompilationPriority.Normal,this.certPixelAuditEnabled&&classifyMode==="smrt"
+      needFarSmrt,PipelineCompilationPriority.Normal,this.certPixelAuditEnabled&&classifyMode==="smrt",independentSource
     );
     const haloEntry=classifyMode==="smrt"&&inputs.vsmActive&&useCwbvh&&!this.certAuditForceTrace&&!this.disableTileEvidence
       ? this.ensureDistanceHaloPipeline(this.certPixelAuditEnabled) : null;
@@ -1588,6 +1595,7 @@ export class SunShadowPass {
     const classifyG0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: inputs.settings } },
       ...(hasRt2 ? [{ binding: 1, resource: rt2View }] : []),
+      ...(independentSource ? [{binding:12,resource:inputs.independentSourceLobes!}] : []),
       { binding: 2, resource: contactDepthView },
       { binding: 3, resource: { buffer: this.paramsBuffer! } },
       ...(inputs.vsmActive && classifyMode === "smrt"
@@ -1664,6 +1672,7 @@ export class SunShadowPass {
       const cwbvhBaseG0Entries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: inputs.settings } },
         ...(hasRt2 ? [{ binding: 1, resource: rt2View }] : []),
+        ...(independentSource ? [{binding:12,resource:inputs.independentSourceLobes!}] : []),
         { binding: 2, resource: contactDepthView },
         { binding: 3, resource: { buffer: this.paramsBuffer! } },
         { binding: 4, resource: { buffer: this.activeTilesBuffer! } },

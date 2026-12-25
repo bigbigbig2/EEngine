@@ -107,7 +107,7 @@ export function evaluateCompiledAppearance(
         values.push(
           evaluateAppearanceOperation(
             instruction.op!,
-            instruction.args.map((arg) => values[arg]!),
+            instruction.args.map((arg) => values[arg]!),instruction.sourceCurve,
           ),
         );
         break;

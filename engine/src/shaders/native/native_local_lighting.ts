@@ -12,9 +12,104 @@ import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_b
 import { ltcGgxWgsl } from "../ltc_ggx.js";
 import {
   OPAQUE_DEFERRED_FLAG_COAT,
-  OPAQUE_DEFERRED_FLAG_TRANSLUCENT
+  OPAQUE_DEFERRED_FLAG_TRANSLUCENT,
+  OPAQUE_DEFERRED_FLAG_CANOPY
 } from "../deferred_surface_read.js";
+import {
+  CLOSURE_TILE_FLAG_SLAB2, CLOSURE_TILE_FLAG_THIN_FILM, CLOSURE_TILE_FLAG_INDEPENDENT, CLOSURE_PIXEL_FLAG_THIN_FILM, CLOSURE_PIXEL_FLAG_SLAB2, CLOSURE_PIXEL_FLAG_INDEPENDENT,
+  SPARSE_CLOSURE_POOL_META_V4, SPARSE_CLOSURE_TILE_HEADER_V4
+} from "../../gpu/SparseTileClosurePoolAbi.js";
 import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
+
+/** Classification is the actual direct closure, not storage residency.
+ * EON and emissive-only pixels use base; zero-slab water coat remains extended.
+ * Tile headers are immutable during a consumer wave; h1 already proves Slab2 per pixel. */
+export const DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL = /* wgsl */ `
+fn deferred_local_requires_extended_from_s1(flags:u32,s1:ClosureSlab1Load) -> bool {
+  return (flags & ${OPAQUE_DEFERRED_FLAG_COAT|OPAQUE_DEFERRED_FLAG_TRANSLUCENT|OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u ||
+    (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM|CLOSURE_PIXEL_FLAG_SLAB2|CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u;
+}
+
+fn deferred_local_requires_extended(pixel: vec2u, flags: u32) -> bool {
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT|OPAQUE_DEFERRED_FLAG_TRANSLUCENT|OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
+    return true;
+  }
+  let m = deferred_closure_pool[0u];
+  if (m.x == 0u) { return false; }
+  let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
+  let hi = ${SPARSE_CLOSURE_POOL_META_V4}u + ((pixel.y >> 3u) * m.x + (pixel.x >> 3u)) * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+  let header = deferred_closure_pool[hi];
+  if (!closure_mask_has_bit(header.x, header.y, bit)) { return false; }
+  if ((header.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u) {
+    let h1 = deferred_closure_pool[hi + 1u];
+    if (closure_mask_has_bit(h1.x, h1.y, bit)) { return true; }
+  }
+  if ((header.w & ${CLOSURE_TILE_FLAG_THIN_FILM|CLOSURE_TILE_FLAG_INDEPENDENT}u) != 0u) {
+    let s1 = closure_pool_load_slab1(pixel);
+    if ((s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM|CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u) { return true; }
+  }
+  return false;
+}
+`;
+
+/** Exact compact base+EON response shared by normal and local-fast kernels. */
+export const DEFERRED_LOCAL_BASE_BRDF_WGSL = /* wgsl */ `
+fn re_direct_base_eon(
+  incident: GpuPrimitiveTypeTable,
+  n: vec3f,
+  v: vec3f,
+  diffuse: vec3f, f0: vec3f, roughness: f32, base_alpha: f32, ms_comp: vec3f, no_v: f32, eon: f32,
+  reflected: ptr<function, ReflectedLight>
+) {
+  let l = incident.direction;
+  let no_l = saturate(dot(n, l));
+  if (no_l <= 0.0) {
+    return;
+  }
+  let h = normalize(l + v);
+  var no_h_spec = saturate(dot(n, h));
+  var vo_h_spec = saturate(dot(v, h));
+  var spec_alpha = base_alpha;
+  var mrp_norm_spec = 1.0;
+  let radius_clamped = clamp(incident.radius, 0.0, 0.95);
+  if (radius_clamped > 1.0e-4) {
+    let rho_h = 0.5 * radius_clamped;
+    let mrp_t = smoothstep(0.35 * base_alpha, 1.15 * base_alpha, rho_h);
+    if (mrp_t > 1.0e-4) {
+      let sin_r = sin(radius_clamped * mrp_t);
+      let r_vec = reflect(-v, n);
+      let c2r = max(dot(l, r_vec), 0.0) * r_vec - l;
+      let c2r_len = length(c2r);
+      let l_cand = l + c2r * clamp(sin_r / max(c2r_len, 1.0e-6), 0.0, 1.0);
+      let l_len2 = dot(l_cand, l_cand);
+      if (l_len2 > 1.0e-12) {
+        let hs_raw = l_cand * inverseSqrt(l_len2) + v;
+        let hs_len2 = dot(hs_raw, hs_raw);
+        if (hs_len2 > 1.0e-12) {
+          let h_spec = hs_raw * inverseSqrt(hs_len2);
+          no_h_spec = saturate(dot(n, h_spec));
+          vo_h_spec = saturate(dot(v, h_spec));
+        }
+      }
+      let a2 = base_alpha * base_alpha;
+      mrp_norm_spec = a2 / max(a2 + mrp_t * (rho_h * rho_h) / max(vo_h_spec, 0.05), 1.0e-8);
+    }
+    spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
+  }
+  let direct_fresnel = F_OpenPBR_Direct(f0, vec3f(1.0), 1.0, vo_h_spec, false);
+  let dv_spec = V_GGX_SmithCorrelated(spec_alpha, no_l, no_v) * D_GGX(spec_alpha * spec_alpha, no_h_spec * no_h_spec) * mrp_norm_spec;
+  let spec_radiance = incident.color * (no_l * dv_spec) * direct_fresnel * ms_comp;
+  let diff_trans = openpbr_dielectric_diffuse_trans(f0, direct_fresnel, no_v, roughness, false, false);
+  let eon_diff = openpbr_eon_diffuse_brdf_pi(diffuse, eon, no_l, no_v, dot(l, v));
+  let diff_radiance = incident.color * (eon_diff * diff_trans * RECIPROCAL_PI * no_l);
+  let contrib = diff_radiance + spec_radiance;
+  if (all(vec3<bool>(finite_f32(contrib.x), finite_f32(contrib.y), finite_f32(contrib.z)))) {
+    (*reflected).specular += spec_radiance;
+    (*reflected).diffuse += diff_radiance;
+  }
+}
+
+`;
 
 /** New local-light consumer. Reads only finalized products; never owns work generation. */
 export function nativeLocalLighting(
@@ -24,7 +119,8 @@ export function nativeLocalLighting(
   ltcTexture = false,
   deferredPacked = false,
   includeRectLights = true,
-  precomputedLocalVsmMask = false
+  precomputedLocalVsmMask = false,
+  assumeExtendedRoute = false
 ): { declarations: string; source: string } {
   const lookupDeclaration = finalPixel
     ? ""
@@ -100,10 +196,11 @@ export function nativeLocalLighting(
       abs(dot(source.right_half, mapped_normal)) +
       abs(dot(source.up_half, mapped_normal));
     if (max_z_n <= 0.0) {
-      if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u) {
+      let independent=closure_slab1_independent_kind(local_s1)!=0u;
+      if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u && !independent) {
         return;
       }
-      let cn_chk = deferred_read_coat_normal_from_s1(local_s1, rt2.y, mapped_normal);
+      let cn_chk = select(deferred_read_coat_normal_from_s1(local_s1, rt2.y, mapped_normal),closure_slab1_independent_normal(local_s1,mapped_normal),independent);
       let max_z_coat =
         dot(-to_point, cn_chk) +
         abs(dot(source.right_half, cn_chk)) +
@@ -133,9 +230,18 @@ export function nativeLocalLighting(
 
   const deferredRectPhase2 = includeRectLights
     ? `  if (kind == 2u) {
+    if (closure_slab1_independent_kind(local_s1)!=0u) {
+      ensure_direct_extended_surface(pixel_u,rt2,local_s1,surf_ext,ext_ready);
+      let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u)!=0u) { return; }
+      let xi=authored_light_sample_xi(pixel_u,shading_view.frame_index,tuple);
+      let sample = authored_rect_sample_incident(&node,slot,source,world_pos,xi);
+      re_direct_physical(sample,SurfaceGeometry(mapped_normal,(*surf_ext).geometry_normal,world_pos,view_dir),(*surf_ext).material,reflected);
+      return;
+    }
     if (!ltc_ctx_ready(*ltc_ctx)) {
-      let mat_ltc = deferred_surface_unpack_local_with_s1(pixel_u, rt2, local_s1).material;
-      *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), mat_ltc);
+      ensure_direct_extended_surface(pixel_u,rt2,local_s1,surf_ext,ext_ready);
+      *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), (*surf_ext).material);
     }
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     let to_point = world_pos - source.position;
@@ -212,7 +318,9 @@ export function nativeLocalLighting(
 
   const shadingBody = deferredPacked
     ? /* wgsl */ `
-// Compact pixel surface cache (13 floats vs ~70-float StandardMaterial) loaded ONCE lazily
+${DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL}
+${DEFERRED_LOCAL_BASE_BRDF_WGSL}
+// Compact pixel surface cache (base+EON, vs ~70-float StandardMaterial) loaded ONCE lazily
 // per pixel across all lights; eliminates Turing local-memory register spills on 8+ local lights.
 struct NativeFastLocalSurface {
   diffuse: vec3f,
@@ -222,6 +330,7 @@ struct NativeFastLocalSurface {
   ms_comp: vec3f,
   no_v: f32,
   occ_vis: f32,
+  eon: f32,
   ready: u32,
 }
 
@@ -253,62 +362,21 @@ fn native_ensure_fast_surface(
   (*surf).ms_comp = vec3f(1.0) + f0 * (1.0 / ms_e - 1.0);
   (*surf).no_v = no_v;
   (*surf).occ_vis = rt0.a;
+  (*surf).eon = closure_pool_eon_roughness(pixel_u);
   (*surf).ready = 1u;
 }
 
 // Algebraically identical to re_direct_physical when no extended closure slab (coat/fuzz/aniso/thin-film/SSS/EON) is active.
-fn re_direct_standard_fast(
-  incident: GpuPrimitiveTypeTable,
-  n: vec3f,
-  v: vec3f,
-  surf: NativeFastLocalSurface,
-  reflected: ptr<function, ReflectedLight>
-) {
-  let l = incident.direction;
-  let no_l = saturate(dot(n, l));
-  if (no_l <= 0.0) {
-    return;
-  }
-  let h = normalize(l + v);
-  var no_h_spec = saturate(dot(n, h));
-  var vo_h_spec = saturate(dot(v, h));
-  let base_alpha = surf.base_alpha;
-  var spec_alpha = base_alpha;
-  var mrp_norm_spec = 1.0;
-  let radius_clamped = clamp(incident.radius, 0.0, 0.95);
-  if (radius_clamped > 1.0e-4) {
-    let rho_h = 0.5 * radius_clamped;
-    let mrp_t = smoothstep(0.35 * base_alpha, 1.15 * base_alpha, rho_h);
-    if (mrp_t > 1.0e-4) {
-      let sin_r = sin(radius_clamped * mrp_t);
-      let r_vec = reflect(-v, n);
-      let c2r = max(dot(l, r_vec), 0.0) * r_vec - l;
-      let c2r_len = length(c2r);
-      let l_cand = l + c2r * clamp(sin_r / max(c2r_len, 1.0e-6), 0.0, 1.0);
-      let l_len2 = dot(l_cand, l_cand);
-      if (l_len2 > 1.0e-12) {
-        let hs_raw = l_cand * inverseSqrt(l_len2) + v;
-        let hs_len2 = dot(hs_raw, hs_raw);
-        if (hs_len2 > 1.0e-12) {
-          let h_spec = hs_raw * inverseSqrt(hs_len2);
-          no_h_spec = saturate(dot(n, h_spec));
-          vo_h_spec = saturate(dot(v, h_spec));
-        }
-      }
-      let a2 = base_alpha * base_alpha;
-      mrp_norm_spec = a2 / max(a2 + mrp_t * rho_h * rho_h, 1.0e-8);
-    }
-    spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
-  }
-  let direct_fresnel = F_OpenPBR_Direct(surf.f0, vec3f(1.0), 1.0, vo_h_spec, false);
-  let dv_spec = V_GGX_SmithCorrelated(spec_alpha, no_l, surf.no_v) * D_GGX(spec_alpha * spec_alpha, no_h_spec * no_h_spec) * mrp_norm_spec;
-  let spec_radiance = incident.color * (no_l * dv_spec) * direct_fresnel * surf.ms_comp;
-  let diff_trans = openpbr_dielectric_diffuse_trans(surf.f0, direct_fresnel, surf.no_v, surf.roughness, false, false);
-  let diff_radiance = incident.color * (no_l * RECIPROCAL_PI) * surf.diffuse * diff_trans;
-  let contrib = diff_radiance + spec_radiance;
-  if (all(vec3<bool>(finite_f32(contrib.x), finite_f32(contrib.y), finite_f32(contrib.z)))) {
-    (*reflected).specular += spec_radiance;
-    (*reflected).diffuse += diff_radiance;
+fn re_direct_standard_fast(incident: GpuPrimitiveTypeTable,n: vec3f,v: vec3f,surf: NativeFastLocalSurface,reflected: ptr<function,ReflectedLight>) {
+  re_direct_base_eon(incident,n,v,surf.diffuse,surf.f0,surf.roughness,surf.base_alpha,surf.ms_comp,surf.no_v,surf.eon,reflected);
+}
+
+// Extended material identity and decode are fixed once, lazily at the first eligible light.
+fn ensure_direct_extended_surface(pixel_u:vec2u,rt2:vec2u,s1:ClosureSlab1Load,
+  surf:ptr<function,DeferredLocalSurfaceUnpacked>,ready:ptr<function,u32>) {
+  if (*ready == 0u) {
+    *surf = deferred_surface_unpack_local_with_s1(pixel_u,rt2,s1);
+    *ready = 1u;
   }
 }
 
@@ -320,7 +388,10 @@ fn native_local_accumulate(
   world_pos: vec3f,
   mapped_normal: vec3f,
   view_dir: vec3f,
-  fast_surf: ptr<function, NativeFastLocalSurface>,${ltcParam}
+  fast_surf: ptr<function, NativeFastLocalSurface>,
+  extended: bool,
+  surf_ext: ptr<function, DeferredLocalSurfaceUnpacked>,
+  ext_ready: ptr<function, u32>,${ltcParam}
   reflected: ptr<function, ReflectedLight>
 ) {
   let slot = tuple & 0xffffffu;
@@ -350,7 +421,9 @@ ${deferredRectPhase1}{
     if (!can_light) {
       let has_trans = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
       let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
-      can_light = has_trans || (has_coat && dot(deferred_read_coat_normal_from_s1(local_s1, rt2.y, mapped_normal), inc_punctual.direction) > 0.0);
+      let independent = closure_slab1_independent_kind(local_s1)!=0u;
+      can_light = has_trans || (has_coat && dot(deferred_read_coat_normal_from_s1(local_s1, rt2.y, mapped_normal), inc_punctual.direction) > 0.0) ||
+        (independent && dot(closure_slab1_independent_normal(local_s1,mapped_normal),inc_punctual.direction)>0.0);
     }
     if (!can_light) {
       return;
@@ -367,12 +440,12 @@ ${deferredRectPhase1}{
 
 ${deferredRectPhase2}{
     inc_punctual.color *= native_light_visibility(shadow, native_micro_aperture(dot(mapped_normal, inc_punctual.direction), (*fast_surf).occ_vis));
-    if (!local_s1.valid && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u) {
+    if (!extended) {
       re_direct_standard_fast(inc_punctual, mapped_normal, view_dir, *fast_surf, reflected);
     } else {
-      let surf_ps = deferred_surface_unpack_local_with_s1(pixel_u, rt2, local_s1);
-      let geom_ps = SurfaceGeometry(mapped_normal, surf_ps.geometry_normal, world_pos, view_dir);
-      re_direct_physical(inc_punctual, geom_ps, surf_ps.material, reflected);
+      ensure_direct_extended_surface(pixel_u,rt2,local_s1,surf_ext,ext_ready);
+      let geom_ps = SurfaceGeometry(mapped_normal, (*surf_ext).geometry_normal, world_pos, view_dir);
+      re_direct_physical(inc_punctual, geom_ps, (*surf_ext).material, reflected);
     }
   }
 }
@@ -388,15 +461,18 @@ fn shade_standard_material_direct(
   view_depth: f32
 ) -> vec3f {
   var reflected: ReflectedLight;
-  var fast_surf = NativeFastLocalSurface(vec3f(0.0), 0.5, vec3f(0.04), 0.25, vec3f(1.0), 0.5, 1.0, 0u);
+  var fast_surf = NativeFastLocalSurface(vec3f(0.0), 0.5, vec3f(0.04), 0.25, vec3f(1.0), 0.5, 1.0, 0.0, 0u);
+  let extended = ${assumeExtendedRoute ? "true" : "deferred_local_requires_extended(pixel_u, rt2.y)"};
   var local_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-  if (closure_pool_active()) {
+  if (extended && closure_pool_active()) {
     local_s1 = closure_pool_load_slab1(pixel_u);
   }
+  var surf_ext: DeferredLocalSurfaceUnpacked;
+  var ext_ready = 0u;
   var directional_mask = directional_lights_iteration_mask(&node);
   if (directional_mask != 0u) {
     native_ensure_fast_surface(pixel_u, mapped_normal, view_dir, &fast_surf);
-    if (!local_s1.valid) {
+    if (!extended) {
       while directional_mask != 0u {
         let slot = countTrailingZeros(directional_mask);
         directional_mask &= ~(1u << slot);
@@ -406,15 +482,15 @@ fn shade_standard_material_direct(
         re_direct_standard_fast(incident, mapped_normal, view_dir, fast_surf, &reflected);
       }
     } else {
-      let surf_d = deferred_surface_unpack_local_with_s1(pixel_u, rt2, local_s1);
-      let geom_d = SurfaceGeometry(mapped_normal, surf_d.geometry_normal, world_pos, view_dir);
+      ensure_direct_extended_surface(pixel_u,rt2,local_s1,&surf_ext,&ext_ready);
+      let geom_d = SurfaceGeometry(mapped_normal, surf_ext.geometry_normal, world_pos, view_dir);
       while directional_mask != 0u {
         let slot = countTrailingZeros(directional_mask);
         directional_mask &= ~(1u << slot);
         let source = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
         var incident = get_directional_light_info(source);
         incident.color *= native_light_visibility(1.0, native_micro_aperture(dot(mapped_normal, incident.direction), fast_surf.occ_vis));
-        re_direct_physical(incident, geom_d, surf_d.material, &reflected);
+        re_direct_physical(incident, geom_d, surf_ext.material, &reflected);
       }
     }
   }
@@ -431,7 +507,7 @@ ${ltcVarInit}
   let total_local = local_light_receiver_count(range.count);
   for (var i = 0u; i < total_local; i++) {
     let tuple = local_light_receiver_tuple(i, range.offset, range.count);
-    native_local_accumulate(tuple, pixel_u, rt2, local_s1, world_pos, mapped_normal, view_dir, &fast_surf${ltcArg}, &reflected);
+    native_local_accumulate(tuple, pixel_u, rt2, local_s1, world_pos, mapped_normal, view_dir, &fast_surf, extended, &surf_ext, &ext_ready${ltcArg}, &reflected);
   }
   return reflected.diffuse + reflected.specular;
 }`
@@ -445,6 +521,14 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
   var inc_punctual: GpuPrimitiveTypeTable;
   if (kind == 2u) {
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    // Unshadowed authored source is a true sample of the original emission, not LTC at the center.
+    // Shadowed authored sources require a qualified actual visibility route at frame admission.
+    if (authored_rect_needs_sample(source) || material.independentKind != 0u) {
+      if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }
+      let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
+      re_direct_physical(authored_rect_sample_incident(&node,slot,source,geometry.position,xi),geometry,material,reflected);
+      return;
+    }
     if (!any(source.color != vec3f(0.0))) {
       return;
     }
@@ -486,12 +570,24 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
   } else {
     if (kind == 0u) {
       let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      if (source.quadratic_smooth > 0.0 || (material.independentKind != 0u && source.radius > 0.0)) {
+        if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }
+        let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
+        re_direct_physical(sample_finite_point_incident(source,geometry.position,xi),geometry,material,reflected);
+        return;
+      }
       light_flags = source.flags;
       light_shadow_id = source.shadow_id;
       light_pos = source.position;
       inc_punctual = get_point_light_info(source, geometry.position);
     } else {
       let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      if (source.quadratic_smooth > 0.0 || (material.independentKind != 0u && source.radius > 0.0)) {
+        if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }
+        let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
+        re_direct_physical(sample_finite_spot_incident(source,geometry.position,xi),geometry,material,reflected);
+        return;
+      }
       light_flags = source.flags;
       light_shadow_id = source.shadow_id;
       light_pos = source.position;

@@ -1,10 +1,15 @@
+import { configureAuthoredIndependentClosure } from "../../engine/src/material/InternalAuthoredSourceGraph.ts";
+import { lowerIndependentClosureGraph, type IndependentClosureSource, type SourceNodeSupplement } from "./source-closure-graph.ts";
+import type { AppearanceGraph } from "../../engine/src/material/AppearanceGraph.ts";
 import type { StandardMaterial } from "../../engine/src/material/StandardMaterial.ts";
 import { Texture } from "../../engine/src/texture/Texture.ts";
 import { ImageTextureSource } from "../../engine/src/assets/ImageTextureSource.ts";
-import { configureAuthoredHeightMaterial,type AuthoredHeightPlanes } from "../../engine/src/material/InternalAuthoredHeightMaterial.ts";
+import { configureAuthoredHeightMaterial,configureAuthoredDeltaGlass,type AuthoredHeightPlanes } from "../../engine/src/material/InternalAuthoredHeightMaterial.ts";
 
 export interface SourceMaterialEnvelope {
   readonly material:string; readonly digest:string; readonly payload:string;
+  readonly nodeSupplement?:{readonly payload:string;readonly digest:string};
+  readonly closureTextureProducts?:readonly AuthoredHeightProduct[];
 }
 export interface SourceMaterialBinding {
   readonly schema:"eengine-source-material-product-v1";
@@ -20,9 +25,10 @@ interface SourceProfile {
 }
 export interface AuthoredHeightProduct {
   readonly schema:"eengine-authored-height-product-v1"; readonly sourceSha256:string;readonly width:number;readonly height:number;
+  readonly sourceEncodedColor?:true;readonly decodedRgbaSha256?:string;
   readonly channels:readonly {channel:number;directory:string;sha256:string;bytes:number;baseChannelSha256:string}[];
 }
-interface BoundSourceMaterial { readonly source:SourceProfile;readonly height?:AuthoredHeightPlanes; }
+interface BoundSourceMaterial { readonly source:SourceProfile;readonly height?:AuthoredHeightPlanes;readonly closure?:AppearanceGraph; }
 const hex=(bytes:ArrayBuffer)=>Array.from(new Uint8Array(bytes),v=>v.toString(16).padStart(2,"0")).join("");
 async function sha(bytes:ArrayBuffer|Uint8Array<ArrayBuffer>) {return hex(await crypto.subtle.digest("SHA-256",bytes));}
 
@@ -44,6 +50,33 @@ export async function bindSourceMaterialProduct(
   const imageSources:ImageTextureSource[]=[];
   const close=()=>{for(const image of imageSources)image.close();imageSources.length=0;};
   const byImage=new Map(products.map(p=>[p.sourceSha256,p]));
+  const openExactSource=async (i:SourceImage,product:AuthoredHeightProduct|undefined,sourceColor=false):Promise<AuthoredHeightPlanes>=>{
+      if(!product||product.schema!=="eengine-authored-height-product-v1"||
+          product.sourceSha256!==i.sha256||product.width!==i.size[0]||product.height!==i.size[1]||product.channels.length!==3||
+          (sourceColor&&(product.sourceEncodedColor!==true||! /^[a-f0-9]{64}$/.test(product.decodedRgbaSha256??"")||i.colorSpace!=="sRGB")))
+        throw new Error("Missing qualified source exact RGB product");
+      const cacheKey=i.sha256;
+      let pending=images.get(cacheKey);
+      if(!pending){
+        pending=(async()=>{
+          const result:Texture[]=[];
+          for(let k=0;k<3;k++){
+            const channel=product.channels[k]!;
+            if(channel.channel!==k||!/^[a-f0-9]{64}$/.test(channel.sha256)||
+              channel.directory!=="source-material-assets/height-"+i.sha256+"/"+["r","g","b"][k]+".eimg")
+              throw new Error("Source exact channel identity mismatch");
+            const raw=await ImageTextureSource.open(new URL(channel.directory,assetBase).href,channel.sha256,channel.bytes,signal);
+            if(!raw.directory.planes.some(p=>p.semantic==="exact-r"&&p.target==="r8"))throw new Error("Source exact channel plane mismatch");
+            if(raw.directory.width!==i.size[0]||raw.directory.height!==i.size[1])throw new Error("Source exact channel dimensions mismatch");
+            imageSources.push(raw);
+            const texture=Texture.fromImageSource(raw);texture.wrapS=1;texture.wrapT=1;
+            result.push(texture);
+          }
+          return result as unknown as AuthoredHeightPlanes;
+        })();images.set(cacheKey,pending);
+      }
+      return pending;
+  };
   try{
   for(const e of binding.entries){
     if(!Number.isInteger(e.productIndex)||e.productIndex<0||bound.has(e.productIndex)) throw new Error("Source material product slot invalid");
@@ -60,30 +93,29 @@ export async function bindSourceMaterialProduct(
           !Number.isFinite(h.strength)||h.strength<0||!Number.isFinite(h.distance)||
           !(/^[a-f0-9]{64}$/).test(i.sha256)||i.asset!=="source-material-assets/"+i.sha256+".png")
         throw new Error("Unqualified source height input");
-      let pending=images.get(i.sha256);
-      if(!pending){
-        pending=(async()=>{
-          const product=byImage.get(i.sha256);
-          if(!product||product.schema!=="eengine-authored-height-product-v1"||
-            product.width!==i.size[0]||product.height!==i.size[1]||product.channels.length!==3)
-            throw new Error("Missing source height exact RGB product");
-          const result:Texture[]=[];
-          for(let k=0;k<3;k++){
-            const channel=product.channels[k]!;
-            if(channel.channel!==k||!/^[a-f0-9]{64}$/.test(channel.sha256)||
-              channel.directory!=="source-material-assets/height-"+i.sha256+"/"+["r","g","b"][k]+".eimg")
-              throw new Error("Source height exact channel identity mismatch");
-            const source=await ImageTextureSource.open(new URL(channel.directory,assetBase).href,channel.sha256,channel.bytes,signal);
-            imageSources.push(source);
-            const texture=Texture.fromImageSource(source);texture.wrapS=1;texture.wrapT=1;
-            result.push(texture);
-          }
-          return result as unknown as AuthoredHeightPlanes;
-        })();images.set(i.sha256,pending)
-      }
-      height=await pending;
+      height=await openExactSource(i,byImage.get(i.sha256));
     }
-    bound.set(e.productIndex,{source,height});
+    let nodeSupplement:SourceNodeSupplement|undefined;
+    if(c.nodeSupplement){
+      const supp=c.nodeSupplement;
+      if(!/^[a-f0-9]{64}$/.test(supp.digest)||await sha(new TextEncoder().encode(supp.payload))!==supp.digest)throw new Error("Source supplemental node digest mismatch");
+      nodeSupplement=JSON.parse(supp.payload) as SourceNodeSupplement;
+      if(nodeSupplement.schema!=="eengine-source-node-supplement-v1"||nodeSupplement.material!==source.material||nodeSupplement.contractDigest!==c.digest||! /^[a-f0-9]{64}$/.test(nodeSupplement.blendSha256)||!nodeSupplement.nodeFields)throw new Error("Source supplemental node identity mismatch");
+      if(nodeSupplement.geometryUV&&(nodeSupplement.geometryUV.sourceSha256!==binding.sourceSha256||! /^[a-f0-9]{64}$/.test(nodeSupplement.geometryUV.proofSha256)||nodeSupplement.geometryUV.allPrimitivesQualified!==true))throw new Error("Source UV product identity mismatch");
+      if(nodeSupplement.geometryColor&&(nodeSupplement.geometryColor.sourceSha256!==binding.sourceSha256||! /^[a-f0-9]{64}$/.test(nodeSupplement.geometryColor.proofSha256)||nodeSupplement.geometryColor.attribute!=="Col"||nodeSupplement.geometryColor.quantization!=="linear-unorm8"||nodeSupplement.geometryColor.allPrimitivesQualified!==true))throw new Error("Source geometry color product identity mismatch");
+    }
+    const independent=source as SourceProfile & IndependentClosureSource;
+    const closureTextures=new Map<string,AuthoredHeightPlanes>();
+    if(c.closureTextureProducts?.length){
+      const sourceImages=new Map((independent.sourceNodes??[]).flatMap(n=>n.image?[[n.image.sha256,n.image as SourceImage] as const]:[]));
+      for(const product of c.closureTextureProducts){
+        const image=sourceImages.get(product.sourceSha256);
+        if(!image||closureTextures.has(product.sourceSha256)||! /^[a-f0-9]{64}$/.test(image.sha256))throw new Error("Unbound source closure texture product");
+        closureTextures.set(product.sourceSha256,await openExactSource(image,product,true));
+      }
+    }
+    const closure=lowerIndependentClosureGraph(independent,nodeSupplement,closureTextures);
+    bound.set(e.productIndex,{source,height,closure});
   }
   return {materials:bound,close};
   }catch(error){close();throw error;}
@@ -93,6 +125,7 @@ export async function bindSourceMaterialProduct(
  * assets and no claim of independent-closure/embedded ray transport equality.
  */
 export function applySourceMaterialProduct(material:StandardMaterial, bound:BoundSourceMaterial):void {
+  if(bound.closure) { configureAuthoredIndependentClosure(material,bound.closure); return; }
   if(bound.source.kind!=="pure-glass")return;
   const p=bound.source.scalar!;
   const near=(a:number,b:number)=>Math.abs(a-b)<=1e-6;
@@ -103,4 +136,5 @@ export function applySourceMaterialProduct(material:StandardMaterial, bound:Boun
     const h=bound.source.height!;
     configureAuthoredHeightMaterial(material,bound.height,h.strength,h.distance,h.filterWidth);
   }
+  if(p.roughness===0&&p.transmission===1)configureAuthoredDeltaGlass(material);
 }

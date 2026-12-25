@@ -92,7 +92,7 @@ export function appearanceFieldIdentity(
           break;
         }
         case "operation":
-          semantic = ["operation", instruction.op];
+          semantic = ["operation", instruction.op, ...(instruction.sourceCurve ? [bits(instruction.sourceCurve.min),bits(instruction.sourceCurve.max),instruction.sourceCurve.extrapolate,instruction.sourceCurve.values.map(bits)] : [])];
           break;
         case "product":
         case "normal-product": {

@@ -11,7 +11,7 @@ import {
 } from "../../.test-dist/geometry/SparseOpacityMicromap.js";
 import {
   SPARSE_CLOSURE_TILE_HEADER_BYTES,
-  planSparseTileClosurePool
+  planSparseTileClosurePool, sparseClosurePoolMetaWords
 } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
 import {
   virtualTextureBudgetSummary,
@@ -718,4 +718,21 @@ test("G.6b: TV-MicroNTC + u16 Guided-BC7 codec, 8 px skirt, OEIM directory, and 
   const decodedDir = readImageTextureDirectory(encodedDir);
   assert.equal(decodedDir.items[0].kind, "ntc-guided-bc");
   assert.equal(decodedDir.items[0].decodedBytes, packed.byteLength);
+});
+
+
+test("R3.03 EON storage is independently demand-allocated, byte-exact and never a Slab1 wave",()=>{
+  const none=planSparseTileClosurePool(129,65,false);
+  const eon=planSparseTileClosurePool(129,65,true,false,{hasEon:true,hasSlab1:false});
+  const old=planSparseTileClosurePool(129,65,true,false,{hasEon:false,hasSlab1:true});
+  const mixed=planSparseTileClosurePool(129,65,true,true,{hasEon:true,hasSlab1:true});
+  assert.equal(none.totalBytes,0);
+  assert.equal(eon.eonBytes,17*9*64);
+  assert.equal(eon.slab1Cap,0); assert.equal(eon.slab2Cap,0); assert.equal(eon.maxWaves,1);
+  assert.equal(eon.headerClearBytes,eon.headerBytes+eon.eonBytes);
+  assert.equal(sparseClosurePoolMetaWords(eon)[8],eon.eonWordBase);
+  assert.equal(old.eonBytes,0); assert.equal(sparseClosurePoolMetaWords(old)[8],0);
+  assert.equal(mixed.eonBytes,eon.eonBytes);assert.ok(mixed.slab1Cap>0&&mixed.slab2Cap>0);
+  assert.ok(eon.eonWordBase+eon.eonBytes/4<=eon.slab1WordBase);
+  assert.ok(mixed.eonWordBase+mixed.eonBytes/4<=mixed.slab1WordBase);
 });

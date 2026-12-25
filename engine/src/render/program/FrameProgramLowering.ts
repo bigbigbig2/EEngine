@@ -199,8 +199,9 @@ function compileSceneGraph(
   );
   const usesDeferred = frameUsesDeferredGBuffer(request);
   const reflectionsActive = usesDeferred && isSssrProfile(request.reflectionProfile);
-  const needsFrameLobes = (frame: SceneFrameBindings, hasCoat: boolean): boolean => {
-    if (reflectionsActive) return true;
+  const needsFrameLobes = (frame: SceneFrameBindings, hasCoat: boolean, hasIndependent = false): boolean => {
+    // Independent source publishes its true alternate normal at first winner, before closure spill waves.
+    if (reflectionsActive || hasIndependent) return true;
     if (!hasCoat) return false;
     const lights = frame.view.environment.lights;
     return request.aoProfile !== "off" || request.globalIllumination !== undefined ||
@@ -402,7 +403,8 @@ function compileSceneGraph(
               hasExt,
               frame.frameIndex,
               hasSlab2,
-              needsFrameLobes(frame, material.hasDeferredCoat)
+              needsFrameLobes(frame, material.hasDeferredCoat, material.hasDeferredIndependent),
+              { hasEon: material.hasDeferredEon, hasSlab1: material.hasDeferredSlab1 }
             );
             const [neutralWeatherUniform, neutralWeatherOcc] =
               owners.surface.neutralSurfaceWeatherGpuBuffers;
@@ -1596,7 +1598,9 @@ function compileSceneGraph(
       hasActiveLocalShadows: Boolean(frame.localVsm?.active),
       hasActiveLocalContactShadows: false,
       hasDeferredExtended: material.hasDeferredExtended,
-      publishReflectionLobes: needsFrameLobes(frame, material.hasDeferredCoat),
+      hasDeferredEon: material.hasDeferredEon,
+      hasDeferredSlab1: material.hasDeferredSlab1,
+      publishReflectionLobes: needsFrameLobes(frame, material.hasDeferredCoat, material.hasDeferredIndependent),
       hasDeferredSlab2: material.hasDeferredSlab2,
       hasDeferredCoat: material.hasDeferredCoat,
       hasDeferredTranslucency: material.hasDeferredTranslucency,
@@ -2344,6 +2348,7 @@ function compileSceneGraph(
           previousIdentityTexture: previousIdentity !== undefined ? texture(previousIdentity) : null,
           sourceInstancesBuffer: resources.get(instances) as GPUBuffer,
           deferredRt2View: surfaceInputs.rt2View,
+          independentSourceLobes: frame.runtime.nativeMaterials?.hasDeferredIndependent === true ? surfaceInputs.reflectionLobesView : null,
           outputTexture: shadowOutput,
           vsmActive,
           vsmFilter,
@@ -2427,6 +2432,8 @@ function compileSceneGraph(
             frame.view.environment.lights.directionalLights.count > 0,
           hasActiveLocalShadows: Boolean(frame.localVsm?.active),
           hasActiveLocalContactShadows: false,
+          hasIndependentSourceClosures: frame.runtime.nativeMaterials?.hasDeferredIndependent === true,
+          independentSourceShadowsRequired: frame.independentSourceShadowsRequired,
           hasShadowedRectAreaLights: frame.view.environment.lights.hasShadowedRectAreaLights,
           hasUnshadowedRectAreaLights: frame.view.environment.lights.hasUnshadowedRectAreaLights,
           hasPunctualLocalLights: frame.view.environment.lights.hasPunctualLocalLights,

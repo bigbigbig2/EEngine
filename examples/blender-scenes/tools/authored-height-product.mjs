@@ -14,12 +14,20 @@ import { cookImageTexture } from "../../../engine/.test-dist/assets/codec/ImageT
 import { encodeCanonicalPng } from "../../../engine/.test-dist/assets/codec/ImageTextureImport.js";
 import { writeImageTextureDirectory,readImageTextureDirectory } from "../../../engine/.test-dist/assets/ImageTextureProduct.js";
 const hash=b=>createHash("sha256").update(b).digest("hex");
-export async function cookAuthoredHeightProduct(root,image,resampler=NATIVE_RESAMPLER_PATH) {
-  if(image.encoding!=="image/png"||image.asset!=="source-material-assets/"+image.sha256+".png"||
-      !/^[a-f0-9]{64}$/.test(image.sha256))throw Error("Unqualified source height recipe");
+export async function cookAuthoredHeightProduct(root,image,resampler=NATIVE_RESAMPLER_PATH,sourceColorProof) {
+  // Color graph leaves use the same exact encoded RGB8 planes. The authored
+  // shader decodes sRGB only after interpolation (independently checked against Cycles).
+  const isColor=sourceColorProof!==undefined;
+  const ext=image.encoding==="image/png"?"png":image.encoding==="image/jpeg"?"jpg":null;
+  if(!ext||(!isColor&&ext!=="png")||image.asset!=="source-material-assets/"+image.sha256+"."+ext||
+      !/^[a-f0-9]{64}$/.test(image.sha256)||
+      (isColor&&(image.colorSpace!=="sRGB"||!sourceColorProof.exact||sourceColorProof.image?.sha256!==image.sha256||
+        sourceColorProof.alphaMode!=="STRAIGHT"||!/^[a-f0-9]{64}$/.test(sourceColorProof.rgbaSha256))))
+    throw Error("Unqualified source exact RGB recipe");
   const raw=await readFile(resolve(root,image.asset));
   if(hash(raw)!==image.sha256||raw.length!==image.bytes)throw Error("Stale source height file");
-  const base=await decodeOfflineImageBase({mimeType:"image/png",options:{semantic:"data-rgb"}},raw);
+  const base=await decodeOfflineImageBase({mimeType:image.encoding,options:{semantic:"data-rgb"}},raw);
+  if(isColor&&(hash(base.rgba)!==sourceColorProof.rgbaSha256||base.rgba.some((v,i)=>(i&3)===3&&v!==255)))throw Error("Source exact opaque color bytes differ from Blender");
   if(base.width!==image.size[0]||base.height!==image.size[1])throw Error("Source height dimensions changed");
   const output=resolve(root,"source-material-assets","height-"+image.sha256);
   await mkdir(output,{recursive:true});
@@ -75,7 +83,7 @@ export async function cookAuthoredHeightProduct(root,image,resampler=NATIVE_RESA
       channels.push({channel,directory:"source-material-assets/height-"+image.sha256+"/"+name,
         sha256:hash(bytes),bytes:bytes.length,baseChannelSha256:hash(sourceChannel)});
     }
-    const receipt={schema:"eengine-authored-height-product-v1",sourceSha256:image.sha256,width:base.width,height:base.height,channels,toolHash};
+    const receipt={schema:"eengine-authored-height-product-v1",sourceSha256:image.sha256,width:base.width,height:base.height,channels,toolHash,...(isColor?{sourceEncodedColor:true,decodedRgbaSha256:sourceColorProof.rgbaSha256}: {})};
     await writeFile(join(output,"height-product.json"),JSON.stringify(receipt,null,2)+"\n");
     return receipt;
   } finally {

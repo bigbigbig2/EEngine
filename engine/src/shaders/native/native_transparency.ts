@@ -5,7 +5,7 @@ import {
   SHARED_SHADOW_VOLUME_CONSUMER_WGSL
 } from "../lighting/shared_shadow_volume.js";
 import { projectNativeMaterial, type NativeMaterialProgram } from "./native_material.js";
-import { AUTHORED_HEIGHT_OUTPUT, AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_STRENGTH, AUTHORED_HEIGHT_DISTANCE } from "../../material/InternalAuthoredHeightMaterial.js";
+import { AUTHORED_HEIGHT_OUTPUT, AUTHORED_DELTA_GLASS_OUTPUT, AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_STRENGTH, AUTHORED_HEIGHT_DISTANCE } from "../../material/InternalAuthoredHeightMaterial.js";
 import { AUTHORED_HEIGHT_BUMP_WGSL } from "../authored_height_bump.js";
 import { nativePacketVisibilityShader } from "./native_packet_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
@@ -15,7 +15,7 @@ import { ATMOSPHERE_RUNTIME_WGSL } from "../atmosphere/runtime.js";
 import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "../virtual_texture.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import type { AppearanceRenderDescriptor } from "../../gpu/AppearanceProgramRegistry.js";
-import { NATIVE_AMBIENT_FILL_BINDING, NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../../gpu/FinalPixelAbi.js";
+import { NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../../gpu/FinalPixelAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { HOT_CULL_CLUSTER_WORDS } from "../../gpu/ResidentClusterAbi.js";
 import {
@@ -24,7 +24,6 @@ import {
   VIEW_GEOMETRY_WGSL
 } from "../../gpu/ViewGeometryAbi.js";
 import { localLightConsumerHelpersWgsl } from "../../gpu/GpuLocalLightWorkAbi.js";
-import { AMBIENT_FILL_WGSL } from "../ambient_fill.js";
 import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
   LIGHT_FLAG_TWO_SIDED,
@@ -679,49 +678,6 @@ fn separate_accumulate_light(
   re_direct_physical(incident, geometry, material, reflected);
 }
 
-fn separate_translucency_ambient_fill(
-  material: StandardMaterial,
-  geometry: SurfaceGeometry,
-  occlusion: NativeSurfaceOcclusion
-) -> vec3f {
-  if (ambient_fill.header.x == 0u) {
-    return vec3f(0.0);
-  }
-  let no_v = saturate(dot(geometry.shading_normal, geometry.view_direction));
-  let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, material.roughness);
-  let spec_weight = environment_dfg_multi_scatter(dfg, material.specularF0);
-  let has_coat = material.coatFactor > 0.0;
-  let coat_no_v = saturate(dot(material.coatNormal, geometry.view_direction));
-  let coat_fresnel = select(
-    0.0,
-    environment_clearcoat_dfg_fresnel(
-      environment_dfg,
-      environment_sampler,
-      coat_no_v,
-      material.coatRoughness,
-      material.coatFactor
-    ),
-    has_coat
-  );
-  let diff_ao = native_diffuse_multi_bounce(occlusion.effective_visibility, material.diffuse);
-  return eval_ambient_fill_lighting(
-    geometry.position,
-    geometry.shading_normal,
-    geometry.view_direction,
-    material.diffuse,
-    spec_weight,
-    material.roughness,
-    diff_ao,
-    occlusion.effective_visibility,
-    has_coat,
-    material.coatNormal,
-    coat_fresnel,
-    material.coatRoughness,
-    occlusion.effective_visibility,
-    shading_view.lighting_mode
-  );
-}
-
 fn separate_translucency_direct(
   material: StandardMaterial,
   geometry: SurfaceGeometry,
@@ -739,7 +695,6 @@ fn separate_translucency_direct(
     incident.color *= native_light_visibility(1.0, native_micro_visibility(incident.direction, occlusion));
     re_direct_physical(incident, geometry, material, &reflected);
   }
-  let ambient_fill_rad = separate_translucency_ambient_fill(material, geometry, occlusion);
   let abi_ok =
     local_data.abi == 1u &&
     local_data.epoch == local_parameters.context.x &&
@@ -751,7 +706,7 @@ fn separate_translucency_direct(
     local_data.admitted == local_parameters.context.w &&
     (local_data.flags & 12u) == 0u;
   if (!abi_ok) {
-    return reflected.diffuse + reflected.specular + ambient_fill_rad;
+    return reflected.diffuse + reflected.specular;
   }
   var range = LocalLightLookup(0u, 0u);
   if (local_data.mode == 2u) {
@@ -790,7 +745,7 @@ fn separate_translucency_direct(
     }
   }
   let emissive = select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u);
-  return reflected.diffuse + reflected.specular + ambient_fill_rad + emissive;
+  return reflected.diffuse + reflected.specular + emissive;
 }
 `;
 }
@@ -812,6 +767,7 @@ export function nativeTransparencyDescriptor(
 ): AppearanceRenderDescriptor {
   const isSeparate = profile.layers === "separate";
   const isRefractive = profile.layers === "refractive";
+  const hasAuthoredDeltaGlass = isRefractive && program.outputs[AUTHORED_DELTA_GLASS_OUTPUT] !== undefined;
   const hasAuthoredHeight = isRefractive && program.outputs[AUTHORED_HEIGHT_OUTPUT] !== undefined;
   const isShadingPhase = profile.layers === "shade" || isSeparate;
   const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
@@ -821,7 +777,7 @@ export function nativeTransparencyDescriptor(
     : isRefractive
       ? projectNativeMaterial(
           program,
-          ["baseColor", "roughness", "alpha", ...(hasAuthoredHeight ? AUTHORED_HEIGHT_OUTPUTS : ["normalTS"])].filter((k) => program.outputs[k] !== undefined)
+          ["baseColor", "roughness", "alpha", ...(hasAuthoredDeltaGlass?[AUTHORED_DELTA_GLASS_OUTPUT]:[]), ...(hasAuthoredHeight ? AUTHORED_HEIGHT_OUTPUTS : ["normalTS"])].filter((k) => program.outputs[k] !== undefined)
         )
       : program;
   const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
@@ -887,10 +843,6 @@ export function nativeTransparencyDescriptor(
             : {})
         }))
     : [];
-  const ambientFillBindings: GPUBindGroupLayoutEntry[] =
-    isShadingPhase && !profile.unlit
-      ? [{ binding: NATIVE_AMBIENT_FILL_BINDING, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" as const } }]
-      : [];
   const physicalBindings: GPUBindGroupLayoutEntry[] =
     isShadingPhase && profile.physical
       ? [
@@ -957,7 +909,6 @@ export function nativeTransparencyDescriptor(
     needsTangent: (isShadingPhase && !profile.unlit && hasMappedNormal) || (isRefractive && Boolean(effectiveProgram.outputs.normalTS)),
     lightingLayout: [
       ...layout,
-      ...ambientFillBindings,
       ...physicalBindings,
       ...fogBindings,
       ...sharedShadowBindings
@@ -1016,9 +967,7 @@ ${
 ${isShadingPhase ? NATIVE_DIFFUSE_AO_WGSL : ""}
 ${
   isShadingPhase && !profile.unlit
-    ? `${AMBIENT_FILL_WGSL}
-@group(1) @binding(${NATIVE_AMBIENT_FILL_BINDING}) var<uniform> ambient_fill: AmbientFillUniform;
-${separateTranslucencyDirectWgsl(shading.physicalSun)}`
+    ? separateTranslucencyDirectWgsl(shading.physicalSun)
     : ""
 }
 ${isShadingPhase ? OPTICAL_TRANSPORT_WGSL : ""}
@@ -1097,7 +1046,7 @@ ${
       ? `vec3f(values[${effectiveProgram.outputs.baseColor[0]}u], values[${effectiveProgram.outputs.baseColor[1]}u], values[${effectiveProgram.outputs.baseColor[2]}u])`
       : "vec3f(1.0)"
   };
-  let rough = clamp(${scalar("roughness", "0.05")}, ${hasAuthoredHeight ? "0.0" : "0.002"}, 1.0);
+  let rough = clamp(${scalar("roughness", "0.05")}, ${hasAuthoredDeltaGlass ? "0.0" : "0.002"}, 1.0);
   ${
     hasAuthoredHeight
       ? `let authored_h = vec3f(${effectiveProgram.outputs[AUTHORED_HEIGHT_OUTPUT]!.map(ref=>`values[${ref}u]`).join(", ")});
@@ -1187,11 +1136,7 @@ ${
   `
   }
 ${shared.material}
-  ${
-    !isSeparate && !profile.unlit
-      ? `let shaded_color = color + separate_translucency_ambient_fill(material, geometry, occlusion);`
-      : `let shaded_color = color;`
-  }
+  let shaded_color = color;
   var radiance = clamp(
     eengine_linear_rec709_to_rec2020_fp16_safe(shaded_color) * forward_parameters.x,
     vec3f(0.0),

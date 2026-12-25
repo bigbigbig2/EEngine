@@ -159,7 +159,11 @@ test("Separate translucency compiles 1 Core rgba16float descriptor with front/ba
   assert.deepEqual(sepDesc.cullModes, ["back", "front"]);
   assert.deepEqual(sepDesc.targets, NATIVE_SEPARATE_TRANSLUCENCY_TARGETS);
   assert.match(sepDesc.source, /separate_translucency_direct\(/);
-  assert.match(sepDesc.source, /eval_ambient_fill_lighting\(/);
+  // R3.01: every Rect is a real local-light tuple; the rank-dependent second
+  // macro-fill integrator and its binding must not survive the transparent route.
+  assert.doesNotMatch(sepDesc.source, /eval_ambient_fill_lighting\(|var<uniform> ambient_fill/);
+  assert.match(sepDesc.source, /native_local_accumulate\(/);
+  assert.match(sepDesc.source, /authored_rect_sample_incident\(/);
 
   // Core preflight must pass without float32-blendable for separate translucency.
   const registry = new AppearanceProgramRegistry(device);

@@ -18,14 +18,13 @@ import {
   CLOSURE_PIXEL_FLAG_COAT,
   CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL,
   CLOSURE_PIXEL_FLAG_EMISSIVE,
-  CLOSURE_PIXEL_FLAG_EON,
   CLOSURE_PIXEL_FLAG_SLAB2,
   CLOSURE_PIXEL_FLAG_THIN_FILM,
   CLOSURE_PIXEL_FLAG_TRANSLUCENCY,
   CLOSURE_TILE_FLAG_CANOPY,
   CLOSURE_TILE_FLAG_COAT,
   CLOSURE_TILE_FLAG_EMISSIVE,
-  CLOSURE_TILE_FLAG_EON,
+  CLOSURE_TILE_FLAG_THIN_FILM,
   CLOSURE_TILE_FLAG_SLAB2,
   CLOSURE_TILE_FLAG_TRANSLUCENCY,
   SPARSE_CLOSURE_CTRL_META_WORDS,
@@ -34,6 +33,7 @@ import {
   SPARSE_CLOSURE_DEFAULT_MAX_STORAGE_BYTES,
   SPARSE_CLOSURE_DISPATCH_X_STRIDE,
   SPARSE_CLOSURE_POOL_CODEC_WGSL,
+  SPARSE_CLOSURE_POOL_ATOMIC_ACCESS_WGSL,
   SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL,
   SPARSE_CLOSURE_POOL_META_BYTES,
   SPARSE_CLOSURE_POOL_META_WORDS,
@@ -263,14 +263,13 @@ fn k04_pixel_spec(px: vec2u, width: u32, height: u32) -> K04PixelSpec {
     ${CLOSURE_PIXEL_FLAG_EMISSIVE}u |
     ${CLOSURE_PIXEL_FLAG_COAT}u |
     ${CLOSURE_PIXEL_FLAG_CANOPY}u |
-    ${CLOSURE_PIXEL_FLAG_EON}u |
     ${CLOSURE_PIXEL_FLAG_THIN_FILM}u |
     select(0u, ${CLOSURE_PIXEL_FLAG_SLAB2}u | ${CLOSURE_PIXEL_FLAG_TRANSLUCENCY}u, has_s2);
   let tflags =
     ${CLOSURE_TILE_FLAG_EMISSIVE}u |
     ${CLOSURE_TILE_FLAG_COAT}u |
     ${CLOSURE_TILE_FLAG_CANOPY}u |
-    ${CLOSURE_TILE_FLAG_EON}u |
+    ${CLOSURE_TILE_FLAG_THIN_FILM}u |
     select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u | ${CLOSURE_TILE_FLAG_TRANSLUCENCY}u, has_s2);
   let coat_r_u8 = 16u + (h1 & 239u);
   let s1 = vec4u(
@@ -337,15 +336,15 @@ async function runLabDenseParity(device, wavePipes) {
 
   const wgsl = /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL.replace(/deferred_closure_pool\[([^\]\n]+)\]/g,"closure_pool_load_v4($1)")}
 ${SSSR_PACK_LOBES_WGSL}
 ${SPARSE_CLOSURE_POOL_WRITE_WGSL}
-${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL}
+${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL.replace(SPARSE_CLOSURE_POOL_ATOMIC_ACCESS_WGSL, "")}
 ${K04_SYNTHETIC_PIXELS_WGSL}
 
 struct LabParams { width: u32, height: u32, tiles_x: u32, tiles_y: u32 }
 @group(0) @binding(0) var<uniform> params: LabParams;
-@group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> seen: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
@@ -354,15 +353,15 @@ struct LabParams { width: u32, height: u32, tiles_x: u32, tiles_y: u32 }
 
 // Pure POPC coat roughness reader (matching inline_vbao.ts & opaque_deferred_lighting.ts — ZERO bit31 Direct-64!).
 fn verify_popc_coat_roughness(pixel: vec2u) -> f32 {
-  let meta0 = deferred_closure_pool[0u];
+  let meta0 = closure_pool_load_v4(0u);
   let tile_idx = (pixel.y >> 3u) * meta0.x + (pixel.x >> 3u);
   let h_v4 = 4u + tile_idx * 2u;
-  let h0 = deferred_closure_pool[h_v4];
+  let h0 = closure_pool_load_v4(h_v4);
   if (h0.w == 0u) { return -1.0; }
   let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
   if (!closure_mask_has_bit(h0.x, h0.y, bit)) { return -1.0; }
   let idx1 = h0.z + closure_popc_before(h0.x, h0.y, bit);
-  let s1 = deferred_closure_pool[(meta0.w >> 2u) + idx1];
+  let s1 = closure_pool_load_v4((meta0.w >> 2u) + idx1);
   if (((s1.z >> 24u) & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) { return -1.0; }
   let enc = unpack4x8unorm(s1.y).y;
   return max(0.002, enc * enc);
@@ -388,7 +387,7 @@ fn wave0_prealloc(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id)
     atomicStore(&deferred_closure_ctrl[st + 3u], m2_lo);
     atomicStore(&deferred_closure_ctrl[st + 4u], m2_hi);
     atomicStore(&deferred_closure_ctrl[st + 5u], tf);
-    let meta1 = deferred_closure_pool[1u];
+    let meta1 = closure_pool_load_v4(1u);
     var ok = false;
     var b1 = 0u;
     var b2 = 0u;
@@ -401,8 +400,8 @@ fn wave0_prealloc(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id)
     }
     if (ok) {
       let h_v4 = 4u + tile_idx * 2u;
-      deferred_closure_pool[h_v4] = vec4u(m1_lo, m1_hi, b1, tf);
-      deferred_closure_pool[h_v4 + 1u] = vec4u(m2_lo, m2_hi, b2, 0u);
+      closure_pool_store_v4(h_v4, vec4u(m1_lo, m1_hi, b1, tf));
+      closure_pool_store_v4(h_v4 + 1u, vec4u(m2_lo, m2_hi, b2, 0u));
       atomicStore(&deferred_closure_ctrl[st], 1u);
       atomicAdd(&deferred_closure_ctrl[16u], c1);
       atomicAdd(&deferred_closure_ctrl[17u], c2);
@@ -778,12 +777,12 @@ async function runGenericWaveSpillCase(device, wavePipes, {
 
   const wgsl = /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
-${SPARSE_CLOSURE_POOL_READ_WGSL}
+${SPARSE_CLOSURE_POOL_READ_WGSL.replace(/deferred_closure_pool\[([^\]\n]+)\]/g,"closure_pool_load_v4($1)")}
 ${SPARSE_CLOSURE_POOL_WRITE_WGSL}
 
 struct CaseParams { width: u32, height: u32, tiles_x: u32, active_pixels: u32 }
 @group(0) @binding(0) var<uniform> params: CaseParams;
-@group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<vec4u>;
+@group(0) @binding(1) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> stats: array<atomic<u32>>;
 

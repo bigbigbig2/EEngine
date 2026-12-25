@@ -59,8 +59,16 @@ export function giResolveHitMaterialBindings(
         return output === undefined ? [] : [[name, output]];
       })
     );
-  const specGraph = selectAppearanceProductProgram(source.graph, pickRoots(specNames));
-  const graph = supportsHitInputs(specGraph)
+  const independent = source.graph.outputs._eeClosureDistribution !== undefined;
+  const independentHeightPending = source.graph.outputs._eeClosureDiffuseHeight !== undefined ||
+    source.graph.outputs._eeClosureGlossyHeight !== undefined;
+  const independentRoots = ["_eeClosureDiffuse","_eeClosureGlossy","_eeClosureRoughness","_eeClosureDistribution",
+    ...(independentHeightPending ? ["normalTS","normalTSValidity"] : [])];
+  const specGraph = selectAppearanceProductProgram(source.graph, pickRoots(independent ? independentRoots : specNames));
+  // A source closure is not interchangeable with the old Principled fallback.
+  // World/secondary source-height differentials stay separately unresolved
+  // for R6; only the existing explicitly pending normal product is retained.
+  const graph = independent || supportsHitInputs(specGraph)
     ? specGraph
     : selectAppearanceProductProgram(source.graph, pickRoots(baseNames));
   const coverageGraph = masked ? nativeMaterialCoverageProgram(source.graph) : null;

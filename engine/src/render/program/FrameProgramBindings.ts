@@ -111,6 +111,8 @@ export type SceneFrameBindings = Readonly<{
   transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;
   /** True when at least one active shadowed local light's range overlaps transparentCasterBounds. */
   localLightsOverlapTransparentCasters?: boolean;
+  /** Actual independent source closure + source-local cast-shadow demand (irrespective of a VSM slot). */
+  independentSourceShadowsRequired?: boolean;
   /** True when at least one rigid scene instance moved on this frame. */
   hasMovingInstances?: boolean;
   /** World-space union AABB (old + new) of moving instances on this frame for localized shadow-cone updates. */

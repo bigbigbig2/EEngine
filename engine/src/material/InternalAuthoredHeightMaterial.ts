@@ -9,6 +9,20 @@ export const AUTHORED_HEIGHT_DISTANCE = "_eeAuthoredHeightDistance";
 export const AUTHORED_HEIGHT_OUTPUTS = [AUTHORED_HEIGHT_OUTPUT, AUTHORED_HEIGHT_STRENGTH, AUTHORED_HEIGHT_DISTANCE] as const;
 export type AuthoredHeightPlanes = readonly [Texture,Texture,Texture];
 interface AuthoredHeightSource { readonly textures:AuthoredHeightPlanes; readonly strength:number; readonly distance:number; }
+export const AUTHORED_DELTA_GLASS_OUTPUT = "_eeAuthoredDeltaGlass";
+const deltaGlass = new WeakSet<AppearanceMaterialDefinition>();
+/** A certified authored zero-width dielectric closure, never inferred from material name. */
+export function configureAuthoredDeltaGlass(material: StandardMaterial):void {
+  if(material.is_unlit || material.roughness_factor!==0 || material.transmission_factor!==1) throw new RangeError("Unqualified authored delta Glass");
+  const definition=material.appearance_definition??new AppearanceMaterialDefinition(null,[]);
+  deltaGlass.add(definition);material.appearance_definition=definition;
+}
+export function appendAuthoredDeltaGlassSource(graph:AppearanceGraph,definition:AppearanceMaterialDefinition|undefined):AppearanceGraph {
+  if(!definition || !deltaGlass.has(definition)) return graph;
+  if(graph.outputs[AUTHORED_DELTA_GLASS_OUTPUT]!==undefined) throw new RangeError("Duplicate authored delta Glass");
+  return Object.freeze({nodes:Object.freeze([...graph.nodes,Object.freeze({kind:"constant" as const,width:1 as const,value:Object.freeze([1])})]),
+    outputs:Object.freeze({...graph.outputs,[AUTHORED_DELTA_GLASS_OUTPUT]:graph.nodes.length})});
+}
 const bound = new WeakMap<AppearanceMaterialDefinition,AuthoredHeightSource>();
 
 /** Private source binding. Only the currently authenticated UV0/filter-width-1

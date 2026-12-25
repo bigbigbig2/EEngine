@@ -10,7 +10,8 @@ import { TextureFilterType } from "../texture/TextureFilterType.js";
 import { compileAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import type { CompiledAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import { lowerStandardAppearanceGraph } from "./StandardAppearanceGraph.js";
-import { appendAuthoredHeightSource, AUTHORED_HEIGHT_OUTPUTS } from "./InternalAuthoredHeightMaterial.js";
+import { AUTHORED_SOURCE_CLOSURE_OUTPUTS, appendAuthoredIndependentClosureSource } from "./InternalAuthoredSourceGraph.js";
+import { appendAuthoredHeightSource, appendAuthoredDeltaGlassSource, AUTHORED_DELTA_GLASS_OUTPUT, AUTHORED_HEIGHT_OUTPUTS } from "./InternalAuthoredHeightMaterial.js";
 import {
   resolveAppearanceMaterialProducts,
   type AppearanceProductResolution
@@ -470,7 +471,7 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
         coatRoughness: 1,
         coatNormalTS: 3
       };
-  const graph = appendAuthoredHeightSource(definition?.graph ?? lowerStandardAppearanceGraph(material, samples), definition);
+  const graph = appendAuthoredDeltaGlassSource(appendAuthoredIndependentClosureSource(appendAuthoredHeightSource(definition?.graph ?? lowerStandardAppearanceGraph(material, samples), definition), definition),definition);
   for (const [name, width] of Object.entries(expected))
     if (graph.nodes[graph.outputs[name]!]?.width !== width) {
       throw new RangeError(`Appearance '${material.name}' requires ${name} width ${width}`);
@@ -479,7 +480,7 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
   // demand before DCE; otherwise the Standard foliage branch silently vanishes.
   // Custom graphs can omit them and retain the native zero-transmission default.
   const demanded = { ...expected };
-  for (const name of AUTHORED_HEIGHT_OUTPUTS) {
+  for (const name of [...AUTHORED_HEIGHT_OUTPUTS,AUTHORED_DELTA_GLASS_OUTPUT]) {
     if (graph.outputs[name] !== undefined) {
       if (graph.nodes[graph.outputs[name]!]?.width !== 1) throw new RangeError(`Invalid authored height ${name}`);
       demanded[name] = 1;
@@ -513,6 +514,11 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
       }
       demanded[name] = width;
     }
+  }
+  for (const [name,width] of Object.entries(AUTHORED_SOURCE_CLOSURE_OUTPUTS)) {
+    if (graph.outputs[name] === undefined) continue;
+    if (graph.nodes[graph.outputs[name]!]?.width !== width) throw new RangeError("Invalid independent source closure output "+name);
+    demanded[name] = width;
   }
   const source = compileAppearanceGraph(
     graph,

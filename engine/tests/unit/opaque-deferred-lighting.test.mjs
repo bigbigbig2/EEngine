@@ -86,7 +86,10 @@ test("Pass 1: slim Split MRT material bin removes all lighting/GI/IBL/SSSR/HDR b
   assert.ok(!g0.some((e) => e.binding === 7), "Pass 1 must not bind HDR storage texture");
   assert.ok(!g0.some((e) => e.binding === 15), "Pass 1 must not bind retired SSSR receivers");
   const g0StorageTexCount = g0.filter((e) => e.storageTexture !== undefined).length;
-  assert.equal(g0StorageTexCount, 3, "Pass 1 uses strictly 3 storage textures (RT0..RT2, full-screen RT3 retired)");
+  // The first-card native lobe product is independently consumed by reflections, not a retired dense RT3.
+  assert.equal(g0StorageTexCount, 4, "Pass 1 publishes exactly RT0..RT2 and current rg32uint reflection-lobe product");
+  assert.deepEqual(g0.filter((e) => e.storageTexture !== undefined).map(e=>[e.binding,e.storageTexture.format]).sort((a,b)=>a[0]-b[0]),
+    [[3,"rgba8unorm"],[6,"rgba8unorm"],[9,"rg32uint"],[19,"rg32uint"]]);
 
   assert.deepEqual(
     g1.map((e) => e.binding).sort((a, b) => a - b),
@@ -168,8 +171,11 @@ test("Pass 2A & 2B: Split MRT LocalLight early-out and Option A inline 4-tap bil
   const envWgsl = opaqueDeferredEnvGiWgsl(deferredProfile, NATIVE_GI_DIFFUSE_WGSL);
   assert.match(envWgsl, /var deferred_rt0: texture_2d<f32>;/);
   assert.match(envWgsl, /var local_direct_in: texture_2d<f32>;/);
-  assert.match(envWgsl, /var refl_resolved: texture_2d<f32>;/);
-  assert.match(envWgsl, /var<storage, read> refl_work_surface: array<SssrWorkSurface>;/);
+  // First-card existing packed RGB9E5 resolved product + explicit secondary pool,
+  // not the retired floating reflection/work-surface buffer.
+  assert.match(envWgsl, /var refl_resolved: texture_2d<u32>;/);
+  assert.match(envWgsl, /var<storage, read> refl_secondary_base: array<u32>;/);
+  assert.doesNotMatch(envWgsl, /var<storage, read> refl_work_surface:/);
   assert.match(envWgsl, /fn deferred_sample_reflection\(/);
   assert.match(envWgsl, /deferred_upsample_half_gi\(/);
   assert.doesNotMatch(envWgsl, /native_gi_sample\(/);

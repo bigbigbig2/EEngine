@@ -10,6 +10,8 @@ import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
 import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
+import { AUTHORED_INDEPENDENT_CACHE_ENERGY_WGSL } from "./authored_independent_albedo.js";
+import { AUTHORED_INDEPENDENT_CLOSURE_WGSL } from "../lighting_brdf.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 
 /**
@@ -627,6 +629,8 @@ const GI_SURFACE_CACHE_SUN_VSM: u32 = 16u;
  * future consumer that imports just that function (not the owner kernels below) only ever
  * needs to bind this group. Declared once; every entry point below uses the subset it needs. */
 const CELL_STORAGE_WGSL = /* wgsl */ `
+${AUTHORED_INDEPENDENT_CACHE_ENERGY_WGSL}
+${AUTHORED_INDEPENDENT_CLOSURE_WGSL.replaceAll("AuthoredIndependentResponse","CacheAuthoredIndependentResponse").replaceAll("authored_independent_","cache_authored_independent_").replaceAll("authored_disk_","cache_authored_disk_")}
 struct GiSurfaceCacheWorldUniform {
   sunDirection: vec4f,
   sunIrradiance: vec4f,
@@ -791,12 +795,12 @@ struct GiSurfaceCacheGeometry {
   normal: vec3f,
 }
 
-fn gi_surface_cache_write_material(slot: u32, albedo: vec3f, emission: vec3f, specWord: u32) {
+fn gi_surface_cache_write_material(slot: u32, albedo: vec3f, emission: vec3f, specWord: u32, independentKind:u32) {
   let base = slot * ${GI_SURFACE_CACHE_MATERIAL_WORDS}u;
   // specWord carries floorless sqrt-encoded (sqrt(F0.rgb), sqrt(roughness)) matching deferred RT1 codec.
   // Default fallback when specWord == 0u: F0 = 0.04 (sqrt=0.2), roughness = 0.88 (sqrt=0.93808315).
-  let spec4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(specWord), specWord != 0u);
-  let rSqrt = clamp(spec4.a, 0.04472136, 1.0);
+  let spec4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(specWord), specWord != 0u || independentKind!=0u);
+  let rSqrt = clamp(spec4.a, select(0.04472136,0.0,independentKind!=0u), 1.0);
   let f0Sqrt = clamp(spec4.rgb, vec3f(0.0), vec3f(1.0));
   // Quantize sqrt(F0) with 30/60/30 levels (strictly fits 5/6/5 bits) so standard dielectric F0 = 0.04
   // (sqrt = 0.20) lands EXACTLY on 6/30 = 12/60 = 6/30 = 0.200000 with zero RGB565 green/magenta chroma skew
@@ -806,8 +810,13 @@ fn gi_surface_cache_write_material(slot: u32, albedo: vec3f, emission: vec3f, sp
   let b5 = min(u32(round(f0Sqrt.b * 30.0)), 30u);
   let f0Rgb565 = r5 | (g6 << 5u) | (b5 << 11u);
   gi_surface_cache_material[base] = pack4x8unorm(vec4f(albedo, rSqrt));
-  gi_surface_cache_material[base + 1u] = pack2x16float(emission.xy);
-  gi_surface_cache_material[base + 2u] = (pack2x16float(vec2f(emission.z, 0.0)) & 0xffffu) | (f0Rgb565 << 16u);
+  // Authenticated independent source has no emissive term. The otherwise
+  // neutral slots retain distribution identity and modal single-scatter energy
+  // in the same three words; the read side restores the true zero emission.
+  var payload=emission;
+  if independentKind!=0u {payload=vec3f(ee_cache_independent_energy(independentKind,rSqrt*rSqrt),0.0,-f32(independentKind));}
+  gi_surface_cache_material[base + 1u] = pack2x16float(payload.xy);
+  gi_surface_cache_material[base + 2u] = (pack2x16float(vec2f(payload.z, 0.0)) & 0xffffu) | (f0Rgb565 << 16u);
 }
 
 struct GiSurfaceCacheMaterialValue {
@@ -815,6 +824,8 @@ struct GiSurfaceCacheMaterialValue {
   emission: vec3f,
   f0: vec3f,
   roughness: f32,
+  independentKind:u32,
+  independentEnergy:f32,
 }
 
 fn gi_surface_cache_read_material(slot: u32) -> GiSurfaceCacheMaterialValue {
@@ -833,6 +844,11 @@ fn gi_surface_cache_read_material(slot: u32) -> GiSurfaceCacheMaterialValue {
   result.f0 = f0Sqrt * f0Sqrt;
   result.emission = vec3f(unpack2x16float(gi_surface_cache_material[base + 1u]),
     unpack2x16float(w2 & 0xffffu).x);
+  result.independentKind=u32(max(-result.emission.z,0.0));result.independentEnergy=0.0;
+  if result.independentKind!=0u {
+    result.independentEnergy=result.emission.x;result.emission=vec3f(0.0);
+    result.roughness=w0.a*w0.a;
+  }
   return result;
 }
 
@@ -1096,6 +1112,10 @@ struct GiSurfaceCacheAlbedos {
 }
 
 fn gi_surface_cache_eval_albedos(material: GiSurfaceCacheMaterialValue) -> GiSurfaceCacheAlbedos {
+  if material.independentKind!=0u {
+    let total=material.albedo+material.f0*material.independentEnergy;
+    return GiSurfaceCacheAlbedos(material.albedo,total,total);
+  }
   let revertEnergy = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
   let r = clamp(material.roughness, 0.0, 1.0);
   let r2 = r * r;
@@ -1532,7 +1552,7 @@ fn gi_world_radiance_probe_ex(
   let evalN = select(geometry.normal, nNorm, dot(nNorm, geometry.normal) > 0.35);
   let ndotl = max(dot(evalN, gi_surface_cache_world.sunDirection.xyz), 0.0);
   let albedos = gi_surface_cache_eval_albedos(material);
-  let useSunSpec = coneRoughness > 0.0 && (revertEnergyProbe || material.roughness < 0.75);
+  let useSunSpec = material.independentKind!=0u || (coneRoughness > 0.0 && (revertEnergyProbe || material.roughness < 0.75));
   let sunAlb = select(albedos.directBounce, albedos.diffDirect, useSunSpec);
   var sunSpec = vec3f(0.0);
   if useSunSpec {
@@ -1601,7 +1621,7 @@ fn gi_world_radiance_probe_bilinear_only(
       let evalN = select(geometry.normal, nNorm, nLen2 > 0.5 && dot(nNorm, geometry.normal) > 0.35);
       let ndotl = max(dot(evalN, gi_surface_cache_world.sunDirection.xyz), 0.0);
       let albedos = gi_surface_cache_eval_albedos(material);
-      let useSunSpecCell = useSunSpec && ((bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u || material.roughness < 0.75);
+      let useSunSpecCell = material.independentKind!=0u || (useSunSpec && ((bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u || material.roughness < 0.75));
       let sunAlb = select(albedos.directBounce, albedos.diffDirect, useSunSpecCell);
       var sunSpec = vec3f(0.0);
       if useSunSpecCell {
@@ -1784,6 +1804,10 @@ fn gi_surface_cache_eval_slot_sun_spec(
     return vec3f(0.0);
   }
   let material = gi_surface_cache_read_material(slot);
+  if material.independentKind!=0u {
+    let q=cache_authored_independent_directional_disk(material.independentKind,vec3f(0.0),material.f0,material.roughness,normal,normal,viewDir,sunDir,0.00465);
+    return gi_surface_cache_world.sunIrradiance.xyz*sunVis*q.specular;
+  }
   let ndotv_raw = dot(normal, viewDir);
   if !(ndotv_raw > 1.0e-3) {
     return vec3f(0.0);
@@ -1833,6 +1857,14 @@ fn gi_surface_cache_eval_slot_directional(
   let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let sunDir = gi_surface_cache_world.sunDirection.xyz;
   let ndotl = max(dot(normal, sunDir), 0.0);
+  if material.independentKind!=0u {
+    let sunIrr=gi_surface_cache_world.sunIrradiance.xyz*(sun.x*ndotl);
+    let modal=material.albedo+material.f0*material.independentEnergy;
+    // Only the aggregate incoming product is isotropic; direct sun retains
+    // its true direction through the actual source response above.
+    return material.emission+(material.albedo*sunIrr+modal*(localIrr.xyz+indirect.xyz))/GI_SURFACE_CACHE_PI+
+      gi_surface_cache_eval_slot_sun_spec(slot,normal,viewDir,coneRoughness);
+  }
   let ndotv = clamp(dot(normal, viewDir), 0.001, 1.0);
   let om = 1.0 - ndotv;
   let om2 = om * om;
@@ -1942,7 +1974,7 @@ fn gi_world_radiance_lod_smooth(
           );
           let dirLo = max(
             mat.emission +
-              sunAlbOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
+              select(sunAlbOverPi,matAlb.diffDirect/GI_SURFACE_CACHE_PI,mat.independentKind!=0u) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
               dirAlbOverPi * loc.xyz +
               gi_surface_cache_eval_slot_sun_spec(uSlot, geom.normal, viewDir, coneRoughness),
             vec3f(0.0)
@@ -2001,7 +2033,7 @@ fn gi_world_radiance_lod_smooth(
           );
           let dirLo = max(
             mat.emission +
-              sunAlbOverPi * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
+              select(sunAlbOverPi,matAlb.diffDirect/GI_SURFACE_CACHE_PI,mat.independentKind!=0u) * (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl) +
               dirAlbOverPi * loc.xyz +
               gi_surface_cache_eval_slot_sun_spec(uAlt, geom.normal, viewDir, coneRoughness),
             vec3f(0.0)
@@ -3775,7 +3807,8 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
       var cellAlbedo = material.diffuse.rgb;
       var cellSpecWord = bitcast<u32>(material.normal.w);
       let cellCoatWord = bitcast<u32>(material.emission.w);
-      if (cellCoatWord != 0u) {
+      let cellIndependentKind=(cellCoatWord>>24u)&3u;
+      if (cellIndependentKind==0u && cellCoatWord != 0u) {
         // Fold independent OpenPBR clearcoat (packed in emission.w) into the single-word SHaRC specular lobe
         // so GI Surface Cache cells keep identical energy & roughness while HitLight consumes both lobes cleanly.
         let coat4 = unpack4x8unorm(cellCoatWord);
@@ -3799,11 +3832,11 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
           cellSpecWord = pack4x8unorm(vec4f(sqrt(f0EffC), sqrt(rEffC)));
         }
       }
-      if (
+      if (cellIndependentKind==0u && (
         gi_surface_weather.params.x > 1.0e-4 ||
         gi_surface_weather.params.y > 1.0e-4 ||
         gi_surface_weather.params.z > 1.0e-4
-      ) {
+      )) {
         let cellGeomW = gi_surface_cache_read_geometry(cellIndex);
         let spec4W = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(cellSpecWord), cellSpecWord != 0u);
         let f0RawW = spec4W.rgb * spec4W.rgb;
@@ -3815,7 +3848,7 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
           sqrt(clamp(weathered.roughness, 0.002, 1.0))
         ));
       }
-      gi_surface_cache_write_material(cellIndex, cellAlbedo, cellEmission, cellSpecWord);
+      gi_surface_cache_write_material(cellIndex, cellAlbedo, cellEmission, cellSpecWord,cellIndependentKind);
       // Seed newborn cell E_ind from an adjacent converged LOD (+1 coarser first, then -1 finer)
       // so walking across 4 m / 8 m LOD boundaries does not cold-start fresh cells at black.
       let existingInd = gi_surface_cache_read_indirect(cellIndex);
@@ -4061,7 +4094,7 @@ fn gi_surface_cache_pick_local_light_ray(
     let slots = dim * dim * dim;
     let kLight = gi_light_grid_uniform.counts.z;
     let globalCount = gi_light_grid_uniform.counts.y;
-    let globalTailCount = u32(max(gi_light_grid_uniform.origin.w, 0));
+    let globalTailCount = light_grid_global_tail_count(gi_light_grid_uniform.origin.w);
     let tailMetaBase = 64u + slots * (1u + kLight);
     let tailPoolBase = tailMetaBase + slots * 2u;
     let halfDim = i32(dim / 2u);

@@ -6,6 +6,7 @@ import type {
   CompiledAppearanceInput
 } from "../../material/AppearanceGraphCompiler.js";
 import { APPEARANCE_DEPENDENCY as DEPENDENCY } from "../../material/AppearanceGraphCompiler.js";
+import {AUTHORED_NOISE_WGSL} from "../../material/InternalAuthoredProcedural.js";
 import { operationWgsl } from "../appearance_operations.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../appearance_normal_filter.js";
 
@@ -95,7 +96,8 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   }
   const count = program.instructions.length;
   const neighbors = new Uint8Array(count);
-  const pending: number[] = [...(program.outputs[AUTHORED_HEIGHT_OUTPUT] ?? [])];
+  const heightOutputs = new Set([AUTHORED_HEIGHT_OUTPUT, "_eeClosureDiffuseHeight", "_eeClosureGlossyHeight"]);
+  const pending: number[] = [...heightOutputs].flatMap(name => [...(program.outputs[name] ?? [])]);
   for (const sample of program.samples) {
     pending.push(...sample.uv);
   }
@@ -138,6 +140,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   const skyBase = constants.length;
   if (program.authoredSky) constants.push(...program.authoredSky.words);
   const evaluatedSkyPoints = new Map<number, string>();
+  const sourceCurveSlots=new Map<string,number>();
   const spatial = DEPENDENCY.Surface | DEPENDENCY.Geometry | DEPENDENCY.View | DEPENDENCY.Nonlocal;
   const points = (ref: number): number =>
     neighbors[ref] && (program.instructions[ref]!.dependency & spatial) !== 0 ? 3 : 1;
@@ -284,6 +287,18 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
           lines.push("  let "+name+": f32 = "+value+"."+"xyz"[node.channel!]+";");
           return name;
         }
+        if(node.op==="source-curve"){
+          const curve=node.sourceCurve;if(!curve)throw new RangeError("Missing exact native source curve");
+          const key=JSON.stringify(curve);
+          let slot=sourceCurveSlots.get(key);
+          if(slot===undefined){
+            slot=constants.length;
+            constants.push(curve.min,curve.max,Number(curve.extrapolate),...curve.values);
+            sourceCurveSlots.set(key,slot);
+          }
+          lines.push(`  let ${name}: f32 = native_material_source_curve(material_base,${slot}u,${expression(node.args[0]!,point)});`);
+          return name;
+        }
         const value =
           node.kind === "input"
             ? `inputs.${["center", "x", "y"][point]}[${inputSlots.get(node.input!)}].${"xyzw"[node.channel!]}`
@@ -305,7 +320,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   for (const [name, refs] of Object.entries(program.outputs)) {
     outputs[name] = Object.freeze(
       refs.flatMap((ref) => {
-        const count = name === AUTHORED_HEIGHT_OUTPUT ? 3 : 1;
+        const count = heightOutputs.has(name) ? 3 : 1;
         return Array.from({length:count}, (_, point) => {
           const slot = result.length;
           result.push(expression(ref, point));
@@ -318,6 +333,28 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   const width = Math.max(result.length, 1);
   const source =
     (program.authoredSky ? authoredDirectionalSkyWgsl("native_material_constant") : "") +
+    (program.instructions.some(i=>i.op==="source-noise-fbm")?AUTHORED_NOISE_WGSL:"")+
+    (sourceCurveSlots.size?/* wgsl */`
+fn native_material_source_curve(base:u32,slot:u32,v:f32)->f32 {
+  let low=native_material_constant(base,slot);
+  let high=native_material_constant(base,slot+1u);
+  let extrap=native_material_constant(base,slot+2u)>0.0;
+  let u=(v-low)/(high-low);
+  let data=slot+3u;
+  if(extrap&&u<0.0) {
+    let a=native_material_constant(base,data);
+    return a+(a-native_material_constant(base,data+1u))*(-u)*256.0;
+  }
+  if(extrap&&u>1.0) {
+    let b=native_material_constant(base,data+256u);
+    return b+(b-native_material_constant(base,data+255u))*(u-1.0)*256.0;
+  }
+  let x=clamp(u,0.0,1.0)*256.0;
+  let i=min(255u,u32(x));
+  let t=x-f32(i);
+  return (1.0-t)*native_material_constant(base,data+i)+t*native_material_constant(base,data+i+1u);
+}
+`:"") +
     (decoded.size ? APPEARANCE_NORMAL_FILTER_WGSL : "") +
     /* wgsl */ `
 fn native_material_rotate(value: vec2f, rotation: vec2f) -> vec2f {

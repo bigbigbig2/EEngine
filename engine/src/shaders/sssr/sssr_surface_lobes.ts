@@ -1,7 +1,8 @@
 import {
   CLOSURE_PIXEL_FLAG_COAT,
   CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL,
-  CLOSURE_PIXEL_FLAG_SLAB2
+  CLOSURE_PIXEL_FLAG_SLAB2,
+  CLOSURE_PIXEL_FLAG_INDEPENDENT
 } from "../../gpu/SparseTileClosurePoolAbi.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 
@@ -15,6 +16,11 @@ export const SSSR_PACK_LOBES_WGSL = /* wgsl */ `
 // weight, roughness and oct8 normal. Word 1 holds oct8 tangent, strength
 // and the source pixel flags.
 fn sssr_pack_lobes(slab1: vec4u, slab2: vec4u) -> vec2u {
+  // Independent source closure owns this union variant: full glossary-normal snorm16x2,
+  // physical microfacet kind, and actual source flags. It is neither coat nor anisotropy.
+  if ((slab1.z & (${CLOSURE_PIXEL_FLAG_INDEPENDENT}u << 24u)) != 0u) {
+    return vec2u(slab1.w, (slab1.z & 0xff000000u) | ((slab1.z >> 16u) & 255u));
+  }
   return vec2u(
     (slab1.y & 0xffffu) | ((slab1.z & 0xffffu) << 16u),
     (slab2.y & 0xffffu) | ((slab2.x >> 24u) << 16u) | (slab1.z & 0xff000000u)
@@ -36,7 +42,8 @@ fn publish_reflection_lobes(pixel: vec2u, slab1: vec4u, slab2: vec4u) {
   // The disabled view is 1x1. Active views reserve at least two columns.
   let has_coat = (slab1.z & (${CLOSURE_PIXEL_FLAG_COAT}u << 24u)) != 0u;
   let has_anisotropy = (slab1.z & (${CLOSURE_PIXEL_FLAG_SLAB2}u << 24u)) != 0u && (slab2.x >> 24u) != 0u;
-  if ((has_coat || has_anisotropy) && textureDimensions(reflection_lobes_out).x > 1u) {
+  let has_independent = (slab1.z & (${CLOSURE_PIXEL_FLAG_INDEPENDENT}u << 24u)) != 0u;
+  if ((has_coat || has_anisotropy || has_independent) && textureDimensions(reflection_lobes_out).x > 1u) {
     textureStore(reflection_lobes_out, vec2i(pixel), vec4u(sssr_pack_lobes(slab1, slab2), 0u, 0u));
   }
 }
@@ -74,6 +81,17 @@ fn sssr_unpack_coat(record: vec2u, base_normal: vec3f) -> SssrCoatLobe {
 fn sssr_load_lobes(pixel: vec2u) -> vec2u {
   // In the disabled 1x1 view the only texel is zero.
   return textureLoad(reflection_lobes, vec2i(min(pixel, textureDimensions(reflection_lobes) - vec2u(1u))), 0).xy;
+}
+
+struct SssrIndependentLobe { normal:vec3f, kind:u32, }
+
+// GBuffer's first winning material publishes this even if the full Slab1 later needs replay.
+fn sssr_read_independent_lobe(pixel:vec2u,base_normal:vec3f)->SssrIndependentLobe {
+  let record=sssr_load_lobes(pixel);
+  if (((record.y >> 24u) & ${CLOSURE_PIXEL_FLAG_INDEPENDENT}u)==0u) {
+    return SssrIndependentLobe(base_normal,0u);
+  }
+  return SssrIndependentLobe(deferred_oct_decode(unpack2x16snorm(record.x)),record.y&255u);
 }
 
 fn sssr_read_anisotropy(pixel: vec2u) -> SssrAnisotropy {

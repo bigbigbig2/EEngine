@@ -83,10 +83,8 @@ import {
 } from "../../shaders/ltc_ggx.js";
 import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../../shaders/vsm/vsm_local_sampling.js";
 import {
-  NATIVE_AMBIENT_FILL_BINDING,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
-import { AMBIENT_FILL_UNIFORM_BYTES } from "../../shaders/ambient_fill.js";
 
 export interface OpaqueDeferredWaveSpillContext {
   readonly local?: Readonly<{
@@ -126,6 +124,8 @@ export interface OpaqueDeferredPrepareDemand {
   readonly hasUnshadowedRectAreaLights?: boolean;
   /** Whether any active punctual (point/spot) local light exists (gates MegaLightsV2 ShadeLitStoch punctual branch). */
   readonly hasPunctualLocalLights?: boolean;
+  /** A real admitted independent source closure needs the existing sampled local product. */
+  readonly hasIndependentSourceClosures?: boolean;
   /** Count of active shadow-casting RectAreaLights (aligns MegaLightsV2 DetDirect demand with runtime encode). */
   readonly activeShadowedRectAreaLightCount?: number;
   /** Whether any authored DirectionalLight is active (evaluated by Pass 2A Direct when localLightCount === 0). */
@@ -193,7 +193,6 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
   const clouds = profile.physicalSun && profile.clouds === true;
   const hasCoat = profile.hasCoat !== false;
   const hasTranslucency = profile.hasTranslucency !== false;
-  const ambientFill = profile.ambientFill !== false;
   const debugView = profile.debugView === true;
   const lightingTerms = profile.lightingTerms === true && !debugView;
   return [
@@ -205,7 +204,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     profile.reflections,
     Number(hasCoat),
     Number(hasTranslucency),
-    Number(ambientFill),
+    Number(profile.hasIndependentSourceClosures === true),
     Number(debugView),
     Number(lightingTerms)
   ].join("/");
@@ -261,6 +260,7 @@ export class OpaqueDeferredLightingPass {
   private megaV2HistoryValid = false;
   private megaV2LastCwbvhActive = false;
   private megaV2LastTopologyRevision = -1;
+  private megaV2LastIndependentSource = false;
   private megaV2LastLightRevision = -1;
   private megaV2LastPreExposure = 1.0;
   private megaV2PrevJitter: readonly [number, number] = [0, 0];
@@ -344,8 +344,6 @@ export class OpaqueDeferredLightingPass {
   private ltcLutTexture: GPUTexture | null = null;
   private ltcLutEntries: readonly GPUBindGroupEntry[] | null = null;
   private localVsmCompareEntry: GPUBindGroupEntry | null = null;
-  private neutralAmbientFillBuffer: GPUBuffer | null = null;
-  private neutralAmbientFillEntry: GPUBindGroupEntry | null = null;
   private solarLutSampler: GPUSampler | null = null;
   private readonly trackedHandles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private readonly shaderModules = new Map<string, GPUShaderModule>();
@@ -573,13 +571,10 @@ export class OpaqueDeferredLightingPass {
     if (this.destroyed) {
       throw new Error("Opaque deferred lighting owner is destroyed");
     }
-    const activeAmbientFill =
-      profile.ambientFill !== undefined
-        ? profile.ambientFill
-        : (demand?.hasAmbientFill ?? true);
     const primaryEnvProfile: OpaqueDeferredLightingDescriptorProfile = {
       ...profile,
-      ambientFill: activeAmbientFill
+      ambientFill: false,
+      hasIndependentSourceClosures: demand?.hasIndependentSourceClosures ?? profile.hasIndependentSourceClosures
     };
     const jobs: Promise<void>[] = [this.prepareEnv(primaryEnvProfile, PipelineCompilationPriority.Material)];
     if (profile.ambientOcclusion !== "off") {
@@ -596,7 +591,7 @@ export class OpaqueDeferredLightingPass {
     }
     if (profile.globalIllumination) {
       jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material));
-      // Prewarm the non-GI env variant for the active ambientFill mode so GI warmup frames never miss.
+      // Prewarm the non-GI env variant so GI warmup frames never miss.
       jobs.push(
         this.prepareEnv(
           { ...primaryEnvProfile, globalIllumination: false },
@@ -658,7 +653,8 @@ export class OpaqueDeferredLightingPass {
           hasDirectionalLights: demand?.hasDirectionalLights === true,
           hasShadowedRectAreaLights: hasShadowedRect,
           hasLocalShadows,
-          hasTransmissiveShadowCasters: hasTransmissive
+          hasTransmissiveShadowCasters: hasTransmissive,
+          hasIndependentSourceClosures: demand?.hasIndependentSourceClosures
         });
         if (routing === "megaLightsV2") {
           const revertRoofline = !compactSort;
@@ -1116,7 +1112,8 @@ export class OpaqueDeferredLightingPass {
       return { tilesBuffer: this.localExtTilesBuffer, indirectBuffer: this.localExtIndirectBuffer };
     }
     this.destroyLocalExtResources();
-    const tilesBytes = Math.max(4, Math.ceil(width / 8) * Math.ceil(height / 8) * 4);
+    // Packed (tile, true receiver mask lo, hi) job, one bounded job per 8x8 tile.
+    const tilesBytes = Math.max(12, Math.ceil(width / 8) * Math.ceil(height / 8) * 12);
     this.localExtTilesBuffer = this.trackBuffer(
       this.device.createBuffer({
         label: "Opaque deferred/local ext closure tiles",
@@ -1252,7 +1249,7 @@ export class OpaqueDeferredLightingPass {
         texture(5, "uint"),
         read(6),
         ...(p.localShadows ? [read(8)] : []),
-        read(9)
+        read(9), read(10)
       ]
     });
     const g1Layout = this.device.createBindGroupLayout({
@@ -2945,8 +2942,7 @@ export class OpaqueDeferredLightingPass {
               ? [{ binding: OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING, visibility: COMPUTE, buffer: { type: "read-only-storage" as const } }]
               : [])
           ]
-        : []),
-      ...(profile.ambientFill !== false ? [uniform(NATIVE_AMBIENT_FILL_BINDING)] : [])
+        : [])
     ];
     const allowCoat = profile.hasCoat !== false;
     const allowTranslucency = profile.hasTranslucency !== false;
@@ -3163,26 +3159,6 @@ export class OpaqueDeferredLightingPass {
     return this.localVsmCompareEntry;
   }
 
-  private ensureNeutralAmbientFillEntry(): GPUBindGroupEntry {
-    if (this.neutralAmbientFillEntry !== null) {
-      return this.neutralAmbientFillEntry;
-    }
-    this.neutralAmbientFillBuffer = this.trackBuffer(
-      this.device.createBuffer({
-        label: "Opaque deferred/neutral AmbientFill uniform",
-        size: AMBIENT_FILL_UNIFORM_BYTES,
-        usage: GPUBufferUsage.UNIFORM
-      }),
-      AMBIENT_FILL_UNIFORM_BYTES,
-      "Opaque deferred/neutral AmbientFill uniform"
-    );
-    this.neutralAmbientFillEntry = {
-      binding: NATIVE_AMBIENT_FILL_BINDING,
-      resource: { buffer: this.neutralAmbientFillBuffer }
-    };
-    return this.neutralAmbientFillEntry;
-  }
-
   private ensureDummyGiOctView(): GPUTextureView {
     if (this.dummyGiOctView !== null) {
       return this.dummyGiOctView;
@@ -3283,6 +3259,8 @@ export class OpaqueDeferredLightingPass {
       readonly hasShadowedRectAreaLights?: boolean;
       readonly hasUnshadowedRectAreaLights?: boolean;
       readonly hasPunctualLocalLights?: boolean;
+      readonly hasIndependentSourceClosures?: boolean;
+      readonly independentSourceShadowsRequired?: boolean;
       readonly activeShadowedRectAreaLightCount?: number;
       readonly hasDirectionalLights?: boolean;
       readonly admittedLocalLightCount?: number;
@@ -3378,8 +3356,11 @@ export class OpaqueDeferredLightingPass {
         hasDirectionalLights: frame.hasDirectionalLights === true,
         hasShadowedRectAreaLights: hasShadowedRect,
         hasLocalShadows: localShadows,
-        hasTransmissiveShadowCasters: transmissiveLocal
+        hasTransmissiveShadowCasters: transmissiveLocal,
+        hasIndependentSourceClosures: frame.hasIndependentSourceClosures
       });
+      const independentSource=frame.hasIndependentSourceClosures===true;
+      const needsIndependentWorld=independentSource && frame.independentSourceShadowsRequired===true;
       const useMegaLightsV2 = routing === "megaLightsV2";
 
       const localG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
@@ -3445,7 +3426,8 @@ export class OpaqueDeferredLightingPass {
           compiledReblur === null ||
           (shadeLitLocalVsm && compiledLocalVsmStoch === null) ||
           (compactSort && (compiledTraceFinalize === null || compiledLitFinalize === null)) ||
-          (cwbvhReady && compiledTrace === null)
+          (cwbvhReady && compiledTrace === null) ||
+          (needsIndependentWorld && (!cwbvhReady || compiledTrace === null))
         ) {
           ranLocalPass = false;
         } else {
@@ -3455,6 +3437,10 @@ export class OpaqueDeferredLightingPass {
               ? frame.shadowQuery!.encodeInlineShadowGroup(frame.command!, compiledTrace.layouts[1]!)
               : null;
           const runTrace = cwbvhReady && traceG1 !== null;
+          if (needsIndependentWorld && !runTrace) {
+            // A sampled finite emitter with authored source shadows cannot use a center VSM or no-shadow result.
+            ranLocalPass = false;
+          } else {
           ranLocalWorld = runTrace;
           const resetHistory =
             !this.megaV2HistoryValid ||
@@ -3462,6 +3448,7 @@ export class OpaqueDeferredLightingPass {
             frame.restirReset === true ||
             frame.temporalSeedView === undefined ||
             runTrace !== this.megaV2LastCwbvhActive ||
+            independentSource !== this.megaV2LastIndependentSource ||
             (frame.lightTopologyRevision !== undefined &&
               frame.lightTopologyRevision !== this.megaV2LastTopologyRevision);
           const lightsMoved =
@@ -3548,6 +3535,7 @@ export class OpaqueDeferredLightingPass {
               hasPrevDepth,
               hasTransparent: transmissive,
               allStochastic,
+              independentSource,
               hasDet: hasDetWork,
               compactSort,
               lightsMoved: dynamicLightsOrCasters,
@@ -3876,6 +3864,7 @@ export class OpaqueDeferredLightingPass {
           }
           this.megaV2HistoryValid = true;
           this.megaV2LastCwbvhActive = runTrace;
+          this.megaV2LastIndependentSource = independentSource;
           if (frame.lightTopologyRevision !== undefined) {
             this.megaV2LastTopologyRevision = frame.lightTopologyRevision;
           }
@@ -3885,6 +3874,7 @@ export class OpaqueDeferredLightingPass {
           this.megaV2LastPreExposure = preExposure;
           this.megaV2PrevJitter = [currJitter[0], currJitter[1]];
           this.megaV2FrameCounter = (this.megaV2FrameCounter + 1) >>> 0;
+          }
         }
       } else {
         // Direct (N <= 8 shadowed or N <= 16 unshadowed, no shadowed RectAreaLight): immediately release MegaLightsV2 VRAM.
@@ -4061,7 +4051,8 @@ export class OpaqueDeferredLightingPass {
                 { binding: 5, resource: frame.deferredGbuf.rt2View },
                 { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
                 ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visOutBuffer } }] : []),
-                { binding: 9, resource: { buffer: extRes.tilesBuffer } }
+                { binding: 9, resource: { buffer: extRes.tilesBuffer } },
+                { binding: 10, resource: { buffer: extRes.indirectBuffer } }
               ]
             });
             const extG1 = this.bindGroups.create(this.device, {
@@ -4219,7 +4210,6 @@ export class OpaqueDeferredLightingPass {
         : ("off" as const);
     const hasCoat = debugView || (frame.hasCoat ?? frame.profile.hasCoat ?? true);
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
-    const ambientFill = frame.hasAmbientFill ?? frame.profile.ambientFill ?? false;
     const envProfile: OpaqueDeferredLightingDescriptorProfile =
       effectiveGi === frame.profile.globalIllumination &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
@@ -4227,7 +4217,7 @@ export class OpaqueDeferredLightingPass {
       effectiveReflections === frame.profile.reflections &&
       hasCoat === (frame.profile.hasCoat !== false) &&
       hasTranslucency === (frame.profile.hasTranslucency !== false) &&
-      ambientFill === (frame.profile.ambientFill !== false) &&
+      (frame.hasIndependentSourceClosures === true) === (frame.profile.hasIndependentSourceClosures === true) &&
       debugView === (frame.profile.debugView === true) &&
       lightingTerms === (frame.profile.lightingTerms === true)
         ? frame.profile
@@ -4239,7 +4229,8 @@ export class OpaqueDeferredLightingPass {
             reflections: effectiveReflections,
             hasCoat,
             hasTranslucency,
-            ambientFill,
+            ambientFill: false,
+            hasIndependentSourceClosures: frame.hasIndependentSourceClosures === true,
             debugView,
             lightingTerms
           };
@@ -4504,11 +4495,7 @@ export class OpaqueDeferredLightingPass {
         envG1Wanted.add(22);
       }
     }
-    if (ambientFill) {
-      envG1Wanted.add(NATIVE_AMBIENT_FILL_BINDING);
-    }
     const filteredEnvG1 = frame.lightingEntries.filter((entry) => envG1Wanted.has(entry.binding));
-    const hasAmbientFillEntry = filteredEnvG1.some((entry) => entry.binding === NATIVE_AMBIENT_FILL_BINDING);
     const envG1Entries: GPUBindGroupEntry[] = [
       ...filteredEnvG1,
       ...(halfGiTargets !== null
@@ -4521,7 +4508,6 @@ export class OpaqueDeferredLightingPass {
               : [])
           ]
         : []),
-      ...(ambientFill && !hasAmbientFillEntry ? [this.ensureNeutralAmbientFillEntry()] : []),
       ...(sunShadowMaskView !== null
         ? [{ binding: DEFERRED_SUN_SHADOW_MASK_BINDING, resource: sunShadowMaskView }]
         : [])
@@ -4691,9 +4677,6 @@ export class OpaqueDeferredLightingPass {
     this.ltcLutTexture = null;
     this.ltcLutEntries = null;
     this.localVsmCompareEntry = null;
-    this.releaseTracked(this.neutralAmbientFillBuffer, true);
-    this.neutralAmbientFillBuffer = null;
-    this.neutralAmbientFillEntry = null;
     this.solarLutSampler = null;
   }
 

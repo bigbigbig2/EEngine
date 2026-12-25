@@ -22,7 +22,7 @@ import { nativePublicationAccessors } from "./NativePublicationAbi.js";
  *   - Meta Header (`vec4u[0..3]`, 64 B):
  *       vec4[0] = (tiles_x, tiles_y, headers_word_base=16, slab1_word_base)
  *       vec4[1] = (slab1_cap, slab2_word_base, slab2_cap, mixed_nodes_word_base)
- *       vec4[2] = (0, mixed_tiles_word_base, total_s1_committed, total_s2_committed)
+ *       vec4[2] = (eon_word_base_or_zero, mixed_tiles_word_base, total_s1_committed, total_s2_committed)
  *       vec4[3] = (total_waves_executed, last_wave_active_tiles, 1, 1)
  *   - Per-Tile Dual-Bitmap Pure-POPC Headers (`2 x vec4u` = 32 B/tile at `vec4` index `4 + tile_idx * 2`):
  *       hdr0 = (slab1_mask_lo, slab1_mask_hi, pool_base1, tile_closure_flags)
@@ -69,20 +69,18 @@ export const SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET = 20;
 export const SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS = 6; // [state, m1_lo, m1_hi, m2_lo, m2_hi, tflags]
 export const SPARSE_CLOSURE_DISPATCH_X_STRIDE = 256;
 
-/** Dedicated 96 B `STORAGE | INDIRECT | COPY_DST` buffer layout (zero indirect/storage aliasing):
+/** Dedicated 80 B `STORAGE | INDIRECT | COPY_DST` buffer layout (zero indirect/storage aliasing):
  *   - byte  0 (words  0..2):  `clear_prev_wave_headers` 2D indirect args (64 tiles/wg)
  *   - byte 16 (words  4..6):  `plan_spill_wave` 2D indirect args (64 tiles/wg)
  *   - byte 32 (words  8..10): `wave_tile` 2D indirect args (1 wg/tile, shared by Wave Local & Env Resolve)
  *   - byte 48 (words 12..14): `wave_coat_tile` 2D indirect args (0,0,0 when wave has 0 COAT tiles; gates VBAO & Half-GI)
- *   - byte 64 (words 16..18): `wave_full_route_tile` 2D indirect args (0,0,0 when wave has 0 non-const-EON tiles)
- *   - byte 80 (words 20..22): `wave_const_eon_tile` 2D indirect args (0,0,0 when wave has 0 const-EON tiles) */
-export const SPARSE_CLOSURE_WAVE_INDIRECT_BYTES = 96;
+ *   - byte 64 (words 16..18): `wave_full_route_tile` 2D indirect args */
+export const SPARSE_CLOSURE_WAVE_INDIRECT_BYTES = 80;
 export const SPARSE_CLOSURE_WAVE_CLEAR_INDIRECT_OFFSET = 0;
 export const SPARSE_CLOSURE_WAVE_PLAN_INDIRECT_OFFSET = 16;
 export const SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET = 32;
 export const SPARSE_CLOSURE_WAVE_COAT_INDIRECT_OFFSET = 48;
 export const SPARSE_CLOSURE_WAVE_FULL_ROUTE_INDIRECT_OFFSET = 64;
-export const SPARSE_CLOSURE_WAVE_CONST_EON_INDIRECT_OFFSET = 80;
 
 /** True sparse per-wave ratio: 12.5% of viewport pixels per wave.
  *  - 1080p (`!hasSlab2`): 4.94 MiB (-84.4% vs 31.64 MiB RT3, -92.3% vs 64.3 MiB dense)
@@ -103,11 +101,9 @@ export const CLOSURE_TILE_FLAG_EMISSIVE = 1;
 export const CLOSURE_TILE_FLAG_COAT = 2;
 export const CLOSURE_TILE_FLAG_TRANSLUCENCY = 4;
 export const CLOSURE_TILE_FLAG_CANOPY = 8;
-export const CLOSURE_TILE_FLAG_EON = 16;
+export const CLOSURE_TILE_FLAG_THIN_FILM = 16;
 export const CLOSURE_TILE_FLAG_SLAB2 = 32;
-/** Set strictly when ALL extended pixels in this 8x8 tile are statically proven pure constant EON-only
- *  (zero textures, zero custom graph, zero weather/foliage/emissive/coat/thin-film/Slab2). */
-export const CLOSURE_TILE_FLAG_CONST_EON = 64;
+export const CLOSURE_TILE_FLAG_INDEPENDENT = 64;
 /** Set strictly by `pre_alloc_extended_tiles` when spilling a tile after recording its complete 64-px masks
  *  into `ctrl[st + 1..5]`, allowing Scheme 2B HW MRT `closure_pool_write_fragment` to skip spilled tiles in 1 load. */
 export const CLOSURE_TILE_FLAG_PREALLOC_COMPLETE = 128;
@@ -116,7 +112,7 @@ export const CLOSURE_PIXEL_FLAG_EMISSIVE = 1;
 export const CLOSURE_PIXEL_FLAG_COAT = 2;
 export const CLOSURE_PIXEL_FLAG_TRANSLUCENCY = 4;
 export const CLOSURE_PIXEL_FLAG_CANOPY = 8;
-export const CLOSURE_PIXEL_FLAG_EON = 16;
+export const CLOSURE_PIXEL_FLAG_INDEPENDENT = 16;
 export const CLOSURE_PIXEL_FLAG_THIN_FILM = 32;
 export const CLOSURE_PIXEL_FLAG_SLAB2 = 64;
 export const CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL = 128;
@@ -124,6 +120,10 @@ export const CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL = 128;
 export interface SparseTileClosurePoolOptions {
   /** Device `Math.min(maxBufferSize, maxStorageBufferBindingSize)` cap (defaults to 128 MiB Core). */
   readonly maxStorageBytes?: number;
+  /** Independent u8 plane; absent on non-EON publications. */
+  readonly hasEon?: boolean;
+  /** True only when a material requires a real extension record, not EON alone. */
+  readonly hasSlab1?: boolean;
   /** Optional explicit Slab 1 per-wave ratio override in `(0, 1]` (defaults to `0.125`). */
   readonly slab1Ratio?: number;
   /** Optional explicit Slab 2 per-wave ratio override in `(0, 1]` (defaults to `slab1Ratio` when `hasSlab2`). */
@@ -137,6 +137,8 @@ export interface SparseTileClosurePoolPlan {
   readonly tileCount: number;
   readonly headersWordBase: number;
   readonly headerBytes: number;
+  readonly eonWordBase: number;
+  readonly eonBytes: number;
   readonly slab1WordBase: number;
   readonly slab1Cap: number;
   readonly slab2WordBase: number;
@@ -174,6 +176,8 @@ export function planSparseTileClosurePool(
       tileCount: 0,
       headersWordBase: SPARSE_CLOSURE_POOL_META_WORDS,
       headerBytes: 0,
+      eonWordBase: 0,
+      eonBytes: 0,
       slab1WordBase: SPARSE_CLOSURE_POOL_META_WORDS,
       slab1Cap: 0,
       slab2WordBase: SPARSE_CLOSURE_POOL_META_WORDS,
@@ -196,14 +200,21 @@ export function planSparseTileClosurePool(
   const headersWordBase = SPARSE_CLOSURE_POOL_META_WORDS;
   const headerWords = tileCount * SPARSE_CLOSURE_TILE_HEADER_WORDS;
   const headerBytes = headerWords * 4;
+  const hasEon = options?.hasEon === true;
+  const hasSlab1 = options?.hasSlab1 !== false;
+  hasSlab2 = hasSlab1 && hasSlab2;
+  // Tile-major compact, padded only to the existent 8x8 coverage. Each word
+  // holds four independently written pixels; all bytes reset at frame start.
+  const eonWordBase = hasEon ? headersWordBase + headerWords : 0;
+  const eonBytes = hasEon ? maxTilePixels : 0;
   const maxStorageBytes = Math.min(
     Math.max(SPARSE_CLOSURE_POOL_META_BYTES, Math.floor(options?.maxStorageBytes ?? SPARSE_CLOSURE_DEFAULT_MAX_STORAGE_BYTES)),
     0xffffffff
   );
   const availSlabSlots = Math.floor(
-    (maxStorageBytes - SPARSE_CLOSURE_POOL_META_BYTES - headerBytes) / SPARSE_CLOSURE_SLAB_BYTES
+    (maxStorageBytes - SPARSE_CLOSURE_POOL_META_BYTES - headerBytes - eonBytes) / SPARSE_CLOSURE_SLAB_BYTES
   );
-  const minRequiredSlots = hasSlab2 ? 128 : 64;
+  const minRequiredSlots = !hasSlab1 ? 0 : hasSlab2 ? 128 : 64;
   if (availSlabSlots < minRequiredSlots) {
     throw new RangeError(
       `SparseTileClosurePool headers (${headerBytes} B) + minimum 1-tile wave exceed maxStorageBytes (${maxStorageBytes} B)`
@@ -220,8 +231,8 @@ export function planSparseTileClosurePool(
   // Align per-wave sparse slab capacities to whole 64-pixel tiles.
   // For the default sparse ratio, add +64 slots (+1 KiB) of tile-fragmentation slack so
   // `cap - 63 >= maxTilePixels * 0.125`, bounding worst-case waves cleanly to `<= 8` at 100% coverage.
-  let slab1Cap = Math.min(maxTilePixels, Math.max(64, Math.ceil((maxTilePixels * s1Ratio) / 64) * 64));
-  if (explicitS1 === undefined && slab1Cap + 64 <= maxTilePixels) {
+  let slab1Cap = hasSlab1 ? Math.min(maxTilePixels, Math.max(64, Math.ceil((maxTilePixels * s1Ratio) / 64) * 64)) : 0;
+  if (hasSlab1 && explicitS1 === undefined && slab1Cap + 64 <= maxTilePixels) {
     slab1Cap += 64;
   }
   let slab2Cap = hasSlab2
@@ -264,7 +275,7 @@ export function planSparseTileClosurePool(
   // By invariant `mask2 ⊆ mask1 => c2 <= c1`, whenever `!hasSlab2 || slab2Cap >= slab1Cap`, Slab 2 can
   // NEVER overflow before Slab 1, so `slab1Cap` is the sole bottleneck.
   let maxWaves: number;
-  if (slab1Cap >= maxTilePixels && (!hasSlab2 || slab2Cap >= maxTilePixels)) {
+  if (!hasSlab1 || slab1Cap >= maxTilePixels && (!hasSlab2 || slab2Cap >= maxTilePixels)) {
     maxWaves = 1;
   } else if (!hasSlab2 || slab2Cap >= slab1Cap) {
     const s1LowCap = Math.max(64, Math.floor(slab1Cap / 16));
@@ -281,7 +292,7 @@ export function planSparseTileClosurePool(
     maxWaves = Math.min(tileCount, 1 + Math.ceil(remAfterWave0 / eff1) + Math.ceil(maxTilePixels / eff2));
   }
 
-  const slab1WordBase = headersWordBase + headerWords;
+  const slab1WordBase = headersWordBase + headerWords + eonBytes / 4;
   const slab2WordBase = slab1WordBase + slab1Cap * SPARSE_CLOSURE_SLAB_WORDS;
   const mixedNodesWordBase = slab2WordBase + slab2Cap * SPARSE_CLOSURE_SLAB_WORDS;
   const mixedNodesCap = 0;
@@ -318,6 +329,8 @@ export function planSparseTileClosurePool(
     tileCount,
     headersWordBase,
     headerBytes,
+    eonWordBase,
+    eonBytes,
     slab1WordBase,
     slab1Cap,
     slab2WordBase,
@@ -327,7 +340,7 @@ export function planSparseTileClosurePool(
     mixedTilesWordBase,
     mixedTilesCap,
     totalBytes,
-    headerClearBytes: headerBytes,
+    headerClearBytes: headerBytes + eonBytes,
     ctrlBytes,
     ctrlHeadClearBytes: ctrlPerFrameClearWords * 4,
     waveTilesBase,
@@ -347,7 +360,7 @@ export function sparseClosurePoolMetaWords(plan: SparseTileClosurePoolPlan): Uin
   words[5] = plan.slab2WordBase;
   words[6] = plan.slab2Cap;
   words[7] = plan.mixedNodesWordBase;
-  words[8] = plan.mixedNodesCap;
+  words[8] = plan.eonWordBase; // independent packed EON plane, zero when absent
   words[9] = plan.mixedTilesWordBase;
   words[10] = 0; // total_s1_committed (mirrored from ctrl[16])
   words[11] = 0; // total_s2_committed (mirrored from ctrl[17])
@@ -428,10 +441,22 @@ fn closure_pool_active() -> bool {
   return deferred_closure_pool[0u].x != 0u;
 }
 
+fn closure_pool_eon_roughness(pixel: vec2u) -> f32 {
+  let tiles_x = deferred_closure_pool[0u].x;
+  if (tiles_x == 0u) { return 0.0; }
+  let base = deferred_closure_pool[2u].x;
+  if (base == 0u) { return 0.0; }
+  let tile = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
+  let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
+  let word = base + tile * 16u + (bit >> 2u);
+  let v4 = deferred_closure_pool[word >> 2u];
+  return f32((v4[word & 3u] >> ((bit & 3u) * 8u)) & 255u) * (1.0 / 255.0);
+}
+
 fn closure_pool_load_slab1(pixel: vec2u) -> ClosureSlab1Load {
   let meta0 = deferred_closure_pool[0u];
   let tiles_x = meta0.x;
-  if (tiles_x == 0u) {
+  if (tiles_x == 0u || deferred_closure_pool[1u].x == 0u) {
     return ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
   }
   let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
@@ -518,6 +543,7 @@ fn closure_slab1_coat_normal(s1: ClosureSlab1Load, base_mapped_normal: vec3f) ->
 }
 
 fn closure_slab1_coat_tint(s1: ClosureSlab1Load) -> vec3f {
+  if closure_slab1_independent_kind(s1)!=0u {return vec3f(1.0);}
   if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_COAT}u) == 0u) {
     return vec3f(1.0);
   }
@@ -525,20 +551,26 @@ fn closure_slab1_coat_tint(s1: ClosureSlab1Load) -> vec3f {
 }
 
 fn closure_slab1_canopy_atten(s1: ClosureSlab1Load) -> f32 {
+  if closure_slab1_independent_kind(s1)!=0u {return 1.0;}
   if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_CANOPY}u) == 0u) {
     return 1.0;
   }
   return f32((s1.slab1.w >> 16u) & 255u) * (1.0 / 255.0);
 }
 
-fn closure_slab1_eon_roughness(s1: ClosureSlab1Load) -> f32 {
-  if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_EON}u) == 0u) {
-    return 0.0;
-  }
-  return f32((s1.slab1.z >> 16u) & 255u) * (1.0 / 255.0);
+fn closure_slab1_independent_kind(s1: ClosureSlab1Load) -> u32 {
+  if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_INDEPENDENT}u) == 0u) { return 0u; }
+  return (s1.slab1.z >> 16u) & 255u;
 }
-
+fn closure_slab1_independent_normal(s1: ClosureSlab1Load, fallback:vec3f) -> vec3f {
+  if closure_slab1_independent_kind(s1)==0u { return fallback; }
+  let e=unpack2x16snorm(s1.slab1.w);
+  var n=vec3f(e,1.0-abs(e.x)-abs(e.y));
+  if n.z<0.0 {let sg=select(vec2f(-1.0),vec2f(1.0),n.xy>=vec2f(0.0));n=vec3f((1.0-abs(n.yx))*sg,n.z);}
+  return normalize(n);
+}
 fn closure_slab1_thin_film_nm(s1: ClosureSlab1Load) -> f32 {
+  if closure_slab1_independent_kind(s1)!=0u {return 0.0;}
   if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM}u) == 0u) {
     return 0.0;
   }
@@ -643,7 +675,34 @@ fn closure_slab2_subsurface_power(s2: ClosureSlab2Load) -> f32 {
  *     * Multi-bin mixed tile without PreAlloc: merges per-tile masks into `ctrl[st]` and queues
  *       `tile_idx` into `spill_list_a[]` so Wave 1 allocates its exact packed pure-POPC header
  *       and writes every bin lock-free (ZERO linked-list cap, ZERO 1% overflow!). */
+// Writable view shares the same private allocation as the read-only vec4 view.
+// Atomic word stores retain disjoint slab/header ownership and support four
+// independent fragment/compute winner lanes in one u8 plane word.
+export const SPARSE_CLOSURE_POOL_ATOMIC_ACCESS_WGSL = /* wgsl */ `
+fn closure_pool_load_v4(i:u32)->vec4u {
+  let a=i*4u;
+  return vec4u(atomicLoad(&deferred_closure_pool[a]),atomicLoad(&deferred_closure_pool[a+1u]),atomicLoad(&deferred_closure_pool[a+2u]),atomicLoad(&deferred_closure_pool[a+3u]));
+}
+fn closure_pool_store_v4(i:u32,v:vec4u) {
+  let a=i*4u;
+  atomicStore(&deferred_closure_pool[a],v.x); atomicStore(&deferred_closure_pool[a+1u],v.y);
+  atomicStore(&deferred_closure_pool[a+2u],v.z); atomicStore(&deferred_closure_pool[a+3u],v.w);
+}
+fn closure_pool_write_eon(pixel:vec2u,value:u32) {
+  if (value==0u) { return; }
+  let tiles_x=atomicLoad(&deferred_closure_pool[0u]);
+  if (tiles_x==0u) { return; }
+  let base=atomicLoad(&deferred_closure_pool[8u]);
+  if (base==0u) { return; }
+  let tile=(pixel.y>>3u)*tiles_x+(pixel.x>>3u);
+  let bit=((pixel.y&7u)<<3u)|(pixel.x&7u);
+  // Each qualified final winner owns its byte once, after frame clear.
+  atomicOr(&deferred_closure_pool[base+tile*16u+(bit>>2u)],(value&255u)<<((bit&3u)*8u));
+}
+`;
+
 export const SPARSE_CLOSURE_POOL_WRITE_WGSL = /* wgsl */ `
+${SPARSE_CLOSURE_POOL_ATOMIC_ACCESS_WGSL}
 var<workgroup> wg_cl_tiles_x: u32;
 var<workgroup> wg_cl_meta0: vec4u;
 var<workgroup> wg_cl_meta1: vec4u;
@@ -659,14 +718,14 @@ var<workgroup> wg_cl_ok2: u32;
 var<workgroup> wg_cl_tile_idx: u32;
 
 fn closure_pool_tile_has_bit(pixel: vec2u) -> bool {
-  let meta0 = deferred_closure_pool[0u];
+  let meta0 = closure_pool_load_v4(0u);
   let tiles_x = meta0.x;
   if (tiles_x == 0u) {
     return false;
   }
   let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
   let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-  let h0 = deferred_closure_pool[h_v4];
+  let h0 = closure_pool_load_v4(h_v4);
   if (h0.w == 0u) {
     return false;
   }
@@ -687,7 +746,7 @@ fn closure_pool_enqueue_spill_tile(
     return;
   }
   let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
-  let eff_tf = max(tflags & 0x3fu, 1u);
+  let eff_tf = max(tflags & 0x7fu, 1u);
   if (atomicLoad(&deferred_closure_ctrl[st]) == 2u) {
     let cur_m1_lo = atomicLoad(&deferred_closure_ctrl[st + 1u]);
     let cur_m1_hi = atomicLoad(&deferred_closure_ctrl[st + 2u]);
@@ -708,7 +767,6 @@ fn closure_pool_enqueue_spill_tile(
   if (m1_hi != 0u) { atomicOr(&deferred_closure_ctrl[st + 2u], m1_hi); }
   if (m2_lo != 0u) { atomicOr(&deferred_closure_ctrl[st + 3u], m2_lo); }
   if (m2_hi != 0u) { atomicOr(&deferred_closure_ctrl[st + 4u], m2_hi); }
-  atomicAnd(&deferred_closure_ctrl[st + 5u], ~${CLOSURE_TILE_FLAG_CONST_EON}u);
   atomicOr(&deferred_closure_ctrl[st + 5u], eff_tf);
   if (atomicLoad(&deferred_closure_ctrl[st]) != 2u) {
     if (atomicExchange(&deferred_closure_ctrl[st], 2u) != 2u) {
@@ -761,7 +819,7 @@ fn closure_pool_write_prealloc_pixel(
   slab2: vec4u
 ) -> bool {
   let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-  let h0 = deferred_closure_pool[h_v4];
+  let h0 = closure_pool_load_v4(h_v4);
   if (h0.w == 0u) {
     return false;
   }
@@ -771,17 +829,17 @@ fn closure_pool_write_prealloc_pixel(
   }
   let has_bit1 = closure_mask_has_bit(h0.x, h0.y, tile_bit);
   if (has_bit1) {
-    let h1 = deferred_closure_pool[h_v4 + 1u];
+    let h1 = closure_pool_load_v4(h_v4 + 1u);
     let s2_bit_ok = !eff_s2 || ((h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && closure_mask_has_bit(h1.x, h1.y, tile_bit));
     if (s2_bit_ok) {
       let idx1 = h0.z + closure_popc_before(h0.x, h0.y, tile_bit);
       if (idx1 < s1_cap) {
-        deferred_closure_pool[s1_v4_base + idx1] = select(slab1, vec4u(0u), is_neutral_clear);
+        closure_pool_store_v4(s1_v4_base + idx1, select(slab1, vec4u(0u), is_neutral_clear));
       }
       if (s2_cap != 0u && (h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && closure_mask_has_bit(h1.x, h1.y, tile_bit)) {
         let idx2 = h1.z + closure_popc_before(h1.x, h1.y, tile_bit);
         if (idx2 < s2_cap) {
-          deferred_closure_pool[s2_v4_base + idx2] = select(vec4u(0u), slab2, eff_s2);
+          closure_pool_store_v4(s2_v4_base + idx2, select(vec4u(0u), slab2, eff_s2));
         }
       }
       return true;
@@ -792,7 +850,7 @@ fn closure_pool_write_prealloc_pixel(
   }
   // Rare dynamic/recovery pixel in an already Wave-0-allocated tile: merge old header masks + new bit
   // into spill state so Wave 1 packs the complete union into pure POPC with zero dropped pixels.
-  let h1 = deferred_closure_pool[h_v4 + 1u];
+  let h1 = closure_pool_load_v4(h_v4 + 1u);
   let b1_lo = select(0u, 1u << tile_bit, tile_bit < 32u);
   let b1_hi = select(0u, 1u << (tile_bit - 32u), tile_bit >= 32u);
   let old_s2 = (h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && s2_cap != 0u;
@@ -816,20 +874,20 @@ fn closure_pool_emit_workgroup(
   slab2: vec4u
 ) {
   if (lane == 0u) {
-    let m0 = deferred_closure_pool[0u];
+    let m0 = closure_pool_load_v4(0u);
     let t0_idx = (pixel.y >> 3u) * m0.x + (pixel.x >> 3u);
     let tile_cap = atomicLoad(&deferred_closure_ctrl[6u]);
     let in_tile_bounds = m0.x != 0u && t0_idx < tile_cap;
     let st0 = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + t0_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
     let prev_clear = !in_tile_bounds || !is_uniform_tile || (
-      deferred_closure_pool[${SPARSE_CLOSURE_POOL_META_V4}u + t0_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u].w == 0u &&
+      closure_pool_load_v4(${SPARSE_CLOSURE_POOL_META_V4}u + t0_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u).w == 0u &&
       atomicLoad(&deferred_closure_ctrl[st0]) == 0u
     );
     let eff_u = is_uniform_tile && in_tile_bounds && prev_clear;
     wg_cl_tiles_x = (m0.x & 0x7fffffffu) | select(0u, 0x80000000u, eff_u);
     wg_cl_tile_idx = t0_idx;
     wg_cl_meta0 = m0;
-    wg_cl_meta1 = deferred_closure_pool[1u];
+    wg_cl_meta1 = closure_pool_load_v4(1u);
     atomicStore(&wg_cl_m1_lo, 0u);
     atomicStore(&wg_cl_m1_hi, 0u);
     atomicStore(&wg_cl_m2_lo, 0u);
@@ -842,12 +900,13 @@ fn closure_pool_emit_workgroup(
   }
   let packed_tx = workgroupUniformLoad(&wg_cl_tiles_x);
   let tiles_x = packed_tx & 0x7fffffffu;
-  if (tiles_x == 0u) {
+  let uniform_meta1 = workgroupUniformLoad(&wg_cl_meta1);
+  if (tiles_x == 0u || uniform_meta1.x == 0u) {
     return;
   }
   let eff_uniform = (packed_tx & 0x80000000u) != 0u;
   let meta0 = wg_cl_meta0;
-  let meta1 = wg_cl_meta1;
+  let meta1 = uniform_meta1;
   let s1_v4_base = meta0.w >> 2u;
   let s1_cap = meta1.x;
   let s2_v4_base = meta1.y >> 2u;
@@ -912,13 +971,13 @@ fn closure_pool_emit_workgroup(
         wg_cl_ok1 = 1u;
         wg_cl_ok2 = select(0u, 1u, has_s2_tile);
         let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + wg_cl_tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-        deferred_closure_pool[h_v4] = vec4u(m1_lo, m1_hi, b1, tf);
-        deferred_closure_pool[h_v4 + 1u] = vec4u(
+        closure_pool_store_v4(h_v4, vec4u(m1_lo, m1_hi, b1, tf));
+        closure_pool_store_v4(h_v4 + 1u, vec4u(
           select(0u, m2_lo, has_s2_tile),
           select(0u, m2_hi, has_s2_tile),
           select(0u, b2, has_s2_tile),
           0u
-        );
+        ));
         let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + wg_cl_tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
         atomicStore(&deferred_closure_ctrl[st + 1u], m1_lo);
         atomicStore(&deferred_closure_ctrl[st + 2u], m1_hi);
@@ -952,12 +1011,12 @@ fn closure_pool_emit_workgroup(
     if (emit_s1 && wg_cl_ok1 != 0u) {
       let idx1 = wg_cl_base1 + closure_popc_before(m1_lo, m1_hi, tile_bit);
       if (idx1 < s1_cap) {
-        deferred_closure_pool[s1_v4_base + idx1] = slab1;
+        closure_pool_store_v4(s1_v4_base + idx1, slab1);
       }
       if (eff_s2 && wg_cl_ok2 != 0u) {
         let idx2 = wg_cl_base2 + closure_popc_before(m2_lo, m2_hi, tile_bit);
         if (idx2 < s2_cap) {
-          deferred_closure_pool[s2_v4_base + idx2] = slab2;
+          closure_pool_store_v4(s2_v4_base + idx2, slab2);
         }
       }
     }
@@ -1013,6 +1072,7 @@ fn closure_pool_emit_workgroup(
  *   so same-frame Wave `>= 1` shades & resolves it losslessly on Frame 1.
  */
 export const SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL = /* wgsl */ `
+${SPARSE_CLOSURE_POOL_ATOMIC_ACCESS_WGSL}
 fn closure_pool_write_fragment(
   pixel: vec2u,
   has_slab1: bool,
@@ -1021,9 +1081,9 @@ fn closure_pool_write_fragment(
   slab1: vec4u,
   slab2: vec4u
 ) {
-  let meta0 = deferred_closure_pool[0u];
+  let meta0 = closure_pool_load_v4(0u);
   let tiles_x = meta0.x;
-  if (tiles_x == 0u) {
+  if (tiles_x == 0u || closure_pool_load_v4(1u).x == 0u) {
     return;
   }
   let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
@@ -1033,22 +1093,22 @@ fn closure_pool_write_fragment(
   }
   let tile_bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
   let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-  let h0 = deferred_closure_pool[h_v4];
-  let meta1 = deferred_closure_pool[1u];
+  let h0 = closure_pool_load_v4(h_v4);
+  let meta1 = closure_pool_load_v4(1u);
   let eff_s2 = has_slab1 && has_slab2 && meta1.z != 0u;
   if (h0.w != 0u) {
     if (closure_mask_has_bit(h0.x, h0.y, tile_bit)) {
-      let h1 = deferred_closure_pool[h_v4 + 1u];
+      let h1 = closure_pool_load_v4(h_v4 + 1u);
       let s2_prealloc = !eff_s2 || ((h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && closure_mask_has_bit(h1.x, h1.y, tile_bit));
       if (s2_prealloc) {
         let idx1 = h0.z + closure_popc_before(h0.x, h0.y, tile_bit);
         if (idx1 < meta1.x) {
-          deferred_closure_pool[(meta0.w >> 2u) + idx1] = select(vec4u(0u), slab1, has_slab1);
+          closure_pool_store_v4((meta0.w >> 2u) + idx1, select(vec4u(0u), slab1, has_slab1));
         }
         if (meta1.z != 0u && (h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && closure_mask_has_bit(h1.x, h1.y, tile_bit)) {
           let idx2 = h1.z + closure_popc_before(h1.x, h1.y, tile_bit);
           if (idx2 < meta1.z) {
-            deferred_closure_pool[(meta1.y >> 2u) + idx2] = select(vec4u(0u), slab2, eff_s2);
+            closure_pool_store_v4((meta1.y >> 2u) + idx2, select(vec4u(0u), slab2, eff_s2));
           }
         }
         return;
@@ -1069,9 +1129,9 @@ fn closure_pool_write_fragment(
     var m1_hi = b_hi;
     var m2_lo = select(0u, b_lo, eff_s2);
     var m2_hi = select(0u, b_hi, eff_s2);
-    var tf = (tile_flags | select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u, eff_s2)) & 0x3fu;
+    var tf = (tile_flags | select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u, eff_s2)) & 0x7fu;
     if (h0.w != 0u) {
-      let h1 = deferred_closure_pool[h_v4 + 1u];
+      let h1 = closure_pool_load_v4(h_v4 + 1u);
       let old_s2 = (h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && meta1.z != 0u;
       m1_lo |= h0.x;
       m1_hi |= h0.y;
@@ -1079,14 +1139,13 @@ fn closure_pool_write_fragment(
         m2_lo |= h1.x;
         m2_hi |= h1.y;
       }
-      tf = (tf | h0.w) & 0x3fu;
+      tf = (tf | h0.w) & 0x7fu;
     }
     let eff_tf = max(tf, 1u);
     if (m1_lo != 0u) { atomicOr(&deferred_closure_ctrl[st + 1u], m1_lo); }
     if (m1_hi != 0u) { atomicOr(&deferred_closure_ctrl[st + 2u], m1_hi); }
     if (m2_lo != 0u) { atomicOr(&deferred_closure_ctrl[st + 3u], m2_lo); }
     if (m2_hi != 0u) { atomicOr(&deferred_closure_ctrl[st + 4u], m2_hi); }
-    atomicAnd(&deferred_closure_ctrl[st + 5u], ~${CLOSURE_TILE_FLAG_CONST_EON}u);
     atomicOr(&deferred_closure_ctrl[st + 5u], eff_tf);
     if (atomicLoad(&deferred_closure_ctrl[st]) != 2u) {
       if (atomicExchange(&deferred_closure_ctrl[st], 2u) != 2u) {
@@ -1145,7 +1204,6 @@ var<workgroup> wg_m1_hi: atomic<u32>;
 var<workgroup> wg_m2_lo: atomic<u32>;
 var<workgroup> wg_m2_hi: atomic<u32>;
 var<workgroup> wg_tflags: atomic<u32>;
-var<workgroup> wg_non_const_eon: atomic<u32>;
 
 fn prealloc_try_reserve(word_idx: u32, amount: u32, cap: u32) -> u32 {
   var cur = atomicLoad(&ctrl[word_idx]);
@@ -1173,7 +1231,6 @@ fn pre_alloc_extended_tiles(
     atomicStore(&wg_m2_lo, 0u);
     atomicStore(&wg_m2_hi, 0u);
     atomicStore(&wg_tflags, 0u);
-    atomicStore(&wg_non_const_eon, 0u);
   }
   workgroupBarrier();
 
@@ -1184,7 +1241,7 @@ fn pre_alloc_extended_tiles(
   let s1_cap = meta1.x;
   let s2_cap = meta1.z;
 
-  if (tiles_x != 0u && pixel.x < settings.width && pixel.y < settings.height) {
+  if (tiles_x != 0u && s1_cap != 0u && pixel.x < settings.width && pixel.y < settings.height) {
     let vis = textureLoad(visibility, vec2i(pixel), 0).xy;
     if (!(vis.x == 0xffffffffu && vis.y == 0xffffffffu)) {
       let inst_slot = vis.x;
@@ -1200,12 +1257,9 @@ fn pre_alloc_extended_tiles(
             } else {
               atomicOr(&wg_m1_hi, 1u << (bit - 32u));
             }
-            let tf_hint = max((rflags >> 6u) & 31u, 1u);
+            let tf_hint = max((rflags >> 6u) & 127u, 1u);
             let want_s2 = ((rflags & 32u) != 0u) && s2_cap != 0u;
             atomicOr(&wg_tflags, tf_hint | select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u, want_s2));
-            if ((rdir.w & 2u) == 0u || want_s2) {
-              atomicOr(&wg_non_const_eon, 1u);
-            }
             if (want_s2) {
               if (bit < 32u) {
                 atomicOr(&wg_m2_lo, 1u << bit);
@@ -1233,9 +1287,8 @@ fn pre_alloc_extended_tiles(
         let c2 = countOneBits(m2_lo) + countOneBits(m2_hi);
         let has_s2 = c2 != 0u && s2_cap != 0u;
         let eff_c2 = select(0u, c2, has_s2);
-        let base_tf = max(atomicLoad(&wg_tflags) & select(~${CLOSURE_TILE_FLAG_SLAB2}u, 0x3fu, has_s2), 1u);
-        let all_const_eon = atomicLoad(&wg_non_const_eon) == 0u && !has_s2 && base_tf == ${CLOSURE_TILE_FLAG_EON}u;
-        let tf = base_tf | select(0u, ${CLOSURE_TILE_FLAG_CONST_EON}u, all_const_eon);
+        let base_tf = max(atomicLoad(&wg_tflags) & select(~${CLOSURE_TILE_FLAG_SLAB2}u, 0x7fu, has_s2), 1u);
+        let tf = base_tf;
         let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
         atomicStore(&ctrl[st + 1u], m1_lo);
         atomicStore(&ctrl[st + 2u], m1_hi);
@@ -1367,9 +1420,8 @@ fn prepare_wave_clear_indirect() {
     wave_indirect[16u] = 0u;
     wave_indirect[17u] = 0u;
     wave_indirect[18u] = 0u;
-    wave_indirect[20u] = 0u;
-    wave_indirect[21u] = 0u;
-    wave_indirect[22u] = 0u;
+
+
     atomicStore(&ctrl[8u], 0u);
     atomicStore(&ctrl[9u], 0u);
     atomicStore(&ctrl[13u], 0u);
@@ -1399,9 +1451,8 @@ fn prepare_wave_clear_indirect() {
   wave_indirect[16u] = 0u;
   wave_indirect[17u] = 0u;
   wave_indirect[18u] = 0u;
-  wave_indirect[20u] = 0u;
-  wave_indirect[21u] = 0u;
-  wave_indirect[22u] = 0u;
+
+
 
   atomicStore(&ctrl[8u], 0u);
   atomicStore(&ctrl[9u], 0u);
@@ -1439,10 +1490,6 @@ fn finalize_wave_tile_indirect() {
   wave_indirect[17u] = select(0u, (wave_fr + ${SPARSE_CLOSURE_DISPATCH_X_STRIDE - 1}u) >> 8u, wave_fr != 0u);
   wave_indirect[18u] = select(0u, 1u, wave_fr != 0u);
 
-  let wave_has_const_eon = atomicLoad(&ctrl[9u]) != 0u && wave_active != 0u;
-  wave_indirect[20u] = select(0u, tile_dx, wave_has_const_eon);
-  wave_indirect[21u] = select(0u, tile_dy, wave_has_const_eon);
-  wave_indirect[22u] = select(0u, tile_dz, wave_has_const_eon);
   if (wave_active > 0u) {
     atomicAdd(&ctrl[15u], 1u);
   }
@@ -1495,7 +1542,6 @@ var<workgroup> wg_base2: u32;
 var<workgroup> wg_base3: u32;
 var<workgroup> wg_ok_c1: atomic<u32>;
 var<workgroup> wg_ok_c2: atomic<u32>;
-var<workgroup> wg_has_const: atomic<u32>;
 
 fn wave_try_reserve(word_idx: u32, amount: u32, cap: u32) -> u32 {
   var cur = atomicLoad(&ctrl[word_idx]);
@@ -1631,7 +1677,6 @@ fn plan_spill_wave(
     wg_base3 = 0u;
     atomicStore(&wg_ok_c1, 0u);
     atomicStore(&wg_ok_c2, 0u);
-    atomicStore(&wg_has_const, 0u);
     let tot1 = wg_scan1[63u];
     let tot2 = wg_scan2[63u];
     // Zero-contention workgroup-level Count-Prefix reservation (at most 1 CAS per 64 tiles, zero per-thread spin-lock!).
@@ -1705,8 +1750,7 @@ fn plan_spill_wave(
   }
 
   // Workgroup-cooperative 64-tile bulk list push (64x fewer global atomics on wave_tiles, spill_out, full_route_tiles!).
-  let is_const_eon = (tf & ${CLOSURE_TILE_FLAG_CONST_EON}u) != 0u;
-  let is_full_route = valid && ok && !is_const_eon;
+  let is_full_route = valid && ok;
   let is_coat = valid && ok && ((tf & ${CLOSURE_TILE_FLAG_COAT}u) != 0u);
   wg_scan1[lane] = select(0u, 1u, valid && !ok);
   wg_scan2[lane] = select(0u, 1u, valid && ok);
@@ -1715,9 +1759,6 @@ fn plan_spill_wave(
     atomicAdd(&wg_ok_c1, c1);
     if (c2 != 0u) {
       atomicAdd(&wg_ok_c2, c2);
-    }
-    if (is_const_eon) {
-      atomicStore(&wg_has_const, 1u);
     }
   }
   workgroupBarrier();
@@ -1748,7 +1789,6 @@ fn plan_spill_wave(
       let sc2 = atomicLoad(&wg_ok_c2);
       if (sc1 > 0u) { atomicAdd(&ctrl[16u], sc1); }
       if (sc2 > 0u) { atomicAdd(&ctrl[17u], sc2); }
-      if (atomicLoad(&wg_has_const) != 0u) { atomicStore(&ctrl[9u], 1u); }
     }
   }
   workgroupBarrier();
@@ -1798,81 +1838,6 @@ fn plan_spill_wave(
 `;
 
 /**
- * Zero-texture, zero-vertex-setup bit-exact Slab 1 writer for Wave Spill tiles whose extended pixels
- * are statically proven pure constant EON-only (no emissive/coat/Slab2/weather/foliage/custom graph).
- * Reuses Wave 0 RT0..RT2 untouched and writes identical 16 B Slab 1 records directly from raster_directory.
- */
-export const TILE_CLOSURE_WAVE_CONST_EON_WGSL = /* wgsl */ `
-${GPU_FRAME_INSTANCE_WGSL}
-${SPARSE_CLOSURE_POOL_CODEC_WGSL}
-
-struct ConstEonWaveSettings {
-  source: vec4u,
-  source_payload: vec4u,
-  dimensions: vec4u,
-}
-
-@group(0) @binding(0) var<uniform> settings: ConstEonWaveSettings;
-@group(0) @binding(1) var visibility: texture_2d<u32>;
-@group(0) @binding(2) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
-@group(0) @binding(3) var<storage, read> raster_directory: array<vec4u>;
-@group(0) @binding(4) var<storage, read_write> pool: array<vec4u>;
-@group(0) @binding(5) var<storage, read> ctrl: array<u32>;
-
-@compute @workgroup_size(64)
-fn fill_wave_const_eon_tiles(
-  @builtin(workgroup_id) group: vec3u,
-  @builtin(local_invocation_index) lane: u32
-) {
-  let meta0 = pool[0u];
-  let tiles_x = meta0.x;
-  let wave_count = ctrl[3u];
-  let linear_wg = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
-  if (linear_wg >= wave_count || tiles_x == 0u) {
-    return;
-  }
-  let wt_base = ctrl[7u];
-  let tile_idx = ctrl[wt_base + linear_wg];
-  let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-  let h0 = pool[h_v4];
-  if ((h0.w & ${CLOSURE_TILE_FLAG_CONST_EON}u) == 0u) {
-    return;
-  }
-  let bit = lane;
-  if (!closure_mask_has_bit(h0.x, h0.y, bit)) {
-    return;
-  }
-  let pixel = vec2u((tile_idx % tiles_x) * 8u + (lane & 7u), (tile_idx / tiles_x) * 8u + (lane >> 3u));
-  if (any(pixel >= settings.dimensions.xy)) {
-    return;
-  }
-  let s1_cap = pool[1u].x;
-  let idx1 = h0.z + closure_popc_before(h0.x, h0.y, bit);
-  if (idx1 >= s1_cap) {
-    return;
-  }
-  var slab1 = vec4u(0u);
-  let revert_m1 = (settings.source_payload.x & 256u) != 0u;
-  if (!revert_m1) {
-    let vis = textureLoad(visibility, vec2i(pixel), 0).xy;
-    if (!(vis.x == 0xffffffffu && vis.y == 0xffffffffu) && vis.x < arrayLength(&frame_instances)) {
-      let mat_slot = hot_instance_material(frame_instances[vis.x]);
-      if (mat_slot < arrayLength(&raster_directory)) {
-        let rdir_w = raster_directory[mat_slot].w;
-        if ((rdir_w & 2u) != 0u) {
-          let eon_u8 = (rdir_w >> 8u) & 255u;
-          if (eon_u8 != 0u) {
-            slab1 = vec4u(0u, 0u, (eon_u8 << 16u) | (${CLOSURE_PIXEL_FLAG_EON}u << 24u), 0u);
-          }
-        }
-      }
-    }
-  }
-  pool[(meta0.w >> 2u) + idx1] = slab1;
-}
-`;
-
-/**
  * Compact wave-spill micro-vis queue builder (`TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL`) for VT
  * `microVisAttr` routes during same-frame Wave Spill (`w >= 1`). Reuses `NativeExecutionBins.queue`
  * & `scratch` after `encodeGBuffer` completes with zero extra material PSOs or large buffers.
@@ -1905,7 +1870,7 @@ fn wm_tile_has_bit(pixel: vec2u) -> bool {
   }
   let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
   let h0 = pool[${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u];
-  if (h0.w == 0u || (h0.w & ${CLOSURE_TILE_FLAG_CONST_EON}u) != 0u) {
+  if (h0.w == 0u) {
     return false;
   }
   let bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);

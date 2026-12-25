@@ -1983,7 +1983,8 @@ fn gi_screen_probe_world_trace_cwbvh8(
           if hit.matSlot < ${replay===null?"arrayLength(&shi_optics)":"shi_optics_count()"} {
             out.surf = ${replay===null?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.surfaceMeta;
           }
-          out.surf.w = 0u;
+          let sourceCode=out.surf.w>>24u;
+          out.surf.w = select(0u,sourceCode<<3u,sourceCode>=1u&&sourceCode<=3u);
           savedHitP = item.point + item.vector * totalHitT;
           savedHitN = hitN;
           let dynSeed = (item.rayIndex * 747796405u) ^
@@ -2160,18 +2161,28 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
   let hitN = gi_probe_oct_decode(unpack2x16snorm(ch.info.y));
   let hitP = item.point + item.vector * hitT + hitN * 0.001;
   if cKind == 2u {
+    let sourceIndependent=(ch.surf.w>>3u)&3u;
+    if sourceIndependent==3u {
+      // A linked source needs the real dynamic ray material evaluator. Do
+      // not substitute the legacy PBR summary or a fabricated valid sample.
+      gi_probe_ray_samples[item.rayIndex]=gi_probe_pack_unknown_sample();return;
+    }
     var sampleLo = vec3f(0.0);
-    if !revertDynShading {
+    if !revertDynShading || sourceIndependent!=0u {
       let dAlb = unpack4x8unorm(ch.surf.x).rgb;
       let dEmissive = gi_probe_unpack_rgb9e5(ch.surf.y);
       let dSpec4 = unpack4x8unorm(ch.surf.z);
       let dF0 = dSpec4.rgb * dSpec4.rgb;
-      let dRough = max(0.02, dSpec4.a * dSpec4.a);
-      let dynMat = GiSurfaceCacheMaterialValue(dAlb, dEmissive, dF0, dRough);
+      let dRough = max(select(0.02,0.0,sourceIndependent!=0u), dSpec4.a * dSpec4.a);
+      let dynMat = GiSurfaceCacheMaterialValue(dAlb, dEmissive, dF0, dRough,sourceIndependent,ee_cache_independent_energy(sourceIndependent,dRough));
       let dynAlbedos = gi_surface_cache_eval_albedos(dynMat);
       let dNdotL = max(dot(hitN, gi_surface_cache_world.sunDirection.xyz), 0.0);
       let dSunVis = select(0.0, 1.0, (ch.surf.w & 1u) != 0u);
-      let dSunLo = (dynAlbedos.directBounce / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * dSunVis * dNdotL);
+      var dSunLo = (dynAlbedos.directBounce / GI_SURFACE_CACHE_PI) * (gi_surface_cache_world.sunIrradiance.xyz * dSunVis * dNdotL);
+      if sourceIndependent!=0u {
+        let q=cache_authored_independent_directional_disk(sourceIndependent,dAlb,dF0,dRough,hitN,hitN,-item.vector,gi_surface_cache_world.sunDirection.xyz,0.00465);
+        dSunLo=(q.diffuse+q.specular)*gi_surface_cache_world.sunIrradiance.xyz*dSunVis;
+      }
       let dynSeed = (item.rayIndex * 747796405u) ^
         bitcast<u32>(item.vector.x) ^
         (bitcast<u32>(item.vector.y) * 2654435761u) ^

@@ -82,6 +82,19 @@ fn gi_hit_coverage(base: u32, inputs: NativeMaterialInputs) -> u32 {
 }` : /* wgsl */ `
 fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let values = native_material_evaluate(base, inputs);
+  ${program.outputs._eeClosureDistribution !== undefined ? `
+  let independentDiffuse = ${vector("_eeClosureDiffuse","vec3f(0.0)")};
+  let independentGlossy = ${vector("_eeClosureGlossy","vec3f(0.0)")};
+  let independentRoughness = ${scalar("_eeClosureRoughness","0.0")};
+  let independentKind = u32(${scalar("_eeClosureDistribution","0.0")});
+  let specWord = pack4x8unorm(vec4f(sqrt(max(independentGlossy,vec3f(0.0))),sqrt(max(independentRoughness,0.0))));
+  // Private packedCoat high byte neutral for physical coats. Bit26 records
+  // the separately unresolved world/secondary height normal (R6).
+  let sourceWord = (independentKind | ${program.outputs.normalTS ? "4u" : "0u"}) << 24u;
+  let pendingNormal = select(vec3f(0.0,0.0,1.0),${vector("normalTS","vec3f(0.0,0.0,1.0)")},${scalar("normalTSValidity","1.0")} > 0.5);
+  return GiHitMaterial(independentDiffuse, vec3f(0.0), pendingNormal, bitcast<f32>(specWord), bitcast<f32>(sourceWord));
+  ` : `
+
   let color = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
   let rawRoughness = clamp(${scalar("roughness", "0.88")}, 0.002, 1.0);
@@ -134,6 +147,7 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let normal = select(vec3f(0.0, 0.0, 1.0), ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")},
     ${scalar("normalTSValidity", "1.0")} > 0.5);
   return GiHitMaterial(baseDiff * tirRatio * coatTrans, emission, normal, bitcast<f32>(specWord), bitcast<f32>(coatWord));
+  `}
 }`}
 `;
 }

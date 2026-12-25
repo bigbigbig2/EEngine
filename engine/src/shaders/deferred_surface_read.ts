@@ -1,16 +1,17 @@
 import {
   CLOSURE_PIXEL_FLAG_CANOPY,
+  CLOSURE_PIXEL_FLAG_INDEPENDENT,
   CLOSURE_PIXEL_FLAG_COAT,
   CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL,
   CLOSURE_PIXEL_FLAG_EMISSIVE,
-  CLOSURE_PIXEL_FLAG_EON,
   CLOSURE_PIXEL_FLAG_SLAB2,
   CLOSURE_PIXEL_FLAG_THIN_FILM,
   CLOSURE_PIXEL_FLAG_TRANSLUCENCY,
   CLOSURE_TILE_FLAG_CANOPY,
+  CLOSURE_TILE_FLAG_INDEPENDENT,
   CLOSURE_TILE_FLAG_COAT,
   CLOSURE_TILE_FLAG_EMISSIVE,
-  CLOSURE_TILE_FLAG_EON,
+  CLOSURE_TILE_FLAG_THIN_FILM,
   CLOSURE_TILE_FLAG_SLAB2,
   CLOSURE_TILE_FLAG_TRANSLUCENCY,
   SPARSE_CLOSURE_POOL_CODEC_WGSL,
@@ -205,6 +206,7 @@ struct DeferredPackedMrt {
   rt2: vec2u,
   has_slab1: bool,
   has_slab2: bool,
+  eon_u8: u32,
   tile_flags: u32,
   slab1: vec4u,
   slab2: vec4u,
@@ -252,7 +254,10 @@ fn deferred_pack_mrt(
     (material.thinFilmWeight < 0.995 || abs(material.thinFilmIor - 1.3) > 0.01);
   let has_slab2 = has_translucency || has_f82 || has_aniso || has_fuzz || has_thin_film_slab2;
   // Zero-slab water coat NEVER allocates SparseTileClosurePool Slab 1 on fast materials!
-  let has_slab1 = has_emissive || has_authored_coat || has_canopy || has_eon || has_thin_film || has_slab2;
+  // EON's original threshold and quantization are independent of actual Slab1.
+  let eon_u8 = select(0u, u32(round(clamp(material.diffuseRoughness, 0.0, 1.0) * 255.0)) & 255u, has_eon);
+  let has_independent = material.independentKind != 0u;
+  let has_slab1 = has_emissive || has_authored_coat || has_canopy || has_thin_film || has_slab2 || has_independent;
   let has_coat = has_authored_coat || (has_slab1 && zero_slab_water_coat > 0.02);
   let zero_slab_coat_bits = select(deferred_encode_water_coat_bits(zero_slab_water_coat), 0u, has_slab1);
   let frame_tag = (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
@@ -280,17 +285,18 @@ fn deferred_pack_mrt(
     if (has_coat) { tile_flags |= ${CLOSURE_TILE_FLAG_COAT}u; }
     if (has_translucency) { tile_flags |= ${CLOSURE_TILE_FLAG_TRANSLUCENCY}u; }
     if (has_canopy) { tile_flags |= ${CLOSURE_TILE_FLAG_CANOPY}u; }
-    if (has_eon || has_thin_film) { tile_flags |= ${CLOSURE_TILE_FLAG_EON}u; }
+    if (has_thin_film) { tile_flags |= ${CLOSURE_TILE_FLAG_THIN_FILM}u; }
     if (has_slab2) { tile_flags |= ${CLOSURE_TILE_FLAG_SLAB2}u; }
+    if (has_independent) { tile_flags |= ${CLOSURE_TILE_FLAG_INDEPENDENT}u; }
 
     var pflags = 0u;
     if (has_emissive) { pflags |= ${CLOSURE_PIXEL_FLAG_EMISSIVE}u; }
     if (has_coat) { pflags |= ${CLOSURE_PIXEL_FLAG_COAT}u; }
     if (has_translucency) { pflags |= ${CLOSURE_PIXEL_FLAG_TRANSLUCENCY}u; }
     if (has_canopy) { pflags |= ${CLOSURE_PIXEL_FLAG_CANOPY}u; }
-    if (has_eon) { pflags |= ${CLOSURE_PIXEL_FLAG_EON}u; }
     if (has_thin_film) { pflags |= ${CLOSURE_PIXEL_FLAG_THIN_FILM}u; }
     if (has_slab2) { pflags |= ${CLOSURE_PIXEL_FLAG_SLAB2}u; }
+    if (has_independent) { pflags |= ${CLOSURE_PIXEL_FLAG_INDEPENDENT}u; }
     let coat_same_n = !has_coat || dot(material.coatNormal, mapped_normal) > 0.9999;
     if (coat_same_n) { pflags |= ${CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL}u; }
 
@@ -310,8 +316,7 @@ fn deferred_pack_mrt(
       (coat_ior_clamped - 1.0) * (1.0 / 1.5)
     ));
     let coat_oct = select(deferred_pack_oct8(material.coatNormal), 0u, coat_same_n);
-    let eon_u8 = u32(round(clamp(material.diffuseRoughness, 0.0, 1.0) * 255.0)) & 255u;
-    let w2 = (coat_oct & 0xffffu) | (eon_u8 << 16u) | ((pflags & 255u) << 24u);
+    let w2 = (coat_oct & 0xffffu) | ((material.independentKind & 255u) << 16u) | ((pflags & 255u) << 24u);
     let canopy_u8 = u32(round(clamp(canopy_atten, 0.0, 1.0) * 255.0)) & 255u;
     let thin_film_nm_u8 = select(
       0u,
@@ -321,7 +326,9 @@ fn deferred_pack_mrt(
     let w3 = closure_pack_rgb565(clamp(material.coatTint, vec3f(0.0), vec3f(1.0))) |
       (canopy_u8 << 16u) |
       (thin_film_nm_u8 << 24u);
-    slab1 = vec4u(w0, w1, w2, w3);
+    // Independent source closures have no film/canopy/authored coat tint.
+    // Reuse the otherwise neutral w3 as their actual 32-bit glossy normal.
+    slab1 = vec4u(w0, w1, w2, select(w3, pack2x16snorm(deferred_oct_encode(material.independentGlossyNormal)), has_independent));
 
     if (has_slab2) {
       let aniso_oct = select(0u, deferred_pack_oct8(material.anisoTangent), has_aniso);
@@ -346,7 +353,7 @@ fn deferred_pack_mrt(
       );
     }
   }
-  return DeferredPackedMrt(rt0, rt1, rt2, has_slab1, has_slab2, tile_flags, slab1, slab2);
+  return DeferredPackedMrt(rt0, rt1, rt2, has_slab1, has_slab2, eon_u8, tile_flags, slab1, slab2);
 }
 
 struct DeferredPackedFastMrt {
@@ -489,7 +496,7 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
   mat.coatFactor = 0.0;
   mat.coatRoughness = 1.0;
   mat.coatNormal = mapped;
-  mat.diffuseRoughness = 0.0;
+  mat.diffuseRoughness = closure_pool_eon_roughness(pixel);
   mat.f82Tint = vec3f(1.0);
   mat.coatTint = vec3f(1.0);
   mat.coatIor = 1.5;
@@ -502,9 +509,13 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
   mat.fuzzColor = vec3f(1.0);
   mat.anisotropyStrength = 0.0;
   mat.anisoTangent = vec3f(0.0);
+  mat.independentKind = 0u;
+  mat.independentGlossyNormal = mapped;
 
   var canopy_atten = 1.0;
   if (s1.valid && s1.pixel_flags != 0u) {
+    mat.independentKind = closure_slab1_independent_kind(s1);
+    mat.independentGlossyNormal = closure_slab1_independent_normal(s1, mapped);
     if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
       canopy_atten = closure_slab1_canopy_atten(s1);
     }
@@ -516,7 +527,6 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
       mat.coatIor = closure_slab1_coat_ior(s1);
       mat.coatDarkening = closure_slab1_coat_darkening(s1);
     }
-    mat.diffuseRoughness = closure_slab1_eon_roughness(s1);
     mat.thinFilmThicknessNm = closure_slab1_thin_film_nm(s1);
     let s2 = closure_pool_load_slab2(s1);
     mat.thinFilmWeight = closure_slab2_thin_film_weight(s1, s2);
@@ -579,7 +589,7 @@ fn deferred_unpack_local_fast(pixel: vec2u, mapped_normal: vec3f) -> StandardMat
     0.0,
     1.0,
     mapped_normal,
-    0.0,
+    closure_pool_eon_roughness(pixel),
     vec3f(1.0),
     vec3f(1.0),
     1.5,
@@ -591,7 +601,9 @@ fn deferred_unpack_local_fast(pixel: vec2u, mapped_normal: vec3f) -> StandardMat
     0.5,
     vec3f(1.0),
     0.0,
-    vec3f(0.0)
+    vec3f(0.0),
+    0u,
+    mapped_normal
   );
 }
 
@@ -662,7 +674,7 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
   mat.coatFactor = 0.0;
   mat.coatRoughness = 1.0;
   mat.coatNormal = mapped;
-  mat.diffuseRoughness = 0.0;
+  mat.diffuseRoughness = closure_pool_eon_roughness(pixel);
   mat.f82Tint = vec3f(1.0);
   mat.coatTint = vec3f(1.0);
   mat.coatIor = 1.5;
@@ -675,6 +687,8 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
   mat.fuzzColor = vec3f(1.0);
   mat.anisotropyStrength = 0.0;
   mat.anisoTangent = vec3f(0.0);
+  mat.independentKind = 0u;
+  mat.independentGlossyNormal = mapped;
 
   var base_radiance = vec3f(0.0);
   var canopy_atten = 1.0;
@@ -683,6 +697,8 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
   if (closure_pool_active()) {
     let s1 = closure_pool_load_slab1(pixel);
     if (s1.valid && s1.pixel_flags != 0u) {
+      mat.independentKind = closure_slab1_independent_kind(s1);
+      mat.independentGlossyNormal = closure_slab1_independent_normal(s1, mapped);
       has_s1_valid = true;
       if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u) {
         base_radiance = closure_slab1_emissive(s1);
@@ -698,7 +714,6 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
         mat.coatIor = closure_slab1_coat_ior(s1);
         mat.coatDarkening = closure_slab1_coat_darkening(s1);
       }
-      mat.diffuseRoughness = closure_slab1_eon_roughness(s1);
       mat.thinFilmThicknessNm = closure_slab1_thin_film_nm(s1);
       let s2 = closure_pool_load_slab2(s1);
       mat.thinFilmWeight = closure_slab2_thin_film_weight(s1, s2);

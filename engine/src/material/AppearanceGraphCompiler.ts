@@ -10,6 +10,7 @@ import type {
   AppearanceInputDomain,
   AppearanceNode,
   AppearanceOp,
+  AppearanceSourceCurve,
   AppearanceRange,
   AppearanceTextureBinding
 } from "./AppearanceGraph.js";
@@ -45,6 +46,7 @@ export interface AppearanceInstruction {
   readonly sample?: number;
   readonly product?: number;
   readonly op?: AppearanceOp;
+  readonly sourceCurve?:AppearanceSourceCurve;
   readonly dependency: number;
   readonly coordinateDomains: readonly string[];
   readonly range?: AppearanceRange;
@@ -117,7 +119,7 @@ export function appearanceCoatIsAbsent(
     } else if (instruction.kind === "operation") {
       const argumentsKnown = instruction.args.map(evaluate);
       if (argumentsKnown.every((argument) => argument !== undefined)) {
-        value = evaluateAppearanceOperation(instruction.op!, argumentsKnown as number[]);
+        value = evaluateAppearanceOperation(instruction.op!, argumentsKnown as number[],instruction.sourceCurve);
       } else if (instruction.op === "multiply" && argumentsKnown.some((argument) => argument === 0)) {
         const bounded = instruction.args.every((argument) => {
           const range = graph.instructions[argument]!.range;
@@ -385,12 +387,12 @@ export function compileAppearanceGraph(
           // Transcendentals and composite mix retain the GPU operation even for
           // literal ancestors. JS-double folding is not a GPU math oracle.
           if (
-            !["sin", "cos", "pow", "sqrt", "mix"].includes(node.op) &&
+            !["sin", "cos", "pow", "sqrt", "mix","source-noise-fbm"].includes(node.op) &&
             operands.every((arg) => arg.kind === "constant" && !arg.dataConstant)
           ) {
             const value = evaluateAppearanceOperation(
               node.op,
-              operands.map((arg) => arg.value!)
+              operands.map((arg) => arg.value!),node.sourceCurve
             );
             if (!Number.isFinite(value))
               throw new RangeError(`Appearance constant ${node.op} has a nonfinite result`);
@@ -398,9 +400,10 @@ export function compileAppearanceGraph(
           }
           const identity = identityArgument(node.op, args, instructions);
           if (identity !== undefined) return identity;
-          return append(`op:${node.op}:${args.join(",")}`, {
+          return append(`op:${node.op}:${args.join(",")}:${node.sourceCurve?JSON.stringify(node.sourceCurve):""}`, {
             kind: "operation",
             op: node.op,
+            ...(node.sourceCurve?{sourceCurve:node.sourceCurve}:{}),
             args,
             ...dependencies(args, instructions),
             range: operationRange(node.op, operands),
@@ -712,11 +715,15 @@ function validateAndSort(graph: AppearanceGraph): number[] {
           cos: 1,
           abs: 1,
           sqrt: 1,
+          "source-srgb": 1,
+          "source-curve":1,
+          "source-noise-fbm":8,
           mix: 3,
           clamp: 3
         };
         if (
           !Object.hasOwn(arities, node.op) ||
+          (node.op==="source-curve" ? node.width!==1 || !node.sourceCurve || node.sourceCurve.values.length!==257 || !node.sourceCurve.values.every(v=>Number.isFinite(v)&&Math.fround(v)===v) || !Number.isFinite(node.sourceCurve.min) || !Number.isFinite(node.sourceCurve.max) || !(node.sourceCurve.max>node.sourceCurve.min) || typeof node.sourceCurve.extrapolate!=="boolean" : node.sourceCurve!==undefined) ||
           args.length !== arities[node.op] ||
           Math.max(...args.map((arg) => graph.nodes[arg]!.width)) !== node.width ||
           args.some((arg) => graph.nodes[arg]!.width !== 1 && graph.nodes[arg]!.width !== node.width)
@@ -846,6 +853,11 @@ function operationRange(
     case "sin":
     case "cos":
       return { low: -1, high: 1 };
+    case "source-curve":
+    case "source-noise-fbm":return undefined;
+    case "source-srgb":
+      if (a.low < 0 || a.high > 1) return undefined;
+      return { low: evaluateAppearanceOperation("source-srgb", [a.low]), high: evaluateAppearanceOperation("source-srgb", [a.high]) };
     case "sqrt":
       if (a.low < 0) return undefined;
       candidates = [Math.fround(Math.sqrt(a.low)), Math.fround(Math.sqrt(a.high))];
@@ -901,7 +913,7 @@ function productRoots(
             ? 4
             : instruction.kind !== "operation"
               ? 0
-              : ["pow", "sin", "cos", "sqrt"].includes(instruction.op!)
+              : ["pow", "sin", "cos", "sqrt","source-curve","source-noise-fbm"].includes(instruction.op!)
                 ? 8
                 : 1;
         pending.push(...instruction.args);

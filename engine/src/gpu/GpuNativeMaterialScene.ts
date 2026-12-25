@@ -9,6 +9,7 @@ import { prepareVsmGeometryProfile } from "../render/vsm/VsmGeometryRaster.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { appearanceCoatIsAbsent } from "../material/AppearanceGraphCompiler.js";
+import { evaluateAppearanceOperation } from "../material/AppearanceGraph.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
 import {
   computeBeerLambertSigmaA,
@@ -86,6 +87,44 @@ export interface NativeSceneMaterialSource {
   readonly textureRefs: ReadonlyMap<Texture, number>;
 }
 
+/** One proof over the actual immutable publication values; missing fields use
+ * the renderer's neutral value rather than forcing extended closure resources.
+ * Dynamic/texture roots without a decisive range remain conservatively admitted.
+ */
+export function nativeDeferredClosureDemand(source:Pick<NativeSceneMaterialSource,"graph"|"material">) {
+  const {graph,material}=source;
+  const independent=graph.outputs._eeClosureDistribution!==undefined;
+  if(independent) return {independent,eon:false,emissive:false,coat:false,trans:false,film:false,slab1:true,slab2:false};
+  const standard=standardAppearanceParameters(material);
+  const values=new Map<number,number|undefined>();
+  const known=(ref:number):number|undefined=>{
+    if(values.has(ref))return values.get(ref);
+    const x=graph.instructions[ref]!;
+    let v:number|undefined;
+    if(x.kind==="constant")v=x.value;
+    else if(x.kind==="parameter")v=material.appearance_inputs.get(x.parameter!)?.[x.channel??0]??standard.get(x.parameter!)??x.value;
+    else if(x.range!==undefined&&x.range.low===x.range.high)v=x.range.low;
+    else if(x.kind==="operation"){
+      const args=x.args.map(known);
+      if(args.every(a=>a!==undefined))v=evaluateAppearanceOperation(x.op!,args as number[],x.sourceCurve);
+      else if(x.op==="multiply"&&args.some(a=>a===0)&&x.args.every(a=>{const r=graph.instructions[a]!.range;return values.get(a)!==undefined||(r!==undefined&&Number.isFinite(r.low)&&Number.isFinite(r.high));}))v=0;
+    }
+    values.set(ref,v);return v;
+  };
+  const anyAbove=(key:string,threshold:number)=>graph.outputs[key]?.some(ref=>{
+    const v=known(ref);return v!==undefined?v>Math.fround(threshold):(graph.instructions[ref]!.range?.high??Infinity)>Math.fround(threshold);
+  })??false;
+  const anyBelow=(key:string,threshold:number,neutral:number)=>graph.outputs[key]?.some(ref=>{
+    const v=known(ref);return v!==undefined?v<Math.fround(threshold):(graph.instructions[ref]!.range?.low??-Infinity)<Math.fround(threshold);
+  })??neutral<threshold;
+  const emissive=anyAbove("emissive",1e-6), coat=anyAbove("coatWeight",0), trans=anyAbove("translucencyWeight",0);
+  const eon=anyAbove("diffuseRoughness",.002), film=anyAbove("thinFilmWeight",.002)&&anyAbove("thinFilmThicknessNm",.5);
+  // Match the narrower default film Slab1 codec (weight=1, IOR=1.3).
+  const filmSlab2=film&&(anyBelow("thinFilmWeight",.995,0)||anyBelow("thinFilmIor",1.29001,1.3)||anyAbove("thinFilmIor",1.30999));
+  const slab2=trans||anyBelow("f82Tint",.995,1)||anyAbove("anisotropyStrength",.002)||anyAbove("fuzzWeight",.002)||filmSlab2;
+  return {independent,eon,emissive,coat,trans,film,slab1:emissive||coat||trans||film||slab2,slab2};
+}
+
 /** Capture the actual immutable query inputs once, before any value-equality
  * or snapshot reuse decision. No independent approximation or fallback row. */
 function nativeMaterialLightingRecord(
@@ -158,6 +197,25 @@ function nativeMaterialLightingRecord(
     !profile.masked &&
     !profile.unlit &&
     !(matObj.transmission_factor > 0);
+  // The existing dynamic-hit summary cannot evaluate a linked authored graph.
+  // Preserve exact constant source coefficients; code 3 explicitly records an
+  // independent material requiring the real hit material evaluator (R5).
+  const needsIndependentGraph=!profile.transparent&&!profile.unlit&&source.graph.outputs._eeClosureDistribution!==undefined;
+  if (needsIndependentGraph) {
+    const literal=(key:string):number[]|undefined=>{
+      const refs=source.graph.outputs[key];if(!refs)return undefined;
+      const x=refs.map(ref=>source.graph.instructions[ref]!);
+      return x.every(v=>v.kind==="constant")?x.map(v=>v.value!):undefined;
+    };
+    const kind=literal("_eeClosureDistribution")?.[0], diffuse=literal("_eeClosureDiffuse"),glossy=literal("_eeClosureGlossy"),roughness=literal("_eeClosureRoughness")?.[0];
+    const hasHeight=source.graph.outputs._eeClosureDiffuseHeight!==undefined||source.graph.outputs._eeClosureGlossyHeight!==undefined;
+    if((kind===1||kind===2)&&diffuse?.length===3&&glossy?.length===3&&roughness!==undefined&&!hasHeight){
+      return {surfaceSummary:Object.freeze({albedo:diffuse as [number,number,number],alpha:1,emissive:[0,0,0] as const,
+        f0:glossy as [number,number,number],roughness,independentKind:kind,exactConstant:true})};
+    }
+    // Keep legacy coefficients only for explicitly unresolved later-card
+    // ray consumers; code 3 denies their use as a certified R3 source value.
+  }
   const surfaceSummary = Object.freeze({
     albedo: [effAlbR, effAlbG, effAlbB] as const,
     alpha: Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.a) ? matObj.diffuse_color.a : 1)),
@@ -175,7 +233,8 @@ function nativeMaterialLightingRecord(
     metallic: metallicVal,
     coatFactor: coatFactorVal,
     coatRoughness: coatRoughnessVal,
-    exactConstant
+    exactConstant,
+    ...(needsIndependentGraph?{independentKind:3}:{}),
   });
   if (profile.transparent) {
     const mat = matObj;
@@ -987,117 +1046,18 @@ export class GpuNativeMaterialScene {
   /** True when any opaque lit material authors extended OpenPBR 1.1 closure terms (emissive / coat / translucency / EON / thin-film / F82 / fuzz / anisotropy).
    * Weather and non-translucent foliage never trigger extended closure allocation (`weatherAllocatedClosureSlabs === 0`). */
   get hasDeferredExtended(): boolean {
-    for (let i = 0; i < this.materialSources.length; i++) {
-      const profile = this.materialProfiles[i]!;
-      if (profile.unlit || profile.transparent) continue;
-      const { material, graph } = this.materialSources[i]!;
-      const hasF82 =
-        material.metallic_factor > 1e-4 &&
-        (Math.abs(material.f82_tint.r - 1) > 1e-4 ||
-          Math.abs(material.f82_tint.g - 1) > 1e-4 ||
-          Math.abs(material.f82_tint.b - 1) > 1e-4);
-      if (
-        profile.emissive ||
-        material.texture_emissive !== undefined ||
-        material.emissive_factor.r > 1e-6 ||
-        material.emissive_factor.g > 1e-6 ||
-        material.emissive_factor.b > 1e-6 ||
-        material.clearcoat_factor > 0 ||
-        material.texture_clearcoat !== undefined ||
-        material.translucency_weight > 0 ||
-        material.diffuse_roughness_factor > 1e-4 ||
-        material.thin_film_weight > 1e-4 ||
-        material.fuzz_weight > 1e-4 ||
-        material.anisotropy_strength > 1e-4 ||
-        hasF82
-      ) {
-        return true;
-      }
-      if (
-        material.appearance_definition !== undefined &&
-        (graph.outputs.emissive !== undefined ||
-          graph.outputs.coatWeight !== undefined ||
-          graph.outputs.translucencyWeight !== undefined ||
-          graph.outputs.diffuseRoughness !== undefined ||
-          graph.outputs.thinFilmWeight !== undefined ||
-          graph.outputs.fuzzWeight !== undefined ||
-          graph.outputs.anisotropyStrength !== undefined ||
-          graph.outputs.f82Tint !== undefined)
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return this.hasDeferredEon || this.hasDeferredSlab1;
   }
 
-  /** True when any opaque lit material requires Slab 2 (`translucency / fuzz / anisotropy / F82 / thin-film`). */
-  get hasDeferredSlab2(): boolean {
-    if (this.hasDeferredTranslucency) return true;
-    for (let i = 0; i < this.materialSources.length; i++) {
-      const profile = this.materialProfiles[i]!;
-      if (profile.unlit || profile.transparent) continue;
-      const { material, graph } = this.materialSources[i]!;
-      const hasF82 =
-        material.metallic_factor > 1e-4 &&
-        (Math.abs(material.f82_tint.r - 1) > 1e-4 ||
-          Math.abs(material.f82_tint.g - 1) > 1e-4 ||
-          Math.abs(material.f82_tint.b - 1) > 1e-4);
-      if (
-        material.thin_film_weight > 1e-4 ||
-        material.fuzz_weight > 1e-4 ||
-        material.anisotropy_strength > 1e-4 ||
-        hasF82
-      ) {
-        return true;
-      }
-      if (
-        material.appearance_definition !== undefined &&
-        (graph.outputs.thinFilmWeight !== undefined ||
-          graph.outputs.fuzzWeight !== undefined ||
-          graph.outputs.anisotropyStrength !== undefined ||
-          graph.outputs.f82Tint !== undefined)
-      ) {
-        return true;
-      }
-    }
-    return false;
+  private get deferredClosureSources():readonly NativeMaterialPublicationSource[] {
+    return (this.prepared??this.candidate??this.active)?.sources??[];
   }
-
-  /** True when any opaque lit material (or active M5 zero-slab water-film clearcoat) writes clearcoat. */
-  get hasDeferredCoat(): boolean {
-    if ((this.prepared ?? this.candidate ?? this.active)?.surfaceWeather) {
-      return true;
-    }
-    for (let i = 0; i < this.materialSources.length; i++) {
-      const profile = this.materialProfiles[i]!;
-      if (profile.unlit || profile.transparent) continue;
-      const { material, graph } = this.materialSources[i]!;
-      if (
-        material.clearcoat_factor > 0 ||
-        material.texture_clearcoat !== undefined ||
-        (material.appearance_definition !== undefined && graph.outputs.coatWeight !== undefined)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** True when any opaque lit material may write translucency / subsurface scattering to RT3. */
-  get hasDeferredTranslucency(): boolean {
-    for (let i = 0; i < this.materialSources.length; i++) {
-      const profile = this.materialProfiles[i]!;
-      if (profile.unlit || profile.transparent) continue;
-      const { material, graph } = this.materialSources[i]!;
-      if (
-        material.translucency_weight > 0 ||
-        (material.appearance_definition !== undefined && graph.outputs.translucencyWeight !== undefined)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
+  get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&64)!==0);}
+  get hasDeferredEon():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedEon===true);}
+  get hasDeferredSlab1():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab1===true);}
+  get hasDeferredSlab2():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab2===true);}
+  get hasDeferredCoat():boolean {return Boolean((this.prepared??this.candidate??this.active)?.surfaceWeather)||this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&2)!==0);}
+  get hasDeferredTranslucency():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&4)!==0);}
 
   get routes(): readonly NativeSurfaceRoute[] {
     const snapshot = this.prepared ?? this.candidate ?? this.active;
@@ -2161,40 +2121,9 @@ export class GpuNativeMaterialScene {
       // Large-triangle authored extended materials stay in hardware rasterization (`extended-sparse`,
       // strictly 16 B RT0..RT2 <= 32 B Core WebGPU) writing lock-free into the 8x8 Sparse Tile Closure Pool
       // whenever the adapter supports fragment storage buffers; otherwise fall back automatically to Ext-Via-Vis.
-      const hasEmissive =
-        mp.emissive ||
-        mat.texture_emissive !== undefined ||
-        mat.emissive_factor.r > 1e-6 ||
-        mat.emissive_factor.g > 1e-6 ||
-        mat.emissive_factor.b > 1e-6 ||
-        (mat.appearance_definition !== undefined && source.graph.outputs.emissive !== undefined);
-      const hasCoat =
-        mat.clearcoat_factor > 0 ||
-        mat.texture_clearcoat !== undefined ||
-        (mat.appearance_definition !== undefined && source.graph.outputs.coatWeight !== undefined);
-      const hasTrans =
-        mat.translucency_weight > 0 ||
-        (mat.appearance_definition !== undefined && source.graph.outputs.translucencyWeight !== undefined);
-      const hasEon =
-        mat.diffuse_roughness_factor > 1e-4 ||
-        (mat.appearance_definition !== undefined && source.graph.outputs.diffuseRoughness !== undefined);
-      const hasThinFilm =
-        mat.thin_film_weight > 1e-4 ||
-        (mat.appearance_definition !== undefined && source.graph.outputs.thinFilmWeight !== undefined);
-      const hasF82 =
-        (mat.metallic_factor > 1e-4 &&
-          (Math.abs(mat.f82_tint.r - 1) > 1e-4 ||
-            Math.abs(mat.f82_tint.g - 1) > 1e-4 ||
-            Math.abs(mat.f82_tint.b - 1) > 1e-4)) ||
-        (mat.appearance_definition !== undefined && source.graph.outputs.f82Tint !== undefined);
-      const hasFuzz =
-        mat.fuzz_weight > 1e-4 ||
-        (mat.appearance_definition !== undefined && source.graph.outputs.fuzzWeight !== undefined);
-      const hasAniso =
-        mat.anisotropy_strength > 1e-4 ||
-        (mat.appearance_definition !== undefined && source.graph.outputs.anisotropyStrength !== undefined);
-      const hasSlab2 = hasTrans || hasThinFilm || hasF82 || hasFuzz || hasAniso;
-      const isExtendedMrt = hasEmissive || hasCoat || hasEon || hasSlab2;
+      const demand=nativeDeferredClosureDemand(source);
+      const {independent:hasIndependent,emissive:hasEmissive,coat:hasCoat,trans:hasTrans,eon:hasEon,film:hasThinFilm,slab2:hasSlab2,slab1:needsSlab1}=demand;
+      const isExtendedMrt = needsSlab1 || hasEon;
       const limitsWithFrag = this.graphics.device.limits as GPUSupportedLimits & {
         readonly maxStorageBuffersInFragmentStage?: number;
       };
@@ -2219,19 +2148,8 @@ export class GpuNativeMaterialScene {
         (hasCoat ? 2 : 0) |
         (hasTrans ? 4 : 0) |
         (foliageOptics ? 8 : 0) |
-        (hasEon || hasThinFilm ? 16 : 0);
-      const constEonOnly =
-        !this.surfaceWeather &&
-        !foliageOptics &&
-        mat.appearance_definition === undefined &&
-        hasEon &&
-        !hasEmissive &&
-        !hasCoat &&
-        !hasThinFilm &&
-        !hasSlab2;
-      const constEonU8 = constEonOnly
-        ? Math.min(255, Math.max(0, Math.round(Math.min(1, Math.max(0, mat.diffuse_roughness_factor)) * 255)))
-        : 0;
+        (hasThinFilm ? 16 : 0) |
+        (hasIndependent ? 64 : 0);
       sources.push({
         materialSlot: source.materialSlot,
         ...(source.graph.authoredSky ? {authoredSky:source.graph.authoredSky}:{}),
@@ -2261,10 +2179,10 @@ export class GpuNativeMaterialScene {
           unlit: mp.unlit,
           ...(isExtendedMrt && !mp.transparent && !mp.unlit
             ? {
-                extendedSlab1: true,
+                extendedEon: hasEon,
+                extendedSlab1: needsSlab1,
                 extendedSlab2: hasSlab2,
-                extendedTileFlags: extTileFlagsHint,
-                ...(constEonU8 > 0 ? { constEonU8 } : {})
+                extendedTileFlags: extTileFlagsHint
               }
             : {})
         },

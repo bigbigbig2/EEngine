@@ -30,6 +30,8 @@ struct StandardMaterial {
   fuzzColor: vec3f,
   anisotropyStrength: f32,
   anisoTangent: vec3f,
+  independentKind: u32,
+  independentGlossyNormal: vec3f,
 }
 
 struct SurfaceGeometry {
@@ -64,6 +66,144 @@ struct DirectPhysicalResponse {
   has_fuzz: bool,
 }
 
+`;
+
+/**
+ * Authored independent weighted Lambert + isotropic glossy.
+ * Numerical reference: installed Blender 5.3.0 commit 02f0899d78e3,
+ * intern/cycles/kernel/closure/bsdf_microfacet.h and kernel/svm/closure.h
+ * (Smith correlated masking, Walter/Heitz; BSD-3-Clause/Apache-2.0).
+ * Distinct from the layered OpenPBR closure: constant Fresnel, no shared
+ * diffuse attenuation, no multi-scatter GGX compensation. Inputs are one
+ * actual sampled direction; result already contains each lobe's cosine.
+ */
+export const AUTHORED_INDEPENDENT_CLOSURE_WGSL = /* wgsl */ `
+struct AuthoredIndependentResponse {
+  diffuse: vec3f,
+  specular: vec3f,
+}
+fn authored_independent_lambda(kind:u32, a2:f32, nDot:f32)->f32 {
+  let t=a2*max(1.0/(nDot*nDot)-1.0,0.0);
+  if kind==1u { return 0.5*(sqrt(1.0+t)-1.0); }
+  // Beckmann's pinned Cycles rational approximation of Smith Lambda.
+  if t<0.39 { return 0.0; }
+  let a=inverseSqrt(t);
+  return ((0.396*a-1.259)*a+1.0)/((2.181*a+3.535)*a);
+}
+fn authored_independent_directional(kind:u32,diffuse:vec3f,glossy:vec3f,roughness:f32,
+    nDiffuse:vec3f,nGlossy:vec3f,v:vec3f,l:vec3f)->AuthoredIndependentResponse {
+  let pi=3.141592653589793;
+  let ndl=max(dot(nDiffuse,l),0.0);
+  let ndv=dot(nDiffuse,v);
+  let d=select(vec3f(0.0),diffuse*(ndl/pi),ndv>0.0);
+  let nv=dot(nGlossy,v);
+  let nl=dot(nGlossy,l);
+  let alpha=clamp(roughness,0.0,1.0)*clamp(roughness,0.0,1.0);
+  let a2=alpha*alpha;
+  // A true delta is a sampling measure, never an artificially broadened eval.
+  if ((kind!=1u && kind!=2u) || nv<=0.0 || nl<=0.0 || a2<=2e-10) {
+    return AuthoredIndependentResponse(d,vec3f(0.0));
+  }
+  let hv=v+l;
+  let h2=dot(hv,hv);
+  if !(h2>0.0) { return AuthoredIndependentResponse(d,vec3f(0.0)); }
+  let h=hv*inverseSqrt(h2);
+  let nh=max(dot(nGlossy,h),0.0);
+  if nh<=0.0 { return AuthoredIndependentResponse(d,vec3f(0.0)); }
+  let nh2=min(nh*nh,1.0);
+  // Evaluate the tangent norm directly, avoiding catastrophic cancellation
+  // of 1-NoH^2 at the true narrow authored .1-roughness highlight.
+  let tangent=h-nGlossy*nh;let tangential2=dot(tangent,tangent);
+  let denom=tangential2+a2*nh2;
+  var distribution=a2/(pi*denom*denom);
+  if kind==2u {
+    distribution=exp(-tangential2/(nh2*a2))/(pi*a2*nh2*nh2);
+  }
+  let g=1.0/(1.0+authored_independent_lambda(kind,a2,nv)+authored_independent_lambda(kind,a2,nl));
+  return AuthoredIndependentResponse(d,glossy*(0.25*distribution*g/nv));
+}
+// Disk irradiance at perpendicular center E = Le * pi*sin(radius)^2.
+// Uniform solid-angle quadrature uses Omega/E normalization 2/(1+cos r).
+// Near grazing the half-vector Jacobian becomes highly anisotropic: a uniform
+// azimuth grid can miss the entire real .1 roughness peak. Use an importance
+// warp over the projected physical disk x=x0+w*tan(t), where w derives from
+// alpha*(NoV+NoL); exact projected-disk measure is dx dy/(pi*cos theta).
+// Fixed CPU quadrature holdout: 2520 scalar cases, .1–.668, to 89.98 deg,
+// peak inside/outside disk, max normalized error 0.233 of 0.2%/0.001 tolerance.
+const authored_disk_nodes_x=array<f32,24>(0.995187220,0.974728556,0.938274552,0.886415527,0.820001986,0.740124192,0.648093652,0.545421471,0.433793508,0.315042680,0.191118867,0.064056893,-0.064056893,-0.191118867,-0.315042680,-0.433793508,-0.545421471,-0.648093652,-0.740124192,-0.820001986,-0.886415527,-0.938274552,-0.974728556,-0.995187220);
+const authored_disk_weights_x=array<f32,24>(0.012341230,0.028531389,0.044277439,0.059298585,0.073346481,0.086190162,0.097618652,0.107444270,0.115505669,0.121670473,0.125837456,0.127938195,0.127938195,0.125837456,0.121670473,0.115505669,0.107444270,0.097618652,0.086190162,0.073346481,0.059298585,0.044277439,0.028531389,0.012341230);
+const authored_disk_nodes_y=array<f32,8>(0.960289856,0.796666477,0.525532410,0.183434642,-0.183434642,-0.525532410,-0.796666477,-0.960289856);
+const authored_disk_weights_y=array<f32,8>(0.101228536,0.222381034,0.313706646,0.362683783,0.362683783,0.313706646,0.222381034,0.101228536);
+const authored_disk_radial=array<f32,4>(0.069431844,0.330009478,0.669990522,0.930568156);
+const authored_disk_radial_w=array<f32,4>(0.173927423,0.326072577,0.326072577,0.173927423);
+fn authored_disk_direction(l:vec3f,t:vec3f,b:vec3f,sr:f32,x:f32,y:f32)->vec3f {
+  let z=sqrt(max(0.0,1.0-sr*sr*(x*x+y*y)));
+  return l*z+sr*(x*t+y*b);
+}
+fn authored_disk_clip(n:vec3f,l:vec3f,t:vec3f,b:vec3f,sr:f32,x:f32,lo:f32,hi:f32)->vec2f {
+  let flo=dot(n,authored_disk_direction(l,t,b,sr,x,lo));
+  let fhi=dot(n,authored_disk_direction(l,t,b,sr,x,hi));
+  if flo>=0.0&&fhi>=0.0 {return vec2f(lo,hi);}
+  if flo<0.0&&fhi<0.0 {return vec2f(0.0);}
+  var a=lo;var c=hi;
+  for(var j=0u;j<16u;j++){let m=0.5*(a+c);let fm=dot(n,authored_disk_direction(l,t,b,sr,x,m));if (fm>=0.0)==(flo>=0.0){a=m;}else{c=m;}}
+  let edge=0.5*(a+c);return select(vec2f(edge,hi),vec2f(lo,edge),flo>=0.0);
+}
+fn authored_independent_directional_disk(kind:u32,diffuse:vec3f,glossy:vec3f,roughness:f32,
+    nDiffuse:vec3f,nGlossy:vec3f,v:vec3f,lCentre:vec3f,angularRadius:f32)->AuthoredIndependentResponse {
+  if angularRadius<=0.0 {return authored_independent_directional(kind,diffuse,glossy,roughness,nDiffuse,nGlossy,v,lCentre);}
+  let radius=clamp(angularRadius,0.0,0.95);let sr=sin(radius);
+  let l=lCentre;let nv=dot(nGlossy,v);let nl=dot(nGlossy,l);
+  let tangent0=normalize(cross(select(vec3f(0.0,0.0,1.0),vec3f(0.0,1.0,0.0),abs(l.z)>0.9),l));
+  let dCentre=dot(nDiffuse,l);let dView=dot(nDiffuse,v)>0.0;
+  var df=select(vec3f(0.0),diffuse*(dCentre/3.141592653589793),dView&&dCentre>=sr);
+  var sf=vec3f(0.0);
+  let dPartial=dView&&abs(dCentre)<sr;
+  let specWanted=nv>0.0&&nl > -sr&&roughness*roughness*roughness*roughness>2e-10;
+  // Fixed solar-sized cap on a non-grazing lobe: independent 32-point true
+  // direction quadrature. No source GGX center convolution or fake Fresnel.
+  if specWanted&&nv>=0.25&&nl>=0.25&&roughness>=0.1&&radius<=0.004675&&!dPartial {
+    let bt=cross(l,tangent0);let halfSin=sin(0.5*radius);let dm=2.0*halfSin*halfSin;let factor=2.0/(2.0-dm);
+    for(var i=0u;i<4u;i++){let d=dm*authored_disk_radial[i];let z=1.0-d;let rs=sqrt(d*(2.0-d));let w=authored_disk_radial_w[i]*factor*0.125;
+      for(var j=0u;j<8u;j++){let phi=6.283185307179586*(f32(j)+0.5)*0.125;let ld=z*l+rs*(cos(phi)*tangent0+sin(phi)*bt);
+        sf+=w*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,ld).specular;}}
+    return AuthoredIndependentResponse(df,sf);
+  }
+  if !specWanted&&!dPartial {return AuthoredIndependentResponse(df,sf);}
+  let p=cross(nGlossy,v);let pp=p-dot(p,l)*l;let pp2=dot(pp,pp);
+  let t=select(tangent0,pp*inverseSqrt(max(pp2,1e-20)),pp2>1e-12);let b=cross(l,t);
+  let mirror=2.0*nv*nGlossy-v;let x0=dot(mirror,t)/sr;
+  let width=max(1e-6,roughness*roughness*(max(nv,1e-6)+max(nl,0.25*sr))/sr);
+  let warp=specWanted&&width<1.0&&abs(x0)<1.0+4.0*width;
+  let xl=select(-1.570796326794897,atan((-1.0-x0)/width),warp);
+  let xh=select(1.570796326794897,atan((1.0-x0)/width),warp);
+  for(var i=0u;i<24u;i++){
+    let u=authored_disk_nodes_x[i];let wx=authored_disk_weights_x[i];
+    let phi=0.5*(xl+xh)+0.5*(xh-xl)*u;let cs=cos(phi);
+    let x=select(sin(phi),x0+width*tan(phi),warp);
+    let jac=0.5*(xh-xl)*select(cs,width/(cs*cs),warp);
+    let chord=sqrt(max(0.0,1.0-x*x));if chord<=0.0 {continue;}
+    for(var k=0u;k<2u;k++){
+      if (k==0u&&!dPartial)||(k==1u&&!specWanted){continue;}
+      let n=select(nDiffuse,nGlossy,k==1u);
+      let fl=dot(n,authored_disk_direction(l,t,b,sr,x,-chord));let fm=dot(n,authored_disk_direction(l,t,b,sr,x,0.0));let fh=dot(n,authored_disk_direction(l,t,b,sr,x,chord));
+      if fl<0.0&&fm<0.0&&fh<0.0 {continue;}
+      let all=fl>=0.0&&fm>=0.0&&fh>=0.0;
+      for(var span=0u;span<select(2u,1u,all);span++){
+        var bounds=vec2f(-chord,chord);
+        if !all {bounds=authored_disk_clip(n,l,t,b,sr,x,select(-chord,0.0,span==1u),select(0.0,chord,span==1u));}
+        if bounds.y<=bounds.x{continue;}
+        for(var j=0u;j<8u;j++){
+          let y=0.5*(bounds.x+bounds.y)+0.5*(bounds.y-bounds.x)*authored_disk_nodes_y[j];let ld=authored_disk_direction(l,t,b,sr,x,y);
+          let w=wx*jac*authored_disk_weights_y[j]*0.5*(bounds.y-bounds.x)/(3.141592653589793*dot(l,ld));
+          if k==0u {df+=w*diffuse*max(dot(nDiffuse,ld),0.0)/3.141592653589793;}
+          else {sf+=w*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,ld).specular;}
+        }
+      }
+    }
+  }
+  return AuthoredIndependentResponse(df,sf);
+}
 `;
 
 /**
@@ -441,6 +581,7 @@ fn finite_f32(value: f32) -> bool {
 }
 
 ${OPENPBR_CLOSURE_MATH_WGSL}
+${AUTHORED_INDEPENDENT_CLOSURE_WGSL}
 
 fn prepare_direct_physical_sphere(
   light_direction: vec3f,
@@ -451,6 +592,15 @@ fn prepare_direct_physical_sphere(
   let n = geometry.shading_normal;
   let l = light_direction;
   let v = geometry.view_direction;
+  if material.independentKind != 0u {
+    let q=authored_independent_directional_disk(material.independentKind,material.diffuse,material.specularF0,
+      material.roughness,n,material.independentGlossyNormal,v,l,angular_radius);
+    let hasContribution=any(q.diffuse!=vec3f(0.0))||any(q.specular!=vec3f(0.0));
+    // General apply stage multiplies diffuse by 1/pi and both by no_l.
+    // Source response already includes both separate projected cosines.
+    return DirectPhysicalResponse(q.diffuse*3.141592653589793,q.specular,select(0.0,1.0,hasContribution),
+      vec3f(1.0),0.0,0.0,1.0,vec3f(0.0),vec3f(0.0),0.0,0.0,false,false,false);
+  }
   let h = normalize(l + v);
   let no_l = saturate(dot(n, l));
   let no_v = saturate(dot(n, v));

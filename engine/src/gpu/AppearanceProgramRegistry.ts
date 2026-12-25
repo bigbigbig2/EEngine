@@ -20,6 +20,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly reflections: "off" | "base" | "base-coat";
   readonly hasCoat?: boolean;
   readonly hasTranslucency?: boolean;
+  /** Private source-closure shader specialization. Ordinary materials pay no authored integration. */
+  readonly hasIndependentSourceClosures?: boolean;
   readonly ambientFill?: boolean;
   readonly debugView?: boolean;
   /**
