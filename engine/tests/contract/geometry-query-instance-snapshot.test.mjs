@@ -248,6 +248,7 @@ test("material remap refuses geometry, physical slot and lifetime ABA changes", 
     assert.equal(snapshot.refreshInPlace(c, true), false, mutation);
     assert.equal(c.copies.length, 0, mutation);
     assert.equal(snapshot.isCurrent(c), false, mutation);
+    assert.notEqual(snapshot.staleReason(c), null, mutation);
     snapshot.destroy();
   }
 });

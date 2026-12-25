@@ -450,6 +450,13 @@ export class GiSceneLease {
     return source.refreshInPlace(command, true);
   }
 
+  /** Cold diagnosis of a genuinely uncurrent source, including what the pending owner is waiting for. */
+  describeStaleSource(products: readonly VirtualGeometryResidency[], trailing: boolean): string {
+    const pending = this.pending;
+    const productMismatch = this.current !== null && !this.matchesGenerationProducts(this.current, products);
+    return `products=${productMismatch ? "changed" : "same"},trailing=${trailing},pending=${pending ? pending.tier + "/" + (pending.building ? "building" : pending.cuts.filter(Boolean).length + "/" + pending.sets.length + "cuts") : "none"}`;
+  }
+
   private matchesGenerationProducts(
     generation: GiSceneGeneration,
     products: readonly VirtualGeometryResidency[]

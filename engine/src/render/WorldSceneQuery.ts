@@ -101,7 +101,7 @@ export interface WorldSceneQuerySnapshot {
   readonly inlineReady: boolean;
   readonly unreadyReason: WorldSceneQueryUnreadyReason;
   /** Actual failing qualifier; never substitutes a readiness boolean for current input identity. */
-  readonly qualificationFailure?: "lease-invalid" | "instance-source-stale" | "ordinal-omm-unaligned" | "inline-cache-unavailable";
+  readonly qualificationFailure?: "lease-invalid" | "instance-source-stale" | `instance-source-stale:${string}` | "ordinal-omm-unaligned" | "inline-cache-unavailable";
   readonly epochs: WorldSceneQueryEpochs;
   readonly epochsConsistent: boolean;
 }
@@ -826,7 +826,8 @@ export class WorldSceneQuery {
     // Never bind a generation whose retained product page leases were invalidated (e.g. during page/product swap).
     if (!rawGeneration.query.leasesValid || !rawGeneration.source.isCurrent(command)) {
       const snap = this.buildUnreadySnapshot(command, serial, demand, "stale-epoch", opticsIdentity, opticsRevision,
-        !rawGeneration.query.leasesValid ? "lease-invalid" : "instance-source-stale");
+        !rawGeneration.query.leasesValid ? "lease-invalid" :
+          `instance-source-stale:${rawGeneration.source.staleReason?.(command) ?? "unknown"};${this.lease.describeStaleSource?.(input.products, input.trailingTransactions) ?? "owner-detail-unavailable"}`);
       this.lastSnapshot = snap;
       return snap;
     }

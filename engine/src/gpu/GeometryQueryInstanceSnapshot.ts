@@ -156,6 +156,23 @@ export class GeometryQueryInstanceSnapshot {
     );
   }
 
+  /** Cold failure detail only; no loosened currentness predicate or GPU readback. */
+  staleReason(command: GPUCommandContext): string | null {
+    if (!this.valid) return "invalid-snapshot";
+    if (command.closed || command.device !== this.device) return "command-or-device";
+    if (!this.scene.hasDomain(this.world)) return "world-domain-absent";
+    if (!this.scene.queryBindingsReadable(command)) return "other-command-mutation";
+    const current = this.scene.queryBindings(command);
+    const domain = this.scene.domain(this.world);
+    if (domain.count !== this.count) return "ordinal-count-change";
+    if (domain.activeSlots !== this.domain.activeSlots) return "active-slot-table-change";
+    if (current.instances !== this.source.instances) return "instance-table-change";
+    if (current.identities !== this.source.identities) return "identity-table-change";
+    if (this.scene.effectiveContentRevision(command) !== (this.publishedRevision ?? this.contentRevision)) return "content-revision-change";
+    if (current.mutationSerial !== this.source.mutationSerial) return "mutation-serial-change";
+    return null;
+  }
+
   /** The first shard records the copy; other shards in that command share it.
    * A later command may only use the already submitted immutable snapshot. */
   encode(command: GPUCommandContext): void {
