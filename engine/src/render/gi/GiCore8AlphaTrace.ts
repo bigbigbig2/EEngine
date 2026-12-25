@@ -61,6 +61,10 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
   private readonly directLimit: GPUBuffer;
   private readonly waveStride: number;
   private readonly resetGroup: GPUBindGroup;
+  // Auto-layout getBindGroupLayout() can return a fresh JS handle each call.
+  // Keep each pipeline's own immutable layout identity for the query's cache.
+  private readonly firstCoreLayout: GPUBindGroupLayout;
+  private readonly resumeCoreLayout: GPUBindGroupLayout;
   private readonly batchGroupCache: CachedBatchBindGroups[] = [];
 
   private constructor(
@@ -79,6 +83,8 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     );
     this.waveStride = waveStride;
     try {
+      this.firstCoreLayout = pipelines[0].getBindGroupLayout(1);
+      this.resumeCoreLayout = pipelines[1].getBindGroupLayout(1);
       this.hits = this.allocate("candidate hits", capacity * GI_SCENE_HIT_BYTES, GPUBufferUsage.STORAGE);
       this.coverage = this.allocate("coverage", capacity * GI_SCENE_MATERIAL_BYTES, GPUBufferUsage.STORAGE);
       const indirectUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
@@ -226,8 +232,8 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
   prepare(command: GPUCommandContext, query: GiSceneQuery,
     shadow?: Parameters<GiSceneQuery["encodeInlineCore8ShadowGroup"]>[2]): boolean {
     const options = shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false } : { smoothNormals: false };
-    return query.encodeInlineCore8ShadowGroup(command,this.pipelines[0].getBindGroupLayout(1),options) !== null &&
-      query.encodeInlineCore8ShadowGroup(command,this.pipelines[1].getBindGroupLayout(1),options) !== null;
+    return query.encodeInlineCore8ShadowGroup(command,this.firstCoreLayout,options) !== null &&
+      query.encodeInlineCore8ShadowGroup(command,this.resumeCoreLayout,options) !== null;
   }
   /** Writes a compact query result in each state record. The caller owns admission
    * and keeps its geometry and Native material generations frozen until submission.
@@ -263,12 +269,12 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     const [traceFirst, traceResume, finalize, resetIndirect] = this.pipelines;
     const coreFirst = query.encodeInlineCore8ShadowGroup(
       command,
-      traceFirst.getBindGroupLayout(1),
+      this.firstCoreLayout,
       shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false } : { smoothNormals: false }
     );
     const coreResume = query.encodeInlineCore8ShadowGroup(
       command,
-      traceResume.getBindGroupLayout(1),
+      this.resumeCoreLayout,
       shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false } : { smoothNormals: false }
     );
     if (coreFirst === null || coreResume === null) return false;
