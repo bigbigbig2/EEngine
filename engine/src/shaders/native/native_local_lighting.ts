@@ -50,6 +50,26 @@ fn deferred_local_requires_extended(pixel: vec2u, flags: u32) -> bool {
   }
   return false;
 }
+
+// Generic Direct owns one physical classification and one Slab1 payload per
+// receiver. The payload-free tile test remains useful to the split Fast route.
+struct NativeLocalClosureRoute { extended:bool, s1:ClosureSlab1Load }
+fn deferred_local_load_route(pixel:vec2u, flags:u32) -> NativeLocalClosureRoute {
+  let empty=ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT|OPAQUE_DEFERRED_FLAG_TRANSLUCENT|OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
+    return NativeLocalClosureRoute(true,closure_pool_load_slab1(pixel));
+  }
+  let meta=deferred_closure_pool[0u];
+  if (meta.x == 0u) { return NativeLocalClosureRoute(false,empty); }
+  let bit=((pixel.y & 7u) << 3u)|(pixel.x & 7u);
+  let h_v4=${SPARSE_CLOSURE_POOL_META_V4}u+((pixel.y >> 3u)*meta.x+(pixel.x >> 3u))*${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+  let header=deferred_closure_pool[h_v4];
+  if (!closure_mask_has_bit(header.x,header.y,bit) || (header.w & ${CLOSURE_TILE_FLAG_SLAB2|CLOSURE_TILE_FLAG_THIN_FILM|CLOSURE_TILE_FLAG_INDEPENDENT}u)==0u) {
+    return NativeLocalClosureRoute(false,empty);
+  }
+  let s1=closure_pool_load_slab1(pixel);
+  return NativeLocalClosureRoute(deferred_local_requires_extended_from_s1(flags,s1),s1);
+}
 `;
 
 /** Exact compact base+EON response shared by normal and local-fast kernels. */
@@ -240,8 +260,12 @@ export function nativeLocalLighting(
       return;
     }
     if (!ltc_ctx_ready(*ltc_ctx)) {
-      ensure_direct_extended_surface(pixel_u,rt2,local_s1,surf_ext,ext_ready);
-      *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), (*surf_ext).material);
+      if (!extended) {
+        *ltc_ctx = ltc_prepare_base_pixel(mapped_normal,view_dir,(*fast_surf).roughness,(*fast_surf).f0);
+      } else {
+        ensure_direct_extended_surface(pixel_u,rt2,local_s1,surf_ext,ext_ready);
+        *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), (*surf_ext).material);
+      }
     }
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     let to_point = world_pos - source.position;
@@ -459,14 +483,12 @@ fn shade_standard_material_direct(
   mapped_normal: vec3f,
   view_dir: vec3f,
   view_depth: f32
-) -> vec3f {
+) -> vec4f {
   var reflected: ReflectedLight;
   var fast_surf = NativeFastLocalSurface(vec3f(0.0), 0.5, vec3f(0.04), 0.25, vec3f(1.0), 0.5, 1.0, 0.0, 0u);
-  let extended = ${assumeExtendedRoute ? "true" : "deferred_local_requires_extended(pixel_u, rt2.y)"};
-  var local_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-  if (extended && closure_pool_active()) {
-    local_s1 = closure_pool_load_slab1(pixel_u);
-  }
+  let route = ${assumeExtendedRoute ? "NativeLocalClosureRoute(true,closure_pool_load_slab1(pixel_u))" : "deferred_local_load_route(pixel_u, rt2.y)"};
+  let extended = route.extended;
+  let local_s1 = route.s1;
   var surf_ext: DeferredLocalSurfaceUnpacked;
   var ext_ready = 0u;
   var directional_mask = directional_lights_iteration_mask(&node);
@@ -495,7 +517,7 @@ fn shade_standard_material_direct(
     }
   }
   if local_data.abi != 1u || local_data.epoch != local_parameters.context.x || local_data.frame != local_parameters.context.y || local_data.frame != shading_view.frame_index || local_parameters.grid.x != shading_view.width || local_parameters.grid.y != shading_view.height || local_data.publication != local_parameters.context.z || local_data.admitted != local_parameters.context.w || (local_data.flags & 12u) != 0u {
-    return vec3f(3.402823e38);
+    return vec4f(vec3f(3.402823e38),1.0);
   }
 ${ltcVarInit}
   var range = LocalLightLookup(0u, 0u);
@@ -509,7 +531,8 @@ ${ltcVarInit}
     let tuple = local_light_receiver_tuple(i, range.offset, range.count);
     native_local_accumulate(tuple, pixel_u, rt2, local_s1, world_pos, mapped_normal, view_dir, &fast_surf, extended, &surf_ext, &ext_ready${ltcArg}, &reflected);
   }
-  return reflected.diffuse + reflected.specular;
+  let canopy_atten=select(1.0,closure_slab1_canopy_atten(local_s1),local_s1.valid&&(rt2.y & ${OPAQUE_DEFERRED_FLAG_CANOPY}u)!=0u);
+  return vec4f(reflected.diffuse + reflected.specular,canopy_atten);
 }`
     : /* wgsl */ `
 fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, pixel: vec2f, ltc_ctx: ptr<function, LtcPixelContext>, reflected: ptr<function, ReflectedLight>) {

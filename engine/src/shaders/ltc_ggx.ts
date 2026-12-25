@@ -430,6 +430,29 @@ fn ltc_build_view_tangent(normal: vec3f, view_dir: vec3f) -> vec3f {
   return normalize(cross(fallback, normal));
 }
 
+// Identical packed LTC context for the proven base/EON direct closure.
+// Do not decode the complete material merely to recover these two fields.
+fn ltc_prepare_base_pixel(n:vec3f, v:vec3f, roughness:f32, f0:vec3f) -> LtcPixelContext {
+  let no_v = clamp(dot(n, v), 0.001, 1.0);
+  let ltc = ltc_sample_ggx(roughness, no_v);
+  let ltc_e = max(ltc.norm.x + ltc.norm.y, 1.0e-4);
+  let ltc_ms = vec3f(1.0) + f0 * (1.0 / ltc_e - 1.0);
+  let spec_f = (f0 * ltc.norm.x + vec3f(ltc.norm.y)) * ltc_ms;
+  let spec_f_max = max(spec_f.x, max(spec_f.y, spec_f.z));
+  let flag_bits = 1u | 4u |
+    select(0u, 8u, roughness < 0.45 || spec_f_max > 0.08) |
+    select(0u, 16u, roughness < 0.78 || spec_f_max > 0.06);
+  return LtcPixelContext(
+    pack2x16float(ltc.inv_m.xy),
+    pack2x16float(ltc.inv_m.zw),
+    pack2x16float(spec_f.rg),
+    pack2x16float(vec2f(spec_f.b, 1.0)),
+    pack2x16float(vec2f(1.0,0.0)),
+    pack2x16float(vec2f(0.0,1.0)),
+    flag_bits
+  );
+}
+
 fn ltc_prepare_pixel(geometry: SurfaceGeometry, material: StandardMaterial) -> LtcPixelContext {
   let n = geometry.shading_normal;
   let v = geometry.view_direction;

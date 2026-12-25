@@ -329,7 +329,7 @@ export function opaqueDeferredLocalLightWgsl(
   // luminance of its DIFFUSE part in local_direct_out.a (production writes 0 there and nothing reads it), so the
   // surface-cache comparison can match diffuse against diffuse. Production WGSL stays byte-identical.
   const terms = profile.lightingTerms === true && profile.debugView !== true;
-  const DIFFUSE_RETURN = "  return reflected.diffuse + reflected.specular;";
+  const DIFFUSE_RETURN = "  return vec4f(reflected.diffuse + reflected.specular,canopy_atten);";
   if (terms && !lighting.source.includes(DIFFUSE_RETURN)) {
     throw new Error("opaqueDeferredLocalLightWgsl: lighting-terms hook lost its anchor in nativeLocalLighting");
   }
@@ -466,7 +466,7 @@ ${
   // M3 Cost Card: defer RT0.a + XeGTAO ao_visibility unpack lazily inside shade_standard_material_direct
   // until at least one light passes backface culling and shadow > 0 (0 ULP difference; skips ~85% of
   // RT0/AO bandwidth on occluded hall pixels).
-  let local_direct = shade_standard_material_direct(
+  let local_sample = shade_standard_material_direct(
     pixel,
     dims,
     reverse_z,
@@ -475,13 +475,14 @@ ${
     mapped_normal,
     direction,
     view_depth
-  ) * deferred_read_canopy_atten(pixel, rt2.y);
+  );
+  let local_direct = local_sample.rgb * local_sample.a;
 
   let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
   textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), 0.0));${
     terms
       ? `
-  let can_terms = deferred_read_canopy_atten(pixel, rt2.y);
+  let can_terms = local_sample.a;
   let ld_terms = clamp(lighting_terms_local_diffuse * can_terms * pre_exp, vec3f(0.0), vec3f(65504.0));
   let ls_terms = clamp(lighting_terms_local_specular * can_terms * pre_exp, vec3f(0.0), vec3f(65504.0));
   textureStore(local_terms_out, vec2i(pixel), vec4u(
