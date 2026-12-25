@@ -100,6 +100,8 @@ export interface WorldSceneQuerySnapshot {
   readonly ready: boolean;
   readonly inlineReady: boolean;
   readonly unreadyReason: WorldSceneQueryUnreadyReason;
+  /** Actual failing qualifier; never substitutes a readiness boolean for current input identity. */
+  readonly qualificationFailure?: "lease-invalid" | "instance-source-stale" | "ordinal-omm-unaligned" | "inline-cache-unavailable";
   readonly epochs: WorldSceneQueryEpochs;
   readonly epochsConsistent: boolean;
 }
@@ -557,9 +559,12 @@ export class WorldSceneQuery {
   }): void {
     const generation = this.lease?.generation ?? null;
     const query = generation?.query ?? null;
-    if (query === null || !query.shadowInlineReady) {
+    if (query === null) {
       return;
     }
+    // Ordinal OMM provenance belongs to the current geometry generation, not to the
+    // optional inline triangle cache. A valid coarse/non-inline query must never
+    // withhold its actual input publication and then diagnose its own epoch as stale.
     const swOmmBySlot = options.swOmmBySlot ?? null;
     if (swOmmBySlot !== null && swOmmBySlot.size > 0) {
       if (this.ordinalOmmSource !== swOmmBySlot || this.ordinalOmmSerial !== generation!.serial) {
@@ -820,7 +825,8 @@ export class WorldSceneQuery {
 
     // Never bind a generation whose retained product page leases were invalidated (e.g. during page/product swap).
     if (!rawGeneration.query.leasesValid || !rawGeneration.source.isCurrent(command)) {
-      const snap = this.buildUnreadySnapshot(command, serial, demand, "stale-epoch", opticsIdentity, opticsRevision);
+      const snap = this.buildUnreadySnapshot(command, serial, demand, "stale-epoch", opticsIdentity, opticsRevision,
+        !rawGeneration.query.leasesValid ? "lease-invalid" : "instance-source-stale");
       this.lastSnapshot = snap;
       return snap;
     }
@@ -903,6 +909,7 @@ export class WorldSceneQuery {
       ready: epochsConsistent,
       inlineReady: inlineQuery !== null,
       unreadyReason,
+      qualificationFailure: !query.leasesValid ? "lease-invalid" : !ommAligned ? "ordinal-omm-unaligned" : inlineQuery === null ? "inline-cache-unavailable" : undefined,
       epochs,
       epochsConsistent
     });
@@ -916,7 +923,8 @@ export class WorldSceneQuery {
     demand: WorldSceneQueryDemand,
     reason: WorldSceneQueryUnreadyReason,
     opticsIdentity = -1,
-    opticsRevision = 0
+    opticsRevision = 0,
+    qualificationFailure?: WorldSceneQuerySnapshot["qualificationFailure"]
   ): WorldSceneQuerySnapshot {
     return Object.freeze({
       owner: this,
@@ -934,6 +942,7 @@ export class WorldSceneQuery {
       ready: false,
       inlineReady: false,
       unreadyReason: reason,
+      qualificationFailure,
       epochs: Object.freeze({
         leaseSerial: 0,
         geometryRevision: -1,

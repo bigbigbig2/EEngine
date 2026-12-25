@@ -7523,7 +7523,7 @@ export class Renderer {
         if (worldConsumers.length > 0) demand.world = worldConsumers;
         const scope = { command, scene, view: descriptor, session: this.startupOpticalSession!.token, frameIndex, sceneEpoch: state.sceneEpoch, deviceEpoch: this.deviceEpoch };
         startupReceipt = new StartupOpticalReceipt(scope, demand);
-        if (worldQuerySnapshot) startupReceipt.produce("world", command, [worldQuerySnapshot], worldQuerySnapshot.command === command && worldQuerySnapshot.ready && worldQuerySnapshot.epochsConsistent && worldQuerySnapshot.generation !== null && worldQuerySnapshot.query !== null, worldQuerySnapshot.unreadyReason);
+        if (worldQuerySnapshot) startupReceipt.produce("world", command, [worldQuerySnapshot], worldQuerySnapshot.command === command && worldQuerySnapshot.ready && worldQuerySnapshot.epochsConsistent && worldQuerySnapshot.generation !== null && worldQuerySnapshot.query !== null, worldQuerySnapshot.qualificationFailure ?? worldQuerySnapshot.unreadyReason);
         graphBindings = { ...graphBindings, startupOpticalReceipt: startupReceipt };
       }
       assertFrameProgramBindings(program, graphBindings);

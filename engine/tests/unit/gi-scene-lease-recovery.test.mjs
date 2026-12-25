@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GiSceneLease } from "../../.test-dist/render/gi/GiSceneLease.js";
+import { buildSparseOpacityMicromapN3 } from "../../.test-dist/geometry/SparseOpacityMicromap.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 import { GiWorldSdf, giPairProductsWithLeases } from "../../.test-dist/render/gi/GiWorldSdf.js";
 import { GiSurfaceCache } from "../../.test-dist/render/gi/GiSurfaceCache.js";
@@ -60,7 +61,8 @@ function createMockDevice(customLimits = {}) {
       onSubmittedWorkDone: () => Promise.resolve(),
     },
     createBuffer: (desc) => {
-      const b = { label: desc.label ?? "", size: desc.size, usage: desc.usage, destroyed: false, destroy() { this.destroyed = true; } };
+      const mapped = desc.mappedAtCreation ? new ArrayBuffer(desc.size) : null;
+      const b = { label: desc.label ?? "", size: desc.size, usage: desc.usage, destroyed: false, getMappedRange: () => mapped, unmap() {}, destroy() { this.destroyed = true; } };
       buffers.push(b);
       return b;
     },
@@ -538,6 +540,22 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
   cmd2.flushSubmitted();
   coreMetaFits = true;
 
+  // Actual stamped OMM source still needs ordinal publication before inline cache exists.
+  const omm = buildSparseOpacityMicromapN3({indices:new Uint16Array([0,1,2]),uvs:new Float32Array([0,0,1,0,0,1]),alphaSource:{width:2,height:2,data:new Uint8Array([0,0,255,255]),stride:1},alphaCutoff:.5,isAlphaTested:true});
+  assert.ok(omm.packedWords.length > 0);
+  fakeGen.source.geometryKeys.set([1,3,0],0);
+  runtime1.swOmmBySlot = new Map([[1,{...omm,binding:{productTableSlot:1,productGeneration:3,geometryIndex:0}}]]);
+  fakeQuery.shadowInlineReady = false;
+  const noInline = createMockCommand();
+  const snapNoInline = wq.encodeFrame(noInline,{runtime:runtime1,products:fakeGen.products,cameraPosition:[0,0,0],trailingTransactions:false,demand:{gi:false,shadows:true,glass:true,fog:false,reflections:false,profile:"quality"}});
+  assert.equal(snapNoInline.ready,true);assert.equal(snapNoInline.inlineReady,false);assert.equal(snapNoInline.unreadyReason,"no-inline-cache");
+  assert.equal(snapNoInline.qualificationFailure,"inline-cache-unavailable");assert.equal(snapNoInline.epochs.ommSerial,fakeGen.serial);assert.ok(setShadowCalls.at(-1).ommWords?.getMappedRange()?.byteLength > 0,"same-generation actual remapped table was not published");
+  const ommPublished = setShadowCalls.at(-1).ommWords;noInline.flushSubmitted();
+  fakeQuery.shadowInlineReady = true;
+  const inline = createMockCommand();
+  const snapInline = wq.encodeFrame(inline,{runtime:runtime1,products:fakeGen.products,cameraPosition:[0,0,0],trailingTransactions:false,demand:{gi:false,shadows:true,glass:true,fog:false,reflections:false,profile:"quality"}});
+  assert.equal(snapInline.inlineReady,true);assert.equal(setShadowCalls.at(-1).ommWords,ommPublished);inline.flushSubmitted();
+
   // Negative control B: Page/product swap invalidates lease -> MUST reject stale generation immediately!
   leasesValid = false;
   const cmd3 = createMockCommand();
@@ -553,6 +571,7 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
   assert.equal(snapStale.query, null);
   assert.equal(snapStale.inlineQuery, null);
   assert.equal(snapStale.unreadyReason, "stale-epoch");
+  assert.equal(snapStale.qualificationFailure, "lease-invalid");
   assert.equal(snapStale.epochsConsistent, false);
   cmd3.flushSubmitted();
 
