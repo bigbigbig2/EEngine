@@ -59,10 +59,10 @@ fn deferred_local_load_route(pixel:vec2u, flags:u32) -> NativeLocalClosureRoute 
   if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT|OPAQUE_DEFERRED_FLAG_TRANSLUCENT|OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
     return NativeLocalClosureRoute(true,closure_pool_load_slab1(pixel));
   }
-  let meta=deferred_closure_pool[0u];
-  if (meta.x == 0u) { return NativeLocalClosureRoute(false,empty); }
+  let route_meta=deferred_closure_pool[0u];
+  if (route_meta.x == 0u) { return NativeLocalClosureRoute(false,empty); }
   let bit=((pixel.y & 7u) << 3u)|(pixel.x & 7u);
-  let h_v4=${SPARSE_CLOSURE_POOL_META_V4}u+((pixel.y >> 3u)*meta.x+(pixel.x >> 3u))*${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+  let h_v4=${SPARSE_CLOSURE_POOL_META_V4}u+((pixel.y >> 3u)*route_meta.x+(pixel.x >> 3u))*${SPARSE_CLOSURE_TILE_HEADER_V4}u;
   let header=deferred_closure_pool[h_v4];
   if (!closure_mask_has_bit(header.x,header.y,bit) || (header.w & ${CLOSURE_TILE_FLAG_SLAB2|CLOSURE_TILE_FLAG_THIN_FILM|CLOSURE_TILE_FLAG_INDEPENDENT}u)==0u) {
     return NativeLocalClosureRoute(false,empty);
