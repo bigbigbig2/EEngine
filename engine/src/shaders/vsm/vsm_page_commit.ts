@@ -40,7 +40,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var entry = pages[work.virtual_page];
   var slot_meta = metas[work.slot];
   let atlas_axis = constants.atlas_axis & 0xffffu;
-  let static_cached_bit = select(0u, ${VSM_PAGE_FLAG_STATIC_CACHED}u, (constants.atlas_axis & 0x10000u) != 0u);
+  let separated = (constants.atlas_axis & 0x10000u) != 0u;
+  let unified = (work.flags & VSM_WORK_FULL_UNIFIED) != 0u;
+  let static_cached_bit = select(0u, ${VSM_PAGE_FLAG_STATIC_CACHED}u, separated && !unified);
   if ((work.flags & 11u) != 11u || (entry.flags & 11u) != 11u || entry.generation != constants.generation ||
       !vsm_key_matches(entry, work.world, vec4u(constants.projection_epoch, constants.content_namespace, 0u, 0u)) ||
       entry.slot_y * atlas_axis + entry.slot_x != work.slot ||
@@ -49,27 +51,44 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       work.generation != constants.generation || entry.reserved_0 == 0xffffffffu) {
     return;
   }
+  let work_comp_p1 = work.flags >> 16u;
+  let entry_comp_p1 = entry.fallback_mip >> 16u;
+  if (separated) {
+    if (unified) {
+      if (work_comp_p1 != 0u || entry_comp_p1 != 0u ||
+          (work.flags & ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u) != 0u) { return; }
+    } else {
+      // Paired work is eligible only inside the producer's real mask domain.
+      if (id.x >= 1024u || work_comp_p1 == 0u || work_comp_p1 != entry_comp_p1) { return; }
+      let cs = work_comp_p1 - 1u;
+      if (cs >= arrayLength(&metas) || cs == work.slot) { return; }
+      let cm = metas[cs];
+      if (cm.owner != cs || cm.virtual_page != work.virtual_page || cm.mip != entry.mip ||
+          cm.generation != constants.generation || (cm.flags & 137u) != 137u) { return; }
+    }
+  }
   entry.reserved_0++;
   entry.deferred_caster_depth = 0u;
   // R2.08 sparse dynamic overlay: retain composite_slot ONLY when separated mode is active AND
   // >= 1 dynamic triangle touched this page; pure-static & vacated pages immediately free
   // composite_slot and revert descriptors back to the immutable static slot (zero old imprints).
   let has_dyn_overlay =
-    (constants.atlas_axis & 0x10000u) != 0u &&
+    separated && !unified &&
     id.x < 1024u &&
     (raster.dynamic_page_mask[id.x >> 5u] & (1u << (id.x & 31u))) != 0u;
   if (!has_dyn_overlay) {
     let old_comp_p1 = entry.fallback_mip >> 16u;
     if (old_comp_p1 != 0u) {
       let old_comp = old_comp_p1 - 1u;
-      if (old_comp < arrayLength(&metas) && metas[old_comp].virtual_page == work.virtual_page) {
+      if (old_comp < arrayLength(&metas) && old_comp != work.slot &&
+          metas[old_comp].owner == old_comp && metas[old_comp].virtual_page == work.virtual_page) {
         metas[old_comp].flags = 0u;
       }
     }
     entry.fallback_mip = entry.fallback_mip & 0xffffu;
   }
-  entry.flags = (entry.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u)) | static_cached_bit;
-  slot_meta.flags = (slot_meta.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u)) | static_cached_bit;
+  entry.flags = (entry.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u | ${VSM_PAGE_FLAG_STATIC_CACHED}u)) | static_cached_bit;
+  slot_meta.flags = (slot_meta.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u | ${VSM_PAGE_FLAG_STATIC_CACHED}u)) | static_cached_bit;
   slot_meta.reserved_0 = entry.reserved_0;
   slot_meta.dirty_since = 0u;
   let dirty_offset = 4u + (arrayLength(&pages) + 31u) / 32u;

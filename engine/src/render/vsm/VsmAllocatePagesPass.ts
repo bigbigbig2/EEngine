@@ -1,5 +1,8 @@
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_DIRECTIONAL_RASTER_MAX_BYTES, planVsmDirectionalRasterScratch } from "../../gpu/GpuVsmGeometryAbi.js";
+import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
+import { VSM_DEFAULT_SETTINGS } from "./VsmSettings.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
   VSM_DEFERRED_INVALIDATION_BUDGET,
@@ -21,6 +24,7 @@ import { VSM_DEBT_RESET_BYTES, type VsmResources, type VsmBufferKey } from "./Vs
 import type { VsmDirectionalFrameConstants } from "./VsmProjection.js";
 import {
   packVsmDirtyPageBudgets,
+  resolveVsmEffectivePageBudget,
   resolveVsmCasterComplexityPageBudget,
   resolveVsmTriangleIncidenceBudget,
   VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE,
@@ -37,6 +41,9 @@ export interface VsmAllocatePagesInputs {
   readonly contentVersion: ResourceId;
   readonly frame: VsmDirectionalFrameConstants;
   readonly wpo?: VsmFoliageWpoFrame;
+  readonly materialPublication?: GpuNativeMaterialPublication | undefined;
+  /** This frame can execute the actual post-geometry impostor caster owner. */
+  readonly impostorShadowActive?: boolean;
 }
 
 type Stage =
@@ -75,7 +82,10 @@ const STAGES: readonly Stage[] = [
 const CULL_AUX_CONSTANT_BYTES = (12 + VSM_MAX_CLIP_LEVELS * 4) * 4;
 
 /** Shared scan/residency constants ABI: three vec4u followed by sixteen clip vec4f. */
-export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayBuffer {
+export function packVsmResidencyConstants(
+  input: VsmAllocatePagesInputs,
+  limits?: Pick<GPUSupportedLimits, "minUniformBufferOffsetAlignment" | "maxStorageBufferBindingSize">
+): ArrayBuffer {
   const profile = input.resources.capabilities;
   const separated = Boolean(input.wpo?.separateStaticDynamic);
   const activeSunSlots = input.resources.activeSunSlots;
@@ -119,12 +129,24 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
     input.resources.profile,
     input.frame.settings?.adaptiveDirtyPageBudget ?? true
   );
+  // Use precisely the raster's allocated page and class/byte plan, never a
+  // theoretical SW budget. Missing publication/limits fail closed to exact
+  // per-page unified work (no composite may be seeded outside actual SW).
+  const pageCapacity = resolveVsmEffectivePageBudget(
+    profile.residentSlots, (input.frame.settings ?? VSM_DEFAULT_SETTINGS).dirtyPageBudget, separated
+  );
+  // Impostors currently raster after composite seeding. Exact source work
+  // therefore uses original-slot full redraw on that real shadow route.
+  const swCapacity = separated && !input.impostorShadowActive && input.materialPublication && limits
+    ? planVsmDirectionalRasterScratch(input.materialPublication.rasterClasses, pageCapacity, true,
+        VSM_DIRECTIONAL_RASTER_MAX_BYTES, limits).swPlan.swPageCapacity
+    : 0;
   new Uint32Array(data).set(
     [
       maxTriIncidences >>> 0,
       VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE >>> 0,
       separated ? activeSunSlots >>> 0 : sunStaticSlots >>> 0,
-      0
+      separated ? (0x80000000 | Math.min(swCapacity, 1024)) >>> 0 : 0
     ],
     budgetWordOffset
   );
@@ -386,7 +408,7 @@ export class VsmAllocatePagesPass {
         command.writeBuffer(
           this.constants,
           0,
-          packVsmResidencyConstants(data),
+          packVsmResidencyConstants(data, this.device.limits),
           0,
           VSM_RESIDENCY_CONSTANT_BYTES
         );

@@ -6324,12 +6324,17 @@ export class Renderer {
           windMaxDisplacement: windWpoActive ? windSnapshot.maxDisplacement : 0,
           wpoDisableDistance: windWpoActive ? wpoDisableDistance : 0,
           separateStaticDynamicCache: vsmEnabled && this._vsmSettings.separateStaticDynamicCache,
-          wpoOriginKey: windWpoActive ? wpoOriginKey : ""
+          wpoOriginKey: windWpoActive ? wpoOriginKey : "",
+          impostorShadowActive: vsmEnabled && runtime.hasImpostors &&
+            this._graphics.impostorAtlas.hasLayers && scene.impostorSwitchPixels > 0 &&
+            !bootstrapShading && runtime.instanceCount > 0
         });
         const mutex = arbitrateVsmInvalidationMutex(
           batch.heavyEvent,
           vsmEnabled && generation.fullInvalidate && !generation.resized,
-          world.vsmInitialConverged
+          // Structural shadow-route transitions cannot defer invalidation
+          // while a new producer is admitted over old clean descriptors.
+          world.vsmInitialConverged && !generation.impostorShadowRouteChanged
         );
         batch.heavyEvent = mutex.nextHeavyEvent;
         let effectiveGeneration = generation;

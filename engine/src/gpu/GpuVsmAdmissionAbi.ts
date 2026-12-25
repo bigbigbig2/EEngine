@@ -23,9 +23,12 @@ export const VSM_RESIDENCY_INDIRECT = Object.freeze({
   byteLength: 64
 });
 
+/** Private work-only flag; never publish into page/meta flags. */
+export const VSM_WORK_FULL_UNIFIED = 1 << 8;
 export const VSM_PAGE_WORK_WORDS = 8;
 export const VSM_PAGE_WORK_HEADER_BYTES = 16;
 export const VSM_PAGE_WORK_WGSL = /* wgsl */ `
+const VSM_WORK_FULL_UNIFIED: u32 = ${VSM_WORK_FULL_UNIFIED}u;
 struct VsmPageWork {
   virtual_page: u32,
   slot: u32,

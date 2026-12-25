@@ -1,4 +1,5 @@
 import { VSM_PAGE_WORK_WGSL } from "./GpuVsmAdmissionAbi.js";
+import { VSM_PAGE_SIZE, VSM_BORDER } from "./GpuVsmProjectionAbi.js";
 
 /** Bounded frame-local source chunks; no persistent geometry cache. */
 export const VSM_SOURCE_VERTICES = 256;
@@ -209,6 +210,29 @@ export function planVsmSwRasterCapacity(
     layerStrideWords,
     bufferBytes: layers * swPageCapacity * pageTexels * 4
   });
+}
+
+/** One shared directional scratch plan for pre-HPB pairing and actual raster.
+ * A raster class contributes two cull bins, doubled in separated mode. */
+export const VSM_DIRECTIONAL_RASTER_MAX_BYTES = 48 * 1024 * 1024;
+export function planVsmDirectionalRasterScratch(
+  rasterClasses: readonly { readonly program: unknown; readonly frameInputs: { readonly byteLength: number } }[],
+  pageCapacity: number,
+  separated: boolean,
+  maxBytes: number,
+  limits: Pick<GPUSupportedLimits, "minUniformBufferOffsetAlignment" | "maxStorageBufferBindingSize">
+) {
+  const copies = separated ? 4 : 2;
+  const bins = rasterClasses.length * copies;
+  const statesBytes = Math.ceil((bins * 5) / 4) * 16 + 16;
+  const baseFixedBytes = statesBytes + Math.max(16, rasterClasses.length * 4) + 80 +
+    rasterClasses.reduce((bytes, route) => bytes + copies *
+      (16 + (route.program ? Math.max(16, route.frameInputs.byteLength) : 0)), 0);
+  const swFlushParamsBytes = limits.minUniformBufferOffsetAlignment * 4;
+  const swMaxBudget = Math.floor(Math.max(0, maxBytes - baseFixedBytes - swFlushParamsBytes - 8192) * 0.5);
+  const swPlan = planVsmSwRasterCapacity(pageCapacity, VSM_PAGE_SIZE, VSM_BORDER,
+    separated, swMaxBudget, limits.maxStorageBufferBindingSize);
+  return { statesBytes, baseFixedBytes, swFlushParamsBytes, swPlan };
 }
 
 export function vsmGeometryWgsl(vertexVectors: number, pageWords = 1): string {

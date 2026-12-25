@@ -251,9 +251,9 @@ export function vsmPageInvalidationNextFlagsCpu(
   return currentFlags >>> 0;
 }
 
-export function vsmPageCommitNextFlagsCpu(currentFlags: number, separateStaticDynamic: boolean): number {
-  const cleared = currentFlags & ~(6 | VSM_PAGE_FLAG_DYNAMIC_ONLY);
-  return (separateStaticDynamic ? cleared | VSM_PAGE_FLAG_STATIC_CACHED : cleared) >>> 0;
+export function vsmPageCommitNextFlagsCpu(currentFlags: number, separateStaticDynamic: boolean, fullUnified = false): number {
+  const cleared = currentFlags & ~(6 | VSM_PAGE_FLAG_DYNAMIC_ONLY | VSM_PAGE_FLAG_STATIC_CACHED);
+  return (separateStaticDynamic && !fullUnified ? cleared | VSM_PAGE_FLAG_STATIC_CACHED : cleared) >>> 0;
 }
 
 /**

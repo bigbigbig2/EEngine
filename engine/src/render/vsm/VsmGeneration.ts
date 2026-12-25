@@ -33,6 +33,7 @@ export interface VsmGenerationInput {
   readonly wpoDisableDistance?: number;
   readonly separateStaticDynamicCache?: boolean;
   readonly wpoOriginKey?: string;
+  readonly impostorShadowActive?: boolean;
 }
 export interface VsmGenerationState {
   readonly generation: number;
@@ -57,6 +58,8 @@ export interface VsmGenerationState {
   readonly invalidateMask: boolean;
   /** True when VSM WPO parameters/origin/mode changed and spatial coverage should refresh. */
   readonly wpoConfigChanged: boolean;
+  /** A real shadow-caster route change must not expose obsolete clean pairs. */
+  readonly impostorShadowRouteChanged?: boolean;
 }
 const REASONS: VsmInvalidationReason[] = [
   "initial",
@@ -193,7 +196,10 @@ export class VsmGeneration {
           level[0] !== previous.clipOriginExtent[i]?.[0] || level[1] !== previous.clipOriginExtent[i]?.[1]
       );
     const resized = previous !== null && (previous.width !== input.width || previous.height !== input.height);
+    const impostorShadowRouteChanged = previous !== null &&
+      Boolean(previous.impostorShadowActive) !== Boolean(input.impostorShadowActive);
     const fullInvalidate =
+      impostorShadowRouteChanged ||
       this.forced ||
       previous === null ||
       deviceChanged ||
@@ -210,7 +216,7 @@ export class VsmGeneration {
             ? "scene"
             : sunChanged || profileChanged || partitionChanged
               ? "sun"
-              : casterChanged || windInvalidation
+              : casterChanged || windInvalidation || impostorShadowRouteChanged
                 ? "caster-publication"
                 : pageQuantumChanged
                   ? "page-quantum"
@@ -248,7 +254,8 @@ export class VsmGeneration {
       temporalInvalidate: fullInvalidate || input.cameraCut || resized,
       pageQuantumChanged,
       resized,
-      wpoConfigChanged
+      wpoConfigChanged,
+      impostorShadowRouteChanged
     });
     this.pending = {
       state,

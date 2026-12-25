@@ -1,4 +1,5 @@
 import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_DIRECTIONAL_RASTER_MAX_BYTES } from "../../gpu/GpuVsmGeometryAbi.js";
 import { beginNativeRenderPass, beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { VSM_DEFAULT_SETTINGS } from "./VsmSettings.js";
 import {
@@ -402,7 +403,7 @@ export class VsmAtlasRasterPass {
             status: resolved.get(status) as GPUBuffer,
             workCapacity: data.workCapacity,
             pageCapacity,
-            maxBytes: 48 * 1024 * 1024,
+            maxBytes: VSM_DIRECTIONAL_RASTER_MAX_BYTES,
             mode,
             ...(this.swOmmBuffer !== null ? { swOmmBuffer: this.swOmmBuffer } : {})
           },

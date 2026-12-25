@@ -14,7 +14,7 @@ struct Constants {
   dimensions: vec4u, // pages, atlas axis, entries, submitted frame serial
   identity: vec4u, // projection epoch, namespace, coarse reserved slots, dirty page budget
   clips: array<vec4f, ${VSM_MAX_CLIP_LEVELS}>,
-  budget: vec4u, // max_triangle_incidences (0=unbounded), default_slot_tris, active_sun_slots (for single-pool composite pairing), 0
+  budget: vec4u, // max_triangle_incidences (0=unbounded), default_slot_tris, active_sun_slots, separated-bit31 | actual SW/mask pair capacity
 };
 struct Request {
   virtual_page: u32,
@@ -247,6 +247,59 @@ fn allocate(@builtin(global_invocation_id) id: vec3u) {
   metas[slot] = VsmMetaEntry(request.virtual_page, coordinate.y, constants.dimensions.w,
     flags, constants.control.x, slot, 0u, constants.dimensions.w);
   atomicStore(&content[1], 1u);
+}
+// Pair ownership is exact and independent of request membership: a clean
+// non-kept page is still sampled through coarse fallback / adjacent taps.
+fn live_comp_backlink(cs: u32) -> bool {
+  let cm = metas[cs];
+  if ((cm.flags & 137u) != 137u || cm.generation != constants.control.x ||
+      cm.owner != cs || cm.virtual_page >= constants.dimensions.z) {
+    return false;
+  }
+  let entry = pages[cm.virtual_page];
+  return vsm_page_is_current(entry, constants.control.x) &&
+    entry.mip == cm.mip && (entry.fallback_mip >> 16u) == cs + 1u;
+}
+fn clear_comp_backlink(cs: u32) {
+  let cm = metas[cs];
+  if (cm.virtual_page < constants.dimensions.z &&
+      (pages[cm.virtual_page].fallback_mip >> 16u) == cs + 1u) {
+    pages[cm.virtual_page].fallback_mip &= 0xffffu;
+    vsm_mark_descriptor(cm.virtual_page);
+  }
+  metas[cs].flags = 0u;
+}
+fn detach_work_comp(i: u32, comp_base: u32, comp_end: u32) {
+  let work = allocation.records[i];
+  let old_p1 = pages[work.virtual_page].fallback_mip >> 16u;
+  if (old_p1 != 0u) {
+    let cs = old_p1 - 1u;
+    if (cs >= comp_base && cs < comp_end && metas[cs].virtual_page == work.virtual_page &&
+        metas[cs].owner == cs) {
+      clear_comp_backlink(cs);
+    }
+    pages[work.virtual_page].fallback_mip &= 0xffffu;
+    vsm_mark_descriptor(work.virtual_page);
+  }
+  allocation.records[i].flags &= 0xffffu;
+}
+fn qualify_full_unified(i: u32, comp_base: u32, comp_end: u32) {
+  detach_work_comp(i, comp_base, comp_end);
+  let work = allocation.records[i];
+  // Rebuild both caster layers in the original slot. No partial cache can
+  // survive this path; future dynamic damage must request full rebuild.
+  allocation.records[i].flags = (work.flags & ~96u) | VSM_WORK_FULL_UNIFIED;
+  pages[work.virtual_page].flags &= ~96u;
+  metas[work.slot].flags &= ~96u;
+  vsm_mark_descriptor(work.virtual_page);
+}
+fn publish_comp_pair(i: u32, cs: u32) {
+  let work = allocation.records[i];
+  let vp = work.virtual_page;
+  metas[cs] = VsmMetaEntry(vp, pages[vp].mip, constants.dimensions.w,
+    137u, constants.control.x, cs, 0u, 0u);
+  pages[vp].fallback_mip = (pages[vp].fallback_mip & 0xffffu) | ((cs + 1u) << 16u);
+  allocation.records[i].flags = (work.flags & 0xffffu) | ((cs + 1u) << 16u);
 }
 // M3 6-tier dirty scheduling (2026-12-11, fixes s-redwall-gate@f15 24.87% coarse fallback):
 //   In scenes with large moving casters (e.g. gi-lab 4.16x4.16 m skylight shutter + movingBox with
@@ -565,62 +618,60 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
         }
       }
 
-      // Card H2 (VSM 2.0): On-demand paired composite_slot allocation inside the single physical pool
-      // when separated static/dynamic WPO caching is active (0 extra atlas texture, 1 slot for static pages).
-      let comp_base = constants.control.z;
-      let comp_end = constants.budget.z;
-      if (comp_end > comp_base) {
+      // R2.08: qualify exact work BEFORE HPB/scatter. Reserve every existing
+      // eligible pair first; never evict a later kept or clean sampled page.
+      // Monotone cursor over the physical pool gives O(kept + pool span)
+      // rather than rescanning or stealing live slots for each miss.
+      if ((constants.budget.w & 0x80000000u) != 0u) {
+        let comp_base = constants.control.z;
+        let comp_end = min(constants.budget.z, arrayLength(&metas));
+        let pair_limit = min(constants.budget.w & 0x7fffffffu, 1024u);
         for (var i = 0u; i < kept; i++) {
           let rec = allocation.records[i];
           let vp = rec.virtual_page;
+          if (i >= pair_limit || ((rec.flags & 32u) != 0u && (rec.flags & 64u) == 0u)) {
+            qualify_full_unified(i, comp_base, comp_end);
+            continue;
+          }
           let existing_p1 = pages[vp].fallback_mip >> 16u;
-          var comp_slot = VSM_INVALID_SLOT;
           if (existing_p1 != 0u) {
-            let cand = existing_p1 - 1u;
-            if (cand >= comp_base && cand < comp_end &&
-                metas[cand].virtual_page == vp &&
-                metas[cand].generation == constants.control.x &&
-                (metas[cand].flags & 9u) == 9u) {
-              comp_slot = cand;
+            let cs = existing_p1 - 1u;
+            if (cs >= comp_base && cs < comp_end && metas[cs].virtual_page == vp &&
+                live_comp_backlink(cs)) {
+              publish_comp_pair(i, cs);
+              continue;
             }
           }
-          if (comp_slot == VSM_INVALID_SLOT) {
-            var best_slot = comp_base;
-            var best_age = 0xffffffffu;
-            for (var cs = comp_base; cs < comp_end; cs++) {
-              let cm = metas[cs];
-              if ((cm.flags & 9u) != 9u || cm.generation != constants.control.x) {
-                best_slot = cs;
-                break;
-              }
-              if (cm.last_visited < best_age) {
-                best_age = cm.last_visited;
-                best_slot = cs;
-              }
-            }
-            let prev_meta = metas[best_slot];
-            if ((prev_meta.flags & 9u) == 9u && prev_meta.virtual_page < constants.dimensions.z &&
-                prev_meta.virtual_page != vp) {
-              let prev_vp = prev_meta.virtual_page;
-              if ((pages[prev_vp].fallback_mip >> 16u) == best_slot + 1u) {
-                pages[prev_vp].fallback_mip = pages[prev_vp].fallback_mip & 0xffffu;
-                vsm_mark_descriptor(prev_vp);
+          detach_work_comp(i, comp_base, comp_end);
+        }
+        var cursor = comp_base;
+        for (var i = 0u; i < kept; i++) {
+          let rec = allocation.records[i];
+          if ((rec.flags & VSM_WORK_FULL_UNIFIED) != 0u || (rec.flags >> 16u) != 0u) { continue; }
+          var available = VSM_INVALID_SLOT;
+          while (cursor < comp_end) {
+            let cs = cursor;
+            cursor++;
+            let cm = metas[cs];
+            if (cm.virtual_page < constants.dimensions.z) {
+              let entry = pages[cm.virtual_page];
+              // A retained in-flight pair OR any clean written page is live,
+              // even if that page isn't currently requested.
+              if (vsm_page_is_current(entry, constants.control.x) &&
+                  (entry.fallback_mip >> 16u) == cs + 1u &&
+                  ((entry.flags & 4u) != 0u || ((entry.flags & 6u) == 0u && entry.reserved_0 != 0u))) {
+                continue;
               }
             }
-            comp_slot = best_slot;
+            available = cs;
+            break;
           }
-          metas[comp_slot] = VsmMetaEntry(
-            vp,
-            pages[vp].mip,
-            constants.dimensions.w,
-            9u | 128u,
-            constants.control.x,
-            comp_slot,
-            0u,
-            0u
-          );
-          pages[vp].fallback_mip = (pages[vp].fallback_mip & 0xffffu) | ((comp_slot + 1u) << 16u);
-          allocation.records[i].flags = (rec.flags & 0xffffu) | ((comp_slot + 1u) << 16u);
+          if (available != VSM_INVALID_SLOT) {
+            clear_comp_backlink(available);
+            publish_comp_pair(i, available);
+          } else {
+            qualify_full_unified(i, comp_base, comp_end);
+          }
         }
       }
     }

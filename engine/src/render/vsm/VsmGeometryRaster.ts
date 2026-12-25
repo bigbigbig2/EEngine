@@ -8,13 +8,11 @@ import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPu
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import {
-  VSM_BORDER,
-  VSM_PAGE_SIZE,
   VSM_PROJECTION_CONSTANT_BYTES
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import {
   planVsmCompactGeometryChunks,
-  planVsmSwRasterCapacity,
+  planVsmDirectionalRasterScratch,
   VSM_ATTRIBUTE_OPAQUE_SW_BIT,
   type VsmSwRasterPlan
 } from "../../gpu/GpuVsmGeometryAbi.js";
@@ -340,31 +338,8 @@ export class VsmGeometryRaster {
     const alignment = device.limits.minUniformBufferOffsetAlignment;
     const maxGrid = device.limits.maxComputeWorkgroupsPerDimension;
     const gridStride = Math.min(maxGrid, 4096);
-    const statesBytes = Math.ceil((bins * 5) / 4) * 16 + 16;
-    const baseFixedBytes =
-      statesBytes +
-      Math.max(16, profile.flags.length * 4) +
-      80 +
-      profile.raster.reduce(
-        (bytes, _route, bin) =>
-          bytes +
-          16 +
-          (input.publication.rasterClasses[Math.floor((bin % baseBins) / 2)]!.program
-            ? Math.max(16, input.publication.rasterClasses[Math.floor((bin % baseBins) / 2)]!.frameInputs.byteLength)
-            : 0),
-        0
-      );
-    const swFlushParamsBytes = alignment * 4;
-    const swMaxBudget = Math.floor(
-      Math.max(0, input.maxBytes - baseFixedBytes - swFlushParamsBytes - 8192) * 0.5
-    );
-    const swPlan = planVsmSwRasterCapacity(
-      input.pageCapacity,
-      VSM_PAGE_SIZE,
-      VSM_BORDER,
-      mode === "separated",
-      swMaxBudget,
-      device.limits.maxStorageBufferBindingSize
+    const { statesBytes, baseFixedBytes, swFlushParamsBytes, swPlan } = planVsmDirectionalRasterScratch(
+      input.publication.rasterClasses, input.pageCapacity, mode === "separated", input.maxBytes, device.limits
     );
     this.swPlan = swPlan;
     const fixedBytes =

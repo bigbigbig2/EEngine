@@ -142,7 +142,10 @@ struct SwFlushVertex {
   if (record_index >= min(allocation.written, constants.control.w)) {
     return output;
   }
-  if (flush_params.w != 0u && record_index >= flush_params.y) {
+  // Static first-pass ALWAYS still clears overflow pages for HW. Dynamic
+  // overflow has no SW seed; ALWAYS must not erase the just-rendered static
+  // layer when exact full-unified work targets the original slot.
+  if ((flush_params.w != 0u || flush_params.x != 0u) && record_index >= flush_params.y) {
     return output;
   }
   // R2.08 sparse dynamic overlay: skip flushing dynamic composite slots for pages with 0 dynamic triangles.

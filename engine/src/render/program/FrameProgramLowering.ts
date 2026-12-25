@@ -784,7 +784,10 @@ function compileSceneGraph(
             contentVersion: casterInvalidation.contentVersion,
             frameSerial: bindings.vsmGeneration.frameSerial,
             frame: vsmFrame,
-            wpo: bindings.vsmWpo
+            wpo: bindings.vsmWpo,
+            materialPublication: bindings.runtime.nativeMaterials?.publication,
+            impostorShadowActive: Boolean(request.hasImpostors && owners.impostors !== undefined &&
+              bindings.runtime.instanceCount > 0)
           }))
         )
       );
