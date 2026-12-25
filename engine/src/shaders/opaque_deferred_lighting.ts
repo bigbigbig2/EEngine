@@ -739,19 +739,23 @@ fn main(
                   continue;
                 }
               }
-              let inv_d = inverseSqrt(max(dist2, 1.0e-12));
-              let center_d = dist2 * inv_d;
-              let l_dir = to_l * inv_d;
+              // Same sender/receiver arithmetic as LightDatabase get_point/spot_light_info.
+              let center_d = sqrt(dist2);
+              let l_dir = to_l / max(center_d, 1.0e-7);
               if (dot(mapped_normal, l_dir) <= 0.0) {
                 continue;
               }
-              var atten = light_sphere_distance_attenuation(center_d, l_rad, l_dist);
+              let inc_rad = l_rad / max(center_d, max(l_rad, 1.0e-2));
+              var inc_col: vec3f;
               if (kind == 1u) {
                 let ang_cos = dot(l_dir, -ld.dir_cone.xyz);
-                let sin_r = l_rad / max(center_d, max(l_rad, 1.0e-2));
-                atten *= light_get_sphere_spot_attenuation(ld.dir_cone.w, bitcast<f32>(ld.info.w), ang_cos, sin_r);
+                let spot_attenuation = light_get_sphere_spot_attenuation(ld.dir_cone.w, bitcast<f32>(ld.info.w), ang_cos, inc_rad);
+                if (!(spot_attenuation > 0.0)) { continue; }
+                inc_col = ld.col_rad.xyz * spot_attenuation;
+                inc_col *= light_sphere_distance_attenuation(center_d, l_rad, l_dist);
+              } else {
+                inc_col = ld.col_rad.xyz * light_sphere_distance_attenuation(center_d, l_rad, l_dist);
               }
-              let inc_col = ld.col_rad.xyz * atten;
               if (!any(inc_col != vec3f(0.0))) {
                 continue;
               }${localContactShadows ? `
@@ -766,7 +770,6 @@ fn main(
                 }
               }` : ""}
               let vis_col = inc_col * native_light_visibility(shadow, native_micro_aperture(dot(mapped_normal, l_dir), occ_vis));
-              let inc_rad = l_rad / max(center_d, max(l_rad, 1.0e-2));
               accumulate_fast_punctual(l_dir, vis_col, inc_rad, mapped_normal, view_dir, diffuse, f0, roughness, base_alpha, ms_comp, no_v,eon,&total);
             }
           } else {

@@ -200,8 +200,17 @@ export function nativeLocalLighting(
     ? "  var ltc_ctx: LtcPixelContext;\n  ltc_ctx.flags_coat_f = 0u;"
     : "";
 
-  const deferredRectPhase1 = includeRectLights
-    ? `  if (kind == 2u) {
+  // Rect Direct has one light record and one nearest emitting point. Keeping
+  // its full LTC/closure state out of the punctual branch removes overlapping
+  // temporaries; visibility and both finite support checks retain the exact
+  // canonical arithmetic and light/receiver provenance.
+  const deferredRectAccumulator = includeRectLights ? /* wgsl */ `
+fn native_local_accumulate_rect(
+  tuple:u32,slot:u32,pixel_u:vec2u,rt2:vec2u,local_s1:ClosureSlab1Load,
+  world_pos:vec3f,mapped_normal:vec3f,view_dir:vec3f,
+  fast_surf:ptr<function,NativeFastLocalSurface>,extended:bool,
+  surf_ext:ptr<function,DeferredLocalSurfaceUnpacked>,ext_ready:ptr<function,u32>,
+  ltc_ctx:ptr<function,LtcPixelContext>,reflected:ptr<function,ReflectedLight>) {
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     if (!any(source.color != vec3f(0.0))) {
       return;
@@ -239,20 +248,16 @@ export function nativeLocalLighting(
     if (source.distance > 0.0 && source.distance < 1.0e18 && dist2 >= source.distance * source.distance) {
       return;
     }
-    light_flags = source.flags;
-    light_shadow_id = source.shadow_id;
-    light_pos = source.position;
-  } else `
-    : `  if (kind == 2u) {
-    return;
-  }
-  `;
-
-  const deferredRectPhase2 = includeRectLights
-    ? `  if (kind == 2u) {
+    let light_flags = source.flags;
+    let light_shadow_id = source.shadow_id;
+    let light_pos = source.position;
+    var shadow = 1.0;
+    ${localContactEval}
+    ${localShadowEval}
+    if (shadow <= 0.0) { return; }
+    native_ensure_fast_surface(pixel_u, mapped_normal, view_dir, fast_surf);
     if (closure_slab1_independent_kind(local_s1)!=0u) {
       ensure_direct_extended_surface(pixel_u,rt2,local_s1,surf_ext,ext_ready);
-      let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
       if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u)!=0u) { return; }
       let xi=authored_light_sample_xi(pixel_u,shading_view.frame_index,tuple);
       let sample = authored_rect_sample_incident(&node,slot,source,world_pos,xi);
@@ -267,15 +272,6 @@ export function nativeLocalLighting(
         *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), (*surf_ext).material);
       }
     }
-    let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-    let to_point = world_pos - source.position;
-    let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
-    let ry = max(dot(source.up_half, source.up_half), 1.0e-8);
-    let u = clamp(dot(to_point, source.right_half) / rx, -1.0, 1.0);
-    let v = clamp(dot(to_point, source.up_half) / ry, -1.0, 1.0);
-    let closest = source.position + source.right_half * u + source.up_half * v;
-    let to_closest_vec = closest - world_pos;
-    let dist2 = dot(to_closest_vec, to_closest_vec);
     let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
     var range_window = 1.0;
     if (source.distance > 0.0 && source.distance < 1.0e18) {
@@ -291,7 +287,7 @@ export function nativeLocalLighting(
 
     let d_center = source.position - world_pos;
     let behind = dot(d_center, cross(source.right_half, source.up_half)) < 0.0;
-    let base_above = (dot(d_center, mapped_normal) + abs(dot(source.right_half, mapped_normal)) + abs(dot(source.up_half, mapped_normal))) > 0.0;
+    let base_above = max_z_n > 0.0;
     let has_coat_ctx = ltc_ctx_has_coat(ctx);
     if (!base_above && (!has_coat_ctx || ltc_ctx_same_coat_normal(ctx))) {
       return;
@@ -337,8 +333,8 @@ export function nativeLocalLighting(
       (*reflected).diffuse += total_diff;
       (*reflected).specular += total_spec;
     }
-  } else `
-    : "";
+}
+` : "";
 
   const fastSurfaceWgsl = /* wgsl */ `
 // Compact pixel surface cache (base+EON, vs ~70-float StandardMaterial) loaded ONCE lazily
@@ -532,6 +528,7 @@ fn ensure_direct_extended_surface(pixel_u:vec2u,rt2:vec2u,s1:ClosureSlab1Load,
   }
 }
 
+${deferredRectAccumulator}
 fn native_local_accumulate(
   tuple: u32,
   pixel_u: vec2u,
@@ -548,11 +545,15 @@ fn native_local_accumulate(
 ) {
   let slot = tuple & 0xffffffu;
   let kind = tuple >> 24u;
+  if (kind == 2u) {
+    ${includeRectLights ? "native_local_accumulate_rect(tuple,slot,pixel_u,rt2,local_s1,world_pos,mapped_normal,view_dir,fast_surf,extended,surf_ext,ext_ready,ltc_ctx,reflected);" : ""}
+    return;
+  }
   var light_flags = 0u;
   var light_shadow_id = 0u;
   var light_pos = vec3f(0.0);
   var inc_punctual: GpuPrimitiveTypeTable;
-${deferredRectPhase1}{
+  {
     if (kind == 0u) {
       let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
       light_flags = source.flags;
@@ -590,7 +591,7 @@ ${deferredRectPhase1}{
   }
   native_ensure_fast_surface(pixel_u, mapped_normal, view_dir, fast_surf);
 
-${deferredRectPhase2}{
+  {
     inc_punctual.color *= native_light_visibility(shadow, native_micro_aperture(dot(mapped_normal, inc_punctual.direction), (*fast_surf).occ_vis));
     if (!extended) {
       re_direct_standard_fast(inc_punctual, mapped_normal, view_dir, *fast_surf, reflected);

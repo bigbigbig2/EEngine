@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {opaqueDeferredLocalLightWgsl,opaqueDeferredLocalLightExtWgsl} from '../../.test-dist/shaders/opaque_deferred_lighting.js';
 const p={physicalSun:false,sunShadows:false,clouds:false,globalIllumination:false,localLights:true,localShadows:false,localContactShadows:false,hasRectAreaLights:true,ambientOcclusion:'off',reflections:'off',hasCoat:true};
 test('R3.04 generic Direct uses one actual route payload and reuses already decoded base LTC and canopy',()=>{
- const s=opaqueDeferredLocalLightWgsl(p); const a=s.slice(s.indexOf('fn native_local_accumulate('),s.indexOf('fn shade_standard_material_direct('));
+ const s=opaqueDeferredLocalLightWgsl(p); const a=s.slice(s.indexOf('fn native_local_accumulate_rect('),s.indexOf('fn shade_standard_material_direct('));
  const b=s.slice(s.indexOf('fn shade_standard_material_direct('),s.indexOf('// Group 0: Split Unified MRT'));
  assert.match(a,/if \(!extended\) \{\s*\*ltc_ctx = ltc_prepare_base_pixel\(mapped_normal,view_dir,\(\*fast_surf\).roughness,\(\*fast_surf\).f0\);\s*\} else \{\s*ensure_direct_extended_surface/);
  assert.equal((b.match(/let route = deferred_local_load_route\(/g)||[]).length,1);
@@ -14,7 +14,7 @@ test('R3.04 generic Direct uses one actual route payload and reuses already deco
  const term=opaqueDeferredLocalLightWgsl({...p,lightingTerms:true});assert.match(term,/let can_terms = local_sample.a/);
  const ext=opaqueDeferredLocalLightExtWgsl({...p,hasRectAreaLights:false});assert.match(ext,/NativeLocalClosureRoute\(true,closure_pool_load_slab1\(pixel_u\)\)/);
 });
-import {opaqueDeferredLocalRectFastWgsl} from '../../.test-dist/shaders/opaque_deferred_lighting.js';
+import {opaqueDeferredLocalRectFastWgsl,opaqueDeferredLocalLightFastWgsl} from '../../.test-dist/shaders/opaque_deferred_lighting.js';
 test('R3.04 Rect Fast emits exactly one real receiver classification and disjoint exact ext masks',()=>{
  const fast=opaqueDeferredLocalRectFastWgsl(p);
  const base=fast.slice(fast.indexOf('fn native_local_accumulate_base('),fast.indexOf('// Group 0: Split Unified MRT'));
@@ -30,4 +30,17 @@ test('R3.04 Rect Fast emits exactly one real receiver classification and disjoin
  assert.match(ext,/NativeLocalClosureRoute\(true,closure_pool_load_slab1\(pixel_u\)\)/);
  assert.match(ext,/closure_mask_has_bit\(local_ext_tiles\[base\+1u\],local_ext_tiles\[base\+2u\],bit\)/);
  assert.match(ext,/ltc_prepare_pixel/);
+});
+
+test('R3.04 Rect geometry retains the same record and nearest physical support across visibility and LTC',()=>{
+ const s=opaqueDeferredLocalLightWgsl(p);
+ const r=s.slice(s.indexOf('fn native_local_accumulate_rect('),s.indexOf('fn native_local_accumulate('));
+ assert.equal((r.match(/let source = /g)||[]).length,1);
+ assert.equal((r.match(/let dist2 = dot\(to_closest_vec, to_closest_vec\)/g)||[]).length,1);
+ assert.match(r,/let base_above = max_z_n > 0.0/);
+ assert.match(r,/if \(shadow <= 0.0\) \{ return; \}/);
+ const fast=opaqueDeferredLocalLightFastWgsl(false,false);
+ assert.match(fast,/let center_d = sqrt\(dist2\)/);
+ assert.match(fast,/let l_dir = to_l \/ max\(center_d, 1.0e-7\)/);
+ assert.match(fast,/inc_col = ld.col_rad.xyz \* spot_attenuation;\s*inc_col \*= light_sphere_distance_attenuation/);
 });

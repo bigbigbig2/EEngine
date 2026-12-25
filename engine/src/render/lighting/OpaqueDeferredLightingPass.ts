@@ -3926,9 +3926,11 @@ export class OpaqueDeferredLightingPass {
           ? this.getReadyLocalFastOrKickAsync(localProfile.localShadows, localProfile.localContactShadows, rectProfile)
           : null;
         const compiledLocalExt = useFastDirect ? this.getReadyLocalExtOrKickAsync(localProfile) : null;
-        const genericDirect = this.getReadyLocalOrKickAsync(localProfile);
+        const needsLocalWave = frame.consumeLocalClosureWaves !== undefined;
+        const genericDirect = (needsLocalWave || !useFastDirect || compiledLocalFast === null || compiledLocalExt === null)
+          ? this.getReadyLocalOrKickAsync(localProfile) : null;
         const canRunFast = useFastDirect && compiledLocalFast !== null && compiledLocalExt !== null &&
-          (!hasRectLights || genericDirect?.wavePipeline !== undefined);
+          (!needsLocalWave || genericDirect?.wavePipeline !== undefined);
         const compiledLocal = canRunFast ? null : genericDirect;
         const compiledLocalVsmMask = localProfile.localShadows
           ? this.getReadyLocalVsmMaskOrKickAsync()
@@ -4052,8 +4054,7 @@ export class OpaqueDeferredLightingPass {
             pass.dispatchWorkgroups(groupsX, groupsY);
           }
           if (canRunFast && extRes !== null) {
-            const waveLocalReady = this.getReadyLocalOrKickAsync(localProfile)?.wavePipeline !== undefined;
-            const fastClosureCtrl = waveLocalReady ? closureCtrlBuffer : this.ensureDummyClosureCtrlBuffer();
+            // The actual closure publication is required even for a cold Punctual Fast frame.
             const fastG0 = this.bindGroups.create(this.device, {
               layout: compiledLocalFast!.layouts[0]!,
               entries: [
@@ -4067,7 +4068,7 @@ export class OpaqueDeferredLightingPass {
                 ...(visRes !== null ? [{ binding: 8, resource: { buffer: visRes.visOutBuffer } }] : []),
                 { binding: 9, resource: { buffer: extRes.tilesBuffer } },
                 { binding: 10, resource: { buffer: extRes.indirectBuffer } },
-                { binding: 11, resource: { buffer: fastClosureCtrl } }
+                { binding: 11, resource: { buffer: closureCtrlBuffer } }
               ]
             });
             const fastG1 = this.bindGroups.create(this.device, {
@@ -4143,7 +4144,7 @@ export class OpaqueDeferredLightingPass {
           pass.end();
         }
       }
-      if (!useMegaLightsV2 && waveLocal === undefined) {
+      if (!useMegaLightsV2 && waveLocal === undefined && frame.consumeLocalClosureWaves !== undefined) {
         const compiledWaveLocal = this.getReadyLocalOrKickAsync(localProfile);
         if (compiledWaveLocal !== null && compiledWaveLocal.wavePipeline !== undefined) {
           const visBuf =
