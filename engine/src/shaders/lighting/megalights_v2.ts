@@ -92,6 +92,7 @@ export interface LocalLightRoutingDemand {
   readonly hasLocalShadows: boolean;
   readonly hasTransmissiveShadowCasters?: boolean;
   readonly hasIndependentSourceClosures?: boolean;
+  readonly hasAuthoredSourceRadiometry?: boolean;
 }
 
 /**
@@ -104,6 +105,7 @@ export function selectLocalLightRouting(demand: LocalLightRoutingDemand): LocalL
   }
   if (
     demand.hasIndependentSourceClosures ||
+    demand.hasAuthoredSourceRadiometry ||
     demand.hasShadowedRectAreaLights ||
     (demand.hasLocalShadows && demand.localLightCount > LOCAL_LIGHT_DIRECT_MAX_SHADOWED) ||
     demand.localLightCount > LOCAL_LIGHT_DIRECT_MAX_TOTAL
@@ -2190,18 +2192,18 @@ fn main(
         var inc: GpuPrimitiveTypeTable;
         if (kind == 0u) {
           let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-          casts_shadow = (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u || (independent && (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u);
+          smooth_punctual=s.quadratic_smooth>0.0;
+          casts_shadow = (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u || ((independent||smooth_punctual) && (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u);
           light_shid = s.shadow_id;
           l_pos = s.position;
-          smooth_punctual=s.quadratic_smooth>0.0;
           l_rad=select(max(s.radius,0.02),s.radius,smooth_punctual||independent);l_cutoff=s.distance;l_color_positive=any(s.color>vec3f(0.0));
           inc = get_point_light_info(s, world_pos);
         } else {
           let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-          casts_shadow = (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u || (independent && (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u);
+          smooth_punctual=s.quadratic_smooth>0.0;
+          casts_shadow = (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u || ((independent||smooth_punctual) && (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u);
           light_shid = s.shadow_id;
           l_pos = s.position;
-          smooth_punctual=s.quadratic_smooth>0.0;
           l_rad=select(max(s.radius,0.02),s.radius,smooth_punctual||independent);l_cutoff=s.distance;l_color_positive=any(s.color>vec3f(0.0));
           inc = get_spot_light_info(s, world_pos);
         }

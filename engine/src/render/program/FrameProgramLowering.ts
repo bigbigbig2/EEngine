@@ -209,7 +209,8 @@ function compileSceneGraph(
         localLightCount: lights.activeLocalLightIds.length,
         hasDirectionalLights: lights.directionalLights.count > 0,
         hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights,
-        hasLocalShadows: Boolean(frame.localVsm?.active)
+        hasLocalShadows: Boolean(frame.localVsm?.active),
+        hasAuthoredSourceRadiometry: lights.hasAuthoredSourceRadiometry
       }) === "megaLightsV2";
   };
   const nativeFrame = bind("native-surface-frame", (bindings) => ({ bindings }));
@@ -2434,6 +2435,8 @@ function compileSceneGraph(
           hasActiveLocalContactShadows: false,
           hasIndependentSourceClosures: frame.runtime.nativeMaterials?.hasDeferredIndependent === true,
           independentSourceShadowsRequired: frame.independentSourceShadowsRequired,
+          hasAuthoredSourceRadiometry: frame.view.environment.lights.hasAuthoredSourceRadiometry,
+          authoredSourceShadowsRequired: frame.authoredSourceShadowsRequired,
           hasShadowedRectAreaLights: frame.view.environment.lights.hasShadowedRectAreaLights,
           hasUnshadowedRectAreaLights: frame.view.environment.lights.hasUnshadowedRectAreaLights,
           hasPunctualLocalLights: frame.view.environment.lights.hasPunctualLocalLights,

@@ -204,6 +204,8 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveLocalContactShadows?: boolean;
   readonly hasShadowedRectAreaLights?: boolean;
   readonly hasIndependentSourceClosures?: boolean;
+  readonly hasAuthoredSourceRadiometry?: boolean;
+  readonly authoredSourceShadowsRequired?: boolean;
   readonly independentSourceShadowsRequired?: boolean;
   readonly hasUnshadowedRectAreaLights?: boolean;
   readonly hasPunctualLocalLights?: boolean;
@@ -3349,6 +3351,8 @@ export class NativeSurface {
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
         hasShadowedRectAreaLights: resolve?.hasShadowedRectAreaLights,
         hasIndependentSourceClosures: resolve?.hasIndependentSourceClosures,
+        hasAuthoredSourceRadiometry: resolve?.hasAuthoredSourceRadiometry,
+        authoredSourceShadowsRequired: resolve?.authoredSourceShadowsRequired,
         independentSourceShadowsRequired: resolve?.independentSourceShadowsRequired,
         hasUnshadowedRectAreaLights: resolve?.hasUnshadowedRectAreaLights,
         hasPunctualLocalLights: resolve?.hasPunctualLocalLights,

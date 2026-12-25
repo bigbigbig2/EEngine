@@ -45,3 +45,17 @@ test("R3 real independent first-winner glossy normal and exact sampled source sh
  assert.match(det,/if independent \{ inc = sample_finite_point_incident\(s,world_pos,vec2f\(0.5\)\)/);
  assert.match(det,/if cl.independent_kind != 0u \{[\s\S]*?authored_independent_directional/);
 });
+
+// A real authored light source is independent of the receiving material closure.
+test("R3 actual authored emitter routes ordinary receiver through sampled local product",()=>{
+  const ordinary={localLightCount:1,hasDirectionalLights:false,hasShadowedRectAreaLights:false,hasLocalShadows:false,hasIndependentSourceClosures:false};
+  assert.equal(selectLocalLightRouting(ordinary),"direct");
+  assert.equal(selectLocalLightRouting({...ordinary,hasAuthoredSourceRadiometry:true}),"megaLightsV2");
+  assert.equal(selectLocalLightRouting({...ordinary,hasAuthoredSourceRadiometry:true,localLightCount:0}),"none");
+  assert.equal(selectLocalLightRouting({...ordinary,hasAuthoredSourceRadiometry:true,localLightCount:0,hasDirectionalLights:true}),"direct");
+  for(const compact of [false,true]){
+    const ray=megaLightsV2StochRayGenWgsl(compact);
+    assert.equal((ray.match(/\(independent\|\|smooth_punctual\) && \(s.flags & 8u\)/g)||[]).length,2,"Smooth point and spot use actual source cast-shadow even without slot");
+    assert.match(ray,/!smooth_punctual && !independent && local_vsm_on/);
+  }
+});

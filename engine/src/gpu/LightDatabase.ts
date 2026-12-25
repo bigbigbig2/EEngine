@@ -876,9 +876,12 @@ export class GPULightCollection {
   private activeShadowedRectAreaCount = 0;
   private activeUnshadowedRectAreaCount = 0;
   private shadowedAuthoredRadiometry = false;
+  private authoredSourceRadiometry = false;
   private shadowedLocalSources = false;
   get hasShadowedLocalSources(): boolean { return this.shadowedLocalSources; }
   get hasShadowedAuthoredRadiometry(): boolean { return this.shadowedAuthoredRadiometry; }
+  /** True only for admitted local sources requiring actual source sampling. */
+  get hasAuthoredSourceRadiometry(): boolean { return this.authoredSourceRadiometry; }
   private readonly publishingCommands = new WeakSet<GPUCommandContext>();
   get publicationRevision(): number {
     return this.lightingRevision;
@@ -1015,6 +1018,7 @@ export class GPULightCollection {
     const previousShadowedRectAreaCount = this.activeShadowedRectAreaCount;
     const previousUnshadowedRectAreaCount = this.activeUnshadowedRectAreaCount;
     const previousShadowedAuthoredRadiometry = this.shadowedAuthoredRadiometry;
+    const previousAuthoredSourceRadiometry = this.authoredSourceRadiometry;
     const previousShadowedLocalSources = this.shadowedLocalSources;
     const previousSourceVersion = this.lastSourceVersion;
     const previousCounts = [
@@ -1035,6 +1039,7 @@ export class GPULightCollection {
         this.activeShadowedRectAreaCount = previousShadowedRectAreaCount;
         this.activeUnshadowedRectAreaCount = previousUnshadowedRectAreaCount;
         this.shadowedAuthoredRadiometry = previousShadowedAuthoredRadiometry;
+        this.authoredSourceRadiometry = previousAuthoredSourceRadiometry;
         this.shadowedLocalSources = previousShadowedLocalSources;
         this.lastSourceVersion = previousSourceVersion;
         [
@@ -1066,6 +1071,7 @@ export class GPULightCollection {
     let shadowedRectAreaCount = 0;
     let shadowedLocalSources=false;
     let shadowedAuthoredRadiometry=false;
+    let authoredSourceRadiometry=false;
     const pointIdentities: number[] = [];
     const spotIdentities: number[] = [];
     const rectIdentities: number[] = [];
@@ -1087,6 +1093,7 @@ export class GPULightCollection {
         pointTable.set(slot, record);
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
           activePointIds.push(localLightId(slot, 0));
+          authoredSourceRadiometry ||= record.quadratic_smooth>0;
           shadowedLocalSources ||= light.casts_shadow;
           shadowedAuthoredRadiometry ||= light.casts_shadow && record.quadratic_smooth>0;
         }
@@ -1100,6 +1107,7 @@ export class GPULightCollection {
         spotTable.set(slot, record);
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
           activeSpotIds.push(localLightId(slot, 1));
+          authoredSourceRadiometry ||= record.quadratic_smooth>0;
           shadowedLocalSources ||= light.casts_shadow;
           shadowedAuthoredRadiometry ||= light.casts_shadow && record.quadratic_smooth>0;
         }
@@ -1119,6 +1127,7 @@ export class GPULightCollection {
         rectAreaTable.set(slot, record);
         if (hasRadiance) {
           activeRectAreaIds.push(localLightId(slot, 2));
+          authoredSourceRadiometry ||= record.quadratic_smooth>0 || authored!==undefined;
           shadowedLocalSources ||= light.casts_shadow;
           shadowedAuthoredRadiometry ||= light.casts_shadow && (record.quadratic_smooth>0 || authored!==undefined);
           if ((record.flags & LIGHT_FLAG_CASTS_SHADOW) !== 0) {
@@ -1144,6 +1153,7 @@ export class GPULightCollection {
     }
     this.activeLocalIds = nextActiveIds;
     this.shadowedAuthoredRadiometry = shadowedAuthoredRadiometry;
+    this.authoredSourceRadiometry = authoredSourceRadiometry;
     this.shadowedLocalSources = shadowedLocalSources;
     this.activeShadowedRectAreaCount = shadowedRectAreaCount;
     this.activeUnshadowedRectAreaCount = activeRectAreaIds.length - shadowedRectAreaCount;

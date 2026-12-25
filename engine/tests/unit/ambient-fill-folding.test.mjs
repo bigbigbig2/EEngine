@@ -434,3 +434,15 @@ test("every actual physical light property notifies the original SceneLights own
  for(const name of ['width','height','distance','twoSided','areaRole'])assert.ok(Object.keys(rect).includes(name),name+' is own enumerable as before');
  const copied=new PointLight();copied.copy(point);assert.notEqual(copied.color,point.color);assert.deepEqual([copied.color.r,copied.radius,copied.distance,copied.near_clip_distance,copied.casts_shadow],[point.color.r,point.radius,point.distance,point.near_clip_distance,point.casts_shadow]);
 });
+
+test("R3 admitted source radiometry routing uses the actual transactional typed light publication",()=>{
+  const {graphics,command}=createFakeGraphics(),scene=new Scene();
+  const rect=new RectAreaLight();rect.intensity=10;rect.casts_shadow=false;scene.add(rect);
+  const owner=new GPULightCollection(graphics,scene.lights);
+  owner.build(command);assert.equal(owner.hasAuthoredSourceRadiometry,false);
+  setInternalLightRadiometry(rect,{kind:"quadratic-smooth",smooth:1});
+  owner.build(command);assert.equal(owner.hasAuthoredSourceRadiometry,true);assert.equal(owner.hasShadowedAuthoredRadiometry,false);
+  rect.casts_shadow=true;owner.build(command);assert.equal(owner.hasShadowedAuthoredRadiometry,true);
+  rect.intensity=0;owner.build(command);assert.equal(owner.hasAuthoredSourceRadiometry,false);assert.equal(owner.hasShadowedAuthoredRadiometry,false);
+  owner.destroy();
+});

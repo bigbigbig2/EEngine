@@ -548,16 +548,13 @@ export class Renderer {
       hasShadowedRectAreaLights: localLightDemand.hasShadowedRectAreaLights,
       hasLocalShadows: localLightDemand.localShadowCasters,
       hasTransmissiveShadowCasters: hasTransmissiveLocalShadows,
-      hasIndependentSourceClosures: localLightDemand.hasIndependentSourceClosures
+      hasIndependentSourceClosures: localLightDemand.hasIndependentSourceClosures,
+      hasAuthoredSourceRadiometry: localLightDemand.hasAuthoredSourceRadiometry
     });
     if (!bootstrap && lit && rawLocalLightDemand.authoredRadiometry) {
-      // Require a route stable even if Local VSM is not yet ready; the ordinary
-      // deterministic branch has no authored sample evaluator.
-      const stableMega = localLightRouting === "megaLightsV2" &&
-        (localLightDemand.hasIndependentSourceClosures || localLightDemand.hasShadowedRectAreaLights || selectLocalLightRouting({
-          localLightCount: localLightDemand.localLightCount, hasDirectionalLights: localLightDemand.hasDirectionalLights,
-          hasShadowedRectAreaLights: false, hasLocalShadows: false
-        }) === "megaLightsV2");
+      // Source radiometry requires the true sampled emitter even when there
+      // is only one admitted light or no Local VSM slot yet.
+      const stableMega = localLightRouting === "megaLightsV2" && localLightDemand.hasAuthoredSourceRadiometry;
       const demand = {
         opaqueLocal: native.hasOpaqueLit ? (stableMega ? "megaLightsV2" as const : "direct" as const) : "none" as const,
         forwardOrTransparency: hasOit || hasSeparateTranslucency,
@@ -569,7 +566,7 @@ export class Renderer {
       localLightRouting === "none"
         ? `none-${Number(localLightDemand.hasAmbientFill)}`
         : localLightRouting === "megaLightsV2"
-          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}-${Number(localLightDemand.hasPunctualLocalLights)}-${localLightDemand.activeShadowedRectAreaLightCount}-${Number(hasTransmissiveLocalShadows)}-${Number(localLightDemand.hasAmbientFill)}-${Number(localLightDemand.hasIndependentSourceClosures)}`
+          ? `megaV2-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasShadowedRectAreaLights)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}-${Number(localLightDemand.hasPunctualLocalLights)}-${localLightDemand.activeShadowedRectAreaLightCount}-${Number(hasTransmissiveLocalShadows)}-${Number(localLightDemand.hasAmbientFill)}-${Number(localLightDemand.hasIndependentSourceClosures)}-${Number(localLightDemand.hasAuthoredSourceRadiometry)}-${Number(localLightDemand.authoredSourceShadowsRequired)}`
           : `direct-${Number(localLightDemand.localShadowCasters)}-${Number(localLightDemand.hasUnshadowedRectAreaLights)}-${Number(localLightDemand.hasAmbientFill)}`;
     const hasGroundCover =
       !bootstrap &&
@@ -638,6 +635,7 @@ export class Renderer {
             localLightDemand.hasShadowedRectAreaLights ||
             hasTransmissiveLocalShadows ||
             (localLightDemand.hasIndependentSourceClosures && rawLocalLightDemand.localSourceShadowCasters) ||
+            localLightDemand.authoredSourceShadowsRequired ||
             localLightDemand.localLightCount > 8));
       // LPT scheduling: enqueue the heaviest PSOs first so they never form a long tail at the end of the worker queue.
       if (hasRefractiveTransmission) {
@@ -980,6 +978,8 @@ export class Renderer {
     readonly activeShadowedRectAreaLightCount: number;
     readonly hasDirectionalLights: boolean;
     readonly hasAmbientFill: boolean;
+    readonly hasAuthoredSourceRadiometry: boolean;
+    readonly authoredSourceShadowsRequired: boolean;
     readonly authoredRadiometry?: readonly import("../../light/Light.js").Light[];
   } {
     let localLightCount = 0;
@@ -993,7 +993,6 @@ export class Renderer {
     const hasAmbientFill = false;
     let authoredRadiometry: import("../../light/Light.js").Light[] | undefined;
     for (const light of scene.lights.elements) {
-      if (internalQuadraticSmooth(light)>0 || internalAuthoredDirectionalEmitter(light)) (authoredRadiometry ??= []).push(light);
       if ((light as DirectionalLight).isDirectionalLight) {
         hasDirectionalLights = true;
         continue;
@@ -1006,6 +1005,12 @@ export class Renderer {
         (Number(col[0] ?? 0) > 0 || Number(col[1] ?? 0) > 0 || Number(col[2] ?? 0) > 0);
       const rectLight = light as import("../../light/RectAreaLight.js").RectAreaLight;
       const isRect = Boolean(rectLight.isRectAreaLight);
+      const isPunctual =
+        Boolean((light as import("../../light/PointLight.js").PointLight).isPointLight) ||
+        Boolean((light as import("../../light/SpotLight.js").SpotLight).isSpotLight);
+      if (hasRadiance && (isRect || isPunctual) && (internalQuadraticSmooth(light)>0 || internalAuthoredDirectionalEmitter(light))) {
+        (authoredRadiometry ??= []).push(light);
+      }
       if (isRect) {
         if (!hasRadiance) {
           continue;
@@ -1020,9 +1025,6 @@ export class Renderer {
         }
         continue;
       }
-      const isPunctual =
-        Boolean((light as import("../../light/PointLight.js").PointLight).isPointLight) ||
-        Boolean((light as import("../../light/SpotLight.js").SpotLight).isSpotLight);
       if (isPunctual && hasRadiance) {
         localLightCount++;
         hasPunctualLocalLights = true;
@@ -1043,6 +1045,8 @@ export class Renderer {
       activeShadowedRectAreaLightCount,
       hasDirectionalLights,
       hasAmbientFill,
+      hasAuthoredSourceRadiometry: !!authoredRadiometry?.length,
+      authoredSourceShadowsRequired: this._shadowVisibilityEnabled && (authoredRadiometry?.some(light => light.casts_shadow) ?? false),
       ...(authoredRadiometry ? {authoredRadiometry} : {})
     };
   }
@@ -5959,6 +5963,7 @@ export class Renderer {
         ((world.physical !== null && sunPe.solarEnabled && sunPe.sunDirectionWorld[1]! > -0.15) ||
           environment.lights.hasShadowedRectAreaLights ||
           (runtime.nativeMaterials!.hasDeferredIndependent && environment.lights.hasShadowedLocalSources) ||
+          environment.lights.hasShadowedAuthoredRadiometry ||
           environment.lights.activeLocalLightIds.length > 8);
       const reflectionsWantWorldQuery = !bootstrapShading && reflectionEnabled && hasLit;
       const worldQueryDemand: WorldSceneQueryDemand = {
@@ -7389,6 +7394,7 @@ export class Renderer {
         vsmWpo,
         localVsm: localVsmPlan,
         independentSourceShadowsRequired: this._shadowVisibilityEnabled && runtime.nativeMaterials!.hasDeferredIndependent && environment.lights.hasShadowedLocalSources,
+        authoredSourceShadowsRequired: this._shadowVisibilityEnabled && environment.lights.hasShadowedAuthoredRadiometry,
         localVsmOwner: this._localVsmPass,
         localVsmCamera: {
           inverseViewProjection: view.gpu_camera_state.view_projection_matrix_inverse,
@@ -7524,7 +7530,7 @@ export class Renderer {
         const lights = environment.lights;
         if (actualDeferred && (lights.activeLocalLightIds.length > 0 || lights.directionalLights.count > 0)) {
           demand.localLights = ["surface"];
-          if (worldQueryDemand.shadows && selectLocalLightRouting({ localLightCount: lights.activeLocalLightIds.length, hasDirectionalLights: lights.directionalLights.count > 0, hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights, hasLocalShadows: Boolean(localVsmPlan?.active && world.vsm?.atlasDepth), hasTransmissiveShadowCasters: false, hasIndependentSourceClosures: runtime.nativeMaterials!.hasDeferredIndependent }) === "megaLightsV2") worldConsumers.push("local");
+          if (worldQueryDemand.shadows && selectLocalLightRouting({ localLightCount: lights.activeLocalLightIds.length, hasDirectionalLights: lights.directionalLights.count > 0, hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights, hasLocalShadows: Boolean(localVsmPlan?.active && world.vsm?.atlasDepth), hasTransmissiveShadowCasters: false, hasIndependentSourceClosures: runtime.nativeMaterials!.hasDeferredIndependent, hasAuthoredSourceRadiometry: lights.hasAuthoredSourceRadiometry }) === "megaLightsV2") worldConsumers.push("local");
         }
         if (hasRefractiveTransmission) { demand.glass = ["resolve"]; if (worldQueryDemand.glass) worldConsumers.push("glass"); }
         if (worldConsumers.length > 0) demand.world = worldConsumers;

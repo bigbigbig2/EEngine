@@ -22,6 +22,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly hasTranslucency?: boolean;
   /** Private source-closure shader specialization. Ordinary materials pay no authored integration. */
   readonly hasIndependentSourceClosures?: boolean;
+  /** Routing only: actual local authored radiometry requires sampled light evaluation. */
+  readonly hasAuthoredSourceRadiometry?: boolean;
   readonly ambientFill?: boolean;
   readonly debugView?: boolean;
   /**

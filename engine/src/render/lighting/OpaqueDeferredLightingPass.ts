@@ -126,6 +126,8 @@ export interface OpaqueDeferredPrepareDemand {
   readonly hasPunctualLocalLights?: boolean;
   /** A real admitted independent source closure needs the existing sampled local product. */
   readonly hasIndependentSourceClosures?: boolean;
+  readonly hasAuthoredSourceRadiometry?: boolean;
+  readonly authoredSourceShadowsRequired?: boolean;
   /** Count of active shadow-casting RectAreaLights (aligns MegaLightsV2 DetDirect demand with runtime encode). */
   readonly activeShadowedRectAreaLightCount?: number;
   /** Whether any authored DirectionalLight is active (evaluated by Pass 2A Direct when localLightCount === 0). */
@@ -261,6 +263,7 @@ export class OpaqueDeferredLightingPass {
   private megaV2LastCwbvhActive = false;
   private megaV2LastTopologyRevision = -1;
   private megaV2LastIndependentSource = false;
+  private megaV2LastAuthoredSource = false;
   private megaV2LastLightRevision = -1;
   private megaV2LastPreExposure = 1.0;
   private megaV2PrevJitter: readonly [number, number] = [0, 0];
@@ -574,7 +577,8 @@ export class OpaqueDeferredLightingPass {
     const primaryEnvProfile: OpaqueDeferredLightingDescriptorProfile = {
       ...profile,
       ambientFill: false,
-      hasIndependentSourceClosures: demand?.hasIndependentSourceClosures ?? profile.hasIndependentSourceClosures
+      hasIndependentSourceClosures: demand?.hasIndependentSourceClosures ?? profile.hasIndependentSourceClosures,
+      hasAuthoredSourceRadiometry: demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry
     };
     const jobs: Promise<void>[] = [this.prepareEnv(primaryEnvProfile, PipelineCompilationPriority.Material)];
     if (profile.ambientOcclusion !== "off") {
@@ -654,7 +658,8 @@ export class OpaqueDeferredLightingPass {
           hasShadowedRectAreaLights: hasShadowedRect,
           hasLocalShadows,
           hasTransmissiveShadowCasters: hasTransmissive,
-          hasIndependentSourceClosures: demand?.hasIndependentSourceClosures
+          hasIndependentSourceClosures: demand?.hasIndependentSourceClosures,
+          hasAuthoredSourceRadiometry: demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry
         });
         if (routing === "megaLightsV2") {
           const revertRoofline = !compactSort;
@@ -3260,6 +3265,8 @@ export class OpaqueDeferredLightingPass {
       readonly hasUnshadowedRectAreaLights?: boolean;
       readonly hasPunctualLocalLights?: boolean;
       readonly hasIndependentSourceClosures?: boolean;
+      readonly hasAuthoredSourceRadiometry?: boolean;
+      readonly authoredSourceShadowsRequired?: boolean;
       readonly independentSourceShadowsRequired?: boolean;
       readonly activeShadowedRectAreaLightCount?: number;
       readonly hasDirectionalLights?: boolean;
@@ -3357,10 +3364,13 @@ export class OpaqueDeferredLightingPass {
         hasShadowedRectAreaLights: hasShadowedRect,
         hasLocalShadows: localShadows,
         hasTransmissiveShadowCasters: transmissiveLocal,
-        hasIndependentSourceClosures: frame.hasIndependentSourceClosures
+        hasIndependentSourceClosures: frame.hasIndependentSourceClosures,
+        hasAuthoredSourceRadiometry: frame.hasAuthoredSourceRadiometry
       });
       const independentSource=frame.hasIndependentSourceClosures===true;
-      const needsIndependentWorld=independentSource && frame.independentSourceShadowsRequired===true;
+      const authoredSource=frame.hasAuthoredSourceRadiometry===true;
+      const needsAuthoredWorld=authoredSource && frame.authoredSourceShadowsRequired===true;
+      const needsIndependentWorld=(independentSource && frame.independentSourceShadowsRequired===true)||needsAuthoredWorld;
       const useMegaLightsV2 = routing === "megaLightsV2";
 
       const localG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
@@ -3427,7 +3437,8 @@ export class OpaqueDeferredLightingPass {
           (shadeLitLocalVsm && compiledLocalVsmStoch === null) ||
           (compactSort && (compiledTraceFinalize === null || compiledLitFinalize === null)) ||
           (cwbvhReady && compiledTrace === null) ||
-          (needsIndependentWorld && (!cwbvhReady || compiledTrace === null))
+          (needsIndependentWorld && (!cwbvhReady || compiledTrace === null)) ||
+          (needsAuthoredWorld && frame.shadowQuery?.hasAlphaTestedShadowCasters && !useExactAlpha)
         ) {
           ranLocalPass = false;
         } else {
@@ -3449,6 +3460,7 @@ export class OpaqueDeferredLightingPass {
             frame.temporalSeedView === undefined ||
             runTrace !== this.megaV2LastCwbvhActive ||
             independentSource !== this.megaV2LastIndependentSource ||
+            authoredSource !== this.megaV2LastAuthoredSource ||
             (frame.lightTopologyRevision !== undefined &&
               frame.lightTopologyRevision !== this.megaV2LastTopologyRevision);
           const lightsMoved =
@@ -3865,6 +3877,7 @@ export class OpaqueDeferredLightingPass {
           this.megaV2HistoryValid = true;
           this.megaV2LastCwbvhActive = runTrace;
           this.megaV2LastIndependentSource = independentSource;
+          this.megaV2LastAuthoredSource = authoredSource;
           if (frame.lightTopologyRevision !== undefined) {
             this.megaV2LastTopologyRevision = frame.lightTopologyRevision;
           }

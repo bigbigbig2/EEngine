@@ -113,6 +113,8 @@ export type SceneFrameBindings = Readonly<{
   localLightsOverlapTransparentCasters?: boolean;
   /** Actual independent source closure + source-local cast-shadow demand (irrespective of a VSM slot). */
   independentSourceShadowsRequired?: boolean;
+  /** Actual active authored emitter cast-shadow demand, independent of surface closure and VSM slots. */
+  authoredSourceShadowsRequired?: boolean;
   /** True when at least one rigid scene instance moved on this frame. */
   hasMovingInstances?: boolean;
   /** World-space union AABB (old + new) of moving instances on this frame for localized shadow-cone updates. */
