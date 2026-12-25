@@ -1677,7 +1677,11 @@ ${input?.load ?? /* wgsl */ `
     return;
   }
   let crossProduct = normalize(cross(first, second));
-  let geometric = select(crossProduct, -crossProduct, dot(crossProduct, rayDirection) > 0.0);
+  let backFacing = dot(crossProduct, rayDirection) > 0.0;
+  let geometric = select(crossProduct, -crossProduct, backFacing);
+  // A Core8/refraction candidate may not carry the trace's raw side bit yet.
+  // The decoded original winding and actual world ray establish it here too.
+  gi_hits[id.x].surface.w = f32(!backFacing);
   let objectNormal = frame_vertex_normal_v5(vertex, meshlet, format, corners.x) * weights.x +
     frame_vertex_normal_v5(vertex, meshlet, format, corners.y) * weights.y +
     frame_vertex_normal_v5(vertex, meshlet, format, corners.z) * weights.z;
@@ -1715,7 +1719,7 @@ ${input?.load ?? /* wgsl */ `
     finalTangent = frame_implicit_tangent_from_edges_v5(first, second, tUv1 - tUv0, tUv2 - tUv0, normal);
   }
   attributes.geometric = vec4f(geometric, 1.0);
-  attributes.normal = vec4f(normal, 0.0);
+  attributes.normal = vec4f(normal, -rayDirection.x);
   attributes.tangent = finalTangent;
   attributes.color = frame_vertex_color_v5(vertex, meshlet, format, corners.x) * weights.x +
     frame_vertex_color_v5(vertex, meshlet, format, corners.y) * weights.y +
@@ -1729,7 +1733,7 @@ ${input?.load ?? /* wgsl */ `
   let uv1_2 = frame_vertex_uv_v5(vertex, meshlet, format, corners.z, 1u);
   let d0_1 = uv1_1 - uv1_0;
   let d1_1 = uv1_2 - uv1_0;
-  attributes.uv1Center = vec4f(uv1_0 + d0_1 * bary.x + d1_1 * bary.y, 0.0, 0.0);
+  attributes.uv1Center = vec4f(uv1_0 + d0_1 * bary.x + d1_1 * bary.y, -rayDirection.yz);
   attributes.uv1Footprint = vec4f(d0_1 * neighbors.x + d1_1 * neighbors.y, d0_1 * neighbors.z + d1_1 * neighbors.w);
   gi_hits[id.x].attributes = attributes;
 }

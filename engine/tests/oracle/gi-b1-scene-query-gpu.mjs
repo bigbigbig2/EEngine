@@ -4,7 +4,7 @@ import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_STRIDE, packGpuInstanceRecord } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { geometryQueryTransformsWgsl } from "../../.test-dist/shaders/geometry_query_instances.js";
-import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES, GI_SCENE_HIT_RAY_CONTEXT_WORDS } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 import { cookGiB1Panel } from "./gi-b1-exact-leaf-gpu.mjs";
 
@@ -21,7 +21,17 @@ export async function runGiB1SceneQueryWideGpu(device) {
   return runGiB1SceneQueryGpu(device, true);
 }
 
-export async function runGiB1SceneQueryGpu(device, wide = false) {
+export async function runGiB1SceneQueryGpu(device, wide = false, auditRayContext = false) {
+  const auditRays = [];
+  if (auditRayContext) {
+    const target = [2, 0.5, 0.25];
+    for (const raw of [[1,.1,.2], [-1,.15,-.1]]) {
+      const direction = raw.map(v => v / Math.hypot(...raw));
+      const distance = 1;
+      auditRays.push({ origin: target.map((v,i)=>v-distance*direction[i]), direction, limit:3, status:1, ordinal:1, distance, material:31 });
+    }
+  }
+  const allRays = auditRayContext ? [...rays,...auditRays] : rays;
   const graphics = new GraphicsContext(device);
   const products = new GeometryProductMultiRuntimeV1(device, {
     metadataBytes: 1024 * 1024,
@@ -73,12 +83,14 @@ export async function runGiB1SceneQueryGpu(device, wide = false) {
     for (const selection of [leases, leases.slice(0, 1), leases.slice(1)]) {
       queries.push(await GiSceneQuery.create(device, source, selection, 4096, undefined, undefined, true, wide));
     }
-    const inputs = new Float32Array(rays.length * GI_SCENE_RAY_BYTES / 4);
-    for (const [index, ray] of rays.entries()) {
-      inputs.set([...ray.origin, ray.near ?? 0, ...ray.direction, ray.limit], index * GI_SCENE_RAY_BYTES / 4);
+    const inputs = new Float32Array(allRays.length * GI_SCENE_RAY_BYTES / 4);
+    for (const [index, ray] of allRays.entries()) {
+      const at = index * GI_SCENE_RAY_BYTES / 4;
+      inputs.set([...ray.origin, ray.near ?? 0, ...ray.direction, ray.limit], at);
+      if (auditRayContext) { new Uint32Array(inputs.buffer)[at+9] = 1; inputs[at+10] = .01; }
     }
     const requests = buffer("requests", inputs.byteLength, storage, inputs);
-    const bytes = rays.length * GI_SCENE_HIT_BYTES;
+    const bytes = allRays.length * GI_SCENE_HIT_BYTES;
     const output = buffer("hits", bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const readback = buffer("hits readback", bytes * queries.length, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
@@ -89,7 +101,7 @@ export async function runGiB1SceneQueryGpu(device, wide = false) {
       pass.dispatchWorkgroups(1);
       pass.end();
       for (const [index, query] of queries.entries()) {
-        query.encode(command, requests, output, rays.length);
+        query.encode(command, requests, output, allRays.length);
         command.copyBufferToBuffer(output, 0, readback, index * bytes, bytes);
       }
       command.finish();
@@ -101,7 +113,8 @@ export async function runGiB1SceneQueryGpu(device, wide = false) {
     const data = readback.getMappedRange();
     const words = new Uint32Array(data);
     const floats = new Float32Array(data);
-    for (const [index, ray] of rays.entries()) {
+    const rayContext = [];
+    for (const [index, ray] of allRays.entries()) {
       const at = index * GI_SCENE_HIT_BYTES / 4;
       assert.equal(words[at], ray.status, `ray ${index} status`);
       assert.ok(Math.abs(floats[at + 8] - ray.distance) < 1e-5, `ray ${index} distance`);
@@ -110,6 +123,19 @@ export async function runGiB1SceneQueryGpu(device, wide = false) {
         assert.equal(words[at + 2], ray.material);
         assert.equal(words[at + 4], leases[ray.ordinal].productTableSlot);
         assert.equal(words[at + 5], leases[ray.ordinal].productGeneration);
+        if(auditRayContext){
+          const w=GI_SCENE_HIT_RAY_CONTEXT_WORDS;
+          assert.equal(floats[at+w.valid],1,'real resolved attributes');
+          const outgoing=[floats[at+w.outgoingX],floats[at+w.outgoingY],floats[at+w.outgoingZ]];
+          const front=floats[at+w.front]===1;
+          const n=Array.from(floats.slice(at+w.geometric,at+w.geometric+3)).map(x=>front?x:-x);
+          const authored=ray.ordinal===1?[-1,0,0]:[1,0,0];
+          const expectedFront=authored[0]*ray.direction[0]<0;
+          assert.equal(front,expectedFront,'original winding with mirrored instance');
+          assert.ok(n.every((x,k)=>Math.abs(x-authored[k])<1e-5),'authored normal');
+          assert.ok(outgoing.every((x,k)=>Math.abs(x+ray.direction[k])<1e-5),'actual outgoing ray not camera');
+          rayContext.push({ray:index,ordinal:ray.ordinal,incoming:ray.direction,outgoing,front,authoredNormal:n});
+        }
       }
     }
     const absentNear = bytes / 4;
@@ -120,7 +146,7 @@ export async function runGiB1SceneQueryGpu(device, wide = false) {
     assert.equal(words[absentFar], 1);
     assert.equal(words[absentFar + 2], 31);
     readback.unmap();
-    return { rays: rays.length, products: leases.length, missingNear: "unknown", missingFar: "nearest-hit" };
+    return { rays: allRays.length, ...(auditRayContext?{rayContext,stride:GI_SCENE_HIT_BYTES}:{}), products: leases.length, missingNear: "unknown", missingFar: "nearest-hit" };
   } finally {
     await device.queue.onSubmittedWorkDone();
     await Promise.all(queries.map((query) => query.retire()));
@@ -130,3 +156,6 @@ export async function runGiB1SceneQueryGpu(device, wide = false) {
     graphics.destroy();
   }
 }
+
+export async function runGiB1RayContextGpu(device){return runGiB1SceneQueryGpu(device,false,true);}
+export async function runGiB1RayContextWideGpu(device){return runGiB1SceneQueryGpu(device,true,true);}

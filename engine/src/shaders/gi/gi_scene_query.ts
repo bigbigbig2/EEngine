@@ -8,6 +8,11 @@ export const GI_SCENE_QUERY_WORKGROUP = 64;
 export const GI_SCENE_QUERY_UNCACHED_WORKGROUP = 64;
 export const GI_SCENE_RAY_BYTES = 48;
 export const GI_SCENE_HIT_BYTES = 192;
+/** Private true-ray context in previously unused GiSceneHit attribute lanes.
+ * The packed record is unchanged (192 B). Read only when geometric.w != 0. */
+export const GI_SCENE_HIT_RAY_CONTEXT_WORDS = Object.freeze({
+  front: 11, geometric: 24, valid: 27, outgoingX: 31, outgoingY: 42, outgoingZ: 43,
+});
 /** Fast single-workgroup bitonic top-level threshold; > 512 dispatches multi-pass LBVH (G3c). */
 export const GI_SCENE_FAST_TOP_LIMIT = 512;
 /** G3c top-level instance limit (2^16 = 65,536 instances). */
@@ -440,7 +445,7 @@ struct GiSceneRay {
 struct GiSceneHit {
   identity: vec4u,
   geometry: vec4u,
-  surface: vec4f,
+  surface: vec4f, // t, barycentric yz, actual authored winding front (0/1)
   uvUnknown: vec4f,
   work: vec4u,
   attributes: GiSceneAttributes,
@@ -449,10 +454,23 @@ struct GiSceneHit {
 struct GiSceneAttributes {
   color: vec4f,
   geometric: vec4f,
-  normal: vec4f,
+  normal: vec4f, // facing shading normal xyz; true outgoing ray x in old pad
   tangent: vec4f,
   uv0Footprint: vec4f,
-  uv1Center: vec4f,
+  uv1Center: vec4f, // uv1.xy; outgoing ray yz in old pads
   uv1Footprint: vec4f,
+}
+
+// The same world ray and authored winding, independent of camera, shading normal,
+// one/double-sided material acceptance or proposal direction. Consumers qualify
+// the resolved attributes before reading this context.
+fn gi_hit_ray_outgoing(hit: GiSceneHit) -> vec3f {
+  return normalize(vec3f(hit.attributes.normal.w, hit.attributes.uv1Center.zw));
+}
+fn gi_hit_authored_front(hit: GiSceneHit) -> bool {
+  return hit.surface.w != 0.0;
+}
+fn gi_hit_authored_geometric_normal(hit: GiSceneHit) -> vec3f {
+  return select(-hit.attributes.geometric.xyz, hit.attributes.geometric.xyz, gi_hit_authored_front(hit));
 }
 `;

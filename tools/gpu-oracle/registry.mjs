@@ -206,9 +206,25 @@ const entries = [
     description: "Bounded cross-Product exact geometry query on retained cooked payload and shared affine transforms."
   }),
   Object.freeze({
+    name: "r030-world-ray-context",
+    file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
+    entry: "runGiB1RayContextGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    description: "Bounded cross-Product exact geometry query on retained cooked payload and shared affine transforms."
+  }),
+  Object.freeze({
     name: "gi-b1-scene-query-wide",
     file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
     entry: "runGiB1SceneQueryWideGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    description: "Same cross-Product exact query judgments with BVH4 mesh trees (wide-BVH comparison)."
+  }),
+  Object.freeze({
+    name: "r030-world-ray-context-wide",
+    file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
+    entry: "runGiB1RayContextWideGpu",
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     description: "Same cross-Product exact query judgments with BVH4 mesh trees (wide-BVH comparison)."
