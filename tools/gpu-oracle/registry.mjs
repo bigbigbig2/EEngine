@@ -2357,6 +2357,14 @@ entry: "runPineMaterialGpu",
     description: "Actual off-screen reflection MASK Native hit identity and paired direct visibility, GI off."
   }),
   Object.freeze({
+    name: "r030-lone-monk-sky",
+    file: "engine/tests/oracle/r030-lone-monk-sky-gpu.mjs",
+    entry: "runR030LoneMonkSkyGpu",
+    timeoutMs: 60000,
+    description: "Lone Monk actual Hillaire LUT and GI sky radiance finite directional differential witness (not equivalence)."
+  }),
+
+  Object.freeze({
     name: "r107-omm-sidecar",
     file: "engine/tests/oracle/r107-omm-sidecar-gpu.mjs",
     entry: "runR107OmmSidecarGpu",
