@@ -6,7 +6,7 @@ import type {
   CompiledAppearanceInput
 } from "../../material/AppearanceGraphCompiler.js";
 import { APPEARANCE_DEPENDENCY as DEPENDENCY } from "../../material/AppearanceGraphCompiler.js";
-import {AUTHORED_NOISE_WGSL} from "../../material/InternalAuthoredProcedural.js";
+import {AUTHORED_NOISE_WGSL,AUTHORED_SATURATION_WGSL} from "../../material/InternalAuthoredProcedural.js";
 import { operationWgsl } from "../appearance_operations.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../appearance_normal_filter.js";
 
@@ -191,8 +191,14 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
     }
     return Array.from({ length: pointCount }, (_, point) => {
       const name = `${prefix}_${point}`;
+      // Automatic source BUMP from OBJECT displacement uses the authored
+      // Cycles default .1 filter width. Its qualified source coordinate graphs
+      // are affine UVs, so shift the actual sampled coordinate (not the base
+      // color footprint or the unrelated material sampling policy).
+      const sampleCoordinate=point!==0&&program.outputs._eeClosureObjectDisplacement!==undefined?
+        `(${prefix}_c + 0.1*${prefix}_${point===1?"dx":"dy"})`:coordinate(point);
       lines.push(
-        `  let ${name} = native_material_${kind}_${index}(material_base, ${transform(coordinate(point), true)}, ${transform(`${prefix}_dx`, false)}, ${transform(`${prefix}_dy`, false)});`
+        `  let ${name} = native_material_${kind}_${index}(material_base, ${transform(sampleCoordinate, true)}, ${transform(`${prefix}_dx`, false)}, ${transform(`${prefix}_dy`, false)});`
       );
       return name;
     });
@@ -334,6 +340,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   const source =
     (program.authoredSky ? authoredDirectionalSkyWgsl("native_material_constant") : "") +
     (program.instructions.some(i=>i.op==="source-noise-fbm")?AUTHORED_NOISE_WGSL:"")+
+    (program.instructions.some(i=>i.op==="source-saturation")?AUTHORED_SATURATION_WGSL:"")+
     (sourceCurveSlots.size?/* wgsl */`
 fn native_material_source_curve(base:u32,slot:u32,v:f32)->f32 {
   let low=native_material_constant(base,slot);

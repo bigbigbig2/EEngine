@@ -218,6 +218,13 @@ export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: bo
       return [`inputs.center[${index}u] = vec4f(${values});`,
         `inputs.x[${index}u] = inputs.center[${index}u];`, `inputs.y[${index}u] = inputs.center[${index}u];`];
     }
+    if(input.name==="_eeSourceObjectPosition"){
+      // Only center is part of the R3 static world closure; the R6 height
+      // differential sits outside this projection. Never invent a UV1 value.
+      if((program.inputPointCounts[index]??1)!==1)throw new RangeError("Source object position world derivatives require an explicit profile");
+      return [`if((hit.identity.w & ${GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition}u)==0u||hit.attributes.uv1Footprint.w!=1.0){${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput}u`)}return;}`,
+        `inputs.center[${index}u]=vec4f(hit.attributes.uv1Center.xy,hit.attributes.uv1Footprint.x,1.0);`];
+    }
     if (input.name === "vertexColor") {
       return [`inputs.center[${index}u] = hit.attributes.color;`,
         `inputs.x[${index}u] = hit.attributes.color;`, `inputs.y[${index}u] = hit.attributes.color;`];

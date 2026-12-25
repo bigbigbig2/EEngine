@@ -61,7 +61,7 @@ export function appendAuthoredHeightSource(graph:AppearanceGraph, definition:App
   const mul=(a:number,b:number)=>add({kind:"operation",width:1,op:"multiply",args:Object.freeze([a,b])});
   const sum=(a:number,b:number)=>add({kind:"operation",width:1,op:"add",args:Object.freeze([a,b])});
   // Source color socket reduction is scene-linear Rec.709 luminance, no sRGB transfer.
-  const terms=[.2126,.7152,.0722].map((w,i)=>mul(add({kind:"swizzle",width:1,source:planes[i]!,channels:Object.freeze([3])}),scalar(w)));
+  const terms=[.21263912320137024,.7151691913604736,.07219276577234268].map((w,i)=>mul(add({kind:"swizzle",width:1,source:planes[i]!,channels:Object.freeze([3])}),scalar(w)));
   const height=sum(sum(terms[0]!,terms[1]!),terms[2]!);
   const strength=scalar(profile.strength),distance=scalar(profile.distance);
   return Object.freeze({nodes:Object.freeze(nodes),outputs:Object.freeze({...graph.outputs,

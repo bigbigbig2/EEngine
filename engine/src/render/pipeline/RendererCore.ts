@@ -7290,8 +7290,10 @@ export class Renderer {
         hasMultipleRefractives: viewVisibility.hasMultipleRefractives,
         refractiveCasterBounds: hasRefractiveCaustics ? viewVisibility.refractiveCasterBounds : null,
         refractiveCasters: hasRefractiveCaustics ? viewVisibility.refractiveCasters : undefined,
+        // Existing bounded caustic-emitter algorithm only (R6). Solid Glass now consumes
+        // the complete actual LightDatabase publication, never this ranked shortlist.
         refractivePunctualLights: (() => {
-          if (!hasRefractiveTransmission && !hasRefractiveCaustics) {
+          if (!hasRefractiveCaustics) {
             return undefined;
           }
           const camX = camera.worldMatrix[12]!;

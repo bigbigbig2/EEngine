@@ -1,5 +1,5 @@
 import { type AuthoredDirectionalSky } from "../material/InternalAuthoredDirectionalSky.js";
-import { packAuthoredMaterialProfiles, attachAuthoredMaterialProfile } from "./GpuAuthoredMaterialProfile.js";
+import { packAuthoredMaterialProfiles, attachAuthoredMaterialProfile, markAuthoredDeltaGlassForOptics } from "./GpuAuthoredMaterialProfile.js";
 import { validateAlphaHash, type AlphaHashProfile } from "../material/AlphaHash.js";
 import type { TransparencyOrder } from "../material/StandardMaterial.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
@@ -17,7 +17,8 @@ import { FINAL_PIXEL_DIRECTORY_WORDS, FINAL_PIXEL_DIRECTORY_WGSL } from "./Final
 import {
   NATIVE_PUBLICATION_HEADER_WORDS,
   NATIVE_MATERIAL_HASHED_ALPHA_FLAG,
-  NATIVE_MATERIAL_WIND_FLAG
+  NATIVE_MATERIAL_WIND_FLAG,
+  NATIVE_MATERIAL_CONSTANT_EON_FLAG
 } from "./NativePublicationAbi.js";
 
 export interface NativeMaterialPublicationSource {
@@ -64,6 +65,7 @@ export interface NativeMaterialPublicationSource {
     readonly exactConstant?: boolean;
     /** Private summary code: 1/2 true constant authored lobes; 3 requires actual graph evaluation. */
     readonly independentKind?: number;
+    readonly authoredDeltaGlass?: boolean;
   }>;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
@@ -88,6 +90,8 @@ export interface NativeMaterialPublicationSource {
     wind?: boolean;
     unlit?: boolean;
     extendedEon?: boolean;
+    /** Exact material-wide f32 EON quantization, absent for per-pixel graph inputs. */
+    constantEonByte?: number;
     extendedSlab1?: boolean;
     extendedSlab2?: boolean;
     extendedTileFlags?: number;
@@ -165,12 +169,12 @@ export function packNativeLightingRecord(
     const f0r = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[0] ?? 0.04)));
     const f0g = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[1] ?? 0.04)));
     const f0b = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[2] ?? 0.04)));
-    const rSqrt = Math.sqrt(Math.max(surf.independentKind===1||surf.independentKind===2?0:0.002, Math.min(1, surf.roughness ?? 0.88)));
+    const rSqrt = Math.sqrt(Math.max(surf.independentKind===1||surf.independentKind===2||surf.authoredDeltaGlass?0:0.002, Math.min(1, surf.roughness ?? 0.88)));
     const met = Math.max(0, Math.min(1, surf.metallic ?? 0));
     const coatF = Math.max(0, Math.min(1, surf.coatFactor ?? 0));
     const coatRSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.coatRoughness ?? 0.08)));
     optU32[base + 10] = packUnorm8x4(f0r, f0g, f0b, rSqrt);
-    optU32[base + 11] = packUnorm8x4(met, coatF, coatRSqrt, surf.independentKind!==undefined?surf.independentKind/255:surf.exactConstant ? 1 : 0);
+    optU32[base + 11] = packUnorm8x4(met, coatF, coatRSqrt, surf.authoredDeltaGlass?4/255:surf.independentKind!==undefined?surf.independentKind/255:surf.exactConstant ? 1 : 0);
   }
   return optU32;
 }
@@ -231,7 +235,9 @@ export const NATIVE_RASTER_FLAG_EXT_SLAB2 = 32;
 /** 5-bit closure tile-flags hint (`EMISSIVE=1, COAT=2, TRANSLUCENCY=4, CANOPY=8, EON/THIN_FILM=16`) in bits [6..10]. */
 export const NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT = 6;
 /** Packed into `NativeRasterDirectoryEntry.valid` (`.w`, keeping bit 0 = 1 so all `valid != 0u` checks stay invariant):
- *  bit 1 = pure constant EON-only material; bits [8..15] = quantized `diffuseRoughness` byte (1..255). */
+ *  bit 1 = proven constant EON (including mixed extended); bits [8..15] = quantized `diffuseRoughness` byte. */
+export const NATIVE_RASTER_CONSTANT_EON_BIT=2;
+export const NATIVE_RASTER_CONSTANT_EON_SHIFT=8;
 export const NATIVE_MRT_CLASS_SHIFT = 16;
 export const NATIVE_MRT_CLASS_NONE = 0xffff;
 export const NATIVE_MRT_MAX_CLASSES = 64;
@@ -295,6 +301,8 @@ export class GpuNativeMaterialPublication {
   readonly rasterDirectory: GPUBuffer;
   readonly vtFeedbackTable: GPUBuffer;
   readonly hasVtFeedback: boolean;
+  /** True only when there is an actual nonzero directory-owned EON byte. */
+  readonly hasConstantDeferredEon: boolean;
   /** Per-material optics/surface summary (48 B/slot). The Native scene may
    * publish an exact absorption-only row through an ordered frame command;
    * appearance/evaluator constants and programs remain immutable. */
@@ -324,6 +332,7 @@ export class GpuNativeMaterialPublication {
     sources: readonly NativeMaterialPublicationSource[],
     private readonly accounting?: ResourceAccounting
   ) {
+    this.hasConstantDeferredEon=sources.some(s=>(s.raster?.constantEonByte??0)>0);
     const values: number[] = [];
     const entries: NativeMaterialPublishedEntry[] = [];
     const slots = new Set<number>();
@@ -430,7 +439,8 @@ export class GpuNativeMaterialPublication {
         Number(source.raster?.alphaMask ?? false) |
         (Number(source.raster?.hasEmissiveTexture ?? false) << 1) |
         (alphaHash ? NATIVE_MATERIAL_HASHED_ALPHA_FLAG : 0) |
-        (wind ? NATIVE_MATERIAL_WIND_FLAG : 0);
+        (wind ? NATIVE_MATERIAL_WIND_FLAG : 0) |
+        ((source.raster?.constantEonByte??0)>0 ? NATIVE_MATERIAL_CONSTANT_EON_FLAG : 0);
       if (instanceInputs !== undefined) {
         data.set(instanceInputs, parameters.length + NATIVE_MATERIAL_RASTER_CONSTANT_WORDS);
       }
@@ -529,7 +539,7 @@ export class GpuNativeMaterialPublication {
         }
       }
       let mrtClass = NATIVE_MRT_CLASS_NONE;
-      const mrt = source.mrt;
+      const mrt = source.raster?.extendedEon===true&&source.raster.constantEonByte===undefined ? undefined : source.mrt;
       if (mrt !== undefined && !source.forward && !alphaHash && !source.raster?.unlit) {
         const mrtInputs =
           source.inputs ?? new Float32Array(Math.max(1, source.program.inputCount) * 4);
@@ -602,7 +612,9 @@ export class GpuNativeMaterialPublication {
           (extTFlags << NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT) |
           ((mrtClass & 0xffff) << NATIVE_MRT_CLASS_SHIFT)) >>>
         0;
-      rasterEntries.push([rasterBase, rasterClass, rasterFlags, 1]);
+      const eonByte=source.raster?.constantEonByte;
+      const valid=1 | (eonByte===undefined?0:(NATIVE_RASTER_CONSTANT_EON_BIT|((eonByte&255)<<NATIVE_RASTER_CONSTANT_EON_SHIFT)));
+      rasterEntries.push([rasterBase, rasterClass, rasterFlags, valid]);
       const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);
       const coverageBits = new Uint32Array(Float32Array.from(rasterValues.slice(rasterBase)).buffer);
       // These hashes only reject temporal reuse after changes. They are not exact identity,
@@ -900,6 +912,7 @@ export class GpuNativeMaterialPublication {
         for(let slot=0;slot<directoryCount;slot++)packNativeLightingRecord({},optU32,slot*NATIVE_LIGHTING_RECORD_WORDS,optF32);
         for(const source of sources)packNativeLightingRecord(source,optU32,source.materialSlot*NATIVE_LIGHTING_RECORD_WORDS,optF32);
         this.shadowOpticsBuffer.unmap();
+        if(sources.some(s=>s.surfaceSummary?.authoredDeltaGlass===true))markAuthoredDeltaGlassForOptics(this.shadowOpticsBuffer);
       } else {
         this.shadowOpticsBuffer = null;
       }

@@ -7,7 +7,7 @@ export type AppearanceInputDomain = "surface" | "geometry" | "dynamic" | "view" 
 export type AppearanceDecode = "srgb-rgb" | "linear-rgb" | "linear-alpha";
 export type AppearanceBinaryOp = "add" | "subtract" | "multiply" | "divide" | "min" | "max" | "pow";
 export type AppearanceUnaryOp = "sin" | "cos" | "abs" | "sqrt" | "source-srgb" | "source-curve";
-export type AppearanceOp = AppearanceBinaryOp | AppearanceUnaryOp | "mix" | "clamp" | "source-noise-fbm";
+export type AppearanceOp = AppearanceBinaryOp | AppearanceUnaryOp | "mix" | "clamp" | "source-noise-fbm" | "source-saturation";
 /** Internal exact Cycles BKE curve table, not an approximation LUT. */
 export interface AppearanceSourceCurve { readonly min:number; readonly max:number; readonly extrapolate:boolean; readonly values:readonly number[]; }
 export interface AppearanceRange {
@@ -250,6 +250,13 @@ export function evaluateAppearanceOperation(op: AppearanceOp, args: readonly num
     case "sqrt":
       return f(Math.sqrt(a));
     case "source-noise-fbm":return evaluateAuthoredNoise(args);
+    case "source-saturation": {
+      const [r,g,b,s,ch]=args as readonly [number,number,number,number,number];
+      const max=Math.max(r,g,b),min=Math.min(r,g,b),d=f(max-min);
+      if(d===0||max===0)return [r,g,b][ch]!;
+      const old=f(d/max),sat=Math.min(1,Math.max(0,f(old*s))),ratio=f(sat/old);
+      return Math.max(0,f(max-f(f(max-[r,g,b][ch]!)*ratio)));
+    }
     case "source-curve": {
       if(!sourceCurve)throw new RangeError("Missing exact source curve");
       const {min,max,extrapolate,values}=sourceCurve,u=f(f(a-min)/f(max-min));

@@ -26,8 +26,24 @@ export async function cookAuthoredHeightProduct(root,image,resampler=NATIVE_RESA
     throw Error("Unqualified source exact RGB recipe");
   const raw=await readFile(resolve(root,image.asset));
   if(hash(raw)!==image.sha256||raw.length!==image.bytes)throw Error("Stale source height file");
-  const base=await decodeOfflineImageBase({mimeType:image.encoding,options:{semantic:"data-rgb"}},raw);
-  if(isColor&&(hash(base.rgba)!==sourceColorProof.rgbaSha256||base.rgba.some((v,i)=>(i&3)===3&&v!==255)))throw Error("Source exact opaque color bytes differ from Blender");
+  let base=await decodeOfflineImageBase({mimeType:image.encoding,options:{semantic:"data-rgb"}},raw);
+  let sourceAlphaAssociation;
+  if(isColor){
+    if(hash(base.rgba)!==sourceColorProof.rgbaSha256)throw Error("Source exact RGBA bytes differ from Blender");
+    if(base.rgba.some((v,i)=>(i&3)===3&&v!==255)){
+      // Pinned Cycles ImageMetaData::conform_pixels and util_image_multiply_native
+      // (Blender 02f0899d78e3): STRAIGHT byte image association floors RGB*A/255
+      // before encoded interpolation. Color-only source graph has no UNASSOCIATE
+      // flag. Publish those exact RGB planes; keep original RGBA identity.
+      const p=sourceColorProof.colorOnlyAlphaAssociation;
+      if(p?.policy!=="cycles-encoded-byte-associated-color-only"||!/^[a-f0-9]{64}$/.test(p.referenceSha256))
+        throw Error("Unqualified nonopaque source color product");
+      const rgba=new Uint8Array(base.rgba);
+      for(let i=0;i<rgba.length;i+=4)for(let k=0;k<3;k++)rgba[i+k]=Math.floor(rgba[i+k]*rgba[i+3]/255);
+      sourceAlphaAssociation={policy:p.policy,referenceSha256:p.referenceSha256,associatedRgbaSha256:hash(rgba),unchanged:hash(rgba)===hash(base.rgba)};
+      base={...base,rgba};
+    }
+  }
   if(base.width!==image.size[0]||base.height!==image.size[1])throw Error("Source height dimensions changed");
   const output=resolve(root,"source-material-assets","height-"+image.sha256);
   await mkdir(output,{recursive:true});
@@ -83,7 +99,7 @@ export async function cookAuthoredHeightProduct(root,image,resampler=NATIVE_RESA
       channels.push({channel,directory:"source-material-assets/height-"+image.sha256+"/"+name,
         sha256:hash(bytes),bytes:bytes.length,baseChannelSha256:hash(sourceChannel)});
     }
-    const receipt={schema:"eengine-authored-height-product-v1",sourceSha256:image.sha256,width:base.width,height:base.height,channels,toolHash,...(isColor?{sourceEncodedColor:true,decodedRgbaSha256:sourceColorProof.rgbaSha256}: {})};
+    const receipt={schema:"eengine-authored-height-product-v1",sourceSha256:image.sha256,width:base.width,height:base.height,channels,toolHash,...(isColor?{sourceEncodedColor:true,decodedRgbaSha256:sourceColorProof.rgbaSha256,...(sourceAlphaAssociation?{sourceAlphaAssociation}:{})}: {})};
     await writeFile(join(output,"height-product.json"),JSON.stringify(receipt,null,2)+"\n");
     return receipt;
   } finally {

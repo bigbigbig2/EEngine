@@ -12,6 +12,9 @@ import { GI_HIT_INPUTS } from "../../shaders/gi/gi_hit_material.js";
 
 export function giUnsupportedHitInputs(graph: CompiledAppearanceGraph): string[] {
   const unsupported: string[] = [];
+  const local=graph.inputs.some(i=>i.name==="_eeSourceObjectPosition");
+  // The private source center payload reuses only the unconsumed UV1 lanes.
+  if(local&&graph.inputs.some(i=>i.name==="uv1"))unsupported.push("geometry:sourceObjectPosition+uv1");
   for (const input of graph.inputs) {
     if (input.domain === "dynamic") continue;
     // This private input lowers exclusively to the real ray/face geometry and immutable
@@ -19,7 +22,8 @@ export function giUnsupportedHitInputs(graph: CompiledAppearanceGraph): string[]
     if (input.name === AUTHORED_SKY_INPUT && graph.authoredSky && input.domain === "geometry" && input.width === 3) continue;
     const supported =
       (input.domain === "surface" || input.domain === "geometry") &&
-      GI_HIT_INPUTS.some((name) => name === input.name);
+      GI_HIT_INPUTS.some((name) => name === input.name) &&
+      (input.name!=="_eeSourceObjectPosition"||input.domain==="geometry"&&input.width===3);
     if (!supported) {
       const tag = `${input.domain}:${input.name}`;
       if (!unsupported.includes(tag)) {

@@ -224,11 +224,15 @@ export async function sourceMaterialAssetClosure(root, meta) {
       if (supplemental.schema!=="eengine-source-node-supplement-v1" || supplemental.material!==source.material ||
           supplemental.contractDigest!==envelope.digest || !isHash(supplemental.blendSha256) || !supplemental.nodeFields)
         throw new Error("Source node supplemental identity mismatch");
-      for (const qual of [supplemental.geometryUV, supplemental.geometryColor]) {
+      if(supplemental.nestedDisplacementCancellation&&(supplemental.nestedDisplacementCancellation.algorithm!=="cycles-02f0899d78e3-overwritten-bump-offset"||supplemental.nestedDisplacementCancellation.contractDigest!==envelope.digest||!isHash(supplemental.nestedDisplacementCancellation.proofSha256)))throw new Error("Source nested displacement cancellation mismatch");
+      for (const qual of [supplemental.geometryUV, supplemental.geometryColor, supplemental.geometryGenerated,supplemental.geometryConstants]) {
         if (qual && (qual.sourceSha256 !== meta.sourceMaterialBinding?.sourceSha256 ||
             !isHash(qual.proofSha256) || qual.allPrimitivesQualified !== true))
           throw new Error("Source node geometry qualification mismatch");
       }
+      if (supplemental.geometryConstants && (!supplemental.geometryConstants.colors||Object.values(supplemental.geometryConstants.colors).some(v=>v.length!==3||v.some(x=>!Number.isFinite(x)||x<0||x>1))))throw new Error("Source geometry constant data mismatch");
+      if (supplemental.geometryGenerated && (!Array.isArray(supplemental.geometryGenerated.location)||supplemental.geometryGenerated.location.length!==3||supplemental.geometryGenerated.location.some(v=>!Number.isFinite(v))||!Array.isArray(supplemental.geometryGenerated.size)||supplemental.geometryGenerated.size.length!==3||supplemental.geometryGenerated.size.some(v=>!Number.isFinite(v)||v<=0)))
+        throw new Error("Source generated position texture space mismatch");
       if (supplemental.geometryColor && (supplemental.geometryColor.attribute !== "Col" ||
           supplemental.geometryColor.quantization !== "linear-unorm8"))
         throw new Error("Source geometry color representation mismatch");

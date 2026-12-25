@@ -1730,13 +1730,23 @@ ${input?.load ?? /* wgsl */ `
   let d0_0 = uv0_1 - uv0_0;
   let d1_0 = uv0_2 - uv0_0;
   attributes.uv0Footprint = vec4f(d0_0 * neighbors.x + d1_0 * neighbors.y, d0_0 * neighbors.z + d1_0 * neighbors.w);
-  let uv1_0 = frame_vertex_uv_v5(vertex, meshlet, format, corners.x, 1u);
-  let uv1_1 = frame_vertex_uv_v5(vertex, meshlet, format, corners.y, 1u);
-  let uv1_2 = frame_vertex_uv_v5(vertex, meshlet, format, corners.z, 1u);
-  let d0_1 = uv1_1 - uv1_0;
-  let d1_1 = uv1_2 - uv1_0;
-  attributes.uv1Center = vec4f(uv1_0 + d0_1 * bary.x + d1_1 * bary.y, -rayDirection.yz);
-  attributes.uv1Footprint = vec4f(d0_1 * neighbors.x + d1_1 * neighbors.y, d0_1 * neighbors.z + d1_1 * neighbors.w);
+  if((hit.identity.w & ${GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition}u)!=0u){
+    // Exact local triangle position. The private source route is qualified to
+    // have no world UV1 consumer; it does not expand the ordinary hit record.
+    let p1=frame_vertex_position_v5(vertex,meshlet,format,corners.y);
+    let p2=frame_vertex_position_v5(vertex,meshlet,format,corners.z);
+    let local=p0*weights.x+p1*weights.y+p2*weights.z;
+    attributes.uv1Center=vec4f(local.xy,-rayDirection.yz);
+    attributes.uv1Footprint=vec4f(local.z,0.0,0.0,1.0);
+  }else{
+    let uv1_0 = frame_vertex_uv_v5(vertex, meshlet, format, corners.x, 1u);
+    let uv1_1 = frame_vertex_uv_v5(vertex, meshlet, format, corners.y, 1u);
+    let uv1_2 = frame_vertex_uv_v5(vertex, meshlet, format, corners.z, 1u);
+    let d0_1 = uv1_1 - uv1_0;
+    let d1_1 = uv1_2 - uv1_0;
+    attributes.uv1Center = vec4f(uv1_0 + d0_1 * bary.x + d1_1 * bary.y, -rayDirection.yz);
+    attributes.uv1Footprint = vec4f(d0_1 * neighbors.x + d1_1 * neighbors.y, d0_1 * neighbors.z + d1_1 * neighbors.w);
+  }
   gi_hits[id.x].attributes = attributes;
 }
 `;

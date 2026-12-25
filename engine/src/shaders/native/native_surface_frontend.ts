@@ -351,6 +351,16 @@ export function nativeSurfaceAttributeWgsl(
       }
       body.push("  }");
     }
+    if(allKinds.has(19)){
+      // Already-resolved original local vertices. Optional source demand only;
+      // the fixed setup record and ordinary shading attributes never grow.
+      body.push(`  {
+    let local0=vec4f(resident_position(surface_cluster,setup.vertices.x),1.0);
+    let local1=vec4f(resident_position(surface_cluster,setup.vertices.y),1.0);
+    let local2=vec4f(resident_position(surface_cluster,setup.vertices.z),1.0);`);
+      for(const point of points)if(point.kinds.has(19))body.push(`    result.${point.name}.input_19 = ${weighted(point,"local")};`);
+      body.push("  }");
+    }
     const remainingKinds = needTangent && hasUv0 ? [2, 3, 4] : [1, 2, 3, 4];
     for (const kind of remainingKinds) {
       if (!allKinds.has(kind)) {

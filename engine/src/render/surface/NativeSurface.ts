@@ -3093,29 +3093,35 @@ export class NativeSurface {
       }
       if (
         state.deferredGbuf.closurePool !== null &&
-        state.deferredGbuf.closureCtrl !== null &&
-        this.scheme2bClosureClearedFrameIndex !== cur
+        state.deferredGbuf.closureCtrl !== null
       ) {
         // R0.19: Zero atomic cursors [0..3], per-tile state/spill region in ctrl, and 32 B/tile pure-POPC headers
         // (skipped when Scheme 2B TileClosurePreAlloc already cleared and populated Wave 0 headers for this frame).
         const plan = state.deferredGbuf.closurePoolPlan;
-        encoder.clearBuffer(state.deferredGbuf.closureCtrl, 0, 16);
-        encoder.clearBuffer(
-          state.deferredGbuf.closureCtrl,
-          SPARSE_CLOSURE_CTRL_META_WORDS * 4,
-          plan.ctrlHeadClearBytes
-        );
-        encoder.clearBuffer(
-          state.deferredGbuf.closurePool,
-          SPARSE_CLOSURE_POOL_META_BYTES,
-          plan.headerClearBytes
-        );
-        if (plan.slab1Cap > 0 && this.closurePreAllocPipeline !== null) {
+        const needSlabPrealloc=this.scheme2bClosureClearedFrameIndex !== cur;
+        const finalEon=plan.eonBytes>0&&state.publication.hasConstantDeferredEon&&!captureAmortizationOff("revert.m1-openpbr-closure");
+        if(needSlabPrealloc){
+          encoder.clearBuffer(state.deferredGbuf.closureCtrl, 0, 16);
+          encoder.clearBuffer(
+            state.deferredGbuf.closureCtrl,
+            SPARSE_CLOSURE_CTRL_META_WORDS * 4,
+            plan.ctrlHeadClearBytes
+          );
+          encoder.clearBuffer(
+            state.deferredGbuf.closurePool,
+            SPARSE_CLOSURE_POOL_META_BYTES,
+            plan.headerClearBytes
+          );
+        }
+        // Visibility is now final, including HW recovery and SW merge. If geometry
+        // already preallocated Slabs, only publish EON (leave its wave state intact).
+        const preallocSlab=needSlabPrealloc&&plan.slab1Cap>0;
+        if ((preallocSlab||finalEon) && this.closurePreAllocPipeline !== null) {
           const settingsBuf = this.obtainClosurePreAllocSettingsBuffer();
           this.closurePreAllocWords[0] = state.width;
           this.closurePreAllocWords[1] = state.height;
           this.closurePreAllocWords[2] = plan.tilesX;
-          this.closurePreAllocWords[3] = plan.tilesY;
+          this.closurePreAllocWords[3] = (plan.tilesY | (finalEon?0x80000000:0) | (preallocSlab?0:0x40000000))>>>0;
           this.device.queue.writeBuffer(settingsBuf, 0, this.closurePreAllocWords);
           const preAllocBg = this.bindGroups.create(this.device, {
             layout: this.closurePreAllocPipeline.layout,

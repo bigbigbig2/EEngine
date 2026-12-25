@@ -16,7 +16,7 @@ import { StructType } from "../core/WgslStruct.js";
 import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { DirectionalLight } from "../light/DirectionalLight.js";
 import type { Light } from "../light/Light.js";
-import { internalQuadraticSmooth, assertInternalLightRadiometryInput, internalAuthoredDirectionalEmitter, assertAuthoredRectGeometry } from "../light/InternalLightRadiometry.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryInput, internalAuthoredDirectionalEmitter, assertAuthoredRectGeometry, type AuthoredDirectionalEmitter } from "../light/InternalLightRadiometry.js";
 import type { PointLight } from "../light/PointLight.js";
 import type { RectAreaLight } from "../light/RectAreaLight.js";
 import type { SpotLight } from "../light/SpotLight.js";
@@ -912,7 +912,15 @@ export class GPULightCollection {
   private previousSpotCount = 0;
   private previousRectAreaCount = 0;
   private previousDirectionalCount = 0;
-  private authoredSlots = new Set<number>();
+  private authoredSlots = new Map<number,AuthoredDirectionalEmitter>();
+  get hasPublishedAuthoredRectSources():boolean {return this.authoredSlots.size!==0;}
+  /** Exact authored source metadata belonging to the current typed table publication. */
+  getPublishedAuthoredRect(slot:number):{readonly emitter:AuthoredDirectionalEmitter;readonly words:readonly number[]}|undefined {
+    const emitter=this.authoredSlots.get(slot);if(!emitter)return undefined;
+    const words=(this.database.get("light_rect_directional_profile") as GPUTypedTable<readonly number[]>|undefined)?.get(slot);
+    if(!words||words.length!==AUTHORED_SKY_WORDS)throw new Error("Missing active authored typed source profile");
+    return {emitter,words};
+  }
   private readonly hasAuthoredProfileTable: boolean;
   private activeLocalIds: Uint32Array = new Uint32Array(0);
 
@@ -1045,7 +1053,7 @@ export class GPULightCollection {
     const spotTable = this.spotLights;
     const rectAreaTable = this.rectAreaLights;
     const authoredTable=this.hasAuthoredProfileTable?this.database.get("light_rect_directional_profile") as GPUTypedTable<readonly number[]>:null;
-    const nextAuthoredSlots=new Set<number>();
+    const nextAuthoredSlots=new Map<number,AuthoredDirectionalEmitter>();
     const directionalTable = this.directionalLights;
     const lights = this.source.elements;
     let pointCount = 0;
@@ -1106,7 +1114,7 @@ export class GPULightCollection {
         const authored=internalAuthoredDirectionalEmitter(rectLight);
         if(authored){
           if(!authoredTable)throw new Error("Authored emitter must be admitted before creation of its actual light database");
-          authoredTable.set(slot,authored.profile.words);nextAuthoredSlots.add(slot);
+          authoredTable.set(slot,authored.profile.words);nextAuthoredSlots.set(slot,authored);
         }
         rectAreaTable.set(slot, record);
         if (hasRadiance) {
@@ -1163,7 +1171,7 @@ export class GPULightCollection {
       directionalTable.remove(i);
     }
 
-    if(authoredTable){for(const slot of this.authoredSlots)if(!nextAuthoredSlots.has(slot))authoredTable.remove(slot);}
+    if(authoredTable){for(const slot of this.authoredSlots.keys())if(!nextAuthoredSlots.has(slot))authoredTable.remove(slot);}
     this.authoredSlots=nextAuthoredSlots;
     this.previousPointCount = pointCount;
     this.previousSpotCount = spotCount;

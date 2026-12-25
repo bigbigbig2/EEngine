@@ -264,9 +264,12 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
       encoder.beginComputePass = origBegin;
       this.submittedPhase = savedPhase;
       lastReflPasses = labels;
-      const world = this.pending?.input.gi?.worldFallback;
+      const pendingInput=this.pending?.input;
+      const world=opts.r301ActualRoute&&pendingInput?this.worldTraceCapabilities(pendingInput):pendingInput?.gi?.worldFallback;
       lastWorldRoute = {
-        hasGi: this.pending?.input.gi != null,
+        hasGi: pendingInput?.gi != null,
+        actualWorldInput:opts.r301ActualRoute?(pendingInput?.worldQuery?"independent-world-query":pendingInput?.gi?.worldFallback?"gi-fallback":"none"):undefined,
+        cwbvhSelected:opts.r301ActualRoute?Boolean(world?.cwbvhPipe):undefined,
         shadow: Boolean(world?.shadowQuery),
         materials: Boolean(world?.materials),
         virtual: world?.materials?.virtual,
@@ -385,39 +388,49 @@ async function auditR301LightHistory(h,scene,camera,priorPoint){
  scene.physical_environment.setSolarEnabled(false);priorPoint.intensity=.005;
  camera.lookAt({x:0,y:0,z:6});camera.update();
  const red=makeRect([1,0,0]),green=makeRect([0,1,0]),fill=makeRect([1,1,1]);fill.radiance=.015;fill.casts_shadow=false;scene.add(red,fill);
- const queue=h.device.queue,original=queue.writeBuffer,records=[];
+ const queue=h.device.queue,original=queue.writeBuffer,records=[],historyReceipts=[],colors={};
  queue.writeBuffer=function(buffer,offset,data,...rest){
    if(buffer.label==="MegaLightsV2/params"&&offset===0){const bytes=data instanceof ArrayBuffer?data.slice(0):data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength);const u=new Uint32Array(bytes),f=new Float32Array(bytes);records.push({frame:u[4],flags:u[5],count:u[6],alpha:f[1],valid:(u[5]&MEGALIGHTS_V2_FLAGS.temporalValid)!==0,moved:(u[5]&MEGALIGHTS_V2_FLAGS.lightsMoved)!==0});}
    return original.call(this,buffer,offset,data,...rest);
  };
  const world=()=>h.renderer.worldStates.get(scene)?.gi;
- const row=()=>{const lights=h.renderer._environments.get(scene).lights,grid=world()?.lightGrid;return {topology:lights.publicationTopologyRevision,revision:lights.publicationRevision,ids:[...grid?.lastSnapshot?.map(x=>x.id)??[]],rebuilds:grid?.rebuilds??0,count:grid?.lightCount??0};};
- const next=async(label)=>{const start=records.length;for(let i=0;i<24&&records.length===start;i++)await h.tick(scene,camera,1);const uploaded=records.slice(start);check(uploaded.length>0,label+": no real MegaLights params published");const capture=uploaded[0];return {label,uploaded,capture,owner:row()};};
+ const row=()=>{const lights=h.renderer._environments.get(scene).lights,grid=world()?.lightGrid;return {topology:lights.publicationTopologyRevision,revision:lights.publicationRevision,ids:[...grid?.lastSnapshot?.map(x=>x.id)??[]],sources:grid?.lastSnapshot?.map(x=>({id:x.id,range:x.range,color:x.colorIntensity,castsShadow:x.castsShadow,halfW:x.rectHalfW,halfH:x.rectHalfH}))??[],rebuilds:grid?.rebuilds??0,count:grid?.lightCount??0};};
+ const next=async(label)=>{const until=performance.now()+30000,deferrals={};while(performance.now()<until){const start=records.length,frame=h.renderer.frame_count;await h.tick(scene,camera,1);const submitted=h.renderer.frame_count>frame,uploaded=records.slice(start);if(submitted&&uploaded.length>0){const record={label,uploaded,capture:uploaded[0],owner:row(),deferrals};historyReceipts.push(record);return record;}const why=h.renderer._lastFrameDeferral??"unknown";deferrals[why]=(deferrals[why]??0)+1;await new Promise(r=>setTimeout(r,8));}throw new Error(label+": no real submitted MegaLights params "+JSON.stringify({deferrals,owner:row()}));};
  try{
-  await h.waitWorldReady(scene,camera,120);
-  for(let i=0;i<20&&!records.at(-1)?.valid;i++)await h.tick(scene,camera,1);
-  const old=await next("same-count red source steady"),redRgb=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;
+  const until=performance.now()+60000;
+  // Looking directly at the matte target need not execute a reflection pass.
+  // Wait for actual GI source publication and real temporal consumption, not
+  // the legacy reflection helper's unrelated HitLight condition.
+  while(performance.now()<until&&(!world()?.cost.worldReady||!records.at(-1)?.valid)){const before=h.renderer.frame_count;await h.tick(scene,camera,1);if(h.renderer.frame_count===before)await new Promise(r=>setTimeout(r,8));}
+  const old=await next("same-count red source steady"),redRgb=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;colors.redRgb=redRgb;
   check(old.capture.valid&&old.owner.ids.includes(red.id),"baseline history/grid source not actually established");
   scene.remove(red);scene.add(green);
-  const replaced=await next("same-count identity replacement"),greenFirst=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;
+  const replaced=await next("same-count identity replacement"),greenFirst=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;colors.greenFirst=greenFirst;
   check(replaced.owner.count===old.owner.count&&replaced.capture.count===old.capture.count,"fixture changed active light count");
   check(replaced.owner.topology!==old.owner.topology&&!replaced.capture.valid&&replaced.owner.ids.includes(green.id)&&!replaced.owner.ids.includes(red.id)&&replaced.owner.rebuilds>old.owner.rebuilds,"same count replacement failed real consumer identity/history reset");
   const steady=await next("unchanged new source");check(steady.capture.valid&&steady.owner.topology===replaced.owner.topology,"unchanged frame unnecessarily reset history");
-  await h.tick(scene,camera,4);const greenRgb=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;
+  await h.tick(scene,camera,4);const greenRgb=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54).mean;colors.greenRgb=greenRgb;
   check(redRgb[0]>redRgb[1]*1.5&&greenRgb[1]>greenRgb[0]*1.5,"actual direct receiver did not follow physical source color");
   green.position.x=.25;green.updateMatrices();green.radiance=7;
   const moved=await next("same identity moved and strength changed");check(moved.owner.topology===steady.owner.topology&&moved.owner.revision!==steady.owner.revision&&moved.capture.valid&&moved.capture.moved&&moved.owner.rebuilds>steady.owner.rebuilds,"small continuous light edit did not preserve identity and actual temporal response");
+  // Real public edits, no manual needsUpdate/notify; this is exactly the
+  // version defect that previously left the source publication stale.
+  green.color.set(.05,1,.02);green.distance=10;green.width=2.25;green.height=1.8;priorPoint.casts_shadow=false;
+  const physicalEdit=await next("same identity color/range/shape/shadow participation edit"),actual=physicalEdit.owner.sources.find(x=>x.id===green.id),actualPoint=physicalEdit.owner.sources.find(x=>x.id===priorPoint.id);
+  check(physicalEdit.owner.topology===moved.owner.topology&&physicalEdit.owner.revision!==moved.owner.revision&&physicalEdit.capture.valid&&physicalEdit.capture.moved&&physicalEdit.owner.rebuilds>moved.owner.rebuilds,"actual light fields did not notify same source temporal consumer");
+  check(actual&&actual.range===10&&Math.abs(actual.halfW-1.125)<1e-5&&Math.abs(actual.halfH-.9)<1e-5&&actual.color[0]>0&&actualPoint?.castsShadow===false,"actual GI source table retained old physical values");
   scene.remove(fill);scene.add(fill);
-  const reordered=await next("same Rect identities reordered");check(reordered.owner.count===moved.owner.count&&reordered.owner.ids.includes(priorPoint.id)&&reordered.owner.ids.includes(green.id)&&reordered.owner.ids.includes(fill.id),"reorder lost real source identity");
-  check(reordered.capture.valid===(reordered.owner.topology===moved.owner.topology),"reorder temporal reaction differed from actual slot topology");
-  return {old,replaced,steady,moved,reordered,redRgb,greenFirst,greenRgb,scope:"actual local temporal uniform and GI source-grid consumer, same count, physical direct receiver; no all-frame reset"};
- } finally {queue.writeBuffer=original;}
+  const reordered=await next("same Rect identities reordered");check(reordered.owner.count===physicalEdit.owner.count&&reordered.owner.ids.includes(priorPoint.id)&&reordered.owner.ids.includes(green.id)&&reordered.owner.ids.includes(fill.id),"reorder lost real source identity");
+  check(reordered.capture.valid===(reordered.owner.topology===physicalEdit.owner.topology),"reorder temporal reaction differed from actual slot topology");
+  return {passed:true,old,replaced,steady,moved,physicalEdit,reordered,redRgb,greenFirst,greenRgb,scope:"actual local temporal uniform and GI source-grid consumer, same count, physical direct receiver; no all-frame reset"};
+ } catch(error){return {passed:false,reason:String(error),historyReceipts,colors,actualUploads:records};}finally {queue.writeBuffer=original;}
 }
 
 /** R3.01b production witness. One real reflected receiver, one weak light,
  * explicit solar owner, disjoint blockers; no unrelated material matrix. */
 export async function runR301WeakLightGpuOracle() {
-  const h=await createOracleHarness(128,96,{enablePhysicalEnvironment:true,enableVsm:false});
+  const h=await createOracleHarness(128,96,{enablePhysicalEnvironment:true,enableVsm:false,r301ActualRoute:true});
+  const physicalReceipts=[];
   const scene=new Scene();
   scene.lights.environment=makeConstantEnv([0,0,0]);
   scene.physical_environment.setSource("authored");
@@ -431,7 +444,7 @@ export async function runR301WeakLightGpuOracle() {
   };
   const mirror=add([10,8,.2],makeMirrorMat(),[0,0,-.1]);mirror.castShadow=false;
   const targetMat=new StandardMaterial();
-  targetMat.base_color_factor.set(.8,.8,.8,1);targetMat.metallic_factor=0;targetMat.roughness_factor=.9;
+  targetMat.diffuse_color.set(.8,.8,.8,1);targetMat.metallic_factor=0;targetMat.roughness_factor=.9;
   add([4,3,.2],targetMat,[0,0,6.1]);
   // Solar and point rays are disjoint from the mirror-target sight line.
   const solarBlock=add([1.4,2.5,.24],makeBlackMat(),[1.5,0,4.0]);
@@ -441,15 +454,29 @@ export async function runR301WeakLightGpuOracle() {
   const camera=new PerspectiveCamera({fovDegrees:45,aspect:128/96,near:.1,far:100});
   camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();
   const capture=async label=>{
-    const settled=await h.waitWorldReady(scene,camera,120);
+    // A high number of deferred render calls is not an actual frame receipt.
+    // Wait on the real full-world/HitLight product with bounded wall time,
+    // preserve the existing physical fixture and never infer readiness from
+    // the legacy helper's return of maxFrames.
+    const started=performance.now(),startCount=h.renderer.frame_count,deferrals={};let calls=0;
+    const ready=()=>{const route=h.getRoute(),passes=h.getPasses(),world=h.renderer.globalIlluminationEvidence(scene);return world?.worldReady&&route?.shadow&&route.materials&&route.cwbvhSelected&&passes.includes("Refl/HitLight");};
+    while(!ready()&&performance.now()-started<90000){
+      const before=h.renderer.frame_count;h.renderer.render(scene,camera);await h.device.queue.onSubmittedWorkDone();calls++;
+      const why=h.renderer._lastFrameDeferral??"unknown";deferrals[why]=(deferrals[why]??0)+1;
+      if(h.renderer.deviceLost||h.errors.length)throw new Error(label+": "+h.errors.join(";"));
+      if(h.renderer.frame_count===before)await new Promise(r=>setTimeout(r,8));
+    }
+    const prepared={calls,submitted:h.renderer.frame_count-startCount,deferrals,route:h.getRoute(),passes:h.getPasses(),world:h.renderer.globalIlluminationEvidence(scene)};
+    check(ready(),label+": missing actual HitLight route "+JSON.stringify(prepared));
     await h.tick(scene,camera,6);
-    const route=h.getRoute(),passes=h.getPasses();
-    check(passes.includes("Refl/HitLight")&&route?.shadow&&route.materials, label+": missing actual HitLight world route");
+    const settled=prepared.submitted,route=h.getRoute(),passes=h.getPasses();
+    check(passes.includes("Refl/HitLight")&&route?.shadow&&route.materials,label+": actual HitLight route lost after ready "+JSON.stringify({prepared,route,passes}));
     const roi=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54);
-    return {label,settled,route,passes,luma:luma709(roi.mean),rgb:roi.mean,count:roi.count};
+    const receipt={label,settled,prepared,route,passes,luma:luma709(roi.mean),rgb:roi.mean,count:roi.count};physicalReceipts.push(receipt);return receipt;
   };
   try {
     armCaptureOverrides(["revert.p1-hl-indirect","revert.p1-hl-emissive"]);
+    await h.renderer.prepare(scene);
     const weakOnly=await capture("weak-only");
     scene.physical_environment.setSolarEnabled(true);
     const blockedSun=await capture("strong-sun-occluded-weak-visible");
@@ -468,8 +495,8 @@ export async function runR301WeakLightGpuOracle() {
     clearCaptureOverrides();
     const history=await auditR301LightHistory(h,scene,camera,pt);
     check(!h.errors.length,JSON.stringify(h.errors));
-    return {passed:true,records,history,scope:"Actual production mirror HitLight receiver and same-count direct/GI actual source history."};
-  } finally {clearCaptureOverrides();await h.dispose([scene]);}
+    return {passed:history.passed===true,records,history,scope:"Actual production mirror HitLight receiver and same-count direct/GI actual source history."};
+  } catch(error){return {passed:false,reason:String(error),records:physicalReceipts,errors:h.errors};}finally {clearCaptureOverrides();await h.dispose([scene]);}
 }
 
 export async function runReflectionHitMaterialSmokeGpuOracle() {

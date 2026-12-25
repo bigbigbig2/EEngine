@@ -6,7 +6,7 @@ import {
 } from "../lighting/shared_shadow_volume.js";
 import { projectNativeMaterial, type NativeMaterialProgram } from "./native_material.js";
 import { AUTHORED_HEIGHT_OUTPUT, AUTHORED_DELTA_GLASS_OUTPUT, AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_STRENGTH, AUTHORED_HEIGHT_DISTANCE } from "../../material/InternalAuthoredHeightMaterial.js";
-import { AUTHORED_HEIGHT_BUMP_WGSL } from "../authored_height_bump.js";
+import { AUTHORED_HEIGHT_BUMP_WGSL,AUTHORED_SPECULAR_NORMAL_WGSL } from "../authored_height_bump.js";
 import { nativePacketVisibilityShader } from "./native_packet_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
@@ -906,6 +906,7 @@ export function nativeTransparencyDescriptor(
     voidOutput: profile.layers === "insert",
     needsWorldPosition: profile.layers !== "insert",
     needsNormal: isRefractive,
+    sourceBoundary:hasAuthoredDeltaGlass,
     needsTangent: (isShadingPhase && !profile.unlit && hasMappedNormal) || (isRefractive && Boolean(effectiveProgram.outputs.normalTS)),
     lightingLayout: [
       ...layout,
@@ -972,6 +973,7 @@ ${
 }
 ${isShadingPhase ? OPTICAL_TRANSPORT_WGSL : ""}
 ${hasAuthoredHeight ? AUTHORED_HEIGHT_BUMP_WGSL : ""}
+${hasAuthoredDeltaGlass ? AUTHORED_SPECULAR_NORMAL_WGSL : ""}
 ${phaseNeedsFeedback ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
 ${profile.layers === "shade" ? NATIVE_OIT_WEIGHT_WGSL : ""}
 ${
@@ -1050,17 +1052,20 @@ ${
   ${
     hasAuthoredHeight
       ? `let authored_h = vec3f(${effectiveProgram.outputs[AUTHORED_HEIGHT_OUTPUT]!.map(ref=>`values[${ref}u]`).join(", ")});
-  let n_sh = ee_authored_height_normal(normal, pos_dx, pos_dy, authored_h, ${scalar(AUTHORED_HEIGHT_STRENGTH, "0.0")}, ${scalar(AUTHORED_HEIGHT_DISTANCE, "0.0")}, 1.0);`
+  let n_sh_source = ee_authored_height_normal(normal, pos_dx, pos_dy, authored_h, ${scalar(AUTHORED_HEIGHT_STRENGTH, "0.0")}, ${scalar(AUTHORED_HEIGHT_DISTANCE, "0.0")}, 1.0);`
       : effectiveProgram.outputs.normalTS
       ? `let basis_r = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);
   let n_ts = vec3f(values[${effectiveProgram.outputs.normalTS[0]}u], values[${effectiveProgram.outputs.normalTS[1]}u], values[${effectiveProgram.outputs.normalTS[2]}u]);
   let n_sh_raw = basis_r * n_ts;
-  let n_sh = select(normal, normalize(n_sh_raw), dot(n_sh_raw, n_sh_raw) > 1e-10);`
-      : "let n_sh = normal;"
+  let n_sh_source = select(normal, normalize(n_sh_raw), dot(n_sh_raw, n_sh_raw) > 1e-10);`
+      : "let n_sh_source = normal;"
   }
+  ${hasAuthoredDeltaGlass?`let source_wo=native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix);
+  let n_sh=ee_authored_valid_specular_normal(geometric,source_wo,n_sh_source);
+  let source_geom=select(-geometric,geometric,authored_front);`:`let n_sh=n_sh_source;let source_geom=geometric;`}
   return vec4u(
     pack2x16snorm(refr_oct_encode(n_sh)),
-    pack2x16snorm(refr_oct_encode(geometric)),
+    pack2x16snorm(refr_oct_encode(source_geom)),
     pack4x8unorm(vec4f(sqrt(clamp(base_col, vec3f(0.0), vec3f(1.0))), sqrt(rough))),
     (fragment.material & 0xffffu) | ((fragment.identity.x & 0xffffu) << 16u)
   );

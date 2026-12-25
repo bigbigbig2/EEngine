@@ -10,7 +10,8 @@ import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
 import { nativeGeometryInputsWgsl, nativeGeometryUsesSample } from "./native_geometry_inputs.js";
 import {
   nativePublicationCachedConstantAccessors,
-  NATIVE_MATERIAL_HASHED_ALPHA_FLAG
+  NATIVE_MATERIAL_HASHED_ALPHA_FLAG,
+  NATIVE_MATERIAL_CONSTANT_EON_FLAG
 } from "../../gpu/NativePublicationAbi.js";
 import {
   VIRTUAL_TEXTURE_TILE_FEEDBACK_WGSL,
@@ -223,7 +224,7 @@ export function canUseMicroVisAttr(
     if (pts === 0 || input.domain === "dynamic" || input.domain === "nonlocal") {
       continue;
     }
-    if (input.name === "uv2") {
+    if (input.name === "uv2" || input.name === "_eeSourceObjectPosition") {
       return false;
     }
     if (pts === 3 && input.name !== "uv0" && input.name !== "uv1") {
@@ -1441,6 +1442,7 @@ export const GEOMETRY_INPUTS: Readonly<Record<string, number>> = Object.freeze({
   [RAY_MATERIAL_INPUT.geometricNormal]: 16,
   [RAY_MATERIAL_INPUT.front]: 17,
   [RAY_MATERIAL_INPUT.primary]: 18,
+  _eeSourceObjectPosition:19,
 });
 
 /** Shared native PBR/IBL/solar math. Raster profiles supply geometry and inputs;
@@ -1630,7 +1632,7 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
   );`
       : `material.anisoTangent = vec3f(0.0);`
   }
-  ${sourceIndependentMaterialWgsl(program)}
+  ${sourceIndependentMaterialWgsl(program,"select(resolved.world_plane.xyz,-resolved.world_plane.xyz,dot(resolved.world_plane.xyz,native_safe_normal(select(vec3f(settings.view_matrix[0].z,settings.view_matrix[1].z,settings.view_matrix[2].z),settings.camera_position_exposure.xyz-position,dot(vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w),vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w))>1e-20),normal))<0.0)","native_safe_normal(select(vec3f(settings.view_matrix[0].z,settings.view_matrix[1].z,settings.view_matrix[2].z),settings.camera_position_exposure.xyz-position,dot(vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w),vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w))>1e-20),normal)","length(vec3f(dot(frame_instances[work.instance_slot].affine_0.xyz,normal),dot(frame_instances[work.instance_slot].affine_1.xyz,normal),dot(frame_instances[work.instance_slot].affine_2.xyz,normal)))")}
   ${
     foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
@@ -1701,7 +1703,8 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
   cl_s1 = select(vec4u(0u), deferred_packed.slab1, deferred_packed.has_slab1);
   cl_s2 = select(vec4u(0u), deferred_packed.slab2, deferred_packed.has_slab1 && deferred_packed.has_slab2);
   if (route.w == 0u) {
-    closure_pool_write_eon(pixel, deferred_packed.eon_u8);
+    // Material directory already published the exact current constant winner.
+    cl_eon=select(deferred_packed.eon_u8,0u,(raster_flags & ${NATIVE_MATERIAL_CONSTANT_EON_FLAG}u)!=0u);
     publish_reflection_lobes(pixel, cl_s1, cl_s2);
   }
 `;
@@ -2065,7 +2068,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   );`
       : `material.anisoTangent = vec3f(0.0);`
   }
-  ${sourceIndependentMaterialWgsl(program)}
+  ${sourceIndependentMaterialWgsl(program,"select(resolved.world_plane.xyz,-resolved.world_plane.xyz,dot(resolved.world_plane.xyz,native_safe_normal(select(vec3f(settings.view_matrix[0].z,settings.view_matrix[1].z,settings.view_matrix[2].z),settings.camera_position_exposure.xyz-position,dot(vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w),vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w))>1e-20),normal))<0.0)","native_safe_normal(select(vec3f(settings.view_matrix[0].z,settings.view_matrix[1].z,settings.view_matrix[2].z),settings.camera_position_exposure.xyz-position,dot(vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w),vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w))>1e-20),normal)","length(vec3f(dot(frame_instances[work.instance_slot].affine_0.xyz,normal),dot(frame_instances[work.instance_slot].affine_1.xyz,normal),dot(frame_instances[work.instance_slot].affine_2.xyz,normal)))")}
   ${
     foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
@@ -2404,6 +2407,7 @@ fn main(
     wg_cl_uniform_tile = select(0u, 1u, (packed_xy & 0x8000u) != 0u && (wg_base + 64u) <= ov_count);
   }
   let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;
+  var cl_eon=0u;
   var cl_has1 = false;
   var cl_has2 = false;
   var cl_tflags = 0u;
@@ -2442,7 +2446,7 @@ ${microMaterial}
       }
     }
   }
-  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2);
+  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2, cl_eon, route.w==0u);
 }
 `;
     return nativeSurfaceVtProbeWgsl(microSource, profile.vtProbe);
@@ -2910,6 +2914,7 @@ ${
     wg_cl_uniform_tile = ${profile.compact ? "select(0u, 1u, route.w == 0u && (packed_xy & 0x8000u) != 0u && ((group.y * groups.x + group.x) * 64u + 64u) <= pixel_count)" : "0u"};
   }
   let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;
+  var cl_eon=0u;
   var cl_has1 = false;
   var cl_has2 = false;
   var cl_tflags = 0u;
@@ -2954,7 +2959,7 @@ ${
       }
     }
   }
-  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2);`
+  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2, cl_eon, route.w==0u);`
     : `  if (!lane_active) { return; }
   let effective_key = select(lane_key, wg_representative_key, tile_broadcast);
   if (view_geometry_key_is_mrt(effective_key)) { return; }

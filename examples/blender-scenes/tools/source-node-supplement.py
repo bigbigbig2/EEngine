@@ -6,10 +6,13 @@ Linked library source material names are resolved only through an exact graph ma
 """
 import bpy,json,hashlib,sys,os
 sys.path.insert(0,os.path.dirname(os.path.realpath(__file__)))
-from authored_sky import source_curve_table
+from authored_sky import source_curve_table,source_xyz_matrix,f32
+import numpy as np
 args=sys.argv[sys.argv.index('--')+1:]
 oldpath,outpath=args
 data=json.load(open(oldpath,encoding='utf8')); mats=[]
+space=source_xyz_matrix(); assert space['sceneLinear']=='Linear Rec.709',space['sceneLinear']
+luminance=[f32(v) for v in np.linalg.inv(np.asarray(space['xyzToLinearRgb'],dtype=np.float32))[1]]
 def val(v):
  if isinstance(v,(str,bool,int,float)): return v
  try: return [float(x) for x in v]
@@ -44,6 +47,6 @@ for env in data['sourceMaterialContracts']:
   use.append({"object":ob.name,"data":mesh.name,"texspaceLocation":list(mesh.texspace_location),"texspaceSize":list(mesh.texspace_size),"uvLayers":[x.name for x in mesh.uv_layers],"activeUV":mesh.uv_layers.active.name if mesh.uv_layers.active else None,"attributes":[{"name":a.name,"domain":a.domain,"type":a.data_type} for a in mesh.attributes]})
  library=mat.library.filepath if mat.library else None
  library_sha=hashlib.sha256(open(bpy.path.abspath(library),"rb").read()).hexdigest() if library else None
- mats.append({"material":oldname,"originalName":mat.name,"library":library,"librarySha256":library_sha,"contractDigest":env['digest'],"nodeFields":supplements,"meshConsumers":use})
+ mats.append({"material":oldname,"originalName":mat.name,"library":library,"librarySha256":library_sha,"contractDigest":env['digest'],"nodeFields":supplements,"meshConsumers":use,"sourceLinearRgbToY":luminance,"sourceColorSpace":space})
 result={"schema":"eengine-source-node-supplement-v1","blenderVersion":bpy.app.version_string,"blendSha256":hashlib.sha256(open(bpy.data.filepath,'rb').read()).hexdigest(),"materials":mats}
 json.dump(result,open(outpath,'w',encoding='utf8'),ensure_ascii=False,sort_keys=True,separators=(',',':'));print("SOURCE_NODE_SUPPLEMENT",len(mats),result['blendSha256'])

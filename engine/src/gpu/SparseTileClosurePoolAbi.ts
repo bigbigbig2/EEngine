@@ -716,6 +716,8 @@ var<workgroup> wg_cl_base2: u32;
 var<workgroup> wg_cl_ok1: u32;
 var<workgroup> wg_cl_ok2: u32;
 var<workgroup> wg_cl_tile_idx: u32;
+var<workgroup> wg_cl_eon_base:u32;
+var<workgroup> wg_cl_eon_bytes:array<u32,64>;
 
 fn closure_pool_tile_has_bit(pixel: vec2u) -> bool {
   let meta0 = closure_pool_load_v4(0u);
@@ -871,7 +873,9 @@ fn closure_pool_emit_workgroup(
   has_slab2: bool,
   tile_flags: u32,
   slab1: vec4u,
-  slab2: vec4u
+  slab2: vec4u,
+  eon_value:u32,
+  eon_final_owner:bool
 ) {
   if (lane == 0u) {
     let m0 = closure_pool_load_v4(0u);
@@ -884,7 +888,9 @@ fn closure_pool_emit_workgroup(
       atomicLoad(&deferred_closure_ctrl[st0]) == 0u
     );
     let eff_u = is_uniform_tile && in_tile_bounds && prev_clear;
-    wg_cl_tiles_x = (m0.x & 0x7fffffffu) | select(0u, 0x80000000u, eff_u);
+    wg_cl_eon_base=0u;
+    if(eon_final_owner && m0.x!=0u){wg_cl_eon_base=atomicLoad(&deferred_closure_pool[8u]);}
+    wg_cl_tiles_x = (m0.x & 0x3fffffffu) | select(0u, 0x80000000u, eff_u) | select(0u,0x40000000u,wg_cl_eon_base!=0u);
     wg_cl_tile_idx = t0_idx;
     wg_cl_meta0 = m0;
     wg_cl_meta1 = closure_pool_load_v4(1u);
@@ -899,8 +905,24 @@ fn closure_pool_emit_workgroup(
     wg_cl_ok2 = 0u;
   }
   let packed_tx = workgroupUniformLoad(&wg_cl_tiles_x);
-  let tiles_x = packed_tx & 0x7fffffffu;
+  let tiles_x = packed_tx & 0x3fffffffu;
   let uniform_meta1 = workgroupUniformLoad(&wg_cl_meta1);
+  if((packed_tx & 0x40000000u)!=0u) {
+    // Full/partial single-bin tiles have 64 unique row-major queue lanes,
+    // including explicit padding. Four byte contributions become one OR.
+    // Other mixed-bin queues are not tile-coherent: retain exact lane OR.
+    if(is_uniform_tile) {
+      wg_cl_eon_bytes[lane]=eon_value;
+      workgroupBarrier();
+      if(lane<16u) {
+        let i=lane*4u;
+        let packed=wg_cl_eon_bytes[i]|(wg_cl_eon_bytes[i+1u]<<8u)|(wg_cl_eon_bytes[i+2u]<<16u)|(wg_cl_eon_bytes[i+3u]<<24u);
+        if(packed!=0u){atomicOr(&deferred_closure_pool[wg_cl_eon_base+wg_cl_tile_idx*16u+lane],packed);}
+      }
+    } else {
+      closure_pool_write_eon(pixel,eon_value);
+    }
+  }
   if (tiles_x == 0u || uniform_meta1.x == 0u) {
     return;
   }
@@ -1204,6 +1226,7 @@ var<workgroup> wg_m1_hi: atomic<u32>;
 var<workgroup> wg_m2_lo: atomic<u32>;
 var<workgroup> wg_m2_hi: atomic<u32>;
 var<workgroup> wg_tflags: atomic<u32>;
+var<workgroup> wg_eon: array<u32,64>;
 
 fn prealloc_try_reserve(word_idx: u32, amount: u32, cap: u32) -> u32 {
   var cur = atomicLoad(&ctrl[word_idx]);
@@ -1225,7 +1248,11 @@ fn pre_alloc_extended_tiles(
   @builtin(local_invocation_id) lid: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  if (lane == 0u) {
+  // Final EON publication is requested only by the post-recovery NativeSurface owner.
+  let final_eon=(settings.tiles_y & 0x80000000u)!=0u;
+  let slab_enabled=(settings.tiles_y & 0x40000000u)==0u;
+  let tiles_y=settings.tiles_y & 0x3fffffffu;
+  if (lane == 0u && slab_enabled) {
     atomicStore(&wg_m1_lo, 0u);
     atomicStore(&wg_m1_hi, 0u);
     atomicStore(&wg_m2_lo, 0u);
@@ -1241,7 +1268,8 @@ fn pre_alloc_extended_tiles(
   let s1_cap = meta1.x;
   let s2_cap = meta1.z;
 
-  if (tiles_x != 0u && s1_cap != 0u && pixel.x < settings.width && pixel.y < settings.height) {
+  var eon=0u;
+  if (tiles_x != 0u && ((slab_enabled && s1_cap != 0u) || final_eon) && pixel.x < settings.width && pixel.y < settings.height) {
     let vis = textureLoad(visibility, vec2i(pixel), 0).xy;
     if (!(vis.x == 0xffffffffu && vis.y == 0xffffffffu)) {
       let inst_slot = vis.x;
@@ -1250,7 +1278,8 @@ fn pre_alloc_extended_tiles(
         if (mat_slot < arrayLength(&raster_directory)) {
           let rdir = raster_directory[mat_slot];
           let rflags = rdir.z;
-          if ((rflags & 16u) != 0u) {
+          if(final_eon && (rdir.w & 3u)==3u) { eon=(rdir.w>>8u)&255u; }
+          if (slab_enabled && s1_cap != 0u && (rflags & 16u) != 0u) {
             let bit = (lid.y << 3u) | lid.x;
             if (bit < 32u) {
               atomicOr(&wg_m1_lo, 1u << bit);
@@ -1272,9 +1301,25 @@ fn pre_alloc_extended_tiles(
       }
     }
   }
+  if(final_eon){wg_eon[lane]=eon;}
   workgroupBarrier();
 
-  if (lane == 0u && tiles_x != 0u && group.x < settings.tiles_x && group.y < settings.tiles_y) {
+  // Four lanes own four disjoint vec4 words (16 bytes/lane). Dynamic EON lanes
+  // are zero here; their actual later Native compute pass atomically ORs only
+  // its byte. No early recovery winner or fragment can overwrite these words.
+  if (final_eon && lane < 4u && tiles_x != 0u && group.x < settings.tiles_x && group.y < tiles_y) {
+    let base=pool[2u].x;
+    if(base!=0u){
+      var packed=vec4u(0u);
+      for(var w=0u;w<4u;w++){
+        let i=lane*16u+w*4u;
+        packed[w]=wg_eon[i]|(wg_eon[i+1u]<<8u)|(wg_eon[i+2u]<<16u)|(wg_eon[i+3u]<<24u);
+      }
+      let tile_idx=group.y*tiles_x+group.x;
+      pool[(base>>2u)+tile_idx*4u+lane]=packed;
+    }
+  }
+  if (slab_enabled && lane == 0u && tiles_x != 0u && group.x < settings.tiles_x && group.y < tiles_y) {
     let m1_lo = atomicLoad(&wg_m1_lo);
     let m1_hi = atomicLoad(&wg_m1_hi);
     if ((m1_lo | m1_hi) != 0u) {

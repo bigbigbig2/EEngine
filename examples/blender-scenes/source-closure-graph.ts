@@ -12,6 +12,8 @@ export interface SourceNode {
   readonly type: string;
   readonly inputs: readonly SourceSocket[];
   readonly distribution?: string;
+  readonly operation?:string;
+  readonly space?:string;
   readonly extension?:string;
   readonly interpolation?:string;
   readonly projection?:string;
@@ -19,7 +21,7 @@ export interface SourceNode {
   readonly image?:{readonly sha256:string;readonly colorSpace:string;readonly encoding:string;readonly bytes:number;readonly size:readonly number[];readonly asset:string};
   readonly colorRamp?:{readonly interpolation:string;readonly colorMode:string;readonly elements:readonly {readonly position:number;readonly color:readonly number[]}[]};
 }
-export interface SourceNodeSupplement { readonly schema:"eengine-source-node-supplement-v1"; readonly material:string; readonly contractDigest:string; readonly blendSha256:string; readonly nodeFields:Readonly<Record<string,Readonly<Record<string,unknown>>>>; readonly geometryUV?:{readonly sourceSha256:string;readonly proofSha256:string;readonly allPrimitivesQualified:true}; readonly geometryColor?:{readonly attribute:"Col";readonly sourceSha256:string;readonly proofSha256:string;readonly quantization:"linear-unorm8";readonly allPrimitivesQualified:true}; }
+export interface SourceNodeSupplement { readonly schema:"eengine-source-node-supplement-v1"; readonly material:string; readonly contractDigest:string; readonly blendSha256:string; readonly nodeFields:Readonly<Record<string,Readonly<Record<string,unknown>>>>; readonly sourceLinearRgbToY?:readonly number[]; readonly nestedDisplacementCancellation?:{readonly algorithm:"cycles-02f0899d78e3-overwritten-bump-offset";readonly contractDigest:string;readonly proofSha256:string}; readonly geometryConstants?:{readonly sourceSha256:string;readonly proofSha256:string;readonly colors:Readonly<Record<string,readonly number[]>>;readonly allPrimitivesQualified:true}; readonly geometryGenerated?:{readonly sourceSha256:string;readonly proofSha256:string;readonly location:readonly number[];readonly size:readonly number[];readonly allPrimitivesQualified:true}; readonly geometryUV?:{readonly sourceSha256:string;readonly proofSha256:string;readonly allPrimitivesQualified:true}; readonly geometryColor?:{readonly attribute:"Col";readonly sourceSha256:string;readonly proofSha256:string;readonly quantization:"linear-unorm8";readonly allPrimitivesQualified:true}; }
 export interface IndependentClosureSource {
   readonly material: string;
   readonly kind: string;
@@ -71,12 +73,39 @@ export function lowerIndependentClosureGraph(source: IndependentClosureSource, e
 
   const rough=scalar(constantSocket(g,"Roughness"));
   if(rough<0||rough>1) return undefined;
-  // A connected displacement expression cannot be silently treated as no bump.
-  if(source.sourceNodes.some(n=>n.type==="ShaderNodeOutputMaterial" && n.inputs.some(i => i.identifier==="Displacement" && i.links.length))) return undefined;
+  // The authored MaterialOutput BUMP-only OBJECT displacement is a separate
+  // global source normal, not a legacy baked normal or the explicit Bump node.
+  const displacementInput=source.sourceNodes.filter(n=>n.type==="ShaderNodeOutputMaterial").flatMap(n=>n.inputs.filter(i=>i.identifier==="Displacement"&&i.links.length));
+  let displacement:SourceNode|undefined;
+  if(displacementInput.length){
+    if(source.displacementMethod!=="BUMP"||displacementInput.length!==1||displacementInput[0]!.links.length!==1||displacementInput[0]!.links[0]![1]!=="Displacement")return undefined;
+    displacement=byName.get(displacementInput[0]!.links[0]![0]);
+    if(displacement?.type!=="ShaderNodeDisplacement"||displacement.space!=="OBJECT"||requiredSocket(displacement,"Normal").links.length||!zeroVec(constantSocket(displacement,"Normal")))return undefined;
+    // Pinned Cycles simplify() refines nested Bump C/X/Y before
+    // bump_from_displacement() copies its whole dependency graph and assigns
+    // every copied node the same outer bump mode. The three inner samples
+    // collapse to identical values within each outer leg; its unlinked base
+    // Geometry.Normal has no derivative. The global displacement gradient is
+    // zero in this exact structural case, independently verified on the
+    // actual source normal output, not a generic ignored displacement rule.
+    const dn=requiredSocket(d,"Normal"),gn=requiredSocket(g,"Normal");
+    if(dn.links.length||gn.links.length){
+      const q=extra?.nestedDisplacementCancellation;
+      if(q?.algorithm!=="cycles-02f0899d78e3-overwritten-bump-offset"||q.contractDigest!==extra?.contractDigest||
+        dn.links.length!==1||gn.links.length!==1||dn.links[0]![0]!==gn.links[0]![0]||dn.links[0]![1]!=="Normal"||gn.links[0]![1]!=="Normal")return undefined;
+      const bump=byName.get(dn.links[0]![0]),height=requiredSocket(displacement,"Height");
+      const mul=height.links.length===1&&height.links[0]![1]==="Value"?byName.get(height.links[0]![0]):undefined;
+      if(bump?.type!=="ShaderNodeBump"||requiredSocket(bump,"Normal").links.length||!zeroVec(constantSocket(bump,"Normal"))||
+        mul?.type!=="ShaderNodeMath"||mul.operation!=="MULTIPLY"||extra?.nodeFields[mul.name]?.use_clamp!==false)return undefined;
+      const v=requiredSocket(mul,"Value"),w=requiredSocket(mul,"Value_001");
+      if(v.links.length!==1||v.links[0]![0]!==bump.name||v.links[0]![1]!=="Normal"||w.links.length!==0)return undefined;
+      displacement=undefined;
+    }
+  }
   const builder=new AppearanceGraphBuilder();
   const colorMemo=new Map<string,AppearanceRef>();
   const resolving=new Set<string>();
-  const op=(name:"add"|"subtract"|"multiply"|"divide"|"min"|"max"|"mix"|"clamp"|"source-srgb",...refs:AppearanceRef[])=>builder.operation(name,...refs);
+  const op=(name:"add"|"subtract"|"multiply"|"divide"|"min"|"max"|"mix"|"clamp"|"source-srgb"|"sin"|"source-noise-fbm"|"source-saturation",...refs:AppearanceRef[])=>builder.operation(name,...refs);
   const constantColor=(v:unknown):AppearanceRef=> {
     const rgba=vector(v,4);
     if(rgba.slice(0,3).some(x=>x<0))throw new Error("Negative source closure RGB");
@@ -89,17 +118,64 @@ export function lowerIndependentClosureGraph(source: IndependentClosureSource, e
     const [name,output]=socket.links[0]!;
     return readLinked(name,output);
   };
-  let uv0:AppearanceRef|undefined;
-  const sourceUv=(n:SourceNode):AppearanceRef|undefined=>{
-    if(!extra?.geometryUV?.allPrimitivesQualified)return undefined;
-    const v=requiredSocket(n,"Vector");
-    if(v.links.length){
-      if(v.links.length!==1||v.links[0]![1]!=="UV"||byName.get(v.links[0]![0])?.type!=="ShaderNodeTexCoord")return undefined;
+  let uv0:AppearanceRef|undefined,sourceUV:AppearanceRef|undefined,generated:AppearanceRef|undefined;
+  const getUV=()=>extra?.geometryUV?.allPrimitivesQualified?(uv0??=builder.input("uv0",2,"surface",undefined,"uv0")):undefined;
+  const blenderUV=()=>{
+    const uv=getUV();if(uv===undefined)return undefined;
+    return sourceUV??=builder.combine(builder.swizzle(uv,[0]),op("subtract",builder.constant(1),builder.swizzle(uv,[1])),builder.constant(0));
+  };
+  const getGenerated=()=>{
+    const qualifier=extra?.geometryGenerated;if(!qualifier?.allPrimitivesQualified)return undefined;
+    if(generated!==undefined)return generated;
+    const location=vector(qualifier.location,3),size=vector(qualifier.size,3);
+    if(size.some(v=>v<=0))return undefined;
+    const local=builder.input("_eeSourceObjectPosition",3,"geometry");
+    // Engine source positions already use the authenticated glTF Y-up transform.
+    const blender=builder.combine(builder.swizzle(local,[0]),op("multiply",builder.swizzle(local,[2]),builder.constant(-1)),builder.swizzle(local,[1]));
+    // Pinned Cycles mesh_texture_space: source scale=.5/size, source loc=loc*scale-.5.
+    const scale=size.map(v=>Math.fround(.5/v)),loc=location.map((v,i)=>Math.fround(Math.fround(v*scale[i]!)-.5));
+    generated=op("subtract",op("multiply",blender,builder.constant(scale)),builder.constant(loc));
+    return generated;
+  };
+  const coordsMemo=new Map<string,AppearanceRef>();
+  const readCoords=(name:string,output:string):AppearanceRef|undefined=>{
+    const key=name+":"+output;const cached=coordsMemo.get(key);if(cached!==undefined)return cached;
+    const n=byName.get(name);if(!n)return undefined;
+    let result:AppearanceRef|undefined;
+    if(n.type==="ShaderNodeTexCoord"){
+      if(output==="UV")result=blenderUV();
+      else if(output==="Generated")result=getGenerated();
+    }else if(n.type==="ShaderNodeMapping"&&output==="Vector"){
+      const input=requiredSocket(n,"Vector");if(input.links.length!==1)return undefined;
+      const v=readCoords(input.links[0]![0],input.links[0]![1]);if(v===undefined)return undefined;
+      const type=extra?.nodeFields[name]?.vector_type,location=vector(constantSocket(n,"Location"),3),scale=vector(constantSocket(n,"Scale"),3),rot=vector(constantSocket(n,"Rotation"),3);
+      if(rot[0]!==0||rot[1]!==0||scale.some(v=>v===0)||(type!=="POINT"&&type!=="TEXTURE"))return undefined;
+      const zRotate=(v:AppearanceRef,angle:number)=>{
+        if(angle===0)return v;
+        const x=builder.swizzle(v,[0]),y=builder.swizzle(v,[1]),c=builder.constant(Math.cos(angle)),s=builder.constant(Math.sin(angle));
+        return builder.combine(op("subtract",op("multiply",x,c),op("multiply",y,s)),op("add",op("multiply",x,s),op("multiply",y,c)),builder.swizzle(v,[2]));
+      };
+      result=type==="POINT"?op("add",zRotate(op("multiply",v,builder.constant(scale)),rot[2]!),builder.constant(location)):
+        op("divide",zRotate(op("subtract",v,builder.constant(location)),-rot[2]!),builder.constant(scale));
     }
-    return uv0??=builder.input("uv0",2,"surface",undefined,"uv0");
+    if(result!==undefined)coordsMemo.set(key,result);return result;
+  };
+  const textureCoords=(n:SourceNode):AppearanceRef|undefined=>{
+    const v=requiredSocket(n,"Vector");
+    if(!v.links.length||v.links.length===1&&v.links[0]![1]==="UV"&&byName.get(v.links[0]![0])?.type==="ShaderNodeTexCoord")return getUV();
+    if(v.links.length!==1)return undefined;
+    const xyz=readCoords(v.links[0]![0],v.links[0]![1]);if(xyz===undefined)return undefined;
+    return builder.combine(builder.swizzle(xyz,[0]),op("subtract",builder.constant(1),builder.swizzle(xyz,[1])));
+  };
+  const proceduralCoords=(n:SourceNode):AppearanceRef|undefined=>{
+    const v=requiredSocket(n,"Vector");if(!v.links.length)return getGenerated();
+    if(v.links.length!==1)return undefined;
+    return readCoords(v.links[0]![0],v.links[0]![1]);
   };
   const luma=(color:AppearanceRef):AppearanceRef=>{
-    const terms=[.2126,.7152,.0722].map((v,i)=>op("multiply",builder.swizzle(color,[i]),builder.constant(v)));
+    // Pinned Linear Rec.709 source OCIO inverse XYZ matrix luminance row.
+    const coefficients=extra?.sourceLinearRgbToY??[.21263912320137024,.7151691913604736,.07219276577234268];
+    const terms=vector(coefficients,3).map((v,i)=>op("multiply",builder.swizzle(color,[i]),builder.constant(v)));
     return op("add",op("add",terms[0]!,terms[1]!),terms[2]!);
   };
   const scalarInput=(n:SourceNode,id:string):AppearanceRef|undefined=>{
@@ -107,9 +183,10 @@ export function lowerIndependentClosureGraph(source: IndependentClosureSource, e
     if(!input.links.length)return builder.constant(scalar(input.value));
     if(input.links.length!==1)return undefined;
     const [name,out]=input.links[0]!;
-    // Only color-to-float conversion on known RGB outputs is admitted here.
-    if(out!=="Color"&&out!=="Result_Color")return undefined;
-    const color=readLinked(name,out);return color===undefined?undefined:luma(color);
+    const value=readLinked(name,out);if(value===undefined)return undefined;
+    if(out==="Color"||out==="Result_Color")return luma(value);
+    if(out==="Fac"||out==="Value"||out==="Result_Float")return value;
+    return undefined;
   };
   const readLinked=(name:string,output:string):AppearanceRef|undefined=>{
     const key=name+":"+output;
@@ -127,10 +204,13 @@ export function lowerIndependentClosureGraph(source: IndependentClosureSource, e
         if(attrs?.attribute_name==="Col"&&attrs.attribute_type==="GEOMETRY"&&extra?.geometryColor?.attribute==="Col"&&
            extra.geometryColor.allPrimitivesQualified&&extra.geometryColor.quantization==="linear-unorm8"){
           result=builder.input("vertexColor",3,"geometry",{low:0,high:1});
+        }else if(attrs?.attribute_type==="GEOMETRY"&&typeof attrs.attribute_name==="string"&&extra?.geometryConstants?.allPrimitivesQualified){
+          const v=extra.geometryConstants.colors[attrs.attribute_name];
+          if(v)result=builder.constant(vector(v,3));
         }
       }else if(n.type==="ShaderNodeTexImage"&&output==="Color"){
         if(n.extension!=="REPEAT"||n.interpolation!=="Linear"||n.projection!=="FLAT"||n.image?.colorSpace!=="sRGB")return undefined;
-        const planes=textures?.get(n.image.sha256);const uv=sourceUv(n);if(!planes||uv===undefined)return undefined;
+        const planes=textures?.get(n.image.sha256);const uv=textureCoords(n);if(!planes||uv===undefined)return undefined;
         if(planes.length!==3)return undefined;
         const samples=planes.map(t=>builder.swizzle(builder.texture(snapshotAppearanceTexture(t,"linear-alpha",[0,0],[1,1],0,{low:0,high:1},[0,0,0,0]),uv),[3]));
         result=op("source-srgb",builder.combine(...samples));
@@ -143,6 +223,30 @@ export function lowerIndependentClosureGraph(source: IndependentClosureSource, e
         const f=scalarInput(n,"Fac");if(f===undefined)return undefined;
         const t=op("clamp",op("divide",op("subtract",f,builder.constant(a!.position)),builder.constant(span)),builder.constant(0),builder.constant(1));
         result=op("mix",constantColor(a!.color),constantColor(b!.color),t);
+      }else if(n.type==="ShaderNodeTexNoise"&&(output==="Color"||output==="Fac")){
+        if(attrs?.noise_dimensions!=="3D"||attrs.noise_type!=="FBM"||attrs.normalize!==true||constantSocket(n,"Distortion")!==0)return undefined;
+        const coord=proceduralCoords(n);if(coord===undefined)return undefined;
+        const detail=scalar(constantSocket(n,"Detail")),rough=scalar(constantSocket(n,"Roughness")),lac=scalar(constantSocket(n,"Lacunarity")),scale=scalar(constantSocket(n,"Scale"));
+        if(!Number.isInteger(detail)||detail<0||detail>15||rough<0||rough>1||lac<=0)return undefined;
+        const noise=(ch:number)=>op("source-noise-fbm",builder.swizzle(coord,[0]),builder.swizzle(coord,[1]),builder.swizzle(coord,[2]),builder.constant(scale),builder.constant(detail),builder.constant(rough),builder.constant(lac),builder.constant(ch));
+        result=output==="Fac"?noise(0):builder.combine(noise(0),noise(1),noise(2));
+      }else if(n.type==="ShaderNodeTexWave"&&(output==="Color"||output==="Fac")){
+        if(attrs?.wave_type!=="BANDS"||attrs.bands_direction!=="DIAGONAL"||attrs.wave_profile!=="SIN"||constantSocket(n,"Distortion")!==0)return undefined;
+        const coord=proceduralCoords(n);if(coord===undefined)return undefined;
+        const scaled=op("multiply",op("add",op("multiply",coord,builder.constant(scalar(constantSocket(n,"Scale")))),builder.constant(.000001)),builder.constant(.999999));
+        const sum=op("add",op("add",builder.swizzle(scaled,[0]),builder.swizzle(scaled,[1])),builder.swizzle(scaled,[2]));
+        const p=op("add",op("multiply",sum,builder.constant(10)),builder.constant(scalar(constantSocket(n,"Phase Offset"))));
+        const wave=op("add",builder.constant(.5),op("multiply",builder.constant(.5),op("sin",op("subtract",p,builder.constant(Math.PI/2)))));
+        result=output==="Color"?builder.combine(wave,wave,wave):wave;
+      }else if(n.type==="ShaderNodeMath"&&output==="Value"){
+        if(n.operation!=="MULTIPLY"||attrs?.use_clamp!==false)return undefined;
+        const a=scalarInput(n,"Value"),b=scalarInput(n,"Value_001");if(a===undefined||b===undefined)return undefined;
+        result=op("multiply",a,b);
+      }else if(n.type==="ShaderNodeHueSaturation"&&output==="Color"){
+        if(constantSocket(n,"Hue")!==.5||constantSocket(n,"Value")!==1||constantSocket(n,"Fac")!==1)return undefined;
+        const color=readColor(n,"Color"),sat=scalar(constantSocket(n,"Saturation"));
+        if(color===undefined||sat<0)return undefined;
+        result=builder.combine(...[0,1,2].map(ch=>op("source-saturation",builder.swizzle(color,[0]),builder.swizzle(color,[1]),builder.swizzle(color,[2]),builder.constant(sat),builder.constant(ch))));
       }else if(n.type==="ShaderNodeRGBCurve"&&output==="Color"){
         const curve=attrs?.curveTable as {min:number;max:number;extrapolate:boolean;table:readonly (readonly number[])[]}|undefined;
         const mapping=attrs?.curveMapping as {tone:string;blackLevel:readonly number[];whiteLevel:readonly number[]}|undefined;
@@ -158,8 +262,8 @@ export function lowerIndependentClosureGraph(source: IndependentClosureSource, e
         result=op("mix",col,op("subtract",builder.constant(1),col),f);
       }else if(n.type==="ShaderNodeMix"&&output==="Result_Color"){
         if(attrs?.data_type!=="RGBA"||attrs.factor_mode!=="UNIFORM"||attrs.clamp_result!==false||attrs.clamp_factor!==true)return undefined;
-        const f=requiredSocket(n,"Factor_Float");if(f.links.length)return undefined;
-        const factor=builder.constant(Math.min(1,Math.max(0,scalar(f.value))));
+        const f=scalarInput(n,"Factor_Float");if(f===undefined)return undefined;
+        const factor=op("clamp",f,builder.constant(0),builder.constant(1));
         const a=readColor(n,"A_Color"),b=readColor(n,"B_Color");if(a===undefined||b===undefined)return undefined;
         let combined:AppearanceRef;
         switch(attrs.blend_type){
@@ -200,7 +304,17 @@ export function lowerIndependentClosureGraph(source: IndependentClosureSource, e
     builder.output("_eeClosure"+kind+"Distance",builder.constant(bump.invert?-distance:distance));
     return true;
   };
-  if(!appendHeight(d,"Diffuse")||!appendHeight(g,"Glossy"))return undefined;
+  if(displacement){
+    const h=scalarInput(displacement,"Height");if(h===undefined)return undefined;
+    const mid=scalar(constantSocket(displacement,"Midlevel")),scale=scalar(constantSocket(displacement,"Scale"));
+    const height=op("multiply",op("subtract",h,builder.constant(mid)),builder.constant(scale));
+    for(const kind of ["Diffuse","Glossy"]){
+      builder.output("_eeClosure"+kind+"Height",height);
+      builder.output("_eeClosure"+kind+"Strength",builder.constant(1));
+      builder.output("_eeClosure"+kind+"Distance",builder.constant(1));
+    }
+    builder.output("_eeClosureObjectDisplacement",builder.constant(1));
+  }else if(!appendHeight(d,"Diffuse")||!appendHeight(g,"Glossy"))return undefined;
   builder.output("_eeClosureRoughness",builder.constant(rough));
   builder.output("_eeClosureDistribution",builder.constant(g.distribution==="GGX"?1:2));
   return builder.build();

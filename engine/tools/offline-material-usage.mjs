@@ -82,6 +82,24 @@ export function offlineMaterialInputs(document) {
         normalUvSet: basis, attributeMask: usages[index].geometry.attributeMask | 4 | (basis === 0 ? 8 : 16) } };
     }
   }
+  // Private authenticated authored graph demand, independent of legacy glTF
+  // texture slots. A source graph may need UVs even when the approximated
+  // Principled route had none; only its qualified domain owns that storage.
+  for (let index=0;index<sourceMaterials.length;index++) {
+    const extras=sourceMaterials[index].extras,demand=extras?.eengineAuthoredSourceGeometry;
+    if(!demand)continue;
+    const digest=v=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v);
+    if(!digest(demand.contractDigest)||demand.contractDigest!==extras.eengineSourceMaterialContract||
+       !digest(demand.proofSha256)||!Number.isInteger(demand.attributeMask)||demand.attributeMask===0||
+       (demand.attributeMask&~(8|32))!==0||
+       ((demand.attributeMask&8)!==0?(!Array.isArray(demand.uv0Weights)||demand.uv0Weights.length!==2||
+          !demand.uv0Weights.every(v=>Number.isFinite(v)&&v>0)):demand.uv0Weights!==undefined))
+      throw new Error("Invalid authored source geometry demand identity");
+    const geometry=usages[index].geometry;
+    const uvWeights=[...geometry.uvWeights];
+    if(demand.attributeMask&8){uvWeights[0]=Math.max(uvWeights[0],demand.uv0Weights[0]);uvWeights[1]=Math.max(uvWeights[1],demand.uv0Weights[1]);}
+    usages[index]={...usages[index],geometry:{...geometry,attributeMask:geometry.attributeMask|demand.attributeMask,uvWeights}};
+  }
   // Nanite (SIGGRAPH 2021) implicit tangent space: when a material has UV0/UV1
   // coordinates, derive exact per-triangle tangents analytically in WGSL instead
   // of storing 4 B/vertex explicit tangent + sign streams (~20% geometry savings).

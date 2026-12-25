@@ -36,7 +36,11 @@ test("offline numeric source retains graph alpha route and independent shading-o
   assert.deepEqual(materialExactAlphaLeaves(material), [alpha.texture]);
   assert(!materialExactAlphaLeaves(material).includes(tint.texture));
   assert.equal(loaded.usages[0].geometry.normalUvSet, 0);
-  assert.equal(loaded.usages[0].geometry.attributeMask & 12, 12);
+  assert.equal(loaded.usages[0].geometry.attributeMask & 8, 8, "true UV0 demand must survive");
+  // The existing production implicit tangent contract removes the explicit
+  // stream whenever the material's exact UV0 basis is already available.
+  // Old unconditional mask=12 only describes the explicit-tangent override.
+  assert.equal(loaded.usages[0].geometry.attributeMask & 4, process.env.EENGINE_EXPLICIT_TANGENTS === "1" ? 4 : 0);
   const compiled = compileCanonicalMaterial(material).appearance;
   const evaluated = evaluateCompiledAppearance(compiled, { inputs: { uv0: [.3, .6] },
     sample: binding => binding.texture === alpha.texture ? [0, 0, 0, .375] : [.2, .5, .8, 1] });
@@ -79,4 +83,17 @@ test("RGB-derived coverage keeps its primary image resident; alpha-only and shad
   const rgb = offlineMaterialInputs(source);
   assert.equal(rgb.textureBindings[0][0].residentPrimary, true);
   assert.equal(rgb.textureBindings[0][1].residentPrimary, false);
+});
+
+
+test("authenticated authored source geometry keeps genuine extra UV/Col demand without affecting ordinary data", () => {
+  const source={materials:[{name:"ordinary"}]}, plain=offlineMaterialInputs(source).usages[0].geometry;
+  assert.equal(plain.attributeMask & 8,0, "ordinary material has no new source UV demand");
+  const digest="a".repeat(64), proof="b".repeat(64);
+  source.materials[0].extras={eengineSourceMaterialContract:digest,eengineAuthoredSourceGeometry:{contractDigest:digest,proofSha256:proof,attributeMask:8|32,uv0Weights:[2,3]}};
+  const admitted=offlineMaterialInputs(source).usages[0].geometry;
+  assert.equal(admitted.attributeMask & (8|32),8|32);
+  assert.ok(admitted.uvWeights[0]>=2&&admitted.uvWeights[1]>=3);
+  source.materials[0].extras.eengineAuthoredSourceGeometry.contractDigest="c".repeat(64);
+  assert.throws(()=>offlineMaterialInputs(source),/Invalid authored source geometry demand identity/);
 });

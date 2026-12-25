@@ -10,15 +10,24 @@ const RECT_AREA_DEFAULT_DISTANCE = 34028234663852886e22;
 export type RectAreaLightRole = "auto" | "direct" | "ambientFill";
 
 export class RectAreaLight extends Light {
+  constructor(){super();Object.defineProperties(this,RECTAREALIGHT_OWN_FIELDS);}
   declare readonly isRectAreaLight: boolean;
   /** Rectangle width in meters along local +X. */
-  width = 1;
+  #width=1;
+  get width():number{return this.#width;}
+  set width(v:number){if(!Object.is(v,this.#width)){this.#width=v;this.notifyChanged();}}
   /** Rectangle height in meters along local +Y. */
-  height = 1;
+  #height=1;
+  get height():number{return this.#height;}
+  set height(v:number){if(!Object.is(v,this.#height)){this.#height=v;this.notifyChanged();}}
   /** Finite cutoff distance from the emitter surface in meters (default: unbounded). */
-  distance = RECT_AREA_DEFAULT_DISTANCE;
+  #distance=RECT_AREA_DEFAULT_DISTANCE;
+  get distance():number{return this.#distance;}
+  set distance(v:number){if(!Object.is(v,this.#distance)){this.#distance=v;this.notifyChanged();}}
   /** When false (default), emits only into the +forward (+Z) half-space. */
-  twoSided = false;
+  #twoSided=false;
+  get twoSided():boolean{return this.#twoSided;}
+  set twoSided(v:boolean){if(v!==this.#twoSided){this.#twoSided=v;this.notifyChanged();}}
   /** Compatibility authoring hint. R3 uses one physical Rect light path
    * regardless of role; no first-four fold or rank-dependent illumination. */
   areaRole: RectAreaLightRole = "auto";
@@ -53,5 +62,14 @@ export class RectAreaLight extends Light {
     this.intensity = value * Math.PI * sides * this.area;
   }
 }
+
+// Preserve the original own enumerable field shape for spreads and
+// explicit serializers while edits now notify the real source owner.
+const RECTAREALIGHT_OWN_FIELDS = {
+  width: {...Object.getOwnPropertyDescriptor(RectAreaLight.prototype,"width")!,enumerable:true},
+  height: {...Object.getOwnPropertyDescriptor(RectAreaLight.prototype,"height")!,enumerable:true},
+  distance: {...Object.getOwnPropertyDescriptor(RectAreaLight.prototype,"distance")!,enumerable:true},
+  twoSided: {...Object.getOwnPropertyDescriptor(RectAreaLight.prototype,"twoSided")!,enumerable:true},
+};
 
 Object.assign(RectAreaLight.prototype, { isRectAreaLight: true });

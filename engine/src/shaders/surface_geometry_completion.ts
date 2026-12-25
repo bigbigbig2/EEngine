@@ -10,6 +10,7 @@ import { residentSurfaceReaderWgsl } from "./resident_surface_reader.js";
  * geometry_needs is a compile-time consumer dependency mask. */
 export function surfaceGeometryCompletionWgsl(needs?: number, narrow = false, bankCount = 4): string {
   const staged = false;
+  const sourceLocal=needs!==undefined&&(needs&(1<<19))!==0;
   const required = (mask: number) => needs === undefined || (needs & mask) !== 0;
   const attributes = (corner: number): string => /* wgsl */ `
     ${
@@ -51,6 +52,7 @@ export function surfaceGeometryCompletionWgsl(needs?: number, narrow = false, ba
   let position_${corner} = surface_source_vertex_position(vertex_${corner});
   let world_${corner} = vec4f(hot_instance_world_position(instance, position_${corner}), 1.0);
   if world_needed { result.position.p${corner} = world_${corner}; }
+  ${sourceLocal ? `result.source_local.p${corner}=vec4f(position_${corner},1.0);` : ""}
   let clip_${corner} = settings.view_projection * world_${corner};
   { ${attributes(corner)} }
 `
@@ -72,6 +74,7 @@ struct GeometryCompletion {
   ${!narrow || required(1 << 4) ? "color: GeometryCorners," : ""}
   ${!narrow || required(1 << 3) ? "uv2: GeometryCorners," : ""}
   position: GeometryCorners,
+  ${sourceLocal?"source_local: GeometryCorners,":""}
   world_plane: vec4f,
 }
 ${

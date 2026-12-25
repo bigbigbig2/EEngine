@@ -44,3 +44,12 @@ fn ee_source_noise_fbm(co:vec3f,scale:f32,detail:f32,rough:f32,lac:f32,channel:f
  return 0.5*sum/norm+0.5;
 }
 `;
+/** Neutral hue/value (the actual source profile): exact chroma rescale preserving hue. */
+export const AUTHORED_SATURATION_WGSL=/* wgsl */`
+fn ee_source_saturation(c:vec3f,s:f32,ch:u32)->f32{
+ let mx=max(c.x,max(c.y,c.z));let mn=min(c.x,min(c.y,c.z));let d=mx-mn;
+ if(d==0.0||mx==0.0){return c[ch];}
+ let old=d/mx;let sat=clamp(old*s,0.0,1.0);
+ return max(0.0,mx-(mx-c[ch])*(sat/old));
+}
+`;

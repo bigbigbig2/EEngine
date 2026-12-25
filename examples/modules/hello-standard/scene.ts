@@ -644,7 +644,7 @@ export async function createHelloStandardScene(
     light.height = height;
     light.distance = distance;
     light.casts_shadow = false;
-    // Route all 4 large architectural area lights through analytical Pass 2B AmbientFill LTC (zero stochastic speckles!)
+    // Retain the authored architectural role. R3 admits every Rect as a real local light; its role no longer changes range or radiometry.
     light.areaRole = "ambientFill";
     light.color.set(dayColor[0], dayColor[1], dayColor[2], 1);
     light.intensity = dayIntensity;

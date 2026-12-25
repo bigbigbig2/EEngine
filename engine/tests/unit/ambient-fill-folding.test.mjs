@@ -2,8 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
 import { RectAreaLight } from "../../.test-dist/light/RectAreaLight.js";
+import { PointLight } from "../../.test-dist/light/PointLight.js";
+import { SpotLight } from "../../.test-dist/light/SpotLight.js";
+import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
+import {setInternalAuthoredDirectionalEmitter,setInternalLightRadiometry} from "../../.test-dist/light/InternalLightRadiometry.js";
+import {buildGlassSourceDirectory,packGlassSourceSuffix,GLASS_SOURCE_RECORD_VEC4S,GLASS_SOURCE_FOOTER_MAGIC,GLASS_SOURCE_BOUND_GEOMETRY,GLASS_SOURCE_NONE} from "../../.test-dist/render/lighting/GlassSourcePublication.js";
 import { GPULightCollection, packRectAreaLightRecord } from "../../.test-dist/gpu/LightDatabase.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
+import { Color } from "../../.test-dist/core/Color.js";
 import { giExtractLightRecords, giDiffLightSnapshots, giBuildLightGridCpu } from "../../.test-dist/render/gi/GiLightGrid.js";
 import {
   AMBIENT_FILL_UNIFORM_BYTES,
@@ -365,4 +371,66 @@ test("Analytic AmbientFill diffuse form factor stays <= 3% center / <= 5% edge v
   // Glossy epoxy floor reflection hitting the 74x60m ceiling bounce at z = -21.1m must show strong specular sheen.
   const glossy = evaluateAmbientFillFormFactorCpu(entry, [0, 0, 0], [0, 1, 0], [0, 0.5, 0.8660254], 0.08);
   assert.ok(glossy.specularCoverage > 0.95, `expected strong roof sheen on epoxy floor, got ${glossy.specularCoverage}`);
+});
+
+
+test("Glass complete actual typed source directory has no camera/peak/first3 truncation, exact range/radius/spot and bounded trace suffix",()=>{
+ const {graphics,command}=createFakeGraphics();const scene=new Scene();
+ const points=Array.from({length:5},(_,i)=>{const l=new PointLight();l.intensity=i===3?1e-7:1+i;l.position.set(i===4?120:i,0,0);l.distance=i===3?0:8;l.radius=i===3?0:.2;l.casts_shadow=true;l.updateMatrices();scene.add(l);return l;});
+ setInternalLightRadiometry(points[3],{kind:"quadratic-smooth",smooth:1});
+ const spot=new SpotLight();spot.intensity=2;spot.angle=.42;spot.penumbra=.33;spot.distance=17;spot.radius=.37;spot.updateMatrices();scene.add(spot);
+ const rect=new RectAreaLight();rect.width=4;rect.height=2;rect.twoSided=true;rect.radiance=3;rect.updateMatrices();scene.add(rect);
+ const source=new RectAreaLight();source.width=source.height=2;source.position.set(0,0,4);source.updateMatrices();source.casts_shadow=true;source.radiance=1;
+ const words=Object.freeze(Array.from({length:821},(_,i)=>Math.fround(i/821)));
+ const sourceProfile=Object.freeze({key:"actual-test-source",sourceGeometryIdentity:"release:source:slot",words});
+ setInternalAuthoredDirectionalEmitter(source,{profile:sourceProfile,geometryIdentity:"actual-test-source",corners:[[-1,-1,4],[1,-1,4],[1,1,4],[-1,1,4]],authoredNormal:[0,0,-1],sourceTriangleIndices:[0,1]});scene.add(source);
+ const directional=new DirectionalLight();directional.intensity=.2;directional.radius=.013;directional.casts_shadow=false;directional.updateMatrices();scene.add(directional);
+ const owner=new GPULightCollection(graphics,scene.lights);owner.build(command);
+ const directory=buildGlassSourceDirectory(owner,[{materialSlot:97,authoredSky:sourceProfile}]);const raw=directory.words,f=new Float32Array(raw.buffer),w=GLASS_SOURCE_RECORD_VEC4S*4;
+ assert.equal(directory.count,9);assert.equal(w,28);
+ assert.deepEqual(Array.from({length:5},(_,i)=>raw[i*w+19]),[0,1,2,3,4]);
+ // Fourth rare source and fifth far source are actual records, not fixture-only injected lights.
+ assert.equal(f[3*w+4],owner.pointLights.get(3).color[0]);assert.ok(f[3*w+4]>0&&f[3*w+4]<1e-4);assert.equal(f[3*w+3],0);assert.equal(f[3*w+15],0);assert.equal(f[3*w+14],1);
+ assert.equal(f[4*w],120);assert.equal(f[5*w+7],1);assert.equal(f[5*w+11],owner.spotLights.get(0).coneCos);assert.equal(f[5*w+12],owner.spotLights.get(0).penumbraCos);assert.equal(f[5*w+15],owner.spotLights.get(0).radius);
+ assert.equal(f[6*w+7],2);assert.equal(f[6*w+4],owner.rectAreaLights.get(0).color[0]);assert.equal(f[6*w+16],owner.rectAreaLights.get(0).right_half[0]);assert.ok((raw[6*w+23]&2)!==0);
+ assert.equal(f[7*w+7],2);assert.ok((raw[7*w+23]&GLASS_SOURCE_BOUND_GEOMETRY)!==0);assert.deepEqual([...raw.slice(7*w+24,7*w+27)],[97,0,1]);
+ assert.equal(f[8*w+7],3);assert.equal(f[8*w+15],owner.directionalLights.get(0).disk_radius);
+ const traceBytes=16*4096,bufferBytes=traceBytes+directory.words.byteLength+64,suffix=packGlassSourceSuffix(directory,bufferBytes,traceBytes);
+ assert.equal(suffix.byteOffset,traceBytes+64);assert.deepEqual([...suffix.words.slice(-4)],[9,suffix.byteOffset/16,traceBytes/16,GLASS_SOURCE_FOOTER_MAGIC]);
+ const absoluteProfile=suffix.words[7*w+11],relative=(absoluteProfile-suffix.byteOffset/16)*4,profile=new Float32Array(suffix.words.buffer,relative*4,821);assert.deepEqual([...profile],words);
+ assert.throws(()=>packGlassSourceSuffix(directory,traceBytes+directory.words.byteLength-16,traceBytes),/overlaps/);
+ const deltaTrace=5*16*512,deltaBytes=deltaTrace/5,deltaSuffix=packGlassSourceSuffix(directory,deltaTrace+deltaBytes+directory.words.byteLength,deltaTrace,true);
+ assert.equal(deltaSuffix.words.at(-2)>>>0,(deltaTrace/16|0x80000000)>>>0);assert.equal(deltaSuffix.byteOffset,deltaTrace+deltaBytes);
+ assert.throws(()=>packGlassSourceSuffix(directory,deltaTrace+directory.words.byteLength,deltaTrace,true),/overlaps/);
+ const missing=buildGlassSourceDirectory(owner,[]);assert.equal(missing.words[7*w+24],GLASS_SOURCE_NONE);assert.ok((missing.words[7*w+23]&GLASS_SOURCE_BOUND_GEOMETRY)!==0);
+ const old=owner.publicationTopologyRevision;scene.remove(points[3]);const replaced=new PointLight();replaced.position.set(220,0,0);replaced.intensity=2e-7;replaced.updateMatrices();scene.add(replaced);owner.build(command);
+ const next=buildGlassSourceDirectory(owner,[{materialSlot:97,authoredSky:sourceProfile}]);assert.equal(next.count,9);assert.notEqual(owner.publicationTopologyRevision,old);assert.equal(new Float32Array(next.words.buffer)[4*w],220);
+});
+
+
+test("every actual physical light property notifies the original SceneLights owner once, preserving slots/defaults/color sharing/serialization shape",()=>{
+ const {graphics,command}=createFakeGraphics(),scene=new Scene(),point=new PointLight(),spot=new SpotLight(),rect=new RectAreaLight();scene.add(point,spot,rect);void scene.changeRevision;
+ const owner=new GPULightCollection(graphics,scene.lights);owner.build(command);const topology=owner.publicationTopologyRevision;
+ const change=(fn,check)=>{const version=scene.lights.version,revision=owner.publicationRevision;fn();void scene.changeRevision;assert.equal(scene.lights.version,version+1);assert.equal(owner.update(command,false,false),true);assert.notEqual(owner.publicationRevision,revision);assert.equal(owner.publicationTopologyRevision,topology);check?.();};
+ const same=(fn)=>{const version=scene.lights.version,revision=owner.publicationRevision;fn();void scene.changeRevision;assert.equal(scene.lights.version,version);assert.equal(owner.update(command,false,false),false);assert.equal(owner.publicationRevision,revision);};
+ change(()=>point.color.set(.1,.2,.3,1),()=>assert.equal(owner.pointLights.get(0).color[0],Math.fround(.1*point.intensity)));
+ same(()=>point.color.set(.1,.2,.3,.5)); // alpha does not contribute radiometric power
+ change(()=>point.radius=.27,()=>assert.equal(owner.pointLights.get(0).radius,Math.fround(.27)));
+ change(()=>point.distance=0,()=>assert.equal(owner.pointLights.get(0).distance,0));
+ change(()=>point.near_clip_distance=.031,()=>assert.equal(owner.pointLights.get(0).near_clip_distance,Math.fround(.031)));
+ change(()=>point.casts_shadow=false,()=>assert.equal(owner.pointLights.get(0).flags&8,0));same(()=>point.casts_shadow=false);
+ change(()=>spot.angle=.7,()=>assert.equal(owner.spotLights.get(0).coneCos,Math.fround(Math.cos(.7))));
+ change(()=>spot.penumbra=.42,()=>assert.equal(owner.spotLights.get(0).penumbraCos,Math.fround(Math.cos(.7*(1-.42)))));
+ change(()=>spot.distance=15,()=>assert.equal(owner.spotLights.get(0).distance,15));
+ change(()=>rect.width=3,()=>assert.equal(owner.rectAreaLights.get(0).right_half[0],1.5));
+ change(()=>rect.height=2,()=>assert.equal(Math.hypot(...owner.rectAreaLights.get(0).up_half),1));
+ change(()=>rect.distance=6,()=>assert.equal(owner.rectAreaLights.get(0).distance,6));
+ change(()=>rect.twoSided=true,()=>assert.ok((owner.rectAreaLights.get(0).flags&2)!==0));same(()=>rect.twoSided=true);
+ const shared=new Color(.1,.2,.3);same(()=>point.color=shared);change(()=>spot.color=shared);
+ const version=scene.lights.version;shared.set(.4,.5,.6,1);void scene.changeRevision;assert.equal(scene.lights.version,version+2);owner.update(command,false,false);
+ assert.equal(owner.pointLights.get(0).color[0],Math.fround(.4*point.intensity));assert.equal(owner.spotLights.get(0).color[0],Math.fround(.4*spot.intensity));
+ change(()=>point.color=new Color(.2,.3,.4,1));change(()=>shared.set(.6,.5,.4,1),()=>{assert.equal(owner.pointLights.get(0).color[0],Math.fround(.2*point.intensity));assert.equal(owner.spotLights.get(0).color[0],Math.fround(.6*spot.intensity));});
+ for(const name of ['color','radius','near_clip_distance','casts_shadow','distance'])assert.ok(Object.keys(point).includes(name),name+' is own enumerable as before');
+ for(const name of ['width','height','distance','twoSided','areaRole'])assert.ok(Object.keys(rect).includes(name),name+' is own enumerable as before');
+ const copied=new PointLight();copied.copy(point);assert.notEqual(copied.color,point.color);assert.deepEqual([copied.color.r,copied.radius,copied.distance,copied.near_clip_distance,copied.casts_shadow],[point.color.r,point.radius,point.distance,point.near_clip_distance,point.casts_shadow]);
 });

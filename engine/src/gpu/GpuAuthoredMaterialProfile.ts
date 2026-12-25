@@ -4,6 +4,11 @@ import { AUTHORED_SKY_WORDS, type AuthoredDirectionalSky } from "../material/Int
  * optics handle consumed by Core8. Not a new binding or public material ABI. */
 export const AUTHORED_MATERIAL_PROFILE_WORDS = AUTHORED_SKY_WORDS + 1;
 const profiles = new WeakMap<GPUBuffer,GPUBuffer>();
+const deltaGlassOptics=new WeakSet<GPUBuffer>();
+/** Same immutable actual Native optics publication; does not allocate or
+ * modify another public material/instance ABI. */
+export function markAuthoredDeltaGlassForOptics(optics:GPUBuffer):void{deltaGlassOptics.add(optics);}
+export function hasAuthoredDeltaGlassForOptics(optics:GPUBuffer|null|undefined):boolean{return optics!=null&&deltaGlassOptics.has(optics);}
 export function authoredMaterialProfileForOptics(optics:GPUBuffer|null|undefined):GPUBuffer|null {
   return optics === null || optics === undefined ? null : profiles.get(optics) ?? null;
 }

@@ -7,6 +7,7 @@ import { GPU_COUNTER_BYTE_SIZE } from "../debug/GpuFrameCounters.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { isMaterialWindAnimated, type StandardMaterial } from "../material/StandardMaterial.js";
 import { DrawSide } from "../material/enums.js";
+import { authoredSourceRequiresObjectPosition } from "../material/InternalAuthoredSourceGraph.js";
 import { materialCoverageMode } from "../material/CanonicalMaterial.js";
 import {
   GPU_INSTANCE_FLAGS,
@@ -1708,6 +1709,10 @@ function materialClassificationFlags(
 ): number {
   let flags = (sourceFlags & ~GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK) >>> 0;
   const coverage = materialCoverageMode(material);
+  if(authoredSourceRequiresObjectPosition(material.appearance_definition)){
+    if(coverage!=="opaque")throw new RangeError("Source local world material requires opaque UV1-free profile");
+    flags|=GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition;
+  }
   if (coverage === "masked") {
     flags |= GPU_INSTANCE_FLAGS.AlphaTested;
   } else if (coverage === "transparent") {

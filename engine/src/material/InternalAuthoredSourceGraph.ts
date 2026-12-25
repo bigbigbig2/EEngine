@@ -8,6 +8,7 @@ export const AUTHORED_SOURCE_CLOSURE_OUTPUTS: Readonly<Record<string, 1 | 3>> = 
   _eeClosureGlossy: 3,
   _eeClosureRoughness: 1,
   _eeClosureDistribution: 1,
+  _eeClosureObjectDisplacement:1,
   _eeClosureDiffuseHeight: 1,
   _eeClosureDiffuseStrength: 1,
   _eeClosureDiffuseDistance: 1,
@@ -29,12 +30,20 @@ export function configureAuthoredIndependentClosure(material: StandardMaterial, 
   material.appearance_definition = definition;
 }
 
+/** The private GI hit payload may use its UV1 lanes only for a source graph
+ * whose qualified world inputs require object position instead. */
+export function authoredSourceRequiresObjectPosition(definition:AppearanceMaterialDefinition|undefined):boolean {
+  const graph=definition?sourceGraphs.get(definition):undefined;
+  return graph?.nodes.some(n=>n.kind==="input"&&n.name==="_eeSourceObjectPosition")??false;
+}
+
 function validateSourceOutputs(graph: AppearanceGraph): void {
   for (const field of REQUIRED) if (graph.outputs[field] === undefined) throw new Error("Missing authored closure output " + field);
   for (const lobe of ["Diffuse", "Glossy"]) {
     const count = ["Height", "Strength", "Distance"].filter(f => graph.outputs["_eeClosure" + lobe + f] !== undefined).length;
     if (count !== 0 && count !== 3) throw new Error("Incomplete authored closure height fields " + lobe);
   }
+  if(graph.outputs._eeClosureObjectDisplacement!==undefined && (graph.outputs._eeClosureDiffuseHeight===undefined||graph.outputs._eeClosureGlossyHeight===undefined))throw new Error("Missing object displacement height pair");
   for (const [field, ref] of Object.entries(graph.outputs)) {
     const width: AppearanceWidth | undefined = AUTHORED_SOURCE_CLOSURE_OUTPUTS[field];
     if (width === undefined || graph.nodes[ref]?.width !== width) throw new Error("Invalid authored closure output " + field);

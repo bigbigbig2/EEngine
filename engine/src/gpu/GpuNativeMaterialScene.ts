@@ -21,7 +21,7 @@ import {
 import { observeNativeMaterial } from "../material/NativeMaterialMutation.js";
 import { DrawSide, TransparencyMode } from "../material/enums.js";
 import { compileCanonicalMaterial, materialCoverageMode, type CanonicalTextureSample } from "../material/CanonicalMaterial.js";
-import { NATIVE_MATERIAL_HASHED_ALPHA_FLAG, NATIVE_MATERIAL_WIND_FLAG } from "./NativePublicationAbi.js";
+import { NATIVE_MATERIAL_HASHED_ALPHA_FLAG, NATIVE_MATERIAL_WIND_FLAG, NATIVE_MATERIAL_CONSTANT_EON_FLAG } from "./NativePublicationAbi.js";
 import {
   lowerNativeMaterial,
   nativeMaterialDynamicInputs,
@@ -125,6 +125,25 @@ export function nativeDeferredClosureDemand(source:Pick<NativeSceneMaterialSourc
   return {independent,eon,emissive,coat,trans,film,slab1:emissive||coat||trans||film||slab2,slab2};
 }
 
+/** Exact direct constant/parameter EON byte; no inferred operation-range proof.
+ * The actual scalar upload is f32. WGSL round uses nearest-even at halfway.
+ * Undefined deliberately sends EON-bearing materials to compute Vis shading.
+ */
+export function nativeConstantEonByte(source:Pick<NativeSceneMaterialSource,"graph"|"material">):number|undefined {
+  const refs=source.graph.outputs.diffuseRoughness;
+  if (!refs || refs.length!==1) return refs===undefined?0:undefined;
+  const x=source.graph.instructions[refs[0]!]!;
+  let value:number|undefined;
+  if(x.kind==="constant") value=x.value;
+  else if(x.kind==="parameter") value=source.material.appearance_inputs.get(x.parameter!)?.[x.channel??0]??
+      standardAppearanceParameters(source.material).get(x.parameter!)??x.value;
+  if(value===undefined || !Number.isFinite(value)) return undefined;
+  const f=Math.max(0,Math.min(1,Math.fround(value)));
+  if(f<=Math.fround(.002))return 0;
+  const v=Math.fround(f*255), lo=Math.floor(v), frac=v-lo;
+  return frac===.5?lo+(lo&1):Math.round(v);
+}
+
 /** Capture the actual immutable query inputs once, before any value-equality
  * or snapshot reuse decision. No independent approximation or fallback row. */
 function nativeMaterialLightingRecord(
@@ -137,7 +156,8 @@ function nativeMaterialLightingRecord(
   const baseG = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.g) ? matObj.diffuse_color.g : 0.8));
   const baseB = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.b) ? matObj.diffuse_color.b : 0.8));
   const metallicVal = Math.max(0, Math.min(1, Number.isFinite(matObj.metallic_factor) ? matObj.metallic_factor : 0));
-  const rawRoughnessVal = Math.max(0.002, Math.min(1, Number.isFinite(matObj.roughness_factor) ? matObj.roughness_factor : 0.88));
+  const authoredDeltaGlass=profile.transparent&&source.graph.outputs._eeAuthoredDeltaGlass!==undefined;
+  const rawRoughnessVal = Math.max(authoredDeltaGlass?0:0.002, Math.min(1, Number.isFinite(matObj.roughness_factor) ? matObj.roughness_factor : 0.88));
   const coatFactorVal = Math.max(0, Math.min(1, Number.isFinite(matObj.clearcoat_factor) ? matObj.clearcoat_factor : 0));
   const coatRoughnessVal = Math.max(
     0.002,
@@ -235,6 +255,7 @@ function nativeMaterialLightingRecord(
     coatRoughness: coatRoughnessVal,
     exactConstant,
     ...(needsIndependentGraph?{independentKind:3}:{}),
+    ...(authoredDeltaGlass?{authoredDeltaGlass:true}:{}),
   });
   if (profile.transparent) {
     const mat = matObj;
@@ -2070,6 +2091,8 @@ export class GpuNativeMaterialScene {
       const mainLength = constants.length + 2 + inputs.length;
       const dataLength =
         mainLength + coverageConstants.length + (coverageInputs?.length ?? 0) + (alphaHash ? 5 : 0);
+      const demand=nativeDeferredClosureDemand(source);
+      const constantEonByte = demand.eon ? nativeConstantEonByte(source) : 0;
       const data = new Float32Array(dataLength);
       data.set(constants);
       data[constants.length] = Math.max(0, Math.min(1, source.material.alpha_cutoff));
@@ -2077,7 +2100,8 @@ export class GpuNativeMaterialScene {
         Number(this.materialProfiles[sourceIndex]!.masked) |
         (Number(this.materialProfiles[sourceIndex]!.emissive) << 1) |
         (alphaHash ? NATIVE_MATERIAL_HASHED_ALPHA_FLAG : 0) |
-        (this.materialProfiles[sourceIndex]!.wind ? NATIVE_MATERIAL_WIND_FLAG : 0);
+        (this.materialProfiles[sourceIndex]!.wind ? NATIVE_MATERIAL_WIND_FLAG : 0) |
+        ((constantEonByte??0)>0 && !this.materialProfiles[sourceIndex]!.transparent && !this.materialProfiles[sourceIndex]!.unlit ? NATIVE_MATERIAL_CONSTANT_EON_FLAG : 0);
       data.set(inputs, constants.length + 2);
       data.set(coverageConstants, mainLength);
       if (coverageInputs) data.set(coverageInputs, mainLength + coverageConstants.length);
@@ -2121,9 +2145,9 @@ export class GpuNativeMaterialScene {
       // Large-triangle authored extended materials stay in hardware rasterization (`extended-sparse`,
       // strictly 16 B RT0..RT2 <= 32 B Core WebGPU) writing lock-free into the 8x8 Sparse Tile Closure Pool
       // whenever the adapter supports fragment storage buffers; otherwise fall back automatically to Ext-Via-Vis.
-      const demand=nativeDeferredClosureDemand(source);
       const {independent:hasIndependent,emissive:hasEmissive,coat:hasCoat,trans:hasTrans,eon:hasEon,film:hasThinFilm,slab2:hasSlab2,slab1:needsSlab1}=demand;
       const isExtendedMrt = needsSlab1 || hasEon;
+      const eonNeedsCompute = hasEon && constantEonByte===undefined;
       const limitsWithFrag = this.graphics.device.limits as GPUSupportedLimits & {
         readonly maxStorageBuffersInFragmentStage?: number;
       };
@@ -2140,9 +2164,11 @@ export class GpuNativeMaterialScene {
         (this.surfaceWeather ? 1 : 0) +
         (foliageOptics ? 3 : 0) +
         matGroup3StorageCount;
-      const emitFastMrt = isDeferredMrtCandidate && !isExtendedMrt;
+      // EON alone is not a fragment closure write. Unknown per-pixel EON must
+      // take the existing Vis/Native compute route, even with other native MRT data.
+      const emitFastMrt = isDeferredMrtCandidate && !needsSlab1 && !eonNeedsCompute;
       const emitExtendedSparseMrt =
-        isDeferredMrtCandidate && isExtendedMrt && extFragStorageNeeded <= maxFragStorage;
+        isDeferredMrtCandidate && needsSlab1 && !eonNeedsCompute && extFragStorageNeeded <= maxFragStorage;
       const extTileFlagsHint =
         (hasEmissive ? 1 : 0) |
         (hasCoat ? 2 : 0) |
@@ -2180,6 +2206,7 @@ export class GpuNativeMaterialScene {
           ...(isExtendedMrt && !mp.transparent && !mp.unlit
             ? {
                 extendedEon: hasEon,
+                ...(hasEon && constantEonByte!==undefined ? {constantEonByte} : {}),
                 extendedSlab1: needsSlab1,
                 extendedSlab2: hasSlab2,
                 extendedTileFlags: extTileFlagsHint

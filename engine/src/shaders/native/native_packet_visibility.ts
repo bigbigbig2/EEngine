@@ -60,6 +60,7 @@ export interface NativePacketForwardFragment {
   readonly needsWorldPosition?: boolean;
   readonly needsNormal?: boolean;
   readonly needsTangent?: boolean;
+  readonly sourceBoundary?:boolean;
 }
 export interface NativePacketRasterCapabilities {
   readonly primitiveIndex?: boolean;
@@ -118,8 +119,8 @@ export function nativePacketVisibilityShader(
       .map((input) => input.name)
   );
   const rayGeom = dependencies.has(RAY_MATERIAL_INPUT.geometricNormal);
-  const rayFront = dependencies.has(RAY_MATERIAL_INPUT.front) || rayGeom;
-  const rayOutgoing = dependencies.has(RAY_MATERIAL_INPUT.outgoing);
+  const rayFront = dependencies.has(RAY_MATERIAL_INPUT.front) || rayGeom || forward?.sourceBoundary===true;
+  const rayOutgoing = dependencies.has(RAY_MATERIAL_INPUT.outgoing) || forward?.sourceBoundary===true;
   const needsNormal =
     rayGeom ||
     !!forward?.lit ||
@@ -192,10 +193,14 @@ export function nativePacketVisibilityShader(
       output.tangent = vec4f(0.0, 0.0, 0.0, 0.0);
     }`);
   }
-  if (hashed) {
-    fields.push("@location(11) object_position: vec3f,", "@location(12) @interpolate(flat) hash_seed: u32,");
-    vertexInputs.push(`output.object_position = local_position;
-    output.hash_seed = alpha_hash_instance_seed(cluster_ref.instance_slot, source_instances[cluster_ref.instance_slot].instance_lifetime_generation);`);
+  if (hashed || dependencies.has("_eeSourceObjectPosition")) {
+    fields.push("@location(11) object_position: vec3f,");
+    vertexInputs.push("output.object_position = local_position;");
+    if(dependencies.has("_eeSourceObjectPosition"))expressions._eeSourceObjectPosition="vec4f(fragment.object_position,1.0)";
+  }
+  if(hashed){
+    fields.push("@location(12) @interpolate(flat) hash_seed: u32,");
+    vertexInputs.push("output.hash_seed = alpha_hash_instance_seed(cluster_ref.instance_slot, source_instances[cluster_ref.instance_slot].instance_lifetime_generation);");
   }
   const inputs =
     program?.inputs
@@ -755,6 +760,11 @@ export function nativePacketMrtShader(
     vertexInputs.push("output.color = surface_source_vertex_color(local_vertex);");
     expressions.vertexColor = "fragment.color";
   }
+  if(dependencies.has("_eeSourceObjectPosition")){
+    fields.push("@location(11) object_position: vec3f,");
+    vertexInputs.push("output.object_position=local_position;");
+    expressions._eeSourceObjectPosition="vec4f(fragment.object_position,1.0)";
+  }
   fields.push(
     "@location(7) world_position: vec4f,",
     "@location(8) normal: vec4f,",
@@ -827,7 +837,7 @@ struct NativeMrtView {
   payload: vec4u,
   mrt_params: vec4u, // x=bitcast<u32>(mipBias), y=frameIndex, z=lightingMode, w=vtFlags(bit0=temporal,bit1=feedback)
 }
-${dependencies.has(RAY_MATERIAL_INPUT.outgoing) ? NATIVE_PRIMARY_RAY_CONTEXT_WGSL : ""}
+${dependencies.has(RAY_MATERIAL_INPUT.outgoing)||program.outputs._eeClosureDistribution!==undefined ? NATIVE_PRIMARY_RAY_CONTEXT_WGSL : ""}
 struct NativeMrtVtSettings {
   source: vec4u,
 }
@@ -1177,7 +1187,7 @@ fn native_visibility_fragment(
   material.anisoTangent = vec3f(0.0);`
   }
   let position = fragment.world_position.xyz;
-  ${sourceIndependentMaterialWgsl(program)}
+  ${sourceIndependentMaterialWgsl(program,"geometric","native_primary_ray_outgoing(view.camera_position.xyz,position,view.clip_from_world,view.view_matrix)","length(vec3f(dot(frame_instances[fragment.identity.x].affine_0.xyz,normal),dot(frame_instances[fragment.identity.x].affine_1.xyz,normal),dot(frame_instances[fragment.identity.x].affine_2.xyz,normal)))")}
   ${
     foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
@@ -1247,7 +1257,7 @@ fn native_visibility_fragment(
     view.mrt_params.y,
     select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u)
   );
-  closure_pool_write_eon(pixel, packed.eon_u8);
+  // Constant EON is published from the actual final Visibility winner by the tile compute pass.
   publish_reflection_lobes(pixel, packed.slab1, packed.slab2);
   closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2);
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`

@@ -718,6 +718,7 @@ function validateAndSort(graph: AppearanceGraph): number[] {
           "source-srgb": 1,
           "source-curve":1,
           "source-noise-fbm":8,
+          "source-saturation":5,
           mix: 3,
           clamp: 3
         };
@@ -854,7 +855,8 @@ function operationRange(
     case "cos":
       return { low: -1, high: 1 };
     case "source-curve":
-    case "source-noise-fbm":return undefined;
+    case "source-noise-fbm":
+    case "source-saturation":return undefined;
     case "source-srgb":
       if (a.low < 0 || a.high > 1) return undefined;
       return { low: evaluateAppearanceOperation("source-srgb", [a.low]), high: evaluateAppearanceOperation("source-srgb", [a.high]) };
@@ -913,7 +915,7 @@ function productRoots(
             ? 4
             : instruction.kind !== "operation"
               ? 0
-              : ["pow", "sin", "cos", "sqrt","source-curve","source-noise-fbm"].includes(instruction.op!)
+              : ["pow", "sin", "cos", "sqrt","source-curve","source-noise-fbm","source-saturation"].includes(instruction.op!)
                 ? 8
                 : 1;
         pending.push(...instruction.args);

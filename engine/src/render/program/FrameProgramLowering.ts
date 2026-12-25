@@ -3532,7 +3532,8 @@ function compileSceneGraph(
             hasMaskedMaterials: f.runtime.nativeMaterials?.hasMask === true,
             fog: fogInputs,
             sharc: sharcInputs,
-            punctualLights: f.refractivePunctualLights,
+            // The actual published per-kind identities/radiometry, not the old camera-ranked caustic shortlist.
+            lightCollection: f.view.environment.lights,
             maxActiveTilesHint: f.maxVisibleRefractiveTilesHint,
             nestedColsMask: f.multiSlabRefractiveColsMask,
             hasMultipleRefractives: f.hasMultipleRefractives,

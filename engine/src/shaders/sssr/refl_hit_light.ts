@@ -1,3 +1,4 @@
+import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import {giInlineShadowAlphaAppendWgsl,giInlineShadowAlphaReadWgsl,giInlineShadowAlphaReplayWgsl} from "../gi/gi_inline_shadow_alpha.js";
 import { OEGPACK_V4_GROUP_HEADER_BYTES } from "../../assets/GeometryAbiV4.js";
 import { GEOMETRY_LAYOUT_V5 } from "../../assets/GeometryLayoutV5.generated.js";
@@ -336,8 +337,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let uv1_2 = frame_vertex_uv_v5(vertex, meshlet, format, corners.z, 1u);
   let d0_1 = uv1_1 - uv1_0;
   let d1_1 = uv1_2 - uv1_0;
-  let uv1Center = vec4f(uv1_0 + d0_1 * bary.x + d1_1 * bary.y, materialOutgoing.yz);
-  let uv1Footprint = vec4f(d0_1 * neighbors.x + d1_1 * neighbors.y, d0_1 * neighbors.z + d1_1 * neighbors.w);
+  var uv1Center = vec4f(uv1_0 + d0_1 * bary.x + d1_1 * bary.y, materialOutgoing.yz);
+  var uv1Footprint = vec4f(d0_1 * neighbors.x + d1_1 * neighbors.y, d0_1 * neighbors.z + d1_1 * neighbors.w);
+  if((inst.flags & ${GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition}u)!=0u){
+    let p1=frame_vertex_position_v5(vertex,meshlet,format,corners.y);
+    let p2=frame_vertex_position_v5(vertex,meshlet,format,corners.z);
+    let local=p0*weights.x+p1*weights.y+p2*weights.z;
+    uv1Center=vec4f(local.xy,materialOutgoing.yz);
+    uv1Footprint=vec4f(local.z,0.0,0.0,1.0);
+  }
   let color = frame_vertex_color_v5(vertex, meshlet, format, corners.x) * weights.x +
     frame_vertex_color_v5(vertex, meshlet, format, corners.y) * weights.y +
     frame_vertex_color_v5(vertex, meshlet, format, corners.z) * weights.z;

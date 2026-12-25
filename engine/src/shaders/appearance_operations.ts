@@ -21,6 +21,8 @@ export function operationWgsl(op: AppearanceOp, args: readonly string[]): string
     case "abs":
     case "sqrt":
       return `${op}(${a})`;
+    case "source-saturation":
+      return `ee_source_saturation(vec3f(${a},${b},${c}),${args[3]},u32(${args[4]}))`;
     case "source-noise-fbm":
       return `ee_source_noise_fbm(vec3f(${a},${b},${c}),${args.slice(3).join(",")})`;
     case "source-curve":

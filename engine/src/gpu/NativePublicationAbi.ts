@@ -4,6 +4,8 @@ export const NATIVE_PUBLICATION_HEADER_WORDS = 4;
 /** Numeric material raster flags: MASK=1, emissive image=2, hashed MASK=4, wind animated=8. */
 export const NATIVE_MATERIAL_HASHED_ALPHA_FLAG = 4;
 export const NATIVE_MATERIAL_WIND_FLAG = 8;
+/** Final-visibility directory owns the exact nonzero EON byte, not compute shading. */
+export const NATIVE_MATERIAL_CONSTANT_EON_FLAG = 16;
 export function nativePublicationConstantAccessor(buffer: string): string {
   return /* wgsl */ `
 fn native_material_constant(base: u32, slot: u32) -> f32 {

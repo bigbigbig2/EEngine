@@ -80,6 +80,7 @@ function samplePlan(kinds: ReadonlySet<number>): SamplePlan {
   const needUV = kinds.has(1) || kinds.has(2);
   const needUV2 = kinds.has(3);
   const needColor = kinds.has(4);
+  const needSourceLocal=kinds.has(19);
   const normalPrelude = needNormal
     ? `  let geometric = native_safe_normal(corners.world_plane.xyz, vec3f(0.0, 0.0, 1.0));
   let raw = native_attribute(corners.normal, weights);
@@ -101,6 +102,7 @@ function samplePlan(kinds: ReadonlySet<number>): SamplePlan {
     : "";
   const uvPrelude = needUV ? "  let uv = native_attribute(corners.uv, weights);\n" : "";
   const uv2Prelude = needUV2 ? "  let uv2 = native_attribute(corners.uv2, weights);\n" : "";
+  const sourceLocalPrelude=needSourceLocal?"  let source_local = native_attribute(corners.source_local, weights);\n":"";
   const colorPrelude = needColor ? "  let color = native_attribute(corners.color, weights);\n" : "";
   return {
     fields: [
@@ -110,9 +112,10 @@ function samplePlan(kinds: ReadonlySet<number>): SamplePlan {
       ...(needTangent ? ["  tangent: vec3f,", "  tangent_w: f32,"] : []),
       ...(needUV ? ["  uv: vec4f,"] : []),
       ...(needUV2 ? ["  uv2: vec4f,"] : []),
-      ...(needColor ? ["  color: vec4f,"] : [])
+      ...(needColor ? ["  color: vec4f,"] : []),
+      ...(needSourceLocal ? ["  source_local: vec4f,"] : [])
     ],
-    prelude: rayGeomPrelude + normalPrelude + tangentPrelude + uvPrelude + uv2Prelude + colorPrelude,
+    prelude: rayGeomPrelude + normalPrelude + tangentPrelude + uvPrelude + uv2Prelude + colorPrelude + sourceLocalPrelude,
     arguments: [
       "    position,",
       ...(needRayGeom ? ["    geometric,"] : []),
@@ -120,7 +123,8 @@ function samplePlan(kinds: ReadonlySet<number>): SamplePlan {
       ...(needTangent ? ["    oriented_tangent,", "    tangent_w,"] : []),
       ...(needUV ? ["    uv,"] : []),
       ...(needUV2 ? ["    uv2,"] : []),
-      ...(needColor ? ["    color,"] : [])
+      ...(needColor ? ["    color,"] : []),
+      ...(needSourceLocal ? ["    source_local,"] : [])
     ]
   };
 }
@@ -181,6 +185,7 @@ export function nativeGeometryInputsWgsl(
     16: "vec4f(geometric,0.0)",
     17: "vec4f(f32(dot(geometric,native_primary_ray_outgoing(settings.camera_position_exposure.xyz, position.xyz, settings.view_projection, settings.view_matrix))>=0.0),0.0,0.0,0.0)",
     18: "vec4f(1.0,0.0,0.0,0.0)",
+    19:"native_attribute(corners.source_local,weights)",
   };
 
   const sampleExpressions: Record<number, string> = {
@@ -201,7 +206,8 @@ export function nativeGeometryInputsWgsl(
     15: "vec4f(native_primary_ray_outgoing(settings.camera_position_exposure.xyz,sample.position.xyz,settings.view_projection,settings.view_matrix),0.0)",
     16: "vec4f(sample.ray_geometric,0.0)",
     17: "vec4f(f32(dot(sample.ray_geometric,native_primary_ray_outgoing(settings.camera_position_exposure.xyz,sample.position.xyz,settings.view_projection,settings.view_matrix))>=0.0),0.0,0.0,0.0)",
-    18: "vec4f(1.0,0.0,0.0,0.0)"
+    18: "vec4f(1.0,0.0,0.0,0.0)",
+    19:"sample.source_local"
   };
   const parts = [prefix];
   const centerSample = nativeGeometryUsesSample(centerKinds);

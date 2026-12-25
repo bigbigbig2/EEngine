@@ -54,7 +54,9 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Transparent instance that does NOT block local-light VSM shadows (alpha blend, thin sheet, or partial transmission < 0.95). */
   NonBlockingTransparentShadow: 1 << 24,
   /** Exact authenticated authored-source placement, only on original unmoved product row. */
-  AuthoredEmitterPlacement: 1 << 25
+  AuthoredEmitterPlacement: 1 << 25,
+  /** Qualified authored source uses actual local 3D position in its world material graph. */
+  AuthoredSourceObjectPosition:1<<26
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -66,6 +68,7 @@ export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
   GPU_INSTANCE_FLAGS.WindAnimated |
   GPU_INSTANCE_FLAGS.NoSurfaceWeather |
   GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow |
+  GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition |
   GPU_INSTANCE_SHADING_BIN_MASK;
 
 /** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */

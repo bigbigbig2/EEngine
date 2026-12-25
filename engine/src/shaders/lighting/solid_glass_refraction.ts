@@ -28,8 +28,9 @@ import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
 import { GI_CORE8_ALPHA_FLAGS } from "../gi/gi_core8_alpha.js";
 import { GLASS_ALPHA_ABI_WGSL, GLASS_ALPHA_TRACE_BINDINGS_WGSL } from "./glass_alpha_resume.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
+import { AUTHORED_SKY_WORDS, authoredDirectionalSkyWgsl } from "../../material/InternalAuthoredDirectionalSky.js";
 import { AUTHORED_MATERIAL_PROFILE_WORDS } from "../../gpu/GpuAuthoredMaterialProfile.js";
-import { GLASS_TRACE_RECORD_WGSL } from "./glass_trace_record.js";
+import { GLASS_TRACE_RECORD_WGSL,GLASS_TRACE_RECORD_VEC4S } from "./glass_trace_record.js";
 import {
   GI_SURFACE_CACHE_CAPACITY,
   GI_SURFACE_CACHE_D0,
@@ -46,7 +47,12 @@ import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../native/native_environment
 import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 
+/** Legacy 464-B parameter codec only; production uses the complete typed suffix. */
 export const SOLID_GLASS_MAX_PUNCTUAL_LIGHTS = 3;
+export const SOLID_GLASS_SOURCE_RECORD_VEC4S = 7;
+export const SOLID_GLASS_SOURCE_FOOTER_MAGIC = 0x474c5333;
+export const SOLID_GLASS_SOURCE_BOUND = 0x10;
+export const SOLID_GLASS_SOURCE_DELTA_DIRECTION = 0x80000000;
 export const SOLID_GLASS_PARAMS_BYTES = 464; // previous 448 B plus one vec4u slice origin/count payload
 export const SOLID_GLASS_ENV_CUBE_BYTES = 128; // 6 x vec4f env cube faces + 1 x vec4f meta (x = room_v_sky)
 
@@ -896,36 +902,150 @@ export const SOLID_GLASS_MAX_TRACE_STEPS = 13;
 /** Shared authored input evaluator for existing Glass light loops only.
  * Center/absent shadow qualification remains a separately reported integrator
  * limitation: these samples do NOT certify q visibility. */
+/** Append authenticated variable source directory to the already bound trace
+ * allocation. The footer explicitly separates trace records from source/profile
+ * words; neither trace nor resolve may index a light suffix as a ray record.
+ * Old standalone no-light oracle buffers retain their trace capacity.
+ */
+function glassSourceSuffixWgsl(buffer:"trace_records_out"|"trace_records_in"):string {return /* wgsl */ `
+struct SolidGlassSourceLight {
+ pos_range:vec4f, color_type:vec4f, dir_cos_outer:vec4f, spot_shadow:vec4f,
+ right_half:vec4f, up_half_meta:vec4f, source_identity:vec4u,
+}
+fn glass_source_footer()->vec4u{
+ let n=arrayLength(&${buffer});if n==0u{return vec4u(0u);}
+ let f=${buffer}[n-1u];
+ if f.w!=${SOLID_GLASS_SOURCE_FOOTER_MAGIC}u{return vec4u(0u,n,n,0u);}
+ let limit=f.z&0x7fffffffu;
+ let delta=(f.z&${SOLID_GLASS_SOURCE_DELTA_DIRECTION}u)!=0u;
+ if f.y<limit||f.y>n-1u||f.x>(n-1u-f.y)/${SOLID_GLASS_SOURCE_RECORD_VEC4S}u {return vec4u(0u,0u,0u,f.w);}
+ if delta&&f.y-limit<limit/${GLASS_TRACE_RECORD_VEC4S}u{return vec4u(0u,0u,0u,f.w);}
+ return f;
+}
+fn glass_source_count()->u32{return glass_source_footer().x;}
+fn glass_trace_record_limit()->u32{return glass_source_footer().z&0x7fffffffu;}
+fn glass_delta_direction_index(rec:u32)->u32{
+ let f=glass_source_footer();let limit=f.z&0x7fffffffu;
+ if (f.z&${SOLID_GLASS_SOURCE_DELTA_DIRECTION}u)==0u||rec+${GLASS_TRACE_RECORD_VEC4S}u>limit {return 0xffffffffu;}
+ return limit+rec/${GLASS_TRACE_RECORD_VEC4S}u;
+}
+fn glass_delta_direction_record(rec:u32)->vec4u{
+ let i=glass_delta_direction_index(rec);if i==0xffffffffu{return vec4u(0u);}return ${buffer}[i];
+}
+fn glass_source_at(i:u32)->SolidGlassSourceLight{
+ let footer=glass_source_footer();if i>=footer.x{return SolidGlassSourceLight(vec4f(0.0),vec4f(0.0),vec4f(0.0),vec4f(0.0),vec4f(0.0),vec4f(0.0),vec4u(0xffffffffu));}
+ let a=footer.y+i*${SOLID_GLASS_SOURCE_RECORD_VEC4S}u;
+ return SolidGlassSourceLight(bitcast<vec4f>(${buffer}[a]),bitcast<vec4f>(${buffer}[a+1u]),bitcast<vec4f>(${buffer}[a+2u]),bitcast<vec4f>(${buffer}[a+3u]),bitcast<vec4f>(${buffer}[a+4u]),bitcast<vec4f>(${buffer}[a+5u]),${buffer}[a+6u]);
+}
+fn glass_load_light_profile(base:u32,word:u32)->f32{return bitcast<f32>(${buffer}[base+(word>>2u)][word&3u]);}
+fn glass_source_profile_valid(base:u32)->bool{
+ let f=glass_source_footer();let n=arrayLength(&${buffer});
+ return base>=f.y+f.x*${SOLID_GLASS_SOURCE_RECORD_VEC4S}u && base<n-1u && (n-1u-base)>=${Math.ceil(AUTHORED_SKY_WORDS/4)}u;
+}
+fn glass_source_flags(pl:SolidGlassSourceLight)->u32{return bitcast<u32>(pl.up_half_meta.w);}
+fn glass_source_id(pl:SolidGlassSourceLight)->u32{return bitcast<u32>(pl.right_half.w);}
+fn glass_first_shadow_punctual()->u32{
+ let n=glass_source_count();for(var i=0u;i<n;i++){let p=glass_source_at(i);if p.color_type.w<=1.0&&p.spot_shadow.y>0.5{return i;}}
+ return 0xffffffffu;
+}
+${authoredDirectionalSkyWgsl("glass_load_light_profile").replaceAll("ee_sky_","glass_light_sky_").replaceAll("ee_authored_sky_le","glass_light_sky_le")}
+`;}
 const GLASS_AUTHORED_LIGHT_SAMPLE_WGSL=/* wgsl */ `
 ${LIGHT_ATTENUATION_WGSL}
+// Real outgoing primary ray for perspective and orthographic source interfaces.
+fn glass_source_primary_wo(p:vec3f,pixel:vec2u,dims:vec2u,inv_vp:mat4x4f,vp:mat4x4f,cam:vec3f)->vec3f{
+ let projectionRow=vec3f(vp[0].w,vp[1].w,vp[2].w);
+ if dot(projectionRow,projectionRow)>1e-20{return normalize(cam-p);}
+ let uv=(vec2f(pixel)+0.5)/vec2f(dims);let xy=vec2f(2.0*uv.x-1.0,1.0-2.0*uv.y);
+ let a=inv_vp*vec4f(xy,1.0,1.0);let b=inv_vp*vec4f(xy,0.0,1.0);
+ return normalize(a.xyz/a.w-b.xyz/b.w);
+}
 struct GlassAuthoredIncident { direction:vec3f, color:vec3f, distance:f32 };
 fn glass_authored_xi(p:vec3f, salt:u32)->vec2f{
  var h=(bitcast<u32>(p.x)*0x9e3779b9u) ^ (bitcast<u32>(p.y)*0x85ebca6bu) ^ (bitcast<u32>(p.z)*0xc2b2ae35u) ^ salt;
  h^=(h>>16u);h*=0x7feb352du;h^=(h>>15u);h*=0x846ca68bu;h^=(h>>16u);
  return (vec2f(f32(h&0xffffu),f32(h>>16u))+vec2f(.5))/65536.0;
 }
-fn glass_authored_incident(pl:SolidGlassPunctualLight,p:vec3f,salt:u32)->GlassAuthoredIncident{
- let q=ee_sample_authored_sphere(p,pl.pos_range.xyz,pl.spot_shadow.w,glass_authored_xi(p,salt));
- let intensity=pl.color_type.rgb;
- var col=authored_sphere_sample_incident(q,intensity,pl.spot_shadow.w,pl.pos_range.w,pl.spot_shadow.z);
- if(pl.color_type.w>0.5){col*=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.dir_cos_outer.w+1.0/max(pl.spot_shadow.x,1e-7),dot(-q.direction,normalize(pl.dir_cos_outer.xyz)));}
+fn glass_rect_window(pl:SolidGlassSourceLight,p:vec3f)->f32{
+ let cutoff=pl.pos_range.w;if !(cutoff>0.0&&cutoff<1e18){return 1.0;}
+ let rr=pl.right_half.xyz;let uu=pl.up_half_meta.xyz;let rel=p-pl.pos_range.xyz;
+ let u=clamp(dot(rel,rr)/max(dot(rr,rr),1e-12),-1.0,1.0);let v=clamp(dot(rel,uu)/max(dot(uu,uu),1e-12),-1.0,1.0);
+ let dc=pl.pos_range.xyz+rr*u+uu*v-p;let ratio=dot(dc,dc)/(cutoff*cutoff);let w=max(0.0,1.0-ratio*ratio);return w*w;
+}
+fn glass_rect_le(pl:SolidGlassSourceLight,wo:vec3f)->vec3f{
+ if (glass_source_flags(pl)&4u)==0u{return pl.color_type.rgb;}
+ let profile=bitcast<u32>(pl.dir_cos_outer.w);if !glass_source_profile_valid(profile){return vec3f(0.0);}
+ return glass_light_sky_le(profile,wo,-pl.dir_cos_outer.xyz,select(1.0,0.0,dot(wo,pl.dir_cos_outer.xyz)>0.0));
+}
+fn glass_rect_ray_t(pl:SolidGlassSourceLight,origin:vec3f,direction:vec3f)->f32{
+ let n=pl.dir_cos_outer.xyz;let dd=dot(direction,n);let two=(glass_source_flags(pl)&2u)!=0u;
+ if (!two&&dd>=0.0)||abs(dd)<=1e-8{return -1.0;}
+ let t=dot(pl.pos_range.xyz-origin,n)/dd;if !(t>0.0){return -1.0;}
+ let rel=origin+direction*t-pl.pos_range.xyz;let rr=pl.right_half.xyz;let uu=pl.up_half_meta.xyz;
+ let u=dot(rel,rr)/max(dot(rr,rr),1e-12);let v=dot(rel,uu)/max(dot(uu,uu),1e-12);
+ return select(-1.0,t,abs(u)<=1.0&&abs(v)<=1.0);
+}
+fn glass_authored_incident(pl:SolidGlassSourceLight,p:vec3f,salt:u32)->GlassAuthoredIncident{
+ let xi=glass_authored_xi(p,salt^glass_source_id(pl));
+ if pl.color_type.w==2.0 {
+   let rr=pl.right_half.xyz;let uu=pl.up_half_meta.xyz;let sample=pl.pos_range.xyz+rr*(2.0*xi.x-1.0)+uu*(2.0*xi.y-1.0);
+   let delta=sample-p;let d2=dot(delta,delta);if !(d2>1e-12){return GlassAuthoredIncident(vec3f(0.0,1.0,0.0),vec3f(0.0),0.0);}
+   let distance=sqrt(d2);let wi=delta/distance;let c=dot(-wi,pl.dir_cos_outer.xyz);let cosine=select(max(c,0.0),abs(c),(glass_source_flags(pl)&2u)!=0u);
+   let area=4.0*length(rr)*length(uu);let col=glass_rect_le(pl,-wi)*(glass_rect_window(pl,p)*light_quadratic_smooth_factor(d2,pl.spot_shadow.z)*area*cosine/d2);
+   return GlassAuthoredIncident(wi,col,distance);
+ }
+ if pl.color_type.w==3.0 {
+   let n=-pl.dir_cos_outer.xyz;let r=pl.spot_shadow.w;if !(r>0.0){return GlassAuthoredIncident(n,pl.color_type.rgb,1e30);}
+   let tm=normalize(cross(select(vec3f(0.0,0.0,1.0),vec3f(0.0,1.0,0.0),abs(n.z)>0.9),n));let bt=cross(n,tm);
+   let sh=sin(r*0.5);let ommax=2.0*sh*sh;let om=xi.x*ommax;let phi=6.283185307179586*xi.y;
+   let wi=normalize((1.0-om)*n+sqrt(om*(2.0-om))*(cos(phi)*tm+sin(phi)*bt));
+   return GlassAuthoredIncident(wi,pl.color_type.rgb*(2.0/(2.0-ommax)),1e30);
+ }
+ let dp=pl.pos_range.xyz-p;let cutoff=pl.pos_range.w;
+ if cutoff>0.0&&cutoff<1e18&&dot(dp,dp)>pow(cutoff+pl.spot_shadow.w,2.0){return GlassAuthoredIncident(vec3f(0.0,1.0,0.0),vec3f(0.0),0.0);}
+ let q=ee_sample_authored_sphere(p,pl.pos_range.xyz,pl.spot_shadow.w,xi);
+ var col=authored_sphere_sample_incident(q,pl.color_type.rgb,pl.spot_shadow.w,pl.pos_range.w,pl.spot_shadow.z);
+ if pl.color_type.w==1.0 {col*=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.spot_shadow.x,dot(-q.direction,normalize(pl.dir_cos_outer.xyz)));}
  return GlassAuthoredIncident(q.direction,col,sqrt(q.distance_sq));
 }
 fn glass_authored_sphere_ray_t(origin:vec3f,direction:vec3f,center:vec3f,r:f32)->f32{
- let o=origin-center;let b=dot(o,direction);let c=dot(o,o)-r*r;let disc=b*b-c;
+ let o=origin-center;let b=dot(o,direction);let perpendicular=cross(o,direction);let disc=r*r-dot(perpendicular,perpendicular);
  if(!(r>0.0)||disc<0.0){return -1.0;}
  let root=sqrt(disc);let t_near=-b-root;
  return select(-b+root,t_near,t_near>0.0);
 }
 // Actual finite emitter ray hit uses the very same range/smooth/spot law
 // as the shared sampled incident product, without a sampling PDF for delta.
-fn glass_authored_sphere_ray_le(pl:SolidGlassPunctualLight,direction:vec3f,t:f32)->vec3f{
+fn glass_authored_sphere_ray_le(pl:SolidGlassSourceLight,direction:vec3f,t:f32)->vec3f{
  let r=pl.spot_shadow.w;if(!(r>0.0)||!(t>0.0)){return vec3f(0.0);}
  let d2=t*t;let cutoff=pl.pos_range.w;var window=1.0;
  if cutoff>0.0&&cutoff<1e18 {let ratio=d2/(cutoff*cutoff);let w=max(0.0,1.0-ratio*ratio);window=w*w;}
  var spot=1.0;
- if pl.color_type.w>0.5 {spot=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.dir_cos_outer.w+1.0/max(pl.spot_shadow.x,1e-7),dot(-direction,normalize(pl.dir_cos_outer.xyz)));}
+ if pl.color_type.w==1.0 {spot=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.spot_shadow.x,dot(-direction,normalize(pl.dir_cos_outer.xyz)));}
  return pl.color_type.rgb*(spot*window*light_quadratic_smooth_factor(d2,pl.spot_shadow.z)/(3.141592653589793*r*r));
+}
+fn glass_source_is_same_actual_hit(pl:SolidGlassSourceLight,slot:u32,tri:u32)->bool{
+ return (glass_source_flags(pl)&${SOLID_GLASS_SOURCE_BOUND}u)!=0u && slot!=0xffffffffu && tri!=0xffffffffu && pl.source_identity.x==slot && (pl.source_identity.y==tri||pl.source_identity.z==tri);
+}
+fn glass_source_ray_le(pl:SolidGlassSourceLight,origin:vec3f,direction:vec3f,end:f32,escaped:bool,slot:u32,tri:u32)->vec3f{
+ if glass_source_is_same_actual_hit(pl,slot,tri){return vec3f(0.0);}
+ let unshadowed=(glass_source_flags(pl)&8u)==0u;let limit=select(end,1e30,unshadowed);
+ if pl.color_type.w==2.0 {
+   let t=glass_rect_ray_t(pl,origin,direction);if t>0.0002&&t<limit{return glass_rect_le(pl,-direction)*(glass_rect_window(pl,origin)*light_quadratic_smooth_factor(t*t,pl.spot_shadow.z));}
+   return vec3f(0.0);
+ }
+ if pl.color_type.w==3.0 {
+   let r=pl.spot_shadow.w;
+   if (escaped||unshadowed)&&r>0.0&&dot(direction,-pl.dir_cos_outer.xyz)>=cos(r){let sr=sin(r);return pl.color_type.rgb/(3.141592653589793*sr*sr);}
+   // A true zero-width directional delta never receives invented finite area.
+   return vec3f(0.0);
+ }
+ let sphereRadius=pl.spot_shadow.w;let sphereOffset=origin-pl.pos_range.xyz;
+ // Lambertian finite sources emit outward only, as in the shared sphere proposal.
+ if !(sphereRadius>0.0)||dot(sphereOffset,sphereOffset)<=sphereRadius*sphereRadius{return vec3f(0.0);}
+ let t=glass_authored_sphere_ray_t(origin,direction,pl.pos_range.xyz,pl.spot_shadow.w);
+ if t>0.0002&&t<limit{return glass_authored_sphere_ray_le(pl,direction,t);}
+ return vec3f(0.0);
 }
 `;
 export function solidGlassTraceWgsl(withAlphaResume = false): string {
@@ -934,6 +1054,7 @@ ${withAlphaResume ? GLASS_ALPHA_ABI_WGSL : ""}
 ${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 5, withAlphaResume)}
 ${GLASS_TRACE_RECORD_WGSL}
 ${GLASS_AUTHORED_LIGHT_SAMPLE_WGSL}
+${glassSourceSuffixWgsl("trace_records_out")}
 
 struct SolidGlassPunctualLight {
   pos_range: vec4f,
@@ -1203,10 +1324,12 @@ fn main(
   }
   ` : ""}
   let rec_base = lane * GLASS_RECORD_VEC4S;
-  if (rec_base + GLASS_RECORD_VEC4S > arrayLength(&trace_records_out)) {
+  if (rec_base + GLASS_RECORD_VEC4S > glass_trace_record_limit()) {
     return;
   }
   ${withAlphaResume ? "if (deferred_slice && trace_records_out[rec_base].y != GLASS_DEFERRED) { return; }" : ""}
+  let previousExactDirection=glass_delta_direction_index(rec_base);
+  if(previousExactDirection!=0xffffffffu){trace_records_out[previousExactDirection]=vec4u(0u);}
   let dims = params.dims_flags.xy;
   let room_v_sky = env_cube.sky_meta.x;
   let tile_index = lane / 64u;
@@ -1291,7 +1414,8 @@ fn main(
         let rough = select(clamp(br.a * br.a, 0.002, 1.0),0.0,delta_glass);
 
         let p_entry = tr_reconstruct_world(pixel, dims, g_rz);
-        let v_dir = normalize(params.camera_pos_exposure.xyz - p_entry);
+        var v_dir=normalize(params.camera_pos_exposure.xyz-p_entry);
+        if delta_glass {v_dir=glass_source_primary_wo(p_entry,pixel,dims,params.inv_view_proj,params.view_proj,params.camera_pos_exposure.xyz);}
         let n1 = select(n_sh, -n_sh, dot(n_sh, v_dir) < 0.0);
         let ng1 = select(n_geom, -n_geom, dot(n_geom, v_dir) < 0.0);
 
@@ -1313,12 +1437,14 @@ fn main(
         }
 
         let cos_i1 = clamp(dot(v_dir, n1), 0.0, 1.0);
-        let f1 = tr_fresnel_exact(cos_i1, 1.0, ior);
-        let thin0 = raw_slab <= 1.0e-5;
+        let source_front=dot(n_geom,v_dir)>=0.0;
+        let eta_i=select(ior,1.0,!delta_glass||source_front);let eta_t=select(1.0,ior,!delta_glass||source_front);
+        let f1 = tr_fresnel_exact(cos_i1, eta_i, eta_t);
+        let thin0 = !delta_glass&&raw_slab <= 1.0e-5;
         // Analytical parallel-slab fast path for thin non-dispersive architectural panes (<= 5 cm glazing/balustrades):
         // computes exact Snell lateral exit offset, Beer-Lambert absorption, and dual-interface Fresnel with 0 internal CWBVH rays;
         // thick/curved/dispersive solids (> 5 cm or dispersion > 0) keep full 3D multi-bounce + TIR CWBVH-8 tracing.
-        let thin_slab0 = !thin0 && raw_slab <= 0.05 && !has_disp0;
+        let thin_slab0 = !delta_glass&&!thin0 && raw_slab <= 0.05 && !has_disp0;
         let is_thin_plane0 = thin0 || thin_slab0;
 
         var need_world_refl = false;
@@ -1326,9 +1452,10 @@ fn main(
           let refl_dir = reflect(-v_dir, n1);
           let r_f0 = select(f1, (2.0 * f1) / max(1.0 + f1, 1.0e-4), thin0);
           if (delta_glass || shi_core_cfg.offsets2.w != 0u) {
-            // Certified delta requires actual direction, not screen/cube substitute.
-            // Source ray visibility differs from camera visibility: reuse the existing exact physical ray.
-            need_world_refl = true;
+            // Source singular lobe has actual geometric reflection support.
+            // No screen/cube substitution when its true ray is required.
+            need_world_refl=!delta_glass||dot(ng1,refl_dir)>=0.0;
+            if !need_world_refl {refl_code=GLASS_BLOCKED;}
           } else if (room_v_sky < 0.75 || refl_dir.y < 0.35 || r_f0 >= 0.038) {
             let refl_origin = p_entry + ng1 * 0.002;
             let ssr_px = tr_try_screen_reflection_px(refl_origin, refl_dir, dims);
@@ -1375,8 +1502,11 @@ fn main(
           ray_d = -v_dir;
         } else {
           th_rgb9e5 = tr_pack_rgb9e5(base_col * (transmission * (1.0 - f1)));
-          let refr0 = refract(-v_dir, n1, 1.0 / ior);
+          let refr0 = refract(-v_dir, n1, eta_i / eta_t);
           ray_d = select(normalize(refr0), -v_dir, dot(refr0, refr0) < 1.0e-8);
+          // Pinned Cycles singular source accepts the actual geometric
+          // transmission hemisphere only, independent of the shading normal.
+          if delta_glass&&dot(ng1,refr0)>=0.0 {th_rgb9e5=0u;}
           ray_o = p_entry - ng1 * 0.0006;
         }
 
@@ -1387,19 +1517,23 @@ fn main(
           (params.dims_flags.z & 32u) == 0u &&
           ((nested_mask & col_bit) != 0u || (!is_thin_plane0 && has_multi_refr));
         let has_sun_sh = params.sun_dir_active.w > 0.5 && room_v_sky > 0.15;
-        let has_punc0_sh = (params.dims_flags.w & 0xffffu) > 0u && params.punctual[0].spot_shadow.y > 0.5;
+        let has_punc0_sh = glass_first_shadow_punctual()!=0xffffffffu;
         let track_hit_sun = transmission >= 0.995 && (has_sun_sh || has_punc0_sh);
         primary_flags =
           select(0u, 1u, is_thin_plane0) |
           select(0u, 2u, has_disp0) |
           select(0u, 4u, can_multi) |
-          select(0u, 64u, track_hit_sun);
+          select(0u, 64u, track_hit_sun) | select(0u,256u|512u,delta_glass);
 
         state_bits =
           (1u << 22u) |
-          select(0u, 1u << 28u, !is_thin_plane0) |
+          select(0u, 1u << 28u, !is_thin_plane0&&(!delta_glass||source_front)) |
           select(0u, 1u << 30u, need_world_refl) |
           select(0u, 1u << 31u, need_exact_sun);
+        if delta_glass&&th_rgb9e5==0u {
+          final_code=GLASS_BLOCKED;
+          if need_world_refl {state_bits=(state_bits&~((1u<<30u)|(1u<<28u)|(3u<<22u)))|(2u<<22u);}
+        }
       }
 
       let max_slabs = select(1u, 3u, (primary_flags & 4u) != 0u);
@@ -1441,7 +1575,7 @@ fn main(
         var q_o = ray_o;
         var q_d = ray_d;
         var q_t_min = select(select(0.0002, 0.0004, allow_self_reentry), 0.0004, in_medium);
-        var q_t_max = select(48.0, 3.0, in_medium);
+        var q_t_max = select(select(48.0,3.0,in_medium),1.0e30,(primary_flags&(256u|512u))!=0u);
         var q_mask = select(select(3u, 7u, allow_next_glass), 4u, in_medium);
         var q_filter = select(select(0x80000000u | cur_ord, 0xffffffffu, allow_self_reentry), cur_ord, in_medium);
         var q_any = false;
@@ -1452,7 +1586,7 @@ fn main(
         if (phase != 1u) {
           if (phase == 0u) {
             let p_sh0 = ray_o + ray_d * max(d_internal - 0.006, 0.0);
-            let to_p0 = params.punctual[0].pos_range.xyz - p_sh0;
+            let to_p0 = glass_source_at(glass_first_shadow_punctual()).pos_range.xyz - p_sh0;
             let d_p0 = length(to_p0);
             q_o = p_sh0;
             q_d = to_p0 / max(d_p0, 1.0e-4);
@@ -1468,7 +1602,8 @@ fn main(
           } else {
             let g_aux = textureLoad(glass_gbuf, vec2i(pixel), 0);
             let p_e_aux = tr_reconstruct_world(pixel, dims, g_rz);
-            let v_d_aux = normalize(params.camera_pos_exposure.xyz - p_e_aux);
+            var v_d_aux=normalize(params.camera_pos_exposure.xyz-p_e_aux);
+            if unpack4x8unorm(g_aux.z).a==0.0 {v_d_aux=glass_source_primary_wo(p_e_aux,pixel,dims,params.inv_view_proj,params.view_proj,params.camera_pos_exposure.xyz);}
             let n_s_aux = tr_oct_decode(unpack2x16snorm(g_aux.x));
             let n_g_aux = tr_oct_decode(unpack2x16snorm(g_aux.y));
             let n1_aux = select(n_s_aux, -n_s_aux, dot(n_s_aux, v_d_aux) < 0.0);
@@ -1730,6 +1865,7 @@ fn main(
 
         if (in_medium && hit_code == GLASS_UNRESOLVED) {
           final_code = GLASS_UNRESOLVED;
+          if (primary_flags&512u)!=0u&&has_pending_refl {state_bits=(state_bits&~((1u<<30u)|(1u<<28u)|(3u<<22u)))|(2u<<22u);continue;}
           break;
         }
         if (in_medium) {
@@ -1757,6 +1893,11 @@ fn main(
           var dir_air = ray_d;
 
           if (!did_hit) {
+            if (primary_flags&512u)!=0u {
+              // Open paired geometry can genuinely miss its backface at the
+              // edge. No invented rim depth or outgoing refraction is allowed.
+              state_bits&=~(1u<<28u);d_internal=-1.0;continue;
+            }
             if (bounce_idx == 0u) {
               // Grazing silhouette rim where entry bias already crossed the thin solid edge:
               // never teleport cur_slab (e.g. 0.14 m) through resting floors or neighboring meshes.
@@ -1778,6 +1919,13 @@ fn main(
               continue;
             }
           } else {
+            if (primary_flags&512u)!=0u&&dot(dec_ng,ray_d)<=0.0 {
+              // An overlapping/nested entry is not an exit of the current
+              // source medium; preserve the unresolved multi-medium contract.
+              final_code=GLASS_UNRESOLVED;
+              if has_pending_refl {state_bits=(state_bits&~((1u<<30u)|(1u<<28u)|(3u<<22u)))|(2u<<22u);continue;}
+              break;
+            }
             d_internal += dec_hit_t;
             p_exit = ray_o + ray_d * dec_hit_t;
             var n_in = select(dec_n, -dec_n, dot(dec_n, ray_d) > 0.0);
@@ -1802,6 +1950,7 @@ fn main(
               // Principled BSDF dielectric internal TIR reflectance is uncolored (1.0); baseColor is applied strictly
               // once per refractive entry+exit pair (sqrt(baseColor) * 1^k * sqrt(baseColor) = baseColor).
               if (bounce_idx + 1u >= 8u || rem_iters <= 1u + extra_aux) {
+                if (primary_flags&512u)!=0u {final_code=GLASS_UNRESOLVED;if has_pending_refl {state_bits=(state_bits&~((1u<<30u)|(1u<<28u)|(3u<<22u)))|(2u<<22u);continue;}break;}
                 th_rgb9e5 = tr_pack_rgb9e5(tr_unpack_rgb9e5(th_rgb9e5) * 0.25);
                 f_out = 0.08;
                 dir_air = refl_in;
@@ -1823,7 +1972,7 @@ fn main(
               escaped = true;
               let beer_cur = exp(-cur_sigma * max(d_internal, 0.0));
               let th_b = tr_unpack_rgb9e5(th_rgb9e5) * beer_cur;
-              extra_refl_rgb += th_b * (f_out * 0.85);
+              extra_refl_rgb += th_b * (f_out * select(0.85,1.0,(primary_flags&512u)!=0u));
               if (slab_idx == 0u && bounce_idx == 0u && (primary_flags & 2u) != 0u) {
                 let d_q8 = u32(clamp(round((clamp(d_internal, 0.0, 2.0) * 0.5) * 255.0), 0.0, 255.0));
                 disp_meta = 0x80000000u | (d_q8 << 14u) | tr_oct_encode_14(n_in);
@@ -1856,28 +2005,10 @@ fn main(
                 irr_b += params.sun_irr_sky_scale.rgb * (ndl_b * cur_tr);
               }
             }
-            let lc_b = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
-            for (var li_b = 0u; li_b < lc_b; li_b++) {
-              let pl_b = params.punctual[li_b];
-              if(pl_b.spot_shadow.z>0.0){
-                let q=glass_authored_incident(pl_b,p_exit,li_b^0x71u);
-                irr_b+=q.color*max(dot(exit_n_in,q.direction),0.0)*cur_tr;
-                continue;
-              }
-              let tl_b = pl_b.pos_range.xyz - p_exit;
-              let d2_b = max(dot(tl_b, tl_b), 1.0e-4);
-              let d_b = sqrt(d2_b);
-              let rg_b = max(pl_b.pos_range.w, 0.1);
-              let r2_b = (d_b / rg_b) * (d_b / rg_b);
-              let wn_b = max(0.0, 1.0 - r2_b * r2_b);
-              var sp_b = 1.0;
-              if (pl_b.color_type.w > 0.5) {
-                let cd_b = dot(-tl_b / d_b, normalize(pl_b.dir_cos_outer.xyz));
-                let ts_b = clamp((cd_b - pl_b.dir_cos_outer.w) * pl_b.spot_shadow.x, 0.0, 1.0);
-                sp_b = ts_b * ts_b;
-              }
-              let ndl_pb = max(dot(exit_n_in, tl_b / d_b), 0.0);
-              irr_b += pl_b.color_type.rgb * ((wn_b * wn_b / max(d2_b, 1.0e-3)) * sp_b * ndl_pb * cur_tr);
+            let lc_b = glass_source_count();
+            for(var li_b=0u;li_b<lc_b;li_b++) {
+              let q=glass_authored_incident(glass_source_at(li_b),p_exit,0x71u);
+              irr_b+=q.color*max(dot(exit_n_in,q.direction),0.0)*cur_tr;
             }
             let prev_ex_b = tr_unpack_rgb9e5(extra_rad_rgb9e5);
             let add_back = glass_interface_diffuse_source(th_before_exit, cur_base, cur_tr, f_out, irr_b);
@@ -1909,14 +2040,15 @@ fn main(
           let next_ng = select(dec_ng, -dec_ng, dot(dec_ng, ray_d) > 0.0);
           let cos_next = clamp(-dot(ray_d, next_n), 0.0, 1.0);
           let f_next = tr_fresnel_exact(cos_next, 1.0, next_ior);
-          let is_next_thin = next_slab <= 1.0e-5;
-          let is_next_thin_slab = !is_next_thin && next_slab <= 0.05 && !next_has_disp;
+          let next_source_delta=(shi_load_optics(next_mat).surfaceMeta.w>>24u)==4u;
+          let is_next_thin = !next_source_delta&&next_slab <= 1.0e-5;
+          let is_next_thin_slab = !next_source_delta&&!is_next_thin && next_slab <= 0.05 && !next_has_disp;
           let r_next = reflect(ray_d, next_n);
           let next_spec = unpack4x8unorm(shi_load_optics(next_mat).surfaceMeta.z);
           let next_roughness = next_spec.w * next_spec.w;
           let f0_r = (next_ior - 1.0) / (next_ior + 1.0);
           var direct_specular = vec3f(0.0);
-          if (params.sun_dir_active.w > 0.5) {
+          if (!next_source_delta && params.sun_dir_active.w > 0.5) {
             let sunlight = normalize(params.sun_dir_active.xyz);
             direct_specular = params.sun_irr_sky_scale.rgb * glass_ggx_spec(next_n, -ray_d, sunlight, next_roughness, vec3f(f0_r * f0_r));
           }
@@ -1932,28 +2064,10 @@ fn main(
                 irr_n += params.sun_irr_sky_scale.rgb * ndl_n;
               }
             }
-            let lc_n = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
-            for (var li_n = 0u; li_n < lc_n; li_n++) {
-              let pl_n = params.punctual[li_n];
-              if(pl_n.spot_shadow.z>0.0){
-                let q=glass_authored_incident(pl_n,p_next,li_n^0x91u);
-                irr_n+=q.color*max(dot(next_n,q.direction),0.0);
-                continue;
-              }
-              let tl_n = pl_n.pos_range.xyz - p_next;
-              let d2_n = max(dot(tl_n, tl_n), 1.0e-4);
-              let d_n = sqrt(d2_n);
-              let rg_n = max(pl_n.pos_range.w, 0.1);
-              let r2_n = (d_n / rg_n) * (d_n / rg_n);
-              let wn_n = max(0.0, 1.0 - r2_n * r2_n);
-              var sp_n = 1.0;
-              if (pl_n.color_type.w > 0.5) {
-                let cd_n = dot(-tl_n / d_n, normalize(pl_n.dir_cos_outer.xyz));
-                let ts_n = clamp((cd_n - pl_n.dir_cos_outer.w) * pl_n.spot_shadow.x, 0.0, 1.0);
-                sp_n = ts_n * ts_n;
-              }
-              let ndl_p = max(dot(next_n, tl_n / d_n), 0.0);
-              irr_n += pl_n.color_type.rgb * ((wn_n * wn_n / max(d2_n, 1.0e-3)) * sp_n * ndl_p);
+            let lc_n = glass_source_count();
+            for(var li_n=0u;li_n<lc_n;li_n++) {
+              let q=glass_authored_incident(glass_source_at(li_n),p_next,0x91u);
+              irr_n+=q.color*max(dot(next_n,q.direction),0.0);
             }
             let prev_ex = tr_unpack_rgb9e5(extra_rad_rgb9e5);
             let add_diff = glass_interface_diffuse_source(th_air, next_base, next_tr, f_next, irr_n);
@@ -1987,7 +2101,7 @@ fn main(
           entry_n_oct = tr_oct_encode(next_n);
           let next_sidx = slab_idx + 1u;
           disp_meta = 0u;
-          primary_flags &= ~(1u << 30u);
+          primary_flags=(primary_flags&~(512u|(1u<<30u)))|select(0u,512u,next_source_delta);
           medium = vec2u(compact_hit.y, next_mat);
           state_bits =
             (1u << 22u) |
@@ -2022,12 +2136,12 @@ fn main(
               primary_flags |= (1u << 4u);
             }
           }
-          if ((params.dims_flags.w & 0xffffu) > 0u && params.punctual[0].spot_shadow.y > 0.5) {
-            let pl0 = params.punctual[0];
+          if (glass_first_shadow_punctual()!=0xffffffffu) {
+            let pl0 = glass_source_at(glass_first_shadow_punctual());
             let to_p0 = pl0.pos_range.xyz - p_fin;
             let d_p0 = length(to_p0);
             let l_p0 = to_p0 / max(d_p0, 1.0e-4);
-            var in_cone = d_p0 < max(pl0.pos_range.w, 0.1);
+            var in_cone = pl0.pos_range.w<=0.0 || pl0.pos_range.w>=1.0e18 || d_p0 < pl0.pos_range.w+max(pl0.spot_shadow.w,0.0);
             if (in_cone && pl0.color_type.w > 0.5) {
               in_cone = dot(-l_p0, normalize(pl0.dir_cos_outer.xyz)) > pl0.dir_cos_outer.w;
             }
@@ -2071,6 +2185,10 @@ fn main(
       trace_records_out[rec_base + 2u] = vec4u(extra_rad_rgb9e5, exact_punc0_bits | punc0_tint_rgb24, tr_pack_rgb9e5(extra_refl_rgb), vm_trace_meta);
       trace_records_out[rec_base + 3u] = transmission_hit;
       trace_records_out[rec_base + 4u] = reflection_hit;
+      let directionIndex=glass_delta_direction_index(rec_base);
+      if directionIndex!=0xffffffffu {
+        trace_records_out[directionIndex]=select(vec4u(0u),vec4u(bitcast<vec3u>(ray_d),1u),(primary_flags&256u)!=0u);
+      }
   }
 }
 `;
@@ -2397,6 +2515,7 @@ ${cwbvhBlock}
 ${fogBlock}
 ${sharcBlock}
 ${GLASS_AUTHORED_LIGHT_SAMPLE_WGSL}
+${glassSourceSuffixWgsl("trace_records_in")}
 
 struct SolidGlassPunctualLight {
   pos_range: vec4f,
@@ -2566,50 +2685,16 @@ ${
     }
   }
 
-  let l_count = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
-  for (var li = 0u; li < l_count; li++) {
-    let pl = params.punctual[li];
-    if(pl.spot_shadow.z>0.0){
-      let q=glass_authored_incident(pl,p_world,li^0xb1u);
-      // Existing punc0 visibility is a CENTER visibility approximation; not same-q evidence.
-      var approximate_vis=vec3f(1.0);
-      if(li==0u&&(exact_punc0&3u)==1u){approximate_vis=vec3f(0.0);}
-      if(li==0u&&(exact_punc0&3u)==3u){approximate_vis=vec3f(f32((exact_punc0>>8u)&0xffu),f32((exact_punc0>>16u)&0xffu),f32((exact_punc0>>24u)&0xffu))*(0.85/255.0);}
-      irrad+=q.color*approximate_vis*max(dot(n_surf,q.direction),0.0);
-      continue;
-    }
-    let to_l = pl.pos_range.xyz - p_world;
-    let dist2 = max(dot(to_l, to_l), 1.0e-4);
-    let dist = sqrt(dist2);
-    let range = max(pl.pos_range.w, 0.1);
-    let ratio2 = (dist / range) * (dist / range);
-    let win = max(0.0, 1.0 - ratio2 * ratio2);
-    let range_atten = (win * win) / max(dist2, 0.04);
-    var spot_atten = 1.0;
-    let l_dir = to_l / dist;
-    if (pl.color_type.w > 0.5) {
-      let cd = dot(-l_dir, normalize(pl.dir_cos_outer.xyz));
-      let t_spot = clamp((cd - pl.dir_cos_outer.w) * pl.spot_shadow.x, 0.0, 1.0);
-      spot_atten = t_spot * t_spot * (3.0 - 2.0 * t_spot);
-    }
-    let ndotl = max(dot(n_surf, l_dir), 0.0);
-    let punc0_mode = exact_punc0 & 3u;
-    var punc_vis = vec3f(1.0);
-    if (li == 0u && punc0_mode != 0u) {
-      if (punc0_mode == 1u) {
-        punc_vis = vec3f(0.0);
-      } else if (punc0_mode == 3u) {
-        let gtint = vec3f(
-          f32((exact_punc0 >> 8u) & 0xffu),
-          f32((exact_punc0 >> 16u) & 0xffu),
-          f32((exact_punc0 >> 24u) & 0xffu)
-        ) * (0.85 / 255.0);
-        punc_vis = gtint;
-      }
-    }
-    if (ndotl > 1.0e-4 && range_atten * spot_atten * max(punc_vis.r, max(punc_vis.g, punc_vis.b)) > 1.0e-5) {
-      irrad += pl.color_type.rgb * punc_vis * (range_atten * spot_atten * ndotl);
-    }
+  let l_count = glass_source_count();let shadowSource=glass_first_shadow_punctual();
+  for(var li=0u;li<l_count;li++) {
+    let q=glass_authored_incident(glass_source_at(li),p_world,0xb1u);
+    // Existing medium/world lighting visibility product is center-based (R6),
+    // never described as same sampled-q visibility. It is applied to its real
+    // selected source identity, rather than an arbitrary truncated index 0.
+    let mode=exact_punc0&3u;var vis=vec3f(1.0);
+    if li==shadowSource&&mode==1u {vis=vec3f(0.0);}
+    if li==shadowSource&&mode==3u {vis=vec3f(f32((exact_punc0>>8u)&0xffu),f32((exact_punc0>>16u)&0xffu),f32((exact_punc0>>24u)&0xffu))*(0.85/255.0);}
+    irrad+=q.color*vis*max(dot(n_surf,q.direction),0.0);
   }
 
   let sharc_irr = glass_sharc_lookup_irradiance(p_world + n_geom * 0.03, n_surf);
@@ -2767,7 +2852,8 @@ fn main(
   let delta_glass = br.a == 0.0;
   let rough = select(clamp(br.a * br.a, 0.002, 1.0),0.0,delta_glass);
   let p_entry = glass_reconstruct_world(pixel, dims, g_rz);
-  let v_dir = normalize(cam_pos - p_entry);
+  var v_dir=normalize(cam_pos-p_entry);
+  if delta_glass {v_dir=glass_source_primary_wo(p_entry,pixel,dims,params.inv_view_proj,params.view_proj,cam_pos);}
   let n1 = select(n_sh, -n_sh, dot(n_sh, v_dir) < 0.0);
   let ng1 = select(n_geom, -n_geom, dot(n_geom, v_dir) < 0.0);
 
@@ -2789,8 +2875,10 @@ fn main(
   }
 
   let cos_i1 = clamp(dot(v_dir, n1), 0.0, 1.0);
-  let f1 = glass_fresnel_exact(cos_i1, 1.0, ior);
-  let is_thin = raw_slab <= 1.0e-5;
+  let source_front=dot(n_geom,v_dir)>=0.0;
+  let eta_i=select(ior,1.0,!delta_glass||source_front);let eta_t=select(1.0,ior,!delta_glass||source_front);
+  let f1 = glass_fresnel_exact(cos_i1, eta_i, eta_t);
+  let is_thin = !delta_glass&&raw_slab <= 1.0e-5;
   let r_front = select(f1, (2.0 * f1) / max(1.0 + f1, 1.0e-4), is_thin);
   let refl_dir = reflect(-v_dir, n1);
   let refl_origin = p_entry + ng1 * 0.002;
@@ -2799,6 +2887,8 @@ fn main(
   var refl_resolved = false;
   var delta_refl_end = -1.0; // No visibility proof until the real trace resolves.
   var delta_refl_escape = false;
+  var refl_source_slot=0xffffffffu;var refl_source_tri=0xffffffffu;
+  var refr_source_slot=0xffffffffu;var refr_source_tri=0xffffffffu;
   var refl_has_seg = false;
   var refl_p0 = vec3f(0.0);
   var refl_p1 = vec3f(0.0);
@@ -2843,7 +2933,7 @@ fn main(
   ${
     withCwbvh
       ? `let rec_base = (wg_id.x * 64u + lid) * GLASS_RECORD_VEC4S;
-  if ((params.dims_flags.z & 1u) != 0u && rec_base + GLASS_RECORD_VEC4S <= arrayLength(&trace_records_in)) {
+  if ((params.dims_flags.z & 1u) != 0u && rec_base + GLASS_RECORD_VEC4S <= glass_trace_record_limit()) {
     let rec0 = trace_records_in[rec_base];
     let rec1 = trace_records_in[rec_base + 1u];
     let rec2 = trace_records_in[rec_base + 2u];
@@ -2855,7 +2945,9 @@ fn main(
     throughput = glass_unpack_rgb9e5(rec0.x);
     let final_code = rec0.y;
     let refl_code = rec0.z;
-    let ray_d_rec = glass_oct_decode(unpack2x16snorm(rec0.w));
+    let exactDirection=glass_delta_direction_record(rec_base);
+    let exactDeltaDirection=delta_glass&&exactDirection.w==1u;
+    let ray_d_rec=select(glass_oct_decode(unpack2x16snorm(rec0.w)),bitcast<vec3f>(exactDirection.xyz),exactDeltaDirection);
     let ray_o_rec = vec3f(bitcast<f32>(rec1.x), bitcast<f32>(rec1.y), bitcast<f32>(rec1.z));
     let out_meta = rec1.w;
     let has_disp_meta = disp0 > 1.0e-4 && (out_meta & 0x80000000u) != 0u;
@@ -2887,13 +2979,17 @@ fn main(
         refl_p1 = p_rf;
         refl_resolved = true;
       }
-    } else if (refl_code == GLASS_UNRESOLVED || refl_code == GLASS_DEFERRED) {
+    } else if (refl_code == GLASS_UNRESOLVED || refl_code == GLASS_DEFERRED || refl_code==GLASS_BLOCKED) {
       refl_resolved = true;
     } else if (refl_code == GLASS_WORLD && (params.dims_flags.z & 16u) == 0u) {
       post_r = glass_decode_world_record(trace_records_in[rec_base + 4u], shi_core_cfg.counts.x, arrayLength(&shi_cwbvh8_tris));
       if (post_r.valid) {
         vm_refl_dist = post_r.hitT;
         delta_refl_end = post_r.hitT;
+        if (shi_inst_flags(post_r.ord)&${GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement}u)!=0u {
+          refl_source_slot=shi_inst_mat_slot(post_r.ord);
+          refl_source_tri=shi_core_meta[shi_core_cfg.offsets1.z+post_r.triIdx]>>7u;
+        }
         let p_rw = refl_origin + refl_dir * post_r.hitT;
         p_rw_saved = p_rw;
         refl_has_seg = true;
@@ -2996,6 +3092,10 @@ fn main(
         bg_g = glass_sample_escaped_sky(d_air_px, cur_rough);
       } else if (final_code == GLASS_WORLD) {
         final_hit_t = record.hitT;
+        if (shi_inst_flags(record.ord)&${GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement}u)!=0u {
+          refr_source_slot=shi_inst_mat_slot(record.ord);
+          refr_source_tri=shi_core_meta[shi_core_cfg.offsets1.z+record.triIdx]>>7u;
+        }
         let p_hit_0 = ray_o_rec + ray_d_rec * record.hitT;
         p_hit_0_saved = p_hit_0;
         vm_refract_pos = p_hit_0;
@@ -3043,44 +3143,17 @@ fn main(
     }
 
     if (active_trans) {
-      let t_wall_l = select(24.0, final_hit_t, final_hit_t > 0.0);
-      let lc_t = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
-      for (var li_t = 0u; li_t < lc_t; li_t++) {
-        let pl_t = params.punctual[li_t];
-        let r_lt = pl_t.spot_shadow.w;
-        if(delta_glass || pl_t.spot_shadow.z>0.0){
-          // The actual refracted ray intersects the actual finite emitter (no center disk proxy).
-          let t=glass_authored_sphere_ray_t(p_exit_px,d_air_px,pl_t.pos_range.xyz,r_lt);
-          if(t>0.02&&t<t_wall_l){
-            sphere_light_709+=glass_authored_sphere_ray_le(pl_t,d_air_px,t);
-          }
-          continue;
+      let escaped_source=final_code==GLASS_ESCAPED;
+      if delta_glass&&exactDeltaDirection&&escaped_source&&params.sun_dir_active.w>0.5 {
+        let solar_radius=0.00465;
+        if dot(d_air_px,normalize(params.sun_dir_active.xyz))>=cos(solar_radius){
+          sphere_light_709+=params.sun_irr_sky_scale.rgb*(GLASS_INV_PI/pow(sin(solar_radius),2.0));
         }
-        if (r_lt >= 0.025) {
-          let to_lt = pl_t.pos_range.xyz - p_exit_px;
-          let t_prj = dot(to_lt, d_air_px);
-          if (t_prj > 0.02 && t_prj < t_wall_l) {
-            let d_perp = sqrt(max(0.0, dot(to_lt, to_lt) - t_prj * t_prj));
-            let aa_lt = 0.004 * t_prj;
-            if (d_perp < r_lt + aa_lt) {
-              var sp_t = 1.0;
-              if (pl_t.color_type.w > 0.5) {
-                let cd_t = dot(-d_air_px, normalize(pl_t.dir_cos_outer.xyz));
-                if (cd_t <= pl_t.dir_cos_outer.w) {
-                  sp_t = 0.0;
-                } else {
-                  let ts_t = clamp((cd_t - pl_t.dir_cos_outer.w) * pl_t.spot_shadow.x, 0.0, 1.0);
-                  sp_t = ts_t * ts_t * (3.0 - 2.0 * ts_t);
-                }
-              }
-              if (sp_t > 1.0e-5) {
-                let cov_lt = 1.0 - smoothstep(max(r_lt - aa_lt, 0.0), r_lt + aa_lt, d_perp);
-                // Exact physical sphere surface radiance L = I / (pi * r_lt^2), strictly bounded to physical radius.
-                sphere_light_709 += pl_t.color_type.rgb * (sp_t * cov_lt * GLASS_INV_PI / max(r_lt * r_lt, 1.0e-4));
-              }
-            }
-          }
-        }
+      }
+      let t_wall_l=select(final_hit_t,1e30,escaped_source);
+      let lc_t=select(0u,glass_source_count(),!delta_glass||exactDeltaDirection);
+      for(var li_t=0u;li_t<lc_t;li_t++) {
+        sphere_light_709+=glass_source_ray_le(glass_source_at(li_t),p_exit_px,d_air_px,t_wall_l,escaped_source,refr_source_slot,refr_source_tri);
       }
       if (has_disp_px && raw_slab > 1.0e-5 && disp0 > 1.0e-4 && ior > 1.001) {
         vm_has_disp = true;
@@ -3173,7 +3246,7 @@ fn main(
   let need_shv_sun = params.sun_dir_active.w > 0.5 && entry_exact_sun == 0u;
   let shv_sun_vis = select(vec3f(1.0), glass_eval_sun_vis(p_entry + ng1 * 0.12), need_shv_sun);
   let entry_sun_vis = select(shv_sun_vis, select(vec3f(0.0), vec3f(1.0), entry_exact_sun == 2u), entry_exact_sun != 0u);
-  if (delta_glass && delta_refl_escape && params.sun_dir_active.w > 0.5) {
+  if (delta_glass && delta_refl_escape && dot(ng1,refl_dir)>=0.0 && params.sun_dir_active.w > 0.5) {
     // Physical solar angular support: direct irradiance is integral of uniform disk Le*cos(theta).
     let solar_radius=0.00465;
     let cos_sun=dot(refl_dir,normalize(params.sun_dir_active.xyz));
@@ -3191,68 +3264,18 @@ fn main(
       direct_spec_rad += eengine_linear_rec709_to_rec2020_fp16_safe(max(sun_e * spec_sun, vec3f(0.0))) * pre_exp;
     }
   }
-  let l_count = min(params.dims_flags.w & 0xffffu, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}u);
-  for (var li = 0u; li < l_count; li++) {
-    let pl = params.punctual[li];
-    if(delta_glass){
-      // A zero-width specular closure has support only on the actual reflected ray.
-      let r=pl.spot_shadow.w;
-      let t=glass_authored_sphere_ray_t(refl_origin,refl_dir,pl.pos_range.xyz,r);
-      if(t>0.002 && t<delta_refl_end){
-        direct_spec_rad+=eengine_linear_rec709_to_rec2020_fp16_safe(glass_authored_sphere_ray_le(pl,refl_dir,t))*pre_exp;
-      }
-      continue;
-    }
-    if(pl.spot_shadow.z>0.0){
-      let q=glass_authored_incident(pl,p_entry,li^0xd1u);
+  let l_count=glass_source_count();
+  for(var li=0u;li<l_count;li++) {
+    let pl=glass_source_at(li);
+    if delta_glass {
+      if dot(ng1,refl_dir)<0.0 {continue;}
+      let le=glass_source_ray_le(pl,refl_origin,refl_dir,delta_refl_end,delta_refl_escape,refl_source_slot,refl_source_tri);
+      direct_spec_rad+=eengine_linear_rec709_to_rec2020_fp16_safe(le)*pre_exp;
+    } else {
+      let q=glass_authored_incident(pl,p_entry,0xd1u);
       direct_diff_irr_709+=q.color*max(dot(n1,q.direction),0.0);
       let spec=glass_ggx_spec(n1,v_dir,q.direction,rough,vec3f(1.0));
       direct_spec_rad+=eengine_linear_rec709_to_rec2020_fp16_safe(max(q.color*spec,vec3f(0.0)))*pre_exp;
-      continue;
-    }
-    let to_l = pl.pos_range.xyz - p_entry;
-    let dist2 = max(dot(to_l, to_l), 1.0e-4);
-    let dist = sqrt(dist2);
-    let range = max(pl.pos_range.w, 0.1);
-    let ratio2 = (dist / range) * (dist / range);
-    let win = max(0.0, 1.0 - ratio2 * ratio2);
-    let atten = (win * win) / max(dist2, 1.0e-3);
-    let l_dir = to_l / dist;
-    var spot_w = 1.0;
-    if (pl.color_type.w > 0.5) {
-      let cd = dot(-l_dir, normalize(pl.dir_cos_outer.xyz));
-      let ts = clamp((cd - pl.dir_cos_outer.w) * pl.spot_shadow.x, 0.0, 1.0);
-      spot_w = ts * ts;
-    }
-    let w_l = atten * spot_w;
-    if (w_l > 1.0e-5) {
-      let ndl_l = max(dot(n1, l_dir), 0.0);
-      if (ndl_l > 1.0e-5) {
-        let l_irr = pl.color_type.rgb * w_l;
-        direct_diff_irr_709 += l_irr * ndl_l;
-        let sin_rl = clamp(pl.spot_shadow.w / max(dist, 1.0e-3), 0.0, 0.35);
-        let a_base = rough * rough;
-        if (rough <= 0.04 && sin_rl > 2.0 * a_base) {
-          // Exact solid-angle-conserving sphere-light disk intersection for smooth mirror glass (avoids heavy 1/theta^4 GGX halo).
-          let cos_rl = dot(refl_dir, l_dir);
-          if (cos_rl > 0.0) {
-            let ang_sin = sqrt(max(0.0, 1.0 - cos_rl * cos_rl));
-            let aa_w = max(2.5 * a_base, 0.0025);
-            let cov = 1.0 - smoothstep(max(sin_rl - aa_w, 0.0), sin_rl + aa_w, ang_sin);
-            if (cov > 1.0e-5) {
-              let eff_r = max(sin_rl, aa_w);
-              let spec_disk = (cov * GLASS_INV_PI) / (eff_r * eff_r);
-              direct_spec_rad += eengine_linear_rec709_to_rec2020_fp16_safe(max(l_irr * spec_disk, vec3f(0.0))) * pre_exp;
-            }
-          }
-        } else {
-          // Quadrature sphere-light GGX broadening for rough glass.
-          let a_pl = sqrt(a_base * a_base + 0.25 * sin_rl * sin_rl);
-          let rough_pl = clamp(sqrt(a_pl), 0.002, 1.0);
-          let spec_l = glass_ggx_spec(n1, v_dir, l_dir, rough_pl, vec3f(1.0));
-          direct_spec_rad += eengine_linear_rec709_to_rec2020_fp16_safe(max(l_irr * spec_l, vec3f(0.0))) * pre_exp;
-        }
-      }
     }
   }
 

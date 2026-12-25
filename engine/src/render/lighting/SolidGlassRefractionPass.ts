@@ -1,4 +1,6 @@
-import { authoredMaterialProfileForOptics } from "../../gpu/GpuAuthoredMaterialProfile.js";
+import type { GPULightCollection } from "../../gpu/LightDatabase.js";
+import {buildGlassSourceDirectory,buildLegacyGlassSourceDirectory,packGlassSourceSuffix,type GlassSourceDirectory,type GlassSourceMaterial} from "./GlassSourcePublication.js";
+import { authoredMaterialProfileForOptics,hasAuthoredDeltaGlassForOptics } from "../../gpu/GpuAuthoredMaterialProfile.js";
 /**
  * M5 Solid & Thin-Walled Glass Multi-Interface Refraction Pass (`Transparency/SolidGlassRefract`, Scope 386).
  *
@@ -28,7 +30,7 @@ import {
   type SolidGlassPunctualLightInput
 } from "../../shaders/lighting/solid_glass_refraction.js";
 import { SHARED_SHADOW_VOLUME_PARAMS_BYTES } from "../../shaders/lighting/shared_shadow_volume.js";
-import { GLASS_TRACE_TILE_BYTES, GLASS_TRACE_TILE_EDGE } from "../../shaders/lighting/glass_trace_record.js";
+import { GLASS_TRACE_TILE_BYTES, GLASS_TRACE_TILE_EDGE, GLASS_TRACE_RECORD_VEC4S } from "../../shaders/lighting/glass_trace_record.js";
 import { GLASS_ALPHA_JOB_BYTES } from "../../shaders/lighting/glass_alpha_resume.js";
 import { GI_CWBVH8_SHADOW_OPTICS_BYTES } from "../../shaders/gi/gi_cwbvh8.js";
 import { GI_MAX_MASK_CONTINUATION_STEPS } from "../../shaders/gi/gi_mask_continuation.js";
@@ -121,6 +123,8 @@ export interface SolidGlassRefractionEncodeInput {
   readonly fog?: SolidGlassFogInputs | null;
   readonly sharc?: SolidGlassSharcInputs | null;
   readonly punctualLights?: readonly SolidGlassPunctualLightInput[];
+  /** Actual full typed frame light publication; production never uses the old ranked prefix. */
+  readonly lightCollection?: GPULightCollection;
   /** Conservative upper bound of active 8x8 refractive tiles from visible caster screen projection. */
   readonly maxActiveTilesHint?: number;
   /** 32-bit horizontal screen-column mask where >=2 refractive AABBs overlap or a non-convex mesh projects. */
@@ -176,6 +180,14 @@ export class SolidGlassRefractionPass {
   private traceRecordsBuf: GPUBuffer | null = null;
   private traceRecordsBytes = 0;
   private traceRecordTiles = 0;
+  private traceRecordDeltaDirection=false;
+  private glassSourceOwner:GPULightCollection|undefined;
+  private glassSourceRevision=-1;
+  private glassSourceIds:Uint32Array|undefined;
+  private glassSourceMaterials:readonly GlassSourceMaterial[]|undefined;
+  private glassSourceDirectory:GlassSourceDirectory|null=null;
+  private uploadedGlassSourceDirectory:GlassSourceDirectory|null=null;
+  private uploadedGlassSourceBuffer:GPUBuffer|null=null;
   private alphaContinuation: SolidGlassAlphaContinuation | null = null;
   private alphaContinuationPending: Promise<void> | null = null;
   private alphaContinuationKey = "";
@@ -486,6 +498,9 @@ export class SolidGlassRefractionPass {
     this.traceRecordsBuf = null;
     this.traceRecordsBytes = 0;
     this.traceRecordTiles = 0;
+    this.traceRecordDeltaDirection=false;
+    this.uploadedGlassSourceBuffer=null;this.uploadedGlassSourceDirectory=null;
+    this.glassSourceOwner=undefined;this.glassSourceRevision=-1;this.glassSourceIds=undefined;this.glassSourceMaterials=undefined;this.glassSourceDirectory=null;
     this.bindGroups.clear();
   }
 
@@ -618,7 +633,16 @@ export class SolidGlassRefractionPass {
     };
   }
 
-  private ensureTraceRecordsBuffer(width: number, height: number, maxTilesHint?: number): { readonly buf: GPUBuffer; readonly maxTiles: number } {
+  private glassSources(input:SolidGlassRefractionEncodeInput):GlassSourceDirectory {
+    const owner=input.lightCollection,materials=owner?.hasPublishedAuthoredRectSources?input.coverageMaterials?.materials.lease.sources:undefined;
+    // The active ID array itself is immutable publication identity, so an
+    // aborted candidate/reused revision cannot return a stale cached list.
+    if(owner&&this.glassSourceDirectory&&owner===this.glassSourceOwner&&owner.publicationRevision===this.glassSourceRevision&&owner.activeLocalLightIds===this.glassSourceIds&&materials===this.glassSourceMaterials)return this.glassSourceDirectory;
+    const directory=owner?buildGlassSourceDirectory(owner,materials):buildLegacyGlassSourceDirectory(input.punctualLights??[]);
+    this.glassSourceOwner=owner;this.glassSourceRevision=owner?.publicationRevision??-1;this.glassSourceIds=owner?.activeLocalLightIds;this.glassSourceMaterials=materials;this.glassSourceDirectory=directory;
+    return directory;
+  }
+  private ensureTraceRecordsBuffer(command:GPUCommandContext,width:number,height:number,source:GlassSourceDirectory,deltaDirection:boolean,maxTilesHint?:number):{readonly buf:GPUBuffer;readonly maxTiles:number} {
     const fullScreenTiles8 = Math.max(64, Math.ceil(width / 8) * Math.ceil(height / 8));
     const hint8 = maxTilesHint !== undefined && maxTilesHint > 0 ? Math.min(fullScreenTiles8, maxTilesHint + 128) : fullScreenTiles8;
     const requested = Math.min(fullScreenTiles8, Math.max(MIN_TRACE_RECORD_TILES, hint8));
@@ -627,23 +651,34 @@ export class SolidGlassRefractionPass {
     while (bucketTiles < requested && bucketTiles < fullScreenTiles) {
       bucketTiles = Math.min(fullScreenTiles, bucketTiles * 2);
     }
-    const neededBytes = bucketTiles * GLASS_TRACE_TILE_BYTES;
-    if (neededBytes > Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize)) {
-      throw new RangeError("Glass trace record working set exceeds the admitted storage binding size");
+    const resizeTiles=this.traceRecordsBuf===null||this.traceRecordTiles<bucketTiles||(this.traceRecordTiles>bucketTiles*2&&bucketTiles>=MIN_TRACE_RECORD_TILES);
+    const tileCapacity=resizeTiles?bucketTiles:this.traceRecordTiles;
+    const traceLimit=tileCapacity*GLASS_TRACE_TILE_BYTES;
+    const deltaBytes=deltaDirection?traceLimit/GLASS_TRACE_RECORD_VEC4S:0;
+    const neededBytes=traceLimit+deltaBytes+source.words.byteLength;
+    if(neededBytes>Math.min(this.device.limits.maxBufferSize,this.device.limits.maxStorageBufferBindingSize)){
+      throw new RangeError("Glass actual trace records plus complete source directory exceed admitted storage size");
     }
-    if (this.traceRecordsBuf === null || this.traceRecordTiles < bucketTiles || (this.traceRecordTiles > bucketTiles * 2 && bucketTiles >= MIN_TRACE_RECORD_TILES)) {
+    if(resizeTiles||this.traceRecordDeltaDirection!==deltaDirection||this.traceRecordsBuf===null||this.traceRecordsBytes<neededBytes||this.traceRecordsBytes>neededBytes*2){
       this.releaseTracked(this.traceRecordsBuf, false);
       this.traceRecordsBuf = this.device.createBuffer({
-        label: `SolidGlassRefraction/trace records (${bucketTiles} tiles)`,
+        label: `SolidGlassRefraction/trace records + actual source directory (${tileCapacity} tiles)`,
         size: neededBytes,
-        usage: GPUBufferUsage.STORAGE
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
       this.traceRecordsBytes = neededBytes;
-      this.traceRecordTiles = bucketTiles;
-      this.track(this.traceRecordsBuf, "buffer", neededBytes, this.traceRecordsBuf.label);
+      this.traceRecordTiles=tileCapacity;this.traceRecordDeltaDirection=deltaDirection;
+      this.track(this.traceRecordsBuf,"buffer",neededBytes,this.traceRecordsBuf.label);
       this.bindGroups.clear();
     }
-    return { buf: this.traceRecordsBuf, maxTiles: this.traceRecordTiles };
+    if(this.uploadedGlassSourceBuffer!==this.traceRecordsBuf||this.uploadedGlassSourceDirectory!==source){
+      const suffix=packGlassSourceSuffix(source,this.traceRecordsBytes,this.traceRecordTiles*GLASS_TRACE_TILE_BYTES,deltaDirection);
+      const target=this.traceRecordsBuf;
+      command.writeBuffer(target,suffix.byteOffset,suffix.words.buffer as ArrayBuffer,suffix.words.byteOffset,suffix.words.byteLength);
+      this.uploadedGlassSourceBuffer=target;this.uploadedGlassSourceDirectory=source;
+      command.onAborted.addOne(()=>{if(this.uploadedGlassSourceBuffer===target&&this.uploadedGlassSourceDirectory===source){this.uploadedGlassSourceBuffer=null;this.uploadedGlassSourceDirectory=null;}});
+    }
+    return {buf:this.traceRecordsBuf,maxTiles:this.traceRecordTiles};
   }
 
   private ensureTracePipeline(priority = PipelineCompilationPriority.Normal): TracePipelineEntry {
@@ -987,11 +1022,12 @@ export class SolidGlassRefractionPass {
     const maxStorage = this.device.limits.maxStorageBuffersPerShaderStage;
     const lightingTerms = input.transmissionTermsBuffer != null;
     const hasAuthoredRayMaterial=authoredMaterialProfileForOptics(input.shadowOpticsBuffer)!==null;
+    const deltaDirection=hasAuthoredDeltaGlassForOptics(input.shadowOpticsBuffer);
     const withCwbvh =
       input.shadowQuery != null &&
       input.shadowQuery.shadowInlineReady &&
       maxStorage >= 5;
-    if(hasAuthoredRayMaterial&&!withCwbvh)return false;
+    if((hasAuthoredRayMaterial||deltaDirection)&&!withCwbvh)return false;
     const withFog = input.fog != null;
     const minSharcStorage = (withCwbvh ? 2 : 1) + 1 + 4 + (lightingTerms ? 1 : 0);
     const hasSharcData = withCwbvh && input.sharc != null && maxStorage >= minSharcStorage;
@@ -1033,7 +1069,7 @@ export class SolidGlassRefractionPass {
     }
 
     const res = this.ensureResources();
-    const traceRec = this.ensureTraceRecordsBuffer(input.width, input.height, withCwbvh ? input.maxActiveTilesHint : 64);
+    const traceRec = this.ensureTraceRecordsBuffer(input.command,input.width,input.height,this.glassSources(input),deltaDirection,withCwbvh?input.maxActiveTilesHint:64);
     const revert = input.revertGlassImprovements === true;
     const paramsInput = {
         inverseViewProjection: input.inverseViewProjection,
