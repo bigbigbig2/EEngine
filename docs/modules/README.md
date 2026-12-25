@@ -1,6 +1,6 @@
 ---
 id: modules/readme
-state: current
+state: history
 verifies:
   files:
     - docs/MASTER.md
@@ -16,7 +16,7 @@ verifies:
 
 # M0–M7 回归域查询
 
-**没有独立顺序、状态或裁决阈值。** 先看 [MASTER](../MASTER.md)，再按 [Runbook](../design/eengine-universal-runbook.md) 的当前大卡与所需验收条款取本表。旧实验与失败保存在冻结快照，历史标签不构成验收。
+**历史回归域索引，无现役顺序、状态或裁决阈值。** 当前工程见 [MASTER](../MASTER.md)、[机器计划](../core-reset/plan.json)；本表只定位旧 R/M 对应场景和原件，旧实验与失败完整保留。
 
 | 回归域 | 关联阶段（非依赖） | 场景 |
 |---|---|---|

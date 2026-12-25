@@ -22,6 +22,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
+import { checkCoreGovernance } from "./core-reset.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const t0 = Date.now();
@@ -154,6 +155,12 @@ for (const file of orderedFiles) {
   }
 }
 
+// The active core reset plan is also part of the existing documentation gate.
+// This is read-only governance integrity, never a rendering/acceptance claim.
+const core = checkCoreGovernance(root);
+for (const problem of core.errors) report("core-reset", problem);
+console.log(`Core Reset: ${core.state}; rendering acceptance ${core.renderingAcceptance}; core docs ${core.coreDocumentBytes} bytes`);
+for (const missing of core.unverified) console.log(`UNVERIFIED local evidence: ${missing}`);
 for (const problem of problems) console.log(`FAIL  ${problem}`);
 console.log(
   `${problems.length ? "FAIL" : "PASS"}  docs        ${((Date.now() - t0) / 1000).toFixed(1)} s ` +

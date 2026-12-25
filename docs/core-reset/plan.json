@@ -1,0 +1,690 @@
+{
+  "schemaVersion": 1,
+  "kind": "core-architecture-reset-preparation",
+  "mode": "PREPARATION_ONLY",
+  "activeStage": "BASELINE",
+  "authority": {
+    "renderValidationAuthorized": false,
+    "sourceImplementationAuthorized": false,
+    "automaticGpuExecution": false,
+    "automaticStageSignoff": false,
+    "historicalEvidenceIsAcceptance": false,
+    "preserveOtherOwners": true,
+    "allowWholeRepositoryTests": false,
+    "allowPublicAbiChange": false,
+    "allowPush": false
+  },
+  "freeze": {
+    "path": ".local/validation/core-reset-preparation-2026-12-25T15-57-52-897Z/snapshot.json",
+    "sha256": "8e97a2fe4dc29ab3f5d942e39df88fd1659616c82cb899d768ae665ce3597052",
+    "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+    "purpose": "Preserve exact dirty source and owner work; not a production rendering or acceptance result."
+  },
+  "constraints": [
+    "No quality reduction, hidden scale or SSE relaxation, disabled contribution, stale or synthetic history, incomplete physical input or fabricated reference.",
+    "Preserve exact source/geometry/material/light identity, bounded queues and overflow completion, true black versus unknown, actual same-frame demand and consumers.",
+    "Only physical equations and supported domains may authorize approximation; disclose and pre-register error, fallback, stop rule and physical reference.",
+    "No same-frame GPU-to-CPU-to-GPU control, no private submission, no duplicate ownership; GPU strictly serial after explicit authorization.",
+    "Historical receipts including failed original C/P/X gates remain immutable; no reclassification, replacement or stage/whole-engine acceptance. Any boundary change requires separately approved decision.",
+    "All new evidence must bind source, fixture, actual device, resolution, phase, products, and raw receipts. Same-quality net win uses real A/A noise and conservative confidence bound; no summed overlapping local wins.",
+    "Correctness repair cost separated from optional algorithm effects; no reduction of physical quality in baseline or candidate. Independent product and ordinary whole-frame costs required.",
+    "Only exact named tests, no globs/full repo test; no public ABI expansion or push."
+  ],
+  "historical": {
+    "migrationStubs": [
+      "docs/design/eengine-universal-runbook.md",
+      "docs/design/eengine-universal-rendering-2026-12-22.md"
+    ],
+    "protectedOriginal": "docs/performance/README.md",
+    "archive": "docs/history/core-reset-2026-12-25",
+    "issues": "docs/core-reset/issues.json",
+    "priorEvidence": "docs/core-reset/prior-evidence.json",
+    "disposition": "Historical references only. Retain original results and open/failed gates; never qualify this reset's acceptance.",
+    "indexHashes": {
+      "issues": "88e461c25d6546c9cfa139cb73ff48172c685a7dfc964ed56eb2a123a87f070d",
+      "priorEvidence": "ed649207e0b9b60fedb71a947267008c00dab0a368293bbf76e3c5a285581a26"
+    }
+  },
+  "stages": [
+    {
+      "id": "BASELINE",
+      "state": "PREPARATION_ONLY",
+      "dependsOn": [],
+      "approved": false,
+      "product": "Frozen physical inputs and current whole-renderer source/work/quality ledger; no rendering acceptance during preparation.",
+      "owners": [
+        "engine/src/render/pipeline/RendererCore.ts",
+        "engine/src/render/program/FrameProgramLowering.ts",
+        "tools/diagnostics/bench.mjs"
+      ],
+      "productPaths": [
+        "tools/diagnostics/lib/evidence-set.mjs",
+        "tools/diagnostics/lib/hero-baseline.mjs",
+        "tools/diagnostics/short-bench.mjs"
+      ],
+      "physicalContracts": [
+        {
+          "id": "B-C1",
+          "status": "NOT_RUN",
+          "requirement": "Resolve original authored inputs, exact pose, physical exposure, geometry, materials, lights and output identity; A/B/C distinct and genuine. Preserve previous baseline without misrepresenting as current.",
+          "evidence": []
+        },
+        {
+          "id": "B-C2",
+          "status": "NOT_RUN",
+          "requirement": "One valid frame demand/product/consumer/fence ledger; source hash, device limits, natural scene identity, raw frame, command and work counts. Include failure, unknown, pending and dynamic events.",
+          "evidence": []
+        },
+        {
+          "id": "B-C3",
+          "status": "NOT_RUN",
+          "requirement": "Identify deterministic and stochastic physical comparison domains; no inferred reference for unavailable source and no historical acceptance reuse.",
+          "evidence": []
+        }
+      ],
+      "candidateAlgorithms": [
+        {
+          "id": "B-X1",
+          "status": "NOT_RUN",
+          "requirement": "Source-backed cost decomposition/feature-ablation only for diagnosis; not same-quality P or change authorization.",
+          "evidence": []
+        }
+      ],
+      "performance": {
+        "id": "B-P1",
+        "status": "NOT_MEASURED",
+        "requirement": "Freeze fresh baseline measurements, ordinary command/whole-frame and domain costs, noise calibration, start/stop/tail and memory. BASELINE records measurement identity only; no algorithm net win is claimed or required until a production change.",
+        "evidence": []
+      },
+      "verification": [
+        {
+          "id": "b-ledger",
+          "kind": "CPU_POINT_TEST",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "files": [
+            "tools/tests/diagnostics-evidence-set.test.mjs",
+            "tools/tests/diagnostics-reference-cost.test.mjs",
+            "tools/tests/diagnostics-m0-calibration.test.mjs"
+          ]
+        },
+        {
+          "id": "b-demand",
+          "kind": "CPU_POINT_TEST",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "files": [
+            "engine/tests/unit/startup-optical-receipt.test.mjs",
+            "engine/tests/contract/frame-completion-evidence.test.mjs"
+          ]
+        },
+        {
+          "id": "b-atrium-native",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "hello-standard",
+          "event": "rings",
+          "size": "1920x1080",
+          "scale": 1,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "b-atrium-upscale",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "hello-standard",
+          "event": "rings",
+          "size": "1920x1080",
+          "scale": 0.67,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "b-real-baseline",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "requirement": "Actual three original flagship references and self-authored Atelier Lumière baseline, preserved raw A/B/C and current source C. Freeze exact natural inputs and observation before capture."
+        }
+      ],
+      "natural": [
+        "Atelier Lumière / actual dynamic atrium: native and scaled, static/motion/stop.",
+        "Classroom, Barcelona, Lone Monk original camera A/B/C; Bistro rainy night genuine fog/reflection."
+      ],
+      "acceptance": {
+        "state": "NOT_EVALUATED",
+        "evidence": []
+      }
+    },
+    {
+      "id": "GEOMETRY_VISIBILITY",
+      "state": "AWAITING_APPROVAL",
+      "dependsOn": [
+        "BASELINE"
+      ],
+      "approved": false,
+      "product": "One qualified geometry/visibility product: source geometry identity, current requested/completed work and exact visibility for all consumers.",
+      "owners": [
+        "engine/src/gpu/ScenePublication.ts",
+        "engine/src/render/ViewGeometryExecution.ts",
+        "engine/src/render/lighting/SunShadowPass.ts",
+        "engine/src/render/vsm/LocalVsmPass.ts"
+      ],
+      "productPaths": [
+        "engine/src/gpu/FinalPixelAbi.ts",
+        "engine/src/gpu/ViewGeometryAbi.ts",
+        "engine/src/render/gi/GiSceneQuery.ts"
+      ],
+      "physicalContracts": [
+        {
+          "id": "G-C1",
+          "status": "NOT_RUN",
+          "requirement": "Correct bounded source geometry/Alpha/nearest ray visibility, full work-domain completion, exact tap source identity and no false certificate; retain source geometry and physical quality.",
+          "evidence": []
+        },
+        {
+          "id": "G-C2",
+          "status": "NOT_RUN",
+          "requirement": "Current dirty and spatial coverage invalidation, actual world/primary/transparent consumer qualification, first exposure and complete page/consumer feedback under cap, cap+1, overflow, abort and rapid motion.",
+          "evidence": []
+        },
+        {
+          "id": "G-C3",
+          "status": "NOT_RUN",
+          "requirement": "One published geometry/visibility identity per true owner and generation; no implicit SSE/quality relaxation, dropped triangle, stale input or history as current.",
+          "evidence": []
+        }
+      ],
+      "candidateAlgorithms": [
+        {
+          "id": "G-X1",
+          "status": "NOT_RUN",
+          "requirement": "Alternative geometric layout/traversal/page scheduling and qualified visibility reuse; retain exact fallback, reject when total cost including publication does not win.",
+          "evidence": []
+        },
+        {
+          "id": "G-X2",
+          "status": "NOT_RUN",
+          "requirement": "Work-domain specialized shader or command elimination only if complete and actual throughput/occupancy improves in eligible domains.",
+          "evidence": []
+        }
+      ],
+      "performance": {
+        "id": "G-P1",
+        "status": "NOT_MEASURED",
+        "requirement": "Fresh full-quality geometry/visibility product and entire ordinary frame net win on original dynamic scene with native and noninteger scaled grids. Separate actual necessary correctness-fix cost from candidate savings; no individual stale P relabel or summed scopes.",
+        "evidence": []
+      },
+      "verification": [
+        {
+          "id": "g-contracts",
+          "kind": "CPU_POINT_TEST",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "files": [
+            "engine/tests/contract/view-geometry-products.test.mjs",
+            "engine/tests/contract/geometry-query-instance-snapshot.test.mjs",
+            "engine/tests/contract/geometry-compact-capacity.test.mjs"
+          ]
+        },
+        {
+          "id": "g-stream",
+          "kind": "CPU_POINT_TEST",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "files": [
+            "engine/tests/unit/geometry-page-streaming-runtime.test.mjs",
+            "engine/tests/contract/geometry-residency-replacement.test.mjs"
+          ]
+        },
+        {
+          "id": "g-real-native",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "native-surface-frontend-production"
+        },
+        {
+          "id": "g-real-vsm",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "vsm-resident-raster"
+        },
+        {
+          "id": "g-real-alpha",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "core8-alpha-trace"
+        },
+        {
+          "id": "g-proof",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "requirement": "One actual same-frame command receipt tying all real consumers to current source, capacity/worklist and exact shading/visibility; concentrated-cost control."
+        }
+      ],
+      "natural": [
+        "Atelier Lumière native/scaled dynamic rings and stop, dense moving geometry; Classroom cut/occlusion, Lone Monk arches."
+      ],
+      "acceptance": {
+        "state": "NOT_EVALUATED",
+        "evidence": []
+      }
+    },
+    {
+      "id": "TRANSPORT",
+      "state": "AWAITING_APPROVAL",
+      "dependsOn": [
+        "GEOMETRY_VISIBILITY"
+      ],
+      "approved": false,
+      "product": "One physical transport product: actual light/material contributions and direct, indirect, reflection, glass, media consumers, with valid source and directional support.",
+      "owners": [
+        "engine/src/gpu/LightDatabase.ts",
+        "engine/src/render/surface/NativeSurface.ts",
+        "engine/src/render/lighting/LocalLightWorkGenerator.ts",
+        "engine/src/render/gi/GiScreenProbes.ts",
+        "engine/src/render/reflections/HybridReflectionsRuntime.ts",
+        "engine/src/render/lighting/SolidGlassRefractionPass.ts",
+        "engine/src/gpu/GPUVolumetrics.ts"
+      ],
+      "productPaths": [
+        "engine/src/gpu/GpuLocalLightWorkAbi.ts",
+        "engine/src/render/gi/GiSurfaceCache.ts",
+        "engine/src/render/reflections/SssrAbi.ts",
+        "engine/src/shaders/gi/gi_screen_probe.ts"
+      ],
+      "physicalContracts": [
+        {
+          "id": "T-C1",
+          "status": "NOT_RUN",
+          "requirement": "Exact source materials and light identities/radiometry, closures, positive sampling support and probability compensation; no queue-prefix or estimator bias.",
+          "evidence": []
+        },
+        {
+          "id": "T-C2",
+          "status": "NOT_RUN",
+          "requirement": "Physical visibility and ordered transport through reflections, multiple interfaces, glass and media, separate lobes and directions; true source hit vs sampled light consistent.",
+          "evidence": []
+        },
+        {
+          "id": "T-C3",
+          "status": "NOT_RUN",
+          "requirement": "GI known black / unknown / current support distinct; no mean fill posing as observed samples. T0/closed and open furnace/wall+geometry controls and actual dynamic recovery after motion and shading edits.",
+          "evidence": []
+        },
+        {
+          "id": "T-C4",
+          "status": "NOT_RUN",
+          "requirement": "Correct material/lighting/AO consumption without double counting; preserve high-frequency/lobe support and signed residual; no fake color/radiance normalization.",
+          "evidence": []
+        }
+      ],
+      "candidateAlgorithms": [
+        {
+          "id": "T-X1",
+          "status": "NOT_RUN",
+          "requirement": "Direction/cell/visibility sharing only with sufficient physical support and actual whole-consumer work reduction; reject overhead or insufficient domain.",
+          "evidence": []
+        },
+        {
+          "id": "T-X2",
+          "status": "NOT_RUN",
+          "requirement": "Dense versus sparse receiver and light estimator alternatives; exact fallback, declared variance/error and attributable work conservation.",
+          "evidence": []
+        },
+        {
+          "id": "T-X3",
+          "status": "NOT_RUN",
+          "requirement": "Wave-local vs queue compaction and adaptive physical updates, not owner-dependent duplicated passes.",
+          "evidence": []
+        }
+      ],
+      "performance": {
+        "id": "T-P1",
+        "status": "NOT_MEASURED",
+        "requirement": "Fresh product-specific same-quality direct/reflection/GI/media and unified transport costs plus ordinary full frame, native/scaled dynamic scenes. Necessary physical repairs cost explicitly; reject optional hypotheses without relabeling their old red evidence.",
+        "evidence": []
+      },
+      "verification": [
+        {
+          "id": "t-contracts",
+          "kind": "CPU_POINT_TEST",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "files": [
+            "engine/tests/contract/material-closure-v2.test.mjs",
+            "engine/tests/contract/local-light-work.test.mjs",
+            "engine/tests/contract/sssr.test.mjs",
+            "engine/tests/unit/gi-screen-probe.test.mjs"
+          ]
+        },
+        {
+          "id": "t-furnace",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "t3-closed-cavity-furnace"
+        },
+        {
+          "id": "t-refl",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "p1-refl-hit-light"
+        },
+        {
+          "id": "t-source",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "r030-directional-reflection"
+        },
+        {
+          "id": "t-glass",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "glass-hit-identity"
+        },
+        {
+          "id": "t-local",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "local-light-work"
+        },
+        {
+          "id": "t-proof",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "requirement": "Independent complete producer→all real consumers per-physical-lobe receipts, natural scene current source, statistical equivalence for random transport and product/whole-frame P."
+        }
+      ],
+      "natural": [
+        "Classroom original 1080p with source windows and motion, Barcelona original reflection, Bistro rainy night, Atelier Lumière dynamic native/scaled."
+      ],
+      "acceptance": {
+        "state": "NOT_EVALUATED",
+        "evidence": []
+      }
+    },
+    {
+      "id": "EXECUTION_TEMPORAL",
+      "state": "AWAITING_APPROVAL",
+      "dependsOn": [
+        "TRANSPORT"
+      ],
+      "approved": false,
+      "product": "One execution and temporal/output transaction: true product dependencies, protected history, frame identity and resource admission.",
+      "owners": [
+        "engine/src/render/pipeline/RendererCore.ts",
+        "engine/src/framegraph/GPUCommandContext.ts",
+        "engine/src/render/FrameCoordinator.ts",
+        "engine/src/gpu/GpuVramGovernor.ts",
+        "engine/src/render/temporal/NativeTaaRuntime.ts",
+        "engine/src/render/program/FrameProgramLowering.ts"
+      ],
+      "productPaths": [
+        "engine/src/render/TemporalFabric.ts",
+        "engine/src/render/TemporalHistoryRegistry.ts",
+        "engine/src/gpu/ResourceAccounting.ts",
+        "engine/src/framegraph/CompiledFrameGraphCache.ts",
+        "engine/src/render/temporal/GpuRadiometryPass.ts"
+      ],
+      "physicalContracts": [
+        {
+          "id": "E-C1",
+          "status": "NOT_RUN",
+          "requirement": "One frame snapshot and actual submission/abort lineage: all producers/consumers agree on physical time, exposure, grid and source. No same-frame readback control/private submit.",
+          "evidence": []
+        },
+        {
+          "id": "E-C2",
+          "status": "NOT_RUN",
+          "requirement": "Separate optical correspondences and protected history; late transparent/weather contributes exactly once; current frame response and correct raw temporal energy, no ghost/pulse loss.",
+          "evidence": []
+        },
+        {
+          "id": "E-C3",
+          "status": "NOT_RUN",
+          "requirement": "One global device admission/retirement accounting for live/pending/retired/migration; no duplicated owner budget, hidden geometric quality downgrade, premature release, or unsupported resolution change.",
+          "evidence": []
+        },
+        {
+          "id": "E-C4",
+          "status": "NOT_RUN",
+          "requirement": "True view-local history and shared world products, consistent dynamic scale/PSO and cold/hot readiness; preserve display/reference identity and reject unavailable capability.",
+          "evidence": []
+        }
+      ],
+      "candidateAlgorithms": [
+        {
+          "id": "E-X1",
+          "status": "NOT_RUN",
+          "requirement": "Eliminate unused resource allocation, empty dispatch, duplicated bindings, misleading fixed cache work; preserve actual independent owner identity and final output.",
+          "evidence": []
+        },
+        {
+          "id": "E-X2",
+          "status": "NOT_RUN",
+          "requirement": "Domain-equivalent reconstruction, display/measurement fusion, sparse residual/history metadata only if actual temporal and radiometric quality and total cost hold.",
+          "evidence": []
+        }
+      ],
+      "performance": {
+        "id": "E-P1",
+        "status": "NOT_MEASURED",
+        "requirement": "Fresh product and ordinary whole-frame net win on native and noninteger scaled grid; include steady, actual motion/stop, CPU wall/queue/fence, peak bytes/retire, start and dynamic tail. Necessary correctness costs separate; no throughput paid by reduced physical quality.",
+        "evidence": []
+      },
+      "verification": [
+        {
+          "id": "e-history",
+          "kind": "CPU_POINT_TEST",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "files": [
+            "engine/tests/contract/temporal-input-contract.test.mjs",
+            "engine/tests/contract/native-temporal-math.test.mjs",
+            "engine/tests/contract/temporal-fabric.test.mjs"
+          ]
+        },
+        {
+          "id": "e-admission",
+          "kind": "CPU_POINT_TEST",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "files": [
+            "engine/tests/contract/view-frame-transaction.test.mjs",
+            "engine/tests/contract/renderer-submission-count.test.mjs",
+            "engine/tests/unit/frame-scratch-retirement.test.mjs"
+          ]
+        },
+        {
+          "id": "e-transparent",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "separate-translucency"
+        },
+        {
+          "id": "e-display",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "post-process-l0-l1"
+        },
+        {
+          "id": "e-radiometry",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "sky-radiometry"
+        },
+        {
+          "id": "e-proof",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "requirement": "Native protected history vs late rain/flash, mixed optical motion reference, two+ view pressure/retirement and frame-time response; exact stage/whole-frame receipts."
+        }
+      ],
+      "natural": [
+        "Lone Monk slow move/stop/reverse, Barcelona reflection edge, Bistro rain/fog, Atelier Lumière native and scaled, DPR/cut/multi-view."
+      ],
+      "acceptance": {
+        "state": "NOT_EVALUATED",
+        "evidence": []
+      }
+    },
+    {
+      "id": "INTEGRATION",
+      "state": "AWAITING_APPROVAL",
+      "dependsOn": [
+        "EXECUTION_TEMPORAL"
+      ],
+      "approved": false,
+      "product": "Complete renderer on actual target scenes, combined quality and performance, release-ready evidence or explicit unmet goal.",
+      "owners": [
+        "engine/src/render/pipeline/RendererCore.ts",
+        "engine/src/render/program/FrameProgram.ts",
+        "tools/diagnostics/bench.mjs"
+      ],
+      "productPaths": [
+        "tools/diagnostics/lib/evidence-set.mjs",
+        "tools/diagnostics/short-bench.mjs",
+        "tools/diagnostics/lib/hero-baseline.mjs"
+      ],
+      "physicalContracts": [
+        {
+          "id": "I-C1",
+          "status": "NOT_RUN",
+          "requirement": "All prior current product contracts remain valid on final source and actual scene; complete A/B/C and physical invariant controls, raw distribution and worst-region, no missing/unverified silent pass.",
+          "evidence": []
+        },
+        {
+          "id": "I-C2",
+          "status": "NOT_RUN",
+          "requirement": "Real integrated source and demand, normal/overflow capacity, cold and hot, actual motion, native and scaled, full consumer coverage; all historical red or unimplemented routes explicitly tracked.",
+          "evidence": []
+        },
+        {
+          "id": "I-C3",
+          "status": "NOT_RUN",
+          "requirement": "Capability-specific authored input, fallback, output and unsupported domain verified on actual hardware or reported unknown; no single-machine claim generalizes WebGPU.",
+          "evidence": []
+        }
+      ],
+      "candidateAlgorithms": [
+        {
+          "id": "I-X1",
+          "status": "NOT_RUN",
+          "requirement": "Alternative combined architecture only at compatible physical boundaries; reject unproved quality or negative net.",
+          "evidence": []
+        }
+      ],
+      "performance": {
+        "id": "I-P1",
+        "status": "NOT_MEASURED",
+        "requirement": "Fresh whole-frame and mandatory domain net cost on same natural scene/source/workload compared to a legal same-quality baseline, strict confidence beyond same-host A/A noise; all essential domains measured, no averaged-away regressions. Actual challenge budget reported as achieved/unmet, not modified to pass.",
+        "evidence": []
+      },
+      "verification": [
+        {
+          "id": "i-evidence",
+          "kind": "CPU_POINT_TEST",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "files": [
+            "tools/tests/diagnostics-evidence-set.test.mjs",
+            "tools/tests/diagnostics-gate.test.mjs",
+            "tools/tests/diagnostics-roofline.test.mjs",
+            "tools/tests/diagnostics-temporal.test.mjs"
+          ]
+        },
+        {
+          "id": "i-atrium-native",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "hello-standard",
+          "event": "rings",
+          "size": "1920x1080",
+          "scale": 1,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "i-atrium-upscale",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "hello-standard",
+          "event": "rings",
+          "size": "1920x1080",
+          "scale": 0.67,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "i-classroom",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "classroom",
+          "event": "original-stop",
+          "size": "1920x1080",
+          "scale": 1,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "i-barcelona",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "barcelona",
+          "event": "original-stop",
+          "size": "1920x1080",
+          "scale": 1,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "i-lone-monk",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "lone-monk",
+          "event": "original-stop",
+          "size": "1920x1080",
+          "scale": 1,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "i-final",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "requirement": "Authorized concentrated final capture, complete real original source A/B/C, valid same-quality paired controls, all requisite domains and target capability matrix; no existing single quick command claims integration signoff."
+        }
+      ],
+      "natural": [
+        "Atelier Lumière real original natural dynamic, Classroom, Barcelona and Lone Monk original cameras; Bistro rainy night and stress boundary as actual separate route."
+      ],
+      "acceptance": {
+        "state": "NOT_EVALUATED",
+        "evidence": []
+      }
+    }
+  ]
+}

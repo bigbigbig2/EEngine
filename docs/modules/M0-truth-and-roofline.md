@@ -1,6 +1,6 @@
 ---
 id: modules/m0-truth-and-roofline
-state: current
+state: history
 verifies:
   files:
     - tools/diagnostics/parity.mjs
@@ -20,9 +20,9 @@ verifies:
 
 # M0 · 真值、计量与负控
 
-**回归域，不是实施卡或通关记录。** 从 [MASTER](../MASTER.md) 取得当前任务；依赖、提交与止损只见 [Runbook](../design/eengine-universal-runbook.md)。
+**历史回归域索引，不是现役任务或通关记录。** Core Reset 的现役状态见 [MASTER](../MASTER.md)，真实产品和验收见 [机器计划](../core-reset/plan.json)、[VALIDATION](../VALIDATION.md)。历史 R/M 仅用于定位原始场景和证据。
 
-- 关联：R0、R8；[架构书](../design/eengine-universal-rendering-2026-12-22.md) §1、§7、§8.1。
+- 关联：R0、R8；[架构书](../history/core-reset-2026-12-25/universal-rendering-before-reset.md) §1、§7、§8.1。
 - 直接合同：evidence-set → 采集 tap / calibration → gate；参考与实际消费分开。
 - 对照入口：pg-m0-calibration / pg-lighting-parity。先按当前卡选一个切片，不默认全跑。
 - 覆盖：删帧、错设备、错误速度符号、透明漏抓、错误 exposure epoch、A/A 噪声、缺 scope 和有源负控。

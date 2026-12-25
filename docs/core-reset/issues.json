@@ -1,0 +1,655 @@
+{
+  "schemaVersion": 1,
+  "kind": "CORE_RESET_ISSUE_REGISTER",
+  "qualification": "SOURCE_AUDIT_AND_PRIOR_RECEIPTS_ONLY",
+  "snapshot": ".local/validation/core-reset-preparation-2026-12-25T15-57-52-897Z/snapshot.json",
+  "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+  "statusPolicy": "OPEN/REJECTED_CANDIDATE均不表示新准出；源风险必须实测确认，源码已证缺陷仍须真实生产反例闭环；所有旧PASS仅原支持域。禁止变更门、写绿或重复无判别试验。",
+  "issues": [
+    {
+      "id": "GV-001",
+      "product": "GEOMETRY_VISIBILITY",
+      "priority": "P0",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/gi/GiSceneLease.ts",
+          "lines": "53–61,567–620"
+        },
+        {
+          "path": "engine/src/render/WorldSceneQuery.ts",
+          "lines": "802–919"
+        }
+      ],
+      "gap": "查询租约/准备状态不能替代每个实际位置、几何版本和支持域的可见性证明；25cm及cold路径需独立核实。",
+      "impact": "真实远处、多视图或资源切换时可能将未知当有效。",
+      "counterexample": "相机跨租约、25cm位移边界、未就绪几何与远处见证物；逐请求比较真实最近命中。",
+      "decision": "保留R2精确查询；统一有范围和代际的查询资格，unknown exact fallback或pending。",
+      "acceptanceContracts": [
+        "G-C1",
+        "G-C2",
+        "G-C3"
+      ]
+    },
+    {
+      "id": "GV-002",
+      "product": "GEOMETRY_VISIBILITY",
+      "priority": "P0",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/ViewGeometryExecution.ts",
+          "lines": "3099–3143"
+        },
+        {
+          "path": "engine/src/render/program/FrameProgramLowering.ts",
+          "lines": "4528"
+        },
+        {
+          "path": "engine/src/shaders/gi/gi_cwbvh8.ts",
+          "lines": "3231–3684,3970–4365"
+        }
+      ],
+      "gap": "当前HZB复用与世界刚体查询未证明当前WPO形变参与域一致。",
+      "impact": "动态叶片、草、形变或遮挡边可能主视图和world命中不一致。",
+      "counterexample": "固定矩阵只改WPO，反转角度、风动穿过遮挡边，实际winner/shadow/world同源身份对账。",
+      "decision": "统一几何代及实时变形支持资格；不可将当前几何缓存刚体结果冒充WPO。",
+      "acceptanceContracts": [
+        "G-C1",
+        "G-C2"
+      ]
+    },
+    {
+      "id": "GV-003",
+      "product": "GEOMETRY_VISIBILITY",
+      "priority": "P0",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/vsm/LocalVsmPass.ts",
+          "lines": "544–565,604–655,1263–1312"
+        },
+        {
+          "path": "engine/src/shaders/vsm/vsm_local_demand.ts",
+          "lines": "221–240"
+        }
+      ],
+      "gap": "按灯数选择mip/border的策略并不证明物理需求；20稳定帧不是实际全部页完成证明。",
+      "impact": "多灯近细遮挡可能丢实际精度或旧页仍未完成。",
+      "counterexample": "8/9及64/65灯数量控制，固定实际receiver footprint；cap、cap+1、页边、动门后未完成页逐ID查证。",
+      "decision": "使用真实页需求+footprint+身份/完成收据，保留原R2有限波次和精确回退。",
+      "acceptanceContracts": [
+        "G-C1",
+        "G-C2"
+      ]
+    },
+    {
+      "id": "GV-004",
+      "product": "GEOMETRY_VISIBILITY",
+      "priority": "P1",
+      "kind": "architecture",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/WorldSceneQuery.ts",
+          "lines": "780–840"
+        },
+        {
+          "path": "engine/src/gpu/GeometryQueryTransforms.ts",
+          "lines": "120–145"
+        },
+        {
+          "path": "engine/src/render/gi/GiSceneQuery.ts",
+          "lines": "1345–1438,2049–2128"
+        },
+        {
+          "path": "engine/src/gpu/GeometryPageStreamingRuntime.ts",
+          "lines": "current owner"
+        }
+      ],
+      "gap": "动态几何变换/索引存在全量更新链；真实单实例变化仍可触发远超输入的编排。",
+      "impact": "CPU、上传与世界加速结构维护成本随场景总量增长。",
+      "counterexample": "1/N和N/N真实变换，记录实例、字节、节点、提交与普通墙时。",
+      "decision": "一次InstanceDelta和代际发布，多消费者复用，静态不重写；不引入不正确的旧查询。",
+      "acceptanceContracts": [
+        "G-C2",
+        "G-C3"
+      ]
+    },
+    {
+      "id": "TR-001",
+      "product": "TRANSPORT",
+      "priority": "P0",
+      "kind": "source-defect",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/gi/GiLightGrid.ts",
+          "lines": "189–191"
+        },
+        {
+          "path": "engine/src/shaders/gi/gi_surface_cache_cwbvh8.ts",
+          "lines": "520,685–832,1289–1292,1340–1360"
+        },
+        {
+          "path": "engine/src/shaders/gi/gi_screen_probe.ts",
+          "lines": "2208"
+        }
+      ],
+      "gap": "动态GI忽略局部灯castsShadow；二次散射部分未完成时静态和动态sampleValid资格分叉。",
+      "impact": "移动物体可能把被完全遮挡灯的虚假贡献传播到GI。",
+      "counterexample": "黑World、一个被挡局部灯、静动转换，查真实两个消费者的局部入射、有效黑/unknown。",
+      "decision": "同一光样本完整identity+direction+PDF+visibility+generation，明确完整与未知，不依赖全局清历史。",
+      "acceptanceContracts": [
+        "T-C2",
+        "T-C3"
+      ]
+    },
+    {
+      "id": "TR-002",
+      "product": "TRANSPORT",
+      "priority": "P0",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/gi/GiLightGrid.ts",
+          "lines": "23,128–155,216–251"
+        },
+        {
+          "path": "engine/src/shaders/gi/gi_surface_cache_cwbvh8.ts",
+          "lines": "446–466,765–790"
+        }
+      ],
+      "gap": "有限光源仅由相机23³×3.5m页域发布，超域cache/hit仅剩global；没有本地灯支持fallback。",
+      "impact": "有效world命中可能缺失唯一有限灯。",
+      "counterexample": "world lease仍有效但落点超光格窗口，有限灯为唯一正贡献，比较精确light list。",
+      "decision": "独立的world/view索引有效域和超域精确路径；不把无索引当无贡献。",
+      "acceptanceContracts": [
+        "T-C1",
+        "T-C2",
+        "T-C3"
+      ]
+    },
+    {
+      "id": "TR-003",
+      "product": "TRANSPORT",
+      "priority": "P1",
+      "kind": "architecture",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/gi/GiLightGrid.ts",
+          "lines": "131–148,167–255,284–307,742–770,817–873"
+        },
+        {
+          "path": "engine/src/gpu/LightDatabase.ts",
+          "lines": "864–1191"
+        },
+        {
+          "path": "engine/src/render/lighting/LocalLightWorkGenerator.ts",
+          "lines": "40–52,384–535"
+        }
+      ],
+      "gap": "每次灯版本/粗页原点变化重建全部光格，重复发布约1.5MiB主索引加尾部；多消费者重复派生。",
+      "impact": "单灯移动成本随全场灯/页面增长。",
+      "counterexample": "固定N灯单灯移动/旋转，测CPU构建、上传、页差、ordinary。",
+      "decision": "稳定灯物理记录只发布一次，增量页/簇索引和全支持溢出。",
+      "acceptanceContracts": [
+        "T-C1"
+      ]
+    },
+    {
+      "id": "TR-004",
+      "product": "TRANSPORT",
+      "priority": "P1",
+      "kind": "architecture",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/shaders/lighting/megalights_v2.ts",
+          "lines": "102–113,1930–2008,2119–2144"
+        },
+        {
+          "path": "engine/src/render/lighting/OpaqueDeferredLightingPass.ts",
+          "lines": "3395–3408"
+        }
+      ],
+      "gap": "一个复杂闭包/阴影矩形可触发全场Mega；>128候选重复计算重要度和选中段，虽全支持却固定成本高。",
+      "impact": "简单接收者为少数复杂需求支付采样/历史/重建成本。",
+      "counterexample": "一小块复杂材质加大量基础receiver，以及128/129/大量候选；同真实概率与画质普通整帧对照。",
+      "decision": "将路由单位变为接收需求；保留R3完整integer tickets、无钳制、独立P原件。",
+      "acceptanceContracts": [
+        "T-C1"
+      ]
+    },
+    {
+      "id": "TR-005",
+      "product": "TRANSPORT",
+      "priority": "P1",
+      "kind": "perf-observed",
+      "status": "REJECTED_CANDIDATE",
+      "sources": [
+        {
+          "path": "engine/src/shaders/sssr/refl_hit_light.ts",
+          "lines": "current direct shadow terminal"
+        },
+        {
+          "path": "engine/src/render/reflections/HybridReflectionsRuntime.ts",
+          "lines": "current continuation"
+        },
+        {
+          "path": "engine/src/shaders/vsm/vsm_sampling.ts",
+          "lines": "current sampling ABI"
+        }
+      ],
+      "gap": "反射任意world-hit与R2离散tap的可见性不等价；全局共享成本超过实际省下的波。",
+      "impact": "R4.02共享劣候选增加约5.5ms，不能因共享理论强制保留。",
+      "counterexample": "同真实位置/灯/方向/代及actual receiver，计可删的完整波、维护、同质量整帧。",
+      "decision": "撤退已亏共享缓存，精确R2 query为fallback；只对可证明支持域、且净胜的证书启用。",
+      "acceptanceContracts": [
+        "T-C2"
+      ]
+    },
+    {
+      "id": "TR-006",
+      "product": "TRANSPORT",
+      "priority": "P1",
+      "kind": "perf-observed",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/reflections/HybridReflectionsRuntime.ts",
+          "lines": "current continuation plan"
+        },
+        {
+          "path": "engine/src/render/reflections/SssrAbi.ts",
+          "lines": "current full trace capacity"
+        },
+        {
+          "path": "engine/src/shaders/sssr/refl_hit_light.ts",
+          "lines": "current terminal"
+        }
+      ],
+      "gap": "全局续跳压紧实测亏损；局部波前压紧有真实删波上界但未GPU验证。",
+      "impact": "低rate续跳容量、空重核、全局存储和同步增加。",
+      "counterexample": "原生/缩放同一次真实需求，0/单尾/多续跳，实际非空波、命中/未决、源生成及整帧。",
+      "decision": "保留R4.05原生实际净胜，局部重工作优先；缩放未签不可报通过。",
+      "acceptanceContracts": [
+        "T-C2"
+      ]
+    },
+    {
+      "id": "TR-007",
+      "product": "TRANSPORT",
+      "priority": "P0",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/shaders/sssr/sssr_intersect.ts",
+          "lines": "2000–2043"
+        },
+        {
+          "path": "engine/src/shaders/sssr/refl_hit_light.ts",
+          "lines": "1391,1462–1471"
+        }
+      ],
+      "gap": "二次入射fallback及太阳代理、局部彩色玻璃剥离未证明真实方向/物理完整。",
+      "impact": "镜面、金属窄瓣、带色遮挡或弱光的反射贡献可能错。",
+      "counterexample": "黑world、窄亮条、真实二次射线，彩色玻璃前后/局部弱灯，真实raw各瓣/光项。",
+      "decision": "保留未决；统一trace hit/实际方向Le与材质语义，不从中心代理伪等价。",
+      "acceptanceContracts": [
+        "T-C2",
+        "T-C3"
+      ]
+    },
+    {
+      "id": "TR-008",
+      "product": "TRANSPORT",
+      "priority": "P0",
+      "kind": "source-defect",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/shaders/gi/gi_screen_probe.ts",
+          "lines": "切向几何 / full angular support"
+        },
+        {
+          "path": "engine/src/shaders/gi/gi_surface_cache_cwbvh8.ts",
+          "lines": "stepIsWallCheck / complete sample"
+        },
+        {
+          "path": "engine/src/shaders/gi/gi_surface_cache.ts",
+          "lines": "warmRefill / compact queues"
+        }
+      ],
+      "gap": "T3原切向几何错误使用castShadow已根修，99.96%请求完成，但白炉残余能量仍RED；新队列回填尚未实际GPU验证。",
+      "impact": "墙/球能量从0.680/0.528改善到0.961/0.910，原±3%均值及尾部仍未过。",
+      "counterexample": "原T3同分辨率720，按实际支持/cached incident/BRDF/consumer定位残余，禁止补均值与调阈值。",
+      "decision": "几何查询独立于direct light资格；未知不合成光，实际队列预算回填有据。",
+      "acceptanceContracts": [
+        "T-C3"
+      ]
+    },
+    {
+      "id": "TR-009",
+      "product": "TRANSPORT",
+      "priority": "P1",
+      "kind": "perf-observed",
+      "status": "REJECTED_CANDIDATE",
+      "sources": [
+        {
+          "path": "engine/src/shaders/gi/gi_screen_probe.ts",
+          "lines": "world query exact tangent guard"
+        }
+      ],
+      "gap": "R5.05 per-ray及发布凸面证书两路线实测无净收益；不能为复用而维护证书。",
+      "impact": "真实每ray追加查询/发布成本抵消减掉的trace。",
+      "counterexample": "actual ray identity/切向端点/同侧墙、薄墙、双面、动态反例，真实成本。",
+      "decision": "保留精确查询；候选仅复用既有生命周期产品且净胜，不保留劣缓存。",
+      "acceptanceContracts": [
+        "T-C2",
+        "T-C3"
+      ]
+    },
+    {
+      "id": "TR-010",
+      "product": "TRANSPORT",
+      "priority": "P1",
+      "kind": "perf-observed",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/shaders/gi/gi_screen_probe.ts",
+          "lines": "receiver sparse/dense reconstruction"
+        },
+        {
+          "path": "engine/src/shaders/opaque_deferred_lighting.ts",
+          "lines": "halfGiReceiverResolvedGatherWgsl / half_gi_receiver_lane"
+        },
+        {
+          "path": "engine/src/render/gi/GiScreenProbes.ts",
+          "lines": "receiverFineCapacity"
+        }
+      ],
+      "gap": "1080p实际精确spill占69–73%；多层稀疏接收表示/重复地址重建缺普适净胜。",
+      "impact": "大多数异质receiver仍付完整求解且额外索引、历史和fallback。",
+      "counterexample": "真实斜墙/细杆/运动边，格数边界两边，原生和缩放同物理输出；实际dispatch及整帧。",
+      "decision": "一个当前有效receiver产品；dense exact一般域，稀疏仅成本/支持均合格时启用。",
+      "acceptanceContracts": [
+        "T-C3",
+        "T-C4"
+      ]
+    },
+    {
+      "id": "TR-011",
+      "product": "TRANSPORT",
+      "priority": "P0",
+      "kind": "source-defect",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/shaders/atmosphere/volumetric_fog.ts",
+          "lines": "415–478,565–585,650–667,1543–1558"
+        },
+        {
+          "path": "engine/src/shaders/gi/gi_surface_cache.ts",
+          "lines": "804–855"
+        },
+        {
+          "path": "engine/src/render/environment/FogView.ts",
+          "lines": "1203–1259"
+        }
+      ],
+      "gap": "Fog独立解R3闭包缓存可能把能量kind当emission；unknown SDF/迭代未完当sky、有效墙均值补缺角，并按binding数量排斥精确Core8/alpha。",
+      "impact": "可能自亮、漏光、错误能量且更高能力设备反而失去精确路径。",
+      "counterexample": "真实source双闭包、黑world、缺/有效方向、遮挡玻璃灯，低/高cap实际路由及光场样本。",
+      "decision": "统一owner语义、地点/方向/遮挡/代及unknown，必要精确补查；高能力仅执行组织差异。",
+      "acceptanceContracts": [
+        "T-C1",
+        "T-C2",
+        "T-C3"
+      ]
+    },
+    {
+      "id": "TR-012",
+      "product": "TRANSPORT",
+      "priority": "P0",
+      "kind": "source-defect",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/shaders/lighting/solid_glass_refraction.ts",
+          "lines": "1444–1499,1570–1579,1952–1958,2081–2091,2688–2695"
+        }
+      ],
+      "gap": "按材质厚度推断平板，普通TIR耗尽以throughput×.25/f_out=.08伪造逃逸，中心可见性代真实源采样。",
+      "impact": "介质吸收、TIR、窄镜面、重叠光路能量错误。",
+      "counterexample": "同厚度曲面/平板、楔形、纯Glass/普通、TIR>预算、多介质，真实hit身份和T/S/Le。",
+      "decision": "只有真实几何证书可解析；光路未完成继续exact或pending，不降低精度掩盖。",
+      "acceptanceContracts": [
+        "T-C2"
+      ]
+    },
+    {
+      "id": "TR-013",
+      "product": "TRANSPORT",
+      "priority": "P0",
+      "kind": "source-defect",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/shaders/atmosphere/height_fog.ts",
+          "lines": "270–283,647–737"
+        },
+        {
+          "path": "engine/src/shaders/atmosphere/volumetric_fog.ts",
+          "lines": "854–857,1472–1487,1843–1848"
+        }
+      ],
+      "gap": "离轴段取相机向已投影scatter，固定4点、RGB extinction压mean；每段maxOpacity破坏结合律。",
+      "impact": "反射/折射与主视图消光、局部有色介质与雾方向不一致。",
+      "counterexample": "同一世界AB+BC vs AC、相机变换而光路不变，RGB吸收与非均匀块；逐段线性T,S。",
+      "decision": "真实方向、有序组合(T_RGB,S_RGB)，艺术maxOpacity只在定义的最终边界处理。",
+      "acceptanceContracts": [
+        "T-C2"
+      ]
+    },
+    {
+      "id": "TR-014",
+      "product": "TRANSPORT",
+      "priority": "P0",
+      "kind": "source-defect",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/shaders/native/native_surface.ts",
+          "lines": "893–918"
+        },
+        {
+          "path": "engine/src/shaders/native/native_transparency.ts",
+          "lines": "67–80,1094–1099,1222–1243"
+        },
+        {
+          "path": "engine/src/render/surface/NativeTransparency.ts",
+          "lines": "650"
+        }
+      ],
+      "gap": "透明GI借背后opaque深度，OIT量化深度+alpha作片元身份，相等时合并；活跃全屏44/64B每像素。",
+      "impact": "阴影侧错误入射、近层次序和能量，厚密透明4K显存高。",
+      "counterexample": "同alpha近量化coplanar两不同片元，反序；前后分处明暗间的真实透明面与层尾。",
+      "decision": "当前透明接收位置真实入射，有界tile片元身份与有序组合，受支撑可证尾部。",
+      "acceptanceContracts": [
+        "T-C2",
+        "T-C3"
+      ]
+    },
+    {
+      "id": "ET-001",
+      "product": "EXECUTION_TEMPORAL",
+      "priority": "P0",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/temporal/NativeTaaRuntime.ts",
+          "lines": "3992–3997,4437–4439,4871–4875"
+        },
+        {
+          "path": "engine/src/render/program/FrameProgramLowering.ts",
+          "lines": "4026–4085"
+        }
+      ],
+      "gap": "晚天气写入时域历史的产品代及消费事实需与早期owner对齐，不可混合未经验证当前产品。",
+      "impact": "天气、闪电、遮挡后旧历史污染与双写。",
+      "counterexample": "固定相机单独天气/闪电阶跃，逐产品current/prev身份、写入/消费和实际GPU fence。",
+      "decision": "统一产品生命周期的唯一历史owner、变更局部传播，不把晚后处理冒充当前物理输入。",
+      "acceptanceContracts": [
+        "E-C1",
+        "E-C2"
+      ]
+    },
+    {
+      "id": "ET-002",
+      "product": "EXECUTION_TEMPORAL",
+      "priority": "P0",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/temporal/NativeTaaRuntime.ts",
+          "lines": "912–954,3931–3957"
+        },
+        {
+          "path": "engine/src/render/TemporalHistoryRegistry.ts",
+          "lines": "current owner"
+        }
+      ],
+      "gap": "单运动矢量覆盖几何、反射、玻璃等不同方向产品，并存在原生无消费history resurrection风险。",
+      "impact": "镜面、折射、透明和揭露产生尾影/重用旧域。",
+      "counterexample": "同一几何不同反射/透视运动，交叉显露、分辨率/视图复用，且真正OFF再ON。",
+      "decision": "物理运动/采样代按产品分离，历史必须由同域当前消费者登记。",
+      "acceptanceContracts": [
+        "E-C1",
+        "E-C2",
+        "E-C4"
+      ]
+    },
+    {
+      "id": "ET-003",
+      "product": "EXECUTION_TEMPORAL",
+      "priority": "P1",
+      "kind": "architecture",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/pipeline/RendererCore.ts",
+          "lines": "2251–2281,4903–4947,5641–5649"
+        },
+        {
+          "path": "engine/src/gpu/GpuVramGovernor.ts",
+          "lines": "95–161"
+        },
+        {
+          "path": "engine/src/render/FrameCoordinator.ts",
+          "lines": "153–183"
+        }
+      ],
+      "gap": "组合SSE理论叠16x、资源控制在事后压力反应及重复回收额度，缺统一GPU工作/内存准入。",
+      "impact": "复杂场景首帧/OOM、资源反复分配抖动，实际工作上界不等理论预算。",
+      "counterexample": "4GB设备并发真实视图、几何、GI、VSM、玻璃，逐所有者生命周期/峰值/撤回，质量不降。",
+      "decision": "预算在命令编排前由真实资源/容量/迁移成本准入，精确有限波与可逆退役。",
+      "acceptanceContracts": [
+        "E-C3",
+        "E-C4"
+      ]
+    },
+    {
+      "id": "ET-004",
+      "product": "EXECUTION_TEMPORAL",
+      "priority": "P1",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/temporal/GpuRadiometryPass.ts",
+          "lines": "85–115"
+        },
+        {
+          "path": "engine/src/render/pipeline/RendererCore.ts",
+          "lines": "2245–2246,7552–7567"
+        }
+      ],
+      "gap": "零值global atomic及固定LRU8等常数维护在低有效工作时仍可能发生，实际贡献不明。",
+      "impact": "低场景工作量时固定开销占主导，多视图PSO/资源thrash。",
+      "counterexample": "真实0/稀疏/密集曝光及8/9视图，记录实际原子数、切换、内存与ordinary。",
+      "decision": "局部归约、按真实生命周期/工作集维护；无真实收益则保留现行小路径。",
+      "acceptanceContracts": [
+        "E-C3"
+      ]
+    },
+    {
+      "id": "IN-001",
+      "product": "INTEGRATION",
+      "priority": "P0",
+      "kind": "source-risk",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/material/InternalAuthoredHeightMaterial.ts",
+          "lines": "current authored height"
+        },
+        {
+          "path": "engine/src/shaders/authored_height_bump.ts",
+          "lines": "actual source graph"
+        },
+        {
+          "path": "engine/src/shaders/native/authored_source_closure.ts",
+          "lines": "current closure"
+        }
+      ],
+      "gap": "R0视觉参考A/B +17.59%原失败仍保留，R3源truth与主表面已恢复但世界/次级height微分、完整多介质不等价。",
+      "impact": "真实原资产与方向光输运各产品可能无法匹配。",
+      "counterexample": "原Classroom source profile、同UV两footprint及真实world hit/次级，参考差异按来源拆。",
+      "decision": "冻结原参考和已签支持域，移交真实输入后按物理consumer闭环，禁改材质经验值。",
+      "acceptanceContracts": [
+        "I-C1",
+        "I-C2"
+      ]
+    },
+    {
+      "id": "IN-002",
+      "product": "INTEGRATION",
+      "priority": "P1",
+      "kind": "architecture",
+      "status": "OPEN",
+      "sources": [
+        {
+          "path": "engine/src/render/program/FrameProgramLowering.ts",
+          "lines": "frame stages"
+        },
+        {
+          "path": "engine/src/render/pipeline/RendererCore.ts",
+          "lines": "actual frame owner"
+        },
+        {
+          "path": "engine/src/framegraph/GPUCommandContext.ts",
+          "lines": "actual submission fence"
+        }
+      ],
+      "gap": "现一项候选一个P的多重局部目标不代表统一光运输工作量/全引擎收益；12.4ms挑战未证明。",
+      "impact": "组件之间固定维护/重复光查询/隐藏等待，可能相互抵消；局部通过不代表AAA。",
+      "counterexample": "按已证明物理支持域固定A与B的实际动态中庭端到端，原生/缩放及严格A/A+置信；另有真实旗舰针对性C。",
+      "decision": "保留原门与失败索引，先重构几何/运输/执行三个产品的实际接口及成本源，只有明确授权才改变合同；禁止把重叠局部收益相加。",
+      "acceptanceContracts": [
+        "I-C2",
+        "I-C3"
+      ]
+    }
+  ],
+  "snapshotSha256": "8e97a2fe4dc29ab3f5d942e39df88fd1659616c82cb899d768ae665ce3597052"
+}

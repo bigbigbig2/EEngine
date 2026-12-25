@@ -35,4 +35,4 @@ verifies:
 
 - `RendererCore.ts` 已调用 governor 的 VSM 压力回调，但增长与部分维护先于 tick，替换代存在重叠。逐消费者核实 peak 和 fence。
 - `PipelineCompilationQueue.ts` 保留的任务历史有上限，允许继续显示已就绪快照；帧计数增加不等于新请求已被消费。
-- `EcpAuditReadback.ts` 的 temporal、present 与 fallback 三种域须分开；详见[架构书](../design/eengine-universal-rendering-2026-12-22.md) §8.5。
+- `EcpAuditReadback.ts` 的 temporal、present 与 fallback 三种域须分开；详见[旧架构证据](../history/core-reset-2026-12-25/universal-rendering-before-reset.md) §8.5。

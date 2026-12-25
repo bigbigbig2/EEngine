@@ -1,0 +1,414 @@
+{
+  "schemaVersion": 1,
+  "kind": "CORE_RESET_PRIOR_EVIDENCE",
+  "qualification": "NOT_REVALIDATED",
+  "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+  "snapshot": ".local/validation/core-reset-preparation-2026-12-25T15-57-52-897Z/snapshot.json",
+  "snapshotSha256": "8e97a2fe4dc29ab3f5d942e39df88fd1659616c82cb899d768ae665ce3597052",
+  "policy": "Hash is verified locally for index/receipt files. Prior support-domain verdicts intentionally preserved; referenced external raw files not rehashed here, no new C/P/whole engine signing. No aggregate timing from distinct domains.",
+  "records": [
+    {
+      "id": "E-C1-EXIT",
+      "path": ".local/validation/R2.19/current-card-decision-306abc4c-final.json",
+      "result": "PASS_QUALIFIED_SCOPE",
+      "scope": "Ordered R0→R1→R2 original approved public contract. R0 source/actual C and explicit R3/R6 handoffs, not full Blender visual equivalence; R1 same-command receipt; R2 64 independent blocks 192 legs, ordinary 9216 frames mean −.676824ms strict upper −.615544ms, original ABBA PASS. Frozen additional absolute null .25ms guard RED (.254362), retired by authorized decision, not relabeled.",
+      "issueIds": [
+        "GV-001",
+        "GV-002",
+        "GV-003",
+        "IN-001",
+        "IN-002"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "c9e2759dde8a280b5e379a4ad2ada7d9a472e767509e10c63338a99eaaa2f035",
+      "bytes": 16317,
+      "originalStatus": "FIRST_CARD_PASS_ORDERED_R0_R1_R2_QUALIFIED_SCOPE",
+      "sourceIdentity": {
+        "head": "306abc4c7165add0ef44a38addf53223ea62d1f0",
+        "dirtyHash": "b72e47feaff9dd9954bec00c114932e354bc59f57cc0a74912cb47eba56cd08a"
+      }
+    },
+    {
+      "id": "E-C1-SOURCE-HANDOFF",
+      "path": ".local/validation/R2.19/current-card-306abc4c-exact-evidence-summary.md",
+      "result": "HANDOFF_AND_HISTORICAL_REDS",
+      "scope": "Original reference A/B +17.59% RED and exact R0 source contract; independent closure/height derivative, glass/medium, original failure and qualified supported source truth retained.",
+      "issueIds": [
+        "IN-001",
+        "TR-012"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "d3e62a7ec5852a32039ad1159d28e87d613c05274788a03ae3e4bd0b976dfd54",
+      "bytes": 13602,
+      "originalStatus": null,
+      "sourceIdentity": {
+        "qualification": "See hashed original receipt; no standalone source identity asserted"
+      }
+    },
+    {
+      "id": "E-C2-EXIT",
+      "path": ".local/validation/R3.04/current-card-r3-decision-fc53347a.json",
+      "result": "PASS_QUALIFIED_SCOPE",
+      "scope": "R3 original C/P/X. Complete source identity/tickets, independent closure, AO, exact overflow fallback. R3.03 ordinary −1.8411ms; R3.04 Lab 5 moving lights+4Rect 1280x720 144 accepted frames 18.38358→14.83107ms. Prior natural courtyard Mega P uncovered, wrapper group uncovered, unsupported authored-shadow OIT/Separate fail closed, R4/R6 dependencies retained. Not all T1/whole engine capability.",
+      "issueIds": [
+        "TR-001",
+        "TR-004",
+        "TR-011",
+        "TR-014"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "db83c30e3c5f02553ab07f4fcf8d2c6f550ffc908e2d9046cb4372cdfdeeb130",
+      "bytes": 49221,
+      "originalStatus": "CARD2_R3_PASS_ORIGINAL_RUNBOOK_CONTRACT",
+      "sourceIdentity": {
+        "head": "fc53347a3b117e17f979e24f5353641a789f7196",
+        "dirtyHash": "1c903702aa096de16af2f3a0f9e8c1ae64f792637c024f5c582a466901997ffa"
+      }
+    },
+    {
+      "id": "E-R4-K10-K13",
+      "path": ".local/validation/R4-R5/k10-k13-dual-2026-12-25T13-32-27-786Z/receipt.json",
+      "result": "PASS_HISTORICAL_C",
+      "scope": "Real dual-lobe bright/dark, source change, motion controls. Not certification of all reflection source or current dirty code.",
+      "issueIds": [
+        "TR-007",
+        "ET-002"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "0f6513ce1d11bc7cea37db07105df0efc50b87f822f87985e1958c5748bd5bc5",
+      "bytes": 39890,
+      "originalStatus": "PASS",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "7abaf036c1602d4b5b273fc27ca2be64374f0c57c0c4b29f4afca228aef3eaa3"
+      }
+    },
+    {
+      "id": "E-R4-GLOBAL-LOSS",
+      "path": ".local/validation/R4-R5/r4-dense-terminal-natural-native-2026-12-25T13-20-37-974Z/receipt.json",
+      "result": "P_FAIL_OR_UNCOVERED",
+      "scope": "Same-frame C/activation separate; R4.02 B02 command +5.51185ms FAIL; R4.03 B03 +1.26984ms UNCOVERED. Preserve scope and strict null. Not net win.",
+      "issueIds": [
+        "TR-005",
+        "TR-006"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "6aaa5f0bd821526219d231124483f955b86d27de534d135f17bb747750156004",
+      "bytes": 6081921,
+      "originalStatus": "PARTIAL_OR_P_UNCOVERED",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "a576e65082509b3b18fe8f06f791ed41a03d3bc0c89892a0045b6c2cabbc3d98"
+      }
+    },
+    {
+      "id": "E-R4-JOINT",
+      "path": ".local/validation/R4-R5/r4-joint-feasibility-2026-12-25T13-36-50-191Z/receipt.json",
+      "result": "MEASURED_FEASIBILITY_NOT_C_OR_P",
+      "scope": "302535 actual R2 traces / 61451 R4 requests; only 120/2629 complete waves removable (4.56%); 101/225 local terminal WGs potentially eliminate one actual terminal subgroup. Not implementation P.",
+      "issueIds": [
+        "TR-005",
+        "TR-006"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "99f236aa1666c68da063037c2b3cf4859a60d815335c4185b79d528809173136",
+      "bytes": 34732,
+      "originalStatus": "MEASURED_FEASIBILITY_NOT_C_OR_P",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "7abaf036c1602d4b5b273fc27ca2be64374f0c57c0c4b29f4afca228aef3eaa3"
+      }
+    },
+    {
+      "id": "E-R4-NATIVE",
+      "path": ".local/validation/R4-R5/r405-certified-native-2026-12-25T13-23-01-543Z/receipt.json",
+      "result": "PASS_HISTORICAL_P_NATIVE_ONLY",
+      "scope": "R4.05 actual same-frame bitwise C, native bound1716/request386, removes 6/7 continuation groups; whole −3.4543ms, strict upper−2.933 relative observed A/A1.461. Native only.",
+      "issueIds": [
+        "TR-006"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "5a04a48e418dcb5ee7070e76be76c7b5c6b06105bbb39d415d449fbedc6c32de",
+      "bytes": 4083804,
+      "originalStatus": "PASS",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "a576e65082509b3b18fe8f06f791ed41a03d3bc0c89892a0045b6c2cabbc3d98"
+      }
+    },
+    {
+      "id": "E-R4-UPSCALED",
+      "path": ".local/validation/R4-R5/r405-certified-upscaled-stationary-2026-12-25T13-29-59-765Z/receipt.json",
+      "result": "P_UNCOVERED",
+      "scope": "R4.05 same qualified quality and reduced actual empty work; settled ordinary whole −.716ms paired upper−.302 vs null .376, original ABBA +.036 UNCOVERED; do not waive or repeat same design blindly.",
+      "issueIds": [
+        "TR-006"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "f7b302cc661fd286908e09429f93bc67ed54194834540b57b777d5a3dd81033e",
+      "bytes": 3395612,
+      "originalStatus": "PARTIAL_OR_P_UNCOVERED",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "a576e65082509b3b18fe8f06f791ed41a03d3bc0c89892a0045b6c2cabbc3d98"
+      }
+    },
+    {
+      "id": "E-R5-BUDGET",
+      "path": ".local/validation/R4-R5/r502-budget-replay-2026-12-25T13-14-40-153Z/receipt.json",
+      "result": "EVIDENCE_FOR_REJECTED_X",
+      "scope": "Actual 1495 exhausted; 1136 extra steps 59 recovered/56 valid/3 unknown; cannot prove net advantage or safe all unknown. Historical PASS diagnostic does not mean candidate X passed.",
+      "issueIds": [
+        "TR-008",
+        "TR-010"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "7719e7d6e5deb667aff1763cf0df0be86337668b4bb9f4bb9e64a3ad6def40cb",
+      "bytes": 40824,
+      "originalStatus": "PASS",
+      "sourceIdentity": {
+        "head": "b4d73347b0d9d6ad90e0814c0c893047ccc05616",
+        "dirtyHash": "caba8423f9fb1b9287fdc5e168e583cf9c32f1d50d38332e056f51de5f9a8cf3"
+      }
+    },
+    {
+      "id": "E-R5-GRAZING",
+      "path": ".local/validation/R4-R5/r501-grazing-control-1798204542594.json",
+      "result": "PASS_HISTORICAL_C_CONTROL",
+      "scope": "Real raw screen hit→actual grazing rejection reason9, same ray identity; not all R5.01 or current source.",
+      "issueIds": [
+        "TR-008"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "ab3a94b782dab1abe8ca30292082f2b2d8a54dc0ff89be6c9f54d4e46fc33830",
+      "bytes": 81593,
+      "originalStatus": "passed",
+      "sourceIdentity": {
+        "head": "b4d73347b0d9d6ad90e0814c0c893047ccc05616",
+        "dirtyHash": "caba8423f9fb1b9287fdc5e168e583cf9c32f1d50d38332e056f51de5f9a8cf3",
+        "sourceReceipt": ".local/validation/R4-R5/r501-grazing-control-1798204542594.json.source.json",
+        "sourceReceiptSha256": "0b38a60b421c5e1a5197d268498e17c86f3bb27f9ad2b94fdf86f218148751ad"
+      }
+    },
+    {
+      "id": "E-R5-TANGENT-OLD",
+      "path": ".local/validation/R4-R5/r505-ordinary-2026-12-25T13-15-45-825Z-judgment.json",
+      "result": "P_UNCOVERED_NO_NET",
+      "scope": "Prior isolated per-ray certificate loses; preserve exact measured ordinary judgement, not summed with others.",
+      "issueIds": [
+        "TR-009"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "81b8fafb3eca06a01a60f5aa2c0f9ff9a4d8860196c2829fc7d5bcc45c8863b4",
+      "bytes": 6095,
+      "originalStatus": "FALSE",
+      "sourceIdentity": {
+        "head": "b4d73347b0d9d6ad90e0814c0c893047ccc05616",
+        "dirtyHash": "caba8423f9fb1b9287fdc5e168e583cf9c32f1d50d38332e056f51de5f9a8cf3",
+        "sourceReceipt": ".local/validation/R4-R5/r505-ordinary-2026-12-25T13-15-45-825Z.json",
+        "sourceReceiptSha256": "2317accc0757710e4c8a9bb9f87a45eaffcf11565ab247f01ac63d481f8bac61"
+      }
+    },
+    {
+      "id": "E-R5-TANGENT-SOURCE-C",
+      "path": ".local/validation/R4-R5/r505-published-C-2026-12-25T13-34-14-631Z.json",
+      "result": "PASS_HISTORICAL_C_ONLY",
+      "scope": "Published same-side leaf certificate actual C, negative same-frame support controls. Optional candidate retired after ordinary negative P.",
+      "issueIds": [
+        "TR-009"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "ac7f06f22a8a1de175e33c53d379bd683e9c88346de4fabe995454f092670b61",
+      "bytes": 71876,
+      "originalStatus": "PASS",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "7abaf036c1602d4b5b273fc27ca2be64374f0c57c0c4b29f4afca228aef3eaa3"
+      }
+    },
+    {
+      "id": "E-R5-TANGENT-P",
+      "path": ".local/validation/R4-R5/r505-ordinary-2026-12-25T13-34-42-277Z-judgment.json",
+      "result": "P_UNCOVERED_NO_NET",
+      "scope": "Published certificate ordinary +.0595ms whole/+ .1183ms domain; no net proven, withdrawn default.",
+      "issueIds": [
+        "TR-009"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "2cc2ae347311bccdbf1dfe14b7a93385ca98686fc38b200cac5dac5b63aa95c6",
+      "bytes": 6114,
+      "originalStatus": "FALSE",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "7abaf036c1602d4b5b273fc27ca2be64374f0c57c0c4b29f4afca228aef3eaa3",
+        "sourceReceipt": ".local/validation/R4-R5/r505-ordinary-2026-12-25T13-34-42-277Z.json",
+        "sourceReceiptSha256": "296647438568cd44a734b1013b0c0893ca6345dc4ac62d71eace354c18e598c3"
+      }
+    },
+    {
+      "id": "E-R5-SPARSE-P",
+      "path": ".local/validation/R5.07/receiver-native-2026-12-25T13-27-13-811Z/receipt.json",
+      "result": "P_UNCOVERED",
+      "scope": "Actual 1080 static380160/dynamic359048 spills out of 518400; prior owner reuse C bitwise but P adverse; not newer local wave route.",
+      "issueIds": [
+        "TR-010"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "9360f31fb257d54fb395a5f1ed6d3c660e3cfa7e9432cf383229c231e04b34f1",
+      "bytes": 2385019,
+      "originalStatus": "QUALITY_ACTIVATION_OR_P_UNCOVERED",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "a576e65082509b3b18fe8f06f791ed41a03d3bc0c89892a0045b6c2cabbc3d98"
+      }
+    },
+    {
+      "id": "E-R5-RECONSTRUCT-P",
+      "path": ".local/validation/R5.07/receiver-native-2026-12-25T13-38-38-925Z/receipt.json",
+      "result": "P_UNCOVERED",
+      "scope": "Single exact address resolution C actual dynamic/static; same-quality −.1156ms whole/−.2315ms domain but upper positive, no strict win. Older single receiver wrong and LDS candidate adverse retained.",
+      "issueIds": [
+        "TR-010"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "306c4089b844186c7f9e5999a728e1fbc189918987b3cad93b20e355c16dc7f9",
+      "bytes": 3269466,
+      "originalStatus": "QUALITY_ACTIVATION_OR_P_UNCOVERED",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "7abaf036c1602d4b5b273fc27ca2be64374f0c57c0c4b29f4afca228aef3eaa3"
+      }
+    },
+    {
+      "id": "E-R5-K12",
+      "path": ".local/validation/R4-R5/k12-r509-2026-12-25T12-35-04-882Z-derived-direct-support.json",
+      "result": "DIAGNOSTIC_ONLY_ORIGINAL_INVALID",
+      "scope": "Derived current receiver response, original host INVALID due source hash accounting; not full R5.09 C. Do not promote derived proof.",
+      "issueIds": [
+        "TR-008",
+        "ET-001"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "f00340e56b934fbfc256d3d9069059218886501003a1512fca952f6dadc67580",
+      "bytes": 121348,
+      "originalStatus": "INVALID_ORIGINAL_RECEIPT",
+      "sourceIdentity": {
+        "head": "b4d73347b0d9d6ad90e0814c0c893047ccc05616",
+        "dirtyHash": "57df4fef729fad1ac081e403747bafe7227b6b4d6b7a1012751a95bf75f028c7",
+        "sourceReceipt": ".local/validation/R4-R5/k12-r509-2026-12-25T12-35-04-882Z/receipt.json",
+        "sourceReceiptSha256": "c9d1321f3f2e616fce00799beccc969f156fef8ae0bc2aea99d0d89c485f045c"
+      }
+    },
+    {
+      "id": "E-T3-OLD-RED",
+      "path": ".local/validation/R4-R5/t3-closed-cavity-furnace-1798206320444.json",
+      "result": "RED_HISTORICAL",
+      "scope": "720 actual accepted 512x320; wall .6798 sphere .5275 vs 1. Original failure unchanged.",
+      "issueIds": [
+        "TR-008"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "ba5a6ffc3a65da353496c5879544db8e8f152bcb7883075b176ead30df202fd7",
+      "bytes": 190359,
+      "originalStatus": "failed",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "d86dc0040f302fc89189e2e3959940b8a9cab247d881d4770cb44c2203dfdd99",
+        "sourceReceipt": ".local/validation/R4-R5/t3-closed-cavity-furnace-1798206320444.json.source.json",
+        "sourceReceiptSha256": "3dd2f680b5a16e548bbcfd8b7634ecc607504947c6ff9ab415d7b158bd1accf2"
+      }
+    },
+    {
+      "id": "E-T3-ROOT-HIT",
+      "path": ".local/validation/R4-R5/t3-transport-diagnostic-2026-12-25T15-17-03-094Z/receipt.json",
+      "result": "MEASURED_DIAGNOSTIC_NOT_C",
+      "scope": "Actual 2469 world queries of which2352 unknown; independent cavity wall tangent classification matched 2263 unknown and114 no-tangent resolved. Not full furnace C.",
+      "issueIds": [
+        "TR-008"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "2306d124a16f947cc15b238b0b5c2efa6d4a99e1bc438e4b485441abacc939be",
+      "bytes": 11362,
+      "originalStatus": "MEASURED_DIAGNOSTIC_NOT_C",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "84f15d38b5a24958a23d92b164ee6357e8cc8320295510d4aae017115018e672"
+      }
+    },
+    {
+      "id": "E-T3-LATEST-RED",
+      "path": ".local/validation/R4-R5/t3-transport-diagnostic-2026-12-25T15-19-55-992Z/receipt.json",
+      "result": "RED_CURRENT_BEFORE_UNTESTED_QUEUE_PATCH",
+      "scope": "Original fixed720 after exact geometric tangent/physical filter split: 2559/2560 resolved,639/640 complete direction supports; wall .9610 sphere .9103, original ±3% and tail fail. 2048 budget only1119 used; new refill unvalidated.",
+      "issueIds": [
+        "TR-008"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "b39bd8b85130783afbc2bfaf4377bdf6bb5d9ee13f037734d16363de650b3f53",
+      "bytes": 276217,
+      "originalStatus": "RED",
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "5f50df70183510e4f167de7780925821cf694659faf2e6953dfdea45c4b15846"
+      }
+    },
+    {
+      "id": "E-NATURAL-R2-HIST",
+      "path": ".local/validation/R2.19/l2-current-final/r2-l2-review.json",
+      "result": "HISTORICAL_NATURAL_COST_NOT_CURRENT_BASELINE",
+      "scope": "Historical R2 actual natural atrium 1920x1080 @0.67, 16 ordinary command frames mean 78.7105ms/P95 82.4196ms, Sun group 17.3462ms/scope378 14.7323ms; source 905dff67, not final first card, do not compare as a formal regression or current worktree.",
+      "issueIds": [
+        "GV-003",
+        "GV-004",
+        "IN-002"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "ab979ce89016e1d42e6090da72e476d4f2f863dc2e0d796a8b65ffe4a3e1d4fa",
+      "bytes": 24314854,
+      "originalStatus": "R2-L2",
+      "sourceIdentity": {
+        "head": "905dff67d97afddcc5b2f1a63323e46d98c88378",
+        "snapshotSha256": "aae4eef82c0d38d7e0871da6883291b82f0a601b4c20983b455afb41d349b27b",
+        "sourceReceipt": ".local/validation/R2.19/l2-final-run-identity.json",
+        "sourceReceiptSha256": "e9cb9e7a06bea39b87fe4186b55c87d4c243c3cb7d2bef3c9b024764e531a1b7"
+      }
+    },
+    {
+      "id": "E-NATURAL-R3-HIST",
+      "path": ".local/validation/R3.04/run-2026-12-25T10-45-57-520Z/receipt.json",
+      "result": "P_UNCOVERED_HISTORICAL_NATURAL_COST",
+      "scope": "Historical R3 actual GTX1650Ti original dynamic atrium at 1920x1080 @0.67, 144 ordinary measured command frames, combined A0/A1/B mean 87.645451ms (not a formal P net win), actual Mega route rather than Direct Lab; source 670e7680, different timing/source conditions from R2, no current full-engine baseline.",
+      "issueIds": [
+        "TR-003",
+        "TR-004",
+        "IN-002"
+      ],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "e2aad1b679c255dca032376f58b000860a7ef00fe4cafae0aa93a7b0cf4259c8",
+      "bytes": 254273,
+      "originalStatus": "P_UNCOVERED",
+      "sourceIdentity": {
+        "head": "670e76801e42d8dc5ff57148bc6939ed96a29078",
+        "dirtyHash": "1c903702aa096de16af2f3a0f9e8c1ae64f792637c024f5c582a466901997ffa"
+      }
+    },
+    {
+      "id": "E-CURRENT-SNAPSHOT",
+      "path": ".local/validation/core-reset-preparation-2026-12-25T15-57-52-897Z/snapshot.json",
+      "result": "SOURCE_FREEZE_ONLY",
+      "scope": "Freeze actual HEAD/worktree; no new integrated pass, no GPU/build run during reset prep.",
+      "issueIds": [],
+      "currentQualification": "NOT_REVALIDATED",
+      "sha256": "8e97a2fe4dc29ab3f5d942e39df88fd1659616c82cb899d768ae665ce3597052",
+      "bytes": 5850,
+      "originalStatus": {
+        "name": "worktree-status.raw",
+        "sha256": "a9fbc780b9582bfe99ee241d1c5bdfb36f960887fd069c06494bfc35252ce794"
+      },
+      "sourceIdentity": {
+        "head": "cbed51b0dbc2a70d2b577206519b96a085c5d9d8",
+        "dirtyHash": "0b9d5e0de8c0933c5ae4e8db6fa7a72fb5a889bdcdf3b668b8c6c071f46d20dc"
+      }
+    }
+  ]
+}

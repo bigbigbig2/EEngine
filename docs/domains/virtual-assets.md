@@ -33,6 +33,6 @@ verifies:
 ## 发布与直接消费者
 
 - `ResidentClusterPage.ts:436` 有 offlineProvoking 分支，但仍将旋转与索引重打包，不能按“完全在线”或“零转换”推导成本。
-- OMM 函数、release 可选旁载、运行时导入和真实 Alpha 查询不是同一个接通条件。见[架构书](../design/eengine-universal-rendering-2026-12-22.md) §11.3。
+- OMM 函数、release 可选旁载、运行时导入和真实 Alpha 查询不是同一个接通条件。见[旧架构证据](../history/core-reset-2026-12-25/universal-rendering-before-reset.md) §11.3。
 - 密林销峰与收敛见 [M1](../modules/M1-surface-geometry-vt.md) 和 [M7](../modules/M7-full-stack-portability.md) 的回归范围；历史失败不作当前证明。
 - **离线 Cooker 源码参考**：`engine/tools/`（`compile-asset-release.mjs`、`cook-offline-scene.mjs`、`cook-range-gltf-scene.mjs`），Nyx 算法映射见 [Geometry Porting](../porting/geometry.md)。

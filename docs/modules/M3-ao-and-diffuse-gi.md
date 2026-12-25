@@ -1,6 +1,6 @@
 ---
 id: modules/m3-ao-and-diffuse-gi
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/gi/GiRenderer.ts
@@ -21,9 +21,9 @@ verifies:
 
 # M3 · 漫射 GI 与近场 AO
 
-**回归域，不是实施卡或通关记录。** 从 [MASTER](../MASTER.md) 取得当前任务；依赖、提交与止损只见 [Runbook](../design/eengine-universal-runbook.md)。
+**历史回归域索引，不是现役任务或通关记录。** Core Reset 的现役状态见 [MASTER](../MASTER.md)，真实产品和验收见 [机器计划](../core-reset/plan.json)、[VALIDATION](../VALIDATION.md)。历史 R/M 仅用于定位原始场景和证据。
 
-- 关联：R3、R5；[架构书](../design/eengine-universal-rendering-2026-12-22.md) §3.3、§9.3–9.5。
+- 关联：R3、R5；[架构书](../history/core-reset-2026-12-25/universal-rendering-before-reset.md) §3.3、§9.3–9.5。
 - 直接合同：HIZ → screen/世界分流 → 世界缓存/方向场 → 241、372、345；AO 有范围归属。
 - 对照入口：pg-range-gi-ao。先按当前卡选一个切片，不默认全跑。
 - 覆盖：薄前景和窗后灯、正反向射线、切向检查、漏光、黑白窗互换、白炉、慢位移、灯阶跃与历史有效性。

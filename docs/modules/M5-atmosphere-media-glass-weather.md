@@ -1,6 +1,6 @@
 ---
 id: modules/m5-atmosphere-media-glass-weather
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/environment/AtmosphereLutResources.ts
@@ -20,9 +20,9 @@ verifies:
 
 # M5 · 大气、天气、介质、玻璃
 
-**回归域，不是实施卡或通关记录。** 从 [MASTER](../MASTER.md) 取得当前任务；依赖、提交与止损只见 [Runbook](../design/eengine-universal-runbook.md)。
+**历史回归域索引，不是现役任务或通关记录。** Core Reset 的现役状态见 [MASTER](../MASTER.md)，真实产品和验收见 [机器计划](../core-reset/plan.json)、[VALIDATION](../VALIDATION.md)。历史 R/M 仅用于定位原始场景和证据。
 
-- 关联：R0、R6；[架构书](../design/eengine-universal-rendering-2026-12-22.md) §3.4、§8.2–8.3、§10。
+- 关联：R0、R6；[架构书](../history/core-reset-2026-12-25/universal-rendering-before-reset.md) §3.4、§8.2–8.3、§10。
 - 直接合同：场景查询/介质快照 → 346/347、玻璃、焦散与光学运动 → 当前帧合成。
 - 对照入口：pg-range-weather-glass。先按当前卡选一个切片，不默认全跑。
 - 覆盖：黑场、界面编号、TIR、OMM 孔洞、密室与窗接缝、光柱、闪电熄灭、降水/积雪和关闭后的资源退休。

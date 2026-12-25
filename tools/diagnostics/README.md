@@ -18,7 +18,7 @@
 
 `npm run bench -- doctor` 和 `npm run bench -- affected --files engine/src/render/gi/GiRenderer.ts` 是 CPU 元数据预检。后者也支持 `--base <rev>`，默认读取工作树变更。复用示例注册、ReleaseLocator、pg 配置和产品域。检查根、启动索引、locator hash、分片大小与页面；不扫全盘、不哈希完整 payload、不启动浏览器或烘焙。退出 0 仅表示选定的文件与归属检查就绪，4 表示有缺口；另看 comparisonGaps、runtime 和 references，均不签发产品结论。oneLinearRgbF32FrameBytes 是一张 RGB float32 逻辑字节数，不是整个实验的落盘量。
 
-本页是工具使用说明，不授予施工或发布资格。先读 [MASTER](../../docs/MASTER.md) 与 [Runbook](../../docs/design/eengine-universal-runbook.md)。产品裁决以[测量规约](../../docs/performance/README.md)为准；旧脚本原始退出码必须保留。
+本页是工具使用说明，不授予施工或发布资格。先读 [MASTER](../../docs/MASTER.md)、[机器计划](../../docs/core-reset/plan.json) 与 [验证合同](../../docs/VALIDATION.md)。产品判定由当前 Core Reset 合同决定；旧性能账本仅为历史原件，旧脚本原始退出码必须保留。
 
 旗舰场景另报 conversion，按 scene-info 与发布根核对导出计数、采样裁剪、材质替代、源画幅和 active camera。独立基线位置为 `.local/validation/references/<scene>/original/source-snapshot.json`，协议 eengine-source-snapshot-v1，包含 sourceHash、exporterHash 与冻结 identity。不能用当前结果自动生成基线。缺基线标 UNVERIFIED，MATCH 也仅代表导出元数据一致，不证明几何、颜色或源节点已复现。
 
@@ -164,7 +164,7 @@ node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis 
 | 引擎编译产物 | `npm --prefix engine run build:test`（显示变换调用编译后的 `DisplayColorGrading`；缺失时 `parity.mjs` 自动补） |
 | 光源标定 | 每台机器 / Blender 版本一次：`blender -b --factory-startup --python tools/diagnostics/oracles/t1-cycles/calibrate.py -- --out .local/diagnostics/t1-calibration.json`（缺失时自动补） |
 
-新会话从 [MASTER.md](../../docs/MASTER.md) 恢复当前唯一活跃模块进度，按需查对应报告和 `.local/diagnostics/` 的原始数据。
+新会话从 [MASTER.md](../../docs/MASTER.md) 恢复当前唯一获授权的生产产品，按需查对应报告和 `.local/diagnostics/` 的原始数据。
 
 ## 3. 已知坑
 
@@ -180,7 +180,7 @@ node tools/diagnostics/t1-variant-delta.mjs <seed0目录> <加深目录> --axis 
 
 ## 4. 光照分项对账与快检（光照架构 M0，2026-12-10）
 
-快检、阶段收口和发布范围见 [Runbook 公共协议](../../docs/design/eengine-universal-runbook.md#protocol)。本页工具不能自动升级为整机资格。
+快检、阶段收口和发布范围见 [现役公共验证合同](../../docs/VALIDATION.md)。本页工具不能自动升级为整机资格。
 
 ### 4.1 分项对账 `component-ledger.mjs`
 

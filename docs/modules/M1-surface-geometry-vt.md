@@ -1,6 +1,6 @@
 ---
 id: modules/m1-surface-geometry-vt
-state: current
+state: history
 verifies:
   files:
     - engine/src/gpu/SparseTileClosurePoolAbi.ts
@@ -17,9 +17,9 @@ verifies:
 
 # M1 · 可见性、材质、资产
 
-**回归域，不是实施卡或通关记录。** 从 [MASTER](../MASTER.md) 取得当前任务；依赖、提交与止损只见 [Runbook](../design/eengine-universal-runbook.md)。
+**历史回归域索引，不是现役任务或通关记录。** Core Reset 的现役状态见 [MASTER](../MASTER.md)，真实产品和验收见 [机器计划](../core-reset/plan.json)、[VALIDATION](../VALIDATION.md)。历史 R/M 仅用于定位原始场景和证据。
 
-- 关联：R0、R1、R2、R3；[架构书](../design/eengine-universal-rendering-2026-12-22.md) §2.1、§2.3、§8.4、§11。
+- 关联：R0、R1、R2、R3；[架构书](../history/core-reset-2026-12-25/universal-rendering-before-reset.md) §2.1、§2.3、§8.4、§11。
 - 直接合同：VG/VT 需求 → 页租约 → NativeSurface / 闭包 → 灯、GI 和反射。
 - 对照入口：pg-range-surface-vt。先按当前卡选一个切片，不默认全跑。
 - 覆盖：密集 MASK、全屏清漆首帧与 mixed 溢出、Bank 上限、上传后 abort、叶片覆盖与冷编译。

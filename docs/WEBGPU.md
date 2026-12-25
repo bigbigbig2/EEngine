@@ -13,7 +13,7 @@ verifies:
 
 ## 产品能力线
 
-产品目标是通用 WebGPU 的能力组合，不把浏览器、设备名或显存大小当作能力证据。下面区分当前限制与[目标架构 §4](design/eengine-universal-rendering-2026-12-22.md)；当前并未实现所有组合。
+产品目标是通用 WebGPU 的能力组合，不把浏览器、设备名或显存大小当作能力证据。下面区分当前限制与[现役目标架构](ARCHITECTURE.md)；当前并未实现所有组合。
 
 - 请求并验证 core adapter；`adapter.features` 必须包含 `core-features-and-limits`，不把 compatibility mode 当作目标性能平台。
 - 以一条 Renderer、同一 FrameProducts、同一 GPU queue/asset ABI 承载能力 specialization；不存在 Core/Portable 两套主管线。

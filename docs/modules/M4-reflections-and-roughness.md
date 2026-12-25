@@ -1,6 +1,6 @@
 ---
 id: modules/m4-reflections-and-roughness
-state: current
+state: history
 verifies:
   files:
     - engine/src/render/reflections/HybridReflectionsRuntime.ts
@@ -16,9 +16,9 @@ verifies:
 
 # M4 · 反射与二次命中
 
-**回归域，不是实施卡或通关记录。** 从 [MASTER](../MASTER.md) 取得当前任务；依赖、提交与止损只见 [Runbook](../design/eengine-universal-runbook.md)。
+**历史回归域索引，不是现役任务或通关记录。** Core Reset 的现役状态见 [MASTER](../MASTER.md)，真实产品和验收见 [机器计划](../core-reset/plan.json)、[VALIDATION](../VALIDATION.md)。历史 R/M 仅用于定位原始场景和证据。
 
-- 关联：R0、R4；[架构书](../design/eengine-universal-rendering-2026-12-22.md) §3.2、§8.4、§9.1–9.3。
+- 关联：R0、R4；[架构书](../history/core-reset-2026-12-25/universal-rendering-before-reset.md) §3.2、§8.4、§9.1–9.3。
 - 直接合同：Hi-Z → miss 压缩 → 查询、闭包与可见性 → 分瓣重建和时域。
 - 对照入口：pg-range-reflections。先按当前卡选一个切片，不默认全跑。
 - 覆盖：队列边界、镜中镜、粗糙度连续扫、移动灯条、清漆副瓣、屏外 VT、无关镜面增删与排序。

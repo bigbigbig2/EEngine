@@ -36,4 +36,4 @@ verifies:
 ## 证据边界
 
 - `GpuNativeMaterialScene.ts:1515` 已有组合 VT profile 和 bank 上限。按实际生成的 program、首个非空消费和重放记录判断编译压力。
-- 发布者、材质身份、混合 tile 和位域的核对见[架构书](../design/eengine-universal-rendering-2026-12-22.md) §2.3、§8.4。
+- 发布者、材质身份、混合 tile 和位域的核对见[旧架构证据](../history/core-reset-2026-12-25/universal-rendering-before-reset.md) §2.3、§8.4。
