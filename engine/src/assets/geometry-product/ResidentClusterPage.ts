@@ -81,6 +81,8 @@ export interface ResidentClusterPage {
   readonly groupFirstCluster: Uint32Array<ArrayBuffer>;
   /** M1 telemetry: offline vs runtime ProvokingMeshlet8Bit counts and CPU time (0 ms for offline V5). */
   readonly provokingStats: ResidentClusterPageProvokingStats;
+  /** Actual decoded render vertices checked against immutable asset AABB; listed assets are uncertified. Missing receipt is unknown. */
+  readonly uncertifiedAssetRenderBounds?: readonly number[];
 }
 
 /** Deterministic pre-IO tight upper bound on repacked AoS payload bytes for activation-cut reservation. */
@@ -227,6 +229,8 @@ export function prepareResidentClusterPageSync(
   const cullF32 = new Float32Array(cullRows.buffer);
   const coldRows = new Uint32Array(count * COLD_CLUSTER_META_WORDS);
   let cursor = 0;
+  const uncertifiedAssetRenderBounds=new Set<number>();
+  const assetRecords=new DataView(descriptor.assetRecords.buffer,descriptor.assetRecords.byteOffset,descriptor.assetRecords.byteLength);
 
   // Exact-leaf sequential original-triangle bases for VSM SW-OMM (ColdClusterMeta.reserved):
   // ONLY populated when a verified GeometryQueryPage explicitly proves `primitiveMode === 0`
@@ -263,6 +267,10 @@ export function prepareResidentClusterPageSync(
     }
 
     const assetId = control.view.getUint32(groupAt + 4, true);
+    const assetAt=assetId*128;
+    const lo=[assetRecords.getFloat32(assetAt+48,true),assetRecords.getFloat32(assetAt+52,true),assetRecords.getFloat32(assetAt+56,true)];
+    const hi=[assetRecords.getFloat32(assetAt+60,true),assetRecords.getFloat32(assetAt+64,true),assetRecords.getFloat32(assetAt+68,true)];
+    let certifiedAssetRenderBounds=!uncertifiedAssetRenderBounds.has(assetId)&&lo.every((x,i)=>Number.isFinite(x)&&Number.isFinite(hi[i])&&x<=hi[i]!);
     const clusterBegin = control.view.getUint32(groupAt + 8, true);
     const lodLevel = control.view.getUint32(groupAt + 20, true);
     const posScale = Math.pow(2, format.positionStepLog2);
@@ -555,6 +563,18 @@ export function prepareResidentClusterPageSync(
       rasterI32[rAt + 6] = originZ;
       rasterF32[rAt + 7] = posScale;
 
+      // Reuse the exact decoded render coordinates already produced for cone fit.
+      // GPU resident_position uses signed i32 add, f32 conversion and power-of-two scale.
+      // Wide/wrapping/unknown variants are legal render inputs but not certified here.
+      if(certifiedAssetRenderBounds){
+        if(!conePos||wide||originX>2147483647-65535||originY>2147483647-65535||originZ>2147483647-65535||
+          !Number.isFinite(posScale)||posScale<2**-126)certifiedAssetRenderBounds=false;
+        else for(let axis=0;axis<3&&certifiedAssetRenderBounds;axis++)for(let v=0;v<n;v++){
+          const value=conePos[axis*n+v]!;
+          if(!Number.isFinite(value)||value<lo[axis]!||value>hi[axis]!){certifiedAssetRenderBounds=false;break;}
+        }
+      }
+
       // Stream 2: HotCullCluster (32 B = 8 words; refineGroupId inlined -> 0 bank reads in culling!).
       const cAt = cursor * HOT_CULL_CLUSTER_WORDS;
       cullF32[cAt] = page.getFloat32(mAt + M.bboxMin, true);
@@ -586,6 +606,7 @@ export function prepareResidentClusterPageSync(
       coldRows[mAtCold + 3] = ((materialId & 0xffff) << 16) >>> 0; // low 16 bits product patched on allocate
     }
 
+    if(!certifiedAssetRenderBounds)uncertifiedAssetRenderBounds.add(assetId);
     const alignedGroupBytes = (relCursor + 15) & ~15;
     if (alignedGroupBytes > relCursor) {
       ensureRepackScratch(dstGroupOffset + alignedGroupBytes);
@@ -617,6 +638,7 @@ export function prepareResidentClusterPageSync(
     repackedGroupOffsets,
     repackedGroupBytes,
     groupFirstCluster,
+    uncertifiedAssetRenderBounds:Object.freeze([...uncertifiedAssetRenderBounds]),
     provokingStats: Object.freeze({
       offlineClusters,
       runtimeClusters,

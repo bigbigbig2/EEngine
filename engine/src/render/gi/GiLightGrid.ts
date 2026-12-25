@@ -14,7 +14,7 @@ import {
   GI_DIRTY_EVENT_LOCAL_LIGHT,
   GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH,
   giCompactDirtyBoxesLinear,
-  type GiDirtyBox,
+  type GiDirtyBox, type GiDirtyShadowSource,
 } from "./GiDynamicClassifier.js";
 import { giWorldSdfPageCoord, giWorldSdfRingSlot, type GiWorldSdfPageCoord } from "./GiWorldSdf.js";
 import { captureAmortizationOff, captureOverrideState } from "../../devtools/CaptureOverrides.js";
@@ -393,30 +393,7 @@ function lightAabb(l: GiLightCpuRecord, smoothMotion = false): GiDirtyBox | null
     return null;
   }
   const infiniteRange = !(l.range > 0) || l.range >= 1e18;
-  if (infiniteRange) {
-    // Discrete add/remove/power-step on an unbounded 1/r^2 light requires a global reset, whereas
-    // smooth continuous motion (orbit/pulse <= 25%/frame) stays bounded by its physical inverse-square
-    // effective reach R_eff = clamp(sqrt(I / 0.015), 8, 32) m so moving distance=0 lamps never trigger
-    // per-frame full-cache resets, ScreenProbe history wipes, or coarse-SDF step bursts.
-    if (!smoothMotion) {
-      return null;
-    }
-    const lum = lum709(l.colorIntensity[0], l.colorIntensity[1], l.colorIntensity[2]);
-    const extra =
-      l.type === GI_LIGHT_TYPE_RECT_AREA
-        ? Math.hypot(l.rectHalfW ?? 0.5, l.rectHalfH ?? 0.5)
-        : Math.max(0, l.radius ?? 0);
-    // Bound smooth infinite-range 1/r^2 reach to [5 m, 8.5 m] (<= 5^3 = 125 dirty pages << 4,096 bucket cap)
-    // so moving local lamps sweep strictly their active room in ~2 frames without bleeding into adjacent bays.
-    const r = Math.min(Math.max(Math.sqrt(Math.max(lum, 0) / 0.14), 5), 8.5) + extra;
-    return {
-      min: [l.posOrDir[0] - r, l.posOrDir[1] - r, l.posOrDir[2] - r],
-      max: [l.posOrDir[0] + r, l.posOrDir[1] + r, l.posOrDir[2] + r],
-      kind: GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
-      influenceRadius: 0,
-      eventMask: GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH,
-    };
-  }
+  if (infiniteRange) return null; // Positive inverse-square support extends beyond any arbitrary reach.
   const r = effectiveLightReachRadius(l);
   return {
     min: [l.posOrDir[0] - r, l.posOrDir[1] - r, l.posOrDir[2] - r],
@@ -506,12 +483,12 @@ export function giDiffLightSnapshots(
     raw.push(bNew);
     if (
       bOld !== null &&
-      (Math.abs(bOld.min[0] - bNew.min[0]) > 1e-5 ||
-        Math.abs(bOld.min[1] - bNew.min[1]) > 1e-5 ||
-        Math.abs(bOld.min[2] - bNew.min[2]) > 1e-5 ||
-        Math.abs(bOld.max[0] - bNew.max[0]) > 1e-5 ||
-        Math.abs(bOld.max[1] - bNew.max[1]) > 1e-5 ||
-        Math.abs(bOld.max[2] - bNew.max[2]) > 1e-5)
+      (bOld.min[0] !== bNew.min[0] ||
+        bOld.min[1] !== bNew.min[1] ||
+        bOld.min[2] !== bNew.min[2] ||
+        bOld.max[0] !== bNew.max[0] ||
+        bOld.max[1] !== bNew.max[1] ||
+        bOld.max[2] !== bNew.max[2])
     ) {
       raw.push(bOld);
     }
@@ -717,6 +694,25 @@ export class GiLightGrid {
     } else {
       finalize();
     }
+  }
+
+  /** Source reach and extent for actual possible local shadow segments. No irradiance cutoff,
+   * including unbounded inverse-square lights. Unshadowed lights do not enter this product. */
+  occluderTransportSources(geometry: readonly GiDirtyBox[]): readonly GiDirtyShadowSource[] {
+    if (geometry.length === 0) return [];
+    const out: GiDirtyShadowSource[] = [];
+    for (const light of this.lastSnapshot) {
+      if (light.castsShadow === false || (!light.authoredSky&&!light.colorIntensity.some(v => v > 0))) continue;
+      const support=lightAabb(light);
+      const pad=0.25;
+      if(support!==null && !geometry.some(b=>b.min.every((v,i)=>v<=support.max[i]!+pad && b.max[i]!>=support.min[i]!-pad)))continue;
+      // Rect sample offsets are bounded by |w|+|h| even after represented-axis rounding.
+      const radius=light.type===GI_LIGHT_TYPE_RECT_AREA
+        ? Math.abs(light.rectHalfW??0.5)+Math.abs(light.rectHalfH??0.5)
+        : Math.max(0,light.radius);
+      out.push({center:light.posOrDir,radius,reach:light.range>0&&light.range<1e18?light.range+radius:3e30});
+    }
+    return out;
   }
 
   get resources(): GiLightGridResources {

@@ -149,6 +149,26 @@ export async function runSssrProductionGpuOracle(options = {}) {
     }
   };
 
+  // Hot toggles deliberately keep drawing the last ready publication while
+  // reflection owner/PSOs compile. Submitted fallback frames are not active
+  // reflection samples; require the actual graph and a completed GPU fence.
+  const tickReflections = async (count, requireGi = false) => {
+    let consecutive=0, attempts=0;
+    const deadline=performance.now()+90000;
+    while(consecutive<count && attempts<64 && performance.now()<deadline){
+      await tick(1);
+      attempts++;
+      const stages=renderer._lastFrameGraph.program.stages;
+      const active=stages.includes("sssr") && (!requireGi || stages.includes("global-illumination"));
+      if(active){consecutive++;continue;}
+      consecutive=0;
+      await renderer.waitForPendingPipelines();
+      const reflectionReady=renderer._defaultViewState?.reflectionReady;
+      if(reflectionReady) await reflectionReady;
+    }
+    check(consecutive===count,`reflection publication never became active: completed=${consecutive}/${count}, attempts=${attempts}, stages=${renderer._lastFrameGraph.program.stages.join(",")}`);
+  };
+
   const readFloorRoiLum = async () => {
     check(latestHdrTex !== null, "NativeSurface/HDR was not captured");
     const tex = latestHdrTex;
@@ -199,7 +219,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
 
     // 2. Wave 3 Unified Single-Lobe SSR ON (Option A inline Pass 2B composite)
     renderer.setScreenSpaceReflectionsSettings({ enabled: true, strength: 1.0, reflectionResolution: "low-rate" });
-    await tick(8);
+    await tickReflections(8);
     const stagesOn = renderer._lastFrameGraph.program.stages;
     const sssrIdx = stagesOn.indexOf("sssr");
     const surfIdx = stagesOn.indexOf("surface");
@@ -211,8 +231,9 @@ export async function runSssrProductionGpuOracle(options = {}) {
     check(
       lastReflPasses[0] === "Refl/ClassifyBinSort" &&
         lastReflPasses[1] === "Refl/TraceHiz" &&
-        lastReflPasses.includes("Refl/ShadeScreen") &&
-        lastReflPasses[lastReflPasses.length - 1] === "Refl/Denoise",
+        lastReflPasses.includes("Refl/Denoise") &&
+        lastReflPasses.indexOf("Refl/Denoise") > lastReflPasses.indexOf("Refl/TraceHiz") &&
+        !lastReflPasses.includes("Refl/ShadeScreen"),
       `expected decoupled HybridReflections pass scopes, got: ${lastReflPasses.join(", ")}`
     );
     check(lastHistoryValid === true, "settled reflection frames must use temporal history");
@@ -234,7 +255,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
     floorMat.metallic_factor = 0.0;
     floorMat.clearcoat_factor = 0.9;
     floorMat.clearcoat_roughness_factor = 0.05;
-    await tick(6);
+    await tickReflections(6);
     const coatOn = await readFloorRoiLum();
     renderer.setScreenSpaceReflectionsSettings({ enabled: false });
     await tick(4);
@@ -253,7 +274,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
     floorMat.clearcoat_factor = 0.0;
     floorMat.roughness_factor = 0.95;
     renderer.setScreenSpaceReflectionsSettings({ enabled: true, strength: 1.0 });
-    await tick(4);
+    await tickReflections(4);
     const roughOn = await readFloorRoiLum();
     renderer.setScreenSpaceReflectionsSettings({ enabled: false });
     await tick(4);
@@ -271,7 +292,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
     // 5. GI + Reflections simultaneous synergy (Pass 2B <= 16 sampled textures, 0 GPU errors)
     renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance" });
     renderer.setScreenSpaceReflectionsSettings({ enabled: true, strength: 1.0, reflectionResolution: "low-rate" });
-    await tick(8);
+    await tickReflections(8,true);
     const giReflStages = renderer._lastFrameGraph.program.stages;
     check(
       giReflStages.includes("global-illumination") &&

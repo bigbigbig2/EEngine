@@ -2322,8 +2322,10 @@ export function giCwbvh8ShadowInlineWgsl(
   hasBackBias = true,
   hasAlphaOmm = true,
   auditCounters = false,
-  stackDepth = GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH
+  stackDepth = GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH,
+  opaqueWitness=false
 ): string {
+  if(opaqueWitness&&(wantHitDist||hasBackBias))throw new Error("Opaque RGB witness requires a visibility-only exact interval");
   const effectiveStackDepth = Math.max(1, Math.min(64, Math.floor(stackDepth)));
   const fullyBlocked = transmissive ? "all(transmittance == vec3f(0.0))" : "transmittance == 0.0";
   const zeroTransmittance = transmissive ? "vec3f(0.0)" : "0.0";
@@ -2531,7 +2533,30 @@ fn shi_intersect_tri(
     return vec4f(0.0);
   }
   return vec4f(t, clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0), 1.0);
-}
+}${opaqueWitness?/* wgsl */`
+// A current-frame complete opaque triangle is a proof of zero direct RGB,
+// never a proof of nearest blocker distance. The candidate ray independently
+// intersects the very same triangle and transform using the R2 intersection.
+var<private> shi_opaque_witness:vec2u;
+fn shi_opaque_witness_zeros(witness:vec2u,origin:vec3f,rayDir:vec3f,near:f32,far:f32,mask:u32)->bool{
+  let ordinal=witness.x;let tri=witness.y;
+  if (mask&${GI_CWBVH8_MASK_OPAQUE}u)==0u || ordinal>=arrayLength(&shi_instances)||ordinal>=arrayLength(&shi_transforms)||ordinal>=arrayLength(&shi_instance_cwbvh)||tri>=arrayLength(&shi_cwbvh8_tris){return false;}
+  let flags=shi_instances[ordinal].flags;
+  if (flags&${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.CastsShadow}u)!=${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.CastsShadow}u || (flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending}u)!=0u{return false;}
+  let root=shi_instance_cwbvh[ordinal].x;let tf=shi_transforms[ordinal];
+  if root>=arrayLength(&shi_cwbvh8_nodes)||tf.shardGenerationMaskFlags[2]==0u||(tf.shardGenerationMaskFlags[3]&0x80000000u)!=0u{return false;}
+  let r0=vec4f(tf.worldToObject[0],tf.worldToObject[4],tf.worldToObject[8],tf.worldToObject[3]);
+  let r1=vec4f(tf.worldToObject[1],tf.worldToObject[5],tf.worldToObject[9],tf.worldToObject[7]);
+  let r2=vec4f(tf.worldToObject[2],tf.worldToObject[6],tf.worldToObject[10],tf.worldToObject[11]);
+  let ro=vec3f(dot(r0.xyz,origin)+r0.w,dot(r1.xyz,origin)+r1.w,dot(r2.xyz,origin)+r2.w);
+  let rd=vec3f(dot(r0.xyz,rayDir),dot(r1.xyz,rayDir),dot(r2.xyz,rayDir));
+  let t=shi_cwbvh8_tris[tri];let v0=vec3f(t.v0x,t.v0y,t.v0z);let e1=vec3f(t.v1x,t.v1y,t.v1z)-v0;let e2=vec3f(t.v2x,t.v2y,t.v2z)-v0;
+  let h=shi_intersect_tri(v0,e1,e2,ro,rd,near,far);
+  // Strict interior only: do not reuse the trace's edge tolerance or t interval
+  // boundary as a certificate. Every rejected condition falls back to R2.
+  let guard=max(abs(h.x)*8.0*1.1920928955078125e-7,1.0e-8);
+  return h.w>0.5&&gi_cwbvh8_finite(h.x)&&h.x>near+guard&&h.x<far-guard&&h.y>1.0e-4&&h.z>1.0e-4&&h.y+h.z<1.0-1.0e-4;
+}`:""}
 
 
 /* Rare finite continuation: deterministic path replay rather than a larger LDS stack.
@@ -2660,7 +2685,7 @@ fn sh_trace_shadow_ray(
   lid: u32
 ) -> vec4f {
   let tMin = max(tMinIn, 0.0);
-  let tMax = tMaxIn;${
+  let tMax = tMaxIn;${opaqueWitness?"\n  shi_opaque_witness=vec2u(0xffffffffu);":""}${
     auditCounters
       ? `
   shi_audit_tlas = 0u;
@@ -2907,7 +2932,7 @@ fn sh_trace_shadow_ray(
           transmittance = ${zeroTransmittance};
           bBounds.y = min(bBounds.y, bestHitDist);
           continue;`
-            : "return vec4f(0.0);"}
+            : `${opaqueWitness?`if((shi_instances[ordinal].flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending}u)==0u){shi_opaque_witness=vec2u(ordinal,triIdx);}`:""}return vec4f(0.0);`}
         }
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
           // No sidecar, rejected owner stamp, or Unknown all require the very same
@@ -3083,6 +3108,8 @@ fn sh_trace_shadow_ray(
 export interface GiCwbvh8RefractTraceOptions {
   readonly leanOpaque?: boolean;
   readonly needGeoAttrs?: boolean;
+  /** Retain exact original primitive identity without barycentric/leaf attributes. */
+  readonly needOrigTriIdentity?: boolean;
   readonly allowAnyHit?: boolean;
 }
 
@@ -3641,7 +3668,7 @@ fn rfr_trace_ray(
     result.dirBase = bestLeaf.directoryBase;
     result.leafRow = bestLeaf.row;
     result.localPrim = bestTriOrigWord & 127u;`
-        : ""
+        : options.needOrigTriIdentity ? `result.origTriIdx = shi_cwbvh8_tri_orig[bestTriIdx] >> 7u;` : ""
     }
     // Transform local face normal to world space via (worldToObject_3x3)^T, honoring MirrorHandedness!
     let m0 = vec3f(shi_transforms[ord].worldToObject[0], shi_transforms[ord].worldToObject[1], shi_transforms[ord].worldToObject[2]);

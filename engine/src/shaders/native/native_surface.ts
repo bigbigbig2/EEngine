@@ -1,3 +1,4 @@
+import { GI_RECEIVER_ATLAS_ADDRESS_WGSL } from "../gi/gi_receiver_atlas.js";
 import { AUTHORED_SOURCE_CLOSURE_OUTPUTS } from "../../material/InternalAuthoredSourceGraph.js";
 import { sourceIndependentHasHeight, sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
@@ -334,6 +335,7 @@ export function nativeGiDiffuseWgsl(useF16 = false): string {
 @group(1) @binding(17) var native_gi_sh0: texture_2d<u32>;
 @group(1) @binding(18) var native_gi_sh1: texture_2d<u32>;
 @group(1) @binding(19) var native_gi_meta: texture_2d<f32>;
+${GI_RECEIVER_ATLAS_ADDRESS_WGSL}
 
 struct NativeGiProbe {
   sh_r: ${H4},
@@ -435,7 +437,8 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   // Keep unresolved GI probes at 0 reactivity so thin/distant edges do not continually
   // invalidate temporal AA / FSR3 history during static or slow-panning views.
   result.visibility = vec4f(NATIVE_GI_UNRESOLVED_SKY, 0.0, 0.0, 0.0);
-  let size = vec2i(textureDimensions(native_gi_meta));
+  let logical = select(textureDimensions(native_gi_meta),(settings.dimensions.xy+vec2u(1u))/2u,gi_receiver_is_atlas(native_gi_sh0,native_gi_meta));
+  let size = vec2i(logical);
   let has_normal = dot(guide_normal, guide_normal) > 0.5;
   let dim = vec2f(settings.dimensions.xy);
   // Screen probes sit at pixel center (gx * 16 + 8, gy * 16 + 8); invert exact tile-16 anchor
@@ -497,7 +500,7 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     let at = clamp(base + vec2i(dx, dy), vec2i(0), size - vec2i(1));
     let bw = max(select(1.0 - fx, fx, dx != 0) * select(1.0 - fy, fy, dy != 0), 0.01);
     // Prune first using lightweight binding 19 (8 B); decode tap normal ONCE per corner (-8 inverseSqrt/px).
-    let probe_meta = textureLoad(native_gi_meta, at, 0);
+    let probe_meta = gi_receiver_load_meta(native_gi_sh0,native_gi_meta,logical,at);
     if !(probe_meta.a > 0.0 && probe_meta.b > 0.0) {
       continue;
     }
@@ -547,12 +550,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         continue;
       }
     }
-    let raw1 = textureLoad(native_gi_sh1, at, 0);
+    let raw1 = gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at);
     let sky_conf = unpack2x16float(raw1.z);
     if sky_conf.y <= 1e-4 {
       continue;
     }
-    let raw0 = textureLoad(native_gi_sh0, at, 0);
+    let raw0 = gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at);
     let wh = ${H}(weight);
     let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
     let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
@@ -619,7 +622,7 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       if ring_w <= 1e-5 {
         continue;
       }
-      let pm = textureLoad(native_gi_meta, at, 0);
+      let pm = gi_receiver_load_meta(native_gi_sh0,native_gi_meta,logical,at);
       if !(pm.a > 0.0 && pm.b > 0.0) {
         if pm.b <= 0.0 {
           sky_empty_cnt += 1u;
@@ -646,12 +649,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         weight *= 1.0 - smoothstep(ring_plane_gi * 0.5, ring_plane_gi, tap_d_plane);
       }
       if weight > 1e-5 {
-        let raw1 = textureLoad(native_gi_sh1, at, 0);
+        let raw1 = gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at);
         let sky_conf = unpack2x16float(raw1.z);
         if sky_conf.y <= 1e-4 {
           continue;
         }
-        let raw0 = textureLoad(native_gi_sh0, at, 0);
+        let raw0 = gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at);
         let react_flags = unpack2x16float(raw1.w);
         let wh = ${H}(weight);
         sh_r += ${H4}(vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y))) * wh;
@@ -680,12 +683,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       if !is_crease && !is_sil && !is_rim {
         continue;
       }
-      let raw1 = textureLoad(native_gi_sh1, at, 0);
+      let raw1 = gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at);
       let sky_conf = unpack2x16float(raw1.z);
       if sky_conf.y <= 1e-4 {
         continue;
       }
-      let raw0 = textureLoad(native_gi_sh0, at, 0);
+      let raw0 = gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at);
       let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
       let react_flags = unpack2x16float(raw1.w);
       if is_rim {
@@ -905,6 +908,7 @@ const NATIVE_GI_FORWARD_WGSL = (() => {
 @group(1) @binding(${sh0}) var native_gi_forward_sh0: texture_2d<u32>;
 @group(1) @binding(${sh1}) var native_gi_forward_sh1: texture_2d<u32>;
 @group(1) @binding(${meta}) var native_gi_forward_meta: texture_2d<f32>;
+${GI_RECEIVER_ATLAS_ADDRESS_WGSL}
 
 ${sliceGiWgsl(source, "struct NativeGiProbe {", "var<private> native_gi_cached_reactive")}
 ${sliceGiWgsl(source, "fn native_gi_oct_decode(", "fn native_gi_sample(")}
@@ -917,7 +921,8 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   var result: NativeGiProbe;
   result.visibility = vec4f(1.0, 0.0, 0.0, 0.0);
   result.valid = 0.0;
-  let size = vec2i(textureDimensions(native_gi_forward_meta));
+  let logical=select(textureDimensions(native_gi_forward_meta),(vec2u(shading_view.width,shading_view.height)+vec2u(1u))/2u,gi_receiver_is_atlas(native_gi_forward_sh0,native_gi_forward_meta));
+  let size=vec2i(logical);
   let dim = vec2f(f32(shading_view.width), f32(shading_view.height));
   let is_tile16 = abs(f32(size.x) * 16.0 - dim.x) <= 16.0 && abs(f32(size.y) * 16.0 - dim.y) <= 16.0;
   let grid = select(
@@ -942,15 +947,15 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     let core = all(d >= vec2i(0)) && all(d <= vec2i(1));
     let bilinear = select(1.0 - fraction.x, fraction.x, d.x != 0) * select(1.0 - fraction.y, fraction.y, d.y != 0);
     let weight = select(0.01, max(bilinear, 0.01), core);
-    if !native_gi_forward_accept(textureLoad(native_gi_forward_meta, at, 0), view_depth) {
+    if !native_gi_forward_accept(gi_receiver_load_meta(native_gi_forward_sh0,native_gi_forward_meta,logical,at), view_depth) {
       continue;
     }
-    let raw1 = textureLoad(native_gi_forward_sh1, at, 0);
+    let raw1 = gi_receiver_load_sh1(native_gi_forward_sh0,native_gi_forward_sh1,native_gi_forward_meta,logical,at);
     let sky_conf = unpack2x16float(raw1.z);
     if sky_conf.y <= 1e-4 {
       continue;
     }
-    let raw0 = textureLoad(native_gi_forward_sh0, at, 0);
+    let raw0 = gi_receiver_load_sh0(native_gi_forward_sh0,native_gi_forward_meta,logical,at);
     sh_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * weight;
     sh_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * weight;
     sh_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * weight;

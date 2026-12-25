@@ -1,6 +1,6 @@
 import type { GpuSceneChangeEntry, GpuSceneChangesResult } from "../../gpu/GpuScene.js";
 
-/** Sliding window length (in World serials) for dynamic classification (design §6.4.1, anchor A8). */
+/** Sliding window length (in World serials) for dynamic classification (design 搂6.4.1, anchor A8). */
 export const GI_DYNAMIC_WINDOW_SERIALS = 60;
 /** Transform-patch count within `GI_DYNAMIC_WINDOW_SERIALS` that promotes an instance to dynamic. */
 export const GI_DYNAMIC_PATCH_THRESHOLD = 4;
@@ -42,12 +42,14 @@ export const GI_DIRTY_PAGE_HALO_BIT = 1 << 4;
 export const GI_DIRTY_PAGE_SCAN_ALL_BIT = 1 << 5;
 /** Smooth continuous local-light motion (e.g. orbiting point light): resets E_loc without hard-wiping E_ind to 0.2. */
 export const GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH = 1 << 6;
+/** Geometry occlusion changed; invalidate transport without deleting static SDF/cache geometry. */
+export const GI_DIRTY_EVENT_OCCLUDER_MOTION = 1 << 7;
 const GI_DIRTY_EVENT_BOX_BITS =
   GI_DIRTY_EVENT_TRANSFORM |
   GI_DIRTY_EVENT_MATERIAL |
   GI_DIRTY_EVENT_LOCAL_LIGHT |
   GI_DIRTY_EVENT_SKY |
-  GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH;
+  GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH | GI_DIRTY_EVENT_OCCLUDER_MOTION;
 
 export type GiDirtyBoxKind =
   | typeof GI_DIRTY_BOX_KIND_TRANSFORM
@@ -77,13 +79,19 @@ export function giDirtyBoxEventMask(box: GiDirtyBox): number {
         : GI_DIRTY_EVENT_LOCAL_LIGHT;
 }
 
+/** Current finite/unbounded physical local source extent for conservative occluder-ray eligibility. */
+export interface GiDirtyShadowSource {
+  readonly center:readonly [number,number,number];
+  readonly radius:number;
+  readonly reach:number;
+}
+
 export interface GiDynamicStepResult {
   /** True when structural changes or change-log overflow require a full World reset. */
   readonly requiresFullClear: boolean;
   /** True when at least one non-structural patch occurred (needs in-place transform/top-level refresh). */
   readonly needsInPlaceRefresh: boolean;
-  /** True when a patch alters room-scale light transport (translating/aperture-changing bodies, visibility/material
-   *  changes, or newly moving bodies with dirtyBoxes); false for localized in-place rotation around a fixed center. */
+  /** A real geometry/visibility/material patch can change optical transport, independent of AABB or speed. */
   readonly hasMacroOccluderMotion: boolean;
   /** Bounded dirty world AABBs (<= GI_DIRTY_BOX_LIMIT) for surface-cache local invalidation. */
   readonly dirtyBoxes: readonly GiDirtyBox[];
@@ -139,12 +147,7 @@ function aabbHalfArea(min0: number, min1: number, min2: number, max0: number, ma
 
 function aabbsIdentical(a: GiWorldAabb6, b: GiWorldAabb6): boolean {
   return (
-    Math.abs(a[0] - b[0]) <= 1e-5 &&
-    Math.abs(a[1] - b[1]) <= 1e-5 &&
-    Math.abs(a[2] - b[2]) <= 1e-5 &&
-    Math.abs(a[3] - b[3]) <= 1e-5 &&
-    Math.abs(a[4] - b[4]) <= 1e-5 &&
-    Math.abs(a[5] - b[5]) <= 1e-5
+    a.every((v, i) => v === b[i])
   );
 }
 
@@ -153,14 +156,15 @@ function pushSeparateOrSingleBoxes(
   oldBox: GiWorldAabb6 | null,
   newBox: GiWorldAabb6 | null,
   kind: GiDirtyBoxKind,
-  influenceRadius: number
+  influenceRadius: number,
+  eventOverride?: number
 ): void {
-  const eventMask =
+  const eventMask = eventOverride ?? (
     kind === GI_DIRTY_BOX_KIND_TRANSFORM
       ? GI_DIRTY_EVENT_TRANSFORM
       : kind === GI_DIRTY_BOX_KIND_MATERIAL
         ? GI_DIRTY_EVENT_MATERIAL
-        : GI_DIRTY_EVENT_LOCAL_LIGHT;
+        : GI_DIRTY_EVENT_LOCAL_LIGHT);
   if (oldBox !== null && newBox !== null) {
     if (aabbsIdentical(oldBox, newBox)) {
       out.push({
@@ -295,7 +299,7 @@ export function giDirtyPageBucket(px: number, py: number, pz: number): number {
 function kindFromEventMask(eventMask: number): GiDirtyBoxKind {
   if ((eventMask & GI_DIRTY_EVENT_TRANSFORM) !== 0) return GI_DIRTY_BOX_KIND_TRANSFORM;
   if ((eventMask & GI_DIRTY_EVENT_MATERIAL) !== 0) return GI_DIRTY_BOX_KIND_MATERIAL;
-  if ((eventMask & (GI_DIRTY_EVENT_LOCAL_LIGHT | GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH)) !== 0) {
+  if ((eventMask & (GI_DIRTY_EVENT_LOCAL_LIGHT | GI_DIRTY_EVENT_LOCAL_LIGHT_SMOOTH | GI_DIRTY_EVENT_OCCLUDER_MOTION)) !== 0) {
     return GI_DIRTY_BOX_KIND_LOCAL_LIGHT;
   }
   return GI_DIRTY_BOX_KIND_SKY;
@@ -445,7 +449,7 @@ export function giCompactDirtyBoxesLinear(
  * - Produces an L1-resident 512 B (`128 u32`) spatial-page dirty bitmask + per-bucket compacted reference lists so
  *   clean GPU cells reject in O(1) (`1` bit test) and dirty pages inspect only their local 3.5 m bucket boxes.
  */
-export function giPackDirtyBoxes(boxes: readonly GiDirtyBox[]): {
+export function giPackDirtyBoxes(boxes: readonly GiDirtyBox[], sources:readonly GiDirtyShadowSource[]=[]): {
   readonly count: number;
   readonly merges: number;
   readonly dirtyBucketCount: number;
@@ -457,6 +461,11 @@ export function giPackDirtyBoxes(boxes: readonly GiDirtyBox[]): {
   readonly gpuWords: Uint32Array;
   readonly uploadBytes: number;
 } {
+  // Source records use the same private dirty-page allocation, ahead of reference words.
+  // Extreme capacity pressure is an explicitly conservative local radiance invalidation,
+  // never a truncated positive source list. No extra resident allocation.
+  const sourceOverflow=sources.length>Math.floor((GI_DIRTY_PAGE_BUFFER_WORDS-GI_DIRTY_PAGE_BOXES_WORD_OFFSET-GI_DIRTY_COMPACT_BOX_LIMIT*8)/8);
+  if(sourceOverflow)sources=[];
   const compacted = giCompactDirtyBoxesLinear(boxes, GI_DIRTY_COMPACT_BOX_LIMIT);
   const count = compacted.boxes.length;
   if (count === 0) {
@@ -541,7 +550,8 @@ export function giPackDirtyBoxes(boxes: readonly GiDirtyBox[]): {
     }
   }
 
-  const refWordOffset = GI_DIRTY_PAGE_BOXES_WORD_OFFSET + count * 8;
+  const sourceWordOffset=GI_DIRTY_PAGE_BOXES_WORD_OFFSET+count*8;
+  const refWordOffset = sourceWordOffset + sources.length*8;
   const maxRefWords = Math.max(0, GI_DIRTY_PAGE_BUFFER_WORDS - refWordOffset);
   let totalRefWords = 0;
   let dirtyBucketCount = 0;
@@ -577,7 +587,7 @@ export function giPackDirtyBoxes(boxes: readonly GiDirtyBox[]): {
   const gpuFloats = new Float32Array(buf);
 
   gpuWords[0] = count >>> 0;
-  gpuWords[1] = dirtyBucketCount >>> 0;
+  gpuWords[1] = (((sourceOverflow?0xffff:sources.length)<<16)|dirtyBucketCount) >>> 0;
   gpuWords[2] = refWordOffset >>> 0;
   gpuWords[3] = unionEventMask >>> 0;
   gpuWords.set(pageBitmask, 4);
@@ -603,6 +613,13 @@ export function giPackDirtyBoxes(boxes: readonly GiDirtyBox[]): {
     gpuFloats[o + 5] = fUp(b.max[1]);
     gpuFloats[o + 6] = fUp(b.max[2]);
     gpuFloats[o + 7] = fUp(b.influenceRadius);
+  }
+
+  for(let i=0;i<sources.length;i++){
+    const l=sources[i]!,o=sourceWordOffset+i*8;
+    const inflate=(x:number)=>Math.fround(x+Math.max(1e-7,Math.abs(x)*1.2e-7));
+    gpuFloats[o]=l.center[0];gpuFloats[o+1]=l.center[1];gpuFloats[o+2]=l.center[2];
+    gpuFloats[o+3]=inflate(l.radius);gpuFloats[o+4]=inflate(l.reach);
   }
 
   for (const [bk, list] of bucketLists) {
@@ -839,6 +856,12 @@ export class GiDynamicClassifier {
         tracker.lastAabb = agg.newBox;
       }
 
+      if ((agg.transform || agg.visibility || agg.material) && (agg.oldBox === null || agg.newBox === null)) {
+        // A source with unknown old/new bounds cannot certify any disjoint visibility.
+        // Revoke transport, not the entire static geometry table.
+        rawBoxes.push({ min: [-3e30, -3e30, -3e30], max: [3e30, 3e30, 3e30],
+          kind: GI_DIRTY_BOX_KIND_LOCAL_LIGHT, influenceRadius: 0, eventMask: GI_DIRTY_EVENT_OCCLUDER_MOTION });
+      }
       if (agg.transform) {
         // Card F5: immediately admit any transformed rigid body into Plane-2 on Frame 0 (before the
         // 4-patch dynamic promotion threshold) so a stationary door/shutter/box moving for the first
@@ -883,26 +906,13 @@ export class GiDynamicClassifier {
             pushSeparateOrSingleBoxes(rawSdfBoxes, agg.oldBox, null, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
           }
         }
-        // Already-dynamic instance moving again: emit NO dirty box (zero cache churn!).
-        // Check physical macro-occluder criterion: translating bodies (centroid shift >= 4 cm), pivoting
-        // walls/shutters (AABB extent delta >= 8 cm), or newly moving instances affect room-scale indirect light;
-        // symmetric in-place rotation (spinners/rings/fans) keeps 0-frame Plane-2 shading without disabling GI steady state.
-        if (!wasDynamic || agg.oldBox === null || agg.newBox === null) {
-          hasMacroOccluderMotion = true;
-        } else {
-          const ob = agg.oldBox;
-          const nb = agg.newBox;
-          const dcx = 0.5 * ((nb[0] + nb[3]) - (ob[0] + ob[3]));
-          const dcy = 0.5 * ((nb[1] + nb[4]) - (ob[1] + ob[4]));
-          const dcz = 0.5 * ((nb[2] + nb[5]) - (ob[2] + ob[5]));
-          const centroidShiftSq = dcx * dcx + dcy * dcy + dcz * dcz;
-          const dex = Math.abs((nb[3] - nb[0]) - (ob[3] - ob[0]));
-          const dey = Math.abs((nb[4] - nb[1]) - (ob[4] - ob[1]));
-          const dez = Math.abs((nb[5] - nb[2]) - (ob[5] - ob[2]));
-          if (centroidShiftSq >= 0.04 * 0.04 || Math.max(dex, dey, dez) >= 0.08) {
-            hasMacroOccluderMotion = true;
-          }
+        // Plane-2 promotion only changes geometric storage. Every actual transform still changes
+        // possible transport, including tiny translations and rotations with identical AABB.
+        if (wasDynamic) {
+          pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
+            this.influenceRadius, GI_DIRTY_EVENT_OCCLUDER_MOTION);
         }
+        hasMacroOccluderMotion = true;
       }
 
       if (agg.visibility) {
@@ -912,6 +922,9 @@ export class GiDynamicClassifier {
           if (!tracker.recent) {
             pushSeparateOrSingleBoxes(rawSdfBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
           }
+        } else {
+          pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
+            this.influenceRadius, GI_DIRTY_EVENT_OCCLUDER_MOTION);
         }
       }
 
@@ -919,6 +932,9 @@ export class GiDynamicClassifier {
         hasMacroOccluderMotion = true;
         if (!tracker.dynamic) {
           pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_MATERIAL, this.influenceRadius);
+        } else {
+          pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
+            this.influenceRadius, GI_DIRTY_EVENT_OCCLUDER_MOTION);
         }
       }
     }

@@ -53,6 +53,25 @@ const entries = [
     description: "G2 pre-work experiment A: Inline vs Compact screen->SDF trace & 1080p NativeSurface GI delta on Sponza."
   }),
   Object.freeze({
+    name: "r501-grazing-control",
+    file: "engine/tests/oracle/r501-grazing-control-gpu.mjs",
+    entry: "runR501GrazingControlGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 180000,
+    description: "R5.01 actual independent static grazing raw-hit rejection control."
+  }),
+  Object.freeze({
+    name: "r505-tangent-clearance-ordinary",
+    file: "engine/tests/oracle/r505-tangent-clearance-gpu.mjs",
+    entry: "runR505TangentClearanceOrdinaryGpu",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 300000,
+    description: "R5.05 actual same-ray clearance C with genuine other-leaf/double-sided controls followed by ordinary paired whole-command P."
+  }),
+  Object.freeze({
     name: "gi-screen-probe",
     file: "engine/tests/oracle/gi-screen-probe-gpu.mjs",
     entry: "runGiScreenProbeGpu",

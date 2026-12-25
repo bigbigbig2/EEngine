@@ -157,6 +157,12 @@ export interface HybridReflectionsSecondaryLayout {
   readonly secondaryTilesOffsetWords: number;
   readonly historyOffsetWords: number;
   readonly historyBankWords: number;
+  readonly historyMetaOffsetWords: number;
+  readonly historyMetaBankWords: number;
+  readonly historySourceOffsetWords: number;
+  readonly primaryTraceSourceOffsetWords: number;
+  readonly primaryMetaOffsetWords: number;
+  readonly primaryMetaBankWords: number;
   readonly totalBytes: number;
 }
 
@@ -181,7 +187,9 @@ export function planHybridReflectionsSecondaryLayout(
   workWidth: number,
   workHeight: number,
   maxSecondaryTilesCap = 1024,
-  maxSecondaryDivisor = 4
+  maxSecondaryDivisor = 4,
+  primaryWorkWidth = workWidth,
+  primaryWorkHeight = workHeight
 ): HybridReflectionsSecondaryLayout {
   const safeTiles = Math.max(1, tiles);
   const maxSecondaryTiles = Math.min(
@@ -202,7 +210,13 @@ export function planHybridReflectionsSecondaryLayout(
   const secondaryTilesOffsetWords = candidateOffsetWords + tracePixels;
   const historyOffsetWords = secondaryTilesOffsetWords + safeTiles;
   const historyBankWords = tracePixels;
-  const totalBytes = (historyOffsetWords + historyBankWords * 2) * 4;
+  const historyMetaOffsetWords = historyOffsetWords + historyBankWords * 2;
+  const historyMetaBankWords = tracePixels;
+  const historySourceOffsetWords=historyMetaOffsetWords+historyMetaBankWords*2;
+  const primaryTraceSourceOffsetWords=historySourceOffsetWords+historyMetaBankWords*2;
+  const primaryMetaOffsetWords=primaryTraceSourceOffsetWords+tracePixels;
+  const primaryMetaBankWords=Math.max(1,primaryWorkWidth*primaryWorkHeight);
+  const totalBytes=(primaryMetaOffsetWords+primaryMetaBankWords*2)*4;
   return Object.freeze({
     maxSecondaryTiles,
     mapOffsetWords,
@@ -215,6 +229,12 @@ export function planHybridReflectionsSecondaryLayout(
     secondaryTilesOffsetWords,
     historyOffsetWords,
     historyBankWords,
+    historyMetaOffsetWords,
+    historyMetaBankWords,
+    historySourceOffsetWords,
+    primaryTraceSourceOffsetWords,
+    primaryMetaOffsetWords,
+    primaryMetaBankWords,
     totalBytes
   });
 }
@@ -258,6 +278,72 @@ fn refl_secondary_direction_word(trace_coord: vec2u) -> u32 {
 
 fn refl_secondary_history_word(trace_coord: vec2u, bank: u32) -> u32 {
   return refl_secondary_history_offset_words(bank) + trace_coord.y * ${bufName}[0] + trace_coord.x;
+}
+
+// Per-trace secondary sample age/provenance: age[0..4] (0=invalid),
+// actual receiver subpixel[5..6], hit ordinal[7..20] (0x3fff unknown),
+// log hit distance[21..30] (1023 sky), SDF source[31]. No primary-age borrowing.
+fn refl_secondary_history_meta_word(trace_coord:vec2u,bank:u32)->u32 {
+  let pixels=max(${bufName}[0]*${bufName}[1],1u);
+  return refl_secondary_history_offset_words(0u)+pixels*(2u+(bank&1u))+trace_coord.y*${bufName}[0]+trace_coord.x;
+}
+fn refl_secondary_meta_age(m:u32)->u32 {return m&31u;}
+fn refl_secondary_meta_sub(m:u32)->u32 {return (m>>5u)&3u;}
+fn refl_secondary_meta_ordinal(m:u32)->u32 {return (m>>7u)&0x3fffu;}
+fn refl_secondary_meta_distance(m:u32)->u32 {return (m>>21u)&1023u;}
+fn refl_secondary_meta_is_sdf(m:u32)->bool {return (m&0x80000000u)!=0u;}
+fn refl_secondary_meta_pack(age:u32,sub:u32,ordinal:u32,d10:u32,is_sdf:bool)->u32 {
+  return min(age,31u)|((sub&3u)<<5u)|(min(ordinal,0x3fffu)<<7u)|((d10&1023u)<<21u)|select(0u,0x80000000u,is_sdf);
+}
+fn refl_secondary_meta_read(trace_coord:vec2u,bank:u32)->u32 {
+  let w=refl_secondary_history_meta_word(trace_coord,bank);
+  if w>=arrayLength(&${bufName}) {return 0u;}return ${bufName}[w];
+}
+// Exact u24 source identity, separate from the old compact 14-bit motion
+// sentinel. Source kind 1 = sky, 2 = screen instance, 3 = world lease
+// instance. Unknown source is never an admissible temporal counterpart.
+fn refl_source_pack(ordinal:u32,kind:u32)->u32 {
+  if kind==1u {return 1u<<24u;}
+  if (kind!=2u&&kind!=3u)||ordinal>=0xffffffu{return 0u;}
+  return ordinal|(kind<<24u);
+}
+fn refl_secondary_history_source_word(trace_coord:vec2u,bank:u32)->u32 {
+  let pixels=max(${bufName}[0]*${bufName}[1],1u);
+  return refl_secondary_history_offset_words(0u)+pixels*(4u+(bank&1u))+trace_coord.y*${bufName}[0]+trace_coord.x;
+}
+fn refl_secondary_source_read(trace_coord:vec2u,bank:u32)->u32 {
+  let w=refl_secondary_history_source_word(trace_coord,bank);
+  if w>=arrayLength(&${bufName}) {return 0u;}return ${bufName}[w];
+}
+fn refl_primary_trace_source_word(trace_coord:vec2u)->u32 {
+  let pixels=max(${bufName}[0]*${bufName}[1],1u);
+  return refl_secondary_history_offset_words(0u)+pixels*6u+trace_coord.y*${bufName}[0]+trace_coord.x;
+}
+fn refl_primary_trace_source_read(trace_coord:vec2u)->u32 {
+  let w=refl_primary_trace_source_word(trace_coord);
+  if w>=arrayLength(&${bufName}) {return 0u;}return ${bufName}[w];
+}
+fn refl_primary_history_meta_word(work_coord:vec2u,work_dims:vec2u,bank:u32)->u32 {
+  let pixels=max(${bufName}[0]*${bufName}[1],1u);
+  return refl_secondary_history_offset_words(0u)+pixels*7u+max(work_dims.x*work_dims.y,1u)*(bank&1u)+work_coord.y*work_dims.x+work_coord.x;
+}
+fn refl_primary_history_meta_read(work_coord:vec2u,work_dims:vec2u,bank:u32)->u32 {
+  let w=refl_primary_history_meta_word(work_coord,work_dims,bank);
+  if w>=arrayLength(&${bufName}) {return 0u;}return ${bufName}[w];
+}
+fn refl_primary_meta_pack(source:u32,sub:u32,lobe:u32,valid:bool)->u32 {
+  return (source&0x03ffffffu)|((sub&3u)<<26u)|((lobe&1u)<<28u)|select(0u,1u<<29u,valid);
+}
+fn refl_primary_meta_sub(m:u32)->u32 {return (m>>26u)&3u;}
+fn refl_primary_meta_lobe(m:u32)->u32 {return (m>>28u)&1u;}
+fn refl_primary_meta_valid(m:u32)->bool {return (m&(1u<<29u))!=0u;}
+fn refl_primary_meta_source(m:u32)->u32 {return m&0x03ffffffu;}
+// Primary ray qualification shares unused upper bits of the per-trace
+// secondary candidate word; low 19 bits retain request and hit distance.
+fn refl_primary_candidate_meta(trace_coord:vec2u)->u32 {
+  let w=refl_secondary_candidate_word(trace_coord);
+  if w>=arrayLength(&${bufName}) {return 0u;}
+  return (${bufName}[w]>>19u)&15u;
 }
 
 fn refl_secondary_read_slot(
@@ -328,7 +414,9 @@ fn refl_secondary_read_base_bilinear(
   if (wsum <= 1.0e-4) {
     return vec4f(0.0);
   }
-  return vec4f((s00.rgb * w00 + s10.rgb * w10 + s01.rgb * w01 + s11.rgb * w11) / wsum, 1.0);
+  // Radiance is normalized over valid taps; confidence retains the actual
+  // fraction of the requested support, rather than manufacturing full coverage.
+  return vec4f((s00.rgb * w00 + s10.rgb * w10 + s01.rgb * w01 + s11.rgb * w11) / wsum, clamp(wsum,0.0,1.0));
 }
 
 fn refl_secondary_read_sky_frac(
@@ -355,6 +443,31 @@ fn refl_secondary_read_sky_frac(
 }
 
 export const REFL_SECONDARY_POOL_WGSL = reflSecondaryPoolWgsl("secondary_base");
+
+/** One physical receiver-lobe choice, shared by classify, trace, shade and
+ * temporal consumers. Requires SSSR_SURFACE_LOBES_WGSL (actual first winner).
+ * A positive represented coat is never omitted merely for being below .02.
+ */
+export const SSSR_RECEIVER_LOBES_WGSL = /* wgsl */ `
+struct ReflReceiverLobes {
+  base_normal:vec3f, base_alpha:f32, base_eligible:bool,
+  coat_normal:vec3f, coat_alpha:f32, coat_eligible:bool,
+}
+fn refl_receiver_lobes(pixel:vec2u,flags:u32,mapped_normal:vec3f,base_alpha:f32,allow_coat:bool,max_alpha:f32)->ReflReceiverLobes {
+  let independent=sssr_read_independent_lobe(pixel,mapped_normal);
+  let base_normal=independent.normal;
+  let coat=sssr_read_coat_lobe(pixel,flags,mapped_normal);
+  let coat_alpha=coat.roughness*coat.roughness;
+  return ReflReceiverLobes(base_normal,base_alpha,base_alpha<max_alpha,coat.normal,coat_alpha,
+    allow_coat&&!coat.pending&&coat.weight>0.0&&coat_alpha<max_alpha);
+}
+fn refl_receiver_normal(lobes:ReflReceiverLobes,is_secondary:bool)->vec3f {
+  return select(lobes.base_normal,lobes.coat_normal,!is_secondary&&lobes.coat_eligible);
+}
+fn refl_receiver_alpha(lobes:ReflReceiverLobes,is_secondary:bool)->f32 {
+  return select(lobes.base_alpha,lobes.coat_alpha,!is_secondary&&lobes.coat_eligible);
+}
+`;
 
 export const SSSR_ROUGHNESS_ROUTING_WGSL = /* wgsl */ `
 fn sssr_roughness_weight(alpha: f32, maximum_alpha: f32) -> f32 {
@@ -588,7 +701,8 @@ export function planSssrCapacity(
     traceWidth,
     traceHeight,
     expandSecondary ? 16384 : 1024,
-    expandSecondary ? 2 : 4
+    expandSecondary ? 2 : 4,
+    workWidth,workHeight
   );
   const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
   const mirrorQueueCapacity = rayQueueCapacity;
@@ -600,7 +714,7 @@ export function planSssrCapacity(
   const chunkUniformBytes = ordinaryChunks * chunkUniformStride;
   const rayAndMissBytes = Math.max(8, rayQueueCapacity * REFL_RAY_ENTRY_BYTES);
   const texChunkCap = Math.min(rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
-  const hitWorkBytes = Math.max(rayAndMissBytes, texChunkCap * 196);
+  const hitWorkBytes = Math.max(rayAndMissBytes, texChunkCap * 200); // two exact mirror request lists
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
   const hlTexGeoBytes = Math.ceil(Math.max(16, texChunkCap * REFL_CWBVH_GEO_MAT_BYTES) / 256) * 256;
   const hlTexMatBytes = Math.max(48, texChunkCap * 48);
@@ -671,7 +785,7 @@ export function planSssrCapacity(
     secondaryLayout.totalBytes +
     Math.max(1, traceTiles) * 4 +
     (Math.max(1, tiles) + glossyBitmaskWords) * 4 +
-    bounceArgsBytes +
+    bounceArgsBytes * 4 + // mirror pair plus independent dense Sun leader/debt args
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES +
     SSSR_COUNT_BYTES +

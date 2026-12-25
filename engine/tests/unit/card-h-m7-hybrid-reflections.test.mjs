@@ -223,7 +223,14 @@ test("Card H/M7: Dual-lobe clearcoat separation detector & Pass 2B coat-blur hac
 test("Card H/M7: Secondary pool layout alignment handles odd workWidth (643x362 @ 0.67x) & WGSL structural gates", () => {
   const odd = planHybridReflectionsSecondaryLayout(Math.ceil(643 / 8) * Math.ceil(362 / 8), 643, 362);
   const expectedRowWords = Math.ceil(643 / 4);
-  assert.equal(odd.totalBytes, (odd.historyOffsetWords + odd.historyBankWords * 2) * 4);
+  assert.equal(odd.historyMetaOffsetWords,odd.historyOffsetWords+2*odd.historyBankWords);
+  assert.equal(odd.historySourceOffsetWords,odd.historyMetaOffsetWords+2*odd.historyMetaBankWords);
+  assert.equal(odd.primaryTraceSourceOffsetWords,odd.historySourceOffsetWords+2*odd.historyMetaBankWords);
+  assert.equal(odd.primaryMetaOffsetWords,odd.primaryTraceSourceOffsetWords+643*362);
+  assert.equal(odd.totalBytes,(odd.primaryMetaOffsetWords+2*odd.primaryMetaBankWords)*4);
+  const separate=planHybridReflectionsSecondaryLayout(32,65,31,1024,4,130,62);
+  assert.equal(separate.primaryMetaBankWords,130*62);
+  assert.equal(separate.historyMetaBankWords,65*31);
 
   // Structural verification of decoupled pipeline
   assert.ok(reflClassifyBinHistWgsl().includes("wg_bin_hist: array<atomic<u32>, 64>"));
@@ -376,7 +383,10 @@ test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed di
 
   // 3. TSR R9 virtual motion dominance w_dom must weight by Fresnel specular energy share (not blindly hijack diffuse tiles).
   assert.ok(SSSR_TEMPORAL_WGSL.includes("var gbuf_rt0: texture_2d<f32>;"), "Denoise must read RT0 diffuse albedo for specular dominance");
-  assert.ok(SSSR_TEMPORAL_WGSL.includes("let w_dom = geom_dom * spec_energy_share;"), "w_dom must scale by Fresnel specular energy share");
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("let w_dom=select(geom_dom*spec_energy_share,0.0,has_dual||unsplit_authored||curr_lobe==1u);"),
+    "single-lobe w_dom must still scale by Fresnel specular energy share, while distinct two-lobe motion cannot claim one optical correspondence");
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("let has_dual=curr_lobe==1u && surf.base_alpha<frame.settings.x;"),
+    "dual eligibility must derive from the actual selected coat and true base support, not two arbitrary samples");
   const evalSpecShare = (albedoLuma, f0, nv) => {
     const schlick = Math.pow(1 - nv, 5);
     const specRefl = f0 + (1 - f0) * schlick;
@@ -390,4 +400,36 @@ test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed di
   // 4. GI SHaRC birth emissive must not crush linear HDR panels to a 3.5 asymptote.
   assert.ok(!scOwner.includes("1.5 + 2.0 * (excess / (excess + 2.0))"), "SHaRC birth must not crush emissive area panels to 3.5 asymptote");
   assert.ok(!GI_SURFACE_CACHE_LOOKUP_WGSL.includes("1.5 + (2.0 * d) / max(2.0 - d"), "SHaRC directional lookup must not carry hacky lossy emissive inverse");
+});
+
+test("R4.01 authored Beckmann rejection envelope and exact lobe/unknown support",()=>{
+  // Ratio of Beckmann and GGX D when both use identical physical alpha.
+  // The maximum is at x=1, not a sampled empirical ceiling.
+  const peak=4/Math.E;
+  for(const x of [0,1e-6,.001,.1,.5,1,1.000001,2,4,8,16,80]){
+    const ratio=Math.exp(-x)*(1+x)**2;
+    assert.ok(ratio<=peak*(1+1e-14));
+  }
+  assert.equal(Math.exp(-1)*4,peak);
+  const source=reflClassifyBinHistWgsl();
+  assert.ok(source.includes("refl_independent_sample"));
+  assert.ok(source.includes("if(sample_valid)"));
+  assert.ok(!source.includes("kind==2u && used_aniso"));
+  const env=opaqueDeferredEnvGiWgsl({
+    physicalSun:true,sunShadows:true,clouds:false,bendSss:false,
+    globalIllumination:true,reflections:"base-coat",ambientOcclusion:"vbao",
+    localLighting:"direct",lightingTerms:true
+  },"",true);
+  assert.ok(env.includes("deferred_secondary_qualified"));
+  assert.ok(env.includes("refl_primary_meta_lobe(pm)!=target_lobe"));
+  assert.ok(!env.includes("base_eff_conf = eff_conf"));
+});
+
+test("R4.06 primary and secondary actual provenance decisions are independent",()=>{
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("refl_temporal_same_source"));
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("refl_primary_meta_lobe(pm)!=curr_lobe"));
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("hist_age=min(hist_age,refl_secondary_meta_age(pm))"));
+  assert.ok(!SSSR_TEMPORAL_WGSL.includes("let prev_stat_s"));
+  assert.ok(!SSSR_TEMPORAL_WGSL.includes("let clamped_cur = min"));
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("refl_primary_history_meta_word"));
 });

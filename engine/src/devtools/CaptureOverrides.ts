@@ -100,6 +100,9 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m4-full-rate-res",
   "revert.m4-roughness-c1",
   "revert.m4-64bin-compact",
+  "revert.r4-hit-visibility-reuse",
+  "revert.r4-secondary-batch-plan",
+  "revert.r4-mirror-continuation",
   "revert.m4-atrous-clearcoat",
   "revert.m4-history-nearest",
   "revert.m4-fast-bilinear",
@@ -126,7 +129,10 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m6-r5-motion-reproj",
   // M6 cross-module upstream fixes (M3 off-frustum local light ScreenProbe flush guard; M4 clearcoat secondary tile overflow fallback + fast-sweep bilinear)
   "revert.m3-gi-offfrustum-light",
-  "revert.m4-clearcoat-overflow-fallback"
+  "revert.m4-clearcoat-overflow-fallback",
+  "revert.r5-tangent-certificate",
+  "revert.r5-receiver-coarse",
+  "revert.r5-receiver-direct"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

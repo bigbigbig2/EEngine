@@ -1,4 +1,8 @@
+import { GI_RECEIVER_CURRENT_BODY_WGSL, GI_RECEIVER_CURRENT_GEOMETRY_WGSL } from "./gi_receiver_current.js";
+import { GI_RECEIVER_ATLAS_ADDRESS_WGSL } from "./gi_receiver_atlas.js";
+import { giTransportDirtyWgsl } from "./gi_transport_dirty.js";
 import {giInlineShadowAlphaReplayWgsl} from "./gi_inline_shadow_alpha.js";
+import { giTangentClearanceWgsl } from "./gi_tangent_clearance.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import type { GlobalIlluminationProfile } from "../../render/gi/GlobalIlluminationSettings.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
@@ -229,27 +233,15 @@ export function giScreenProbeGrid(internalWidth: number, internalHeight: number)
   return { width, height, count: width * height };
 }
 
-/** Pixel-level edge-preserving resolve divisor:
- *  - `quality` always uses `div = 2`;
- *  - `performance` uses `div = 2` on sub-native internal grids (`<= 1.1M` px, e.g. 0.67x 1286x723 -> 643x362,
- *    eliminating cascading 6x6 output-pixel blocky bleed while staying <= 35 MiB VRAM), and `div = 4` on
- *    full >= 1080p native grids (`480x270`) to stay strictly within the <= 36 MiB 4 GB budget. */
+/** Fixed finest receiver lattice. Work selection is geometric and local, not
+ * a discontinuous viewport-area threshold. Qualified 4x4 interior tiles reuse
+ * one history receiver; actual edges and unavailable coarse data resolve fine. */
 export function giPixelDenoiseDiv(
-  profile: GlobalIlluminationProfile,
-  internalWidth?: number,
-  internalHeight?: number
+  _profile: GlobalIlluminationProfile,
+  _internalWidth?: number,
+  _internalHeight?: number
 ): number {
-  if (profile === "quality") {
-    return 2;
-  }
-  if (
-    internalWidth !== undefined &&
-    internalHeight !== undefined &&
-    internalWidth * internalHeight <= 1_100_000
-  ) {
-    return 2;
-  }
-  return 4;
+  return 2;
 }
 
 export function giPixelDenoiseGrid(
@@ -370,7 +362,7 @@ struct GiScreenProbeQueueItem {
   point: vec3f,         // worldOrigin (miss) or hitWorldPos (screen hit)
   rayIndex: u32,
   vector: vec3f,        // rayDir (miss) or hitNormal (screen hit)
-  flags: u32,           // missReason (1/2/3) for miss, bitcast<u32>(hitDist) for screen hit
+  flags: u32,           // miss raw/final/steps/selfAdvance bytes, or exact bitcast<u32>(hitDist) for screen hit
 }
 
 // USGRF Pillar 2: camera pre-exposure scale replaces fixed 1024x multiplier (recovers 65504/E_pre outdoor headroom
@@ -1703,6 +1695,7 @@ ${useWorldGuiding ? `
       );
       var startT = 0.0;
       var acceptScreenHit = hit.hit;
+      var finalReason = hit.missReason;
       if acceptScreenHit {
         let uv = (vec2f(hit.hitPixel) + vec2f(0.5)) / vec2f(gi_probe_params.dims.xy);
         hitWorld = gi_screen_unproject(uv, hit.hitZ, gi_cam.view_projection_matrix_inverse);
@@ -1720,6 +1713,7 @@ ${useWorldGuiding ? `
         // and hand off to exact triangle traversal in Merged-CWBVH-8.
         if cwbvh8Active && dot(hitNormal, rayDir) >= -0.05 {
           acceptScreenHit = false;
+          finalReason = 9u;
         }
         // M3 dynamic screen-hit bypass: moving Plane-2 meshes fail static PrevLit depth reprojection and are
         // STATE_VOID in SHaRC (otherwise dropping all on-screen dynamic bounce as UNKNOWN). Hand hits on active
@@ -1732,6 +1726,7 @@ ${useWorldGuiding ? `
             if hDynW < arrayLength(&gi_phys_dynamic_mask) &&
                (gi_phys_dynamic_mask[hDynW] & (1u << (hitPhysSlot & 31u))) != 0u {
               acceptScreenHit = false;
+              finalReason = 10u;
             }
           }
         }
@@ -1756,7 +1751,7 @@ ${useWorldGuiding ? `
           let clearSafeOrigin = hit.safeWorldOrigin + n * max(0.0, clearBias - handoffNormalDist);
           safeOrigin = select(geom.positionDepth.xyz + n * minBias + rayDir * 0.025, clearSafeOrigin, screenAdvanced);
         }
-        missReason = hit.missReason;
+        missReason = hit.missReason | (finalReason << 8u) | (hit.steps << 16u) | (hit.selfAdvance << 24u);
         startT = min(length(safeOrigin - geom.positionDepth.xyz), GI_OCT_DIST_MAX_HIT);
         isMiss = true;
       }
@@ -1863,7 +1858,13 @@ fn gi_screen_probe_sort_misses(
  * 2 bind groups, 14 storage buffers (<= 16), 3.5 KiB LDS (<= 16 KiB). Traces closest-hit opaque/alpha triangles
  * at cm-scale bias (zero 5 cm thin-wall/louver leak) and evaluates exact CWBVH-8 sun shadows + material surfaceMeta
  * for dynamic instances (deleting hardcoded amb.diffuse * 0.35 fake fill). */
-export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null): string {
+/** Audit-only high-word receipt (ordinary shader generation does not include
+ * any counter operations). High 14 bits are reserved only in the oracle
+ * variant; low 18 preserve kind and <=65535 actual material slot. */
+export function decodeGiWorldTraversalAudit(word:number) {
+  return {kind:word&3,materialSlot:(word>>>2)&65535,calls:(word>>>18)&31,reasons:(word>>>23)&31,cached:word>>>28};
+}
+export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null,audit=false): string {
   return /* wgsl */ `
 ${SHARED_STRUCTS_WGSL}
 ${giDynamicBounceMathWgsl()}
@@ -1885,8 +1886,9 @@ struct GiScreenProbeWorldSun {
 @group(0) @binding(3) var<storage, read> gi_dynamic_mask: array<u32>;
 @group(0) @binding(4) var<uniform> gi_probe_world_sun: GiScreenProbeWorldSun;
 
-${replay===null?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true }):giCwbvh8RefractTraceCore8InlineWgsl(64,1)}
+${replay===null?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, needOrigTriIdentity: true, allowAnyHit: true }):giCwbvh8RefractTraceCore8InlineWgsl(64,1)}
 ${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,4)}
+${giTangentClearanceWgsl(replay!==null)}
 
 @compute @workgroup_size(64)
 fn gi_screen_probe_world_trace_cwbvh8(
@@ -1899,6 +1901,10 @@ fn gi_screen_probe_world_trace_cwbvh8(
     return;
   }
   let item = gi_probe_ray_queue[workIndex];
+  ${audit?`let auditPrior=${replay===true?'gi_probe_cwbvh_hits[workIndex].info.x':'0u'};
+  var auditCalls=(auditPrior>>18u)&31u;
+  var auditReasons=(auditPrior>>23u)&31u;
+  var auditCached=auditPrior>>28u;`:''}
   let opaqueRayMask = ${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u;
   var curRayMask = opaqueRayMask | ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u;
   var out: GiScreenProbeCwbvhHit;
@@ -1911,7 +1917,8 @@ fn gi_screen_probe_world_trace_cwbvh8(
   //   colored-glass transmission tint when crossing a Transparent dielectric, zero cost on opaque scenes);
   // static hits: optional thin-wall T-junction guard, then break;
   // dynamic hits: optional sun shadow ray + 1-bounce cosine-weighted indirect continuation ray.
-  let revertEnergyProbeTrace = (bitcast<u32>(gi_probe_world_sun.sunDirection.w) & 1u) != 0u;
+  let worldTraceFlags = bitcast<u32>(gi_probe_world_sun.sunDirection.w);
+  let revertEnergyProbeTrace = (worldTraceFlags & 1u) != 0u;
   var curRo = item.point;
   var curRd = item.vector;
   var curTMax = 512.0;
@@ -1927,6 +1934,12 @@ fn gi_screen_probe_world_trace_cwbvh8(
   var savedS = ${GI_SURFACE_CACHE_S0};
   for (var step = 0u; step < 4u; step++) {
     let curTMin = select(0.004, 0.0005, stepIsWallCheck);
+    ${audit?`let wasCached=${replay===true?'(replay_journal[id.x*REPLAY_STRIDE].y&(1u<<step))!=0u':'false'};
+    if wasCached {auditCached=min(auditCached+1u,15u);}else{
+      auditCalls=min(auditCalls+1u,31u);
+      let reason=select(select(8u,16u,dynPhase==2u),4u,stepIsWallCheck);
+      auditReasons|=select(reason,select(2u,1u,step==0u),primaryPhase);
+    }`:''}
     ${replay===null?`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);`:`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,curRayMask,isAnyHit,isAnyHit,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
     // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
     if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
@@ -2019,12 +2032,20 @@ fn gi_screen_probe_world_trace_cwbvh8(
           let tanToCenter = toCenter - dot(toCenter, hitN) * hitN;
           let tanLen = length(tanToCenter);
           if lod < 2u && tanLen > max(0.015, s * 0.04) {
+            let tangentOrigin = hitP + hitN * 0.012;
+            let tangentDirection = tanToCenter / tanLen;
+            if (worldTraceFlags & 16u) == 0u && glassOffsetT == 0.0 && gi_tangent_clear_certificate(hit,tangentOrigin,tangentDirection,tanLen) {
+              // Private receipt: w stays zero, so the static shading path uses
+              // the unchanged hitP; y is ignored unless w marks a real shift.
+              out.surf.y = 0x52353035u;
+              break;
+            }
             stepIsWallCheck = true;
             savedHitP = hitP;
             savedHitN = hitN;
             savedS = s;
-            curRo = hitP + hitN * 0.012;
-            curRd = tanToCenter / tanLen;
+            curRo = tangentOrigin;
+            curRd = tangentDirection;
             curTMax = tanLen;
             curRayMask = opaqueRayMask;
             // Any-hit short-circuits on the first thin-wall triangle inside tanLen (~2x faster than full closest-hit);
@@ -2086,6 +2107,8 @@ fn gi_screen_probe_world_trace_cwbvh8(
       break;
     }
   }
+  ${audit?`if out.info.x>=0x40000u {auditCalls=31u;} // receipt overflow is a hard oracle failure
+  out.info.x=(out.info.x&0x3ffffu)|(auditCalls<<18u)|(auditReasons<<23u)|(auditCached<<28u);`:''}
   gi_probe_cwbvh_hits[workIndex] = out;
   ${replay===null?"":"if !waiting { replay_end(id.x); }"}
 }
@@ -2190,7 +2213,12 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
       let dLocalLo = (dynAlbedos.directBounce / GI_SURFACE_CACHE_PI) * gi_dyn_eval_local_irradiance(hitP, hitN, dynSeed);
       let indKind = (ch.surf.w >> 1u) & 3u;
       var dIndLo = vec3f(0.0);
-      if indKind == 1u {
+      // A positive bounce requires actual support for this sampled direction.
+      // A missing/unfinished hit cannot be replaced by hemispherical irradiance;
+      // direct and emissive alone are only a partial sample in that case.
+      if !any(dynAlbedos.bounce > vec3f(0.0)) {
+        dIndLo = vec3f(0.0);
+      } else if indKind == 1u {
         let indT = unpack2x16float(ch.surf.w >> 16u).x;
         let indN = gi_probe_oct_decode(unpack2x16snorm(ch.info.w));
         let wInd = gi_dyn_cosine_sample(hitN, dynSeed);
@@ -2202,15 +2230,13 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
         if indRad.ready {
           dIndLo = dynAlbedos.bounce * max(indRad.Lo, vec3f(0.0));
         } else {
-          let amb = gi_world_irradiance(indP, indN);
-          dIndLo = select(vec3f(0.0), dynAlbedos.bounce * max(amb.diffuse, vec3f(0.0)), amb.ready);
+          gi_probe_ray_samples[item.rayIndex]=gi_probe_pack_unknown_sample();return;
         }
       } else if indKind == 3u {
         let wInd = gi_dyn_cosine_sample(hitN, dynSeed);
         dIndLo = dynAlbedos.bounce * max(gi_environment(hitP, wInd), vec3f(0.0));
       } else {
-        let amb = gi_world_irradiance(hitP, hitN);
-        dIndLo = select(vec3f(0.0), dynAlbedos.bounce * max(amb.diffuse, vec3f(0.0)), amb.ready);
+        gi_probe_ray_samples[item.rayIndex]=gi_probe_pack_unknown_sample();return;
       }
       sampleLo = dEmissive + dSunLo + dLocalLo + dIndLo;
     } else {
@@ -2218,10 +2244,7 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
       if rad.ready {
         sampleLo = rad.Lo;
       } else {
-        let amb = gi_world_irradiance(hitP, hitN);
-        if amb.ready {
-          sampleLo = max(amb.diffuse, vec3f(0.0)) * 0.35;
-        }
+        gi_probe_ray_samples[item.rayIndex]=gi_probe_pack_unknown_sample();return;
       }
     }
     gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
@@ -2348,6 +2371,8 @@ ${SHARED_STRUCTS_WGSL}
 @group(0) @binding(4) var gi_prev_lit_hdr: texture_2d<f32>;
 @group(0) @binding(5) var gi_prev_lit_depth: texture_2d<f32>;
 @group(0) @binding(6) var<storage, read> gi_probe_geometry: array<GiScreenProbeGeometry>;
+@group(0) @binding(7) var<storage,read> gi_transport_boxes:array<u32>;
+${giTransportDirtyWgsl("gi_transport_boxes")}
 
 fn gi_lumen_soft_knee(rgb_in: vec3f) -> vec3f {
   var rgb = max(rgb_in, vec3f(0.0));
@@ -2392,7 +2417,9 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
 
   var fallbackPrevLit = vec3f(0.0);
   var hasFallbackPrevLit = false;
-  let hasPrevLit = frontFacingHit && gi_probe_params.prevDims.z != 0u && gi_probe_params.flags.x == 0u && gi_probe_params.flags.y != 1u;
+  let dirtyCount=u32(gi_probe_params.exposureScale.z);
+  let changedSource=gi_transport_dirty_receiver(item.point,gi_surface_cache_world.sunDirection.xyz,dirtyCount);
+  let hasPrevLit = frontFacingHit && !changedSource && gi_probe_params.prevDims.z != 0u && gi_probe_params.flags.x == 0u && gi_probe_params.flags.y != 1u;
   if hasPrevLit {
     let prevClip = gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0);
     if prevClip.w > 0.05 {
@@ -2520,6 +2547,10 @@ ${sharedStructsWgsl(octSize)}
 @group(0) @binding(8) var gi_cur_age: texture_storage_2d<r32uint, write>;
 @group(0) @binding(9) var<storage, read> gi_oct_sky_prev: array<u32>;
 @group(0) @binding(10) var<storage, read_write> gi_oct_sky_cur: array<u32>;
+@group(0) @binding(11) var<storage,read> gi_transport_boxes:array<u32>;
+struct GiTransportWorld { sunDirection:vec4f, sunIrradiance:vec4f, referenceCamera:vec4f }
+@group(0) @binding(12) var<uniform> gi_transport_world:GiTransportWorld;
+${giTransportDirtyWgsl("gi_transport_boxes")}
 
 var<workgroup> wg_new_rad: array<vec3f, ${totalCells}>;
 var<workgroup> wg_new_sky_dir: array<vec3f, ${totalCells}>;
@@ -2665,7 +2696,9 @@ fn gi_screen_probe_oct_temporal(
   let curSubRaw = u32(max(i32(round(geom.normalValid.w)) - 1, 0));
   let isDynProbe = probeValid && (curSubRaw & 256u) != 0u;
   let lightingResponseStage = gi_probe_params.flags.y;
-  let resetHistory = gi_probe_params.flags.x != 0u || lightingResponseStage == 3u;
+  let dirtyCount=u32(gi_probe_params.exposureScale.z);
+  let changedReceiver=probeValid && gi_transport_dirty_receiver(geom.positionDepth.xyz,gi_transport_world.sunDirection.xyz,dirtyCount);
+  let resetHistory = gi_probe_params.flags.x != 0u || lightingResponseStage == 3u || changedReceiver;
   let lightingResponse = lightingResponseStage != 0u;
   let maxHistory = f32(max(gi_probe_params.flags.w, 1u));
 
@@ -2871,7 +2904,24 @@ fn gi_screen_probe_oct_temporal(
     var prevNearVis = 1.0;
     var prevDist = GI_OCT_DIST_UNKNOWN;
     let prevGridX = max(gi_probe_params.prevDims.x, 1u);
-    if wg_prev_valid[pSlot] != 0u {
+    // The history bin stores a directional distribution, not an exact center ray. Enclose
+    // its entire current/neighbor support and conservative previous reprojection displacement.
+    var affectedOct=false;
+    if dirtyCount>0u {
+      var cosHalf=1.0;
+      let cellSpan=3.0/f32(GI_OCT_SIZE);
+      for(var cy=-1;cy<=1;cy+=2) { for(var cx=-1;cx<=1;cx+=2) {
+        let corner=clamp(cellE+vec2f(f32(cx),f32(cy))*cellSpan,vec2f(-1.0),vec2f(1.0));
+        cosHalf=min(cosHalf,dot(worldDir,normalize(curBasis*gi_hemi_oct_decode(corner))));
+      } }
+      // Old receiver may be a nearby reprojected point; acceptance admits up to 25% depth
+      // difference and one adjacent probe. Expand evidence support rather than testing a line.
+      // Previous accepted normal can differ by acos(0.75); grow the angular support.
+      let cosExpanded=select(cosHalf*0.75-sqrt(max(1.0-cosHalf*cosHalf,0.0))*sqrt(1.0-0.75*0.75),-1.0,cosHalf<=-0.75);
+      affectedOct=gi_transport_dirty_cone(geom.positionDepth.xyz,worldDir,cosExpanded,dirtyCount,
+        0.25+geom.positionDepth.w*0.35);
+    }
+    if wg_prev_valid[pSlot] != 0u && !affectedOct {
       let octMax = i32(GI_OCT_SIZE) - 1;
       var accRad = vec3f(0.0);
       var accSky = 0.0;
@@ -3186,7 +3236,7 @@ var<workgroup> wg_sh_r: array<vec4f, ${totalCells}>;
 var<workgroup> wg_sh_g: array<vec4f, ${totalCells}>;
 var<workgroup> wg_sh_b: array<vec4f, ${totalCells}>;
 var<workgroup> wg_aux: array<vec2f, ${totalCells}>; // x=skyWeightedOmega, y=validOmega
-var<workgroup> wg_mom: array<vec3f, ${totalCells}>; // valid hemisphere vector moment sum
+var<workgroup> wg_direction_count: array<u32, ${totalCells}>; // exact actual directional support, including black
 
 struct GiOctCellAux {
   skyDir: vec3f,
@@ -3357,13 +3407,12 @@ fn gi_screen_probe_oct_spatial_sh(
   wg_sh_g[flatCell] = vec4f(0.0);
   wg_sh_b[flatCell] = vec4f(0.0);
   wg_aux[flatCell] = vec2f(0.0);
-  wg_mom[flatCell] = vec3f(0.0);
+  wg_direction_count[flatCell] = 0u;
 
   let curScale = gi_probe_scale_cur(gi_probe_params.exposureScale);
   let invCurScale = 1.0 / curScale;
   let octOutCoord = probeCoord * i32(GI_OCT_SIZE) + vec2i(localId.xy);
   var octOutVal = vec4f(0.0, 0.0, 0.0, GI_OCT_DIST_UNKNOWN);
-  var octCellHasVal = false;
   var myEnvRad = vec3f(0.0);
   var myEnvDir = vec3f(0.0);
   var myEnvOmega = 0.0;
@@ -3708,7 +3757,6 @@ fn gi_screen_probe_oct_spatial_sh(
       // USGRF Pillar 2: octFiltered.rgb = pure finite-distance local bounce (E_pre scaled),
       // octFiltered.a = smooth directional sky visibility V_oct_sky in [0, 1].
       octOutVal = vec4f(clamp(cellRad, vec3f(0.0), vec3f(65000.0)), cellSky);
-      octCellHasVal = true;
       var envRad = vec3f(0.0);
       if cellSky > 1.0e-4 {
         let cellSkyDir = select(
@@ -3729,69 +3777,10 @@ fn gi_screen_probe_oct_spatial_sh(
       wg_sh_g[flatCell] = vec4f(cellRad.g * dOmega, cellRad.g * worldMom);
       wg_sh_b[flatCell] = vec4f(cellRad.b * dOmega, cellRad.b * worldMom);
       wg_aux[flatCell] = vec2f(cellSky * dOmega, dOmega);
-      wg_mom[flatCell] = worldMom;
+      wg_direction_count[flatCell] = 1u;
     }
   }
   workgroupBarrier();
-${
-  octSize === 8
-    ? `  // M3 fast-pan directional coverage (0 texture loads, 0 B extra LDS, 0 static sharpness loss):
-  // When an 8x8 fine cell is still untraced after 3x3 reuse (freshly revealed walls at age 1..5 on
-  // performance 8 spp), fill it from valid sibling fine cells in its OWN 2x2 coarse directional block
-  // instead of falling back to the entire hemisphere's isotropic meanLoc (which caused 120-180 px clouds).
-  var hasBlockFill = false;
-  var blockFillRad = vec3f(0.0);
-  var blockFillSky = 0.0;
-  if probeValid && !octCellHasVal && (gi_probe_params.prevDims.w & 1024u) == 0u {
-    let bOx = localId.x & 6u;
-    let bOy = localId.y & 6u;
-    var blkRad = vec3f(0.0);
-    var blkSky = 0.0;
-    var blkOm = 0.0;
-    for (var sy = 0u; sy < 2u; sy++) {
-      for (var sx = 0u; sx < 2u; sx++) {
-        let sib = pBaseCell + (bOy + sy) * 8u + (bOx + sx);
-        let sOm = wg_aux[sib].y;
-        if sOm > 1e-5 {
-          blkRad += vec3f(wg_sh_r[sib].x, wg_sh_g[sib].x, wg_sh_b[sib].x);
-          blkSky += wg_aux[sib].x;
-          blkOm += sOm;
-        }
-      }
-    }
-    if blkOm > 1e-5 {
-      let invBlk = 1.0 / blkOm;
-      blockFillRad = blkRad * invBlk;
-      blockFillSky = clamp(blkSky * invBlk, 0.0, 1.0);
-      hasBlockFill = true;
-    }
-  }
-  workgroupBarrier();
-  if hasBlockFill {
-    let cellE_f = ((vec2f(localId.xy) + vec2f(0.5)) / f32(GI_OCT_SIZE)) * 2.0 - vec2f(1.0);
-    let localDir_f = gi_hemi_oct_decode(cellE_f);
-    let cN_f = cGeom.normalValid.xyz;
-    let dCenter_f = normalize(wg_nbr_t[pBase9] * localDir_f.x + wg_nbr_b[pBase9] * localDir_f.y + cN_f * localDir_f.z);
-    let cellMom_f = GI_OCT8_CELL_MOMENTS[cellLid];
-    let dOmega_f = cellMom_f.w;
-    let worldMom_f = wg_nbr_t[pBase9] * cellMom_f.x + wg_nbr_b[pBase9] * cellMom_f.y + cN_f * cellMom_f.z;
-    octOutVal = vec4f(clamp(blockFillRad, vec3f(0.0), vec3f(65000.0)), blockFillSky);
-    octCellHasVal = true;
-    if blockFillSky > 1.0e-4 {
-      myEnvRad = max(gi_environment(cGeom.positionDepth.xyz, dCenter_f), vec3f(0.0)) * (blockFillSky * curScale);
-    }
-    myEnvDir = worldMom_f;
-    myEnvOmega = dOmega_f;
-    wg_sh_r[flatCell] = vec4f(blockFillRad.r * dOmega_f, blockFillRad.r * worldMom_f);
-    wg_sh_g[flatCell] = vec4f(blockFillRad.g * dOmega_f, blockFillRad.g * worldMom_f);
-    wg_sh_b[flatCell] = vec4f(blockFillRad.b * dOmega_f, blockFillRad.b * worldMom_f);
-    wg_aux[flatCell] = vec2f(blockFillSky * dOmega_f, dOmega_f);
-    wg_mom[flatCell] = worldMom_f;
-  }
-  workgroupBarrier();`
-    : ""
-}
-
   // Pass A tree reduction: zero extra VGPRs (64->1 or 16->1; high Turing register occupancy).
   for (var stride = ${reduceStart}u; stride > 0u; stride >>= 1u) {
     if cellLid < stride {
@@ -3799,7 +3788,7 @@ ${
       wg_sh_g[flatCell] += wg_sh_g[flatCell + stride];
       wg_sh_b[flatCell] += wg_sh_b[flatCell + stride];
       wg_aux[flatCell] += wg_aux[flatCell + stride];
-      wg_mom[flatCell] += wg_mom[flatCell + stride];
+      wg_direction_count[flatCell] += wg_direction_count[flatCell + stride];
     }
     workgroupBarrier();
   }
@@ -3807,12 +3796,6 @@ ${
   let coplanarNbrs = atomicLoad(&wg_coplanar_cnt[pSlot]);
   let hasProbeData = wg_center_hist[pSlot] > 0.0 || coplanarNbrs > 0u;
   if inBounds {
-    if probeValid && !octCellHasVal && wg_aux[pBaseCell].y > 1e-4 && hasProbeData {
-      let invMean = 1.0 / wg_aux[pBaseCell].y;
-      let meanRad = vec3f(wg_sh_r[pBaseCell].x, wg_sh_g[pBaseCell].x, wg_sh_b[pBaseCell].x) * invMean;
-      let meanSky = clamp(wg_aux[pBaseCell].x * invMean, 0.0, 1.0);
-      octOutVal = vec4f(clamp(meanRad, vec3f(0.0), vec3f(65000.0)), meanSky);
-    }
     textureStore(gi_out_oct, octOutCoord, octOutVal);
   }
 
@@ -3820,7 +3803,7 @@ ${
   let local_sh_g_sum = wg_sh_g[pBaseCell];
   let local_sh_b_sum = wg_sh_b[pBaseCell];
   let saved_aux = wg_aux[pBaseCell];
-  let saved_mom = wg_mom[pBaseCell];
+  let complete_direction_support = wg_direction_count[pBaseCell] == GI_OCT_CELLS;
   workgroupBarrier();
 
   wg_sh_r[flatCell] = vec4f(myEnvRad.r * myEnvOmega, myEnvRad.r * myEnvDir);
@@ -3855,55 +3838,21 @@ ${
       let hasCenterHist = wg_center_hist[pSlot] > 0.0;
       let effHist = select(0.5, wg_center_hist[pSlot], hasCenterHist);
       let isFreshIsolated = coplanarNbrs < 2u && effHist < 3.0;
-      let revertEnergy = (gi_probe_params.prevDims.w & 1024u) != 0u;
       let cN = cGeom.normalValid.xyz;
-      var sh_r: vec4f;
-      var sh_g: vec4f;
-      var sh_b: vec4f;
-      var env_r: vec4f;
-      var env_g: vec4f;
-      var env_b: vec4f;
-      var skyVis: f32;
-      var fbShR = local_sh_r_sum + env_sh_r_sum;
-      var fbShG = local_sh_g_sum + env_sh_g_sum;
-      var fbShB = local_sh_b_sum + env_sh_b_sum;
-      var fbNormScale = (6.28318530718 / max(omegaSum, 4.2)) * invCurScale;
-      if !revertEnergy {
-        // M3 analytical missing-solid-angle & cosine-moment completion:
-        // Completes (2*pi - omegaSum) and (pi*cN - saved_mom) with the probe's valid mean radiance so
-        // uniform cavities reconstruct to EXACT 1.0000 on curved spheres & corners regardless of missing cells
-        // (eliminating both effOmegaRad = max(omegaSum, 2.2/4.0) darkening and missing-cell dipole skew).
-        let invValidOmega = 1.0 / max(omegaSum, 1e-4);
-        let missingOmega = max(6.28318530718 - omegaSum, 0.0);
-        let missingMom = cN * 3.14159265359 - saved_mom;
-        let meanLoc = vec3f(local_sh_r_sum.x, local_sh_g_sum.x, local_sh_b_sum.x) * invValidOmega;
-        let meanEnv = vec3f(env_sh_r_sum.x, env_sh_g_sum.x, env_sh_b_sum.x) * invValidOmega;
-        let inv4Pi = 0.079577471546; // 1 / (4 * pi)
-        sh_r = (local_sh_r_sum + vec4f(meanLoc.r * missingOmega, meanLoc.r * missingMom)) * inv4Pi;
-        sh_g = (local_sh_g_sum + vec4f(meanLoc.g * missingOmega, meanLoc.g * missingMom)) * inv4Pi;
-        sh_b = (local_sh_b_sum + vec4f(meanLoc.b * missingOmega, meanLoc.b * missingMom)) * inv4Pi;
-        env_r = (env_sh_r_sum + vec4f(meanEnv.r * missingOmega, meanEnv.r * missingMom)) * inv4Pi;
-        env_g = (env_sh_g_sum + vec4f(meanEnv.g * missingOmega, meanEnv.g * missingMom)) * inv4Pi;
-        env_b = (env_sh_b_sum + vec4f(meanEnv.b * missingOmega, meanEnv.b * missingMom)) * inv4Pi;
-        skyVis = clamp(saved_aux.x * invValidOmega, 0.0, 1.0);
-        let meanTot = meanLoc + meanEnv;
-        fbShR = fbShR + vec4f(meanTot.r * missingOmega, meanTot.r * missingMom);
-        fbShG = fbShG + vec4f(meanTot.g * missingOmega, meanTot.g * missingMom);
-        fbShB = fbShB + vec4f(meanTot.b * missingOmega, meanTot.b * missingMom);
-        fbNormScale = invCurScale;
-      } else {
-        // Legacy pre-M3 path (revert.m3-gi-energy-conservation): capped renormalization.
-        let effOmegaRad = select(max(omegaSum, 2.2), max(omegaSum, 4.0), isFreshIsolated);
-        let effOmegaSky = select(max(omegaSum, 2.2), max(omegaSum, 4.0), isFreshIsolated);
-        let invOmega = 0.5 / effOmegaRad;
-        sh_r = local_sh_r_sum * invOmega;
-        sh_g = local_sh_g_sum * invOmega;
-        sh_b = local_sh_b_sum * invOmega;
-        env_r = env_sh_r_sum * invOmega;
-        env_g = env_sh_g_sum * invOmega;
-        env_b = env_sh_b_sum * invOmega;
-        skyVis = clamp(saved_aux.x / effOmegaSky, 0.0, 1.0);
-      }
+      let inv4Pi = 0.079577471546;
+      // Fixed hemisphere measure: missing bins remain unobserved, never receive
+      // the observed mean. Confidence and the exact oct sentinel preserve support.
+      let sh_r = local_sh_r_sum * inv4Pi;
+      let sh_g = local_sh_g_sum * inv4Pi;
+      let sh_b = local_sh_b_sum * inv4Pi;
+      let env_r = env_sh_r_sum * inv4Pi;
+      let env_g = env_sh_g_sum * inv4Pi;
+      let env_b = env_sh_b_sum * inv4Pi;
+      let skyVis = clamp(saved_aux.x / 6.28318530718, 0.0, 1.0);
+      let fbShR = local_sh_r_sum + env_sh_r_sum;
+      let fbShG = local_sh_g_sum + env_sh_g_sum;
+      let fbShB = local_sh_b_sum + env_sh_b_sum;
+      let fbNormScale = invCurScale;
       let nearCosDenom = near_aux.y;
       let probeNearVis = select(1.0, clamp(near_aux.x / nearCosDenom, 0.0, 1.0), nearCosDenom > 1e-4);
       let coverage = saturate(omegaSum / 6.28318530718);
@@ -3922,12 +3871,15 @@ ${
       if envShIdx + 1u < arrayLength(&gi_out_env_sh) {
         gi_out_env_sh[envShIdx] = gi_probe_pack_sh0(env_r, env_g);
         // Card H/M5 zero-VRAM transport: store V_probe_<0.35 in unused 4th scalar (reactivity slot).
-        gi_out_env_sh[envShIdx + 1u] = gi_probe_pack_sh1(env_b, skyVis, confidence, probeNearVis, histNorm);
+        let rawEnv = gi_probe_pack_sh1(env_b, skyVis, confidence, probeNearVis, histNorm);
+        // The raw env buffer high-half sign bit is private full-direction identity;
+        // all scalar consumers mask it, the low-half near visibility is unchanged.
+        gi_out_env_sh[envShIdx + 1u] = vec4u(rawEnv.xyz, rawEnv.w | select(0u, 0x80000000u, complete_direction_support));
       }
       textureStore(gi_out_meta, probeCoord, wg_center_meta[pSlot]);
       ${
         worldFeedback
-          ? `if !isFreshIsolated &&
+          ? `if complete_direction_support && !isFreshIsolated &&
         gi_probe_params.flags.x == 0u &&
         effHist >= 4.0 &&
         omegaSum >= 4.2 &&
@@ -3946,7 +3898,7 @@ ${
           // View-independent coplanarity, cell-footprint & thin-wall edge guard (prevents bright-side edge
           // probes adjacent to a depth barrier from polluting a straddling SHaRC cell across a 5 cm wall).
           let nearDepthBarrier = atomicLoad(&wg_barrier_cnt[pSlot]) > 0u;
-          let maxFbDist = select(0.85 * cellSize, 0.22 * cellSize, nearDepthBarrier && !revertEnergy);
+          let maxFbDist = select(0.85 * cellSize, 0.22 * cellSize, nearDepthBarrier);
           if dot(cellGeom.normal, cN) >= 0.80 &&
             abs(dot(deltaCell, cN)) <= 0.35 * cellSize &&
             dot(deltaCell, deltaCell) <= maxFbDist * maxFbDist {
@@ -4021,7 +3973,8 @@ fn gi_screen_probe_world_feedback(@builtin(global_invocation_id) id: vec3u) {
   let raw1 = textureLoad(gi_in_sh1, probeCoord, 0);
   let sc = unpack2x16float(raw1.z);
   let confidence = sc.y;
-  if confidence < 0.55 {
+  let supportIdx = centerIdx * 2u + 1u;
+  if supportIdx >= arrayLength(&gi_in_env_sh) || (gi_in_env_sh[supportIdx].w & 0x80000000u) == 0u || confidence < 0.55 {
     return;
   }
   let cPos = cGeom.positionDepth.xyz;
@@ -4248,7 +4201,7 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
   let cN = cGeom.normalValid.xyz;
   let cDepth = cMeta.b;
   let maxPlane = select(max(0.03, cDepth * 0.015), max(0.04, cDepth * 0.02), revertEnergySh);
-  let cRh = unpack2x16float(cRaw1.w);
+  let cRh = unpack2x16float(cRaw1.w & 0x7fffffffu);
   let maxHistory = f32(max(gi_probe_params.flags.w, 1u));
   let cAge = select(0.0, cRh.y * maxHistory, cHasOwn);
   let cNearVis = ${
@@ -4381,7 +4334,7 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
       let nr = vec4f(nrRaw.x, nrRaw.yzw + (0.5 * nrRaw.x) * dn);
       let ng = vec4f(ngRaw.x, ngRaw.yzw + (0.5 * ngRaw.x) * dn);
       let nb = vec4f(nbRaw.x, nbRaw.yzw + (0.5 * nbRaw.x) * dn);
-      let nRh = unpack2x16float(r1.w);
+      let nRh = unpack2x16float(r1.w & 0x7fffffffu);
       let nAge = nRh.y * maxHistory;
       // Prefer already-converged coplanar peers when filling freshly disoccluded walls,
       // and shield converged walls from noisy age-1 whipped border probes.
@@ -4607,6 +4560,7 @@ export function giEdgeStabilizeWgsl(): string {
 ${GI_VIEW_GBUF_READER_WGSL}
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 ${SHARED_STRUCTS_WGSL}
+${GI_RECEIVER_ATLAS_ADDRESS_WGSL}
 
 struct GiPixelDenoiseParams {
   dims: vec4u,       // x=internalW, y=internalH, z=probeW, w=probeH
@@ -4628,11 +4582,20 @@ struct GiPixelDenoiseParams {
 @group(2) @binding(8) var gi_out_sh0: texture_storage_2d<rgba32uint, write>;
 @group(2) @binding(9) var gi_out_sh1: texture_storage_2d<rgba32uint, write>;
 @group(2) @binding(10) var gi_out_meta: texture_storage_2d<rgba16float, write>;
+@group(2) @binding(12) var<storage, read_write> gi_receiver_counter: array<atomic<u32>>;
+@group(2) @binding(11) var<storage,read> gi_transport_boxes:array<u32>;
+${giTransportDirtyWgsl("gi_transport_boxes")}
 
 // 256 threads * (16 + 16 + 8) B = 10,240 B + 4x4 probe tile cache (16 * 80 B = 1,280 B) = 11,520 B <= 16 KiB Core.
 var<workgroup> wg_sh0: array<vec4u, 256>;
 var<workgroup> wg_sh1: array<vec4u, 256>;
 var<workgroup> wg_meta: array<vec2u, 256>;
+var<workgroup> wg_coarse_part: array<u32,256>;
+var<workgroup> wg_coarse_seed: array<u32,64>;
+var<workgroup> wg_receiver_kind: array<u32,256>;
+var<workgroup> wg_receiver_directory: array<u32,64>;
+var<workgroup> wg_receiver_rank_cursor:u32;
+var<workgroup> wg_receiver_owner: array<u32,256>;
 var<workgroup> wg_p_meta: array<vec4f, 16>;
 var<workgroup> wg_p_sh0: array<vec4u, 16>;
 var<workgroup> wg_p_sh1: array<vec4u, 16>;
@@ -4646,28 +4609,7 @@ fn gi_edge_axis(n: vec3f) -> u32 {
   return select(5u, 4u, n.z >= 0.0);
 }
 
-fn gi_px_probe_full_px(probeTile: vec2i, pm: vec4f, tileU: u32, ext: vec2u) -> vec2f {
-  let subCode = u32(max(i32(round(pm.a)) - 1, 0));
-  let subPx = vec2u(subCode & 15u, (subCode >> 4u) & 15u);
-  let pPx = min(vec2u(max(probeTile, vec2i(0))) * tileU + subPx, max(ext, vec2u(1u)) - vec2u(1u));
-  return vec2f(pPx) + vec2f(0.5);
-}
-
-fn gi_px_reconstruct_probe_world_pos(pFullCenter: vec2f, pViewDepth: f32, ext: vec2u) -> vec3f {
-  let uv = pFullCenter / max(vec2f(ext), vec2f(1.0));
-  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-  let h = gi_view_camera.projection_matrix_inverse * vec4f(ndc, 0.5, 1.0);
-  let scale = pViewDepth / max(-h.z, 1e-6);
-  let viewPos = vec3f(h.x * scale, h.y * scale, -pViewDepth);
-  return (gi_view_camera.view_matrix_inverse * vec4f(viewPos, 1.0)).xyz;
-}
-
-fn gi_px_depth_to_revz(viewDepth: f32) -> f32 {
-  let cz = -gi_view_camera.projection_matrix[2].z * viewDepth + gi_view_camera.projection_matrix[3].z;
-  let cw = -gi_view_camera.projection_matrix[2].w * viewDepth + gi_view_camera.projection_matrix[3].w;
-  return cz / max(cw, 1.0e-6);
-}
-
+${GI_RECEIVER_CURRENT_GEOMETRY_WGSL}
 @compute @workgroup_size(16, 16)
 fn gi_edge_stabilize(
   @builtin(workgroup_id) wgId: vec3u,
@@ -4727,13 +4669,121 @@ fn gi_edge_stabilize(
   wg_sh1[lid] = vec4u(0u);
   wg_meta[lid] = vec2u(0u);
 
+  // Divide 6x6 full-pixel halo certification across the four logical ﬁne
+  // receivers. A single thin object, sky sample, plane discontinuity, dynamic
+  // owner or missing prior history invalidates the entire coarse tile.
+  let localCoarse = localId.xy & vec2u(0xfffffffeu);
+  let leader = localCoarse.y * 16u + localCoarse.x;
+  let coarseSlot = (localCoarse.y >> 1u) * 8u + (localCoarse.x >> 1u);
+  let coarseCoord = outCoord - vec2i(localId.xy & vec2u(1u));
+  let coarseBase = coarseCoord * 2;
+  var canCoarse = inBounds && div==2u && gi_px_params.flags.x==0u && gi_px_params.flags.y==0u && (gi_px_params.prevGrid.w&4u)!=0u && (gi_px_params.prevGrid.w&16u)==0u &&
+    all(coarseBase>=vec2i(1)) && all(coarseBase+vec2i(4)<vec2i(ext)) &&
+    all(coarseCoord+vec2i(1)<pxGridI) &&
+    all(gi_px_params.prevGrid.xy==pxGrid);
+  if canCoarse && lid==leader {
+    let oldM=gi_receiver_load_meta(gi_prev_out_sh0,gi_prev_out_meta,gi_px_params.prevGrid.xy,coarseCoord);
+    let oldH=unpack2x16float(gi_receiver_load_sh1(gi_prev_out_sh0,gi_prev_out_sh1,gi_prev_out_meta,gi_px_params.prevGrid.xy,coarseCoord).w).y*maxHist;
+    canCoarse=oldM.a>0.0 && oldH>=6.0;
+  }
+  if canCoarse && lid==leader {
+    // Coplanarity alone says nothing about incident radiance. Until an
+    // interval estimator is proven, coarse only when all potentially consumed
+    // current SH tuples (including their actual sky and normal transport) agree.
+    // A witness on the same actual receiver plane guarantees every fine cell
+    // retains a positive supported sample without relying on missing-data fill.
+    let firstTile=vec2u(coarseBase)/tileU;
+    let lastTile=vec2u(coarseBase+vec2i(3))/tileU;
+    canCoarse=all(firstTile==lastTile);
+    let center=vec2i(firstTile);
+    let baseMeta=textureLoad(gi_probe_meta,center,0);
+    let base0=textureLoad(gi_probe_sh0,center,0);
+    let base1=textureLoad(gi_probe_sh1,center,0);
+    let referenceWinner=gi_view_read_winner(vec2u(coarseBase));
+    var witness=false;
+    for(var dy=-1;dy<=1;dy++) {
+      for(var dx=-1;dx<=1;dx++) {
+        let at=center+vec2i(dx,dy);
+        if !canCoarse || any(at<vec2i(0)) || any(at>=probeGrid) { canCoarse=false; continue; }
+        let pm=textureLoad(gi_probe_meta,at,0);
+        let raw0=textureLoad(gi_probe_sh0,at,0);
+        let raw1=textureLoad(gi_probe_sh1,at,0);
+        if !(pm.a>0.0&&pm.b>0.0&&unpack2x16float(raw1.z).y>1e-4) || any(raw0!=base0) ||
+           any(raw1.xy!=base1.xy) || (raw1.z&65535u)!=(base1.z&65535u) || any(pm.xy!=baseMeta.xy) {
+          canCoarse=false; continue;
+        }
+        let probePx=vec2u(gi_px_probe_full_px(at,pm,tileU,ext));
+        let d0=abs(vec2f(probePx)-vec2f(coarseBase));
+        let d1=abs(vec2f(probePx)-vec2f(coarseBase+vec2i(3)));
+        if max(max(d0.x,d0.y),max(d1.x,d1.y))<=4.0 && all(gi_view_fast_key(probePx)==referenceWinner.key) {
+          let wp=gi_px_reconstruct_probe_world_pos(vec2f(probePx)+vec2f(0.5),pm.b,ext);
+          let dp=wp-referenceWinner.positionDepth.xyz;
+          if abs(dot(dp,referenceWinner.normalPlane.xyz))<=max(0.001,referenceWinner.positionDepth.w*0.0005) { witness=true; }
+        }
+      }
+    }
+    // No changing fine history may be discarded on initial coarsening. Already
+    // coarse omissions carry negative alpha and can continue the same route.
+    let prev0=gi_receiver_load_sh0(gi_prev_out_sh0,gi_prev_out_meta,gi_px_params.prevGrid.xy,coarseCoord);
+    let prev1=gi_receiver_load_sh1(gi_prev_out_sh0,gi_prev_out_sh1,gi_prev_out_meta,gi_px_params.prevGrid.xy,coarseCoord);
+    for(var k=1u;k<4u;k++) {
+      let at=coarseCoord+vec2i(i32(k&1u),i32(k>>1u));
+      let pm=gi_receiver_load_meta(gi_prev_out_sh0,gi_prev_out_meta,gi_px_params.prevGrid.xy,at);
+      let h0=gi_receiver_load_sh0(gi_prev_out_sh0,gi_prev_out_meta,gi_px_params.prevGrid.xy,at);
+      let h1=gi_receiver_load_sh1(gi_prev_out_sh0,gi_prev_out_sh1,gi_prev_out_meta,gi_px_params.prevGrid.xy,at);
+      if !(pm.a<0.0 || (pm.a>0.0 && all(h0==prev0) && all(h1.xyz==prev1.xyz))) { canCoarse=false; }
+    }
+    canCoarse=canCoarse&&witness;
+  }
+  if lid==leader { wg_coarse_seed[coarseSlot]=u32(canCoarse); }
+  workgroupBarrier();
+  canCoarse=canCoarse&&wg_coarse_seed[coarseSlot]!=0u;
+  var coarseSupportRadius=0.0;
+  if canCoarse {
+    let referenceWinner=gi_view_read_winner(vec2u(coarseBase));
+    let key=referenceWinner.key;
+    canCoarse=referenceWinner.positionDepth.w>0.0 && key.x>0u && key.x<0xff000000u && key.y!=0xffffffffu && !gi_view_is_dynamic_instance(key.x);
+    let parity=localId.xy & vec2u(1u);
+    for(var j=0u;j<9u;j++) {
+      if !canCoarse { break; }
+      let at=vec2u(coarseBase+vec2i(-1)+vec2i(parity+vec2u(j%3u,j/3u)*2u));
+      let tapKey=gi_view_fast_key(at);
+      let z=textureLoad(gi_view_depth,vec2i(at),0);
+      if any(tapKey!=key) || !(z>0.0&&z<=1.0) { canCoarse=false; break; }
+      let wp=deferred_reconstruct_position(at,ext,z,gi_view_camera.view_projection_matrix_inverse);
+      let dp=wp-referenceWinner.positionDepth.xyz;
+      let planeBound=0.012*length(dp)+max(1e-6,referenceWinner.positionDepth.w*0.000002);
+      if !gi_view_finite3(wp) || abs(dot(dp,referenceWinner.normalPlane.xyz))>planeBound { canCoarse=false; break; }
+      coarseSupportRadius=max(coarseSupportRadius,length(dp));
+    }
+  }
+  // All 36 actual 6x6 halo support positions contribute their maximum
+  // radius from the same reference winner. Invalid support is a separate
+  // sentinel, never a finite radius or a guessed local dirty domain.
+  wg_coarse_part[lid]=select(0xffffffffu,bitcast<u32>(coarseSupportRadius),canCoarse);
+  workgroupBarrier();
+  if lid==leader {
+    let fourMax=max(max(wg_coarse_part[leader],wg_coarse_part[leader+1u]),max(wg_coarse_part[leader+16u],wg_coarse_part[leader+17u]));
+    var qualified=fourMax!=0xffffffffu;
+    let dirtyCount=u32(gi_px_params.exposureScale.z);
+    if qualified&&dirtyCount>0u {
+      let referenceWinner=gi_view_read_winner(vec2u(coarseBase));
+      qualified=!gi_transport_dirty_receiver_support(referenceWinner.positionDepth.xyz,bitcast<f32>(fourMax),gi_surface_cache_world.sunDirection.xyz,dirtyCount);
+    }
+    wg_coarse_seed[coarseSlot]=u32(qualified);
+  }
+  workgroupBarrier();
+  let coarseQualified=wg_coarse_seed[coarseSlot]!=0u;
+  var coarseSkipped=false;
   var hasValidReceiver = false;
   var receiver: GiViewReceiver;
   var outOct = vec2f(0.0);
   var outViewDepth = 0.0;
+  var outReceiverCode = 0u;
+  var outFlatSupport = false;
 
+  let cellU=vec2u(outCoord);
   if inBounds {
-    let cellU = vec2u(outCoord);
     var skipSky = false;
     var flatCell = false;
 
@@ -4908,305 +4958,136 @@ fn gi_edge_stabilize(
       let preFilterRel = max(0.18, coplanarMaxRelS1);
       outOct = gi_probe_oct_encode(geoN);
       outViewDepth = viewDepth;
-
-      // Stage 1: C1 3x3 3D tangent-plane gather over 16x16 Screen Probes + quadratic-outlier-immune relief backup.
-      let tileF = f32(tileU);
-      let pCenter = clamp(vec2i(fullPx / tileU), vec2i(0), probeGrid - vec2i(1));
-      let revertEnergyEdge = (gi_px_params.prevGrid.w & 2u) != 0u;
-      let maxPlane = select(max(0.04, viewDepth * 0.013), max(0.06, viewDepth * 0.022), revertEnergyEdge);
-      let useMidDepthBarrier = gi_px_params.prevGrid.z != 0u && !revertEnergyEdge;
-      let curRevZ = select(0.0, gi_px_depth_to_revz(viewDepth), useMidDepthBarrier);
-      let pyr0Dims = select(vec2i(1), vec2i(textureDimensions(gi_depth_pyramid, 0)), useMidDepthBarrier);
-      let fullToPyr0 = vec2f(pyr0Dims) / max(vec2f(ext), vec2f(1.0));
-
-      var cur_r = vec4f(0.0);
-      var cur_g = vec4f(0.0);
-      var cur_b = vec4f(0.0);
-      var curSky = 0.0;
-      var curConf = 0.0;
-      var curHistNorm = 0.0;
-      var curW = 0.0;
-
-      var lumSum = 0.0;
-      var lumSqSum = 0.0;
-      var minTapL = 1e30;
-      var maxTapL = 0.0;
-      var statCnt = 0u;
-
-      var relDc = vec3f(0.0);
-      var relSky = 0.0;
-      var relConf = 0.0;
-      var relW = 0.0;
-
-      var rimDc = vec3f(0.0);
-      var rimSky = 0.0;
-      var rimConf = 0.0;
-      var rimW = 0.0;
-
-      let revertRooflineEdge = (gi_px_params.prevGrid.w & 8u) != 0u;
-      let tileReach = select(1.35, 1.32, revertEnergyEdge);
-      let invTileReach = 1.0 / (tileF * tileReach);
-      let invTileRel = 1.0 / (tileF * 1.95);
-      let invTileF = 1.0 / tileF;
-
-      for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-          let at = pCenter + vec2i(dx, dy);
-          if any(at < vec2i(0)) || any(at >= probeGrid) { continue; }
-          let lxy = at - wgProbeBase;
-          let inProbeLds = useProbeLds && all(lxy >= vec2i(0)) && all(lxy < vec2i(4));
-          var pm = vec4f(0.0);
-          var raw0 = vec4u(0u);
-          var raw1 = vec4u(0u);
-          var pFullCenter = vec2f(0.0);
-          var pWorldPos = vec3f(0.0);
-          var pN = vec3f(0.0, 1.0, 0.0);
-          var skyConf = vec2f(0.0);
-          var relD = 0.0;
-          var absDeltaPx = vec2f(0.0);
-          var wRelSpat = 0.0;
-          if inProbeLds {
-            let pSlot = u32(lxy.y) * 4u + u32(lxy.x);
-            pm = wg_p_meta[pSlot];
-            if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
-            relD = abs(pm.b - viewDepth) / max(viewDepth, 0.1);
-            if relD >= preFilterRel { continue; }
-            let posFx = wg_p_pos_fx[pSlot];
-            let normFy = wg_p_norm_fy[pSlot];
-            pFullCenter = vec2f(posFx.w, normFy.w);
-            absDeltaPx = abs(pFullCenter - fullCenter);
-            let dRel = absDeltaPx * invTileRel;
-            if any(dRel >= vec2f(1.0)) { continue; }
-            let tr2 = vec2f(1.0) - dRel;
-            let sr2 = tr2 * tr2 * (vec2f(3.0) - 2.0 * tr2);
-            wRelSpat = sr2.x * sr2.y;
-            raw0 = wg_p_sh0[pSlot];
-            raw1 = wg_p_sh1[pSlot];
-            skyConf = unpack2x16float(raw1.z);
-            pWorldPos = posFx.xyz;
-            pN = normFy.xyz;
-          } else {
-            pm = textureLoad(gi_probe_meta, at, 0);
-            if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
-            relD = abs(pm.b - viewDepth) / max(viewDepth, 0.1);
-            if relD >= preFilterRel { continue; }
-            pFullCenter = gi_px_probe_full_px(at, pm, tileU, ext);
-            absDeltaPx = abs(pFullCenter - fullCenter);
-            let dRel = absDeltaPx * invTileRel;
-            if any(dRel >= vec2f(1.0)) { continue; }
-            let tr2 = vec2f(1.0) - dRel;
-            let sr2 = tr2 * tr2 * (vec2f(3.0) - 2.0 * tr2);
-            wRelSpat = sr2.x * sr2.y;
-            raw1 = textureLoad(gi_probe_sh1, at, 0);
-            skyConf = unpack2x16float(raw1.z);
-            if skyConf.y <= 1e-4 { continue; }
-            raw0 = textureLoad(gi_probe_sh0, at, 0);
-            pN = gi_probe_oct_decode(pm.xy);
-            pWorldPos = gi_px_reconstruct_probe_world_pos(pFullCenter, pm.b, ext);
-          }
-          let nDot = dot(pN, geoN);
-          let deltaP = pWorldPos - worldPos;
-          let planeDist = max(abs(dot(deltaP, geoN)), abs(dot(deltaP, pN)));
-          let dTile = absDeltaPx * invTileReach;
-          let effMaxRel = select(0.14, coplanarMaxRelS1, nDot >= 0.90);
-          let canCoplanar = all(dTile < vec2f(1.0)) && nDot > 0.60 && relD < effMaxRel && planeDist < maxPlane;
-          let isParallelStep = !revertEnergyEdge && nDot > 0.80 && planeDist > maxPlane * 1.25;
-          let canRel = relD < effMaxRel && !isParallelStep && (
-            (nDot > 0.35 && (revertEnergyEdge || planeDist <= max(0.14, viewDepth * 0.025))) ||
-            (nDot > -0.25 && planeDist <= max(0.35, viewDepth * 0.06))
-          );
-          if !canCoplanar && !canRel {
-            continue;
-          }
-          let maxDeltaPx = max(absDeltaPx.x, absDeltaPx.y);
-          // M3 Roofline: single-load projective Reverse-Z foreground occluder barrier with exact linear planar
-          // slopeSlack so 2x2/4x4 pyramid maxReverseZ never falsely rejects coplanar grazing box/pillar probes
-          // while staying ~0 on flat walls behind 1 px pillars & 5 cm baffles.
-          if useMidDepthBarrier && maxDeltaPx > 4.0 {
-            let probeRevZ = gi_px_depth_to_revz(pm.b);
-            let revBarrierMul = select(1.015, 1.008, nDot >= 0.92);
-            let midFull = (fullCenter + pFullCenter) * 0.5;
-            let revSlopePerPx = abs(curRevZ - probeRevZ) / max(length(pFullCenter - fullCenter), 1.0);
-            let isCoplanarPair = nDot >= 0.90 && planeDist < maxPlane;
-            if !revertRooflineEdge && maxDeltaPx > 14.0 && textureNumLevels(gi_depth_pyramid) > 1u {
-              let pyr1Dims = vec2i(textureDimensions(gi_depth_pyramid, 1));
-              let midPx1 = clamp(vec2i(midFull * (fullToPyr0 * 0.5)), vec2i(0), max(pyr1Dims - vec2i(1), vec2i(0)));
-              let slopeSlack1 = select(0.0, 3.0 * revSlopePerPx, isCoplanarPair);
-              if textureLoad(gi_depth_pyramid, midPx1, 1).y > ((curRevZ + probeRevZ) * 0.5 + slopeSlack1) * revBarrierMul {
-                continue;
-              }
-            } else {
-              let midPx0 = clamp(vec2i(midFull * fullToPyr0), vec2i(0), pyr0Dims - vec2i(1));
-              let slopeSlack0 = select(0.0, 1.5 * revSlopePerPx, isCoplanarPair);
-              if textureLoad(gi_depth_pyramid, midPx0, 0).y > ((curRevZ + probeRevZ) * 0.5 + slopeSlack0) * revBarrierMul {
-                continue;
-              }
-              if revertRooflineEdge && maxDeltaPx > 12.0 {
-                let q1Px = clamp(vec2i(mix(fullCenter, pFullCenter, 0.3333) * fullToPyr0), vec2i(0), pyr0Dims - vec2i(1));
-                let q2Px = clamp(vec2i(mix(fullCenter, pFullCenter, 0.6667) * fullToPyr0), vec2i(0), pyr0Dims - vec2i(1));
-                if textureLoad(gi_depth_pyramid, q1Px, 0).y > (mix(curRevZ, probeRevZ, 0.3333) + slopeSlack0) * revBarrierMul ||
-                   textureLoad(gi_depth_pyramid, q2Px, 0).y > (mix(curRevZ, probeRevZ, 0.6667) + slopeSlack0) * revBarrierMul {
-                  continue;
-                }
-              }
-            }
-          }
-          let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
-          let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
-          let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
-
-          // Co-depth relief gather (unbiased geometry-only weight, no quadratic inv-luminance dark bias)
-          // and emergency same-object-depth perpendicular rim fallback for <16 px lintels/bevels/slits.
-          if canRel {
-            let pDc = max(vec3f(pr.x, pg.x, pb.x), vec3f(0.0));
-            let wRelD = smoothstep(0.14, 0.01, relD) * exp(-relD * 12.0);
-            if nDot > 0.35 && (revertEnergyEdge || planeDist <= max(0.14, viewDepth * 0.025)) {
-              let tRelN = saturate((nDot - 0.35) * (1.0 / 0.65));
-              let wRelN = tRelN * tRelN;
-              let wRelPlane = exp(-planeDist / max(maxPlane * 2.5, 0.12));
-              let rw = wRelSpat * wRelD * wRelN * wRelPlane * max(skyConf.y, 0.05);
-              relDc += pDc * rw;
-              relSky += skyConf.x * (0.5 * rw);
-              relConf += skyConf.y * rw;
-              relW += rw;
-            } else if nDot > -0.25 && planeDist <= max(0.35, viewDepth * 0.06) {
-              let wRimPlane = exp(-planeDist / max(maxPlane * 4.0, 0.20));
-              let rmw = wRelSpat * wRelD * wRimPlane * max(skyConf.y, 0.05);
-              rimDc += pDc * rmw;
-              rimSky += skyConf.x * (0.35 * rmw);
-              rimConf += skyConf.y * rmw;
-              rimW += rmw;
-            }
-          }
-
-          if !canCoplanar { continue; }
-          let t2 = vec2f(1.0) - dTile;
-          let s2 = t2 * t2 * (vec2f(3.0) - 2.0 * t2);
-          let dNorm = absDeltaPx * invTileF;
-          // M3 geometry-adaptive localization: exact C1 Hermite partition-of-unity interpolation across flat
-          // coplanar walls & floor/box creases (planeDist-only test so oblique moving walls never trigger a
-          // relD cliff or 16x16 polka-dot grid), while keeping sharp 9.3:1 Gaussian localization on curved
-          // surfaces, 15 px rib recesses, and louver gaps.
-          let flatCoplanarTap = nDot >= 0.98 && planeDist <= maxPlane * 0.6;
-          let wSpatM3 = select(
-            (t2.x * t2.x) * (t2.y * t2.y) * exp(-1.8 * dot(dNorm, dNorm)),
-            s2.x * s2.y,
-            flatCoplanarTap
-          );
-          let wSpat = select(wSpatM3, s2.x * s2.y, revertEnergyEdge);
-          let wPlane = smoothstep(maxPlane, maxPlane * 0.15, planeDist);
-          let wDepth = smoothstep(effMaxRel, 0.015, relD);
-          let tNorm = saturate((nDot - 0.60) * 2.5);
-          let wNorm = tNorm * tNorm * tNorm;
-          let geoQ = wSpat * wPlane * wDepth * wNorm;
-          let w = geoQ * max(skyConf.y, 0.05);
-          if w <= 1e-6 { continue; }
-
-          let probeRh = unpack2x16float(raw1.w);
-          // Card H/M5 V3 exact first-order hemispherical-window dipole transport:
-          // shifts the isotropic hemisphere carrier from neighbor normal pN to receiver geoN.
-          // Flat wall (geoN == pN): exact 0 delta; curved sphere white furnace: exact 1.000 * L0.
-          let dn = geoN - pN;
-          cur_r += vec4f(pr.x, pr.yzw + (0.5 * pr.x) * dn) * w;
-          cur_g += vec4f(pg.x, pg.yzw + (0.5 * pg.x) * dn) * w;
-          cur_b += vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn) * w;
-          curSky += skyConf.x * w;
-          curConf += skyConf.y * w;
-          curHistNorm += probeRh.y * w;
-          curW += w;
-          if geoQ >= 0.05 {
-            let lum = dot(max(vec3f(pr.x, pg.x, pb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-            lumSum += lum;
-            lumSqSum += lum * lum;
-            minTapL = min(minTapL, lum);
-            maxTapL = max(maxTapL, lum);
-            statCnt += 1u;
-          }
+      let subPx = min(fullPx - vec2u(outCoord) * div, vec2u(3u));
+      outReceiverCode = 1u + subPx.x + 4u * subPx.y;
+      // Exact current half-cell receiver support: all four actual winner pixels
+      // share the source instance and packed geometric normal; no diagonal shortcut.
+      // The half-cell direct read does not move irradiance to a different receiver.
+      if div == 2u && receiver.key.x > 0u && receiver.key.x != 0xffffffffu && receiver.key.y != 0xffffffffu {
+        outFlatSupport = true;
+        let basePx = vec2u(outCoord) * 2u;
+        for (var k=0u; k<4u; k++) {
+          let p = basePx + vec2u(k & 1u,k >> 1u);
+          if any(p >= ext) { outFlatSupport=false; continue; }
+          let key=gi_view_fast_key(p);
+          let z=textureLoad(gi_view_depth,vec2i(p),0);
+          if any(key != receiver.key) || !(z>0.0 && z<=1.0) { outFlatSupport=false; continue; }
+          let pos=deferred_reconstruct_position(p,ext,z,gi_view_camera.view_projection_matrix_inverse);
+          // Existing oct8 normal quantization has angular uncertainty; accept only
+          // a plane residual bounded by its quantization displacement + f32 error.
+          let delta=pos-worldPos;
+          let planeError=abs(dot(delta,geoN));
+          let planeBound=0.012*length(delta)+max(1.0e-6,viewDepth*0.000002);
+          if !gi_view_finite3(pos) || planeError>planeBound { outFlatSupport=false; }
         }
       }
 
-      let probeCover = smoothstep(0.0, select(0.004, 0.12, revertEnergyEdge), curW);
-      var hasCur = curW > 1e-6;
-      if hasCur {
-        let inv = 1.0 / curW;
-        cur_r *= inv;
-        cur_g *= inv;
-        cur_b *= inv;
-        curSky *= inv;
-        curConf *= inv;
-        curHistNorm *= inv;
+    }
+  }
+  // Select actual receiver identities first, then reserve fine history BEFORE
+  // any C1 evaluate. Capacity spills execute the shared current resolver in
+  // 372 only; there is no discarded duplicate 241 lighting work.
+  wg_receiver_kind[lid]=u32(hasValidReceiver);
+  let subCode=max(outReceiverCode,1u)-1u;
+  wg_receiver_owner[lid]=(subCode&1u)|(((subCode>>2u)&1u)<<1u)|select(0u,4u,hasValidReceiver&&gi_view_is_dynamic_instance(receiver.key.x));
+  workgroupBarrier();
+  let parentGrid=gi_receiver_parent_grid(pxGrid);
+  let parentAt=vec2u(max(coarseCoord,vec2i(0)))>>vec2u(1u);
+  let parentIndex=parentAt.y*parentGrid.x+parentAt.x;
+  let compactAtlas=any(textureDimensions(gi_out_sh0)!=textureDimensions(gi_out_meta));
+  // Each logical workgroup owns a deterministic disjoint history reservation.
+  // Only actual receiver demand consumes it; all excess stays current-only.
+  // Global atomics report work, never decide which receiver owns history.
+  let groupGrid=(pxGrid+vec2u(15u))/16u;
+  let groupCount=max(groupGrid.x*groupGrid.y,1u);
+  let groupIndex=wgId.y*groupGrid.x+wgId.x;
+  let capacity=atomicLoad(&gi_receiver_counter[3]);
+  let groupQuotient=capacity/groupCount;
+  let groupRemainder=capacity%groupCount;
+  let groupBase=groupIndex*groupQuotient+min(groupIndex,groupRemainder);
+  let groupQuota=groupQuotient+u32(groupIndex<groupRemainder);
+  if lid==0u {wg_receiver_rank_cursor=0u;}
+  workgroupBarrier();
+  let child=(localId.x&1u)+2u*(localId.y&1u);
+  for(var receiverPhase=0u;receiverPhase<2u;receiverPhase++) {
+    var doResolve=receiverPhase==0u && (!coarseQualified || lid==leader);
+    var skipChildren=false;
+    if receiverPhase==1u && coarseQualified {
+      let c=wg_meta[leader];
+      let leadHistory=unpack2x16float(wg_sh1[leader].w).y*maxHist;
+      let leadConf=unpack2x16float(wg_sh1[leader].z).y;
+      skipChildren=bitcast<f32>(c.y)>0.0 && leadConf>1e-4 && leadHistory>=6.0;
+      coarseSkipped=skipChildren&&lid!=leader;
+      doResolve=!skipChildren&&lid!=leader;
+    }
+    let allocateThisParent=(receiverPhase==0u&&!coarseQualified)||(receiverPhase==1u&&coarseQualified);
+    var needed=0u;var skyMask=0u;var ownerWord=0u;
+    if lid==leader&&allocateThisParent {
+    for(var k=1u;k<4u;k++) {
+      let lane=leader+(k&1u)+16u*(k>>1u);
+      let kind=wg_receiver_kind[lane];
+      let childAt=coarseCoord+vec2i(i32(k&1u),i32(k>>1u));
+      if all(childAt<pxGridI) && all(childAt>=vec2i(0)) {
+        if kind==1u && !skipChildren {needed|=1u<<(k-1u);ownerWord|=wg_receiver_owner[lane]<<((k-1u)*3u);}
+        if kind==0u {skyMask|=1u<<(k-1u);}
       }
-
-      // Stage 1B: On-screen co-depth relief gather BEFORE any 3D SurfaceCache voxel fallback so thin
-      // creases, arch seams, and corbels inherit clean screen-probe GI instead of through-wall voxels.
-      if (!hasCur || probeCover < 0.65) && relW > 1e-9 {
-        let invR = 1.0 / relW;
-        let dc = relDc * invR;
-        // M1 2026-12-11: dc is the neighbours' SH l0 (= mean hemisphere radiance / 2), not irradiance. Encode it as
-        // the uniform-hemisphere SH (l0, l0 / 2 * n), which reconstructs to 2 l0 = irradiance / pi for both the
-        // Geomerics and the exact-at-normal evaluation; the old (l0, 0) read back as l0, half the irradiance (and 0
-        // under the exact evaluation). revert.gi-relief-dc (pixel params prevGrid.w bit 0) = old encoding.
-        let reliefL1 = select(0.5 * geoN, vec3f(0.0), (gi_px_params.prevGrid.w & 1u) != 0u);
-        let rr = vec4f(dc.r, dc.r * reliefL1);
-        let rg = vec4f(dc.g, dc.g * reliefL1);
-        let rb = vec4f(dc.b, dc.b * reliefL1);
-        let rSky = relSky * invR;
-        let rConf = clamp((relConf * invR) * 0.65, 0.25, 0.65);
-        if !hasCur {
-          cur_r = rr;
-          cur_g = rg;
-          cur_b = rb;
-          curSky = rSky;
-          curConf = rConf;
-          hasCur = true;
-        } else {
-          let wRel = saturate((0.65 - probeCover) * (1.0 / 0.65));
-          cur_r = mix(cur_r, rr, wRel);
-          cur_g = mix(cur_g, rg, wRel);
-          cur_b = mix(cur_b, rb, wRel);
-          curSky = mix(curSky, rSky, wRel);
-          curConf = max(curConf, rConf * wRel);
-        }
+    }
+    }
+    let count=countOneBits(needed);
+    // Reuse the no-longer-live coarse seed scratch as the per-parent rank.
+    // Phase zero (noncoarse) receives its full deterministic rank before any
+    // phase-one unsettled coarse child, independently of GPU scheduling.
+    if lid==leader {wg_coarse_seed[coarseSlot]=count;}
+    workgroupBarrier();
+    if compactAtlas&&lid==0u {
+      var cursor=wg_receiver_rank_cursor;
+      for(var k=0u;k<64u;k++) {
+        let n=wg_coarse_seed[k];wg_coarse_seed[k]=cursor;cursor+=n;
       }
-
-      // Stage 2: Read-only SurfaceCache last-resort blind-spot anchor strictly when BOTH coplanar
-      // screen probes AND co-depth relief gather have zero coverage (!hasCur). Never overwrite or
-      // spike-clamp probe-covered moving walls with coarse 0.25-0.50 m SurfaceCache voxels (which
-      // project to 150-250 px cyan/black blobs and bleed exterior light through thin vaults/corbels).
-      var usedWorldFallback = false;
-      if !hasCur {
-        var worldIrr = GiWorldIrradianceResult(vec3f(0.0), 0.0, false);
-        // Never pull static-only SHaRC cells onto moving Plane-2 dynamic meshes (leaks background floor/wall).
-        if !isDynReceiver {
-          worldIrr = gi_world_irradiance(worldPos, geoN);
-        }
-        if worldIrr.ready {
-          let wDc = worldIrr.diffuse * curScale;
-          cur_r = vec4f(wDc.r * 0.5, wDc.r * 0.25 * geoN);
-          cur_g = vec4f(wDc.g * 0.5, wDc.g * 0.25 * geoN);
-          cur_b = vec4f(wDc.b * 0.5, wDc.b * 0.25 * geoN);
-          curSky = 0.0;
-          curConf = 0.45 * worldIrr.coverage;
-          hasCur = true;
-          usedWorldFallback = true;
-        } else if rimW > 1e-6 {
-          // Stage 2B last-resort co-depth perpendicular rim healer for <16 px lintels, bevels, and slits
-          // when neither coplanar probes nor SurfaceCache have coverage (prevents 0.002 pure-black blocks).
-          let invRm = 1.0 / rimW;
-          let dc = rimDc * invRm;
-          let rimL1 = select(0.5 * geoN, vec3f(0.0), (gi_px_params.prevGrid.w & 1u) != 0u);
-          cur_r = vec4f(dc.r, dc.r * rimL1);
-          cur_g = vec4f(dc.g, dc.g * rimL1);
-          cur_b = vec4f(dc.b, dc.b * rimL1);
-          curSky = rimSky * invRm;
-          curConf = clamp((rimConf * invRm) * 0.45, 0.20, 0.45);
-          hasCur = true;
-        }
-      }
-
+      wg_receiver_rank_cursor=cursor;
+    }
+    workgroupBarrier();
+    if lid==leader&&allocateThisParent {
+    let rank=wg_coarse_seed[coarseSlot];
+    let start=groupBase+min(rank,groupQuota);
+    let admit=select(count,min(count,groupQuota-min(groupQuota,rank)),compactAtlas);
+    if count>0u {atomicAdd(&gi_receiver_counter[0],count);}
+    var left=admit;var states=0u;
+    for(var b=0u;b<3u;b++) {
+      let bit=1u<<b;
+      var status=select(0u,3u,(skyMask&bit)!=0u);
+      if (needed&bit)!=0u {status=2u;if left>0u {status=1u;left--;}}
+      states|=status<<(2u*b);
+    }
+    if admit>0u {atomicAdd(&gi_receiver_counter[1],admit);}
+    if count>admit {atomicAdd(&gi_receiver_counter[2],count-admit);}
+      wg_receiver_directory[coarseSlot]=(start&0x1ffffu)|(states<<17u)|(ownerWord<<23u);
+    }
+    workgroupBarrier();
+    if compactAtlas&&child!=0u&&doResolve {
+      doResolve=((wg_receiver_directory[coarseSlot]>>(17u+2u*(child-1u)))&3u)==1u;
+    }
+    if inBounds&&doResolve {
+      if hasValidReceiver {
+      let fullPx = receiver.pixel;
+      let fullCenter = vec2f(fullPx) + vec2f(0.5);
+      let worldPos = receiver.positionDepth.xyz;
+      let viewDepth = receiver.positionDepth.w;
+      let geoN = normalize(receiver.normalPlane.xyz);
+      let isDynReceiver = gi_view_is_dynamic_instance(receiver.key.x);
+      let toCamDelta = gi_view_camera.view_matrix_inverse[3].xyz - worldPos;
+      let toCamLen = length(toCamDelta);
+      let cosViewN = select(1.0, abs(dot(geoN, toCamDelta / toCamLen)), toCamLen > 1e-5);
+      // On steep grazing box/pillar faces (cosViewN = 0.05..0.25), 4-16 px along the EXACT same 3D plane spans
+      // 15-45% linear depth while planeDist == 0.000 m; scale coplanar relD ceiling by 1/cosViewN (<= 0.50)
+      // strictly when nDot >= 0.90 && planeDist < maxPlane, keeping non-coplanar rejection tight at 0.14.
+      let coplanarMaxRelS1 = clamp(0.14 / max(cosViewN, 0.28), 0.14, 0.50);
+      let preFilterRel = max(0.18, coplanarMaxRelS1);
+${GI_RECEIVER_CURRENT_BODY_WGSL}
       // Stage 3: Short-window temporal reprojection directly against previous Anchor A6 outSh0/1/Meta.
       let lightingResponseStage = gi_px_params.flags.y;
-      let resetHistory = gi_px_params.flags.x != 0u || lightingResponseStage == 3u;
+      let changedReceiver=gi_transport_dirty_receiver(worldPos,gi_surface_cache_world.sunDirection.xyz,u32(gi_px_params.exposureScale.z));
+      let resetHistory = gi_px_params.flags.x != 0u || lightingResponseStage == 3u || changedReceiver;
       let lightingResponse = lightingResponseStage != 0u;
       let prevGrid = gi_px_params.prevGrid.xy;
 
@@ -5236,18 +5117,18 @@ fn gi_edge_stabilize(
                 let bilin = select(1.0 - pf.x, pf.x, dx == 1) * select(1.0 - pf.y, pf.y, dy == 1);
                 if bilin <= 1e-4 { continue; }
                 let at = clamp(pb + vec2i(dx, dy), vec2i(0), vec2i(prevGrid) - vec2i(1));
-                let pm = textureLoad(gi_prev_out_meta, at, 0);
+                let pm = gi_receiver_load_meta(gi_prev_out_sh0,gi_prev_out_meta,gi_px_params.prevGrid.xy,at);
                 if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
                 let nDot = dot(gi_probe_oct_decode(pm.xy), geoN);
                 let maxRel = select(0.06, coplanarMaxRel, nDot >= 0.92);
                 let relD = abs(pm.b - prevExpectedDepth) / max(prevExpectedDepth, 0.1);
                 if relD > maxRel || nDot < 0.78 { continue; }
-                let raw1 = textureLoad(gi_prev_out_sh1, at, 0);
+                let raw1 = gi_receiver_load_sh1(gi_prev_out_sh0,gi_prev_out_sh1,gi_prev_out_meta,gi_px_params.prevGrid.xy,at);
                 let sc = unpack2x16float(raw1.z);
                 let rh = unpack2x16float(raw1.w);
                 if sc.y <= 0.0 && rh.y <= 0.0 { continue; }
                 let w = bilin * exp(-relD * 24.0) * pow(nDot, 6.0);
-                let raw0 = textureLoad(gi_prev_out_sh0, at, 0);
+                let raw0 = gi_receiver_load_sh0(gi_prev_out_sh0,gi_prev_out_meta,gi_px_params.prevGrid.xy,at);
                 prev_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * (curScale * w);
                 prev_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * (curScale * w);
                 prev_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * (curScale * w);
@@ -5345,15 +5226,37 @@ fn gi_edge_stabilize(
     }
   }
 
-  workgroupBarrier();
-
-  if !inBounds {
+    workgroupBarrier();
+  }
+  if compactAtlas && lid==leader && (coarseSlot&3u)==0u && parentAt.x<parentGrid.x && parentAt.y<parentGrid.y {
+    let d=parentAt.y*((parentGrid.x+3u)/4u)+parentAt.x/4u;
+    textureStore(gi_out_sh0,gi_receiver_coord(d,textureDimensions(gi_out_sh0).x),vec4u(wg_receiver_directory[coarseSlot],wg_receiver_directory[coarseSlot+1u],wg_receiver_directory[coarseSlot+2u],wg_receiver_directory[coarseSlot+3u]));
+  }
+  if !inBounds {return;}
+  var outRecordCoord=outCoord;var outSh0Coord=outCoord;
+  if compactAtlas {
+    let child=(u32(outCoord.x)&1u)+2u*(u32(outCoord.y)&1u);
+    var recordIndex=parentIndex;
+    if child!=0u {
+      let word=wg_receiver_directory[coarseSlot];
+      let status=(word>>(17u+2u*(child-1u)))&3u;
+      if status!=1u {return;} // coarse/sky or explicit current-only spill
+      var offset=0u;for(var k=1u;k<child;k++) {offset+=u32(((word>>(17u+2u*(k-1u)))&3u)==1u);}
+      recordIndex=gi_receiver_parent_count(pxGrid)+(word&0x1ffffu)+offset;
+    }
+    outRecordCoord=gi_receiver_coord(recordIndex,textureDimensions(gi_out_meta).x);
+    outSh0Coord=gi_receiver_coord(gi_receiver_directory_texels(pxGrid)+recordIndex,textureDimensions(gi_out_sh0).x);
+  } else if coarseSkipped {
+    let sampleWinner=gi_view_read_winner(vec2u(outCoord)*2u);
+    textureStore(gi_out_sh0,outCoord,vec4u(0u));
+    textureStore(gi_out_sh1,outCoord,vec4u(0u));
+    textureStore(gi_out_meta,outCoord,vec4f(gi_probe_oct_encode(sampleWinner.normalPlane.xyz),sampleWinner.positionDepth.w,-1.0));
     return;
   }
   if !hasValidReceiver {
-    textureStore(gi_out_sh0, outCoord, vec4u(0u));
-    textureStore(gi_out_sh1, outCoord, vec4u(0u));
-    textureStore(gi_out_meta, outCoord, vec4f(0.0));
+    textureStore(gi_out_sh0, outSh0Coord, vec4u(0u));
+    textureStore(gi_out_sh1, outRecordCoord, vec4u(0u));
+    textureStore(gi_out_meta, outRecordCoord, vec4f(0.0));
     return;
   }
 
@@ -5477,12 +5380,12 @@ fn gi_edge_stabilize(
   if finalConf > 1e-4 {
     textureStore(
       gi_out_sh0,
-      outCoord,
+      outSh0Coord,
       gi_probe_pack_sh0(final_r * invCurScale, final_g * invCurScale)
     );
     textureStore(
       gi_out_sh1,
-      outCoord,
+      outRecordCoord,
       gi_probe_pack_sh1(
         final_b * invCurScale,
         finalSky,
@@ -5491,11 +5394,15 @@ fn gi_edge_stabilize(
         finalHistNorm
       )
     );
-    textureStore(gi_out_meta, outCoord, vec4f(outOct, outViewDepth, 1.0));
+    // Publish the actual subpixel owner and a same-cell direct-read certificate.
+    // Unsettled/edge receivers retain the existing bilateral fallback.
+    let directSupport = outFlatSupport && cValid && polishW <= 1e-3;
+    let ownerCode = outReceiverCode | select(0u, 32u, directSupport);
+    textureStore(gi_out_meta, outRecordCoord, vec4f(outOct, outViewDepth, f32(ownerCode)));
   } else {
-    textureStore(gi_out_sh0, outCoord, vec4u(0u));
-    textureStore(gi_out_sh1, outCoord, vec4u(0u));
-    textureStore(gi_out_meta, outCoord, vec4f(outOct, outViewDepth, 0.0));
+    textureStore(gi_out_sh0, outSh0Coord, vec4u(0u));
+    textureStore(gi_out_sh1, outRecordCoord, vec4u(0u));
+    textureStore(gi_out_meta, outRecordCoord, vec4f(outOct, outViewDepth, 0.0));
   }
 }
 `;

@@ -250,6 +250,14 @@ test("C1 WGSL contract: lookup & owner shaders enforce Plane-1 identity match, C
   const ownerWgsl = giSurfaceCacheOwnerWgsl(false);
   assert.match(ownerWgsl, /!gi_surface_cache_key_is_live\(key\)/);
   assert.match(ownerWgsl, /GI_SURFACE_CACHE_KEY_TOMBSTONE/);
+  const lookupStart=GI_SURFACE_CACHE_LOOKUP_WGSL.indexOf("fn gi_surface_cache_lookup_or_create(");
+  const lookupEnd=GI_SURFACE_CACHE_LOOKUP_WGSL.indexOf("fn gi_surface_cache_lookup_existing(",lookupStart);
+  const lookup=GI_SURFACE_CACHE_LOOKUP_WGSL.slice(lookupStart,lookupEnd);
+  assert.match(lookup,/pendingClaim/);
+  assert.doesNotMatch(lookup,/atomicStore\(&gi_surface_cache_keys\[claimSlot\], checksum\)/,
+    "a relaxed atomic key must not publish non-atomic identity within claim dispatch");
+  assert.match(ownerWgsl,/if key==GI_SURFACE_CACHE_KEY_CLAIMING[\s\S]*?atomicStore\(&gi_surface_cache_keys\[i\],key\)/,
+    "publish complete identity only at the existing next decay owner boundary");
 });
 
 test("C2 SHaRC 2.0 contract: 8,192-word active bitset, in-place compactQueues indirect args, 9-coeff SH-L2 Clamped-Cosine feedback, and non-renormalized UNKNOWN rays", () => {
@@ -260,7 +268,7 @@ test("C2 SHaRC 2.0 contract: 8,192-word active bitset, in-place compactQueues in
   const ownerWgsl = giSurfaceCacheOwnerWgsl(true);
   assert.match(ownerWgsl, /countTrailingZeros\(mask\)/);
   assert.match(ownerWgsl, /fn gi_surface_cache_compact_queues/);
-  assert.match(ownerWgsl, /if select\(validRays > 0u, validRays == kRays, revertEnergyTrace\)/);
+  assert.match(ownerWgsl, /if validRays == kRays/);
   assert.match(ownerWgsl, /bounceRadiance = bounceSum \* \(1\.0 \/ f32\(validRays\)\);/);
   assert.match(ownerWgsl, /let kValid = clamp\(validRays, 1\.0, kTotal\);/);
 

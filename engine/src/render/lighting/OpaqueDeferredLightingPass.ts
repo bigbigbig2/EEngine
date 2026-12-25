@@ -1,3 +1,4 @@
+import type { GiReceiverCurrentResources } from "../gi/GiScreenProbes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { OpaqueDeferredLightingDescriptorProfile } from "../../gpu/AppearanceProgramRegistry.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
@@ -296,6 +297,7 @@ export class OpaqueDeferredLightingPass {
   private dummyGiEnvShTexture: GPUTexture | null = null;
   private dummyGiEnvShView: GPUTextureView | null = null;
   private dummyGiProbeGeomBuffer: GPUBuffer | null = null;
+  private dummyReceiverBuffers: GPUBuffer[] | null=null;
   private halfGiLinearSampler: GPUSampler | null = null;
   private readonly useF16: boolean;
   private readonly envPipelines = new Map<string, EnvPipelineEntry>();
@@ -2581,7 +2583,9 @@ export class OpaqueDeferredLightingPass {
     return {
       layouts: [
         this.device.createBindGroupLayout({ entries: g0 }),
-        this.device.createBindGroupLayout({ entries: g1 })
+        this.device.createBindGroupLayout({ entries: g1 }),
+        this.device.createBindGroupLayout({ entries:[...[0,1,2,4].map(binding=>({binding,visibility:COMPUTE,buffer:{type:"storage" as const}})),uniform(6)] }),
+        this.device.createBindGroupLayout({ entries:[uniform(0),uniform(1),texture(2,"uint"),texture(3,"uint"),texture(4,"unfilterable-float"),texture(5,"unfilterable-float")] })
       ],
       source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16), this.useF16, lightingTerms)
     };
@@ -2932,7 +2936,8 @@ export class OpaqueDeferredLightingPass {
         ? [
             texture(5, "uint"),
             uniform(6),
-            read(OPAQUE_DEFERRED_REFL_SECONDARY_BINDING)
+            read(OPAQUE_DEFERRED_REFL_SECONDARY_BINDING),
+            texture(19, "uint")
           ]
         : []),
       texture(7, "unfilterable-float"),
@@ -3324,6 +3329,7 @@ export class OpaqueDeferredLightingPass {
       readonly giProbeGeometry?: GPUBuffer;
       readonly giEnvDiffuse?: GPUTexture;
       readonly giEnvVisibility?: GPUTexture;
+      readonly giReceiverCurrent?: GiReceiverCurrentResources;
       readonly vbaoParams?: InlineVbaoParamsInput;
     }
   ): OpaqueDeferredWaveSpillContext | null {
@@ -4450,6 +4456,7 @@ export class OpaqueDeferredLightingPass {
       envG0Entries.push(
         { binding: 5, resource: createNativeTextureView(refl.radiance) },
         { binding: 6, resource: { buffer: paramsBuf } },
+        { binding: 19, resource: frame.deferredGbuf.reflectionLobesView },
         {
           binding: OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
           resource: { buffer: refl.secondaryBase }
@@ -4520,12 +4527,33 @@ export class OpaqueDeferredLightingPass {
         layout: compiledHalfGi.layouts[1]!,
         entries: frame.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
       });
+      let receiver=frame.giReceiverCurrent;
+      if(receiver===undefined&&this.dummyReceiverBuffers===null){
+        const usage=GPUBufferUsage.STORAGE|GPUBufferUsage.UNIFORM;
+        this.dummyReceiverBuffers=[16,16,16,16,48,144,1024].map(size=>this.trackBuffer(this.device.createBuffer({label:"GI current-only neutral",size,usage}),size,"GI current-only neutral"));
+      }
+      const neutral=this.dummyReceiverBuffers;
+      const cache=receiver?.cache;
+      const halfGiG2=this.bindGroups.create(this.device,{layout:compiledHalfGi.layouts[2]!,entries:[
+        {binding:0,resource:{buffer:cache?.keys??neutral![0]!}}, {binding:1,resource:{buffer:cache?.life??neutral![1]!}},
+        {binding:2,resource:{buffer:cache?.geometry??neutral![2]!}}, {binding:4,resource:{buffer:cache?.indirect??neutral![3]!}},
+        {binding:6,resource:{buffer:cache?.worldUniform??neutral![4]!}}
+      ]});
+      const halfGiG3=this.bindGroups.create(this.device,{layout:compiledHalfGi.layouts[3]!,entries:[
+        {binding:0,resource:{buffer:receiver?.params??neutral![5]!}}, {binding:1,resource:{buffer:receiver?.camera??neutral![6]!}},
+        {binding:2,resource:receiver?createNativeTextureView(receiver.sh0):this.ensureDummyGiEnvShView()},
+        {binding:3,resource:receiver?createNativeTextureView(receiver.sh1):this.ensureDummyGiEnvShView()},
+        {binding:4,resource:receiver?createNativeTextureView(receiver.meta):this.ensureDummyGiOctView()},
+        {binding:5,resource:frame.depthPyramid?createNativeTextureView(frame.depthPyramid):this.ensureDummyGiOctView()}
+      ]});
       const halfGiPass = beginNativeComputePass(encoder, 372, {
         label: "Opaque deferred/GI half-res resolve"
       });
       halfGiPass.setPipeline(compiledHalfGi.pipeline!);
       halfGiPass.setBindGroup(0, halfGiG0);
       halfGiPass.setBindGroup(1, halfGiG1);
+      halfGiPass.setBindGroup(2,halfGiG2);
+      halfGiPass.setBindGroup(3,halfGiG3);
       halfGiPass.dispatchWorkgroups(
         Math.ceil(halfGiTargets.halfWidth / 8),
         Math.ceil(halfGiTargets.halfHeight / 8)
@@ -4700,6 +4728,8 @@ export class OpaqueDeferredLightingPass {
     this.dummyGiEnvShView = null;
     this.releaseTracked(this.dummyGiProbeGeomBuffer, true);
     this.dummyGiProbeGeomBuffer = null;
+    for(const b of this.dummyReceiverBuffers??[])this.releaseTracked(b,true);
+    this.dummyReceiverBuffers=null;
     this.halfGiLinearSampler = null;
     this.releaseTracked(this.megaV2ParamsBuffer, true);
     this.megaV2ParamsBuffer = null;

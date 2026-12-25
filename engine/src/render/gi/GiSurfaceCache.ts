@@ -40,7 +40,7 @@ import {
   GI_DYNAMIC_MASK_WORDS,
   giCompactDirtyBoxesLinear,
   giPackDirtyBoxes,
-  type GiDirtyBox,
+  type GiDirtyBox, type GiDirtyShadowSource,
 } from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
 import { CLOUD_PARAMETERS_BYTES } from "../../shaders/clouds.js";
@@ -766,6 +766,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly emptyLightRecords: GPUBuffer;
   private readonly emptyLightGridData: GPUBuffer;
   private pendingDirtyBoxes: GiDirtyBox[] = [];
+  private pendingDirtySources:GiDirtyShadowSource[]=[];
   private pendingDirtyBoxCount = 0;
   private readonly birthQueue: GPUBuffer;
   private readonly updateQueue: GPUBuffer;
@@ -835,6 +836,10 @@ export class GiSurfaceCache extends GiGpuOwner {
   /** Sun the last step used (cachevs reads it: the world uniform has no COPY_SRC). */
   private readonly lastSun = new Float32Array([0, 1, 0, 0, 0, 0]);
   private staticIdleFrames = 0;
+  private transportDirtyCount=0;
+  beginTransportFrame():void { this.transportDirtyCount=0; }
+  get currentTransportDirtyCount():number { return this.transportDirtyCount; }
+
   private teleportBurstSteps = 0;
   private dirtyBurstSteps = 0;
   private stepBurstSteps = 0;
@@ -1280,11 +1285,16 @@ export class GiSurfaceCache extends GiGpuOwner {
   }
 
   /** Queues linearly compacted dirty world AABBs (<= 1,024 with spatial-page bitmask, 0 truncation) for the next decay pass. */
-  setDirtyBoxes(boxes: readonly GiDirtyBox[]): void {
+  setDirtyBoxes(boxes: readonly GiDirtyBox[],sources:readonly GiDirtyShadowSource[]=[]): void {
     if (this.stopped || boxes.length === 0) return;
     const combined = this.pendingDirtyBoxes.length > 0 ? [...this.pendingDirtyBoxes, ...boxes] : [...boxes];
     const compacted = giCompactDirtyBoxesLinear(combined, GI_DIRTY_COMPACT_BOX_LIMIT).boxes;
     this.pendingDirtyBoxes = compacted;
+    if(sources.length>0){
+      const merged=new Map<string,GiDirtyShadowSource>();
+      for(const l of [...this.pendingDirtySources,...sources])merged.set(`${l.center.join(",")}:${l.radius}:${l.reach}`,l);
+      this.pendingDirtySources=[...merged.values()];
+    }
     this.pendingDirtyBoxCount = compacted.length;
     this.localBoxInvalidations += compacted.length;
   }
@@ -1294,14 +1304,14 @@ export class GiSurfaceCache extends GiGpuOwner {
   get lookupResources(): { readonly keys: GPUBuffer; readonly life: GPUBuffer; readonly geometry: GPUBuffer;
     readonly material: GPUBuffer; readonly indirect: GPUBuffer; readonly sun: GPUBuffer;
     readonly worldUniform: GPUBuffer; readonly local: GPUBuffer; readonly counters: GPUBuffer;
-    readonly dynamicMask: GPUBuffer;
+    readonly dynamicMask: GPUBuffer; readonly dirtyBoxes:GPUBuffer;
     /** Last step's update lanes (cell index per lane) and staging (flags word carries GI_SURFACE_CACHE_DIAG). */
     readonly updateQueue: GPUBuffer; readonly staging: GPUBuffer;
     /** Last birth batch: exact hits (GiSceneHit) and their evaluated materials (GiSceneMaterial), per lane. */
     readonly birthQueue: GPUBuffer; readonly birthHits: GPUBuffer; readonly birthMaterials: GPUBuffer } {
     return { keys: this.keys, life: this.life, geometry: this.geometry, material: this.material,
       indirect: this.indirect, sun: this.sun, worldUniform: this.worldUniform, local: this.local, counters: this.counters,
-      dynamicMask: this.dynamicMaskBuffer,
+      dynamicMask: this.dynamicMaskBuffer, dirtyBoxes:this.dirtyBoxesBuffer,
       updateQueue: this.updateQueue, staging: this.staging,
       birthQueue: this.birthQueue, birthHits: this.birthHits, birthMaterials: this.birthMaterials };
   }
@@ -1320,6 +1330,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     command.clearBuffer(this.sun, 0, this.sun.size);
     command.clearBuffer(this.counters, 0, this.counters.size);
     this.pendingDirtyBoxes = [];
+    this.pendingDirtySources=[];
     this.pendingDirtyBoxCount = 0;
     this.tilesCleared++;
     this.cursor = 0;
@@ -1515,7 +1526,8 @@ export class GiSurfaceCache extends GiGpuOwner {
       ((revertEnergy ? 1 : 0) |
         (revertCwbvh8 ? 2 : 0) |
         (revertDynShading ? 4 : 0) |
-        (revertRooflineSplit ? 8 : 0)) >>> 0;
+        (revertRooflineSplit ? 8 : 0) |
+        (captureAmortizationOff("revert.r5-tangent-certificate") ? 16 : 0)) >>> 0;
     wf[4] = input.sunIrradiance[0];
     wf[5] = input.sunIrradiance[1];
     wf[6] = input.sunIrradiance[2];
@@ -1527,8 +1539,10 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.device.queue.writeBuffer(this.worldUniform, 0, this.worldUniformBuf);
     let dirtyCount = 0;
     if (this.pendingDirtyBoxes.length > 0) {
-      const packed = giPackDirtyBoxes(this.pendingDirtyBoxes);
+      const drainingBoxes=this.pendingDirtyBoxes,drainingSources=this.pendingDirtySources;
+      const packed = giPackDirtyBoxes(drainingBoxes,drainingSources);
       dirtyCount = packed.count;
+      this.transportDirtyCount=dirtyCount;
       if (dirtyCount > 0) {
         this.device.queue.writeBuffer(
           this.dirtyBoxesBuffer,
@@ -1540,7 +1554,19 @@ export class GiSurfaceCache extends GiGpuOwner {
         this.dirtyBurstSteps = Math.max(this.dirtyBurstSteps, 16);
       }
       this.pendingDirtyBoxes = [];
+      this.pendingDirtySources=[];
       this.pendingDirtyBoxCount = 0;
+      // Source snapshots may already have advanced. A command that never reached the queue
+      // must not consume the dirty product; requeue the exact support for the next actual step.
+      let restored=false;
+      const restoreDirty=()=>{
+        if(restored||this.stopped)return;
+        restored=true;
+        this.pendingDirtyBoxes=giCompactDirtyBoxesLinear([...drainingBoxes,...this.pendingDirtyBoxes],GI_DIRTY_COMPACT_BOX_LIMIT).boxes;
+        this.pendingDirtySources=[...drainingSources,...this.pendingDirtySources];
+        this.pendingDirtyBoxCount=this.pendingDirtyBoxes.length;
+      };
+      command.observeSubmission({submitted:()=>{},aborted:restoreDirty,failed:restoreDirty});
     } else if (this.dirtyBurstSteps > 0) {
       this.dirtyBurstSteps--;
     }
@@ -1753,7 +1779,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       (queueFix && stationaryFull && !sharcSteady)
     ) {
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
-    } else if (sharcSteady && dirtyCount === 0 && !revertRooflineSplit && (this.steps & 7) !== 0) {
+    } else if (sharcSteady && dirtyCount === 0 && !revertRooflineSplit && ((this.staticIdleFrames || input.frameIndex) & 7) !== 0) {
       // M3 Roofline: on converged steady still frames with zero dirty boxes, amortize maintenance birth
       // (birthRays + exactTrace + clearBuffer + material eval + birthApply) to 1-in-8 frames (-0.09 ms).
       birthBudget = 0;
@@ -1864,26 +1890,10 @@ export class GiSurfaceCache extends GiGpuOwner {
     const g3UpdateBase = makeG3Update(false);
     const g3UpdateLegacy = legacyUsesVsm ? makeG3Update(true) : g3UpdateBase;
 
-    // M3 Roofline steady-state maintenance amortization:
-    // Once SHaRC has converged (sharcSteady: camera/sun/lights/macro-occluders still >= 140 steps,
-    // zero dirty boxes, zero lighting response, birthBudget == 0), amortize world-cache decay +
-    // maintenance trace to 1-in-4 frames (skipping decay alongside update preserves cell TTL identically,
-    // and any camera/light/macro-occluder change clears sharcSteady immediately on frame 0).
-    const stepIdxNow = this.steps;
+    // canSkipStaticStep owns the sole external 1-in-4 settled-frame clock.
+    // A scheduled tick executes all maintenance; no second step-index gate.
     this.steps++;
     this.stepsSinceClear++;
-    if (
-      sharcSteady &&
-      dirtyCount === 0 &&
-      birthBudget === 0 &&
-      !revertRooflineSplit &&
-      (stepIdxNow & 3) !== 0
-    ) {
-      if (sharedPass !== undefined) {
-        sharedPass.end();
-      }
-      return;
-    }
 
     // Pass 1 (Scope 326): resetQueues -> 128-WG active-bitset decay -> 1-WG in-place queue compaction + indirect args.
     // Ended strictly BEFORE any dispatchWorkgroupsIndirect(this.counters, ...) to satisfy WebGPU sync-scope validation.
@@ -1896,14 +1906,9 @@ export class GiSurfaceCache extends GiGpuOwner {
     pass.dispatchWorkgroups(RESET_GROUPS);
 
     pass.setPipeline(pipelines.decay);
-    // M3 Roofline: on converged sharcSteady frames with zero dirty boxes, scan 1/4 of the active bitset words
-    // per frame (rotating uniformly via coprime cursor wordOffset -> 100% table coverage every 4 frames, -75%
-    // scattered hash-table DRAM RMW while keeping the 2,048-cell maintenance queue 100% filled).
-    const decayGroups =
-      sharcSteady && dirtyCount === 0 && !revertRooflineSplit
-        ? Math.max(1, ACTIVE_BITSET_GROUPS >> 2)
-        : ACTIVE_BITSET_GROUPS;
-    pass.dispatchWorkgroups(decayGroups);
+    // Full active-bitset coverage per scheduled tick = one actual four-frame period.
+    // Dirty events bypass the outer clock and scan the entire current table immediately.
+    pass.dispatchWorkgroups(ACTIVE_BITSET_GROUPS);
 
     pass.setPipeline(pipelines.compactQueues);
     pass.dispatchWorkgroups(1);

@@ -265,7 +265,7 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
       this.submittedPhase = savedPhase;
       lastReflPasses = labels;
       const pendingInput=this.pending?.input;
-      const world=opts.r301ActualRoute&&pendingInput?this.worldTraceCapabilities(pendingInput):pendingInput?.gi?.worldFallback;
+      const world=opts.r301ActualRoute&&pendingInput?this.worldTraceCapabilities(pendingInput):pendingInput?.worldQuery??pendingInput?.gi?.worldFallback;
       lastWorldRoute = {
         hasGi: pendingInput?.gi != null,
         actualWorldInput:opts.r301ActualRoute?(pendingInput?.worldQuery?"independent-world-query":pendingInput?.gi?.worldFallback?"gi-fallback":"none"):undefined,
@@ -295,25 +295,75 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
     strength: 1.0
   });
 
+  // Renderer.frame_count includes preparation-only maintenance submissions.
+  // A P1 warm/sample must count a real committed View frame and fresh native HDR.
+  const view = () => renderer._defaultViewState;
+  const preparedScenes = new WeakSet();
+  let drain = null;
+  const drainErrors = [];
+  const snapshot = (scene) => {
+    const v=view(), w=renderer.worldStates.get(scene), gi=w?.gi, q=w?.worldQuery, r=v?.reflection;
+    return {rendererFrame:renderer.frame_count,viewFrame:v?.frameCount,deferral:renderer._lastFrameDeferral,
+      bootstrap:renderer.sceneUsesBootstrapShading(scene),world:renderer.globalIlluminationEvidence(scene),
+      nativeHdr:latestHdrTex?{format:latestHdrTex.format,width:latestHdrTex.width,height:latestHdrTex.height}:null,
+      passes:[...lastReflPasses],route:lastWorldRoute,ownerActive:!!r?.active,ownerFence:!!r?.lastFence,
+      pending:{reflection:!!v?.reflectionReady,reflectionError:String(v?.reflectionError??""),worldSdf:!!gi?.worldSdfPending,
+        surfaceCache:!!gi?.surfaceCachePending,screenProbes:!!gi?.screenProbesPending,materials:!!q?.materialsPending,
+        queryDemand:!!q?.queryDemandPending,inlineAlpha:!!q?.inlineAlphaPending,giError:String(gi?.failure??""),
+        preparation:renderer.pipelinePreparationEvidence(),drainErrors:[...drainErrors]},errors:[...errors]};
+  };
+  const drainPending = async (scene, deadline) => {
+    if(!drain){
+      const v=view(), w=renderer.worldStates.get(scene), gi=w?.gi, q=w?.worldQuery, r=v?.reflection;
+      const jobs=[renderer.waitForPendingPipelines(),v?.reflectionReady,gi?.worldSdfPending,gi?.surfaceCachePending,
+        gi?.screenProbesPending,q?.materialsPending,q?.queryDemandPending,q?.inlineAlphaPending,
+        ...(r?.programs?.preparation?.values?.()??[]),...(r?.opticalPreparation?.values?.()??[])].filter(Boolean);
+      drain=Promise.allSettled(jobs).then(xs=>{for(const x of xs)if(x.status==="rejected")drainErrors.push(String(x.reason));}).finally(()=>{drain=null;});
+    }
+    await Promise.race([drain,new Promise(resolve=>setTimeout(resolve,Math.max(0,Math.min(750,deadline-performance.now()))))]);
+  };
+  const prepareCold = async (scene, deadline) => {
+    if(preparedScenes.has(scene))return;
+    let timer;
+    try{
+      await Promise.race([renderer.prepare(scene),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("P1 real scene preparation timed out: "+JSON.stringify(snapshot(scene)))),Math.max(0,deadline-performance.now()));})]);
+      preparedScenes.add(scene);
+    }finally{clearTimeout(timer);}
+  };
+  const submitFreshView = async (scene,camera,deadline) => {
+    while(performance.now()<deadline){
+      const before=view()?.frameCount??0;latestHdrTex=null;lastReflPasses=[];lastWorldRoute=null;
+      renderer.render(scene,camera);
+      await device.queue.onSubmittedWorkDone();
+      const advanced=(view()?.frameCount??0)>before;
+      if(renderer.deviceLost||errors.length||drainErrors.length)throw new Error("P1 actual frame error: "+JSON.stringify(snapshot(scene)));
+      if(advanced&&latestHdrTex){
+        check(latestHdrTex.format==="rgba16float"&&latestHdrTex.width===W&&latestHdrTex.height===H,"P1 actual HDR product identity "+JSON.stringify(snapshot(scene)));
+        return;
+      }
+      await drainPending(scene,deadline);
+    }
+    throw new Error("P1 no fresh native View frame: "+JSON.stringify(snapshot(scene)));
+  };
   const tick = async (scene, camera, n, onFrame = null) => {
+    await prepareCold(scene,performance.now()+120000);
     for (let i = 0; i < n; i++) {
       if (onFrame) onFrame(i);
-      renderer.render(scene, camera);
-      await device.queue.onSubmittedWorkDone();
+      await submitFreshView(scene,camera,performance.now()+120000);
     }
   };
 
-  const waitWorldReady = async (scene, camera, maxFrames = 140) => {
-    for (let f = 0; f < maxFrames; f++) {
-      renderer.render(scene, camera);
-      await device.queue.onSubmittedWorkDone();
-      const ev = renderer.globalIlluminationEvidence(scene);
-      if (ev?.worldReady && lastReflPasses.includes("Refl/HitLight")) {
-        return f + 1;
-      }
-      await new Promise(resolve => setTimeout(resolve, 8));
+  const waitWorldReady = async (scene, camera, _legacyMaxFrames = 140) => {
+    const deadline=performance.now()+120000;
+    await prepareCold(scene,deadline);
+    let accepted=0;
+    while(performance.now()<deadline){
+      await submitFreshView(scene,camera,deadline);accepted++;
+      const s=snapshot(scene);
+      if(s.world?.worldReady&&s.nativeHdr&&s.ownerActive&&s.ownerFence&&s.passes.includes("Refl/TraceCwbvh8")&&s.passes.includes("Refl/HitLight")&&s.passes.includes("Refl/ShadeWorld"))return accepted;
+      await drainPending(scene,deadline);
     }
-    return maxFrames;
+    throw new Error("P1 actual world/HitLight not ready: "+JSON.stringify(snapshot(scene)));
   };
 
   const dispose = async (scenes) => {
@@ -586,7 +636,6 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       dynBox.updateMatrices();
       scene.add(dynBox);
 
-      if (materialOnly) await harness.renderer.prepare(scene);
       await harness.waitWorldReady(scene, camera, 140);
       // Move dynamic box across 8 frames to guarantee non-identity motion matrix & exact HitLight tracking
       await harness.tick(scene, camera, 8, (i) => {

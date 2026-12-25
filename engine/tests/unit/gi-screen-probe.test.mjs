@@ -19,8 +19,9 @@ import {
   giScreenProbeScreenResolveWgsl,
   giScreenProbeScreenTraceWgsl,
   giScreenProbeWorldTraceWgsl,
+  giScreenProbeWorldTraceCwbvh8Wgsl, decodeGiWorldTraversalAudit,
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
-import { GI_SCREEN_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_screen_trace.js";
+import { GI_SCREEN_TRACE_WGSL, decodeGiScreenMiss, GI_SCREEN_REASON } from "../../.test-dist/shaders/gi/gi_screen_trace.js";
 
 test("giScreenProbeGrid and ray budgets match G6-P 16 px octahedral profiles", () => {
   assert.equal(GI_SCREEN_PROBE_TILE, 16);
@@ -101,6 +102,33 @@ test("gi_screen_trace implements Strategy 2 toward-camera rejection and t_last_c
   assert.doesNotMatch(GI_SCREEN_TRACE_WGSL, /sssr_march/);
 });
 
+test("R5.01 raw hit and final world qualification remain distinct, compact ABI unchanged",()=>{
+  const pack=(raw,final,steps,self)=>(raw|(final<<8)|(steps<<16)|(self<<24))>>>0;
+  assert.deepEqual(decodeGiScreenMiss(pack(0,GI_SCREEN_REASON.grazing,24,3)),{raw:0,final:9,steps:24,selfAdvance:3});
+  assert.deepEqual(decodeGiScreenMiss(pack(0,GI_SCREEN_REASON.dynamic,12,0)),{raw:0,final:10,steps:12,selfAdvance:0});
+  assert.deepEqual(decodeGiScreenMiss(pack(GI_SCREEN_REASON.budget,GI_SCREEN_REASON.budget,24,2)),{raw:3,final:3,steps:24,selfAdvance:2});
+  for(const subgroup of [false,true]){
+    const source=giScreenProbeScreenTraceWgsl(subgroup);
+    assert.match(source,/finalReason = 9u/);assert.match(source,/finalReason = 10u/);
+    assert.match(source,/hit\.missReason \| \(finalReason << 8u\)/);
+    assert.match(source,/bitcast<u32>\(screenHitDist\)/);
+  }
+});
+
+test("R5.01 audit counts actual calls and cached replay without ordinary shader work; R5.05 revert retains exact guard",()=>{
+  const pack=(kind,slot,calls,reasons,cached)=>(kind|(slot<<2)|(calls<<18)|(reasons<<23)|(cached<<28))>>>0;
+  assert.deepEqual(decodeGiWorldTraversalAudit(pack(1,42,3,5,2)),{kind:1,materialSlot:42,calls:3,reasons:5,cached:2});
+  for(const replay of [null,false,true]){
+    const normal=giScreenProbeWorldTraceCwbvh8Wgsl(replay),audit=giScreenProbeWorldTraceCwbvh8Wgsl(replay,true);
+    assert.doesNotMatch(normal,/var auditCalls|var auditCached/);
+    assert.match(audit,/auditCalls=min\(auditCalls/);
+    assert.match(audit,replay===true?/let wasCached=\(replay_journal/:/let wasCached=false/);
+    assert.match(normal,/worldTraceFlags & 16u/);
+    assert.match(normal,/gi_tangent_clear_certificate\(hit,tangentOrigin,tangentDirection,tanLen\)/);
+    assert.match(normal,/stepIsWallCheck = true/);
+  }
+});
+
 test("G6-P screen probe WGSL passes preserve 3-stage Compact Indirect isolation, 8x8 oct reuse, and anchor A2", () => {
   const place = giScreenProbePlaceWgsl();
   assert.match(place, /fn gi_screen_probe_place\(/);
@@ -141,4 +169,36 @@ test("G6-P screen probe WGSL passes preserve 3-stage Compact Indirect isolation,
   assert.match(octSpatial, /gi_hemi_oct_cell_solid_angle\(/);
   assert.match(octSpatial, /gi_probe_pack_sh0/);
   assert.match(octSpatial, /gi_probe_pack_sh1/);
+});
+
+
+test("R5.06 actual angular support survives SH projection without synthetic fill",()=>{
+ const s=giScreenProbeOctSpatialShWgsl(8,false,true);
+ assert.match(s,/wg_direction_count\[flatCell\] = 1u/);
+ assert.match(s,/complete_direction_support = wg_direction_count\[pBaseCell\] == GI_OCT_CELLS/);
+ assert.match(s,/sh_r = local_sh_r_sum \* inv4Pi/);
+ assert.doesNotMatch(s,/missingOmega|meanLoc|blockFillRad/);
+ // Independent angular integral: a known black bin carries support, an
+ // unobserved bright-compatible bin may not inherit the observed bright mean.
+ const solidAngles=[];for(let y=0;y<8;y++)for(let x=0;x<8;x++)solidAngles.push(giScreenProbeHemiOctCellSolidAngle([((x+.5)/8)*2-1,((y+.5)/8)*2-1]));
+ const truth=Array(64).fill(0);truth[0]=10;const observed=new Set([0,1]);
+ const dc=truth.reduce((v,x,i)=>v+(observed.has(i)?x*solidAngles[i]:0),0)/(4*Math.PI);
+ const legacy=dc*2*Math.PI/(solidAngles[0]+solidAngles[1]);
+ assert.ok(dc>0&&legacy>dc*10);assert.equal(observed.size,2);assert.equal(truth[1],0);
+});
+
+// R5.05 heap certificate traversal: CPU mirror only checks the exact bounded
+// enumeration invariant; actual BLAS/TLAS geometry is separately GPU-tested.
+test("R5.05 stackless heap skips only proved subtrees, never an unvisited overlapping leaf",()=>{
+  const next=i=>{while((i&1)!==0)i>>>=1;return i===0?0:i+1;};
+  const walk=(leafCount,disjoint,self,cap=64)=>{let i=1,visited=[];for(let n=0;n<cap;n++){if(i===0)return {clear:true,visited};visited.push(i);if(disjoint.has(i)){i=next(i);continue;}if(i<leafCount){i*=2;continue;}if(i!==self)return {clear:false,visited};i=next(i);}return {clear:i===0,visited};};
+  for(const leaves of [1,2,4,8,16,32]){
+    const all=walk(leaves,new Set(),-1);assert.equal(all.clear,false);
+    const onlyLeaves=new Set(Array.from({length:leaves},(_,i)=>leaves+i));
+    assert.equal(walk(leaves,onlyLeaves,-1).clear,true);
+    for(let i=leaves;i<2*leaves;i++){const rest=new Set(onlyLeaves);rest.delete(i);assert.equal(walk(leaves,rest,-1).clear,false);assert.equal(walk(leaves,rest,i).clear,true);}
+  }
+  assert.deepEqual(walk(128,new Set([2,3]),-1),{clear:true,visited:[1,2,3]});
+  assert.equal(walk(128,new Set(Array.from({length:128},(_,i)=>128+i)),-1).clear,false,"no unbounded certification after 64 visits");
+  assert.equal(walk(8,new Set([2,6]),7).clear,false,"other unvisited overlapping subtree cannot be ignored");
 });

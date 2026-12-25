@@ -1,3 +1,4 @@
+import type { GiReceiverCurrentResources } from "../gi/GiScreenProbes.js";
 import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_FORMAT } from "../../shaders/sssr/sssr_surface_lobes.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -233,6 +234,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly giProbeGeometry?: GPUBuffer;
   readonly giEnvDiffuse?: GPUTexture;
   readonly giEnvVisibility?: GPUTexture;
+  readonly giReceiverCurrent?: GiReceiverCurrentResources;
   readonly vbaoParams?: InlineVbaoParamsInput;
 }
 
@@ -3494,6 +3496,7 @@ export class NativeSurface {
         giProbeGeometry: resolve?.giProbeGeometry,
         giEnvDiffuse: resolve?.giEnvDiffuse,
         giEnvVisibility: resolve?.giEnvVisibility,
+        giReceiverCurrent: resolve?.giReceiverCurrent,
         vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams,
         consumeLocalClosureWaves: state.deferredGbuf.closurePoolPlan.maxWaves > 1
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)

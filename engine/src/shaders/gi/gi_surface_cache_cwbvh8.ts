@@ -1375,7 +1375,7 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
   }
 
   var bounceRadiance = vec3f(0.0);
-  if !sourceIncomplete && select(validRays > 0u, validRays == kRays, revertEnergy) {
+  if !sourceIncomplete && validRays == kRays {
     flags |= GI_SC_BOUNCE_VALID;
     bounceRadiance = bounceSum * (1.0 / f32(validRays));
   }

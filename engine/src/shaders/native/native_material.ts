@@ -53,6 +53,8 @@ export interface NativeMaterialProgram {
   /** Nongeometry inputs are immutable material-instance data in the publication,
    * not a single value shared by every instance of an execution bin. */
   readonly instanceInputs?: boolean;
+  /** Private world-hit marker, proven on the unsliced physical source graph. */
+  readonly terminalAuthoredSky?: boolean;
 }
 
 export type NativeMaterialFrequency = "constant" | "material" | "dynamic" | "resource" | "sample";

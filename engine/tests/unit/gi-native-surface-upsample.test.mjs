@@ -92,7 +92,14 @@ test("VSM receiver plane gradient clamps grazing slopes to [-8, 8] while preserv
 test("Wave 3 Unified Reflections inline GI oct, HW-trilinear r8unorm SDF EMPTY/UNKNOWN, and relaxed crease fallback", () => {
   const reflSrc = readFileSync(new URL("../../src/shaders/sssr/sssr_intersect.ts", import.meta.url), "utf8");
   assert.match(reflSrc, /fn refl_sample_gi_oct\(/, "HybridReflections must sample GI octFiltered as fallback for unresolved misses");
-  assert.match(reflSrc, /refl_world_miss_offset\(/, "HybridReflections must enqueue unresolved misses to tiered CWBVH-8 / World SDF world trace");
+  // The old refl_world_miss_offset helper was retired with the exact
+  // split front/tail queue. Assert admission AND both consumer routes.
+  assert.match(reflSrc, /if \(!shaded_inline\) \{[\s\S]*?if \(cwbvh_eligible\) \{[\s\S]*?atomicAdd\(&counts\[1\], 1u\)[\s\S]*?hit_work_unsorted\[slot\] = entry;[\s\S]*?queued_world = true;[\s\S]*?else if \(has_sdf\) \{[\s\S]*?atomicAdd\(&counts\[2\], 1u\)[\s\S]*?hit_work_unsorted\[cap - 1u - back_idx\] = entry;[\s\S]*?queued_world = true;/,
+    "Unresolved ray must publish its exact original entry to the admitted CWBVH front or SDF tail");
+  assert.match(reflSrc, /args\.cwbvh_args = vec4u\(cx, cy, [^;]+cwbvh_cnt\);/);
+  assert.match(reflSrc, /args\.sdf_args = vec4u\(sx, sy, [^;]+sdf_cnt\);/);
+  assert.match(reflSrc, /ray_miss_buf\[dst\] = entry;/, "CWBVH compaction must preserve the original ray entry");
+  assert.match(reflSrc, /ray_miss_buf\[tail_pos\] = hit_work_unsorted\[tail_pos\];/, "SDF consumer must preserve the exact back-queue entry");
 
   const wsSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_sdf.ts", import.meta.url), "utf8");
   const wtSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_trace.ts", import.meta.url), "utf8");

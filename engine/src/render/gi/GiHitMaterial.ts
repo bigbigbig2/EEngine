@@ -38,6 +38,28 @@ function supportsHitInputs(graph: CompiledAppearanceGraph): boolean {
   return giUnsupportedHitInputs(graph).length === 0;
 }
 
+/** Only the authenticated exact source emitter with no other physical closure.
+ * Check the complete graph BEFORE selecting the world shading roots. */
+export function giIsTerminalAuthoredSky(graph: CompiledAppearanceGraph): boolean {
+  if (!graph.authoredSky) return false;
+  const roots = graph.outputs;
+  const emission = roots.emissive;
+  if (emission?.length !== 3 || !emission.every((id,channel) => {
+    const n=graph.instructions[id];
+    return n?.kind === "input" && n.input === AUTHORED_SKY_INPUT && n.channel === channel;
+  })) return false;
+  const zero = (name:string,width:number,optional=false) => {
+    const refs=roots[name];
+    return refs === undefined ? optional : refs.length===width && refs.every(id => {
+      const n=graph.instructions[id]; return n?.kind==="constant" && !n.dataConstant && n.value===0;
+    });
+  };
+  // Deliberately reject additional output families: their absence from the
+  // projected hit program is not evidence that their physical response is zero.
+  const allowed=new Set(["baseColor","alpha","metallic","roughness","occlusion","emissive","normalTS","normalTSValidity","ior","specularWeight","specularColor","coatWeight","coatRoughness","coatNormalTS","coatIor","coatDarkening","coatTint"]);
+  return Object.keys(roots).every(name=>allowed.has(name)) && zero("baseColor",3) && zero("metallic",1) && zero("specularWeight",1) && zero("coatWeight",1,true);
+}
+
 export type GiResolvedHitMaterialBindings =
   | {
       readonly ok: true;
@@ -86,9 +108,13 @@ export function giResolveHitMaterialBindings(
       unsupportedInputs: combined,
     };
   }
+  const lowered=lowerNativeMaterial(graph);
+  const program=giIsTerminalAuthoredSky(source.graph) && lowered.outputs.emissive
+    ? Object.freeze({...lowered, key:`${lowered.key}/terminal-authored-sky`, terminalAuthoredSky:true})
+    : lowered;
   return {
     ok: true,
-    material: createNativeMaterialBindings({ ...source, graph, program: lowerNativeMaterial(graph) }),
+    material: createNativeMaterialBindings({ ...source, graph, program }),
     coverage: coverageGraph === null ? null : createNativeCoverageBindings({
       ...source,
       program: lowerNativeMaterial(source.graph),

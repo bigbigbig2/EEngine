@@ -13,12 +13,21 @@
  *     (0 foreground backface false hits, 0 thin-wall tunneling on 1650 Ti Sponza).
  */
 
+/** Raw and final codes are deliberately independent: raw hit may be rejected
+ * by the real geometric/dynamic consumer. Only world queue entries carry this
+ * compact audit word; screen hits retain their exact float distance ABI. */
+export const GI_SCREEN_REASON = Object.freeze({hit:0,invalidProjection:1,offscreen:2,budget:3,selfExit:4,thicknessNear:5,thicknessFar:6,toward:7,noSurface:8,grazing:9,dynamic:10,nearClip:11,rangeEnd:12} as const);
+export function decodeGiScreenMiss(word:number) {
+  return {raw:word&255,final:(word>>>8)&255,steps:(word>>>16)&255,selfAdvance:word>>>24};
+}
 export const GI_SCREEN_TRACE_WGSL = /* wgsl */ `
 struct GiScreenHit {
   hit: bool,
   hitPixel: vec2i,
   hitZ: f32,
-  missReason: u32, // 0=screenHit, 1=offscreen/clip/budget, 2=thicknessFail, 3=towardCameraReject
+  missReason: u32, // raw classifier; final qualification happens at consumer
+  steps: u32,
+  selfAdvance: u32,
   safeWorldOrigin: vec3f,
 }
 
@@ -120,6 +129,8 @@ fn gi_screen_trace(
   var hitPixel = vec2i(-1);
   var hitZ = 0.0;
   var missReason = 1u;
+  var steps = 0u;
+  var selfAdvance = 0u;
   var safeWorldOrigin = worldOrigin;
 
   let viewOrigin = (viewMatrix * vec4f(worldOrigin, 1.0)).xyz;
@@ -139,6 +150,7 @@ fn gi_screen_trace(
       }
     }
   }
+  if !canMarch { missReason = 11u; }
   var lastClearScreenT = 0.0;
   var origin = vec3f(0.0);
   var direction = vec3f(0.0);
@@ -164,11 +176,14 @@ fn gi_screen_trace(
       let maxSteps = select(24u, 12u, towardCamera);
       let nearestMip0Dims = textureDimensions(nearestDepth, 0);
 
+      missReason = 3u; // exhausted iteration count unless an explicit exit below
       for (var iter = 0u; iter < maxSteps; iter++) {
         if !all(pos.xy > vec2f(0.0)) || !all(pos.xy < vec2f(1.0)) ||
             pos.z <= 0.0 || pos.z >= 1.0 || dist >= 1.0 {
+          missReason = select(2u, 12u, dist >= 1.0);
           break;
         }
+        steps += 1u;
         let mipDims = select(max(nearestMip0Dims >> vec2u(u32(max(mip - 1, 0))), vec2u(1u)), ext, mip == 0);
         let cellF = pos.xy * vec2f(mipDims);
         let cell = clamp(vec2i(cellF), vec2i(0), vec2i(mipDims) - vec2i(1));
@@ -195,7 +210,7 @@ fn gi_screen_trace(
             if towardCamera {
               // Moving toward camera and crossed a foreground pixel: never accept a single-depth
               // backface hit; hand off safely to SDF from t_last_clear.
-              missReason = 3u;
+              missReason = 7u;
               break;
             }
             let deltaPx = abs(pos.xy - origin.xy) * dims0;
@@ -210,17 +225,21 @@ fn gi_screen_trace(
                 missReason = 0u;
                 break;
               }
+              missReason = select(5u, 6u, linRay > linSurf);
             } else if !any(deltaPx >= vec2f(2.0)) {
               // Still inside the 2-px self-intersection guard around origin: advance across this pixel
               // instead of prematurely aborting Screen HiZ on iteration 0.
               let stepT = min(inter.x, inter.y);
               if stepT > dist + 1e-6 && stepT < 1.0 {
+                selfAdvance += 1u;
                 dist = stepT;
                 pos = origin + direction * dist;
                 continue;
               }
+              missReason = 4u;
+            } else {
+              missReason = 8u;
             }
-            missReason = 2u;
             break;
           }
           mip--;
@@ -236,6 +255,6 @@ fn gi_screen_trace(
       }
     }
   }
-  return GiScreenHit(hitFlag, hitPixel, hitZ, missReason, safeWorldOrigin);
+  return GiScreenHit(hitFlag, hitPixel, hitZ, missReason, steps, selfAdvance, safeWorldOrigin);
 }
 `;

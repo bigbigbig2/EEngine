@@ -16,8 +16,8 @@ export function screenSpaceReflectionRate(resolution: ScreenSpaceReflectionResol
 /** Fixed-rate opaque reflections. Quarter-rate and low-rate divide both axes by four and two respectively. Allocation failure throws without changing rate. Settings are device independent; changes
  * are applied to a submitted frame atomically. Invalid patches throw and leave
  * the caller's immutable snapshot intact. The effective roughness ceiling is the
- * minimum of maxRoughness and roughnessFadeEnd. The final 9/11 to 1 of that
- * perceptual range blends the SSR correction back to the original IBL.
+ * minimum of maxRoughness and roughnessFadeEnd. The interval sqrt(0.45) to 1 of that
+ * perceptual range smoothly blends each lobe correction back to the original IBL.
  * Cost scales with eligible ray/tile work. */
 export interface ScreenSpaceReflectionsSettings {
   readonly enabled: boolean;

@@ -12,7 +12,7 @@ import type { GPUViewContext } from "../ViewContext.js";
 import type { ActiveCoverageMaterials, WorldSceneQuery, WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
-import { GI_DYNAMIC_MASK_WORDS, GiDynamicClassifier } from "./GiDynamicClassifier.js";
+import { GI_DYNAMIC_MASK_WORDS, GI_DIRTY_BOX_KIND_LOCAL_LIGHT, GI_DIRTY_EVENT_LOCAL_LIGHT, GiDynamicClassifier, type GiDirtyBox } from "./GiDynamicClassifier.js";
 import { GiLightGrid } from "./GiLightGrid.js";
 import {
   GI_LEASE_MAX_BYTES_PERFORMANCE,
@@ -22,7 +22,7 @@ import {
 } from "./GiSceneLease.js";
 import type { GiSceneMaterials } from "./GiSceneMaterials.js";
 import { GiSceneQuery } from "./GiSceneQuery.js";
-import { GiScreenProbes } from "./GiScreenProbes.js";
+import { GiScreenProbes, type GiReceiverCurrentResources } from "./GiScreenProbes.js";
 import { GiSurfaceCache, type GiSunVsmInputs, type GiWorldTraceMode } from "./GiSurfaceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
 import {
@@ -85,6 +85,7 @@ export interface GiRendererFrame {
   /** 0-frame spatial-only directional EnvDirect SH-L1 (120x68 rgba32uint, E_pre scaled, zero temporal EMA). */
   readonly envDiffuse: GPUTexture;
   readonly envVisibility: GPUTexture;
+  readonly receiverCurrent?: GiReceiverCurrentResources;
   readonly serial: number;
   readonly sampleFrameIndex: number;
   readonly primary: boolean;
@@ -469,6 +470,7 @@ export class GiRenderer {
     let probeGeometry = this.neutralProbeGeometry;
     let envDiffuse = this.neutralSh0;
     let envVisibility = this.neutralSh1;
+    let receiverCurrent: GiReceiverCurrentResources | undefined;
     if (override !== null) {
       active = true;
       fade = 1;
@@ -500,6 +502,7 @@ export class GiRenderer {
         probeGeometry = output.probeGeometry;
         envDiffuse = output.envDiffuse;
         envVisibility = output.envVisibility;
+        if(this.surfaceCache!==null)receiverCurrent={...output.receiverCurrent,camera:input.view.camera.buffer,cache:this.surfaceCache.lookupResources};
       }
     } else {
       state.warmFrames = 0;
@@ -517,6 +520,7 @@ export class GiRenderer {
       probeGeometry,
       envDiffuse,
       envVisibility,
+      receiverCurrent,
       serial: input.frameIndex,
       sampleFrameIndex,
       primary,
@@ -679,6 +683,7 @@ export class GiRenderer {
     let flushStepProbeHistoryForScreen = false;
     let envSkyChanged = false;
     if (frame.primary && this.encodedSerial !== frame.serial) {
+      this.surfaceCache?.beginTransportFrame();
       this.encodedSerial = frame.serial;
       const view = this.views.get(input.view);
       // G3a: read GpuScene's bounded CPU change log for dynamic-mask & dirty-box classification;
@@ -771,49 +776,9 @@ export class GiRenderer {
           hadStep: false,
           dirtyBoxes: [],
         };
-        const frustum = input.view.camera.camera.frustum;
-        let lightAffectsView =
-          captureAmortizationOff("revert.m3-gi-offfrustum-light") || lightSync.fullReset;
-        if (!lightAffectsView && lightSync.dirtyBoxes.length > 0) {
-          for (let bi = 0; bi < lightSync.dirtyBoxes.length; bi++) {
-            const b = lightSync.dirtyBoxes[bi]!;
-            const pad = Math.max(b.influenceRadius, 1.5);
-            const hx = 0.5 * (b.max[0] - b.min[0]);
-            const hy = 0.5 * (b.max[1] - b.min[1]);
-            const hz = 0.5 * (b.max[2] - b.min[2]);
-            const isSphere = Math.abs(hx - hy) < 1e-3 && Math.abs(hx - hz) < 1e-3;
-            const cx = 0.5 * (b.min[0] + b.max[0]);
-            const cy = 0.5 * (b.min[1] + b.max[1]);
-            const cz = 0.5 * (b.min[2] + b.max[2]);
-            let inside = true;
-            for (let pi = 0; pi < 6; pi++) {
-              const o = pi * 4;
-              const nx = frustum[o]!;
-              const ny = frustum[o + 1]!;
-              const nz = frustum[o + 2]!;
-              const nw = frustum[o + 3]!;
-              if (nx === 0 && ny === 0 && nz === 0) continue;
-              if (isSphere) {
-                if (nx * cx + ny * cy + nz * cz + nw < -(hx + pad)) {
-                  inside = false;
-                  break;
-                }
-              } else {
-                const px = nx >= 0 ? b.max[0] + pad : b.min[0] - pad;
-                const py = ny >= 0 ? b.max[1] + pad : b.min[1] - pad;
-                const pz = nz >= 0 ? b.max[2] + pad : b.min[2] - pad;
-                if (nx * px + ny * py + nz * pz + nw < 0) {
-                  inside = false;
-                  break;
-                }
-              }
-            }
-            if (inside) {
-              lightAffectsView = true;
-              break;
-            }
-          }
-        }
+        // Local optical support is now classified at the actual receiver/source
+        // in the shared dirty product. Camera-frustum and room-scale motion heuristics
+        // no longer trigger a whole-view history reset for bounded changes.
         const smoothPhysicalSunOnly =
           this.smoothSunTickFrame === input.frameIndex &&
           frame.lightingResponse !== 1 &&
@@ -825,26 +790,10 @@ export class GiRenderer {
           this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 12);
           this.probeStepStage1Frame = input.frameIndex;
           flushStepProbeHistoryForScreen = !captureAmortizationOff("revert.gi-sharc-dual-window");
-        } else if (
-          lightSync.fullReset ||
-          (lightSync.hadStep && lightAffectsView) ||
-          g3aStep.dirtyBoxes.length > 0 ||
-          g3aStep.hasMacroOccluderMotion ||
-          (lightSync.changed && lightAffectsView) ||
-          fastSmoothSunSweep
-        ) {
-          // Discrete local-light toggle/power step affecting the current camera frustum gets a 1-frame
-          // stage-1 snap (f0) + 1-frame stage-3 fresh-PrevLit oct flush (f1) + 16-frame stage-2 settle (f2..f17).
-          // Off-frustum local lights still invalidate SHaRC dirtyBoxes below without wiping visible ScreenProbes!
-          // Continuous dynamic transforms (needsInPlaceRefresh, even after Plane-2 promotion when dirtyBoxes=[]),
-          // smooth in-frustum local-light orbits, and smooth physical sun progression use stage-2 settle ONLY.
+        } else if (lightSync.fullReset || fastSmoothSunSweep) {
+          // Only genuinely unbounded light support or a global sun event can require
+          // global response. Bounded light and geometry edits use current dirty receipts.
           this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 16);
-          if (lightSync.hadStep && lightAffectsView) {
-            this.probeStepStage1Frame = input.frameIndex;
-            if (!captureAmortizationOff("revert.gi-sharc-dual-window")) {
-              flushStepProbeHistoryForScreen = true;
-            }
-          }
         }
 
         const inlineWorld =
@@ -902,19 +851,18 @@ export class GiRenderer {
             if (discreteEnvOrSunEvent || input.resetHistory) {
               surfaceCache.invalidateEnvironment(command);
             }
-            if (lightSync.changed && lightSync.fullReset) {
-              surfaceCache.invalidateLocalLightsFull(command);
-            }
-            const combinedBoxes =
-              g3aStep.dirtyBoxes.length > 0 && lightSync.dirtyBoxes.length > 0
-                ? [...g3aStep.dirtyBoxes, ...lightSync.dirtyBoxes]
-                : g3aStep.dirtyBoxes.length > 0
-                  ? g3aStep.dirtyBoxes
-                  : lightSync.dirtyBoxes;
+            const geometryTransport = this.lightGrid?.occluderTransportSources(g3aStep.dirtyBoxes) ?? [];
+            const globalLightSupport: GiDirtyBox[] = lightSync.changed && lightSync.fullReset
+              ? [{ min:[-3e30,-3e30,-3e30],max:[3e30,3e30,3e30],
+                   kind:GI_DIRTY_BOX_KIND_LOCAL_LIGHT,influenceRadius:0,eventMask:GI_DIRTY_EVENT_LOCAL_LIGHT }]
+              : [];
+            const combinedBoxes = [...g3aStep.dirtyBoxes, ...lightSync.dirtyBoxes, ...globalLightSupport];
             if (combinedBoxes.length > 0) {
-              surfaceCache.setDirtyBoxes(combinedBoxes);
+              surfaceCache.setDirtyBoxes(combinedBoxes,geometryTransport);
             }
-            if (flushStepProbeHistoryForScreen) {
+            if (lightSync.hadStep && !captureAmortizationOff("revert.gi-sharc-dual-window")) {
+              // Separate direct/current source refresh from the screen-history decision;
+              // this existing burst visits only eligible current dirty cells.
               surfaceCache.notifyDiscreteStep();
             }
           }

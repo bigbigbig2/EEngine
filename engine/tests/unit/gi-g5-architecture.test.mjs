@@ -1,3 +1,4 @@
+import {giReceiverAtlasLayout} from "../../.test-dist/shaders/gi/gi_receiver_atlas.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -27,12 +28,13 @@ test("G6-P 16x16 octahedral probe grid, structured ray budgets, and pixel denois
   assert.equal(giScreenProbeRayBudget(1280, 720, "performance"), 28800);
   assert.equal(giScreenProbeRayBudget(1280, 720, "quality"), 115200);
 
-  // Pixel denoiser resolution: div=4 at native 1080p performance (<= 36 MiB VRAM), div=2 at 0.67x sub-native & quality
-  assert.equal(giPixelDenoiseDiv("performance"), 4);
+  // The fine lattice is invariant; actual work is selected by geometry/radiance, never viewport area.
+  assert.equal(giPixelDenoiseDiv("performance"), 2);
   assert.equal(giPixelDenoiseDiv("performance", 1286, 723), 2);
   assert.equal(giPixelDenoiseDiv("quality"), 2);
-  assert.deepEqual(giPixelDenoiseGrid(1920, 1080, "performance"), { width: 480, height: 270, count: 129600 });
+  assert.deepEqual(giPixelDenoiseGrid(1920, 1080, "performance"), { width: 960, height: 540, count: 518400 });
   assert.deepEqual(giPixelDenoiseGrid(1286, 723, "performance"), { width: 643, height: 362, count: 232766 });
+  for(const w of [1099,1100,1101,1200])assert.equal(giPixelDenoiseGrid(w,1000,"performance").width,Math.ceil(w/2));
   assert.deepEqual(giPixelDenoiseGrid(1920, 1080, "quality"), { width: 960, height: 540, count: 518400 });
 });
 
@@ -78,7 +80,7 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   assert.match(octSpat, /@workgroup_size\(8, 8, 1\)/);
   assert.match(octSpat, /let planeDist = abs\(dot\(nPos - cPos, cN\)\);/);
   assert.match(octSpat, /if fcLen <= 0\.03 \|\| dot\(fromCenter, cN\) <= 0\.0/);
-  assert.match(octSpat, /let invOmega = 0\.5 \/ effOmegaRad;/);
+  assert.match(octSpat, /let sh_r = local_sh_r_sum \* inv4Pi;/);
 
   const edgeStab = giEdgeStabilizeWgsl();
   assert.match(edgeStab, /fn gi_edge_stabilize\(/);
@@ -102,7 +104,7 @@ if (typeof globalThis.GPUTextureUsage === "undefined") {
   globalThis.GPUTextureUsage = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8 };
 }
 
-test("Wave 3 GiScreenProbes mock-GPU lifecycle: 1 coalesced Compute Pass Scope, div=4/2 outputs, abort rollback, VRAM <= 24 MiB @1080p perf", async () => {
+test("Wave 3 GiScreenProbes mock-GPU lifecycle: 1 coalesced Compute Pass Scope, fixed receiver lattice outputs, abort rollback, legacy VRAM cap", async () => {
   const destroyed = { tex: 0, buf: 0 };
   const created = { tex: 0, buf: 0 };
   const passLabels = [];
@@ -153,9 +155,11 @@ test("Wave 3 GiScreenProbes mock-GPU lifecycle: 1 coalesced Compute Pass Scope, 
 
   const view = {};
   const outPerf = probes.prepareView(view, 1920, 1080, "performance", Promise.resolve());
-  assert.deepEqual(outPerf.diffuse.size, [480, 270]);
-  assert.deepEqual(outPerf.visibility.size, [480, 270]);
-  assert.deepEqual(outPerf.identity.size, [480, 270]);
+  assert.equal(outPerf.diffuse.size[0],960);
+  assert.equal(outPerf.visibility.size[0],960);
+  assert.deepEqual(outPerf.identity.size,outPerf.visibility.size);
+  assert.ok(outPerf.diffuse.size[1]>outPerf.identity.size[1],"compact SH0 directory is an actual physical prefix");
+  assert.ok(outPerf.identity.size[0]*outPerf.identity.size[1]>=480*270,"all parent records resident");
   // VRAM check: 1080p performance GiScreenProbes (M3: 8x8 octHistory[2] + CWBVH-8 hits + separated env SH) <= 36 MiB (total GI <= 96 MiB)
   const perfMiB = probes.byteLength / (1024 * 1024);
   assert.ok(perfMiB <= 36.0, `1080p performance GiScreenProbes VRAM ${perfMiB.toFixed(2)} MiB exceeded 36 MiB`);
@@ -231,4 +235,25 @@ test("Wave 3 GiScreenProbes mock-GPU lifecycle: 1 coalesced Compute Pass Scope, 
   await probes.retire(Promise.resolve());
   assert.equal(destroyed.tex, created.tex, "all textures must be destroyed on retire");
   assert.equal(destroyed.buf, created.buf, "all buffers must be destroyed on retire");
+});
+
+
+test("R5 receiver adaptive product preserves full fine fallback and distinguishes coarse absence",()=>{
+ const s=giEdgeStabilizeWgsl();
+ assert.match(s,/all\(firstTile==lastTile\)/);
+ assert.match(s,/any\(raw0!=base0\)/);
+ assert.match(s,/any\(tapKey!=key\)/);
+ assert.match(s,/canCoarse=canCoarse&&witness/);
+ assert.match(s,/doResolve=!skipChildren&&lid!=leader/);
+ assert.match(s,/sampleWinner\.positionDepth\.w,-1\.0/);
+ assert.match(s,/ownerCode = outReceiverCode \| select\(0u, 32u, directSupport\)/);
+});
+
+
+test("R5 sparse exact atlas cost and fine capacity are explicit",()=>{
+ const a=giReceiverAtlasLayout(1920,1080,0),b=giReceiverAtlasLayout(1920,1080,8640);
+ assert.equal(a.parentCount,129600);assert.equal(a.fineCapacity,0);
+ assert.equal(a.directoryTexels,32400);assert.equal(b.fineCapacity,8640);
+ assert.ok(b.bytes-a.bytes>=8640*80);
+ assert.ok(b.sh0Height>b.recordHeight);
 });

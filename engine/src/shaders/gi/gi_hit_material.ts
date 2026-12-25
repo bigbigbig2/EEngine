@@ -82,7 +82,11 @@ fn gi_hit_coverage(base: u32, inputs: NativeMaterialInputs) -> u32 {
 }` : /* wgsl */ `
 fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let values = native_material_evaluate(base, inputs);
-  ${program.outputs._eeClosureDistribution !== undefined ? `
+  ${program.terminalAuthoredSky && program.outputs.emissive !== undefined ? `
+  // Bit31 identifies terminal authored Le. Bit30 makes this a finite normal
+  // f32 bit pattern (-2), not a negative-zero marker subject to canonicalization.
+  return GiHitMaterial(vec3f(0.0),max(${vector("emissive","vec3f(0.0)")},vec3f(0.0)),vec3f(0.0,0.0,1.0),0.0,bitcast<f32>(0xc0000000u));
+  ` : program.outputs._eeClosureDistribution !== undefined ? `
   let independentDiffuse = ${vector("_eeClosureDiffuse","vec3f(0.0)")};
   let independentGlossy = ${vector("_eeClosureGlossy","vec3f(0.0)")};
   let independentRoughness = ${scalar("_eeClosureRoughness","0.0")};

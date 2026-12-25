@@ -391,6 +391,14 @@ export class GeometryProductMultiRuntimeV1 implements GeometryProductPageLocatio
         }
         return undefined;
       },
+      certifiedRenderBounds:(geometrySlot:number)=>{
+        for(const entry of owner.#current.values()){
+          const a=entry.allocation;
+          if(entry.state==="active"&&a&&geometrySlot>=a.assetBegin&&geometrySlot<a.assetBegin+a.assetCount)
+            return entry.residency!.certifiedRenderBounds(geometrySlot-a.assetBegin);
+        }
+        return undefined;
+      },
       productGeneration: active?.generation ?? 0,
       get pageCount() {
         return owner.#pageCursor;

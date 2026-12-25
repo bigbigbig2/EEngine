@@ -1078,6 +1078,19 @@ export class GpuNativeMaterialScene {
   get hasDeferredEon():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedEon===true);}
   get hasDeferredSlab1():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab1===true);}
   get hasDeferredSlab2():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab2===true);}
+  private readonly secondaryCoatByPublication = new WeakMap<GpuNativeMaterialPublication,ReadonlyMap<number,boolean>>();
+  /** Actual Native prepared closure source, not live mutable StandardMaterial. */
+  get secondaryCoatSlots():ReadonlyMap<number,boolean>|null{
+    const s=this.prepared??this.candidate??this.active;
+    if(!s||s.bootstrap||s.surfaceWeather||s.hasImpostors)return null;
+    let slots=this.secondaryCoatByPublication.get(s.publication);
+    if(!slots){
+      const values=new Map<number,boolean>();
+      for(const src of s.sources){if(!src.raster)return null;values.set(src.materialSlot,((src.raster.extendedTileFlags??0)&2)!==0);}
+      slots=values;this.secondaryCoatByPublication.set(s.publication,slots);
+    }
+    return slots;
+  }
   get hasDeferredCoat():boolean {return Boolean((this.prepared??this.candidate??this.active)?.surfaceWeather)||this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&2)!==0);}
   get hasDeferredTranslucency():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&4)!==0);}
 

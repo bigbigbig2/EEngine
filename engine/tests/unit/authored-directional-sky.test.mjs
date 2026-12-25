@@ -6,6 +6,8 @@ import {lowerNativeMaterial,projectNativeMaterial} from "../../.test-dist/shader
 import {StandardMaterial} from "../../.test-dist/material/StandardMaterial.js";
 import {configureAuthoredPortalMaterial} from "../../.test-dist/material/InternalAuthoredPortalMaterial.js";
 import {AUTHORED_SKY_INPUT,AUTHORED_SKY_WORDS,createAuthoredDirectionalSky,evaluateAuthoredDirectionalSky} from "../../.test-dist/material/InternalAuthoredDirectionalSky.js";
+import {giIsTerminalAuthoredSky} from "../../.test-dist/render/gi/GiHitMaterial.js";
+import {giHitMaterialWgsl} from "../../.test-dist/shaders/gi/gi_hit_material.js";
 import {RAY_MATERIAL_INPUT} from "../../.test-dist/shaders/native/native_ray_material_context.js";
 const fixture=JSON.parse(fs.readFileSync(new URL("../fixtures/r030-authored-sky-source.json",import.meta.url),"utf8"));
 const profile=createAuthoredDirectionalSky(fixture.profile);
@@ -36,4 +38,20 @@ test("unbound, stale or malformed authored source is rejected, not substituted",
   assert.throws(()=>createAuthoredDirectionalSky(broken),/Unqualified/);
   const b=new AppearanceGraphBuilder();b.output("emissive",b.input(AUTHORED_SKY_INPUT,3,"geometry"));
   assert.throws(()=>compileAppearanceGraph(b.build()),/exact private source/);
+});
+
+test("Only complete authenticated zero-closure sky is terminal Le; ordinary and mixed emitters are not",()=>{
+  const material=new StandardMaterial();configureAuthoredPortalMaterial(material,profile,false);
+  const full=compileAppearanceGraph(material.appearance_definition.graph);
+  assert.equal(giIsTerminalAuthoredSky(full),true);
+  const native=lowerNativeMaterial(full);
+  assert.equal(native.terminalAuthoredSky,undefined,"ordinary lowering/cache unaffected");
+  const terminal={...native,terminalAuthoredSky:true};
+  assert.match(giHitMaterialWgsl(terminal,false),/bitcast<f32>\(0xc0000000u\)/);
+  assert.doesNotMatch(giHitMaterialWgsl(terminal,false),/let dielectricF0/);
+  assert.doesNotMatch(giHitMaterialWgsl(terminal,true),/0xc0000000u/);
+  assert.equal(giIsTerminalAuthoredSky({...full,outputs:{...full.outputs,coatWeight:full.outputs.ior}}),false);
+  assert.equal(giIsTerminalAuthoredSky({...full,outputs:{...full.outputs,transmission:full.outputs.ior}}),false);
+  assert.equal(giIsTerminalAuthoredSky({...full,outputs:{...full.outputs,baseColor:full.outputs.normalTS}}),false);
+  assert.equal(giIsTerminalAuthoredSky({...full,authoredSky:undefined}),false);
 });

@@ -1,3 +1,4 @@
+import { giReceiverAtlasLayout } from "../../shaders/gi/gi_receiver_atlas.js";
 import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "./GiInlineAlphaReplay.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
@@ -47,6 +48,14 @@ import type { GiSurfaceCache, GiWorldTraceMode } from "./GiSurfaceCache.js";
 import type { GiWorldSdf } from "./GiWorldSdf.js";
 import type { GlobalIlluminationProfile } from "./GlobalIlluminationSettings.js";
 
+export interface GiReceiverCurrentSource {
+  readonly sh0: GPUTexture; readonly sh1: GPUTexture; readonly meta: GPUTexture;
+  readonly params: GPUBuffer; readonly counter: GPUBuffer;
+}
+export interface GiReceiverCurrentResources extends GiReceiverCurrentSource {
+  readonly camera: GPUBuffer;
+  readonly cache: Pick<GiSurfaceCache["lookupResources"],"keys"|"life"|"geometry"|"indirect"|"worldUniform">;
+}
 export interface GiScreenProbeOutput {
   readonly diffuse: GPUTexture;
   readonly visibility: GPUTexture;
@@ -56,6 +65,7 @@ export interface GiScreenProbeOutput {
   /** 0-frame spatial-only directional EnvDirect SH-L1 (120x68 rgba32uint, E_pre scaled, zero temporal EMA). */
   readonly envDiffuse: GPUTexture;
   readonly envVisibility: GPUTexture;
+  readonly receiverCurrent: GiReceiverCurrentSource;
 }
 
 export interface GiScreenProbeEncodeInput {
@@ -415,6 +425,8 @@ interface ScreenProbeViewResources {
   readonly outSh1View: readonly [GPUTextureView, GPUTextureView];
   readonly outMeta: readonly [GPUTexture, GPUTexture];
   readonly outMetaView: readonly [GPUTextureView, GPUTextureView];
+  readonly receiverCounter: GPUBuffer;
+  readonly receiverFineCapacity: number;
   readonly probeGeometry: GPUBuffer;
   readonly raySamples: GPUBuffer;
   readonly rayDirs: GPUBuffer;
@@ -429,6 +441,7 @@ interface ScreenProbeViewResources {
   cachedPipes: ScreenProbeCorePipelines | null;
   cachedOctPipes: ScreenProbeOctPipelines | null;
   cachedOctSpatialPipe: GPUComputePipeline | null;
+  cachedTransportOwner: GiSurfaceCache | null;
   placeG1: readonly [GPUBindGroup, GPUBindGroup] | null;
   screenTraceG1: GPUBindGroup | null;
   prepareG0: GPUBindGroup | null;
@@ -869,6 +882,8 @@ export class GiScreenProbes {
     readonly rayDirs: GPUBuffer;
     readonly missQueue: GPUBuffer;
     readonly hitQueue: GPUBuffer;
+    readonly sortedMissQueue: GPUBuffer;
+    readonly cwbvhHits: GPUBuffer;
     readonly counters: GPUBuffer;
     readonly octHistory: readonly [GPUTexture, GPUTexture];
     readonly probeSh0: GPUTexture;
@@ -897,6 +912,8 @@ export class GiScreenProbes {
       rayDirs: state.rayDirs,
       missQueue: state.rayQueue,
       hitQueue: state.rayQueue,
+      sortedMissQueue: state.sortedMissQueue,
+      cwbvhHits: state.cwbvhHits,
       counters: state.counters,
       octHistory: state.octHistory,
       probeSh0: state.probeSh0,
@@ -952,6 +969,7 @@ export class GiScreenProbes {
       probeGeometry: state.probeGeometry,
       envDiffuse: state.outEnvSh0[writeSlot],
       envVisibility: state.outEnvSh1[writeSlot],
+      receiverCurrent:{sh0:state.probeSh0,sh1:state.probeSh1,meta:state.probeFiltMeta,params:state.pixelParamsUniform,counter:state.receiverCounter},
     };
   }
 
@@ -993,8 +1011,6 @@ export class GiScreenProbes {
       makeTexSized(label, grid.width, grid.height, format, bpp);
     const makeOctTex = (label: string): GPUTexture =>
       makeTexSized(label, octW, octH, "rgba16float", 8);
-    const makePxTex = (label: string, format: GPUTextureFormat, bpp: number): GPUTexture =>
-      makeTexSized(label, pxGrid.width, pxGrid.height, format, bpp);
 
     const makeBuf = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
       const aligned = Math.max(16, Math.ceil(size / 16) * 16);
@@ -1041,19 +1057,6 @@ export class GiScreenProbes {
       makeTex("GI/screen probe out env SH1 B", "rgba32uint", 16),
     ];
     const probeFiltMeta = makeTex("GI/screen probe filt meta", "rgba16float", 8);
-    const outSh0: readonly [GPUTexture, GPUTexture] = [
-      makePxTex("GI/screen probe out SH0 A", "rgba32uint", 16),
-      makePxTex("GI/screen probe out SH0 B", "rgba32uint", 16),
-    ];
-    const outSh1: readonly [GPUTexture, GPUTexture] = [
-      makePxTex("GI/screen probe out SH1 A", "rgba32uint", 16),
-      makePxTex("GI/screen probe out SH1 B", "rgba32uint", 16),
-    ];
-    const outMeta: readonly [GPUTexture, GPUTexture] = [
-      makePxTex("GI/screen probe out meta A", "rgba16float", 8),
-      makePxTex("GI/screen probe out meta B", "rgba16float", 8),
-    ];
-
     const probeGeometry = makeBuf("GI/screen probe geometry", grid.count * GI_SCREEN_PROBE_GEOMETRY_BYTES, rw);
     const raySamples = makeBuf("GI/screen probe ray samples", maxRays * GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, rw);
     const rayDirs = makeBuf("GI/screen probe ray dirs", maxRays * GI_SCREEN_PROBE_RAY_DIR_BYTES, rw);
@@ -1082,6 +1085,21 @@ export class GiScreenProbes {
       16,
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     );
+
+    // A known fixed parent history and actual admitted fine records share the
+    // original performance memory ceiling. Reserve exact 40B packets and a
+    // compact directory. Admission beyond this capacity takes current-only spill.
+    const receiverCounter=makeBuf("GI/receiver sparse demand",16,rw);
+    let hi=pxGrid.count,lo=0;
+    const budget=profile==="performance"?36*1024*1024:Number.MAX_SAFE_INTEGER;
+    while(lo<hi){const m=Math.ceil((lo+hi)/2);if(bytes+giReceiverAtlasLayout(width,height,m).bytes<=budget)lo=m;else hi=m-1;}
+    const atlas=giReceiverAtlasLayout(width,height,lo);
+    const dense=bytes+pxGrid.count*80<=budget;
+    const makeReceiver=(label:string,format:GPUTextureFormat,bpp:number,dir=false)=>makeTexSized(label,dense?pxGrid.width:atlas.atlasWidth,dense?pxGrid.height:(dir?atlas.sh0Height:atlas.recordHeight),format,bpp);
+    const outSh0: readonly [GPUTexture,GPUTexture]=[makeReceiver("GI/receiver SH0 A","rgba32uint",16,true),makeReceiver("GI/receiver SH0 B","rgba32uint",16,true)];
+    const outSh1: readonly [GPUTexture,GPUTexture]=[makeReceiver("GI/receiver SH1 A","rgba32uint",16),makeReceiver("GI/receiver SH1 B","rgba32uint",16)];
+    const outMeta: readonly [GPUTexture,GPUTexture]=[makeReceiver("GI/receiver guide A","rgba16float",8),makeReceiver("GI/receiver guide B","rgba16float",8)];
+    device.queue.writeBuffer(receiverCounter,12,Uint32Array.of(dense?pxGrid.count:atlas.fineCapacity));
 
     return {
       width,
@@ -1127,6 +1145,7 @@ export class GiScreenProbes {
       outSh1View: [outSh1[0].createView(), outSh1[1].createView()],
       outMeta,
       outMetaView: [outMeta[0].createView(), outMeta[1].createView()],
+      receiverCounter, receiverFineCapacity: dense?pxGrid.count:atlas.fineCapacity,
       probeGeometry,
       raySamples,
       rayDirs,
@@ -1141,6 +1160,7 @@ export class GiScreenProbes {
       cachedPipes: null,
       cachedOctPipes: null,
       cachedOctSpatialPipe: null,
+      cachedTransportOwner:null,
       placeG1: null,
       screenTraceG1: null,
       prepareG0: null,
@@ -1173,12 +1193,13 @@ export class GiScreenProbes {
     state: ScreenProbeViewResources,
     pipes: ScreenProbeCorePipelines,
     octPipes: ScreenProbeOctPipelines,
-    octSpatialPipe: GPUComputePipeline
+    octSpatialPipe: GPUComputePipeline,
+    transportOwner:GiSurfaceCache
   ): void {
     if (
       state.cachedPipes === pipes &&
       state.cachedOctPipes === octPipes &&
-      state.cachedOctSpatialPipe === octSpatialPipe
+      state.cachedOctSpatialPipe === octSpatialPipe && state.cachedTransportOwner === transportOwner
     ) {
       return;
     }
@@ -1240,6 +1261,8 @@ export class GiScreenProbes {
           { binding: 8, resource: state.probeAgeView[cur] },
           { binding: 9, resource: { buffer: state.octSkyHistory[prev] } },
           { binding: 10, resource: { buffer: state.octSkyHistory[cur] } },
+          { binding: 11, resource: { buffer: transportOwner.lookupResources.dirtyBoxes } },
+          { binding: 12, resource: { buffer: transportOwner.lookupResources.worldUniform } },
         ],
       });
     };
@@ -1377,6 +1400,7 @@ export class GiScreenProbes {
     state.cachedPipes = pipes;
     state.cachedOctPipes = octPipes;
     state.cachedOctSpatialPipe = octSpatialPipe;
+    state.cachedTransportOwner = transportOwner;
   }
 
   private destroyViewResources(state: ScreenProbeViewResources): void {
@@ -1405,6 +1429,7 @@ export class GiScreenProbes {
     state.outSh1[1].destroy();
     state.outMeta[0].destroy();
     state.outMeta[1].destroy();
+    state.receiverCounter.destroy();
     state.probeGeometry.destroy();
     state.raySamples.destroy();
     state.rayDirs.destroy();
@@ -1440,7 +1465,7 @@ export class GiScreenProbes {
       return false;
     }
 
-    this.ensureViewBindGroups(state, pipes, octPipes, octSpatialPipe);
+    this.ensureViewBindGroups(state, pipes, octPipes, octSpatialPipe,input.surfaceCache);
 
     const rollbackPing = state.ping;
     const rollbackHasHistory = state.hasHistory;
@@ -1521,7 +1546,7 @@ export class GiScreenProbes {
     const checkerboard =
       state.staticFrames >= 8 &&
       !resetHistory &&
-      responseCode === 0 &&
+      responseCode === 0 && input.surfaceCache.currentTransportDirtyCount===0 &&
       state.gridW >= 2 &&
       !captureAmortizationOff("gi.screen-probe-checkerboard");
     u32[12] = state.gridW;
@@ -1577,7 +1602,7 @@ export class GiScreenProbes {
     f32.set(prevLitVp, 32);
     f32[48] = 1.0;
     f32[49] = 1.0;
-    f32[50] = 0.0;
+    f32[50] = input.surfaceCache.currentTransportDirtyCount;
     f32[51] = 0.0;
     this.device.queue.writeBuffer(state.paramsUniform, 0, this.paramsData);
 
@@ -1604,13 +1629,15 @@ export class GiScreenProbes {
       (captureAmortizationOff("revert.gi-relief-dc") ? 1 : 0) |
       (captureAmortizationOff("revert.m3-gi-energy-conservation") ? 2 : 0) |
       (cameraStatic ? 4 : 0) |
-      (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8 : 0);
+      (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8 : 0) |
+      (captureAmortizationOff("revert.r5-receiver-coarse") ? 16 : 0) |
+      (captureAmortizationOff("revert.r5-receiver-direct") ? 32 : 0);
     for (let i = 0; i < 16; i++) {
       pf32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
     }
     pf32[32] = 1.0;
     pf32[33] = 1.0;
-    pf32[34] = 0.0;
+    pf32[34] = input.surfaceCache.currentTransportDirtyCount;
     pf32[35] = 0.0;
     this.device.queue.writeBuffer(state.pixelParamsUniform, 0, this.pixelParamsData);
 
@@ -1954,6 +1981,7 @@ export class GiScreenProbes {
         { binding: 4, resource: prevLitHdrView },
         { binding: 5, resource: prevLitDepthView },
         { binding: 6, resource: { buffer: state.probeGeometry } },
+        { binding: 7, resource: { buffer: cacheRes.dirtyBoxes } },
       ],
     });
     const screenResolveG1 = this.bindGroups.create(this.device, {
@@ -2019,6 +2047,8 @@ export class GiScreenProbes {
         { binding: 8, resource: state.outSh0View[cur] },
         { binding: 9, resource: state.outSh1View[cur] },
         { binding: 10, resource: state.outMetaView[cur] },
+        { binding: 11, resource: { buffer: cacheRes.dirtyBoxes } },
+        { binding: 12, resource: { buffer: state.receiverCounter } },
       ],
     });
 
@@ -2028,6 +2058,7 @@ export class GiScreenProbes {
     const edgeGy = Math.ceil(state.pxGridH / 16);
 
     // Single coalesced Compute Pass Scope (`GI/ScreenProbes`) — replaces 14 separate passes!
+    command.clearBuffer(state.receiverCounter,0,12);
     const pass = command.beginComputePass({ label: "GI/ScreenProbes" }, 241);
     // 1. Probe placement (+ counters[0..3] clear)
     pass.setPipeline(pipes.place);

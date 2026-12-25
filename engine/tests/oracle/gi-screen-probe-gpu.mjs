@@ -1,5 +1,8 @@
+import { GI_RECEIVER_ATLAS_ADDRESS_WGSL } from "../../.test-dist/shaders/gi/gi_receiver_atlas.js";
 import assert from "node:assert/strict";
+import { setLightingTermsCapture } from "../../.test-dist/devtools/LightingTermsCapture.js";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
+import { GiScreenProbes } from "../../.test-dist/render/gi/GiScreenProbes.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
@@ -10,8 +13,11 @@ import {
   GI_OCT_DIST_SKY_THRESHOLD,
   GI_SCREEN_PROBE_GEOMETRY_BYTES, GI_SCREEN_PROBE_OCT_SIZE, GI_SCREEN_PROBE_PARAMS_BYTES,
   GI_SCREEN_PROBE_RAY_DIR_BYTES, GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, GI_SCREEN_PROBE_TILE,
-  giScreenProbeOctEncode, giScreenProbeOctSkyWords, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl
+  giScreenProbeOctEncode, giScreenProbeOctSkyWords, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl,
+  giScreenProbeWorldTraceCwbvh8Wgsl, decodeGiWorldTraversalAudit
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
+import { decodeGiScreenMiss, GI_SCREEN_REASON } from "../../.test-dist/shaders/gi/gi_screen_trace.js";
+import { GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_IDENTITY_WORDS, GI_SURFACE_CACHE_KEY_EMPTY, GI_SURFACE_CACHE_KEY_CLAIMING, GI_SURFACE_CACHE_KEY_TOMBSTONE } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import { PREV_LIT_CAPTURE_WGSL } from "../../.test-dist/render/PrevLitHistory.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, constantEnvironment } from "./reference/gi-scene-reference.mjs";
@@ -231,7 +237,7 @@ async function checkLitHistoryFootprint(device) {
   }
 }
 
-async function checkProbeHistoryRetirement(device) {
+export async function checkProbeHistoryRetirement(device) {
   const resources = [];
   const makeTexture = (format, size = [1, 1]) => {
     const texture = device.createTexture({
@@ -269,7 +275,13 @@ async function checkProbeHistoryRetirement(device) {
     const octHistory = [makeTexture("rgba16float", [octSize, octSize]), makeTexture("rgba16float", [octSize, octSize])];
     const octSkyBytes = giScreenProbeOctSkyWords(1, octSize) * 4;
     const octSkyHistory = [makeBuffer(octSkyBytes, GPUBufferUsage.STORAGE), makeBuffer(octSkyBytes, GPUBufferUsage.STORAGE)];
-    const outEnvSh = makeBuffer(32, GPUBufferUsage.STORAGE);
+    const outEnvSh = makeBuffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    // R5.09 real no-event case: zero count in existing params exposureScale.z,
+    // bind an actual zeroed event record and original 48-byte world uniform.
+    const noDirtyEvents=makeBuffer(128,GPUBufferUsage.STORAGE);
+    const worldUniform=makeBuffer(48,GPUBufferUsage.UNIFORM);
+    device.queue.writeBuffer(noDirtyEvents,0,new Uint32Array(32));
+    device.queue.writeBuffer(worldUniform,0,new Float32Array([0,1,0,0,0,0,0,0,0,0,0,0]));
     const ageHistory = [makeTexture("r32uint"), makeTexture("r32uint")];
     const meta = makeTexture("rgba16float");
     const output = [
@@ -330,7 +342,8 @@ async function checkProbeHistoryRetirement(device) {
           { buffer: params }, { buffer: geometry }, { buffer: raySamples }, { buffer: rayDirs },
           octHistory[prev].createView(), meta.createView(), ageHistory[prev].createView(),
           octHistory[next].createView(), ageHistory[next].createView(),
-          { buffer: octSkyHistory[prev] }, { buffer: octSkyHistory[next] }
+          { buffer: octSkyHistory[prev] }, { buffer: octSkyHistory[next] },
+          { buffer: noDirtyEvents }, { buffer: worldUniform }
         ]);
         prev = next;
       }
@@ -370,7 +383,42 @@ async function checkProbeHistoryRetirement(device) {
     assert.deepEqual(held, { radiance: 1, depth: 1, valid: 1 });
     assert.deepEqual(expired, { radiance: 0, depth: 1, valid: 0 });
     assert.deepEqual(resolvedDark, { radiance: 0, depth: 1, valid: 1 });
-    return { held, expired, resolvedDark };
+    // Actual spatial producer, no waiting for random samples. Bright direction,
+    // supported black neighbour, and all remaining bins Unknown. The old path
+    // cloned both local-block and whole-hemisphere mean into absent directions.
+    const sparse = new Uint16Array(octSize * octSize * 4);
+    for (let i=0;i<octSize*octSize;i++) sparse[i*4+3]=encodeFloat16(-1);
+    const bright=3*octSize+3, dark=bright+1;
+    sparse.set([encodeFloat16(2048),encodeFloat16(2048),encodeFloat16(2048),encodeFloat16(2)],bright*4);
+    sparse.set([0,0,0,encodeFloat16(2)],dark*4);
+    write(octHistory[0],sparse,[octSize,octSize]);
+    write(ageHistory[0],new Uint32Array([pack2(24,0)]));
+    step(0,0);
+    const sparseSh=await read();
+    const filtered=new Uint16Array((await readTexture2D(device,output[3],"rgba16float")).raw);
+    const counts={valid:0,unknown:0,black:0};
+    for(let i=0;i<octSize*octSize;i++) {
+      const a=decodeFloat16(filtered[i*4+3]);
+      if(a<0){counts.unknown++;assert.equal(filtered[i*4],0);}
+      else {counts.valid++;if(filtered[i*4]===0)counts.black++;}
+    }
+    assert.deepEqual(counts,{valid:2,unknown:62,black:1});
+    // Independent per-cell quadrature, not an observed-mean renormalization.
+    const center=[((3+.5)/octSize)*2-1,((3+.5)/octSize)*2-1];
+    let omega=0;
+    for(const sy of [-1,1])for(const sx of [-1,1]) {
+      const e=[center[0]+sx*.5/octSize,center[1]+sy*.5/octSize];
+      const tx=(e[0]+e[1])*.5,ty=(e[0]-e[1])*.5,z=Math.max(0,1-Math.abs(tx)-Math.abs(ty));
+      omega+=(.5*.25*(2/octSize)**2)/Math.hypot(tx,ty,z)**3;
+    }
+    const expected=2*omega/(4*Math.PI);
+    assert.ok(Math.abs(sparseSh.radiance-expected)<0.0002,JSON.stringify({sparseSh,expected}));
+    const support=await readBufferU32(device,outEnvSh,32);
+    assert.equal(support[7]>>>31,0,"partial source must not publish complete-world-feedback authority");
+    write(octHistory[0],initOct,[octSize,octSize]);step(0,0);
+    const full=await readBufferU32(device,outEnvSh,32);
+    assert.equal(full[7]>>>31,1,"complete support includes all known directions");
+    return { held, expired, resolvedDark, sparseDirectional:{counts,actual:sparseSh.radiance,expected,feedbackAuthority:0},completeFeedbackAuthority:1 };
   } finally {
     for (const resource of resources) resource.destroy();
   }
@@ -440,6 +488,64 @@ async function checkProbeEdgeSampling(device, renderer, scene, grid, point, view
   }
 }
 
+// Actual half-receiver and final material/lighting products. These are not
+// synthetic probe values; the capture-only terms use the production 345
+// arithmetic with the already-existing exact upsample.
+const receiverReadPipelines = new WeakMap();
+async function readReceiverTexture(device, tex) {
+  let map = receiverReadPipelines.get(device); if (!map) receiverReadPipelines.set(device, map = new Map());
+  const fmt=tex.format, depth=fmt==="depth32float", uint=fmt==="rg32uint", half=fmt==="rgba16float";
+  assert.ok(depth||uint||half||fmt==="rgba8unorm", `unexpected real receiver texture ${fmt}`);
+  const words=uint||half?2:1;
+  if(!map.has(fmt)) {
+    const type=depth?"texture_depth_2d":uint?"texture_2d<u32>":"texture_2d<f32>";
+    const write=depth?"out[i]=bitcast<u32>(v);":uint?"out[i*2u]=v.x;out[i*2u+1u]=v.y;":half?"out[i*2u]=pack2x16float(v.xy);out[i*2u+1u]=pack2x16float(v.zw);":"out[i]=pack4x8unorm(v);";
+    map.set(fmt,await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code:`@group(0) @binding(0) var src:${type};@group(0) @binding(1) var<storage,read_write> out:array<u32>;@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) p:vec3u){let d=textureDimensions(src);if(any(p.xy>=d)){return;}let i=p.y*d.x+p.x;let v=textureLoad(src,vec2i(p.xy),0);${write}}`})}}));
+  }
+  const pipe=map.get(fmt), size=tex.width*tex.height*words*4, b=device.createBuffer({size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+  try {const enc=device.createCommandEncoder(),pass=enc.beginComputePass({label:"G2 actual receiver readback only"});pass.setPipeline(pipe);pass.setBindGroup(0,device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:tex.createView()},{binding:1,resource:{buffer:b}}]}));pass.dispatchWorkgroups(Math.ceil(tex.width/8),Math.ceil(tex.height/8));pass.end();device.queue.submit([enc.finish()]);return await readBufferU32(device,b,size);}finally{b.destroy();}
+}
+async function readActualReceiver(device,surface,exposure,frame) {
+  const p=surface.lastProducts, a=p?.deferredLightingAudit, t=a?.lightingTerms;
+  assert.ok(p?.deferredGbuf&&a?.halfGiDiff&&a?.halfGiMeta&&t?.buffer&&t?.extBuffer,"actual complete GI 372 and 345 term products required");
+  assert.equal(t.width,WIDTH);assert.equal(t.height,HEIGHT);assert.equal(surface.currentFrameIndex,frame,"receiver readback same accepted frame");
+  const [diff,meta,depth,rt0,rt1,rt2,terms,ext]=await Promise.all([readReceiverTexture(device,a.halfGiDiff),readReceiverTexture(device,a.halfGiMeta),readReceiverTexture(device,p.depth),readReceiverTexture(device,p.deferredGbuf.rt0),readReceiverTexture(device,p.deferredGbuf.rt1),readReceiverTexture(device,p.deferredGbuf.rt2),readBufferU32(device,t.buffer,t.buffer.size),readBufferU32(device,t.extBuffer,t.extBuffer.size)]);
+  return {diff,meta,depth:new Float32Array(depth.buffer),rt0,rt1,rt2,terms,ext,exposure,frame,halfWidth:a.halfGiDiff.width,halfHeight:a.halfGiDiff.height,termsFrame:t.frame};
+}
+const termHalf=(u,k)=>decodeFloat16((u>>>(16*k))&65535);
+const termRgb=(a,startHalf)=>[0,1,2].map(k=>termHalf(a[(startHalf+k)>>1],(startHalf+k)&1));
+function actualReceiverD(raw,x,y,point,normal,invVP,viewMatrix,hdr) {
+  const i=y*WIDTH+x, rt2=raw.rt2[i*2+1], flags=(rt2&255), expectedOct=(Math.round(normal[0]*127)+127)|((Math.round(normal[1]*127)+127)<<8);
+  const actualPoint=unproject(invVP,(x+.5)/WIDTH,(y+.5)/HEIGHT,raw.depth[i]);
+  const posErr=Math.hypot(...actualPoint.map((v,k)=>v-point[k]));
+  const vdepth=p=>-(viewMatrix[2]*p[0]+viewMatrix[6]*p[1]+viewMatrix[10]*p[2]+viewMatrix[14]);
+  const valid=(flags&1)!==0&&!(flags&(2|4|64|128))&&(rt2>>>25)===(raw.frame&127)&&((rt2>>>8)&65535)===expectedOct&&raw.depth[i]>0&&raw.depth[i]<=1&&posErr<=Math.max(.0005,Math.abs(vdepth(point))*.0001);
+  const albedo=[0,1,2].map(k=>(((raw.rt0[i]>>>(8*k))&255)/255)**2);
+  // Source diffuse .45 quantizes as sqrt RGB ±1 UNORM8 code incl. dither.
+  const matValid=albedo.every(a=>Math.abs(Math.sqrt(a)-Math.sqrt(.45))<=1/255+1e-6)&&(raw.rt0[i]>>>24)===255&&(raw.rt1[i]&0xffffff)===0;
+  const off=i*30, eoff=i*18, attributed=termHalf(raw.terms[i*15+7],1);
+  const diffuse=termRgb(raw.terms,off+9).map(v=>v/raw.exposure), directTerms=[0,3,6,12,27].map(k=>termRgb(raw.terms,off+k)), envDiffuse=termRgb(raw.ext,eoff+6),indirectDiffuse=termRgb(raw.ext,eoff+9);
+  const directMax=Math.max(...directTerms.flat().map(Math.abs))/raw.exposure;
+  // A quantum follows the stored binary16 exponent, not a result-fitted
+  // absolute tolerance. For a sum of independent packed terms, account for
+  // each term's own rounding interval conservatively.
+  const quantum=v=>Math.max(2**-24,2**(Math.floor(Math.log2(Math.max(Math.abs(v),2**-14)))-10));
+  const partitionError=Math.max(...diffuse.map((v,c)=>Math.abs(v-(envDiffuse[c]+indirectDiffuse[c])/raw.exposure)));
+  const partitionOK=diffuse.every((v,c)=>Math.abs(v*raw.exposure-envDiffuse[c]-indirectDiffuse[c])<=quantum(v*raw.exposure)+quantum(envDiffuse[c])+quantum(indirectDiffuse[c]));
+  const total=termRgb(raw.terms,off+16).map(v=>v/raw.exposure);
+  const closureError=Math.max(...total.map((v,c)=>Math.abs(v-hdr[c])));
+  const closureOK=total.every((v,c)=>Math.abs(v-hdr[c])*raw.exposure<=Math.max(quantum(v*raw.exposure),quantum(hdr[c]*raw.exposure)));
+  const hX=x>>1,hY=y>>1,h=hY*raw.halfWidth+hX,hv=termHalf(raw.diff[h*2+1],1),hDepth=termHalf(raw.meta[h*2+1],0), hNormal=raw.meta[h*2]&65535;
+  const expectedHalfNormal=Math.round((normal[0]*.5+.5)*255)|(Math.round((normal[1]*.5+.5)*255)<<8);
+  let samePlane=true,depthWitness=false;
+  for(let j=0;j<4;j++){const px=hX*2+(j&1),py=hY*2+(j>>1),a=py*WIDTH+px,f=raw.rt2[a*2+1];if(!(raw.depth[a]>0&&((f>>>8)&65535)===expectedOct&&(f>>>25)===(raw.frame&127)&&(f&1))){samePlane=false;continue;}const q=unproject(invVP,(px+.5)/WIDTH,(py+.5)/HEIGHT,raw.depth[a]);if(Math.abs(q.reduce((v,c,k)=>v+(c-point[k])*normal[k],0))>Math.max(.0005,Math.abs(vdepth(q))*.0001))samePlane=false;if(Math.abs(vdepth(q)-hDepth)<=Math.max(.001,hDepth/1024))depthWitness=true;}
+  // Actual half normal is UNORM8 oct; an odd midpoint can round to either neighbor.
+  const normalWitness=Math.abs((hNormal&255)-(expectedHalfNormal&255))<=1&&Math.abs((hNormal>>>8)-(expectedHalfNormal>>>8))<=1;
+  const halfSupported=samePlane&&depthWitness&&normalWitness&&hv>0;
+  const halfD=termRgb(raw.diff,h*4).map(v=>v/raw.exposure);
+  return {valid,matValid,attributed:attributed===1,halfSupported,posErr,directMax,partitionError,closureError,partitionOK,closureOK,halfD,termD:diffuse.map((v,c)=>v/albedo[c]),hdrD:hdr.map((v,c)=>v/albedo[c]),albedo,exposure:raw.exposure};
+}
+
 async function readProbeGridSh(device, screenRes) {
   const [sh0R, sh1R, metaR, env0R, env1R] = await Promise.all([
     readTexture2D(device, screenRes.outSh0, "rgba32uint"),
@@ -492,19 +598,87 @@ function sampleProbeGridD(grid, px, py, normal) {
   return [local[0] + env[0], local[1] + env[1], local[2] + env[2]];
 }
 
-async function readBufferU32(device, src, byteLength) {
+async function readBufferU32(device, src, byteLength, offset=0) {
   const buf = device.createBuffer({
     size: byteLength,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   });
   const enc = device.createCommandEncoder();
-  enc.copyBufferToBuffer(src, 0, buf, 0, byteLength);
+  enc.copyBufferToBuffer(src, offset, buf, 0, byteLength);
   device.queue.submit([enc.finish()]);
   await buf.mapAsync(GPUMapMode.READ);
   const copy = new Uint32Array(buf.getMappedRange().slice(0));
   buf.unmap();
   buf.destroy();
   return copy;
+}
+
+// Independent raw exact atlas fixture: admitted child, current-only spill,
+// intentional coarse omission and real sky are four different states.
+export async function checkReceiverAtlasAddress(device) {
+  const tex=(format,size)=>device.createTexture({format,size,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+  const a=tex("rgba32uint",[4,2]),b=tex("rgba32uint",[4,1]),m=tex("rgba16float",[4,1]);
+  const out=device.createBuffer({size:8*8*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+  try {
+    const dir=(1<<17)|(2<<19)|(3<<21)|(7<<26);
+    const sh0=new Uint32Array(4*2*4);sh0[0]=dir;sh0[4]=11;sh0[8]=22;sh0[12]=33;
+    const sh1=new Uint32Array(4*4);sh1[0]=101;sh1[4]=202;sh1[8]=303;
+    const guide=new Uint16Array(4*4);for(let i=0;i<3;i++)guide.set([0,0,encodeFloat16(2),encodeFloat16(1)],i*4);
+    device.queue.writeTexture({texture:a},sh0,{bytesPerRow:64},[4,2]);device.queue.writeTexture({texture:b},sh1,{bytesPerRow:64},[4,1]);device.queue.writeTexture({texture:m},guide,{bytesPerRow:32},[4,1]);
+    const code=GI_RECEIVER_ATLAS_ADDRESS_WGSL+`
+@group(0) @binding(0) var a:texture_2d<u32>; @group(0) @binding(1) var b:texture_2d<u32>; @group(0) @binding(2) var m:texture_2d<f32>; @group(0) @binding(3) var<storage,read_write> o:array<u32>;
+@compute @workgroup_size(8) fn main(@builtin(global_invocation_id) id:vec3u){let at=vec2u(id.x%4u,id.x/4u);let ad=gi_receiver_address(a,m,vec2u(4,2),vec2i(at));let sp=gi_receiver_spill_info(a,m,vec2u(4,2),at);let u=gi_receiver_load_sh0(a,m,vec2u(4,2),vec2i(at));let v=gi_receiver_load_sh1(a,b,m,vec2u(4,2),vec2i(at));let g=gi_receiver_load_meta(a,m,vec2u(4,2),vec2i(at));let i=id.x*8u;o[i]=ad.x;o[i+1u]=ad.y;o[i+2u]=sp.x;o[i+3u]=sp.y;o[i+4u]=u.x;o[i+5u]=v.x;o[i+6u]=bitcast<u32>(g.z);o[i+7u]=bitcast<u32>(g.w);}`;
+    const pipe=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code}),entryPoint:"main"}});
+    const e=device.createCommandEncoder(),pass=e.beginComputePass();pass.setPipeline(pipe);pass.setBindGroup(0,device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:a.createView()},{binding:1,resource:b.createView()},{binding:2,resource:m.createView()},{binding:3,resource:{buffer:out}}]}));pass.dispatchWorkgroups(1);pass.end();device.queue.submit([e.finish()]);
+    const raw=await readBufferU32(device,out,8*8*4),f=new Float32Array(raw.buffer),rows=Array.from({length:8},(_,i)=>({status:raw[i*8],address:raw[i*8+1],spill:raw[i*8+2],owner:raw[i*8+3],sh0:raw[i*8+4],sh1:raw[i*8+5],depth:f[i*8+6],guide:f[i*8+7]}));
+    assert.deepEqual(rows.map(x=>x.status),[1,1,1,0,2,3,0,0]);
+    assert.deepEqual(rows.slice(0,3).map(x=>[x.sh0,x.sh1]),[[11,101],[33,303],[22,202]]);
+    assert.deepEqual([rows[4].spill,rows[4].owner,rows[4].guide],[1,7,-2]);
+    assert.equal(rows[3].guide,-1);assert.equal(rows[5].depth,0);
+    return rows;
+  } finally {a.destroy();b.destroy();m.destroy();out.destroy();}
+}
+
+/** One actual live-cache snapshot, after the existing qualified warm/fence.
+ * Read all key/life words and Plane1 identities in one copy command; a
+ * checksum collision is legal, a repeated full 128-bit live identity is not.
+ * CLAIMING is intentionally unreadable by consumers and reported separately.
+ */
+async function auditLiveSurfaceCacheIdentity(device,renderer,scene){
+  const world=renderer.globalIlluminationOracleWorldState(scene),resources=world?.surfaceCache?.lookupResources;
+  assert.ok(world?.generation&&resources,"actual source cache identity owner");
+  const capacity=GI_SURFACE_CACHE_CAPACITY,wordBytes=capacity*4,identityBytes=wordBytes*GI_SURFACE_CACHE_IDENTITY_WORDS,plane1Offset=identityBytes;
+  const staging=device.createBuffer({size:2*wordBytes+identityBytes,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+  try{
+    assert.ok(resources.keys.size>=wordBytes&&resources.life.size>=wordBytes&&resources.geometry.size>=plane1Offset+identityBytes);
+    const encoder=device.createCommandEncoder({label:"R5 one actual full live hash identity snapshot"});
+    encoder.copyBufferToBuffer(resources.keys,0,staging,0,wordBytes);
+    encoder.copyBufferToBuffer(resources.life,0,staging,wordBytes,wordBytes);
+    encoder.copyBufferToBuffer(resources.geometry,plane1Offset,staging,2*wordBytes,identityBytes);
+    device.queue.submit([encoder.finish()]);await staging.mapAsync(GPUMapMode.READ);
+    const words=new Uint32Array(staging.getMappedRange()),keys=words.subarray(0,capacity),life=words.subarray(capacity,2*capacity),identities=words.subarray(2*capacity);
+    const byIdentity=new Map(),byChecksum=new Map(),duplicates=[],checksumCollisions=[],claimingExamples=[];
+    const counts={empty:0,tombstone:0,claiming:0,live:0,liveStates:[0,0,0,0],claimingStates:[0,0,0,0]};
+    for(let slot=0;slot<capacity;slot++){
+      const checksum=keys[slot],state=(life[slot]>>>16)&3;
+      if(checksum===GI_SURFACE_CACHE_KEY_EMPTY){counts.empty++;continue;}
+      if(checksum===GI_SURFACE_CACHE_KEY_TOMBSTONE){counts.tombstone++;continue;}
+      const full=Array.from(identities.subarray(slot*GI_SURFACE_CACHE_IDENTITY_WORDS,(slot+1)*GI_SURFACE_CACHE_IDENTITY_WORDS));
+      const record={slot,checksum,identity:full,life:life[slot],state};
+      if(checksum===GI_SURFACE_CACHE_KEY_CLAIMING){counts.claiming++;counts.claimingStates[state]++;if(claimingExamples.length<16)claimingExamples.push(record);continue;}
+      counts.live++;counts.liveStates[state]++;
+      const id=full.join(":"),prior=byIdentity.get(id);if(prior!==undefined)duplicates.push({first:prior,second:record});else byIdentity.set(id,record);
+      let group=byChecksum.get(checksum);if(group===undefined){group=new Map();byChecksum.set(checksum,group);}
+      if(!group.has(id))group.set(id,record);
+    }
+    for(const [checksum,group] of byChecksum)if(group.size>1)checksumCollisions.push({checksum,distinctIdentities:[...group.values()]});
+    const result={frame:renderer.frame_count,leaseGeneration:world.generation.serial,capacity,plane1Offset,counts,distinctLiveIdentities:byIdentity.size,distinctLiveChecksums:byChecksum.size,duplicates,checksumCollisions,claimingExamples};
+    console.log("R5_ACTUAL_LIVE_CACHE_IDENTITY="+JSON.stringify(result));
+    assert.equal(counts.empty+counts.tombstone+counts.claiming+counts.live,capacity,"physical key partition");
+    assert.ok(counts.live>0&&counts.liveStates[2]>0,"actual ready live-cache population required");
+    assert.equal(duplicates.length,0,"duplicate actual live full identity; raw collision evidence emitted");
+    return result;
+  }finally{if(staging.mapState==="mapped")staging.unmap();staging.destroy();}
 }
 
 export async function runGiScreenProbeGpu() {
@@ -520,6 +694,9 @@ export async function runGiScreenProbeGpu() {
   });
   const errors = [];
   const scene = new Scene();
+  let auditDevice,auditModule;const auditModules=[];
+  const oldScreenEncode=GiScreenProbes.prototype.encode;let actualScreenParams=null;
+  GiScreenProbes.prototype.encode=function(command,input){const ok=oldScreenEncode.call(this,command,input);if(ok)actualScreenParams=new Uint32Array(this.paramsData.slice(0));return ok;};
   try {
     await renderer.initialize({ context });
     renderer.fsr3_enabled = false;
@@ -527,7 +704,20 @@ export async function runGiScreenProbeGpu() {
     renderer.bloom_enabled = false;
     renderer.resize(WIDTH, HEIGHT);
     renderer.devtools.setMode("off");
+    setLightingTermsCapture(true);
     const device = renderer.device;
+    // Select the SAME production generator with its compile-time audit-only
+    // receipt. Other modules and default production shaders are untouched.
+    auditDevice=device;auditModule=device.createShaderModule;
+    device.createShaderModule=function(desc){
+      if(desc.code.includes("fn gi_screen_probe_world_trace_cwbvh8(")){
+        const replay=desc.code.includes("fn replay_begin(")?desc.code.includes("var<uniform> replay_count") : null;
+        assert.equal(desc.code,giScreenProbeWorldTraceCwbvh8Wgsl(replay),"verified actual production generator before audit");
+        auditModules.push({label:desc.label,replay});
+        return auditModule.call(this,{...desc,code:giScreenProbeWorldTraceCwbvh8Wgsl(replay,true)});
+      }
+      return auditModule.call(this,desc);
+    };
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
     const litHistoryFootprint = await checkLitHistoryFootprint(device);
 
@@ -536,10 +726,11 @@ export async function runGiScreenProbeGpu() {
     scene.physical_environment.setSolarEnabled(true);
     scene.physical_environment.setSun(SUN_DIR, SUN_IRRADIANCE);
 
+    const galleryMeshes=[];
     for (const [size, center, albedo] of GALLERY_BOXES) {
       const min = [0, 1, 2].map((a) => center[a] - size[a] / 2);
       const max = [0, 1, 2].map((a) => center[a] + size[a] / 2);
-      scene.add(boxMesh(geometry, matteNoSpec(albedo), min, max));
+      const mesh=boxMesh(geometry,matteNoSpec(albedo),min,max);scene.add(mesh);galleryMeshes.push(mesh);
     }
     await renderer.prepare(scene);
 
@@ -586,6 +777,7 @@ export async function runGiScreenProbeGpu() {
 
     giState = renderer.globalIlluminationEvidence(scene);
     assert.ok(giState !== null && giState.worldReady && giState.screens >= 1 && giState.screenBytes > 0);
+    const liveCacheIdentity=await auditLiveSurfaceCacheIdentity(device,renderer,scene);
 
     // Capture NativeSurface/HDR via test-side surface.encode / encodeDeferredResolve tap.
     const viewState = [...renderer.viewStates.values()][0];
@@ -594,6 +786,7 @@ export async function runGiScreenProbeGpu() {
     const origResolve = surface.encodeDeferredResolve.bind(surface);
     const bytesPerRow = Math.ceil((WIDTH * 8) / 256) * 256;
     let capturePending = null;
+    let lastCaptureExposure=1,lastCaptureFrame=-1;
     const captureAfter = (encoder, state) => {
       if (capturePending !== null && state?.hdr) {
         const hdrStaging = device.createBuffer({
@@ -630,6 +823,7 @@ export async function runGiScreenProbeGpu() {
       await captured.hdrStaging.mapAsync(GPUMapMode.READ);
       await captured.expStaging.mapAsync(GPUMapMode.READ);
       const preExposure = Math.max(1e-6, new Float32Array(captured.expStaging.getMappedRange().slice(0))[0] || 1);
+      lastCaptureExposure=preExposure;lastCaptureFrame=surface.currentFrameIndex;
       const halves = new Uint16Array(captured.hdrStaging.getMappedRange().slice(0));
       captured.hdrStaging.unmap();
       captured.expStaging.unmap();
@@ -651,6 +845,9 @@ export async function runGiScreenProbeGpu() {
 
     // 1. Check ray classification breakdown (screen hits, offscreen/escape, thicknessFail/towardCameraReject).
     const missReasons = { offscreen: 0, thicknessFail: 0, towardCamera: 0 };
+    const rawReasons={},finalReasons={},partition=[];
+    const worldCalls={total:0,cached:0,histogram:{},byRaw:{},byFinal:{},phaseMask:{},certified:0};
+    const candidatePaid={};
     let totalScreenHits = 0;
     let totalMisses = 0;
     let readyHits = 0;
@@ -661,19 +858,64 @@ export async function runGiScreenProbeGpu() {
       await frame();
       await device.queue.onSubmittedWorkDone();
       const cnt = await readBufferU32(device, screenRes.counters, 16);
-      const missCount = Math.min(cnt[0], screenRes.maxRays);
-      const hitCount = Math.min(cnt[1], screenRes.maxRays);
+      const missCount = cnt[0], hitCount = cnt[1];
+      assert.ok(missCount+hitCount<=screenRes.maxRays,"actual compact queue bounds");
+      const dirs=await readBufferU32(device,screenRes.rayDirs,screenRes.maxRays*4);
+      assert.ok(actualScreenParams,"same-frame producer params");
+      const [gw,gh,spp,probeFrame]=[actualScreenParams[2],actualScreenParams[3],actualScreenParams[5],actualScreenParams[6]];
+      const checkerboard=(actualScreenParams[15]&2)!==0;
+      assert.deepEqual([gw,gh,spp],[screenRes.gridW,screenRes.gridH,screenRes.spp]);
+      assert.equal(dirs.length,gw*gh*spp,"allocated grid identity");
+      const activeIds=new Set();for(let y=0;y<gh;y++)for(let x=0;x<gw;x++)if(!checkerboard||((x^y^probeFrame)&1)===0)for(let r=0;r<spp;r++)activeIds.add((y*gw+x)*spp+r);
+      let valid=0;for(const id of activeIds)valid+=Number((dirs[id]&64)!==0);
+      assert.equal(valid,missCount+hitCount,"issued = invalid + accepted + world, excluding not-issued checkerboard lanes");
+      const rayIds=new Set();
+      partition.push({frame:renderer.frame_count,probeFrame,grid:[gw,gh],spp,checkerboard,issued:activeIds.size,notIssued:dirs.length-activeIds.size,invalid:activeIds.size-valid,accepted:hitCount,world:missCount});
       totalMisses += missCount;
       totalScreenHits += hitCount;
       if (missCount > 0) {
+        const enqueued=new Map();
         const missData = await readBufferU32(device, screenRes.missQueue, missCount * 32);
         for (let m = 0; m < missCount; m++) {
-          const flag = missData[m * 8 + 7];
-          if (flag === 1) missReasons.offscreen++;
-          else if (flag === 2) missReasons.thicknessFail++;
-          else if (flag === 3) missReasons.towardCamera++;
+          const rayId=missData[m*8+3];assert.ok(activeIds.has(rayId)&&(dirs[rayId]&64)!==0&&!rayIds.has(rayId),"unique valid world ray");rayIds.add(rayId);
+          const reason=decodeGiScreenMiss(missData[m*8+7]);
+          enqueued.set(rayId,Array.from(missData.slice(m*8,m*8+8)));
+          assert.ok(reason.final>0&&reason.final<=GI_SCREEN_REASON.rangeEnd&&reason.selfAdvance<=reason.steps&&reason.steps<=24);
+          if(reason.raw===0)assert.ok(reason.final===GI_SCREEN_REASON.grazing||reason.final===GI_SCREEN_REASON.dynamic);else assert.equal(reason.raw,reason.final);
+          rawReasons[reason.raw]=(rawReasons[reason.raw]??0)+1;finalReasons[reason.final]=(finalReasons[reason.final]??0)+1;
+          if ([GI_SCREEN_REASON.offscreen,GI_SCREEN_REASON.invalidProjection,GI_SCREEN_REASON.budget,GI_SCREEN_REASON.nearClip,GI_SCREEN_REASON.rangeEnd].includes(reason.final)) missReasons.offscreen++;
+          else if ([GI_SCREEN_REASON.thicknessNear,GI_SCREEN_REASON.thicknessFar,GI_SCREEN_REASON.selfExit,GI_SCREEN_REASON.noSurface].includes(reason.final)) missReasons.thicknessFail++;
+          else if (reason.final===GI_SCREEN_REASON.toward) missReasons.towardCamera++;
         }
+        assert.ok(auditModules.length>0,"actual production world-trace audit pipeline required");
+        const sorted=await readBufferU32(device,screenRes.sortedMissQueue,missCount*32);
+        const hits=await readBufferU32(device,screenRes.cwbvhHits,missCount*32);
+        const consumed=new Set();
+        for(let m=0;m<missCount;m++){
+          const at=m*8,id=sorted[at+3];const original=enqueued.get(id);
+          assert.ok(original&&!consumed.has(id),"sorted world consumption ray ID exactly once");consumed.add(id);
+          assert.deepEqual(Array.from(sorted.slice(at,at+8)),original,"same-frame direction/origin/reason identity after sorting");
+          const r=decodeGiScreenMiss(original[7]),a=decodeGiWorldTraversalAudit(hits[at]);
+          assert.ok(a.calls>0&&a.calls<31&&a.cached<15&&(a.reasons&1)!==0,"actual inline call receipt (no saturation)");
+          worldCalls.total+=a.calls;worldCalls.cached+=a.cached;
+          worldCalls.histogram[a.calls]=(worldCalls.histogram[a.calls]??0)+1;
+          worldCalls.byRaw[r.raw]=(worldCalls.byRaw[r.raw]??0)+a.calls;worldCalls.byFinal[r.final]=(worldCalls.byFinal[r.final]??0)+a.calls;
+          worldCalls.phaseMask[a.reasons]=(worldCalls.phaseMask[a.reasons]??0)+1;
+          if(a.kind===1&&hits[at+5]===0x52353035&&hits[at+7]===0)worldCalls.certified++;
+          if([GI_SCREEN_REASON.budget,GI_SCREEN_REASON.thicknessFar,GI_SCREEN_REASON.toward].includes(r.raw)){
+            const c=candidatePaid[r.raw]??={rays:0,baselineScreenSteps:0,baselineInlineCalls:0,minimumAdditionalScreenSteps:0,examples:[]};
+            c.rays++;c.baselineScreenSteps+=r.steps;c.baselineInlineCalls+=a.calls;c.minimumAdditionalScreenSteps++;
+            if(c.examples.length<8)c.examples.push({frame:renderer.frame_count,rayBufIdx:id,originBits:original.slice(0,3),directionBits:original.slice(4,7),raw:r.raw,final:r.final,steps:r.steps});
+          }
+        }
+        assert.equal(consumed.size,enqueued.size,"enqueue -> actual world consume bijection");
       }
+      if(hitCount){
+        const hitData=await readBufferU32(device,screenRes.hitQueue,hitCount*32,(screenRes.maxRays-hitCount)*32);
+        for(let m=0;m<hitCount;m++){const id=hitData[m*8+3];assert.ok(activeIds.has(id)&&(dirs[id]&64)!==0&&!rayIds.has(id),"unique valid screen ray");rayIds.add(id);}
+      }
+      assert.equal(rayIds.size,valid,"all valid actual issued rays represented once");
+      assert.equal(Object.values(finalReasons).reduce((a,b)=>a+b,0),totalMisses,"every world ray has exactly one final cause");
       const samples = await readBufferU32(device, screenRes.raySamples, screenRes.maxRays * GI_SCREEN_PROBE_RAY_SAMPLE_BYTES);
       for (let r = 0; r < screenRes.maxRays; r++) {
         const dist = decodeFloat16((samples[r * 2 + 1] >>> 16) & 0xffff);
@@ -681,6 +923,12 @@ export async function runGiScreenProbeGpu() {
         else if (dist >= 0) readyHits++;
       }
     }
+    assert.equal(Object.values(worldCalls.histogram).reduce((a,b)=>a+b,0),totalMisses);
+    assert.equal(Object.entries(worldCalls.histogram).reduce((a,[k,v])=>a+Number(k)*v,0),worldCalls.total);
+    // The fixed gallery is an unbiased denominator receipt, not a
+    // guaranteed near-grazing fixture. A separate physically constructed
+    // actual ray/plane control establishes positive finalReason=grazing.
+    console.log("R501_GALLERY_ACTUAL="+JSON.stringify({rawReasons,finalReasons,partition,worldCalls,candidatePaid,auditModules}));
     assert.ok(totalScreenHits > 0, `expected screen hits > 0, got ${totalScreenHits}`);
     assert.ok(missReasons.offscreen > 0, `expected offscreen/escape SDF misses > 0, got ${JSON.stringify(missReasons)}`);
     assert.ok(
@@ -691,15 +939,17 @@ export async function runGiScreenProbeGpu() {
 
     // 2. Capture settled GI-on probe SH-L1 + NativeSurface/HDR across 8 frames, then GI-off NativeSurface/HDR.
     const hdrAcc = new Float64Array(WIDTH * HEIGHT * 3);
-    const probeGrids = [];
+    const probeGrids = [], actualReceiverFrames=[], hdrFrames=[];
     for (let i = 0; i < 8; i++) {
       const hdr = await captureHdrLinear();
       for (let j = 0; j < hdr.length; j++) hdrAcc[j] += hdr[j];
       probeGrids.push(await readProbeGridSh(device, screenRes));
+      actualReceiverFrames.push(await readActualReceiver(device,surface,lastCaptureExposure,lastCaptureFrame));hdrFrames.push(hdr);
     }
     const hdrOn = new Float32Array(hdrAcc.length);
     for (let j = 0; j < hdrAcc.length; j++) hdrOn[j] = hdrAcc[j] / 8;
 
+    setLightingTermsCapture(false);
     renderer.setGlobalIlluminationSettings({ enabled: false, profile: "performance", contactOcclusion: 0 });
     for (let i = 0; i < 6; i++) await frame();
     const hdrOff = await captureHdrLinear();
@@ -717,6 +967,7 @@ export async function runGiScreenProbeGpu() {
     const shadedFloorD = [];
     const shadedFloorOn = [];
     const shadedFloorOff = [];
+    const backWallActual=[],shadedFloorActual=[];
 
     for (let y = 10; y < HEIGHT - 10; y += 4) {
       for (let x = 10; x < WIDTH - 10; x += 4) {
@@ -748,14 +999,15 @@ export async function runGiScreenProbeGpu() {
         }
         if (pCnt === 0) continue;
         const probeDRgb = [pAcc[0] / pCnt, pAcc[1] / pCnt, pAcc[2] / pCnt];
+        const actual=()=>actualReceiverFrames.map((r,j)=>actualReceiverD(r,x,y,p,best.hit.n,invVP,camera.viewMatrix,[hdrFrames[j][k],hdrFrames[j][k+1],hdrFrames[j][k+2]]));
         if (best.idx === 1 && p[1] > 0.35 && p[1] < 2.2 && Math.abs(p[2]) < 1.8) {
           backWallPts.push({ position: p, normal: best.hit.n, px: x, py: y });
-          backWallD.push(probeDRgb);
+          backWallD.push(probeDRgb);backWallActual.push(...actual());
           backWallOn.push(onRgb);
           backWallOff.push(offRgb);
         } else if (best.idx === 0 && p[0] > -1.7 && p[0] < -0.3 && Math.abs(p[2]) < 1.8) {
           shadedFloorPts.push({ position: p, normal: best.hit.n });
-          shadedFloorD.push(probeDRgb);
+          shadedFloorD.push(probeDRgb);shadedFloorActual.push(...actual());
           shadedFloorOn.push(onRgb);
           shadedFloorOff.push(offRgb);
         }
@@ -766,26 +1018,30 @@ export async function runGiScreenProbeGpu() {
       `insufficient shadowed ROI samples: wall=${backWallPts.length}, floor=${shadedFloorPts.length}`);
 
     const meanRgb = (arr) => [0, 1, 2].map((c) => arr.reduce((s, r) => s + r[c], 0) / arr.length);
-    const evaluateRoi = (name, pts, dVals, onVals, offVals, seed) => {
+    const evaluateRoi = (name, pts, dVals, onVals, offVals, actual, seed) => {
       // Sample up to 64 evenly spaced points for CPU path tracer
       const step = Math.max(1, Math.floor(pts.length / 64));
       const sampled = pts.filter((_, i) => i % step === 0);
       const cpu = giB1BounceReference(cpuBoxes, sampled, { sky: SKY, sun: { direction: SUN_DIR, irradiance: SUN_IRRADIANCE } }, 256, seed);
       const singleD = meanRgb(cpu.map((r) => r.single));
       const multiD = meanRgb(cpu.map((r) => r.multi));
-      // Direct SH-L1 probe D (exact Geomerics reconstruction used by NativeSurface) + HDR GI-on vs GI-off
-      const probeD = meanRgb(dVals);
-      const giOffLum = luminance(meanRgb(offVals));
-      const giOnLum = luminance(meanRgb(onVals));
-      const dLum = luminance(probeD);
-      const sLum = luminance(singleD);
-      const mLum = luminance(multiD);
-      const inBracket = dLum >= sLum * 0.85 && dLum <= mLum * 1.15;
+      // Old nearest SH diagnostic remains visible (including prior RED). The
+      // physical gate uses actual 372 receiver + actual 345 upsample/material
+      // terms, because modern shaders no longer use that nearest Geomerics path.
+      const probeD = meanRgb(dVals), giOffLum=luminance(meanRgb(offVals)),giOnLum=luminance(meanRgb(onVals));
+      const dLum=luminance(meanRgb(actual.map(a=>a.termD))),hdrD=luminance(meanRgb(actual.map(a=>a.hdrD))),halfD=luminance(meanRgb(actual.map(a=>a.halfD))),legacyNearest=luminance(probeD);
+      const sLum=luminance(singleD),mLum=luminance(multiD),bracket=v=>v>=sLum*.85&&v<=mLum*1.15;
+      // Independent identity and zero-light qualification: no output-based ROI
+      // exclusions; uncovered or wrong receiver is RED, never omitted. Term
+      // sums are two half-storage quantities, so allow their actual codec error.
+      const qa={samples:actual.length,valid:actual.filter(a=>a.valid).length,material:actual.filter(a=>a.matValid).length,attributed:actual.filter(a=>a.attributed).length,halfSupported:actual.filter(a=>a.halfSupported).length,maxDirect:Math.max(...actual.map(a=>a.directMax)),maxClosureError:Math.max(...actual.map(a=>a.closureError)),maxPartitionError:Math.max(...actual.map(a=>a.partitionError)),partitionQualified:actual.filter(a=>a.partitionOK).length,closureQualified:actual.filter(a=>a.closureOK).length,minExposure:Math.min(...actual.map(a=>a.exposure)),maxExposure:Math.max(...actual.map(a=>a.exposure))};
+      const inBracket=bracket(dLum)&&bracket(hdrD)&&bracket(halfD)&&qa.samples===pts.length*8&&qa.valid===qa.samples&&qa.material===qa.samples&&qa.attributed===qa.samples&&qa.halfSupported===qa.samples&&qa.maxDirect===0&&qa.closureQualified===qa.samples&&qa.partitionQualified===qa.samples;
       const darkerThanGiOff = giOnLum > 0 && giOnLum < giOffLum;
       return {
         name,
         samples: pts.length,
         gpuDLum: Number(dLum.toFixed(4)),
+        hdrDerivedDLum:hdrD,halfReceiverDLum:halfD,legacyNearestDLum:legacyNearest,legacyNearestInBracket:bracket(legacyNearest),qualification:qa,
         singleDLum: Number(sLum.toFixed(4)),
         multiDLum: Number(mLum.toFixed(4)),
         giOnHdrLum: Number(giOnLum.toFixed(4)),
@@ -795,8 +1051,9 @@ export async function runGiScreenProbeGpu() {
       };
     };
 
-    const wallReport = evaluateRoi("back-wall", backWallPts, backWallD, backWallOn, backWallOff, 17);
-    const floorReport = evaluateRoi("shaded-floor", shadedFloorPts, shadedFloorD, shadedFloorOn, shadedFloorOff, 31);
+    const wallReport = evaluateRoi("back-wall", backWallPts, backWallD, backWallOn, backWallOff, backWallActual, 17);
+    const floorReport = evaluateRoi("shaded-floor", shadedFloorPts, shadedFloorD, shadedFloorOn, shadedFloorOff, shadedFloorActual, 31);
+    console.log("R5_ACTUAL_CONSUMED_D="+JSON.stringify({wallReport,floorReport}));
     assert.ok(wallReport.inBracket, `back-wall HDR D out of bracket: ${JSON.stringify(wallReport)}`);
     assert.ok(floorReport.inBracket, `shaded-floor HDR D out of bracket: ${JSON.stringify(floorReport)}`);
     assert.ok(wallReport.darkerThanGiOff, `back-wall must be darker than GI-off IBL: ${JSON.stringify(wallReport)}`);
@@ -815,6 +1072,20 @@ export async function runGiScreenProbeGpu() {
     const edgeSampling = await checkProbeEdgeSampling(device, renderer, scene,
       { width: screenRes.gridW, height: screenRes.gridH }, backWallPts[Math.floor(backWallPts.length / 2)],
       camera.viewMatrix, captureHdrLinear);
+    // After the fixed reference ROI checks, move the actual large forward
+    // back wall through real successive scene transforms; no injected mask.
+    // Raw hit + final dynamic is distinct from the static grazing fixture.
+    const dynamicControl=[];const wall=galleryMeshes[1];const originalWall=Array.from(wall.worldMatrix);
+    for(let f=0;f<12;f++){
+      const moving=[...originalWall];moving[12]+=.04*(f+1);wall.setWorldMatrix(moving);await frame();
+      const resources=renderer.globalIlluminationOracleWorldState(scene).screenProbes.oracleViewResources();
+      if(!resources)continue;
+      const cnt=await readBufferU32(device,resources.counters,16);if(!cnt[0])continue;
+      const miss=await readBufferU32(device,resources.missQueue,cnt[0]*32),floats=new Float32Array(miss.buffer);let dynamic=0,forwardDynamic=0,grazing=0;const examples=[];
+      for(let i=0;i<cnt[0];i++){const at=i*8,r=decodeGiScreenMiss(miss[at+7]);if(r.raw===0&&r.final===GI_SCREEN_REASON.dynamic){dynamic++;const z=camera.viewMatrix[2]*floats[at+4]+camera.viewMatrix[6]*floats[at+5]+camera.viewMatrix[10]*floats[at+6];if(z<0){forwardDynamic++;if(examples.length<8)examples.push({rayBufIdx:miss[at+3],raw:r.raw,final:r.final,steps:r.steps,viewDirectionZ:z});}}else if(r.raw===0&&r.final===GI_SCREEN_REASON.grazing)grazing++;}
+      dynamicControl.push({frame:renderer.frame_count,probeFrame:actualScreenParams?.[6],grid:[resources.gridW,resources.gridH],spp:resources.spp,world:cnt[0],dynamic,forwardDynamic,grazing,examples});
+    }
+    assert.ok(dynamicControl.some(r=>r.forwardDynamic>0),"actual forward dynamic raw-hit rejection must be positive: "+JSON.stringify(dynamicControl));
     assert.equal(errors.length, 0, `unexpected GPU errors: ${errors.join("\n")}`);
 
     return {
@@ -825,16 +1096,20 @@ export async function runGiScreenProbeGpu() {
       rayClassification: {
         screenHits: totalScreenHits,
         totalMisses,
-        missReasons,
+        missReasons, rawReasons, finalReasons, partition, worldCalls, candidatePaid, dynamicControl, auditModules,
         resolvedSurfaceSamples: readyHits,
         skySamples: skyHits,
       },
       rois: [wallReport, floorReport],
       litHistoryFootprint,
+      liveCacheIdentity,
       historyRetirement,
       edgeSampling,
     };
   } finally {
+    setLightingTermsCapture(false);
+    GiScreenProbes.prototype.encode=oldScreenEncode;
+    if(auditDevice&&auditModule)auditDevice.createShaderModule=auditModule;
     renderer.destroy();
   }
 }

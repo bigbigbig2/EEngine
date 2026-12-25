@@ -62,7 +62,7 @@ interface State {
 const ZERO: GiChangeCounters = Object.freeze({ sunDirection: 0, environment: 0, localLights: 0, geometryLocal: 0, clears: 0, windows: 0 });
 
 function same3(a: readonly number[], b: readonly number[]): boolean {
-  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+  return Math.fround(a[0]!) === Math.fround(b[0]!) && Math.fround(a[1]!) === Math.fround(b[1]!) && Math.fround(a[2]!) === Math.fround(b[2]!);
 }
 
 export function nextSunEpoch(epoch: number): number {

@@ -927,16 +927,19 @@ fn prepare_temporal_pixel(
     if (vm_w_dom > 0.25) {
       let v_virt_unjit = vm.xy - params.jitter_delta_uv;
       let v_diff_px = length((v_virt_unjit - unjittered_motion) * vec2f(params.output_resolution));
-      let virt_blend = smoothstep(0.25, 0.68, vm_w_dom) * smoothstep(0.15, 0.80, v_diff_px);
-      let cand_uv = uv - v_virt_unjit;
-      if (virt_blend > 0.0 && inside_unit_uv(cand_uv)) {
-        unjittered_motion = mix(unjittered_motion, v_virt_unjit, virt_blend);
-        motion_speed_px = length(unjittered_motion * vec2f(params.output_resolution));
-        virt_mv_blend = virt_blend * (1.0 - vm_opt_react);
-        if (virt_blend > 0.85 && !hard_invalid) {
-          disocclusion *= (1.0 - 0.75 * virt_blend);
-        }
+      // Do not interpolate two different physical correspondences into a
+      // nonexistent motion vector. Only a dominant optical signal can choose
+      // the alternative correspondence; disagreement remains reactive.
+      let cand_uv=uv-v_virt_unjit;
+      if(vm_w_dom>=0.95 && v_diff_px>0.15 && inside_unit_uv(cand_uv)){
+        unjittered_motion=v_virt_unjit;
+        motion_speed_px=length(unjittered_motion*vec2f(params.output_resolution));
+        virt_mv_blend=1.0-vm_opt_react;
+        if(!hard_invalid){disocclusion*=1.0-0.75*virt_mv_blend;}
+      }else{
+        reactive=max(reactive,vm_w_dom*smoothstep(0.15,0.8,v_diff_px));
       }
+
     }
   }
 

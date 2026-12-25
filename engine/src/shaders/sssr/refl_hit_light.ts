@@ -11,10 +11,12 @@ import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import {
   REFL_MIRROR_ARGS_SLOT,
   REFL_SECONDARY_POOL_WGSL,
-  SSSR_INDIRECT_LAYOUT_WGSL
+  SSSR_INDIRECT_LAYOUT_WGSL,
+  SSSR_RECEIVER_LOBES_WGSL
 } from "../../render/reflections/SssrAbi.js";
+import { SSSR_SURFACE_LOBES_WGSL } from "./sssr_surface_lobes.js";
 import { cloudBindingsWgsl } from "../clouds.js";
-import { DEFERRED_OCT_CODEC_WGSL, DEFERRED_RGB9E5_CODEC_WGSL, OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
+import { DEFERRED_OCT_CODEC_WGSL, DEFERRED_RGB9E5_CODEC_WGSL } from "../deferred_surface_read.js";
 import { GEOMETRY_SOURCE_DECODE_V5_WGSL } from "../geometry_source_decode_v5.js";
 import {
   GI_CWBVH8_MASK_ALPHA_OMM,
@@ -28,6 +30,8 @@ import { GI_HIT_FOOTPRINT_WGSL } from "../gi/gi_hit_material.js";
 import { GI_SCENE_MATERIAL_WGSL, GI_SCENE_MATERIAL_WORKGROUP } from "../gi/gi_scene_material.js";
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
+import { AUTHORED_INDEPENDENT_CLOSURE_WGSL } from "../lighting_brdf.js";
+import { AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL } from "../authored_independent_directional_energy.js";
 import { residentGeometryBanks } from "../resident_geometry.js";
 import { REFL_OCT8_CODEC_WGSL, SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL } from "./sssr_common.js";
 
@@ -101,8 +105,11 @@ struct ReflCwbvhShaded {
 `;
 
 const REFL_GBUF_READ_SURFACE_WGSL = /* wgsl */ `
+${SSSR_SURFACE_LOBES_WGSL}
+${SSSR_RECEIVER_LOBES_WGSL}
 struct ReflGbufRaySurface {
   normal: vec3f,
+  geometric:vec3f,
   alpha: f32,
   z: f32,
 }
@@ -114,12 +121,10 @@ fn refl_read_gbuf_ray_surface(pixel: vec2u, is_secondary: bool) -> ReflGbufRaySu
   let rt2 = textureLoad(gbuf_rt2, px, 0).xy;
   let base_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, px, 0).a);
-  out.normal = base_n;
-  out.alpha = base_r * base_r;
-  if (!is_secondary && frame.physical.y > 0.5 && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
-    // Primary coat cone radius / origin bias uses smooth coat roughness proxy without binding closure pool (keeps <=12 SB).
-    out.alpha = min(out.alpha, 0.0025);
-  }
+  let lobes=refl_receiver_lobes(pixel,rt2.y,base_n,base_r*base_r,frame.physical.y>0.5,frame.settings.x);
+  out.normal=refl_receiver_normal(lobes,is_secondary);
+  out.alpha=refl_receiver_alpha(lobes,is_secondary);
+  out.geometric=deferred_unpack_oct8((rt2.y>>8u)&0xffffu);
   return out;
 }
 `;
@@ -152,6 +157,7 @@ ${GI_HIT_FOOTPRINT_WGSL}
 @group(0) @binding(8) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(9) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(10) var final_depth: texture_depth_2d;
+@group(0) @binding(11) var reflection_lobes:texture_2d<u32>;
 ${residentGeometryBanks(1, 0, bankCount)}
 @group(1) @binding(4) var<storage, read> gi_leaf_directory: array<u32>;
 @group(1) @binding(5) var<storage, read> gi_transforms: array<GeometryQueryInstance>;
@@ -237,11 +243,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (sec_word != 0u) {
       world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
     } else {
-      let uv = sssr_uv(vec2i(chosen_pixel));
-      let view_origin = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
-      let base_vn = sssr_normalize((frame.view * vec4f(surf.normal, 0.0)).xyz);
-      let rv = reflect(sssr_normalize(view_origin), base_vn);
-      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+      gi_hits[out_i].identity.x=0u;return; // request has no current secondary direction; never invent one
     }
   }
 
@@ -388,6 +390,7 @@ ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_VNDF_WGSL}
 ${GI_SCENE_MATERIAL_WGSL}
 ${LIGHT_ATTENUATION_WGSL}
+${AUTHORED_INDEPENDENT_CLOSURE_WGSL}
 ${cloudBindingsWgsl(1, 4, true)}
 
 struct ReflGiWorldUniform {
@@ -435,6 +438,7 @@ struct ReflRectMisResult {
 @group(0) @binding(9) var gbuf_rt1: texture_2d<f32>;
 @group(0) @binding(10) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(11) var final_depth: texture_depth_2d;
+@group(0) @binding(12) var reflection_lobes:texture_2d<u32>;
 
 @group(1) @binding(0) var<uniform> gi_world: ReflGiWorldUniform;
 @group(1) @binding(1) var<uniform> gi_light_grid_uniform: ReflLightGridUniform;
@@ -602,7 +606,7 @@ fn refl_hl_eval_rect_mis(
   res.radiance = vec3f(0.0);
   res.direction = vec3f(0.0, 1.0, 0.0);
   res.distance = 0.0;
-  res.endBias = select(0.06,0.0,light_grid_has_authored_sky(rec.posOrDirType.w));
+  res.endBias = 0.0;
 
   let dir = rec.spotDirCone.xyz;
   let twoSided = rec.spotDirCone.w < 0.0;
@@ -632,7 +636,10 @@ fn refl_hl_eval_rect_mis(
 
   let useCoatVndf = coatFactor > 0.05 && coatRoughness < roughness;
   let effRough = select(roughness, coatRoughness, useCoatVndf);
-  let aS = max(effRough * effRough, 1.0e-4);
+  // The proposal uses the existing bounded VNDF numerical alpha floor; the
+  // physical BRDF below retains its own actual alpha and must not cancel D
+  // against a *different* proposal D.
+  let aS = clamp(effRough * effRough,4.0e-4,1.0);
   let diffW = dot(albedo, vec3f(0.2126, 0.7152, 0.0722));
   let specW = max(max(f0.r, max(f0.g, f0.b)), coatFactor * 0.04);
   let sharpBoost = 0.55 * smoothstep(0.32, 0.08, effRough);
@@ -647,13 +654,22 @@ fn refl_hl_eval_rect_mis(
   var dist = 0.0;
   var dist2 = 0.0;
   if (uStrat < pSpec) {
-    let rayDir = sssr_reflection(-viewDir, normal, aS, xi);
+    let signN=select(-1.0,1.0,normal.z>=0.0);let aBasis=-1.0/(signN+normal.z);let bBasis=normal.x*normal.y*aBasis;
+    let tangent=vec3f(1.0+signN*normal.x*normal.x*aBasis,signN*bBasis,-signN*normal.x);
+    let bitangent=vec3f(bBasis,signN+normal.y*normal.y*aBasis,-normal.y);
+    let vLocal=vec3f(dot(tangent,viewDir),dot(bitangent,viewDir),max(dot(normal,viewDir),1.0e-4));
+    let micro=sssr_sample_ggx_vndf(vLocal,aS,xi);
+    let reflected=reflect(-vLocal,micro);
+    // A rejected proposal is a zero sample. Folding it above the horizon
+    // would no longer have the stated bounded-VNDF PDF.
+    if reflected.z<=0.0{return res;}
+    let rayDir=normalize(tangent*reflected.x+bitangent*reflected.y+normal*reflected.z);
     let denom = dot(rayDir, dir);
-    if ((!twoSided && denom >= -1.0e-5) || abs(denom) <= 1.0e-6) {
+    if ((!twoSided && denom >= 0.0) || denom==0.0) {
       return res;
     }
     let tHit = dot(rec.posOrDirType.xyz - pos, dir) / denom;
-    if (!(tHit > 1.0e-4)) {
+    if (!(tHit > 0.0 && tHit <= 3.402823466e38)) {
       return res;
     }
     let pHit = pos + rayDir * tHit;
@@ -670,7 +686,7 @@ fn refl_hl_eval_rect_mis(
       up * ((xi.y * 2.0 - 1.0) * halfH);
     let delta = samplePos - pos;
     dist2 = dot(delta, delta);
-    if (!(dist2 > 1.0e-6)) {
+    if (!(dist2 > 0.0 && dist2 <= 3.402823466e38)) {
       return res;
     }
     dist = sqrt(dist2);
@@ -678,15 +694,16 @@ fn refl_hl_eval_rect_mis(
   }
 
   let ndotl = dot(normal, toLight);
-  if (!(ndotl > 1.0e-5) || dot(geomNormal, toLight) <= -0.05) {
+  if (!(ndotl > 0.0) || dot(geomNormal, toLight) <= -0.05) {
     return res;
   }
   let rawCosL = dot(-toLight, dir);
   let cosL = select(max(rawCosL, 0.0), abs(rawCosL), twoSided);
-  if (!(cosL > 1.0e-5)) {
+  if (!(cosL > 0.0)) {
     return res;
   }
-  let ndotv = clamp(dot(normal, viewDir), 0.001, 1.0);
+  let ndotv = clamp(dot(normal, viewDir),0.0,1.0);
+  if ndotv<=0.0{return res;}
   let hRaw = toLight + viewDir;
   let hLen2 = dot(hRaw, hRaw);
   if (!(hLen2 > 1.0e-8)) {
@@ -699,25 +716,28 @@ fn refl_hl_eval_rect_mis(
   let vhOm2 = vhOm * vhOm;
   let vhPow5 = vhOm2 * vhOm2 * vhOm;
 
-  let area = max(4.0 * halfW * halfH, 1.0e-6);
+  let area = 4.0 * halfW * halfH;
+  if !(area>0.0){return res;}
   let sides = select(1.0, 2.0, twoSided);
   var lRect = rec.colorRange.xyz * (rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_light_grid_data, rec.posOrDirType.w)) / (REFL_HL_PI * sides * area));
   if(light_grid_has_authored_sky(rec.posOrDirType.w)){lRect=light_grid_authored_sky_le(&gi_light_grid_data,rec.posOrDirType.w,-toLight,dir)*rangeWin*light_quadratic_smooth_factor(dist2,light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w));}
-  let pdfArea = select(max(dist2, 0.04),dist2,light_grid_has_authored_sky(rec.posOrDirType.w)) / max(area * cosL, 1.0e-8);
+  let pdfArea = dist2 / (area * cosL);
 
   // Exact Dupuy & Benyoub (2023) Eq. 14 Bounded Spherical-Cap VNDF PDF / D(h):
   // pdf_bounded(w_i) = D(h) / (2 * (k * n_v + sqrt(n_v^2 * (1 - a^2) + a^2))).
   let aS2 = aS * aS;
+  let nvp=max(ndotv,1.0e-4);
   let sCap = 1.0 + sqrt(max(1.0 - ndotv * ndotv, 0.0));
   let sCap2 = sCap * sCap;
-  let kCap = (1.0 - aS2) * sCap2 / max(sCap2 + aS2 * ndotv * ndotv, 1.0e-6);
-  let lenV = sqrt(ndotv * ndotv * (1.0 - aS2) + aS2);
-  let pdfVndfOverD = 0.5 / max(kCap * ndotv + lenV, 1.0e-6);
+  let kCap = (1.0 - aS2) * sCap2 / max(sCap2 + aS2 * nvp * nvp, 1.0e-6);
+  let lenV = sqrt(nvp*nvp + aS2*max(1.0-ndotv*ndotv,0.0));
+  let pdfVndfOverD = 0.5 / max(kCap * nvp + lenV, 1.0e-6);
 
-  let baseAlpha = max(roughness * roughness, 1.0e-4);
+  let baseAlpha = max(roughness * roughness, 4.0e-6);
   let a2 = baseAlpha * baseAlpha;
-  let dDen = noH * noH * (a2 - 1.0) + 1.0;
-  let dBase = a2 / max(REFL_HL_PI * dDen * dDen, 1.0e-10);
+  let tangentH=h-normal*noH;let tangent2=dot(tangentH,tangentH);
+  let dDen = tangent2+a2*noH*noH;
+  let dBase = a2 / (REFL_HL_PI * dDen * dDen);
   let lv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
   let ll = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
   let vTerm = 0.5 / max(lv + ll, 1.0e-5);
@@ -736,36 +756,24 @@ fn refl_hl_eval_rect_mis(
   var coatFresnel = 0.0;
   var baseAtten = 1.0;
   if (coatFactor > 0.0) {
-    let baseCoatAlpha = max(coatRoughness * coatRoughness, 1.0e-4);
+    let baseCoatAlpha = max(coatRoughness * coatRoughness, 4.0e-6);
     let ca2 = baseCoatAlpha * baseCoatAlpha;
-    let cDen = noH * noH * (ca2 - 1.0) + 1.0;
-    coatD = ca2 / max(REFL_HL_PI * cDen * cDen, 1.0e-10);
+    let cDen = tangent2+ca2*noH*noH;
+    coatD = ca2 / (REFL_HL_PI * cDen * cDen);
     coatFresnel = (0.04 + 0.96 * vhPow5) * coatFactor;
     baseAtten = 1.0 - coatFresnel;
   }
 
-  let dSamp = select(dBase, coatD, useCoatVndf);
-  let pdfMis = pSpec * (dSamp * pdfVndfOverD) + (1.0 - pSpec) * pdfArea;
-  var outRad = vec3f(0.0);
-  if (diffW > 1.0e-5 && pdfMis > 1.0e-8) {
-    outRad += lRect * (diffBrdf * baseAtten) * (ndotl / pdfMis);
-  }
-  if (!useCoatVndf) {
-    // Analytic D_base cancellation: 0 overflow even at r = 0.002!
-    let specOverPdf = 1.0 / max(pSpec * pdfVndfOverD + (1.0 - pSpec) * (pdfArea / max(dBase, 1.0e-12)), 1.0e-8);
-    outRad += lRect * (directFresnel * (vTerm * ndotl) * msComp * baseAtten) * specOverPdf;
-    if (coatFactor > 0.0 && pdfMis > 1.0e-8) {
-      let coatBrdf = coatD * (0.25 / max(voH * voH, 0.0000039)) * coatFresnel;
-      outRad += lRect * vec3f(coatBrdf * (ndotl / pdfMis));
-    }
-  } else {
-    // Analytic D_coat cancellation for sharp clearcoat; rougher base lobe uses smooth pdfMis.
-    let coatOverPdf = 1.0 / max(pSpec * pdfVndfOverD + (1.0 - pSpec) * (pdfArea / max(coatD, 1.0e-12)), 1.0e-8);
-    outRad += lRect * vec3f(coatFresnel * (0.25 / max(voH * voH, 0.0000039)) * ndotl * coatOverPdf);
-    if (pdfMis > 1.0e-8) {
-      outRad += lRect * (directFresnel * (dBase * vTerm) * msComp * baseAtten) * (ndotl / pdfMis);
-    }
-  }
+  // Actual proposal D is evaluated with exactly the sampling alpha, while
+  // the physical lobe distributions retain their own authored roughness.
+  let sampleDen=tangent2+aS2*noH*noH;
+  let dProposal=aS2/(REFL_HL_PI*sampleDen*sampleDen);
+  let pdfMis=pSpec*dProposal*pdfVndfOverD+(1.0-pSpec)*pdfArea;
+  if !(pdfMis>0.0&&pdfMis<=3.402823466e38){return res;}
+  let diffuseOverPdf=diffBrdf*baseAtten*(ndotl/pdfMis);
+  let specOverPdf=directFresnel*(vTerm*ndotl)*(dBase/pdfMis)*msComp*baseAtten;
+  let coatOverPdf=coatFresnel*(0.25/max(voH*voH,0.0000039))*ndotl*(coatD/pdfMis);
+  let outRad=lRect*(diffuseOverPdf+specOverPdf+vec3f(coatOverPdf));
 
   res.radiance = select(vec3f(0.0), clamp(outRad, vec3f(0.0), vec3f(65000.0)), all(abs(outRad) <= vec3f(3.4e38)));
   res.direction = toLight;
@@ -777,7 +785,8 @@ fn refl_hl_eval_local_light(
   rec: ReflLightRecord,
   pos: vec3f,
   normal: vec3f,
-  xi: vec2f
+  xi: vec2f,
+  independent:bool
 ) -> ReflLocalEval {
   var result: ReflLocalEval;
   result.irradiance = vec3f(0.0);
@@ -788,10 +797,10 @@ fn refl_hl_eval_local_light(
   let ltype = (light_grid_decode_tag(rec.posOrDirType.w) & 3u);
 
   let authoredSmooth=light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w);
-  if(ltype<2u && authoredSmooth>0.0){
+  if(ltype<2u && (authoredSmooth>0.0||independent)){
     let q=ee_sample_authored_sphere(pos,rec.posOrDirType.xyz,max(rec.penumbraRadius.y,0.0),xi);
     if(!q.valid){return result;}
-    var value=authored_sphere_sample_incident(q,rec.colorRange.xyz,max(rec.penumbraRadius.y,0.0),rec.colorRange.w,authoredSmooth)*max(dot(normal,q.direction),0.0);
+    var value=authored_sphere_sample_incident(q,rec.colorRange.xyz,max(rec.penumbraRadius.y,0.0),rec.colorRange.w,authoredSmooth)*select(max(dot(normal,q.direction),0.0),1.0,independent);
     if(ltype==1u){value*=light_get_spot_attenuation(rec.spotDirCone.w,rec.penumbraRadius.x,dot(-q.direction,rec.spotDirCone.xyz));}
     result.irradiance=value;result.direction=q.direction;result.distance=sqrt(q.distance_sq);result.endBias=0.0;return result;
   }
@@ -801,7 +810,7 @@ fn refl_hl_eval_local_light(
     if (ndl <= 0.0) {
       return result;
     }
-    result.irradiance = rec.colorRange.xyz * ndl;
+    result.irradiance = rec.colorRange.xyz * select(ndl,1.0,independent);
     result.direction = toLight;
     result.distance = 256.0;
     return result;
@@ -837,7 +846,7 @@ fn refl_hl_eval_local_light(
       up * ((xi.y * 2.0 - 1.0) * halfH);
     let delta = samplePos - pos;
     let dist2 = dot(delta, delta);
-    if (dist2 <= 1.0e-6) {
+    if (!(dist2>0.0&&dist2<=3.402823466e38)) {
       return result;
     }
     let dist = sqrt(dist2);
@@ -852,15 +861,16 @@ fn refl_hl_eval_local_light(
       return result;
     }
     let sides = select(1.0, 2.0, twoSided);
-    let atten = (cosL * ndl * rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_light_grid_data, rec.posOrDirType.w))) / (REFL_HL_PI * sides * max(dist2, 0.04));
+    let recvCos=select(ndl,1.0,independent);
+    let atten = (cosL * recvCos * rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_light_grid_data, rec.posOrDirType.w))) / (REFL_HL_PI * sides * dist2);
     result.irradiance = rec.colorRange.xyz * atten;
     if (light_grid_has_authored_sky(rec.posOrDirType.w)) {
       let le=light_grid_authored_sky_le(&gi_light_grid_data,rec.posOrDirType.w,-toLight,dir);
-      result.irradiance=le*(4.0*halfW*halfH*cosL*ndl*rangeWin*light_quadratic_smooth_factor(dist2,light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w))/dist2);
+      result.irradiance=le*(4.0*halfW*halfH*cosL*recvCos*rangeWin*light_quadratic_smooth_factor(dist2,light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w))/dist2);
     }
     result.direction = toLight;
     result.distance = dist;
-    result.endBias = select(0.06,0.0,light_grid_has_authored_sky(rec.posOrDirType.w));
+    result.endBias = 0.0;
     return result;
   }
   let delta = rec.posOrDirType.xyz - pos;
@@ -935,6 +945,7 @@ fn main(
     return;
   }
 
+  let hitIdentity=vec4u(geo.w&0x00ffffffu,geo.x,geo.y,hit_work_u32[slot_base].z);
   let hit_dist = bitcast<f32>(hit_work_u32[slot_base + 2u].x);
   let geom_n = bitcast<vec3f>(hit_work_u32[slot_base + 6u].xyz);
   let ordinal = geo.w & 0x00ffffffu;
@@ -976,28 +987,29 @@ fn main(
     if (sec_word != 0u) {
       world_dir = deferred_oct_decode(unpack2x16snorm(secondary_base[sec_word]));
     } else {
-      let view_n = sssr_normalize((frame.view * vec4f(surf.normal, 0.0)).xyz);
-      let rv = reflect(sssr_normalize(view_origin), view_n);
-      world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
+      refl_cwbvh_geo_mat[local_i]=vec4u(0u);
+      hit_work_u32[slot_base]=vec4u(0u);hit_work_u32[slot_base+1u]=vec4u(0u);hit_work_u32[slot_base+2u]=vec4u(0u);return;
     }
   }
 
   let bias = clamp(0.002 + abs(view_origin.z) * 0.0004, 0.002, 0.025);
-  let hit_world = world_origin + surf.normal * bias + world_dir * hit_dist;
+  let hit_world = world_origin + surf.geometric * bias + world_dir * hit_dist;
   let viewDir = -world_dir;
 
   var hit_n = mn;
   if (dot(hit_n, viewDir) < 0.0) {
     hit_n = -hit_n;
   }
-  let spec4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(mat3), mat3 != 0u);
+  let terminalSky=(coatWord&0x80000000u)!=0u;
+  let independentKind=(coatWord>>24u)&3u;let independent=independentKind!=0u;
+  let spec4 = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(mat3), mat3 != 0u||independent||terminalSky);
   let f0 = spec4.rgb * spec4.rgb;
   let r_hit = max(0.002, spec4.a * spec4.a);
   let coat4 = select(vec4f(0.0), unpack4x8unorm(coatWord), coatWord != 0u);
-  let coatFactor = coat4.x;
+  let coatFactor = select(coat4.x,0.0,independent);
   let coatR = max(0.002, coat4.y * coat4.y);
   let primary_r = sqrt(max(surf.alpha, 0.0));
-  let r_hit_reg = clamp(sqrt(r_hit * r_hit + 0.15 * primary_r * primary_r), 0.002, 1.0);
+  let r_hit_reg = select(clamp(sqrt(r_hit * r_hit + 0.15 * primary_r * primary_r), 0.002, 1.0),spec4.a*spec4.a,independent);
   let coat_r_reg = clamp(sqrt(coatR * coatR + 0.15 * primary_r * primary_r), 0.002, 1.0);
 
   // 1) Pixel-exact Direct Sun BRDF with cloud_solar_world transmittance (M4 Task 3).
@@ -1010,8 +1022,11 @@ fn main(
   let sunIrr = gi_world.sunIrradiance.xyz * cloud_t;
   let sunDir = gi_world.sunDirection.xyz;
   let sunNdotl = max(dot(hit_n, sunDir), 0.0);
-  if (!disableSun && sunNdotl > 1.0e-4 && dot(geom_n, sunDir) > -0.05 && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
-    sunLo = refl_hl_eval_brdf_radiance(
+  if (!terminalSky && !disableSun && (sunNdotl > 1.0e-4||(independent&&dot(hit_n,sunDir)>-sin(0.00465))) && dot(geom_n, sunDir) > -0.05 && max(sunIrr.x, max(sunIrr.y, sunIrr.z)) > 1.0e-4) {
+    if independent {
+      let q=authored_independent_directional_disk(independentKind,albedo,f0,r_hit_reg,hit_n,hit_n,viewDir,sunDir,0.00465);
+      sunLo=sunIrr*(q.diffuse+q.specular);
+    } else {sunLo = refl_hl_eval_brdf_radiance(
       sunIrr * sunNdotl,
       hit_n,
       viewDir,
@@ -1022,14 +1037,16 @@ fn main(
       r_hit_reg,
       coatFactor,
       coat_r_reg
-    );
+    );}
   }
 
   // 2) Pixel-exact 4-draw unbiased RIS Direct Local Light BRDF over GiLightGrid.
   var localLo = vec3f(0.0);
   var localDir = vec3f(0.0, 1.0, 0.0);
   var localTMax = 0.0;
+  var localSourceOrdinal=0xffffffffu;
   let shadowBias = clamp(0.004 + hit_dist * 0.0004, 0.004, 0.03);
+  let shadowOrigin = hit_world + geom_n * shadowBias;
   let totalLights = gi_light_grid_uniform.counts.x;
   let surfaceActive =
     dot(albedo, vec3f(0.2126, 0.7152, 0.0722)) > 1.0e-5 ||
@@ -1038,7 +1055,7 @@ fn main(
   var baseRng = refl_hl_mix32(
     (chosen_pixel.x * 1664525u) ^ (chosen_pixel.y * 1013904223u) ^ (frame.state.x * 2654435761u) ^ select(0u, 0x9e3779b9u, is_secondary)
   );
-  if (!disableLocal && totalLights > 0u && surfaceActive && arrayLength(&gi_light_records) > 0u && arrayLength(&gi_light_grid_data) >= 64u) {
+  if (!terminalSky && !disableLocal && totalLights > 0u && surfaceActive && arrayLength(&gi_light_records) > 0u && arrayLength(&gi_light_grid_data) >= 64u) {
     let dim = gi_light_grid_uniform.counts.w;
     let slots = dim * dim * dim;
     let kLight = gi_light_grid_uniform.counts.z;
@@ -1076,7 +1093,7 @@ fn main(
       let reflViewN = reflect(-viewDir, hit_n);
       let specFocus = 0.25 / max(r_hit_reg * r_hit_reg, 0.02);
       let effSpecRough = select(r_hit_reg, min(r_hit_reg, coat_r_reg), coatFactor > 0.05);
-      let useRectMis = effSpecRough < 0.45 && (specLuma > 0.005 || coatFactor > 0.01);
+      let useRectMis = !independent && effSpecRough < 0.45 && (specLuma > 0.005 || coatFactor > 0.01);
       var wSum = 0.0;
       var chosenIrr = vec3f(0.0);
       var chosenPreLo = vec3f(0.0);
@@ -1084,6 +1101,7 @@ fn main(
       var chosenDir = vec3f(0.0, 1.0, 0.0);
       var chosenDist = 0.0;
       var chosenW = 0.0;
+      var chosenOrdinal=0xffffffffu;
       var chosenCastsShadow = true;
       var chosenEnd = 0.0;
       var chosenAng = 0.0;
@@ -1164,13 +1182,14 @@ fn main(
             chosenDir = rm.direction;
             chosenDist = rm.distance;
             chosenW = targetPdf;
+            chosenOrdinal=lightIdx;
             chosenCastsShadow = light_grid_casts_shadow(rec.posOrDirType.w);
             chosenEnd = rm.endBias;
             chosenAng = 0.0;
           }
           continue;
         }
-        let evalRes = refl_hl_eval_local_light(rec, hit_world, hit_n, lightXi);
+        let evalRes = refl_hl_eval_local_light(rec, hit_world, hit_n, lightXi,independent);
         if (evalRes.distance <= 0.0 || dot(geom_n, evalRes.direction) <= -0.05) {
           continue;
         }
@@ -1181,24 +1200,32 @@ fn main(
         let irrLuma = dot(evalRes.irradiance, vec3f(0.2126, 0.7152, 0.0722));
         let ra = max(dot(reflViewN, evalRes.direction), 0.0);
         let ra2 = ra * ra;
-        let targetPdf = irrLuma * ndlC * (diffLuma + specLuma * (0.25 + specFocus * ra2 * ra2));
+        var targetPdf = irrLuma * ndlC * (diffLuma + specLuma * (0.25 + specFocus * ra2 * ra2));
+        var independentLo=vec3f(0.0);
+        if independent {
+          let q=authored_independent_directional(independentKind,albedo,f0,r_hit_reg,hit_n,hit_n,viewDir,evalRes.direction);
+          independentLo=evalRes.irradiance*(q.diffuse+q.specular);
+          targetPdf=dot(independentLo,vec3f(0.2126,0.7152,0.0722));
+        }
         let weight = targetPdf * tierScale;
         wSum += weight;
         let u = f32(refl_hl_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
         if (weight > 0.0 && u * wSum < weight) {
           chosenIrr = evalRes.irradiance;
-          chosenIsPre = false;
+          chosenIsPre = independent;
+          chosenPreLo = independentLo;
           chosenDir = evalRes.direction;
           chosenDist = evalRes.distance;
           chosenW = targetPdf;
+          chosenOrdinal=lightIdx;
           chosenCastsShadow = light_grid_casts_shadow(rec.posOrDirType.w);
           chosenEnd = evalRes.endBias;
           chosenAng = evalRes.angularRadius;
         }
       }
       if (wSum > 0.0 && chosenW > 0.0) {
-        let chosenLo = select(
-          refl_hl_eval_brdf_radiance(
+        var chosenLo=chosenPreLo;
+        if !chosenIsPre {chosenLo = refl_hl_eval_brdf_radiance(
             chosenIrr,
             hit_n,
             viewDir,
@@ -1209,13 +1236,21 @@ fn main(
             r_hit_reg,
             coatFactor,
             coat_r_reg
-          ),
-          chosenPreLo,
-          chosenIsPre
-        );
+          );}
         localLo = chosenLo * (wSum / chosenW);
-        localDir = chosenDir;
-        localTMax = select(-1.0, max(chosenDist - shadowBias - chosenEnd, 0.02), chosenCastsShadow);
+        localSourceOrdinal=chosenOrdinal;
+        // Evaluate the BRDF at the real surface/sample direction; trace its
+        // physical endpoint from the existing R2 biased visibility origin.
+        let endpoint = hit_world + chosenDir * chosenDist;
+        let toEndpoint = endpoint - shadowOrigin;
+        let visibilityDist = length(toEndpoint);
+        localDir = select(chosenDir,toEndpoint / max(visibilityDist,1.0e-20),visibilityDist>1.0e-10);
+        let sourceFront=max(0.0,visibilityDist-chosenEnd);
+        // Exclude the analytic endpoint by one representable f32 step, not
+        // an arbitrary physical blind distance near a finite emitter.
+        let farT=bitcast<f32>(max(bitcast<u32>(sourceFront),1u)-1u);
+        // The declared R2 interval is empty if far <= near; it cannot contain a blocker.
+        localTMax = select(-1.0,farT,chosenCastsShadow && farT>0.015);
       }
     }
   }
@@ -1229,7 +1264,7 @@ fn main(
   // Flag sharp mirrors (r_hit < 0.22) AND sharp-mirror-on-glossy-metal hits (primary_r < 0.08 && r_hit <= 0.45)
   // for exact CWBVH-8 2nd-bounce specular (excludes r=0.11 glossy marble floors from 2nd-bounce rays off rough lattices!).
   let want_bounce2 =
-    !revert_hl &&
+    !terminalSky && !revert_hl &&
     max(f0.r, max(f0.g, f0.b)) > 0.35 &&
     (r_hit < 0.22 || (primary_r < 0.08 && r_hit <= 0.45));
   var refl2_oct = 0u;
@@ -1249,7 +1284,6 @@ fn main(
 
   let deep_bounce = want_bounce2 && primary_r < 0.12 && r_hit < 0.12;
   let mid_bounce = want_bounce2 && !deep_bounce && r_hit < 0.22;
-  let shadowOrigin = hit_world + geom_n * shadowBias;
   let metaFlags =
     (ordinal & 0x00ffffffu) |
     (is_dyn << 24u) |
@@ -1264,6 +1298,9 @@ fn main(
   let mirrorPixel=abs(frame.inv_projection[1][1])*(2.0/max(f32(frame.dimensions.y),1.0));
   let mirrorFirst=0.5*primary_r*primary_r;let mirrorSecond=0.5*r_hit*r_hit;
   hit_work_u32[slot_base+3u].w=bitcast<u32>(sqrt(mirrorPixel*mirrorPixel+mirrorFirst*mirrorFirst+mirrorSecond*mirrorSecond));
+  // Exact f32 visibility direction, not the compact octahedral presentation word.
+  hit_work_u32[slot_base+4u]=vec4u(bitcast<vec3u>(localDir),localSourceOrdinal);
+  hit_work_u32[slot_base+5u]=hitIdentity;
 }
 `;
 }
@@ -1275,11 +1312,11 @@ fn main(
  *   - Workgroup-compacts active `want_bounce2` lanes into `hit_work_u32` tail and populates per-chunk indirect
  *     `mirror_args[c_idx]` so `MirrorBounce` launches 0 workgroups on non-mirror chunks and 100% packed warps!
  */
-export function reflCwbvhDirectShadowWgsl(transmissive = false, hasAlphaOmm = true, alphaBatch=false): string {
+export function reflCwbvhDirectShadowWgsl(transmissive = false, hasAlphaOmm = true, alphaBatch=false,denseSun=false): string {
   const rayMask = transmissive
     ? `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u | ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u`
     : `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
-  const inlineCwbvh = giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false, hasAlphaOmm);
+  const inlineCwbvh = giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false, hasAlphaOmm, false, undefined, false);
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
@@ -1314,7 +1351,6 @@ fn refl_shadow_oct_decode(e: vec2f) -> vec3f {
 
 var<workgroup> wg_mb_cnt: atomic<u32>;
 var<workgroup> wg_mb_base: u32;
-
 @compute @workgroup_size(64)
 fn main(
   @builtin(workgroup_id) group: vec3u,
@@ -1337,6 +1373,30 @@ fn main(
 
   var active_mb = false;
   var local_mb_off = 0u;
+  var reqHit=vec4u(0u);var reqOrigin=vec3f(0.0);var reqDir=vec3f(0.0,1.0,0.0);
+  var reqT=0.0;var reqSource=0xffffffffu;var reqSun=false;var reqLocal=false;
+  if local_i<chunk_cnt&&local_i<arrayLength(&refl_cwbvh_mat)&&slot_base+23u<arrayLength(&hit_work_u32) {
+    if refl_cwbvh_mat[local_i].x!=0u {
+      reqHit=vec4u(hit_work_u32[slot_base+20u],hit_work_u32[slot_base+21u],hit_work_u32[slot_base+22u],hit_work_u32[slot_base+23u]);
+      reqOrigin=bitcast<vec3f>(vec3u(hit_work_u32[slot_base],hit_work_u32[slot_base+1u],hit_work_u32[slot_base+2u]));
+      reqT=bitcast<f32>(hit_work_u32[slot_base+3u]);
+      reqDir=bitcast<vec3f>(vec3u(hit_work_u32[slot_base+16u],hit_work_u32[slot_base+17u],hit_work_u32[slot_base+18u]));
+      reqSource=hit_work_u32[slot_base+19u];reqSun=hit_work_u32[slot_base+6u]!=0u;
+      reqLocal=hit_work_u32[slot_base+5u]!=0u&&reqT>0.0;
+    }
+  }
+  var sharedSun=vec4f(1.0,1.0,1.0,65000.0);
+  var sharedLocal=vec4f(1.0,1.0,1.0,65000.0);
+  var reusedSun=false;
+  ${denseSun?`if reqSun && (frame.work.w&1024u)==0u {
+    sharedSun=bitcast<vec4f>(vec4u(hit_work_u32[slot_base+26u],hit_work_u32[slot_base+27u],hit_work_u32[slot_base+28u],hit_work_u32[slot_base+29u]));
+    reusedSun=(hit_work_u32[slot_base+24u]&4u)!=0u;
+  } else if reqSun {sharedSun=sh_trace_shadow_ray(reqOrigin,gi_world.sunDirection.xyz,0.015,256.0,${rayMask},lane);}`:`if reqSun {sharedSun=sh_trace_shadow_ray(reqOrigin,gi_world.sunDirection.xyz,0.015,256.0,${rayMask},lane);}`}
+  if reqLocal {sharedLocal=sh_trace_shadow_ray(reqOrigin,reqDir,0.015,reqT,(${rayMask})&~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,lane);}
+  if (frame.work.w&4u)!=0u&&local_i<chunk_cnt&&slot_base+24u<arrayLength(&hit_work_u32){
+    hit_work_u32[slot_base+24u]=select(0u,1u,reqSun)|select(0u,2u,reqLocal)|select(0u,4u,reusedSun);
+  }
+
   if (
     local_i < chunk_cnt &&
     local_i < arrayLength(&refl_cwbvh_mat) &&
@@ -1369,6 +1429,7 @@ fn main(
       );
       let origin = bitcast<vec3f>(w0.xyz);
       let localTMax = bitcast<f32>(w0.w);
+      let localRayDir = bitcast<vec3f>(vec3u(hit_work_u32[slot_base+16u],hit_work_u32[slot_base+17u],hit_work_u32[slot_base+18u]));
       let localRad9e5 = w1.y;
       let sunRad9e5 = w1.z;
       let coatWord = w1.w;
@@ -1401,17 +1462,17 @@ fn main(
         if (!(tMax > 0.0)) {
           continue;
         }
-        let rayDir = select(refl_shadow_oct_decode(unpack2x16snorm(w1.x)), gi_world.sunDirection.xyz, passIdx == 0u);
+        let rayDir = select(localRayDir, gi_world.sunDirection.xyz, passIdx == 0u);
         // Strip TRANSPARENT_TINT on secondary local-light shadow rays so opaque+alphaOMM subtrees prune glass BLASes
         // while keeping full colored-glass sun shadow tint on passIdx == 0u!
         let passMask = select(mask & ~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u, mask, passIdx == 0u);
-        let vis = sh_trace_shadow_ray(origin, rayDir, 0.015, tMax, passMask, lane);
+        let vis = select(sharedLocal,sharedSun,passIdx==0u);
         ${alphaBatch ? `if passIdx==0u {sunResult=vis;usedSunRad=rad9e5;} else {localResult=vis;usedLocalRad=rad9e5;}` : ""}
         if vis.w<0.0 {pendingDirect=true;} else {totalDirect+=deferred_unpack_rgb9e5(rad9e5)*vis.rgb;}
       }
 
       ${alphaBatch ? `if pendingDirect && sunResult.w!=-1.0 && localResult.w!=-1.0 {
-        _=shi_append_alpha_pair_intervals(sunResult,localResult,origin,gi_world.sunDirection.xyz,refl_shadow_oct_decode(unpack2x16snorm(w1.x)),mask,mask&~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,vec2f(0.015,256.0),vec2f(0.015,max(localTMax,0.02)),local_i);
+        _=shi_append_alpha_pair_intervals(sunResult,localResult,origin,gi_world.sunDirection.xyz,localRayDir,mask,mask&~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,vec2f(0.015,256.0),vec2f(0.015,localTMax),local_i);
         hit_work_u32[slot_base+12u]=usedSunRad;hit_work_u32[slot_base+13u]=usedLocalRad;
       }` : ""}
       // Bit 3 (8u) = MirrorBounce, bit 4 (16u) = 4-hop sharp mirror chain, bit 5 (32u) = 2-hop glossy->mirror chain.
@@ -1468,6 +1529,82 @@ fn main(
 `;
 }
 
+/** R4.02 exact solar work: same-current receiver/source owner arbitration,
+ * then dense actual leader rays, exact certified followers, dense unresolved.
+ * The first two per-hit tail lists are reused BEFORE mirror queue production.
+ * No persistent source cache, extra ray record, or expanded scene ABI. */
+export function reflDenseSunWorkWgsl(phase:"classify"|"leader"|"follow"|"debt",transmissive=false,hasAlphaOmm=true):string {
+  const classify=phase==="classify",follow=phase==="follow",leader=phase==="leader",compact=classify||follow;
+  const mask=transmissive?`${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u | ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u`:`${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
+  const trace=classify?"":giCwbvh8ShadowInlineWgsl(transmissive,64,1,true,false,false,hasAlphaOmm,false,undefined,true);
+  return /* wgsl */ `
+${SSSR_FRAME_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
+${REFL_CHUNK_AND_QUEUE_WGSL}
+${trace}
+struct ReflDenseSunWorld {sunDirection:vec4f,sunIrradiance:vec4f,referenceCamera:vec4f,}
+@group(0) @binding(0) var<uniform> frame:SssrFrame;
+@group(0) @binding(1) var<uniform> work_args:SssrIndirectWork;
+@group(0) @binding(2) var<uniform> chunk:ReflChunkUniform;
+@group(0) @binding(3) var<uniform> world:ReflDenseSunWorld;
+@group(0) @binding(4) var<storage,read> mat:array<vec4u>;
+@group(0) @binding(5) var<storage,read_write> hit_work:array<u32>;
+@group(0) @binding(6) var<storage,${compact?"read_write":"read"}> args:array<${compact?"atomic<u32>":"u32"}>;
+fn dense_origin(slot:u32)->vec3f {return bitcast<vec3f>(vec3u(hit_work[slot],hit_work[slot+1u],hit_work[slot+2u]));}
+fn dense_value(slot:u32)->vec4f{return bitcast<vec4f>(vec4u(hit_work[slot+26u],hit_work[slot+27u],hit_work[slot+28u],hit_work[slot+29u]));}
+fn dense_store(slot:u32,v:vec4f){let w=bitcast<vec4u>(v);hit_work[slot+26u]=w.x;hit_work[slot+27u]=w.y;hit_work[slot+28u]=w.z;hit_work[slot+29u]=w.w;}
+${compact?`
+var<workgroup> dense_count:atomic<u32>;
+var<workgroup> dense_base:u32;
+${classify?`var<workgroup> dense_owner:array<atomic<u32>,64>;
+var<workgroup> dense_id:array<vec4u,64>;`:""}
+@compute @workgroup_size(64) fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u,@builtin(local_invocation_index) lane:u32){
+  let local_i=(group.x+groups.x*(group.y+groups.y*group.z))*64u+lane;
+  let slot=local_i*48u;let cap=chunk.info.z;let cnt=work_args.chunk64[chunk.info.x].w;
+  let valid=local_i<cnt&&local_i<arrayLength(&mat)&&slot+33u<arrayLength(&hit_work);
+  var want=false;if valid {want=mat[local_i].x!=0u&&hit_work[slot+6u]!=0u;}
+  if lane==0u {atomicStore(&dense_count,0u);dense_base=0u;}
+  ${classify?`atomicStore(&dense_owner[lane],0xffffffffu);
+  var id=vec4u(0u);if want{id=vec4u(hit_work[slot+20u],hit_work[slot+21u],hit_work[slot+22u],hit_work[slot+23u]);}
+  dense_id[lane]=id;workgroupBarrier();
+  let v=id.x*9781u+id.y*6271u+id.z*1619u+id.w*31337u;let hash=(v^(v>>16u))&63u;
+  if want {atomicMin(&dense_owner[hash],lane);}workgroupBarrier();
+  let elected=min(atomicLoad(&dense_owner[hash]),63u);
+  var owner=local_i;
+  if want&&all(dense_id[elected]==id) {owner=local_i-lane+elected;}
+  if valid {hit_work[slot+24u]=0u;hit_work[slot+31u]=owner;}
+  let owed=want&&owner==local_i;`:`
+  workgroupBarrier();var owed=false;
+  if want {
+    let owner=hit_work[slot+31u];
+    if owner!=local_i {
+      let other=owner*48u;var proven=false;var value=vec4f(0.0);
+      if owner<cnt&&other+33u<arrayLength(&hit_work){
+        let cert=dense_value(other);let o=dense_origin(slot);
+        if all(bitcast<vec3u>(o)==bitcast<vec3u>(dense_origin(other)))&&cert.w>=0.0 {value=cert;proven=true;}
+        else if shi_opaque_witness_zeros(vec2u(hit_work[other+32u],hit_work[other+33u]),o,world.sunDirection.xyz,0.015,256.0,${mask}) {proven=true;}
+      }
+      if proven {dense_store(slot,value);hit_work[slot+24u]=4u;}
+      else {owed=true;}
+    }
+  }`}
+  var rank=0u;if owed {rank=atomicAdd(&dense_count,1u);}workgroupBarrier();
+  let off=(${REFL_MIRROR_ARGS_SLOT}u+chunk.info.x)*8u+${follow?"4u":"0u"};
+  if lane==0u {let count=atomicLoad(&dense_count);if count>0u {let base=atomicAdd(&args[off+3u],count);dense_base=base;atomicMax(&args[off],(base+count+63u)>>6u);atomicStore(&args[off+1u],1u);atomicStore(&args[off+2u],1u);}}
+  workgroupBarrier();
+  if owed {let dst=dense_base+rank;let base=cap*${follow?"49u":"48u"};if dst<cap&&base+dst<arrayLength(&hit_work){hit_work[base+dst]=local_i;}}
+}`:`
+@compute @workgroup_size(64) fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u,@builtin(local_invocation_index) lane:u32){
+  let idx=(group.x+groups.x*(group.y+groups.y*group.z))*64u+lane;
+  let off=(${REFL_MIRROR_ARGS_SLOT}u+chunk.info.x)*8u+${leader?"0u":"4u"};if idx>=args[off+3u]{return;}
+  let base=chunk.info.z*${leader?"48u":"49u"};let local_i=hit_work[base+idx];let slot=local_i*48u;
+  if local_i>=work_args.chunk64[chunk.info.x].w||slot+33u>=arrayLength(&hit_work){return;}
+  let v=sh_trace_shadow_ray(dense_origin(slot),world.sunDirection.xyz,0.015,256.0,${mask},lane);dense_store(slot,v);
+  ${leader?"hit_work[slot+32u]=shi_opaque_witness.x;hit_work[slot+33u]=shi_opaque_witness.y;":""}
+}`}
+`;
+}
+
 /**
  * Stage 4B (`Refl/HitLight` MirrorBounce — Workgroup-Compacted Lean Opaque Multi-Bounce Tracer):
  *   - Dispatched strictly via `mirror_args[c_idx]` (0 workgroups on diffuse/matte chunks, 100% packed warps!).
@@ -1497,20 +1634,25 @@ fn main(@builtin(global_invocation_id) gid:vec3u) {
 }
 `;
 }
-export function reflCwbvhMirrorBounceWgsl(replay:boolean|null=null): string {
+export function reflCwbvhMirrorBounceWgsl(replay:boolean|null=null,phase:"legacy"|"initial"|"continuation"="legacy"): string {
+  const initial=phase==="initial",continuation=phase==="continuation";
+  const phases=initial?4:continuation?1:6;
   const rayMask = `${GI_CWBVH8_MASK_OPAQUE}u | ${GI_CWBVH8_MASK_ALPHA_OMM}u`;
   const inlineCwbvh = replay!==null?giCwbvh8RefractTraceCore8InlineWgsl(64,1):giCwbvh8RefractTraceInlineWgsl(64, 1, true, 8, {
     leanOpaque: true,
     needGeoAttrs: false,
     allowAnyHit: true
   });
+  const noTail=initial?"return 0xffffffffu;":"return;";
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${DEFERRED_RGB9E5_CODEC_WGSL}
 ${inlineCwbvh}
-${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,6,false)}
+${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,phases,false)}
+${AUTHORED_INDEPENDENT_CLOSURE_WGSL}
+${AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL}
 
 struct ReflGiWorldUniform {
   sunDirection: vec4f,
@@ -1545,34 +1687,31 @@ fn refl_shadow_oct_decode(e: vec2f) -> vec3f {
 @group(0) @binding(4) var<storage, read> refl_cwbvh_mat: array<vec4u>;
 @group(0) @binding(5) var<storage, read_write> hit_work_u32: array<u32>;
 @group(0) @binding(6) var<storage, read> mirror_args: array<u32>;
+${initial?"@group(0) @binding(7) var<storage,read_write> continuation_args:array<atomic<u32>>;":""}
 
-@compute @workgroup_size(64)
-fn main(
-  @builtin(workgroup_id) group: vec3u,
-  @builtin(num_workgroups) groups: vec3u,
-  @builtin(local_invocation_index) lane: u32
-) {
+${initial?`fn refl_mirror_initial_lane(group:vec3u,groups:vec3u,lane:u32)->u32 {`:`@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u,@builtin(local_invocation_index) lane:u32) {`}
   let replayLane=(group.x+groups.x*(group.y+groups.y*group.z))*64u+lane;
   let idx=${replay===null?"replayLane":"replay_begin(replayLane)"};
   let c_idx = chunk.info.x;
   let c_off = (${REFL_MIRROR_ARGS_SLOT}u + c_idx) * 4u;
   if ((c_off + 3u) >= arrayLength(&mirror_args)) {
-    return;
+    ${noTail}
   }
   let mirror_cnt = mirror_args[c_off + 3u];
   if (idx >= mirror_cnt) {
-    return;
+    ${noTail}
   }
   let slot_stride_u32 = 48u;
-  let mirror_list_base = chunk.info.z * slot_stride_u32;
+  let mirror_list_base = chunk.info.z * (slot_stride_u32+${continuation?"1u":"0u"});
   if ((mirror_list_base + idx) >= arrayLength(&hit_work_u32)) {
-    return;
+    ${noTail}
   }
   let local_i = hit_work_u32[mirror_list_base + idx];
   let chunk_cnt = work_args.chunk64[c_idx].w;
   let slot_base = local_i * slot_stride_u32;
   if (local_i >= chunk_cnt || (slot_base + 11u) >= arrayLength(&hit_work_u32)) {
-    return;
+    ${noTail}
   }
   let s0 = vec4u(
     hit_work_u32[slot_base],
@@ -1581,7 +1720,7 @@ fn main(
     hit_work_u32[slot_base + 3u]
   );
   if ((s0.w & 8u) == 0u || (s0.w & 64u)!=0u) {
-    return;
+    ${noTail}
   }
   let s1 = vec4u(
     hit_work_u32[slot_base + 4u],
@@ -1615,14 +1754,22 @@ fn main(
   var state = 0u;
   var bouncePending=false;
   var coneSlope=bitcast<f32>(hit_work_u32[slot_base+15u]);
+  ${continuation?`// Only terminal sun visibility debt is compacted. Read exact
+  // unquantized radiance/throughput and original biased terminal origin.
+  curOrg=bitcast<vec3f>(vec3u(hit_work_u32[slot_base+16u],hit_work_u32[slot_base+17u],hit_work_u32[slot_base+18u]));
+  diffSun2=bitcast<vec3f>(vec3u(hit_work_u32[slot_base+25u],hit_work_u32[slot_base+26u],hit_work_u32[slot_base+27u]));
+  b2Rad=bitcast<vec3f>(vec3u(hit_work_u32[slot_base+28u],hit_work_u32[slot_base+29u],hit_work_u32[slot_base+30u]));
+  b2Tp=bitcast<vec3f>(vec3u(hit_work_u32[slot_base+31u],hit_work_u32[slot_base+32u],hit_work_u32[slot_base+33u]));
+  b2PosOrDir=bitcast<vec3f>(s1.xyz);b2AlbPack=hit_work_u32[slot_base+8u];b2NormOct=hit_work_u32[slot_base+9u];
+  b2Kind=1u;state=1u;` : ""}
 
-  for (var iter = 0u; iter < 6u; iter++) {
-    if (state >= 2u) {
+  for (var iter = 0u; iter < ${phases}u; iter++) {
+    if (state >= ${initial?"1u":"2u"}) {
       break;
     }
     let qDir = select(sunDir, curDir, state == 0u);
     let qAnyHit = state == 1u;
-    ${replay===null?`let tr = rfr_trace_ray(curOrg, qDir, 0.004, 256.0, mask, 0xffffffffu, false, qAnyHit, qAnyHit, lane);`:`let exact=replay_query(replayLane,idx,iter,curOrg,qDir,0.004,256.0,mask,qAnyHit,qAnyHit,select(coneSlope,0.0,qAnyHit),lane);if exact.waiting {return;} let tr=exact.hit;`}
+    ${replay===null?`let tr = rfr_trace_ray(curOrg, qDir, 0.004, 256.0, mask, 0xffffffffu, false, qAnyHit, qAnyHit, lane);`:`let exact=replay_query(replayLane,idx,iter,curOrg,qDir,0.004,256.0,mask,qAnyHit,qAnyHit,select(coneSlope,0.0,qAnyHit),lane);if exact.waiting {${noTail}} let tr=exact.hit;`}
     if (state == 0u) {
       if (tr.escaped) {
         b2Kind = 2u;
@@ -1640,13 +1787,43 @@ fn main(
         var dEm = vec3f(0.0);
         var dF0 = vec3f(0.04);
         var dRough = 0.85;
+        var sourceIndependent=0u;
         if (tr.matSlot < ${replay===null?"arrayLength(&shi_optics)":"shi_optics_count()"}) {
           let surfMeta = ${replay===null?"shi_optics[tr.matSlot]":"shi_load_optics(tr.matSlot)"}.surfaceMeta;
           dAlb = unpack4x8unorm(surfMeta.x).rgb;
           dEm = select(deferred_unpack_rgb9e5(surfMeta.y), vec3f(0.0), disableEmit);
           let sp = unpack4x8unorm(surfMeta.z);
           dF0 = sp.rgb * sp.rgb;
-          dRough = max(0.002, sp.a * sp.a);
+          sourceIndependent=surfMeta.w>>24u;
+          dRough = select(max(0.002,sp.a*sp.a),sp.a*sp.a,sourceIndependent>=1u&&sourceIndependent<=3u);
+        }
+        // The published constant source is weighted Lambert + independent
+        // glossy, NOT albedo under dielectric F0. Linked/height summaries
+        // cannot authorize a physical evaluation (actual R6 input dependency).
+        if sourceIndependent==3u {bouncePending=true;state=2u;continue;}
+        if sourceIndependent==1u||sourceIndependent==2u {
+          let nv=dot(n2,-curDir);
+          let delta=dRough*dRough*dRough*dRough<=2e-10;
+          let hasGloss=any(dF0>vec3f(0.0));
+          if delta&&hasGloss {
+            // Exact pure glossy delta may continue; mixed delta+Lambert
+            // would need two distinct products, not the old Schlick fallback.
+            if any(dAlb>vec3f(0.0)) || hop>=max_hops {bouncePending=true;state=2u;continue;}
+            b2Tp*=dF0;curOrg=p2+n2*0.003;curDir=normalize(reflect(curDir,n2));hop+=1u;
+            continue;
+          }
+          if hasGloss&&dRough<0.1 {bouncePending=true;state=2u;continue;}
+          let energy=select(0.0,authored_independent_directional_energy(sourceIndependent,dRough,nv),hasGloss);
+          // Same certified R3 directional-hemispherical coefficient used by
+          // the terminal low-frequency radiance product, not fake Fresnel.
+          b2Rad+=b2Tp*dEm;b2Kind=1u;b2PosOrDir=p2;
+          b2AlbPack=pack4x8unorm(vec4f(clamp(dAlb+dF0*energy,vec3f(0.0),vec3f(1.0)),1.0));
+          b2NormOct=pack2x16snorm(clamp(refl_shadow_oct_encode(n2),vec2f(-1.0),vec2f(1.0)));
+          let q=authored_independent_directional_disk(sourceIndependent,dAlb,dF0,dRough,n2,n2,-curDir,sunDir,0.00465);
+          let requested=sunIrr*(q.diffuse+q.specular);
+          if !disableSun&&any(requested>vec3f(0.0)) {diffSun2=requested;curOrg=p2+n2*0.004;state=1u;}
+          else {state=2u;}
+          continue;
         }
         let ndv2 = clamp(dot(n2, -curDir), 0.001, 1.0);
         let om2 = 1.0 - ndv2;
@@ -1689,6 +1866,20 @@ fn main(
     }
   }
 
+  ${initial?`if state==1u {
+    // Terminal geometry is final; keep its exact presentation payload in the
+    // old output words, but delay radiance packing until the true shadow query.
+    hit_work_u32[slot_base+4u]=bitcast<u32>(b2PosOrDir.x);hit_work_u32[slot_base+5u]=bitcast<u32>(b2PosOrDir.y);hit_work_u32[slot_base+6u]=bitcast<u32>(b2PosOrDir.z);
+    hit_work_u32[slot_base+8u]=b2AlbPack;hit_work_u32[slot_base+9u]=b2NormOct;
+    hit_work_u32[slot_base+16u]=bitcast<u32>(curOrg.x);hit_work_u32[slot_base+17u]=bitcast<u32>(curOrg.y);hit_work_u32[slot_base+18u]=bitcast<u32>(curOrg.z);
+    hit_work_u32[slot_base+25u]=bitcast<u32>(diffSun2.x);hit_work_u32[slot_base+26u]=bitcast<u32>(diffSun2.y);hit_work_u32[slot_base+27u]=bitcast<u32>(diffSun2.z);
+    hit_work_u32[slot_base+28u]=bitcast<u32>(b2Rad.x);hit_work_u32[slot_base+29u]=bitcast<u32>(b2Rad.y);hit_work_u32[slot_base+30u]=bitcast<u32>(b2Rad.z);
+    hit_work_u32[slot_base+31u]=bitcast<u32>(b2Tp.x);hit_work_u32[slot_base+32u]=bitcast<u32>(b2Tp.y);hit_work_u32[slot_base+33u]=bitcast<u32>(b2Tp.z);
+    ${replay===null?"":"replay_end(replayLane);"}return local_i;
+  }
+  // max_hops<=3 gives at most four true geometric queries. An active state
+  // here is an unresolved physical path, never an invented completed result.
+  if state==0u {bouncePending=true;}`:""}
   hit_work_u32[slot_base] = s0.x;
   hit_work_u32[slot_base + 1u] = s0.y;
   hit_work_u32[slot_base + 2u] = deferred_pack_rgb9e5(clamp(b2Rad, vec3f(0.0), vec3f(65000.0)));
@@ -1702,6 +1893,34 @@ fn main(
   hit_work_u32[slot_base + 10u] = deferred_pack_rgb9e5(clamp(b2Tp, vec3f(0.0), vec3f(1.0)));
   hit_work_u32[slot_base + 11u] = 0u;
   ${replay===null?"":"replay_end(replayLane);"}
+  ${initial?"return 0xffffffffu;":""}
 }
+${initial?`
+var<workgroup> refl_terminal_count:atomic<u32>;
+var<workgroup> refl_terminal_base:u32;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u,@builtin(local_invocation_index) lane:u32){
+  if lane==0u {atomicStore(&refl_terminal_count,0u);refl_terminal_base=0u;}
+  workgroupBarrier();
+  let local_i=refl_mirror_initial_lane(group,groups,lane);
+  let terminalActive=local_i!=0xffffffffu;
+  var rank=0u;if terminalActive {rank=atomicAdd(&refl_terminal_count,1u);}
+  workgroupBarrier();
+  let c_off=(${REFL_MIRROR_ARGS_SLOT}u+chunk.info.x)*4u;
+  if lane==0u {
+    let count=atomicLoad(&refl_terminal_count);
+    if count>0u&&c_off+3u<arrayLength(&continuation_args){
+      let base=atomicAdd(&continuation_args[c_off+3u],count);refl_terminal_base=base;
+      atomicMax(&continuation_args[c_off],(base+count+63u)>>6u);atomicStore(&continuation_args[c_off+1u],1u);atomicStore(&continuation_args[c_off+2u],1u);
+    }
+  }
+  workgroupBarrier();
+  if terminalActive {
+    let dst=refl_terminal_base+rank;
+    let nextBase=chunk.info.z*49u;
+    if dst<chunk.info.z&&nextBase+dst<arrayLength(&hit_work_u32){hit_work_u32[nextBase+dst]=local_i;}
+    else {let slot=local_i*48u;hit_work_u32[slot+3u]|=64u;}
+  }
+}`:""}
 `;
 }

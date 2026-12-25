@@ -10,6 +10,8 @@ import {
   GI_DIRTY_EVENT_MATERIAL,
   GI_DIRTY_EVENT_SKY,
   GI_DIRTY_EVENT_TRANSFORM,
+  GI_DIRTY_EVENT_OCCLUDER_MOTION,
+  GI_DIRTY_PAGE_BOXES_WORD_OFFSET,
   GI_DIRTY_PAGE_SPAN_M,
   GI_DYNAMIC_PATCH_THRESHOLD,
   GI_DYNAMIC_WINDOW_SERIALS,
@@ -76,7 +78,7 @@ test("C2 / G3a GiDynamicClassifier: rigid move emits disjoint old and new AABBs 
   assert.equal(res.dynamicCount, 0);
 });
 
-test("G3a GiDynamicClassifier: continuous motion promotes at N_dyn, silences churn, then demotes after W silent serials", () => {
+test("G3a GiDynamicClassifier: continuous motion promotes at N_dyn, silences SDF churn but publishes transport, then demotes after W silent serials", () => {
   const clf = new GiDynamicClassifier();
   let totalBoxesAfterPromotion = 0;
   for (let s = 1; s <= 120; s++) {
@@ -101,9 +103,12 @@ test("G3a GiDynamicClassifier: continuous motion promotes at N_dyn, silences chu
       assert.equal(clf.isDynamic(42), true);
       assert.equal(res.maskDirty, false);
       totalBoxesAfterPromotion += res.dirtyBoxes.length;
+      assert.equal(res.sdfDirtyBoxes.length,0,"Plane-2 stays independent of optical changes");
+      assert.ok(res.dirtyBoxes.every(b=>giDirtyBoxEventMask(b)===GI_DIRTY_EVENT_OCCLUDER_MOTION));
+      assert.equal(res.hasMacroOccluderMotion,true);
     }
   }
-  assert.equal(totalBoxesAfterPromotion, 0, "already-dynamic motion must emit 0 dirty boxes");
+  assert.equal(totalBoxesAfterPromotion, 2*(120-GI_DYNAMIC_PATCH_THRESHOLD), "every actual dynamic patch publishes old/new optical bounds");
   assert.equal(clf.promotions, 1);
   assert.equal(clf.demotions, 0);
 
@@ -307,7 +312,8 @@ test("C2/C3 dirty-debt & spatial-page bitmask WGSL contract: unscheduled dirty c
   assert.match(wgsl, /\(eventMask & 1u\) != 0u/);
   assert.match(wgsl, /\(eventMask & 2u\) != 0u/);
   assert.match(wgsl, /\(eventMask & 4u\) != 0u/);
-  assert.match(wgsl, /\(eventMask & 8u\) != 0u/);
+  assert.match(wgsl, /eventMask & \(8u \| 128u\)/);
+  assert.match(wgsl,/GI_SURFACE_CACHE_STALE_DIRECT/);
 });
 
 test("C3 f32 reciprocal boundary: negative multiples of 3.5 (-10.5, -14.0, -35.0) match GPU floor(cellPos * f32(1/3.5))", () => {
@@ -329,4 +335,43 @@ test("C3 f32 reciprocal boundary: negative multiples of 3.5 (-10.5, -14.0, -35.0
       `GPU f32 page (${gpuPx},${gpuPy},${gpuPy}) for x=${x} must be set in pageBitmask`
     );
   }
+});
+
+
+test("R5.09: same AABB rotation, tiny translation and idle are separate real optical events",()=>{
+  const clf=new GiDynamicClassifier();
+  let revision=0;
+  const patch=(serial,oldWorldAabb,newWorldAabb)=>clf.observe(serial,{kind:"ok",fromRevision:revision,toRevision:++revision,entries:[{revision,physicalSlot:9,kind:"transform",oldWorldAabb,newWorldAabb}]});
+  const a=[0,0,0,1,1,1];
+  for(let i=1;i<=4;i++)patch(i,a,a);
+  assert.equal(clf.isDynamic(9),true);
+  const rot=patch(5,a,a);
+  assert.equal(rot.hasMacroOccluderMotion,true);
+  assert.equal(rot.dirtyBoxes.length,1);
+  assert.equal(giDirtyBoxEventMask(rot.dirtyBoxes[0]),GI_DIRTY_EVENT_OCCLUDER_MOTION);
+  assert.equal(rot.sdfDirtyBoxes.length,0);
+  const tiny=patch(6,a,[.000001,0,0,1.000001,1,1]);
+  assert.equal(tiny.hasMacroOccluderMotion,true);
+  assert.ok(tiny.dirtyBoxes.some(b=>b.min[0]<=0&&b.max[0]>=1.000001));
+  const idle=clf.observe(7,{kind:"ok",fromRevision:revision,toRevision:revision,entries:[]});
+  assert.equal(idle.hasMacroOccluderMotion,false);
+  assert.equal(idle.dirtyBoxes.length,0);
+});
+
+test("R5.09: actual emitter source support is lossless in private dirty-page payload",()=>{
+  const boxes=[{min:[1,2,3],max:[2,3,4],kind:GI_DIRTY_BOX_KIND_LOCAL_LIGHT,eventMask:GI_DIRTY_EVENT_OCCLUDER_MOTION,influenceRadius:0}];
+  const sources=[{center:[0,1,2],radius:.05,reach:8},{center:[20,30,40],radius:2,reach:3e30}];
+  const packed=giPackDirtyBoxes(boxes,sources), words=packed.gpuWords;
+  const f=new Float32Array(words.buffer);
+  const offset=GI_DIRTY_PAGE_BOXES_WORD_OFFSET+packed.count*8;
+  assert.equal(words[1]>>>16,2);
+  assert.equal(words[1]&65535,packed.dirtyBucketCount);
+  assert.equal(words[2],offset+16);
+  assert.deepEqual(Array.from(f.slice(offset,offset+3)),sources[0].center);
+  assert.ok(f[offset+3]>=sources[0].radius&&f[offset+4]>=sources[0].reach);
+  assert.deepEqual(Array.from(f.slice(offset+8,offset+11)),sources[1].center);
+  assert.ok(f[offset+12]>=sources[1].reach);
+  const overflow=giPackDirtyBoxes(boxes,Array.from({length:10000},()=>sources[0]));
+  assert.equal(overflow.gpuWords[1]>>>16,65535,"explicit conservative invalidation, no truncated source support");
+  assert.equal(overflow.count,1,"do not erase geometry by merging a huge fallback box");
 });

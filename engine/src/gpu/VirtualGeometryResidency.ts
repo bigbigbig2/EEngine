@@ -267,6 +267,8 @@ export interface VirtualGeometryResidencyOptionsV1 extends GeometryProductReside
 
 export interface GeometryProductGpuBindingsV1 {
   readonly traversalAsset: (geometrySlot: number) => GeometryTraversalAsset | undefined;
+  /** Current admitted render coordinate certificate. Undefined means use full view. */
+  readonly certifiedRenderBounds?: (geometrySlot:number)=>readonly number[]|undefined;
   readonly residentClusters: GPUBuffer;
   /** Captured by prepared-resource keys; every capacity candidate gets a unique epoch. */
   readonly bindingEpoch: string;
@@ -387,6 +389,8 @@ export class VirtualGeometryResidency {
   #removePoolListener?: () => void;
   readonly #releaseReservations: Array<() => void> = [];
   readonly #pageLocations = new Map<number, GeometryPageLocationV1>();
+  // Monotonic: even aborted/retired pages which could not be certified keep this asset conservative.
+  readonly #certifiedRenderBounds = new Map<number,readonly number[]|null>();
   /** Reserved, payload-complete, still unreachable: the address table is only
    * advanced by a committed frame publication. */
   readonly #stagedPages = new Map<
@@ -1093,6 +1097,7 @@ export class VirtualGeometryResidency {
               bounds: this.#readiness.traversal
             }
           : undefined,
+      certifiedRenderBounds:(geometrySlot:number)=>owner.certifiedRenderBounds(geometrySlot),
       productGeneration: this.#productGeneration,
       pageCount: this.#descriptor.pageRecords.byteLength / GEOMETRY_PRODUCT_PAGE_RECORD_STRIDE,
       metadata: this.#metadata!,
@@ -2302,6 +2307,24 @@ export class VirtualGeometryResidency {
   get refineInfluenceGroups(): number {
     return this.#refineInfluence.indexedGroups;
   }
+  certifiedRenderBounds(asset:number):readonly number[]|undefined {
+    return this.#certifiedRenderBounds.get(asset)??undefined;
+  }
+  private registerResidentRenderBounds(prepared:ProductResidentPage):void{
+    const d=this.#residencyDirectory, a=new DataView(this.#descriptor.assetRecords.buffer,this.#descriptor.assetRecords.byteOffset,this.#descriptor.assetRecords.byteLength);
+    const failed=prepared.draw?.uncertifiedAssetRenderBounds;
+    for(let g=prepared.groupBegin;g<prepared.groupBegin+prepared.groupCount;g++){
+      const first=d.groupAssetOffsets[g]!,end=d.groupAssetOffsets[g+1]!;
+      for(let i=first;i<end;i++){
+        const asset=d.groupAssets[i]!;
+        // Page vertex proof used its exact control-index owner. Multi-owner ambiguity must fall back.
+        if(!Array.isArray(failed)||failed.includes(asset)||end-first!==1){this.#certifiedRenderBounds.set(asset,null);continue;}
+        if(this.#certifiedRenderBounds.has(asset))continue;
+        const b=Array.from({length:6},(_,j)=>a.getFloat32(asset*128+48+j*4,true));
+        this.#certifiedRenderBounds.set(asset,b.every(Number.isFinite)&&b.slice(0,3).every((x,j)=>x<=b[j+3]!)?Object.freeze(b):null);
+      }
+    }
+  }
   /** Upload only the validated prefix into an unpublished, exact-length lease. */
   #writeResidentPage(
     page: GeometryPageProductV1,
@@ -2312,6 +2335,7 @@ export class VirtualGeometryResidency {
     if (!prepared.draw) {
       throw new Error("Resident page descriptors were not prepared before upload admission");
     }
+    this.registerResidentRenderBounds(prepared);
     const repackedBytes = prepared.draw.repackedBytes;
     const uploadPayloadBytes = repackedBytes.byteLength;
     if (

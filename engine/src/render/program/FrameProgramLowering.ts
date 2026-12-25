@@ -26,6 +26,7 @@ import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.j
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { isSssrProfile } from "../reflections/SssrAbi.js";
+import {boundSecondaryReceivers} from "../reflections/SecondaryReceiverBound.js";
 import { screenSpaceReflectionRate, screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import {
   isSssrDebug,
@@ -2039,6 +2040,9 @@ function compileSceneGraph(
           if (
             !owner.prepare({
               allowCoat: request.reflectionProfile === "base-coat",
+              secondaryReceiverBound:capacity=>boundSecondaryReceivers(frame.runtime,
+                frame.job.prepared.execution.graphics.gpu_scene_if_created,
+                camera.viewProjectionMatrix,capacity,Boolean(request.hasGroundCover||request.hasImpostors||surfaceWeatherUniform!==undefined),frame.frameIndex,frame.instanceRevision),
               width: frame.view.width,
               height: frame.view.height,
               gbufRt0: mrt.rt0,
@@ -2470,6 +2474,7 @@ function compileSceneGraph(
             frame.gi?.active && giEnvDiffuse !== undefined ? texture(giEnvDiffuse) : undefined,
           giEnvVisibility:
             frame.gi?.active && giEnvVisibility !== undefined ? texture(giEnvVisibility) : undefined,
+          giReceiverCurrent: frame.gi?.active ? frame.gi.receiverCurrent : undefined,
           vbaoParams:
             request.aoProfile === "off"
               ? undefined
