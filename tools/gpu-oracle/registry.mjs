@@ -1946,6 +1946,15 @@ entry: "runPineMaterialGpu",
     description: "Zero source, uniform radiance and sun-only glass transport with a lossless sheet control."
   }),
   Object.freeze({
+    name: "r030-glass-authored-source",
+    file: "engine/tests/oracle/r030-glass-authored-source-gpu.mjs",
+    entry: "runR030GlassAuthoredSourceGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-formats-tier1"],
+    timeoutMs: 120000,
+    description: "Actual Core8 glass true ray authored source handoff (R0 input, not full integral)."
+  }),
+  Object.freeze({
     name: "glass-hit-identity",
     file: "engine/tests/oracle/glass-hit-identity-gpu.mjs",
     entry: "runGlassHitIdentityGpu",

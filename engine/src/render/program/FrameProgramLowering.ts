@@ -3290,6 +3290,9 @@ function compileSceneGraph(
         const envSkyOnlyInPlace =
           usesDeferred &&
           !hasOit &&
+          // Glass also reads the frozen pre-composite HDR version. An in-place
+          // sky write would alias that older input with the final sky product.
+          !hasRefractiveTransmission &&
           !finalTemporal &&
           !cloudProducts &&
           !request.fog &&
