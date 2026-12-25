@@ -5,6 +5,13 @@ export const SOURCE_INDEPENDENT_HEIGHT_FIELDS = ["_eeClosureDiffuseHeight", "_ee
 export function sourceIndependentHasHeight(program: NativeMaterialProgram): boolean {
   return SOURCE_INDEPENDENT_HEIGHT_FIELDS.some(k=>program.outputs[k]!==undefined);
 }
+/** Exactly the source variant whose fragment material evaluation reads the
+ * winning instance's affine transform for object-distance bump displacement. */
+export function sourceIndependentNeedsInstanceScale(program: NativeMaterialProgram): boolean {
+  return program.outputs._eeClosureDistribution!==undefined &&
+    program.outputs._eeClosureObjectDisplacement!==undefined &&
+    sourceIndependentHasHeight(program);
+}
 export function sourceIndependentNormalWgsl(program: NativeMaterialProgram): string {
   return (sourceIndependentHasHeight(program)?AUTHORED_HEIGHT_BUMP_WGSL:"")+(program.outputs._eeClosureDistribution!==undefined?AUTHORED_SPECULAR_NORMAL_WGSL:"");
 }
@@ -25,7 +32,7 @@ export function sourceIndependentMaterialWgsl(program: NativeMaterialProgram,geo
     if(ids?.length!==3)throw new Error("Missing source closure vector "+k);
     return "vec3f("+ids.map(i=>"values["+i+"u]").join(",")+")";
   };
-  const objectDisplacement=program.outputs._eeClosureObjectDisplacement!==undefined;
+  const objectDisplacement=sourceIndependentNeedsInstanceScale(program);
   const sameHeight=(["Height","Strength","Distance"] as const).every(key=>{
     const a=program.outputs[`_eeClosureDiffuse${key}`],b=program.outputs[`_eeClosureGlossy${key}`];
     return a?.length===b?.length && (a===undefined || a.every((id,i)=>id===b![i]));

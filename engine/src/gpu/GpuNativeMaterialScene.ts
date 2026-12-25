@@ -2,6 +2,7 @@ import { RAY_MATERIAL_INPUT_NAMES } from "../shaders/native/native_ray_material_
 import { PipelineCompilationQueue, type CompilationScope } from "./PipelineCompilationQueue.js";
 import { sameAlphaHash } from "../material/AlphaHash.js";
 import { nativeTransparencyDescriptor } from "../shaders/native/native_transparency.js";
+import { sourceIndependentNeedsInstanceScale } from "../shaders/native/authored_source_closure.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
 import type { SssrProfile } from "../render/reflections/SssrAbi.js";
@@ -2162,7 +2163,7 @@ export class GpuNativeMaterialScene {
         1 + // group2 native_publication
         2 + // group1 deferred_closure_pool + deferred_closure_ctrl
         (this.surfaceWeather ? 1 : 0) +
-        (foliageOptics ? 3 : 0) +
+        (foliageOptics ? 3 : Number(sourceIndependentNeedsInstanceScale(program))) +
         matGroup3StorageCount;
       // EON alone is not a fragment closure write. Unknown per-pixel EON must
       // take the existing Vis/Native compute route, even with other native MRT data.

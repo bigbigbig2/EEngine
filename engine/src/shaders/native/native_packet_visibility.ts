@@ -1,4 +1,4 @@
-import { sourceIndependentHasHeight,sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
+import { sourceIndependentHasHeight,sourceIndependentNeedsInstanceScale,sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT, NATIVE_PRIMARY_RAY_CONTEXT_WGSL } from "./native_ray_material_context.js";
 import { SSSR_LOBE_FRAGMENT_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
@@ -1294,7 +1294,8 @@ fn native_visibility_fragment(
     read(0, 1),
     { binding: 1, visibility: 2, texture: { sampleType: "uint", viewDimension: "2d" } },
     read(2, 1),
-    read(3, foliageOptics ? 3 : 1),
+    // Actual source object displacement reads the same hot instance in the fragment.
+    read(3, foliageOptics || sourceIndependentNeedsInstanceScale(program) ? 3 : 1),
     uniform(4, 3, 176),
     ...(!useFirstInstance && !useImmediateRoute ? [uniform(5, 1, 16)] : []),
     ...(!useFirstInstance ? [read(6, 1)] : [])
