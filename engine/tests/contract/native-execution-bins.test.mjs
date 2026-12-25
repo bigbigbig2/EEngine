@@ -6,6 +6,22 @@ import {
   nativeExecutionDispatch,
 } from "../../.test-dist/render/surface/NativeExecutionBins.js";
 
+import { packNativeMicroMaterialRoutes } from "../../.test-dist/shaders/native/native_execution_bins.js";
+
+test("micro material route distinguishes primary RT2 publication from closure replay at every (chunk, bin)", () => {
+  const chunks = 6, bins = 2, table = 2332816;
+  const ordinary = packNativeMicroMaterialRoutes(chunks, bins, table, false);
+  const replay = packNativeMicroMaterialRoutes(chunks, bins, table, true);
+  assert.equal(ordinary.byteLength, chunks * bins * 256, "no replay storage for the actual no-wave view");
+  assert.equal(replay.byteLength, ordinary.byteLength * 2);
+  for (let c = 0; c < chunks; c++) for (let b = 0; b < bins; b++) {
+    const slot = c * bins + b, rec = table + chunks * 4 + slot * 8;
+    const read = (words, at) => [...words.slice(at * 64, at * 64 + 4)];
+    assert.deepEqual(read(ordinary, slot), [b, c, rec, 0]);
+    assert.deepEqual(read(replay, slot), [b, c, rec, 0]);
+    assert.deepEqual(read(replay, chunks * bins + slot), [b, c, rec, 1]);
+  }
+});
 const limits = {
   maxComputeWorkgroupsPerDimension: 65535,
   maxBufferSize: 1 << 28,

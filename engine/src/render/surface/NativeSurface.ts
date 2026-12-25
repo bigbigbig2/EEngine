@@ -28,7 +28,7 @@ import {
   microVisAttrChunkCapacityForExtent,
   microVisAttrInterpolateShader
 } from "../../shaders/native/micro_vis_attr.js";
-import { NATIVE_EXECUTION_BIN_WORDS } from "../../shaders/native/native_execution_bins.js";
+import { NATIVE_EXECUTION_BIN_WORDS, packNativeMicroMaterialRoutes } from "../../shaders/native/native_execution_bins.js";
 import type { InlineVbaoParamsInput } from "../../shaders/ao/inline_vbao.js";
 import {
   NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
@@ -250,6 +250,8 @@ interface RouteState {
   readonly unlit: boolean;
   readonly microVisAttr: boolean;
   readonly chunkGroups?: GPUBindGroup[];
+  readonly waveMaterialChunkGroups?: GPUBindGroup[];
+  readonly waveMaterialChunkFeedback?: ReadonlyArray<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>>;
   readonly chunkFeedback?: ReadonlyArray<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>>;
   readonly feedback?: { readonly layout: GPUBindGroupLayout; readonly entries: readonly GPUBindGroupEntry[] };
   readonly waveFeedback?: { readonly layout: GPUBindGroupLayout; readonly entries: readonly GPUBindGroupEntry[] };
@@ -2062,6 +2064,13 @@ export class NativeSurface {
               layout: fb.layout,
               entries: [...fb.entries, { binding: 1, resource: { buffer: frame.virtualFeedback } }]
             });
+            const waveFb = route.waveMaterialChunkFeedback?.[c];
+            if (waveFb && route.waveMaterialChunkGroups) {
+              route.waveMaterialChunkGroups[c] = this.bindGroups.create(this.device, {
+                layout: waveFb.layout,
+                entries: [...waveFb.entries, { binding: 1, resource: { buffer: frame.virtualFeedback } }]
+              });
+            }
           }
         } else if (route.feedback) {
           if (!frame.virtualFeedback) {
@@ -2682,6 +2691,8 @@ export class NativeSurface {
       );
       const microChunkCap = hasMicroVis ? bins.plan.microChunkCapacity : 0;
       const microChunkCount = hasMicroVis ? bins.plan.microChunkCount : 0;
+      const microMaterialRouteCount = microChunkCount * frame.routes.length;
+      const hasMicroMaterialReplay = (deferredGbuf?.closurePoolPlan.maxWaves ?? 0) > 1;
       let microVisAttrBuffer = previous?.microVisAttrBuffer;
       let microChunkUniforms = previous?.microChunkUniforms;
       let microChunkUniformsWave = previous?.microChunkUniformsWave;
@@ -2715,15 +2726,9 @@ export class NativeSurface {
           microChunkUniformsWave = buffer(microChunkCount * 256, chunkWaveWords);
         }
         if (microRouteConstants === undefined) {
-          const binCount = frame.routes.length;
-          const rcWords = new Uint32Array(Math.max(1, microChunkCount * binCount) * 64);
-          for (let c = 0; c < microChunkCount; c++) {
-            for (let b = 0; b < binCount; b++) {
-              const recOffset = chunkTableOffset + microChunkCount * 4 + (c * binCount + b) * 8;
-              rcWords.set([b, c, recOffset, binCount], (c * binCount + b) * 64);
-            }
-          }
-          microRouteConstants = buffer(Math.max(1, microChunkCount * binCount) * 256, rcWords);
+          const rcWords = packNativeMicroMaterialRoutes(microChunkCount, frame.routes.length,
+            chunkTableOffset, hasMicroMaterialReplay);
+          microRouteConstants = buffer(rcWords.byteLength, rcWords);
         }
         if (waveMicroQueueSettings === undefined) {
           waveMicroQueueSettings = buffer(
@@ -2931,6 +2936,8 @@ export class NativeSurface {
           })
         ];
         let chunkGroups: GPUBindGroup[] | undefined;
+        let waveMaterialChunkGroups: GPUBindGroup[] | undefined;
+        let waveMaterialChunkFeedback: RouteState["waveMaterialChunkFeedback"];
         let chunkFeedback:
           | ReadonlyArray<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>>
           | undefined;
@@ -2938,6 +2945,8 @@ export class NativeSurface {
           const binCount = frame.routes.length;
           chunkGroups = [];
           const fbList: Array<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>> = [];
+          const waveFbList: typeof fbList = [];
+          if (hasMicroMaterialReplay && !route.unlit) waveMaterialChunkGroups = [];
           for (let c = 0; c < microChunkCount; c++) {
             const cEntries = entries.map((e) =>
               e.binding === 3
@@ -2948,6 +2957,14 @@ export class NativeSurface {
                 : e
             );
             chunkGroups.push(this.bindGroups.create(this.device, { layout: pipeline.layouts[2]!, entries: cEntries }));
+            if (waveMaterialChunkGroups) {
+              const replayEntries = cEntries.map((e) => e.binding === 3 ? {
+                binding: 3,
+                resource: { buffer: microRouteConstants!, offset: (microMaterialRouteCount + c * binCount + bin) * 256, size: 16 }
+              } : e);
+              waveMaterialChunkGroups.push(this.bindGroups.create(this.device, { layout: pipeline.layouts[2]!, entries: replayEntries }));
+              if (program.virtualTextures) waveFbList.push({ layout: pipeline.layouts[2]!, entries: replayEntries.filter(e => e.binding !== 1) });
+            }
             if (program.virtualTextures) {
               fbList.push({
                 layout: pipeline.layouts[2]!,
@@ -2957,6 +2974,7 @@ export class NativeSurface {
           }
           if (program.virtualTextures) {
             chunkFeedback = fbList;
+            if (waveMaterialChunkGroups) waveMaterialChunkFeedback = waveFbList;
           }
         }
         const waveEntries = entries.map((e) =>
@@ -2975,6 +2993,8 @@ export class NativeSurface {
           unlit: route.unlit,
           microVisAttr: isMicroVis,
           ...(chunkGroups ? { chunkGroups } : {}),
+          ...(waveMaterialChunkGroups ? { waveMaterialChunkGroups } : {}),
+          ...(waveMaterialChunkFeedback ? { waveMaterialChunkFeedback } : {}),
           ...(chunkFeedback ? { chunkFeedback } : {}),
           ...(program.virtualTextures && !isMicroVis
             ? {
@@ -3446,7 +3466,7 @@ export class NativeSurface {
     const nonMicroWaveRoutes = state.routes.filter((r) => !r.microVisAttr && !r.unlit && r.waveGroup2 !== undefined);
     const microWaveRoutes = state.routes
       .map((r, bin) => ({ route: r, bin }))
-      .filter(({ route }) => route.microVisAttr && !route.unlit && route.chunkGroups !== undefined);
+      .filter(({ route }) => route.microVisAttr && !route.unlit && route.waveMaterialChunkGroups !== undefined);
     const hasWaveMicro =
       microWaveRoutes.length > 0 &&
       state.microVisAttr !== undefined &&
@@ -3536,7 +3556,7 @@ export class NativeSurface {
             spillPass.setPipeline(route.pipeline);
             spillPass.setBindGroup(0, route.groups[0]!);
             spillPass.setBindGroup(1, route.groups[1]!);
-            spillPass.setBindGroup(2, route.chunkGroups![c]!);
+            spillPass.setBindGroup(2, route.waveMaterialChunkGroups![c]!);
             spillPass.setBindGroup(3, route.groups[3]!);
             spillPass.dispatchWorkgroupsIndirect(
               state.bins.queue!,

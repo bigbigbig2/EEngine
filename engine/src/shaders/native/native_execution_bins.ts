@@ -37,6 +37,28 @@ export const NATIVE_EXECUTION_MAX_BINS = 32766;
 export const NATIVE_EXECUTION_WORKGROUP_SIZE = 64;
 export const NATIVE_EXECUTION_SHARED_BYTES = 1840;
 
+/** Per-material micro chunk constants: route.w is the GBuffer write mode,
+ * not the number of material bins. Normal writes RT0/1/2 and lobe products;
+ * sparse-closure replay regenerates only the transient closure slabs.
+ * Replay ranges exist only when the actual extent requires closure waves. */
+export function packNativeMicroMaterialRoutes(chunks: number, bins: number, tableOffset: number, replay: boolean): Uint32Array {
+  if (![chunks, bins, tableOffset].every(Number.isSafeInteger) || chunks < 1 || bins < 1 || tableOffset < 0) {
+    throw new RangeError("Invalid native micro material route range");
+  }
+  const records = chunks * bins;
+  const words = new Uint32Array(records * (replay ? 2 : 1) * 64);
+  for (let c = 0; c < chunks; c++) {
+    for (let b = 0; b < bins; b++) {
+      const slot = c * bins + b;
+      const record = tableOffset + chunks * 4 + slot * NATIVE_EXECUTION_BIN_WORDS;
+      if (record > 0xffffffff) throw new RangeError("Native micro material record exceeds u32");
+      words.set([b, c, record, 0], slot * 64);
+      if (replay) words.set([b, c, record, 1], (records + slot) * 64);
+    }
+  }
+  return words;
+}
+
 export function nativeExecutionClassifyWgsl(finalPixel = false): string {
   return /* wgsl */ `
 ${GPU_VISIBILITY_KEY_WGSL}
