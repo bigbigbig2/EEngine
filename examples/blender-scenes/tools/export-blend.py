@@ -535,6 +535,10 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
                 "strength": float(bg_node.inputs["Strength"].default_value) * branch_w,
             }
 
+    directional_portals = extract_directional_portal_profiles(scene)
+    if directional_portals:
+        issues.extend("directional-portal-integral-unresolved:" + p["material"] for p in directional_portals)
+
     return {
         "schema": "eengine-blender-scene-meta-v1",
         "sceneId": scene_id,
@@ -554,6 +558,7 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
         "sun": sun_info,
         "world": world_meta,
         "lights": lights,
+        **({"directionalPortalProfiles": directional_portals} if directional_portals else {}),
         "cameras": cameras,
     }
 
@@ -1620,6 +1625,83 @@ def is_cycles_portal_helper_material(mat):
     return "ShaderNodeBsdfTransparent" in types and "ShaderNodeEmission" in types
 
 
+def extract_directional_sky_portal(mat):
+    """Exact private source profile for a constant authored Backfacing mix of
+    transparent and Reflection->Hosek sky->RGB curve->HSV->Emission.
+    This is source provenance, never an assertion that a GLB fallback is equivalent.
+    Other graph topologies are not silently fitted to this schema."""
+    if not mat or not mat.use_nodes or not mat.node_tree:
+        return None
+    nt = mat.node_tree
+
+    def linked(socket, kind, output=None):
+        if socket is None or not socket.is_linked or len(socket.links) != 1:
+            return None
+        link = socket.links[0]
+        if link.from_node.bl_idname != kind or (output is not None and link.from_socket.name != output):
+            return None
+        return link.from_node
+
+    def value(node, name):
+        socket = node.inputs.get(name)
+        if socket is None or socket.is_linked:
+            raise ValueError("Nonconstant directional portal socket " + name)
+        v = socket.default_value
+        return float(v) if isinstance(v, (int, float)) else list(v)
+
+    out = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial" and n.is_active_output), None)
+    mix = linked(out.inputs["Surface"], "ShaderNodeMixShader") if out else None
+    if not mix or not linked(mix.inputs[0], "ShaderNodeNewGeometry", "Backfacing"):
+        return None
+    transparent = linked(mix.inputs[1], "ShaderNodeBsdfTransparent")
+    emit = linked(mix.inputs[2], "ShaderNodeEmission")
+    hsv = linked(emit.inputs["Color"], "ShaderNodeHueSaturation") if emit else None
+    rgb = linked(hsv.inputs["Color"], "ShaderNodeRGBCurve") if hsv else None
+    sky = linked(rgb.inputs["Color"], "ShaderNodeTexSky") if rgb else None
+    if not transparent or not sky or sky.sky_type != "HOSEK_WILKIE" or not linked(sky.inputs["Vector"], "ShaderNodeTexCoord", "Reflection"):
+        return None
+    try:
+        mapping = rgb.mapping
+        return {
+            "kind": "backface-reflection-hosek-sky-v1",
+            "material": mat.name,
+            "sky": {"type": sky.sky_type, "sunDirectionBlender": list(sky.sun_direction),
+                    "turbidity": float(sky.turbidity), "groundAlbedo": float(sky.ground_albedo)},
+            "rgbCurve": {"factor": value(rgb, "Fac"), "useClip": bool(mapping.use_clip),
+                         "clip": [float(mapping.clip_min_x), float(mapping.clip_max_x), float(mapping.clip_min_y), float(mapping.clip_max_y)],
+                         "tone": mapping.tone, "extend": mapping.extend,
+                         "blackLevel": list(mapping.black_level), "whiteLevel": list(mapping.white_level),
+                         "channels": [[{"xy": list(pt.location), "handle": pt.handle_type} for pt in c.points] for c in mapping.curves]},
+            "hsv": {k: value(hsv, k) for k in ("Hue", "Saturation", "Value", "Fac")},
+            "strength": value(emit, "Strength"),
+            "transparentColor": value(transparent, "Color"),
+        }
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def extract_directional_portal_profiles(scene):
+    profiles = {}
+    fields = ("visible_camera", "visible_shadow", "visible_diffuse", "visible_glossy",
+              "visible_transmission", "visible_volume_scatter")
+    for ob in scene.objects:
+        if ob.type != "MESH" or ob.hide_render:
+            continue
+        mats = [slot.material for slot in ob.material_slots if slot.material]
+        if len(mats) != 1:
+            continue  # unsupported whole-object material assignment is not fitted
+        mat = mats[0]
+        profile = extract_directional_sky_portal(mat)
+        if not profile:
+            continue
+        p = profiles.setdefault(mat.name, {**profile, "instances": []})
+        p["instances"].append({"sourceName": safe_name(ob, "mesh"),
+                               "rayVisibility": {f: bool(getattr(ob, f)) for f in fields}})
+    for p in profiles.values():
+        p["instances"].sort(key=lambda v: v["sourceName"])
+    return [profiles[name] for name in sorted(profiles)]
+
+
 def build_clean_export_scene(orig_scene, max_per_emitter):
     """Build a fresh Blender scene with deduplicated evaluated meshes and instanced object transforms.
 
@@ -1645,10 +1727,9 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
             continue
         # Preserve object-linked material slot overrides (e.g. classroom ceilingLamp_light & bulletin drawings!)
         slot_mats = [sl.material for sl in ob.material_slots]
-        eff_mats = [m for m in slot_mats if m is not None] if slot_mats else [m for m in getattr(ob.data, "materials", ()) if m is not None]
-        # Skip invisible Cycles window light-portal helper cards ONLY when hidden from camera rays
-        if eff_mats and all(is_cycles_portal_helper_material(m) for m in eff_mats) and not ob.visible_camera:
-            continue
+        # Camera visibility is only one ray class. Authored light-emitting portal
+        # geometry must survive the geometry product even when camera-hidden;
+        # its real ray/material profile is carried (or explicitly unsupported).
 
         # Key deduplication by evaluated data pointer + modifier types + effective slot materials
         mod_sig = tuple(m.type for m in ob.modifiers) if ob.modifiers else ()
@@ -1704,12 +1785,17 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
     total_tris = 0
     total_objs = 0
     shadowless_nodes = set()
+    directional_portal_nodes = []
+    directional_materials = {m.name for m in bpy.data.materials if extract_directional_sky_portal(m) is not None}
     for clean_mesh, mw, obj_name, casts_shadow in all_insts:
         total_tris += len(clean_mesh.loop_triangles)
         new_ob = bpy.data.objects.new(obj_name[:60], clean_mesh)
         new_ob.matrix_world = mw
         if not casts_shadow:
             shadowless_nodes.add(new_ob.name)
+        portals = [m.name for m in clean_mesh.materials if m and m.name in directional_materials]
+        if portals:
+            directional_portal_nodes.append({"sourceName": obj_name, "nodeName": new_ob.name, "materials": portals})
         export_scene.collection.objects.link(new_ob)
         total_objs += 1
 
@@ -1720,7 +1806,19 @@ def build_clean_export_scene(orig_scene, max_per_emitter):
         "exportedTriangles": total_tris,
         "shadowlessInstances": len(shadowless_nodes),
         "emitterSampling": kept_emitter_stats,
+        **({"directionalPortalNodes": directional_portal_nodes} if directional_portal_nodes else {}),
     }, shadowless_nodes
+
+
+def bind_directional_portal_export_nodes(profiles, nodes):
+    # Use actual exporter-created node identities (Blender may suffix names),
+    # not a guessed glTF node name or nearest positional match.
+    for p in profiles:
+        for inst in p["instances"]:
+            matches = [n for n in nodes if n["sourceName"] == inst["sourceName"] and p["material"] in n["materials"]]
+            if len(matches) != 1:
+                raise ValueError("Unresolved directional portal node identity: " + inst["sourceName"])
+            inst["nodeName"] = matches[0]["nodeName"]
 
 
 def main():
@@ -1737,6 +1835,7 @@ def main():
     # 3. Build deduplicated export scene BEFORE make_local (make_local on legacy linked libs
     # can introduce dangling object names; evaluated depsgraph already resolves all linked meshes/materials).
     export_scene, geom_stats, shadowless_nodes = build_clean_export_scene(orig_scene, args.max_per_emitter)
+    bind_directional_portal_export_nodes(meta.get("directionalPortalProfiles", []), geom_stats.get("directionalPortalNodes", []))
 
     # 4. Make exported meshes and their materials local so materials can be normalized in place
     copied_mats = {}

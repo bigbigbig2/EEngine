@@ -1,3 +1,4 @@
+import { RAY_MATERIAL_INPUT } from "../../.test-dist/shaders/native/native_ray_material_context.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GiSceneMaterials } from "../../.test-dist/render/gi/GiSceneMaterials.js";
@@ -332,4 +333,10 @@ test("C6 counterexample 2: unsupported appearance-graph inputs report explicit r
   await matGen1.retire();
   await matGen2.retire();
   assert.equal(accounting.snapshot(true).resources.length, 0);
+});
+
+test("R0 private current-ray geometry inputs are accepted without admitting arbitrary camera-view semantics", () => {
+  const inputs=Object.values(RAY_MATERIAL_INPUT).map(name=>({domain:"geometry",name}));
+  assert.deepEqual(giUnsupportedHitInputs({inputs}),[]);
+  assert.deepEqual(giUnsupportedHitInputs({inputs:[{domain:"view",name:"viewDirection"},{domain:"view",name:RAY_MATERIAL_INPUT.outgoing}]}),["view:viewDirection", "view:"+RAY_MATERIAL_INPUT.outgoing]);
 });

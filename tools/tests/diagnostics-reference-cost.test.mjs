@@ -67,6 +67,11 @@ test("R0.22: native seed and manifest consumers reject same-length mutations and
       assert.throws(() => seed("canonical"), /request changed/);
       seed("source");
     });
+    mutate(fixture.paths.infoPath, bytes => { const info = JSON.parse(bytes); info.directionalPortalProfiles = [{kind:"backface-reflection-hosek-sky-v1",strength:20,instances:[{nodeName:"windows.001",rayVisibility:{visible_camera:false}}]}]; return JSON.stringify(info); }, () => {
+      assert.throws(() => seed("canonical"), /request changed/);
+      assert.equal(request("canonical").sceneInfo.linear.directionalPortalProfiles[0].strength,20);
+      seed("source");
+    });
     mutate(fixture.paths.calibrationPath, () => '{"scale":{"point":2}}', () => {
       assert.throws(() => seed("canonical"), /request changed/);
       seed("source");
@@ -363,6 +368,8 @@ test("R0.02b: independent scene identity distinguishes cropping, fallback and mi
   assert.equal(trimmed.status, "FAIL");
   assert.equal(trimmed.omittedInstances, 16000);
   assert.equal(trimmed.issues[0].field, "emitter:pebbles_scatter");
+  const portal = compare((input) => { input.directionalPortalProfiles = [{kind:"backface-reflection-hosek-sky-v1",strength:20}]; input.exportStats.materialsNormalized={"legacy-face-dependent-emission":1,principled:2}; });
+  assert.equal(portal.status,"FAIL"); assert.ok(portal.issues.some(i=>i.field==="lightHash"));
   const fallback = compare((input) => { input.exportStats.materialsNormalized = { "legacy-fallback": 3 }; });
   assert.equal(fallback.status, "FAIL");
   assert.match(fallback.issues[0].reason, /3 unproven/);

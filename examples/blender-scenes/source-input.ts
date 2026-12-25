@@ -52,6 +52,8 @@ export interface BlenderSceneMeta {
   readonly pixelAspect?: readonly [number, number];
   readonly unitScale?: number;
   readonly sourceIssues?: readonly string[];
+  /** Private exact authored material input; C may only admit a complete transport implementation. */
+  readonly directionalPortalProfiles?: readonly unknown[];
   readonly viewSettings?: { viewTransform: string; look: string; gamma: number; exposure: number };
   readonly sceneId: string;
   readonly blendFile: string;

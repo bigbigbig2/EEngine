@@ -577,6 +577,9 @@ async function start(): Promise<void> {
   }
   meta = (await infoRes.json()) as BlenderSceneMeta;
   if (meta.sceneId !== sceneSpec.id) throw new Error("Blender scene identity mismatch");
+  if (meta.directionalPortalProfiles?.length || meta.sourceIssues?.some(x => x.startsWith("material-face-dependent-emission-unresolved:"))) {
+    throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: exact source portal profile is retained; complete GI/direct transport is not yet admitted. Refusing the constant material substitution.");
+  }
   await applyBlenderSceneLighting(meta, assetBase);
 
   cooked = await loadCookedScene(

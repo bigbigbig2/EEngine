@@ -490,6 +490,82 @@ def apply_canonical_light_falloff(light, profile):
     nt.links.new(emission.outputs["Emission"], output.inputs["Surface"])
 
 
+def restore_canonical_directional_portals(profiles):
+    """Restore the exact source graph on the actual normalized geometry nodes.
+    Private scene-info data is an independent input, not a constant radiance
+    correction or replacement sky. Reject incomplete geometry/identity."""
+    expected = {"visible_camera", "visible_shadow", "visible_diffuse", "visible_glossy",
+                "visible_transmission", "visible_volume_scatter"}
+    for profile in profiles:
+        if profile.get("kind") != "backface-reflection-hosek-sky-v1":
+            raise ValueError("Unsupported directional portal profile " + str(profile.get("kind")))
+        mat = bpy.data.materials.get(profile["material"])
+        if mat is None or not profile["instances"]:
+            raise ValueError("Missing actual normalized directional portal material/node")
+        for instance in profile["instances"]:
+            ob = bpy.data.objects.get(instance["nodeName"])
+            flags = instance["rayVisibility"]
+            if ob is None or ob.type != "MESH" or len(ob.material_slots) != 1 or ob.material_slots[0].material != mat:
+                raise ValueError("Missing exact directional portal node " + instance["nodeName"])
+            if set(flags) != expected or any(type(v) is not bool for v in flags.values()):
+                raise ValueError("Invalid directional portal ray visibility")
+            for key, val in flags.items():
+                setattr(ob, key, val)
+        mat.use_nodes = True
+        mat.use_backface_culling = False
+        nt = mat.node_tree
+        nt.nodes.clear()
+        tex = nt.nodes.new("ShaderNodeTexCoord")
+        sky = nt.nodes.new("ShaderNodeTexSky")
+        sky.sky_type = profile["sky"]["type"]
+        sky.sun_direction = profile["sky"]["sunDirectionBlender"]
+        sky.turbidity = float(profile["sky"]["turbidity"])
+        sky.ground_albedo = float(profile["sky"]["groundAlbedo"])
+        rgb = nt.nodes.new("ShaderNodeRGBCurve")
+        rgb.inputs["Fac"].default_value = float(profile["rgbCurve"]["factor"])
+        cp = profile["rgbCurve"]
+        mapping = rgb.mapping
+        mapping.initialize()
+        mapping.use_clip = cp["useClip"]
+        mapping.clip_min_x, mapping.clip_max_x, mapping.clip_min_y, mapping.clip_max_y = cp["clip"]
+        mapping.tone = cp["tone"]
+        mapping.extend = cp["extend"]
+        mapping.black_level = cp["blackLevel"]
+        mapping.white_level = cp["whiteLevel"]
+        if len(cp["channels"]) != len(mapping.curves):
+            raise ValueError("Invalid directional portal RGB curve channel count")
+        for curve, points in zip(mapping.curves, cp["channels"]):
+            if len(points) < 2:
+                raise ValueError("Invalid directional portal RGB curve")
+            curve.points[0].location = points[0]["xy"]
+            curve.points[0].handle_type = points[0]["handle"]
+            curve.points[-1].location = points[-1]["xy"]
+            curve.points[-1].handle_type = points[-1]["handle"]
+            for p in points[1:-1]:
+                q = curve.points.new(*p["xy"])
+                q.handle_type = p["handle"]
+        mapping.update()
+        hsv = nt.nodes.new("ShaderNodeHueSaturation")
+        for key, val in profile["hsv"].items():
+            hsv.inputs[key].default_value = float(val)
+        emit = nt.nodes.new("ShaderNodeEmission")
+        emit.inputs["Strength"].default_value = float(profile["strength"])
+        transparent = nt.nodes.new("ShaderNodeBsdfTransparent")
+        transparent.inputs["Color"].default_value = profile["transparentColor"]
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        for source, target in ((tex.outputs["Reflection"], sky.inputs["Vector"]),
+                               (sky.outputs["Color"], rgb.inputs["Color"]),
+                               (rgb.outputs["Color"], hsv.inputs["Color"]),
+                               (hsv.outputs["Color"], emit.inputs["Color"]),
+                               (geo.outputs["Backfacing"], mix.inputs[0]),
+                               (transparent.outputs[0], mix.inputs[1]),
+                               (emit.outputs[0], mix.inputs[2]),
+                               (mix.outputs[0], out.inputs["Surface"])):
+            nt.links.new(source, target)
+
+
 def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
     """Reconstruct B / T1-canonical independently from the published GLB + scene-info.json."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -520,6 +596,8 @@ def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
         elif ob.type == "MESH":
             if ob.name in shadowless_names or ob.get("castShadow") is False:
                 ob.visible_shadow = False
+
+    restore_canonical_directional_portals(scene_info.get("directionalPortalProfiles", ()))
 
     res = scene_info["resolution"]
     scene.render.resolution_x = int(res[0])

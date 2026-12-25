@@ -46,7 +46,7 @@ export function auditSceneIdentity(metadata, release, baseline = null) {
     flag("materials", "missing or invalid conversion census");
   }
   for (const [kind, count] of Object.entries(materials ?? {})) {
-    if (/fallback|unsupported/i.test(kind) && count > 0) flag("material:" + kind, count + " unproven substitutions", "FAIL");
+    if (/fallback|unsupported|face-dependent-emission/i.test(kind) && count > 0) flag("material:" + kind, count + " unproven substitutions", "FAIL");
   }
   if (stats.texturesMissing !== 0) flag("texturesMissing", "missing textures or missing texture audit");
   const identity = {
@@ -54,7 +54,7 @@ export function auditSceneIdentity(metadata, release, baseline = null) {
     pixelAspect: metadata.pixelAspect ?? null, unitScale: metadata.unitScale ?? null,
     sourceIssues: metadata.sourceIssues ?? null,
     resolution: size, cameraId: camera?.id ?? null, cameraHash: hash(camera ?? null),
-    lightHash: hash([metadata.sun ?? null, metadata.world ?? null, metadata.lights ?? null]),
+    lightHash: hash([metadata.sun ?? null, metadata.world ?? null, metadata.lights ?? null, ...(metadata.directionalPortalProfiles ? [metadata.directionalPortalProfiles] : [])]),
     viewHash: hash(metadata.viewSettings ?? null), conversionHash: hash(stats),
     glbHash: source?.sha256, releaseId: release?.releaseId
   };

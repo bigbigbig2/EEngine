@@ -6,7 +6,7 @@ import re
 import struct
 
 BINDING = "eengine-flagship-binding-v1"
-SCENE_FIELDS = ("sceneId", "resolution", "pixelAspect", "cameras", "world", "sun", "lights")
+SCENE_FIELDS = ("sceneId", "resolution", "pixelAspect", "cameras", "world", "sun", "lights", "directionalPortalProfiles")
 
 
 def read_json(path):

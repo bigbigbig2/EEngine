@@ -22,7 +22,7 @@ export function referenceFile(path) {
 }
 
 export function linearSceneInfo(info) {
-  return Object.fromEntries(["sceneId", "resolution", "pixelAspect", "cameras", "world", "sun", "lights"]
+  return Object.fromEntries(["sceneId", "resolution", "pixelAspect", "cameras", "world", "sun", "lights", "directionalPortalProfiles"]
     .filter(field => info[field] !== undefined).map(field => [field, info[field]]));
 }
 
