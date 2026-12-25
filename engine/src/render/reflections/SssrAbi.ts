@@ -496,6 +496,19 @@ export interface SssrCapacity {
   readonly ownedBytes: number;
 }
 
+/**
+ * A continuation can scatter exactly one secondary request per valid pixel
+ * in its admitted tile batch, never primary requests (reflBinScatter).
+ * Bound CPU command encoding by that batch's possible rays, not full-frame
+ * queue allocation. The last batch may be smaller; absent requests still
+ * produce zero indirect arguments. No work/quality capacity is reduced.
+ */
+export function reflectionContinuationChunkCount(capacity: SssrCapacity, batchIndex: number): number {
+  const maxTiles = capacity.secondaryLayout.maxSecondaryTiles;
+  const batchTiles = Math.max(0, Math.min(maxTiles, capacity.traceTiles - (batchIndex + 1) * maxTiles));
+  return reflectionChunkCount(batchTiles * 64);
+}
+
 export type HybridReflectionsProfile = SssrProfile;
 export type HybridReflectionsLobeCount = SssrLobeCount;
 export type HybridReflectionsDiagnosticMode = SssrDiagnosticMode;

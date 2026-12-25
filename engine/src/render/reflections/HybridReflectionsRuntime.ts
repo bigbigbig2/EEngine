@@ -62,6 +62,7 @@ import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,
   reflectionDiagnosticBits,
+  reflectionContinuationChunkCount,
   REFL_CHUNK32_ARGS_OFFSET,
   REFL_CHUNK64_ARGS_OFFSET,
   REFL_COMPACT_ARGS_OFFSET,
@@ -2175,7 +2176,7 @@ export class HybridReflectionsRuntime {
       ]
     });
 
-    const encodeTraceAndWorld = (): void => {
+    const encodeTraceAndWorld = (numChunks: number): void => {
     const traceHizPass = beginNativeComputePass(encoder, 184, { label: "Refl/TraceHiz" });
     traceHizPass.setPipeline(traceHizPipe);
     traceHizPass.setBindGroup(0, traceHizG0);
@@ -2362,7 +2363,6 @@ export class HybridReflectionsRuntime {
         {binding:0,resource:hlGeoRange},{binding:1,resource:{buffer:set.hitWorkBuf}},{binding:2,resource:{buffer:geoAttrs!.sourceSnapshot}}
       ]}):null;
 
-      const numChunks = set.capacity.ordinaryChunks;
       let cwbvhPass = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
       for (let c = 0; c < numChunks; c++) {
         if (c === 1) {
@@ -2519,7 +2519,7 @@ export class HybridReflectionsRuntime {
     }
 
     };
-    encodeTraceAndWorld();
+    encodeTraceAndWorld(set.capacity.ordinaryChunks);
 
     // ── Pass Scope 4 (Scope 185): Refl/Denoise (Full-Res Temporal + R9 + Secondary Clearcoat Temporal) ──
     const prevDepthTex =
@@ -2688,7 +2688,7 @@ export class HybridReflectionsRuntime {
     // work. Each continuation reuses the 900-slot pool for one stable pending-tile batch and writes its
     // secondary history into the full trace-pixel bank before the next batch can overwrite the pool.
     const maxSecondaryTiles = set.capacity.secondaryLayout.maxSecondaryTiles;
-    for (const batchGroup of prepareSecondaryGroups) {
+    for (const [batchIndex, batchGroup] of prepareSecondaryGroups.entries()) {
       encoder.clearBuffer(set.counts, 0, 12);
       encoder.clearBuffer(set.counts, 16, 784);
       encoder.clearBuffer(set.counts, 1572, 12);
@@ -2710,7 +2710,7 @@ export class HybridReflectionsRuntime {
       secondaryScatterPass.setBindGroup(0, scatterG0);
       secondaryScatterPass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
       secondaryScatterPass.end();
-      encodeTraceAndWorld();
+      encodeTraceAndWorld(reflectionContinuationChunkCount(set.capacity, batchIndex));
 
       const secondaryDenoisePass = beginNativeComputePass(encoder, 185, { label: "Refl/SecondaryTemporalBatch" });
       secondaryDenoisePass.setPipeline(denoisePipe);

@@ -15,6 +15,7 @@ import {
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import {
   planSssrCapacity,
+  reflectionContinuationChunkCount,
   resolveReflectionCapacity,
   REFL_HITLIGHT_CHUNK_SIZE,
   selectReflectionWorldRoute,
@@ -250,6 +251,25 @@ test("R0.09: every reflection capture axis owns one bit in one consumer domain",
     clearCaptureOverrides();
   }
   assert.equal(reflectionDiagnosticBits("trace") | reflectionDiagnosticBits("composite"), 0);
+});
+
+test("Secondary-only continuation command chunks cover the entire admitted tile batch", () => {
+  for (const [width, height] of [[1, 1], [1280, 720], [1920, 1080], [1921, 1081], [3840, 2160]]) {
+    const capacity = planSssrCapacity(width, height, limits);
+    const maxTiles = capacity.secondaryLayout.maxSecondaryTiles;
+    for (let index = 0; index < capacity.secondaryContinuationCount; index++) {
+      const tiles = Math.min(maxTiles, capacity.traceTiles - (index + 1) * maxTiles);
+      const chunks = reflectionContinuationChunkCount(capacity, index);
+      assert.ok(chunks * REFL_HITLIGHT_CHUNK_SIZE >= tiles * 64);
+      assert.ok((chunks - 1) * REFL_HITLIGHT_CHUNK_SIZE < tiles * 64);
+      assert.ok(chunks <= capacity.ordinaryChunks);
+    }
+    assert.equal(reflectionContinuationChunkCount(capacity, capacity.secondaryContinuationCount), 0);
+  }
+  const native = planSssrCapacity(1920, 1080, limits);
+  assert.equal(native.ordinaryChunks, 24);
+  assert.deepEqual(Array.from({length: native.secondaryContinuationCount}, (_, i) =>
+    reflectionContinuationChunkCount(native, i)), [3, 3, 3, 3, 3, 3, 3]);
 });
 
 test("Wide reflection entries cover every admitted ray", () => {
