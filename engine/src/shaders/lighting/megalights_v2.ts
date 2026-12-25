@@ -446,7 +446,7 @@ fn ml_pack_rgb9e5_vis(rgb: vec3f) -> u32 {
 }
 `;
 
-const HEITZ_VNDF_WGSL = /* wgsl */ `
+const ML_STBN_WGSL = /* wgsl */ `
 fn ml_pcg3d(v_in: vec3u) -> vec3u {
   var v = v_in * 1664525u + 1013904223u;
   v.x += v.y * v.z;
@@ -469,6 +469,10 @@ fn ml_stbn_3d(pixel: vec2u, visit: u32) -> vec3f {
   return fract(base + vec3f(0.7548776662, 0.5698402910, 0.61803398875) * f);
 }
 
+`;
+
+const HEITZ_VNDF_WGSL = /* wgsl */ `
+${ML_STBN_WGSL}
 fn ml_build_basis(n: vec3f) -> mat2x3<f32> {
   let sz = select(-1.0, 1.0, n.z >= 0.0);
   let a = -1.0 / (sz + n.z);
@@ -2968,7 +2972,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }`;
 
-  const authoredPunctualHelpers = /* wgsl */ `
+  const authoredPunctualHelpers = hasPunctualLights ? /* wgsl */ `
+${hasRectAreaLights ? "" : ML_STBN_WGSL}
 fn ml_authored_sample_xi(pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool)->vec2f{
  let px_visit=${compactSort ? "(frame_idx >> 2u)" : "(frame_idx >> 1u)"};
  return ml_stbn_3d(pixel,select(px_visit,px_visit>>1u,want_d!=want_s)).xy;
@@ -2985,7 +2990,7 @@ fn ml_authored_spot_info(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,pixel:
  inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
  inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth)*light_get_spot_attenuation(src.coneCos,src.penumbraCos,dot(-q.direction,src.direction));return inc;
 }
-`;
+` : "";
 
   const rectMisHelpers = hasRectAreaLights
     ? /* wgsl */ `
