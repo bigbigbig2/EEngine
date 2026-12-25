@@ -123,9 +123,18 @@ test("H/M5 Track B: Inline 32-bit VBAO bitmask, zero-overlap W_micro(rho), Bitma
   }
 
   // Zero-overlap [0.15, 0.35 m] band: when screen probe already captured the corner (vProbe == vBitmask), W_micro == 1.000!
-  for (const vis of [0.25, 0.45, 0.65, 0.85]) {
+  // Even one open bit of the actual 32-bit mask is legitimate shared
+  // support. Zero/zero has no additional attenuation, not a 0/0 shortcut.
+  for (const vis of [0, 1/32, 2/32, 0.1, 0.15, 0.25, 0.45, 0.65, 0.85]) {
     const ratio = vbaoConditionalRangeSplitRatioCpu(vis, vis, 0.5);
     assert.ok(Math.abs(ratio - 1.0) < 1e-6, `Overlap ratio must be 1.000, got ${ratio}`);
+  }
+
+  for (const rho of [0, 0.5, 1]) {
+    assert.equal(vbaoConditionalRangeSplitRatioCpu(0, 0, rho), 1);
+    assert.equal(vbaoConditionalRangeSplitRatioCpu(1/32, 1/32, rho), 1);
+    const extra = vbaoConditionalRangeSplitRatioCpu(1/32, 2/32, rho);
+    assert.equal(extra, vbaoMultiBounceCpu(1/32,rho)/vbaoMultiBounceCpu(2/32,rho));
   }
 
   // < 10 cm micro-crevice missed by 16x16 probes (vProbe == 1.0, vBitmask == 0.35): preserves full multi-bounce AO!

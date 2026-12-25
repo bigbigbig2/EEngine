@@ -183,9 +183,12 @@ export function vbaoConditionalRangeSplitRatioCpu(
   vProbeNear: number,
   albedo: number
 ): number {
-  const aoMicro = vbaoMultiBounceCpu(vBitmask, albedo);
-  const aoProbe = vbaoMultiBounceCpu(vProbeNear, albedo);
-  return Math.min(1, aoMicro / Math.max(aoProbe, 0.15));
+  const micro = Math.max(0, Math.min(1, vBitmask));
+  const near = Math.max(0, Math.min(1, vProbeNear));
+  // The analytic multibounce factor is monotone in visibility. Compare the
+  // physical support first rather than floating-point ratios near unity.
+  if (micro >= near) return 1;
+  return Math.min(1, vbaoMultiBounceCpu(micro, albedo) / vbaoMultiBounceCpu(near, albedo));
 }
 
 function popcount32(x: number): number {
@@ -226,9 +229,13 @@ fn vbao_multibounce(vis: f32, albedo: vec3f) -> vec3f {
 }
 
 fn vbao_conditional_range_split_ratio(v_bitmask: f32, v_probe_near: f32, albedo: vec3f) -> vec3f {
-  let ao_micro = vbao_multibounce(v_bitmask, albedo);
-  let ao_probe = vbao_multibounce(v_probe_near, albedo);
-  return min(vec3f(1.0), ao_micro / max(ao_probe, vec3f(0.15)));
+  let micro = clamp(v_bitmask,0.0,1.0);
+  let near = clamp(v_probe_near,0.0,1.0);
+  // Equal/more open support cancels exactly, even at zero; the analytic
+  // multi-bounce visibility factor is monotone. Compare the actual support
+  // before roundoff at unity and only divide for genuinely residual losses.
+  if (micro >= near) {return vec3f(1.0);}
+  return min(vec3f(1.0), vbao_multibounce(micro,albedo) / vbao_multibounce(near,albedo));
 }
 
 // Branchless cosine-CDF 32-bit interval bitmask (eliminates Turing XU ceil/floor branches).
