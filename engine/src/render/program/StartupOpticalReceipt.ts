@@ -2,7 +2,7 @@
  * complete because a pipeline/owner exists: its actual encoded product must
  * reach every required consumer in this command with the same handles.
  * No GPU bindings, additional submit, readback, or persistent history. */
-export type OpticalDomain = "world" | "gi" | "reflection" | "clouds" | "fog";
+export type OpticalDomain = "world" | "gi" | "reflection" | "clouds" | "fog" | "sunShadow" | "localLights" | "glass";
 
 export type OpticalIdentity = readonly (object | number | string)[];
 export type OpticalFrameScope = Readonly<{
@@ -40,6 +40,7 @@ export class StartupOpticalReceipt {
   readonly scope: OpticalFrameScope;
   private readonly domains = new Map<OpticalDomain, DomainEvidence>();
   private sealed = false;
+  private sharedShadowQualified = false;
   private readonly errors: string[] = [];
 
   constructor(scope: OpticalFrameScope, demand: OpticalDemands) {
@@ -51,6 +52,9 @@ export class StartupOpticalReceipt {
       this.domains.set(name, { consumers: unique, product: null, consumed: new Map() });
     }
   }
+
+  markSharedShadow(valid: boolean): void { this.sharedShadowQualified = valid; }
+  get sharedShadowReady(): boolean { return this.sharedShadowQualified; }
 
   wants(domain: OpticalDomain): boolean {
     return this.domains.has(domain);

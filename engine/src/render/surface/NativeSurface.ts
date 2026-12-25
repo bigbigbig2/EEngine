@@ -47,7 +47,7 @@ import { FINAL_PIXEL_LIGHTING_RANGES_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs } from "../lighting/OpaqueDeferredLightingPass.js";
+import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
   OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
   planSparseTileClosurePool,
@@ -3286,7 +3286,7 @@ export class NativeSurface {
   encodeDeferredResolve(
     encoder: GPUCommandEncoder,
     resolve?: NativeSurfaceDeferredResolveInput
-  ): void {
+  ): OpaqueDeferredWaveSpillContext | null {
     if (!this.prepared || !this.gbufferEncoded || this.preparedState === null) {
       throw new Error("NativeSurface.encodeDeferredResolve requires encodeGBuffer first");
     }
@@ -3294,11 +3294,12 @@ export class NativeSurface {
     if (state.deferredProfile === undefined) {
       // Non-deferred (unlit/diagnostic/bootstrap): already completed in encodeGBuffer.
       this.encoded = true;
-      return;
+      return null;
     }
     if (this.encoded) {
       throw new Error("NativeSurface.encodeDeferredResolve already encoded for this frame");
     }
+    let optical: OpaqueDeferredWaveSpillContext | null = null;
     if (state.deferredGbuf !== undefined && state.reactive !== undefined) {
       let lightingEntries: readonly GPUBindGroupEntry[];
       if (resolve?.lightingEntries !== undefined) {
@@ -3378,6 +3379,7 @@ export class NativeSurface {
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)
           : undefined
       });
+      optical = spillCtx;
       if (spillCtx !== null && state.deferredGbuf.closurePoolPlan.maxWaves > 1) {
         this.encodeClosureWaves(
           encoder,
@@ -3392,6 +3394,7 @@ export class NativeSurface {
     this.encoded = true;
     recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
     recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);
+    return optical;
   }
 
   private encodeClosureWaves(

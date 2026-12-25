@@ -122,7 +122,8 @@ import {
 import type { OctahedralImpostorHandle } from "../foliage/OctahedralImpostorAtlas.js";
 import type { Geometry } from "../../geometry/Geometry.js";
 import type { Mesh } from "../../scene/Mesh.js";
-import { FrameProgramCache, type FrameProgram } from "../program/FrameProgram.js";
+import { FrameProgramCache, frameUsesDeferredGBuffer, type FrameProgram } from "../program/FrameProgram.js";
+import { StartupOpticalReceipt, canCompleteStartupOptical, type OpticalFrameVerdict, type OpticalDomain } from "../program/StartupOpticalReceipt.js";
 import { assertFrameProgramBindings, type SceneFrameBindings } from "../program/FrameProgramBindings.js";
 import { lowerFrameProgram, type FrameProgramOwners } from "../program/FrameProgramLowering.js";
 import { RendererInstrumentation, RendererMetric } from "../../devtools/RendererInstrumentation.js";
@@ -347,6 +348,7 @@ export class Renderer {
     firstCompletedAtMs: null as number | null,
     firstFullMaterialCompletedAtMs: null as number | null,
     firstFullOpticalCompletedAtMs: null as number | null,
+    lastOpticalReceipt: null as null | { readonly frameIndex: number; readonly complete: boolean; readonly reasons: readonly string[]; readonly demanded: readonly OpticalDomain[]; readonly produced: readonly OpticalDomain[]; readonly consumed: readonly OpticalDomain[] },
     sceneSubmissions: 0,
     sceneSubmitGapsOver50Ms: 0,
     maxSceneSubmitGapMs: 0,
@@ -358,6 +360,7 @@ export class Renderer {
     firstViewAdmission: null as (SceneAdmissionEvidence & { prepareMs: number }) | null
   };
   private lastStartupSceneSubmitAt: number | null = null;
+  private startupOpticalSession: { readonly scene: Scene; readonly view: View; readonly state: ViewRenderState; readonly world: WorldRenderState; readonly sceneEpoch: number; readonly worldEpoch: number; readonly deviceEpoch: number; readonly token: object } | null = null;
 
   initializationEvidence(scene?: Scene) {
     const pipelines = this.pipelinePreparationEvidence();
@@ -5496,6 +5499,7 @@ export class Renderer {
     const camera = state.camera;
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
+      if (batch.observations[0] === observation && this.startup.firstFullOpticalCompletedAtMs === null) this.startupOpticalSession = null;
       return this.renderEmptyScene(observation, batch, timeDeltaSeconds);
     }
     const fb = state.activeFallbackHotToggles;
@@ -7185,7 +7189,7 @@ export class Renderer {
                   ? this._lensFlareSettings
                   : scenePost.lensFlare
             });
-      const graphBindings: SceneFrameBindings = {
+      let graphBindings: SceneFrameBindings = {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
         gi: giFrame,
@@ -7485,6 +7489,33 @@ export class Renderer {
         motionBlurEnabled: effectivePostProcess.motionBlur.enabled,
         debugView: this._render_debug_view
       });
+      let startupReceipt: StartupOpticalReceipt | null = null;
+      if (batch.observations[0] === observation && this.startup.firstFullOpticalCompletedAtMs === null) {
+        const previous = this.startupOpticalSession;
+        if (!previous || previous.scene !== scene || previous.view !== descriptor || previous.state !== state || previous.world !== world || previous.sceneEpoch !== state.sceneEpoch || previous.worldEpoch !== world.sceneEpoch || previous.deviceEpoch !== this.deviceEpoch) {
+          this.startupOpticalSession = { scene, view: descriptor, state, world, sceneEpoch: state.sceneEpoch, worldEpoch: world.sceneEpoch, deviceEpoch: this.deviceEpoch, token: {} };
+        }
+        const demand: Partial<Record<OpticalDomain, readonly string[]>> = {};
+        const worldConsumers: string[] = [];
+        const actualDeferred = program.request.kind === "scene" && frameUsesDeferredGBuffer(program.request);
+        const viewLit = runtime.nativeMaterials!.hasOpaqueLit && activeSets.length > 0;
+        if (giConsumed && viewLit) { demand.gi = ["surface"]; if (worldQueryDemand.gi) worldConsumers.push("gi"); }
+        if (requestedReflectionEnabled && viewLit) { demand.reflection = ["surface"]; if (worldQueryDemand.reflections) worldConsumers.push("reflection"); }
+        if (requestedCloudsEnabled) demand.clouds = ["environment"];
+        if (requestedFogEnabled) { demand.fog = ["environment"]; if (worldQueryDemand.fog && (scene.volumetrics.heightFog.shadows || giConsumed)) worldConsumers.push("fog"); }
+        if (actualDeferred && program.request.kind === "scene" && program.request.hasSunShadow) { demand.sunShadow = ["surface"]; if (worldQueryDemand.shadows) worldConsumers.push("sun"); }
+        const lights = environment.lights;
+        if (actualDeferred && (lights.activeLocalLightIds.length > 0 || lights.directionalLights.count > 0)) {
+          demand.localLights = ["surface"];
+          if (worldQueryDemand.shadows && selectLocalLightRouting({ localLightCount: lights.activeLocalLightIds.length, hasDirectionalLights: lights.directionalLights.count > 0, hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights, hasLocalShadows: Boolean(localVsmPlan?.active && world.vsm?.atlasDepth), hasTransmissiveShadowCasters: false }) === "megaLightsV2") worldConsumers.push("local");
+        }
+        if (hasRefractiveTransmission) { demand.glass = ["resolve"]; if (worldQueryDemand.glass) worldConsumers.push("glass"); }
+        if (worldConsumers.length > 0) demand.world = worldConsumers;
+        const scope = { command, scene, view: descriptor, session: this.startupOpticalSession!.token, frameIndex, sceneEpoch: state.sceneEpoch, deviceEpoch: this.deviceEpoch };
+        startupReceipt = new StartupOpticalReceipt(scope, demand);
+        if (worldQuerySnapshot) startupReceipt.produce("world", command, [worldQuerySnapshot], worldQuerySnapshot.command === command && worldQuerySnapshot.ready && worldQuerySnapshot.epochsConsistent && worldQuerySnapshot.generation !== null && worldQuerySnapshot.query !== null, worldQuerySnapshot.unreadyReason);
+        graphBindings = { ...graphBindings, startupOpticalReceipt: startupReceipt };
+      }
       assertFrameProgramBindings(program, graphBindings);
       // The compiled Surface recipe captures immutable code/layout ownership.
       // Numeric edits remain late-bound; a replacement publication must never
@@ -7541,6 +7572,7 @@ export class Renderer {
         );
       }
       state.seed.assertCompleteFrame();
+      const opticalVerdict = startupReceipt?.seal(!bootstrapShading && fb === null, true) ?? null;
       command.diagnostics?.hostFact("temporal.historyInputValid", Number(state.seed.inputHistoryValid));
       if (temporalPolicy !== "bypass") {
         state.temporal.markProduced("color");
@@ -7587,13 +7619,19 @@ export class Renderer {
           }
           this.lastStartupSceneSubmitAt = submittedAt;
         }
-        const fullOpticalReady =
-          !bootstrapShading &&
-          fb === null &&
-          (!giConsumed || giCouplingActive) &&
-          (!requestedReflectionEnabled || (reflectionEnabled && state.reflection !== null)) &&
-          (!requestedCloudsEnabled || cloudsEnabled) &&
-          (!requestedFogEnabled || fogEnabled);
+        // Freeze the actual frame receipt at submit; both historical fence branches use one predicate.
+        if (opticalVerdict) {
+          const { scope, ...evidence } = opticalVerdict;
+          this.startup.lastOpticalReceipt = { frameIndex: scope.frameIndex, ...evidence };
+        }
+        const completeOptical = (verdict: OpticalFrameVerdict | null, now: number): void => {
+          const session = this.startupOpticalSession;
+          if (!verdict || !session || this._destroyed || this._deviceLost || descriptor.disposed || scene.disposed || descriptor.scene !== scene || session.worldEpoch !== world.sceneEpoch || state.historyRuntime?.instanceHandle !== runtime.instanceHandle || !canCompleteStartupOptical(verdict, { scene, view: descriptor, session: session.token, sceneEpoch: state.sceneEpoch, deviceEpoch: this.deviceEpoch })) return;
+          const { scope, ...evidence } = verdict;
+          this.startup.lastOpticalReceipt = { frameIndex: scope.frameIndex, ...evidence };
+          this.startup.firstFullOpticalCompletedAtMs ??= now;
+          this.startupOpticalSession = null;
+        };
         if (firstFrame) {
           this.startup.firstFinishMs = command.finishCpuMs;
           this.startup.firstSubmitMs = command.submitCpuMs;
@@ -7605,26 +7643,21 @@ export class Renderer {
               if (!bootstrapShading) {
                 this.startup.firstFullMaterialCompletedAtMs ??= now;
               }
-              if (fullOpticalReady) {
-                this.startup.firstFullOpticalCompletedAtMs ??= now;
-              }
+              completeOptical(opticalVerdict, now);
               this.startup.firstQueueCompletionMs ??= now - command.submittedAtMs!;
               this.devtools.endObservedJob(firstCompletionJob, "succeeded");
             },
             (error) => this.devtools.endObservedJob(firstCompletionJob, "failed", String(error))
           );
         } else if (
-          firstWorldView &&
           !bootstrapShading &&
-          (this.startup.firstFullMaterialCompletedAtMs === null ||
-            (fullOpticalReady && this.startup.firstFullOpticalCompletedAtMs === null))
+          ((firstWorldView && this.startup.firstFullMaterialCompletedAtMs === null) ||
+            (opticalVerdict?.complete && this.startup.firstFullOpticalCompletedAtMs === null))
         ) {
           void fence.then(() => {
             const now = performance.now();
-            this.startup.firstFullMaterialCompletedAtMs ??= now;
-            if (fullOpticalReady) {
-              this.startup.firstFullOpticalCompletedAtMs ??= now;
-            }
+            if (firstWorldView) this.startup.firstFullMaterialCompletedAtMs ??= now;
+            completeOptical(opticalVerdict, now);
           }, () => undefined);
         }
         // Domain retirement happens only after the replacement command submits.

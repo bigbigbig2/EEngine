@@ -1370,9 +1370,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   encodeRefractiveFrontGbuf(
     command: GPUCommandContext,
     frame: NativeRefractiveFrontGbufFrame
-  ): void {
+  ): boolean {
     if (this.stopped || command.closed || !frame.publication.hasRefractiveTransmission) {
-      return;
+      return false;
     }
     const device = this.graphics.device;
     if (
@@ -1492,6 +1492,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       pass.end();
     });
     recordNativeFact(encoder, "transparency.refractiveIndirectDraws", indirectDraws);
+    return indirectDraws > 0;
   }
 
   private allocate(

@@ -1183,7 +1183,7 @@ function compileSceneGraph(
         ];
         const nearDist = f.fog?.froxelNear ?? Math.max(0.25, f.camera.near);
         const farDist = f.fog?.froxelMaxDistance ?? Math.min(300.0, f.camera.far);
-        shvOwner.encode({
+        const encoded = shvOwner.encode({
           command,
           inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
           currViewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
@@ -1215,6 +1215,7 @@ function compileSceneGraph(
             : null,
           shadowQuery
         });
+        f.startupOpticalReceipt?.markSharedShadow(encoded && shadowQuery !== null);
       }
     );
     shvNode.read(cameraBuffer);
@@ -1289,6 +1290,7 @@ function compileSceneGraph(
           f.reflectionReset,
           hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null
         );
+        f.startupOpticalReceipt?.produce("clouds", command, [f.clouds!.luminance, f.clouds!.transmission, f.environment!.clouds!.parameters], true);
       }
     );
     node.read(cameraBuffer);
@@ -1745,7 +1747,7 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        frame.gi!.owner.encode(frame.gi!, {
+        const encodedGi = frame.gi!.owner.encode(frame.gi!, {
           depth: texture(result.frame.depth),
           nearest: texture(builtHzb),
           camera: frame.view.gpu_camera_state.buffer,
@@ -1786,6 +1788,14 @@ function compileSceneGraph(
               : null,
           needWorldSdf: Boolean(request.fog && request.physicalEnvironment && frame.fog?.enabled)
         });
+        const receipt = frame.startupOpticalReceipt;
+        if (receipt) {
+          const command = context.encoder as GPUCommandContext;
+          const g = frame.gi!;
+          const wq = g.input.worldQuery;
+          receipt.produce("gi", command, [g.diffuse, g.visibility, g.identity, g.octFiltered, g.probeGeometry, g.envDiffuse, g.envVisibility], encodedGi && g.active && g.command === command, "screen probes not encoded with active current world");
+          if (wq) receipt.consume("world", "gi", command, [wq], encodedGi && g.active && wq.command === command && wq.fullMaterials !== null);
+        }
       })
     );
     gi.read(identity);
@@ -1914,7 +1924,7 @@ function compileSceneGraph(
             };
           }
         }
-        f.fogOwner.encode(
+        const opticalFogRoute = f.fogOwner.encode(
           command,
           f.fog,
           f.environment,
@@ -1938,6 +1948,14 @@ function compileSceneGraph(
           encodeShadowCwbvhGroup,
           fogAlphaResolve
         );
+        const receipt = f.startupOpticalReceipt;
+        if (receipt) {
+          receipt.produce("fog", command, [f.fog.parametersBuffer, f.fog.integratedView], f.fog.enabled && (!f.fog.froxelEnabled || opticalFogRoute !== null), "requested froxel integration not encoded");
+          if (f.worldQuery) receipt.consume("world", "fog", command, [f.worldQuery],
+            opticalFogRoute === "gi" ? f.gi?.input.worldQuery === f.worldQuery && f.gi.active :
+            opticalFogRoute === "inline" ? f.worldQuery.inlineQuery !== null :
+            opticalFogRoute === "shared" && receipt.sharedShadowReady, "world fog route not qualified");
+        }
       }
     );
     if (giField !== undefined) {
@@ -2112,7 +2130,14 @@ function compileSceneGraph(
           }
           const command = context.encoder as GPUCommandContext;
           owner.attach(command);
-          owner.encode(command.gpu_encoder);
+          const optical = owner.encode(command.gpu_encoder);
+          const receipt = frame.startupOpticalReceipt;
+          if (receipt) {
+            const resolved = owner.frame.resolved;
+            const valid = (!frame.worldQuery?.demand.reflections || (optical.opticalCore8Required ? optical.opticalWorldRoute === "cwbvh" : optical.opticalWorldRoute === "sdf")) && (!optical.opticalSurfaceCacheRequired || optical.opticalSurfaceCache === true);
+            receipt.produce("reflection", command, [resolved.radiance, resolved.virtualMotion, resolved.statistics, resolved.secondaryBase, resolved.frameTag ?? 0], valid, "requested world-reflection route not encoded");
+            if (frame.worldQuery) receipt.consume("world", "reflection", command, [frame.worldQuery], valid && optical.opticalWorldRoute !== "screen");
+          }
         }
       )
     );
@@ -2302,7 +2327,10 @@ function compileSceneGraph(
         const cs = scene.contactShadows;
         const contactEnabled = cs.enabled !== false;
         const contactThicknessM = cs.surfaceThickness > 0.004 ? cs.surfaceThickness : 0.035;
-        sunOwner.encode(command, {
+        const receipt = frame.startupOpticalReceipt;
+        const shadowOutput = texture(sunShadowMask!);
+        const encoded = sunOwner.encode(command, {
+          startupWorldReceipt: receipt?.wants("world") && frame.worldQuery ? (usedWorld) => receipt.consume("world", "sun", command, [frame.worldQuery!], usedWorld) : undefined,
           width: request.internalWidth,
           height: request.internalHeight,
           settings: surfaceInputs.settings,
@@ -2313,7 +2341,7 @@ function compileSceneGraph(
           previousIdentityTexture: previousIdentity !== undefined ? texture(previousIdentity) : null,
           sourceInstancesBuffer: resources.get(instances) as GPUBuffer,
           deferredRt2View: surfaceInputs.rt2View,
-          outputTexture: texture(sunShadowMask!),
+          outputTexture: shadowOutput,
           vsmActive,
           vsmFilter,
           vsmDebugActive,
@@ -2338,6 +2366,7 @@ function compileSceneGraph(
           hasMovingInstances: frame.hasMovingInstances === true,
           movingCasterBounds: frame.movingCasterBounds ?? null
         });
+        receipt?.produce("sunShadow", command, [shadowOutput], encoded, "sun visibility pipeline did not encode");
       })
     );
     for (const id of [
@@ -2382,7 +2411,10 @@ function compileSceneGraph(
         const entries = nativeLightingEntries(frame, resources, { includeAo: true });
         appendLateResolveLightingEntries(frame, resources, entries, false);
         const command = context.encoder as GPUCommandContext;
-        owners.surface.encodeDeferredResolve(command.gpu_encoder, {
+        const receipt = frame.startupOpticalReceipt;
+        const fadeWord = receipt?.wants("gi") ? owners.surface.preparedGiFadeWord : 0;
+        const reflectionResolved = reflectionsActive ? frame.reflections!.frame.resolved : undefined;
+        const optical = owners.surface.encodeDeferredResolve(command.gpu_encoder, {
           lightingEntries: entries,
           depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
           sunShadowMask: sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,
@@ -2413,7 +2445,7 @@ function compileSceneGraph(
           previousDepth: frame.previousDepth?.gpu_texture,
           shadowQuery: resolveInlineQuery(frame),
           command,
-          reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined,
+          reflectionResolved,
           hasActiveGlobalIllumination: Boolean(frame.gi?.active),
           giOctFiltered:
             frame.gi?.active && giOctFiltered !== undefined ? texture(giOctFiltered) : undefined,
@@ -2446,6 +2478,18 @@ function compileSceneGraph(
                   mode: frame.ambientOcclusion.mode
                 }
         });
+        if (receipt) {
+          if (giField !== undefined && giVisibility !== undefined && giMeta !== undefined && giOctFiltered !== undefined && giProbeGeom !== undefined && giEnvDiffuse !== undefined && giEnvVisibility !== undefined) {
+            receipt.consume("gi", "surface", command, [texture(giField), texture(giVisibility), texture(giMeta), texture(giOctFiltered), resources.get(giProbeGeom) as GPUBuffer, texture(giEnvDiffuse), texture(giEnvVisibility)], optical?.opticalGi === true && fadeWord === 65535, "GI resolve not encoded at full uploaded fade");
+          }
+          if (reflectionResolved) receipt.consume("reflection", "surface", command, [reflectionResolved.radiance, reflectionResolved.virtualMotion, reflectionResolved.statistics, reflectionResolved.secondaryBase, reflectionResolved.frameTag ?? 0], optical?.opticalReflection === true);
+          if (sunShadowMask !== undefined) receipt.consume("sunShadow", "surface", command, [texture(sunShadowMask)], optical?.opticalSun === true);
+          if (optical?.opticalLocal) {
+            receipt.produce("localLights", command, [optical.opticalLocal], true);
+            receipt.consume("localLights", "surface", command, [optical.opticalLocal], true);
+          }
+          if (frame.worldQuery) receipt.consume("world", "local", command, [frame.worldQuery], optical?.opticalLocalWorld === true);
+        }
         if (
           frameTemporalPolicy(request) === "bypass" &&
           !(request.hasGroundCover && owners.groundCover !== undefined) &&
@@ -3278,6 +3322,7 @@ function compileSceneGraph(
             : undefined,
           temporal: finalTemporal,
           settings: bind("environment-resolve-settings", (bindings) => bindings.authoredBackground!),
+          startupOptical: bind("startup-optical-environment", (bindings) => bindings),
           skyOnlyInPlace: envSkyOnlyInPlace
         });
       });
@@ -3308,7 +3353,7 @@ function compileSceneGraph(
         const glassGbuf = texture(glassGbufId);
         const glassDepth = texture(glassDepthId);
         const opaqueDepth = texture(sceneDepth);
-        owners.transparency.encodeRefractiveFrontGbuf(command, {
+        const encoded = owners.transparency.encodeRefractiveFrontGbuf(command, {
           geometry: nativeWinnerGeometry(
             f.job.prepared.execution.transparent ?? f.job.prepared.execution,
             f.runtime
@@ -3329,6 +3374,7 @@ function compileSceneGraph(
           glassDepth,
           virtualFeedback: f.virtualTextures?.frameFeedback
         });
+        f.startupOpticalReceipt?.produce("glass", command, [glassGbuf, glassDepth], encoded, "refractive front not encoded");
         f.job.prepared.execution.transparent?.publishDemandFeedback(
           command,
           f.job.streamingRuntime,
@@ -3484,6 +3530,8 @@ function compileSceneGraph(
             opticalVirtualMotionOut: opticalVmotionOutTex,
             revertOpticalVmotion: captureAmortizationOff("revert.m6-optical-vmotion")
           }) ?? false;
+        f.startupOpticalReceipt?.consume("glass", "resolve", command, [glassGbuf, glassDepth], encoded, "glass optical resolve skipped/copied opaque");
+        if (f.worldQuery) f.startupOpticalReceipt?.consume("world", "glass", command, [f.worldQuery], encoded && resolveInlineQuery(f) !== null);
         if (!encoded) {
           command.gpu_encoder.copyTextureToTexture(
             { texture: opaqueHdr },

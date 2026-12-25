@@ -108,6 +108,7 @@ export interface MovingShadowCasterBounds {
 }
 
 export interface SunShadowEncodeInputs {
+  readonly startupWorldReceipt?: (usedWorld: boolean) => void;
   readonly width: number;
   readonly height: number;
   readonly settings: GPUBuffer;
@@ -1653,6 +1654,7 @@ export class SunShadowPass {
 
     if (bypassSigma) {
       this.historyValid = false;
+      inputs.startupWorldReceipt?.(useCwbvh && (!transmissive || useTransCwbvh));
       return true;
     }
 
@@ -1914,6 +1916,7 @@ export class SunShadowPass {
     } else {
       this.prevUnjitteredVp = null;
     }
+    inputs.startupWorldReceipt?.(useCwbvh && (!transmissive || useTransCwbvh));
     return true;
   }
 

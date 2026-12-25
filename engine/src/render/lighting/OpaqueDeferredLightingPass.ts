@@ -95,6 +95,11 @@ export interface OpaqueDeferredWaveSpillContext {
     readonly g1: GPUBindGroup;
   }>;
   readonly replayEnvironment: boolean;
+  readonly opticalGi: boolean;
+  readonly opticalReflection: boolean;
+  readonly opticalSun: boolean;
+  readonly opticalLocal: GPUTexture | null;
+  readonly opticalLocalWorld: boolean;
   readonly env?: Readonly<{
     readonly pipeline: GPUComputePipeline;
     readonly g0: GPUBindGroup;
@@ -3315,6 +3320,7 @@ export class OpaqueDeferredLightingPass {
       termsBytes <= this.device.limits.maxStorageBufferBindingSize &&
       termsExtBytes <= this.device.limits.maxStorageBufferBindingSize;
     let ranLocalPass = false;
+    let ranLocalWorld = false;
 
     // Pass 2A: Unified 2-Way Local Light Routing (`Direct` vs `MegaLightsV2`; ReSTIR Mode A/B retired).
     if (
@@ -3437,6 +3443,7 @@ export class OpaqueDeferredLightingPass {
               ? frame.shadowQuery!.encodeInlineShadowGroup(frame.command!, compiledTrace.layouts[1]!)
               : null;
           const runTrace = cwbvhReady && traceG1 !== null;
+          ranLocalWorld = runTrace;
           const resetHistory =
             !this.megaV2HistoryValid ||
             hist.resized ||
@@ -4532,6 +4539,11 @@ export class OpaqueDeferredLightingPass {
     return {
       ...(waveLocal !== undefined ? { local: waveLocal } : {}),
       replayEnvironment,
+      opticalGi: halfGiTargets !== null,
+      opticalReflection: reflections,
+      opticalSun: effectiveSunShadows,
+      opticalLocal: ranLocalPass ? (frame.deferredLocalDirect ?? null) : null,
+      opticalLocalWorld: ranLocalWorld && ranLocalPass,
       ...(waveEnv !== undefined ? { env: waveEnv } : {})
     };
   }
