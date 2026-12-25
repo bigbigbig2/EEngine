@@ -47,6 +47,7 @@ import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
   LIGHT_DATABASE_READ_CHUNK,
   LIGHT_FLAG_CASTS_SHADOW,
+  LIGHT_FLAG_SOURCE_SHADOW,
   LIGHT_FLAG_TWO_SIDED,
   POINT_LIGHT_DESCRIPTOR,
   POINT_LIGHT_RECORD_TYPE,
@@ -90,6 +91,7 @@ export interface LocalLightRoutingDemand {
   readonly hasShadowedRectAreaLights: boolean;
   readonly hasLocalShadows: boolean;
   readonly hasTransmissiveShadowCasters?: boolean;
+  readonly hasIndependentSourceClosures?: boolean;
 }
 
 /**
@@ -101,6 +103,7 @@ export function selectLocalLightRouting(demand: LocalLightRoutingDemand): LocalL
     return demand.hasDirectionalLights ? "direct" : "none";
   }
   if (
+    demand.hasIndependentSourceClosures ||
     demand.hasShadowedRectAreaLights ||
     (demand.hasLocalShadows && demand.localLightCount > LOCAL_LIGHT_DIRECT_MAX_SHADOWED) ||
     demand.localLightCount > LOCAL_LIGHT_DIRECT_MAX_TOTAL
@@ -131,7 +134,8 @@ export const MEGALIGHTS_V2_FLAGS = Object.freeze({
   hasDet: 1 << 6,
   compactSort: 1 << 7,
   lightsMoved: 1 << 8,
-  revertM2fLocal: 1 << 9
+  revertM2fLocal: 1 << 9,
+  independentSource: 1 << 10
 } as const);
 
 export const MEGALIGHTS_V2_REQ_FLAGS = Object.freeze({
@@ -162,6 +166,7 @@ export interface MegaLightsV2ParamsInput {
   readonly lightsMoved?: boolean;
   /** M2f A/B revert switch: restores legacy analytic rect diffuse * full-rect vis, 14 mm curved lift, and unguarded ReBlurLite holes. */
   readonly revertM2fLocal?: boolean;
+  readonly independentSource?: boolean;
   readonly admittedLightCount: number;
   /** Unjitter delta `(currJitterPx - prevJitterPx)` so static reprojection cancels Halton jitter drift. */
   readonly jitterDeltaPx?: readonly [number, number];
@@ -208,6 +213,9 @@ export function packMegaLightsV2Params(
   }
   if (input.revertM2fLocal === true) {
     flags |= MEGALIGHTS_V2_FLAGS.revertM2fLocal;
+  }
+  if (input.independentSource === true) {
+    flags |= MEGALIGHTS_V2_FLAGS.independentSource;
   }
 
   u32[4] = input.frameIndex >>> 0;
@@ -437,6 +445,7 @@ const ML_FLAG_HAS_DET: u32 = ${MEGALIGHTS_V2_FLAGS.hasDet}u;
 const ML_FLAG_COMPACT_SORT: u32 = ${MEGALIGHTS_V2_FLAGS.compactSort}u;
 const ML_FLAG_LIGHTS_MOVED: u32 = ${MEGALIGHTS_V2_FLAGS.lightsMoved}u;
 const ML_FLAG_REVERT_M2F_LOCAL: u32 = ${MEGALIGHTS_V2_FLAGS.revertM2fLocal}u;
+const ML_FLAG_INDEPENDENT_SOURCE: u32 = ${MEGALIGHTS_V2_FLAGS.independentSource}u;
 
 const ML_REQ_HAS_STOCH: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.hasStoch}u;
 const ML_REQ_UPD_DIFF: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.updDiff}u;
@@ -634,6 +643,12 @@ fn ml_light_is_stochastic(tuple: u32, local_shadow_cnt: u32) -> bool {
   let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
   return s.quadratic_smooth>0.0 || ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && s.shadow_id >= local_shadow_cnt);
 }
+fn ml_independent_requires_sample(tuple:u32)->bool {
+  let kind=tuple>>24u; let slot=tuple&0xffffffu;
+  if kind==2u { return true; }
+  if kind==0u { let s=${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);return s.radius>0.0 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u; }
+  let s=${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);return s.radius>0.0 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u;
+}
 `;
 
 // Hoisted per-pixel closure cache: loads Slab 1 / Slab 2 AT MOST ONCE per pixel instead of
@@ -676,6 +691,8 @@ struct MlPixelClosure {
   coat_darkening: f32,
   coat_tint: vec3f,
   eon_rough: f32,
+  independent_kind: u32,
+  independent_normal: vec3f,
   tf_weight: f32,
   tf_nm: f32,
   tf_ior: f32,
@@ -699,6 +716,8 @@ fn ml_load_pixel_closure(rt2_y: u32, normal: vec3f, s1: ClosureSlab1Load, base_e
   c.coat_darkening = 1.0;
   c.coat_tint = vec3f(1.0);
   c.eon_rough = base_eon;
+  c.independent_kind = closure_slab1_independent_kind(s1);
+  c.independent_normal = closure_slab1_independent_normal(s1, normal);
   c.tf_weight = 0.0;
   c.tf_nm = 0.0;
   c.tf_ior = 1.3;
@@ -784,6 +803,13 @@ fn ml_eval_brdf_direct(
   spec_acc: ptr<function, vec3f>
 ) {
   if (!any(inc_col > vec3f(0.0))) {
+    return;
+  }
+  if cl.independent_kind != 0u {
+    let q = authored_independent_directional(cl.independent_kind, mat_diff, mat_f0, roughness,
+      normal, cl.independent_normal, view_dir, inc_dir);
+    *diff_acc += inc_col * q.diffuse;
+    *spec_acc += inc_col * q.specular;
     return;
   }
   let nol = saturate(dot(normal, inc_dir));
@@ -1307,7 +1333,8 @@ fn main(
   let pixel_s1 = closure_pool_load_slab1(pixel);
   if CLOSURE_WAVE_SPILL && !pixel_s1.valid { return; }
   let base_eon = select(closure_pool_eon_roughness(pixel), 0.0, (settings.source_payload.x & 256u) != 0u);
-  let extended = deferred_local_requires_extended_from_s1(rt2_y, pixel_s1);
+  let independent = closure_slab1_independent_kind(pixel_s1) != 0u;
+  let extended = independent || deferred_local_requires_extended_from_s1(rt2_y, pixel_s1);
   var cl: MlPixelClosure;
   var canopy_atten = 1.0;
   if extended { cl = ml_load_pixel_closure(rt2_y, normal, pixel_s1, base_eon); canopy_atten = cl.canopy_atten; }
@@ -1334,7 +1361,7 @@ fn main(
     let total_local = local_light_receiver_count(range.count);
     for (var i = 0u; i < total_local; i++) {
       let t = local_light_receiver_tuple(i, range.offset, range.count);
-      if (ml_light_is_stochastic(t, local_shadow_cnt)) {
+      if (ml_light_is_stochastic(t, local_shadow_cnt) || (independent && ml_independent_requires_sample(t))) {
         continue;
       }
       let kind = t >> 24u;
@@ -1354,12 +1381,15 @@ fn main(
           let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
           l_flags = s.flags; l_shid = s.shadow_id; l_pos = s.position;
           inc = get_point_light_info(s, world_pos);
+          if independent { inc = sample_finite_point_incident(s,world_pos,vec2f(0.5)); }
         } else {
           let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
           l_flags = s.flags; l_shid = s.shadow_id; l_pos = s.position;
           inc = get_spot_light_info(s, world_pos);
+          if independent { inc = sample_finite_spot_incident(s,world_pos,vec2f(0.5)); }
         }
-        if ((dot(normal, inc.direction) > 0.0 || (extended && cl.has_coat)) && any(inc.color > vec3f(0.0))) {
+        if ((dot(normal, inc.direction) > 0.0 || (extended && cl.has_coat) ||
+            (independent && dot(cl.independent_normal, inc.direction) > 0.0)) && any(inc.color > vec3f(0.0))) {
           var sh_val = 1.0;
           ${
             localShadows
@@ -1511,6 +1541,7 @@ ${compactBindings}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
 
 var<workgroup> wg_slice_mask: atomic<u32>;
+var<workgroup> wg_independent: atomic<u32>;
 var<workgroup> wg_aabb_min: array<vec3f, 64>;
 var<workgroup> wg_aabb_max: array<vec3f, 64>;
 var<workgroup> wg_n_min: array<vec3f, 64>;
@@ -1545,13 +1576,14 @@ fn ml_light_stoch_tile_importance(
   tile_n_min: vec3f,
   tile_n_max: vec3f,
   all_stoch: bool,
+  tile_independent: bool,
   local_shadow_cnt: u32
 ) -> f32 {
   let kind = tuple >> 24u;
   let slot = tuple & 0xffffffu;
   if (kind == 2u) {
     let s = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-    if (!all_stoch && !authored_rect_needs_sample(s) && (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u) {
+    if (!all_stoch && !tile_independent && !authored_rect_needs_sample(s) && (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u) {
       return -1.0;
     }
     let lum = ml_luma(s.color);
@@ -1582,7 +1614,7 @@ fn ml_light_stoch_tile_importance(
   }
   if (kind == 1u) {
     let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-    if (!all_stoch && s.quadratic_smooth<=0.0 && ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u || s.shadow_id < local_shadow_cnt)) {
+    if (!all_stoch && !(tile_independent && (s.radius>0.0 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u)) && s.quadratic_smooth<=0.0 && ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u || s.shadow_id < local_shadow_cnt)) {
       return -1.0;
     }
     let lum = ml_luma(s.color);
@@ -1596,7 +1628,8 @@ fn ml_light_stoch_tile_importance(
     let closest = clamp(s.position, tile_min, tile_max);
     let dvec = closest - s.position;
     let d2 = dot(dvec, dvec);
-    if (s.distance > 0.0 && s.distance < 1.0e18 && d2 >= s.distance * s.distance) {
+    let support_cutoff=s.distance+select(0.0,max(s.radius,0.0),tile_independent||s.quadratic_smooth>0.0);
+    if (s.distance > 0.0 && s.distance < 1.0e18 && d2 >= support_cutoff * support_cutoff) {
       return -1.0;
     }
     // Exact conservative sphere-vs-cone cull: eliminates ~40% zero-radiance spot rays on dense halls!
@@ -1604,10 +1637,10 @@ fn ml_light_stoch_tile_importance(
     let tile_r = length(tile_max - tile_min) * 0.5;
     let to_c = tile_c - s.position;
     let proj = dot(to_c, s.direction);
-    if (proj < -tile_r) {
+    if (!tile_independent && s.quadratic_smooth<=0.0 && proj < -tile_r) {
       return -1.0;
     }
-    if (s.coneCos > 0.0) {
+    if (!tile_independent && s.quadratic_smooth<=0.0 && s.coneCos > 0.0) {
       let perp = sqrt(max(dot(to_c, to_c) - proj * proj, 0.0));
       let sin_outer = sqrt(max(1.0 - s.coneCos * s.coneCos, 0.0));
       // Account for finite-radius sphere emitter angular cone widening (+ s.radius).
@@ -1618,7 +1651,7 @@ fn ml_light_stoch_tile_importance(
     return lum / max(d2, 0.25);
   }
   let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-  if (!all_stoch && s.quadratic_smooth<=0.0 && ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u || s.shadow_id < local_shadow_cnt)) {
+  if (!all_stoch && !(tile_independent && (s.radius>0.0 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u)) && s.quadratic_smooth<=0.0 && ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u || s.shadow_id < local_shadow_cnt)) {
     return -1.0;
   }
   let lum = ml_luma(s.color);
@@ -1632,7 +1665,8 @@ fn ml_light_stoch_tile_importance(
   let closest = clamp(s.position, tile_min, tile_max);
   let dvec = closest - s.position;
   let d2 = dot(dvec, dvec);
-  if (s.distance > 0.0 && s.distance < 1.0e18 && d2 >= s.distance * s.distance) {
+  let support_cutoff=s.distance+select(0.0,max(s.radius,0.0),tile_independent||s.quadratic_smooth>0.0);
+    if (s.distance > 0.0 && s.distance < 1.0e18 && d2 >= support_cutoff * support_cutoff) {
     return -1.0;
   }
   return lum / max(d2, 0.25);
@@ -1654,7 +1688,8 @@ fn ml_pixel_ris_target(
   has_coat_n: bool,
   coat_n: vec3f,
   refl_dir: vec3f,
-  want_spec_boost: bool
+  want_spec_boost: bool,
+  independent: bool
 ) -> f32 {
   let kind = tuple >> 24u;
   let slot = tuple & 0xffffffu;
@@ -1716,11 +1751,11 @@ fn ml_pixel_ris_target(
   var inc: GpuPrimitiveTypeTable;
   if (kind == 0u) {
     let src=${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);
-    if(src.quadratic_smooth>0.0){return ml_authored_punctual_importance(src.position,src.radius,src.distance,ml_luma(src.color),world_pos,normal,has_coat_n,coat_n);}
+    if(independent || src.quadratic_smooth>0.0){return ml_authored_punctual_importance(src.position,src.radius,src.distance,ml_luma(src.color),world_pos,normal,has_coat_n,coat_n);}
     inc=get_point_light_info(src,world_pos);
   } else {
     let src=${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);
-    if(src.quadratic_smooth>0.0){return ml_authored_punctual_importance(src.position,src.radius,src.distance,ml_luma(src.color),world_pos,normal,has_coat_n,coat_n);}
+    if(independent || src.quadratic_smooth>0.0){return ml_authored_punctual_importance(src.position,src.radius,src.distance,ml_luma(src.color),world_pos,normal,has_coat_n,coat_n);}
     inc=get_spot_light_info(src,world_pos);
   }
   let lum = ml_luma(inc.color);
@@ -1782,6 +1817,7 @@ fn main(
   wg_stoch_cdf[lid + 64u] = 0.0;
   if (lid == 0u) {
     atomicStore(&wg_slice_mask, 0u);
+    atomicStore(&wg_independent, 0u);
     atomicStore(&wg_stoch_cnt_a, 0u);
     atomicStore(&wg_max_weight_bits, 0u);
   }
@@ -1812,6 +1848,8 @@ fn main(
   var valid_px = false;
   var world_pos = vec3f(0.0);
   var rt2_px = vec2u(0u);
+  var independent_kind = 0u;
+  var independent_normal = vec3f(0.0);
 
   if (in_bounds && direct_on) {
     let rz = textureLoad(scene_depth, vec2i(pixel), 0);
@@ -1819,6 +1857,12 @@ fn main(
       rt2_px = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
       if (deferred_is_valid_pixel(rt2_px.y, shading_view.frame_index)) {
         valid_px = true;
+        if (ml_flags & ML_FLAG_INDEPENDENT_SOURCE) != 0u {
+          let independent = sssr_read_independent_lobe(pixel, deferred_oct_decode(unpack2x16snorm(rt2_px.x)));
+          independent_kind = independent.kind;
+          independent_normal = independent.normal;
+          if independent_kind != 0u { atomicOr(&wg_independent, 1u); }
+        }
         world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
         if (local_data.mode == 2u && local_data.admitted > 128u) {
           let view_depth = max(-(settings.view_matrix * vec4f(world_pos, 1.0)).z, 0.0);
@@ -1836,6 +1880,10 @@ fn main(
     let pn = deferred_oct_decode(unpack2x16snorm(rt2_px.x));
     px_n_min = select(pn, vec3f(-1.0), has_c);
     px_n_max = select(pn, vec3f(1.0), has_c);
+    if independent_kind != 0u {
+      px_n_min = min(px_n_min, independent_normal);
+      px_n_max = max(px_n_max, independent_normal);
+    }
   }
   wg_aabb_min[lid] = select(vec3f(1.0e30), world_pos, valid_px);
   wg_aabb_max[lid] = select(vec3f(-1.0e30), world_pos, valid_px);
@@ -1868,6 +1916,7 @@ fn main(
   let tile_n_max = wg_n_max[0];
   let local_shadow_cnt = lighting_ranges.local_shadow_meta.y;
   let all_stoch = (ml_flags & ML_FLAG_ALL_STOCHASTIC) != 0u;
+  let tile_independent = atomicLoad(&wg_independent) != 0u;
   let abi_ok =
     (local_data.abi == 1u) &&
     (local_data.epoch == local_parameters.context.x) &&
@@ -1888,7 +1937,7 @@ fn main(
     if small_direct {
       if lid < n_admitted {
         let t = local_light_all_tuple(lid);
-        let w = ml_light_stoch_tile_importance(t, tile_min, tile_max, tile_n_min, tile_n_max, all_stoch, local_shadow_cnt);
+        let w = ml_light_stoch_tile_importance(t, tile_min, tile_max, tile_n_min, tile_n_max, all_stoch, tile_independent, local_shadow_cnt);
         wg_stoch_tuples[lid] = t;
         wg_stoch_cdf[lid] = w;
         if n_admitted > 24u && w >= 0.0 { atomicMax(&wg_max_weight_bits, bitcast<u32>(w)); }
@@ -1920,7 +1969,7 @@ fn main(
         let bit = firstTrailingBit(bits);
         bits &= bits - 1u;
         let t = local_light_all_tuple(word * 32u + bit);
-        let w = ml_light_stoch_tile_importance(t, tile_min, tile_max, tile_n_min, tile_n_max, all_stoch, local_shadow_cnt);
+        let w = ml_light_stoch_tile_importance(t, tile_min, tile_max, tile_n_min, tile_n_max, all_stoch, tile_independent, local_shadow_cnt);
         if w >= 0.0 {
           positive |= 1u << bit;
           atomicMax(&wg_max_weight_bits, bitcast<u32>(w));
@@ -1952,7 +2001,7 @@ fn main(
       while bits != 0u {
         let bit = firstTrailingBit(bits); bits &= bits - 1u;
         let t = local_light_all_tuple(word * 32u + bit);
-        let w = ml_light_stoch_tile_importance(t, tile_min, tile_max, tile_n_min, tile_n_max, all_stoch, local_shadow_cnt);
+        let w = ml_light_stoch_tile_importance(t, tile_min, tile_max, tile_n_min, tile_n_max, all_stoch, tile_independent, local_shadow_cnt);
         lane_total += ml_tickets(w, max_weight, stoch_n);
       }
     }
@@ -2008,9 +2057,15 @@ fn main(
       var coat_r = roughness;
       var has_coat_lobe = false;
       var has_distinct_coat_n = false;
+      let independent = independent_kind != 0u;
+      if independent {
+        vndf_n = independent_normal;
+        coat_n = independent_normal;
+        has_distinct_coat_n = true;
+      }
       if (has_coat_flag) {
         let coat = sssr_read_coat_lobe(pixel, rt2_y, normal);
-        if (!coat.pending && coat.weight > 1.0e-4) {
+        if (!independent && !coat.pending && coat.weight > 1.0e-4) {
           has_coat_lobe = true;
           coat_n = coat.normal;
           coat_r = coat.roughness;
@@ -2040,8 +2095,10 @@ fn main(
         var max_pixel=0.0;
         for(var k=0u;k<stoch_n;k++) {
           var w=-1.0;
-          if wg_stoch_cdf[k]>=0.0 {
-            w=ml_pixel_ris_target(wg_stoch_tuples[k],world_pos,normal,has_distinct_coat_n,coat_n,refl_dir,want_spec_boost);
+          let t = wg_stoch_tuples[k];
+          let pixel_needs = !tile_independent || independent || all_stoch || ml_light_is_stochastic(t, local_shadow_cnt);
+          if wg_stoch_cdf[k]>=0.0 && pixel_needs {
+            w=ml_pixel_ris_target(wg_stoch_tuples[k],world_pos,normal,has_distinct_coat_n,coat_n,refl_dir,want_spec_boost,independent);
           }
           weights[k]=w;
           max_pixel=max(max_pixel,w);
@@ -2077,7 +2134,7 @@ fn main(
             while bits!=0u {
               let bit=firstTrailingBit(bits);bits&=bits-1u;
               let t=local_light_all_tuple(word*32u+bit);
-              let w=ml_tickets(ml_light_stoch_tile_importance(t,tile_min,tile_max,tile_n_min,tile_n_max,all_stoch,local_shadow_cnt),max_weight,stoch_n);
+              let w=ml_tickets(ml_light_stoch_tile_importance(t,tile_min,tile_max,tile_n_min,tile_n_max,all_stoch,tile_independent,local_shadow_cnt),max_weight,stoch_n);
               if rem<w {st_tuple=t;st_inv_pdf=f32(tile_total)/f32(w);ris_found=true;break;}
               rem-=w;
             }
@@ -2086,6 +2143,9 @@ fn main(
       }
       let kind = st_tuple >> 24u;
       let slot = st_tuple & 0xffffffu;
+      // A mixed tile may sample an ordinary Rect on a pixel which already
+      // consumed it deterministically. Such a draw is exactly zero, not a redraw.
+      if ris_found && tile_independent && !independent && !all_stoch && !ml_light_is_stochastic(st_tuple, local_shadow_cnt) { ris_found=false; }
 
       var in_range = false;
       var casts_shadow = false;
@@ -2130,24 +2190,24 @@ fn main(
         var inc: GpuPrimitiveTypeTable;
         if (kind == 0u) {
           let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-          casts_shadow = (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u;
+          casts_shadow = (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u || (independent && (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u);
           light_shid = s.shadow_id;
           l_pos = s.position;
           smooth_punctual=s.quadratic_smooth>0.0;
-          l_rad=select(max(s.radius,0.02),s.radius,smooth_punctual);l_cutoff=s.distance;l_color_positive=any(s.color>vec3f(0.0));
+          l_rad=select(max(s.radius,0.02),s.radius,smooth_punctual||independent);l_cutoff=s.distance;l_color_positive=any(s.color>vec3f(0.0));
           inc = get_point_light_info(s, world_pos);
         } else {
           let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-          casts_shadow = (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u;
+          casts_shadow = (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u || (independent && (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u);
           light_shid = s.shadow_id;
           l_pos = s.position;
           smooth_punctual=s.quadratic_smooth>0.0;
-          l_rad=select(max(s.radius,0.02),s.radius,smooth_punctual);l_cutoff=s.distance;l_color_positive=any(s.color>vec3f(0.0));
+          l_rad=select(max(s.radius,0.02),s.radius,smooth_punctual||independent);l_cutoff=s.distance;l_color_positive=any(s.color>vec3f(0.0));
           inc = get_spot_light_info(s, world_pos);
         }
         in_range = (dot(normal, inc.direction) > 0.0 || (has_distinct_coat_n && dot(coat_n, inc.direction) > 0.0)) &&
           any(inc.color > vec3f(0.0));
-        if(smooth_punctual){
+        if(smooth_punctual||independent){
           let d=l_pos-world_pos;
           let maxUp=max(dot(d,normal)+l_rad,select(0.0,dot(d,coat_n)+l_rad,has_distinct_coat_n));
           in_range=l_color_positive && maxUp>0.0 && (!(l_cutoff>0.0 && l_cutoff<1e18)||length(d)-l_rad<l_cutoff);
@@ -2166,7 +2226,7 @@ fn main(
         let cwbvh_on = (ml_flags & ML_FLAG_CWBVH) != 0u;
         let local_vsm_on = (ml_flags & ML_FLAG_LOCAL_VSM) != 0u;
         let use_local_vsm =
-          receives_shadow && casts_shadow && kind != 2u && !smooth_punctual && local_vsm_on && light_shid < local_shadow_cnt;
+          receives_shadow && casts_shadow && kind != 2u && !smooth_punctual && !independent && local_vsm_on && light_shid < local_shadow_cnt;
         let want_cwbvh = receives_shadow && casts_shadow && !use_local_vsm && cwbvh_on;
 
         var trace_ray = false;
@@ -2185,7 +2245,7 @@ fn main(
           let curve_fac = clamp((1.0 - max(dot(surf_n, normal), 0.0)) * 20.0, 0.0, 1.0);
           let ray_orig = world_pos + surf_n * (flat_eps + curve_fac * max(0.012, view_depth * 0.0012));
           if (kind == 2u) {
-            if (is_glossy && spec_parity) {
+            if (is_glossy && spec_parity && !independent) {
               // M2 Unbiased 1-ray 2-strategy Balance-Heuristic MIS (GGX VNDF + Uniform Rect Area):
               // 3-tier deterministic p_vndf (0.875 for r<0.14, 0.75 for [0.14, 0.28), 0.50 for [0.28, 0.45))
               // matches exact GGX solid angle with zero LTC bias and skips ~50-75% of glossy rays!
@@ -2268,7 +2328,7 @@ fn main(
                 trace_ray = true;
               }
             }
-          } else if(smooth_punctual) {
+          } else if(smooth_punctual||independent) {
             let q=ee_sample_authored_sphere(world_pos,l_pos,l_rad,u2);
             if(q.valid){
               let to_q=q.position-ray_orig;let q_dist=length(to_q);
@@ -2773,9 +2833,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (use_fast_std) {
     var inc: GpuPrimitiveTypeTable;
     if (kind == 0u) {
-      inc = ml_authored_point_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s);
+      inc = ml_authored_point_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent);
     } else {
-      inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s);
+      inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent);
     }
     ml_eval_brdf_standard_fast(inc.direction, inc.color, inc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &ld, &ls);
   } else {
@@ -2783,9 +2843,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     canopy_atten = cl.canopy_atten;
     var inc: GpuPrimitiveTypeTable;
     if (kind == 0u) {
-      inc = ml_authored_point_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s);
+      inc = ml_authored_point_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent);
     } else {
-      inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s);
+      inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent);
     }
     ml_eval_brdf_direct(inc.direction, inc.color, inc.radius, cl, normal, view_dir, mat_diff, mat_f0, roughness, &ld, &ls);
   }`
@@ -2801,8 +2861,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         canopy_atten = cl.canopy_atten;
         ml_eval_rect_mis_spec_full(slot, cl, pixel, frame_idx, world_pos, rt2_px.y, normal, view_dir, mat_diff, mat_f0, roughness, &ls);
       }
-    } else if (is_traced_rect || ml_rect_needs_sample(slot)) {
-      let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u && !ml_rect_needs_sample(slot);
+    } else if (independent || is_traced_rect || ml_rect_needs_sample(slot)) {
+      let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u && !independent && !ml_rect_needs_sample(slot);
       if (use_fast_rect) {
         if (!revert_m2f_ml) {
           ml_eval_rect_area_brdf_fast(slot, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, want_d, want_s, &ld, &ls);
@@ -2842,8 +2902,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (kind == 2u) {
       if (use_mis_spec) {
         ml_eval_rect_mis_spec_fast(slot, pixel, frame_idx, world_pos, rt2_px.y, normal, view_dir, mat_f0, roughness, &ls);
-      } else if (is_traced_rect || ml_rect_needs_sample(slot)) {
-        let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u && !ml_rect_needs_sample(slot);
+      } else if (independent || is_traced_rect || ml_rect_needs_sample(slot)) {
+        let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u && !independent && !ml_rect_needs_sample(slot);
         if (!revert_m2f_ml) {
           ml_eval_rect_area_brdf_fast(slot, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, want_d, want_s, &ld, &ls);
         } else {
@@ -2860,9 +2920,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     } else {
       var inc: GpuPrimitiveTypeTable;
       if (kind == 0u) {
-        inc = ml_authored_point_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s);
+        inc = ml_authored_point_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent);
       } else {
-        inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s);
+        inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent);
       }
       ml_eval_brdf_standard_fast(inc.direction, inc.color, inc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &ld, &ls);
     }
@@ -2872,8 +2932,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (kind == 2u) {
       if (use_mis_spec) {
         ml_eval_rect_mis_spec_full(slot, cl, pixel, frame_idx, world_pos, rt2_px.y, normal, view_dir, mat_diff, mat_f0, roughness, &ls);
-      } else if (is_traced_rect || ml_rect_needs_sample(slot)) {
-        let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u && !ml_rect_needs_sample(slot);
+      } else if (independent || is_traced_rect || ml_rect_needs_sample(slot)) {
+        let revert_m2f_ml = (ml_params.flags_frame.y & ML_FLAG_REVERT_M2F_LOCAL) != 0u && !independent && !ml_rect_needs_sample(slot);
         if (!revert_m2f_ml) {
           ml_eval_rect_area_brdf_full(slot, cl, pixel, frame_idx, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, want_d, want_s, &ld, &ls);
         } else {
@@ -2890,9 +2950,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     } else {
       var inc: GpuPrimitiveTypeTable;
       if (kind == 0u) {
-        inc = ml_authored_point_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s);
+        inc = ml_authored_point_info(${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent);
       } else {
-        inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s);
+        inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent);
       }
       ml_eval_brdf_direct(inc.direction, inc.color, inc.radius, cl, normal, view_dir, mat_diff, mat_f0, roughness, &ld, &ls);
     }
@@ -2904,13 +2964,15 @@ fn ml_authored_sample_xi(pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool)->vec
  let px_visit=${compactSort ? "(frame_idx >> 2u)" : "(frame_idx >> 1u)"};
  return ml_stbn_3d(pixel,select(px_visit,px_visit>>1u,want_d!=want_s)).xy;
 }
-fn ml_authored_point_info(src:${POINT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool)->GpuPrimitiveTypeTable{
+fn ml_authored_point_info(src:${POINT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool,independent:bool)->GpuPrimitiveTypeTable{
+ if independent { return sample_finite_point_incident(src,pos,ml_authored_sample_xi(pixel,frame_idx,want_d,want_s)); }
  if(src.quadratic_smooth<=0.0){return get_point_light_info(src,pos);}
  let q=ee_sample_authored_sphere(pos,src.position,src.radius,ml_authored_sample_xi(pixel,frame_idx,want_d,want_s));var inc:GpuPrimitiveTypeTable;
  inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
  inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth);return inc;
 }
-fn ml_authored_spot_info(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool)->GpuPrimitiveTypeTable{
+fn ml_authored_spot_info(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool,independent:bool)->GpuPrimitiveTypeTable{
+ if independent { return sample_finite_spot_incident(src,pos,ml_authored_sample_xi(pixel,frame_idx,want_d,want_s)); }
  if(src.quadratic_smooth<=0.0){return get_spot_light_info(src,pos);}
  let q=ee_sample_authored_sphere(pos,src.position,src.radius,ml_authored_sample_xi(pixel,frame_idx,want_d,want_s));var inc:GpuPrimitiveTypeTable;
  inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
@@ -3189,7 +3251,7 @@ fn ml_eval_rect_area_brdf_full(
 ) {
   let src = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
   let rw = ml_rect_range_window(src.position, src.right_half, src.up_half, src.distance, world_pos);
-  if (rw <= 0.0) {
+  if (rw <= 0.0 && cl.independent_kind == 0u) {
     return;
   }
   let two_sided = (src.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
@@ -3209,6 +3271,13 @@ fn ml_eval_rect_area_brdf_full(
   let qy = f32(quad >> 1u);
   let su = ((qx + u2.x) * 0.5) * 2.0 - 1.0;
   let sv = ((qy + u2.y) * 0.5) * 2.0 - 1.0;
+  if cl.independent_kind != 0u {
+    let inc=authored_rect_sample_incident(&node,slot,src,world_pos,(vec2f(qx,qy)+u2)*0.5);
+    let response=authored_independent_directional(cl.independent_kind,mat_diff,mat_f0,roughness,normal,cl.independent_normal,view_dir,inc.direction);
+    if want_d { *diff_acc += inc.color*response.diffuse; }
+    if want_s { *spec_acc += inc.color*response.specular; }
+    return;
+  }
   let q_pt = src.position + src.right_half * su + src.up_half * sv;
   let to_q = q_pt - world_pos;
   let ray_dist = length(to_q);
@@ -3303,7 +3372,8 @@ ${entryHeader}
   let base_eon = select(closure_pool_eon_roughness(pixel), 0.0, (settings.source_payload.x & 256u) != 0u);
   let pixel_s1 = closure_pool_load_slab1(pixel);
   ${waveSpill ? "if !pixel_s1.valid { return; }" : ""}
-  let extended = deferred_local_requires_extended_from_s1(rt2_px.y, pixel_s1);
+  let independent = closure_slab1_independent_kind(pixel_s1) != 0u;
+  let extended = independent || deferred_local_requires_extended_from_s1(rt2_px.y, pixel_s1);
   var ld = vec3f(0.0);
   var ls = vec3f(0.0);
   var canopy_atten = 1.0;
