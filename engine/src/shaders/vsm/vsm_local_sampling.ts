@@ -122,7 +122,8 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
     geom_normal,
     near_p,
     far_p,
-    revert_m2_seam
+    revert_m2_seam,
+    false
   );
   if (tr_s.w == 0.0) {
     return horizon_vis;
@@ -155,7 +156,7 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
       revert_pcss_umbra
     );
     let contact_tol = world_texel * 2.0;
-    let d_center_blk = textureLoad(vsm_atlas_depth, vec2i(clamp(center_texel, slot_min, slot_max)), 0);
+    let d_center_blk = textureLoad(vsm_atlas_depth, local_vsm_depth_coord(origin, page_texel), 0);
     let center_occluded = d_center_blk > ref_depth;
 
     let blocker_taps = select(8u, 4u, revert_pcss_quality);
@@ -173,7 +174,7 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
       let off_world = length(off) * world_texel;
       let target_local = page_texel + off;
       if (all(target_local >= vec2f(0.5)) && all(target_local <= vec2f(page_size - 0.5))) {
-        let d_map = textureLoad(vsm_atlas_depth, vec2i(clamp(origin + target_local, slot_min, slot_max)), 0);
+        let d_map = textureLoad(vsm_atlas_depth, local_vsm_depth_coord(origin, target_local), 0);
         if (d_map > tap_ref) {
           let blk_lin = local_vsm_linearize_depth(d_map, near_p, far_p);
           let depth_gap = receiver_lin - blk_lin;
@@ -202,10 +203,11 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
           geom_normal,
           near_p,
           far_p,
-          revert_m2_seam
+          revert_m2_seam,
+          true
         );
         if (tr.w != 0.0) {
-          let coord = select(vec2i(tr.xy), vec2i(clamp(origin + target_local, slot_min, slot_max)), tr.w < 0.0);
+          let coord = select(vec2i(tr.xy), local_vsm_depth_coord(origin, target_local), tr.w < 0.0);
           let r_cmp = select(tr.z, tap_ref, tr.w < 0.0);
           let r_scale = select(tr.w, 1.0, tr.w < 0.0);
           let d_map = textureLoad(vsm_atlas_depth, coord, 0);
@@ -245,7 +247,7 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
           return 0.0;
         }
       } else if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
-        let d_center = textureLoad(vsm_atlas_depth, vec2i(clamp(center_texel, slot_min, slot_max)), 0);
+        let d_center = textureLoad(vsm_atlas_depth, local_vsm_depth_coord(origin, page_texel), 0);
         if (d_center > ref_depth) {
           return 0.0;
         }
@@ -287,7 +289,8 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
         geom_normal,
         near_p,
         far_p,
-        revert_m2_seam
+        revert_m2_seam,
+        false
       );
       if (tr.w == 0.0) {
         visibility += 1.0;
@@ -456,9 +459,20 @@ fn local_vsm_plane_tap_delta(ray_dir: vec3f, biased_delta: vec3f, geom_normal: v
   return ray_dir * t;
 }
 
+// A depth textureLoad addresses an integer texel. Clamp/truncate the local
+// coordinate before translating by the integer slot origin: an atlas-scale
+// f32 addition can round a value just below an integer onto its neighbour.
+// This keeps the same virtual blocker texel across physical slot relocation.
+fn local_vsm_depth_coord(origin: vec2f, page_local: vec2f) -> vec2i {
+  let border = f32(LOCAL_VSM_BORDER);
+  let local = clamp(page_local + vec2f(border), vec2f(0.5), vec2f(f32(LOCAL_VSM_SLOT_STRIDE) - 0.5));
+  return vec2i(origin) - vec2i(i32(LOCAL_VSM_BORDER)) + vec2i(local);
+}
+
 // Unified seamless cross-page + 90-degree cross-cube-face tap resolver (replaces duplicate PCF & blocker
 // helpers -> halves VGPR footprint and eliminates Turing local-memory register spill!).
 // Returns vec4f(atlas_texel.x, atlas_texel.y, adj_ref_depth, depth_ratio | 0=empty | -1=same_page_fallback).
+// For depth loads only, xy is the exact integer texel computed in the resolved page's local space.
 fn local_vsm_resolve_cross_tap(
   first_face: u32,
   face_count: u32,
@@ -474,7 +488,8 @@ fn local_vsm_resolve_cross_tap(
   geom_normal: vec3f,
   near_p: f32,
   far_p: f32,
-  revert_m2_seam: bool
+  revert_m2_seam: bool,
+  load_depth_texel: bool
 ) -> vec4f {
   let page_f = f32(LOCAL_VSM_PAGE_SIZE);
   let face_res = f32(axis_u) * page_f;
@@ -521,6 +536,9 @@ fn local_vsm_resolve_cross_tap(
     let n_origin = vec2f(nsx * stride + border_f, nsy * stride + border_f);
     let n_min = vec2f(nsx * stride + 0.5, nsy * stride + 0.5);
     let n_max = vec2f((nsx + 1.0) * stride - 0.5, (nsy + 1.0) * stride - 0.5);
+    if (load_depth_texel) {
+      return vec4f(vec2f(local_vsm_depth_coord(n_origin, n_local)), adj_ref, d_ratio);
+    }
     return vec4f(clamp(n_origin + n_local, n_min, n_max), adj_ref, d_ratio);
   }
   return vec4f(0.0, 0.0, 0.0, -1.0);
