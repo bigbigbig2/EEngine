@@ -3303,13 +3303,13 @@ fn deferred_upsample_half_gi(
           let vp_wn_l = clamp(1.0 - (abs(vbao_c_oct.x - vp_oct.x) + abs(vbao_c_oct.y - vp_oct.y)) * 1.35, 0.0, 1.0);
           let vp_wn = vp_wn_l * vp_wn_l;
           let vp_sw = exp(-(dx * dx + dy * dy) * 0.65);
-          let vp_rank = vp_sw * vp_wz * (vp_wn + 1.0e-4);
-          if (vp_wz > 0.0 && vp_rank > vbao_best_w) {
-            vbao_best_w = vp_rank;
-            vbao_best_pkt = vp;
-          }
-          if (vp_wz > 0.0 && vp_wn_l > 0.0) {
-            let vp_w = vp_sw * vp_wz * vp_wn;
+          // The bent and fallback packet must be a member of the very same supported AO taps.
+          let vp_w = vp_sw * vp_wz * vp_wn;
+          if (vp_w > 0.0) {
+            if (vp_w > vbao_best_w) {
+              vbao_best_w = vp_w;
+              vbao_best_pkt = vp;
+            }
             acc_vbao += unpack4x8unorm(vp.x).xyz * vp_w;
             vbao_wsum += vp_w;
           }
@@ -3439,7 +3439,7 @@ fn deferred_upsample_half_gi(
       out.bent_packed = select(0xffffffffu, vbao_best_pkt.y & 0xffffu, vbao_best_w > 0.0);
       out.vbao_packed0 = select(
         select(0x00ffffffu, vbao_best_pkt.x & 0x00ffffffu, vbao_best_w > 0.0),
-        pack4x8unorm(vec4f(acc_vbao * (1.0 / vbao_wsum), 0.0)),
+        pack4x8unorm(vec4f(acc_vbao * (1.0 / max(vbao_wsum, 1.0e-4)), 0.0)),
         vbao_wsum > 1.0e-4
       );
     } else {
@@ -3449,7 +3449,7 @@ fn deferred_upsample_half_gi(
       out.bent_packed = select(0xffffffffu, bvp.y & 0xffffu, bvp_ok);
       out.vbao_packed0 = select(
         select(0x00ffffffu, bvp.x & 0x00ffffffu, bvp_ok),
-        pack4x8unorm(vec4f(acc_vbao * (1.0 / vbao_wsum), 0.0)),
+        pack4x8unorm(vec4f(acc_vbao * (1.0 / max(vbao_wsum, 1.0e-4)), 0.0)),
         vbao_wsum > 1.0e-4
       );
     }`
@@ -3470,7 +3470,7 @@ fn deferred_upsample_half_gi(
       out.bent_packed = select(0xffffffffu, vbao_best_pkt.y & 0xffffu, vbao_best_w > 0.0);
       out.vbao_packed0 = select(
         select(0x00ffffffu, vbao_best_pkt.x & 0x00ffffffu, vbao_best_w > 0.0),
-        pack4x8unorm(vec4f(acc_vbao * (1.0 / vbao_wsum), 0.0)),
+        pack4x8unorm(vec4f(acc_vbao * (1.0 / max(vbao_wsum, 1.0e-4)), 0.0)),
         vbao_wsum > 1.0e-4
       );
     } else {
@@ -3582,13 +3582,13 @@ fn deferred_upsample_half_gi(
       let lvp_ok = lvp_z > 1.0e-4 && abs(lvp_z - view_depth) <= vbao_z_tol * 2.0 && lvp_n_ok;
       out.vbao_packed0 = select(
         select(0x00ffffffu, lvp.x & 0x00ffffffu, lvp_ok),
-        select(select(0x00ffffffu, vbao_best_pkt.x & 0x00ffffffu, vbao_best_w > 0.0), pack4x8unorm(vec4f(acc_vbao * (1.0 / vbao_wsum), 0.0)), vbao_wsum > 1.0e-4),
-        !revert_vbao && vbao_best_w > 0.0
+        select(select(0x00ffffffu, vbao_best_pkt.x & 0x00ffffffu, vbao_best_w > 0.0), pack4x8unorm(vec4f(acc_vbao * (1.0 / max(vbao_wsum, 1.0e-4)), 0.0)), vbao_wsum > 1.0e-4),
+        !revert_vbao
       );
       out.bent_packed = select(
         select(0xffffffffu, lvp.y & 0xffffu, lvp_ok),
-        vbao_best_pkt.y & 0xffffu,
-        !revert_vbao && vbao_best_w > 0.0
+        select(0xffffffffu, vbao_best_pkt.y & 0xffffu, vbao_best_w > 0.0),
+        !revert_vbao
       );`
           : ""
       }${T(`
@@ -3603,8 +3603,13 @@ fn deferred_upsample_half_gi(
   out.probe_near_vis = 1.0;${
     hasAo
       ? `
-  out.vbao_packed0 = 0x00ffffffu;
-  out.bent_packed = 0xffffffffu;`
+  // AO's physical receiver support is independent of whether the GI product was resolved.
+  // Use the already validated taps; absent support remains neutral, never borrow a GI winner.
+  out.vbao_packed0 = select(0x00ffffffu,
+    select(select(0x00ffffffu, vbao_best_pkt.x & 0x00ffffffu, vbao_best_w > 0.0),
+      pack4x8unorm(vec4f(acc_vbao * (1.0 / max(vbao_wsum, 1.0e-4)), 0.0)), vbao_wsum > 1.0e-4),
+    !revert_vbao);
+  out.bent_packed = select(0xffffffffu, vbao_best_pkt.y & 0xffffu, !revert_vbao && vbao_best_w > 0.0);`
       : ""
   }${T(`
   out.env_diff = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
@@ -3988,7 +3993,10 @@ fn main(
           hasAo && !sunShadows
             ? `let sun_vp = wg_vbao_half[((local_id.y >> 1u) + 1u) * 6u + ((local_id.x >> 1u) + 1u)];
         let sun_vp_z = unpack2x16float(sun_vp.y).y;
-        let sun_vp_ok = sun_vp_z > 1.0e-4 && abs(sun_vp_z - view_depth) <= max(0.08, 0.06 * view_depth);
+        let sun_vp_oct = (vec2f(f32((sun_vp.x >> 24u) & 15u), f32((sun_vp.x >> 28u) & 15u)) - vec2f(7.0)) * (1.0 / 7.0);
+        let sun_c_oct = deferred_oct_encode(normal);
+        let sun_vp_n = max(0.0, 1.0 - (abs(sun_c_oct.x - sun_vp_oct.x) + abs(sun_c_oct.y - sun_vp_oct.y)) * 1.35);
+        let sun_vp_ok = sun_vp_z > 1.0e-4 && abs(sun_vp_z - view_depth) <= max(0.08, 0.06 * view_depth) && sun_vp_n > 0.0;
         let scr_micro = deferred_micro_aperture(dot(select(normal, vbao_unpack_oct8(sun_vp.y & 0xffffu), sun_vp_ok), sun_dir), select(1.0, unpack4x8unorm(sun_vp.x).x, sun_vp_ok));`
             : `let scr_micro = 1.0;`
         }

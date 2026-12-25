@@ -915,13 +915,14 @@ fn vbao_upsample_half(
       let d_oct = abs(c_oct.x - ho.x) + abs(c_oct.y - ho.y);
       let wn_l = clamp(1.0 - d_oct * 1.35, 0.0, 1.0);
       let wn = wn_l * wn_l;
-      let bw = wx * wy * wz * (wn + 1.0e-4);
-      if (wz > 0.0 && bw > best_w) {
-        best_w = bw;
-        best_pkt = pkt;
-      }
-      if (wz > 0.0 && wn_l > 0.0) {
-        let w = wx * wy * wz * wn;
+      // Scalar and bent-normal winner must share the same actual bilateral support.
+      // A zero-normal or zero-spatial weight is not a receiver, even at equal depth.
+      let w = wx * wy * wz * wn;
+      if (w > 0.0) {
+        if (w > best_w) {
+          best_w = w;
+          best_pkt = pkt;
+        }
         acc_v += unpack4x8unorm(pkt.x).xyz * w;
         acc_w += w;
       }
