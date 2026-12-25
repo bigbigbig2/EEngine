@@ -124,6 +124,8 @@ export interface HybridReflectionsResolvedProduct {
   /** Actual route of the encoded product, not a requested or cached pipeline. */
   readonly opticalWorldRoute?: "cwbvh" | "sdf" | "screen";
   readonly opticalSurfaceCache?: boolean;
+  readonly opticalCore8Required?: boolean;
+  readonly opticalSurfaceCacheRequired?: boolean;
 }
 
 export interface HybridReflectionsFrameInput {
@@ -1236,9 +1238,10 @@ export class HybridReflectionsRuntime {
         "atrous3"
       ];
       const backgroundStages: Stage[] = hasCoat ? ["secAtrous1", "secAtrous2", "secAtrous3"] : [];
+      const demandedWorldStages: Stage[] = [];
       if (hasCwbvh) {
         requiredStages.push("traceCwbvh8", shadeCwbvhStageFor(profile, hasSurfaceCache));
-        backgroundStages.push(
+        demandedWorldStages.push(
           `resolveAttrs${bankCount}` as Stage,
           "directEval",
           shadowStage,
@@ -1250,12 +1253,17 @@ export class HybridReflectionsRuntime {
           requiredStages.push("traceSdf");
         }
       }
-      for (const stage of backgroundStages) {
-        void this.compileStage(stage, PipelineCompilationPriority.Background).catch(() => undefined);
-      }
       pending = Promise.all(
         requiredStages.map((stage) => this.compileStage(stage, PipelineCompilationPriority.Normal))
       ).then(() => undefined);
+      // Schedule only the selected world pipeline family after display-critical stages.
+      // Actual required world work is not optional background, but need not delay first display.
+      for (const stage of demandedWorldStages) {
+        void this.compileStage(stage, PipelineCompilationPriority.Normal).catch(() => undefined);
+      }
+      for (const stage of backgroundStages) {
+        void this.compileStage(stage, PipelineCompilationPriority.Background).catch(() => undefined);
+      }
       this.opticalPreparation.set(prepKey, pending);
       void pending.catch(() => {
         if (this.opticalPreparation.get(prepKey) === pending) {
@@ -2760,7 +2768,9 @@ export class HybridReflectionsRuntime {
       compositeDiagnosticBits: pending.compositeDiagnosticBits,
       frameTag: pending.frameTag,
       opticalWorldRoute: route.cwbvh ? "cwbvh" : route.sdf ? "sdf" : "screen",
-      opticalSurfaceCache: useSurfaceCache
+      opticalSurfaceCache: useSurfaceCache,
+      opticalCore8Required: this.device.limits.maxStorageBuffersPerShaderStage >= 15,
+      opticalSurfaceCacheRequired: expectSurfaceCache
     };
   }
 
