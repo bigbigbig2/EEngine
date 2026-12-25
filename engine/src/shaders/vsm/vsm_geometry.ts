@@ -119,6 +119,24 @@ struct VsmGeometryConstants {
 /** Shared page projection and conservative triangle/page test. Z is left to
  * hardware primitive clipping, including triangles crossing the depth range. */
 export const VSM_TRIANGLE_PAGE_MATH_WGSL = /* wgsl */ `
+// Identical original-triangle depth evaluator for SW and HW. Coverage remains
+// independently rasterized; depth never includes the physical atlas origin.
+struct VsmCanonicalDepthPlane { anchor: vec4f, slope: vec2f, }
+fn vsm_canonical_depth_plane(a: vec3f, b: vec3f, c: vec3f) -> VsmCanonicalDepthPlane {
+  let ab = b - a;
+  let ac = c - a;
+  let determinant = ab.x * ac.y - ab.y * ac.x;
+  if !(abs(determinant) > 0.0 && abs(determinant) <= 3.402823e38) {
+    return VsmCanonicalDepthPlane(vec4f(0.0), vec2f(0.0));
+  }
+  let slope = vec2f(ab.z * ac.y - ac.z * ab.y, ab.x * ac.z - ac.x * ab.z) / determinant;
+  let valid = all(abs(slope) <= vec2f(3.402823e38));
+  return VsmCanonicalDepthPlane(vec4f(a, f32(valid)), slope);
+}
+fn vsm_canonical_depth_at(anchor: vec4f, slope: vec2f, center: vec2f) -> f32 {
+  let d = center - anchor.xy;
+  return fma(slope.y, d.y, fma(slope.x, d.x, anchor.z));
+}
 fn vsm_page_rect(page: VsmPageWork) -> vec4f {
   let gutter = page.cell * f32(constants.dimensions.z) / f32(constants.dimensions.y);
   return vec4f(vec2f(page.world) * page.cell - vec2f(gutter),
@@ -463,9 +481,12 @@ fn vsm_sw_raster_triangle(
   let pitch_u = settings.source.z;
   let pitch_i = i32(pitch_u);
   let world_f = vec2f(page.world);
-  var p0 = (a_xy / page.cell - world_f) * page_size + vec2f(border);
-  var p1 = (b_xy / page.cell - world_f) * page_size + vec2f(border);
-  var p2 = (c_xy / page.cell - world_f) * page_size + vec2f(border);
+  let local0 = (a_xy / page.cell - world_f) * page_size;
+  let local1 = (b_xy / page.cell - world_f) * page_size;
+  let local2 = (c_xy / page.cell - world_f) * page_size;
+  var p0 = local0 + vec2f(border);
+  var p1 = local1 + vec2f(border);
+  var p2 = local2 + vec2f(border);
   let raw_min = min(p0, min(p1, p2));
   let raw_max = max(p0, max(p1, p2));
   let span = raw_max - raw_min;
@@ -473,9 +494,10 @@ fn vsm_sw_raster_triangle(
   if (max(span.x, span.y) > ${VSM_SW_RASTER_MAX_SPAN_TEXELS}.0) {
     return false;
   }
-  var z0 = z_tri.x;
-  var z1 = z_tri.y;
-  var z2 = z_tri.z;
+  let z0 = z_tri.x;
+  let z1 = z_tri.y;
+  let z2 = z_tri.z;
+  let depth_plane = vsm_canonical_depth_plane(vec3f(local0, z0), vec3f(local1, z1), vec3f(local2, z2));
   if (max(z0, max(z1, z2)) <= 0.0 || min(z0, min(z1, z2)) > 1.0) {
     return true;
   }
@@ -488,9 +510,6 @@ fn vsm_sw_raster_triangle(
     let tmp_p = p1;
     p1 = p2;
     p2 = tmp_p;
-    let tmp_z = z1;
-    z1 = z2;
-    z2 = tmp_z;
     det_fb = -det_fb;
     swapped_12 = !swapped_12;
   }
@@ -529,15 +548,7 @@ fn vsm_sw_raster_triangle(
   var row_e2 = (start_q.x - q0.x) * d2.y - (start_q.y - q0.y) * d2.x + bias2;
   let step_x = vec3i(d0.y * 256, d1.y * 256, d2.y * 256);
   let step_y = vec3i(-d0.x * 256, -d1.x * 256, -d2.x * 256);
-  let inv_det = 1.0 / det_fb;
   let inv_area2 = 1.0 / f32(area2);
-  let u1 = p1 - p0;
-  let u2 = p2 - p0;
-  let dz1 = z1 - z0;
-  let dz2 = z2 - z0;
-  let dz_dx = (dz1 * u2.y - dz2 * u1.y) * inv_det;
-  let dz_dy = (u1.x * dz2 - u2.x * dz1) * inv_det;
-  var row_z = z0 + dz_dx * (f32(min_x) + 0.5 - p0.x) + dz_dy * (f32(min_y) + 0.5 - p0.y);
   let layer_base = select(0u, settings.source.w, is_dynamic_layer);
   let page_base = layer_base + page_index * settings.source.y;
   let use_omm = omm_base_word != 0xffffffffu;
@@ -546,11 +557,11 @@ fn vsm_sw_raster_triangle(
     var e0 = row_e0;
     var e1 = row_e1;
     var e2 = row_e2;
-    var z = row_z;
     let row_offset = page_base + u32(y) * pitch_u;
     for (var x = min_x; x <= max_x; x++) {
       if ((e0 | e1 | e2) >= 0) {
-        if (z > 0.0 && z <= 1.0) {
+        let z = vsm_canonical_depth_at(depth_plane.anchor, depth_plane.slope, vec2f(f32(x), f32(y)) + vec2f(0.5 - border));
+        if (depth_plane.anchor.w != 0.0 && z > 0.0 && z <= 1.0) {
           var write_texel = true;
           if (use_omm) {
             let bu_raw = clamp(f32(e1) * inv_area2, 0.0, 1.0);
@@ -577,12 +588,10 @@ fn vsm_sw_raster_triangle(
       e0 += step_x.x;
       e1 += step_x.y;
       e2 += step_x.z;
-      z += dz_dx;
     }
     row_e0 += step_y.x;
     row_e1 += step_y.y;
     row_e2 += step_y.z;
-    row_z += dz_dy;
   }
   return !any_unknown;
 }

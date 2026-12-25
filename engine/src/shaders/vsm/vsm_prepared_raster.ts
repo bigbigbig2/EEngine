@@ -220,6 +220,7 @@ export function vsmPreparedRasterShader(
       })()
     : "";
   const g0FragVis = program && !fastInterpolated ? 3 : 1;
+  const depthVaryings = "@location(7) @interpolate(flat, first) depth_anchor: vec4f, @location(8) @interpolate(flat, first) depth_slope_origin: vec4f,";
   const source = /* wgsl */ `${clipDistances ? "enable clip_distances;" : ""}
 ${vsmGeometryWgsl(attributes.vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
@@ -289,8 +290,30 @@ fn vsm_resolve_incidence(instance: u32, state: vec4u) -> VsmTrianglePage {
   let ids = vsm_triangle_ids(source_range.meshlet, triangle);
   return VsmTrianglePage(source_range.meshlet, ids.x | (ids.y << 8u) | (ids.z << 16u), page);
 }
+// Depth uses the original triangle, independent of physical atlas placement.
+fn vsm_depth_local(light: vec3f, page: VsmPageWork) -> vec3f {
+  return vec3f((light.xy / page.cell - vec2f(page.world)) * f32(constants.dimensions.y),
+    (constants.depth_range.y - light.z) * constants.depth_range.z);
+}
+fn vsm_depth_origin(page: VsmPageWork, composite: bool) -> vec2u {
+  let pitch = constants.dimensions.y + constants.dimensions.z * 2u;
+  let axis = max(1u, constants.dimensions.w / pitch);
+  let comp_p1 = page.flags >> 16u;
+  if composite && comp_p1 != 0u {
+    let cs = comp_p1 - 1u;
+    return vec2u(cs % axis, cs / axis) * pitch + vec2u(constants.dimensions.z);
+  }
+  return vec2u(page.atlas_origin & 65535u, page.atlas_origin >> 16u);
+}
+fn vsm_fragment_depth(position: vec4f, anchor: vec4f, slope_origin: vec4f) -> f32 {
+  let local_center = vec2f(vec2i(position.xy) - vec2i(slope_origin.zw)) + vec2f(0.5);
+  let z = vsm_canonical_depth_at(anchor, slope_origin.xy, local_center);
+  if anchor.w == 0.0 || !(z > 0.0 && z <= 1.0) { discard; }
+  return z;
+}
 struct Vertex {
   @builtin(position) position: vec4f,
+  ${depthVaryings}
   ${clipDistances ? "@builtin(clip_distances) planes: array<f32, 4>," : ""}
   ${program === null ? "" : fastInterpolated ? fastVaryingDecls : "@location(0) @interpolate(flat) record: vec3u,"}
 }
@@ -322,12 +345,25 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32, @builtin(instanc
   let light = a * (1.0 - bary.x - bary.y) + b * bary.x + c * bary.y;`}
   let use_composite = constants.wpo_params.z != 0.0 && route.x >= u32(constants.wpo_params.w);
   output.position = vsm_atlas_position_slot(light, page, use_composite);
+  if vertex % 3u == 0u {
+    // Every generated fan uses the ORIGINAL triangle plane.
+    ${clipDistances ? "let a = light; let b = vsm_light_vertex(record.meshlet, ids.y); let c = vsm_light_vertex(record.meshlet, ids.z);" : ""}
+    let plane = vsm_canonical_depth_plane(vsm_depth_local(a, page), vsm_depth_local(b, page), vsm_depth_local(c, page));
+    output.depth_anchor = plane.anchor;
+    output.depth_slope_origin = vec4f(plane.slope, vec2f(vsm_depth_origin(page, use_composite)));
+  }
   ${program === null ? "" : fastInterpolated ? fastVertexEmit : "output.record = vec3u(record.meshlet, record.triangle, record.page);"}
   return output;
 }
 ${
   program === null
-    ? ""
+    ? `
+struct Fragment { @builtin(position) position: vec4f, ${depthVaryings} }
+@fragment
+fn native_visibility_fragment(fragment: Fragment) -> @builtin(frag_depth) f32 {
+  return vsm_fragment_depth(fragment.position, fragment.depth_anchor, fragment.depth_slope_origin);
+}
+`
     : fastInterpolated
       ? `
 @group(1) @binding(0) var<storage, read> material_constants: array<f32>;
@@ -340,10 +376,11 @@ ${program.source.replaceAll("@group(3)", "@group(2)")}
 ${nativeCoverageEvaluationWgsl(program, hashed)}
 struct Fragment {
   @builtin(position) position: vec4f,
+  ${depthVaryings}
   ${fastVaryingDecls}
 }
 @fragment
-fn native_visibility_fragment(fragment: Fragment${rayFront?", @builtin(front_facing) front_facing: bool":""}) {
+fn native_visibility_fragment(fragment: Fragment${rayFront?", @builtin(front_facing) front_facing: bool":""}) -> @builtin(frag_depth) f32 {
   let entry = directory[fragment.material];
   var inputs: NativeMaterialInputs;
   ${inputs}
@@ -355,6 +392,7 @@ fn native_visibility_fragment(fragment: Fragment${rayFront?", @builtin(front_fac
   if alpha < threshold { discard; }`
       : "if alpha < native_coverage_cutoff(entry.x) { discard; }"
   }
+  return vsm_fragment_depth(fragment.position, fragment.depth_anchor, fragment.depth_slope_origin);
 }
 `
       : `
@@ -390,19 +428,16 @@ fn vsm_resident_attribute(meshlet: u32, vertex: u32, slot: u32) -> vec4f {
   ${attributes.object < 0 ? "" : `if (slot == ${attributes.object}u) { return vec4f(resident_position(cluster, vertex), f32(alpha_hash_instance_seed(header.instance_slot, source_instances[header.instance_slot].instance_lifetime_generation))); }`}
   return vec4f(0.0);
 }
-struct Fragment { @builtin(position) position: vec4f, @location(0) @interpolate(flat) record: vec3u, }
+struct Fragment { @builtin(position) position: vec4f, @location(0) @interpolate(flat) record: vec3u, ${depthVaryings} }
 @fragment
-fn native_visibility_fragment(fragment: Fragment${rayFront?", @builtin(front_facing) front_facing: bool":""}) {
+fn native_visibility_fragment(fragment: Fragment${rayFront?", @builtin(front_facing) front_facing: bool":""}) -> @builtin(frag_depth) f32 {
   let record = VsmTrianglePage(fragment.record.x, fragment.record.y, fragment.record.z);
   let ids = vec3u(record.triangle & 255u, (record.triangle >> 8u) & 255u, (record.triangle >> 16u) & 255u);
   let page = allocation.records[record.page];
-  let use_composite = constants.wpo_params.z != 0.0 && route.x >= u32(constants.wpo_params.w);
-  let a = vsm_atlas_position_slot(vsm_light_vertex(record.meshlet, ids.x), page, use_composite);
-  let b = vsm_atlas_position_slot(vsm_light_vertex(record.meshlet, ids.y), page, use_composite);
-  let c = vsm_atlas_position_slot(vsm_light_vertex(record.meshlet, ids.z), page, use_composite);
-  let extent_x = f32(constants.dimensions.w);
-  let extent_y = f32(select(constants.dimensions.w, constants.control.z, constants.control.z != 0u));
-  let p = vec2f(fragment.position.x / extent_x * 2.0 - 1.0, 1.0 - fragment.position.y / extent_y * 2.0);
+  let a = vsm_depth_local(vsm_light_vertex(record.meshlet, ids.x), page);
+  let b = vsm_depth_local(vsm_light_vertex(record.meshlet, ids.y), page);
+  let c = vsm_depth_local(vsm_light_vertex(record.meshlet, ids.z), page);
+  let p = vec2f(vec2i(fragment.position.xy) - vec2i(fragment.depth_slope_origin.zw)) + vec2f(0.5);
   let ab = b.xy - a.xy;
   let ac = c.xy - a.xy;
   let ap = p - a.xy;
@@ -462,6 +497,7 @@ fn native_visibility_fragment(fragment: Fragment${rayFront?", @builtin(front_fac
   if alpha < threshold { discard; }`
       : "if alpha < native_coverage_cutoff(entry.x) { discard; }"
   }
+  return vsm_fragment_depth(fragment.position, fragment.depth_anchor, fragment.depth_slope_origin);
 }
 `
 }

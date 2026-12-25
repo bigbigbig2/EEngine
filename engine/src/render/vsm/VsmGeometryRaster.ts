@@ -192,15 +192,7 @@ export function vsmGeometryProfile(
           label: `VSM/prepared triangle-page raster${windEnabled ? "/wind" : ""}`,
           layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
           vertex: { module: { code: shader.source }, entryPoint: shader.vertexEntryPoint },
-          ...(route.program
-            ? {
-                fragment: {
-                  module: { code: shader.source },
-                  entryPoint: shader.fragmentEntryPoint,
-                  targets: []
-                }
-              }
-            : {}),
+          fragment: { module: { code: shader.source }, entryPoint: shader.fragmentEntryPoint, targets: [] },
           primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
           depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
         })
