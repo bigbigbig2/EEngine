@@ -4,6 +4,37 @@
  * current sample consumer; input publication cannot silently discard it.
  */
 import type { Light } from "./Light.js";
+import { AUTHORED_SKY_WORDS } from "../material/InternalAuthoredDirectionalSky.js";
+
+import type { AuthoredDirectionalSky } from "../material/InternalAuthoredDirectionalSky.js";
+
+/** A real rectangular component of an authored emitting geometry. The
+ * associated light is only its existing area proposal, never a constant
+ * replacement for the source's varying directional radiance. */
+export interface AuthoredDirectionalEmitter {
+  readonly profile:AuthoredDirectionalSky;
+  readonly geometryIdentity:string;
+  readonly corners:readonly (readonly [number,number,number])[];
+  readonly authoredNormal:readonly [number,number,number];
+}
+const directionalByLight = new WeakMap<Light,AuthoredDirectionalEmitter>();
+export const internalAuthoredDirectionalEmitter=(light:Light):AuthoredDirectionalEmitter|undefined=>directionalByLight.get(light);
+export function setInternalAuthoredDirectionalEmitter(light:Light, emitter:AuthoredDirectionalEmitter):void{
+  if(!emitter.geometryIdentity || emitter.corners.length!==4 || emitter.corners.some(v=>v.length!==3||v.some(x=>!Number.isFinite(x))) ||
+    emitter.authoredNormal.length!==3 || !emitter.authoredNormal.every(Number.isFinite) || Math.abs(Math.hypot(...emitter.authoredNormal)-1)>1e-5 ||
+    emitter.profile.words.length!==AUTHORED_SKY_WORDS) throw new RangeError("Invalid actual rectangular emitter identity");
+  directionalByLight.set(light,Object.freeze({...emitter,corners:Object.freeze(emitter.corners.map(v=>Object.freeze([...v]) as readonly [number,number,number])),authoredNormal:Object.freeze([...emitter.authoredNormal]) as readonly [number,number,number]}));
+  light.notifyChanged();
+}
+export function assertAuthoredRectGeometry(light:Light,position:ArrayLike<number>,direction:ArrayLike<number>,right:ArrayLike<number>,up:ArrayLike<number>):void{
+  const emitter=internalAuthoredDirectionalEmitter(light);
+  if(!emitter)return;
+  const extent=Math.max(Math.hypot(...Array.from(right)),Math.hypot(...Array.from(up)),1e-4),tol=2e-5*extent;
+  const actual=[[-1,-1],[-1,1],[1,-1],[1,1]].map(([u,v])=>[0,1,2].map(i=>position[i]!+u!*right[i]!+v!*up[i]!));
+  const dist=(a:ArrayLike<number>,b:ArrayLike<number>)=>Math.hypot(a[0]!-b[0]!,a[1]!-b[1]!,a[2]!-b[2]!);
+  if(emitter.corners.some(c=>!actual.some(p=>dist(c,p)<=tol))||actual.some(p=>!emitter.corners.some(c=>dist(c,p)<=tol))||
+      dist(direction,emitter.authoredNormal.map(x=>-x))>1e-5)throw new Error("AUTHORED_EMITTER_GEOMETRY_MISMATCH: "+emitter.geometryIdentity);
+}
 
 export interface QuadraticSmoothProfile {
   readonly kind: "quadratic-smooth";
@@ -32,6 +63,8 @@ export function setInternalLightRadiometry(light: Light, profile?: QuadraticSmoo
 
 export function copyInternalLightRadiometry(target: Light, source: Light): void {
   const smooth = internalQuadraticSmooth(source);
+  const directional=directionalByLight.get(source);
+  if(directional)directionalByLight.set(target,directional);else directionalByLight.delete(target);
   if (smooth === 0) smoothByLight.delete(target);
   else smoothByLight.set(target, smooth);
 }

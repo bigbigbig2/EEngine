@@ -104,15 +104,16 @@ async function readHdrRois(device,tex){
   const result={size:[tex.width,tex.height],through:roi(53,48),reverse:roi(94,48),hidden:roi(72,48)};b.unmap();b.destroy();return result;
 }
 function close(a,b,t,msg){assert.ok(Math.abs(a-b)<t,msg+": "+a+" / "+b);}
-export async function runR030DirectionalMaterialGpu({materialFactory=portalMaterial,expectedEmission=expected,verifyPrimaryBack=rgb=>rgb[2]>.2&&rgb[2]>rgb[0]*2}={}){
+export async function runR030DirectionalMaterialGpu({materialFactory=portalMaterial,expectedEmission=expected,verifyPrimaryBack=rgb=>rgb[2]>.2&&rgb[2]>rgb[0]*2,setupScene,auditScene}={}){
   const renderer=new Renderer({imageTextureKernels:await evaluationImageKernels(),enableVsm:true,
     autoExposure:false,fixedExposure:1,globalIllumination:{enabled:true,profile:"performance"},
     ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false}});
   const allocations=[];let trace=null,target=null,latestHdr=null;const errors=[];
-  const oldEncode=NativeSurface.prototype.encode,oldResolve=NativeSurface.prototype.encodeDeferredResolve;let oldCreateTexture=null,device=null;
+  const oldEncode=NativeSurface.prototype.encode,oldResolve=NativeSurface.prototype.encodeDeferredResolve;let oldCreateTexture=null,oldCreateShaderModule=null,device=null;const shaderInfo=[];
   try{
     await renderer.initialize({context:new OffscreenCanvas(W,H).getContext("webgpu")});
     device=renderer.device;device.addEventListener("uncapturederror",e=>errors.push(e.error.message));
+    oldCreateShaderModule=device.createShaderModule;device.createShaderModule=function(desc){const module=oldCreateShaderModule.call(this,desc);shaderInfo.push(module.getCompilationInfo().then(info=>info.messages.filter(m=>m.type==="error").map(m=>({label:desc.label,message:m.message,line:m.lineNum,column:m.linePos}))));return module;};
     oldCreateTexture=device.createTexture;device.createTexture=function(desc){return oldCreateTexture.call(this,{...desc,usage:desc.usage|GPUTextureUsage.COPY_SRC});};
     NativeSurface.prototype.encode=function(encoder){if(this.preparedState?.hdr)latestHdr=this.preparedState.hdr;return oldEncode.call(this,encoder);};
     NativeSurface.prototype.encodeDeferredResolve=function(encoder,resolve){if(this.preparedState?.hdr)latestHdr=this.preparedState.hdr;return oldResolve.call(this,encoder,resolve);};
@@ -133,6 +134,7 @@ export async function runR030DirectionalMaterialGpu({materialFactory=portalMater
     const centerWitness=Mesh.from(plane("r030-hidden-camera-witness-geometry",false,.31),green);centerWitness.position.set(0,0,-1);scene.add(centerWitness);
     const camera=new PerspectiveCamera({aspect:W/H,fov:55,near:.1,far:60});camera.position.set(0,0,5);camera.lookAt({x:0,y:0,z:0});camera.update();
     const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
+    await setupScene?.({renderer,scene,device,window,reverse,hidden});
     await renderer.prepare(scene);
     let state=null,frames=0;const deadline=performance.now()+100000;
     while(performance.now()<deadline){
@@ -197,6 +199,7 @@ export async function runR030DirectionalMaterialGpu({materialFactory=portalMater
     const hiddenHit=rows[7];assert.equal(hiddenHit.status,1,"real noncamera must see camera-hidden emitter");assert.equal(hiddenHit.lightingValid,GI_SCENE_MATERIAL_STATUS.rayDependent);assert.equal(hiddenHit.front,false);assert.equal(hiddenHit.flags & GPU_INSTANCE_FLAGS.CastsShadow,0,"authored shadow invisibility preserved");
     const hideExpected=expectedEmission([0,0,1],[0,0,-1]);hideExpected.forEach((v,k)=>close(hiddenHit.emission[k],v,1e-4,"noncamera ray hidden emitter exact Le"));assert.equal(rows[8].status,0,"hidden emitter primary class must not make actual world front opaque");assert.ok(rows[3].emission[0]!==rows[4].emission[0],"different same-point direction must differ");assert.equal(errors.length,0,errors.join(";"));
     const cacheAudit=await auditBirthEntry(device,state,hits,products);
+    const authoredRectAudit=await auditScene?.({renderer,scene,device,rows,reqs,state});
     scene.remove(window);scene.remove(hidden);let baselineFrames=0;const primaryDeadline=performance.now()+25000;while(baselineFrames<8&&performance.now()<primaryDeadline){const serial=renderer.frame_count;while(renderer.frame_count===serial&&performance.now()<primaryDeadline){renderer.render(view);await new Promise(r=>setTimeout(r,4));}assert.ok(renderer.frame_count>serial,"actual removed-window frame submit");await device.queue.onSubmittedWorkDone();baselineFrames++;}assert.equal(baselineFrames,8);
     const primaryWithoutWindow=await readHdrRois(device,latestHdr);
     const before=primaryWithWindow.through.rgb709,after=primaryWithoutWindow.through.rgb709,back=primaryWithWindow.reverse.rgb709;
@@ -204,6 +207,7 @@ export async function runR030DirectionalMaterialGpu({materialFactory=portalMater
     assert.ok(before[0]>.8&&before[0]>before[2]*5,"actual front witness not visible "+JSON.stringify(primaryWithWindow));
     assert.ok(verifyPrimaryBack(back),"actual reverse directional radiance not visible "+JSON.stringify(primaryWithWindow));
     for(let k=0;k<3;k++)close(before[k],after[k],.025,"same actual primary front witness with/without window");
-    return {ok:true,frames,rows,cacheAudit,primaryWithWindow,primaryWithoutWindow,baselineFrames,worldSource:"Actual live GiSceneQuery/NativeMaterial/GiExactTrace, not an isolated shader or authored sky equivalence",gpuErrors:errors};
-  }finally{NativeSurface.prototype.encode=oldEncode;NativeSurface.prototype.encodeDeferredResolve=oldResolve;if(device&&oldCreateTexture)device.createTexture=oldCreateTexture;if(trace)await trace.retire();for(const b of allocations)b.destroy();target?.destroy();renderer.destroy();}
+    return {ok:true,frames,rows,cacheAudit,authoredRectAudit,primaryWithWindow,primaryWithoutWindow,baselineFrames,worldSource:"Actual live GiSceneQuery/NativeMaterial/GiExactTrace, not an isolated shader or authored sky equivalence",gpuErrors:errors};
+  }catch(error){const messages=(await Promise.all(shaderInfo)).flat();if(messages.length)throw new Error(String(error)+"\n"+JSON.stringify(messages),{cause:error});throw error;
+  }finally{if(device&&oldCreateShaderModule)device.createShaderModule=oldCreateShaderModule;NativeSurface.prototype.encode=oldEncode;NativeSurface.prototype.encodeDeferredResolve=oldResolve;if(device&&oldCreateTexture)device.createTexture=oldCreateTexture;if(trace)await trace.retire();for(const b of allocations)b.destroy();target?.destroy();renderer.destroy();}
 }

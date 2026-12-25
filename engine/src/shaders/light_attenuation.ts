@@ -1,9 +1,11 @@
+import { AUTHORED_SPHERE_SAMPLE_WGSL } from "./authored_sphere_sample.js";
+import { AUTHORED_SKY_WORDS, authoredDirectionalSkyWgsl } from "../material/InternalAuthoredDirectionalSky.js";
 /**
  * Local-light distance and cone attenuation, shared by direct lighting (LightDatabase incident chunk, ReSTIR DI)
  * and the GI surface cache's local-light gather (M1 R6, 2026-12-10). One copy, so the cache's E_loc can no longer
  * drift from what the screen shades for the same light.
  */
-export const LIGHT_ATTENUATION_WGSL = /* wgsl */ `
+export const LIGHT_ATTENUATION_WGSL = authoredDirectionalSkyWgsl("unused", true) + AUTHORED_SPHERE_SAMPLE_WGSL + /* wgsl */ `
 // Smooth is the authored Cycles Quadratic node law in square metres. Apply
 // it to the actual emitter sample distance, never an arbitrary center bound.
 fn light_quadratic_smooth_factor(sample_distance_squared: f32, smooth_m2: f32) -> f32 {
@@ -15,11 +17,34 @@ fn light_quadratic_smooth_factor(sample_distance_squared: f32, smooth_m2: f32) -
 // ordinal, limited by CPU packing to an exact integer. Zero tag bits mean
 // no profile load. Nonzero ordinals are written at the same gridData suffix.
 fn light_grid_quadratic_smooth(grid: ptr<storage, array<u32>, read>, type_tag: f32) -> f32 {
-    let profile_id = u32(type_tag) >> 2u;
+    let tag=u32(type_tag);
+    let profile_id=(tag & 0x7fffffu) >> 2u;
     if (profile_id == 0u) { return 0.0; }
+    if ((tag & 0x800000u) != 0u) { return bitcast<f32>((*grid)[arrayLength(grid)-profile_id+${AUTHORED_SKY_WORDS}u]); }
     return bitcast<f32>((*grid)[arrayLength(grid) - profile_id]);
 }
 
+fn light_grid_has_authored_sky(type_tag:f32)->bool{return (u32(type_tag)&0x800000u)!=0u;}
+fn light_grid_authored_sky_le(grid:ptr<storage,array<u32>,read>, type_tag:f32, wo:vec3f, emitter_direction:vec3f)->vec3f {
+    let offset=(u32(type_tag)&0x7fffffu)>>2u;
+    let base=arrayLength(grid)-offset;
+    return ee_authored_sky_le(grid,base,wo,-emitter_direction,select(1.0,0.0,dot(wo,emitter_direction)>0.0));
+}
+fn authored_sphere_sample_incident(s: EeAuthoredSphereSample, intensity:vec3f, radius:f32, cutoff:f32, smooth_factor:f32)->vec3f {
+    if (!s.valid) { return vec3f(0.0); }
+    var window=1.0;
+    if(cutoff>0.0 && cutoff<1e18){
+      let ratio=s.distance_sq/(cutoff*cutoff);
+      let w=max(0.0,1.0-ratio*ratio);
+      window=w*w;
+    }
+    let factor=light_quadratic_smooth_factor(s.distance_sq,smooth_factor)*window;
+    if(s.delta){return intensity*(factor/s.distance_sq);}
+    // Point intensity is radiant flux/(4*pi). A normalized Lambertian
+    // sphere has authored surface Le=I/(pi*r^2). Uniform solid-angle
+    // proposal returns that Le divided by its actual continuous PDF.
+    return intensity*(factor/(3.141592653589793*radius*radius*s.pdf_omega));
+}
 fn light_pow2(value: f32) -> f32 {
     return value * value;
 }

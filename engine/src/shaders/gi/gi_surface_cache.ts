@@ -3882,6 +3882,15 @@ fn gi_eval_local_light_irradiance(
   result.distance = 0.0;
   result.endBias = 0.0;
   let ltype = (u32(rec.posOrDirType.w) & 3u);
+
+  let authoredSmooth=light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w);
+  if(ltype<2u && authoredSmooth>0.0){
+    let q=ee_sample_authored_sphere(pos,rec.posOrDirType.xyz,max(rec.penumbraRadius.y,0.0),xi);
+    if(!q.valid){return result;}
+    var value=authored_sphere_sample_incident(q,rec.colorRange.xyz,max(rec.penumbraRadius.y,0.0),rec.colorRange.w,authoredSmooth)*max(dot(normal,q.direction),0.0);
+    if(ltype==1u){value*=light_get_spot_attenuation(rec.spotDirCone.w,rec.penumbraRadius.x,dot(-q.direction,rec.spotDirCone.xyz));}
+    result.irradiance=value;result.direction=q.direction;result.distance=sqrt(q.distance_sq);result.endBias=0.0;return result;
+  }
   if (ltype == 2u) {
     let toLight = normalize(rec.posOrDirType.xyz);
     let ndl = max(dot(normal, toLight), 0.0);
@@ -3941,6 +3950,10 @@ fn gi_eval_local_light_irradiance(
     let sides = select(1.0, 2.0, twoSided);
     let atten = (cosL * ndl * rangeWin * light_quadratic_smooth_factor(dist2, light_grid_quadratic_smooth(&gi_light_grid_data, rec.posOrDirType.w))) / (GI_SURFACE_CACHE_PI * sides * max(dist2, 0.04));
     result.irradiance = rec.colorRange.xyz * atten;
+    if (light_grid_has_authored_sky(rec.posOrDirType.w)) {
+      let le=light_grid_authored_sky_le(&gi_light_grid_data,rec.posOrDirType.w,-toLight,dir);
+      result.irradiance=le*(4.0*halfW*halfH*cosL*ndl*rangeWin*light_quadratic_smooth_factor(dist2,light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w))/dist2);
+    }
     result.direction = toLight;
     result.distance = dist;
     return result;

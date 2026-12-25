@@ -1,3 +1,4 @@
+import { AUTHORED_SKY_WORDS } from "../material/InternalAuthoredDirectionalSky.js";
 /**
  * LightDatabase：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
@@ -15,7 +16,7 @@ import { StructType } from "../core/WgslStruct.js";
 import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { DirectionalLight } from "../light/DirectionalLight.js";
 import type { Light } from "../light/Light.js";
-import { internalQuadraticSmooth, assertInternalLightRadiometryReady } from "../light/InternalLightRadiometry.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryReady, internalAuthoredDirectionalEmitter, assertAuthoredRectGeometry } from "../light/InternalLightRadiometry.js";
 import type { PointLight } from "../light/PointLight.js";
 import type { RectAreaLight } from "../light/RectAreaLight.js";
 import type { SpotLight } from "../light/SpotLight.js";
@@ -38,6 +39,7 @@ import { LIGHT_ATTENUATION_WGSL } from "../shaders/light_attenuation.js";
 export { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
 export const LIGHT_FLAG_CASTS_SHADOW = 1;
 export const LIGHT_FLAG_TWO_SIDED = 2;
+export const LIGHT_FLAG_AUTHORED_DIRECTIONAL = 4;
 
 export type DirectionalLightRecord = {
   direction: ArrayLike<number>;
@@ -156,7 +158,7 @@ export const LIGHT_INCIDENT_TYPE = StructType.from(
   "GpuPrimitiveTypeTable",
 ).pack();
 
-export const LIGHT_DATABASE_DEFINITION = GPUDatabaseDefinition.from({
+const BASE_LIGHT_SCHEMA = {
   light_point: POINT_LIGHT_RECORD_TYPE,
   light_directional: DIRECTIONAL_LIGHT_RECORD_TYPE,
   light_spot: SPOT_LIGHT_RECORD_TYPE,
@@ -164,7 +166,10 @@ export const LIGHT_DATABASE_DEFINITION = GPUDatabaseDefinition.from({
   shadow_point: WGSL_vec4f,
   shadow_spot: SHADOW_SPOT_RECORD_TYPE,
   shadow_directional: SHADOW_DIRECTIONAL_RECORD_TYPE,
-});
+};
+export const LIGHT_DATABASE_DEFINITION = GPUDatabaseDefinition.from(BASE_LIGHT_SCHEMA);
+const AUTHORED_LIGHT_DATABASE_DEFINITION=GPUDatabaseDefinition.from({...BASE_LIGHT_SCHEMA,light_rect_directional_profile:ArrayType.from(WGSL_f32,AUTHORED_SKY_WORDS)});
+const AUTHORED_LIGHT_DESCRIPTOR=AUTHORED_LIGHT_DATABASE_DEFINITION.get("light_rect_directional_profile")!;
 
 export const POINT_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_point")!;
 export const DIRECTIONAL_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_directional")!;
@@ -236,6 +241,20 @@ const lightIncidentChunk = CodeChunk.from(
   `
 ${LIGHT_ATTENUATION_WGSL}
 
+fn authored_rect_needs_sample(light:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref})->bool{
+    return (light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u)!=0u || light.quadratic_smooth>0.0;
+}
+fn authored_rect_le(database:ptr<storage,array<u32>,read>,slot:u32,light:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref},wo:vec3f)->vec3f{
+    if ((light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u)==0u) { return light.color; }
+    let lookup=${AUTHORED_LIGHT_DESCRIPTOR.page_lookup_address}u+slot/${AUTHORED_LIGHT_DESCRIPTOR.elements_per_page}u;
+    if(lookup>=arrayLength(database)){return vec3f(0.0);}
+    let page=(*database)[lookup];
+    if(page==0xffffffffu){return vec3f(0.0);}
+    let base=page+${AUTHORED_LIGHT_DESCRIPTOR.page_header_words}u+slot%${AUTHORED_LIGHT_DESCRIPTOR.elements_per_page}u*${AUTHORED_SKY_WORDS}u;
+    if(base+${AUTHORED_SKY_WORDS}u>arrayLength(database)){return vec3f(0.0);}
+    return ee_authored_sky_le(database,base,wo,-light.direction,select(1.0,0.0,dot(wo,light.direction)>0.0));
+}
+
 fn get_directional_light_info(light: ${DIRECTIONAL_LIGHT_RECORD_TYPE.wgsl_ref}) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     var incident: ${LIGHT_INCIDENT_TYPE.wgsl_ref};
     incident.color = light.color;
@@ -298,6 +317,35 @@ fn get_spot_light_info(
     return incident;
 }
 
+fn authored_rect_sample_incident(database:ptr<storage,array<u32>,read>,slot:u32,src:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
+ var result:${LIGHT_INCIDENT_TYPE.wgsl_ref};result.color=vec3f(0.0);result.direction=vec3f(0.0,1.0,0.0);result.radius=0.0;result.distance=0.0;
+ let q=src.position+src.right_half*(xi.x*2.0-1.0)+src.up_half*(xi.y*2.0-1.0);let delta=q-pos;let d2=dot(delta,delta);
+ if(d2<=1e-12){return result;}
+ let d=sqrt(d2);let wi=delta/d;let c=dot(-wi,src.direction);
+ let cosine=select(max(c,0.0),abs(c),(src.flags & ${LIGHT_FLAG_TWO_SIDED}u)!=0u);
+ if(cosine<=0.0){return result;}
+ let area=4.0*length(src.right_half)*length(src.up_half);
+ // Existing uniform area proposal, with physical source radiance on q.
+ let pdf=d2/max(area*cosine,1.0e-12);
+ var window=1.0;if(src.distance>0.0 && src.distance<1e18){
+  let ratio=d2/(src.distance*src.distance);let w=max(0.0,1.0-ratio*ratio);window=w*w;
+ }
+ result.direction=wi;result.distance=d;
+ result.color=authored_rect_le(database,slot,src,-wi)*(window*light_quadratic_smooth_factor(d2,src.quadratic_smooth)/pdf);
+ return result;
+}
+fn authored_point_sample_incident(src:${POINT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
+ if(src.quadratic_smooth<=0.0){return get_point_light_info(src,pos);}
+ let q=ee_sample_authored_sphere(pos,src.position,src.radius,xi);var inc:${LIGHT_INCIDENT_TYPE.wgsl_ref};
+ inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
+ inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth);return inc;
+}
+fn authored_spot_sample_incident(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
+ if(src.quadratic_smooth<=0.0){return get_spot_light_info(src,pos);}
+ let q=ee_sample_authored_sphere(pos,src.position,src.radius,xi);var inc:${LIGHT_INCIDENT_TYPE.wgsl_ref};
+ inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
+ inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth)*light_get_spot_attenuation(src.coneCos,src.penumbraCos,dot(-q.direction,src.direction));return inc;
+}
 fn get_directional_light_info_by_index(database: ptr<storage, array<u32>>, index: u32) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     let light = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(database, index);
     return get_directional_light_info(light);
@@ -632,7 +680,8 @@ export function packPointLightRecord(light: PointLight): PointLightRecord {
   pointPositionScratch[1] = world[13]!;
   pointPositionScratch[2] = world[14]!;
   writeLightColor(pointColorScratch, light);
-  const castsShadow = hasShadow(light);
+  const smooth=internalQuadraticSmooth(light);
+  const castsShadow = smooth>0?light.casts_shadow:hasShadow(light);
   return {
     position: pointPositionScratch,
     color: pointColorScratch,
@@ -640,8 +689,8 @@ export function packPointLightRecord(light: PointLight): PointLightRecord {
     radius: light.radius,
     flags: lightFlags(castsShadow),
     near_clip_distance: light.near_clip_distance,
-    shadow_id: castsShadow ? light._gpu_shadowmap_id : 0,
-    quadratic_smooth: internalQuadraticSmooth(light),
+    shadow_id: castsShadow && hasShadow(light) ? light._gpu_shadowmap_id : smooth>0?0xffffffff:0,
+    quadratic_smooth: smooth,
   };
 }
 
@@ -655,7 +704,8 @@ export function packSpotLightRecord(light: SpotLight): SpotLightRecord {
   spotDirectionScratch[1] = direction.y;
   spotDirectionScratch[2] = direction.z;
   writeLightColor(spotColorScratch, light);
-  const castsShadow = hasShadow(light);
+  const smooth=internalQuadraticSmooth(light);
+  const castsShadow = smooth>0?light.casts_shadow:hasShadow(light);
   return {
     position: spotPositionScratch,
     direction: spotDirectionScratch,
@@ -666,8 +716,8 @@ export function packSpotLightRecord(light: SpotLight): SpotLightRecord {
     penumbraCos: Math.cos(light.angle * (1 - light.penumbra)),
     flags: lightFlags(castsShadow),
     near_clip_distance: light.near_clip_distance,
-    shadow_id: castsShadow ? light._gpu_shadowmap_id : 0,
-    quadratic_smooth: internalQuadraticSmooth(light),
+    shadow_id: castsShadow && hasShadow(light) ? light._gpu_shadowmap_id : smooth>0?0xffffffff:0,
+    quadratic_smooth: smooth,
   };
 }
 
@@ -746,7 +796,12 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
   // Card H2 Pillar 2: RectAreaLight shadows bypass Local VSM (158 deg fake pinhole retired) and
   // route directly to Heitz GGX VNDF split-lobe MegaLightsV2 + inline Merged-CWBVH-8.
   const castsShadow = light.casts_shadow;
-  const flags = lightFlags(castsShadow) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0);
+  const authored=internalAuthoredDirectionalEmitter(light);
+  if(authored){
+    if(light.twoSided||!castsShadow||light.areaRole!=="direct")throw new Error("Authored directional rect needs the real one-sided sampled visibility route");
+    assertAuthoredRectGeometry(light,rectPositionScratch,rectDirectionScratch,rectRightHalfScratch,rectUpHalfScratch);
+  }
+  const flags = lightFlags(castsShadow) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0) | (authored ? LIGHT_FLAG_AUTHORED_DIRECTIONAL : 0);
   return {
     position: rectPositionScratch,
     direction: rectDirectionScratch,
@@ -809,6 +864,8 @@ export class GPULightCollection {
   private previousSpotCount = 0;
   private previousRectAreaCount = 0;
   private previousDirectionalCount = 0;
+  private authoredSlots = new Set<number>();
+  private readonly hasAuthoredProfileTable: boolean;
   private activeLocalIds: Uint32Array = new Uint32Array(0);
 
   /** Staged DB local-light tuples with positive packed radiance; zero-intensity lights and folded AmbientFill planes are skipped. */
@@ -823,9 +880,10 @@ export class GPULightCollection {
     }
     this.device = device;
     this.source = source;
+    this.hasAuthoredProfileTable=source.elements.some(light=>internalAuthoredDirectionalEmitter(light)!==undefined);
     this.database = new GPUDatabase({
       device,
-      definition: LIGHT_DATABASE_DEFINITION,
+      definition: this.hasAuthoredProfileTable?AUTHORED_LIGHT_DATABASE_DEFINITION:LIGHT_DATABASE_DEFINITION,
     });
     this.ambientFillBuffer = device.createBuffer({
       label: "Lights/AmbientFill uniform (272 B)",
@@ -907,6 +965,7 @@ export class GPULightCollection {
       this.previousDirectionalCount,
     ] as const;
     const previousActiveLocalIds = this.activeLocalIds;
+    const previousAuthoredSlots=this.authoredSlots;
     this.lightingRevision = (this.lightingRevision + 1) >>> 0;
     if (!this.publishingCommands.has(command)) {
       this.publishingCommands.add(command);
@@ -925,6 +984,7 @@ export class GPULightCollection {
           this.previousDirectionalCount,
         ] = previousCounts;
         this.activeLocalIds = previousActiveLocalIds;
+        this.authoredSlots=previousAuthoredSlots;
         this.publishingCommands.delete(command);
       });
       command.onFinished.addOne(() => this.publishingCommands.delete(command));
@@ -932,6 +992,8 @@ export class GPULightCollection {
     const pointTable = this.pointLights;
     const spotTable = this.spotLights;
     const rectAreaTable = this.rectAreaLights;
+    const authoredTable=this.hasAuthoredProfileTable?this.database.get("light_rect_directional_profile") as GPUTypedTable<readonly number[]>:null;
+    const nextAuthoredSlots=new Set<number>();
     const directionalTable = this.directionalLights;
     const lights = this.source.elements;
     let pointCount = 0;
@@ -1000,6 +1062,11 @@ export class GPULightCollection {
           continue;
         }
         const slot = rectAreaCount++;
+        const authored=internalAuthoredDirectionalEmitter(rectLight);
+        if(authored){
+          if(!authoredTable)throw new Error("Authored emitter must be admitted before creation of its actual light database");
+          authoredTable.set(slot,authored.profile.words);nextAuthoredSlots.add(slot);
+        }
         rectAreaTable.set(slot, record);
         if (hasRadiance) {
           activeRectAreaIds.push(localLightId(slot, 2));
@@ -1050,6 +1117,8 @@ export class GPULightCollection {
       directionalTable.remove(i);
     }
 
+    if(authoredTable){for(const slot of this.authoredSlots)if(!nextAuthoredSlots.has(slot))authoredTable.remove(slot);}
+    this.authoredSlots=nextAuthoredSlots;
     this.previousPointCount = pointCount;
     this.previousSpotCount = spotCount;
     this.previousRectAreaCount = rectAreaCount;

@@ -1,5 +1,6 @@
+import type { AuthoredDirectionalSky } from "../../material/InternalAuthoredDirectionalSky.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
-import { internalQuadraticSmooth, assertInternalLightRadiometryReady } from "../../light/InternalLightRadiometry.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryReady,internalAuthoredDirectionalEmitter } from "../../light/InternalLightRadiometry.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import type { PointLight } from "../../light/PointLight.js";
@@ -55,6 +56,7 @@ export interface GiLightCpuRecord {
   readonly penumbraCos: number;
   readonly radius: number;
   readonly quadraticSmooth?: number;
+  readonly authoredSky?: AuthoredDirectionalSky;
   /** Unit right axis for GI_LIGHT_TYPE_RECT_AREA (up = cross(spotDir, rectRight)). */
   readonly rectRight?: readonly [number, number, number];
   /** Half-width in meters for GI_LIGHT_TYPE_RECT_AREA. */
@@ -142,10 +144,17 @@ export function giBuildLightGridCpu(
     recordData[o + 1] = l.posOrDir[1];
     recordData[o + 2] = l.posOrDir[2];
     const smooth = l.quadraticSmooth ?? 0;
-    if (smooth > 0) {
+    if (l.authoredSky) {
+      // The suffix is reversed at upload. A one-based backwards address
+      // identifies this entire actual profile (including exact Smooth).
+      (profiles ??= []).push(smooth,...[...l.authoredSky.words].reverse());
+      const offset=profiles.length;
+      if(offset>0x1fffff)throw new RangeError("GI directional profile address exceeds packed exact integer");
+      recordData[o+3]=0x800000 + 4*offset + l.type;
+    } else if (smooth > 0) {
       (profiles ??= []).push(smooth);
       const tag = l.type + 4 * profiles.length;
-      if (tag > 0xffffff) throw new RangeError("GI light radiometry profile ordinal exceeds exact packed integer");
+      if (tag > 0x7fffff) throw new RangeError("GI light radiometry profile ordinal exceeds exact packed integer");
       recordData[o + 3] = tag;
     } else {
       recordData[o + 3] = l.type;
@@ -391,6 +400,7 @@ function sameLightRecord(a: GiLightCpuRecord, b: GiLightCpuRecord): boolean {
   return (
     a.type === b.type &&
     (a.quadraticSmooth ?? 0) === (b.quadraticSmooth ?? 0) &&
+    a.authoredSky?.key===b.authoredSky?.key &&
     Math.abs(a.posOrDir[0] - b.posOrDir[0]) <= 1e-4 &&
     Math.abs(a.posOrDir[1] - b.posOrDir[1]) <= 1e-4 &&
     Math.abs(a.posOrDir[2] - b.posOrDir[2]) <= 1e-4 &&
@@ -448,7 +458,7 @@ export function giDiffLightSnapshots(
       const newLum = lum709(l.colorIntensity[0], l.colorIntensity[1], l.colorIntensity[2]);
       const maxLum = Math.max(oldLum, newLum, 1e-4);
       const maxRange = Math.max(old.range, l.range, 1e-4);
-      if ((old.quadraticSmooth ?? 0) !== (l.quadraticSmooth ?? 0) ||
+      if ((old.quadraticSmooth ?? 0) !== (l.quadraticSmooth ?? 0) || old.authoredSky?.key!==l.authoredSky?.key ||
           Math.abs(newLum - oldLum) > 0.25 * maxLum || Math.abs(l.range - old.range) > 0.25 * maxRange) {
         hadStep = true;
         lightHadStep = true;
@@ -508,6 +518,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
   for (const el of lights.source.elements) {
     assertInternalLightRadiometryReady(el);
     const quadraticSmooth = internalQuadraticSmooth(el);
+    const authoredSky=internalAuthoredDirectionalEmitter(el)?.profile;
     const id = typeof (el as { id?: number }).id === "number" ? (el as { id: number }).id : fallbackId++;
     const intensity = Math.max(0, Number((el as { intensity?: number }).intensity ?? 1));
     const col = (el as { color?: { r: number; g: number; b: number } }).color ?? { r: 1, g: 1, b: 1 };
@@ -631,6 +642,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         posOrDir: [px, py, pz],
         colorIntensity: ci,
         quadraticSmooth,
+        ...(authoredSky?{authoredSky}:{}),
         range,
         spotDir: [dx, dy, dz],
         coneCos: 0,
