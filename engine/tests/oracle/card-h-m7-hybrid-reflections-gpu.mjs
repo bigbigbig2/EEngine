@@ -157,6 +157,8 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
   let lastReflProducts = null;
   let lastReflOwner = null;
   let reflectionEncodes = 0;
+  const lineageAudit = [];
+  let offAudit = false;
   const origCreateTexture = device.createTexture.bind(device);
   device.createTexture = (desc) => origCreateTexture({ ...desc, usage: desc.usage | GPUTextureUsage.COPY_SRC });
 
@@ -185,10 +187,14 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
     try {
       const p = this.pending;
       const wf = p?.input?.gi?.worldFallback;
+      const wq = p?.input?.worldQuery;const sq=wq?.shadowQuery??wf?.shadowQuery;const materials=wq?.materials??wf?.materials;
       lastReflMeta = {
         hasGi: Boolean(p?.input?.gi),
         hasWf: Boolean(wf),
-        shadowInlineReady: Boolean(wf?.shadowQuery?.shadowInlineReady),
+        shadowInlineReady: Boolean(sq?.shadowInlineReady),
+        hasWq: !!wq, expectSurfaceCache:wq?.expectSurfaceCache, shadowAttributes:!!sq?.geometryAttributeResources,
+        materialCapacity:materials?.hitCapacity??null, hlChunkCap:p?.set?.hlChunkCap??null, materialVirtual:materials?.virtual??null,
+        adapterStorage:device.limits.maxStorageBuffersPerShaderStage, commandSubmitted:p?.command?.submittedAtMs??null,
         hasCmd: Boolean(p?.command),
         countsBuf: p?.set?.counts ?? null,
         auxBuf: p?.set?.denoiseAux ?? null,
@@ -201,6 +207,7 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
       lastReflOwner = this;
       lastReflPasses = labels;
       lastReflProducts = out;
+      if(offAudit){const {countsBuf,auxBuf,...meta}=lastReflMeta;lineageAudit.push({kind:'offActualEncode',frame:renderer.frame_count,enabled:renderer.screenSpaceReflectionsSettings?.enabled,labels,meta});}
       return out;
     } finally {
       encoder.beginComputePass = origBegin;
@@ -404,13 +411,15 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
     scene.add(behindWall);
     // Deterministically wait for the new leaseGeneration (including behindWall + chromeSphere) + GiSceneMaterials
     // to publish and run >= 8 SHaRC birth/update steps before reading back the off-screen reflection.
-    let worldReadySteps = -1;
+    let worldReadySteps = -1,worldWaitReached=false,lastWaitKey='',worldWaitFrames=0;
     for (let t = 0; t < 400; t++) {
       await tick(1);
-      const ev = renderer.globalIlluminationEvidence(scene);
+      const ev = renderer.globalIlluminationEvidence(scene);worldWaitFrames=t+1;
+      const {countsBuf,auxBuf,...meta}=lastReflMeta??{};const key=JSON.stringify([ev?.worldReady,ev?.leaseGeneration,meta.hasGi,meta.hasWf,meta.hasWq,meta.shadowInlineReady,meta.expectSurfaceCache,meta.pipes,lastReflPasses]);
+      if(t%30===0||key!==lastWaitKey){lineageAudit.push({kind:'worldWait',frame:renderer.frame_count,wait:t,ev,meta,labels:lastReflPasses});lastWaitKey=key;}
       if (ev?.worldReady && ev.leaseGeneration > prevLeaseGen) {
         if (worldReadySteps < 0) worldReadySteps = ev.worldUpdates;
-        if (ev.worldUpdates >= worldReadySteps + 8) break;
+        if (ev.worldUpdates >= worldReadySteps + 8){worldWaitReached=true;break;}
       } else {
         await new Promise((r) => setTimeout(r, 15));
       }
@@ -481,12 +490,10 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
           `counts=[${cntInfo}], aux=[${auxInfo}], sc=[${scDiag}], meta=${JSON.stringify({ ...lastReflMeta, countsBuf: undefined, auxBuf: undefined })})`
       );
     }
-    check(
-      lastReflPasses.includes("Refl/TraceCwbvh8") &&
-        lastReflPasses.includes("Refl/HitLight") &&
-        lastReflPasses.includes("Refl/ShadeWorld"),
-      `expected active world CWBVH-8 + HitLight + ShadeWorld scopes once GI worldReady, got: ${lastReflPasses.join(", ")}`
-    );
+    if (!(lastReflPasses.includes("Refl/TraceCwbvh8") && lastReflPasses.includes("Refl/HitLight") && lastReflPasses.includes("Refl/ShadeWorld"))) {
+      const error=new Error(`expected active world CWBVH-8 + HitLight + ShadeWorld scopes once GI worldReady, got: ${lastReflPasses.join(", ")}`);
+      error.oracleSummary={prevLeaseGen,worldReadySteps,worldWaitReached,worldWaitFrames,sphereCenter,lineageAudit};throw error;
+    }
     results.push({
       gate: "convex-chrome-sphere-offscreen-cwbvh8",
       passes: lastReflPasses,
@@ -497,7 +504,7 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
     const retiring = lastReflOwner;
     check(retiring && retiring.allocatedBytes > 0, "reflections ON never owned a live workset");
     const onBytes = retiring.allocatedBytes;
-    renderer.setScreenSpaceReflectionsSettings({ enabled: false });
+    offAudit=true;renderer.setScreenSpaceReflectionsSettings({ enabled: false });
     let transitionFrames = 0;
     while (retiring.allocatedBytes > 0 && transitionFrames < 24) {
       await tick(1);
@@ -510,13 +517,13 @@ export async function runCardHM7HybridReflectionsGpuOracle() {
     const offBytes = retiring.allocatedBytes;
     if (offEncodes !== 0 || offBytes !== 0) {
       const error = new Error(`reflections OFF still active after transition: ${offEncodes} encodes, ${offBytes} bytes`);
-      error.oracleSummary = { offEncodes, offBytes, onBytes, transitionFrames, stagesOff };
+      error.oracleSummary = { offEncodes, offBytes, onBytes, transitionFrames, stagesOff,worldWaitReached,worldWaitFrames,lineageAudit };
       throw error;
     }
     results.push({ gate: "zero-when-off", stagesOff, offEncodes, offBytes, onBytes, transitionFrames });
 
     check(errors.length === 0, `WebGPU validation errors: ${errors.join("; ")}`);
-    return { passed: true, checks: results.length, results };
+    return { passed: true, checks: results.length, results,worldWaitReached,worldWaitFrames,lineageAudit };
   } finally {
     HybridReflectionsRuntime.prototype.encode = origReflEncode;
     NativeSurface.prototype.encode = origSurfaceEncode;
