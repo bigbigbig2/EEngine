@@ -604,14 +604,7 @@ export class OpaqueDeferredLightingPass {
         )
       );
     }
-    // Reflection OFF is a real deferred environment sibling, not a material publication.
-    // Warm only the same active family after display-critical jobs so no old reflection work
-    // is required while an unrelated Native snapshot finishes. Do not await these siblings.
-    if (profile.reflections !== "off") {
-      const off = { ...primaryEnvProfile, reflections: "off" as const };
-      void this.prepareEnv(off, PipelineCompilationPriority.Normal).catch(() => undefined);
-      if (profile.globalIllumination) void this.prepareEnv({ ...off, globalIllumination: false }, PipelineCompilationPriority.Normal).catch(() => undefined);
-    }
+
     if (profile.localLights) {
       const knownCount = demand?.localLightCount;
       const noContact = profile.localContactShadows ? { ...profile, localContactShadows: false } : profile;
@@ -4554,7 +4547,21 @@ export class OpaqueDeferredLightingPass {
     }
     if (frame.command && (actualEnvKey !== this.committedEnvKey || this.committedEnvGiDemand !== frame.profile.globalIllumination)) {
       frame.command.observeSubmission({
-        submitted: () => { this.committedEnvProfile = envProfile; this.committedEnvKey = actualEnvKey; this.committedEnvGiDemand = frame.profile.globalIllumination; },
+        submitted: () => {
+          this.committedEnvProfile = envProfile;
+          this.committedEnvKey = actualEnvKey;
+          this.committedEnvGiDemand = frame.profile.globalIllumination;
+          // An exact OFF sibling is a reachable hot-switch successor only after
+          // this real deferred family has actually submitted. Cold prepare and
+          // aborted/unused profiles must not schedule speculative variants.
+          if (!this.destroyed && frame.profile.reflections !== "off") {
+            const off = { ...envProfile, reflections: "off" as const };
+            void this.prepareEnv(off, PipelineCompilationPriority.Normal).catch(() => undefined);
+            if (frame.profile.globalIllumination) {
+              void this.prepareEnv({ ...off, globalIllumination: !off.globalIllumination }, PipelineCompilationPriority.Normal).catch(() => undefined);
+            }
+          }
+        },
         aborted: () => {}, failed: () => {}
       });
     }
