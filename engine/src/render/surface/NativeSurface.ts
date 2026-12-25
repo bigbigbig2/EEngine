@@ -442,6 +442,9 @@ export class NativeSurface {
   }
   /** Split Unified MRT `RT2` (`rg32uint`, 8 B/px: mapped normal + flags/geom_oct8/frame_tag) for ContactAO & GI. */
   /** Activation bits actually packed into the current prepared settings upload. */
+  /** Ready, matching deferred OFF consumer using the committed material publication. */
+  canUseReflectionOffFallback(): boolean { return this.deferredLighting.canUseReflectionOffFallback(); }
+
   get preparedGiFadeWord(): number {
     return this.preparedState ? this.settingsWords[NATIVE_SURFACE_DEBUG_WORDS.borders]! >>> 16 : 0;
   }

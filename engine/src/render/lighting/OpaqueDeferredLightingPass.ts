@@ -316,6 +316,9 @@ export class OpaqueDeferredLightingPass {
   private lightingTermsExtBuffer: GPUBuffer | null = null;
   private lightingTermsInfo: { width: number; height: number; frame: number } | null = null;
   private lightingTermsFrame = 0;
+  private committedEnvProfile: OpaqueDeferredLightingDescriptorProfile | null = null;
+  private committedEnvKey: string | null = null;
+  private committedEnvGiDemand = false;
   private localTermsTexture: GPUTexture | null = null;
   private localTermsView: GPUTextureView | null = null;
   private localTermsSize: readonly [number, number] = [0, 0];
@@ -600,6 +603,14 @@ export class OpaqueDeferredLightingPass {
           PipelineCompilationPriority.Material
         )
       );
+    }
+    // Reflection OFF is a real deferred environment sibling, not a material publication.
+    // Warm only the same active family after display-critical jobs so no old reflection work
+    // is required while an unrelated Native snapshot finishes. Do not await these siblings.
+    if (profile.reflections !== "off") {
+      const off = { ...primaryEnvProfile, reflections: "off" as const };
+      void this.prepareEnv(off, PipelineCompilationPriority.Normal).catch(() => undefined);
+      if (profile.globalIllumination) void this.prepareEnv({ ...off, globalIllumination: false }, PipelineCompilationPriority.Normal).catch(() => undefined);
     }
     if (profile.localLights) {
       const knownCount = demand?.localLightCount;
@@ -2971,8 +2982,16 @@ export class OpaqueDeferredLightingPass {
     return null;
   }
 
-  private getReadyEnvOrKickAsync(profile: OpaqueDeferredLightingDescriptorProfile): EnvPipelineEntry | null {
-    const key = envProfileKey(profile);
+  canUseReflectionOffFallback(): boolean {
+    const active = this.committedEnvProfile;
+    if (!active) return false;
+    const off = { ...active, reflections: "off" as const };
+    const currentReady = this.getReadyEnvOrKickAsync(off) !== null;
+    const warmupReady = !this.committedEnvGiDemand || this.getReadyEnvOrKickAsync({ ...off, globalIllumination: !off.globalIllumination }) !== null;
+    return currentReady && warmupReady;
+  }
+
+  private getReadyEnvOrKickAsync(profile: OpaqueDeferredLightingDescriptorProfile, key = envProfileKey(profile)): EnvPipelineEntry | null {
     const existing = this.envPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -4235,7 +4254,8 @@ export class OpaqueDeferredLightingPass {
     if (!wantGi) {
       this.destroyHalfGiTargets();
     }
-    const compiledEnv = this.getReadyEnvOrKickAsync(envProfile);
+    const actualEnvKey = envProfileKey(envProfile);
+    const compiledEnv = this.getReadyEnvOrKickAsync(envProfile, actualEnvKey);
     if (compiledEnv === null) {
       if (envProfile.ambientOcclusion === "off") {
         this.destroyVbaoHalfResources();
@@ -4531,6 +4551,12 @@ export class OpaqueDeferredLightingPass {
     pass.end();
     if (lightingTerms) {
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
+    }
+    if (frame.command && (actualEnvKey !== this.committedEnvKey || this.committedEnvGiDemand !== frame.profile.globalIllumination)) {
+      frame.command.observeSubmission({
+        submitted: () => { this.committedEnvProfile = envProfile; this.committedEnvKey = actualEnvKey; this.committedEnvGiDemand = frame.profile.globalIllumination; },
+        aborted: () => {}, failed: () => {}
+      });
     }
     const waveEnv =
       compiledEnv.wavePipeline !== undefined

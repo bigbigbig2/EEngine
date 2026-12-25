@@ -54,6 +54,8 @@ export type SceneFrameBindings = Readonly<{
   ambientOcclusionFarRadiusMeters?: number;
   screenSpaceReflections: Readonly<ScreenSpaceReflectionsSettings>;
   reflections: HybridReflectionsRuntime | null;
+  /** A ready OFF deferred sibling consumes this exact still-live material publication, not old SSSR. */
+  reflectionOffPublication?: object;
   reflectionReset: boolean;
   reflectionDebugLobe: 0 | 1;
   nativeTaa: NativeTaaRuntime;
@@ -187,12 +189,15 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     reflections.enabled && reflections.strength > 0 && request.hasLit && request.activeSets.length > 0
       ? (bindings.runtime.nativeMaterials?.reflectionProfile ?? "off")
       : "off";
+  const qualifiedReflectionOff = reflectionProfile === "off" && request.reflectionProfile === "off" &&
+    !reflections.enabled && bindings.reflections === null && bindings.reflectionOffPublication !== undefined &&
+    bindings.reflectionOffPublication === bindings.runtime.nativeMaterials?.publication;
   if (
     request.reflectionProfile !== reflectionProfile ||
     (reflectionProfile !== "off" &&
       (request.reflectionResolution ?? "low-rate") !== reflections.reflectionResolution) ||
     (reflectionProfile === "base" && (request.reflectionDebugLobe ?? 0) !== bindings.reflectionDebugLobe) ||
-    bindings.runtime.nativeMaterials?.reflectionProfile !== reflectionProfile ||
+    (!qualifiedReflectionOff && bindings.runtime.nativeMaterials?.reflectionProfile !== reflectionProfile) ||
     (reflectionProfile !== "off" && bindings.reflections === null)
   ) {
     throw new Error("Frame Program reflection profile is not atomically ready");

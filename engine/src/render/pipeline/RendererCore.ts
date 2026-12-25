@@ -5389,6 +5389,14 @@ export class Renderer {
       native.committedSurfaceDiagnostic === fb.surfaceDiagnostic &&
       ((native.committedReflectionProfile !== "off") === fb.reflectionEnabled || !native.hasOpaqueLit)
     ) {
+      // OFF is allowed to consume the old committed material data through a genuinely ready
+      // no-reflection environment PSO. All other previous-frame requirements remain qualified;
+      // the optical graph no longer owns/encodes the retired reflection runtime.
+      if (!reflectionEnabled && fb.reflectionEnabled && state.surface.canUseReflectionOffFallback() &&
+          this.canPreparePipelines(runtime, scene, state, world, false, fb)) {
+        state.activeFallbackHotToggles = { ...fb, reflectionEnabled: false };
+        return true;
+      }
       let fbReflectionReady = true;
       if (fb.reflectionEnabled) {
         const adaptiveReflRes = this.resolveReflectionResolutionForState(state);
@@ -5512,7 +5520,7 @@ export class Renderer {
       runtime.nativeMaterials!.hasOpaqueLit &&
       runtime.instanceCount > 0;
     const reflectionEnabled = fb ? fb.reflectionEnabled : requestedReflectionEnabled;
-    const reflectionProfile = fb
+    const reflectionProfile = !reflectionEnabled ? "off" : fb
       ? runtime.nativeMaterials!.committedReflectionProfile
       : runtime.nativeMaterials!.reflectionProfile;
     const firstWorldView = !batch.worlds.has(scene);
@@ -7198,7 +7206,9 @@ export class Renderer {
         ambientOcclusion: effectiveAmbientOcclusion,
         ambientOcclusionFarRadiusMeters: aoRadiusCoupling.farRadiusMeters,
         screenSpaceReflections: effectiveReflectionSettings,
-        reflections: state.reflection,
+        reflections: reflectionEnabled ? state.reflection : null,
+        reflectionOffPublication: fb !== null && !reflectionEnabled && runtime.nativeMaterials!.reflectionProfile !== "off" && state.surface.canUseReflectionOffFallback()
+          ? runtime.nativeMaterials!.publication : undefined,
         reflectionReset:
           cameraCut ||
           cameraChanged ||
