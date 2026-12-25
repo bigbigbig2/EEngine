@@ -3,9 +3,9 @@ import {
   LIGHT_DATABASE_READ_CHUNK,
   LIGHT_FLAG_CASTS_SHADOW,
   LIGHT_FLAG_TWO_SIDED,
-  POINT_LIGHT_DESCRIPTOR, POINT_LIGHT_RECORD_TYPE,
-  RECT_AREA_LIGHT_DESCRIPTOR, RECT_AREA_LIGHT_RECORD_TYPE,
-  SPOT_LIGHT_DESCRIPTOR, SPOT_LIGHT_RECORD_TYPE
+  POINT_LIGHT_DESCRIPTOR,
+  RECT_AREA_LIGHT_DESCRIPTOR,
+  SPOT_LIGHT_DESCRIPTOR
 } from "../../gpu/LightDatabase.js";
 import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
@@ -397,9 +397,7 @@ fn re_direct_standard_fast(incident: GpuPrimitiveTypeTable,n: vec3f,v: vec3f,sur
   // generic Direct consumer are retained.
   const baseRect = /* wgsl */ `
   if (kind == 2u) {
-    var source:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref};
-    if use_cached { source=wg_base_rect[ordinal]; }
-    else { source=${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot); }
+    let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     if (!any(source.color != vec3f(0.0))) { return; }
     let two_sided = (source.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
     let to_point = world_pos - source.position;
@@ -465,48 +463,21 @@ fn re_direct_standard_fast(incident: GpuPrimitiveTypeTable,n: vec3f,v: vec3f,sur
 ${DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL}
 ${DEFERRED_LOCAL_BASE_BRDF_WGSL}
 ${fastSurfaceWgsl}
-// At most sixteen actual small-mode records. Complete typed f32/u32 data,
-// including source flags and range, never recoded or truncated. The entry's
-// existing workgroup barrier publishes all records before any receiver reads.
-var<workgroup> wg_base_count:u32;
-var<workgroup> wg_base_tuples:array<u32,16>;
-var<workgroup> wg_base_point:array<${POINT_LIGHT_RECORD_TYPE.wgsl_ref},16>;
-var<workgroup> wg_base_spot:array<${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},16>;
-var<workgroup> wg_base_rect:array<${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref},16>;
-fn native_prepare_base_local_cache(lid:u32) {
-  let abi_ok=local_data.abi == 1u && local_data.epoch == local_parameters.context.x && local_data.frame == local_parameters.context.y && local_data.frame == shading_view.frame_index && local_parameters.grid.x == shading_view.width && local_parameters.grid.y == shading_view.height && local_data.publication == local_parameters.context.z && local_data.admitted == local_parameters.context.w && (local_data.flags & 12u) == 0u;
-  let lighting_mode=shading_view.lighting_mode;
-  let cache_ok=abi_ok && (lighting_mode==0u || lighting_mode==4u) && local_data.mode==1u && local_data.admitted<=16u;
-  let count=select(0u,local_data.admitted,cache_ok);
-  if lid==0u { wg_base_count=count; }
-  if lid>=count { return; }
-  let tuple=local_light_receiver_tuple(lid,0u,0u);
-  let kind=tuple>>24u;let slot=tuple&0xffffffu;
-  wg_base_tuples[lid]=tuple;
-  if kind==0u {wg_base_point[lid]=${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);}
-  else if kind==1u {wg_base_spot[lid]=${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);}
-  else if kind==2u {wg_base_rect[lid]=${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);}
-}
-fn native_local_accumulate_base(tuple:u32,ordinal:u32,cached:bool,pixel_u:vec2u,rt2:vec2u,world_pos:vec3f,mapped_normal:vec3f,view_dir:vec3f,
+fn native_local_accumulate_base(tuple:u32,pixel_u:vec2u,rt2:vec2u,world_pos:vec3f,mapped_normal:vec3f,view_dir:vec3f,
     fast_surf:ptr<function,NativeFastLocalSurface>,ltc_ctx:ptr<function,LtcPixelContext>,reflected:ptr<function,ReflectedLight>) {
   let slot=tuple & 0xffffffu;
   let kind=tuple >> 24u;
-  let use_cached=cached && kind<=2u;
   var light_flags=0u;
   var light_shadow_id=0u;
   var light_pos=vec3f(0.0);
 ${baseRect}
   var inc_punctual:GpuPrimitiveTypeTable;
   if kind==0u {
-    var source:${POINT_LIGHT_RECORD_TYPE.wgsl_ref};
-    if use_cached {source=wg_base_point[ordinal];}
-    else {source=${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);}
+    let source=${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);
     light_flags=source.flags;light_shadow_id=source.shadow_id;light_pos=source.position;
     inc_punctual=get_point_light_info(source,world_pos);
   } else {
-    var source:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref};
-    if use_cached {source=wg_base_spot[ordinal];}
-    else {source=${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);}
+    let source=${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);
     light_flags=source.flags;light_shadow_id=source.shadow_id;light_pos=source.position;
     inc_punctual=get_spot_light_info(source,world_pos);
   }
@@ -540,13 +511,9 @@ fn shade_standard_material_direct(pixel_u:vec2u,dims:vec2u,reverse_z:f32,rt2:vec
   var range=LocalLightLookup(0u,0u);
   if local_data.mode==2u {range=${lookup};}
   let total_local=local_light_receiver_count(range.count);
-  let cache_count=wg_base_count;
   for(var i=0u;i<total_local;i++) {
-    let cached=i<cache_count;
-    var tuple:u32;
-    if cached {tuple=wg_base_tuples[i];}
-    else {tuple=local_light_receiver_tuple(i,range.offset,range.count);}
-    native_local_accumulate_base(tuple,i,cached,pixel_u,rt2,world_pos,mapped_normal,view_dir,&fast_surf,&ltc_ctx,&reflected);
+    let tuple=local_light_receiver_tuple(i,range.offset,range.count);
+    native_local_accumulate_base(tuple,pixel_u,rt2,world_pos,mapped_normal,view_dir,&fast_surf,&ltc_ctx,&reflected);
   }
   return vec4f(reflected.diffuse+reflected.specular,1.0);
 }
@@ -650,7 +617,7 @@ fn shade_standard_material_direct(
   view_dir: vec3f,
   view_depth: f32${wavePreloadedSlab1 ? ", wave_s1:ClosureSlab1Load, wave_preloaded:bool" : ""}
 ) -> vec4f {
-  var reflected: ReflectedLight;
+  var reflected:ReflectedLight;
   var fast_surf = NativeFastLocalSurface(vec3f(0.0), 0.5, vec3f(0.04), 0.25, vec3f(1.0), 0.5, 1.0, 0.0, 0u);
   ${wavePreloadedSlab1 ? `var route:NativeLocalClosureRoute;
   if wave_preloaded {

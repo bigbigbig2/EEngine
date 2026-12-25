@@ -904,7 +904,6 @@ ${classify}
 fn main(@builtin(global_invocation_id) id:vec3u,@builtin(workgroup_id) group_id:vec3u,
     @builtin(local_invocation_id) local_id:vec3u,@builtin(local_invocation_index) lid:u32) {
   if lid==0u {atomicStore(&rect_ext_lo,0u);atomicStore(&rect_ext_hi,0u);}
-  native_prepare_base_local_cache(lid);
   workgroupBarrier();
   if shade_classified_base(id.xy,group_id,local_id) {
     let bit=(local_id.y<<3u)|local_id.x;
