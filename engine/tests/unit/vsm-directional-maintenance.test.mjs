@@ -91,22 +91,59 @@ test("R2.08 actual producer order uses storage barriers and serial missing-only 
   assert.match(src.slice(c),/entry\.reserved_0 != 0u/);
 });
 test("R2.08 exact SW seed bounds and layer-clear choices preserve real written/dirty domain",()=>{
-  const plan=({written,capacity,staticPages,separated,failed=false,pitch=64})=>{
-    const swPages=Math.min(failed?0:written,capacity),layers=separated&&staticPages!==0?2:1,layerBase=id=>separated&&(id!==0||staticPages===0)?capacity*pitch*pitch:0;
-    return {seed:[Math.ceil(pitch/8),Math.ceil(pitch/8),swPages],clearY:swPages?layers:0,bases:Array.from({length:swPages?layers:0},(_,i)=>layerBase(i))};
+  const plan=({written,capacity,staticIndices,separated,failed=false,pitch=64})=>{
+    const swPages=Math.min(failed?0:written,capacity),staticWithin=staticIndices.filter(i=>i<swPages);
+    const layers=separated&&staticWithin.length!==0?2:1,layerBase=id=>separated&&id===0?capacity*pitch*pitch:0;
+    return {seed:[Math.ceil(pitch/8),Math.ceil(pitch/8),swPages],clearY:swPages?layers:0,bases:Array.from({length:swPages?layers:0},(_,i)=>layerBase(i)),
+      staticClearPages:separated?staticWithin.length:swPages};
   };
-  assert.deepEqual(plan({written:48,capacity:256,staticPages:0,separated:true}),{seed:[8,8,48],clearY:1,bases:[256*4096]});
-  assert.deepEqual(plan({written:285,capacity:256,staticPages:1,separated:true}),{seed:[8,8,256],clearY:2,bases:[0,256*4096]});
-  assert.deepEqual(plan({written:48,capacity:48,staticPages:48,separated:false}),{seed:[8,8,48],clearY:1,bases:[0]});
-  assert.deepEqual(plan({written:0,capacity:48,staticPages:0,separated:true}),{seed:[8,8,0],clearY:0,bases:[]});
-  assert.deepEqual(plan({written:48,capacity:48,staticPages:0,separated:true,failed:true}),{seed:[8,8,0],clearY:0,bases:[]});
+  assert.deepEqual(plan({written:48,capacity:256,staticIndices:[],separated:true}),{seed:[8,8,48],clearY:1,bases:[256*4096],staticClearPages:0});
+  assert.deepEqual(plan({written:285,capacity:256,staticIndices:[275],separated:true}),{seed:[8,8,256],clearY:1,bases:[256*4096],staticClearPages:0});
+  assert.deepEqual(plan({written:285,capacity:256,staticIndices:[3,275],separated:true}),{seed:[8,8,256],clearY:2,bases:[256*4096,0],staticClearPages:1});
+  assert.deepEqual(plan({written:48,capacity:48,staticIndices:[...Array(48).keys()],separated:false}),{seed:[8,8,48],clearY:1,bases:[0],staticClearPages:48});
+  assert.deepEqual(plan({written:0,capacity:48,staticIndices:[],separated:true}),{seed:[8,8,0],clearY:0,bases:[],staticClearPages:0});
+  assert.deepEqual(plan({written:48,capacity:48,staticIndices:[0],separated:true,failed:true}),{seed:[8,8,0],clearY:0,bases:[],staticClearPages:0});
   const wg=read("shaders/vsm/vsm_geometry.ts"),host=read("render/vsm/VsmGeometryRaster.ts"),atlas=read("render/vsm/VsmAtlasRasterPass.ts");
   assert.match(wg,/let sw_pages = min\(valid_dirty, settings\.source\.x\)/);
-  assert.match(wg,/let sw_layers = select\(1u, 2u, settings\.source\.w != 0u && static_pages != 0u\)/);
+  assert.match(wg,/let sw_layers = select\(1u, 2u, settings\.source\.w != 0u && has_static_sw_page\)/);
   assert.match(wg,/indirect\[settings\.control\.w \* 3u \+ 2u\] = vec4u\(seed_xy, seed_xy, sw_pages, 0u\)/);
-  assert.match(wg,/dynamic_only_clear = settings\.source\.w != 0u && status\.static_dirty_pages == 0u/);
+  assert.match(wg,/has_static_sw_page = has_static_sw_page \|\| p < settings\.source\.x/);
+  assert.match(wg,/static_layer && \(allocation\.records\[id\.x \/ settings\.source\.y\]\.flags & VSM_PAGE_DYNAMIC_ONLY\) != 0u/);
+  assert.match(wg,/let layer_base = select\(settings\.source\.w, 0u, static_layer\)/);
   assert.match(host,/this\.plan\.chunkCount \* 48 \+ 48/);
   assert.match(host,/const required = plan\.chunkCount \* \(alignment \+ \(bins \+ 3\) \* 16\) \+ 48/);
   assert.match(host,/mergeStaticIntoDynamicSw\(command, this\.indirect, this\.plan\.chunkCount \* 48 \+ 32\)/);
   assert.match(atlas,/seedPass\.dispatchWorkgroupsIndirect\(indirect, offset\)/);
+});
+
+// Independent consumed-scratch adversarial model, including non-256-multiple
+// page pitch, stale unconsumed static depth, mixed order and SW overflow.
+test("R2.08 sparse static clear is byte exact over every real layer consumer",()=>{
+  let seed=912817;
+  const rand=n=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed%n;};
+  for(let t=0;t<256;t++){
+    const written=rand(12),capacity=rand(12),pitch=[7,8,9,13][rand(4)],stride=pitch*pitch,sep=rand(2)!==0;
+    const flags=Array.from({length:written},()=>rand(2)!==0);
+    const n=Math.min(written,capacity),layerWords=capacity*stride,old=new Uint32Array(layerWords*(sep?2:1)),now=old.slice();
+    for(let i=0;i<old.length;i++)old[i]=now[i]=rand(65535)+1;
+    for(let layer=0;layer<(sep?2:1);layer++)for(let w=0;w<n*stride;w++)old[layer*layerWords+w]=0;
+    const hasStatic=flags.slice(0,n).some(x=>!x),layers=sep&&hasStatic?2:1;
+    for(let y=0;y<layers;y++)for(let w=0;w<Math.ceil(n*stride/256)*256;w++){
+      if(w>=n*stride)continue;
+      const staticLayer=sep&&y!==0;
+      if(staticLayer&&flags[Math.floor(w/stride)])continue;
+      now[(sep&&!staticLayer?layerWords:0)+w]=0;
+    }
+    // Static prep AND flush never read a dynamic-only record. Dynamic and
+    // all fallback pages in the actual SW prefix must see exact zero.
+    for(let p=0;p<n;p++){
+      for(let j=0;j<stride;j++){
+        if(!sep||!flags[p])assert.equal(now[p*stride+j],old[p*stride+j]);
+        if(sep)assert.equal(now[layerWords+p*stride+j],old[layerWords+p*stride+j]);
+      }
+    }
+  }
+  const wg=read("shaders/vsm/vsm_geometry.ts"),flush=read("shaders/vsm/vsm_atlas_raster.ts");
+  assert.match(wg,/separate && !is_dynamic_wpo && \(page_work\.flags & VSM_PAGE_DYNAMIC_ONLY\) != 0u/);
+  assert.match(flush,/flush_params\.z != 0u && \(record\.flags & \$\{VSM_PAGE_FLAG_DYNAMIC_ONLY\}u\) != 0u/);
 });

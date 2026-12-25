@@ -594,12 +594,14 @@ fn begin_frame() {
   status.dirty_count = allocation.written;
   var static_pages = 0u;
   var dynamic_pages = 0u;
+  var has_static_sw_page = false;
   let clamped_written = min(allocation.written, settings.chunk.z);
   for (var p = 0u; p < clamped_written; p++) {
     if ((allocation.records[p].flags & VSM_PAGE_DYNAMIC_ONLY) != 0u) {
       dynamic_pages++;
     } else {
       static_pages++;
+      has_static_sw_page = has_static_sw_page || p < settings.source.x;
     }
   }
   status.static_dirty_pages = static_pages;
@@ -617,10 +619,11 @@ fn begin_frame() {
   let sw_pages = min(valid_dirty, settings.source.x);
   let sw_words_per_layer = sw_pages * settings.source.y;
   let sw_groups_x = (sw_words_per_layer + 255u) / 256u;
-  // Separated dynamic-only work never writes or flushes its static SW
-  // layer. Clear just the dynamic layer; unified/static fallback still
-  // clears every layer they can actually write.
-  let sw_layers = select(1u, 2u, settings.source.w != 0u && static_pages != 0u);
+  // Clear the dynamic layer first (or the only layer in unified mode).
+  // Static work beyond the actual SW capacity cannot read or write the
+  // static SW buffer. A mixed split batch dispatches the second layer
+  // only if a static page is actually in its SW prefix.
+  let sw_layers = select(1u, 2u, settings.source.w != 0u && has_static_sw_page);
   indirect[settings.control.w * 3u + 1u] = vec4u(
     sw_groups_x,
     select(0u, sw_layers, sw_groups_x != 0u),
@@ -654,8 +657,14 @@ fn clear_sw_depth(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= words_per_layer) {
     return;
   }
-  let dynamic_only_clear = settings.source.w != 0u && status.static_dirty_pages == 0u;
-  let layer_base = select(0u, settings.source.w, id.y != 0u || dynamic_only_clear);
+  // In split mode y=0 always clears dynamic SW, y=1 static SW.
+  // The exact same dynamic-only flag excludes static triangle preparation
+  // and static atlas flush. Never clear its untouched static scratch page.
+  let static_layer = settings.source.w != 0u && id.y != 0u;
+  if (static_layer && (allocation.records[id.x / settings.source.y].flags & VSM_PAGE_DYNAMIC_ONLY) != 0u) {
+    return;
+  }
+  let layer_base = select(settings.source.w, 0u, static_layer);
   atomicStore(&sw_depth[layer_base + id.x], 0u);
 }
 
