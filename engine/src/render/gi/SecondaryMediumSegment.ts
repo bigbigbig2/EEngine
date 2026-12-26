@@ -54,7 +54,12 @@ export class SecondaryMediumSegment extends GiGpuOwner{
  const h=fog.snapshot.height,local=fog.snapshot.volumes.slice(0,fog.volumeCount);
  const primaryScattering=h.enabled&&Array.from(h.scattering).some(v=>Math.fround(v)>0);
  const localScattering=local.filter(v=>Array.from(v.particle_spec.scattering).some(c=>Math.fround(c)>0));
- const phaseQualified=localScattering.length===0||((!primaryScattering||Math.fround(h.g)===0)&&localScattering.every(v=>Math.fround(v.particle_spec.g)===0));
+ // A directional incident arena carries the actual phase/source response for
+ // anisotropic height and local media.  Do not reject that path using the
+ // isotropic-only shortcut below: the shortcut is only the admission test
+ // when no directional product was published.  Otherwise every current
+ // segment is stamped unknown before the WGSL can consume fog_incident.
+ const phaseQualified=directional||localScattering.length===0||((!primaryScattering||Math.fround(h.g)===0)&&localScattering.every(v=>Math.fround(v.particle_spec.g)===0));
  const bytes=new ArrayBuffer(80);new Float32Array(bytes).set(fog.viewProjection,0);new Uint32Array(bytes).set([Number(input.applyPrimaryMedium),Number(phaseQualified),input.leaseSerial>>>0,input.frameIndex>>>0],16);
  this.observe(command);command.writeBuffer(this.params,0,bytes,0,80);
  const group0=this.device.createBindGroup({layout:p.getBindGroupLayout(0),entries:[
