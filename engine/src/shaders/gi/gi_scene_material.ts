@@ -238,14 +238,17 @@ function giPointSourceProgram(program:NativeMaterialProgram):NativeMaterialProgr
 }
 export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: boolean, secondaryExact = false): string {
   const secondary=secondaryExact&&!coverage;
-  const pointTextures=(secondary||coverage)&&program.textureQueries.some(n=>n>0);
+  const pointTextures=(secondary||coverage)&&(program.textureQueries??[]).some(n=>n>0);
   if(pointTextures)program=giPointSourceProgram(program);
+  const inputs=program.inputs??[];
+  const productQueries=program.productQueries??[];
+  const textureQueries=program.textureQueries??[];
   const reportUnresolved = (reason: string) => coverage
     ? `gi_materials[index].emission.w = -f32(${reason});`
     : `gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${reason}));`;
   const height = !coverage && giProgramNeedsSourceHeight(program);
   const pointHeight=secondary&&program.pointHeight===true;
-  const needsRayContext = program.inputs.some(input => RAY_MATERIAL_INPUT_NAMES.includes(input.name));
+  const needsRayContext = inputs.some(input => RAY_MATERIAL_INPUT_NAMES.includes(input.name));
   const rayExpressions = {
     [RAY_MATERIAL_INPUT.outgoing]: "vec4f(gi_hit_ray_outgoing(hit), 0.0)",
     [RAY_MATERIAL_INPUT.geometricNormal]: "vec4f(gi_hit_authored_geometric_normal(hit), 0.0)",
@@ -254,7 +257,7 @@ export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: bo
     // ray happens to originate at the view camera. Never primary camera raster.
     [RAY_MATERIAL_INPUT.primary]: "vec4f(0.0)",
   } as Readonly<Record<string, string>>;
-  const assignments = program.inputs.flatMap((input, index) => {
+  const assignments = inputs.flatMap((input, index) => {
     const rayExpression = rayExpressions[input.name];
     if (input.domain === "geometry" && rayExpression !== undefined) {
       // Directional radiance is evaluated at this actual ray; no artificial
@@ -359,7 +362,7 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
     if index < arrayLength(&gi_materials) { ${reportUnresolved("1u")} }
     return;
   }` : ""}
-  ${(height&&!pointHeight||program.productQueries.some(n=>n>0)||(!secondary&&!coverage&&program.textureQueries.length>0)) ? `if(hit.attributes.geometric.w==2.0){${reportUnresolved("1u")}return;}`:""}
+  ${(height&&!pointHeight||productQueries.some(n=>n>0)||(!secondary&&!coverage&&textureQueries.length>0)) ? `if(hit.attributes.geometric.w==2.0){${reportUnresolved("1u")}return;}`:""}
   ${height ? `
   let logicalCount=arrayLength(&gi_materials);
   if((hit.identity.w & ${GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)==0u || arrayLength(&gi_hits)<logicalCount+(logicalCount+1u)/2u){
