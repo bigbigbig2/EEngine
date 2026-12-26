@@ -1,7 +1,7 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { captureAmortizationOff, captureOverrideState } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue, lazyPipelineShaderModule } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease, VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import {
@@ -299,19 +299,19 @@ async function compile(
 ): Promise<Pipelines> {
   let pending = pipelines.get(device);
   if (pending === undefined) {
-    const composeModule = device.createShaderModule({ label: "GI world SDF compose (r8unorm 3D)", code: giWorldSdfComposeWgsl() });
-    const patchModule = device.createShaderModule({ label: "GI world SDF table patch", code: giWorldSdfTablePatchWgsl() });
-    const localModule = device.createShaderModule({ label: "GI world SDF local instances (F5)", code: giWorldSdfLocalInstancesWgsl() });
+    const composeModule = lazyPipelineShaderModule(device,()=>({ label: "GI world SDF compose (r8unorm 3D)", code: giWorldSdfComposeWgsl() }));
+    const patchModule = lazyPipelineShaderModule(device,()=>({ label: "GI world SDF table patch", code: giWorldSdfTablePatchWgsl() }));
+    const localModule = lazyPipelineShaderModule(device,()=>({ label: "GI world SDF local instances (F5)", code: giWorldSdfLocalInstancesWgsl() }));
     const compileQueue = PipelineCompilationQueue.forDevice(device);
     pending = Promise.all([
       compileQueue.run(() => device.createComputePipelineAsync({ label: "GI world SDF compose", layout: "auto",
-        compute: { module: composeModule, entryPoint: "gi_world_sdf_compose" } }), "GI/world SDF compose", priority),
+        compute: { module: composeModule(), entryPoint: "gi_world_sdf_compose" } }), "GI/world SDF compose", priority),
       compileQueue.run(() => device.createComputePipelineAsync({ label: "GI world SDF table patch", layout: "auto",
-        compute: { module: patchModule, entryPoint: "gi_world_sdf_table_patch" } }), "GI/world SDF table patch", priority),
+        compute: { module: patchModule(), entryPoint: "gi_world_sdf_table_patch" } }), "GI/world SDF table patch", priority),
       compileQueue.run(() => device.createComputePipelineAsync({ label: "GI world SDF clear local instances", layout: "auto",
-        compute: { module: localModule, entryPoint: "gi_world_sdf_clear_local_instances" } }), "GI/world SDF clear local instances", priority),
+        compute: { module: localModule(), entryPoint: "gi_world_sdf_clear_local_instances" } }), "GI/world SDF clear local instances", priority),
       compileQueue.run(() => device.createComputePipelineAsync({ label: "GI world SDF build local instances", layout: "auto",
-        compute: { module: localModule, entryPoint: "gi_world_sdf_build_local_instances" } }), "GI/world SDF build local instances", priority),
+        compute: { module: localModule(), entryPoint: "gi_world_sdf_build_local_instances" } }), "GI/world SDF build local instances", priority),
     ]).then(([compose, tablePatch, clearLocalInstances, buildLocalInstances]) => ({
       compose,
       tablePatch,

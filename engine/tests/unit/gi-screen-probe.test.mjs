@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {giReceiverDenseAdmission} from "../../.test-dist/render/gi/GiScreenProbes.js";
 import {
   GI_SCREEN_PROBE_OCT_CELLS,
   GI_SCREEN_PROBE_OCT_SIZE,
   GI_SCREEN_PROBE_TILE,
   giScreenProbeGrid,
   giScreenProbeHemiOctCellSolidAngle,
+  giScreenProbeHemiOctCellMoments,
   giScreenProbeHemiOctDecode,
   giScreenProbeHemiOctEncode,
   giScreenProbeOctDecode,
@@ -115,7 +117,7 @@ test("R5.01 raw hit and final world qualification remain distinct, compact ABI u
   }
 });
 
-test("R5.01 audit counts actual calls and cached replay without ordinary shader work; R5.05 revert retains exact guard",()=>{
+test("R5.01 audit counts actual calls and cached replay without ordinary shader work; retired R5.05 uses exact guard",()=>{
   const pack=(kind,slot,calls,reasons,cached)=>(kind|(slot<<2)|(calls<<18)|(reasons<<23)|(cached<<28))>>>0;
   assert.deepEqual(decodeGiWorldTraversalAudit(pack(1,42,3,5,2)),{kind:1,materialSlot:42,calls:3,reasons:5,cached:2});
   for(const replay of [null,false,true]){
@@ -123,9 +125,10 @@ test("R5.01 audit counts actual calls and cached replay without ordinary shader 
     assert.doesNotMatch(normal,/var auditCalls|var auditCached/);
     assert.match(audit,/auditCalls=min\(auditCalls/);
     assert.match(audit,replay===true?/let wasCached=\(replay_journal/:/let wasCached=false/);
-    assert.match(normal,/worldTraceFlags & 16u/);
-    assert.match(normal,/gi_tangent_clear_certificate\(hit,tangentOrigin,tangentDirection,tanLen\)/);
+    assert.doesNotMatch(normal,/gi_tangent_clear_certificate|0x52353035u/);
     assert.match(normal,/stepIsWallCheck = true/);
+    assert.match(normal,/let requireShadowCaster = isAnyHit && !stepIsWallCheck/);
+    assert.match(normal,/isAnyHit,\s*requireShadowCaster/);
   }
 });
 
@@ -174,7 +177,7 @@ test("G6-P screen probe WGSL passes preserve 3-stage Compact Indirect isolation,
 
 test("R5.06 actual angular support survives SH projection without synthetic fill",()=>{
  const s=giScreenProbeOctSpatialShWgsl(8,false,true);
- assert.match(s,/wg_direction_count\[flatCell\] = 1u/);
+ assert.match(s,/wg_direction_count\[flatCell\] = select\(0u,1u,cValid\)/);
  assert.match(s,/complete_direction_support = wg_direction_count\[pBaseCell\] == GI_OCT_CELLS/);
  assert.match(s,/sh_r = local_sh_r_sum \* inv4Pi/);
  assert.doesNotMatch(s,/missingOmega|meanLoc|blockFillRad/);
@@ -187,18 +190,38 @@ test("R5.06 actual angular support survives SH projection without synthetic fill
  assert.ok(dc>0&&legacy>dc*10);assert.equal(observed.size,2);assert.equal(truth[1],0);
 });
 
-// R5.05 heap certificate traversal: CPU mirror only checks the exact bounded
-// enumeration invariant; actual BLAS/TLAS geometry is separately GPU-tested.
-test("R5.05 stackless heap skips only proved subtrees, never an unvisited overlapping leaf",()=>{
-  const next=i=>{while((i&1)!==0)i>>>=1;return i===0?0:i+1;};
-  const walk=(leafCount,disjoint,self,cap=64)=>{let i=1,visited=[];for(let n=0;n<cap;n++){if(i===0)return {clear:true,visited};visited.push(i);if(disjoint.has(i)){i=next(i);continue;}if(i<leafCount){i*=2;continue;}if(i!==self)return {clear:false,visited};i=next(i);}return {clear:i===0,visited};};
-  for(const leaves of [1,2,4,8,16,32]){
-    const all=walk(leaves,new Set(),-1);assert.equal(all.clear,false);
-    const onlyLeaves=new Set(Array.from({length:leaves},(_,i)=>leaves+i));
-    assert.equal(walk(leaves,onlyLeaves,-1).clear,true);
-    for(let i=leaves;i<2*leaves;i++){const rest=new Set(onlyLeaves);rest.delete(i);assert.equal(walk(leaves,rest,-1).clear,false);assert.equal(walk(leaves,rest,i).clear,true);}
-  }
-  assert.deepEqual(walk(128,new Set([2,3]),-1),{clear:true,visited:[1,2,3]});
-  assert.equal(walk(128,new Set(Array.from({length:128},(_,i)=>128+i)),-1).clear,false,"no unbounded certification after 64 visits");
-  assert.equal(walk(8,new Set([2,6]),7).clear,false,"other unvisited overlapping subtree cannot be ignored");
+test("exact oct cell vector moments conserve hemisphere measure and independently match dense integration",()=>{
+ for(const size of [4,8]){
+   const sum=[0,0,0,0];
+   for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+     const m=giScreenProbeHemiOctCellMoments(x,y,size);
+     assert.ok(m[2]>0&&m[3]>0);
+     m.forEach((v,i)=>sum[i]+=v);
+     // Independent high-resolution Riemann integration of the original
+     // per-sample Jacobian (not the source's spherical boundary formula).
+     const n=64,step=2/(size*n),dense=[0,0,0,0];
+     for(let j=0;j<n;j++)for(let i=0;i<n;i++){
+       const ex=2*x/size-1+(i+.5)*step,ey=2*y/size-1+(j+.5)*step;
+       const tx=(ex+ey)/2,ty=(ex-ey)/2,z=1-Math.abs(tx)-Math.abs(ty);
+       const len=Math.hypot(tx,ty,z),omega=.5*step*step/(len*len*len);
+       dense[0]+=tx/len*omega;dense[1]+=ty/len*omega;dense[2]+=z/len*omega;dense[3]+=omega;
+     }
+     for(let k=0;k<4;k++)assert.ok(Math.abs(m[k]-dense[k])<3e-5,`size ${size} cell ${x},${y} component ${k}`);
+   }
+   for(let k=0;k<4;k++)assert.ok(Math.abs(sum[k]-[0,0,Math.PI,2*Math.PI][k])<1e-11);
+   const shader=giScreenProbeOctSpatialShWgsl(size);
+   assert.match(shader,/GI_OCT_CELL_MOMENTS\[cellLid\]/);
+   assert.doesNotMatch(shader,/fn gi_hemi_oct_cell_moments/);
+ }
+ const temporal=giScreenProbeOctTemporalWgsl();
+ assert.match(temporal,/wg_new_prio\[pBaseCell \+ cellIdx\] = 1u/);
+ assert.match(temporal,/hasPrevCell && \(wg_new_prio\[flatCell\] & 1u\) == 0u/);
+});
+test("existing exact dense receiver history uses only actual global admission headroom",()=>{
+ const MiB=1024*1024,base=18*MiB,dense=40*MiB,old=36*MiB;
+ assert.equal(giReceiverDenseAdmission(base,dense,old,null),false,"legacy sparse route unchanged without budget");
+ assert.equal(giReceiverDenseAdmission(base,dense,old,{ceiling:3400*MiB,currentBytes:3360*MiB,underPressure:false}),true);
+ assert.equal(giReceiverDenseAdmission(base,dense,old,{ceiling:3400*MiB,currentBytes:3360*MiB+1,underPressure:false}),false);
+ assert.equal(giReceiverDenseAdmission(base,dense,old,{ceiling:3400*MiB,currentBytes:3000*MiB,underPressure:true}),false);
+ assert.equal(giReceiverDenseAdmission(10*MiB,10*MiB,old,null),true,"old exact dense domain retained");
 });

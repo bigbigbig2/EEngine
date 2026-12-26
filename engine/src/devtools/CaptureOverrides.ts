@@ -35,6 +35,7 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.gi-hit-neighbor",
   "revert.gi-cache-rate",
   "revert.gi-cache-vsm",
+  "revert.gi-cache-service-debt",
   // M1 R1–R6 & queue/birth convergence (2026-12-10..11 code-first refactor)
   "revert.gi-cache-multiray",
   "revert.gi-cache-window",
@@ -90,6 +91,18 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m2f-local-vsm-pcss-quality",
   "revert.m2f-sun-shadow-edge",
   "revert.m2f-megalights-local",
+  "revert.transport-direct-demand-skip",
+  "revert.transport-exact-zero-alpha",
+  "revert.transport-exact-query-staging",
+  "revert.transport-shared-exact-pass",
+  "revert.transport-certified-query-wave",
+  "revert.transport-coverage-fanout",
+  "revert.transport-canonical-coverage-profile",
+  "revert.transport-exact-secondary-uber",
+  "revert.transport-linked-secondary-routes",
+  "revert.transport-linked-coverage-routes",
+  "revert.transport-coverage-clear",
+  "revert.gi-receiver-budget",
   // M3 near-field 32-bit VBAO & multi-bounce unbiased diffuse GI (SHaRC 2.0 + ScreenProbes + Merged-CWBVH-8)
   "revert.m3-vbao-fixes",
   "revert.m3-gi-energy-conservation",
@@ -130,9 +143,11 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   // M6 cross-module upstream fixes (M3 off-frustum local light ScreenProbe flush guard; M4 clearcoat secondary tile overflow fallback + fast-sweep bilinear)
   "revert.m3-gi-offfrustum-light",
   "revert.m4-clearcoat-overflow-fallback",
-  "revert.r5-tangent-certificate",
   "revert.r5-receiver-coarse",
-  "revert.r5-receiver-direct"
+  "revert.r5-receiver-direct",
+  "revert.gi-complete-current-receiver",
+  "revert.gi-complete-probe-spatial-support",
+  "revert.gi-balanced-current-moments"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

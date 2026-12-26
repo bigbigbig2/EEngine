@@ -25,6 +25,7 @@ import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccou
 export type LocalVsmBufferKey =
   | "constants"
   | "lightHeaders"
+  | "sourceOptics"
   | "faceProjections"
   | "pageTable"
   | "samplingDescriptors"
@@ -113,12 +114,13 @@ export class LocalVsmResources {
       compQuota * LOCAL_VSM_SLOT_STRIDE * LOCAL_VSM_SLOT_STRIDE * 4
     );
 
-    this.create("constants", LOCAL_VSM_CONSTANTS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.create("constants", LOCAL_VSM_CONSTANTS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.create(
       "lightHeaders",
       LOCAL_VSM_MAX_LIGHTS * LOCAL_VSM_LIGHT_HEADER_BYTES,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     );
+    this.create("sourceOptics", LOCAL_VSM_MAX_LIGHTS * 32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     this.create(
       "faceProjections",
       LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_PROJ_BYTES,

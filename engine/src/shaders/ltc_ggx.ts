@@ -410,8 +410,9 @@ fn ltc_ctx_inv_m(ctx: LtcPixelContext) -> vec4f {
 fn ltc_ctx_coat_inv_m(ctx: LtcPixelContext) -> vec4f {
   return vec4f(unpack2x16float(ctx.coat_m_xy), unpack2x16float(ctx.coat_m_zw));
 }
-fn ltc_ctx_spec_fresnel(ctx: LtcPixelContext) -> vec3f {
-  return vec3f(unpack2x16float(ctx.spec_rg), unpack2x16float(ctx.spec_b_atten).x);
+fn ltc_f90_scale(f90:f32)->f32{return select(1.0,f90,f90>0.0&&f90<1.0);}
+fn ltc_ctx_spec_fresnel(ctx: LtcPixelContext,f90:f32) -> vec3f {
+  return vec3f(unpack2x16float(ctx.spec_rg), unpack2x16float(ctx.spec_b_atten).x)*ltc_f90_scale(f90);
 }
 fn ltc_ctx_base_attenuation(ctx: LtcPixelContext) -> f32 {
   return unpack2x16float(ctx.spec_b_atten).y;
@@ -432,12 +433,12 @@ fn ltc_build_view_tangent(normal: vec3f, view_dir: vec3f) -> vec3f {
 
 // Identical packed LTC context for the proven base/EON direct closure.
 // Do not decode the complete material merely to recover these two fields.
-fn ltc_prepare_base_pixel(n:vec3f, v:vec3f, roughness:f32, f0:vec3f) -> LtcPixelContext {
+fn ltc_prepare_base_pixel(n:vec3f, v:vec3f, roughness:f32, f0:vec3f,f90:f32) -> LtcPixelContext {
   let no_v = clamp(dot(n, v), 0.001, 1.0);
   let ltc = ltc_sample_ggx(roughness, no_v);
   let ltc_e = max(ltc.norm.x + ltc.norm.y, 1.0e-4);
   let ltc_ms = vec3f(1.0) + f0 * (1.0 / ltc_e - 1.0);
-  let spec_f = (f0 * ltc.norm.x + vec3f(ltc.norm.y)) * ltc_ms;
+  let spec_f = (f0 * ltc.norm.x + vec3f(f90*ltc.norm.y)) * ltc_ms;
   let spec_f_max = max(spec_f.x, max(spec_f.y, spec_f.z));
   let flag_bits = 1u | 4u |
     select(0u, 8u, roughness < 0.45 || spec_f_max > 0.08) |
@@ -445,8 +446,8 @@ fn ltc_prepare_base_pixel(n:vec3f, v:vec3f, roughness:f32, f0:vec3f) -> LtcPixel
   return LtcPixelContext(
     pack2x16float(ltc.inv_m.xy),
     pack2x16float(ltc.inv_m.zw),
-    pack2x16float(spec_f.rg),
-    pack2x16float(vec2f(spec_f.b, 1.0)),
+    pack2x16float(spec_f.rg/ltc_f90_scale(f90)),
+    pack2x16float(vec2f(spec_f.b/ltc_f90_scale(f90), 1.0)),
     pack2x16float(vec2f(1.0,0.0)),
     pack2x16float(vec2f(0.0,1.0)),
     flag_bits
@@ -486,8 +487,8 @@ fn ltc_prepare_pixel(geometry: SurfaceGeometry, material: StandardMaterial) -> L
   return LtcPixelContext(
     pack2x16float(ltc.inv_m.xy),
     pack2x16float(ltc.inv_m.zw),
-    pack2x16float(spec_f.rg),
-    pack2x16float(vec2f(spec_f.b, base_atten)),
+    pack2x16float(spec_f.rg/ltc_f90_scale(material.specularF90)),
+    pack2x16float(vec2f(spec_f.b/ltc_f90_scale(material.specularF90), base_atten)),
     pack2x16float(coat_inv_m.xy),
     pack2x16float(coat_inv_m.zw),
     flag_bits | cf_hi
@@ -698,7 +699,7 @@ fn re_direct_rect_area_prepared(
     }
   }
 
-  let spec_fresnel = ltc_ctx_spec_fresnel(ctx);
+  let spec_fresnel = ltc_ctx_spec_fresnel(ctx,material.specularF90);
   let base_atten = ltc_ctx_base_attenuation(ctx);
   let coat_radiance = select(vec3f(0.0), eff_radiance * (ltc_ctx_coat_fresnel(ctx) * coat_f_spec), has_coat);
   let total_diff = eff_radiance * material.diffuse * (f_diff * base_atten);

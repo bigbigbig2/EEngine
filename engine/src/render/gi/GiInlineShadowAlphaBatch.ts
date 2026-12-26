@@ -36,6 +36,12 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
   private replayNext:GPUBuffer|null=null;
   private replayAdvanceGroup:GPUBindGroup|null=null;
 
+  static allocationBytes(device: GPUDevice, capacity: number): number {
+    return GiCore8AlphaTrace.allocationBytes(device, capacity) +
+      capacity * (GI_INLINE_SHADOW_ALPHA_REQUEST_BYTES + GI_CORE8_ALPHA_STATE_BYTES) +
+      GI_INLINE_SHADOW_ALPHA_ARGS_BYTES + 2 * Math.max(16, device.limits.minUniformBufferOffsetAlignment);
+  }
+
   private constructor(device: GPUDevice, readonly capacity: number,
     private readonly tracer: GiCore8AlphaTrace, private readonly resetPipeline: GPUComputePipeline,
     private readonly partitionPipeline: GPUComputePipeline,
@@ -85,16 +91,22 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
   }
 
   get replayNextCount():GPUBuffer {if(this.replayNext===null)throw new Error("Sparse replay not prepared");return this.replayNext;}
-  advanceReplay(pass:GPUComputePassEncoder):void {
+  advanceReplay(pass:GPUComputePassEncoder,gate?:{buffer:GPUBuffer;offset:number}):void {
     if(this.replayAdvanceGroup===null)throw new Error("Sparse replay not prepared");
-    pass.setPipeline(this.replayAdvancePipeline);pass.setBindGroup(0,this.replayAdvanceGroup);pass.dispatchWorkgroups(1);
+    pass.setPipeline(this.replayAdvancePipeline);pass.setBindGroup(0,this.replayAdvanceGroup);
+    if(gate)pass.dispatchWorkgroupsIndirect(gate.buffer,gate.offset);else pass.dispatchWorkgroups(1);
   }
 
+  get withWpo():boolean {return this.tracer.withWpo;}
+  get partial():boolean {return this.tracer.partial;}
   get resultGeometry(): GPUBuffer {return this.tracer.resultGeometry;}
+  get anyHitFrontierBytes():number{return this.tracer.anyHitFrontierBytes;}
+  get diagnosticFrontierReceipt():GPUBuffer|null{return this.tracer.diagnosticFrontierReceipt;}
+  prepareAnyHitFrontier(command:GPUCommandContext,query:GiSceneQuery):boolean{return this.tracer.prepareAnyHitFrontier(command,query);}
 
   get ownedBytes(): number { return this.byteLength + this.tracer.byteLength; }
 
-  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting): Promise<GiInlineShadowAlphaBatch> {
+  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting, withWpo=false,partial=false): Promise<GiInlineShadowAlphaBatch> {
     let reset = resets.get(device);
     if (reset === undefined) {
       const stride = Math.max(16,device.limits.minUniformBufferOffsetAlignment);
@@ -112,7 +124,7 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
       void reset.catch(() => resets.delete(device));
     }
     const [pipeline, partition,advance] = await reset;
-    const tracer = await GiCore8AlphaTrace.create(device,capacity,accounting);
+    const tracer = await GiCore8AlphaTrace.create(device,capacity,accounting,withWpo,partial);
     return new GiInlineShadowAlphaBatch(device,capacity,tracer,pipeline,partition,advance,accounting);
   }
 
@@ -158,20 +170,20 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
 
   /** The owning consumer opens its existing compute pass after clearing material
    * route counters; each successive batch resets its own counters in that pass. */
-  reset(command: GPUCommandContext, pass: GPUComputePassEncoder): void {
+  reset(command: GPUCommandContext, pass: GPUComputePassEncoder,gate?:{buffer:GPUBuffer;offset:number}): void {
     this.observe(command);
     pass.setPipeline(this.resetPipeline);
     pass.setBindGroup(0,this.resetGroup);
-    pass.dispatchWorkgroups(1);
+    if(gate)pass.dispatchWorkgroupsIndirect(gate.buffer,gate.offset);else pass.dispatchWorkgroups(1);
   }
 
   /** Dispatch only compacted lanes. The destination resolve is caller-specific and
    * must follow this in the same command (and before another reset). */
   encode(command: GPUCommandContext, pass: GPUComputePassEncoder, query: GiSceneQuery,
-    materials: GiSceneMaterials, feedback?: GPUBuffer): boolean {
+    materials: GiSceneMaterials, feedback?: GPUBuffer,gate?:{buffer:GPUBuffer;offset:number},anyHitFrontier=false): boolean {
     if (materials.capacity < this.capacity || (materials.coverageVirtual && feedback === undefined)) return false;
     this.observe(command);
     return this.tracer.encode(command,query,materials,this.requests,this.state,this.capacity,this.args,feedback,
-      undefined,{sharedPass:pass,skipMaterialsReset:true});
+      undefined,{sharedPass:pass,skipMaterialsReset:true,resetDispatch:gate,anyHitFrontier});
   }
 }

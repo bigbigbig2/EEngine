@@ -69,12 +69,12 @@ export function flagshipRequest({ root, sceneId, mode, blendPath, glbPath, infoP
   };
 }
 
-export function verifyFlagshipInput(input, expected = null) {
+export function verifyFlagshipInput(input, expected = null, { dependencyIdentity = referenceFile } = {}) {
   if (input?.request?.protocol !== FLAGSHIP_BINDING || !Array.isArray(input.dependencies) ||
       !Array.isArray(input.request.files) || input.request.files.length < 3) throw new Error("UNVERIFIED: legacy reference has no dependency identity");
   if (expected && !isDeepStrictEqual(input.request, expected)) throw new Error("STALE: reference request changed");
   for (const file of [...input.request.files, ...input.dependencies]) {
-    const actual = referenceFile(file.path);
+    const actual = dependencyIdentity(file.path, file);
     if (actual.sha256 !== file.sha256 || actual.bytes !== file.bytes) throw new Error("STALE: dependency content changed: " + file.path);
   }
   const scene = input.request.sceneInfo;
@@ -93,9 +93,9 @@ export function verifyReferenceOutputs(directory, outputs, required) {
   }
 }
 
-export function verifyFlagshipSeed(directory, prefix, seed, request) {
+export function verifyFlagshipSeed(directory, prefix, seed, request, options = {}) {
   const meta = JSON.parse(readFileSync(join(directory, `${prefix}_s${seed}_meta.json`), "utf8"));
-  verifyFlagshipInput(meta.input, { ...request, seed });
+  verifyFlagshipInput(meta.input, { ...request, seed },options);
   if (meta.protocol !== "eengine-flagship-cycles-seed-v1" || meta.seed !== seed || meta.mode !== prefix || meta.sceneId !== request.sceneId ||
       meta.samplesPerSeed !== request.quality.samplesPerSeed || meta.maxBounces !== request.quality.maxBounces ||
       meta.blenderVersion !== request.blender || !isDeepStrictEqual([meta.width, meta.height], request.resolution)) {
@@ -110,12 +110,15 @@ export function verifyFlagshipSeed(directory, prefix, seed, request) {
   return meta;
 }
 
-export function verifyFlagshipManifest(directory, manifest) {
+export function verifyFlagshipManifest(directory, manifest, options = {}) {
+  const domains=options.domains??["source","canonical"];
+  if(!Array.isArray(domains)||!domains.length||new Set(domains).size!==domains.length||domains.some(x=>!["source","canonical"].includes(x)))throw Error("Invalid explicitly selected reference domains");
   if (manifest?.protocol !== CACHE_PROTOCOL || manifest.bindingProtocol !== FLAGSHIP_BINDING) throw new Error("UNVERIFIED: legacy flagship reference requires dependency-bound receipts");
   if (sourceKey(manifest.source) !== manifest.linearKey || canonicalKey(manifest.canonical) !== manifest.canonicalKey) throw new Error("STALE: reference key mismatch");
   const required = [];
   for (const [prefix, identity] of [["source", manifest.source], ["canonical", manifest.canonical]]) {
-    verifyFlagshipInput(identity.input);
+    if(!domains.includes(prefix)) continue;
+    verifyFlagshipInput(identity.input,null,options);
     const request = identity.input.request;
     if (request.mode !== prefix || request.sceneId !== manifest.sceneId || identity.blender !== request.blender ||
         (prefix === "source" ? identity.sourceHash : identity.sceneHash) !== request.files[0].sha256 ||
@@ -124,7 +127,7 @@ export function verifyFlagshipManifest(directory, manifest) {
     const seeds = identity.quality?.seeds;
     if (!Array.isArray(seeds) || seeds.length < 2 || new Set(seeds).size !== seeds.length) throw new Error("INVALID: reference seed set missing");
     for (const seed of seeds) {
-      const meta = verifyFlagshipSeed(directory, prefix, seed, request);
+      const meta = verifyFlagshipSeed(directory, prefix, seed, request, options);
       if (!isDeepStrictEqual(meta.input.dependencies, identity.input.dependencies)) throw new Error("INVALID: seed ensemble dependency mismatch");
     }
     required.push(...seeds.map(seed => `${prefix}_s${seed}.f32`), `${prefix}_linear.f32`, `${prefix}_engine_display.png`);

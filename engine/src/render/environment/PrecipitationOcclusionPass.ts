@@ -998,7 +998,7 @@ export class PrecipitationOcclusionPass {
       false,
       existing?.execution,
       "opaque",
-      mainExecution.instances
+      mainExecution.instances,undefined,undefined,mainExecution.globalWindOwner
     );
 
     this.executionRecord = {

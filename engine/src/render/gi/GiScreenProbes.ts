@@ -1,9 +1,11 @@
+import type {GiSourceExactDomain} from "./GiSourceExactFallback.js";
+import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
 import { giReceiverAtlasLayout } from "../../shaders/gi/gi_receiver_atlas.js";
 import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "./GiInlineAlphaReplay.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue, lazyPipelineShaderModule } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
@@ -69,6 +71,8 @@ export interface GiScreenProbeOutput {
 }
 
 export interface GiScreenProbeEncodeInput {
+  readonly sourceExact?:(domain:GiSourceExactDomain)=>boolean;
+  readonly opticalBroadphase?:{readonly active:boolean;readonly complete:boolean;readonly boxes:readonly {readonly min:readonly[number,number,number];readonly max:readonly[number,number,number]}[]};
   readonly view: GPUViewContext;
   readonly width: number;
   readonly height: number;
@@ -89,6 +93,7 @@ export interface GiScreenProbeEncodeInput {
   readonly instanceId?: GPUTexture;
   readonly gbufRt2?: GPUTexture;
   readonly gbufFrameIndex?: number;
+  readonly previousReceiverIdentity?:{readonly texture:GPUTexture;readonly revisions:GPUBuffer;readonly currBase:number;readonly prevBase:number};
   readonly prevLit?: PrevLitHistorySnapshot | null;
   readonly worldSdf: GiWorldSdf;
   readonly surfaceCache: GiSurfaceCache;
@@ -128,12 +133,13 @@ interface ScreenProbeOctPipelines {
   readonly screenTrace: GPUComputePipeline;
   readonly octTemporal: GPUComputePipeline;
   readonly worldGuiding: boolean;
+  readonly balancedCurrent:boolean;
 }
 
 const corePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCorePipelines>>();
-const cwbvh8TracePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCwbvh8TracePipeline | null>>();
-const cwbvh8AlphaReplayCache=new WeakMap<GPUDevice,Promise<GiInlineAlphaReplayPipelines>>();
-const cwbvh8ShadePipelineCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
+const cwbvh8TracePipelineCache = new WeakMap<GPUDevice, Map<string,Promise<ScreenProbeCwbvh8TracePipeline | null>>>();
+const cwbvh8AlphaReplayCache=new WeakMap<GPUDevice,Map<string,Promise<GiInlineAlphaReplayPipelines>>>();
+const cwbvh8ShadePipelineCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
 const sdfWorldTraceCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 const octPipelineCache = new WeakMap<GPUDevice, Map<4 | 8, Promise<ScreenProbeOctPipelines>>>();
 const octSpatialShPipelineCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
@@ -146,13 +152,13 @@ function compileCompute(
   priority: PipelineCompilationPriority
 ): Promise<GPUComputePipeline> {
   const queue = PipelineCompilationQueue.forDevice(device);
-  const module = device.createShaderModule({ label, code });
+  const module = lazyPipelineShaderModule(device,()=>({label,code}));
   return queue.run(
     () =>
       device.createComputePipelineAsync({
         label,
         layout: "auto",
-        compute: { module, entryPoint },
+        compute: { module:module(), entryPoint },
       }),
     label,
     priority
@@ -161,12 +167,16 @@ function compileCompute(
 
 function compileCwbvh8TracePipeline(
   device: GPUDevice,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,
+  withWpo=false,partial=false
 ): Promise<ScreenProbeCwbvh8TracePipeline | null> {
   if ((device.limits?.maxStorageBuffersPerShaderStage ?? 8) < 14) {
     return Promise.resolve(null);
   }
-  let pending = cwbvh8TracePipelineCache.get(device);
+  let variants=cwbvh8TracePipelineCache.get(device);
+  if(variants===undefined){variants=new Map();cwbvh8TracePipelineCache.set(device,variants);}
+  const key=`${withWpo}/${partial}`;
+  let pending=variants.get(key);
   if (pending === undefined) {
     const C = GPUShaderStage.COMPUTE;
     const g0Layout = device.createBindGroupLayout({
@@ -183,7 +193,7 @@ function compileCwbvh8TracePipeline(
       label: "GI/screen probe CWBVH-8 g1",
       entries: [
         { binding: 0, visibility: C, buffer: { type: "read-only-storage" } },
-        { binding: 1, visibility: C, buffer: { type: "read-only-storage" } },
+        { binding: 1, visibility: C, buffer: { type: partial?"storage":"read-only-storage" } },
         { binding: 2, visibility: C, buffer: { type: "read-only-storage" } },
         { binding: 3, visibility: C, buffer: { type: "read-only-storage" } },
         { binding: 4, visibility: C, buffer: { type: "read-only-storage" } },
@@ -193,12 +203,18 @@ function compileCwbvh8TracePipeline(
         { binding: 8, visibility: C, buffer: { type: "read-only-storage" } },
         { binding: 9, visibility: C, buffer: { type: "uniform" } },
         { binding: 10, visibility: C, buffer: { type: "read-only-storage" } },
+        ...(withWpo?[
+          {binding:11,visibility:C,buffer:{type:"uniform"}},
+          {binding:12,visibility:C,buffer:{type:"uniform"}},
+          {binding:13,visibility:C,texture:{sampleType:"float"}},
+          {binding:14,visibility:C,sampler:{type:"filtering"}}
+        ] as GPUBindGroupLayoutEntry[]:[]),
       ],
     });
-    const module = device.createShaderModule({
+    const module = lazyPipelineShaderModule(device,()=>({
       label: "GI/screen probe world trace CWBVH-8",
-      code: giScreenProbeWorldTraceCwbvh8Wgsl(),
-    });
+      code: giMissingLeafFeedbackWgsl(giScreenProbeWorldTraceCwbvh8Wgsl(null,false,withWpo),partial),
+    }));
     const pipeLayout = device.createPipelineLayout({
       label: "GI/screen probe world trace CWBVH-8 layout",
       bindGroupLayouts: [g0Layout, g1Layout],
@@ -210,7 +226,7 @@ function compileCwbvh8TracePipeline(
           device.createComputePipelineAsync({
             label: "GI/screen probe world trace CWBVH-8",
             layout: pipeLayout,
-            compute: { module, entryPoint: "gi_screen_probe_world_trace_cwbvh8" },
+            compute: { module:module(), entryPoint: "gi_screen_probe_world_trace_cwbvh8" },
           }),
         "GI/screen probe world trace CWBVH-8",
         priority
@@ -220,9 +236,9 @@ function compileCwbvh8TracePipeline(
         g0Layout,
         g1Layout,
       }));
-    cwbvh8TracePipelineCache.set(device, pending);
+    variants.set(key,pending);
     void pending.catch(() => {
-      cwbvh8TracePipelineCache.delete(device);
+      variants!.delete(key);
     });
   }
   return pending;
@@ -231,25 +247,26 @@ function compileCwbvh8TracePipeline(
 function compileCwbvh8ShadePipeline(
   device: GPUDevice,
   physical: boolean,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,resolvedDynamicLocal=false
 ): Promise<GPUComputePipeline> {
   let byPhys = cwbvh8ShadePipelineCache.get(device);
   if (byPhys === undefined) {
     byPhys = new Map();
     cwbvh8ShadePipelineCache.set(device, byPhys);
   }
-  let pending = byPhys.get(physical);
+  const key=physical+"/"+resolvedDynamicLocal;
+  let pending = byPhys.get(key);
   if (pending === undefined) {
     pending = compileCompute(
       device,
       `GI/screen probe world shade CWBVH-8 (${physical ? "physical" : "authored"})`,
-      giScreenProbeWorldShadeCwbvh8Wgsl(physical),
+      giScreenProbeWorldShadeCwbvh8Wgsl(physical,resolvedDynamicLocal),
       "gi_screen_probe_world_shade_cwbvh8",
       priority
     );
-    byPhys.set(physical, pending);
+    byPhys.set(key,pending);
     void pending.catch(() => {
-      if (byPhys!.get(physical) === pending) byPhys!.delete(physical);
+      if (byPhys!.get(key) === pending) byPhys!.delete(key);
     });
   }
   return pending;
@@ -287,14 +304,14 @@ function compileCorePipelines(
       compileCompute(device, "GI/screen probe prepare", giScreenProbePrepareWgsl(), "gi_screen_probe_prepare", priority),
       compileCompute(device, "GI/screen probe sort misses", giScreenProbeSortMissesWgsl(), "gi_screen_probe_sort_misses", priority),
       compileCompute(device, "GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve", priority),
-      compileCompute(device, "GI/screen probe sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, false, true), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, false, true,false,supportsBalancedProbe(device,8)), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe env sh spatial s1", giScreenProbeShSpatialWgsl(1, 0, true, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe env sh spatial s2 temporal", giScreenProbeShSpatialWgsl(2, 0, false, true, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2, 0, false, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s4", giScreenProbeShSpatialWgsl(4, 10, false, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s8", giScreenProbeShSpatialWgsl(8, 6, false, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe world feedback", giScreenProbeWorldFeedbackWgsl(), "gi_screen_probe_world_feedback", priority),
-      compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(), "gi_edge_stabilize", priority),
+      compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(true), "gi_edge_stabilize", priority),
     ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeEnvShSpatial, probeEnvShSpatial2Temporal, probeShSpatial3, probeShSpatial4, probeShSpatial8, probeWorldFeedback, edgeStabilize]) => ({
       place,
       prepare,
@@ -317,6 +334,9 @@ function compileCorePipelines(
   return pending;
 }
 
+function supportsBalancedProbe(device:GPUDevice,octSize:4|8):boolean{
+  const n=device.limits?.maxStorageBuffersPerShaderStage??8;return octSize===8&&n>=14;
+}
 function compileOctPipelines(
   device: GPUDevice,
   octSize: 4 | 8,
@@ -331,14 +351,16 @@ function compileOctPipelines(
   if (pending === undefined) {
     const subgroups = device.features.has("subgroups");
     const worldGuiding = octSize === 8 && (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 10;
+    const balancedCurrent=supportsBalancedProbe(device,octSize);
     const suffix = `${octSize}x${octSize}`;
     pending = Promise.all([
-      compileCompute(device, `GI/screen probe march ${suffix}`, giScreenProbeScreenTraceWgsl(subgroups, octSize, worldGuiding), "gi_screen_probe_screen_trace", priority),
+      compileCompute(device, `GI/screen probe march ${suffix}`, giScreenProbeScreenTraceWgsl(subgroups, octSize, worldGuiding, balancedCurrent), "gi_screen_probe_screen_trace", priority),
       compileCompute(device, `GI/screen probe oct temporal ${suffix}`, giScreenProbeOctTemporalWgsl(octSize), "gi_screen_probe_oct_temporal", priority),
     ]).then(([screenTrace, octTemporal]) => ({
       screenTrace,
       octTemporal,
       worldGuiding,
+      balancedCurrent,
     }));
     byOct.set(octSize, pending);
     void pending.catch(() => {
@@ -368,7 +390,7 @@ function compileOctSpatialShPipeline(
     pending = compileCompute(
       device,
       label,
-      giScreenProbeOctSpatialShWgsl(octSize, false, physical, true, false),
+      giScreenProbeOctSpatialShWgsl(octSize, false, physical, true, false,supportsBalancedProbe(device,octSize)),
       "gi_screen_probe_oct_spatial_sh",
       priority
     );
@@ -412,6 +434,7 @@ interface ScreenProbeViewResources {
   readonly probeShTmp1: GPUTexture;
   readonly probeShTmp1View: GPUTextureView;
   readonly probeEnvSh: GPUBuffer;
+  readonly balancedMomentReceipt:GPUBuffer|null;
   readonly outEnvSh0: readonly [GPUTexture, GPUTexture];
   readonly outEnvSh0View: readonly [GPUTextureView, GPUTextureView];
   readonly outEnvSh1: readonly [GPUTexture, GPUTexture];
@@ -427,6 +450,7 @@ interface ScreenProbeViewResources {
   readonly outMetaView: readonly [GPUTextureView, GPUTextureView];
   readonly receiverCounter: GPUBuffer;
   readonly receiverFineCapacity: number;
+  readonly receiverDenseAdmission:{readonly dense:boolean;readonly localBudget:number;readonly denseBytes:number;readonly global:GiReceiverBudgetSnapshot|null};
   readonly probeGeometry: GPUBuffer;
   readonly raySamples: GPUBuffer;
   readonly rayDirs: GPUBuffer;
@@ -458,6 +482,7 @@ interface ScreenProbeViewResources {
   probeEnvShSpatial2G0: readonly [GPUBindGroup, GPUBindGroup] | null;
   ping: 0 | 1;
   hasHistory: boolean;
+  lastGbufFrameIndex:number;
   hasPrevCamPose: boolean;
   staticFrames: number;
   stableMotionFrames: number;
@@ -474,9 +499,18 @@ interface ScreenProbeViewResources {
  * 1-Pass 16x16 LDS Edge Stabilizer). Zero Brick SH, zero WRC, zero V5 decode, zero per-frame
  * createBindGroup()/createView() allocations, coalesced into 1 Compute Pass Scope (`GI/ScreenProbes`).
  */
+export interface GiReceiverBudgetSnapshot{readonly ceiling:number;readonly currentBytes:number;readonly underPressure:boolean}
+/** Existing exact dense history is admitted through actual global accounting,
+ * not a GPU model or an arbitrary larger owner cap. Sparse current-only
+ * spill remains the fallback when the physical resource envelope cannot fit. */
+export function giReceiverDenseAdmission(baseBytes:number,denseBytes:number,localBudget:number,global:GiReceiverBudgetSnapshot|null):boolean{
+ if(baseBytes+denseBytes<=localBudget)return true;
+ return global!==null&&!global.underPressure&&global.currentBytes+denseBytes<=global.ceiling;
+}
 export class GiScreenProbes {
   private readonly device: GPUDevice;
   private readonly accounting: ResourceAccounting | undefined;
+  private readonly receiverBudget:(()=>GiReceiverBudgetSnapshot|null)|undefined;
   private readonly views = new Map<GPUViewContext, ScreenProbeViewResources>();
   private readonly sharedHandles: ResourceHandle[] = [];
   private readonly bindGroups = new GpuBindGroupCache(96);
@@ -507,8 +541,10 @@ export class GiScreenProbes {
   private noiseHandle: ResourceHandle | null = null;
   private pipelines: ScreenProbeCorePipelines | null = null;
   private cwbvh8Pipeline: ScreenProbeCwbvh8TracePipeline | null = null;
-  private cwbvh8AlphaReplay:GiInlineAlphaReplayPipelines|null=null;
+  private readonly cwbvh8AlphaReplay=new Map<string,GiInlineAlphaReplayPipelines>();
+  private readonly cwbvh8ProfilePipelines=new Map<string,ScreenProbeCwbvh8TracePipeline>();
   private readonly cwbvh8ShadePipelines = new Map<boolean, GPUComputePipeline>();
+  private readonly cwbvh8ResolvedDynamicShadePipelines=new Map<boolean,GPUComputePipeline>();
   private sdfWorldTracePipeline: GPUComputePipeline | null = null;
   private readonly octPipelines = new Map<4 | 8, ScreenProbeOctPipelines>();
   private readonly octSpatialShPipelines = new Map<string, GPUComputePipeline>();
@@ -516,9 +552,10 @@ export class GiScreenProbes {
   private readonly pendingJobs = new Set<Promise<void>>();
   private stopped = false;
 
-  private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined) {
+  private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined,receiverBudget?:()=>GiReceiverBudgetSnapshot|null) {
     this.device = device;
     this.accounting = accounting;
+    this.receiverBudget=receiverBudget;
     this.dummyNoise = device.createBuffer({
       label: "GI screen probes dummy noise",
       size: 16,
@@ -600,9 +637,9 @@ export class GiScreenProbes {
   static async create(
     device: GPUDevice,
     accounting?: ResourceAccounting,
-    initial?: Readonly<{ octSize?: 4 | 8; physical?: boolean; worldMode?: GiWorldTraceMode }>
+    initial?: Readonly<{ octSize?: 4 | 8; physical?: boolean; worldMode?: GiWorldTraceMode;receiverBudget?:()=>GiReceiverBudgetSnapshot|null }>
   ): Promise<GiScreenProbes> {
-    const owner = new GiScreenProbes(device, accounting);
+    const owner = new GiScreenProbes(device, accounting,initial?.receiverBudget);
     const coreJob = compileCorePipelines(device).then((compiled) => {
       if (owner.stopped) return;
       owner.pipelines = compiled;
@@ -642,41 +679,36 @@ export class GiScreenProbes {
     }
   }
 
-  private ensureCwbvh8AlphaReplay(g0:GPUBindGroupLayout):void {
-    const key="cwbvh8-alpha-replay";
-    if(this.stopped||this.cwbvh8AlphaReplay!==null||this.pendingVariants.has(key))return;
+  private ensureCwbvh8AlphaReplay(g0:GPUBindGroupLayout,withWpo=false,partial=false):void {
+    const profile=`${withWpo}/${partial}`;
+    const key="cwbvh8-alpha-replay/"+profile;
+    if(this.stopped||this.cwbvh8AlphaReplay.has(profile)||this.pendingVariants.has(key))return;
     this.pendingVariants.add(key);
-    let task=cwbvh8AlphaReplayCache.get(this.device);
+    let cache=cwbvh8AlphaReplayCache.get(this.device);
+    if(cache===undefined){cache=new Map();cwbvh8AlphaReplayCache.set(this.device,cache);}
+    let task=cache.get(profile);
     if(task===undefined){
       task=compileGiInlineAlphaReplay(this.device,"GI/Screen exact path",g0,
-        "gi_screen_probe_world_trace_cwbvh8",giScreenProbeWorldTraceCwbvh8Wgsl,4);
-      cwbvh8AlphaReplayCache.set(this.device,task);
-      void task.catch(()=>cwbvh8AlphaReplayCache.delete(this.device));
+        "gi_screen_probe_world_trace_cwbvh8",(resume,wpo)=>giScreenProbeWorldTraceCwbvh8Wgsl(resume,false,wpo),4,true,undefined,withWpo,partial);
+      cache.set(profile,task);
+      void task.catch(()=>cache!.delete(profile));
     }
-    this.trackJob(task.then(p=>{if(!this.stopped)this.cwbvh8AlphaReplay=p;})
+    this.trackJob(task.then(p=>{if(!this.stopped)this.cwbvh8AlphaReplay.set(profile,p);})
       .finally(()=>this.pendingVariants.delete(key)),key);
   }
 
-  private ensureCwbvh8Trace(): void {
-    const key = "cwbvh8-trace";
-    if (
-      this.stopped ||
-      this.cwbvh8Pipeline !== null ||
-      this.pendingVariants.has(key) ||
-      (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) < 14
-    ) {
-      return;
-    }
+  private ensureCwbvh8Trace(withWpo=false,partial=false):void {
+    const profile=`${withWpo}/${partial}`;
+    const key="cwbvh8-trace/"+profile;
+    if(this.stopped||this.cwbvh8ProfilePipelines.has(profile)||this.pendingVariants.has(key)||
+       (this.device.limits?.maxStorageBuffersPerShaderStage??8)<14)return;
     this.pendingVariants.add(key);
-    const job = compileCwbvh8TracePipeline(this.device, PipelineCompilationPriority.Normal)
-      .then((compiled) => {
-        if (this.stopped) return;
-        this.cwbvh8Pipeline = compiled;
-      })
-      .finally(() => {
-        this.pendingVariants.delete(key);
-      });
-    this.trackJob(job, key);
+    const job=compileCwbvh8TracePipeline(this.device,PipelineCompilationPriority.Normal,withWpo,partial)
+      .then(compiled=>{if(!this.stopped&&compiled!==null){
+        this.cwbvh8ProfilePipelines.set(profile,compiled);
+        if(!withWpo&&!partial)this.cwbvh8Pipeline=compiled;
+      }}).finally(()=>this.pendingVariants.delete(key));
+    this.trackJob(job,key);
   }
 
   private ensureSdfWorldTrace(): void {
@@ -736,16 +768,17 @@ export class GiScreenProbes {
     this.trackJob(job, key);
   }
 
-  private ensureCwbvh8ShadeVariant(physical: boolean): void {
-    const key = `cwbvh8-shade:${physical ? "phys" : "auth"}`;
-    if (this.stopped || this.cwbvh8ShadePipelines.has(physical) || this.pendingVariants.has(key)) {
+  private ensureCwbvh8ShadeVariant(physical: boolean,resolvedDynamicLocal=false): void {
+    const key = `cwbvh8-shade:${physical ? "phys" : "auth"}:${resolvedDynamicLocal}`;
+    const pipelines=resolvedDynamicLocal?this.cwbvh8ResolvedDynamicShadePipelines:this.cwbvh8ShadePipelines;
+    if (this.stopped || pipelines.has(physical) || this.pendingVariants.has(key)) {
       return;
     }
     this.pendingVariants.add(key);
-    const job = compileCwbvh8ShadePipeline(this.device, physical, PipelineCompilationPriority.Normal)
+    const job = compileCwbvh8ShadePipeline(this.device, physical, PipelineCompilationPriority.Normal,resolvedDynamicLocal)
       .then((compiled) => {
         if (this.stopped) return;
-        this.cwbvh8ShadePipelines.set(physical, compiled);
+        pipelines.set(physical, compiled);
       })
       .finally(() => {
         this.pendingVariants.delete(key);
@@ -884,6 +917,8 @@ export class GiScreenProbes {
     readonly hitQueue: GPUBuffer;
     readonly sortedMissQueue: GPUBuffer;
     readonly cwbvhHits: GPUBuffer;
+    readonly receiverDenseAdmission:ScreenProbeViewResources["receiverDenseAdmission"];
+    readonly receiverFineCapacity:number;readonly receiverAllocatedBytes:number;
     readonly counters: GPUBuffer;
     readonly octHistory: readonly [GPUTexture, GPUTexture];
     readonly probeSh0: GPUTexture;
@@ -914,6 +949,8 @@ export class GiScreenProbes {
       hitQueue: state.rayQueue,
       sortedMissQueue: state.sortedMissQueue,
       cwbvhHits: state.cwbvhHits,
+      receiverDenseAdmission:state.receiverDenseAdmission,receiverFineCapacity:state.receiverFineCapacity,
+      receiverAllocatedBytes:2*(state.outSh0[0].width*state.outSh0[0].height*16+state.outSh1[0].width*state.outSh1[0].height*16+state.outMeta[0].width*state.outMeta[0].height*8),
       counters: state.counters,
       octHistory: state.octHistory,
       probeSh0: state.probeSh0,
@@ -937,6 +974,14 @@ export class GiScreenProbes {
     };
   }
 
+  /** Diagnostic-only explicit A/B transition. The caller has stopped view
+   * submission and supplies its last actual fence; no ordinary allocation
+   * reacts to fluctuating global headroom. */
+  async resetReceiverBudgetForDiagnostic(view:GPUViewContext,fence:Promise<void>):Promise<void>{
+    const prior=this.views.get(view);if(prior===undefined)return;
+    await fence;
+    if(this.views.get(view)===prior){this.views.delete(view);this.destroyViewResources(prior);}
+  }
   /** Ensures per-View probe textures match `(width, height, profile)` and returns the
    * output bindings (17/18/19) for `GiRendererFrame` targeting this frame's `state.ping` slot. */
   prepareView(
@@ -1047,6 +1092,7 @@ export class GiScreenProbes {
     const probeSh1 = makeTex("GI/screen probe SH1", "rgba32uint", 16);
     const probeShTmp0 = makeTex("GI/screen probe SH0 tmp", "rgba32uint", 16);
     const probeShTmp1 = makeTex("GI/screen probe SH1 tmp", "rgba32uint", 16);
+    const balancedMomentReceipt=supportsBalancedProbe(device,octSize)?makeBuf("GI/balanced moment receipt",Math.max(1,grid.count)*80,rw):null;
     const probeEnvSh = makeBuf("GI/screen probe env SH", Math.max(1, grid.count) * 32, rw);
     const outEnvSh0: readonly [GPUTexture, GPUTexture] = [
       makeTex("GI/screen probe out env SH0 A", "rgba32uint", 16),
@@ -1092,9 +1138,12 @@ export class GiScreenProbes {
     const receiverCounter=makeBuf("GI/receiver sparse demand",16,rw);
     let hi=pxGrid.count,lo=0;
     const budget=profile==="performance"?36*1024*1024:Number.MAX_SAFE_INTEGER;
-    while(lo<hi){const m=Math.ceil((lo+hi)/2);if(bytes+giReceiverAtlasLayout(width,height,m).bytes<=budget)lo=m;else hi=m-1;}
+    const denseBytes=pxGrid.count*80;
+    const globalBudget=captureAmortizationOff("revert.gi-receiver-budget")?null:this.receiverBudget?.()??null;
+    const dense=giReceiverDenseAdmission(bytes,denseBytes,budget,globalBudget);
+    if(!dense)while(lo<hi){const m=Math.ceil((lo+hi)/2);if(bytes+giReceiverAtlasLayout(width,height,m).bytes<=budget)lo=m;else hi=m-1;}
     const atlas=giReceiverAtlasLayout(width,height,lo);
-    const dense=bytes+pxGrid.count*80<=budget;
+    const receiverDenseAdmission=Object.freeze({dense,localBudget:budget,denseBytes,global:globalBudget});
     const makeReceiver=(label:string,format:GPUTextureFormat,bpp:number,dir=false)=>makeTexSized(label,dense?pxGrid.width:atlas.atlasWidth,dense?pxGrid.height:(dir?atlas.sh0Height:atlas.recordHeight),format,bpp);
     const outSh0: readonly [GPUTexture,GPUTexture]=[makeReceiver("GI/receiver SH0 A","rgba32uint",16,true),makeReceiver("GI/receiver SH0 B","rgba32uint",16,true)];
     const outSh1: readonly [GPUTexture,GPUTexture]=[makeReceiver("GI/receiver SH1 A","rgba32uint",16),makeReceiver("GI/receiver SH1 B","rgba32uint",16)];
@@ -1133,6 +1182,7 @@ export class GiScreenProbes {
       probeShTmp1,
       probeShTmp1View: probeShTmp1.createView(),
       probeEnvSh,
+      balancedMomentReceipt,
       outEnvSh0,
       outEnvSh0View: [outEnvSh0[0].createView(), outEnvSh0[1].createView()],
       outEnvSh1,
@@ -1145,7 +1195,7 @@ export class GiScreenProbes {
       outSh1View: [outSh1[0].createView(), outSh1[1].createView()],
       outMeta,
       outMetaView: [outMeta[0].createView(), outMeta[1].createView()],
-      receiverCounter, receiverFineCapacity: dense?pxGrid.count:atlas.fineCapacity,
+      receiverCounter, receiverFineCapacity: dense?pxGrid.count:atlas.fineCapacity,receiverDenseAdmission,
       probeGeometry,
       raySamples,
       rayDirs,
@@ -1177,6 +1227,7 @@ export class GiScreenProbes {
       probeEnvShSpatial2G0: null,
       ping: 0,
       hasHistory: false,
+      lastGbufFrameIndex:-1,
       hasPrevCamPose: false,
       staticFrames: 0,
       stableMotionFrames: 0,
@@ -1283,10 +1334,14 @@ export class GiScreenProbes {
           { binding: 8, resource: state.octFilteredView },
           { binding: 9, resource: { buffer: state.octSkyHistory[cur] } },
           { binding: 10, resource: { buffer: state.probeEnvSh } },
+          ...(octPipes.balancedCurrent?[
+            {binding:11,resource:{buffer:state.raySamples}},
+            {binding:12,resource:{buffer:state.rayDirs}},
+          ]:[]),
         ],
       });
     state.octSpatialShG0 = [makeOctSpatialSh(0), makeOctSpatialSh(1)];
-    state.octSpatialShEmptyG1 = device.createBindGroup({
+    state.octSpatialShEmptyG1 = octPipes.balancedCurrent?null:device.createBindGroup({
       label: "GI/oct spatial sh empty g1",
       layout: octSpatialPipe.getBindGroupLayout(1),
       entries: [],
@@ -1317,6 +1372,7 @@ export class GiScreenProbes {
         { binding: 5, resource: state.probeShTmp0View },
         { binding: 6, resource: state.probeShTmp1View },
         { binding: 7, resource: { buffer: state.probeEnvSh } },
+        ...(supportsBalancedProbe(device,8)?[{binding:8,resource:{buffer:state.balancedMomentReceipt??state.probeEnvSh}}]:[]),
       ],
     });
     // 2-pass (s1 -> s2 + 0-frame-reactive temporal reprojection) coplanar filter on EnvDirect SH-L1:
@@ -1418,6 +1474,7 @@ export class GiScreenProbes {
     state.probeShTmp0.destroy();
     state.probeShTmp1.destroy();
     state.probeEnvSh.destroy();
+    state.balancedMomentReceipt?.destroy();
     state.outEnvSh0[0].destroy();
     state.outEnvSh0[1].destroy();
     state.outEnvSh1[0].destroy();
@@ -1469,6 +1526,7 @@ export class GiScreenProbes {
 
     const rollbackPing = state.ping;
     const rollbackHasHistory = state.hasHistory;
+    const rollbackGbufFrameIndex=state.lastGbufFrameIndex;
     const rollbackHasPrevCamPose = state.hasPrevCamPose;
     state.rollbackPrevVp.set(state.prevViewProjection);
     state.rollbackPrevCamPos.set(state.prevCamPos);
@@ -1543,6 +1601,11 @@ export class GiScreenProbes {
     state.staticFrames = cameraStatic ? Math.min(state.staticFrames + 1, 16) : 0;
     state.stableMotionFrames = cameraStatic || gentleMotion ? Math.min(state.stableMotionFrames + 1, 16) : 0;
     const responseCode = u32[9]!;
+    const priorReceiver=input.previousReceiverIdentity;
+    const exactPriorView=priorReceiver!==undefined&&input.gbufFrameIndex!==undefined&&state.lastGbufFrameIndex>=0&&
+      input.gbufFrameIndex===state.lastGbufFrameIndex+1&&cameraStatic&&!resetHistory&&
+      priorReceiver.texture.width===input.width&&priorReceiver.texture.height===input.height;
+
     const checkerboard =
       state.staticFrames >= 8 &&
       !resetHistory &&
@@ -1558,16 +1621,21 @@ export class GiScreenProbes {
       input.query.shadowInlineReady &&
       !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
       (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
-    const cwbvhPipe = this.cwbvh8Pipeline;
+    const withWpo=input.query?.hasWindGeometry===true;
+    const partial=input.query?.hasMissingSubtrees===true;
+    const queryProfile=`${withWpo}/${partial}`;
+    const cwbvhPipe=this.cwbvh8ProfilePipelines.get(queryProfile)??null;
+    if(withWpo&&(!input.query!.wpoAuxiliaryReady||input.query!.windBindings(command)===undefined))return false;
     const cwbvhShadePipe = this.cwbvh8ShadePipelines.get(physical) ?? null;
     if (allowCwbvh8) {
-      if (cwbvhPipe === null) this.ensureCwbvh8Trace();
+      if (cwbvhPipe === null) this.ensureCwbvh8Trace(withWpo,partial);
       if (cwbvhShadePipe === null) this.ensureCwbvh8ShadeVariant(physical);
     }
     const cwbvh8Active =
       allowCwbvh8 &&
       cwbvhPipe !== null &&
       cwbvhShadePipe !== null;
+    if ((withWpo||partial)&&!cwbvh8Active)return false;
     if (!cwbvh8Active && this.sdfWorldTracePipeline === null) {
       this.ensureSdfWorldTrace();
     }
@@ -1582,6 +1650,9 @@ export class GiScreenProbes {
     // bit 4096: revert M3 real dynamic surface shading (restores legacy amb.diffuse * 0.35 fake fill).
     // bit 8192: revert M3 GI Roofline split/slimming.
     // bit 16384: flush EnvDirect temporal history on frame 0 (sky/sun/cloud/weather change -> 0-frame lag).
+    const balancedCurrent=octPipes.balancedCurrent&&state.spp===8&&cwbvh8Active&&!withWpo&&!partial&&input.opticalBroadphase?.active!==true&&exactPriorView&&responseCode===0&&
+      input.surfaceCache.currentTransportDirtyCount===0&&!input.resetEnvHistory&&
+      !captureAmortizationOff("revert.gi-balanced-current-moments");
     u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0) |
       (captureAmortizationOff("revert.gi-screen-diffuse") ? 0 : 4) |
       (captureAmortizationOff("revert.gi-probe-clamps") ? 8 : 0) |
@@ -1593,7 +1664,8 @@ export class GiScreenProbes {
       (cwbvh8Active ? 2048 : 0) |
       (captureAmortizationOff("revert.m3-gi-dynamic-shading") ? 4096 : 0) |
       (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8192 : 0) |
-      (input.resetEnvHistory ? 16384 : 0);
+      (input.resetEnvHistory ? 16384 : 0) |
+      (captureAmortizationOff("revert.gi-complete-probe-spatial-support") ? 2097152 : 0) | (balancedCurrent?4194304:0);
     const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
@@ -1603,7 +1675,30 @@ export class GiScreenProbes {
     f32[48] = 1.0;
     f32[49] = 1.0;
     f32[50] = input.surfaceCache.currentTransportDirtyCount;
-    f32[51] = 0.0;
+    // Private unused exposureScale.w bit carrier, actual existing temporal
+    // revision table bases are 0/cap and cap/0; no buffer layout growth.
+    f32[51]=balancedCurrent?Math.max(priorReceiver!.currBase,priorReceiver!.prevBase)*(priorReceiver!.currBase>0?-1:1):0;
+    // Same already-frozen actual scene source boxes. Up to eight exact
+    // boxes; merge any tail into an enclosing box, never truncate. No
+    // ordinary-scene loop, allocation, or additional binding.
+    const optical=input.opticalBroadphase;
+    if(optical?.active){
+      u32[15]|=32768;
+      const valid=optical.complete&&optical.boxes.every(b=>b.min.every((v,k)=>Number.isFinite(v)&&Number.isFinite(b.max[k])&&v<=b.max[k]!&&Math.abs(v)<=3.402823466e38&&Math.abs(b.max[k]!)<=3.402823466e38));
+      if(!valid){u32[15]|=65536;}
+      else{
+        const boxes=optical.boxes,count=Math.min(8,boxes.length);u32[15]|=count<<17;
+        for(let k=0;k<count;k++){
+          const first=boxes[k]!;const lo=[...first.min],hi=[...first.max];
+          if(k===7)for(let j=8;j<boxes.length;j++)for(let axis=0;axis<3;axis++){lo[axis]=Math.min(lo[axis]!,boxes[j]!.min[axis]!);hi[axis]=Math.max(hi[axis]!,boxes[j]!.max[axis]!);}
+          for(let axis=0;axis<3;axis++){
+            const a=52+k*8+axis,b=a+4;f32[a]=lo[axis]!;f32[b]=hi[axis]!;
+            if(f32[a]!>lo[axis]!){u32[a]=f32[a]===0?0x80000001:(f32[a]!>0?u32[a]!-1:u32[a]!+1)>>>0;}
+            if(f32[b]!<hi[axis]!){u32[b]=f32[b]===0?1:(f32[b]!>0?u32[b]!+1:u32[b]!-1)>>>0;}
+          }
+        }
+      }
+    }
     this.device.queue.writeBuffer(state.paramsUniform, 0, this.paramsData);
 
     // Upload edge-stabilize uniform parameters up front so all dispatches coalesce into 1 compute pass.
@@ -1625,13 +1720,14 @@ export class GiScreenProbes {
     pu32[12] = state.pxGridW;
     pu32[13] = state.pxGridH;
     pu32[14] = hasDepthPyramid ? 1 : 0;
+    const exactCurrentReceiver=exactPriorView&&!captureAmortizationOff("revert.gi-complete-current-receiver");
     pu32[15] =
       (captureAmortizationOff("revert.gi-relief-dc") ? 1 : 0) |
       (captureAmortizationOff("revert.m3-gi-energy-conservation") ? 2 : 0) |
       (cameraStatic ? 4 : 0) |
       (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8 : 0) |
       (captureAmortizationOff("revert.r5-receiver-coarse") ? 16 : 0) |
-      (captureAmortizationOff("revert.r5-receiver-direct") ? 32 : 0);
+      (captureAmortizationOff("revert.r5-receiver-direct") ? 32 : 0) | (exactCurrentReceiver ? 64 : 0);
     for (let i = 0; i < 16; i++) {
       pf32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
     }
@@ -1700,8 +1796,8 @@ export class GiScreenProbes {
     const instanceIdView = instanceIdTex !== undefined ? this.viewOf(instanceIdTex) : this.dummyInstanceIdView;
     this.gbufCtrlData[0] = (input.gbufFrameIndex ?? 0) >>> 0;
     this.gbufCtrlData[1] = input.gbufRt2 !== undefined ? 1 : 0;
-    this.gbufCtrlData[2] = 0;
-    this.gbufCtrlData[3] = 0;
+    this.gbufCtrlData[2] = exactCurrentReceiver?priorReceiver!.currBase:0;
+    this.gbufCtrlData[3] = exactCurrentReceiver?priorReceiver!.prevBase:0;
     this.device.queue.writeBuffer(state.gbufCtrlUniform, 0, this.gbufCtrlData);
 
     const traceRes = input.worldSdf.tracingResources;
@@ -1737,6 +1833,12 @@ export class GiScreenProbes {
         { binding: 7, resource: state.tempMetaView[prev] },
         { binding: 8, resource: instanceIdView },
         { binding: 9, resource: { buffer: this.physDynamicMask } },
+        ...(octPipes.balancedCurrent?[
+          {binding:10,resource:balancedCurrent?this.viewOf(priorReceiver!.texture):instanceIdView},
+          {binding:11,resource:state.probeAgeView[prev]},
+          {binding:12,resource:{buffer:balancedCurrent?priorReceiver!.revisions:this.physDynamicMask}},
+          {binding:13,resource:{buffer:state.balancedMomentReceipt!}},
+        ]:[]),
       ],
     });
     const screenTraceG2 = octPipes.worldGuiding
@@ -1816,12 +1918,21 @@ export class GiScreenProbes {
       : null;
     const alphaSource=cwbvh8Active&&input.query!.hasAlphaTestedGeometry
       ?input.query!.resolveInlineShadowAlpha(command,state.maxRays):null;
-    if(cwbvh8Active&&input.query!.hasAlphaTestedGeometry)this.ensureCwbvh8AlphaReplay(cwbvhPipe!.g0Layout);
-    const alphaPlan=alphaSource!==null&&this.cwbvh8AlphaReplay!==null
-      ?prepareGiInlineAlphaReplay(this.device,command,input.query!,alphaSource,this.cwbvh8AlphaReplay,
+    if(cwbvh8Active&&input.query!.hasAlphaTestedGeometry)this.ensureCwbvh8AlphaReplay(cwbvhPipe!.g0Layout,withWpo,partial);
+    const replay=this.cwbvh8AlphaReplay.get(queryProfile);
+    const alphaPlan=alphaSource!==null&&replay!==undefined
+      ?prepareGiInlineAlphaReplay(this.device,command,input.query!,alphaSource,replay,
         {capacity:state.maxRays,counts:state.counters,word:0}):null;
+    if(cwbvh8Active&&worldTraceCwbvhG1===null)return false;
+    if(cwbvh8Active&&input.query!.hasAlphaTestedGeometry&&alphaPlan===null)return false;
     if(alphaPlan!==null)alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
-    const shadePipe = cwbvh8Active ? cwbvhShadePipe : null;
+    const wantsDynamicLocal=cwbvh8Active&&input.surfaceCache.hasDynamicLocalDemand(input.lightGrid);
+    const resolvedDynamicShade=wantsDynamicLocal?this.cwbvh8ResolvedDynamicShadePipelines.get(physical)??null:null;
+    if(wantsDynamicLocal&&resolvedDynamicShade===null)this.ensureCwbvh8ShadeVariant(physical,true);
+    const dynamicLocalPlan=resolvedDynamicShade&&input.query&&input.lightGrid?input.surfaceCache.prepareDynamicLocal(command,{
+      domain:"screen",query:input.query,primary:state.sortedMissQueue,hits:state.cwbvhHits,counts:state.counters,
+      lightGrid:input.lightGrid,dispatch:state.indirectArgs,dispatchOffset:0,capacity:state.maxRays}):null;
+    const shadePipe = cwbvh8Active ? (dynamicLocalPlan&&resolvedDynamicShade?resolvedDynamicShade:cwbvhShadePipe) : null;
     const worldShadeCwbvhG0 = shadePipe !== null
       ? this.bindGroups.create(this.device, {
           label: "GI/screen world shade CWBVH-8 io g0",
@@ -1832,6 +1943,7 @@ export class GiScreenProbes {
             { binding: 2, resource: { buffer: state.raySamples } },
             { binding: 3, resource: { buffer: state.paramsUniform } },
             { binding: 4, resource: { buffer: state.cwbvhHits } },
+            ...(dynamicLocalPlan?[{binding:5,resource:{buffer:dynamicLocalPlan.results}}]:[]),
           ],
         })
       : null;
@@ -1895,15 +2007,11 @@ export class GiScreenProbes {
               { binding: 4, resource: input.physical!.luts.views.transmittance },
               { binding: 5, resource: skyView },
               { binding: 7, resource: input.physical!.luts.sampler },
-              { binding: 9, resource: { buffer: lightU } },
-              { binding: 10, resource: { buffer: lightR } },
-              { binding: 11, resource: { buffer: lightD } },
+              ...(dynamicLocalPlan?[]:[{ binding: 9, resource: { buffer: lightU } },{ binding: 10, resource: { buffer: lightR } },{ binding: 11, resource: { buffer: lightD } }]),
             ]
           : [
               { binding: 2, resource: skyView },
-              { binding: 9, resource: { buffer: lightU } },
-              { binding: 10, resource: { buffer: lightR } },
-              { binding: 11, resource: { buffer: lightD } },
+              ...(dynamicLocalPlan?[]:[{ binding: 9, resource: { buffer: lightU } },{ binding: 10, resource: { buffer: lightR } },{ binding: 11, resource: { buffer: lightD } }]),
             ],
       });
     }
@@ -2008,6 +2116,8 @@ export class GiScreenProbes {
         { binding: 3, resource: instanceIdView },
         { binding: 4, resource: { buffer: state.gbufCtrlUniform } },
         { binding: 5, resource: { buffer: this.physDynamicMask } },
+        { binding: 6, resource: exactCurrentReceiver?this.viewOf(priorReceiver!.texture):instanceIdView },
+        { binding: 7, resource: { buffer: exactCurrentReceiver?priorReceiver!.revisions:this.physDynamicMask } },
       ],
     });
     const probeWorldFeedbackG1 = this.bindGroups.create(this.device, {
@@ -2059,7 +2169,7 @@ export class GiScreenProbes {
 
     // Single coalesced Compute Pass Scope (`GI/ScreenProbes`) — replaces 14 separate passes!
     command.clearBuffer(state.receiverCounter,0,12);
-    const pass = command.beginComputePass({ label: "GI/ScreenProbes" }, 241);
+    let pass = command.beginComputePass({ label: "GI/ScreenProbes" }, 241);
     // 1. Probe placement (+ counters[0..3] clear)
     pass.setPipeline(pipes.place);
     pass.setBindGroup(0, placeG0);
@@ -2106,13 +2216,22 @@ export class GiScreenProbes {
         pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
       }
 
+      let exactAdmitted=true;
+      if(input.sourceExact){
+        pass.end();
+        exactAdmitted=input.sourceExact({domain:"screen",rays:state.sortedMissQueue,hits:state.cwbvhHits,counts:state.counters,dispatch:state.indirectArgs,capacity:state.sortedMissQueue.size/GI_SCREEN_PROBE_QUEUE_ITEM_BYTES});
+        pass=command.beginComputePass({label:"GI/ScreenProbes source resolve"},241);
+      }
+      if(exactAdmitted){
+      dynamicLocalPlan?.encode(pass);
       pass.setPipeline(shadePipe);
       pass.setBindGroup(0, worldShadeCwbvhG0);
       pass.setBindGroup(1, worldShadeCwbvhG1);
       pass.setBindGroup(2, worldShadeCwbvhG2);
       pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
+      }
     } else if (
-      sdfWorldPipe !== null &&
+      !input.sourceExact && sdfWorldPipe !== null &&
       worldTraceG0 !== null &&
       worldTraceG1 !== null &&
       worldTraceG2 !== null
@@ -2141,7 +2260,14 @@ export class GiScreenProbes {
     // 7. Octahedral 3x3 Parallax Reuse + Decoupled SH_local / 0-Frame SH_env (zero SHaRC VGPR bloat)
     pass.setPipeline(octSpatialPipe);
     pass.setBindGroup(0, state.octSpatialShG0![cur]);
-    pass.setBindGroup(1, state.octSpatialShEmptyG1!);
+    pass.setBindGroup(1,octPipes.balancedCurrent?this.device.createBindGroup({layout:octSpatialPipe.getBindGroupLayout(1),entries:[
+      {binding:0,resource:instanceIdView},
+      {binding:1,resource:balancedCurrent?this.viewOf(priorReceiver!.texture):instanceIdView},
+      {binding:2,resource:state.tempMetaView[prev]},
+      {binding:3,resource:{buffer:balancedCurrent?priorReceiver!.revisions:this.physDynamicMask}},
+      {binding:4,resource:{buffer:cacheRes.worldUniform}},
+      {binding:5,resource:{buffer:state.balancedMomentReceipt!}},
+    ]}):state.octSpatialShEmptyG1!);
     pass.setBindGroup(2, octSpatialShG2);
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
@@ -2201,6 +2327,7 @@ export class GiScreenProbes {
     // Advance temporal history state, with exact rollback if this command aborts.
     state.ping = prev;
     state.hasHistory = true;
+    state.lastGbufFrameIndex=input.gbufFrameIndex??-1;
     for (let i = 0; i < 16; i++) {
       state.prevViewProjection[i] = input.viewProjectionMatrix[i]!;
     }
@@ -2221,6 +2348,7 @@ export class GiScreenProbes {
         if (this.stopped || this.views.get(input.view) !== state) return;
         state.ping = rollbackPing;
         state.hasHistory = rollbackHasHistory;
+        state.lastGbufFrameIndex=rollbackGbufFrameIndex;
         state.hasPrevCamPose = rollbackHasPrevCamPose;
         state.prevViewProjection.set(state.rollbackPrevVp);
         state.prevCamPos.set(state.rollbackPrevCamPos);
@@ -2244,6 +2372,7 @@ export class GiScreenProbes {
     for (const state of this.views.values()) {
       state.ping = 0;
       state.hasHistory = false;
+      state.lastGbufFrameIndex=-1;
       state.hasPrevCamPose = false;
       state.staticFrames = 0;
       state.stableMotionFrames = 0;

@@ -16,6 +16,7 @@ export {
   FOG_FLAG_SOLAR_LIGHTING,
   FOG_FLAG_SPATIAL_FILTER,
   FOG_TYPES_AND_SAMPLING_WGSL,
+  FOG_RGB_CAMERA_WGSL,
   FOG_UNIFORM_BYTES,
   HG_DRAINE_PHASE_WGSL,
 } from "./atmosphere/height_fog.js";
@@ -25,6 +26,7 @@ export {
   FOG_LOCAL_VOLUME_WGSL,
   VOLUMETRIC_FOG_INTEGRATE_WGSL,
   volumetricFogInjectScatterWgsl,
+  volumetricFogIntegrateWgsl,
 } from "./atmosphere/volumetric_fog.js";
 
 import { FOG_CORE_TYPES_WGSL } from "./atmosphere/height_fog.js";

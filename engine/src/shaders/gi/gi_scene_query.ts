@@ -68,6 +68,29 @@ fn gi_top_resolve_instance_root(index: u32) -> vec4u {
 }
 `;
 
+const GI_TOP_LEAF_WGSL = /* wgsl */ `
+fn gi_top_leaf(index: u32) -> GiTopNode {
+  var leaf = GiTopNode(vec3f(1.0e30), index, vec3f(-1.0e30), 0u);
+  if index < gi_limits.x && (gi_source[index].flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u {
+    let instFlags = gi_source[index].flags;
+    let isTrans = (instFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
+    let isAlpha = (instFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
+    leaf.occupied = select(select(1u, 2u, isAlpha), 4u, isTrans) |
+      select(0u, 8u, (instFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u);
+    if (gi_transform[index].shardGenerationMaskFlags[3] & 0x80000000u) != 0u ||
+      gi_transform[index].shardGenerationMaskFlags[2] == 0u {
+      leaf.low = vec3f(-3.0e30);
+      leaf.high = vec3f(3.0e30);
+    } else {
+      leaf.low = gi_bounds[index * 2u].xyz;
+      leaf.high = gi_bounds[index * 2u + 1u].xyz;
+    }
+  }
+  return leaf;
+}
+
+`;
+
 export const GI_SCENE_TOP_LEVEL_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
@@ -97,26 +120,7 @@ fn gi_spread(input: u32) -> u32 {
   return (bits | (bits << 2u)) & 0x09249249u;
 }
 
-fn gi_top_leaf(index: u32) -> GiTopNode {
-  var leaf = GiTopNode(vec3f(1.0e30), index, vec3f(-1.0e30), 0u);
-  if index < gi_limits.x && (gi_source[index].flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u {
-    let instFlags = gi_source[index].flags;
-    let isTrans = (instFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
-    let isAlpha = (instFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
-    leaf.occupied = select(select(1u, 2u, isAlpha), 4u, isTrans) |
-      select(0u, 8u, (instFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u);
-    if (gi_transform[index].shardGenerationMaskFlags[3] & 0x80000000u) != 0u ||
-      gi_transform[index].shardGenerationMaskFlags[2] == 0u {
-      leaf.low = vec3f(-3.0e30);
-      leaf.high = vec3f(3.0e30);
-    } else {
-      leaf.low = gi_bounds[index * 2u].xyz;
-      leaf.high = gi_bounds[index * 2u + 1u].xyz;
-    }
-  }
-  return leaf;
-}
-
+${GI_TOP_LEAF_WGSL}
 @compute @workgroup_size(128)
 fn gi_build_top(@builtin(local_invocation_id) id: vec3u) {
   let leafCount = gi_limits.w;
@@ -435,7 +439,91 @@ fn gi_lbvh_refit_level(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
+/** Refit the existing Morton order; ordinal, asset root and topology are immutable. */
+export const GI_TOP_STABLE_REFIT_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${GEOMETRY_QUERY_INSTANCE_WGSL}
+struct GiTopNode { low: vec3f, instance: u32, high: vec3f, occupied: u32 }
+@group(0) @binding(0) var<storage, read> gi_bounds: array<vec4f>;
+@group(0) @binding(1) var<storage, read> gi_source: array<EEngineInstanceRecord>;
+@group(0) @binding(2) var<storage, read> gi_transform: array<GeometryQueryInstance>;
+@group(0) @binding(3) var<storage, read_write> gi_top: array<GiTopNode>;
+@group(0) @binding(4) var<uniform> gi_limits: vec4u;
+${GI_TOP_LEAF_WGSL}
+@compute @workgroup_size(256)
+fn stable_leaves(@builtin(global_invocation_id) id: vec3u) {
+  let n=gi_limits.w;
+  if id.x<n { let at=n+id.x; gi_top[at]=gi_top_leaf(gi_top[at].instance); }
+}
+@compute @workgroup_size(128)
+fn stable_small(@builtin(local_invocation_id) id: vec3u) {
+  let n=gi_limits.w;
+  for(var i=id.x;i<n;i+=128u){let at=n+i; gi_top[at]=gi_top_leaf(gi_top[at].instance);}
+  storageBarrier();
+  for(var first=n/2u;first>0u;first/=2u){
+    for(var i=first+id.x;i<first*2u;i+=128u){
+      let l=gi_top[i*2u]; let r=gi_top[i*2u+1u];
+      gi_top[i]=GiTopNode(min(l.low,r.low),0u,max(l.high,r.high),l.occupied|r.occupied);
+    }
+    storageBarrier();
+  }
+}
+`;
+
+// Reuse the discarded radix B key scratch for the inverse leaf permutation.
+// This is built lazily only for the first sparse update after a full sort.
+export const GI_TOP_INVERSE_LEAF_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage,read> sorted_ordinals:array<u32>;
+@group(0) @binding(1) var<storage,read_write> inverse_leaves:array<u32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id:vec3u){
+  if id.x<arrayLength(&sorted_ordinals){
+    let ordinal=sorted_ordinals[id.x];
+    inverse_leaves[ordinal]=arrayLength(&sorted_ordinals)+id.x;
+  }
+}
+`;
+
+// Same exact leaf evaluator, only actual changed leaves and deduplicated
+// ancestors. One workgroup provides the required storage visibility per level.
+export const GI_TOP_SPARSE_REFIT_WGSL = GI_TOP_STABLE_REFIT_WGSL + /* wgsl */ `
+@group(0) @binding(5) var<storage,read> inverse_leaves:array<u32>;
+@group(0) @binding(6) var<storage,read> dirty_ordinals:array<u32>;
+var<workgroup> parents:array<u32,32>;
+@compute @workgroup_size(32)
+fn sparse_refit(@builtin(local_invocation_id) id:vec3u){
+  let lane=id.x;
+  let participating=lane<dirty_ordinals[0];
+  var node=0u;
+  if participating{
+    let ordinal=dirty_ordinals[lane+1u];
+    node=inverse_leaves[ordinal];
+    gi_top[node]=gi_top_leaf(ordinal);
+  }
+  storageBarrier();
+  for(var level=gi_limits.w;level>1u;level/=2u){
+    node/=2u;
+    parents[lane]=node;
+    workgroupBarrier();
+    var owner=participating;
+    for(var prior=0u;prior<lane;prior+=1u){
+      if parents[prior]==node {owner=false;}
+    }
+    if owner{
+      let left=gi_top[node*2u];let right=gi_top[node*2u+1u];
+      gi_top[node]=GiTopNode(min(left.low,right.low),0u,max(left.high,right.high),left.occupied|right.occupied);
+    }
+    storageBarrier();
+    workgroupBarrier();
+  }
+}
+`;
 export const GI_SCENE_RAY_WGSL = /* wgsl */ `
+// Direction-changing solid spawn only. rules.x high28 = prior ordinal+1,
+// rules.y low4 original flags + bit4 spawn; high27 absolute prior source
+// directory row address. rules.w original row/local packed identity.
+// Unlike Alpha continuation this is not a lexicographic same-t floor.
+const GI_RAY_SURFACE_SPAWN_BIT:u32=16u;
 struct GiSceneRay {
   originNear: vec4f,
   directionFar: vec4f,

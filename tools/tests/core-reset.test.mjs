@@ -5,11 +5,26 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
   ROOT, MANIFEST, STAGES, FREEZE, DOC_LIMITS, assertSafeRepoPath, repoFile,
-  checkDocumentContent, validatePlanStructure, validateManifest, validateExecutionPlan, validateHistoricalLedgers, verifyFreeze, checkPreparation, commandFor, main,
+  checkDocumentContent, validatePlanStructure, validateManifest, validateExecutionPlan, validateHistoricalLedgers, verifyFreeze, checkPreparation, checkCoreGovernance, commandFor, main,
 } from "../core-reset.mjs";
 import { findOracle } from "../gpu-oracle/registry.mjs";
 
-const readPlan = () => JSON.parse(readFileSync(resolve(ROOT, MANIFEST), "utf8"));
+const actualPlan = () => JSON.parse(readFileSync(resolve(ROOT, MANIFEST), "utf8"));
+// Synthetic preparation declaration for contract unit tests; never promotes
+// or rewrites the active campaign. The actual current mode is checked separately.
+const readPlan = () => {
+  const p=actualPlan();
+  p.kind="core-architecture-reset-preparation"; p.mode="PREPARATION_ONLY"; p.activeStage="BASELINE";
+  p.authority.renderValidationAuthorized=p.authority.sourceImplementationAuthorized=false;
+  for (const [index,s] of p.stages.entries()) {
+    s.state=index===0?"PREPARATION_ONLY":"AWAITING_APPROVAL"; s.approved=false; delete s.authorization;
+    for(const g of [...s.physicalContracts,...s.candidateAlgorithms,s.performance]) {
+      g.status=g===s.performance?"NOT_MEASURED":"NOT_RUN";g.evidence=[];
+    }
+    s.acceptance={state:"NOT_EVALUATED",evidence:[]};
+  }
+  return p;
+};
 const readLedgers = () => {
   const plan = readPlan();
   return [plan.historical.issues, plan.historical.priorEvidence].map(path => JSON.parse(readFileSync(resolve(ROOT, path), "utf8")));
@@ -265,4 +280,10 @@ test("ongoing product declarations retain authorization, C/P and evidence constr
   assert.throws(()=>validateExecutionPlan(removed),/mandatory original/);
   const unsafe=structuredClone(p); unsafe.authority.automaticGpuExecution=true;
   assert.throws(()=>validateExecutionPlan(unsafe),/Unauthorized policy/);
+});
+
+test("live governance mode remains valid without treating declaration as actual render acceptance",()=>{
+  const result=checkCoreGovernance(ROOT);
+  assert.deepEqual(result.errors,[]);
+  assert.equal(result.renderingAcceptance,"NOT_EVALUATED");
 });

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
+import { GpuVramGovernor } from "../../.test-dist/gpu/GpuVramGovernor.js";
 import { GiSceneLease } from "../../.test-dist/render/gi/GiSceneLease.js";
 import { buildSparseOpacityMicromapN3 } from "../../.test-dist/geometry/SparseOpacityMicromap.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
@@ -121,8 +123,8 @@ test("World lease trusts exact ordinal/product/lifetime source proof when journa
   const make=(accept)=>{
     const lease=new GiSceneLease(device,scene,undefined,()=>undefined);
     let valid=false,refreshes=0,tlases=0,begins=0;const proofs=[];
-    const source={isCurrent:()=>valid,refreshInPlace:(_,proof)=>{proofs.push(proof);if(accept&&proof){valid=true;return true}return false}};
-    lease.current={serial:1,tier:"fine",domain:{low:[-64,-64,-64],high:[64,64,64]},source,transforms:{refresh:()=>{refreshes++}},query:{leasesValid:true,invalidateTopLevel:()=>{tlases++}},products:[product],leases:[{productTableSlot:3,productGeneration:4}]};
+    const source={isCurrent:()=>valid,deltaFor:()=>null,refreshInPlace:(_,proof)=>{proofs.push(proof);if(accept&&proof){valid=true;return true}return false}};
+    lease.current={serial:1,tier:"fine",domain:{low:[-64,-64,-64],high:[64,64,64]},source,transforms:{refresh:()=>{refreshes++}},query:{leasesValid:true,refreshInstanceSource:()=>{tlases++}},products:[product],leases:[{productTableSlot:3,productGeneration:4}]};
     lease.begin=()=>{begins++};
     return {lease,proofs,why:()=>({valid,refreshes,tlases,begins})};
   };
@@ -166,9 +168,10 @@ test("stale published world generation preserves bounded budget retry ladder unt
     {tier:"fine",reason:"refresh",step:1},
     {tier:"fine",reason:"refresh",step:2},
     {tier:"fine",reason:"refresh",step:3},
-    {tier:"coarse",reason:"refresh",step:4}
+    {tier:"fine",reason:"refresh",step:4}
   ]);
   assert.equal(lease.current.source.isCurrent(),false,"old generation must remain ineligible");
+  assert.equal(lease.pending.budgetBlocked,true,"never publish an approximate proxy when exact budget is exhausted");
   // The pending candidate is abandoned after a real product generation change.
   lease.pending=null;product.productGeneration=5;
   lease.frame(createMockCommand(),5,input);
@@ -455,6 +458,7 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
 
   // 2. Constructing WorldSceneQuery and encoding with empty products allocates 0 buffers/textures
   //    and reports explicit unreadyReason (never ready / never forged escape).
+  const accounting = new ResourceAccounting();
   const graphics = {
     device,
     gpu_scene: {
@@ -462,11 +466,8 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
       effectiveContentRevision: () => 1,
       changesSince: () => ({ kind: "ok", fromRevision: 1, toRevision: 1, entries: [] })
     },
-    resource_accounting: {
-      created: () => ({ id: 1 }),
-      setRetired: () => {},
-      destroyed: () => {}
-    },
+    resource_accounting: accounting,
+    vram_governor: new GpuVramGovernor(accounting),
     texture_residency: { virtualTextures: null }
   };
   const wq = new WorldSceneQuery(graphics, () => undefined);
@@ -511,8 +512,10 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
     serial: 7,
     tier: "fine",
     domain: { low: [-63, -63, -63], high: [63, 63, 63] },
+    support:{scope:"partial-exact-assets",exactAssetCount:1,omittedAssetCount:2,unrepresentedAssetCount:0,missingSubtreeCount:2,unmatchedInstanceCount:0,selectionDomain:{low:[-63,-63,-63],high:[63,63,63]}},
     source: {
       count: 4,
+      pendingInstanceCount:0,
       currentContentRevision: 11,
       physicalSlots: new Uint32Array([1, 2, 3, 4]),
       geometryKeys: new Uint32Array(12),
@@ -526,6 +529,7 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
   };
   wq.lease = {
     generation: fakeGen,
+    qualifiesGeneration:(_command,products)=>leasesValid && products.length===fakeGen.products.length && products.every((p,i)=>p===fakeGen.products[i]),
     predictedInlineCache: true,
     setNeedStandaloneTrace: () => {},
     frame: () => {},
@@ -562,6 +566,8 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
     demand: { gi: false, shadows: false, glass: true, fog: false, reflections: false, profile: "quality" }
   });
   assert.equal(snapGlass.ready, true);
+  assert.equal(snapGlass.support.scope,"partial-exact-assets","execution readiness is not complete coverage");
+  assert.equal(snapGlass.support.omittedAssetCount,2);
   assert.equal(snapGlass.inlineReady, true);
   assert.equal(snapGlass.inlineQuery, fakeQuery);
   assert.equal(snapGlass.epochsConsistent, true);
@@ -617,6 +623,29 @@ test("R2.01 WorldSceneQuery: zero consumer demand allocates 0 GPU resources and 
   const inline = createMockCommand();
   const snapInline = wq.encodeFrame(inline,{runtime:runtime1,products:fakeGen.products,cameraPosition:[0,0,0],trailingTransactions:false,demand:{gi:false,shadows:true,glass:true,fog:false,reflections:false,profile:"quality"}});
   assert.equal(snapInline.inlineReady,true);assert.equal(setShadowCalls.at(-1).ommWords,ommPublished);inline.flushSubmitted();
+
+  // Partial exact subtrees may execute (above), but whole unrepresented,
+  // unmatched or pending geometry must never escape to ordinary consumers.
+  for(const [owner,key] of [[fakeGen.support,"unrepresentedAssetCount"],
+    [fakeGen.support,"unmatchedInstanceCount"],[fakeGen.source,"pendingInstanceCount"]]){
+    owner[key]=1;
+    const blocked=createMockCommand();
+    const snapBlocked=wq.encodeFrame(blocked,{runtime:runtime1,products:fakeGen.products,
+      cameraPosition:[0,0,0],trailingTransactions:false,
+      demand:{gi:true,shadows:true,glass:true,fog:false,reflections:true,profile:"quality"}});
+    assert.equal(snapBlocked.ready,false);assert.equal(snapBlocked.inlineReady,false);
+    assert.equal(snapBlocked.query,null);assert.equal(snapBlocked.inlineQuery,null);
+    assert.equal(snapBlocked.qualificationFailure,"geometry-support-incomplete");
+    assert.equal(snapBlocked.support[key],1);assert.equal(wq.activeInlineQuery,null);
+    blocked.flushSubmitted();
+    owner[key]=0;
+    const recovered=createMockCommand();
+    const snapRecovered=wq.encodeFrame(recovered,{runtime:runtime1,products:fakeGen.products,
+      cameraPosition:[0,0,0],trailingTransactions:false,
+      demand:{gi:false,shadows:true,glass:true,fog:false,reflections:false,profile:"quality"}});
+    assert.equal(snapRecovered.ready,true);assert.equal(snapRecovered.inlineQuery,fakeQuery);
+    recovered.flushSubmitted();
+  }
 
   // Negative control B: Page/product swap invalidates lease -> MUST reject stale generation immediately!
   leasesValid = false;
@@ -809,7 +838,8 @@ test("R0.29 Core8 rejects an independent override without its own epoch", () => 
 
 test("R2.01 CWBVH-8 shaders never forge escape on uninitialized TLAS, missing instance root, or invalid transform", () => {
   const core8Wgsl = giCwbvh8RefractTraceCore8InlineWgsl();
-  assert.match(core8Wgsl, /if \(leafLimit == 0u\)\s*\{\s*return rfr_query_without_hit\(tMaxIn, RFR_QUERY_UNRESOLVED\);/);
+  assert.match(core8Wgsl.replace(/\s+/g, ""),
+    /if\(leafLimit==0u\|\|leafLimit>0x80000u\|\|leafLimit\*2u\*8u>shi_core_cfg\.offsets0\.y-shi_core_cfg\.offsets0\.x\)\{returnrfr_query_without_hit\(tMaxIn,RFR_QUERY_UNRESOLVED\);/);
   assert.match(core8Wgsl, /if \(rootNode == 0xffffffffu \|\| !trValid\)\s*\{\s*unresT = min\(unresT, worldBox\.x\);/);
   assert.match(core8Wgsl, /unresT < 3\.0e38 && \(best\.status == RFR_QUERY_MISS \|\| unresT <= bitcast<f32>\(best\.key\.x\)\)/);
 
@@ -830,7 +860,7 @@ test("Core8 same-layout immutable optics replacement copies only the changed ran
   assert.equal(a.arena.words[a.offsets[4]],41);
   const next=make("new immutable optics",48);next.words[0]=73;
   query.setShadowResources({optics:next,ommWords:omm,opticsEpoch:2,ommEpoch:1});
-  const originalBudget=query.maximumBytes;query.maximumBytes=query.byteLength+80;
+  const originalBudget=query.maximumBytes;query.maximumBytes=query.byteLength+96;
   assert.equal(query.canEncodeCoreMeta(next,omm),true,"preflight must admit same-layout reuse when a new full arena would exceed budget");
   query.maximumBytes=originalBudget;
   const second=commands(),b=query.prepareCoreMeta(second);

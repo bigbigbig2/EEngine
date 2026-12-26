@@ -10,13 +10,15 @@ import { geometryQueryTransformsWgsl } from "../shaders/geometry_query_instances
  * logical identity independent from physical slots. Neither visibility nor CPU object walks
  * participate in selection. Lifetime belongs to the immutable query scene. */
 const transformPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+const sparseTransformPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 
-function compileTransformPipeline(device: GPUDevice): Promise<GPUComputePipeline> {
-  let pending = transformPipelineCache.get(device);
+function compileTransformPipeline(device: GPUDevice, sparse = false): Promise<GPUComputePipeline> {
+  const cache = sparse ? sparseTransformPipelineCache : transformPipelineCache;
+  let pending = cache.get(device);
   if (pending === undefined) {
     const module = device.createShaderModule({
       label: "Geometry/shared query transforms",
-      code: geometryQueryTransformsWgsl()
+      code: geometryQueryTransformsWgsl(sparse)
     });
     pending = PipelineCompilationQueue.forDevice(device).run(
       () =>
@@ -27,9 +29,9 @@ function compileTransformPipeline(device: GPUDevice): Promise<GPUComputePipeline
         }),
       "Geometry/shared query transforms"
     );
-    transformPipelineCache.set(device, pending);
+    cache.set(device, pending);
     void pending.catch(() => {
-      transformPipelineCache.delete(device);
+      cache.delete(device);
     });
   }
   return pending;
@@ -38,6 +40,10 @@ function compileTransformPipeline(device: GPUDevice): Promise<GPUComputePipeline
 export class GeometryQueryTransforms {
   private encoded = false;
   private destroyed = false;
+  private sparsePipeline: GPUComputePipeline | null = null;
+  private sparseBuffer: GPUBuffer | null = null;
+  private sparseGroup: GPUBindGroup | null = null;
+  private sparseCompiling = false;
   private readonly handles: ResourceHandle[] = [];
 
   private constructor(
@@ -114,7 +120,7 @@ export class GeometryQueryTransforms {
   }
 
   get byteLength(): number {
-    return this.records.size + this.bounds.size;
+    return this.records.size + this.bounds.size + (this.sparseBuffer?.size ?? 0);
   }
 
   encode(command: GPUCommandContext): void {
@@ -126,6 +132,7 @@ export class GeometryQueryTransforms {
       return;
     }
     this.encoded = true;
+    command.observeSubmission({submitted: () => {}, aborted: () => { this.encoded = false; }, failed: () => { this.encoded = false; }});
     if (this.source.count === 0) {
       return;
     }
@@ -140,8 +147,56 @@ export class GeometryQueryTransforms {
 
   /** Re-encodes world bounds and inverse transforms in place after a non-structural patch (GI G3a). */
   refresh(command: GPUCommandContext): void {
-    this.encoded = false;
-    this.encode(command);
+    const delta = this.source.deltaFor(command)?.transformOrdinals;
+    if (!this.encoded || delta === null || delta === undefined) {
+      this.encoded = false;
+      this.encode(command);
+      return;
+    }
+    if (delta.length === 0) return;
+    // Dense work is cheaper on the original contiguous route; never add a
+    // dirty buffer to an entirely static scene.
+    if (Math.ceil(delta.length / 128) >= Math.ceil(this.source.count / 128)) {
+      this.encoded = false;
+      this.encode(command);
+      return;
+    }
+    if (this.sparsePipeline === null) {
+      if (!this.sparseCompiling) {
+        this.sparseCompiling = true;
+        void compileTransformPipeline(this.device, true).then(
+          pipeline => { if (!this.destroyed) this.sparsePipeline = pipeline; },
+          () => { this.sparseCompiling = false; }
+        );
+      }
+      this.encoded = false;
+      this.encode(command);
+      return;
+    }
+    if (this.sparseBuffer === null) {
+      const size = (this.source.count + 1) * 4;
+      this.sparseBuffer = this.device.createBuffer({
+        label: "Geometry/query changed ordinals", size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      if (this.accounting !== undefined) this.handles.push(this.accounting.created({
+        kind: "buffer", category: "resident", owner: "Geometry/query transforms",
+        label: this.sparseBuffer.label, bytes: size
+      },this.sparseBuffer));
+      this.sparseGroup = this.device.createBindGroup({
+        layout: this.sparsePipeline.getBindGroupLayout(0),
+        entries: [this.source.sourceSnapshot,this.source.identitySnapshot,this.records,this.bounds,this.sparseBuffer]
+          .map((buffer,binding)=>({binding,resource:{buffer}}))
+      });
+    }
+    const data = new Uint32Array(delta.length + 1);
+    data[0] = delta.length;
+    data.set(delta,1);
+    command.writeBuffer(this.sparseBuffer,0,data.buffer,0,data.byteLength);
+    const pass = beginNativeComputePass(command.gpu_encoder,101,{label:"Geometry/shared query changed transforms"});
+    pass.setPipeline(this.sparsePipeline);
+    pass.setBindGroup(0,this.sparseGroup!);
+    pass.dispatchWorkgroups(Math.ceil(delta.length/128));
+    pass.end();
   }
 
   destroy(): void {
@@ -151,6 +206,7 @@ export class GeometryQueryTransforms {
     this.destroyed = true;
     this.records.destroy();
     this.bounds.destroy();
+    this.sparseBuffer?.destroy();
     for (const handle of this.handles) {
       this.accounting!.destroyed(handle);
     }

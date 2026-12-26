@@ -64,6 +64,8 @@ export interface UberStandardBindingSource {
   readonly masked: boolean;
   /** When false, emits a lean resident-only Uber PSO with zero VT bindings/VGPRs. */
   readonly usesVt?: boolean;
+  /** Exact world point consumer, qualified resident only. */
+  readonly secondaryPoint?:boolean;
   readonly bindingSet: TextureBindingSet;
   readonly physicalProfile: NativeMaterialPhysicalBankProfile;
   readonly sceneProfile: UberStandardSceneProfile;
@@ -330,6 +332,30 @@ function samplerInfoFromSample(
   };
 }
 
+/** Exact f32 neutrality of all omitted fast secondary lobes, no raster
+ * tier epsilon. Source graph identity is independently qualified. */
+export function uberExactSecondaryNeutralSource(material:StandardMaterial,params:Readonly<Record<string,readonly number[]>>|undefined):boolean{
+ const exact=(name:string,value:number,target:number)=>Math.fround(value)===target&&
+   (params?.[name]===undefined||Math.fround(params[name]![0]!)===target);
+ return material.appearance_definition===undefined&&!material.is_unlit&&!material.wind_vertex_color_weights&&material.transmission_factor===0&&
+   exact("emissive 0",material.emissive_factor.r,0)&&exact("emissive 1",material.emissive_factor.g,0)&&exact("emissive 2",material.emissive_factor.b,0)&&
+   exact("coat weight",material.clearcoat_factor,0)&&exact("translucency weight",material.translucency_weight,0)&&
+   exact("diffuse roughness",material.diffuse_roughness_factor,0)&&exact("thin film weight",material.thin_film_weight,0)&&
+   exact("fuzz weight",material.fuzz_weight,0)&&exact("anisotropy strength",material.anisotropy_strength,0)&&
+   exact("f82 tint 0",material.f82_tint.r,1)&&exact("f82 tint 1",material.f82_tint.g,1)&&exact("f82 tint 2",material.f82_tint.b,1);
+}
+/** Strictly retain actual decoded physical channels for exact secondary
+ * fast ordinary source. Alternate UV transforms/remaps use original Native. */
+export function uberExactSecondarySamplesQualified(samples:readonly CanonicalTextureSample[]):boolean{
+ return samples.every(sample=>{
+   if(!["base","normal","orm","occlusion"].includes(sample.role)||sample.uvSet>1||
+      sample.offset.some(v=>Math.fround(v)!==0)||sample.scale.some(v=>Math.fround(v)!==1)||Math.fround(sample.rotation)!==0||
+      !sample.texture.image_source?.directory)return false;
+   const plan=resolveSlotChannelPlan(sample,[1,1,1,1]);
+   const channels=sample.role==="occlusion"?[0]:[0,1,2];
+   return !plan.allConstant&&channels.every(ch=>plan.codes[ch]===ch);
+ });
+}
 /** True when a StandardMaterial can share canonical Uber-Standard PBR Native PSOs.
  * Custom AppearanceGraphs, unlit, transparent, hashed alpha, and baked Product graphs
  * stay on independent native compilation. */
@@ -624,11 +650,12 @@ function emitUberResidentSampleWgsl(
   bankPairs: readonly IndexedVar[],
   samplerPairs: readonly IndexedVar[],
   hasPartialMip: boolean,
+  secondaryPoint=false,
 ): string {
   if (bankPairs.length === 0 || samplerPairs.length === 0) {
     return `fn ${fnName}(reference: u32, sampler_idx: u32, sampler_class: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f { return vec4f(1.0); }`;
   }
-  if (!hasPartialMip && bankPairs.length === 1 && samplerPairs.length === 1) {
+  if (!secondaryPoint && !hasPartialMip && bankPairs.length === 1 && samplerPairs.length === 1) {
     return /* wgsl */ `
 fn ${fnName}(reference: u32, sampler_idx: u32, sampler_class: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   let layer = i32(eengine_texture_ref_layer(reference));
@@ -660,7 +687,7 @@ ${samplerPairs.map((s) => `    case ${s.index}u: { return ${p}_grad_${s.index}(b
   }
 }`;
 
-  if (!hasPartialMip) {
+  if (!secondaryPoint && !hasPartialMip) {
     return /* wgsl */ `${gradPerSampler}
 fn ${fnName}(reference: u32, sampler_idx: u32, sampler_class: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   let bank = eengine_texture_ref_bank(reference);
@@ -711,7 +738,12 @@ fn ${fnName}(reference: u32, sampler_idx: u32, sampler_class: u32, uv: vec2f, dx
   let bank = eengine_texture_ref_bank(reference);
   let layer = i32(eengine_texture_ref_layer(reference));
   let code = (sampler_class & EENGINE_MATERIAL_SAMPLER_MIP_MASK) >> EENGINE_MATERIAL_SAMPLER_MIP_SHIFT;
-  if (code == EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE) {
+  ${secondaryPoint?`if(native_gi_exact_point){
+    if(!eengine_texture_ref_valid(reference)||(code!=0u&&code!=EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE)){
+      native_gi_point_valid=false;return vec4f(0.0);
+    }
+    return ${p}_level(bank,sampler_idx,uv,layer,0.0);
+  }\n  `:""}if (code == EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE) {
     return ${p}_grad(bank, sampler_idx, uv, layer, sdx, sdy);
   }
   let dims = ${p}_dims(bank, 0);
@@ -1429,7 +1461,7 @@ export function createUberStandardMaterialBindings(
           `${prefix}_sample_res`,
           resBanks,
           resSamplers,
-          sceneProfile.hasPartialMip,
+          sceneProfile.hasPartialMip,source.secondaryPoint===true,
         ),
       );
     }
@@ -1457,7 +1489,7 @@ export function createUberStandardMaterialBindings(
     const resBlock = `let reference = u32(native_material_constant(material_base, slot_base + 1u)) |
       (u32(native_material_constant(material_base, slot_base + 2u)) << 16u);
     if (reference == EENGINE_TEXTURE_REF_INVALID) {
-      return vec4f(
+      ${source.secondaryPoint?"if(native_gi_exact_point){native_gi_point_valid=false;}\n      ":""}return vec4f(
         native_material_constant(material_base, slot_base + 14u),
         native_material_constant(material_base, slot_base + 15u),
         native_material_constant(material_base, slot_base + 16u),

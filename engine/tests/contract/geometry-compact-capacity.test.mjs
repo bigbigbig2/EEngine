@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1 } from "../../.test-dist/gpu/GeometryProductGpuAbiV1.js";
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
@@ -191,7 +192,9 @@ test("query geometry snapshots require complete offscreen coverage and own immut
   const { residency } = await runtime.load(fixture.source);
   assert.throws(() => residency.retainQueryGeometry(), /not available/);
   assert.equal(residency.evidence().querySnapshots, 0);
-  residency.stagePage(await fixture.source.readPage(2));
+  const page = await fixture.source.readPage(2);
+  await residency.preparePageForUpload(page);
+  residency.stagePage(page);
   const aborted = geometryPublicationCommand();
   residency.preparePublication(aborted, [2]);
   const discarded = residency.retainQueryGeometry(aborted);
@@ -254,7 +257,9 @@ test("query snapshots retain exact addresses through revoke, bank growth and Pro
     residency: options
   });
   const { residency } = await runtime.load(fixture.source);
-  residency.stagePage(await fixture.source.readPage(1));
+  const page = await fixture.source.readPage(1);
+  await residency.preparePageForUpload(page);
+  residency.stagePage(page);
   const publish = geometryPublicationCommand();
   residency.preparePublication(publish, [1]);
   assert.throws(() => residency.retainQueryPages([0]), /committed/);
@@ -284,7 +289,12 @@ test("query snapshots retain exact addresses through revoke, bank growth and Pro
     gpu,
     selectGeometryProductResidencyProfileV1(gpu.limits, options)
   );
-  pool.requestGrowth(2048);
+  assert.equal(pool.bankCount, 1);
+  const requestedBankBytes = 2048;
+  // A growth transaction replaces only the current bank, with the existing
+  // bounded 1.5x step and 16-byte alignment; the request is an eventual target.
+  const expectedBankBytes = Math.ceil(Math.min(requestedBankBytes, oldBanks[0].size * 1.5) / 16) * 16;
+  pool.requestGrowth(requestedBankBytes);
   const growth = geometryPublicationCommand();
   growth.onFinished.addOne(() => {
     throw new Error("growth observer failed");
@@ -294,7 +304,8 @@ test("query snapshots retain exact addresses through revoke, bank growth and Pro
   assert.throws(() => pool.retainBanks(), /committed/);
   assert.throws(() => growth.submit(), /growth observer failed/);
   await tick();
-  assert.equal(new Uint32Array(runtime.bindings().metadata.bytes.buffer)[12], 2048);
+  assert.equal(pool.banks[0].size, expectedBankBytes);
+  assert.equal(new Uint32Array(runtime.bindings().metadata.bytes.buffer)[12], expectedBankBytes);
   assert.notEqual(pool.banks, oldBanks);
   assert.ok(
     oldBanks.every((bank) => !bank.destroyed),
@@ -313,7 +324,9 @@ test("query snapshots retain exact addresses through revoke, bank growth and Pro
   sibling.release();
   assert.equal(residency.evidence().retiringPages, 0);
   assert.ok(oldBanks.every((bank) => bank.destroyed));
-  assert.equal(residency.tryStagePage(await fixture.source.readPage(1)), true);
+  const reloadedPage = await fixture.source.readPage(1);
+  await residency.preparePageForUpload(reloadedPage);
+  assert.equal(residency.tryStagePage(reloadedPage), true);
   const last = residency.retainQueryPages([0]);
   runtime.destroy();
   pool.releaseOwner();
@@ -329,7 +342,9 @@ test("query pages survive failed retirement fences and device loss invalidates l
   const fixture = await streamingProductFixture(2);
   const runtime = new GeometryProductMultiRuntimeV1(gpu, { descriptors: [fixture.descriptor] });
   const { residency } = await runtime.load(fixture.source);
-  residency.stagePage(await fixture.source.readPage(1));
+  const page = await fixture.source.readPage(1);
+  await residency.preparePageForUpload(page);
+  residency.stagePage(page);
   const publish = geometryPublicationCommand();
   residency.preparePublication(publish, [1]);
   publish.submit();
@@ -438,6 +453,7 @@ test("query snapshots consume only their exact frame candidate and abort release
     selectGeometryProductResidencyProfileV1(gpu.limits, options)
   );
   const page = await fixture.source.readPage(1);
+  await residency.preparePageForUpload(page);
   residency.stagePage(page);
   const abort = geometryPublicationCommand();
   residency.preparePublication(abort, [1]);
@@ -538,11 +554,14 @@ test("growth peak failure is explicit and leaves the committed allocation usable
   const gpu = device();
   const profile = selectGeometryProductResidencyProfileV1(gpu.limits, {
     configuredCapacityBytes: 1024 * 1024,
-    initialBankBytes: 128 * 1024,
+    configuredBankBytes: 256 * 1024,
+    initialBankBytes: 224 * 1024,
     maxPageLeases: 8
   });
   const pool = GeometryProductBytePool.retain(gpu, profile);
-  const leases = Array.from({ length: 4 }, () => pool.allocate(128 * 1024));
+  const leases = Array.from({ length: 4 }, () => pool.allocate(224 * 1024));
+  assert.equal(profile.bankCount, 4);
+  assert.ok(leases.every(Boolean));
   const old = pool.banks;
   assert.equal(pool.allocate(16), undefined);
   const waiting = assert.rejects(pool.waitForGrowth(), /peak exceeds/);
@@ -610,6 +629,9 @@ test("one bank-growth frame publishes both runtime headers and withdrawal cancel
     gpu,
     selectGeometryProductResidencyProfileV1(gpu.limits, options.residency)
   );
+  assert.equal(pool.bankCount, 1);
+  // The bank grows incrementally (1.5x), not to the eventual requested capacity in one frame.
+  const expectedBankBytes = 1536;
   pool.requestGrowth(2048);
   const aborted = geometryPublicationCommand();
   GeometryProductBytePool.prepareDeviceFrame(gpu, aborted);
@@ -623,8 +645,8 @@ test("one bank-growth frame publishes both runtime headers and withdrawal cancel
   const command = geometryPublicationCommand();
   GeometryProductBytePool.prepareDeviceFrame(gpu, command);
   command.submit();
-  assert.equal(new Uint32Array(left.metadata.bytes.buffer)[12], 2048);
-  assert.equal(new Uint32Array(right.metadata.bytes.buffer)[12], 2048);
+  assert.equal(new Uint32Array(left.metadata.bytes.buffer)[12], expectedBankBytes);
+  assert.equal(new Uint32Array(right.metadata.bytes.buffer)[12], expectedBankBytes);
   await tick();
   assert.ok(old.every((bank) => bank.destroyed));
   a.destroy();
@@ -637,11 +659,14 @@ test("compact banks copy stable offsets, abort/retry unique epochs and retain ol
   const gpu = device();
   const profile = selectGeometryProductResidencyProfileV1(gpu.limits, {
     configuredCapacityBytes: 4 * 1024 * 1024,
+    configuredBankBytes: 256 * 1024,
     initialBankBytes: 256,
     maxPageLeases: 32
   });
   const pool = GeometryProductBytePool.retain(gpu, profile);
+  assert.equal(profile.bankCount, 4);
   const leases = Array.from({ length: 4 }, () => pool.allocate(176));
+  assert.ok(leases.every(Boolean));
   for (const [index, lease] of leases.entries())
     gpu.queue.writeBuffer(pool.banks[lease.bankIndex], lease.byteOffset, new Uint32Array([100 + index]));
   const old = pool.banks;
@@ -654,7 +679,9 @@ test("compact banks copy stable offsets, abort/retry unique epochs and retain ol
   assert.equal(pool.allocate(16), undefined);
   aborted.abort();
   assert.equal(pool.banks, old);
-  assert.ok(discarded.every((buffer) => buffer.destroyed));
+  const replaced = old.map((buffer,index) => discarded[index] !== buffer);
+  assert.equal(replaced.filter(Boolean).length, 1);
+  for (const [index,buffer] of discarded.entries()) assert.equal(buffer.destroyed,replaced[index]);
   let finish;
   const command = geometryPublicationCommand(
     new Promise((resolve) => {
@@ -663,7 +690,7 @@ test("compact banks copy stable offsets, abort/retry unique epochs and retain ol
   );
   pool.prepareFrame(command);
   assert.ok(pool.bindingEpoch > failedEpoch);
-  assert.equal(command.copies.length, 4);
+  assert.equal(command.copies.length, 1);
   command.submit();
   assert.ok(old.every((buffer) => !buffer.destroyed));
   for (const [index, lease] of leases.entries())
@@ -675,7 +702,7 @@ test("compact banks copy stable offsets, abort/retry unique epochs and retain ol
   assert.ok(extra);
   finish();
   await tick();
-  assert.ok(old.every((buffer) => buffer.destroyed));
+  for (const [index,buffer] of old.entries()) assert.equal(buffer.destroyed,pool.banks[index] !== buffer);
   for (const lease of [...leases, extra]) pool.release(lease);
   pool.releaseOwner();
   assert.equal(geometryProductGpuBudgetEvidence(gpu).totalBytes, 0);
@@ -721,7 +748,7 @@ test("metadata growth preserves record indices and payload, retries in ordinary 
   assert.deepEqual(runtime.tableRecord(0), firstRecord);
   assert.deepEqual(first.residency.pageLocation(0), initialLocation);
   const header = new Uint32Array(bindings.metadata.bytes.buffer, 0, 16);
-  assert.equal(header[0], 6);
+  assert.equal(header[0], GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1);
   assert.equal(
     new DataView(bindings.metadata.bytes.buffer).getUint32(header[4] * 4, true),
     first.productGeneration
@@ -756,10 +783,12 @@ test("fragmented banks reject a request even when aggregate free bytes suffice",
     gpu,
     selectGeometryProductResidencyProfileV1(gpu.limits, {
       configuredCapacityBytes: 1024 * 1024,
+      configuredBankBytes: 256 * 1024,
       initialBankBytes: 256,
       maxPageLeases: 32
     })
   );
+  assert.equal(pool.bankCount, 4);
   const leases = Array.from({ length: 16 }, () => pool.allocate(64));
   assert.ok(leases.every(Boolean));
   const live = new Set(leases);
@@ -815,7 +844,7 @@ test("one metadata section grows without increasing other record capacities", as
     }
     assert.deepEqual(first.residency.pageLocation(0), location);
     const header = new Uint32Array(bindings.metadata.bytes.buffer);
-    assert.equal(header[0], 6);
+    assert.equal(header[0], GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1);
     assert.equal(header[12], bindings.banks[0].size);
   } finally {
     runtime.destroy();
@@ -838,10 +867,24 @@ test("later bootstrap Product grows through renderer transaction before bindings
   const pending = pool.reserveActivation([512]);
   await tick();
   assert.ok(GeometryProductBytePool.capacityPending(gpu));
-  const command = geometryPublicationCommand();
-  GeometryProductBytePool.prepareDeviceFrame(gpu, command);
-  assert.equal(command.copies.length, 4);
-  command.submit();
+  assert.equal(pool.bankCount, 1);
+  let settled = false;
+  pending.then(() => { settled = true; }, () => { settled = true; });
+  // Growth is one bank and at most 1.5x per transaction. Retain all actual
+  // intermediate submissions until the admission reservation can really fit.
+  for (let wave = 0; wave < 8 && !settled; wave++) {
+    await tick();
+    if (settled) break;
+    assert.ok(GeometryProductBytePool.capacityPending(gpu));
+    const previousSize = pool.banks[0].size;
+    const command = geometryPublicationCommand();
+    GeometryProductBytePool.prepareDeviceFrame(gpu, command);
+    assert.equal(command.copies.length, 1);
+    assert.ok(pool.banks[0].size > previousSize);
+    command.submit();
+    await tick();
+  }
+  assert.ok(settled, "later admission must complete through bounded physical growth");
   const later = await pending;
   assert.notEqual(pool.banks, banks);
   assert.equal(initial[0].byteOffset, 0);

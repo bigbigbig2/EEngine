@@ -101,7 +101,7 @@ function classify(record,raw,tileBytes,boxes){
  }
  return {report,detail};
 }
-export async function runR216SolarPixelCertificateGpu(){
+export async function runR216SolarPixelCertificateGpu(candidateOnly=false){
  const renderer=new Renderer({enableVsm:true,enablePhysicalEnvironment:true,autoExposure:false,fixedExposure:1,
    vsmResourceBudget:{atlasMiB:64},globalIllumination:{enabled:false},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false}});
  const errs=[];let target;
@@ -124,6 +124,9 @@ export async function runR216SolarPixelCertificateGpu(){
   addBox("thin rod",[1.8,1.2,.4],[.10,2.4,.10]);
   const mover=addBox("movable",[3.2,.9,-2.0],[1.3,1.8,1.1]);
   addBox("low ledge",[.6,.25,2.1],[2,.5,.22]);
+  // The cooperative domain must have enough actual TLAS leaves. Additional
+  // authored closed casters are part of the independent analytic reference.
+  if(candidateOnly===true)for(let i=0;i<8;i++)addBox("coherent candidate "+i,[-4.5+(i%4)*3,.5,-4.5+Math.floor(i/4)*8.0],[.22,1,.22]);
   const camera=new PerspectiveCamera({aspect:W/H,fov:55,near:0.1,far:130});camera.position.set(0,7,8);camera.lookAt({x:0,y:0,z:0});camera.update();
   const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
   const sun=renderer._sunShadowPass;sun.certPixelAuditEnabled=true;sun.traceAuditEnabled=true;
@@ -176,6 +179,40 @@ export async function runR216SolarPixelCertificateGpu(){
   };
   await renderN(12);
   const opaque=await compare("opaque-static");
+  if(candidateOnly===true){
+    // Same real current receiver/source/ray phase in the original production
+    // renderer. Force tracing only in this correctness fixture, never ordinary P.
+    sun.certAuditForceTrace=true;
+    sun.tileCandidateTraversalEnabled=false;
+    await renderN(2);const a0=await capture();
+    await renderN(1);const a1=await capture();
+    check(a0&&a1,"Exact current ordinary traversal control absent");
+    let aa=0;for(let i=0;i<N;i++)aa+=Number(a0.raw[i]!==a1.raw[i]);
+    check(aa===0,"Current exact A/A raw is not stable; cannot judge candidate: "+aa);
+    sun.tileCandidateTraversalEnabled=true;
+    await renderN(1);
+    const candidatePipelines=[...sun.cwbvhPipelines.entries()].filter(([key])=>key.split("/")[6]==="1");
+    check(candidatePipelines.length>0,"Cooperative exact shader was not requested by the real production query");
+    await Promise.all(candidatePipelines.map(([,entry])=>entry.ready));
+    check(candidatePipelines.every(([,entry])=>entry.pipeline!==undefined),"Cooperative exact pipeline not ready");
+    await renderN(2);
+    const candidate=await capture();check(candidate,"Cooperative candidate receipt absent");
+    const u=new Uint32Array(candidate.audit);
+    let used=0,rawMismatch=0,pending=0;
+    for(let i=0;i<N;i++){
+      const flags=u[HEADER+i*STRIDE];used+=Number((flags&F.tileCandidateUsed)!==0);
+      rawMismatch+=Number(candidate.raw[i]!==a1.raw[i]);pending+=Number((candidate.raw[i]&0x80000000)!==0);
+    }
+    const reference=classify(candidate.audit,candidate.raw,candidate.tile,boxes).report;
+    const controlAudit=new Uint32Array(a1.audit);
+    const result={kind:"real candidate correctness only",used,rawMismatch,aa,pending,reference,compiledCandidateKeys:candidatePipelines.map(([key])=>key),
+      exactControlTlas:controlAudit[2],candidateTlas:u[2],exactControlTriangles:controlAudit[4],candidateTriangles:u[4]};
+    console.log("CORE_GV_SOLAR_TILE "+JSON.stringify(result));
+    check(used>0&&rawMismatch===0&&pending===0&&reference.traceFalseClear===0&&reference.traceFalseDark===0,
+      "Actual candidate exact source mismatch or inactive "+JSON.stringify(result));
+    sun.tileCandidateTraversalEnabled=false;sun.certAuditForceTrace=false;sun.encode=original;
+    return result;
+  }
   // Change the same object's physical transform, not a replacement fixture.
   mover.mesh.position.set(2.2,.9,-1.4);const center=[2.2,.9,-1.4];mover.ref.min=center.map((x,i)=>x-mover.dims[i]/2);mover.ref.max=center.map((x,i)=>x+mover.dims[i]/2);
   await renderN(1);const moving=await compare("moving-opaque");check(opaque.normal.promotedDistanceCompared>0&&moving.normal.promotedDistanceCompared>0,"No actual promoted distance positive control");
@@ -268,3 +305,5 @@ export async function runR216SolarPixelCertificateGpu(){
   return {ok:true,opaque,moving,forcedCold,glass,far,timing,phase:PHASE,reference:"independent double precision ray-AABB on actual authored closed boxes",gpuErrors:errs};
  }finally{target?.destroy();renderer.destroy();}
 }
+
+export function runCoreGvSolarTileGpu(){return runR216SolarPixelCertificateGpu(true);}

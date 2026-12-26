@@ -52,6 +52,8 @@ verifies:
 
 精确和近似不是模块名称。近似须先说明物理目标、完整支持和保证、失效/偏差方向、守恒与动态误差；使用独立真值和负控制证明，再比较同质量成本。间接高阶色溢允许有证渐进，但变化当帧必须撤旧资格并发布可追溯的当前响应，不能用无限延迟伪造收敛。
 
+**Transport 开工顺序：** 产品 B 采用单一 current C 语义，内部按 Admission、Opaque Direct、Opaque GI、Secondary Optical、Natural Integration 五个垂直 slice 施工。先完成资源准入、world/material/query 代际和 pending/unknown 资格，再闭合材质与直接光，随后闭合 dense exact GI，最后分别接入反射、玻璃/介质和透明。稀疏接收、全局共享、续跳压紧和特殊证书在完整产品通过前只作为候选保留。每个 slice 必须绑定一个 source snapshot、一个 owner 范围、一个物理反例和一个可解释的 current C receipt。详细开工纪律见 [Transport v2](core-reset/transport-replan-v2.md)。
+
 ## 4. 产品 C：实际需求驱动执行与设备级预算
 
 **生产边界：** FrameProgram/FrameGraph、GPUCommandContext、连续 ResourceAccounting 与实际能力记录将 A/B/D 的消费需要编译成唯一依赖图、真实工作集和生命周期计划；异步资产、编译、驻留和 readback 也受同一设备级额度约束。

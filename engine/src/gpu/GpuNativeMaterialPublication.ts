@@ -39,6 +39,8 @@ export interface NativeMaterialPublicationSource {
     descriptor: AppearanceRenderDescriptor;
     insertion?: AppearanceRenderDescriptor;
     temporal?: AppearanceRenderDescriptor;
+    receiver?: AppearanceRenderDescriptor;
+    receiverCompose?: AppearanceRenderDescriptor;
     materialEntries: readonly GPUBindGroupEntry[];
     unlit: boolean;
   }>;
@@ -63,8 +65,13 @@ export interface NativeMaterialPublicationSource {
     readonly coatFactor?: number;
     readonly coatRoughness?: number;
     readonly exactConstant?: boolean;
+    readonly baseSpecularDisabled?:boolean;
     /** Private summary code: 1/2 true constant authored lobes; 3 requires actual graph evaluation. */
     readonly independentKind?: number;
+    /** Actual opaque fractional-F90 source needs the exact directional solver. */
+    readonly fractionalTransport?:"point"|"texturedPoint"|"footprint";
+    /** Authored independent positive glossy source needs actual directional evaluation. */
+    readonly independentTransport?:"point"|"texturedPoint"|"heightPoint"|"heightTexturePoint"|"footprint";
     readonly authoredDeltaGlass?: boolean;
   }>;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
@@ -95,11 +102,15 @@ export interface NativeMaterialPublicationSource {
     extendedSlab1?: boolean;
     extendedSlab2?: boolean;
     extendedTileFlags?: number;
+    fractionalF90Tail?:boolean;
+    reflectionF90?:boolean;
+    independentSource?:boolean;
   }>;
   /** Scheme 2B HW Large-Tri MRT descriptor (strictly `RT0..RT2`, `16 B <= 32 B` Core WebGPU;
    * `extended-sparse` writes Slab 1/2 lock-free into the 8x8 Sparse Tile Closure Pool with `RT3 = 0 B`). */
   readonly mrt?: Readonly<{
     tier: "fast" | "extended-sparse";
+    reflectionF90?:boolean;
     hasSlab2?: boolean;
     tileFlagsHint?: number;
     surfaceWeather: boolean;
@@ -142,6 +153,15 @@ const packRgb9e5 = (rIn: number, gIn: number, bIn: number): number => {
 };
 
 export const NATIVE_LIGHTING_RECORD_WORDS=12;
+/** Opaque-only source qualification in the existing reserved optics word 5. */
+export const NATIVE_F90_SOURCE_POINT=0x46393031;
+export const NATIVE_F90_SOURCE_FOOTPRINT=0x46393032;
+export const NATIVE_F90_SOURCE_TEXTURE_POINT=0x46393033;
+export const NATIVE_INDEPENDENT_SOURCE_POINT=0x494e4431;
+export const NATIVE_INDEPENDENT_SOURCE_FOOTPRINT=0x494e4432;
+export const NATIVE_INDEPENDENT_SOURCE_TEXTURE_POINT=0x494e4433;
+export const NATIVE_INDEPENDENT_SOURCE_HEIGHT_POINT=0x494e4434;
+export const NATIVE_INDEPENDENT_SOURCE_HEIGHT_TEXTURE_POINT=0x494e4435;
 export function packNativeLightingRecord(
   source: Pick<NativeMaterialPublicationSource,"shadowOptics"|"surfaceSummary">,
   optU32=new Uint32Array(NATIVE_LIGHTING_RECORD_WORDS),
@@ -164,12 +184,14 @@ export function packNativeLightingRecord(
   }
   const surf = source.surfaceSummary;
   if (surf) {
+    if(!opt&&surf.independentTransport)optU32[base+5]=surf.independentTransport==="point"?NATIVE_INDEPENDENT_SOURCE_POINT:surf.independentTransport==="texturedPoint"?NATIVE_INDEPENDENT_SOURCE_TEXTURE_POINT:surf.independentTransport==="heightPoint"?NATIVE_INDEPENDENT_SOURCE_HEIGHT_POINT:surf.independentTransport==="heightTexturePoint"?NATIVE_INDEPENDENT_SOURCE_HEIGHT_TEXTURE_POINT:NATIVE_INDEPENDENT_SOURCE_FOOTPRINT;
+    else if(!opt&&surf.fractionalTransport)optU32[base+5]=surf.fractionalTransport==="point"?NATIVE_F90_SOURCE_POINT:surf.fractionalTransport==="texturedPoint"?NATIVE_F90_SOURCE_TEXTURE_POINT:NATIVE_F90_SOURCE_FOOTPRINT;
     optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], surf.alpha ?? 1);
     optU32[base + 9] = packRgb9e5(surf.emissive[0], surf.emissive[1], surf.emissive[2]);
     const f0r = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[0] ?? 0.04)));
     const f0g = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[1] ?? 0.04)));
     const f0b = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[2] ?? 0.04)));
-    const rSqrt = Math.sqrt(Math.max(surf.independentKind===1||surf.independentKind===2||surf.authoredDeltaGlass?0:0.002, Math.min(1, surf.roughness ?? 0.88)));
+    const rSqrt = surf.baseSpecularDisabled?0:Math.sqrt(Math.max(surf.independentKind===1||surf.independentKind===2||surf.authoredDeltaGlass?0:0.002, Math.min(1, surf.roughness ?? 0.88)));
     const met = Math.max(0, Math.min(1, surf.metallic ?? 0));
     const coatF = Math.max(0, Math.min(1, surf.coatFactor ?? 0));
     const coatRSqrt = Math.sqrt(Math.max(0.002, Math.min(1, surf.coatRoughness ?? 0.08)));
@@ -212,6 +234,7 @@ export interface NativeRasterClass {
 export interface NativeMrtClass {
   readonly sides: number;
   readonly tier: "fast" | "extended-sparse";
+  readonly reflectionF90?:boolean;
   readonly masked: boolean;
   readonly wind: boolean;
   readonly rasterClass: number;
@@ -252,6 +275,8 @@ export interface NativeTransparentRoute {
   readonly lease: AppearanceRenderLease;
   readonly insertion?: AppearanceRenderDescriptor;
   readonly temporal?: AppearanceRenderDescriptor;
+  readonly receiver?: AppearanceRenderDescriptor;
+  readonly receiverCompose?: AppearanceRenderDescriptor;
 }
 
 /** Pins immutable constants/programs while an already encoded query finishes.
@@ -319,6 +344,7 @@ export class GpuNativeMaterialPublication {
   private renderPipelines: readonly Awaited<AppearanceRenderLease["ready"]>[] = [];
   private readonly renderLeases: AppearanceRenderLease[] = [];
   private readonly renderRouteIndices: number[] = [];
+  private readonly receiverRouteIndices: Array<readonly [number,number]> = [];
   private readonly descriptors: AppearanceProgramDescriptor[] = [];
   private readonly primaryLeaseIndices: number[] = [];
   private stopListening: (() => void) | null = null;
@@ -546,7 +572,7 @@ export class GpuNativeMaterialPublication {
         const masked = !!source.raster?.alphaMask;
         mrtClass = mrtClasses.findIndex(
           (candidate) =>
-            candidate.tier === mrt.tier &&
+            candidate.tier === mrt.tier && candidate.reflectionF90===mrt.reflectionF90 &&
             candidate.masked === masked &&
             candidate.wind === wind &&
             candidate.rasterClass === rasterClass &&
@@ -570,6 +596,7 @@ export class GpuNativeMaterialPublication {
               Object.freeze({
                 sides,
                 tier: mrt.tier,
+                reflectionF90:mrt.reflectionF90,
                 masked,
                 wind,
                 rasterClass,
@@ -695,6 +722,8 @@ export class GpuNativeMaterialPublication {
               JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
               JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
               JSON.stringify(candidate.temporal) === JSON.stringify(forward.temporal) &&
+              JSON.stringify(candidate.receiver) === JSON.stringify(forward.receiver) &&
+              JSON.stringify(candidate.receiverCompose) === JSON.stringify(forward.receiverCompose) &&
               candidate.materialEntries.length === forward.materialEntries.length &&
               candidate.materialEntries.every(
                 (entry, i) => entry.resource === forward.materialEntries[i]!.resource
@@ -712,6 +741,15 @@ export class GpuNativeMaterialPublication {
               this.renderLeases.push(registry.acquireRender(forward.insertion!));
               this.renderLeases.push(registry.acquireRender(forward.temporal!));
             }
+            if((forward.receiver===undefined)!==(forward.receiverCompose===undefined))
+              throw new Error("Native forward receiver publication requires capture and compose together");
+            if(forward.receiver&&forward.receiverCompose){
+              const captureIndex=this.renderLeases.length;
+              this.renderLeases.push(registry.acquireRender(forward.receiver));
+              const composeIndex=this.renderLeases.length;
+              this.renderLeases.push(registry.acquireRender(forward.receiverCompose));
+              this.receiverRouteIndices.push([captureIndex,composeIndex]);
+            }else this.receiverRouteIndices.push([-1,-1]);
             transparentRoutes.push(
               Object.freeze({
                 program: source.program,
@@ -720,6 +758,8 @@ export class GpuNativeMaterialPublication {
                 descriptor: structuredClone(forward.descriptor),
                 ...(forward.insertion ? { insertion: structuredClone(forward.insertion) } : {}),
                 ...(forward.temporal ? { temporal: structuredClone(forward.temporal) } : {}),
+                ...(forward.receiver ? {receiver:structuredClone(forward.receiver)} : {}),
+                ...(forward.receiverCompose ? {receiverCompose:structuredClone(forward.receiverCompose)} : {}),
                 materialEntries: Object.freeze([...forward.materialEntries]),
                 unlit: forward.unlit,
                 lease
@@ -970,6 +1010,7 @@ export class GpuNativeMaterialPublication {
     if (this.state !== "ready") {
       throw new Error("Only a complete native publication can commit");
     }
+    this.renderLeases.forEach(lease=>lease.markPublished());
     this.state = "committed";
   }
 
@@ -997,6 +1038,24 @@ export class GpuNativeMaterialPublication {
     if (!result) {
       throw new RangeError("Unknown native forward route");
     }
+    return result;
+  }
+
+  /** Actual lit receiver uses its paired capture/compose pipelines from the
+   * same immutable material publication and lifetime. */
+  receiverPipeline(route:number):Awaited<AppearanceRenderLease["ready"]> {
+    this.forwardPipeline(route);
+    const index=this.receiverRouteIndices[route]?.[0]??-1;
+    const result=this.renderPipelines[index];
+    if(!result)throw new Error("Native forward receiver capture is not available");
+    return result;
+  }
+
+  receiverComposePipeline(route:number):Awaited<AppearanceRenderLease["ready"]> {
+    this.forwardPipeline(route);
+    const index=this.receiverRouteIndices[route]?.[1]??-1;
+    const result=this.renderPipelines[index];
+    if(!result)throw new Error("Native forward receiver compose is not available");
     return result;
   }
 

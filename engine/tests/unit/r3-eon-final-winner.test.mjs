@@ -8,9 +8,11 @@ import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMat
 import { nativeDeferredClosureDemand,nativeConstantEonByte } from "../../.test-dist/gpu/GpuNativeMaterialScene.js";
 import { NATIVE_MATERIAL_CONSTANT_EON_FLAG } from "../../.test-dist/gpu/NativePublicationAbi.js";
 import { NATIVE_RASTER_CONSTANT_EON_BIT,NATIVE_RASTER_CONSTANT_EON_SHIFT } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
-import { planSparseTileClosurePool,TILE_CLOSURE_PRE_ALLOC_WGSL,SPARSE_CLOSURE_POOL_WRITE_WGSL } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
+import { planSparseTileClosurePool,sparseClosurePoolMetaWords,TILE_CLOSURE_PRE_ALLOC_WGSL,SPARSE_CLOSURE_POOL_WRITE_WGSL } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { nativePacketMrtShader } from "../../.test-dist/shaders/native/native_packet_visibility.js";
+import { nativeSurfaceBindingGroups } from "../../.test-dist/shaders/native/native_surface.js";
+import { SSSR_LOBE_COMPUTE_BINDING,sssrLobeWriterWgsl } from "../../.test-dist/shaders/sssr/sssr_surface_lobes.js";
 const compiled=material=>({material,graph:compileCanonicalMaterial(material).appearance});
 function graphWithEon(value){
  const g=new AppearanceGraphBuilder(),z=g.constant(0),one=g.constant(1),eon=value(g);
@@ -59,5 +61,32 @@ test("actual generated HW shaders: no EON fragment mutation, fast variant no clo
    const w=nativePacketMrtShader({...mrt,tier},1).source;
    assert.doesNotMatch(w,/closure_pool_write_eon\(pixel, packed\.eon_u8\)/);
    if(tier==="fast")assert.doesNotMatch(w,/var<storage, read_write> deferred_closure_pool/);
+ }
+});
+
+test("F90 source admission, exact fractional tail capacity, and Core four storage textures",()=>{
+ const m=new StandardMaterial();
+ for(const [s,metal,expected] of [[1,0,false],[0,0,false],[.35,0,true],[1e-15,0,true],[0,.5,true],[.35,1,false]]){
+  m.specular_factor=s;m.metallic_factor=metal;
+  const d=nativeDeferredClosureDemand(compiled(m));
+  assert.equal(d.fractionalF90,expected);
+  assert.equal(d.slab1,expected);
+ }
+ const base=planSparseTileClosurePool(13,11,true,true,{hasSlab1:true,slab1Ratio:1,slab2Ratio:1});
+ const extra=planSparseTileClosurePool(13,11,true,true,{hasSlab1:true,slab1Ratio:1,slab2Ratio:1,hasF90Tail:true});
+ assert.equal(base.f90TailWordBase,0);
+ assert.equal(extra.totalBytes-base.totalBytes,4*extra.slab1Cap);
+ assert.equal(extra.f90TailWordBase+extra.slab1Cap,extra.mixedNodesWordBase);
+ assert.equal(sparseClosurePoolMetaWords(extra)[14],extra.f90TailWordBase);
+ const constrained=planSparseTileClosurePool(64,64,true,true,{hasSlab1:true,hasF90Tail:true,slab1Ratio:1,slab2Ratio:1,maxStorageBytes:65536});
+ assert.ok(constrained.totalBytes<=65536&&constrained.slab1Cap>=64&&constrained.slab2Cap>=64&&constrained.maxWaves>1);
+ const profile={compact:true,unlit:false,reactive:true,finalPixel:true,deferredLighting:true,bankCount:1,foliageOptics:false,surfaceWeather:false};
+ for(const exactF90 of [false,true]){
+  const groups=nativeSurfaceBindingGroups([],{...profile,reflectionF90:exactF90});
+  assert.equal(groups[0].filter(e=>e.storageTexture).length,4,"no fifth Core storage texture");
+  assert.equal(groups[0].find(e=>e.binding===SSSR_LOBE_COMPUTE_BINDING).storageTexture.format,exactF90?"rgba32uint":"rg32uint");
+  const src=sssrLobeWriterWgsl(0,SSSR_LOBE_COMPUTE_BINDING,exactF90);
+  if(exactF90)assert.match(src,/bitcast<u32>\(source_f90\)/);
+  else assert.doesNotMatch(src,/source_f90/);
  }
 });

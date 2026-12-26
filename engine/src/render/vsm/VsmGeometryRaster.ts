@@ -27,6 +27,7 @@ import {
 } from "../../shaders/vsm/vsm_prepared_raster.js";
 import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
 import { resolveVsmEffectivePageBudget } from "../../shaders/vsm/vsm_foliage_wpo.js";
+import type { GlobalWindField } from "../foliage/GlobalWindField.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
 export type VsmGeometryRasterMode = "unified" | "unified-wind" | "separated";
@@ -312,6 +313,7 @@ export class VsmGeometryRaster {
       maxBytes: number;
       mode?: VsmGeometryRasterMode;
       swOmmBuffer?: GPUBuffer;
+      windOwner?:GlobalWindField;
     }>,
     reuse?: VsmGeometryRaster
   ) {
@@ -526,7 +528,7 @@ export class VsmGeometryRaster {
         this.compute.get("clear_sw_depth")!.getBindGroupLayout(1),
         entries([[5, this.swDepth]])
       );
-      const windBindings = mode === "unified" ? null : graphics.globalWind.bindings;
+      const windBindings = mode === "unified" ? null : (input.windOwner??graphics.globalWind).bindings;
       const swOmmBuf =
         input.swOmmBuffer ?? buffer("sw omm empty", 16, GPUBufferUsage.STORAGE, new Uint32Array([0, 0, 0, 0]));
       this.passiveGroup = makeGroup(
@@ -674,7 +676,7 @@ export class VsmGeometryRaster {
           ])
         ];
         if (binWind) {
-          const wind = graphics.globalWind.bindings;
+          const wind = (input.windOwner??graphics.globalWind).bindings;
           group0Entries.push(
             { binding: 13, resource: { buffer: wind.uniformBuffer } },
             { binding: 14, resource: wind.textureView },

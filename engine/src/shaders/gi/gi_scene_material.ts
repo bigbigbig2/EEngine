@@ -1,7 +1,11 @@
 import { RAY_MATERIAL_INPUT, RAY_MATERIAL_INPUT_NAMES } from "../native/native_ray_material_context.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
+import { giProgramNeedsSourceHeight,GI_SOURCE_HEIGHT_PACKED_READ_WGSL } from "./gi_source_height_context.js";
+import { GI_SECONDARY_MATERIAL_WGSL, giSecondaryHitMaterialWgsl } from "./gi_secondary_material.js";
+export { GI_SECONDARY_MATERIAL_BYTES, GI_SECONDARY_MATERIAL_WGSL } from "./gi_secondary_material.js";
 import { giHitMaterialWgsl } from "./gi_hit_material.js";
+import {VIRTUAL_TEXTURE_SAMPLE_WGSL} from "../virtual_texture.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
 
 export const GI_SCENE_MATERIAL_BYTES = 48;
@@ -191,10 +195,56 @@ fn gi_scatter_material(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: boolean): string {
+/** Only the actual exact-material profile clears status in its dispatched
+ * classifier lanes, including misses and unresolved slots. */
+export const GI_SECONDARY_MATERIAL_QUEUE_WGSL=GI_SECONDARY_MATERIAL_WGSL+
+  GI_MATERIAL_QUEUE_WGSL.replace(
+    "fn gi_stamp_unresolved(",
+    "@group(0) @binding(8) var<storage,read_write> gi_secondary_materials:array<GiSecondaryMaterial>;\nfn gi_stamp_unresolved(")
+    .replace("  let hit = gi_hits[id.x];",
+      "  if(id.x < arrayLength(&gi_secondary_materials)){gi_secondary_materials[id.x].energy.w=0.0;}\n  let hit = gi_hits[id.x];");
+
+/** Exact point integration retains source mip0 rather than an available coarse
+ * substitute. The ordinary raster and legacy cache shader source is untouched. */
+function giPointSourceProgram(program:NativeMaterialProgram):NativeMaterialProgram {
+  let source=program.source;
+  if(program.virtualTextures){
+    if(!source.includes(VIRTUAL_TEXTURE_SAMPLE_WGSL))throw new RangeError("Missing Native VT exact layout");
+    const begin="  let vt_meta = native_vt_meta(material, metadata);";
+    const marker="fn native_vt_sample_coord(";
+    const i=VIRTUAL_TEXTURE_SAMPLE_WGSL.indexOf(marker),j=VIRTUAL_TEXTURE_SAMPLE_WGSL.indexOf(begin,i);
+    if(i<0||j<0)throw new RangeError("Missing Native VT point route");
+    const vt=VIRTUAL_TEXTURE_SAMPLE_WGSL.slice(0,j+begin.length)+
+      "\n  if(native_gi_exact_point){let point=native_vt_lookup(table,material,metadata,0u,coord.uv);native_gi_point_valid=native_gi_point_valid&&point.generation!=0u&&point.level==0u;return native_vt_physical(atlas,filtering,point,vec2f(0.0),vec2f(0.0),linear);}" +
+      VIRTUAL_TEXTURE_SAMPLE_WGSL.slice(j+begin.length);
+    source=source.replace(VIRTUAL_TEXTURE_SAMPLE_WGSL,vt);
+  }
+  const check=`let code=(sampler_class&EENGINE_MATERIAL_SAMPLER_MIP_MASK)>>EENGINE_MATERIAL_SAMPLER_MIP_SHIFT;
+    if(!eengine_texture_ref_valid(texture_ref)||(code!=0u&&code!=EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE)){
+      native_gi_point_valid=false;return vec4f(0.0);
+    }`;
+  source=source.replaceAll("  let sdx = uv_dx * eengine_mip_bias_grad_scale;",`  if(native_gi_exact_point){${check}
+    return textureSampleLevel(texture,texture_sampler,uv,layer,0.0);}
+  let sdx = uv_dx * eengine_mip_bias_grad_scale;`);
+  source=source.replaceAll("  if all(vec2f(textureDimensions(image, 0)) == logical) {",`  if(native_gi_exact_point){
+    let texture_ref=reference;${check}
+    if(any(vec2f(textureDimensions(image,0))<logical)){native_gi_point_valid=false;return vec4f(0.0);}
+    return image_texture_level(image,image_sampler,layer,uv,logical,0,sampler_class&15u,
+      (sampler_class&EENGINE_MATERIAL_SAMPLER_LINEAR)!=0u,anisotropy>1.0);
+  }
+  if all(vec2f(textureDimensions(image, 0)) == logical) {`);
+  source=source.replaceAll("if reference == EENGINE_TEXTURE_REF_INVALID {","if reference == EENGINE_TEXTURE_REF_INVALID { if(native_gi_exact_point){native_gi_point_valid=false;}");
+  return {...program,source:`var<private> native_gi_exact_point:bool;\nvar<private> native_gi_point_valid:bool;\n${source}`};
+}
+export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: boolean, secondaryExact = false): string {
+  const secondary=secondaryExact&&!coverage;
+  const pointTextures=(secondary||coverage)&&program.textureQueries.some(n=>n>0);
+  if(pointTextures)program=giPointSourceProgram(program);
   const reportUnresolved = (reason: string) => coverage
     ? `gi_materials[index].emission.w = -f32(${reason});`
     : `gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${reason}));`;
+  const height = !coverage && giProgramNeedsSourceHeight(program);
+  const pointHeight=secondary&&program.pointHeight===true;
   const needsRayContext = program.inputs.some(input => RAY_MATERIAL_INPUT_NAMES.includes(input.name));
   const rayExpressions = {
     [RAY_MATERIAL_INPUT.outgoing]: "vec4f(gi_hit_ray_outgoing(hit), 0.0)",
@@ -210,35 +260,38 @@ export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: bo
       // Directional radiance is evaluated at this actual ray; no artificial
       // camera-oriented derivatives or different ray direction for a UV neighbor.
       return [`inputs.center[${index}u] = ${rayExpression};`,
-        `inputs.x[${index}u] = inputs.center[${index}u];`, `inputs.y[${index}u] = inputs.center[${index}u];`];
+        `inputs.x[${index}u] = ${pointHeight?`select(inputs.center[${index}u],vec4f(0.0),analyticHeight)`:`inputs.center[${index}u]`};`, `inputs.y[${index}u] = ${pointHeight?`select(inputs.center[${index}u],vec4f(0.0),analyticHeight)`:`inputs.center[${index}u]`};`];
     }
     if (input.domain === "dynamic") {
       const values = Array.from({ length: 4 }, (_, component) =>
         `native_material_constant(base, ${program.constants.length + 2 + index * 4 + component}u)`).join(", ");
       return [`inputs.center[${index}u] = vec4f(${values});`,
-        `inputs.x[${index}u] = inputs.center[${index}u];`, `inputs.y[${index}u] = inputs.center[${index}u];`];
+        `inputs.x[${index}u] = ${pointHeight?`select(inputs.center[${index}u],vec4f(0.0),analyticHeight)`:`inputs.center[${index}u]`};`, `inputs.y[${index}u] = ${pointHeight?`select(inputs.center[${index}u],vec4f(0.0),analyticHeight)`:`inputs.center[${index}u]`};`];
     }
     if(input.name==="_eeSourceObjectPosition"){
-      // Only center is part of the R3 static world closure; the R6 height
-      // differential sits outside this projection. Never invent a UV1 value.
-      if((program.inputPointCounts[index]??1)!==1)throw new RangeError("Source object position world derivatives require an explicit profile");
+      const needsPoints=(program.inputPointCounts[index]??1)!==1;
+      if(needsPoints&&!height)throw new RangeError("Source object position world derivatives require an explicit profile");
       return [`if((hit.identity.w & ${GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition}u)==0u||hit.attributes.uv1Footprint.w!=1.0){${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput}u`)}return;}`,
-        `inputs.center[${index}u]=vec4f(hit.attributes.uv1Center.xy,hit.attributes.uv1Footprint.x,1.0);`];
+        `inputs.center[${index}u]=vec4f(hit.attributes.uv1Center.xy,hit.attributes.uv1Footprint.x,1.0);`,
+        ...(needsPoints?[`inputs.x[${index}u]=context.attributes.uv0Footprint;`,
+          `inputs.y[${index}u]=context.attributes.uv1Footprint;`]:[])];
     }
     if (input.name === "vertexColor") {
       return [`inputs.center[${index}u] = hit.attributes.color;`,
-        `inputs.x[${index}u] = hit.attributes.color;`, `inputs.y[${index}u] = hit.attributes.color;`];
+        `inputs.x[${index}u] = ${height ? "context.attributes.color" : "hit.attributes.color"};`,
+        `inputs.y[${index}u] = ${height ? "context.attributes.tangent" : "hit.attributes.color"};`];
     }
     const uv = input.name === "uv0" ? "hit.uvUnknown.xy" : "hit.attributes.uv1Center.xy";
     const gradients = input.name === "uv0" ? "hit.attributes.uv0Footprint" : "hit.attributes.uv1Footprint";
     return [`inputs.center[${index}u] = vec4f(${uv}, 0.0, 0.0);`,
-      `inputs.x[${index}u] = vec4f(${uv} + ${gradients}.xy, 0.0, 0.0);`,
-      `inputs.y[${index}u] = vec4f(${uv} + ${gradients}.zw, 0.0, 0.0);`];
+      `inputs.x[${index}u] = vec4f(${pointHeight?`select(${uv} + ${gradients}.xy,${gradients}.xy,analyticHeight)`:`${uv} + ${gradients}.xy`}, 0.0, 0.0);`,
+      `inputs.y[${index}u] = vec4f(${pointHeight?`select(${uv} + ${gradients}.zw,${gradients}.zw,analyticHeight)`:`${uv} + ${gradients}.zw`}, 0.0, 0.0);`];
   });
   return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
 ${GI_SCENE_MATERIAL_WGSL}
-${giHitMaterialWgsl(program, coverage)}
+${height?GI_SOURCE_HEIGHT_PACKED_READ_WGSL:""}
+${secondary ? GI_SECONDARY_MATERIAL_WGSL+giSecondaryHitMaterialWgsl(program) : giHitMaterialWgsl(program, coverage)}
 @group(0) @binding(0) var<storage, read> gi_hits: array<GiSceneHit>;
 @group(0) @binding(1) var<storage, read> gi_queue: array<u32>;
 @group(0) @binding(2) var<storage, read> gi_counts: array<u32>;
@@ -246,6 +299,7 @@ ${giHitMaterialWgsl(program, coverage)}
 @group(0) @binding(4) var<storage, read> gi_constants: array<f32>;
 @group(0) @binding(5) var<storage, read_write> gi_materials: array<GiSceneMaterial>;
 @group(0) @binding(6) var<uniform> gi_route: vec4u;
+${secondary?"@group(0) @binding(7) var<storage,read_write> gi_secondary_materials:array<GiSecondaryMaterial>;":""}
 
 fn native_material_constant(base: u32, offset: u32) -> f32 {
   return gi_constants[base + offset];
@@ -257,10 +311,11 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
   var hit: GiSceneHit;
   var base = 0u;
   if gi_route.z != 0u {
-    let limit = min(gi_route.y, arrayLength(&gi_hits));
+    let limit = min(gi_route.y, min(arrayLength(&gi_hits), arrayLength(&gi_materials)));
     if index >= limit {
       return;
     }
+    ${secondary?"gi_secondary_materials[index].energy.w=0.0;":""}
     hit = gi_hits[index];
     if hit.identity.x != 1u ${coverage ? `|| (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u` : ""} {
       ${coverage ? "" : `if index < arrayLength(&gi_materials) {
@@ -269,18 +324,21 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
     if hit.attributes.geometric.w == 0.0 {
+      ${coverage?"if gi_route.z==2u&&gi_route.x!=0u{return;}":""}
       if index < arrayLength(&gi_materials) {
         ${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.degenerateFootprint}u`)}
       }
       return;
     }
     if hit.identity.z >= arrayLength(&gi_base) {
+      ${coverage?"if gi_route.z==2u&&gi_route.x!=0u{return;}":""}
       if index < arrayLength(&gi_materials) {
         ${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}u`)}
       }
       return;
     }
     base = gi_base[hit.identity.z];
+    ${coverage?"if gi_route.z==2u&&base==0xffffffffu{return;}":""}
     if (base & 0x80000000u) != 0u {
       if index < arrayLength(&gi_materials) {
         ${reportUnresolved("max(base & 0x7fffffffu, 1u)")}
@@ -297,14 +355,46 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
     hit = gi_hits[index];
     base = gi_base[hit.identity.z];
   }
-  ${needsRayContext ? `if (!gi_hit_ray_context_valid(hit)) {
+  ${needsRayContext||secondary ? `if (!gi_hit_ray_context_valid(hit)) {
     if index < arrayLength(&gi_materials) { ${reportUnresolved("1u")} }
     return;
   }` : ""}
+  ${(height&&!pointHeight||program.productQueries.some(n=>n>0)||(!secondary&&!coverage&&program.textureQueries.length>0)) ? `if(hit.attributes.geometric.w==2.0){${reportUnresolved("1u")}return;}`:""}
+  ${height ? `
+  let logicalCount=arrayLength(&gi_materials);
+  if((hit.identity.w & ${GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)==0u || arrayLength(&gi_hits)<logicalCount+(logicalCount+1u)/2u){
+    ${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput}u`)}return;
+  }
+  let context=gi_read_source_height(gi_hits[logicalCount+index/2u],index);
+  ${pointHeight?"let analyticHeight=hit.attributes.geometric.w==2.0;":""}
+  if(context.attributes.normal.w!=${pointHeight?"select(1.0,2.0,analyticHeight)":"1.0"}){${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.degenerateFootprint}u`)}return;}
+  ` : ""}
+  ${pointTextures?"native_gi_exact_point=hit.attributes.geometric.w==2.0;native_gi_point_valid=true;":""}
   var inputs: NativeMaterialInputs;
   ${assignments.join("\n  ")}
-  ${coverage ? `gi_materials[index].emission.w = f32(gi_hit_coverage(base, inputs) + 1u);` : /* wgsl */ `
-  let material = gi_hit_material(base, inputs);
+  ${coverage ? `let outcome=gi_hit_coverage(base, inputs);
+  ${pointTextures?`if(native_gi_exact_point&&!native_gi_point_valid){${reportUnresolved("1u")}return;}`:""}
+  gi_materials[index].emission.w = f32(outcome + 1u);` : secondary ? `
+  ${height?"":"var context:GiSceneHit;"}
+  let full=gi_hit_material_secondary(base,inputs,hit,context);
+  ${pointTextures?`if(native_gi_exact_point&&!native_gi_point_valid){${reportUnresolved("1u")}return;}`:""}
+  ${program.secondaryExtended?`if(full.energy.w==1.0&&bitcast<u32>(full.glossy.w)>=5u&&bitcast<u32>(full.glossy.w)<=7u){
+    let logicalCount=arrayLength(&gi_materials);
+    if(arrayLength(&gi_secondary_materials)<2u*logicalCount){${reportUnresolved("1u")}return;}
+    gi_secondary_materials[logicalCount+index]=gi_secondary_extension;
+  }`:""}
+  gi_secondary_materials[index]=full;
+  // The compact buffer is the existing classifier/status product. This
+  // exact profile must never masquerade as reusable packed material.
+  gi_materials[index].diffuse=vec4f(0.0,0.0,0.0,select(-1.0,GI_MATERIAL_RAY_DEPENDENT,full.energy.w>0.0));
+  ` : /* wgsl */ `
+  let material = gi_hit_material(base, inputs${height ? ", hit.attributes.normal.xyz, context" : ""});
+  if((bitcast<u32>(material.packedCoat)&0xc0000000u)==0x40000000u){${reportUnresolved("1u")}return;}
+  ${height ? `
+  gi_materials[index].diffuse=vec4f(material.diffuse,GI_MATERIAL_RAY_DEPENDENT);
+  gi_materials[index].emission=vec4f(material.emission,material.packedCoat);
+  gi_materials[index].normal=vec4f(material.tangentNormal,material.packedSpec);
+  ` : `
   let normal = hit.attributes.normal.xyz;
   let tangent = hit.attributes.tangent;
   let basis = mat3x3f(tangent.xyz, cross(normal, tangent.xyz) * tangent.w, normal);
@@ -314,9 +404,10 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
   if lengthSquared > 1.0e-20 && lengthSquared < 1.0e20 {
     mapped = raw * inverseSqrt(lengthSquared);
   }
-  gi_materials[index].diffuse = vec4f(material.diffuse, ${needsRayContext ? "GI_MATERIAL_RAY_DEPENDENT" : "GI_MATERIAL_CACHEABLE"});
+  gi_materials[index].diffuse = vec4f(material.diffuse, ${needsRayContext ? "GI_MATERIAL_RAY_DEPENDENT" : program.outputs._eeClosureDistribution!==undefined ? "select(GI_MATERIAL_RAY_DEPENDENT,GI_MATERIAL_CACHEABLE,(bitcast<u32>(material.packedCoat)&0x10000000u)!=0u)" : "GI_MATERIAL_CACHEABLE"});
   gi_materials[index].emission = vec4f(material.emission, material.packedCoat);
   gi_materials[index].normal = vec4f(mapped, material.packedSpec);
+`}
 `}
 }
 `;

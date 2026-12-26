@@ -138,10 +138,11 @@ function validateEntry(entry, root) {
     case "NATURAL_PROBE": {
       exactKeys(entry, [...base, "scene", "event", "size", "scale", "frames", "scope"], entry.id);
       const hero = ["classroom", "barcelona", "lone-monk"].includes(entry.scene);
-      requireThat((entry.scene === "hello-standard" && entry.event === "rings") || (hero && entry.event === "original-stop"), entry.id + ": no matching existing natural probe command");
+      requireThat((entry.scene === "hello-standard" && ["rings","core-baseline","core-gv","core-transport"].includes(entry.event)) || (hero && entry.event === "original-stop"), entry.id + ": no matching existing natural probe command");
       requireThat(entry.size === "1920x1080" && [1, 0.67].includes(entry.scale) &&
         Number.isInteger(entry.frames) && entry.frames >= 1 && entry.frames <= 48 &&
         [241, 378, 379, 390, 393, 396].includes(entry.scope), entry.id + ": invalid or reduced/unsupported probe input");
+      if(["core-baseline","core-gv","core-transport"].includes(entry.event))requireThat(entry.frames===32,entry.id+": actual fixed Core Reset trajectory uses 32 frames");
       repoFile(root, SCENE_PAGES[entry.scene]);
       repoFile(root, "tools/diagnostics/bench.mjs");
       repoFile(root, "tools/diagnostics/short-bench.mjs");
@@ -164,7 +165,7 @@ export function commandFor(entry, stageId = "BASELINE") {
     case "NATURAL_PROBE": return ["node", "tools/diagnostics/bench.mjs", "quick",
       "--scene", entry.scene, "--pose", entry.scene === "hello-standard" ? "atrium" : "original",
       "--event", entry.event, "--size", entry.size, "--scale", String(entry.scale),
-      "--frames", String(entry.frames), "--scope", String(entry.scope), "--card", "CORE-RESET-" + stageId];
+      "--frames", String(entry.frames), "--scope", String(entry.scope), ...(entry.event==="core-gv"?["--gv-product","1","--gv-local","1"]:[]), ...(entry.event==="core-transport"?["--timeout","300000"]:[]), "--card", "CORE-RESET-" + stageId];
     case "FIXTURE_REQUIRED": return null;
     default: throw new Error("Unknown verification entry kind");
   }

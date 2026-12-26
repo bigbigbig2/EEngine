@@ -1,12 +1,27 @@
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
-import { GPU_INSTANCE_IDENTITY_STRIDE, GPU_INSTANCE_RECORD_STRIDE } from "./GpuInstanceAbi.js";
+import { GPU_INSTANCE_IDENTITY_STRIDE, GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_OFFSETS, GPU_INSTANCE_FLAGS } from "./GpuInstanceAbi.js";
 import type { GpuScene, GpuSceneQueryBindings, InstanceSetHandle } from "./GpuScene.js";
 
 /** One immutable copy of scene instance truth, shared by every query AS shard.
  * It contains no geometry payload and never selects camera-visible instances.
  * The caller retains this owner through the last query consumer fence. */
+export interface GeometryQueryInstanceDelta {
+  /** null means the exact full fallback. Empty means no changed ordinal in this domain. */
+  readonly ordinals: readonly number[] | null;
+  /** Material-only changes without a geometry/classification change do not rebuild AS. */
+  readonly transformOrdinals: readonly number[] | null;
+  /** Stable occupancy identity and spatially local movement permit a refit. */
+  readonly refitEligible: boolean;
+  readonly wpoMembershipChanged:boolean;
+}
+
 export class GeometryQueryInstanceSnapshot {
+  // Internal exact production fallback comparator. No external setting or quality switch.
+  static fullRefreshForComparison=false;
+  static captureRefreshEvidence=false;
+  private lastRefresh:{commandId:number,rows:number,identityRows:number,transformRows:number,refitEligible:boolean}|null=null;
+  get lastRefreshEvidence(){return this.lastRefresh;}
   readonly sourceSnapshot: GPUBuffer;
   readonly identitySnapshot: GPUBuffer;
   readonly count: number;
@@ -19,6 +34,19 @@ export class GeometryQueryInstanceSnapshot {
   private readonly handles: ResourceHandle[] = [];
   private encodedCommand: GPUCommandContext | null = null;
   private copied = false;
+  private pendingCount = 0;
+  get pendingInstanceCount(): number {return this.pendingCount;}
+  private countPendingFlags(flags:Uint32Array):number {
+    let count=0;
+    for(const value of flags)if((value&GPU_INSTANCE_FLAGS.GeometryPending)!==0)count++;
+    return count;
+  }
+  private readonly ordinalByPhysicalSlot = new Map<number, number>();
+  private refreshDelta: { readonly command: GPUCommandContext; readonly delta: GeometryQueryInstanceDelta } | null = null;
+
+  deltaFor(command: GPUCommandContext): GeometryQueryInstanceDelta | null {
+    return this.refreshDelta?.command === command ? this.refreshDelta.delta : null;
+  }
   private publishedRevision: number | null = null;
 
   /** Latest committed GpuScene content revision reflected in this snapshot (updates on refreshInPlace). */
@@ -51,8 +79,10 @@ export class GeometryQueryInstanceSnapshot {
     // Physical slots are immutable snapshot truth, not a view into a mutable scene entry.
     this.domain = { ...domain, physicalSlots: domain.physicalSlots.slice() };
     this.count = this.domain.count;
+    this.domain.physicalSlots.forEach((slot, ordinal) => this.ordinalByPhysicalSlot.set(slot, ordinal));
     this.geometryKeys = scene.queryGeometryKeys(world, mutationCommand);
     this.instanceFlags = scene.queryInstanceFlags(world, mutationCommand);
+    this.pendingCount=this.countPendingFlags(this.instanceFlags);
     this.lifetimeGenerations = scene.queryInstanceLifetimeGenerations(world, mutationCommand);
     this.contentRevision = scene.effectiveContentRevision(mutationCommand);
     const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
@@ -277,15 +307,74 @@ export class GeometryQueryInstanceSnapshot {
    * query's geometry. In that case prove every ordinal, Product generation and
    * lifetime before reusing the AS. No geometry/identity change is tolerated. */
   refreshInPlace(command: GPUCommandContext, proveMaterialRemap = false): boolean {
+    if (!this.valid || !this.copied || command.closed || command.device !== this.device ||
+        !this.scene.hasDomain(this.world) || !this.scene.queryBindingsReadable(command)) return false;
+    if (this.encodedCommand !== null && this.encodedCommand !== command && !this.encodedCommand.closed) return false;
+    const nextDomain = this.scene.domain(this.world);
+    const effectiveRev = this.scene.effectiveContentRevision(command);
+    const priorRevision = this.currentContentRevision;
+    const journal = typeof this.scene.changesSince === "function" ? this.scene.changesSince(priorRevision, command) : null;
+    // Require a complete non-structural journal and unchanged physical tuple.
+    // Aborted/replaced table admissions or missing revision entries always use
+    // the already strict full geometry/lifetime proof, never a sparse guess.
+    const revisions = journal?.kind === "ok" ? new Set(journal.entries.map(entry => entry.revision)) : null;
+    const journalComplete = journal?.kind === "ok" && journal.toRevision === effectiveRev &&
+      effectiveRev > priorRevision && revisions!.size === effectiveRev - priorRevision &&
+      journal.entries.every(entry => entry.revision > priorRevision && entry.revision <= effectiveRev &&
+        entry.kind !== "structural");
+    const sparse = !GeometryQueryInstanceSnapshot.fullRefreshForComparison && this.canRefreshInPlace(command) && journalComplete &&
+      typeof this.scene.geometryTraversalRecords === "function";
     let nextFlags: Uint32Array | null = null;
-    if (!proveMaterialRemap) {
-      if (!this.canRefreshInPlace(command)) return false;
+    let sparseFlags: { ordinal: number; prior: number; next: number }[] = [];
+    let ordinals: number[] | null = null;
+    let transformOrdinals: number[] | null = null;
+    let refitEligible = false;
+    let wpoMembershipChanged=true;
+    if (sparse && journal?.kind === "ok") {
+      refitEligible = true;
+      wpoMembershipChanged=false;
+      const changed = new Set<number>();
+      const transformed = new Set<number>();
+      for (const entry of journal.entries) {
+        const ordinal = this.ordinalByPhysicalSlot.get(entry.physicalSlot);
+        if (ordinal === undefined) continue;
+        changed.add(ordinal);
+        if (entry.kind !== "material") {
+          transformed.add(ordinal);
+          // Avoid preserving badly displaced Morton leaves; nonoverlapping
+          // movement takes the original spatial rebuild. This is an execution
+          // choice, not an approximation of the queried surface.
+          const a=entry.oldWorldAabb,b=entry.newWorldAabb;
+          if (a===null||b===null||[0,1,2].some(axis=>a[axis]!>b[axis+3]!||b[axis]!>a[axis+3]!))
+            refitEligible=false;
+        }
+      }
+      ordinals = [...changed].sort((a, b) => a - b);
+      const records = this.scene.geometryTraversalRecords(this.world);
+      for (const ordinal of ordinals) {
+        const offset = ordinal * GPU_INSTANCE_RECORD_STRIDE;
+        const previous = this.instanceFlags[ordinal]!;
+        const next = records.getUint32(offset + GPU_INSTANCE_RECORD_OFFSETS.flags, true);
+        // Geometry identity remains unchanged under a patch; additionally
+        // verify the changed rows against the original lineage, not only hints.
+        if (records.getUint32(offset + GPU_INSTANCE_RECORD_OFFSETS.product_table_slot,true) !== this.geometryKeys[ordinal*3] ||
+            records.getUint32(offset + GPU_INSTANCE_RECORD_OFFSETS.geometry_generation,true) !== this.geometryKeys[ordinal*3+1] ||
+            records.getUint32(offset + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index,true) !== this.geometryKeys[ordinal*3+2] ||
+            records.getUint32(offset + GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation,true) !== this.lifetimeGenerations[ordinal]) return false;
+        if (previous !== next) {
+          const wpoFlags=GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.WindAnimated;
+          if(((previous&wpoFlags)===wpoFlags) !== ((next&wpoFlags)===wpoFlags))wpoMembershipChanged=true;
+          if (((previous ^ next) & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.VirtualGeometry | GPU_INSTANCE_FLAGS.GeometryPending)) !== 0)
+            refitEligible=false;
+          transformed.add(ordinal);
+          sparseFlags.push({ordinal, prior: previous, next});
+        }
+      }
+      transformOrdinals = [...transformed].sort((a,b) => a-b);
     } else {
-      if (!this.valid || !this.copied || command.closed || command.device !== this.device ||
-          !this.scene.hasDomain(this.world) || !this.scene.queryBindingsReadable(command)) return false;
+      if (!proveMaterialRemap && !this.canRefreshInPlace(command)) return false;
       const same = (a: Uint32Array, b: Uint32Array): boolean =>
         a.length === b.length && a.every((value, i) => value === b[i]);
-      const nextDomain = this.scene.domain(this.world);
       if (nextDomain.count !== this.count || !same(nextDomain.physicalSlots, this.domain.physicalSlots) ||
           !same(this.scene.queryGeometryKeys(this.world, command), this.geometryKeys) ||
           !same(this.scene.queryInstanceLifetimeGenerations(this.world, command), this.lifetimeGenerations)) return false;
@@ -293,18 +382,24 @@ export class GeometryQueryInstanceSnapshot {
       if (nextFlags.length !== this.instanceFlags.length) return false;
     }
     const current = this.scene.queryBindings(command);
-    const effectiveRev = this.scene.effectiveContentRevision(command);
     const prevSource = this.source;
     const prevPublished = this.publishedRevision;
     const prevDomain = this.domain;
     const prevFlags = nextFlags === null ? null : this.instanceFlags.slice();
+    const prevPendingCount=this.pendingCount;
     this.source = current;
     if (nextFlags !== null) {
       const domain = this.scene.domain(this.world);
       this.domain = { ...domain, physicalSlots: domain.physicalSlots.slice() };
       this.instanceFlags.set(nextFlags);
-      command.onBeforeFinish.addOne(() => this.assertCurrent(command));
+      this.pendingCount=this.countPendingFlags(nextFlags);
     }
+    for (const flag of sparseFlags) {
+      this.instanceFlags[flag.ordinal] = flag.next;
+      this.pendingCount+=Number((flag.next&GPU_INSTANCE_FLAGS.GeometryPending)!==0)-Number((flag.prior&GPU_INSTANCE_FLAGS.GeometryPending)!==0);
+    }
+    this.refreshDelta = {command, delta: {ordinals, transformOrdinals, refitEligible, wpoMembershipChanged}};
+    command.onBeforeFinish.addOne(() => this.assertCurrent(command));
     this.publishedRevision = effectiveRev;
     this.encodedCommand = command;
     command.onFinished.addOne(() => {
@@ -312,6 +407,7 @@ export class GeometryQueryInstanceSnapshot {
         ? this.scene.queryBindings().contentRevision
         : effectiveRev;
       this.encodedCommand = null;
+      this.refreshDelta = null;
     });
     command.observeSubmission({
       submitted: (fence) => {
@@ -323,6 +419,9 @@ export class GeometryQueryInstanceSnapshot {
         this.source = prevSource;
         this.domain = prevDomain;
         if (prevFlags !== null) this.instanceFlags.set(prevFlags);
+        for (const flag of sparseFlags) this.instanceFlags[flag.ordinal] = flag.prior;
+        this.pendingCount=prevPendingCount;
+        this.refreshDelta = null;
         this.publishedRevision = prevPublished;
         this.encodedCommand = null;
       },
@@ -330,27 +429,33 @@ export class GeometryQueryInstanceSnapshot {
         this.poisoned = true;
       }
     });
-    for (let first = 0; first < this.count; ) {
-      let end = first + 1;
-      while (end < this.count && this.domain.physicalSlots[end] === this.domain.physicalSlots[end - 1]! + 1) {
+    const copyCount = ordinals?.length ?? this.count;
+    if(GeometryQueryInstanceSnapshot.captureRefreshEvidence){
+      this.lastRefresh={commandId:command.id,rows:copyCount,identityRows:nextFlags!==null?copyCount:0,transformRows:transformOrdinals?.length??this.count,refitEligible};
+    }
+    for (let cursor = 0; cursor < copyCount; ) {
+      const first = ordinals?.[cursor] ?? cursor;
+      let end = cursor + 1;
+      while (end < copyCount) {
+        const previous = ordinals?.[end - 1] ?? end - 1;
+        const next = ordinals?.[end] ?? end;
+        if (next !== previous + 1 || this.domain.physicalSlots[next] !== this.domain.physicalSlots[previous]! + 1) break;
         end++;
       }
       const slot = this.domain.physicalSlots[first]!;
       command.copyBufferToBuffer(
-        current.instances,
-        slot * GPU_INSTANCE_RECORD_STRIDE,
-        this.sourceSnapshot,
-        first * GPU_INSTANCE_RECORD_STRIDE,
-        (end - first) * GPU_INSTANCE_RECORD_STRIDE
+        current.instances, slot * GPU_INSTANCE_RECORD_STRIDE,
+        this.sourceSnapshot, first * GPU_INSTANCE_RECORD_STRIDE,
+        (end - cursor) * GPU_INSTANCE_RECORD_STRIDE
       );
       if (nextFlags !== null) {
         command.copyBufferToBuffer(
           current.identities, slot * GPU_INSTANCE_IDENTITY_STRIDE,
           this.identitySnapshot, first * GPU_INSTANCE_IDENTITY_STRIDE,
-          (end - first) * GPU_INSTANCE_IDENTITY_STRIDE
+          (end - cursor) * GPU_INSTANCE_IDENTITY_STRIDE
         );
       }
-      first = end;
+      cursor = end;
     }
     return true;
   }

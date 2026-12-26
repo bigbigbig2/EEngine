@@ -598,6 +598,10 @@ export const GI_LIGHT_GRID_TAIL_POOL_OFFSET = GI_LIGHT_GRID_TAIL_META_OFFSET + G
 export const GI_LIGHT_GRID_DATA_WORDS = GI_LIGHT_GRID_TAIL_POOL_OFFSET + GI_LIGHT_GRID_INITIAL_TAIL_WORDS;
 
 export interface GiLightGridResources {
+  /** Exact revision actually synchronized into these GPU source records. */
+  readonly publicationRevision?:number;
+  readonly lightCount?:number;
+  readonly hasShadowedSources?:boolean;
   readonly uniform: GPUBuffer;
   readonly records: GPUBuffer;
   readonly gridData: GPUBuffer;
@@ -631,6 +635,7 @@ export class GiLightGrid {
   private lastOverrideRevision = -1;
   private lastOrigin: GiWorldSdfPageCoord | null = null;
   private lastSnapshot: GiLightCpuRecord[] = [];
+  private shadowedSourcePresent=false;
   private lastMaterialSources:readonly GiAuthoredMaterialSource[]=EMPTY_AUTHORED_SOURCES;
   private materialCoverageKey="";
   private destroyed = false;
@@ -720,6 +725,7 @@ export class GiLightGrid {
       uniform: this.uniform,
       records: this.records,
       gridData: this.gridData,
+      hasShadowedSources:this.shadowedSourcePresent,publicationRevision:this.lastRevision,lightCount:this.lightCount,
     };
   }
 
@@ -760,6 +766,7 @@ export class GiLightGrid {
     }
 
     const nextSnapshot = revChanged ? giExtractLightRecords(lights) : this.lastSnapshot;
+    if(revChanged)this.shadowedSourcePresent=nextSnapshot.some(light=>light.castsShadow!==false&&(light.authoredSky!==undefined||light.colorIntensity.some(v=>v>0)));
     const diff =
       revChanged && this.lastRevision !== -1
         ? giDiffLightSnapshots(this.lastSnapshot, nextSnapshot)

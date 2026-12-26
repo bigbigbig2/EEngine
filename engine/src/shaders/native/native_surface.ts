@@ -1,4 +1,6 @@
 import { GI_RECEIVER_ATLAS_ADDRESS_WGSL } from "../gi/gi_receiver_atlas.js";
+import { NATIVE_FORWARD_GI_BINDINGS, NATIVE_FORWARD_GI_WGSL, NATIVE_FORWARD_GI_MODE, NATIVE_FORWARD_GI_READY } from "./native_forward_gi.js";
+export { NATIVE_FORWARD_GI_BINDINGS } from "./native_forward_gi.js";
 import { AUTHORED_SOURCE_CLOSURE_OUTPUTS } from "../../material/InternalAuthoredSourceGraph.js";
 import { sourceIndependentHasHeight, sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
@@ -173,11 +175,14 @@ export interface NativeSurfaceShaderProfile {
   /** Hardware forward profile shares eager material/light math without diagnostics. */
   readonly forward?: boolean;
   /**
-   * Forward only: indirect diffuse / specular read the opaque screen-space GI probes behind the translucent
-   * fragment (bindings NATIVE_FORWARD_GI_BINDINGS) instead of unoccluded sky IBL. Requires `forward`.
+   * Forward only: indirect outgoing response is keyed by the actual translucent
+   * fragment (bindings NATIVE_FORWARD_GI_BINDINGS), never opaque-background probes. Requires `forward`.
    */
   readonly forwardGi?: boolean;
+  /** Actual transparent receiver prepass evaluates source closure/direct only; GI is separate. */
+  readonly forwardReceiverCapture?: boolean;
   readonly reflections?: SssrProfile;
+  readonly reflectionF90?:boolean;
   readonly compact: boolean;
   readonly unlit: boolean;
   readonly reactive: boolean;
@@ -657,9 +662,16 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         let raw0 = gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at);
         let react_flags = unpack2x16float(raw1.w);
         let wh = ${H}(weight);
-        sh_r += ${H4}(vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y))) * wh;
-        sh_g += ${H4}(vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w))) * wh;
-        sh_b += ${H4}(vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y))) * wh;
+        // Same hemisphere carrier as accepted C0. Transport the analytically
+        // known constant hemisphere component only; retain measured directional
+        // residual in world space. This is not new directional observation.
+        let pr=vec4f(unpack2x16float(raw0.x),unpack2x16float(raw0.y));
+        let pg=vec4f(unpack2x16float(raw0.z),unpack2x16float(raw0.w));
+        let pb=vec4f(unpack2x16float(raw1.x),unpack2x16float(raw1.y));
+        let dn=select(vec3f(0.0),guide_normal-native_gi_oct_decode(pm.xy),has_normal);
+        sh_r += ${H4}(vec4f(pr.x,pr.yzw+(0.5*pr.x)*dn))*wh;
+        sh_g += ${H4}(vec4f(pg.x,pg.yzw+(0.5*pg.x)*dn))*wh;
+        sh_b += ${H4}(vec4f(pb.x,pb.yzw+(0.5*pb.x)*dn))*wh;
         vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
         ring_total += weight;
         continue;
@@ -877,105 +889,8 @@ fn native_gi_specular_c2(
 
 export const NATIVE_GI_DIFFUSE_WGSL = nativeGiDiffuseWgsl(false);
 
-/** Forward (Separate Translucency) GI probe bindings in lighting group 1: SH0, SH1 + visibility, meta. */
-export const NATIVE_FORWARD_GI_BINDINGS = Object.freeze([40, 41, 42] as const);
-
-function sliceGiWgsl(source: string, from: string, to: string | null): string {
-  const start = source.indexOf(from);
-  const end = to === null ? source.length : source.indexOf(to, start);
-  if (start < 0 || end < 0) {
-    throw new Error(`nativeGiDiffuseWgsl layout changed: missing "${from}" / "${to}"`);
-  }
-  return source.slice(start, end);
-}
-
-/**
- * Forward consumer of FrameProgram `indirect-diffuse` for Separate Translucency (2026-12-10 parity P1-4b:
- * indoor alpha glass was lit by unoccluded sky IBL and read as a bright blue sheet).
- *
- * The probes at a translucent fragment's pixel belong to the opaque surface behind it (the fragment is
- * depth-tested in front of that surface). They are accepted when they are not in front of the fragment; there is
- * no normal test because the probe hemisphere belongs to the surface behind. This is the best indirect estimate
- * the frame owns until a translucency lighting volume exists: it carries room occlusion (sky visibility) and the
- * indoor bounce, but it is evaluated at the background depth, not at the fragment. No accepted probe (sky
- * behind, GI disabled: 1x1 neutral textures) leaves `valid = 0` and visibility 1, i.e. the previous sky IBL.
- * Shares the probe ABI, SH-L1 reconstruction and GI specular occlusion with the opaque consumer verbatim.
- */
-const NATIVE_GI_FORWARD_WGSL = (() => {
-  const source = nativeGiDiffuseWgsl(false);
-  const [sh0, sh1, meta] = NATIVE_FORWARD_GI_BINDINGS;
-  return /* wgsl */ `
-@group(1) @binding(${sh0}) var native_gi_forward_sh0: texture_2d<u32>;
-@group(1) @binding(${sh1}) var native_gi_forward_sh1: texture_2d<u32>;
-@group(1) @binding(${meta}) var native_gi_forward_meta: texture_2d<f32>;
-${GI_RECEIVER_ATLAS_ADDRESS_WGSL}
-
-${sliceGiWgsl(source, "struct NativeGiProbe {", "var<private> native_gi_cached_reactive")}
-${sliceGiWgsl(source, "fn native_gi_oct_decode(", "fn native_gi_sample(")}
-fn native_gi_forward_accept(probe_meta: vec4f, view_depth: f32) -> bool {
-  // Valid opaque probe that is not in front of the translucent fragment (a nearer occluder's silhouette probe).
-  return probe_meta.a > 0.0 && probe_meta.b > 0.0 && probe_meta.b >= view_depth * 0.9;
-}
-
-fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {
-  var result: NativeGiProbe;
-  result.visibility = vec4f(1.0, 0.0, 0.0, 0.0);
-  result.valid = 0.0;
-  let logical=select(textureDimensions(native_gi_forward_meta),(vec2u(shading_view.width,shading_view.height)+vec2u(1u))/2u,gi_receiver_is_atlas(native_gi_forward_sh0,native_gi_forward_meta));
-  let size=vec2i(logical);
-  let dim = vec2f(f32(shading_view.width), f32(shading_view.height));
-  let is_tile16 = abs(f32(size.x) * 16.0 - dim.x) <= 16.0 && abs(f32(size.y) * 16.0 - dim.y) <= 16.0;
-  let grid = select(
-    (vec2f(pixel) + 0.5) * (vec2f(size) / max(dim, vec2f(1.0))) - 0.5,
-    (vec2f(pixel) - vec2f(8.0)) * (1.0 / 16.0),
-    is_tile16
-  );
-  let base = vec2i(floor(grid));
-  let fraction = grid - floor(grid);
-  var sh_r = vec4f(0.0);
-  var sh_g = vec4f(0.0);
-  var sh_b = vec4f(0.0);
-  var vis = vec4f(0.0);
-  var total = 0.0;
-  // 2x2 bilinear core, then the surrounding 4x4 ring at low weight so silhouettes still find a probe.
-  for (var k = 0u; k < 16u; k++) {
-    let d = vec2i(i32(k & 3u) - 1, i32(k >> 2u) - 1);
-    let at = base + d;
-    if any(at < vec2i(0)) || any(at >= size) {
-      continue;
-    }
-    let core = all(d >= vec2i(0)) && all(d <= vec2i(1));
-    let bilinear = select(1.0 - fraction.x, fraction.x, d.x != 0) * select(1.0 - fraction.y, fraction.y, d.y != 0);
-    let weight = select(0.01, max(bilinear, 0.01), core);
-    if !native_gi_forward_accept(gi_receiver_load_meta(native_gi_forward_sh0,native_gi_forward_meta,logical,at), view_depth) {
-      continue;
-    }
-    let raw1 = gi_receiver_load_sh1(native_gi_forward_sh0,native_gi_forward_sh1,native_gi_forward_meta,logical,at);
-    let sky_conf = unpack2x16float(raw1.z);
-    if sky_conf.y <= 1e-4 {
-      continue;
-    }
-    let raw0 = gi_receiver_load_sh0(native_gi_forward_sh0,native_gi_forward_meta,logical,at);
-    sh_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * weight;
-    sh_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * weight;
-    sh_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * weight;
-    let react_flags = unpack2x16float(raw1.w);
-    vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
-    total += weight;
-  }
-  if total >= 1e-5 {
-    let inv = 1.0 / total;
-    result.sh_r = sh_r * inv;
-    result.sh_g = sh_g * inv;
-    result.sh_b = sh_b * inv;
-    result.visibility = vis * inv;
-    result.valid = 1.0;
-  }
-  return result;
-}
-
-${sliceGiWgsl(source, "// Environment specular behind GI occlusion", null)}`;
-})();
+/** Native forward GI uses an exact current transparent receiver publication.
+ * The historical opaque-background SH proxy has no optical identity. */
 const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<string, CompiledAppearanceGraph>>();
 
 /** Native Surface consumes radiance inputs only. Alpha belongs to the independent
@@ -1159,7 +1074,7 @@ export function nativeSurfaceBindingGroups(
     const surfaceWeather = profile.surfaceWeather !== false;
     const foliageOptics = profile.foliageOptics !== false;
     const microGeometry: GPUBindGroupLayoutEntry[] = [
-      sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE),
+      sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE,profile.reflectionF90===true),
       uniform(0),
       read(1),
       ...(foliageOptics ? [read(4)] : []),
@@ -1214,7 +1129,7 @@ export function nativeSurfaceBindingGroups(
     texture(5, "uint"),
     ...(deferred
       ? [
-          sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE),
+          sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE,profile.reflectionF90===true),
           {
             binding: OPAQUE_DEFERRED_RT0_BINDING,
             visibility: COMPUTE,
@@ -1549,7 +1464,7 @@ ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${OPAQUE_DEFERRED_PACK_WGSL}
 ${sourceIndependentNormalWgsl(program)}
-${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
+${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING,profile.reflectionF90===true)}
 `;
     const deferredMaterial = /* wgsl */ `
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
@@ -1607,7 +1522,7 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
     clamp(sqrt(sqrt(rb2_p1 * rb2_p1 + 2.0 * material.coatFactor * rc2_p1 * rc2_p1)), 0.002, 1.0),
     material.coatFactor > 0.0
   );
-  material.specularF90 = 1.0;
+  material.specularF90 = select(mix(spec_weight,1.0,metallic),1.0,spec_weight==0.0 && metallic==0.0 && clamp(${scalar("thinFilmWeight", "0.0")},0.0,1.0)>0.0);
   material.energyCompensation = vec3f(1.0);
   material.emissive = ${vector("emissive", "vec3f(0.0)")};
   material.translucency = ${vector("translucencyColor", "vec3f(0.0)")};
@@ -1707,18 +1622,19 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
   cl_tflags = select(0u, deferred_packed.tile_flags, deferred_packed.has_slab1);
   cl_s1 = select(vec4u(0u), deferred_packed.slab1, deferred_packed.has_slab1);
   cl_s2 = select(vec4u(0u), deferred_packed.slab2, deferred_packed.has_slab1 && deferred_packed.has_slab2);
+  cl_f90_tail=deferred_packed.f90_tail;
   if (route.w == 0u) {
     // Material directory already published the exact current constant winner.
     cl_eon=select(deferred_packed.eon_u8,0u,(raster_flags & ${NATIVE_MATERIAL_CONSTANT_EON_FLAG}u)!=0u);
-    publish_reflection_lobes(pixel, cl_s1, cl_s2);
+    publish_reflection_lobes(pixel, cl_s1, cl_s2${profile.reflectionF90?",material.specularF90":""});
   }
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
   const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
-  // Forward GI: native_environment takes the GI branch, fed by the forward probe sampler (NATIVE_GI_FORWARD_WGSL).
+  // Forward GI uses a separate exact receiver response; opaque GI stays in its own probe domain.
   const forwardGi = !!profile.forward && !!profile.forwardGi && !profile.unlit && !gi;
-  const giEnv = gi || forwardGi;
+  const giEnv = gi;
   const surfaceWeather = !profile.unlit && !profile.forward && !profile.bootstrap && profile.surfaceWeather !== false;
   const foliageOptics = !profile.unlit && !profile.forward && !profile.bootstrap && profile.foliageOptics !== false;
   const specAaVarExpr =
@@ -1731,7 +1647,7 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
   const localLighting =
     profile.localLights === false
       ? { declarations: "", source: nativeLightingCoreWgsl() }
-      : nativeLocalLighting(fusedSun, localShadows, localContactShadows, !!profile.forward);
+      : nativeLocalLighting(fusedSun,localShadows,localContactShadows,!!profile.forward,false,true,false,false,false,false,!!profile.forwardReceiverCapture);
   const lighting = profile.unlit
     ? profile.finalPixel
       ? FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL.replace(
@@ -1773,7 +1689,8 @@ ${directionalProduct ? `@group(1) @binding(13) var opaque_directional: texture_2
 @group(1) @binding(15) var environment_sampler: sampler;
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
-${gi ? NATIVE_GI_DIFFUSE_WGSL : forwardGi ? NATIVE_GI_FORWARD_WGSL : ""}
+${gi ? NATIVE_GI_DIFFUSE_WGSL : forwardGi ? NATIVE_FORWARD_GI_WGSL : ""}
+${profile.forwardReceiverCapture?"var<private> native_forward_unqualified_sun:bool;":""}
 ${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
@@ -1787,6 +1704,21 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   if (lighting_mode == 1u || lighting_mode == 4u || lighting_mode == 5u || lighting_mode == 8u) {
     return vec3f(0.0);
   }
+  ${forwardGi ? `
+  if(!native_forward_analytic_environment){
+  let forwardIndirect=native_forward_gi_lookup(pixel,vec2u(shading_view.width,shading_view.height),shading_view.frame_index);
+  if(forwardIndirect.state!=${NATIVE_FORWARD_GI_MODE.Disabled}u){
+    // An unresolved receiver is explicitly unknown, with no fabricated
+    // environment or opaque-background contribution. Owner publishes pending.
+    if(forwardIndirect.state!=${NATIVE_FORWARD_GI_READY}u){return vec3f(0.0);}
+    if(lighting_mode==2u){return forwardIndirect.diffuse;}
+    if(lighting_mode==3u){return forwardIndirect.glossy+forwardIndirect.coat;}
+    if(lighting_mode==6u){return forwardIndirect.glossy;}
+    if(lighting_mode==7u){return forwardIndirect.coat;}
+    return forwardIndirect.outgoing;
+  }
+  }
+  ` : ""}
   // Bent normal steers only diffuse IBL, not resolved GI.
   var diffuse_direction = normal;
   ${
@@ -1810,12 +1742,12 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   };
   let env_nov = saturate(dot(normal, direction));
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, env_nov, material.roughness);
-  var spec_dir_albedo = environment_dfg_f82_multi_scatter(dfg, material.specularF0, material.f82Tint, env_nov, material.roughness);
+  var spec_dir_albedo = select(vec3f(0.0),environment_dfg_f82_multi_scatter_f90(dfg, material.specularF0, material.f82Tint, env_nov, material.roughness,material.specularF90),material.specularF90>0.0);
   if (material.thinFilmWeight > 0.0 && material.thinFilmThicknessNm > 0.5) {
     spec_dir_albedo = F_ThinFilm_Airy(env_nov, material.thinFilmIor, material.thinFilmThicknessNm, spec_dir_albedo, material.specularF0, material.thinFilmWeight);
   }
   let diff_f0 = ${profile.forward ? "min(material.specularF0, vec3f(0.04))" : "select(min(material.specularF0, vec3f(0.04)), material.specularF0, (settings.source_payload.x & 32u) != 0u)"};
-  var diff_spec_e = environment_dfg_multi_scatter(dfg, diff_f0);
+  var diff_spec_e = select(vec3f(0.0),environment_dfg_multi_scatter_f90(dfg, diff_f0,material.specularF90),material.specularF90>0.0);
   if (material.thinFilmWeight > 0.0 && material.thinFilmThicknessNm > 0.5) {
     diff_spec_e = F_ThinFilm_Airy(env_nov, material.thinFilmIor, material.thinFilmThicknessNm, diff_spec_e, diff_f0, material.thinFilmWeight);
   }
@@ -1956,7 +1888,14 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   if (shading_view.lighting_mode == 8u) {
     direct = material.emissive;
   }
-  let color = direct + native_environment(material, mapped_normal, normal, direction, pixel, view_depth, occlusion);`;
+  ${profile.forwardReceiverCapture&&profile.physicalSun?`
+  if(native_forward_unqualified_sun){
+    // Only an actually positive omitted physical Sun lobe owes visibility.
+    let support=${sunLighting.replace("sun_visibility,","1.0,")};
+    native_forward_unqualified_sun=any(support>vec3f(0.0));
+  }
+  `:""}
+  let color = direct${profile.forwardReceiverCapture ? "" : " + native_environment(material, mapped_normal, normal, direction, pixel, view_depth, occlusion)"};`;
   if (!profile.forward && (costSlice === "D" || costSlice === "E") && !profile.unlit) {
     // One real shared BRDF evaluation under unit irradiance. F replaces this
     // incident with the actual atmosphere Sun; it does not add a second BRDF.
@@ -2042,7 +1981,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     clamp(sqrt(sqrt(rb2_fwd * rb2_fwd + 2.0 * material.coatFactor * rc2_fwd * rc2_fwd)), 0.002, 1.0),
     material.coatFactor > 0.0
   );
-  material.specularF90 = 1.0;
+  material.specularF90 = select(mix(spec_weight,1.0,metallic),1.0,spec_weight==0.0 && metallic==0.0 && clamp(${scalar("thinFilmWeight", "0.0")},0.0,1.0)>0.0);
   // Both direct and environment paths retain the existing single-scatter profile.
   material.energyCompensation = vec3f(1.0);
   material.emissive = ${vector("emissive", "vec3f(0.0)")};
@@ -2413,6 +2352,7 @@ fn main(
   }
   let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;
   var cl_eon=0u;
+  var cl_f90_tail=0u;
   var cl_has1 = false;
   var cl_has2 = false;
   var cl_tflags = 0u;
@@ -2451,7 +2391,7 @@ ${microMaterial}
       }
     }
   }
-  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2, cl_eon, route.w==0u);
+  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2, cl_eon, route.w==0u,cl_f90_tail);
 }
 `;
     return nativeSurfaceVtProbeWgsl(microSource, profile.vtProbe);
@@ -2920,6 +2860,7 @@ ${
   }
   let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;
   var cl_eon=0u;
+  var cl_f90_tail=0u;
   var cl_has1 = false;
   var cl_has2 = false;
   var cl_tflags = 0u;
@@ -2964,7 +2905,7 @@ ${
       }
     }
   }
-  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2, cl_eon, route.w==0u);`
+  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2, cl_eon, route.w==0u,cl_f90_tail);`
     : `  if (!lane_active) { return; }
   let effective_key = select(lane_key, wg_representative_key, tile_broadcast);
   if (view_geometry_key_is_mrt(effective_key)) { return; }

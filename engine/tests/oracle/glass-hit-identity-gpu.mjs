@@ -37,13 +37,18 @@ async function checkGlassAlphaResume(device, make, makeTexture, compile, coreBuf
   const opaque = makeTexture("depth32float", GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING);
   const gbuf = makeTexture("rgba32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING);
   const tiles = makeTexture("r32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING);
-  device.queue.writeTexture({ texture: gbuf }, Uint32Array.of(0, 0, 0x00ffffff, 0), {}, [1, 1]);
+  // Authored thin sheet (non-delta); this fixture tests two actual MASK
+  // continuation candidates, not a closed singular dielectric exit.
+  device.queue.writeTexture({ texture: gbuf }, Uint32Array.of(0, 0, 0x08ffffff, 0), {}, [1, 1]);
   device.queue.writeTexture({ texture: tiles }, Uint32Array.of(0), {}, [1, 1]);
   const paramsData = new ArrayBuffer(SOLID_GLASS_PARAMS_BYTES);
   const paramsF32 = new Float32Array(paramsData);
   const paramsU32 = new Uint32Array(paramsData);
   for (const base of [0, 16]) {
     for (const i of [0, 5, 10, 15]) paramsF32[base + i] = 1;
+    // True orthographic reverse Z: near world z=0, far z=1.
+    // The entry remains at z=.5 and the camera's forward ray is +Z.
+    paramsF32[base+10]=-1;paramsF32[base+14]=1;
   }
   paramsF32.set([0, 0, -1, 1], 32);
   paramsU32.set([1, 1, 0, 0], 44);
@@ -275,11 +280,18 @@ export async function runGlassHitIdentityGpu(device) {
     const nodeBuffer = make(nodeWords.byteLength, storage, nodeWords);
     const leafBuffer = make(leaves.byteLength, storage, leaves);
     const metaBuffer = make(meta.byteLength, storage, meta);
+    // Isolate the alpha-resume geometry from the deliberately separate
+    // transparent-mask witness at the same depth. The production trace now
+    // correctly uses ALL physical interfaces, including transparent.
+    const resumeMeta=meta.slice();
+    resumeMeta[instances+transparentOrdinal*44+2]=0;
+    resumeMeta[3*8+7]=0;
+    const resumeMetaBuffer=make(resumeMeta.byteLength,storage,resumeMeta);
     const alphaResume = await checkGlassAlphaResume(device, make, (format, usage) => {
       const texture = device.createTexture({ size: [1, 1], format, usage });
       resources.push(texture);
       return texture;
-    }, compile, [nodeBuffer, leafBuffer, triangles, metaBuffer, make(80, GPUBufferUsage.UNIFORM, config(8, 65536, 0))]);
+    }, compile, [nodeBuffer, leafBuffer, triangles, resumeMetaBuffer, make(80, GPUBufferUsage.UNIFORM, config(8, 65536, 0))]);
     const summary = [];
     for (const [steps, ommLength, coincident] of [[8, ommWords.length, false], [1, ommWords.length, false],
       [8, 0, false], [8, 0, true]]) {
@@ -307,7 +319,7 @@ export async function runGlassHitIdentityGpu(device) {
       if (words[7] !== 1) throw new Error(`mask=4 must bypass alpha candidates (steps=${steps}, ommLength=${ommLength})`);
       for (let index = 0; index < cases; index++) {
         const alpha = index >= 9;
-        const expectedHit = index < ordinals.length && (steps === 8 || (index > 0 && index < 4));
+        const expectedHit = index < ordinals.length && (steps === 8 || (steps === 1 && index < 4) || (steps !== 1 && index > 0 && index < 4));
         const alphaHit = alpha && ommLength !== 0 && index === 10;
         const alphaThrough = alpha && ommLength !== 0 && (index === 9 || index === 13);
         const expectedKind = expectedHit || alphaHit || alphaThrough ? 0 : index === 5 ? 0xfffffffe : 0xfffffffc;

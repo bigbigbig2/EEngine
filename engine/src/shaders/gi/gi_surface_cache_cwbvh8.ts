@@ -28,7 +28,7 @@ import { AUTHORED_MATERIAL_PROFILE_WORDS } from "../../gpu/GpuAuthoredMaterialPr
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import {
   GI_CWBVH8_MASK_ALPHA_OMM,
-  GI_CWBVH8_MASK_OPAQUE,
+  GI_CWBVH8_MASK_OPAQUE,GI_CWBVH8_MASK_TRANSPARENT_TINT,
   giCwbvh8RefractTraceInlineWgsl,
   giCwbvh8RefractTraceCore8InlineWgsl,
 } from "./gi_cwbvh8.js";
@@ -454,7 +454,8 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
     var pageSlot = 0u;
     var pageTailOffset = 0u;
     var pageTailCount = 0u;
-    if all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim)) {
+    let indexed = all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim));
+    if indexed {
       let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
       let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
       let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
@@ -463,8 +464,8 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
       pageTailOffset = gi_light_grid_data[tailMetaBase + pageSlot * 2u];
       pageTailCount = gi_light_grid_data[tailMetaBase + pageSlot * 2u + 1u];
     }
-    let topTotal = pageCount + globalCount;
-    let tailTotal = pageTailCount + globalTailCount;
+    let topTotal = select(light_grid_full_slots(totalLights), pageCount + globalCount, indexed);
+    let tailTotal = select(0u, pageTailCount + globalTailCount, indexed);
     if (topTotal + tailTotal) > 0u {
       let tailDraws = select(0u, select(4u, 1u, topTotal > 0u), tailTotal > 0u);
       let topDraws = select(0u, min(topTotal, 4u - tailDraws), topTotal > 0u);
@@ -480,7 +481,11 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
         rng = gi_surface_cache_mix32(rng + m * 1013u);
         var lightIdx = 0u;
         var tierScale = 0.0;
-        if m < topDraws {
+        if !indexed {
+          lightIdx = light_grid_full_pick(m, topTotal, topDraws, rng);
+          if lightIdx >= totalLights { continue; }
+          tierScale = f32(topTotal / topDraws);
+        } else if m < topDraws {
           let pick = select(rng % topTotal, m, topTotal <= topDraws);
           if pick < pageCount {
             lightIdx = gi_light_grid_data[64u + slots + pageSlot * kLight + pick];
@@ -754,10 +759,11 @@ fn gi_dyn_eval_single_light(rec: GiDynLightRecord, pos: vec3f, normal: vec3f, xi
   return rec.colorRange.xyz * (atten * ndl);
 }
 
-fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> vec3f {
+struct GiDynLocalIncident { irradiance:vec3f, qualified:bool }
+fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> GiDynLocalIncident {
   let totalLights = gi_dyn_light_uniform.counts.x;
   if (totalLights == 0u || arrayLength(&gi_dyn_light_records) == 0u) {
-    return vec3f(0.0);
+    return GiDynLocalIncident(vec3f(0.0),totalLights==0u);
   }
   let dim = max(gi_dyn_light_uniform.counts.w, 1u);
   let slots = dim * dim * dim;
@@ -773,7 +779,8 @@ fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> vec3f {
   var pageSlot = 0u;
   var pageTailOffset = 0u;
   var pageTailCount = 0u;
-  if (all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim))) {
+  let indexed = all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim));
+  if indexed {
     let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
     let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
     let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
@@ -786,25 +793,35 @@ fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> vec3f {
       }
     }
   }
-  let topTotal = pageCount + globalCount;
-  let tailTotal = pageTailCount + globalTailCount;
+  let topTotal = select(light_grid_full_slots(totalLights), pageCount + globalCount, indexed);
+  let tailTotal = select(0u, pageTailCount + globalTailCount, indexed);
   var irr = vec3f(0.0);
+  var qualified = true;
   var rng = seed ^ 0x517cc1b7u;
   if (topTotal > 0u) {
     let draws = min(topTotal, 8u);
     let scale = f32(topTotal) / f32(draws);
     for (var m = 0u; m < draws; m++) {
       rng = gi_dyn_mix32(rng + m * 1013u);
-      let pick = select(rng % topTotal, m, topTotal <= draws);
-      let dataIdx = select(pick - pageCount, 64u + slots + pageSlot * kLight + pick, pick < pageCount);
-      if (dataIdx < arrayLength(&gi_dyn_light_grid_data)) {
-        let lightIdx = gi_dyn_light_grid_data[dataIdx];
+      var lightIdx = light_grid_full_pick(m, topTotal, draws, rng);
+      if indexed {
+        let pick = select(rng % topTotal, m, topTotal <= draws);
+        let dataIdx = select(pick - pageCount, 64u + slots + pageSlot * kLight + pick, pick < pageCount);
+        if dataIdx >= arrayLength(&gi_dyn_light_grid_data) { qualified = false; continue; }
+        lightIdx = gi_dyn_light_grid_data[dataIdx];
+      }
+      if lightIdx < totalLights {
         if (lightIdx < arrayLength(&gi_dyn_light_records)) {
           let xi = vec2f(
             f32(gi_dyn_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
             f32(gi_dyn_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
           );
-          irr += gi_dyn_eval_single_light(gi_dyn_light_records[lightIdx], pos, normal, xi) * scale;
+          let source=gi_dyn_light_records[lightIdx];
+          let rgb=gi_dyn_eval_single_light(source,pos,normal,xi)*scale;
+          // No current exact visibility payload is available in this shade-only route.
+          // A positive shadow-casting source cannot be authorized unshadowed.
+          if any(rgb>vec3f(0.0)) && light_grid_casts_shadow(source.posOrDirType.w){qualified=false;}
+          irr+=rgb;
         }
       }
     }
@@ -820,11 +837,14 @@ fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> vec3f {
           f32(gi_dyn_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0),
           f32(gi_dyn_mix32(rng ^ 0x9e3779b9u)) * (1.0 / 4294967295.0)
         );
-        irr += gi_dyn_eval_single_light(gi_dyn_light_records[lightIdx], pos, normal, xi) * f32(tailTotal);
+        let source=gi_dyn_light_records[lightIdx];
+        let rgb=gi_dyn_eval_single_light(source,pos,normal,xi)*f32(tailTotal);
+        if any(rgb>vec3f(0.0)) && light_grid_casts_shadow(source.posOrDirType.w){qualified=false;}
+        irr+=rgb;
       }
     }
   }
-  return max(irr, vec3f(0.0));
+  return GiDynLocalIncident(max(irr,vec3f(0.0)),qualified);
 }
 `;
 }
@@ -833,7 +853,7 @@ fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> vec3f {
  * Stage 2 module: `gi_sc_split_cwbvh8_trace`.
  * Pure Merged-CWBVH-8 traversal over 64-bin sorted cache rays (2 bind groups, 15 SBs <= 16, 3.5 KiB LDS, ~44 VGPRs).
  */
-export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null): string {
+export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null,withWpo=false): string {
   return /* wgsl */ `
 ${SPLIT_COMMON_STRUCTS_WGSL}
 ${giDynamicBounceMathWgsl()}
@@ -851,7 +871,7 @@ struct GiScWorldSun {
 @group(0) @binding(4) var<storage, read> gi_dynamic_mask: array<u32>;
 @group(0) @binding(5) var<uniform> gi_sc_world_sun: GiScWorldSun;
 
-${replay===null?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true }):giCwbvh8RefractTraceCore8InlineWgsl(64,1)}
+${replay===null?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true, withWpo }):giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,false,withWpo)}
 ${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,3)+authoredDirectionalSkyWgsl("unused",true)+/* wgsl */`
 fn gi_sc_authored_base(slot:u32)->u32{
  for(var i=0u;i<shi_core_cfg.offsets2.w;i++){
@@ -902,17 +922,22 @@ fn gi_sc_split_cwbvh8_trace(
   var savedS = ${GI_SURFACE_CACHE_S0};
   for (var step = 0u; step < 3u; step++) {
     let curTMin = select(0.004, 0.0005, stepIsWallCheck);
-    ${replay===null?`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, rayMask, 0xffffffffu, false, isAnyHit, isAnyHit, lid);`:`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,rayMask,isAnyHit,isAnyHit,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
+    // The tangent guard is geometric visibility, even for non-shadow-casting surfaces.
+    // Only the direct sun shadow query restricts the scene to authored shadow casters.
+    let requireShadowCaster = isAnyHit && !stepIsWallCheck;
+    let curMask=rayMask|select(0u,${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,!isAnyHit);
+    ${replay===null?`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curMask, 0xffffffffu, false, isAnyHit, requireShadowCaster, lid);`:`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,curMask,isAnyHit,requireShadowCaster,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
     // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
     if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
+    if step!=0u&&!isAnyHit&&hit.hit&&(${replay===null?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"}&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u{out.info=vec4u(0u);out.surf=vec4u(0u);break;}
     if step == 0u {
       if rayKind == 0u {
         if hit.hit {
           // Reject single-sided backface hits (!hit.frontFacing): prevents inside-out SurfaceCache cells
           // inside closed walls/spheres while preserving double-sided foliage/cloth via hit.frontFacing.
-          if !hit.frontFacing {
-            break;
-          }
+          let sourceFlags=${replay===null?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"};
+          let isTransparent=(sourceFlags&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u;
+          if !hit.frontFacing&&!isTransparent {break;}
           ${replay===null?"":/* wgsl */`
           let profileBase=gi_sc_authored_base(hit.matSlot);
           if(profileBase!=0xffffffffu){
@@ -928,6 +953,11 @@ fn gi_sc_split_cwbvh8_trace(
             break;
           }
           `}
+          if isTransparent{
+            out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
+            out.surf=vec4u(hit.ordinal,u32((sourceFlags&${GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement}u)!=0u),0u,0x474c4153u);
+            break;
+          }
           let hitN = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, ray.dir) > 0.0);
           let dynWord = hit.ordinal >> 5u;
           let isDynamic = dynWord < arrayLength(&gi_dynamic_mask) &&
@@ -944,7 +974,7 @@ fn gi_sc_split_cwbvh8_trace(
               out.surf = ${replay===null?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.surfaceMeta;
             }
             let sourceIndependent=out.surf.w>>24u;
-            out.surf.w=select(0u,sourceIndependent<<3u,sourceIndependent>=1u&&sourceIndependent<=3u);
+            out.surf.w=select(0u,sourceIndependent<<3u,sourceIndependent>=1u&&sourceIndependent<=3u)|select(0u,32u,sourceIndependent==255u&&out.surf.z==0u);
             if(sourceIndependent==3u){break;}
             savedHitP = ray.origin + ray.dir * hit.hitT;
             savedHitN = hitN;
@@ -1061,7 +1091,7 @@ fn gi_sc_split_cwbvh8_trace(
  * Resolves exact CWBVH-8 hits against SHaRC 2.0, real dynamic surface materials (sun + local + 1-bounce indirect),
  * and sky environment, writing `gi_surface_cache_staging` for single-source-of-truth commit in `gi_surface_cache_apply`.
  */
-export function giSurfaceCacheSplitShadeWgsl(physical: boolean): string {
+export function giSurfaceCacheSplitShadeWgsl(physical: boolean,resolvedDynamicLocal=false): string {
   return /* wgsl */ `
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 ${SPLIT_COMMON_STRUCTS_WGSL}
@@ -1071,6 +1101,7 @@ ${giWorldEnvironmentWgsl(physical)}
 
 @group(0) @binding(0) var<storage, read> gi_sc_rays: array<GiScSplitRay>;
 @group(0) @binding(1) var<storage, read> gi_sc_hits: array<GiScSplitHit>;
+${resolvedDynamicLocal?"@group(0) @binding(4) var<storage,read> gi_sc_dynamic_local:array<vec4f>;":""}
 @group(0) @binding(2) var<storage, read> gi_sc_cell_direct: array<GiScSplitCellDirect>;
 @group(0) @binding(3) var<uniform> gi_sc_frame_control: GiScSplitControl;
 
@@ -1081,6 +1112,7 @@ const GI_SC_QUEUE_FIX: u32 = ${GI_SURFACE_CACHE_QUEUE_FIX_BIT}u;
 const GI_SC_SUN_VALID: u32 = 1u;
 const GI_SC_SUN_VISIBLE: u32 = 2u;
 const GI_SC_BOUNCE_VALID: u32 = 4u;
+const GI_SC_SOURCE_INCIDENT_VALID:u32=32u;
 const GI_SC_LOCAL_VALID: u32 = 8u;
 const GI_SC_SUN_VSM: u32 = 16u;
 const GI_SC_SENTINEL: u32 = 0xffffffffu;
@@ -1101,7 +1133,8 @@ fn gi_sc_partition_candidate_supported(ordinal:u32,pos:vec3f)->bool{
  for(var i=0u;i<globalCount;i++){if(gi_dyn_light_grid_data[i]==ordinal){return true;}}
  for(var i=0u;i<globalTail;i++){if(gi_dyn_light_grid_data[tailBase+i]==ordinal){return true;}}
  let coord=vec3i(floor(pos/3.5));let h=i32(dim/2u);let d=coord-gi_dyn_light_uniform.origin.xyz;
- if(!all(d>=vec3i(-h))||!all(d<=vec3i(i32(dim)-1-h))){return false;}
+ // The same full-record proposal owns direct samples outside the window.
+ if(!all(d>=vec3i(-h))||!all(d<=vec3i(i32(dim)-1-h))){return ordinal<gi_dyn_light_uniform.counts.x;}
  let w=vec3u(((coord%vec3i(i32(dim)))+vec3i(i32(dim)))%vec3i(i32(dim)));
  let page=(w.z*dim+w.y)*dim+w.x;let count=gi_dyn_light_grid_data[64u+page];
  for(var i=0u;i<count;i++){if(gi_dyn_light_grid_data[64u+slots+page*k+i]==ordinal){return true;}}
@@ -1210,7 +1243,6 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
       var wantCore = false;
       var wantBil = false;
       var preferBil = false;
-      var wantIrr = false;
       var wantEnv = false;
       var clampRad = false;
       var qP = vec3f(0.0);
@@ -1219,15 +1251,16 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
       var qMask = GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT;
       var bilP = vec3f(0.0);
       var bilN = vec3f(0.0, 1.0, 0.0);
-      var irrP = vec3f(0.0);
-      var irrN = vec3f(0.0, 1.0, 0.0);
       var envO = ray.origin;
       var envD = ray.dir;
       var baseLo = vec3f(0.0);
       var bounceScale = vec3f(1.0);
       var requireReady = false;
 
-      if hKind == 1u && (ch.surf.w&2u)!=0u {
+      if hKind==1u&&ch.surf.w==0x46533930u {
+        // Actual shared source outgoing from this original physical ray.
+        baseLo=bitcast<vec3f>(ch.surf.xyz);
+      } else if hKind == 1u && (ch.surf.w&2u)!=0u {
         // A source hit is a terminal radiance sample, not a direction-independent
         // cache lookup. For a certified actual NEE proposal, retain only its
         // exact physical complement. Zero still counts in the original sample tuple.
@@ -1270,7 +1303,7 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
           let dRough = max(0.02, dSpec4.a * dSpec4.a);
           var sourceEnergy=0.0;
           if(sourceIndependent!=0u){sourceEnergy=ee_cache_independent_energy(sourceIndependent,dRough);}
-          let dynMat = GiSurfaceCacheMaterialValue(dAlb,dEmissive,dF0,dRough,sourceIndependent,sourceEnergy);
+          let dynMat = GiSurfaceCacheMaterialValue(dAlb,dEmissive,dF0,dRough,sourceIndependent,sourceEnergy,(ch.surf.w&32u)!=0u&&sourceIndependent==0u&&dSpec4.a==0.0&&all(dF0==vec3f(0.0)));
           let dynAlbedos = gi_surface_cache_eval_albedos(dynMat);
           let dNdotL = max(dot(hitN, gi_surface_cache_world.sunDirection.xyz), 0.0);
           let dSunVis = select(0.0, 1.0, (ch.surf.w & 1u) != 0u);
@@ -1283,11 +1316,18 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
             bitcast<u32>(ray.dir.x) ^
             (bitcast<u32>(ray.dir.y) * 2654435761u) ^
             (bitcast<u32>(ray.dir.z) * 2246822519u);
-          let dLocalLo = (dynAlbedos.directBounce / GI_SURFACE_CACHE_PI) * gi_dyn_eval_local_irradiance(hitP, hitN, dynSeed);
+          ${resolvedDynamicLocal?"var localIncident=GiDynLocalIncident(vec3f(0.0),false);if rIdx<arrayLength(&gi_sc_dynamic_local){let q=gi_sc_dynamic_local[rIdx];localIncident=GiDynLocalIncident(q.rgb,q.w>=0.0);}":"let localIncident=gi_dyn_eval_local_irradiance(hitP,hitN,dynSeed);"}
+          if any(dynAlbedos.directBounce>vec3f(0.0))&&!localIncident.qualified{sourceIncomplete=true;continue;}
+          let dLocalLo=(dynAlbedos.directBounce/GI_SURFACE_CACHE_PI)*localIncident.irradiance;
           baseLo = dEmissive + dSunLo + dLocalLo;
           bounceScale = dynAlbedos.bounce;
           let indKind = (ch.surf.w >> 1u) & 3u;
-          if indKind == 1u {
+          // A directional continuation is actual support, not a scalar
+          // ambient substitute. Known zero bounce is exactly zero; positive
+          // bounce with unresolved geometry/cache remains Unknown.
+          if !any(bounceScale > vec3f(0.0)) {
+            // No indirect contribution from this closure.
+          } else if indKind == 1u {
             let indT = unpack2x16float(ch.surf.w >> 16u).x;
             let indN = gi_sc_oct_decode(unpack2x16snorm(ch.info.w));
             let wInd = gi_dyn_cosine_sample(hitN, dynSeed);
@@ -1299,22 +1339,16 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
             preferBil = true;
             bilP = indP;
             bilN = indN;
-            wantIrr = true;
-            irrP = indP;
-            irrN = indN;
             clampRad = true;
-          } else if indKind == 2u {
-            // Directional source on a secondary dynamic continuation needs the
-            // actual full hit transport payload, not an ordinary cached Le.
-            sourceIncomplete=true;continue;
+            requireReady = true;
           } else if indKind == 3u {
             envO = hitP;
             envD = gi_dyn_cosine_sample(hitN, dynSeed);
             wantEnv = true;
           } else {
-            wantIrr = true;
-            irrP = hitP;
-            irrN = hitN;
+            // Missing, dynamic or authored-source continuation without its
+            // actual full transport payload must not authorize a partial tuple.
+            sourceIncomplete=true;continue;
           }
         } else {
           wantCore = true;
@@ -1322,6 +1356,7 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
           qN = hitN;
           wantBil = true;
           preferBil = true;
+          requireReady = true;
           bilP = hitP;
           bilN = hitN;
         }
@@ -1341,7 +1376,7 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
             rad = gi_world_radiance_core(qP, qN, qCreate, qMask);
           }
           if wantBil && (preferBil || !rad.ready) {
-            let bil = gi_world_radiance_bilinear_only(bilP, bilN);
+            let bil = gi_world_radiance_bilinear_only_demand(bilP,bilN,GI_SURFACE_CACHE_QUERIED_BIT);
             if bil.ready {
               rad = bil;
             }
@@ -1349,11 +1384,6 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
           if rad.ready {
             sampleLo = baseLo + bounceScale * select(rad.Lo, max(rad.Lo, vec3f(0.0)), clampRad);
             sampleValid = true;
-          } else if wantIrr {
-            let amb = gi_world_irradiance(irrP, irrN);
-            if amb.ready {
-              sampleLo = baseLo + bounceScale * max(amb.diffuse, vec3f(0.0));
-            }
           }
         }
         if sampleValid {
@@ -1376,7 +1406,7 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
 
   var bounceRadiance = vec3f(0.0);
   if !sourceIncomplete && validRays == kRays {
-    flags |= GI_SC_BOUNCE_VALID;
+    flags |= GI_SC_BOUNCE_VALID|GI_SC_SOURCE_INCIDENT_VALID;
     bounceRadiance = bounceSum * (1.0 / f32(validRays));
   }
   if validRays < kRays {
@@ -1387,7 +1417,7 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
   gi_sc_staging[i * 2u + 1u] = vec4f(localIrradiance, sunFraction);
   let dirTailIdx = ${GI_SURFACE_CACHE_U_CELLS_RESPONSE * 2}u + i;
   if dirTailIdx < arrayLength(&gi_sc_staging) {
-    gi_sc_staging[dirTailIdx] = vec4f(f32(skyHotMask), f32(brightHotMask), 0.0, 0.0);
+    gi_sc_staging[dirTailIdx] = vec4f(f32(skyHotMask),f32(brightHotMask),bitcast<f32>(gi_sc_service_read(cellIndex)),0.0);
   }
 }
 `;

@@ -65,7 +65,7 @@ fn caustics_alpha_reserve() -> u32 {
 `;
 
 /** Reuse the V5 attribute and footprint decoder directly from paused caustic photon records. */
-export function causticsAlphaResolveAttributesWgsl(bankCount: number): string {
+export function causticsAlphaResolveAttributesWgsl(bankCount: number, withWpo = false): string {
   return giCwbvh8ResolveAttributesWgsl(bankCount, {
     bindings: /* wgsl */ `
       ${CAUSTICS_ALPHA_JOB_WGSL}
@@ -89,5 +89,5 @@ export function causticsAlphaResolveAttributesWgsl(bankCount: number): string {
   gi_hits[id.x] = hit;
   let ray = jobs[index].ray;
     `,
-  });
+  }, withWpo);
 }

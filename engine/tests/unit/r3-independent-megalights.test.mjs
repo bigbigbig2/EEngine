@@ -7,6 +7,9 @@ import {
 test("R3 independent source private route/params preserve ordinary and zero-local control",()=>{
   const demand={localLightCount:1,hasDirectionalLights:false,hasShadowedRectAreaLights:false,hasLocalShadows:false};
   assert.equal(selectLocalLightRouting(demand),"direct");
+  assert.equal(selectLocalLightRouting({...demand,hasShadowedSpotCoverageRisk:true}),"megaLightsV2");
+  assert.equal(selectLocalLightRouting({...demand,localLightCount:0,hasShadowedSpotCoverageRisk:true}),"none");
+  assert.equal(selectLocalLightRouting({...demand,hasLocalShadows:true}),"direct");
   assert.equal(selectLocalLightRouting({...demand,hasIndependentSourceClosures:true}),"megaLightsV2");
   assert.equal(selectLocalLightRouting({...demand,localLightCount:0,hasIndependentSourceClosures:true}),"none");
   assert.equal(selectLocalLightRouting({...demand,localLightCount:0,hasDirectionalLights:true,hasIndependentSourceClosures:true}),"direct");
@@ -28,7 +31,7 @@ test("R3 real independent first-winner glossy normal and exact sampled source sh
   assert.match(ray,/else if\(smooth_punctual\|\|independent\)/);
   assert.match(ray,/!smooth_punctual && !independent && local_vsm_on/);
   assert.match(ray,/!tile_independent && !authored_rect_needs_sample/);
-  assert.match(ray,/tile_independent && !independent && !all_stoch && !ml_light_is_stochastic/);
+  assert.match(ray,/if ris_found && !all_stoch && !\(independent && ml_independent_requires_sample\(st_tuple\)\) && !ml_light_is_stochastic\(st_tuple, local_shadow_cnt, world_pos, cam_pos\)/);
   for(const [rect,punctual] of [[true,true],[false,true],[true,false]])for(const wave of [false,true]){
    const shade=megaLightsV2ShadeLitStochWgsl(compact,rect,punctual,wave);
    assert.match(shade,/let independent = closure_slab1_independent_kind\(pixel_s1\) != 0u/);

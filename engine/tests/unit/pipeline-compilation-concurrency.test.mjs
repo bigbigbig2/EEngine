@@ -8,6 +8,7 @@ import {
   PipelineCompilationQueue,
   PipelineDeviceDestroyedError,
   pipelineCompilationConcurrency,
+  lazyPipelineShaderModule,
 } from "../../.test-dist/gpu/PipelineCompilationQueue.js";
 import { PreparedComputePipeline, PreparedRenderPipeline } from "../../.test-dist/gpu/PreparedPipeline.js";
 
@@ -65,6 +66,27 @@ test("explicit device destruction cancels pending compilation without masking re
     await assert.rejects(job, expected);
     await assert.rejects(queue.run(() => Promise.resolve()), expected);
   }
+});
+
+test("native shader modules are created only under an admitted compilation credit, identical multi-entry jobs share one module", async () => {
+  const lost=Promise.withResolvers(),created=[];
+  const device={lost:lost.promise,createShaderModule(descriptor){const module={descriptor};created.push(module);return module;}};
+  const queue=PipelineCompilationQueue.forDevice(device);
+  const blockers=Array.from({length:pipelineCompilationConcurrency()},()=>Promise.withResolvers());
+  const waiting=blockers.map((b,i)=>queue.run(()=>b.promise,{label:"occupied native compile "+i}));
+  let descriptorCalls=0;
+  const module=lazyPipelineShaderModule(device,()=>{descriptorCalls++;return {label:"same real source",code:"@compute @workgroup_size(1) fn first(){} @compute @workgroup_size(1) fn second(){}"};});
+  const a=queue.run(()=>Promise.resolve({module:module(),entry:"first"}),{label:"first"});
+  const b=queue.run(()=>Promise.resolve({module:module(),entry:"second"}),{label:"second"});
+  assert.equal(descriptorCalls,0,"queued descriptor generator should not run");
+  assert.equal(created.length,0,"queued native parser/module must not run outside credits");
+  for(const block of blockers)block.resolve(undefined);
+  const [first,second]=await Promise.all([a,b]);
+  await Promise.all(waiting);
+  assert.equal(descriptorCalls,1);
+  assert.equal(created.length,1);
+  assert.equal(first.module,second.module);
+  assert.equal(first.entry,"first");assert.equal(second.entry,"second");
 });
 
 test("pipeline compile credits follow the host CPU within fixed bounds", () => {

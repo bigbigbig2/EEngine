@@ -61,6 +61,9 @@ test("R0.22: native seed and manifest consumers reject same-length mutations and
     });
     mutate(fixture.paths.glbPath, bytes => Buffer.from(bytes.toString().replace("input", "inpuX")), () => {
       assert.throws(() => seed("canonical"), /GLB/);
+      assert.throws(() => verifyFlagshipManifest(directory,fixture.manifest), /dependency content changed/);
+      verifyFlagshipManifest(directory,fixture.manifest,{domains:["source"]}); // never qualifies B
+      assert.throws(()=>verifyFlagshipManifest(directory,fixture.manifest,{domains:["unknown"]}), /Invalid explicitly selected/);
       seed("source");
     });
     mutate(fixture.paths.infoPath, bytes => { const info = JSON.parse(bytes); info.lights[0].intensity++; return JSON.stringify(info); }, () => {

@@ -1,5 +1,5 @@
 import type { GiReceiverCurrentResources } from "../gi/GiScreenProbes.js";
-import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_FORMAT } from "../../shaders/sssr/sssr_surface_lobes.js";
+import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_F90_FORMAT,sssrLobeFormat } from "../../shaders/sssr/sssr_surface_lobes.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
@@ -171,6 +171,8 @@ export interface NativeSurfaceFrame {
   readonly hasDeferredExtended?: boolean;
   readonly hasDeferredEon?: boolean;
   readonly hasDeferredSlab1?: boolean;
+  readonly hasDeferredF90Tail?:boolean;
+  readonly reflectionF90?:boolean;
   readonly publishReflectionLobes?: boolean;
   /** When false, skip allocating Slab 2 inside the Sparse Closure Pool (0 B Slab 2 when no translucency/fuzz/aniso). */
   readonly hasDeferredSlab2?: boolean;
@@ -204,6 +206,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveLocalShadows?: boolean;
   readonly hasActiveLocalContactShadows?: boolean;
   readonly hasShadowedRectAreaLights?: boolean;
+  readonly hasShadowedSpotCoverageRisk?: boolean;
   readonly hasIndependentSourceClosures?: boolean;
   readonly hasAuthoredSourceRadiometry?: boolean;
   readonly authoredSourceShadowsRequired?: boolean;
@@ -278,6 +281,7 @@ export interface DeferredGbufSet {
   readonly closurePool: GPUBuffer | null;
   readonly closurePoolBuffer: GPUBuffer;
   readonly reflectionLobes: GPUTexture | null;
+  readonly reflectionLobesFormat:GPUTextureFormat;
   readonly reflectionLobesView: GPUTextureView;
   readonly closureCtrl: GPUBuffer | null;
   readonly closureCtrlBuffer: GPUBuffer;
@@ -410,6 +414,7 @@ export class NativeSurface {
   private scheme2bClosureClearedFrameIndex = -1;
   private dummyClosurePool: GPUBuffer | null = null;
   private dummyReflectionLobes: GPUTexture | null = null;
+  private dummyReflectionLobesF90:GPUTexture|null=null;
   private reflectionClear: { readonly texture: GPUTexture; readonly encoder: GPUCommandEncoder } | null = null;
   private dummyClosureCtrl: GPUBuffer | null = null;
   private neutralMipSafetyTexture: GPUTexture | null = null;
@@ -569,7 +574,7 @@ export class NativeSurface {
     hasExtended: boolean,
     hasSlab2: boolean,
     publishReflectionLobes: boolean,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean}
   ): DeferredGbufSet {
     const mrtUsage =
       GPUTextureUsage.STORAGE_BINDING |
@@ -608,21 +613,26 @@ export class NativeSurface {
     this.track(rt0, "texture", width * height * 4);
     this.track(rt1, "texture", width * height * 4);
     this.track(rt2, "texture", width * height * 8);
+    const reflectionLobesFormat=sssrLobeFormat(closureProfile.reflectionF90===true);
     const reflectionLobes = publishReflectionLobes
       ? this.device.createTexture({
           label: "NativeSurface/frame reflection lobes",
           size: [Math.max(2, width), height],
-          format: SSSR_LOBE_FORMAT,
+          format: reflectionLobesFormat,
           usage: mrtUsage
         })
       : null;
     if (reflectionLobes !== null) {
-      this.track(reflectionLobes, "texture", reflectionLobes.width * height * SSSR_LOBE_BYTES);
+      this.track(reflectionLobes, "texture", reflectionLobes.width * height * SSSR_LOBE_BYTES*(closureProfile.reflectionF90===true?2:1));
     } else {
-      this.dummyReflectionLobes ??= this.device.createTexture({
+      if(closureProfile.reflectionF90===true)this.dummyReflectionLobesF90??=this.device.createTexture({
+        label:"NativeSurface/disabled exact F90 reflection lobes",size:[1,1],format:SSSR_LOBE_F90_FORMAT,
+        usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING,
+      });
+      else this.dummyReflectionLobes ??= this.device.createTexture({
         label: "NativeSurface/disabled reflection lobes",
         size: [1, 1],
-        format: SSSR_LOBE_FORMAT,
+        format: sssrLobeFormat(false),
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       });
     }
@@ -635,7 +645,8 @@ export class NativeSurface {
       closurePool,
       closurePoolBuffer,
       reflectionLobes,
-      reflectionLobesView: createNativeTextureView(reflectionLobes ?? this.dummyReflectionLobes!),
+      reflectionLobesFormat,
+      reflectionLobesView: createNativeTextureView(reflectionLobes ?? (closureProfile.reflectionF90===true?this.dummyReflectionLobesF90!:this.dummyReflectionLobes!)),
       closureCtrl,
       closureCtrlBuffer,
       closurePoolPlan: plan,
@@ -662,7 +673,7 @@ export class NativeSurface {
     const { width, height } = gbuf.rt2;
     return width * height * OPAQUE_DEFERRED_FAST_STRIDE_BYTES +
       gbuf.closurePoolPlan.totalBytes + gbuf.closurePoolPlan.ctrlBytes +
-      (gbuf.reflectionLobes?.width ?? 0) * height * SSSR_LOBE_BYTES;
+      (gbuf.reflectionLobes?.width ?? 0) * height * SSSR_LOBE_BYTES*(gbuf.reflectionLobesFormat===SSSR_LOBE_F90_FORMAT?2:1);
   }
   private retireOwnedDeferredGbuf(): void {
     if (this.ownedDeferredGbuf === null) {
@@ -708,7 +719,7 @@ export class NativeSurface {
     hasExtended: boolean,
     hasSlab2 = true,
     publishReflectionLobes = false,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean} = {hasEon:true,hasSlab1:true}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean} = {hasEon:true,hasSlab1:true}
   ): OwnedDeferredGbufSlot {
     const effSlab2 = hasExtended && closureProfile.hasSlab1 && hasSlab2;
     const earlyLobes = hasExtended && publishReflectionLobes;
@@ -720,6 +731,8 @@ export class NativeSurface {
       this.ownedDeferredGbuf.hasSlab2 === effSlab2 &&
       (this.ownedDeferredGbuf.gbuf.closurePoolPlan.eonBytes > 0) === (hasExtended && closureProfile.hasEon) &&
       (this.ownedDeferredGbuf.gbuf.closurePoolPlan.slab1Cap > 0) === (hasExtended && closureProfile.hasSlab1) &&
+      (this.ownedDeferredGbuf.gbuf.closurePoolPlan.f90TailWordBase>0)===(hasExtended&&closureProfile.hasF90Tail===true)&&
+      this.ownedDeferredGbuf.gbuf.reflectionLobesFormat===sssrLobeFormat(closureProfile.reflectionF90===true)&&
       (this.ownedDeferredGbuf.gbuf.reflectionLobes !== null) === earlyLobes
     ) {
       return this.ownedDeferredGbuf;
@@ -758,7 +771,7 @@ export class NativeSurface {
       Number(this.device.limits.maxBufferSize), Number(this.device.limits.maxStorageBufferBindingSize)
     );
     const next = planSparseTileClosurePool(slot.width, slot.height, true, false, {
-      maxStorageBytes, hasEon: previous.eonBytes > 0, hasSlab1: true,
+      maxStorageBytes, hasEon: previous.eonBytes > 0, hasSlab1: true,hasF90Tail:previous.f90TailWordBase>0,
       observedSingleSlabPixels: observation.slab1Pixels
     });
     if (!next.fullSlab1Wave0 ||
@@ -821,7 +834,7 @@ export class NativeSurface {
     frameIndex: number,
     hasSlab2 = true,
     publishReflectionLobes = false,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean} = {hasEon:true,hasSlab1:true}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean} = {hasEon:true,hasSlab1:true}
   ): { readonly mrt: DeferredGbufSet; readonly needsRt2Clear: boolean } {
     if (this.destroyed) {
       throw new Error("NativeSurface cannot acquire Split MRT after teardown");
@@ -2105,6 +2118,8 @@ export class NativeSurface {
         frame.hasDeferredExtended !== false,
         frame.hasDeferredEon !== false,
         frame.hasDeferredSlab1 !== false,
+        frame.hasDeferredF90Tail===true,
+        frame.reflectionF90===true,
         frame.publishReflectionLobes === true,
         frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true,
         this.ownedDeferredGbuf?.gbuf ?? null,
@@ -2548,7 +2563,7 @@ export class NativeSurface {
             geometry.find((entry) => entry.binding === OPAQUE_DEFERRED_RT2_BINDING)?.storageTexture?.format !==
               OPAQUE_DEFERRED_RT2_FORMAT ||
             geometry.find((entry) => entry.binding === SSSR_LOBE_COMPUTE_BINDING)?.storageTexture?.format !==
-              SSSR_LOBE_FORMAT)) ||
+              sssrLobeFormat(frame.reflectionF90===true))) ||
         (this.reactive &&
           !isDeferred &&
           geometry.find((entry) => entry.binding === 8)?.storageTexture?.format !== "rgba8unorm")
@@ -2702,6 +2717,8 @@ export class NativeSurface {
           (allocation.deferredGbuf.closurePoolPlan.slab2Cap > 0) === needDeferredSlab2 &&
           (allocation.deferredGbuf.closurePoolPlan.eonBytes > 0) === (needDeferredExt && frame.hasDeferredEon !== false) &&
           (allocation.deferredGbuf.closurePoolPlan.slab1Cap > 0) === (needDeferredExt && frame.hasDeferredSlab1 !== false) &&
+          (allocation.deferredGbuf.closurePoolPlan.f90TailWordBase>0)===(needDeferredExt&&frame.hasDeferredF90Tail===true)&&
+          allocation.deferredGbuf.reflectionLobesFormat===sssrLobeFormat(frame.reflectionF90===true)&&
           (allocation.deferredGbuf.reflectionLobes !== null) === (needDeferredExt && frame.publishReflectionLobes === true)
         : allocation.deferredGbuf === undefined) &&
       (allocation.deferredLocalDirect !== undefined) === needLocalDirect
@@ -2745,7 +2762,7 @@ export class NativeSurface {
       if (deferredProfile !== undefined) {
         const needExt = frame.hasDeferredExtended !== false;
         const needSlab2 = needExt && (frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true);
-        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt, needSlab2, frame.publishReflectionLobes, {hasEon:frame.hasDeferredEon!==false,hasSlab1:frame.hasDeferredSlab1!==false}).gbuf;
+        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt, needSlab2, frame.publishReflectionLobes, {hasEon:frame.hasDeferredEon!==false,hasSlab1:frame.hasDeferredSlab1!==false,hasF90Tail:frame.hasDeferredF90Tail===true,reflectionF90:frame.reflectionF90===true}).gbuf;
       }
       deferredLocalDirect = previous?.deferredLocalDirect;
       if (deferredProfile?.localLights && deferredLocalDirect === undefined) {
@@ -3461,6 +3478,7 @@ export class NativeSurface {
         hasActiveLocalContactShadows:
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
         hasShadowedRectAreaLights: resolve?.hasShadowedRectAreaLights,
+        hasShadowedSpotCoverageRisk: resolve?.hasShadowedSpotCoverageRisk,
         hasIndependentSourceClosures: resolve?.hasIndependentSourceClosures,
         hasAuthoredSourceRadiometry: resolve?.hasAuthoredSourceRadiometry,
         authoredSourceShadowsRequired: resolve?.authoredSourceShadowsRequired,
@@ -3969,6 +3987,7 @@ export class NativeSurface {
       this.closureCapacityObservation = null;
       this.dummyReflectionLobes?.destroy();
       this.dummyReflectionLobes = null;
+      this.dummyReflectionLobesF90?.destroy();this.dummyReflectionLobesF90=null;
       this.reflectionClear = null;
       if (this.dummyClosurePool !== null) {
         this.dummyClosurePool.destroy();

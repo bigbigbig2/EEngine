@@ -151,8 +151,20 @@ test("forward publication is atomic, deduplicates material instances and retires
   assert.ok(f.buffers.every((b) => !b.destroyed));
   q.release();
   assert.ok(f.buffers.every((b) => b.destroyed));
-  assert.equal(f.registry.renderEntries.size, 0);
+  // Only immutable previously published PSOs remain warm. All material
+  // buffers and leases retire after the actual query fence.
+  assert.equal(f.registry.evidence().referencedRenderPrograms,0);
+  assert.equal(f.registry.evidence().renderPrograms,3);
+  const oldCompileCount=f.compiles.length;
+  const again=new GpuNativeMaterialPublication(f.device,f.registry,[f.source]);
+  await again.ready;
+  assert.equal(f.compiles.length,oldCompileCount,"exact hot re-entry must not compile Native PSOs again");
+  again.commit();
+  await again.retire(Promise.resolve());
+  assert.ok(f.buffers.every((b)=>b.destroyed));
+  assert.equal(f.registry.evidence().referencedRenderPrograms,0);
   f.registry.destroy();
+  assert.equal(f.registry.evidence().renderPrograms,0);
 });
 
 test("layer insertion and shading publish atomically and failed insertion retires both leases", async () => {
@@ -254,6 +266,38 @@ test("forward route capacity rejects before allocating another candidate", async
   f.registry.destroy();
 });
 
+
+test("committed Native render PSO LRU preserves active pairs and never warms cancelled or failed candidates",async()=>{
+  const f=fixture();
+  const registry=new AppearanceProgramRegistry(f.device,{maxPrograms:2,maxRenderPrograms:2,maxConcurrentCompiles:1,maxSourceBytes:512*1024});
+  const desc=(key)=>({...f.source.forward.descriptor,source:f.source.forward.descriptor.source+"\n// exact-key "+key,cullModes:["back"]});
+  const compile=async(key,fail=false)=>{
+    const count=f.compiles.length,lease=registry.acquireRender(desc(key));
+    await tick();assert.equal(f.compiles.length,count+1,"one new exact descriptor compilation");
+    if(fail){const rejection=assert.rejects(lease.ready,/model failure/);f.compiles[count].reject(new Error("model failure"));await rejection;return lease;}
+    f.compiles[count].resolve({key,count});await lease.ready;return lease;
+  };
+  const a=await compile("a"),aPipeline=(await a.ready).pipelines[0];a.markPublished();a.release();
+  const b=await compile("b"),bPipeline=(await b.ready).pipelines[0];b.markPublished();b.release();
+  const aAgain=registry.acquireRender(desc("a"));
+  assert.equal((await aAgain.ready).pipelines[0],aPipeline,"same exact full key reused after last lease");
+  assert.notEqual(aPipeline,bPipeline,"distinct exact descriptor never aliases");
+  const c=await compile("c");c.markPublished();c.release();
+  assert.equal(registry.evidence().renderPrograms,2);
+  assert.equal(registry.evidence().referencedRenderPrograms,1,"live a cannot be evicted");
+  const bAgain=await compile("b");assert.notEqual((await bAgain.ready).pipelines[0],bPipeline,"cold LRU b is genuinely evicted");
+  bAgain.release(); // never committed; must not remain warm
+  assert.equal(registry.evidence().renderPrograms,1);
+  const failed=await compile("bad",true);failed.release();
+  assert.equal(registry.evidence().renderPrograms,1,"failed pair is not reusable");
+  const retry=await compile("bad");retry.release();
+  assert.equal(registry.evidence().renderPrograms,1,"ready but uncommitted candidate not reusable");
+  assert.equal((await aAgain.ready).pipelines[0],aPipeline);
+  aAgain.release();f.loss.resolve({reason:"destroyed",message:"device loss"});await tick();
+  assert.equal(registry.evidence().renderPrograms,0,"device loss retires warm immutable cache");
+  registry.destroy();f.registry.destroy();
+});
+
 test("BLEND selects alpha plus radiance, with exact source pages admitted through existing activation", () => {
   const f = fixture();
   assert.equal(nativeSurfaceMaterialGraph(f.compiled, true).outputs.alpha, undefined);
@@ -347,7 +391,7 @@ test("OIT insert uses depth-only targets, temporal omits oit_layers, and Resolve
   );
   const resolveWgsl = environmentResolveWgsl(false, true, true, false, false, false, false);
   const revealIdx = resolveWgsl.indexOf("textureLoad(oit_reveal");
-  const guardIdx = resolveWgsl.indexOf("if (reveal < 1.0)");
+  const guardIdx = resolveWgsl.indexOf("if (reveal < 1.0 || oitHasRecord)");
   const accumIdx = resolveWgsl.indexOf("textureLoad(oit_accum");
   const layersIdx = resolveWgsl.indexOf("oit_layers[offset");
   assert.ok(revealIdx > 0 && guardIdx > revealIdx && accumIdx > guardIdx && layersIdx > guardIdx);

@@ -24,7 +24,9 @@ import {
   VSM_PROJECTION_CONSTANT_BYTES,
   VSM_DIMENSIONS_WORD,
   VSM_CONTROL_WORD,
-  VSM_DEPTH_RANGE_BYTE_OFFSET
+  VSM_DEPTH_RANGE_BYTE_OFFSET,
+  VSM_PAGE_SIZE,
+  VSM_BORDER
 } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 
 const check = (condition, message) => {
@@ -201,8 +203,12 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         primitive: { topology: "triangle-list", cullMode: "none" },
         depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
       });
-      const extent = 288,
-        pitch = 72;
+      // Use the same physical slot layout as the SW scratch planner. A legacy
+      // 72x72 fixture cannot be flushed from the current borderless 64x64 store.
+      const pageSize = VSM_PAGE_SIZE, border = VSM_BORDER,
+        pitch = pageSize + border * 2, extent = pitch * 4,
+        readbackRowBytes = Math.ceil(extent * 4 / 256) * 256,
+        readbackRowWords = readbackRowBytes / 4;
       const query = measure && device === featureDevice ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
       const timestampBuffer = query ? make(16, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC) : null;
       const atlas = device.createTexture({
@@ -216,7 +222,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         words = new Uint32Array(packed);
       floats.set(identity);
       floats.set([0, 0, 64, 1 / 64], 16);
-      words.set([64, 64, 4, extent], VSM_DIMENSIONS_WORD);
+      words.set([pageSize, pageSize, border, extent], VSM_DIMENSIONS_WORD);
       words.set([7, 0, 0, 16], VSM_CONTROL_WORD);
       floats.set([0, 1, 1, 1], VSM_DEPTH_RANGE_BYTE_OFFSET / 4);
       const constants = make(
@@ -228,8 +234,8 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       const allocWords = new Uint32Array(4 + sparsePageCount * 8);
       allocWords.set([
         2, 2, 0, 7,
-        0, 0, 0x3f800000, 7, 11, 4 | (4 << 16), 0, 0,
-        2, 3, 0x3f800000, 7, 11, (3 * pitch + 4) | (4 << 16), 2, 0
+        0, 0, 0x3f800000, 7, 11, border | (border << 16), 0, 0,
+        2, 3, 0x3f800000, 7, 11, (3 * pitch + border) | (border << 16), 2, 0
       ]);
       const allocation = make(allocWords.byteLength, storage, allocWords),
         status = make(256, storage);
@@ -464,11 +470,11 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           }
         }
         if (invalid) check(statistics[0] !== 0, "Invalid Geometry was accepted");
-        const staging = make(1280 * extent, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ),
+        const staging = make(readbackRowBytes * extent, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ),
           encoder = device.createCommandEncoder();
         encoder.copyTextureToBuffer(
           { texture: atlas, aspect: "depth-only" },
-          { buffer: staging, bytesPerRow: 1280 },
+          { buffer: staging, bytesPerRow: readbackRowBytes },
           [extent, extent]
         );
         device.queue.submit([encoder.finish()]);
@@ -491,8 +497,8 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
             let expected = 0.125;
             const slot = x < pitch && y < pitch ? 0 : x >= 3 * pitch && y < pitch ? 3 : -1;
             if (slot >= 0 && !abort && !noDirty) {
-              const lx = (x - slot * pitch + 0.5 - 4) / 64 + (slot === 3 ? 2 : 0),
-                ly = (y + 0.5 - 4) / 64;
+              const lx = (x - slot * pitch + 0.5 - border) / pageSize + (slot === 3 ? 2 : 0),
+                ly = (y + 0.5 - border) / pageSize;
               const [u, v] = bary(lx, ly);
               const covered =
                 sourceCount > 0 &&
@@ -510,9 +516,9 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
             // explicit 8-ULP forward-error bound, not an image tolerance.
             check(
               expected === 0.75
-                ? Math.abs(depths[y * 320 + x] - 0.75) <= 2 ** -21
-                : depths[y * 320 + x] === expected,
-              `Depth ${device.features.has("clip-distances") ? "feature" : "polygon"} ${JSON.stringify({ mask, mirror, backface, offpage, abort })} ${x},${y}: ${depths[y * 320 + x]} != ${expected}`
+                ? Math.abs(depths[y * readbackRowWords + x] - 0.75) <= 2 ** -21
+                : depths[y * readbackRowWords + x] === expected,
+              `Depth ${device.features.has("clip-distances") ? "feature" : "polygon"} ${JSON.stringify({ mask, mirror, backface, offpage, abort })} ${x},${y}: ${depths[y * readbackRowWords + x]} != ${expected}`
             );
           }
         staging.unmap();
@@ -616,7 +622,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         raster.destroy();
         allocWords.copyWithin(4 + (sparsePageCount - 1) * 8, 12, 20);
         for (let page = 1; page < sparsePageCount - 1; page++) {
-          allocWords.set([1024, 1, 0x3f800000, 7, 9, (pitch + 4) | (4 << 16), 1000, 1000], 4 + page * 8);
+          allocWords.set([1024, 1, 0x3f800000, 7, 9, (pitch + border) | (border << 16), 1000, 1000], 4 + page * 8);
         }
         await prepareVsmGeometryProfile(graphics, publication, sparsePageCount);
         raster = new VsmGeometryRaster(graphics, { ...previous.input, pageCapacity: sparsePageCount, maxBytes: 65536 });
@@ -668,7 +674,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         });
         check(raster.swPlan.enabled && raster.swPlan.swPageCapacity === 2, "Expected SW raster enabled for 2 MiB budget");
         {
-          // 6 vertices in [0.125, 0.375] world => [12, 28] bordered texels (16x16 texels, <= 32 span & <= 256 area):
+          // 6 vertices in [0.125, 0.375] world => 16x16 texels in the actual slot layout (<= 32 span & <= 256 area):
           // quad (0,2,1) & (1,2,3) at z = 0.4..0.2 (reverse-Z 0.6..0.8), plus closer tri (4,5,?) -> use 7 verts?
           // Keep 6 vertices in existing 32-word V5 block:
           // v0=(0.125, 0.125, 0.4), v1=(0.375, 0.125, 0.3), v2=(0.125, 0.375, 0.3), v3=(0.375, 0.375, 0.2)
@@ -712,7 +718,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
               if (backface && !doubleSided) continue;
               const j1 = mirror ? i2 : i1;
               const j2 = mirror ? i1 : i2;
-              const mapPt = (v) => [((mirror ? 1 - v[0] : v[0]) * 64 + 4), v[1] * 64 + 4, v[2]];
+              const mapPt = (v) => [((mirror ? 1 - v[0] : v[0]) * pageSize + border), v[1] * pageSize + border, v[2]];
               let p0 = mapPt(swVerts[i0]);
               let p1 = mapPt(swVerts[j1]);
               let p2 = mapPt(swVerts[j2]);
@@ -798,11 +804,11 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
               st[18] === expectedSw && st[19] === 0,
               `Expected sw_incidences=${expectedSw}, hw_incidences=0, got sw=${st[18]} hw=${st[19]}`
             );
-            const staging = make(1280 * extent, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+            const staging = make(readbackRowBytes * extent, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
             const enc = device.createCommandEncoder();
             enc.copyTextureToBuffer(
               { texture: atlas, aspect: "depth-only" },
-              { buffer: staging, bytesPerRow: 1280 },
+              { buffer: staging, bytesPerRow: readbackRowBytes },
               [extent, extent]
             );
             device.queue.submit([enc.finish()]);
@@ -812,7 +818,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
             for (let y = 0; y < extent; y++) {
               for (let x = 0; x < extent; x++) {
                 const slot = x < pitch && y < pitch ? 0 : x >= 3 * pitch && y < pitch ? 3 : -1;
-                const actual = depths[y * 320 + x];
+                const actual = depths[y * readbackRowWords + x];
                 if (slot < 0) {
                   check(actual === 0.125, `SW touched untouched atlas slot at ${x},${y}: ${actual}`);
                   continue;
@@ -861,7 +867,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
             const sx = p % 4;
             const sy = Math.floor(p / 4);
             benchAllocWords.set(
-              [p, p, 0x3f800000, 7, 11, (sx * pitch + 4) | ((sy * pitch + 4) << 16), sx, sy],
+              [p, p, 0x3f800000, 7, 11, (sx * pitch + border) | ((sy * pitch + border) << 16), sx, sy],
               4 + p * 8
             );
           }

@@ -15,7 +15,7 @@ const {
   unpackGpuWindParams
 } = await import("../../.test-dist/gpu/GpuInstanceAbi.js");
 const { FoliageWindInput, isWindSnapshotActive } = await import("../../.test-dist/render/foliage/WindState.js");
-const { planGlobalWindStep, writeWindUniformBuffer } = await import("../../.test-dist/render/foliage/GlobalWindField.js");
+const { GlobalWindField, GlobalWindPublicationPendingError, planGlobalWindStep, writeWindUniformBuffer } = await import("../../.test-dist/render/foliage/GlobalWindField.js");
 const {
   WIND_FIELD_FLAG_ACTIVE,
   WIND_FIELD_FLAG_CLEAR_TO_REST,
@@ -164,6 +164,103 @@ test("GlobalWindField transition planner handles idle, first-frame prev==curr, s
   const backToIdle = planGlobalWindStep(committed, wind.snapshot());
   assert.equal(backToIdle.needsDispatch, false);
   assert.equal(backToIdle.flags, 0);
+});
+
+function windTransactionFixture(ready=true) {
+  const device={};
+  const field=new GlobalWindField(device,{});
+  // Mock only GPU resources/encoder boundary; exercise actual encode(),
+  // command publication identity, ordered write and submission callbacks.
+  field.ensureStaticResources=()=>{};
+  field.uniformBuffer={};
+  field.windTexture={};
+  field.prevTexture={};
+  field.updateBindGroup={};
+  field.bindingsValue={uniformBuffer:field.uniformBuffer,texture:field.windTexture,textureView:{},sampler:{}};
+  if(ready)field.pipeline={};
+  else field.preparePipelines=()=>Promise.resolve();
+  return field;
+}
+function windCommandFixture() {
+  const events=[];
+  const observers=[];
+  const command={
+    gpu_encoder:{
+      copyTextureToTexture(){events.push("copy");},
+      beginComputePass(){return {
+        setPipeline(){},setBindGroup(){},dispatchWorkgroups(){events.push("dispatch");},end(){}
+      };}
+    },
+    writeBuffer(_buffer,_offset,data){
+      const words=new Uint32Array(data.slice(0));
+      events.push(["uniform",words[10],words[11]]);
+    },
+    observeSubmission(observer){observers.push(observer);}
+  };
+  return {command,events,observers,finish(kind){for(const observer of observers)observer[kind]();}};
+}
+test("GlobalWindField duplicate views publish identical current/previous wind once, transactionally",()=>{
+  const field=windTransactionFixture();
+  const owner={};
+  const wind=new FoliageWindInput();wind.configure({speed:5,timeSeconds:10});
+  const shot=wind.snapshot();
+  const a=windCommandFixture();
+  assert.equal(field.encode(a.command,shot,owner),shot.maxDisplacement);
+  assert.equal(field.encode(a.command,{...shot,direction:[...shot.direction]},owner),shot.maxDisplacement);
+  assert.deepEqual(a.events,[["uniform",WIND_FIELD_FLAG_ACTIVE|WIND_FIELD_FLAG_FIRST_ACTIVE,1],"dispatch"]);
+  assert.equal(a.observers.length,1);
+  assert.equal(field.publicationFor(a.command).plan.prevTimeSeconds,10);
+  assert.throws(()=>field.encode(a.command,{...shot,timeSeconds:11},owner),
+    e=>e instanceof GlobalWindPublicationPendingError&&e.reason==="conflicting-snapshot");
+  assert.throws(()=>field.encode(a.command,shot,{}),
+    e=>e instanceof GlobalWindPublicationPendingError&&e.reason==="conflicting-scene");
+  assert.throws(()=>field.encode(windCommandFixture().command,shot,owner),
+    e=>e instanceof GlobalWindPublicationPendingError&&e.reason==="unsubmitted-command");
+  a.finish("aborted");
+  assert.equal(field.publicationFor(a.command),null);
+  const b=windCommandFixture();
+  field.encode(b.command,shot,owner);
+  assert.deepEqual(b.events,a.events); // no abort-time global uniform upload/commit
+  b.finish("submitted");
+  const c=windCommandFixture();
+  wind.configure({timeSeconds:11});
+  field.encode(c.command,wind.snapshot(),owner);
+  assert.deepEqual(c.events,[["uniform",WIND_FIELD_FLAG_ACTIVE,2],"copy","dispatch"]);
+  assert.equal(field.publicationFor(c.command).plan.prevTimeSeconds,10);
+  c.finish("submitted");
+});
+test("wind PSO pending cannot publish an active stale texture or flags; distinct scene fields do not alias",()=>{
+  const pending=windTransactionFixture(false);
+  const one=new FoliageWindInput();one.configure({speed:5,timeSeconds:2});
+  const two=new FoliageWindInput();two.configure({speed:9,timeSeconds:7});
+  const a=windCommandFixture();
+  assert.throws(()=>pending.encode(a.command,one.snapshot()),
+    e=>e instanceof GlobalWindPublicationPendingError&&e.reason==="pipeline");
+  assert.deepEqual(a.events,[]);
+  assert.equal(pending.publicationFor(a.command),null);
+  const first=windTransactionFixture();
+  const second=windTransactionFixture();
+  first.encode(a.command,one.snapshot(),{});
+  second.encode(a.command,two.snapshot(),{});
+  assert.notEqual(first.publicationFor(a.command).bindings.uniformBuffer,second.publicationFor(a.command).bindings.uniformBuffer);
+  assert.notEqual(first.publicationFor(a.command).bindings.texture,second.publicationFor(a.command).bindings.texture);
+  assert.equal(first.publicationFor(a.command).plan.prevTimeSeconds,2);
+  assert.equal(second.publicationFor(a.command).plan.prevTimeSeconds,7);
+  assert.equal(a.events.filter(e=>e==="dispatch").length,2);
+  a.finish("submitted");
+});
+test("stationary wind owner submits no dispatch and no recurring uniform copy",()=>{
+  const field=windTransactionFixture();
+  const wind=new FoliageWindInput();
+  const owner={};
+  const a=windCommandFixture();
+  field.encode(a.command,wind.snapshot(),owner);
+  assert.deepEqual(a.events,[["uniform",0,0]]);
+  a.finish("submitted");
+  const b=windCommandFixture();
+  field.encode(b.command,wind.snapshot(),owner);
+  assert.deepEqual(b.events,[]);
+  b.finish("submitted");
 });
 
 test("NativeSurface wind binding budget isolates non-wind bins and enforces 16-texture floor", () => {

@@ -290,6 +290,14 @@ async function hdrToPngDataUrl(hdr) {
 }
 
 export async function runT3ClosedCavityFurnaceGpu() {
+  return runFurnace(false);
+}
+
+export async function runT3OpenCavityFurnaceGpu() {
+  return runFurnace(true);
+}
+
+async function runFurnace(open) {
   const kernels = await evaluationImageKernels();
   const canvas = new OffscreenCanvas(WIDTH, HEIGHT);
   const context = canvas.getContext("webgpu");
@@ -332,7 +340,8 @@ export async function runT3ClosedCavityFurnaceGpu() {
 
   // Build completely sealed 10m x 6m x 10m cavity (0.8m thick walls).
   const scene = new Scene();
-  scene.lights.environment = constantEnvironment([0, 0, 0]);
+  const exterior = open ? 1 : 0;
+  scene.lights.environment = constantEnvironment([exterior, exterior, exterior]);
   scene.physical_environment.setSource("authored");
   scene.physical_environment.setSolarEnabled(false);
 
@@ -354,6 +363,9 @@ export async function runT3ClosedCavityFurnaceGpu() {
     [[5.0, -3.0, -5.0], [5.8, 3.0, 5.0]]    // right
   ];
   wallBoxes.forEach(([min, max], idx) => {
+    // Remove only the wall behind the camera. A unit exterior replaces
+    // unit equilibrium radiance over the opening. Camera masks stay identical.
+    if (open && idx === 3) return;
     const m = boxMesh(boxGeom, wallMat, min, max);
     m.name = `CavityWall_${idx}`;
     m.castShadow = false;
@@ -400,9 +412,11 @@ export async function runT3ClosedCavityFurnaceGpu() {
 
   const masks = buildMasks(camera, spheres, WIDTH, HEIGHT);
 
-  const tick = async (count) => {
+  const viewFrame = () => renderer._defaultViewState?.frameCount ?? 0;
+  const tick = async (count, requireView = false) => {
     for (let k = 0; k < count; k++) {
       const before = renderer.frame_count;
+      const viewBefore = viewFrame();
       for (let i = 0; i < 3000 && renderer.frame_count === before; i++) {
         if (renderer.deviceLost || errors.length) {
           throw new Error(`GPU render error: ${errors.join("; ")}`);
@@ -414,25 +428,35 @@ export async function runT3ClosedCavityFurnaceGpu() {
       }
       assert.ok(renderer.frame_count > before, "frame did not submit");
       await device.queue.onSubmittedWorkDone();
+      if (requireView) {
+        assert.equal(viewFrame(), viewBefore + 1, "preparation submission in qualified furnace window");
+        assert.ok(renderer.globalIlluminationEvidence(scene)?.worldReady, "lost furnace GI owner");
+      }
     }
   };
 
   try {
-    // Wait for World SDF build to settle, then converge multi-bounce SHaRC + ScreenProbes + SSSR
-    // until wall radiance stabilizes (|delta| < 0.002 over 120 frames, max 720 frames) so ablations
-    // have zero convergence-lag confounder.
-    await tick(12);
-    for (let wait = 0; wait < 120; wait++) {
-      const ev = renderer.globalIlluminationEvidence?.(scene);
-      if (ev?.worldSdfReady && (ev?.pendingWorldSdfBuilds ?? 0) === 0) break;
+    // Same eligibility as the 372/345 source diagnostic. Wait for a full
+    // four-phase receiver cycle, independent of measured energy. Preparation
+    // commands advance the global clock without advancing the rendered View.
+    let eligible = 0;
+    const deadline = performance.now() + 120000;
+    while (eligible < 4) {
+      const before = viewFrame();
       await tick(1);
+      const ev = renderer.globalIlluminationEvidence(scene);
+      const world = renderer.globalIlluminationOracleWorldState(scene);
+      const ready = viewFrame() === before + 1 && ev?.worldReady && ev.screens > 0 &&
+        world?.screenProbes?.ready && world.surfaceCache?.ready && ev.buildBacklog === 0;
+      eligible = ready ? eligible + 1 : 0;
+      if (performance.now() >= deadline) throw Error("furnace GI readiness deadline");
     }
-
+    const start = { command: renderer.frame_count, view: viewFrame(),
+      worldUpdates: renderer.globalIlluminationEvidence(scene).worldUpdates };
     const convergenceCurve = [];
-    let prevWall = -1;
     let settledFrames = 0;
     for (const step of [180, 180, 180, 180]) {
-      await tick(step);
+      await tick(step, true);
       settledFrames += step;
       const h = await readHdrRec709(device, latestHdrTex);
       const m = evaluateMode(h, masks, spheres);
@@ -440,15 +464,12 @@ export async function runT3ClosedCavityFurnaceGpu() {
       const sphereMean = m.allSpheres.metrics.meanRatio;
       convergenceCurve.push({
         frames: settledFrames,
+        view: viewFrame(), worldUpdates: renderer.globalIlluminationEvidence(scene).worldUpdates,
         wallMean,
         sphereMean,
         dielectricMean: m.dielectricSpheres.metrics.meanRatio,
         metalMean: m.metalSpheres.metrics.meanRatio
       });
-      if (prevWall >= 0 && Math.abs(wallMean - prevWall) < 0.002) {
-        break;
-      }
-      prevWall = wallMean;
     }
 
     const prodStages = [...(renderer._lastFrameGraph?.program?.stages ?? [])];
@@ -460,6 +481,10 @@ export async function runT3ClosedCavityFurnaceGpu() {
 
     const hdrProd = await readHdrRec709(device, latestHdrTex);
     const production = evaluateMode(hdrProd, masks, spheres);
+    assert.equal(viewFrame() - start.view, settledFrames);
+    assert.equal(production.nonFinitePx, 0);
+    assert.equal(hdrProd.width, WIDTH);
+    assert.equal(hdrProd.height, HEIGHT);
     const previewPngDataUrl = await hdrToPngDataUrl(hdrProd);
 
     // Diagnostic Ablation A: AO OFF (isolates AO x GI/SSSR occlusion after convergence)
@@ -484,9 +509,10 @@ export async function runT3ClosedCavityFurnaceGpu() {
     assert.equal(errors.length, 0, `WebGPU validation errors: ${errors.join("; ")}`);
 
     const summary = {
-      protocol: "t3-closed-cavity-furnace-v1",
+      protocol: open ? "t3-open-cavity-furnace-v2" : "t3-closed-cavity-furnace-v2",
+      start,
       resolution: [WIDTH, HEIGHT],
-      cavityAnalytic: { wallAlbedo: 0.5, wallEmissive: 0.5, expectedRadiance: 1.0, externalEnv: 0.0 },
+      cavityAnalytic: { wallAlbedo: 0.5, wallEmissive: 0.5, expectedRadiance: 1.0, externalEnv: exterior },
       settledFrames,
       convergenceCurve,
       prodStages,
@@ -498,10 +524,11 @@ export async function runT3ClosedCavityFurnaceGpu() {
     };
     console.log("CLOSED_CAVITY_FURNACE_JSON:" + JSON.stringify(summary));
 
+    assert.equal(production.cavityWalls.status, "PASS", "cavity wall energy");
     assert.equal(
       production.allSpheres.status,
       "PASS",
-      `Closed-cavity multi-bounce furnace FAILED under production GI+SSSR+AO: ${JSON.stringify({
+      `Furnace FAILED under production GI+SSSR+AO: ${JSON.stringify({
         metrics: production.allSpheres.metrics,
         cohorts: production.allSpheres.cohorts,
         cavityWalls: production.cavityWalls.metrics

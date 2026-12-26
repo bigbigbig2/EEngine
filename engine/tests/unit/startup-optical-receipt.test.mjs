@@ -56,3 +56,23 @@ test("bootstrap or authorization-free but unencoded frame stays incomplete",()=>
   assert.equal(new StartupOpticalReceipt(s,{}).seal(true,true).complete,true);
 });
 
+
+test("same-command pending physical qualification cannot certify the startup optical product",async()=>{
+  const s=context(),r=new StartupOpticalReceipt(s,{world:["local"],localLights:["surface"]}),w=[{}],l=[{}];
+  r.produce("world",s.command,w,true);r.consume("world","local",s.command,w,true);
+  r.produce("localLights",s.command,l,true);r.consume("localLights","surface",s.command,l,true);
+  r.qualifyGpu("world",s.command,Promise.resolve(true),"geometry missing");
+  r.qualifyGpu("localLights",s.command,Promise.resolve(false),"actual local visibility unresolved");
+  const preliminary=r.seal(true,true);assert.equal(preliminary.complete,true);
+  const final=await r.afterGpu(preliminary);
+  assert.equal(final.complete,false);assert.equal(canCompleteStartupOptical(final,s),false);
+  assert.equal(final.consumed.includes("localLights"),false);assert.equal(final.consumed.includes("world"),true);
+  assert.match(final.reasons.join(" "),/actual local visibility unresolved/);
+});
+test("all actual qualifications resolve on the same receipt, never its replaced session",async()=>{
+  const s=context(),r=new StartupOpticalReceipt(s,{sunShadow:["surface"]}),p=[{}];
+  r.produce("sunShadow",s.command,p,true);r.consume("sunShadow","surface",s.command,p,true);
+  r.qualifyGpu("sunShadow",s.command,Promise.resolve(true),"sun pending");
+  const final=await r.afterGpu(r.seal(true,true));
+  assert.equal(canCompleteStartupOptical(final,s),true);assert.equal(canCompleteStartupOptical(final,{...s,session:{}}),false);
+});

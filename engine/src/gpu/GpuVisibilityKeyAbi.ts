@@ -1,13 +1,14 @@
 import { VIEW_GEOMETRY_WGSL } from "./ViewGeometryAbi.js";
 
-/** Final-pixel ABI5: instance32 + resident descriptor24/original primitive8.
+/** Final-pixel ABI5: instance32 + resident descriptor24/original primitive7 + existing MRT writer bit.
  * Descriptor and instance lifetimes belong to the frozen frame context. */
 export const GPU_VISIBILITY_KEY_ABI_VERSION = 5;
 export const GPU_VISIBILITY_KEY_EMPTY = 0xffffffff;
 export const GPU_VISIBILITY_KEY_INVALID = 0xfffffffe;
 export const GPU_VISIBILITY_KEY_DESCRIPTOR_BITS = 24;
 export const GPU_VISIBILITY_KEY_DESCRIPTOR_MASK = 0x00ffffff;
-export const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_BITS = 8;
+export const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_BITS = 7;
+export const GPU_VISIBILITY_KEY_MRT_BIT = 0x80000000;
 export const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT = 24;
 export const GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE = 127;
 export const GPU_VISIBILITY_KEY_MAX_DESCRIPTOR_SLOT = 0x00fffffe;
@@ -23,7 +24,8 @@ export const GPU_VISIBILITY_KEY_SCHEMA = Object.freeze({
   fields: Object.freeze([
     Object.freeze({ name: "instanceSlot", word: 0, bitOffset: 0, bitCount: 32 }),
     Object.freeze({ name: "descriptorSlot", word: 1, bitOffset: 0, bitCount: 24 }),
-    Object.freeze({ name: "localPrimitive", word: 1, bitOffset: 24, bitCount: 8 })
+    Object.freeze({ name: "localPrimitive", word: 1, bitOffset: 24, bitCount: GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_BITS }),
+    Object.freeze({ name: "mrtWriter", word: 1, bitOffset: 31, bitCount: 1 })
   ]),
   generation: "frozen-frame-context"
 });
@@ -54,10 +56,12 @@ export type VisibilityKeyDecodeResult =
 export function decodeVisibilityKey(key: VisibilityKey): VisibilityKeyDecodeResult {
   if (key[0] === 0xffffffff && key[1] === 0xffffffff) return Object.freeze({ kind: "empty" });
   const descriptorSlot = key[1] & GPU_VISIBILITY_KEY_DESCRIPTOR_MASK,
-    localPrimitive = key[1] >>> 24;
+    // Hardware Native MRT writes existing bit31, independently of primitive identity.
+    localPrimitive = (key[1] >>> 24) & GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE;
   if (
     !key.every((value) => Number.isInteger(value) && value >= 0 && value <= 0xffffffff) ||
     key[0] === 0xffffffff ||
+    (key[0]===GPU_VISIBILITY_KEY_INVALID&&key[1]===GPU_VISIBILITY_KEY_INVALID) ||
     descriptorSlot === 0 ||
     descriptorSlot === 0xffffff ||
     localPrimitive > 127

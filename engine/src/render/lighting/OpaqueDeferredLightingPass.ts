@@ -1,3 +1,4 @@
+import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
 import type { GiReceiverCurrentResources } from "../gi/GiScreenProbes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { OpaqueDeferredLightingDescriptorProfile } from "../../gpu/AppearanceProgramRegistry.js";
@@ -48,8 +49,8 @@ import {
 } from "../../shaders/opaque_deferred_lighting.js";
 import {
   LOCAL_LIGHT_DIRECT_MAX_TOTAL,
-  MEGALIGHTS_V2_DET_BYTES_PER_PIXEL,
-  MEGALIGHTS_V2_HISTORY_BYTES_PER_PIXEL,
+  megaLightsRadianceBufferBytes,
+  megaLightsDetRadianceBufferBytes,
   MEGALIGHTS_V2_PARAMS_BYTES,
   MEGALIGHTS_V2_RAY_END_BIAS_M,
   MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL,
@@ -122,6 +123,7 @@ export interface OpaqueDeferredPrepareDemand {
   readonly hasLocalContactShadows?: boolean;
   /** Whether any active RectAreaLight casts shadows (always routed to MegaLightsV2 VNDF split-lobe). */
   readonly hasShadowedRectAreaLights?: boolean;
+  readonly hasShadowedSpotCoverageRisk?: boolean;
   /** Whether any active RectAreaLight does NOT cast shadows (requires LTC inside MegaLightsV2 DetDirect). */
   readonly hasUnshadowedRectAreaLights?: boolean;
   /** Whether any active punctual (point/spot) local light exists (gates MegaLightsV2 ShadeLitStoch punctual branch). */
@@ -335,6 +337,10 @@ export class OpaqueDeferredLightingPass {
    * devtools capture can re-evaluate the same frame's visibility decomposition. Reused object; `active` is
    * false when the last frame did not run the pass.
    */
+  private readonly directDemandReceipt = {active:false,commandId:null as number|null,frameIndex:-1,
+    hybrid:false,allStoch:false,revertDemandSkip:false,detProducer:false,width:0,height:0,
+    demandOffsetBytes:0,demandWords:0,buffer:null as GPUBuffer|null};
+  get lastDirectDemandReceipt():Readonly<typeof this.directDemandReceipt> {return this.directDemandReceipt;}
   private readonly lastSunShadowInputs: SunShadowProbeInputs = {
     active: false,
     vsmFilter: "stable-pcf",
@@ -499,7 +505,7 @@ export class OpaqueDeferredLightingPass {
     if (this.megaV2HistA === null) {
       return 0;
     }
-    return this.megaV2Size[0] * this.megaV2Size[1] * MEGALIGHTS_V2_HISTORY_BYTES_PER_PIXEL;
+    return this.megaV2Size[0]===0||this.megaV2Size[1]===0?0:2*megaLightsRadianceBufferBytes(this.megaV2Size[0]*this.megaV2Size[1]);
   }
 
   /** Cold diagnostic access to persistent half-res GI and sun-shadow textures (0 B when uncalled). */
@@ -512,6 +518,7 @@ export class OpaqueDeferredLightingPass {
     sunShadowInputs: Readonly<SunShadowProbeInputs>;
     lightingTerms: Readonly<{ buffer: GPUBuffer; extBuffer: GPUBuffer | null; width: number; height: number; frame: number }> | null;
     megaLightsV2RayReq: GPUBuffer | null;
+    directDemand:Readonly<{active:boolean;commandId:number|null;frameIndex:number;hybrid:boolean;allStoch:boolean;revertDemandSkip:boolean;detProducer:boolean;width:number;height:number;demandOffsetBytes:number;demandWords:number;buffer:GPUBuffer|null}>;
   }> {
     const hasUnaliasedCopy = this.auditSunShadowMaskTexture !== null && this.auditSunShadowMaskFrame >= 0;
     return {
@@ -525,7 +532,8 @@ export class OpaqueDeferredLightingPass {
         this.lightingTermsBuffer !== null && this.lightingTermsInfo !== null
           ? { buffer: this.lightingTermsBuffer, extBuffer: this.lightingTermsExtBuffer, ...this.lightingTermsInfo }
           : null,
-      megaLightsV2RayReq: this.megaV2RayReqBuffer
+      megaLightsV2RayReq: this.megaV2RayReqBuffer,
+      directDemand:this.directDemandReceipt
     };
   }
 
@@ -661,6 +669,7 @@ export class OpaqueDeferredLightingPass {
           localLightCount: knownCount,
           hasDirectionalLights: demand?.hasDirectionalLights === true,
           hasShadowedRectAreaLights: hasShadowedRect,
+          hasShadowedSpotCoverageRisk: demand?.hasShadowedSpotCoverageRisk,
           hasLocalShadows,
           hasTransmissiveShadowCasters: hasTransmissive,
           hasIndependentSourceClosures: demand?.hasIndependentSourceClosures,
@@ -1000,7 +1009,8 @@ export class OpaqueDeferredLightingPass {
       };
     }
     this.destroyLocalVsmVisBuffer();
-    const visBytes = Math.max(8, width * height * 8);
+    // Existing two visibility words per pixel plus one packed validity byte per pixel.
+    const visBytes = Math.max(12, width * height * 8 + Math.ceil(width * height / 4) * 4);
     const tileCount = Math.ceil(width / 8) * Math.ceil(height / 8);
     const tileFlagsBytes = Math.max(4, tileCount * 4);
     const penumbraBytes = Math.max(8, tileCount * 8 * 8);
@@ -1008,7 +1018,7 @@ export class OpaqueDeferredLightingPass {
       this.device.createBuffer({
         label: "Opaque deferred/local VSM visibility mask raw",
         size: visBytes,
-        usage: GPUBufferUsage.STORAGE
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       }),
       visBytes,
       "Opaque deferred/local VSM visibility mask raw",
@@ -1019,7 +1029,7 @@ export class OpaqueDeferredLightingPass {
       this.device.createBuffer({
         label: "Opaque deferred/local VSM visibility mask",
         size: visBytes,
-        usage: GPUBufferUsage.STORAGE
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       }),
       visBytes,
       "Opaque deferred/local VSM visibility mask",
@@ -1638,17 +1648,17 @@ export class OpaqueDeferredLightingPass {
     compactSort = true,
     hasAlphaOmm = false,
     priority = PipelineCompilationPriority.Normal,
-    alphaBatch = false
+    alphaBatch = false,withWpo=false,partial=false
   ): Promise<void> {
     if (!this.canUseInlineShadowCwbvh()) {
       return Promise.resolve();
     }
-    const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}/${Number(alphaBatch)}`;
+    const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}/${Number(alphaBatch)}/${Number(withWpo)}/${Number(partial)}`;
     const existing = this.megaLightsV2TracePipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
     }
-    const { layouts, source } = this.buildMegaLightsV2TraceResources(transmissive, compactSort, hasAlphaOmm,alphaBatch);
+    const { layouts, source } = this.buildMegaLightsV2TraceResources(transmissive, compactSort, hasAlphaOmm,alphaBatch,withWpo,partial);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = this.compileComputePipeline(
       `Opaque deferred MegaLightsV2 Cwbvh8Trace/${key}`,
@@ -1968,7 +1978,7 @@ export class OpaqueDeferredLightingPass {
     transmissive: boolean,
     compactSort = true,
     hasAlphaOmm = false,
-    alphaBatch = false
+    alphaBatch = false,withWpo=false,partial=false
   ): {
     readonly layouts: GPUBindGroupLayout[];
     readonly source: string;
@@ -2011,7 +2021,7 @@ export class OpaqueDeferredLightingPass {
           label: "MegaLightsV2/Trace/g1-cwbvh8",
           entries: [
             read(0),
-            read(1),
+            partial?rw(1):read(1),
             read(2),
             read(3),
             read(4),
@@ -2020,11 +2030,12 @@ export class OpaqueDeferredLightingPass {
             read(7),
             read(8),
             uniform(9),
-            read(10)
+            read(10),
+            ...(withWpo?[uniform(11),...foliageWindConsumerLayoutEntries(12,13,14,COMPUTE)]:[])
           ]
         })
       ],
-      source: megaLightsV2Cwbvh8TraceWgsl(transmissive, compactSort, hasAlphaOmm,alphaBatch)
+      source: megaLightsV2Cwbvh8TraceWgsl(transmissive, compactSort, hasAlphaOmm,alphaBatch,withWpo,partial)
     };
   }
 
@@ -2062,7 +2073,8 @@ export class OpaqueDeferredLightingPass {
           uniform(5),
           rw(6),
           read(7),
-          uniform(8)
+          uniform(8),
+          read(9)
         ]
       : [
           uniform(0),
@@ -2075,7 +2087,8 @@ export class OpaqueDeferredLightingPass {
           read(7),
           rw(8),
           read(9),
-          uniform(10)
+          uniform(10),
+          read(11)
         ];
     return {
       layouts: [
@@ -2204,9 +2217,9 @@ export class OpaqueDeferredLightingPass {
     transmissive: boolean,
     compactSort = true,
     hasAlphaOmm = false,
-    alphaBatch = false
+    alphaBatch = false,withWpo=false,partial=false
   ): LocalPipelineEntry | null {
-    const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}/${Number(alphaBatch)}`;
+    const key = `${Number(transmissive)}/${Number(compactSort)}/${Number(hasAlphaOmm)}/${Number(alphaBatch)}/${Number(withWpo)}/${Number(partial)}`;
     const existing = this.megaLightsV2TracePipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -2215,7 +2228,7 @@ export class OpaqueDeferredLightingPass {
       transmissive,
       compactSort,
       hasAlphaOmm,
-      PipelineCompilationPriority.Material,alphaBatch
+      PipelineCompilationPriority.Material,alphaBatch,withWpo,partial
     ).catch(() => undefined);
     return null;
   }
@@ -2284,7 +2297,7 @@ export class OpaqueDeferredLightingPass {
       this.megaV2Compact !== compactSort
     ) {
       this.destroyMegaLightsV2History();
-      const histBufBytes = Math.max(8, width * height * 8);
+      const histBufBytes = megaLightsRadianceBufferBytes(width*height);
       const mk = (label: string, category: AccountedResourceCategory) =>
         this.trackBuffer(
           this.device.createBuffer({
@@ -2318,12 +2331,12 @@ export class OpaqueDeferredLightingPass {
         "MegaLightsV2",
         "work-cache"
       );
-      const detBytes = Math.max(8, width * height * MEGALIGHTS_V2_DET_BYTES_PER_PIXEL);
+      const detBytes = megaLightsDetRadianceBufferBytes(width*height);
       this.megaV2DetBuffer = this.trackBuffer(
         this.device.createBuffer({
-          label: "MegaLightsV2/det direct carry (transient 8 B/px)",
+          label: "MegaLightsV2/det direct carry (radiance + demand tail)",
           size: detBytes,
-          usage: GPUBufferUsage.STORAGE
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
         }),
         detBytes,
         "MegaLightsV2/det direct carry (transient 8 B/px)",
@@ -2937,7 +2950,8 @@ export class OpaqueDeferredLightingPass {
             texture(5, "uint"),
             uniform(6),
             read(OPAQUE_DEFERRED_REFL_SECONDARY_BINDING),
-            texture(19, "uint")
+            texture(19, "uint"),
+            read(20)
           ]
         : []),
       texture(7, "unfilterable-float"),
@@ -3294,6 +3308,7 @@ export class OpaqueDeferredLightingPass {
       readonly hasActiveLocalShadows?: boolean;
       readonly hasActiveLocalContactShadows?: boolean;
       readonly hasShadowedRectAreaLights?: boolean;
+      readonly hasShadowedSpotCoverageRisk?: boolean;
       readonly hasUnshadowedRectAreaLights?: boolean;
       readonly hasPunctualLocalLights?: boolean;
       readonly hasIndependentSourceClosures?: boolean;
@@ -3335,6 +3350,7 @@ export class OpaqueDeferredLightingPass {
   ): OpaqueDeferredWaveSpillContext | null {
     // A failed/partial encode must not advertise the preceding capture.
     this.lightingTermsInfo = null;
+    this.directDemandReceipt.active=false;this.directDemandReceipt.buffer=null;this.directDemandReceipt.detProducer=false;
     const groupsX = Math.ceil(frame.width / 8);
     const groupsY = Math.ceil(frame.height / 8);
     const depthView = createNativeTextureView(frame.depth);
@@ -3395,6 +3411,7 @@ export class OpaqueDeferredLightingPass {
         localLightCount: admitted,
         hasDirectionalLights: frame.hasDirectionalLights === true,
         hasShadowedRectAreaLights: hasShadowedRect,
+        hasShadowedSpotCoverageRisk: frame.hasShadowedSpotCoverageRisk,
         hasLocalShadows: localShadows,
         hasTransmissiveShadowCasters: transmissiveLocal,
         hasIndependentSourceClosures: frame.hasIndependentSourceClosures,
@@ -3446,10 +3463,11 @@ export class OpaqueDeferredLightingPass {
         const alphaSource=cwbvhReady && frame.shadowQuery!.hasAlphaTestedShadowCasters && this.device.limits.maxStorageBuffersPerShaderStage>=16
           ? frame.shadowQuery!.resolveInlineShadowAlpha(frame.command!,alphaDomain):null;
         const alphaResolve=alphaSource!==null?this.getReadyMegaLightsAlphaResolve(compactSort):null;
-        const exactTrace=alphaResolve!==null?this.getReadyMegaLightsV2TraceOrKickAsync(transmissive,compactSort,hasAlphaOmm,true):null;
+        const queryWpo=cwbvhReady&&frame.shadowQuery!.hasWindGeometry,queryPartial=cwbvhReady&&frame.shadowQuery!.hasMissingSubtrees;
+        const exactTrace=alphaResolve!==null?this.getReadyMegaLightsV2TraceOrKickAsync(transmissive,compactSort,hasAlphaOmm,true,queryWpo,queryPartial):null;
         const useExactAlpha=alphaSource!==null&&alphaResolve!==null&&exactTrace!==null;
         const compiledTrace = useExactAlpha ? exactTrace : cwbvhReady
-          ? this.getReadyMegaLightsV2TraceOrKickAsync(transmissive, compactSort, hasAlphaOmm)
+          ? this.getReadyMegaLightsV2TraceOrKickAsync(transmissive, compactSort, hasAlphaOmm,false,queryWpo,queryPartial)
           : null;
         const shadeLitLocalVsm = localShadows && !transmissive && allStochastic && compactSort;
         const compiledLocalVsmStoch = shadeLitLocalVsm ? this.getReadyMegaLightsV2LocalVsmStochOrKickAsync() : null;
@@ -3565,6 +3583,8 @@ export class OpaqueDeferredLightingPass {
               : !cameraStatic
                 ? 0.14
                 : adaptiveStaticAlpha;
+          const revertDemandSkip=captureAmortizationOff("revert.transport-direct-demand-skip");
+          const encodedFrame=(frame.frameIndex??this.megaV2FrameCounter)>>>0;
           const packed = packMegaLightsV2Params(
             {
               rayEndBiasM: MEGALIGHTS_V2_RAY_END_BIAS_M,
@@ -3573,7 +3593,7 @@ export class OpaqueDeferredLightingPass {
               historyAlpha,
               preExposure,
               prevPreExposure,
-              frameIndex: (frame.frameIndex ?? this.megaV2FrameCounter) >>> 0,
+              frameIndex:encodedFrame,
               cwbvhActive: runTrace,
               localVsmActive: localShadows && !(transmissive && runTrace),
               temporalValid: !resetHistory,
@@ -3585,6 +3605,7 @@ export class OpaqueDeferredLightingPass {
               compactSort,
               lightsMoved: dynamicLightsOrCasters,
               revertM2fLocal: captureAmortizationOff("revert.m2f-megalights-local"),
+              revertDemandSkip,
               admittedLightCount: admitted,
               jitterDeltaPx
             },
@@ -3853,7 +3874,8 @@ export class OpaqueDeferredLightingPass {
                 { binding: 5, resource: { buffer: paramsBuf } },
                 { binding: 6, resource: { buffer: hist.prevHistBuffer } },
                 { binding: 7, resource: { buffer: hist.rayReqBuffer } },
-                { binding: 8, resource: shadingViewEntry.resource }
+                { binding: 8, resource: shadingViewEntry.resource },
+                { binding: 9, resource:{buffer:hist.detBuffer} }
               ]
             });
             reblurPass.setPipeline(compiledTemporalInPlace!.pipeline!);
@@ -3873,7 +3895,8 @@ export class OpaqueDeferredLightingPass {
                 { binding: 7, resource: { buffer: hist.prevHistBuffer } },
                 { binding: 8, resource: { buffer: hist.currHistBuffer } },
                 { binding: 9, resource: { buffer: hist.rayReqBuffer } },
-                { binding: 10, resource: shadingViewEntry.resource }
+                { binding: 10, resource: shadingViewEntry.resource },
+                { binding: 11, resource:{buffer:hist.detBuffer} }
               ]
             });
             reblurPass.setPipeline(compiledTemporalPingPong.pipeline!);
@@ -3900,6 +3923,12 @@ export class OpaqueDeferredLightingPass {
           reblurPass.setBindGroup(0, reblurG0);
           reblurPass.dispatchWorkgroups(Math.ceil(frame.width / 16), Math.ceil(frame.height / 16));
           reblurPass.end();
+          const demandReceipt=this.directDemandReceipt;
+          demandReceipt.active=true;demandReceipt.commandId=frame.command?.id??null;demandReceipt.frameIndex=encodedFrame;
+          demandReceipt.hybrid=hasDetWork&&!allStochastic;demandReceipt.allStoch=allStochastic;demandReceipt.revertDemandSkip=revertDemandSkip;
+          demandReceipt.detProducer=hasDetWork&&compiledDetDirect!==null;demandReceipt.width=frame.width;demandReceipt.height=frame.height;
+          demandReceipt.demandOffsetBytes=megaLightsRadianceBufferBytes(frame.width*frame.height);
+          demandReceipt.demandWords=Math.ceil(frame.width*frame.height/32);demandReceipt.buffer=hist.detBuffer;
 
           if (gpuPreExpBuf !== null && prevPreExpBuf !== null) {
             encoder.copyBufferToBuffer(gpuPreExpBuf, 0, prevPreExpBuf, 0, 4);
@@ -3957,6 +3986,10 @@ export class OpaqueDeferredLightingPass {
             : null;
           if (visRes !== null) {
             this.device.queue.writeBuffer(visRes.indirectBuffer, 0, LOCAL_VSM_MASK_INDIRECT_RESET);
+            const tailOffset=frame.width*frame.height*8;
+            const tailBytes=Math.ceil(frame.width*frame.height/4)*4;
+            encoder.clearBuffer(visRes.visBuffer,tailOffset,tailBytes);
+            encoder.clearBuffer(visRes.visOutBuffer,tailOffset,tailBytes);
           }
           const extRes = canRunFast ? this.ensureLocalExtResources(frame.width, frame.height) : null;
           if (extRes !== null) {
@@ -4040,10 +4073,9 @@ export class OpaqueDeferredLightingPass {
                 this.ensureLocalVsmCompareEntry()
               ]
             });
-            pass.setPipeline(compiledLocalVsmMask.refine.pipeline!);
-            pass.setBindGroup(0, refineG0);
-            pass.setBindGroup(1, refineG1);
-            pass.dispatchWorkgroupsIndirect(visRes.indirectBuffer, 0);
+            // Classify now evaluates the complete qualified filter for each actual receiver.
+            // Replaying the same filter again in edge tiles cannot add qualification or signal.
+            void refineG0; void refineG1;
 
             const denoiseG0 = this.bindGroups.create(this.device, {
               layout: compiledLocalVsmMask.denoise.layouts[0]!,
@@ -4457,6 +4489,7 @@ export class OpaqueDeferredLightingPass {
         { binding: 5, resource: createNativeTextureView(refl.radiance) },
         { binding: 6, resource: { buffer: paramsBuf } },
         { binding: 19, resource: frame.deferredGbuf.reflectionLobesView },
+        { binding:20,resource:{buffer:refl.statistics} },
         {
           binding: OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
           resource: { buffer: refl.secondaryBase }

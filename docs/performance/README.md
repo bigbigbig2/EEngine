@@ -65,8 +65,11 @@ eta = T_floor / T_measured  （同设备、同样本、同定义；未知量只�
 
 ### R0–R2 回归复核证据
 
+- 本轮审计没有把旧阶段的 PASS 当作当前资格。复核基点为 `96cc09a4a`，本机独立审计报告位于 `.local/validation/R0-R2-independent-audit.md`，未重新启动 GPU 或修改生产代码。
 - R0.21 CPU 工具口径已核对：原入口的 158 项共享不存在 ID 可 PASS，根因是未读原件。修复后覆盖索引和原件分别绑定 SHA-256；native ledger/parity 原件核当前 HEAD、dirtyHash、case/threshold/source-map/tools 身份，从 metrics 重放 verdict/decision、完整请求集和事件子记录，原始报告与必需附件交叉核对。采集前 receipt 已接入 compare producer，旧 metrics 不重签当前身份；旧 raw-only ledger 保持 PENDING，尚不支持的 scene/capability 原件明确 UNCOVERED，required 仍为 158。
 - R0.21 可复核 CPU 收据在 `.local/validation/R0.21/controls/summary.json`：32 项控制（单项和多事件正控各一，其余为负控），包括同长篡改、删除失败帧、错 scene/event/frame/producer/consumer、head/dirtyHash/protocol、缺原件/附件/子记录、unexpected、自报 PASS 与原件 FAIL 冲突。另验证旧 ledger 数值重放及 CLI 有效子集不能签全产品。点名测试为 `diagnostics-gate.test.mjs` 20/20、`diagnostics-evidence-set.test.mjs` 13/13；未采新 GPU 数据，不签视觉、性能或阶段通过。提前写入的 R0.22/R0.25 候选已撤出工作树并保存为 `.local/validation/R0.21/deferred-candidates.patch`，不计本卡成果。
+- 已核对的确定性风险包括玻璃首帧 Alpha 续批依赖历史回读、玻璃分类列表上限、稀疏闭包早于 SSSR 消费、副瓣抢槽改变算法、生产内联阴影栈耗尽缺少 unresolved、VSM 缺页审计未覆盖真实 tap、太阳证书混合 tile 漏测、R2 大网格间接列表只按 x 增长，以及 `GiLightGrid`/`ambient_fill`/`refl_hit_light` 的参与域差异。各项的生产路径、负控和止损写入返工 Runbook。
+- 在 R0.21–R2.19 完成前，`MASTER` 不得把 R3.01 置为 IN_PROGRESS。原阶段收据继续保留为归因材料，重新签发必须使用当前源码、当前 dirty identity、实际生产消费者和未插桩主成本。
 
 | Task / 输入身份 | 命令与原始收据 | 影响域、同条件差额、视觉结论、未覆盖 |
 |---|---|---|

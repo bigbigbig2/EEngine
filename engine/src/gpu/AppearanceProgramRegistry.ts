@@ -81,11 +81,17 @@ export interface AppearanceRenderLease {
       pipelines: readonly [GPURenderPipeline, GPURenderPipeline];
     }>
   >;
+  /** Only the complete Native publication may promote a ready immutable PSO
+   * pair to the bounded reusable cache. Aborted/failed candidates never do. */
+  markPublished():void;
   release(): void;
 }
 interface RenderEntry {
   readonly ready: AppearanceRenderLease["ready"];
   refs: number;
+  age:number;
+  state:"compiling"|"ready"|"failed";
+  published:boolean;
 }
 
 export interface AppearanceProgramBudget {
@@ -254,7 +260,15 @@ export class AppearanceProgramRegistry {
     let entry = this.renderEntries.get(key);
     if (!entry) {
       if (this.renderEntries.size >= (this.budget.maxRenderPrograms ?? this.budget.maxPrograms)) {
-        const victim = [...this.renderEntries].find(([, value]) => value.refs === 0);
+        // A live publication or an in-flight candidate is never evicted.
+        // Only previously committed, successful immutable PSO pairs can be
+        // dormant LRU entries; no material binding/data lease is retained.
+        let victim:readonly [string,RenderEntry]|undefined;
+        for(const pair of this.renderEntries){
+          const value=pair[1];
+          if(value.refs===0&&value.state==="ready"&&value.published&&
+            (victim===undefined||value.age<victim[1].age))victim=pair;
+        }
         if (!victim) {
           throw new RangeError("Appearance render program capacity exhausted before publication");
         }
@@ -319,25 +333,37 @@ export class AppearanceProgramRegistry {
           priority: PipelineCompilationPriority.Material
         }
       );
-      void ready.catch(() => undefined);
-      entry = { ready, refs: 0 };
+      entry = { ready, refs: 0,age:++this.age,state:"compiling",published:false };
       this.renderEntries.set(key, entry);
+      const candidate=entry;
+      void ready.then(
+        ()=>{candidate.state="ready";},
+        ()=>{candidate.state="failed";if(this.renderEntries.get(key)===candidate)this.renderEntries.delete(key);}
+      );
     }
     const owned = entry;
     owned.refs++;
+    owned.age=++this.age;
     let released = false;
     return Object.freeze({
       key,
       ready: owned.ready,
+      markPublished:()=>{
+        if(released||owned.state!=="ready"||this.failure!==null||this.renderEntries.get(key)!==owned)
+          throw new Error("Only a successful live appearance render lease may publish");
+        owned.published=true;
+        owned.age=++this.age;
+      },
       release: () => {
         if (!released) {
           released = true;
           owned.refs--;
-          // No render cache retains failed/retired candidates. Active publications
-          // pin their pair; already encoded draws retain their own GPU references.
-          if (owned.refs === 0 && this.renderEntries.get(key) === owned) {
-            this.renderEntries.delete(key);
-          }
+          owned.age=++this.age;
+          // Retain only a complete, actually published immutable pipeline
+          // pair. A cancelled uncommitted candidate or failed compile is
+          // removed immediately; no old material resources survive.
+          if (owned.refs === 0 && this.renderEntries.get(key) === owned &&
+            !(owned.state==="ready"&&owned.published))this.renderEntries.delete(key);
         }
       }
     });

@@ -59,6 +59,7 @@ export interface NativePacketForwardFragment {
   readonly voidOutput?: boolean;
   readonly needsWorldPosition?: boolean;
   readonly needsNormal?: boolean;
+  readonly needsPrimitive?: boolean;
   readonly needsTangent?: boolean;
   readonly sourceBoundary?:boolean;
 }
@@ -94,7 +95,7 @@ export function nativePacketVisibilityShader(
   const windEnabled = wind && vertexSpace === "instance" && forward === undefined;
   const needsColdInstances = windEnabled || hashed;
   const indexedMrt = outputMode === "depth-id" && (capabilities.indexedMrt ?? false);
-  const needsPrimitive = !forward;
+  const needsPrimitive = !forward || forward.needsPrimitive === true;
   const usePrimitiveIndex = needsPrimitive && !indexedMrt && (capabilities.primitiveIndex ?? false);
   const useFirstInstance = indexedMrt || (capabilities.indirectFirstInstance ?? true);
   const useImmediateRoute = !useFirstInstance && (capabilities.immediateData ?? false) && !forward;
@@ -868,7 +869,7 @@ ${
     ? `@group(1) @binding(${NATIVE_MRT_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;
 @group(1) @binding(${NATIVE_MRT_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
 ${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL}
-${sssrLobeWriterWgsl(1, SSSR_LOBE_FRAGMENT_BINDING)}`
+${sssrLobeWriterWgsl(1, SSSR_LOBE_FRAGMENT_BINDING,mrtClass.reflectionF90===true)}`
     : ""
 }
 @group(2) @binding(0) var<storage, read> native_constants: array<u32>;
@@ -1086,6 +1087,7 @@ fn native_visibility_fragment(
     mix(vec3f(f0 * f0), base, metallic) * spec_color * spec_weight,
     revert_m1_khr_spec
   );
+  let base_f90=select(mix(spec_weight,1.0,metallic),1.0,spec_weight==0.0 && metallic==0.0 && clamp(${scalar("thinFilmWeight", "0.0")},0.0,1.0)>0.0);
   let eff_roughness = raw_roughness_aa;
   let receives_shadow = (fragment.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
   let deferred_motion_ok = (fragment.flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u && entry.value_revision != 0u;
@@ -1096,6 +1098,7 @@ fn native_visibility_fragment(
     pixel,
     base_diffuse,
     eff_specular_f0,
+    base_f90,
     eff_roughness,
     eff_occlusion,
     mapped_normal,
@@ -1109,7 +1112,7 @@ fn native_visibility_fragment(
       : `var material: StandardMaterial;
   material.diffuse = base_diffuse;
   material.occlusion = eff_occlusion;
-  material.specularF90 = 1.0;
+  material.specularF90 = base_f90;
   material.energyCompensation = vec3f(1.0);
   ${
     isExtendedSparse
@@ -1258,13 +1261,14 @@ fn native_visibility_fragment(
     select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u)
   );
   // Constant EON is published from the actual final Visibility winner by the tile compute pass.
-  publish_reflection_lobes(pixel, packed.slab1, packed.slab2);
-  closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2);
+  publish_reflection_lobes(pixel, packed.slab1, packed.slab2${mrtClass.reflectionF90?",material.specularF90":""});
+  closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2,packed.f90_tail);
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
       : `let packed = deferred_pack_mrt_fast_coat(
     pixel,
     material.diffuse,
     material.specularF0,
+    material.specularF90,
     material.roughness,
     material.occlusion,
     mapped_normal,
@@ -1316,7 +1320,7 @@ fn native_visibility_fragment(
       ? [
           { binding: NATIVE_MRT_CLOSURE_POOL_BINDING, visibility: 2, buffer: { type: "storage" as const } },
           { binding: NATIVE_MRT_CLOSURE_CTRL_BINDING, visibility: 2, buffer: { type: "storage" as const } },
-          sssrLobeStorageLayout(SSSR_LOBE_FRAGMENT_BINDING, 2)
+          sssrLobeStorageLayout(SSSR_LOBE_FRAGMENT_BINDING, 2,mrtClass.reflectionF90===true)
         ]
       : [])
   ];

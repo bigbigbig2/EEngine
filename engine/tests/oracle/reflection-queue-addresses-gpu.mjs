@@ -1,6 +1,6 @@
 import {
   REFL_HITLIGHT_CHUNK_SIZE, REFL_CHUNK64_ARGS_OFFSET,
-  REFL_CHUNK32_ARGS_OFFSET, REFL_COMPACT_ARGS_OFFSET,
+  REFL_CHUNK32_ARGS_OFFSET, REFL_COMPACT_ARGS_OFFSET, reflectionAlphaGateArgsOffset,
   SSSR_COUNT_BYTES, SSSR_INDIRECT_ARGS_BYTES, SSSR_UNIFORM_BYTES, SSSR_INDIRECT_LAYOUT_WGSL
 } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { REFL_CHUNK_AND_QUEUE_WGSL, reflCwbvhDirectEvalWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
@@ -157,8 +157,10 @@ export async function runReflectionQueueAddressesGpu(device) {
       GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
     const mode = make(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const result = make(resultBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
-    const read = make(SSSR_INDIRECT_ARGS_BYTES + resultBytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
-    const prepGroup = bind(prepare, [frame, counts, args]);
+    const gateBytes=reflectionAlphaGateArgsOffset(74,74);
+    const gates=make(gateBytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST);
+    const read = make(SSSR_INDIRECT_ARGS_BYTES + resultBytes+gateBytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+    const prepGroup = bind(prepare, [frame, counts, args,gates]);
     const consumeGroup = bind(consume, [args, mode, result]);
     const poison = 0xdeadbeef;
     const totals = [];
@@ -172,6 +174,7 @@ export async function runReflectionQueueAddressesGpu(device) {
       device.queue.writeBuffer(frame, 0, frameWords);
       device.queue.writeBuffer(counts, 0, new Uint32Array([0, count, 0]));
       device.queue.writeBuffer(args, 0, new Uint32Array(SSSR_INDIRECT_ARGS_BYTES / 4).fill(poison));
+      device.queue.writeBuffer(gates,0,new Uint32Array(gateBytes/4).fill(poison));
       device.queue.writeBuffer(mode, 0, new Uint32Array([chunk, 0, 0, 0]));
       device.queue.writeBuffer(result, 0, new Uint32Array(resultBytes / 4).fill(poison));
       const encoder = device.createCommandEncoder();
@@ -185,6 +188,7 @@ export async function runReflectionQueueAddressesGpu(device) {
       pass.end();
       encoder.copyBufferToBuffer(args, 0, read, 0, SSSR_INDIRECT_ARGS_BYTES);
       encoder.copyBufferToBuffer(result, 0, read, SSSR_INDIRECT_ARGS_BYTES, resultBytes);
+      encoder.copyBufferToBuffer(gates,0,read,SSSR_INDIRECT_ARGS_BYTES+resultBytes,gateBytes);
       device.queue.submit([encoder.finish()]);
       await read.mapAsync(GPUMapMode.READ);
       const words = new Uint32Array(read.getMappedRange());
@@ -193,6 +197,8 @@ export async function runReflectionQueueAddressesGpu(device) {
       };
       for (let batch = 0; batch < Math.ceil(capacity / chunkSize); batch++) {
         const size = Math.min(chunkSize, Math.max(0, count - batch * chunkSize));
+        const gateIndex=(SSSR_INDIRECT_ARGS_BYTES+resultBytes+reflectionAlphaGateArgsOffset(74,batch))/4;
+        [Number(size>0),1,1,size].forEach((value,lane)=>expect(gateIndex+lane,value));
         for (const [offset, groups] of [[REFL_CHUNK64_ARGS_OFFSET, Math.ceil(size / 64)],
           [REFL_CHUNK32_ARGS_OFFSET, Math.ceil(size / 32)]]) {
           const index = offset / 4 + batch * 4;

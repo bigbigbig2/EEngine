@@ -1,8 +1,9 @@
 /** Startup-only, frame-local evidence. A requested optical domain is not
  * complete because a pipeline/owner exists: its actual encoded product must
  * reach every required consumer in this command with the same handles.
- * No GPU bindings, additional submit, readback, or persistent history. */
-export type OpticalDomain = "world" | "gi" | "reflection" | "clouds" | "fog" | "sunShadow" | "localLights" | "glass";
+ * Ordinary frames allocate nothing. Startup may attach a small physical
+ * qualification to the existing submission fence; no additional submit. */
+export type OpticalDomain = "world" | "gi" | "reflection" | "clouds" | "fog" | "sunShadow" | "localLights" | "glass" | "transparency" | "separate";
 
 export type OpticalIdentity = readonly (object | number | string)[];
 export type OpticalFrameScope = Readonly<{
@@ -42,6 +43,7 @@ export class StartupOpticalReceipt {
   private sealed = false;
   private sharedShadowQualified = false;
   private readonly errors: string[] = [];
+  private readonly gpuQualifications:{domain:OpticalDomain,qualified:Promise<boolean>,reason:string}[]=[];
 
   constructor(scope: OpticalFrameScope, demand: OpticalDemands) {
     this.scope = Object.freeze({ ...scope });
@@ -94,6 +96,25 @@ export class StartupOpticalReceipt {
       return;
     }
     entry.consumed.set(consumer, { identity: [...identity], valid: valid && identity.length !== 0, reason });
+  }
+
+  qualifyGpu(domain:OpticalDomain,command:object,qualified:Promise<boolean>,reason:string):void {
+    if(!this.wants(domain)||this.sealed)return;
+    if(command!==this.scope.command){this.errors.push(domain+": wrong qualification command");return;}
+    this.gpuQualifications.push({domain,qualified,reason});
+  }
+
+  get hasGpuQualifications():boolean{return this.gpuQualifications.length!==0;}
+
+  async afterGpu(verdict:OpticalFrameVerdict):Promise<OpticalFrameVerdict>{
+    if(verdict.scope!==this.scope||!this.sealed)throw new Error("Wrong startup optical verdict");
+    if(!verdict.complete||this.gpuQualifications.length===0)return verdict;
+    const results=await Promise.all(this.gpuQualifications.map(async x=>({x,ok:await x.qualified.catch(()=>false)})));
+    const failed=results.filter(y=>!y.ok);
+    if(!failed.length)return verdict;
+    const domains=new Set(failed.map(y=>y.x.domain));
+    return Object.freeze({...verdict,complete:false,reasons:Object.freeze([...verdict.reasons,...failed.map(y=>y.x.domain+": "+y.x.reason)]),
+      produced:Object.freeze(verdict.produced.filter(d=>!domains.has(d))),consumed:Object.freeze(verdict.consumed.filter(d=>!domains.has(d)))});
   }
 
   seal(baseMaterialReady: boolean, graphEncoded: boolean): OpticalFrameVerdict {

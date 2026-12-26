@@ -12,7 +12,7 @@ import {TransparencyMode,DrawSide} from "../../.test-dist/material/enums.js";
 import {HybridReflectionsRuntime} from "../../.test-dist/render/reflections/HybridReflectionsRuntime.js";
 import {REFL_CHUNK64_ARGS_OFFSET} from "../../.test-dist/render/reflections/SssrAbi.js";
 import {authoredTexture,evaluationImageKernels,releaseFixtureTexture} from "./texture-fixture.mjs";
-const W=128,H=96;
+
 const check=(v,msg)=>{if(!v)throw new Error(msg);};
 function plane(id,halfW,halfH) {
   return new Geometry({sourceId:id,indices:new Uint16Array([0,2,1,0,3,2]),attributes:[
@@ -21,21 +21,30 @@ function plane(id,halfW,halfH) {
     {semantic:"uv0",data:new Float32Array([0,0,1,0,1,1,0,1]),componentCount:2}
   ]});
 }
-async function readRegion(device,texture) {
+async function readRegion(device,texture,W,H) {
   const pitch=Math.ceil(W*4/256)*256;
   const buffer=device.createBuffer({size:pitch*H,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
   const enc=device.createCommandEncoder();enc.copyTextureToBuffer({texture},{buffer,bytesPerRow:pitch,rowsPerImage:H},[W,H]);
   device.queue.submit([enc.finish()]);await buffer.mapAsync(GPUMapMode.READ);const bytes=new Uint8Array(buffer.getMappedRange());
-  const roi=(cx)=>{let r=0,g=0,b=0,n=0;for(let y=40;y<56;y++)for(let x=cx-8;x<cx+8;x++){
+  const roi=(cx)=>{let r=0,g=0,b=0,n=0;for(let y=Math.floor(H/2)-8;y<Math.floor(H/2)+8;y++)for(let x=cx-8;x<cx+8;x++){
     const i=y*pitch+x*4;r+=bytes[i]/255;g+=bytes[i+1]/255;b+=bytes[i+2]/255;n++;
   }return {r:r/n,g:g/n,b:b/n};};
-  const res={left:roi(32),right:roi(96)};buffer.unmap();buffer.destroy();return res;
+  const res={left:roi(Math.floor(W/4)),right:roi(Math.floor(W*3/4))};buffer.unmap();buffer.destroy();return res;
 }
-export async function runR214ReflectionAlphaGpu() {
+export async function runR214ReflectionAlphaGpu() { return runReflectionAlpha(false); }
+export async function runReflectionAlphaGateGpu() { return runReflectionAlpha(true); }
+async function runReflectionAlpha(gateTest) {
+  const W=gateTest?192:128,H=gateTest?128:96;
   const renderer=new Renderer({imageTextureKernels:await evaluationImageKernels(),enableVsm:true,enablePhysicalEnvironment:true,
     autoExposure:false,fixedExposure:1,globalIllumination:{enabled:false},ambientOcclusion:{enabled:false}});
   const errors=[];let target=null,alphaTex=null,capture=null;
   const original=HybridReflectionsRuntime.prototype.encode;
+  const originalPrepare=HybridReflectionsRuntime.prototype.prepare;
+  const trials=[];let mode=null;
+  if(gateTest)HybridReflectionsRuntime.prototype.prepare=function(input){
+    if(mode!==null){this.submittedPhase=23;this.gateEmptyAlphaWaves=mode;}
+    return originalPrepare.call(this,input);
+  };
   try {
     await renderer.initialize({context:new OffscreenCanvas(W,H).getContext("webgpu")});
     const device=renderer.device;device.addEventListener("uncapturederror",e=>errors.push(e.error.message));
@@ -57,6 +66,8 @@ export async function runR214ReflectionAlphaGpu() {
     const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
     HybridReflectionsRuntime.prototype.encode=function(enc){
       const origBegin=enc.beginComputePass.bind(enc);const set=this.pending?.set;
+      const runtime=this;
+      if(gateTest&&capture)capture.runtime=runtime;
       enc.beginComputePass=(desc)=>{
         if(capture&&set&&desc?.label==="Refl/ShadeWorld"&&!capture.copied){
           const size=set.hlChunkCap*192;
@@ -64,6 +75,18 @@ export async function runR214ReflectionAlphaGpu() {
           capture.cap=set.hlChunkCap;capture.copied=true;
           enc.copyBufferToBuffer(set.hitWorkBuf,0,capture.data,0,size);
           enc.copyBufferToBuffer(set.args,REFL_CHUNK64_ARGS_OFFSET,capture.data,size,16);
+        }
+        if(gateTest&&mode!==null&&capture&&set&&desc?.label==="Refl/Denoise"&&!capture.gateData){
+          const world=renderer.worldStates.get(scene)?.worldQuery;
+          const alpha=world?.inlineAlphaBatch?.args;
+          check(alpha,"actual inline alpha batch absent");
+          const rawBytes=set.capacity.tracePixels*8,chunkBytes=set.capacity.ordinaryChunks*16;
+          capture.gateData=device.createBuffer({size:rawBytes+chunkBytes+48,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+          capture.rawWords=rawBytes/4;capture.chunkCount=set.capacity.ordinaryChunks;
+          enc.copyBufferToBuffer(set.rawAndAux,0,capture.gateData,0,rawBytes);
+          enc.copyBufferToBuffer(set.args,REFL_CHUNK64_ARGS_OFFSET,capture.gateData,rawBytes,chunkBytes);
+          enc.copyBufferToBuffer(alpha,0,capture.gateData,rawBytes+chunkBytes,48);
+          capture.runtime=runtime;
         }
         return origBegin(desc);
       };
@@ -73,14 +96,14 @@ export async function runR214ReflectionAlphaGpu() {
     let last=null;
     const deadline=performance.now()+70000;
     while(performance.now()<deadline){
-      const serial=renderer.frame_count;capture={copied:false,data:null,cap:0};
+      const serial=renderer.frame_count;capture={copied:false,data:null,cap:0,gateData:null};
       while(renderer.frame_count===serial){
         renderer.render(view);await new Promise(r=>setTimeout(r,4));
         check(performance.now()<deadline,"R2.14 reflection frame timeout");
       }
       await device.queue.onSubmittedWorkDone();
       check(errors.length===0,"WebGPU errors: "+errors.join(";"));
-      if(!capture.copied)continue;
+      if(!capture.copied){capture.gateData?.destroy();capture.gateData=null;continue;}
       await capture.data.mapAsync(GPUMapMode.READ);
       const words=new Uint32Array(capture.data.getMappedRange());const count=words[capture.cap*48+3];
       let geometryResolved=0,alphaDirect=0,pending=0,primaryHit=0;
@@ -92,16 +115,40 @@ export async function runR214ReflectionAlphaGpu() {
         if(meta!==0||words[off]!==0)primaryHit++;
       }
       capture.data.unmap();capture.data.destroy();capture.data=null;
-      const roi=await readRegion(device,target);
+      const roi=await readRegion(device,target,W,H);
       const world=renderer.worldStates.get(scene)?.worldQuery;
       last={count,geometryResolved,alphaDirect,pending,primaryHit,roi,giEnabled:renderer.globalIlluminationSettings.enabled,
         alphaCasters:world?.activeInlineQuery?.hasAlphaTestedShadowCasters,hasOmm:world?.activeInlineQuery?.hasAlphaOmmShadowCasters};
-      if(geometryResolved>100&&alphaDirect>0&&pending===0&&roi.left.r>roi.left.g*1.3&&roi.right.g>roi.right.r*1.3)
-        return {ok:true,...last,gpuErrors:errors};
+      const established=geometryResolved>100&&alphaDirect>0&&pending===0&&roi.left.r>roi.left.g*1.3&&roi.right.g>roi.right.r*1.3;
+      if(!gateTest){if(established)return {ok:true,...last,gpuErrors:errors};continue;}
+      if(mode===null){const warm=capture.runtime?.lastAlphaWaveGateReceipt;if(established&&warm?.eligible&&warm.used&&warm.sourceResetGated>0&&warm.coreResetGated>0&&warm.replayAdvanceGated>0)mode=false;last.warmGateReceipt=warm;continue;}
+      check(established,"actual gate control lost alpha geometry/direct or physical mirror control: "+JSON.stringify(last));
+      check(capture.gateData,"actual pre-denoise gate capture missing");
+      await capture.gateData.mapAsync(GPUMapMode.READ);
+      const gateWords=new Uint32Array(capture.gateData.getMappedRange()).slice();
+      capture.gateData.unmap();capture.gateData.destroy();capture.gateData=null;
+      const raw=gateWords.slice(0,capture.rawWords),args=gateWords.slice(capture.rawWords,capture.rawWords+capture.chunkCount*4);
+      const chunkCounts=Array.from({length:capture.chunkCount},(_,i)=>args[i*4+3]);
+      const alphaArgs=Array.from(gateWords.slice(capture.rawWords+capture.chunkCount*4));
+      const receipt=capture.runtime.lastAlphaWaveGateReceipt;
+      check(receipt?.eligible===true&&receipt.used===mode&&receipt.requested===mode,"actual alpha gate route not active: "+JSON.stringify(receipt));
+      check(chunkCounts[0]>0&&chunkCounts.slice(1).some(c=>c===0),"actual nonempty→empty chunk absent: "+JSON.stringify(chunkCounts));
+      check(JSON.stringify(alphaArgs)===JSON.stringify([0,1,1,0,0,1,1,0,0,0,0,0]),"alpha args not restored to zero on actual exit: "+JSON.stringify(alphaArgs));
+      if(mode)check(receipt.sourceResetGated>0&&receipt.coreResetGated>0&&receipt.replayAdvanceGated>0,"B gated actual commands absent: "+JSON.stringify(receipt));
+      else check(receipt.sourceResetDirect>0&&receipt.coreResetDirect>0&&receipt.replayAdvanceDirect>0,"A direct actual commands absent: "+JSON.stringify(receipt));
+      trials.push({raw,chunkCounts,alphaArgs,receipt,physical:last});
+      if(trials.length===2)mode=true;
+      if(trials.length===3){
+        const mismatch=(a,b)=>a.reduce((n,v,i)=>n+(v!==b[i]?1:0),0);
+        const aa=mismatch(trials[0].raw,trials[1].raw),ab=mismatch(trials[0].raw,trials[2].raw);
+        return {ok:aa===0&&ab===0,rawWords:raw.length,aa,ab,trials:trials.map(({raw,...receipt})=>receipt),gpuErrors:errors};
+      }
     }
     throw new Error("R2.14 reflection exact production controls not established: "+JSON.stringify(last));
   } finally {
     HybridReflectionsRuntime.prototype.encode=original;
+    HybridReflectionsRuntime.prototype.prepare=originalPrepare;
+    capture?.gateData?.destroy();
     if(capture?.data)capture.data.destroy();
     target?.destroy();renderer.destroy();if(alphaTex)releaseFixtureTexture(alphaTex);
   }

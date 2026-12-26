@@ -11,6 +11,295 @@
 
 const entries = [
   Object.freeze({
+    name:"core-gv-native-current",
+    file:"engine/tests/oracle/native-surface-production-gpu.mjs",
+    entry:"runCoreGvNativeCurrentGpuOracle",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/","validation/tools/dungeon-gpu-audit.mjs",".local/extreme-web-asset/",".local/surface-p0102-2026-11-14/"],
+    timeoutMs:120000,
+    description:"Actual current Native geometric identities and covered radiance, exact current VSM, motion/near clip, abort retry and NPOT resize; retired optical counterfactual not re-signed."
+  }),
+  Object.freeze({
+    name: "core-gv-native-far-wpo",
+    file: "engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs",
+    entry: "runGv002NativeFarWpoGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1","timestamp-query"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual Native view and directional shadow near/far source WPO including positive/reverse/stop, no historical distance culling or timing."
+  }),
+  Object.freeze({
+    name: "core-gv-local-pending-probe",
+    file: "engine/tests/oracle/local-vsm-gpu.mjs",
+    entry: "runCoreGvLocalPendingProbeGpuOracle",
+    requiredFeatures:["texture-formats-tier1","texture-compression-bc"],
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:[".local/extreme-web-asset/","engine/src/render/assets/","engine/.test-dist/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual local per-source receiver classification unresolved identities and tap branches; diagnostic only."
+  }),
+  Object.freeze({
+    name: "core-gv-local-demand",
+    file: "engine/tests/oracle/local-vsm-gpu.mjs",
+    entry: "runCoreGvLocalDemandGpuOracle",
+    requiredFeatures:["texture-formats-tier1","texture-compression-bc"],
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:[".local/extreme-web-asset/","engine/src/render/assets/","engine/.test-dist/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:240000,
+    description:"Actual LocalVSM current receiver demand, capacity, exact or pending source visibility, movement and 0B idle; correctness only."
+  }),
+  Object.freeze({
+    name: "core-gv-local-subgroup",
+    file: "engine/tests/oracle/local-vsm-gpu.mjs",
+    entry: "runCoreGvLocalSubgroupGpuOracle",
+    requiredFeatures:["texture-formats-tier1","texture-compression-bc","subgroups"],
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:[".local/extreme-web-asset/","engine/src/render/assets/","engine/.test-dist/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:240000,
+    description:"Actual subgroup LocalVSM demand vs same-command scalar scratch bits, receiver/seam/motion/cap+1; C-only."
+  }),
+  Object.freeze({
+    name: "core-gv-solar-tile",
+    file: "engine/tests/oracle/r216-solar-pixel-certificate-gpu.mjs",
+    entry: "runCoreGvSolarTileGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description: "Real fixed-phase current ray-domain candidate traversal vs exact current control and independent geometry; diagnostics only."
+  }),
+  Object.freeze({
+    name: "core-gv-world-wpo",
+    file: "engine/tests/oracle/gv002-world-wpo-gpu.mjs",
+    entry: "runGv002WorldWpoGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description: "Actual cooked authored WPO geometry through real standalone and inline world query with same-command wind and independent source reference."
+  }),
+  Object.freeze({
+    name:"core-transport-shaders",
+    file:"engine/tests/oracle/core-transport-shaders-gpu.mjs",
+    entry:"runCoreTransportShadersGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["subgroups","float32-blendable","texture-formats-tier1"],
+    timeoutMs:180000,
+    description:"Changed actual Transport shader factories and conditional source/RGB profiles, compilation only."
+  }),
+  Object.freeze({
+    name:"transport-source-height-world",
+    file:"engine/tests/oracle/transport-source-height-world-gpu.mjs",
+    entry:"runTransportSourceHeightWorldGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual source geometry CXY height and independent physical lobe consumer, two true footprints."
+  }),
+  Object.freeze({
+    name:"transport-source-height-point-texture",
+    file:"engine/tests/oracle/transport-source-height-world-gpu.mjs",
+    entry:"runTransportSourceHeightPointTextureGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual intrinsic point-height derivative of nonlinear texture through exact world source geometry."
+  }),
+  Object.freeze({
+    name:"authored-noise-gradient",
+    file:"engine/tests/oracle/authored-noise-gradient-gpu.mjs",
+    entry:"runAuthoredNoiseGradientGpu",
+    description:"Analytic current authored Noise FBM gradient versus independent CPU source."
+  }),
+  Object.freeze({
+    name:"native-point-derivative",
+    file:"engine/tests/oracle/native-point-derivative-gpu.mjs",
+    entry:"runNativePointDerivativeGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/"],
+    description:"Exact native point-sample value and derivative, actual decoded nonlinear source texels."
+  }),
+  Object.freeze({
+    name:"transport-secondary-source",
+    file:"engine/tests/oracle/transport-source-height-world-gpu.mjs",
+    entry:"runTransportSecondarySourceGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual closed dielectric geometry/source profile, current rough/delta/unsupported dispersion plus real coat/aniso/F82 and no-extension control."
+  }),
+  Object.freeze({
+    name:"transport-reflection-alpha",
+    file:"engine/tests/oracle/transport-reflection-gpu.mjs",
+    entry:"runSharedReflectionAlphaGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:150000,
+    description:"Actual shared reflection Native alpha source and original red/green controls, same actual count clear old/full A/A/B."
+  }),
+  Object.freeze({
+    name:"transport-reflection-directional",
+    file:"engine/tests/oracle/transport-reflection-gpu.mjs",
+    entry:"runSharedDirectionalReflectionGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:150000,
+    description:"Actual original directional reflection source and same true shared outgoing, not legacy HitLight."
+  }),
+  Object.freeze({
+    name:"transport-reflection-authored-environment",
+    file:"engine/tests/oracle/transport-reflection-gpu.mjs",
+    entry:"runSharedAuthoredEnvironmentReflectionGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:150000,
+    description:"Actual shared authored environment escape and authored directional Sun independent physical oracle."
+  }),
+  Object.freeze({
+    name:"transport-glass-authored-source",
+    file:"engine/tests/oracle/transport-glass-shared-authored-source-gpu.mjs",
+    entry:"runTransportGlassSharedAuthoredSourceGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:150000,
+    description:"Actual shared Glass world-ray authored Le, full native identity/pre-post HDR, actual pending."
+  }),
+  Object.freeze({
+    name:"transport-glass-ordered-solid",
+    file:"engine/tests/oracle/transport-glass-ordered-solid-gpu.mjs",
+    entry:"runTransportGlassOrderedSolidGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:150000,
+    description:"Actual shared ordered closed solid dielectric, real boundary identity and Beer interval, independent Fresnel series."
+  }),
+  Object.freeze({
+    name:"transport-gi-glass-source",
+    file:"engine/tests/oracle/transport-gi-fractional-source-gpu.mjs",
+    entry:"runTransportGiGlassSourceGpuOracle",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual closed dielectric first transparent boundary, same source in true world and screen GI outgoing."
+  }),
+  Object.freeze({
+    name:"transport-gi-independent-source",
+    file:"engine/tests/oracle/transport-gi-fractional-source-gpu.mjs",
+    entry:"runTransportGiIndependentSourceGpuOracle",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual independent authored glossy/diffuse point closure through current world/cache and screen source solver with linked texture."
+  }),
+  Object.freeze({
+    name:"transport-gi-fractional-source",
+    file:"engine/tests/oracle/transport-gi-fractional-source-gpu.mjs",
+    entry:"runTransportGiFractionalSourceGpuOracle",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    description:"Actual world and screen fractional Native exact outgoing, textured footprint Unknown and ordinary no allocation."
+  }),
+  Object.freeze({
+    name:"transport-specular-fractional",
+    file:"engine/tests/oracle/transport-specular-endpoint-gpu.mjs",
+    entry:"runTransportSpecularFractionalGpuOracle",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    description:"Actual mixed fractional F90 source/closure and temporal publication, true spill."
+  }),
+  Object.freeze({
+    name:"transport-specular-endpoint",
+    file:"engine/tests/oracle/transport-specular-endpoint-gpu.mjs",
+    entry:"runTransportSpecularEndpointGpuOracle",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual Native zero/positive grazing base lobe, ordinary and independent coat direct/IBL, current RT1 source marker."
+  }),
+  Object.freeze({
+    name:"transport-exact-zero-alpha",
+    file:"engine/tests/oracle/transport-exact-zero-alpha-gpu.mjs",
+    entry:"runTransportExactZeroAlphaGpuOracle",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual current zero-alpha exact source and old/new MASK path, real positive/unknown controls."
+  }),
+  Object.freeze({
+    name:"transport-cache-priority",
+    file:"engine/tests/oracle/transport-cache-priority-gpu.mjs",
+    entry:"runQueuePriorityControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:120000,
+    description:"Actual dependency-first GI cache compaction, same total budget, full/overflow/underfill/cap+1."
+  }),
+  Object.freeze({
+    name:"core-t-receiver-capacity",
+    file:"engine/tests/oracle/gi-receiver-capacity-gpu.mjs",
+    entry:"runGiReceiverCapacityGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual 241 selected receiver dense/sparse and exact 372 current-only spill, same immutable positive/black/unknown field."
+  }),
+  Object.freeze({
+    name:"core-tc3-dynamic-local-shadow",
+    file:"engine/tests/oracle/gi-dynamic-local-shadow-gpu.mjs",
+    entry:"runGiDynamicLocalShadowGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/"],
+    timeoutMs:120000,
+    description:"Actual dynamic-primary receiver, full sampled local source and exact blocked/clear RGB visibility."
+  }),
+  Object.freeze({
+    name:"transport-forward-incident",
+    file:"engine/tests/oracle/transport-forward-incident-gpu.mjs",
+    entry:"runTransportForwardIncidentGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/"],
+    timeoutMs:120000,
+    description:"Actual sampled forward receiver indirect, cooked source query, multiple material waves, real unresolved negative."
+  }),
+  Object.freeze({
+    name:"transport-ao-ownership",
+    file:"engine/tests/oracle/transport-ao-ownership-gpu.mjs",
+    entry:"runTransportAoOwnershipGpuOracle",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/"],
+    timeoutMs:120000,
+    description:"Actual same-receiver sampled GI ownership and independent analytic contact AO control."
+  }),
+  Object.freeze({
+    name: "transport-direct-demand",
+    file: "engine/tests/oracle/transport-direct-demand-gpu.mjs",
+    entry: "runTransportDirectDemandGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/"],
+    timeoutMs: 120000,
+    description:"Actual hybrid direct demand bitset, independent fixed-phase histories and bitwise old/full versus skip local product."
+  }),
+  Object.freeze({
+    name: "transport-direct-estimator",
+    file: "engine/tests/oracle/transport-direct-estimator-gpu.mjs",
+    entry: "runTransportDirectEstimatorGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description:"True positive-source estimator probability and extended dynamic range through actual direct GPU consumers."
+  }),
+  Object.freeze({
+    name: "core-gv-shader-variants",
+    file: "engine/tests/oracle/core-gv-shader-variants-gpu.mjs",
+    entry: "runCoreGvShaderVariantsGpu",
+    timeoutMs: 180000,
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["subgroups"],
+    description: "Geometry/visibility actual factory WGSL compilation across full/partial and WPO profiles, not physical or performance acceptance."
+  }),
+  Object.freeze({
     name: "gi-sdf-trace",
     file: "engine/tests/oracle/gi-sdf-trace-gpu.mjs",
     entry: "runGiSdfTraceGpu",
@@ -60,16 +349,6 @@ const entries = [
     allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 180000,
     description: "R5.01 actual independent static grazing raw-hit rejection control."
-  }),
-  Object.freeze({
-    name: "r505-tangent-clearance-ordinary",
-    file: "engine/tests/oracle/r505-tangent-clearance-gpu.mjs",
-    entry: "runR505TangentClearanceOrdinaryGpu",
-    requiredFeatures: ["timestamp-query"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
-    timeoutMs: 300000,
-    description: "R5.05 actual same-ray clearance C with genuine other-leaf/double-sided controls followed by ordinary paired whole-command P."
   }),
   Object.freeze({
     name: "gi-screen-probe",
@@ -137,6 +416,16 @@ const entries = [
     description: "Core8 masked-hit continuation through retained geometry and the Native coverage material routes.",
   }),
   Object.freeze({
+    name: "secondary-exterior-vacuum",
+    file: "engine/tests/oracle/gi-card-c-cache-recovery-gpu.mjs",
+    entry: "runSecondaryExteriorVacuumGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 40000,
+    description: "Actual transparent closed shell, exterior and open-boundary qualification with incomplete-source negative.",
+  }),
+  Object.freeze({
     name: "glass-alpha-wave-cost",
     file: "engine/tests/oracle/gi-card-c-cache-recovery-gpu.mjs",
     entry: "runGlassAlphaWaveCostGpu",
@@ -193,6 +482,17 @@ const entries = [
     description: "Card G real-GPU oracle: G.1 Uber-VT-Pure zero-switch merge, G.3 8x8 Dual-Bitmap POPC Sparse Closure Pool & zero-RT3 weather audit, G.4a coplanar winner Early-Z guard, G.5 Sparse N=3 SW-OMM GPU bit-exact parity, and G.6b FusedMicroNtcGuidedBc7Bc5CS 24-page single-kernel GPU transcode + hardware BC7/BC5 decode FLIP/PSNR & <= 2 MiB ring."
   }),
   Object.freeze({
+    name: "t3-open-cavity-furnace",
+    file: "engine/tests/oracle/t3-closed-cavity-furnace-gpu.mjs",
+    entry: "runT3OpenCavityFurnaceGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/",
+      "tools/diagnostics/detectors/", "tools/diagnostics/lib/"],
+    timeoutMs: 240000,
+    description: "Unit exterior aperture behind camera, same receiver masks and energy limits as closed cavity."
+  }),
+  Object.freeze({
     name: "t3-closed-cavity-furnace",
     file: "engine/tests/oracle/t3-closed-cavity-furnace-gpu.mjs",
     entry: "runT3ClosedCavityFurnaceGpu",
@@ -215,6 +515,138 @@ const entries = [
     allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 240000,
     description: "G2 pre-work experiment B: direction.z>0 screen->SDF handoff vs GiExactTrace & Sponza VT queryFeedback verification."
+  }),
+  Object.freeze({
+    name:"transport-complete-current-receiver-diagnostic",
+    file:"engine/tests/oracle/transport-complete-current-receiver-diag-gpu.mjs",
+    entry:"runCompleteCurrentReceiverDiagnostic",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Diagnostic actual receiver qualification gate witnesses, not production acceptance."
+  }),
+  Object.freeze({
+    name:"glass-source-raster-depth-proof",
+    file:"engine/tests/oracle/glass-source-raster-depth-proof-gpu.mjs",
+    entry:"runGlassSourceRasterDepthProofGpu",
+    description:"Actual source triangle depth interval proof with wrong-depth and outside-pixel negative controls."
+  }),
+  Object.freeze({
+    name:"transport-rect-endpoint",
+    file:"engine/tests/oracle/transport-rect-endpoint-gpu.mjs",
+    entry:"runTransportRectEndpointGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual packed Rect endpoint from true biased origin, same physical source and existing shortening, real Classroom geometry controls."
+  }),
+  Object.freeze({
+    name:"transport-reflection-retained-frontier",
+    file:"engine/tests/oracle/reflection-retained-frontier-gpu.mjs",
+    entry:"runReflectionRetainedFrontierGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual retained reflection frontier across two overwrite chunks, full path/ray/source receiver identity and bounded cap+1 pending."
+  }),
+  Object.freeze({
+    name:"transport-balanced-prior-mixture",
+    file:"engine/tests/oracle/transport-balanced-positive-prior-mixture-gpu.mjs",
+    entry:"runBalancedPriorMixtureControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual positive prior-dependent bounded convex angular mixture, true count4, exact age/identity and known/unknown distinction."
+  }),
+  Object.freeze({
+    name:"transport-balanced-current-spatial",
+    file:"engine/tests/oracle/transport-balanced-current-spatial-gpu.mjs",
+    entry:"runBalancedCurrentSpatialControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual current/history complete spatial support preserves geometric weights; pure-current AND marker and black/unknown semantics."
+  }),
+
+  Object.freeze({
+    name:"transport-complete-probe-spatial",
+    file:"engine/tests/oracle/transport-complete-probe-spatial-gpu.mjs",
+    entry:"runCompleteProbeSpatialControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual complete local SH center excludes physically incomplete taps; true complete peer and fallback are unchanged."
+  }),
+  Object.freeze({
+    name:"transport-complete-current-receiver",
+    file:"engine/tests/oracle/transport-complete-current-receiver-gpu.mjs",
+    entry:"runCompleteCurrentReceiverControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual complete current receiver source, prior true identity, no redundant history; motion/dirty/incomplete fallback."
+  }),
+  Object.freeze({
+    name:"transport-chosen-indirect-support",
+    file:"engine/tests/oracle/transport-actual-chosen-indirect-support-gpu.mjs",
+    entry:"runActualChosenIndirectSupportControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual only-final-selected indirect source LOD/tap demand; pure birth seed and rejected support unchanged."
+  }),
+  Object.freeze({
+    name:"transport-compensated-solver",
+    file:"engine/tests/oracle/transport-compensated-solver-gpu.mjs",
+    entry:"runActualCompensatedSolverControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual cache low-part recurrence, prior half-stall negative, exact signed f32, replacement, dirty, and reset."
+  }),
+  Object.freeze({
+    name:"transport-actual-service-debt",
+    file:"engine/tests/oracle/transport-actual-service-debt-gpu.mjs",
+    entry:"runActualServiceDebtControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual current GI service maturity/debt, cap+1, Unknown, true disocclusion and no-demand zero update."
+  }),
+  Object.freeze({
+    name:"transport-source-incident-current",
+    file:"engine/tests/oracle/transport-source-incident-current-gpu.mjs",
+    entry:"runCurrentSourceIncidentControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual independent current raw GI source observation, effective mass, known black and source identity."
+  }),
+  Object.freeze({
+    name:"fog-rgb-hero",
+    file:"engine/tests/oracle/fog-rgb-hero-gpu.mjs",
+    entry:"runFogRgbHeroGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual persistent RGB world medium hero, joint Air and two-segment analytic energy and phase support."
+  }),
+  Object.freeze({
+    name:"transport-reflection-adaptive-args",
+    file:"engine/tests/oracle/reflection-adaptive-args-gpu.mjs",
+    entry:"runAdaptiveReflectionArgsControl",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual CWBVH reflection chunk arguments factors 1-4; cap/cap+1 and complete ray identity."
+  }),
+  Object.freeze({
+    name:"transport-solid-spawn",
+    file:"engine/tests/oracle/transport-solid-spawn-gpu.mjs",
+    entry:"runTransportSolidSpawnGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    description:"Actual cached/uncached solid boundary spawn below old bias, exact diagonal and corner."
+  }),
+  Object.freeze({
+    name:"transport-exact-fused-mask",
+    file:"engine/tests/oracle/gi-card-c-cache-recovery-gpu.mjs",
+    entry:"runTransportFusedExactGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    description:"Actual old/new exact fused multi-layer MASK, true zero request and bounded Unknown."
+  }),
+  Object.freeze({
+    name:"transport-closest-structural",
+    file:"engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
+    entry:"runTransportClosestStructuralGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:120000,
+    description:"Actual structurally finite cached/uncached closest query beyond old artificial BLAS/TLAS/triangle limits, true nearest, miss and missing asset."
+  }),
+  Object.freeze({
+    name:"transport-query-arena-budget",
+    file:"engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
+    entry:"runGiB1ArenaBudgetGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/"],
+    description:"Actual bounded query arena repeated/growth identity and fence retirement."
   }),
   Object.freeze({
     name: "gi-b1-scene-query",
@@ -2383,6 +2815,34 @@ entry: "runPineMaterialGpu",
     allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 150000,
     description: "Actual off-screen reflection MASK Native hit identity and paired direct visibility, GI off."
+  }),
+  Object.freeze({
+    name:"fog-sparse-world-joint",
+    file:"engine/tests/oracle/fog-sparse-world-joint-gpu.mjs",
+    entry:"runFogSparseWorldJointGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    description:"Actual world fog gray event and joint physical Air source, conditional escape."
+  }),
+  Object.freeze({
+    name: "fog-directional-incident",
+    file: "engine/tests/oracle/fog-directional-incident-gpu.mjs",
+    entry: "runFogDirectionalIncidentGpu",
+    requiredLimits: {maxStorageBuffersPerShaderStage:16},
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description: "Actual fog source event and directional consumer, colored point, divider, HG and camera comparison."
+  }),
+  Object.freeze({
+    name: "reflection-alpha-empty-gate",
+    file: "engine/tests/oracle/r214-reflection-alpha-gpu.mjs",
+    entry: "runReflectionAlphaGateGpu",
+    requiredLimits: {maxStorageBuffersPerShaderStage:16},
+    requiredFeatures: ["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 150000,
+    description: "Actual fixed-phase A/A/B reflection alpha, nonempty and empty chunks, precise raw route."
   }),
   Object.freeze({
     name: "r030-directional-reflection",

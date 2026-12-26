@@ -43,6 +43,7 @@ export const GI_RECEIVER_CURRENT_BODY_WGSL = /* wgsl */ `
       var curSky = 0.0;
       var curConf = 0.0;
       var curHistNorm = 0.0;
+      var curAllComplete = true;
       var curW = 0.0;
 
       var lumSum = 0.0;
@@ -220,7 +221,8 @@ export const GI_RECEIVER_CURRENT_BODY_WGSL = /* wgsl */ `
           let w = geoQ * max(skyConf.y, 0.05);
           if w <= 1e-6 { continue; }
 
-          let probeRh = unpack2x16float(raw1.w);
+          let probeRh = unpack2x16float(raw1.w&0x7fff7fffu);
+          curAllComplete=curAllComplete&&(raw1.w&0x80000000u)!=0u&&probeRh.y>=1.0;
           // Card H/M5 V3 exact first-order hemispherical-window dipole transport:
           // shifts the isotropic hemisphere carrier from neighbor normal pN to receiver geoN.
           // Flat wall (geoN == pN): exact 0 delta; curved sphere white furnace: exact 1.000 * L0.

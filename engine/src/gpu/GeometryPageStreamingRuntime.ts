@@ -829,9 +829,10 @@ export class GeometryPageStreamingRuntimeV1 {
     demandBuffer: GPUBuffer,
     frameIndex: number,
     consumer: object = DEFAULT_MAIN_CONTEXT,
+    world?: object,
   ): number | undefined {
     this.assertAlive();
-    const context = this.context(consumer, false);
+    const context = this.context(consumer, false, world);
     this.retainContext(context, command);
     context.lastAttempt = frameIndex;
     return this.encodeFeedbackWindow(context, command, demandBuffer, frameIndex);
@@ -878,9 +879,10 @@ export class GeometryPageStreamingRuntimeV1 {
     frameIndex: number,
     shadow = false,
     consumer: object = shadow ? DEFAULT_SHADOW_CONTEXT : DEFAULT_MAIN_CONTEXT,
+    world?: object,
   ): void {
     this.assertAlive();
-    const context = this.context(consumer, shadow, shadow ? consumer : undefined);
+    const context = this.context(consumer, shadow, shadow ? consumer : world);
     this.retainContext(context, command);
     if (!context.work) {
       const bytes = 3 * VIEW_GEOMETRY_CONTROL_BYTES;

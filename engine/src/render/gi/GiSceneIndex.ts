@@ -19,6 +19,13 @@ import {
 } from "../../shaders/gi/gi_cwbvh8.js";
 
 /** Amortized per-cluster metadata budget constant (used by GiSceneLease byte estimation). */
+/** Private leaf marker, distinct from 0xffffffff dummy and valid directory words. */
+export const GI_SCENE_MISSING_SUBTREE_DIRECTORY=0x7ffffffd;
+export { GI_MISSING_LEAF_FEEDBACK_WORDS as GI_SCENE_MISSING_FEEDBACK_WORDS } from "../../shaders/gi/gi_missing_leaf_feedback.js";
+export interface GiMissingSubtreeRequest {
+  readonly leafIndex:number;readonly productTableSlot:number;readonly productGeneration:number;
+  readonly groupId:number;readonly pageId:number;
+}
 export const GI_SCENE_NODE_BYTES = 32;
 export const GI_SCENE_ASSET_BYTES = 32;
 export const GI_SCENE_NO_INDEX = 0xffffffff;
@@ -28,12 +35,16 @@ interface Leaf {
   readonly directory: number;
   readonly row: number;
   readonly cluster: number;
+  readonly missingPage?:number;
+  readonly missingProduct?:readonly [number,number];
 }
 
 interface BinaryNode {
   readonly bounds: Leaf["bounds"];
   readonly first: number;
   readonly second: number;
+  readonly missingPage?:number;
+  readonly missingProduct?:readonly [number,number];
 }
 
 interface Cwbvh8BuildNode {
@@ -50,6 +61,8 @@ interface Cwbvh8LeafRecord {
   readonly directory: number;
   readonly row: number;
   readonly bounds: Leaf["bounds"];
+  readonly missingPage?:number;
+  readonly missingProduct?:readonly [number,number];
 }
 
 interface Asset {
@@ -90,6 +103,9 @@ function boxArea(b: Leaf["bounds"]): number {
 export interface GiSceneCwbvh8Index {
   readonly nodeWords: Uint32Array<ArrayBuffer>;
   readonly leafWords: Uint32Array<ArrayBuffer>;
+  readonly missingLeafBounds: Float32Array<ArrayBuffer> | null;
+  readonly missingSubtreeCount:number;
+  readonly missingRequests:readonly GiMissingSubtreeRequest[];
   readonly assetWords: Uint32Array<ArrayBuffer>;
   readonly order: Uint32Array<ArrayBuffer>;
   readonly copies: readonly {
@@ -104,6 +120,93 @@ export interface GiSceneCwbvh8Index {
   readonly assets: number;
   readonly cwbvh8NodeCount: number;
   readonly cwbvh8LeafCount: number;
+}
+
+export interface GiSceneTraversalStackCertificate {
+  readonly maxEntries:number;
+  readonly nodeCount:number;
+  readonly rootCount:number;
+  readonly emptyRoots:number;
+  readonly potentialMicroLeaves:number;
+  readonly maySubdivide:boolean;
+}
+
+/** Exact conservative LDS entry bound for the current retained packed outer
+ * topology, not a measured ray distribution or a generic depth estimate.
+ * Every possible active TLAS leaf resolves one of these actual asset roots
+ * (or the existing Missing/empty sentinel); one BLAS starts with sp=0.
+ * GPU refit changes bounds, not packed child/leaf identities. WPO can change
+ * which boxes hit but the all-hit upper bound includes every subset.
+ *
+ * A pending internal sibling MASK consumes ONE stack entry at each ancestor.
+ * The standalone trace drains triGroup before nodeGroup: M micro-tree leaves
+ * at one outer node may defer M roots (M-1 if there is no internal child),
+ * not merely another two geometric levels. A GPU micro root has up to four
+ * internal child groups, each with only plain triangle leaves, hence at most
+ * one additional internal sibling MASK entry. Missing sentinels never push.
+ * Fail closed on an unverified packed topology or ordering.
+ */
+export function giScenePackedTraversalStackCertificate(index:GiSceneCwbvh8Index,maySubdivide:boolean):GiSceneTraversalStackCertificate|null{
+  const {nodeWords,leafWords,assetWords,order,cwbvh8NodeCount:n,cwbvh8LeafCount:l}=index;
+  const levels=order[0];
+  if(levels===undefined||levels>n||1+levels*2>order.length||
+    nodeWords.length!==n*GI_CWBVH8_NODE_WORDS||leafWords.length<l*GI_CWBVH8_LEAF_WORDS||
+    assetWords[0]!==index.assets||assetWords.length!==4+index.assets*GI_SCENE_ASSET_BYTES/4)return null;
+  const bound=new Int32Array(n);bound.fill(-1);
+  let nodeCount=0,potentialMicroLeaves=0;
+  for(let level=0;level<levels;level++){
+    const start=order[1+level*2]!,count=order[2+level*2]!;
+    if(start<1+levels*2||start+count>order.length)return null;
+    for(let i=0;i<count;i++){
+      const node=order[start+i]!;
+      if(node>=n||bound[node]!==-1)return null;
+      const off=node*GI_CWBVH8_NODE_WORDS,childBase=nodeWords[off+4]!,leafBase=nodeWords[off+5]!;
+      let k=0,m=0,internalMask=0,c=0,childOffsets=0,leafOffsets=0;
+      for(let slot=0;slot<8;slot++){
+        const meta=(nodeWords[off+6+(slot>>>2)]!>>>((slot&3)*8))&255;
+        if(meta===0)continue;
+        const local=meta&31,kind=meta&0xe0;
+        if(local>=8)return null;
+        if(kind===GI_CWBVH8_META_INTERNAL_BIT){
+          const child=childBase+local;
+          if(child>=n||bound[child]===-1||(childOffsets&(1<<local))!==0)return null;
+          childOffsets|=1<<local;k++;internalMask|=1<<slot;c=Math.max(c,bound[child]!);
+        }else if(kind===GI_CWBVH8_META_LEAF_BIT){
+          const leaf=leafBase+local;
+          if(leaf>=l||(leafOffsets&(1<<local))!==0)return null;
+          leafOffsets|=1<<local;
+          const directory=leafWords[leaf*GI_CWBVH8_LEAF_WORDS]!;
+          if(directory!==GI_SCENE_MISSING_SUBTREE_DIRECTORY){
+            if(directory===GI_SCENE_NO_INDEX||directory*4>=index.directoryBytes||leafWords[leaf*GI_CWBVH8_LEAF_WORDS+3]!==0)return null;
+            // GPU build only subdivides valid real leaves with triCount>4.
+            // Counting every real leaf is conservative even without reading
+            // the immutable per-leaf triangle count from the GPU directory.
+            if(maySubdivide){m++;potentialMicroLeaves++;}
+          }
+        }else return null;
+      }
+      if((nodeWords[off+3]!>>>24)!==internalMask)return null;
+      const siblings=k>1?1:0;
+      const internal=k>0?siblings+c:0;
+      const micro=m>0?siblings+m-(k>0?0:1)+1:0;
+      bound[node]=Math.max(internal,micro);nodeCount++;
+    }
+  }
+  let rootCount=0,emptyRoots=0,maxEntries=0;
+  let previous:readonly number[]|null=null;
+  for(let i=0;i<index.assets;i++){
+    const at=4+i*GI_SCENE_ASSET_BYTES/4,key=[assetWords[at]!,assetWords[at+1]!,assetWords[at+2]!],r=assetWords[at+4]!;
+    // Actual TLAS binary search can resolve only this key table's roots.
+    if(previous&&(previous[0]!>key[0]!||(previous[0]===key[0]&&(previous[1]!>key[1]!||
+      (previous[1]===key[1]&&previous[2]!>key[2]!)))))return null;
+    previous=key;
+    if(r===GI_SCENE_NO_INDEX){emptyRoots++;continue;}
+    if(r>=n||bound[r]===-1)return null;
+    rootCount++;maxEntries=Math.max(maxEntries,bound[r]!);
+  }
+  if(rootCount>0&&nodeCount!==n)return null;
+  if(rootCount===0&&nodeCount!==0)return null;
+  return Object.freeze({maxEntries,nodeCount,rootCount,emptyRoots,potentialMicroLeaves,maySubdivide});
 }
 
 /**
@@ -125,7 +228,8 @@ export function giSceneIndex(
       lease.metadataByteLength +
       lease.cut.assets.length * GI_SCENE_ASSET_BYTES +
       Math.max(1, Math.ceil(lease.cut.clusters.length / 4)) * GI_CWBVH8_NODE_BYTES +
-      lease.cut.clusters.length * GI_CWBVH8_LEAF_BYTES,
+      lease.cut.clusters.length * GI_CWBVH8_LEAF_BYTES+
+      (lease.cut.missingGroups?.length??0)*(3*GI_CWBVH8_LEAF_BYTES+GI_CWBVH8_NODE_BYTES+32),
     0
   );
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes < minimum) {
@@ -150,7 +254,8 @@ export function giSceneIndex(
       return binNodes.push({
         bounds: leaf.bounds,
         first: (leaf.directory | 0x80000000) >>> 0,
-        second: leaf.row
+        second: leaf.row,
+        missingPage:leaf.missingPage,missingProduct:leaf.missingProduct
       }) - 1;
     }
     const bounds: [number, number, number, number, number, number] = [
@@ -245,6 +350,16 @@ export function giSceneIndex(
     if (begin !== lease.cut.clusters.length) {
       throw new Error("GI query index omitted an exact cut row");
     }
+    for(const group of lease.cut.missingGroups??[]){
+      if(group<0||group>=index.groupCount)throw new RangeError("Missing query group escapes Product");
+      const at=index.groups+group*GEOMETRY_QUERY_GROUP_BYTES;
+      const local=index.view.getUint32(at+4,true);
+      if(!lease.cut.assets[local]?.active)throw new Error("Missing query subtree has no active exact asset");
+      const bounds:Leaf["bounds"]=[index.view.getFloat32(at+32,true),index.view.getFloat32(at+36,true),
+        index.view.getFloat32(at+40,true),index.view.getFloat32(at+44,true),index.view.getFloat32(at+48,true),index.view.getFloat32(at+52,true)];
+      byAsset[local]!.push({bounds,directory:GI_SCENE_MISSING_SUBTREE_DIRECTORY,row:group,cluster:0xffffffff,
+        missingPage:index.view.getUint32(at,true),missingProduct:[lease.productTableSlot,lease.productGeneration]});
+    }
     for (const [local, demand] of lease.cut.assets.entries()) {
       if (!demand.active || demand.domain !== null) {
         continue;
@@ -336,7 +451,8 @@ export function giSceneIndex(
       cwbvhLeaves.push({
         directory: bn.first & 0x7fffffff,
         row: bn.second,
-        bounds: bn.bounds
+        bounds: bn.bounds,
+        missingPage:bn.missingPage,missingProduct:bn.missingProduct
       });
     }
 
@@ -462,7 +578,12 @@ export function giSceneIndex(
   }
 
   const leafCount = Math.max(1, cwbvhLeaves.length);
-  const leafWords = new Uint32Array(leafCount * GI_CWBVH8_LEAF_WORDS);
+  const missingSubtreeCount=cwbvhLeaves.filter(leaf=>leaf.directory===GI_SCENE_MISSING_SUBTREE_DIRECTORY).length;
+  // Missing bound records are stored in the same private binding after the
+  // logical traversal leaves; no extra per-ray buffer bind or vertex payload.
+  const leafWords = new Uint32Array((leafCount+missingSubtreeCount*2) * GI_CWBVH8_LEAF_WORDS);
+  const missingLeafBounds=missingSubtreeCount===0?null:new Float32Array(leafCount*8);
+  const missingRequests:GiMissingSubtreeRequest[]=[];
   if (cwbvhLeaves.length === 0) {
     leafWords[0] = GI_SCENE_NO_INDEX;
   } else {
@@ -471,8 +592,22 @@ export function giSceneIndex(
       const at = li * GI_CWBVH8_LEAF_WORDS;
       leafWords[at + 0] = leaf.directory >>> 0;
       leafWords[at + 1] = leaf.row >>> 0;
-      leafWords[at + 2] = 0;
+      leafWords[at + 2] = leaf.missingPage??0;
       leafWords[at + 3] = 0;
+      if(leaf.directory===GI_SCENE_MISSING_SUBTREE_DIRECTORY){
+        const boundIndex=leafCount+missingRequests.length*2;
+        leafWords[at+3]=boundIndex;
+        const bound=boundIndex*GI_CWBVH8_LEAF_WORDS;
+        for(let axis=0;axis<3;axis++){
+          leafWords[bound+axis]=floatToBits(leaf.bounds[axis]!);
+          leafWords[bound+4+axis]=floatToBits(leaf.bounds[axis+3]!);
+        }
+        const product=leaf.missingProduct!;
+        missingRequests.push({leafIndex:li,productTableSlot:product[0],productGeneration:product[1],
+          groupId:leaf.row,pageId:leaf.missingPage!});
+        missingLeafBounds!.set([leaf.bounds[0],leaf.bounds[1],leaf.bounds[2],0,
+          leaf.bounds[3],leaf.bounds[4],leaf.bounds[5],0],li*8);
+      }
     }
   }
 
@@ -503,6 +638,9 @@ export function giSceneIndex(
   return {
     nodeWords,
     leafWords,
+    missingLeafBounds,
+    missingSubtreeCount,
+    missingRequests:Object.freeze(missingRequests),
     assetWords,
     order,
     copies,

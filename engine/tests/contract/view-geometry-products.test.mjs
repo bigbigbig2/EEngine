@@ -38,6 +38,9 @@ test("ABI5 retains full instance identity and resident identity independently of
     descriptorSlot: 0xfffffe,
     localPrimitive: 127
   });
+  assert.deepEqual(decodeVisibilityKey([5,0x87000003]),{kind:"valid",instanceSlot:5,descriptorSlot:3,localPrimitive:7});
+  assert.deepEqual(decodeVisibilityKey([0xfffffffd,0xfffffffe]),decodeVisibilityKey(key));
+  assert.equal(decodeVisibilityKey([0xfffffffe,0xfffffffe]).kind,"invalid");
   assert.deepEqual(decodeVisibilityKey([0xffffffff, 0xffffffff]), { kind: "empty" });
   assert.equal(decodeVisibilityKey([1, 0x00ffffff]).kind, "invalid");
   assert.throws(() => encodeVisibilityKey(0xffffffff, 1, 0), RangeError);

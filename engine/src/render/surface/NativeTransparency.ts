@@ -3,6 +3,8 @@ import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import {ForwardIncident,type ForwardIncidentInput} from "../gi/ForwardIncident.js";
+import type {SecondaryTransport} from "../gi/SecondaryTransport.js";
 import type { NativeSurfaceGeometry } from "./NativeSurface.js";
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import {
@@ -14,7 +16,7 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { beginNativeComputePass, beginNativeRenderPass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import {
-  NATIVE_OIT_LAYER_COUNT,
+  NATIVE_OIT_LAYER_COUNT, nativeOitArenaLayout, NATIVE_OIT_SORT_WGSL,
   SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL,
   SEPARATE_TRANSLUCENCY_SORT_WGSL
 } from "../../shaders/native/native_transparency.js";
@@ -33,6 +35,11 @@ import {
   SHARED_SHADOW_VOLUME_PARAMS_BYTES
 } from "../../shaders/lighting/shared_shadow_volume.js";
 
+interface NativeForwardIncidentDemand extends ForwardIncidentInput {
+  readonly enabled:boolean;
+  readonly directQualified:boolean;
+  readonly qualification?:(result:Promise<boolean>)=>void;
+}
 export interface NativeTransparencyFrame {
   readonly geometry: NativeSurfaceGeometry;
   readonly publication: GpuNativeMaterialPublication;
@@ -54,6 +61,7 @@ export interface NativeTransparencyFrame {
     readonly viewBuffer: GPUBuffer;
   };
   readonly lightingEntries: readonly GPUBindGroupEntry[];
+  readonly forwardIncident?:NativeForwardIncidentDemand;
   readonly virtualFeedback?: GPUBuffer;
 }
 export interface NativeSeparateTranslucencyFrame {
@@ -79,6 +87,7 @@ export interface NativeSeparateTranslucencyFrame {
   /** True for < 1.00x offscreen target (clears to [0,0,0,1]); false for 1.00x/bypass load-in-place. */
   readonly clearTarget: boolean;
   readonly lightingEntries: readonly GPUBindGroupEntry[];
+  readonly forwardIncident?:NativeForwardIncidentDemand;
   readonly virtualFeedback?: GPUBuffer;
 }
 
@@ -144,10 +153,14 @@ export class NativeTransparency {
   private lastFence: Promise<void> = Promise.resolve();
   private readonly retired = new Set<Allocation>();
   private stopped = false;
+  private forwardIncident:ForwardIncident|null=null;
+  private oitDemand:{width:number;height:number;requested:number;allocated:number;observed:number;pending:boolean;observedFrame:number}|null=null;
+  get exactOitDemandEvidence(){return this.oitDemand?{...this.oitDemand}:null;}
 
   readonly airSampler: GPUSampler;
   private readonly prepareClearLayers: PreparedComputePipeline;
   private readonly clearLayers: PreparedComputePipeline;
+  private readonly sortLayers:PreparedComputePipeline;
   private neutralSharedShadowTex: GPUTexture | null = null;
   private neutralSharedShadowParams: GPUBuffer | null = null;
   private neutralSharedShadowEntries: readonly GPUBindGroupEntry[] | null = null;
@@ -185,10 +198,12 @@ export class NativeTransparency {
     readonly t2Passthrough: boolean;
   } | null = null;
 
+  /** Private exact A/B: original saturating allocator or proven no-wrap atomic reservation. */
+  gateExactRequestCounter=true;
   get separateCompositeTelemetry() {
     return this.lastSeparateTelemetry;
   }
-  constructor(private readonly graphics: GraphicsContext) {
+  constructor(private readonly graphics: GraphicsContext,private readonly secondaryTransport?:SecondaryTransport) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
     const prepareLayout = graphics.device.createBindGroupLayout({
       entries: [
@@ -210,6 +225,15 @@ export class NativeTransparency {
 @group(0) @binding(2) var<storage, read_write> clear_state: array<u32>;
 @group(0) @binding(3) var<storage, read_write> indirect_args: array<u32>;
 @compute @workgroup_size(1) fn main() {
+  // The same immutable packet cut is replayed once for shade. Each HW
+  // cluster draw has at most 128 triangles, one fragment per pixel per
+  // triangle (single-sample raster). Sum actual packet counts safely.
+  // A failed/uncertified packet keeps the original saturating allocator.
+  let limit=0xfffffffeu/max(clear_params.z,1u)/128u;
+  let previous=clear_state[1u];
+  if(bin_control[0u]!=0u||previous>limit){clear_state[1u]=0xffffffffu;}
+  else{let add=bin_control[2u];clear_state[1u]=select(previous+add,0xffffffffu,add>limit-previous);}
+  clear_state[2u]=select(0u,1u,clear_state[1u]<=limit);
   if (bin_control[2u] != 0u && bin_control[0u] == 0u && clear_state[0u] == 0u) {
     clear_state[0u] = 1u;
     let groups = clear_params.x;
@@ -229,7 +253,13 @@ export class NativeTransparency {
       }
     });
     const layout = graphics.device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: 4, buffer: { type: "storage" } }]
+      entries: [{ binding: 0, visibility: 4, buffer: { type: "storage" } },
+        {binding:1,visibility:4,buffer:{type:"uniform",minBindingSize:16}}]
+    });
+    this.sortLayers=new PreparedComputePipeline(graphics.device,{
+      label:"Transparency/actual fragment order",
+      layout:graphics.device.createPipelineLayout({bindGroupLayouts:[layout]}),
+      compute:{entryPoint:"main",module:graphics.device.createShaderModule({code:NATIVE_OIT_SORT_WGSL})}
     });
     this.clearLayers = new PreparedComputePipeline(graphics.device, {
       label: "Transparency/clear bounded layers vec4",
@@ -239,10 +269,11 @@ export class NativeTransparency {
         module: graphics.device.createShaderModule({
           code: /* wgsl */ `
 @group(0) @binding(0) var<storage, read_write> layers: array<vec4u>;
+@group(0) @binding(1) var<uniform> clear_params:vec4u;
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) {
   let index = id.y * 65535u * 256u + id.x;
-  if (index < arrayLength(&layers)) {
-    layers[index] = vec4u(0xffffffffu);
+  if (index < min(arrayLength(&layers),clear_params.w)) {
+    layers[index] = vec4u(select(0u,0xffffffffu,index<clear_params.z));
   }
 }`
         })
@@ -254,6 +285,7 @@ export class NativeTransparency {
     await Promise.all([
       this.prepareClearLayers.prepare(),
       this.clearLayers.prepare(),
+      this.sortLayers.prepare(),
       this.prepareSeparatePipelines()
     ]);
   }
@@ -401,6 +433,117 @@ export class NativeTransparency {
     return this.state!;
   }
 
+  /** Actual lit receiver route. Capture every admitted source fragment from the
+   * same frozen geometry/coverage packet, evaluate world incident in this
+   * command, then shade the matching record. Disabled and pending are distinct.
+   * No opaque screen history is ever bound as a transparent receiver product. */
+  private prepareForwardReceivers(command:GPUCommandContext,frame:NativeTransparencyFrame|NativeSeparateTranslucencyFrame,
+    state:Allocation,order:"oit"|"separate"): {compose:boolean;lightingEntries:readonly GPUBindGroupEntry[]}{
+    const device=this.graphics.device;
+    const baseEntries=frame.lightingEntries.filter(e=>e.binding!==40&&e.binding!==41&&e.binding!==42);
+    const routes=frame.publication.transparentRoutes.filter(route=>route.order===order&&!route.refractive&&!route.unlit);
+    if(routes.length===0){frame.forwardIncident?.qualification?.(Promise.resolve(true));return {compose:false,lightingEntries:baseEntries};}
+    const owner=this.forwardIncident??(this.forwardIncident=new ForwardIncident(this.graphics,this.secondaryTransport));
+    const width=frame.depth.width,height=frame.depth.height,enabled=frame.forwardIncident?.enabled===true;
+    const pending=(disabled:boolean)=>({compose:false,lightingEntries:[...baseEntries,...owner.pendingLightingEntries(command,width,height,frame.frameIndex,disabled,frame.forwardIncident?.indirectEnabled===true,frame.forwardIncident?.visibilityEnabled!==false)]});
+    if(!enabled){frame.forwardIncident?.qualification?.(Promise.resolve(frame.forwardIncident?.directQualified!==false));return pending(true);}
+    if(routes.some(r=>!r.receiver||!r.receiverCompose)){frame.forwardIncident?.qualification?.(Promise.resolve(false));return pending(false);}
+    // Admission is based on the negotiated buffer/resource budget, not a
+    // fixed prefix of visible receivers. The true full source cut gives a
+    // conservative maximum demand; unserved fragments retain pending status.
+    const requested=Math.min(Number.MAX_SAFE_INTEGER,width*height*Math.max(1,frame.capacity)*128);
+    const captured=owner.beginFrame(command,width,height,frame.frameIndex,requested,frame.forwardIncident?.directQualified===true,frame.forwardIncident?.indirectEnabled===true,frame.forwardIncident?.visibilityEnabled!==false);
+    if(!captured){frame.forwardIncident?.qualification?.(Promise.resolve(false));return pending(false);}
+    const view=order==="oit"?state.view:state.separateView;
+    const parameters=order==="oit"?state.parameters:state.separateParameters;
+    const shadingView=order==="oit"?state.shadingView:state.separateShadingView;
+    const lightingEntries=[...baseEntries,{binding:4,resource:{buffer:shadingView}},
+      ...(baseEntries.some(e=>e.binding===NATIVE_SHARED_SHADOW_VOLUME_BINDING)?[]:this.ensureNeutralSharedShadowEntries())];
+    frame.execution.encodePackets(command,()=>{
+      const pass=beginNativeRenderPass(command,287,{label:"Transparency/actual lit receiver capture",colorAttachments:[],
+        depthStencilAttachment:{view:createNativeTextureView(frame.depth),depthReadOnly:true}});
+      for(const [bin,route] of frame.publication.transparentRoutes.entries()){
+        if(route.order!==order||route.refractive||route.unlit||!route.receiver)continue;
+        const descriptor=route.receiver,pipeline=frame.publication.receiverPipeline(bin);
+        const lighting=descriptor.groups[1]!.map(layout=>{
+          const entry=lightingEntries.find(e=>e.binding===layout.binding);
+          if(!entry)throw new Error("Forward receiver missing actual lighting "+layout.binding);return entry;
+        });
+        pass.setBindGroup(1,this.groups.create(device,{layout:pipeline.layouts[1]!,entries:lighting}));
+        const feedback=descriptor.groups[2]!.some(e=>e.binding===1);
+        pass.setBindGroup(2,this.groups.create(device,{layout:pipeline.layouts[2]!,entries:[
+          {binding:0,resource:{buffer:frame.publication.data}},{binding:5,resource:{buffer:frame.publication.transparentDirectory}},
+          {binding:4,resource:{buffer:state.inputs[bin]!}},...(feedback?[{binding:1,resource:{buffer:frame.virtualFeedback!}}]:[])
+        ]}));
+        pass.setBindGroup(3,this.groups.create(device,{layout:pipeline.layouts[3]!,entries:descriptor.groups[3]!.length?route.materialEntries:[]}));
+        for(let side=0;side<2;side++){
+          const packetBin=2*bin+side,geometry=frame.geometry;
+          const entries:GPUBindGroupEntry[]=[
+            {binding:0,resource:{buffer:frame.execution.hwClusters}},{binding:2,resource:{buffer:geometry.residentClusters}},
+            {binding:3,resource:{buffer:geometry.instances}},{binding:4,resource:{buffer:view}},
+            ...(descriptor.groups[0]!.some(e=>e.binding===5)?[{binding:5,resource:{buffer:state.routes[packetBin]!}}]:[]),
+            ...(descriptor.groups[0]!.some(e=>e.binding===6)?[{binding:6,resource:{buffer:frame.execution.binControl}}]:[]),
+            ...geometry.banks.map((buffer,bank)=>({binding:7+bank,resource:{buffer}})),
+            {binding:13,resource:createNativeTextureView(frame.depth)},{binding:14,resource:{buffer:parameters}},
+            {binding:15,resource:{buffer:captured.arena}}
+          ];
+          pass.setBindGroup(0,this.groups.create(device,{layout:pipeline.layouts[0]!,entries}));
+          const offset=(VIEW_GEOMETRY_BIN_HEADER_WORDS+packetBin*VIEW_GEOMETRY_BIN_WORDS+VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET)*4;
+          if(order==="separate"&&side===1){pass.setPipeline(pipeline.pipelines[1]!);pass.drawIndirect(frame.execution.binControl,offset);pass.setPipeline(pipeline.pipelines[0]!);}
+          else pass.setPipeline(pipeline.pipelines[side&1]!);
+          pass.drawIndirect(frame.execution.binControl,offset);
+        }
+      }
+      pass.end();
+    });
+    const encoding=owner.encode(command,captured,frame.forwardIncident!);
+    if(!encoding.published){frame.forwardIncident?.qualification?.(Promise.resolve(false));return pending(false);}
+    if(frame.forwardIncident?.qualification)frame.forwardIncident.qualification(owner.qualify(command,captured));
+    return {compose:true,lightingEntries:[...baseEntries,...captured.lightingEntries]};
+  }
+
+  oitLayerBytes(width:number,height:number):number {
+    const limits=this.graphics.device.limits,limit=Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize);
+    const initial=nativeOitArenaLayout(width,height,limit);
+    let state=this.oitDemand;
+    if(!state||state.width!==width||state.height!==height){
+      state={width,height,requested:width*height*2,allocated:0,observed:0,pending:false,observedFrame:-1};this.oitDemand=state;
+    }
+    const budget=this.graphics.vram_governor.budgetBytes;
+    // A bound same-size graph is reusable. A larger graph must fit actual
+    // current headroom before the previous last-use fence, not just its delta.
+    const headroom=budget===null?limit:Math.max(0,budget-this.graphics.resource_accounting.totalBytes);
+    const admitted=Math.min(limit,Math.max(state.allocated,headroom));
+    if(admitted<initial.headerWords*4)return Math.max(initial.legacyWords*4,state.allocated);
+    return nativeOitArenaLayout(width,height,admitted,state.requested).bytes;
+  }
+
+  /** Actual same-fence asynchronous demand observation for the next frame.
+   * It never controls the emitting GPU command or hides its pending status. */
+  private observeExactOitDemand(command:GPUCommandContext,frame:NativeTransparencyFrame,capacity:number,headerOffset:number):void{
+    const state=this.oitDemand;
+    if(!state||state.width!==frame.depth.width||state.height!==frame.depth.height)return;
+    const staging=command.device.createBuffer({label:"Transparency/current exact demand",size:8,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    command.copyBufferToBuffer(frame.layers,headerOffset,staging,0,8);
+    const cleanup=()=>staging.destroy();
+    command.observeSubmission({
+      submitted:fence=>{void fence.then(async()=>{
+        try{
+          await staging.mapAsync(GPUMapMode.READ);
+          const words=new Uint32Array(staging.getMappedRange()),observed=words[0]!,pending=words[1]!==0;
+          staging.unmap();
+          if(this.stopped||this.oitDemand!==state||state.observedFrame>frame.frameIndex)return;
+          state.observed=observed;state.pending=pending;state.observedFrame=frame.frameIndex;
+          if(pending&&observed>capacity){
+            // Monotonic bounded geometric headroom avoids a new graph for
+            // each small raster count fluctuation. Exact count stays in receipt.
+            state.requested=Math.max(state.requested,Math.min(0xffffffff,Math.ceil(observed*1.125)));
+          }
+        }catch{/* no fabricated demand */}finally{cleanup();}
+      },cleanup);},aborted:cleanup,failed:cleanup
+    });
+  }
+
   encode(command: GPUCommandContext, frame: NativeTransparencyFrame): void {
     if (this.stopped || command.closed || frame.publication.transparentRoutes.length === 0) {
       throw new Error("Native transparency requires a live complete forward publication");
@@ -461,9 +604,18 @@ export class NativeTransparency {
       0,
       16
     );
-    const vec4Groups = Math.ceil(frame.layers.size / 16 / 256);
-    command.writeBuffer(state.clearParams, 0, new Uint32Array([vec4Groups, 65535, 0, 0]).buffer, 0, 16);
-    encoder.clearBuffer(state.clearState, 0, 4);
+    const pixels=frame.depth.width*frame.depth.height;
+    const legacyWords=pixels*NATIVE_OIT_LAYER_COUNT;
+    const headerWords=Math.ceil((legacyWords+4+pixels+Math.ceil(pixels/32))/4)*4;
+    const exact=frame.layers.size>=headerWords*4;
+    if(this.oitDemand?.width===frame.depth.width&&this.oitDemand.height===frame.depth.height)this.oitDemand.allocated=frame.layers.size;
+    const clearWords=exact?headerWords:legacyWords;
+    const vec4Groups = Math.ceil(clearWords / 4 / 256);
+    command.writeBuffer(state.clearParams, 0, new Uint32Array([vec4Groups, 65535, legacyWords/4,clearWords/4]).buffer, 0, 16);
+    // Empty packet frames still have a valid empty exact receipt. Headers reset
+    // independently; no shaded fragment means resolve never consumes the heads.
+    if(exact)encoder.clearBuffer(frame.layers,legacyWords*4,16);
+    encoder.clearBuffer(state.clearState, 0, 16);
     encoder.copyBufferToBuffer(frame.preExposure, 0, state.parameters, 0, 4);
     encoder.copyBufferToBuffer(frame.camera, 384, state.view, 0, 64);
     encoder.copyBufferToBuffer(frame.camera, 128, state.view, 64, 64);
@@ -471,6 +623,7 @@ export class NativeTransparency {
     const prepareClearPipeline = this.prepareClearLayers.requirePrepared();
     const clearPipeline = this.clearLayers.requirePrepared();
     let indirectDraws = 0;
+    const forward=this.prepareForwardReceivers(command,frame,state,"oit");
     const phases = frame.temporal ? ["insert", "shade", "temporal"] : ["insert", "shade"];
     for (const phase of phases) {
       const insertion = phase === "insert";
@@ -506,7 +659,7 @@ export class NativeTransparency {
             0,
             this.groups.create(device, {
               layout: clearPipeline.getBindGroupLayout(0),
-              entries: [{ binding: 0, resource: { buffer: frame.layers } }]
+              entries: [{ binding: 0, resource: { buffer: frame.layers } },{binding:1,resource:{buffer:state.clearParams}}]
             })
           );
           clear.dispatchWorkgroupsIndirect(state.clearIndirect, 0);
@@ -562,18 +715,19 @@ export class NativeTransparency {
           if (route.order !== "oit" || route.refractive) {
             continue;
           }
+          const compose=!temporal&&!insertion&&forward.compose&&route.receiverCompose!==undefined;
           const compiled = temporal ? frame.publication.temporalPipeline(bin) : insertion
             ? frame.publication.insertionPipeline(bin)
-            : frame.publication.forwardPipeline(bin);
-          const hasSharedShadow = frame.lightingEntries.some(
+            : compose?frame.publication.receiverComposePipeline(bin):frame.publication.forwardPipeline(bin);
+          const hasSharedShadow = forward.lightingEntries.some(
             (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
           );
           const lightingEntries = [
-            ...frame.lightingEntries,
+            ...forward.lightingEntries,
             { binding: 4, resource: { buffer: state.shadingView } },
             ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
           ];
-          const descriptor = temporal ? route.temporal! : insertion ? route.insertion! : route.descriptor;
+          const descriptor = temporal ? route.temporal! : insertion ? route.insertion! : compose?route.receiverCompose!:route.descriptor;
           const lighting = descriptor.groups[1]!.map((layout) => {
             const entry = lightingEntries.find((entry) => entry.binding === layout.binding);
             if (!entry) {
@@ -641,13 +795,25 @@ export class NativeTransparency {
         }
         pass.end();
       });
+      // All insertion packets are now known; same-command proof, no CPU
+      // readback or partial-prefix admission. Uncertified cases keep CAS.
+      if(insertion&&exact&&this.gateExactRequestCounter)encoder.copyBufferToBuffer(state.clearState,8,frame.layers,(legacyWords+2)*4,4);
+    }
+    if(exact){
+      const p=this.sortLayers.requirePrepared();
+      const pass=beginNativeComputePass(command,349,{label:"Transparency/actual fragment order"});
+      pass.setPipeline(p);
+      pass.setBindGroup(0,this.groups.create(device,{layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:frame.layers}},{binding:1,resource:{buffer:state.clearParams}}]}));
+      const groups=Math.ceil(pixels/64),x=Math.min(65535,groups);
+      pass.dispatchWorkgroups(x,Math.ceil(groups/65535));pass.end();
+      this.observeExactOitDemand(command,frame,Math.floor((frame.layers.size/4-headerWords)/8),legacyWords*4);
     }
     recordNativeFact(encoder, "transparency.routes", frame.publication.transparentRoutes.length);
     recordNativeFact(encoder, "transparency.indirectDraws", indirectDraws);
     recordNativeFact(
       encoder,
       "transparency.attachmentBytes",
-      frame.depth.width * frame.depth.height * (28 + NATIVE_OIT_LAYER_COUNT * 4 + (frame.temporal ? 20 : 0))
+      frame.depth.width * frame.depth.height * (28 + (frame.temporal ? 20 : 0)) + frame.layers.size
     );
   }
 
@@ -719,11 +885,12 @@ export class NativeTransparency {
     encoder.copyBufferToBuffer(frame.camera, 128, state.separateView, 64, 64);
     encoder.copyBufferToBuffer(frame.camera, 240, state.separateView, 128, 12);
 
-    const hasSharedShadow = frame.lightingEntries.some(
+    const forward=this.prepareForwardReceivers(command,frame,state,"separate");
+    const hasSharedShadow = forward.lightingEntries.some(
       (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
     );
     const lightingEntries = [
-      ...frame.lightingEntries,
+      ...forward.lightingEntries,
       { binding: 4, resource: { buffer: state.separateShadingView } },
       ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
     ];
@@ -824,8 +991,9 @@ export class NativeTransparency {
         if (first) {
           separateRoutes++;
         }
-        const compiled = frame.publication.forwardPipeline(bin);
-        const descriptor = route.descriptor;
+        const compose=forward.compose&&route.receiverCompose!==undefined;
+        const compiled=compose?frame.publication.receiverComposePipeline(bin):frame.publication.forwardPipeline(bin);
+        const descriptor=compose?route.receiverCompose!:route.descriptor;
         const lighting = descriptor.groups[1]!.map((layout) => {
           const entry = lightingEntries.find((candidate) => candidate.binding === layout.binding);
           if (!entry) {
@@ -1533,7 +1701,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         clearState: makeStorage(
           "Transparency/clear state",
           16,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
         ),
         clearIndirect: makeStorage(
           "Transparency/clear indirect args",
@@ -1579,6 +1747,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   releaseFrameResources(completion: Promise<void>): void {
+    this.forwardIncident?.retire();this.forwardIncident=null;
     this.releaseSeparateHistory(completion);
     const state = this.state;
     if (!state) {
@@ -1595,6 +1764,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
     this.stopped = true;
+    this.forwardIncident?.retire();this.forwardIncident=null;
     this.groups.clear();
     if (this.state) {
       this.release(this.state);

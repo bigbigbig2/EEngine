@@ -1,15 +1,58 @@
-/**
- * High-speed receiver-driven demand marking for Local Light VSM.
- * - Runs at half-resolution (2x2 stride with 4-phase temporal sub-pixel jitter), hitting
- *   every 64x64 virtual shadow page ~256x/frame at 4x lower thread count.
- * - Cooperative 64-lane AABB culling of up to 64 shadow-casting local lights per 8x8 tile.
- * - Lock-free read-before-atomicOr bitset marking eliminates 64-way LDS/global atomic
- *   serialization (99.99% of pixels execute zero atomics once a page bit is set).
- */
+/** Current receiver-driven LocalVSM demand. Every real depth receiver participates;
+ * an exactly bounded coherent tile may publish a conservative page envelope once.
+ * Physical filter/bias support determines the requested pages, not face counts. */
+import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
 import { LOCAL_VSM_ABI_WGSL } from "../../gpu/GpuLocalVsmAbi.js";
+import { subgroupDirectivesWgsl, type WebGpuGeometryCapabilities } from "../subgroup_primitives.js";
 
-export const VSM_LOCAL_DEMAND_WGSL = /* wgsl */ `
+export const LOCAL_VSM_FOOTPRINT_SUPPORT_WGSL = /* wgsl */ `
+// Fractional-linear projection of a world AABB. Extrema occur at box
+// vertices while w is positive. An interval that crosses w=0 cannot justify
+// a narrow footprint; use the full intersecting face, never clamp away support.
+struct DemandRect { lo: vec2f, hi: vec2f, valid: bool }
+fn demand_project_rect(proj: mat4x4f, center: vec3f, extent: vec3f) -> DemandRect {
+  let c = proj * vec4f(center, 1.0);
+  let e = abs(proj[0]) * extent.x + abs(proj[1]) * extent.y + abs(proj[2]) * extent.z;
+  let a = c - e; let b = c + e;
+  if b.w <= 1e-4 || a.x > b.w || b.x < -b.w || a.y > b.w || b.y < -b.w {
+    return DemandRect(vec2f(0.0), vec2f(0.0), false);
+  }
+  if a.w <= 1e-4 { return DemandRect(vec2f(0.0), vec2f(0.999999), true); }
+  let n0 = min(min(a.xy / a.w, a.xy / b.w), min(b.xy / a.w, b.xy / b.w));
+  let n1 = max(max(a.xy / a.w, a.xy / b.w), max(b.xy / a.w, b.xy / b.w));
+  let lo = clamp(vec2f(n0.x * 0.5 + 0.5, 0.5 - n1.y * 0.5), vec2f(0.0), vec2f(0.999999));
+  let hi = clamp(vec2f(n1.x * 0.5 + 0.5, 0.5 - n0.y * 0.5), vec2f(0.0), vec2f(0.999999));
+  return DemandRect(lo, hi, true);
+}
+fn demand_mip(world_pixel: f32, base_texel: f32) -> u32 {
+  return min(u32(floor(log2(max((1.5 * world_pixel) / max(base_texel,1e-6), 1.0)))), LOCAL_VSM_MIP_COUNT - 1u);
+}
+// The actual sampler supports bilinear (1 texel), rotated PCF (1.85),
+// and PCSS search/filter (48/56). Bound all possible blockers and bias normals
+// without inventing a depth or changing their physical estimator. The normal
+// and ray offset formulas in vsm_local_sampling both fit 1.5+3.64*bias (also bounds the base-mip classifier).
+fn demand_filter_texels(mode: u32) -> f32 {
+  return select(select(1.0, 2.85, mode == 1u), 57.0, mode == 2u);
+}
+fn demand_support(header: LocalVsmLightHeader, clip_w: f32, focal: f32, mip: u32) -> f32 {
+  let texels = f32(local_vsm_mip_axis(mip) * LOCAL_VSM_PAGE_SIZE);
+  let world_texel = (2.0 * max(clip_w,1e-4) / focal) / texels;
+  let bias_world = world_texel * (1.5 + 3.64 * max(header.params.w,0.0));
+  // Filtering along the biased face's right/up axes: two directions within
+  // one enclosing world box at the maximum possible biased projection depth.
+  let tap_world = 2.0 * demand_filter_texels(header.info.z) * (clip_w + bias_world) / max(focal * texels,1e-6);
+  return bias_world + tap_world;
+}
+`;
+
+/** Optional exact reduction variant. Scalar remains the production default until measured. */
+export function vsmLocalDemandWgsl(caps?: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity">): string {
+  const subgroup = !!(caps?.subgroups && caps.subgroupId && caps.subgroupUniformity);
+  return /* wgsl */ `${subgroup ? subgroupDirectivesWgsl(caps!) : ""}
 ${LOCAL_VSM_ABI_WGSL}
+${LOCAL_VSM_FOOTPRINT_SUPPORT_WGSL}
+fn saturate(v:f32)->f32{return clamp(v,0.0,1.0);}
+${LIGHT_ATTENUATION_WGSL}
 
 struct LocalVsmConstants {
   inverse_view_proj: mat4x4f,
@@ -24,6 +67,7 @@ struct LocalVsmConstants {
 @group(0) @binding(2) var<storage, read> light_headers: array<LocalVsmLightHeader>;
 @group(0) @binding(3) var<storage, read> face_projections: array<LocalVsmFaceProjection>;
 @group(0) @binding(4) var<storage, read_write> requested_bits: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read> source_optics: array<vec4f>;
 
 var<workgroup> wg_min_x: atomic<u32>;
 var<workgroup> wg_min_y: atomic<u32>;
@@ -35,6 +79,8 @@ var<workgroup> wg_any_valid: atomic<u32>;
 var<workgroup> wg_any_valid_uniform: u32;
 var<workgroup> wg_light_mask_lo: atomic<u32>;
 var<workgroup> wg_light_mask_hi: atomic<u32>;
+var<workgroup> wg_envelope_mask: atomic<u32>;
+var<workgroup> wg_envelope_mask_hi: atomic<u32>;
 
 fn ordered_float_encode(v: f32) -> u32 {
   let bits = bitcast<u32>(v);
@@ -56,11 +102,115 @@ fn mark_entry_fast(entry: u32) {
   }
 }
 
+${subgroup ? /* wgsl */ `
+// Actual virtual page rows are contiguous by ABI. Publish exactly the old
+// set of page bits in at most two word ORs instead of one per page.
+fn demand_low_bits(n:u32)->u32{
+  if n>=32u{return 0xffffffffu;}
+  return (1u<<n)-1u;
+}
+fn demand_mark_mask(word:u32,mask:u32){
+  if (atomicLoad(&requested_bits[word])&mask)!=mask {atomicOr(&requested_bits[word],mask);}
+}
+fn demand_mark_row(first:u32,count:u32){
+  let word=first>>5u;let bit=first&31u;
+  let first_count=min(count,32u-bit);
+  demand_mark_mask(word,demand_low_bits(first_count)<<bit);
+  let remain=count-first_count;
+  if remain>0u {demand_mark_mask(word+1u,demand_low_bits(remain));}
+}`:""}
 fn world_from_depth(pixel: vec2u, depth: f32) -> vec3f {
   let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(constants.viewport_and_lights.xy);
   let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
   let clip = constants.inverse_view_proj * vec4f(ndc, depth, 1.0);
   return clip.xyz / max(abs(clip.w), 1e-6) * select(-1.0, 1.0, clip.w >= 0.0);
+}
+
+fn demand_mark_rect(face: u32, mip: u32, rect: DemandRect) {
+  if !rect.valid { return; }
+  let axis = local_vsm_mip_axis(mip);
+  let lo = min(vec2u(rect.lo * f32(axis)), vec2u(axis - 1u));
+  let hi = min(vec2u(rect.hi * f32(axis)), vec2u(axis - 1u));
+  ${subgroup?`for(var y=lo.y;y<=hi.y;y++){
+    demand_mark_row(local_vsm_entry_index(face,mip,vec2u(lo.x,y)),hi.x-lo.x+1u);
+  }`:`for(var y=lo.y; y<=hi.y; y++) { for(var x=lo.x; x<=hi.x; x++) {
+    mark_entry_fast(local_vsm_entry_index(face,mip,vec2u(x,y)));
+  } }`}
+}
+fn demand_root_prefetch(face: u32, r: DemandRect, mip: u32, moving: bool) {
+  // Coarse pages remain progressive fallback demand only, not proof of the
+  // requested finer footprint. Actual consumers must keep that distinction.
+  if moving && mip < 2u { demand_mark_rect(face,mip+1u,r); }
+  if moving && mip < 3u { demand_mark_rect(face,3u,r); }
+  if mip < LOCAL_VSM_MIP_COUNT-1u { demand_mark_rect(face,LOCAL_VSM_MIP_COUNT-1u,r); }
+}
+fn demand_light_moving(header: LocalVsmLightHeader, ctrl: u32) -> bool {
+  return (ctrl & 8u)==0u && (ctrl&22u)!=0u && (((header.info.w&0x10000u)!=0u)||((ctrl&6u)!=0u));
+}
+// Same finite-source positivity as the real LightDatabase incident evaluator.
+// Projection support is separate: a positive source outside its existing map
+// remains unsupported, never silently interpreted as occluded/no light.
+fn demand_has_positive_source(optics:vec4f, emitter_direction:vec3f, header:LocalVsmLightHeader, receiver:vec3f, light_pos:vec3f)->bool {
+  let delta=light_pos-receiver;let dist2=dot(delta,delta);
+  if(optics.x>0.0&&optics.x<1e18){let bound=optics.x+optics.y;if(dist2>=bound*bound){return false;}}
+  let dist=sqrt(dist2);
+  if(!(light_sphere_distance_attenuation(dist,optics.y,optics.x)>0.0)){return false;}
+  if(header.info.y!=1u){return true;}
+  let sin_r=optics.y/max(dist,max(optics.y,1.0e-2));
+  return light_get_sphere_spot_attenuation(optics.z,optics.w,dot(delta/max(dist,1.0e-7),-emitter_direction),sin_r)>0.0;
+}
+fn demand_tile_may_have_source(optics:vec4f,f:vec3f,header:LocalVsmLightHeader,bmin:vec3f,bmax:vec3f,light_pos:vec3f)->bool {
+  if(optics.x>0.0&&optics.x<1e18&&length(clamp(light_pos,bmin,bmax)-light_pos)>optics.x+max(0.0,optics.y)+max(1e-5,2e-6*optics.x)){return false;}
+  if(header.info.y!=1u||optics.z<=0.0){return true;}
+  let d=(bmin+bmax)*0.5-light_pos;
+  let along=dot(d,f);let off=length(d-f*along);
+  let radius=length((bmax-bmin)*0.5)+max(0.0,optics.y)+max(1e-5,2e-6*length(d));
+  // The source sphere plus receiver bounding sphere encloses every marginal
+  // quadrature direction; only discard a tile proved wholly outside the cone.
+  let sin_cone=sqrt(max(0.0,1.0-optics.z*optics.z));
+  return along+radius>=0.0&&off*optics.z<=along*sin_cone+radius;
+}
+// A real receiver envelope may share a single page-set publication if every
+// contained receiver has the same requested mip, same cubemap face and the
+// complete expanded support is a small rectangle inside that face. Otherwise
+// preserve the original exact per-receiver logical demand; no approximate
+// geometry/quality decision depends on this optimization.
+fn demand_try_envelope(header: LocalVsmLightHeader, minp: vec3f, maxp: vec3f) -> bool {
+  let center=(minp+maxp)*0.5; let extent=(maxp-minp)*0.5;
+  let first=header.info.x; let count=header.info.y;
+  if count==0u || first>=constants.viewport_and_lights.w { return false; }
+  let delta=center-face_projections[first].light_pos_and_range.xyz;
+  let side=select(0u,local_vsm_select_cube_face(delta),count==6u);
+  let face=first+side;
+  if face>=constants.viewport_and_lights.w { return false; }
+  let proj=face_projections[face].light_view_proj;
+  let clip=proj*vec4f(center,1.0);
+  let ce=abs(proj[0])*extent.x+abs(proj[1])*extent.y+abs(proj[2])*extent.z;
+  let wlo=clip.w-ce.w; let whi=clip.w+ce.w;
+  if wlo<=1e-4 || abs(clip.x)+ce.x>=wlo || abs(clip.y)+ce.y>=wlo { return false; }
+  let focal=max(length(vec3f(proj[0].x,proj[1].x,proj[2].x)),1e-4);
+  let cam=constants.camera_pos_fov.xyz;
+  let minDist=max(length(clamp(cam,minp,maxp)-cam),0.15);
+  let maxDist=max(length(max(abs(minp-cam),abs(maxp-cam))),0.15);
+  let px=max(constants.camera_pos_fov.w,1e-5);
+  let m0=demand_mip(minDist*px,(2.0*whi/focal)/LOCAL_VSM_VIRTUAL_RESOLUTION);
+  let m1=demand_mip(maxDist*px,(2.0*wlo/focal)/LOCAL_VSM_VIRTUAL_RESOLUTION);
+  if m0!=m1 { return false; }
+  let support=demand_support(header,whi,focal,m0);
+  let expanded=extent+vec3f(support);
+  let ee=abs(proj[0])*expanded.x+abs(proj[1])*expanded.y+abs(proj[2])*expanded.z;
+  let ew=clip.w-ee.w;
+  if ew<=1e-4 || abs(clip.x)+ee.x>=ew || abs(clip.y)+ee.y>=ew { return false; }
+  let rect=demand_project_rect(proj,center,expanded);
+  if !rect.valid { return false; }
+  let ax=f32(local_vsm_mip_axis(m0));
+  let size=vec2u(rect.hi*ax)-vec2u(rect.lo*ax)+vec2u(1u);
+  // This only selects work organization, not mip or physical tap coverage.
+  // For wide or seam-crossing tiles preserve actual per-receiver publication.
+  if size.x*size.y>4u { return false; }
+  demand_mark_rect(face,m0,rect);
+  demand_root_prefetch(face,rect,m0,demand_light_moving(header,constants.partition_and_flags.w));
+  return true;
 }
 
 @compute @workgroup_size(8, 8)
@@ -83,22 +233,14 @@ fn main(
     atomicStore(&wg_any_valid, 0u);
     atomicStore(&wg_light_mask_lo, 0u);
     atomicStore(&wg_light_mask_hi, 0u);
+    atomicStore(&wg_envelope_mask, 0u);
+    atomicStore(&wg_envelope_mask_hi, 0u);
   }
   workgroupBarrier();
 
   let dims = constants.viewport_and_lights.xy;
-  let frame_phase = constants.atlas_and_frame.w;
+  let pixel = gid.xy;
   let ctrl_flags = constants.partition_and_flags.w;
-  // Card F2: on dynamic light/caster frames (ctrl_flags bit 5), drop stride from 4x4 to 2x2
-  // (half-res 4-phase) so moving lights with 0 cross-frame page cache never miss fine pages.
-  let use_half = (ctrl_flags & 32u) != 0u;
-  let stride = select(4u, 2u, use_half);
-  let sub = select(
-    vec2u(frame_phase & 3u, (frame_phase >> 2u) & 3u),
-    vec2u(frame_phase & 1u, (frame_phase >> 1u) & 1u),
-    use_half
-  );
-  let pixel = gid.xy * stride + sub;
 
   var has_surface = false;
   var world_pos = vec3f(0.0);
@@ -110,17 +252,41 @@ fn main(
       if (all(candidate == candidate) && all(abs(candidate) < vec3f(1e6))) {
         has_surface = true;
         world_pos = candidate;
-        atomicStore(&wg_any_valid, 1u);
+        ${subgroup ? "" : `atomicStore(&wg_any_valid, 1u);
         atomicMin(&wg_min_x, ordered_float_encode(world_pos.x));
         atomicMin(&wg_min_y, ordered_float_encode(world_pos.y));
         atomicMin(&wg_min_z, ordered_float_encode(world_pos.z));
         atomicMax(&wg_max_x, ordered_float_encode(world_pos.x));
         atomicMax(&wg_max_y, ordered_float_encode(world_pos.y));
-        atomicMax(&wg_max_z, ordered_float_encode(world_pos.z));
+        atomicMax(&wg_max_z, ordered_float_encode(world_pos.z));`}
       }
     }
   }
-  workgroupBarrier();
+  ${subgroup ? /* wgsl */ `
+  // Every invocation participates, including sky, invalid depth and partial
+  // workgroups at viewport edges. Reduce the SAME ordered u32 keys (not f32
+  // min/max, which would have distinct signed-zero semantics). The sentinel
+  // cannot be an encoded valid finite receiver under the original bounds.
+  let encoded = vec3u(ordered_float_encode(world_pos.x),ordered_float_encode(world_pos.y),ordered_float_encode(world_pos.z));
+  let min_key = select(vec3u(0xffffffffu),encoded,has_surface);
+  let max_key = select(vec3u(0u),encoded,has_surface);
+  let sg_min_x = subgroupMin(min_key.x);
+  let sg_min_y = subgroupMin(min_key.y);
+  let sg_min_z = subgroupMin(min_key.z);
+  let sg_max_x = subgroupMax(max_key.x);
+  let sg_max_y = subgroupMax(max_key.y);
+  let sg_max_z = subgroupMax(max_key.z);
+  // Once per nonempty physical subgroup; no assumed width or lane mapping.
+  if (subgroupElect() && sg_min_x != 0xffffffffu) {
+    atomicStore(&wg_any_valid, 1u);
+    atomicMin(&wg_min_x, sg_min_x);
+    atomicMin(&wg_min_y, sg_min_y);
+    atomicMin(&wg_min_z, sg_min_z);
+    atomicMax(&wg_max_x, sg_max_x);
+    atomicMax(&wg_max_y, sg_max_y);
+    atomicMax(&wg_max_z, sg_max_z);
+  }
+  ` : ""}workgroupBarrier();
 
   if (lane == 0u) {
     wg_any_valid_uniform = atomicLoad(&wg_any_valid);
@@ -149,7 +315,11 @@ fn main(
       let closest = clamp(light_pos_range.xyz, tile_min, tile_max);
       let delta = closest - light_pos_range.xyz;
       let range = light_pos_range.w;
-      if (dot(delta, delta) <= range * range) {
+      if (dot(delta, delta) <= range * range && demand_tile_may_have_source(source_optics[lane*2u],source_optics[lane*2u+1u].xyz,header,tile_min,tile_max,light_pos_range.xyz)) {
+        if demand_try_envelope(header,tile_min,tile_max) {
+          if lane<32u { atomicOr(&wg_envelope_mask,1u<<lane); }
+          else { atomicOr(&wg_envelope_mask_hi,1u<<(lane-32u)); }
+        }
         if (lane < 32u) {
           atomicOr(&wg_light_mask_lo, 1u << lane);
         } else {
@@ -166,8 +336,8 @@ fn main(
 
   let cam_dist = max(length(world_pos - constants.camera_pos_fov.xyz), 0.15);
   let world_pixel = cam_dist * max(constants.camera_pos_fov.w, 1e-5);
-  let mask_lo = atomicLoad(&wg_light_mask_lo);
-  let mask_hi = atomicLoad(&wg_light_mask_hi);
+  let mask_lo = atomicLoad(&wg_light_mask_lo) & ~atomicLoad(&wg_envelope_mask);
+  let mask_hi = atomicLoad(&wg_light_mask_hi) & ~atomicLoad(&wg_envelope_mask_hi);
 
   for (var half = 0u; half < 2u; half++) {
     var mask = select(mask_hi, mask_lo, half == 0u);
@@ -178,7 +348,6 @@ fn main(
       let header = light_headers[light_idx];
       let first_face = header.info.x;
       let face_count = header.info.y;
-      let header_moved = (header.info.w & 0x10000u) != 0u;
       if (face_count == 0u || first_face >= constants.viewport_and_lights.w) {
         continue;
       }
@@ -186,7 +355,7 @@ fn main(
       let light_range = face_projections[first_face].light_pos_and_range.w;
       let to_receiver = world_pos - light_pos;
       let dist2 = dot(to_receiver, to_receiver);
-      if (dist2 > light_range * light_range || dist2 < 1e-8) {
+      if (dist2 > light_range * light_range || dist2 < 1e-8 || !demand_has_positive_source(source_optics[light_idx*2u],source_optics[light_idx*2u+1u].xyz,header,world_pos,light_pos)) {
         continue;
       }
 
@@ -205,145 +374,36 @@ fn main(
       if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         continue;
       }
-      let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-
       let focal_scale = max(
         length(vec3f(proj.light_view_proj[0].x, proj.light_view_proj[1].x, proj.light_view_proj[2].x)),
         1e-4
       );
       let vsm_texel_world = (2.0 * clip.w / focal_scale) / LOCAL_VSM_VIRTUAL_RESOLUTION;
-      let ratio = (world_pixel * 1.5) / max(vsm_texel_world, 1e-6);
-      let any_dynamic_frame = (ctrl_flags & 8u) == 0u && (ctrl_flags & 22u) != 0u;
-      let light_moved = any_dynamic_frame && (header_moved || (ctrl_flags & 6u) != 0u);
-      let multi_moving = (ctrl_flags & 128u) != 0u;
-      let revert_f2 = (ctrl_flags & 64u) != 0u;
-      let revert_pcss_quality = (ctrl_flags & 256u) != 0u;
-      // Cap multi-light scenes (> 12 faces, e.g. 3..8 point/spot lights competing for 1024 physical slots)
-      // at mip 1 (1024x1024/face = 6 Mpx/point-light) when static, and mip 2 (512x512/face) when > 18 moving
-      // faces compete simultaneously so 100% of mip 4/3/2 pages fit inside the per-frame dirty budget with
-      // 0 black flashes and <= 0.60 ms GPU time (automatically refining back to mip 1 when lights stop moving!).
-      let static_min_mip = select(0u, 1u, constants.viewport_and_lights.w > 12u);
-      let min_mip = select(static_min_mip, max(static_min_mip, 2u), !revert_f2 && multi_moving && light_moved);
-      let mip = clamp(u32(floor(log2(max(ratio, 1.0)))), min_mip, LOCAL_VSM_MIP_COUNT - 1u);
-      let axis = local_vsm_mip_axis(mip);
-      let axis_f = f32(axis);
-      let max_p = vec2u(axis - 1u);
-      let page_xy = min(vec2u(uv * axis_f), max_p);
-      mark_entry_fast(local_vsm_entry_index(face_idx, mip, page_xy));
-
-      // M2f: wide soft-penumbra PCSS reaches up to 48..56 texels; dilate same-face neighbor pages
-      // within 52 texels (static) / 32 texels (moving) when <= 18 faces (<= 3 point lights) compete
-      // so cross-page taps stay on resident same-mip neighbors without overflowing the 1024-slot pool
-      // in dense 4..8 point-light scenes (> 18 faces).
-      let legacy_border = select(16.5, 8.5, multi_moving && light_moved);
-      let m2f_border = select(legacy_border, select(52.0, 32.0, light_moved), constants.viewport_and_lights.w <= 18u);
-      let border_texels = select(select(m2f_border, legacy_border, revert_pcss_quality), 4.5, revert_f2);
-      let margin_uv = border_texels / (axis_f * f32(LOCAL_VSM_PAGE_SIZE));
-      // Always dilate same-face neighbor pages within the cross-page PCF/PCSS margin (even on
-      // static frames!) so BORDER=0 cross-page taps never hit a coarser mip cliff or missing page.
-      let lo_xy = min(vec2u(max(uv - vec2f(margin_uv), vec2f(0.0)) * axis_f), max_p);
-      let hi_xy = min(vec2u(min(uv + vec2f(margin_uv), vec2f(0.999999)) * axis_f), max_p);
-      if (any(lo_xy != page_xy) || any(hi_xy != page_xy)) {
-        if (revert_f2) {
-          if (lo_xy.x != page_xy.x) {
-            mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(lo_xy.x, page_xy.y)));
-          }
-          if (hi_xy.x != page_xy.x) {
-            mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(hi_xy.x, page_xy.y)));
-          }
-          if (lo_xy.y != page_xy.y) {
-            mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(page_xy.x, lo_xy.y)));
-          }
-          if (hi_xy.y != page_xy.y) {
-            mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(page_xy.x, hi_xy.y)));
-          }
-        } else {
-          for (var py = lo_xy.y; py <= hi_xy.y; py++) {
-            for (var px = lo_xy.x; px <= hi_xy.x; px++) {
-              if (px != page_xy.x || py != page_xy.y) {
-                mark_entry_fast(local_vsm_entry_index(face_idx, mip, vec2u(px, py)));
-              }
-            }
-          }
+      let mip = demand_mip(world_pixel,vsm_texel_world);
+      let support = demand_support(header,clip.w,focal_scale,mip);
+      let extent = vec3f(support);
+      // Project the actual receiver/filter envelope to every intersected face.
+      // Adjacent cube face support is not a single border sample; every page
+      // covered by the conservative projection is requested.
+      let pe=abs(proj.light_view_proj[0])*support+abs(proj.light_view_proj[1])*support+abs(proj.light_view_proj[2])*support;
+      let inside=clip.w-pe.w>1e-4 && abs(clip.x)+pe.x<clip.w-pe.w && abs(clip.y)+pe.y<clip.w-pe.w;
+      // The common non-seam pixel does not loop five irrelevant cube faces.
+      let first_j=select(0u,face_offset,inside);
+      let end_j=select(face_count,face_offset+1u,inside);
+      for(var j=first_j; j<end_j; j++) {
+        let qface=first_face+j;
+        if qface>=constants.viewport_and_lights.w { break; }
+        let qproj=face_projections[qface].light_view_proj;
+        let rect=demand_project_rect(qproj,world_pos,extent);
+        if rect.valid {
+          demand_mark_rect(qface,mip,rect);
+          demand_root_prefetch(qface,rect,mip,demand_light_moving(header,ctrl_flags));
         }
-      }
-      if (light_moved) {
-        if (!revert_f2 && use_half && mip + 1u < 3u) {
-          let next_mip = mip + 1u;
-          let nm_axis = local_vsm_mip_axis(next_mip);
-          let nm_xy = min(vec2u(uv * f32(nm_axis)), vec2u(nm_axis - 1u));
-          mark_entry_fast(local_vsm_entry_index(face_idx, next_mip, nm_xy));
-        }
-        if (mip < 3u) {
-          let m3_axis = local_vsm_mip_axis(3u);
-          let m3_xy = min(vec2u(uv * f32(m3_axis)), vec2u(m3_axis - 1u));
-          mark_entry_fast(local_vsm_entry_index(face_idx, 3u, m3_xy));
-        }
-      }
-      // Card F3: when a point-light receiver sits within the bias/filter margin of a 90-degree cube-face
-      // seam, pre-mark the crossed adjacent cube face's border page so biased_world cross-face re-selection
-      // always hits a resident fine page (0 seam clamp / 0 kink).
-      if (!revert_f2 && face_count == 6u) {
-        let near_seam =
-          uv.x < margin_uv || uv.x > 1.0 - margin_uv || uv.y < margin_uv || uv.y > 1.0 - margin_uv;
-        if (near_seam) {
-          let abs_r = abs(to_receiver);
-          let max_axis = max(abs_r.x, max(abs_r.y, abs_r.z));
-          let seam_band = max_axis * max(margin_uv * 2.5, 0.04);
-          let dom_x = abs_r.x >= abs_r.y && abs_r.x >= abs_r.z;
-          let dom_y = !dom_x && abs_r.y >= abs_r.z;
-          let dom_z = !dom_x && !dom_y;
-          for (var ax = 0u; ax < 3u; ax++) {
-            let is_dom = (ax == 0u && dom_x) || (ax == 1u && dom_y) || (ax == 2u && dom_z);
-            if (is_dom) {
-              continue;
-            }
-            let comp = select(select(to_receiver.z, to_receiver.y, ax == 1u), to_receiver.x, ax == 0u);
-            if (max_axis - abs(comp) <= seam_band) {
-              let push = select(-1.0, 1.0, comp >= 0.0) * (seam_band * 2.0 + 1e-3);
-              let nudged = to_receiver + vec3f(
-                select(0.0, push, ax == 0u),
-                select(0.0, push, ax == 1u),
-                select(0.0, push, ax == 2u)
-              );
-              let adj_offset = local_vsm_select_cube_face(nudged);
-              let adj_face = first_face + adj_offset;
-              if (adj_face != face_idx && adj_face < constants.viewport_and_lights.w) {
-                let adj_proj = face_projections[adj_face];
-                let adj_clip = adj_proj.light_view_proj * vec4f(world_pos, 1.0);
-                if (adj_clip.w > 1e-4) {
-                  let adj_ndc = adj_clip.xyz / adj_clip.w;
-                  let adj_uv = clamp(vec2f(adj_ndc.x * 0.5 + 0.5, 0.5 - adj_ndc.y * 0.5), vec2f(0.0), vec2f(0.999999));
-                  let adj_pxy = min(vec2u(adj_uv * axis_f), max_p);
-                  mark_entry_fast(local_vsm_entry_index(adj_face, mip, adj_pxy));
-                  if (mip < 3u) {
-                    let m3_ax = local_vsm_mip_axis(3u);
-                    let m3_pxy = min(vec2u(adj_uv * f32(m3_ax)), vec2u(m3_ax - 1u));
-                    mark_entry_fast(local_vsm_entry_index(adj_face, 3u, m3_pxy));
-                  }
-                  if (mip < LOCAL_VSM_MIP_COUNT - 1u) {
-                    let m4_ax = local_vsm_mip_axis(LOCAL_VSM_MIP_COUNT - 1u);
-                    let m4_pxy = min(vec2u(adj_uv * f32(m4_ax)), vec2u(m4_ax - 1u));
-                    mark_entry_fast(local_vsm_entry_index(adj_face, LOCAL_VSM_MIP_COUNT - 1u, m4_pxy));
-                  }
-                }
-              }
-            }
-          }
-          // Guarantee coarse mip 4 fallback is always resident on the primary face near cube edges.
-          if (mip < LOCAL_VSM_MIP_COUNT - 1u) {
-            let p4_ax = local_vsm_mip_axis(LOCAL_VSM_MIP_COUNT - 1u);
-            let p4_xy = min(vec2u(uv * f32(p4_ax)), vec2u(p4_ax - 1u));
-            mark_entry_fast(local_vsm_entry_index(face_idx, LOCAL_VSM_MIP_COUNT - 1u, p4_xy));
-          }
-        }
-      }
-      if (mip < LOCAL_VSM_MIP_COUNT - 1u) {
-        let coarse_axis = local_vsm_mip_axis(LOCAL_VSM_MIP_COUNT - 1u);
-        let coarse_xy = min(vec2u(uv * f32(coarse_axis)), vec2u(coarse_axis - 1u));
-        mark_entry_fast(local_vsm_entry_index(face_idx, LOCAL_VSM_MIP_COUNT - 1u, coarse_xy));
       }
     }
   }
 }
 `;
+}
+
+export const VSM_LOCAL_DEMAND_WGSL = vsmLocalDemandWgsl();

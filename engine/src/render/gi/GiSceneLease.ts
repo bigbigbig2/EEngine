@@ -1,10 +1,11 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
-import { geometryQueryIndex } from "../../assets/geometry-product/GeometryQueryProduct.js";
-import { geometryQueryCut, type GeometryQueryCut } from "../../gpu/GeometryQueryCut.js";
+import { geometryQueryIndex, geometryQueryClusterGroup } from "../../assets/geometry-product/GeometryQueryProduct.js";
+import { geometryQueryCut, geometryQueryPartialExactCut, geometryQueryMissingGroupPages, type GeometryQueryCut, type GeometryQueryAssetDemand } from "../../gpu/GeometryQueryCut.js";
 import { GeometryQueryInstanceSnapshot } from "../../gpu/GeometryQueryInstanceSnapshot.js";
 import { GeometryQueryTransforms } from "../../gpu/GeometryQueryTransforms.js";
 import { GeometryQueryWorkingSet } from "../../gpu/GeometryQueryWorkingSet.js";
+import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import type { GpuScene, InstanceSetHandle } from "../../gpu/GpuScene.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease, VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
@@ -13,7 +14,7 @@ import {
   GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES
 } from "../../gpu/GeometryQueryDirectory.js";
 import { GiSceneQuery, type GiSceneQueryDomain } from "./GiSceneQuery.js";
-import { GI_SCENE_ASSET_BYTES, GI_SCENE_NODE_BYTES } from "./GiSceneIndex.js";
+import { GI_SCENE_ASSET_BYTES, GI_SCENE_NODE_BYTES, type GiMissingSubtreeRequest } from "./GiSceneIndex.js";
 
 /** Domain box: half extent around the camera and the inner box that keeps it. */
 export interface GiLeaseWindow {
@@ -31,6 +32,19 @@ export interface GiSceneGeneration {
   readonly query: GiSceneQuery;
   readonly leases: readonly GeometryQueryGeometryLease[];
   readonly products?: readonly VirtualGeometryResidency[];
+  /** A resource lease is not a full physical coverage certificate. All admitted
+   * roots are exact leaves; absent roots remain explicit per-ray Unknown. */
+  readonly support: GiSceneGeometrySupport;
+}
+
+export interface GiSceneGeometrySupport {
+  readonly exactAssetCount: number;
+  readonly omittedAssetCount: number;
+  readonly unrepresentedAssetCount:number;
+  readonly unmatchedInstanceCount: number;
+  readonly missingSubtreeCount:number;
+  readonly scope: "global-exact-assets" | "partial-exact-assets";
+  readonly selectionDomain: GiSceneQueryDomain;
 }
 
 interface Pending {
@@ -41,25 +55,20 @@ interface Pending {
   readonly fineErrorIndex: number;
   readonly source: GeometryQueryInstanceSnapshot;
   readonly products: readonly VirtualGeometryResidency[];
+  readonly productEpochs?: readonly {slot:number;generation:number;assetReferenceBegin:number}[];
   sets: readonly { product: VirtualGeometryResidency; set: GeometryQueryWorkingSet }[];
   readonly cuts: (GeometryQueryCut | undefined)[];
   readonly selectedErrors: number[];
+  readonly requiredAssetMasks?: readonly (readonly boolean[])[];
+  readonly unmatchedInstanceCount?:number;
   readonly requested: boolean[];
   building: boolean;
   abandoned: boolean;
+  budgetBlocked?:boolean;
 }
 
 export const GI_LEASE_MAX_BYTES_PERFORMANCE = 64 * 1024 * 1024;
 export const GI_LEASE_MAX_BYTES_QUALITY = 128 * 1024 * 1024;
-/** Object-space coverage error admitted for assets outside the clipmap domain (far tier). */
-const FAR_ERROR = 0.25;
-/** Root-level cold-start error so Gen 1 builds immediately from already-resident coarse geometry. */
-const COLD_ROOT_ERROR = 1e6;
-/** Progressive object-space coverage-error ladder for fine-tier GI cuts when a scene's
- * full exact-leaf cut exceeds the admitted query metadata budget (0 = exact leaves,
- * unchanged for normal scenes; coarser steps remain finer than the 0.10 m World SDF voxel). */
-const FINE_ERROR_LADDER: readonly number[] = Object.freeze([0, 0.01, 0.03, 0.08, FAR_ERROR]);
-
 function estimateTopReserveBytes(instanceCount: number): number {
   const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, instanceCount)));
   return leafCount * 64 + 2 * 1024 * 1024;
@@ -84,7 +93,7 @@ const GI_INLINE_CACHE_BYTES_PER_PRIMITIVE = 52;
 const GI_CORE8_META_BYTES_PER_PRIMITIVE = 16;
 
 function estimateCutBudgetBytes(cut: GeometryQueryCut, includeInlineCache: boolean): number {
-  const indexBytes = estimateCutIndexBytes(cut);
+  const indexBytes = estimateCutIndexBytes(cut)+(cut.missingGroups?.length??0)*192;
   if (!includeInlineCache) {
     return indexBytes;
   }
@@ -93,6 +102,94 @@ function estimateCutBudgetBytes(cut: GeometryQueryCut, includeInlineCache: boole
     cut.primitiveCount * (GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_CORE8_META_BYTES_PER_PRIMITIVE) +
     cut.clusters.length * 160
   );
+}
+
+/** Reserve actual representation for every required Product before spending
+ * the remainder on resident triangles. Proportional primitive-only allocation
+ * can starve a tiny Product of its fixed metadata and missing-root records.
+ * Called only when starting a new lease, never on ordinary query frames. */
+export function planExactLeaseProductBudgets(
+  fullCuts:readonly GeometryQueryCut[],
+  availableIndexBytes:number,
+  retryIndex:number,
+  includeInlineCache:boolean
+):readonly number[] {
+  const exact=fullCuts.map(cut=>estimateCutBudgetBytes(cut,includeInlineCache));
+  const totalExact=exact.reduce((a,b)=>a+b,0);
+  const available=Math.max(0,Math.floor(availableIndexBytes));
+  const retry=Math.floor(available/Math.pow(2,retryIndex));
+  if(totalExact<=retry)return exact;
+  const minimum=fullCuts.map((cut,i)=>Math.min(exact[i]!,
+    estimateCutBudgetBytes(geometryQueryPartialExactCut(cut,new Set()),includeInlineCache)));
+  const totalMinimum=minimum.reduce((a,b)=>a+b,0);
+  // A smaller retry must not erase physically representable required roots.
+  // If the actual total budget cannot hold even that floor, retain the
+  // existing bounded admission/fail-closed semantics; never invent support.
+  if(totalMinimum>available){
+    return exact.map(cost=>Math.floor(retry*cost/Math.max(1,totalExact)));
+  }
+  const budget=Math.min(totalExact,Math.max(retry,totalMinimum));
+  if(budget===totalExact)return exact;
+  const residual=budget-totalMinimum;
+  const totalResidual=totalExact-totalMinimum;
+  return minimum.map((floor,i)=>floor+Math.floor(residual*(exact[i]!-floor)/Math.max(1,totalResidual)));
+}
+/** Apply the real metadata/cache admission bound to complete exact assets.
+ * No decimated parent cluster is ever exposed to a ray as a source hit. */
+export function selectExactLeaseCut(
+  descriptor: GeometryQueryCut["descriptor"],
+  requested: readonly boolean[],
+  preferred: readonly boolean[],
+  maximumBytes: number,
+  includeInlineCache: boolean,
+  priorityPages:ReadonlySet<number>=new Set(),
+  preferredDomains?:readonly GeometryQueryAssetDemand["domain"][]
+): GeometryQueryCut {
+  const demand=(mask:readonly boolean[]): GeometryQueryAssetDemand[] =>
+    mask.map(active=>({active,domain:null,maximumError:0}));
+  const full=geometryQueryCut(descriptor,demand(requested),"exact");
+  if(estimateCutBudgetBytes(full,includeInlineCache)<=maximumBytes)return full;
+  const index=geometryQueryIndex(descriptor);
+  const pages=new Map<number,{clusters:number[];bytes:number;wanted:boolean}>();
+  // Group physical pages, not individual triangles. A selected page carries
+  // every required exact cluster on that page; missing branches preserve
+  // validated group bounds independent of what pages were selected.
+  for(const cluster of full.clusters){
+    const group=index.groups+geometryQueryClusterGroup(index,cluster)*64;
+    const asset=index.view.getUint32(group+4,true);
+    const page=index.view.getUint32(group,true);
+    let item=pages.get(page);
+    if(item===undefined){item={clusters:[],bytes:0,wanted:false};pages.set(page,item);}
+    item.clusters.push(cluster);
+    const region=preferredDomains?.[asset];
+    const overlaps=region==null||[0,1,2].every(axis=>index.view.getFloat32(group+44+axis*4,true)>=region.min[axis]!&&
+      index.view.getFloat32(group+32+axis*4,true)<=region.max[axis]!);
+    item.wanted||=preferred[asset]===true&&overlaps;
+    item.bytes+=GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES+4+2*GI_SCENE_NODE_BYTES+(includeInlineCache?160:0)+
+      (index.view.getUint32(index.clusters+cluster*8+4,true)&65535)*(4+(includeInlineCache?GI_INLINE_CACHE_BYTES_PER_PRIMITIVE+GI_CORE8_META_BYTES_PER_PRIMITIVE:0));
+  }
+  const empty=geometryQueryPartialExactCut(full,new Set());
+  let bytes=estimateCutBudgetBytes(empty,includeInlineCache);
+  const admitted:number[][]=[];
+  const orderedPages=[...pages.entries()].sort(([a],[b])=>Number(priorityPages.has(b))-Number(priorityPages.has(a)));
+  for(const [page,item] of orderedPages){
+    if((!item.wanted&&!priorityPages.has(page))||bytes+item.bytes>maximumBytes)continue;
+    admitted.push(item.clusters);bytes+=item.bytes;
+  }
+  // Subtree frontier size may grow when sparse branches become resident.
+  // Rebuild only the bounded CPU candidate (no page request/submit) until the
+  // complete exact+missing representation itself fits.
+  let count=admitted.length;
+  while(true){
+    const selected=new Set(admitted.slice(0,count).flat());
+    const cut=geometryQueryPartialExactCut(full,selected);
+    if(estimateCutBudgetBytes(cut,includeInlineCache)<=maximumBytes)return cut;
+    if(count===0)break;
+    count=Math.floor(count/2);
+  }
+  // No room even for the conservative subtree frontier. Preserve omitted
+  // whole-asset TLAS roots as explicitly Unknown rather than claiming empty.
+  return geometryQueryCut(descriptor,demand(requested.map(()=>false)),"exact");
 }
 
 export interface GiSceneLeaseOptions {
@@ -171,6 +268,12 @@ export class GiSceneLease {
   private recoveringGeneration: GiSceneGeneration | null = null;
   private recoveryProducts: readonly { product: VirtualGeometryResidency; generation: number; slot: number }[] = [];
   private lastQueryBytes = 0;
+  private readonly feedbackPages=new Map<VirtualGeometryResidency,Set<number>>();
+  private readonly feedbackEpochs=new WeakMap<VirtualGeometryResidency,number>();
+  private feedbackRevision=0;
+  private feedbackSeenSerial=0;
+  private readonly feedbackSeenGroups=new Set<string>();
+  private renderedFeedbackRevision=0;
   private readonly retiring = new Set<Promise<void>>();
   private readonly accountingOwner: string;
   private needStandaloneTrace: boolean;
@@ -198,7 +301,7 @@ export class GiSceneLease {
   /** Updates standalone-trace demand without rebuilding the live generation or BVH. */
   setNeedStandaloneTrace(need: boolean): void {
     this.needStandaloneTrace = need;
-    if (need && this.current !== null && !this.current.query.standaloneTraceReady) {
+    if (need && this.current !== null && this.current.query.standaloneTraceSupported && !this.current.query.standaloneTraceReady) {
       void this.current.query.ensureStandaloneTrace().catch(() => undefined);
     }
   }
@@ -246,6 +349,7 @@ export class GiSceneLease {
 
   /** Whether `window` stays inside the current domain's inner half (hysteresis). */
   private contains(window: GiLeaseWindow): boolean {
+    if(this.current?.support?.scope==="global-exact-assets")return true;
     const domain = this.current?.domain ?? this.pending?.window;
     if (domain === undefined) return false;
     const box = "low" in domain ? domain : null;
@@ -290,7 +394,8 @@ export class GiSceneLease {
       16 * 1024 * 1024,
       Math.min(input.maxQueryBytes ?? GI_LEASE_MAX_BYTES_PERFORMANCE, maxBindingBudget)
     );
-    if (queryBytes > this.lastQueryBytes) {
+    const budgetExpanded=queryBytes>this.lastQueryBytes;
+    if (budgetExpanded) {
       this.fineErrorIndex = 0;
       this.coarseSufficient = false;
     }
@@ -302,26 +407,24 @@ export class GiSceneLease {
     const productMismatch =
       this.current !== null && !this.matchesGenerationProducts(this.current, input.products);
     const invalidLeases = this.current !== null && !this.current.query.leasesValid;
-    let stale = this.current !== null && (!this.current.source.isCurrent(command) || productMismatch || invalidLeases);
+    let stale = this.current !== null && (!this.current.source.isCurrent(command) || productMismatch || invalidLeases || this.current.query.wpoMembershipCurrent===false);
     const outside = this.current === null || !this.contains(input.window);
     if (
       stale &&
       !productMismatch && !invalidLeases &&
-      this.current !== null &&
+      this.current !== null && !this.current.source.isCurrent(command) &&
       this.refreshProvenSource(command, this.current.source, input)
     ) {
       // Refresh the live generation's transforms & TLAS in place even when `outside` is true:
       // `this.current` still serves shadow/GI rays until a centered replacement promotes, so
       // blocking in-place refresh while `outside` freezes moving casters at the stale snapshot.
       this.current.transforms.refresh(command);
-      this.current.query.invalidateTopLevel();
-      stale = false;
+      this.current.query.refreshInstanceSource(this.current.source.deltaFor(command),command);
+      stale = this.current.query.wpoMembershipCurrent===false;
     }
     if (this.pending !== null) {
-      const pendingProductsMismatch =
-        this.pending.products.length !== input.products.length ||
-        this.pending.products.some((p, idx) => p !== input.products[idx]);
-      if (pendingProductsMismatch || input.products.length === 0) {
+      const pendingProductsMismatch = !this.matchesPendingProducts(this.pending,input.products);
+      if (pendingProductsMismatch || input.products.length === 0 || (budgetExpanded && this.pending.queryBytes<queryBytes)) {
         this.abandon(this.pending);
         this.resetCutRecovery();
       }
@@ -346,21 +449,17 @@ export class GiSceneLease {
       this.recoveringGeneration = null;
       this.recoveryProducts = [];
     }
-    const needsFineUpgrade =
-      this.current !== null &&
-      this.current.tier === "coarse" &&
-      !this.coarseSufficient;
-    if ((stale || outside || needsFineUpgrade) && this.pending === null && input.products.length > 0) {
+    const budgetUpgrade=budgetExpanded&&this.current?.support?.scope==="partial-exact-assets";
+    const newMissingDemand=this.feedbackRevision!==this.renderedFeedbackRevision;
+    if ((stale || outside || budgetUpgrade || newMissingDemand) && this.pending === null && input.products.length > 0) {
       // A trailing transaction may still mutate GpuScene before this command finishes; the
       // capture would then fail its own currentness guard. Drop this frame's demand and
       // capture on the next frame, after the transaction committed.
       if (!input.trailingTransactions) {
-        // Cold-start progressive readiness: build Gen 1 immediately from already-resident
-        // coarse pages so GI lights up right away, then seamlessly upgrade to the exact
-        // fine clipmap cut in the background while Gen 1 stays live.
+        // Keep the old exact generation only while its source/product tuple is
+        // current. A replacement selects exact asset roots, never a cold proxy.
         const reason: "refresh" | "upgrade" = this.current === null || stale || outside ? "refresh" : "upgrade";
-        const tier: "coarse" | "fine" =
-          this.current === null || (reason === "refresh" && this.coarseSufficient) ? "coarse" : "fine";
+        const tier: "coarse" | "fine" = "fine";
         this.begin(command, input, tier, reason, queryBytes);
       }
       return;
@@ -384,6 +483,7 @@ export class GiSceneLease {
         return;
       }
     }
+    if(pending.budgetBlocked)return;
     const streaming = this.streaming();
     let missingCuts = false;
     for (let index = 0; index < pending.sets.length; index++) {
@@ -479,6 +579,19 @@ export class GiSceneLease {
     return `products=${productMismatch ? "changed" : "same"},trailing=${trailing},pending=${pending ? pending.tier + "/" + (pending.building ? "building" : pending.cuts.filter(Boolean).length + "/" + pending.sets.length + "cuts") : "none"}`;
   }
 
+  private matchesPendingProducts(pending:Pending,products:readonly VirtualGeometryResidency[]):boolean {
+    return pending.products.length===products.length && pending.products.every((p,i)=>{
+      const epoch=pending.productEpochs?.[i];
+      return p===products[i]&&p.publicationActive&&(!epoch||
+        epoch.slot===p.productTableSlot&&epoch.generation===p.productGeneration&&epoch.assetReferenceBegin===p.assetReferenceBegin);
+    });
+  }
+
+  qualifiesGeneration(command: GPUCommandContext, products: readonly VirtualGeometryResidency[]): boolean {
+    return this.current !== null && this.current.query.leasesValid &&
+      this.current.source.isCurrent(command) && this.current.query.wpoMembershipCurrent!==false && this.matchesGenerationProducts(this.current,products);
+  }
+
   private matchesGenerationProducts(
     generation: GiSceneGeneration,
     products: readonly VirtualGeometryResidency[]
@@ -496,7 +609,8 @@ export class GiSceneLease {
         if (
           !prod.publicationActive ||
           lease.productTableSlot !== prod.productTableSlot ||
-          lease.productGeneration !== prod.productGeneration
+          lease.productGeneration !== prod.productGeneration ||
+          lease.assetReferenceBegin !== prod.assetReferenceBegin
         ) {
           return false;
         }
@@ -509,7 +623,8 @@ export class GiSceneLease {
       if (
         !prod.publicationActive ||
         lease.productTableSlot !== prod.productTableSlot ||
-        lease.productGeneration !== prod.productGeneration
+        lease.productGeneration !== prod.productGeneration ||
+        lease.assetReferenceBegin !== prod.assetReferenceBegin
       ) {
         return false;
       }
@@ -533,7 +648,30 @@ export class GiSceneLease {
     const mutation = this.scene.queryBindingsReadable() ? undefined : command;
     const source = new GeometryQueryInstanceSnapshot(this.device, this.scene, input.world, this.accounting, mutation);
     source.encode(command);
-    const availableIndexBytes = Math.max(4 * 1024 * 1024, queryBytes - estimateTopReserveBytes(source.count));
+    const availableIndexBytes = Math.max(0, queryBytes - estimateTopReserveBytes(source.count));
+    const requiredMasks = input.products.map(product=>Array.from({length:geometryQueryIndex(product.descriptor).assetCount},()=>false));
+    const productMap=new Map(input.products.map((product,index)=>[product.productTableSlot,index]));
+    let unmatchedInstanceCount=0;
+    for(let ordinal=0;ordinal<source.count;ordinal++){
+      const flags=source.instanceFlags[ordinal]!;
+      if((flags & GPU_INSTANCE_FLAGS.VirtualGeometry)===0){
+        if((flags&GPU_INSTANCE_FLAGS.Active)!==0)unmatchedInstanceCount++;
+        continue;
+      }
+      const productIndex=productMap.get(source.geometryKeys[ordinal*3]!);
+      if(productIndex===undefined){unmatchedInstanceCount++;continue;}
+      const product=input.products[productIndex]!;
+      const local=source.geometryKeys[ordinal*3+2]!-product.assetReferenceBegin;
+      const mask=requiredMasks[productIndex]!;
+      if(source.geometryKeys[ordinal*3+1]===product.productGeneration && local>=0&&local<mask.length)mask[local]=true;
+      else unmatchedInstanceCount++;
+    }
+    const fullCuts=input.products.map((product,index)=>geometryQueryCut(product.descriptor,
+      requiredMasks[index]!.map(active=>({active,domain:null,maximumError:0})),"exact"));
+    const perProductBudget=planExactLeaseProductBudgets(fullCuts,availableIndexBytes,fineErrorIndex,this.requireInlineCache);
+    this.renderedFeedbackRevision=this.feedbackRevision;
+    for(const product of this.feedbackPages.keys())if(!input.products.includes(product)||
+      this.feedbackEpochs.get(product)!==product.productGeneration)this.feedbackPages.delete(product);
     const pending: Pending = {
       tier,
       reason,
@@ -542,9 +680,12 @@ export class GiSceneLease {
       fineErrorIndex,
       source,
       products: [...input.products],
+      productEpochs:input.products.map(p=>({slot:p.productTableSlot,generation:p.productGeneration,assetReferenceBegin:p.assetReferenceBegin})),
       sets: [],
       cuts: input.products.map(() => undefined),
-      selectedErrors: input.products.map(() => (tier === "coarse" ? FAR_ERROR : FINE_ERROR_LADDER[fineErrorIndex] ?? FAR_ERROR)),
+      selectedErrors: input.products.map(() => 0),
+      requiredAssetMasks:requiredMasks,
+      unmatchedInstanceCount,
       requested: input.products.map(() => false),
       building: true,
       abandoned: false
@@ -564,56 +705,10 @@ export class GiSceneLease {
           receiver: [...center] as [number, number, number],
           angularFootprint: 0,
           maximumBytes: Math.max(64 * 1024 * 1024, queryBytes),
-          // Two-tier lease (B1 production): Gen 1 ("coarse") uses coarse coverage-error cuts
-          // so cold-start GI lights up immediately from resident coarse geometry; Gen 2 ("fine")
-          // picks the finest ladder error whose directory + BVH fits queryBytes BEFORE requesting
-          // query pages from streaming, preventing bank-pool pollution from unbuildable cuts.
-          selectCut: (descriptor, demands) => {
-            if (tier === "coarse") {
-              pending.selectedErrors[productIndex] = FAR_ERROR;
-              return geometryQueryCut(
-                descriptor,
-                demands.map((demand) => ({
-                  active: demand.active,
-                  domain: null,
-                  maximumError: COLD_ROOT_ERROR
-                })),
-                "coverage-error"
-              );
-            }
-            let selected = geometryQueryCut(
-              descriptor,
-              demands.map((demand) => ({
-                active: demand.active,
-                domain: null,
-                maximumError: demand.active ? FINE_ERROR_LADDER[fineErrorIndex] ?? FAR_ERROR : FAR_ERROR
-              })),
-              "coverage-error"
-            );
-            let selectedError = FINE_ERROR_LADDER[fineErrorIndex] ?? FAR_ERROR;
-            for (let step = fineErrorIndex; step < FINE_ERROR_LADDER.length; step++) {
-              const candidateError = FINE_ERROR_LADDER[step] ?? FAR_ERROR;
-              const candidate =
-                step === fineErrorIndex
-                  ? selected
-                  : geometryQueryCut(
-                      descriptor,
-                      demands.map((demand) => ({
-                        active: demand.active,
-                        domain: null,
-                        maximumError: demand.active ? candidateError : FAR_ERROR
-                      })),
-                      "coverage-error"
-                    );
-              selected = candidate;
-              selectedError = candidateError;
-              if (estimateCutBudgetBytes(candidate, this.requireInlineCache) <= availableIndexBytes) {
-                break;
-              }
-            }
-            pending.selectedErrors[productIndex] = selectedError;
-            return selected;
-          }
+          // Budget may omit whole assets; it may never replace physical
+          // surfaces with a coarser parent accepted as a hit.
+          selectCut: (descriptor, demands) => selectExactLeaseCut(descriptor,requiredMasks[productIndex]!,
+            demands.map(demand=>demand.active),perProductBudget[productIndex]!,this.requireInlineCache,this.feedbackPages.get(product),demands.map(demand=>demand.domain))
         })
       }))
     ).then(
@@ -645,45 +740,18 @@ export class GiSceneLease {
   }
 
   private stepDownFineCut(pending: Pending): boolean {
-    if (pending.tier !== "fine") {
-      return false;
-    }
-    let currentIndex = pending.fineErrorIndex;
-    for (const error of pending.selectedErrors) {
-      const idx = FINE_ERROR_LADDER.indexOf(error);
-      if (idx > currentIndex) {
-        currentIndex = idx;
-      }
-    }
-    const nextIndex = currentIndex + 1;
-    if (nextIndex >= FINE_ERROR_LADDER.length) {
-      this.coarseSufficient = true;
-      return true;
-    }
-    if ((FINE_ERROR_LADDER[nextIndex] ?? FAR_ERROR) >= FAR_ERROR) {
-      this.coarseSufficient = true;
-    }
-    this.fineErrorIndex = nextIndex;
+    if (pending.fineErrorIndex >= 4) return false;
+    this.fineErrorIndex=pending.fineErrorIndex+1;
     return true;
   }
 
   private tryBuild(pending: Pending): void {
-    if (this.pending !== pending || pending.building || this.stopped) {
+    if (this.pending !== pending || pending.building || this.stopped || pending.budgetBlocked) {
       return;
     }
+    if(!this.matchesPendingProducts(pending,pending.products)){this.abandon(pending);this.resetCutRecovery();return;}
     const cuts = pending.cuts;
     if (cuts.some((cut) => cut === undefined)) {
-      return;
-    }
-    const allCoarse = pending.selectedErrors.every((error) => error >= FAR_ERROR);
-    if (
-      pending.reason === "upgrade" &&
-      pending.tier === "fine" &&
-      this.current?.tier === "coarse" &&
-      allCoarse
-    ) {
-      this.coarseSufficient = true;
-      this.abandon(pending);
       return;
     }
     const topReserveBytes = estimateTopReserveBytes(pending.source.count);
@@ -691,8 +759,11 @@ export class GiSceneLease {
       (total, cut) => total + estimateCutBudgetBytes(cut!, this.requireInlineCache),
       0
     );
-    if (estimatedTotalBytes + topReserveBytes > pending.queryBytes && this.stepDownFineCut(pending)) {
-      this.abandon(pending);
+    if (estimatedTotalBytes + topReserveBytes > pending.queryBytes) {
+      if(this.stepDownFineCut(pending))this.abandon(pending);
+      else pending.budgetBlocked=true;
+      // Even the legal root/metadata floor does not fit. This candidate
+      // remains explicitly pending until a different budget or Product arrives.
       return;
     }
     const ready = pending.sets.every(({ product }, index) => product.queryPagesAvailable(cuts[index]!.pages));
@@ -708,10 +779,7 @@ export class GiSceneLease {
       }
       return;
     }
-    if (pending.tier === "fine" && allCoarse) {
-      this.coarseSufficient = true;
-    }
-    const publishedTier: "coarse" | "fine" = pending.tier === "fine" && !allCoarse ? "fine" : "coarse";
+    const publishedTier = "fine" as const;
     const leases: GeometryQueryGeometryLease[] = [];
     try {
       for (let index = 0; index < pending.sets.length; index++) {
@@ -742,11 +810,10 @@ export class GiSceneLease {
           : 0),
       0
     );
-    if (minimumIndexBytes + topReserveBytes > pending.queryBytes && this.stepDownFineCut(pending)) {
-      for (const lease of leases) {
-        lease.release();
-      }
-      this.abandon(pending);
+    if (minimumIndexBytes + topReserveBytes > pending.queryBytes) {
+      for (const lease of leases) lease.release();
+      if(this.stepDownFineCut(pending))this.abandon(pending);
+      else pending.budgetBlocked=true;
       return;
     }
     pending.building = true;
@@ -781,6 +848,9 @@ export class GiSceneLease {
             records: transforms.records,
             bounds: transforms.bounds,
             physicalSlots: pending.source.physicalSlots,
+            geometryKeys: pending.source.geometryKeys,
+            instanceFlags: pending.source.instanceFlags,
+            onMissingFeedback:requests=>this.ingestMissingFeedback(pending.source,requests),
             ensureTransformsEncoded: (command) => transforms.encode(command)
           },
           leases,
@@ -789,8 +859,9 @@ export class GiSceneLease {
           this.accounting,
           true,
           false,
-          // Clipmap-scoped lease: rays exiting the leased domain return Unknown (Anchor A3).
-          domain,
+          // Exact per-asset roots and the complete instance bounds decide ray
+          // support. Missing roots are Unknown; camera volume is not ray truth.
+          undefined,
           this.accountingOwner,
           this.needStandaloneTrace
         );
@@ -800,9 +871,10 @@ export class GiSceneLease {
           releaseLeasesOnce();
           return;
         }
-        if (error instanceof RangeError && this.pending === pending && this.stepDownFineCut(pending)) {
+        if (error instanceof RangeError && this.pending === pending) {
           releaseLeasesOnce();
-          this.abandon(pending);
+          if(this.stepDownFineCut(pending))this.abandon(pending);
+          else {pending.budgetBlocked=true;pending.building=false;}
           return;
         }
         throw error;
@@ -813,7 +885,23 @@ export class GiSceneLease {
         releaseLeasesOnce();
         return;
       }
+      if(!this.matchesPendingProducts(pending,pending.products)||!query.leasesValid){
+        await query.retire();transforms.destroy();releaseLeasesOnce();this.abandon(pending);this.resetCutRecovery();return;
+      }
       const previous = this.current;
+      const requiredAssetCount=pending.requiredAssetMasks?.reduce((sum,mask)=>sum+mask.filter(Boolean).length,0)??0;
+      const exactAssetCount=leases.reduce((sum,lease)=>{
+        const index=geometryQueryIndex(lease.cut.descriptor);
+        const missing=new Set((lease.cut.missingGroups??[]).map(group=>index.view.getUint32(index.groups+group*64+4,true)));
+        return sum+lease.cut.assets.filter((asset,i)=>asset.active&&!missing.has(i)).length;
+      },0);
+      const missingSubtreeCount=leases.reduce((sum,lease)=>sum+(lease.cut.missingGroups?.length??0),0);
+      const omittedAssetCount=Math.max(0,requiredAssetCount-exactAssetCount);
+      const represented=leases.reduce((sum,lease)=>sum+lease.cut.assets.filter(asset=>asset.active).length,0);
+      const unrepresentedAssetCount=Math.max(0,requiredAssetCount-represented);
+      const unmatched=pending.unmatchedInstanceCount??0;
+      const support:GiSceneGeometrySupport=Object.freeze({exactAssetCount,omittedAssetCount,unrepresentedAssetCount,unmatchedInstanceCount:unmatched,missingSubtreeCount,
+        scope:omittedAssetCount===0&&unmatched===0?"global-exact-assets":"partial-exact-assets",selectionDomain:domain});
       this.current = Object.freeze({
         serial: ++this.serial,
         tier: publishedTier,
@@ -822,9 +910,14 @@ export class GiSceneLease {
         transforms,
         query,
         leases,
-        products: pending.sets.map(({ product }) => product)
+        products: pending.sets.map(({ product }) => product),
+        support
       });
       this.pending = null;
+      for(const [i,lease] of leases.entries()){
+        const feedback=this.feedbackPages.get(pending.products[i]!);
+        if(feedback!==undefined)for(const page of lease.cut.pages)feedback.delete(page);
+      }
       for (const { set } of pending.sets) {
         set.retire();
       }
@@ -842,6 +935,28 @@ export class GiSceneLease {
       }
       this.failure = error;
     });
+  }
+
+  private ingestMissingFeedback(source:GeometryQueryInstanceSnapshot,requests:readonly GiMissingSubtreeRequest[]):void {
+    const generation=this.current;
+    if(this.stopped||generation===null||generation.source!==source||!source.valid||!generation.query.leasesValid)return;
+    if(this.feedbackSeenSerial!==generation.serial){this.feedbackSeenSerial=generation.serial;this.feedbackSeenGroups.clear();}
+    for(const request of requests){
+      const key=String(request.productTableSlot)+"/"+request.productGeneration+"/"+request.groupId;
+      if(this.feedbackSeenGroups.has(key))continue;
+      const index=generation.leases.findIndex(lease=>lease.productTableSlot===request.productTableSlot&&lease.productGeneration===request.productGeneration);
+      if(index<0)continue;
+      const lease=generation.leases[index]!,product=generation.products?.[index];
+      if(product===undefined||!product.publicationActive||product.productGeneration!==request.productGeneration)continue;
+      this.feedbackSeenGroups.add(key);
+      let pages=this.feedbackPages.get(product);
+      if(pages===undefined||this.feedbackEpochs.get(product)!==product.productGeneration){
+        pages=new Set();this.feedbackPages.set(product,pages);this.feedbackEpochs.set(product,product.productGeneration);
+      }
+      for(const page of geometryQueryMissingGroupPages(lease.cut,request.groupId)){
+        if(!pages.has(page)){pages.add(page);this.feedbackRevision++;}
+      }
+    }
   }
 
   private abandon(pending: Pending): void {

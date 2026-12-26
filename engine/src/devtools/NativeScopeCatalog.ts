@@ -768,4 +768,5 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 397, owner: "NativeTemporalSeed", name: "Temporal/mip disocclusion", domain: "gpu", role: "production" },
   { id: 398, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR edge rcas", domain: "gpu", role: "production" },
   { id: 399, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR resurrection snapshot", domain: "gpu", role: "production" },
+  { id: 400, owner: "SecondaryTransport", name: "Shared secondary/transport", domain: "gpu", role: "production" },
 ];

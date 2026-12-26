@@ -767,24 +767,12 @@ fn atmosphere_aerial_lookup(
   );
 }
 
-// Arbitrary world-space segment atmospheric transport using Transmittance + MultiScattering (2D LUTs).
-// Used by non-frustum rays (SSSR reflections).
-fn atmosphere_segment_transport(
-  start_km: vec3f,
-  end_km: vec3f,
-  environment: PhysicalEnvironmentParameters,
-  trans: texture_2d<f32>,
-  multi_scat: texture_2d<f32>,
-  s: sampler
-) -> AtmosphereTransport {
-  let delta = end_km - start_km;
-  let dist = length(delta);
-  if (dist <= 1e-5) {
-    return AtmosphereTransport(vec3f(1.0), vec3f(0.0));
-  }
-  let dir = delta / dist;
+// Actual local Air source/extinction from the same finite off-axis transport.
+struct AtmosphereSegmentField { source:vec3f, extinction:vec3f, valid:bool }
+fn atmosphere_segment_field_km(p:vec3f,direction:vec3f,environment:PhysicalEnvironmentParameters,
+    trans:texture_2d<f32>,multi_scat:texture_2d<f32>,s:sampler)->AtmosphereSegmentField {
   let sun_dir = normalize(environment.sun_direction_world);
-  let cos_theta = dot(dir, sun_dir);
+  let cos_theta = dot(direction, sun_dir);
   let ray_phase = atmosphere_rayleigh_phase(cos_theta);
   let mie_phase = atmosphere_mie_phase(environment.mie_phase_g, cos_theta);
   let sun_scale = select(
@@ -793,22 +781,15 @@ fn atmosphere_segment_transport(
     environment.solar_disabled != 0u
   );
   let moon_dir = normalize(environment.moon_direction_world);
-  let moon_cos_theta = dot(dir, moon_dir);
+  let moon_cos_theta = dot(direction, moon_dir);
   let moon_ray_phase = atmosphere_rayleigh_phase(moon_cos_theta);
   let moon_mie_phase = atmosphere_mie_phase(environment.mie_phase_g, moon_cos_theta);
   let lunar_scale = atmosphere_lunar_radiance_scale(environment);
 
-  let steps = u32(clamp(ceil(dist * 0.5), 2.0, 8.0));
-  let ds = dist / f32(steps);
-  var luminance = vec3f(0.0);
-  var throughput = vec3f(1.0);
-  for (var i = 0u; i < steps; i++) {
-    let t = (f32(i) + 0.5) * ds;
-    let p = start_km + dir * t;
     let r = atmosphere_clamp_radius(length(p), environment.bottom_radius, environment.top_radius);
     let up = p / max(length(p), 1e-6);
     let medium = atmosphere_sample_medium(r - environment.bottom_radius, environment);
-    let sample_trans = exp(-medium.extinction * ds);
+
 
     let sun_cos = clamp(dot(up, sun_dir), -1.0, 1.0);
     let t_uv = atmosphere_transmittance_uv_radii(
@@ -850,7 +831,50 @@ fn atmosphere_segment_transport(
         medium.scattering_ray * moon_ray_phase + medium.scattering_mie * moon_mie_phase;
       source += lunar_scale * (moon_shadow * moon_trans * moon_phase_scatter + moon_ms * medium.scattering);
     }
-    let s_int = (source - source * sample_trans) / medium.extinction;
+
+  return AtmosphereSegmentField(source,medium.extinction,true);
+}
+// Convert existing source units (per km) exactly to the common current
+// gas field units (per world unit). No camera projection or aerial LUT.
+fn atmosphere_world_segment_field(world:vec3f,direction:vec3f,environment:PhysicalEnvironmentParameters,
+    trans:texture_2d<f32>,multi_scat:texture_2d<f32>,s:sampler)->AtmosphereSegmentField {
+  if environment.aerial_disabled!=0u||environment.diagnostic_mode!=0u{return AtmosphereSegmentField(vec3f(0.0),vec3f(0.0),true);}
+  if !(environment.world_to_unit>0.0)||!all(abs(world)<=vec3f(3.402823466e38))||!all(abs(direction)<=vec3f(1.0001)){return AtmosphereSegmentField(vec3f(0.0),vec3f(0.0),false);}
+  let p=atmosphere_world_to_planet_radius(world,environment.world_to_unit,environment.bottom_radius);
+  if length(p)>environment.top_radius{return AtmosphereSegmentField(vec3f(0.0),vec3f(0.0),true);}
+  let field=atmosphere_segment_field_km(p,direction,environment,trans,multi_scat,s);
+  let source=field.source*environment.world_to_unit*environment.sky_luminance_scale;
+  let extinction=field.extinction*environment.world_to_unit;
+  let valid=field.valid&&all(source>=vec3f(0.0))&&all(source<=vec3f(3.402823466e38))&&all(extinction>=vec3f(0.0))&&all(extinction<=vec3f(3.402823466e38));
+  return AtmosphereSegmentField(source,extinction,valid);
+}
+
+// Arbitrary world-space segment atmospheric transport using Transmittance + MultiScattering (2D LUTs).
+// Used by non-frustum rays (SSSR reflections).
+fn atmosphere_segment_transport(
+  start_km: vec3f,
+  end_km: vec3f,
+  environment: PhysicalEnvironmentParameters,
+  trans: texture_2d<f32>,
+  multi_scat: texture_2d<f32>,
+  s: sampler
+) -> AtmosphereTransport {
+  let delta = end_km - start_km;
+  let dist = length(delta);
+  if (dist <= 1e-5) {
+    return AtmosphereTransport(vec3f(1.0), vec3f(0.0));
+  }
+  let dir = delta / dist;
+  let steps = u32(clamp(ceil(dist * 0.5), 2.0, 8.0));
+  let ds = dist / f32(steps);
+  var luminance = vec3f(0.0);
+  var throughput = vec3f(1.0);
+  for (var i = 0u; i < steps; i++) {
+    let t = (f32(i) + 0.5) * ds;
+    let p = start_km + dir * t;
+    let field=atmosphere_segment_field_km(p,dir,environment,trans,multi_scat,s);
+    let sample_trans=exp(-field.extinction*ds);
+    let s_int = (field.source - field.source * sample_trans) / field.extinction;
     luminance += throughput * s_int;
     throughput *= sample_trans;
   }

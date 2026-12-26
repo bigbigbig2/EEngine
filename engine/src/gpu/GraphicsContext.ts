@@ -92,6 +92,7 @@ export class GraphicsContext {
   readonly foliage: Readonly<FoliageSettings>;
   readonly foliageNoise: FoliageNoise;
   readonly globalWind: GlobalWindField;
+  private readonly sceneWindFields = new Map<object,GlobalWindField>();
   readonly impostorAtlas: OctahedralImpostorAtlas;
   private assetStoreValue: GpuAssetStore | undefined;
   private gpuSceneValue: GpuScene | undefined;
@@ -387,10 +388,42 @@ export class GraphicsContext {
     command.finish();
   }
 
+  /** Stable independent wind history for one real scene. Call only when the
+   * scene has actual wind consumers; constructing the owner itself allocates
+   * no textures, and immutable PSO prewarm is shared across scenes. */
+  windFieldForScene(scene:object):GlobalWindField{
+    if(this.destroyed)throw new Error("GraphicsContext is destroyed");
+    let field=this.sceneWindFields.get(scene);
+    if(field===undefined){
+      field=new GlobalWindField(this.device,this.resource_accounting);
+      this.sceneWindFields.set(scene,field);
+    }
+    return field;
+  }
+
+  sceneWindFieldIfCreated(scene:object):GlobalWindField|undefined{
+    return this.sceneWindFields.get(scene);
+  }
+
+  /** Caller must wait for the last scene consumer's existing frame fence. */
+  releaseSceneWind(scene:object):void{
+    const field=this.sceneWindFields.get(scene);
+    if(field===undefined)return;
+    this.sceneWindFields.delete(scene);
+    field.destroy();
+  }
+
+  private get sceneWindAllocatedBytes():number{
+    let bytes=0;
+    for(const field of this.sceneWindFields.values())bytes+=field.allocatedBytes;
+    return bytes;
+  }
+
   get gpu_memory_usage(): number {
     return (
       this.foliageNoise.allocatedBytes +
       this.globalWind.allocatedBytes +
+      this.sceneWindAllocatedBytes +
       this.viewGeometryBytes +
       geometryProductGpuBudgetEvidence(this.device).totalBytes +
       (this.assetStoreValue?.evidence().allocatedBytes ?? 0) +
@@ -574,6 +607,8 @@ export class GraphicsContext {
     this.destroyed = true;
     this.foliageNoise.destroy();
     this.globalWind.destroy();
+    for(const field of this.sceneWindFields.values())field.destroy();
+    this.sceneWindFields.clear();
     this.impostorAtlas.destroy();
     this.instrumentation.destroy();
     this.renderWorldValue?.destroy();

@@ -399,6 +399,9 @@ export interface FinalPixelLightingDirectoryPlan {
   readonly localShadowFaceBytes: number;
   readonly localShadowDescriptorOffset: number;
   readonly localShadowDescriptorBytes: number;
+  /** Private same-frame camera pixel angular size and current unqualified request count, immediately after descriptors. */
+  readonly localShadowFootprintOffset: number;
+  readonly localShadowFootprintBytes: number;
   readonly bytes: number;
   readonly words: Uint32Array<ArrayBuffer>;
 }
@@ -446,7 +449,9 @@ export function planFinalPixelLightingDirectory(
   const localShadowDescriptorOffset = localShadowFaceOffset + localShadowFaceBytes;
   const localShadowDescriptorCount = localShadowFaceCount * LOCAL_VSM_FACE_STRIDE;
   const localShadowDescriptorBytes = localShadowDescriptorCount * 4;
-  const bytes = localShadowDescriptorOffset + localShadowDescriptorBytes;
+  const localShadowFootprintOffset = localShadowDescriptorOffset + localShadowDescriptorBytes;
+  const localShadowFootprintBytes = localShadowFaceCount > 0 ? 8 : 0;
+  const bytes = localShadowFootprintOffset + localShadowFootprintBytes;
   if (
     !Number.isSafeInteger(bytes) ||
     bytes / 4 > 0xffffffff ||
@@ -482,6 +487,8 @@ export function planFinalPixelLightingDirectory(
     localShadowFaceBytes,
     localShadowDescriptorOffset,
     localShadowDescriptorBytes,
+    localShadowFootprintOffset,
+    localShadowFootprintBytes,
     bytes,
     words: new Uint32Array([
       lookupOffset / 4,

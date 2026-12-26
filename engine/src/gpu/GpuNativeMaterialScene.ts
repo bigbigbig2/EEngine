@@ -1,3 +1,6 @@
+import {classifySecondaryOpticalSource} from "../render/gi/SecondaryMediumBounds.js";
+import {captureAmortizationOff} from "../devtools/CaptureOverrides.js";
+import { giSecondaryOpticsWords } from "../shaders/gi/gi_secondary_dielectric.js";
 import { RAY_MATERIAL_INPUT_NAMES } from "../shaders/native/native_ray_material_context.js";
 import { PipelineCompilationQueue, type CompilationScope } from "./PipelineCompilationQueue.js";
 import { sameAlphaHash } from "../material/AlphaHash.js";
@@ -9,7 +12,7 @@ import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import { prepareVsmGeometryProfile } from "../render/vsm/VsmGeometryRaster.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
-import { appearanceCoatIsAbsent } from "../material/AppearanceGraphCompiler.js";
+import { appearanceCoatIsAbsent,appearanceFieldEquals } from "../material/AppearanceGraphCompiler.js";
 import { evaluateAppearanceOperation } from "../material/AppearanceGraph.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
 import {
@@ -65,9 +68,12 @@ import {
   uberStandardMaterialUvCount,
   uberStandardRequiredBanks,
   uberStandardUsesVirtualTextures,
+  uberExactSecondarySamplesQualified,
+  uberExactSecondaryNeutralSource,
   type UberStandardSceneProfile,
   type UberStandardTier
 } from "./UberStandardMaterialBindings.js";
+import {decodeGpuTextureRef,GPU_TEXTURE_REF_ROUTING} from "./GpuTextureRefAbi.js";
 import { NativeMaterialProducts } from "./NativeMaterialProducts.js";
 import { giResolveHitMaterialBindings } from "../render/gi/GiHitMaterial.js";
 import { GI_MATERIAL_UNRESOLVED_REASON } from "../shaders/gi/gi_scene_material.js";
@@ -80,6 +86,13 @@ import {
   type NativeMaterialPhysicalBankProfile
 } from "./NativeMaterialPhysicalBanks.js";
 
+let captureGiCoverageRouteCensus=false;
+/** Cold publication diagnostics only; ordinary frames allocate no census. */
+export function setGiCoverageRouteCensusCapture(enabled:boolean):void{captureGiCoverageRouteCensus=enabled;}
+function sameGiCoverageBinding(a:NativeMaterialBindings,b:NativeMaterialBindings):boolean{
+ return a.program.key===b.program.key&&a.program.source===b.program.source&&a.entries.length===b.entries.length&&
+   a.entries.every((entry,i)=>entry.binding===b.entries[i]!.binding&&entry.resource===b.entries[i]!.resource);
+}
 export interface NativeSceneMaterialSource {
   readonly materialSlot: number;
   readonly material: StandardMaterial;
@@ -95,7 +108,7 @@ export interface NativeSceneMaterialSource {
 export function nativeDeferredClosureDemand(source:Pick<NativeSceneMaterialSource,"graph"|"material">) {
   const {graph,material}=source;
   const independent=graph.outputs._eeClosureDistribution!==undefined;
-  if(independent) return {independent,eon:false,emissive:false,coat:false,trans:false,film:false,slab1:true,slab2:false};
+  if(independent) return {independent,eon:false,emissive:false,coat:false,trans:false,film:false,slab1:true,slab2:false,fractionalF90:false};
   const standard=standardAppearanceParameters(material);
   const values=new Map<number,number|undefined>();
   const known=(ref:number):number|undefined=>{
@@ -123,7 +136,10 @@ export function nativeDeferredClosureDemand(source:Pick<NativeSceneMaterialSourc
   // Match the narrower default film Slab1 codec (weight=1, IOR=1.3).
   const filmSlab2=film&&(anyBelow("thinFilmWeight",.995,0)||anyBelow("thinFilmIor",1.29001,1.3)||anyAbove("thinFilmIor",1.30999));
   const slab2=trans||anyBelow("f82Tint",.995,1)||anyAbove("anisotropyStrength",.002)||anyAbove("fuzzWeight",.002)||filmSlab2;
-  return {independent,eon,emissive,coat,trans,film,slab1:emissive||coat||trans||film||slab2,slab2};
+  const specRef=graph.outputs.specularWeight?.[0],metalRef=graph.outputs.metallic?.[0];
+  const sw=specRef===undefined?1:known(specRef),m=metalRef===undefined?0:known(metalRef);
+  const fractionalF90=!(sw!==undefined&&sw>=1)&&!(m!==undefined&&m>=1)&&!(sw!==undefined&&m!==undefined&&sw<=0&&m<=0);
+  return {independent,eon,emissive,coat,trans,film,slab1:emissive||coat||trans||film||slab2||fractionalF90,slab2,fractionalF90};
 }
 
 /** Exact direct constant/parameter EON byte; no inferred operation-range proof.
@@ -210,6 +226,7 @@ function nativeMaterialLightingRecord(
   }
   // Untextured opaque StandardMaterials have bit-exact `surfaceSummary` in `shi_optics` (GiSceneMaterial
   // only evaluates albedo/emissive/normal/f0/roughness/coat, so untextured fuzz/thinFilm/anisotropy match 1:1).
+  const needsFractionalSource=!profile.transparent&&!profile.unlit&&nativeDeferredClosureDemand(source).fractionalF90;
   const exactConstant =
     matObj.appearance_definition === undefined &&
     source.graph.samples.length === 0 &&
@@ -217,11 +234,24 @@ function nativeMaterialLightingRecord(
     !profile.transparent &&
     !profile.masked &&
     !profile.unlit &&
-    !(matObj.transmission_factor > 0);
+    !(matObj.transmission_factor > 0)&&!needsFractionalSource;
   // The existing dynamic-hit summary cannot evaluate a linked authored graph.
   // Preserve exact constant source coefficients; code 3 explicitly records an
   // independent material requiring the real hit material evaluator (R5).
   const needsIndependentGraph=!profile.transparent&&!profile.unlit&&source.graph.outputs._eeClosureDistribution!==undefined;
+  const independentHeight=source.graph.outputs._eeClosureDiffuseHeight!==undefined||source.graph.outputs._eeClosureGlossyHeight!==undefined;
+  let independentTexture=false,independentProduct=false;
+  if(needsIndependentGraph){
+    const pending=Object.entries(source.graph.outputs).filter(([name])=>name.startsWith("_eeClosure")).flatMap(([,refs])=>Array.from(refs));
+    const seen=new Set<number>();
+    while(pending.length){const id=pending.pop()!;if(seen.has(id))continue;seen.add(id);
+      const node=source.graph.instructions[id]!;
+      independentTexture||=node.kind==="texture";
+      independentProduct||=(node.kind==="product"||node.kind==="normal-product")&&source.graph.productReads?.[node.product!]?.field.constant===undefined;
+      pending.push(...node.args);
+    }
+  }
+  const independentTransport=independentProduct?"footprint":independentHeight?(independentTexture?"heightTexturePoint":"heightPoint"):(independentTexture?"texturedPoint":"point");
   if (needsIndependentGraph) {
     const literal=(key:string):number[]|undefined=>{
       const refs=source.graph.outputs[key];if(!refs)return undefined;
@@ -232,7 +262,8 @@ function nativeMaterialLightingRecord(
     const hasHeight=source.graph.outputs._eeClosureDiffuseHeight!==undefined||source.graph.outputs._eeClosureGlossyHeight!==undefined;
     if((kind===1||kind===2)&&diffuse?.length===3&&glossy?.length===3&&roughness!==undefined&&!hasHeight){
       return {surfaceSummary:Object.freeze({albedo:diffuse as [number,number,number],alpha:1,emissive:[0,0,0] as const,
-        f0:glossy as [number,number,number],roughness,independentKind:kind,exactConstant:true})};
+        f0:glossy as [number,number,number],roughness,independentKind:kind,exactConstant:true,
+        ...(glossy.some(v=>v>0)?{independentTransport}: {})})};
     }
     // Keep legacy coefficients only for explicitly unresolved later-card
     // ray consumers; code 3 denies their use as a certified R3 source value.
@@ -251,11 +282,18 @@ function nativeMaterialLightingRecord(
       Math.min(1, dielecF0Scalar * specColB * oneMinusM + baseB * metallicVal)
     ] as const,
     roughness: roughnessVal,
+    baseSpecularDisabled:exactConstant&&specFacVal===0&&metallicVal===0&&coatFactorVal===0&&!(matObj.thin_film_weight>0),
     metallic: metallicVal,
     coatFactor: coatFactorVal,
     coatRoughness: coatRoughnessVal,
     exactConstant,
-    ...(needsIndependentGraph?{independentKind:3}:{}),
+    ...((needsIndependentGraph||needsFractionalSource)?{independentKind:3}:{}),
+    ...(needsIndependentGraph?{independentTransport}:{}),
+    ...(needsFractionalSource?{fractionalTransport:(
+      matObj.appearance_definition===undefined&&
+      !(source.graph.outputs._eeAuthoredHeight||source.graph.outputs._eeClosureDiffuseHeight||source.graph.outputs._eeClosureGlossyHeight)&&
+      !(source.graph.productReads?.some(r=>r.field.constant===undefined))
+      ?(source.graph.samples.length>0?"texturedPoint":"point"):"footprint") as "point"|"texturedPoint"|"footprint"}:{}),
     ...(authoredDeltaGlass?{authoredDeltaGlass:true}:{}),
   });
   if (profile.transparent) {
@@ -296,6 +334,7 @@ interface Snapshot {
   readonly surfaceDiagnostic: boolean;
   readonly clouds: boolean;
   readonly fog: boolean;
+  readonly fogRgbExtinction:boolean;
   readonly surfaceWeather: boolean;
   readonly hasImpostors: boolean;
   readonly localLights: boolean;
@@ -373,6 +412,7 @@ export class GpuNativeMaterialScene {
   readonly products: NativeMaterialProducts | null;
   private clouds = false;
   private fog = false;
+  private fogRgbExtinction=false;
   private surfaceWeather = false;
   private hasImpostors = false;
   setCloudProfile(enabled: boolean): void {
@@ -381,9 +421,11 @@ export class GpuNativeMaterialScene {
       this.markFullDirty();
     }
   }
-  setFogProfile(enabled: boolean): void {
-    if (enabled !== this.fog) {
+  setFogProfile(enabled: boolean, rgbExtinction=false): void {
+    const rgb=enabled&&rgbExtinction;
+    if (enabled !== this.fog || rgb!==this.fogRgbExtinction) {
       this.fog = enabled;
+      this.fogRgbExtinction=rgb;
       this.markFullDirty();
     }
   }
@@ -732,13 +774,17 @@ export class GpuNativeMaterialScene {
     });
   }
 
-  buildGiMaterialSources(lease: NativeSceneResourceLease, coverageOnly = false): {
+  buildGiMaterialSources(lease: NativeSceneResourceLease, coverageOnly = false, secondaryExact = false): {
     readonly slot: number;
     readonly bindingSet: number;
     readonly material: NativeMaterialBindings | null;
     readonly materialConstants: Float32Array<ArrayBuffer> | null;
     readonly coverage: NativeMaterialBindings | null;
     readonly coverageConstants: Float32Array<ArrayBuffer> | null;
+    readonly coverageCanonical?:boolean;
+    readonly secondaryCanonical?:boolean;
+    readonly secondaryOriginal?:NativeMaterialBindings;
+    readonly coverageOriginal?:NativeMaterialBindings;
     readonly emissionBound: number;
     readonly unresolvedReason?: number;
     readonly unsupportedInputs?: readonly string[];
@@ -749,6 +795,54 @@ export class GpuNativeMaterialScene {
     const sets = this.bindingSets();
     const maxSampled = Number(this.graphics.device.limits.maxSampledTexturesPerShaderStage);
     const maxSamplers = Number(this.graphics.device.limits.maxSamplersPerShaderStage);
+    // Only actual scalar MASK graphs, no generic shading/VT union. Rebind via
+    // existing native bank/resource ABI; choose a profile only when its exact
+    // complete program/resources really merge distinct old physical routes.
+    const eligible=secondaryExact?[]:this.materialSources.flatMap((source,index)=>{
+      const profile=this.materialProfiles[index],snapshot=lease.sources[index];
+      const bindingSet=sets.find(set=>set.id===source.textureBindingSetId);
+      if(!profile?.masked||profile.transparent||!snapshot||!bindingSet)return [];
+      try{
+        const graph=nativeMaterialCoverageProgram(source.graph);
+        // Product fields have separate resource limits; preserve original route.
+        if(graph.productReads?.some(read=>read.field.constant===undefined)||nativeMaterialVirtualTextures(graph,this.texturePublications).length)return [];
+        const banks=nativeMaterialRequiredBanks(graph,bindingSet,source.textureRefs,this.texturePublications);
+        const limit=Math.min(16,maxSampled);
+        if(banks.length>limit)return [];
+        return [{source,index,snapshot,bindingSet,banks,limit}];
+      }catch{return [];}
+    });
+    const coverageChoices=new Map<number,{original:NativeMaterialBindings;candidate:NativeMaterialBindings}>();
+    if(eligible.length>1&&!captureAmortizationOff("revert.transport-canonical-coverage-profile")){
+      try{
+        const profiles=planNativeMaterialPhysicalBanks(eligible.map(({banks,limit})=>({banks,limit})));
+        const candidates=eligible.flatMap((e,i)=>{
+          try{
+            const src={graph:e.source.graph,program:lowerNativeMaterial(e.source.graph),bindingSet:e.bindingSet,
+              textureRoutingRefs:e.source.textureRefs,textureMipRanges:this.mipRanges,texturePublications:this.texturePublications,
+              packedProducts:this.products??undefined,obtainSampler:(descriptor:GPUSamplerDescriptor)=>this.graphics.samplers.obtain(descriptor),group:1};
+            const original=createNativeCoverageBindings(src);
+            const candidate=createNativeCoverageBindings({...src,physicalProfile:profiles[i]});
+            if(candidate.layoutEntries.filter(x=>x.texture).length>maxSampled||candidate.layoutEntries.filter(x=>x.sampler).length>maxSamplers)return [];
+            return [{e,original,candidate}];
+          }catch{return [];}
+        });
+        const unions:(typeof candidates)[]=[];
+        for(const candidate of candidates){
+          let group=unions.find(items=>sameGiCoverageBinding(items[0]!.candidate,candidate.candidate));
+          if(!group){group=[];unions.push(group);}group.push(candidate);
+        }
+        for(const group of unions){
+          const oldRoutes:typeof candidates=[];
+          for(const item of group)if(!oldRoutes.some(old=>old.e.snapshot.bindingSet===item.e.snapshot.bindingSet&&sameGiCoverageBinding(old.original,item.original)))oldRoutes.push(item);
+          if(oldRoutes.length>1)for(const item of group)coverageChoices.set(item.e.index,{original:item.original,candidate:item.candidate});
+        }
+      }catch{/* the original complete physical routes remain authoritative */}
+    }
+    const selectedCoverage=(index:number,original:NativeMaterialBindings|null)=>{
+      const choice=coverageChoices.get(index);
+      return original&&choice&&sameGiCoverageBinding(original,choice.original)?choice.candidate:original;
+    };
     if (coverageOnly) {
       return this.materialSources.map((source, index) => {
         const profile = this.materialProfiles[index]!;
@@ -802,7 +896,8 @@ export class GpuNativeMaterialScene {
             ...(resolved.ok ? {} : { unsupportedInputs: resolved.unsupportedInputs }),
           };
         }
-        const program = resolved.coverage.program;
+        const coverage=selectedCoverage(index,resolved.coverage)!;
+        const program = coverage.program;
         const parameters = snapshot.coverage?.parameters;
         const origin = snapshot.coverage?.program;
         const inputs = snapshot.coverage?.inputs;
@@ -827,8 +922,10 @@ export class GpuNativeMaterialScene {
           bindingSet: snapshot.bindingSet,
           material: null,
           materialConstants: null,
-          coverage: resolved.coverage,
+          coverage,
           coverageConstants,
+          ...(coverage!==resolved.coverage?{coverageCanonical:true}:{}),
+          ...(captureGiCoverageRouteCensus?{coverageOriginal:resolved.coverage}:{}),
           emissionBound: 0,
         };
       });
@@ -836,14 +933,22 @@ export class GpuNativeMaterialScene {
     const giUberCandidates = this.materialSources.map((source, index) => {
       const mp = this.materialProfiles[index]!;
       const set = sets.find((candidate) => candidate.id === source.textureBindingSetId);
-      const baseEligible = !mp.transparent && set !== undefined && isUberStandardMaterial(source.material, mp, source.graph);
+      const baseEligible = !mp.transparent && set !== undefined && isUberStandardMaterial(source.material, mp, source.graph)&&
+        (!secondaryExact||(!captureAmortizationOff("revert.transport-exact-secondary-uber")&&uberExactSecondaryNeutralSource(source.material,lease.sources[index]?.parameters)&&
+          source.graph.outputs.normalTSValidity===undefined&&source.graph.outputs._eeClosureDistribution===undefined&&source.graph.outputs._eeAuthoredHeight===undefined&&source.graph.outputs._eeAuthoredDeltaGlass===undefined));
       const samples: readonly CanonicalTextureSample[] = baseEligible
         ? compileCanonicalMaterial(source.material).samples
         : [];
-      const tier: UberStandardTier = baseEligible ? uberStandardMaterialTier(source.material, false) : "fast";
+      const tier: UberStandardTier = secondaryExact?"fast":baseEligible ? uberStandardMaterialTier(source.material, false) : "fast";
       const usesVt = baseEligible && uberStandardUsesVirtualTextures(samples, tier, this.texturePublications);
       const paddedBc = baseEligible && hasPaddedResidentBcSample(samples, this.texturePublications);
-      const eligible = baseEligible && !usesVt && !paddedBc;
+      const exactSlots=!secondaryExact||(uberExactSecondarySamplesQualified(samples)&&samples.every(sample=>{
+        const ref=decodeGpuTextureRef(source.textureRefs.get(sample.texture)??0xffffffff);
+        const pub=this.texturePublications.get(sample.texture);
+        return ref!==null&&ref!==undefined&&ref.routing===GPU_TEXTURE_REF_ROUTING.Identity&&pub!==undefined&&!pub.virtual&&
+          (pub.currentMinimumMip??this.mipRanges.get(sample.texture)?.[0]??0)===0;
+      }));
+      const eligible = baseEligible && !usesVt && !paddedBc && exactSlots;
       return {
         eligible,
         samples,
@@ -897,10 +1002,69 @@ export class GpuNativeMaterialScene {
           giUberBanksPerSource.map((banks) => ({ banks, limit: Math.min(16, maxSampled) }))
         )
       : [];
+    // An exact secondary Uber variant only replaces an actual *set* of
+    // independent old physical routes if byte-identical program, binding
+    // layouts and resource identities merge them into fewer dispatches.
+    // Singletons retain their existing Native evaluator/PSO and work cost.
+    type ExactOld=Extract<ReturnType<typeof giResolveHitMaterialBindings>,{ok:true}>;
+    const exactOld=new Map<number,ExactOld>();
+    const exactUber=new Map<number,NativeMaterialBindings>();
+    const exactCandidate=new Map<number,NativeMaterialBindings>();
+    const exactGroups:{bindings:NativeMaterialBindings;indices:number[];old:{set:number;bindings:NativeMaterialBindings}[]}[]=[];
+    const samePhysical=(a:NativeMaterialBindings,b:NativeMaterialBindings)=>sameGiCoverageBinding(a,b)&&JSON.stringify(a.layoutEntries)===JSON.stringify(b.layoutEntries);
+    const makeGiUber=(index:number,bindingSet:TextureBindingSet)=>{const source=this.materialSources[index]!,cand=giUberCandidates[index]!,physical=giUberPhysicalProfiles[index]!;
+      return createUberStandardMaterialBindings({
+        material:source.material,samples:cand.samples,tier:giUberUnifiedTier,masked:false,usesVt:false,secondaryPoint:secondaryExact,
+        bindingSet,physicalProfile:physical,sceneProfile:giUberProfile,textureRoutingRefs:source.textureRefs,
+        textureMipRanges:this.mipRanges,texturePublications:this.texturePublications,obtainSampler:(descriptor)=>this.graphics.samplers.obtain(descriptor),
+        group:1,visibility:GPUShaderStage.COMPUTE
+      });
+    };
+    if(secondaryExact&&giUberProfileOk)for(let index=0;index<this.materialSources.length;index++){
+      const source=this.materialSources[index]!,profile=this.materialProfiles[index]!,snapshot=lease.sources[index],cand=giUberCandidates[index],physical=giUberPhysicalProfiles[index];
+      const bindingSet=sets.find(s=>s.id===source.textureBindingSetId);
+      if(!snapshot||!bindingSet||!cand?.eligible||!physical||physical.banks.length>Math.min(16,maxSampled))continue;
+      const old=giResolveHitMaterialBindings({
+        graph:source.graph,bindingSet,textureRoutingRefs:source.textureRefs,textureMipRanges:this.mipRanges,texturePublications:this.texturePublications,
+        packedProducts:this.products??undefined,obtainSampler:(descriptor)=>this.graphics.samplers.obtain(descriptor),group:1
+      },profile.masked,true,profile.unlit,(name,channel)=>snapshot.parameters?.[name]?.[channel],false);
+      if(!old.ok)continue;
+      exactOld.set(index,old);
+      const uber=makeGiUber(index,bindingSet);exactCandidate.set(index,uber);
+      let group=exactGroups.find(g=>samePhysical(g.bindings,uber));
+      if(!group){group={bindings:uber,indices:[],old:[]};exactGroups.push(group);}
+      group.indices.push(index);
+      if(!group.old.some(g=>g.set===snapshot.bindingSet&&sameGiCoverageBinding(g.bindings,old.material)))group.old.push({set:snapshot.bindingSet,bindings:old.material});
+    }
+    // Old route elimination must include actual noncandidate/unsupported
+    // siblings too. Only do this when a possible cost-reducing group exists;
+    // these are the same old bindings the final source map otherwise builds.
+    if(exactGroups.some(g=>g.old.length>1))for(let i=0;i<this.materialSources.length;i++){
+      if(exactOld.has(i))continue;
+      const source=this.materialSources[i]!,profile=this.materialProfiles[i]!,snapshot=lease.sources[i],optics=snapshot?.shadowOptics;
+      const dielectric=profile.transparent&&optics!==undefined&&(optics.transmission??0)>0;
+      const bindingSet=sets.find(s=>s.id===source.textureBindingSetId);
+      if(!snapshot||!bindingSet||(profile.transparent&&!dielectric))continue;
+      const old=giResolveHitMaterialBindings({graph:source.graph,bindingSet,textureRoutingRefs:source.textureRefs,
+        textureMipRanges:this.mipRanges,texturePublications:this.texturePublications,packedProducts:this.products??undefined,
+        obtainSampler:(descriptor)=>this.graphics.samplers.obtain(descriptor),group:1},profile.masked,true,profile.unlit,
+        (name,channel)=>snapshot.parameters?.[name]?.[channel],dielectric);
+      if(old.ok)exactOld.set(i,old);
+    }
+    for(const group of exactGroups){
+      const eliminated=group.old.filter(old=>[...exactOld].every(([i,entry])=>
+        lease.sources[i]?.bindingSet!==old.set||!sameGiCoverageBinding(entry.material,old.bindings)||group.indices.includes(i)));
+      if(eliminated.length>1)for(const index of group.indices)exactUber.set(index,exactCandidate.get(index)!);
+    }
     return this.materialSources.map((source, index) => {
       const profile = this.materialProfiles[index]!;
       const snapshot = lease.sources[index];
-      if (profile.transparent) {
+      const optics=snapshot?.shadowOptics;
+      // Only actual authored refractive transmission enters the optional exact
+      // profile. Ordinary OIT/Separate and legacy shading remain separate.
+      const secondaryDielectric=secondaryExact&&profile.transparent&&
+        optics!==undefined&&(optics.transmission??0)>0;
+      if (profile.transparent&&!secondaryDielectric) {
         return {
           slot: source.materialSlot,
           bindingSet: snapshot?.bindingSet ?? 0,
@@ -927,19 +1091,24 @@ export class GpuNativeMaterialScene {
       }
       const giCand = giUberCandidates[index]!;
       const giPhys = giUberPhysicalProfiles[index];
-      const useGiUber =
+      const useGiUber = !secondaryExact&&
         giUberProfileOk &&
         giCand.eligible &&
         giPhys !== undefined &&
         giPhys.banks.length <= Math.min(16, maxSampled);
       let resolved: ReturnType<typeof giResolveHitMaterialBindings>;
-      if (useGiUber) {
+      const oldExact=secondaryExact?exactOld.get(index):undefined;
+      const selectedExact=secondaryExact?exactUber.get(index):undefined;
+      if(oldExact){
+        resolved=selectedExact?{...oldExact,material:selectedExact}:oldExact;
+      }else if (useGiUber) {
         const uberMat = createUberStandardMaterialBindings({
           material: source.material,
           samples: giCand.samples,
           tier: giUberUnifiedTier,
           masked: false,
           usesVt: false,
+          secondaryPoint:secondaryExact,
           bindingSet,
           physicalProfile: giPhys,
           sceneProfile: giUberProfile,
@@ -977,7 +1146,8 @@ export class GpuNativeMaterialScene {
           packedProducts: this.products ?? undefined,
           obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
           group: 1,
-        }, profile.masked);
+        }, profile.masked, secondaryExact, secondaryExact&&profile.unlit,
+          secondaryExact?(name,channel)=>snapshot.parameters?.[name]?.[channel]:undefined,secondaryDielectric);
       }
       if (!resolved.ok) {
         return {
@@ -999,7 +1169,13 @@ export class GpuNativeMaterialScene {
         const inputs = coverage ? snapshot.coverage?.inputs : snapshot.inputs;
         const edits = Object.fromEntries(Object.keys(program.parameterSlots).flatMap((name) =>
           parameters?.[name] === undefined ? [] : [[name, parameters[name]]]));
-        const result = new Float32Array(program.constants.length + 2 + Math.max(1, program.inputCount) * 4);
+        const sourceWords=program.constants.length + 2 + Math.max(1, program.inputCount)*4;
+        const dielectric=program.secondaryDielectric===true&&!coverage;
+        const result=new Float32Array(sourceWords+(dielectric?8:0));
+        if(dielectric){
+          if(!optics||optics.transmission===undefined)throw new Error("Missing actual dielectric optics source");
+          result.set(giSecondaryOpticsWords(optics,source.material.appearance_definition===undefined),sourceWords);
+        }
         result.set(nativeMaterialParameters(program, edits));
         result[program.constants.length] = snapshot.raster?.alphaCutoff ?? 0.5;
         if (origin !== undefined && inputs !== undefined) {
@@ -1016,13 +1192,18 @@ export class GpuNativeMaterialScene {
         return result;
       };
       const materialConstants = constants(resolved.material, false);
+      const coverage=selectedCoverage(index,resolved.coverage);
       return {
         slot: source.materialSlot,
         bindingSet: snapshot.bindingSet,
         material: resolved.material,
         materialConstants,
-        coverage: resolved.coverage,
-        coverageConstants: resolved.coverage === null ? null : constants(resolved.coverage, true),
+        ...(selectedExact?{secondaryCanonical:true}:{}),
+        ...(secondaryExact&&captureGiCoverageRouteCensus?{secondaryOriginal:oldExact?.material??resolved.material}:{}),
+        coverage,
+        coverageConstants: coverage === null ? null : constants(coverage, true),
+        ...(coverage!==resolved.coverage?{coverageCanonical:true}:{}),
+        ...(!secondaryExact&&captureGiCoverageRouteCensus&&resolved.coverage?{coverageOriginal:resolved.coverage}:{}),
         emissionBound: giEmissionBound(source, resolved.material.program, materialConstants),
       };
     });
@@ -1074,10 +1255,47 @@ export class GpuNativeMaterialScene {
   private get deferredClosureSources():readonly NativeMaterialPublicationSource[] {
     return (this.prepared??this.candidate??this.active)?.sources??[];
   }
-  get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&64)!==0);}
+  get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true);}
+  get hasReflectionF90Lobes():boolean{return this.deferredClosureSources.some(s=>s.raster?.reflectionF90===true);}
+  get hasDirectionalTransportSource():boolean{return this.deferredClosureSources.some(s=>s.surfaceSummary?.fractionalTransport!==undefined||s.surfaceSummary?.independentTransport!==undefined);}
+  get hasDeferredF90Tail():boolean{return this.deferredClosureSources.some(s=>s.raster?.fractionalF90Tail===true);}
   get hasDeferredEon():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedEon===true);}
   get hasDeferredSlab1():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab1===true);}
   get hasDeferredSlab2():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab2===true);}
+  private readonly secondaryOpticalBySources=new WeakMap<readonly NativeMaterialPublicationSource[],ReadonlyMap<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryOpticalKind>>();
+  /** Actual immutable source optics: exactly the same f32 thickness and authenticated delta discriminator as secondary Native evaluation. */
+  get secondaryOpticalSlots():ReadonlyMap<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryOpticalKind>|null{
+    const s=this.prepared??this.candidate??this.active;if(!s||s.bootstrap)return null;
+    let cached=this.secondaryOpticalBySources.get(s.sources);if(cached)return cached;
+    const result=new Map<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryOpticalKind>();
+    for(const src of s.sources)result.set(src.materialSlot,classifySecondaryOpticalSource(src.shadowOptics,src.surfaceSummary?.authoredDeltaGlass===true));
+    this.secondaryOpticalBySources.set(s.sources,result);return result;
+  }
+  /** Uniform actual Native bulk medium, not a surface roughness proxy.
+   * All required source field equalities use the frozen publication values. */
+  private readonly uniformMediumBySources=new WeakMap<readonly NativeMaterialPublicationSource[],ReadonlyMap<number,readonly[number,number,number,number]>>();
+  get secondaryUniformMediumSlots():ReadonlyMap<number,readonly[number,number,number,number]>|null{
+    const s=this.prepared??this.candidate??this.active;if(!s||s.bootstrap)return null;
+    const prior=this.uniformMediumBySources.get(s.sources);if(prior)return prior;
+    const result=new Map<number,readonly[number,number,number,number]>();
+    for(const src of s.sources){
+      const source=this.materialSources.find(x=>x.materialSlot===src.materialSlot),opt=src.shadowOptics;
+      if(!source||!opt||classifySecondaryOpticalSource(opt,src.surfaceSummary?.authoredDeltaGlass===true)!=="solid"||
+         src.coverage||src.raster?.alphaMask||src.raster?.alphaHash||src.surfaceSummary?.authoredDeltaGlass||
+         src.program.textureQueries.length>0||src.program.productQueries.length>0||
+         !Number.isFinite(opt.ior)||opt.ior<1||opt.ior>=100||!opt.sigmaA.every(v=>Number.isFinite(v)&&v>=0)||
+         Math.fround(opt.dispersion??0)!==0)continue;
+      const eq=(name:string,expected:readonly number[],neutral:readonly number[]=expected)=>source.graph.outputs[name]===undefined
+        ?expected.every((v,j)=>Math.fround(v)===Math.fround(neutral[j]!))
+        :appearanceFieldEquals(source.graph,name,expected,(key,channel)=>src.parameters?.[key]?.[channel]);
+      if(!eq("ior",[opt.ior],[1.5])||!eq("alpha",[1])||!eq("metallic",[0])||!eq("coatWeight",[0])||
+        !eq("anisotropyStrength",[0])||!eq("f82Tint",[1,1,1])||!eq("diffuseRoughness",[0])||
+        !eq("specularWeight",[1])||!eq("specularColor",[1,1,1])||
+        !eq("thinFilmWeight",[0])||!eq("fuzzWeight",[0])||!eq("translucencyWeight",[0]))continue;
+      result.set(src.materialSlot,Object.freeze([Math.fround(opt.sigmaA[0]),Math.fround(opt.sigmaA[1]),Math.fround(opt.sigmaA[2]),Math.fround(opt.ior)]));
+    }
+    this.uniformMediumBySources.set(s.sources,result);return result;
+  }
   private readonly secondaryCoatByPublication = new WeakMap<GpuNativeMaterialPublication,ReadonlyMap<number,boolean>>();
   /** Actual Native prepared closure source, not live mutable StandardMaterial. */
   get secondaryCoatSlots():ReadonlyMap<number,boolean>|null{
@@ -1413,7 +1631,8 @@ export class GpuNativeMaterialScene {
             vsmFilter: this.vsmFilter,
             layers: "shade",
             clouds: this.clouds,
-            fog: this.fog
+            fog: this.fog,
+            fogRgbExtinction:this.fogRgbExtinction
           });
           preflightSources.add(td.source);
           continue;
@@ -1452,6 +1671,7 @@ export class GpuNativeMaterialScene {
           compact: true,
           clouds: this.clouds && !diagnosticTrim,
           reflections: this.reflections,
+          reflectionF90:previous.sources.some(s=>s.raster?.reflectionF90===true),
           unlit: profileMeta.unlit,
           reactive: true,
           finalPixel: true,
@@ -1810,6 +2030,12 @@ export class GpuNativeMaterialScene {
       const mat = this.materialSources[sourceIndex]!.material;
       return mat.translucency_weight > 0.01 || mat.appearance_inputs.get("translucencyWeight") !== undefined;
     };
+    const reflectionF90=!bootstrap&&!this.surfaceDiagnostic&&this.reflections!=="off"&&this.materialSources.some((src,index)=>{
+      const mp=this.materialProfiles[index]!;
+      if(mp.transparent||mp.unlit)return false;
+      const d=nativeDeferredClosureDemand(src);
+      return d.fractionalF90||(d.trans&&foliageOpticsFor(index));
+    });
     const uberCandidates = this.materialSources.map((source, sourceIndex) => {
       const mp = this.materialProfiles[sourceIndex]!;
       const set = bindingSets.find((s) => s.id === source.textureBindingSetId);
@@ -1995,7 +2221,7 @@ export class GpuNativeMaterialScene {
               maxSampled -
                 providers -
                 (this.materialProfiles[sourceIndex]!.transparent && this.physicalSun ? 2 : 0) -
-                (this.fog && this.materialProfiles[sourceIndex]!.transparent ? 2 : 0) -
+                (this.fog && this.materialProfiles[sourceIndex]!.transparent ? (this.fogRgbExtinction?3:2) : 0) -
                 productTextures -
                 nativeMaterialVirtualTextures(graph, this.texturePublications).length
             )
@@ -2159,7 +2385,8 @@ export class GpuNativeMaterialScene {
       // Large-triangle authored extended materials stay in hardware rasterization (`extended-sparse`,
       // strictly 16 B RT0..RT2 <= 32 B Core WebGPU) writing lock-free into the 8x8 Sparse Tile Closure Pool
       // whenever the adapter supports fragment storage buffers; otherwise fall back automatically to Ext-Via-Vis.
-      const {independent:hasIndependent,emissive:hasEmissive,coat:hasCoat,trans:hasTrans,eon:hasEon,film:hasThinFilm,slab2:hasSlab2,slab1:needsSlab1}=demand;
+      const {independent:hasIndependent,emissive:hasEmissive,coat:hasCoat,trans:hasTrans,eon:hasEon,film:hasThinFilm,slab2:hasSlab2,slab1:sourceNeedsSlab1,fractionalF90}=demand;
+      const needsSlab1=sourceNeedsSlab1;
       const isExtendedMrt = needsSlab1 || hasEon;
       const eonNeedsCompute = hasEon && constantEonByte===undefined;
       const limitsWithFrag = this.graphics.device.limits as GPUSupportedLimits & {
@@ -2182,14 +2409,14 @@ export class GpuNativeMaterialScene {
       // take the existing Vis/Native compute route, even with other native MRT data.
       const emitFastMrt = isDeferredMrtCandidate && !needsSlab1 && !eonNeedsCompute;
       const emitExtendedSparseMrt =
-        isDeferredMrtCandidate && needsSlab1 && !eonNeedsCompute && extFragStorageNeeded <= maxFragStorage;
+        isDeferredMrtCandidate && needsSlab1 && !fractionalF90 && !(foliageOptics&&hasTrans) && !eonNeedsCompute && extFragStorageNeeded <= maxFragStorage;
       const extTileFlagsHint =
         (hasEmissive ? 1 : 0) |
         (hasCoat ? 2 : 0) |
         (hasTrans ? 4 : 0) |
         (foliageOptics ? 8 : 0) |
         (hasThinFilm ? 16 : 0) |
-        (hasIndependent ? 64 : 0);
+        (hasIndependent||fractionalF90||(foliageOptics&&hasTrans) ? 64 : 0);
       sources.push({
         materialSlot: source.materialSlot,
         ...(source.graph.authoredSky ? {authoredSky:source.graph.authoredSky}:{}),
@@ -2217,11 +2444,14 @@ export class GpuNativeMaterialScene {
           hasEmissiveTexture: mp.emissive,
           wind: mp.wind,
           unlit: mp.unlit,
+          reflectionF90,
           ...(isExtendedMrt && !mp.transparent && !mp.unlit
             ? {
                 extendedEon: hasEon,
                 ...(hasEon && constantEonByte!==undefined ? {constantEonByte} : {}),
                 extendedSlab1: needsSlab1,
+                independentSource:hasIndependent,
+                fractionalF90Tail:(fractionalF90||(foliageOptics&&hasTrans))&&hasEmissive&&(hasCoat||this.surfaceWeather),
                 extendedSlab2: hasSlab2,
                 extendedTileFlags: extTileFlagsHint
               }
@@ -2235,6 +2465,7 @@ export class GpuNativeMaterialScene {
                   ? { hasSlab2, tileFlagsHint: extTileFlagsHint }
                   : {}),
                 surfaceWeather: this.surfaceWeather,
+                reflectionF90,
                 foliageOptics,
                 physicalSun: this.physicalSun,
                 layoutEntries: bound.layoutEntries,
@@ -2274,6 +2505,7 @@ export class GpuNativeMaterialScene {
       previous.surfaceDiagnostic === this.surfaceDiagnostic &&
       previous.clouds === this.clouds &&
       previous.fog === this.fog &&
+      previous.fogRgbExtinction===this.fogRgbExtinction &&
       previous.surfaceWeather === this.surfaceWeather &&
       previous.hasImpostors === this.hasImpostors &&
       previous.localLights === this.localLights &&
@@ -2395,9 +2627,22 @@ export class GpuNativeMaterialScene {
                 layers: "shade",
                 clouds: this.clouds,
                 fog: this.fog,
+                fogRgbExtinction:this.fogRgbExtinction,
                 sharedShadowVolume: this.physicalSun,
                 bankCount: this.geometryBankCount
               }),
+              ...(!this.materialProfiles[index]!.unlit ? {
+                receiver:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
+                  indirectFirstInstance,unlit:false,physical:this.physicalSun,vsmFilter:this.vsmFilter,
+                  layers:"shade",receiverMode:"capture",clouds:this.clouds,fog:this.fog,fogRgbExtinction:this.fogRgbExtinction,
+                  sharedShadowVolume:this.physicalSun,bankCount:this.geometryBankCount
+                }),
+                receiverCompose:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
+                  indirectFirstInstance,unlit:false,physical:this.physicalSun,vsmFilter:this.vsmFilter,
+                  layers:"shade",receiverMode:"compose",clouds:this.clouds,fog:this.fog,fogRgbExtinction:this.fogRgbExtinction,
+                  sharedShadowVolume:this.physicalSun,bankCount:this.geometryBankCount
+                })
+              } : {}),
               insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
                 indirectFirstInstance,
                 unlit: true,
@@ -2433,9 +2678,22 @@ export class GpuNativeMaterialScene {
                 layers: "separate",
                 clouds: this.clouds,
                 fog: this.fog,
+                fogRgbExtinction:this.fogRgbExtinction,
                 sharedShadowVolume: this.physicalSun,
                 bankCount: this.geometryBankCount
               }),
+              ...(!this.materialProfiles[index]!.unlit ? {
+                receiver:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
+                  indirectFirstInstance,unlit:false,physical:this.physicalSun,vsmFilter:this.vsmFilter,
+                  layers:"separate",receiverMode:"capture",clouds:this.clouds,fog:this.fog,fogRgbExtinction:this.fogRgbExtinction,
+                  sharedShadowVolume:this.physicalSun,bankCount:this.geometryBankCount
+                }),
+                receiverCompose:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
+                  indirectFirstInstance,unlit:false,physical:this.physicalSun,vsmFilter:this.vsmFilter,
+                  layers:"separate",receiverMode:"compose",clouds:this.clouds,fog:this.fog,fogRgbExtinction:this.fogRgbExtinction,
+                  sharedShadowVolume:this.physicalSun,bankCount:this.geometryBankCount
+                })
+              } : {}),
               materialEntries: bindings[index]!.entries,
               unlit: this.materialProfiles[index]!.unlit
             }
@@ -2471,6 +2729,7 @@ export class GpuNativeMaterialScene {
         compact: true,
         clouds: !bootstrap && this.clouds && !diagnosticTrim,
         reflections,
+        reflectionF90,
         unlit: this.materialProfiles[index]!.unlit,
         reactive: true,
         finalPixel: true,
@@ -2559,6 +2818,7 @@ export class GpuNativeMaterialScene {
       surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
       fog: this.fog,
+                fogRgbExtinction:this.fogRgbExtinction,
       surfaceWeather: this.surfaceWeather,
       hasImpostors: this.hasImpostors,
       localLights: this.localLights,

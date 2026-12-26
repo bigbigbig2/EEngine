@@ -1,3 +1,4 @@
+import { giMissingLeafFeedbackWgsl } from "./gi_missing_leaf_feedback.js";
 import { GI_CWBVH8_WORKGROUP, giCwbvh8RefractTraceCore8InlineWgsl } from "./gi_cwbvh8.js";
 import { GI_SCENE_MATERIAL_WGSL, GI_SCENE_MATERIAL_WORKGROUP } from "./gi_scene_material.js";
 import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
@@ -20,6 +21,13 @@ const GI_CORE8_ALPHA_STATE_WGSL = /* wgsl */ `
 const CORE_ALPHA_SEARCH: u32 = 0u;
 const CORE_ALPHA_WAIT: u32 = 1u;
 const CORE_ALPHA_DONE: u32 = 2u;
+// DONE + unresolved compact only: the cursor is dead; retain exact terminal provenance.
+// x=reason (1 query,2 coverage,3 proved transparent final candidate), y=material slot
+// for coverage/cap, z=raw sampled status for coverage / actual ordinal for cap.
+// Structural query failure instead stores the last proved-transparent cursor ordinal/primitive.
+const CORE_ALPHA_UNRES_QUERY:u32=1u;
+const CORE_ALPHA_UNRES_COVERAGE:u32=2u;
+const CORE_ALPHA_UNRES_REJECTION_LIMIT:u32=3u;
 struct Core8AlphaState {
   afterAndPhase: vec4u,
   compact: vec4u,
@@ -28,11 +36,11 @@ struct Core8AlphaState {
 
 // The batch is in caller order. rules.x holds the Core8 mask and flags,
 // rules.y the original instance filter, and rules.z the GI cone slope bits.
-export const GI_CORE8_ALPHA_QUERY_WGSL = /* wgsl */ `
+export function giCore8AlphaQueryWgsl(withWpo=false,partial=false):string { return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
 ${GI_SCENE_MATERIAL_WGSL}
 ${GI_CORE8_ALPHA_STATE_WGSL}
-${giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP, 1, undefined, true)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP, 1, undefined, true, withWpo), partial)}
 @group(0) @binding(0) var<storage, read> rays: array<GiSceneRay>;
 @group(0) @binding(1) var<storage, read_write> hits: array<GiSceneHit>;
 @group(0) @binding(2) var<storage, read_write> state: array<Core8AlphaState>;
@@ -57,7 +65,8 @@ fn core8_alpha_trace_lane(lane: u32, lid: u32, afterKey: vec3u) {
   state[lane].compact = rfr_pack_compact(result, ray.directionFar.w);
   if (result.status != RFR_QUERY_ALPHA) {
     if result.status == RFR_QUERY_HIT && (flags & ${GI_CORE8_ALPHA_FLAGS.retainGeometry}u)!=0u { hits[lane] = rfr_alpha_candidate_hit(result); }
-    state[lane].afterAndPhase = vec4u(0u, 0u, 0u, CORE_ALPHA_DONE);
+    state[lane].afterAndPhase = select(vec4u(0u,0u,0u,CORE_ALPHA_DONE),
+      vec4u(CORE_ALPHA_UNRES_QUERY,afterKey.y,afterKey.z,CORE_ALPHA_DONE),result.status==RFR_QUERY_UNRESOLVED);
     return;
   }
   hits[lane] = rfr_alpha_candidate_hit(result);
@@ -94,12 +103,15 @@ fn core8_alpha_resume(@builtin(global_invocation_id) id: vec3u, @builtin(local_i
   }
   if (sampled != 1.0) {
     // Missing routes and unevaluable coverage retain the unresolved sentinel.
-    state[id.x].afterAndPhase.w = CORE_ALPHA_DONE;
+    state[id.x].afterAndPhase=vec4u(CORE_ALPHA_UNRES_COVERAGE,hits[id.x].identity.z,bitcast<u32>(sampled),CORE_ALPHA_DONE);
     return;
   }
   core8_alpha_trace_lane(id.x, lid, cursor.xyz);
 }
 `;
+
+}
+export const GI_CORE8_ALPHA_QUERY_WGSL = giCore8AlphaQueryWgsl();
 
 export const GI_CORE8_ALPHA_STEP_WGSL = /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
@@ -116,20 +128,26 @@ fn core8_alpha_finalize(@builtin(global_invocation_id) id: vec3u) {
   let sampled = coverage[id.x].emission.w;
   if (sampled == 2.0) {
     state[id.x].compact = vec4u(state[id.x].afterAndPhase.xyz, pack2x16unorm(hits[id.x].surface.yz));
+    state[id.x].afterAndPhase.w = CORE_ALPHA_DONE;
+  } else if sampled==1.0 {
+    // The last alpha candidate was truly rejected. This is service debt, not an opaque hit.
+    state[id.x].afterAndPhase=vec4u(CORE_ALPHA_UNRES_REJECTION_LIMIT,hits[id.x].identity.z,hits[id.x].identity.y,CORE_ALPHA_DONE);
+  } else {
+    state[id.x].afterAndPhase=vec4u(CORE_ALPHA_UNRES_COVERAGE,hits[id.x].identity.z,bitcast<u32>(sampled),CORE_ALPHA_DONE);
   }
-  // Rejected final-wave hits (budget exhausted) and missing routes retain the unresolved sentinel.
-  state[id.x].afterAndPhase.w = CORE_ALPHA_DONE;
 }
 `;
 
-export function giCore8AlphaResetIndirectWgsl(slotsPerBank: number, strideWords: number): string {
+export function giCore8AlphaResetIndirectWgsl(slotsPerBank: number, strideWords: number,frontier=false): string {
   return /* wgsl */ `
 @group(0) @binding(0) var<storage, read_write> bankA: array<u32>;
 @group(0) @binding(1) var<storage, read_write> bankB: array<u32>;
+${frontier?"@group(0) @binding(2) var<storage,read_write> frontierArgs:array<u32>;@group(0) @binding(3) var<storage,read_write> frontierDebt:array<u32>;@group(0) @binding(4) var<storage,read_write> frontierReceipt:array<u32>;":""}
 
 @compute @workgroup_size(1)
 fn core8_alpha_reset_indirect() {
-  if (bankA[${GI_CORE8_ALPHA_NONEMPTY_ARGS_OFFSET / 4}u] == 0u) { return; }
+  if (bankA[${GI_CORE8_ALPHA_NONEMPTY_ARGS_OFFSET / 4}u] == 0u) { ${frontier?"frontierReceipt[0]=0u;frontierReceipt[1]=0u;frontierReceipt[2]=0u;frontierReceipt[3]=0u;":""}return; }
+  ${frontier?"frontierReceipt[0]=frontierDebt[4];frontierReceipt[1]=frontierArgs[3];frontierReceipt[2]=frontierArgs[11];frontierReceipt[3]=frontierDebt[3];frontierDebt[4]=0u;frontierDebt[0]=0u;frontierDebt[1]=1u;frontierDebt[2]=1u;frontierDebt[3]=0u;for(var k=0u;k<3u;k++){let base=k*4u;frontierArgs[base]=0u;frontierArgs[base+1u]=1u;frontierArgs[base+2u]=1u;frontierArgs[base+3u]=0u;}":""}
   for (var s = 0u; s < ${slotsPerBank}u; s++) {
     let b = s * ${strideWords}u;
     bankA[b + 0u] = 0u; bankA[b + 1u] = 1u; bankA[b + 2u] = 1u; bankA[b + 3u] = 0u;

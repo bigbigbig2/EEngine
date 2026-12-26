@@ -7,9 +7,10 @@ import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { Geometry } from "../../.test-dist/geometry/Geometry.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
-import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
-import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
+import {nativeOitArenaLayout} from "../../.test-dist/shaders/native/native_transparency.js";
 
 const W = 256,
   H = 192;
@@ -118,6 +119,12 @@ async function runQualityGpu(initializeOptions = {}) {
     camera.lookAt({ x: 0, y: 0, z: 0 });
     camera.update();
     const view = renderer.createView({ scene, camera, target, fixedExposure: 1, temporal: true });
+    let stage="initial";
+    const checkpoint=name=>{stage=name;console.log("T_OIT actual stage "+name+" frame="+renderer.frame_count);};
+    const bounded=async(promise,phase,ms=42000)=>{let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("OIT "+stage+" "+phase+" timed out; frame="+renderer.frame_count+" deferral="+renderer._lastFrameDeferral)),ms);})]);}finally{clearTimeout(timer);}};
+    // Preparation may require a live frame to publish the new exact material
+    // route. Never await an unbounded global queue while that frame is absent.
+    const prepareCurrent=async()=>{let done=false,failure;const task=renderer.prepare(scene).then(()=>{done=true;},e=>{failure=e;done=true;});const t=performance.now();while(!done){if(performance.now()-t>38000)throw Error("OIT "+stage+" prepare stuck; frame="+renderer.frame_count+" queue="+JSON.stringify(renderer.pipelinePreparationEvidence()));await Promise.race([task,new Promise(r=>setTimeout(r,50))]);if(!done){const before=renderer.frame_count;renderer.render(view);if(renderer.frame_count>before)await bounded(renderer.device.queue.onSubmittedWorkDone(),"preparation frame fence",15000);}}if(failure)throw failure;await bounded(task,"prepare completion");};
     const draw = async (n = 1) => {
       const finish = renderer.frame_count + n,
         deadline = performance.now() + 60000;
@@ -126,10 +133,10 @@ async function runQualityGpu(initializeOptions = {}) {
         renderer.render(view);
         await new Promise((r) => setTimeout(r, 5));
       }
-      await renderer.device.queue.onSubmittedWorkDone();
+      await bounded(renderer.device.queue.onSubmittedWorkDone(),"actual GPU fence");
       assert.deepEqual(errors, []);
     };
-    await renderer.prepare(scene);
+    checkpoint("initial publication");await prepareCurrent();
     await draw(3);
     const copy = (command, texture, format) => {
       const row = W * (format === "rgba32float" ? 16 : format === "rgba16float" ? 8 : 4);
@@ -169,12 +176,12 @@ async function runQualityGpu(initializeOptions = {}) {
     };
     // Rebuild once so the diagnostic graph reads the actual production Resolve.
     view.configure({ fixedExposure: 1 });
-    let requireMultiWindow = false;
+    let requireMultiWindow = false,requireExactRecords=false,requireExactHeader=false;
     const capture = async () => {
       const owner = [...renderer.viewStates.values()].find((s) => !s.stopped);
       const encode = owner.transparency.encode,
         reads = [],
-        packetReads = [];
+        packetReads = [],arenaReads=[],headerReads=[],exposureReads=[];
       owner.transparency.encode = function (command, frame) {
         const execution = frame.execution;
         const packets = execution.encodePackets;
@@ -199,7 +206,18 @@ async function runQualityGpu(initializeOptions = {}) {
         }
         try {
           encode.call(this, command, frame);
-          if (requireMultiWindow) packetReads.push({ phases, instances: readBuffer(execution.instances) });
+          if(requireExactRecords){
+            arenaReads.push(readBuffer(frame.layers));
+            exposureReads.push(readBuffer(frame.preExposure));
+          }
+          if(requireExactHeader){
+            const base=nativeOitArenaLayout(W,H,Math.min(renderer.device.limits.maxStorageBufferBindingSize,renderer.device.limits.maxBufferSize));
+            assert.ok(frame.layers.size>=base.headerWords*4);
+            const buffer=renderer.device.createBuffer({size:12,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+            command.gpu_encoder.copyBufferToBuffer(frame.layers,base.legacyWords*4,buffer,0,12);
+            headerReads.push({buffer,capacity:(frame.layers.size/4-base.headerWords)/8});
+          }
+          if (requireMultiWindow) packetReads.push({ phases, expectedPhases:frame.temporal?3:2, instances: readBuffer(execution.instances) });
         } finally {
           execution.encodePackets = packets;
         }
@@ -223,7 +241,7 @@ async function runQualityGpu(initializeOptions = {}) {
         const instances = new DataView(
           (await unpack({ buffer: packet.instances, format: "r32uint" })).buffer
         );
-        assert.equal(packet.phases.length, 2, "complete insertion phase precedes complete shading phase");
+        assert.equal(packet.phases.length, packet.expectedPhases, "complete insertion, shading and actual temporal packet phases");
         const selected = [];
         for (const windows of packet.phases) {
           // One packet per phase (review 10.19): no CPU windows split the cut.
@@ -236,11 +254,15 @@ async function runQualityGpu(initializeOptions = {}) {
             assert.ok(words[2] > 0, "window has a live generation");
             for (let i = 0; i < words[0]; i++) {
               const slot = words[VIEW_GEOMETRY_CONTROL_BYTES / 4 + i * 2];
-              const flags = instances.getUint32(
-                slot * GPU_FRAME_INSTANCE_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
-                true
-              );
-              assert.ok(flags & GPU_INSTANCE_FLAGS.Transparent, "only BLEND enters a forward packet");
+              // execution.instances is the actual 64B HOT instance owner,
+              // not the cold EEngineInstanceRecord. Mixing stride64 with
+              // cold flags offset8 read affine0.z rather than source flags.
+              const base=slot*GPU_FRAME_INSTANCE_STRIDE;
+              assert.ok(base+GPU_FRAME_INSTANCE_STRIDE<=instances.byteLength,"actual packet instance bounds "+JSON.stringify({slot,bytes:instances.byteLength}));
+              const flags=instances.getUint32(base+GPU_FRAME_INSTANCE_OFFSETS.flags,true);
+              const materialAndBin=instances.getUint32(base+GPU_FRAME_INSTANCE_OFFSETS.materialAndBin,true);
+              const generation=instances.getUint32(base+GPU_FRAME_INSTANCE_OFFSETS.generation,true);
+              assert.ok(flags & GPU_INSTANCE_FLAGS.Transparent, "only BLEND enters a forward packet "+JSON.stringify({slot,flags,materialAndBin,generation,packetGeneration:words[2]}));
               slots.push(slot);
             }
             buffer.unmap();
@@ -250,7 +272,18 @@ async function runQualityGpu(initializeOptions = {}) {
           assert.equal(new Set(slots).size, 130, "each transparent instance appears exactly once per phase");
           selected.push(slots.sort((a, b) => a - b));
         }
-        assert.deepEqual(selected[0], selected[1], "both global OIT phases use the same exact cut");
+        for(const actual of selected.slice(1))assert.deepEqual(selected[0],actual,"all global OIT phases use the same exact cut");
+      }
+      let arena;for(const buffer of arenaReads)arena=new Uint32Array((await unpack({buffer,format:"r32uint"})).buffer);
+      let actualPreExposure;
+      for(const b of exposureReads){
+        await b.mapAsync(GPUMapMode.READ);actualPreExposure=new Float32Array(b.getMappedRange())[0];b.unmap();b.destroy();
+      }
+      let exactHeader;
+      for(const header of headerReads){
+        await header.buffer.mapAsync(GPUMapMode.READ);const words=new Uint32Array(header.buffer.getMappedRange());
+        exactHeader={requested:words[0],pending:words[1],fastPath:words[2],capacity:header.capacity};
+        header.buffer.unmap();header.buffer.destroy();
       }
       let final;
       for (const read of finalReads) final = await unpack(read);
@@ -261,6 +294,7 @@ async function runQualityGpu(initializeOptions = {}) {
         accum: last?.[0] ?? new Float32Array(W * H * 4),
         reveal: last?.[1] ?? new Float32Array(W * H).fill(1),
         near: last?.[2],
+        arena,exactHeader,actualPreExposure,
         final,
         display: await unpack(out)
       };
@@ -275,7 +309,7 @@ async function runQualityGpu(initializeOptions = {}) {
     };
     for (const alpha of [0.5, 0.9, 0.99, 1]) {
       materials.forEach((m) => (m.diffuse_color.a = alpha));
-      await renderer.prepare(scene);
+      checkpoint("alpha source "+alpha);await prepareCurrent();
       await draw(2);
       assert.equal(renderer._graphics.render_world.runtime(scene).nativeMaterials.hasTransparency, alpha < 1);
       const result = await capture(),
@@ -298,12 +332,47 @@ async function runQualityGpu(initializeOptions = {}) {
       );
       await image(`layers-alpha-${alpha}`, result.display);
     }
+    // Actual full-depth near collision (old 8-bit mantissa drop) and true
+    // coplanar distinct native primitive identities, not a synthetic list.
+    requireExactRecords=true;
+    materials.forEach((m,i)=>m.diffuse_color.set(...[[1,0,0],[0,1,0],[0,0,1]][i],0.5));
+    checkpoint("re-enter BLEND and exact depth identity");await prepareCurrent();
+    assert.equal(renderer._graphics.render_world.runtime(scene).nativeMaterials.hasTransparency,true, "changed opaque source re-enters real BLEND before exact-list read");
+    for(const equal of [false,true]){
+      checkpoint("actual depth collision "+equal);panels.forEach((panel,i)=>panel.setLocalMatrix(matrix(0,equal?0:(2-i)*0.00001)));
+      await draw(2);
+      const result=await capture(),pixel=(H/2)*W+W/2;
+      const layout=nativeOitArenaLayout(W,H,Math.min(renderer.device.limits.maxStorageBufferBindingSize,renderer.device.limits.maxBufferSize));
+      const raw=result.arena;assert.ok(raw);assert.equal(raw[layout.legacyWords+1],0,"actual list complete");assert.equal(raw[layout.legacyWords+2],1,"actual packet upper bound certifies no-wrap fast count");
+      const records=[];let next=raw[layout.legacyWords+4+pixel];
+      while(next){
+        assert.ok(next<=raw[layout.legacyWords]);const at=layout.headerWords+(next-1)*8;
+        const floats=new Float32Array(raw.buffer,(at+4)*4,4);
+        records.push({depth:raw[at+1],instance:raw[at+2],primitive:raw[at+3],radiance:[...floats.slice(0,3)],alpha:floats[3]});
+        next=raw[at];assert.ok(records.length<=3);
+      }
+      assert.equal(records.length,3);assert.equal(new Set(records.map(r=>r.instance+":"+r.primitive)).size,3);
+      if(equal)assert.equal(new Set(records.map(r=>r.depth)).size,1);
+      else {assert.equal(new Set(records.map(r=>r.depth)).size,3);assert.ok(new Set(records.map(r=>r.depth>>>8)).size<3,"old quantized depth actually aliases");}
+      assert.ok(Number.isFinite(result.actualPreExposure)&&Math.abs(result.actualPreExposure-1)<1e-6,
+        "actual fixed source preExposure "+JSON.stringify({preExposure:result.actualPreExposure,records}));
+      const expectedColors=[[1,0,0],[0,1,0],[0,0,1]].map(rec2020).map(c=>c.map(v=>v*result.actualPreExposure));
+      for(const expected of expectedColors)assert.ok(records.some(r=>r.radiance.every((v,i)=>Math.abs(v-expected[i])<1e-5)),
+        "exact source radiometry "+JSON.stringify({expected,actualPreExposure:result.actualPreExposure,records}));
+      records.sort((a,b)=>b.depth-a.depth||a.instance-b.instance||a.primitive-b.primitive);
+      let trans=1,expected=[0,0,0];
+      for(const r of records){assert.equal(r.alpha,0.5);expected=expected.map((v,i)=>v+trans*r.alpha*r.radiance[i]);trans*=1-r.alpha;}
+      const actual=[...result.final.slice(pixel*4,pixel*4+3)];
+      actual.forEach((v,i)=>assert.ok(Math.abs(v-expected[i])<0.001,"actual exact source over"));
+      cases.push({name:equal?"true coincident stable native identity":"old depth quantization alias, actual exact order",records,actual,expected,actualPreExposure:result.actualPreExposure});
+    }
+    requireExactRecords=false;
     // Intersecting planes reverse their depth order across the image.
     materials.forEach((m) => (m.diffuse_color.a = 0.95));
     panels[0].setLocalMatrix([0.8, 0, 0.6, 0, 0, 1, 0, 0, -0.6, 0, 0.8, 0, 0, 0, 0, 1]);
     panels[1].setLocalMatrix([0.8, 0, -0.6, 0, 0, 1, 0, 0, 0.6, 0, 0.8, 0, 0, 0, 0, 1]);
     panels[2].setLocalMatrix(matrix(0, -0.4));
-    await renderer.prepare(scene);
+    checkpoint("intersecting planes");await prepareCurrent();
     await draw(2);
     const crossing = await capture();
     await image("high-alpha-crossing", crossing.display);
@@ -375,9 +444,10 @@ async function runQualityGpu(initializeOptions = {}) {
       extra.push(p);
       scene.add(p);
     }
-    await renderer.prepare(scene);
+    checkpoint("130 actual layers publication");await prepareCurrent();
     requireMultiWindow = true;
     for (const alpha of [0.0001, 0.001, 0.2]) {
+      checkpoint("130 actual layers alpha "+alpha);
       materials.forEach((m) => m.diffuse_color.set(0.4, 0.7, 0.2, alpha));
       await draw(2);
       const result = await capture(),
@@ -405,7 +475,19 @@ async function runQualityGpu(initializeOptions = {}) {
       )
     );
     await draw(2);
+    checkpoint("130 exact strong-color actual arena");requireExactHeader=true;
     const overflow = await capture();
+    requireExactHeader=false;
+    // The true completed-demand count crosses the old fixed 2*pixel pool.
+    // Actual same-fence admission must expand, or retain explicit hardware
+    // pending. Never claim the provisional weighted tail is exact.
+    assert.ok(overflow.exactHeader&&overflow.exactHeader.requested>W*H*2);
+    const needed=overflow.exactHeader.requested;
+    const maxDevice=nativeOitArenaLayout(W,H,Math.min(renderer.device.limits.maxStorageBufferBindingSize,renderer.device.limits.maxBufferSize),needed);
+    if(maxDevice.capacity===needed){
+      assert.equal(overflow.exactHeader.pending,0,"actual measured fragment demand must be re-admitted");
+      assert.ok(overflow.exactHeader.capacity>=needed);
+    }else assert.notEqual(overflow.exactHeader.pending,0,"actual device exhaustion must stay pending");
     const p = (H / 2) * W + W / 2;
     const layers = [0, ...Array(127).fill(0), 1, 2];
     const source = layers.reduceRight(
@@ -419,6 +501,7 @@ async function runQualityGpu(initializeOptions = {}) {
     );
     cases.push({
       name: "130-layer multi-window strong-color tail",
+      exactHeader:overflow.exactHeader,
       actual: actualOverflow,
       expected: expectedOverflow
     });
@@ -582,7 +665,9 @@ async function runQualityGpu(initializeOptions = {}) {
     view.configure({ target: large });
     await draw(3);
     largeOwner.transparency.encode = originalEncode;
-    assert.equal(actualBytes.total, 1920 * 1080 * 64, "1080p actual OIT and receiver resources");
+    const arenaLayout=nativeOitArenaLayout(1920,1080,Math.min(renderer.device.limits.maxStorageBufferBindingSize,renderer.device.limits.maxBufferSize));
+    assert.equal(actualBytes.layers,arenaLayout.bytes,"actual negotiated true fragment arena");
+    assert.equal(actualBytes.total,arenaLayout.bytes+1920*1080*48,"1080p actual OIT and receiver resources");
     const largeResources = renderer._graphics.resource_accounting.snapshot(true);
     cases.push({
       workingSet1080p: actualBytes,

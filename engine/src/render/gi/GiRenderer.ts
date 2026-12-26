@@ -1,3 +1,5 @@
+import type {SecondaryTransport,SecondaryTransportInput} from "./SecondaryTransport.js";
+import type {GiSourceExactDomain} from "./GiSourceExactFallback.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
@@ -599,6 +601,12 @@ export class GiRenderer {
               octSize: initialOctSize,
               physical: initialPhysical,
               worldMode,
+              receiverBudget:()=>{
+                const governor=this.graphics.vram_governor;
+                if(!governor||governor.budgetBytes===null||governor.softWatermarkBytes===null)return null;
+                return {ceiling:Math.min(governor.budgetBytes,governor.softWatermarkBytes),
+                  currentBytes:this.graphics.resource_accounting.totalBytes,underPressure:governor.underPressure};
+              },
             })
         )
         .then((owner) => {
@@ -640,6 +648,7 @@ export class GiRenderer {
     readonly instanceId?: GPUTexture;
     readonly gbufRt2?: GPUTexture;
     readonly gbufFrameIndex?: number;
+    readonly previousReceiverIdentity?:{readonly texture:GPUTexture;readonly revisions:GPUBuffer;readonly currBase:number;readonly prevBase:number};
     readonly prevLit?: PrevLitHistorySnapshot | null;
     /** M1: this frame's sun VSM; the surface cache takes cell sun visibility from it where it has pages. */
     readonly sunVsm?: GiSunVsmInputs;
@@ -654,6 +663,11 @@ export class GiRenderer {
     } | null;
     /** True when an active pass outside GI (e.g. volumetric Froxel fog) consumes World SDF clipmaps. */
     readonly needWorldSdf?: boolean;
+    readonly sourceExactTransport?: SecondaryTransport;
+    readonly sourceVisibilityEnabled?:boolean;
+    readonly sourceFog?:SecondaryTransportInput["fog"];
+    readonly sourceEnvironment?:Pick<SecondaryTransportInput,"physical"|"authoredEnvironment"|"environmentSource"|"directEnvironment">;
+    readonly sourceMediumBounds?:SecondaryTransportInput["mediumBounds"];
   }): boolean {
     void resources;
     const command = frame.command;
@@ -680,6 +694,16 @@ export class GiRenderer {
       failed: () => {}
     });
     if (wq === null || this.stopped) return false;
+    const sourceExact=(input.runtime.nativeMaterials?.hasDirectionalTransportSource===true||input.runtime.transparentInstanceCount>0)
+      ? (domain:GiSourceExactDomain):boolean=>{
+        const owner=resources.sourceExactTransport,active=wq.fullMaterials,materials=active?.materials,query=wq.query;
+        if(!owner||!materials||!query||!materials.secondaryExact)return false;
+        const feedback=materials.virtual||materials.secondaryVirtual?active!.acquireVtQueryFeedback(command):undefined;
+        if((materials.virtual||materials.secondaryVirtual)&&!feedback)return false;
+        const m=input.view.camera.camera.worldMatrix;
+        return owner.encodeGiSourceExact(command,{...domain,hasOpticalBoundary:input.runtime.transparentInstanceCount>0},{worldQuery:wq,query,materials,lights:input.lights,lightGrid:this.lightGrid?.resources??null,...(resources.sourceEnvironment??{physical:input.physical,authoredEnvironment:input.authoredEnvironment}),visibilityEnabled:resources.sourceVisibilityEnabled!==false,feedback,frameIndex:input.frameIndex,referenceCamera:[m[12]!,m[13]!,m[14]!],fog:resources.sourceFog,mediumEnabled:resources.sourceFog?.enabled===true,mediumBounds:resources.sourceMediumBounds});
+      }:undefined;
+    if(!sourceExact)resources.sourceExactTransport?.releaseGiSourceExact();
     let flushStepProbeHistoryForScreen = false;
     let envSkyChanged = false;
     if (frame.primary && this.encodedSerial !== frame.serial) {
@@ -850,6 +874,8 @@ export class GiRenderer {
             }
             if (discreteEnvOrSunEvent || input.resetHistory) {
               surfaceCache.invalidateEnvironment(command);
+            } else if(events.sunDirection||events.sunIntensity) {
+              surfaceCache.invalidateSourceIncident(command);
             }
             const geometryTransport = this.lightGrid?.occluderTransportSources(g3aStep.dirtyBoxes) ?? [];
             const globalLightSupport: GiDirtyBox[] = lightSync.changed && lightSync.fullReset
@@ -928,7 +954,7 @@ export class GiRenderer {
               hasActiveSceneMotion: g3aStep.hasMacroOccluderMotion || lightSync.changed,
               hasZeroLocalLights: (this.lightGrid?.lightCount ?? 0) === 0,
               preferCwbvh8: this.resolveWorldMode(input) === "cwbvh8",
-              feedback
+              feedback, sourceExact
             }, worldPass);
           }
           }
@@ -1027,6 +1053,7 @@ export class GiRenderer {
         instanceId: resources.instanceId,
         gbufRt2: resources.gbufRt2,
         gbufFrameIndex: resources.gbufFrameIndex,
+        previousReceiverIdentity:resources.previousReceiverIdentity,
         prevLit: resources.prevLit ?? null,
         worldSdf: this.worldSdf,
         surfaceCache: this.surfaceCache,
@@ -1036,12 +1063,17 @@ export class GiRenderer {
         authoredEnvironment: input.authoredEnvironment,
         preExposureBuffer: resources.preExposureBuffer,
         prevPreExposureBuffer: resources.prevPreExposureBuffer,
-        wind: this.graphics.globalWind.bindings,
+        wind: input.view.globalWind.bindings,
+        sourceExact,
+        opticalBroadphase:{active:input.runtime.transparentInstanceCount>0||(resources.sourceMediumBounds?.boundary?.candidateCount??0)>0,complete:resources.sourceMediumBounds?.boundary?.complete===true,boxes:resources.sourceMediumBounds?.boundary?.boxes??[]},
         preferCwbvh8: this.resolveWorldMode(input) === "cwbvh8",
       });
     }
     return false;
   }
+
+  /** Current scene local-light publication, independent of cache/SDF readiness. */
+  get currentLocalLightGrid(): GiLightGrid["resources"] | null {return this.stopped?null:this.lightGrid?.resources??null;}
 
   /** Read-only World SDF, Surface Cache, and local light grid handles for GI-coupled consumers (Reflections & Fog). */
   get reflectionWorldFallback(): {

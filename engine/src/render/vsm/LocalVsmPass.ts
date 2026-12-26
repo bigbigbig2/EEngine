@@ -21,7 +21,6 @@ import {
 } from "../../gpu/GeometryPageDemandAbiV1.js";
 import {
   LOCAL_VSM_CONSTANTS_BYTES,
-  LOCAL_VSM_DIAGNOSTICS_BYTES,
   LOCAL_VSM_FACE_PROJ_BYTES,
   LOCAL_VSM_FACE_PROJ_WORDS,
   LOCAL_VSM_FACE_STRIDE,
@@ -40,7 +39,8 @@ import {
 } from "../../gpu/PipelineCompilationQueue.js";
 import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
 import { VSM_LOCAL_ALLOCATE_WGSL } from "../../shaders/vsm/vsm_local_allocate.js";
-import { VSM_LOCAL_DEMAND_WGSL } from "../../shaders/vsm/vsm_local_demand.js";
+import { VSM_LOCAL_DEMAND_WGSL, vsmLocalDemandWgsl } from "../../shaders/vsm/vsm_local_demand.js";
+import { detectWebGpuGeometryCapabilities } from "../../shaders/subgroup_primitives.js";
 import {
   LOCAL_VSM_DYN_BACK_OFFSET,
   LOCAL_VSM_DYN_MASKED_OFFSET,
@@ -58,44 +58,12 @@ import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import type { LocalVsmFramePlan } from "./LocalVsmDirector.js";
-import { LOCAL_VSM_DIRTY_HEADER_BYTES, LocalVsmResources } from "./LocalVsmResources.js";
+import { LocalVsmResources } from "./LocalVsmResources.js";
 import type { VsmResources } from "./VsmResources.js";
 
 const SCOPE_LOCAL_VSM_DEMAND = 341;
 const SCOPE_LOCAL_VSM_ALLOCATE = 342;
 const SCOPE_LOCAL_VSM_RASTER = 343;
-// 16 sub-pixel phases of VSM_LOCAL_DEMAND_WGSL's 4x4 receiver sweep + 4 budget warm-up frames.
-const LOCAL_VSM_STATIC_CONVERGE_FRAMES = 20;
-
-interface LocalVsmStaticState {
-  readonly cameraBuffer: GPUBuffer;
-  readonly atlasDepth: GPUTexture;
-  readonly runtime: GpuRenderWorldRuntime;
-  readonly partitionEpoch: number;
-  readonly localSlotBase: number;
-  readonly localSlotCount: number;
-  readonly width: number;
-  readonly height: number;
-  readonly lightCount: number;
-  readonly faceCount: number;
-  readonly staticSceneVersion: number;
-  readonly streamingContentRevision: number;
-  readonly viewMatrix: Float64Array;
-  readonly projectionMatrix: Float64Array;
-  readonly headerWords: Uint32Array;
-  readonly faceWords: Uint32Array;
-  stableFrames: number;
-}
-
-function arrayLikeMatches(a: ArrayLike<number>, b: ArrayLike<number>, len: number): boolean {
-  for (let i = 0; i < len; i++) {
-    if (a[i] !== b[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
 export interface LocalVsmEncodeInputs {
   readonly plan: LocalVsmFramePlan;
   readonly vsmResources: VsmResources;
@@ -169,6 +137,24 @@ export class LocalVsmPass {
   private readonly constantsU32 = new Uint32Array(this.constantsScratch);
 
   private demandPipeline?: PreparedComputePipeline;
+  private subgroupDemandPipeline?:PreparedComputePipeline;
+  /** Internal exact work-organization candidate, disabled unless qualified and measured. */
+  public subgroupDemandEnabled=true;
+  private usedSubgroupDemand=false;
+  private demandWords=0;
+  get lastUsedSubgroupDemand(){return this.usedSubgroupDemand;}
+  get lastDemandWordCount(){return this.demandWords;}
+  async prepareSubgroupDemand():Promise<boolean>{
+    if(this.destroyed)throw new Error("LocalVsmPass is destroyed");
+    const caps=detectWebGpuGeometryCapabilities(this.device);
+    if(!caps.subgroups)return false;
+    if(!this.subgroupDemandPipeline){
+      const module=this.device.createShaderModule({label:"LocalVSM/demand-subgroups",code:vsmLocalDemandWgsl(caps)});
+      this.subgroupDemandPipeline=new PreparedComputePipeline(this.device,{label:"LocalVSM/demand-subgroups",layout:"auto",compute:{module,entryPoint:"main"}});
+    }
+    await this.subgroupDemandPipeline.prepare();
+    return true;
+  }
   private clearFramePipeline?: PreparedComputePipeline;
   private collectCasterDamagesPipeline?: PreparedComputePipeline;
   private invalidatePipeline?: PreparedComputePipeline;
@@ -179,11 +165,15 @@ export class LocalVsmPass {
   private resetBatchStatePipeline?: PreparedComputePipeline;
   private prepareOverlayPipeline?: PreparedComputePipeline;
   private finalizeOverlayPipeline?: PreparedComputePipeline;
+  private rejectOverflowedDirtyPipeline?: PreparedComputePipeline;
+  private rejectUnpreparedMaskedDirtyPipeline?: PreparedComputePipeline;
+  private qualifyCurrentDemandPipeline?: PreparedComputePipeline;
   private copyStaticPipeline?: PreparedComputePipeline;
   private prepareCullDispatchPipeline?: PreparedComputePipeline;
   private cullPipeline?: PreparedComputePipeline;
   private clearAtlasPipeline?: PreparedRenderPipeline;
   private flushScratchPipeline?: PreparedRenderPipeline;
+  private windRasterPipelines?: readonly PreparedRenderPipeline[];
   private rasterBackPipeline?: PreparedRenderPipeline;
   private rasterNonePipeline?: PreparedRenderPipeline;
   private rasterDynBackPipeline?: PreparedRenderPipeline;
@@ -197,7 +187,6 @@ export class LocalVsmPass {
   private readonly geometryStates = new Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>();
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly depthViews = new WeakMap<GPUTexture, GPUTextureView>();
-  private committedStatic: LocalVsmStaticState | null = null;
   private casterSnapshotsValid = false;
   private casterSnapshotEpoch = -1;
   private committedCasterVersion = -1;
@@ -212,43 +201,6 @@ export class LocalVsmPass {
       this.depthViews.set(texture, view);
     }
     return view;
-  }
-
-  private matchesStaticDomain(
-    prev: LocalVsmStaticState,
-    inputs: LocalVsmEncodeInputs,
-    localSlotBase: number,
-    localSlotCount: number
-  ): boolean {
-    const { plan, vsmResources } = inputs;
-    if (
-      plan.anyTransformChanged ||
-      !inputs.viewMatrix ||
-      !inputs.projectionMatrix ||
-      !vsmResources.atlasDepth ||
-      prev.cameraBuffer !== inputs.cameraBuffer ||
-      prev.atlasDepth !== vsmResources.atlasDepth ||
-      prev.runtime !== inputs.runtime ||
-      prev.partitionEpoch !== vsmResources.partitionEpoch ||
-      prev.localSlotBase !== localSlotBase ||
-      prev.localSlotCount !== localSlotCount ||
-      prev.width !== inputs.width ||
-      prev.height !== inputs.height ||
-      prev.lightCount !== plan.lightCount ||
-      prev.faceCount !== plan.faceCount ||
-      prev.staticSceneVersion !== plan.staticSceneVersion ||
-      prev.streamingContentRevision !== (inputs.streamingContentRevision ?? 0)
-    ) {
-      return false;
-    }
-    const headerLen = plan.lightCount * LOCAL_VSM_LIGHT_HEADER_WORDS;
-    const faceLen = plan.faceCount * LOCAL_VSM_FACE_PROJ_WORDS;
-    return (
-      arrayLikeMatches(prev.viewMatrix, inputs.viewMatrix, 16) &&
-      arrayLikeMatches(prev.projectionMatrix, inputs.projectionMatrix, 16) &&
-      arrayLikeMatches(prev.headerWords, plan.headerWords, headerLen) &&
-      arrayLikeMatches(prev.faceWords, plan.faceWords, faceLen)
-    );
   }
 
   private publishLightingDirectory(command: GPUCommandContext, inputs: LocalVsmEncodeInputs): void {
@@ -285,6 +237,12 @@ export class LocalVsmPass {
         dirPlan.localShadowDescriptorOffset,
         dirPlan.localShadowDescriptorBytes
       );
+    }
+    if (dirPlan.localShadowFootprintBytes > 0) {
+      command.copyBufferToBuffer(this.resources.getBuffer("constants"), 19 * 4,
+        dst, dirPlan.localShadowFootprintOffset, 4);
+      command.copyBufferToBuffer(this.resources.getBuffer("diagnostics"), 13 * 4,
+        dst, dirPlan.localShadowFootprintOffset + 4, 4);
     }
   }
 
@@ -332,6 +290,9 @@ export class LocalVsmPass {
     this.resetBatchStatePipeline = makeAlloc("reset_batch_state");
     this.prepareOverlayPipeline = makeAlloc("prepare_dynamic_overlay");
     this.finalizeOverlayPipeline = makeAlloc("finalize_dynamic_overlay");
+    this.rejectOverflowedDirtyPipeline = makeAlloc("reject_overflowed_dirty");
+    this.rejectUnpreparedMaskedDirtyPipeline = makeAlloc("reject_unprepared_masked_dirty");
+    this.qualifyCurrentDemandPipeline = makeAlloc("qualify_current_demand");
 
     const copyModule = this.device.createShaderModule({
       label: "LocalVSM/copy_static_to_scratch",
@@ -390,11 +351,12 @@ export class LocalVsmPass {
       binOffset: number,
       label: string,
       useComposite = false,
-      banks = defaultBanks
+      banks = defaultBanks,
+      windEnabled = false
     ) => {
       const mod = this.device.createShaderModule({
         label,
-        code: vsmLocalRasterWgsl(this.clipDistances, binOffset, banks, useComposite),
+        code: vsmLocalRasterWgsl(this.clipDistances, binOffset, banks, useComposite, windEnabled),
       });
       return new PreparedRenderPipeline(this.device, {
         label,
@@ -410,6 +372,12 @@ export class LocalVsmPass {
     this.rasterNonePipeline = makeRaster("none", LOCAL_VSM_HALF_DRAW_ITEMS, "LocalVSM/raster_none", false);
     this.rasterDynBackPipeline = makeRaster("back", LOCAL_VSM_DYN_BACK_OFFSET, "LocalVSM/raster_dyn_back", true);
     this.rasterDynNonePipeline = makeRaster("none", LOCAL_VSM_DYN_NONE_OFFSET, "LocalVSM/raster_dyn_none", true);
+    this.windRasterPipelines = [
+      makeRaster("back", 0, "LocalVSM/wind_raster_back", false, defaultBanks, true),
+      makeRaster("none", LOCAL_VSM_HALF_DRAW_ITEMS, "LocalVSM/wind_raster_none", false, defaultBanks, true),
+      makeRaster("back", LOCAL_VSM_DYN_BACK_OFFSET, "LocalVSM/wind_raster_dyn_back", true, defaultBanks, true),
+      makeRaster("none", LOCAL_VSM_DYN_NONE_OFFSET, "LocalVSM/wind_raster_dyn_none", true, defaultBanks, true),
+    ];
   }
 
   private rasterBankCount = 1;
@@ -440,7 +408,9 @@ export class LocalVsmPass {
     this.ensurePipelines();
     this.prepareJob = Promise.all([
       ...(ensureGeometry ? [ensureGeometry] : []),
+      ViewGeometryExecution.prepareWorkGate(this.graphics),
       this.demandPipeline!.prepare(),
+      ...(this.subgroupDemandEnabled?[this.prepareSubgroupDemand()]:[]),
       this.clearFramePipeline!.prepare(),
       this.collectCasterDamagesPipeline!.prepare(),
       this.invalidatePipeline!.prepare(),
@@ -451,6 +421,9 @@ export class LocalVsmPass {
       this.resetBatchStatePipeline!.prepare(),
       this.prepareOverlayPipeline!.prepare(),
       this.finalizeOverlayPipeline!.prepare(),
+      this.rejectOverflowedDirtyPipeline!.prepare(),
+      this.rejectUnpreparedMaskedDirtyPipeline!.prepare(),
+      this.qualifyCurrentDemandPipeline!.prepare(),
       this.copyStaticPipeline!.prepare(),
       this.prepareCullDispatchPipeline!.prepare(),
       this.cullPipeline!.prepare(),
@@ -460,6 +433,7 @@ export class LocalVsmPass {
       this.rasterNonePipeline!.prepare(),
       this.rasterDynBackPipeline!.prepare(),
       this.rasterDynNonePipeline!.prepare(),
+      ...this.windRasterPipelines!.map((pipeline) => pipeline.prepare()),
     ])
       .then(() => {
         this.pipelinesPrepared = true;
@@ -487,7 +461,10 @@ export class LocalVsmPass {
       false,
       existing?.execution,
       "opaque",
-      inputs.mainExecution.instances
+      inputs.mainExecution.instances,
+      undefined,
+      undefined,
+      inputs.mainExecution.globalWindOwner
     );
     this.geometryStates.set(inputs.cameraBuffer, { main: inputs.mainExecution, execution });
     if (existing) {
@@ -501,6 +478,8 @@ export class LocalVsmPass {
    * When `inputs.plan.active` is false, encodes 0 passes and releases buffers (A5).
    */
   encode(command: GPUCommandContext, inputs: LocalVsmEncodeInputs): void {
+    this.usedSubgroupDemand=false;
+    this.demandWords=0;
     if (this.destroyed) {
       throw new Error("LocalVsmPass is destroyed");
     }
@@ -546,48 +525,15 @@ export class LocalVsmPass {
       !needInitSnapshots &&
       plan.staticSceneVersion !== this.committedCasterVersion;
 
-    // Converged static-frame fast path (mirrors VsmReceiverDemandPass transactional viewState reuse):
-    // once camera, scene casters, streaming content, atlas partition, and all local light projections
-    // have remained bit-identical across all 16 sub-pixel demand phases + warm-up frames, every
-    // visible local VSM page is already resident in atlasDepth and sampling_descriptors.
-    const priorStatic = this.committedStatic;
-    const domainMatches =
-      !needInitSnapshots &&
-      !checkCasterDamage &&
-      priorStatic !== null &&
-      this.matchesStaticDomain(priorStatic, inputs, localSlotBase, localSlotCount);
-    if (domainMatches && priorStatic.stableFrames >= LOCAL_VSM_STATIC_CONVERGE_FRAMES) {
-      // R2.09: Zero per-frame dirty/draw/active-face counters on converged static early-exit so
-      // idle frames never report stale counts from the previous active frame.
-      command.clearBuffer(this.resources.getBuffer("diagnostics"), 0, LOCAL_VSM_DIAGNOSTICS_BYTES);
-      command.clearBuffer(this.resources.getBuffer("dirtyPages"), 0, LOCAL_VSM_DIRTY_HEADER_BYTES);
-      this.publishLightingDirectory(command, inputs);
-      return;
-    }
-
+    // Camera equality is not proof of current receiver coverage or completed
+    // page demand. Never skip the current producer based on a CPU time count.
+    // The geometry consumer can instead be gated by the actual current dirty
+    // queue after demand/allocation in this same command.
     // 0. Traverse scene Mesh + VG clusters inside the active local lights' union AABB.
     const localExecution = this.ensureGeometryExecution(inputs, command);
     const sharedGen = inputs.mainExecution.currentGeneration;
     const gen = sharedGen >= 1 && sharedGen < 0xffffffff ? sharedGen : ++this.generation;
-    localExecution.begin(command, {
-      hierarchyView: localUnionHierarchyView(
-        plan.unionBoundsMin,
-        plan.unionBoundsMax,
-        inputs.cameraPosition,
-        inputs.height,
-        inputs.tanHalfFovY
-      ),
-      shadowTiles: undefined,
-      viewportWidth: Math.max(1, inputs.width),
-      sse: Math.max(1.0, inputs.sseThreshold ?? 1.0),
-      generation: gen,
-      feedbackFrame: inputs.demandFrameIndex ?? gen,
-      previousHzb: null,
-      requiredFlags: GPU_INSTANCE_FLAGS.CastsShadow,
-      excludedFlags: GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow,
-      demandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,
-      coneEnabled: false,
-    });
+
 
     const revertDynamicF2 = captureAmortizationOff("revert.local-vsm-dynamic-f2");
     const revertPcssQuality = captureAmortizationOff("revert.m2f-local-vsm-pcss-quality");
@@ -599,15 +545,9 @@ export class LocalVsmPass {
         movedFaceCount += plan.headerWords[i * LOCAL_VSM_LIGHT_HEADER_WORDS + 1]! >>> 0;
       }
     }
-    // Upload per-frame uniforms, light headers, and face projections.
-    // Derivation (M2f): 2x2 half-res demand (~0.06 ms at 1080p) covers oblique walls on frame 0 so
-    // moving lights never fall back to coarse mip-4 blocks; only throttle moving lights to mip 2
-    // when > 18 moving faces compete simultaneously (> 3 moving point lights), keeping 3-light hero
-    // dynamic studios at crisp mip 1 (1024x1024/face) with 512 dirty pages/frame.
+    // Upload per-frame uniforms, light headers, and face projections. Capacity
+    // governs actual service/debt, never the requested receiver mip or taps.
     const baseBudget = inputs.dirtyPageBudget ?? Math.min(localSlotCount, 256);
-    const multiMovingLights =
-      !revertDynamicF2 &&
-      (revertPcssQuality ? movedLightCount >= 3 : movedFaceCount > 18);
     const dynamicBudget =
       !revertDynamicF2 && movedLightCount > 0
         ? Math.max(baseBudget, revertPcssQuality ? 384 : movedFaceCount <= 18 ? 640 : 512)
@@ -635,28 +575,20 @@ export class LocalVsmPass {
     this.constantsU32[29] = plan.staticSceneVersion >>> 0;
     const compPoolCount = revertDynamic ? 0 : localVsmCompositeSlotQuota(localSlotCount);
     this.constantsU32[30] = ((dirtyBudget & 0xffff) | ((compPoolCount & 0xffff) << 16)) >>> 0;
-    // Card F2 + M2 Roofline bound: enable 2x2 half-res demand for hero dynamic lights (<= 2 moving);
-    // when >= 3 lights move simultaneously (bit 7 = multiMovingLights), cap moving lights at mip 2
-    // (512x512/face) with Priority-0 mip-4 root allocation and dirtyBudget = 384 so 0 pages flash black
-    // while keeping 8-moving-light Local VSM <= 0.60 ms.
-    const useHalfResDemand =
-      !revertDynamicF2 &&
-      ((movedLightCount > 0 && movedFaceCount <= (revertPcssQuality ? 12 : 18)) ||
-        (checkCasterDamage && movedLightCount === 0 && plan.lightCount <= 4));
     const ctrlLow =
       (needInitSnapshots ? 1 : 0) |
       (checkCasterDamage ? 2 : 0) |
       (forceGlobalSceneInvalidate ? 4 : 0) |
       (revertDynamic ? 8 : 0) |
       (plan.anyTransformChanged ? 16 : 0) |
-      (useHalfResDemand ? 32 : 0) |
       (revertDynamicF2 ? 64 : 0) |
-      (multiMovingLights ? 128 : 0) |
-      (revertPcssQuality ? 256 : 0);
+      (revertPcssQuality ? 256 : 0) |
+      (inputs.runtime.nativeMaterials?.hasWindAnimated ? 128 : 0);
     this.constantsU32[31] = ((highWaterCount << 10) | ctrlLow) >>> 0;
 
     const constantsBuf = this.resources.getBuffer("constants");
     const lightHeadersBuf = this.resources.getBuffer("lightHeaders");
+    const sourceOpticsBuf = this.resources.getBuffer("sourceOptics");
     const faceProjsBuf = this.resources.getBuffer("faceProjections");
     const pageTableBuf = this.resources.getBuffer("pageTable");
     const descriptorsBuf = this.resources.getBuffer("samplingDescriptors");
@@ -681,6 +613,7 @@ export class LocalVsmPass {
       plan.headerWords.byteOffset,
       plan.lightCount * LOCAL_VSM_LIGHT_HEADER_BYTES
     );
+    command.writeBuffer(sourceOpticsBuf,0,plan.sourceOptics.buffer,plan.sourceOptics.byteOffset,plan.lightCount*32);
     command.writeBuffer(
       faceProjsBuf,
       0,
@@ -692,7 +625,8 @@ export class LocalVsmPass {
     const clearFramePipe = this.clearFramePipeline!.requirePrepared();
     const collectCasterDamagesPipe = this.collectCasterDamagesPipeline!.requirePrepared();
     const invalidatePipe = this.invalidatePipeline!.requirePrepared();
-    const demandPipe = this.demandPipeline!.requirePrepared();
+    const subgroupReady=this.subgroupDemandEnabled&&this.subgroupDemandPipeline?.isPrepared===true;
+    const demandPipe = subgroupReady?this.subgroupDemandPipeline!.requirePrepared():this.demandPipeline!.requirePrepared();
     const touchPipe = this.touchPipeline!.requirePrepared();
     const collectFreePipe = this.collectFreePipeline!.requirePrepared();
     const allocatePipe = this.allocatePipeline!.requirePrepared();
@@ -705,10 +639,18 @@ export class LocalVsmPass {
     const cullPipe = this.cullPipeline!.requirePrepared();
     const clearAtlasPipe = this.clearAtlasPipeline!.requirePrepared();
     const flushScratchPipe = this.flushScratchPipeline!.requirePrepared();
-    const rasterBackPipe = this.rasterBackPipeline!.requirePrepared();
-    const rasterNonePipe = this.rasterNonePipeline!.requirePrepared();
-    const rasterDynBackPipe = this.rasterDynBackPipeline!.requirePrepared();
-    const rasterDynNonePipe = this.rasterDynNonePipeline!.requirePrepared();
+    const windEnabled = Boolean(inputs.runtime.nativeMaterials?.hasWindAnimated);
+    const wind = inputs.mainExecution.globalWindOwner.bindings;
+    const [rasterBackPipe, rasterNonePipe, rasterDynBackPipe, rasterDynNonePipe] = (windEnabled
+      ? this.windRasterPipelines!
+      : [this.rasterBackPipeline!, this.rasterNonePipeline!, this.rasterDynBackPipeline!, this.rasterDynNonePipeline!]
+    ).map((pipeline) => pipeline.requirePrepared()) as [GPURenderPipeline, GPURenderPipeline, GPURenderPipeline, GPURenderPipeline];
+    const windEntries: GPUBindGroupEntry[] = windEnabled ? [
+      { binding: 6, resource: { buffer: inputs.scene.instances } },
+      { binding: 7, resource: { buffer: wind.uniformBuffer } },
+      { binding: 8, resource: wind.textureView },
+      { binding: 9, resource: wind.sampler },
+    ] : [];
 
     const makeAllocGroup = (pipeline: GPUComputePipeline, label: string, bindings: readonly number[]) => {
       const map: Record<number, GPUBuffer> = {
@@ -727,6 +669,7 @@ export class LocalVsmPass {
         12: inputs.scene.instances,
         13: casterSnapshotsBuf,
         14: casterDamagesBuf,
+        15: wind.uniformBuffer,
       };
       return this.bindGroups.create(this.device, {
         label,
@@ -749,11 +692,11 @@ export class LocalVsmPass {
         { binding: 2, resource: { buffer: lightHeadersBuf } },
         { binding: 3, resource: { buffer: faceProjsBuf } },
         { binding: 4, resource: { buffer: requestedBitsBuf } },
+        { binding: 5, resource: { buffer: sourceOpticsBuf } },
       ],
     });
-    const demandStride = useHalfResDemand ? 2 : 4;
-    const qW = Math.ceil(inputs.width / demandStride);
-    const qH = Math.ceil(inputs.height / demandStride);
+    const qW = inputs.width;
+    const qH = inputs.height;
 
     const allocPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_ALLOCATE, {
       label: "LocalVSM/demand_and_allocate",
@@ -765,12 +708,12 @@ export class LocalVsmPass {
     );
     allocPass.dispatchWorkgroups(Math.ceil(clearWorkItems / 64));
 
-    if ((needInitSnapshots || checkCasterDamage) && highWaterCount > 0) {
+    if ((needInitSnapshots || checkCasterDamage || windEnabled) && highWaterCount > 0) {
       const dmgGroups = Math.ceil(highWaterCount / 64);
       allocPass.setPipeline(collectCasterDamagesPipe);
       allocPass.setBindGroup(
         0,
-        makeAllocGroup(collectCasterDamagesPipe, "LocalVSM/collect_caster_damages", [0, 12, 13, 14])
+        makeAllocGroup(collectCasterDamagesPipe, "LocalVSM/collect_caster_damages", [0, 12, 13, 14, 15])
       );
       allocPass.dispatchWorkgroups(Math.min(dmgGroups, 65535), Math.ceil(dmgGroups / 65535));
     }
@@ -778,10 +721,12 @@ export class LocalVsmPass {
     allocPass.setPipeline(invalidatePipe);
     allocPass.setBindGroup(
       0,
-      makeAllocGroup(invalidatePipe, "LocalVSM/invalidate", [0, 1, 2, 3, 4, 14])
+      makeAllocGroup(invalidatePipe, "LocalVSM/invalidate", [0, 1, 2, 3, 4, 14, 15])
     );
     allocPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
 
+    this.usedSubgroupDemand=subgroupReady;
+    this.demandWords=totalWords;
     allocPass.setPipeline(demandPipe);
     allocPass.setBindGroup(0, demandGroup);
     allocPass.dispatchWorkgroups(Math.ceil(qW / 8), Math.ceil(qH / 8));
@@ -814,6 +759,27 @@ export class LocalVsmPass {
     );
     allocPass.dispatchWorkgroups(1);
     allocPass.end();
+
+    localExecution.begin(command, {
+      hierarchyView: localUnionHierarchyView(
+        plan.unionBoundsMin,
+        plan.unionBoundsMax,
+        inputs.cameraPosition,
+        inputs.height,
+        inputs.tanHalfFovY
+      ),
+      shadowTiles: undefined,
+      workGate: dirtyPagesBuf,
+      viewportWidth: Math.max(1, inputs.width),
+      sse: Math.max(1.0, inputs.sseThreshold ?? 1.0),
+      generation: gen,
+      feedbackFrame: inputs.demandFrameIndex ?? gen,
+      previousHzb: null,
+      requiredFlags: GPU_INSTANCE_FLAGS.CastsShadow,
+      excludedFlags: GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow,
+      demandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,
+      coneEnabled: false,
+    });
 
     // 3. Mesh + VG cluster culling against active dirty faces & dirty pages (0 workgroups when cached!)
     const winnerGeo = nativeWinnerGeometry(localExecution, inputs.runtime);
@@ -861,6 +827,7 @@ export class LocalVsmPass {
         { binding: 4, resource: { buffer: drawItemsBuf } },
         { binding: 5, resource: { buffer: indirectArgsBuf } },
         { binding: 6, resource: { buffer: diagnosticsBuf } },
+        { binding: 7, resource: { buffer: wind.uniformBuffer } },
       ],
     });
 
@@ -913,6 +880,7 @@ export class LocalVsmPass {
           { binding: 0, resource: { buffer: faceProjsBuf } },
           { binding: 1, resource: { buffer: dirtyPagesBuf } },
           { binding: 2, resource: { buffer: drawItemsBuf } },
+          ...windEntries,
         ],
       }),
     ] as const;
@@ -928,6 +896,7 @@ export class LocalVsmPass {
       this.destroyMaskedPipelines(command);
       this.maskedPublication = pub;
     }
+    let maskedUnprepared = false;
     const maskedDraws: {
       readonly pipeline: GPURenderPipeline;
       readonly dynPipeline: GPURenderPipeline | null;
@@ -942,7 +911,7 @@ export class LocalVsmPass {
           continue;
         }
         const hashed = Boolean(route.hashed);
-        const key = `${classIdx}:${banks.length}:${hashed ? 1 : 0}`;
+        const key = `${classIdx}:${banks.length}:${hashed ? 1 : 0}:${windEnabled ? 1 : 0}`;
         let cached = this.maskedPipelines.get(key);
         if (cached === undefined) {
           const code = vsmLocalMaskedRasterWgsl(
@@ -952,7 +921,8 @@ export class LocalVsmPass {
             classIdx,
             hashed,
             banks.length,
-            false
+            false,
+            windEnabled
           );
           const dynCode = vsmLocalMaskedRasterWgsl(
             route.program,
@@ -961,7 +931,8 @@ export class LocalVsmPass {
             classIdx,
             hashed,
             banks.length,
-            true
+            true,
+            windEnabled
           );
           const mod = this.device.createShaderModule({
             label: `LocalVSM/raster_masked_${classIdx}`,
@@ -991,7 +962,13 @@ export class LocalVsmPass {
               { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
               { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
               { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-              { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }
+              { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+              ...(windEnabled ? [
+                { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" as const } },
+                { binding: 7, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" as const } },
+                { binding: 8, visibility: GPUShaderStage.VERTEX, texture: { sampleType: "float" as const } },
+                { binding: 9, visibility: GPUShaderStage.VERTEX, sampler: { type: "filtering" as const } },
+              ] : [])
             ]
           });
           const g2Layout = this.device.createBindGroupLayout({
@@ -1064,7 +1041,8 @@ export class LocalVsmPass {
             );
           cached = entry;
         }
-        if (cached.pipeline === null) {
+        if (cached.pipeline === null || (compPoolCount > 0 && cached.dynPipeline === null)) {
+          maskedUnprepared = true;
           continue;
         }
         const g0 = this.bindGroups.create(this.device, {
@@ -1087,7 +1065,8 @@ export class LocalVsmPass {
             { binding: 2, resource: { buffer: drawItemsBuf } },
             { binding: 3, resource: { buffer: pub.rasterConstants } },
             { binding: 4, resource: { buffer: pub.rasterDirectory } },
-            { binding: 5, resource: { buffer: cached.frameInputsBuffer } }
+            { binding: 5, resource: { buffer: cached.frameInputsBuffer } },
+            ...windEntries
           ]
         });
         const g2 = this.bindGroups.create(this.device, {
@@ -1246,31 +1225,31 @@ export class LocalVsmPass {
       finPass.end();
     }
 
+    // Final qualification after the complete producer, not at allocation.
+    const qualifyPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_RASTER, { label: "LocalVSM/qualify_current_demand" });
+    const rejectPipe = this.rejectOverflowedDirtyPipeline!.requirePrepared();
+    qualifyPass.setPipeline(rejectPipe);
+    qualifyPass.setBindGroup(0, makeAllocGroup(rejectPipe, "LocalVSM/reject_overflow", [0, 2, 3, 4, 7, 11]));
+    qualifyPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
+    if (maskedUnprepared) {
+      const rejectMaskedPipe = this.rejectUnpreparedMaskedDirtyPipeline!.requirePrepared();
+      qualifyPass.setPipeline(rejectMaskedPipe);
+      qualifyPass.setBindGroup(0, makeAllocGroup(rejectMaskedPipe, "LocalVSM/reject_masked_unprepared", [0, 2, 3, 4, 7, 11]));
+      qualifyPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
+    }
+    const qualifyPipe = this.qualifyCurrentDemandPipeline!.requirePrepared();
+    qualifyPass.setPipeline(qualifyPipe);
+    qualifyPass.setBindGroup(0, makeAllocGroup(qualifyPipe, "LocalVSM/qualify_current_demand", [0, 1, 2, 3, 4, 5, 11]));
+    qualifyPass.dispatchWorkgroups(Math.ceil(totalWords / 64));
+    qualifyPass.end();
+
     // 5. Publish compact headers + face projections + 4-byte descriptors into FinalPixel lighting_directory
     this.publishLightingDirectory(command, inputs);
 
-    // Commit static-domain convergence only when this command finishes (aborted frames never advance state).
-    const cameraKey = inputs.cameraBuffer;
-    const atlasDepth = vsmResources.atlasDepth;
-    const runtime = inputs.runtime;
-    const partitionEpoch = vsmResources.partitionEpoch;
-    const width = inputs.width;
-    const height = inputs.height;
-    const lightCount = plan.lightCount;
-    const faceCount = plan.faceCount;
+    // Only caster snapshot commits track the completed command. Actual receiver
+    // demand is current-frame GPU work, not a stable-frame CPU estimate.
     const staticSceneVersion = plan.staticSceneVersion;
     const streamingContentRevision = inputs.streamingContentRevision ?? 0;
-    const nextStableFrames = domainMatches ? Math.min(priorStatic.stableFrames + 1, LOCAL_VSM_STATIC_CONVERGE_FRAMES) : 1;
-    const viewMatrixCopy = inputs.viewMatrix ? Float64Array.from({ length: 16 }, (_, i) => inputs.viewMatrix![i]!) : null;
-    const projMatrixCopy = inputs.projectionMatrix
-      ? Float64Array.from({ length: 16 }, (_, i) => inputs.projectionMatrix![i]!)
-      : null;
-    const headerLen = lightCount * LOCAL_VSM_LIGHT_HEADER_WORDS;
-    const faceLen = faceCount * LOCAL_VSM_FACE_PROJ_WORDS;
-    const headerWordsCopy =
-      viewMatrixCopy && projMatrixCopy && !domainMatches ? plan.headerWords.slice(0, headerLen) : null;
-    const faceWordsCopy =
-      viewMatrixCopy && projMatrixCopy && !domainMatches ? plan.faceWords.slice(0, faceLen) : null;
     const committedSceneEpoch = inputs.scene.resourceEpoch;
     const committedSnapshotsReady = !revertDynamic && highWaterCount > 0;
     command.onFinished.addOne(() => {
@@ -1285,33 +1264,6 @@ export class LocalVsmPass {
         this.casterSnapshotsValid = false;
       }
       this.committedStreamingContentRevision = streamingContentRevision;
-      if (!viewMatrixCopy || !projMatrixCopy || !atlasDepth) {
-        this.committedStatic = null;
-        return;
-      }
-      if (domainMatches && priorStatic) {
-        priorStatic.stableFrames = nextStableFrames;
-      } else {
-        this.committedStatic = {
-          cameraBuffer: cameraKey,
-          atlasDepth,
-          runtime,
-          partitionEpoch,
-          localSlotBase,
-          localSlotCount,
-          width,
-          height,
-          lightCount,
-          faceCount,
-          staticSceneVersion,
-          streamingContentRevision,
-          viewMatrix: viewMatrixCopy,
-          projectionMatrix: projMatrixCopy,
-          headerWords: headerWordsCopy!,
-          faceWords: faceWordsCopy!,
-          stableFrames: 1,
-        };
-      }
     });
   }
 
@@ -1328,7 +1280,6 @@ export class LocalVsmPass {
   }
 
   releaseForRuntime(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
-    this.committedStatic = null;
     this.casterSnapshotsValid = false;
     this.casterSnapshotEpoch = -1;
     this.committedCasterVersion = -1;
@@ -1344,7 +1295,6 @@ export class LocalVsmPass {
   }
 
   releaseForIdle(command?: GPUCommandContext): void {
-    this.committedStatic = null;
     this.casterSnapshotsValid = false;
     this.casterSnapshotEpoch = -1;
     this.committedCasterVersion = -1;
@@ -1363,7 +1313,6 @@ export class LocalVsmPass {
 
   destroy(): void {
     this.destroyed = true;
-    this.committedStatic = null;
     this.casterSnapshotsValid = false;
     this.casterSnapshotEpoch = -1;
     this.committedCasterVersion = -1;

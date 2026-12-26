@@ -1,13 +1,16 @@
+import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
+import type {GiSourceExactDomain} from "./GiSourceExactFallback.js";
+import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
 import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "./GiInlineAlphaReplay.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { PipelineCompilationPriority, PipelineCompilationQueue, PipelineDeviceDestroyedError } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue, PipelineDeviceDestroyedError, lazyPipelineShaderModule } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import {
-  giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS,
+  giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS, GI_SURFACE_CACHE_SOURCE_WORDS, GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS,GI_SURFACE_CACHE_SERVICE_WORDS,GI_SURFACE_CACHE_SOLVER_LOW_WORDS,GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS,GI_SURFACE_CACHE_SERVICE_DEBT_BIT,GI_SURFACE_CACHE_SERVICE_PHYSICAL_BIT,
   GI_SURFACE_CACHE_IDENTITY_WORDS, GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_LOCAL_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH,
   GI_SURFACE_CACHE_N_BIRTH_PER_STEP, GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS,
   GI_SURFACE_CACHE_U_CELLS_RESPONSE, GI_SURFACE_CACHE_U_CELLS_SHARC_STEADY, GI_SURFACE_CACHE_U_CELLS_STEADY, GI_SURFACE_CACHE_SETTLE_STEPS, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
@@ -42,6 +45,7 @@ import {
   giPackDirtyBoxes,
   type GiDirtyBox, type GiDirtyShadowSource,
 } from "./GiDynamicClassifier.js";
+import {GiDynamicLocalShadow,giDynamicLocalProfile,giDynamicLocalProfileKey,type GiDynamicLocalPlan} from "./GiDynamicLocalShadow.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
 import { CLOUD_PARAMETERS_BYTES } from "../../shaders/clouds.js";
 import { SURFACE_WEATHER_UNIFORM_BYTES } from "../../shaders/atmosphere/precipitation.js";
@@ -63,11 +67,12 @@ interface SplitCwbvh8Pipelines {
   readonly sortPrep: GPUComputePipeline;
   readonly sortScatter: GPUComputePipeline;
   readonly cwbvh8Trace: GPUComputePipeline;
+  readonly cwbvh8Layout: GPUBindGroupLayout;
   readonly shade: GPUComputePipeline;
 }
 const splitPipelinesCache = new WeakMap<GPUDevice, Map<string, Promise<SplitCwbvh8Pipelines>>>();
-const splitTraceSharedCache = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline]>>();
-const splitAlphaReplayCache=new WeakMap<GPUDevice,Promise<GiInlineAlphaReplayPipelines>>();
+const splitTraceSharedCache = new WeakMap<GPUDevice, Map<string,Promise<readonly [GPUComputePipeline,GPUComputePipeline,GPUComputePipeline,GPUBindGroupLayout]>>>();
+const splitAlphaReplayCache=new WeakMap<GPUDevice,Map<string,Promise<GiInlineAlphaReplayPipelines>>>();
 
 /** World-trace compilation mode selected from real scene/query capability (R1.02). */
 export type GiWorldTraceMode = "auto" | "cwbvh8" | "sdf" | "deferred";
@@ -336,7 +341,7 @@ async function compileCoreOwner(
   priority = PipelineCompilationPriority.Normal,
   sunVsm = false
 ): Promise<CoreOwnerPipelines> {
-  const module = getOwnerModule(device, physical, sunVsm);
+  const module = ()=>getOwnerModule(device, physical, sunVsm);
   const compile = PipelineCompilationQueue.forDevice(device);
   const { group0, group1, group1BirthApply, group3Decay, group3BirthRays, group3BirthApply, group3Update: group3UpdateBase, group3UpdateVsm, empty } = sharedBufferLayouts(device);
   const group3Update = sunVsm ? group3UpdateVsm : group3UpdateBase;
@@ -350,7 +355,7 @@ async function compileCoreOwner(
   const updateLayout = device.createPipelineLayout({ label: `GI surface cache update layout (physical=${physical})`,
     bindGroupLayouts: [group0, group1, group2, group3Update] });
   const run = (entryPoint: string, layout: GPUPipelineLayout) => compile.run(() => device.createComputePipelineAsync({
-    label: `GI surface cache ${entryPoint}`, layout, compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`, priority);
+    label: `GI surface cache ${entryPoint}`, layout, compute: { module:module(), entryPoint } }), `GI/surface cache ${entryPoint}`, priority);
   const [
     resetQueues,
     decay,
@@ -390,7 +395,7 @@ async function compileStepBurst(
   }
   let pending = byPhys.get(physical);
   if (pending === undefined) {
-    const module = getOwnerModule(device, physical, false);
+    const module = ()=>getOwnerModule(device, physical, false);
     const compile = PipelineCompilationQueue.forDevice(device);
     const { group0, group1, group3Update } = sharedBufferLayouts(device);
     const group2 = environmentLayout(device, physical);
@@ -404,7 +409,7 @@ async function compileStepBurst(
           device.createComputePipelineAsync({
             label: `GI surface cache ${entryPoint}`,
             layout: updateLayout,
-            compute: { module, entryPoint },
+            compute: { module:module(), entryPoint },
           }),
         `GI/surface cache ${entryPoint}`,
         priority
@@ -432,7 +437,7 @@ async function compileLegacyUpdate(
   priority = PipelineCompilationPriority.Normal,
   sunVsm = false
 ): Promise<LegacyUpdatePipelines> {
-  const module = getOwnerModule(device, physical, sunVsm);
+  const module = ()=>getOwnerModule(device, physical, sunVsm);
   const compile = PipelineCompilationQueue.forDevice(device);
   const { group0, group1, group3Update: group3UpdateBase, group3UpdateVsm } = sharedBufferLayouts(device);
   const group3Update = sunVsm ? group3UpdateVsm : group3UpdateBase;
@@ -444,7 +449,7 @@ async function compileLegacyUpdate(
       device.createComputePipelineAsync({
         label: `GI surface cache gi_surface_cache_update_trace`,
         layout: updateLayout,
-        compute: { module, entryPoint: "gi_surface_cache_update_trace" },
+        compute: { module:module(), entryPoint: "gi_surface_cache_update_trace" },
       }),
     `GI/surface cache gi_surface_cache_update_trace`,
     priority
@@ -496,24 +501,37 @@ async function compileLegacy(
 
 async function compileSplitTraceShared(
   device: GPUDevice,
-  priority = PipelineCompilationPriority.Normal
-): Promise<readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline]> {
-  let pending = splitTraceSharedCache.get(device);
+  priority = PipelineCompilationPriority.Normal,withWpo=false,partial=false
+): Promise<readonly [GPUComputePipeline,GPUComputePipeline,GPUComputePipeline,GPUBindGroupLayout]> {
+  let cache=splitTraceSharedCache.get(device);
+  if(cache===undefined){cache=new Map();splitTraceSharedCache.set(device,cache);}
+  const key=`${withWpo}/${partial}`;
+  let pending=cache.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const { splitGroup0Prep, splitGroup0Trace, splitCwbvhG1 } = sharedBufferLayouts(device);
-    const prepModule = device.createShaderModule({
+    const { splitGroup0Prep, splitGroup0Trace, splitCwbvhG1:staticG1 } = sharedBufferLayouts(device);
+    const C=GPUShaderStage.COMPUTE;
+    const splitCwbvhG1=withWpo||partial?device.createBindGroupLayout({entries:[
+      ...Array.from({length:11},(_,binding):GPUBindGroupLayoutEntry=>({binding,visibility:C,buffer:{type:binding===9?"uniform":binding===1&&partial?"storage":"read-only-storage"}})),
+      ...(withWpo?[
+        {binding:11,visibility:C,buffer:{type:"uniform"}},
+        {binding:12,visibility:C,buffer:{type:"uniform"}},
+        {binding:13,visibility:C,texture:{sampleType:"float"}},
+        {binding:14,visibility:C,sampler:{type:"filtering"}}
+      ] as GPUBindGroupLayoutEntry[]:[])
+    ]}):staticG1;
+    const prepModule = lazyPipelineShaderModule(device,()=>({
       label: "GI surface cache split prep",
       code: giSurfaceCacheSplitPrepWgsl(),
-    });
+    }));
     const prepLayout = device.createPipelineLayout({
       label: "GI surface cache split prep layout",
       bindGroupLayouts: [splitGroup0Prep],
     });
-    const module = device.createShaderModule({
+    const module = lazyPipelineShaderModule(device,()=>({
       label: "GI surface cache split CWBVH-8 trace",
-      code: giSurfaceCacheSplitCwbvh8TraceWgsl(),
-    });
+      code: giMissingLeafFeedbackWgsl(giSurfaceCacheSplitCwbvh8TraceWgsl(null,withWpo),partial),
+    }));
     const layout = device.createPipelineLayout({
       label: "GI surface cache split CWBVH-8 trace layout",
       bindGroupLayouts: [splitGroup0Trace, splitCwbvhG1],
@@ -523,7 +541,7 @@ async function compileSplitTraceShared(
         () => device.createComputePipelineAsync({
           label: "GI surface cache gi_sc_split_reset",
           layout: prepLayout,
-          compute: { module: prepModule, entryPoint: "gi_sc_split_reset" },
+          compute: { module: prepModule(), entryPoint: "gi_sc_split_reset" },
         }),
         "GI/surface cache split reset",
         priority
@@ -532,7 +550,7 @@ async function compileSplitTraceShared(
         () => device.createComputePipelineAsync({
           label: "GI surface cache gi_sc_split_sort_prep",
           layout: prepLayout,
-          compute: { module: prepModule, entryPoint: "gi_sc_split_sort_prep" },
+          compute: { module: prepModule(), entryPoint: "gi_sc_split_sort_prep" },
         }),
         "GI/surface cache split sort prep",
         priority
@@ -541,56 +559,61 @@ async function compileSplitTraceShared(
         () => device.createComputePipelineAsync({
           label: "GI surface cache gi_sc_split_cwbvh8_trace",
           layout,
-          compute: { module, entryPoint: "gi_sc_split_cwbvh8_trace" },
+          compute: { module:module(), entryPoint: "gi_sc_split_cwbvh8_trace" },
         }),
         "GI/surface cache split cwbvh8 trace",
         priority
       ),
-    ]);
-    splitTraceSharedCache.set(device, pending);
-    void pending.catch(() => { splitTraceSharedCache.delete(device); });
+    ]).then(([reset,prep,trace])=>[reset,prep,trace,splitCwbvhG1] as const);
+    cache.set(key,pending);
+    void pending.catch(()=>cache!.delete(key));
   }
   return pending;
 }
 
-const splitShadeCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
+const splitShadeCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
 
 async function compileSplitShade(
   device: GPUDevice,
   physical: boolean,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,resolvedDynamicLocal=false
 ): Promise<GPUComputePipeline> {
   let byPhys = splitShadeCache.get(device);
   if (byPhys === undefined) {
     byPhys = new Map();
     splitShadeCache.set(device, byPhys);
   }
-  let pending = byPhys.get(physical);
+  const key=physical+"/"+resolvedDynamicLocal;
+  let pending = byPhys.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
     const { group1, splitGroup0Shade, splitGroup3Shade } = sharedBufferLayouts(device);
     const group2 = environmentLayout(device, physical);
-    const shadeModule = device.createShaderModule({
+    const shadeModule = lazyPipelineShaderModule(device,()=>({
       label: `GI surface cache split shade (physical=${physical})`,
-      code: giSurfaceCacheSplitShadeWgsl(physical),
-    });
+      code: giSurfaceCacheSplitShadeWgsl(physical,resolvedDynamicLocal),
+    }));
+    const dynamicG0=resolvedDynamicLocal?device.createBindGroupLayout({entries:[
+      ...[0,1,2,4].map(binding=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage" as const}})),
+      {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:"uniform"}}
+    ]}):splitGroup0Shade;
     const shadeLayout = device.createPipelineLayout({
       label: `GI surface cache split shade layout (physical=${physical})`,
-      bindGroupLayouts: [splitGroup0Shade, group1, group2, splitGroup3Shade],
+      bindGroupLayouts: [dynamicG0, group1, group2, splitGroup3Shade],
     });
     pending = compile.run(
       () =>
         device.createComputePipelineAsync({
           label: "GI surface cache gi_sc_split_shade",
           layout: shadeLayout,
-          compute: { module: shadeModule, entryPoint: "gi_sc_split_shade" },
+          compute: { module: shadeModule(), entryPoint: "gi_sc_split_shade" },
         }),
       "GI/surface cache gi_sc_split_shade",
       priority
     );
-    byPhys.set(physical, pending);
+    byPhys.set(key, pending);
     void pending.catch(() => {
-      if (byPhys!.get(physical) === pending) byPhys!.delete(physical);
+      if (byPhys!.get(key) === pending) byPhys!.delete(key);
     });
   }
   return pending;
@@ -600,14 +623,14 @@ async function compileSplit(
   device: GPUDevice,
   physical: boolean,
   priority = PipelineCompilationPriority.Normal,
-  sunVsm = false
+  sunVsm = false,withWpo=false,partial=false
 ): Promise<SplitCwbvh8Pipelines> {
   let byKey = splitPipelinesCache.get(device);
   if (byKey === undefined) {
     byKey = new Map();
     splitPipelinesCache.set(device, byKey);
   }
-  const key = `${physical}/${sunVsm}`;
+  const key = `${physical}/${sunVsm}`+(withWpo||partial?`/${withWpo}/${partial}`:"");
   let pending = byKey.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
@@ -618,33 +641,33 @@ async function compileSplit(
       splitGroup3RaygenVsm,
     } = sharedBufferLayouts(device);
     const group2 = environmentLayout(device, physical);
-    const raygenModule = device.createShaderModule({
+    const raygenModule = lazyPipelineShaderModule(device,()=>({
       label: `GI surface cache split raygen (physical=${physical}, sunVsm=${sunVsm})`,
       code: giSurfaceCacheSplitRaygenWgsl(physical, sunVsm),
-    });
+    }));
     const raygenLayout = device.createPipelineLayout({
       label: `GI surface cache split raygen layout (physical=${physical}, sunVsm=${sunVsm})`,
       bindGroupLayouts: [splitGroup0Raygen, group1, group2, sunVsm ? splitGroup3RaygenVsm : splitGroup3Raygen],
     });
-    const run = (module: GPUShaderModule, entryPoint: string, layout: GPUPipelineLayout) =>
+    const run = (module: ()=>GPUShaderModule, entryPoint: string, layout: GPUPipelineLayout) =>
       compile.run(
-        () => device.createComputePipelineAsync({ label: `GI surface cache ${entryPoint}`, layout, compute: { module, entryPoint } }),
+        () => device.createComputePipelineAsync({ label: `GI surface cache ${entryPoint}`, layout, compute: { module:module(), entryPoint } }),
         `GI/surface cache ${entryPoint}`,
         priority
       );
     // LPT order: start the heaviest split shade shader at Normal priority FIRST so it never sits behind smaller Background jobs.
     const shadePromise = compileSplitShade(device, physical, PipelineCompilationPriority.Normal);
     pending = Promise.all([
-      compileSplitTraceShared(device, priority),
+      compileSplitTraceShared(device, priority,withWpo,partial),
       run(raygenModule, "gi_sc_split_raygen", raygenLayout),
       run(raygenModule, "gi_sc_split_sort_scatter", raygenLayout),
       shadePromise,
-    ]).then(([[reset, sortPrep, cwbvh8Trace], raygen, sortScatter, shade]) => ({
+    ]).then(([[reset, sortPrep, cwbvh8Trace,cwbvh8Layout], raygen, sortScatter, shade]) => ({
       reset,
       raygen,
       sortPrep,
       sortScatter,
-      cwbvh8Trace,
+      cwbvh8Trace,cwbvh8Layout,
       shade,
     }));
     byKey.set(key, pending);
@@ -704,6 +727,7 @@ export interface GiSunVsmInputs {
 /** Inputs the World reference camera, sun and environment that `step()` needs each serial;
  * supplied by `GiRenderer.encode` from its `GiRendererFrameInput`. */
 export interface GiSurfaceCacheStepInput {
+  readonly sourceExact?: (domain:GiSourceExactDomain)=>boolean;
   readonly query: import("./GiSceneQuery.js").GiSceneQuery;
   readonly materials: GiSceneMaterials;
   readonly worldSdf: GiWorldSdf;
@@ -762,6 +786,41 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly worldUniform: GPUBuffer;
   private readonly dirtyBoxesBuffer: GPUBuffer;
   private readonly dynamicMaskBuffer: GPUBuffer;
+  private actualDynamicMask=false;
+  private dynamicLocal:GiDynamicLocalShadow|null=null;
+  private dynamicLocalPending:Promise<GiDynamicLocalShadow>|null=null;
+  private readonly resolvedSplitShade=new Map<boolean,GPUComputePipeline>();
+  private readonly resolvedSplitShadePending=new Set<boolean>();
+  hasDynamicLocalDemand(lights?:GiLightGridResources|null):boolean {
+    return this.actualDynamicMask&&lights?.hasShadowedSources===true;
+  }
+  prepareDynamicLocal(command:GPUCommandContext,input:{domain:"world"|"screen";query:import("./GiSceneQuery.js").GiSceneQuery;
+    primary:GPUBuffer;hits:GPUBuffer;counts:GPUBuffer;lightGrid:GiLightGridResources;dispatch:GPUBuffer;dispatchOffset:number;capacity:number}):GiDynamicLocalPlan|null{
+    if(!this.hasDynamicLocalDemand(input.lightGrid)||this.stopped)return null;
+    const key=giDynamicLocalProfileKey(giDynamicLocalProfile(input.query));
+    if(this.dynamicLocal&&this.dynamicLocal.valid&&this.dynamicLocal.capacity>=input.capacity&&this.dynamicLocal.profileKey===key){
+      return this.dynamicLocal.prepare(command,input);
+    }
+    if(this.dynamicLocalPending===null){
+      const pending=GiDynamicLocalShadow.create(this.device,Math.max(input.capacity,this.dynamicLocal?.capacity??0),input.query,this.accounting);
+      this.dynamicLocalPending=pending;
+      void pending.then(next=>{
+        if(this.stopped||!this.actualDynamicMask){void next.retire();return;}
+        const old=this.dynamicLocal;this.dynamicLocal=next;void old?.retire();
+      },error=>{console.error("GI dynamic local prepare failed",error);}).finally(()=>{if(this.dynamicLocalPending===pending)this.dynamicLocalPending=null;});
+    }
+    return null;
+  }
+  private prepareResolvedSplitShade(physical:boolean):GPUComputePipeline|null{
+    const ready=this.resolvedSplitShade.get(physical);if(ready)return ready;
+    if(!this.resolvedSplitShadePending.has(physical)){
+      this.resolvedSplitShadePending.add(physical);
+      void compileSplitShade(this.device,physical,PipelineCompilationPriority.Normal,true).then(p=>{
+        if(!this.stopped)this.resolvedSplitShade.set(physical,p);
+      },error=>console.error("GI dynamic local shade prepare failed",error)).finally(()=>this.resolvedSplitShadePending.delete(physical));
+    }
+    return null;
+  }
   private readonly emptyLightUniform: GPUBuffer;
   private readonly emptyLightRecords: GPUBuffer;
   private readonly emptyLightGridData: GPUBuffer;
@@ -775,6 +834,8 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly frameControl: GPUBuffer;
   private readonly birthRaysBuffer: GPUBuffer;
   private readonly birthHits: GPUBuffer;
+  private sourceHeightBirthHits:GPUBuffer|null=null;
+  private lastBirthHitBuffer:GPUBuffer|null=null;
   private readonly birthMaterials: GPUBuffer;
   private readonly staging: GPUBuffer;
   private readonly splitRays: GPUBuffer;
@@ -792,8 +853,8 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly splitG0Prep: GPUBindGroup;
   private readonly splitG0Raygen: GPUBindGroup;
   private readonly splitG0Trace: GPUBindGroup;
-  private splitAlphaReplay:GiInlineAlphaReplayPipelines|null=null;
-  private splitAlphaPending=false;
+  private readonly splitAlphaReplay=new Map<string,GiInlineAlphaReplayPipelines>();
+  private readonly splitAlphaPending=new Set<string>();
   private readonly splitG0Shade: GPUBindGroup;
   private readonly splitG3Shade: GPUBindGroup;
   private readonly bindGroups = new GpuBindGroupCache(64);
@@ -844,6 +905,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private dirtyBurstSteps = 0;
   private stepBurstSteps = 0;
   private lastSunEpoch = -1;
+  private serviceGeneration=-1;
   private sunEpochBurstSteps = 0;
   private lastCameraX = Number.NaN;
   private lastCameraY = Number.NaN;
@@ -853,7 +915,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private lastForwardZ = Number.NaN;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined, exactTrace: GiExactTrace) {
-    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 84 + 11 * 1024 * 1024, accounting);
+    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * (84 + (GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS+GI_SURFACE_CACHE_SOLVER_LOW_WORDS)*4) + 11 * 1024 * 1024, accounting);
     this.exactTrace = exactTrace;
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
@@ -863,7 +925,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.life = this.allocate("life", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
       this.geometry = this.allocate(
         "geometry",
-        GI_SURFACE_CACHE_CAPACITY * (GI_SURFACE_CACHE_GEOMETRY_WORDS + GI_SURFACE_CACHE_IDENTITY_WORDS + 1) * 4,
+        GI_SURFACE_CACHE_CAPACITY * (GI_SURFACE_CACHE_GEOMETRY_WORDS + GI_SURFACE_CACHE_IDENTITY_WORDS + 1 + GI_SURFACE_CACHE_SOURCE_WORDS + GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS+GI_SURFACE_CACHE_SOLVER_LOW_WORDS) * 4,
         storageWrite
       );
       this.material = this.allocate("material", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_MATERIAL_WORDS * 4, storageWrite);
@@ -880,7 +942,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.emptyLightGridData = this.allocate("empty light grid", 128 * 4, storageWrite);
       this.birthQueue = this.allocate("birth queue", GI_SURFACE_CACHE_N_BIRTH * 4, storage);
       this.updateQueue = this.allocate("update queue", GI_SURFACE_CACHE_U_CELLS_RESPONSE * 4, storage);
-      this.counters = this.allocate("decay counters", GI_SURFACE_CACHE_COUNTER_WORDS * 4, storageWrite | GPUBufferUsage.INDIRECT);
+      this.counters = this.allocate("decay counters", GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS * 4, storageWrite | GPUBufferUsage.INDIRECT);
       this.decayControl = this.allocate("decay control", 16, uniform);
       this.frameControl = this.allocate("frame control", 16, uniform);
       this.birthRaysBuffer = this.allocate("birth rays", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_RAY_BYTES, storage);
@@ -1107,26 +1169,29 @@ export class GiSurfaceCache extends GiGpuOwner {
     );
   }
 
-  private ensureSplitAlphaReplay():void {
-    if(this.stopped||this.splitAlphaReplay!==null||this.splitAlphaPending)return;
-    this.splitAlphaPending=true;
-    let task=splitAlphaReplayCache.get(this.device);
+  private ensureSplitAlphaReplay(withWpo=false,partial=false):void {
+    const key=`${withWpo}/${partial}`;
+    if(this.stopped||this.splitAlphaReplay.has(key)||this.splitAlphaPending.has(key))return;
+    this.splitAlphaPending.add(key);
+    let cache=splitAlphaReplayCache.get(this.device);
+    if(cache===undefined){cache=new Map();splitAlphaReplayCache.set(this.device,cache);}
+    let task=cache.get(key);
     if(task===undefined){
       task=compileGiInlineAlphaReplay(this.device,"GI/World exact path",sharedBufferLayouts(this.device).splitGroup0Trace,
-        "gi_sc_split_cwbvh8_trace",giSurfaceCacheSplitCwbvh8TraceWgsl,3);
-      splitAlphaReplayCache.set(this.device,task);
-      void task.catch(()=>splitAlphaReplayCache.delete(this.device));
+        "gi_sc_split_cwbvh8_trace",giSurfaceCacheSplitCwbvh8TraceWgsl,3,true,undefined,withWpo,partial);
+      cache.set(key,task);
+      void task.catch(()=>cache!.delete(key));
     }
-    this.trackJob(task.then(p=>{if(!this.stopped)this.splitAlphaReplay=p;},
-      error=>this.reportCompileFailure("native alpha path",error)).finally(()=>{this.splitAlphaPending=false;}));
+    this.trackJob(task.then(p=>{if(!this.stopped)this.splitAlphaReplay.set(key,p);},
+      error=>this.reportCompileFailure("native alpha path",error)).finally(()=>{this.splitAlphaPending.delete(key);}));
   }
 
   private ensureSplitVariant(
     physical: boolean,
     sunVsm: boolean,
-    priority = PipelineCompilationPriority.Normal
+    priority = PipelineCompilationPriority.Normal,withWpo=false,partial=false
   ): void {
-    const key = `${physical}/${sunVsm}`;
+    const key = `${physical}/${sunVsm}`+(withWpo||partial?`/${withWpo}/${partial}`:"");
     if (
       this.stopped ||
       this.splitPipelinesByKey.has(key) ||
@@ -1137,7 +1202,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
     this.pendingSplitKeys.add(key);
     this.trackJob(
-      compileSplit(this.device, physical, priority, sunVsm)
+      compileSplit(this.device, physical, priority, sunVsm,withWpo,partial)
         .then(
           (compiled) => {
             if (this.stopped) return;
@@ -1268,6 +1333,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       localBoxInvalidations: this.localBoxInvalidations, steps: this.steps,
       // M1: what the last step ran (bounce rays per update, budget control word) and whether sun-VSM is compiled.
       raysPerUpdate: this.lastRaysPerUpdate, budgetWord: this.lastBudgetWord, rayWord: this.lastRayWord,
+      dynamicLocalBytes:this.dynamicLocal?.byteLength??0,dynamicLocalCapacity:this.dynamicLocal?.capacity??0,
       sunDirection: Array.from(this.lastSun.subarray(0, 3)), sunIrradiance: Array.from(this.lastSun.subarray(3, 6)),
       cameraStillSteps: this.cameraStillSteps, stationarySteps: this.stationarySteps,
       sunVsmReady:
@@ -1281,6 +1347,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   setDynamicMask(mask: Uint32Array): void {
     if (this.stopped) return;
     const words = Math.min(mask.length, GI_DYNAMIC_MASK_WORDS);
+    this.actualDynamicMask=mask.subarray(0,words).some(word=>word!==0);
     this.device.queue.writeBuffer(this.dynamicMaskBuffer, 0, mask.buffer as ArrayBuffer, mask.byteOffset, words * 4);
   }
 
@@ -1313,7 +1380,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       indirect: this.indirect, sun: this.sun, worldUniform: this.worldUniform, local: this.local, counters: this.counters,
       dynamicMask: this.dynamicMaskBuffer, dirtyBoxes:this.dirtyBoxesBuffer,
       updateQueue: this.updateQueue, staging: this.staging,
-      birthQueue: this.birthQueue, birthHits: this.birthHits, birthMaterials: this.birthMaterials };
+      birthQueue: this.birthQueue, birthHits: this.lastBirthHitBuffer??this.birthHits, birthMaterials: this.birthMaterials };
   }
 
   /** Clears the entire surface cache deterministically (design §3.2 "失效", Card C C1/C7):
@@ -1380,15 +1447,28 @@ export class GiSurfaceCache extends GiGpuOwner {
    * environment/sky change). */
   /** Immediately clears accumulated indirect/environment bounce radiance while preserving cell keys,
    * geometry, materials, and direct sun/local light state (0-frame lightning extinction with 0 KEY_EMPTY sky leak). */
+  /** Independent incident observations already have separate support from
+   * legacy indirect history; invalidate exactly the contiguous sidecar plane. */
+  invalidateSourceIncident(command:GPUCommandContext):void{
+    this.observe(command);
+    const offset=GI_SURFACE_CACHE_CAPACITY*(GI_SURFACE_CACHE_GEOMETRY_WORDS+GI_SURFACE_CACHE_IDENTITY_WORDS+1+GI_SURFACE_CACHE_SOURCE_WORDS)*4;
+    command.clearBuffer(this.geometry,offset,GI_SURFACE_CACHE_CAPACITY*(GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS)*4);
+    command.clearBuffer(this.counters,GI_SURFACE_CACHE_COUNTER_WORDS*4,(GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS-GI_SURFACE_CACHE_COUNTER_WORDS)*4);
+  }
+
   invalidateIndirect(command: GPUCommandContext): void {
+    this.invalidateSourceIncident(command);
     this.observe(command);
     command.clearBuffer(this.indirect, 0, this.indirect.size);
+    const lowOffset=GI_SURFACE_CACHE_CAPACITY*(GI_SURFACE_CACHE_GEOMETRY_WORDS+GI_SURFACE_CACHE_IDENTITY_WORDS+1+GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS)*4;
+    command.clearBuffer(this.geometry,lowOffset,GI_SURFACE_CACHE_CAPACITY*GI_SURFACE_CACHE_SOLVER_LOW_WORDS*4);
     this.notifyDiscreteStep();
     this.environmentClamps++;
     this.stationarySteps = 0;
   }
 
   invalidateEnvironment(command: GPUCommandContext): void {
+    this.invalidateSourceIncident(command);
     if (this.clampPipeline === null) return; // not compiled yet; next environment change retries
     this.observe(command);
     const pass = beginNativeComputePass(command, 318, { label: "GI surface cache clamp indirect" });
@@ -1404,6 +1484,7 @@ export class GiSurfaceCache extends GiGpuOwner {
 
   /** G3b (anchor A1): resets all cells' E_loc and clamps E_ind <= 2 when infinite/directional local lights change. */
   invalidateLocalLightsFull(command: GPUCommandContext): void {
+    this.invalidateSourceIncident(command);
     if (this.resetLocalPipeline === null) return;
     this.observe(command);
     const pass = beginNativeComputePass(command, 318, { label: "GI surface cache reset local lights" });
@@ -1506,12 +1587,33 @@ export class GiSurfaceCache extends GiGpuOwner {
     input: GiSurfaceCacheStepInput,
     sharedPass?: GPUComputePassEncoder
   ): void {
+    if(!this.hasDynamicLocalDemand(input.lightGrid)&&this.dynamicLocal!==null){const old=this.dynamicLocal;this.dynamicLocal=null;void old.retire();}
     const physical = input.physical !== null;
     const pipelines = this.coreByPhysical.get(physical);
     if (pipelines === undefined) this.ensurePhysicalVariant(physical);
     if (this.stopped || pipelines === undefined) {
       sharedPass?.end();
       return;
+    }
+    const withWpo=input.query.hasWindGeometry;
+    const partial=input.query.hasMissingSubtrees;
+    const queryProfile=`${withWpo}/${partial}`;
+    const profileSuffix=withWpo||partial?`/${queryProfile}`:"";
+    const wantsSplit=input.preferCwbvh8!==false&&!captureAmortizationOff("revert.m3-gi-cwbvh8");
+    const wantsSunVsm=input.sunVsm!==undefined&&!captureAmortizationOff("revert.gi-cache-vsm")&&
+      (this.device.limits?.maxStorageBuffersPerShaderStage??8)>=SUN_VSM_MIN_STORAGE_BUFFERS;
+    if((withWpo||partial)&&(!wantsSplit||!input.query.shadowInlineReady||
+      (withWpo&&(!input.query.wpoAuxiliaryReady||input.query.windBindings(command)===undefined)))){
+      sharedPass?.end();return;
+    }
+    if(wantsSplit&&input.query.shadowInlineReady&&(withWpo||partial)){
+      if(!this.splitPipelinesByKey.has(`${physical}/${wantsSunVsm}`+profileSuffix)){
+        this.ensureSplitVariant(physical,wantsSunVsm,PipelineCompilationPriority.Normal,withWpo,partial);
+        sharedPass?.end();return;
+      }
+    }
+    if(wantsSplit&&input.query.shadowInlineReady&&input.query.hasAlphaTestedGeometry&&!this.splitAlphaReplay.has(queryProfile)){
+      this.ensureSplitAlphaReplay(withWpo,partial);sharedPass?.end();return;
     }
     this.observe(command);
     const wf = this.worldUniformF32;
@@ -1526,12 +1628,22 @@ export class GiSurfaceCache extends GiGpuOwner {
       ((revertEnergy ? 1 : 0) |
         (revertCwbvh8 ? 2 : 0) |
         (revertDynShading ? 4 : 0) |
-        (revertRooflineSplit ? 8 : 0) |
-        (captureAmortizationOff("revert.r5-tangent-certificate") ? 16 : 0)) >>> 0;
+        (revertRooflineSplit ? 8 : 0)) >>> 0;
     wf[4] = input.sunIrradiance[0];
     wf[5] = input.sunIrradiance[1];
     wf[6] = input.sunIrradiance[2];
-    wf[7] = 0;
+    const serial=generation.serial>>>0;
+    if(this.serviceGeneration!==serial){
+      // WorldSdf may have already encoded its work into the caller's open
+      // shared compute pass. Finish JUST that pass before the required
+      // CopyDst invalidation. The existing later owner pass opens normally
+      // and consumes the reset in the SAME immutable command/submission.
+      if(sharedPass){sharedPass.end();sharedPass=undefined;}
+      const previous=this.serviceGeneration;this.serviceGeneration=serial;
+      this.invalidateSourceIncident(command);
+      command.onAborted.addOne(()=>{if(this.serviceGeneration===serial)this.serviceGeneration=previous;});
+    }
+    this.worldUniformU32[7]=serial;
     wf[8] = input.referenceCamera[0];
     wf[9] = input.referenceCamera[1];
     wf[10] = input.referenceCamera[2];
@@ -1593,7 +1705,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     const activeStepBurst =
       stepBurstRemaining > 0 && !captureAmortizationOff("revert.gi-sharc-dual-window");
     const runStepBurstLocal = activeStepBurst && stepBurstRemaining === 14; // f0 only
-    const runStepBurstBounce = activeStepBurst && stepBurstRemaining >= 12; // f0, f1, f2 only
+    const runStepBurstBounce = !input.sourceExact && activeStepBurst && stepBurstRemaining >= 12; // f0, f1, f2 only
     const stepBurstClearDebt = activeStepBurst && stepBurstRemaining === 12; // clear DIRTY_DEBT on f2
     if (this.stepBurstSteps > 0) {
       this.stepBurstSteps--;
@@ -1693,7 +1805,15 @@ export class GiSurfaceCache extends GiGpuOwner {
       dirtyCount > 0 || this.dirtyBurstSteps > 0 || input.hasDynamicOccluders === true;
     const zeroLocalLights =
       input.hasZeroLocalLights === true && !captureAmortizationOff("revert.gi-sharc-dual-window");
+    const physicalService=wantsSplit&&input.query.shadowInlineReady&&
+      ((wantsSunVsm&&this.splitPipelinesByKey.has(`${physical}/true`+profileSuffix))||
+       this.splitPipelinesByKey.has(`${physical}/false`+profileSuffix));
+    const serviceDebtMode=sharcSteady&&physicalService&&!dynamicSceneActive&&
+      !revertEnergy&&!input.query.hasMissingSubtrees&&updateBudget<=GI_SURFACE_CACHE_U_CELLS_RESPONSE/4&&
+      !captureAmortizationOff("revert.gi-cache-service-debt");
     const budgetWord = (updateBudget |
+      (serviceDebtMode?GI_SURFACE_CACHE_SERVICE_DEBT_BIT:0) |
+      (physicalService?GI_SURFACE_CACHE_SERVICE_PHYSICAL_BIT:0) |
       (captureAmortizationOff("revert.gi-cache-lit-priority") ? 0 : GI_SURFACE_CACHE_LIT_PRIORITY_BIT) |
       (queueFix ? GI_SURFACE_CACHE_QUEUE_FIX_BIT : 0) |
       (queueFix && settledStillSteps >= 64 ? GI_SURFACE_CACHE_CAMERA_STILL_BIT : 0) |
@@ -1817,13 +1937,13 @@ export class GiSurfaceCache extends GiGpuOwner {
       !revertCwbvh8 &&
       input.preferCwbvh8 !== false &&
       input.query.shadowInlineReady;
-    const splitVsm = allowCwbvh8Split && sunVsm !== undefined ? this.splitPipelinesByKey.get(`${physical}/true`) : undefined;
-    const splitBase = allowCwbvh8Split ? this.splitPipelinesByKey.get(`${physical}/false`) : undefined;
+    const splitVsm = allowCwbvh8Split && sunVsm !== undefined ? this.splitPipelinesByKey.get(`${physical}/true`+profileSuffix) : undefined;
+    const splitBase = allowCwbvh8Split ? this.splitPipelinesByKey.get(`${physical}/false`+profileSuffix) : undefined;
     if (allowCwbvh8Split) {
       if (sunVsm !== undefined && splitVsm === undefined) {
-        this.ensureSplitVariant(physical, true, PipelineCompilationPriority.Normal);
+        this.ensureSplitVariant(physical, true, PipelineCompilationPriority.Normal,withWpo,partial);
       } else if (sunVsm === undefined && splitBase === undefined) {
-        this.ensureSplitVariant(physical, false, PipelineCompilationPriority.Normal);
+        this.ensureSplitVariant(physical, false, PipelineCompilationPriority.Normal,withWpo,partial);
       }
     }
     const splitPipes = splitVsm ?? splitBase;
@@ -1914,8 +2034,15 @@ export class GiSurfaceCache extends GiGpuOwner {
     pass.dispatchWorkgroups(1);
     pass.end();
 
+    const birthCount=Math.min(birthBudget,GI_SURFACE_CACHE_N_BIRTH);
+    const birthHeightContext=birthBudget>0&&input.materials.hasSourceHeight&&input.query.sourceHeightContextReady;
+    const birthHits=birthHeightContext
+      ? (this.sourceHeightBirthHits??=this.allocate("source height birth hits",giSourceHeightHitBytes(GI_SURFACE_CACHE_N_BIRTH),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC))
+      : this.birthHits;
     if (birthBudget > 0) {
-      const birthCount = Math.min(birthBudget, GI_SURFACE_CACHE_N_BIRTH);
+      const priorBirthHits=this.lastBirthHitBuffer;
+      this.lastBirthHitBuffer=birthHits;
+      command.observeSubmission({submitted:()=>{},aborted:()=>{this.lastBirthHitBuffer=priorBirthHits;},failed:()=>{this.lastBirthHitBuffer=null;}});
       const birthPass = command.beginComputePass({ label: "GI/World birth" }, 326);
       birthPass.setPipeline(pipelines.birthRays);
       birthPass.setBindGroup(0, this.emptyGroup);
@@ -1925,29 +2052,27 @@ export class GiSurfaceCache extends GiGpuOwner {
       birthPass.dispatchWorkgroupsIndirect(this.counters, 80);
       birthPass.end();
 
-      this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, birthCount,
-        undefined, "exact", this.counters, 16, 80);
+      this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, birthHits, birthCount,
+        undefined, "exact", this.counters, 16, 80, birthHeightContext,input.materials.coverageVirtual?input.feedback:undefined);
       command.clearBuffer(this.birthMaterials, 0, birthCount * GI_SCENE_MATERIAL_BYTES);
-      if (input.materials.virtual && input.feedback !== undefined) {
-        input.materials.encode(command, this.birthHits, this.birthMaterials, false, input.feedback, birthCount,
-          undefined, this.counters, 16);
-      } else {
-        input.materials.encode(command, this.birthHits, this.birthMaterials, false, undefined, birthCount,
-          undefined, this.counters, 16);
-      }
+      input.materials.encode(command,birthHits,this.birthMaterials,false,
+        input.materials.virtual?input.feedback:undefined,birthCount,
+        undefined,this.counters,16,324,"GI",undefined,0,0,undefined,0,birthHeightContext);
     }
-
     const splitCwbvhG1 = useCwbvh8Split
-      ? input.query.encodeInlineShadowGroup(command, layouts.splitCwbvhG1)
+      ? input.query.encodeInlineShadowGroup(command, splitPipes!.cwbvh8Layout)
       : null;
 
+    if(useCwbvh8Split&&splitCwbvhG1===null)return;
     if (useCwbvh8Split && splitCwbvhG1 !== null) {
       const alphaSource=input.query.hasAlphaTestedGeometry
         ?input.query.resolveInlineShadowAlpha(command,GI_SC_SPLIT_MAX_RAYS):null;
-      if(input.query.hasAlphaTestedGeometry)this.ensureSplitAlphaReplay();
-      const alphaPlan=alphaSource!==null&&this.splitAlphaReplay!==null
-        ?prepareGiInlineAlphaReplay(this.device,command,input.query,alphaSource,this.splitAlphaReplay,
+      if(input.query.hasAlphaTestedGeometry)this.ensureSplitAlphaReplay(withWpo,partial);
+      const replay=this.splitAlphaReplay.get(queryProfile);
+      const alphaPlan=alphaSource!==null&&replay!==undefined
+        ?prepareGiInlineAlphaReplay(this.device,command,input.query,alphaSource,replay,
           {capacity:GI_SC_SPLIT_MAX_RAYS,counts:this.splitCounters,word:0}):null;
+      if(input.query.hasAlphaTestedGeometry&&alphaPlan===null)return;
       if(alphaPlan!==null)alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
       const g3SplitRaygen = this.bindGroups.create(this.device, {
         layout: splitUsesVsm ? layouts.splitGroup3RaygenVsm : layouts.splitGroup3Raygen,
@@ -2003,6 +2128,16 @@ export class GiSurfaceCache extends GiGpuOwner {
         }
         burstPass.end();
       }
+      const resolvedShade=this.hasDynamicLocalDemand(input.lightGrid)?this.prepareResolvedSplitShade(physical):null;
+      const dynamicLocalPlan=resolvedShade&&input.lightGrid?this.prepareDynamicLocal(command,{
+        domain:"world",query:input.query,primary:this.splitRays,hits:this.splitHits,counts:this.splitCounters,
+        lightGrid:input.lightGrid,dispatch:this.splitIndirect,dispatchOffset:0,capacity:GI_SC_SPLIT_MAX_RAYS}):null;
+      const dynamicShadeG0=dynamicLocalPlan&&resolvedShade?this.bindGroups.create(this.device,{
+        layout:resolvedShade.getBindGroupLayout(0),entries:[
+          {binding:0,resource:{buffer:this.splitRays}},{binding:1,resource:{buffer:this.splitHits}},
+          {binding:2,resource:{buffer:this.splitCellDirect}},{binding:3,resource:{buffer:this.frameControl,size:16}},
+          {binding:4,resource:{buffer:dynamicLocalPlan.results}}
+        ]}):null;
       const splitWaves = 1;
       for (let wave = 0; wave < splitWaves; wave++) {
         pass = command.beginComputePass({ label: wave === 0 ? "GI/World update" : "GI/World burst wave" }, 326);
@@ -2012,7 +2147,7 @@ export class GiSurfaceCache extends GiGpuOwner {
             layout: pipelines.birthApply.getBindGroupLayout(3),
             entries: [
               { binding: 0, resource: { buffer: this.birthQueue } },
-              { binding: 6, resource: { buffer: this.birthHits } },
+              { binding: 6, resource: { buffer: birthHits, ...(birthHeightContext?{size:birthCount*GI_SCENE_HIT_BYTES}:{}) } },
               { binding: 7, resource: { buffer: this.birthMaterials } },
               { binding: 11, resource: { buffer: this.dynamicMaskBuffer } },
               { binding: GI_SURFACE_WEATHER_UNIFORM_BINDING, resource: { buffer: weatherRes.uniform } },
@@ -2060,8 +2195,15 @@ export class GiSurfaceCache extends GiGpuOwner {
           pass.dispatchWorkgroupsIndirect(this.splitIndirect, 0);
         }
 
-        pass.setPipeline(splitPipes!.shade);
-        pass.setBindGroup(0, this.splitG0Shade);
+        if(input.sourceExact){
+          pass.end();
+          // A cold or unavailable exact source route must not publish the old approximate bounce.
+          if(!input.sourceExact({domain:"world",rays:this.splitRays,hits:this.splitHits,counts:this.splitCounters,dispatch:this.splitIndirect,capacity:GI_SC_SPLIT_MAX_RAYS})) continue;
+          pass=command.beginComputePass({label:"GI/World source resolve & apply"},326);
+        }
+        dynamicLocalPlan?.encode(pass);
+        pass.setPipeline(dynamicShadeG0&&resolvedShade?resolvedShade:splitPipes!.shade);
+        pass.setBindGroup(0,dynamicShadeG0??this.splitG0Shade);
         pass.setBindGroup(1, this.cacheGroup1);
         pass.setBindGroup(2, envGroup);
         pass.setBindGroup(3, g3SplitShade);
@@ -2075,7 +2217,7 @@ export class GiSurfaceCache extends GiGpuOwner {
         pass.dispatchWorkgroupsIndirect(this.counters, 96);
         pass.end();
       }
-    } else if (legacyPipes !== undefined) {
+    } else if (!input.sourceExact && legacyPipes !== undefined) {
       pass = command.beginComputePass({ label: "GI/World update" }, 326);
       if (birthBudget > 0) {
         const weatherRes = input.surfaceWeather ?? dummySurfaceWeather(this.device);
@@ -2083,7 +2225,7 @@ export class GiSurfaceCache extends GiGpuOwner {
           layout: pipelines.birthApply.getBindGroupLayout(3),
           entries: [
             { binding: 0, resource: { buffer: this.birthQueue } },
-            { binding: 6, resource: { buffer: this.birthHits } },
+            { binding: 6, resource: { buffer: birthHits, ...(birthHeightContext?{size:birthCount*GI_SCENE_HIT_BYTES}:{}) } },
             { binding: 7, resource: { buffer: this.birthMaterials } },
             { binding: 11, resource: { buffer: this.dynamicMaskBuffer } },
             { binding: GI_SURFACE_WEATHER_UNIFORM_BINDING, resource: { buffer: weatherRes.uniform } },
@@ -2129,7 +2271,7 @@ export class GiSurfaceCache extends GiGpuOwner {
         layout: pipelines.birthApply.getBindGroupLayout(3),
         entries: [
           { binding: 0, resource: { buffer: this.birthQueue } },
-          { binding: 6, resource: { buffer: this.birthHits } },
+          { binding: 6, resource: { buffer: birthHits, ...(birthHeightContext?{size:birthCount*GI_SCENE_HIT_BYTES}:{}) } },
           { binding: 7, resource: { buffer: this.birthMaterials } },
           { binding: 11, resource: { buffer: this.dynamicMaskBuffer } },
           { binding: GI_SURFACE_WEATHER_UNIFORM_BINDING, resource: { buffer: weatherRes.uniform } },
@@ -2154,6 +2296,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.bindGroups.clear();
     // Destroy all VRAM resources immediately; in-flight background `createComputePipelineAsync`
     // jobs in `pendingJobs` check `this.stopped` and discard safely without touching buffers.
+    await this.dynamicLocal?.retire();
     await this.exactTrace.retire();
     this.destroy();
   }

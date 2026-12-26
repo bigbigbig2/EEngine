@@ -1,3 +1,4 @@
+import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { screenSpaceReflectionRate, type ScreenSpaceReflectionResolution } from "./ScreenSpaceReflectionsSettings.js";
 import { DEFERRED_OCT_CODEC_WGSL } from "../../shaders/deferred_surface_read.js";
@@ -69,6 +70,10 @@ export function sssrMirrorQueueCapacity(tiles: number): number {
  *  [4..67]=binHist[64], [68]=totalTraceRays, [72..135]=binOffsets[64], [136..199]=binCursors[64],
  *  [200..263]=missBinHist[64], [264..327]=missBinOffsets[64], [328..391]=missBinCursors[64] -> 400 u32 = 1600 B. */
 export const SSSR_COUNT_BYTES = 1600;
+/** Actual medium pending samples; not cleared by secondary continuation. */
+export const REFL_MEDIUM_PENDING_OFFSET=396*4;
+/** True compact continuation still owing physical transport after current service. */
+export const REFL_SHARED_TAIL_DEBT_OFFSET=397*4;
 export const SSSR_TRACE_ARGS_BYTES = 16;
 export const REFL_RAY_ENTRY_BYTES = 8;
 /** HitLight chunk size (24,576 = 3 x 8,192):
@@ -79,12 +84,21 @@ export const REFL_RAY_ENTRY_BYTES = 8;
 export const REFL_HITLIGHT_CHUNK_SIZE = 24576;
 // Core WebGPU guarantees 64 KiB of uniform binding; each batch has two 16 B records.
 export const REFL_HITLIGHT_MAX_CHUNKS = Math.floor((65536 - 144) / 32);
-export function reflectionChunkCount(capacity: number): number {
-  return Math.ceil(capacity / REFL_HITLIGHT_CHUNK_SIZE);
+export function reflectionChunkCount(capacity:number,chunkSize=REFL_HITLIGHT_CHUNK_SIZE):number {
+  return Math.ceil(capacity/chunkSize);
+}
+/** Private shared-only encoded stride; material capacity remains independently
+ * qualified by the actual world/secondary owner. Factor1 is legacy bitwise. */
+export function reflectionSharedChunkSize(admitted:number):number {
+  return REFL_HITLIGHT_CHUNK_SIZE*(Number.isFinite(admitted)?Math.max(1,Math.min(6,Math.floor(admitted/REFL_HITLIGHT_CHUNK_SIZE))):1);
 }
 export const REFL_MIRROR_ARGS_SLOT = 1;
 export function reflectionMirrorArgsOffset(chunk: number): number {
   return (REFL_MIRROR_ARGS_SLOT + chunk) * 16;
+}
+/** One indirect 0/1-workgroup gate per actual nonempty world chunk. */
+export function reflectionAlphaGateArgsOffset(chunks:number,chunk:number):number {
+  return reflectionMirrorArgsOffset(chunks)+chunk*16;
 }
 /** Indirect dispatch offsets inside `ReflIndirectWork`:
  *  0: cwbvh_args, 16: sdf_args, 32: denoise_args, 48: trace_args, 64: scatter_args, 80: world_shade_args,
@@ -189,7 +203,9 @@ export function planHybridReflectionsSecondaryLayout(
   maxSecondaryTilesCap = 1024,
   maxSecondaryDivisor = 4,
   primaryWorkWidth = workWidth,
-  primaryWorkHeight = workHeight
+  primaryWorkHeight = workHeight,
+  primaryHalfWidth = primaryWorkWidth,
+  primaryHalfHeight = primaryWorkHeight
 ): HybridReflectionsSecondaryLayout {
   const safeTiles = Math.max(1, tiles);
   const maxSecondaryTiles = Math.min(
@@ -214,9 +230,11 @@ export function planHybridReflectionsSecondaryLayout(
   const historyMetaBankWords = tracePixels;
   const historySourceOffsetWords=historyMetaOffsetWords+historyMetaBankWords*2;
   const primaryTraceSourceOffsetWords=historySourceOffsetWords+historyMetaBankWords*2;
-  const primaryMetaOffsetWords=primaryTraceSourceOffsetWords+tracePixels;
+  // Primary metadata belongs to each existing statistics bank, not one
+  // monolithic trace buffer (full-rate 4K otherwise exceeds 128 MiB).
+  const primaryMetaOffsetWords=Math.max(1,Math.ceil(primaryHalfWidth/2)*primaryHalfHeight);
   const primaryMetaBankWords=Math.max(1,primaryWorkWidth*primaryWorkHeight);
-  const totalBytes=(primaryMetaOffsetWords+primaryMetaBankWords*2)*4;
+  const totalBytes=(primaryTraceSourceOffsetWords+tracePixels)*4;
   return Object.freeze({
     maxSecondaryTiles,
     mapOffsetWords,
@@ -323,21 +341,6 @@ fn refl_primary_trace_source_read(trace_coord:vec2u)->u32 {
   let w=refl_primary_trace_source_word(trace_coord);
   if w>=arrayLength(&${bufName}) {return 0u;}return ${bufName}[w];
 }
-fn refl_primary_history_meta_word(work_coord:vec2u,work_dims:vec2u,bank:u32)->u32 {
-  let pixels=max(${bufName}[0]*${bufName}[1],1u);
-  return refl_secondary_history_offset_words(0u)+pixels*7u+max(work_dims.x*work_dims.y,1u)*(bank&1u)+work_coord.y*work_dims.x+work_coord.x;
-}
-fn refl_primary_history_meta_read(work_coord:vec2u,work_dims:vec2u,bank:u32)->u32 {
-  let w=refl_primary_history_meta_word(work_coord,work_dims,bank);
-  if w>=arrayLength(&${bufName}) {return 0u;}return ${bufName}[w];
-}
-fn refl_primary_meta_pack(source:u32,sub:u32,lobe:u32,valid:bool)->u32 {
-  return (source&0x03ffffffu)|((sub&3u)<<26u)|((lobe&1u)<<28u)|select(0u,1u<<29u,valid);
-}
-fn refl_primary_meta_sub(m:u32)->u32 {return (m>>26u)&3u;}
-fn refl_primary_meta_lobe(m:u32)->u32 {return (m>>28u)&1u;}
-fn refl_primary_meta_valid(m:u32)->bool {return (m&(1u<<29u))!=0u;}
-fn refl_primary_meta_source(m:u32)->u32 {return m&0x03ffffffu;}
 // Primary ray qualification shares unused upper bits of the per-trace
 // secondary candidate word; low 19 bits retain request and hit distance.
 fn refl_primary_candidate_meta(trace_coord:vec2u)->u32 {
@@ -441,6 +444,20 @@ fn refl_secondary_read_sky_frac(
 }
 `;
 }
+
+export const REFL_PRIMARY_META_WGSL = /* wgsl */ `
+fn refl_primary_history_meta_word(work_coord:vec2u,work_dims:vec2u,bank_words:u32)->u32 {
+  let pixels=max(work_dims.x*work_dims.y,1u);
+  return bank_words-min(pixels,bank_words)+work_coord.y*work_dims.x+work_coord.x;
+}
+fn refl_primary_meta_pack(source:u32,sub:u32,lobe:u32,valid:bool)->u32 {
+  return (source&0x03ffffffu)|((sub&3u)<<26u)|((lobe&1u)<<28u)|select(0u,1u<<29u,valid);
+}
+fn refl_primary_meta_sub(m:u32)->u32 {return (m>>26u)&3u;}
+fn refl_primary_meta_lobe(m:u32)->u32 {return (m>>28u)&1u;}
+fn refl_primary_meta_valid(m:u32)->bool {return (m&(1u<<29u))!=0u;}
+fn refl_primary_meta_source(m:u32)->u32 {return m&0x03ffffffu;}
+`;
 
 export const REFL_SECONDARY_POOL_WGSL = reflSecondaryPoolWgsl("secondary_base");
 
@@ -596,10 +613,15 @@ export interface SssrCapacity {
   readonly traceTiles: number;
   readonly mirrorQueueCapacity: number;
   readonly rayQueueCapacity: number;
-  readonly ordinaryChunks: number;
+  readonly ordinaryChunks:number; // maximum legacy-size slots for all effective shared strides
+  readonly hitLightChunkSize:number; // allocated private shared scratch stride
   readonly chunkUniformStride: number;
   readonly secondaryContinuationCount: number;
   readonly bounceArgsBytes: number;
+  readonly sourceHeight: boolean;
+  readonly secondaryExact:boolean;
+  readonly secondaryExtended:boolean;
+  readonly sharedTransport:boolean;
   readonly secondaryLayout: HybridReflectionsSecondaryLayout;
   readonly mipCount: number;
   readonly depthBytes: number;
@@ -616,10 +638,10 @@ export interface SssrCapacity {
  * queue allocation. The last batch may be smaller; absent requests still
  * produce zero indirect arguments. No work/quality capacity is reduced.
  */
-export function reflectionContinuationChunkCount(capacity: SssrCapacity, batchIndex: number): number {
+export function reflectionContinuationChunkCount(capacity:SssrCapacity,batchIndex:number,chunkSize=REFL_HITLIGHT_CHUNK_SIZE):number {
   const maxTiles = capacity.secondaryLayout.maxSecondaryTiles;
   const batchTiles = Math.max(0, Math.min(maxTiles, capacity.traceTiles - (batchIndex + 1) * maxTiles));
-  return reflectionChunkCount(batchTiles * 64);
+  return reflectionChunkCount(batchTiles*64,chunkSize);
 }
 
 export type HybridReflectionsProfile = SssrProfile;
@@ -655,7 +677,9 @@ export function planSssrCapacity(
   debug = false,
   _lobeCount: SssrLobeCount = 1,
   signalCapture = false,
-  reflectionResolution: ScreenSpaceReflectionResolution = "low-rate"
+  reflectionResolution: ScreenSpaceReflectionResolution = "low-rate",
+  sourceHeight=false,secondaryExact=false,secondaryExtended=false,sharedTransport=false,
+  admittedSharedChunkSize=REFL_HITLIGHT_CHUNK_SIZE
 ): SssrCapacity {
   if (
     ![width, height].every(
@@ -702,23 +726,27 @@ export function planSssrCapacity(
     traceHeight,
     expandSecondary ? 16384 : 1024,
     expandSecondary ? 2 : 4,
-    workWidth,workHeight
+    workWidth,workHeight,halfWidth,halfHeight
   );
+  const statisticsBankBytes=(secondaryLayout.primaryMetaOffsetWords+secondaryLayout.primaryMetaBankWords)*4;
   const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
   const mirrorQueueCapacity = rayQueueCapacity;
   const ordinaryChunks = reflectionChunkCount(rayQueueCapacity);
   const chunkUniformStride = Math.max(16, limits.minUniformBufferOffsetAlignment ?? 256);
   const secondaryContinuationCount = Math.ceil(traceTiles / secondaryLayout.maxSecondaryTiles) - 1;
   const secondaryIndexBytes = secondaryContinuationCount * chunkUniformStride;
-  const bounceArgsBytes = reflectionMirrorArgsOffset(ordinaryChunks);
+  const bounceArgsBytes = reflectionAlphaGateArgsOffset(ordinaryChunks,ordinaryChunks);
   const chunkUniformBytes = ordinaryChunks * chunkUniformStride;
   const rayAndMissBytes = Math.max(8, rayQueueCapacity * REFL_RAY_ENTRY_BYTES);
-  const texChunkCap = Math.min(rayQueueCapacity, REFL_HITLIGHT_CHUNK_SIZE);
-  const hitWorkBytes = Math.max(rayAndMissBytes, texChunkCap * 200); // two exact mirror request lists
+  const hitLightChunkSize=sharedTransport?reflectionSharedChunkSize(admittedSharedChunkSize):REFL_HITLIGHT_CHUNK_SIZE;
+  const texChunkCap=Math.min(rayQueueCapacity,hitLightChunkSize);
+  const hitWorkBytes = Math.max(rayAndMissBytes, sharedTransport?texChunkCap*16:sourceHeight?giSourceHeightHitBytes(texChunkCap):texChunkCap*196); // compact shared first hit receipt or old exact mirror request list
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
   const hlTexGeoBytes = Math.ceil(Math.max(16, texChunkCap * REFL_CWBVH_GEO_MAT_BYTES) / 256) * 256;
   const hlTexMatBytes = Math.max(48, texChunkCap * 48);
-  const hlMatGeoBytes = hlTexGeoBytes + hlTexMatBytes;
+  const hlMatGeoBytes = sharedTransport?16:hlTexGeoBytes + hlTexMatBytes;
+  const hlSecondaryBytes=secondaryExact&&!sharedTransport?texChunkCap*(secondaryExtended?192:96):0;
+  const secondaryTransportBytes=sharedTransport?texChunkCap*48+48:0;
   const rayQueueBytes = rayAndMissBytes + hitWorkBytes;
   if (
     !Number.isSafeInteger(pixels) ||
@@ -731,8 +759,9 @@ export function planSssrCapacity(
       rawAndAuxBytes,
       hitWorkBytes,
       rayAndMissBytes,
-      hlMatGeoBytes,
-      secondaryLayout.totalBytes
+      hlMatGeoBytes,hlSecondaryBytes,secondaryTransportBytes,
+      secondaryLayout.totalBytes,
+      statisticsBankBytes
     ) > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
   ) {
     throw new RangeError("SSSR work surface exceeds storage binding capacity");
@@ -743,7 +772,7 @@ export function planSssrCapacity(
     Math.ceil(height / 8) > groupLimit ||
     Math.ceil(rayQueueCapacity / 64) > groupLimit * groupLimit ||
     traceTiles > groupLimit * groupLimit ||
-    groupLimit < Math.ceil(REFL_HITLIGHT_CHUNK_SIZE / 32)
+    groupLimit < Math.ceil(hitLightChunkSize/32)
   ) {
     throw new RangeError("SSSR dispatch exceeds two-dimensional capacity");
   }
@@ -773,7 +802,7 @@ export function planSssrCapacity(
   //   - activeTiles (traceTiles * 4 B) + 32 KiB compact noise + uniform/counts/args
   //   - ZERO work_surface[0,1] (G-buffer + previousDepth read directly -> saves 15.8-63.3 MiB!)
   // Row-aligned packed u16 half-res statistics (2 px/u32, even/odd halfWidth race-free!).
-  const statsBytes = Math.ceil(halfWidth / 2) * halfHeight * 4 * 2;
+  const statsBytes = statisticsBankBytes * 2;
   const glossyBitmaskWords = Math.ceil(Math.max(1, tiles) / 32);
   const ownedBytes =
     8 * workPixels +
@@ -781,11 +810,11 @@ export function planSssrCapacity(
     8 * halfPixels +
     rawAndAuxBytes +
     rayQueueBytes +
-    hlMatGeoBytes +
+    hlMatGeoBytes + hlSecondaryBytes + secondaryTransportBytes +
     secondaryLayout.totalBytes +
     Math.max(1, traceTiles) * 4 +
     (Math.max(1, tiles) + glossyBitmaskWords) * 4 +
-    bounceArgsBytes * 4 + // mirror pair plus independent dense Sun leader/debt args
+    bounceArgsBytes + // one mirror request list
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES +
     SSSR_COUNT_BYTES +
@@ -822,10 +851,11 @@ export function planSssrCapacity(
     traceTiles,
     mirrorQueueCapacity,
     rayQueueCapacity,
-    ordinaryChunks,
+    ordinaryChunks,hitLightChunkSize,
     chunkUniformStride,
     secondaryContinuationCount,
     bounceArgsBytes,
+    sourceHeight,secondaryExact,secondaryExtended,sharedTransport,
     secondaryLayout,
     mipCount,
     depthBytes: 0,

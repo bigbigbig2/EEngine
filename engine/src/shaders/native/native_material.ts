@@ -8,6 +8,7 @@ import type {
 import { APPEARANCE_DEPENDENCY as DEPENDENCY } from "../../material/AppearanceGraphCompiler.js";
 import {AUTHORED_NOISE_WGSL,AUTHORED_SATURATION_WGSL} from "../../material/InternalAuthoredProcedural.js";
 import { operationWgsl } from "../appearance_operations.js";
+import {nativePointHeightWgsl} from "./native_point_height.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../appearance_normal_filter.js";
 
 export interface NativeMaterialVtFeedbackSlot {
@@ -25,6 +26,8 @@ export interface NativeMaterialVtFeedbackSlot {
 }
 
 export interface NativeMaterialProgram {
+  readonly pointHeight?:boolean;
+  readonly pointHeightSamples?:readonly number[];
   readonly virtualTextures?: boolean;
   readonly virtualTextureScreenPriority?: boolean;
   readonly vtFeedbackSlots?: readonly NativeMaterialVtFeedbackSlot[];
@@ -55,6 +58,10 @@ export interface NativeMaterialProgram {
   readonly instanceInputs?: boolean;
   /** Private world-hit marker, proven on the unsliced physical source graph. */
   readonly terminalAuthoredSky?: boolean;
+  /** Exact private secondary source for actual unlit opaque visible color. */
+  readonly secondaryTerminalUnlit?:boolean;
+  readonly secondaryExtended?:boolean;
+  readonly secondaryDielectric?:boolean;
 }
 
 export type NativeMaterialFrequency = "constant" | "material" | "dynamic" | "resource" | "sample";
@@ -62,6 +69,7 @@ export type NativeMaterialFrequency = "constant" | "material" | "dynamic" | "res
 // Compiled graphs are immutable CPU artifacts. Stable publication checks must
 // not regenerate the evaluator source on every frame. No GPU values are cached.
 const compiledPrograms = new WeakMap<CompiledAppearanceGraph, NativeMaterialProgram>();
+const pointHeightPrograms = new WeakMap<CompiledAppearanceGraph, NativeMaterialProgram>();
 
 function nativeFrequency(dependency: number): NativeMaterialFrequency {
   if (
@@ -91,8 +99,9 @@ function nativeFrequency(dependency: number): NativeMaterialFrequency {
  * UV transforms are instance constants emitted here, including their gradients.
  * Inputs are already recovered by the Geometry/view owner. No implicit dpdx.
  */
-export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMaterialProgram {
-  const existing = compiledPrograms.get(program);
+export function lowerNativeMaterial(program: CompiledAppearanceGraph,pointHeight=false): NativeMaterialProgram {
+  const cache=pointHeight?pointHeightPrograms:compiledPrograms;
+  const existing = cache.get(program);
   if (existing !== undefined) {
     return existing;
   }
@@ -118,6 +127,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
   }
 
   const constants: number[] = [];
+  const pointConstantExpr=pointHeight?new Map<number,string>():null;
   const parameterSlots: Record<string, { slot: number; channel: number; low: number; high: number }[]> =
     Object.create(null);
   const expressions: string[][] = [];
@@ -222,7 +232,9 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
       // Literal graph constants are immutable code, unlike authored parameters.
       // Preserve directory slots while allowing native dead-code elimination.
       const literal = Object.is(node.value, -0) ? "-0.0" : `${node.value}`;
-      lines.push(`  let ${name}: f32 = ${node.kind === "constant" && !node.dataConstant ? literal : stored};`);
+      const constantExpr=node.kind==="constant"&&!node.dataConstant?literal:stored;
+      pointConstantExpr?.set(ref,constantExpr);
+      lines.push(`  let ${name}: f32 = ${constantExpr};`);
       expressions.push([name]);
       continue;
     }
@@ -379,16 +391,19 @@ ${lines.join("\n")}
   return array<f32, ${width}>(${result.length ? result.join(", ") : "0.0"});
 }
 `;
+  const point=pointHeight?nativePointHeightWgsl(program,{heightOutputs,constantExpr:pointConstantExpr!,inputSlots,transformSlots:sampleTransformSlots,curveSlots:sourceCurveSlots,width}):undefined;
+  const completeSource=source+(point?.source??"");
   const key = JSON.stringify([
-    source,
+    completeSource,
     actualInputs.map((input) => [input.name, input.width, input.domain]),
     program.samples.map((sample) => [sample.binding.decode, sample.readMask]),
     program.productReads?.map((read) => [read.field.width, read.field.format, read.uv === null]) ?? [],
     outputs
   ]);
   const lowered: NativeMaterialProgram = Object.freeze({
-    source,
+    source:completeSource,
     key,
+    ...(point?{pointHeight:true,pointHeightSamples:point.samples}:{}),
     constants: Object.freeze(constants),
     outputs: Object.freeze(outputs),
     outputCount: result.length,
@@ -410,7 +425,7 @@ ${lines.join("\n")}
     frequencies: Object.freeze(program.instructions.map((node) => nativeFrequency(node.dependency)))
   });
   if (Object.isFrozen(program)) {
-    compiledPrograms.set(program, lowered);
+    cache.set(program, lowered);
   }
   return lowered;
 }

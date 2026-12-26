@@ -120,13 +120,13 @@ function makeMockRouteBindings(routeId, { virtualTextures = false, coverage = fa
 
 function createMockCommand(device) {
   const dispatchedRoutes = [];
-  let submittedCb = null;
+  const observers=[];
   return {
     device,
     closed: false,
     dispatchedRoutes,
     observeSubmission(obs) {
-      submittedCb = obs.submitted;
+      observers.push(obs);
     },
     clearBuffer() {},
     beginComputePass(desc) {
@@ -142,8 +142,13 @@ function createMockCommand(device) {
         end() {},
       };
     },
+    abort() {
+      this.closed=true;
+      for(const observer of observers)observer.aborted(new Error('fixture abort'));
+    },
     complete() {
-      submittedCb?.(Promise.resolve());
+      this.closed=true;
+      for(const observer of observers)observer.submitted(Promise.resolve());
     },
   };
 }
@@ -339,4 +344,51 @@ test("R0 private current-ray geometry inputs are accepted without admitting arbi
   const inputs=Object.values(RAY_MATERIAL_INPUT).map(name=>({domain:"geometry",name}));
   assert.deepEqual(giUnsupportedHitInputs({inputs}),[]);
   assert.deepEqual(giUnsupportedHitInputs({inputs:[{domain:"view",name:"viewDirection"},{domain:"view",name:RAY_MATERIAL_INPUT.outgoing}]}),["view:viewDirection", "view:"+RAY_MATERIAL_INPUT.outgoing]);
+});
+
+test("material command tuple reuse: exact main/continuation, ranges, phase, feedback and lifecycle",async()=>{
+  const {device}=createMockDevice();
+  const accounting=new ResourceAccounting();
+  const lease={publication:{materialSlotCount:2},release(){}};
+  const capacity=128;
+  const mk=(slot)=>({slot,bindingSet:slot,material:makeMockRouteBindings(slot,{virtualTextures:slot===1}),materialConstants:new Float32Array(10),coverage:makeMockRouteBindings(slot,{coverage:true}),coverageConstants:new Float32Array(10),emissionBound:0});
+  const owner=await GiSceneMaterials.create(device,lease,[mk(0),mk(1)],capacity,1024*1024,accounting);
+  const buffer=(size)=>({size});
+  const hits=buffer(capacity*GI_SCENE_HIT_BYTES*2),other=buffer(hits.size),out=buffer(capacity*GI_SCENE_MATERIAL_BYTES*2),out2=buffer(out.size),feedback=buffer(4096),feedback2=buffer(4096);
+  const cmd=createMockCommand(device);
+  let creates=0;const actual=device.createBindGroup;device.createBindGroup=(...args)=>{creates++;return actual(...args);};
+  function shade(h=hits,o=out,f=feedback,count=capacity,hitOffset=0,outOffset=0,shared=undefined){
+    owner.encode(cmd,h,o,false,f,count,undefined,undefined,0,324,"GI",shared,hitOffset,outOffset);
+  }
+  shade();shade(other,out2);
+  const first=creates;
+  for(let n=0;n<16;n++){shade();shade(other,out2);}
+  assert.equal(creates,first,"alternating actual tuples must not thrash");
+  const shared=cmd.beginComputePass({label:"GI shared"});
+  shade(hits,out,feedback,capacity,0,0,shared);
+  // Same evaluator/classify tuples; only shared-mode clear group is newly used.
+  assert.equal(creates,first+1);
+  shade(hits,out,feedback2);
+  const changedFeedback=creates;
+  assert.equal(changedFeedback,first+2,"only actual VT group changes");
+  shade(hits,out,feedback2,capacity,capacity*GI_SCENE_HIT_BYTES,capacity*GI_SCENE_MATERIAL_BYTES);
+  assert.ok(creates>changedFeedback,"actual new binding offsets may not alias");
+  shade(hits,out,feedback2,capacity/2);
+  owner.encode(cmd,hits,out,true,undefined,capacity);
+  const receipt=owner.lastBindGroupReceipt.primary;
+  assert.equal(receipt.creationCount,creates);
+  assert.ok(receipt.requestCount>receipt.creationCount*4);
+  assert.equal(receipt.coverageCalls,1);
+  assert.equal(receipt.sharedPassCalls,1);
+  assert.equal(receipt.evictionCount,0);
+  cmd.complete();
+  assert.equal(owner.lastBindGroupReceipt.primary.status,"submitted");
+  assert.equal(owner.lastBindGroupReceipt.primary.retainedEntries,0);
+  const next=createMockCommand(device);const before=creates;
+  owner.encode(next,hits,out,false,feedback,capacity);
+  assert.ok(creates>before,"next command must not retain previous command groups");
+  next.abort();
+  assert.equal(owner.lastBindGroupReceipt.primary.status,"aborted");
+  assert.equal(owner.lastBindGroupReceipt.primary.retainedEntries,0);
+  await owner.retire();
 });

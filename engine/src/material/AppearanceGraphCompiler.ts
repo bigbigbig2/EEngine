@@ -96,11 +96,22 @@ export function appearanceCoatIsAbsent(
   graph: CompiledAppearanceGraph,
   parameter?: (name: string) => number | undefined
 ): boolean {
-  const output = graph.outputs.coatWeight;
+  return appearanceFieldEquals(graph,"coatWeight",[0],parameter);
+}
+
+/** Exact singleton proof over a frozen source field; an absent field accepts
+ * its declared neutral default supplied by the caller. */
+export function appearanceFieldEquals(
+  graph:CompiledAppearanceGraph,
+  field:string,
+  expected:readonly number[],
+  parameter?:(name:string,channel:number)=>number|undefined
+):boolean {
+  const output = graph.outputs[field];
   if (output === undefined) {
     return true;
   }
-  if (output.length !== 1) {
+  if (output.length !== expected.length) {
     return false;
   }
   const known = new Map<number, number | undefined>();
@@ -113,7 +124,7 @@ export function appearanceCoatIsAbsent(
     if (instruction.kind === "constant") {
       value = instruction.value;
     } else if (instruction.kind === "parameter" && parameter) {
-      value = parameter(instruction.parameter!) ?? instruction.value;
+      value = parameter(instruction.parameter!,instruction.channel??0) ?? instruction.value;
     } else if (instruction.range?.low === 0 && instruction.range.high === 0) {
       value = 0;
     } else if (instruction.kind === "operation") {
@@ -136,7 +147,7 @@ export function appearanceCoatIsAbsent(
     known.set(slot, value);
     return value;
   };
-  return evaluate(output[0]!) === 0;
+  return output.every((id,i)=>evaluate(id)===expected[i]);
 }
 
 export interface CompiledAppearanceProductRead {

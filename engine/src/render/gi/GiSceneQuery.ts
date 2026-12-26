@@ -1,9 +1,21 @@
+import {packedSolidRanges,certifyPackedSolidShell,type PackedSolidCertificate,type PackedSolidSource} from "./SecondaryPackedSolidCertificate.js";
+import {GEOMETRY_QUERY_CLUSTER_BYTES,GEOMETRY_QUERY_GROUP_BYTES,geometryQueryClusterGroup,geometryQueryIndex} from "../../assets/geometry-product/GeometryQueryProduct.js";
+import {GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES,GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES} from "../../gpu/GeometryQueryDirectory.js";
+import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
+import { sameGlobalWindSnapshot,GlobalWindPublicationPendingError,type GlobalWindBindings,type GlobalWindField } from "../foliage/GlobalWindField.js";
+import type { FoliageWindSnapshot } from "../foliage/WindState.js";
 import { authoredMaterialProfileForOptics, AUTHORED_MATERIAL_PROFILE_WORDS } from "../../gpu/GpuAuthoredMaterialProfile.js";
-import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { worldWpoAuxPlan,worldWpoAssetMembership,type WorldWpoAuxPlan } from "../../gpu/WorldWpoAuxAbi.js";
+import { worldWpoAuxBuildWgsl } from "../../shaders/gi/gi_world_wpo.js";
+import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
+import { GeometryQueryInstanceSnapshot, type GeometryQueryInstanceDelta } from "../../gpu/GeometryQueryInstanceSnapshot.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import type { GPUCommandContext, StagingSlice } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
   PipelineCompilationPriority,
-  PipelineCompilationQueue
+  PipelineCompilationQueue,
+  lazyPipelineShaderModule
 } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryResidency.js";
@@ -34,6 +46,7 @@ import {
   GI_CWBVH8_WORKGROUP,
   giCwbvh8BuildTrianglesWgsl,
   giCwbvh8ResolveAttributesWgsl,
+  giCwbvh8ShadowTraceWgsl,
   giCwbvh8TraceWgsl
 } from "../../shaders/gi/gi_cwbvh8.js";
 import {
@@ -47,12 +60,17 @@ import {
   GI_SCENE_HIT_BYTES,
   GI_SCENE_INSTANCE_LIMIT,
   GI_SCENE_RAY_BYTES,
-  GI_SCENE_TOP_LEVEL_WGSL
+  GI_SCENE_TOP_LEVEL_WGSL,
+  GI_TOP_STABLE_REFIT_WGSL,
+  GI_TOP_INVERSE_LEAF_WGSL,
+  GI_TOP_SPARSE_REFIT_WGSL
 } from "../../shaders/gi/gi_scene_query.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiInlineShadowAlphaBatch } from "./GiInlineShadowAlphaBatch.js";
 import type { ActiveCoverageMaterials } from "../WorldSceneQuery.js";
-import { giSceneIndex, type GiSceneCwbvh8Index } from "./GiSceneIndex.js";
+import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
+import { GpuGeometryDemandReadbackRingV1 } from "../../gpu/GeometryDemandReadbackRing.js";
+import { giSceneIndex, giScenePackedTraversalStackCertificate, GI_SCENE_MISSING_FEEDBACK_WORDS, type GiMissingSubtreeRequest, type GiSceneCwbvh8Index, type GiSceneTraversalStackCertificate } from "./GiSceneIndex.js";
 
 export interface GiSceneQuerySource {
   readonly sourceSnapshot: GPUBuffer;
@@ -60,6 +78,9 @@ export interface GiSceneQuerySource {
   readonly records: GPUBuffer;
   readonly bounds: GPUBuffer;
   readonly physicalSlots?: Uint32Array;
+  readonly geometryKeys?: Uint32Array;
+  readonly instanceFlags?: Uint32Array;
+  readonly onMissingFeedback?:(requests:readonly GiMissingSubtreeRequest[])=>void;
   readonly ensureTransformsEncoded?: (command: GPUCommandContext) => void;
 }
 
@@ -127,6 +148,7 @@ interface BankPipelines {
   readonly buildTriangles: GPUComputePipeline | null;
   readonly traceUncached: TracePipelinePair | null;
   readonly resolveAttributes: GPUComputePipeline | null;
+  readonly resolveSourceHeightAttributes: GPUComputePipeline | null;
 }
 
 interface ShadowPipelines {
@@ -134,7 +156,56 @@ interface ShadowPipelines {
   readonly full: GPUComputePipeline;
 }
 
+const wpoPipelines=new WeakMap<GPUDevice,Map<number,Promise<GPUComputePipeline>>>();
+function compileWpoAux(device:GPUDevice,banks:number):Promise<GPUComputePipeline>{
+  let map=wpoPipelines.get(device);if(map===undefined){map=new Map();wpoPipelines.set(device,map);}
+  let pending=map.get(banks);
+  if(pending===undefined){
+    const module=lazyPipelineShaderModule(device,()=>({label:"World exact WPO auxiliary",code:worldWpoAuxBuildWgsl(banks)}));
+    pending=PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({
+      label:"World exact WPO auxiliary",layout:"auto",compute:{module:module(),entryPoint:"build_world_wpo_aux"}
+    }),"World exact WPO auxiliary");
+    map.set(banks,pending);
+    void pending.catch(()=>map!.delete(banks));
+  }
+  return pending;
+}
+
 const refitPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+const partialRefitPipelineCache = new WeakMap<GPUDevice,Promise<GPUComputePipeline>>();
+const stableRefitSmall = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+const stableRefitLarge = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+
+function compileStableRefit(device:GPUDevice, large:boolean): Promise<GPUComputePipeline> {
+  const cache=large?stableRefitLarge:stableRefitSmall;
+  let pending=cache.get(device);
+  if (pending===undefined) {
+    const module=lazyPipelineShaderModule(device,()=>({label:"GI stable topology refit",code:GI_TOP_STABLE_REFIT_WGSL}));
+    pending=PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({
+      label:"GI stable topology refit",layout:"auto",compute:{module:module(),entryPoint:large?"stable_leaves":"stable_small"}
+    }),"GI stable topology refit");
+    cache.set(device,pending);
+    void pending.catch(()=>cache.delete(device));
+  }
+  return pending;
+}
+
+interface SparseTopPipelines {readonly inverse:GPUComputePipeline;readonly refit:GPUComputePipeline}
+const sparseTopPipelines=new WeakMap<GPUDevice,Promise<SparseTopPipelines>>();
+function compileSparseTop(device:GPUDevice):Promise<SparseTopPipelines>{
+  let pending=sparseTopPipelines.get(device);
+  if(pending===undefined){
+    const compile=(code:string,entryPoint:string,label:string)=>PipelineCompilationQueue.forDevice(device).run(
+      ()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code}),entryPoint}}),label);
+    pending=Promise.all([
+      compile(GI_TOP_INVERSE_LEAF_WGSL,"main","GI top inverse leaf order"),
+      compile(GI_TOP_SPARSE_REFIT_WGSL,"sparse_refit","GI sparse top refit")
+    ]).then(([inverse,refit])=>({inverse,refit}));
+    sparseTopPipelines.set(device,pending);
+    void pending.catch(()=>sparseTopPipelines.delete(device));
+  }
+  return pending;
+}
 const fastTopPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 const lbvhPipelinesCache = new WeakMap<GPUDevice, Promise<LbvhPipelines>>();
 const cachedTracePipelineCache = new WeakMap<GPUDevice, Map<number, Promise<TracePipelinePair | null>>>();
@@ -143,13 +214,15 @@ const sortedTraceResolvedCache = new WeakMap<GPUDevice, Map<number, SortedTraceP
 const buildTrianglesCache = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline>>>();
 const traceUncachedCache = new WeakMap<GPUDevice, Map<string, Promise<TracePipelinePair | null>>>();
 const resolveAttributesCache = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline | null>>>();
-const shadowPipelineCache = new WeakMap<GPUDevice, Promise<ShadowPipelines>>();
+const shadowPipelineCache = new WeakMap<GPUDevice,Map<number,Promise<ShadowPipelines>>>();
 
 function compileRefitPipeline(
   device: GPUDevice,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,
+  partial=false
 ): Promise<GPUComputePipeline> {
-  let pending = refitPipelineCache.get(device);
+  const cache=partial?partialRefitPipelineCache:refitPipelineCache;
+  let pending = cache.get(device);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
     pending = compile.run(
@@ -158,16 +231,16 @@ function compileRefitPipeline(
           label: "GI Merged-CWBVH-8 refit & quantize",
           layout: "auto",
           compute: {
-            module: device.createShaderModule({ code: GI_CWBVH8_REFIT_QUANTIZE_WGSL }),
+            module: device.createShaderModule({ code: giMissingLeafFeedbackWgsl(GI_CWBVH8_REFIT_QUANTIZE_WGSL,partial) }),
             entryPoint: "gi_cwbvh8_refit_quantize"
           }
         }),
       "GI Merged-CWBVH-8 refit & quantize",
       priority
     );
-    refitPipelineCache.set(device, pending);
+    cache.set(device, pending);
     void pending.catch(() => {
-      refitPipelineCache.delete(device);
+      cache.delete(device);
     });
   }
   return pending;
@@ -275,7 +348,7 @@ function compileLbvhPipelines(
 function compileCachedTracePipeline(
   device: GPUDevice,
   priority = PipelineCompilationPriority.Normal,
-  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH
+  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH,partial=false,withWpo=false,solidSpawn=false
 ): Promise<TracePipelinePair | null> {
   if (device.limits.maxStorageBuffersPerShaderStage < 13) {
     return Promise.resolve(null);
@@ -286,20 +359,21 @@ function compileCachedTracePipeline(
     byDepth = new Map();
     cachedTracePipelineCache.set(device, byDepth);
   }
-  let pending = byDepth.get(stackDepth);
+  const key=stackDepth+(partial?128:0)+(withWpo?256:0)+(solidSpawn?512:0);
+  let pending = byDepth.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const suffix = stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`;
-    const module = device.createShaderModule({
+    const suffix = (stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`)+(solidSpawn?" solid-spawn":"");
+    const module = lazyPipelineShaderModule(device,()=>({
       label: `GI Merged-CWBVH-8 trace (cached${suffix})`,
-      code: giCwbvh8TraceWgsl(true, 1, false, stackDepth, multiWave)
-    });
+      code: giMissingLeafFeedbackWgsl(giCwbvh8TraceWgsl(true, 1, false, stackDepth, multiWave,withWpo,solidSpawn),partial)
+    }));
     const wave0Job = compile.run(
       () =>
         device.createComputePipelineAsync({
           label: `GI Merged-CWBVH-8 trace (cached 36 B${suffix})`,
           layout: "auto",
-          compute: { module, entryPoint: "gi_cwbvh8_trace" }
+          compute: { module:module(), entryPoint: "gi_cwbvh8_trace" }
         }),
       `GI Merged-CWBVH-8 trace (cached 36 B${suffix})`,
       priority
@@ -310,7 +384,7 @@ function compileCachedTracePipeline(
             device.createComputePipelineAsync({
               label: `GI Merged-CWBVH-8 trace continue (cached 36 B${suffix})`,
               layout: "auto",
-              compute: { module, entryPoint: "gi_cwbvh8_trace_continue" }
+              compute: { module:module(), entryPoint: "gi_cwbvh8_trace_continue" }
             }),
           `GI Merged-CWBVH-8 trace continue (cached 36 B${suffix})`,
           priority
@@ -321,10 +395,10 @@ function compileCachedTracePipeline(
       cont,
       multiWave
     }));
-    byDepth.set(stackDepth, pending);
+    byDepth.set(key, pending);
     const mapRef = byDepth;
     void pending.catch(() => {
-      mapRef.delete(stackDepth);
+      mapRef.delete(key);
     });
   }
   return pending;
@@ -333,7 +407,7 @@ function compileCachedTracePipeline(
 function compileSortedTracePipelines(
   device: GPUDevice,
   priority = PipelineCompilationPriority.Normal,
-  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH
+  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH,partial=false,withWpo=false
 ): Promise<SortedTracePipelines | null> {
   if (device.limits.maxStorageBuffersPerShaderStage < 14) {
     return Promise.resolve(null);
@@ -344,43 +418,44 @@ function compileSortedTracePipelines(
     byDepth = new Map();
     sortedTracePipelinesCache.set(device, byDepth);
   }
-  let pending = byDepth.get(stackDepth);
+  const key=stackDepth+(partial?128:0)+(withWpo?256:0);
+  let pending = byDepth.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const run = (descriptor: GPUComputePipelineDescriptor) =>
-      compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label, priority);
-    const sortModule = device.createShaderModule({
+    const run = (label:string,descriptor:()=>GPUComputePipelineDescriptor) =>
+      compile.run(() => device.createComputePipelineAsync(descriptor()), label, priority);
+    const sortModule = lazyPipelineShaderModule(device,()=>({
       label: "GI Merged-CWBVH-8 64-bin ray sort",
       code: GI_CWBVH8_SORT_RAYS_WGSL
-    });
+    }));
     const suffix = stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`;
     pending = Promise.all([
-      run({
+      run("GI CWBVH-8 sort hist",()=>({
         label: "GI CWBVH-8 sort hist",
         layout: "auto",
-        compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_hist" }
-      }),
-      run({
+        compute: { module: sortModule(), entryPoint: "gi_cwbvh8_sort_hist" }
+      })),
+      run("GI CWBVH-8 sort prefix",()=>({
         label: "GI CWBVH-8 sort prefix",
         layout: "auto",
-        compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_prefix" }
-      }),
-      run({
+        compute: { module: sortModule(), entryPoint: "gi_cwbvh8_sort_prefix" }
+      })),
+      run("GI CWBVH-8 sort scatter",()=>({
         label: "GI CWBVH-8 sort scatter",
         layout: "auto",
-        compute: { module: sortModule, entryPoint: "gi_cwbvh8_sort_scatter" }
-      }),
-      run({
+        compute: { module: sortModule(), entryPoint: "gi_cwbvh8_sort_scatter" }
+      })),
+      run(`GI Merged-CWBVH-8 trace (cached 36 B sorted${suffix})`,()=>({
         label: `GI Merged-CWBVH-8 trace (cached 36 B sorted${suffix})`,
         layout: "auto",
         compute: {
           module: device.createShaderModule({
             label: `GI Merged-CWBVH-8 trace (cached sorted${suffix})`,
-            code: giCwbvh8TraceWgsl(true, 1, true, stackDepth, multiWave)
+            code: giMissingLeafFeedbackWgsl(giCwbvh8TraceWgsl(true, 1, true, stackDepth, multiWave,withWpo),partial)
           }),
           entryPoint: "gi_cwbvh8_trace"
         }
-      })
+      }))
     ]).then(([hist, prefix, scatter, traceCachedSorted]): SortedTracePipelines => {
       const resolved: SortedTracePipelines = {
         sort: { hist, prefix, scatter },
@@ -392,13 +467,13 @@ function compileSortedTracePipelines(
         resMap = new Map();
         sortedTraceResolvedCache.set(device, resMap);
       }
-      resMap.set(stackDepth, resolved);
+      resMap.set(key, resolved);
       return resolved;
     });
-    byDepth.set(stackDepth, pending);
+    byDepth.set(key, pending);
     const mapRef = byDepth;
     void pending.catch(() => {
-      mapRef.delete(stackDepth);
+      mapRef.delete(key);
     });
   }
   return pending;
@@ -407,14 +482,15 @@ function compileSortedTracePipelines(
 function compileBuildTrianglesPipeline(
   device: GPUDevice,
   bankCount: number,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,partial=false
 ): Promise<GPUComputePipeline> {
   let map = buildTrianglesCache.get(device);
   if (!map) {
     map = new Map();
     buildTrianglesCache.set(device, map);
   }
-  let pending = map.get(bankCount);
+  const key=bankCount+(partial?128:0);
+  let pending = map.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
     const label = `GI CWBVH-8 build 36 B triangles (${bankCount}b)`;
@@ -424,16 +500,16 @@ function compileBuildTrianglesPipeline(
           label,
           layout: "auto",
           compute: {
-            module: device.createShaderModule({ code: giCwbvh8BuildTrianglesWgsl(bankCount) }),
+            module: device.createShaderModule({ code: giMissingLeafFeedbackWgsl(giCwbvh8BuildTrianglesWgsl(bankCount),partial) }),
             entryPoint: "gi_cwbvh8_build_triangles"
           }
         }),
       label,
       priority
     );
-    map.set(bankCount, pending);
+    map.set(key, pending);
     void pending.catch(() => {
-      map!.delete(bankCount);
+      map!.delete(key);
     });
   }
   return pending;
@@ -443,7 +519,7 @@ function compileUncachedTracePipeline(
   device: GPUDevice,
   bankCount: number,
   priority = PipelineCompilationPriority.Normal,
-  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH
+  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH,partial=false,withWpo=false,solidSpawn=false
 ): Promise<TracePipelinePair | null> {
   if (device.limits.maxStorageBuffersPerShaderStage < 11 + bankCount) {
     return Promise.resolve(null);
@@ -454,22 +530,22 @@ function compileUncachedTracePipeline(
     map = new Map();
     traceUncachedCache.set(device, map);
   }
-  const key = `${bankCount}:${stackDepth}`;
+  const key = `${bankCount}:${stackDepth}:${partial}:${withWpo}:${solidSpawn}`;
   let pending = map.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const suffix = stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`;
+    const suffix = (stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`)+(solidSpawn?" solid-spawn":"");
     const label = `GI Merged-CWBVH-8 trace uncached (${bankCount}b${suffix})`;
-    const module = device.createShaderModule({
+    const module = lazyPipelineShaderModule(device,()=>({
       label,
-      code: giCwbvh8TraceWgsl(false, bankCount, false, stackDepth, multiWave)
-    });
+      code: giMissingLeafFeedbackWgsl(giCwbvh8TraceWgsl(false, bankCount, false, stackDepth, multiWave,withWpo,solidSpawn),partial)
+    }));
     const wave0Job = compile.run(
       () =>
         device.createComputePipelineAsync({
           label,
           layout: "auto",
-          compute: { module, entryPoint: "gi_cwbvh8_trace" }
+          compute: { module:module(), entryPoint: "gi_cwbvh8_trace" }
         }),
       label,
       priority
@@ -480,7 +556,7 @@ function compileUncachedTracePipeline(
             device.createComputePipelineAsync({
               label: `GI Merged-CWBVH-8 trace continue uncached (${bankCount}b${suffix})`,
               layout: "auto",
-              compute: { module, entryPoint: "gi_cwbvh8_trace_continue" }
+              compute: { module:module(), entryPoint: "gi_cwbvh8_trace_continue" }
             }),
           `GI Merged-CWBVH-8 trace continue uncached (${bankCount}b${suffix})`,
           priority
@@ -503,9 +579,9 @@ function compileUncachedTracePipeline(
 function compileResolveAttributesPipeline(
   device: GPUDevice,
   bankCount: number,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,withWpo=false,sourceHeightContext=false,rasterOwnerReplay=false
 ): Promise<GPUComputePipeline | null> {
-  if (device.limits.maxStorageBuffersPerShaderStage < 4 + bankCount) {
+  if (device.limits.maxStorageBuffersPerShaderStage < 4 + bankCount + (withWpo?1:0)+(rasterOwnerReplay?2:0)) {
     return Promise.resolve(null);
   }
   let map = resolveAttributesCache.get(device);
@@ -513,26 +589,27 @@ function compileResolveAttributesPipeline(
     map = new Map();
     resolveAttributesCache.set(device, map);
   }
-  let pending = map.get(bankCount);
+  const key=bankCount+(withWpo?256:0)+(sourceHeightContext?512:0)+(rasterOwnerReplay?1024:0);
+  let pending = map.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const label = `GI CWBVH-8 post-hit resolve attributes (${bankCount}b)`;
+    const label = `GI CWBVH-8 post-hit ${rasterOwnerReplay?"raster-owned seam":"resolve attributes"} (${bankCount}b)`;
     pending = compile.run(
       () =>
         device.createComputePipelineAsync({
           label,
           layout: "auto",
           compute: {
-            module: device.createShaderModule({ code: giCwbvh8ResolveAttributesWgsl(bankCount) }),
+            module: device.createShaderModule({ code: giCwbvh8ResolveAttributesWgsl(bankCount,undefined,withWpo,sourceHeightContext,rasterOwnerReplay) }),
             entryPoint: "gi_cwbvh8_resolve_attributes"
           }
         }),
       label,
       priority
     );
-    map.set(bankCount, pending);
+    map.set(key, pending);
     void pending.catch(() => {
-      map!.delete(bankCount);
+      map!.delete(key);
     });
   }
   return pending;
@@ -547,63 +624,69 @@ function compileQueryPipelines(
     readonly needTrace?: boolean;
     readonly priority?: PipelineCompilationPriority;
     readonly stackDepth?: number;
+    readonly partial?:boolean;
+    readonly withWpo?:boolean;
+    readonly withSourceHeight?:boolean;
   }>
 ): Promise<readonly [BaseQueryPipelines, BankPipelines]> {
   const priority = options.priority ?? PipelineCompilationPriority.Normal;
   const needTrace = options.needTrace !== false;
   const stackDepth = options.stackDepth ?? GI_CWBVH8_LDS_STACK_DEPTH;
   return Promise.all([
-    compileRefitPipeline(device, priority),
+    compileRefitPipeline(device, priority,options.partial),
     options.useLbvh ? Promise.resolve(null) : compileFastTopPipeline(device, priority),
     options.useLbvh ? compileLbvhPipelines(device, priority) : Promise.resolve(null),
-    options.canCache && needTrace ? compileCachedTracePipeline(device, priority, stackDepth) : Promise.resolve(null),
-    options.canCache ? compileBuildTrianglesPipeline(device, bankCount, priority) : Promise.resolve(null),
+    options.canCache && needTrace ? compileCachedTracePipeline(device, priority, stackDepth,options.partial,options.withWpo) : Promise.resolve(null),
+    options.canCache ? compileBuildTrianglesPipeline(device, bankCount, priority,options.partial) : Promise.resolve(null),
     !options.canCache && needTrace
-      ? compileUncachedTracePipeline(device, bankCount, priority, stackDepth)
+      ? compileUncachedTracePipeline(device, bankCount, priority, stackDepth,options.partial,options.withWpo)
       : Promise.resolve(null),
-    compileResolveAttributesPipeline(device, bankCount, priority)
-  ]).then(([refitCwbvh8, buildTop, lbvh, traceCached, buildTriangles, traceUncached, resolveAttributes]) => [
+    compileResolveAttributesPipeline(device, bankCount, priority,options.withWpo),
+    options.withSourceHeight ? compileResolveAttributesPipeline(device,bankCount,priority,options.withWpo,true) : Promise.resolve(null)
+  ]).then(([refitCwbvh8, buildTop, lbvh, traceCached, buildTriangles, traceUncached, resolveAttributes, resolveSourceHeightAttributes]) => [
     { refitCwbvh8, buildTop, lbvh, traceCached },
-    { buildTriangles, traceUncached, resolveAttributes }
+    { buildTriangles, traceUncached, resolveAttributes, resolveSourceHeightAttributes }
   ] as const);
 }
 
 function compileShadowPipelines(
   device: GPUDevice,
-  priority = PipelineCompilationPriority.Normal
+  priority = PipelineCompilationPriority.Normal,partial=false,withWpo=false
 ): Promise<ShadowPipelines> {
-  let pending = shadowPipelineCache.get(device);
+  let cache=shadowPipelineCache.get(device);if(cache===undefined){cache=new Map();shadowPipelineCache.set(device,cache);}
+  const key=Number(partial)+2*Number(withWpo);
+  let pending = cache.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const run = (descriptor: GPUComputePipelineDescriptor) =>
-      compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label, priority);
+    const run = (label:string,descriptor:()=>GPUComputePipelineDescriptor) =>
+      compile.run(() => device.createComputePipelineAsync(descriptor()), label, priority);
     pending = Promise.all([
-      run({
+      run("GI Merged-CWBVH-8 shadow trace (opaque + SW-OMM)",()=>({
         label: "GI Merged-CWBVH-8 shadow trace (opaque + SW-OMM)",
         layout: "auto",
         compute: {
           module: device.createShaderModule({
             label: "GI Merged-CWBVH-8 shadow trace (opaque-omm)",
-            code: GI_CWBVH8_SHADOW_OPAQUE_OMM_WGSL
+            code: giMissingLeafFeedbackWgsl(withWpo?giCwbvh8ShadowTraceWgsl(false,true):GI_CWBVH8_SHADOW_OPAQUE_OMM_WGSL,partial)
           }),
           entryPoint: "gi_cwbvh8_shadow_trace"
         }
-      }),
-      run({
+      })),
+      run("GI Merged-CWBVH-8 dual-mode shadow trace (SW-OMM + glass tint)",()=>({
         label: "GI Merged-CWBVH-8 dual-mode shadow trace (SW-OMM + glass tint)",
         layout: "auto",
         compute: {
           module: device.createShaderModule({
             label: "GI Merged-CWBVH-8 shadow trace (full)",
-            code: GI_CWBVH8_SHADOW_TRACE_WGSL
+            code: giMissingLeafFeedbackWgsl(withWpo?giCwbvh8ShadowTraceWgsl(true,true):GI_CWBVH8_SHADOW_TRACE_WGSL,partial)
           }),
           entryPoint: "gi_cwbvh8_shadow_trace"
         }
-      })
+      }))
     ]).then(([opaqueOmm, full]): ShadowPipelines => ({ opaqueOmm, full }));
-    shadowPipelineCache.set(device, pending);
+    cache.set(key, pending);
     void pending.catch(() => {
-      shadowPipelineCache.delete(device);
+      cache!.delete(key);
     });
   }
   return pending;
@@ -615,7 +698,9 @@ interface CoreMetaSnapshot {
   readonly arena: GPUBuffer;
   readonly offsets: Uint32Array;
   readonly layoutBytes:number;
+
   readonly staticSources:readonly GPUBuffer[];
+  readonly authoredIndex:number;
   dynamicSources:readonly GPUBuffer[];
   readonly configs: Map<boolean, GPUBuffer>;
   readonly shadowGroups: Map<GPUBindGroupLayout, Map<boolean, GPUBindGroup>>;
@@ -656,6 +741,8 @@ export class GiSceneQuery extends GiGpuOwner {
     this.inlineAlphaMaterials.set(command, coverage);
   }
 
+  /** Optional exact capture receipt only, no ordinary readback or allocation. */
+  diagnosticInlineAlphaResolution?: (command:GPUCommandContext,reason:string,wantedLanes:number)=>void;
   resolveInlineShadowAlpha(command: GPUCommandContext, wantedLanes: number): {
     readonly batch: GiInlineShadowAlphaBatch;
     readonly coverage: ActiveCoverageMaterials;
@@ -663,12 +750,21 @@ export class GiSceneQuery extends GiGpuOwner {
   } | null {
     const coverage = this.inlineAlphaMaterials.get(command);
     const provider = this.inlineAlphaProviders.get(command);
-    if (coverage === undefined || provider === undefined || command.closed || !this.leasesValid ||
-      !coverage.materials.valid || !coverage.materials.lease.isCurrent(command)) return null;
+    const pending=(reason:string)=>{this.diagnosticInlineAlphaResolution?.(command,reason,wantedLanes);return null;};
+    if (coverage === undefined) return pending("current coverage not registered");
+    if (provider === undefined) return pending("current alpha provider not registered");
+    if (command.closed) return pending("command closed");
+    if (!this.leasesValid) return pending("query leases invalid");
+    if (!coverage.materials.valid) return pending("coverage materials invalid");
+    if (!coverage.materials.lease.isCurrent(command)) return pending("coverage material lease not current");
     const batch = provider(wantedLanes);
-    if (batch === null || !batch.valid || batch.capacity > coverage.materials.capacity) return null;
+    if (batch === null) return pending("provider has no admitted current alpha batch");
+    if (!batch.valid) return pending("alpha batch invalid");
+    if (batch.capacity > coverage.materials.capacity) return pending("coverage capacity smaller than alpha batch");
     const feedback = coverage.acquireVtQueryFeedback(command);
-    if ((coverage.materials.coverageVirtual && feedback === undefined) || !batch.prepare(command,this)) return null;
+    if (coverage.materials.coverageVirtual && feedback === undefined) return pending("virtual coverage feedback unavailable");
+    if (!batch.prepare(command,this)) return pending("core8 exact alpha query preparation unavailable");
+    this.diagnosticInlineAlphaResolution?.(command,"admitted",wantedLanes);
     return { batch, coverage, feedback };
   }
 
@@ -693,6 +789,7 @@ export class GiSceneQuery extends GiGpuOwner {
   private coreMetaRevision = 0;
   private coreMetaCommand: GPUCommandContext | null = null;
   private readonly index: GiSceneCwbvh8Index;
+  private readonly packedSolidCertificates=new Map<string,PackedSolidCertificate|null|"pending">();
   private readonly domainBuffer: GPUBuffer;
   private readonly leafCount: number;
   private readonly lbvhScratch: {
@@ -709,19 +806,181 @@ export class GiSceneQuery extends GiGpuOwner {
   private sortIndices: GPUBuffer | null = null;
   private sortUniform: GPUBuffer | null = null;
   private shadowPipelines: ShadowPipelines | null = null;
-  private readonly attrBindGroupCache: {
-    readonly rays: GPUBuffer;
-    readonly hits: GPUBuffer;
-    readonly rayOffset: number;
-    readonly raySize: number;
-    readonly hitOffset: number;
-    readonly hitSize: number;
-    readonly group: GPUBindGroup;
-  }[] = [];
+  /** Bind only the actual current pipeline layout and resource ranges. Native
+   * groups are immutable; an encoded command retains its own references. This
+   * bounded cache owns no GPU buffers and releases every group at submission,
+   * abort or failure, never carrying a stale geometry/wind binding to another
+   * command. Layout wrappers alone are weakly keyed by immutable pipeline. */
+  private readonly exactLayoutCache=new WeakMap<GPUComputePipeline,Map<number,GPUBindGroupLayout>>();
+  private readonly exactBindObjectIds=new WeakMap<object,number>();
+  private exactBindNextObjectId=1;
+  private readonly exactBindCommands=new WeakMap<GPUCommandContext,{
+    groups:Map<string,GPUBindGroup>;
+    staging:Map<string,StagingSlice>;
+    evidence:{commandId:number;requests:number;creations:number;evictions:number;peakEntries:number;
+      queryRequests:number;queryCreations:number;attributeRequests:number;attributeCreations:number;seamRequests:number;seamCreations:number;
+      stagingRequests:number;stagingUploads:number;stagingBytesUploaded:number;stagingCopies:number;stagingCopyBytes:number;stagingPeakEntries:number};
+  }>();
+  private exactBindLastEvidence: {commandId:number;requests:number;creations:number;evictions:number;peakEntries:number;
+    queryRequests:number;queryCreations:number;attributeRequests:number;attributeCreations:number;seamRequests:number;seamCreations:number;
+      stagingRequests:number;stagingUploads:number;stagingBytesUploaded:number;stagingCopies:number;stagingCopyBytes:number;stagingPeakEntries:number}|null=null;
+  get lastExactQueryBindingEvidence():Readonly<NonNullable<typeof this.exactBindLastEvidence>>|null{return this.exactBindLastEvidence;}
+  private exactBindId(value:object):number{
+    let id=this.exactBindObjectIds.get(value);
+    if(id===undefined){id=this.exactBindNextObjectId++;this.exactBindObjectIds.set(value,id);}
+    return id;
+  }
+  private exactQueryCommandState(command:GPUCommandContext){
+    let state=this.exactBindCommands.get(command);
+    if(state===undefined){
+      state={groups:new Map(),staging:new Map(),evidence:{commandId:command.id,requests:0,creations:0,evictions:0,peakEntries:0,
+        queryRequests:0,queryCreations:0,attributeRequests:0,attributeCreations:0,seamRequests:0,seamCreations:0,
+        stagingRequests:0,stagingUploads:0,stagingBytesUploaded:0,stagingCopies:0,stagingCopyBytes:0,stagingPeakEntries:0}};
+      this.exactBindCommands.set(command,state);
+      const groups=state.groups,staging=state.staging,release=()=>{groups.clear();staging.clear();this.exactBindCommands.delete(command);};
+      command.observeSubmission({submitted:release,aborted:release,failed:release});
+    }
+    this.exactBindLastEvidence=state.evidence;
+    return state;
+  }
+  /** Only immutable uint32 initialization uploads are shared. Every logical
+   * query still performs its ordered GPU reset copies before consumption.
+   * Exact bytes encode the true count, offsets, epoch, wave capacity, flags;
+   * no queue-write to a previously referenced slice, no cross-command reuse. */
+  private exactQueryResetStaging(command:GPUCommandContext,words:Uint32Array,reuse:boolean,copies=1):StagingSlice{
+    const state=this.exactQueryCommandState(command),e=state.evidence;
+    e.stagingRequests++;e.stagingCopies+=copies;e.stagingCopyBytes+=words.byteLength*copies;
+    if(!reuse){
+      e.stagingUploads++;e.stagingBytesUploaded+=words.byteLength;
+      return command.allocateStagingSlice(words);
+    }
+    const key=words.length+":"+words.join(",");
+    const existing=state.staging.get(key);
+    if(existing!==undefined)return existing;
+    // These copies only require WebGPU's 4-byte alignment, not dynamic uniform
+    // alignment. A 64KiB hint prevents one native heap per tiny header.
+    const slice=command.allocateStagingSlice(words,4,64*1024);
+    e.stagingUploads++;e.stagingBytesUploaded+=words.byteLength;
+    if(state.staging.size>=128)state.staging.delete(state.staging.keys().next().value!);
+    state.staging.set(key,slice);e.stagingPeakEntries=Math.max(e.stagingPeakEntries,state.staging.size);
+    return slice;
+  }
+  private exactQueryBindGroup(command:GPUCommandContext,pipeline:GPUComputePipeline,index:number,
+    entries:readonly GPUBindGroupEntry[],route:"query"|"attribute"|"seam"="query"):GPUBindGroup{
+    const state=this.exactQueryCommandState(command);
+    let layouts=this.exactLayoutCache.get(pipeline);
+    if(layouts===undefined){layouts=new Map();this.exactLayoutCache.set(pipeline,layouts);}
+    let layout=layouts.get(index);
+    if(layout===undefined){layout=pipeline.getBindGroupLayout(index);layouts.set(index,layout);}
+    // Include exact pipeline identity, group index, binding number, actual
+    // resource object, buffer offset and explicit size. Omitted size stays
+    // distinct from an explicit range. Current WPO texture/uniform/sampler
+    // bindings and ordinary/source-height/raster-replay PSOs never collide.
+    let key=this.exactBindId(pipeline)+":"+index+":"+this.exactBindId(layout);
+    for(const {binding,resource} of entries){
+      key+="|"+binding+":";
+      if(typeof resource==="object"&&resource!==null&&"buffer" in resource){
+        key+="b"+this.exactBindId(resource.buffer)+":"+(resource.offset??0)+":"+(resource.size??"all");
+      }else key+="r"+this.exactBindId(resource);
+    }
+    const e=state.evidence,g=state.groups;
+    this.exactBindLastEvidence=e;e.requests++;
+    if(route==="query")e.queryRequests++;else if(route==="attribute")e.attributeRequests++;else e.seamRequests++;
+    const cached=g.get(key);
+    if(cached!==undefined){g.delete(key);g.set(key,cached);return cached;}
+    const group=this.device.createBindGroup({layout,entries});
+    e.creations++;if(route==="query")e.queryCreations++;else if(route==="attribute")e.attributeCreations++;else e.seamCreations++;
+    if(g.size>=128){g.delete(g.keys().next().value!);e.evictions++;}
+    g.set(key,group);e.peakEntries=Math.max(e.peakEntries,g.size);
+    return group;
+  }
   private buildCommand: GPUCommandContext | null = null;
   private topBuildCommand: GPUCommandContext | null = null;
   private built = false;
   private topDirty = true;
+  private stableRefitAllowed = false;
+  private stableRefitPipeline: GPUComputePipeline | null = null;
+  private stableRefitPending = false;
+  private stableRefitGroup: GPUBindGroup | null = null;
+  private stableRefitDone = false;
+  private sparseTopOrdinals:readonly number[]|null=null;
+  private sparseTopPending:Promise<SparseTopPipelines>|null=null;
+  private sparseTop:SparseTopPipelines|null=null;
+  private sparseTopDirty:GPUBuffer|null=null;
+  private sparseTopGroup:GPUBindGroup|null=null;
+  private inverseLeafGroup:GPUBindGroup|null=null;
+  private inverseLeafValid=false;
+  private sparseTopReceipt:{dirtyLeaves:number;ancestorUpperBound:number;inverseBuilt:boolean}|null=null;
+  /** Encoded actual sparse route witness, not a measured timing or unique-node count. */
+  get sparseTopRefitEvidence(){return this.sparseTopReceipt;}
+  private lastTopBuild:{commandId:number,kind:"sparse"|"refit"|"full",leafCount:number,dirtyLeaves:number}|null=null;
+  get lastTopBuildEvidence(){return this.lastTopBuild;}
+  /** Lazy compilation; ordinary static generations never request the extra PSOs. */
+  prepareSparseTopRefit():Promise<boolean>{
+    if(this.lbvhScratch===null||this.byteLength+132>this.maximumBytes&&this.sparseTopDirty===null)return Promise.resolve(false);
+    if(this.sparseTop!==null)return Promise.resolve(true);
+    this.sparseTopPending??=compileSparseTop(this.device);
+    return this.sparseTopPending.then(p=>{this.sparseTop=p;return true;},()=>{this.sparseTopPending=null;return false;});
+  }
+  private wpoScratch:GPUBuffer|null=null;
+  private wpoMembershipKey="";
+  private wpoMembershipMatches=true;
+  private wpoEncoded=false;
+  private wpoGroup:GPUBindGroup|null=null;
+  private wpoRows=0;
+  private wpoPipeline:GPUComputePipeline|null=null;
+  private wpoUnavailable=false;
+  private wpoTailOffsetWords=0;
+  private wpoTailWords=0;
+  private wpoInfo:GPUBuffer|null=null;
+  private currentWind:GlobalWindBindings|null=null;
+  private readonly commandWind=new WeakMap<GPUCommandContext,{owner:GlobalWindField;snapshot:FoliageWindSnapshot}>();
+  registerWind(command:GPUCommandContext,owner:GlobalWindField,snapshot:FoliageWindSnapshot):void{
+    if(!this.hasWindGeometry)return;
+    const wind=owner.bindings;
+    if(this.currentWind===null||this.currentWind.uniformBuffer!==wind.uniformBuffer||
+      this.currentWind.textureView!==wind.textureView||this.currentWind.sampler!==wind.sampler){
+      this.currentWind=wind;
+      for(const snapshot of this.coreMetaSnapshots){snapshot.shadowGroups.clear();snapshot.shadeGroups.clear();}
+    }
+    this.commandWind.set(command,{owner,snapshot});
+  }
+  windBindings(command:GPUCommandContext):GlobalWindBindings|undefined{
+    const expected=this.commandWind.get(command);
+    if(expected===undefined)return undefined;
+    const publication=expected.owner.publicationFor(command);
+    return publication!==null&&sameGlobalWindSnapshot(publication.snapshot,expected.snapshot)?publication.bindings:undefined;
+  }
+  private windEntries(command:GPUCommandContext,first:number):GPUBindGroupEntry[]{
+    if(!this.hasWindGeometry)return [];
+    const wind=this.windBindings(command);
+    if(wind===undefined)throw new GlobalWindPublicationPendingError("conflicting-snapshot");
+    return [{binding:first,resource:{buffer:wind.uniformBuffer}},
+      {binding:first+1,resource:wind.textureView},{binding:first+2,resource:wind.sampler}];
+  }
+  get wpoMembershipCurrent():boolean{return this.wpoMembershipMatches;}
+  get hasWindGeometry():boolean{return Boolean(this.wpoMembershipKey);}
+  get wpoAuxiliaryReady():boolean{return this.wpoMembershipMatches&&!this.wpoUnavailable&&(!this.hasWindGeometry||this.wpoEncoded);}
+  private missingFeedbackRing:GpuGeometryDemandReadbackRingV1|null=null;
+  private missingFeedbackSerial=0;
+  private missingFeedbackOverflow=0;
+  private missingFeedbackCount=0;
+  private readonly missingRequestByLeaf=new Map<number,GiMissingSubtreeRequest>();
+  private feedbackCommand:GPUCommandContext|null=null;
+  private readonly feedbackQualification=new WeakMap<GPUCommandContext,Promise<boolean>>();
+  private readonly feedbackResolvers=new Map<number,(qualified:boolean)=>void>();
+  /** Actual existing command feedback only. No extra copy/submit/map. A
+   * conservative intersected missing subtree invalidates full startup coverage. */
+  missingGeometryQualification(command:GPUCommandContext):Promise<boolean>{
+    if(!this.leasesValid||!this.valid)return Promise.resolve(false);
+    if(!this.hasMissingSubtrees)return Promise.resolve(true);
+    return this.feedbackQualification.get(command)??Promise.resolve(false);
+  }
+  get hasMissingSubtrees():boolean{return (this.index?.missingSubtreeCount??0)>0;}
+  get missingFeedbackEvidence(){return {subtrees:this.index.missingSubtreeCount,requests:this.missingFeedbackCount,overflow:this.missingFeedbackOverflow};}
+  private get feedbackBytes():number{return this.hasMissingSubtrees?GI_SCENE_MISSING_FEEDBACK_WORDS*4:0;}
+  override get byteLength():number{return super.byteLength+(this.missingFeedbackRing!=null?3*this.feedbackBytes:0);}
+  private metaDelta: {previousRevision:number; delta:GeometryQueryInstanceDelta; topChanged:boolean} | null = null;
   private readonly leaseAddressEpoch: number;
   private readonly stackDepth: number;
   private readonly maxWaves: number;
@@ -729,10 +988,128 @@ export class GiSceneQuery extends GiGpuOwner {
   private standaloneTraceCached: TracePipelinePair | null;
   private standaloneTraceUncached: TracePipelinePair | null;
   private standaloneTracePending: Promise<void> | null = null;
+  private solidSpawnTrace:TracePipelinePair|null=null;
+  private solidSpawnPending:Promise<void>|null=null;
+  get solidSpawnTraceReady():boolean{return this.solidSpawnTrace!==null;}
+  ensureSolidSpawnTrace(priority=PipelineCompilationPriority.Normal):Promise<void>{
+    if(!this.standaloneTraceSupported||this.solidSpawnTrace)return Promise.resolve();
+    if(this.solidSpawnPending)return this.solidSpawnPending;
+    const task=(this.triangleCache!==null?compileCachedTracePipeline(this.device,priority,this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry,true):compileUncachedTracePipeline(this.device,this.leases[0]?.banks.length??1,priority,this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry,true)).then(pipe=>{
+      if(pipe!==null){if(pipe.multiWave)this.ensureMinimumMultiWave();this.solidSpawnTrace=pipe;}
+    }).finally(()=>{if(this.solidSpawnPending===task)this.solidSpawnPending=null;});
+    this.solidSpawnPending=task;return task;
+  }
   private multiWaveLayout: QueryArenaLayout | null = null;
   private multiWaveArena: GPUBuffer | null = null;
   private multiWaveArgs: readonly [GPUBuffer, GPUBuffer] | null = null;
   private multiWaveUniforms: readonly GPUBuffer[] = [];
+  private sharedResetHeader:{arena:GPUBuffer;buffer:GPUBuffer}|null=null;
+  private sharedPrepared:{command:GPUCommandContext;count:number;layout:QueryArenaLayout|null;solidSpawn:boolean;certifiedWave:boolean}|null=null;
+  private sharedPassReceipt:{commandId:number;queries:number;resetDispatches:number}|null=null;
+  get lastSharedPassReceipt(){return this.sharedPassReceipt;}
+  /** Prepare producers and any arena growth before opening external compute pass. */
+  prepareSharedIndirect(command:GPUCommandContext,count:number,solidSpawn=false):boolean{
+    this.ensureTopLevelBuilt(command);
+    const pair=solidSpawn?this.solidSpawnTrace:(this.triangleCache!==null?this.standaloneTraceCached:this.standaloneTraceUncached);
+    if(!pair)return false;
+    let layout:QueryArenaLayout|null=null;
+    if(pair.multiWave){
+      const reserve=alignedAllocBytes(this.maxWaves*QUERY_HEADER_BYTES);
+      layout=this.ensureMultiWaveBuffers(command,count);
+      const arena=this.multiWaveArena!;
+      if(this.sharedResetHeader&&this.sharedResetHeader.arena!==arena){
+        this.retireQueryScratch([this.sharedResetHeader.buffer]);this.sharedResetHeader=null;
+      }
+      if(!this.sharedResetHeader){
+        if(this.byteLength+reserve>this.maximumBytes)return false;
+        const words=buildQueryHeaderInitWords(layout,{kind:QUERY_KIND.CLOSEST_HIT,layoutEpoch:this.leaseAddressEpoch,wave0Count:0,indirectWave0:true});
+        const buffer=this.allocate("CWBVH-8 immutable indirect header reset",words.byteLength,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+        this.device.queue.writeBuffer(buffer,0,words);
+        this.sharedResetHeader={arena,buffer};
+      }
+      this.observeQueryScratch(command,this.sharedResetHeader.buffer);
+    }
+    if(this.sharedPrepared?.command!==command){
+      const release=()=>{if(this.sharedPrepared?.command===command)this.sharedPrepared=null;};
+      command.observeSubmission({submitted:release,aborted:release,failed:release});
+    }
+    const certifiedWave=layout!==null&&this.prepareCertifiedQueryWave();
+    this.sharedPrepared={command,count,layout,solidSpawn,certifiedWave};
+    return true;
+  }
+  private retainedStackCertificate:GiSceneTraversalStackCertificate|null=null;
+  get queryStackTopologyCertificate(){return this.retainedStackCertificate;}
+  private certifiedWaveConfig:GPUBuffer|null=null;
+  private waveRouteEvidence:{commandId:number;queries:number;certifiedRequests:number;fullEnvelopeRequests:number;singlePipelineRequests:number;
+    wave0Dispatches:number;continuationDispatches:number;bound:number|null;stack:number;eligible:boolean}|null=null;
+  get lastQueryWaveRouteEvidence(){return this.waveRouteEvidence;}
+  private prepareCertifiedQueryWave():boolean{
+    const proof=this.retainedStackCertificate,layout=this.multiWaveLayout;
+    if(!proof||proof.maxEntries>this.stackDepth||this.leafCount>65536||!layout||layout.maxWaves<=1||
+      captureAmortizationOff("revert.transport-certified-query-wave"))return false;
+    if(this.certifiedWaveConfig===null){
+      if(this.byteLength+16>this.maximumBytes)return false;
+      const cfg=this.allocate("CWBVH-8 certified one-wave guard",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+      // Physical stack remains unchanged. If the impossible spill branch is
+      // reached, maxWaves=1 makes it fail closed to the original explicit
+      // Unknown instead of yielding to a continuation we did not dispatch.
+      this.device.queue.writeBuffer(cfg,0,Uint32Array.of(0,1,layout.spillWordOffset,0));
+      this.certifiedWaveConfig=cfg;
+    }
+    return true;
+  }
+  private readonly queryScratchUsers=new WeakMap<GPUBuffer,{commands:WeakSet<GPUCommandContext>;pending:Set<Promise<void>>}>();
+  private multiWaveArenaAllocations=0;
+  private multiWaveArenaRetirements=0;
+  private multiWaveEvidence:{commandId:number;requests:number;growths:number;reuses:number;requestedCont:number;requestedSpill:number;
+    admittedCont:number;admittedSpill:number;arenaBytes:number;arenaSerial:number;allocations:number;retirements:number;
+    budgetLimited:boolean;ownerBytes:number;ownerMaximumBytes:number}|null=null;
+  get lastMultiWaveArenaEvidence(){return this.multiWaveEvidence;}
+  // Observe this specific scratch allocation, not merely the query owner:
+  // an overlapping encoder may still reference an arena which was superseded.
+  private observeQueryScratch(command:GPUCommandContext,buffer:GPUBuffer):void{
+    let users=this.queryScratchUsers.get(buffer);
+    if(!users){users={commands:new WeakSet(),pending:new Set()};this.queryScratchUsers.set(buffer,users);}
+    if(users.commands.has(command))return;
+    users.commands.add(command);
+    const pending=users.pending;
+    const settled=command.gpuDone.catch(error=>{if(!command.isAborted)throw error;});
+    pending.add(settled);
+    void settled.then(()=>pending.delete(settled),()=>undefined);
+  }
+  private retireQueryScratch(buffers:readonly GPUBuffer[]):void{
+    for(const buffer of buffers){
+      const pending=this.queryScratchUsers.get(buffer)?.pending;
+      if(!pending||pending.size===0)this.releaseUnsubmitted([buffer]);
+      else this.releaseAfterFence([buffer],Promise.all([...pending]).then(()=>undefined));
+    }
+  }
+  /** A declared multi-wave route needs these fixed controls even if continuation
+   * capacity is zero. Reserve them inside the real owner budget, never as an
+   * unaccounted raw GPU allocation after a failed capacity negotiation. */
+  private ensureMinimumMultiWave():void{
+    if(this.multiWaveArena!==null)return;
+    const layout=computeQueryArenaLayout(0,0,this.maxWaves);
+    const total=alignedAllocBytes(layout.totalBytes)+2*alignedAllocBytes(layout.argsBankBytes)+16*this.maxWaves;
+    if(this.byteLength+total>this.maximumBytes)throw new RangeError("GI query minimum multi-wave protocol exceeds admitted owner bytes");
+    const created:GPUBuffer[]=[];
+    const alloc=(label:string,size:number,usage:number)=>{const b=this.allocate(label,size,usage);created.push(b);return b;};
+    try{
+      const arena=alloc("CWBVH-8 QueryHeader + continuation arena",layout.totalBytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC);
+      const argsUsage=GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_DST;
+      const args:[GPUBuffer,GPUBuffer]=[alloc("CWBVH-8 multi-wave indirect args A",layout.argsBankBytes,argsUsage),
+        alloc("CWBVH-8 multi-wave indirect args B",layout.argsBankBytes,argsUsage)];
+      const uniforms:GPUBuffer[]=[];
+      for(let w=0;w<this.maxWaves;w++){
+        const u=alloc(`CWBVH-8 wave ${w} cfg`,16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+        // spillWordOffset depends only on immutable maxWaves, not cont/spill capacity.
+        this.device.queue.writeBuffer(u,0,Uint32Array.of(w,this.maxWaves,layout.spillWordOffset,((w+1)>>>1)*4));
+        uniforms.push(u);
+      }
+      this.multiWaveArena=arena;this.multiWaveLayout=layout;this.multiWaveArgs=args;this.multiWaveUniforms=uniforms;this.multiWaveArenaAllocations++;
+    }catch(error){this.releaseUnsubmitted(created);throw error;}
+  }
+
 
   private constructor(
     device: GPUDevice,
@@ -748,10 +1125,15 @@ export class GiSceneQuery extends GiGpuOwner {
     readonly domain?: GiSceneQueryDomain,
     precomputedIndex?: GiSceneCwbvh8Index,
     accountingOwner = "WorldSceneQuery",
-    stackOptions?: GiSceneQueryStackOptions
+    stackOptions?: GiSceneQueryStackOptions,
+    wpoPipeline?:GPUComputePipeline,
+    wpoPlan?:WorldWpoAuxPlan,
+    wpoMembershipKey=""
   ) {
     super(device, accountingOwner, maximumBytes, accounting);
     this.stackOptions = stackOptions;
+    this.wpoPipeline=wpoPipeline??null;
+    this.wpoMembershipKey=wpoMembershipKey;
     this.stackDepth = Math.max(1, Math.min(64, Math.floor(stackOptions?.stackDepth ?? GI_CWBVH8_LDS_STACK_DEPTH)));
     this.maxWaves = Math.max(1, Math.min(16, Math.floor(stackOptions?.maxWaves ?? QUERY_MAX_WAVES_DEFAULT)));
     this.standaloneTraceCached = basePipelines.traceCached;
@@ -765,7 +1147,9 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     this.leaseAddressEpoch = addrHash;
     this.index = precomputedIndex ?? giSceneIndex(leases, maximumBytes, distance?.offsets, wide);
+    for(const request of this.index.missingRequests)this.missingRequestByLeaf.set(request.leafIndex,request);
     try {
+      if(this.standaloneTraceCached?.multiWave||this.standaloneTraceUncached?.multiWave)this.ensureMinimumMultiWave();
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
       const maximumBinding = device.limits.maxStorageBufferBindingSize;
       const outerNodeCount = this.index.cwbvh8NodeCount;
@@ -793,6 +1177,7 @@ export class GiSceneQuery extends GiGpuOwner {
         4096;
       const canSubdivide =
         cacheTriangles &&
+        this.index.missingSubtreeCount===0 &&
         outerLeafCount > 0 &&
         outerLeafCount <= device.limits.maxComputeWorkgroupsPerDimension &&
         outerNodeCount + extraSubNodes <= 0x00ffffff &&
@@ -810,7 +1195,7 @@ export class GiSceneQuery extends GiGpuOwner {
         Math.max(
           this.index.directoryBytes,
           nodeBufferBytes,
-          leafBufferBytes,
+          leafBufferBytes+this.feedbackBytes,
           this.index.assetWords.byteLength
         ) > maximumBinding
       ) {
@@ -818,12 +1203,14 @@ export class GiSceneQuery extends GiGpuOwner {
       }
       this.directories = this.allocate("retained directory heap", this.index.directoryBytes, storage);
       this.cwbvh8Nodes = this.allocate("Merged-CWBVH-8 nodes (80 B)", nodeBufferBytes, storage);
-      this.cwbvh8Leaves = this.allocate("Merged-CWBVH-8 leaves (16 B)", leafBufferBytes, storage);
+      this.cwbvh8Leaves = this.allocate("Merged-CWBVH-8 leaves (16 B)", leafBufferBytes+this.feedbackBytes,
+        storage|(this.feedbackBytes>0?GPUBufferUsage.COPY_SRC:0));
       const leafBounds = this.allocate(
         "CWBVH-8 refit leaf bounds",
         outerLeafCount * 32,
-        GPUBufferUsage.STORAGE
+        GPUBufferUsage.STORAGE | (this.index.missingLeafBounds!==null?GPUBufferUsage.COPY_DST:0)
       );
+      if(this.index.missingLeafBounds!==null)this.device.queue.writeBuffer(leafBounds,0,this.index.missingLeafBounds);
       const nodeBounds = this.allocate(
         "CWBVH-8 refit node bounds",
         outerNodeCount * 32,
@@ -843,7 +1230,7 @@ export class GiSceneQuery extends GiGpuOwner {
         instCwbvhBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      this.limits = this.allocate("query limits", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+      this.limits = this.allocate("query limits", this.hasWindGeometry?32:16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.domainBuffer = this.allocate("leased geometry domain", 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       device.queue.writeBuffer(
         this.domainBuffer,
@@ -961,14 +1348,35 @@ export class GiSceneQuery extends GiGpuOwner {
           16 <=
           maximumBytes;
       this.triangleCache = canCache
-        ? this.allocate("CWBVH-8 36 B triangles", cacheBytes, GPUBufferUsage.STORAGE)
+        ? this.allocate("CWBVH-8 36 B triangles", cacheBytes, GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC)
         : null;
+      const plannedAuxBytes=(wpoPlan?.rows.length??0)>0?wpoPlan!.wordCount*4:0;
+      const auxBytes=canCache&&origBytes+plannedAuxBytes<=maximumBinding&&
+        this.byteLength+origBytes+normBytes+32+2*plannedAuxBytes<=maximumBytes?plannedAuxBytes:0;
+      this.wpoTailOffsetWords=origBytes/4;
+      this.wpoTailWords=auxBytes/4;
+      this.wpoUnavailable=this.hasWindGeometry&&auxBytes===0;
       this.triangleOrig = canCache
-        ? this.allocate("CWBVH-8 tri orig indices", origBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC)
+        ? this.allocate("CWBVH-8 tri orig indices and exact WPO tail", origBytes+auxBytes,
+            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | (auxBytes>0?GPUBufferUsage.COPY_DST:0))
         : null;
       this.triangleNormals = canCache
         ? this.allocate("CWBVH-8 tri smooth normals", normBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC)
         : null;
+      if(this.hasWindGeometry&&canCache){
+        this.wpoInfo=this.allocate("World WPO exact aux info",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+        device.queue.writeBuffer(this.wpoInfo,0,new Uint32Array([this.wpoTailOffsetWords,this.wpoTailWords,this.index.primitives,0]));
+      }
+      if(this.wpoTailWords>0&&wpoPlan!==undefined&&this.wpoPipeline!==null){
+        this.wpoScratch=this.allocate("World exact WPO source decode scratch",this.wpoTailWords*4,
+          GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST);
+        device.queue.writeBuffer(this.wpoScratch,0,wpoPlan.directoryWords.buffer as ArrayBuffer,
+          wpoPlan.directoryWords.byteOffset,wpoPlan.directoryWords.byteLength);
+        this.wpoRows=wpoPlan.rows.length;
+        this.wpoGroup=device.createBindGroup({layout:this.wpoPipeline.getBindGroupLayout(0),
+          entries:[...this.leases[0]!.banks.map((buffer,binding)=>({binding,resource:{buffer}})),
+            {binding:4,resource:{buffer:this.directories}},{binding:5,resource:{buffer:this.wpoScratch}}]});
+      }
       if (canCache) {
         const cfg = this.allocate("CWBVH-8 triangle build config", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
         device.queue.writeBuffer(cfg, 0, Uint32Array.of(outerNodeCount, outerLeafCount, canSubdivide ? 1 : 0, 0));
@@ -994,12 +1402,15 @@ export class GiSceneQuery extends GiGpuOwner {
         this.triangleBuild = null;
       }
 
+      this.retainedStackCertificate=giScenePackedTraversalStackCertificate(this.index,canCache&&canSubdivide);
       device.queue.writeBuffer(this.cwbvh8Nodes, 0, this.index.nodeWords);
-      device.queue.writeBuffer(this.cwbvh8Leaves, 0, this.index.leafWords);
+      device.queue.writeBuffer(this.cwbvh8Leaves, this.feedbackBytes, this.index.leafWords);
       device.queue.writeBuffer(order, 0, this.index.order);
       device.queue.writeBuffer(segments, 0, segmentWords);
       device.queue.writeBuffer(this.assets, 0, this.index.assetWords);
-      device.queue.writeBuffer(this.limits, 0, new Uint32Array([source.count, 256, 768, leafCount]));
+      device.queue.writeBuffer(this.limits, 0, new Uint32Array(this.hasWindGeometry?
+        [source.count,256,768,leafCount,this.wpoTailOffsetWords,this.wpoTailWords,this.index.primitives,0]:
+        [source.count,256,768,leafCount]));
     } catch (error) {
       this.destroy();
       throw error;
@@ -1111,12 +1522,26 @@ export class GiSceneQuery extends GiGpuOwner {
       estBase + alignedAllocBytes(cacheBytes) + alignedAllocBytes(origBytes) + alignedAllocBytes(normBytes) + 16 <=
         maximumBytes;
     const stackDepth = Math.max(1, Math.min(64, Math.floor(stackOptions?.stackDepth ?? GI_CWBVH8_LDS_STACK_DEPTH)));
+    const membership=source.geometryKeys!==undefined&&source.instanceFlags!==undefined
+      ?worldWpoAssetMembership({geometryKeys:source.geometryKeys,instanceFlags:source.instanceFlags}):null;
     const [basePipelines, bankPipelines] = await compileQueryPipelines(device, bankCount, {
       useLbvh,
       canCache,
       needTrace: needStandaloneTrace,
+      partial:index.missingSubtreeCount>0,
+      withWpo:(membership?.size??0)>0,
+      withSourceHeight:source.instanceFlags?.some(f=>(f&GPU_INSTANCE_FLAGS.AuthoredSourceHeight)!==0)===true,
       stackDepth
     });
+    const membershipKey=membership===null?"":[...membership].sort().join("|");
+    let wpoPlan:WorldWpoAuxPlan|undefined;
+    if(membership?.size&&canCache){
+      try{
+        wpoPlan=worldWpoAuxPlan({geometryKeys:source.geometryKeys!,instanceFlags:source.instanceFlags!},index,leases,
+          Math.min(maximumBinding-origBytes,Math.floor((maximumBytes-estBase-cacheBytes-origBytes-normBytes)/2)));
+      }catch(error){if(!(error instanceof RangeError))throw error;}
+    }
+    const wpoPipeline=wpoPlan!==undefined&&wpoPlan.rows.length>0?await compileWpoAux(device,bankCount):undefined;
     return new GiSceneQuery(
       device,
       basePipelines,
@@ -1131,11 +1556,55 @@ export class GiSceneQuery extends GiGpuOwner {
       domain,
       index,
       accountingOwner,
-      stackOptions
+      stackOptions,
+      wpoPipeline,
+      wpoPlan,
+      membershipKey
     );
   }
 
   /** Multi-wave QueryHeader arena buffer (first `queryHeaderWaveCount * 64` bytes hold `QueryHeader[0..maxWaves-1]`). */
+  get physicalOrdinalBuffer():GPUBuffer {return this.physToOrdinal;}
+  private rasterSpawnRowsCache:GPUBuffer|null|undefined;
+  /** One immutable actual exact cut map, built only on first certified
+   * reflection spawn demand. No raster descriptor slot is used as a query
+   * address. Coarse/missing/ambiguous rows are never certified. */
+  get rasterSpawnRows():GPUBuffer|null{
+    if(this.rasterSpawnRowsCache!==undefined)return this.rasterSpawnRowsCache;
+    this.rasterSpawnRowsCache=null;
+    if(!this.valid||!this.leasesValid)return null;
+    const rows:number[][]=[];let ci=0;
+    for(const lease of this.leases){
+      const ix=geometryQueryIndex(lease.cut.descriptor);let begin=0;
+      for(const segment of lease.segments){
+        const copy=this.index.copies[ci++];
+        if(!copy||copy.buffer!==segment.metadata||begin+copy.rows>lease.cut.clusters.length)return null;
+        for(let row=0;row<copy.rows;row++){
+          const cluster=lease.cut.clusters[begin+row]!,at=ix.clusters+cluster*GEOMETRY_QUERY_CLUSTER_BYTES;
+          if(ix.view.getUint32(at,true)!==0xffffffff)continue;
+          const count=ix.view.getUint32(at+4,true)&65535;
+          const group=ix.groups+geometryQueryClusterGroup(ix,cluster)*GEOMETRY_QUERY_GROUP_BYTES;
+          const asset=ix.view.getUint32(group+4,true);
+          const word=(copy.offset+GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES+row*GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES)/4;
+          if(!Number.isInteger(word)||word>=0x08000000||row>=0x02000000||count<1||count>128)continue;
+          rows.push([lease.productTableSlot,lease.productGeneration,cluster,lease.assetReferenceBegin+asset,word,row,count,0]);
+        }
+        begin+=copy.rows;
+      }
+      if(begin!==lease.cut.clusters.length)return null;
+    }
+    if(ci!==this.index.copies.length)return null;
+    rows.sort((a,b)=>a[0]!-b[0]!||a[1]!-b[1]!||a[2]!-b[2]!);
+    // Multiple rows for the same physical source key cannot certify a unique
+    // previous triangle; reject the entire duplicated key rather than guess.
+    const same=(a:number[],b:number[])=>a[0]===b[0]&&a[1]===b[1]&&a[2]===b[2];
+    const unique=rows.filter((r,i)=>(i===0||!same(r,rows[i-1]!))&&(i+1===rows.length||!same(r,rows[i+1]!)));
+    const data=new Uint32Array(Math.max(8,unique.length*8));data.fill(0xffffffff);
+    for(let i=0;i<unique.length;i++)data.set(unique[i]!,i*8);
+    if(data.byteLength>Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize)||this.byteLength+data.byteLength>this.maximumBytes)return null;
+    const buffer=this.allocate("actual raster to exact query source rows",data.byteLength,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+    this.device.queue.writeBuffer(buffer,0,data);this.rasterSpawnRowsCache=buffer;return buffer;
+  }
   get queryHeadersBuffer(): GPUBuffer | null {
     return this.multiWaveArena;
   }
@@ -1165,6 +1634,17 @@ export class GiSceneQuery extends GiGpuOwner {
     return this.leaseAddressEpoch;
   }
 
+  /** This retained query's real standalone binding profile. A cached BVH may
+   * contain subdivided leaves that cannot be interpreted by the raw-bank
+   * meshlet decoder, so an incompatible cached profile must not silently
+   * substitute the uncached trace pipeline. Inline query capability remains. */
+  private get standaloneTraceRequiredStorageBuffers():number{
+    return this.triangleCache!==null?13:11+(this.leases[0]?.banks.length??1);
+  }
+  get standaloneTraceSupported():boolean{
+    return this.device.limits.maxStorageBuffersPerShaderStage>=this.standaloneTraceRequiredStorageBuffers;
+  }
+
   /** Whether standalone `encode()` trace pipelines are prepared for this query's cached/uncached mode. */
   get standaloneTraceReady(): boolean {
     return this.triangleCache !== null
@@ -1174,7 +1654,7 @@ export class GiSceneQuery extends GiGpuOwner {
 
   /** Lazily prepares standalone `encode()` trace pipelines when a query originally created for inline-only consumers gains a standalone consumer (e.g. GI toggle OFF -> ON). */
   ensureStandaloneTrace(priority = PipelineCompilationPriority.Normal): Promise<void> {
-    if (this.standaloneTraceReady) {
+    if (!this.standaloneTraceSupported || this.standaloneTraceReady) {
       return Promise.resolve();
     }
     if (this.standaloneTracePending !== null) {
@@ -1184,13 +1664,15 @@ export class GiSceneQuery extends GiGpuOwner {
     const bankCount = this.leases[0]?.banks.length ?? 1;
     const task = (
       useCache
-        ? compileCachedTracePipeline(this.device, priority, this.stackDepth).then((pipe) => {
+        ? compileCachedTracePipeline(this.device, priority, this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry).then((pipe) => {
             if (pipe !== null) {
+              if(pipe.multiWave)this.ensureMinimumMultiWave();
               this.standaloneTraceCached = pipe;
             }
           })
-        : compileUncachedTracePipeline(this.device, bankCount, priority, this.stackDepth).then((pipe) => {
+        : compileUncachedTracePipeline(this.device, bankCount, priority, this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry).then((pipe) => {
             if (pipe !== null) {
+              if(pipe.multiWave)this.ensureMinimumMultiWave();
               this.standaloneTraceUncached = pipe;
             }
           })
@@ -1226,97 +1708,145 @@ export class GiSceneQuery extends GiGpuOwner {
     return this.triangleCache !== null;
   }
 
+  private sourceHeightAttributes:GPUComputePipeline|null=null;
+  private sourceHeightAttributesPending:Promise<GPUComputePipeline|null>|null=null;
+  /** Prepare only after actual source material demand appears; ordinary
+   * attribute pipeline has neither source context nor extra per-hit work. */
+  get sourceHeightContextReady():boolean {
+    return this.bankPipelines.resolveSourceHeightAttributes!==null || this.sourceHeightAttributes!==null;
+  }
+  async prepareSourceHeightContext():Promise<boolean> {
+    if(this.sourceHeightContextReady)return true;
+    this.sourceHeightAttributesPending??=compileResolveAttributesPipeline(
+      this.device,this.leases[0]?.banks.length??1,PipelineCompilationPriority.Normal,this.hasWindGeometry,true);
+    const pipe=await this.sourceHeightAttributesPending;
+    this.sourceHeightAttributesPending=null;
+    this.sourceHeightAttributes=pipe;
+    return pipe!==null;
+  }
+
+  private readonly rasterOwnerReplayPipelines=new Map<boolean,GPUComputePipeline|null>();
+  private readonly rasterOwnerReplayPending=new Set<boolean>();
+  /** Private Glass-only exact raster ownership replay. Normal queries never
+   * compile or bind this variant. Unsupported capability remains explicit. */
+  rasterOwnerReplayState(sourceHeight:boolean):"ready"|"pending"|"unsupported"{
+    if(this.rasterOwnerReplayPipelines.has(sourceHeight))return this.rasterOwnerReplayPipelines.get(sourceHeight)?"ready":"unsupported";
+    if(!this.rasterOwnerReplayPending.has(sourceHeight)){
+      this.rasterOwnerReplayPending.add(sourceHeight);
+      void compileResolveAttributesPipeline(this.device,this.leases[0]?.banks.length??1,PipelineCompilationPriority.Normal,this.hasWindGeometry,sourceHeight,true)
+        .then(p=>{this.rasterOwnerReplayPipelines.set(sourceHeight,p);},()=>{this.rasterOwnerReplayPipelines.set(sourceHeight,null);})
+        .finally(()=>this.rasterOwnerReplayPending.delete(sourceHeight));
+    }
+    return "pending";
+  }
+  encodeRasterOwnerReplayAttributes(command:GPUCommandContext,rays:GPUBuffer,hits:GPUBuffer,count:number,seams:GPUBuffer,args:GPUBuffer,sourceHeight:boolean,rasterPixels:GPUBuffer,rasterParams:GPUBuffer,rasterDepth:GPUTextureView):boolean{
+    const pipeline=this.rasterOwnerReplayPipelines.get(sourceHeight);
+    const raySize=count*GI_SCENE_RAY_BYTES,hitSize=giSourceHeightHitBytes(count,sourceHeight);
+    if(!pipeline||!this.valid||command.closed||count<1||raySize>rays.size||hitSize>hits.size||count*4>seams.size||count*4>rasterPixels.size||rasterParams.size<176||args.size<16||this.leases.some(l=>!l.valid))return false;
+    this.observe(command);
+    const group=this.exactQueryBindGroup(command,pipeline,0,[
+      ...this.leases[0]!.banks.map((buffer,binding)=>({binding,resource:{buffer}})),
+      {binding:4,resource:{buffer:this.directories}},{binding:5,resource:{buffer:this.source.records}},
+      {binding:6,resource:{buffer:rays,size:raySize}},{binding:7,resource:{buffer:hits,size:hitSize}},
+      {binding:8,resource:{buffer:seams,size:count*4}},{binding:9,resource:{buffer:args,size:16}},
+      ...(this.hasWindGeometry?[{binding:10,resource:{buffer:this.source.sourceSnapshot}}]:[]),...this.windEntries(command,11),
+      {binding:14,resource:{buffer:rasterPixels,size:count*4}},{binding:15,resource:{buffer:rasterParams,size:176}},{binding:16,resource:rasterDepth}
+    ],"seam");
+    const pass=command.beginComputePass({label:"Glass exact raster-owned seam attributes"},326);
+    pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroupsIndirect(args,0);pass.end();return true;
+  }
+
+  /** Current same-command source copy. Pure handle changes do not touch AS. */
+  refreshInstanceSource(delta: GeometryQueryInstanceDelta | null,command?:GPUCommandContext): void {
+    if (delta?.ordinals?.length === 0) return;
+    if(!this.sourceHeightContextReady&&this.source.instanceFlags?.some(f=>(f&GPU_INSTANCE_FLAGS.AuthoredSourceHeight)!==0))
+      void this.prepareSourceHeightContext().catch(()=>{this.sourceHeightAttributesPending=null;});
+    if((delta===null||delta.wpoMembershipChanged)&&this.source.geometryKeys!==undefined&&this.source.instanceFlags!==undefined){
+      const prior=this.wpoMembershipMatches;
+      const key=[...worldWpoAssetMembership({geometryKeys:this.source.geometryKeys,instanceFlags:this.source.instanceFlags})].sort().join("|");
+      this.wpoMembershipMatches=key===this.wpoMembershipKey;
+      command?.observeSubmission({submitted:()=>{},aborted:()=>{this.wpoMembershipMatches=prior;},failed:()=>{this.wpoMembershipMatches=false;}});
+    }
+    const previousRevision=this.coreMetaRevision;
+    if (delta?.transformOrdinals?.length === 0) {
+      this.coreMetaRevision++;
+      this.metaDelta={previousRevision,delta,topChanged:false};
+      return;
+    }
+    const canRefit = this.built && (!this.topDirty || this.stableRefitAllowed)
+      && delta?.refitEligible === true && delta.transformOrdinals !== null &&
+      delta.transformOrdinals.length * 8 <= this.source.count;
+    const sparse=canRefit&&!this.topDirty&&this.lbvhScratch!==null&&delta!.transformOrdinals!.length<=32
+      ?delta!.transformOrdinals:null;
+    this.invalidateTopLevel();
+    this.stableRefitAllowed = canRefit;
+    this.sparseTopOrdinals=sparse;
+    if(delta!==null&&delta.ordinals!==null&&delta.transformOrdinals!==null)
+      this.metaDelta={previousRevision,delta,topChanged:true};
+  }
+
   invalidateTopLevel(): void {
+    this.sparseTopOrdinals=null;
+    this.metaDelta=null;
+    this.stableRefitAllowed = false;
     this.topDirty = true;
     this.coreMetaRevision++;
     this.topBuildCommand = null;
   }
 
-  private ensureMultiWaveBuffers(rayCount: number): QueryArenaLayout {
-    const desiredCont =
-      this.stackOptions?.maxContinuationCapacity !== undefined
-        ? Math.max(0, Math.floor(this.stackOptions.maxContinuationCapacity))
-        : Math.min(Math.max(rayCount, 64), 16384);
-    const perContSpill = Math.max(2, this.stackDepth + 1) * Math.max(1, this.maxWaves - 1);
-    const desiredSpill =
-      this.stackOptions?.maxSpillCapacity !== undefined
-        ? Math.max(0, Math.floor(this.stackOptions.maxSpillCapacity))
-        : Math.min(Math.max(desiredCont * perContSpill, 256), 131072);
-
-    if (
-      this.multiWaveLayout !== null &&
-      this.multiWaveArena !== null &&
-      this.multiWaveArgs !== null &&
-      this.multiWaveLayout.contCapacity >= desiredCont &&
-      this.multiWaveLayout.spillCapacity >= desiredSpill
-    ) {
-      return this.multiWaveLayout;
-    }
-
-    const argsSlots = Math.max(1, Math.ceil(this.maxWaves / 2));
-    const argsBytes = alignedAllocBytes(argsSlots * 16);
-    const uniformsBytes = this.multiWaveUniforms.length === this.maxWaves ? 0 : this.maxWaves * 16;
-    const argsNeed = this.multiWaveArgs === null ? argsBytes * 2 : 0;
-    const fixedHeaderBytes = alignedAllocBytes(this.maxWaves * QUERY_HEADER_BYTES);
-    const remainingForPayload = Math.max(
-      0,
-      this.maximumBytes - this.byteLength - fixedHeaderBytes - argsNeed - uniformsBytes
-    );
-
-    let contCap = desiredCont;
-    let spillCap = desiredSpill;
-    const perContTotal = QUERY_CONTINUATION_BYTES * 2;
-    if (contCap * perContTotal + spillCap * QUERY_SPILL_ENTRY_BYTES > remainingForPayload) {
-      if (this.stackOptions?.maxContinuationCapacity === undefined && this.stackOptions?.maxSpillCapacity === undefined) {
-        const unitBytes = perContTotal + perContSpill * QUERY_SPILL_ENTRY_BYTES;
-        contCap = Math.min(desiredCont, Math.floor(remainingForPayload / Math.max(unitBytes, 1)));
-        spillCap = Math.min(desiredSpill, contCap * perContSpill);
-      } else {
-        // Explicit override (e.g. negative control): honor override within remaining budget.
-        contCap = Math.min(contCap, Math.floor(remainingForPayload / Math.max(perContTotal, 1)));
-        const leftAfterCont = Math.max(0, remainingForPayload - contCap * perContTotal);
-        spillCap = Math.min(spillCap, Math.floor(leftAfterCont / QUERY_SPILL_ENTRY_BYTES));
-      }
-    }
-
-    const layout = computeQueryArenaLayout(contCap, spillCap, this.maxWaves);
-    const arenaUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    const argsUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
-    const totalNeeded = alignedAllocBytes(layout.totalBytes) + argsNeed + uniformsBytes;
-    const withinBudget = this.byteLength + totalNeeded <= this.maximumBytes;
-    const allocBuf = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
-      if (withinBudget) {
-        return this.allocate(label, size, usage);
-      }
-      // Synthetic micro-budget tests (e.g. 4 KiB) still need valid @group(1) QueryHeader buffers.
-      const buf = this.device.createBuffer({ label: `${this.owner} ${label}`, size: alignedAllocBytes(size), usage });
-      this.releases.push(() => buf.destroy());
-      return buf;
+  private ensureMultiWaveBuffers(command:GPUCommandContext,rayCount:number):QueryArenaLayout{
+    this.ensureMinimumMultiWave();
+    const current=this.multiWaveLayout!,oldArena=this.multiWaveArena!;
+    const desiredCont=this.stackOptions?.maxContinuationCapacity!==undefined
+      ?Math.max(0,Math.floor(this.stackOptions.maxContinuationCapacity)):Math.min(Math.max(rayCount,64),16384);
+    const perContSpill=Math.max(2,this.stackDepth+1)*Math.max(1,this.maxWaves-1);
+    const desiredSpill=this.stackOptions?.maxSpillCapacity!==undefined
+      ?Math.max(0,Math.floor(this.stackOptions.maxSpillCapacity)):Math.min(Math.max(desiredCont*perContSpill,256),131072);
+    const publish=(layout:QueryArenaLayout,grew:boolean)=>{
+      const arena=this.multiWaveArena!;
+      this.observeQueryScratch(command,arena);
+      const e=this.multiWaveEvidence?.commandId===command.id?this.multiWaveEvidence:
+        {commandId:command.id,requests:0,growths:0,reuses:0,requestedCont:0,requestedSpill:0,admittedCont:0,admittedSpill:0,
+          arenaBytes:0,arenaSerial:0,allocations:0,retirements:0,budgetLimited:false,ownerBytes:0,ownerMaximumBytes:this.maximumBytes};
+      e.requests++;if(grew)e.growths++;else e.reuses++;
+      e.requestedCont=desiredCont;e.requestedSpill=desiredSpill;e.admittedCont=layout.contCapacity;e.admittedSpill=layout.spillCapacity;
+      e.arenaBytes=arena.size;e.arenaSerial=this.multiWaveArenaAllocations;e.allocations=this.multiWaveArenaAllocations;
+      e.retirements=this.multiWaveArenaRetirements;e.budgetLimited=layout.contCapacity<desiredCont||layout.spillCapacity<desiredSpill;
+      e.ownerBytes=this.byteLength;this.multiWaveEvidence=e;
+      return layout;
     };
-
-    this.multiWaveArena = allocBuf("CWBVH-8 QueryHeader + continuation arena", layout.totalBytes, arenaUsage);
-    if (this.multiWaveArgs === null) {
-      this.multiWaveArgs = [
-        allocBuf("CWBVH-8 multi-wave indirect args A", layout.argsBankBytes, argsUsage),
-        allocBuf("CWBVH-8 multi-wave indirect args B", layout.argsBankBytes, argsUsage)
-      ];
-    }
-    if (this.multiWaveUniforms.length !== this.maxWaves) {
-      const uniforms: GPUBuffer[] = [];
-      for (let w = 0; w < this.maxWaves; w++) {
-        const u = allocBuf(`CWBVH-8 wave ${w} cfg`, 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-        const nextArgsSlotWord = ((w + 1) >>> 1) * 4;
-        this.device.queue.writeBuffer(
-          u,
-          0,
-          Uint32Array.of(w, this.maxWaves, layout.spillWordOffset, nextArgsSlotWord)
-        );
-        uniforms.push(u);
-      }
-      this.multiWaveUniforms = uniforms;
-    }
-    this.multiWaveLayout = layout;
-    return layout;
+    if(current.contCapacity>=desiredCont&&current.spillCapacity>=desiredSpill)return publish(current,false);
+    // The old arena remains charged until all its actual submitted users finish.
+    // Negotiate one genuine strictly better allocation against current free bytes,
+    // never repeatedly replace a budget-limited arena with equal/lower service.
+    const fixedHeaderBytes=alignedAllocBytes(this.maxWaves*QUERY_HEADER_BYTES);
+    const remainingForPayload=Math.max(0,Math.min(this.maximumBytes-this.byteLength,
+      this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize)-fixedHeaderBytes);
+    const perContTotal=QUERY_CONTINUATION_BYTES*2;
+    const incumbentPayload=current.contCapacity*perContTotal+current.spillCapacity*QUERY_SPILL_ENTRY_BYTES;
+    if(remainingForPayload<=incumbentPayload)return publish(current,false);
+    // Maintain the actual incumbent's service, then admit as much of both
+    // requested deficits as current real bytes allow. The ratio is bounded by
+    // the actual requested spill cap, not a larger theoretical per-ray stack.
+    const extraCont=Math.max(0,desiredCont-current.contCapacity),extraSpill=Math.max(0,desiredSpill-current.spillCapacity);
+    const requestedBytes=extraCont*perContTotal+extraSpill*QUERY_SPILL_ENTRY_BYTES;
+    const room=remainingForPayload-incumbentPayload;
+    const fraction=Math.min(1,room/Math.max(1,requestedBytes));
+    let addCont=Math.floor(extraCont*fraction),addSpill=Math.floor(extraSpill*fraction);
+    let left=room-addCont*perContTotal-addSpill*QUERY_SPILL_ENTRY_BYTES;
+    const tailCont=Math.min(extraCont-addCont,Math.floor(left/perContTotal));
+    addCont+=tailCont;left-=tailCont*perContTotal;
+    addSpill+=Math.min(extraSpill-addSpill,Math.floor(left/QUERY_SPILL_ENTRY_BYTES));
+    if(addCont===0&&addSpill===0)return publish(current,false);
+    const contCap=current.contCapacity+addCont,spillCap=current.spillCapacity+addSpill;
+    const layout=computeQueryArenaLayout(contCap,spillCap,this.maxWaves);
+    const arena=this.allocate("CWBVH-8 QueryHeader + continuation arena",layout.totalBytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC);
+    // Args and per-wave configs have fixed immutable shapes (maxWaves). The
+    // per-call header still encodes actual count, current cont banks and flags.
+    this.multiWaveArena=arena;this.multiWaveLayout=layout;this.multiWaveArenaAllocations++;
+    if(this.sharedResetHeader?.arena===oldArena){this.retireQueryScratch([this.sharedResetHeader.buffer]);this.sharedResetHeader=null;}
+    this.multiWaveArenaRetirements++;this.retireQueryScratch([oldArena]);
+    return publish(layout,true);
   }
 
   private ensureSortBuffers(rayCount: number): boolean {
@@ -1330,18 +1860,79 @@ export class GiSceneQuery extends GiGpuOwner {
     if (this.byteLength + needed > this.maximumBytes) {
       return false;
     }
-    this.sortBlockHist = this.allocate(
-      "CWBVH-8 64-bin sort hist",
-      histBytes,
-      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    );
-    this.sortIndices = this.allocate("CWBVH-8 64-bin sorted ids", idxBytes, GPUBufferUsage.STORAGE);
-    this.sortUniform = this.allocate("CWBVH-8 64-bin sort params", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    this.sortCapacity = rayCount;
+    const previous=[this.sortBlockHist,this.sortIndices,this.sortUniform].filter((b):b is GPUBuffer=>b!==null);
+    const created:GPUBuffer[]=[];
+    const alloc=(label:string,size:number,usage:number)=>{const b=this.allocate(label,size,usage);created.push(b);return b;};
+    try{
+      const hist=alloc("CWBVH-8 64-bin sort hist",histBytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+      const ids=alloc("CWBVH-8 64-bin sorted ids",idxBytes,GPUBufferUsage.STORAGE);
+      const uniform=alloc("CWBVH-8 64-bin sort params",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+      this.sortBlockHist=hist;this.sortIndices=ids;this.sortUniform=uniform;this.sortCapacity=rayCount;
+    }catch(error){this.releaseUnsubmitted(created);throw error;}
+    this.retireQueryScratch(previous);
     return true;
   }
 
   private encodeTopLevelBuild(command: GPUCommandContext): void {
+    this.stableRefitDone=false;
+    this.sparseTopReceipt=null;
+    const dirty=this.sparseTopOrdinals,scratch=this.lbvhScratch;
+    if(this.stableRefitAllowed&&dirty!==null&&dirty.length>0&&scratch!==null){
+      if(this.sparseTop===null){void this.prepareSparseTopRefit();}
+      else if(this.sparseTopDirty!==null||this.byteLength+132<=this.maximumBytes){
+        this.sparseTopDirty??=this.allocate("GI sparse TLAS dirty ordinals",132,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+        const data=Uint32Array.of(dirty.length,...dirty);
+        command.writeBuffer(this.sparseTopDirty,0,data.buffer,0,data.byteLength);
+        const pass=beginNativeComputePass(command,357,{label:"GI dirty leaves and ancestors"});
+        const inverseBuilt=!this.inverseLeafValid;
+        if(inverseBuilt){
+          // Four radix passes finish in valsA; keysB is dead until the next
+          // full sort. Reuse its allocation instead of permanently adding 4N.
+          this.inverseLeafGroup??=this.device.createBindGroup({layout:this.sparseTop.inverse.getBindGroupLayout(0),
+            entries:[scratch.valsA,scratch.keysB].map((buffer,binding)=>({binding,resource:{buffer}}))});
+          pass.setPipeline(this.sparseTop.inverse);pass.setBindGroup(0,this.inverseLeafGroup);
+          pass.dispatchWorkgroups(Math.ceil(this.leafCount/256));this.inverseLeafValid=true;
+        }
+        this.sparseTopGroup??=this.device.createBindGroup({layout:this.sparseTop.refit.getBindGroupLayout(0),
+          entries:[this.source.bounds,this.source.sourceSnapshot,this.source.records,this.top,this.limits,
+            scratch.keysB,this.sparseTopDirty].map((buffer,binding)=>({binding,resource:{buffer}}))});
+        pass.setPipeline(this.sparseTop.refit);pass.setBindGroup(0,this.sparseTopGroup);
+        pass.dispatchWorkgroups(1);pass.end();
+        this.stableRefitDone=true;
+        this.sparseTopReceipt={dirtyLeaves:dirty.length,ancestorUpperBound:dirty.length*Math.log2(this.leafCount),inverseBuilt};
+        return;
+      }
+    }
+    if (this.stableRefitAllowed) {
+      const large = this.lbvhScratch !== null;
+      if (this.stableRefitPipeline !== null) {
+        this.stableRefitGroup ??= this.device.createBindGroup({
+          layout:this.stableRefitPipeline.getBindGroupLayout(0),
+          entries:[this.source.bounds,this.source.sourceSnapshot,this.source.records,this.top,this.limits]
+            .map((buffer,binding)=>({binding,resource:{buffer}}))
+        });
+        const pass=beginNativeComputePass(command,357,{label:"GI top-level stable topology refit"});
+        pass.setPipeline(this.stableRefitPipeline);
+        pass.setBindGroup(0,this.stableRefitGroup);
+        pass.dispatchWorkgroups(large?Math.ceil(this.leafCount/256):1);
+        if (this.lbvhScratch !== null) {
+          const refit=this.basePipelines.lbvh!.refitLevel;
+          pass.setPipeline(refit);
+          for(const lvl of this.lbvhScratch.levelUniforms){
+            pass.setBindGroup(0,this.device.createBindGroup({layout:refit.getBindGroupLayout(0),
+              entries:[this.top,lvl.uniform].map((buffer,binding)=>({binding,resource:{buffer}}))}));
+            pass.dispatchWorkgroups(Math.ceil(lvl.first/256));
+          }
+        }
+        pass.end();
+        this.stableRefitDone=true;
+        return;
+      }
+      if (!this.stableRefitPending) {
+        this.stableRefitPending=true;
+        void compileStableRefit(this.device,large).then(p=>{this.stableRefitPipeline=p;},()=>{this.stableRefitPending=false;});
+      }
+    }
     if (this.lbvhScratch === null) {
       const pass = beginNativeComputePass(command, 357, { label: "GI build instance index" });
       pass.setPipeline(this.basePipelines.buildTop!);
@@ -1350,6 +1941,7 @@ export class GiSceneQuery extends GiGpuOwner {
       pass.end();
       return;
     }
+    this.inverseLeafValid=false;
     const lbvh = this.basePipelines.lbvh!;
     const s = this.lbvhScratch;
     const groups = Math.ceil(this.leafCount / 256);
@@ -1447,10 +2039,27 @@ export class GiSceneQuery extends GiGpuOwner {
     pass.end();
   }
 
+  private ensureWpoAux(command:GPUCommandContext):void {
+    if(this.wpoScratch===null||this.wpoEncoded||this.wpoGroup===null||this.triangleOrig===null)return;
+    const scratch=this.wpoScratch;
+    this.observe(command);
+    const pass=beginNativeComputePass(command,357,{label:"World exact WPO source attributes"});
+    pass.setPipeline(this.wpoPipeline!);pass.setBindGroup(0,this.wpoGroup);
+    pass.dispatchWorkgroups(Math.ceil(this.wpoRows/64));pass.end();
+    command.copyBufferToBuffer(scratch,0,this.triangleOrig,this.wpoTailOffsetWords*4,this.wpoTailWords*4);
+    this.wpoEncoded=true;
+    command.observeSubmission({
+      submitted:fence=>{this.wpoScratch=null;this.wpoGroup=null;this.releaseAfterFence([scratch],fence);},
+      aborted:()=>{this.wpoEncoded=false;},failed:()=>{this.wpoEncoded=false;}
+    });
+  }
+
   ensureTopLevelBuilt(command: GPUCommandContext): void {
     this.source.ensureTransformsEncoded?.(command);
+    this.captureMissingFeedback(command);
     const needInitial = !this.built && this.buildCommand === null;
     if (!needInitial && !this.topDirty) {
+      this.ensureWpoAux(command);
       return;
     }
     if (this.buildCommand !== null && this.buildCommand !== command) {
@@ -1472,6 +2081,9 @@ export class GiSceneQuery extends GiGpuOwner {
     this.topDirty = false;
     this.coreMetaRevision++;
     this.encodeTopLevelBuild(command);
+    if(GeometryQueryInstanceSnapshot.captureRefreshEvidence){
+      this.lastTopBuild={commandId:command.id,kind:this.sparseTopReceipt!==null?"sparse":this.stableRefitDone?"refit":"full",leafCount:this.leafCount,dirtyLeaves:this.sparseTopReceipt?.dirtyLeaves??this.leafCount};
+    }
     if (needInitial) {
       const pass = beginNativeComputePass(command, 357, { label: "GI Merged-CWBVH-8 refit & quantize" });
       pass.setPipeline(this.basePipelines.refitCwbvh8);
@@ -1486,6 +2098,7 @@ export class GiSceneQuery extends GiGpuOwner {
         build.end();
       }
     }
+    this.ensureWpoAux(command);
     command.observeSubmission({
       submitted: () => {
         if (needInitial) {
@@ -1504,6 +2117,9 @@ export class GiSceneQuery extends GiGpuOwner {
           this.topBuildCommand = null;
         }
         this.topDirty = true;
+        this.stableRefitAllowed = false;
+        this.inverseLeafValid=false;this.sparseTopReceipt=null;this.sparseTopOrdinals=null;
+        this.metaDelta=null;
         this.coreMetaRevision++;
       },
       failed: () => {
@@ -1514,6 +2130,9 @@ export class GiSceneQuery extends GiGpuOwner {
           this.topBuildCommand = null;
         }
         this.topDirty = true;
+        this.stableRefitAllowed = false;
+        this.inverseLeafValid=false;this.sparseTopReceipt=null;this.sparseTopOrdinals=null;
+        this.metaDelta=null;
         this.coreMetaRevision++;
       }
     });
@@ -1534,7 +2153,9 @@ export class GiSceneQuery extends GiGpuOwner {
       readonly sort?: GPUComputePassTimestampWrites;
       readonly trace?: GPUComputePassTimestampWrites;
       readonly resolve?: GPUComputePassTimestampWrites;
-    }
+    },
+    sourceHeightContext = false,
+    shared?:{pass:GPUComputePassEncoder;reset:GPUComputePipeline},solidSpawn=false
   ): void {
     if (count === 0) {
       return;
@@ -1553,23 +2174,26 @@ export class GiSceneQuery extends GiGpuOwner {
       throw new RangeError("GI scene query batch exceeds its active publication or buffer range");
     }
     this.observe(command);
-    this.ensureTopLevelBuilt(command);
+    if(!shared)this.ensureTopLevelBuilt(command);
+    else if(indirectDispatch===undefined||stageTimestamps!==undefined||timestampWrites!==undefined||
+      this.sharedPrepared?.command!==command||this.sharedPrepared.count!==count||this.sharedPrepared.solidSpawn!==solidSpawn)
+      throw new Error("GI shared indirect query has no exact prepared producer");
 
     const useCache = this.triangleCache !== null;
-    const tracePair = useCache ? this.standaloneTraceCached : this.standaloneTraceUncached;
+    const tracePair = solidSpawn ? this.solidSpawnTrace : (useCache ? this.standaloneTraceCached : this.standaloneTraceUncached);
     if (tracePair === null) {
-      throw new Error("Full GI trace requires maxStorageBuffersPerShaderStage >= 11 + bankCount");
+      throw new Error(this.standaloneTraceSupported ? "Full GI standalone trace is pending" : `Full GI standalone trace requires maxStorageBuffersPerShaderStage >= ${this.standaloneTraceRequiredStorageBuffers}`);
     }
     const wantSorted =
-      useCache &&
+      !solidSpawn && useCache &&
       indirectDispatch === undefined &&
       count >= GI_CWBVH8_SORT_THRESHOLD &&
       this.ensureSortBuffers(count);
     let sortedPipelines: SortedTracePipelines | undefined;
     if (wantSorted) {
-      sortedPipelines = sortedTraceResolvedCache.get(this.device)?.get(this.stackDepth);
+      sortedPipelines = sortedTraceResolvedCache.get(this.device)?.get(this.stackDepth+(this.hasMissingSubtrees?128:0)+(this.hasWindGeometry?256:0));
       if (sortedPipelines === undefined) {
-        void compileSortedTracePipelines(this.device, PipelineCompilationPriority.Normal, this.stackDepth).catch(
+        void compileSortedTracePipelines(this.device, PipelineCompilationPriority.Normal, this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry).catch(
           () => undefined
         );
       }
@@ -1579,10 +2203,27 @@ export class GiSceneQuery extends GiGpuOwner {
       sortedPipelines !== undefined &&
       sortedPipelines.multiWave === tracePair.multiWave;
 
+    const reuseStaging=!captureAmortizationOff("revert.transport-exact-query-staging");
     const useMultiWave = tracePair.multiWave;
+    let certifiedWave=false;
     let multiWaveLayout: QueryArenaLayout | null = null;
     if (useMultiWave) {
-      multiWaveLayout = this.ensureMultiWaveBuffers(count);
+      multiWaveLayout = shared?this.sharedPrepared!.layout:this.ensureMultiWaveBuffers(command,count);
+      if(!multiWaveLayout||(shared&&multiWaveLayout!==this.multiWaveLayout))throw new Error("GI shared multi-wave arena not prepared");
+      certifiedWave=shared?this.sharedPrepared!.certifiedWave:this.prepareCertifiedQueryWave();
+      if(shared){
+        const header=this.sharedResetHeader;
+        if(!header||header.arena!==this.multiWaveArena)throw new Error("GI shared reset header publication mismatch");
+        shared.pass.setPipeline(shared.reset);
+        shared.pass.setBindGroup(0,this.exactQueryBindGroup(command,shared.reset,0,[
+          {binding:0,resource:{buffer:header.buffer}},
+          {binding:1,resource:{buffer:this.multiWaveArena!}},
+          {binding:2,resource:{buffer:this.multiWaveArgs![0]}},
+          {binding:3,resource:{buffer:this.multiWaveArgs![1]}}
+        ]));
+        shared.pass.dispatchWorkgroups(Math.ceil(header.buffer.size/4/64));
+        const e=this.sharedPassReceipt?.commandId===command.id?this.sharedPassReceipt:{commandId:command.id,queries:0,resetDispatches:0};e.resetDispatches++;this.sharedPassReceipt=e;
+      }else{
       const headerInit = buildQueryHeaderInitWords(multiWaveLayout, {
         kind: QUERY_KIND.CLOSEST_HIT,
         layoutEpoch: this.leaseAddressEpoch,
@@ -1590,7 +2231,7 @@ export class GiSceneQuery extends GiGpuOwner {
         indirectWave0: indirectDispatch !== undefined
       });
       const argsInit = buildQueryWaveArgsInitWords(multiWaveLayout);
-      const headerSlice = command.allocateStagingSlice(headerInit);
+      const headerSlice = this.exactQueryResetStaging(command,headerInit,reuseStaging);
       command.copyBufferToBuffer(
         headerSlice.buffer,
         headerSlice.offset,
@@ -1598,7 +2239,7 @@ export class GiSceneQuery extends GiGpuOwner {
         0,
         headerInit.byteLength
       );
-      const args0Slice = command.allocateStagingSlice(argsInit);
+      const args0Slice = this.exactQueryResetStaging(command,argsInit,reuseStaging,reuseStaging?2:1);
       command.copyBufferToBuffer(
         args0Slice.buffer,
         args0Slice.offset,
@@ -1606,7 +2247,7 @@ export class GiSceneQuery extends GiGpuOwner {
         0,
         argsInit.byteLength
       );
-      const args1Slice = command.allocateStagingSlice(argsInit);
+      const args1Slice = reuseStaging?args0Slice:this.exactQueryResetStaging(command,argsInit,false);
       command.copyBufferToBuffer(
         args1Slice.buffer,
         args1Slice.offset,
@@ -1614,6 +2255,10 @@ export class GiSceneQuery extends GiGpuOwner {
         0,
         argsInit.byteLength
       );
+      }
+    }
+    if(shared){
+      const e=this.sharedPassReceipt?.commandId===command.id?this.sharedPassReceipt:{commandId:command.id,queries:0,resetDispatches:0};e.queries++;this.sharedPassReceipt=e;
     }
 
     const bankEntries: GPUBindGroupEntry[] = this.leases[0]!.banks.map((buffer, binding) => ({
@@ -1622,17 +2267,18 @@ export class GiSceneQuery extends GiGpuOwner {
     }));
 
     if (useSorted) {
-      const sortUniformSlice = command.allocateStagingSlice(new Uint32Array([count, groups, 0, 0]));
+      for(const b of [this.sortBlockHist!,this.sortIndices!,this.sortUniform!])this.observeQueryScratch(command,b);
+      const sortUniformSlice = this.exactQueryResetStaging(command,new Uint32Array([count, groups, 0, 0]),reuseStaging);
       command.copyBufferToBuffer(sortUniformSlice.buffer, sortUniformSlice.offset, this.sortUniform!, 0, 16);
       command.gpu_encoder.clearBuffer(this.sortBlockHist!, 0, GI_CWBVH8_SORT_BINS * 4);
     }
 
     const splitStages = stageTimestamps !== undefined;
-    let pass = splitStages
+    let pass = shared?.pass??(splitStages
       ? null
       : timestampWrites === undefined
         ? command.beginComputePass({ label: "GI Merged-CWBVH-8 query" }, 322)
-        : command.gpu_encoder.beginComputePass({ label: "GI Merged-CWBVH-8 query", timestampWrites });
+        : command.gpu_encoder.beginComputePass({ label: "GI Merged-CWBVH-8 query", timestampWrites }));
 
     if (useSorted && sortedPipelines !== undefined) {
       const sortPass = splitStages
@@ -1642,37 +2288,28 @@ export class GiSceneQuery extends GiGpuOwner {
               : { label: "GI CWBVH-8 sort" }
           )
         : pass!;
-      const histGroup = this.device.createBindGroup({
-        layout: sortedPipelines.sort.hist.getBindGroupLayout(0),
-        entries: [
+      const histGroup = this.exactQueryBindGroup(command,sortedPipelines.sort.hist,0,[
           { binding: 0, resource: { buffer: rays, offset: rayOffset, size: raySize } },
           { binding: 1, resource: { buffer: this.sortBlockHist! } },
           { binding: 3, resource: { buffer: this.sortUniform! } }
-        ]
-      });
+        ]);
       sortPass.setPipeline(sortedPipelines.sort.hist);
       sortPass.setBindGroup(0, histGroup);
       sortPass.dispatchWorkgroups(groups);
 
-      const prefixGroup = this.device.createBindGroup({
-        layout: sortedPipelines.sort.prefix.getBindGroupLayout(0),
-        entries: [
+      const prefixGroup = this.exactQueryBindGroup(command,sortedPipelines.sort.prefix,0,[
           { binding: 1, resource: { buffer: this.sortBlockHist! } }
-        ]
-      });
+        ]);
       sortPass.setPipeline(sortedPipelines.sort.prefix);
       sortPass.setBindGroup(0, prefixGroup);
       sortPass.dispatchWorkgroups(1);
 
-      const scatterGroup = this.device.createBindGroup({
-        layout: sortedPipelines.sort.scatter.getBindGroupLayout(0),
-        entries: [
+      const scatterGroup = this.exactQueryBindGroup(command,sortedPipelines.sort.scatter,0,[
           { binding: 0, resource: { buffer: rays, offset: rayOffset, size: raySize } },
           { binding: 1, resource: { buffer: this.sortBlockHist! } },
           { binding: 2, resource: { buffer: this.sortIndices! } },
           { binding: 3, resource: { buffer: this.sortUniform! } }
-        ]
-      });
+        ]);
       sortPass.setPipeline(sortedPipelines.sort.scatter);
       sortPass.setBindGroup(0, scatterGroup);
       sortPass.dispatchWorkgroups(groups);
@@ -1711,7 +2348,9 @@ export class GiSceneQuery extends GiGpuOwner {
             { binding: 18, resource: { buffer: this.triangleOrig! } }
           ]
         : []),
-      { binding: 19, resource: { buffer: this.domainBuffer } }
+      { binding: 19, resource: { buffer: this.domainBuffer } },
+      ...(this.hasWindGeometry&&useCache?[{binding:20,resource:{buffer:this.wpoInfo!}}]:[]),
+      ...this.windEntries(command,21)
     ];
     const wave0Entries: GPUBindGroupEntry[] = useSorted
       ? [...baseTraceEntries, { binding: 16, resource: { buffer: this.sortIndices! } }]
@@ -1719,36 +2358,33 @@ export class GiSceneQuery extends GiGpuOwner {
     tracePass.setPipeline(tracePipeline);
     tracePass.setBindGroup(
       0,
-      this.device.createBindGroup({
-        layout: tracePipeline.getBindGroupLayout(0),
-        entries: wave0Entries
-      })
+      this.exactQueryBindGroup(command,tracePipeline,0,wave0Entries)
     );
     if (useMultiWave && multiWaveLayout !== null) {
       tracePass.setBindGroup(
         1,
-        this.device.createBindGroup({
-          layout: tracePipeline.getBindGroupLayout(1),
-          entries: [
+        this.exactQueryBindGroup(command,tracePipeline,1,[
             { binding: 0, resource: { buffer: this.multiWaveArena! } },
             { binding: 1, resource: { buffer: this.multiWaveArgs![1] } },
-            { binding: 2, resource: { buffer: this.multiWaveUniforms[0]! } }
-          ]
-        })
+            { binding: 2, resource: { buffer: certifiedWave?this.certifiedWaveConfig!:this.multiWaveUniforms[0]! } }
+          ])
       );
     }
+    const route=this.waveRouteEvidence?.commandId===command.id?this.waveRouteEvidence:{commandId:command.id,queries:0,certifiedRequests:0,
+      fullEnvelopeRequests:0,singlePipelineRequests:0,wave0Dispatches:0,continuationDispatches:0,bound:this.retainedStackCertificate?.maxEntries??null,
+      stack:this.stackDepth,eligible:this.retainedStackCertificate!==null&&this.retainedStackCertificate.maxEntries<=this.stackDepth&&this.leafCount<=65536};
+    route.queries++;route.wave0Dispatches++;
+    if(certifiedWave)route.certifiedRequests++;else if(useMultiWave)route.fullEnvelopeRequests++;else route.singlePipelineRequests++;
+    this.waveRouteEvidence=route;
     if (indirectDispatch !== undefined) {
       tracePass.dispatchWorkgroupsIndirect(indirectDispatch, queryIndirectOffset);
     } else {
       tracePass.dispatchWorkgroups(groups);
     }
 
-    if (useMultiWave && multiWaveLayout !== null && tracePair.cont !== null && multiWaveLayout.maxWaves > 1) {
+    if (useMultiWave && !certifiedWave && multiWaveLayout !== null && tracePair.cont !== null && multiWaveLayout.maxWaves > 1) {
       const contPipe = tracePair.cont;
-      const contGroup0 = this.device.createBindGroup({
-        layout: contPipe.getBindGroupLayout(0),
-        entries: baseTraceEntries
-      });
+      const contGroup0 = this.exactQueryBindGroup(command,contPipe,0,baseTraceEntries);
       tracePass.setPipeline(contPipe);
       tracePass.setBindGroup(0, contGroup0);
       for (let w = 1; w < multiWaveLayout.maxWaves; w++) {
@@ -1757,16 +2393,13 @@ export class GiSceneQuery extends GiGpuOwner {
         const readSlotOffset = (w >>> 1) * 16;
         tracePass.setBindGroup(
           1,
-          this.device.createBindGroup({
-            layout: contPipe.getBindGroupLayout(1),
-            entries: [
+          this.exactQueryBindGroup(command,contPipe,1,[
               { binding: 0, resource: { buffer: this.multiWaveArena! } },
               { binding: 1, resource: { buffer: this.multiWaveArgs![writeBank] } },
               { binding: 2, resource: { buffer: this.multiWaveUniforms[w]! } }
-            ]
-          })
+            ])
         );
-        tracePass.dispatchWorkgroupsIndirect(this.multiWaveArgs![readBank], readSlotOffset);
+        tracePass.dispatchWorkgroupsIndirect(this.multiWaveArgs![readBank], readSlotOffset);route.continuationDispatches++;
       }
     }
 
@@ -1782,8 +2415,8 @@ export class GiSceneQuery extends GiGpuOwner {
             : { label: "GI CWBVH-8 resolve" }
         )
       : pass!;
-    this.encodeHitAttributes(command, rays, hits, count, resolvePass, rayOffset, hitOffset, indirectDispatch, queryIndirectOffset);
-    resolvePass.end();
+    this.encodeHitAttributes(command, rays, hits, count, resolvePass, rayOffset, hitOffset, indirectDispatch, queryIndirectOffset, sourceHeightContext);
+    if(!shared)resolvePass.end();
   }
 
   /** Resolves hits against this query's retained directory and geometry, without tracing again. */
@@ -1796,55 +2429,34 @@ export class GiSceneQuery extends GiGpuOwner {
     rayOffset = 0,
     hitOffset = 0,
     indirectDispatch?: GPUBuffer,
-    indirectOffset = 0
+    indirectOffset = 0,
+    sourceHeightContext = false
   ): void {
     if (count === 0) {
       return;
     }
     const raySize = count * GI_SCENE_RAY_BYTES;
-    const hitSize = count * GI_SCENE_HIT_BYTES;
+    const hitSize = giSourceHeightHitBytes(count,sourceHeightContext);
     const groups = Math.ceil(count / GI_CWBVH8_WORKGROUP);
     if (!Number.isSafeInteger(count) || count < 0 ||
         rayOffset + raySize > rays.size || hitOffset + hitSize > hits.size ||
         groups > this.device.limits.maxComputeWorkgroupsPerDimension || this.leases.some(lease => !lease.valid)) {
       throw new RangeError("Attribute resolution exceeds its retained geometry or buffer range");
     }
-    const pipeline = this.bankPipelines.resolveAttributes;
+    const pipeline = sourceHeightContext ? (this.bankPipelines.resolveSourceHeightAttributes??this.sourceHeightAttributes) : this.bankPipelines.resolveAttributes;
     if (pipeline === null) {
       throw new Error("Post-hit attribute resolution requires maxStorageBuffersPerShaderStage >= 4 + bankCount");
     }
     this.observe(command);
-    let attrGroup: GPUBindGroup | undefined;
-    for (let i = 0; i < this.attrBindGroupCache.length; i++) {
-      const entry = this.attrBindGroupCache[i]!;
-      if (
-        entry.rays === rays &&
-        entry.hits === hits &&
-        entry.rayOffset === rayOffset &&
-        entry.raySize === raySize &&
-        entry.hitOffset === hitOffset &&
-        entry.hitSize === hitSize
-      ) {
-        attrGroup = entry.group;
-        break;
-      }
-    }
-    if (attrGroup === undefined) {
-      attrGroup = this.device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [
-          ...this.leases[0]!.banks.map((buffer, binding) => ({ binding, resource: { buffer } })),
-          { binding: 4, resource: { buffer: this.directories } },
-          { binding: 5, resource: { buffer: this.source.records } },
-          { binding: 6, resource: { buffer: rays, offset: rayOffset, size: raySize } },
-          { binding: 7, resource: { buffer: hits, offset: hitOffset, size: hitSize } }
-        ]
-      });
-      if (this.attrBindGroupCache.length >= 8) {
-        this.attrBindGroupCache.shift();
-      }
-      this.attrBindGroupCache.push({ rays, hits, rayOffset, raySize, hitOffset, hitSize, group: attrGroup });
-    }
+    const attrGroup=this.exactQueryBindGroup(command,pipeline,0,[
+      ...this.leases[0]!.banks.map((buffer, binding) => ({ binding, resource: { buffer } })),
+      { binding: 4, resource: { buffer: this.directories } },
+      { binding: 5, resource: { buffer: this.source.records } },
+      { binding: 6, resource: { buffer: rays, offset: rayOffset, size: raySize } },
+      { binding: 7, resource: { buffer: hits, offset: hitOffset, size: hitSize } },
+      ...(this.hasWindGeometry?[{binding:10,resource:{buffer:this.source.sourceSnapshot}}]:[]),
+      ...this.windEntries(command,11)
+    ],"attribute");
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, attrGroup);
     if (indirectDispatch !== undefined) {
@@ -1860,7 +2472,7 @@ export class GiSceneQuery extends GiGpuOwner {
    * barycentric evaluation, and generic dual-interface Fresnel + Beer-Lambert RGB transmittance.
    */
   async prepareShadow(): Promise<void> {
-    this.shadowPipelines ??= await compileShadowPipelines(this.device);
+    this.shadowPipelines ??= await compileShadowPipelines(this.device,PipelineCompilationPriority.Normal,this.hasMissingSubtrees,this.hasWindGeometry);
   }
 
   /** Returns whether the compact 36 B/tri CWBVH-8 triangle cache is ready for inline shadow rays. */
@@ -1893,6 +2505,23 @@ export class GiSceneQuery extends GiGpuOwner {
   private shadowOpticsBuffer: GPUBuffer | null = null;
   private shadowHasTransparentCasters = false;
   private shadowHasAlphaTestedGeometry = false;
+  private exactZeroAlphaCommand: GPUCommandContext | null = null;
+  private readonly exactAlphaRouteEvidence = {commandId:-1,traceCalls:0,qualifiedCalls:0,skippedCalls:0,maskCalls:0,
+    knownDirectRays:0,indirectCapacity:0,sourceHeightCalls:0,coverageClearSkips:0,coverageClearDispatches:0};
+  get lastExactAlphaRouteEvidence(): Readonly<typeof this.exactAlphaRouteEvidence> {return this.exactAlphaRouteEvidence;}
+  // Encode-side command fact only, no GPU readback or inferred indirect count.
+  recordExactAlphaRoute(command:GPUCommandContext,qualified:boolean,skip:boolean,count:number,indirect:boolean,height:boolean):void {
+    const r=this.exactAlphaRouteEvidence;
+    if(r.commandId!==command.id){r.commandId=command.id;r.traceCalls=0;r.qualifiedCalls=0;r.skippedCalls=0;r.maskCalls=0;
+      r.knownDirectRays=0;r.indirectCapacity=0;r.sourceHeightCalls=0;r.coverageClearSkips=0;r.coverageClearDispatches=0;}
+    r.traceCalls++;if(qualified)r.qualifiedCalls++;if(skip)r.skippedCalls++;else r.maskCalls++;
+    if(indirect)r.indirectCapacity+=count;else r.knownDirectRays+=count;if(height)r.sourceHeightCalls++;
+  }
+  recordExactCoverageClear(command:GPUCommandContext,skipped:boolean):void{
+    const r=this.exactAlphaRouteEvidence;
+    if(r.commandId!==command.id)return;
+    if(skipped)r.coverageClearSkips++;else r.coverageClearDispatches++;
+  }
   private shadowHasAlphaTestedCasters = false;
   private shadowHasUnbackedAlphaTestedCasters = false;
   private shadowOpticsEpochValue = 0;
@@ -1906,6 +2535,7 @@ export class GiSceneQuery extends GiGpuOwner {
     readonly optics?: GPUBuffer | null;
     readonly hasTransparentCasters?: boolean;
     readonly hasAlphaTestedGeometry?: boolean;
+    readonly qualifiedZeroAlpha?: Readonly<{ command: GPUCommandContext; source: GeometryQueryInstanceSnapshot }>;
     readonly hasAlphaTestedCasters?: boolean;
     readonly hasUnbackedAlphaTestedCasters?: boolean;
     readonly opticsEpoch?: number;
@@ -1928,6 +2558,15 @@ export class GiSceneQuery extends GiGpuOwner {
     this.shadowHasTransparentCasters = options.hasTransparentCasters === true;
     this.shadowHasAlphaTestedCasters = options.hasAlphaTestedCasters === true;
     this.shadowHasAlphaTestedGeometry = options.hasAlphaTestedGeometry ?? this.shadowHasAlphaTestedCasters;
+    // The default false is not evidence. WorldSceneQuery supplies this proof
+    // only after qualifying the complete current generation and scanning every
+    // actual Active instance, including non-shadow-casters. A new command or
+    // unqualified publication cannot inherit a previous negative certificate.
+    const zero = options.qualifiedZeroAlpha;
+    this.exactZeroAlphaCommand = zero !== undefined && options.hasAlphaTestedGeometry === false &&
+      zero.source.sourceSnapshot === this.source.sourceSnapshot && zero.source.instanceFlags === this.source.instanceFlags &&
+      zero.source.count === this.source.count && zero.source.instanceFlags.length === this.source.count &&
+      zero.source.pendingInstanceCount === 0 && zero.source.isCurrent(zero.command) ? zero.command : null;
     this.shadowHasUnbackedAlphaTestedCasters = options.hasUnbackedAlphaTestedCasters === true;
   }
 
@@ -1945,6 +2584,10 @@ export class GiSceneQuery extends GiGpuOwner {
 
   get hasAlphaOmmShadowCasters(): boolean {
     return this.shadowOmmWords !== null;
+  }
+
+  hasQualifiedZeroAlphaGeometry(command: GPUCommandContext): boolean {
+    return this.exactZeroAlphaCommand === command && !command.closed;
   }
 
   get hasAlphaTestedGeometry(): boolean {
@@ -1977,6 +2620,7 @@ export class GiSceneQuery extends GiGpuOwner {
       optics,omm,this.triangleOrig!,this.triangleNormals!,this.physToOrdinal];
     const authored=authoredMaterialProfileForOptics(optics);
     if(authored!==null)sources.push(authored);
+
     let bytes=0;for(const source of sources)bytes+=source.size;
     const current=this.coreMetaCommand;
     const reusable=this.coreMetaSnapshots.find(item=>this.coreMetaLayoutMatches(item,sources,bytes)&&
@@ -1987,11 +2631,11 @@ export class GiSceneQuery extends GiGpuOwner {
           item.omm===(this.shadowOmmWords??this.empty)&&item.revision===this.coreMetaRevision&&
           item.opticsEpoch===this.shadowOpticsEpochValue&&item.ommEpoch===this.shadowOmmEpochValue&&
           item.dynamicSources.every((source,index)=>source===sources[index]))));
-    if(reusable)return reusable.configs.size>=2||this.byteLength+80<=this.maximumBytes;
+    if(reusable)return reusable.configs.size>=2||this.byteLength+96<=this.maximumBytes;
     return (
       bytes <= this.device.limits.maxStorageBufferBindingSize &&
       bytes <= this.device.limits.maxBufferSize &&
-      this.byteLength + bytes + 160 <= this.maximumBytes
+      this.byteLength + bytes + 192 + (this.missingFeedbackRing===null?3*this.feedbackBytes:0) <= this.maximumBytes
     );
   }
 
@@ -2023,8 +2667,85 @@ export class GiSceneQuery extends GiGpuOwner {
         { binding: 7, resource: { buffer: override?.ommWords ?? this.shadowOmmWords ?? this.empty } },
         { binding: 8, resource: { buffer: override?.optics ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics } },
         { binding: 9, resource: { buffer: this.limits } },
-        { binding: 10, resource: { buffer: this.triangleOrig } }
+        { binding: 10, resource: { buffer: this.triangleOrig } },
+        ...(this.hasWindGeometry?[{binding:11,resource:{buffer:this.wpoInfo!}}]:[]),
+        ...this.windEntries(command,12)
       ]
+    });
+  }
+
+  private captureMissingFeedback(command:GPUCommandContext):void{
+    const bytes=this.feedbackBytes;
+    if(bytes===0||this.feedbackCommand===command)return;
+    if(this.feedbackCommand!==null)throw new Error("World query feedback has an unsubmitted producer");
+    this.feedbackCommand=command;
+    this.observe(command);
+    let settle!:(qualified:boolean)=>void;
+    const qualification=new Promise<boolean>(resolve=>{settle=resolve;});
+    this.feedbackQualification.set(command,qualification);
+    if(this.missingFeedbackRing===null){
+      if(this.byteLength+3*bytes>this.maximumBytes){
+        this.missingFeedbackOverflow++;
+        this.feedbackCommand=null;
+        command.clearBuffer(this.cwbvh8Leaves,0,bytes);
+        settle(false);
+        return;
+      }
+      this.missingFeedbackRing=new GpuGeometryDemandReadbackRingV1({device:this.device,bytesPerSlot:bytes});
+      const ring=this.missingFeedbackRing;this.releases.push(()=>{
+        for(const resolve of this.feedbackResolvers.values())resolve(false);
+        this.feedbackResolvers.clear();
+        ring.destroy();
+      });
+    }
+    const ring=this.missingFeedbackRing;
+    command.clearBuffer(this.cwbvh8Leaves,0,bytes);
+    const sequence=++this.missingFeedbackSerial;
+    this.feedbackResolvers.set(sequence,settle);
+    const resolveSequence=(id:number,value:boolean):void=>{
+      const resolve=this.feedbackResolvers.get(id);this.feedbackResolvers.delete(id);resolve?.(value);
+    };
+    let slot:number|undefined;
+    command.onBeforeFinish.addOne(()=>{
+      slot=ring.encode(command.gpu_encoder,this.cwbvh8Leaves,sequence,bytes);
+      if(slot===undefined){this.missingFeedbackOverflow++;resolveSequence(sequence,false);}
+    });
+    command.observeSubmission({
+      submitted:fence=>{
+        this.feedbackCommand=null;
+        if(slot===undefined)return;
+        ring.commit(slot);
+        // Never block ordinary rendering. Map only after the exact submitted
+        // consumer commands and copy have completed successfully.
+        void fence.then(()=>ring.poll(sequence+1)).then(results=>{
+          for(const result of results){
+            const words=new Uint32Array(result.bytes);
+            const noMissing=words.length===GI_SCENE_MISSING_FEEDBACK_WORDS&&words.every(word=>word===0);
+            resolveSequence(result.frameIndex,noMissing&&this.valid&&this.leasesValid);
+            if(words[GI_SCENE_MISSING_FEEDBACK_WORDS-1]!==0)this.missingFeedbackOverflow++;
+            const requests:GiMissingSubtreeRequest[]=[];
+            for(let word=0;word<GI_SCENE_MISSING_FEEDBACK_WORDS-1;word++){
+              let mask=words[word]!;
+              while(mask!==0){
+                const bit=31-Math.clz32(mask&-mask);
+                const request=this.missingRequestByLeaf.get(word*32+bit);
+                if(request!==undefined)requests.push(request);else this.missingFeedbackOverflow++;
+                mask=(mask&(mask-1))>>>0;
+              }
+            }
+            this.missingFeedbackCount+=requests.length;
+            if(this.valid&&this.leasesValid&&requests.length)this.source.onMissingFeedback?.(requests);
+            ring.release(result.slotIndex);
+          }
+        }).catch(()=>{
+          this.missingFeedbackOverflow++;
+          // A failed map can release multiple earlier ring slots. No pending
+          // qualification is allowed to survive as a successful proof.
+          for(const id of this.feedbackResolvers.keys())resolveSequence(id,false);
+        });
+      },
+      aborted:()=>{this.feedbackCommand=null;if(slot!==undefined)ring.cancel(slot);resolveSequence(sequence,false);},
+      failed:()=>{this.feedbackCommand=null;this.missingFeedbackOverflow++;resolveSequence(sequence,false);}
     });
   }
 
@@ -2049,7 +2770,9 @@ export class GiSceneQuery extends GiGpuOwner {
     const sources = [this.top, this.instanceCwbvh, this.source.sourceSnapshot, this.source.records,
       optics, omm, this.triangleOrig, this.triangleNormals, this.physToOrdinal];
     const authored=authoredMaterialProfileForOptics(optics);
+    const authoredIndex=authored===null?-1:sources.length;
     if(authored!==null)sources.push(authored);
+
     let bytes=0;for(const source of sources)bytes+=source.size;
     const sameLayout=(item:CoreMetaSnapshot):boolean=>this.coreMetaLayoutMatches(item,sources,bytes);
     const sameDynamic=(item:CoreMetaSnapshot):boolean=>item.dynamicSources.every((source,index)=>source===sources[index]);
@@ -2067,10 +2790,10 @@ export class GiSceneQuery extends GiGpuOwner {
     const dynamicSourcesChanged=snapshot!==undefined&&!sameDynamic(snapshot);
     if(!snapshot){
       if(bytes>this.device.limits.maxStorageBufferBindingSize||
-         bytes>this.device.limits.maxBufferSize||this.byteLength+bytes+160>this.maximumBytes)return null;
+         bytes>this.device.limits.maxBufferSize||this.byteLength+bytes+192+(this.missingFeedbackRing===null?3*this.feedbackBytes:0)>this.maximumBytes)return null;
       const arena=this.allocate("Core8 merged CWBVH meta arena",bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
       const offsets=new Uint32Array(sources.length);let offset=0;for(let i=0;i<sources.length;i++){offsets[i]=offset/4;offset+=sources[i]!.size;}
-      snapshot={optics,omm,arena,offsets,layoutBytes:bytes,staticSources:sources.slice(6),dynamicSources:sources.slice(0,4),configs:new Map(),shadowGroups:new Map(),shadeGroups:new Map(),
+      snapshot={optics,omm,arena,offsets,layoutBytes:bytes,staticSources:sources.slice(6),authoredIndex,dynamicSources:sources.slice(0,4),configs:new Map(),shadowGroups:new Map(),shadeGroups:new Map(),
         revision:-1,opticsEpoch:-2,ommEpoch:-2,lastCommand:null};
       this.coreMetaSnapshots.push(snapshot);
     }
@@ -2114,7 +2837,25 @@ export class GiSceneQuery extends GiGpuOwner {
     const opticsDirty=firstUse||opticsSourceChanged||snapshot.opticsEpoch!==effectiveOpticsEpoch;
     const ommDirty=firstUse||ommSourceChanged||snapshot.ommEpoch!==effectiveOmmEpoch;
     if (firstUse || dynamicDirty || opticsDirty || ommDirty) {
+      const sparseMeta = !firstUse && dynamicDirty && !dynamicSourcesChanged && this.metaDelta != null &&
+        snapshot.revision===this.metaDelta.previousRevision;
+      const copyOrdinals = (index:number,ordinals:readonly number[],stride:number): void => {
+        for(let i=0;i<ordinals.length;){
+          const first=ordinals[i]!;
+          let end=i+1;while(end<ordinals.length&&ordinals[end]===ordinals[end-1]!+1)end++;
+          const offset=first*stride;
+          command.copyBufferToBuffer(sources[index]!,offset,snapshot!.arena,snapshot!.offsets[index]!*4+offset,(end-i)*stride);
+          i=end;
+        }
+      };
       for (const [index, source] of sources.entries()) {
+        if(sparseMeta&&index<4){
+          const delta=this.metaDelta!;
+          if(index===0&&!delta.topChanged)continue;
+          if(index===1&&(!delta.topChanged||this.stableRefitDone))continue;
+          if(index===2){copyOrdinals(index,delta.delta.ordinals!,GPU_INSTANCE_RECORD_STRIDE);continue;}
+          if(index===3){copyOrdinals(index,delta.delta.transformOrdinals!,128);continue;}
+        }
         const shouldCopy =
           firstUse ||
           (dynamicDirty && index < 4) ||
@@ -2148,13 +2889,16 @@ export class GiSceneQuery extends GiGpuOwner {
     if (cached !== undefined) return cached;
     let config = snapshot.configs.get(smooth);
     if (config === undefined) {
-      if (this.byteLength + 80 > this.maximumBytes) return null;
+      if (this.byteLength + 96 > this.maximumBytes) return null;
       const words = new Uint32Array([
         this.source.count, 256, 768, this.leafCount,
         ...snapshot.offsets.subarray(0, 8),
         Math.floor(this.instanceCwbvh.size / 16), Math.floor(snapshot.optics.size / 48), snapshot.omm.size / 4,
         smooth ? this.index.primitives : 0, snapshot.offsets[8]!, this.physToOrdinalCount,
-        snapshot.offsets[9] ?? 0, (snapshot.staticSources[3]?.size ?? 0)/(4*AUTHORED_MATERIAL_PROFILE_WORDS)
+        snapshot.authoredIndex>=0?snapshot.offsets[snapshot.authoredIndex]!:0,
+        snapshot.authoredIndex>=0?(snapshot.staticSources[snapshot.authoredIndex-6]?.size??0)/(4*AUTHORED_MATERIAL_PROFILE_WORDS):0,
+        this.wpoTailWords>0?snapshot.offsets[6]!+this.wpoTailOffsetWords:0,
+        this.wpoTailWords,this.index.primitives,0
       ]);
       config = this.allocate("Core8 immutable CWBVH meta config", words.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.device.queue.writeBuffer(config, 0, words);
@@ -2162,13 +2906,47 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     const buffers = shade ? [this.triangleCache, snapshot.arena, config] :
       [this.cwbvh8Nodes, this.cwbvh8Leaves, this.triangleCache, snapshot.arena, config];
-    const group = this.device.createBindGroup({ layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) });
+    const group = this.device.createBindGroup({ layout, entries: [
+      ...buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+      ...this.windEntries(command,11)
+    ] });
     if (variants === undefined) {
       variants = new Map();
       groups.set(layout, variants);
     }
     variants.set(smooth, group);
     return group;
+  }
+
+  /** Asynchronous exact immutable small-shell proof from the same compact
+   * triangle cache consumed by world rays. No CPU wait or full-scene readback.
+   * Certificate lifetime is this precise query/cache lease, never another cut. */
+  packedSolidCertificate(command:GPUCommandContext,source:PackedSolidSource):PackedSolidCertificate|null{
+    if(command.closed||!this.valid||!this.leasesValid||this.hasMissingSubtrees||this.triangleCache===null)return null;
+    const key=`${source.product}/${source.generation}/${source.reference}`;
+    const cached=this.packedSolidCertificates.get(key);
+    if(cached!==undefined)return cached==="pending"?null:cached;
+    const plan=packedSolidRanges(this.leases,this.index,source);
+    if(!plan){this.packedSolidCertificates.set(key,null);return null;}
+    let read:GPUBuffer;
+    try{read=this.allocate("small packed solid proof readback",plan.triangles*GI_CWBVH8_TRIANGLE_BYTES,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);}
+    catch{return null;}
+    this.packedSolidCertificates.set(key,"pending");this.observe(command);this.ensureTopLevelBuilt(command);
+    let offset=0;
+    for(const range of plan.ranges){const size=range.count*GI_CWBVH8_TRIANGLE_BYTES;
+      command.copyBufferToBuffer(this.triangleCache,range.first*GI_CWBVH8_TRIANGLE_BYTES,read,offset,size);offset+=size;}
+    let completed=false;
+    const fail=()=>{if(completed)return;completed=true;this.packedSolidCertificates.delete(key);this.releaseUnsubmitted([read]);};
+    command.onAborted.addOne(fail);
+    void command.gpuDone.then(async()=>{
+      if(completed)return;
+      try{await read.mapAsync(GPUMapMode.READ);
+        const valid=certifyPackedSolidShell(new Uint32Array(read.getMappedRange(),0,plan.triangles*9));
+        read.unmap();if(this.valid&&this.leasesValid)this.packedSolidCertificates.set(key,valid?plan:null);
+      }catch{this.packedSolidCertificates.delete(key);}
+      finally{completed=true;this.releaseAfterFence([read],Promise.resolve());}
+    },()=>{if(!completed){completed=true;this.packedSolidCertificates.delete(key);}});
+    return null;
   }
 
   encodeInlineCore8ShadowGroup(command: GPUCommandContext, layout: GPUBindGroupLayout, override?: CoreMetaOverrides): GPUBindGroup | null {
@@ -2230,7 +3008,9 @@ export class GiSceneQuery extends GiGpuOwner {
         // Opaque-OMM shader now has no material optics references; auto-layout omits binding 10.
         ...(opaqueOmm ? [] : [{ binding: 10, resource: { buffer: options?.optics ?? this.emptyShadowOptics } }]),
         { binding: 11, resource: { buffer: this.limits } },
-        { binding: 12, resource: { buffer: this.triangleOrig! } }
+        { binding: 12, resource: { buffer: this.triangleOrig! } },
+        ...(this.hasWindGeometry?[{binding:13,resource:{buffer:this.wpoInfo!}}]:[]),
+        ...this.windEntries(command,14)
       ]
     });
     const pass =

@@ -12,13 +12,13 @@ import { resolveDepthAttachmentView, resolveTextureView } from "../RenderTargetV
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
 import { atmosphereCelestialWgsl } from "../../shaders/atmosphere/celestial.js";
-import { FOG_TYPES_AND_SAMPLING_WGSL } from "../../shaders/fog.js";
+import { FOG_TYPES_AND_SAMPLING_WGSL, FOG_RGB_CAMERA_WGSL } from "../../shaders/fog.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import type { StartupOpticalReceipt } from "../program/StartupOpticalReceipt.js";
-import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native/native_transparency.js";
+import { NATIVE_LAYERED_OIT_WGSL, NATIVE_OIT_ARENA_WGSL, NATIVE_OIT_EXACT_RESOLVE_WGSL } from "../../shaders/native/native_transparency.js";
 
 /** One output writer; existing atmosphere, W2 unified three-segment fog
  * and octahedral kernels compose once into FinalHDR. 8x8 independent pixels, no atomics/barriers. */
@@ -29,15 +29,18 @@ export function environmentResolveWgsl(
   clouds = false,
   fog = false,
   diagnostic = false,
-  lightingTerms = false
+  lightingTerms = false,
+  rgbExtinction=false
 ): string {
   const useFog = physical && fog;
+  const useRgbFog=useFog&&rgbExtinction;
   let source = /* wgsl */ `
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
 ${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
+${useRgbFog?FOG_RGB_CAMERA_WGSL:""}
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
 @group(0) @binding(1) var depth: texture_depth_2d;
 @group(0) @binding(2) var<uniform> camera: CommandEncoder;
@@ -210,6 +213,7 @@ ${
 @group(0) @binding(34) var<uniform> fog_params: FogParameters;
 @group(0) @binding(35) var fog_integrated: texture_3d<f32>;
 @group(0) @binding(36) var fog_sky_irradiance: texture_2d<f32>;
+${useRgbFog?"@group(0) @binding(37) var fog_integrated_transmittance:texture_3d<f32>;":""}
 `
     : ""
 }
@@ -221,6 +225,8 @@ ${
 ${NATIVE_LAYERED_OIT_WGSL}
 @group(0) @binding(17) var oit_near: texture_2d<f32>;
 @group(0) @binding(18) var<storage, read> oit_layers: array<u32>;
+${NATIVE_OIT_ARENA_WGSL}
+${NATIVE_OIT_EXACT_RESOLVE_WGSL}
 `
     : ""
 }
@@ -449,7 +455,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }`
             : ""
         }
-        let fog_sky = fog_evaluate_unified_horizon_lit(
+        let fog_sky = ${useRgbFog?"fog_evaluate_unified_horizon_lit_rgb":"fog_evaluate_unified_horizon_lit"}(
           uv,
           sky_fog_origin,
           direction,
@@ -460,7 +466,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           sky_h_rad,
           fog_params,
           environment,
-          fog_integrated,
+          fog_integrated,${useRgbFog?"fog_integrated_transmittance,":""}
           transmittance,
           fog_sky_irradiance,
           lut_sampler
@@ -522,7 +528,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           lut_sampler
         ) * environment.sky_luminance_scale;
       }
-      let fog_opt = fog_evaluate_unified_horizon_lit(
+      let fog_opt = ${useRgbFog?"fog_evaluate_unified_horizon_lit_rgb":"fog_evaluate_unified_horizon_lit"}(
         uv,
         origin,
         direction,
@@ -533,7 +539,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         op_h_rad,
         fog_params,
         environment,
-        fog_integrated,
+        fog_integrated,${useRgbFog?"fog_integrated_transmittance,":""}
         transmittance,
         fog_sky_irradiance,
         lut_sampler
@@ -639,7 +645,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   // Load r32float reveal first; skip 40 B/px (accum + near + layers) reads on opaque pixels (reveal >= 1.0).
   let reveal = clamp(textureLoad(oit_reveal, pixel, 0).r, 0.0, 1.0);
   let coverage = 1.0 - reveal;
-  if (reveal < 1.0) {
+  let oitPixels=size.x*size.y;let oitPixel=id.y*size.x+id.x;
+  var oitHasRecord=false;
+  if arrayLength(&oit_layers)>=native_oit_records(oitPixels){
+    oitHasRecord=oit_layers[native_oit_header(oitPixels)]!=0u&&oit_layers[native_oit_header(oitPixels)+4u+oitPixel]!=0u;
+  }
+  if (reveal < 1.0 || oitHasRecord) {
+    let exact=native_oit_exact(oitPixels,oitPixel);
+    if exact.valid {result=exact.color+exact.transmission*result;} else {
     let accumulation = textureLoad(oit_accum, pixel, 0);
     let offset = (id.y * size.x + id.x) * NATIVE_OIT_LAYERS;
     var transmission = 1.0;
@@ -662,12 +675,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (weight_sum > 0.0) {
       result += coverage * contribution / weight_sum;
     }
+    }
   }
   ${
     lightingTerms
       ? `{
     let term_idx = id.y * size.x + id.x;
-    if (reveal < 1.0) {
+    if (reveal < 1.0 || oitHasRecord) {
       let trans_709 = clamp(
         eengine_linear_rec2020_to_rec709(result - pre_oit_result) / max(exposure, 1.0e-20),
         vec3f(-65504.0),
@@ -972,10 +986,12 @@ export class EnvironmentResolvePass {
     clouds = false,
     fog = false,
     diagnostic = false,
-    lightingTerms = false
+    lightingTerms = false,
+    rgbExtinction=false
   ): PreparedComputePipeline {
     const useFog = physical && fog;
-    const key = `${physical}/${oit}/${masks}/${clouds}/${useFog}/${diagnostic}/${lightingTerms}`;
+    const useRgbFog=useFog&&rgbExtinction;
+    const key = `${physical}/${oit}/${masks}/${clouds}/${useFog}/${diagnostic}/${lightingTerms}/${useRgbFog}`;
     let pipeline = this.pipelines.get(key);
     if (pipeline) {
       return pipeline;
@@ -1015,7 +1031,8 @@ export class EnvironmentResolvePass {
       entries.push(
         buffer(34, "uniform"),
         texture(35, "float", "3d"),
-        texture(36, "float", "2d")
+        texture(36, "float", "2d"),
+        ...(useRgbFog?[texture(37,"float","3d")]:[])
       );
     }
     if (oit) {
@@ -1053,7 +1070,7 @@ export class EnvironmentResolvePass {
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
         module: this.device.createShaderModule({
-          code: environmentResolveWgsl(physical, oit, masks, clouds, useFog, diagnostic, lightingTerms)
+          code: environmentResolveWgsl(physical, oit, masks, clouds, useFog, diagnostic, lightingTerms,useRgbFog)
         }),
         entryPoint: "main"
       }
@@ -1113,18 +1130,19 @@ export class EnvironmentResolvePass {
     masks: boolean;
     clouds: boolean;
     fog?: boolean;
+    rgbExtinction?:boolean;
     diagnostic?: boolean;
   }): Promise<void> {
     if (profile) {
-      const { physical, oit, masks, clouds, fog = false, diagnostic = false } = profile;
+      const { physical, oit, masks, clouds, fog = false, diagnostic = false,rgbExtinction=false } = profile;
       const jobs: Promise<unknown>[] = [
-        this.pipeline(physical, oit, masks, clouds, fog, false).prepare()
+        this.pipeline(physical, oit, masks, clouds, fog, false,false,rgbExtinction).prepare()
       ];
       if (!oit && !masks && !clouds && !fog) {
         jobs.push(this.skyOnlyPipeline(physical).prepare());
       }
       if (diagnostic && clouds) {
-        jobs.push(this.pipeline(physical, oit, masks, clouds, fog, true).prepare());
+        jobs.push(this.pipeline(physical, oit, masks, clouds, fog, true,false,rgbExtinction).prepare());
       }
       await Promise.all(jobs);
       return;
@@ -1160,6 +1178,7 @@ export class EnvironmentResolvePass {
       fog?: {
         parameters: ResourceId;
         integrated: ResourceId;
+        integratedTransmittance?:ResourceId;
         skyIrradiance: ResourceId;
       };
       clouds?: {
@@ -1179,6 +1198,7 @@ export class EnvironmentResolvePass {
   ): ResourceId {
     const physical = input.environment !== undefined;
     const hasFog = physical && input.fog !== undefined;
+    const hasRgbFog=hasFog&&input.fog?.integratedTransmittance!==undefined;
     if (
       input.skyOnlyInPlace === true &&
       !input.oit &&
@@ -1265,10 +1285,10 @@ export class EnvironmentResolvePass {
       !!input.oit,
       !!input.temporal,
       !!input.clouds,
-      hasFog
+      hasFog,false,false,hasRgbFog
     );
     const diagnosticPipeline = input.clouds
-      ? this.pipeline(physical, !!input.oit, !!input.temporal, true, hasFog, true)
+      ? this.pipeline(physical, !!input.oit, !!input.temporal, true, hasFog, true,false,hasRgbFog)
       : null;
     const node = graph.add("Environment/Unified Resolve", input, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
@@ -1308,7 +1328,8 @@ export class EnvironmentResolvePass {
         entries.push(
           { binding: 34, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
           { binding: 35, resource: resolveTextureView(resources.get(data.fog.integrated)) },
-          { binding: 36, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) }
+          { binding: 36, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) },
+          ...(hasRgbFog?[{binding:37,resource:resolveTextureView(resources.get(data.fog.integratedTransmittance!))}]:[])
         );
       }
       if (data.clouds) {
@@ -1352,7 +1373,7 @@ export class EnvironmentResolvePass {
           !!data.clouds,
           hasFog,
           false,
-          true
+          true,hasRgbFog
         );
         if (termsPipe.isPrepared) {
           activePipeline = termsPipe;
@@ -1380,6 +1401,9 @@ export class EnvironmentResolvePass {
       pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
       pass.end();
       const receipt = data.startupOptical?.startupOpticalReceipt;
+      if(receipt&&data.oit?.layers!==undefined){
+        receipt.consume("transparency","environment",command,[resources.get(data.oit.layers) as GPUBuffer],true);
+      }
       if (receipt && data.clouds) {
         receipt.consume("clouds", "environment", command, [
           resources.get(data.clouds.luminance) as GPUTexture,
@@ -1390,7 +1414,8 @@ export class EnvironmentResolvePass {
       if (receipt && hasFog && data.fog) {
         receipt.consume("fog", "environment", command, [
           resources.get(data.fog.parameters) as GPUBuffer,
-          resources.get(data.fog.integrated) as GPUTextureView
+          resources.get(data.fog.integrated) as GPUTextureView,
+          ...(hasRgbFog?[resources.get(data.fog.integratedTransmittance!) as GPUTextureView]:[])
         ], true);
       }
     });
@@ -1418,6 +1443,7 @@ export class EnvironmentResolvePass {
       input.aerialPerspective,
       input.fog?.parameters,
       input.fog?.integrated,
+      input.fog?.integratedTransmittance,
       input.fog?.skyIrradiance,
       input.clouds?.parameters,
       input.clouds?.luminance,

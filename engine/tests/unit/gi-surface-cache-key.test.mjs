@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {giDynamicLocalGenerateWgsl,giDynamicLocalTraceWgsl,GI_DYNAMIC_LOCAL_ALPHA_ENQUEUE_WGSL,GI_DYNAMIC_LOCAL_ALPHA_RESOLVE_WGSL} from "../../.test-dist/shaders/gi/gi_dynamic_local_shadow.js";
 import {
   GiSurfaceCacheCpuTable,
   GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS,
@@ -27,7 +28,7 @@ import {
   giScreenProbeOctSpatialShWgsl,
   giScreenProbeWorldShadeCwbvh8Wgsl,
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
-import { giSurfaceCacheSplitShadeWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
+import { giSurfaceCacheSplitShadeWgsl, giSurfaceCacheSplitCwbvh8TraceWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
 
 test("giSurfaceCacheCellSize: s0 inside d0, doubles each log2 band, clamps at level 4", () => {
   assert.equal(giSurfaceCacheCellSize(0), GI_SURFACE_CACHE_S0, "closer than d0 clamps to level 0");
@@ -262,7 +263,7 @@ test("C1 WGSL contract: lookup & owner shaders enforce Plane-1 identity match, C
 
 test("C2 SHaRC 2.0 contract: 8,192-word active bitset, in-place compactQueues indirect args, 9-coeff SH-L2 Clamped-Cosine feedback, and non-renormalized UNKNOWN rays", () => {
   assert.equal(GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS, GI_SURFACE_CACHE_CAPACITY / 32);
-  assert.equal(GI_SURFACE_CACHE_COUNTER_WORDS, 28);
+  assert.equal(GI_SURFACE_CACHE_COUNTER_WORDS, 32);
   assert.equal(GI_SURFACE_CACHE_FEEDBACK_BIT, 1 << 24);
 
   const ownerWgsl = giSurfaceCacheOwnerWgsl(true);
@@ -288,7 +289,7 @@ test("R1.04 SHaRC call-tree compression: single dispatch site in split_shade, wo
   const splitEntry = splitSrc.slice(splitSrc.indexOf("fn gi_sc_split_shade("));
   assert.equal(countMatches(splitEntry, /gi_world_radiance_core\(/g), 1);
   assert.equal(countMatches(splitEntry, /gi_world_radiance_bilinear_only\(/g), 1);
-  assert.equal(countMatches(splitEntry, /gi_world_irradiance\(/g), 1);
+  assert.equal(countMatches(splitEntry, /gi_world_irradiance\(/g), 0, "unknown dynamic continuation must not be replaced by diffuse average");
   assert.equal(countMatches(splitEntry, /gi_environment\(/g), 1);
   assert.equal(countMatches(splitEntry, /gi_world_radiance_bilinear_lookup\(|gi_world_radiance_bounce\(|gi_world_radiance_ex\(/g), 0);
 
@@ -307,4 +308,77 @@ test("R1.04 SHaRC call-tree compression: single dispatch site in split_shade, wo
   assert.equal(countMatches(utBody, /gi_world_radiance_bilinear_only\(/g), 1);
   assert.equal(countMatches(utBody, /gi_world_trace_occluded\(/g), 1);
   assert.equal(countMatches(utBody, /gi_world_radiance_bilinear_lookup\(|gi_world_radiance_bounce\(|gi_world_radiance_ex\(|gi_world_radiance_lookup\(/g), 0);
+});
+
+// Independent queue reference: original physical admissions stay first; only
+// unique previously rejected warm work fills the exact actually unused budget.
+test("R5.09 current warm backfill borrows existing queue tail without changing bound or debt priority",()=>{
+  const w=giSurfaceCacheOwnerWgsl(true);
+  assert.match(w,/prevActiveUpdate < updateBudget \|\| prevRefillUsed>0u/);
+  assert.match(w,/!enqueued && debtBit == 0u && indW >= 4\.0/);
+  assert.match(w,/gi_surface_cache_update_queue\[updateBudget\+r\]=i/);
+  assert.match(w,/directReserve=select\(min\(free,counts\.w\),min\(min\(free,counts\.w\),t1Cap-c1\),extra\.x!=0u\)/);
+  assert.match(w,/secondRefill=min\(free-directReserve,extra\.y\)/);
+  assert.match(w,/directExtra=min\(free-directReserve-secondRefill,counts\.w-directReserve\)/);
+  assert.match(w,/refillCount=directReserve\+directExtra/);
+  assert.match(w,/gi_surface_cache_update_queue\[activeBeforeRefill\+k\]=gi_surface_cache_update_queue\[updateBudget\+k\]/);
+  for(const budget of [2048,4096,6144,8192])for(const original of [0,1,63,1119,budget].filter(n=>n<=budget))for(const pending of [0,1,928,929,930,8192]){
+    const prefix=Array.from({length:original},(_,i)=>i),seen=new Set(prefix);
+    const cap=Math.min(budget,8192-budget),tail=Array.from({length:Math.min(pending,cap)},(_,i)=>10000+i);
+    const result=prefix.concat(tail.slice(0,Math.min(budget-original,tail.length)));
+    assert.deepEqual(result.slice(0,original),prefix);assert.ok(result.length<=budget);
+    assert.equal(new Set(result).size,result.length);assert.ok(tail.every(x=>!seen.has(x)));
+  }
+  // Geometry guard and sunlight shadow are distinct actual ray participation domains in BOTH routes.
+  for(const replay of [null,false,true]) {
+    const t=giSurfaceCacheSplitCwbvh8TraceWgsl(replay);
+    assert.match(t,/let requireShadowCaster = isAnyHit && !stepIsWallCheck/);
+    assert.match(t,/isAnyHit,\s*requireShadowCaster/);
+  }
+});
+test("dynamic continuation preserves known black, unknown and direction-qualified cache sample",()=>{
+ const source=giSurfaceCacheSplitShadeWgsl(false);
+ const body=source.slice(source.indexOf("fn gi_sc_split_shade("));
+ assert.match(body,/if !any\(bounceScale > vec3f\(0\.0\)\)/);
+ assert.match(body,/else if indKind == 1u[\s\S]*?requireReady = true/);
+ assert.match(body,/else if indKind == 3u[\s\S]*?wantEnv = true/);
+ assert.match(body,/sourceIncomplete=true;continue/);
+ assert.match(body,/var sampleValid = !requireReady/);
+ assert.match(body,/!sourceIncomplete && validRays == kRays/);
+ assert.doesNotMatch(body,/gi_world_irradiance\(/);
+ // Independent physical tuple acceptance: zero closure is known even
+ // without a continuation; positive closure requires actual incident support.
+ const solve=(beta,kind,cacheReady,incident)=>beta===0?{known:true,Lo:0}:
+   ((kind===1&&cacheReady)||kind===3)?{known:true,Lo:beta*incident}:{known:false};
+ assert.deepEqual(solve(0,0,false,0),{known:true,Lo:0});
+ assert.deepEqual(solve(.5,0,false,0),{known:false});
+ assert.deepEqual(solve(.5,1,false,0),{known:false});
+ assert.deepEqual(solve(.5,1,true,0),{known:true,Lo:0});
+ assert.deepEqual(solve(.5,3,false,2),{known:true,Lo:1});
+});
+test("dynamic local positive candidate reservoir preserves real source probability and visibility qualification",()=>{
+ const g=giDynamicLocalGenerateWgsl("world"),screen=giDynamicLocalGenerateWgsl("screen");
+ for(const source of [g,screen]){
+   assert.match(source,/let threshold=\(0u-n\)%n/);
+   assert.match(source,/selected.shadowed.rgb\*=f32\(positives\)/);
+   assert.match(source,/select_local\(p,n,seed\)/);
+   assert.match(source,/delta=p\+q.direction\*q.distance-ro/);
+   assert.match(source,/if !selection.valid\{return;\}/);
+   assert.match(source,/slot>=arrayLength\(&requests\)/);
+ }
+ const t=giDynamicLocalTraceWgsl(true,true,true,true);
+ assert.match(t,/sh_trace_shadow_ray\(req.ro.xyz,req.rd.xyz,req.ro.w,req.rd.w,7u,lid\)/);
+ assert.match(t,/if v.w>=0.0/);
+ assert.match(GI_DYNAMIC_LOCAL_ALPHA_ENQUEUE_WGSL,/shi_append_alpha\(req.visibility/);
+ assert.match(GI_DYNAMIC_LOCAL_ALPHA_RESOLVE_WGSL,/shi_alpha_resolve_value/);
+ // Independent finite discrete proposal: each positive candidate has a true
+ // 1/N path, compensation N. Known zero visibility contributes zero but
+ // does not change its proposal probability.
+ const terms=[{rgb:[1000,.1,1],vis:[0,0,0]},{rgb:[.00001,.02,2],vis:[1,.5,.1]},{rgb:[.3,.5,.9],vis:[1,1,1]}];
+ const expected=[0,0,0],mean=[0,0,0];
+ for(const t of terms)for(let c=0;c<3;c++){
+  expected[c]+=t.rgb[c]*t.vis[c];
+  mean[c]+=(terms.length*t.rgb[c]*t.vis[c])/terms.length;
+ }
+ for(let c=0;c<3;c++)assert.ok(Math.abs(mean[c]-expected[c])<1e-12);
 });

@@ -139,7 +139,7 @@ fn glass_alpha_deferred_tile(deferred_index: u32) -> u32 {
 `;
 
 /** Reuse the V5 attribute and footprint decoder, starting at the paused record. */
-export function glassAlphaResolveAttributesWgsl(bankCount: number): string {
+export function glassAlphaResolveAttributesWgsl(bankCount: number, withWpo = false): string {
   return giCwbvh8ResolveAttributesWgsl(bankCount, {
     bindings: /* wgsl */ `
       ${GLASS_ALPHA_JOB_WGSL}
@@ -163,5 +163,5 @@ export function glassAlphaResolveAttributesWgsl(bankCount: number): string {
   gi_hits[id.x] = hit;
   let ray = jobs[index].ray;
     `,
-  });
+  }, withWpo);
 }

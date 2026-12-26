@@ -367,11 +367,29 @@ export async function checkProbeHistoryRetirement(device) {
         valid: decodeFloat16((sh1[2] >>> 16) & 0xffff) > 0 ? 1 : 0,
       };
     };
+    // Independent dense integration of physical solid angle over one bin.
+    // This is not the production spherical polygon or any observed-mean fill.
+    const cellOmega=(x,y)=>{
+      const n=128,step=2/(octSize*n);let omega=0;
+      for(let j=0;j<n;j++)for(let i=0;i<n;i++){
+        const ex=2*x/octSize-1+(i+.5)*step,ey=2*y/octSize-1+(j+.5)*step;
+        const tx=(ex+ey)*.5,ty=(ex-ey)*.5,z=Math.max(0,1-Math.abs(tx)-Math.abs(ty));
+        omega+=.5*step*step/Math.hypot(tx,ty,z)**3;
+      }
+      return omega;
+    };
     const heldIndex = step(0, 1);
     const held = await read();
+    const heldAuthority=(await readBufferU32(device,outEnvSh,32))[7]>>>31;
+    let heldOmega=0;
+    for(let i=spp;i<octSize*octSize;i++)heldOmega+=cellOmega(i%octSize,Math.floor(i/octSize));
+    const heldExpected=2*heldOmega/(4*Math.PI);
+    assert.ok(Math.abs(held.radiance-heldExpected)<.0015,JSON.stringify({held,heldExpected}));
+    assert.equal(held.depth,1);assert.equal(held.valid,1);
+    assert.equal(heldAuthority,0,"attempted unresolved directions must not certify previous radiance as current support");
     const expiredIndex = step(heldIndex, 10);
     const expired = await read();
-    // Now supply valid zero-radiance (dark surface hit at dist=2m) rays
+    // Now supply valid zero-radiance (dark surface hit at dist=2m) rays.
     const darkSamples = new Uint32Array(spp * 2);
     for (let r = 0; r < spp; r++) {
       darkSamples[r * 2] = 0;
@@ -380,10 +398,8 @@ export async function checkProbeHistoryRetirement(device) {
     device.queue.writeBuffer(raySamples, 0, darkSamples);
     step(expiredIndex, 1);
     const resolvedDark = await read();
-    assert.deepEqual(held, { radiance: 1, depth: 1, valid: 1 });
     assert.deepEqual(expired, { radiance: 0, depth: 1, valid: 0 });
-    assert.deepEqual(resolvedDark, { radiance: 0, depth: 1, valid: 1 });
-    // Actual spatial producer, no waiting for random samples. Bright direction,
+    assert.deepEqual(resolvedDark, { radiance: 0, depth: 1, valid: 1 });    // Actual spatial producer, no waiting for random samples. Bright direction,
     // supported black neighbour, and all remaining bins Unknown. The old path
     // cloned both local-block and whole-hemisphere mean into absent directions.
     const sparse = new Uint16Array(octSize * octSize * 4);
@@ -395,7 +411,9 @@ export async function checkProbeHistoryRetirement(device) {
     write(ageHistory[0],new Uint32Array([pack2(24,0)]));
     step(0,0);
     const sparseSh=await read();
-    const filtered=new Uint16Array((await readTexture2D(device,output[3],"rgba16float")).raw);
+    const readback=await readTexture2D(device,output[3],"rgba16float"),filtered=new Uint16Array(octSize*octSize*4);
+    assert.equal(readback.width,octSize);assert.equal(readback.height,octSize);
+    for(let y=0;y<octSize;y++)filtered.set(new Uint16Array(readback.raw,y*readback.bytesPerRow,octSize*4),y*octSize*4);
     const counts={valid:0,unknown:0,black:0};
     for(let i=0;i<octSize*octSize;i++) {
       const a=decodeFloat16(filtered[i*4+3]);
@@ -404,13 +422,7 @@ export async function checkProbeHistoryRetirement(device) {
     }
     assert.deepEqual(counts,{valid:2,unknown:62,black:1});
     // Independent per-cell quadrature, not an observed-mean renormalization.
-    const center=[((3+.5)/octSize)*2-1,((3+.5)/octSize)*2-1];
-    let omega=0;
-    for(const sy of [-1,1])for(const sx of [-1,1]) {
-      const e=[center[0]+sx*.5/octSize,center[1]+sy*.5/octSize];
-      const tx=(e[0]+e[1])*.5,ty=(e[0]-e[1])*.5,z=Math.max(0,1-Math.abs(tx)-Math.abs(ty));
-      omega+=(.5*.25*(2/octSize)**2)/Math.hypot(tx,ty,z)**3;
-    }
+    const omega=cellOmega(3,3);
     const expected=2*omega/(4*Math.PI);
     assert.ok(Math.abs(sparseSh.radiance-expected)<0.0002,JSON.stringify({sparseSh,expected}));
     const support=await readBufferU32(device,outEnvSh,32);
@@ -418,7 +430,7 @@ export async function checkProbeHistoryRetirement(device) {
     write(octHistory[0],initOct,[octSize,octSize]);step(0,0);
     const full=await readBufferU32(device,outEnvSh,32);
     assert.equal(full[7]>>>31,1,"complete support includes all known directions");
-    return { held, expired, resolvedDark, sparseDirectional:{counts,actual:sparseSh.radiance,expected,feedbackAuthority:0},completeFeedbackAuthority:1 };
+    return { held,heldExpected,heldAuthority, expired, resolvedDark, sparseDirectional:{counts,actual:sparseSh.radiance,expected,feedbackAuthority:0},completeFeedbackAuthority:1 };
   } finally {
     for (const resource of resources) resource.destroy();
   }
@@ -846,7 +858,7 @@ export async function runGiScreenProbeGpu() {
     // 1. Check ray classification breakdown (screen hits, offscreen/escape, thicknessFail/towardCameraReject).
     const missReasons = { offscreen: 0, thicknessFail: 0, towardCamera: 0 };
     const rawReasons={},finalReasons={},partition=[];
-    const worldCalls={total:0,cached:0,histogram:{},byRaw:{},byFinal:{},phaseMask:{},certified:0};
+    const worldCalls={total:0,cached:0,histogram:{},byRaw:{},byFinal:{},phaseMask:{}};
     const candidatePaid={};
     let totalScreenHits = 0;
     let totalMisses = 0;
@@ -901,7 +913,6 @@ export async function runGiScreenProbeGpu() {
           worldCalls.histogram[a.calls]=(worldCalls.histogram[a.calls]??0)+1;
           worldCalls.byRaw[r.raw]=(worldCalls.byRaw[r.raw]??0)+a.calls;worldCalls.byFinal[r.final]=(worldCalls.byFinal[r.final]??0)+a.calls;
           worldCalls.phaseMask[a.reasons]=(worldCalls.phaseMask[a.reasons]??0)+1;
-          if(a.kind===1&&hits[at+5]===0x52353035&&hits[at+7]===0)worldCalls.certified++;
           if([GI_SCREEN_REASON.budget,GI_SCREEN_REASON.thicknessFar,GI_SCREEN_REASON.toward].includes(r.raw)){
             const c=candidatePaid[r.raw]??={rays:0,baselineScreenSteps:0,baselineInlineCalls:0,minimumAdditionalScreenSteps:0,examples:[]};
             c.rays++;c.baselineScreenSteps+=r.steps;c.baselineInlineCalls+=a.calls;c.minimumAdditionalScreenSteps++;

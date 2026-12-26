@@ -29,9 +29,9 @@ fn shi_alpha_merge(provisional: vec4f, compact: vec4u) -> vec4f {
 /** Append ONLY a native-alpha pending ray from an admitted domain. The caller
  * retaining the destination's pending marker is mandatory when admission fails.
  * Args contain real candidate and overflow counts; never issue invalid dispatch.
- * Exact point coverage uses zero cone slope; Native recovers its real barycentrics,
+ * Exact point coverage uses the negative point marker; Native recovers its real barycentrics,
  * UV transforms, sampler, cutoff, and any resident query texture information. */
-export function giInlineShadowAlphaAppendWgsl(group: number, requestsBinding: number, argsBinding: number): string {
+export function giInlineShadowAlphaAppendWgsl(group: number, requestsBinding: number, argsBinding: number,includeTransparent=false): string {
   return /* wgsl */ `
 ${GI_INLINE_SHADOW_ALPHA_RESULT_WGSL}
 @group(${group}) @binding(${requestsBinding}) var<storage, read_write> shi_alpha_requests: array<vec4u>;
@@ -39,11 +39,14 @@ ${GI_INLINE_SHADOW_ALPHA_RESULT_WGSL}
 fn shi_alpha_store(slot:u32, value:vec4f, origin:vec3f, direction:vec3f, near:f32, far:f32,
   mask:u32, anyHit:bool, castsShadow:bool, destination:u32) {
   let capacity=arrayLength(&shi_alpha_requests)/4u;
-  let flags=select(${GI_CORE8_ALPHA_FLAGS.skipQualified}u,(mask & 3u) | select(0u,${GI_CORE8_ALPHA_FLAGS.requireCastsShadow}u,castsShadow) |
+  let flags=select(${GI_CORE8_ALPHA_FLAGS.skipQualified}u,(mask & ${includeTransparent?7:3}u) | select(0u,${GI_CORE8_ALPHA_FLAGS.requireCastsShadow}u,castsShadow) |
     select(0u,${GI_CORE8_ALPHA_FLAGS.anyHit}u,anyHit),shi_alpha_pending(value));
   shi_alpha_requests[slot*3u]=bitcast<vec4u>(vec4f(origin,near));
   shi_alpha_requests[slot*3u+1u]=bitcast<vec4u>(vec4f(direction,far));
-  shi_alpha_requests[slot*3u+2u]=vec4u(flags,0xffffffffu,0u,destination);
+  // Actual shadow coverage is a point integral. A zero cone would silently
+  // select the ordinary minimum finite footprint and skip exact mip0 admission.
+  // Geometry/closest replay explicitly replaces this field with its own cone.
+  shi_alpha_requests[slot*3u+2u]=vec4u(flags,0xffffffffu,bitcast<u32>(-1.0),destination);
   shi_alpha_requests[capacity*3u+slot]=bitcast<vec4u>(value);
 }
 fn shi_alpha_admit_end(end:u32) {

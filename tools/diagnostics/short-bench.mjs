@@ -4,18 +4,23 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { openSession, REPO_ROOT } from "./browser/session.mjs";
+import { captureChannels, openSession, REPO_ROOT } from "./browser/session.mjs";
 import { rendererInput, verifyInput } from "./lib/capture-identity.mjs";
 import { shortFrame, checkSequence, compareShort, replayShort } from "./lib/short-frame.mjs";
 import { heroEvents, heroBaseline, compareHero } from "./lib/hero-baseline.mjs";
 import { installDispatchProbe } from "./lib/dispatch-probe.mjs";
+import { sourceIdentity } from "./lib/evidence-set.mjs";
+import { signalIdentity } from "./lib/signal-identity.mjs";
+import { abbaNetWin, timingInvalidReason } from "./lib/roofline-model.mjs";
+import { sampleGpuClocks, clockInvalidReason } from "./lib/gpu-clock.mjs";
 
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const digest = data => createHash("sha256").update(data).digest("hex");
 const git = (...args) => execFileSync("git", args, { cwd: REPO_ROOT, maxBuffer: 16777216 });
 
 export function shortOptions(command, args) {
-  const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference", "reference-dir"];
+  const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference", "reference-dir", "gv-preflight", "gv-product", "gv-local", "transport-census"];
+  fields.push("transport-readiness-bytes");
   const { values } = parseArgs({ args, options: Object.fromEntries(fields.map(key => [key, { type: "string" }])) });
   if (command === "compare") {
     if (!values.left || !values.right || Object.keys(values).length !== 2) throw new Error("compare --left receipt --right receipt");
@@ -35,15 +40,29 @@ export function shortOptions(command, args) {
     options.size = options.viewport.join("x");
   }
   if (!hero && options["reference-dir"]) throw new Error("reference-dir requires a flagship probe");
-  const maxTimeout = hero ? 300000 : 120000;
+  const maxTimeout = hero || ["core-gv","core-transport"].includes(options.event) ? 300000 : 120000;
   if ((!hero && (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose))) ||
-      (!hero && !["rings", "static", "stop", "pan-stop", "work-cycle", "coat"].includes(options.event)) || !["ordinary", "split", "counts", "sandwich"].includes(options.mode) ||
-      ![241, 378, 379, 390, 393, 396].includes(options.scope) || options.viewport.length !== 2 ||
+      (!hero && !["rings", "static", "stop", "pan-stop", "work-cycle", "coat", "core-baseline", "core-gv", "core-transport"].includes(options.event)) || !["ordinary", "split", "counts", "sandwich", "baseline-diagnostics"].includes(options.mode) ||
+      ![241, 342, 378, 379, 390, 393, 396].includes(options.scope) || options.viewport.length !== 2 ||
       !options.viewport.every(side => Number.isInteger(side) && side >= 320 && side <= 4096) ||
       !Number.isInteger(options.frames) || options.frames < 1 || options.frames > 48 ||
       !Number.isInteger(options.timeout) || options.timeout <= 0 || options.timeout > maxTimeout ||
       !Number.isSafeInteger(options.seed) || options.seed < 0 || options.seed > 65535 ||
       !(options.scale > 0 && options.scale <= 1) || values.left || values.right) throw new Error("invalid short probe input");
+  if (options.event === "core-baseline" && (command !== "quick" || !["ordinary","baseline-diagnostics"].includes(options.mode) || options.pose !== "atrium" || options.frames !== 32 || options.seed !== 0 || options.size !== "1920x1080" || ![1,0.67].includes(options.scale))) throw new Error("core-baseline requires natural atrium, 32 frames, 1920x1080, native or .67");
+  if (options.event === "core-gv" && (command !== "quick" || options.mode !== "ordinary" || options.pose !== "atrium" || options.frames !== 32 || options.seed !== 0 || options.size !== "1920x1080" || ![1,0.67].includes(options.scale) || values.variable)) throw new Error("core-gv requires ordinary natural atrium, 32 frames, 1920x1080, native or .67");
+  if (options.event === "core-transport" && (command !== "quick" || options.mode !== "ordinary" || options.pose !== "atrium" || options.frames !== 32 || options.seed !== 0 || options.size !== "1920x1080" || ![1,0.67].includes(options.scale) || values.variable)) throw Error("core-transport requires same-source ordinary natural atrium, 32 frames, native or .67");
+  if(values["transport-census"]!==undefined&&(options.event!=="core-transport"||!["1","2"].includes(values["transport-census"])))throw Error("transport-census 1/2 requires core-transport");
+  if (values["transport-readiness-bytes"] !== undefined) {
+    const cap = Number(values["transport-readiness-bytes"]);
+    if (options.event !== "core-transport" || !Number.isSafeInteger(cap) || cap <= 0 || values["transport-census"] !== undefined) {
+      throw Error("transport readiness requires core-transport, positive byte limit and no census");
+    }
+  }
+  if(values["gv-preflight"]!==undefined&&(options.event!=="core-gv"||values["gv-preflight"]!=="1"))throw Error("gv-preflight 1 is only valid for core-gv");
+  if(values["gv-product"]!==undefined&&(options.event!=="core-gv"||values["gv-product"]!=="1"))throw Error("gv-product 1 is only valid for core-gv");
+  if(values["gv-local"]!==undefined&&(values["gv-product"]!=="1"||values["gv-local"]!=="1"))throw Error("gv-local 1 requires the complete core-gv product comparator");
+  if (options.mode === "baseline-diagnostics" && options.event !== "core-baseline") throw Error("baseline diagnostics mode requires core-baseline");
   if (options.event === "coat" && (command !== "quick" || options.mode !== "ordinary" || options.pose !== "atrium" ||
       options.viewport[0] * options.viewport[1] > 960 * 540)) throw new Error("coat requires ordinary atrium up to 960x540");
   if (options.event === "work-cycle") {
@@ -57,7 +76,7 @@ export function shortOptions(command, args) {
   return options;
 }
 
-async function recordPage({ frames, mode, pose, seed, event, timeout, variable, value }) {
+async function recordPage({ frames, mode, pose, seed, event, timeout, variable, value, gvProbe = null, transportProbe = null, "transport-census":transportCensusOption, transportDensity=false, "gv-product":gvProductOption, "gv-local":gvLocalOption }) {
   const bridge = globalThis.__EENGINE_ECP__;
   const renderer = bridge.renderer;
   const host = globalThis.eengineSceneHost;
@@ -70,8 +89,87 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
   if (variable === "gi") renderer.setGlobalIlluminationSettings({ enabled: Boolean(value) });
   if (variable === "ao") renderer.setAmbientOcclusionSettings({ enabled: Boolean(value) });
   if (variable === "ssr") renderer.setScreenSpaceReflectionsSettings({ enabled: Boolean(value) });
+  const coreGv = event === "core-gv", gvProduct=coreGv&&gvProductOption==="1";
+  const sun = coreGv ? renderer._sunShadowPass : null;
+  const gvLocal=gvProduct&&gvLocalOption==="1";
+  const localVsm=coreGv?renderer._localVsmPass:null;
+  const queryOwner=()=>renderer.worldStates?.get(bridge.scene)?.worldQuery;
+  const sourceClass=gvProduct?queryOwner()?.generation?.source?.constructor:null;
+  if (coreGv) {
+    if (!sun || typeof sun.lastUsedTileCandidatePipeline !== "boolean") throw Error("actual Sun route witness unavailable");
+    sun.tileCandidateTraversalEnabled = !gvProduct&&value===1;
+    sun.leanOpaqueTraversalEnabled=gvProduct&&value===1;
+    if(localVsm)localVsm.subgroupDemandEnabled=gvLocal&&value===1;
+    if(gvLocal&&value===1&&(!localVsm||!await localVsm.prepareSubgroupDemand()))throw Error("actual subgroup demand specialization unavailable");
+    if(gvProduct){
+      if(!sourceClass||typeof sourceClass.fullRefreshForComparison!=="boolean")throw Error("current exact geometry publication comparator unavailable");
+      sourceClass.fullRefreshForComparison=value===0;sourceClass.captureRefreshEvidence=true;
+    }
+  }
+  const coreTransport=event==="core-transport";
+  if(coreTransport && transportProbe !== "next"){
+    const state=renderer._defaultViewState;
+    if(!state?.reflection||typeof state.secondaryTransport?.gateActualCountClear!=="boolean")throw Error("actual shared transport comparison owner missing");
+    state.secondaryTransport.gateActualCountClear=value===1;
+    await bridge.invoke("visual","set_capture_overrides",{off:value===0?["revert.transport-direct-demand-skip","revert.transport-exact-zero-alpha","revert.transport-coverage-fanout","revert.transport-coverage-clear",...(transportDensity?["revert.gi-receiver-budget"]:[])]:[]});
+    if(transportDensity){
+      // Both arms start from a fresh receiver allocation on the real same
+      // paused view and its last GPU fence. No ordinary timed-frame readback.
+      const probes=renderer.globalIlluminationOracleWorldState(bridge.scene)?.screenProbes;
+      const view=probes?.views?.keys().next().value;
+      if(!view||probes.views.size!==1||typeof probes.resetReceiverBudgetForDiagnostic!=="function")throw Error("actual single GI receiver owner unavailable");
+      await probes.resetReceiverBudgetForDiagnostic(view,renderer.device.queue.onSubmittedWorkDone());
+    }
+  }
+  const transportWitness=()=>{
+    const state=renderer._defaultViewState, direct=state?.surface?.deferredLighting?.lastDirectDemandReceipt;
+    const reflection=state?.reflection?.lastSharedTransportReceipt,shared=state?.secondaryTransport?.lastCommandReceipt;
+    const glassRequired=renderer.mainFrameGraphEvidence()?.program.request?.hasRefractiveTransmission===true;
+    const glass=state?.solidGlassRefraction?.lastOpticalPendingEvidence;
+    const probes=renderer.globalIlluminationOracleWorldState(bridge.scene)?.screenProbes;
+    const rr=probes?.oracleViewResources(),viewResources=probes?.views?.values().next().value;
+    const receiver=rr?{...rr.receiverDenseAdmission,fineCapacity:rr.receiverFineCapacity,allocatedBytes:rr.receiverAllocatedBytes,baseBytes:viewResources?.bytes-rr.receiverAllocatedBytes}:null;
+    const snapshot=queryOwner()?.currentSnapshot, support=snapshot?.support, alpha=snapshot?.query?.lastExactAlphaRouteEvidence;
+    const materialOwners=new Set([snapshot?.fullMaterials?.materials,snapshot?.coverageMaterials?.materials].filter(Boolean));
+    const coverageFanout=[...materialOwners].map(owner=>owner.lastBindGroupReceipt?.primary).filter(x=>x?.commandId===snapshot?.command?.id).map(x=>({commandId:x.commandId,coverageCalls:x.coverageCalls,fanoutCalls:x.coverageFanoutCalls??0,fanoutDispatches:x.coverageFanoutDispatches??0,avoidedDispatches:x.coverageFanoutAvoidedDispatches??0}));
+    const d=direct?{active:direct.active,hybrid:direct.hybrid,allStoch:direct.allStoch,detProducer:direct.detProducer,requestedOld:direct.revertDemandSkip,commandId:direct.commandId,frameIndex:direct.frameIndex,width:direct.width,height:direct.height,demandWords:direct.demandWords,demandOffsetBytes:direct.demandOffsetBytes,bufferSize:direct.buffer?.size??0}:null;
+    return {value,direct:d,coverageFanout,reflection:reflection?{...reflection}:null,shared:shared?{...shared}:null,alpha:alpha&&alpha.commandId===snapshot?.command?.id?{...alpha}:null,glassRequired,glass:glass?{commandId:glass.commandId}:null,receiver,surfaceFrame:state?.surface?.currentFrameIndex??null,phase:state?state.frameCount-1-state.samplePhaseBase:null,
+      world:snapshot?{commandId:snapshot.command?.id??null,ready:snapshot.ready,inlineReady:snapshot.inlineReady,epochsConsistent:snapshot.epochsConsistent,support:support?{...support}:null}:null};
+  };
+  const gvProofs=[];
+  const finishGvProofs=async()=>{if(!coreGv)return;await Promise.all(gvProofs.map(async({row,proof})=>{
+    let timer;try{row.actualGeometryResolved=await Promise.race([proof,new Promise(resolve=>{timer=setTimeout(()=>resolve(false),5000);})]);}
+    finally{clearTimeout(timer);}
+  }));};
+  const gvWitness = () => {
+    const state = renderer._defaultViewState;
+    const snapshot = renderer.worldStates?.get(bridge.scene)?.worldQuery?.currentSnapshot;
+    const q = snapshot?.inlineQuery;
+    const support = snapshot?.support;
+    const init = renderer.initializationEvidence(bridge.scene);
+    const generation=queryOwner()?.generation,sourceWork=generation?.source?.lastRefreshEvidence,topWork=generation?.query?.lastTopBuildEvidence;
+    const currentCommand=snapshot?.command?.id;
+    const row={ requested: gvProduct?sun.leanOpaqueTraversalEnabled:sun.tileCandidateTraversalEnabled, active: gvProduct?sun.lastUsedLeanOpaquePipeline:sun.lastUsedTileCandidatePipeline,actualGeometryResolved:false,
+      ...(gvProduct?{productWork:{fullRefresh:sourceClass.fullRefreshForComparison,sourceCount:generation?.source?.count??null,copy:sourceWork?.commandId===currentCommand?sourceWork:null,top:topWork?.commandId===currentCommand?topWork:null}}:{}),
+      ...(gvLocal?{localPageRoute:{requested:localVsm.subgroupDemandEnabled,active:localVsm.lastUsedSubgroupDemand,words:localVsm.lastDemandWordCount}}:{}),
+      samplePhase: state ? state.frameCount - 1 - state.samplePhaseBase : null,
+      world: snapshot ? { frameSerial: snapshot.frameSerial, ready: snapshot.ready, inlineReady: snapshot.inlineReady,
+        epochsConsistent: snapshot.epochsConsistent, qualificationFailure: snapshot.qualificationFailure ?? null,
+        unreadyReason: snapshot.unreadyReason, support: support ? { ...support } : null,
+        alpha: q?.hasAlphaTestedShadowCasters ?? null, wind: q?.hasWindGeometry ?? null, partial: q?.hasMissingSubtrees ?? null,
+        transparent: q?.hasTransparentShadowCasters ?? null } : null,
+      firstOptical: init.firstFullOpticalCompletedAtMs,
+      opticalReceipt: init.lastOpticalReceipt ?? null };
+    // Existing ordinary missing-leaf feedback, no extra GPU copy/submit or
+    // wait interleaved with measured frames. Globally partial does not mean
+    // physically incomplete if all actual admitted ray support is resolved.
+    const queries=new Set([snapshot?.query,q].filter(Boolean));
+    const proof=queries.size&&snapshot?.command?Promise.all([...queries].map(owner=>owner.missingGeometryQualification(snapshot.command))).then(values=>values.every(Boolean),()=>false):Promise.resolve(false);
+    gvProofs.push({row,proof});
+    return row;
+  };
   const step = async (index, record) => {
-    const phase = event === "pan-stop" || event === "work-cycle" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
+    const phase = (event === "core-baseline" || coreGv || coreTransport) ? Math.max(0, Math.min(16,index-7)) : event === "pan-stop" || event === "work-cycle" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
     const sample = { position: preset.position, target: preset.target, fov: preset.fovDegrees, animT: (seed + phase + 1) / 60 };
     if (pose === "original") {
       delete sample.animT;
@@ -88,10 +186,272 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     if (!witness || witness.id !== host.id || witness.camera.position.some((value, axis) => Math.abs(value - sample.position[axis]) > 1e-5)) {
       throw new Error("pose not consumed");
     }
-    return { rendererIndex, view: witness.viewFrame, sample, ...work, camera: witness.camera };
+    return { rendererIndex, view: witness.viewFrame, sample, ...work, camera: witness.camera, ...((event === "core-baseline" || coreGv || coreTransport) ? { lighting:witness.lighting,photography:witness.photography,effects:witness.effects } : {}), ...(coreGv ? { gv: gvWitness() } : {}),...(coreTransport?{transport:transportWitness()}: {}) };
   };
-  await step(-1, false);
-  await renderer.waitForPendingPipelines();
+  if (transportProbe !== "next") await step(-1, false);
+  if(coreTransport){
+    // Native exact owner publication can require another live frame. Bound
+    // actual readiness, never stall on a global promise or time a PSO swap.
+    const deadline=performance.now()+60000;for(;;){const q=renderer.pipelinePreparationEvidence();if(q.failed)throw Error("actual transport PSO failure "+JSON.stringify(q));if(!q.active&&!q.queued)break;if(performance.now()>deadline)throw Error("actual transport PSO readiness "+JSON.stringify(q));await step(0,false);await new Promise(r=>setTimeout(r,25));}
+  }else await renderer.waitForPendingPipelines();
+  if(coreGv&&value===1){
+    // Await the actual opt-in variant demanded by this frame (not just the
+    // scene prewarm set). The witness still rejects any ineligible fallback.
+    const demanded=[...sun.cwbvhPipelines.entries()].filter(([key])=>key.split("/")[gvProduct?9:6]==="1");
+    await Promise.all(demanded.map(([,entry])=>entry.ready));
+  }
+  if (event === "core-baseline" || coreGv || (coreTransport && transportProbe !== "next")) for(let i=0;i<8;i++) await step(0,false);
+  if(coreTransport && ["preflight", "raw", "next"].includes(transportProbe)){
+    const censusRequested=(transportCensusOption==="1"||transportCensusOption==="2")&&transportProbe==="preflight";
+    let witness;
+    if (transportProbe !== "next") {
+      for (let i = 0; i < 23; i++) witness = await step(i, false);
+    }
+    if(censusRequested){await (async()=>{
+          const r=globalThis.__EENGINE_ECP__.renderer,device=r.device,state=r._defaultViewState,owner=state?.secondaryTransport;if(!owner)throw Error("actual shared owner unavailable");
+          const rows=[],alphaRows=[],alphaReady=[],alphaPages=[],glassBatches=[],old=owner.encode,ownEncode=Object.getOwnPropertyDescriptor(owner,"encode");let invocation=0;
+          const alphaStride=Math.max(144,device.limits.minStorageBufferOffsetAlignment),alphaPageRows=256;
+          const alphaModule=device.createShaderModule({code:`
+@group(0) @binding(0) var<storage,read> args:array<u32>;
+@group(0) @binding(1) var<storage,read> req:array<vec4u>;
+@group(0) @binding(2) var<storage,read> state:array<vec4u>;
+@group(0) @binding(3) var<storage,read> localResult:array<vec4f>;
+@group(0) @binding(4) var<storage,read> localRequests:array<vec4u>;
+@group(0) @binding(5) var<storage,read_write> result:array<atomic<u32>>;
+@group(0) @binding(6) var<storage,read> frontierReceipt:array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) lane:u32){
+ if lane==0u{atomicStore(&result[0],args[3]);atomicStore(&result[1],args[8]);atomicStore(&result[2],args[9]);if arrayLength(&frontierReceipt)==4u{for(var k=0u;k<4u;k++){atomicStore(&result[31u+k],frontierReceipt[k]);}atomicStore(&result[35],1u);}}
+ let n=min(args[3],min(arrayLength(&req)/4u,arrayLength(&state)/2u));
+ for(var i=lane;i<n;i+=64u){
+  let phase=state[i*2u].w;let compact=state[i*2u+1u];let source=req[i*3u+2u].w;
+  if phase!=2u{atomicAdd(&result[3],1u);}
+  if compact.y==0xfffffffeu{
+   atomicAdd(&result[4],1u);let evidence=state[i*2u];
+   if evidence.x==1u{atomicAdd(&result[15],1u);if evidence.y!=0u||evidence.z!=0u{atomicAdd(&result[30],1u);}}
+   else if evidence.x==2u{atomicAdd(&result[16],1u);let sampled=bitcast<f32>(evidence.z);
+      if sampled<=-1.0&&sampled>=-6.0{atomicAdd(&result[18u+u32(-sampled)],1u);}else{atomicAdd(&result[25],1u);}
+      atomicMax(&result[26],evidence.y);atomicMax(&result[27],0xffffffffu-evidence.y);
+   }else if evidence.x==3u{atomicAdd(&result[17],1u);atomicMax(&result[28],evidence.y);atomicMax(&result[29],0xffffffffu-evidence.y);}
+   else{atomicAdd(&result[18],1u);}
+  }else if compact.y==0xffffffffu{atomicAdd(&result[5],1u);}else{atomicAdd(&result[6],1u);}
+  if source>=arrayLength(&localRequests)/4u{atomicAdd(&result[7],1u);continue;}
+  let localID=localRequests[source*4u+2u].w;
+  if localID>=arrayLength(&localResult){atomicAdd(&result[8],1u);continue;}
+  if localResult[localID].w==1.0{atomicAdd(&result[9],1u);if any(localResult[localID].rgb>vec3f(0.0)){atomicAdd(&result[10],1u);}}
+  else{atomicAdd(&result[11],1u);if localResult[localID].w<-1.0{atomicAdd(&result[12],1u);}}
+  if bitcast<f32>(localRequests[source*4u+3u].w)>-2.0{atomicAdd(&result[13],1u);}
+  if (req[i*3u+2u].x&4u)!=0u{atomicAdd(&result[14],1u);}
+ }
+}`});
+          const alphaPipeline=await device.createComputePipelineAsync({layout:"auto",compute:{module:alphaModule,entryPoint:"main"}});
+          function alphaRecord(cmd,pass,e,depth,frame,product,batch){
+            const row={command:cmd.id,depth,frame,product,batch,partition:e.partition,admitted:e.admitted,reason:e.reason};
+            if(e.admitted){
+              let page=alphaPages.at(-1);
+              if(!page||page.command!==cmd.id||page.used===alphaPageRows){page={command:cmd.id,used:0,buffer:device.createBuffer({size:alphaStride*alphaPageRows,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST})};alphaPages.push(page);
+                const ownPage=page;cmd.onAborted.addOne(()=>{ownPage.aborted=true;ownPage.buffer.destroy();});}
+              row.page=page;row.offset=alphaStride*page.used++;
+              pass.setPipeline(alphaPipeline);pass.setBindGroup(0,device.createBindGroup({layout:alphaPipeline.getBindGroupLayout(0),entries:[e.alphaArgs,e.alphaRequests,e.alphaState,e.localResults,e.localRequests,page.buffer,e.frontierReceipt??e.alphaArgs].map((buffer,binding)=>({binding,resource:{buffer,...(binding===5?{offset:row.offset,size:144}:{})}}))}));pass.dispatchWorkgroups(1);
+            }
+            alphaRows.push(row);
+          }
+          const module=device.createShaderModule({code:`
+@group(0) @binding(0) var<uniform> args:vec4u;
+@group(0) @binding(1) var<storage,read> hits:array<u32>;
+@group(0) @binding(2) var<storage,read> legacy:array<u32>;
+@group(0) @binding(3) var<storage,read> exact:array<u32>;
+@group(0) @binding(4) var<storage,read> local:array<vec4f>;
+@group(0) @binding(5) var<storage,read> paths:array<u32>;
+@group(0) @binding(6) var<storage,read> outgoing:array<vec4f>;
+@group(0) @binding(7) var<storage,read> mapping:array<u32>;
+@group(0) @binding(8) var<storage,read_write> result:array<atomic<u32>>;
+@group(0) @binding(9) var<uniform> nextArgs:vec4u;
+@group(0) @binding(10) var<uniform> config:vec4u;
+@group(0) @binding(11) var<storage,read> origins:array<vec4f>;
+@group(0) @binding(12) var<storage,read> boundsHeader:array<u32>;
+@group(0) @binding(13) var<storage,read> localRequests:array<u32>;
+@group(0) @binding(14) var<uniform> localArgs:vec4u;
+@group(0) @binding(15) var<storage,read> censusRays:array<u32>;
+fn ray_receipt(at:u32,lane:u32,original:u32){for(var j=0u;j<12u;j++){atomicStore(&result[at+j],censusRays[lane*12u+j]);}let oo=bitcast<vec4u>(origins[original]);for(var j=0u;j<4u;j++){atomicStore(&result[at+12u+j],oo[j]);}}
+fn add(i:u32){atomicAdd(&result[i],1u);}
+// Capture only a small bounded sample of actual first dead material lanes.
+// Record includes original compact owner and complete exact ray hit/closure.
+fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
+ let slot=atomicAdd(&result[80],1u);if slot>=16u{return;}let out=81u+slot*80u;
+ atomicStore(&result[out],lane);atomicStore(&result[out+1u],original);atomicStore(&result[out+2u],legacy[lane*12u+3u]);atomicStore(&result[out+3u],paths[p]);
+ for(var j=0u;j<48u;j++){atomicStore(&result[out+4u+j],hits[h+j]);}
+ for(var j=0u;j<24u;j++){atomicStore(&result[out+52u+j],exact[m+j]);}
+ if lane<arrayLength(&local){let v=bitcast<vec4u>(local[lane]);for(var j=0u;j<4u;j++){atomicStore(&result[out+76u+j],v[j]);}}
+ let extra=1489u+slot*8u;let off=select(0u,36u,(config.z&1u)!=0u);
+ atomicStore(&result[extra],bitcast<u32>(outgoing[original].x));atomicStore(&result[extra+1u],paths[p]);
+ atomicStore(&result[extra+2u],paths[p+2u]);atomicStore(&result[extra+3u],exact[m+15u]);
+ if (config.z&2u)!=0u{atomicStore(&result[extra+4u],paths[p+off+19u]);atomicStore(&result[extra+5u],paths[p+off+23u]);}
+ atomicStore(&result[extra+6u],exact[m+19u]);atomicStore(&result[extra+7u],config.z);
+ ray_receipt(1954u+slot*16u,lane,original);
+
+}
+@compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){let i=id.x;if (config.z&16u)!=0u&&i<localArgs.w&&i<arrayLength(&localRequests)/16u{let k=i*16u;let dst=localRequests[k+11u];add(70u);if dst>=arrayLength(&local){add(76u);}else if local[dst].w!=1.0{add(71u);let v=bitcast<f32>(localRequests[k+15u]);if v>=0.0{add(72u);}else if v<=-2.0{add(73u);}else if v==-1.0{add(74u);}else{add(75u);}}}
+ let i0=i;if i0==0u{atomicStore(&result[20],nextArgs.w);if (config.z&8u)!=0u{atomicStore(&result[22],boundsHeader[0]);atomicStore(&result[23],boundsHeader[1]);atomicStore(&result[24],boundsHeader[2]);}} if i>=args.w{return;}if config.x==0u&&origins[i].w!=1.0{add(21u);}
+ if config.x==0u&&(config.z&32u)!=0u&&origins[i].w==1.0{
+  let h=i*48u;let marker=hits[h+19u];let why=marker&255u;
+  if (marker&0xffff0000u)==0x474c0000u&&why>=1u&&why<=15u{
+   add(1617u+why);let slot=atomicAdd(&result[1633],1u);
+   if slot<16u{let at=1634u+slot*20u;atomicStore(&result[at],i);
+    for(var j=0u;j<4u;j++){atomicStore(&result[at+1u+j],hits[h+j]);atomicStore(&result[at+5u+j],hits[h+4u+j]);atomicStore(&result[at+9u+j],hits[h+16u+j]);atomicStore(&result[at+13u+j],hits[h+8u+j]);}
+    atomicStore(&result[at+17u],hits[h+15u]);atomicStore(&result[at+18u],exact[i*24u+15u]);atomicStore(&result[at+19u],exact[i*24u+23u]);ray_receipt(2210u+slot*16u,i,i);
+   }
+  }
+ }
+
+ var original=i;if config.x>0u{original=mapping[i];}let p=original*config.y;let h=i*48u;let m=i*24u;
+ add(0u);if outgoing[original].w==2.0{add(1u);return;}
+ let status=paths[p];let stage=paths[p+2u];
+ // Old state=1 alone is not next queue ownership. Actual stage increment and true compact count required.
+ if status==1u&&stage==config.x+1u&&paths[p+1u]<nextArgs.w{add(2u);return;}
+ add(3u);
+ let seedReason=outgoing[original].x;let sr=select(0u,u32(seedReason),seedReason>=1.0&&seedReason<32.0);
+ add(1361u+sr);let state=paths[p];add(1410u+min(state,4u));
+ let k=exact[m+15u];add(1417u+min(k,8u));
+ let ao=bitcast<f32>(exact[m+19u]);add(1433u+select(select(2u,1u,ao>=0.0&&ao<1.0),0u,ao==1.0));
+ if (config.z&2u)!=0u{let off=select(0u,36u,(config.z&1u)!=0u);
+  let st=bitcast<f32>(paths[p+off+19u]);let tt=bitcast<f32>(paths[p+off+23u]);
+  add(1393u+select(0u,u32(st),st>=1.0&&st<=3.0));
+  add(1401u+select(0u,u32(tt),tt>=1.0&&tt<=3.0));}
+ if i<arrayLength(&local){let w=local[i].w;add(1441u+select(select(3u,2u,w==0.0),select(1u,0u,w==1.0),w==1.0||w==-1.0));}
+ let hit=hits[h];if hit==0u{add(4u);}else if hit!=1u{add(5u);let why=hits[h+19u];if why>=1u&&why<=4u{add(24u+why);}else{add(29u);}if why==2u{let work=hits[h+18u];let cause=work>>10u;if cause<=13u{add(32u+cause);}atomicMax(&result[46],hits[h+16u]);atomicMax(&result[47],hits[h+17u]);atomicMax(&result[48],work&1023u);}}else if hits[h+27u]==0u{add(6u);}else if bitcast<f32>(exact[m+23u])==0.0{add(7u);let why=bitcast<f32>(legacy[i*12u+3u]);if why<0.0&&why>=-6.0{add(8u+u32(-why));if why==-1.0{material_failure(i,original,h,m,p);}}}else{add(8u);}
+ if (config.z&4u)!=0u{if i>=arrayLength(&local)||local[i].w!=1.0{add(15u);if i<arrayLength(&local){let w=local[i].w;if w==-1.0{add(49u);if hit==1u&&bitcast<f32>(exact[m+23u])==1.0{material_failure(i,original,h,m,p);}}else if w==0.0{add(50u);}else{add(51u);}}
+ let ew=bitcast<f32>(exact[m+23u]);if ew==0.0{add(52u);}else if ew==1.0{add(53u);}else if ew==2.0{add(54u);}else{add(55u);}let ao=bitcast<f32>(exact[m+19u]);if !(ao>=0.0&&ao<=1.0){add(56u);}let kind=exact[m+15u];if kind<=7u{add(57u+kind);}let flags=hits[h+3u];if (flags&64u)!=0u{add(65u);}if (flags&4u)!=0u{add(66u);}if (flags&4096u)!=0u{add(67u);}}}
+ if sr>0u&&hit==1u&&bitcast<f32>(exact[m+23u])==1.0&&
+   ((config.z&4u)==0u||i>=arrayLength(&local)||local[i].w!=-1.0){material_failure(i,original,h,m,p);}
+ if (config.z&1u)!=0u&&paths[p+18u]!=1u{add(16u);}
+ if (config.z&2u)!=0u{let offset=select(0u,36u,(config.z&1u)!=0u);let a=bitcast<f32>(paths[p+offset+19u]);let b=bitcast<f32>(paths[p+offset+23u]);if a!=b||(a!=1.0&&a!=2.0&&a!=3.0){add(17u);}}
+ if status==3u{add(18u);}if status==1u{add(19u);}
+}`});const p=await device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"main"}});
+          owner.encode=function(command,input,...rest){const refl=state.reflection,glass=state.solidGlassRefraction?.sharedGlass;
+            const product=input.primaryCameraPresentation===true?"glass":input.primaryRays===refl?.pending?.set?.rrPrimaryRays?"reflection":null;
+            if(!product)return old.call(this,command,input,...rest);
+            const batch=invocation++;
+            if(product==="glass"){
+              if(!glass||glass.args!==input.primaryArgs||!glass.count||!glass.opticalPending)throw Error("actual Glass adapter/solver primary args identity");
+              const buffer=device.createBuffer({size:64,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+              const enc=command.gpu_encoder;enc.copyBufferToBuffer(glass.args,0,buffer,0,32);enc.copyBufferToBuffer(glass.count,0,buffer,32,16);enc.copyBufferToBuffer(glass.opticalPending,0,buffer,48,16);
+              const row={command:command.id,frame:input.frameIndex,product,batch,capacity:input.count,tileCapacity:glass.tileCapacity,primaryVacuumQualified:input.primaryVacuumQualified===true,mediumEnabled:input.mediumEnabled===true,applyPrimaryMedium:input.applyPrimaryMedium===true,buffer};glassBatches.push(row);
+              command.onAborted.addOne(()=>{row.aborted=true;buffer.destroy();});
+            }
+            const oldPrepare=this.prepareLocal,oldReady=input.query.diagnosticInlineAlphaResolution,hooks=new Map();let alphaDepth=0;
+            input.query.diagnosticInlineAlphaResolution=(cmd,reason,wantedLanes)=>{alphaReady.push({command:cmd.id,depth:alphaDepth,frame:input.frameIndex,product,batch,reason,wantedLanes});oldReady?.(cmd,reason,wantedLanes);};
+            this.prepareLocal=function(...args){const local=oldPrepare.apply(this,args);if(local&&!hooks.has(local)){hooks.set(local,local.diagnosticAlphaReplay);local.diagnosticAlphaReplay=(cmd,pass,e)=>alphaRecord(cmd,pass,e,alphaDepth,input.frameIndex,product,batch);}return local;};
+            try{return old.call(this,command,{...input,diagnosticCensus:(cmd,x)=>{alphaDepth=x.depth+1;const buffer=device.createBuffer({size:9864,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});const config=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});device.queue.writeBuffer(config,0,new Uint32Array([x.depth,x.pathWords,Number(x.dielectric)|Number(x.medium)*2|Number(x.directDemand)*4|Number(x.bounds!==null)*8|Number(x.localRequests!==null&&x.localArgs!==null)*16|Number(product==="glass")*32,0]));const pass=cmd.beginComputePass({label:"capture-only actual secondary status census"},400);pass.setPipeline(p);const entries=[x.args,x.hits,x.legacy,x.exact,x.local,x.paths,x.outgoing,x.map??x.paths,buffer,x.nextArgs,config,x.origins,x.bounds??x.paths,x.localRequests??x.paths,x.localArgs??x.args,x.rays].map((buffer,binding)=>({binding,resource:{buffer,...([0,9,10,12,14].includes(binding)?{size:16}:{})}}));pass.setBindGroup(0,device.createBindGroup({layout:p.getBindGroupLayout(0),entries}));pass.dispatchWorkgroupsIndirect(x.args,0);pass.end();const row={command:cmd.id,depth:x.depth,count:x.count,frame:input.frameIndex,product,batch,primaryCameraPresentation:input.primaryCameraPresentation===true,primaryVacuumQualified:input.primaryVacuumQualified===true,applyPrimaryMedium:input.applyPrimaryMedium===true,pathWords:x.pathWords,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.bounds!==null,buffer,config};rows.push(row);cmd.onAborted.addOne(()=>{row.aborted=true;buffer.destroy();config.destroy();});}},...rest);}finally{this.prepareLocal=oldPrepare;input.query.diagnosticInlineAlphaResolution=oldReady;for(const [local,hook] of hooks)local.diagnosticAlphaReplay=hook;}};
+          globalThis.__eeSecondaryCensus={owner,old,ownEncode,rows,alphaRows,alphaReady,alphaPages,glassBatches};
+    })();}
+    witness=await step(23,false);
+    const direct=renderer._defaultViewState?.surface?.deferredLighting?.lastDirectDemandReceipt;
+    if(!direct?.buffer||direct.demandWords<=0)throw Error("current direct demand bitset unavailable");
+    const device=renderer.device,n=direct.demandWords*4,read=device.createBuffer({size:n+36,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+    const receiver=renderer.globalIlluminationOracleWorldState(bridge.scene)?.screenProbes?.views?.values().next().value?.receiverCounter;
+    const optical=renderer._defaultViewState?.reflection?.lastOpticalPendingBuffer;
+    const opticalCurrent=optical&&optical.tag===witness.transport.reflection?.tag;
+    const tail=renderer._defaultViewState?.reflection?.lastSharedTailDebtBuffer,retained=renderer._defaultViewState?.reflection?.lastSharedRetainedCounters;
+    const tailCurrent=tail&&tail.tag===witness.transport.reflection?.tag,retainedCurrent=retained&&retained.tag===witness.transport.reflection?.tag;
+    const glass=renderer._defaultViewState?.solidGlassRefraction?.lastOpticalPendingEvidence;
+    const glassCurrent=glass&&glass.commandId===witness.transport.direct?.commandId;
+    try{
+      const e=device.createCommandEncoder();e.copyBufferToBuffer(direct.buffer,direct.demandOffsetBytes,read,0,n);
+      if(receiver)e.copyBufferToBuffer(receiver,0,read,n,16);
+      if(opticalCurrent)e.copyBufferToBuffer(optical.buffer,optical.byteOffset,read,n+16,4);
+      if(glassCurrent)e.copyBufferToBuffer(glass.buffer,0,read,n+20,4);
+      if(tailCurrent)e.copyBufferToBuffer(tail.buffer,tail.byteOffset,read,n+24,4);
+      if(retainedCurrent)e.copyBufferToBuffer(retained.buffer,retained.byteOffset,read,n+28,8);
+      device.queue.submit([e.finish()]);
+      await read.mapAsync(GPUMapMode.READ);const mapped=new Uint32Array(read.getMappedRange()),words=Array.from(mapped.subarray(0,n/4)),receiverCounts=receiver?Array.from(mapped.subarray(n/4,n/4+4)):null,opticalPending=opticalCurrent?mapped[n/4+4]:null,glassPending=glassCurrent?mapped[n/4+5]:witness.transport.glassRequired?null:0,reflectionTailDebt=tailCurrent?mapped[n/4+6]:null,reflectionRetained=retainedCurrent?{overflow:mapped[n/4+7],admitted:mapped[n/4+8]}:null;read.unmap();
+      let census=null;
+      if(censusRequested)census=await (async()=>{const h=globalThis.__eeSecondaryCensus,r=globalThis.__EENGINE_ECP__.renderer,state=r._defaultViewState,rr=state.reflection?.lastSharedTransportReceipt,world=r.worldStates.get(globalThis.__EENGINE_ECP__.scene)?.worldQuery?.currentSnapshot;if(h.ownEncode)Object.defineProperty(h.owner,"encode",h.ownEncode);else delete h.owner.encode;const rows=h.rows.filter(x=>!x.aborted&&x.command===world?.command?.id);const alphaRows=h.alphaRows.filter(x=>x.command===world?.command?.id&&!x.page?.aborted),alphaReady=h.alphaReady.filter(x=>x.command===world?.command?.id);const alphaBase=rows.length*9864;const dst=r.device.createBuffer({size:Math.max(9864,alphaBase+alphaRows.length*144),usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const e=r.device.createCommandEncoder();rows.forEach((x,i)=>e.copyBufferToBuffer(x.buffer,0,dst,i*9864,9864));alphaRows.forEach((x,i)=>{if(x.page)e.copyBufferToBuffer(x.page.buffer,x.offset,dst,alphaBase+i*144,144);});r.device.queue.submit([e.finish()]);await dst.mapAsync(GPUMapMode.READ);const data=new Uint32Array(dst.getMappedRange());const counts=rows.map((x,i)=>({depth:x.depth,count:x.count,frame:x.frame,product:x.product,batch:x.batch,primaryCameraPresentation:x.primaryCameraPresentation,primaryVacuumQualified:x.primaryVacuumQualified,applyPrimaryMedium:x.applyPrimaryMedium,pathWords:x.pathWords,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.hasBounds,
+ words:Array.from(data.slice(i*2466,i*2466+80)),
+ seedReasonCounts:Array.from(data.slice(i*2466+1361,i*2466+1393)),
+ segmentSTags:Array.from(data.slice(i*2466+1393,i*2466+1397)),segmentTTags:Array.from(data.slice(i*2466+1401,i*2466+1405)),
+ pathStateCounts:Array.from(data.slice(i*2466+1410,i*2466+1415)),kindCounts:Array.from(data.slice(i*2466+1417,i*2466+1426)),
+ aoCounts:Array.from(data.slice(i*2466+1433,i*2466+1436)),localStatusCounts:Array.from(data.slice(i*2466+1441,i*2466+1445)),glassQualificationReasons:Array.from(data.slice(i*2466+1617,i*2466+1633)),glassQualificationSampleCount:data[i*2466+1633],glassQualificationSamples:Array.from({length:Math.min(16,data[i*2466+1633])},(_,j)=>{const at=i*2466+1634+j*20,raw=Array.from(data.slice(at,at+20));const rayRaw=Array.from(data.slice(i*2466+2210+j*16,i*2466+2210+(j+1)*16)),rayFloat=new Float32Array(Uint32Array.from(rayRaw).buffer);return{rayRaw,rayOrigin:[...rayFloat.slice(0,4)],rayDirectionFar:[...rayFloat.slice(4,8)],rayRules:rayRaw.slice(8,12),truePrimaryOrigin:[...rayFloat.slice(12,16)],lane:raw[0],identity:raw.slice(1,5),geometry:raw.slice(5,9),work:raw.slice(9,13),surfaceBits:raw.slice(13,17),actualPrimitive:raw[17]&127,kind:raw[18],exactStatusBits:raw[19],reason:raw[12]&255,sourceHitState:(raw[12]>>>8)&255,rasterDepthBits:(raw[12]&255)===14?raw[9]:null,queryDepthBits:(raw[12]&255)===14?raw[10]:null,rasterKey:(raw[12]&255)===14?null:raw.slice(9,11),expected:raw[11]};})}));const materialFailures=[],directFailures=[],seedFailures=[];const failureSlots=new Set();
+              for(let i=0;i<rows.length;i++){const base=i*2466,n=data[base+80];for(let j=0;j<Math.min(16,n);j++){const at=base+81+j*80,raw=Array.from(data.slice(at,at+80)),hit=raw.slice(4,52),exact=raw.slice(52,76),floats=new Float32Array(Uint32Array.from(hit).buffer);failureSlots.add(hit[2]);const extra=Array.from(data.slice(base+1489+j*8,base+1489+(j+1)*8));const ef=new Float32Array(Uint32Array.from(extra).buffer);const seedReason=ef[0];const rayRaw=Array.from(data.slice(base+1954+j*16,base+1954+(j+1)*16)),rayFloat=new Float32Array(Uint32Array.from(rayRaw).buffer);
+ const direct=exact[23]===0x3f800000&&raw[79]===0xbf800000;const directReason=direct?new Float32Array(Uint32Array.of(raw[76]).buffer)[0]:null;(direct?directFailures:seedReason>0&&exact[23]===0x3f800000?seedFailures:materialFailures).push({rayRaw,rayOrigin:[...rayFloat.slice(0,4)],rayDirectionFar:[...rayFloat.slice(4,8)],rayRules:rayRaw.slice(8,12),truePrimaryOrigin:[...rayFloat.slice(12,16)],directReason,seedReason,pathStateExact:extra[1],pathDepth:extra[2],kind:extra[3],segmentS:ef[4],segmentT:ef[5],actualAO:ef[6],profileFlags:extra[7],product:rows[i].product,batch:rows[i].batch,frame:rows[i].frame,depth:rows[i].depth,count:n,lane:raw[0],originalLane:raw[1],legacyBits:raw[2],pathState:raw[3],identity:hit.slice(0,4),geometry:hit.slice(4,8),surface:[...floats.slice(8,12)],geometric:[...floats.slice(24,28)],normal:[...floats.slice(28,32)],outgoing:[floats[31],floats[42],floats[43]],uv1Center:[...floats.slice(40,44)],uv1Footprint:[...floats.slice(44,48)],hitRaw:hit,exactRaw:exact,localRaw:raw.slice(76,80)});}if(n>16)materialFailures.push({product:rows[i].product,batch:rows[i].batch,frame:rows[i].frame,depth:rows[i].depth,omitted:n-16});}
+              const native=r.graphics.render_world.runtime(globalThis.__EENGINE_ECP__.scene)?.nativeMaterials;
+              const named=native?.materialSources??[];const leaseSources=world?.fullMaterials?.materials?.lease?.sources??[];
+              const failedMaterialSources=[...failureSlots].map(slot=>{const source=leaseSources.find(s=>s.materialSlot===slot),label=named.find(s=>s.materialSlot===slot)?.material,p=source?.program;return {slot,label:label?.name??null,publicationRevision:world?.fullMaterials?.materials?.lease?.revision??null,bindingSet:source?.bindingSet??null,shadowOptics:source?.shadowOptics??null,surfaceSummary:source?.surfaceSummary??null,parameters:source?.parameters??null,inputs:p?.inputs?.map(x=>({name:x.name,domain:x.domain}))??null,outputs:p?Object.keys(p.outputs):null,textureQueries:p?.textureQueries??null,productQueries:p?.productQueries??null,sourceMaterial:label?{transmission:label.transmission_factor,thickness:label.thickness_factor,coat:label.clearcoat_factor,coatRoughness:label.clearcoat_roughness_factor,metallic:label.metallic_factor,roughness:label.roughness_factor,ior:label.ior_factor,specular:label.specular_factor,thinFilm:label.thin_film_weight,fuzz:label.fuzz_weight,eon:label.diffuse_roughness_factor}:null};});
+              const alphaReplay=alphaRows.map(({page,offset,...x},i)=>({...x,words:page?Array.from(data.slice(alphaBase/4+i*36,alphaBase/4+(i+1)*36)):null}));const rawWords=Array.from(data);dst.unmap();
+ const glassBatchRows=[];for(const x of h.glassBatches.filter(x=>!x.aborted&&x.command===world?.command?.id)){await x.buffer.mapAsync(GPUMapMode.READ);const words=Array.from(new Uint32Array(x.buffer.getMappedRange()));x.buffer.unmap();const {buffer,...info}=x;glassBatchRows.push({...info,words,lanes:words[3],tiles:words[8],pendingBeforeSolve:words[12]});}
+ const glassEvidence=state.solidGlassRefraction?.lastOpticalPendingEvidence;let glassFinal=null;if(glassEvidence?.commandId===world?.command?.id){const b=r.device.createBuffer({size:16,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const cmd=r.device.createCommandEncoder();cmd.copyBufferToBuffer(glassEvidence.buffer,0,b,0,16);r.device.queue.submit([cmd.finish()]);await b.mapAsync(GPUMapMode.READ);glassFinal=Array.from(new Uint32Array(b.getMappedRange()));b.unmap();}finally{b.destroy();}}
+ const totalTiles=glassBatchRows[0]?.tiles??null,admittedTiles=glassBatchRows.reduce((a,b)=>a+b.lanes/64,0);
+ const glass={command:glassEvidence?.commandId??null,batches:glassBatchRows,totalTiles,admittedTiles,overflowTiles:totalTiles===null?null:totalTiles-admittedTiles,consistent:glassBatchRows.every(x=>x.tiles===totalTiles&&x.lanes%64===0&&x.lanes<=x.capacity&&x.words[7]===x.lanes),finalPending:glassFinal};
+ return {glassQualificationReasonNames:["unused","invalid raster key","actual query hit","exact material incomplete","raster directory or instance index","non dielectric closure kind","descriptor metadata range","descriptor generation","physical ordinal","descriptor product","instance product","instance generation","cluster","primitive","depth","mapped normal"],rawWords,command:world?.command?.id,reflection:rr,glass,counts,materialFailures,directFailures,seedFailures,seedReasonNames:["unknown","missing medium profile","medium segment invalid","prior path state","actual hit/closure/normal","non-unity material AO","direct source unavailable","direct result pending","medium stack","primary origin","Beer","exact tail range","dielectric interface","dielectric sample","solid transition","volume sigma","sample invalid","accumulated value","RR value","solid spawn encoding","next queue overflow","local radiance"],directReasonNames:["unknown","medium segment","actual hit/closure/normal","medium stack","local source count","celestial values","moon cloud support","source selection","incident value","incident direction","volume phase","dielectric interface","dielectric eval","solid transition","Beer","gas transmittance","typed infinite Air","Air transmittance","weighted value","unshadowed interior","source distance","offset endpoint","request overflow","exact tail range"],failedMaterialSources,alphaReady,alphaReplay,alphaWordNames:["actualLanes","candidates","overflow","unfinishedPhase","unresolved","miss","hit","invalidRequest","invalidDestination","resolvedConsumer","positiveConsumer","pendingConsumer","strictInsidePending","wrongInitialMarker","includesTransparent","queryUnresolved","coverageUnresolved","lastCandidateRejected","unknownUnresolvedProvenance","coverageUnsupportedInput","coverageMissingSlot","coverageDegenerateFootprint","coverageTransparent","coverageMissingBinding","coverageMissingCoverage","coverageOther","coverageMaxSlot","coverageMinSlotComplement","rejectionLimitMaxSlot","rejectionLimitMinSlotComplement","queryAfterProvedRejection","frontierDebtLanes","frontierCandidates","frontierOverflow","frontierDebtHighWater","reserved","frontierActuallyAdmitted"]};}finally{dst.destroy();for(const x of h.rows)if(!x.aborted){x.buffer.destroy();x.config.destroy();}for(const page of h.alphaPages)if(!page.aborted)page.buffer.destroy();for(const x of h.glassBatches)if(!x.aborted)x.buffer.destroy();delete globalThis.__eeSecondaryCensus;}})();
+      if(censusRequested&&(!census.counts.length||census.command!==witness.transport.world.commandId||census.reflection?.tag!==witness.transport.reflection?.tag||census.counts.some(x=>x.frame!==witness.transport.surfaceFrame)||!census.counts.some(x=>x.product==="reflection")||(witness.transport.glassRequired&&(!census.counts.some(x=>x.product==="glass")||census.glass.command!==witness.transport.world.commandId||!census.glass.consistent||census.glass.finalPending?.[0]!==glassPending))))throw Error("current actual secondary census absent or identity mismatch");
+      return {witness,words,receiverCounts,opticalPending,glassPending,reflectionTailDebt,reflectionRetained,...(censusRequested?{census}: {})};
+    }finally{read.destroy();}
+  }
+  if(coreGv&&gvProbe==="preflight"){const witness=await step(0,false);await finishGvProofs();return {witness,pending:renderer.pipelinePreparationEvidence()};}
+  if (coreGv && gvProbe === "raw") {
+    let witness; for(let i=0;i<=23;i++) witness=await step(i,false);
+    await finishGvProofs();
+    const a=sun.tileEvidenceAudit; const source=a.rawVisDistBuffer;
+    if(!source||!(a.width>0&&a.height>0)) throw Error("actual Sun raw buffer unavailable");
+    const n=a.width*a.height*4;
+    const tmp=renderer.device.createBuffer({size:n,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    try {
+      const enc=renderer.device.createCommandEncoder();enc.copyBufferToBuffer(source,0,tmp,0,n);renderer.device.queue.submit([enc.finish()]);
+      await tmp.mapAsync(GPUMapMode.READ);const bytes=new Uint8Array(tmp.getMappedRange());
+      const words=new Uint32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4);let pending=0;
+      for(const word of words) if((word&0x80000000)!==0)pending++;
+      let binary="";for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+        const auditProducts=renderer.inspectAuditProducts(), projection=auditProducts?.jitteredProjectionMatrix;
+      const lightDb=renderer._environments.get(bridge.scene)?.lights;
+      const localDemand=Boolean((lightDb?.activeLocalLightIds.length??0)+(lightDb?.directionalLights.count??0));
+      const localTexture=auditProducts?.surface?.deferredLocalDirect;
+      let local=null;
+      if(localTexture){
+        // Actual ordinary product sampled only during the distinct raw replay.
+        // No texture permission/producer changes, no timing samples here.
+        const device=renderer.device;
+        let pipeline=globalThis.__coreGvLocalValidityPipeline;
+        if(!pipeline){
+          const code=`
+@group(0) @binding(0) var source:texture_2d<f32>;
+@group(0) @binding(1) var<storage,read_write> counts:array<atomic<u32>,3>;
+var<workgroup> sums:array<atomic<u32>,3>;
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32) {
+ if lid<3u{atomicStore(&sums[lid],0u);}workgroupBarrier();
+ if all(id.xy<textureDimensions(source,0)) {
+  let v=textureLoad(source,vec2i(id.xy),0);
+  if v.a<0.0{atomicAdd(&sums[0],1u);}
+  if any((bitcast<vec4u>(v)&vec4u(0x7f800000u))==vec4u(0x7f800000u)){atomicAdd(&sums[1],1u);}
+  if any(v.rgb>vec3f(0.0)){atomicAdd(&sums[2],1u);}
+ }
+ workgroupBarrier();if lid<3u{atomicAdd(&counts[lid],atomicLoad(&sums[lid]));}
+}`;
+          pipeline=await device.createComputePipelineAsync({label:"GV local validity diagnostic",layout:"auto",compute:{module:device.createShaderModule({code}),entryPoint:"main"}});
+          globalThis.__coreGvLocalValidityPipeline=pipeline;
+        }
+        const counter=device.createBuffer({size:12,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});
+        const staging=device.createBuffer({size:12,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+        try{
+          const read=device.createCommandEncoder();read.clearBuffer(counter);
+          const pass=read.beginComputePass();pass.setPipeline(pipeline);
+          pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:localTexture.createView()},{binding:1,resource:{buffer:counter}}]}));
+          pass.dispatchWorkgroups(Math.ceil(localTexture.width/8),Math.ceil(localTexture.height/8));pass.end();
+          read.copyBufferToBuffer(counter,0,staging,0,12);device.queue.submit([read.finish()]);
+          await staging.mapAsync(GPUMapMode.READ);const words=new Uint32Array(staging.getMappedRange());
+          local={pending:words[0],nonfinite:words[1],positive:words[2],width:localTexture.width,height:localTexture.height};staging.unmap();
+        }finally{counter.destroy();staging.destroy();}
+      }
+      let localPages=null;
+      if(gvLocal){
+        const source=localVsm.resources.getBuffer("requestedBits"),n=localVsm.lastDemandWordCount*4,device=renderer.device;
+        if(n<=0||n>source.size)throw Error("actual LocalVSM current request word domain unavailable");
+        const staging=device.createBuffer({size:n,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+        try{const read=device.createCommandEncoder();read.copyBufferToBuffer(source,0,staging,0,n);device.queue.submit([read.finish()]);await staging.mapAsync(GPUMapMode.READ);localPages=Array.from(new Uint32Array(staging.getMappedRange()));staging.unmap();}
+        finally{staging.destroy();}
+      }
+      return {witness,width:a.width,height:a.height,projection:projection?Array.from(projection):null,pending,localDemand,local,localPages,raw:btoa(binary)};
+    } finally {tmp.unmap();tmp.destroy();}
+  }
   if (variable) {
     await step(-1, false);
     await renderer.waitForPendingPipelines();
@@ -111,17 +471,290 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
   }
   for (let index = 0; index < frames; index++) observations.push(await step(index, true));
   const report = await capture;
+  await finishGvProofs();
   const { document, timestampResolution, state, reasons } = report;
   const { queued, active, failed } = renderer.pipelinePreparationEvidence();
   return { observations, frames: document.frames.map(({ key, context, timings, outcome, finalization, incompleteReasons }) =>
     ({ key, context, timings, outcome, finalization, incompleteReasons })), catalog: document.catalogs.scopes,
     device: renderer.adapter_info, features: [...renderer.device.features].sort(), timestampResolution, state, reasons,
-    pending: { queued, active, failed }, bootstrap: renderer.sceneUsesBootstrapShading(bridge.scene), mode };
+    pending: { queued, active, failed }, bootstrap: renderer.sceneUsesBootstrapShading(bridge.scene), mode,
+    ...(event === "core-baseline" ? { fullDocument:document } : {}) };
+}
+
+// The new baseline needs actual physical pixels and producer/consumer context, not
+// just timings. This separate diagnostic replay is deliberately outside the two
+// ordinary timing windows; it is never used as a performance sample.
+async function coreBaselineDiagnostics(session, directory, options) {
+  const marks = new Map([[7,"static"],[23,"moving"],[31,"stopped"]]);
+  const evidence = [];
+  mkdirSync(directory,{recursive:true});
+  async function step(index,cut=false) {
+    return session.page.evaluate(async({index,cut})=>{
+      const bridge=globalThis.__EENGINE_ECP__, renderer=bridge.renderer, host=globalThis.eengineSceneHost;
+      const preset=(await import("/modules/hello-standard/scene.ts")).HELLO_STANDARD_VIEWS.atrium;
+      host.apply({position:preset.position,target:preset.target,fov:preset.fovDegrees,animT:(Math.max(0,Math.min(16,index-7))+1)/60},cut);
+      const result=await bridge.invoke("session","step",{count:1,dt:1/60});
+      if(result.advanced!==1) throw Error("baseline diagnostic step deferred");
+      const witness=host.evidence(); if(!witness)throw Error("baseline frame not consumed");
+      return witness;
+    },{index,cut});
+  }
+  await step(-1,true);
+  for(let i=0;i<8;i++) await step(0);
+  for(let i=0;i<32;i++){
+    const phase=marks.get(i);
+    if(!phase){await step(i);continue;}
+    const tap=await session.ecp("visual","set_capture_taps",{taps:["physical.composite","present.input"]});
+    if(!tap.armed)throw Error("baseline physical capture not armed");
+    try {
+      const witness=await step(i);
+      const state=await session.page.evaluate(()=>{
+        const b=globalThis.__EENGINE_ECP__,r=b.renderer,s=b.scene;
+        const p=r.inspectAuditProducts(),w=r.globalIlluminationOracleWorldState(s);
+        return {view:p?.frameIndex,init:r.initializationEvidence(s),submission:r.frameSubmissionEvidence(),
+          geometry:r.geometryStreamingEvidence(s),gpuWorld:r.gpuRenderWorldEvidence(),gi:r.globalIlluminationEvidence(s),
+          temporal:r.temporalHistoryEvidence(),memory:r.memoryEvidence(),governor:r.graphics.vram_governor.evidence(),
+          nativeSettings:{effects:[r.globalIlluminationSettings,r.ambientOcclusionSettings,r.screenSpaceReflectionsSettings],
+          shadow:r.shadowVisibilityEnabled},worldQualification:w?{sdfReady:w.worldSdf?.ready,cacheReady:w.surfaceCache?.ready,screenReady:w.screenProbes?.ready,inlineReady:w.generation?.query?.shadowInlineReady}:null};
+      });
+      if(state.view!==witness.viewFrame)throw Error("mixed baseline diagnostics view");
+      const channels=[];
+      for(const name of ["physical_composite","post_translucency_hdr",...(phase==="moving"?["instance_id","depth_linear"]:[])]){
+        const res=await session.ecp("visual","capture_aov_float",{channels:[name],float32:false});
+        const {channels:planes,...meta}=res,c=planes?.[name];
+        if(!c?.available) {channels.push({name,available:false,reason:c?.reason??"unavailable"});continue;}
+        const {dataBase64,...info}=c;
+        if(meta.viewFrame!==witness.viewFrame || !dataBase64)throw Error("mixed/raw baseline channel "+name);
+        const identity=name==="physical_composite"||name==="post_translucency_hdr"?signalIdentity(name,{...info,meta}):null;
+        const bytes=Buffer.from(dataBase64,"base64");
+        const out=join(directory,phase+"-"+name+".bin");writeFileSync(out,bytes);
+        channels.push({name,available:true,file:out,bytes:bytes.length,sha256:digest(bytes),identity,info,meta});
+      }
+      const memory=await session.ecp("perf","audit_memory");
+      const row={phase,index:i,witness,state,channels,memory};
+      evidence.push(row);
+      writeFileSync(join(directory,phase+".json"),JSON.stringify(row));
+    }finally{
+      const off=await session.ecp("visual","clear_capture_taps");
+      if(off.armed||off.stagingBytes!==0)throw Error("baseline taps retained");
+    }
+  }
+  return {kind:"diagnostics-not-ordinary",evidence};
+}
+
+function coreGvQualified(row, value) {
+  const g = row?.gv, w = g?.world, q = w?.support;
+  return g?.requested === (value === 1) && g?.active === (value === 1) &&
+    w?.ready === true && w?.inlineReady === true && w?.epochsConsistent === true &&
+    g?.actualGeometryResolved===true && w?.wind === false && w?.alpha === false &&
+    q?.unrepresentedAssetCount === 0 && q?.unmatchedInstanceCount === 0 &&
+    q?.pendingInstanceCount === 0 && (!g.productWork||g.productWork.fullRefresh===(value===0)) &&
+    (!g.localPageRoute||(g.localPageRoute.requested===(value===1)&&g.localPageRoute.active===(value===1)&&g.localPageRoute.words>0));
+}
+
+async function coreGvRawDiagnostics(session, directory, options) {
+  mkdirSync(directory,{recursive:true});
+  const evidence=[], arrays=[];
+  for (const [index,value] of [0,0,1].entries()) {
+    const {raw,...row}=await session.page.evaluate(recordPage,{...options,value,gvProbe:"raw"});
+    const bytes=Buffer.from(raw,"base64"), file=join(directory,`phase23-${index}-${value}.bin`);
+    writeFileSync(file,bytes);arrays.push(bytes);
+    evidence.push({...row,value,file,bytes:bytes.length,sha256:digest(bytes),qualified:coreGvQualified(row.witness,value)});
+  }
+  const compare=(a,b)=>{if(a.length!==b.length)return null;let differingWords=0;for(let i=0;i<a.length;i+=4)if(a.readUInt32LE(i)!==b.readUInt32LE(i))differingWords++;return {words:a.length/4,differingWords};};
+  const identity=e=>JSON.stringify({size:[e.width,e.height],sample:e.witness.sample,camera:e.witness.camera,phase:e.witness.gv.samplePhase,projection:e.projection});
+  const samePhase=evidence.every(e=>e.projection!==null&&identity(e)===identity(evidence[0]));
+  const aa=compare(arrays[0],arrays[1]), ab=compare(arrays[0],arrays[2]);
+  const localQualified=evidence.every(e=>!e.localDemand||(e.local&&e.local.pending===0&&e.local.nonfinite===0&&e.local.positive>0));
+  const localPagesExact=options["gv-local"]!=="1"||Boolean(evidence[0].localPages?.some(x=>x!==0)&&evidence.every(e=>JSON.stringify(e.localPages)===JSON.stringify(evidence[0].localPages)));
+  const status=samePhase&&localQualified&&localPagesExact&&evidence.every(e=>e.qualified&&e.pending===0)&&aa?.differingWords===0&&ab?.differingWords===0?"PASS":"RED";
+  return {kind:"same-phase raw diagnostics, not ordinary samples",status,samePhase,localQualified,localPagesExact,aa,ab,evidence};
+}
+
+function coreGvNet(legs) {
+  const samples=l=>({frameSamplesMs:l.frames.map(f=>f.commandMs)});
+  const arms=(offset)=>({A1:samples(legs[offset]),B1:samples(legs[offset+1]),B2:samples(legs[offset+2]),A2:samples(legs[offset+3])});
+  const mean=x=>x.reduce((a,b)=>a+b,0)/x.length;
+  const nullArms=arms(0), activeArms=arms(4);
+  const mn=a=>mean(a.frameSamplesMs);
+  const nullResidualMs=Math.abs((mn(nullArms.B1)+mn(nullArms.B2)-mn(nullArms.A1)-mn(nullArms.A2))/2);
+  const nullResult=abbaNetWin(nullArms), candidate=abbaNetWin(activeArms,{nullResidualMs});
+  const directionMeans=[mn(activeArms.B1)-mn(activeArms.A1),mn(activeArms.B2)-mn(activeArms.A2)];
+  const timingIssues=legs.map((l,i)=>({leg:i,reason:timingInvalidReason(l)})).filter(x=>x.reason!==null);
+  const spanClockIssue=clockInvalidReason({samples:legs.flatMap(l=>[l.clock.before,l.clock.after])});
+  return {nullResidualMs,nullResult,candidate,directionMeans,timingIssues,spanClockIssue,
+    status:candidate.status==="PASS"&&candidate.upperMs<0&&directionMeans.every(v=>v<0)&&timingIssues.length===0&&!spanClockIssue?"PASS":"UNCOVERED"};
+}
+
+function coreTransportQualified(row,value,density=false){
+  const r=row?.transport,d=r?.direct,f=r?.reflection,w=r?.world,q=w?.support,t=r?.shared;
+  const hybrid=d?.hybrid===true&&d?.allStoch===false&&d?.detProducer===true;
+  const allStochastic=d?.hybrid===false&&d?.allStoch===true&&d?.detProducer===false;
+  return r?.value===value&&d?.active===true&&(hybrid||allStochastic)&&d.requestedOld===(value===0)&&
+    Number.isSafeInteger(d.commandId)&&d.commandId===w?.commandId&&d.frameIndex===r.phase&&
+    d.demandWords===Math.ceil(d.width*d.height/32)&&d.demandOffsetBytes>=0&&d.bufferSize>=d.demandOffsetBytes+4*d.demandWords&&
+    f!=null&&f.gbufFrameIndex===r.surfaceFrame&&f.encodedChunks>0&&f.unresolvedChunks===0&&
+    t!=null&&t.commandId===d.commandId&&t.mode===(value===1?"actual-count":"admitted-capacity")&&t.chunks>0&&
+    r.alpha!==null&&r.alpha.commandId===d.commandId&&r.alpha.traceCalls>0&&
+    (r.coverageFanout??[]).every(c=>c.commandId===d.commandId&&c.fanoutCalls<=c.coverageCalls&&c.avoidedDispatches===4*c.fanoutCalls&&(value===1||c.fanoutCalls===0))&&(value===1||r.alpha.coverageClearSkips===0)&&r.alpha.skippedCalls===(value===1?r.alpha.qualifiedCalls:0)&&r.alpha.maskCalls===r.alpha.traceCalls-r.alpha.skippedCalls&&
+    (!r.glassRequired||r.glass?.commandId===d.commandId)&&
+    (!density||(r.receiver!==null&&r.receiver.dense===(value===1)))&&
+    w?.ready===true&&w.inlineReady===true&&w.epochsConsistent===true&&q?.unrepresentedAssetCount===0&&q.unmatchedInstanceCount===0&&q.pendingInstanceCount===0;
+}
+function transportDemandQualified(d,counts){
+  return d?.allStoch===true&&d.hybrid===false&&d.detProducer===false?counts.positive===0&&counts.zero===counts.total:
+    d?.allStoch===false&&d.hybrid===true&&d.detProducer===true&&counts.positive>0;
+}
+function transportDemandCounts(words,width,height){
+  let positive=0,emptyGroups=0,mixedGroups=0,fullGroups=0;
+  for(let by=0;by<height;by+=16)for(let bx=0;bx<width;bx+=16){
+    let demand=0,total=0;
+    for(let y=by;y<Math.min(height,by+16);y++)for(let x=bx;x<Math.min(width,bx+16);x++){
+      const i=y*width+x;total++;demand+=(words[i>>>5]>>>(i&31))&1;
+    }
+    positive+=demand;if(demand===0)emptyGroups++;else if(demand===total)fullGroups++;else mixedGroups++;
+  }
+  return {positive,zero:width*height-positive,emptyGroups,mixedGroups,fullGroups,total:width*height};
+}
+function sameTransportMotion(a,b){
+  return a.frames.every((f,i)=>{
+    const g=b.frames[i];
+    return ["hybrid","allStoch","detProducer"].every(k=>f.observed.transport.direct[k]===g.observed.transport.direct[k])&&f.observed.transport.phase===g.observed.transport.phase&&JSON.stringify(f.observed.lighting)===JSON.stringify(g.observed.lighting)&&JSON.stringify(f.observed.effects)===JSON.stringify(g.observed.effects);
+  });
+}
+function transportUnion(leg,frame,match){
+  const names=new Map(leg.catalog.map(c=>[c.id,c.name]));
+  const spans=frame.rows.filter(r=>r.status==="available"&&r.rawStartNs!==null&&r.rawEndNs!==null&&match(names.get(r.id)??"")).map(r=>[BigInt(r.rawStartNs),BigInt(r.rawEndNs)]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
+  let start=null,end=null,sum=0n;
+  for(const [a,b] of spans){if(start===null){start=a;end=b;}else if(a>end){sum+=end-start;start=a;end=b;}else if(b>end)end=b;}
+  if(start!==null)sum+=end-start;return Number(sum)/1e6;
+}
+function coreTransportNet(legs){
+  const full=coreGvNet(legs),domains={
+    direct:n=>["MegaLights/","Opaque deferred/local","Opaque deferred/ReSTIR","Opaque directional/","LocalLightWorkGenerator/"].some(p=>n.startsWith(p)),
+    gi:n=>["GI/","Opaque deferred/GI","Opaque deferred/VBAO"].some(p=>n.startsWith(p)),
+    reflection:n=>n.startsWith("HybridReflectionsRuntime/Refl"),
+    media:n=>["Fog/","FogView/","Volumetric","Transparency/","Caustics/","Camera joint transmission","SharedShadowVolume/","EnvironmentResolve","Environment/Sky-Only"].some(p=>n.startsWith(p)),
+    shared:n=>n.startsWith("Shared secondary/")
+  };
+  const measure=match=>coreGvNet(legs.map(l=>({...l,frames:l.frames.map(f=>({...f,commandMs:transportUnion(l,f,match)}))})));
+  const product=measure(n=>Object.values(domains).some(test=>test(n)));
+  const breakdown=Object.fromEntries(Object.entries(domains).map(([name,test])=>[name,{
+    ...measure(test),activeScopes:[...new Set(legs.flatMap(l=>l.frames.flatMap(f=>f.rows.filter(r=>r.status==="available"&&test(l.catalog.find(c=>c.id===r.id)?.name??"")).map(r=>r.id))))].sort((a,b)=>a-b)
+  }]));
+  return {full,product,breakdown,status:full.status==="PASS"&&product.status==="PASS"?"PASS":"UNCOVERED",note:"Exact union of actual domain GPU timestamp intervals, no summed overlapping scope gains. Necessary physical repair common to both legs."};
+}
+async function coreTransportRaw(session,directory,options){
+  mkdirSync(directory,{recursive:true});
+  const rows=[];
+  for(const [index,value] of [0,0,1].entries()){
+    const r=await session.page.evaluate(recordPage,{...options,value,transportProbe:"raw"});
+    const row={...r,value,qualified:coreTransportQualified(r.witness,value,options.transportDensity),channels:[]};
+    const channels=["local_direct","sssr_raw","indirect_diffuse","linear_hdr"];
+    const out=await session.ecp("visual","capture_aov_float",{channels,float32:true,includeBinary:true});
+    for(const channel of channels){
+      const c=out.channels?.[channel];
+      if(!c?.available){row.channels.push({channel,available:false,reason:c?.reason??"unavailable"});continue;}
+      const {dataBase64,...info}=c; if(!dataBase64||out.viewFrame!==r.witness.view)throw Error("transport raw mixed frame "+channel);
+      const data=Buffer.from(dataBase64,"base64"),file=join(directory,`${index}-${value}-${channel}.bin`);writeFileSync(file,data);
+      row.channels.push({channel,available:true,file,bytes:data.length,sha256:digest(data),info});
+    }
+    rows.push(row);writeFileSync(join(directory,`${index}-${value}.json`),JSON.stringify(row));
+  }
+  const identity=r=>JSON.stringify({sample:r.witness.sample,camera:r.witness.camera,phase:r.witness.transport.phase});
+  const samePhase=rows.every(r=>identity(r)===identity(rows[0]));
+  const exact=samePhase&&rows.every(r=>r.qualified&&JSON.stringify(r.words)===JSON.stringify(rows[0].words));
+  const d=rows[0].witness.transport.direct,counts=transportDemandCounts(rows[0].words,d.width,d.height);
+  const channelStats={};for(const name of ["local_direct","sssr_raw","indirect_diffuse","linear_hdr"]){
+    const records=rows.map(r=>r.channels.find(c=>c.channel===name));
+    if(records.some(r=>!r?.available))continue;
+    const arrays=records.map(r=>{const b=readFileSync(r.file);return new Float32Array(b.buffer,b.byteOffset,b.length/4);});
+    const compare=(a,b)=>{let n=0,max=0,sum=0,invalid=0;for(let i=0;i<a.length;i++){if(!Number.isFinite(a[i])||!Number.isFinite(b[i])){invalid++;continue;}const e=Math.abs(a[i]-b[i]);if(e!==0)n++;max=Math.max(max,e);sum+=e;}return {count:a.length,different:n,invalid,max,meanAbsolute:sum/a.length};};
+    channelStats[name]={aa:compare(arrays[0],arrays[1]),ab:compare(arrays[0],arrays[2])};
+  }
+  const receiverEvidence=rows.map(r=>({value:r.value,counts:r.receiverCounts,admission:r.witness.transport.receiver}));
+  const opticalResolved=rows.every(r=>r.opticalPending===0&&r.glassPending===0);
+  const finiteProducts=["local_direct","sssr_raw","indirect_diffuse","linear_hdr"].every(k=>channelStats[k]&&channelStats[k].aa.invalid===0&&channelStats[k].ab.invalid===0);
+  const receiverExact=!options.transportDensity||receiverEvidence.every(r=>r.counts&&r.counts[0]===r.counts[1]+r.counts[2]&&r.counts[1]<=r.counts[3]&&(r.value===0?r.counts[2]>0:r.counts[2]===0))&&receiverEvidence.every(r=>r.counts[0]===receiverEvidence[0].counts[0]);
+  const demandQualified=rows.every(r=>{const x=r.witness.transport.direct;return transportDemandQualified(x,transportDemandCounts(r.words,x.width,x.height))&&["hybrid","allStoch","detProducer"].every(k=>x[k]===d[k]);});
+  return {demandQualified,status:exact&&demandQualified&&receiverExact&&opticalResolved&&finiteProducts?"DEMAND_BITWISE_OBSERVED":"RED",samePhase,counts,receiverEvidence,receiverExact,opticalResolved,finiteProducts,rows,channelStats,note:"Natural raw same-frame optical qualification and finite complete products. A/A and A/B stochastic differences retained; exact same-input direct/compact/receiver controls separately required. Never promote mean similarity to equality."};
+}
+
+// Diagnostic only. Read each committed view before advancing the paused scene.
+// Optical completion remains separate from admission and from ordinary timing.
+async function transportReadiness(session, options, report) {
+  const capBytes = Number(options["transport-readiness-bytes"]);
+  const rows = [];
+  report.readiness = { slice: "A", capBytes, rows, status: "BLOCKED", timing: null };
+  let previous;
+  for (const transportProbe of ["preflight", "next", "next"]) {
+    const frame = await session.page.evaluate(recordPage, { ...options, value: 1, transportProbe });
+    const { witness, words, ...pending } = frame;
+    const direct = witness.transport.direct;
+    const counts = transportDemandCounts(words, direct.width, direct.height);
+    const state = await session.page.evaluate(async () => {
+      const { renderer, scene } = globalThis.__EENGINE_ECP__;
+      const world = renderer.worldStates.get(scene).worldQuery.currentSnapshot;
+      const view = renderer._defaultViewState;
+      if (!world.command.wasSubmitted) throw Error("unsubmitted world command");
+      await world.command.gpuDone;
+      const accounting = renderer.graphics.resource_accounting;
+      return {
+        commandId: world.command.id, lease: world.epochs.leaseSerial, gpuDone: true,
+        route: view.reflection.lastCurrentSharedRouteEvidence,
+        admission: view.secondaryTransport.lastReflectionAdmissionEvidence,
+        device: renderer.adapter_info, governor: renderer.graphics.vram_governor.evidence(),
+        reservedBytes: renderer.graphics.vram_governor.transportReservedBytes,
+        retiredBytes: accounting.currentRetiredBytes, owners: accounting.snapshot().owners
+      };
+    });
+    const grid = verifyInput(await session.page.evaluate(rendererInput), options.scale, previous);
+    const row = { witness, counts, ...pending, state, grid };
+    rows.push(row);
+    if (grid.viewFrame !== witness.view || (previous && grid.viewFrame !== previous.viewFrame + 1)) {
+      throw Error("transport readiness mixed or non-consecutive view");
+    }
+    previous = grid;
+    const { linear_hdr: hdr } = await captureChannels(session, ["linear_hdr"]);
+    if (!hdr.available || hdr.meta.viewFrame !== witness.view || hdr.stride < 3 ||
+        hdr.width !== grid.output[0] || hdr.height !== grid.output[1] || !hdr.data.every(Number.isFinite)) {
+      throw Error("transport readiness missing, mixed or invalid linear HDR");
+    }
+    const raw = Buffer.from(hdr.data.buffer, hdr.data.byteOffset, hdr.data.byteLength);
+    row.hdr = { width: hdr.width, height: hdr.height, stride: hdr.stride, sha256: digest(raw) };
+    const route = state.route;
+    row.admitted = coreTransportQualified(witness, 1) && transportDemandQualified(direct, counts) &&
+      state.commandId === direct.commandId && state.admission?.commandId === direct.commandId &&
+      state.admission.lease === state.lease && state.admission.reason === "ready" &&
+      route?.gbufFrameIndex === witness.transport.surfaceFrame && route.sharedProfileReady === true &&
+      route.sharedPrerequisitesReady && route.currentShadowIdentity && route.currentMaterialIdentity &&
+      route.routeCwbvh && (!route.needsMaterialFeedback || route.feedbackReady) &&
+      state.governor.budgetBytes === capBytes && state.governor.peakBytes <= capBytes;
+    row.opticalResolved = pending.opticalPending === 0 && pending.glassPending === 0 &&
+      pending.reflectionTailDebt === 0 && pending.reflectionRetained?.overflow === 0;
+  }
+  if (session.consoleErrors.length || JSON.stringify(sourceIdentity(REPO_ROOT)) !== JSON.stringify(report.implementation)) {
+    throw Error("transport readiness source changed or browser errors");
+  }
+  report.readiness.status = rows.every(row => row.admitted) ? "CURRENT_VIEWS_CAPTURED" : "BLOCKED";
 }
 
 async function preparePage(session, options, report) {
   const { page } = session;
   const query = new URLSearchParams({ ecp: "1", view: options.pose, renderScale: String(options.scale) });
+  if (options["transport-readiness-bytes"]) {
+    query.set("transportBudgetBytes", options["transport-readiness-bytes"]);
+    await page.addInitScript(() => {
+      const request = GPUAdapter.prototype.requestDevice;
+      GPUAdapter.prototype.requestDevice = async function (...args) {
+        const device = await request.apply(this, args);
+        device.addEventListener("uncapturederror", event => {
+          (globalThis.transportErrors ??= []).push(event.error.message);
+        });
+        return device;
+      };
+    });
+  }
   if (options.event === "pan-stop" || options.event === "coat") query.set("fixedExposure", "1");
   if (options.mode === "counts") await page.addInitScript(installDispatchProbe, { target: options.scope, mode: "counts" });
   let route = "/modules/hello-standard/index.html";
@@ -164,7 +797,7 @@ async function preparePage(session, options, report) {
     if (session.consoleErrors.length || status.failed || status.capacityFailure || status.gpuErrors?.length || status.demoFailure) throw new Error("page preparation failed: " + JSON.stringify(status));
     if (status.ready) break;
     if (status.owners?.compileError) throw new Error("GI compilation failure: " + status.owners.compileError);
-    if (elapsed >= options.timeout) throw new Error("page preparation timeout");
+    if (elapsed >= (options.event==="core-gv"?Math.min(90000,options.timeout):options.timeout)) throw new Error("page preparation timeout");
     await page.waitForTimeout(250);
   }
 }
@@ -220,7 +853,9 @@ export async function shortBench(command, args, inspectScene) {
   }
   const start = Date.now();
   const report = { options, command, status: "INVALID", legs: [] };
-  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/coat-lab.mjs", "lib/hero-baseline.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs"].map(path =>
+  if(options.event==="core-gv")report.coreGv={status:"RED",reason:"actual qualification not completed"};
+  if(["core-baseline","core-gv","core-transport"].includes(options.event)) {report.implementation=sourceIdentity(REPO_ROOT);report.renderSource=sourceIdentity(REPO_ROOT,["engine","examples"]);}
+  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/coat-lab.mjs", "lib/hero-baseline.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs", ...(["core-gv","core-transport"].includes(options.event)?["lib/roofline-model.mjs","lib/gpu-clock.mjs"]:[])].map(path =>
     readFileSync(join(import.meta.dirname, path), "utf8")).join("\n"));
   const directory = join(REPO_ROOT, ".local/validation/short-bench");
   const file = join(directory, command + "-" + start + ".json");
@@ -232,7 +867,7 @@ export async function shortBench(command, args, inspectScene) {
     report.head = git("rev-parse", "HEAD").toString().trim();
     report.diff = digest(git("diff", "--no-color", "HEAD", "--", "engine/src", "examples", "tools/diagnostics"));
     const modes = options.mode === "sandwich" ? ["ordinary", "split", "ordinary"] : [options.mode];
-    const sequence = command === "abba" ? [1, 0, 0, 1] : modes.map(() => null);
+    const sequence = command === "abba" ? [1, 0, 0, 1] : options.mode === "baseline-diagnostics" ? [] : ["core-gv","core-transport"].includes(options.event) ? [0,0,0,0,0,1,1,0] : options.event === "core-baseline" ? [null,null] : modes.map(() => null);
     let cancelled = false;
     const run = async () => {
       session = await openSession({ viewport: options.viewport });
@@ -243,6 +878,43 @@ export async function shortBench(command, args, inspectScene) {
       }
       await preparePage(session, options, report);
       report.prepareMs = Date.now() - start;
+      if (options["transport-readiness-bytes"]) {
+        await transportReadiness(session, options, report);
+        return;
+      }
+      if(options.event==="core-gv") {
+        const preflight=await session.page.evaluate(recordPage,{...options,value:1,gvProbe:"preflight"});
+        report.coreGv={status:"RED",preflight};
+        const qualified=coreGvQualified(preflight.witness,1);
+        if(options["gv-preflight"]==="1"){
+          report.coreGv.status=qualified?"PREFLIGHT_QUALIFIED":"RED";
+          report.coreGv.reason="preflight only, zero ordinary performance legs";
+          if(!qualified)throw Error("core-gv B preflight actual route/full source not qualified; no P");
+          return;
+        }
+        if(!qualified) throw Error("core-gv B preflight actual route/full source not qualified; no P");
+      }
+      if(options.event==="core-transport"){
+        const preflight=await session.page.evaluate(recordPage,{...options,value:1,transportProbe:"preflight"});
+        const d=preflight.witness.transport.direct,counts=transportDemandCounts(preflight.words,d.width,d.height);
+        const receiver=preflight.witness.transport.receiver;
+        // Exercise dense admission only when ordinary native B has actually
+        // admitted full history beyond the old local budget. No forced memory.
+        options.transportDensity=options.scale===1&&receiver?.dense===true&&receiver.baseBytes+receiver.allocatedBytes>receiver.localBudget;
+        report.coreTransport={preflight:{...preflight,counts,transportDensity:options.transportDensity}};
+        const routeQualified=coreTransportQualified(preflight.witness,1)&&transportDemandQualified(d,counts);
+        report.coreTransport.preflight.routeQualified=routeQualified;
+        if(options["transport-census"]==="1"||options["transport-census"]==="2"){
+          report.coreTransport.opticalResolved=preflight.opticalPending===0&&preflight.glassPending===0;
+          if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("transport census source changed");
+          if(options["transport-census"]==="1"||!routeQualified||!report.coreTransport.opticalResolved){report.coreTransport.status="CENSUS_CAPTURED_NO_P";return;}
+          // The preflight restored every diagnostic hook and destroyed its readbacks.
+          // Only now begin the existing ordinary independent timing legs.
+          report.coreTransport.status="CENSUS_CAPTURED_CONTINUE_ORDINARY";
+        }
+        if(!routeQualified)throw Error("actual transport B demand/route preflight no qualified current shared work");
+        if(preflight.opticalPending!==0||preflight.glassPending!==0)throw Error("actual current reflection/Glass source support is incomplete; no ordinary P legs: "+JSON.stringify({reflection:preflight.opticalPending,glass:preflight.glassPending}));
+      }
       if (scene) report.baseline = await heroBaseline(session, scene, join(directory, scene.id + "-" + start), options.frames >= 32 ? 32 : 8, {
         onCleanup: fn => cleanups.push(fn)
       });
@@ -263,8 +935,39 @@ export async function shortBench(command, args, inspectScene) {
         report.legs.push(leg);
         if (cancelled) return;
         const began = Date.now();
+        if(["core-gv","core-transport"].includes(options.event))leg.clock={before:sampleGpuClocks()};
         await recordLeg(session, options, mode, value, leg);
+        if(options.event==="core-gv"){
+          leg.clock.after=sampleGpuClocks();
+          leg.qualified=leg.state==="finalized"&&leg.bootstrap===false&&!Object.values(leg.pending).some(Boolean)&&leg.frames.every(f=>coreGvQualified(f.observed,value));
+          if(!leg.qualified)throw Error(`core-gv leg ${index} did not consume the actual requested route/full world support`);
+          compareShort(report.legs[0],leg);
+        }
+        if(options.event==="core-transport"){leg.clock.after=sampleGpuClocks();leg.qualified=leg.frames.every(f=>coreTransportQualified(f.observed,value,options.transportDensity));if(!leg.qualified)throw Error("actual transport route did not activate "+index);compareShort(report.legs[0],leg);if(!sameTransportMotion(report.legs[0],leg))throw Error("actual transport sample/lighting phase mismatch "+index);}
         leg.wallMs = Date.now() - began;
+      }
+      if(options.event==="core-baseline"){
+        report.baselineDiagnostics=await coreBaselineDiagnostics(session,join(directory,"core-baseline-"+start),options);
+        if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("baseline source changed");
+      }
+      if(options.event==="core-gv"){
+        const net=coreGvNet(report.legs);
+        report.coreGv.net=net;
+        if(options["gv-product"]==="1"){
+          const summarize=legs=>{const rows=legs.flatMap(l=>l.frames.map(f=>f.observed.gv.productWork));return {polledFrames:rows.length,refreshFrames:rows.filter(x=>x?.copy).length,copiedRows:rows.reduce((n,x)=>n+(x?.copy?.rows??0),0),identityRows:rows.reduce((n,x)=>n+(x?.copy?.identityRows??0),0),transformRows:rows.reduce((n,x)=>n+(x?.copy?.transformRows??0),0),topFull:rows.filter(x=>x?.top?.kind==="full").length,topRefit:rows.filter(x=>x?.top?.kind==="refit").length,topSparse:rows.filter(x=>x?.top?.kind==="sparse").length,topDirtyLeaves:rows.reduce((n,x)=>n+(x?.top?.dirtyLeaves??0),0)};};
+          const A=summarize([report.legs[4],report.legs[7]]),B=summarize([report.legs[5],report.legs[6]]);
+          const sameSourceCounts=[[4,5],[7,6]].every(([a,b])=>report.legs[a].frames.every((f,i)=>f.observed.gv.productWork.sourceCount===report.legs[b].frames[i].observed.gv.productWork.sourceCount));
+          report.coreGv.productWork={A,B,sameSourceCounts,pass:sameSourceCounts&&A.refreshFrames>0&&B.refreshFrames>0&&A.topFull>0&&(B.topFull+B.topRefit+B.topSparse)>0&&B.copiedRows<A.copiedRows,reason:"Actual same-command source copy and top build receipts; no additional GPU work"};
+        }
+        report.coreGv.raw=await coreGvRawDiagnostics(session,join(directory,"core-gv-"+start),options);
+        if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("core-gv source changed");
+        report.coreGv.status=net.status==="PASS"&&report.coreGv.raw.status==="PASS"&&(options["gv-product"]!=="1"||report.coreGv.productWork.pass)?"PASS":"UNCOVERED";
+      }
+      if(options.event==="core-transport"){
+        report.coreTransport={...report.coreTransport,net:coreTransportNet(report.legs)};
+        report.coreTransport.raw=await coreTransportRaw(session,join(directory,"core-transport-"+start),options);
+        if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("transport source changed");
+        report.coreTransport.status=report.coreTransport.net.status==="PASS"&&report.coreTransport.raw.status==="DEMAND_BITWISE_OBSERVED"?"NET_AND_NATURAL_WITNESS_PASS_C_CONTROLS_REQUIRED":"UNCOVERED";
       }
       if (command === "abba") report.pairs = [compareShort(report.legs[0], report.legs[1], options.variable),
         compareShort(report.legs[3], report.legs[2], options.variable)];
@@ -274,10 +977,14 @@ export async function shortBench(command, args, inspectScene) {
       }
     };
     await Promise.race([run(), new Promise((_, reject) => { timer = setTimeout(() => { cancelled = true; reject(new Error("short probe timeout")); }, options.timeout); })]);
-    report.status = "MEASURED";
+    report.status = options["transport-readiness-bytes"] ? report.readiness.status :
+      options["gv-preflight"]==="1"||options["transport-census"]==="1"||(options["transport-census"]==="2"&&report.legs.length===0)?"PREFLIGHT_CAPTURED":"MEASURED";
   } catch (error) {
     report.error = String(error.message);
     report.console = session?.consoleErrors.slice(-3);
+    if (options["transport-readiness-bytes"] && session) {
+      report.gpuErrors = await session.page.evaluate(() => globalThis.transportErrors?.slice(0, 4)).catch(() => []);
+    }
     process.exitCode = 1;
   } finally {
     clearTimeout(timer);

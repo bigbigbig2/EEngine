@@ -3,6 +3,7 @@ import test from "node:test";
 import { GeometryProductMultiRuntimeV1 } from "../../.test-dist/gpu/GeometryProductMultiRuntime.js";
 import { geometryProductGpuBudgetEvidence } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 import { planGeometryReplacement, selectGeometryUnusedHeadroom } from "../../.test-dist/gpu/GeometryResidencyPolicy.js";
+import { prepareResidentDrawPage } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import { streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { geometryPublicationCommand } from "../helpers/geometry-publication.mjs";
 
@@ -148,7 +149,9 @@ test("residency protection uses elapsed time at 30, 60 and 240 fps and short-ter
       const fixture = await streamingProductFixture(2);
       const residency = (await runtime.load(fixture.source)).residency;
       residency.advanceStreamingTime(0);
-      await stage(residency, fixture.source, 1);
+      const original = await stage(residency, fixture.source, 1);
+      const expectedUpload = (await prepareResidentDrawPage(fixture.descriptor, 1, original.bytes, original.queryBytes)).repackedBytes.byteLength;
+      assert.equal(residency.pageLocation(1).payloadBytes, expectedUpload);
       residency.recordDemand(1, 0, true, true);
       const at = ms => {
         residency.advanceStreamingTime(ms);
@@ -162,7 +165,7 @@ test("residency protection uses elapsed time at 30, 60 and 240 fps and short-ter
       residency.advanceStreamingTime(200);
       residency.recordDemand(1, Math.floor(fps * 0.2), true, false);
       await stage(residency, fixture.source, 1);
-      assert.equal(residency.evidence().thrashBytes, 176);
+      assert.equal(residency.evidence().thrashBytes, expectedUpload);
       assert.equal(residency.evidence().reloads, 1);
       assert.equal(residency.evidence().shortTermRerequests, 1);
       assert.equal(at(300).length, 0);

@@ -6,7 +6,7 @@ import {
   GI_CORE8_ALPHA_INTERNAL_ARGS_BYTES,
   GI_CORE8_ALPHA_MATERIAL_ARGS_OFFSET,
   GI_CORE8_ALPHA_NONEMPTY_ARGS_OFFSET,
-  GI_CORE8_ALPHA_QUERY_WGSL,
+  giCore8AlphaQueryWgsl,
   GI_CORE8_ALPHA_STATE_BYTES,
   GI_CORE8_ALPHA_STEP_WGSL,
   giCore8AlphaResetIndirectWgsl
@@ -18,6 +18,9 @@ import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scen
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiSceneMaterials } from "./GiSceneMaterials.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
+import {GI_CORE8_FRONTIER_FINALIZE_WGSL,giCore8FrontierTraceWgsl,GI_CORE8_FRONTIER_CLEAR_WGSL,GI_CORE8_FRONTIER_REDUCE_WGSL,GI_CORE8_FRONTIER_FINISH_WGSL} from "../../shaders/gi/gi_core8_alpha_frontier.js";
+type FrontierPipelines=readonly [GPUComputePipeline,GPUComputePipeline,GPUComputePipeline,GPUComputePipeline,GPUComputePipeline,GPUComputePipeline];
+const frontierPipelines=new WeakMap<GPUDevice,Map<string,Promise<FrontierPipelines>>>();
 
 const TOTAL_WAVES = GI_MAX_MASK_CONTINUATION_STEPS + 1;
 const SLOTS_PER_BANK = Math.ceil(TOTAL_WAVES / 2);
@@ -28,7 +31,7 @@ type Pipelines = readonly [
   finalize: GPUComputePipeline,
   resetIndirect: GPUComputePipeline
 ];
-const pipelinesByDevice = new WeakMap<GPUDevice, Map<number, Promise<Pipelines>>>();
+const pipelinesByDevice = new WeakMap<GPUDevice, Map<string, Promise<Pipelines>>>();
 
 interface CachedBatchBindGroups {
   readonly rays: GPUBuffer;
@@ -45,6 +48,9 @@ export interface GiCore8AlphaEncodeOptions {
   readonly sharedPass?: GPUComputePassEncoder;
   /** Skip `materials.resetGatedDispatchArgs(command)` when the caller already cleared it before `sharedPass`. */
   readonly skipMaterialsReset?: boolean;
+  /** A distinct 0/1-WG actual consumer gate; banks are zero on entry/exit. */
+  readonly resetDispatch?: { readonly buffer: GPUBuffer; readonly offset: number };
+  readonly anyHitFrontier?:boolean;
 }
 
 /** Sparse optical batches use the same resident geometry and material set as the caller.
@@ -52,6 +58,16 @@ export interface GiCore8AlphaEncodeOptions {
  * wave 0 overwrites active lanes from cursor=0 and an in-pass gated reset restores
  * indirect slots only when wave 0 emitted at least one alpha candidate. */
 export class GiCore8AlphaTrace extends GiGpuOwner {
+  private static bankStride(device: GPUDevice): number {
+    const alignment = Math.max(device.limits.minUniformBufferOffsetAlignment, device.limits.minStorageBufferOffsetAlignment);
+    return Math.ceil(GI_CORE8_ALPHA_INTERNAL_ARGS_BYTES / alignment) * alignment;
+  }
+
+  static allocationBytes(device: GPUDevice, capacity: number): number {
+    // Include the lazy any-hit frontier and both actual aligned indirect banks.
+    return capacity * (GI_SCENE_HIT_BYTES + GI_SCENE_MATERIAL_BYTES + GI_SCENE_RAY_BYTES) +
+      2 * SLOTS_PER_BANK * GiCore8AlphaTrace.bankStride(device) + 16 + 96;
+  }
   private readonly hits: GPUBuffer;
   /** Actual directory/triangle record for a qualified compact hit; identity.x
    * is coverage-activity, use state.compact.y to qualify the final result. */
@@ -66,19 +82,73 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
   private readonly firstCoreLayout: GPUBindGroupLayout;
   private readonly resumeCoreLayout: GPUBindGroupLayout;
   private readonly batchGroupCache: CachedBatchBindGroups[] = [];
+  private frontierTask:Promise<FrontierPipelines>|null=null;
+  private frontierReady:FrontierPipelines|null=null;
+  private frontierRays:GPUBuffer|null=null;
+  private frontierArgs:GPUBuffer|null=null;
+  private frontierDebt:GPUBuffer|null=null;
+  private frontierReceipt:GPUBuffer|null=null;
+  get diagnosticFrontierReceipt():GPUBuffer|null{return this.frontierReceipt;}
+  private frontierLayout:GPUBindGroupLayout|null=null;
+  private frontierCore:{command:GPUCommandContext;group:GPUBindGroup}|null=null;
+  private frontierGroups:{rays:GPUBuffer;state:GPUBuffer;limit:GPUBuffer;groups:readonly GPUBindGroup[]}[]=[];
+  get anyHitFrontierBytes():number{return this.frontierRays===null?this.capacity*GI_SCENE_RAY_BYTES+96:0;}
+  /** Optional rare any-hit service. Never allocate or compile for a scene that
+   * has not actually requested Native local alpha. All bytes are accounted. */
+  prepareAnyHitFrontier(command:GPUCommandContext,query:GiSceneQuery):boolean{
+    if(!this.valid||this.device.limits.maxStorageBuffersPerShaderStage<(this.partial?10:9))return false;
+    if(!this.frontierTask){
+      let map=frontierPipelines.get(this.device);if(!map){map=new Map();frontierPipelines.set(this.device,map);}
+      const key=String(this.withWpo)+"/"+String(this.partial);
+      let task=map.get(key);
+      if(!task){
+        const queue=PipelineCompilationQueue.forDevice(this.device);
+        const definitions=[["final candidate",GI_CORE8_FRONTIER_FINALIZE_WGSL],["reset",giCore8AlphaResetIndirectWgsl(SLOTS_PER_BANK,this.waveStride/4,true)],["actual finite candidates",giCore8FrontierTraceWgsl(this.withWpo,this.partial)],["candidate status",GI_CORE8_FRONTIER_CLEAR_WGSL],["physical coverage reduction",GI_CORE8_FRONTIER_REDUCE_WGSL],["resolve",GI_CORE8_FRONTIER_FINISH_WGSL]] as const;
+        const compile=([label,code]:readonly [string,string])=>queue.run(()=>this.device.createComputePipelineAsync({label:"Core8 alpha frontier "+label,layout:"auto",compute:{module:this.device.createShaderModule({code}),entryPoint:label==="reset"?"core8_alpha_reset_indirect":"main"}}),"Core8 alpha frontier "+label);
+        task=Promise.all([compile(definitions[0]),compile(definitions[1]),compile(definitions[2]),compile(definitions[3]),compile(definitions[4]),compile(definitions[5])]);
+        map.set(key,task);const cache=map;void task.catch(()=>cache.delete(key));
+      }
+      this.frontierTask=task;void task.then(p=>{if(this.valid)this.frontierReady=p;},()=>{this.frontierTask=null;});
+    }
+    if(!this.frontierReady)return false;
+    this.frontierLayout??=this.frontierReady[2].getBindGroupLayout(1);
+    const group=query.encodeInlineCore8ShadowGroup(command,this.frontierLayout,{smoothNormals:false});if(!group)return false;
+    if(!this.frontierRays){
+      // Same existing actual candidate capacity, not a fixed per-ray layer cap.
+      this.frontierRays=this.allocate("actual alpha tail candidate rays",this.capacity*GI_SCENE_RAY_BYTES,GPUBufferUsage.STORAGE);
+      this.frontierArgs=this.allocate("actual alpha tail candidate counts",48,GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+      this.frontierDebt=this.allocate("actual alpha rejection debt extent",32,GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+      this.frontierReceipt=this.allocate("alpha frontier actual candidates receipt",16,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+      this.device.queue.writeBuffer(this.frontierArgs,0,new Uint32Array([0,1,1,0,0,1,1,0,0,1,1,0]));
+      this.device.queue.writeBuffer(this.frontierDebt,0,new Uint32Array([0,1,1,0,0,0,0,0]));
+    }
+    this.frontierCore={command,group};return true;
+  }
+  private getFrontierGroups(rays:GPUBuffer,state:GPUBuffer,limit:GPUBuffer):readonly GPUBindGroup[]{
+    const old=this.frontierGroups.find(x=>x.rays===rays&&x.state===state&&x.limit===limit);if(old)return old.groups;
+    const pipes=this.frontierReady!,candidate=this.frontierRays!,args=this.frontierArgs!,debt=this.frontierDebt!;
+    const raysRange={buffer:rays,size:this.capacity*GI_SCENE_RAY_BYTES},stateRange={buffer:state,size:this.capacity*GI_CORE8_ALPHA_STATE_BYTES};
+    const hit={buffer:this.hits},cov={buffer:this.coverage},lim={buffer:limit,size:16},cand={buffer:candidate};
+    const a={buffer:args},au={buffer:args,size:16},d={buffer:debt};
+    const make=(idx:number,resources:GPUBufferBinding[])=>this.device.createBindGroup({layout:pipes[idx]!.getBindGroupLayout(0),entries:resources.map((resource,binding)=>({binding,resource}))});
+    const groups=[make(0,[hit,cov,stateRange,lim,raysRange,d]),make(1,[{buffer:this.indirect[0]},{buffer:this.indirect[1]},a,d,{buffer:this.frontierReceipt!}]),make(2,[raysRange,stateRange,cand,hit,a,d]),make(3,[cov,au]),make(4,[cand,cov,stateRange,au]),make(5,[stateRange,raysRange,cand,hit,cov,d])];
+    if(this.frontierGroups.length>=4)this.frontierGroups.shift();this.frontierGroups.push({rays,state,limit,groups});return groups;
+  }
 
   private constructor(
     device: GPUDevice,
     private readonly pipelines: Pipelines,
     readonly capacity: number,
     waveStride: number,
-    accounting?: ResourceAccounting
+    accounting?: ResourceAccounting,
+    readonly withWpo=false,
+    readonly partial=false
   ) {
     const bankBytes = SLOTS_PER_BANK * waveStride;
     super(
       device,
       "Core8 alpha trace",
-      capacity * (GI_SCENE_HIT_BYTES + GI_SCENE_MATERIAL_BYTES) + 2 * bankBytes + 16,
+      GiCore8AlphaTrace.allocationBytes(device, capacity),
       accounting
     );
     this.waveStride = waveStride;
@@ -114,7 +184,7 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     }
   }
 
-  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting): Promise<GiCore8AlphaTrace> {
+  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting, withWpo=false, partial=false): Promise<GiCore8AlphaTrace> {
     if (
       !Number.isSafeInteger(capacity) ||
       capacity < 1 ||
@@ -124,17 +194,17 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     ) {
       throw new RangeError("Core8 alpha batch exceeds its device capacity");
     }
-    const alignment = Math.max(device.limits.minUniformBufferOffsetAlignment, device.limits.minStorageBufferOffsetAlignment);
-    const waveStride = Math.ceil(GI_CORE8_ALPHA_INTERNAL_ARGS_BYTES / alignment) * alignment;
+    const waveStride = GiCore8AlphaTrace.bankStride(device);
     let byStride = pipelinesByDevice.get(device);
     if (byStride === undefined) {
       byStride = new Map();
       pipelinesByDevice.set(device, byStride);
     }
-    let pending = byStride.get(waveStride);
+    const profileKey=`${waveStride}/${withWpo}/${partial}`;
+    let pending = byStride.get(profileKey);
     if (pending === undefined) {
       const queue = PipelineCompilationQueue.forDevice(device);
-      const queryModule = device.createShaderModule({ label: "Core8 alpha candidate", code: GI_CORE8_ALPHA_QUERY_WGSL });
+      const queryModule = device.createShaderModule({ label: "Core8 alpha candidate", code: giCore8AlphaQueryWgsl(withWpo,partial) });
       const stepModule = device.createShaderModule({ label: "Core8 alpha finalize", code: GI_CORE8_ALPHA_STEP_WGSL });
       const resetModule = device.createShaderModule({
         label: "Core8 alpha reset indirect",
@@ -151,11 +221,11 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
         compile("Core8 alpha finalize", stepModule, "core8_alpha_finalize"),
         compile("Core8 alpha reset indirect", resetModule, "core8_alpha_reset_indirect")
       ]);
-      byStride.set(waveStride, pending);
+      byStride.set(profileKey, pending);
       const mapRef = byStride;
-      void pending.catch(() => mapRef.delete(waveStride));
+      void pending.catch(() => mapRef.delete(profileKey));
     }
-    return new GiCore8AlphaTrace(device, await pending, capacity, waveStride, accounting);
+    return new GiCore8AlphaTrace(device, await pending, capacity, waveStride, accounting,withWpo,partial);
   }
 
   private getBatchBindGroups(
@@ -231,6 +301,7 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
    * shared compute pass; first-use metadata copies must not occur inside it. */
   prepare(command: GPUCommandContext, query: GiSceneQuery,
     shadow?: Parameters<GiSceneQuery["encodeInlineCore8ShadowGroup"]>[2]): boolean {
+    if (query.hasWindGeometry!==this.withWpo||query.hasMissingSubtrees!==this.partial) return false;
     const options = shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false } : { smoothNormals: false };
     return query.encodeInlineCore8ShadowGroup(command,this.firstCoreLayout,options) !== null &&
       query.encodeInlineCore8ShadowGroup(command,this.resumeCoreLayout,options) !== null;
@@ -252,6 +323,7 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     options?: GiCore8AlphaEncodeOptions
   ): boolean {
     if (count === 0) return true;
+    if (query.hasWindGeometry!==this.withWpo||query.hasMissingSubtrees!==this.partial) return false;
     if (
       !Number.isSafeInteger(count) ||
       count < 0 ||
@@ -352,15 +424,29 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
       candOffset = nextOffset;
     }
 
-    // Commit any opaque coverage hit found on the final wave (budget-exhausted rejections retain unresolved).
-    pass.setPipeline(finalize);
-    pass.setBindGroup(0, cached.finalizeGroup);
-    pass.dispatchWorkgroupsIndirect(candBuf, candOffset);
+    // Rare local any-hit debt uses one finite structural candidate traversal,
+    // then one actual Native coverage owner invocation. Other consumers keep
+    // the old ordered closest contract and honest unresolved sentinel.
+    const frontier=options?.anyHitFrontier===true&&count===this.capacity&&this.frontierReady!==null&&this.frontierCore?.command===command&&this.frontierRays!==null;
+    if(frontier){
+      const f=this.frontierReady!,groups=this.getFrontierGroups(rays,state,firstDispatch??this.directLimit),args=this.frontierArgs!,debt=this.frontierDebt!,cr=this.frontierRays!;
+      pass.setPipeline(f[0]);pass.setBindGroup(0,groups[0]!);pass.dispatchWorkgroupsIndirect(candBuf,candOffset);
+      pass.setPipeline(f[2]);pass.setBindGroup(0,groups[2]!);pass.setBindGroup(1,this.frontierCore!.group);pass.dispatchWorkgroupsIndirect(debt,0);
+      pass.setPipeline(f[3]);pass.setBindGroup(0,groups[3]!);pass.dispatchWorkgroupsIndirect(args,0);
+      query.encodeHitAttributes(command,cr,this.hits,count,pass,0,0,args,0);
+      materials.encode(command,this.hits,this.coverage,true,feedback,count,undefined,args,GI_CORE8_ALPHA_MATERIAL_ARGS_OFFSET,
+        324,"Core8 actual alpha frontier",pass,0,0,args,GI_CORE8_ALPHA_NONEMPTY_ARGS_OFFSET);
+      pass.setPipeline(f[4]);pass.setBindGroup(0,groups[4]!);pass.dispatchWorkgroupsIndirect(args,0);
+      pass.setPipeline(f[5]);pass.setBindGroup(0,groups[5]!);pass.dispatchWorkgroupsIndirect(debt,0);
+    }else{
+      pass.setPipeline(finalize);pass.setBindGroup(0,cached.finalizeGroup);pass.dispatchWorkgroupsIndirect(candBuf,candOffset);
+    }
 
     // Restore internal indirect bank slots when wave 0 emitted >= 1 alpha candidate (direct 1-thread check avoids indirect+storage aliasing).
-    pass.setPipeline(resetIndirect);
-    pass.setBindGroup(0, this.resetGroup);
-    pass.dispatchWorkgroups(1);
+    if(frontier){pass.setPipeline(this.frontierReady![1]);pass.setBindGroup(0,this.getFrontierGroups(rays,state,firstDispatch??this.directLimit)[1]!);}
+    else{pass.setPipeline(resetIndirect);pass.setBindGroup(0,this.resetGroup);}
+    if(options?.resetDispatch)pass.dispatchWorkgroupsIndirect(options.resetDispatch.buffer,options.resetDispatch.offset);
+    else pass.dispatchWorkgroups(1);
 
     if (sharedPass === undefined) {
       pass.end();

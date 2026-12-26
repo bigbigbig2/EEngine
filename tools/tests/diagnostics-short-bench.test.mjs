@@ -92,3 +92,22 @@ test("R0.08: queue heads are not capacities, skipped groups differ from missing 
   params[6]--;
   assert.throws(read, /expired/);
 });
+
+test("transport readiness requires explicit positive bytes and excludes ordinary timing and census", () => {
+  const args = ["--event", "core-transport", "--frames", "32", "--transport-readiness-bytes"];
+  assert.equal(shortOptions("quick", [...args, "2048"])["transport-readiness-bytes"], "2048");
+  for (const value of ["0", "1.5", "Infinity"]) {
+    assert.throws(() => shortOptions("quick", [...args, value]), /readiness/);
+  }
+  assert.throws(() => shortOptions("quick", [...args, "2048", "--transport-census", "1"]), /readiness/);
+  assert.throws(() => shortOptions("quick", ["--transport-readiness-bytes", "2048"]), /readiness/);
+});
+
+test("core baseline fixes real natural grid/trajectory and only resumes missing diagnostics",()=>{
+  const args=["--event","core-baseline","--frames","32","--size","1920x1080","--scene","hello-standard","--pose","atrium"];
+  assert.equal(shortOptions("quick",[...args,"--scale","0.67"]).event,"core-baseline");
+  assert.equal(shortOptions("quick",[...args,"--scale","1","--mode","baseline-diagnostics"]).mode,"baseline-diagnostics");
+  for(const override of [["--frames","16"],["--size","640x360"],["--scale","0.5"],["--mode","counts"]])
+    assert.throws(()=>shortOptions("quick",[...args,...override]));
+  assert.throws(()=>shortOptions("quick",["--mode","baseline-diagnostics"]),/requires core-baseline/);
+});

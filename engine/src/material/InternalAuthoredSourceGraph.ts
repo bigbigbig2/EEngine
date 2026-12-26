@@ -1,3 +1,4 @@
+import { hasAuthoredGlassHeight } from "./InternalAuthoredHeightMaterial.js";
 import { AppearanceMaterialDefinition } from "./AppearanceMaterialDefinition.js";
 import type { StandardMaterial } from "./StandardMaterial.js";
 import type { AppearanceGraph, AppearanceNode, AppearanceWidth } from "./AppearanceGraph.js";
@@ -35,6 +36,13 @@ export function configureAuthoredIndependentClosure(material: StandardMaterial, 
 export function authoredSourceRequiresObjectPosition(definition:AppearanceMaterialDefinition|undefined):boolean {
   const graph=definition?sourceGraphs.get(definition):undefined;
   return graph?.nodes.some(n=>n.kind==="input"&&n.name==="_eeSourceObjectPosition")??false;
+}
+
+/** The private world hit needs C/X/Y only for actual source Bump closures. */
+export function authoredSourceRequiresHeight(definition: AppearanceMaterialDefinition | undefined): boolean {
+  const graph=definition?sourceGraphs.get(definition):undefined;
+  return hasAuthoredGlassHeight(definition) || graph?.outputs._eeClosureDiffuseHeight!==undefined ||
+    graph?.outputs._eeClosureGlossyHeight!==undefined;
 }
 
 function validateSourceOutputs(graph: AppearanceGraph): void {

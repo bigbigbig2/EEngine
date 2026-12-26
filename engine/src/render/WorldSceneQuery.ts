@@ -1,4 +1,6 @@
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
+import type { GlobalWindField } from "./foliage/GlobalWindField.js";
+import type { FoliageWindSnapshot } from "./foliage/WindState.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../gpu/GeometryPageStreamingRuntime.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
@@ -11,11 +13,13 @@ import {
   GI_LEASE_MAX_BYTES_PERFORMANCE,
   GI_LEASE_MAX_BYTES_QUALITY,
   GiSceneLease,
+  type GiSceneGeometrySupport,
   type GiSceneGeneration
 } from "./gi/GiSceneLease.js";
 import { GiSceneMaterials } from "./gi/GiSceneMaterials.js";
 import { GiInlineShadowAlphaBatch } from "./gi/GiInlineShadowAlphaBatch.js";
 import { GI_SCENE_HIT_BYTES } from "../shaders/gi/gi_scene_query.js";
+import {giProgramNeedsSourceHeight,giSourceHeightHitBytes} from "../shaders/gi/gi_source_height_context.js";
 import type { GiSceneQuery } from "./gi/GiSceneQuery.js";
 
 const WORLD_MATERIAL_ENTRIES = 98304;
@@ -49,6 +53,8 @@ export interface WorldSceneQueryDemand {
   readonly fog: boolean;
   /** Hybrid reflections consume inline CWBVH-8 queries + full hit materials even when GI is off or warming up. */
   readonly reflections: boolean;
+  /** Actual secondary consumer needs the full current private source lobe profile. */
+  readonly secondaryExact?:boolean;
   /** Budget profile for the shared acceleration lease. */
   readonly profile: "quality" | "performance";
 }
@@ -75,6 +81,7 @@ export type WorldSceneQueryUnreadyReason =
   | "uninitialized"
   | "building"
   | "no-inline-cache"
+  | "geometry-support-incomplete"
   | "stale-epoch"
   | "retired";
 
@@ -97,11 +104,14 @@ export interface WorldSceneQuerySnapshot {
   readonly coverageMaterials: ActiveCoverageMaterials | null;
   /** Same-generation full Native hit materials for GI / Reflections (`null` when not built or out-of-epoch). */
   readonly fullMaterials: ActiveWorldMaterials | null;
+  /** Query execution available, NOT proof that every requested ray resolved. */
   readonly ready: boolean;
+  readonly support: (GiSceneGeometrySupport & { readonly pendingInstanceCount:number }) | null;
+  readonly windQualification: {readonly revision:number;readonly activeMaxDisplacement:number;readonly sourceAttributesReady:boolean}|null;
   readonly inlineReady: boolean;
   readonly unreadyReason: WorldSceneQueryUnreadyReason;
   /** Actual failing qualifier; never substitutes a readiness boolean for current input identity. */
-  readonly qualificationFailure?: "lease-invalid" | "instance-source-stale" | `instance-source-stale:${string}` | "ordinal-omm-unaligned" | "inline-cache-unavailable";
+  readonly qualificationFailure?: "lease-invalid" | "instance-source-stale" | `instance-source-stale:${string}` | "ordinal-omm-unaligned" | "inline-cache-unavailable" | "product-generation-mismatch" | "wind-publication-unavailable" | "geometry-support-incomplete";
   readonly epochs: WorldSceneQueryEpochs;
   readonly epochsConsistent: boolean;
 }
@@ -140,18 +150,23 @@ export class WorldSceneQuery {
 
   private inlineAlphaBatch: GiInlineShadowAlphaBatch | null = null;
   private inlineAlphaPending: Promise<void> | null = null;
+  private inlineAlphaProfile="";
   private inlineAlphaDemand = false;
   private materialsOwner: GiSceneMaterials | null = null;
   private materialsMode: "none" | "coverage" | "full" = "none";
   private materialLease: { release(): void } | null = null;
   private materialsRevision = -1;
   private materialsContentRevision = -1;
+  private materialsSecondaryOpticsRevision=-1;
   private materialsIdentity = -1;
   private latestMaterialsRevision = 0;
   private latestMaterialsContentRevision=0;
+  private latestSecondaryOpticsRevision=-1;
   private latestMaterialsIdentity = -1;
   private materialsPending: Promise<void> | null = null;
   private materialsPendingMode: "none" | "coverage" | "full" = "none";
+  private materialsPendingSecondary=false;
+  private materialsPendingSecondaryOpticsRevision=-1;
   private queryDemandPending: Promise<void> | null = null;
   private releaseQueryDemand: (() => void) | null = null;
 
@@ -192,14 +207,13 @@ export class WorldSceneQuery {
 
   /** Active inline CWBVH-8 query when live, leases valid, and Core8-compatible. */
   get activeInlineQuery(): GiSceneQuery | null {
-    if (this.stopped) {
-      return null;
-    }
-    const query = this.lease?.generation?.query ?? null;
-    if (query === null || !query.leasesValid || !query.shadowInlineReady || !query.canEncodeCoreMeta()) {
-      return null;
-    }
-    return query;
+    // No consumer may escape the command-local qualification by looking
+    // directly at the retained resource owner.
+    const snapshot=this.lastSnapshot;
+    if(this.stopped||snapshot===null||snapshot.command.closed||!snapshot.ready||
+      snapshot.generation!==this.lease?.generation||snapshot.inlineQuery===null||
+      !snapshot.inlineQuery.leasesValid)return null;
+    return snapshot.inlineQuery;
   }
 
   get materials(): GiSceneMaterials | null {
@@ -234,7 +248,38 @@ export class WorldSceneQuery {
    * the existing Native coverage capacity and hardware storage/dispatch limits.
    * Multiple views and all direct shadow consumers serialize reuse in their
    * existing frame command, never own a second geometry/material publication. */
-  private ensureInlineAlphaBatch(wanted: number, coverage: ActiveCoverageMaterials): GiInlineShadowAlphaBatch | null {
+  /** Read-only current already-published alpha capacity. No growth or query
+   * feedback is triggered by a prospective shared reflection workset. */
+  admittedInlineAlphaCapacity(snapshot:WorldSceneQuerySnapshot):number {
+    const batch=this.inlineAlphaBatch,query=snapshot.inlineQuery;
+    if(this.stopped||snapshot!==this.lastSnapshot||snapshot.command.closed||!query||
+       !this.inlineAlphaDemand||!batch?.valid||!snapshot.coverageMaterials)return 0;
+    return batch.withWpo===query.hasWindGeometry&&batch.partial===query.hasMissingSubtrees
+      ?Math.min(batch.capacity,snapshot.coverageMaterials.materials.capacity):0;
+  }
+
+  /** Actual existing coverage product may prepare its independent alpha
+   * storage before next View command. Never registers old command bindings. */
+  reflectionAlphaReservationBytes(snapshot:WorldSceneQuerySnapshot,wanted:number):number {
+    const query=snapshot.inlineQuery,coverage=snapshot.coverageMaterials;
+    if(snapshot!==this.lastSnapshot||!query||!query.valid||!coverage||!coverage.materials.valid||!this.inlineAlphaDemand)return Infinity;
+    const lim=this.graphics.device.limits;
+    const cap=Math.ceil(wanted/64)*64;
+    if(cap>coverage.materials.capacity||cap*GI_SCENE_HIT_BYTES>Math.min(lim.maxBufferSize,lim.maxStorageBufferBindingSize)||cap>lim.maxComputeWorkgroupsPerDimension*32)return Infinity;
+    const b=this.inlineAlphaBatch;
+    if(b?.valid&&b.withWpo===query.hasWindGeometry&&b.partial===query.hasMissingSubtrees&&b.capacity>=cap)return b.anyHitFrontierBytes;
+    // An in-flight job is charged by the device governor until publication.
+    if (this.inlineAlphaPending) return 0;
+    return GiInlineShadowAlphaBatch.allocationBytes(this.graphics.device, cap);
+  }
+  get reflectionAlphaPreparation():Promise<void>|null{return this.inlineAlphaPending;}
+  reserveReflectionAlpha(snapshot:WorldSceneQuerySnapshot,wanted:number):boolean {
+    if(this.reflectionAlphaReservationBytes(snapshot,wanted)===Infinity)return false;
+    const q=snapshot.inlineQuery!,coverage=snapshot.coverageMaterials!;
+    return (this.ensureInlineAlphaBatch(wanted,coverage,q)?.capacity??0)>=wanted;
+  }
+
+  private ensureInlineAlphaBatch(wanted: number, coverage: ActiveCoverageMaterials,query:GiSceneQuery): GiInlineShadowAlphaBatch | null {
     if (this.stopped || !this.inlineAlphaDemand || !Number.isSafeInteger(wanted) || wanted < 1) return null;
     const device = this.graphics.device;
     const limit = Math.min(coverage.materials.capacity,
@@ -242,11 +287,21 @@ export class WorldSceneQuery {
       device.limits.maxComputeWorkgroupsPerDimension * 32);
     const capacity = Math.min(Math.ceil(wanted / 64) * 64, Math.floor(limit / 64) * 64);
     if (capacity < 64) return null;
+    const withWpo=query.hasWindGeometry,partial=query.hasMissingSubtrees;
+    const profile=String(withWpo)+"/"+String(partial);
+    if(profile!==this.inlineAlphaProfile)return null;
     const previous = this.inlineAlphaBatch;
-    if ((previous === null || previous.capacity < capacity) && this.inlineAlphaPending === null) {
-      const task = GiInlineShadowAlphaBatch.create(device, capacity, this.graphics.resource_accounting)
+    const sameProfile=previous!==null&&previous.withWpo===withWpo&&previous.partial===partial;
+    if ((!sameProfile || previous!.capacity < capacity) && this.inlineAlphaPending === null) {
+      const governor = this.graphics.vram_governor;
+      const bytes = GiInlineShadowAlphaBatch.allocationBytes(device, capacity);
+      if (bytes > governor.transportAvailableBytes) {
+        return sameProfile && previous!.valid && previous!.capacity <= coverage.materials.capacity ? previous : null;
+      }
+      const task = governor.createTransportOwner(bytes, () =>
+        GiInlineShadowAlphaBatch.create(device, capacity, this.graphics.resource_accounting, withWpo, partial))
         .then((created) => {
-          if (this.stopped || !this.inlineAlphaDemand) { void created.retire(); return; }
+          if (this.stopped || !this.inlineAlphaDemand || this.inlineAlphaProfile!==profile) { void created.retire(); return; }
           const old = this.inlineAlphaBatch;
           this.inlineAlphaBatch = created;
           if (old !== null) this.scheduleRetire(() => old.retire());
@@ -254,7 +309,7 @@ export class WorldSceneQuery {
         .finally(() => { if (this.inlineAlphaPending === task) this.inlineAlphaPending = null; });
       this.inlineAlphaPending = task;
     }
-    return previous !== null && previous.valid && previous.capacity <= coverage.materials.capacity ? previous : null;
+    return sameProfile && previous!.valid && previous!.capacity <= coverage.materials.capacity ? previous : null;
   }
 
   resolveActiveCoverageMaterials(command: GPUCommandContext): ActiveCoverageMaterials | null {
@@ -304,7 +359,8 @@ export class WorldSceneQuery {
       !materials.lease.valid ||
       !materials.lease.isCurrent(command) ||
       this.materialsIdentity !== this.latestMaterialsIdentity ||
-      this.materialsRevision !== this.latestMaterialsRevision
+      this.materialsRevision !== this.latestMaterialsRevision ||
+      (this.latestSecondaryOpticsRevision>=0&&this.materialsSecondaryOpticsRevision!==this.latestSecondaryOpticsRevision)
     ) {
       return null;
     }
@@ -318,7 +374,7 @@ export class WorldSceneQuery {
       contentRevision: this.materialsContentRevision,
       identity: this.materialsIdentity,
       acquireVtQueryFeedback: (frameCommand: GPUCommandContext): GPUBuffer | undefined => {
-        if (!materials.virtual || virtualTextures === null) {
+        if ((!materials.virtual&&!materials.secondaryVirtual) || this.releaseQueryDemand===null || virtualTextures === null) {
           return undefined;
         }
         try {
@@ -350,13 +406,19 @@ export class WorldSceneQuery {
     command: GPUCommandContext,
     runtime: GpuRenderWorldRuntime,
     needFullMaterials: boolean,
-    pipelineDependencies?: readonly number[]
+    pipelineDependencies?: readonly number[],
+    needSecondaryExact=false,
+    reflectionDemand=false
   ): void {
     const native = runtime.nativeMaterials;
     const hasMask = native?.hasMask === true;
     const revision=native?.queryMaterialRevision??0;
     const contentRevision=native?.giContentRevision??revision;
     const identity = native?.identity ?? -1;
+    // Exact dielectric constants belong to the current source optics publication,
+    // not the independently versioned legacy coverage/material evaluator.
+    const secondaryOpticsRevision=needSecondaryExact&&(native?.hasRefractiveTransmission===true||this.materialsOwner?.secondaryDielectric===true||this.materialsPendingSecondaryOpticsRevision>=0)?native?.opticsRevision??0:-1;
+    this.latestSecondaryOpticsRevision=secondaryOpticsRevision;
     this.latestMaterialsIdentity = identity;
     this.latestMaterialsRevision = revision;
     this.latestMaterialsContentRevision=contentRevision;
@@ -381,6 +443,7 @@ export class WorldSceneQuery {
         this.releaseQueryDemand = null;
         this.materialsRevision = -1;
         this.materialsContentRevision = -1;
+        this.materialsSecondaryOpticsRevision=-1;
         this.materialsIdentity = -1;
         this.scheduleRetire(async () => {
           staleDemand?.();
@@ -399,6 +462,7 @@ export class WorldSceneQuery {
       this.materialLease = null;
       this.materialsRevision = -1;
       this.materialsContentRevision = -1;
+      this.materialsSecondaryOpticsRevision=-1;
       this.materialsIdentity = -1;
       this.scheduleRetire(async () => {
         await staleOwner.retire();
@@ -410,25 +474,52 @@ export class WorldSceneQuery {
     // so GI ON -> OFF never opens a multi-frame coverage dropout gap; upgrade immediately when
     // `"full"` is requested while only `"coverage"` is resident.
     const modeSatisfied =
-      this.materialsMode === desiredMode ||
-      (desiredMode === "coverage" && this.materialsMode === "full" && this.materialsOwner?.hasCoverage === true);
+      (this.materialsMode === desiredMode ||
+      (desiredMode === "coverage" && this.materialsMode === "full" && this.materialsOwner?.hasCoverage === true))&&
+      // A rejected exact optional profile remains explicitly unavailable on
+      // this source identity. Do not recompile the same failed route every
+      // frame; a changed Native publication/profile is the actual retry.
+      (!needSecondaryExact||this.materialsOwner?.secondaryExact===true||this.materialsOwner?.secondaryUnavailableReason!=null);
     const stale =
-      revision !== this.materialsRevision || identity !== this.materialsIdentity || !modeSatisfied;
+      revision !== this.materialsRevision || identity !== this.materialsIdentity || !modeSatisfied ||
+      (secondaryOpticsRevision>=0&&secondaryOpticsRevision!==this.materialsSecondaryOpticsRevision);
 
     if(!stale&&this.materialsOwner?.lease.isCurrent(command))this.materialsContentRevision=contentRevision;
-    if (stale && (this.materialsPending === null || (desiredMode === "full" && this.materialsPendingMode !== "full"))) {
+    if (stale && (this.materialsPending === null || (desiredMode === "full" && this.materialsPendingMode !== "full")||
+      (desiredMode==="full"&&needSecondaryExact&&!this.materialsPendingSecondary))) {
       const buildFull = desiredMode === "full";
       const coverageOnly = !buildFull;
+      const secondaryExact=buildFull&&needSecondaryExact;
+      const governor = this.graphics.vram_governor;
+      // Reserve the complete declared envelope (legacy + optional exact
+      // evaluator) until both asynchronous material owners have published.
+      const materialBytes = Math.min(WORLD_MATERIAL_BYTES * (secondaryExact ? 2 : 1), governor.transportAvailableBytes);
+      if (materialBytes < WORLD_MATERIAL_ENTRIES * 12) return;
       const lease = native!.retainGiResources(command);
       let builtSources: ReturnType<NonNullable<typeof native>["buildGiMaterialSources"]>;
+      let secondarySources:typeof builtSources|undefined;
       try {
         builtSources = native!.buildGiMaterialSources(lease, coverageOnly);
+        if(secondaryExact)secondarySources=native!.buildGiMaterialSources(lease,false,true);
       } catch (error) {
         lease.release();
         throw error;
       }
+      // Only source profiles which recover actual duplicate Reflection
+      // primary hit/context and extended material storage qualify for a wider
+      // material queue. Final view/consumer admission independently proves
+      // the real replacement bytes and can still select the old exact stride.
+      const recoverableSource=reflectionDemand&&secondarySources?.some(s=>s.material!==null&&giProgramNeedsSourceHeight(s.material.program))===true&&
+        secondarySources?.some(s=>s.material?.program.secondaryExtended===true)===true;
+      const limits=this.graphics.device.limits;
+      const requestedMaterialEntries=recoverableSource?Math.max(WORLD_MATERIAL_ENTRIES,
+        Math.floor(Math.min(this.graphics.vram_governor.budgetBytes===null?122880:147456,
+          Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize)/giSourceHeightHitBytes(2)*2,
+          limits.maxComputeWorkgroupsPerDimension*32)/24576)*24576):WORLD_MATERIAL_ENTRIES;
       const queue = PipelineCompilationQueue.forDevice(this.graphics.device);
       this.materialsPendingMode = desiredMode;
+      this.materialsPendingSecondary=secondaryExact;
+      this.materialsPendingSecondaryOpticsRevision=secondaryExact?secondaryOpticsRevision:-1;
       const task = queue
         .withScope(
           {
@@ -437,15 +528,16 @@ export class WorldSceneQuery {
             dependencies: pipelineDependencies
           },
           () =>
-            GiSceneMaterials.create(
+            governor.createTransportOwner(materialBytes, () => GiSceneMaterials.create(
               this.graphics.device,
               lease,
               builtSources,
-              WORLD_MATERIAL_ENTRIES,
-              WORLD_MATERIAL_BYTES,
+              requestedMaterialEntries,
+              materialBytes,
               this.graphics.resource_accounting,
-              coverageOnly
-            )
+              coverageOnly,
+              secondarySources
+            ))
         )
         .then(
           (materials) => {
@@ -453,6 +545,7 @@ export class WorldSceneQuery {
               this.stopped ||
               identity !== this.latestMaterialsIdentity ||
               revision !== this.latestMaterialsRevision ||
+              (secondaryExact&&this.latestSecondaryOpticsRevision>=0&&secondaryOpticsRevision!==this.latestSecondaryOpticsRevision) ||
               (coverageOnly && !materials.hasCoverage)
             ) {
               void materials.retire();
@@ -460,7 +553,7 @@ export class WorldSceneQuery {
               return;
             }
             if (
-              !buildFull &&
+              (!buildFull || (!secondaryExact&&this.materialsOwner?.secondaryExact===true)) &&
               this.materialsMode === "full" &&
               this.materialsIdentity === identity &&
               this.materialsRevision === revision
@@ -476,6 +569,7 @@ export class WorldSceneQuery {
             this.materialLease = lease;
             this.materialsRevision = revision;
             this.materialsContentRevision=this.latestMaterialsContentRevision;
+            this.materialsSecondaryOpticsRevision=secondaryExact?secondaryOpticsRevision:-1;
             this.materialsIdentity = identity;
             if (previous !== null || previousLease !== null) {
               this.scheduleRetire(async () => {
@@ -494,6 +588,7 @@ export class WorldSceneQuery {
               this.materialLease = null;
               this.materialsRevision = -1;
               this.materialsContentRevision = -1;
+              this.materialsSecondaryOpticsRevision=-1;
               this.materialsIdentity = -1;
               this.scheduleRetire(async () => {
                 await superseded.retire();
@@ -509,6 +604,8 @@ export class WorldSceneQuery {
           if (this.materialsPending === task) {
             this.materialsPending = null;
             this.materialsPendingMode = "none";
+            this.materialsPendingSecondary=false;
+            this.materialsPendingSecondaryOpticsRevision=-1;
           }
         });
       this.materialsPending = task;
@@ -517,7 +614,7 @@ export class WorldSceneQuery {
     const materials = this.materialsOwner;
     const needsVtDemand =
       materials !== null &&
-      ((this.materialsMode === "full" && materials.virtual) || materials.coverageVirtual);
+      ((this.materialsMode === "full" && (materials.virtual||materials.secondaryVirtual)) || materials.coverageVirtual);
     if (needsVtDemand && this.releaseQueryDemand === null && this.queryDemandPending === null) {
       const virtualTextures = this.graphics.texture_residency.virtualTextures;
       if (virtualTextures !== null) {
@@ -538,7 +635,7 @@ export class WorldSceneQuery {
           .finally(() => {
             this.queryDemandPending = null;
           });
-      } else if (this.materialsMode === "full" && materials!.virtual) {
+      } else if (this.materialsMode === "full" && (materials!.virtual||materials!.secondaryVirtual)) {
         throw new Error("WorldSceneQuery VT materials require the VT residency owner");
       }
     }
@@ -551,6 +648,8 @@ export class WorldSceneQuery {
    * against `generation.source.geometryKeys` so cross-generation OMMs are strictly rejected.
    */
   syncShadowResources(options: {
+    // Supplied only after the actual current-generation and support gates in encodeFrame.
+    readonly qualifiedCurrentCommand?: GPUCommandContext;
     readonly swOmmBySlot?: ReadonlyMap<number, SparseOpacityMicromapN3> | null;
     readonly optics?: GPUBuffer | null;
     readonly hasTransparentCasters?: boolean;
@@ -687,6 +786,10 @@ export class WorldSceneQuery {
       optics: nextOptics,
       hasTransparentCasters: options.hasTransparentCasters === true,
       hasAlphaTestedGeometry,
+      qualifiedZeroAlpha: options.qualifiedCurrentCommand !== undefined && generation !== null &&
+        instFlags !== undefined && physSlots !== undefined && instFlags.length === generation.source.count &&
+        physSlots.length === generation.source.count && !hasAlphaTestedGeometry
+        ? { command: options.qualifiedCurrentCommand, source: generation.source } : undefined,
       hasAlphaTestedCasters,
       hasUnbackedAlphaTestedCasters,
       opticsEpoch: this.opticsEpoch,
@@ -708,6 +811,8 @@ export class WorldSceneQuery {
       readonly trailingTransactions: boolean;
       readonly demand: WorldSceneQueryDemand;
       readonly pipelineDependencies?: readonly number[];
+      readonly windOwner?:GlobalWindField;
+      readonly windSnapshot?:FoliageWindSnapshot;
     }
   ): WorldSceneQuerySnapshot {
     if (this.failure !== undefined) {
@@ -725,7 +830,9 @@ export class WorldSceneQuery {
       return this.buildUnreadySnapshot(command, this.frameSerial, demand, "uninitialized");
     }
 
-    const needStandaloneTrace = demand.gi && maxStorage >= 12;
+    // Shared current secondary transport is a true standalone ray consumer even when GI is intentionally OFF.
+    // Retain inline-only capability for actual shadow-only publications.
+    const needStandaloneTrace = (demand.gi || demand.secondaryExact === true) && maxStorage >= 12;
     if (this.lease === null) {
       this.lease = new GiSceneLease(device, this.graphics.gpu_scene, this.graphics.resource_accounting, this.streaming, {
         accountingOwner: "WorldSceneQuery",
@@ -738,6 +845,8 @@ export class WorldSceneQuery {
 
     // Multiple views of the same scene on the same command reuse the exact same frozen snapshot.
     if (this.lastSnapshot !== null && this.lastSnapshot.command === command) {
+      if(this.lastSnapshot.generation!==null&&!this.lease.qualifiesGeneration(command,input.products))
+        return this.buildUnreadySnapshot(command,this.lastSnapshot.frameSerial,demand,"stale-epoch",-1,0,"product-generation-mismatch");
       return this.lastSnapshot;
     }
 
@@ -812,8 +921,8 @@ export class WorldSceneQuery {
           : GI_LEASE_MAX_BYTES_PERFORMANCE
     });
 
-    const needFullMaterials = demand.gi || demand.reflections;
-    this.syncMaterials(command, input.runtime, needFullMaterials, input.pipelineDependencies);
+    const needFullMaterials = demand.gi || demand.reflections || demand.secondaryExact===true;
+    this.syncMaterials(command, input.runtime, needFullMaterials, input.pipelineDependencies,demand.secondaryExact===true,demand.reflections);
 
     const rawGeneration = this.lease.generation;
 
@@ -824,23 +933,50 @@ export class WorldSceneQuery {
     }
 
     // Never bind a generation whose retained product page leases were invalidated (e.g. during page/product swap).
-    if (!rawGeneration.query.leasesValid || !rawGeneration.source.isCurrent(command)) {
+    if (!this.lease.qualifiesGeneration(command,input.products)) {
       const snap = this.buildUnreadySnapshot(command, serial, demand, "stale-epoch", opticsIdentity, opticsRevision,
         !rawGeneration.query.leasesValid ? "lease-invalid" :
-          `instance-source-stale:${rawGeneration.source.staleReason?.(command) ?? "unknown"};${this.lease.describeStaleSource?.(input.products, input.trailingTransactions) ?? "owner-detail-unavailable"}`);
+          !rawGeneration.source.isCurrent(command) ?
+          `instance-source-stale:${rawGeneration.source.staleReason?.(command) ?? "unknown"};${this.lease.describeStaleSource?.(input.products, input.trailingTransactions) ?? "owner-detail-unavailable"}` : "product-generation-mismatch");
       this.lastSnapshot = snap;
       return snap;
     }
 
+    const support=Object.freeze({...rawGeneration.support,pendingInstanceCount:rawGeneration.source.pendingInstanceCount});
+    // A partially resident asset is traceable only when its exact missing
+    // subtree bounds exist. An absent Product/asset or pending instance has
+    // no sufficient request-domain certificate. Retain the lease for recovery
+    // but expose neither a query nor a fallback as a completed physical result.
+    if(support.unrepresentedAssetCount>0||support.unmatchedInstanceCount>0||support.pendingInstanceCount>0){
+      this.inlineAlphaDemand=false;
+      this.inlineAlphaProfile="";
+      const snap=this.buildUnreadySnapshot(command,serial,demand,"geometry-support-incomplete",
+        opticsIdentity,opticsRevision,"geometry-support-incomplete",support);
+      this.lastSnapshot=snap;
+      return snap;
+    }
+
+    let activeWind:{revision:number;activeMaxDisplacement:number}|null=null;
+    if(rawGeneration.query.hasWindGeometry){
+      if(input.windOwner===undefined||input.windSnapshot===undefined){
+        const snap=this.buildUnreadySnapshot(command,serial,demand,"building",opticsIdentity,opticsRevision,"wind-publication-unavailable");
+        this.lastSnapshot=snap;return snap;
+      }
+      const plan=input.windOwner.peekPlan(input.windSnapshot);
+      if(!Number.isFinite(plan.activeMaxDisplacement)||plan.activeMaxDisplacement<0||plan.activeMaxDisplacement>16){
+        const snap=this.buildUnreadySnapshot(command,serial,demand,"building",opticsIdentity,opticsRevision,"wind-publication-unavailable");
+        this.lastSnapshot=snap;return snap;
+      }
+      rawGeneration.query.registerWind(command,input.windOwner,input.windSnapshot);
+      activeWind={revision:input.windSnapshot.revision,activeMaxDisplacement:plan.activeMaxDisplacement};
+    }
     this.lease.observe(command);
     rawGeneration.transforms.encode(command);
-    if (allowInPlaceRefresh) {
-      rawGeneration.query.invalidateTopLevel();
-    }
     rawGeneration.query.ensureTopLevelBuilt(command);
 
     if (pub !== undefined) {
       this.syncShadowResources({
+        qualifiedCurrentCommand: command,
         swOmmBySlot: input.runtime.swOmmBySlot,
         optics: pub.shadowOpticsBuffer,
         hasTransparentCasters: pub.hasTransparentShadowOptics,
@@ -849,6 +985,7 @@ export class WorldSceneQuery {
       });
     } else {
       this.syncShadowResources({
+        qualifiedCurrentCommand: command,
         swOmmBySlot: null,
         optics: null,
         hasTransparentCasters: false,
@@ -874,9 +1011,10 @@ export class WorldSceneQuery {
     this.inlineAlphaDemand = inlineQuery !== null &&
       ((demand.shadows && query.hasAlphaTestedShadowCasters) ||
        ((demand.reflections || demand.gi) && query.hasAlphaTestedGeometry));
+    this.inlineAlphaProfile=this.inlineAlphaDemand&&inlineQuery!==null?String(inlineQuery.hasWindGeometry)+"/"+String(inlineQuery.hasMissingSubtrees):"";
     if (this.inlineAlphaDemand && coverageMaterials !== null && inlineQuery !== null) {
       inlineQuery.registerInlineShadowAlpha(command, coverageMaterials,
-        (wanted) => this.ensureInlineAlphaBatch(wanted, coverageMaterials));
+        (wanted) => this.ensureInlineAlphaBatch(wanted, coverageMaterials,inlineQuery));
     } else if (!this.inlineAlphaDemand && this.inlineAlphaBatch !== null) {
       const stale = this.inlineAlphaBatch;
       this.inlineAlphaBatch = null;
@@ -908,6 +1046,8 @@ export class WorldSceneQuery {
       coverageMaterials,
       fullMaterials,
       ready: epochsConsistent,
+      support,
+      windQualification:activeWind===null?null:Object.freeze({...activeWind,sourceAttributesReady:query.wpoAuxiliaryReady}),
       inlineReady: inlineQuery !== null,
       unreadyReason,
       qualificationFailure: !query.leasesValid ? "lease-invalid" : !ommAligned ? "ordinal-omm-unaligned" : inlineQuery === null ? "inline-cache-unavailable" : undefined,
@@ -925,7 +1065,8 @@ export class WorldSceneQuery {
     reason: WorldSceneQueryUnreadyReason,
     opticsIdentity = -1,
     opticsRevision = 0,
-    qualificationFailure?: WorldSceneQuerySnapshot["qualificationFailure"]
+    qualificationFailure?: WorldSceneQuerySnapshot["qualificationFailure"],
+    support:WorldSceneQuerySnapshot["support"]=null
   ): WorldSceneQuerySnapshot {
     return Object.freeze({
       owner: this,
@@ -941,6 +1082,8 @@ export class WorldSceneQuery {
       coverageMaterials: null,
       fullMaterials: null,
       ready: false,
+      support,
+      windQualification:null,
       inlineReady: false,
       unreadyReason: reason,
       qualificationFailure,
@@ -989,6 +1132,7 @@ export class WorldSceneQuery {
     this.releaseQueryDemand = null;
     this.materialsRevision = -1;
     this.materialsContentRevision = -1;
+    this.materialsSecondaryOpticsRevision=-1;
     this.materialsIdentity = -1;
     this.lastSnapshot = null;
     const waitFence = Promise.allSettled([this.lastFence, fence]);

@@ -177,7 +177,8 @@ function regionDiff(a, b, width, x0, y0, x1, y1) {
   return { changedPx, maxDelta, meanDelta: sumDelta / Math.max(1, count), count };
 }
 
-export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=false,fullFilter=false,overlayAudit=false}={}) {
+export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=false,fullFilter=false,overlayAudit=false,fullGeometryWpo=false}={}) {
+  if(fullGeometryWpo)l2Audit=true;
   const W = 512;
   const H = 384;
   const errors = [];
@@ -262,7 +263,7 @@ export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=fal
   scene.add(nearTree);
 
   // 12 distant windy trees (>= D_wpo = 35 m, at 62..78 m from camera at z = 10)
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < (fullGeometryWpo ? 0 : 12); i++) {
     const farTree = new Mesh(treeGeo, foliageMat);
     farTree.position.set(-28 + (i % 6) * 11, 0, -52 - Math.floor(i / 6) * 14);
     farTree.castShadow = true;
@@ -396,6 +397,75 @@ export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=fal
   };
 
   try {
+    if(fullGeometryWpo){
+      // Actual same hero tree, actual Native depth/identity and Sun producer
+      // plus its real deferred consumer. Point filtering, no temporal/jitter,
+      // no unrelated far trees or performance sweep. The old distance-cull
+      // fixture below is retained as historical evidence, not a new PASS.
+      const rows=[];
+      const depthDiff=(a,b)=>{
+        let matched=0,changed=0,maxDepth=0;
+        for(let i=0;i<W*H;i++){
+          const j=i*3;
+          const x=a.f[j+1],y=b.f[j+1];
+          if(!Number.isFinite(x)||!Number.isFinite(y)||x<=0||y<=0)continue;
+          matched++;
+          const relative=Math.abs(x-y)/Math.max(1e-6,x,y);
+          maxDepth=Math.max(maxDepth,relative);
+          if(relative>.001)changed++;
+        }
+        return {matched,changed,maxDepth};
+      };
+      const capturePhase=async(name,active,direction)=>{
+        scene.wind.configure({speed:active?14:0,gust:0,direction:[direction,0],timeSeconds:0});
+        const frames=[];
+        let status;
+        for(let frame=0;frame<16;frame++){
+          await renderN(1);status=await readVsmStatus(renderer.device,renderer);
+          assert.equal(status.failure,0,`${name} actual VSM raster failed`);
+          frames.push(status);
+          if(frame>=1&&status.dirtyCount===0&&status.debt.pending===0)break;
+        }
+        assert.equal(status.dirtyCount,0,`${name} page backlog incomplete ${JSON.stringify(status)}`);
+        assert.equal(status.debt.pending,0,`${name} dirty debt remains ${JSON.stringify(status.debt)}`);
+        assert.equal(status.debt.sampledMissing,0,`${name} missing sampled VSM support`);
+        assert.equal(status.debt.sampledUnresolved,0,`${name} unresolved sampled VSM support`);
+        const shadow=await readShadow();
+        assert.equal(shadow.pending+shadow.otherAlpha,0,`${name} actual Sun mask not fully resolved`);
+        return {shadow,frames};
+      };
+      for(const label of ["near","far"]){
+        if(label==="far"){
+          camera.position.set(0,14,29.5);
+          camera.lookAt({x:3.2,y:4.5,z:-10});
+          camera.update();
+        }
+        const distance=Math.hypot(camera.position.x-3.2,camera.position.y,camera.position.z+10);
+        assert.ok(label==="near"?distance<35:distance>35,`${label} actual pivot distance ${distance}`);
+        const rest=await capturePhase(label+"-rest",false,1);
+        const positive=await capturePhase(label+"-positive",true,1);
+        const reverse=await capturePhase(label+"-reverse",true,-1);
+        const stop=await capturePhase(label+"-stop",false,1);
+        const primaryForward=depthDiff(rest.shadow,positive.shadow);
+        const primaryReverse=depthDiff(positive.shadow,reverse.shadow);
+        const primaryRest=depthDiff(rest.shadow,stop.shadow);
+        const shadowForward=shadowDiff(rest.shadow,positive.shadow);
+        const shadowReverse=shadowDiff(positive.shadow,reverse.shadow);
+        assert.ok(primaryForward.changed>=16&&primaryReverse.changed>=16,
+          `${label}: real Native depth did not move with source wind ${JSON.stringify({primaryForward,primaryReverse})}`);
+        assert.equal(primaryRest.changed,0,`${label}: stop did not restore actual Native rest geometry`);
+        for(const d of [shadowForward,shadowReverse]){
+          assert.ok(d.stableReceivers>0&&d.changed>0&&d.unresolved===0&&d.producerConsumerMismatch===0,
+            `${label}: real directional visibility did not move on stable receivers ${JSON.stringify(d)}`);
+        }
+        assert.ok(reverse.frames.some(s=>s.dynamicOnlyPages>0&&s.dynamicTriangles>0),
+          `${label}: current deforming source did not produce actual dynamic shadow pages`);
+        rows.push({label,distance,primaryForward,primaryReverse,primaryRest,shadowForward,shadowReverse,
+          actualWork:{rest:rest.frames,positive:positive.frames,reverse:reverse.frames,stop:stop.frames}});
+      }
+      return {passed:true,source:"same actual Native hero tree near/far, raw identity/depth plus actual directional producer/consumer",
+        legacyDistancePolicyRetired:true,rows,errors};
+    }
     // Phase A: Warmup at fixed t = 0.0 until cold VSM page backlog drains completely (dirtyCount === 0)
     const settledA = await settleVsm(16);
     const statusA = settledA.status;
@@ -658,3 +728,10 @@ export async function runR219WindFullGiGpu() {
   return {passed:true,off:strip(off),on:strip(on),images:[...off.images.map(x=>({...x,name:x.name+"-full-gi-off"})),...on.images.map(x=>({...x,name:x.name+"-full-gi-on"}))]};
 }
 export async function runR208RealWindOverlayGpu(){const result=await runVsmFoliageStaticDynamicGpu({giEnabled:true,l2Audit:true,fullFilter:true,overlayAudit:true});return result;}
+
+/** GV-002 full-amplitude physical WPO: actual Native view and directional
+ * shadow both consume the same authored geometry across the retired 35 m
+ * shadow-only geometry policy. No old performance claims are reused. */
+export async function runGv002NativeFarWpoGpu() {
+  return runVsmFoliageStaticDynamicGpu({fullGeometryWpo:true});
+}

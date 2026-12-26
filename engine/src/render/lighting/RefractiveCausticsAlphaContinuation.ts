@@ -1,3 +1,4 @@
+import { core8AttributeWindEntries } from "./Core8GeometryProfile.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
@@ -26,7 +27,7 @@ const BATCH_CONTROL_BYTES = 16;
 const SLOT_BYTES = 2 * CAUSTICS_ALPHA_JOB_BYTES + GI_SCENE_HIT_BYTES + GI_SCENE_MATERIAL_BYTES;
 
 type Pipelines = readonly [trace: GPUComputePipeline, jacobianSplat: GPUComputePipeline];
-const pipelinesByDevice = new WeakMap<GPUDevice, Promise<Pipelines>>();
+const pipelinesByDevice = new WeakMap<GPUDevice, Map<string, Promise<Pipelines>>>();
 const attributesByDevice = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline>>>();
 
 export interface CausticsAlphaWaveArgs {
@@ -70,6 +71,8 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     maximumBytes: number,
     private readonly attributes: GPUComputePipeline,
     readonly bankCount: number,
+    readonly withWpo: boolean,
+    readonly partial: boolean,
     accounting?: ResourceAccounting
   ) {
     super(device, "RefractiveCaustics/alpha continuation", maximumBytes, accounting);
@@ -135,7 +138,9 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     waveCapacity: number,
     maximumBytes: number,
     bankCount: number,
-    accounting?: ResourceAccounting
+    accounting?: ResourceAccounting,
+    withWpo = false,
+    partial = false
   ): Promise<RefractiveCausticsAlphaContinuation> {
     const alignment = Math.max(device.limits.minUniformBufferOffsetAlignment, device.limits.minStorageBufferOffsetAlignment);
     const stride = Math.ceil(CAUSTICS_ALPHA_ARGS_BYTES / alignment) * alignment;
@@ -151,7 +156,7 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
       maxPhotons * CAUSTICS_OUTCOME_BYTES > maxStorage ||
       sliceCapacity * 2 * CAUSTICS_ALPHA_JOB_BYTES > maxStorage ||
       Math.ceil(sliceCapacity / CAUSTICS_ALPHA_WORKGROUP) > device.limits.maxComputeWorkgroupsPerDimension ||
-      device.limits.maxStorageBuffersPerShaderStage < 8
+      device.limits.maxStorageBuffersPerShaderStage < Math.max(8, bankCount + 4 + Number(withWpo))
     ) {
       throw new RangeError("Caustics alpha continuation exceeds the admitted slice or device limits");
     }
@@ -165,30 +170,38 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
           }),
         label
       );
-    let pending = pipelinesByDevice.get(device);
+    let pipelineCache = pipelinesByDevice.get(device);
+    if (pipelineCache === undefined) {
+      pipelineCache = new Map();
+      pipelinesByDevice.set(device, pipelineCache);
+    }
+    const profileKey = `${withWpo}/${partial}`;
+    const cacheForProfile = pipelineCache;
+    let pending = pipelineCache.get(profileKey);
     if (pending === undefined) {
       pending = Promise.all([
-        compile("Caustics/trace with alpha continuation", refractiveCausticsTraceAlphaWgsl(), "main"),
+        compile("Caustics/trace with alpha continuation", refractiveCausticsTraceAlphaWgsl(withWpo, partial), "main"),
         compile("Caustics/jacobian splat", refractiveCausticsJacobianSplatWgsl(), "main")
       ]);
-      pipelinesByDevice.set(device, pending);
-      void pending.catch(() => pipelinesByDevice.delete(device));
+      pipelineCache.set(profileKey, pending);
+      void pending.catch(() => cacheForProfile.delete(profileKey));
     }
     let attributeCache = attributesByDevice.get(device);
     if (attributeCache === undefined) {
       attributeCache = new Map();
       attributesByDevice.set(device, attributeCache);
     }
-    let attr = attributeCache.get(bankCount);
+    const attrKey = bankCount * 2 + Number(withWpo);
+    let attr = attributeCache.get(attrKey);
     if (attr === undefined) {
       attr = compile(
         "Caustics/resolve paused alpha attributes",
-        causticsAlphaResolveAttributesWgsl(bankCount),
+        causticsAlphaResolveAttributesWgsl(bankCount, withWpo),
         "gi_cwbvh8_resolve_attributes"
       );
-      attributeCache.set(bankCount, attr);
+      attributeCache.set(attrKey, attr);
       const cache = attributeCache;
-      void attr.catch(() => cache.delete(bankCount));
+      void attr.catch(() => cache.delete(attrKey));
     }
     const [pipelines, attributes] = await Promise.all([pending, attr]);
     return new RefractiveCausticsAlphaContinuation(
@@ -201,6 +214,8 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
       bytes,
       attributes,
       bankCount,
+      withWpo,
+      partial,
       accounting
     );
   }
@@ -237,13 +252,15 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     }
     const [trace, jacobianSplat] = this.pipelines;
     const geometry = query.geometryAttributeResources;
-    if (geometry === null || geometry.bankCount !== this.bankCount) {
+    if (geometry === null || geometry.bankCount !== this.bankCount || query.hasWindGeometry !== this.withWpo || query.hasMissingSubtrees !== this.partial) {
       return null;
     }
     const core = query.encodeInlineCore8ShadowGroup(command, trace.getBindGroupLayout(1), input.shadow);
     if (core === null) {
       return null;
     }
+    const extra = core8AttributeWindEntries(query, command, geometry);
+    if (extra === null) return null;
     this.observe(command);
 
     const lastOffset = Math.floor(input.waves / 2) * this.waveStride;
@@ -275,7 +292,8 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
           { binding: 6, resource: { buffer: this.jobs } },
           { binding: 7, resource: { buffer: this.hits } },
           { binding: 8, resource: { buffer: this.extractSettings[index]! } },
-          { binding: 9, resource: { ...args, size: 16 } }
+          { binding: 9, resource: { ...args, size: 16 } },
+          ...extra
         ]
       });
 

@@ -137,6 +137,17 @@ fn deferred_decode_roughness(enc: f32) -> f32 {
   return max(0.002, t * t);
 }
 
+// Private base RT1 code 0 means an authored zero base-specular lobe. Positive
+// lobes reserve code >=1; codes 0/1 previously both decoded to floor .002.
+// Do not use the base codec for independent coat roughness.
+fn deferred_encode_base_roughness(r:f32,f90:f32)->f32 {
+  return select(max(1.0/255.0,deferred_encode_roughness(r)),0.0,f90==0.0);
+}
+fn deferred_base_f90(enc:f32)->f32 {return select(1.0,0.0,enc==0.0);}
+fn deferred_decode_base_roughness(enc:f32)->f32 {
+  return select(deferred_decode_roughness(enc),1.0,enc==0.0);
+}
+
 // M5 Zero-Slab Physical Water-Film Clearcoat Codec (IOR = 1.333 -> F0 = 0.02037, 0 B SparseTileClosurePool):
 // Only the producer can declare a zero-slab water film: COAT=1 and VALID=0.
 // In that encoding, bits 6 and 7 are the water level, including q=0.
@@ -210,6 +221,7 @@ struct DeferredPackedMrt {
   tile_flags: u32,
   slab1: vec4u,
   slab2: vec4u,
+  f90_tail:u32,
 }
 
 // Spatiotemporal IGN dither (+/- 0.5 LSB of UNORM8) eliminates systematic 8-bit chromaticity drift and
@@ -257,7 +269,8 @@ fn deferred_pack_mrt(
   // EON's original threshold and quantization are independent of actual Slab1.
   let eon_u8 = select(0u, u32(round(clamp(material.diffuseRoughness, 0.0, 1.0) * 255.0)) & 255u, has_eon);
   let has_independent = material.independentKind != 0u;
-  let has_slab1 = has_emissive || has_authored_coat || has_canopy || has_thin_film || has_slab2 || has_independent;
+  let has_f90=!has_independent&&material.specularF90>0.0&&material.specularF90<1.0;
+  let has_slab1 = has_emissive || has_authored_coat || has_canopy || has_thin_film || has_slab2 || has_independent||has_f90;
   let has_coat = has_authored_coat || (has_slab1 && zero_slab_water_coat > 0.02);
   let zero_slab_coat_bits = select(deferred_encode_water_coat_bits(zero_slab_water_coat), 0u, has_slab1);
   let frame_tag = (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
@@ -274,11 +287,12 @@ fn deferred_pack_mrt(
     (geom_oct8 << 8u);
 
   let rt0 = vec4f(diff_enc, clamp(material.occlusion, 0.0, 1.0));
-  let rt1 = vec4f(f0_enc, deferred_encode_roughness(material.roughness));
+  let rt1 = vec4f(f0_enc, deferred_encode_base_roughness(material.roughness,material.specularF90));
   let rt2 = vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags);
   var tile_flags = 0u;
   var slab1 = vec4u(0u);
   var slab2 = vec4u(0u);
+  var f90_tail=0u;
 
   if (has_slab1) {
     if (has_emissive) { tile_flags |= ${CLOSURE_TILE_FLAG_EMISSIVE}u; }
@@ -287,7 +301,7 @@ fn deferred_pack_mrt(
     if (has_canopy) { tile_flags |= ${CLOSURE_TILE_FLAG_CANOPY}u; }
     if (has_thin_film) { tile_flags |= ${CLOSURE_TILE_FLAG_THIN_FILM}u; }
     if (has_slab2) { tile_flags |= ${CLOSURE_TILE_FLAG_SLAB2}u; }
-    if (has_independent) { tile_flags |= ${CLOSURE_TILE_FLAG_INDEPENDENT}u; }
+    if (has_independent||has_f90) { tile_flags |= ${CLOSURE_TILE_FLAG_INDEPENDENT}u; }
 
     var pflags = 0u;
     if (has_emissive) { pflags |= ${CLOSURE_PIXEL_FLAG_EMISSIVE}u; }
@@ -300,7 +314,7 @@ fn deferred_pack_mrt(
     let coat_same_n = !has_coat || dot(material.coatNormal, mapped_normal) > 0.9999;
     if (coat_same_n) { pflags |= ${CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL}u; }
 
-    let w0 = select(0u, deferred_pack_rgb9e5(base_radiance), has_emissive);
+    var w0 = select(0u, deferred_pack_rgb9e5(base_radiance), has_emissive);
     // OpenPBR 1.1 Slab 1: w1 = (coat_weight, coat_rough_enc, coat_darkening, coat_eta_norm=(ior-1)/1.5)
     let use_merged_water = !has_authored_coat && zero_slab_water_coat > 0.02;
     let merged_wc = deferred_decode_water_coat(deferred_encode_water_coat_bits(zero_slab_water_coat));
@@ -309,14 +323,20 @@ fn deferred_pack_mrt(
     let eff_slab_coat_dark = select(material.coatDarkening, 0.0, use_merged_water);
     let eff_slab_coat_ior = select(select(1.5, material.coatIor, material.coatIor >= 1.0), 1.333, use_merged_water);
     let coat_ior_clamped = clamp(eff_slab_coat_ior, 1.0, 2.5);
-    let w1 = pack4x8unorm(vec4f(
+    var w1 = pack4x8unorm(vec4f(
       clamp(eff_slab_coat_w, 0.0, 1.0),
       deferred_encode_roughness(eff_slab_coat_r),
       clamp(eff_slab_coat_dark, 0.0, 1.0),
       (coat_ior_clamped - 1.0) * (1.0 / 1.5)
     ));
     let coat_oct = select(deferred_pack_oct8(material.coatNormal), 0u, coat_same_n);
-    let w2 = (coat_oct & 0xffffu) | ((material.independentKind & 255u) << 16u) | ((pflags & 255u) << 24u);
+    var source_selector=material.independentKind;
+    if has_f90{
+      if !has_emissive{source_selector=1u;w0=bitcast<u32>(material.specularF90);}
+      else if !has_coat{source_selector=2u;w1=bitcast<u32>(material.specularF90);}
+      else{source_selector=3u;f90_tail=bitcast<u32>(material.specularF90);}
+    }
+    let w2 = (coat_oct & 0xffffu) | ((source_selector & 255u) << 16u) | ((pflags & 255u) << 24u);
     let canopy_u8 = u32(round(clamp(canopy_atten, 0.0, 1.0) * 255.0)) & 255u;
     let thin_film_nm_u8 = select(
       0u,
@@ -353,7 +373,7 @@ fn deferred_pack_mrt(
       );
     }
   }
-  return DeferredPackedMrt(rt0, rt1, rt2, has_slab1, has_slab2, eon_u8, tile_flags, slab1, slab2);
+  return DeferredPackedMrt(rt0, rt1, rt2, has_slab1, has_slab2, eon_u8, tile_flags, slab1, slab2,f90_tail);
 }
 
 struct DeferredPackedFastMrt {
@@ -366,6 +386,7 @@ fn deferred_pack_mrt_fast(
   pixel: vec2u,
   diffuse: vec3f,
   specular_f0: vec3f,
+  base_f90:f32,
   roughness: f32,
   occlusion: f32,
   mapped_normal: vec3f,
@@ -386,7 +407,7 @@ fn deferred_pack_mrt_fast(
     (geom_oct8 << 8u);
   return DeferredPackedFastMrt(
     vec4f(diff_enc, clamp(occlusion, 0.0, 1.0)),
-    vec4f(f0_enc, deferred_encode_roughness(roughness)),
+    vec4f(f0_enc, deferred_encode_base_roughness(roughness,base_f90)),
     vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags)
   );
 }
@@ -395,6 +416,7 @@ fn deferred_pack_mrt_fast_coat(
   pixel: vec2u,
   diffuse: vec3f,
   specular_f0: vec3f,
+  base_f90:f32,
   roughness: f32,
   occlusion: f32,
   mapped_normal: vec3f,
@@ -409,6 +431,7 @@ fn deferred_pack_mrt_fast_coat(
     pixel,
     diffuse,
     specular_f0,
+    base_f90,
     roughness,
     occlusion,
     mapped_normal,
@@ -483,10 +506,10 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
 
   var mat: StandardMaterial;
   mat.diffuse = diff_occ.rgb * diff_occ.rgb;
-  mat.roughness = deferred_decode_roughness(f0_r.a);
+  mat.roughness = deferred_decode_base_roughness(f0_r.a);
   mat.occlusion = diff_occ.a;
   mat.specularF0 = f0_r.rgb * f0_r.rgb;
-  mat.specularF90 = 1.0;
+  mat.specularF90 = deferred_base_f90(f0_r.a);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
   mat.translucency = vec3f(0.0);
@@ -514,6 +537,7 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
 
   var canopy_atten = 1.0;
   if (s1.valid && s1.pixel_flags != 0u) {
+    mat.specularF90=closure_slab1_f90(s1,mat.specularF90);
     mat.independentKind = closure_slab1_independent_kind(s1);
     mat.independentGlossyNormal = closure_slab1_independent_normal(s1, mapped);
     if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
@@ -575,10 +599,10 @@ fn deferred_unpack_local_fast(pixel: vec2u, mapped_normal: vec3f) -> StandardMat
   let f0_r = textureLoad(deferred_rt1, vec2i(pixel), 0);
   return StandardMaterial(
     vec3f(1.0),
-    deferred_decode_roughness(f0_r.a),
+    deferred_decode_base_roughness(f0_r.a),
     occ,
     f0_r.rgb * f0_r.rgb,
-    1.0,
+    deferred_base_f90(f0_r.a),
     vec3f(1.0),
     vec3f(0.0),
     vec3f(0.0),
@@ -661,10 +685,10 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
 
   var mat: StandardMaterial;
   mat.diffuse = diff_occ.rgb * diff_occ.rgb;
-  mat.roughness = deferred_decode_roughness(f0_r.a);
+  mat.roughness = deferred_decode_base_roughness(f0_r.a);
   mat.occlusion = diff_occ.a;
   mat.specularF0 = f0_r.rgb * f0_r.rgb;
-  mat.specularF90 = 1.0;
+  mat.specularF90 = deferred_base_f90(f0_r.a);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
   mat.translucency = vec3f(0.0);
@@ -697,7 +721,8 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
   if (closure_pool_active()) {
     let s1 = closure_pool_load_slab1(pixel);
     if (s1.valid && s1.pixel_flags != 0u) {
-      mat.independentKind = closure_slab1_independent_kind(s1);
+      mat.specularF90=closure_slab1_f90(s1,mat.specularF90);
+    mat.independentKind = closure_slab1_independent_kind(s1);
       mat.independentGlossyNormal = closure_slab1_independent_normal(s1, mapped);
       has_s1_valid = true;
       if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u) {

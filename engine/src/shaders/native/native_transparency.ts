@@ -1,4 +1,4 @@
-import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
+import { FOG_TYPES_AND_SAMPLING_WGSL, FOG_RGB_CAMERA_WGSL } from "../fog.js";
 import {
   NATIVE_SHARED_SHADOW_PARAMS_BINDING,
   NATIVE_SHARED_SHADOW_VOLUME_BINDING,
@@ -9,6 +9,7 @@ import { AUTHORED_HEIGHT_OUTPUT, AUTHORED_DELTA_GLASS_OUTPUT, AUTHORED_HEIGHT_OU
 import { AUTHORED_HEIGHT_BUMP_WGSL,AUTHORED_SPECULAR_NORMAL_WGSL } from "../authored_height_bump.js";
 import { nativePacketVisibilityShader } from "./native_packet_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
+import { NATIVE_FORWARD_GI_CAPTURE_WGSL, NATIVE_FORWARD_GI_ARENA_BINDING, NATIVE_FORWARD_GI_READY } from "./native_forward_gi.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../atmosphere/runtime.js";
@@ -65,6 +66,172 @@ export const NATIVE_OIT_TARGETS: readonly GPUColorTargetState[] = [
 ];
 
 export const NATIVE_OIT_LAYER_COUNT = 4;
+
+/** The original four-layer tail remains a provisional image only when exact
+ * fragment records exhaust the negotiated arena. A complete record owns full
+ * depth, native primitive identity, RGB and alpha. No quantized depth is identity. */
+export function nativeOitArenaLayout(width: number, height: number, limit: number, requestedFragments=width*height*2) {
+  const pixels=width*height;
+  if (!Number.isSafeInteger(pixels)||pixels<=0||!Number.isSafeInteger(limit)) throw new RangeError("Invalid OIT arena extent");
+  const legacyWords=pixels*NATIVE_OIT_LAYER_COUNT;
+  const headerWords=Math.ceil((legacyWords+4+pixels+Math.ceil(pixels/32))/4)*4;
+  if (headerWords*4>limit) throw new RangeError("OIT exact receiver directory exceeds device capacity");
+  if(!Number.isSafeInteger(requestedFragments)||requestedFragments<0)throw new RangeError("Invalid OIT fragment demand");
+  const capacity=Math.min(requestedFragments,Math.floor((limit/4-headerWords)/8));
+  return {legacyWords,headerWords,capacity,bytes:(headerWords+capacity*8)*4};
+}
+
+export const NATIVE_OIT_ARENA_WGSL = /* wgsl */ `
+fn native_oit_header(pixels:u32)->u32 {return pixels*NATIVE_OIT_LAYERS;}
+fn native_oit_records(pixels:u32)->u32 {
+  return (native_oit_header(pixels)+4u+pixels+(pixels+31u)/32u+3u)&~3u;
+}
+fn native_oit_failure_word(pixels:u32,pixel:u32)->u32 {
+  return native_oit_header(pixels)+4u+pixels+pixel/32u;
+}
+`;
+
+/** No spinlock: slot reservation is a bounded saturating compare-exchange,
+ * and each record is written by exactly one actual shaded invocation. The
+ * resolve runs after the raster pass, with full storage visibility. */
+const NATIVE_OIT_APPEND_WGSL = /* wgsl */ `
+fn native_oit_append(pixels:u32,pixel:u32,depth:f32,identity:vec2u,radiance:vec3f,alpha:f32) {
+  let header=native_oit_header(pixels);let base=native_oit_records(pixels);
+  let capacity=(arrayLength(&oit_layers)-base)/8u;
+  // Count the real request, not just admitted records. This also provides
+  // a lossless actual next-frame capacity target after the same fence; an
+  // overflow is never promoted to a complete fragment product.
+  var index=0xffffffffu;
+  // The same-command actual packet/triangle/pixel upper bound proves the
+  // ordinary counter cannot wrap. Only that physical domain uses atomicAdd;
+  // all other cases retain exact saturating admission, including overflow.
+  if atomicLoad(&oit_layers[header+2u])!=0u{index=atomicAdd(&oit_layers[header],1u);}
+  else{
+    var old=atomicLoad(&oit_layers[header]);
+    loop {
+      if old==0xffffffffu{break;}
+      let claim=atomicCompareExchangeWeak(&oit_layers[header],old,old+1u);
+      if claim.exchanged {index=old;break;}
+      old=claim.old_value;
+    }
+  }
+  if index>=capacity || !all(radiance>=vec3f(0.0)) || !all(radiance<=vec3f(3.402823466e38)) {
+    atomicStore(&oit_layers[header+1u],1u);
+    atomicOr(&oit_layers[native_oit_failure_word(pixels,pixel)],1u<<(pixel&31u));
+    return;
+  }
+  let record=base+index*8u;
+  let previous=atomicExchange(&oit_layers[header+4u+pixel],index+1u);
+  atomicStore(&oit_layers[record],previous);
+  atomicStore(&oit_layers[record+1u],bitcast<u32>(depth));
+  atomicStore(&oit_layers[record+2u],identity.x);
+  atomicStore(&oit_layers[record+3u],identity.y);
+  atomicStore(&oit_layers[record+4u],bitcast<u32>(radiance.x));
+  atomicStore(&oit_layers[record+5u],bitcast<u32>(radiance.y));
+  atomicStore(&oit_layers[record+6u],bitcast<u32>(radiance.z));
+  atomicStore(&oit_layers[record+7u],bitcast<u32>(alpha));
+}
+`;
+
+/** Sort in the producer, after all fragment appends. Each invocation owns
+ * one disjoint actual pixel list. Short lists use a private insertion sort;
+ * arbitrary longer complete lists use bottom-up merge sort, O(n log n), with
+ * actual count guarding every address. No unbounded per-pixel quadratic peel. */
+export const NATIVE_OIT_SORT_WGSL = /* wgsl */ `
+const NATIVE_OIT_LAYERS:u32=4u;
+${NATIVE_OIT_ARENA_WGSL}
+@group(0) @binding(0) var<storage,read_write> arena:array<atomic<u32>>;
+@group(0) @binding(1) var<uniform> params:vec4u;
+fn oit_next(base:u32,index:u32)->u32{return atomicLoad(&arena[base+(index-1u)*8u]);}
+fn oit_link(base:u32,index:u32,next:u32){atomicStore(&arena[base+(index-1u)*8u],next);}
+fn oit_before(a:u32,b:u32,base:u32)->bool{
+  let aa=base+(a-1u)*8u;let bb=base+(b-1u)*8u;
+  let ad=atomicLoad(&arena[aa+1u]);let bd=atomicLoad(&arena[bb+1u]);
+  if ad!=bd{return ad>bd;}
+  let ai=atomicLoad(&arena[aa+2u]);let bi=atomicLoad(&arena[bb+2u]);
+  if ai!=bi{return ai<bi;}
+  let ap=atomicLoad(&arena[aa+3u]);let bp=atomicLoad(&arena[bb+3u]);
+  return ap<bp||(ap==bp&&a<b);
+}
+fn oit_fail(pixels:u32,pixel:u32){
+  atomicStore(&arena[native_oit_header(pixels)+1u],1u);
+  atomicOr(&arena[native_oit_failure_word(pixels,pixel)],1u<<(pixel&31u));
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+  let pixels=params.z;let pixel=id.y*65535u*64u+id.x;
+  if pixel>=pixels{return;}
+  let header=native_oit_header(pixels);let base=native_oit_records(pixels);
+  let count=min(atomicLoad(&arena[header]),(arrayLength(&arena)-base)/8u);
+  if count==0u{return;}
+  if (atomicLoad(&arena[native_oit_failure_word(pixels,pixel)])&(1u<<(pixel&31u)))!=0u{return;}
+  let headAt=header+4u+pixel;var head=atomicLoad(&arena[headAt]);if head==0u{return;}
+  var cursor=head;var shortList:array<u32,8>;var n=0u;
+  loop {
+    if cursor==0u{break;}
+    if cursor>count||n>=count{oit_fail(pixels,pixel);return;}
+    if n<8u{
+      var at=n;loop{if at==0u{break;}if !oit_before(cursor,shortList[at-1u],base){break;}shortList[at]=shortList[at-1u];at-=1u;}shortList[at]=cursor;
+    }
+    n+=1u;cursor=oit_next(base,cursor);
+  }
+  if n<=1u{return;}
+  if n<=8u{
+    atomicStore(&arena[headAt],shortList[0]);
+    for(var i=0u;i<n;i++){var next=0u;if i+1u<n{next=shortList[i+1u];}oit_link(base,shortList[i],next);}
+    return;
+  }
+  var run=1u;
+  loop {
+    var item=head;var newHead=0u;var tail=0u;
+    while item!=0u{
+      var p=item;var q=item;var pLeft=0u;
+      for(var i=0u;i<run&&q!=0u;i++){q=oit_next(base,q);pLeft+=1u;}
+      var qLeft=run;
+      while pLeft>0u||(qLeft>0u&&q!=0u){
+        var selected=0u;
+        if pLeft==0u{selected=q;q=oit_next(base,q);qLeft-=1u;}
+        else if qLeft==0u||q==0u||oit_before(p,q,base){selected=p;p=oit_next(base,p);pLeft-=1u;}
+        else{selected=q;q=oit_next(base,q);qLeft-=1u;}
+        if tail==0u{newHead=selected;}else{oit_link(base,tail,selected);}tail=selected;
+      }
+      item=q;
+    }
+    oit_link(base,tail,0u);head=newHead;
+    if run>=n-run{break;}run*=2u;
+  }
+  atomicStore(&arena[headAt],head);
+}
+`;
+
+/** Exact source-over, once, in the producer's immutable full source order.
+ * Legacy weighted tail is a presentation-only provisional fallback on actual
+ * pending pixels. Startup qualification consumes the real pending bit. */
+export const NATIVE_OIT_EXACT_RESOLVE_WGSL = /* wgsl */ `
+struct NativeOitExact { color:vec3f, transmission:f32, valid:bool }
+fn native_oit_exact(pixels:u32,pixel:u32)->NativeOitExact {
+  var result=NativeOitExact(vec3f(0.0),1.0,false);
+  let header=native_oit_header(pixels);let base=native_oit_records(pixels);
+  if arrayLength(&oit_layers)<base {return result;}
+  // An actually empty packet resets its global current receipt but correctly
+  // skips clearing the full directory. Old per-pixel failure bits then have
+  // no live source and must not resurrect a provisional prior-frame tail.
+  if oit_layers[header]==0u&&oit_layers[header+1u]==0u{result.valid=true;return result;}
+  if (oit_layers[native_oit_failure_word(pixels,pixel)]&(1u<<(pixel&31u)))!=0u {return result;}
+  let count=min(oit_layers[header],(arrayLength(&oit_layers)-base)/8u);
+  if count==0u{result.valid=true;return result;}
+  var cursor=oit_layers[header+4u+pixel];
+  for(var step=0u;step<count&&cursor!=0u;step++){
+    if cursor>count{return NativeOitExact(vec3f(0.0),1.0,false);}
+    let at=base+(cursor-1u)*8u;
+    let alpha=bitcast<f32>(oit_layers[at+7u]);
+    let rgb=vec3f(bitcast<f32>(oit_layers[at+4u]),bitcast<f32>(oit_layers[at+5u]),bitcast<f32>(oit_layers[at+6u]));
+    result.color+=result.transmission*alpha*rgb;result.transmission*=1.0-alpha;
+    cursor=oit_layers[at];
+  }
+  result.valid=cursor==0u;return result;
+}
+`;
+
 /** Adapted Diligent Tutorial29 layered OIT: bounded atomicMin insertion and
  * ordered near-layer transmission. The overflow tail uses the
  * existing weighted estimator, with unquantized FP32 total revealage. */
@@ -758,8 +925,11 @@ export function nativeTransparencyDescriptor(
     physical: boolean;
     vsmFilter: VsmFilterMode;
     layers: "insert" | "shade" | "temporal" | "separate" | "refractive";
+    /** Actual GI receiver capture/compose specialization, only lit nonrefractive routes. */
+    receiverMode?: "capture" | "compose";
     clouds?: boolean;
     fog?: boolean;
+    fogRgbExtinction?: boolean;
     sharedShadowVolume?: boolean;
     indirectFirstInstance?: boolean;
     bankCount?: number;
@@ -767,24 +937,28 @@ export function nativeTransparencyDescriptor(
 ): AppearanceRenderDescriptor {
   const isSeparate = profile.layers === "separate";
   const isRefractive = profile.layers === "refractive";
+  const receiverCapture=profile.receiverMode==="capture";
+  const receiverCompose=profile.receiverMode==="compose";
+  if(profile.receiverMode&&(profile.unlit||isRefractive||(profile.layers!=="shade"&&!isSeparate)))
+    throw new RangeError("Forward GI receiver route must be actual lit transparency");
   const hasAuthoredDeltaGlass = isRefractive && program.outputs[AUTHORED_DELTA_GLASS_OUTPUT] !== undefined;
   const hasAuthoredHeight = isRefractive && program.outputs[AUTHORED_HEIGHT_OUTPUT] !== undefined;
   const isShadingPhase = profile.layers === "shade" || isSeparate;
   const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
-  // Project insert and temporal phases to alpha only; refractive front G-Buffer keeps baseColor, roughness, normalTS.
+  // Project insert/temporal to alpha; actual refractive front preserves true raster normals and the full geometry identity. Material closure is evaluated by the shared current world source.
   const projectedProgram = isAlphaOnlyPhase
     ? projectNativeMaterial(program, program.outputs.alpha ? ["alpha"] : [])
     : isRefractive
       ? projectNativeMaterial(
           program,
-          ["baseColor", "roughness", "alpha", ...(hasAuthoredDeltaGlass?[AUTHORED_DELTA_GLASS_OUTPUT]:[]), ...(hasAuthoredHeight ? AUTHORED_HEIGHT_OUTPUTS : ["normalTS"])].filter((k) => program.outputs[k] !== undefined)
+          ["alpha", ...(hasAuthoredDeltaGlass?[AUTHORED_DELTA_GLASS_OUTPUT]:[]), ...(hasAuthoredHeight ? AUTHORED_HEIGHT_OUTPUTS : ["normalTS"])].filter((k) => program.outputs[k] !== undefined)
         )
       : program;
   const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
   const evalBody = evalStart >= 0 ? projectedProgram.source.slice(evalStart) : projectedProgram.source;
-  const phaseUsesSamples =
+  const phaseUsesSamples = (
     isShadingPhase ||
-    /native_material_(sample|product)_\d+\(/.test(evalBody);
+    /native_material_(sample|product)_\d+\(/.test(evalBody));
   const rotateStart = projectedProgram.source.indexOf("fn native_material_rotate(");
   const effectiveProgram =
     isAlphaOnlyPhase && !phaseUsesSamples && rotateStart > 0
@@ -805,8 +979,9 @@ export function nativeTransparencyDescriptor(
     vsmFilter: isSeparate ? ("point" as const) : profile.vsmFilter,
     physicalSun: profile.physical && !profile.unlit,
     forward: true,
-    // Separate Translucency reads the opaque GI probes behind it (P1-4b); OIT shading keeps sky IBL for now.
-    forwardGi: isSeparate && !profile.unlit,
+    // Active GI is an exact receiver publication; disabled explicitly permits IBL.
+    forwardGi: isShadingPhase && !profile.unlit && !receiverCapture,
+    forwardReceiverCapture: receiverCapture||receiverCompose,
     clouds: profile.clouds,
     ambientOcclusion: "off" as const,
     reflections: "off" as const,
@@ -823,7 +998,7 @@ export function nativeTransparencyDescriptor(
     ? nativeSurfaceShadingWgsl(effectiveProgram, { ...shading, forward: true })
     : { lighting: "", material: "" };
   const shared =
-    isSeparate && !profile.unlit
+    isSeparate && !profile.unlit && !profile.receiverMode
       ? {
           lighting: rawShared.lighting,
           material: rawShared.material.replace(
@@ -867,11 +1042,12 @@ export function nativeTransparencyDescriptor(
         ]
       : [];
   const fogBindings: GPUBindGroupLayoutEntry[] =
-    isShadingPhase && profile.physical && profile.fog
+    isShadingPhase && profile.physical && profile.fog && !receiverCapture
       ? [
           { binding: 23, visibility: 2, buffer: { type: "uniform" as const } },
           { binding: 24, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "3d" as const } },
-          { binding: 25, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "2d" as const } }
+          { binding: 25, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "2d" as const } },
+          ...(profile.fogRgbExtinction ? [{binding:26,visibility:2,texture:{sampleType:"float" as const,viewDimension:"3d" as const}}] : [])
         ]
       : [];
   const sharedShadowBindings: GPUBindGroupLayoutEntry[] =
@@ -903,8 +1079,9 @@ export function nativeTransparencyDescriptor(
     {
     lit: isShadingPhase && !profile.unlit,
     feedback: phaseNeedsFeedback,
-    voidOutput: profile.layers === "insert",
+    voidOutput: profile.layers === "insert" || receiverCapture,
     needsWorldPosition: profile.layers !== "insert",
+    needsPrimitive: isRefractive || profile.layers === "shade" || (isSeparate && !profile.unlit),
     needsNormal: isRefractive,
     sourceBoundary:hasAuthoredDeltaGlass,
     needsTangent: (isShadingPhase && !profile.unlit && hasMappedNormal) || (isRefractive && Boolean(effectiveProgram.outputs.normalTS)),
@@ -917,7 +1094,9 @@ export function nativeTransparencyDescriptor(
     geometryLayout: [
       { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
       { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
-      ...(profile.layers === "temporal" || isSeparate
+      ...(receiverCapture
+        ? [{binding:NATIVE_FORWARD_GI_ARENA_BINDING,visibility:2,buffer:{type:"storage" as const}}]
+        : profile.layers === "temporal" || isSeparate
         ? [
             { binding: 16, visibility: 2, buffer: { type: "uniform" as const } },
             { binding: 17, visibility: 2, buffer: { type: "read-only-storage" as const } }
@@ -929,7 +1108,7 @@ export function nativeTransparencyDescriptor(
                 binding: 15,
                 visibility: 2,
                 buffer: {
-                  type: profile.layers === "insert" ? ("storage" as const) : ("read-only-storage" as const)
+                  type: "storage" as const
                 }
               }
             ])
@@ -951,11 +1130,13 @@ ${profile.unlit ? "@group(1) @binding(20) var air_sampler: sampler;" : ""}
 }
 ${isShadingPhase ? shared.lighting : ""}
 ${
-  profile.physical && profile.fog && isShadingPhase
+  profile.physical && profile.fog && isShadingPhase && !receiverCapture
     ? `${FOG_TYPES_AND_SAMPLING_WGSL}
+${profile.fogRgbExtinction?FOG_RGB_CAMERA_WGSL:""}
 @group(1) @binding(23) var<uniform> fog_params: FogParameters;
 @group(1) @binding(24) var fog_integrated: texture_3d<f32>;
-@group(1) @binding(25) var fog_sky_irradiance: texture_2d<f32>;`
+@group(1) @binding(25) var fog_sky_irradiance: texture_2d<f32>;
+${profile.fogRgbExtinction?"@group(1) @binding(26) var fog_integrated_trans:texture_3d<f32>;":""}`
     : ""
 }
 ${
@@ -967,7 +1148,7 @@ ${
 }
 ${isShadingPhase ? NATIVE_DIFFUSE_AO_WGSL : ""}
 ${
-  isShadingPhase && !profile.unlit
+  isShadingPhase && isSeparate && !profile.unlit && !profile.receiverMode
     ? separateTranslucencyDirectWgsl(shading.physicalSun)
     : ""
 }
@@ -975,14 +1156,14 @@ ${isShadingPhase ? OPTICAL_TRANSPORT_WGSL : ""}
 ${hasAuthoredHeight ? AUTHORED_HEIGHT_BUMP_WGSL : ""}
 ${hasAuthoredDeltaGlass ? AUTHORED_SPECULAR_NORMAL_WGSL : ""}
 ${phaseNeedsFeedback ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
-${profile.layers === "shade" ? NATIVE_OIT_WEIGHT_WGSL : ""}
+${profile.layers === "shade"&&!receiverCapture ? NATIVE_OIT_WEIGHT_WGSL : ""}
+${receiverCapture ? NATIVE_FORWARD_GI_CAPTURE_WGSL : ""}
 ${
-  profile.layers === "temporal" || isSeparate || isRefractive
+  receiverCapture || profile.layers === "temporal" || isSeparate || isRefractive
     ? ""
-    : NATIVE_LAYERED_OIT_WGSL +
-      (profile.layers === "insert"
-        ? "@group(0) @binding(15) var<storage, read_write> oit_layers: array<atomic<u32>>;"
-        : "@group(0) @binding(15) var<storage, read> oit_layers: array<u32>;")
+    : NATIVE_LAYERED_OIT_WGSL + NATIVE_OIT_ARENA_WGSL +
+      "@group(0) @binding(15) var<storage, read_write> oit_layers: array<atomic<u32>>;" +
+      (profile.layers === "shade" ? NATIVE_OIT_APPEND_WGSL : "")
 }
 ${
   isRefractive
@@ -1007,20 +1188,20 @@ ${
     : ""
 }
 ${
-  profile.layers === "temporal" || isSeparate
+  !receiverCapture&&(profile.layers === "temporal" || isSeparate)
     ? `${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 @group(0) @binding(16) var<uniform> temporal_view: NativeTemporalSeedView;
 @group(0) @binding(17) var<storage, read> source_instances: array<EEngineInstanceRecord>;`
     : ""
 }
-${isRefractive ? "alias NativeOitOutput = vec4u;" : profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : isSeparate ? "struct NativeOitOutput { @location(0) color: vec4f, @location(1) vel_accum: vec4f, @location(2) depth_max: vec2f }" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
+${receiverCapture ? "" : isRefractive ? "alias NativeOitOutput = vec4u;" : profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : isSeparate ? "struct NativeOitOutput { @location(0) color: vec4f, @location(1) vel_accum: vec4f, @location(2) depth_max: vec2f }" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
 `,
     body: /* wgsl */ `
   // All C/X/Y derivatives above precede discard. Reject occluded fragments
   // before evaluating material/VT when writable storage or separate depth disables hardware early-Z.
   let pixel = vec2u(fragment.position.xy);
   ${
-    isShadingPhase && !phaseNeedsFeedback
+    isShadingPhase && !receiverCapture && !receiverCompose && !phaseNeedsFeedback && profile.layers !== "shade"
       ? ""
       : "if (fragment.position.z <= textureLoad(opaque_depth, vec2i(pixel), 0)) { discard; }"
   }
@@ -1037,18 +1218,32 @@ ${isRefractive ? "alias NativeOitOutput = vec4u;" : profile.layers === "temporal
   settings.view_matrix = view.view_matrix;`
       : ""
   }
+  ${receiverCompose ? `
+  native_forward_receiver_identity=view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive);
+  native_forward_receiver_depth=bitcast<u32>(fragment.position.z);
+  native_forward_receiver_valid=true;
+  let forwardRecord=native_forward_gi_lookup(pixel,vec2u(shading_view.width,shading_view.height),shading_view.frame_index);
+  // The exact found path does no duplicate source material/direct work.
+  // Missing/overflow records must retain real source alpha and direct
+  // radiance in a bounded actual fragment fallback, never disappear.
+  var alpha=forwardRecord.alpha;
+  var indirect=select(vec3f(0.0),forwardRecord.outgoing,forwardRecord.state==${NATIVE_FORWARD_GI_READY}u);
+  switch shading_view.lighting_mode {
+    case 1u,4u,5u,8u:{indirect=vec3f(0.0);}
+    case 2u:{indirect=forwardRecord.diffuse;}
+    case 3u:{indirect=forwardRecord.glossy+forwardRecord.coat;}
+    case 6u:{indirect=forwardRecord.glossy;}
+    case 7u:{indirect=forwardRecord.coat;}
+    default:{}
+  }
+  var receiverColor=forwardRecord.direct+indirect;
+  ` : `
   let values = native_material_evaluate(entry.constant_base, inputs);
   let alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
-  if (alpha == 0.0) { discard; }
+  if (alpha == 0.0) { discard; }`}
 ${
   isRefractive
     ? `
-  let base_col = ${
-    effectiveProgram.outputs.baseColor
-      ? `vec3f(values[${effectiveProgram.outputs.baseColor[0]}u], values[${effectiveProgram.outputs.baseColor[1]}u], values[${effectiveProgram.outputs.baseColor[2]}u])`
-      : "vec3f(1.0)"
-  };
-  let rough = clamp(${scalar("roughness", "0.05")}, ${hasAuthoredDeltaGlass ? "0.0" : "0.002"}, 1.0);
   ${
     hasAuthoredHeight
       ? `let authored_h = vec3f(${effectiveProgram.outputs[AUTHORED_HEIGHT_OUTPUT]!.map(ref=>`values[${ref}u]`).join(", ")});
@@ -1063,12 +1258,8 @@ ${
   ${hasAuthoredDeltaGlass?`let source_wo=native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix);
   let n_sh=ee_authored_valid_specular_normal(geometric,source_wo,n_sh_source);
   let source_geom=select(-geometric,geometric,authored_front);`:`let n_sh=n_sh_source;let source_geom=geometric;`}
-  return vec4u(
-    pack2x16snorm(refr_oct_encode(n_sh)),
-    pack2x16snorm(refr_oct_encode(source_geom)),
-    pack4x8unorm(vec4f(sqrt(clamp(base_col, vec3f(0.0), vec3f(1.0))), sqrt(rough))),
-    (fragment.material & 0xffffu) | ((fragment.identity.x & 0xffffu) << 16u)
-  );
+  let source_key=view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive);
+  return vec4u(pack2x16snorm(refr_oct_encode(n_sh)),pack2x16snorm(refr_oct_encode(source_geom)),source_key);
 `
     : profile.layers === "temporal"
     ? `
@@ -1094,13 +1285,17 @@ ${
     var layer = native_oit_pack(fragment.position.z, alpha);
     for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
       let original = atomicMin(&oit_layers[offset + i], layer);
-      if (original == 0xffffffffu || original == layer) { break; }
+      if (original == 0xffffffffu) { break; }
       layer = max(layer, original);
     }
   }
 `
       : `
   let position = fragment.world_position.xyz;
+  ${receiverCompose?`if !forwardRecord.found {
+    let values=native_material_evaluate(entry.constant_base,inputs);
+    alpha=clamp(${scalar("alpha","1.0")},0.0,1.0);
+    if alpha==0.0 {discard;}`:""}
   ${
     profile.unlit
       ? ""
@@ -1109,9 +1304,11 @@ ${
   let resolved_position = position;
     let resolved = NativeForwardReceiver(fragment.flags, vec4f(geometric, 0.0));
   var sun_visibility = 1.0;
+  ${profile.receiverMode?`native_forward_receives_shadow=(fragment.flags & 4u)!=0u && ${receiverCapture?"native_forward_capture_visibility_enabled(vec2u(shading_view.width,shading_view.height),shading_view.frame_index)":"forwardRecord.visibilityEnabled"};
+  native_forward_unqualified_local=false;native_forward_local_input_pending=false;native_forward_unqualified_sun=false;`:""}
   ${
     profile.physical
-      ? `if (native_physical_sun.solar_disabled == 0u && (fragment.flags & 4u) != 0u) {
+      ? `if (native_physical_sun.solar_disabled == 0u && ${profile.receiverMode?"native_forward_receives_shadow":"(fragment.flags & 4u) != 0u"}) {
     ${
       profile.sharedShadowVolume
         ? `var need_vsm=true;
@@ -1126,13 +1323,17 @@ ${
       var incident: GpuPrimitiveTypeTable;
       incident.direction = normalize(native_physical_sun.sun_direction_world);
       incident.color = vec3f(1.0);
-      sun_visibility = vsm_sample_qualified_directional(position, geometric, incident, pixel).visibility;
+      let sun_sample=vsm_sample_qualified_directional(position,geometric,incident,pixel);
+      sun_visibility=${profile.receiverMode?"select(0.0,sun_sample.visibility,sun_sample.qualified)":"sun_sample.visibility"};
+      ${profile.receiverMode?"native_forward_unqualified_sun=!sun_sample.qualified;":""}
     }`
         : `{
       var incident: GpuPrimitiveTypeTable;
       incident.direction = normalize(native_physical_sun.sun_direction_world);
       incident.color = vec3f(1.0);
-      sun_visibility = vsm_sample_qualified_directional(position, geometric, incident, pixel).visibility;
+      let sun_sample=vsm_sample_qualified_directional(position,geometric,incident,pixel);
+      sun_visibility=${profile.receiverMode?"select(0.0,sun_sample.visibility,sun_sample.qualified)":"sun_sample.visibility"};
+      ${profile.receiverMode?"native_forward_unqualified_sun=!sun_sample.qualified;":""}
     }`
     }
   }`
@@ -1140,13 +1341,44 @@ ${
   }
   `
   }
+${!profile.unlit&&!receiverCapture&&!receiverCompose?`
+  native_forward_receiver_identity=view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive);
+  native_forward_receiver_depth=bitcast<u32>(fragment.position.z);
+  native_forward_receiver_valid=true;
+`:""}
 ${shared.material}
+${receiverCompose?`
+    receiverColor=color;
+    if(!forwardRecord.indirectEnabled){
+      native_forward_analytic_environment=true;
+      receiverColor+=native_environment(material,mapped_normal,normal,direction,pixel,view_depth,occlusion);
+    }
+  }
+  let color=receiverColor;
+`:""}
+${receiverCapture?`
+  // GI-disabled direct-shadow receivers still own the ordinary full analytic
+  // environment response. Evaluate it once here; backend publishes known
+  // zero GI bounce, and found compose only reads the captured sum.
+  var capturedColor=color;
+  if(!native_forward_capture_indirect_enabled(vec2u(shading_view.width,shading_view.height),shading_view.frame_index)){
+    capturedColor+=native_environment(material,mapped_normal,normal,direction,pixel,view_depth,occlusion);
+  }
+  native_forward_receiver_append(pixel,vec2u(shading_view.width,shading_view.height),shading_view.frame_index,view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive),
+    bitcast<u32>(fragment.position.z),position,alpha,geometry.geometric_normal,
+    max(length(pos_dx),length(pos_dy)),mapped_normal,direction,material,capturedColor,native_forward_receives_shadow,native_forward_unqualified_local,native_forward_local_input_pending||native_forward_unqualified_sun);
+  return;
+`:`
   let shaded_color = color;
-  var radiance = clamp(
+  // OIT publishes an exact f32 source record, not an FP16 presentation
+  // surface. Never lift source primaries or clip their exposure here. The
+  // compositing output owns finite FP16 range; Separate retains its existing
+  // physical target contract.
+  var radiance = ${isSeparate?`clamp(
     eengine_linear_rec709_to_rec2020_fp16_safe(shaded_color) * forward_parameters.x,
     vec3f(0.0),
     vec3f(65504.0)
-  );
+  )`:`eengine_linear_rec709_to_rec2020(max(shaded_color,vec3f(0.0))) * forward_parameters.x`};
   ${
     profile.physical
       ? `{
@@ -1161,16 +1393,18 @@ ${shared.material}
       profile.fog
         ? `if (fog_is_enabled(fog_params)) {
       let ray_dir = delta_world / max(ray_dist, 1e-5);
-      let fog_opt = fog_evaluate_unified(
+      let fog_opt = ${profile.fogRgbExtinction?"fog_evaluate_unified_lit_rgb":"fog_evaluate_unified"}(
         screen_uv,
         cam_pos,
         ray_dir,
         linear_depth,
         ray_dist,
         false,
+        ${profile.fogRgbExtinction?"1.0,":""}
         fog_params,
         native_physical_sun,
         fog_integrated,
+        ${profile.fogRgbExtinction?"fog_integrated_trans,":""}
         air_transmittance,
         fog_sky_irradiance,
         air_sampler
@@ -1197,7 +1431,9 @@ ${shared.material}
       seg_inscatter += seg_trans * transport.inscattering * native_physical_sun.sky_luminance_scale;
       seg_trans *= transport.transmittance;
     }
-    radiance = eengine_apply_optical_transport(radiance, seg_inscatter * forward_parameters.x, seg_trans);
+    radiance = ${isSeparate?
+      "eengine_apply_optical_transport(radiance, seg_inscatter * forward_parameters.x, seg_trans)":
+      "eengine_linear_rec709_to_rec2020(max(seg_inscatter + seg_trans * max(shaded_color,vec3f(0.0)),vec3f(0.0))) * forward_parameters.x"};
   }`
       : ""
   }
@@ -1220,12 +1456,16 @@ ${shared.material}
   let vel_accum_out = vec4f(v_px_s * w_mv_s, w_mv_s, dot(v_px_s, v_px_s) * w_mv_s);
   return NativeOitOutput(vec4f(safe_sep * alpha, alpha), vel_accum_out, vec2f(fragment.position.z, alpha));`
       : `let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);
-  let offset = (pixel.y * textureDimensions(opaque_depth).x + pixel.x) * NATIVE_OIT_LAYERS;
+  let dims_oit=textureDimensions(opaque_depth);let pixel_oit=pixel.y*dims_oit.x+pixel.x;
+  if arrayLength(&oit_layers)>=native_oit_records(dims_oit.x*dims_oit.y) {
+    native_oit_append(dims_oit.x*dims_oit.y,pixel_oit,fragment.position.z,view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive),radiance,alpha);
+  }
+  let offset = pixel_oit * NATIVE_OIT_LAYERS;
   let packed = native_oit_pack(fragment.position.z, alpha);
   var transmission = 1.0;
   var near_layer = false;
   for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
-    let layer = oit_layers[offset + i];
+    let layer = atomicLoad(&oit_layers[offset + i]);
     if (packed >> 8u) <= (layer >> 8u) + 1u {
       near_layer = layer != 0xffffffffu;
       break;
@@ -1242,6 +1482,7 @@ ${shared.material}
   }
   return NativeOitOutput(vec4f(safe_rad * alpha, alpha) * weight, alpha, vec4f(0.0));`
   }
+`}
 `
 }
 `
@@ -1264,7 +1505,7 @@ struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
         ? { cullModes: ["back", "back"] as const }
         : {}),
     targets:
-      isRefractive
+      receiverCapture ? [] : isRefractive
         ? [{ format: "rgba32uint" }]
         : profile.layers === "temporal"
           ? [{ format: "rgba32float" }]

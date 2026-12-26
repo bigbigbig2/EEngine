@@ -1,3 +1,4 @@
+import { core8AttributeWindEntries } from "./Core8GeometryProfile.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
@@ -33,7 +34,7 @@ export interface GlassAlphaFrameResult {
   readonly deferredSlices: number;
   readonly wavesPerSlice: number;
 }
-const pipelinesByDevice = new WeakMap<GPUDevice, Promise<Pipelines>>();
+const pipelinesByDevice = new WeakMap<GPUDevice, Map<string, Promise<Pipelines>>>();
 const attributesByDevice = new WeakMap<GPUDevice, Map<number, Promise<GPUComputePipeline>>>();
 const sliceResetByDevice = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
 
@@ -42,6 +43,7 @@ interface CachedResolveSet {
   readonly directories: GPUBuffer;
   readonly transforms: GPUBuffer;
   readonly groups: readonly GPUBindGroup[];
+  readonly extra: readonly GPUBindingResource[];
 }
 
 interface CachedTraceSet {
@@ -108,6 +110,8 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
     maximumBytes: number,
     private readonly attributes: GPUComputePipeline,
     readonly bankCount: number,
+    readonly withWpo: boolean,
+    readonly partial: boolean,
     maxDeferredTiles: number,
     accounting?: ResourceAccounting
   ) {
@@ -198,7 +202,9 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
     maximumBytes: number,
     bankCount: number,
     accounting?: ResourceAccounting,
-    maxDeferredTiles = 0
+    maxDeferredTiles = 0,
+    withWpo = false,
+    partial = false
   ) {
     const slots = tileCapacity * TILE_PIXELS;
     const alignment = Math.max(device.limits.minUniformBufferOffsetAlignment, device.limits.minStorageBufferOffsetAlignment);
@@ -216,7 +222,7 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
       !Number.isSafeInteger(bankCount) || bankCount < 1 || bankCount > 4 ||
       tileCapacity * 2 > device.limits.maxComputeWorkgroupsPerDimension ||
       slots * 2 * GLASS_ALPHA_JOB_BYTES > Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize) ||
-      device.limits.maxStorageBuffersPerShaderStage < 8
+      device.limits.maxStorageBuffersPerShaderStage < Math.max(8, bankCount + 4 + Number(withWpo))
     ) {
       throw new RangeError("Glass continuation exceeds the admitted slice or device limits");
     }
@@ -230,30 +236,38 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
           }),
         label
       );
-    let pending = pipelinesByDevice.get(device);
+    let pipelineCache = pipelinesByDevice.get(device);
+    if (pipelineCache === undefined) {
+      pipelineCache = new Map();
+      pipelinesByDevice.set(device, pipelineCache);
+    }
+    const profileKey = `${withWpo}/${partial}`;
+    const cacheForProfile = pipelineCache;
+    let pending = pipelineCache.get(profileKey);
     if (pending === undefined) {
       pending = Promise.all([
-        compile("SolidGlass/trace with alpha continuation", solidGlassTraceWgsl(true), "main"),
+        compile("SolidGlass/trace with alpha continuation", solidGlassTraceWgsl(true, withWpo, partial), "main"),
         compile("SolidGlass/admit tile slice", GLASS_ALPHA_SLICE_WGSL, "glass_alpha_slice")
       ]);
-      pipelinesByDevice.set(device, pending);
-      void pending.catch(() => pipelinesByDevice.delete(device));
+      pipelineCache.set(profileKey, pending);
+      void pending.catch(() => cacheForProfile.delete(profileKey));
     }
     let attributeCache = attributesByDevice.get(device);
     if (attributeCache === undefined) {
       attributeCache = new Map();
       attributesByDevice.set(device, attributeCache);
     }
-    let attr = attributeCache.get(bankCount);
+    const attrKey = bankCount * 2 + Number(withWpo);
+    let attr = attributeCache.get(attrKey);
     if (attr === undefined) {
       attr = compile(
         "SolidGlass/resolve paused alpha attributes",
-        glassAlphaResolveAttributesWgsl(bankCount),
+        glassAlphaResolveAttributesWgsl(bankCount, withWpo),
         "gi_cwbvh8_resolve_attributes"
       );
-      attributeCache.set(bankCount, attr);
+      attributeCache.set(attrKey, attr);
       const cache = attributeCache;
-      void attr.catch(() => cache.delete(bankCount));
+      void attr.catch(() => cache.delete(attrKey));
     }
     let sliceResetCache = sliceResetByDevice.get(device);
     if (sliceResetCache === undefined) {
@@ -283,6 +297,8 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
       bytes,
       attributes,
       bankCount,
+      withWpo,
+      partial,
       maxDeferredTiles,
       accounting
     );
@@ -329,13 +345,14 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
     return slot;
   }
 
-  private getCachedResolveGroups(geometry: NonNullable<GiSceneQuery["geometryAttributeResources"]>): readonly GPUBindGroup[] {
+  private getCachedResolveGroups(geometry: NonNullable<GiSceneQuery["geometryAttributeResources"]>, extra: GPUBindGroupEntry[]): readonly GPUBindGroup[] {
     const bank0 = geometry.banks[0]!;
     if (
       this.resolveCache !== null &&
       this.resolveCache.bank0 === bank0 &&
       this.resolveCache.directories === geometry.directories &&
-      this.resolveCache.transforms === geometry.transforms
+      this.resolveCache.transforms === geometry.transforms &&
+      sameResources(this.resolveCache.extra, extra.map(e => e.resource))
     ) {
       return this.resolveCache.groups;
     }
@@ -353,7 +370,8 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
             { binding: 6, resource: { buffer: this.jobs } },
             { binding: 7, resource: { buffer: this.hits } },
             { binding: 8, resource: { buffer: this.extractSettings[readSlot]! } },
-            { binding: 9, resource: { buffer: this.indirect[readSlot], offset: argsOffset, size: 16 } }
+            { binding: 9, resource: { buffer: this.indirect[readSlot], offset: argsOffset, size: 16 } },
+            ...extra
           ]
         })
       );
@@ -362,6 +380,7 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
       bank0,
       directories: geometry.directories,
       transforms: geometry.transforms,
+      extra: extra.map(e => e.resource),
       groups
     };
     return groups;
@@ -531,11 +550,13 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
     }
     const [trace, slice] = this.pipelines;
     const geometry = query.geometryAttributeResources;
-    if (geometry === null || geometry.bankCount !== this.bankCount) return null;
+    if (geometry === null || geometry.bankCount !== this.bankCount || query.hasWindGeometry !== this.withWpo || query.hasMissingSubtrees !== this.partial) return null;
     const core = query.encodeInlineCore8ShadowGroup(command, trace.getBindGroupLayout(1), shadow);
     if (core === null) return null;
     this.observe(command);
-    const resolveGroups = this.getCachedResolveGroups(geometry);
+    const extra = core8AttributeWindEntries(query, command, geometry);
+    if (extra === null) return null;
+    const resolveGroups = this.getCachedResolveGroups(geometry, extra);
     const traceSet = this.getCachedTraceSet(globals);
     const initialSettings = command.allocateTransientBufferAndLoad(
       new Uint32Array([GLASS_ALPHA_INITIAL_RANGE_MODE, 0, count, tileBase]).buffer,
@@ -609,7 +630,7 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
     }
     const [trace] = this.pipelines;
     const geometry = query.geometryAttributeResources;
-    if (geometry === null || geometry.bankCount !== this.bankCount) return null;
+    if (geometry === null || geometry.bankCount !== this.bankCount || query.hasWindGeometry !== this.withWpo || query.hasMissingSubtrees !== this.partial) return null;
     const core = query.encodeInlineCore8ShadowGroup(command, trace.getBindGroupLayout(1), shadow);
     if (core === null) return null;
     this.observe(command);
@@ -635,7 +656,9 @@ export class SolidGlassAlphaContinuation extends GiGpuOwner {
     }
     materials.resetGatedDispatchArgs(command);
 
-    const resolveGroups = this.getCachedResolveGroups(geometry);
+    const extra = core8AttributeWindEntries(query, command, geometry);
+    if (extra === null) return null;
+    const resolveGroups = this.getCachedResolveGroups(geometry, extra);
     const traceSet = this.getCachedTraceSet(globals);
     const openPass = beginPass ?? ((label: string) => command.gpu_encoder.beginComputePass({ label }));
     const pass = openPass("Transparency/SolidGlassRefract");

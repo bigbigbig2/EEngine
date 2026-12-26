@@ -27,7 +27,7 @@ import {
   POINT_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
 } from "../gpu/LightDatabase.js";
-import { VSM_LOCAL_CLASSIFY_HELPERS_WGSL, VSM_LOCAL_SAMPLING_WGSL } from "./vsm/vsm_local_sampling.js";
+import { VSM_LOCAL_SAMPLING_WGSL } from "./vsm/vsm_local_sampling.js";
 import {
   LIGHTING_BRDF_MATH_WGSL,
   LIGHTING_BRDF_TYPES_WGSL,
@@ -36,6 +36,7 @@ import {
 } from "./lighting_brdf.js";
 import {
   reflSecondaryPoolWgsl,
+  REFL_PRIMARY_META_WGSL,
   REFL_COMPOSITE_DIAGNOSTICS,
   SSSR_ROUGHNESS_ROUTING_WGSL,
   SSSR_RECEIVER_LOBES_WGSL
@@ -365,7 +366,7 @@ ${DEFERRED_LOCAL_UNPACK_WGSL}
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${profile.localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<vec2u>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${profile.localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<u32>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
 
 // Group 1: Local lighting (read-only lighting_directory -> Turing L1 RO cache) and AO
 @group(1) @binding(0) var<storage, read> node: array<u32>;
@@ -474,6 +475,7 @@ ${
   // M3 Cost Card: defer RT0.a + XeGTAO ao_visibility unpack lazily inside shade_standard_material_direct
   // until at least one light passes backface culling and shadow > 0 (0 ULP difference; skips ~85% of
   // RT0/AO bandwidth on occluded hall pixels).
+  ${profile.localShadows ? "native_local_visibility_pending=false;" : ""}
   let local_sample = shade_standard_material_direct(
     pixel,
     dims,
@@ -487,7 +489,7 @@ ${
   let local_direct = local_sample.rgb * local_sample.a;
 
   let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
-  textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), 0.0));${
+  textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), ${profile.localShadows ? "select(0.0,-1.0,native_local_visibility_pending)" : "0.0"}));${
     terms
       ? `
   let can_terms = local_sample.a;
@@ -497,7 +499,7 @@ ${
     pack2x16float(ld_terms.rg),
     pack2x16float(vec2f(ld_terms.b, ls_terms.r)),
     pack2x16float(ls_terms.gb),
-    1u
+    ${profile.localShadows ? "select(1u,0u,native_local_visibility_pending)" : "1u"}
   ));`
       : ""
   }
@@ -542,7 +544,7 @@ ${DEFERRED_LOCAL_BASE_BRDF_WGSL}
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<vec2u>;" : ""}
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<u32>;" : ""}
 @group(0) @binding(9) var<storage, read_write> local_ext_tiles: array<u32>;
 @group(0) @binding(10) var<storage, read_write> local_ext_indirect: array<atomic<u32>>;
 @group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;
@@ -572,10 +574,10 @@ var<workgroup> wg_d_ext_hi: atomic<u32>;
 var<workgroup> wg_d_spill_lo: u32;
 var<workgroup> wg_d_spill_hi: u32;
 
-fn accumulate_fast_punctual(inc_dir:vec3f,inc_col:vec3f,inc_rad:f32,n:vec3f,v:vec3f,diffuse:vec3f,f0:vec3f,roughness:f32,base_alpha:f32,ms_comp:vec3f,no_v:f32,eon:f32,reflected:ptr<function,ReflectedLight>) {
+fn accumulate_fast_punctual(inc_dir:vec3f,inc_col:vec3f,inc_rad:f32,n:vec3f,v:vec3f,diffuse:vec3f,f0:vec3f,f90:f32,roughness:f32,base_alpha:f32,ms_comp:vec3f,no_v:f32,eon:f32,reflected:ptr<function,ReflectedLight>) {
   var inc:GpuPrimitiveTypeTable;
   inc.direction=inc_dir;inc.color=inc_col;inc.radius=inc_rad;inc.distance=0.0;
-  re_direct_base_eon(inc,n,v,diffuse,f0,roughness,base_alpha,ms_comp,no_v,eon,reflected);
+  re_direct_base_eon(inc,n,v,diffuse,f0,f90,roughness,base_alpha,ms_comp,no_v,eon,reflected);
 }
 
 @compute @workgroup_size(8, 8)
@@ -693,7 +695,8 @@ fn main(
           let rt1 = textureLoad(deferred_rt1, vec2i(pixel), 0);
           let diffuse = rt0.rgb * rt0.rgb;
           let f0 = rt1.rgb * rt1.rgb;
-          let roughness = deferred_decode_roughness(rt1.a);
+          let f90 = deferred_base_f90(rt1.a);
+          let roughness = deferred_decode_base_roughness(rt1.a);
           let base_alpha = max(roughness * roughness, 1.0e-4);
           let no_v = saturate(dot(mapped_normal, view_dir));
           let ms_p = clamp(roughness, 0.002, 1.0);
@@ -705,7 +708,7 @@ fn main(
           );
           let ms_comp = vec3f(1.0) + f0 * (1.0 / ms_e - 1.0);
           let occ_vis = rt0.a;
-          ${localShadows ? "let vsm_mask = local_vsm_vis_mask[pixel.y * dims.x + pixel.x];\n          let has_vsm = lighting_ranges.local_shadow_meta.w > 0u;" : ""}
+          ${localShadows ? "let pi=pixel.y*dims.x+pixel.x;\n          let vsm_mask=vec2u(local_vsm_vis_mask[2u*pi],local_vsm_vis_mask[2u*pi+1u]);\n          let vsm_valid=(local_vsm_vis_mask[2u*dims.x*dims.y+(pi>>2u)]>>((pi&3u)*8u))&255u;\n          var local_pending=false;\n          let has_vsm = lighting_ranges.local_shadow_meta.w > 0u && (rt2.y & "+OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW+"u) != 0u;" : ""}
           let eon = closure_pool_eon_roughness(pixel);
           var total: ReflectedLight;
 
@@ -716,7 +719,7 @@ fn main(
             let ds = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
             let di = get_directional_light_info(ds);
             let col = di.color * native_light_visibility(1.0, native_micro_aperture(dot(mapped_normal, di.direction), occ_vis));
-            accumulate_fast_punctual(di.direction, col, di.radius, mapped_normal, view_dir, diffuse, f0, roughness, base_alpha, ms_comp, no_v,eon,&total);
+            accumulate_fast_punctual(di.direction, col, di.radius, mapped_normal, view_dir, diffuse, f0, f90, roughness, base_alpha, ms_comp, no_v,eon,&total);
           }
 
           if (use_lds) {
@@ -726,15 +729,7 @@ fn main(
               if (kind >= 2u) {
                 continue;
               }
-              var shadow = 1.0;${localShadows ? `
-              if (has_vsm && (ld.info.y & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && ld.info.z < 8u) {
-                let vw = select(vsm_mask.x, vsm_mask.y, ld.info.z >= 4u);
-                let vq = (vw >> ((ld.info.z & 3u) * 8u)) & 0xffu;
-                if (vq == 0u) {
-                  continue;
-                }
-                shadow = f32(vq) * (1.0 / 255.0);
-              }` : ""}
+              var shadow = 1.0;
               let to_l = ld.pos_dist.xyz - position;
               let dist2 = dot(to_l, to_l);
               let l_dist = ld.pos_dist.w;
@@ -764,10 +759,19 @@ fn main(
               }
               if (!any(inc_col != vec3f(0.0))) {
                 continue;
-              }${localContactShadows ? `
+              }${localShadows ? `
+              if (has_vsm && (ld.info.y & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) {
+                if(ld.info.z>=8u||(vsm_valid&(1u<<(ld.info.z&7u)))==0u){local_pending=true;continue;}
+                let vw = select(vsm_mask.x, vsm_mask.y, ld.info.z >= 4u);
+                let vq = (vw >> ((ld.info.z & 3u) * 8u)) & 0xffu;
+                if (vq == 0u) {
+                  continue;
+                }
+                shadow = f32(vq) * (1.0 / 255.0);
+              }` : ""}${localContactShadows ? `
               let tuple_c = wg_d_tuples[i];
               let cs_ch = select(select(select(select(-1, 3, tuple_c == lighting_ranges.local_contact_tuples.w), 2, tuple_c == lighting_ranges.local_contact_tuples.z), 1, tuple_c == lighting_ranges.local_contact_tuples.y), 0, tuple_c == lighting_ranges.local_contact_tuples.x);
-              if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
+              if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u && cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
                 let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
                 let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
                 shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_ch, 0).r);
@@ -776,7 +780,7 @@ fn main(
                 }
               }` : ""}
               let vis_col = inc_col * native_light_visibility(shadow, native_micro_aperture(dot(mapped_normal, l_dir), occ_vis));
-              accumulate_fast_punctual(l_dir, vis_col, inc_rad, mapped_normal, view_dir, diffuse, f0, roughness, base_alpha, ms_comp, no_v,eon,&total);
+              accumulate_fast_punctual(l_dir, vis_col, inc_rad, mapped_normal, view_dir, diffuse, f0, f90, roughness, base_alpha, ms_comp, no_v,eon,&total);
             }
           } else {
             let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
@@ -810,13 +814,14 @@ fn main(
                 continue;
               }
               var shadow = 1.0;${localShadows ? `
-              if (has_vsm && (l_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && l_shid < 8u) {
+              if (has_vsm && (l_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u ) {
+                if(l_shid>=8u||(vsm_valid&(1u<<(l_shid&7u)))==0u){local_pending=true;continue;}
                 let vw = select(vsm_mask.x, vsm_mask.y, l_shid >= 4u);
                 shadow = min(shadow, f32((vw >> ((l_shid & 3u) * 8u)) & 0xffu) * (1.0 / 255.0));
               }` : ""}
               ${localContactShadows ? `
               let cs_ch = select(select(select(select(-1, 3, tuple == lighting_ranges.local_contact_tuples.w), 2, tuple == lighting_ranges.local_contact_tuples.z), 1, tuple == lighting_ranges.local_contact_tuples.y), 0, tuple == lighting_ranges.local_contact_tuples.x);
-              if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
+              if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u && cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
                 let cs_dims=vec2i(textureDimensions(local_contact_shadow_mask));
                 let cs_coord=clamp(vec2i(pixel)>>vec2u(1u),vec2i(0),cs_dims-vec2i(1));
                 shadow=min(shadow,textureLoad(local_contact_shadow_mask,cs_coord,cs_ch,0).r);
@@ -825,13 +830,13 @@ fn main(
                 continue;
               }
               let vis_col = inc.color * native_light_visibility(shadow, native_micro_aperture(dot(mapped_normal, inc.direction), occ_vis));
-              accumulate_fast_punctual(inc.direction, vis_col, inc.radius, mapped_normal, view_dir, diffuse, f0, roughness, base_alpha, ms_comp, no_v,eon,&total);
+              accumulate_fast_punctual(inc.direction, vis_col, inc.radius, mapped_normal, view_dir, diffuse, f0, f90, roughness, base_alpha, ms_comp, no_v,eon,&total);
             }
           }
 
           let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
           let out_rgb = clamp((total.diffuse+total.specular) * pre_exp, vec3f(0.0), vec3f(65504.0));
-          textureStore(local_direct_out, vec2i(pixel), vec4f(out_rgb, 0.0));
+          textureStore(local_direct_out, vec2i(pixel), vec4f(out_rgb, ${localShadows ? "select(0.0,-1.0,local_pending)" : "0.0"}));
         }
       }
     }
@@ -983,7 +988,7 @@ ${LIGHT_DATABASE_READ_WGSL}
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(3) var<storage, read_write> local_vsm_vis_mask: array<vec2u>;
+@group(0) @binding(3) var<storage, read_write> local_vsm_vis_mask: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> local_vsm_tile_flags: array<u32>;
 @group(0) @binding(5) var<storage, read_write> local_vsm_indirect: array<atomic<u32>>;
 
@@ -995,7 +1000,7 @@ ${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.split("fn final_pixel_vsm_descriptor_count
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
 @group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
 ${localLightConsumerHelpersWgsl()}
-${VSM_LOCAL_CLASSIFY_HELPERS_WGSL}
+${VSM_LOCAL_SAMPLING_WGSL}
 
 // 1.3 KiB workgroup LDS cache: loads <= 8 shadowed lights + SpotLight proj matrices ONCE per 8x8 tile
 // (64x fewer LightDatabase / lighting_directory reads, 0 integer div per pixel!).
@@ -1007,7 +1012,7 @@ struct CachedClassifyLight {
   tuple: u32,
   valid: u32,
   focal_scale_bits: u32,
-  pad: u32,
+  penumbra_cos_bits: u32,
 }
 var<workgroup> wg_c_lights: array<CachedClassifyLight, 8>;
 var<workgroup> wg_c_spot_proj: array<mat4x4f, 8>;
@@ -1122,7 +1127,7 @@ fn main(
                 vec4f(s.direction, s.coneCos),
                 vec4f(s.radius, h0.params.x, h0.params.y, h0.params.w),
                 vec4u(1u, h0.info.x, h0.info.y, h0.info.z),
-                tuple, 1u, bitcast<u32>(fscale), 0u
+                tuple, 1u, bitcast<u32>(fscale), bitcast<u32>(s.penumbraCos)
               );
               atomicOr(&wg_active_mask, 1u << sid);
             }
@@ -1134,7 +1139,7 @@ fn main(
       let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
       if (reverse_z > 0.0 && reverse_z <= 1.0) {
         let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-        if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+        if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index) && (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
           px_valid = true;
           position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
           mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
@@ -1157,7 +1162,7 @@ fn main(
         let total_local = local_light_receiver_count(range.count);
         if (total_local > 0u) {
           let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-          if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+          if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index) && (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
             px_valid = true;
             mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
             geom_n_vsm = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
@@ -1190,9 +1195,8 @@ fn main(
                   let dist2 = dot(to_l, to_l);
                   let in_range = !(source.distance > 0.0 && source.distance < 1.0e18) || dist2 < (source.radius + source.distance) * (source.radius + source.distance);
                   if (in_range) {
-                    let l_dir = to_l * inverseSqrt(max(dist2, 1.0e-12));
-                    let in_cone = dot(l_dir, -source.direction) > source.coneCos;
-                    light_active = in_cone && (has_extra_n || dot(mapped_normal, l_dir) > 0.0);
+                    let incident=get_spot_light_info(source,position);
+                    light_active=any(incident.color!=vec3f(0.0))&&(has_extra_n||dot(mapped_normal,incident.direction)>0.0);
                     light_shadow_id = source.shadow_id;
                   }
                 }
@@ -1220,7 +1224,10 @@ fn main(
       local_vsm_tile_flags[tile_idx] = 0u;
     }
     if (px_valid) {
-      local_vsm_vis_mask[pixel.y * dims.x + pixel.x] = vec2u(0xffffffffu);
+      let pair=vec2u(0xffffffffu);let pi=pixel.y*dims.x+pixel.x;
+    atomicStore(&local_vsm_vis_mask[2u*pi],pair.x);
+    atomicStore(&local_vsm_vis_mask[2u*pi+1u],pair.y);
+    atomicOr(&local_vsm_vis_mask[2u*dims.x*dims.y+(pi>>2u)],(0u&255u)<<((pi&3u)*8u));
     }
     return;
   }
@@ -1246,7 +1253,7 @@ fn main(
       wg_c_lights[lid] = CachedClassifyLight(
         vec4f(s.position, s.distance), vec4f(s.direction, s.coneCos),
         vec4f(s.radius, h0.params.x, h0.params.y, h0.params.w),
-        vec4u(1u, h0.info.x, h0.info.y, h0.info.z), tuple, 1u, bitcast<u32>(fscale), 0u
+        vec4u(1u, h0.info.x, h0.info.y, h0.info.z), tuple, 1u, bitcast<u32>(fscale), bitcast<u32>(s.penumbraCos)
       );
     }
   }
@@ -1282,6 +1289,7 @@ fn main(
   var vis_lo = 0xffffffffu;
   var vis_hi = 0xffffffffu;
   var my_tile_flags = 0u;
+  var valid_mask=0u;
 
   for (var sid = 0u; sid < 8u; sid++) {
     if ((active_mask & (1u << sid)) == 0u) {
@@ -1313,9 +1321,11 @@ fn main(
         let dist2 = dot(to_l, to_l);
         let in_range = !(light_dist > 0.0 && light_dist < 1.0e18) || dist2 < (light_rad + light_dist) * (light_rad + light_dist);
         if (in_range) {
-          let l_dir = to_l * inverseSqrt(max(dist2, 1.0e-12));
-          let cone_ok = kind == 0u || dot(l_dir, -lc.dir_cone.xyz) > lc.dir_cone.w;
-          want_px = cone_ok && (has_extra_n || dot(mapped_normal, l_dir) > 0.0);
+          let center_distance=sqrt(dist2);
+          let l_dir=to_l/max(center_distance,1.0e-7);
+          let inc_rad=light_rad/max(center_distance,max(light_rad,1.0e-2));
+          let cone_ok=kind==0u||light_get_sphere_spot_attenuation(lc.dir_cone.w,bitcast<f32>(lc.penumbra_cos_bits),dot(l_dir,-lc.dir_cone.xyz),inc_rad)>0.0;
+          want_px=cone_ok&&(has_extra_n||dot(mapped_normal,l_dir)>0.0);
         }
       } else {
         want_px = (my_light_mask & (1u << sid)) != 0u;
@@ -1323,132 +1333,27 @@ fn main(
     }
 
     if (want_px) {
-      let to_receiver = position - light_pos;
-      let dist2 = dot(to_receiver, to_receiver);
-      let inv_d = inverseSqrt(max(dist2, 1.0e-12));
-      let dist = dist2 * inv_d;
-      if (dist > 1e-4 && face_count > 0u && first_face < face_total && dist < far_p) {
-        let l_dir = -to_receiver * inv_d;
-        let ndl_g = dot(geom_n_vsm, l_dir);
-        var horizon_vis = 1.0;
-        var occluded_h = false;
-        if (revert_terminator) {
-          if (ndl_g <= 0.005) {
-            occluded_h = true;
-            px_vis = 1.0;
-          }
-        } else if (ndl_g < 0.06) {
-          let cos_gs = clamp(dot(geom_n_vsm, mapped_normal), 0.0, 1.0);
-          let sin_gs = sqrt(max(1.0 - cos_gs * cos_gs, 0.0));
-          let max_back_tol = clamp(sin_gs * 0.55, 0.0, 0.12);
-          if (ndl_g <= -max_back_tol) {
-            occluded_h = true;
-            px_vis = 0.0;
-          } else {
-            horizon_vis = smoothstep(-max_back_tol, max(max_back_tol * 0.5, 0.03), ndl_g);
-          }
-        }
-        if (!occluded_h) {
-          // Single-projection + single-cascade-resolve classify (halves projections & descriptor reads!):
-          let focal_scale = bitcast<f32>(lc.focal_scale_bits);
-          let approx_texel = (2.0 * dist / focal_scale) / f32(LOCAL_VSM_VIRTUAL_RESOLUTION);
-          let ndl = clamp(ndl_g, 0.0, 1.0);
-          let slope_scale = sqrt(max(1.0 - ndl * ndl, 0.0));
-          let bias_world = approx_texel * bias_scale * (0.5 + 1.0 * slope_scale);
-          let biased_world = position + geom_n_vsm * bias_world + l_dir * (approx_texel * 0.85);
-          let biased_delta = biased_world - light_pos;
-
-          let face_offset = select(0u, local_vsm_select_cube_face(biased_delta), face_count == 6u);
-          let face_idx = first_face + face_offset;
-          if (face_idx < face_total) {
-            var uv = vec2f(0.5);
-            var ref_depth = 0.0;
-            var proj_ok = true;
-            if (face_count == 6u) {
-              let b_dp = local_vsm_cube_rz_depth(face_offset, biased_delta, near_p, far_p);
-              proj_ok = b_dp.y > near_p && b_dp.y < far_p;
-              uv = local_vsm_cube_project_uv(face_offset, biased_delta);
-              ref_depth = b_dp.x;
-            } else {
-              let clip = wg_c_spot_proj[sid] * vec4f(biased_world, 1.0);
-              proj_ok = clip.w > 1e-4;
-              if (proj_ok) {
-                let ndc = clip.xyz / clip.w;
-                proj_ok = abs(ndc.x) <= 1.0 && abs(ndc.y) <= 1.0 && ndc.z > 0.0 && ndc.z < 1.0;
-                uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                ref_depth = clamp(ndc.z + 1.5e-5, 0.0, 1.0);
-              }
-            }
-            if (proj_ok) {
-              let res = local_vsm_resolve_cascade(face_idx, 0u, clamp(uv, vec2f(0.0), vec2f(0.999999)));
-              let st = (res.x >> 24u) & 0xfu;
-              if (st == LOCAL_VSM_DESC_EMPTY) {
-                px_vis = horizon_vis;
-                if (filter_mode != 0u) {
-                  my_tile_flags |= (2u << (sid * 2u));
-                }
-              } else if (st != LOCAL_VSM_DESC_VALID) {
-                px_vis = select(0.0, horizon_vis, revert_m2_seam);
-                if (filter_mode != 0u) {
-                  my_tile_flags |= (select(1u, 2u, revert_m2_seam) << (sid * 2u));
-                }
-              } else {
-                let r_mip = res.y;
-                let r_page = vec2u(res.z & 0xffffu, res.z >> 16u);
-                let axis_f = f32(local_vsm_mip_axis(r_mip));
-                let mip_bias = f32((1u << min(r_mip, 4u)) - 1u) * 2.5e-4;
-                let adj_ref = clamp(ref_depth + mip_bias, 0.0, 1.0);
-                let sx = f32(res.x & 0x3ffu);
-                let sy = f32((res.x >> 10u) & 0x3ffu);
-                let p_texel = (uv * axis_f - vec2f(r_page)) * page_size;
-                let origin = vec2f(sx * stride + border, sy * stride + border);
-                let slot_min = vec2f(sx * stride + 0.5, sy * stride + 0.5);
-                let slot_max = vec2f((sx + 1.0) * stride - 0.5, (sy + 1.0) * stride - 0.5);
-                let vis_c = local_vsm_sample_depth_bilinear(origin + p_texel, slot_min, slot_max, atlas_inv_size, adj_ref);
-                px_vis = vis_c * horizon_vis;
-                if (filter_mode != 0u) {
-                  let pf = select(0u, 1u, vis_c < 0.999) | select(0u, 2u, vis_c > 0.001);
-                  my_tile_flags |= (pf << (sid * 2u));
-                  if (!revert_dilation) {
-                    // M2f physical conservative screen-space penumbra radius in 8x8 tiles:
-                    //   max_pen_world = min(light_rad * 3.5, max_pcss_texels * resolved_texel_world)
-                    //   tile_rad = clamp(ceil(max_pen_world / (px_size_m * 8)) + 1, 1, 14)
-                    // Keeps small r <= 0.05 m lights at 1..3 tiles while expanding r = 0.14..0.25 m
-                    // hero lights up to +-112 px so wide penumbras never hit 8x8 staircase cutoffs.
-                    let res_texel_w = approx_texel * f32(1u << min(r_mip, 4u));
-                    let max_pcss_t = select(select(56.0, 18.0, revert_pcss_quality), 3.5, revert_m2_seam);
-                    let max_pen_w = select(
-                      2.5 * res_texel_w,
-                      min(light_rad * 2.5, max_pcss_t * res_texel_w),
-                      filter_mode == 2u
-                    );
-                    let r_tiles = clamp(u32(ceil(max_pen_w / max(px_size_m * 8.0, 1.0e-4))) + 1u, 1u, 10u);
-                    if (r_tiles > 1u) {
-                      atomicMax(&wg_max_rad[sid], r_tiles);
-                    }
-                  }
-                }
-              }
-            } else {
-              px_vis = horizon_vis;
-              if (filter_mode != 0u) {
-                my_tile_flags |= (2u << (sid * 2u));
-              }
-            }
-          } else {
-            px_vis = horizon_vis;
-            if (filter_mode != 0u) {
-              my_tile_flags |= (2u << (sid * 2u));
-            }
-          }
-        }
+      // Qualification follows the physical receiver and current demand, including each evaluated tap.
+      let qv=vsm_sample_local_shadow_qualified(sid,light_pos,position,geom_n_vsm,mapped_normal,vec2f(pixel)+vec2f(0.5),false,
+          local_vsm_primary_world_pixel(position,settings.camera_position_exposure.xyz));
+      px_vis=qv.visibility;
+      // The typed sampler already proves every actual tap; conservative proposal
+      // envelope rejection is not a valid reason to discard this evaluated result.
+      let qualified=qv.valid;
+      if (qualified) {valid_mask|=1u<<sid;}
+      if (filter_mode!=0u) {
+        let pf=select(0u,1u,px_vis<0.999)|select(0u,2u,px_vis>0.001);
+        my_tile_flags|=select(3u,pf,qualified)<<(sid*2u);
+        let dist=max(length(position-light_pos),1.0e-4);
+        let approx_texel=(2.0*dist/max(bitcast<f32>(lc.focal_scale_bits),1.0e-4))/f32(LOCAL_VSM_VIRTUAL_RESOLUTION);
+        let max_pen_w=select(2.5*approx_texel,min(light_rad*2.5,56.0*approx_texel),filter_mode==2u);
+        if (!revert_dilation) {atomicMax(&wg_max_rad[sid],clamp(u32(ceil(max_pen_w/max(px_size_m*8.0,1.0e-4)))+1u,1u,10u));}
       }
     }
 
     if (want_px) {
-      // M2f: quantize non-reverted Classify output into [0..254] so 255u is reserved strictly
-      // as the checkerboard reconstruction sentinel for wide penumbra tiles (Denoise maps 254 -> 255).
-      let q_scale = select(254.0, 255.0, revert_pcss_quality);
+      // Visibility keeps all 256 values; validity is independent of its numerical value.
+      let q_scale=255.0;
       let q = u32(clamp(px_vis, 0.0, 1.0) * q_scale + 0.5);
       let shift = (sid & 3u) * 8u;
       let mask = ~(0xffu << shift);
@@ -1477,7 +1382,10 @@ fn main(
     }
   }
   if (px_valid) {
-    local_vsm_vis_mask[pixel.y * dims.x + pixel.x] = vec2u(vis_lo, vis_hi);
+    let pair=vec2u(vis_lo,vis_hi);let pi=pixel.y*dims.x+pixel.x;
+    atomicStore(&local_vsm_vis_mask[2u*pi],pair.x);
+    atomicStore(&local_vsm_vis_mask[2u*pi+1u],pair.y);
+    atomicOr(&local_vsm_vis_mask[2u*dims.x*dims.y+(pi>>2u)],(valid_mask&255u)<<((pi&3u)*8u));
   }
 }
 `;
@@ -1613,8 +1521,8 @@ ${DEFERRED_OCT_CODEC_WGSL}
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(3) var<storage, read> local_vsm_vis_raw: array<vec2u>;
-@group(0) @binding(4) var<storage, read_write> local_vsm_vis_out: array<vec2u>;
+@group(0) @binding(3) var<storage, read> local_vsm_vis_raw: array<u32>;
+@group(0) @binding(4) var<storage, read_write> local_vsm_vis_out: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read> local_vsm_tile_penumbra_mask: array<u32>;
 @group(0) @binding(6) var<storage, read> local_vsm_indirect: array<u32>;
 
@@ -1624,6 +1532,10 @@ var<workgroup> wg_dn_z: array<f32, 144>;
 var<workgroup> wg_dn_n: array<u32, 144>;
 var<workgroup> wg_dn_lo: array<u32, 144>;
 var<workgroup> wg_dn_hi: array<u32, 144>;
+var<workgroup> wg_dn_valid: array<u32,144>;
+fn local_vis_raw_pair(pi:u32)->vec2u{return vec2u(local_vsm_vis_raw[2u*pi],local_vsm_vis_raw[2u*pi+1u]);}
+fn local_vis_raw_valid(pi:u32,np:u32)->u32{return (local_vsm_vis_raw[2u*np+(pi>>2u)]>>((pi&3u)*8u))&255u;}
+fn local_vis_write(pi:u32,np:u32,v:vec2u,valid:u32){atomicStore(&local_vsm_vis_out[2u*pi],v.x);atomicStore(&local_vsm_vis_out[2u*pi+1u],v.y);atomicOr(&local_vsm_vis_out[2u*np+(pi>>2u)],(valid&255u)<<((pi&3u)*8u));}
 
 fn local_vsm_remap_254_u32(w: u32) -> u32 {
   let b0 = w & 0xffu;
@@ -1658,12 +1570,12 @@ fn main(
   if (pmask == 0u) {
     if (in_bounds) {
       let px_idx = pixel.y * dims.x + pixel.x;
-      let raw_v = local_vsm_vis_raw[px_idx];
-      local_vsm_vis_out[px_idx] = select(
+      let raw_v=local_vis_raw_pair(px_idx);
+      local_vis_write(px_idx,dims.x*dims.y,select(
         raw_v,
-        vec2u(local_vsm_remap_254_u32(raw_v.x), local_vsm_remap_254_u32(raw_v.y)),
+        raw_v,
         m2f_active
-      );
+      ),local_vis_raw_valid(px_idx,dims.x*dims.y));
     }
     return;
   }
@@ -1683,7 +1595,9 @@ fn main(
       wg_dn_z[i] = 1.0 / max(inv_w2 * rz + inv_w3, 1.0e-7);
       let rt2_y = textureLoad(deferred_rt2, sp, 0).y;
       wg_dn_n[i] = (rt2_y >> 8u) & 0xffffu;
-      let v = local_vsm_vis_raw[u32(sp.y) * dims.x + u32(sp.x)];
+      let pi=u32(sp.y)*dims.x+u32(sp.x);
+      let v=local_vis_raw_pair(pi);
+      wg_dn_valid[i]=local_vis_raw_valid(pi,dims.x*dims.y);
       wg_dn_lo[i] = v.x;
       wg_dn_hi[i] = v.y;
     } else {
@@ -1691,6 +1605,7 @@ fn main(
       wg_dn_n[i] = 0u;
       wg_dn_lo[i] = 0xffffffffu;
       wg_dn_hi[i] = 0xffffffffu;
+      wg_dn_valid[i]=0u;
     }
   }
   workgroupBarrier();
@@ -1703,10 +1618,10 @@ fn main(
   let cy = i32(local_id.y) + 2;
   let cidx = u32(cy * 12 + cx);
   let cz = wg_dn_z[cidx];
-  var out_lo = select(wg_dn_lo[cidx], local_vsm_remap_254_u32(wg_dn_lo[cidx]), m2f_active);
-  var out_hi = select(wg_dn_hi[cidx], local_vsm_remap_254_u32(wg_dn_hi[cidx]), m2f_active);
+  var out_lo=wg_dn_lo[cidx];
+  var out_hi=wg_dn_hi[cidx];
   if (!(cz > 0.0)) {
-    local_vsm_vis_out[px_idx] = vec2u(out_lo, out_hi);
+    local_vis_write(px_idx,dims.x*dims.y,vec2u(out_lo,out_hi),wg_dn_valid[cidx]);
     return;
   }
 
@@ -1714,10 +1629,10 @@ fn main(
   let inv_z_tol = 1.0 / max(0.03, 0.025 * cz);
   let w5 = array<f32, 5>(0.25, 0.68, 1.0, 0.68, 0.25);
   let w3 = array<f32, 3>(0.50, 1.0, 0.50);
-  let out_scale = select(1.0, 255.0 / 254.0, m2f_active);
+  let out_scale=1.0;
 
   for (var sid = 0u; sid < 8u; sid++) {
-    if ((pmask & (1u << sid)) == 0u) {
+    if ((pmask & (1u << sid)) == 0u || (wg_dn_valid[cidx]&(1u<<sid))==0u) {
       continue;
     }
     let rad_tiles = local_vsm_indirect[12u + sid];
@@ -1726,7 +1641,7 @@ fn main(
     let shift = (sid & 3u) * 8u;
     let is_hi = sid >= 4u;
     let c_raw = (select(wg_dn_lo[cidx], wg_dn_hi[cidx], is_hi) >> shift) & 0xffu;
-    let c_is_hole = m2f_active && c_raw == 255u;
+    let c_is_hole=false;
     var acc = select(f32(c_raw), 0.0, c_is_hole);
     var wsum = select(1.0, 0.0, c_is_hole);
 
@@ -1738,11 +1653,10 @@ fn main(
           continue;
         }
         let nidx = row_off + u32(cx + dx);
+        if ((wg_dn_valid[nidx]&(1u<<sid))==0u) {continue;}
         let nw = select(wg_dn_lo[nidx], wg_dn_hi[nidx], is_hi);
         let nb = (nw >> shift) & 0xffu;
-        if (m2f_active && nb == 255u) {
-          continue;
-        }
+
         let nz = wg_dn_z[nidx];
         if (!(nz > 0.0)) {
           continue;
@@ -1775,7 +1689,7 @@ fn main(
       out_hi = (out_hi & mask) | (q << shift);
     }
   }
-  local_vsm_vis_out[px_idx] = vec2u(out_lo, out_hi);
+  local_vis_write(px_idx,dims.x*dims.y,vec2u(out_lo,out_hi),wg_dn_valid[cidx]);
 }
 `;
 }
@@ -1804,7 +1718,7 @@ ${VSM_LOCAL_SAMPLING_WGSL}
 
 var<workgroup> wg_ref_pos_dist: vec4f;
 var<workgroup> wg_ref_dir_cone: vec4f;
-var<workgroup> wg_ref_rad_kind: vec2u;
+var<workgroup> wg_ref_rad_kind: vec3u;
 
 @compute @workgroup_size(8, 8)
 fn main(
@@ -1827,37 +1741,19 @@ fn main(
       let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
       wg_ref_pos_dist = vec4f(s.position, s.distance);
       wg_ref_dir_cone = vec4f(0.0, -1.0, 0.0, -2.0);
-      wg_ref_rad_kind = vec2u(bitcast<u32>(s.radius), 0u);
+      wg_ref_rad_kind = vec3u(bitcast<u32>(s.radius), 0u,0u);
     } else {
       let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
       wg_ref_pos_dist = vec4f(s.position, s.distance);
       wg_ref_dir_cone = vec4f(s.direction, s.coneCos);
-      wg_ref_rad_kind = vec2u(bitcast<u32>(s.radius), 1u);
+      wg_ref_rad_kind = vec3u(bitcast<u32>(s.radius), 1u,bitcast<u32>(s.penumbraCos));
     }
   }
   workgroupBarrier();
 
-  // M2f warp-coherent checkerboard on wide soft penumbra tiles (rad >= 3, >= 24 px wide):
-  // Warp 0 (lid 0..31) evaluates all 32 even pixels with 100% SIMD utilization (0 masked lanes);
-  // Warp 1 (lid 32..63) writes the 255u reconstruction sentinel to all 32 odd pixels and exits immediately.
-  var lx = local_id.x;
-  var ly = local_id.y;
-  if (is_wide) {
-    let sub = lid & 31u;
-    ly = sub >> 2u;
-    let is_odd_warp = lid >= 32u;
-    lx = (sub & 3u) * 2u + ((ly ^ select(0u, 1u, is_odd_warp)) & 1u);
-    let pixel_w = vec2u(tile_x * 8u + lx, tile_y * 8u + ly);
-    if (is_odd_warp) {
-      if (all(pixel_w < dims)) {
-        let shift_w = (sid & 3u) * 8u;
-        let word_idx_w = (pixel_w.y * dims.x + pixel_w.x) * 2u + (sid >> 2u);
-        atomicAnd(&local_vsm_vis_mask[word_idx_w], ~(0xffu << shift_w));
-        atomicOr(&local_vsm_vis_mask[word_idx_w], 255u << shift_w);
-      }
-      return;
-    }
-  }
+  // Each receiver must own an independently qualified center sample.
+  let lx=local_id.x;
+  let ly=local_id.y;
   let pixel = vec2u(tile_x * 8u + lx, tile_y * 8u + ly);
   if (any(pixel >= dims)) {
     return;
@@ -1887,17 +1783,22 @@ fn main(
   var light_active = false;
   let in_range = !(light_dist > 0.0 && light_dist < 1.0e18) || dist2 < (light_rad + light_dist) * (light_rad + light_dist);
   if (in_range) {
-    let l_dir = to_l * inverseSqrt(max(dist2, 1.0e-12));
-    let in_cone = kind == 0u || dot(l_dir, -wg_ref_dir_cone.xyz) > wg_ref_dir_cone.w;
-    light_active = in_cone && (has_extra_n || dot(mapped_normal, l_dir) > 0.0);
+    let center_distance=sqrt(dist2);
+    let l_dir=to_l/max(center_distance,1.0e-7);
+    let inc_rad=light_rad/max(center_distance,max(light_rad,1.0e-2));
+    let in_cone=kind==0u||light_get_sphere_spot_attenuation(wg_ref_dir_cone.w,bitcast<f32>(wg_ref_rad_kind.z),dot(l_dir,-wg_ref_dir_cone.xyz),inc_rad)>0.0;
+    light_active=in_cone&&(has_extra_n||dot(mapped_normal,l_dir)>0.0);
   }
 
-  let vis = select(
-    1.0,
-    vsm_sample_local_shadow(sid, light_pos, position, geom_n_vsm, mapped_normal, vec2f(pixel) + vec2f(0.5)),
-    light_active
-  );
-  let q_scale = select(255.0, 254.0, m2f_quant);
+  if (!light_active) {return;}
+  let qv=vsm_sample_local_shadow_qualified(sid,light_pos,position,geom_n_vsm,mapped_normal,vec2f(pixel)+vec2f(0.5),false,local_vsm_primary_world_pixel(position,settings.camera_position_exposure.xyz));
+  let pi=pixel.y*dims.x+pixel.x;
+  let vi=2u*dims.x*dims.y+(pi>>2u);
+  let vb=1u<<(((pi&3u)*8u)+sid);
+  if(!qv.valid){atomicAnd(&local_vsm_vis_mask[vi],~vb);return;}
+  atomicOr(&local_vsm_vis_mask[vi],vb);
+  let vis=qv.visibility;
+  let q_scale=255.0;
   let q = u32(clamp(vis, 0.0, 1.0) * q_scale + 0.5);
   atomicAnd(&local_vsm_vis_mask[word_idx], ~(0xffu << shift));
   atomicOr(&local_vsm_vis_mask[word_idx], q << shift);
@@ -2184,91 +2085,125 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 /** Half-res receiver gather shares immutable actual 241 records once per
  * logical 8x8 consumer workgroup. The original weighted C0/C1 reconstruction
  * remains exactly the same; only its texture reads change. */
-function halfGiReceiverCachedGatherWgsl(source:string):string {
-  const reads=[
-    ["gi_receiver_load_meta(native_gi_sh0,native_gi_meta,logical,at)","half_gi_cached_receiver_meta(logical,at)"],
-    ["gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at)","half_gi_cached_receiver_sh0(logical,at)"],
-    ["gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at)","half_gi_cached_receiver_sh1(logical,at)"],
+function halfGiReceiverResolvedGatherWgsl(source:string):string {
+  if (!source.includes("fn native_gi_sample(")) return source;
+  // One exact logical address per C0/C1 tap. Keep all physical pruning,
+  // weights and arithmetic (including raw1 before raw0) in the original gather.
+  const replacements=[
+    ["let logical = select(textureDimensions(native_gi_meta),(settings.dimensions.xy+vec2u(1u))/2u,gi_receiver_is_atlas(native_gi_sh0,native_gi_meta));","let receiverIsAtlas=gi_receiver_is_atlas(native_gi_sh0,native_gi_meta);\n  let receiverResolveOnce=receiverIsAtlas&&(gi_px_params.prevGrid.w&32u)==0u;\n  let logical=select(textureDimensions(native_gi_meta),(settings.dimensions.xy+vec2u(1u))/2u,receiverIsAtlas);",1],
+    ["let probe_meta = gi_receiver_load_meta(native_gi_sh0,native_gi_meta,logical,at);","let receiverAddress = gi_receiver_address(native_gi_sh0,native_gi_meta,logical,at);\n    let probe_meta = half_gi_receiver_meta(receiverAddress);",1],
+    ["let pm = gi_receiver_load_meta(native_gi_sh0,native_gi_meta,logical,at);","let receiverAddress = gi_receiver_address(native_gi_sh0,native_gi_meta,logical,at);\n      let pm = half_gi_receiver_meta(receiverAddress);",1],
+    ["gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at)","half_gi_receiver_sh1(logical,at,receiverAddress,receiverResolveOnce)",3],
+    ["gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at)","half_gi_receiver_sh0(logical,at,receiverAddress,receiverResolveOnce)",3],
   ] as const;
-  for(const [before,after] of reads){
-    if(source.includes("fn native_gi_sample(")&&!source.includes(before))throw new Error("GI receiver gather source contract changed: "+before);
+  for(const [before,after,count] of replacements){
+    if(source.split(before).length-1!==count)throw new Error("GI receiver gather source contract changed: "+before);
     source=source.replaceAll(before,after);
   }
   return source;
 }
 
-const HALF_GI_RECEIVER_SHARED_WGSL=/* wgsl */ `
-// 100 original records, 4.69 KiB LDS. No extra texture or new quantization.
-var<workgroup> half_receiver_meta:array<vec4f,100>;
-var<workgroup> half_receiver_sh0:array<vec4u,100>;
-var<workgroup> half_receiver_sh1:array<vec4u,100>;
-var<private> half_receiver_cache_origin:vec2i;
-var<private> half_receiver_cache_logical:vec2u;
-var<private> half_receiver_cache_enabled:bool;
-fn half_gi_receiver_preload(slot:u32,status:u32,record:u32,atlas:bool,prefix:u32){
-  var m=vec4f(0.0);var q0=vec4u(0u);var q1=vec4u(0u);
-  if status==0u {m=vec4f(0.0,0.0,1.0,-1.0);}
-  else if status==2u {m=vec4f(0.0,0.0,1.0,-2.0);}
-  else if status==1u {
-    m=textureLoad(native_gi_meta,gi_receiver_coord(record,textureDimensions(native_gi_meta).x),0);
-    // Every original C0/C1 read first requires positive metadata and then
-    // positive actual confidence; skipping unreachable SH loads is exact.
-    if m.a>0.0&&m.b>0.0 {
-      q1=textureLoad(native_gi_sh1,gi_receiver_coord(record,textureDimensions(native_gi_sh1).x),0);
-      if !(unpack2x16float(q1.z).y<=1e-4) {
-        q0=textureLoad(native_gi_sh0,gi_receiver_coord(record+select(0u,prefix,atlas),textureDimensions(native_gi_sh0).x),0);
-      }
-    }
-  }
-  half_receiver_meta[slot]=m;half_receiver_sh0[slot]=q0;half_receiver_sh1[slot]=q1;
+const HALF_GI_RECEIVER_RESOLVED_WGSL=/* wgsl */ `
+fn half_gi_receiver_meta(addr:vec2u)->vec4f{
+  if addr.x==0u {return vec4f(0.0,0.0,1.0,-1.0);}
+  if addr.x==2u {return vec4f(0.0,0.0,1.0,-2.0);}
+  if addr.x==3u {return vec4f(0.0);}
+  return textureLoad(native_gi_meta,gi_receiver_coord(addr.y,textureDimensions(native_gi_meta).x),0);
 }
-fn half_gi_prepare_receiver_cache(wg:vec2u,lid:u32,halfDims:vec2u){
-  // Capture-only revert disables the cache, not physical work or quality.
-  // This is uniform for the complete workgroup, including out-of-grid lanes.
-  let enabled=(gi_px_params.prevGrid.w&32u)==0u&&(settings.source_payload.x&2u)!=0u&&all(gi_px_params.pixelGrid.xy==halfDims);
-  half_receiver_cache_enabled=enabled;
-  if enabled {
-    let atlas=gi_receiver_is_atlas(native_gi_sh0,native_gi_meta);
-    let logical=select(textureDimensions(native_gi_meta),halfDims,atlas);
-    half_receiver_cache_logical=logical;half_receiver_cache_origin=vec2i(wg*8u)-vec2i(1);
-    if atlas {
-      // A 10x10 receiver halo spans at most 6x6 4x4 parents. Decode each
-      // actual directory word once, even when multiple child taps consume it.
-      let pg=gi_receiver_parent_grid(logical);let parentBase=half_receiver_cache_origin>>vec2u(1u);
-      let prefix=gi_receiver_directory_texels(logical);let parentCount=gi_receiver_parent_count(logical);
-      if lid<36u {
-        let pa=parentBase+vec2i(i32(lid%6u),i32(lid/6u));let inside=all(pa>=vec2i(0))&&all(pa<vec2i(pg));
-        var word=0u;var parent=0u;
-        if inside {let pp=vec2u(pa);parent=pp.y*pg.x+pp.x;let directory=pp.y*((pg.x+3u)/4u)+pp.x/4u;word=textureLoad(native_gi_sh0,gi_receiver_coord(directory,textureDimensions(native_gi_sh0).x),0)[pp.x&3u];}
-        for(var child=0u;child<4u;child++) {
-          let at=pa*2+vec2i(i32(child&1u),i32(child>>1u));let localAt=at-half_receiver_cache_origin;
-          if any(localAt<vec2i(0))||any(localAt>=vec2i(10)){continue;}
-          let slot=u32(localAt.y)*10u+u32(localAt.x);
-          if !inside||any(at<vec2i(0))||any(at>=vec2i(logical)){half_gi_receiver_preload(slot,0u,0u,true,prefix);continue;}
-          var status=1u;var record=parent;
-          if child!=0u {status=(word>>(17u+2u*(child-1u)))&3u;if status==1u {var offset=0u;for(var k=1u;k<child;k++){offset+=u32(((word>>(17u+2u*(k-1u)))&3u)==1u);}record=parentCount+(word&0x1ffffu)+offset;}}
-          half_gi_receiver_preload(slot,status,record,true,prefix);
+fn half_gi_receiver_sh1(logical:vec2u,at:vec2i,addr:vec2u,resolveOnce:bool)->vec4u{
+  if !resolveOnce {
+    return gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at);
+  }
+  if addr.x!=1u{return vec4u(0u);}
+  return textureLoad(native_gi_sh1,gi_receiver_coord(addr.y,textureDimensions(native_gi_sh1).x),0);
+}
+fn half_gi_receiver_sh0(logical:vec2u,at:vec2i,addr:vec2u,resolveOnce:bool)->vec4u{
+  if !resolveOnce {
+    return gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at);
+  }
+  if addr.x!=1u{return vec4u(0u);}
+  return textureLoad(native_gi_sh0,gi_receiver_coord(addr.y+gi_receiver_directory_texels(logical),textureDimensions(native_gi_sh0).x),0);
+}
+// The current-only spill owner has the status and provenance in the same
+// directory word. Never decode the address and then reload that same word.
+fn half_gi_receiver_spill_info(logical:vec2u,at:vec2u)->vec2u{
+  if (gi_px_params.prevGrid.w&32u)!=0u{return gi_receiver_spill_info(native_gi_sh0,native_gi_meta,logical,at);}
+  if !gi_receiver_is_atlas(native_gi_sh0,native_gi_meta)||any(at>=logical){return vec2u(0u);}
+  let child=(at.x&1u)+2u*(at.y&1u);
+  if child==0u{return vec2u(0u);}
+  let p=at>>vec2u(1u);let grid=gi_receiver_parent_grid(logical);
+  let word=textureLoad(native_gi_sh0,gi_receiver_coord(p.y*((grid.x+3u)/4u)+p.x/4u,textureDimensions(native_gi_sh0).x),0)[p.x&3u];
+  if ((word>>(17u+2u*(child-1u)))&3u)!=2u{return vec2u(0u);}
+  return vec2u(1u,(word>>(23u+(child-1u)*3u))&7u);
+}
+// R5.07 compact receiver execution order only. Four aligned parent rows
+// cover the exact 8x8 logical footprint; no extra global queue or output.
+// Grouping actual spill owners can delete complete physical wave work rather
+// than leave every mixed wave executing the dead ordinary representative path.
+var<workgroup> half_receiver_parent_words:array<vec4u,4>;
+var<workgroup> half_receiver_spill_rows:array<u32,4>;
+struct HalfGiReceiverLane {at:vec2u,spillInfo:vec2u,permuted:bool}
+fn half_gi_select_receiver_bit(bits:u32,rankIn:u32)->u32{
+  var mask=bits;var rank=rankIn;var index=0u;
+  for(var span=16u;span>0u;span>>=1u){
+    let n=countOneBits(mask&((1u<<span)-1u));
+    let skip=select(0u,span,rank>=n);
+    rank-=select(0u,n,skip!=0u);mask>>=skip;index+=skip;
+  }
+  return index;
+}
+fn half_gi_receiver_lane(wg:vec2u,lid:u32,logical:vec2u)->HalfGiReceiverLane{
+  let origin=wg*8u;
+  // A and dense execution retain the original lane order and original reads.
+  let permute=(gi_px_params.prevGrid.w&16u)==0u&&(settings.source_payload.x&2u)!=0u&&gi_receiver_is_atlas(native_gi_sh0,native_gi_meta)&&all(gi_px_params.pixelGrid.xy==logical);
+  if !permute{return HalfGiReceiverLane(origin+vec2u(lid&7u,lid>>3u),vec2u(0u),false);}
+  let pg=gi_receiver_parent_grid(logical);
+  if lid<4u{
+    let parent=wg*4u+vec2u(0u,lid);
+    var words=vec4u(0u);var mask=0u;
+    if all(parent<pg){
+      let dir=parent.y*((pg.x+3u)/4u)+parent.x/4u;
+      words=textureLoad(native_gi_sh0,gi_receiver_coord(dir,textureDimensions(native_gi_sh0).x),0);
+      for(var p=0u;p<4u;p++){
+        for(var child=1u;child<4u;child++){
+          let x=2u*p+(child&1u);let y=child>>1u;
+          let at=origin+vec2u(x,2u*lid+y);
+          if all(at<logical)&&((words[p]>>(17u+2u*(child-1u)))&3u)==2u{mask|=1u<<(8u*y+x);}
         }
       }
-    } else {
-      for(var slot=lid;slot<100u;slot+=64u){let at=half_receiver_cache_origin+vec2i(i32(slot%10u),i32(slot/10u));let inside=all(at>=vec2i(0))&&all(at<vec2i(logical));let record=select(0u,u32(at.y)*logical.x+u32(at.x),inside);half_gi_receiver_preload(slot,u32(inside),record,false,0u);}
     }
-    workgroupBarrier();
+    half_receiver_parent_words[lid]=words;half_receiver_spill_rows[lid]=mask;
   }
+  // All 64 lanes participate, including the odd-size partial boundary.
+  workgroupBarrier();
+  let spillsLo=half_receiver_spill_rows[0]|(half_receiver_spill_rows[1]<<16u);
+  let spillsHi=half_receiver_spill_rows[2]|(half_receiver_spill_rows[3]<<16u);
+  let ordinaryCount=64u-countOneBits(spillsLo)-countOneBits(spillsHi);
+  let spill=lid>=ordinaryCount;let rank=lid-select(0u,ordinaryCount,spill);
+  var lane=lid;
+  // The full compact pattern (exactly 48 spill children, all 16 parents
+  // retained) dominates actual native tiles. Derive its bijection directly.
+  if ordinaryCount==16u{
+    if spill{
+      let row=rank/12u;let slot=rank%12u;
+      lane=row*16u+select(2u*slot+1u,slot+4u,slot>=4u);
+    }else{lane=(lid>>2u)*16u+(lid&3u)*2u;}
+  }else if ordinaryCount!=64u{
+    let lo=select(~spillsLo,spillsLo,spill);let hi=select(~spillsHi,spillsHi,spill);
+    let countLo=countOneBits(lo);let upper=rank>=countLo;
+    lane=select(0u,32u,upper)+half_gi_select_receiver_bit(select(lo,hi,upper),rank-select(0u,countLo,upper));
+  }
+  let cell=vec2u(lane&7u,lane>>3u);let at=origin+cell;
+  var info=vec2u(0u);
+  if spill{
+    // Same chosen directory record, exact representative xy and dyn bit.
+    let word=half_receiver_parent_words[cell.y>>1u][cell.x>>1u];
+    let child=(cell.x&1u)+2u*(cell.y&1u);
+    info=vec2u(1u,(word>>(23u+(child-1u)*3u))&7u);
+  }
+  return HalfGiReceiverLane(at,info,true);
 }
-fn half_gi_receiver_cache_slot(logical:vec2u,at:vec2i)->i32{
-  if !half_receiver_cache_enabled||any(logical!=half_receiver_cache_logical){return -1;}
-  let p=at-half_receiver_cache_origin;if any(p<vec2i(0))||any(p>=vec2i(10)){return -1;}return p.y*10+p.x;
-}
-fn half_gi_cached_receiver_meta(logical:vec2u,at:vec2i)->vec4f{
-  let slot=half_gi_receiver_cache_slot(logical,at);if slot>=0{return half_receiver_meta[u32(slot)];}return gi_receiver_load_meta(native_gi_sh0,native_gi_meta,logical,at);
-}
-fn half_gi_cached_receiver_sh0(logical:vec2u,at:vec2i)->vec4u{
-  let slot=half_gi_receiver_cache_slot(logical,at);if slot>=0{return half_receiver_sh0[u32(slot)];}return gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at);
-}
-fn half_gi_cached_receiver_sh1(logical:vec2u,at:vec2i)->vec4u{
-  let slot=half_gi_receiver_cache_slot(logical,at);if slot>=0{return half_receiver_sh1[u32(slot)];}return gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at);
-}
+
 `;
 
 export function opaqueDeferredHalfResGiWgsl(
@@ -2316,9 +2251,9 @@ ${SSSR_SURFACE_LOBES_WGSL}
 @group(1) @binding(5) var environment_diffuse: texture_2d<f32>;
 @group(1) @binding(6) var environment_specular: texture_2d<f32>;
 @group(1) @binding(15) var environment_sampler: sampler;
-${halfGiReceiverCachedGatherWgsl(giDiffuseWgsl)}
+${halfGiReceiverResolvedGatherWgsl(giDiffuseWgsl)}
 ${giReceiverCurrentOnlyWgsl()}
-${HALF_GI_RECEIVER_SHARED_WGSL}
+${HALF_GI_RECEIVER_RESOLVED_WGSL}
 
 fn half_gi_encode_scale() -> f32 {
   return clamp(settings.camera_position_exposure.w, 1.0e-4, 1.0e4);
@@ -2811,12 +2746,11 @@ fn half_gi_eval_sh_spec(
 }
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u,@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32) {
+fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32) {
   let dims = settings.dimensions.xy;
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
-  // Before any out-of-bounds/sky lane exits so the real halo can synchronize.
-  half_gi_prepare_receiver_cache(wg.xy,lid,half_dims);
-  let half_px = id.xy;
+  let receiverLane=half_gi_receiver_lane(wg.xy,lid,half_dims);
+  let half_px = receiverLane.at;
   if (any(half_px >= half_dims)) {
     return;
   }
@@ -2831,7 +2765,8 @@ fn main(@builtin(global_invocation_id) id: vec3u,@builtin(workgroup_id) wg:vec3u
   }
 
   let base = half_px * 2u;
-  let spillInfo=gi_receiver_spill_info(native_gi_sh0,native_gi_meta,half_dims,half_px);
+  var spillInfo=receiverLane.spillInfo;
+  if !receiverLane.permuted {spillInfo=half_gi_receiver_spill_info(half_dims,half_px);}
   let plane_up_on = (settings.source_payload.x & 128u) == 0u;
   var rep_pixel = min(base, dims - vec2u(1u));
   var rep_z = 0.0;
@@ -2839,63 +2774,69 @@ fn main(@builtin(global_invocation_id) id: vec3u,@builtin(workgroup_id) wg:vec3u
   var rep_geo_n = vec3f(0.0, 1.0, 0.0);
   var smooth_n_acc = vec3f(0.0);
   var found = false;
-  // M3 Roofline: diagonal fast-path check on (0,0) and (1,1) matching 8-bit geometric normal & flags (rt2.y)
-  // catches ~98% of flat walls AND smooth curved spheres without entering the 4-tap full G-Buffer loop.
-  let p00 = base;
-  let p11 = base + vec2u(1u, 1u);
-  let has_p11 = p11.x < dims.x && p11.y < dims.y;
-  let rz00 = textureLoad(scene_depth, vec2i(p00), 0);
-  var rt2_00 = vec2u(0u);
-  let valid00 = rz00 > 0.0 && rz00 <= 1.0;
-  var ok00 = false;
-  if (valid00) {
-    rt2_00 = textureLoad(deferred_rt2, vec2i(p00), 0).xy;
-    ok00 = deferred_is_valid_pixel(rt2_00.y, shading_view.frame_index);
-  }
-  var fast_quad = false;
-  if (ok00 && has_p11) {
-    let rz11 = textureLoad(scene_depth, vec2i(p11), 0);
-    if (rz11 > 0.0 && abs(rz11 - rz00) <= rz00 * 0.02) {
-      let rt2_11 = textureLoad(deferred_rt2, vec2i(p11), 0).xy;
-      if (rt2_11.y == rt2_00.y) {
-        rep_pixel = p00;
-        rep_z = rz00;
-        rep_rt2 = rt2_00;
-        rep_geo_n = deferred_unpack_oct8((rt2_00.y >> 8u) & 0xffffu);
-        let n00 = deferred_oct_decode(unpack2x16snorm(rt2_00.x));
-        smooth_n_acc = select(n00 + deferred_oct_decode(unpack2x16snorm(rt2_11.x)), n00, rt2_11.x == rt2_00.x);
-        found = true;
-        fast_quad = true;
+  // An actual compact spill already carries the exact selected receiver.
+  // Repeating the ordinary representative search has no live result: the
+  // owner read below replaces every field (including found and smooth normal).
+  // Bit 16 is the capture-only R5.07 control and retains the original work.
+  if (spillInfo.x==0u || (gi_px_params.prevGrid.w&16u)!=0u) {
+    // M3 Roofline: diagonal fast-path check on (0,0) and (1,1) matching 8-bit geometric normal & flags (rt2.y)
+    // catches ~98% of flat walls AND smooth curved spheres without entering the 4-tap full G-Buffer loop.
+    let p00 = base;
+    let p11 = base + vec2u(1u, 1u);
+    let has_p11 = p11.x < dims.x && p11.y < dims.y;
+    let rz00 = textureLoad(scene_depth, vec2i(p00), 0);
+    var rt2_00 = vec2u(0u);
+    let valid00 = rz00 > 0.0 && rz00 <= 1.0;
+    var ok00 = false;
+    if (valid00) {
+      rt2_00 = textureLoad(deferred_rt2, vec2i(p00), 0).xy;
+      ok00 = deferred_is_valid_pixel(rt2_00.y, shading_view.frame_index);
+    }
+    var fast_quad = false;
+    if (ok00 && has_p11) {
+      let rz11 = textureLoad(scene_depth, vec2i(p11), 0);
+      if (rz11 > 0.0 && abs(rz11 - rz00) <= rz00 * 0.02) {
+        let rt2_11 = textureLoad(deferred_rt2, vec2i(p11), 0).xy;
+        if (rt2_11.y == rt2_00.y) {
+          rep_pixel = p00;
+          rep_z = rz00;
+          rep_rt2 = rt2_00;
+          rep_geo_n = deferred_unpack_oct8((rt2_00.y >> 8u) & 0xffffu);
+          let n00 = deferred_oct_decode(unpack2x16snorm(rt2_00.x));
+          smooth_n_acc = select(n00 + deferred_oct_decode(unpack2x16snorm(rt2_11.x)), n00, rt2_11.x == rt2_00.x);
+          found = true;
+          fast_quad = true;
+        }
       }
     }
-  }
-  if (!fast_quad) {
-    for (var k = 0u; k < 4u; k++) {
-      let cand = base + vec2u(k & 1u, k >> 1u);
-      if (cand.x >= dims.x || cand.y >= dims.y) {
-        continue;
-      }
-      var rz = rz00;
-      if (k != 0u) {
-        rz = textureLoad(scene_depth, vec2i(cand), 0);
-      }
-      if (rz > 0.0 && rz <= 1.0) {
-        var rt2 = rt2_00;
-        if (k != 0u) {
-          rt2 = textureLoad(deferred_rt2, vec2i(cand), 0).xy;
+    if (!fast_quad) {
+      for (var k = 0u; k < 4u; k++) {
+        let cand = base + vec2u(k & 1u, k >> 1u);
+        if (cand.x >= dims.x || cand.y >= dims.y) {
+          continue;
         }
-        if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
-          let cand_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-          let cand_geo = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-          if (!found || (plane_up_on && rz > rep_z * 1.04)) {
-            rep_pixel = cand;
-            rep_z = rz;
-            rep_rt2 = rt2;
-            rep_geo_n = cand_geo;
-            smooth_n_acc = cand_n;
-            found = true;
-          } else if (abs(rz - rep_z) <= rep_z * 0.04 && dot(cand_geo, rep_geo_n) >= 0.75) {
-            smooth_n_acc += cand_n;
+        var rz = rz00;
+        if (k != 0u) {
+          rz = textureLoad(scene_depth, vec2i(cand), 0);
+        }
+        if (rz > 0.0 && rz <= 1.0) {
+          var rt2 = rt2_00;
+          if (k != 0u) {
+            rt2 = textureLoad(deferred_rt2, vec2i(cand), 0).xy;
+          }
+          if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+            let cand_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+            let cand_geo = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+            if (!found || (plane_up_on && rz > rep_z * 1.04)) {
+              rep_pixel = cand;
+              rep_z = rz;
+              rep_rt2 = rt2;
+              rep_geo_n = cand_geo;
+              smooth_n_acc = cand_n;
+              found = true;
+            } else if (abs(rz - rep_z) <= rep_z * 0.04 && dot(cand_geo, rep_geo_n) >= 0.75) {
+              smooth_n_acc += cand_n;
+            }
           }
         }
       }
@@ -2982,7 +2923,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,@builtin(workgroup_id) wg:vec3u
     var eff_spec_r = 0.5;
     var rep_a = 0.25;
     if (single_spec_half) {
-      rep_r = deferred_decode_roughness(textureLoad(deferred_rt1, vec2i(rep_pixel), 0).a);
+      rep_r = deferred_decode_base_roughness(textureLoad(deferred_rt1, vec2i(rep_pixel), 0).a);
       eff_spec_r = rep_r;
       if (rep_has_coat && !revert_m3_half) {
         let coat = sssr_read_coat_lobe(rep_pixel, rep_rt2.y, smooth_normal);
@@ -3250,11 +3191,15 @@ ${
 }
 ${SSSR_ROUGHNESS_ROUTING_WGSL}
 ${reflSecondaryPoolWgsl("refl_secondary_base")}
+${REFL_PRIMARY_META_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
 @group(0) @binding(19) var reflection_lobes:texture_2d<u32>;
+@group(0) @binding(20) var<storage,read> refl_statistics:array<u32>;
 fn deferred_reflection_meta(p:vec2u)->u32{
- return refl_primary_history_meta_read(p,deferred_refl.layout_info.zw,(deferred_refl.layout_info.x>>4u)&1u);
+ let w=refl_primary_history_meta_word(p,deferred_refl.layout_info.zw,arrayLength(&refl_statistics));
+ if(w>=arrayLength(&refl_statistics)){return 0u;}
+ return refl_statistics[w];
 }
 ${OPAQUE_DEFERRED_SECONDARY_COMPOSITE_WGSL}
 @group(0) @binding(5) var refl_resolved: texture_2d<u32>;
@@ -3297,7 +3242,7 @@ fn deferred_secondary_qualified(work_coord:vec2u,trace_mode:u32,bank:u32,filtere
    let px=min(wc*rate+select(vec2u(0u),sub_xy,rate==2u),dims-vec2u(1u));
    let rt=textureLoad(deferred_rt2,vec2i(px),0).xy;
    let z=textureLoad(scene_depth,vec2i(px),0);
-   let rr=deferred_decode_roughness(textureLoad(deferred_rt1,vec2i(px),0).a);
+   let rr=deferred_decode_base_roughness(textureLoad(deferred_rt1,vec2i(px),0).a);
    let lobes=refl_receiver_lobes(px,rt.y,deferred_oct_decode(unpack2x16snorm(rt.x)),rr*rr,true,deferred_refl.settings.x);
    let rel=abs(z-target_z)/max(max(z,target_z),1.0e-6);
    let nd=dot(target_n,lobes.base_normal);
@@ -3978,7 +3923,7 @@ fn main(
         let sub=refl_primary_meta_sub(pm);
         let rep_px=clamp(rcoord*2+vec2i(i32(sub&1u),i32((sub>>1u)&1u)),vec2i(0),vec2i(dims)-vec2i(1));
         let rt=textureLoad(deferred_rt2,rep_px,0).xy;
-        let rr=deferred_decode_roughness(textureLoad(deferred_rt1,rep_px,0).a);
+        let rr=deferred_decode_base_roughness(textureLoad(deferred_rt1,rep_px,0).a);
         let lobes=refl_receiver_lobes(vec2u(rep_px),rt.y,deferred_oct_decode(unpack2x16snorm(rt.x)),rr*rr,(deferred_refl.layout_info.x&1u)!=0u,deferred_refl.settings.x);
         let coat=refl_primary_meta_lobe(pm)==1u;
         if (select(lobes.base_eligible,lobes.coat_eligible,coat)) {
@@ -4026,7 +3971,8 @@ fn main(
   let rt0_packed = pack4x8unorm(diff_occ);
   let rt1_packed = pack4x8unorm(f0_r);
   let mat_occ = diff_occ.a;
-  let mat_roughness = deferred_decode_roughness(f0_r.a);
+  let mat_roughness = deferred_decode_base_roughness(f0_r.a);
+  var base_f90=deferred_base_f90(f0_r.a);
   let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
   let pool_active = closure_pool_active();
@@ -4037,6 +3983,7 @@ fn main(
   if (CLOSURE_WAVE_SPILL && !env_s1.valid) {
     return;
   }
+  base_f90=closure_slab1_f90(env_s1,base_f90);
   let has_ext = env_s1.valid;
   ${independentSource ? `let independent_kind = closure_slab1_independent_kind(env_s1);
   let independent_glossy_n=closure_slab1_independent_normal(env_s1,normal);` : ""}
@@ -4056,6 +4003,7 @@ fn main(
   // View-dependent sun specular (GGX + coat) inside 'direct'. With 'env' (specular indirect) it is the part of
   // the shaded colour that points at the CAMERA; HDR alpha carries the remaining (view-independent) luminance
   // fraction for GI screen hits (M1 2026-12-11, PrevLitHistory / gi_screen_probe screen resolve).
+  var local_visibility_complete=true;
   var view_spec = vec3f(0.0);${T(`
   var t_emit = vec3f(0.0);
   var t_sun = vec3f(0.0);
@@ -4078,7 +4026,9 @@ fn main(
   if (lighting_mode == 0u || lighting_mode == 4u) {
     if (all(textureDimensions(local_direct_in) == dims)) {
       let inv_pre_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-6);
-      direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb * inv_pre_exp;${T(`
+      let local_product=textureLoad(local_direct_in,vec2i(pixel),0);
+      local_visibility_complete=local_product.a>=0.0;
+      direct += local_product.rgb * inv_pre_exp;${T(`
       t_local = direct - t_emit;
       if (all(textureDimensions(local_terms_in) == dims)) {
         let lt_u = textureLoad(local_terms_in, vec2i(pixel), 0);
@@ -4294,7 +4244,7 @@ fn main(
           let f0_sun = unpack4x8unorm(rt1_packed).rgb;
           let mat_diffuse_s = d_sun * d_sun;
           let mat_f0_s = f0_sun * f0_sun;
-          var sun_f = F_OpenPBR_Direct(mat_f0_s, f82_tint_sun, 1.0, vo_h, revert_m1_openpbr);
+          var sun_f = F_OpenPBR_Direct(mat_f0_s, f82_tint_sun, base_f90, vo_h, revert_m1_openpbr);
           if (tf_weight_sun > 0.0 && tf_nm_sun > 0.5) {
             sun_f = F_ThinFilm_Airy(vo_h, tf_ior_sun, tf_nm_sun, sun_f, mat_f0_s, tf_weight_sun);
           }
@@ -4323,7 +4273,7 @@ fn main(
           // to <0.0015 across grazing rough dielectrics; partial metals cap dielectric F0 at 0.04).
           let f0_max_s = max(mat_f0_s.r, max(mat_f0_s.g, mat_f0_s.b));
           let diff_f0_s = mix(mat_f0_s, min(mat_f0_s, vec3f(0.04)), smoothstep(0.08, 0.12, f0_max_s));
-          var sun_diff_spec_e = environment_dfg_multi_scatter(sun_dfg, diff_f0_s);
+          var sun_diff_spec_e = select(vec3f(0.0),environment_dfg_multi_scatter_f90(sun_dfg, diff_f0_s,base_f90),base_f90>0.0);
           if (tf_weight_sun > 0.0 && tf_nm_sun > 0.5 && f0_max_s <= 0.12) {
             sun_diff_spec_e = F_ThinFilm_Airy(no_v, tf_ior_sun, tf_nm_sun, sun_diff_spec_e, diff_f0_s, tf_weight_sun);
           }
@@ -4364,6 +4314,7 @@ fn main(
   var base_attenuation = vec3f(1.0);
   var coat_fresnel_val = 0.0;
   var coat_specular_ao = 1.0;
+  var base_micro_spec=1.0;
   var fuzz_atten_p3 = 1.0;
   var aniso_s_p3 = 0.0;
   var aniso_t_p3 = vec3f(0.0);
@@ -4409,7 +4360,11 @@ fn main(
         : ""
     }
     let ao_screen = ${hasAo ? "unpack4x8unorm(vbao_packed0).x" : "1.0"};
-    let ao = min(ao_screen, mat_occ);`
+    let ao = min(ao_screen, mat_occ);
+    base_micro_spec=eengine_specular_ao_lagarde(saturate(dot(${independentSource ? "independent_glossy_n" : "normal"},direction)),mat_occ,mat_roughness);
+    let base_screen_vis=${hasAo ? "unpack4x8unorm(vbao_packed0).y" : "1.0"};
+    var base_screen_spec=1.0;
+    if base_micro_spec>0.0 && base_screen_vis<base_micro_spec {base_screen_spec=base_screen_vis/base_micro_spec;}`
         : `${
             hasAo
               ? `let vbao_u = vbao_upsample_half(
@@ -4425,14 +4380,17 @@ fn main(
               : ""
           }
     let ao_screen = ${hasAo ? "unpack4x8unorm(vbao_packed0).x" : "1.0"};
-    let ao = min(ao_screen, mat_occ);`
+    let ao = min(ao_screen, mat_occ);
+    base_micro_spec=eengine_specular_ao_lagarde(saturate(dot(${independentSource ? "independent_glossy_n" : "normal"},direction)),mat_occ,mat_roughness);
+    let base_screen_vis=${hasAo ? "unpack4x8unorm(vbao_packed0).y" : "1.0"};
+    var base_screen_spec=1.0;
+    if base_micro_spec>0.0 && base_screen_vis<base_micro_spec {base_screen_spec=base_screen_vis/base_micro_spec;}`
     }
     ${
       gi
         ? `let gi_valid = f32(half_gi.diff_valid.a);
     let gi_sky = f32(half_gi.spec_sky.a);
     let gi_active = (settings.source_payload.x & 2u) != 0u;
-    let single_ao = (settings.source_payload.x & 8u) == 0u;
     let single_diff = (settings.source_payload.x & 16u) == 0u;
     let plane_up_on_p2 = (settings.source_payload.x & 128u) == 0u;
     let raw_far_fade = smoothstep(34.0, 40.0, view_depth);
@@ -4462,6 +4420,11 @@ fn main(
       select(1.0, unresolved_gap_sky, gi_active && plane_up_on_p2),
       single_diff
     );
+    // Only the explicitly unconditioned analytical environment fraction may
+    // consume a screen-space geometry estimate. GI-conditioned sky/incident
+    // products already carry visibility, even when probe reuse is provisional.
+    let ao_fallback_unconditioned=select(1.0-gi_fade,select(1.0,0.0,gi_active&&plane_up_on_p2),single_diff);
+    let ao_fallback_conditioned=max(gi_fallback_sky-ao_fallback_unconditioned,0.0);
     let gi_diffuse_rgb = vec3f(half_gi.diff_valid.rgb) * inv_half_gi_scale;
     gi_reactive_val = NATIVE_GI_REACTIVE * half_gi.conf_reactive.y;
     ${
@@ -4476,49 +4439,26 @@ fn main(
     }
 
     if (gi_weight < 0.9999) {
-      var diffuse_direction = normal;
-      ${
-        hasAo
-          ? `if (ao_screen < 1.0) {
-        diffuse_direction = native_safe_normal(normal + select(normal, vbao_unpack_oct8(bent_packed), bent_packed != 0xffffffffu), normal);
-      }`
-          : ""
+      let diffuse_micro=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
+      var fallback_diff=vec3f(0.0);
+      if ao_fallback_conditioned>0.0 {
+        let irr=sample_native_environment_atlas_mip(environment_diffuse,environment_sampler,normal,0u);
+        fallback_diff=irr*diffuse_micro*ao_fallback_conditioned;
       }
-      let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-      let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);
-      diffuse = irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky;${T("\n      diffuse_env = diffuse;")}
+      if ao_fallback_unconditioned>0.0 {
+        var diffuse_direction=normal;
+        ${hasAo ? `if ao_screen<1.0 {diffuse_direction=native_safe_normal(normal+select(normal,vbao_unpack_oct8(bent_packed),bent_packed!=0xffffffffu),normal);}` : ""}
+        let irr=sample_native_environment_atlas_mip(environment_diffuse,environment_sampler,diffuse_direction,0u);
+        fallback_diff+=irr*native_diffuse_multi_bounce(ao,mat_diffuse)*ao_fallback_unconditioned;
+      }
+      diffuse=fallback_diff*mat_diffuse*RECIPROCAL_PI;${T("\n      diffuse_env = diffuse;")}
     }
     if (gi_weight > 0.0) {
-      let contact_strength = saturate(bitcast<f32>(settings.source_payload.y));
-      // Card H/M5 zero-overlap conditional range-split multi-bounce ratio W_micro(rho):
-      // - Preserves < 10 cm micro-crevices missed by 16x16 probes (probe_near_vis ~ 1.0).
-      // - Cancels [0.15, 0.35 m] probe/VBAO overlap (probe_near_vis ~ v_micro -> W_micro -> 1.0).
-      // - Applies mat_occ at most once via min(AO_mb(mat_occ, rho), W_micro(rho)) (never multiplied twice).
-      var gi_ao: vec3f;
-      if (single_ao) {
-        // ao_screen already incorporates ambientOcclusion.strength; W_micro(rho) cancels [0.15, 0.35 m]
-        // overlap against half_gi.probe_near_vis while preserving < 10 cm micro-crevices at full strength.
-        let w_micro = vbao_conditional_range_split_ratio(ao_screen, half_gi.probe_near_vis, mat_diffuse);
-        gi_ao = min(native_diffuse_multi_bounce(mat_occ, mat_diffuse), w_micro);${
-          hasAo
-            ? `
-        // M3 zero-VGPR transport of (probe_near_vis [4b], gi_sky [4b]) into unused top byte of vbao_packed0 so
-        // Phase 3 specular AO uses zero-overlap range-split W_micro(F0) strictly on the unoccluded sky fraction.
-        if (gi_active && gi_valid > 1.0e-4 && (settings.source_payload.x & 8192u) == 0u) {
-          let pnv_u4 = clamp(u32(round(saturate(half_gi.probe_near_vis) * 14.0)) + 1u, 1u, 15u);
-          let sky_u4 = clamp(u32(round(saturate(gi_sky) * 15.0)), 0u, 15u);
-          vbao_packed0 = (vbao_packed0 & 0x00ffffffu) | (pnv_u4 << 24u) | (sky_u4 << 28u);
-        }`
-            : ""
-        }
-      } else {
-        let gi_contact = select(
-          vec3f(1.0),
-          mix(vec3f(1.0), native_diffuse_multi_bounce(ao_screen, mat_diffuse), contact_strength),
-          contact_strength > 0.0
-        );
-        gi_ao = native_diffuse_multi_bounce(mat_occ, mat_diffuse) * gi_contact;
-      }
+      // Sampled GI local and escaped-environment radiance already consume
+      // geometry visibility. A screen scalar and an unrelated probe scalar
+      // cannot determine overlapping directional support. Apply authored
+      // material micro visibility once, not a second geometric AO factor.
+      let gi_ao=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
       ${hasDebugView ? "dbg_gi_scale = gi_ao;" : ""}
       let gi_diffuse = gi_diffuse_rgb * mat_diffuse * gi_ao;
       diffuse = select(mix(diffuse, gi_diffuse, gi_weight), gi_diffuse, gi_weight >= 0.9999);${T(`
@@ -4566,7 +4506,7 @@ fn main(
         }
         if (gi_fade < 0.9999) {
           let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
-          radiance = mix(env_rad, radiance, gi_fade);${T("\n          t_rad_env = mix(env_rad, t_rad_env, gi_fade);")}
+          radiance = mix(env_rad*base_screen_spec, radiance, gi_fade);${T("\n          t_rad_env = mix(env_rad*base_screen_spec, t_rad_env, gi_fade);")}
         }
       } else {
         if (aniso_s_p3 > 1.0e-3) {
@@ -4583,10 +4523,10 @@ fn main(
             aniso_acc += sample_native_environment_atlas(environment_specular, environment_sampler, rk, r_minor) * wk;
             aniso_w += wk;
           }
-          radiance = (aniso_acc / max(aniso_w, 1.0e-4)) * select(1.0, gi_spec_vis, gi_active);${T("\n          t_rad_env = radiance;")}
+          radiance = (aniso_acc / max(aniso_w, 1.0e-4)) * select(base_screen_spec, max(gi_spec_vis-(1.0-base_screen_spec)*(1.0-gi_fade),0.0), gi_active);${T("\n          t_rad_env = radiance;")}
         } else {
           let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
-          radiance = env_rad * select(1.0, gi_spec_vis, gi_active);${T("\n          t_rad_env = radiance;")}
+          radiance = env_rad * select(base_screen_spec, max(gi_spec_vis-(1.0-base_screen_spec)*(1.0-gi_fade),0.0), gi_active);${T("\n          t_rad_env = radiance;")}
         }
       }
     } else {
@@ -4614,7 +4554,7 @@ fn main(
         }
       }
       if (gi_fade < 0.9999) {
-        radiance = mix(environment_radiance, radiance, gi_fade);${T("\n        t_rad_env = mix(environment_radiance, t_rad_env, gi_fade);")}
+        radiance = mix(environment_radiance*base_screen_spec, radiance, gi_fade);${T("\n        t_rad_env = mix(environment_radiance*base_screen_spec, t_rad_env, gi_fade);")}
       }
     }`
         : `var diffuse_direction = normal;
@@ -4645,7 +4585,8 @@ fn main(
       radiance = aniso_acc / max(aniso_w, 1.0e-4);
     } else {
       radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
-    }${T(`
+    }
+    radiance*=base_screen_spec;${T(`
     diffuse_env = diffuse;
     t_rad_env = radiance;`)}`
     }
@@ -4660,7 +4601,7 @@ fn main(
     // attenuate the dielectric diffuse sub-layer only by its overlying dielectric interface F0 (<= 0.04),
     // matching Cycles Principled BSDF without double-subtracting metallic reflectance (revert bit 5 = old mat_f0).
     let diff_f0 = select(min(mat_f0, vec3f(0.04)), mat_f0, (settings.source_payload.x & 32u) != 0u);
-    var diff_spec_e_p2 = environment_dfg_multi_scatter(dfg_p2, diff_f0);
+    var diff_spec_e_p2 = select(vec3f(0.0),environment_dfg_multi_scatter_f90(dfg_p2, diff_f0,base_f90),base_f90>0.0);
     if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM}u) != 0u) {
       let tf_nm_p2 = closure_slab1_thin_film_nm(env_s1);
       if (tf_nm_p2 > 0.5) {
@@ -4707,6 +4648,11 @@ fn main(
         base_attenuation = vec3f(1.0 - coat_fresnel) * mix(vec3f(1.0), coat_tint_p2, coat_factor);
         coat_fresnel_val = coat_fresnel;
         let coat_refl = reflect(-direction, coat_normal);
+        coat_specular_ao=eengine_specular_ao_lagarde(dot(coat_normal,direction),mat_occ,coat_roughness);
+        let coat_micro_spec=coat_specular_ao;
+        let coat_screen_vis=${hasAo ? "unpack4x8unorm(vbao_packed0).z" : "1.0"};
+        var coat_screen_spec=1.0;
+        if coat_micro_spec>0.0 && coat_screen_vis<coat_micro_spec {coat_screen_spec=coat_screen_vis/coat_micro_spec;}
         ${
           gi
             ? `var coat_rad = vec3f(0.0);
@@ -4716,11 +4662,11 @@ fn main(
             coat_rad = vec3f(half_gi.spec_sky.rgb) * inv_half_gi_scale;${T("\n            t_coat_rad_env = min(vec3f(half_gi.env_spec.rgb) * inv_half_gi_scale, coat_rad);")}
             if (gi_fade < 0.9999) {
               let coat_env_cf = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
-              coat_rad = mix(coat_env_cf, coat_rad, gi_fade);${T("\n              t_coat_rad_env = mix(coat_env_cf, t_coat_rad_env, gi_fade);")}
+              coat_rad = mix(coat_env_cf*coat_screen_spec, coat_rad, gi_fade);${T("\n              t_coat_rad_env = mix(coat_env_cf*coat_screen_spec, t_coat_rad_env, gi_fade);")}
             }
           } else {
             let coat_env_fb = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
-            coat_rad = coat_env_fb * select(1.0, gi_spec_vis, gi_active);${T("\n            t_coat_rad_env = coat_rad;")}
+            coat_rad = coat_env_fb * select(coat_screen_spec, max(gi_spec_vis-(1.0-coat_screen_spec)*(1.0-gi_fade),0.0), gi_active);${T("\n            t_coat_rad_env = coat_rad;")}
           }
         } else {
           let coat_spec_occ = select(
@@ -4744,12 +4690,12 @@ fn main(
             }
           }
           if (gi_fade < 0.9999) {
-            coat_rad = mix(coat_env, coat_rad, gi_fade);${T("\n            t_coat_rad_env = mix(coat_env, t_coat_rad_env, gi_fade);")}
+            coat_rad = mix(coat_env*coat_screen_spec, coat_rad, gi_fade);${T("\n            t_coat_rad_env = mix(coat_env*coat_screen_spec, t_coat_rad_env, gi_fade);")}
           }
         }
         coat_rad_packed = deferred_pack_rgb9e5(coat_rad);`
             : `let coat_env_only = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
-        coat_rad_packed = deferred_pack_rgb9e5(coat_env_only);${T("\n        t_coat_rad_env = coat_env_only;")}`
+        coat_rad_packed = deferred_pack_rgb9e5(coat_env_only*coat_screen_spec);${T("\n        t_coat_rad_env = coat_env_only*coat_screen_spec;")}`
         }
       }
       if (HAS_TRANSLUCENCY && has_translucent && s1_p2.valid) {
@@ -4795,10 +4741,10 @@ fn main(
         fuzz_atten_p3 = clamp(1.0 - fw_p2 * fz_max_p2 * e_fz_p2, 0.0, 1.0);
         // Zeltner et al. (SIGGRAPH 2022) / OpenPBR 1.1 microfiber sheen hemispherical IBL:
         // preserves exact 1.000 White Furnace while attenuating base by reduce_max(weight * color * R).
-        // When GI is active, use zero-overlap range-split AO (matching base diffuse) instead of raw ao
-        // so VBAO never double-occludes screen-probe floor bounce on lower hemispheres of fuzz spheres.
+        // Same geometry visibility ownership as the base diffuse lobe: screen AO
+        // only unconditioned analytic environment; sampled incident GI remains unmodified by screen AO.
         let fuzz_irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI;
-        let fuzz_env_rad = ${gi ? "mix(fuzz_irr_env * gi_fallback_sky * native_diffuse_multi_bounce(ao, fc_p2), gi_diffuse_rgb * select(native_diffuse_multi_bounce(mat_occ, fc_p2), min(native_diffuse_multi_bounce(mat_occ, fc_p2), vbao_conditional_range_split_ratio(ao_screen, half_gi.probe_near_vis, fc_p2)), single_ao), gi_weight)" : "fuzz_irr_env * native_diffuse_multi_bounce(ao, fc_p2)"};
+        let fuzz_env_rad = ${gi ? "mix(fuzz_irr_env * (ao_fallback_unconditioned*native_diffuse_multi_bounce(ao,fc_p2)+ao_fallback_conditioned*native_diffuse_multi_bounce(mat_occ,fc_p2)), gi_diffuse_rgb * native_diffuse_multi_bounce(mat_occ,fc_p2), gi_weight)" : "fuzz_irr_env * native_diffuse_multi_bounce(ao, fc_p2)"};
         fuzz_ibl_p2 = fc_p2 * (fw_p2 * e_fz_p2) * fuzz_env_rad;
       }
     }
@@ -4908,52 +4854,9 @@ fn main(
     }
     let f0_p3_lin = unpack4x8unorm(rt1_packed).rgb;
     let mat_f0_p3 = f0_p3_lin * f0_p3_lin;
-    // Card H/M5 + M3 Bitmask-GGX directional specular cone occlusion:
-    // - When GI is OFF, attenuates untraced far-field sky IBL (1 - sssr_conf).
-    // - When GI is ON (top byte of vbao_packed0 carries probe_near_vis), uses the exact same zero-overlap
-    //   conditional range-split multi-bounce ratio W_micro(F0) as diffuse GI: cancels [0.15, 0.35 m] probe
-    //   double-darkening and satisfies exact 1.000 white furnace on F0=1 metals while preserving <10 cm crevices.
-    ${
-      hasAo
-        ? `let vbao_so = unpack4x8unorm(vbao_packed0);
-    let gi_so_pnv_u4 = (vbao_packed0 >> 24u) & 15u;
-    let base_lagarde_ao = eengine_specular_ao_lagarde(n_dot_v_p3, mat_occ, mat_roughness);
-    var base_spec_ao_rgb = vec3f(min(mix(vbao_so.y, 1.0, sssr_base_conf), base_lagarde_ao));
-    if (gi_so_pnv_u4 != 0u) {
-      let gi_pnv = f32(gi_so_pnv_u4 - 1u) * (1.0 / 14.0);
-      // M3: zero-overlap Bitmask-GGX specular AO applies strictly to the unoccluded sky IBL fraction
-      // (sky_vis * upward reflection lobe); interior wall/pedestal reflections resolved by probes stay 1.0.
-      let base_refl_so = reflect(-direction, ${independentSource ? "independent_glossy_n" : "normal"});
-      let gi_spec_sky_w = select(
-        f32(vbao_packed0 >> 28u) * (1.0 / 15.0) * smoothstep(-0.05, 0.25, base_refl_so.y),
-        1.0,
-        (settings.source_payload.x & 8192u) != 0u
-      );
-      let gi_base_so = mix(vec3f(1.0), vbao_conditional_range_split_ratio(vbao_so.y, gi_pnv, mat_f0_p3), gi_spec_sky_w);
-      base_spec_ao_rgb = min(mix(gi_base_so, vec3f(1.0), sssr_base_conf), vec3f(base_lagarde_ao));
-    }
-    let base_specular_ao = dot(base_spec_ao_rgb, vec3f(0.2126, 0.7152, 0.0722));
-    if (HAS_COAT && has_coat) {
-      var coat_so_eff = vbao_so.z;
-      if (gi_so_pnv_u4 != 0u) {
-        let gi_pnv = f32(gi_so_pnv_u4 - 1u) * (1.0 / 14.0);
-        let coat_refl_so = reflect(-direction, af_coat_n);
-        let gi_spec_sky_w = select(
-          f32(vbao_packed0 >> 28u) * (1.0 / 15.0) * smoothstep(-0.05, 0.25, coat_refl_so.y),
-          1.0,
-          (settings.source_payload.x & 8192u) != 0u
-        );
-        coat_so_eff = mix(1.0, vbao_conditional_range_split_ratio(vbao_so.z, gi_pnv, vec3f(0.04)).x, gi_spec_sky_w);
-      }
-      let coat_vbao_so = mix(coat_so_eff, 1.0, sssr_coat_conf);
-      coat_specular_ao = min(coat_vbao_so, eengine_specular_ao_lagarde(dot(af_coat_n, direction), mat_occ, af_coat_r));
-    }`
-        : `let base_specular_ao = eengine_specular_ao_lagarde(n_dot_v_p3, mat_occ, mat_roughness);
-    let base_spec_ao_rgb = vec3f(base_specular_ao);
-    if (HAS_COAT && has_coat) {
-      coat_specular_ao = eengine_specular_ao_lagarde(dot(af_coat_n, direction), mat_occ, af_coat_r);
-    }`
-    }
+    // Geometry AO was consumed only on unconditioned analytical environment
+    // radiance before GI/SSSR mixing. Material micro is applied here once.
+    let base_spec_ao_rgb=vec3f(base_micro_spec);
     var f82_p3 = vec3f(1.0);
     var tf_w_p3 = 0.0;
     var tf_nm_p3 = 0.0;
@@ -4967,7 +4870,7 @@ fn main(
         f82_p3 = closure_slab2_f82_tint(s2_p3);
       }
     }
-    var spec_weight_p3 = environment_dfg_f82_multi_scatter(dfg, mat_f0_p3, f82_p3, n_dot_v_p3, mat_roughness);
+    var spec_weight_p3 = select(vec3f(0.0),environment_dfg_f82_multi_scatter_f90(dfg, mat_f0_p3, f82_p3, n_dot_v_p3, mat_roughness,base_f90),base_f90>0.0);
     if (tf_w_p3 > 0.0 && tf_nm_p3 > 0.5) {
       spec_weight_p3 = F_ThinFilm_Airy(n_dot_v_p3, tf_ior_p3, tf_nm_p3, spec_weight_p3, mat_f0_p3, tf_w_p3);
     }
@@ -5015,7 +4918,7 @@ fn main(
   // directly from HybridReflectionsRuntime.virtualMotion.w into NativeTaaRuntime).
   {
     let seed_meta = (packed_temp_meta >> 8u) & 7u;
-    let final_reactive = f32(packed_temp_meta & 0xffu) * (1.0 / 255.0);
+    let final_reactive=select(1.0,f32(packed_temp_meta&0xffu)*(1.0/255.0),local_visibility_complete);
     let motion_valid = (seed_meta & 1u) != 0u;
     let cov_code = (seed_meta >> 1u) & 3u;
     let coverage_kind = select(select(0.0, 0.5, cov_code == 1u), 1.0, cov_code >= 2u);
@@ -5108,7 +5011,7 @@ fn main(
   }`
       : ""
   }
-${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_ambient_fill, t_sun_diff, t_sun_spec, t_env_diff, t_gi_diff, t_env_spec, t_gi_spec, 1.0);
+${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_ambient_fill, t_sun_diff, t_sun_spec, t_env_diff, t_gi_diff, t_env_spec, t_gi_spec, select(0.0,1.0,local_visibility_complete));
 `)}  // Alpha = view-independent luminance fraction of 'color' (1 - (view-dependent env + sun specular) / color;
   // local-light and ambient-fill specular stay in). M3 energy conservation preserves the quasi-isotropic
   // hemispherical fraction smoothstep(0.35, 0.75, r) of rough non-coated specular (matching gi_surface_cache_eval_albedos

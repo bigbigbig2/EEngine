@@ -470,3 +470,58 @@ export function computeFootprintMaxHistoryCpu(
   const movingN = Math.min(nCap, Math.max(1, sigmaPx / Math.max(vEffPx, 0.12)));
   return nCap + (movingN - nCap) * motionT;
 }
+
+export const REFL_INDEPENDENT_SAMPLE_WGSL = /* wgsl */ `
+// Full (unbounded) GGX visible-normal proposal, then exact rejection for
+// the normalized authored single-scatter directional kernel D*G2.
+// Beckmann D / GGX D = exp(-x)*(1+x)^2 <= 4/e, x=tan(theta_h)^2/alpha^2.
+// Conditional successful samples have the desired normalized distribution;
+// exhausting the finite attempts leaves a missing product, never black/center.
+fn refl_independent_lambda(kind:u32,a2:f32,nd:f32)->f32{
+ let t=a2*max(1.0/(nd*nd)-1.0,0.0);
+ if(kind==1u){return 0.5*(sqrt(1.0+t)-1.0);}
+ if(t<0.39){return 0.0;}
+ let a=inverseSqrt(t);
+ return ((0.396*a-1.259)*a+1.0)/((2.181*a+3.535)*a);
+}
+fn refl_independent_sample(kind:u32,view:vec3f,n:vec3f,a:f32,pixel:vec2u,seed:u32)->vec4f{
+ let nv=dot(-view,n);
+ if(!(nv>0.0)){return vec4f(0.0);}
+ if(a==0.0){return vec4f(reflect(view,n),1.0);}
+ let sign_n=select(-1.0,1.0,n.z>=0.0);
+ let u=-1.0/(sign_n+n.z);
+ let b=n.x*n.y*u;
+ let tx=vec3f(1.0+sign_n*n.x*n.x*u,sign_n*b,-sign_n*n.x);
+ let ty=vec3f(b,sign_n+n.y*n.y*u,-n.y);
+ let v=vec3f(dot(tx,-view),dot(ty,-view),nv);
+ let vh=normalize(vec3f(a*v.xy,v.z));
+ let vh_len=dot(vh.xy,vh.xy);
+ var t1=vec3f(1.0,0.0,0.0);
+ if(vh_len>0.0){t1=vec3f(-vh.y,vh.x,0.0)*inverseSqrt(vh_len);}
+ let t2=cross(vh,t1);
+ let lv=refl_independent_lambda(kind,a*a,nv);
+ for(var j=0u;j<12u;j++){
+   let si=seed*37u+j*3u;
+   let r=sqrt(refl_hash_u01(pixel,si));
+   let phi=6.28318530718*refl_hash_u01(pixel,si+1u);
+   let x=r*cos(phi);
+   var y=r*sin(phi);
+   y=mix(sqrt(max(1.0-x*x,0.0)),y,0.5*(1.0+vh.z));
+   let nh= x*t1+y*t2+sqrt(max(1.0-x*x-y*y,0.0))*vh;
+   let h=normalize(vec3f(a*nh.xy,max(nh.z,0.0)));
+   let l=reflect(-v,h);
+   if(l.z>0.0 && h.z>0.0){
+      let g2=1.0/(1.0+lv+refl_independent_lambda(kind,a*a,l.z));
+      var ratio=1.0;
+      if(kind==2u){
+        let z=dot(h.xy,h.xy)/(a*a*h.z*h.z);
+        ratio=select(exp(-z)*(1.0+z)*(1.0+z)*(2.718281828/4.0),0.0,z>80.0);
+      }
+      if(refl_hash_u01(pixel,si+2u)<g2*ratio){
+        return vec4f(normalize(tx*l.x+ty*l.y+n*l.z),1.0);
+      }
+   }
+ }
+ return vec4f(0.0);
+}
+`;

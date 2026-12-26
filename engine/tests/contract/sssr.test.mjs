@@ -27,9 +27,11 @@ import {
   SSSR_MIRROR_ITEM_BYTES,
   SSSR_MIRROR_QUEUE_MAX,
   SSSR_UNIFORM_BYTES,
+  SSSR_NOISE_BYTES, SSSR_COUNT_BYTES, SSSR_INDIRECT_ARGS_BYTES, REFL_CWBVH_GEO_MAT_BYTES, reflectionMirrorArgsOffset,
   SSSR_WORK_SURFACE_BYTES,
   SSSR_WORK_SURFACE_WGSL
 } from "../../.test-dist/render/reflections/SssrAbi.js";
+import { GI_SCENE_HIT_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import { armCaptureOverrides, clearCaptureOverrides } from "../../.test-dist/devtools/CaptureOverrides.js";
 import { opaqueDeferredEnvGiWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 import { reflClassifyBinHistWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
@@ -128,6 +130,27 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
   assert.equal(screenSpaceReflectionsMaxAlpha(resolve(routed, { roughnessFadeEnd: 1 })), Math.fround(0.65 ** 2));
 });
 
+// Independent sum of actual owned allocation shapes: count both banks,
+// all sparse trace planes, both queues, scratch and exact dispatch records.
+function assertReflectionAllocation(p){
+  const tr=p.traceWidth*p.traceHeight,wp=p.workWidth*p.workHeight,hs=Math.ceil(p.halfWidth/2)*p.halfHeight;
+  const l=p.secondaryLayout,tiles=p.traceTiles,maxSec=l.maxSecondaryTiles;
+  const secondaryWords=4+2*tiles+2*maxSec*64+Math.ceil(p.traceWidth/4)*p.traceHeight+2*tr+tiles+2*tr+2*tr+2*tr+tr;
+  assert.equal(l.totalBytes,secondaryWords*4);
+  assert.equal(l.primaryMetaOffsetWords,hs);
+  assert.equal(l.primaryMetaBankWords,wp);
+  const rayCap=tr+maxSec*64,chunkCap=Math.min(rayCap,REFL_HITLIGHT_CHUNK_SIZE);
+  const rayBytes=rayCap*REFL_RAY_ENTRY_BYTES;
+  // One actual retained mirror request word, not retired two-list scratch.
+  const hitWork=Math.max(rayBytes,chunkCap*(GI_SCENE_HIT_BYTES+4));
+  const scratch=Math.ceil(Math.max(16,chunkCap*REFL_CWBVH_GEO_MAT_BYTES)/256)*256+Math.max(48,chunkCap*48);
+  const expected=8*wp+2*(hs+wp)*4+8*p.halfPixels+8*tr+rayBytes+hitWork+scratch+secondaryWords*4+
+    tiles*4+(p.tiles+Math.ceil(p.tiles/32))*4+(reflectionMirrorArgsOffset(p.ordinaryChunks)+p.ordinaryChunks*16)+
+    SSSR_NOISE_BYTES+SSSR_UNIFORM_BYTES+SSSR_COUNT_BYTES+SSSR_INDIRECT_ARGS_BYTES+
+    (p.ordinaryChunks+p.secondaryContinuationCount)*p.chunkUniformStride;
+  assert.equal(p.ownedBytes,expected);
+  for(const bytes of [secondaryWords*4,(hs+wp)*4,8*tr,rayBytes,hitWork,scratch])assert.ok(bytes<=limits.maxStorageBufferBindingSize);
+}
 test("Adaptive reflection grids account for all buffers and honor the requested ceiling", () => {
   assert.equal(SSSR_WORK_SURFACE_BYTES, 16);
   assert.equal(SSSR_MIRROR_ITEM_BYTES, 32);
@@ -155,11 +178,11 @@ test("Adaptive reflection grids account for all buffers and honor the requested 
   // The old bounded tile list is gone; the full request list is shared across trace and spatial passes.
   assert.equal(p.secondaryContinuationCount, 7);
   assert.equal(scaledFull.secondaryContinuationCount, 3);
-  assert.equal(scaledFull.ownedBytes, 25496556 - scaledFull.secondaryLayout.maxSecondaryTiles * 4 + 3 * 256);
-  assert.equal(p.ownedBytes, 47730564 - p.secondaryLayout.maxSecondaryTiles * 4 + 7 * 256);
+  assertReflectionAllocation(scaledFull);
+  assertReflectionAllocation(p);
 
   const nativeLow = planSssrCapacity(1920, 1080, limits);
-  assert.equal(nativeLow.ownedBytes, 35188972 - nativeLow.secondaryLayout.maxSecondaryTiles * 4 + 7 * 256);
+  assertReflectionAllocation(nativeLow);
   const ceiling = { maxBytes: nativeLow.activeBytes };
   const atNative = resolveReflectionCapacity(1920, 1080, limits, ceiling, "low-rate");
   const scaled = resolveReflectionCapacity(1286, 724, limits, ceiling, "low-rate");
@@ -274,6 +297,10 @@ test("Secondary-only continuation command chunks cover the entire admitted tile 
 
 test("Wide reflection entries cover every admitted ray", () => {
   const full = planSssrCapacity(3840, 2160, limits, {}, false, 1, false, "full-rate");
+  assert.equal(full.rate,1);
+  assert.equal(full.workWidth,3840);
+  assert.equal(full.workHeight,2160);
+  assertReflectionAllocation(full);
   assert.ok(full.ordinaryChunks > 72);
   assert.ok(full.ordinaryChunks * REFL_HITLIGHT_CHUNK_SIZE >= full.rayQueueCapacity);
   assert.ok(full.rayBytes >= full.rayQueueCapacity * REFL_RAY_ENTRY_BYTES * 2);
@@ -285,4 +312,20 @@ test("Reflection world flags admit only routes with a consumer in this frame", (
   assert.deepEqual(select(true, true, true, true, false), { cwbvh: true, sdf: false, flags: 2 });
   assert.deepEqual(select(true, false, false, true, true), { cwbvh: true, sdf: true, flags: 3 });
   assert.deepEqual(select(false, false, false, false, false), { cwbvh: false, sdf: false, flags: 0 });
+});
+
+
+test("Source-height reflection profile admits only the true logical hit tail and exact chunk gates",async()=>{
+  const base=planSssrCapacity(864,480,limits),height=planSssrCapacity(864,480,limits,{},false,1,false,"low-rate",true);
+  assert.equal(base.sourceHeight,false);assert.equal(height.sourceHeight,true);
+  const hitCap=Math.min(base.rayQueueCapacity,REFL_HITLIGHT_CHUNK_SIZE);
+  const rayBytes=base.rayQueueCapacity*REFL_RAY_ENTRY_BYTES;
+  assert.equal(height.ownedBytes-base.ownedBytes,Math.max(rayBytes,(hitCap+Math.ceil(hitCap/2))*GI_SCENE_HIT_BYTES)-Math.max(rayBytes,hitCap*(GI_SCENE_HIT_BYTES+4)));
+  assert.equal(base.bounceArgsBytes,reflectionMirrorArgsOffset(base.ordinaryChunks)+base.ordinaryChunks*16);
+  const {reflCwbvhResolveAttrsWgsl}=await import("../../.test-dist/shaders/sssr/refl_hit_light.js");
+  assert.doesNotMatch(reflCwbvhResolveAttrsWgsl(1),/gi_source_height_context\(/);
+  assert.match(reflCwbvhResolveAttrsWgsl(1,false,true),/let tail_i=chunk.info.z\+out_i\/2u;/);
+  assert.match(reflCwbvhResolveAttrsWgsl(1,false,true),/out_i >= chunk.info.z/);
+  assert.match(reflCwbvhResolveAttrsWgsl(1,false,true),/gi_clear_source_height\(chunk.info.z,out_i\)/);
+  assert.match(reflCwbvhResolveAttrsWgsl(1,false,true),/gi_write_source_height\(chunk.info.z,out_i,gi_source_height_context/);
 });

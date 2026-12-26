@@ -70,7 +70,7 @@ test("Card E Pillar 1: 3-cascade BSM [2048, 14000, 65000], CloudLightGrid 64x64x
 });
 
 test("Card E Pillar 2: octFiltered L_local / V_oct_sky decoupling, live pre_exposure scale, Core <= 4 storage textures", () => {
-  assert.equal(GI_SCREEN_PROBE_PARAMS_BYTES, 208);
+  assert.equal(GI_SCREEN_PROBE_PARAMS_BYTES, 208 + 8 * 2 * 16); // private optical-source AABB slots
   assert.equal(GI_PIXEL_DENOISE_PARAMS_BYTES, 144);
 
   const worldTrace = giScreenProbeWorldTraceWgsl(true);
@@ -172,7 +172,9 @@ test("Card E Pillar 4: W5 0%-drift snow, water IOR=1.333, 0.002 quadratic roughn
   const compiled = compileAppearanceGraph(graph.build());
   const hitWgsl = giHitMaterialWgsl(lowerNativeMaterial(compiled), false);
   assert.ok(hitWgsl.includes("let f0Diel = (ior - 1.0) / (ior + 1.0);"));
-  assert.ok(hitWgsl.includes("pack4x8unorm(vec4f(sqrt(f0Base), sqrt(roughness)))"));
+  // A true disabled base lobe has reserved zero roughness; every actual
+  // active base retains the original sqrt encoding with a nonzero minimum.
+  assert.ok(hitWgsl.includes("pack4x8unorm(vec4f(sqrt(f0Base), select(max(1.0/255.0,sqrt(roughness)),0.0,disabledBase&&coat==0.0)))"));
   assert.ok(hitWgsl.includes("clamp((coatIor - 1.0) * (1.0 / 1.5), 0.0, 1.0)"));
   assert.equal(typeof giResolveHitMaterialBindings, "function");
 });

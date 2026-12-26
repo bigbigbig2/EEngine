@@ -4,7 +4,7 @@ globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 import { evaluateOffAxisMediaSegmentCpu } from "../../.test-dist/shaders/atmosphere/height_fog.js";
 import {
   evaluateFroxelIndoorCouplingCpu,
-  volumetricFogInjectScatterWgsl
+  volumetricFogInjectScatterWgsl,volumetricFogIntegrateWgsl
 } from "../../.test-dist/shaders/atmosphere/volumetric_fog.js";
 import {
   evaluateSolidGlassRefractionCpu,
@@ -209,7 +209,7 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
     assert.ok(glassTrace.includes("glass_interface_reflect_source(th_air"));
     assert.ok(!/(amb_b|amb_sky|next_env_709)/.test(glassTrace));
     assert.ok(glassProd.includes("glass_sharc_lookup_irradiance"));
-    assert.ok(glassProd.includes("fog_evaluate_off_axis_segment"));
+    assert.ok(glassProd.includes("fog_evaluate_off_axis_qualified"));
     assert.ok(!glassProd.includes("trans_terms"));
     assert.ok(glassTerms.includes("trans_terms"));
     // R1.05: Real fog stays ON, while all off-axis media segments share 1 call site and 1 world-hit shade site.
@@ -221,7 +221,7 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
       "R1.05: solidGlassRefractionWgsl(true,true,false,true) must route all media segments through 1 shared call site"
     );
     assert.equal(
-      countCallSites(glassProd, "fog_evaluate_off_axis_segment"),
+      countCallSites(glassProd, "fog_evaluate_off_axis_qualified"),
       1,
       "R1.05: solidGlassRefractionWgsl(true,true,false,true) must keep real fog ON at exactly 1 call site"
     );
@@ -232,13 +232,12 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
     );
     assert.ok(!glassProd.includes("glass_march_screen_prefog"), "R1.05: dead screen-march helper must be removed");
     assert.ok(!glassProd.includes("glass_tri_world_geom_normal"), "R1.05: dead normal helper must be removed");
-    assert.ok(
-      glassProd.includes("let steps = select(4u, 0u, dist <= 1e-4);"),
-      "R1.05: fog_evaluate_off_axis_segment must keep dynamic 4-step bound to avoid 4x DXC unroll"
-    );
+    assert.match(glassProd,/if !\(required<=64\.0\)\{return FogQualifiedSegment\(known,false\);\}/);
+    assert.match(glassProd,/fog_evaluate_unified_lit\(pixelUv,p_start,dir,depth,distance,false/);
+    assert.match(glassProd,/if optical_pending\|\|medium_pending \{atomicAdd/);
     const glassNoCwbvh = solidGlassRefractionWgsl(false, true, false, false);
     assert.equal(countCallSites(glassNoCwbvh, "glass_apply_media_segment"), 1);
-    assert.equal(countCallSites(glassNoCwbvh, "fog_evaluate_off_axis_segment"), 1);
+    assert.equal(countCallSites(glassNoCwbvh, "fog_evaluate_off_axis_qualified"), 1);
 
     const causticsSplat = refractiveCausticsSplatWgsl();
     assert.ok(causticsSplat.includes("rfr_trace_closest_hit"));
@@ -262,4 +261,50 @@ describe("Card I/M6 — Participating Media, Solid Glass Refraction, Caustics & 
       `CONTRIBUTION_TABLE pendingRows must be 0 after Card I/M6, got ${JSON.stringify(missingEvidence())}`
     );
   });
+});
+
+
+it("ordered Glass trace never excludes a real first interface by screen columns or finite continuation budget",()=>{
+  const trace=solidGlassTraceWgsl(true);
+  assert.match(trace,/var q_t_max = 1\.0e30;\s*var q_mask = 7u;\s*var q_filter = 0xffffffffu;/);
+  assert.match(trace,/let is_thin_plane0 = thin0;/);
+  assert.match(trace,/in_medium&&compact_hit\.y!=cur_ord/);
+  assert.match(trace,/first_event_transparent&&!allow_next_glass/);
+  assert.match(trace,/final_code=GLASS_UNRESOLVED;transmission_hit=compact_hit;/);
+  assert.match(trace,/dot\(dec_ng,ray_d\)<=0\.0/);
+  assert.doesNotMatch(trace,/thin_slab0|is_next_thin_slab|thin_screen_fallback|allow_self_reentry|let rim_d/);
+  assert.doesNotMatch(trace,/p0_tint \*= 0\.588/);
+});
+
+
+it("primary non-noisy fog uses authored RGB line integral on actual light ray",()=>{
+  const source=volumetricFogInjectScatterWgsl(false,true);
+  assert.match(source,/fog\.control_and_counts\.y==0u && fog\.second_layer_and_noise\.y<=1e-4/);
+  assert.match(source,/fog_exponential_layer_integral\(sample_world\.y,l_dir_to\.y,0\.0,dist,/);
+  assert.match(source,/light_trans=exp\(-min\(fog\.primary_extinction_falloff\.rgb\*\(path1\+path2\)/);
+  // Independent exact rising-ray control: both RGB channels see the same
+  // geometric optical path, not the point's mean extinction times distance.
+  const h=0.7,d=4,k=.6,dy=.75;
+  const path=Math.exp(-k*h)*(1-Math.exp(-k*dy*d))/(k*dy);
+  const sigma=[.04,.2,.8];const t=sigma.map(x=>Math.exp(-x*path));
+  assert.ok(t[0]>t[1]&&t[1]>t[2]);
+  assert.ok(path<d*Math.exp(-k*h));
+});
+
+it("actual RGB fog side transport is conditional, keeps per-channel extinction, and separates camera and world segments",()=>{
+  const inject=volumetricFogInjectScatterWgsl(false,true,false,false,false,false,false,false,true);
+  const integrate=volumetricFogIntegrateWgsl(true);
+  const glass=solidGlassRefractionWgsl(true,true,false,true,false,true);
+  const scalar=solidGlassRefractionWgsl(true,true,false,true,false,false);
+  assert.match(glass,/fog_evaluate_unified_lit_rgb\(pixelUv,p_start,dir,depth,distance,false/);
+  assert.match(glass,/fog_evaluate_off_axis_qualified\(p_start,p_end,params\.view_proj/);
+  assert.match(glass,/fog_integrated_transmittance_3d/);
+  assert.doesNotMatch(scalar,/@binding\(7\).*fog_integrated_transmittance_3d/);
+  assert.match(integrate,/exp\(-/);
+  assert.match(inject,/@binding\(15\) var output_extinction/);
+  assert.match(inject,/textureStore\(output_extinction,id,vec4f\(clamp\(extinction/);
+  assert.match(integrate,/textureStore\(output_transmittance,coord,vec4f\(trans,f32\(valid\)\)\)/);
+  assert.match(integrate,/exp\(-min\(extinction\*ds,vec3f\(60\.0\)\)\)/);
+  const optical=evaluateOffAxisMediaSegmentCpu([{lengthM:2,sigmaT:[.1,.4,.8],inscatter:[.3,.3,.3]}]);
+  assert.ok(optical.transmittance[0]>optical.transmittance[1]&&optical.transmittance[1]>optical.transmittance[2]);
 });

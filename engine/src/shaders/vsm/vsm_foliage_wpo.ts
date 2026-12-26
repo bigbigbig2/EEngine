@@ -2,14 +2,14 @@ import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { VSM_DEFERRED_INVALIDATION_BUDGET } from "../../gpu/GpuVsmProjectionAbi.js";
 
 /**
- * Single-source CPU + WGSL contract for VSM foliage WPO Disable Distance and
+ * Single-source CPU + WGSL contract for full-amplitude VSM foliage WPO and
  * single-pool paired static/dynamic page caching separation (VSM 2.0 / Card H2).
  *
  * Local invalidation structure informed by Sunset-Flock/Timberdoodle
  * (Apache-2.0, commit 4ab9446c07ccaa97a03e6f719275fe98d362be25:
  * invalidate_pages.hlsl, allocate_pages.hlsl, cull_and_draw_directional_pages.hlsl),
  * extended for WebGPU Native with single-pool paired composite_slot caching,
- * DeferredInvalidationBudget <= 48 pages/frame, and UE 5.3+ style WPO Disable Distance cutoff.
+ * DeferredInvalidationBudget <= 48 pages/frame, with demand-bounded physical geometry.
  */
 
 export const VSM_WPO_DEFAULT_DISABLE_DISTANCE = 35;
@@ -140,6 +140,7 @@ export interface VsmFoliageWpoFrame {
   readonly enabled: boolean;
   readonly separateStaticDynamic: boolean;
   readonly origin: readonly [number, number, number];
+  /** Legacy field name; positive only when the frozen physical WPO frame is active. */
   readonly disableDistance: number;
   readonly fadeRatio: number;
   readonly maxDisplacement: number;
@@ -158,43 +159,24 @@ export const VSM_WPO_INACTIVE_FRAME: Readonly<VsmFoliageWpoFrame> = Object.freez
   windGeneration: 0
 });
 
-function smoothstepCpu(edge0: number, edge1: number, x: number): number {
-  if (edge1 <= edge0) {
-    return x >= edge1 ? 1 : 0;
-  }
-  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-}
-
 /**
  * Exact CPU mirror of WGSL `vsm_wpo_weight`.
- * Returns 0 when non-wind, disabled, or `dist >= disableDistance`.
- * Smoothly fades from 1 at `disableDistance * (1 - fadeRatio)` to 0 at `disableDistance`.
+ * The frame's positive WPO marker means that the shared physical deformation
+ * is active. Camera distance must not change caster geometry relative to
+ * Native visibility or world queries. Retain the old parameter slots for
+ * source compatibility; page demand and swept bounds, not a distance fade,
+ * limit the work.
  */
 export function vsmWpoWeightCpu(
-  pivotWorld: readonly [number, number, number],
+  _pivotWorld: readonly [number, number, number],
   instanceFlags: number,
-  wpoOrigin: readonly [number, number, number],
-  wpoDisableDistance: number,
+  _wpoOrigin: readonly [number, number, number],
+  wpoFrameActiveMarker: number,
   windMaxDisplacement: number,
-  fadeRatio = VSM_WPO_FADE_RATIO
+  _fadeRatio = VSM_WPO_FADE_RATIO
 ): number {
-  if ((instanceFlags & GPU_INSTANCE_FLAGS.WindAnimated) === 0) {
-    return 0;
-  }
-  if (!(wpoDisableDistance > 0) || !(windMaxDisplacement > 0)) {
-    return 0;
-  }
-  const dx = pivotWorld[0] - wpoOrigin[0];
-  const dy = pivotWorld[1] - wpoOrigin[1];
-  const dz = pivotWorld[2] - wpoOrigin[2];
-  const dist = Math.hypot(dx, dy, dz);
-  if (!Number.isFinite(dist) || dist >= wpoDisableDistance) {
-    return 0;
-  }
-  const clampedFade = Math.max(0, Math.min(0.95, fadeRatio));
-  const fadeStart = wpoDisableDistance * (1 - clampedFade);
-  return 1 - smoothstepCpu(fadeStart, wpoDisableDistance, dist);
+  return (instanceFlags & GPU_INSTANCE_FLAGS.WindAnimated) !== 0 &&
+    wpoFrameActiveMarker > 0 && windMaxDisplacement > 0 ? 1 : 0;
 }
 
 /**
@@ -274,19 +256,10 @@ fn vsm_wpo_weight(
   wind_max_disp: f32,
   fade_ratio: f32
 ) -> f32 {
-  if ((instance_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) == 0u ||
-      wpo_origin_dist.w <= 0.0 || wind_max_disp <= 0.0) {
-    return 0.0;
-  }
-  let dist = length(pivot_world - wpo_origin_dist.xyz);
-  if (!(dist < wpo_origin_dist.w)) {
-    return 0.0;
-  }
-  let clamped_fade = clamp(fade_ratio, 0.0, 0.95);
-  let fade_start = wpo_origin_dist.w * (1.0 - clamped_fade);
-  if (fade_start >= wpo_origin_dist.w) {
-    return 1.0;
-  }
-  return 1.0 - smoothstep(fade_start, wpo_origin_dist.w, dist);
+  // wpo_origin_dist.w is the frozen frame's active marker. xyz remains
+  // available to other view-domain consumers, never to deformation weight.
+  return select(0.0, 1.0,
+    (instance_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u &&
+    wpo_origin_dist.w > 0.0 && wind_max_disp > 0.0);
 }
 `;

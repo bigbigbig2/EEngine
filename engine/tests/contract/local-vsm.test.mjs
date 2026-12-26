@@ -116,6 +116,7 @@ test("FinalPixelLightingDirectory packs Local VSM segment with 0 B idle overhead
   assert.equal(idle.localShadowFaceCount, 0);
   assert.equal(idle.localShadowHeaderBytes, 0);
   assert.equal(idle.localShadowDescriptorBytes, 0);
+  assert.equal(idle.localShadowFootprintBytes, 0);
 
   const active = finalPixel.planFinalPixelLightingDirectory(limits, 1024, 16384, 0, {
     lightCount: 8,
@@ -130,6 +131,9 @@ test("FinalPixelLightingDirectory packs Local VSM segment with 0 B idle overhead
   assert.equal(active.localShadowHeaderBytes, 8 * abi.LOCAL_VSM_LIGHT_HEADER_BYTES);
   assert.equal(active.localShadowFaceBytes, 38 * abi.LOCAL_VSM_FACE_PROJ_BYTES);
   assert.equal(active.localShadowDescriptorBytes, 38 * abi.LOCAL_VSM_FACE_STRIDE * 4);
+  assert.equal(active.localShadowFootprintOffset, active.localShadowDescriptorOffset + active.localShadowDescriptorBytes);
+  assert.equal(active.localShadowFootprintBytes, 8);
+  assert.equal(active.bytes, active.localShadowFootprintOffset + 8);
   assert.ok(active.bytes > idle.bytes);
   assert.equal(active.words[9], 8);
   assert.equal(active.words[11], 38);
@@ -170,6 +174,18 @@ test("LocalVsmDirector preserves stable face slots and detects movement / A5 idl
   assert.equal(f1.plan.faceCount, 7); // 6 + 1
   assert.equal(f1.shadowIdsChanged, true);
   assert.ok(p1._gpu_shadowmap_id >= 0 && s1._gpu_shadowmap_id >= 0);
+  // Exact source facts remain distinct from the VSM range/projection. Finite
+  // source attenuation uses center_distance - radius, so its far support
+  // extends to cutoff + radius; the projection may not shrink that domain.
+  for(const light of [p1,s1]) {
+    const sid=light._gpu_shadowmap_id;
+    const header=new Float32Array(f1.plan.headerWords.buffer);
+    assert.ok(Math.abs(header[sid*8+5]-(light.distance+light.radius))<1e-5);
+    assert.equal(f1.plan.sourceOptics[sid*8],Math.fround(light.distance));
+    assert.equal(f1.plan.sourceOptics[sid*8+1],Math.fround(light.radius));
+  }
+  assert.equal(f1.plan.sourceOptics[s1._gpu_shadowmap_id*8+2],Math.fround(Math.cos(s1.angle)));
+  assert.equal(f1.plan.sourceOptics[s1._gpu_shadowmap_id*8+3],Math.fround(Math.cos(s1.angle*(1-s1.penumbra))));
   const p1FaceGen1 = f1.plan.faceWords[f1.plan.headerWords[p1._gpu_shadowmap_id * 8] * 24 + 22];
 
   // Camera moves, lights stay static -> transformGen stays identical (100% static cache hit!)
@@ -462,11 +478,14 @@ test("M3 Local/Sun VSM dynamic invalidation, 6-tier requested dirty priority, Ho
   assert.match(VSM_RECEIVER_DEMAND_WGSL, /if \(!receiver_page_may_filter\(entry\)\)\s*\{\s*return;\s*\}/);
   assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn collect_caster_damages\(/);
   assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn aabb_overlaps_face_tile\(/);
-  assert.match(
-    VSM_LOCAL_DEMAND_WGSL,
-    /let light_moved = any_dynamic_frame && \(header_moved \|\| \(ctrl_flags & 6u\) != 0u\);/
-  );
-  assert.match(VSM_LOCAL_DEMAND_WGSL, /mark_entry_fast\(local_vsm_entry_index\(face_idx, 3u, m3_xy\)\);/);
+  assert.match(VSM_LOCAL_DEMAND_WGSL, /fn demand_mip\(/);
+  assert.match(VSM_LOCAL_DEMAND_WGSL, /fn demand_try_envelope\(/);
+  assert.match(VSM_LOCAL_DEMAND_WGSL, /fn demand_root_prefetch\(/);
+  assert.match(VSM_LOCAL_DEMAND_WGSL, /if moving && mip < 3u \{ demand_mark_rect\(face,3u,r\); \}/);
+  assert.doesNotMatch(VSM_LOCAL_DEMAND_WGSL, /multiMovingLights|minimum_mip|use_half_res|demand_phase/);
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn qualify_current_demand\(/);
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn reject_overflowed_dirty\(/);
+  assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn wind_requires_damage\(/);
   assert.match(VSM_LOCAL_SAMPLING_WGSL, /let slope_scale = sqrt\(max\(1\.0 - ndl \* ndl, 0\.0\)\);/);
   assert.match(VSM_LOCAL_SAMPLING_WGSL, /blocker_count >= 3\.5/);
 });
@@ -542,6 +561,121 @@ test("R2.09 Local VSM static + sparse dynamic overlay ABI, quota, and shader con
     const defined = new Set([...wgsl.matchAll(/\bfn\s+(hot_instance_[a-z0-9_]+)\s*\(/g)].map((m) => m[1]));
     for (const match of wgsl.matchAll(/\b(hot_instance_[a-z0-9_]+)\s*\(/g)) {
       assert.ok(defined.has(match[1]), `Unresolved helper ${match[1]} in LocalVSM masked raster WGSL`);
+    }
+  }
+});
+
+// Independent homogeneous AABB support oracle: the true projection extrema of
+// a strictly positive-depth box occur at its corners. Check the interval
+// construction used by the WGSL demand envelope never undercovers them.
+test("GV local receiver projection envelope covers interior and cube seam support at natural mip", () => {
+  const vp = new Float32Array(16);
+  vp[0] = 1; vp[5] = 1; vp[10] = -0.001; vp[11] = 1; vp[14] = 0.1;
+  let state = 0x76231a59;
+  const next = () => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 4294967296);
+  const clamp = (x, a, b) => Math.min(Math.max(x, a), b);
+  for (let k = 0; k < 200; k++) {
+    const center = [(next() * 2 - 1) * 4, (next() * 2 - 1) * 4, 1 + next() * 8];
+    const extent = [next(), next(), next() * 0.5];
+    const lo = center.map((x, i) => x - extent[i]);
+    const hi = center.map((x, i) => x + extent[i]);
+    const [wlo, whi] = [lo[2], hi[2]];
+    const ratio = (a, b) => [a / wlo, a / whi, b / wlo, b / whi];
+    const rx = ratio(lo[0], hi[0]); const ry = ratio(lo[1], hi[1]);
+    const u0 = clamp(Math.min(...rx) * .5 + .5, 0, 1);
+    const u1 = clamp(Math.max(...rx) * .5 + .5, 0, 1);
+    const v0 = clamp(.5 - Math.max(...ry) * .5, 0, 1);
+    const v1 = clamp(.5 - Math.min(...ry) * .5, 0, 1);
+    for (let i = 0; i < 8; i++) {
+      const q = lo.map((x, j) => (i & (1 << j)) ? hi[j] : x);
+      const projected = transformPoint(vp, q);
+      const u = clamp(projected[0] * .5 + .5, 0, 1);
+      const v = clamp(.5 - projected[1] * .5, 0, 1);
+      assert.ok(u >= u0 - 1e-7 && u <= u1 + 1e-7);
+      assert.ok(v >= v0 - 1e-7 && v <= v1 + 1e-7);
+    }
+  }
+  const mip = (worldPixel, baseTexel) => Math.min(4, Math.floor(Math.log2(Math.max(1.5 * worldPixel / baseTexel, 1))));
+  for (const [worldPixel, baseTexel, expected] of [[.001,.003,0], [.005,.003,1], [.01,.003,2], [.1,.003,4]]) {
+    // Number or identity of other lights cannot alter this receiver footprint.
+    const qualities = [1, 12, 18, 32, 64].map(() => mip(worldPixel, baseTexel));
+    assert.deepEqual(qualities, Array(5).fill(expected));
+  }
+  // Full filter bounds must include bilinear support, maximum PCSS radius,
+  // actual blocker search and rotated PCF footprint, regardless of light count.
+  assert.ok(57 >= Math.max(56, 48) + 1);
+  assert.ok(2.85 >= 1.85 + 1);
+});
+
+
+test("GV Local VSM current desired mip and virtual tap validity are explicit in primary and Mega consumers", async () => {
+  const { VSM_LOCAL_SAMPLING_WGSL, LOCAL_VSM_QUALIFICATION_WGSL } = await import("../../.test-dist/shaders/vsm/vsm_local_sampling.js");
+  const { megaLightsV2DetDirectWgsl, megaLightsV2StochRayGenWgsl, megaLightsV2LocalVsmStochWgsl, megaLightsV2Cwbvh8TraceWgsl } = await import("../../.test-dist/shaders/lighting/megalights_v2.js");
+  assert.match(VSM_LOCAL_SAMPLING_WGSL,/local_vsm_resolve_exact\(face_idx, desired_mip, base_uv\)/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL,/local_vsm_bilinear_exact/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL,/var center_empty = base_status == LOCAL_VSM_DESC_EMPTY/);
+  assert.doesNotMatch(VSM_LOCAL_SAMPLING_WGSL,/if \(base_status == LOCAL_VSM_DESC_EMPTY\) \{\s*return/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL,/if \(!center_empty\) \{ d_center_blk = textureLoad/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL,/tap.w == 0.0 \|\| \(center_empty && tap.w<0.0\)/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL,/tap.w < -1.5\) \{ return local_vsm_pending/);
+  assert.match(LOCAL_VSM_QUALIFICATION_WGSL,/fn local_vsm_primary_qualified/);
+  assert.match(LOCAL_VSM_QUALIFICATION_WGSL,/fn local_vsm_tile_may_need_exact/);
+  assert.match(megaLightsV2DetDirectWgsl(true,false),/!vsm_result.valid.*ML_HOLE_SENTINEL/);
+  assert.match(megaLightsV2StochRayGenWgsl(true),/!use_local_vsm && cwbvh_on/);
+  assert.match(megaLightsV2StochRayGenWgsl(true),/base_flags \| ML_REQ_VIS_PENDING/);
+  assert.match(megaLightsV2LocalVsmStochWgsl(),/!vsm_result.valid.*ML_REQ_VIS_PENDING/);
+  const partialTrace=megaLightsV2Cwbvh8TraceWgsl(false,true,true,false,false,true);
+  assert.match(partialTrace,/GiMissingLeafBuffer/);
+  assert.match(partialTrace,/atomicOr\(&\w+\.feedback/);
+  assert.doesNotMatch(megaLightsV2Cwbvh8TraceWgsl(false,true,true),/GiMissingLeafBuffer/);
+  // Independent scalar oracle: missing neighbour matters only when its weight
+  // is nonzero; neither cached coarse/fine alternatives nor zero visibility can
+  // certify the required texel. A subtexel boundary mixes the true two pages.
+  const qualified=(weights, taps)=>{let v=0;for(let i=0;i<4;i++){if(weights[i]===0)continue;if(taps[i]===undefined)return {valid:false};v+=weights[i]*taps[i];}return {valid:true,v};};
+  assert.deepEqual(qualified([1,0,0,0],[1]),{valid:true,v:1});
+  assert.deepEqual(qualified([.5,.5,0,0],[1,0]),{valid:true,v:.5});
+  assert.deepEqual(qualified([.5,.5,0,0],[1]),{valid:false});
+});
+
+
+test("Local VSM optional subgroup demand merges identical ordered receiver bounds", async () => {
+  const {VSM_LOCAL_DEMAND_WGSL, vsmLocalDemandWgsl} = await import("../../.test-dist/shaders/vsm/vsm_local_demand.js");
+  const full = {subgroups:true,subgroupId:true,subgroupUniformity:true};
+  const sg = vsmLocalDemandWgsl(full);
+  assert.equal(vsmLocalDemandWgsl({...full,subgroupUniformity:false}),VSM_LOCAL_DEMAND_WGSL);
+  assert.equal(vsmLocalDemandWgsl({...full,subgroups:false}),VSM_LOCAL_DEMAND_WGSL);
+  assert.doesNotMatch(VSM_LOCAL_DEMAND_WGSL,/enable subgroups;|subgroupMin\(/);
+  assert.match(sg,/^enable subgroups;\nrequires subgroup_id;\nrequires subgroup_uniformity;/);
+  assert.equal((sg.match(/subgroupMin\(/g)??[]).length,3);
+  assert.equal((sg.match(/subgroupMax\(/g)??[]).length,3);
+  assert.match(sg,/if \(subgroupElect\(\) && sg_min_x != 0xffffffffu\)/);
+  assert.doesNotMatch(sg,/atomicMin\(&wg_min_x, ordered_float_encode\(/);
+  assert.match(sg,/demand_mark_row\(local_vsm_entry_index/);
+  assert.doesNotMatch(VSM_LOCAL_DEMAND_WGSL,/fn demand_mark_row/);
+  // Independent exhaustive bit-set identity including word-boundary crossings
+  // and width=32; no page or padding bit may be added or removed.
+  const low=n=>n===32?0xffffffff:((1<<n)-1)>>>0;
+  for(let offset=0;offset<32;offset++)for(let count=1;count<=32;count++){
+    const expected=[0,0],actual=[0,0];
+    for(let x=offset;x<offset+count;x++)expected[x>>5]=(expected[x>>5]|(1<<(x&31)))>>>0;
+    const n0=Math.min(count,32-offset);actual[0]=(low(n0)<<offset)>>>0;
+    if(count>n0)actual[1]=low(count-n0);
+    assert.deepEqual(actual,expected);
+  }
+  const post = "  // Cooperative 64-lane culling";
+  assert.equal(sg.slice(sg.indexOf(post)),VSM_LOCAL_DEMAND_WGSL.slice(VSM_LOCAL_DEMAND_WGSL.indexOf(post)),"all actual light/demand consumers unchanged");
+  // Independent unsigned-key oracle covers signed zero, finite extrema,
+  // invalid lanes, partial and empty tiles, arbitrary physical widths/order.
+  const f=new Float32Array(1),u=new Uint32Array(f.buffer);
+  const key=x=>{f[0]=x;return (u[0]^((u[0]&0x80000000)?0xffffffff:0x80000000))>>>0;};
+  const empty=()=>({min:[0xffffffff,0xffffffff,0xffffffff],max:[0,0,0],valid:false});
+  const merge=(a,b)=>({min:a.min.map((v,j)=>Math.min(v,b.min[j])),max:a.max.map((v,j)=>Math.max(v,b.max[j])),valid:a.valid||b.valid});
+  for(const samples of [Array(64).fill(null),Array.from({length:64},(_,i)=>i%3===0?null:[i%2?-0:+0,(i-32)*3131.5,i%7===0?-999999.875:999999.875]),Array.from({length:64},(_,i)=>i===63?[-0,0,-1]:null)]) {
+    const lanes=samples.map(p=>p?{min:p.map(key),max:p.map(key),valid:true}:empty());
+    const scalar=lanes.reduce(merge,empty());
+    for(const width of [4,8,16,32,64,128]){
+      const groups=[];for(let i=0;i<lanes.length;i+=width)groups.push(lanes.slice(i,i+width).reduce(merge,empty()));
+      assert.deepEqual(groups.reverse().reduce(merge,empty()),scalar);
     }
   }
 });

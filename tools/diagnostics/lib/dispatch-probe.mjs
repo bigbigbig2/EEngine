@@ -1,6 +1,6 @@
 export function installDispatchProbe({ target, mode }) {
   if (mode !== "split" && mode !== "counts") return;
-  const labels = { 390: "Refl/TraceCwbvh8", 396: "Refl/HitLightOverflow", 241: "GI/ScreenProbes", 378: "SunShadow/CWBVH-8 active tiles", 393: "Refl/HitLight", 379: "SunShadow/SIGMA-Pyramid" };
+  const labels = { 342: "LocalVSM/demand_and_allocate", 390: "Refl/TraceCwbvh8", 396: "Refl/HitLightOverflow", 241: "GI/ScreenProbes", 378: "SunShadow/CWBVH-8 active tiles", 393: "Refl/HitLight", 379: "SunShadow/SIGMA-Pyramid" };
   const targets = Array.isArray(target) ? target : [target];
   if (!targets.every(scope => labels[scope])) throw new Error("unsupported probe scope");
   const split = mode === "split";

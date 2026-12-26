@@ -31,7 +31,7 @@ const cases = [
   { target: [0.25, 0.65], scale: [2, 3, 0.5], near: 2.125, primitive: 1, front: 1, t: 2.75 },
 ];
 
-export function cookGiB1Panel(revision = 0) {
+export function cookGiB1Panel(revision = 0, triangleOnly=false) {
   const module = createDefaultWebGeometryCookerModule();
   const corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
   const vertices = new Float32Array(corners.length * WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS);
@@ -43,7 +43,7 @@ export function cookGiB1Panel(revision = 0) {
   const canonical = encodeWebCanonicalGeometryV1([{
     materialId: 7,
     vertices,
-    indices: new Uint32Array([0, 2, 1, 0, 3, 2]),
+    indices: new Uint32Array(triangleOnly?[0,2,1]:[0, 2, 1, 0, 3, 2]),
     generateNormals: true,
     meshletFlags: WEB_GEOMETRY_MESHLET_OPAQUE,
     attributeMask: WEB_GEOMETRY_ATTRIBUTE_POSITION | WEB_GEOMETRY_ATTRIBUTE_UV0,

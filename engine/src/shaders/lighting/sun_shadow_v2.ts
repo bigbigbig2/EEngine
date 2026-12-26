@@ -1,3 +1,4 @@
+import { giMissingLeafFeedbackWgsl } from "../gi/gi_missing_leaf_feedback.js";
 /**
  * Card H2 (V2-H2-Ultra Pillar 1): 3-Stage Hybrid Sun Shadow + Posterior-Variance Elliptical SIGMA-Pyramid.
  *
@@ -103,7 +104,7 @@ export const SUN_CERT_PIXEL_AUDIT_HEADER_WORDS=256;
 export const SUN_CERT_PIXEL_AUDIT_STRIDE_WORDS=12;
 export const SUN_CERT_PIXEL_AUDIT_FLAGS=Object.freeze({
   surface:1,eligible:2,excluded:4,short:8,queued:16,stage2:32,traced:64,
-  everPending:128,resolved:256,handoff:512,proofLit:1024,proofDark:2048,vsmPending:4096,alphaPending:8192,routePending:16384,distancePromoted:32768
+  everPending:128,resolved:256,handoff:512,proofLit:1024,proofDark:2048,vsmPending:4096,alphaPending:8192,routePending:16384,distancePromoted:32768,tileCandidateUsed:65536
 });
 
 export const SUN_SHADOW_CERT_STATE = Object.freeze({
@@ -1931,8 +1932,10 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   hasAlphaOmm = true,
   traceAudit = false,
   alphaBatch = false,
-  independentSource=false
+  independentSource=false,
+  tileCandidates=false,withWpo=false,partial=false,leanOpaque=false
 ): string {
+  if(tileCandidates&&(transmissive||alphaBatch))throw Error("Sun tile candidates only supports exact nontransmissive scene route");
   const tintBinding = transmissive
     ? `@group(0) @binding(6) var<storage, read_write> raw_tint_out: array<u32>;`
     : "";
@@ -1980,43 +1983,7 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   atomicAdd(&trace_audit[16u + hist_bin], 1u);`
     : "";
 
-  return /* wgsl */ `
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-${DEFERRED_OCT_CODEC_WGSL}
-${DEFERRED_RECONSTRUCT_POSITION_WGSL}
-${SUN_SHADOW_V2_COMMON_WGSL}
-${SUN_SHADOW_COMPACT_LIST_WGSL}
-${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
-${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, true, true, hasAlphaOmm, traceAudit)}
-${alphaBatch ? giInlineShadowAlphaAppendWgsl(0,8,9) : ""}
-
-@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
-${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
-@group(0) @binding(2) var contact_depth: texture_depth_2d;
-@group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
-@group(0) @binding(4) var<storage, read> active_tiles: array<u32>;
-@group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
-${tintBinding}
-${auditBinding}
-${alphaBatch ? "@group(0) @binding(10) var<uniform> alpha_chunk: vec4u;" : ""}
-
-@compute @workgroup_size(64)
-fn main(
-  @builtin(workgroup_id) wg_id: vec3u,
-  @builtin(num_workgroups) wg_count: vec3u,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let local_idx = sun_compact_group_index(wg_id, wg_count);
-  let compact_idx = local_idx ${alphaBatch ? "+ alpha_chunk.w" : ""};
-  ${alphaBatch ? "if (local_idx >= sun_params.dispatch_limits.y) { return; }" : ""}
-  let eligible = active_tiles[${transmissive ? "1u" : "0u"}];
-  let max_tiles = sun_params.flags_frame.z;
-  if (eligible > max_tiles || compact_idx >= eligible) { return; }
-  let tile_idx_in = SUN_ACTIVE_HEADER_WORDS + ${transmissive ? "max_tiles + compact_idx" : "compact_idx"};
-  if (tile_idx_in >= arrayLength(&active_tiles)) { return; }
-  let packed_tile = active_tiles[tile_idx_in];
-  let pixel = vec2u((packed_tile & 0xffffu) * 8u + (lid & 7u), (packed_tile >> 16u) * 8u + (lid >> 3u));
+  const stage2PrepareBody = /* wgsl */ `
   let dims = settings.dimensions.xy;
   if (any(pixel >= dims)) {
     return;
@@ -2070,6 +2037,88 @@ fn main(
       ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, ray_dir, sun_params, ray_t_max, flags))`
       : rayMaskExpr
   };
+`;
+  const ordinaryGroup = /* wgsl */ `
+  let local_idx = sun_compact_group_index(wg_id, wg_count);
+  let compact_idx = local_idx ${alphaBatch ? "+ alpha_chunk.w" : ""};
+  ${alphaBatch ? "if (local_idx >= sun_params.dispatch_limits.y) { return; }" : ""}
+  let eligible = active_tiles[${transmissive ? "1u" : "0u"}];
+  let max_tiles = sun_params.flags_frame.z;
+  if (eligible > max_tiles || compact_idx >= eligible) { return; }
+  let tile_idx_in = SUN_ACTIVE_HEADER_WORDS + ${transmissive ? "max_tiles + compact_idx" : "compact_idx"};
+  if (tile_idx_in >= arrayLength(&active_tiles)) { return; }
+  let packed_tile = active_tiles[tile_idx_in];
+`;
+  const candidateGroup = /* wgsl */ `
+  if(lid==0u){
+    sun_candidate_tile=0xffffffffu;
+    let index=sun_compact_group_index(wg_id,wg_count);
+    let eligible=active_tiles[0u];let cap=sun_params.flags_frame.z;
+    if(eligible<=cap&&index<eligible&&SUN_ACTIVE_HEADER_WORDS+index<arrayLength(&active_tiles)){
+      sun_candidate_tile=active_tiles[SUN_ACTIVE_HEADER_WORDS+index];
+    }
+  }
+  let packed_tile=workgroupUniformLoad(&sun_candidate_tile);
+  if(packed_tile==0xffffffffu){return;}
+`;
+  const candidatePrepare = tileCandidates ? /* wgsl */ `
+struct SunTilePrepared {
+  trace:bool, pixelIdx:u32, position:vec3f, camDist:f32,
+  sunFace:vec3f, isTranslucent:bool, flags:u32, wpoNear:bool,
+  transNeeded:bool, ray:SunQueryRay, effRayMask:u32,
+}
+fn sun_tile_prepare(pixel:vec2u)->SunTilePrepared {
+  var result:SunTilePrepared;
+${stage2PrepareBody.replaceAll("return;","return result;")}
+  return SunTilePrepared(true,pixel_idx,position,cam_dist,sun_face,is_translucent,flags,wpo_near,trans_needed,ray,eff_ray_mask);
+}
+` : "";
+  const candidateMain = tileCandidates ? /* wgsl */ `
+  let prepared=sun_tile_prepare(pixel);
+  let candidateOrigin=prepared.ray.originNear.xyz+select(vec3f(0.0),-prepared.sunFace*select(0.0,0.015,prepared.isTranslucent),dot(prepared.ray.directionFar.xyz,prepared.sunFace)<0.0);
+  let useTileCandidates=shi_tile_collect(prepared.trace,candidateOrigin,prepared.ray.directionFar.xyz,
+    sun_params.range_params.x,prepared.ray.directionFar.w,sun_params.sun_dir_tan.xyz,lid,${rayMaskExpr});
+  ${traceAudit?"if(lid==0u){atomicAdd(&trace_audit[2],shi_tile_visits);}":""}
+  if(!prepared.trace){return;}
+  let pixel_idx=prepared.pixelIdx;let position=prepared.position;let cam_dist=prepared.camDist;
+  let sun_face=prepared.sunFace;let is_translucent=prepared.isTranslucent;let flags=prepared.flags;
+  let wpo_near=prepared.wpoNear;let trans_needed=prepared.transNeeded;let ray=prepared.ray;
+  let sun_dir=sun_params.sun_dir_tan.xyz;
+  let ray_dir=ray.directionFar.xyz;let ray_origin=ray.originNear.xyz;let ray_t_max=ray.directionFar.w;
+  let eff_ray_mask=prepared.effRayMask;
+` : "";
+  return giMissingLeafFeedbackWgsl(/* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${SUN_SHADOW_V2_COMMON_WGSL}
+${SUN_SHADOW_COMPACT_LIST_WGSL}
+${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
+${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, true, true, hasAlphaOmm, traceAudit, undefined, false,tileCandidates,withWpo,leanOpaque)}
+${alphaBatch ? giInlineShadowAlphaAppendWgsl(0,8,9) : ""}
+
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
+${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
+@group(0) @binding(2) var contact_depth: texture_depth_2d;
+@group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
+@group(0) @binding(4) var<storage, read> active_tiles: array<u32>;
+@group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
+${tintBinding}
+${auditBinding}
+${alphaBatch ? "@group(0) @binding(10) var<uniform> alpha_chunk: vec4u;" : ""}
+${candidatePrepare}
+${tileCandidates?"var<workgroup> sun_candidate_tile:u32;":""}
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(num_workgroups) wg_count: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  ${tileCandidates ? candidateGroup : ordinaryGroup}
+  let pixel = vec2u((packed_tile & 0xffffu) * 8u + (lid & 7u), (packed_tile >> 16u) * 8u + (lid >> 3u));
+  ${tileCandidates?candidateMain:stage2PrepareBody}
   let tr = sh_trace_shadow_ray(
     ray_origin,
     ray_dir,
@@ -2078,13 +2127,13 @@ fn main(
     sun_face,
     select(0.0, 0.015, is_translucent),
     eff_ray_mask,
-    lid
+    lid${tileCandidates?",useTileCandidates":""}
   );
   ${auditRecordWgsl}
   ${traceAudit?`
   let ab=256u+pixel_idx*12u;
   if arrayLength(&trace_audit)>ab+11u{
-    atomicOr(&trace_audit[ab],64u|select(256u,128u,tr.w<0.0));
+    atomicOr(&trace_audit[ab],64u|select(256u,128u,tr.w<0.0)${tileCandidates?"|select(0u,65536u,useTileCandidates)":""});
     let actual_origin=ray_origin+select(vec3f(0.0),-sun_face*select(0.0,0.015,is_translucent),dot(ray_dir,sun_face)<0.0);
     let ar0=bitcast<vec4u>(vec4f(actual_origin,ray.originNear.w));
     let ar1=bitcast<vec4u>(ray.directionFar);
@@ -2123,7 +2172,7 @@ fn main(
   ${tintWrite}
   ${traceAudit&&transmissive?"if arrayLength(&trace_audit)>256u+pixel_idx*12u+11u {atomicStore(&trace_audit[256u+pixel_idx*12u+11u],pack4x8unorm(vec4f(clamp(final_tint,vec3f(0.0),vec3f(1.0)),1.0)));}":""}
 }
-`;
+`,partial);
 }
 
 /** Derive bounded alpha-admitted chunks from the actual GPU compact lists.

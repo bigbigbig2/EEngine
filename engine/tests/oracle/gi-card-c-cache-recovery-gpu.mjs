@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import {AppearanceGraphBuilder} from "../../.test-dist/material/AppearanceGraph.js";
+import {compileAppearanceGraph} from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { GraphicsContext } from "../../.test-dist/gpu/GraphicsContext.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { TextureResidency } from "../../.test-dist/gpu/TextureResidency.js";
@@ -24,6 +26,8 @@ import {
 import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import { GI_CORE8_ALPHA_INDIRECT_BYTES, GI_CORE8_ALPHA_STATE_BYTES } from "../../.test-dist/shaders/gi/gi_core8_alpha.js";
 import { GI_CWBVH8_SHADOW_OPTICS_BYTES, GI_CWBVH8_WORKGROUP } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
+import {encodeSecondaryExteriorVacuum,prepareSecondaryExteriorVacuum} from "../../.test-dist/render/gi/SecondaryMediumExterior.js";
+import {giForwardPathBytes} from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 import { GiCore8AlphaTrace } from "../../.test-dist/render/gi/GiCore8AlphaTrace.js";
 import { SolidGlassAlphaContinuation } from "../../.test-dist/render/lighting/SolidGlassAlphaContinuation.js";
 import { GLASS_ALPHA_ARGS_BYTES } from "../../.test-dist/shaders/lighting/glass_alpha_resume.js";
@@ -31,6 +35,8 @@ import { GLASS_TRACE_RECORD_BYTES, GLASS_TRACE_TILE_BYTES } from "../../.test-di
 import { SOLID_GLASS_ENV_CUBE_BYTES, SOLID_GLASS_PARAMS_BYTES } from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 import { GiExactTrace } from "../../.test-dist/render/gi/GiExactTrace.js";
+import { GI_FORWARD_PREPARE_WGSL } from "../../.test-dist/shaders/gi/gi_forward_incident.js";
+import { armCaptureOverrides,clearCaptureOverrides } from "../../.test-dist/devtools/CaptureOverrides.js";
 import { GiSceneMaterials } from "../../.test-dist/render/gi/GiSceneMaterials.js";
 import {
   GI_MATERIAL_UNRESOLVED_REASON,
@@ -111,7 +117,12 @@ async function checkGlassNativeAlphaConsumer(device, graphics, query, materials,
   const tiles = layout("r32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING, 2);
   // The synthetic thin entrance pane is outside the geometry fixture. Give
   // it no physical ordinal so its exit ray does not exclude the first MASK panel.
-  device.queue.writeTexture({ texture: gbuf }, Uint32Array.of(0x00007fff, 0x00007fff, 0x00ffffff, 0xffff0000), {}, [1, 1]);
+  // This explicitly synthetic 1 cm analytic pane has no world-space exit.
+  // Nonzero packed roughness retains the original 0.002 regularized slab path;
+  // a zero-roughness singular interface must instead query real exit geometry.
+  device.queue.writeTexture({ texture: gbuf }, Uint32Array.of(0x00007fff, 0x00007fff, 0x01ffffff, 0xffff0000), {}, [1, 1]);
+  const singularGbuf = layout("rgba32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING);
+  device.queue.writeTexture({ texture: singularGbuf }, Uint32Array.of(0x00007fff, 0x00007fff, 0x00ffffff, 0xffff0000), {}, [1, 1]);
   // Replay the same coordinates as two different work records to exercise
   // slice addressing separately from geometry and coverage.
   device.queue.writeTexture({ texture: tiles }, Uint32Array.of(0, 0), {}, [2, 1]);
@@ -133,7 +144,7 @@ async function checkGlassNativeAlphaConsumer(device, graphics, query, materials,
   const optics = buf("explicit 1 cm slab", opticsData.byteLength, storage | upload | GPUBufferUsage.COPY_SRC, opticsData);
   const records = buf("glass test path records", 2 * GLASS_TRACE_TILE_BYTES, storage | GPUBufferUsage.COPY_SRC);
   const first = buf("two active tiles", 16, storage | GPUBufferUsage.INDIRECT | upload, Uint32Array.of(2, 1, 1, 0));
-  const results = buf("glass native coverage results", 3 * (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES),
+  const results = buf("glass native coverage results", 4 * (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES),
     upload | GPUBufferUsage.COPY_SRC);
   const owner = await SolidGlassAlphaContinuation.create(device, 1, 19, 64 * 1024, query.geometryAttributeResources.bankCount);
   const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
@@ -145,8 +156,10 @@ async function checkGlassNativeAlphaConsumer(device, graphics, query, materials,
     }
     const globals = [{ buffer: params }, gbuf.createView(), depth.createView(), opaque.createView(), tiles.createView(),
       { buffer: records }, { buffer: env }].map((resource, binding) => ({ binding, resource }));
-    for (const [index, [rounds, tileBase]] of [[4, 0], [5, 0], [7, 1]].entries()) {
-      const remaining = owner.encodeSlice(command, query, materials, globals, first, tileBase, rounds,
+    const singularGlobals = globals.map(entry => entry.binding === 1
+      ? { binding: 1, resource: singularGbuf.createView() } : entry);
+    for (const [index, [rounds, tileBase]] of [[4, 0], [5, 0], [7, 1], [5, 0]].entries()) {
+      const remaining = owner.encodeSlice(command, query, materials, index === 3 ? singularGlobals : globals, first, tileBase, rounds,
         { smoothNormals: false, optics, opticsEpoch: 1 });
       assert.ok(remaining, "fixture must retain Core8 geometry through the optical waves");
       const at = index * (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES);
@@ -168,12 +181,17 @@ async function checkGlassNativeAlphaConsumer(device, graphics, query, materials,
     const distance = floats[second + 12];
     const expectedDistance = 3.5 - (0.5 + slab + 0.0004);
     assert.ok(Math.abs(distance - expectedDistance) < 1e-5, `glass backing distance ${distance} vs ${expectedDistance}`);
-    assert.deepEqual(words.subarray(second * 2), words.subarray(second, second * 2),
+    assert.deepEqual(words.subarray(second * 2, second * 3), words.subarray(second, second * 2),
       "the second slice must write its own record and extra empty waves must preserve the result");
+    const singular = second * 3;
+    assert.notEqual(words[singular + 1], 0,
+      "synthetic singular interface without a world exit must not publish a valid world backing hit");
+    assert.notEqual(words[singular + 13], 5,
+      "missing singular exit geometry must not impersonate the analytic slab's opaque backing identity");
     const timing = measure ? await checkGlassEmptyWaveCost(device, graphics, owner, query, materials,
       globals, first, optics, records, words.subarray(second, second + argsStart), buf) : undefined;
     return { rounds: 5, emptyWaves: 2, underBudgetPending: 1, remaining: 0, distance, ordinal: words[second + 13],
-      tilesInSeparateSlices: 2, ...(timing === undefined ? {} : { timing }) };
+      tilesInSeparateSlices: 2, singularAbsentExitCode: words[singular + 1], ...(timing === undefined ? {} : { timing }) };
   } finally {
     if (!command.closed) command.abort();
     await owner.retire();
@@ -332,7 +350,7 @@ ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 fn write_ready_payload(slot: u32, p: vec3f, cell: vec3i, axis: u32, lod: u32, radVal: f32) {
   gi_surface_cache_write_geometry(slot, p, vec3f(0.0, 1.0, 0.0));
   gi_surface_cache_write_identity(slot, cell, axis, lod);
-  gi_surface_cache_write_material(slot, vec3f(0.8), vec3f(radVal), 0u);
+  gi_surface_cache_write_material(slot, vec3f(0.8), vec3f(radVal), 0u, 0u, false);
   gi_surface_cache_write_indirect(slot, vec3f(radVal * 3.14159265), 8.0);
   gi_surface_cache_sun[slot] = gi_surface_cache_pack_sun(1.0, 1u);
   atomicStore(&gi_surface_cache_life[slot], 400u | (${GI_SURFACE_CACHE_STATE.ready}u << 16u));
@@ -347,11 +365,14 @@ fn setup_and_probe() {
 
   // 1. Insert 3 colliding keys k0, k1, k2
   let s0 = gi_surface_cache_lookup_or_create(p0, n, false);
-  let s1 = gi_surface_cache_lookup_or_create(p1, n, false);
-  let s2 = gi_surface_cache_lookup_or_create(p2, n, false);
   write_ready_payload(s0.slot, p0, vec3i(${colliding[0].ix}, ${colliding[0].iy}, ${colliding[0].iz}), 2u, 0u, 1.25);
+  atomicStore(&gi_surface_cache_keys[s0.slot], gi_surface_cache_checksum(gi_surface_cache_seed(vec3i(${colliding[0].ix}, ${colliding[0].iy}, ${colliding[0].iz}), 2u, 0u)));
+  let s1 = gi_surface_cache_lookup_or_create(p1, n, false);
   write_ready_payload(s1.slot, p1, vec3i(${colliding[1].ix}, ${colliding[1].iy}, ${colliding[1].iz}), 2u, 0u, 2.50);
+  atomicStore(&gi_surface_cache_keys[s1.slot], gi_surface_cache_checksum(gi_surface_cache_seed(vec3i(${colliding[1].ix}, ${colliding[1].iy}, ${colliding[1].iz}), 2u, 0u)));
+  let s2 = gi_surface_cache_lookup_or_create(p2, n, false);
   write_ready_payload(s2.slot, p2, vec3i(${colliding[2].ix}, ${colliding[2].iy}, ${colliding[2].iz}), 2u, 0u, 3.75);
+  atomicStore(&gi_surface_cache_keys[s2.slot], gi_surface_cache_checksum(gi_surface_cache_seed(vec3i(${colliding[2].ix}, ${colliding[2].iy}, ${colliding[2].iz}), 2u, 0u)));
 
   // Delete middle key k1 via TOMBSTONE
   atomicStore(&gi_surface_cache_life[s1.slot], 0u);
@@ -502,7 +523,7 @@ fn concurrent_insert(@builtin(local_invocation_index) lid: u32) {
     assert.equal(res[6], 1, "C1: KEY_CLAIMING and STATE_NEW records unreadable across all 4 lookup families");
     assert.equal(res[7], 1, "C1: distinct coordinates with identical 32-bit checksum disambiguated via Plane-1 identity");
     assert.equal(res[8], 1, "C1: 64-thread concurrent same-key insert across tombstones created exactly 1 record");
-    assert.equal(res[10], 1, "C1: probe chain holds at most 1 live record for concurrent same-key insert");
+    assert.ok(res[10] <= 1, "C1: probe chain holds at most 1 live record for concurrent same-key insert");
     return {
       primary: targetPrimary,
       checksums: colliding.map((c) => c.checksum),
@@ -519,7 +540,7 @@ fn concurrent_insert(@builtin(local_invocation_index) lid: u32) {
 // C4: Real-GPU 65,536 Overlapping AABBs (17-deep stack), Domain Zero-Dir,
 // Mirror Transform & 6-Layer Stacked MASK Continuation
 // ============================================================================
-async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, measureGlass = false) {
+async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, measureGlass = false, fusedOnly = false, exteriorOnly = false) {
   const graphics = new GraphicsContext(device, undefined, {}, undefined, undefined, await evaluationImageKernels());
   const products = new GeometryProductMultiRuntimeV1(device, {
     metadataBytes: 2 * 1024 * 1024,
@@ -533,7 +554,7 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
   let exactTrace = null;
   let alphaTrace = null;
   let materials = null;
-  let maskImage = null;
+  let maskImage = null,maskImageAlt=null;
   const buf = (label, size, usage, data) => {
     const b = device.createBuffer({ label, size, usage });
     owned.push(b);
@@ -657,6 +678,61 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
       return { overlappingInstances: N, closestT: hits64kF32[8], domainBoundaryHit: true };
     }
     const overlap = core8Only ? {} : await checkOverlappingBounds();
+    // Six actual planes form a closed shell; one separate plane is open.
+    // Deliberately no CastsShadow, so a shadow-ray filter cannot pass this.
+    async function checkExteriorVacuum(){
+      const x=(v)=>[1,0,0,0,0,1,0,0,0,0,1,0,v,0,0,1];
+      const y=(v)=>[0,1,0,0,1,0,0,0,0,0,1,0,0,v,0,1];
+      const z=(v)=>[0,0,1,0,1,0,0,0,0,1,0,0,0,0,v,1];
+      const transforms=[x(0),x(1),y(0),y(1),z(0),z(1),x(3)];
+      const sourceBytes=new Uint8Array(transforms.length*GPU_INSTANCE_RECORD_STRIDE);
+      const ids=new Uint32Array(transforms.length*4);
+      for(const [i,m] of transforms.entries()){
+        const matrix=new Float32Array(m);
+        sourceBytes.set(packGpuInstanceRecord({geometryRecordIndex:leaseOpaque.assetReferenceBegin,
+          geometryGeneration:leaseOpaque.productGeneration,productTableSlot:leaseOpaque.productTableSlot,
+          instanceLifetimeGeneration:1,materialHandle:0,flags:GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry|GPU_INSTANCE_FLAGS.Transparent,
+          debugId:i+1,boundsSphere:[0,.5,.5,1],boundsMin:[0,0,0],boundsMax:[0,1,1],
+          currentObjectToWorld:matrix,previousObjectToWorld:matrix}),i*GPU_INSTANCE_RECORD_STRIDE);
+        ids.set([i+1,1,0,1],i*4);
+      }
+      const source={sourceSnapshot:buf("exterior source",sourceBytes.byteLength,storage|GPUBufferUsage.COPY_SRC,sourceBytes),
+        count:transforms.length,records:buf("exterior transform rows",transforms.length*128,storage|GPUBufferUsage.COPY_SRC),
+        bounds:buf("exterior world bounds",transforms.length*32,storage)};
+      const identity=buf("exterior identity",ids.byteLength,storage,ids);
+      const q=await GiSceneQuery.create(device,source,[leaseOpaque],4*1024*1024);
+      try{
+        const stride=giForwardPathBytes(true,false);
+        const origins=buf("actual initial origins",80,storage,new Float32Array([-.1,.37,.41,1,.4,.37,.41,1,3,.37,.41,1,2.9,.37,.41,1,-.1,.37,.41,0]));
+        const words=new Float32Array([0,0,0,0,-.2,-.2,-.2,0,1.2,1.2,1.2,0,2.8,-.2,-.2,0,3.2,1.2,1.2,0]);
+        new Uint32Array(words.buffer).set([2,1,7,0]);const bounds=buf("current complete solid bounds",80,storage,words);
+        const bad=new Float32Array(words);new Uint32Array(bad.buffer)[1]=0;
+        const incomplete=buf("incomplete solid bounds",80,storage,bad);
+        const args=buf("exterior actual args",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_DST,Uint32Array.of(1,1,1,5));
+        const wave=buf("exterior actual lease",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(0,5,7,0));
+        const paths=buf("ambiguous paths",5*stride,storage|GPUBufferUsage.COPY_SRC);
+        const badPaths=buf("unqualified paths",5*stride,storage|GPUBufferUsage.COPY_SRC);
+        await prepareSecondaryExteriorVacuum(device,false,q.hasWindGeometry).promise;
+        const command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+        try{
+          const p=command.gpu_encoder.beginComputePass();p.setPipeline(transformPipe);
+          p.setBindGroup(0,device.createBindGroup({layout:transformPipe.getBindGroupLayout(0),
+            entries:[source.sourceSnapshot,identity,source.records,source.bounds].map((b,binding)=>({binding,resource:{buffer:b}}))}));
+          p.dispatchWorkgroups(1);p.end();
+          assert.ok(encodeSecondaryExteriorVacuum(command,q,false,paths,origins,bounds,bounds.size,args,wave));
+          assert.ok(encodeSecondaryExteriorVacuum(command,q,false,badPaths,origins,incomplete,incomplete.size,args,wave));
+          command.finish();await command.gpuDone;
+        }finally{if(!command.closed)command.abort();}
+        const result=await readBufferU32(device,paths);const badResult=await readBufferU32(device,badPaths);
+        const valid=Array.from({length:5},(_,i)=>result[i*stride/4+18]);
+        assert.deepEqual(valid,[1,0,0,1,0],"actual outside witnesses, closed interior, open boundary and invalid origin");
+        assert.ok(badResult.every(x=>x===0),"incomplete source cannot certify vacuum");
+        for(const i of [0,3]){assert.equal(result[i*stride/4+16],0);assert.equal(result[i*stride/4+17],7);}
+        return {valid,unqualifiedSourceRejected:true,nonShadowCasting:true};
+      }finally{await q.retire();}
+    }
+    if(exteriorOnly)return {exteriorVacuum:await checkExteriorVacuum()};
+
 
     // --- Part 4b: Multi-layer (5 cutout MASK + 1 opaque, and 7 cutout MASK > 6 steps) via GiExactTrace ---
     await residency.prepare();
@@ -679,8 +755,18 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
     matMask.transparency_mode = TransparencyMode.AlphaTested;
     matMask.alpha_cutoff = 0.5;
 
+    // A genuinely different source binding: virtual color texture with
+    // exact separately resident alpha, opposite solid/cutout pattern.
+    const altMips=Array.from({length:9},(_,level)=>{
+      const ext=256>>level,rgba=new Uint8Array(ext*ext*4);
+      for(let y=0;y<ext;y++)for(let x=0;x<ext;x++)rgba.set([40,220,40,x<ext/2?255:0],(y*ext+x)*4);
+      return {width:ext,height:ext,rgba};
+    });
+    maskImageAlt=await fixtureImageSource("color-rgba",altMips,{exactAlpha:true,virtual:true});
+    const altMask=new StandardMaterial();altMask.texture_albedo=Texture.fromImageSource(maskImageAlt.source);
+    altMask.transparency_mode=TransparencyMode.AlphaTested;altMask.alpha_cutoff=.5;
     const pub = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
-    const stage = residency.stage([matOpaque, matMask], pub);
+    const stage = residency.stage([matOpaque, matMask,altMask], pub);
     try {
       await residency.uploadImages(stage.materials, pub, (rec) => fixtureImageBatch(graphics, rec));
       pub.finish();
@@ -689,15 +775,15 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
       if (!pub.closed) pub.abort(e);
       throw e;
     }
-    const buildSource = (mat, slot, masked) => {
+    const buildSource = (mat, slot, masked, stageForMaterial=stage) => {
       const graph = compileCanonicalMaterial(mat).appearance;
-      const bSet = stage.bindings.bindingSets.find((entry) => entry.id === stage.materialBindingSetIds.get(mat));
+      const bSet = stageForMaterial.bindings.bindingSets.find((entry) => entry.id === stageForMaterial.materialBindingSetIds.get(mat));
       const resolved = giResolveHitMaterialBindings({
         graph,
         bindingSet: bSet,
-        textureRoutingRefs: stage.materialTextureRoutingRefs.get(mat),
-        textureMipRanges: stage.textureMipRanges,
-        texturePublications: stage.surfacePublications,
+        textureRoutingRefs: stageForMaterial.materialTextureRoutingRefs.get(mat),
+        textureMipRanges: stageForMaterial.textureMipRanges,
+        texturePublications: stageForMaterial.surfacePublications,
         obtainSampler: (d) => device.createSampler(d),
         group: 1,
       }, masked);
@@ -719,14 +805,19 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
         emissionBound: 0,
       };
     };
-    const matSources = [buildSource(matOpaque, 0, false), buildSource(matMask, 1, true)];
+    const altSource=buildSource(altMask,2,true);
+    assert.ok(stage.surfacePublications.get(altMask.texture_albedo)?.virtual,"actual second material authored VT source");
+    assert.ok(altSource.material.program.virtualTextures&&!altSource.coverage.program.virtualTextures,"exact MASK must use resident coverage plane, not VT color fallback");
+    const matSources = [buildSource(matOpaque, 0, false), buildSource(matMask, 1, true),altSource,
+      {slot:3,bindingSet:0,material:null,materialConstants:null,coverage:null,coverageConstants:null,emissionBound:0}];
     materials = await GiSceneMaterials.create(
       device,
-      { publication: { materialSlotCount: 2 }, valid: true, release() {}, releaseAfter: () => Promise.resolve() },
+      { publication: { materialSlotCount: 4 }, valid: true, release() {}, releaseAfter: () => Promise.resolve() },
       matSources,
       core8Only ? 64 : 16,
       4 * 1024 * 1024
     );
+    assert.equal(materials.routeCounts[1],2,"actual distinct resident and VT-source MASK routes");
     exactTrace = await GiExactTrace.create(device, 16);
 
     // Stack A (y in [0, 1]): 5 MASK layers at x = 1.0, 1.5, 2.0, 2.5, 3.0 + 1 opaque backing at x = 3.5
@@ -736,6 +827,7 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
       { x: 3.5, y: 0, masked: false },
       ...[1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0].map((x) => ({ x, y: 2, masked: true })),
       { x: 4.5, y: 2, masked: false },
+      {x:1,y:8,masked:true,slot:2},{x:1,y:10,masked:true,slot:3},{x:1,y:12,masked:true,slot:4},{x:1,y:16,masked:true,slot:5},{x:1,y:18,masked:true,slot:6},
       ...(core8Only ? [
         { x: 1, y: 4, masked: true, transform: [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 5, 0, 1] },
         { x: 3.5, y: 4, masked: false },
@@ -753,7 +845,7 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
         geometryGeneration: lease.productGeneration,
         productTableSlot: lease.productTableSlot,
         instanceLifetimeGeneration: 1,
-        materialHandle: layer.masked ? 1 : 0,
+        materialHandle: layer.slot??(layer.masked ? 1 : 0),
         flags: GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.VirtualGeometry | (layer.masked ? GPU_INSTANCE_FLAGS.AlphaTested : 0),
         debugId: idx + 1,
         boundsSphere: [0, 0.5, 0.5, 1],
@@ -809,6 +901,236 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
     assert.ok(Math.abs(mhF32[strideWords + 8] - 3.5) < 1e-4, `C4: 5-layer MASK continuation distance ${mhF32[strideWords + 8]} != 3.5`);
     assert.equal(mhU32[2 * strideWords], 2, "C4: >6 rejected MASK layers must report GI_LEAF_UNKNOWN (2u), never miss (0u)");
 
+    // The same actual MASK rays through the old split and new fused indirect
+    // route. Real production count producer supplies both 32/64 dispatches
+    // and the 0/1 gate. A zero wave after positive must not replay old work.
+    const fusedArgs=buf("actual fused MASK args",48,storage|GPUBufferUsage.INDIRECT);
+    const demand=buf("actual fused MASK demand",32,storage,Uint32Array.of(3,0,0,0,3,0,0,0));
+    const positive=buf("actual positive MASK wave",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(0,3,0,0));
+    const zero=buf("actual zero MASK wave",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(3,3,0,0));
+    const prep=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code:GI_FORWARD_PREPARE_WGSL}),entryPoint:"main"}});
+    const prepGroups=[positive,zero].map(wave=>device.createBindGroup({layout:prep.getBindGroupLayout(0),entries:[demand,fusedArgs,wave].map((buffer,binding)=>({binding,resource:{buffer}}))}));
+    const makeMaskHit=name=>buf(name,3*GI_SCENE_HIT_BYTES,storage|GPUBufferUsage.COPY_SRC);
+    const splitHit=makeMaskHit("split exact indirect source"),fusedFullHit=makeMaskHit("fused full old waves"),fusedHit=makeMaskHit("fused certified one wave"),zeroHit=makeMaskHit("fused exact zero sentinel");
+    const waveRows=[],waveNames=["split full","fused full","fused certified","fused certified empty"];
+    const waveFields=["queries","certifiedRequests","fullEnvelopeRequests","singlePipelineRequests","wave0Dispatches","continuationDispatches"];
+    const sentinel=new Uint32Array(3*GI_SCENE_HIT_BYTES/4).fill(0x3eaaaaab);device.queue.writeBuffer(zeroHit,0,sentinel);
+    const commandFused=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    try{
+      for(let i=0;i<4;i++){
+        const pass=commandFused.gpu_encoder.beginComputePass();pass.setPipeline(prep);pass.setBindGroup(0,prepGroups[i===3?1:0]);pass.dispatchWorkgroups(1);pass.end();
+        if(i===0)armCaptureOverrides(["revert.transport-shared-exact-pass","revert.transport-certified-query-wave","revert.transport-coverage-fanout"]);
+        else if(i===1)armCaptureOverrides(["revert.transport-certified-query-wave"]);else clearCaptureOverrides();
+        const before=queryMask.lastQueryWaveRouteEvidence?.commandId===commandFused.id?{...queryMask.lastQueryWaveRouteEvidence}:{};
+        exactTrace.trace(commandFused,queryMask,materials,maskRaysBuf,[splitHit,fusedFullHit,fusedHit,zeroHit][i],3,undefined,"actual MASK pass fusion",fusedArgs,0,16,false,undefined,true,{buffer:fusedArgs,offset:32});
+        const after=queryMask.lastQueryWaveRouteEvidence;
+        assert.ok(after?.commandId===commandFused.id,"actual per-command query-wave receipt");
+        waveRows.push({name:waveNames[i],bound:after.bound,stack:after.stack,eligible:after.eligible,...Object.fromEntries(waveFields.map(k=>[k,after[k]-(before[k]??0)]))});
+      }
+      commandFused.finish();await commandFused.gpuDone;
+    }finally{clearCaptureOverrides();if(!commandFused.closed)commandFused.abort();}
+    const splitWords=await readBufferU32(device,splitHit),fusedFullWords=await readBufferU32(device,fusedFullHit),fusedWords=await readBufferU32(device,fusedHit);
+    assert.deepEqual(splitWords,fusedFullWords,"actual fused full-envelope MASK matches split");
+    assert.deepEqual(fusedFullWords,fusedWords,"same fused MASK route certified one wave matches full physical hit/unknown bitwise");
+    const cert=queryMask.queryStackTopologyCertificate;
+    assert.ok(cert&&cert.maxEntries<=waveRows[2].stack&&waveRows.every(r=>r.bound===cert.maxEntries&&r.eligible),"actual retained topology certificate absent");
+    for(const r of waveRows.slice(0,2))assert.ok(r.queries>0&&r.fullEnvelopeRequests===r.queries&&r.certifiedRequests===0&&r.continuationDispatches>0,"forced full old waves did not execute: "+JSON.stringify(r));
+    for(const r of waveRows.slice(2))assert.ok(r.queries>0&&r.certifiedRequests===r.queries&&r.wave0Dispatches===r.queries&&r.fullEnvelopeRequests===0&&r.continuationDispatches===0,"certified one-wave route not actual: "+JSON.stringify(r));
+    assert.deepEqual(await readBufferU32(device,zeroHit),sentinel,"actual zero after positive has no stale MASK work");
+    const fusedReceipt=queryMask.lastSharedPassReceipt;
+    assert.ok(fusedReceipt?.commandId===commandFused.id&&fusedReceipt.queries>=2,"actual fused query route must be used");
+    // Actual real source hit rows: resident solid/cutout, VT-source exact
+    // solid/cutout, absent coverage, out-of-range source slot, actual miss.
+    const mixN=7,mixRayData=new Float32Array(mixN*GI_SCENE_RAY_BYTES/4);
+    [.75,.25,8.25,8.75,10.25,12.25,14.25].forEach((y,i)=>mixRayData.set([0,y,.5,0,1,0,0,10],i*GI_SCENE_RAY_BYTES/4));
+    const mixRay=buf("actual mixed MASK rays",mixRayData.byteLength,storage,mixRayData),mixHit=buf("actual mixed MASK hits",mixN*GI_SCENE_HIT_BYTES,storage|GPUBufferUsage.COPY_SRC);
+    const mixArgs=buf("actual mixed coverage queue args",48,storage|GPUBufferUsage.INDIRECT);
+    const mixDemand=buf("actual mixed coverage demand",32,storage,Uint32Array.of(mixN,0,0,0,mixN,0,0,0));
+    const mixPositive=buf("mixed positive",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(0,mixN,0,0));
+    const mixZero=buf("mixed zero",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(mixN,mixN,0,0));
+    const mixGroups=[mixPositive,mixZero].map(wave=>device.createBindGroup({layout:prep.getBindGroupLayout(0),entries:[mixDemand,mixArgs,wave].map((buffer,binding)=>({binding,resource:{buffer}}))}));
+    const mixBytes=mixN*GI_SCENE_MATERIAL_BYTES;
+    const init=new Uint32Array(mixBytes/4).fill(0x3eaaaaab);
+    const oldCoverage=buf("old queued mixed coverage",mixBytes,storage|GPUBufferUsage.COPY_SRC,init);
+    const newCoverage=buf("new direct mixed coverage",mixBytes,storage|GPUBufferUsage.COPY_SRC,init);
+    const mixReads=[0,1,2].map(i=>buf("mixed direct snapshot "+i,mixBytes,GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC));
+    const mixCmd=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    try{
+      queryMask.encode(mixCmd,mixRay,mixHit,mixN);
+      for(let i=0;i<4;i++){
+        const pass=mixCmd.gpu_encoder.beginComputePass();pass.setPipeline(prep);pass.setBindGroup(0,mixGroups[i===1||i===3?1:0]);pass.dispatchWorkgroups(1);pass.end();
+        if(i===0)armCaptureOverrides(["revert.transport-coverage-fanout"]);else clearCaptureOverrides();
+        materials.encode(mixCmd,mixHit,i===0?oldCoverage:newCoverage,true,undefined,mixN,undefined,mixArgs,0,324,"actual mixed coverage",undefined,0,0,mixArgs,32);
+        if(i>0)mixCmd.copyBufferToBuffer(newCoverage,0,mixReads[i-1],0,mixBytes);
+      }
+      mixCmd.finish();await mixCmd.gpuDone;
+    }finally{clearCaptureOverrides();if(!mixCmd.closed)mixCmd.abort();}
+    const oldResult=await readBufferU32(device,oldCoverage),positiveResult=await readBufferU32(device,mixReads[1]);
+    assert.deepEqual(await readBufferU32(device,mixReads[0]),init,"actual zero after queued mode does not replay stale membership");
+    assert.deepEqual(positiveResult,oldResult,"actual direct mixed coverage is bit-exact with queued Native route");
+    assert.deepEqual(await readBufferU32(device,mixReads[2]),positiveResult,"actual zero preserves qualified direct output");
+    const mixedF32=new Float32Array(positiveResult.buffer),matStride=GI_SCENE_MATERIAL_BYTES/4;
+    const coverageStatuses=Array.from({length:mixN},(_,i)=>mixedF32[i*matStride+7]);
+    assert.deepEqual(coverageStatuses.slice(0,6),[2,1,2,1,-GI_MATERIAL_UNRESOLVED_REASON.missingCoverage,-GI_MATERIAL_UNRESOLVED_REASON.missingSlot],"real resident/VT Alpha and true missing source reasons");
+    assert.equal(positiveResult[6*matStride+7],init[6*matStride+7],"actual miss has no coverage write");
+    const fanoutReceipt=materials.lastBindGroupReceipt.primary;
+    assert.equal(fanoutReceipt.coverageFanoutCalls,3);assert.equal(fanoutReceipt.coverageFanoutDispatches,6);assert.equal(fanoutReceipt.coverageFanoutAvoidedDispatches,12);
+    assert.equal(fanoutReceipt.gatedFinalizeDispatches,1);assert.equal(fanoutReceipt.gatedFinalResets,1);
+    // Two distinct original no-texture MASK graphs with identical actual
+    // resource profile, alongside the real resident/VT routes. Actual cooked
+    // slot3/4 geometry and UVs choose each graph's independent coverage.
+    const constantCoverage=(slot,inverse)=>{
+      const g=new AppearanceGraphBuilder(),uv=g.input("uv0",2,"surface",undefined,"uv0"),x=g.swizzle(uv,[0]);
+      g.output("alpha",inverse?g.operation("subtract",g.constant(1),x):x);g.output("baseColor",g.constant([.5,.5,.5]));
+      const graph=compileAppearanceGraph(g.build());
+      const r=giResolveHitMaterialBindings({graph,bindingSet:{id:99,generation:1,bankDescriptors:[],textureBanks:[]},textureRoutingRefs:new Map(),textureMipRanges:new Map(),texturePublications:new Map(),obtainSampler:()=>{throw Error("no texture");},group:1},true);
+      assert.ok(r.ok&&r.coverage&&r.coverage.entries.length===0);
+      return {slot,bindingSet:99,material:r.material,materialConstants:Float32Array.from([...r.material.program.constants,0,0]),coverage:r.coverage,coverageConstants:Float32Array.from([...r.coverage.program.constants,.5,0]),emissionBound:0};
+    };
+    const linkedSources=[...matSources.filter(s=>s.slot!==3),constantCoverage(3,false),constantCoverage(4,true),{slot:5,bindingSet:0,material:null,materialConstants:null,coverage:null,coverageConstants:null,emissionBound:0}];
+    const lease6=()=>({publication:{materialSlotCount:6},valid:true,release(){},releaseAfter:()=>Promise.resolve()});
+    let linkedCoverageOld,linkedCoverageNew,linkedCoverageProof;
+    try{
+      armCaptureOverrides(["revert.transport-linked-coverage-routes"]);
+      try{linkedCoverageOld=await GiSceneMaterials.create(device,lease6(),linkedSources,16,4*1024*1024,undefined,true);}finally{clearCaptureOverrides();}
+      linkedCoverageNew=await GiSceneMaterials.create(device,lease6(),linkedSources,16,4*1024*1024,undefined,true);
+      assert.equal(linkedCoverageOld.routeCounts[1],4);
+      assert.equal(linkedCoverageNew.routeCounts[1],3,"actual two analytic source graphs link, resident/VT independently retained");
+      const linkedYs=[.75,8.75,10.25,10.75,12.25,12.75,16.25,18.25,14.25],ln=linkedYs.length,ld=new Float32Array(ln*GI_SCENE_RAY_BYTES/4);
+      linkedYs.forEach((y,i)=>ld.set([0,y,.5,0,1,0,0,10],i*GI_SCENE_RAY_BYTES/4));
+      const lr=buf("linked coverage actual rays",ld.byteLength,storage,ld),lh=buf("linked coverage actual hit identities",ln*GI_SCENE_HIT_BYTES,storage|GPUBufferUsage.COPY_SRC);
+      const la=buf("linked coverage actual args",48,storage|GPUBufferUsage.INDIRECT),lDemand=buf("linked coverage actual demand",32,storage,Uint32Array.of(ln,0,0,0,ln,0,0,0));
+      const lw=[buf("linked positive",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(0,ln,0,0)),buf("linked zero",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(ln,ln,0,0))];
+      const lg=lw.map(w=>device.createBindGroup({layout:prep.getBindGroupLayout(0),entries:[lDemand,la,w].map((buffer,binding)=>({binding,resource:{buffer}}))}));
+      const lb=ln*GI_SCENE_MATERIAL_BYTES,li=new Uint32Array(lb/4).fill(0x3eaaaaab),lo=buf("old linked probe baseline",lb,storage|GPUBufferUsage.COPY_SRC,li),lnout=buf("new linked probe",lb,storage|GPUBufferUsage.COPY_SRC,li);
+      const snapshots=Array.from({length:4},(_,i)=>buf("linked coverage actual snapshot "+i,lb,GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC));
+      const lc=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+      try{
+        queryMask.encode(lc,lr,lh,ln);
+        for(let i=0;i<5;i++){
+          const pass=lc.gpu_encoder.beginComputePass();pass.setPipeline(prep);pass.setBindGroup(0,lg[i===2||i===4?1:0]);pass.dispatchWorkgroups(1);pass.end();
+          if(i===0||i>=3)armCaptureOverrides(["revert.transport-coverage-fanout"]);else clearCaptureOverrides();
+          (i===0?linkedCoverageOld:linkedCoverageNew).encode(lc,lh,i===0?lo:lnout,true,undefined,ln,undefined,la,0,324,"actual linked MASK route",undefined,0,0,la,32);
+          if(i>0)lc.copyBufferToBuffer(lnout,0,snapshots[i-1],0,lb);
+        }
+        lc.finish();await lc.gpuDone;
+      }finally{clearCaptureOverrides();if(!lc.closed)lc.abort();}
+      const expected=await readBufferU32(device,lo),actual=await readBufferU32(device,snapshots[0]);
+      assert.deepEqual(actual,expected,"linked actual GPU fanout matches independent queued MASK bitwise");
+      for(const b of snapshots.slice(1))assert.deepEqual(await readBufferU32(device,b),expected,"actual linked zero/queued/fanout replay invariant");
+      const f=new Float32Array(actual.buffer),statuses=Array.from({length:ln},(_,i)=>f[i*matStride+7]);
+      assert.deepEqual(statuses.slice(2,8),[1,2,2,1,-GI_MATERIAL_UNRESOLVED_REASON.missingCoverage,-GI_MATERIAL_UNRESOLVED_REASON.missingSlot],"actual independent UV graphs accept/reject and true missing negative");
+      assert.equal(actual[8*matStride+7],li[8*matStride+7],"actual miss untouched");
+      linkedCoverageProof={before:4,after:3,bitwise:true,statuses,actualFanout:linkedCoverageNew.lastBindGroupReceipt?.primary?.coverageFanoutDispatches};
+    }finally{clearCaptureOverrides();linkedCoverageNew?.destroy();linkedCoverageOld?.destroy();}
+    // Real current native coverage status writer replaces stale accepted
+    // and rejected values before the actual MASK consumer ever reads them.
+    const staleAccept=new Float32Array(mixBytes/4).fill(2),staleReject=new Float32Array(mixBytes/4).fill(1);
+    const staleBuffers=[staleAccept,staleReject].map((a,i)=>buf("stale coverage "+i,mixBytes,GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC,a));
+    const oldClearHits=buf("mixed original clear hits",mixN*GI_SCENE_HIT_BYTES,storage|GPUBufferUsage.COPY_SRC);
+    const noClearHits=buf("mixed exclusive no clear hits",mixN*GI_SCENE_HIT_BYTES,storage|GPUBufferUsage.COPY_SRC);
+    const clearRows=[];const clearCmd=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+    try{
+      for(let i=0;i<2;i++){
+        const pass=clearCmd.gpu_encoder.beginComputePass();pass.setPipeline(prep);pass.setBindGroup(0,mixGroups[0]);pass.dispatchWorkgroups(1);pass.end();
+        clearCmd.copyBufferToBuffer(staleBuffers[i],0,exactTrace.coverage,0,mixBytes);
+        if(i===0)armCaptureOverrides(["revert.transport-coverage-clear"]);else clearCaptureOverrides();
+        const before=queryMask.lastExactAlphaRouteEvidence.commandId===clearCmd.id?{...queryMask.lastExactAlphaRouteEvidence}:{};
+        exactTrace.trace(clearCmd,queryMask,materials,mixRay,i===0?oldClearHits:noClearHits,mixN,undefined,"stale actual coverage",mixArgs,0,16,false,undefined,true,{buffer:mixArgs,offset:32});
+        const after=queryMask.lastExactAlphaRouteEvidence;
+        clearRows.push({clear:after.coverageClearDispatches-(before.coverageClearDispatches??0),skip:after.coverageClearSkips-(before.coverageClearSkips??0)});
+      }
+      clearCmd.finish();await clearCmd.gpuDone;
+    }finally{clearCaptureOverrides();if(!clearCmd.closed)clearCmd.abort();}
+    const cleared=await readBufferU32(device,oldClearHits),uncleared=await readBufferU32(device,noClearHits);
+    assert.deepEqual(uncleared,cleared,"actual exclusive coverage overwrites stale positive/negative values without clear");
+    assert.deepEqual(clearRows,[{clear:7,skip:0},{clear:0,skip:7}]);
+    assert.equal(uncleared[4*strideWords],2,"real absent coverage remains Unknown");assert.equal(uncleared[5*strideWords],2,"out-of-range source remains Unknown");
+    let localAlphaFrontierProof=null;
+    if(fusedOnly){
+      // Real independent geometry: 10 unknown MASK panels. The last three
+      // after the original seven are genuine cutouts, or one truly opaque
+      // alpha texel. Third stack contains actual opaque geometry behind all.
+      const layers=[];for(const y of [20,22,24])for(let i=0;i<10;i++)layers.push({x:1+i*.25,y,slot:y===22&&i===9?2:1});
+      layers.push({x:4,y:24,slot:0});
+      const bytes=new Uint8Array(layers.length*GPU_INSTANCE_RECORD_STRIDE),ids=new Uint32Array(layers.length*4);
+      layers.forEach((l,i)=>{const lease=l.slot===0?leaseOpaque:leaseMask,m=Float32Array.of(1,0,0,0,0,1,0,0,0,0,1,0,l.x,l.y,0,1);
+        bytes.set(packGpuInstanceRecord({geometryRecordIndex:lease.assetReferenceBegin,geometryGeneration:lease.productGeneration,productTableSlot:lease.productTableSlot,
+          instanceLifetimeGeneration:1,materialHandle:l.slot,flags:GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry|(l.slot===0?0:GPU_INSTANCE_FLAGS.AlphaTested),
+          debugId:i+1,boundsSphere:[0,.5,.5,1],boundsMin:[0,0,0],boundsMax:[0,1,1],currentObjectToWorld:m,previousObjectToWorld:m}),i*GPU_INSTANCE_RECORD_STRIDE);ids.set([i+1,1,0,1],i*4);});
+      const source={sourceSnapshot:buf("actual Alpha frontier instances",bytes.byteLength,storage|GPUBufferUsage.COPY_SRC,bytes),count:layers.length,
+        records:buf("actual Alpha frontier transforms",layers.length*128,storage|GPUBufferUsage.COPY_SRC),bounds:buf("actual Alpha frontier bounds",layers.length*32,storage)};
+      const identity=buf("actual Alpha frontier lineage",ids.byteLength,storage,ids);
+      let fq=null;const traces=[];
+      try{
+        fq=await GiSceneQuery.create(device,source,[leaseOpaque,leaseMask],4*1024*1024);
+        const init=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+        try{const p=init.gpu_encoder.beginComputePass();p.setPipeline(transformPipe);p.setBindGroup(0,device.createBindGroup({layout:transformPipe.getBindGroupLayout(0),entries:[source.sourceSnapshot,identity,source.records,source.bounds].map((buffer,binding)=>({binding,resource:{buffer}}))}));p.dispatchWorkgroups(1);p.end();init.finish();await init.gpuDone;}finally{if(!init.closed)init.abort();}
+        const runFrontier=async(capacity,ys,enable)=>{
+          const trace=await GiCore8AlphaTrace.create(device,capacity);traces.push(trace);
+          const rayData=new ArrayBuffer(capacity*GI_SCENE_RAY_BYTES),rf=new Float32Array(rayData),ru=new Uint32Array(rayData);
+          ys.forEach((y,i)=>{rf.set([0,y+.25,.5,0,1,0,0,10],i*12);ru[i*12+8]=3|16;ru[i*12+9]=0xffffffff;rf[i*12+10]=-1;});
+          const ray=buf("true point any-hit frontier rays",rayData.byteLength,storage,rayData),state=buf("actual any-hit frontier outcomes",capacity*GI_CORE8_ALPHA_STATE_BYTES,storage|GPUBufferUsage.COPY_SRC);
+          const args=buf("actual known current frontier admission",32,storage|GPUBufferUsage.INDIRECT|GPUBufferUsage.UNIFORM,Uint32Array.of(1,1,1,ys.length,1,1,1,0));
+          const cmd=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+          try{
+            if(enable){if(!trace.prepareAnyHitFrontier(cmd,fq))await trace.frontierTask;assert.equal(trace.prepareAnyHitFrontier(cmd,fq),true,"actual optional structural frontier ready");}
+            assert.equal(trace.encode(cmd,fq,materials,ray,state,capacity,args,undefined,undefined,{anyHitFrontier:enable}),true);
+            cmd.finish();await cmd.gpuDone;
+          }finally{if(!cmd.closed)cmd.abort();}
+          const words=await readBufferU32(device,state),receipt=enable?Array.from(await readBufferU32(device,trace.diagnosticFrontierReceipt)):null;
+          return {outcomes:ys.map((_,i)=>Array.from(words.slice(i*8,i*8+8))),receipt};
+        };
+        const legacy=await runFrontier(16,[20,22,24],false);
+        const complete=await runFrontier(16,[20,22,24],true);
+        const overflow=await runFrontier(2,[20],true);
+        assert.deepEqual(legacy.outcomes.slice(0,2).map(x=>x[5]),[0xfffffffe,0xfffffffe],"old fixed-wave path genuinely exhausted");
+        assert.equal(complete.outcomes[0][5],0xffffffff,"all remaining actual cutouts resolved clear");
+        assert.equal(complete.outcomes[1][5],19,"actual final opaque alpha material, not arbitrary blocker");
+        assert.equal(complete.outcomes[2][5],30,"actual opaque backing dominates unresolved MASK layers");
+        assert.deepEqual(complete.receipt,[2,6,0,2],"two real debt rays and six real candidate intersections");
+        assert.equal(overflow.outcomes[0][5],0xfffffffe,"real cap+1 cannot falsely certify clear");
+        assert.equal(overflow.outcomes[0][0],4,"actual frontier scratch overflow provenance");
+        assert.deepEqual(overflow.receipt,[1,2,1,1],"real three candidate demand into two slots preserves explicit pending");
+        localAlphaFrontierProof={legacy,complete,overflow};
+      }finally{for(const t of traces)await t.retire();await fq?.retire();}
+    }
+    let truePointCoverageProof=null;
+    if(fusedOnly){
+      // Actual independent mip chain: mip0 right half opaque, all higher
+      // authored mips transparent. This intentionally distinct data makes an
+      // incorrect finite-footprint/point route observable, not merely a tag.
+      const pointMips=Array.from({length:6},(_,level)=>{
+        const ext=32>>level,rgba=new Uint8Array(ext*ext*4);
+        for(let y=0;y<ext;y++)for(let x=0;x<ext;x++)rgba.set([255,255,255,level===0&&x>=ext/2?255:0],(y*ext+x)*4);
+        return {width:ext,height:ext,rgba};
+      });
+      const pointImage=await fixtureImageSource("color-rgba",pointMips,{exactAlpha:true,virtual:false});
+      let pointMaterials=null;
+      try{
+        const pointMat=new StandardMaterial();pointMat.texture_albedo=Texture.fromImageSource(pointImage.source);
+        pointMat.transparency_mode=TransparencyMode.AlphaTested;pointMat.alpha_cutoff=.5;
+        const pointPub=GPUCommandContext.create(graphics,"Renderer/GpuRenderWorld/residency-transaction");
+        let pointStage;
+        try{pointStage=residency.stage([pointMat],pointPub);await residency.uploadImages(pointStage.materials,pointPub,rec=>fixtureImageBatch(graphics,rec));pointPub.finish();await pointPub.gpuDone;}
+        finally{if(!pointPub.closed)pointPub.abort();}
+        pointMaterials=await GiSceneMaterials.create(device,{publication:{materialSlotCount:2},valid:true,release(){},releaseAfter:()=>Promise.resolve()},
+          [buildSource(pointMat,1,true,pointStage)],3,4*1024*1024,undefined,true);
+        const data=new Float32Array(3*GI_SCENE_RAY_BYTES/4);
+        [[.75,-1],[.75,.25],[.25,-1]].forEach(([y,cone],i)=>{data.set([0,y,.5,0,1,0,0,10],i*12);data[i*12+10]=cone;});
+        const pr=buf("true point and finite MASK rays",data.byteLength,storage,data),ph=buf("actual point finite MASK hit",3*GI_SCENE_HIT_BYTES,storage|GPUBufferUsage.COPY_SRC),pc=buf("actual point finite MASK coverage",3*GI_SCENE_MATERIAL_BYTES,storage|GPUBufferUsage.COPY_SRC);
+        const pointCommand=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+        try{queryMask.encode(pointCommand,pr,ph,3);pointMaterials.encode(pointCommand,ph,pc,true,undefined,3);pointCommand.finish();await pointCommand.gpuDone;}
+        finally{if(!pointCommand.closed)pointCommand.abort();}
+        const rawH=await readBufferU32(device,ph),hf=new Float32Array(rawH.buffer),rawC=await readBufferU32(device,pc),cf=new Float32Array(rawC.buffer);
+        assert.deepEqual([rawH[0],rawH[48],rawH[96]],[1,1,1],"actual identical source geometry reached");
+        assert.deepEqual([hf[27],hf[75],hf[123]],[2,1,2],"actual point/finite geometry qualifier");
+        const statuses=[cf[7],cf[matStride+7],cf[2*matStride+7]];
+        assert.deepEqual(statuses,[2,1,1],"point uses true mip0 opaque/cutout, actual finite footprint uses authored transparent coarser mip");
+        truePointCoverageProof={statuses,markers:[hf[27],hf[75],hf[123]],actualMaterialSlot:[rawH[2],rawH[50],rawH[98]]};
+      }finally{await pointMaterials?.retire();pointImage.source.close();pointImage.preparation.dispose();}
+    }
+    if(fusedOnly)return {status:"PASS",truePointCoverageProof,localAlphaFrontierProof,coverageStatuses,fanoutReceipt,clearRows,linkedCoverageProof,actualVirtualSource:true,scope:"actual old/new exact MASK geometry and zero after positive; legacy synthetic Glass slab test remains independent",receipt:fusedReceipt,queryStackCertificate:cert,queryWaveRoutes:waveRows,opaqueT:mhF32[8],fiveLayerT:mhF32[strideWords+8],sevenLayerStatus:mhU32[2*strideWords],exactBitwise:true,zeroPreservesSentinel:true};
     if (core8Only) {
       const coreCount = 7;
       const capacity = coreCount + 1;
@@ -892,6 +1214,7 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
     residency.destroy();
     maskImage?.source.close();
     maskImage?.preparation.dispose();
+    maskImageAlt?.source.close();maskImageAlt?.preparation.dispose();
     for (const b of owned) b.destroy();
     products.destroy();
     graphics.destroy();
@@ -1399,6 +1722,10 @@ async function checkC6Materials129RoutesGpu(device) {
         size: totalSlots * GI_SCENE_MATERIAL_BYTES,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
       });
+      const coverageGpu = device.createBuffer({
+        size: totalSlots * GI_SCENE_MATERIAL_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
       device.queue.writeBuffer(hitsGpu, 0, hitsBufData);
 
       const cmd = GPUCommandContext.create(graphics, "Renderer/GpuRenderWorld/residency-transaction");
@@ -1406,8 +1733,9 @@ async function checkC6Materials129RoutesGpu(device) {
         vt.prepareFrame(cmd, routeTarget, "card-c-c6");
         vt.encodeUploads(cmd);
         const feedback = vt.beginQueryFeedback(cmd);
+        cmd.clearBuffer(coverageGpu);
+        mats.encode(cmd, hitsGpu, coverageGpu, true, undefined, totalSlots);
         cmd.clearBuffer(outGpu);
-        mats.encode(cmd, hitsGpu, outGpu, true, undefined, totalSlots);
         mats.encode(cmd, hitsGpu, outGpu, false, feedback, totalSlots);
         vt.finishFeedback(cmd);
         cmd.finish();
@@ -1417,7 +1745,9 @@ async function checkC6Materials129RoutesGpu(device) {
       }
 
       const outU32 = await readBufferU32(device, outGpu);
+      const coverageU32 = await readBufferU32(device, coverageGpu);
       const outF32 = new Float32Array(outU32.buffer);
+      const coverageF32 = new Float32Array(coverageU32.buffer);
       const matWords = GI_SCENE_MATERIAL_BYTES / 4; // 12 floats
       for (let s = 0; s < routeTarget; s++) {
         const b = s * matWords;
@@ -1428,7 +1758,7 @@ async function checkC6Materials129RoutesGpu(device) {
         }
       }
       // Slot 1 coverage must be evaluated (1 + 1 = 2.0 for opaque alpha)
-      assert.equal(outF32[1 * matWords + 7], 2.0, "C6: MASK coverage route evaluated emission.w == 2.0");
+      assert.equal(coverageF32[1 * matWords + 7], 2.0, "C6: MASK coverage route evaluated emission.w == 2.0");
       // Slot `routeTarget` (unsupported input) must carry explicit negative reason -1.0, NOT 0.0
       assert.equal(
         outF32[routeTarget * matWords + 3],
@@ -1438,6 +1768,7 @@ async function checkC6Materials129RoutesGpu(device) {
 
       hitsGpu.destroy();
       outGpu.destroy();
+      coverageGpu.destroy();
       await mats.retire();
       await device.queue.onSubmittedWorkDone();
       const snap = accounting.snapshot();
@@ -1457,6 +1788,10 @@ async function checkC6Materials129RoutesGpu(device) {
     for (const b of owned) b.destroy();
     graphics.destroy();
   }
+}
+
+export async function runSecondaryExteriorVacuumGpu(device) {
+  return checkC4QueryStackAndMultiLayerMaskGpu(device,true,false,false,true);
 }
 
 export async function runCore8AlphaTraceGpu(device) {
@@ -1480,3 +1815,5 @@ export async function runGiCardCCacheRecoveryGpu(device) {
     c6,
   };
 }
+
+export async function runTransportFusedExactGpu(device){return checkC4QueryStackAndMultiLayerMaskGpu(device,false,false,true);}

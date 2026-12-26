@@ -75,7 +75,7 @@ fn vsm_world_vertex(meshlet: u32, vertex: u32) -> vec3f {
       select(vec4f(1.0), resident_color(cluster, vertex), has_vc),
       wind_bits,
       false
-    ) * wpo_w;
+    );
   }`
       : ""
   }
@@ -750,7 +750,7 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
         select(vec4f(1.0), resident_color(cluster, v), has_vc),
         wg_wind_bits,
         false
-      ) * wg_wpo_w;
+      );
     }`
         : ""
     }

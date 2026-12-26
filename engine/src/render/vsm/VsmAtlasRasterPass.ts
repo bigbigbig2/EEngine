@@ -380,6 +380,7 @@ export class VsmAtlasRasterPass {
           native.input.bounds !== resolved.get(data.meshletBounds) ||
           native.input.publication !== scene.publication ||
           native.input.geometry.residentClusters !== geometry.residentClusters ||
+          native.input.windOwner !== execution.globalWindOwner ||
           native.input.geometry.instances !== geometry.instances ||
           native.input.geometry.sourceInstances !== geometry.sourceInstances ||
           native.input.geometry.banks.length !== geometry.banks.length ||
@@ -405,6 +406,7 @@ export class VsmAtlasRasterPass {
             pageCapacity,
             maxBytes: VSM_DIRECTIONAL_RASTER_MAX_BYTES,
             mode,
+            windOwner: execution.globalWindOwner,
             ...(this.swOmmBuffer !== null ? { swOmmBuffer: this.swOmmBuffer } : {})
           },
           previous ?? undefined

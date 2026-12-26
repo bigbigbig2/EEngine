@@ -1,5 +1,7 @@
 import { RAY_MATERIAL_INPUT } from "../native/native_ray_material_context.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
+import { AUTHORED_HEIGHT_BUMP_WGSL } from "../authored_height_bump.js";
+import { giProgramNeedsSourceHeight } from "./gi_source_height_context.js";
 import { nativeCoverageEvaluationWgsl } from "../native/native_coverage.js";
 import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "../virtual_texture.js";
 
@@ -34,10 +36,28 @@ fn gi_hit_footprint(edge0: vec3f, edge1: vec3f, rayDirection: vec3f, radius: f32
   }
   return GiHitFootprint(true, clamp(footprint, vec4f(-8.0), vec4f(8.0)));
 }
+
+// Intrinsic actual triangle tangent Jacobian, not a displaced UV sample.
+fn gi_hit_point_jacobian(edge0:vec3f,edge1:vec3f)->GiHitFootprint{
+ var bad:GiHitFootprint;
+ let area=cross(edge0,edge1);let a2=dot(area,area);
+ if !(a2>1.0e-20&&a2<1.0e20){return bad;}
+ let n=area*inverseSqrt(a2);
+ let t=normalize(select(edge1,edge0,dot(edge0,edge0)>=dot(edge1,edge1)));
+ let b=cross(n,t);
+ let g0=cross(edge1,area)/a2;let g1=cross(area,edge0)/a2;
+ let jac=vec4f(dot(g0,t),dot(g1,t),dot(g0,b),dot(g1,b));
+ if !all(abs(jac)<=vec4f(1.0e20)){return bad;}
+ return GiHitFootprint(true,jac);
+}
 `;
 
 export function giHitMaterialWgsl(program: NativeMaterialProgram, coverage: boolean): string {
   const count = Math.max(1, program.inputCount);
+  const height = !coverage && giProgramNeedsSourceHeight(program);
+  const normal=(lobe:string)=>program.outputs["_eeClosure"+lobe+"Height"]===undefined ? "baseNormal" :
+    `ee_authored_height_normal(baseNormal, context.attributes.geometric.xyz, context.attributes.normal.xyz, ${vector("_eeClosure"+lobe+"Height","vec3f(0.0)")},
+      ${scalar("_eeClosure"+lobe+"Strength","0.0")}, ${scalar("_eeClosure"+lobe+"Distance","0.0")}${program.outputs._eeClosureObjectDisplacement!==undefined?" * context.attributes.geometric.w, 0.1":", 1.0"})`;
   const scalar = (name: string, fallback: string): string => {
     const id = program.outputs[name]?.[0];
     return id === undefined ? fallback : `values[${id}u]`;
@@ -49,6 +69,7 @@ export function giHitMaterialWgsl(program: NativeMaterialProgram, coverage: bool
   return /* wgsl */ `
 ${program.virtualTextures ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
 ${program.source}
+${height ? AUTHORED_HEIGHT_BUMP_WGSL : ""}
 ${coverage ? nativeCoverageEvaluationWgsl(program) : ""}
 struct GiHitMaterial {
   diffuse: vec3f,
@@ -80,7 +101,7 @@ fn gi_hit_coverage(base: u32, inputs: NativeMaterialInputs) -> u32 {
   }
   return u32(clamp(alpha, 0.0, 1.0) >= cutoff);
 }` : /* wgsl */ `
-fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
+fn gi_hit_material(base: u32, inputs: NativeMaterialInputs${height ? ", baseNormal:vec3f, context:GiSceneHit" : ""}) -> GiHitMaterial {
   let values = native_material_evaluate(base, inputs);
   ${program.terminalAuthoredSky && program.outputs.emissive !== undefined ? `
   // Bit31 identifies terminal authored Le. Bit30 makes this a finite normal
@@ -92,11 +113,15 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   let independentRoughness = ${scalar("_eeClosureRoughness","0.0")};
   let independentKind = u32(${scalar("_eeClosureDistribution","0.0")});
   let specWord = pack4x8unorm(vec4f(sqrt(max(independentGlossy,vec3f(0.0))),sqrt(max(independentRoughness,0.0))));
-  // Private packedCoat high byte neutral for physical coats. Bit26 records
-  // the separately unresolved world/secondary height normal (R6).
-  let sourceWord = (independentKind | ${program.outputs.normalTS ? "4u" : "0u"}) << 24u;
-  let pendingNormal = select(vec3f(0.0,0.0,1.0),${vector("normalTS","vec3f(0.0,0.0,1.0)")},${scalar("normalTSValidity","1.0")} > 0.5);
-  return GiHitMaterial(independentDiffuse, vec3f(0.0), pendingNormal, bitcast<f32>(specWord), bitcast<f32>(sourceWord));
+  // Independent source closure has zero emission. Qualified height profile
+  // reuses those channels for the uncorrected glossy world normal (bit27).
+  // The directional consumer applies actual geometric/outgoing correction.
+  // True source Lambert qualification needs authored unquantized zero
+  // glossy coefficient; ordinary StandardMaterial has F90 even at F0=0.
+  let sourceLambert = ${height ? "false" : "all(independentGlossy==vec3f(0.0))"};
+  let sourceWord = (independentKind | ${height ? "8u" : "0u"} | select(0u,16u,sourceLambert)) << 24u;
+  ${height ? `return GiHitMaterial(independentDiffuse, ${normal("Glossy")}, ${normal("Diffuse")}, bitcast<f32>(specWord), bitcast<f32>(sourceWord));` :
+  `return GiHitMaterial(independentDiffuse, vec3f(0.0), vec3f(0.0,0.0,1.0), bitcast<f32>(specWord), bitcast<f32>(sourceWord));`}
   ` : `
 
   let color = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
@@ -131,12 +156,14 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs) -> GiHitMaterial {
   );
   // Floorless sqrt encoding matching deferred RT1 codec: preserves un-smeared OpenPBR base lobe (f0Base, r_b')
   // and packs independent clearcoat (coatFactor, sqrt(coatRoughness), normalized coatIor) into emission.w (0 B extra VRAM).
-  let specWord = pack4x8unorm(vec4f(sqrt(f0Base), sqrt(roughness)));
+  let fractionalF90=mix(specWeight,1.0,metallic);
+  let disabledBase=specWeight==0.0&&metallic==0.0&&clamp(${scalar("thinFilmWeight","0.0")},0.0,1.0)==0.0;
+  let specWord = pack4x8unorm(vec4f(sqrt(f0Base), select(max(1.0/255.0,sqrt(roughness)),0.0,disabledBase&&coat==0.0)));
   let coatWord = select(
     0u,
     pack4x8unorm(vec4f(coat, sqrt(coatR), clamp((coatIor - 1.0) * (1.0 / 1.5), 0.0, 1.0), 0.0)),
     coat > 0.0
-  );
+  ) | select(0u,0x40000000u,fractionalF90>0.0&&fractionalF90<1.0) | select(0u,0x20000000u,disabledBase&&coat==0.0) | select(0u,0x10000000u,disabledBase&&coat==0.0&&clamp(${scalar("diffuseRoughness","0.0")},0.0,1.0)==0.0);
   let baseDiff = color * (1.0 - metallic);
   let coatEAvg = (coatIor - 1.0) / (4.08567 + 1.00071 * coatIor);
   let k0 = clamp(1.0 - (1.0 - coatEAvg) / (coatIor * coatIor), 0.0, 0.99);

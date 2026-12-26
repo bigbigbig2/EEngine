@@ -21,33 +21,20 @@ import { VSM_PAGE_FLAGS } from "../../.test-dist/render/vsm/VsmPageState.js";
 const WIND_FLAGS = GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.WindAnimated;
 const STATIC_FLAGS = GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow;
 
-test("vsmWpoWeightCpu is strictly 0 for static casters, disabled WPO, and distances >= D_wpo", () => {
-  assert.equal(vsmWpoWeightCpu([0, 0, 0], STATIC_FLAGS, [0, 0, 0], 35, 1.5), 0);
+test("vsmWpoWeightCpu is strictly 0 for static casters or inactive frozen deformation", () => {
+  assert.equal(vsmWpoWeightCpu([0, 0, 0], STATIC_FLAGS, [0, 0, 0], 1, 1.5), 0);
   assert.equal(vsmWpoWeightCpu([0, 0, 0], WIND_FLAGS, [0, 0, 0], 0, 1.5), 0);
-  assert.equal(vsmWpoWeightCpu([0, 0, 0], WIND_FLAGS, [0, 0, 0], 35, 0), 0);
-  assert.equal(vsmWpoWeightCpu([35, 0, 0], WIND_FLAGS, [0, 0, 0], 35, 1.5), 0);
-  assert.equal(vsmWpoWeightCpu([35.001, 0, 0], WIND_FLAGS, [0, 0, 0], 35, 1.5), 0);
-  assert.equal(vsmWpoWeightCpu([100, 0, 0], WIND_FLAGS, [0, 0, 0], 35, 1.5), 0);
-  assert.equal(vsmWpoWeightCpu([NaN, 0, 0], WIND_FLAGS, [0, 0, 0], 35, 1.5), 0);
-  assert.equal(vsmWpoWeightCpu([Infinity, 0, 0], WIND_FLAGS, [0, 0, 0], 35, 1.5), 0);
+  assert.equal(vsmWpoWeightCpu([0, 0, 0], WIND_FLAGS, [0, 0, 0], 1, 0), 0);
 });
 
-test("vsmWpoWeightCpu holds 1.0 inside inner radius and fades monotonically across [0.8*D, D]", () => {
-  const D = 40;
-  const fade = VSM_WPO_FADE_RATIO; // 0.2 -> fadeStart = 32
-  assert.equal(vsmWpoWeightCpu([0, 0, 0], WIND_FLAGS, [0, 0, 0], D, 1.5, fade), 1);
-  assert.equal(vsmWpoWeightCpu([31.99, 0, 0], WIND_FLAGS, [0, 0, 0], D, 1.5, fade), 1);
-  assert.equal(vsmWpoWeightCpu([32, 0, 0], WIND_FLAGS, [0, 0, 0], D, 1.5, fade), 1);
-  const mid = vsmWpoWeightCpu([36, 0, 0], WIND_FLAGS, [0, 0, 0], D, 1.5, fade);
-  assert.ok(Math.abs(mid - 0.5) < 1e-6, `Expected midpoint weight 0.5, got ${mid}`);
-  let prev = 1.0;
-  for (let d = 32.5; d <= 40.0; d += 0.5) {
-    const w = vsmWpoWeightCpu([d, 0, 0], WIND_FLAGS, [0, 0, 0], D, 1.5, fade);
-    assert.ok(w <= prev + 1e-12, `Weight must decrease monotonically at d=${d}: ${w} > ${prev}`);
-    assert.ok(w >= 0 && w <= 1, `Weight out of [0,1] at d=${d}: ${w}`);
-    prev = w;
+test("active shadow casters preserve full WPO across the retired distance boundary and camera motion", () => {
+  for (const d of [0, 28, 31.99, 35, 35.001, 100, 512, 10000]) {
+    for (const origin of [[0, 0, 0], [1000, 3, -500]]) {
+      for (const marker of [1, 35, 512]) {
+        assert.equal(vsmWpoWeightCpu([d, 0, 0], WIND_FLAGS, origin, marker, 1.5), 1);
+      }
+    }
   }
-  assert.equal(prev, 0);
 });
 
 test("resolveVsmWpoOriginCpu enforces 1m deadzone hysteresis against micro-jitter", () => {

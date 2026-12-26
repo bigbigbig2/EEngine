@@ -56,7 +56,9 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Exact authenticated authored-source placement, only on original unmoved product row. */
   AuthoredEmitterPlacement: 1 << 25,
   /** Qualified authored source uses actual local 3D position in its world material graph. */
-  AuthoredSourceObjectPosition:1<<26
+  AuthoredSourceObjectPosition:1<<26,
+  /** Qualified independent source closure requires actual hit footprint context. */
+  AuthoredSourceHeight:1<<27
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -69,6 +71,7 @@ export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
   GPU_INSTANCE_FLAGS.NoSurfaceWeather |
   GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow |
   GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition |
+  GPU_INSTANCE_FLAGS.AuthoredSourceHeight |
   GPU_INSTANCE_SHADING_BIN_MASK;
 
 /** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */

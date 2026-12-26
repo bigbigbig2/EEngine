@@ -1,3 +1,4 @@
+import { giMissingLeafFeedbackWgsl } from "../gi/gi_missing_leaf_feedback.js";
 /**
  * M5 Per-Object Arbitrary-Triangle-Mesh Refractive Caustics (Directional Sun + Punctual Spot/Point)
  * (`Caustics/RefractivePhotonSplat`, Scope 384 + `Caustics/BilateralResolve`, Scope 385).
@@ -580,9 +581,9 @@ const CAUSTICS_JACOBIAN_AND_SPLAT_WGSL = /* wgsl */ `
   }
 `;
 
-export function refractiveCausticsSplatWgsl(): string {
+export function refractiveCausticsSplatWgsl(withWpo = false, partial = false): string {
   return /* wgsl */ `
-${giCwbvh8RefractTraceCore8InlineWgsl(32, 1, 5)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(32, 1, 5, false, withWpo), partial)}
 ${GI_COMPACT_HIT_WGSL}
 ${CAUSTICS_PARAMS_STRUCT_WGSL}
 
@@ -967,9 +968,9 @@ ${CAUSTICS_JACOBIAN_AND_SPLAT_WGSL}
  * Preserves emission index, deterministic disk stratification, spectral channel, medium, and throughput
  * across arbitrary Native coverage waves. WebGPU Core compliant (`4 + 4 = 8 <= 8` storage buffers).
  */
-export function refractiveCausticsTraceAlphaWgsl(): string {
+export function refractiveCausticsTraceAlphaWgsl(withWpo = false, partial = false): string {
   return /* wgsl */ `
-${giCwbvh8RefractTraceCore8InlineWgsl(CAUSTICS_ALPHA_WORKGROUP, 1, 5, true)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(CAUSTICS_ALPHA_WORKGROUP, 1, 5, true, withWpo), partial)}
 ${GI_COMPACT_HIT_WGSL}
 ${CAUSTICS_PARAMS_STRUCT_WGSL}
 ${CAUSTICS_ALPHA_ABI_WGSL}
@@ -1192,6 +1193,11 @@ fn main(
       }
     }
 
+    ${partial ? /* wgsl */ `
+    if compact_hit.y == GI_COMPACT_UNRESOLVED {
+      caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0,0.0,0.0,-1.0), vec4u(0u));
+      return;
+    }` : ""}
     if (phase == 0u) {
       if (compact_hit.y != GI_COMPACT_ESCAPED) {
         alive = false;

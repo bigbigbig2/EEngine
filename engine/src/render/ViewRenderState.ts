@@ -5,6 +5,7 @@ import { PrecipitationPass } from "./environment/PrecipitationPass.js";
 import { LightningBoltPass } from "./environment/LightningBoltPass.js";
 import { CloudView } from "./environment/CloudView.js";
 import { NativeTransparency } from "./surface/NativeTransparency.js";
+import { SecondaryTransport } from "./gi/SecondaryTransport.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
 import { SharedShadowVolumePass } from "./lighting/SharedShadowVolumePass.js";
@@ -66,6 +67,8 @@ export class ViewRenderState {
   readonly nativeTaa: NativeTaaRuntime;
   readonly surface: NativeSurface;
   readonly transparency: NativeTransparency;
+  /** One lazy per-View world transport owner, reused by sequential optical products. */
+  readonly secondaryTransport: SecondaryTransport;
   clouds: CloudView;
   fog: FogView;
   atmosphereView: AtmosphereView;
@@ -144,7 +147,8 @@ export class ViewRenderState {
     );
     this.nativeTaa = new NativeTaaRuntime(device, graphics.resource_accounting, programs?.nativeTaa);
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
-    this.transparency = new NativeTransparency(graphics);
+    this.secondaryTransport = new SecondaryTransport(graphics);
+    this.transparency = new NativeTransparency(graphics,this.secondaryTransport);
     this.clouds = new CloudView(device, graphics.resource_accounting);
     this.fog = new FogView(device, graphics.resource_accounting);
     this.atmosphereView = new AtmosphereView(device, graphics.resource_accounting);
@@ -214,6 +218,7 @@ export class ViewRenderState {
     this.seed.destroy();
     this.surface.destroy();
     this.transparency.destroy();
+    this.secondaryTransport.retire();
     this.clouds.destroy();
     this.fog.destroy();
     this.atmosphereView.destroy();

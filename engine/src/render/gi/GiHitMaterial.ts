@@ -1,3 +1,4 @@
+import { AUTHORED_DELTA_GLASS_OUTPUT, AUTHORED_HEIGHT_OUTPUTS } from "../../material/InternalAuthoredHeightMaterial.js";
 import { AUTHORED_SKY_INPUT } from "../../material/InternalAuthoredDirectionalSky.js";
 import {
   createNativeCoverageBindings,
@@ -6,7 +7,7 @@ import {
   type NativeMaterialBindings,
   type NativeMaterialBindingSource,
 } from "../../gpu/NativeMaterialBindings.js";
-import { selectAppearanceProductProgram, type CompiledAppearanceGraph } from "../../material/AppearanceGraphCompiler.js";
+import { appearanceFieldEquals, selectAppearanceProductProgram, type CompiledAppearanceGraph } from "../../material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../shaders/native/native_material.js";
 import { GI_HIT_INPUTS } from "../../shaders/gi/gi_hit_material.js";
 
@@ -74,7 +75,11 @@ export type GiResolvedHitMaterialBindings =
 
 export function giResolveHitMaterialBindings(
   source: Omit<NativeMaterialBindingSource, "program" | "alphaMaxLod" | "visibility" | "sharedTextureAbi" | "physicalProfile">,
-  masked: boolean
+  masked: boolean,
+  secondaryExact = false,
+  secondaryUnlit = false,
+  secondaryParameter?: (name:string,channel:number)=>number|undefined,
+  secondaryDielectric=false
 ): GiResolvedHitMaterialBindings {
   const baseNames = ["baseColor", "metallic", "emissive", "normalTS", "normalTSValidity"];
   const specNames = [...baseNames, "roughness", "ior", "specularWeight", "specularColor", "coatWeight", "coatRoughness", "coatIor", "coatDarkening", "coatTint"];
@@ -86,15 +91,43 @@ export function giResolveHitMaterialBindings(
       })
     );
   const independent = source.graph.outputs._eeClosureDistribution !== undefined;
-  const independentHeightPending = source.graph.outputs._eeClosureDiffuseHeight !== undefined ||
-    source.graph.outputs._eeClosureGlossyHeight !== undefined;
   const independentRoots = ["_eeClosureDiffuse","_eeClosureGlossy","_eeClosureRoughness","_eeClosureDistribution",
-    ...(independentHeightPending ? ["normalTS","normalTSValidity"] : [])];
-  const specGraph = selectAppearanceProductProgram(source.graph, pickRoots(independent ? independentRoots : specNames));
-  // A source closure is not interchangeable with the old Principled fallback.
-  // World/secondary source-height differentials stay separately unresolved
-  // for R6; only the existing explicitly pending normal product is retained.
-  const graph = independent || supportsHitInputs(specGraph)
+    "_eeClosureDiffuseHeight","_eeClosureDiffuseStrength","_eeClosureDiffuseDistance",
+    "_eeClosureGlossyHeight","_eeClosureGlossyStrength","_eeClosureGlossyDistance","_eeClosureObjectDisplacement"];
+  // The optional exact secondary evaluator needs the actual lobe fields and
+  // all support/neutrality gates. Unknown output families cannot silently
+  // fall out of its projection. The legacy profile remains unchanged.
+  const secondaryNames=[...specNames,"occlusion","diffuseRoughness","f82Tint",
+    "coatNormalTS","coatNormalTSValidity","thinFilmWeight","thinFilmThicknessNm","thinFilmIor",
+    "fuzzWeight","fuzzRoughness","fuzzColor","anisotropyStrength","anisotropyRotation",
+    "translucencyColor","translucencyWeight","subsurfacePower","subsurfaceThickness","transmission"];
+  // Inactive extra closure subfields are not optical work. Retain each
+  // actual weight/neutrality gate; positive unsupported lobe stays unknown
+  // without sampling irrelevant coat/fuzz/film subfields.
+  // Freeze feature admission against actual immutable publication parameters.
+  // Any value edit that changes this exact evaluator changes query revision.
+  const frozenParameter=secondaryParameter??(()=>undefined); // absent callback means actual program defaults
+  const secondaryCoat=secondaryExact&&!appearanceFieldEquals(source.graph,"coatWeight",[0],frozenParameter);
+  const secondaryAniso=secondaryExact&&!appearanceFieldEquals(source.graph,"anisotropyStrength",[0],frozenParameter);
+  const secondaryF82=secondaryExact&&!appearanceFieldEquals(source.graph,"f82Tint",[1,1,1],frozenParameter);
+  const secondaryExtended=secondaryCoat||secondaryAniso||secondaryF82||secondaryDielectric;
+  const secondaryRoots=[...baseNames,"roughness","ior","specularWeight","specularColor",
+    "occlusion","diffuseRoughness","f82Tint","coatWeight","thinFilmWeight",
+    "fuzzWeight","anisotropyStrength","translucencyWeight","transmission",
+    ...(secondaryCoat?["coatRoughness","coatNormalTS","coatNormalTSValidity","coatIor","coatDarkening","coatTint"]:[]),
+    ...(secondaryAniso?["anisotropyRotation"]:[]),
+    ...(secondaryDielectric?["alpha",AUTHORED_DELTA_GLASS_OUTPUT,...AUTHORED_HEIGHT_OUTPUTS]:[])];
+  const terminal=giIsTerminalAuthoredSky(source.graph);
+  if(secondaryExact&&!independent&&!terminal&&!secondaryUnlit){
+    const known=new Set([...secondaryNames,"alpha",...(secondaryDielectric?[AUTHORED_DELTA_GLASS_OUTPUT,...AUTHORED_HEIGHT_OUTPUTS]:[])]);
+    const unsupported=Object.keys(source.graph.outputs).filter(n=>!known.has(n));
+    if(unsupported.length)return {ok:false,reason:"unsupportedInput",unsupportedInputs:unsupported.map(n=>"secondaryOutput:"+n)};
+  }
+  const specGraph = selectAppearanceProductProgram(source.graph,
+    pickRoots(secondaryExact&&secondaryUnlit?["baseColor"]:independent ? independentRoots : secondaryExact&&!terminal ? secondaryRoots : specNames));
+  // Never substitute a legacy normal for an authenticated source closure.
+  // Height variants require an actual frozen source footprint at evaluation.
+  const graph = secondaryExact || independent || supportsHitInputs(specGraph)
     ? specGraph
     : selectAppearanceProductProgram(source.graph, pickRoots(baseNames));
   const coverageGraph = masked ? nativeMaterialCoverageProgram(source.graph) : null;
@@ -108,13 +141,38 @@ export function giResolveHitMaterialBindings(
       unsupportedInputs: combined,
     };
   }
-  const lowered=lowerNativeMaterial(graph);
-  const program=giIsTerminalAuthoredSky(source.graph) && lowered.outputs.emissive
-    ? Object.freeze({...lowered, key:`${lowered.key}/terminal-authored-sky`, terminalAuthoredSky:true})
-    : lowered;
+  const pointHeight=secondaryExact&&(graph.outputs._eeAuthoredHeight!==undefined||graph.outputs._eeClosureDiffuseHeight!==undefined||graph.outputs._eeClosureGlossyHeight!==undefined);
+  const lowered = lowerNativeMaterial(graph,pointHeight);
+  if(secondaryExact&&!lowered.outputs._eeAuthoredHeight&&!lowered.outputs._eeClosureDiffuseHeight&&!lowered.outputs._eeClosureGlossyHeight) {
+    const unsupported=lowered.inputs.filter((input,i)=>
+      (input.name==="vertexColor"||input.name==="_eeSourceObjectPosition")&&(lowered.inputPointCounts[i]??1)>1);
+    if(unsupported.length)return {ok:false,reason:"unsupportedInput",unsupportedInputs:unsupported.map(i=>"secondaryFootprint:"+i.name)};
+  }
+  // Binding validates the exact canonical unbound graph identity, including
+  // its evaluator and resource routes. Terminal Le is a hit-consumer
+  // specialization, not a different material evaluator or binding graph.
+  const bound = createNativeMaterialBindings({ ...source, graph, program: lowered });
+  const material = terminal && lowered.outputs.emissive
+    ? Object.freeze({
+        ...bound,
+        program: Object.freeze({
+          ...bound.program,
+          key: `${bound.program.key}/terminal-authored-sky`,
+          terminalAuthoredSky: true,
+        }),
+      })
+    : secondaryExact&&secondaryUnlit&&lowered.outputs.baseColor ? Object.freeze({
+        ...bound,program:Object.freeze({...bound.program,key:`${bound.program.key}/secondary-terminal-unlit`,secondaryTerminalUnlit:true})
+      })
+    : secondaryDielectric&&!independent ? Object.freeze({
+        ...bound,program:Object.freeze({...bound.program,key:`${bound.program.key}/secondary-dielectric`,secondaryExtended:true,secondaryDielectric:true})
+      })
+    : secondaryExtended&&!independent ? Object.freeze({
+        ...bound,program:Object.freeze({...bound.program,key:`${bound.program.key}/secondary-extended`,secondaryExtended:true})
+      }) : bound;
   return {
     ok: true,
-    material: createNativeMaterialBindings({ ...source, graph, program }),
+    material,
     coverage: coverageGraph === null ? null : createNativeCoverageBindings({
       ...source,
       program: lowerNativeMaterial(source.graph),

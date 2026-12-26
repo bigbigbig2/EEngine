@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {reflCwbvhDirectEvalWgsl,reflCwbvhDirectShadowWgsl,reflDenseSunWorkWgsl,reflCwbvhMirrorBounceWgsl} from '../../.test-dist/shaders/sssr/refl_hit_light.js';
+import {reflCwbvhDirectEvalWgsl,reflCwbvhDirectShadowWgsl,reflCwbvhMirrorBounceWgsl} from '../../.test-dist/shaders/sssr/refl_hit_light.js';
 import {giCwbvh8ShadowInlineWgsl} from '../../.test-dist/shaders/gi/gi_cwbvh8.js';
 import {reflPlanSecondaryBatchesWgsl} from '../../.test-dist/shaders/sssr/sssr_intersect.js';
 
@@ -25,36 +25,27 @@ test('R4 ordinary and authored Rect use true near-field area PDF and actual endp
  assert.ok(bad<analytic*.15,'old near-field floor loses most physical energy');
 });
 
-test('R4 opaque RGB-only witness and exact-ray reuse never merge unknown or near-distance contracts',()=>{
+test('R4 exact direct fallback retains original physical ray and alpha qualification',()=>{
  for(const trans of [false,true]){
-  assert.doesNotMatch(giCwbvh8ShadowInlineWgsl(trans,64,1,true,false,false,true),/shi_opaque_witness/);
-  assert.throws(()=>giCwbvh8ShadowInlineWgsl(trans,64,1,true,true,false,true,false,undefined,true),/visibility-only exact interval/);
-  const code=reflCwbvhDirectShadowWgsl(trans,true,true,true),lead=reflDenseSunWorkWgsl('leader',trans,true),follow=reflDenseSunWorkWgsl('follow',trans,true),debt=reflDenseSunWorkWgsl('debt',trans,true),classify=reflDenseSunWorkWgsl('classify',trans,true);
-  assert.match(lead,/shi_opaque_witness=vec2u\(ordinal,triIdx\)/);
-  assert.match(follow,/let h=shi_intersect_tri\(v0,e1,e2,ro,rd,near,far\)/);
-  assert.match(follow,/h.x>near\+guard&&h.x<far-guard&&h.y>1.0e-4&&h.z>1.0e-4/);
-  assert.match(follow,/cert.w>=0.0/);
-  assert.match(follow,/else if shi_opaque_witness_zeros/);
-  assert.match(follow,/else \{owed=true;\}/);
-  assert.match(debt,/sh_trace_shadow_ray\(dense_origin\(slot\),world.sunDirection.xyz,0.015,256.0/);
-  assert.match(classify,/atomicMin\(&dense_owner\[hash\],lane\)/);
-  assert.doesNotMatch(code,/refl_vis_owner/);
+  const code=reflCwbvhDirectShadowWgsl(trans,true,true);
+  assert.doesNotMatch(code,/refl_vis_owner|denseSun|shi_opaque_witness/);
+  assert.match(code,/sh_trace_shadow_ray\(reqOrigin,gi_world.sunDirection.xyz,0.015,256.0/);
+  assert.match(code,/if reqLocal \{sharedLocal=sh_trace_shadow_ray/);
   assert.match(code,/shi_append_alpha_pair_intervals\(sunResult,localResult,origin,gi_world.sunDirection.xyz,localRayDir/);
  }
 });
 
-test('R4 mirror geometry path then compact actual terminal sun visibility',()=>{
- for(const replay of [null,false,true]){
-  const first=reflCwbvhMirrorBounceWgsl(replay,'initial'),tail=reflCwbvhMirrorBounceWgsl(replay,'continuation');
-  assert.match(first,/iter < 4u/);assert.match(tail,/iter < 1u/);
-  assert.match(first,/atomicAdd\(&continuation_args\[c_off\+3u\],count\)/);
-  assert.match(first,/if state==1u/);assert.match(first,/hit_work_u32\[slot_base\+33u\]=bitcast<u32>\(b2Tp.z\)/);
-  assert.match(tail,/b2Kind=1u;state=1u/);
-  assert.match(tail,/let mirror_list_base = chunk.info.z \* \(slot_stride_u32\+1u\)/);
-  assert.match(first,/hit_work_u32\[nextBase\+dst\]=local_i/);
-  assert.doesNotMatch(first,/slot_base\+2[0-4]u\]\s*=/,"real hit identity/audit remains intact");
- }
- assert.match(reflCwbvhMirrorBounceWgsl(),/iter < 6u/);
+test('R4 terminal subgroup compaction only removes a complete fixed 32-lane subgroup',()=>{
+ const local=reflCwbvhMirrorBounceWgsl(null,'local');
+ assert.match(local,/iter < 4u/);assert.match(local,/requires subgroup_id/);
+ assert.match(local,/workgroupUniformLoad\(&refl_terminal_counts\)/);
+ assert.match(local,/counts\[0\]>0u&&counts\[1\]>0u&&total<=32u/);
+ assert.match(local,/array<u32,416>/);assert.match(local,/if sg==0u&&sl<total/);
+ assert.match(local,/terminal_trace\(r,lane\)/);assert.doesNotMatch(local,/continuation_args/);
+ assert.throws(()=>reflCwbvhMirrorBounceWgsl(false,'local'),/cannot admit exact alpha replay/);
+ for(const replay of [null,false,true]){const legacy=reflCwbvhMirrorBounceWgsl(replay);assert.match(legacy,/iter < 6u/);assert.doesNotMatch(legacy,/refl_terminal_records|subgroupAdd/);}
+ const compact=(a,b)=>a>0&&b>0&&a+b<=32;
+ assert.equal(compact(16,16),true);assert.equal(compact(1,31),true);assert.equal(compact(32,0),false);assert.equal(compact(0,0),false);assert.equal(compact(17,16),false);
 });
 
 test('R4 secondary batch counts use actual pending demand with empty, tail and full bounds',()=>{

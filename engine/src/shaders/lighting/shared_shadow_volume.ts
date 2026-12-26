@@ -1,3 +1,4 @@
+import { giMissingLeafFeedbackWgsl } from "../gi/gi_missing_leaf_feedback.js";
 /**
  * Card H2 (V2-H2-Ultra Pillar 4): Shared `64x36x32` Froxel / Forward-Transparency Shadow Volume.
  *
@@ -281,6 +282,8 @@ export function sharedShadowVolumeWgsl(options: {
   readonly transmissive: boolean;
   readonly alphaMode?: "base"|"append"|"resolve";
   readonly qualifiedStatus?: boolean;
+  readonly withWpo?: boolean;
+  readonly partial?: boolean;
 }): string {
   const { vsm, clouds, cwbvh, transmissive } = options;
   const mode=options.alphaMode??"base";
@@ -307,7 +310,7 @@ ${vsmSamplingWgsl(false, "point")}
 
   const cloudBlock = clouds ? cloudBindingsWgsl(0, 8, true) : "";
 
-  const cwbvhBlock = cwbvh && mode!=="resolve" ? giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false) : "";
+  const cwbvhBlock = cwbvh && mode!=="resolve" ? giMissingLeafFeedbackWgsl(giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false, true, false, undefined, false, false, options.withWpo), options.partial === true) : "";
 
   return /* wgsl */ `
 ${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}

@@ -122,6 +122,7 @@ export interface SparseTileClosurePoolOptions {
   readonly maxStorageBytes?: number;
   /** Independent u8 plane; absent on non-EON publications. */
   readonly hasEon?: boolean;
+  readonly hasF90Tail?:boolean;
   /** True only when a material requires a real extension record, not EON alone. */
   readonly hasSlab1?: boolean;
   /** Optional explicit Slab 1 per-wave ratio override in `(0, 1]` (defaults to `0.125`). */
@@ -141,6 +142,7 @@ export interface SparseTileClosurePoolPlan {
   readonly headerBytes: number;
   readonly eonWordBase: number;
   readonly eonBytes: number;
+  readonly f90TailWordBase:number;
   readonly slab1WordBase: number;
   readonly slab1Cap: number;
   /** Actual observed single-slab demand plus tile slack fit this capacity; Wave 0 may use the full cap. */
@@ -182,6 +184,7 @@ export function planSparseTileClosurePool(
       headerBytes: 0,
       eonWordBase: 0,
       eonBytes: 0,
+      f90TailWordBase:0,
       slab1WordBase: SPARSE_CLOSURE_POOL_META_WORDS,
       slab1Cap: 0,
       fullSlab1Wave0: false,
@@ -208,6 +211,7 @@ export function planSparseTileClosurePool(
   const hasEon = options?.hasEon === true;
   const hasSlab1 = options?.hasSlab1 !== false;
   hasSlab2 = hasSlab1 && hasSlab2;
+  const hasF90Tail=hasSlab1&&options?.hasF90Tail===true;
   // Tile-major compact, padded only to the existent 8x8 coverage. Each word
   // holds four independently written pixels; all bytes reset at frame start.
   const eonWordBase = hasEon ? headersWordBase + headerWords : 0;
@@ -279,6 +283,23 @@ export function planSparseTileClosurePool(
 
   // A constrained allocation may fall short; in that case retain existing
   // tier priorities. Full-screen cap is sufficient even without extra slack.
+  if(hasF90Tail){
+    const available=maxStorageBytes-SPARSE_CLOSURE_POOL_META_BYTES-headerBytes-eonBytes;
+    const required=64*(20+(hasSlab2?16:0));
+    if(available<required)throw new RangeError("Sparse F90 tail minimum wave exceeds storage budget");
+    const cost=20*slab1Cap+16*slab2Cap;
+    if(cost>available){
+      const scale=available/cost;
+      slab1Cap=Math.max(64,Math.floor(slab1Cap*scale/64)*64);
+      slab2Cap=hasSlab2?Math.max(64,Math.floor(slab2Cap*scale/64)*64):0;
+      while(20*slab1Cap+16*slab2Cap>available){
+        if(slab1Cap>=slab2Cap&&slab1Cap>64)slab1Cap-=64;
+        else if(slab2Cap>64)slab2Cap-=64;
+        else if(slab1Cap>64)slab1Cap-=64;
+        else throw new RangeError("Sparse F90 tail capacity");
+      }
+    }
+  }
   const fullSlab1Wave0 = observedSingleSlab && slab1Cap >= observedCap;
 
   // Mathematical worst-case wave bound:
@@ -310,7 +331,8 @@ export function planSparseTileClosurePool(
 
   const slab1WordBase = headersWordBase + headerWords + eonBytes / 4;
   const slab2WordBase = slab1WordBase + slab1Cap * SPARSE_CLOSURE_SLAB_WORDS;
-  const mixedNodesWordBase = slab2WordBase + slab2Cap * SPARSE_CLOSURE_SLAB_WORDS;
+  const f90TailWordBase=hasF90Tail?slab2WordBase+slab2Cap*SPARSE_CLOSURE_SLAB_WORDS:0;
+  const mixedNodesWordBase = slab2WordBase + slab2Cap * SPARSE_CLOSURE_SLAB_WORDS+(hasF90Tail?slab1Cap:0);
   const mixedNodesCap = 0;
   const mixedTilesWordBase = mixedNodesWordBase;
   const mixedTilesCap = tileCount;
@@ -347,6 +369,7 @@ export function planSparseTileClosurePool(
     headerBytes,
     eonWordBase,
     eonBytes,
+    f90TailWordBase,
     slab1WordBase,
     slab1Cap,
     fullSlab1Wave0,
@@ -383,7 +406,7 @@ export function sparseClosurePoolMetaWords(plan: SparseTileClosurePoolPlan): Uin
   words[11] = 0; // total_s2_committed (mirrored from ctrl[17])
   words[12] = 0; // total_waves_executed (mirrored from ctrl[15])
   words[13] = 0; // last_wave_active_tiles (mirrored from ctrl[3])
-  words[14] = 1; // legacy constant y
+  words[14] = plan.f90TailWordBase||1; // optional exact tail, legacy default unchanged
   words[15] = plan.fullSlab1Wave0 ? 2 : 1; // private Wave-0 single-slab capacity mode
   return words;
 }
@@ -575,6 +598,24 @@ fn closure_slab1_canopy_atten(s1: ClosureSlab1Load) -> f32 {
   return f32((s1.slab1.w >> 16u) & 255u) * (1.0 / 255.0);
 }
 
+fn closure_slab1_f90_source(s1:ClosureSlab1Load)->u32{
+  if !s1.valid||(s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_INDEPENDENT}u)!=0u{return 0u;}
+  return (s1.slab1.z>>16u)&255u;
+}
+fn closure_slab1_f90(s1:ClosureSlab1Load,fallback:f32)->f32{
+  let selector=closure_slab1_f90_source(s1);
+  if selector==1u{return bitcast<f32>(s1.slab1.x);}
+  if selector==2u{return bitcast<f32>(s1.slab1.y);}
+  if selector==3u{
+    let base=deferred_closure_pool[3u].z;let h=deferred_closure_pool[s1.header_v4];
+    let index=h.z+closure_popc_before(h.x,h.y,s1.bit);
+    if base>1u&&index<deferred_closure_pool[1u].x{
+      let word=base+index;return bitcast<f32>(deferred_closure_pool[word>>2u][word&3u]);
+    }
+    return -1.0;
+  }
+  return fallback;
+}
 fn closure_slab1_independent_kind(s1: ClosureSlab1Load) -> u32 {
   if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_INDEPENDENT}u) == 0u) { return 0u; }
   return (s1.slab1.z >> 16u) & 255u;
@@ -704,6 +745,11 @@ fn closure_pool_store_v4(i:u32,v:vec4u) {
   let a=i*4u;
   atomicStore(&deferred_closure_pool[a],v.x); atomicStore(&deferred_closure_pool[a+1u],v.y);
   atomicStore(&deferred_closure_pool[a+2u],v.z); atomicStore(&deferred_closure_pool[a+3u],v.w);
+}
+fn closure_pool_store_f90_tail(index:u32,value:u32){
+  if value==0u{return;}
+  let base=atomicLoad(&deferred_closure_pool[14u]);
+  if base>1u&&base+index<arrayLength(&deferred_closure_pool){atomicStore(&deferred_closure_pool[base+index],value);}
 }
 fn closure_pool_write_eon(pixel:vec2u,value:u32) {
   if (value==0u) { return; }
@@ -835,7 +881,8 @@ fn closure_pool_write_prealloc_pixel(
   eff_s2: bool,
   tile_flags: u32,
   slab1: vec4u,
-  slab2: vec4u
+  slab2: vec4u,
+  f90_tail:u32
 ) -> bool {
   let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
   let h0 = closure_pool_load_v4(h_v4);
@@ -854,6 +901,7 @@ fn closure_pool_write_prealloc_pixel(
       let idx1 = h0.z + closure_popc_before(h0.x, h0.y, tile_bit);
       if (idx1 < s1_cap) {
         closure_pool_store_v4(s1_v4_base + idx1, select(slab1, vec4u(0u), is_neutral_clear));
+        if !is_neutral_clear{closure_pool_store_f90_tail(idx1,f90_tail);}
       }
       if (s2_cap != 0u && (h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && closure_mask_has_bit(h1.x, h1.y, tile_bit)) {
         let idx2 = h1.z + closure_popc_before(h1.x, h1.y, tile_bit);
@@ -892,7 +940,8 @@ fn closure_pool_emit_workgroup(
   slab1: vec4u,
   slab2: vec4u,
   eon_value:u32,
-  eon_final_owner:bool
+  eon_final_owner:bool,
+  f90_tail:u32
 ) {
   if (lane == 0u) {
     let m0 = closure_pool_load_v4(0u);
@@ -1051,6 +1100,7 @@ fn closure_pool_emit_workgroup(
       let idx1 = wg_cl_base1 + closure_popc_before(m1_lo, m1_hi, tile_bit);
       if (idx1 < s1_cap) {
         closure_pool_store_v4(s1_v4_base + idx1, slab1);
+        closure_pool_store_f90_tail(idx1,f90_tail);
       }
       if (eff_s2 && wg_cl_ok2 != 0u) {
         let idx2 = wg_cl_base2 + closure_popc_before(m2_lo, m2_hi, tile_bit);
@@ -1079,7 +1129,8 @@ fn closure_pool_emit_workgroup(
     eff_s2,
     tile_flags,
     slab1,
-    slab2
+    slab2,
+    f90_tail
   )) {
     return;
   }
@@ -1118,7 +1169,8 @@ fn closure_pool_write_fragment(
   has_slab2: bool,
   tile_flags: u32,
   slab1: vec4u,
-  slab2: vec4u
+  slab2: vec4u,
+  f90_tail:u32
 ) {
   let meta0 = closure_pool_load_v4(0u);
   let tiles_x = meta0.x;
@@ -1143,6 +1195,7 @@ fn closure_pool_write_fragment(
         let idx1 = h0.z + closure_popc_before(h0.x, h0.y, tile_bit);
         if (idx1 < meta1.x) {
           closure_pool_store_v4((meta0.w >> 2u) + idx1, select(vec4u(0u), slab1, has_slab1));
+          if has_slab1{closure_pool_store_f90_tail(idx1,f90_tail);}
         }
         if (meta1.z != 0u && (h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && closure_mask_has_bit(h1.x, h1.y, tile_bit)) {
           let idx2 = h1.z + closure_popc_before(h1.x, h1.y, tile_bit);

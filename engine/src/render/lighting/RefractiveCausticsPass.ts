@@ -1,3 +1,4 @@
+import { core8WindLayout } from "./Core8GeometryProfile.js";
 /**
  * M5 On-Demand Per-Object Arbitrary-Triangle-Mesh Refractive Caustics Pass
  * (`Caustics/RefractivePhotonSplat`, Scope 384 + `Caustics/BilateralResolve`, Scope 385).
@@ -182,8 +183,8 @@ export class RefractiveCausticsPass {
   private readonly tracked = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private readonly paramsData = new ArrayBuffer(REFRACTIVE_CAUSTICS_PARAMS_BYTES);
 
-  private pipelineState: CausticsPipelines | null = null;
-  private pipelineReady: Promise<void> | null = null;
+  private readonly pipelineStates = new Map<string, CausticsPipelines>();
+  private readonly pipelineReady = new Map<string, Promise<void>>();
   private accumBuf: GPUBuffer | null = null;
   private accumBytes = 0;
   private tileWordsBuf: GPUBuffer | null = null;
@@ -252,7 +253,9 @@ export class RefractiveCausticsPass {
   private ensureAlphaContinuation(
     totalPhotons: number,
     materialsCapacity: number,
-    bankCount: number
+    bankCount: number,
+    withWpo = false,
+    partial = false
   ): RefractiveCausticsAlphaContinuation | null {
     if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 8) {
       return null;
@@ -268,11 +271,12 @@ export class RefractiveCausticsPass {
       this.alphaContinuation.maxPhotons >= totalPhotons &&
       this.alphaContinuation.sliceCapacity <= materialsCapacity &&
       this.alphaContinuation.bankCount === bankCount &&
+      this.alphaContinuation.withWpo === withWpo && this.alphaContinuation.partial === partial &&
       this.alphaContinuation.waveCapacity >= waves
     ) {
       return this.alphaContinuation;
     }
-    const key = `${maxPhotons}/${sliceCapacity}/${waves}/${bankCount}`;
+    const key = `${maxPhotons}/${sliceCapacity}/${waves}/${bankCount}/${withWpo}/${partial}`;
     if (this.alphaContinuationPending !== null && this.alphaContinuationKey === key) {
       return null;
     }
@@ -290,7 +294,7 @@ export class RefractiveCausticsPass {
       waves,
       maxBytes,
       bankCount,
-      this.accounting
+      this.accounting, withWpo, partial
     )
       .then((owner) => {
         if (this.destroyed || this.alphaContinuationKey !== key) {
@@ -477,13 +481,13 @@ export class RefractiveCausticsPass {
     };
   }
 
-  prepare(priority = PipelineCompilationPriority.Normal): Promise<void> {
+  prepare(priority = PipelineCompilationPriority.Normal, withWpo = false, partial = false): Promise<void> {
     if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 7) {
       return Promise.resolve();
     }
-    if (this.pipelineReady !== null) {
-      return this.pipelineReady;
-    }
+    const key = `${withWpo}/${partial}`;
+    const existing = this.pipelineReady.get(key);
+    if (existing !== undefined) return existing;
     const read = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: COMPUTE,
@@ -504,10 +508,11 @@ export class RefractiveCausticsPass {
       label: "RefractiveCaustics/splat g1-core8-cwbvh8",
       entries: [
         read(0),
-        read(1),
+        partial ? { binding: 1, visibility: COMPUTE, buffer: { type: "storage" } } : read(1),
         read(2),
         read(3),
-        { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } }
+        { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } },
+        ...core8WindLayout(withWpo)
       ]
     });
     const resolveLayout = this.device.createBindGroupLayout({
@@ -527,7 +532,7 @@ export class RefractiveCausticsPass {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const splatMod = this.device.createShaderModule({
       label: "RefractiveCaustics/splat",
-      code: refractiveCausticsSplatWgsl()
+      code: refractiveCausticsSplatWgsl(withWpo, partial)
     });
     const resolveMod = this.device.createShaderModule({
       label: "RefractiveCaustics/resolve",
@@ -557,15 +562,16 @@ export class RefractiveCausticsPass {
         dependencies: [splatTracked.jobId]
       }
     );
-    this.pipelineReady = Promise.all([splatTracked.promise, resolveTracked.promise])
+    const ready = Promise.all([splatTracked.promise, resolveTracked.promise])
       .then(([splatPipeline, resolvePipeline]) => {
-        this.pipelineState = { splatG0Layout, splatG1Layout, resolveLayout, splatPipeline, resolvePipeline };
+        this.pipelineStates.set(key, { splatG0Layout, splatG1Layout, resolveLayout, splatPipeline, resolvePipeline });
       })
       .catch((error) => {
-        this.pipelineReady = null;
+        this.pipelineReady.delete(key);
         throw error;
       });
-    return this.pipelineReady;
+    this.pipelineReady.set(key, ready);
+    return ready;
   }
 
   encode(input: RefractiveCausticsEncodeInput): boolean {
@@ -576,8 +582,12 @@ export class RefractiveCausticsPass {
     ) {
       return false;
     }
-    if (this.pipelineState === null) {
-      void this.prepare(PipelineCompilationPriority.Material).catch(() => undefined);
+    const withWpo = input.shadowQuery.hasWindGeometry;
+    const partial = input.shadowQuery.hasMissingSubtrees;
+    if (withWpo && (!input.shadowQuery.wpoAuxiliaryReady || input.shadowQuery.windBindings(input.command) === undefined)) return false;
+    const pipelineState = this.pipelineStates.get(`${withWpo}/${partial}`);
+    if (pipelineState === undefined) {
+      void this.prepare(PipelineCompilationPriority.Material, withWpo, partial).catch(() => undefined);
       return false;
     }
 
@@ -844,7 +854,7 @@ export class RefractiveCausticsPass {
 
     const g1 = input.shadowQuery.encodeInlineCore8ShadowGroup(
       input.command,
-      this.pipelineState.splatG1Layout,
+      pipelineState.splatG1Layout,
       { smoothNormals: true }
     );
     if (g1 === null) {
@@ -889,7 +899,7 @@ export class RefractiveCausticsPass {
     const totalPhotons = finalGridDim * finalGridDim * emitters.length;
     const alphaOwner =
       coverage !== null && coverage.materials.hasCoverage && geometry !== null
-        ? this.ensureAlphaContinuation(totalPhotons, coverage.materials.capacity, geometry.bankCount)
+        ? this.ensureAlphaContinuation(totalPhotons, coverage.materials.capacity, geometry.bankCount, withWpo, partial)
         : null;
     let alphaResult = null;
     if (alphaOwner !== null && coverage !== null) {
@@ -909,6 +919,7 @@ export class RefractiveCausticsPass {
         beginPass: (label) => beginNativeComputePass(input.command.gpu_encoder, 384, { label })
       });
     }
+    if (hasMask && alphaResult === null) return false;
     if (alphaResult !== null) {
       this.alphaTelemetry = {
         active: true,
@@ -928,7 +939,7 @@ export class RefractiveCausticsPass {
         scratchBytes: this.alphaContinuation?.byteLength ?? 0
       };
       const splatG0 = this.bindGroups.create(this.device, {
-        layout: this.pipelineState.splatG0Layout,
+        layout: pipelineState.splatG0Layout,
         entries: [
           { binding: 0, resource: { buffer: paramsBuf } },
           { binding: 1, resource: sceneDepthView },
@@ -941,7 +952,7 @@ export class RefractiveCausticsPass {
       const splatPass = beginNativeComputePass(input.command.gpu_encoder, 384, {
         label: "Caustics/RefractivePhotonSplat"
       });
-      splatPass.setPipeline(this.pipelineState.splatPipeline);
+      splatPass.setPipeline(pipelineState.splatPipeline);
       splatPass.setBindGroup(0, splatG0);
       splatPass.setBindGroup(1, g1);
       splatPass.dispatchWorkgroups(Math.ceil(finalGridDim / 8), Math.ceil(finalGridDim / 4), emitters.length);
@@ -950,7 +961,7 @@ export class RefractiveCausticsPass {
 
     const rt2Tex = input.deferredRt2 ?? fallbackRt2Tex;
     const resolveG0 = this.bindGroups.create(this.device, {
-      layout: this.pipelineState.resolveLayout,
+      layout: pipelineState.resolveLayout,
       entries: [
         { binding: 0, resource: { buffer: paramsBuf } },
         { binding: 1, resource: input.deferredRt0.createView() },
@@ -965,7 +976,7 @@ export class RefractiveCausticsPass {
     const resolvePass = beginNativeComputePass(input.command.gpu_encoder, 385, {
       label: "Caustics/BilateralResolve"
     });
-    resolvePass.setPipeline(this.pipelineState.resolvePipeline);
+    resolvePass.setPipeline(pipelineState.resolvePipeline);
     resolvePass.setBindGroup(0, resolveG0);
     resolvePass.dispatchWorkgroupsIndirect(indirectBuf, 0);
     resolvePass.end();
@@ -976,8 +987,8 @@ export class RefractiveCausticsPass {
   destroy(): void {
     this.destroyed = true;
     this.releaseResources(true);
-    this.pipelineState = null;
-    this.pipelineReady = null;
+    this.pipelineStates.clear();
+    this.pipelineReady.clear();
     this.bindGroups.clear();
   }
 }

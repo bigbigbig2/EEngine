@@ -9,6 +9,7 @@
  * - `QueryContinuationItem` (64 B / 16 u32): preserves `requestId`, `bestT`,
  *   best candidate identity, unvisited traversal interval `[near, min(worldBoxY, bestT)]`,
  *   TLAS bitstack cursor, BLAS node/tri groups, and lossless global spill-stack head.
+ *   Final flags word: low1 inBlas, high31 remaining actual per-instance structural record budget.
  * - `QuerySpillEntry` (8 B / 2 u32): linked stack node `(nodeGroup, prevSpillIdx)`.
  */
 

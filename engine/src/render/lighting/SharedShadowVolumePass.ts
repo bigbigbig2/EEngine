@@ -233,8 +233,8 @@ export class SharedShadowVolumePass {
   }
 
   private pipelineKey(vsm:boolean,clouds:boolean,cwbvh:boolean,transmissive:boolean,
-    mode:"base"|"append"|"resolve"="base",status=this.canQualifyStatus(vsm,cwbvh)):string {
-    return `${Number(vsm)}/${Number(clouds)}/${Number(cwbvh)}/${Number(transmissive)}/${mode}/${Number(status)}`;
+    mode:"base"|"append"|"resolve"="base",status=this.canQualifyStatus(vsm,cwbvh),withWpo=false,partial=false):string {
+    return `${Number(vsm)}/${Number(clouds)}/${Number(cwbvh)}/${Number(transmissive)}/${mode}/${Number(status)}/${Number(cwbvh&&withWpo)}/${Number(cwbvh&&partial)}`;
   }
 
   private ensureStatusReset():PipelineEntry {
@@ -251,7 +251,7 @@ export class SharedShadowVolumePass {
   }
 
   prepare(
-    options: { readonly vsm: boolean; readonly clouds: boolean; readonly cwbvh: boolean; readonly transmissive?: boolean; readonly alphaMode?:"base"|"append"|"resolve" },
+    options: { readonly vsm: boolean; readonly clouds: boolean; readonly cwbvh: boolean; readonly transmissive?: boolean; readonly alphaMode?:"base"|"append"|"resolve"; readonly withWpo?:boolean; readonly partial?:boolean },
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
     if (this.destroyed) {
@@ -261,7 +261,7 @@ export class SharedShadowVolumePass {
     const transmissive = allowCwbvh && options.transmissive === true;
     const mode=options.alphaMode??"base";
     const status=this.canQualifyStatus(options.vsm,allowCwbvh);
-    const key = this.pipelineKey(options.vsm, options.clouds, allowCwbvh, transmissive,mode,status);
+    const key = this.pipelineKey(options.vsm, options.clouds, allowCwbvh, transmissive,mode,status,options.withWpo,options.partial);
     if(status) this.ensureStatusReset();
     const existing = this.pipelines.get(key);
     if (existing !== undefined) {
@@ -314,7 +314,7 @@ export class SharedShadowVolumePass {
           label: `SharedShadowVolume/g1-cwbvh8/${key}`,
           entries: [
             read(0),
-            read(1),
+            options.partial ? {binding:1,visibility:COMPUTE,buffer:{type:"storage"}} : read(1),
             read(2),
             read(3),
             read(4),
@@ -323,7 +323,13 @@ export class SharedShadowVolumePass {
             read(7),
             read(8),
             { binding: 9, visibility: COMPUTE, buffer: { type: "uniform" } },
-            read(10)
+            read(10),
+            ...(options.withWpo ? [
+              {binding:11,visibility:COMPUTE,buffer:{type:"uniform"}},
+              {binding:12,visibility:COMPUTE,buffer:{type:"uniform"}},
+              {binding:13,visibility:COMPUTE,texture:{sampleType:"float"}},
+              {binding:14,visibility:COMPUTE,sampler:{type:"filtering"}}
+            ] as GPUBindGroupLayoutEntry[] : [])
           ]
         })
       );
@@ -332,7 +338,7 @@ export class SharedShadowVolumePass {
       vsm: options.vsm,
       clouds: options.clouds,
       cwbvh: allowCwbvh,
-      transmissive,alphaMode:mode,qualifiedStatus:status
+      transmissive,alphaMode:mode,qualifiedStatus:status,withWpo:options.withWpo,partial:options.partial
     });
     const entry: PipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = PipelineCompilationQueue.forDevice(this.device)
@@ -373,24 +379,28 @@ export class SharedShadowVolumePass {
     const hasVsm = input.vsm != null;
     const hasClouds = input.clouds != null;
     const hasCwbvh = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 11 && input.shadowQuery != null && input.shadowQuery.shadowInlineReady;
+    if (input.shadowQuery != null && !hasCwbvh) return false;
+    const withWpo = input.shadowQuery?.hasWindGeometry === true;
+    const partial = input.shadowQuery?.hasMissingSubtrees === true;
+    if (withWpo && (!input.shadowQuery!.wpoAuxiliaryReady || input.shadowQuery!.windBindings(input.command) === undefined)) return false;
     const transmissive = hasCwbvh && Boolean(input.shadowQuery?.hasTransparentShadowCasters);
     const status=this.canQualifyStatus(hasVsm,hasCwbvh);
-    const key = this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"base",status);
+    const key = this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"base",status,withWpo,partial);
     const base=this.pipelines.get(key);
     if(base?.pipeline===undefined || (status && this.ensureStatusReset().pipeline===undefined)) {
-      void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive},PipelineCompilationPriority.Material).catch(()=>undefined);
+      void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,withWpo,partial},PipelineCompilationPriority.Material).catch(()=>undefined);
       return false;
     }
     const domain=SHARED_SHADOW_VOLUME_DIMS[0]*SHARED_SHADOW_VOLUME_DIMS[1]*SHARED_SHADOW_VOLUME_DIMS[2];
     const source=hasCwbvh && input.shadowQuery!.hasAlphaTestedShadowCasters && status &&
       this.device.limits.maxStorageBuffersPerShaderStage>=14 ? input.shadowQuery!.resolveInlineShadowAlpha(input.command,domain*2):null;
-    const appendKey=this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"append",status);
-    const resolveKey=this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"resolve",status);
+    const appendKey=this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"append",status,withWpo,partial);
+    const resolveKey=this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"resolve",status,withWpo,partial);
     const append=source!==null?this.pipelines.get(appendKey):null;
     const resolve=source!==null?this.pipelines.get(resolveKey):null;
     if(source!==null) {
-      if(append?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,alphaMode:"append"},PipelineCompilationPriority.Material).catch(()=>undefined);
-      if(resolve?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,alphaMode:"resolve"},PipelineCompilationPriority.Material).catch(()=>undefined);
+      if(append?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,withWpo,partial,alphaMode:"append"},PipelineCompilationPriority.Material).catch(()=>undefined);
+      if(resolve?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,withWpo,partial,alphaMode:"resolve"},PipelineCompilationPriority.Material).catch(()=>undefined);
     }
     const useAlpha=source!==null&&append?.pipeline!==undefined&&resolve?.pipeline!==undefined;
     const entry=useAlpha?append!:base;

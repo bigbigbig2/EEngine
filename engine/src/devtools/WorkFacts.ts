@@ -2,6 +2,7 @@ import type { MetricDescriptor } from "./MetricCatalog.js";
 
 const FACTS = [
   ["fog.cells","FogView","cell","Camera column prefix cells; complex profiles also publish incident cells"],
+  ["refl.exactGeometryPending","HybridReflectionsRuntime","boolean","Exact world geometry is required but the current reflection world-query route is not encoded"],
   ["fog.bytes","FogView","byte","View media records, current incident and camera joint prefix bytes"],
   [
     "transparency.routes",

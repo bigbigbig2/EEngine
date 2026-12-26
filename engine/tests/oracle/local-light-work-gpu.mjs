@@ -115,6 +115,7 @@ export async function runLocalLightWorkGpuOracle(device) {
     const state = owner.frames.get(frame);
     if (dispatchWidth)
       device.queue.writeBuffer(state.allocation.settings, 24, new Uint32Array([dispatchWidth]));
+    let suppressedScatters = 0;
     if (mismatch) {
       const encoder = command.gpu_encoder;
       Object.defineProperty(command, "gpu_encoder", {
@@ -122,14 +123,25 @@ export async function runLocalLightWorkGpuOracle(device) {
           get(target, key) {
             if (key === "beginComputePass")
               return (descriptor) => {
-                if (descriptor.label === "LocalLightWork/finalize") {
-                  target.clearBuffer(
-                    state.allocation.scratch,
-                    (10 * count + state.clusters) * 4,
-                    state.clusters * 4
-                  );
-                }
-                return target.beginComputePass(descriptor);
+                const pass = target.beginComputePass(descriptor);
+                // Count, allocation, scatter and finalize now share a pass.
+                // Leave the actual count and reset cursors intact for finalize.
+                let pipeline;
+                return new Proxy(pass, {
+                  get(real, method) {
+                    if (method === "setPipeline") {
+                      return next => {
+                        pipeline = next;
+                        real.setPipeline(next);
+                      };
+                    }
+                    if (method === "dispatchWorkgroupsIndirect" && pipeline === owner.pipelines.get("scatter")) {
+                      return () => { suppressedScatters++; };
+                    }
+                    const member = Reflect.get(real, method, real);
+                    return typeof member === "function" ? member.bind(real) : member;
+                  }
+                });
               };
             const value = Reflect.get(target, key, target);
             return typeof value === "function" ? value.bind(target) : value;
@@ -189,8 +201,14 @@ export async function runLocalLightWorkGpuOracle(device) {
       ids.every((tuple, index) => data[32 + index] === tuple),
       "Complete fallback IDs missing/reordered"
     );
-    if (mismatch)
+    if (mismatch) {
+      // fail() invalidates the total, while the allocation pass leaves the
+      // original (offset, count) pairs in the diagnostic lookup buffer.
+      const populated = lookup.some((word, index) => index % 2 === 1 && word > 0);
+      check(suppressedScatters === 1 && populated && data[13] === 0,
+        "Missing nonempty scatter fault injection " + JSON.stringify({ suppressedScatters, header: [...data.slice(0, 16)] }));
       check(data[1] === 1 && data[2] & 4, "Count/scatter mismatch was not a flagged DIRECT fallback");
+    }
     if (invalidSlot) check(data[1] === 1 && data[2] & 8, "Invalid DB slot was not a correctness failure");
     if (data[1] === 2) {
       const ordinals = data.slice(32 + data[9], 32 + data[9] + data[8]);

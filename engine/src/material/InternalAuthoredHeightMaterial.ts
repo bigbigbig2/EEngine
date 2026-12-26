@@ -24,6 +24,10 @@ export function appendAuthoredDeltaGlassSource(graph:AppearanceGraph,definition:
     outputs:Object.freeze({...graph.outputs,[AUTHORED_DELTA_GLASS_OUTPUT]:graph.nodes.length})});
 }
 const bound = new WeakMap<AppearanceMaterialDefinition,AuthoredHeightSource>();
+/** Actual authenticated source height binding, not an inferred normal map. */
+export function hasAuthoredGlassHeight(definition:AppearanceMaterialDefinition|undefined):boolean {
+  return definition!==undefined&&bound.has(definition);
+}
 
 /** Private source binding. Only the currently authenticated UV0/filter-width-1
  * source is admitted. Three authenticated schema6 R8 source-channel planes

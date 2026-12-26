@@ -59,6 +59,8 @@ export interface LocalVsmFramePlan {
   readonly faceCount: number;
   readonly headerWords: Uint32Array<ArrayBuffer>;
   readonly faceWords: Uint32Array<ArrayBuffer>;
+  /** Actual LightDatabase distance/radius/coneCos/penumbraCos plus direction.xyz, not projection extents. */
+  readonly sourceOptics: Float32Array<ArrayBuffer>;
   readonly unionBoundsMin: readonly [number, number, number];
   readonly unionBoundsMax: readonly [number, number, number];
   readonly staticSceneVersion: number;
@@ -91,12 +93,13 @@ function effectiveFarDistance(light: PointLight | SpotLight): number {
   }
   // glTF 2.0 / LightDatabase convention: distance === 0 means physically unbounded inverse-square range.
   // Derive a bounded Reverse-Z shadow far plane from intensity (irradiance < 0.002 W/m^2, capped at 250 m).
-  if (raw === 0) {
+  if (raw === 0 || raw >= 1e18) {
     return Math.min(250.0, Math.max(24.0, Math.sqrt(Math.max(light.intensity, 1.0) / 0.002)));
   }
-  // SpotLight default distance is ~3.4e38; cap shadow far plane to a sane physical range
-  // so Reverse-Z depth precision stays high while preserving explicit scene ranges.
-  return Math.min(raw, 250.0);
+  // Physical finite-sphere attenuation ends at center_distance = raw + source radius.
+  // Extreme/unbounded sources keep the earlier explicit budgeted VSM domain;
+  // other authored finite cutoffs are not silently truncated at 250 m.
+  return Math.fround(Math.fround(raw) + Math.fround(Math.max(0.0, light.radius)));
 }
 
 function sphereIntersectsFrustum(
@@ -131,6 +134,7 @@ export class LocalVsmDirector {
   private readonly faceOwner: (Light | null)[] = new Array(LOCAL_VSM_MAX_FACES).fill(null);
   private readonly headerScratch = new Uint32Array(LOCAL_VSM_MAX_LIGHTS * LOCAL_VSM_LIGHT_HEADER_WORDS);
   private readonly headerFloats = new Float32Array(this.headerScratch.buffer);
+  private readonly sourceOpticsScratch = new Float32Array(LOCAL_VSM_MAX_LIGHTS * 8);
   private readonly faceScratch = new Uint32Array(LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_PROJ_WORDS);
   private readonly faceFloats = new Float32Array(this.faceScratch.buffer);
   private frameSerial = 0;
@@ -373,6 +377,14 @@ export class LocalVsmDirector {
       this.headerFloats[hBase + 5] = c.far;
       this.headerFloats[hBase + 6] = c.radius;
       this.headerFloats[hBase + 7] = settings.normalBias;
+      const source = c.light as PointLight | SpotLight;
+      const sourceSpot = c.type === "spot" ? source as SpotLight : null;
+      this.sourceOpticsScratch.set([
+        source.distance, source.radius,
+        sourceSpot ? Math.cos(sourceSpot.angle) : -2.0,
+        sourceSpot ? Math.cos(sourceSpot.angle * (1 - sourceSpot.penumbra)) : -2.0,
+        c.dir[0], c.dir[1], c.dir[2], 0.0,
+      ], idx * 8);
 
       // Pack LocalVsmFaceProjection (24 words per face)
       for (let f = 0; f < c.faceCount; f++) {
@@ -423,6 +435,7 @@ export class LocalVsmDirector {
       faceCount: highestFace,
       headerWords: this.headerScratch,
       faceWords: this.faceScratch,
+      sourceOptics: this.sourceOpticsScratch,
       unionBoundsMin: active ? [minX, minY, minZ] : [0, 0, 0],
       unionBoundsMax: active ? [maxX, maxY, maxZ] : [0, 0, 0],
       staticSceneVersion: staticSceneVersion >>> 0,

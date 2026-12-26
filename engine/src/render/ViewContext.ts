@@ -4,6 +4,7 @@ import { RendererMetric } from "../devtools/RendererInstrumentation.js";
  */
 
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
+import type { GlobalWindField } from "./foliage/GlobalWindField.js";
 import type { GPUSceneEnvironmentContext } from "../gpu/GPUSceneEnvironmentContext.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { WGSL_mat4x4f, WGSL_u32, WGSL_vec2f } from "../core/WebGPUTypes.js";
@@ -48,8 +49,19 @@ export class GPUViewContext {
   readonly hierarchical_z_buffer: HierarchicalZBuffer;
   readonly uniform_buffer: GPUBuffer;
 
-  get globalWind() {
-    return this.graphics.globalWind;
+  private sceneWindOwner:GlobalWindField|undefined;
+
+  /** Select before frame consumers obtain any bind groups. A fixed scene
+   * shares its stable owner across all views. */
+  selectGlobalWind(owner?:GlobalWindField|null):void{
+    const next=owner??undefined;
+    if(next===this.sceneWindOwner)return;
+    this.sceneWindOwner=next;
+    this.invalidateHistory();
+  }
+
+  get globalWind():GlobalWindField {
+    return this.sceneWindOwner??this.graphics.globalWind;
   }
 
   get impostorAtlas() {

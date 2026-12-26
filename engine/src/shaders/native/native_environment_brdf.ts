@@ -23,6 +23,11 @@ fn environment_dfg_multi_scatter(dfg: vec2f, f0: vec3f) -> vec3f {
   return environment_dfg_single_scatter(dfg, f0) * environment_dfg_energy_compensation(dfg, f0);
 }
 
+fn environment_dfg_multi_scatter_f90(dfg:vec2f,f0:vec3f,f90:f32)->vec3f{
+  if f90==1.0{return environment_dfg_multi_scatter(dfg,f0);}
+  let single=f0*(dfg.y-dfg.x)+vec3f(f90*dfg.x);
+  return single*environment_dfg_energy_compensation(dfg,f0);
+}
 fn environment_ibl_diffuse_energy(directional_albedo: vec3f) -> vec3f {
   return clamp(vec3f(1.0) - directional_albedo, vec3f(0.0), vec3f(1.0));
 }
@@ -144,6 +149,17 @@ fn environment_dfg_f82_multi_scatter(
   let om6 = om2 * om2 * om2;
   let f82_delta = b * (avg_mu * om6 * dfg.x);
   return clamp(base_ms - f82_delta, vec3f(0.0), vec3f(1.0));
+}
+
+fn environment_dfg_f82_multi_scatter_f90(dfg:vec2f,f0:vec3f,f82_tint:vec3f,no_v:f32,roughness:f32,f90:f32)->vec3f{
+  if f90==1.0{return environment_dfg_f82_multi_scatter(dfg,f0,f82_tint,no_v,roughness);}
+  let base=environment_dfg_multi_scatter_f90(dfg,f0,f90);
+  if all(f82_tint>=vec3f(.999)){return base;}
+  let f_bar=f0+(vec3f(f90)-f0)*0.462664366;
+  let b=(vec3f(1.0)-clamp(f82_tint,vec3f(0.0),vec3f(1.0)))*f_bar*(1.0/0.056652779);
+  let mu=mix(clamp(no_v,0.0,1.0),0.25,clamp(roughness*roughness,0.0,1.0));
+  let om=1.0-mu;let om2=om*om;let om6=om2*om2*om2;
+  return clamp(base-b*(mu*om6*dfg.x),vec3f(0.0),vec3f(1.0));
 }
 
 // Lagarde & de Rousiers (SIGGRAPH 2014) / Filament anisotropic reflection direction bending for IBL.

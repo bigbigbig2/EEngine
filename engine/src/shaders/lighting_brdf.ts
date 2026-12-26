@@ -443,10 +443,15 @@ fn F_Dielectric_Exact(ior: f32, cos_theta_in: f32) -> f32 {
 // (preserving KHR_materials_specular F0 tint) smoothly blended into F82-Tint Schlick for conductors.
 fn F_OpenPBR_Direct(f0: vec3f, f82_tint: vec3f, f90: f32, vo_h: f32, revert_openpbr: bool) -> vec3f {
   let f_cond = F_Schlick_F82(f0, f82_tint, f90, vo_h);
-  if (revert_openpbr) {
+  // A source with zero normal-incidence reflectance but positive grazing
+  // reflectance (e.g. black KHR specularColor) still has a real Schlick/F82
+  // lobe. F0=0 does not determine a dielectric IOR: deriving eta from a
+  // synthetic lower bound nearly extinguishes that authored grazing curve.
+  if (revert_openpbr || (f90>0.0 && all(f0==vec3f(0.0)))) {
     return f_cond;
   }
-  let f0_max = max(f0.r, max(f0.g, f0.b));
+  let source_peak=max(f0.r,max(f0.g,f0.b));
+  let f0_max=select(source_peak,min(source_peak/max(f90,1e-38),1.0),f90>0.0&&f90<1.0);
   let diel_w = 1.0 - smoothstep(0.08, 0.18, f0_max);
   if (diel_w <= 1.0e-4) {
     return f_cond;
@@ -472,7 +477,8 @@ fn openpbr_dielectric_diffuse_trans(
   no_v: f32,
   roughness: f32,
   has_thin_film: bool,
-  revert_openpbr: bool
+  revert_openpbr: bool,
+  f90:f32
 ) -> vec3f {
   if (revert_openpbr) {
     return clamp(vec3f(1.0) - direct_fresnel, vec3f(0.0), vec3f(1.0));
@@ -498,7 +504,7 @@ fn openpbr_dielectric_diffuse_trans(
     1.0
   );
   let fc = clamp(omv5 / fc_den, 0.0, e_ggx);
-  let e_ss = mix(vec3f(fc), vec3f(e_ggx), diff_f0);
+  let e_ss = select(diff_f0*(e_ggx-fc)+vec3f(f90*fc),mix(vec3f(fc), vec3f(e_ggx), diff_f0),f90==1.0);
   let e_ms = e_ss * (vec3f(1.0) + diff_f0 * (1.0 / e_ggx - 1.0));
   return clamp(vec3f(1.0) - e_ms, vec3f(0.0), vec3f(1.0));
 }
@@ -542,8 +548,17 @@ fn V_GGX_SmithCorrelated_Aniso(
 
 export const LIGHTING_BRDF_MATH_WGSL = /* wgsl */ `
 fn D_GGX(alpha_squared: f32, no_h_squared: f32) -> f32 {
-  let denominator = no_h_squared * (alpha_squared - 1.0) + 1.0;
+  // Avoid rounding alpha²−1 to −1 at a supported near-mirror lobe.
+  let no_h2=clamp(no_h_squared,0.0,1.0);
+  let denominator=(1.0-no_h2)+alpha_squared*no_h2;
   return alpha_squared / (PI * denominator * denominator);
+}
+// The actual direction retains transverse information lost by rounded NoH².
+// The proposal and evaluator then share the same physical GGX density.
+fn D_GGX_Projected(alpha_squared:f32,n:vec3f,h:vec3f,no_h:f32)->f32{
+  let tangent=h-n*no_h;
+  let denominator=dot(tangent,tangent)+alpha_squared*no_h*no_h;
+  return alpha_squared/(PI*denominator*denominator);
 }
 
 fn V_GGX_SmithCorrelated(alpha: f32, no_l: f32, no_v: f32) -> f32 {
@@ -682,14 +697,14 @@ fn prepare_direct_physical_sphere(
       no_l
     ) * D_GGX_Aniso(aniso_a.x, aniso_a.y, no_h_spec, dot(t, h_spec), dot(b, h_spec)) * mrp_norm_spec;
   } else {
-    dv_spec = V_GGX_SmithCorrelated(spec_alpha, no_l, no_v) * D_GGX(spec_alpha * spec_alpha, no_h_spec * no_h_spec) * mrp_norm_spec;
+    dv_spec = V_GGX_SmithCorrelated(spec_alpha, no_l, no_v) * D_GGX_Projected(spec_alpha*spec_alpha,n,h_spec,no_h_spec)*mrp_norm_spec;
   }
   let specular = direct_fresnel * dv_spec * material.energyCompensation * ms_comp;
   // Energy-conserving dielectric diffuse (EON when diffuseRoughness > 0, Lambert when 0):
   // attenuate transmitted radiance through overlying dielectric interface, plus OpenPBR dynamic TIR darkening when coated.
   let eon_diff = openpbr_eon_diffuse_brdf_pi(material.diffuse, material.diffuseRoughness, no_l, no_v, lo_v);
   let has_tf = material.thinFilmWeight > 0.0 && material.thinFilmThicknessNm > 0.5;
-  var diffuse = eon_diff * openpbr_dielectric_diffuse_trans(material.specularF0, direct_fresnel, no_v, material.roughness, has_tf, false);
+  var diffuse = eon_diff * select(vec3f(1.0),openpbr_dielectric_diffuse_trans(material.specularF0, direct_fresnel, no_v, material.roughness, has_tf, false,material.specularF90),material.specularF90>0.0 || any(material.specularF0>vec3f(0.0)));
   let translucency = material.translucency * material.translucencyWeight;
   let thickness = saturate(material.subsurfaceThickness);
   let has_subsurface = material.translucencyWeight > 0.0 && any(translucency > vec3f(0.0));
@@ -712,6 +727,7 @@ fn prepare_direct_physical_sphere(
     coat_no_l = saturate(dot(material.coatNormal, l));
     let base_coat_alpha = max(material.coatRoughness * material.coatRoughness, 1.0e-4);
     var c_noh_eval = coat_no_h;
+    var c_h_eval=h;
     var c_voh_eval = vo_h;
     var coat_alpha = base_coat_alpha;
     var mrp_norm_coat = 1.0;
@@ -730,6 +746,7 @@ fn prepare_direct_physical_sphere(
           let hc_len2 = dot(hc_raw, hc_raw);
           if (hc_len2 > 1.0e-12) {
             let hc = hc_raw * inverseSqrt(hc_len2);
+            c_h_eval=hc;
             c_noh_eval = saturate(dot(material.coatNormal, hc));
             c_voh_eval = saturate(dot(v, hc));
           }
@@ -740,7 +757,7 @@ fn prepare_direct_physical_sphere(
       coat_alpha = clamp(sqrt(base_coat_alpha * base_coat_alpha + (1.0 - mrp_tc) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
     }
     let coat_fresnel = F_Dielectric_Exact(material.coatIor, c_voh_eval) * material.coatFactor;
-    coat_brdf = D_GGX(coat_alpha * coat_alpha, c_noh_eval * c_noh_eval) * mrp_norm_coat *
+    coat_brdf = D_GGX_Projected(coat_alpha*coat_alpha,material.coatNormal,c_h_eval,c_noh_eval) * mrp_norm_coat *
       (0.25 / max(c_voh_eval * c_voh_eval, 0.0000039)) * coat_fresnel;
     let coat_trans = mix(vec3f(1.0), clamp(material.coatTint, vec3f(0.0), vec3f(1.0)), clamp(material.coatFactor, 0.0, 1.0));
     let coat_no_v = saturate(dot(material.coatNormal, v));

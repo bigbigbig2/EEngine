@@ -22,6 +22,18 @@ fn light_grid_decode_tag(type_tag:f32)->u32 {
 }
 fn light_grid_casts_shadow(type_tag:f32)->bool { return type_tag>=0.0; }
 fn light_grid_global_tail_count(tag:i32)->u32 {return bitcast<u32>(tag)&0x7fffffffu;}
+// Outside the toroidal index the flat record array is still complete.
+// N records use P = nextPow2(N) slots. Each of M power-of-two strata
+// selects one slot uniformly and weights it by P/M. Padding contributes
+// zero. Thus E[sum] = sum over all N sources, with no extra global tier.
+// The 64-byte record binding bounds N far below 2^31.
+fn light_grid_full_slots(count: u32) -> u32 {
+  return 1u << (32u - countLeadingZeros(max(count, 1u) - 1u));
+}
+fn light_grid_full_pick(draw: u32, slots: u32, draws: u32, random_word: u32) -> u32 {
+  let width = slots / draws;
+  return draw * width + (random_word & (width - 1u));
+}
 fn light_grid_authored_coverage_record(grid:ptr<storage,array<u32>,read>,tag:i32,slot:u32,tri:u32)->u32{
  if((bitcast<u32>(tag)&0x80000000u)==0u){return 0xffffffffu;}
  let size=arrayLength(grid);let count=(*grid)[size-1u];

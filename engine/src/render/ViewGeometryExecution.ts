@@ -796,6 +796,11 @@ interface Batch {
 
 export interface ViewGeometryFrame {
   readonly shadowTiles?: GPUBuffer;
+  /** Same-command producer word0: actual outstanding heavy shadow geometry work. */
+  readonly workGate?: GPUBuffer;
+  /** Actual current-frame immutable source+coverage qualification, never camera equality alone. */
+  readonly staticHzbEligible?: boolean;
+  readonly geometryCoverageRevision?: number;
   readonly hierarchyView: GeometryHierarchyView;
   readonly viewportWidth: number;
   /** Actual raster target height in pixels (defaults to `hierarchyView.viewportHeight` when renderScale === 1). */
@@ -856,7 +861,40 @@ export interface ViewGeometryImpostorBindings {
  * consumers; final pixels reference device-resident descriptors independently.
  * No submit or same-frame visibility readback. World topology and material
  * changes recreate this owner only at a submitted retirement boundary. */
+// Lazy optional shadow pre-cull gate; default/native opaque views allocate no
+// extra buffer or PSO. The same existing 32B dispatch owner has a second word.
+const workGatePipelines=new WeakMap<GPUDevice,{layout:GPUBindGroupLayout,pipeline:PreparedComputePipeline}>();
+const WORK_GATE_WGSL=/* wgsl */ `
+struct GateSettings {counts:vec4u,flags:vec4u,wind:vec4f,}
+@group(0) @binding(0) var<uniform> settings:GateSettings;
+@group(0) @binding(1) var<storage,read> work:array<u32>;
+@group(0) @binding(2) var<storage,read_write> args:array<u32>;
+@compute @workgroup_size(1) fn main(){
+  let groups=select(0u,(settings.counts.x+63u)/64u,work[0]!=0u);
+  let x=min(groups,max(settings.counts.z,1u));
+  args[4]=x;
+  args[5]=select(0u,(groups+max(x,1u)-1u)/max(x,1u),groups!=0u);
+  args[6]=select(0u,1u,groups!=0u);
+  args[7]=0u;
+}
+`;
+function workGatePipeline(device:GPUDevice){
+  let entry=workGatePipelines.get(device);
+  if(!entry){
+    const layout=device.createBindGroupLayout({entries:[
+      {binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:"uniform",minBindingSize:VIEW_CULL_SETTINGS_BYTES}},
+      {binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}},
+      {binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:"storage"}}
+    ]});
+    const pipeline=new PreparedComputePipeline(device,{label:"Geometry/actual-work gate",layout:device.createPipelineLayout({bindGroupLayouts:[layout]}),
+      compute:{module:device.createShaderModule({label:"Geometry/actual-work gate",code:WORK_GATE_WGSL}),entryPoint:"main"}});
+    entry={layout,pipeline};workGatePipelines.set(device,entry);
+  }
+  return entry;
+}
+
 export class ViewGeometryExecution {
+  static prepareWorkGate(graphics:GraphicsContext):Promise<void>{return workGatePipeline(graphics.device).pipeline.prepare();}
   static preparePipelines(
     graphics: GraphicsContext,
     banks?: number,
@@ -916,6 +954,7 @@ export class ViewGeometryExecution {
   readonly #dispatchGroup: GPUBindGroup;
   readonly demand: GeometryDemandSnapshot;
   readonly feedback: GPUBuffer;
+  #ownedDemandRuntimes?: Set<import("../gpu/GeometryPageStreamingRuntime.js").GeometryPageStreamingRuntimeV1>;
   /** GPU indirect dispatch arguments for micro-tri auto-skip (see VIEW_GEOMETRY_DISPATCH_OFFSETS). */
   get microDispatchArgs(): GPUBuffer {
     return this.#dispatchArguments;
@@ -992,6 +1031,7 @@ export class ViewGeometryExecution {
   readonly #vtFeedbackView: GPUBuffer;
   readonly #cullSettings: GPUBuffer;
   readonly #cullDispatch: GPUBuffer;
+  #workGateBindGroups?:WeakMap<GPUBuffer,GPUBindGroup>;
   readonly #emptyBitmap: GPUBuffer;
   readonly #dummyInstanceRevs: GPUBuffer;
   #revDeltaSlots?: GPUBuffer;
@@ -1126,7 +1166,8 @@ export class ViewGeometryExecution {
     readonly role: "opaque" | "transparent" = "opaque",
     sharedInstances?: GPUBuffer,
     _mainForPatch?: ViewGeometryExecution,
-    capabilityOverrides?: Partial<WebGpuGeometryCapabilities>
+    capabilityOverrides?: Partial<WebGpuGeometryCapabilities>,
+    readonly globalWindOwner=graphics.globalWind
   ) {
     const device = graphics.device,
       product = runtime.virtualGeometry;
@@ -1519,7 +1560,8 @@ export class ViewGeometryExecution {
               "transparent",
               this.instances,
               undefined,
-              capabilityOverrides
+              capabilityOverrides,
+              this.globalWindOwner
             )
           : null;
     } catch (error) {
@@ -2322,7 +2364,7 @@ export class ViewGeometryExecution {
         group1Entries.push({ binding: 0, resource: this.graphics.foliageNoise.view });
       }
       if (route.wind) {
-        const wind = this.graphics.globalWind.bindings;
+        const wind = this.globalWindOwner.bindings;
         group1Entries.push(
           { binding: 1, resource: { buffer: wind.uniformBuffer } },
           { binding: 2, resource: wind.textureView },
@@ -2412,7 +2454,7 @@ export class ViewGeometryExecution {
       );
       const group1Entries: GPUBindGroupEntry[] = [];
       if (route.wind) {
-        const wind = this.graphics.globalWind.bindings;
+        const wind = this.globalWindOwner.bindings;
         group1Entries.push(
           { binding: 1, resource: { buffer: wind.uniformBuffer } },
           { binding: 2, resource: wind.textureView },
@@ -2455,7 +2497,7 @@ export class ViewGeometryExecution {
           const layouts = universalVtFbShader.groups.map((entries) =>
             this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries })
           );
-          const wind = this.graphics.globalWind.bindings;
+          const wind = this.globalWindOwner.bindings;
           return [
             device.createBindGroup({ layout: layouts[0]!, entries: vtFeedbackGroup0Entries }),
             device.createBindGroup({
@@ -2495,7 +2537,7 @@ export class ViewGeometryExecution {
       device.queue.writeBuffer(mrtInputs, 0, mrtClass.frameInputs);
       const group1StaticEntries: GPUBindGroupEntry[] = [];
       if (mrtClass.wind) {
-        const wind = this.graphics.globalWind.bindings;
+        const wind = this.globalWindOwner.bindings;
         group1StaticEntries.push(
           { binding: 1, resource: { buffer: wind.uniformBuffer } },
           { binding: 2, resource: wind.textureView },
@@ -3105,19 +3147,23 @@ export class ViewGeometryExecution {
       this.role === "opaque" &&
       !shadowMode &&
       frame.previousHzb !== null &&
+      frame.staticHzbEligible === true &&
+      frame.geometryCoverageRevision !== undefined &&
+      (frame.windMaxDisplacement ?? 0) === 0 &&
       vp !== undefined &&
       vp.length >= 16 &&
       frame.sceneContentRevision !== undefined
     ) {
       const staticKey =
-        `${frame.sceneContentRevision}|${frame.streamingContentRevision ?? 0}|` +
+        `${frame.sceneContentRevision}|${frame.geometryCoverageRevision}|${frame.streamingContentRevision ?? 0}|` +
         `${frame.viewportWidth}|${actualViewportHeight}|${frame.lodViewportWidth ?? frame.viewportWidth}|${frame.hierarchyView.viewportHeight}|${frame.sse}|` +
         `${frame.previousHzb.width}x${frame.previousHzb.height}x${frame.previousHzb.mipLevelCount}|` +
         `${this.#rolesRevision}|${this.plan.clusterBound}|${this.#batches.length}`;
       let sameCamera = this.#hasPrevUnjitteredVp && staticKey === this.#prevStaticSceneKey;
       if (sameCamera) {
         for (let lane = 0; lane < 16; lane++) {
-          if (Math.abs((vp[lane] ?? 0) - this.#prevUnjitteredVp[lane]!) > 1e-6) {
+          // Compare the actual f32 projection, not an arbitrary camera epsilon.
+          if (Math.fround(vp[lane] ?? 0) !== Math.fround(this.#prevUnjitteredVp[lane]!)) {
             sameCamera = false;
             break;
           }
@@ -3198,12 +3244,23 @@ export class ViewGeometryExecution {
       });
       if (instanceGroups.groupCount > 0) {
         const groupWorkgroups = Math.ceil(instanceGroups.groupCount / 64);
-        pass.setPipeline(this.#pack.cullGroups.requirePrepared());
-        pass.setBindGroup(0, this.#cullGroupBindGroup!);
-        pass.dispatchWorkgroups(
-          Math.min(groupWorkgroups, maxGroupsPerDim),
-          Math.ceil(groupWorkgroups / maxGroupsPerDim)
-        );
+        const gate=frame.workGate&&isShadowView?workGatePipelines.get(device):undefined;
+        if(gate?.pipeline.isPrepared&&frame.workGate){
+          const cache=(this.#workGateBindGroups??=new WeakMap());
+          let group=cache.get(frame.workGate);
+          if(!group){group=device.createBindGroup({layout:gate.layout,entries:[
+            {binding:0,resource:{buffer:this.#cullSettings}},
+            {binding:1,resource:{buffer:frame.workGate}},
+            {binding:2,resource:{buffer:this.#cullDispatch}}
+          ]});cache.set(frame.workGate,group);}
+          pass.setPipeline(gate.pipeline.requirePrepared());pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);
+          pass.setPipeline(this.#pack.cullGroups.requirePrepared());pass.setBindGroup(0,this.#cullGroupBindGroup!);
+          pass.dispatchWorkgroupsIndirect(this.#cullDispatch,16);
+        }else{
+          pass.setPipeline(this.#pack.cullGroups.requirePrepared());
+          pass.setBindGroup(0,this.#cullGroupBindGroup!);
+          pass.dispatchWorkgroups(Math.min(groupWorkgroups,maxGroupsPerDim),Math.ceil(groupWorkgroups/maxGroupsPerDim));
+        }
         pass.setPipeline(this.#pack.prepareCullInstances.requirePrepared());
         pass.setBindGroup(0, this.#cullPrepareBindGroup!);
         pass.dispatchWorkgroups(1);
@@ -3258,6 +3315,7 @@ export class ViewGeometryExecution {
         this.#packetGeneration = 0;
         this.#impostorActiveThisFrame = false;
         this.#staticHzbSettledFrames = 0;
+        this.#hasPrevUnjitteredVp=false;this.#prevStaticSceneKey="";
         this.#skipRecoveryThisFrame = false;
         if (revHalfIndex >= 0) {
           this.#revHalfSyncedRevision[revHalfIndex] = prevRevHalfRevision;
@@ -3716,7 +3774,7 @@ export class ViewGeometryExecution {
   private obtainWindVelocityGroup1(temporalView: GPUBuffer): GPUBindGroup {
     let group = this.#windVelocityGroups.get(temporalView);
     if (!group) {
-      const wind = this.graphics.globalWind.bindings;
+      const wind = this.globalWindOwner.bindings;
       group = this.graphics.device.createBindGroup({
         layout: this.#windVelocityGroup1Layout!,
         entries: [
@@ -3868,7 +3926,8 @@ export class ViewGeometryExecution {
     command: GPUCommandContext,
     streamingRuntime: import("../gpu/GeometryPageStreamingRuntime.js").GeometryPageStreamingRuntimeV1 | undefined,
     frameIndex: number | undefined,
-    consumer: object = this
+    consumer: object = this,
+    world?: object
   ): void {
     if (!streamingRuntime || frameIndex === undefined || this.#destroyed) {
       return;
@@ -3880,9 +3939,12 @@ export class ViewGeometryExecution {
     }
     this.#feedbackEncoder = encoder;
     this.#feedbackGeneration = gen;
+    if (consumer === this) {
+      (this.#ownedDemandRuntimes ??= new Set()).add(streamingRuntime);
+    }
     this.demand.encode(encoder, frameIndex);
-    streamingRuntime.encodeDemandReadback(command, this.feedback, frameIndex, consumer);
-    streamingRuntime.encodeWorkStatusReadback(command, this.refs, frameIndex, false, consumer);
+    streamingRuntime.encodeDemandReadback(command, this.feedback, frameIndex, consumer, world);
+    streamingRuntime.encodeWorkStatusReadback(command, this.refs, frameIndex, false, consumer, world);
   }
 
   private encodeRouteIntoPass(pass: GPUComputePassEncoder, recovery = false): void {
@@ -4002,6 +4064,12 @@ export class ViewGeometryExecution {
     if (this.#destroyed) return;
     this.#destroyed = true;
     this.transparent?.destroy();
+    if (this.#ownedDemandRuntimes) {
+      for (const runtime of this.#ownedDemandRuntimes) {
+        runtime.releaseDemandContext(this);
+      }
+      this.#ownedDemandRuntimes.clear();
+    }
     this.#frame = undefined;
     for (const buffer of this.#buffers) buffer.destroy();
     for (const handle of this.#handles) this.graphics.resource_accounting.destroyed(handle);
@@ -4023,4 +4091,22 @@ export class ViewGeometryExecution {
     this.#mrtBindGroups.clear();
     this.#emptyHzb?.destroy();
   }
+}
+
+const transparentDemandTokens = new WeakMap<object, object>();
+
+/** Stable per-view streaming demand consumer token for companion transparent geometry execution. */
+export function transparentDemandContext(demandContext: object | undefined): object | undefined {
+  if (demandContext === undefined) return undefined;
+  let token = transparentDemandTokens.get(demandContext);
+  if (token === undefined) {
+    token = {};
+    transparentDemandTokens.set(demandContext, token);
+  }
+  return token;
+}
+
+/** Returns an existing transparent demand consumer token without allocating one. */
+export function peekTransparentDemandContext(demandContext: object | undefined): object | undefined {
+  return demandContext === undefined ? undefined : transparentDemandTokens.get(demandContext);
 }

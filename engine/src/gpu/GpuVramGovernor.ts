@@ -56,6 +56,7 @@ export class GpuVramGovernor {
   readonly pressureTransientOverlapBytes: number;
 
   private activePressure = false;
+  private pendingTransportBytes = 0;
   private pressureActivations = 0;
   private reclaimedTextureBytes = 0;
   private reclaimedBufferBytes = 0;
@@ -77,6 +78,36 @@ export class GpuVramGovernor {
 
   get underPressure(): boolean {
     return this.activePressure;
+  }
+
+  /** Retiring bytes are already included in totalBytes. Without a device
+   * ceiling, bound new work by the existing transient overlap policy, less
+   * in-flight retirements. This is a growth window, not a VRAM estimate. */
+  get transportAvailableBytes(): number {
+    const window = this.activePressure ? this.pressureTransientOverlapBytes : this.normalTransientOverlapBytes;
+    const headroom = this.softWatermarkBytes === null
+      ? window - this.accounting.currentRetiredBytes
+      : this.softWatermarkBytes - this.accounting.totalBytes;
+    return Math.max(0, headroom - this.pendingTransportBytes);
+  }
+
+  get transportReservedBytes(): number {
+    return this.pendingTransportBytes;
+  }
+
+  /** Constructors allocate after asynchronous PSO creation. Hold the quote
+   * across that gap, including superseded jobs, until ownership transfers to
+   * ResourceAccounting or creation fails. */
+  async createTransportOwner<T>(bytes: number, create: () => Promise<T>): Promise<T> {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.transportAvailableBytes) {
+      throw new RangeError("Transport owner exceeds available allocation window");
+    }
+    this.pendingTransportBytes += bytes;
+    try {
+      return await create();
+    } finally {
+      this.pendingTransportBytes -= bytes;
+    }
   }
 
   /**

@@ -1,3 +1,4 @@
+import { WIND_FIELD_UNIFORM_WGSL, WIND_FIELD_FLAG_ACTIVE, WIND_FIELD_FLAG_CLEAR_TO_REST } from "../foliage/foliage_wind.js";
 /**
  * GPU-driven residency allocator for Local Light VSM (R2.09 Static Depth + Sparse Dynamic Overlay):
  *   1. clear_frame: resets per-frame request/dirty/indirect/overlay/diagnostic scratch.
@@ -20,6 +21,7 @@ export const LOCAL_VSM_MAX_CASTER_DAMAGES_WGSL = 512;
 export const VSM_LOCAL_ALLOCATE_WGSL = /* wgsl */ `
 ${LOCAL_VSM_ABI_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
+${WIND_FIELD_UNIFORM_WGSL}
 
 struct LocalVsmConstants {
   inverse_view_proj: mat4x4f,
@@ -116,6 +118,11 @@ const OVERLAY_LRU_COMP_BASE: u32 = OVERLAY_STATE_BASE + 2148u;
 @group(0) @binding(12) var<storage, read> scene_instances: array<EEngineInstanceRecord>;
 @group(0) @binding(13) var<storage, read_write> caster_snapshots: array<LocalCasterSnapshot>;
 @group(0) @binding(14) var<storage, read_write> caster_damages: LocalCasterDamages;
+@group(0) @binding(15) var<uniform> foliage_wind_uniform: WindFieldUniform;
+
+fn wind_requires_damage() -> bool {
+  return (bitcast<u32>(foliage_wind_uniform.domain_params.z) & (${WIND_FIELD_FLAG_ACTIVE}u | ${WIND_FIELD_FLAG_CLEAR_TO_REST}u)) != 0u;
+}
 
 // Diagnostics word indices:
 // 0: requested_pages, 1: cache_hits, 2: dirty_pages, 3: static_dirty,
@@ -146,10 +153,11 @@ fn detach_composite_slot(comp_slot: u32) {
           om.virtual_entry == entry &&
           entry < LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_STRIDE
         ) {
-          let mip = (om.face_and_mip >> 16u) & 0xfu;
-          let sxy = slot_to_atlas_xy(owner);
-          sampling_descriptors[entry] =
-            local_vsm_pack_descriptor(sxy.x, sxy.y, mip, LOCAL_VSM_DESC_VALID);
+          // The prior composite included dynamic casters. Its static backing
+          // does not prove those casters are absent from the current demand.
+          meta_table[owner].flags |= LOCAL_VSM_FLAG_DIRTY | LOCAL_VSM_FLAG_DYNAMIC_ONLY;
+          page_table[entry].slot_and_flags |= (LOCAL_VSM_FLAG_DIRTY | LOCAL_VSM_FLAG_DYNAMIC_ONLY) << 16u;
+          sampling_descriptors[entry] = 0u;
         }
       }
     }
@@ -270,6 +278,9 @@ fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let inst = scene_instances[slot];
+  let wind_animated = (inst.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u;
+  let wind_changed = wind_animated && wind_requires_damage();
+  if ((ctrl & 3u) == 0u && !wind_changed) { return; }
   let is_caster =
     (inst.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u) ==
       ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u &&
@@ -289,8 +300,10 @@ fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
       let w_center = (o2w * vec4f(center, 1.0)).xyz;
       let w_ext = abs(o2w[0].xyz) * half_ext.x + abs(o2w[1].xyz) * half_ext.y + abs(o2w[2].xyz) * half_ext.z;
       if (all(abs(w_center) + w_ext < vec3f(1e18))) {
-        w_min = w_center - w_ext;
-        w_max = w_center + w_ext;
+        let wind_pad = select(0.0, max(0.0, foliage_wind_uniform.domain_params.y),
+          wind_animated && (bitcast<u32>(foliage_wind_uniform.domain_params.z) & ${WIND_FIELD_FLAG_ACTIVE}u) != 0u);
+        w_min = w_center - w_ext - vec3f(wind_pad);
+        w_max = w_center + w_ext + vec3f(wind_pad);
         base_flags = ((inst.flags & LOCAL_CASTER_RELEVANT_FLAGS) | 1u) & 0x7fffffffu;
         rev_key = inst.geometry_record_index ^ (eengine_instance_geometry_generation(inst) << 16u);
         curr_is_dyn =
@@ -319,6 +332,7 @@ fn collect_caster_damages(@builtin(global_invocation_id) gid: vec3u) {
     any(abs(prev_snap.max_rev.xyz - w_max) > vec3f(1e-4));
   let membership_changed = prev_is_dyn != curr_is_dyn;
   let changed =
+    wind_changed ||
     prev_base_flags != base_flags ||
     membership_changed ||
     (base_flags != 0u && (prev_rev != rev_key || aabb_changed));
@@ -430,12 +444,12 @@ fn invalidate_stale_slots(@builtin(global_invocation_id) gid: vec3u) {
     let ctrl_inv = constants.partition_and_flags.w;
     if ((ctrl_inv & 4u) != 0u || proj.face_info.z != slot_meta.transform_gen) {
       static_stale = true;
-    } else if (proj.face_info.w != slot_meta.static_version) {
+    } else if (proj.face_info.w != slot_meta.static_version || ((ctrl_inv & 128u) != 0u && wind_requires_damage())) {
       let revert_dyn = (ctrl_inv & 8u) != 0u;
       let global_fallback = revert_dyn || (ctrl_inv & 4u) != 0u || atomicLoad(&caster_damages.all_dirty) != 0u;
       if (global_fallback) {
         static_stale = true;
-      } else if ((ctrl_inv & 2u) != 0u) {
+      } else if ((ctrl_inv & (2u | 128u)) != 0u) {
         let dmg_count = min(atomicLoad(&caster_damages.count), LOCAL_MAX_CASTER_DAMAGES);
         if (dmg_count > 0u) {
           let mip = (slot_meta.face_and_mip >> 16u) & 0xfu;
@@ -580,9 +594,10 @@ fn touch_and_collect_misses(@builtin(global_invocation_id) gid: vec3u) {
           handled = true;
           atomicAdd(&diagnostics[1], 1u);
         } else if (
-          ((slot_meta.flags & (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED)) ==
-            (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED) || (slot_meta.flags & REBUILD_IN_PLACE) != 0u) &&
-          comp_pool_count_const() > 0u
+          (slot_meta.flags & REBUILD_IN_PLACE) != 0u || (
+            comp_pool_count_const() > 0u &&
+            (slot_meta.flags & (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED)) ==
+              (LOCAL_VSM_FLAG_DYNAMIC_ONLY | LOCAL_VSM_FLAG_STATIC_CACHED))
         ) {
           handled = true;
           let cost = atomicLoad(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + local_slot]);
@@ -759,7 +774,7 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
       comp_p1 = 0u;
       atomicStore(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + local_slot], select(0u, 1u, comp_pool_count_const() > 1u));
     }
-    let clean_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | select(LOCAL_VSM_FLAG_STATIC_CACHED, 0u, prefer_unified);
+    let clean_flags = LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | select(0u, LOCAL_VSM_FLAG_STATIC_CACHED, comp_pool_count_const() > 0u && !prefer_unified);
     page_table[entry] = LocalVsmPageEntry(
       (local_slot & 0xffffu) | ((clean_flags & 0xffu) << 16u) | ((mip & 0xffu) << 24u),
       proj.face_info.z ^ proj.face_info.w
@@ -1298,5 +1313,80 @@ fn finalize_dynamic_overlay(@builtin(global_invocation_id) gid: vec3u) {
   let sy = work.slot_xy >> 16u;
   sampling_descriptors[work.virtual_entry] =
     local_vsm_pack_descriptor(sx, sy, work.mip, LOCAL_VSM_DESC_VALID);
+}
+
+fn reject_dirty_work(i: u32) {
+  if (i >= min(atomicLoad(&dirty_pages.dirty_count), constants.atlas_and_frame.z)) { return; }
+  let work = dirty_pages.works[i];
+  let slot = work.local_slot & 0xffffu;
+  let entry = work.virtual_entry;
+  if (slot < constants.atlas_and_frame.z && meta_table[slot].virtual_entry == entry) {
+    // Full retry, not an allegedly completed static backing.
+    let dirty_flags = (meta_table[slot].flags | LOCAL_VSM_FLAG_DIRTY | REBUILD_IN_PLACE) & ~(LOCAL_VSM_FLAG_STATIC_CACHED | LOCAL_VSM_FLAG_DYNAMIC_ONLY);
+    meta_table[slot].flags = dirty_flags;
+    page_table[entry].slot_and_flags = (page_table[entry].slot_and_flags & 0xff00ffffu) | ((dirty_flags & 0xffu) << 16u);
+    sampling_descriptors[entry] = 0u;
+  }
+}
+@compute @workgroup_size(64)
+fn reject_overflowed_dirty(@builtin(global_invocation_id) gid: vec3u) {
+  if (atomicLoad(&diagnostics[14]) != 0u) { reject_dirty_work(gid.x); }
+}
+@compute @workgroup_size(64)
+fn reject_unprepared_masked_dirty(@builtin(global_invocation_id) gid: vec3u) {
+  if (atomicLoad(&diagnostics[10]) != 0u) { reject_dirty_work(gid.x); }
+}
+// Current demand receipt is generated after all raster/overlay waves. It is
+// neither an allocation count nor a CPU stability timer. Missing/invalid
+// requests remain explicit rather than turning a stale slot into a hit.
+@compute @workgroup_size(64)
+fn qualify_current_demand(@builtin(global_invocation_id) gid: vec3u) {
+  let word = gid.x;
+  if (word >= constants.viewport_and_lights.w * LOCAL_VSM_FACE_BITSET_WORDS) { return; }
+  var bits = requested_bits[word];
+  while (bits != 0u) {
+    let bit = countTrailingZeros(bits);
+    bits &= ~(1u << bit);
+    let entry = word * 32u + bit;
+    let face = entry / LOCAL_VSM_FACE_STRIDE;
+    if (entry % LOCAL_VSM_FACE_STRIDE >= LOCAL_VSM_ENTRIES_PER_FACE || face >= constants.viewport_and_lights.w) { continue; }
+    let pe = page_table[entry];
+    let slot = pe.slot_and_flags & 0xffffu;
+    let proj = face_projections[face];
+    let desc = sampling_descriptors[entry];
+    var qualified = false;
+    if (slot < constants.atlas_and_frame.z) {
+      let m = meta_table[slot];
+      let mip = decode_entry_coords(entry).y;
+      if (m.virtual_entry == entry && m.transform_gen == proj.face_info.z && m.static_version == proj.face_info.w &&
+          (m.flags & (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID | LOCAL_VSM_FLAG_DIRTY | LOCAL_VSM_FLAG_COMPOSITE_SLOT)) == (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_VALID)) {
+        let xy = slot_to_atlas_xy(slot);
+        qualified = desc == local_vsm_pack_descriptor(xy.x, xy.y, mip, LOCAL_VSM_DESC_VALID);
+        if (m.reserved0 != 0u && m.reserved0 - 1u < constants.atlas_and_frame.z) {
+          let cs = m.reserved0 - 1u;
+          let c = meta_table[cs];
+          let cxy = slot_to_atlas_xy(cs);
+          // A paired current composite is the only qualified sampling product.
+          qualified = c.virtual_entry == entry && c.reserved0 == slot && cs != slot &&
+            (c.flags & (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_COMPOSITE_SLOT)) == (LOCAL_VSM_FLAG_ALLOCATED | LOCAL_VSM_FLAG_COMPOSITE_SLOT) &&
+            desc == local_vsm_pack_descriptor(cxy.x, cxy.y, mip, LOCAL_VSM_DESC_VALID);
+        }
+      }
+    }
+    if (qualified) { atomicAdd(&diagnostics[12], 1u); }
+    else {
+      sampling_descriptors[entry] = 0u; atomicAdd(&diagnostics[13], 1u);
+      // A clean metadata slot whose complete producer failed must not become
+      // a perpetual cache hit. Keep only its actual physical owner and force
+      // a full redraw in place on the next real request, even with no overlay.
+      if(slot<constants.atlas_and_frame.z && (pe.slot_and_flags & (LOCAL_VSM_FLAG_ALLOCATED<<16u))!=0u &&
+          meta_table[slot].virtual_entry==entry && (meta_table[slot].flags & (LOCAL_VSM_FLAG_ALLOCATED|LOCAL_VSM_FLAG_COMPOSITE_SLOT))==LOCAL_VSM_FLAG_ALLOCATED){
+        let retry=(meta_table[slot].flags|LOCAL_VSM_FLAG_DIRTY|REBUILD_IN_PLACE)&~(LOCAL_VSM_FLAG_STATIC_CACHED|LOCAL_VSM_FLAG_DYNAMIC_ONLY);
+        meta_table[slot].flags=retry;
+        page_table[entry].slot_and_flags=(pe.slot_and_flags&0xff00ffffu)|((retry&0xffu)<<16u);
+      }
+    }
+  }
+  if (word == 0u) { atomicStore(&diagnostics[15], constants.atlas_and_frame.w); }
 }
 `;

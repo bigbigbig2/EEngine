@@ -15,6 +15,7 @@ import { RESIDENT_CLUSTER_WGSL } from "../../gpu/ResidentClusterAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
 import { nativeCoverageEvaluationWgsl } from "../native/native_coverage.js";
+import { foliageWindConsumerWgsl, WIND_FIELD_FLAG_ACTIVE, WIND_FIELD_UNIFORM_WGSL } from "../foliage/foliage_wind.js";
 import { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS, LOCAL_VSM_STATIC_COST_BASE_WORDS } from "../../render/vsm/LocalVsmResources.js";
 
 // 6 disjoint bins inside LOCAL_VSM_MAX_DRAW_ITEMS (262,144 items, 0 extra VRAM):
@@ -297,6 +298,7 @@ fn flush_fs(in: FlushOut) -> @builtin(frag_depth) f32 {
  * routing static casters to static bins (strictly skipping DYNAMIC_ONLY pages!) and dynamic casters
  * to sparse dynamic composite bins (marking batch_dyn_mask & frame_dyn_mask). */
 export const VSM_LOCAL_CULL_WGSL = /* wgsl */ `
+${WIND_FIELD_UNIFORM_WGSL}
 ${LOCAL_VSM_ABI_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
@@ -356,6 +358,7 @@ const CASTER_DYNAMIC_FLAGS: u32 = ${GPU_INSTANCE_FLAGS.DynamicShadowCaster | GPU
 @group(1) @binding(4) var<storage, read_write> draw_items: array<LocalVsmDrawItem>;
 @group(1) @binding(5) var<storage, read_write> indirect_args: array<atomic<u32>>;
 @group(1) @binding(6) var<storage, read_write> diagnostics: array<atomic<u32>>;
+@group(1) @binding(7) var<uniform> foliage_wind_uniform: WindFieldUniform;
 
 fn project_sphere_uv_bounds(
   vp: mat4x4f,
@@ -459,7 +462,12 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
   let local_center = 0.5 * (c_cull.bounds_min + c_cull.bounds_max);
   let local_radius = length(0.5 * (c_cull.bounds_max - c_cull.bounds_min));
   let center_w = hot_instance_world_position(hot_inst, local_center);
-  let radius_w = max(local_radius * hot_inst.conservative_scale, 0.01);
+  // The same current-frame displacement bound as Native visibility. The
+  // previous extent is invalidated separately by the dirty-page publisher.
+  let wind_active = (bitcast<u32>(foliage_wind_uniform.domain_params.z) & ${WIND_FIELD_FLAG_ACTIVE}u) != 0u;
+  let wind_pad = select(0.0, max(0.0, foliage_wind_uniform.domain_params.y),
+    wind_active && (hot_inst.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
+  let radius_w = max(local_radius * hot_inst.conservative_scale, 0.01) + wind_pad;
 
   let double_sided = (hot_inst.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
   var is_masked = false;
@@ -523,6 +531,9 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
               draw_items[BIN_DYN_MASKED_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[10], 1u);
+            } else {
+              atomicMin(&indirect_args[29], BIN_DYN_MASKED_CAP);
+              atomicAdd(&diagnostics[14], 1u);
             }
           } else if (double_sided) {
             let dst = atomicAdd(&indirect_args[25], 1u);
@@ -530,6 +541,9 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
               draw_items[BIN_DYN_NONE_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[9], 1u);
+            } else {
+              atomicMin(&indirect_args[25], BIN_DYN_NONE_CAP);
+              atomicAdd(&diagnostics[14], 1u);
             }
           } else {
             let dst = atomicAdd(&indirect_args[21], 1u);
@@ -537,6 +551,9 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
               draw_items[BIN_DYN_BACK_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[8], 1u);
+            } else {
+              atomicMin(&indirect_args[21], BIN_DYN_BACK_CAP);
+              atomicAdd(&diagnostics[14], 1u);
             }
           }
         } else {
@@ -547,7 +564,11 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
               if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicAdd(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 1u); }
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[10], 1u);
-            } else if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
+            } else {
+              atomicMin(&indirect_args[13], BIN_STATIC_MASKED_CAP);
+              atomicAdd(&diagnostics[14], 1u);
+              if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
+            }
           } else if (double_sided) {
             let dst = atomicAdd(&indirect_args[9], 1u);
             if (dst < BIN_STATIC_NONE_CAP) {
@@ -555,7 +576,11 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
               if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicAdd(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 1u); }
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[9], 1u);
-            } else if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
+            } else {
+              atomicMin(&indirect_args[9], BIN_STATIC_NONE_CAP);
+              atomicAdd(&diagnostics[14], 1u);
+              if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
+            }
           } else {
             let dst = atomicAdd(&indirect_args[5], 1u);
             if (dst < BIN_STATIC_BACK_CAP) {
@@ -563,7 +588,11 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
               if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicAdd(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 1u); }
               atomicAdd(&diagnostics[7], 1u);
               atomicAdd(&diagnostics[8], 1u);
-            } else if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
+            } else {
+              atomicMin(&indirect_args[5], BIN_STATIC_BACK_CAP);
+              atomicAdd(&diagnostics[14], 1u);
+              if ((constants.partition_and_flags.z >> 16u) > 1u && !authored_dynamic) { atomicMax(&dirty_face_mask[max(STATIC_COST_BASE, DIRTY_FACE_NEXT_BASE + constants.atlas_and_frame.z) + (work.local_slot & 0xffffu)], 258u); }
+            }
           }
         }
       }
@@ -575,11 +604,46 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
 
 /** Perspective hardware-clipped page rasterization shader (Mesh + VG, Reverse-Z depth32float).
  * When `useComposite` is true, targets the paired composite_slot `(work.local_slot >> 16) - 1`. */
+/**
+ * Local page raster consumes the same resident vertex data and frozen wind
+ * publication as camera and directional visibility. Both opaque and native
+ * MASK variants use this identical position; no center/radius substitution.
+ */
+function localVsmWindBindingsWgsl(enabled: boolean): string {
+  if (!enabled) return "";
+  return /* wgsl */ `
+@group(1) @binding(6) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+${foliageWindConsumerWgsl(1, 7, 8, 9)}
+`;
+}
+
+function localVsmWorldVertexWgsl(enabled: boolean): string {
+  return enabled ? /* wgsl */ `
+  var world_pos = hot_instance_world_position(frame_inst, local_pos);
+  if ((frame_inst.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+    let cold_inst = source_instances[rec.instance_slot];
+    let has_vc = resident_has_vertex_color(cluster);
+    world_pos += foliage_wind_displace(
+      local_pos,
+      resident_normal(cluster, vert_id),
+      world_pos,
+      vec3f(frame_inst.affine_0.w, frame_inst.affine_1.w, frame_inst.affine_2.w),
+      cold_inst.bounds_min.xyz,
+      cold_inst.bounds_max.xyz,
+      has_vc,
+      select(vec4f(1.0), resident_color(cluster, vert_id), has_vc),
+      eengine_instance_wind_params_bits(cold_inst),
+      false
+    );
+  }` : "let world_pos = hot_instance_world_position(frame_inst, local_pos);";
+}
+
 export function vsmLocalRasterWgsl(
   clipDistances: boolean,
   binOffset: number,
   bankCount = 4,
-  useComposite = false
+  useComposite = false,
+  windEnabled = false
 ): string {
   const enableClip = clipDistances ? "enable clip_distances;\n" : "";
   const vsOut = clipDistances
@@ -657,6 +721,7 @@ ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${residentGeometryBanks(0, 4, bankCount)}
 ${RESIDENT_GEOMETRY_WGSL}
+${localVsmWindBindingsWgsl(windEnabled)}
 
 struct LocalVsmConstants {
   inverse_view_proj: mat4x4f,
@@ -714,7 +779,7 @@ fn vs(
   let corner = vid - tri_idx * 3u;
   let vert_id = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);
   let local_pos = resident_position(cluster, vert_id);
-  let world_pos = hot_instance_world_position(frame_inst, local_pos);
+  ${localVsmWorldVertexWgsl(windEnabled)}
 
   let work = dirty_pages.works[item.dirty_page_index];
   let proj = face_projections[work.face];
@@ -759,7 +824,8 @@ export function vsmLocalMaskedRasterWgsl(
   targetRasterClass: number,
   hashed = false,
   bankCount = 4,
-  useComposite = false
+  useComposite = false,
+  windEnabled = false
 ): string {
   const enableClip = clipDistances ? "enable clip_distances;\n" : "";
   const rayFront = program.inputs.some(input => input.name === RAY_MATERIAL_INPUT.front);
@@ -834,6 +900,7 @@ ${GPU_VISIBILITY_KEY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${residentGeometryBanks(0, 4, bankCount)}
 ${RESIDENT_GEOMETRY_WGSL}
+${localVsmWindBindingsWgsl(windEnabled)}
 
 struct LocalVsmConstants {
   inverse_view_proj: mat4x4f,
@@ -916,7 +983,7 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Mas
   let corner = vid - tri_idx * 3u;
   let vert_id = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);
   let local_pos = resident_position(cluster, vert_id);
-  let world_pos = hot_instance_world_position(frame_inst, local_pos);
+  ${localVsmWorldVertexWgsl(windEnabled)}
 
   let work = dirty_pages.works[item.dirty_page_index];
   let proj = face_projections[work.face];

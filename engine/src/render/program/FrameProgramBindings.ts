@@ -54,6 +54,8 @@ export type SceneFrameBindings = Readonly<{
   ambientOcclusionFarRadiusMeters?: number;
   screenSpaceReflections: Readonly<ScreenSpaceReflectionsSettings>;
   reflections: HybridReflectionsRuntime | null;
+  secondaryTransport?:import("../gi/SecondaryTransport.js").SecondaryTransport;
+  secondaryMediumBounds?:import("../gi/SecondaryMediumBounds.js").SecondaryMediumBounds;
   /** A ready OFF deferred sibling consumes this exact still-live material publication, not old SSSR. */
   reflectionOffPublication?: object;
   reflectionReset: boolean;
@@ -99,6 +101,10 @@ export type SceneFrameBindings = Readonly<{
   fogOwner?: import("../environment/FogView.js").FogView;
   sharedShadowVolumeOwner?: import("../lighting/SharedShadowVolumePass.js").SharedShadowVolumePass;
   worldQuery?: import("../WorldSceneQuery.js").WorldSceneQuerySnapshot | null;
+  /** Actual source-shadow demand of a published lit forward receiver, independent of GI. */
+  forwardShadowDemand?: boolean;
+  /** Intentional renderer visibility policy, not the readiness of any VSM/query. */
+  forwardVisibilityEnabled?: boolean;
   solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
   refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
   refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;
@@ -176,6 +182,9 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   }
   if ((request.globalIllumination !== undefined) !== (bindings.gi != null)) {
     throw new Error("FrameProgram GI producer and consumer are not atomically ready");
+  }
+  if(Boolean(request.fogDirectionalIncident)!==Boolean(bindings.fog?.directionalIncident&&bindings.fog.incidentBuffer)){
+    throw new Error("FrameProgram current fog direction incident profile changed");
   }
   if (
     (request.hasOit && !bindings.runtime.nativeMaterials?.hasOit) ||

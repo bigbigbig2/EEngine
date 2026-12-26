@@ -2,6 +2,7 @@ import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
   LIGHT_DATABASE_READ_CHUNK,
   LIGHT_FLAG_CASTS_SHADOW,
+  LIGHT_FLAG_SOURCE_SHADOW,
   LIGHT_FLAG_TWO_SIDED,
   POINT_LIGHT_DESCRIPTOR,
   RECT_AREA_LIGHT_DESCRIPTOR,
@@ -11,6 +12,7 @@ import { LOCAL_LIGHT_TYPES_WGSL, localLightConsumerHelpersWgsl } from "../../gpu
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import { ltcGgxWgsl } from "../ltc_ggx.js";
 import {
+  OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW,
   OPAQUE_DEFERRED_FLAG_COAT,
   OPAQUE_DEFERRED_FLAG_TRANSLUCENT,
   OPAQUE_DEFERRED_FLAG_CANOPY
@@ -27,7 +29,7 @@ import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 export const DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL = /* wgsl */ `
 fn deferred_local_requires_extended_from_s1(flags:u32,s1:ClosureSlab1Load) -> bool {
   return (flags & ${OPAQUE_DEFERRED_FLAG_COAT|OPAQUE_DEFERRED_FLAG_TRANSLUCENT|OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u ||
-    (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM|CLOSURE_PIXEL_FLAG_SLAB2|CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u;
+    (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM|CLOSURE_PIXEL_FLAG_SLAB2|CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u || closure_slab1_f90_source(s1)!=0u;
 }
 
 fn deferred_local_requires_extended(pixel: vec2u, flags: u32) -> bool {
@@ -45,7 +47,7 @@ fn deferred_local_requires_extended(pixel: vec2u, flags: u32) -> bool {
   // determine the precise direct closure; match deferred_local_load_route.
   if ((header.w & ${CLOSURE_TILE_FLAG_SLAB2|CLOSURE_TILE_FLAG_THIN_FILM|CLOSURE_TILE_FLAG_INDEPENDENT}u) != 0u) {
     let s1 = closure_pool_load_slab1(pixel);
-    if ((s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2|CLOSURE_PIXEL_FLAG_THIN_FILM|CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u) { return true; }
+    if ((s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2|CLOSURE_PIXEL_FLAG_THIN_FILM|CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u||closure_slab1_f90_source(s1)!=0u) { return true; }
   }
   return false;
 }
@@ -77,7 +79,7 @@ fn re_direct_base_eon(
   incident: GpuPrimitiveTypeTable,
   n: vec3f,
   v: vec3f,
-  diffuse: vec3f, f0: vec3f, roughness: f32, base_alpha: f32, ms_comp: vec3f, no_v: f32, eon: f32,
+  diffuse: vec3f, f0: vec3f, f90:f32, roughness: f32, base_alpha: f32, ms_comp: vec3f, no_v: f32, eon: f32,
   reflected: ptr<function, ReflectedLight>
 ) {
   let l = incident.direction;
@@ -86,6 +88,7 @@ fn re_direct_base_eon(
     return;
   }
   let h = normalize(l + v);
+  var h_spec = h;
   var no_h_spec = saturate(dot(n, h));
   var vo_h_spec = saturate(dot(v, h));
   var spec_alpha = base_alpha;
@@ -105,7 +108,7 @@ fn re_direct_base_eon(
         let hs_raw = l_cand * inverseSqrt(l_len2) + v;
         let hs_len2 = dot(hs_raw, hs_raw);
         if (hs_len2 > 1.0e-12) {
-          let h_spec = hs_raw * inverseSqrt(hs_len2);
+          h_spec = hs_raw * inverseSqrt(hs_len2);
           no_h_spec = saturate(dot(n, h_spec));
           vo_h_spec = saturate(dot(v, h_spec));
         }
@@ -115,10 +118,10 @@ fn re_direct_base_eon(
     }
     spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
   }
-  let direct_fresnel = F_OpenPBR_Direct(f0, vec3f(1.0), 1.0, vo_h_spec, false);
-  let dv_spec = V_GGX_SmithCorrelated(spec_alpha, no_l, no_v) * D_GGX(spec_alpha * spec_alpha, no_h_spec * no_h_spec) * mrp_norm_spec;
+  let direct_fresnel = F_OpenPBR_Direct(f0, vec3f(1.0), f90, vo_h_spec, false);
+  let dv_spec = V_GGX_SmithCorrelated(spec_alpha, no_l, no_v) * D_GGX_Projected(spec_alpha * spec_alpha, n, h_spec, no_h_spec) * mrp_norm_spec;
   let spec_radiance = incident.color * (no_l * dv_spec) * direct_fresnel * ms_comp;
-  let diff_trans = openpbr_dielectric_diffuse_trans(f0, direct_fresnel, no_v, roughness, false, false);
+  let diff_trans = select(vec3f(1.0),openpbr_dielectric_diffuse_trans(f0, direct_fresnel, no_v, roughness, false, false,f90),f90>0.0);
   let eon_diff = openpbr_eon_diffuse_brdf_pi(diffuse, eon, no_l, no_v, dot(l, v));
   let diff_radiance = incident.color * (eon_diff * diff_trans * RECIPROCAL_PI * no_l);
   let contrib = diff_radiance + spec_radiance;
@@ -141,7 +144,8 @@ export function nativeLocalLighting(
   precomputedLocalVsmMask = false,
   assumeExtendedRoute = false,
   assumeBaseRoute = false,
-  wavePreloadedSlab1 = false
+  wavePreloadedSlab1 = false,
+  forwardReceiverQualification = false
 ): { declarations: string; source: string } {
   const lookupDeclaration = finalPixel
     ? ""
@@ -153,26 +157,33 @@ export function nativeLocalLighting(
     : "local_lookup[local_light_cluster(vec2u(pixel), view_depth, local_parameters)]";
   const usePrecomputedMask = finalPixel && localShadows && deferredPacked && precomputedLocalVsmMask;
   const localShadowHelpers = finalPixel && localShadows && !usePrecomputedMask ? VSM_LOCAL_SAMPLING_WGSL : "";
+  const localVisibilityPending = finalPixel && localShadows ? "var<private> native_local_visibility_pending:bool;" : "";
   const localShadowEval =
     finalPixel && localShadows
       ? usePrecomputedMask
-        ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u && light_shadow_id < 8u) {
-      let vm = local_vsm_vis_mask[pixel_u.y * settings.dimensions.x + pixel_u.x];
-      let vw = select(vm.x, vm.y, light_shadow_id >= 4u);
+        ? `if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u && shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u ) {
+      let pi=pixel_u.y*settings.dimensions.x+pixel_u.x;
+      let vm=local_vsm_vis_mask[2u*settings.dimensions.x*settings.dimensions.y+(pi>>2u)];
+      if(light_shadow_id>=8u||((vm>>(((pi&3u)*8u)+(light_shadow_id&7u)))&1u)==0u){native_local_visibility_pending=true;return;}
+      let vw=local_vsm_vis_mask[2u*pi+(light_shadow_id>>2u)];
       shadow = min(shadow, f32((vw >> ((light_shadow_id & 3u) * 8u)) & 0xffu) * (1.0 / 255.0));
     }`
         : deferredPacked
-          ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
+          ? `if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u && shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
       let geom_n_vsm = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, world_pos, geom_n_vsm, mapped_normal, vec2f(pixel_u) + vec2f(0.5)));
+      let qv=vsm_sample_local_shadow_qualified(light_shadow_id,light_pos,world_pos,geom_n_vsm,mapped_normal,vec2f(pixel_u)+vec2f(0.5),false,local_vsm_primary_world_pixel(world_pos,settings.camera_position_exposure.xyz));
+      if(!qv.valid){native_local_visibility_pending=true;return;}
+      shadow=min(shadow,qv.visibility);
     }`
           : `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
-      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, geometry.position, geometry.geometric_normal, geometry.shading_normal, pixel));
+      let qv=vsm_sample_local_shadow_qualified(light_shadow_id,light_pos,geometry.position,geometry.geometric_normal,geometry.shading_normal,pixel,false,-1.0);
+      if(!qv.valid){native_local_visibility_pending=true;return;}
+      shadow=min(shadow,qv.visibility);
     }`
       : "";
   const localContactEval =
     finalPixel && localContactShadows
-      ? `if (shadow > 0.0) {
+      ? `if (${deferredPacked ? `(rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u && ` : ""}shadow > 0.0) {
       let cs_channel = select(
         select(
           select(
@@ -267,7 +278,7 @@ fn native_local_accumulate_rect(
     }
     if (!ltc_ctx_ready(*ltc_ctx)) {
       if (!extended) {
-        *ltc_ctx = ltc_prepare_base_pixel(mapped_normal,view_dir,(*fast_surf).roughness,(*fast_surf).f0);
+        *ltc_ctx = ltc_prepare_base_pixel(mapped_normal,view_dir,(*fast_surf).roughness,(*fast_surf).f0,(*fast_surf).f90);
       } else {
         ensure_direct_extended_surface(pixel_u,rt2,local_s1,surf_ext,ext_ready);
         *ltc_ctx = ltc_prepare_pixel(SurfaceGeometry(mapped_normal, mapped_normal, world_pos, view_dir), (*surf_ext).material);
@@ -324,7 +335,9 @@ fn native_local_accumulate_rect(
         coat_f = val;
       }
     }
-    let spec_fresnel = ltc_ctx_spec_fresnel(ctx);
+    var source_f90=(*fast_surf).f90;
+    if extended{source_f90=(*surf_ext).material.specularF90;}
+    let spec_fresnel = ltc_ctx_spec_fresnel(ctx,source_f90);
     let base_atten = ltc_ctx_base_attenuation(ctx);
     let coat_radiance = select(vec3f(0.0), eff_radiance * (ltc_ctx_coat_fresnel(ctx) * coat_f), has_coat_ctx);
     let total_diff = eff_radiance * (*fast_surf).diffuse * (f_diff * base_atten);
@@ -344,6 +357,7 @@ struct NativeFastLocalSurface {
   diffuse: vec3f,
   roughness: f32,
   f0: vec3f,
+  f90:f32,
   base_alpha: f32,
   ms_comp: vec3f,
   no_v: f32,
@@ -363,7 +377,7 @@ fn native_ensure_fast_surface(
   }
   let rt0 = textureLoad(deferred_rt0, vec2i(pixel_u), 0);
   let rt1 = textureLoad(deferred_rt1, vec2i(pixel_u), 0);
-  let roughness = deferred_decode_roughness(rt1.a);
+  let roughness = deferred_decode_base_roughness(rt1.a);
   let f0 = rt1.rgb * rt1.rgb;
   let no_v = saturate(dot(mapped_normal, view_dir));
   let ms_p = clamp(roughness, 0.002, 1.0);
@@ -376,6 +390,7 @@ fn native_ensure_fast_surface(
   (*surf).diffuse = rt0.rgb * rt0.rgb;
   (*surf).roughness = roughness;
   (*surf).f0 = f0;
+  (*surf).f90=deferred_base_f90(rt1.a);
   (*surf).base_alpha = max(roughness * roughness, 1.0e-4);
   (*surf).ms_comp = vec3f(1.0) + f0 * (1.0 / ms_e - 1.0);
   (*surf).no_v = no_v;
@@ -386,7 +401,7 @@ fn native_ensure_fast_surface(
 
 // Algebraically identical to re_direct_physical when no extended closure slab (coat/fuzz/aniso/thin-film/SSS/EON) is active.
 fn re_direct_standard_fast(incident: GpuPrimitiveTypeTable,n: vec3f,v: vec3f,surf: NativeFastLocalSurface,reflected: ptr<function,ReflectedLight>) {
-  re_direct_base_eon(incident,n,v,surf.diffuse,surf.f0,surf.roughness,surf.base_alpha,surf.ms_comp,surf.no_v,surf.eon,reflected);
+  re_direct_base_eon(incident,n,v,surf.diffuse,surf.f0,surf.f90,surf.roughness,surf.base_alpha,surf.ms_comp,surf.no_v,surf.eon,reflected);
 }
 
 `;
@@ -419,7 +434,7 @@ fn re_direct_standard_fast(incident: GpuPrimitiveTypeTable,n: vec3f,v: vec3f,sur
     if (shadow<=0.0) { return; }
     native_ensure_fast_surface(pixel_u,mapped_normal,view_dir,fast_surf);
     if (!ltc_ctx_ready(*ltc_ctx)) {
-      *ltc_ctx=ltc_prepare_base_pixel(mapped_normal,view_dir,(*fast_surf).roughness,(*fast_surf).f0);
+      *ltc_ctx=ltc_prepare_base_pixel(mapped_normal,view_dir,(*fast_surf).roughness,(*fast_surf).f0,(*fast_surf).f90);
     }
     let inv_dist=inverseSqrt(max(dist2,1.0e-10));
     var range_window=1.0;
@@ -440,7 +455,7 @@ fn re_direct_standard_fast(incident: GpuPrimitiveTypeTable,n: vec3f,v: vec3f,sur
     if ltc_ctx_need_spec_full(ctx) {
       f_spec=ltc_eval_rect_world(d_center,source.right_half,source.up_half,mapped_normal,view_dir,ltc_ctx_inv_m(ctx),behind,false);
     }
-    let spec_fresnel=ltc_ctx_spec_fresnel(ctx);
+    let spec_fresnel=ltc_ctx_spec_fresnel(ctx,(*fast_surf).f90);
     let base_atten=ltc_ctx_base_attenuation(ctx);
     let total_diff=eff_radiance*(*fast_surf).diffuse*(f_diff*base_atten);
     let total_spec=eff_radiance*spec_fresnel*(f_spec*base_atten);
@@ -492,7 +507,7 @@ ${baseRect}
 }
 fn shade_standard_material_direct(pixel_u:vec2u,dims:vec2u,reverse_z:f32,rt2:vec2u,world_pos:vec3f,mapped_normal:vec3f,view_dir:vec3f,view_depth:f32)->vec4f {
   var reflected:ReflectedLight;
-  var fast_surf=NativeFastLocalSurface(vec3f(0.0),0.5,vec3f(0.04),0.25,vec3f(1.0),0.5,1.0,0.0,0u);
+  var fast_surf=NativeFastLocalSurface(vec3f(0.0),0.5,vec3f(0.04),1.0,0.25,vec3f(1.0),0.5,1.0,0.0,0u);
   var directional_mask=directional_lights_iteration_mask(&node);
   if directional_mask!=0u {
     native_ensure_fast_surface(pixel_u,mapped_normal,view_dir,&fast_surf);
@@ -618,7 +633,7 @@ fn shade_standard_material_direct(
   view_depth: f32${wavePreloadedSlab1 ? ", wave_s1:ClosureSlab1Load, wave_preloaded:bool" : ""}
 ) -> vec4f {
   var reflected:ReflectedLight;
-  var fast_surf = NativeFastLocalSurface(vec3f(0.0), 0.5, vec3f(0.04), 0.25, vec3f(1.0), 0.5, 1.0, 0.0, 0u);
+  var fast_surf = NativeFastLocalSurface(vec3f(0.0),0.5,vec3f(0.04),1.0, 0.25, vec3f(1.0), 0.5, 1.0, 0.0, 0u);
   ${wavePreloadedSlab1 ? `var route:NativeLocalClosureRoute;
   if wave_preloaded {
     route=NativeLocalClosureRoute(deferred_local_requires_extended_from_s1(rt2.y,wave_s1),wave_s1);
@@ -673,6 +688,43 @@ ${ltcVarInit}
   return vec4f(reflected.diffuse + reflected.specular,canopy_atten);
 }`
     : /* wgsl */ `
+${forwardReceiverQualification ? `
+var<private> native_forward_receives_shadow:bool;
+var<private> native_forward_unqualified_local:bool;
+var<private> native_forward_local_input_pending:bool;
+// A forward layer cannot use opaque primary VSM visibility. The actual
+// source's armed shadow role (including an allocation sentinel) is never
+// interpreted as clear. Capture qualification can additionally preserve
+// authored demand when the receiver's actual visibility policy is armed.
+fn native_forward_shadow_unknown(flags:u32)->bool{
+ return native_forward_receives_shadow && (flags & ${LIGHT_FLAG_CASTS_SHADOW|LIGHT_FLAG_SOURCE_SHADOW}u)!=0u;
+}
+// Eligibility must not depend on whether one randomly selected emitter
+// point happened to produce zero. Otherwise the continuation would only
+// integrate positive preceding draws and its estimator would be biased.
+fn native_forward_punctual_support(center:vec3f,radius:f32,range:f32,color:vec3f,geometry:SurfaceGeometry,material:StandardMaterial)->bool{
+ let d=center-geometry.position;
+ if !any(color>vec3f(0.0)){return false;}
+ if range>0.0 && range<1e18 && length(d)-radius>=range{return false;}
+ return material.independentKind!=0u || material.translucencyWeight>0.0 ||
+   material.coatFactor>0.0 || dot(d,geometry.shading_normal)+radius>0.0;
+}
+fn native_forward_rect_support(center:vec3f,rh:vec3f,uh:vec3f,dir:vec3f,range:f32,color:vec3f,flags:u32,geometry:SurfaceGeometry,material:StandardMaterial)->bool{
+ if !any(color>vec3f(0.0)){return false;}
+ let d=center-geometry.position;
+ if (flags&${LIGHT_FLAG_TWO_SIDED}u)==0u && dot(-d,dir)<=0.0{return false;}
+ let nearest=d+rh*clamp(dot(-d,rh)/max(dot(rh,rh),1e-12),-1.0,1.0)+uh*clamp(dot(-d,uh)/max(dot(uh,uh),1e-12),-1.0,1.0);
+ if range>0.0&&range<1e18&&dot(nearest,nearest)>=range*range{return false;}
+ let n=geometry.shading_normal;
+ return material.independentKind!=0u || material.translucencyWeight>0.0||material.coatFactor>0.0||dot(d,n)+abs(dot(rh,n))+abs(dot(uh,n))>0.0;
+}
+fn native_forward_sampled(incident:GpuPrimitiveTypeTable,geometry:SurfaceGeometry,material:StandardMaterial,occ:NativeSurfaceOcclusion,reflected:ptr<function,ReflectedLight>){
+ var inc=incident;
+ inc.color*=native_light_visibility(1.0,native_micro_visibility(inc.direction,occ));
+ re_direct_physical(inc,geometry,material,reflected);
+}
+
+` : ""}
 fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, pixel: vec2f, ltc_ctx: ptr<function, LtcPixelContext>, reflected: ptr<function, ReflectedLight>) {
   let slot = tuple & 0xffffffu;
   let kind = tuple >> 24u;
@@ -684,10 +736,12 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     // Unshadowed authored source is a true sample of the original emission, not LTC at the center.
     // Shadowed authored sources require a qualified actual visibility route at frame admission.
-    if (authored_rect_needs_sample(source) || material.independentKind != 0u) {
-      if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }
+    if (${forwardReceiverQualification ? "true" : "authored_rect_needs_sample(source) || material.independentKind != 0u"}) {
+      ${forwardReceiverQualification ? `if !native_forward_rect_support(source.position,source.right_half,source.up_half,source.direction,source.distance,source.color,source.flags,geometry,material){return;}
+      if native_forward_shadow_unknown(source.flags){native_forward_unqualified_local=true;return;}` : ""}
+      ${forwardReceiverQualification ? "" : `if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }`}
       let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
-      re_direct_physical(authored_rect_sample_incident(&node,slot,source,geometry.position,xi),geometry,material,reflected);
+      ${forwardReceiverQualification ? "native_forward_sampled(authored_rect_sample_incident(&node,slot,source,geometry.position,xi),geometry,material,occlusion,reflected);" : "re_direct_physical(authored_rect_sample_incident(&node,slot,source,geometry.position,xi),geometry,material,reflected);"}
       return;
     }
     if (!any(source.color != vec3f(0.0))) {
@@ -731,10 +785,14 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
   } else {
     if (kind == 0u) {
       let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      ${forwardReceiverQualification ? `if native_forward_shadow_unknown(source.flags){
+        if native_forward_punctual_support(source.position,source.radius,source.distance,source.color,geometry,material){native_forward_unqualified_local=true;}
+        return;
+      }` : ""}
       if (source.quadratic_smooth > 0.0 || (material.independentKind != 0u && source.radius > 0.0)) {
-        if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }
+        ${forwardReceiverQualification ? "" : `if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }`}
         let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
-        re_direct_physical(sample_finite_point_incident(source,geometry.position,xi),geometry,material,reflected);
+        ${forwardReceiverQualification ? "native_forward_sampled(sample_finite_point_incident(source,geometry.position,xi),geometry,material,occlusion,reflected);" : "re_direct_physical(sample_finite_point_incident(source,geometry.position,xi),geometry,material,reflected);"}
         return;
       }
       light_flags = source.flags;
@@ -743,10 +801,14 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
       inc_punctual = get_point_light_info(source, geometry.position);
     } else {
       let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+      ${forwardReceiverQualification ? `if native_forward_shadow_unknown(source.flags){
+        if native_forward_punctual_support(source.position,source.radius,source.distance,source.color,geometry,material){native_forward_unqualified_local=true;}
+        return;
+      }` : ""}
       if (source.quadratic_smooth > 0.0 || (material.independentKind != 0u && source.radius > 0.0)) {
-        if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }
+        ${forwardReceiverQualification ? "" : `if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }`}
         let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
-        re_direct_physical(sample_finite_spot_incident(source,geometry.position,xi),geometry,material,reflected);
+        ${forwardReceiverQualification ? "native_forward_sampled(sample_finite_spot_incident(source,geometry.position,xi),geometry,material,occlusion,reflected);" : "re_direct_physical(sample_finite_spot_incident(source,geometry.position,xi),geometry,material,reflected);"}
         return;
       }
       light_flags = source.flags;
@@ -761,7 +823,7 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
       dot(geometry.shading_normal, inc_punctual.direction) > 0.0 ||
       material.translucencyWeight > 0.0 ||
       (material.coatFactor > 0.0 && dot(material.coatNormal, inc_punctual.direction) > 0.0);
-    if (!can_light) {
+    if (!can_light${forwardReceiverQualification?" && material.independentKind==0u":""}) {
       return;
     }
   }
@@ -826,7 +888,8 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
   }
   // Poison stale output for the HDR numeric gate; rgba16float may clamp the sentinel.
   if local_data.abi != 1u || local_data.epoch != local_parameters.context.x || local_data.frame != local_parameters.context.y || local_data.frame != shading_view.frame_index || local_parameters.grid.x != shading_view.width || local_parameters.grid.y != shading_view.height || local_data.publication != local_parameters.context.z || local_data.admitted != local_parameters.context.w || (local_data.flags & 12u) != 0u {
-    return vec3f(3.402823e38);
+    ${forwardReceiverQualification ? `native_forward_local_input_pending=true;
+    return reflected.diffuse+reflected.specular+select(material.emissive,vec3f(0.0),shading_view.lighting_mode==4u);` : "return vec3f(3.402823e38);"}
   }
   var ltc_ctx: LtcPixelContext;
   ltc_ctx.flags_coat_f = 0u;
@@ -864,6 +927,7 @@ ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}
 ${ltcDecl}
 ${localShadowHelpers}
+${localVisibilityPending}
 ${shadingBody}
 `,
   };

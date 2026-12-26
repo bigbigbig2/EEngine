@@ -80,6 +80,10 @@ export interface PackedVisibilityPrepareJob {
   }>;
   /** True when lazy dynamic_velocity is active for this frame (wind, ground cover, or impostors). */
   readonly hasDynamicVelocity?: boolean;
+  readonly windOwner?: import("../foliage/GlobalWindField.js").GlobalWindField;
+  readonly effectiveGeometryRevision?: number;
+  readonly geometryCoverageRevision?: number;
+  readonly staticHzbEligible?: boolean;
 }
 export interface PackedVisibilityJob extends PackedVisibilityPrepareJob {
   readonly prepared: PreparedPackedVisibility;
@@ -257,7 +261,7 @@ export class PackedVisibilityPass {
       existing.runtime.handle === job.runtime.handle &&
       existing.scene === job.scene.instances &&
       existing.productEpoch === epoch &&
-      existing.material === job.runtime.nativeMaterials.publication
+      existing.material === job.runtime.nativeMaterials.publication && existing.execution.globalWindOwner === (job.windOwner ?? this.graphics.globalWind)
     ) {
       execution = existing.execution;
     } else {
@@ -268,7 +272,8 @@ export class PackedVisibilityPass {
         camera,
         job.frameGeometryBudget?.maxBytes,
         true,
-        existing?.execution
+        existing?.execution,
+        "opaque",undefined,undefined,undefined,job.windOwner??this.graphics.globalWind
       );
       this.#views.set(camera, {
         runtime: job.runtime,
@@ -337,7 +342,9 @@ export class PackedVisibilityPass {
       temporalRevs: data.temporalRevs,
       scheme2b: scheme2b?.resolveBegin(),
       hasDynamicVelocity: data.hasDynamicVelocity,
-      sceneContentRevision: data.scene.contentRevision,
+      sceneContentRevision: data.effectiveGeometryRevision ?? data.scene.contentRevision,
+      staticHzbEligible:data.staticHzbEligible===true && data.effectiveGeometryRevision!==undefined && data.geometryCoverageRevision!==undefined,
+      geometryCoverageRevision:data.geometryCoverageRevision,
       streamingContentRevision: data.streamingRuntime?.contentRevision ?? 0
     });
   }

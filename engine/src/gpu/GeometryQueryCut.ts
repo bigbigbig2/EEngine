@@ -34,6 +34,9 @@ export interface GeometryQueryCut {
   readonly clusters: readonly number[];
   readonly pages: readonly number[];
   readonly primitiveCount: number;
+  /** Conservative original group bounds for exact triangles not retained.
+   * A group is a query request identity, never a substitute rendered surface. */
+  readonly missingGroups?: readonly number[];
 }
 
 export function geometryQueryCut(
@@ -143,4 +146,75 @@ export function geometryQueryCut(
     pages: Object.freeze([...pages].sort((a, b) => a - b)),
     primitiveCount
   });
+}
+
+/** Frontier over the validated refinement DAG: each unretained exact leaf is
+ * covered by a missing group. Coalesce whole unavailable branches, preserving
+ * real parent bounds and exact source identities on resident branches. */
+export function geometryQueryPartialExactCut(
+  full: GeometryQueryCut, selectedClusters: ReadonlySet<number>
+): GeometryQueryCut {
+  const index=geometryQueryIndex(full.descriptor);
+  const word=(at:number)=>index.view.getUint32(at,true);
+  const retained=full.clusters.filter(cluster=>selectedClusters.has(cluster));
+  const ancestor=new Uint8Array(index.groupCount),queue:number[]=[];
+  const visit=(group:number)=>{if(ancestor[group]===0){ancestor[group]=1;queue.push(group);}};
+  for(const cluster of retained)visit(geometryQueryClusterGroup(index,cluster));
+  for(let cursor=0;cursor<queue.length;cursor++){
+    const group=queue[cursor]!;
+    for(let i=index.incomingOffsets[group]!;i<index.incomingOffsets[group+1]!;i++)
+      visit(geometryQueryClusterGroup(index,index.incomingClusters[i]!));
+  }
+  const missing=new Set<number>(),visited=new Uint8Array(index.groupCount);
+  const stack=Array.from(index.roots);
+  while(stack.length){
+    const group=stack.pop()!;
+    if(visited[group])continue;
+    visited[group]=1;
+    const at=index.groups+group*64;
+    if(!full.assets[word(at+4)]?.active)continue;
+    if(!ancestor[group]){missing.add(group);continue;}
+    const begin=word(at+8),end=begin+word(at+12);
+    for(let cluster=begin;cluster<end;cluster++){
+      const child=word(index.clusters+cluster*8);
+      if(child!==0xffffffff)stack.push(child);
+      else if(!selectedClusters.has(cluster))missing.add(group);
+    }
+  }
+  const pages=new Set<number>();
+  let primitiveCount=0;
+  for(const cluster of retained){
+    const group=geometryQueryClusterGroup(index,cluster);
+    pages.add(word(index.groups+group*64));
+    primitiveCount+=word(index.clusters+cluster*8+4)&65535;
+  }
+  return Object.freeze({...full,clusters:Object.freeze(retained),
+    pages:Object.freeze([...pages].sort((a,b)=>a-b)),primitiveCount,
+    missingGroups:Object.freeze([...missing].sort((a,b)=>a-b))});
+}
+
+/** Resolve a genuine missing group feedback key to its exact descendant page
+ * set. Never request the coarse parent's page as a source-triangle substitute. */
+const missingPageCache=new WeakMap<GeometryQueryCut,Map<number,readonly number[]>>();
+export function geometryQueryMissingGroupPages(cut:GeometryQueryCut,groupId:number):readonly number[]{
+  if(!cut.missingGroups?.includes(groupId))return [];
+  let cache=missingPageCache.get(cut);
+  if(cache===undefined){cache=new Map();missingPageCache.set(cut,cache);}
+  const prior=cache.get(groupId);if(prior!==undefined)return prior;
+  const index=geometryQueryIndex(cut.descriptor);
+  const word=(at:number)=>index.view.getUint32(at,true);
+  const stack=[groupId],seen=new Set<number>(),pages=new Set<number>();
+  const retained=new Set(cut.clusters);
+  while(stack.length){
+    const group=stack.pop()!;
+    if(seen.has(group))continue;
+    seen.add(group);
+    const at=index.groups+group*64;
+    for(let c=word(at+8);c<word(at+8)+word(at+12);c++){
+      const child=word(index.clusters+c*8);
+      if(child!==0xffffffff)stack.push(child);
+      else if(!retained.has(c))pages.add(word(at));
+    }
+  }
+  const result=Object.freeze([...pages].sort((a,b)=>a-b));cache.set(groupId,result);return result;
 }

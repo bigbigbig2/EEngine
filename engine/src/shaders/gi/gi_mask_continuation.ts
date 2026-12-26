@@ -40,8 +40,10 @@ fn gi_continue_mask(@builtin(global_invocation_id) id: vec3u) {
     ray.originNear.w = hit.surface.x;
     ray.rules.x = (ray.rules.x & 15u) | ((hit.identity.y + 1u) << 4u);
     ray.rules.w = hit.geometry.z;
+    ray.rules.y &= 15u; // rejected MASK resumes original ordered ray, never solid-spawn payload
     atomicMax(&continuationDispatch[0], (id.x / ${GI_MASK_CONTINUATION_WORKGROUP}u) + 1u);
     atomicMax(&continuationDispatch[4], (id.x / 64u) + 1u);
+    if arrayLength(&continuationDispatch)>8u{atomicMax(&continuationDispatch[8],1u);}
   } else if gi_needs_coverage(hit) && coverage[id.x].emission.w != 2.0 {
     hits[id.x].identity.x = 2u;
   }
@@ -61,8 +63,10 @@ fn gi_step_mask(@builtin(global_invocation_id) id: vec3u) {
     ray.originNear.w = hit.surface.x;
     ray.rules.x = (ray.rules.x & 15u) | ((hit.identity.y + 1u) << 4u);
     ray.rules.w = hit.geometry.z;
+    ray.rules.y &= 15u; // rejected MASK resumes original ordered ray, never solid-spawn payload
     atomicMax(&continuationDispatch[0], (id.x / ${GI_MASK_CONTINUATION_WORKGROUP}u) + 1u);
     atomicMax(&continuationDispatch[4], (id.x / 64u) + 1u);
+    if arrayLength(&continuationDispatch)>8u{atomicMax(&continuationDispatch[8],1u);}
   } else if gi_needs_coverage(hit) && coverage[id.x].emission.w != 2.0 {
     hits[id.x].identity.x = 2u;
   }

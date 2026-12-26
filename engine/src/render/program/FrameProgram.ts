@@ -120,6 +120,8 @@ export type FrameProgramRequest = FrameProgramBase &
         hasTransparency?: boolean;
         /** True when at least one BLEND instance uses on-demand Layered OIT (`transparency_order === "oit"`). */
         hasOit?: boolean;
+        /** Actual previously observed OIT fragment admission; compiled graph extent. */
+        oitArenaBytes?:number;
         /** True when at least one BLEND instance uses Post-TSR Separate Translucency (`transparency_order === "separate"`). */
         hasSeparateTranslucency?: boolean;
         /** True when at least one visible instance uses Card I/M6 Solid Glass Dual-Interface Refraction (`transmission_factor > 0`). */
@@ -145,6 +147,10 @@ export type FrameProgramRequest = FrameProgramBase &
         aerialPerspective?: boolean;
         clouds?: boolean;
         fog?: boolean;
+        /** Current authored non-neutral froxel extinction side product, internal profile. */
+        fogRgbExtinction?:boolean;
+        /** Current bounded off-axis physical source incident publication. */
+        fogDirectionalIncident?:boolean;
         precipitationOcclusion?: boolean;
         precipitation?: boolean;
         lightningBolt?: boolean;
@@ -286,9 +292,9 @@ const PRODUCT_SPEC: Readonly<
     producer: "transparency",
     domain: "internal-full",
     format: "structured-buffer",
-    value: "four packed near depth and transmission layers",
+    value: "exact fragment depth/identity/alpha/radiance with bounded arena and explicit pending fallback",
     coverage: "full internal",
-    invalid: "0xffffffff",
+    invalid: "pending overflow",
     version: "frame",
   },
   "final-temporal-mask": {
@@ -650,7 +656,7 @@ const INPUT_CONTRACTS: Readonly<
     "transparency-near": { domain: "internal-full", value: "ordered near-layer premultiplied radiance" },
     "transparency-layers": {
       domain: "internal-full",
-      value: "four packed near depth and transmission layers",
+      value: "exact fragment depth/identity/alpha/radiance with bounded arena and explicit pending fallback",
     },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     depth: { domain: "internal-full", value: "reverse depth" },
@@ -850,13 +856,13 @@ function structuralKey(request: FrameProgramRequest): string {
     `|${request.virtualGeometry ? 1 : 0}|${request.virtualBankCount}|${request.virtualTextureBanks ?? 0}` +
     `|${request.previousHzb ? 1 : 0}|${request.currentHzbLateRecheck ? 1 : 0}|${setsKey}|${request.textureBankMask ?? 0xffff}` +
     `|${request.hasLit ? 1 : 0}|${request.bootstrapShading === true ? 1 : 0}|${(request.hasOpaqueLit ?? request.hasLit) ? 1 : 0}` +
-    `|${request.hasTransparency ? 1 : 0}|${frameHasOit(request) ? 1 : 0}|${frameHasSeparateTranslucency(request) ? 1 : 0}|${frameHasRefractiveTransmission(request) ? 1 : 0}|${frameHasRefractiveCaustics(request) ? 1 : 0}` +
+    `|${request.hasTransparency ? 1 : 0}|${frameHasOit(request) ? 1 : 0}|${request.oitArenaBytes??0}|${frameHasSeparateTranslucency(request) ? 1 : 0}|${frameHasRefractiveTransmission(request) ? 1 : 0}|${frameHasRefractiveCaustics(request) ? 1 : 0}` +
     `|${request.hasImpostors ? 1 : 0}|${request.hasGroundCover ? 1 : 0}|${request.hasSunShadow ? 1 : 0}` +
     `|${request.globalIllumination ?? "off"}|${request.reflectionProfile ?? "off"}|${request.reflectionResolution ?? "low-rate"}` +
     `|${request.reflectionProfile === "base" && request.reflectionDebugLobe === 1 ? 1 : 0}` +
     `|${request.aoProfile ?? "off"}|${request.shadowProfile ?? "off"}|${request.localShadows ? 1 : 0}` +
     `|${request.physicalEnvironment ? 1 : 0}|${request.aerialPerspective !== false ? 1 : 0}` +
-    `|${request.clouds ? 1 : 0}|${request.fog ? 1 : 0}` +
+    `|${request.clouds ? 1 : 0}|${request.fog ? 1 : 0}|${request.fogRgbExtinction?1:0}|${request.fogDirectionalIncident?1:0}` +
     `|${request.precipitationOcclusion ? 1 : 0}|${request.precipitation ? 1 : 0}|${request.lightningBolt ? 1 : 0}` +
     `|${request.environmentSource}|${request.fsr3Enabled !== false ? 1 : 0}|${request.bloomEnabled !== false ? 1 : 0}` +
     `|${request.lensFlareEnabled === true ? 1 : 0}|${request.localExposureEnabled === true ? 1 : 0}` +

@@ -176,6 +176,16 @@ export function pipelineCompilationConcurrency(
   );
 }
 
+/** Construct a native shader module only when the existing compilation queue
+ * actually admits the caller's factory. Multiple entry-point jobs sharing the
+ * same immutable descriptor reuse the exact one module, not one parse per job.
+ * Call the returned getter inside queue.run; creating it does no native work.
+ */
+export function lazyPipelineShaderModule(device:GPUDevice,descriptor:()=>GPUShaderModuleDescriptor):()=>GPUShaderModule{
+  let module:GPUShaderModule|undefined;
+  return ()=>module??=device.createShaderModule(descriptor());
+}
+
 export enum PipelineCompilationPriority {
   /** Speculative/post-first-frame pre-warming (e.g. GI) that fills idle compiler slots without delaying first-frame readiness. */
   Background = -100,

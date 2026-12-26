@@ -381,14 +381,17 @@ export class LocalLightWorkGenerator {
     const sparse = request.mode === LOCAL_LIGHT_MODE.SPARSE && n > 0;
     const tiles = Math.ceil(width / 32) * Math.ceil(height / 32);
     const clusters = sparse ? tiles * 24 : 1;
-    const capacity = sparse ? (request.indexCapacity ?? LOCAL_LIGHT_INDEX_CAPACITY) : 0;
+    if(sparse && (Math.ceil(clusters/64)*64*Math.max(1,n)>0xffffffff || Math.ceil(clusters/64)>this.device.limits.maxComputeWorkgroupsPerDimension)){
+      return this.prepare({...request,mode:LOCAL_LIGHT_MODE.DIRECT});
+    }
+    let capacity = sparse ? (request.indexCapacity ?? LOCAL_LIGHT_INDEX_CAPACITY) : 0;
     const bounds = 0;
     const taskCounts = 8 * n;
     const taskPrefix = taskCounts + n;
     const counts = taskPrefix + n;
     const cursors = counts + clusters;
     const occupancy = cursors + clusters;
-    let scratchWords = occupancy + (sparse ? tiles : 1);
+    let scratchWords = sparse ? occupancy + tiles : 1;
     const scanStages: ScanStage[] = [];
     const planScan = (source: number, destination: number, count: number): void => {
       const blocks = Math.ceil(count / 256);
@@ -418,15 +421,26 @@ export class LocalLightWorkGenerator {
       planScan(counts, cursors, clusters);
     }
     // A WGSL runtime array requires one element even when the logical payload is empty.
-    const dataBytes = (LOCAL_LIGHT_HEADER_WORDS + Math.max(1, 2 * n + capacity)) * 4;
-    const sizes = [128, 32, clusters * 8, dataBytes, Math.max(4, scratchWords * 4), 16];
     const target = request.lookupTarget;
+    const targetBytes=target?(target.size??target.buffer.size-(target.offset??0)):0;
+    const lookupBytes=sparse?clusters*8:(target?targetBytes:8);
+    const dataFixed=(LOCAL_LIGHT_HEADER_WORDS+Math.max(1,2*n))*4;
+    const scratchBytes=Math.max(4,scratchWords*4);
+    const fixedBytes=128+32+(target?0:lookupBytes)+dataFixed+scratchBytes+16+scanStages.length*16;
+    const deviceMax=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
+    if(sparse && (fixedBytes>LOCAL_LIGHT_FRAME_BUDGET || scratchBytes>deviceMax || lookupBytes>deviceMax)) {
+      // The direct route consumes the full admitted list, not a truncated prefix.
+      return this.prepare({...request,mode:LOCAL_LIGHT_MODE.DIRECT});
+    }
+    capacity=Math.min(capacity,Math.max(0,Math.floor(Math.min(LOCAL_LIGHT_FRAME_BUDGET-fixedBytes,deviceMax-dataFixed)/4)));
+    const dataBytes=(LOCAL_LIGHT_HEADER_WORDS+Math.max(1,2*n+capacity))*4;
+    const sizes=[128,32,lookupBytes,dataBytes,scratchBytes,16];
     if (
       target &&
       ((target.buffer.usage & (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)) !==
         (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) ||
         (target.offset ?? 0) % this.device.limits.minStorageBufferOffsetAlignment !== 0 ||
-        (target.size ?? target.buffer.size - (target.offset ?? 0)) !== sizes[2] ||
+        (sparse ? targetBytes !== sizes[2] : targetBytes !== 8 && targetBytes !== tiles*24*8) ||
         (target.offset ?? 0) < 0 ||
         (target.offset ?? 0) + sizes[2]! > target.buffer.size)
     ) {
@@ -587,7 +601,7 @@ export class LocalLightWorkGenerator {
       lookup: allocation.lookup,
       lookupBinding: allocation.lookupBinding,
       data: allocation.data,
-      request,
+      request:{...request,indexCapacity:capacity},
       reservedBytes: bytes,
       lightingEntries: [
         { binding: 0, resource: { buffer: request.publication.buffer } },
@@ -656,8 +670,6 @@ export class LocalLightWorkGenerator {
     });
     const encoder = command.gpu_encoder;
     command.diagnostics?.hostFact("lighting.admittedLocalLights", frame.request.publication.ids.length);
-    encoder.clearBuffer(allocation.scratch);
-    encoder.clearBuffer(allocation.indirect);
     encoder.clearBuffer(
       allocation.lookup,
       allocation.lookupBinding.offset ?? 0,
@@ -666,6 +678,8 @@ export class LocalLightWorkGenerator {
     if (frame.request.mode !== 2 || frame.request.publication.ids.length === 0) {
       return;
     }
+    encoder.clearBuffer(allocation.scratch);
+    encoder.clearBuffer(allocation.indirect);
     const depth = inputs?.depth ?? frame.request.depth;
     if (!depth) {
       throw new Error("LocalLightWork requires this frame's raw depth");
@@ -968,13 +982,7 @@ export class LocalLightWorkGenerator {
         throw new RangeError("LocalLightWork invalid bounded capacity");
       }
     }
-    const clusters = Math.ceil(view.width / 32) * Math.ceil(view.height / 32) * 24;
-    if (
-      Math.ceil(clusters / 64) * 64 * Math.max(1, publication.ids.length) > 0xffffffff ||
-      Math.ceil(clusters / 64) > this.device.limits.maxComputeWorkgroupsPerDimension
-    ) {
-      throw new RangeError("LocalLightWork exceeds checked u32/dispatch profile");
-    }
+
   }
 
   /** No new consumer in the successfully submitted replacement frame. */

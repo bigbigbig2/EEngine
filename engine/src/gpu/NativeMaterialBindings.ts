@@ -89,7 +89,7 @@ export function nativeMaterialRevision(parts: readonly (string | number)[]): num
  */
 export function createNativeMaterialBindings(source: NativeMaterialBindingSource): NativeMaterialBindings {
   const { graph, program } = source;
-  if (program.key !== lowerNativeMaterial(graph).key) {
+  if (program.key !== lowerNativeMaterial(graph,program.pointHeight===true).key) {
     throw new RangeError("Native material binding graph must match the unbound native program");
   }
   const group = source.group ?? 3;
@@ -102,6 +102,101 @@ export function createNativeMaterialBindings(source: NativeMaterialBindingSource
   const entries: GPUBindGroupEntry[] = [];
   const declarations: string[] = [];
   const callbacks: string[] = [];
+  const pointHeight=program.pointHeight===true&&program.textureQueries.some(n=>n>0);
+  // Same mip0 logical texels (hardware sRGB decode on textureLoad), with
+  // exact bilinear derivatives in the actual authored UV parameterization.
+  // Potential derivative discontinuities are explicit rather than finite
+  // epsilon approximations. Unused derivatives never disqualify a value.
+  const pointCommon=pointHeight?`
+fn native_point_bad()->NativePointSample{return NativePointSample(vec4f(0),vec4f(0),vec4f(0),false);}
+fn native_point_address(v:i32,n:i32,mode:u32)->i32{
+ if mode==0u{return clamp(v,0,n-1);}
+ let p=select(n,n*2,mode==2u);let a=((v%p)+p)%p;
+ return select(a,p-a-1,mode==2u&&a>=n);
+}
+fn native_point_at(v:vec2i,size:vec2i,address:u32)->vec2i{
+ return vec2i(native_point_address(v.x,size.x,address&3u),native_point_address(v.y,size.y,(address>>2u)&3u));
+}
+fn native_point_finite(v:vec4f)->bool{return all(abs(v)<=vec4f(3.402823466e38));}
+fn native_point_routing(texture_reference:u32,s:NativePointSample)->NativePointSample{
+ let zero=eengine_texture_ref_apply_routing(texture_reference,vec4f(0));
+ return NativePointSample(eengine_texture_ref_apply_routing(texture_reference,s.value),eengine_texture_ref_apply_routing(texture_reference,s.dx)-zero,eengine_texture_ref_apply_routing(texture_reference,s.dy)-zero,s.valid);
+}
+fn native_point_unpremul(s:NativePointSample,need:bool)->NativePointSample{
+ var v=s;if s.value.a>0.0{
+   let rgb=s.value.rgb/s.value.a;
+   v.value=vec4f(rgb,s.value.a);
+   v.dx=vec4f((s.dx.rgb-rgb*s.dx.a)/s.value.a,s.dx.a);
+   v.dy=vec4f((s.dy.rgb-rgb*s.dy.a)/s.value.a,s.dy.a);
+ }else{v.value=vec4f(0);v.dx=vec4f(0);v.dy=vec4f(0);v.valid=v.valid&&(!need||s.value.a!=0.0);}
+ return v;
+}
+fn native_point_normal(s:NativePointSample,need:bool)->NativePointSample{
+ var v=s;let p=2.0*s.value.rg-1.0;let q=1.0-dot(p,p);let z=sqrt(max(0.0,q));
+ v.value=vec4f(s.value.rg,0.5+0.5*z,1.0);
+ v.dx=vec4f(s.dx.rg,0.0,0.0);v.dy=vec4f(s.dy.rg,0.0,0.0);
+ if q>0.0{v.dx.b=-dot(p,s.dx.rg)/z;v.dy.b=-dot(p,s.dy.rg)/z;}
+ else if q==0.0&&need&&(dot(p,s.dx.rg)!=0.0||dot(p,s.dy.rg)!=0.0){v.valid=false;}
+ return v;
+}
+fn native_point_resident_texel(tex:texture_2d_array<f32>,layer:i32,at:vec2i,size:vec2i,address:u32)->NativePointSample{
+ let v=textureLoad(tex,native_point_at(at,size,address),layer,0);
+ return NativePointSample(v,vec4f(0),vec4f(0),native_point_finite(v));
+}
+`:"";
+  const pointFilterBody=(fetch:(at:string)=>string)=>`
+ let size=vec2i(logical);let scaled=uv*logical;
+ if any(size<=vec2i(0))||!all(abs(scaled)<=vec2f(8388608.0)){return native_point_bad();}
+ let derivative_axes=vec2<bool>(duvT.x!=0.0||duvB.x!=0.0,duvT.y!=0.0||duvB.y!=0.0);
+ if !linear{
+   let at=vec2i(floor(scaled));let a=${fetch("at")};
+   var valid=a.valid;
+   if need&&derivative_axes.x&&fract(scaled.x)==0.0{let l=${fetch("at-vec2i(1,0)")};valid=valid&&l.valid&&all(l.value==a.value);}
+   if need&&derivative_axes.y&&fract(scaled.y)==0.0{let u=${fetch("at-vec2i(0,1)")};valid=valid&&u.valid&&all(u.value==a.value);}
+   if need&&derivative_axes.x&&derivative_axes.y&&all(fract(scaled)==vec2f(0)){let d=${fetch("at-vec2i(1,1)")};valid=valid&&d.valid&&all(d.value==a.value);}
+   return NativePointSample(a.value,vec4f(0),vec4f(0),valid);
+ }
+ let pixel=scaled-0.5;let at=vec2i(floor(pixel));let f=fract(pixel);
+ let a=${fetch("at")};let b=${fetch("at+vec2i(1,0)")};let c=${fetch("at+vec2i(0,1)")};let d=${fetch("at+vec2i(1,1)")};
+ let value=mix(mix(a.value,b.value,f.x),mix(c.value,d.value,f.x),f.y);
+ var valid=a.valid&&b.valid&&c.valid&&d.valid;
+ let gx=mix(b.value-a.value,d.value-c.value,f.y);
+ let gy=mix(c.value-a.value,d.value-b.value,f.x);
+ if need&&derivative_axes.x&&f.x==0.0{
+   let l=${fetch("at-vec2i(1,0)")};let m=${fetch("at+vec2i(-1,1)")};
+   valid=valid&&l.valid&&m.valid&&all(gx==mix(a.value-l.value,c.value-m.value,f.y));
+ }
+ if need&&derivative_axes.y&&f.y==0.0{
+   let l=${fetch("at-vec2i(0,1)")};let m=${fetch("at+vec2i(1,-1)")};
+   valid=valid&&l.valid&&m.valid&&all(gy==mix(a.value-l.value,b.value-m.value,f.x));
+ }
+ let dt=select(vec4f(0),gx*(logical.x*duvT.x)+gy*(logical.y*duvT.y),need);
+ let db=select(vec4f(0),gx*(logical.x*duvB.x)+gy*(logical.y*duvB.y),need);
+ return NativePointSample(value,dt,db,valid&&native_point_finite(value)&&native_point_finite(dt)&&native_point_finite(db));
+`;
+  const pointResident=pointHeight?`
+fn native_point_resident(tex:texture_2d_array<f32>,texture_reference:u32,sc:u32,layer:i32,uv:vec2f,logical:vec2f,duvT:vec2f,duvB:vec2f,need:bool)->NativePointSample{
+ let code=(sc&EENGINE_MATERIAL_SAMPLER_MIP_MASK)>>EENGINE_MATERIAL_SAMPLER_MIP_SHIFT;
+ if !eengine_texture_ref_valid(texture_reference)||(code!=0u&&code!=EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE)||any(vec2f(textureDimensions(tex,0))<logical)||layer<0||u32(layer)>=textureNumLayers(tex){return native_point_bad();}
+ let address=sc&15u;let linear=(sc&EENGINE_MATERIAL_SAMPLER_LINEAR)!=0u;
+ ${pointFilterBody(at=>`native_point_resident_texel(tex,layer,${at},size,address)`)}
+}
+`:"";
+  const pointVt=()=>`
+fn native_point_vt_texel(table:texture_2d_array<u32>,atlas:texture_2d_array<f32>,material:u32,metadata:u32,at:vec2i,size:vec2i,address:u32)->NativePointSample{
+ let coord=(vec2f(native_point_at(at,size,address))+0.5)/vec2f(size);
+ let hit=native_vt_lookup(table,material,metadata,0u,coord);
+ if hit.generation==0u||hit.level!=0u{return native_point_bad();}
+ let slot=hit.slot&255u;let pos=vec2i(vec2u(slot&15u,slot>>4u))*144+vec2i(floor(hit.local));
+ let layer=i32(hit.slot>>8u);
+ if any(pos<vec2i(0))||any(pos>=vec2i(textureDimensions(atlas,0)))||u32(layer)>=textureNumLayers(atlas){return native_point_bad();}
+ let v=textureLoad(atlas,pos,layer,0);
+ return NativePointSample(v,vec4f(0),vec4f(0),native_point_finite(v));
+}
+fn native_point_vt(table:texture_2d_array<u32>,atlas:texture_2d_array<f32>,material:u32,metadata:u32,uv:vec2f,logical:vec2f,address:u32,linear:bool,duvT:vec2f,duvB:vec2f,need:bool)->NativePointSample{
+ ${pointFilterBody(at=>`native_point_vt_texel(table,atlas,material,metadata,${at},size,address)`)}
+}
+`;
   const resources = new Map<string | GPUTexture, number>();
   const bankSelectors = new Map<string, string>();
   const revisions: (string | number)[] = [source.bindingSet.id, source.bindingSet.generation];
@@ -494,6 +589,29 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
   }
   return ${valueExpression};`;
     }
+    if(pointHeight){
+      const need=(program.pointHeightSamples??[]).includes(index);
+      const readBank=(ref:string,layer:string)=>`native_material_point_bank(${ref},u32(${samplerValue}),${layer},uv,${logical},duvT,duvB,${need})`;
+      const primary=virtual?`native_point_vt(${vtTable},${vtAtlas},material_base,${vtMetadataSlot}u,uv,${logical},u32(${samplerValue})&15u,${filter==="linear"},duvT,duvB,${need})`:
+        needsColor?readBank("reference","i32(eengine_texture_ref_layer(reference))"):"NativePointSample(vec4f(1),vec4f(0),vec4f(0),true)";
+      // Exact separate Alpha coverage has its own actual physical layer.
+      const cov=needsAlpha&&coverage?readBank(`(${alphaReference}u)`,`i32(${coverage.layer}u)`):"";
+      // Use route constants for Alpha reference/layer as well: bound programs
+      // are shared across source publications, never embed their instance IDs.
+      const aRef=needsAlpha&&coverage?constant(alphaReference&0xffff):"";
+      const aHi=needsAlpha&&coverage?constant(alphaReference>>>16):"";
+      const aLayer=needsAlpha&&coverage?constant(coverage.layer):"";
+      callbacks.push(`
+fn native_material_sample_point_${index}(material_base:u32,uv:vec2f,duvT:vec2f,duvB:vec2f)->NativePointSample{
+ let reference=u32(${low})|(u32(${high})<<16u);
+ var s=${primary};
+ ${needsColor&&metadata?.colorEncoding==="premultiplied-linear-v1"?`s=native_point_unpremul(s,${need});`:""}
+ ${needsColor&&!virtual?"s=native_point_routing(reference,s);":""}
+ ${metadata?.planes[0]?.semantic==="normal-xy"?`s=native_point_normal(s,${need});`:""}
+ ${cov?`let alpha_ref=u32(${aRef})|(u32(${aHi})<<16u);let a=${readBank("alpha_ref",`i32(${aLayer})`)};s.value.a=a.value.r;s.dx.a=a.dx.r;s.dy.a=a.dy.r;s.valid=s.valid&&a.valid;`:""}
+ return s;
+}`);
+    }
     pendingSamples.push({
       index,
       virtual: !!virtual,
@@ -812,7 +930,15 @@ ${paddedSampling && paddedCappedSampling ? IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL : ""
     }
     evaluatorSource = outLines.join("\n");
   }
-  const shader = `${declarations.join("\n")}\n${sampling}\n${virtualTextures ? VIRTUAL_TEXTURE_SAMPLE_WGSL : ""}\n${packedProductHelpers}\n${callbacks.join("\n")}\n${evaluatorSource}`;
+  const pointBank=pointHeight?`
+fn native_material_point_bank(texture_reference:u32,sc:u32,layer:i32,uv:vec2f,logical:vec2f,duvT:vec2f,duvB:vec2f,need:bool)->NativePointSample{
+ switch eengine_texture_ref_bank(texture_reference){
+ ${bankTextures.map((texture,slot)=>`case ${slot}u:{return native_point_resident(${texture},texture_reference,sc,layer,uv,logical,duvT,duvB,need);}`).join("\n")}
+ default:{return native_point_bad();}
+ }
+}
+`:"";
+  const shader = `${declarations.join("\n")}\n${sampling}\n${virtualTextures ? VIRTUAL_TEXTURE_SAMPLE_WGSL : ""}\n${pointHeight?`${pointCommon}\n${pointResident}\n${virtualTextures?pointVt():""}\n${pointBank}\n`:""}${packedProductHelpers}\n${callbacks.join("\n")}\n${evaluatorSource}`;
   const boundProgram: NativeMaterialProgram = Object.freeze({
     ...program,
     virtualTextures,

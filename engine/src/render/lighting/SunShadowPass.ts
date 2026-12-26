@@ -1,3 +1,5 @@
+import { qualifySunRaw } from "../program/StartupGeometryQualification.js";
+import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
@@ -109,6 +111,7 @@ export interface MovingShadowCasterBounds {
 
 export interface SunShadowEncodeInputs {
   readonly startupWorldReceipt?: (usedWorld: boolean) => void;
+  readonly startupSunQualification?: (qualified:Promise<boolean>)=>void;
   readonly width: number;
   readonly height: number;
   readonly settings: GPUBuffer;
@@ -210,6 +213,15 @@ export class SunShadowPass {
   public disableTileEvidence = false;
   public disableHardHistoryForAudit = false; // isolates R2.12, not Stage1/2 certificates
   public traceAuditEnabled = false;
+  /** Cold route selection for exact same-quality Sun candidate trial; default remains verified until ordinary net win. */
+  public tileCandidateTraversalEnabled = false;
+  /** Independent scalar exact work-elimination candidate; no changed ray or material. */
+  public leanOpaqueTraversalEnabled=true;
+  private lastLeanOpaquePipeline=false;
+  get lastUsedLeanOpaquePipeline():boolean{return this.lastLeanOpaquePipeline;}
+  /** Actual encoded route witness, not proof that any individual tile admitted. */
+  private lastTileCandidatePipeline=false;
+  get lastUsedTileCandidatePipeline():boolean{return this.lastTileCandidatePipeline;}
   /** Explicit cold per-pixel certificate receipts; no extra production storage. */
   public certPixelAuditEnabled=false;
   public splitSigmaPassForTiming = false;
@@ -359,7 +371,7 @@ export class SunShadowPass {
     return total;
   }
 
-  private makeInlineShadowLayout(): GPUBindGroupLayout {
+  private makeInlineShadowLayout(withWpo=false,partial=false): GPUBindGroupLayout {
     const roStorage = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: COMPUTE,
@@ -369,7 +381,7 @@ export class SunShadowPass {
       label: "SunShadow/cwbvh8-g1",
       entries: [
         roStorage(0),
-        roStorage(1),
+        partial?{binding:1,visibility:COMPUTE,buffer:{type:"storage"}}:roStorage(1),
         roStorage(2),
         roStorage(3),
         roStorage(4),
@@ -378,7 +390,8 @@ export class SunShadowPass {
         roStorage(7),
         roStorage(8),
         { binding: 9, visibility: COMPUTE, buffer: { type: "uniform" } },
-        roStorage(10)
+        roStorage(10),
+        ...(withWpo?[{binding:11,visibility:COMPUTE,buffer:{type:"uniform" as const}},...foliageWindConsumerLayoutEntries(12,13,14,COMPUTE)]:[])
       ]
     });
   }
@@ -503,9 +516,10 @@ export class SunShadowPass {
     traceAudit = false,
     priority = PipelineCompilationPriority.Normal,
     alphaBatch = false,
-    independentSource=false
+    independentSource=false,
+    tileCandidates=false,withWpo=false,partial=false,leanOpaque=false
   ): PipelineEntry {
-    const key = `${Number(transmissive)}/${Number(hasRt2)}/${Number(hasAlphaOmm)}/${Number(traceAudit)}/${Number(alphaBatch)}/${Number(independentSource)}`;
+    const key = `${Number(transmissive)}/${Number(hasRt2)}/${Number(hasAlphaOmm)}/${Number(traceAudit)}/${Number(alphaBatch)}/${Number(independentSource)}/${Number(tileCandidates)}/${Number(withWpo)}/${Number(partial)}/${Number(leanOpaque)}`;
     let entry = this.cwbvhPipelines.get(key);
     if (entry !== undefined) {
       return entry;
@@ -535,12 +549,12 @@ export class SunShadowPass {
         label: `SunShadow/cwbvh8-g0/${key}`,
         entries: g0Entries
       }),
-      this.makeInlineShadowLayout()
+      this.makeInlineShadowLayout(withWpo,partial)
     ] as const;
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const mod = this.device.createShaderModule({
       label: `SunShadow/cwbvh8/${key}`,
-      code: sunShadowCwbvh8ActiveTilesWgsl(transmissive, hasRt2, hasAlphaOmm, traceAudit, alphaBatch,independentSource)
+      code: sunShadowCwbvh8ActiveTilesWgsl(transmissive, hasRt2, hasAlphaOmm, traceAudit, alphaBatch,independentSource,tileCandidates,withWpo,partial,leanOpaque)
     });
     const created: PipelineEntry = {
       layouts,
@@ -1167,6 +1181,8 @@ export class SunShadowPass {
   }
 
   encode(command: GPUCommandContext, inputs: SunShadowEncodeInputs): boolean {
+    this.lastTileCandidatePipeline=false;
+    this.lastLeanOpaquePipeline=false;
     const w = Math.max(1, inputs.width);
     const h = Math.max(1, inputs.height);
     const actualLimit = this.device.limits.maxComputeWorkgroupsPerDimension;
@@ -1406,14 +1422,21 @@ export class SunShadowPass {
     const alphaTransResolveEntry = alphaSource !== null && transmissive ? this.ensureAlphaPipeline("trans",alphaStride,auditActive) : null;
     const alphaReady = alphaSource !== null && alphaPartitionEntry?.pipeline !== undefined &&
       alphaOpaqueResolveEntry?.pipeline !== undefined && (!transmissive || alphaTransResolveEntry?.pipeline !== undefined);
-    const exactOpaqueEntry = alphaReady ? this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource) : null;
-    const exactTransEntry = alphaReady && transmissive ? this.ensureCwbvhPipeline(true,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource) : null;
+    const queryWpo=shadowQuery?.hasWindGeometry===true, queryPartial=shadowQuery?.hasMissingSubtrees===true;
+    const exactOpaqueEntry = alphaReady ? this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource,false,queryWpo,queryPartial) : null;
+    const exactTransEntry = alphaReady && transmissive ? this.ensureCwbvhPipeline(true,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource,false,queryWpo,queryPartial) : null;
     const useAlphaBatch = alphaReady && exactOpaqueEntry?.pipeline !== undefined &&
       (!transmissive || exactTransEntry?.pipeline !== undefined);
-    const cwbvhOpaqueEntry = useAlphaBatch ? exactOpaqueEntry :
-      shadowQuery !== null ? this.ensureCwbvhPipeline(false, hasRt2, hasAlphaOmm, auditActive,PipelineCompilationPriority.Normal,false,independentSource) : null;
+    const classicOpaqueEntry=shadowQuery!==null?this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,false,independentSource,false,queryWpo,queryPartial):null;
+    // Same exact shadow source, no change to ray direction/sampling/tap or pending.
+    // During async preparation keep the original ready native query, never a lower-quality substitute.
+    const cooperativeOpaqueEntry=this.tileCandidateTraversalEnabled&&shadowQuery!==null&&!hasAlphaTested&&!queryWpo
+      ?this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,false,independentSource,true,queryWpo,queryPartial):null;
+    const leanOpaqueEntry=this.leanOpaqueTraversalEnabled&&shadowQuery!==null&&!queryWpo&&!hasAlphaTested&&!queryPartial
+      ?this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,false,independentSource,false,false,queryPartial,true):null;
+    const cwbvhOpaqueEntry=useAlphaBatch?exactOpaqueEntry:leanOpaqueEntry?.pipeline!==undefined?leanOpaqueEntry:cooperativeOpaqueEntry?.pipeline!==undefined?cooperativeOpaqueEntry:classicOpaqueEntry;
     const cwbvhTransEntry = useAlphaBatch ? exactTransEntry :
-      shadowQuery !== null && transmissive ? this.ensureCwbvhPipeline(true, hasRt2, hasAlphaOmm, auditActive,PipelineCompilationPriority.Normal,false,independentSource) : null;
+      shadowQuery !== null && transmissive ? this.ensureCwbvhPipeline(true, hasRt2, hasAlphaOmm, auditActive,PipelineCompilationPriority.Normal,false,independentSource,false,queryWpo,queryPartial) : null;
     const useCwbvh = shadowQuery !== null && cwbvhOpaqueEntry?.pipeline !== undefined;
     const useTransCwbvh = useCwbvh && transmissive && cwbvhTransEntry?.pipeline !== undefined;
     const useTint = transmissive && useTransCwbvh;
@@ -1529,7 +1552,9 @@ export class SunShadowPass {
         frameIndex: inputs.frameIndex,
         maxActiveTiles: this.maxActiveTiles,
         cwbvhActive: useCwbvh,
-        wpoActive: inputs.wpoActive,
+        // Actual deformed query supersedes the historical rest-pose union.
+        // Keep wind temporal invalidation independent of the source route.
+        wpoActive: inputs.wpoActive&&!(useCwbvh&&queryWpo&&shadowQuery!.wpoAuxiliaryReady),
         wpoDisableDistanceM: inputs.wpoDisableDistanceM,
         contactEnabled: inputs.contactEnabled,
         contactThicknessM: inputs.contactThicknessM,
@@ -1662,7 +1687,8 @@ export class SunShadowPass {
 
     if (bypassSigma) {
       this.historyValid = false;
-      inputs.startupWorldReceipt?.(useCwbvh && (!transmissive || useTransCwbvh));
+      if(inputs.startupSunQualification)inputs.startupSunQualification(qualifySunRaw(command,this.rawVisDistBuffer!,w*h));
+    inputs.startupWorldReceipt?.(useCwbvh && (!transmissive || useTransCwbvh));
       return true;
     }
 
@@ -1702,6 +1728,8 @@ export class SunShadowPass {
         label: "SunShadow/CWBVH-8 active tiles"
       });
       if (batch === undefined || source === null) {
+        this.lastTileCandidatePipeline=cwbvhOpaqueEntry===cooperativeOpaqueEntry;
+        this.lastLeanOpaquePipeline=cwbvhOpaqueEntry===leanOpaqueEntry;
         pass2.setPipeline(cwbvhOpaqueEntry!.pipeline!);
         pass2.setBindGroup(0,cwbvhOpaqueG0);
         pass2.setBindGroup(1,cwbvhOpaqueG1);
@@ -1925,6 +1953,7 @@ export class SunShadowPass {
     } else {
       this.prevUnjitteredVp = null;
     }
+    if(inputs.startupSunQualification)inputs.startupSunQualification(qualifySunRaw(command,this.rawVisDistBuffer!,w*h));
     inputs.startupWorldReceipt?.(useCwbvh && (!transmissive || useTransCwbvh));
     return true;
   }

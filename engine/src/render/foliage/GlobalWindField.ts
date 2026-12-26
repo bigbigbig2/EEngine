@@ -150,8 +150,60 @@ export function writeWindUniformBuffer(
   f32[15] = 0;
 }
 
+/** Command-local publication is an identity contract, not a wind revision
+ * shortcut (separate scenes can have identical revision numbers). */
+export class GlobalWindPublicationPendingError extends Error {
+  constructor(readonly reason:"pipeline"|"conflicting-scene"|"conflicting-snapshot"|"unsubmitted-command") {
+    super(`Global wind publication pending: ${reason}`);
+    this.name="GlobalWindPublicationPendingError";
+  }
+}
+
+export function sameGlobalWindSnapshot(a:FoliageWindSnapshot,b:FoliageWindSnapshot):boolean {
+  return a===b || (
+    a.revision===b.revision && a.direction[0]===b.direction[0] && a.direction[1]===b.direction[1] &&
+    a.speed===b.speed && a.gust===b.gust && a.timeSeconds===b.timeSeconds &&
+    a.gustFrequency===b.gustFrequency && a.flutterFrequency===b.flutterFrequency &&
+    a.worldExtent===b.worldExtent && a.maxDisplacement===b.maxDisplacement &&
+    a.gustSpeed===b.gustSpeed && a.trunkStiffness===b.trunkStiffness && a.flutterAmplitude===b.flutterAmplitude
+  );
+}
+
+export interface GlobalWindFramePublication {
+  readonly owner:object;
+  readonly snapshot:FoliageWindSnapshot;
+  readonly plan:GlobalWindStepPlan;
+  /** A graphics-context scene switch has no valid predecessor in this owner.
+   * A scene-local owner avoids this discontinuity entirely. */
+  readonly historyReset:boolean;
+  readonly bindings:GlobalWindBindings;
+}
+
+interface SharedWindUpdate {
+  readonly layout:GPUBindGroupLayout;
+  pipeline?:GPUComputePipeline;
+  pending?:Promise<GPUComputePipeline>;
+}
+const sharedWindUpdates=new WeakMap<GPUDevice,SharedWindUpdate>();
+function obtainSharedWindUpdate(device:GPUDevice):SharedWindUpdate{
+  let shared=sharedWindUpdates.get(device);
+  if(shared===undefined){
+    shared={layout:device.createBindGroupLayout({
+      label:"Foliage/global wind update layout",
+      entries:[
+        {binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:"uniform",minBindingSize:WIND_FIELD_UNIFORM_BYTES}},
+        {binding:1,visibility:GPUShaderStage.COMPUTE,texture:{sampleType:"float",viewDimension:"2d"}},
+        {binding:2,visibility:GPUShaderStage.COMPUTE,storageTexture:{access:"write-only",format:WIND_FIELD_FORMAT,viewDimension:"2d"}}
+      ]
+    })};
+    sharedWindUpdates.set(device,shared);
+  }
+  return shared;
+}
+
 /**
- * Per-GraphicsContext owner of the dual-frame 256x256 rgba16float wind field.
+ * Stable scene owner of the dual-frame 256x256 rgba16float wind field.
+ * The immutable update pipeline/layout is shared per device.
  *
  * Consumer bindings (`uniformBuffer`, `textureView`, `sampler`) are immutable
  * for the lifetime of the device so render bundles and cached bind groups stay
@@ -168,7 +220,6 @@ export class GlobalWindField {
   private prevView: GPUTextureView | undefined;
   private uniformBuffer: GPUBuffer | undefined;
   private sampler: GPUSampler | undefined;
-  private bindGroupLayout: GPUBindGroupLayout | undefined;
   private pipeline: GPUComputePipeline | undefined;
   private preparePending: Promise<void> | null = null;
   private updateBindGroup: GPUBindGroup | undefined;
@@ -180,6 +231,9 @@ export class GlobalWindField {
     generation: 0
   };
   private lastUploadedFlags = -1;
+  private readonly defaultOwner = {};
+  private committedOwner:object|undefined;
+  private pending:Readonly<{command:GPUCommandContext,publication:GlobalWindFramePublication}>|null = null;
   private destroyed = false;
 
   constructor(
@@ -197,111 +251,128 @@ export class GlobalWindField {
   }
 
   preparePipelines(priority = PipelineCompilationPriority.Normal): Promise<void> {
-    if (this.destroyed || this.pipeline !== undefined) {
+    if (this.destroyed || this.pipeline !== undefined) return Promise.resolve();
+    const shared=obtainSharedWindUpdate(this.device);
+    if(shared.pipeline!==undefined){
+      this.pipeline=shared.pipeline;
       return Promise.resolve();
     }
-    if (this.preparePending !== null) {
-      return this.preparePending;
-    }
-    this.ensureStaticResources();
-    const compileQueue = PipelineCompilationQueue.forDevice(this.device);
-    const module = this.device.createShaderModule({
-      label: "Foliage/global wind update shader",
-      code: WIND_FIELD_UPDATE_WGSL
-    });
-    const job = compileQueue
-      .run(
-        () =>
-          this.device.createComputePipelineAsync({
-            label: "Foliage/global wind update pipeline",
-            layout: this.device.createPipelineLayout({
-              label: "Foliage/global wind update pipeline layout",
-              bindGroupLayouts: [this.bindGroupLayout!]
-            }),
-            compute: {
-              module,
-              entryPoint: "wind_field_update"
-            }
-          }),
-        "Foliage/global wind update pipeline",
-        priority
-      )
-      .then((pipeline) => {
-        if (this.destroyed) return;
-        this.pipeline ??= pipeline;
+    if(this.preparePending!==null)return this.preparePending;
+    if(shared.pending===undefined){
+      const module=this.device.createShaderModule({
+        label:"Foliage/global wind update shader",code:WIND_FIELD_UPDATE_WGSL
       });
-    this.preparePending = job;
-    void job.catch(() => {
-      if (this.preparePending === job) {
-        this.preparePending = null;
-      }
+      const job=PipelineCompilationQueue.forDevice(this.device).run(
+        ()=>this.device.createComputePipelineAsync({
+          label:"Foliage/global wind update pipeline",
+          layout:this.device.createPipelineLayout({
+            label:"Foliage/global wind update pipeline layout",bindGroupLayouts:[shared.layout]
+          }),
+          compute:{module,entryPoint:"wind_field_update"}
+        }),"Foliage/global wind update pipeline",priority
+      );
+      shared.pending=job;
+      void job.then(pipeline=>{shared.pipeline=pipeline;},()=>{
+        if(shared.pending===job)shared.pending=undefined;
+      });
+    }
+    const job=shared.pending.then(pipeline=>{
+      if(!this.destroyed)this.pipeline=pipeline;
     });
+    this.preparePending=job;
+    void job.catch(()=>{if(this.preparePending===job)this.preparePending=null;});
     return job;
   }
 
-  /** Read-only preview of the next wind transition plan without mutating GPU state. */
-  peekPlan(snapshot: FoliageWindSnapshot): GlobalWindStepPlan {
-    return planGlobalWindStep(this.committed, snapshot);
+  /** Read-only preview; a different scene is not the preceding wind state. */
+  peekPlan(snapshot: FoliageWindSnapshot, owner:object=this.defaultOwner): GlobalWindStepPlan {
+    return planGlobalWindStep(this.committedFor(owner), snapshot);
+  }
+
+  private committedFor(owner:object):Readonly<GlobalWindCommittedState> {
+    if (this.committedOwner===undefined || this.committedOwner===owner) return this.committed;
+    return {active:false,returnToRestPending:false,timeSeconds:0,generation:this.committed.generation};
+  }
+
+  /** Actual qualification, only after this command encoded the update (or
+   * established the stationary zero-work publication). A pending producer
+   * must not be treated as a current wind generation by geometry consumers. */
+  publicationFor(command:GPUCommandContext):GlobalWindFramePublication|null {
+    return this.pending?.command===command ? this.pending.publication : null;
   }
 
   /**
-   * Encodes the per-frame dual-frame wind update into the active FrameGraph command.
-   * Returns the conservative world-space max displacement (in meters) for culling.
+   * Encodes exactly one immutable dual-frame wind update for the actual owner
+   * and snapshot in this command. Duplicate views reuse the same current and
+   * previous publication; different scene/snapshot cannot overwrite it.
    */
-  encode(command: GPUCommandContext, snapshot: FoliageWindSnapshot): number {
-    if (this.destroyed) {
-      throw new Error("GlobalWindField is destroyed");
-    }
-    this.ensureStaticResources();
-    const plan = planGlobalWindStep(this.committed, snapshot);
-    if (plan.needsDispatch || this.lastUploadedFlags !== plan.flags) {
-      writeWindUniformBuffer(this.uniformData, snapshot, plan);
-      this.device.queue.writeBuffer(this.uniformBuffer!, 0, this.uniformData);
-      this.lastUploadedFlags = plan.flags;
+  encode(command: GPUCommandContext, snapshot: FoliageWindSnapshot, owner:object=this.defaultOwner): number {
+    if (this.destroyed) throw new Error("GlobalWindField is destroyed");
+    if (this.pending!==null) {
+      if (this.pending.command!==command) throw new GlobalWindPublicationPendingError("unsubmitted-command");
+      const existing=this.pending.publication;
+      if (existing.owner!==owner) throw new GlobalWindPublicationPendingError("conflicting-scene");
+      if (!sameGlobalWindSnapshot(existing.snapshot,snapshot)) throw new GlobalWindPublicationPendingError("conflicting-snapshot");
+      return existing.plan.activeMaxDisplacement;
     }
 
+    this.ensureStaticResources();
+    const historyReset=this.committedOwner!==undefined && this.committedOwner!==owner;
+    const plan=planGlobalWindStep(this.committedFor(owner),snapshot);
+    this.pipeline ??= sharedWindUpdates.get(this.device)?.pipeline;
+    if (plan.needsDispatch && this.pipeline===undefined) {
+      // Do not upload an active flag/mismatched generation or let an old
+      // texture establish eligibility. Caller must defer/abort this optical
+      // frame until its real producer is prepared.
+      void this.preparePipelines().catch(()=>undefined);
+      throw new GlobalWindPublicationPendingError("pipeline");
+    }
+    const upload=plan.needsDispatch || this.lastUploadedFlags!==plan.flags;
+    if (upload) {
+      writeWindUniformBuffer(this.uniformData,snapshot,plan);
+      // Ordered encoder copy, not global queue.writeBuffer on the shared
+      // consumer uniform. Abort discards it together with the update.
+      command.writeBuffer(this.uniformBuffer!,0,this.uniformData,0,WIND_FIELD_UNIFORM_BYTES);
+    }
     if (plan.needsDispatch) {
-      if (this.pipeline === undefined) {
-        // Card D3: zero synchronous pipeline creation in main loop; kick async compilation
-        // and defer committed wind state so the next frame dispatches once prepared.
-        void this.preparePipelines().catch(() => undefined);
-        return plan.activeMaxDisplacement;
-      }
-      const encoder = command.gpu_encoder;
+      const encoder=command.gpu_encoder;
       if (plan.needsCopyPrev) {
         encoder.copyTextureToTexture(
-          { texture: this.windTexture! },
-          { texture: this.prevTexture! },
-          [WIND_FIELD_SIZE, WIND_FIELD_SIZE, 1]
+          {texture:this.windTexture!},{texture:this.prevTexture!},[WIND_FIELD_SIZE,WIND_FIELD_SIZE,1]
         );
       }
-      const pass = beginNativeComputePass(encoder, 328, {
-        label: "Foliage/global wind field update"
-      });
+      const pass=beginNativeComputePass(encoder,328,{label:"Foliage/global wind field update"});
       pass.setPipeline(this.pipeline!);
-      pass.setBindGroup(0, this.updateBindGroup!);
-      const groups = Math.ceil(WIND_FIELD_SIZE / WIND_FIELD_WORKGROUP_SIZE);
-      pass.dispatchWorkgroups(groups, groups, 1);
+      pass.setBindGroup(0,this.updateBindGroup!);
+      const groups=Math.ceil(WIND_FIELD_SIZE/WIND_FIELD_WORKGROUP_SIZE);
+      pass.dispatchWorkgroups(groups,groups,1);
       pass.end();
     }
 
-    if (plan.nextState !== this.committed) {
-      const next = plan.nextState;
-      command.observeSubmission({
-        submitted: () => {
-          if (!this.destroyed) {
-            this.committed = { ...next };
-          }
-        },
-        aborted: () => {
-          this.lastUploadedFlags = -1;
-        },
-        failed: () => {
-          this.lastUploadedFlags = -1;
+    const frozenSnapshot:FoliageWindSnapshot=Object.freeze({
+      ...snapshot,direction:Object.freeze([snapshot.direction[0],snapshot.direction[1]] as const)
+    });
+    const publication:GlobalWindFramePublication=Object.freeze({
+      owner,snapshot:frozenSnapshot,plan,historyReset,bindings:this.bindingsValue!
+    });
+    const pending=Object.freeze({command,publication});
+    this.pending=pending;
+    command.observeSubmission({
+      submitted:()=>{
+        if (this.pending!==pending) return;
+        this.pending=null;
+        if (!this.destroyed) {
+          this.committed={...plan.nextState};
+          this.committedOwner=owner;
+          if(upload)this.lastUploadedFlags=plan.flags;
         }
-      });
-    }
-
+      },
+      aborted:()=>{if(this.pending===pending)this.pending=null;},
+      failed:()=>{
+        if(this.pending===pending)this.pending=null;
+        this.lastUploadedFlags=-1;
+      }
+    });
     return plan.activeMaxDisplacement;
   }
 
@@ -323,7 +394,6 @@ export class GlobalWindField {
     this.prevView = undefined;
     this.uniformBuffer = undefined;
     this.sampler = undefined;
-    this.bindGroupLayout = undefined;
     this.pipeline = undefined;
     this.preparePending = null;
     this.updateBindGroup = undefined;
@@ -335,6 +405,8 @@ export class GlobalWindField {
       generation: 0
     };
     this.lastUploadedFlags = -1;
+    this.committedOwner=undefined;
+    this.pending=null;
   }
 
   private ensureStaticResources(): void {
@@ -381,36 +453,7 @@ export class GlobalWindField {
     const windView = windTexture.createView({ dimension: "2d" });
     const prevView = prevTexture.createView({ dimension: "2d" });
 
-    const bindGroupLayout = this.device.createBindGroupLayout({
-      label: "Foliage/global wind update layout",
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: {
-            type: "uniform",
-            minBindingSize: WIND_FIELD_UNIFORM_BYTES
-          }
-        },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: {
-            sampleType: "float",
-            viewDimension: "2d"
-          }
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: {
-            access: "write-only",
-            format: WIND_FIELD_FORMAT,
-            viewDimension: "2d"
-          }
-        }
-      ]
-    });
+    const bindGroupLayout = obtainSharedWindUpdate(this.device).layout;
     const updateBindGroup = this.device.createBindGroup({
       label: "Foliage/global wind update bind group",
       layout: bindGroupLayout,
@@ -460,7 +503,6 @@ export class GlobalWindField {
     this.prevView = prevView;
     this.uniformBuffer = uniformBuffer;
     this.sampler = sampler;
-    this.bindGroupLayout = bindGroupLayout;
     this.updateBindGroup = updateBindGroup;
     this.bindingsValue = Object.freeze({
       uniformBuffer,

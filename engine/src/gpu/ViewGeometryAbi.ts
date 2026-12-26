@@ -188,7 +188,7 @@ fn view_geometry_key_decode(key: vec2u) -> ViewGeometryKey {
   let descriptor = raw_y & 0xffffffu;
   let empty = all(key == vec2u(0xffffffffu));
   return ViewGeometryKey(key.x, descriptor, primitive,
-    !empty && key.x != 0xffffffffu && descriptor != 0u && descriptor != 0xffffffu && primitive < 128u,
+    !empty && !all(key==vec2u(0xfffffffeu)) && key.x != 0xffffffffu && descriptor != 0u && descriptor != 0xffffffu && primitive < 128u,
     empty);
 }
 `;

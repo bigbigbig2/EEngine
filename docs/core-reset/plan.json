@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "kind": "core-architecture-reset-preparation",
-  "mode": "PREPARATION_ONLY",
-  "activeStage": "BASELINE",
+  "kind": "core-architecture-reset",
+  "mode": "PRODUCT_EXECUTION",
+  "activeStage": "TRANSPORT",
   "authority": {
-    "renderValidationAuthorized": false,
-    "sourceImplementationAuthorized": false,
+    "renderValidationAuthorized": true,
+    "sourceImplementationAuthorized": true,
     "automaticGpuExecution": false,
     "automaticStageSignoff": false,
     "historicalEvidenceIsAcceptance": false,
@@ -48,9 +48,9 @@
   "stages": [
     {
       "id": "BASELINE",
-      "state": "PREPARATION_ONLY",
+      "state": "COMPLETE",
       "dependsOn": [],
-      "approved": false,
+      "approved": true,
       "product": "Frozen physical inputs and current whole-renderer source/work/quality ledger; no rendering acceptance during preparation.",
       "owners": [
         "engine/src/render/pipeline/RendererCore.ts",
@@ -65,36 +65,77 @@
       "physicalContracts": [
         {
           "id": "B-C1",
-          "status": "NOT_RUN",
-          "requirement": "Resolve original authored inputs, exact pose, physical exposure, geometry, materials, lights and output identity; A/B/C distinct and genuine. Preserve previous baseline without misrepresenting as current.",
-          "evidence": []
+          "status": "PASS",
+          "requirement": "Resolve actual authored input identities and genuinely available A/B/C; record authentic failed/missing current output/reference as a negative or uncovered observation with exact source/reason and mandatory downstream owner. No physical equivalence or P eligibility implied; no missing output substituted.",
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-baseline-2026-12-25/baseline-index.json",
+              "sha256": "c3017387f1f0fae99f57e789937ead215d845d400eef76bea844974b1af040ba",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "de96cfa58c71acef1b493f5ad3d4d6526525451229b381e81e3c9f583c391943"
+            },
+            {
+              "path": ".local/validation/core-reset-baseline-2026-12-25/baseline-boundary-user-decision.json",
+              "sha256": "103d93baa178fb423a277b7236737aac0d5f38c2054a8de3420c05bd431bac42",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "de96cfa58c71acef1b493f5ad3d4d6526525451229b381e81e3c9f583c391943"
+            }
+          ]
         },
         {
           "id": "B-C2",
-          "status": "NOT_RUN",
+          "status": "PASS",
           "requirement": "One valid frame demand/product/consumer/fence ledger; source hash, device limits, natural scene identity, raw frame, command and work counts. Include failure, unknown, pending and dynamic events.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-baseline-2026-12-25/baseline-index.json",
+              "sha256": "c3017387f1f0fae99f57e789937ead215d845d400eef76bea844974b1af040ba",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "de96cfa58c71acef1b493f5ad3d4d6526525451229b381e81e3c9f583c391943"
+            }
+          ]
         },
         {
           "id": "B-C3",
-          "status": "NOT_RUN",
+          "status": "PASS",
           "requirement": "Identify deterministic and stochastic physical comparison domains; no inferred reference for unavailable source and no historical acceptance reuse.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-baseline-2026-12-25/baseline-index.json",
+              "sha256": "c3017387f1f0fae99f57e789937ead215d845d400eef76bea844974b1af040ba",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "de96cfa58c71acef1b493f5ad3d4d6526525451229b381e81e3c9f583c391943"
+            }
+          ]
         }
       ],
       "candidateAlgorithms": [
         {
           "id": "B-X1",
-          "status": "NOT_RUN",
+          "status": "ACCEPTED",
           "requirement": "Source-backed cost decomposition/feature-ablation only for diagnosis; not same-quality P or change authorization.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-baseline-2026-12-25/baseline-index.json",
+              "sha256": "c3017387f1f0fae99f57e789937ead215d845d400eef76bea844974b1af040ba",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "de96cfa58c71acef1b493f5ad3d4d6526525451229b381e81e3c9f583c391943"
+            }
+          ]
         }
       ],
       "performance": {
         "id": "B-P1",
-        "status": "NOT_MEASURED",
+        "status": "MEASURED",
         "requirement": "Freeze fresh baseline measurements, ordinary command/whole-frame and domain costs, noise calibration, start/stop/tail and memory. BASELINE records measurement identity only; no algorithm net win is claimed or required until a production change.",
-        "evidence": []
+        "evidence": [
+          {
+            "path": ".local/validation/core-reset-baseline-2026-12-25/baseline-index.json",
+            "sha256": "c3017387f1f0fae99f57e789937ead215d845d400eef76bea844974b1af040ba",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "de96cfa58c71acef1b493f5ad3d4d6526525451229b381e81e3c9f583c391943"
+          }
+        ]
       },
       "verification": [
         {
@@ -124,7 +165,7 @@
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
           "scene": "hello-standard",
-          "event": "rings",
+          "event": "core-baseline",
           "size": "1920x1080",
           "scale": 1,
           "frames": 32,
@@ -136,7 +177,7 @@
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
           "scene": "hello-standard",
-          "event": "rings",
+          "event": "core-baseline",
           "size": "1920x1080",
           "scale": 0.67,
           "frames": 32,
@@ -155,17 +196,35 @@
         "Classroom, Barcelona, Lone Monk original camera A/B/C; Bistro rainy night genuine fog/reflection."
       ],
       "acceptance": {
-        "state": "NOT_EVALUATED",
-        "evidence": []
+        "state": "SIGNED",
+        "evidence": [
+          {
+            "path": ".local/validation/core-reset-baseline-2026-12-25/baseline-index.json",
+            "sha256": "c3017387f1f0fae99f57e789937ead215d845d400eef76bea844974b1af040ba",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "de96cfa58c71acef1b493f5ad3d4d6526525451229b381e81e3c9f583c391943"
+          },
+          {
+            "path": ".local/validation/core-reset-baseline-2026-12-25/baseline-boundary-user-decision.json",
+            "sha256": "103d93baa178fb423a277b7236737aac0d5f38c2054a8de3420c05bd431bac42",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "de96cfa58c71acef1b493f5ad3d4d6526525451229b381e81e3c9f583c391943"
+          }
+        ]
+      },
+      "authorization": {
+        "reference": "用户 2026-12-25：可以，提交一下代码然后开启**0. BASELINE**阶段吧",
+        "scope": "仅 BASELINE 产品：实际当前源码及源输入、自然普通帧和独立参考、真实工作/内存/消费基线；必要诊断与源正确性闭合；不扩后续产品、公开ABI或全栈矩阵。",
+        "approvedAt": "2026-12-25T16:20:37.213Z"
       }
     },
     {
       "id": "GEOMETRY_VISIBILITY",
-      "state": "AWAITING_APPROVAL",
+      "state": "COMPLETE",
       "dependsOn": [
         "BASELINE"
       ],
-      "approved": false,
+      "approved": true,
       "product": "One qualified geometry/visibility product: source geometry identity, current requested/completed work and exact visibility for all consumers.",
       "owners": [
         "engine/src/gpu/ScenePublication.ts",
@@ -181,42 +240,180 @@
       "physicalContracts": [
         {
           "id": "G-C1",
-          "status": "NOT_RUN",
+          "status": "PASS",
           "requirement": "Correct bounded source geometry/Alpha/nearest ray visibility, full work-domain completion, exact tap source identity and no false certificate; retain source geometry and physical quality.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/current-gv-decision-index.json",
+              "sha256": "4e1def3b48deaef4740c12b16eb76ecca29c355e48f436118a05f31abf69bce3",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "123f24686c645cbabb8a7d6bca6f6cda3b42ce6e5d5c10a52e0abfd5e7940b62"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json",
+              "sha256": "245185508dfcf3c57dccafccbb796cf36fb0b383b55b05b677602a5acce9bcaf",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "83d5bcaf4a55fb850cbe7ae72efcf719a5b65837472027e7d837710f9fb8e09d"
+            }
+          ]
         },
         {
           "id": "G-C2",
-          "status": "NOT_RUN",
+          "status": "PASS",
           "requirement": "Current dirty and spatial coverage invalidation, actual world/primary/transparent consumer qualification, first exposure and complete page/consumer feedback under cap, cap+1, overflow, abort and rapid motion.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/current-gv-decision-index.json",
+              "sha256": "4e1def3b48deaef4740c12b16eb76ecca29c355e48f436118a05f31abf69bce3",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "123f24686c645cbabb8a7d6bca6f6cda3b42ce6e5d5c10a52e0abfd5e7940b62"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json",
+              "sha256": "245185508dfcf3c57dccafccbb796cf36fb0b383b55b05b677602a5acce9bcaf",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "83d5bcaf4a55fb850cbe7ae72efcf719a5b65837472027e7d837710f9fb8e09d"
+            }
+          ]
         },
         {
           "id": "G-C3",
-          "status": "NOT_RUN",
+          "status": "PASS",
           "requirement": "One published geometry/visibility identity per true owner and generation; no implicit SSE/quality relaxation, dropped triangle, stale input or history as current.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/current-gv-decision-index.json",
+              "sha256": "4e1def3b48deaef4740c12b16eb76ecca29c355e48f436118a05f31abf69bce3",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "123f24686c645cbabb8a7d6bca6f6cda3b42ce6e5d5c10a52e0abfd5e7940b62"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json",
+              "sha256": "245185508dfcf3c57dccafccbb796cf36fb0b383b55b05b677602a5acce9bcaf",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "83d5bcaf4a55fb850cbe7ae72efcf719a5b65837472027e7d837710f9fb8e09d"
+            }
+          ]
         }
       ],
       "candidateAlgorithms": [
         {
           "id": "G-X1",
-          "status": "NOT_RUN",
+          "status": "REJECTED",
           "requirement": "Alternative geometric layout/traversal/page scheduling and qualified visibility reuse; retain exact fallback, reject when total cost including publication does not win.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/current-gv-decision-index.json",
+              "sha256": "4e1def3b48deaef4740c12b16eb76ecca29c355e48f436118a05f31abf69bce3",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "123f24686c645cbabb8a7d6bca6f6cda3b42ce6e5d5c10a52e0abfd5e7940b62"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/natural-067-p2.json.gz",
+              "sha256": "e7ce7acb3e4bb51e6c10f5aa3a3b293ded9acd76e8bb47504c55eb0a072c75bd",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "734c07e6e9e701191751af4fe167f63872ee7919304050d035708da8a3a0777d"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/natural-100-p.json.gz",
+              "sha256": "7d7f5381e981bff4cf1c1cc265ce6fb50eb0b41ab391a9eb3609228f63174304",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "734c07e6e9e701191751af4fe167f63872ee7919304050d035708da8a3a0777d"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json",
+              "sha256": "245185508dfcf3c57dccafccbb796cf36fb0b383b55b05b677602a5acce9bcaf",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "83d5bcaf4a55fb850cbe7ae72efcf719a5b65837472027e7d837710f9fb8e09d"
+            }
+          ]
         },
         {
           "id": "G-X2",
-          "status": "NOT_RUN",
+          "status": "ACCEPTED",
           "requirement": "Work-domain specialized shader or command elimination only if complete and actual throughput/occupancy improves in eligible domains.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/current-gv-decision-index.json",
+              "sha256": "4e1def3b48deaef4740c12b16eb76ecca29c355e48f436118a05f31abf69bce3",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "123f24686c645cbabb8a7d6bca6f6cda3b42ce6e5d5c10a52e0abfd5e7940b62"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/product-067-p.json.gz",
+              "sha256": "d4148ce77b5072131330d2ac87941c3f2b8f48efc8cb67e68631c70676ba357b",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "20e8fbebf9b74cf817769f4f5e7fa5bfe50728b09098071fadaa1eb1ac9199fb"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-final-2026-12-25/product-100-p.json.gz",
+              "sha256": "793dec92d9666a38eb80b8473ec506e4ab158a445271d42f77b47c8d5b56df3b",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "20e8fbebf9b74cf817769f4f5e7fa5bfe50728b09098071fadaa1eb1ac9199fb"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json",
+              "sha256": "245185508dfcf3c57dccafccbb796cf36fb0b383b55b05b677602a5acce9bcaf",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "83d5bcaf4a55fb850cbe7ae72efcf719a5b65837472027e7d837710f9fb8e09d"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-complete-2026-12-25/product-local-067-p.json.gz",
+              "sha256": "64ed47c28e6f968f6543c56dc1d3ffb918f496f8b2cd66a0ba1e18e5ea1f0d02",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "b926e97d67dd3bb1aad5632a5f552787fc8f22926ca20e6596c8af1b0437ea27"
+            },
+            {
+              "path": ".local/validation/core-reset-gv-complete-2026-12-25/product-local-100-p.json.gz",
+              "sha256": "8f0513bca6d2babdd2c962e5a257d98fc047e463744471ea97ab696110f8ce8d",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "b926e97d67dd3bb1aad5632a5f552787fc8f22926ca20e6596c8af1b0437ea27"
+            }
+          ]
         }
       ],
       "performance": {
         "id": "G-P1",
-        "status": "NOT_MEASURED",
+        "status": "PASS",
         "requirement": "Fresh full-quality geometry/visibility product and entire ordinary frame net win on original dynamic scene with native and noninteger scaled grids. Separate actual necessary correctness-fix cost from candidate savings; no individual stale P relabel or summed scopes.",
-        "evidence": []
+        "evidence": [
+          {
+            "path": ".local/validation/core-reset-gv-final-2026-12-25/current-gv-decision-index.json",
+            "sha256": "4e1def3b48deaef4740c12b16eb76ecca29c355e48f436118a05f31abf69bce3",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "123f24686c645cbabb8a7d6bca6f6cda3b42ce6e5d5c10a52e0abfd5e7940b62"
+          },
+          {
+            "path": ".local/validation/core-reset-gv-final-2026-12-25/product-067-p.json.gz",
+            "sha256": "d4148ce77b5072131330d2ac87941c3f2b8f48efc8cb67e68631c70676ba357b",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "20e8fbebf9b74cf817769f4f5e7fa5bfe50728b09098071fadaa1eb1ac9199fb"
+          },
+          {
+            "path": ".local/validation/core-reset-gv-final-2026-12-25/product-100-p.json.gz",
+            "sha256": "793dec92d9666a38eb80b8473ec506e4ab158a445271d42f77b47c8d5b56df3b",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "20e8fbebf9b74cf817769f4f5e7fa5bfe50728b09098071fadaa1eb1ac9199fb"
+          },
+          {
+            "path": ".local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json",
+            "sha256": "245185508dfcf3c57dccafccbb796cf36fb0b383b55b05b677602a5acce9bcaf",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "83d5bcaf4a55fb850cbe7ae72efcf719a5b65837472027e7d837710f9fb8e09d"
+          },
+          {
+            "path": ".local/validation/core-reset-gv-complete-2026-12-25/product-local-067-p.json.gz",
+            "sha256": "64ed47c28e6f968f6543c56dc1d3ffb918f496f8b2cd66a0ba1e18e5ea1f0d02",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "b926e97d67dd3bb1aad5632a5f552787fc8f22926ca20e6596c8af1b0437ea27"
+          },
+          {
+            "path": ".local/validation/core-reset-gv-complete-2026-12-25/product-local-100-p.json.gz",
+            "sha256": "8f0513bca6d2babdd2c962e5a257d98fc047e463744471ea97ab696110f8ce8d",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "b926e97d67dd3bb1aad5632a5f552787fc8f22926ca20e6596c8af1b0437ea27"
+          }
+        ]
       },
       "verification": [
         {
@@ -245,7 +442,7 @@
           "kind": "GPU_ORACLE",
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "native-surface-frontend-production"
+          "name": "core-gv-native-current"
         },
         {
           "id": "g-real-vsm",
@@ -262,28 +459,104 @@
           "name": "core8-alpha-trace"
         },
         {
-          "id": "g-proof",
-          "kind": "FIXTURE_REQUIRED",
-          "availability": "NOT_IMPLEMENTED",
+          "id": "g-real-local",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "requirement": "One actual same-frame command receipt tying all real consumers to current source, capacity/worklist and exact shading/visibility; concentrated-cost control."
+          "name": "core-gv-local-demand"
+        },
+        {
+          "id": "g-real-world-wpo",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "core-gv-world-wpo"
+        },
+        {
+          "id": "g-real-native-wpo",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "core-gv-native-far-wpo"
+        },
+        {
+          "id": "g-real-nearest",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "r202-finite-stack-closest-hit"
+        },
+        {
+          "id": "g-proof-scaled",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "hello-standard",
+          "event": "core-gv",
+          "size": "1920x1080",
+          "scale": 0.67,
+          "frames": 32,
+          "scope": 378
+        },
+        {
+          "id": "g-proof-native",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "hello-standard",
+          "event": "core-gv",
+          "size": "1920x1080",
+          "scale": 1,
+          "frames": 32,
+          "scope": 378
+        },
+        {
+          "id": "g-real-local-subgroup",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "core-gv-local-subgroup"
         }
       ],
       "natural": [
         "Atelier Lumière native/scaled dynamic rings and stop, dense moving geometry; Classroom cut/occlusion, Lone Monk arches."
       ],
       "acceptance": {
-        "state": "NOT_EVALUATED",
-        "evidence": []
+        "state": "SIGNED",
+        "evidence": [
+          {
+            "path": ".local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json",
+            "sha256": "245185508dfcf3c57dccafccbb796cf36fb0b383b55b05b677602a5acce9bcaf",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "83d5bcaf4a55fb850cbe7ae72efcf719a5b65837472027e7d837710f9fb8e09d"
+          },
+          {
+            "path": ".local/validation/core-reset-gv-complete-2026-12-25/product-local-067-p.json.gz",
+            "sha256": "64ed47c28e6f968f6543c56dc1d3ffb918f496f8b2cd66a0ba1e18e5ea1f0d02",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "b926e97d67dd3bb1aad5632a5f552787fc8f22926ca20e6596c8af1b0437ea27"
+          },
+          {
+            "path": ".local/validation/core-reset-gv-complete-2026-12-25/product-local-100-p.json.gz",
+            "sha256": "8f0513bca6d2babdd2c962e5a257d98fc047e463744471ea97ab696110f8ce8d",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "b926e97d67dd3bb1aad5632a5f552787fc8f22926ca20e6596c8af1b0437ea27"
+          }
+        ]
+      },
+      "authorization": {
+        "reference": "用户：批准，然后开始进入下一阶段吧",
+        "scope": "GEOMETRY_VISIBILITY 完整产品，实际几何资格/可见性/变化驱动及同质量产品/整帧净胜，保留原27文件及非重叠owner纪律，不进入Transport/后续产品，不push或全仓测。",
+        "approvedAt": "2026-12-25T16:42:11.521Z"
       }
     },
     {
       "id": "TRANSPORT",
-      "state": "AWAITING_APPROVAL",
+      "state": "ACTIVE",
       "dependsOn": [
         "GEOMETRY_VISIBILITY"
       ],
-      "approved": false,
+      "approved": true,
       "product": "One physical transport product: actual light/material contributions and direct, indirect, reflection, glass, media consumers, with valid source and directional support.",
       "owners": [
         "engine/src/gpu/LightDatabase.ts",
@@ -303,27 +576,127 @@
       "physicalContracts": [
         {
           "id": "T-C1",
-          "status": "NOT_RUN",
+          "status": "UNCOVERED",
           "requirement": "Exact source materials and light identities/radiometry, closures, positive sampling support and probability compensation; no queue-prefix or estimator bias.",
-          "evidence": []
+          "evidence": [
+            {
+              "sha256": "0a732f57c6245ce4259590961ea7d4084d82cdd62c097fbc7fccb544dd0957a9",
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0326.json",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "607f5a78bb80689507b6a4b80be95fa75c4a7bcafed92e3e6404b5c283acb9df"
+            },
+            {
+              "sha256": "085453e243a108fcc54300eed39e0044aa3f24f7be74600adaabbfda1ed03597",
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0545.json",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "30288a713dab7a11e112fe191591c3b0c7325d3da7cd77f71a15531e6518c9b6"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0622.json",
+              "sha256": "4b39281f37bfff5cad16027d87cd33696784ab14ba9f187d408728523cc8043b",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "443487d1d0bf31c2d9ef2c8116b736239bae391f32a0bfff86f3012ea251ae9f"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0718.json",
+              "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+            }
+          ]
         },
         {
           "id": "T-C2",
-          "status": "NOT_RUN",
+          "status": "FAIL",
           "requirement": "Physical visibility and ordered transport through reflections, multiple interfaces, glass and media, separate lobes and directions; true source hit vs sampled light consistent.",
-          "evidence": []
+          "evidence": [
+            {
+              "sha256": "0a732f57c6245ce4259590961ea7d4084d82cdd62c097fbc7fccb544dd0957a9",
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0326.json",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "607f5a78bb80689507b6a4b80be95fa75c4a7bcafed92e3e6404b5c283acb9df"
+            },
+            {
+              "sha256": "085453e243a108fcc54300eed39e0044aa3f24f7be74600adaabbfda1ed03597",
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0545.json",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "30288a713dab7a11e112fe191591c3b0c7325d3da7cd77f71a15531e6518c9b6"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0622.json",
+              "sha256": "4b39281f37bfff5cad16027d87cd33696784ab14ba9f187d408728523cc8043b",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "443487d1d0bf31c2d9ef2c8116b736239bae391f32a0bfff86f3012ea251ae9f"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0718.json",
+              "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+            }
+          ]
         },
         {
           "id": "T-C3",
-          "status": "NOT_RUN",
+          "status": "UNCOVERED",
           "requirement": "GI known black / unknown / current support distinct; no mean fill posing as observed samples. T0/closed and open furnace/wall+geometry controls and actual dynamic recovery after motion and shading edits.",
-          "evidence": []
+          "evidence": [
+            {
+              "sha256": "0a732f57c6245ce4259590961ea7d4084d82cdd62c097fbc7fccb544dd0957a9",
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0326.json",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "607f5a78bb80689507b6a4b80be95fa75c4a7bcafed92e3e6404b5c283acb9df"
+            },
+            {
+              "sha256": "085453e243a108fcc54300eed39e0044aa3f24f7be74600adaabbfda1ed03597",
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0545.json",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "30288a713dab7a11e112fe191591c3b0c7325d3da7cd77f71a15531e6518c9b6"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0622.json",
+              "sha256": "4b39281f37bfff5cad16027d87cd33696784ab14ba9f187d408728523cc8043b",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "443487d1d0bf31c2d9ef2c8116b736239bae391f32a0bfff86f3012ea251ae9f"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0718.json",
+              "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+            }
+          ]
         },
         {
           "id": "T-C4",
-          "status": "NOT_RUN",
+          "status": "FAIL",
           "requirement": "Correct material/lighting/AO consumption without double counting; preserve high-frequency/lobe support and signed residual; no fake color/radiance normalization.",
-          "evidence": []
+          "evidence": [
+            {
+              "sha256": "0a732f57c6245ce4259590961ea7d4084d82cdd62c097fbc7fccb544dd0957a9",
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0326.json",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "607f5a78bb80689507b6a4b80be95fa75c4a7bcafed92e3e6404b5c283acb9df"
+            },
+            {
+              "sha256": "085453e243a108fcc54300eed39e0044aa3f24f7be74600adaabbfda1ed03597",
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0545.json",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "30288a713dab7a11e112fe191591c3b0c7325d3da7cd77f71a15531e6518c9b6"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0622.json",
+              "sha256": "4b39281f37bfff5cad16027d87cd33696784ab14ba9f187d408728523cc8043b",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "443487d1d0bf31c2d9ef2c8116b736239bae391f32a0bfff86f3012ea251ae9f"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0718.json",
+              "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
+              "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+              "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+            }
+          ]
         }
       ],
       "candidateAlgorithms": [
@@ -350,7 +723,14 @@
         "id": "T-P1",
         "status": "NOT_MEASURED",
         "requirement": "Fresh product-specific same-quality direct/reflection/GI/media and unified transport costs plus ordinary full frame, native/scaled dynamic scenes. Necessary physical repairs cost explicitly; reject optional hypotheses without relabeling their old red evidence.",
-        "evidence": []
+        "evidence": [
+          {
+            "path": ".local/validation/core-reset-transport-2026-12-26/current-transport-interim-index-0718.json",
+            "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
+            "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
+            "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+          }
+        ]
       },
       "verification": [
         {
@@ -384,7 +764,7 @@
           "kind": "GPU_ORACLE",
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "r030-directional-reflection"
+          "name": "transport-reflection-directional"
         },
         {
           "id": "t-glass",
@@ -406,6 +786,128 @@
           "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
           "requirement": "Independent complete producer→all real consumers per-physical-lobe receipts, natural scene current source, statistical equivalence for random transport and product/whole-frame P."
+        },
+        {
+          "id": "t-shader-source",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "core-transport-shaders"
+        },
+        {
+          "id": "t-source-height",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-source-height-world"
+        },
+        {
+          "id": "t-direct-estimator",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-direct-estimator"
+        },
+        {
+          "id": "t-ao",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-ao-ownership"
+        },
+        {
+          "id": "t-local-current",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "core-tc3-dynamic-local-shadow"
+        },
+        {
+          "id": "t-forward",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-forward-incident"
+        },
+        {
+          "id": "t-medium",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "fog-directional-incident"
+        },
+        {
+          "id": "t-alpha-gate",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-reflection-alpha"
+        },
+        {
+          "id": "t-oit",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transparency-quality"
+        },
+        {
+          "id": "t-native-p",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "hello-standard",
+          "event": "core-transport",
+          "size": "1920x1080",
+          "scale": 1,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "t-scaled-p",
+          "kind": "NATURAL_PROBE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "scene": "hello-standard",
+          "event": "core-transport",
+          "size": "1920x1080",
+          "scale": 0.67,
+          "frames": 32,
+          "scope": 241
+        },
+        {
+          "id": "t-receiver-capacity",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "core-t-receiver-capacity"
+        },
+        {
+          "id": "t-secondary-source",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-secondary-source"
+        },
+        {
+          "id": "t-direct-demand",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-direct-demand"
+        },
+        {
+          "id": "t-glass-shared-source",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-glass-authored-source"
+        },
+        {
+          "availability": "EXISTS",
+          "kind": "GPU_ORACLE",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "name": "transport-glass-ordered-solid",
+          "id": "t-glass-ordered-solid"
         }
       ],
       "natural": [
@@ -414,6 +916,11 @@
       "acceptance": {
         "state": "NOT_EVALUATED",
         "evidence": []
+      },
+      "authorization": {
+        "reference": "用户：继续，以及后面等这个第二阶段完成后不要停下来，直接往后面的阶段逐一完成就行，严格按照我们新的文档纪律和规范执行，以我的引擎目标为导向",
+        "scope": "TRANSPORT 完整产品；用户同时授权依赖准出后逐一启动 EXECUTION_TEMPORAL、INTEGRATION，保持各自完整产品/原C/P/X合同和保护owner、不擅自改公共ABI、不提交或push、不全仓测试。",
+        "approvedAt": "2026-12-26T01:26:20.405Z"
       }
     },
     {

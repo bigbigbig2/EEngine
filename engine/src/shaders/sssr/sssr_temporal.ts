@@ -2,6 +2,7 @@ import { AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL } from "../authored_indepe
 import { SSSR_FRAME_WGSL, SSSR_MATH_WGSL } from "./sssr_common.js";
 import {
   REFL_SECONDARY_POOL_WGSL,
+  REFL_PRIMARY_META_WGSL,
   REFL_SECONDARY_REQUEST_BITS,
   REFL_SECONDARY_REQUEST_MASK,
   REFL_TRACE_DIAGNOSTICS,
@@ -62,7 +63,7 @@ fn refl_denoise_read_surface(pixel: vec2u) -> ReflDenoiseSurf {
     return s;
   }
   let mapped = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  let base_r = deferred_decode_roughness(textureLoad(gbuf_rt1, px, 0).a);
+  let base_r = deferred_decode_base_roughness(textureLoad(gbuf_rt1, px, 0).a);
   let lobes = refl_receiver_lobes(vec2u(px),rt2.y,mapped,base_r*base_r,frame.physical.y>0.5,max_alpha);
   s.base_normal=lobes.base_normal;
   s.base_alpha=lobes.base_alpha;
@@ -98,6 +99,7 @@ ${SSSR_MATH_WGSL}
 ${AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${REFL_SECONDARY_POOL_WGSL}
+${REFL_PRIMARY_META_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
@@ -206,7 +208,7 @@ fn eval_history_tap(
   if (packed == REFL_RADIANCE_INVALID) {
     return c;
   }
-  let pm=refl_primary_history_meta_read(vec2u(pixel),frame.work.xy,1u-refl_sec_write_bank());
+  let pm=history_stats[refl_primary_history_meta_word(vec2u(pixel),frame.work.xy,arrayLength(&history_stats))];
   if (!refl_primary_meta_valid(pm)||refl_primary_meta_lobe(pm)!=curr_lobe||!refl_temporal_same_source(curr_source,refl_primary_meta_source(pm))) {return c;}
   let prev_full_px = vec2i(refl_work_to_full_pixel(vec2u(pixel), refl_primary_meta_sub(pm)));
   let prev_id = textureLoad(previous_identity, prev_full_px, 0).x;
@@ -790,7 +792,11 @@ fn main(
 
       // R9 Energy-Dominant Reflection Weight & R4 Reactivity (exact M6 NativeTaaRuntime ABI!).
       let rt0_s = textureLoad(gbuf_rt0, vec2i(full_pixel), 0).rgb;
-      let rt1_s = textureLoad(gbuf_rt1, vec2i(full_pixel), 0).rgb;
+      let rt1_all=textureLoad(gbuf_rt1,vec2i(full_pixel),0);
+      let rt1_s=rt1_all.rgb;
+      let sourceLobes=sssr_load_lobes_record(full_pixel);
+      let fractional_f90=bitcast<f32>(sourceLobes.z);
+      let base_source_f90=select(deferred_base_f90(rt1_all.a),fractional_f90,fractional_f90>0.0&&fractional_f90<1.0);
       let surf_albedo = rt0_s * rt0_s;
       let surf_f0 = rt1_s * rt1_s;
       let luma_diff = dot(surf_albedo, vec3f(0.2126, 0.7152, 0.0722));
@@ -798,12 +804,12 @@ fn main(
       let om_dom = 1.0 - nv_dom;
       let om_dom2 = om_dom * om_dom;
       let schlick_dom = om_dom2 * om_dom2 * om_dom;
-      let f_base_dom = surf_f0 + (vec3f(1.0) - surf_f0) * schlick_dom;
+      let f_base_dom = surf_f0 + (vec3f(base_source_f90) - surf_f0) * schlick_dom;
       let f_coat_dom = vec3f(0.04) + vec3f(0.96) * schlick_dom;
       let f_eff_dom = select(f_base_dom, f_coat_dom + (vec3f(1.0) - f_coat_dom) * f_base_dom, curr_lobe == 1u);
       var spec_refl = dot(f_eff_dom, vec3f(0.2126, 0.7152, 0.0722));
       var diff_refl = luma_diff * max(1.0 - spec_refl, 0.0);
-      let src=sssr_read_independent_lobe(full_pixel,curr_normal);
+      let src=sssr_decode_independent_lobe(sourceLobes.xy,curr_normal);
       if(src.kind==1u||src.kind==2u){
         spec_refl=dot(surf_f0,vec3f(0.2126,0.7152,0.0722))*authored_independent_directional_energy(src.kind,curr_r,nv_dom);
         diff_refl=luma_diff;
@@ -859,9 +865,9 @@ fn main(
       refl_pack_rad_u32(result, result_valid),
       keep_exact_hist
     );
-    let meta_word=refl_primary_history_meta_word(work_xy,frame.work.xy,w_bank);
-    if(meta_word<arrayLength(&secondary_base)){
-      secondary_base[meta_word]=refl_primary_meta_pack(curr_source,select(0u,refl_aux_sub(raw_entry.y),rate_u>=2u),surf.lobe,result_valid);
+    let meta_word=refl_primary_history_meta_word(work_xy,frame.work.xy,arrayLength(&out_stats));
+    if(meta_word<arrayLength(&out_stats)){
+      out_stats[meta_word]=refl_primary_meta_pack(curr_source,select(0u,refl_aux_sub(raw_entry.y),rate_u>=2u),surf.lobe,result_valid);
     }
     textureStore(out_radiance, vec2i(work_xy), vec4u(out_packed, 0u, 0u, 0u));
     // Publish every lane's stat16 into LDS (tagging bit 16 when freshly traced) so half-res 2x2 quad stats always read the traced lane!
@@ -1142,7 +1148,7 @@ ${SSSR_MATH_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
-${REFL_SECONDARY_POOL_WGSL}
+${REFL_PRIMARY_META_WGSL}
 ${REFL_HALF_ROW_HELPER_WGSL}
 ${REFL_TILE_TO_WORK_XY_WGSL}
 
@@ -1155,9 +1161,8 @@ ${REFL_TILE_TO_WORK_XY_WGSL}
 @group(0) @binding(6) var gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(7) var reflection_lobes: texture_2d<u32>;
 @group(0) @binding(8) var<storage, read> stats_curr: array<u32>;
-@group(0) @binding(9) var<storage, read> secondary_base: array<u32>;
 fn refl_current_work_sub(p:vec2u)->u32{
-  return refl_primary_meta_sub(refl_primary_history_meta_read(p,frame.work.xy,(frame.work.z>>6u)&1u));
+  return refl_primary_meta_sub(stats_curr[refl_primary_history_meta_word(p,frame.work.xy,arrayLength(&stats_curr))]);
 }
 
 ${
@@ -1564,7 +1569,7 @@ fn main(
     } else {
       let full_px = refl_work_to_full_pixel(work_xy,refl_current_work_sub(work_xy));
       // Ultra-fast near-mirror early-out BEFORE depth/stats/hit_dist/closure_pool loads (saves ~60% on mirror scenes!).
-      let quick_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(full_px), 0).a);
+      let quick_r = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(full_px), 0).a);
       let quick_rt2 = textureLoad(gbuf_rt2, vec2i(full_px), 0).xy;
       if (quick_r <= 0.065 && ((quick_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u)) {
         atrous_write(pixel, center_packed);
@@ -1650,7 +1655,7 @@ fn main(
                   if (!deferred_is_valid_pixel(n_rt2.y, frame.dimensions.w) || ((n_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u)) {
                     continue;
                   }
-                  nr = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(n_fpx), 0).a);
+                  nr = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(n_fpx), 0).a);
                   if (${level === 3 ? "nr <= 0.065 || " : ""}nr * nr >= frame.settings.x) {
                     continue;
                   }
@@ -1804,7 +1809,7 @@ fn main(
   let c_z = textureLoad(final_depth, vec2i(c_fpx), 0);
   let c_rt2 = textureLoad(gbuf_rt2, vec2i(c_fpx), 0).xy;
   let c_mapped = deferred_oct_decode(unpack2x16snorm(c_rt2.x));
-  let c_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(c_fpx), 0).a);
+  let c_r = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(c_fpx), 0).a);
   let c_lobes=refl_receiver_lobes(c_fpx,c_rt2.y,c_mapped,c_r*c_r,frame.physical.y>0.5,frame.settings.x);
   if(!c_lobes.base_eligible||!c_lobes.coat_eligible){
     ${level===3 ? "secondary_base[refl_secondary_direction_word(trace_xy)]=REFL_RADIANCE_INVALID;" : ""}
@@ -1850,7 +1855,7 @@ fn main(
         }
         let n_rt2 = textureLoad(gbuf_rt2, vec2i(n_fpx), 0).xy;
         let n_mapped = deferred_oct_decode(unpack2x16snorm(n_rt2.x));
-        let n_r = deferred_decode_roughness(textureLoad(gbuf_rt1, vec2i(n_fpx), 0).a);
+        let n_r = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(n_fpx), 0).a);
         let n_lobes=refl_receiver_lobes(n_fpx,n_rt2.y,n_mapped,n_r*n_r,frame.physical.y>0.5,frame.settings.x);
         if(!n_lobes.base_eligible||!n_lobes.coat_eligible){continue;}
         let n_n=n_lobes.base_normal;

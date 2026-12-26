@@ -11,10 +11,14 @@ runExampleApp({
   id: "hello-standard",
   title: "Hello Standard · 现代清水石材艺术中庭标准全栈范例",
   mode: "procedural",
-  renderer: async () => ({
-    preset: "standard",
-    imageTextureKernels: await exampleImageKernels()
-  }),
+  renderer: async (query) => {
+    const cap = query.get("ecp") === "1" ? query.get("transportBudgetBytes") : null;
+    return {
+      preset: "standard",
+      ...(cap === null ? {} : { vramGovernor: { budgetBytes: Number(cap) } }),
+      imageTextureKernels: await exampleImageKernels()
+    };
+  },
   camera: {
     near: 0.05,
     far: 320,

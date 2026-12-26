@@ -1,3 +1,5 @@
+import {fogIncidentLayout} from "../../shaders/atmosphere/fog_incident.js";
+import { core8WindLayout } from "../lighting/Core8GeometryProfile.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import { mat4Invert } from "../../core/math/Mat4.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
@@ -18,6 +20,7 @@ import {
   FOG_FLAG_REVERT_GI_OFF,
   FOG_FLAG_REVERT_W4_CLOUD_FLOOR,
   FOG_FLAG_SPATIAL_FILTER,
+  FOG_FLAG_OFFAXIS_ISOTROPIC,
   FOG_UNIFORM_BYTES,
 } from "../../shaders/atmosphere/height_fog.js";
 import { CLOUD_PARAMETERS_BYTES } from "../../shaders/clouds.js";
@@ -28,9 +31,9 @@ import {
   FOG_ALPHA_FROXEL_RECORD_VEC4S,
   FOG_ALPHA_RAY_PAYLOAD_VEC4S,
   FOG_LOCAL_VOLUME_BYTES,
-  VOLUMETRIC_FOG_INTEGRATE_WGSL,
+  volumetricFogIntegrateWgsl,
   VOLUMETRIC_FOG_RESET_ALPHA_STEP_WGSL,
-  VOLUMETRIC_FOG_RESOLVE_ALPHA_WGSL,
+  VOLUMETRIC_FOG_RESOLVE_ALPHA_WGSL,volumetricFogResolveAlphaWgsl,
   volumetricFogInjectScatterWgsl,
 } from "../../shaders/atmosphere/volumetric_fog.js";
 import { GI_CORE8_ALPHA_STATE_BYTES } from "../../shaders/gi/gi_core8_alpha.js";
@@ -49,9 +52,9 @@ export const FROXEL_QUALITY_DIMS: Readonly<Record<FroxelFogQuality, readonly [nu
   });
 
 /** Byte footprint of 3x rgba16float 3D Froxel textures (ping-pong scatter A/B + integrated). */
-export function froxelVolumeSetBytes(quality: FroxelFogQuality): number {
+export function froxelVolumeSetBytes(quality: FroxelFogQuality,rgbExtinction=false): number {
   const [w, h, d] = FROXEL_QUALITY_DIMS[quality];
-  return w * h * d * 8 * 3;
+  return w * h * d * 8 * (rgbExtinction?5:3);
 }
 
 export interface FogVsmInputs {
@@ -135,6 +138,7 @@ interface FogAlphaQueueState {
   readonly readbackSlots: readonly FogAlphaReadbackSlot[];
   readonly maxRays: number;
   readonly maxFroxels: number;
+  readonly directionalIncident:boolean;
   readonly maxBricks: number;
   readonly froxelVec4Base: number;
   readonly bytes: number;
@@ -159,6 +163,11 @@ export interface FogFrame {
   readonly integratedView: GPUTextureView;
   /** Current world-space `(in_scattering, extinction)` 3D Froxel volume for off-axis `R -> H` media segments. */
   readonly scatterView: GPUTextureView;
+  readonly rgbExtinction:boolean;
+  readonly directionalIncident:boolean;
+  readonly incidentBuffer:GPUBuffer|null;
+  readonly scatterExtinctionView:GPUTextureView|null;
+  readonly integratedTransmittanceView:GPUTextureView|null;
   readonly sampler: GPUSampler;
   readonly viewProjection: Float32Array;
   readonly inverseViewProjection: Float32Array;
@@ -172,6 +181,14 @@ interface FroxelTextureSet {
   readonly scatterA: GPUTexture;
   readonly scatterB: GPUTexture;
   readonly integrated: GPUTexture;
+  readonly rgbExtinction:boolean;
+  readonly directionalIncident:boolean;
+  readonly incidentBuffer:GPUBuffer|null;
+  readonly incidentLayout:ReturnType<typeof fogIncidentLayout>|null;
+  readonly extinction:GPUTexture|null;
+  readonly transmittance:GPUTexture|null;
+  readonly extinctionView:GPUTextureView|null;
+  readonly transmittanceView:GPUTextureView|null;
   readonly scatterAView: GPUTextureView;
   readonly scatterBView: GPUTextureView;
   readonly integratedView: GPUTextureView;
@@ -180,6 +197,24 @@ interface FroxelTextureSet {
 }
 
 const MAX_LOCAL_VOLUMES = 256;
+
+/** Exact phase independence across every admitted scattering component.
+ * This profile avoids any incident arena for a truly isotropic current source. */
+export function fogUsesDirectionalIncident(snapshot:ReturnType<Scene["volumetrics"]["snapshot"]>):boolean {
+  const h=snapshot.height;
+  const local=snapshot.volumes.slice(0,MAX_LOCAL_VOLUMES);
+  if(!h.froxelEnabled||(!h.enabled&&local.length===0))return false;
+  const noScattering=(!h.enabled||h.scattering.every(v=>Math.fround(v)===0))&&local.every(v=>Array.from(v.particle_spec.scattering).every(c=>Math.fround(c)===0));
+  if(noScattering)return false;
+  return !((!h.enabled||Math.fround(h.g)===0)&&(!h.solarLighting||Math.fround(h.inscatterExponent)<=0)&&h.skyContribution<=0.05&&local.every(v=>Math.fround(v.particle_spec.g)===0));
+}
+/** Exact profile selector from actual published f32 medium coefficients. */
+export function fogUsesRgbExtinction(snapshot:ReturnType<Scene["volumetrics"]["snapshot"]>):boolean {
+  const height=snapshot.height;
+  const chromatic=(v:ArrayLike<number>)=>Math.fround(v[0]??0)!==Math.fround(v[1]??0)||Math.fround(v[0]??0)!==Math.fround(v[2]??0);
+  return height.froxelEnabled&&(height.enabled||snapshot.volumes.length>0)&&
+    ((height.enabled&&chromatic(height.extinction))||snapshot.volumes.slice(0,MAX_LOCAL_VOLUMES).some(v=>chromatic(v.particle_spec.extinction)));
+}
 
 /**
  * View-owned W2 Three-Segment Unified Fog owner:
@@ -196,10 +231,14 @@ export class FogView {
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly hzbMipViews = new WeakMap<GPUTexture, Map<number, GPUTextureView>>();
   private integratePipeline: PreparedComputePipeline | null = null;
+  private integrateRgbPipeline:PreparedComputePipeline|null=null;
+  private integrateRgbPrepared=false;
   private integratePrepared = false;
   private resolveAlphaPipeline: PreparedComputePipeline | null = null;
+  private resolveAlphaIncidentPipeline:PreparedComputePipeline|null=null;
   private resetAlphaStepPipeline: PreparedComputePipeline | null = null;
   private resolveAlphaPrepared = false;
+  private resolveAlphaIncidentPrepared=false;
   private alphaQueue: FogAlphaQueueState | null = null;
   private alphaQueuePending: Promise<void> | null = null;
   private alphaQueueKey = "";
@@ -423,7 +462,7 @@ export class FogView {
     };
   }
 
-  private ensureAlphaQueue(materialsCapacity: number): FogAlphaQueueState | null {
+  private ensureAlphaQueue(materialsCapacity: number,withWpo=false,partial=false,directionalIncident=false): FogAlphaQueueState | null {
     if (this.destroyed || materialsCapacity < 64) {
       return null;
     }
@@ -434,23 +473,24 @@ export class FogView {
     // Size from device limits & resident coverage capacity (never device name): up to 98,304 rays / froxels
     // per pass; single full-grid Pass 0 handles sparse frames in 1 compute pass, while on-demand overflow
     // brick re-entry drains 100% alpha canopy frames without static 64-slabbing or silent drops.
-    const maxRaysByBuf = Math.floor(maxBinding / Math.max(GI_SCENE_RAY_BYTES, 96));
+    const maxRaysByBuf = Math.floor(maxBinding / Math.max(GI_SCENE_RAY_BYTES,directionalIncident?112:96));
     const maxRays = Math.max(64, Math.min(98304, materialsCapacity, maxRaysByBuf));
     const maxFroxels = maxRays;
     const maxBricks = FOG_ALPHA_MAX_OVERFLOW_BRICKS;
     if (
       this.alphaQueue !== null &&
       this.alphaQueue.maxRays <= materialsCapacity &&
-      this.alphaQueue.maxRays >= Math.min(maxRays, 32768)
+      this.alphaQueue.maxRays >= Math.min(maxRays, 32768) &&
+      this.alphaQueue.alphaTrace.withWpo===withWpo && this.alphaQueue.alphaTrace.partial===partial&&this.alphaQueue.directionalIncident===directionalIncident
     ) {
       return this.alphaQueue;
     }
-    const key = `${maxRays}/${maxFroxels}/${maxBricks}`;
+    const key = `${maxRays}/${maxFroxels}/${maxBricks}/${withWpo}/${partial}/${directionalIncident}`;
     if (this.alphaQueuePending !== null && this.alphaQueueKey === key) {
       return null;
     }
     this.alphaQueueKey = key;
-    const pending = GiCore8AlphaTrace.create(this.device, maxRays, this.accounting)
+    const pending = GiCore8AlphaTrace.create(this.device, maxRays, this.accounting,withWpo,partial)
       .then((alphaTrace) => {
         if (this.destroyed || this.alphaQueueKey !== key) {
           void alphaTrace.retire().catch(() => undefined);
@@ -472,7 +512,7 @@ export class FogView {
           return buf;
         };
         const raysBytes = maxRays * GI_SCENE_RAY_BYTES;
-        const froxelVec4Base = maxRays * FOG_ALPHA_RAY_PAYLOAD_VEC4S;
+        const froxelVec4Base = maxRays*(directionalIncident?2:FOG_ALPHA_RAY_PAYLOAD_VEC4S);
         const overflowABase = froxelVec4Base + maxFroxels * FOG_ALPHA_FROXEL_RECORD_VEC4S;
         const overflowBBase = overflowABase + maxBricks;
         const entriesBytes = (overflowBBase + maxBricks) * 16;
@@ -614,6 +654,7 @@ export class FogView {
           readbackSlots,
           maxRays,
           maxFroxels,
+          directionalIncident,
           maxBricks,
           froxelVec4Base,
           bytes: totalBytes,
@@ -641,7 +682,7 @@ export class FogView {
   get evidence(): Readonly<{ bytes: number; roles: number; quality: FroxelFogQuality | null }> {
     return {
       bytes: this.allocatedFroxelBytes,
-      roles: this.volumeSet !== null ? 3 : 0,
+      roles: this.volumeSet !== null ? (this.volumeSet.rgbExtinction?5:3) : 0,
       quality: this.volumeSet?.quality ?? null,
     };
   }
@@ -652,15 +693,18 @@ export class FogView {
     withSharedShadowVolume = false,
     withGiCoupling = false,
     withShadowCwbvh = false,
-    withAlphaResolve = false
+    withAlphaResolve = false,
+    withWpo = false,
+    partial = false,
+    rgbExtinction=false,directionalIncident=false
   ): PreparedComputePipeline {
     const useVsm = withShadows && !withSharedShadowVolume;
-    const maxStorage = this.device.limits?.maxStorageBuffersPerShaderStage ?? 16;
+    const maxStorage = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 16) - Number(directionalIncident);
     const canGi = withGiCoupling && maxStorage >= 14;
     const shadowCwbvhStorage = 1 + (useVsm ? 1 : 0) + (withLocalLights ? 3 : 0) + 4;
     const canShadowCwbvh = !canGi && withShadowCwbvh && maxStorage >= shadowCwbvhStorage;
     const canAlphaResolve = canShadowCwbvh && withAlphaResolve && maxStorage >= shadowCwbvhStorage + 3;
-    const key = `${useVsm}/${withLocalLights}/${withSharedShadowVolume}/${canGi}/${canShadowCwbvh}/${canAlphaResolve}`;
+    const key = `${useVsm}/${withLocalLights}/${withSharedShadowVolume}/${canGi}/${canShadowCwbvh}/${canAlphaResolve}/${canShadowCwbvh && withWpo}/${canShadowCwbvh && partial}/${rgbExtinction}/${directionalIncident}`;
     let pipeline = this.injectPipelines.get(key);
     if (pipeline === undefined) {
       const group0Layout = this.device.createBindGroupLayout({
@@ -689,6 +733,8 @@ export class FogView {
             visibility: GPUShaderStage.COMPUTE,
             texture: { sampleType: "unfilterable-float", viewDimension: "2d" },
           },
+          ...(rgbExtinction?[{binding:15,visibility:GPUShaderStage.COMPUTE,storageTexture:{access:"write-only" as const,format:"rgba16float" as const,viewDimension:"3d" as const}}]:[]),
+          ...(directionalIncident?[{binding:16,visibility:GPUShaderStage.COMPUTE,buffer:{type:"storage" as const}}]:[]),
         ],
       });
       const bindGroupLayouts: GPUBindGroupLayout[] = [group0Layout];
@@ -749,10 +795,11 @@ export class FogView {
             label: `FogView/InjectShadowCwbvh ${key}`,
             entries: [
               { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: partial ? "storage" : "read-only-storage" } },
               { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
               { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
               { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+              ...core8WindLayout(withWpo),
             ],
           })
         );
@@ -781,7 +828,9 @@ export class FogView {
               withSharedShadowVolume,
               canGi,
               canShadowCwbvh,
-              canAlphaResolve
+              canAlphaResolve,
+              canShadowCwbvh && withWpo,
+              canShadowCwbvh && partial,rgbExtinction,directionalIncident
             ),
           }),
           entryPoint: "main",
@@ -792,18 +841,15 @@ export class FogView {
     return pipeline;
   }
 
-  private getResolveAlphaPipeline(): PreparedComputePipeline {
-    if (this.resolveAlphaPipeline === null) {
-      this.resolveAlphaPipeline = new PreparedComputePipeline(this.device, {
-        label: "FogView/ResolveAlphaFroxels",
-        layout: "auto",
-        compute: {
-          module: this.device.createShaderModule({ code: VOLUMETRIC_FOG_RESOLVE_ALPHA_WGSL }),
-          entryPoint: "main",
-        },
-      });
-    }
-    return this.resolveAlphaPipeline;
+  private getResolveAlphaPipeline(directionalIncident=false): PreparedComputePipeline {
+    const existing=directionalIncident?this.resolveAlphaIncidentPipeline:this.resolveAlphaPipeline;
+    if(existing)return existing;
+    const pipeline=new PreparedComputePipeline(this.device, {
+      label:directionalIncident?"FogView/ResolveAlphaIncident":"FogView/ResolveAlphaFroxels",
+      layout:"auto",compute:{module:this.device.createShaderModule({code:directionalIncident?volumetricFogResolveAlphaWgsl(true):VOLUMETRIC_FOG_RESOLVE_ALPHA_WGSL}),entryPoint:"main"}
+    });
+    if(directionalIncident)this.resolveAlphaIncidentPipeline=pipeline;else this.resolveAlphaPipeline=pipeline;
+    return pipeline;
   }
 
   private getResetAlphaStepPipeline(): PreparedComputePipeline {
@@ -820,18 +866,13 @@ export class FogView {
     return this.resetAlphaStepPipeline;
   }
 
-  private getIntegratePipeline(): PreparedComputePipeline {
-    if (this.integratePipeline === null) {
-      this.integratePipeline = new PreparedComputePipeline(this.device, {
-        label: "FogView/Integrate",
-        layout: "auto",
-        compute: {
-          module: this.device.createShaderModule({ code: VOLUMETRIC_FOG_INTEGRATE_WGSL }),
-          entryPoint: "main",
-        },
-      });
-    }
-    return this.integratePipeline;
+  private getIntegratePipeline(rgbExtinction=false): PreparedComputePipeline {
+    const existing=rgbExtinction?this.integrateRgbPipeline:this.integratePipeline;
+    if(existing)return existing;
+    const p=new PreparedComputePipeline(this.device,{label:rgbExtinction?"FogView/Integrate RGB":"FogView/Integrate",layout:"auto",compute:{
+      module:this.device.createShaderModule({code:volumetricFogIntegrateWgsl(rgbExtinction)}),entryPoint:"main"}});
+    if(rgbExtinction)this.integrateRgbPipeline=p;else this.integratePipeline=p;
+    return p;
   }
 
   async prepare(options?: {
@@ -841,11 +882,15 @@ export class FogView {
     giCoupling?: boolean;
     shadowCwbvh?: boolean;
     alphaResolve?: boolean;
+    withWpo?: boolean;
+    partial?: boolean;
+    rgbExtinction?:boolean;
+    directionalIncident?:boolean;
   }): Promise<void> {
     if (this.destroyed) {
       return;
     }
-    const maxStorage = this.device.limits?.maxStorageBuffersPerShaderStage ?? 16;
+    const maxStorage = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 16) - Number(!!options?.directionalIncident);
     const canGiLimit = maxStorage >= 14;
     const giOpt = Boolean(options?.giCoupling) && canGiLimit;
     const useVsmOpt = Boolean(options?.shadows) && !options?.sharedShadowVolume;
@@ -883,16 +928,16 @@ export class FogView {
             [false, true, true, false, false, false, "0/1/1/0/0/0"],
           ];
     await Promise.all([
-      ...combos.map(([s, l, sv, gi, sc, ar]) => this.getInjectPipeline(s, l, sv, gi, sc, ar).prepare()),
-      this.getIntegratePipeline().prepare(),
-      ...(alphaOpt ? [this.getResolveAlphaPipeline().prepare(), this.getResetAlphaStepPipeline().prepare()] : []),
+      ...combos.map(([s, l, sv, gi, sc, ar]) => this.getInjectPipeline(s, l, sv, gi, sc, ar, sc && !!options?.withWpo, sc && !!options?.partial,!!options?.rgbExtinction,!!options?.directionalIncident).prepare()),
+      this.getIntegratePipeline(!!options?.rgbExtinction).prepare(),
+      ...(alphaOpt ? [this.getResolveAlphaPipeline(!!options?.directionalIncident).prepare(), this.getResetAlphaStepPipeline().prepare()] : []),
     ]);
-    for (const [, , , , , , key] of combos) {
-      this.preparedInjectKeys.add(key);
+    for (const [, , , , sc, , key] of combos) {
+      this.preparedInjectKeys.add(`${key}/${Number(sc && !!options?.withWpo)}/${Number(sc && !!options?.partial)}/${Number(!!options?.rgbExtinction)}/${Number(!!options?.directionalIncident)}`);
     }
-    this.integratePrepared = true;
+    if(options?.rgbExtinction)this.integrateRgbPrepared=true;else this.integratePrepared = true;
     if (alphaOpt) {
-      this.resolveAlphaPrepared = true;
+      if(options?.directionalIncident)this.resolveAlphaIncidentPrepared=true;else this.resolveAlphaPrepared = true;
     }
   }
 
@@ -907,8 +952,8 @@ export class FogView {
     }
   }
 
-  private ensureVolumeSet(quality: FroxelFogQuality): FroxelTextureSet {
-    if (this.volumeSet !== null && this.volumeSet.quality === quality) {
+  private ensureVolumeSet(quality: FroxelFogQuality,rgbExtinction=false,directionalIncident=false,incidentBudgetBytes=0): FroxelTextureSet {
+    if (this.volumeSet !== null && this.volumeSet.quality === quality&&this.volumeSet.rgbExtinction===rgbExtinction&&this.volumeSet.directionalIncident===directionalIncident) {
       return this.volumeSet;
     }
     if (this.volumeSet !== null) {
@@ -920,7 +965,9 @@ export class FogView {
     const dims = FROXEL_QUALITY_DIMS[quality];
     const [w, h, d] = dims;
     const oneBytes = w * h * d * 8;
-    const totalBytes = oneBytes * 3;
+    const incidentLayout=directionalIncident?fogIncidentLayout(dims,incidentBudgetBytes):null;
+    const incidentBuffer=incidentLayout?this.device.createBuffer({label:"Fog/current directional incident",size:incidentLayout.bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC}):null;
+    const totalBytes = oneBytes * (rgbExtinction?5:3)+(incidentLayout?.bytes??0);
     const usage =
       GPUTextureUsage.STORAGE_BINDING |
       GPUTextureUsage.TEXTURE_BINDING |
@@ -947,6 +994,9 @@ export class FogView {
       format: "rgba16float",
       usage,
     });
+    const makeSide=(label:string)=>this.device.createTexture({label:`FogView/${label} (${quality})`,size:[w,h,d],dimension:"3d",format:"rgba16float",usage});
+    const extinction=rgbExtinction?makeSide("current RGB extinction"):null;
+    const transmittance=rgbExtinction?makeSide("integrated RGB transmittance"):null;
     const handles: ResourceHandle[] = [];
     if (this.accounting) {
       handles.push(
@@ -963,13 +1013,18 @@ export class FogView {
           integrated
         )
       );
+      if(incidentBuffer&&incidentLayout)handles.push(this.accounting.created({kind:"buffer",category:"resident",owner:"FogView",bytes:incidentLayout.bytes,label:incidentBuffer.label},incidentBuffer));
+      if(extinction&&transmittance)for(const texture of [extinction,transmittance])handles.push(this.accounting.created(
+        {kind:"texture",category:"resident",owner:"FogView",bytes:oneBytes,label:texture.label},texture));
     }
     this.volumeSet = {
       quality,
       dims,
       scatterA,
       scatterB,
-      integrated,
+      integrated,rgbExtinction,directionalIncident,incidentBuffer,incidentLayout,extinction,transmittance,
+      extinctionView:extinction?.createView({dimension:"3d"})??null,
+      transmittanceView:transmittance?.createView({dimension:"3d"})??null,
       scatterAView: scatterA.createView({ dimension: "3d" }),
       scatterBView: scatterB.createView({ dimension: "3d" }),
       integratedView: integrated.createView({ dimension: "3d" }),
@@ -984,7 +1039,7 @@ export class FogView {
   private destroySet(set: FroxelTextureSet): void {
     set.scatterA.destroy();
     set.scatterB.destroy();
-    set.integrated.destroy();
+    set.integrated.destroy();set.incidentBuffer?.destroy();set.extinction?.destroy();set.transmittance?.destroy();
     for (const handle of set.handles) {
       this.accounting?.destroyed(handle);
     }
@@ -1006,6 +1061,8 @@ export class FogView {
       readonly frameIndex?: number;
       readonly lightningFlash?: readonly [number, number, number];
       readonly resetHistory?: boolean;
+      readonly directionalIncident?:boolean;
+      readonly directionalIncidentBudgetBytes?:number;
     }
   ): FogFrame {
     if (this.destroyed) {
@@ -1044,14 +1101,21 @@ export class FogView {
     const lightningJump =
       Math.abs(curLightningPeak - this.prevLightningPeak) > 0.05 ||
       (curLightningPeak > 1e-4) !== (this.prevLightningPeak > 1e-4);
-    const useFroxelHistory = this.historyValid && froxelEnabled && !lightningJump;
-
-    let activeSet: FroxelTextureSet | null = null;
-    if (froxelEnabled) {
-      activeSet = this.ensureVolumeSet(quality);
-    }
-
     const volumeCount = Math.min(snapshot.volumes.length, MAX_LOCAL_VOLUMES);
+    const rgbExtinction=fogUsesRgbExtinction(snapshot);
+    let activeSet: FroxelTextureSet | null = null;
+    const prior=this.volumeSet?.quality===quality&&this.volumeSet.rgbExtinction===rgbExtinction?this.volumeSet.incidentLayout:null;
+    const reusable=prior?.bytes??0;
+    const available=Math.max(0,Math.floor(options?.directionalIncidentBudgetBytes??0));
+    const maxIncidentBytes=Math.min(96*1024*1024,this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize,available+reusable);
+    // Never alter the camera producer's existing GI/visibility source just to
+    // obtain one more binding. Missing noncamera publication is unresolved.
+    const preserveSourceBindings=this.device.limits.maxStorageBuffersPerShaderStage>=15;
+    const layout=fogIncidentLayout(grid,maxIncidentBytes);
+    const directionalIncident=!!options?.directionalIncident&&fogUsesDirectionalIncident(snapshot)&&froxelEnabled&&preserveSourceBindings&&layout.cap>0&&layout.bytes<=maxIncidentBytes;
+    if (froxelEnabled) activeSet=this.ensureVolumeSet(quality,rgbExtinction,directionalIncident,maxIncidentBytes);
+    if(activeSet?.incidentBuffer&&activeSet.incidentLayout){const l=activeSet.incidentLayout;command.writeBuffer(activeSet.incidentBuffer,0,l.header.buffer,l.header.byteOffset,l.header.byteLength);command.gpu_encoder.clearBuffer(activeSet.incidentBuffer,l.cellBase*4,(l.eventBase-l.cellBase)*4);}
+    const useFroxelHistory = this.historyValid && froxelEnabled && !lightningJump;
     if (enabled && volumeCount > 0) {
       const volData = packLocalMediaVolumes(snapshot.volumes.slice(0, volumeCount));
       command.writeBuffer(this.volumesBuffer, 0, volData, 0, volData.byteLength);
@@ -1089,6 +1153,9 @@ export class FogView {
     if (spatialFilterEnabled) {
       flags |= FOG_FLAG_SPATIAL_FILTER;
     }
+    // Only strictly isotropic source scattering may be shared between camera
+    // froxel injection and an independent physical world ray direction.
+    if(!fogUsesDirectionalIncident(snapshot))flags|=FOG_FLAG_OFFAXIS_ISOTROPIC;
     if (captureAmortizationOff("revert.m5-froxel-gi-off")) {
       flags |= FOG_FLAG_REVERT_GI_OFF;
     }
@@ -1156,6 +1223,7 @@ export class FogView {
       parametersBuffer: this.parametersBuffer,
       volumesBuffer: this.volumesBuffer,
       integratedView: activeSet?.integratedView ?? this.dummyVolumeView,
+      rgbExtinction,directionalIncident,incidentBuffer:activeSet?.incidentBuffer??null,scatterExtinctionView:activeSet?.extinctionView??null,integratedTransmittanceView:activeSet?.transmittanceView??null,
       scatterView:
         activeSet !== null
           ? this.historyIndex === 0
@@ -1200,7 +1268,7 @@ export class FogView {
         frame.localLightCount > 0 &&
         localLightWork !== null
     );
-    const maxStorage = this.device.limits?.maxStorageBuffersPerShaderStage ?? 16;
+    const maxStorage = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 16) - Number(frame.directionalIncident);
     const withGiCoupling = Boolean(giCoupling !== undefined && maxStorage >= 14);
     const shadowStorage = 1 + (withShadows ? 1 : 0) + (withLocalLights ? 3 : 0) + 4;
     const hasAlphaCandidate =
@@ -1219,12 +1287,16 @@ export class FogView {
       maxStorage >= shadowStorage + 3
         ? alphaResolve.coverageMaterials
         : null;
-    const alphaQueueReady = coverage !== null ? this.ensureAlphaQueue(coverage.materials.capacity) : null;
+    const alphaQueueReady = coverage !== null ? this.ensureAlphaQueue(coverage.materials.capacity,alphaResolve!.shadowQuery.hasWindGeometry,alphaResolve!.shadowQuery.hasMissingSubtrees,frame.directionalIncident) : null;
     let wantAlphaResolve = Boolean(
       coverage !== null &&
         alphaQueueReady !== null &&
         encodeShadowCwbvhGroup !== undefined
     );
+    const shadowQuery = alphaResolve?.shadowQuery;
+    const withWpo = shadowQuery?.hasWindGeometry === true;
+    const partial = shadowQuery?.hasMissingSubtrees === true;
+    if (withWpo && (!shadowQuery!.wpoAuxiliaryReady || shadowQuery!.windBindings(command) === undefined)) return null;
     let shadowCwbvhProbeGroup: GPUBindGroup | null = null;
     let wantShadowCwbvh = Boolean(
       !withGiCoupling &&
@@ -1239,12 +1311,13 @@ export class FogView {
         withSharedShadowVolume,
         false,
         true,
-        wantAlphaResolve
+        wantAlphaResolve, withWpo, partial,frame.rgbExtinction,frame.directionalIncident
       );
       if (probePipe.isPrepared) {
         const giGroupIdx = withShadows || withLocalLights || withSharedShadowVolume ? 2 : 1;
         shadowCwbvhProbeGroup = encodeShadowCwbvhGroup!(probePipe.requirePrepared().getBindGroupLayout(giGroupIdx));
         if (shadowCwbvhProbeGroup === null) {
+          if (shadowQuery !== undefined) return null;
           wantShadowCwbvh = false;
           wantAlphaResolve = false;
         }
@@ -1259,11 +1332,11 @@ export class FogView {
       throw new Error("UNRESOLVED_AUTHORED_FOG_VISIBILITY: source demands exact sampled Core8/alpha, no SDF or unshadowed substitution");
     }
 
-    const key = `${withShadows ? 1 : 0}/${withLocalLights ? 1 : 0}/${withSharedShadowVolume ? 1 : 0}/${withGiCoupling ? 1 : 0}/${wantShadowCwbvh ? 1 : 0}/${wantAlphaResolve ? 1 : 0}`;
+    const key = `${withShadows ? 1 : 0}/${withLocalLights ? 1 : 0}/${withSharedShadowVolume ? 1 : 0}/${withGiCoupling ? 1 : 0}/${wantShadowCwbvh ? 1 : 0}/${wantAlphaResolve ? 1 : 0}/${Number(wantShadowCwbvh && withWpo)}/${Number(wantShadowCwbvh && partial)}/${Number(frame.rgbExtinction)}/${Number(frame.directionalIncident)}`;
     if (
       !this.preparedInjectKeys.has(key) ||
-      !this.integratePrepared ||
-      (wantAlphaResolve && !this.resolveAlphaPrepared)
+      !(frame.rgbExtinction?this.integrateRgbPrepared:this.integratePrepared) ||
+      (wantAlphaResolve && !(frame.directionalIncident?this.resolveAlphaIncidentPrepared:this.resolveAlphaPrepared))
     ) {
       if (!this.pendingInjectKeys.has(key)) {
         this.pendingInjectKeys.add(key);
@@ -1274,6 +1347,7 @@ export class FogView {
           giCoupling: withGiCoupling,
           shadowCwbvh: wantShadowCwbvh,
           alphaResolve: wantAlphaResolve,
+          withWpo, partial,rgbExtinction:frame.rgbExtinction,directionalIncident:frame.directionalIncident,
         })
           .catch(() => undefined)
           .finally(() => {
@@ -1290,12 +1364,12 @@ export class FogView {
       withSharedShadowVolume,
       withGiCoupling,
       wantShadowCwbvh,
-      wantAlphaResolve
+      wantAlphaResolve, withWpo, partial,frame.rgbExtinction,frame.directionalIncident
     ).requirePrepared();
     if (needsExactAuthoredVisibility && shadowCwbvhProbeGroup === null) {
       throw new Error("UNRESOLVED_AUTHORED_FOG_VISIBILITY: actual Core8 visibility binding missing");
     }
-    const integratePipe = this.getIntegratePipeline().requirePrepared();
+    const integratePipe = this.getIntegratePipeline(frame.rgbExtinction).requirePrepared();
 
     const set = this.volumeSet;
     const readHistoryView = this.historyIndex === 0 ? set.scatterAView : set.scatterBView;
@@ -1324,6 +1398,8 @@ export class FogView {
           resource: environment.atmosphereView?.skyView ?? environment.luts.views.worldSkyView,
         },
         { binding: 14, resource: hzbView },
+        ...(frame.rgbExtinction?[{binding:15,resource:set.extinctionView!}]:[]),
+        ...(frame.directionalIncident?[{binding:16,resource:{buffer:set.incidentBuffer!}}]:[]),
       ],
     });
 
@@ -1396,7 +1472,7 @@ export class FogView {
       shadowCwbvhProbeGroup !== null
     ) {
       const feedback = coverage.acquireVtQueryFeedback(command);
-      const resolvePipe = this.getResolveAlphaPipeline().requirePrepared();
+      const resolvePipe = this.getResolveAlphaPipeline(frame.directionalIncident).requirePrepared();
       const resetStepPipe = this.getResetAlphaStepPipeline().requirePrepared();
       const resolveGroup = this.bindGroups.create(this.device, {
         layout: resolvePipe.getBindGroupLayout(0),
@@ -1407,6 +1483,7 @@ export class FogView {
           { binding: 3, resource: { buffer: alphaQueueReady.args } },
           { binding: 4, resource: { buffer: alphaQueueReady.cfgFull, offset: 0, size: 16 } },
           { binding: 5, resource: writeCurrentView },
+          ...(frame.directionalIncident?[{binding:6,resource:{buffer:set.incidentBuffer!}}]:[]),
         ],
       });
       const alphaLayout = injectPipe.getBindGroupLayout(giGroupIdx + 1);
@@ -1629,6 +1706,7 @@ export class FogView {
         { binding: 0, resource: { buffer: this.parametersBuffer } },
         { binding: 1, resource: writeCurrentView },
         { binding: 2, resource: set.integratedView },
+        ...(frame.rgbExtinction?[{binding:3,resource:set.extinctionView!},{binding:4,resource:set.transmittanceView!}]:[]),
       ],
     });
     const integratePass = beginNativeComputePass(command.gpu_encoder, 347, {

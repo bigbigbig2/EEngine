@@ -1,8 +1,8 @@
-import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../gpu/GeometryQueryInstanceAbi.js";
 
 /** Shared affine truth. Bounds are computed once, independent of AS shards. */
-export function geometryQueryTransformsWgsl(): string {
+export function geometryQueryTransformsWgsl(sparse = false): string {
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
@@ -10,11 +10,13 @@ ${GEOMETRY_QUERY_INSTANCE_WGSL}
 @group(0) @binding(1) var<storage, read> identities: array<vec4u>;
 @group(0) @binding(2) var<storage, read_write> output: array<GeometryQueryInstance>;
 @group(0) @binding(3) var<storage, read_write> bounds: array<vec4f>;
+${sparse ? "@group(0) @binding(4) var<storage, read> dirty_ordinals: array<u32>;" : ""}
 @compute @workgroup_size(128)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= arrayLength(&source)) { return; }
-  let instance = source[id.x];
-  let lineage = identities[id.x];
+  ${sparse ? "if (id.x >= dirty_ordinals[0]) { return; } let ordinal = dirty_ordinals[id.x + 1u];" : "let ordinal = id.x;"}
+  if (ordinal >= arrayLength(&source)) { return; }
+  let instance = source[ordinal];
+  let lineage = identities[ordinal];
   var result: GeometryQueryInstance;
   var low = vec3f(0.0);
   var high = vec3f(0.0);
@@ -59,7 +61,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           low = min(low, world);
           high = max(high, world);
         }
-        result.slotSetLifetimeRoot = array<u32, 4>(id.x, lineage.x, lineage.y, 0u);
+        // Wind displacement is evaluated in world metres and the current
+        // published wind contract clamps its length to <=16 m (WindState).
+        // Conservative per-animated-instance bounds remain valid even when
+        // the frame's wind changes without any rigid transform journal entry.
+        if ((instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u) {
+          let rounding=max(abs(low),abs(high))*2.384185791e-7;
+          low=low-vec3f(16.0)-rounding; high=high+vec3f(16.0)+rounding;
+        }
+        result.slotSetLifetimeRoot = array<u32, 4>(ordinal, lineage.x, lineage.y, 0u);
         result.shardGenerationMaskFlags = array<u32, 4>(0u, 0u,
           0xffffffffu, instance.flags);
       }
@@ -87,9 +97,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     result.shardGenerationMaskFlags[2] = 0xffffffffu;
   }
 
-  output[id.x] = result;
-  bounds[id.x * 2u] = vec4f(low, 0.0);
-  bounds[id.x * 2u + 1u] = vec4f(high, 0.0);
+  output[ordinal] = result;
+  bounds[ordinal * 2u] = vec4f(low, 0.0);
+  bounds[ordinal * 2u + 1u] = vec4f(high, 0.0);
 }
 `;
 }

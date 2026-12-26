@@ -226,8 +226,8 @@ test("Card H/M7: Secondary pool layout alignment handles odd workWidth (643x362 
   assert.equal(odd.historyMetaOffsetWords,odd.historyOffsetWords+2*odd.historyBankWords);
   assert.equal(odd.historySourceOffsetWords,odd.historyMetaOffsetWords+2*odd.historyMetaBankWords);
   assert.equal(odd.primaryTraceSourceOffsetWords,odd.historySourceOffsetWords+2*odd.historyMetaBankWords);
-  assert.equal(odd.primaryMetaOffsetWords,odd.primaryTraceSourceOffsetWords+643*362);
-  assert.equal(odd.totalBytes,(odd.primaryMetaOffsetWords+2*odd.primaryMetaBankWords)*4);
+  assert.equal(odd.primaryMetaOffsetWords,Math.ceil(643/2)*362);
+  assert.equal(odd.totalBytes,(odd.primaryTraceSourceOffsetWords+643*362)*4);
   const separate=planHybridReflectionsSecondaryLayout(32,65,31,1024,4,130,62);
   assert.equal(separate.primaryMetaBankWords,130*62);
   assert.equal(separate.historyMetaBankWords,65*31);

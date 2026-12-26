@@ -3,6 +3,7 @@ import test from "node:test";
 import "../webgpu-test-globals.mjs";
 import { armCaptureTaps, clearCaptureTaps } from "../../.test-dist/devtools/CaptureTaps.js";
 import { buildFrameProgram, FrameProgramCache } from "../../.test-dist/render/program/FrameProgram.js";
+import { VisibilityFeature } from "../../.test-dist/render/features/VisibilityFeature.js";
 import { lowerFrameProgram } from "../../.test-dist/render/program/FrameProgramLowering.js";
 import { assertFrameProgramBindings } from "../../.test-dist/render/program/FrameProgramBindings.js";
 import { HzbHistoryState } from "../../.test-dist/render/HzbHistory.js";
@@ -779,6 +780,40 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     withEnvironment.resources.find((entry) => entry.name === "physical-environment-transmittance").binding,
     "physical-environment-transmittance",
   );
+  globalThis.GPUBufferUsage ??= { STORAGE:128,COPY_SRC:4,COPY_DST:8,UNIFORM:64 };
+  // Actual FrameProgram lowering + real VisibilityFeature shadow version writer.
+  // Only unrelated pass bodies are inert: every registered data edge is compiled
+  // by production FrameGraph, including physical alias anti-dependencies.
+  for (const glass of [false,true]) {
+    const identityMatrix=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+    const phaseRuntime={...runtime,instanceCount:1,activeSlots:resource,virtualGeometry:{metadata:resource,banks:[resource]},
+      nativeMaterials:{...runtime.nativeMaterials,hasLit:true,hasOpaqueLit:false,hasTransparency:glass,hasRefractiveTransmission:glass,publication:{...runtime.nativeMaterials.publication,rasterClasses:[]}},
+      shadingPublication:{revision:1},materialPublicationRevision:1};
+    const transparentExecution={refs:resource,resident:resource,instances:resource,scene:{instances:resource},capacity:{refs:128}};
+    const shadowGeometry={bounds:{records:resource},execution:{refs:resource,capacity:{refs:128},plan:{batches:[{upperBound:128}]}}};
+    const phaseJob={...job,runtime:phaseRuntime,shadowFrame:{},sseThreshold:1,prepared:{...job.prepared,execution:{...job.prepared.execution,scene:{instances:resource},...(glass?{transparent:transparentExecution}:{})},shadowGeometry},assets:{...job.assets,geometryRecords:resource,meshletRecords:resource,meshletVertexIndices:resource,meshletTriangleIndices:resource,vertexStreamData:resource,clusterRecords:resource,clusterChildren:resource}};
+    const cameraPhase={...camera,viewMatrix:identityMatrix,projectionMatrix:identityMatrix,viewProjectionMatrix:identityMatrix,worldMatrix:identityMatrix,fovRadians:1,aspect:1.7,near:.1,far:100};
+    const phaseBindings={...environmentBindings,runtime:phaseRuntime,job:phaseJob,camera:cameraPhase,view:{...bindings.view,camera:{camera:cameraPhase},gpu_camera_state:{...bindings.view.gpu_camera_state,viewProjectionMatrix:identityMatrix},environment:{...bindings.view.environment,lights:{buffer_data:resource,activeLocalLightIds:[],directionalLights:{count:0}},scene:{...bindings.view.environment.scene,renderSourceRevision:1}}},
+      finalPixelLighting:{buffer:resource,ranges:resource,plan:{filterNoiseOffset:0,descriptorOffset:0,descriptorBytes:16,lookupOffset:0,lookupBytes:16}},
+      localLightWork:{parameters:resource,lookup:resource,data:resource,lookupBinding:{buffer:resource,offset:0,size:16},request:{frameIndex:1,deviceEpoch:7,publication:{buffer:resource,revision:1},view:{width:640,height:360}}},frameIndex:1,lightingLightRevision:1,
+      vsm:{profile:"vsm-directional-high",namespace:1,pageConstants:resource},vsmFrame:{generation:1,projectionEpoch:1,namespace:1,lightView:identityMatrix,clipOriginExtent:[[0,0,1]],settings:{}},vsmGeneration:{deviceEpoch:7,generation:1,projectionEpoch:1,frameSerial:1}};
+    const token=(pass,n)=>pass.create(n,{kind:"transient_buffer",size:16,usage:GPUBufferUsage.STORAGE});
+    const phaseOwners={...environmentOwners,visibility:{...owners.visibility,addShadowToGraph:VisibilityFeature.prototype.addShadowToGraph},
+      vsmInvalidation:{addToGraph(g,_){return token(g.add("test/vsm invalidate",{},()=>{}),"test/vsm invalidation");}},
+      vsmDepthBounds:{addToGraph(g,input){const p=g.add("test/vsm bounds",{},()=>{});p.read(input.contentVersion);p.read(input.instances);return {depthRange:token(p,"test/vsm depth range"),contentVersion:input.contentVersion};}},
+      vsmReceiverDemand:{addToGraph(g,input){const p=g.add("test/vsm demand",{},()=>{});p.read(input.depth);p.read(input.frameInstances);p.read(input.depthRange);for(const t of input.transparentResources)p.read(t);return {demand:token(p,"test/vsm demand"),priority:token(p,"test/vsm priority"),samplingConstants:token(p,"test/vsm sampling")};}},
+      vsmAllocatePages:{addToGraph(g,input){const p=g.add("test/vsm allocate",{},()=>{});p.read(input.demand);p.read(input.priority);p.read(input.contentVersion);const a=token(p,"test/vsm allocation");return {allocation:a,admitted:a,pageTable:token(p,"test/vsm page table"),metaTable:token(p,"test/vsm metadata"),contentVersion:input.contentVersion};}},
+      vsmAtlasRaster:{addToGraph(g,input){const p=g.add("test/vsm atlas",{},()=>{});p.read(input.meshletWork);p.read(input.meshletBounds);p.read(input.frameInstances);p.read(input.allocation);p.read(input.samplingConstants);const atlasDepth=p.create("test/vsm atlas texture",{kind:"transient_texture",width:16,height:16,format:"depth32float",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});return {atlasDepth,contentVersion:input.contentVersion,samplingDescriptors:p.write(input.samplingTarget.resource)};}},
+      localLightWork:{addToGraph(g,_job,outputs,input){const p=g.add("test/local work",{},()=>{});p.read(input.depth);p.read(input.database);if(input.transparent){p.read(input.transparent.work);p.read(input.transparent.instances);p.read(input.transparent.metadata);}return {parameters:token(p,"test/local params"),lookup:p.write(input.lookup),data:token(p,"test/local data")};}}
+    };
+    const phasePlan=buildFrameProgram({...request,hasLit:true,hasOpaqueLit:false,physicalEnvironment:true,environmentSource:"physical",virtualGeometry:true,virtualBankCount:1,shadowProfile:"vsm-directional-high",hasTransparency:glass,hasRefractiveTransmission:glass,hasOit:false,hasSeparateTranslucency:false});
+    const phaseDump=lowerFrameProgram(phasePlan,phaseBindings,phaseOwners).dump();
+    const names=phaseDump.executablePassOrder.map(id=>phaseDump.passes[id].name),shadow=phaseDump.passes.find(p=>p.name==="Geometry/shadow view work");assert.ok(shadow&&names.includes(shadow.name));
+    const front=phaseDump.passes.find(p=>p.name==="Transparency/RefractiveFrontGBuffer"),resolve=phaseDump.passes.find(p=>p.name==="Transparency/SolidGlassRefract");
+    if(glass){assert.ok(front&&resolve);assert.ok(names.indexOf(shadow.name)<names.indexOf(front.name)&&names.indexOf(front.name)<names.indexOf(resolve.name));assert.ok(resolve.dependencies.includes(front.id));const current=shadow.writes.find(id=>front.reads.includes(id)&&resolve.reads.includes(id));assert.notEqual(current,undefined,"both glass consumers must read the actual shadow-written instance version");assert.ok(!resolve.reads.includes(producedFrameInstances),"resolve must not retain obsolete aliased primary instance version");}
+    else{assert.equal(front,undefined);assert.equal(resolve,undefined);}
+  }
+
   const latePlan = buildFrameProgram({ ...request, currentHzbLateRecheck: true });
   const lateJob = {
     ...job,

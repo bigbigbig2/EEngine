@@ -7,6 +7,8 @@ import {
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 
 export const SSSR_LOBE_FORMAT = "rg32uint";
+export const SSSR_LOBE_F90_FORMAT="rgba32uint";
+export function sssrLobeFormat(exactF90:boolean){return exactF90?SSSR_LOBE_F90_FORMAT:SSSR_LOBE_FORMAT;}
 export const SSSR_LOBE_BYTES = 8;
 export const SSSR_LOBE_COMPUTE_BINDING = 19;
 export const SSSR_LOBE_FRAGMENT_BINDING = 28;
@@ -29,22 +31,22 @@ fn sssr_pack_lobes(slab1: vec4u, slab2: vec4u) -> vec2u {
 
 `;
 
-export function sssrLobeStorageLayout(binding: number, visibility: GPUShaderStageFlags): GPUBindGroupLayoutEntry {
-  return { binding, visibility, storageTexture: { format: SSSR_LOBE_FORMAT, access: "write-only" } };
+export function sssrLobeStorageLayout(binding: number, visibility: GPUShaderStageFlags,exactF90=false): GPUBindGroupLayoutEntry {
+  return { binding, visibility, storageTexture: { format: sssrLobeFormat(exactF90), access: "write-only" } };
 }
 
-export function sssrLobeWriterWgsl(group: number, binding: number): string {
+export function sssrLobeWriterWgsl(group: number, binding: number,exactF90=false): string {
   return /* wgsl */ `
 ${SSSR_PACK_LOBES_WGSL}
-@group(${group}) @binding(${binding}) var reflection_lobes_out: texture_storage_2d<${SSSR_LOBE_FORMAT}, write>;
+@group(${group}) @binding(${binding}) var reflection_lobes_out: texture_storage_2d<${sssrLobeFormat(exactF90)}, write>;
 
-fn publish_reflection_lobes(pixel: vec2u, slab1: vec4u, slab2: vec4u) {
+fn publish_reflection_lobes(pixel: vec2u, slab1: vec4u, slab2: vec4u${exactF90?",source_f90:f32":""}) {
   // The disabled view is 1x1. Active views reserve at least two columns.
   let has_coat = (slab1.z & (${CLOSURE_PIXEL_FLAG_COAT}u << 24u)) != 0u;
   let has_anisotropy = (slab1.z & (${CLOSURE_PIXEL_FLAG_SLAB2}u << 24u)) != 0u && (slab2.x >> 24u) != 0u;
   let has_independent = (slab1.z & (${CLOSURE_PIXEL_FLAG_INDEPENDENT}u << 24u)) != 0u;
-  if ((has_coat || has_anisotropy || has_independent) && textureDimensions(reflection_lobes_out).x > 1u) {
-    textureStore(reflection_lobes_out, vec2i(pixel), vec4u(sssr_pack_lobes(slab1, slab2), 0u, 0u));
+  if ((has_coat || has_anisotropy || has_independent${exactF90?" || (source_f90>0.0&&source_f90<1.0)":""}) && textureDimensions(reflection_lobes_out).x > 1u) {
+    textureStore(reflection_lobes_out, vec2i(pixel), vec4u(sssr_pack_lobes(slab1, slab2), ${exactF90?"select(0u,bitcast<u32>(source_f90),source_f90>0.0&&source_f90<1.0&&!has_independent)":"0u"}, 0u));
   }
 }
 `;
@@ -78,16 +80,20 @@ fn sssr_unpack_coat(record: vec2u, base_normal: vec3f) -> SssrCoatLobe {
 }
 
 
-fn sssr_load_lobes(pixel: vec2u) -> vec2u {
+fn sssr_load_lobes_record(pixel:vec2u)->vec4u{
   // In the disabled 1x1 view the only texel is zero.
-  return textureLoad(reflection_lobes, vec2i(min(pixel, textureDimensions(reflection_lobes) - vec2u(1u))), 0).xy;
+  return textureLoad(reflection_lobes, vec2i(min(pixel, textureDimensions(reflection_lobes) - vec2u(1u))), 0);
+}
+fn sssr_load_lobes(pixel:vec2u)->vec2u{return sssr_load_lobes_record(pixel).xy;
 }
 
 struct SssrIndependentLobe { normal:vec3f, kind:u32, }
 
 // GBuffer's first winning material publishes this even if the full Slab1 later needs replay.
 fn sssr_read_independent_lobe(pixel:vec2u,base_normal:vec3f)->SssrIndependentLobe {
-  let record=sssr_load_lobes(pixel);
+  return sssr_decode_independent_lobe(sssr_load_lobes(pixel),base_normal);
+}
+fn sssr_decode_independent_lobe(record:vec2u,base_normal:vec3f)->SssrIndependentLobe {
   if (((record.y >> 24u) & ${CLOSURE_PIXEL_FLAG_INDEPENDENT}u)==0u) {
     return SssrIndependentLobe(base_normal,0u);
   }

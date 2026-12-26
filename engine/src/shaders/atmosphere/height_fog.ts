@@ -1,3 +1,4 @@
+import {FOG_INCIDENT_READ_WGSL} from "./fog_incident.js";
 /**
  * Unified three-segment fog optical math:
  * - Jendersie & d'Eon (SIGGRAPH 2023) HG-Draine physical Mie phase function
@@ -22,6 +23,7 @@ export const FOG_FLAG_CLOUDS_BSM = 1 << 6;
 export const FOG_FLAG_SPATIAL_FILTER = 1 << 7;
 export const FOG_FLAG_REVERT_GI_OFF = 1 << 8;
 export const FOG_FLAG_REVERT_W4_CLOUD_FLOOR = 1 << 9;
+export const FOG_FLAG_OFFAXIS_ISOTROPIC=1<<10;
 
 export const HG_DRAINE_PHASE_WGSL = /* wgsl */ `
 const FOG_PI: f32 = 3.141592653589793;
@@ -109,6 +111,7 @@ const FOG_FLAG_CLOUDS_BSM_BIT: u32 = 64u;
 const FOG_FLAG_SPATIAL_FILTER_BIT: u32 = 128u;
 const FOG_FLAG_REVERT_GI_OFF_BIT: u32 = 256u;
 const FOG_FLAG_REVERT_W4_CLOUD_FLOOR_BIT: u32 = 512u;
+const FOG_FLAG_OFFAXIS_ISOTROPIC_BIT:u32=1024u;
 
 fn fog_is_enabled(fog: FogParameters) -> bool {
   return (fog.control_and_counts.x & FOG_FLAG_ENABLED_BIT) != 0u;
@@ -244,13 +247,7 @@ fn fog_sun_self_transmittance(sample_y: f32, sun_y: f32, fog: FogParameters) -> 
 }
 `;
 
-export const FOG_TYPES_AND_SAMPLING_WGSL = /* wgsl */ `
-${HG_DRAINE_PHASE_WGSL}
-${FOG_CORE_TYPES_WGSL}
-
-// Energy-conserving atmospheric fog solar phase function combining smooth Henyey-Greenstein Mie
-// (bandwidth-safe for 160x90 Froxel grids — avoids 14-micron cloud-droplet g=0.992 diffraction spikes)
-// with optional WickedEngine/UE5 directional solar cone exponent (integrates to 1 over the sphere).
+export const FOG_SOLAR_PHASE_WGSL=/* wgsl */ `
 fn fog_solar_phase(cos_theta: f32, g: f32, inscatter_exp: f32, is_far_analytic: bool) -> f32 {
   let atm_g = clamp(g, -0.92, 0.85);
   let base_phase = select(
@@ -264,6 +261,17 @@ fn fog_solar_phase(cos_theta: f32, g: f32, inscatter_exp: f32, is_far_analytic: 
   let cone_phase = ((inscatter_exp + 1.0) / (2.0 * FOG_PI)) * pow(max(cos_theta, 0.0), inscatter_exp);
   return mix(base_phase, cone_phase, 0.65);
 }
+
+`;
+
+export const FOG_TYPES_AND_SAMPLING_WGSL = /* wgsl */ `
+${HG_DRAINE_PHASE_WGSL}
+${FOG_CORE_TYPES_WGSL}
+
+// Energy-conserving atmospheric fog solar phase function combining smooth Henyey-Greenstein Mie
+// (bandwidth-safe for 160x90 Froxel grids — avoids 14-micron cloud-droplet g=0.992 diffraction spikes)
+// with optional WickedEngine/UE5 directional solar cone exponent (integrates to 1 over the sphere).
+${FOG_SOLAR_PHASE_WGSL}
 
 // Applies UE5/WickedEngine maxOpacity clamp once on the composed fog optical result while
 // preserving the physical inscattering-to-opacity color ratio.
@@ -527,8 +535,6 @@ fn fog_evaluate_unified_horizon_lit(
   if (!fog_is_enabled(fog)) {
     return FogOpticalResult(vec3f(0.0), vec3f(1.0));
   }
-  let raw_max_dist = fog.height_range_and_flags.y;
-  let max_dist = select(raw_max_dist, 100000.0, raw_max_dist <= 0.0);
   let froxel_on = fog_is_froxel_enabled(fog);
   let froxel_far = fog.grid_dims_and_far.w;
 
@@ -538,6 +544,16 @@ fn fog_evaluate_unified_horizon_lit(
     near_opt = fog_sample_froxel(screen_uv, query_depth, fog, integrated_tex, lut_sampler);
   }
 
+  return fog_compose_camera_segments(near_opt,origin_world,dir_world,ray_distance,is_sky,sun_cloud_vis,horizon_sky_radiance,fog,env,trans_lut,sky_irr_lut,lut_sampler);
+}
+
+fn fog_compose_camera_segments(near_opt:FogOpticalResult,origin_world:vec3f,dir_world:vec3f,
+    ray_distance:f32,is_sky:bool,sun_cloud_vis:f32,horizon_sky_radiance:vec3f,
+    fog:FogParameters,env:PhysicalEnvironmentParameters,trans_lut:texture_2d<f32>,
+    sky_irr_lut:texture_2d<f32>,lut_sampler:sampler)->FogOpticalResult {
+  let raw_max_dist=fog.height_range_and_flags.y;
+  let max_dist=select(raw_max_dist,100000.0,raw_max_dist<=0.0);
+  let froxel_on=fog_is_froxel_enabled(fog);
   // Far analytic height fog starts strictly at exact Euclidean ray distance where Froxel ends
   // (froxel_far / cos_view), guaranteeing zero gap and zero overlap even at 60-90 deg FOV corners.
   let far_start = select(0.0, fog_froxel_far_ray_distance(dir_world, fog), froxel_on);
@@ -737,6 +753,157 @@ fn fog_evaluate_off_axis_segment(
   return fog_apply_max_opacity(FogOpticalResult(total_s, total_t), fog);
 }
 `;
+
+/** Actual chromatic camera transport; same near/far composition and sample
+ * coordinates, distinct RGB cumulative transmittance texture. */
+export const FOG_RGB_CAMERA_WGSL=/* wgsl */ `
+fn fog_rgb_froxel_uvw(screen_uv:vec2f,linear_depth:f32,fog:FogParameters)->vec3f {
+  let dims=fog.grid_dims_and_far.xyz;
+  let slice_norm=fog_froxel_depth_to_slice(linear_depth,fog.camera_world_and_near.w,fog.grid_dims_and_far.w);
+  return clamp(vec3f(screen_uv,slice_norm-0.5/dims.z),vec3f(0.5)/dims,vec3f(1.0)-vec3f(0.5)/dims);
+}
+fn fog_sample_froxel_rgb(screen_uv:vec2f,linear_depth:f32,fog:FogParameters,
+    integrated_tex:texture_3d<f32>,integrated_trans_tex:texture_3d<f32>,fog_sampler:sampler)->FogOpticalResult {
+  if !fog_is_froxel_enabled(fog)||linear_depth<=fog.camera_world_and_near.w*0.5 {
+    return FogOpticalResult(vec3f(0.0),vec3f(1.0));
+  }
+  let uvw=fog_rgb_froxel_uvw(screen_uv,linear_depth,fog);
+  let raw=textureSampleLevel(integrated_tex,fog_sampler,uvw,0.0);
+  let actual_t=textureSampleLevel(integrated_trans_tex,fog_sampler,uvw,0.0).rgb;
+  let fade=smoothstep(0.0,fog.camera_world_and_near.w,linear_depth);
+  return FogOpticalResult(max(raw.rgb,vec3f(0.0))*fade,mix(vec3f(1.0),clamp(actual_t,vec3f(0.0),vec3f(1.0)),fade));
+}
+fn fog_evaluate_unified_horizon_lit_rgb(screen_uv:vec2f,origin_world:vec3f,dir_world:vec3f,
+    linear_depth:f32,ray_distance:f32,is_sky:bool,sun_cloud_vis:f32,horizon_sky_radiance:vec3f,
+    fog:FogParameters,env:PhysicalEnvironmentParameters,integrated_tex:texture_3d<f32>,integrated_trans_tex:texture_3d<f32>,
+    trans_lut:texture_2d<f32>,sky_irr_lut:texture_2d<f32>,lut_sampler:sampler)->FogOpticalResult {
+  if !fog_is_enabled(fog){return FogOpticalResult(vec3f(0.0),vec3f(1.0));}
+  var near_opt=FogOpticalResult(vec3f(0.0),vec3f(1.0));
+  if fog_is_froxel_enabled(fog){let far=fog.grid_dims_and_far.w;
+    near_opt=fog_sample_froxel_rgb(screen_uv,select(min(linear_depth,far),far,is_sky),fog,integrated_tex,integrated_trans_tex,lut_sampler);}
+  return fog_compose_camera_segments(near_opt,origin_world,dir_world,ray_distance,is_sky,sun_cloud_vis,horizon_sky_radiance,fog,env,trans_lut,sky_irr_lut,lut_sampler);
+}
+fn fog_evaluate_unified_lit_rgb(screen_uv:vec2f,origin_world:vec3f,dir_world:vec3f,
+    linear_depth:f32,ray_distance:f32,is_sky:bool,sun_cloud_vis:f32,
+    fog:FogParameters,env:PhysicalEnvironmentParameters,integrated_tex:texture_3d<f32>,integrated_trans_tex:texture_3d<f32>,
+    trans_lut:texture_2d<f32>,sky_irr_lut:texture_2d<f32>,lut_sampler:sampler)->FogOpticalResult {
+  return fog_evaluate_unified_horizon_lit_rgb(screen_uv,origin_world,dir_world,linear_depth,ray_distance,is_sky,sun_cloud_vis,vec3f(-1.0),fog,env,integrated_tex,integrated_trans_tex,trans_lut,sky_irr_lut,lut_sampler);
+}
+`;
+
+/** Direction qualification for actual secondary world segments. Current
+ * camera-conditioned scattering is never reused for another phase direction.
+ * Isotropic froxel support is a sampled-field quadrature, not a full scene
+ * radiative-transfer proof. Missing taps/segments remain explicit. */
+export function fogOffAxisQualifiedWgsl(rgbExtinction=false,directionalIncident=false):string {return /* wgsl */ `
+${directionalIncident?FOG_INCIDENT_READ_WGSL:""}
+struct FogQualifiedSegment {optical:FogOpticalResult,valid:bool}
+// Authored exponential density integrated to true infinity. A ray that
+// does not rise into exponentially thinning medium has infinite path for any
+// strictly positive layer. No arbitrary environment distance is introduced.
+fn fog_primary_escape_layer(y:f32,dy:f32,base:f32,k:f32)->f32 {
+  if !(dy>0.0&&k>0.0){return 1.0e30;}
+  let below=max(base-y,0.0)/dy;
+  return below+exp(-min(k*max(y-base,0.0),80.0))/(k*dy);
+}
+fn fog_evaluate_escape_qualified(origin:vec3f,dir:vec3f,fog:FogParameters,env:PhysicalEnvironmentParameters,
+    trans_lut:texture_2d<f32>,sky_irr_lut:texture_2d<f32>,lut_sampler:sampler)->FogQualifiedSegment {
+  let clear=FogOpticalResult(vec3f(0.0),vec3f(1.0));
+  if !fog_is_enabled(fog){return FogQualifiedSegment(clear,true);}
+  if fog.second_layer_and_noise.y>1e-4{return FogQualifiedSegment(clear,false);}
+  let p1=fog_primary_escape_layer(origin.y,dir.y,fog.height_range_and_flags.x,fog.primary_extinction_falloff.w);
+  var path=p1;
+  if fog.second_layer_and_noise.x>1e-6 {path+=fog.second_layer_and_noise.x*fog_primary_escape_layer(origin.y,dir.y,fog.height_range_and_flags.z,fog.height_range_and_flags.w);}
+  let tau=fog.primary_extinction_falloff.rgb*path;
+  let t=exp(-min(tau,vec3f(60.0)));
+  let known=FogOpticalResult(fog_emissive_color(fog)*(vec3f(1.0)-t),t);
+  if fog.control_and_counts.y==0u&&all(fog.primary_scattering_g.rgb==vec3f(0.0)){return FogQualifiedSegment(known,true);}
+  // Only the existing explicitly analytic unshadowed primary model can
+  // evaluate an infinite scattering segment without actual world incident.
+  if !fog_is_froxel_enabled(fog)&&fog.control_and_counts.y==0u&&
+      (fog.control_and_counts.x&(FOG_FLAG_LOCAL_LIGHTS_BIT|FOG_FLAG_SHADOWS_BIT|FOG_FLAG_CLOUDS_BSM_BIT))==0u {
+    var world_fog=fog;world_fog.camera_forward_and_start.w=0.0;
+    return FogQualifiedSegment(fog_eval_analytic_height_raw(origin,dir,0.0,1.0e20,1.0,vec3f(-1.0),world_fog,env,trans_lut,sky_irr_lut,lut_sampler),true);
+  }
+  return FogQualifiedSegment(known,false);
+}
+
+struct FogOffAxisGridPoint {grid:vec3f,w:f32,valid:bool}
+struct FogOffAxisField {j:vec3f,sigma:vec3f,valid:bool}
+fn fog_offaxis_grid_point(p:vec3f,vp:mat4x4f,fog:FogParameters)->FogOffAxisGridPoint {
+  let clip=vp*vec4f(p,1.0);let near=max(fog.camera_world_and_near.w,0.05);let far=max(fog.grid_dims_and_far.w,near+1.0);
+  let z=dot(p-fog.camera_world_and_near.xyz,fog.camera_forward_and_start.xyz);
+  if !(clip.w>1e-4&&z>=near&&z<=far){return FogOffAxisGridPoint(vec3f(0.0),0.0,false);}
+  let uv=(clip.xy/clip.w)*vec2f(0.5,-0.5)+vec2f(0.5);
+  let u=vec3f(uv,fog_froxel_depth_to_slice(z,near,far));
+  return FogOffAxisGridPoint(u*fog.grid_dims_and_far.xyz,clip.w,all(u>=vec3f(0.0))&&all(u<=vec3f(1.0)));
+}
+fn fog_offaxis_field(grid:vec3f,direction:vec3f,${directionalIncident?"fog:FogParameters,env:PhysicalEnvironmentParameters,trans_lut:texture_2d<f32>,sky_view_lut:texture_2d<f32>,lut_sampler:sampler,":""}scatter_tex:texture_3d<f32>${rgbExtinction?",extinction_tex:texture_3d<f32>":""})->FogOffAxisField {
+  let dims=vec3i(textureDimensions(scatter_tex));let p=clamp(grid-vec3f(0.5),vec3f(0.0),vec3f(dims-vec3i(1)));
+  let base=vec3i(floor(p));let frac=fract(p);var j=vec3f(0.0);var sigma=vec3f(0.0);
+  for(var i=0u;i<8u;i++){
+    let c=vec3u(i&1u,(i>>1u)&1u,(i>>2u)&1u);let w=select(vec3f(1.0)-frac,frac,c!=vec3u(0u));let weight=w.x*w.y*w.z;
+    if weight>0.0 {
+      let xyz=clamp(base+vec3i(c),vec3i(0),dims-vec3i(1));let sc=textureLoad(scatter_tex,xyz,0);
+${directionalIncident?`
+      let ev=fog_inc_eval(vec3u(xyz),vec3u(dims),direction,fog,env,trans_lut,sky_view_lut,lut_sampler);
+      if ev.a<=0.5{return FogOffAxisField(vec3f(0.0),vec3f(0.0),false);}
+      let o=fog_incident[2]+fog_inc_cell_id(vec3u(xyz),vec3u(dims))*16u;
+      sigma+=weight*fog_inc_read3(o+12u);j+=weight*ev.rgb;
+      `:`
+      // Includes negative-zero pending and camera-occluded sentinel.
+      if (bitcast<u32>(sc.a)&0x80000000u)!=0u||!all(sc>=vec4f(0.0))||!all(sc<=vec4f(65504.0)){return FogOffAxisField(vec3f(0.0),vec3f(0.0),false);}
+      ${rgbExtinction?`let ext=textureLoad(extinction_tex,xyz,0);if !(ext.a>0.5)||!all(ext.rgb>=vec3f(0.0))||!all(ext.rgb<=vec3f(65504.0)){return FogOffAxisField(vec3f(0.0),vec3f(0.0),false);}sigma+=weight*ext.rgb;`:"sigma+=weight*vec3f(sc.a);"}
+      j+=weight*sc.rgb;
+      `}
+    }
+  }
+  return FogOffAxisField(j,sigma,true);
+}
+fn fog_evaluate_off_axis_qualified(origin_r:vec3f,hit_h:vec3f,view_proj:mat4x4f,
+    fog:FogParameters,env:PhysicalEnvironmentParameters,scatter_tex:texture_3d<f32>${rgbExtinction?",extinction_tex:texture_3d<f32>":""},
+    trans_lut:texture_2d<f32>,sky_irr_lut:texture_2d<f32>,${directionalIncident?"sky_view_lut:texture_2d<f32>,":""}lut_sampler:sampler)->FogQualifiedSegment {
+  let clear=FogOpticalResult(vec3f(0.0),vec3f(1.0));
+  if !fog_is_enabled(fog){return FogQualifiedSegment(clear,true);}
+  let delta=hit_h-origin_r;let dist=length(delta);
+  if !(dist>1e-4){return FogQualifiedSegment(clear,true);}
+  let direction=delta/dist;
+  let primaryOnly=fog.control_and_counts.y==0u&&fog.second_layer_and_noise.y<=1e-4;
+  // Preserve all actually known primary optical depth even if source scatter
+  // is unsupported. Camera startDistance/maxOpacity are not a world-ray gap.
+  var known=clear;
+  if primaryOnly {
+    var path=fog_exponential_layer_integral(origin_r.y,direction.y,0.0,dist,fog.height_range_and_flags.x,fog.primary_extinction_falloff.w);
+    if fog.second_layer_and_noise.x>1e-6 {path+=fog.second_layer_and_noise.x*fog_exponential_layer_integral(origin_r.y,direction.y,0.0,dist,fog.height_range_and_flags.z,fog.height_range_and_flags.w);}
+    known.transmittance=exp(-min(fog.primary_extinction_falloff.rgb*path,vec3f(60.0)));
+    known.inscattering=fog_emissive_color(fog)*(vec3f(1.0)-known.transmittance);
+    if all(fog.primary_scattering_g.rgb==vec3f(0.0)){return FogQualifiedSegment(known,true);}
+    if !fog_is_froxel_enabled(fog)&&(fog.control_and_counts.x&(FOG_FLAG_LOCAL_LIGHTS_BIT|FOG_FLAG_SHADOWS_BIT))==0u {
+      var world_fog=fog;world_fog.camera_forward_and_start.w=0.0;
+      return FogQualifiedSegment(fog_eval_analytic_height_raw(origin_r,direction,0.0,dist,1.0,vec3f(-1.0),world_fog,env,trans_lut,sky_irr_lut,lut_sampler),true);
+    }
+  }
+  if !fog_is_froxel_enabled(fog)||(!${directionalIncident}&&(fog.control_and_counts.x&FOG_FLAG_OFFAXIS_ISOTROPIC_BIT)==0u) {return FogQualifiedSegment(known,false);}
+  let a=fog_offaxis_grid_point(origin_r,view_proj,fog);let b=fog_offaxis_grid_point(hit_h,view_proj,fog);
+  if !a.valid||!b.valid{return FogQualifiedSegment(known,false);}
+  let span=abs(b.grid-a.grid);let maxSpan=max(max(span.x,span.y),span.z);
+  // Fractional-linear projection can accelerate toward the camera; endpoint
+  // w ratio bounds the uniform-world step support. Never truncate at capacity.
+  let required=ceil(max(4.0,2.0*maxSpan*max(a.w,b.w)/min(a.w,b.w)));
+  if !(required<=64.0){return FogQualifiedSegment(known,false);}
+  let steps=u32(required);let ds=dist/f32(steps);var s=vec3f(0.0);var t=vec3f(1.0);
+  for(var i=0u;i<steps;i++){
+    let q=fog_offaxis_grid_point(origin_r+direction*((f32(i)+0.5)*ds),view_proj,fog);
+    if !q.valid{return FogQualifiedSegment(known,false);}
+    let field=fog_offaxis_field(q.grid,direction,${directionalIncident?"fog,env,trans_lut,sky_view_lut,lut_sampler,":""}scatter_tex${rgbExtinction?",extinction_tex":""});
+    if !field.valid{return FogQualifiedSegment(known,false);}
+    let tr=exp(-min(field.sigma*ds,vec3f(60.0)));
+    let integ=select(vec3f(ds),(vec3f(1.0)-tr)/max(field.sigma,vec3f(1e-20)),field.sigma>vec3f(1e-5));
+    s+=t*field.j*integ;t*=tr;
+  }
+  return FogQualifiedSegment(FogOpticalResult(s,t),true);
+}
+`;}
 
 export interface OffAxisMediaSegmentResult {
   readonly transmittance: readonly [number, number, number];
