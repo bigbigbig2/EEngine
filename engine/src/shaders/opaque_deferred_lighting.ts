@@ -4458,7 +4458,8 @@ fn main(
       // geometry visibility. A screen scalar and an unrelated probe scalar
       // cannot determine overlapping directional support. Apply authored
       // material micro visibility once, not a second geometric AO factor.
-      let gi_ao=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
+      let w_micro = vbao_conditional_range_split_ratio(ao_screen, half_gi.probe_near_vis, mat_diffuse);
+      let gi_ao = min(native_diffuse_multi_bounce(mat_occ, mat_diffuse), w_micro);
       ${hasDebugView ? "dbg_gi_scale = gi_ao;" : ""}
       let gi_diffuse = gi_diffuse_rgb * mat_diffuse * gi_ao;
       diffuse = select(mix(diffuse, gi_diffuse, gi_weight), gi_diffuse, gi_weight >= 0.9999);${T(`
