@@ -60,8 +60,8 @@ export function shortOptions(command, args) {
     }
   }
   if (values["transport-scope"] !== undefined &&
-      (options.event !== "core-transport" || !["full", "opaque"].includes(values["transport-scope"]))) {
-    throw Error("transport-scope requires core-transport and must be full or opaque");
+      (options.event !== "core-transport" || !["full", "opaque", "reflection"].includes(values["transport-scope"]))) {
+    throw Error("transport-scope requires core-transport and must be full, opaque or reflection");
   }
   if(values["gv-preflight"]!==undefined&&(options.event!=="core-gv"||values["gv-preflight"]!=="1"))throw Error("gv-preflight 1 is only valid for core-gv");
   if(values["gv-product"]!==undefined&&(options.event!=="core-gv"||values["gv-product"]!=="1"))throw Error("gv-product 1 is only valid for core-gv");
@@ -624,6 +624,30 @@ function coreOpaqueTransportQualified(row, value, density=false) {
     q.unmatchedInstanceCount === 0 && q.pendingInstanceCount === 0 &&
     (!density || r.receiver !== null);
 }
+
+// Gate D1 adds the actual reflection/alpha closure while keeping glass,
+// medium and transparent continuation for their later dedicated slices.
+function coreReflectionTransportQualified(row, value, density=false) {
+  const r = row?.transport, d = r?.direct, f = r?.reflection, w = r?.world, q = w?.support, t = r?.shared;
+  const hybrid = d?.hybrid === true && d?.allStoch === false && d?.detProducer === true;
+  const allStochastic = d?.hybrid === false && d?.allStoch === true && d?.detProducer === false;
+  return r?.value === value && d?.active === true && (hybrid || allStochastic) &&
+    d.requestedOld === (value === 0) && Number.isSafeInteger(d.commandId) &&
+    d.commandId === w?.commandId && d.frameIndex === r.phase &&
+    d.demandWords === Math.ceil(d.width * d.height / 32) && d.demandOffsetBytes >= 0 &&
+    d.bufferSize >= d.demandOffsetBytes + 4 * d.demandWords && f != null &&
+    f.gbufFrameIndex === r.surfaceFrame && f.encodedChunks > 0 && f.unresolvedChunks === 0 &&
+    t != null && t.commandId === d.commandId && t.mode === (value === 1 ? "actual-count" : "admitted-capacity") &&
+    t.chunks > 0 && r.alpha !== null && r.alpha.commandId === d.commandId && r.alpha.traceCalls > 0 &&
+    (r.coverageFanout ?? []).every(c => c.commandId === d.commandId && c.fanoutCalls <= c.coverageCalls &&
+      c.avoidedDispatches === 4 * c.fanoutCalls && (value === 1 || c.fanoutCalls === 0)) &&
+    (value === 1 || r.alpha.coverageClearSkips === 0) &&
+    r.alpha.skippedCalls === (value === 1 ? r.alpha.qualifiedCalls : 0) &&
+    r.alpha.maskCalls === r.alpha.traceCalls - r.alpha.skippedCalls &&
+    (!density || (r.receiver !== null && r.receiver.dense === (value === 1))) &&
+    w?.ready === true && w.inlineReady === true && w.epochsConsistent === true &&
+    q?.unrepresentedAssetCount === 0 && q.unmatchedInstanceCount === 0 && q.pendingInstanceCount === 0;
+}
 function transportDemandQualified(d,counts){
   return d?.allStoch===true&&d.hybrid===false&&d.detProducer===false?counts.positive===0&&counts.zero===counts.total:
     d?.allStoch===false&&d.hybrid===true&&d.detProducer===true&&counts.positive>0;
@@ -926,18 +950,30 @@ export async function shortBench(command, args, inspectScene) {
         options.transportDensity=options.scale===1&&receiver?.dense===true&&receiver.baseBytes+receiver.allocatedBytes>receiver.localBudget;
         report.coreTransport={preflight:{...preflight,counts,transportDensity:options.transportDensity}};
         const opaqueScope = options["transport-scope"] === "opaque";
+        const reflectionScope = options["transport-scope"] === "reflection";
         const routeQualified = (opaqueScope ? coreOpaqueTransportQualified(preflight.witness, 1, options.transportDensity) :
+          reflectionScope ? coreReflectionTransportQualified(preflight.witness, 1, options.transportDensity) :
           coreTransportQualified(preflight.witness, 1, options.transportDensity)) && transportDemandQualified(d, counts);
         report.coreTransport.preflight.routeQualified=routeQualified;
-        report.coreTransport.preflight.scope = opaqueScope ? "opaque" : "full";
-        if (opaqueScope) {
+        report.coreTransport.preflight.scope = opaqueScope ? "opaque" : reflectionScope ? "reflection" : "full";
+        if (opaqueScope || reflectionScope) {
           report.coreTransport.optical = {
-            scope: "out-of-scope",
+            scope: reflectionScope ? "reflection" : "out-of-scope",
             reflectionPending: preflight.opticalPending,
-            glassPending: preflight.glassPending
+            glassPending: preflight.glassPending,
+            reflectionTailDebt: preflight.reflectionTailDebt,
+            reflectionRetainedOverflow: preflight.reflectionRetained?.overflow ?? null
           };
-          if (!routeQualified) throw Error("opaque direct/GI route preflight did not qualify current shared work");
-          report.coreTransport.status = "OPAQUE_PREFLIGHT_CAPTURED";
+          if (!routeQualified) throw Error(`${reflectionScope ? "reflection/alpha" : "opaque direct/GI"} route preflight did not qualify current shared work`);
+          if (reflectionScope && (preflight.opticalPending !== 0 || preflight.reflectionTailDebt !== 0 || preflight.reflectionRetained?.overflow !== 0)) {
+            throw Error("current reflection/alpha source support is incomplete: " + JSON.stringify({
+              reflectionPending: preflight.opticalPending,
+              reflectionTailDebt: preflight.reflectionTailDebt,
+              retainedOverflow: preflight.reflectionRetained?.overflow ?? null,
+              glassPending: preflight.glassPending
+            }));
+          }
+          report.coreTransport.status = reflectionScope ? "REFLECTION_PREFLIGHT_CAPTURED" : "OPAQUE_PREFLIGHT_CAPTURED";
           return;
         }
         if(options["transport-census"]==="1"||options["transport-census"]==="2"){
@@ -1013,7 +1049,7 @@ export async function shortBench(command, args, inspectScene) {
       }
     };
     await Promise.race([run(), new Promise((_, reject) => { timer = setTimeout(() => { cancelled = true; reject(new Error("short probe timeout")); }, options.timeout); })]);
-    report.status = options["transport-scope"] === "opaque" ? report.coreTransport.status :
+    report.status = ["opaque", "reflection"].includes(options["transport-scope"]) ? report.coreTransport.status :
       options["transport-readiness-bytes"] ? report.readiness.status :
       options["gv-preflight"]==="1"||options["transport-census"]==="1"||(options["transport-census"]==="2"&&report.legs.length===0)?"PREFLIGHT_CAPTURED":"MEASURED";
   } catch (error) {
