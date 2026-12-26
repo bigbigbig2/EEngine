@@ -132,6 +132,8 @@ export const OPAQUE_DEFERRED_REFL_SECONDARY_BINDING = 17;
 export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
 /** Capture-only half-res GI EnvDirect diffuse/specular split textures inside Group 1 of the env-gi pass (Card E). */
 export const OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING = 27;
+export const OPAQUE_DEFERRED_GI_GAP_STATS_BINDING = 26;
+export const OPAQUE_DEFERRED_GI_GAP_STATS_BYTES = 16;
 export const OPAQUE_DEFERRED_HALF_GI_ENV_SPEC_BINDING = 28;
 /** Lighting-term record: 15 x u32 (30 x f16) per pixel: 5 closure terms, attributed flag, total, local_diff, sun_diff_lum, local_spec, ambient_fill. */
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_WORDS = 15;
@@ -260,7 +262,7 @@ fn deferred_surface_write(
     seed_meta,
     receives_shadow,
     shading_view.frame_index,
-    select(0u, shading_view.frame_index, settings.source.w != 0u)
+    select(0u, shading_view.frame_index, (settings.source.w & 1u) != 0u)
   );
   if (route.w == 0u) {
     textureStore(deferred_rt0, vec2i(pixel), packed.rt0);
@@ -3394,7 +3396,8 @@ ${
 const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 @group(1) @binding(17) var half_gi_diff: texture_2d<f32>;
 @group(1) @binding(18) var half_gi_spec: texture_2d<f32>;
-@group(1) @binding(19) var half_gi_meta: texture_2d<u32>;${T(`
+@group(1) @binding(19) var half_gi_meta: texture_2d<u32>;
+@group(1) @binding(${OPAQUE_DEFERRED_GI_GAP_STATS_BINDING}) var<storage, read_write> gi_gap_stats: array<atomic<u32>>;${T(`
 @group(1) @binding(${OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING}) var<storage, read> half_gi_env: array<vec4u>;`)}
 
 // 6x6 half-res GI tile LDS (36 x (8 + 8 + 8) = 864 B in half-precision): cuts 8x8 workgroup global reads by 7.1x!
@@ -4412,11 +4415,13 @@ fn main(
     // upsampling (gi_valid <= 1e-4, e.g. distant sunlit ground seen through
     // <16 px slits) keep NATIVE_GI_UNRESOLVED_SKY unless directly sunlit on an
     // upward-facing normal (sunlit_vis == 0 in rooms/shadows -> 0% indoor leak).
-    // Reported as opticalGiProvisionalGapFill on the deferred lighting receipt.
+    // Strictly separated from true physical qualification: gated by settings.source.w
+    // bit 1 (disableProvisionalGiGapFill) and counted in gi_gap_stats[0..1].
+    let allow_provisional_gap_fill = (settings.source.w & 2u) == 0u;
     let unresolved_gap_sky = ${
       profile.physicalSun
-        ? "select(gi_sky, max(gi_sky, sunlit_vis * smoothstep(0.05, 0.65, normal.y) * 0.95), gi_valid <= 1.0e-4 && sunlit_vis > 0.05)"
-        : "gi_sky"
+        ? "select(select(0.0, gi_sky, gi_valid > 1.0e-4 || allow_provisional_gap_fill), max(gi_sky, sunlit_vis * smoothstep(0.05, 0.65, normal.y) * 0.95), allow_provisional_gap_fill && gi_valid <= 1.0e-4 && sunlit_vis > 0.05)"
+        : "select(0.0, gi_sky, gi_valid > 1.0e-4 || allow_provisional_gap_fill)"
     };
     let gi_fallback_sky = select(
       mix(1.0, mix(gi_sky, gi_far_sky, gi_far_fade), gi_fade),
@@ -4442,6 +4447,12 @@ fn main(
     }
 
     if (gi_weight < 0.9999) {
+      if (!CLOSURE_WAVE_SPILL && gi_active && single_diff && gi_valid <= 1.0e-4) {
+        atomicAdd(&gi_gap_stats[0], 1u);
+        if (allow_provisional_gap_fill && unresolved_gap_sky > 0.0) {
+          atomicAdd(&gi_gap_stats[1], 1u);
+        }
+      }
       let diffuse_micro=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
       var fallback_diff=vec3f(0.0);
       if ao_fallback_conditioned>0.0 {

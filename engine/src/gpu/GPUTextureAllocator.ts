@@ -55,11 +55,16 @@ export class GPUTextureAllocator {
   private maintenance = 0;
   private scanIndex = 0;
   private lastScanTime = now();
+  private onSubmissionSettled?: () => void;
 
   constructor(
     private readonly device: GPUDevice,
     private readonly resourceAccounting?: ResourceAccounting
   ) {}
+
+  setSubmissionSettledListener(listener: (() => void) | undefined): void {
+    this.onSubmissionSettled = listener;
+  }
 
   get(descriptor: GPUTexturePoolDescriptor): GPUTextureContext {
     if (this.destroyed) {
@@ -177,6 +182,7 @@ export class GPUTextureAllocator {
         this.destroyTexture(this.removeCached(index));
       }
     }
+    this.onSubmissionSettled?.();
   }
 
   private destroyTexture(context: GPUTextureContext): void {
@@ -289,6 +295,29 @@ export class GPUTextureAllocator {
 
   get pending_count(): number {
     return this.pending.size;
+  }
+
+  reclaimableCacheBytes(targetCachedBytes = 0): number {
+    const cap = Math.max(0, targetCachedBytes);
+    if (this.cachedBytes <= cap || this.texture_cache.length === 0) {
+      return 0;
+    }
+    let idleBytes = 0;
+    for (const texture of this.texture_cache) {
+      if (!this.lastSubmission.has(texture)) {
+        idleBytes += this.entries.get(texture)!.bytes;
+      }
+    }
+    return Math.min(idleBytes, this.cachedBytes - cap);
+  }
+
+  inFlightCacheBytes(targetCachedBytes = 0): number {
+    const cap = Math.max(0, targetCachedBytes);
+    if (this.cachedBytes <= cap || this.texture_cache.length === 0) {
+      return 0;
+    }
+    const excess = this.cachedBytes - cap;
+    return Math.max(0, excess - this.reclaimableCacheBytes(cap));
   }
 
   evidence(): GPUTextureAllocatorEvidence {

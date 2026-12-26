@@ -147,7 +147,10 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.r5-receiver-direct",
   "revert.gi-complete-current-receiver",
   "revert.gi-complete-probe-spatial-support",
-  "revert.gi-balanced-current-moments"
+  "revert.gi-balanced-current-moments",
+  // Core Reset Transport physical qualification switches
+  "transport.disable-provisional-gi-gap",
+  "transport.disable-caustic-demand-culling"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];

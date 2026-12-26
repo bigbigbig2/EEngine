@@ -13,13 +13,18 @@ import { sourceIdentity } from "./lib/evidence-set.mjs";
 import { signalIdentity } from "./lib/signal-identity.mjs";
 import { abbaNetWin, timingInvalidReason } from "./lib/roofline-model.mjs";
 import { sampleGpuClocks, clockInvalidReason } from "./lib/gpu-clock.mjs";
+import {
+  SECONDARY_CENSUS_SCHEMA,
+  evaluateTransportProductQualification,
+  verifySecondaryCensusLayout
+} from "./lib/transport-proof.mjs";
 
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const digest = data => createHash("sha256").update(data).digest("hex");
 const git = (...args) => execFileSync("git", args, { cwd: REPO_ROOT, maxBuffer: 16777216 });
 
 export function shortOptions(command, args) {
-  const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference", "reference-dir", "gv-preflight", "gv-product", "gv-local", "transport-census", "transport-scope"];
+  const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference", "reference-dir", "gv-preflight", "gv-product", "gv-local", "transport-census", "transport-scope", "transport-baseline"];
   fields.push("transport-readiness-bytes");
   const { values } = parseArgs({ args, options: Object.fromEntries(fields.map(key => [key, { type: "string" }])) });
   if (command === "compare") {
@@ -63,6 +68,10 @@ export function shortOptions(command, args) {
       (options.event !== "core-transport" || !["full", "opaque", "reflection"].includes(values["transport-scope"]))) {
     throw Error("transport-scope requires core-transport and must be full, opaque or reflection");
   }
+  if (values["transport-baseline"] !== undefined &&
+      (options.event !== "core-transport" || !["legacy", "coherent"].includes(values["transport-baseline"]))) {
+    throw Error("transport-baseline requires core-transport and must be legacy or coherent");
+  }
   if(values["gv-preflight"]!==undefined&&(options.event!=="core-gv"||values["gv-preflight"]!=="1"))throw Error("gv-preflight 1 is only valid for core-gv");
   if(values["gv-product"]!==undefined&&(options.event!=="core-gv"||values["gv-product"]!=="1"))throw Error("gv-product 1 is only valid for core-gv");
   if(values["gv-local"]!==undefined&&(values["gv-product"]!=="1"||values["gv-local"]!=="1"))throw Error("gv-local 1 requires the complete core-gv product comparator");
@@ -80,7 +89,7 @@ export function shortOptions(command, args) {
   return options;
 }
 
-async function recordPage({ frames, mode, pose, seed, event, timeout, variable, value, gvProbe = null, transportProbe = null, "transport-census":transportCensusOption, transportDensity=false, "gv-product":gvProductOption, "gv-local":gvLocalOption }) {
+async function recordPage({ frames, mode, pose, seed, event, timeout, variable, value, gvProbe = null, transportProbe = null, "transport-census":transportCensusOption, "transport-baseline":transportBaselineOption, transportDensity=false, "gv-product":gvProductOption, "gv-local":gvLocalOption }) {
   const bridge = globalThis.__EENGINE_ECP__;
   const renderer = bridge.renderer;
   const host = globalThis.eengineSceneHost;
@@ -111,11 +120,12 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     }
   }
   const coreTransport=event==="core-transport";
+  const coherentTransport=coreTransport&&transportBaselineOption==="coherent";
   if(coreTransport && transportProbe !== "next"){
     const state=renderer._defaultViewState;
     if(!state?.reflection||typeof state.secondaryTransport?.gateActualCountClear!=="boolean")throw Error("actual shared transport comparison owner missing");
-    state.secondaryTransport.gateActualCountClear=value===1;
-    await bridge.invoke("visual","set_capture_overrides",{off:value===0?["revert.transport-direct-demand-skip","revert.transport-exact-zero-alpha","revert.transport-coverage-fanout","revert.transport-coverage-clear",...(transportDensity?["revert.gi-receiver-budget"]:[])]:[]});
+    state.secondaryTransport.gateActualCountClear=coherentTransport?true:value===1;
+    await bridge.invoke("visual","set_capture_overrides",{off:!coherentTransport&&value===0?["revert.transport-direct-demand-skip","revert.transport-exact-zero-alpha","revert.transport-coverage-fanout","revert.transport-coverage-clear",...(transportDensity?["revert.gi-receiver-budget"]:[])]:[]});
     if(transportDensity){
       // Both arms start from a fresh receiver allocation on the real same
       // paused view and its last GPU fence. No ordinary timed-frame readback.
@@ -137,7 +147,7 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     const materialOwners=new Set([snapshot?.fullMaterials?.materials,snapshot?.coverageMaterials?.materials].filter(Boolean));
     const coverageFanout=[...materialOwners].map(owner=>owner.lastBindGroupReceipt?.primary).filter(x=>x?.commandId===snapshot?.command?.id).map(x=>({commandId:x.commandId,coverageCalls:x.coverageCalls,fanoutCalls:x.coverageFanoutCalls??0,fanoutDispatches:x.coverageFanoutDispatches??0,avoidedDispatches:x.coverageFanoutAvoidedDispatches??0}));
     const d=direct?{active:direct.active,hybrid:direct.hybrid,allStoch:direct.allStoch,detProducer:direct.detProducer,requestedOld:direct.revertDemandSkip,commandId:direct.commandId,frameIndex:direct.frameIndex,width:direct.width,height:direct.height,demandWords:direct.demandWords,demandOffsetBytes:direct.demandOffsetBytes,bufferSize:direct.buffer?.size??0}:null;
-    return {value,direct:d,coverageFanout,reflection:reflection?{...reflection}:null,shared:shared?{...shared}:null,alpha:alpha&&alpha.commandId===snapshot?.command?.id?{...alpha}:null,glassRequired,glass:glass?{commandId:glass.commandId}:null,receiver,surfaceFrame:state?.surface?.currentFrameIndex??null,phase:state?state.frameCount-1-state.samplePhaseBase:null,
+    return {value,coherent:coherentTransport,opticalQualification:renderer.lastOpticalQualification,direct:d,coverageFanout,reflection:reflection?{...reflection}:null,shared:shared?{...shared}:null,alpha:alpha&&alpha.commandId===snapshot?.command?.id?{...alpha}:null,glassRequired,glass:glass?{commandId:glass.commandId}:null,receiver,surfaceFrame:state?.surface?.currentFrameIndex??null,phase:state?state.frameCount-1-state.samplePhaseBase:null,
       world:snapshot?{commandId:snapshot.command?.id??null,ready:snapshot.ready,inlineReady:snapshot.inlineReady,epochsConsistent:snapshot.epochsConsistent,support:support?{...support}:null}:null};
   };
   const gvProofs=[];
@@ -295,7 +305,7 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
 
 }
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){let i=id.x;if (config.z&16u)!=0u&&i<localArgs.w&&i<arrayLength(&localRequests)/16u{let k=i*16u;let dst=localRequests[k+11u];add(70u);if dst>=arrayLength(&local){add(76u);}else if local[dst].w!=1.0{add(71u);let v=bitcast<f32>(localRequests[k+15u]);if v>=0.0{add(72u);}else if v<=-2.0{add(73u);}else if v==-1.0{add(74u);}else{add(75u);}}}
- let i0=i;if i0==0u{atomicStore(&result[20],nextArgs.w);if (config.z&8u)!=0u{atomicStore(&result[22],boundsHeader[0]);atomicStore(&result[23],boundsHeader[1]);atomicStore(&result[24],boundsHeader[2]);}} if i>=args.w{return;}if config.x==0u&&origins[i].w!=1.0{add(21u);}
+ let i0=i;if i0==0u{atomicStore(&result[20],nextArgs.w);if (config.z&8u)!=0u{atomicStore(&result[22],boundsHeader[0]);atomicStore(&result[23],boundsHeader[1]);atomicStore(&result[24],boundsHeader[2]);atomicStore(&result[68],boundsHeader[3]);}} if i>=args.w{return;}if config.x==0u&&origins[i].w!=1.0{add(21u);}
  if config.x==0u&&(config.z&32u)!=0u&&origins[i].w==1.0{
   let h=i*48u;let marker=hits[h+19u];let why=marker&255u;
   if (marker&0xffff0000u)==0x474c0000u&&why>=1u&&why<=15u{
@@ -348,7 +358,19 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
             try{return old.call(this,command,{...input,diagnosticCensus:(cmd,x)=>{alphaDepth=x.depth+1;const buffer=device.createBuffer({size:9864,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});const config=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});device.queue.writeBuffer(config,0,new Uint32Array([x.depth,x.pathWords,Number(x.dielectric)|Number(x.medium)*2|Number(x.directDemand)*4|Number(x.bounds!==null)*8|Number(x.localRequests!==null&&x.localArgs!==null)*16|Number(product==="glass")*32,0]));const pass=cmd.beginComputePass({label:"capture-only actual secondary status census"},400);pass.setPipeline(p);const entries=[x.args,x.hits,x.legacy,x.exact,x.local,x.paths,x.outgoing,x.map??x.paths,buffer,x.nextArgs,config,x.origins,x.bounds??x.paths,x.localRequests??x.paths,x.localArgs??x.args,x.rays].map((buffer,binding)=>({binding,resource:{buffer,...([0,9,10,12,14].includes(binding)?{size:16}:{})}}));pass.setBindGroup(0,device.createBindGroup({layout:p.getBindGroupLayout(0),entries}));pass.dispatchWorkgroupsIndirect(x.args,0);pass.end();const row={command:cmd.id,depth:x.depth,count:x.count,frame:input.frameIndex,product,batch,primaryCameraPresentation:input.primaryCameraPresentation===true,primaryVacuumQualified:input.primaryVacuumQualified===true,applyPrimaryMedium:input.applyPrimaryMedium===true,pathWords:x.pathWords,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.bounds!==null,buffer,config};rows.push(row);cmd.onAborted.addOne(()=>{row.aborted=true;buffer.destroy();config.destroy();});}},...rest);}finally{this.prepareLocal=oldPrepare;input.query.diagnosticInlineAlphaResolution=oldReady;for(const [local,hook] of hooks)local.diagnosticAlphaReplay=hook;}};
           globalThis.__eeSecondaryCensus={owner,old,ownEncode,rows,alphaRows,alphaReady,alphaPages,glassBatches};
     })();}
-    witness=await step(23,false);
+    const prevOpticalReadback = renderer.opticalQualificationReadbackEnabled === true;
+    renderer.armOpticalQualificationReadback?.(true);
+    try {
+      witness=await step(23,false);
+      if (typeof renderer.awaitLastOpticalQualification === "function") {
+        const settledOptical = await renderer.awaitLastOpticalQualification();
+        if (witness?.transport && settledOptical) {
+          witness.transport.opticalQualification = settledOptical;
+        }
+      }
+    } finally {
+      renderer.armOpticalQualificationReadback?.(prevOpticalReadback);
+    }
     const direct=renderer._defaultViewState?.surface?.deferredLighting?.lastDirectDemandReceipt;
     if(!direct?.buffer||direct.demandWords<=0)throw Error("current direct demand bitset unavailable");
     const device=renderer.device,n=direct.demandWords*4,read=device.createBuffer({size:n+36,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
@@ -369,7 +391,7 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
       device.queue.submit([e.finish()]);
       await read.mapAsync(GPUMapMode.READ);const mapped=new Uint32Array(read.getMappedRange()),words=Array.from(mapped.subarray(0,n/4)),receiverCounts=receiver?Array.from(mapped.subarray(n/4,n/4+4)):null,opticalPending=opticalCurrent?mapped[n/4+4]:null,glassPending=glassCurrent?mapped[n/4+5]:witness.transport.glassRequired?null:0,reflectionTailDebt=tailCurrent?mapped[n/4+6]:null,reflectionRetained=retainedCurrent?{overflow:mapped[n/4+7],admitted:mapped[n/4+8]}:null;read.unmap();
       let census=null;
-      if(censusRequested)census=await (async()=>{const h=globalThis.__eeSecondaryCensus,r=globalThis.__EENGINE_ECP__.renderer,state=r._defaultViewState,rr=state.reflection?.lastSharedTransportReceipt,world=r.worldStates.get(globalThis.__EENGINE_ECP__.scene)?.worldQuery?.currentSnapshot;if(h.ownEncode)Object.defineProperty(h.owner,"encode",h.ownEncode);else delete h.owner.encode;const rows=h.rows.filter(x=>!x.aborted&&x.command===world?.command?.id);const alphaRows=h.alphaRows.filter(x=>x.command===world?.command?.id&&!x.page?.aborted),alphaReady=h.alphaReady.filter(x=>x.command===world?.command?.id);const alphaBase=rows.length*9864;const dst=r.device.createBuffer({size:Math.max(9864,alphaBase+alphaRows.length*144),usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const e=r.device.createCommandEncoder();rows.forEach((x,i)=>e.copyBufferToBuffer(x.buffer,0,dst,i*9864,9864));alphaRows.forEach((x,i)=>{if(x.page)e.copyBufferToBuffer(x.page.buffer,x.offset,dst,alphaBase+i*144,144);});r.device.queue.submit([e.finish()]);await dst.mapAsync(GPUMapMode.READ);const data=new Uint32Array(dst.getMappedRange());const counts=rows.map((x,i)=>({depth:x.depth,count:x.count,frame:x.frame,product:x.product,batch:x.batch,primaryCameraPresentation:x.primaryCameraPresentation,primaryVacuumQualified:x.primaryVacuumQualified,applyPrimaryMedium:x.applyPrimaryMedium,pathWords:x.pathWords,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.hasBounds,
+      if(censusRequested)census=await (async()=>{const h=globalThis.__eeSecondaryCensus,r=globalThis.__EENGINE_ECP__.renderer,state=r._defaultViewState,rr=state.reflection?.lastSharedTransportReceipt,world=r.worldStates.get(globalThis.__EENGINE_ECP__.scene)?.worldQuery?.currentSnapshot;if(h.ownEncode)Object.defineProperty(h.owner,"encode",h.ownEncode);else delete h.owner.encode;const rows=h.rows.filter(x=>!x.aborted&&x.command===world?.command?.id);const alphaRows=h.alphaRows.filter(x=>x.command===world?.command?.id&&!x.page?.aborted),alphaReady=h.alphaReady.filter(x=>x.command===world?.command?.id);const alphaBase=rows.length*9864;const dst=r.device.createBuffer({size:Math.max(9864,alphaBase+alphaRows.length*144),usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const e=r.device.createCommandEncoder();rows.forEach((x,i)=>e.copyBufferToBuffer(x.buffer,0,dst,i*9864,9864));alphaRows.forEach((x,i)=>{if(x.page)e.copyBufferToBuffer(x.page.buffer,x.offset,dst,alphaBase+i*144,144);});r.device.queue.submit([e.finish()]);await dst.mapAsync(GPUMapMode.READ);const data=new Uint32Array(dst.getMappedRange());const counts=rows.map((x,i)=>({schemaVersion:2,mediumIdentityVersion:3,mediumCertHeaderVec4s:4,recordBytes:96,boundsCertCount:x.hasBounds?data[i*2466+68]:0,depth:x.depth,count:x.count,frame:x.frame,product:x.product,batch:x.batch,primaryCameraPresentation:x.primaryCameraPresentation,primaryVacuumQualified:x.primaryVacuumQualified,applyPrimaryMedium:x.applyPrimaryMedium,pathWords:x.pathWords,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.hasBounds,
  words:Array.from(data.slice(i*2466,i*2466+80)),
  seedReasonCounts:Array.from(data.slice(i*2466+1361,i*2466+1393)),
  segmentSTags:Array.from(data.slice(i*2466+1393,i*2466+1397)),segmentTTags:Array.from(data.slice(i*2466+1401,i*2466+1405)),
@@ -385,7 +407,7 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
  const glassEvidence=state.solidGlassRefraction?.lastOpticalPendingEvidence;let glassFinal=null;if(glassEvidence?.commandId===world?.command?.id){const b=r.device.createBuffer({size:16,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const cmd=r.device.createCommandEncoder();cmd.copyBufferToBuffer(glassEvidence.buffer,0,b,0,16);r.device.queue.submit([cmd.finish()]);await b.mapAsync(GPUMapMode.READ);glassFinal=Array.from(new Uint32Array(b.getMappedRange()));b.unmap();}finally{b.destroy();}}
  const totalTiles=glassBatchRows[0]?.tiles??null,admittedTiles=glassBatchRows.reduce((a,b)=>a+b.lanes/64,0);
  const glass={command:glassEvidence?.commandId??null,batches:glassBatchRows,totalTiles,admittedTiles,overflowTiles:totalTiles===null?null:totalTiles-admittedTiles,consistent:glassBatchRows.every(x=>x.tiles===totalTiles&&x.lanes%64===0&&x.lanes<=x.capacity&&x.words[7]===x.lanes),finalPending:glassFinal};
- return {glassQualificationReasonNames:["unused","invalid raster key","actual query hit","exact material incomplete","raster directory or instance index","non dielectric closure kind","descriptor metadata range","descriptor generation","physical ordinal","descriptor product","instance product","instance generation","cluster","primitive","depth","mapped normal"],rawWords,command:world?.command?.id,reflection:rr,glass,counts,materialFailures,directFailures,seedFailures,seedReasonNames:["unknown","missing medium profile","medium segment invalid","prior path state","actual hit/closure/normal","non-unity material AO","direct source unavailable","direct result pending","medium stack","primary origin","Beer","exact tail range","dielectric interface","dielectric sample","solid transition","volume sigma","sample invalid","accumulated value","RR value","solid spawn encoding","next queue overflow","local radiance"],directReasonNames:["unknown","medium segment","actual hit/closure/normal","medium stack","local source count","celestial values","moon cloud support","source selection","incident value","incident direction","volume phase","dielectric interface","dielectric eval","solid transition","Beer","gas transmittance","typed infinite Air","Air transmittance","weighted value","unshadowed interior","source distance","offset endpoint","request overflow","exact tail range"],failedMaterialSources,alphaReady,alphaReplay,alphaWordNames:["actualLanes","candidates","overflow","unfinishedPhase","unresolved","miss","hit","invalidRequest","invalidDestination","resolvedConsumer","positiveConsumer","pendingConsumer","strictInsidePending","wrongInitialMarker","includesTransparent","queryUnresolved","coverageUnresolved","lastCandidateRejected","unknownUnresolvedProvenance","coverageUnsupportedInput","coverageMissingSlot","coverageDegenerateFootprint","coverageTransparent","coverageMissingBinding","coverageMissingCoverage","coverageOther","coverageMaxSlot","coverageMinSlotComplement","rejectionLimitMaxSlot","rejectionLimitMinSlotComplement","queryAfterProvedRejection","frontierDebtLanes","frontierCandidates","frontierOverflow","frontierDebtHighWater","reserved","frontierActuallyAdmitted"]};}finally{dst.destroy();for(const x of h.rows)if(!x.aborted){x.buffer.destroy();x.config.destroy();}for(const page of h.alphaPages)if(!page.aborted)page.buffer.destroy();for(const x of h.glassBatches)if(!x.aborted)x.buffer.destroy();delete globalThis.__eeSecondaryCensus;}})();
+ return {schemaVersion:2,mediumIdentityVersion:3,mediumCertHeaderVec4s:4,glassQualificationReasonNames:["unused","invalid raster key","actual query hit","exact material incomplete","raster directory or instance index","non dielectric closure kind","descriptor metadata range","descriptor generation","physical ordinal","descriptor product","instance product","instance generation","cluster","primitive","depth","mapped normal"],rawWords,command:world?.command?.id,reflection:rr,glass,counts,materialFailures,directFailures,seedFailures,seedReasonNames:["unknown","missing medium profile","medium segment invalid","prior path state","actual hit/closure/normal","non-unity material AO","direct source unavailable","direct result pending","medium stack","primary origin","Beer","exact tail range","dielectric interface","dielectric sample","solid transition","volume sigma","sample invalid","accumulated value","RR value","solid spawn encoding","next queue overflow","local radiance"],directReasonNames:["unknown","medium segment","actual hit/closure/normal","medium stack","local source count","celestial values","moon cloud support","source selection","incident value","incident direction","volume phase","dielectric interface","dielectric eval","solid transition","Beer","gas transmittance","typed infinite Air","Air transmittance","weighted value","unshadowed interior","source distance","offset endpoint","request overflow","exact tail range"],failedMaterialSources,alphaReady,alphaReplay,alphaWordNames:["actualLanes","candidates","overflow","unfinishedPhase","unresolved","miss","hit","invalidRequest","invalidDestination","resolvedConsumer","positiveConsumer","pendingConsumer","strictInsidePending","wrongInitialMarker","includesTransparent","queryUnresolved","coverageUnresolved","lastCandidateRejected","unknownUnresolvedProvenance","coverageUnsupportedInput","coverageMissingSlot","coverageDegenerateFootprint","coverageTransparent","coverageMissingBinding","coverageMissingCoverage","coverageOther","coverageMaxSlot","coverageMinSlotComplement","rejectionLimitMaxSlot","rejectionLimitMinSlotComplement","queryAfterProvedRejection","frontierDebtLanes","frontierCandidates","frontierOverflow","frontierDebtHighWater","reserved","frontierActuallyAdmitted"]};}finally{dst.destroy();for(const x of h.rows)if(!x.aborted){x.buffer.destroy();x.config.destroy();}for(const page of h.alphaPages)if(!page.aborted)page.buffer.destroy();for(const x of h.glassBatches)if(!x.aborted)x.buffer.destroy();delete globalThis.__eeSecondaryCensus;}})();
       if(censusRequested&&(!census.counts.length||census.command!==witness.transport.world.commandId||census.reflection?.tag!==witness.transport.reflection?.tag||census.counts.some(x=>x.frame!==witness.transport.surfaceFrame)||!census.counts.some(x=>x.product==="reflection")||(witness.transport.glassRequired&&(!census.counts.some(x=>x.product==="glass")||census.glass.command!==witness.transport.world.commandId||!census.glass.consistent||census.glass.finalPending?.[0]!==glassPending))))throw Error("current actual secondary census absent or identity mismatch");
       return {witness,words,receiverCounts,opticalPending,glassPending,reflectionTailDebt,reflectionRetained,...(censusRequested?{census}: {})};
     }finally{read.destroy();}
@@ -592,17 +614,20 @@ function coreGvNet(legs) {
 
 function coreTransportQualified(row,value,density=false){
   const r=row?.transport,d=r?.direct,f=r?.reflection,w=r?.world,q=w?.support,t=r?.shared;
+  const effValue = r?.coherent ? 1 : value;
+  const productCheck = evaluateTransportProductQualification(row);
+  if (!productCheck.valid) return false;
   const hybrid=d?.hybrid===true&&d?.allStoch===false&&d?.detProducer===true;
   const allStochastic=d?.hybrid===false&&d?.allStoch===true&&d?.detProducer===false;
-  return r?.value===value&&d?.active===true&&(hybrid||allStochastic)&&d.requestedOld===(value===0)&&
+  return r?.value===value&&d?.active===true&&(hybrid||allStochastic)&&d.requestedOld===(effValue===0)&&
     Number.isSafeInteger(d.commandId)&&d.commandId===w?.commandId&&d.frameIndex===r.phase&&
     d.demandWords===Math.ceil(d.width*d.height/32)&&d.demandOffsetBytes>=0&&d.bufferSize>=d.demandOffsetBytes+4*d.demandWords&&
     f!=null&&f.gbufFrameIndex===r.surfaceFrame&&f.encodedChunks>0&&f.unresolvedChunks===0&&
-    t!=null&&t.commandId===d.commandId&&t.mode===(value===1?"actual-count":"admitted-capacity")&&t.chunks>0&&
+    t!=null&&t.commandId===d.commandId&&t.mode===(effValue===1?"actual-count":"admitted-capacity")&&t.chunks>0&&
     r.alpha!==null&&r.alpha.commandId===d.commandId&&r.alpha.traceCalls>0&&
-    (r.coverageFanout??[]).every(c=>c.commandId===d.commandId&&c.fanoutCalls<=c.coverageCalls&&c.avoidedDispatches===4*c.fanoutCalls&&(value===1||c.fanoutCalls===0))&&(value===1||r.alpha.coverageClearSkips===0)&&r.alpha.skippedCalls===(value===1?r.alpha.qualifiedCalls:0)&&r.alpha.maskCalls===r.alpha.traceCalls-r.alpha.skippedCalls&&
+    (r.coverageFanout??[]).every(c=>c.commandId===d.commandId&&c.fanoutCalls<=c.coverageCalls&&c.avoidedDispatches===4*c.fanoutCalls&&(effValue===1||c.fanoutCalls===0))&&(effValue===1||r.alpha.coverageClearSkips===0)&&r.alpha.skippedCalls===(effValue===1?r.alpha.qualifiedCalls:0)&&r.alpha.maskCalls===r.alpha.traceCalls-r.alpha.skippedCalls&&
     (!r.glassRequired||r.glass?.commandId===d.commandId)&&
-    (!density||(r.receiver!==null&&r.receiver.dense===(value===1)))&&
+    (!density||(r.receiver!==null&&r.receiver.dense===(effValue===1)))&&
     w?.ready===true&&w.inlineReady===true&&w.epochsConsistent===true&&q?.unrepresentedAssetCount===0&&q.unmatchedInstanceCount===0&&q.pendingInstanceCount===0;
 }
 
@@ -694,7 +719,8 @@ function coreTransportNet(legs){
 async function coreTransportRaw(session,directory,options){
   mkdirSync(directory,{recursive:true});
   const rows=[];
-  for(const [index,value] of [0,0,1].entries()){
+  const rawSequence = options["transport-baseline"] === "coherent" ? [1, 1, 1] : [0, 0, 1];
+  for(const [index,value] of rawSequence.entries()){
     const r=await session.page.evaluate(recordPage,{...options,value,transportProbe:"raw"});
     const row={...r,value,qualified:coreTransportQualified(r.witness,value,options.transportDensity),channels:[]};
     const channels=["local_direct","sssr_raw","indirect_diffuse","linear_hdr"];
@@ -902,7 +928,7 @@ export async function shortBench(command, args, inspectScene) {
   const report = { options, command, status: "INVALID", legs: [] };
   if(options.event==="core-gv")report.coreGv={status:"RED",reason:"actual qualification not completed"};
   if(["core-baseline","core-gv","core-transport"].includes(options.event)) {report.implementation=sourceIdentity(REPO_ROOT);report.renderSource=sourceIdentity(REPO_ROOT,["engine","examples"]);}
-  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/coat-lab.mjs", "lib/hero-baseline.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs", ...(["core-gv","core-transport"].includes(options.event)?["lib/roofline-model.mjs","lib/gpu-clock.mjs"]:[])].map(path =>
+  report.probeHash = digest(["short-bench.mjs", "lib/short-frame.mjs", "lib/dispatch-probe.mjs", "lib/dispatch-work.mjs", "lib/coat-lab.mjs", "lib/hero-baseline.mjs", "lib/temporal-replay.mjs", "lib/temporal-lab.mjs", ...(["core-gv","core-transport"].includes(options.event)?["lib/roofline-model.mjs","lib/gpu-clock.mjs"]:[]), ...(options.event==="core-transport"?["lib/transport-proof.mjs"]:[])].map(path =>
     readFileSync(join(import.meta.dirname, path), "utf8")).join("\n"));
   const directory = join(REPO_ROOT, ".local/validation/short-bench");
   const file = join(directory, command + "-" + start + ".json");
@@ -914,7 +940,7 @@ export async function shortBench(command, args, inspectScene) {
     report.head = git("rev-parse", "HEAD").toString().trim();
     report.diff = digest(git("diff", "--no-color", "HEAD", "--", "engine/src", "examples", "tools/diagnostics"));
     const modes = options.mode === "sandwich" ? ["ordinary", "split", "ordinary"] : [options.mode];
-    const sequence = command === "abba" ? [1, 0, 0, 1] : options.mode === "baseline-diagnostics" ? [] : ["core-gv","core-transport"].includes(options.event) ? [0,0,0,0,0,1,1,0] : options.event === "core-baseline" ? [null,null] : modes.map(() => null);
+    const sequence = command === "abba" ? [1, 0, 0, 1] : options.mode === "baseline-diagnostics" ? [] : options.event === "core-transport" && options["transport-baseline"] === "coherent" ? [1,1,1,1,1,1,1,1] : ["core-gv","core-transport"].includes(options.event) ? [0,0,0,0,0,1,1,0] : options.event === "core-baseline" ? [null,null] : modes.map(() => null);
     let cancelled = false;
     const run = async () => {
       session = await openSession({ viewport: options.viewport });
@@ -948,7 +974,7 @@ export async function shortBench(command, args, inspectScene) {
         // Exercise dense admission only when ordinary native B has actually
         // admitted full history beyond the old local budget. No forced memory.
         options.transportDensity=options.scale===1&&receiver?.dense===true&&receiver.baseBytes+receiver.allocatedBytes>receiver.localBudget;
-        report.coreTransport={preflight:{...preflight,counts,transportDensity:options.transportDensity}};
+        report.coreTransport={preflight:{...preflight,counts,transportDensity:options.transportDensity,transportQualification:evaluateTransportProductQualification(preflight.witness,{requireGpuVerified:true})}};
         const opaqueScope = options["transport-scope"] === "opaque";
         const reflectionScope = options["transport-scope"] === "reflection";
         const routeQualified = (opaqueScope ? coreOpaqueTransportQualified(preflight.witness, 1, options.transportDensity) :
@@ -977,6 +1003,15 @@ export async function shortBench(command, args, inspectScene) {
           return;
         }
         if(options["transport-census"]==="1"||options["transport-census"]==="2"){
+          if (preflight.census?.counts) {
+            for (const row of preflight.census.counts) {
+              const layoutCheck = verifySecondaryCensusLayout(row);
+              if (!layoutCheck.valid) {
+                throw Error("secondary census schema validation failed: " + layoutCheck.reasons.join("; "));
+              }
+            }
+          }
+          report.coreTransport.censusSchema = SECONDARY_CENSUS_SCHEMA;
           report.coreTransport.opticalResolved=preflight.opticalPending===0&&preflight.glassPending===0;
           if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("transport census source changed");
           if(options["transport-census"]==="1"||!routeQualified||!report.coreTransport.opticalResolved){report.coreTransport.status="CENSUS_CAPTURED_NO_P";return;}

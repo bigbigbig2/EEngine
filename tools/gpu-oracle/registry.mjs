@@ -88,6 +88,16 @@ const entries = [
     description:"Changed actual Transport shader factories and conditional source/RGB profiles, compilation only."
   }),
   Object.freeze({
+    name:"core-transport-product-proof",
+    file:"engine/tests/oracle/transport-product-proof-gpu.mjs",
+    entry:"runCoreTransportProductProofGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-compression-bc","texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/","tools/diagnostics/lib/"],
+    timeoutMs:180000,
+    description:"Complete multi-lobe producer->consumer Transport product proof, GPU-verified task/sample closure, caustics/GI provisional separation, 20um nested occupancy, memory-pressure preflight reclamation, and stochastic equivalence."
+  }),
+  Object.freeze({
     name:"transport-source-height-world",
     file:"engine/tests/oracle/transport-source-height-world-gpu.mjs",
     entry:"runTransportSourceHeightWorldGpu",

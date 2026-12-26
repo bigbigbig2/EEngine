@@ -93,3 +93,103 @@ test("caustics domain distinguishes known-zero and no-demand from pending depend
   assert.equal(vZero.complete,true);
   assert.equal(vZero.domainQualifications.caustics,"known-zero");
 });
+
+test("pending, invalid, unsupported, and provisional-approx qualifications can never certify startup optical completion",async()=>{
+  const nonCertifying=[
+    ["pending","shader compiling"],
+    ["invalid","corrupted optical input"],
+    ["unsupported","exceeds permanent device capability"],
+    ["provisional-approx","caustics range-culled or GI provisional hole-fill"]
+  ];
+  for(const [qual,reason] of nonCertifying){
+    // Even if caller mistakenly passes valid=true, non-certifying qualification MUST block certification
+    const s=context(),p=[{}];
+    const r=new StartupOpticalReceipt(s,{gi:["surface"]});
+    r.produce("gi",s.command,p,true,reason,qual);
+    r.consume("gi","surface",s.command,p,true,reason,qual);
+    const v=r.seal(true,true);
+    assert.equal(v.complete,false,`produce/consume with ${qual} must never seal complete`);
+    assert.equal(v.domainQualifications.gi,qual);
+    assert.equal(canCompleteStartupOptical(v,s),false,`canCompleteStartupOptical must reject ${qual}`);
+
+    // Producer exact-complete + consumer non-certifying MUST downgrade domain and block completion
+    const s2=context();
+    const r2=new StartupOpticalReceipt(s2,{gi:["surface"]});
+    r2.produce("gi",s2.command,p,true,null,"exact-complete");
+    r2.consume("gi","surface",s2.command,p,true,reason,qual);
+    const v2=r2.seal(true,true);
+    assert.equal(v2.complete,false,`consumer ${qual} must block certification`);
+    assert.equal(v2.domainQualifications.gi,qual);
+    assert.equal(canCompleteStartupOptical(v2,s2),false);
+
+    // Multi-wave repeated consume cannot overwrite an earlier non-certifying wave with exact-complete
+    const s3=context();
+    const r3=new StartupOpticalReceipt(s3,{gi:["surface"]});
+    r3.produce("gi",s3.command,p,true,null,"exact-complete");
+    r3.consume("gi","surface",s3.command,p,false,reason,qual);
+    r3.consume("gi","surface",s3.command,p,true,null,"exact-complete");
+    const v3=r3.seal(true,true);
+    assert.equal(v3.complete,false,`later wave exact-complete must not erase earlier ${qual}`);
+    assert.equal(v3.domainQualifications.gi,qual);
+
+    // Post-fence qualifyGpu failure with non-certifying qualification must downgrade verdict
+    const s4=context();
+    const r4=new StartupOpticalReceipt(s4,{gi:["surface"]});
+    r4.produce("gi",s4.command,p,true,null,"exact-complete");
+    r4.consume("gi","surface",s4.command,p,true,null,"exact-complete");
+    r4.qualifyGpu("gi",s4.command,Promise.resolve(false),reason,qual);
+    const settled=await r4.afterGpu(r4.seal(true,true));
+    assert.equal(settled.complete,false);
+    assert.equal(settled.domainQualifications.gi,qual);
+    assert.equal(canCompleteStartupOptical(settled,s4),false);
+  }
+
+  // Severity ordering across multiple consumers: invalid > unsupported > pending > provisional-approx
+  const s=context(),w=[{}];
+  const r=new StartupOpticalReceipt(s,{world:["gi","reflection","glass"]});
+  r.produce("world",s.command,w,true,null,"exact-complete");
+  r.consume("world","gi",s.command,w,false,"provisional","provisional-approx");
+  r.consume("world","reflection",s.command,w,false,"unsupported cap","unsupported");
+  r.consume("world","glass",s.command,w,false,"pending build","pending");
+  const v=r.seal(true,true);
+  assert.equal(v.complete,false);
+  assert.equal(v.domainQualifications.world,"unsupported");
+
+  // Unknown JS runtime qualification strings sanitize to "invalid" (never undefined severity)
+  const sUnknown = context(), pUnknown = [{}];
+  const rUnknown = new StartupOpticalReceipt(sUnknown, { gi: ["surface"] });
+  rUnknown.produce("gi", sUnknown.command, pUnknown, true, null, "exact-complete");
+  rUnknown.consume("gi", "surface", sUnknown.command, pUnknown, true, null, "exact-complete");
+  rUnknown.consume("gi", "surface", sUnknown.command, pUnknown, true, "bogus", "partial");
+  const vUnknown = rUnknown.seal(true, true);
+  assert.equal(vUnknown.complete, false);
+  assert.equal(vUnknown.domainQualifications.gi, "invalid");
+
+  // Empty consumer array on demanded domain fails closed instead of silently dropping demand
+  const sEmpty = context();
+  const rEmpty = new StartupOpticalReceipt(sEmpty, { gi: [] });
+  const vEmpty = rEmpty.seal(true, true);
+  assert.equal(vEmpty.complete, false);
+  assert.ok(vEmpty.reasons.some((msg) => msg.includes("no consumers")));
+
+  // Dynamic post-fence qualifyGpu outcome overrides static failureQualification
+  const sDyn = context(), pDyn = [{}];
+  const rDyn = new StartupOpticalReceipt(sDyn, { gi: ["surface"] });
+  rDyn.produce("gi", sDyn.command, pDyn, true, null, "exact-complete");
+  rDyn.consume("gi", "surface", sDyn.command, pDyn, true, null, "exact-complete");
+  rDyn.qualifyGpu(
+    "gi",
+    sDyn.command,
+    Promise.resolve({
+      ok: false,
+      failureQualification: "pending",
+      reason: "unresolved indoor gaps without provisional fill"
+    }),
+    "fallback reason",
+    "provisional-approx"
+  );
+  const vDyn = await rDyn.afterGpu(rDyn.seal(true, true));
+  assert.equal(vDyn.complete, false);
+  assert.equal(vDyn.domainQualifications.gi, "pending");
+  assert.ok(vDyn.reasons.some((msg) => msg.includes("unresolved indoor gaps")));
+});

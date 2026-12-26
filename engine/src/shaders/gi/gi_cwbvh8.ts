@@ -4440,7 +4440,9 @@ export function giCwbvh8RefractTraceCore8InlineWgsl(
   groupIndex = 1,
   stackDepth = GI_CWBVH8_INLINE_SHADOW_LDS_STACK_DEPTH,
   withAlphaCandidateHit = false,
-  withWpo = false,alphaFrontier=false
+  withWpo = false,
+  alphaFrontier = false,
+  exactZeroNear = false
 ): string {
   return /* wgsl */ `
 ${GI_CWBVH8_STRUCTS_WGSL}
@@ -4845,7 +4847,7 @@ fn rfr_trace_with_alpha_candidate(
 ) -> RfrQueryResult {
   // The cursor belongs to the same ray and frozen geometry. Keep the bound
   // inclusive so a coplanar candidate with a greater identity can still win.
-  let tMin = max(max(tMinIn, 5.0e-5), bitcast<f32>(after.x));
+  let tMin = max(max(tMinIn, ${exactZeroNear ? "0.0" : "5.0e-5"}), bitcast<f32>(after.x));
   var bestT = max(tMin, tMaxIn);
   let leafLimit = shi_core_cfg.limits.w;
   if (bestT <= tMin || all(rayDir == vec3f(0.0))) {

@@ -103,3 +103,76 @@ export function qualifyCounterZero(command:GPUCommandContext,source:GPUBuffer,of
     },()=>{cleanup();resolve(false);});},aborted:()=>{cleanup();resolve(false);},failed:()=>{cleanup();resolve(false);}});
   });
 }
+
+/** Reads multiple u32 counter slices from the same command on its existing
+ * submission fence with zero same-frame GPU->CPU->GPU synchronization. */
+export function readQualifiedCounterSlices(
+  command: GPUCommandContext,
+  label: string,
+  slices: readonly Readonly<{ source: GPUBuffer; offset: number; wordCount: number }>[]
+): Promise<Uint32Array | null> {
+  if (command.closed || slices.length === 0) {
+    return Promise.resolve(null);
+  }
+  let totalWords = 0;
+  for (const slice of slices) {
+    const byteLength = slice.wordCount * 4;
+    if (
+      !Number.isSafeInteger(slice.offset) ||
+      slice.offset < 0 ||
+      (slice.offset & 3) !== 0 ||
+      !Number.isSafeInteger(slice.wordCount) ||
+      slice.wordCount <= 0 ||
+      slice.offset + byteLength > slice.source.size
+    ) {
+      return Promise.resolve(null);
+    }
+    totalWords += slice.wordCount;
+  }
+  const staging = command.device.createBuffer({
+    label,
+    size: totalWords * 4,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+  });
+  let dstByteOffset = 0;
+  for (const slice of slices) {
+    const byteLength = slice.wordCount * 4;
+    command.copyBufferToBuffer(slice.source, slice.offset, staging, dstByteOffset, byteLength);
+    dstByteOffset += byteLength;
+  }
+  return new Promise<Uint32Array | null>((resolve) => {
+    const cleanup = (): void => {
+      staging.destroy();
+    };
+    command.observeSubmission({
+      submitted: (fence) => {
+        void fence.then(
+          async () => {
+            try {
+              await staging.mapAsync(GPUMapMode.READ);
+              const out = new Uint32Array(staging.getMappedRange().slice(0));
+              staging.unmap();
+              resolve(out);
+            } catch {
+              resolve(null);
+            } finally {
+              cleanup();
+            }
+          },
+          () => {
+            cleanup();
+            resolve(null);
+          }
+        );
+      },
+      aborted: () => {
+        cleanup();
+        resolve(null);
+      },
+      failed: () => {
+        cleanup();
+        resolve(null);
+      }
+    });
+  });
+}

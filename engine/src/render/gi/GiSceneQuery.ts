@@ -1,7 +1,8 @@
 import {
   analyzePackedSolidShells,
-  packedSolidRanges,
+  packedSolidRangesDetailed,
   type PackedSolidCertificate,
+  type PackedSolidCertificateStatus,
   type PackedSolidSource
 } from "./SecondaryPackedSolidCertificate.js";
 import {GEOMETRY_QUERY_CLUSTER_BYTES,GEOMETRY_QUERY_GROUP_BYTES,geometryQueryClusterGroup,geometryQueryIndex} from "../../assets/geometry-product/GeometryQueryProduct.js";
@@ -794,7 +795,7 @@ export class GiSceneQuery extends GiGpuOwner {
   private coreMetaRevision = 0;
   private coreMetaCommand: GPUCommandContext | null = null;
   private readonly index: GiSceneCwbvh8Index;
-  private readonly packedSolidCertificates=new Map<string,PackedSolidCertificate|null|"pending">();
+  private readonly packedSolidCertificates = new Map<string, PackedSolidCertificateStatus>();
   private readonly domainBuffer: GPUBuffer;
   private readonly leafCount: number;
   private readonly lbvhScratch: {
@@ -2923,11 +2924,15 @@ export class GiSceneQuery extends GiGpuOwner {
     return group;
   }
 
-  /** Asynchronous exact immutable small-shell proof from the same compact
-   * triangle cache consumed by world rays. Produces real per-component closed
-   * 2-manifold volume certificates (single or multi-component, convex or
-   * non-convex) tied to this precise query/cache lease. */
-  packedSolidCertificate(command: GPUCommandContext, source: PackedSolidSource): PackedSolidCertificate | null {
+  /** Asynchronous exact immutable shell topology proof from the same compact
+   * triangle cache consumed by world rays. Distinguishes certified closed
+   * 2-manifold volume identities, proven invalid/open/non-manifold topology,
+   * pending virtual-geometry/readback state, and complex meshes exceeding the
+   * bounded topology certificate cap. */
+  packedSolidCertificateStatus(
+    command: GPUCommandContext,
+    source: PackedSolidSource
+  ): PackedSolidCertificateStatus {
     if (
       command.closed ||
       !this.valid ||
@@ -2936,18 +2941,21 @@ export class GiSceneQuery extends GiGpuOwner {
       this.triangleCache === null ||
       this.triangleOrig === null
     ) {
-      return null;
+      return Object.freeze({ status: "pending", reason: "query or virtual geometry subtree pending" });
     }
     const key = `${source.product}/${source.generation}/${source.reference}`;
     const cached = this.packedSolidCertificates.get(key);
     if (cached !== undefined) {
-      return cached === "pending" ? null : cached;
+      return cached;
     }
-    const plan = packedSolidRanges(this.leases, this.index, source);
-    if (!plan) {
-      this.packedSolidCertificates.set(key, null);
-      return null;
+    const rangeOutcome = packedSolidRangesDetailed(this.leases, this.index, source);
+    if (rangeOutcome.status !== "ready") {
+      if (rangeOutcome.status !== "pending") {
+        this.packedSolidCertificates.set(key, rangeOutcome);
+      }
+      return rangeOutcome;
     }
+    const plan = rangeOutcome.certificate;
     const triBytes = plan.triangles * GI_CWBVH8_TRIANGLE_BYTES;
     const origBytes = plan.triangles * 4;
     let read: GPUBuffer;
@@ -2958,9 +2966,13 @@ export class GiSceneQuery extends GiGpuOwner {
         GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
       );
     } catch {
-      return null;
+      return Object.freeze({ status: "pending", reason: "certificate readback allocation deferred" });
     }
-    this.packedSolidCertificates.set(key, "pending");
+    const pendingStatus: PackedSolidCertificateStatus = Object.freeze({
+      status: "pending",
+      reason: "asynchronous solid shell topology readback in flight"
+    });
+    this.packedSolidCertificates.set(key, pendingStatus);
     this.observe(command);
     this.ensureTopLevelBuilt(command);
     let triOffset = 0;
@@ -2994,40 +3006,71 @@ export class GiSceneQuery extends GiGpuOwner {
           const triWords = new Uint32Array(mapped, 0, plan.triangles * 9);
           const origWords = new Uint32Array(mapped, triBytes, plan.triangles);
           const analysis = analyzePackedSolidShells(triWords);
-          let certified: PackedSolidCertificate | null = null;
-          if (analysis.valid && analysis.componentCount >= 1 && analysis.componentCount <= 255) {
-            if (analysis.componentCount === 1) {
-              certified = Object.freeze({
+          let resolvedStatus: PackedSolidCertificateStatus;
+          if (!analysis.valid || analysis.componentCount < 1) {
+            resolvedStatus = Object.freeze({
+              status: "invalid-topology",
+              reason: "mesh is open, non-manifold, degenerate, or has non-positive signed volume"
+            });
+          } else if (analysis.componentCount > 255) {
+            resolvedStatus = Object.freeze({
+              status: "uncertified-complex",
+              reason: "connected closed shell count exceeds 255 compact component IDs"
+            });
+          } else if (analysis.componentCount === 1) {
+            const localTriangles = new Float32Array(
+              triWords.slice().buffer
+            );
+            resolvedStatus = Object.freeze({
+              status: "certified",
+              certificate: Object.freeze({
                 ranges: plan.ranges,
                 triangles: plan.triangles,
                 componentCount: 1,
-                allConvex: analysis.allConvex
-              });
-            } else {
-              const sourcePrimComponentIds = new Uint8Array(plan.triangles);
-              let mappingValid = true;
-              for (let k = 0; k < plan.triangles; k++) {
-                const srcPrim = origWords[k]! >>> 7;
-                if (srcPrim >= plan.triangles || sourcePrimComponentIds[srcPrim] !== 0) {
-                  mappingValid = false;
-                  break;
-                }
-                sourcePrimComponentIds[srcPrim] = analysis.triangleComponentIds[k]!;
+                allConvex: analysis.allConvex,
+                components: analysis.components,
+                localTriangles
+              })
+            });
+          } else {
+            const sourcePrimComponentIds = new Uint8Array(plan.triangles);
+            const triangleComponentIds = new Uint8Array(plan.triangles);
+            let mappingValid = true;
+            for (let k = 0; k < plan.triangles; k++) {
+              const compId = analysis.triangleComponentIds[k]!;
+              triangleComponentIds[k] = compId;
+              const srcPrim = origWords[k]! >>> 7;
+              if (srcPrim >= plan.triangles || sourcePrimComponentIds[srcPrim] !== 0) {
+                mappingValid = false;
+                break;
               }
-              if (mappingValid) {
-                certified = Object.freeze({
-                  ranges: plan.ranges,
-                  triangles: plan.triangles,
-                  componentCount: analysis.componentCount,
-                  allConvex: analysis.allConvex,
-                  sourcePrimComponentIds
-                });
-              }
+              sourcePrimComponentIds[srcPrim] = compId;
             }
+            const localTriangles = mappingValid
+              ? new Float32Array(triWords.slice().buffer)
+              : undefined;
+            resolvedStatus = mappingValid
+              ? Object.freeze({
+                  status: "certified",
+                  certificate: Object.freeze({
+                    ranges: plan.ranges,
+                    triangles: plan.triangles,
+                    componentCount: analysis.componentCount,
+                    allConvex: analysis.allConvex,
+                    components: analysis.components,
+                    sourcePrimComponentIds,
+                    localTriangles,
+                    triangleComponentIds
+                  })
+                })
+              : Object.freeze({
+                  status: "invalid-topology",
+                  reason: "duplicate or out-of-range source primitive indices across components"
+                });
           }
           read.unmap();
           if (this.valid && this.leasesValid) {
-            this.packedSolidCertificates.set(key, certified);
+            this.packedSolidCertificates.set(key, resolvedStatus);
           }
         } catch {
           this.packedSolidCertificates.delete(key);
@@ -3043,7 +3086,12 @@ export class GiSceneQuery extends GiGpuOwner {
         }
       }
     );
-    return null;
+    return pendingStatus;
+  }
+
+  packedSolidCertificate(command: GPUCommandContext, source: PackedSolidSource): PackedSolidCertificate | null {
+    const status = this.packedSolidCertificateStatus(command, source);
+    return status.status === "certified" ? status.certificate : null;
   }
 
   encodeInlineCore8ShadowGroup(command: GPUCommandContext, layout: GPUBindGroupLayout, override?: CoreMetaOverrides): GPUBindGroup | null {

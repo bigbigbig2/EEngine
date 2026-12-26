@@ -22,38 +22,45 @@ fn glass_decode_oct(p:u32)->vec3f{
 export const GLASS_SECONDARY_CLASSIFY=PARAMS+/* wgsl */`
 @group(0) @binding(1) var depth:texture_depth_2d;
 @group(0) @binding(2) var<storage,read_write> tiles:array<u32>;
-@group(0) @binding(3) var<storage,read_write> count:atomic<u32>;
+@group(0) @binding(3) var<storage,read_write> count:array<atomic<u32>>;
 @group(0) @binding(4) var reflection_motion:texture_2d<f32>;
 @group(0) @binding(5) var optical_motion:texture_storage_2d<rgba16float,write>;
-var<workgroup> wgAny:atomic<u32>;
+var<workgroup> wgPixels:atomic<u32>;
 @compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local:vec3u,@builtin(local_invocation_index) lid:u32){
- if lid==0u{atomicStore(&wgAny,0u);}workgroupBarrier();
+ if lid==0u{atomicStore(&wgPixels,0u);}workgroupBarrier();
  let p=group.xy*8u+local.xy;
  if all(p<cfg.dims.xy){
   let z=textureLoad(depth,vec2i(p),0);let isGlass=z>0.0&&z<=1.0;
-  if isGlass{atomicOr(&wgAny,1u);}
+  if isGlass{atomicAdd(&wgPixels,1u);}
   var motion=vec4f(0);
   if !isGlass&&cfg.dims.w!=0u {let scale=vec2f(textureDimensions(reflection_motion))/vec2f(cfg.dims.xy);motion=textureLoad(reflection_motion,vec2i((vec2f(p)+0.5)*scale),0);}
   // No fabricated virtual displacement through an as-yet unqualified path.
   if all(p<textureDimensions(optical_motion)){textureStore(optical_motion,vec2i(p),motion);}
  }
  workgroupBarrier();
- if lid==0u&&atomicLoad(&wgAny)!=0u{
-  let slot=atomicAdd(&count,1u);
-  if slot<arrayLength(&tiles){tiles[slot]=(group.y<<16u)|group.x;}
+ if lid==0u{
+  let px=atomicLoad(&wgPixels);
+  if px!=0u{
+   let slot=atomicAdd(&count[0],1u);
+   atomicAdd(&count[1],px);
+   let tileCap=min(cfg.batch.z,arrayLength(&tiles));
+   if slot<tileCap{tiles[slot]=(group.y<<16u)|group.x;}
+   else{atomicAdd(&count[2],px);}
+  }
  }
 }
 `;
 export const GLASS_SECONDARY_ARGS=PARAMS+/* wgsl */`
-@group(0) @binding(1) var<storage,read> count:u32;
+@group(0) @binding(1) var<storage,read> count:array<u32>;
 @group(0) @binding(2) var<storage,read_write> args:array<u32>;
-@group(0) @binding(3) var<storage,read_write> pending:atomic<u32>;
+@group(0) @binding(3) var<storage,read_write> pending:array<atomic<u32>>;
 @compute @workgroup_size(1) fn main(){
- let admitted=min(count,cfg.batch.z);
+ let tileCount=count[0];
+ let admitted=min(tileCount,cfg.batch.z);
  let n=min(admitted-min(admitted,cfg.batch.x),cfg.batch.y)*64u;
  args[0]=(n+31u)/32u;args[1]=1u;args[2]=1u;args[3]=n;
  args[4]=(n+63u)/64u;args[5]=1u;args[6]=1u;args[7]=n;
- if cfg.batch.x==0u&&admitted<count{atomicAdd(&pending,(count-admitted)*64u);}
+ if cfg.batch.x==0u&&count[2]>0u{atomicAdd(&pending[0],count[2]);}
 }
 `;
 const PIXEL=/* wgsl */`
@@ -162,13 +169,17 @@ export const GLASS_SECONDARY_APPLY=PARAMS+/* wgsl */`
 @group(0) @binding(4) var<storage,read> outgoing:array<vec4f>;
 @group(0) @binding(5) var output_hdr:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(6) var opaque_hdr:texture_2d<f32>;
-@group(0) @binding(7) var<storage,read_write> pending:atomic<u32>;
+@group(0) @binding(7) var<storage,read_write> pending:array<atomic<u32>>;
+@group(0) @binding(8) var<uniform> tailArgs:vec4u;
 `+PIXEL+/* wgsl */`
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;if i>=args.w{return;}let p=glass_pixel(i);if any(p>=cfg.dims.xy){return;}
+ let i=id.x;
+ if i==0u&&tailArgs.w>0u{atomicAdd(&pending[2],tailArgs.w);}
+ if i>=args.w{return;}let p=glass_pixel(i);if any(p>=cfg.dims.xy){return;}
  let z=textureLoad(depth,vec2i(p),0);if !(z>0.0&&z<=1.0){return;}
- if i>=arrayLength(&outgoing){atomicAdd(&pending,1u);return;}
- let li=outgoing[i];if li.w!=2.0||!all(li.xyz>=vec3f(0))||!all(li.xyz<=vec3f(3.402823466e38)){atomicAdd(&pending,1u);return;}
+ if i>=arrayLength(&outgoing){atomicAdd(&pending[0],1u);return;}
+ let li=outgoing[i];if li.w!=2.0||!all(li.xyz>=vec3f(0))||!all(li.xyz<=vec3f(3.402823466e38)){atomicAdd(&pending[0],1u);return;}
+ atomicAdd(&pending[1],1u);
  textureStore(output_hdr,vec2i(p),vec4f(li.xyz*cfg.camera.w,textureLoad(opaque_hdr,vec2i(p),0).a));
 }
 `;

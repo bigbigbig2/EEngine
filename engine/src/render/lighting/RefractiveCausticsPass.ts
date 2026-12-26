@@ -48,6 +48,8 @@ export interface CausticsAlphaContinuationTelemetry {
 
 export type RefractiveCausticsOutcome =
   | "encoded"
+  | "encoded-culled"
+  | "demand-culled"
   | "no-demand"
   | "known-zero"
   | "pending-dependency"
@@ -56,9 +58,19 @@ export type RefractiveCausticsOutcome =
 export interface RefractiveCausticsEncodeResult {
   readonly encoded: boolean;
   readonly outcome: RefractiveCausticsOutcome;
-  readonly qualification: "exact-complete" | "no-demand" | "known-zero" | "pending" | "unsupported";
+  readonly qualification:
+    | "exact-complete"
+    | "no-demand"
+    | "known-zero"
+    | "provisional-approx"
+    | "pending"
+    | "unsupported";
   readonly emitterCount: number;
   readonly casterCount: number;
+  readonly totalCasterCount: number;
+  readonly rangeCulledCasterCount: number;
+  readonly thresholdCulledEmitterCount: number;
+  readonly capTruncatedEmitterCount: number;
   readonly reason: string | null;
 }
 
@@ -97,6 +109,9 @@ export interface RefractiveCausticsEncodeInput {
   readonly hasMaskedMaterials?: boolean;
   readonly gridDim?: number;
   readonly revertSingleUnionGrid?: boolean;
+  readonly disableDemandCulling?: boolean;
+  readonly preCulledCasterCount?: number;
+  readonly preCulledEmitterCount?: number;
 }
 
 interface CausticsPipelines {
@@ -601,13 +616,22 @@ export class RefractiveCausticsPass {
   }
 
   encodeDetailed(input: RefractiveCausticsEncodeInput): RefractiveCausticsEncodeResult {
+    const preCulledCasters = Math.max(0, input.preCulledCasterCount ?? 0);
+    const preCulledEmitters = Math.max(0, input.preCulledEmitterCount ?? 0);
+    const disableDemandCulling = input.disableDemandCulling === true;
     const finish = (
       encoded: boolean,
       outcome: RefractiveCausticsOutcome,
       qualification: RefractiveCausticsEncodeResult["qualification"],
       casterCount: number,
       emitterCount: number,
-      reason: string | null
+      reason: string | null,
+      counts?: {
+        readonly totalCasterCount?: number;
+        readonly rangeCulledCasterCount?: number;
+        readonly thresholdCulledEmitterCount?: number;
+        readonly capTruncatedEmitterCount?: number;
+      }
     ): RefractiveCausticsEncodeResult => {
       const result = Object.freeze({
         encoded,
@@ -615,6 +639,10 @@ export class RefractiveCausticsPass {
         qualification,
         emitterCount,
         casterCount,
+        totalCasterCount: counts?.totalCasterCount ?? casterCount + preCulledCasters,
+        rangeCulledCasterCount: counts?.rangeCulledCasterCount ?? preCulledCasters,
+        thresholdCulledEmitterCount: counts?.thresholdCulledEmitterCount ?? preCulledEmitters,
+        capTruncatedEmitterCount: counts?.capTruncatedEmitterCount ?? 0,
         reason
       });
       this.lastEncodeResultValue = result;
@@ -679,38 +707,150 @@ export class RefractiveCausticsPass {
         ? [input.casterBounds]
         : []
       : mergeOverlappingCasterBounds(rawCasters, 0.04);
-    const camPos = input.cameraPosition;
-    const casters =
-      !input.revertSingleUnionGrid && camPos !== undefined
-        ? mergedCasters.filter((c) => {
-            const cx = 0.5 * (c.min[0] + c.max[0]);
-            const cy = 0.5 * (c.min[1] + c.max[1]);
-            const cz = 0.5 * (c.min[2] + c.max[2]);
-            return Math.hypot(cx - camPos[0], cy - camPos[1], cz - camPos[2]) <= 22.0;
-          })
-        : mergedCasters;
-    if (casters.length === 0) {
+    const totalCasterCount = mergedCasters.length + preCulledCasters;
+    if (totalCasterCount === 0) {
       return finish(
         false,
         "no-demand",
         "no-demand",
         0,
         0,
-        "no refractive caustic casters within active range"
+        "no active refractive caustic casters",
+        {
+          totalCasterCount: 0,
+          rangeCulledCasterCount: 0,
+          thresholdCulledEmitterCount: 0,
+          capTruncatedEmitterCount: 0
+        }
       );
     }
 
     const sunPeak = Math.max(input.sunIrradiance[0], input.sunIrradiance[1], input.sunIrradiance[2]);
-    const hasSun = input.sunActive !== false && sunPeak > 1e-4;
+    const sunPhysicallyPositive = input.sunActive !== false && sunPeak > 0;
+    const hasSun = disableDemandCulling
+      ? sunPhysicallyPositive
+      : input.sunActive !== false && sunPeak > 1e-4;
     const punctual = input.punctualLights ?? [];
-    if (!hasSun && punctual.length === 0) {
+    const hasPositivePunctual = punctual.some(
+      (light) => Math.max(light.colorIntensity[0], light.colorIntensity[1], light.colorIntensity[2]) > 0
+    );
+    const casterHasPhysicalLightSupport = (box: RefractiveCasterWorldBounds): boolean => {
+      if (sunPhysicallyPositive || preCulledEmitters > 0) {
+        return true;
+      }
+      const cx = 0.5 * (box.min[0] + box.max[0]);
+      const cy = 0.5 * (box.min[1] + box.max[1]);
+      const cz = 0.5 * (box.min[2] + box.max[2]);
+      const halfDiag =
+        0.5 *
+        Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]);
+      for (const light of punctual) {
+        const peakI = Math.max(light.colorIntensity[0], light.colorIntensity[1], light.colorIntensity[2]);
+        if (!(peakI > 0)) {
+          continue;
+        }
+        const dx = cx - light.position[0];
+        const dy = cy - light.position[1];
+        const dz = cz - light.position[2];
+        const distCenter = Math.hypot(dx, dy, dz);
+        if (distCenter - halfDiag > light.range) {
+          continue;
+        }
+        if (light.isSpot && distCenter > 1e-6) {
+          const basis = buildLightBasis([dx / distCenter, dy / distCenter, dz / distCenter]);
+          const spotLen = Math.max(
+            Math.hypot(light.direction[0], light.direction[1], light.direction[2]),
+            1e-6
+          );
+          const sx = light.direction[0] / spotLen;
+          const sy = light.direction[1] / spotLen;
+          const sz = light.direction[2] / spotLen;
+          const cosCenter = basis.dir[0] * sx + basis.dir[1] * sy + basis.dir[2] * sz;
+          const sinHalfSubtend = Math.min(0.98, halfDiag / Math.max(distCenter, 1e-3));
+          const maxCosPossible = Math.cos(
+            Math.max(0, Math.acos(Math.min(Math.max(cosCenter, -1), 1)) - Math.asin(sinHalfSubtend))
+          );
+          if (maxCosPossible < light.cosOuter) {
+            continue;
+          }
+        }
+        return true;
+      }
+      return false;
+    };
+
+    const camPos = input.cameraPosition;
+    const casters: RefractiveCasterWorldBounds[] = [];
+    let culledIlluminatedCasterCount =
+      preCulledCasters > 0 && (sunPhysicallyPositive || hasPositivePunctual || preCulledEmitters > 0)
+        ? preCulledCasters
+        : 0;
+    let rangeCulledCasterCount = preCulledCasters;
+    for (const box of mergedCasters) {
+      if (!input.revertSingleUnionGrid && !disableDemandCulling && camPos !== undefined) {
+        const cx = 0.5 * (box.min[0] + box.max[0]);
+        const cy = 0.5 * (box.min[1] + box.max[1]);
+        const cz = 0.5 * (box.min[2] + box.max[2]);
+        if (Math.hypot(cx - camPos[0], cy - camPos[1], cz - camPos[2]) > 22.0) {
+          rangeCulledCasterCount++;
+          if (casterHasPhysicalLightSupport(box)) {
+            culledIlluminatedCasterCount++;
+          }
+          continue;
+        }
+      }
+      casters.push(box);
+    }
+
+    let thresholdCulledEmitterCount = preCulledEmitters;
+    let capTruncatedEmitterCount = 0;
+    if (sunPhysicallyPositive && !hasSun && casters.length > 0) {
+      thresholdCulledEmitterCount += casters.length;
+    }
+
+    if (casters.length === 0) {
+      const counts = {
+        totalCasterCount,
+        rangeCulledCasterCount,
+        thresholdCulledEmitterCount,
+        capTruncatedEmitterCount
+      };
+      if (culledIlluminatedCasterCount > 0 || thresholdCulledEmitterCount > 0) {
+        return finish(
+          false,
+          "demand-culled",
+          "provisional-approx",
+          0,
+          0,
+          "physically illuminated refractive caustic casters culled by camera distance heuristic",
+          counts
+        );
+      }
+      return finish(
+        false,
+        "known-zero",
+        "known-zero",
+        0,
+        0,
+        "no active solar or punctual illumination for refractive casters",
+        counts
+      );
+    }
+
+    if (!sunPhysicallyPositive && !hasPositivePunctual && preCulledEmitters === 0) {
       return finish(
         false,
         "known-zero",
         "known-zero",
         casters.length,
         0,
-        "no active solar or punctual illumination for refractive casters"
+        "no active solar or punctual illumination for refractive casters",
+        {
+          totalCasterCount,
+          rangeCulledCasterCount,
+          thresholdCulledEmitterCount,
+          capTruncatedEmitterCount
+        }
       );
     }
 
@@ -729,7 +869,8 @@ export class RefractiveCausticsPass {
       const basis = buildLightBasis(sunToScene);
       for (const box of casters) {
         if (emitters.length >= REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
-          break;
+          capTruncatedEmitterCount++;
+          continue;
         }
         let uMin = Infinity;
         let uMax = -Infinity;
@@ -794,16 +935,13 @@ export class RefractiveCausticsPass {
       }
     }
 
-    if (!input.revertSingleUnionGrid && punctual.length > 0 && emitters.length < REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
+    if (!input.revertSingleUnionGrid && punctual.length > 0) {
       for (const light of punctual) {
         const peakI = Math.max(light.colorIntensity[0], light.colorIntensity[1], light.colorIntensity[2]);
-        if (peakI <= 1e-3) {
+        if (!(peakI > 0)) {
           continue;
         }
         for (const box of casters) {
-          if (emitters.length >= REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
-            break;
-          }
           const cx = 0.5 * (box.min[0] + box.max[0]);
           const cy = 0.5 * (box.min[1] + box.max[1]);
           const cz = 0.5 * (box.min[2] + box.max[2]);
@@ -814,11 +952,11 @@ export class RefractiveCausticsPass {
           const halfDiag =
             0.5 *
             Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]);
-          if (
-            distCenter - halfDiag > light.range ||
-            distCenter <= halfDiag + 0.04 ||
-            peakI / Math.max(distCenter * distCenter, 0.04) < 0.35
-          ) {
+          if (distCenter - halfDiag > light.range) {
+            continue;
+          }
+          if (distCenter <= halfDiag + 0.04) {
+            thresholdCulledEmitterCount++;
             continue;
           }
           const basis = buildLightBasis([dx / distCenter, dy / distCenter, dz / distCenter]);
@@ -838,6 +976,13 @@ export class RefractiveCausticsPass {
             if (maxCosPossible < light.cosOuter) {
               continue;
             }
+          }
+          if (
+            !disableDemandCulling &&
+            (peakI <= 1e-3 || peakI / Math.max(distCenter * distCenter, 0.04) < 0.35)
+          ) {
+            thresholdCulledEmitterCount++;
+            continue;
           }
 
           let tuMin = Infinity;
@@ -866,6 +1011,11 @@ export class RefractiveCausticsPass {
             }
           }
           if (!validProj) {
+            thresholdCulledEmitterCount++;
+            continue;
+          }
+          if (emitters.length >= REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
+            capTruncatedEmitterCount++;
             continue;
           }
           const tanPad = 0.025;
@@ -939,14 +1089,37 @@ export class RefractiveCausticsPass {
       }
     }
 
+    const cullingCounts = {
+      totalCasterCount,
+      rangeCulledCasterCount,
+      thresholdCulledEmitterCount,
+      capTruncatedEmitterCount
+    };
+    const anyHeuristicDrop =
+      culledIlluminatedCasterCount > 0 ||
+      thresholdCulledEmitterCount > 0 ||
+      capTruncatedEmitterCount > 0;
+
     if (emitters.length === 0) {
+      if (anyHeuristicDrop) {
+        return finish(
+          false,
+          "demand-culled",
+          "provisional-approx",
+          casters.length,
+          0,
+          "positive-support caustic emitters culled by irradiance or projection heuristic",
+          cullingCounts
+        );
+      }
       return finish(
         false,
         "known-zero",
         "known-zero",
         casters.length,
         0,
-        "no illuminated caster-emitter pairs within physical support"
+        "no illuminated caster-emitter pairs within physical support",
+        cullingCounts
       );
     }
 
@@ -962,7 +1135,8 @@ export class RefractiveCausticsPass {
         "pending",
         casters.length,
         emitters.length,
-        "inline Core8 shadow bind group unavailable for caustics"
+        "inline Core8 shadow bind group unavailable for caustics",
+        cullingCounts
       );
     }
 
@@ -1031,7 +1205,8 @@ export class RefractiveCausticsPass {
         "pending",
         casters.length,
         emitters.length,
-        "masked alpha continuation pending for caustics"
+        "masked alpha continuation pending for caustics",
+        cullingCounts
       );
     }
     if (alphaResult !== null) {
@@ -1095,7 +1270,18 @@ export class RefractiveCausticsPass {
     resolvePass.dispatchWorkgroupsIndirect(indirectBuf, 0);
     resolvePass.end();
 
-    return finish(true, "encoded", "exact-complete", casters.length, emitters.length, null);
+    if (anyHeuristicDrop) {
+      return finish(
+        true,
+        "encoded-culled",
+        "provisional-approx",
+        casters.length,
+        emitters.length,
+        "subset of physically illuminated caustic casters or emitters culled by demand budget",
+        cullingCounts
+      );
+    }
+    return finish(true, "encoded", "exact-complete", casters.length, emitters.length, null, cullingCounts);
   }
 
   destroy(): void {

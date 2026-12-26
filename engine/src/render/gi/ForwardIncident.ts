@@ -8,6 +8,8 @@ import {
   SECONDARY_SAMPLE_QUALIFICATION,
   SECONDARY_TASK_STATE,
   SecondaryTransport,
+  acquireResourceQuoteGroup,
+  qualificationForSecondaryTaskState,
   verifySecondaryRequestClosure,
   type SecondaryDomainTaskReceipt,
   type SecondarySampleQualification,
@@ -96,14 +98,21 @@ function linearSize(device:GPUDevice,n:number):[number,number]{
  return [w,h];
 }
 interface Admission {capacity:number;batch:number;arenaBytes:number;totalBytes:number}
+type AdmissionOutcome =
+  | { readonly plan: Admission; readonly failure: null }
+  | { readonly plan: null; readonly failure: "invalid" | "unsupported-capability" | "pending-budget" };
 /** Capacity derives from actual current device limits, accounted global budget
  * and actual requested receiver domain. A smaller scratch batch only adds
  * waves, never truncates the actual receiver record domain. */
-function admission(graphics:GraphicsContext,w:number,h:number,requested:number,indirectEnabled:boolean):Admission|null{
+function admission(graphics:GraphicsContext,w:number,h:number,requested:number,indirectEnabled:boolean):AdmissionOutcome{
  const device=graphics.device,limit=Math.min(device.limits.maxBufferSize,device.limits.maxStorageBufferBindingSize);
- if(!Number.isSafeInteger(w)||w<=0||!Number.isSafeInteger(h)||h<=0||!Number.isSafeInteger(requested)||requested<=0)return null;
+ if(!Number.isSafeInteger(w)||w<=0||!Number.isSafeInteger(h)||h<=0||!Number.isSafeInteger(requested)||requested<=0){
+   return {plan:null,failure:"invalid"};
+ }
  const pixels=w*h,base=giForwardRecordBase(w,h)*4;
- if(!Number.isSafeInteger(base)||base>=limit||pixels+2>device.limits.maxTextureDimension2D**2)return null;
+ if(!Number.isSafeInteger(base)||base>=limit||pixels+2>device.limits.maxTextureDimension2D**2){
+   return {plan:null,failure:"unsupported-capability"};
+ }
  const remaining = graphics.vram_governor.transportAvailableBytes;
  const fixed=base+16*linearSize(device,pixels+2).reduce((a,b)=>a*b,1)+2048;
  // arena + records texture + six results, 16-byte rgba texels.
@@ -113,12 +122,14 @@ function admission(graphics:GraphicsContext,w:number,h:number,requested:number,i
  // Derive batch and cap jointly: reserve at least one real batch even at
  // budget pressure. Batch can grow up to the existing material owner bound.
  const maxBatch=Math.min(MAX_MATERIAL_BATCH,Math.floor(limit/(GI_SCENE_HIT_BYTES*(indirectEnabled?2:1))),device.limits.maxComputeWorkgroupsPerDimension*32);
- if(cap<1||maxBatch<1)return null;
+ if(cap<1||maxBatch<1){
+   return {plan:null,failure:"unsupported-capability"};
+ }
  let batch=Math.min(cap,maxBatch);
  if (fixed + cap * perReceiver + batch * scratchBytes > remaining) {
    // Preserve actual receiver capacity preferentially, bounded scratch.
    cap=Math.min(cap,Math.max(0,Math.floor((remaining-fixed-scratchBytes)/perReceiver)));
-   if(cap<1)return null;
+   if(cap<1)return {plan:null,failure:"pending-budget"};
    batch=Math.min(cap,maxBatch,Math.floor((remaining-fixed-cap*perReceiver)/scratchBytes));
    // Avoid allocating pathological 1-record waves when the admitted arena itself
    // cannot be serviced efficiently: rebalance actual memory budget.
@@ -128,7 +139,7 @@ function admission(graphics:GraphicsContext,w:number,h:number,requested:number,i
      batch=Math.min(cap,maxBatch,Math.floor((remaining-fixed-cap*perReceiver)/scratchBytes));
    }
  }
- if(cap<1||batch<1)return null;
+ if(cap<1||batch<1)return {plan:null,failure:"pending-budget"};
  const arenaBytes=base+cap*GI_FORWARD_RECORD_BYTES;
  // Texture storage rounds the last row up to a complete linearSize width.
  const texels = (count: number) => {
@@ -137,8 +148,8 @@ function admission(graphics:GraphicsContext,w:number,h:number,requested:number,i
  };
  const totalBytes = arenaBytes + fixed - base + 16 * (texels(cap) + texels(cap * GI_FORWARD_RESULT_TEXELS)) +
    batch * scratchBytes;
- if (totalBytes > remaining) return null;
- return {capacity:cap,batch,arenaBytes,totalBytes};
+ if (totalBytes > remaining) return {plan:null,failure:"pending-budget"};
+ return {plan:{capacity:cap,batch,arenaBytes,totalBytes},failure:null};
 }
 class ForwardIncidentStorage extends GiGpuOwner{
  readonly arena:GPUBuffer;
@@ -254,27 +265,108 @@ export class ForwardIncident {
   * are never read. Producer stores counter/heads/records in this one arena. */
  beginFrame(command:GPUCommandContext,width:number,height:number,frameIndex:number,recordCapacity:number,directQualified=false,indirectEnabled=true,visibilityEnabled=true):ForwardIncidentFrame|null{
    if(this.closed||command.closed||command.device!==this.graphics.device)return null;
+   const requestedUpper = Math.max(1, Math.min(MAX_MATERIAL_BATCH, width * height));
+   const recordBeginFailure = (taskState: SecondaryTaskState, reason: string): null => {
+     const sampleQualification = qualificationForSecondaryTaskState(taskState);
+     this.transport.recordDomainTaskReceipt(command, {
+       domain: "forward-incident",
+       commandId: command.id,
+       taskState,
+       sampleQualification,
+       requestedCount: requestedUpper,
+       cpuEncodedCount: 0,
+       admittedCount: 0,
+       gpuWorkState: "not-encoded",
+       gpuActualWorkCount: null,
+       gpuCompletedCount: null,
+       gpuPendingCount: null,
+       gpuContinuationCount: null,
+       encodedWaves: 0,
+       reason,
+       closure: verifySecondaryRequestClosure({
+         requested: requestedUpper,
+         exactComplete: 0,
+         knownZero: 0,
+         rrTerminated: 0,
+         qualifiedApprox: 0,
+         partial: 0,
+         cpuEncodedUnverified: 0,
+         waitDependency: taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY ? requestedUpper : 0,
+         waitBudget: taskState === SECONDARY_TASK_STATE.WAIT_BUDGET ? requestedUpper : 0,
+         inCommandContinuation: 0,
+         queuedReplay: 0,
+         unsupported: taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ? requestedUpper : 0,
+         invalid: taskState === SECONDARY_TASK_STATE.INVALID_INPUT ? requestedUpper : 0,
+         cancelledStale: taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? requestedUpper : 0
+       })
+     });
+     return null;
+   };
    const prepared=preparePipelines(this.graphics.device);
-   if(prepared.ready===null)return null;
+   if(prepared.ready===null){
+     return recordBeginFailure(SECONDARY_TASK_STATE.WAIT_DEPENDENCY, "forward incident compute pipelines compiling");
+   }
    let state=this.state;
    const sizeKey=width+"/"+height;
    if(this.observedSize!==sizeKey){this.observedSize=sizeKey;this.observedTarget=0;this.observedCount=0;this.lastAdmission=null;}
    const target=Math.min(recordCapacity,Math.max(Math.min(MAX_MATERIAL_BATCH,width*height),this.observedTarget));
    const compatible=!!state&&state.valid&&state.width===width&&state.height===height&&state.indirectEnabled===indirectEnabled;
-   if(!compatible){if(state){void state.retire();this.state=null;state=null;}this.lastAdmission=null;}
+   if(!compatible){if(state){this.transport.trackExternalRetirement(state.retire());this.state=null;state=null;}this.lastAdmission=null;}
+   let beginFailureKind: "invalid" | "unsupported-capability" | "pending-budget" = "pending-budget";
    if(!state||state.layout.capacity<target){
+     this.graphics.vram_governor.reclaimForAdmission(0);
      const remaining = this.graphics.vram_governor.transportAvailableBytes;
      const key=sizeKey+"/"+indirectEnabled+"/"+target;
      if(!this.lastAdmission||this.lastAdmission.key!==key||remaining>this.lastAdmission.remaining){
        this.lastAdmission={key,remaining};
-       const plan=admission(this.graphics,width,height,target,indirectEnabled);
+       const outcome=admission(this.graphics,width,height,target,indirectEnabled);
+       if (outcome.failure !== null) {
+         beginFailureKind = outcome.failure;
+       }
+       const plan = outcome.plan;
        if(plan&&(!state||plan.capacity>state.layout.capacity)){
-         const replacement=new ForwardIncidentStorage(this.graphics,width,height,plan,target,indirectEnabled);
-         this.state=replacement;if(state)void state.retire();state=replacement;
+         const { evaluation, reservation } = acquireResourceQuoteGroup(this.graphics.vram_governor, {
+           items: [
+             {
+               ownerKey: "forward-incident",
+               bytes: plan.totalBytes,
+               overlappingIncumbentBytes: state?.valid ? state.byteLength : 0
+             }
+           ]
+         });
+         if (evaluation.status === "ready" && reservation !== null) {
+           try {
+             const replacement = new ForwardIncidentStorage(this.graphics, width, height, plan, target, indirectEnabled);
+             reservation.commitSync("forward-incident", plan.totalBytes);
+             this.state = replacement;
+             if (state) {
+               this.transport.trackExternalRetirement(state.retire());
+             }
+             state = replacement;
+           } finally {
+             reservation.releaseAll();
+           }
+         } else if (evaluation.status === "unsupported-capability") {
+           beginFailureKind = "unsupported-capability";
+         }
        }
      }
    }
-   if(!state)return null;
+   if(!state){
+     const failureTaskState =
+       beginFailureKind === "invalid"
+         ? SECONDARY_TASK_STATE.INVALID_INPUT
+         : beginFailureKind === "unsupported-capability"
+           ? SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY
+           : SECONDARY_TASK_STATE.WAIT_BUDGET;
+     const failureReason =
+       beginFailureKind === "invalid"
+         ? "forward incident storage dimensions or requested capacity invalid"
+         : beginFailureKind === "unsupported-capability"
+           ? "forward incident storage exceeds device capability limits"
+           : "forward incident storage waiting on VRAM budget";
+     return recordBeginFailure(failureTaskState, failureReason);
+   }
    state.observe(command);
    const headerBytes=giForwardRecordBase(width,height)*4;
    command.clearBuffer(state.arena,0,headerBytes);
@@ -297,6 +389,15 @@ export class ForwardIncident {
      encodedWaves = 0
    ): ForwardIncidentEncoding => {
      const requestedCount = Math.max(frame.capacity, this.observedCount);
+     const isKnownZero =
+       taskState === SECONDARY_TASK_STATE.COMPLETE &&
+       sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO;
+     const cpuEncodedCount =
+       taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+       taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+       (taskState === SECONDARY_TASK_STATE.COMPLETE && !isKnownZero)
+         ? admittedCount
+         : 0;
      const unAdmitted = Math.max(0, requestedCount - admittedCount);
      const closure =
        requestedCount > 0
@@ -307,17 +408,15 @@ export class ForwardIncident {
                sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
                  ? admittedCount
                  : 0,
-             knownZero:
-               taskState === SECONDARY_TASK_STATE.COMPLETE &&
-               sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
-                 ? requestedCount
-                 : 0,
+             knownZero: isKnownZero ? requestedCount : 0,
              rrTerminated: 0,
              qualifiedApprox: 0,
              partial:
                taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && admittedCount > 0
                  ? admittedCount
                  : 0,
+             cpuEncodedUnverified:
+               taskState === SECONDARY_TASK_STATE.CPU_ENCODED ? cpuEncodedCount : 0,
              waitDependency:
                taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
                  ? (admittedCount > 0 ? unAdmitted : requestedCount)
@@ -326,8 +425,9 @@ export class ForwardIncident {
                taskState === SECONDARY_TASK_STATE.WAIT_BUDGET
                  ? requestedCount
                  : (taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+                     taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
                      taskState === SECONDARY_TASK_STATE.COMPLETE) &&
-                     sampleQualification !== SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                     !isKnownZero
                    ? unAdmitted
                    : 0,
              inCommandContinuation:
@@ -345,7 +445,17 @@ export class ForwardIncident {
        taskState,
        sampleQualification,
        requestedCount,
+       cpuEncodedCount,
        admittedCount,
+       gpuWorkState: isKnownZero
+         ? "known-zero"
+         : cpuEncodedCount > 0
+           ? "gpu-indirect-unread"
+           : "not-encoded",
+       gpuActualWorkCount: isKnownZero ? 0 : null,
+       gpuCompletedCount: isKnownZero ? 0 : null,
+       gpuPendingCount: isKnownZero ? 0 : null,
+       gpuContinuationCount: isKnownZero ? 0 : null,
        encodedWaves,
        reason,
        closure
@@ -444,7 +554,7 @@ export class ForwardIncident {
        clear.setBindGroup(0,device.createBindGroup({layout:p.clearMaterial.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:scratch.legacy}},{binding:1,resource:{buffer:state.args,size:16}}]}));clear.dispatchWorkgroupsIndirect(state.args,0);clear.end();}
      materials.encode(command,scratch.hits,scratch.legacy,false,feedback,count,undefined,state.args,0,326,"Forward actual initial hit",undefined,0,0,state.args,32,height,useExact?scratch.exactMaterials:undefined);
      if(useExact){
-       const solved=this.transport.encode(command,{domain:"forward-incident",primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
+       const solved=this.transport.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
          primaryLegacyStatus:{buffer:scratch.legacy,offset:0,size:count*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:state.args,count,query,materials,worldQuery:world,lights:input.lights,lightGrid,...(input.sourceEnvironment??{physical,authoredEnvironment:gi.input.authoredEnvironment}),
          cache,visibilityEnabled:frame.visibilityEnabled,feedback,frameIndex:frame.frameIndex,referenceCamera:input.referenceCamera,fog:input.fog,mediumEnabled:input.mediumEnabled,
          applyPrimaryMedium:true,mediumBounds:input.mediumBounds,gateActualCountClear:actualClear,diagnosticFirst:input.diagnosticSecondary},scratch);
@@ -471,11 +581,20 @@ export class ForwardIncident {
        const out=command.beginComputePass({label:"Forward retained exact terminal source path"},326);out.setPipeline(plain);out.setBindGroup(0,plainGroups.material);out.setBindGroup(1,plainGroups.cache);out.setBindGroup(2,plainGroups.env);if(plainGroups.source)out.setBindGroup(3,plainGroups.source);out.dispatchWorkgroupsIndirect(state.args,0);out.end();
      }
    }
+   const resolvedState: SecondaryTaskState =
+     blockedReason === null
+       ? SECONDARY_TASK_STATE.CPU_ENCODED
+       : finalState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+           finalState === SECONDARY_TASK_STATE.COMPLETE ||
+           finalState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+           finalState === SECONDARY_TASK_STATE.RUNNABLE
+         ? SECONDARY_TASK_STATE.WAIT_DEPENDENCY
+         : finalState;
    return recordForwardReceipt(
      true,
      true,
-     blockedReason === null ? finalState : SECONDARY_TASK_STATE.WAIT_DEPENDENCY,
-     blockedReason === null ? SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE : SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+     resolvedState,
+     qualificationForSecondaryTaskState(resolvedState),
      blockedReason,
      admittedTotal,
      encodedWavesTotal
@@ -550,8 +669,23 @@ export class ForwardIncident {
          try{
            await staging.mapAsync(GPUMapMode.READ);
            const w=new Uint32Array(staging.getMappedRange());
-           const ok=w[1]===0&&w[0]!<=frame.capacity&&w[2]===frame.width&&w[3]===frame.height&&w[4]===frame.capacity&&w[6]===frame.frameIndex&&w[7]===w[0];
-           staging.unmap();resolve(ok);
+           const count = w[0]!;
+           const dropped = w[1]!;
+           const completed = w[7]!;
+           const ok=dropped===0&&count<=frame.capacity&&w[2]===frame.width&&w[3]===frame.height&&w[4]===frame.capacity&&w[6]===frame.frameIndex&&completed===count;
+           staging.unmap();
+           this.transport.resolveDomainGpuQualification(command, "forward-incident", ok, {
+             gpuActualWorkCount: count + dropped,
+             gpuCompletedCount: completed,
+             gpuPendingCount: dropped + Math.max(0, count - completed),
+             gpuContinuationCount: 0,
+             terminalQualification:
+               count + dropped === 0
+                 ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                 : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE,
+             reason: ok ? null : "forward incident GPU receiver chain incomplete or overflowed"
+           });
+           resolve(ok);
          }catch{resolve(false);}finally{staging.destroy();}
        },()=>{staging.destroy();resolve(false);});},
        aborted:()=>{staging.destroy();resolve(false);},
@@ -561,7 +695,9 @@ export class ForwardIncident {
  }
  retire():void{
    if(this.closed)return;this.closed=true;
-   void this.state?.retire();this.state=null;void this.pending?.retire();this.pending=null;if(this.ownsTransport)this.transport.retire();
+   this.transport.trackExternalRetirement(this.state?.retire());this.state=null;
+   this.transport.trackExternalRetirement(this.pending?.retire());this.pending=null;
+   if(this.ownsTransport)this.transport.retire();
  }
 }
 

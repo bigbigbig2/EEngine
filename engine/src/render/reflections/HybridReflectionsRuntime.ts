@@ -1,7 +1,9 @@
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
+import type { GpuVramSliceLease } from "../../gpu/GpuVramGovernor.js";
 import {
   SECONDARY_SAMPLE_QUALIFICATION,
   SECONDARY_TASK_STATE,
+  qualificationForSecondaryTaskState,
   verifySecondaryRequestClosure,
   type SecondaryAdmissionStatus,
   type SecondaryMediumBounds,
@@ -1654,6 +1656,12 @@ export class HybridReflectionsRuntime {
 
   private reservedSharedProfile="";
   private reservedSharedSize=REFL_HITLIGHT_CHUNK_SIZE;
+  private heldViewReservation: GpuVramSliceLease | null = null;
+  cancelHeldViewReservation(): number {
+    const refunded = this.heldViewReservation?.cancel() ?? 0;
+    this.heldViewReservation = null;
+    return refunded;
+  }
   budgetRecoveryTasks(): readonly Promise<unknown>[] {
     return [...this.retiringFences];
   }
@@ -1764,7 +1772,12 @@ export class HybridReflectionsRuntime {
         }
         continue;
       }
-      const viewAdmission = owner.evaluateReflectionViewAdmission(charge, Boolean(active) && !same);
+      const heldBytes = this.heldViewReservation?.remainingBytes ?? 0;
+      const viewAdmission = owner.evaluateReflectionViewAdmission(
+        charge,
+        Boolean(active) && !same,
+        heldBytes
+      );
       if (viewAdmission.status !== "ready") {
         if (viewAdmission.status === "pending-budget") {
           sawBudgetWait = true;
@@ -1784,6 +1797,7 @@ export class HybridReflectionsRuntime {
       if (!owner.canAdmitReflectionIsoGrowth(world, materials, medium, requiresLocal, oldCount, newCount, recovered)) {
         continue;
       }
+      let nextLease = null as GpuVramSliceLease | null;
       const result = owner.reserveReflectionChunk(
         world,
         materials,
@@ -1791,25 +1805,41 @@ export class HybridReflectionsRuntime {
         requiresLocal,
         newCount,
         charge,
-        mediumBounds
+        mediumBounds,
+        {
+          callerHeldViewBytes: heldBytes,
+          onHoldViewLease: (lease) => {
+            nextLease = lease;
+          }
+        }
       );
       if (result === "unsupported-capability") {
+        nextLease?.cancel();
         continue;
       }
       if (result === "pending-budget") {
+        nextLease?.cancel();
         sawBudgetWait = true;
         continue;
       }
       if (result === "invalid") {
+        nextLease?.cancel();
+        this.cancelHeldViewReservation();
         return "invalid";
       }
       // Pending preparation is not an admitted current scratch size. Keep
       // the last ready reservation until all actual owners have settled.
       if (result === "ready") {
+        this.cancelHeldViewReservation();
+        this.heldViewReservation = nextLease;
         this.reservedSharedSize = size;
+      } else {
+        nextLease?.cancel();
+        this.cancelHeldViewReservation();
       }
       return result;
     }
+    this.cancelHeldViewReservation();
     return sawBudgetWait ? "pending-budget" : "unsupported-capability";
   }
   get reservedReflectionChunkSize():number{return this.reservedSharedSize;}
@@ -1889,8 +1919,9 @@ export class HybridReflectionsRuntime {
           const c=plan(size);
           const debug=(input.diagnostic?4*c.workPixels:0)+(input.capture?8*c.workPixels:0);
           const newCharge=c.activeBytes-SSSR_NOISE_BYTES-debug;
+          const heldBytes = this.heldViewReservation?.remainingBytes ?? 0;
           if(SSSR_NOISE_BYTES+(active?.charge??0)+newCharge+debug+this.retiredBytes>this.memory.ownerMaxBytes||
-             !context.owner.canAdmitReflectionViewBytes(c.activeBytes-SSSR_NOISE_BYTES,active!==null))continue;
+             !context.owner.canAdmitReflectionViewBytes(c.activeBytes-SSSR_NOISE_BYTES,active!==null,heldBytes))continue;
           capacity=c;break;
         }catch(error){if(!(error instanceof RangeError))throw error;}
       }
@@ -1920,14 +1951,20 @@ export class HybridReflectionsRuntime {
         throw new RangeError("Hybrid Reflections owner cannot hold active and candidate worksets");
       }
       if (withoutRetired + this.retiredBytes > this.memory.ownerMaxBytes) {
+        this.cancelHeldViewReservation();
         return false;
       }
       set = this.allocate(capacity);
+      this.heldViewReservation?.commit(charge);
+      this.cancelHeldViewReservation();
     } else if (this.reservedBytes + debugBytes > this.memory.ownerMaxBytes) {
+      this.cancelHeldViewReservation();
       if (this.reservedBytes - this.retiredBytes + debugBytes > this.memory.ownerMaxBytes) {
         throw new RangeError("Hybrid Reflections diagnostic consumer exceeds owner memory ceiling");
       }
       return false;
+    } else {
+      this.cancelHeldViewReservation();
     }
     const historyWorldQuery=input.worldQuery?.shadowQuery ?? input.gi?.worldFallback?.shadowQuery ?? null;
     const historyWorldEpochs=historyWorldQuery ? `${historyWorldQuery.addressEpoch}|${historyWorldQuery.shadowOpticsEpoch}|${historyWorldQuery.shadowOmmEpoch}`:"";
@@ -2931,7 +2968,6 @@ export class HybridReflectionsRuntime {
         const receiptPass=beginNativeComputePass(encoder,400,{label:"Refl/actual compact primary query receipt"});
         receiptPass.setPipeline(this.rrSnapshot!);receiptPass.setBindGroup(0,rrSnapshotGroup!);receiptPass.dispatchWorkgroupsIndirect(set.rrPrimaryArgs!,0);receiptPass.end();
           let result=context.owner.encode(cmd,{
-            domain:"reflection",
             primaryRays:set.rrPrimaryRays!,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryOrigins:sharedPrimary!.primaryOrigins,
             primaryLegacyStatus:{buffer:sharedPrimary!.legacy,size:actualChunkCap*GI_SCENE_MATERIAL_BYTES},
             count:actualChunkCap,primaryArgs:set.rrPrimaryArgs!,query:shadowQuery!,materials:materials!,worldQuery:context.worldQuery,
@@ -2981,13 +3017,9 @@ export class HybridReflectionsRuntime {
       const reflTaskState: SecondaryTaskState =
         totalUnresolvedChunks > 0 || totalColdSkippedChunks > 0
           ? SECONDARY_TASK_STATE.WAIT_DEPENDENCY
-          : carry && lastQueue
-            ? SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
-            : SECONDARY_TASK_STATE.COMPLETE;
+          : SECONDARY_TASK_STATE.CPU_ENCODED;
       const reflSampleQualification: SecondarySampleQualification =
-        totalUnresolvedChunks > 0 || totalColdSkippedChunks > 0
-          ? SECONDARY_SAMPLE_QUALIFICATION.PARTIAL
-          : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE;
+        qualificationForSecondaryTaskState(reflTaskState);
       const receipt = Object.freeze({
         tag: pending.frameTag,
         gbufFrameIndex: input.gbufFrameIndex,
@@ -2999,6 +3031,7 @@ export class HybridReflectionsRuntime {
         effectiveChunkSize: actualChunkSize,
         allocatedChunkSize: set.capacity.hitLightChunkSize,
         reservedChunkSize: this.reservedSharedSize,
+        retainedContinuationEncoded: Boolean(carry && lastQueue),
         taskState: reflTaskState,
         sampleQualification: reflSampleQualification
       });
@@ -3017,14 +3050,21 @@ export class HybridReflectionsRuntime {
       });
       const requestedChunkUnits = totalEncodedChunks + totalUnresolvedChunks;
       const unresolvedNonCold = Math.max(0, totalUnresolvedChunks - totalColdSkippedChunks);
+      const cpuEncodedLanes = totalEncodedChunks * actualChunkSize;
       context.owner.recordDomainTaskReceipt(cmd, {
         domain: "reflection",
         commandId: cmd.id,
         taskState: reflTaskState,
         sampleQualification: reflSampleQualification,
         requestedCount: requestedChunkUnits * actualChunkSize,
-        admittedCount: totalEncodedChunks * actualChunkSize,
-        encodedWaves: lastResult?.serviceWaves ?? 0,
+        cpuEncodedCount: cpuEncodedLanes,
+        admittedCount: cpuEncodedLanes,
+        gpuWorkState: totalEncodedChunks > 0 ? "gpu-indirect-unread" : "not-encoded",
+        gpuActualWorkCount: null,
+        gpuCompletedCount: null,
+        gpuPendingCount: null,
+        gpuContinuationCount: null,
+        encodedWaves: (lastResult?.serviceWaves ?? 0) + (carry && lastQueue ? 4 : 0),
         reason:
           totalColdSkippedChunks > 0
             ? "reflection shared transport profile cold"
@@ -3033,15 +3073,16 @@ export class HybridReflectionsRuntime {
               : null,
         closure: verifySecondaryRequestClosure({
           requested: requestedChunkUnits,
-          exactComplete: reflTaskState === SECONDARY_TASK_STATE.COMPLETE ? totalEncodedChunks : 0,
+          exactComplete: 0,
           knownZero: 0,
           rrTerminated: 0,
           qualifiedApprox: 0,
           partial: unresolvedNonCold,
+          cpuEncodedUnverified:
+            reflTaskState === SECONDARY_TASK_STATE.CPU_ENCODED ? totalEncodedChunks : 0,
           waitDependency: totalColdSkippedChunks,
           waitBudget: 0,
-          inCommandContinuation:
-            reflTaskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? totalEncodedChunks : 0,
+          inCommandContinuation: 0,
           queuedReplay: 0,
           unsupported: 0,
           invalid: 0,
@@ -3708,6 +3749,7 @@ export class HybridReflectionsRuntime {
   }
 
   abort(): void {
+    this.cancelHeldViewReservation();
     if (!this.pending) {
       return;
     }
@@ -3734,6 +3776,7 @@ export class HybridReflectionsRuntime {
 
   releaseHistory(): void {
     this.assertLive();
+    this.cancelHeldViewReservation();
     if (this.pending) {
       throw new Error("Hybrid Reflections release requires a frame boundary");
     }

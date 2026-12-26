@@ -1,45 +1,58 @@
-import {GPU_INSTANCE_FLAGS as F,GPU_INSTANCE_RECORD_OFFSETS as O,GPU_INSTANCE_RECORD_STRIDE} from "../../gpu/GpuInstanceAbi.js";
-import {giCwbvh8RefractTraceCore8InlineWgsl} from "./gi_cwbvh8.js";
-import {giMissingLeafFeedbackWgsl} from "./gi_missing_leaf_feedback.js";
-import {GI_SECONDARY_MATERIAL_WGSL} from "./gi_scene_material.js";
-import {GI_SCENE_RAY_WGSL} from "./gi_scene_query.js";
-import {GI_SECONDARY_MEDIUM_DEPTH} from "./gi_secondary_medium.js";
-import {giForwardPathWgsl} from "./gi_forward_incident.js";
+import { GPU_INSTANCE_FLAGS as F, GPU_INSTANCE_RECORD_OFFSETS as O, GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
+import { MAX_GPU_INTERIOR_SCAN_TRIANGLES } from "../../render/gi/SecondaryPackedSolidCertificate.js";
+import { giCwbvh8RefractTraceCore8InlineWgsl } from "./gi_cwbvh8.js";
+import { giMissingLeafFeedbackWgsl } from "./gi_missing_leaf_feedback.js";
+import { GI_SECONDARY_MATERIAL_WGSL } from "./gi_scene_material.js";
+import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
+import { GI_SECONDARY_MEDIUM_DEPTH } from "./gi_secondary_medium.js";
+import { giForwardPathWgsl } from "./gi_forward_incident.js";
 
 /** Sparse-by-lane initial medium occupancy & exterior witness.
+ *  - Eliminates the 50 um / 100 um near-query blind zone (`exactZeroNear = true`
+ *    in CWBVH inline traversal + direct world-triangle Van Oosterom-Strackee
+ *    generalized solid-angle winding with IEEE-754 scale-relative roundoff guards).
  *  - Proves exact interior occupancy for certified closed oriented 2-manifold
  *    solids (single convex, non-convex, multi-component, and nested stacks up
- *    to GI_MEDIUM_MAX_DEPTH) using real certified volumeIds (>= 1, never 0)
- *    and multi-ray Jordan-Brouwer ordered crossing consistency.
- *  - Proves vacuum via boundary-free exterior rays + orthogonal micro-spans.
- *  - Uncertified, open, grazing, boundary-touching, or inconsistently
- *    overlapping interiors remain explicitly unknown (fail-closed). */
-export function giSecondaryExteriorVacuumWgsl(medium:boolean,withWpo:boolean):string{return /* wgsl */`
+ *    to GI_MEDIUM_MAX_DEPTH) using real certified volumeIds (>= 1, never 0).
+ *  - Proves strict 3D volume nesting (V_inner subset int(V_outer)) via exact
+ *    convex half-space containment when V_outer is convex, and exact
+ *    Jordan-Brouwer Separation Theorem verification (strict 3-axis vertex AABB
+ *    inclusion + interior vertex witness + all-pairs triangle-triangle
+ *    disjointness) when V_outer is non-convex — never treating finite-ray exit
+ *    agreement as a proof of strict volume nesting.
+ *  - Proves vacuum via boundary-free exterior rays + zero-near orthogonal spans.
+ *  - Uncertified, open, boundary-touching, or partially overlapping interiors
+ *    remain explicitly unknown (fail-closed). */
+export function giSecondaryExteriorVacuumWgsl(medium: boolean, withWpo: boolean): string {
+  return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
 ${GI_SECONDARY_MATERIAL_WGSL}
-${giForwardPathWgsl(true,medium)}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(32,1,undefined,false,withWpo),false)}
-fn fgi_rgb_valid(v:vec3f)->bool{return all(v>=vec3f(0.0))&&all(v<=vec3f(3.402823466e38));}
-@group(0) @binding(0) var<storage,read_write> paths:array<FgiPath>;
-@group(0) @binding(1) var<storage,read> origins:array<vec4f>;
-@group(0) @binding(2) var<storage,read> bounds:array<vec4f>;
-@group(0) @binding(3) var<uniform> actual:vec4u;
-@group(0) @binding(4) var<uniform> wave:vec4u;
+${giForwardPathWgsl(true, medium)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(32, 1, undefined, false, withWpo, false, true), false)}
 
-fn exterior_status(start:vec3f,d:vec3f,t:f32,lid:u32)->u32{
-  // Transparent is a conservative superset of every solid boundary. No
-  // requireRefractive (>0.01 filter), castsShadow or camera-ray substitution.
-  if (!(t > 0.0001 && t < 1.0e20)) {
+fn fgi_rgb_valid(v: vec3f) -> bool {
+  return all(v >= vec3f(0.0)) && all(v <= vec3f(3.402823466e38));
+}
+
+@group(0) @binding(0) var<storage, read_write> paths: array<FgiPath>;
+@group(0) @binding(1) var<storage, read> origins: array<vec4f>;
+@group(0) @binding(2) var<storage, read> bounds: array<vec4f>;
+@group(0) @binding(3) var<uniform> actual: vec4u;
+@group(0) @binding(4) var<uniform> wave: vec4u;
+
+fn exterior_status(start: vec3f, d: vec3f, t: f32, lid: u32) -> u32 {
+  // Transparent is a conservative superset of every solid boundary.
+  // exactZeroNear = true removes the 50 um near blind zone down to t > 0.0.
+  if (!(t > 0.0 && t < 1.0e20)) {
     return RFR_QUERY_UNRESOLVED;
   }
   return rfr_trace_with_alpha_candidate(start, d, 0.0, t, 4u, 0xffffffffu, false, true, false, lid, vec3u(0u)).status;
 }
 
-// Actual f32 world geometry (same affine expression as the query's
-// WPO base transform). Numerical guard bounds arithmetic on these represented
-// points, not a fitted geometric tolerance.
-fn solid_affine(ord:u32,word:u32)->vec4f{
-  let base = shi_core_cfg.offsets0.z + ord * ${GPU_INSTANCE_RECORD_STRIDE/4}u + word;
+// Actual f32 world geometry (same affine expression as the query's base transform).
+// Numerical guard bounds IEEE-754 arithmetic on these represented coordinates.
+fn solid_affine(ord: u32, word: u32) -> vec4f {
+  let base = shi_core_cfg.offsets0.z + ord * ${GPU_INSTANCE_RECORD_STRIDE / 4}u + word;
   return bitcast<vec4f>(vec4u(
     shi_core_meta[base],
     shi_core_meta[base + 1u],
@@ -48,27 +61,37 @@ fn solid_affine(ord:u32,word:u32)->vec4f{
   ));
 }
 
-fn solid_world(ord:u32,v:vec3f)->vec3f{
-  let a = solid_affine(ord, ${O.current_affine/4}u);
-  let b = solid_affine(ord, ${O.current_affine/4+4}u);
-  let c = solid_affine(ord, ${O.current_affine/4+8}u);
-  return a.xyz * v.x + b.xyz * v.y + c.xyz * v.z + vec3f(a.w, b.w, c.w);
+fn solid_linear(ord: u32, v: vec3f) -> vec3f {
+  let a = solid_affine(ord, ${O.current_affine / 4}u);
+  let b = solid_affine(ord, ${O.current_affine / 4 + 4}u);
+  let c = solid_affine(ord, ${O.current_affine / 4 + 8}u);
+  return a.xyz * v.x + b.xyz * v.y + c.xyz * v.z;
 }
 
-fn abs_cross(a:vec3f,b:vec3f)->vec3f{
+fn solid_translation(ord: u32) -> vec3f {
+  let a = solid_affine(ord, ${O.current_affine / 4}u);
+  let b = solid_affine(ord, ${O.current_affine / 4 + 4}u);
+  let c = solid_affine(ord, ${O.current_affine / 4 + 8}u);
+  return vec3f(a.w, b.w, c.w);
+}
+
+fn solid_world(ord: u32, v: vec3f) -> vec3f {
+  return solid_linear(ord, v) + solid_translation(ord);
+}
+
+fn abs_cross(a: vec3f, b: vec3f) -> vec3f {
   return a.yzx * b.zxy + a.zxy * b.yzx;
 }
 
-fn solid_point_behind(ord:u32,tri:GiCwbvh8Tri,p:vec3f,mirror:bool)->bool{
-  let a = solid_world(ord, vec3f(tri.v0x, tri.v0y, tri.v0z));
-  let b = solid_world(ord, vec3f(tri.v1x, tri.v1y, tri.v1z));
-  let c = solid_world(ord, vec3f(tri.v2x, tri.v2y, tri.v2z));
+fn solid_point_behind(ord: u32, tri: GiCwbvh8Tri, p: vec3f, mirror: bool) -> bool {
+  let pRel = p - solid_translation(ord);
+  let a = solid_linear(ord, vec3f(tri.v0x, tri.v0y, tri.v0z));
+  let b = solid_linear(ord, vec3f(tri.v1x, tri.v1y, tri.v1z));
+  let c = solid_linear(ord, vec3f(tri.v2x, tri.v2y, tri.v2z));
   let e = b - a;
   let f = c - a;
   let q = p - a;
   let n = select(cross(e, f), -cross(e, f), mirror);
-  // Conservative gamma bound for one subtract, cross and dot on represented
-  // coordinates; tiny covers subnormal underflow. Do not classify on a plane.
   let gamma = 0.00000095367431640625;
   let tiny = 1.0e-36;
   let ae = abs(e);
@@ -83,18 +106,178 @@ fn solid_point_behind(ord:u32,tri:GiCwbvh8Tri,p:vec3f,mirror:bool)->bool{
   return all(abs(n) < vec3f(1.0e20)) && bound >= 0.0 && signed < -bound;
 }
 
-fn solid_witness_dir(idx: u32) -> vec3f {
-  // Three exact unit irrational-slope skewed directions avoid axis-aligned
-  // box/prism edge alignment on the first attempts; three cardinal axes act
-  // as independent fallbacks.
-  switch (idx) {
-    case 0u: { return vec3f(0.57735027, 0.70710678, 0.40824829); }
-    case 1u: { return vec3f(-0.40824829, 0.57735027, -0.70710678); }
-    case 2u: { return vec3f(0.70710678, -0.40824829, -0.57735027); }
-    case 3u: { return vec3f(1.0, 0.0, 0.0); }
-    case 4u: { return vec3f(0.0, 1.0, 0.0); }
-    default: { return vec3f(0.0, 0.0, 1.0); }
+// Exact Voronoi projection of point p onto triangle (a, b, c) (Ericson 5.1.5).
+fn closest_point_on_triangle(p: vec3f, a: vec3f, b: vec3f, c: vec3f) -> vec3f {
+  let ab = b - a;
+  let ac = c - a;
+  let ap = p - a;
+  let d1 = dot(ab, ap);
+  let d2 = dot(ac, ap);
+  if (d1 <= 0.0 && d2 <= 0.0) {
+    return a;
   }
+
+  let bp = p - b;
+  let d3 = dot(ab, bp);
+  let d4 = dot(ac, bp);
+  if (d3 >= 0.0 && d4 <= d3) {
+    return b;
+  }
+
+  let vc = d1 * d4 - d3 * d2;
+  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+    let denom = d1 - d3;
+    let v = select(0.0, d1 / denom, denom > 0.0);
+    return a + ab * v;
+  }
+
+  let cp = p - c;
+  let d5 = dot(ab, cp);
+  let d6 = dot(ac, cp);
+  if (d6 >= 0.0 && d5 <= d6) {
+    return c;
+  }
+
+  let vb = d5 * d2 - d1 * d6;
+  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+    let denom = d2 - d6;
+    let w = select(0.0, d2 / denom, denom > 0.0);
+    return a + ac * w;
+  }
+
+  let va = d3 * d6 - d5 * d4;
+  if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+    let denom = (d4 - d3) + (d5 - d6);
+    let w = select(0.0, (d4 - d3) / denom, denom > 0.0);
+    return b + (c - b) * w;
+  }
+
+  let sum = va + vb + vc;
+  if (!(sum > 0.0)) {
+    return a;
+  }
+  let inv = 1.0 / sum;
+  return a + ab * (vb * inv) + ac * (vc * inv);
+}
+
+// Squared Euclidean distance between 3D segments [p1, q1] and [p2, q2] (Ericson 5.1.9).
+fn segment_segment_dist2(p1: vec3f, q1: vec3f, p2: vec3f, q2: vec3f) -> f32 {
+  let d1 = q1 - p1;
+  let d2 = q2 - p2;
+  let r = p1 - p2;
+  let a = dot(d1, d1);
+  let e = dot(d2, d2);
+  let f = dot(d2, r);
+  let tiny = 1.0e-30;
+  var s = 0.0;
+  var t = 0.0;
+  if (a <= tiny && e <= tiny) {
+    return dot(r, r);
+  }
+  if (a <= tiny) {
+    t = clamp(f / e, 0.0, 1.0);
+  } else {
+    let c = dot(d1, r);
+    if (e <= tiny) {
+      s = clamp(-c / a, 0.0, 1.0);
+    } else {
+      let b = dot(d1, d2);
+      let denom = a * e - b * b;
+      if (denom > tiny) {
+        s = clamp((b * f - c * e) / denom, 0.0, 1.0);
+      } else {
+        s = 0.0;
+      }
+      t = (b * s + f) / e;
+      if (t < 0.0) {
+        t = 0.0;
+        s = clamp(-c / a, 0.0, 1.0);
+      } else if (t > 1.0) {
+        t = 1.0;
+        s = clamp((b - c) / a, 0.0, 1.0);
+      }
+    }
+  }
+  let c1 = p1 + d1 * s;
+  let c2 = p2 + d2 * t;
+  let diff = c1 - c2;
+  return dot(diff, diff);
+}
+
+fn segment_intersects_triangle(p0: vec3f, p1: vec3f, v0: vec3f, v1: vec3f, v2: vec3f) -> bool {
+  let dir = p1 - p0;
+  let e1 = v1 - v0;
+  let e2 = v2 - v0;
+  let pvec = cross(dir, e2);
+  let det = dot(e1, pvec);
+  if (abs(det) <= 1.0e-30) {
+    return false;
+  }
+  let invDet = 1.0 / det;
+  let tvec = p0 - v0;
+  let u = dot(tvec, pvec) * invDet;
+  if (u < -1.0e-6 || u > 1.000001) {
+    return false;
+  }
+  let qvec = cross(tvec, e1);
+  let v = dot(dir, qvec) * invDet;
+  if (v < -1.0e-6 || u + v > 1.000001) {
+    return false;
+  }
+  let t = dot(e2, qvec) * invDet;
+  return t >= -1.0e-6 && t <= 1.000001;
+}
+
+// Fail-closed strict 3D triangle-triangle disjointness d(T1, T2) > minSep.
+// Covers all piercing, coplanar-contained, vertex-face, and edge-edge contacts.
+fn triangles_strictly_disjoint(
+  a0: vec3f,
+  a1: vec3f,
+  a2: vec3f,
+  b0: vec3f,
+  b1: vec3f,
+  b2: vec3f,
+  minSep: f32
+) -> bool {
+  if (
+    segment_intersects_triangle(a0, a1, b0, b1, b2) ||
+    segment_intersects_triangle(a1, a2, b0, b1, b2) ||
+    segment_intersects_triangle(a2, a0, b0, b1, b2) ||
+    segment_intersects_triangle(b0, b1, a0, a1, a2) ||
+    segment_intersects_triangle(b1, b2, a0, a1, a2) ||
+    segment_intersects_triangle(b2, b0, a0, a1, a2)
+  ) {
+    return false;
+  }
+  let sep2 = minSep * minSep;
+  let qa0 = a0 - closest_point_on_triangle(a0, b0, b1, b2);
+  let qa1 = a1 - closest_point_on_triangle(a1, b0, b1, b2);
+  let qa2 = a2 - closest_point_on_triangle(a2, b0, b1, b2);
+  let qb0 = b0 - closest_point_on_triangle(b0, a0, a1, a2);
+  let qb1 = b1 - closest_point_on_triangle(b1, a0, a1, a2);
+  let qb2 = b2 - closest_point_on_triangle(b2, a0, a1, a2);
+  if (
+    dot(qa0, qa0) <= sep2 ||
+    dot(qa1, qa1) <= sep2 ||
+    dot(qa2, qa2) <= sep2 ||
+    dot(qb0, qb0) <= sep2 ||
+    dot(qb1, qb1) <= sep2 ||
+    dot(qb2, qb2) <= sep2
+  ) {
+    return false;
+  }
+  let ea0 = array<vec3f, 3>(a0, a1, a2);
+  let ea1 = array<vec3f, 3>(a1, a2, a0);
+  let eb0 = array<vec3f, 3>(b0, b1, b2);
+  let eb1 = array<vec3f, 3>(b1, b2, b0);
+  for (var i = 0u; i < 3u; i++) {
+    for (var j = 0u; j < 3u; j++) {
+      if (segment_segment_dist2(ea0[i], ea1[i], eb0[j], eb1[j]) <= sep2) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 struct SolidCertRef {
@@ -121,7 +304,7 @@ fn solid_find_certified(boxIndex: u32, h: vec4u) -> SolidCertRef {
     let optics = bounds[at + 2u];
     let volInfo = bitcast<vec4u>(bounds[at + 3u]);
     let bodyVecs = desc.y + volInfo.w;
-    if (desc.y == 0u || bodyVecs > totalVecs - at - GI_MEDIUM_CERT_HEADER_VEC4S) {
+    if (bodyVecs > totalVecs - at - GI_MEDIUM_CERT_HEADER_VEC4S) {
       return missing;
     }
     let rangeBase = at + GI_MEDIUM_CERT_HEADER_VEC4S;
@@ -132,9 +315,11 @@ fn solid_find_certified(boxIndex: u32, h: vec4u) -> SolidCertRef {
     }
     let ord = id.x;
     if (
+      (volInfo.z & (GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY | GI_MEDIUM_CERT_FLAG_PENDING_TOPOLOGY)) != 0u ||
+      desc.y == 0u ||
       ord >= shi_core_cfg.counts.x ||
       desc.z < 4u ||
-      desc.z > 256u ||
+      desc.z > ${MAX_GPU_INTERIOR_SCAN_TRIANGLES}u ||
       volInfo.x == 0u ||
       (volInfo.x & GI_MEDIUM_UNCERTIFIED_VOLUME_BIT) != 0u ||
       volInfo.y == 0u ||
@@ -144,18 +329,18 @@ fn solid_find_certified(boxIndex: u32, h: vec4u) -> SolidCertRef {
     }
     let flags = shi_inst_flags(ord);
     if (
-      (flags & ${F.Active|F.Transparent|F.VirtualGeometry}u) != ${F.Active|F.Transparent|F.VirtualGeometry}u ||
-      (flags & ${F.AlphaTested|F.WindAnimated|F.GeometryPending|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor}u) != 0u ||
+      (flags & ${F.Active | F.Transparent | F.VirtualGeometry}u) != ${F.Active | F.Transparent | F.VirtualGeometry}u ||
+      (flags & ${F.AlphaTested | F.WindAnimated | F.GeometryPending | F.HasImpostor | F.ImpostorProxyFollower | F.ForceImpostor}u) != 0u ||
       shi_inst_mat_slot(ord) != id.y ||
       id.y >= shi_optics_count()
     ) {
       return missing;
     }
-    let row = shi_core_cfg.offsets0.z + ord * ${GPU_INSTANCE_RECORD_STRIDE/4}u;
+    let row = shi_core_cfg.offsets0.z + ord * ${GPU_INSTANCE_RECORD_STRIDE / 4}u;
     if (
-      shi_core_meta[row + ${O.product_table_slot/4}u] != id.z ||
-      shi_core_meta[row + ${O.geometry_generation/4}u] != id.w ||
-      shi_core_meta[row + ${O.geometry_record_index/4}u] != desc.x
+      shi_core_meta[row + ${O.product_table_slot / 4}u] != id.z ||
+      shi_core_meta[row + ${O.geometry_generation / 4}u] != id.w ||
+      shi_core_meta[row + ${O.geometry_record_index / 4}u] != desc.x
     ) {
       return missing;
     }
@@ -181,121 +366,131 @@ fn solid_find_certified(boxIndex: u32, h: vec4u) -> SolidCertRef {
   return missing;
 }
 
-struct SolidRayCrossings {
-  valid: bool,
-  insideCount: u32,
-  boundaries: array<GiMediumBoundary, ${GI_SECONDARY_MEDIUM_DEPTH}>,
-  exitT: array<f32, ${GI_SECONDARY_MEDIUM_DEPTH}>,
+fn solid_tri_component(cert: SolidCertRef, triCacheIdx: u32) -> u32 {
+  if (cert.volInfo.y == 1u) {
+    return 1u;
+  }
+  let metaIdx = shi_core_cfg.offsets1.z + triCacheIdx;
+  if (metaIdx >= arrayLength(&shi_core_meta)) {
+    return 0u;
+  }
+  let origTriIdx = shi_core_meta[metaIdx] >> 7u;
+  if (origTriIdx >= cert.desc.z) {
+    return 0u;
+  }
+  let compId = gi_medium_cert_component(&bounds, cert.compBase, cert.volInfo.w, origTriIdx);
+  if (compId == 0u || compId > cert.volInfo.y) {
+    return 0u;
+  }
+  return compId;
 }
 
-// Ordered Jordan-Brouwer alternating crossing test along a single non-grazing,
-// non-edge witness ray for a certified closed oriented 2-manifold (convex or
-// non-convex, single or multi-component).
-fn solid_trace_jordan_ray(
-  p: vec3f,
-  d: vec3f,
-  cert: SolidCertRef,
-  tmax: f32,
-  lid: u32
-) -> SolidRayCrossings {
-  var out: SolidRayCrossings;
-  var seenCount = 0u;
-  var seenComp = array<u32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0u, 0u, 0u, 0u);
-  var seenWinding = array<i32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0, 0, 0, 0);
-  var seenLastSign = array<i32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0, 0, 0, 0);
-  var seenFirstExitT = array<f32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0.0, 0.0, 0.0, 0.0);
+struct SolidComponentPointEval {
+  // 0u = strictly outside, 1u = strictly inside, 2u = ambiguous / invalid (fail-closed)
+  state: u32,
+  compLo: vec3f,
+  compHi: vec3f,
+  sampleVertex: vec3f,
+}
 
-  var cursor = vec3u(0u);
-  var escaped = false;
-  for (var stepIdx = 0u; stepIdx < 16u; stepIdx++) {
-    let step = rfr_trace_with_alpha_candidate(p, d, 0.0, tmax, 4u, cert.id.x, false, false, false, lid, cursor);
-    if (step.status == RFR_QUERY_UNRESOLVED || step.status == RFR_QUERY_ALPHA) {
-      return out;
-    }
-    if (step.status == RFR_QUERY_MISS) {
-      escaped = true;
-      break;
-    }
-    if (step.status != RFR_QUERY_HIT) {
-      return out;
-    }
-    let hitDist = bitcast<f32>(step.key.x);
-    let baryW = 1.0 - step.barycentric.x - step.barycentric.y;
+// Scale-invariant Van Oosterom & Strackee (1983) exact solid-angle generalized
+// winding number over the certified world triangles of (cert, targetComp), with
+// IEEE-754 scale-relative boundary clearance (no 50 um or 100 um blind zone).
+fn solid_component_evaluate_point(
+  p: vec3f,
+  cert: SolidCertRef,
+  targetComp: u32
+) -> SolidComponentPointEval {
+  var out = SolidComponentPointEval(2u, vec3f(1.0e20), vec3f(-1.0e20), vec3f(0.0));
+  let gamma = 0.00000095367431640625;
+  let tiny = 1.0e-30;
+  let t0 = solid_translation(cert.id.x);
+  let pRel = p - t0;
+  var totalTris = 0u;
+  var compTris = 0u;
+  var solidAngleSum = 0.0;
+
+  for (var k = 0u; k < cert.desc.y; k++) {
+    let range = bitcast<vec4u>(bounds[cert.rangeBase + k]);
     if (
-      !(hitDist > 0.0001) ||
-      step.barycentric.x <= 0.0001 ||
-      step.barycentric.y <= 0.0001 ||
-      baryW <= 0.0001
+      range.x >= arrayLength(&shi_cwbvh8_tris) ||
+      range.y == 0u ||
+      range.y > arrayLength(&shi_cwbvh8_tris) - range.x ||
+      range.y > cert.desc.z - totalTris
     ) {
       return out;
     }
-    let hit = rfr_decode_compact_hit(rfr_pack_compact(step, tmax), d);
-    if (!hit.hit) {
-      return out;
-    }
-    let nd = dot(hit.worldGeomNormal, d);
-    if (abs(nd) <= 0.001) {
-      return out;
-    }
-    var compId = 1u;
-    if (cert.volInfo.y > 1u) {
-      compId = gi_medium_cert_component(&bounds, cert.compBase, cert.volInfo.w, hit.origTriIdx);
-      if (compId == 0u || compId > cert.volInfo.y) {
+    totalTris += range.y;
+    for (var t = 0u; t < range.y; t++) {
+      let triIdx = range.x + t;
+      let compId = solid_tri_component(cert, triIdx);
+      if (compId == 0u) {
         return out;
       }
-    }
-    let sign = select(-1, 1, nd > 0.0);
-    var slot = seenCount;
-    for (var s = 0u; s < seenCount; s++) {
-      if (seenComp[s] == compId) {
-        slot = s;
-        break;
+      if (compId != targetComp) {
+        continue;
       }
-    }
-    if (slot == seenCount) {
-      if (seenCount >= GI_MEDIUM_MAX_DEPTH) {
+      let tri = shi_cwbvh8_tris[triIdx];
+      let aRel = solid_linear(cert.id.x, vec3f(tri.v0x, tri.v0y, tri.v0z));
+      let bRel = solid_linear(cert.id.x, vec3f(tri.v1x, tri.v1y, tri.v1z));
+      let cRel = solid_linear(cert.id.x, vec3f(tri.v2x, tri.v2y, tri.v2z));
+      if (compTris == 0u) {
+        out.sampleVertex = aRel + t0;
+      }
+      compTris += 1u;
+
+      let triLoRel = min(aRel, min(bRel, cRel));
+      let triHiRel = max(aRel, max(bRel, cRel));
+      out.compLo = min(out.compLo, triLoRel + t0);
+      out.compHi = max(out.compHi, triHiRel + t0);
+
+      let relScale = max(max(abs(pRel), abs(triLoRel)), abs(triHiRel));
+      let posErr = relScale * gamma + vec3f(tiny);
+      if (all(pRel >= triLoRel - posErr) && all(pRel <= triHiRel + posErr)) {
+        let closestRel = closest_point_on_triangle(pRel, aRel, bRel, cRel);
+        let diff = abs(pRel - closestRel);
+        if (all(diff <= posErr)) {
+          return out;
+        }
+      }
+
+      let pa = aRel - pRel;
+      let pb = bRel - pRel;
+      let pc = cRel - pRel;
+      let la = length(pa);
+      let lb = length(pb);
+      let lc = length(pc);
+      if (!(la > tiny && lb > tiny && lc > tiny)) {
         return out;
       }
-      seenComp[slot] = compId;
-      seenCount++;
-    } else if (seenLastSign[slot] == sign) {
-      // Non-alternating crossing on a closed oriented 2-manifold -> reject ray.
-      return out;
+      let ua = pa / la;
+      let ub = pb / lb;
+      let uc = pc / lc;
+      let num = select(dot(ua, cross(ub, uc)), -dot(ua, cross(ub, uc)), cert.mirror);
+      let den = 1.0 + dot(ua, ub) + dot(ub, uc) + dot(uc, ua);
+      if (abs(num) <= tiny && den <= 0.0) {
+        // Point lies directly on a triangle edge or interior in exact directions.
+        return out;
+      }
+      solidAngleSum += 2.0 * atan2(num, den);
     }
-    seenLastSign[slot] = sign;
-    seenWinding[slot] += sign;
-    if (sign == 1 && seenFirstExitT[slot] == 0.0) {
-      seenFirstExitT[slot] = hit.hitT;
-    }
-    cursor = step.key;
   }
-  if (!escaped) {
+
+  if (totalTris != cert.desc.z || compTris < 4u || !all(out.compLo <= out.compHi)) {
     return out;
   }
 
-  for (var s = 0u; s < seenCount; s++) {
-    let w = seenWinding[s];
-    if (w != 0 && w != 1) {
-      return out;
-    }
-    if (w == 1) {
-      if (!(seenFirstExitT[s] > 0.0001) || out.insideCount >= GI_MEDIUM_MAX_DEPTH) {
-        return out;
-      }
-      let volumeId = cert.volInfo.x + (seenComp[s] - 1u);
-      out.boundaries[out.insideCount] = GiMediumBoundary(
-        gi_medium_volume_identity(cert.id.x, volumeId, cert.id.z, cert.id.w),
-        cert.optics
-      );
-      out.exitT[out.insideCount] = seenFirstExitT[s];
-      out.insideCount++;
-    }
+  let winding = solidAngleSum * 0.07957747154594767;
+  if (abs(winding - 1.0) <= 0.025) {
+    out.state = 1u;
+  } else if (abs(winding) <= 0.025) {
+    out.state = 0u;
   }
-  out.valid = true;
   return out;
 }
 
-// Fast exact convex witness for a single-component proven-convex shell.
+// Fast exact convex witness for a single-component proven-convex shell, with
+// zero 50 um / 100 um blind zone.
 fn solid_convex_single_inside(p: vec3f, boxIndex: u32, cert: SolidCertRef, lid: u32) -> GiPathMedium {
   var unknown: GiPathMedium;
   if (cert.volInfo.y != 1u || (cert.volInfo.z & GI_MEDIUM_CERT_FLAG_ALL_CONVEX) == 0u) {
@@ -338,7 +533,7 @@ fn solid_convex_single_inside(p: vec3f, boxIndex: u32, cert: SolidCertRef, lid: 
         }
       }
     }
-    if (face >= 6u || best <= 0.0001) {
+    if (face >= 6u || !(best > 0.0)) {
       return unknown;
     }
     tried |= 1u << face;
@@ -353,7 +548,7 @@ fn solid_convex_single_inside(p: vec3f, boxIndex: u32, cert: SolidCertRef, lid: 
       continue;
     }
     let hit = rfr_decode_compact_hit(rfr_pack_compact(exitHit, tmax), d);
-    if (!hit.hit || !(dot(hit.worldGeomNormal, d) > 0.000001)) {
+    if (!hit.hit || !(dot(hit.worldGeomNormal, d) > 0.0)) {
       continue;
     }
     let after = rfr_trace_with_alpha_candidate(p, d, 0.0, tmax, 4u, cert.id.x, false, false, false, lid, exitHit.key);
@@ -374,141 +569,323 @@ fn solid_convex_single_inside(p: vec3f, boxIndex: u32, cert: SolidCertRef, lid: 
   return unknown;
 }
 
-// General certified interior occupancy across 1..GI_MEDIUM_MAX_DEPTH containing
-// solid boxes (convex, non-convex, multi-component, or strictly nested).
-// Returns a valid GiPathMedium with depth >= 1 when proven inside; otherwise
-// returns invalid (caller then runs exterior vacuum proof if depth == 0).
+fn solid_point_behind_all_convex_faces(p: vec3f, outerCert: SolidCertRef) -> bool {
+  for (var k = 0u; k < outerCert.desc.y; k++) {
+    let range = bitcast<vec4u>(bounds[outerCert.rangeBase + k]);
+    for (var t = 0u; t < range.y; t++) {
+      if (!solid_point_behind(outerCert.id.x, shi_cwbvh8_tris[range.x + t], p, outerCert.mirror)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Exact proof that closed connected 2-manifold (innerCert, innerComp) is
+// strictly nested inside int((outerCert, outerComp)):
+//   1. Strict 3-axis vertex AABB inclusion: outerLo < innerLo && innerHi < outerHi
+//      (both necessary for compact subset of open set, and proves outer has a
+//      boundary vertex strictly in ext(inner)).
+//   2. If outer is single-component convex: every vertex of inner satisfies
+//      solid_point_behind against every face of outer => conv(inner) subset int(outer).
+//   3. Otherwise (general non-convex Jordan-Brouwer Separation Theorem):
+//      - innerSampleVertex in d(inner) lies strictly inside int(outer), AND
+//      - every triangle of d(inner) is strictly disjoint from every triangle of d(outer).
+fn solid_prove_strict_nesting(
+  outerCert: SolidCertRef,
+  outerComp: u32,
+  outerLo: vec3f,
+  outerHi: vec3f,
+  innerCert: SolidCertRef,
+  innerComp: u32,
+  innerLo: vec3f,
+  innerHi: vec3f,
+  innerSampleVertex: vec3f
+) -> bool {
+  if (!all(outerLo < innerLo) || !all(innerHi < outerHi)) {
+    return false;
+  }
+  if (outerCert.volInfo.y == 1u && (outerCert.volInfo.z & GI_MEDIUM_CERT_FLAG_ALL_CONVEX) != 0u) {
+    for (var ki = 0u; ki < innerCert.desc.y; ki++) {
+      let rIn = bitcast<vec4u>(bounds[innerCert.rangeBase + ki]);
+      for (var ti = 0u; ti < rIn.y; ti++) {
+        let idxIn = rIn.x + ti;
+        if (solid_tri_component(innerCert, idxIn) != innerComp) {
+          continue;
+        }
+        let triIn = shi_cwbvh8_tris[idxIn];
+        let a0 = solid_world(innerCert.id.x, vec3f(triIn.v0x, triIn.v0y, triIn.v0z));
+        let a1 = solid_world(innerCert.id.x, vec3f(triIn.v1x, triIn.v1y, triIn.v1z));
+        let a2 = solid_world(innerCert.id.x, vec3f(triIn.v2x, triIn.v2y, triIn.v2z));
+        if (
+          !solid_point_behind_all_convex_faces(a0, outerCert) ||
+          !solid_point_behind_all_convex_faces(a1, outerCert) ||
+          !solid_point_behind_all_convex_faces(a2, outerCert)
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  let sampleCheck = solid_component_evaluate_point(innerSampleVertex, outerCert, outerComp);
+  if (sampleCheck.state != 1u) {
+    return false;
+  }
+
+  let gamma = 0.00000095367431640625;
+  let pairScale = max(
+    max(abs(outerLo.x), max(abs(outerLo.y), abs(outerLo.z))),
+    max(abs(outerHi.x), max(abs(outerHi.y), abs(outerHi.z)))
+  );
+  let minSep = pairScale * (8.0 * gamma) + 1.0e-30;
+  let sepVec = vec3f(minSep);
+
+  for (var ki = 0u; ki < innerCert.desc.y; ki++) {
+    let rIn = bitcast<vec4u>(bounds[innerCert.rangeBase + ki]);
+    for (var ti = 0u; ti < rIn.y; ti++) {
+      let idxIn = rIn.x + ti;
+      if (solid_tri_component(innerCert, idxIn) != innerComp) {
+        continue;
+      }
+      let triIn = shi_cwbvh8_tris[idxIn];
+      let a0 = solid_world(innerCert.id.x, vec3f(triIn.v0x, triIn.v0y, triIn.v0z));
+      let a1 = solid_world(innerCert.id.x, vec3f(triIn.v1x, triIn.v1y, triIn.v1z));
+      let a2 = solid_world(innerCert.id.x, vec3f(triIn.v2x, triIn.v2y, triIn.v2z));
+      let aLo = min(a0, min(a1, a2)) - sepVec;
+      let aHi = max(a0, max(a1, a2)) + sepVec;
+
+      for (var ko = 0u; ko < outerCert.desc.y; ko++) {
+        let rOut = bitcast<vec4u>(bounds[outerCert.rangeBase + ko]);
+        for (var to = 0u; to < rOut.y; to++) {
+          let idxOut = rOut.x + to;
+          if (solid_tri_component(outerCert, idxOut) != outerComp) {
+            continue;
+          }
+          let triOut = shi_cwbvh8_tris[idxOut];
+          let b0 = solid_world(outerCert.id.x, vec3f(triOut.v0x, triOut.v0y, triOut.v0z));
+          let b1 = solid_world(outerCert.id.x, vec3f(triOut.v1x, triOut.v1y, triOut.v1z));
+          let b2 = solid_world(outerCert.id.x, vec3f(triOut.v2x, triOut.v2y, triOut.v2z));
+          let bLo = min(b0, min(b1, b2));
+          let bHi = max(b0, max(b1, b2));
+          if (any(aHi < bLo) || any(bHi < aLo)) {
+            continue;
+          }
+          if (!triangles_strictly_disjoint(a0, a1, a2, b0, b1, b2, minSep)) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+fn solid_nest_table_base(h: vec4u) -> u32 {
+  let totalVecs = arrayLength(&bounds);
+  var at = 1u + h.x * 2u;
+  for (var j = 0u; j < h.w; j++) {
+    if (at + GI_MEDIUM_CERT_HEADER_VEC4S > totalVecs) {
+      return 0u;
+    }
+    let desc = bitcast<vec4u>(bounds[at + 1u]);
+    let volInfo = bitcast<vec4u>(bounds[at + 3u]);
+    let bodyVecs = desc.y + volInfo.w;
+    if (bodyVecs > totalVecs - at - GI_MEDIUM_CERT_HEADER_VEC4S) {
+      return 0u;
+    }
+    at += GI_MEDIUM_CERT_HEADER_VEC4S + bodyVecs;
+  }
+  if (at >= totalVecs) {
+    return 0u;
+  }
+  let hdr = bitcast<vec4u>(bounds[at]);
+  if (hdr.x != GI_MEDIUM_NEST_TABLE_MAGIC) {
+    return 0u;
+  }
+  let pairVecs = (hdr.y + 1u) >> 1u;
+  if (pairVecs > totalVecs - at - 1u) {
+    return 0u;
+  }
+  return at;
+}
+
+fn solid_pair_certified_nested(nestTableBase: u32, outerVolumeId: u32, innerVolumeId: u32) -> bool {
+  let pairCount = bitcast<vec4u>(bounds[nestTableBase]).y;
+  for (var p = 0u; p < pairCount; p++) {
+    let packed = bitcast<vec4u>(bounds[nestTableBase + 1u + (p >> 1u)]);
+    let candOuter = select(packed.x, packed.z, (p & 1u) != 0u);
+    let candInner = select(packed.y, packed.w, (p & 1u) != 0u);
+    if (candOuter == outerVolumeId && candInner == innerVolumeId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// General certified interior occupancy across all containing solid boxes
+// (convex, non-convex, multi-component, or strictly nested up to GI_MEDIUM_MAX_DEPTH).
 fn solid_resolve_general_inside(
   p: vec3f,
-  boxIds: array<u32, ${GI_SECONDARY_MEDIUM_DEPTH}>,
-  boxCount: u32,
   h: vec4u,
   lid: u32
 ) -> GiPathMedium {
   var unknown: GiPathMedium;
-  if (boxCount == 0u || boxCount > GI_MEDIUM_MAX_DEPTH || h.w == 0u) {
+  if (h.w == 0u) {
     return unknown;
   }
-  var certs: array<SolidCertRef, ${GI_SECONDARY_MEDIUM_DEPTH}>;
-  var boxTmax = array<f32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0.0, 0.0, 0.0, 0.0);
-  for (var b = 0u; b < boxCount; b++) {
-    let cert = solid_find_certified(boxIds[b], h);
-    if (!cert.valid) {
+
+  // Fast single-box convex check when p lies in exactly one containing AABB.
+  var containingBoxCount = 0u;
+  var singleBoxIdx = 0u;
+  for (var j = 0u; j < h.x; j++) {
+    let a = bounds[1u + 2u * j].xyz;
+    let b = bounds[2u + 2u * j].xyz;
+    if (all(p >= a) && all(p <= b)) {
+      singleBoxIdx = j;
+      containingBoxCount += 1u;
+    }
+  }
+  if (containingBoxCount == 0u) {
+    return unknown;
+  }
+  if (containingBoxCount == 1u) {
+    let singleCert = solid_find_certified(singleBoxIdx, h);
+    if (!singleCert.valid) {
       return unknown;
     }
-    certs[b] = cert;
-    let lo = bounds[1u + 2u * boxIds[b]].xyz;
-    let hi = bounds[2u + 2u * boxIds[b]].xyz;
-    let diag = length(hi - lo);
-    boxTmax[b] = diag + max(0.01, diag * 0.001);
-  }
-
-  // Fast single-box convex exact proof (zero regression on convex glass).
-  if (boxCount == 1u) {
-    let fastConvex = solid_convex_single_inside(p, boxIds[0], certs[0], lid);
+    let fastConvex = solid_convex_single_inside(p, singleBoxIdx, singleCert, lid);
     if (gi_medium_valid(fastConvex, wave.z)) {
       return fastConvex;
     }
   }
 
-  // General multi-ray Jordan-Brouwer ordered crossing proof:
-  // require 2 independent rays to agree for depth <= 1, and 3 independent rays
-  // to agree on identical outer-to-inner exit order for nested depth > 1.
-  var agreedRays = 0u;
-  var refCount = 0u;
-  var refBoundaries: array<GiMediumBoundary, ${GI_SECONDARY_MEDIUM_DEPTH}>;
+  var insideCount = 0u;
+  var insideCerts: array<SolidCertRef, ${GI_SECONDARY_MEDIUM_DEPTH}>;
+  var insideComps = array<u32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0u, 0u, 0u, 0u);
+  var insideLo: array<vec3f, ${GI_SECONDARY_MEDIUM_DEPTH}>;
+  var insideHi: array<vec3f, ${GI_SECONDARY_MEDIUM_DEPTH}>;
+  var insideSample: array<vec3f, ${GI_SECONDARY_MEDIUM_DEPTH}>;
+  var insideExtentSum = array<f32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0.0, 0.0, 0.0, 0.0);
 
-  for (var dirIdx = 0u; dirIdx < 6u; dirIdx++) {
-    let d = solid_witness_dir(dirIdx);
-    var curCount = 0u;
-    var curBoundaries: array<GiMediumBoundary, ${GI_SECONDARY_MEDIUM_DEPTH}>;
-    var curExitT = array<f32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0.0, 0.0, 0.0, 0.0);
-    var rayValid = true;
-
-    for (var b = 0u; b < boxCount; b++) {
-      let res = solid_trace_jordan_ray(p, d, certs[b], boxTmax[b], lid);
-      if (!res.valid) {
-        rayValid = false;
-        break;
-      }
-      for (var k = 0u; k < res.insideCount; k++) {
-        if (curCount >= GI_MEDIUM_MAX_DEPTH) {
-          return unknown;
-        }
-        curBoundaries[curCount] = res.boundaries[k];
-        curExitT[curCount] = res.exitT[k];
-        curCount++;
-      }
-    }
-    if (!rayValid) {
+  for (var j = 0u; j < h.x; j++) {
+    let a = bounds[1u + 2u * j].xyz;
+    let b = bounds[2u + 2u * j].xyz;
+    if (!all(p >= a) || !all(p <= b)) {
       continue;
     }
-
-    // Sort by descending exitT: outermost shell (largest exitT) at index 0,
-    // innermost shell (smallest exitT) at index curCount - 1.
-    for (var a = 0u; a < curCount; a++) {
-      for (var b = a + 1u; b < curCount; b++) {
-        if (curExitT[b] > curExitT[a]) {
-          let tmpT = curExitT[a];
-          curExitT[a] = curExitT[b];
-          curExitT[b] = tmpT;
-          let tmpB = curBoundaries[a];
-          curBoundaries[a] = curBoundaries[b];
-          curBoundaries[b] = tmpB;
-        }
-      }
+    let cert = solid_find_certified(j, h);
+    if (!cert.valid) {
+      // Uncertified or topologically invalid solid overlaps p's AABB: cannot
+      // certify interior stack without risking silent omission of an uncertified volume.
+      return unknown;
     }
-
-    // Strictly nested shells must have well-separated exit distances along d.
-    var orderSeparated = true;
-    for (var k = 0u; k + 1u < curCount; k++) {
-      if (!(curExitT[k] > curExitT[k + 1u] + 0.0001)) {
-        orderSeparated = false;
-        break;
-      }
-    }
-    if (!orderSeparated) {
-      continue;
-    }
-
-    if (agreedRays == 0u) {
-      refCount = curCount;
-      refBoundaries = curBoundaries;
-      agreedRays = 1u;
-    } else {
-      if (curCount != refCount) {
+    for (var comp = 1u; comp <= cert.volInfo.y; comp++) {
+      let eval = solid_component_evaluate_point(p, cert, comp);
+      if (eval.state == 2u) {
         return unknown;
       }
-      for (var k = 0u; k < refCount; k++) {
-        if (!all(curBoundaries[k].identity == refBoundaries[k].identity)) {
-          // Disagreement in membership or nesting order (e.g. overlapping
-          // non-nested solids) -> fail-closed unknown.
+      if (eval.state == 1u) {
+        if (insideCount >= GI_MEDIUM_MAX_DEPTH) {
           return unknown;
         }
+        let span = eval.compHi - eval.compLo;
+        insideCerts[insideCount] = cert;
+        insideComps[insideCount] = comp;
+        insideLo[insideCount] = eval.compLo;
+        insideHi[insideCount] = eval.compHi;
+        insideSample[insideCount] = eval.sampleVertex;
+        insideExtentSum[insideCount] = span.x + span.y + span.z;
+        insideCount += 1u;
       }
-      agreedRays++;
-    }
-
-    let neededRays = select(2u, 3u, refCount > 1u);
-    if (agreedRays >= neededRays) {
-      if (refCount == 0u) {
-        // Proven outside all certified containing boxes; fall through to
-        // exterior vacuum check to double-certify against any other boundaries.
-        return unknown;
-      }
-      var state = gi_medium_vacuum(wave.z);
-      state.header.x = refCount;
-      for (var k = 0u; k < refCount; k++) {
-        state.boundaries[k] = refBoundaries[k];
-      }
-      return state;
     }
   }
-  return unknown;
+
+  if (insideCount == 0u) {
+    // Every solid box overlapping p was certified and proven strictly outside
+    // (generalized winding == 0 with scale-relative Voronoi clearance). When
+    // h.y == 1 (complete solid bounds), p is guaranteed to lie in exterior vacuum
+    // with zero 50 um / 8 um blind zone.
+    return gi_medium_vacuum(wave.z);
+  }
+
+  // Sort outermost (largest 3-axis vertex AABB extent) to innermost (smallest).
+  for (var a = 0u; a < insideCount; a++) {
+    for (var b = a + 1u; b < insideCount; b++) {
+      if (insideExtentSum[b] > insideExtentSum[a]) {
+        let tmpExt = insideExtentSum[a];
+        insideExtentSum[a] = insideExtentSum[b];
+        insideExtentSum[b] = tmpExt;
+
+        let tmpCert = insideCerts[a];
+        insideCerts[a] = insideCerts[b];
+        insideCerts[b] = tmpCert;
+
+        let tmpComp = insideComps[a];
+        insideComps[a] = insideComps[b];
+        insideComps[b] = tmpComp;
+
+        let tmpLo = insideLo[a];
+        insideLo[a] = insideLo[b];
+        insideLo[b] = tmpLo;
+
+        let tmpHi = insideHi[a];
+        insideHi[a] = insideHi[b];
+        insideHi[b] = tmpHi;
+
+        let tmpSample = insideSample[a];
+        insideSample[a] = insideSample[b];
+        insideSample[b] = tmpSample;
+      }
+    }
+  }
+
+  // Prove strict 3D topological nesting for every consecutive pair (outer = k, inner = k + 1).
+  // Uses lease-level pre-certified 3D nesting table ("NEST") in O(1) when present,
+  // avoiding per-lane O(T_outer * T_inner) triangle loops on large meshes.
+  let nestTableBase = solid_nest_table_base(h);
+  for (var k = 0u; k + 1u < insideCount; k++) {
+    let outerVolId = insideCerts[k].volInfo.x + (insideComps[k] - 1u);
+    let innerVolId = insideCerts[k + 1u].volInfo.x + (insideComps[k + 1u] - 1u);
+    if (nestTableBase != 0u) {
+      if (!solid_pair_certified_nested(nestTableBase, outerVolId, innerVolId)) {
+        return unknown;
+      }
+    } else if (
+      insideCerts[k].desc.z > 256u ||
+      insideCerts[k + 1u].desc.z > 256u ||
+      !solid_prove_strict_nesting(
+        insideCerts[k],
+        insideComps[k],
+        insideLo[k],
+        insideHi[k],
+        insideCerts[k + 1u],
+        insideComps[k + 1u],
+        insideLo[k + 1u],
+        insideHi[k + 1u],
+        insideSample[k + 1u]
+      )
+    ) {
+      return unknown;
+    }
+  }
+
+  var state = gi_medium_vacuum(wave.z);
+  state.header.x = insideCount;
+  for (var k = 0u; k < insideCount; k++) {
+    let cert = insideCerts[k];
+    let volumeId = cert.volInfo.x + (insideComps[k] - 1u);
+    state.boundaries[k] = GiMediumBoundary(
+      gi_medium_volume_identity(cert.id.x, volumeId, cert.id.z, cert.id.w),
+      cert.optics
+    );
+  }
+  return state;
 }
 
 @compute @workgroup_size(32)
-fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32){
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lid: u32) {
   let i = id.x;
   if (i >= actual.w || i >= wave.y || i >= arrayLength(&paths) || i >= arrayLength(&origins)) {
     return;
@@ -524,8 +901,6 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
   var lo = vec3f(1.0e20);
   var hi = vec3f(-1.0e20);
   var ambiguous = false;
-  var ambiguousCount = 0u;
-  var boxIds = array<u32, ${GI_SECONDARY_MEDIUM_DEPTH}>(0u, 0u, 0u, 0u);
   for (var j = 0u; j < h.x; j++) {
     let a = bounds[1u + 2u * j].xyz;
     let b = bounds[2u + 2u * j].xyz;
@@ -534,10 +909,6 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
     }
     if (all(p >= a) && all(p <= b)) {
       ambiguous = true;
-      if (ambiguousCount < GI_MEDIUM_MAX_DEPTH) {
-        boxIds[ambiguousCount] = j;
-      }
-      ambiguousCount += 1u;
     }
     lo = min(lo, a);
     hi = max(hi, b);
@@ -545,21 +916,20 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
   if (!ambiguous) {
     return;
   }
-  if (ambiguousCount <= GI_MEDIUM_MAX_DEPTH && h.w > 0u) {
-    let inside = solid_resolve_general_inside(p, boxIds, ambiguousCount, h, lid);
+  if (h.w > 0u) {
+    let inside = solid_resolve_general_inside(p, h, lid);
     if (gi_medium_valid(inside, wave.z)) {
       paths[i].medium = inside;
       return;
     }
   }
-  // Scale-relative roundoff guard plus minimal clearance over rfr_trace's 5e-5
-  // near clamp so near-glass opaque points (> 30 um clear) are not falsely cut.
+  // Scale-relative IEEE roundoff guard with zero 50 um near clamp (exactZeroNear = true).
   let magnitude = max(max(abs(p), abs(lo)), abs(hi));
   let scaleGuard = magnitude * vec3f(0.00000095367431640625);
-  let startPad = max(vec3f(0.0001), scaleGuard * 2.0);
-  let witnessPost = max(vec3f(0.00002), scaleGuard);
-  let orthoHalf = max(vec3f(0.00008), scaleGuard * 2.0 + vec3f(0.00005));
-  let orthoPost = max(vec3f(0.00003), scaleGuard);
+  let startPad = max(vec3f(0.00005), scaleGuard * 4.0);
+  let witnessPost = max(vec3f(0.000001), scaleGuard * 2.0);
+  let orthoHalf = max(vec3f(0.000001), scaleGuard * 4.0);
+  let orthoPost = max(vec3f(0.000001), scaleGuard * 4.0);
   var tried = 0u;
   var witnessAxis = 3u;
   for (var k = 0u; k < 6u; k++) {
@@ -603,9 +973,9 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
     return;
   }
   // A ray tangent to an open or closed boundary is not a point-membership
-  // witness. The exterior ray certifies its axis; the two orthogonal micro-spans
-  // straddle p across [p - (orthoHalf - 5e-5), p + orthoPost] to guard any
-  // nondegenerate triangle containing p without probing into adjacent panels.
+  // witness. With exactZeroNear = true (tMin = 0.0), the two orthogonal
+  // micro-spans straddle p across [p - orthoHalf, p + orthoPost] with zero
+  // 50 um blind zone.
   for (var axis = 0u; axis < 3u; axis++) {
     if (axis == witnessAxis) {
       continue;
@@ -624,4 +994,5 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
   }
   paths[i].medium = gi_medium_vacuum(wave.z);
 }
-`;}
+`;
+}

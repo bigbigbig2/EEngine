@@ -685,7 +685,7 @@ fn native_vt_sample_color_coord(
   var two_levels = false;
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
-  } else if (settings.source.w != 0u) {
+  } else if ((settings.source.w & 1u) != 0u) {
     let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
@@ -777,7 +777,7 @@ fn native_vt_sample_color_group(
 ) -> vec4f {
   let vt_meta = native_vt_meta(material, metadata);
   if (
-    settings.source.w != 0u &&
+    (settings.source.w & 1u) != 0u &&
     linear &&
     (*grp).generation != 0u &&
     (*grp).base0 == vt_meta.base0 &&
@@ -801,7 +801,7 @@ fn native_vt_sample_color_group(
   var two_levels = false;
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
-  } else if (settings.source.w != 0u) {
+  } else if ((settings.source.w & 1u) != 0u) {
     let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
@@ -919,7 +919,7 @@ ${
   useFastSurface
     ? `  if (!linear) {
     level_a = u32(floor(lambda + 0.5));
-  } else if (settings.source.w != 0u) {
+  } else if ((settings.source.w & 1u) != 0u) {
     let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {

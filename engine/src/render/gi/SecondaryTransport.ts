@@ -1,7 +1,7 @@
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
 import {GiSourceExactFallback,type GiSourceExactDomain,type GiSourceExactContext} from "./GiSourceExactFallback.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import type { GpuVramGroupReservation } from "../../gpu/GpuVramGovernor.js";
+import type { GpuVramGroupReservation, GpuVramSliceLease } from "../../gpu/GpuVramGovernor.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -23,9 +23,16 @@ import { SecondaryMediumSegment } from "./SecondaryMediumSegment.js";
 import {
   GI_MEDIUM_CERT_FLAG_ALL_CONVEX,
   GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE,
+  GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY,
+  GI_MEDIUM_CERT_FLAG_PENDING_TOPOLOGY,
   GI_MEDIUM_CERT_HEADER_VEC4S,
+  GI_MEDIUM_NEST_TABLE_MAGIC,
   GI_SECONDARY_MEDIUM_BYTES
 } from "../../shaders/gi/gi_secondary_medium.js";
+import {
+  computeCertifiedNestedVolumePairs,
+  type CertifiedSolidNestInput
+} from "./SecondaryPackedSolidCertificate.js";
 import { giForwardPathBytes,GI_FORWARD_MATERIAL_CLEAR_WGSL,giForwardShadeWgsl } from "../../shaders/gi/gi_forward_incident.js";
 import { giForwardSecondaryDirectWgsl,giForwardSecondarySeedWgsl,GI_FORWARD_SECONDARY_TAIL_WGSL,giSecondaryMediumInitWgsl } from "../../shaders/gi/gi_forward_secondary.js";
 import {
@@ -34,6 +41,9 @@ import {
   acquireResourceQuoteGroup,
   admissionStatusToTaskState,
   evaluateResourceQuoteGroup,
+  isTerminalSampleQualification,
+  qualificationForSecondaryTaskState,
+  validateSecondaryTaskSamplePair,
   verifySecondaryRequestClosure,
   type ResourceQuoteAcquisition,
   type ResourceQuoteEvaluation,
@@ -43,6 +53,7 @@ import {
   type SecondaryAdmissionStatus,
   type SecondaryBudgetRecoveryTrigger,
   type SecondaryDomainTaskReceipt,
+  type SecondaryGpuWorkState,
   type SecondaryRequestClosureCheck,
   type SecondaryRequestClosureCounts,
   type SecondarySampleQualification,
@@ -56,6 +67,9 @@ export {
   acquireResourceQuoteGroup,
   admissionStatusToTaskState,
   evaluateResourceQuoteGroup,
+  isTerminalSampleQualification,
+  qualificationForSecondaryTaskState,
+  validateSecondaryTaskSamplePair,
   verifySecondaryRequestClosure,
   type ResourceQuoteAcquisition,
   type ResourceQuoteEvaluation,
@@ -65,6 +79,7 @@ export {
   type SecondaryAdmissionStatus,
   type SecondaryBudgetRecoveryTrigger,
   type SecondaryDomainTaskReceipt,
+  type SecondaryGpuWorkState,
   type SecondaryRequestClosureCheck,
   type SecondaryRequestClosureCounts,
   type SecondarySampleQualification,
@@ -254,61 +269,129 @@ function sharedBytes(count: number, recordBytes: number, dielectric: boolean, me
 }
 
 class ScratchOwner extends GiGpuOwner {
- readonly hits:GPUBuffer;readonly legacy:GPUBuffer;readonly exactMaterials:GPUBuffer;readonly paths:GPUBuffer;readonly outgoing:GPUBuffer;
- readonly rays:readonly [GPUBuffer,GPUBuffer];readonly maps:readonly [GPUBuffer,GPUBuffer];readonly args:readonly [GPUBuffer,GPUBuffer];readonly resetArgs:GPUBuffer;
- readonly zeroMedium:GPUBuffer;readonly zeroDirect:GPUBuffer;readonly zeroOrigins:GPUBuffer;readonly primaryOrigins:GPUBuffer;readonly exact:Task<GiExactTrace>;
- constructor(
-   readonly graphics: GraphicsContext,
-   readonly capacity: number,
-   readonly recordBytes: number,
-   readonly dielectric: boolean,
-   readonly medium: boolean,
-   reservation?: GpuVramGroupReservation
- ) {
-   // Own actual compact scratch. Exact trace/local owner bytes are reserved in
-   // admission separately and transfer cleanly via reservation.commitSync/claim.
-   const syncBytes = primaryBytes(capacity, recordBytes, dielectric, medium);
-   super(graphics.device, "Secondary shared actual path", syncBytes, graphics.resource_accounting);
-   try {
-     this.hits=this.allocate("actual continuation hits and source context",giSourceHeightHitBytes(capacity),STORAGE());
-     this.legacy=this.allocate("actual route status",capacity*GI_SCENE_MATERIAL_BYTES,STORAGE());
-     this.exactMaterials=this.allocate("actual unquantized source",capacity*recordBytes,STORAGE());
-     this.paths=this.allocate("actual path accumulation",capacity*giForwardPathBytes(dielectric,medium),STORAGE());
-     this.outgoing=this.allocate("actual outgoing radiance status",capacity*16,STORAGE());
-     this.rays=[0,1].map(i=>this.allocate("actual compact rays "+i,capacity*GI_SCENE_RAY_BYTES,STORAGE())) as [GPUBuffer,GPUBuffer];
-     this.maps=[0,1].map(i=>this.allocate("actual compact source map "+i,capacity*4,STORAGE())) as [GPUBuffer,GPUBuffer];
-     this.args=[0,1].map(i=>this.allocate("actual compact count "+i,48,ARGS())) as [GPUBuffer,GPUBuffer];
-     this.resetArgs=this.allocate("immutable empty compact dispatch",48,GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST|GPUBufferUsage.UNIFORM);this.device.queue.writeBuffer(this.resetArgs,0,new Uint32Array([0,1,1,0,0,1,1,0,0,1,1,0]));
-     this.zeroMedium=this.allocate("No supplied medium stack",GI_SECONDARY_MEDIUM_BYTES,STORAGE());
-     this.zeroDirect=this.allocate("no actual direct source",16,STORAGE());
-     this.zeroOrigins=this.allocate("unavailable original physical origins",capacity*16,STORAGE());
-     this.primaryOrigins=this.allocate("actual pre-offset primary physical origins",capacity*16,STORAGE());
-     reservation?.commitSync("secondary-primary", syncBytes);
-     const exactBytes = GiExactTrace.allocationBytes(capacity);
-     const createExact = () => GiExactTrace.create(this.device, capacity, graphics.resource_accounting);
-     this.exact = compile(
-       reservation && reservation.remainingFor("secondary-primary") >= exactBytes
-         ? reservation.claim("secondary-primary", exactBytes, createExact)
-         : graphics.vram_governor.createTransportOwner(exactBytes, createExact)
-     );
-     this.releases.push(()=>{void this.exact.promise.then(v=>v.retire(),()=>undefined);});
-   } catch (error) {
-     this.destroy();
-     throw error;
-   }
- }
- get scratch():SecondaryTransportScratch|null{return this.exact.ready?{capacity:this.capacity,recordBytes:this.recordBytes,dielectric:this.dielectric,medium:this.medium,zeroMedium:this.zeroMedium,exact:this.exact.ready,hits:this.hits,legacy:this.legacy,exactMaterials:this.exactMaterials,paths:this.paths,outgoing:this.outgoing,
-   rays:this.rays,maps:this.maps,args:this.args,resetArgs:this.resetArgs,zeroDirect:this.zeroDirect,zeroOrigins:this.zeroOrigins,primaryOrigins:this.primaryOrigins}:null;}
+  readonly hits: GPUBuffer;
+  readonly legacy: GPUBuffer;
+  readonly exactMaterials: GPUBuffer;
+  readonly paths: GPUBuffer;
+  readonly outgoing: GPUBuffer;
+  readonly rays: readonly [GPUBuffer, GPUBuffer];
+  readonly maps: readonly [GPUBuffer, GPUBuffer];
+  readonly args: readonly [GPUBuffer, GPUBuffer];
+  readonly resetArgs: GPUBuffer;
+  readonly zeroMedium: GPUBuffer;
+  readonly zeroDirect: GPUBuffer;
+  readonly zeroOrigins: GPUBuffer;
+  readonly primaryOrigins: GPUBuffer;
+  readonly exact: Task<GiExactTrace>;
+  private cancelled = false;
+  private exactRetirePromise: Promise<void> | null = null;
+
+  constructor(
+    readonly graphics: GraphicsContext,
+    readonly capacity: number,
+    readonly recordBytes: number,
+    readonly dielectric: boolean,
+    readonly medium: boolean,
+    reservation?: GpuVramGroupReservation
+  ) {
+    // Own actual compact scratch. Exact trace/local owner bytes are reserved in
+    // admission separately and transfer cleanly via reservation.commitSync/claim.
+    const syncBytes = primaryBytes(capacity, recordBytes, dielectric, medium);
+    super(graphics.device, "Secondary shared actual path", syncBytes, graphics.resource_accounting);
+    try {
+      this.hits = this.allocate("actual continuation hits and source context", giSourceHeightHitBytes(capacity), STORAGE());
+      this.legacy = this.allocate("actual route status", capacity * GI_SCENE_MATERIAL_BYTES, STORAGE());
+      this.exactMaterials = this.allocate("actual unquantized source", capacity * recordBytes, STORAGE());
+      this.paths = this.allocate("actual path accumulation", capacity * giForwardPathBytes(dielectric, medium), STORAGE());
+      this.outgoing = this.allocate("actual outgoing radiance status", capacity * 16, STORAGE());
+      this.rays = [0, 1].map((i) => this.allocate("actual compact rays " + i, capacity * GI_SCENE_RAY_BYTES, STORAGE())) as [GPUBuffer, GPUBuffer];
+      this.maps = [0, 1].map((i) => this.allocate("actual compact source map " + i, capacity * 4, STORAGE())) as [GPUBuffer, GPUBuffer];
+      this.args = [0, 1].map((i) => this.allocate("actual compact count " + i, 48, ARGS())) as [GPUBuffer, GPUBuffer];
+      this.resetArgs = this.allocate("immutable empty compact dispatch", 48, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM);
+      this.device.queue.writeBuffer(this.resetArgs, 0, new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]));
+      this.zeroMedium = this.allocate("No supplied medium stack", GI_SECONDARY_MEDIUM_BYTES, STORAGE());
+      this.zeroDirect = this.allocate("no actual direct source", 16, STORAGE());
+      this.zeroOrigins = this.allocate("unavailable original physical origins", capacity * 16, STORAGE());
+      this.primaryOrigins = this.allocate("actual pre-offset primary physical origins", capacity * 16, STORAGE());
+      reservation?.commitSync("secondary-primary", syncBytes);
+      const exactBytes = GiExactTrace.allocationBytes(capacity);
+      const createExact = async (): Promise<GiExactTrace> => {
+        const created = await GiExactTrace.create(this.device, capacity, graphics.resource_accounting);
+        if (this.cancelled || !this.valid) {
+          this.exactRetirePromise ??= created.retire();
+        }
+        return created;
+      };
+      this.exact = compile(
+        reservation && reservation.remainingFor("secondary-primary") >= exactBytes
+          ? reservation.claim("secondary-primary", exactBytes, createExact)
+          : graphics.vram_governor.createTransportOwner(exactBytes, createExact)
+      );
+      this.releases.push(() => {
+        this.cancelled = true;
+        this.exactRetirePromise ??= this.exact.promise.then(
+          (v) => v.retire(),
+          () => undefined
+        );
+      });
+    } catch (error) {
+      this.cancelled = true;
+      this.destroy();
+      throw error;
+    }
+  }
+
+  override retire(): Promise<void> {
+    this.cancelled = true;
+    const base = super.retire();
+    this.exactRetirePromise ??= this.exact.promise.then(
+      (v) => v.retire(),
+      () => undefined
+    );
+    return Promise.all([base, this.exactRetirePromise]).then(() => undefined);
+  }
+
+  get scratch(): SecondaryTransportScratch | null {
+    return !this.cancelled && this.valid && this.exact.ready && this.exact.ready.valid
+      ? {
+          capacity: this.capacity,
+          recordBytes: this.recordBytes,
+          dielectric: this.dielectric,
+          medium: this.medium,
+          zeroMedium: this.zeroMedium,
+          exact: this.exact.ready,
+          hits: this.hits,
+          legacy: this.legacy,
+          exactMaterials: this.exactMaterials,
+          paths: this.paths,
+          outgoing: this.outgoing,
+          rays: this.rays,
+          maps: this.maps,
+          args: this.args,
+          resetArgs: this.resetArgs,
+          zeroDirect: this.zeroDirect,
+          zeroOrigins: this.zeroOrigins,
+          primaryOrigins: this.primaryOrigins
+        }
+      : null;
+  }
 }
 class AuxiliaryOwner extends GiGpuOwner {
  readonly wave:GPUBuffer;readonly black:GPUTexture;readonly blackView:GPUTextureView;grid:GiLightGrid|null=null;
  gridPublication:{command:GPUCommandContext;revision:number;materials:GiSceneMaterials|undefined;resources:GiLightGridResources}|null=null;
- constructor(graphics:GraphicsContext){super(graphics.device,"Secondary shared source binding",32,graphics.resource_accounting);
+ private readonly blackHandle;
+ private blackRetired=false;
+ constructor(private readonly graphics:GraphicsContext){super(graphics.device,"Secondary shared source binding",32,graphics.resource_accounting);
    this.wave=this.allocate("actual source wave uniform",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
    this.black=this.device.createTexture({label:"Secondary actual black environment",size:[1,1],format:"rgba16float",usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
    this.blackView=this.black.createView();
    const h=graphics.resource_accounting.created({kind:"texture",category:"resident",owner:"Secondary shared source binding",label:this.black.label,bytes:8},this.black);
+   this.blackHandle=h;
    this.releases.push(()=>{this.black.destroy();graphics.resource_accounting.destroyed(h);this.grid?.destroy();});
+ }
+ override retire():Promise<void>{
+   if(!this.blackRetired){this.blackRetired=true;this.graphics.resource_accounting.setRetired(this.blackHandle,true);}
+   return super.retire();
  }
 }
 /** Actual immutable per-View source containment publication. The same
@@ -330,9 +413,9 @@ export class SecondaryTransport {
  get sourceExactReceipt(){return this.sourceExactFallback?.lastReceipt??null;}
  get sourceExactReceipts(){return this.sourceExactFallback?.lastByDomain??null;}
  get sourceExactPrimaryReadiness(){return this.sourceExactFallback?.lastPrimaryReadiness??null;}
- releaseGiSourceExact():void{this.sourceExactFallback?.retire();this.sourceExactFallback=null;}
+ releaseGiSourceExact():void{this.sourceExactFallback?.retire(this);this.sourceExactFallback=null;}
  private owner:ScratchOwner|null=null;private aux:AuxiliaryOwner|null=null;private closed=false;
- private localStates=new Map<boolean,{key:string;capacity:number;task:Task<GiDynamicLocalShadow>}>();
+ private localStates=new Map<boolean,{key:string;capacity:number;task:Task<GiDynamicLocalShadow>;cancelled:boolean}>();
  private mediumOwner:SecondaryMediumSegment|null=null;
  private readonly bindGroups=new GpuBindGroupCache(16);
  private readonly pipelineLayouts=new WeakMap<GPUComputePipeline,Map<number,GPUBindGroupLayout>>();
@@ -346,6 +429,30 @@ export class SecondaryTransport {
  private boundsOwner:MediumBoundsOwner|null=null;private boundsPublication:BoundsPublication|null=null;
  private pendingBoundsReceipt:{commandId:number;allocations:number;uploads:number}|null=null;
  private readonly retiringTasks = new Set<Promise<void>>();
+ private readonly domainReceiptListeners = new Set<(receipt: SecondaryDomainTaskReceipt) => void>();
+ gpuQualificationCommandId: number | null = null;
+ private pendingSourceExactQualifications = new Map<number, Promise<boolean>[]>();
+ recordPendingSourceExactQualification(command: GPUCommandContext, promise: Promise<boolean>): void {
+   let list = this.pendingSourceExactQualifications.get(command.id);
+   if (!list) {
+     list = [];
+     this.pendingSourceExactQualifications.set(command.id, list);
+     const clear = (): void => {
+       this.pendingSourceExactQualifications.delete(command.id);
+     };
+     command.onFinished.addOne(clear);
+     command.onAborted.addOne(clear);
+   }
+   list.push(promise);
+ }
+ consumeSourceExactQualification(command: GPUCommandContext): Promise<boolean> | null {
+   const list = this.pendingSourceExactQualifications.get(command.id);
+   if (!list || list.length === 0) {
+     return null;
+   }
+   const copy = [...list];
+   return Promise.all(copy).then((results) => results.every(Boolean));
+ }
  gateActualCountClear=true;
  private continuationSerial=0;
  lastAdmissionDecision:SecondaryAdmissionDecision|null=null;
@@ -353,6 +460,17 @@ export class SecondaryTransport {
  lastCommandReceipt:{commandId:number;mode:"actual-count"|"admitted-capacity";chunks:number;admittedCount:number;serviceWaves:number;encodedServiceWaves:number;resumedWaves?:number;actualCompactWork:"gpu-indirect-unread";boundsAllocations:number;boundsUploads:number;boundsSource?:Readonly<{complete:boolean;boxes:number;boundaryComplete:boolean|null;boundaryBoxes:number;source:SecondaryMediumBounds["source"]}>}|null=null;
  constructor(private readonly graphics:GraphicsContext){}
  get capacity():number{return this.owner?.capacity??0;}
+
+ onDomainReceiptUpdated(listener: (receipt: SecondaryDomainTaskReceipt) => void): () => void {
+   this.domainReceiptListeners.add(listener);
+   return () => {
+     this.domainReceiptListeners.delete(listener);
+   };
+ }
+
+ trackExternalRetirement(task: Promise<void> | undefined): void {
+   this.trackRetire(task);
+ }
 
  private trackRetire(task: Promise<void> | undefined): void {
    if (!task) {
@@ -404,10 +522,12 @@ export class SecondaryTransport {
    }
    const boxes = source.boxes;
    const solids = source.complete ? (source.uniformSolids ?? []) : [];
-   // 16B header + 32B/box + per-solid record (48B header + up to 4 range vec4s
-   // + up to 64B compact component lookup when multi-component). publishBounds
-   // re-verifies exact finalized bytes against the same governor before growth.
-   const rawBytes = 16 + boxes.length * 32 + solids.length * 176;
+   // 16B header + 32B/box + per-solid record (64B header + up to 4 range vec4s
+   // + up to 64B compact component lookup when multi-component) + lease-level
+   // pre-certified 3D nesting table ("NEST"). publishBounds re-verifies exact
+   // finalized bytes against the same governor before growth.
+   const maxNestPairs = solids.length >= 2 ? Math.min(256, solids.length * solids.length) : 0;
+   const rawBytes = 16 + boxes.length * 32 + solids.length * 192 + 16 + maxNestPairs * 8;
    const totalBytes = Math.max(16, Math.ceil(rawBytes / 16) * 16);
    const maxBinding = this.graphics.device.limits.maxStorageBufferBindingSize;
    if (!Number.isSafeInteger(totalBytes) || totalBytes > maxBinding) {
@@ -484,7 +604,11 @@ export class SecondaryTransport {
    requiresLocal: boolean,
    wanted: number,
    viewBytes: number,
-   mediumBounds?: SecondaryMediumBounds
+   mediumBounds?: SecondaryMediumBounds,
+   options?: Readonly<{
+     callerHeldViewBytes?: number;
+     onHoldViewLease?: (lease: GpuVramSliceLease) => void;
+   }>
  ): SecondaryAdmissionStatus {
    const recordDecision = (
      status: SecondaryAdmissionStatus,
@@ -580,9 +704,13 @@ export class SecondaryTransport {
      local.key === giDynamicLocalProfileKey(giDynamicLocalProfile(q));
    const primaryRequired = primaryFits ? 0 : sharedBytes(wanted, record, dielectric, medium);
    const localRequired = !requiresLocal || localFits ? 0 : GiDynamicLocalShadow.allocationBytes(this.graphics.device, wanted);
-   const alphaBytes = requiresLocal && q.hasAlphaTestedGeometry
-     ? world.owner.reflectionAlphaReservationBytes(world, wanted)
+   const alphaQuote = requiresLocal && q.hasAlphaTestedGeometry
+     ? world.owner.reflectionAlphaReservationQuote(world, wanted)
      : 0;
+   if (alphaQuote === "pending-dependency") {
+     return recordDecision("pending-dependency", "inline alpha coverage snapshot or profile pending");
+   }
+   const alphaBytes = typeof alphaQuote === "number" ? alphaQuote : Infinity;
    if (alphaBytes === Infinity) {
      deviceLimitViolation ??= "inline alpha reservation exceeds permanent capacity limits";
    }
@@ -592,6 +720,7 @@ export class SecondaryTransport {
    if (boundsQuote.limitViolation) {
      deviceLimitViolation ??= boundsQuote.limitViolation;
    }
+   const auxRequired = this.auxiliaryBytes(medium);
    const { evaluation: quote, reservation } = acquireResourceQuoteGroup(this.graphics.vram_governor, {
      items: [
        {
@@ -619,10 +748,11 @@ export class SecondaryTransport {
        },
        {
          ownerKey: "secondary-aux",
-         bytes: this.auxiliaryBytes(medium)
+         bytes: auxRequired
        }
      ],
-     deviceLimitViolation
+     deviceLimitViolation,
+     callerHeldBytes: options?.callerHeldViewBytes ?? 0
    });
    if (quote.status !== "ready" || reservation === null) {
      return recordDecision(quote.status, quote.reason, quote);
@@ -630,7 +760,22 @@ export class SecondaryTransport {
    let primary: SecondaryTransportScratch | null = null;
    let direct: GiDynamicLocalShadow | null = null;
    let alphaReady = false;
+   let viewLease: GpuVramSliceLease | null = null;
    try {
+     if (auxRequired > 0) {
+       let committedAux = 0;
+       if (!this.aux) {
+         this.aux = new AuxiliaryOwner(this.graphics);
+         committedAux += 24;
+       }
+       if (medium && !this.mediumOwner) {
+         this.mediumOwner = new SecondaryMediumSegment(this.graphics);
+         committedAux += 80;
+       }
+       if (committedAux > 0) {
+         reservation.commitSync("secondary-aux", committedAux);
+       }
+     }
      if (boundsQuote.requiredBytes > 0) {
        const priorBounds = this.boundsOwner;
        this.boundsOwner = new MediumBoundsOwner(this.graphics, boundsQuote.totalBytes);
@@ -645,12 +790,19 @@ export class SecondaryTransport {
        !requiresLocal ||
        !q.hasAlphaTestedGeometry ||
        world.owner.reserveReflectionAlpha(world, wanted, reservation);
+     if (viewBytes > 0 && options?.onHoldViewLease) {
+       viewLease = reservation.holdSlice("reflection-view", viewBytes);
+     }
+   } catch (error) {
+     viewLease?.cancel();
+     throw error;
    } finally {
-     // Refund any unused slices (e.g. reflection-view preflight quote, aux, or
-     // partially failed allocations) immediately; async claims survive releaseAll.
+     // Refund any unused slices immediately; async claims and detached view
+     // leases survive releaseAll until committed or cancelled.
      reservation.releaseAll();
    }
    if (!primary || (requiresLocal && !direct) || !alphaReady) {
+     viewLease?.cancel();
      if (this.failure !== null) {
        throw this.failure;
      }
@@ -682,6 +834,9 @@ export class SecondaryTransport {
      }
      return recordDecision("pending-dependency", "asynchronous secondary transport owners compiling", quote);
    }
+   if (viewLease) {
+     options!.onHoldViewLease!(viewLease);
+   }
    return recordDecision("ready", null, quote);
  }
  /** Exact source GI uses the same admitted full current demand envelope as
@@ -694,6 +849,9 @@ export class SecondaryTransport {
    const largest=Math.max(1.5*GI_SCENE_HIT_BYTES,record,giForwardPathBytes(dielectric,medium),64);
    const upper=Math.min(wanted,materials.hitCapacity,Math.floor(Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize)/largest),limits.maxComputeWorkgroupsPerDimension*32);
    const g=this.graphics.vram_governor;
+   if (g.underPressure) {
+     g.reclaimForAdmission(0);
+   }
    const available = g.transportAvailableBytes - this.auxiliaryBytes(medium);
    const own=this.owner,local=this.localStates.get(dielectric);
    const fits=(n:number)=>{
@@ -702,8 +860,10 @@ export class SecondaryTransport {
      const localFits=local?.capacity!==undefined&&local.capacity>=n&&local.key===giDynamicLocalProfileKey(giDynamicLocalProfile(q));
      const primaryBytes = primaryFits ? 0 : sharedBytes(n, record, dielectric, medium);
      const localBytes = !requiresLocal || localFits ? 0 : GiDynamicLocalShadow.allocationBytes(this.graphics.device, n);
-     const alphaBytes=requiresLocal&&q.hasAlphaTestedGeometry?world.owner.reflectionAlphaReservationBytes(world,n):0;
-     return Number.isFinite(alphaBytes)&&primaryBytes+localBytes+alphaBytes+adapterBytes(n)<=available;
+     const alphaQuote = requiresLocal && q.hasAlphaTestedGeometry
+       ? world.owner.reflectionAlphaReservationQuote(world, n)
+       : 0;
+     return typeof alphaQuote === "number" && primaryBytes+localBytes+alphaQuote+adapterBytes(n)<=available;
    };
    return admittedBatch(upper, fits);
  }
@@ -740,26 +900,38 @@ export class SecondaryTransport {
  /** Entire prospective reflection replacement is evaluated against real
   * governor headroom and recovery events; replacing overlap exceeding the
   * permanent transient overlap policy is classified as unsupported-capability. */
- evaluateReflectionViewAdmission(bytes: number, replacing: boolean): ResourceQuoteEvaluation {
+ evaluateReflectionViewAdmission(
+   bytes: number,
+   replacing: boolean,
+   callerHeldBytes = 0
+ ): ResourceQuoteEvaluation {
    const g = this.graphics.vram_governor;
    const deviceLimitViolation =
      replacing && Number.isSafeInteger(bytes) && bytes > g.normalTransientOverlapBytes
        ? "reflection view replacement exceeds permanent normal transient overlap window"
        : null;
+   if (!deviceLimitViolation && Number.isSafeInteger(bytes) && bytes > 0) {
+     g.reclaimForAdmission(Math.max(0, bytes - callerHeldBytes));
+   }
    return evaluateResourceQuoteGroup(g.transportHeadroomSnapshot(), {
      items: [{ ownerKey: "reflection-view", bytes }],
-     deviceLimitViolation
+     deviceLimitViolation,
+     callerHeldBytes
    });
  }
 
- canAdmitReflectionViewBytes(bytes: number, replacing: boolean): boolean {
+ canAdmitReflectionViewBytes(
+   bytes: number,
+   replacing: boolean,
+   callerHeldBytes = 0
+ ): boolean {
    if (!Number.isSafeInteger(bytes) || bytes < 0) {
      return false;
    }
    if (bytes === 0 && !replacing) {
      return true;
    }
-   return this.evaluateReflectionViewAdmission(bytes, replacing).status === "ready";
+   return this.evaluateReflectionViewAdmission(bytes, replacing, callerHeldBytes).status === "ready";
  }
  get failure():unknown{return this.owner?.exact.failure??Array.from(this.localStates.values()).find(v=>v.task.failure!==null)?.task.failure??Array.from(cachePipelines.get(this.graphics.device)?.values()??[]).find(v=>v.failure!==null)?.failure??null;}
  /** Actual reusable primary/query scratch for Forward; Reflection uses its
@@ -843,7 +1015,7 @@ export class SecondaryTransport {
    }
    const key = giDynamicLocalProfileKey(giDynamicLocalProfile(query));
    const prior = this.localStates.get(strictStraight);
-   const compatible = prior?.key === key;
+   const compatible = prior !== undefined && !prior.cancelled && prior.key === key;
    if (compatible && prior.capacity >= desired) {
      return prior.task.ready;
    }
@@ -859,11 +1031,23 @@ export class SecondaryTransport {
      return compatible ? prior.task.ready : null;
    }
    if (prior) {
+     prior.cancelled = true;
      this.trackRetire(prior.task.promise.then((v) => v.retire(), () => undefined));
    }
    const localBytes = GiDynamicLocalShadow.allocationBytes(device, capacity);
-   const createLocal = () =>
-     GiDynamicLocalShadow.create(
+   const entry: {
+     key: string;
+     capacity: number;
+     task: Task<GiDynamicLocalShadow>;
+     cancelled: boolean;
+   } = {
+     key,
+     capacity,
+     task: null as unknown as Task<GiDynamicLocalShadow>,
+     cancelled: false
+   };
+   const createLocal = async (): Promise<GiDynamicLocalShadow> => {
+     const created = await GiDynamicLocalShadow.create(
        device,
        capacity,
        query,
@@ -871,13 +1055,18 @@ export class SecondaryTransport {
        true,
        strictStraight
      );
-   const task = compile(
+     if (entry.cancelled || this.closed) {
+       this.trackRetire(created.retire());
+     }
+     return created;
+   };
+   entry.task = compile(
      reservation && heldSlice > 0
        ? reservation.claim("secondary-local", localBytes, createLocal)
        : governor.createTransportOwner(localBytes, createLocal)
    );
-   this.localStates.set(strictStraight, { key, capacity, task });
-   return task.ready;
+   this.localStates.set(strictStraight, entry);
+   return entry.cancelled || !entry.task.ready?.valid ? null : entry.task.ready;
  }
  resolveGrid(command:GPUCommandContext,lights:GPULightCollection,referenceCamera:readonly [number,number,number],borrowed:GiLightGridResources|null,materials?:GiSceneMaterials,required=true):GiLightGridResources|null{
    if(borrowed?.publicationRevision===lights.publicationRevision)return borrowed;
@@ -953,20 +1142,78 @@ export class SecondaryTransport {
      return {...previous,allocated:false,uploaded:false};
    }
    const boxes=source?.boxes??[];
-   const certs=source?.complete&&query?(source.uniformSolids??[]).flatMap(s=>{
-     const proof=query.packedSolidCertificate(command,s);return proof?[{s,proof}]:[];
-   }):[];
-   const compVec4Count = (proof: { readonly triangles: number; readonly componentCount?: number; readonly sourcePrimComponentIds?: Uint8Array }): number => {
+   type BoundsCertEntry =
+     | {
+         readonly s: NonNullable<SecondaryMediumBounds["uniformSolids"]>[number];
+         readonly kind: "certified";
+         readonly proof: import("./SecondaryPackedSolidCertificate.js").PackedSolidCertificate;
+       }
+     | {
+         readonly s: NonNullable<SecondaryMediumBounds["uniformSolids"]>[number];
+         readonly kind: "invalid-topology" | "pending-topology";
+         readonly proof: null;
+       };
+   let hasInFlightTopologyReadback = false;
+   const certs: BoundsCertEntry[] =
+     source?.complete && query
+       ? (source.uniformSolids ?? []).flatMap<BoundsCertEntry>((s) => {
+           const status = query.packedSolidCertificateStatus(command, s);
+           if (status.status === "certified") {
+             return [{ s, kind: "certified", proof: status.certificate }];
+           }
+           if (status.status === "invalid-topology") {
+             return [{ s, kind: "invalid-topology", proof: null }];
+           }
+           if (status.status === "pending") {
+             if (status.reason === "asynchronous solid shell topology readback in flight") {
+               hasInFlightTopologyReadback = true;
+             }
+             return [{ s, kind: "pending-topology", proof: null }];
+           }
+           return [];
+         })
+       : [];
+   if (hasInFlightTopologyReadback) {
+     return null;
+   }
+   const compVec4Count = (proof: { readonly triangles: number; readonly componentCount?: number; readonly sourcePrimComponentIds?: Uint8Array } | null): number => {
+     if (!proof) {
+       return 0;
+     }
      const count = proof.componentCount ?? 1;
      return count > 1 && proof.sourcePrimComponentIds !== undefined ? Math.ceil(proof.triangles / 16) : 0;
    };
+   let nextVolIdForNest = 1;
+   const nestInputs: CertifiedSolidNestInput[] = [];
+   for (const entry of certs) {
+     if (entry.kind === "certified") {
+       const compCount = entry.proof.componentCount ?? 1;
+       nestInputs.push({
+         volumeBaseId: nextVolIdForNest,
+         componentCount: compCount,
+         allConvex: entry.proof.allConvex === true,
+         components: entry.proof.components,
+         localTriangles: entry.proof.localTriangles,
+         triangleComponentIds: entry.proof.triangleComponentIds,
+         affine: entry.s.affine,
+         mirror: entry.s.mirror,
+         worldBox: boxes[entry.s.boxIndex]
+       });
+       nextVolIdForNest += compCount;
+     }
+   }
+   const nestedPairs = wantCerts ? computeCertifiedNestedVolumePairs(nestInputs) : [];
+   const nestTableVec4s = wantCerts ? 1 + Math.ceil(nestedPairs.length / 2) : 0;
    const size =
      16 +
      boxes.length * 32 +
      certs.reduce(
-       (bytes, x) => bytes + (GI_MEDIUM_CERT_HEADER_VEC4S + x.proof.ranges.length + compVec4Count(x.proof)) * 16,
+       (bytes, x) =>
+         bytes +
+         (GI_MEDIUM_CERT_HEADER_VEC4S + (x.proof ? x.proof.ranges.length : 0) + compVec4Count(x.proof)) * 16,
        0
-     );
+     ) +
+     nestTableVec4s * 16;
    if(!Number.isSafeInteger(size)||size>this.graphics.device.limits.maxStorageBufferBindingSize)return null;
    let allocated = false;
    if (!this.boundsOwner?.valid || this.boundsOwner.capacityBytes < size) {
@@ -1007,7 +1254,19 @@ export class SecondaryTransport {
    // Strictly non-zero certified volume IDs (>= 1); disjoint components within
    // one instance receive consecutive distinct IDs [volumeBaseId .. +count-1].
    let nextVolumeId = 1;
-   for(const {s,proof} of certs){
+   for (const entry of certs) {
+     const { s, kind, proof } = entry;
+     if (kind !== "certified" || !proof) {
+       const flag =
+         kind === "pending-topology"
+           ? GI_MEDIUM_CERT_FLAG_PENDING_TOPOLOGY
+           : GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY;
+       ints.set([s.ordinal, s.material, s.product, s.generation, s.reference, 0, 0, s.boxIndex], at);
+       data.set(s.optics, at + 8);
+       ints.set([0, 0, flag, 0], at + 12);
+       at += GI_MEDIUM_CERT_HEADER_VEC4S * 4;
+       continue;
+     }
      const componentCount = proof.componentCount ?? 1;
      const compVec4s = compVec4Count(proof);
      const certFlags =
@@ -1015,14 +1274,27 @@ export class SecondaryTransport {
        (compVec4s > 0 ? GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE : 0);
      const volumeBaseId = nextVolumeId;
      nextVolumeId += componentCount;
-     ints.set([s.ordinal,s.material,s.product,s.generation,s.reference,proof.ranges.length,proof.triangles,s.boxIndex],at);
-     data.set(s.optics,at+8);
+     ints.set([s.ordinal, s.material, s.product, s.generation, s.reference, proof.ranges.length, proof.triangles, s.boxIndex], at);
+     data.set(s.optics, at + 8);
      ints.set([volumeBaseId, componentCount, certFlags, compVec4s], at + 12);
      at += GI_MEDIUM_CERT_HEADER_VEC4S * 4;
-     for(const range of proof.ranges){ints.set([range.first,range.count,0,0],at);at+=4;}
+     for (const range of proof.ranges) {
+       ints.set([range.first, range.count, 0, 0], at);
+       at += 4;
+     }
      if (compVec4s > 0 && proof.sourcePrimComponentIds) {
        bytesView.set(proof.sourcePrimComponentIds, at * 4);
        at += compVec4s * 4;
+     }
+   }
+   if (nestTableVec4s > 0) {
+     ints.set([GI_MEDIUM_NEST_TABLE_MAGIC, nestedPairs.length, 0, 0], at);
+     at += 4;
+     for (let p = 0; p < nestedPairs.length; p++) {
+       const pair = nestedPairs[p]!;
+       const wordBase = at + (p >> 1) * 4 + (p & 1) * 2;
+       ints[wordBase] = pair[0];
+       ints[wordBase + 1] = pair[1];
      }
    }
    const stage=command.allocateStagingSlice(data,4,65536);command.copyBufferToBuffer(stage.buffer,stage.offset,owner.buffer,0,size);
@@ -1031,8 +1303,119 @@ export class SecondaryTransport {
    return publication;
  }
  recordDomainTaskReceipt(command: GPUCommandContext, receipt: SecondaryDomainTaskReceipt): void {
-   const frozen = Object.freeze(receipt);
+   const check = validateSecondaryTaskSamplePair(receipt.taskState, receipt.sampleQualification);
+   if (!check.valid) {
+     throw new RangeError(check.reason ?? "Invalid secondary transport task/sample qualification pair");
+   }
+   const prior = this.lastDomainReceipts.get(receipt.domain);
+   let merged = receipt;
+   if (prior && prior.commandId === command.id) {
+     const rank = (state: SecondaryTaskState): number => {
+       switch (state) {
+         case SECONDARY_TASK_STATE.INVALID_INPUT:
+           return 8;
+         case SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY:
+           return 7;
+         case SECONDARY_TASK_STATE.CANCELLED_STALE:
+           return 6;
+         case SECONDARY_TASK_STATE.WAIT_BUDGET:
+           return 5;
+         case SECONDARY_TASK_STATE.WAIT_DEPENDENCY:
+           return 4;
+         case SECONDARY_TASK_STATE.QUEUED_REPLAY:
+         case SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION:
+           return 3;
+         case SECONDARY_TASK_STATE.RUNNABLE:
+           return 2;
+         case SECONDARY_TASK_STATE.CPU_ENCODED:
+           return 1;
+         case SECONDARY_TASK_STATE.COMPLETE:
+           return 0;
+       }
+     };
+     const worsePrior = rank(prior.taskState) > rank(receipt.taskState);
+     const resolvedState = worsePrior ? prior.taskState : receipt.taskState;
+     const resolvedQual = worsePrior ? prior.sampleQualification : receipt.sampleQualification;
+     const requestedSum = prior.requestedCount + receipt.requestedCount;
+     const cpuEncodedSum = prior.cpuEncodedCount + receipt.cpuEncodedCount;
+     const admittedSum = prior.admittedCount + receipt.admittedCount;
+     const wavesSum = prior.encodedWaves + receipt.encodedWaves;
+     const mergedClosure =
+       requestedSum > 0
+         ? verifySecondaryRequestClosure({
+             requested: requestedSum,
+             exactComplete:
+               resolvedState === SECONDARY_TASK_STATE.COMPLETE &&
+               resolvedQual === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+                 ? admittedSum
+                 : 0,
+             knownZero:
+               resolvedState === SECONDARY_TASK_STATE.COMPLETE &&
+               resolvedQual === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                 ? requestedSum
+                 : 0,
+             rrTerminated: 0,
+             qualifiedApprox: 0,
+             partial:
+               resolvedState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && admittedSum > 0
+                 ? admittedSum
+                 : 0,
+             cpuEncodedUnverified:
+               resolvedState === SECONDARY_TASK_STATE.CPU_ENCODED ? cpuEncodedSum : 0,
+             waitDependency:
+               resolvedState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
+                 ? Math.max(0, requestedSum - admittedSum)
+                 : 0,
+             waitBudget:
+               resolvedState === SECONDARY_TASK_STATE.WAIT_BUDGET
+                 ? requestedSum
+                 : (resolvedState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+                     resolvedState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+                     resolvedState === SECONDARY_TASK_STATE.COMPLETE) &&
+                     resolvedQual !== SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                   ? Math.max(0, requestedSum - admittedSum)
+                   : 0,
+             inCommandContinuation:
+               resolvedState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
+                 ? cpuEncodedSum
+                 : 0,
+             queuedReplay:
+               resolvedState === SECONDARY_TASK_STATE.QUEUED_REPLAY ? requestedSum : 0,
+             unsupported:
+               resolvedState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY
+                 ? requestedSum
+                 : 0,
+             invalid:
+               resolvedState === SECONDARY_TASK_STATE.INVALID_INPUT ? requestedSum : 0,
+             cancelledStale:
+               resolvedState === SECONDARY_TASK_STATE.CANCELLED_STALE
+                 ? requestedSum
+                 : 0
+           })
+         : null;
+     merged = {
+       ...receipt,
+       taskState: resolvedState,
+       sampleQualification: resolvedQual,
+       requestedCount: requestedSum,
+       cpuEncodedCount: cpuEncodedSum,
+       admittedCount: admittedSum,
+       gpuWorkState:
+         cpuEncodedSum > 0
+           ? "gpu-indirect-unread"
+           : prior.gpuWorkState === "known-zero" && receipt.gpuWorkState === "known-zero"
+             ? "known-zero"
+             : "not-encoded",
+       encodedWaves: wavesSum,
+       reason: worsePrior ? (prior.reason ?? receipt.reason) : (receipt.reason ?? prior.reason),
+       closure: mergedClosure
+     };
+   }
+   const frozen = Object.freeze(merged);
    this.lastDomainReceipts.set(frozen.domain, frozen);
+   for (const listener of this.domainReceiptListeners) {
+     listener(frozen);
+   }
    command.onAborted.addOne(() => {
      if (this.lastDomainReceipts.get(frozen.domain) === frozen) {
        this.lastDomainReceipts.delete(frozen.domain);
@@ -1040,27 +1423,157 @@ export class SecondaryTransport {
    });
  }
 
+ /** Upgrades a CPU-encoded or in-command continuation domain receipt using an
+  * actual post-fence GPU qualification result (reusing existing GPU counters,
+  * zero extra steady-state readback). */
+ resolveDomainGpuQualification(
+   command: GPUCommandContext,
+   domain: SecondaryTransportDomain,
+   qualified: boolean,
+   details?: Readonly<{
+     gpuActualWorkCount?: number;
+     gpuCompletedCount?: number;
+     gpuPendingCount?: number;
+     gpuContinuationCount?: number;
+     terminalQualification?: SecondarySampleQualification;
+     reason?: string | null;
+   }>
+ ): SecondaryDomainTaskReceipt | null {
+   const current = this.lastDomainReceipts.get(domain);
+   if (!current || current.commandId !== command.id) {
+     return null;
+   }
+   if (
+     current.taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ||
+     current.taskState === SECONDARY_TASK_STATE.INVALID_INPUT ||
+     current.taskState === SECONDARY_TASK_STATE.CANCELLED_STALE
+   ) {
+     return current;
+   }
+   const alreadyVerified = current.gpuWorkState === "gpu-verified";
+   const priorQualified = alreadyVerified
+     ? current.taskState === SECONDARY_TASK_STATE.COMPLETE
+     : true;
+   const subContinuation = details?.gpuContinuationCount ?? 0;
+   const subRequested = details?.gpuActualWorkCount ?? current.requestedCount;
+   const subCompleted =
+     details?.gpuCompletedCount ??
+     (qualified && subContinuation === 0 ? subRequested : 0);
+   const subPending =
+     details?.gpuPendingCount ??
+     (qualified && subContinuation === 0
+       ? 0
+       : Math.max(0, subRequested - subCompleted - subContinuation));
+   const requested =
+     alreadyVerified && details?.gpuActualWorkCount !== undefined && current.gpuActualWorkCount !== null
+       ? current.gpuActualWorkCount + details.gpuActualWorkCount
+       : subRequested;
+   const completed =
+     alreadyVerified && details?.gpuCompletedCount !== undefined && current.gpuCompletedCount !== null
+       ? current.gpuCompletedCount + details.gpuCompletedCount
+       : subCompleted;
+   const continuation =
+     alreadyVerified && current.gpuContinuationCount !== null
+       ? current.gpuContinuationCount + subContinuation
+       : subContinuation;
+   const pending =
+     alreadyVerified && current.gpuPendingCount !== null
+       ? current.gpuPendingCount + subPending
+       : subPending;
+   const effectiveQualified =
+     priorQualified &&
+     qualified &&
+     pending === 0 &&
+     continuation === 0 &&
+     completed === requested;
+   const nextState: SecondaryTaskState = effectiveQualified
+     ? SECONDARY_TASK_STATE.COMPLETE
+     : pending === 0 && continuation > 0
+       ? SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
+       : SECONDARY_TASK_STATE.WAIT_DEPENDENCY;
+   const terminalQual =
+     alreadyVerified &&
+     current.sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE &&
+     details?.terminalQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+       ? SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+       : details?.terminalQualification ??
+         (requested === 0
+           ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+           : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE);
+   const nextQualification = qualificationForSecondaryTaskState(nextState, terminalQual);
+   const clampedCompleted = Math.min(requested, Math.max(0, completed));
+   const clampedContinuation = Math.min(
+     Math.max(0, requested - clampedCompleted),
+     Math.max(0, continuation)
+   );
+   const remainingPending = Math.max(0, requested - clampedCompleted - clampedContinuation);
+   const closure =
+     requested > 0
+       ? verifySecondaryRequestClosure({
+           requested,
+           exactComplete:
+             effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+               ? requested
+               : 0,
+           knownZero:
+             effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+               ? requested
+               : 0,
+           rrTerminated:
+             effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.RR_TERMINATED
+               ? requested
+               : 0,
+           qualifiedApprox:
+             effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.QUALIFIED_APPROX
+               ? requested
+               : 0,
+           partial: effectiveQualified ? 0 : clampedCompleted,
+           cpuEncodedUnverified: 0,
+           waitDependency: effectiveQualified ? 0 : remainingPending,
+           waitBudget: 0,
+           inCommandContinuation: effectiveQualified ? 0 : clampedContinuation,
+           queuedReplay: 0,
+           unsupported: 0,
+           invalid: 0,
+           cancelledStale: 0
+         })
+       : null;
+   const updated: SecondaryDomainTaskReceipt = Object.freeze({
+     ...current,
+     taskState: nextState,
+     sampleQualification: nextQualification,
+     requestedCount: requested,
+     gpuWorkState: "gpu-verified",
+     gpuActualWorkCount: requested,
+     gpuCompletedCount: clampedCompleted,
+     gpuPendingCount: remainingPending,
+     gpuContinuationCount: clampedContinuation,
+     reason: effectiveQualified
+       ? null
+       : (!priorQualified && current.reason
+           ? current.reason
+           : (details?.reason ??
+              current.reason ??
+              (clampedContinuation > 0 && remainingPending === 0
+                ? "gpu continuation rays survived current service wave envelope"
+                : "gpu pending count non-zero"))),
+     closure
+   });
+   this.lastDomainReceipts.set(domain, updated);
+   for (const listener of this.domainReceiptListeners) {
+     listener(updated);
+   }
+   return updated;
+ }
+
  encode(command:GPUCommandContext,input:SecondaryTransportInput,borrowed?:SecondaryTransportScratch):SecondaryTransportEncoding{
    const serial=++this.continuationSerial;
-   const qualificationForState = (state: SecondaryTaskState): SecondarySampleQualification => {
-     switch (state) {
-       case SECONDARY_TASK_STATE.COMPLETE:
-       case SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION:
-       case SECONDARY_TASK_STATE.RUNNABLE:
-         return SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE;
-       case SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY:
-         return SECONDARY_SAMPLE_QUALIFICATION.UNSUPPORTED;
-       case SECONDARY_TASK_STATE.INVALID_INPUT:
-       case SECONDARY_TASK_STATE.CANCELLED_STALE:
-         return SECONDARY_SAMPLE_QUALIFICATION.INVALID;
-       default:
-         return SECONDARY_SAMPLE_QUALIFICATION.PARTIAL;
-     }
-   };
+   const qualificationForState = (state: SecondaryTaskState): SecondarySampleQualification =>
+     qualificationForSecondaryTaskState(state);
    const emitDomainReceipt = (
      taskState: SecondaryTaskState,
      sampleQualification: SecondarySampleQualification,
-     admittedCount: number,
+     cpuEncodedCount: number,
      encodedWaves: number,
      reason: string | null
    ): void => {
@@ -1068,22 +1581,33 @@ export class SecondaryTransport {
        return;
      }
      const requestedCount = Math.max(0, Number.isSafeInteger(input.count) ? input.count : 0);
+     const unAdmitted = Math.max(0, requestedCount - cpuEncodedCount);
      const closure =
        requestedCount > 0
          ? verifySecondaryRequestClosure({
              requested: requestedCount,
              exactComplete:
-               taskState === SECONDARY_TASK_STATE.COMPLETE ? admittedCount : 0,
+               taskState === SECONDARY_TASK_STATE.COMPLETE ? cpuEncodedCount : 0,
              knownZero: 0,
              rrTerminated: 0,
              qualifiedApprox: 0,
              partial: 0,
+             cpuEncodedUnverified:
+               taskState === SECONDARY_TASK_STATE.CPU_ENCODED ? cpuEncodedCount : 0,
              waitDependency:
-               taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY ? requestedCount : 0,
+               taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
+                 ? requestedCount
+                 : 0,
              waitBudget:
-               taskState === SECONDARY_TASK_STATE.WAIT_BUDGET ? requestedCount : 0,
+               taskState === SECONDARY_TASK_STATE.WAIT_BUDGET
+                 ? requestedCount
+                 : (taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+                     taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+                     taskState === SECONDARY_TASK_STATE.COMPLETE)
+                   ? unAdmitted
+                   : 0,
              inCommandContinuation:
-               taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? admittedCount : 0,
+               taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? cpuEncodedCount : 0,
              queuedReplay:
                taskState === SECONDARY_TASK_STATE.QUEUED_REPLAY ? requestedCount : 0,
              unsupported:
@@ -1100,7 +1624,13 @@ export class SecondaryTransport {
        taskState,
        sampleQualification,
        requestedCount,
-       admittedCount,
+       cpuEncodedCount,
+       admittedCount: cpuEncodedCount,
+       gpuWorkState: cpuEncodedCount > 0 ? "gpu-indirect-unread" : "not-encoded",
+       gpuActualWorkCount: null,
+       gpuCompletedCount: null,
+       gpuPendingCount: null,
+       gpuContinuationCount: null,
        encodedWaves,
        reason,
        closure
@@ -1163,7 +1693,7 @@ export class SecondaryTransport {
        support.pendingInstanceCount===0&&support.unmatchedInstanceCount===0&&support.unrepresentedAssetCount===0&&
        support.omittedAssetCount===0&&support.missingSubtreeCount===0;
      boundsReceipt=this.publishBounds(command,input.mediumBounds,input.worldQuery.epochs?.leaseSerial??0,input.query);
-     if(!boundsReceipt)return pending("actual medium containment publication unavailable",s.outgoing);
+     if(!boundsReceipt){command.clearBuffer(s.outgoing,0,input.count*16);return pending("actual medium containment publication unavailable",s.outgoing);}
      const pass=command.beginComputePass({label:"Shared actual initial medium identity"},400);pass.setPipeline(p.init);pass.setBindGroup(0,this.bindingGroup(p.init,0,{entries:[
        {binding:0,resource:{buffer:s.paths}},{binding:1,resource:{buffer:input.primaryMedium??s.zeroMedium}},{binding:2,resource:{buffer:input.primaryOrigins??s.zeroOrigins}},{binding:3,resource:{buffer:boundsReceipt.buffer,size:boundsReceipt.size}},{binding:4,resource:{buffer:input.primaryArgs,size:16}},{binding:5,resource:{buffer:aux.wave}}]}));pass.dispatchWorkgroupsIndirect(input.primaryArgs,0);pass.end();
      if(input.primaryOrigins&&input.mediumBounds?.complete===true&&input.mediumBounds.boxes.length>0&&
@@ -1326,6 +1856,6 @@ export class SecondaryTransport {
    };
    service(waves);record(attemptedWaves);return snapshot();
  }
- retire():void{if(this.closed)return;this.closed=true;this.sourceExactFallback?.retire();this.sourceExactFallback=null;this.trackRetire(this.owner?.retire());this.owner=null;this.trackRetire(this.aux?.retire());this.aux=null;for(const local of this.localStates.values())this.trackRetire(local.task.promise.then(v=>v.retire(),()=>undefined));this.localStates.clear();this.mediumOwner?.retire();this.mediumOwner=null;this.trackRetire(this.boundsOwner?.retire());this.boundsOwner=null;this.boundsPublication=null;this.pendingBoundsReceipt=null;this.bindGroups.clear();this.bindingCommand=null;this.lastCommandReceipt=null;this.lastAdmissionDecision=null;this.lastDomainReceipts.clear();}
+ retire():void{if(this.closed)return;this.closed=true;this.sourceExactFallback?.retire(this);this.sourceExactFallback=null;this.trackRetire(this.owner?.retire());this.owner=null;this.trackRetire(this.aux?.retire());this.aux=null;for(const local of this.localStates.values()){local.cancelled=true;this.trackRetire(local.task.promise.then(v=>v.retire(),()=>undefined));}this.localStates.clear();this.trackRetire(this.mediumOwner?.retire());this.mediumOwner=null;this.trackRetire(this.boundsOwner?.retire());this.boundsOwner=null;this.boundsPublication=null;this.pendingBoundsReceipt=null;this.bindGroups.clear();this.bindingCommand=null;this.lastCommandReceipt=null;this.lastAdmissionDecision=null;this.lastDomainReceipts.clear();this.domainReceiptListeners.clear();}
 }
 

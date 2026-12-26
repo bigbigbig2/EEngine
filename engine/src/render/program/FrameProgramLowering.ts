@@ -1,5 +1,16 @@
-import {secondaryDirectEnvironmentDemand,type SecondaryEnvironmentSource,type SecondaryTransportInput} from "../gi/SecondaryTransport.js";
-import { qualifyLocalDirect, qualifyNativeOit, qualifyCounterZero } from "./StartupGeometryQualification.js";
+import {
+  SECONDARY_SAMPLE_QUALIFICATION,
+  secondaryDirectEnvironmentDemand,
+  type SecondaryEnvironmentSource,
+  type SecondaryTransportInput
+} from "../gi/SecondaryTransport.js";
+import { REFL_WORLD_WORK_COUNT_OFFSET } from "../reflections/SssrAbi.js";
+import {
+  qualifyLocalDirect,
+  qualifyNativeOit,
+  qualifyCounterZero,
+  readQualifiedCounterSlices
+} from "./StartupGeometryQualification.js";
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { abortCaptureTaps, commitCaptureTaps, recordCaptureTap } from "../../devtools/CaptureTaps.js";
@@ -1824,24 +1835,77 @@ function compileSceneGraph(
           const skippedColdSourceExact = Array.from(
             frame.secondaryTransport?.sourceExactPrimaryReadiness?.values() ?? []
           ).some((entry) => entry.commandId === command.id && entry.skippedColdPrimary);
-          const giProduced = encodedGi && g.active && g.command === command && !skippedColdSourceExact;
+          const sourceExactReceipt =
+            frame.secondaryTransport?.lastDomainReceipts.get("gi-source-exact");
+          const currentSourceExact =
+            sourceExactReceipt?.commandId === command.id ? sourceExactReceipt : undefined;
+          const sourceExactUnsupported =
+            currentSourceExact?.taskState === "unsupported-capability";
+          const sourceExactInvalid =
+            currentSourceExact?.taskState === "invalid-input";
+          const sourceExactBlocked =
+            currentSourceExact !== undefined &&
+            (currentSourceExact.taskState === "wait-dependency" ||
+              currentSourceExact.taskState === "wait-budget" ||
+              currentSourceExact.taskState === "cancelled-stale");
+          const worldValid =
+            wq !== null &&
+            wq.command === command &&
+            wq.ready &&
+            wq.epochsConsistent &&
+            wq.fullMaterials !== null;
+          const giProduced =
+            encodedGi &&
+            g.active &&
+            g.command === command &&
+            g.receiverCurrent !== undefined &&
+            worldValid &&
+            !skippedColdSourceExact &&
+            !sourceExactUnsupported &&
+            !sourceExactInvalid &&
+            !sourceExactBlocked;
+          const giQualification = sourceExactInvalid
+            ? "invalid"
+            : sourceExactUnsupported
+              ? "unsupported"
+              : giProduced
+                ? "exact-complete"
+                : "pending";
+          const giReason = sourceExactInvalid
+            ? (currentSourceExact?.reason ?? "GI source-exact input invalid")
+            : sourceExactUnsupported
+              ? (currentSourceExact?.reason ?? "GI source-exact exceeds supported capability")
+              : skippedColdSourceExact || sourceExactBlocked
+                ? (currentSourceExact?.reason ?? "GI exact fractional source primary skipped while profile cold")
+                : g.receiverCurrent === undefined
+                  ? "GI current receiver resources unavailable"
+                  : "screen probes not encoded with active current world";
           receipt.produce(
             "gi",
             command,
             [g.diffuse, g.visibility, g.identity, g.octFiltered, g.probeGeometry, g.envDiffuse, g.envVisibility],
             giProduced,
-            skippedColdSourceExact
-              ? "GI exact fractional source primary skipped while profile cold"
-              : "screen probes not encoded with active current world",
-            giProduced ? "exact-complete" : "pending"
+            giReason,
+            giQualification
           );
+          if (giProduced && receipt.wants("gi")) {
+            const sourceExactGpu = frame.secondaryTransport?.consumeSourceExactQualification(command) ?? null;
+            if (sourceExactGpu !== null) {
+              receipt.qualifyGpu(
+                "gi",
+                command,
+                sourceExactGpu,
+                "GI exact fractional source transport left unresolved or overflowed hits"
+              );
+            }
+          }
           if (wq) {
             receipt.consume(
               "world",
               "gi",
               command,
               [wq],
-              encodedGi && g.active && wq.command === command && wq.fullMaterials !== null
+              encodedGi && g.active && worldValid
             );
           }
         }
@@ -2195,11 +2259,102 @@ function compileSceneGraph(
           const receipt = frame.startupOpticalReceipt;
           if (receipt) {
             const resolved = owner.frame.resolved;
-            const valid = (!frame.worldQuery?.demand.reflections || (optical.opticalCore8Required ? optical.opticalWorldRoute === "cwbvh" : optical.opticalWorldRoute === "sdf")) && (!optical.opticalSurfaceCacheRequired || optical.opticalSurfaceCache === true);
-            receipt.produce("reflection", command, [resolved.radiance, resolved.virtualMotion, resolved.statistics, resolved.secondaryBase, resolved.frameTag ?? 0], valid, "requested world-reflection route not encoded");
-            if(receipt.wants("reflection")){
-              const pending=owner.lastOpticalPendingBuffer;
-              receipt.qualifyGpu("reflection",command,pending?qualifyCounterZero(command,pending.buffer,pending.byteOffset):Promise.resolve(false),"actual reflection source/visibility/medium support pending");
+            const reflTask = frame.secondaryTransport?.lastDomainReceipts.get("reflection");
+            const curReflTask = reflTask?.commandId === command.id ? reflTask : undefined;
+            const reflUnsupported = curReflTask?.taskState === "unsupported-capability";
+            const reflInvalid = curReflTask?.taskState === "invalid-input";
+            const routeValid =
+              (!frame.worldQuery?.demand.reflections ||
+                (optical.opticalCore8Required
+                  ? optical.opticalWorldRoute === "cwbvh"
+                  : optical.opticalWorldRoute === "sdf")) &&
+              (!optical.opticalSurfaceCacheRequired || optical.opticalSurfaceCache === true);
+            const valid = routeValid && !reflUnsupported && !reflInvalid;
+            const reflQual = reflInvalid
+              ? "invalid"
+              : reflUnsupported
+                ? "unsupported"
+                : valid
+                  ? "exact-complete"
+                  : "pending";
+            receipt.produce(
+              "reflection",
+              command,
+              [resolved.radiance, resolved.virtualMotion, resolved.statistics, resolved.secondaryBase, resolved.frameTag ?? 0],
+              valid,
+              curReflTask?.reason ?? "requested world-reflection route not encoded",
+              reflQual
+            );
+            if (receipt.wants("reflection") && !reflUnsupported && !reflInvalid) {
+              const pending = owner.lastOpticalPendingBuffer;
+              const qualified =
+                pending && pending.byteOffset + 16 <= pending.buffer.size
+                  ? readQualifiedCounterSlices(command, "Startup reflection GPU qualification", [
+                      { source: pending.buffer, offset: REFL_WORLD_WORK_COUNT_OFFSET, wordCount: 1 },
+                      { source: pending.buffer, offset: pending.byteOffset, wordCount: 4 }
+                    ]).then((words) => {
+                      if (!words || words.length < 5) {
+                        frame.secondaryTransport?.resolveDomainGpuQualification(
+                          command,
+                          "reflection",
+                          false,
+                          { reason: "reflection GPU counter readback unavailable" }
+                        );
+                        return false;
+                      }
+                      const actualRays = words[0]!;
+                      const totalUnfinished = words[1]!;
+                      const tailDebt = words[2]!;
+                      const retainedOverflow = words[3]!;
+                      const continuationRays = Math.min(totalUnfinished, tailDebt);
+                      const pendingRays =
+                        Math.max(0, totalUnfinished - continuationRays) +
+                        Math.max(0, retainedOverflow - totalUnfinished);
+                      const completedRays = Math.max(0, actualRays - totalUnfinished);
+                      const ok = totalUnfinished === 0 && tailDebt === 0 && retainedOverflow === 0;
+                      const reason = ok
+                        ? null
+                        : continuationRays > 0 && pendingRays === 0
+                          ? "reflection continuation rays survived service wave envelope"
+                          : "actual reflection source/visibility/medium support pending";
+                      frame.secondaryTransport?.resolveDomainGpuQualification(
+                        command,
+                        "reflection",
+                        ok,
+                        {
+                          gpuActualWorkCount: actualRays,
+                          gpuCompletedCount: completedRays,
+                          gpuPendingCount: pendingRays,
+                          gpuContinuationCount: continuationRays,
+                          terminalQualification:
+                            actualRays === 0
+                              ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                              : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE,
+                          reason
+                        }
+                      );
+                      return ok ? true : { ok: false, failureQualification: "pending" as const, reason: reason ?? undefined };
+                    })
+                  : (pending
+                      ? qualifyCounterZero(command, pending.buffer, pending.byteOffset)
+                      : Promise.resolve(false)
+                    ).then((ok) => {
+                      frame.secondaryTransport?.resolveDomainGpuQualification(
+                        command,
+                        "reflection",
+                        ok,
+                        {
+                          reason: ok ? null : "actual reflection source/visibility/medium support pending"
+                        }
+                      );
+                      return ok;
+                    });
+              receipt.qualifyGpu(
+                "reflection",
+                command,
+                qualified,
+                "actual reflection source/visibility/medium support pending"
+              );
             }
             if (frame.worldQuery) receipt.consume("world", "reflection", command, [frame.worldQuery], valid && optical.opticalWorldRoute !== "screen");
           }
@@ -2554,16 +2709,76 @@ function compileSceneGraph(
         });
         if (receipt) {
           if (giField !== undefined && giVisibility !== undefined && giMeta !== undefined && giOctFiltered !== undefined && giProbeGeom !== undefined && giEnvDiffuse !== undefined && giEnvVisibility !== undefined) {
-            const giConsumedFully = optical?.opticalGi === true && fadeWord === 65535;
+            const giEncodedAtFullFade = optical?.opticalGi === true && fadeWord === 65535;
+            const giExactMode =
+              giEncodedAtFullFade &&
+              optical?.opticalGiReceiverCurrent === true &&
+              optical?.opticalGiSingleDiff === true;
+            const giConsumeQual = !giEncodedAtFullFade
+              ? "pending"
+              : giExactMode
+                ? "exact-complete"
+                : "provisional-approx";
+            const giConsumeReason = !giEncodedAtFullFade
+              ? "GI resolve not encoded at full uploaded fade"
+              : !optical?.opticalGiReceiverCurrent
+                ? "GI current-only receiver evaluation inactive"
+                : !optical?.opticalGiSingleDiff
+                  ? "GI far-fade IBL fallback mix active"
+                  : null;
             receipt.consume(
               "gi",
               "surface",
               command,
               [texture(giField), texture(giVisibility), texture(giMeta), texture(giOctFiltered), resources.get(giProbeGeom) as GPUBuffer, texture(giEnvDiffuse), texture(giEnvVisibility)],
-              giConsumedFully,
-              "GI resolve not encoded at full uploaded fade",
-              giConsumedFully ? "exact-complete" : "pending"
+              giExactMode,
+              giConsumeReason ?? "GI resolve not encoded at full uploaded fade",
+              giConsumeQual
             );
+            if (giExactMode && receipt.wants("gi") && optical?.opticalGiGapStatsBuffer) {
+              const provisionalFillAllowed = !captureAmortizationOff("transport.disable-provisional-gi-gap");
+              const gapQualified = readQualifiedCounterSlices(
+                command,
+                "Startup GI sub-probe gap qualification",
+                [{ source: optical.opticalGiGapStatsBuffer, offset: 0, wordCount: 2 }]
+              ).then((words) => {
+                if (!words || words.length < 2) {
+                  return false;
+                }
+                const unresolvedGapPixels = words[0]!;
+                const provisionalFillPixels = words[1]!;
+                if (owners.surface.deferredLighting) {
+                  owners.surface.deferredLighting.lastGiGapStats = Object.freeze({
+                    commandId: command.id,
+                    unresolvedGapPixels,
+                    provisionalFillPixels,
+                    provisionalFillAllowed
+                  });
+                }
+                if (unresolvedGapPixels === 0) {
+                  return true;
+                }
+                const usedProvisional = provisionalFillAllowed && provisionalFillPixels > 0;
+                return {
+                  ok: false,
+                  failureQualification: usedProvisional
+                    ? ("provisional-approx" as const)
+                    : ("pending" as const),
+                  reason: usedProvisional
+                    ? "GI sub-probe pixels used provisional gap fill"
+                    : "GI sub-probe pixels remain unresolved without screen-probe support"
+                };
+              });
+              receipt.qualifyGpu(
+                "gi",
+                command,
+                gapQualified,
+                provisionalFillAllowed
+                  ? "GI sub-probe pixels used provisional gap fill"
+                  : "GI sub-probe pixels remain unresolved without screen-probe support",
+                provisionalFillAllowed ? "provisional-approx" : "pending"
+              );
+            }
           }
           if (reflectionResolved) receipt.consume("reflection", "surface", command, [reflectionResolved.radiance, reflectionResolved.virtualMotion, reflectionResolved.statistics, reflectionResolved.secondaryBase, reflectionResolved.frameTag ?? 0], optical?.opticalReflection === true);
           if (sunShadowMask !== undefined) receipt.consume("sunShadow", "surface", command, [texture(sunShadowMask)], optical?.opticalSun === true);
@@ -3037,17 +3252,40 @@ function compileSceneGraph(
         const rt2 = owners.surface.lastProducts?.deferredGbuf?.rt2 ?? null;
         const shadowQuery = resolveInlineQuery(f);
         const pe = f.view.environment.scene.physical_environment;
-        const sunActive = Boolean(request.physicalEnvironment) && pe.solarEnabled && pe.sunDirectionWorld[1]! > 0.01;
+        const disableCausticDemandCulling = captureAmortizationOff("transport.disable-caustic-demand-culling");
+        const sunPeakRaw = pe.solarEnabled
+          ? Math.max(pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!)
+          : 0;
+        const sunPhysicallyPositive =
+          Boolean(request.physicalEnvironment) &&
+          pe.solarEnabled &&
+          sunPeakRaw > 0 &&
+          pe.sunDirectionWorld[1]! > 0;
+        const sunActive =
+          Boolean(request.physicalEnvironment) &&
+          pe.solarEnabled &&
+          (disableCausticDemandCulling ? pe.sunDirectionWorld[1]! > 0 : pe.sunDirectionWorld[1]! > 0.01);
+        const grazingSunCulled = sunPhysicallyPositive && !sunActive;
+        const preCulledCasters = f.preCulledCausticCasterCount ?? 0;
+        const preCulledEmitters =
+          (f.preCulledCausticEmitterCount ?? 0) +
+          (grazingSunCulled ? Math.max(1, casters?.length ?? 1) : 0);
         let encoded = false;
-        let causticsQualification: "exact-complete" | "no-demand" | "known-zero" | "pending" | "unsupported" = "pending";
+        let causticsQualification:
+          | "exact-complete"
+          | "no-demand"
+          | "known-zero"
+          | "provisional-approx"
+          | "pending"
+          | "unsupported" = "pending";
         let causticsValid = false;
         let causticsReason: string | null = null;
         if (
           causticsOwner &&
-          (bounds || (casters && casters.length > 0)) &&
+          (bounds || (casters && casters.length > 0) || preCulledCasters > 0) &&
           rt0 &&
           shadowQuery &&
-          (sunActive || punctualLights.length > 0)
+          (sunActive || punctualLights.length > 0 || preCulledEmitters > 0 || preCulledCasters > 0)
         ) {
           const sunDir: readonly [number, number, number] = [
             pe.sunDirectionWorld[0]!,
@@ -3087,23 +3325,30 @@ function compileSceneGraph(
             shadowQuery,
             coverageMaterials,
             hasMaskedMaterials,
-            revertSingleUnionGrid: captureAmortizationOff("revert.m5-caustics")
+            revertSingleUnionGrid: captureAmortizationOff("revert.m5-caustics"),
+            disableDemandCulling: disableCausticDemandCulling,
+            preCulledCasterCount: preCulledCasters,
+            preCulledEmitterCount: preCulledEmitters
           });
           encoded = result.encoded;
           causticsQualification = result.qualification;
           causticsValid =
-            result.outcome === "encoded" ||
-            result.outcome === "no-demand" ||
-            result.outcome === "known-zero";
+            result.qualification === "exact-complete" ||
+            result.qualification === "no-demand" ||
+            result.qualification === "known-zero";
           causticsReason = result.reason;
-        } else if (!bounds && !(casters && casters.length > 0)) {
+        } else if (!bounds && !(casters && casters.length > 0) && preCulledCasters === 0) {
           causticsQualification = "no-demand";
           causticsValid = true;
           causticsReason = "no active refractive caustic casters";
-        } else if (!sunActive && punctualLights.length === 0) {
+        } else if (!sunActive && punctualLights.length === 0 && preCulledEmitters === 0) {
           causticsQualification = "known-zero";
           causticsValid = true;
           causticsReason = "no active solar or punctual caustic illumination";
+        } else if (!sunActive && punctualLights.length === 0 && preCulledEmitters > 0) {
+          causticsQualification = "provisional-approx";
+          causticsValid = false;
+          causticsReason = "positive-support solar or punctual caustic emitters culled by demand heuristic";
         } else {
           causticsQualification = "pending";
           causticsValid = false;
@@ -3285,8 +3530,31 @@ function compileSceneGraph(
         if(optical?.wants("transparency")){
           const command=context.encoder as GPUCommandContext;
           const layers=resources.get(oit!.layers) as GPUBuffer;
-          optical.produce("transparency",command,[layers],true);
-          optical.qualifyGpu("transparency",command,qualifyNativeOit(command,layers,request.internalWidth*request.internalHeight),"actual transparent fragments exceed or invalidate exact record support");
+          const fwdTask = frame.secondaryTransport?.lastDomainReceipts.get("forward-incident");
+          const curFwd = fwdTask?.commandId === command.id ? fwdTask : undefined;
+          const fwdUnsupported = curFwd?.taskState === "unsupported-capability";
+          const fwdInvalid = curFwd?.taskState === "invalid-input";
+          const transQual = fwdInvalid
+            ? "invalid"
+            : fwdUnsupported
+              ? "unsupported"
+              : "exact-complete";
+          optical.produce(
+            "transparency",
+            command,
+            [layers],
+            !fwdUnsupported && !fwdInvalid,
+            curFwd?.reason ?? null,
+            transQual
+          );
+          if (!fwdUnsupported && !fwdInvalid) {
+            optical.qualifyGpu(
+              "transparency",
+              command,
+              qualifyNativeOit(command, layers, request.internalWidth * request.internalHeight),
+              "actual transparent fragments exceed or invalidate exact record support"
+            );
+          }
         }
         frame.job.prepared.execution.transparent?.publishDemandFeedback(
           context.encoder as GPUCommandContext,
@@ -3685,10 +3953,83 @@ function compileSceneGraph(
             opticalVirtualMotionOut: opticalVmotionOutTex,
             revertOpticalVmotion: captureAmortizationOff("revert.m6-optical-vmotion")
           }) ?? false;
-        f.startupOpticalReceipt?.consume("glass", "resolve", command, [glassGbuf, glassDepth], encoded, "glass optical resolve skipped/copied opaque");
-        if(encoded&&f.startupOpticalReceipt?.wants("glass")){
-          const pending=f.solidGlassRefractionOwner?.lastOpticalPendingBuffer;
-          f.startupOpticalReceipt.qualifyGpu("glass",command,pending?qualifyCounterZero(command,pending):Promise.resolve(false),"actual glass optical path pending");
+        const glassTask = f.secondaryTransport?.lastDomainReceipts.get("glass");
+        const curGlass = glassTask?.commandId === command.id ? glassTask : undefined;
+        const glassUnsupported = curGlass?.taskState === "unsupported-capability";
+        const glassInvalid = curGlass?.taskState === "invalid-input";
+        const glassConsumeQual = glassInvalid
+          ? "invalid"
+          : glassUnsupported
+            ? "unsupported"
+            : encoded
+              ? "exact-complete"
+              : "pending";
+        f.startupOpticalReceipt?.consume(
+          "glass",
+          "resolve",
+          command,
+          [glassGbuf, glassDepth],
+          encoded && !glassUnsupported && !glassInvalid,
+          curGlass?.reason ?? "glass optical resolve skipped/copied opaque",
+          glassConsumeQual
+        );
+        if (encoded && !glassUnsupported && !glassInvalid && f.startupOpticalReceipt?.wants("glass")) {
+          const evidence = f.solidGlassRefractionOwner?.lastOpticalPendingEvidence;
+          const pending = f.solidGlassRefractionOwner?.lastOpticalPendingBuffer;
+          const qualified =
+            evidence?.countBuffer &&
+            evidence.commandId === command.id &&
+            evidence.countBuffer.size >= 12 &&
+            evidence.buffer.size >= 12
+              ? readQualifiedCounterSlices(command, "Startup glass GPU qualification", [
+                  { source: evidence.countBuffer, offset: 0, wordCount: 3 },
+                  { source: evidence.buffer, offset: 0, wordCount: 3 }
+                ]).then((words) => {
+                  if (!words || words.length < 6) {
+                    f.secondaryTransport?.resolveDomainGpuQualification(command, "glass", false, {
+                      reason: "glass GPU counter readback unavailable"
+                    });
+                    return false;
+                  }
+                  const actualPixels = words[1]!;
+                  const totalUnfinished = words[3]!;
+                  const completedPixels = words[4]!;
+                  const continuationSurvivors = words[5]!;
+                  const continuationPixels = Math.min(totalUnfinished, continuationSurvivors);
+                  const pendingPixels = Math.max(0, totalUnfinished - continuationPixels);
+                  const ok = totalUnfinished === 0 && completedPixels === actualPixels;
+                  const reason = ok
+                    ? null
+                    : continuationPixels > 0 && pendingPixels === 0
+                      ? "glass continuation rays survived service wave envelope"
+                      : "actual glass optical path pending";
+                  f.secondaryTransport?.resolveDomainGpuQualification(command, "glass", ok, {
+                    gpuActualWorkCount: actualPixels,
+                    gpuCompletedCount: completedPixels,
+                    gpuPendingCount: pendingPixels,
+                    gpuContinuationCount: continuationPixels,
+                    terminalQualification:
+                      actualPixels === 0
+                        ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                        : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE,
+                    reason
+                  });
+                  return ok ? true : { ok: false, failureQualification: "pending" as const, reason: reason ?? undefined };
+                })
+              : (pending ? qualifyCounterZero(command, pending) : Promise.resolve(false)).then(
+                  (ok) => {
+                    f.secondaryTransport?.resolveDomainGpuQualification(command, "glass", ok, {
+                      reason: ok ? null : "actual glass optical path pending"
+                    });
+                    return ok;
+                  }
+                );
+          f.startupOpticalReceipt.qualifyGpu(
+            "glass",
+            command,
+            qualified,
+            "actual glass optical path pending"
+          );
         }
         if (f.worldQuery) f.startupOpticalReceipt?.consume("world", "glass", command, [f.worldQuery], encoded && resolveInlineQuery(f) !== null);
         if (!encoded) {
@@ -3966,8 +4307,18 @@ function compileSceneGraph(
           virtualFeedback: frame.virtualTextures?.frameFeedback
         });
         if(frame.startupOpticalReceipt?.wants("separate")){
-          frame.startupOpticalReceipt.produce("separate",command,[targetTex],true);
-          frame.startupOpticalReceipt.consume("separate","compose",command,[targetTex],true);
+          const fwdTask = frame.secondaryTransport?.lastDomainReceipts.get("forward-incident");
+          const curFwd = fwdTask?.commandId === command.id ? fwdTask : undefined;
+          const fwdUnsupported = curFwd?.taskState === "unsupported-capability";
+          const fwdInvalid = curFwd?.taskState === "invalid-input";
+          const sepQual = fwdInvalid
+            ? "invalid"
+            : fwdUnsupported
+              ? "unsupported"
+              : "exact-complete";
+          const sepValid = !fwdUnsupported && !fwdInvalid;
+          frame.startupOpticalReceipt.produce("separate",command,[targetTex],sepValid,curFwd?.reason??null,sepQual);
+          frame.startupOpticalReceipt.consume("separate","compose",command,[targetTex],sepValid,curFwd?.reason??null,sepQual);
         }
         frame.job.prepared.execution.transparent?.publishDemandFeedback(
           command,

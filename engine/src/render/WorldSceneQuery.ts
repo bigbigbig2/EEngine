@@ -259,19 +259,54 @@ export class WorldSceneQuery {
       ?Math.min(batch.capacity,snapshot.coverageMaterials.materials.capacity):0;
   }
 
+  /** Classifies prospective inline alpha reservation into exact bytes,
+   * temporary snapshot/profile pending-dependency, or permanent capacity limit. */
+  reflectionAlphaReservationQuote(
+    snapshot: WorldSceneQuerySnapshot,
+    wanted: number
+  ): number | "pending-dependency" | "unsupported-capability" {
+    const query = snapshot.inlineQuery;
+    const coverage = snapshot.coverageMaterials;
+    if (
+      this.stopped ||
+      snapshot !== this.lastSnapshot ||
+      !query ||
+      !query.valid ||
+      !coverage ||
+      !coverage.materials.valid ||
+      !this.inlineAlphaDemand
+    ) {
+      return "pending-dependency";
+    }
+    const profile = String(query.hasWindGeometry) + "/" + String(query.hasMissingSubtrees);
+    if (profile !== this.inlineAlphaProfile) {
+      return "pending-dependency";
+    }
+    const lim = this.graphics.device.limits;
+    const cap = Math.ceil(wanted / 64) * 64;
+    if (
+      cap > coverage.materials.capacity ||
+      cap * GI_SCENE_HIT_BYTES > Math.min(lim.maxBufferSize, lim.maxStorageBufferBindingSize) ||
+      cap > lim.maxComputeWorkgroupsPerDimension * 32
+    ) {
+      return "unsupported-capability";
+    }
+    const b = this.inlineAlphaBatch;
+    if (b?.valid && b.withWpo === query.hasWindGeometry && b.partial === query.hasMissingSubtrees && b.capacity >= cap) {
+      return b.anyHitFrontierBytes;
+    }
+    // An in-flight job is charged by the device governor until publication.
+    if (this.inlineAlphaPending) {
+      return 0;
+    }
+    return GiInlineShadowAlphaBatch.allocationBytes(this.graphics.device, cap);
+  }
+
   /** Actual existing coverage product may prepare its independent alpha
    * storage before next View command. Never registers old command bindings. */
   reflectionAlphaReservationBytes(snapshot:WorldSceneQuerySnapshot,wanted:number):number {
-    const query=snapshot.inlineQuery,coverage=snapshot.coverageMaterials;
-    if(snapshot!==this.lastSnapshot||!query||!query.valid||!coverage||!coverage.materials.valid||!this.inlineAlphaDemand)return Infinity;
-    const lim=this.graphics.device.limits;
-    const cap=Math.ceil(wanted/64)*64;
-    if(cap>coverage.materials.capacity||cap*GI_SCENE_HIT_BYTES>Math.min(lim.maxBufferSize,lim.maxStorageBufferBindingSize)||cap>lim.maxComputeWorkgroupsPerDimension*32)return Infinity;
-    const b=this.inlineAlphaBatch;
-    if(b?.valid&&b.withWpo===query.hasWindGeometry&&b.partial===query.hasMissingSubtrees&&b.capacity>=cap)return b.anyHitFrontierBytes;
-    // An in-flight job is charged by the device governor until publication.
-    if (this.inlineAlphaPending) return 0;
-    return GiInlineShadowAlphaBatch.allocationBytes(this.graphics.device, cap);
+    const quote = this.reflectionAlphaReservationQuote(snapshot, wanted);
+    return typeof quote === "number" ? quote : Infinity;
   }
   get reflectionAlphaPreparation():Promise<void>|null{return this.inlineAlphaPending;}
   reserveReflectionAlpha(
@@ -450,11 +485,16 @@ export class WorldSceneQuery {
       return;
     }
     const batch = this.pendingRetire.splice(0, this.pendingRetire.length);
-    void fence.catch(() => undefined).then(async () => {
-      for (const fn of batch) {
-        await fn();
-      }
-    });
+    void fence
+      .catch(() => undefined)
+      .then(async () => {
+        for (const fn of batch) {
+          await fn();
+        }
+      })
+      .finally(() => {
+        this.graphics.vram_governor?.notifyBudgetRecovery();
+      });
   }
 
   private syncMaterials(
@@ -1207,6 +1247,9 @@ export class WorldSceneQuery {
         if (lease !== null) {
           await lease.retire();
         }
+      })
+      .finally(() => {
+        this.graphics.vram_governor?.notifyBudgetRecovery();
       })
       .then(
         () => undefined,

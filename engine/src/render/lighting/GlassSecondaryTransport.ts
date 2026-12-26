@@ -10,6 +10,7 @@ import type { GiLightGridResources } from "../gi/GiLightGrid.js";
 import {
   SECONDARY_SAMPLE_QUALIFICATION,
   SECONDARY_TASK_STATE,
+  qualificationForSecondaryTaskState,
   verifySecondaryRequestClosure,
   type SecondaryDomainTaskReceipt,
   type SecondaryMediumBounds,
@@ -38,7 +39,7 @@ function prepare(device:GPUDevice){
 }
 export class GlassSecondaryTransport extends GiGpuOwner{
  static prepare(device:GPUDevice):Promise<void>{return prepare(device).promise.then(()=>undefined);}
- readonly opticalPending:GPUBuffer;private readonly params:GPUBuffer;private readonly tiles:GPUBuffer;private readonly count:GPUBuffer;private readonly args:GPUBuffer;private readonly zero:GPUBuffer;
+ readonly opticalPending:GPUBuffer;readonly count:GPUBuffer;private readonly params:GPUBuffer;private readonly tiles:GPUBuffer;private readonly args:GPUBuffer;private readonly zero:GPUBuffer;
  lastTaskReceipt: SecondaryDomainTaskReceipt | null = null;
  constructor(device:GPUDevice,readonly tileCapacity:number,accounting?:ResourceAccounting){
  super(device,"Actual Glass primary adapter",tileCapacity*4+512,accounting);
@@ -60,6 +61,12 @@ export class GlassSecondaryTransport extends GiGpuOwner{
    encodedWaves: number,
    reason: string | null
  ): void => {
+   const cpuEncodedCount =
+     taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+     taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+     taskState === SECONDARY_TASK_STATE.COMPLETE
+       ? admittedCount
+       : 0;
    const pendingLanes = Math.max(0, requestedCount - admittedCount);
    const closure =
      requestedCount > 0
@@ -73,6 +80,8 @@ export class GlassSecondaryTransport extends GiGpuOwner{
              taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && admittedCount > 0
                ? admittedCount
                : 0,
+           cpuEncodedUnverified:
+             taskState === SECONDARY_TASK_STATE.CPU_ENCODED ? cpuEncodedCount : 0,
            waitDependency:
              taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
                ? (admittedCount > 0 ? pendingLanes : requestedCount)
@@ -80,7 +89,11 @@ export class GlassSecondaryTransport extends GiGpuOwner{
            waitBudget:
              taskState === SECONDARY_TASK_STATE.WAIT_BUDGET
                ? requestedCount
-               : pendingLanes > 0 && taskState !== SECONDARY_TASK_STATE.WAIT_DEPENDENCY
+               : pendingLanes > 0 &&
+                   taskState !== SECONDARY_TASK_STATE.WAIT_DEPENDENCY &&
+                   taskState !== SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY &&
+                   taskState !== SECONDARY_TASK_STATE.INVALID_INPUT &&
+                   taskState !== SECONDARY_TASK_STATE.CANCELLED_STALE
                  ? pendingLanes
                  : 0,
            inCommandContinuation:
@@ -98,7 +111,13 @@ export class GlassSecondaryTransport extends GiGpuOwner{
      taskState,
      sampleQualification,
      requestedCount,
+     cpuEncodedCount,
      admittedCount,
+     gpuWorkState: cpuEncodedCount > 0 ? "gpu-indirect-unread" : "not-encoded",
+     gpuActualWorkCount: null,
+     gpuCompletedCount: null,
+     gpuPendingCount: null,
+     gpuContinuationCount: null,
      encodedWaves,
      reason,
      closure
@@ -183,7 +202,7 @@ export class GlassSecondaryTransport extends GiGpuOwner{
  dispatch(p[5]!,"Glass clear actual front material status",[buf(0,scratch.legacy),buf(1,this.args,16)],0);
  materials.encode(command,scratch.hits,scratch.legacy,false,feedback,lanes,undefined,this.args,0,386,"Glass exact front",undefined,0,0,undefined,0,height,scratch.exactMaterials);
  dispatch(p[3]!,"Glass actual raster-world source identity",[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,scratch.rays[0]),buf(5,scratch.hits),buf(6,scratch.exactMaterials),tex(7,input.glassGbuf.createView()),buf(8,context.descriptorHeap),buf(9,query.physicalOrdinalBuffer),buf(10,context.sourceInstances)],0);
- const solved=context.owner.encode(command,{domain:"glass",primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryLegacyStatus:{buffer:scratch.legacy,size:lanes*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:this.args,count:lanes,query,materials,worldQuery:world,lights:context.lights,lightGrid,physical:context.physical,authoredEnvironment:context.authoredEnvironment,environmentSource:context.environmentSource,directEnvironment:context.directEnvironment,cache:context.cache,visibilityEnabled:context.visibilityEnabled,feedback,frameIndex:context.frameIndex,referenceCamera:context.referenceCamera,fog:context.fog,mediumEnabled:context.mediumEnabled,applyPrimaryMedium:true,primaryCameraPresentation:true,primaryVacuumQualified:context.primaryVacuumQualified,mediumBounds:context.mediumBounds},scratch);
+ const solved=context.owner.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryLegacyStatus:{buffer:scratch.legacy,size:lanes*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:this.args,count:lanes,query,materials,worldQuery:world,lights:context.lights,lightGrid,physical:context.physical,authoredEnvironment:context.authoredEnvironment,environmentSource:context.environmentSource,directEnvironment:context.directEnvironment,cache:context.cache,visibilityEnabled:context.visibilityEnabled,feedback,frameIndex:context.frameIndex,referenceCamera:context.referenceCamera,fog:context.fog,mediumEnabled:context.mediumEnabled,applyPrimaryMedium:true,primaryCameraPresentation:true,primaryVacuumQualified:context.primaryVacuumQualified,mediumBounds:context.mediumBounds},scratch);
  const batchLanes = Math.min(lanes, Math.max(0, requestedUpper - start * 64));
  if (solved.encoded && solved.reason === null) {
    encodedLanes += batchLanes;
@@ -195,11 +214,21 @@ export class GlassSecondaryTransport extends GiGpuOwner{
    blockedReason ??= solved.reason ?? "glass secondary transport incomplete";
    lastState = solved.taskState;
  }
- dispatch(p[4]!,"Glass consume actual outgoing",[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,solved.encoded&&solved.outgoing?solved.outgoing:this.zero),tex(5,out),tex(6,input.opaqueHdr.createView()),buf(7,this.opticalPending)],0);
+ const tailArgs=solved.encoded&&solved.survivorQueue?solved.survivorQueue.args:scratch.resetArgs;
+ dispatch(p[4]!,"Glass consume actual outgoing",[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,solved.encoded&&solved.outgoing?solved.outgoing:this.zero),tex(5,out),tex(6,input.opaqueHdr.createView()),buf(7,this.opticalPending),buf(8,tailArgs,16)],0);
  }
+ const resolvedGlassState: SecondaryDomainTaskReceipt["taskState"] =
+   blockedReason === null
+     ? SECONDARY_TASK_STATE.CPU_ENCODED
+     : lastState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+         lastState === SECONDARY_TASK_STATE.COMPLETE ||
+         lastState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+         lastState === SECONDARY_TASK_STATE.RUNNABLE
+       ? SECONDARY_TASK_STATE.WAIT_DEPENDENCY
+       : lastState;
  recordGlassReceipt(
-   blockedReason === null ? lastState : SECONDARY_TASK_STATE.WAIT_DEPENDENCY,
-   blockedReason === null ? SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE : SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+   resolvedGlassState,
+   qualificationForSecondaryTaskState(resolvedGlassState),
    requestedUpper,
    encodedLanes,
    totalWaves,

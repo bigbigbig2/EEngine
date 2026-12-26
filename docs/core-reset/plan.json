@@ -742,7 +742,9 @@
             "engine/tests/contract/material-closure-v2.test.mjs",
             "engine/tests/contract/local-light-work.test.mjs",
             "engine/tests/contract/sssr.test.mjs",
-            "engine/tests/unit/gi-screen-probe.test.mjs"
+            "engine/tests/unit/gi-screen-probe.test.mjs",
+            "engine/tests/contract/secondary-transport-cmu1.test.mjs",
+            "tools/tests/transport-proof.test.mjs"
           ]
         },
         {
@@ -782,10 +784,10 @@
         },
         {
           "id": "t-proof",
-          "kind": "FIXTURE_REQUIRED",
-          "availability": "NOT_IMPLEMENTED",
+          "kind": "GPU_ORACLE",
+          "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "requirement": "Independent complete producer→all real consumers per-physical-lobe receipts, natural scene current source, statistical equivalence for random transport and product/whole-frame P."
+          "name": "core-transport-product-proof"
         },
         {
           "id": "t-shader-source",

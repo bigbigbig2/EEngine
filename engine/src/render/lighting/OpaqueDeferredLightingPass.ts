@@ -27,6 +27,8 @@ import {
 import {
   DEFERRED_SUN_SHADOW_MASK_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
+  OPAQUE_DEFERRED_GI_GAP_STATS_BINDING,
+  OPAQUE_DEFERRED_GI_GAP_STATS_BYTES,
   OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES,
@@ -99,6 +101,8 @@ export interface OpaqueDeferredWaveSpillContext {
   readonly opticalGi: boolean;
   readonly opticalGiReceiverCurrent: boolean;
   readonly opticalGiProvisionalGapFill: boolean;
+  readonly opticalGiSingleDiff: boolean;
+  readonly opticalGiGapStatsBuffer: GPUBuffer | null;
   readonly opticalReflection: boolean;
   readonly opticalSun: boolean;
   readonly opticalLocal: GPUTexture | null;
@@ -324,6 +328,13 @@ export class OpaqueDeferredLightingPass {
   /** Capture-only lighting-term buffer & RGB local/env/sun sub-term carriers (M0 / C0 / Card B / Card E); 0 B while unarmed. */
   private lightingTermsBuffer: GPUBuffer | null = null;
   private lightingTermsExtBuffer: GPUBuffer | null = null;
+  private giGapStatsBuffer: GPUBuffer | null = null;
+  lastGiGapStats: Readonly<{
+    readonly commandId: number;
+    readonly unresolvedGapPixels: number;
+    readonly provisionalFillPixels: number;
+    readonly provisionalFillAllowed: boolean;
+  }> | null = null;
   private lightingTermsInfo: { width: number; height: number; frame: number } | null = null;
   private lightingTermsFrame = 0;
   private committedEnvProfile: OpaqueDeferredLightingDescriptorProfile | null = null;
@@ -2991,6 +3002,7 @@ export class OpaqueDeferredLightingPass {
             texture(17, "unfilterable-float"),
             texture(18, "unfilterable-float"),
             texture(19, "uint"),
+            rw(OPAQUE_DEFERRED_GI_GAP_STATS_BINDING),
             ...(envTerms
               ? [{ binding: OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING, visibility: COMPUTE, buffer: { type: "read-only-storage" as const } }]
               : [])
@@ -3151,6 +3163,31 @@ export class OpaqueDeferredLightingPass {
       );
     }
     return this.paramsBuffer;
+  }
+
+  private ensureGiGapStatsBuffer(): GPUBuffer {
+    if (this.giGapStatsBuffer === null) {
+      this.giGapStatsBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "Opaque deferred/GI sub-probe gap stats",
+          size: OPAQUE_DEFERRED_GI_GAP_STATS_BYTES,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+        }),
+        OPAQUE_DEFERRED_GI_GAP_STATS_BYTES,
+        "Opaque deferred/GI sub-probe gap stats",
+        "OpaqueDeferredLighting",
+        "work-cache"
+      );
+    }
+    return this.giGapStatsBuffer;
+  }
+
+  private destroyGiGapStatsBuffer(immediate = false): void {
+    if (this.giGapStatsBuffer !== null) {
+      this.releaseTracked(this.giGapStatsBuffer, immediate);
+      this.giGapStatsBuffer = null;
+      this.bindGroups.clear();
+    }
   }
 
   private ensureLtcLutEntries(): readonly GPUBindGroupEntry[] {
@@ -3347,6 +3384,7 @@ export class OpaqueDeferredLightingPass {
       readonly giEnvDiffuse?: GPUTexture;
       readonly giEnvVisibility?: GPUTexture;
       readonly giReceiverCurrent?: GiReceiverCurrentResources;
+      readonly disableProvisionalGiGapFill?: boolean;
       readonly vbaoParams?: InlineVbaoParamsInput;
     }
   ): OpaqueDeferredWaveSpillContext | null {
@@ -4325,6 +4363,7 @@ export class OpaqueDeferredLightingPass {
     // Card D2: release half-res GI targets immediately when GI is off, even if the non-GI env PSO is still compiling asynchronously.
     if (!wantGi) {
       this.destroyHalfGiTargets();
+      this.destroyGiGapStatsBuffer();
     }
     const actualEnvKey = envProfileKey(envProfile);
     const compiledEnv = this.getReadyEnvOrKickAsync(envProfile, actualEnvKey);
@@ -4606,14 +4645,19 @@ export class OpaqueDeferredLightingPass {
         envG1Wanted.add(22);
       }
     }
+    const giGapStatsBuffer = halfGiTargets !== null ? this.ensureGiGapStatsBuffer() : null;
+    if (giGapStatsBuffer !== null) {
+      encoder.clearBuffer(giGapStatsBuffer, 0, OPAQUE_DEFERRED_GI_GAP_STATS_BYTES);
+    }
     const filteredEnvG1 = frame.lightingEntries.filter((entry) => envG1Wanted.has(entry.binding));
     const envG1Entries: GPUBindGroupEntry[] = [
       ...filteredEnvG1,
-      ...(halfGiTargets !== null
+      ...(halfGiTargets !== null && giGapStatsBuffer !== null
         ? [
             { binding: 17, resource: halfGiTargets.diffView },
             { binding: 18, resource: halfGiTargets.specView },
             { binding: 19, resource: halfGiTargets.metaView },
+            { binding: OPAQUE_DEFERRED_GI_GAP_STATS_BINDING, resource: { buffer: giGapStatsBuffer } },
             ...(lightingTerms && halfGiTargets.envBuffer !== undefined
               ? [{ binding: OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING, resource: { buffer: halfGiTargets.envBuffer } }]
               : [])
@@ -4666,12 +4710,17 @@ export class OpaqueDeferredLightingPass {
       compiledEnv.wavePipeline !== undefined
         ? { pipeline: compiledEnv.wavePipeline, g0: envG0, g1: envG1 }
         : undefined;
+    const disableProvisionalGiGapFill =
+      frame.disableProvisionalGiGapFill === true ||
+      captureAmortizationOff("transport.disable-provisional-gi-gap");
     return {
       ...(waveLocal !== undefined ? { local: waveLocal } : {}),
       replayEnvironment,
       opticalGi: halfGiTargets !== null,
       opticalGiReceiverCurrent: halfGiTargets !== null && frame.giReceiverCurrent !== undefined,
-      opticalGiProvisionalGapFill: halfGiTargets !== null && envProfile.physicalSun,
+      opticalGiProvisionalGapFill: halfGiTargets !== null && envProfile.physicalSun && !disableProvisionalGiGapFill,
+      opticalGiSingleDiff: halfGiTargets !== null && !captureAmortizationOff("revert.comp-single-diff"),
+      opticalGiGapStatsBuffer: giGapStatsBuffer,
       opticalReflection: reflections,
       opticalSun: effectiveSunShadows,
       opticalLocal: ranLocalPass ? (frame.deferredLocalDirect ?? null) : null,
@@ -4709,6 +4758,7 @@ export class OpaqueDeferredLightingPass {
 
   releaseHalfGiTargets(): void {
     this.destroyHalfGiTargets();
+    this.destroyGiGapStatsBuffer();
   }
 
   releaseFrameResources(): void {
@@ -4757,6 +4807,7 @@ export class OpaqueDeferredLightingPass {
     this.dummyDepthPyramidTexture = null;
     this.dummyDepthPyramidView = null;
     this.destroyHalfGiTargets(true);
+    this.destroyGiGapStatsBuffer(true);
     this.releaseTracked(this.dummyGiOctTexture, true);
     this.dummyGiOctTexture = null;
     this.dummyGiOctView = null;

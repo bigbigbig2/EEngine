@@ -134,6 +134,15 @@ export class GraphicsContext {
     this.buffer_allocator_native = new GPUNativeBufferAllocator(device, this.resource_accounting);
     this.buffer_allocator_staging = new GPUStagingBufferAllocator(device, this.resource_accounting);
     this.allocator_textures = new GPUTextureAllocator(device, this.resource_accounting);
+    this.vram_governor.attachDefaultTargets({
+      textureAllocator: this.allocator_textures,
+      bufferAllocator: this.buffer_allocator_main
+    });
+    const notifySubmissionSettled = (): void => {
+      this.vram_governor.notifyBudgetRecovery();
+    };
+    this.buffer_allocator_main.setSubmissionSettledListener(notifySubmissionSettled);
+    this.allocator_textures.setSubmissionSettledListener(notifySubmissionSettled);
     this.shader_modules = new ShaderModuleCache(device);
     this.pipeline_layouts = new PipelineLayoutCache(device);
     this.bind_groups = new BindGroupCache(device, this.pipeline_layouts);

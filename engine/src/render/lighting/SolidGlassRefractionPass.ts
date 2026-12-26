@@ -175,7 +175,7 @@ export class SolidGlassRefractionPass {
   private linearSamplerObj: GPUSampler | null = null;
   private paramsBuf: GPUBuffer | null = null;
   private opticalPendingBuffer:GPUBuffer|null=null;
-  private opticalPendingReceipt:Readonly<{buffer:GPUBuffer;commandId:number}>|null=null;
+  private opticalPendingReceipt:Readonly<{buffer:GPUBuffer;countBuffer?:GPUBuffer;commandId:number}>|null=null;
   get lastOpticalPendingEvidence(){return this.opticalPendingReceipt;}
   get lastOpticalPendingBuffer(){return this.opticalPendingReceipt?.buffer??this.opticalPendingBuffer;}
   private sharedGlass:GlassSecondaryTransport|null=null;
@@ -1058,7 +1058,7 @@ export class SolidGlassRefractionPass {
       if(!this.sharedGlass||!this.sharedGlass.valid||this.sharedGlass.tileCapacity<tiles){const old=this.sharedGlass;this.sharedGlass=new GlassSecondaryTransport(this.device,tiles,this.accounting);if(old)void old.retire();}
       const res=this.ensureResources();
       if(!this.sharedGlass.encode(input,input.sharedTransport,res.neutralSkyView,res.dummyVmotionOutView))return false;
-      const receipt=Object.freeze({buffer:this.sharedGlass.opticalPending,commandId:input.command.id});this.opticalPendingReceipt=receipt;
+      const receipt=Object.freeze({buffer:this.sharedGlass.opticalPending,countBuffer:this.sharedGlass.count,commandId:input.command.id});this.opticalPendingReceipt=receipt;
       input.command.onAborted.addOne(()=>{if(this.opticalPendingReceipt===receipt)this.opticalPendingReceipt=null;});
       this.opticalVirtualMotionPopulated=input.opticalVirtualMotionOut!=null;return true;
     }

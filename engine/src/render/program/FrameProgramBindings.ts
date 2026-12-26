@@ -109,6 +109,8 @@ export type SceneFrameBindings = Readonly<{
   refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
   refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;
   refractiveCasters?: readonly import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds[];
+  preCulledCausticCasterCount?: number;
+  preCulledCausticEmitterCount?: number;
   hasVisibleRefractiveSurface?: boolean;
   maxVisibleRefractiveTilesHint?: number;
   multiSlabRefractiveColsMask?: number;

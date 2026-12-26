@@ -7,7 +7,9 @@ import type {
 /**
  * Physical sample qualification for secondary transport outputs.
  * Strictly separated from scheduling/admission task state so known-zero or
- * Russian-roulette-terminated samples are never conflated with pending work.
+ * Russian-roulette-terminated samples are never conflated with pending work,
+ * and unverified CPU-encoded or in-command continuation tasks are never
+ * falsely certified as EXACT_COMPLETE.
  */
 export const SECONDARY_SAMPLE_QUALIFICATION = Object.freeze({
   EXACT_COMPLETE: "exact-complete",
@@ -23,11 +25,19 @@ export type SecondarySampleQualification =
   (typeof SECONDARY_SAMPLE_QUALIFICATION)[keyof typeof SECONDARY_SAMPLE_QUALIFICATION];
 
 /**
- * Explicit scheduling and resource-admission task state for secondary transport.
- * Recoverable budget/dependency waits are distinct from permanent capability limits.
+ * Explicit scheduling, CPU-encoding, continuation, and GPU-completion task
+ * state for secondary transport.
+ * - RUNNABLE: Resource quote admitted on CPU; no GPU commands encoded yet.
+ * - CPU_ENCODED: CPU indirect dispatches encoded into command; actual GPU work
+ *   count and physical completion remain unread until post-fence GPU verification.
+ * - IN_COMMAND_CONTINUATION: Bounded service waves encoded with an open
+ *   in-command survivor queue awaiting consumer continuation or terminal shade.
+ * - COMPLETE: Actual physical completion verified (either exact synchronous
+ *   KNOWN_ZERO or post-fence GPU counter/readback verification with 0 pending).
  */
 export const SECONDARY_TASK_STATE = Object.freeze({
   RUNNABLE: "runnable",
+  CPU_ENCODED: "cpu-encoded",
   WAIT_DEPENDENCY: "wait-dependency",
   WAIT_BUDGET: "wait-budget",
   IN_COMMAND_CONTINUATION: "in-command-continuation",
@@ -40,6 +50,12 @@ export const SECONDARY_TASK_STATE = Object.freeze({
 
 export type SecondaryTaskState =
   (typeof SECONDARY_TASK_STATE)[keyof typeof SECONDARY_TASK_STATE];
+
+export type SecondaryGpuWorkState =
+  | "not-encoded"
+  | "gpu-indirect-unread"
+  | "known-zero"
+  | "gpu-verified";
 
 /**
  * Prospective admission outcome returned by SecondaryTransport reservation APIs.
@@ -73,6 +89,8 @@ export interface ResourceQuoteGroupInput {
   readonly items: readonly ResourceQuoteItem[];
   readonly deviceLimitViolation?: string | null;
   readonly allowPressureBypass?: boolean;
+  /** Bytes already held in pendingTransportBytes by the caller's own active lease. */
+  readonly callerHeldBytes?: number;
 }
 
 export interface ResourceQuoteEvaluation {
@@ -109,7 +127,13 @@ export interface SecondaryDomainTaskReceipt {
   readonly taskState: SecondaryTaskState;
   readonly sampleQualification: SecondarySampleQualification;
   readonly requestedCount: number;
+  readonly cpuEncodedCount: number;
   readonly admittedCount: number;
+  readonly gpuWorkState: SecondaryGpuWorkState;
+  readonly gpuActualWorkCount: number | null;
+  readonly gpuCompletedCount: number | null;
+  readonly gpuPendingCount: number | null;
+  readonly gpuContinuationCount: number | null;
   readonly encodedWaves: number;
   readonly reason: string | null;
   readonly closure: SecondaryRequestClosureCheck | null;
@@ -122,6 +146,7 @@ export interface SecondaryRequestClosureCounts {
   readonly rrTerminated: number;
   readonly qualifiedApprox: number;
   readonly partial: number;
+  readonly cpuEncodedUnverified?: number;
   readonly waitDependency: number;
   readonly waitBudget: number;
   readonly inCommandContinuation: number;
@@ -136,8 +161,104 @@ export interface SecondaryRequestClosureCheck {
   readonly requested: number;
   readonly terminated: number;
   readonly pending: number;
+  readonly cpuEncodedUnverified: number;
+  readonly inCommandContinuation: number;
   readonly unaccountedDelta: number;
   readonly reason: string | null;
+}
+
+const TERMINAL_SAMPLE_QUALIFICATIONS = new Set<SecondarySampleQualification>([
+  SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE,
+  SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO,
+  SECONDARY_SAMPLE_QUALIFICATION.RR_TERMINATED,
+  SECONDARY_SAMPLE_QUALIFICATION.QUALIFIED_APPROX
+]);
+
+export function isTerminalSampleQualification(
+  qualification: SecondarySampleQualification
+): boolean {
+  return TERMINAL_SAMPLE_QUALIFICATIONS.has(qualification);
+}
+
+/**
+ * Validates that a (taskState, sampleQualification) pair obeys the hard
+ * physical separation contract: RUNNABLE, CPU_ENCODED, IN_COMMAND_CONTINUATION,
+ * WAIT_DEPENDENCY, WAIT_BUDGET, and QUEUED_REPLAY must NEVER claim a terminal
+ * qualification such as EXACT_COMPLETE.
+ */
+export function validateSecondaryTaskSamplePair(
+  taskState: SecondaryTaskState,
+  sampleQualification: SecondarySampleQualification
+): Readonly<{ valid: boolean; reason: string | null }> {
+  switch (taskState) {
+    case SECONDARY_TASK_STATE.COMPLETE:
+      return isTerminalSampleQualification(sampleQualification)
+        ? Object.freeze({ valid: true, reason: null })
+        : Object.freeze({
+            valid: false,
+            reason: `COMPLETE task cannot carry non-terminal sample qualification '${sampleQualification}'`
+          });
+    case SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY:
+      return sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.UNSUPPORTED
+        ? Object.freeze({ valid: true, reason: null })
+        : Object.freeze({
+            valid: false,
+            reason: `UNSUPPORTED_CAPABILITY task must carry 'unsupported' qualification, got '${sampleQualification}'`
+          });
+    case SECONDARY_TASK_STATE.INVALID_INPUT:
+    case SECONDARY_TASK_STATE.CANCELLED_STALE:
+      return sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.INVALID
+        ? Object.freeze({ valid: true, reason: null })
+        : Object.freeze({
+            valid: false,
+            reason: `${taskState} task must carry 'invalid' qualification, got '${sampleQualification}'`
+          });
+    case SECONDARY_TASK_STATE.RUNNABLE:
+    case SECONDARY_TASK_STATE.CPU_ENCODED:
+    case SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION:
+    case SECONDARY_TASK_STATE.WAIT_DEPENDENCY:
+    case SECONDARY_TASK_STATE.WAIT_BUDGET:
+    case SECONDARY_TASK_STATE.QUEUED_REPLAY:
+      if (isTerminalSampleQualification(sampleQualification)) {
+        return Object.freeze({
+          valid: false,
+          reason: `Forbidden terminal qualification '${sampleQualification}' for incomplete/unverified task state '${taskState}'`
+        });
+      }
+      return sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.PARTIAL
+        ? Object.freeze({ valid: true, reason: null })
+        : Object.freeze({
+            valid: false,
+            reason: `Task state '${taskState}' requires 'partial' qualification, got '${sampleQualification}'`
+          });
+  }
+}
+
+export function qualificationForSecondaryTaskState(
+  taskState: SecondaryTaskState,
+  terminalQualification: SecondarySampleQualification = SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+): SecondarySampleQualification {
+  switch (taskState) {
+    case SECONDARY_TASK_STATE.COMPLETE:
+      if (!isTerminalSampleQualification(terminalQualification)) {
+        throw new RangeError(
+          `COMPLETE task state requires a terminal sample qualification, got '${terminalQualification}'`
+        );
+      }
+      return terminalQualification;
+    case SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY:
+      return SECONDARY_SAMPLE_QUALIFICATION.UNSUPPORTED;
+    case SECONDARY_TASK_STATE.INVALID_INPUT:
+    case SECONDARY_TASK_STATE.CANCELLED_STALE:
+      return SECONDARY_SAMPLE_QUALIFICATION.INVALID;
+    case SECONDARY_TASK_STATE.RUNNABLE:
+    case SECONDARY_TASK_STATE.CPU_ENCODED:
+    case SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION:
+    case SECONDARY_TASK_STATE.WAIT_DEPENDENCY:
+    case SECONDARY_TASK_STATE.WAIT_BUDGET:
+    case SECONDARY_TASK_STATE.QUEUED_REPLAY:
+      return SECONDARY_SAMPLE_QUALIFICATION.PARTIAL;
+  }
 }
 
 /**
@@ -175,6 +296,18 @@ export function evaluateResourceQuoteGroup(
       underPressure: headroom.underPressure,
       deduplicatedOwnerCount: byOwner.size
     });
+
+  const callerHeldBytes = input.callerHeldBytes ?? 0;
+  if (!Number.isSafeInteger(callerHeldBytes) || callerHeldBytes < 0) {
+    return buildResult(
+      "invalid",
+      SECONDARY_TASK_STATE.INVALID_INPUT,
+      "none",
+      "invalid callerHeldBytes in resource quote",
+      0,
+      0
+    );
+  }
 
   for (let i = 0; i < input.items.length; i++) {
     const item = input.items[i]!;
@@ -248,21 +381,24 @@ export function evaluateResourceQuoteGroup(
     );
   }
 
+  const effectiveAvailableBytes = headroom.availableBytes + callerHeldBytes;
+  const unheldRequiredBytes = Math.max(0, requiredNewBytes - callerHeldBytes);
   const blockedByPressure =
-    headroom.underPressure && !input.allowPressureBypass && requiredNewBytes > 0;
-  const blockedByHeadroom = requiredNewBytes > headroom.availableBytes;
+    headroom.underPressure && !input.allowPressureBypass && unheldRequiredBytes > 0;
+  const blockedByHeadroom = requiredNewBytes > effectiveAvailableBytes;
 
   if (blockedByPressure || blockedByHeadroom) {
+    const otherPendingBytes = Math.max(0, headroom.pendingTransportBytes - callerHeldBytes);
     const recoveryTrigger: SecondaryBudgetRecoveryTrigger =
-      headroom.retiredBytes > 0
+      headroom.retiredBytes > 0 || (headroom.inFlightCacheBytes ?? 0) > 0
         ? "retiring-fence"
-        : headroom.pendingTransportBytes > 0
+        : otherPendingBytes > 0
           ? "pending-reservation"
-          : headroom.underPressure && headroom.reclaimableBytes > 0
+          : headroom.reclaimableBytes > 0
             ? "pressure-reclaim"
             : "none";
 
-    // Only classify as pending-budget when a concrete recovery event exists AND
+    // Only classify as pending-budget when a concrete recovery source exists AND
     // settling those events can actually create enough headroom for this quote.
     if (
       recoveryTrigger !== "none" &&
@@ -304,17 +440,33 @@ export function evaluateResourceQuoteGroup(
 
 /**
  * Evaluates and atomically reserves a multi-owner resource quote group against
- * GpuVramGovernor. Callers must transfer slices via commitSync/claim and call
- * reservation.releaseAll() in a finally block so unused or failed bytes refund.
+ * GpuVramGovernor. Synchronously reclaims idle transient allocator caches when
+ * needed before classifying an admission shortfall, avoiding early-return
+ * circular waits. Callers must transfer slices via commitSync/holdSlice/claim
+ * and call reservation.releaseAll() in a finally block.
  */
 export function acquireResourceQuoteGroup(
   governor: GpuVramGovernor,
   input: ResourceQuoteGroupInput
 ): ResourceQuoteAcquisition {
-  const evaluation = evaluateResourceQuoteGroup(
+  let evaluation = evaluateResourceQuoteGroup(
     governor.transportHeadroomSnapshot(),
     input
   );
+  if (
+    evaluation.status !== "ready" &&
+    evaluation.status !== "invalid" &&
+    !input.deviceLimitViolation
+  ) {
+    const prevUnderPressure = governor.underPressure;
+    const reclaimed = governor.reclaimForAdmission(evaluation.requiredNewBytes);
+    if (reclaimed > 0 || governor.underPressure !== prevUnderPressure) {
+      evaluation = evaluateResourceQuoteGroup(
+        governor.transportHeadroomSnapshot(),
+        input
+      );
+    }
+  }
   if (evaluation.status !== "ready") {
     return Object.freeze({ evaluation, reservation: null });
   }
@@ -331,10 +483,12 @@ export function acquireResourceQuoteGroup(
 /**
  * Enforces the secondary transport request-closure conservation equation:
  * requested === terminated + pending + unsupported + invalid + cancelledStale.
+ * CPU-encoded unverified indirect lanes belong to pending, never terminated.
  */
 export function verifySecondaryRequestClosure(
   counts: SecondaryRequestClosureCounts
 ): SecondaryRequestClosureCheck {
+  const cpuEncodedUnverified = counts.cpuEncodedUnverified ?? 0;
   const fields: readonly number[] = [
     counts.requested,
     counts.exactComplete,
@@ -342,6 +496,7 @@ export function verifySecondaryRequestClosure(
     counts.rrTerminated,
     counts.qualifiedApprox,
     counts.partial,
+    cpuEncodedUnverified,
     counts.waitDependency,
     counts.waitBudget,
     counts.inCommandContinuation,
@@ -358,6 +513,8 @@ export function verifySecondaryRequestClosure(
         requested: counts.requested,
         terminated: 0,
         pending: 0,
+        cpuEncodedUnverified: 0,
+        inCommandContinuation: 0,
         unaccountedDelta: NaN,
         reason: "request closure counts must be non-negative safe integers"
       });
@@ -371,6 +528,7 @@ export function verifySecondaryRequestClosure(
     counts.qualifiedApprox;
   const pending =
     counts.partial +
+    cpuEncodedUnverified +
     counts.waitDependency +
     counts.waitBudget +
     counts.inCommandContinuation +
@@ -388,6 +546,8 @@ export function verifySecondaryRequestClosure(
     requested: counts.requested,
     terminated,
     pending,
+    cpuEncodedUnverified,
+    inCommandContinuation: counts.inCommandContinuation,
     unaccountedDelta,
     reason:
       unaccountedDelta === 0

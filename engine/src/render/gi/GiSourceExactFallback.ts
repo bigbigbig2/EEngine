@@ -1,4 +1,5 @@
 import type {GraphicsContext} from "../../gpu/GraphicsContext.js";
+import type {GpuVramSliceLease} from "../../gpu/GpuVramGovernor.js";
 import type {GPUCommandContext} from "../../framegraph/GPUCommandContext.js";
 import {PipelineCompilationQueue} from "../../gpu/PipelineCompilationQueue.js";
 import {GiGpuOwner} from "./GiGpuOwner.js";
@@ -6,6 +7,7 @@ import {
   SECONDARY_SAMPLE_QUALIFICATION,
   SECONDARY_TASK_STATE,
   admissionStatusToTaskState,
+  qualificationForSecondaryTaskState,
   verifySecondaryRequestClosure,
   type SecondaryDomainTaskReceipt,
   type SecondaryRequestClosureCheck,
@@ -80,23 +82,94 @@ export class GiSourceExactFallback {
    const adapterBytes=(n:number)=>{
      if(this.owner?.valid&&this.owner.capacity>=Math.max(1,n))return 0;
      const g=this.graphics.vram_governor,bytes=primaryBytes(Math.max(1,n));
-     return g.underPressure || (this.owner !== null && bytes > g.normalTransientOverlapBytes) ? Infinity : bytes;
+     return this.owner !== null && bytes > g.normalTransientOverlapBytes ? Infinity : bytes;
    };
    // Full physical current request upper bound; no previous-frame cap heuristic.
    // All actual owner bytes are reserved together, including local/alpha.
    if(!context.query.standaloneTraceReady)void context.query.ensureStandaloneTrace().catch(()=>undefined);
    if(context.materials.secondaryDielectric&&!context.query.solidSpawnTraceReady)void context.query.ensureSolidSpawnTrace().catch(()=>undefined);
    if(context.materials.hasSourceHeight&&!context.query.sourceHeightContextReady)void context.query.prepareSourceHeightContext().catch(()=>undefined);
-   const wanted=transport.affordableGiSourceCapacity(context.worldQuery,context.materials,medium,requiresLocal,domain.capacity,adapterBytes);
-   const admitted=wanted>0?transport.reserveReflectionChunk(context.worldQuery,context.materials,medium,requiresLocal,wanted,adapterBytes(wanted),context.mediumBounds):"unsupported-capability";
-   const scratch=admitted==="ready"&&(!context.materials.hasSourceHeight||context.query.sourceHeightContextReady)?transport.preparePrimary(command,wanted,false,context.materials.secondaryRecordBytes,context.materials.secondaryDielectric,medium):null;
-   let capacity=Math.min(wanted,scratch?.capacity??0);
-   if(!this.owner?.valid||this.owner.capacity<Math.max(1,capacity)||(captureSourceReceipts&&this.owner.counters.size<144)){
-     if(!transport.canAdmitReflectionViewBytes(adapterBytes(capacity),this.owner!==null)){
-       capacity=0;if(!this.owner?.valid)return false;
-     }else{
-       const old=this.owner;this.owner=new Workset(this.graphics,Math.max(1,capacity));if(old)void old.retire();
+   let wanted=transport.affordableGiSourceCapacity(context.worldQuery,context.materials,medium,requiresLocal,domain.capacity,adapterBytes);
+   if (wanted === 0) {
+     this.graphics.vram_governor.reclaimForAdmission(primaryBytes(1));
+     wanted = transport.affordableGiSourceCapacity(
+       context.worldQuery,
+       context.materials,
+       medium,
+       requiresLocal,
+       domain.capacity,
+       adapterBytes
+     );
+   }
+   let viewLease = null as GpuVramSliceLease | null;
+   let capacity = 0;
+   let scratch: ReturnType<SecondaryTransport["preparePrimary"]> = null;
+   let admitted: ReturnType<SecondaryTransport["reserveReflectionChunk"]> = "unsupported-capability";
+   try {
+     const probeWanted = wanted > 0 ? wanted : 1;
+     const neededViewBytes = adapterBytes(probeWanted);
+     admitted =
+       Number.isFinite(neededViewBytes)
+         ? transport.reserveReflectionChunk(
+             context.worldQuery,
+             context.materials,
+             medium,
+             requiresLocal,
+             probeWanted,
+             neededViewBytes,
+             context.mediumBounds,
+             wanted > 0
+               ? {
+                   onHoldViewLease: (lease) => {
+                     viewLease = lease;
+                   }
+                 }
+               : undefined
+           )
+         : "unsupported-capability";
+     if (wanted === 0 && admitted === "ready") {
+       wanted = 1;
      }
+     scratch =
+       admitted === "ready" &&
+       (!context.materials.hasSourceHeight || context.query.sourceHeightContextReady)
+         ? transport.preparePrimary(
+             command,
+             wanted,
+             false,
+             context.materials.secondaryRecordBytes,
+             context.materials.secondaryDielectric,
+             medium
+           )
+         : null;
+     capacity = Math.min(wanted, scratch?.capacity ?? 0);
+     if (
+       !this.owner?.valid ||
+       this.owner.capacity < Math.max(1, capacity) ||
+       (captureSourceReceipts && this.owner.counters.size < 144)
+     ) {
+       const heldBytes = viewLease?.remainingBytes ?? 0;
+       const targetCap = Math.max(1, capacity);
+       const requiredBytes = adapterBytes(targetCap);
+       if (
+         !Number.isFinite(requiredBytes) ||
+         !transport.canAdmitReflectionViewBytes(requiredBytes, this.owner !== null, heldBytes)
+       ) {
+         capacity = 0;
+         if (!this.owner?.valid) {
+           return false;
+         }
+       } else {
+         const old = this.owner;
+         this.owner = new Workset(this.graphics, targetCap);
+         viewLease?.commit(this.owner.byteLength);
+         if (old) {
+           transport.trackExternalRetirement(old.retire());
+         }
+       }
+     }
+   } finally {
+     viewLease?.cancel();
    }
    const own=this.owner!;own.observe(command);const capture=captureSourceReceipts&&own.counters.size>=144;
    const device=this.graphics.device,rays=own.rays;
@@ -134,21 +207,26 @@ export class GiSourceExactFallback {
      // No fabricated initial physical origin/medium certificate. Existing
      // common solver explicitly pend when initial medium needs one. No cache
      // recurrence: actual outgoing is solved by the shared RR.
-     const out=transport.encode(command,{...context,domain:"gi-source-exact",primaryRays:rays,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
+     const out=transport.encode(command,{...context,domain:undefined,primaryRays:rays,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
        primaryLegacyStatus:{buffer:scratch.legacy,offset:0,size:capacity*GI_SCENE_MATERIAL_BYTES},
        primaryOrigins:scratch.primaryOrigins,primaryArgs:own.args,count:capacity,cache:null,gateActualCountClear:true,applyPrimaryMedium:true},scratch);
      encodedWaves = out.serviceWaves ?? 0;
-     taskState = out.taskState;
-     sampleQualification = out.sampleQualification;
-     taskReason = out.reason;
-     if(out.encoded&&out.reason===null&&out.outgoing&&out.paths){
+     if (out.encoded && out.reason === null && out.outgoing && out.paths) {
        const apply=command.beginComputePass({label:"GI actual fractional outgoing publication"},400);apply.setPipeline(p.apply);
        apply.setBindGroup(0,group(p.apply,[b(0,domain.hits),b(1,own.map),b(2,out.outgoing),b(4,own.args,16),b(5,own.counters),b(6,own.cfg),b(7,out.paths,capacity*giForwardPathBytes(scratch.dielectric,scratch.medium))]));
        apply.dispatchWorkgroupsIndirect(own.args,0);apply.end();
+       taskState = SECONDARY_TASK_STATE.CPU_ENCODED;
+       sampleQualification = qualificationForSecondaryTaskState(taskState);
+       taskReason = null;
+     } else {
+       taskState = out.encoded && out.reason === null ? SECONDARY_TASK_STATE.WAIT_DEPENDENCY : out.taskState;
+       sampleQualification = qualificationForSecondaryTaskState(taskState);
+       taskReason = out.reason ?? "gi source-exact outgoing publication unavailable";
      }
    } else {
      if (admitted === "pending-budget") {
        taskState = SECONDARY_TASK_STATE.WAIT_BUDGET;
+       sampleQualification = qualificationForSecondaryTaskState(taskState);
        taskReason = "gi source-exact transport awaiting budget recovery";
      } else if (admitted === "unsupported-capability") {
        taskState = SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY;
@@ -156,27 +234,41 @@ export class GiSourceExactFallback {
        taskReason = "gi source-exact transport exceeds permanent capacity";
      } else {
        taskState = SECONDARY_TASK_STATE.WAIT_DEPENDENCY;
+       sampleQualification = qualificationForSecondaryTaskState(taskState);
        taskReason = readiness.skippedColdPrimary
          ? "gi source-exact transport profile cold"
          : "gi source-exact scratch or query compiling";
      }
    }
+   const cpuEncodedCount =
+     taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+     taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
+       ? capacity
+       : 0;
    const domainTaskReceipt: SecondaryDomainTaskReceipt = Object.freeze({
      domain: "gi-source-exact",
      commandId: command.id,
      taskState,
      sampleQualification,
      requestedCount: domain.capacity,
+     cpuEncodedCount,
      admittedCount: capacity,
+     gpuWorkState: cpuEncodedCount > 0 ? "gpu-indirect-unread" : "not-encoded",
+     gpuActualWorkCount: null,
+     gpuCompletedCount: null,
+     gpuPendingCount: null,
+     gpuContinuationCount: null,
      encodedWaves,
      reason: taskReason,
      closure: verifySecondaryRequestClosure({
        requested: domain.capacity,
-       exactComplete: taskState === SECONDARY_TASK_STATE.COMPLETE ? capacity : 0,
+       exactComplete: 0,
        knownZero: 0,
        rrTerminated: 0,
        qualifiedApprox: 0,
        partial: taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && capacity > 0 ? capacity : 0,
+       cpuEncodedUnverified:
+         taskState === SECONDARY_TASK_STATE.CPU_ENCODED ? capacity : 0,
        waitDependency:
          taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
            ? (capacity > 0 ? domain.capacity - capacity : domain.capacity)
@@ -184,7 +276,9 @@ export class GiSourceExactFallback {
        waitBudget:
          taskState === SECONDARY_TASK_STATE.WAIT_BUDGET
            ? domain.capacity
-           : taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION || taskState === SECONDARY_TASK_STATE.COMPLETE
+           : taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+               taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+               taskState === SECONDARY_TASK_STATE.COMPLETE
              ? Math.max(0, domain.capacity - capacity)
              : 0,
        inCommandContinuation:
@@ -197,6 +291,80 @@ export class GiSourceExactFallback {
    });
    this.lastTaskReceiptByDomain.set(domain.domain, domainTaskReceipt);
    transport.recordDomainTaskReceipt(command, domainTaskReceipt);
+   if (
+     !capture &&
+     transport.gpuQualificationCommandId === command.id &&
+     domainTaskReceipt.taskState === SECONDARY_TASK_STATE.CPU_ENCODED &&
+     own.counters.size >= 24
+   ) {
+     const staging = device.createBuffer({
+       label: `GI fractional source qualification (${domain.domain})`,
+       size: 24,
+       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+     });
+     command.copyBufferToBuffer(own.counters, 0, staging, 0, 24);
+     const promise = new Promise<boolean>((resolve) => {
+       const cleanup = (): void => {
+         staging.destroy();
+       };
+       command.observeSubmission({
+         submitted: (fence) => {
+           void fence.then(
+             async () => {
+               try {
+                 await staging.mapAsync(GPUMapMode.READ);
+                 const x = new Uint32Array(staging.getMappedRange());
+                 const requestedCount = x[0]!;
+                 const footprintPending = x[2]!;
+                 const overflow = x[3]!;
+                 const solved = x[4]!;
+                 const unresolved = x[5]!;
+                 staging.unmap();
+                 const gpuPending = footprintPending + overflow + unresolved;
+                 const ok = gpuPending === 0 && requestedCount === solved;
+                 const updatedTask = transport.resolveDomainGpuQualification(
+                   command,
+                   "gi-source-exact",
+                   ok,
+                   {
+                     gpuActualWorkCount: requestedCount,
+                     gpuCompletedCount: solved,
+                     gpuPendingCount: gpuPending,
+                     gpuContinuationCount: 0,
+                     terminalQualification:
+                       requestedCount === 0
+                         ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                         : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+                   }
+                 );
+                 if (updatedTask && !this.stopped) {
+                   this.lastTaskReceiptByDomain.set(domain.domain, updatedTask);
+                 }
+                 resolve(ok);
+               } catch {
+                 resolve(false);
+               } finally {
+                 cleanup();
+               }
+             },
+             () => {
+               cleanup();
+               resolve(false);
+             }
+           );
+         },
+         aborted: () => {
+           cleanup();
+           resolve(false);
+         },
+         failed: () => {
+           cleanup();
+           resolve(false);
+         }
+       });
+     });
+     transport.recordPendingSourceExactQualification(command, promise);
+   }
    // Only actual diagnostic capture asks for readback. Reuse two accounted
    // buffers across commands and never map before its real submit fence.
    const free=this.readBusy.indexOf(false);
@@ -208,9 +376,28 @@ export class GiSourceExactFallback {
        const sharedHitBytes=scratch?.hits.size??0,adapterBytesNow=own.byteLength;
        const read=diag.read[free]!;this.readBusy[free]=true;
        command.copyBufferToBuffer(own.counters,0,read,0,144);
-       let finished=false;const finish=()=>{if(!finished){finished=true;this.readBusy[free]=false;if(this.stopped&&!this.readBusy.some(Boolean)){void diag.retire();this.diagnostics=null;}}};
+       let finished=false;const finish=()=>{if(!finished){finished=true;this.readBusy[free]=false;if(this.stopped&&!this.readBusy.some(Boolean)){transport.trackExternalRetirement(diag.retire());this.diagnostics=null;}}};
        const result=()=>{void read.mapAsync(GPUMapMode.READ).then(()=>{
          const x=new Uint32Array(read.getMappedRange().slice(0));read.unmap();
+         const gpuPending = x[2]! + x[3]! + x[5]!;
+         const updatedTask = transport.resolveDomainGpuQualification(
+           command,
+           "gi-source-exact",
+           gpuPending === 0 && x[0]! === x[4]!,
+           {
+             gpuActualWorkCount: x[0]!,
+             gpuCompletedCount: x[4]!,
+             gpuPendingCount: gpuPending,
+             gpuContinuationCount: 0,
+             terminalQualification:
+               x[0]! === 0
+                 ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                 : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+           }
+         );
+         if (updatedTask && !this.stopped) {
+           this.lastTaskReceiptByDomain.set(domain.domain, updatedTask);
+         }
          const closure = verifySecondaryRequestClosure({
            requested: x[0]!,
            exactComplete: x[4]!,
@@ -234,5 +421,5 @@ export class GiSourceExactFallback {
    }
    return true; // mark pass is encoded; all unresolved source hits stay Unknown
  }
- retire():void{if(this.stopped)return;this.stopped=true;void this.owner?.retire();this.owner=null;if(!this.readBusy.some(Boolean)){void this.diagnostics?.retire();this.diagnostics=null;}this.lastByDomain.clear();this.lastPrimaryReadiness.clear();this.lastTaskReceiptByDomain.clear();this.receiptIssued.clear();}
+ retire(transport?: SecondaryTransport):void{if(this.stopped)return;this.stopped=true;const track=(p:Promise<void>|undefined)=>{if(transport)transport.trackExternalRetirement(p);else void p;};track(this.owner?.retire());this.owner=null;if(!this.readBusy.some(Boolean)){track(this.diagnostics?.retire());this.diagnostics=null;}this.lastByDomain.clear();this.lastPrimaryReadiness.clear();this.lastTaskReceiptByDomain.clear();this.receiptIssued.clear();}
 }

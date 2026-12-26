@@ -70,6 +70,8 @@ export function sssrMirrorQueueCapacity(tiles: number): number {
  *  [4..67]=binHist[64], [68]=totalTraceRays, [72..135]=binOffsets[64], [136..199]=binCursors[64],
  *  [200..263]=missBinHist[64], [264..327]=missBinOffsets[64], [328..391]=missBinCursors[64] -> 400 u32 = 1600 B. */
 export const SSSR_COUNT_BYTES = 1600;
+/** Cumulative GPU world-fallback reflection ray demand across primary and secondary batches. */
+export const REFL_WORLD_WORK_COUNT_OFFSET = 392 * 4;
 /** Actual medium pending samples; not cleared by secondary continuation. */
 export const REFL_MEDIUM_PENDING_OFFSET=396*4;
 /** True compact continuation still owing physical transport after current service. */

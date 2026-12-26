@@ -18,9 +18,13 @@ export interface GpuVramGovernorOptions {
 export interface GpuVramGovernorTargets {
   readonly textureAllocator?: {
     trimTo(targetCachedBytes: number): number;
+    reclaimableCacheBytes?(targetCachedBytes?: number): number;
+    inFlightCacheBytes?(targetCachedBytes?: number): number;
   };
   readonly bufferAllocator?: {
     trimTo(targetCachedBytes: number): number;
+    reclaimableCacheBytes?(targetCachedBytes?: number): number;
+    inFlightCacheBytes?(targetCachedBytes?: number): number;
   };
   readonly virtualTextures?: {
     setMemoryPressure(high: boolean): void;
@@ -39,6 +43,7 @@ export interface GpuVramHeadroomSnapshot {
   readonly liveCommittedBytes: number;
   readonly retiredBytes: number;
   readonly reclaimableBytes: number;
+  readonly inFlightCacheBytes?: number;
   readonly pendingTransportBytes: number;
   readonly availableBytes: number;
   readonly recoverableCeilingBytes: number;
@@ -48,12 +53,22 @@ export interface GpuVramHeadroomSnapshot {
   readonly underPressure: boolean;
 }
 
+export interface GpuVramSliceLease {
+  readonly ownerKey: string;
+  readonly bytes: number;
+  readonly remainingBytes: number;
+  readonly active: boolean;
+  commit(committedBytes?: number): number;
+  cancel(): number;
+}
+
 export interface GpuVramGroupReservation {
   readonly ownerKeys: readonly string[];
   readonly reservedBytes: number;
   readonly remainingBytes: number;
   remainingFor(ownerKey: string): number;
   commitSync(ownerKey: string, committedBytes?: number): number;
+  holdSlice(ownerKey: string, requestedBytes?: number): GpuVramSliceLease;
   claim<T>(ownerKey: string, bytes: number, create: () => Promise<T>): Promise<T>;
   refund(ownerKey: string): number;
   releaseAll(): number;
@@ -92,6 +107,7 @@ export class GpuVramGovernor {
   private lastTickActions: readonly string[] = Object.freeze([]);
   private budgetRecoveryPromise: Promise<void> | null = null;
   private resolveBudgetRecovery: (() => void) | null = null;
+  private defaultTargets: GpuVramGovernorTargets = {};
 
   constructor(
     private readonly accounting: ResourceAccounting,
@@ -108,8 +124,121 @@ export class GpuVramGovernor {
     });
   }
 
+  attachDefaultTargets(targets: GpuVramGovernorTargets): void {
+    this.defaultTargets = {
+      ...this.defaultTargets,
+      ...targets
+    };
+  }
+
   get underPressure(): boolean {
     return this.activePressure;
+  }
+
+  /** Actual synchronously reclaimable idle bytes in attached transient
+   * allocators. Never reads accounting.reusableCacheBytes (which tracks
+   * persistent pass-owned work-cache LUTs/uniforms that trimTo never frees). */
+  actualReclaimableBytes(aggressive = true): number {
+    const texTarget = aggressive ? 0 : Math.max(0, Math.floor(this.pressureTransientOverlapBytes * 0.25));
+    const bufTarget = aggressive ? 0 : Math.max(0, Math.floor(this.pressureTransientOverlapBytes * 0.125));
+    const texBytes = this.defaultTargets.textureAllocator?.reclaimableCacheBytes?.(texTarget) ?? 0;
+    const bufBytes = this.defaultTargets.bufferAllocator?.reclaimableCacheBytes?.(bufTarget) ?? 0;
+    return Math.max(0, texBytes) + Math.max(0, bufBytes);
+  }
+
+  /** Cached transient pool bytes currently guarded by an in-flight submission
+   * fence; they become synchronously reclaimable once that fence resolves. */
+  actualInFlightCacheBytes(aggressive = true): number {
+    const texTarget = aggressive ? 0 : Math.max(0, Math.floor(this.pressureTransientOverlapBytes * 0.25));
+    const bufTarget = aggressive ? 0 : Math.max(0, Math.floor(this.pressureTransientOverlapBytes * 0.125));
+    const texBytes = this.defaultTargets.textureAllocator?.inFlightCacheBytes?.(texTarget) ?? 0;
+    const bufBytes = this.defaultTargets.bufferAllocator?.inFlightCacheBytes?.(bufTarget) ?? 0;
+    return Math.max(0, texBytes) + Math.max(0, bufBytes);
+  }
+
+  /** Synchronously reclaims idle cached textures/buffers and releases stale
+   * pressure hysteresis when memory already settled below releaseWatermarkBytes.
+   * Prevents circular waits where admission defers before Renderer can tick. */
+  reclaimForAdmission(requiredBytes: number): number {
+    if (
+      this.activePressure &&
+      this.releaseWatermarkBytes !== null &&
+      this.accounting.totalBytes <= this.releaseWatermarkBytes
+    ) {
+      this.activePressure = false;
+      this.defaultTargets.virtualTextures?.setMemoryPressure(false);
+      this.defaultTargets.frameCoordinator?.setTransientOverlapBudget(this.normalTransientOverlapBytes);
+      this.lastTickActions = Object.freeze(["release-pressure"]);
+      this.notifyBudgetRecovery();
+    }
+
+    const needsReclaim =
+      this.activePressure ||
+      (Number.isSafeInteger(requiredBytes) && requiredBytes > this.transportAvailableBytes);
+    if (!needsReclaim) {
+      return 0;
+    }
+
+    let reclaimed = 0;
+    const texAlloc = this.defaultTargets.textureAllocator;
+    const bufAlloc = this.defaultTargets.bufferAllocator;
+    const pressureTexCap = Math.max(0, Math.floor(this.pressureTransientOverlapBytes * 0.25));
+    const pressureBufCap = Math.max(0, Math.floor(this.pressureTransientOverlapBytes * 0.125));
+
+    if (texAlloc) {
+      const freed = texAlloc.trimTo(pressureTexCap);
+      if (freed > 0) {
+        this.reclaimedTextureBytes += freed;
+        reclaimed += freed;
+      }
+    }
+    if (bufAlloc) {
+      const freed = bufAlloc.trimTo(pressureBufCap);
+      if (freed > 0) {
+        this.reclaimedBufferBytes += freed;
+        reclaimed += freed;
+      }
+    }
+
+    const stillShort =
+      this.activePressure ||
+      (Number.isSafeInteger(requiredBytes) && requiredBytes > this.transportAvailableBytes);
+    if (stillShort) {
+      if (texAlloc) {
+        const freed = texAlloc.trimTo(0);
+        if (freed > 0) {
+          this.reclaimedTextureBytes += freed;
+          reclaimed += freed;
+        }
+      }
+      if (bufAlloc && (this.activePressure || requiredBytes > this.transportAvailableBytes)) {
+        const freed = bufAlloc.trimTo(0);
+        if (freed > 0) {
+          this.reclaimedBufferBytes += freed;
+          reclaimed += freed;
+        }
+      }
+    }
+
+    if (
+      this.activePressure &&
+      this.releaseWatermarkBytes !== null &&
+      this.accounting.totalBytes <= this.releaseWatermarkBytes
+    ) {
+      this.activePressure = false;
+      this.defaultTargets.virtualTextures?.setMemoryPressure(false);
+      this.defaultTargets.frameCoordinator?.setTransientOverlapBudget(this.normalTransientOverlapBytes);
+      this.lastTickActions = Object.freeze(
+        reclaimed > 0 ? [`reclaim-admission:${reclaimed}`, "release-pressure"] : ["release-pressure"]
+      );
+      this.notifyBudgetRecovery();
+      return reclaimed;
+    }
+
+    if (reclaimed > 0) {
+      this.notifyBudgetRecovery();
+    }
+    return reclaimed;
   }
 
   /** Retiring bytes are already included in totalBytes. Without a device
@@ -146,22 +275,22 @@ export class GpuVramGovernor {
     const currentBytes = this.accounting.totalBytes;
     const liveCommittedBytes = this.accounting.liveBytes;
     const retiredBytes = this.accounting.currentRetiredBytes;
-    const reclaimableBytes = this.accounting.reusableCacheBytes;
+    const reclaimableBytes = this.actualReclaimableBytes(true);
+    const inFlightCacheBytes = this.actualInFlightCacheBytes(true);
     const pendingTransportBytes = this.pendingTransportBytes;
     const availableBytes = this.transportAvailableBytes;
-    const hasRecoveryEvent =
-      retiredBytes > 0 ||
-      pendingTransportBytes > 0 ||
-      (this.activePressure && reclaimableBytes > 0);
+    const hasAsyncEvent = retiredBytes > 0 || pendingTransportBytes > 0 || inFlightCacheBytes > 0;
+    const hasSyncReclaim = reclaimableBytes > 0;
+    const hasRecoveryEvent = hasAsyncEvent || hasSyncReclaim;
     const recoverableAfterEventsBytes =
       this.softWatermarkBytes === null
-        ? hasRecoveryEvent
+        ? hasAsyncEvent
           ? this.normalTransientOverlapBytes
           : availableBytes
         : Math.max(
             0,
             this.softWatermarkBytes -
-              Math.max(0, liveCommittedBytes - (this.activePressure ? reclaimableBytes : 0))
+              Math.max(0, liveCommittedBytes - reclaimableBytes - inFlightCacheBytes)
           );
 
     return Object.freeze({
@@ -171,10 +300,14 @@ export class GpuVramGovernor {
       liveCommittedBytes,
       retiredBytes,
       reclaimableBytes,
+      inFlightCacheBytes,
       pendingTransportBytes,
       availableBytes,
       recoverableCeilingBytes: this.transportRecoverableCeilingBytes,
-      recoverableAfterEventsBytes,
+      recoverableAfterEventsBytes:
+        this.activePressure && !hasRecoveryEvent && this.releaseWatermarkBytes !== null && currentBytes > this.releaseWatermarkBytes
+          ? 0
+          : recoverableAfterEventsBytes,
       hasRecoveryEvent,
       normalTransientOverlapBytes: this.normalTransientOverlapBytes,
       underPressure: this.activePressure
@@ -193,15 +326,16 @@ export class GpuVramGovernor {
     resolve();
   }
 
-  /** Returns a wakeup promise only when a concrete asynchronous budget
-   * recovery source currently exists; otherwise returns null so callers
-   * never deadlock waiting for an event that cannot happen. */
+  /** Returns a wakeup promise ONLY when a concrete asynchronous budget
+   * recovery source (in-flight GPU retirement fence or async reservation claim)
+   * currently exists. Synchronous cache reclamation is executed immediately
+   * and is NEVER awaited as an asynchronous promise. */
   waitForBudgetRecovery(): Promise<void> | null {
-    const hasConcreteEvent =
+    const hasConcreteAsyncEvent =
       this.accounting.currentRetiredBytes > 0 ||
       this.pendingTransportBytes > 0 ||
-      (this.activePressure && this.accounting.reusableCacheBytes > 0);
-    if (!hasConcreteEvent) {
+      this.actualInFlightCacheBytes(true) > 0;
+    if (!hasConcreteAsyncEvent) {
       return null;
     }
     if (this.budgetRecoveryPromise === null) {
@@ -213,8 +347,9 @@ export class GpuVramGovernor {
   }
 
   /** Atomically reserves a multi-owner prospective slice in pendingTransportBytes
-   * so concurrent or sequenced owners transfer ownership synchronously (commitSync)
-   * or asynchronously (claim) without double-counting or leaking on failure. */
+   * so concurrent or sequenced owners transfer ownership synchronously (commitSync),
+   * hold across frame-phase gaps (holdSlice), or claim asynchronously (claim)
+   * without double-counting or leaking on failure. */
   reserveTransportGroup(slices: ReadonlyMap<string, number>): GpuVramGroupReservation {
     let total = 0;
     const remaining = new Map<string, number>();
@@ -238,7 +373,7 @@ export class GpuVramGovernor {
       if (bytes <= 0) {
         return;
       }
-      this.pendingTransportBytes -= bytes;
+      this.pendingTransportBytes = Math.max(0, this.pendingTransportBytes - bytes);
       this.notifyBudgetRecovery();
     };
 
@@ -275,6 +410,41 @@ export class GpuVramGovernor {
         const taken = takeFromSlice(ownerKey, target);
         subtractPending(taken);
         return taken;
+      },
+      holdSlice(ownerKey: string, requestedBytes?: number): GpuVramSliceLease {
+        const held = remaining.get(ownerKey) ?? 0;
+        const target = requestedBytes === undefined ? held : requestedBytes;
+        const detached = takeFromSlice(ownerKey, target);
+        let leaseRemaining = detached;
+        return {
+          ownerKey,
+          bytes: detached,
+          get remainingBytes(): number {
+            return leaseRemaining;
+          },
+          get active(): boolean {
+            return leaseRemaining > 0;
+          },
+          commit(committedBytes?: number): number {
+            if (leaseRemaining <= 0) {
+              return 0;
+            }
+            const want = committedBytes === undefined ? leaseRemaining : committedBytes;
+            if (!Number.isSafeInteger(want) || want < 0) {
+              throw new RangeError(`Invalid lease commit for '${ownerKey}'`);
+            }
+            const used = Math.min(leaseRemaining, want);
+            leaseRemaining -= used;
+            subtractPending(used);
+            return used;
+          },
+          cancel(): number {
+            const refunded = leaseRemaining;
+            leaseRemaining = 0;
+            subtractPending(refunded);
+            return refunded;
+          }
+        };
       },
       claim: async <T>(ownerKey: string, bytes: number, create: () => Promise<T>): Promise<T> => {
         if (!Number.isSafeInteger(bytes) || bytes < 0) {
@@ -326,7 +496,7 @@ export class GpuVramGovernor {
     try {
       return await create();
     } finally {
-      this.pendingTransportBytes -= bytes;
+      this.pendingTransportBytes = Math.max(0, this.pendingTransportBytes - bytes);
       this.notifyBudgetRecovery();
     }
   }
@@ -334,8 +504,21 @@ export class GpuVramGovernor {
   /**
    * 每帧边界执行一次。低于水位时零分配快路径退出；超水位时按 5 级优先顺序回收。
    */
-  tick(frameIndex: number, targets: GpuVramGovernorTargets): boolean {
-    if (this.softWatermarkBytes === null || this.releaseWatermarkBytes === null) return false;
+  tick(frameIndex: number, targets: GpuVramGovernorTargets = {}): boolean {
+    const merged: GpuVramGovernorTargets = {
+      ...this.defaultTargets,
+      ...targets
+    };
+    this.defaultTargets = {
+      ...this.defaultTargets,
+      ...(targets.textureAllocator ? { textureAllocator: targets.textureAllocator } : {}),
+      ...(targets.bufferAllocator ? { bufferAllocator: targets.bufferAllocator } : {}),
+      ...(targets.virtualTextures ? { virtualTextures: targets.virtualTextures } : {}),
+      ...(targets.frameCoordinator ? { frameCoordinator: targets.frameCoordinator } : {})
+    };
+    if (this.softWatermarkBytes === null || this.releaseWatermarkBytes === null) {
+      return false;
+    }
     const currentBytes = this.accounting.totalBytes;
     if (!this.activePressure && currentBytes <= this.softWatermarkBytes) {
       if (this.lastTickActions.length > 0) {
@@ -346,8 +529,8 @@ export class GpuVramGovernor {
 
     if (this.activePressure && currentBytes <= this.releaseWatermarkBytes) {
       this.activePressure = false;
-      targets.virtualTextures?.setMemoryPressure(false);
-      targets.frameCoordinator?.setTransientOverlapBudget(this.normalTransientOverlapBytes);
+      merged.virtualTextures?.setMemoryPressure(false);
+      merged.frameCoordinator?.setTransientOverlapBudget(this.normalTransientOverlapBytes);
       this.lastActionFrame = frameIndex;
       this.lastTickActions = Object.freeze(["release-pressure"]);
       this.notifyBudgetRecovery();
@@ -364,9 +547,9 @@ export class GpuVramGovernor {
     const excess = Math.max(0, currentBytes - this.releaseWatermarkBytes);
 
     // 1. 裁剪瞬态纹理闲置缓存
-    if (targets.textureAllocator && this.accounting.totalBytes > this.releaseWatermarkBytes) {
+    if (merged.textureAllocator && this.accounting.totalBytes > this.releaseWatermarkBytes) {
       const targetCached = Math.max(0, Math.floor(this.pressureTransientOverlapBytes * 0.25));
-      const freed = targets.textureAllocator.trimTo(targetCached);
+      const freed = merged.textureAllocator.trimTo(targetCached);
       if (freed > 0) {
         this.reclaimedTextureBytes += freed;
         actions.push(`trim-textures:${freed}`);
@@ -374,28 +557,67 @@ export class GpuVramGovernor {
     }
 
     // 2. 裁剪瞬态缓冲闲置缓存
-    if (targets.bufferAllocator && this.accounting.totalBytes > this.releaseWatermarkBytes) {
+    if (merged.bufferAllocator && this.accounting.totalBytes > this.releaseWatermarkBytes) {
       const targetCached = Math.max(0, Math.floor(this.pressureTransientOverlapBytes * 0.125));
-      const freed = targets.bufferAllocator.trimTo(targetCached);
+      const freed = merged.bufferAllocator.trimTo(targetCached);
       if (freed > 0) {
         this.reclaimedBufferBytes += freed;
         actions.push(`trim-buffers:${freed}`);
       }
     }
 
+    // 2b. 若仅剩余闲置瞬态池使总驻留高于释放滞回线（完全回收闲置池即可解除压力态），按需继续回收以防止滞回锁死
+    const texIdle = merged.textureAllocator?.reclaimableCacheBytes?.(0) ?? 0;
+    const bufIdle = merged.bufferAllocator?.reclaimableCacheBytes?.(0) ?? 0;
+    const remainingIdle = texIdle + bufIdle;
+    if (
+      remainingIdle > 0 &&
+      this.accounting.totalBytes > this.releaseWatermarkBytes &&
+      this.accounting.totalBytes - remainingIdle <= this.releaseWatermarkBytes
+    ) {
+      if (merged.textureAllocator && texIdle > 0 && this.accounting.totalBytes > this.releaseWatermarkBytes) {
+        const needed = this.accounting.totalBytes - this.releaseWatermarkBytes;
+        const freed = merged.textureAllocator.trimTo(Math.max(0, texIdle - needed));
+        if (freed > 0) {
+          this.reclaimedTextureBytes += freed;
+          actions.push(`trim-textures-aggressive:${freed}`);
+        }
+      }
+      if (merged.bufferAllocator && bufIdle > 0 && this.accounting.totalBytes > this.releaseWatermarkBytes) {
+        const needed = this.accounting.totalBytes - this.releaseWatermarkBytes;
+        const freed = merged.bufferAllocator.trimTo(Math.max(0, bufIdle - needed));
+        if (freed > 0) {
+          this.reclaimedBufferBytes += freed;
+          actions.push(`trim-buffers-aggressive:${freed}`);
+        }
+      }
+    }
+
+    // 若同步缓存裁剪已经将实际驻留字节降至释放水位以下，立即解除压力态，避免后续准入被过期的 activePressure 阻塞
+    if (this.accounting.totalBytes <= this.releaseWatermarkBytes) {
+      this.activePressure = false;
+      merged.virtualTextures?.setMemoryPressure(false);
+      merged.frameCoordinator?.setTransientOverlapBudget(this.normalTransientOverlapBytes);
+      actions.push("release-pressure");
+      this.lastActionFrame = frameIndex;
+      this.lastTickActions = Object.freeze(actions);
+      this.notifyBudgetRecovery();
+      return false;
+    }
+
     // 3. VT 压力降载（停止推测预取并缩短 hold 窗口）
-    if (targets.virtualTextures) {
-      targets.virtualTextures.setMemoryPressure(true);
+    if (merged.virtualTextures) {
+      merged.virtualTextures.setMemoryPressure(true);
       actions.push("vt-pressure");
     }
 
     // 4. 若仍超过软水位，向虚拟几何请求逐出冷页
-    if (targets.evictColdGeometryPages && this.accounting.totalBytes > this.softWatermarkBytes) {
+    if (merged.evictColdGeometryPages && this.accounting.totalBytes > this.softWatermarkBytes) {
       const remainingExcess = Math.max(
         16 * MIB,
         this.accounting.totalBytes - this.releaseWatermarkBytes
       );
-      const retired = targets.evictColdGeometryPages(Math.min(remainingExcess, Math.max(excess, 64 * MIB)), frameIndex);
+      const retired = merged.evictColdGeometryPages(Math.min(remainingExcess, Math.max(excess, 64 * MIB)), frameIndex);
       if (retired > 0) {
         this.retiredVgPages += retired;
         actions.push(`retire-vg-pages:${retired}`);
@@ -403,11 +625,10 @@ export class GpuVramGovernor {
     }
 
     // 5. 收紧 FrameCoordinator 瞬态重叠预算
-    if (targets.frameCoordinator) {
-      targets.frameCoordinator.setTransientOverlapBudget(this.pressureTransientOverlapBytes);
+    if (merged.frameCoordinator) {
+      merged.frameCoordinator.setTransientOverlapBudget(this.pressureTransientOverlapBytes);
       actions.push("tighten-transient-budget");
     }
-
 
     this.lastActionFrame = frameIndex;
     this.lastTickActions = Object.freeze(actions);

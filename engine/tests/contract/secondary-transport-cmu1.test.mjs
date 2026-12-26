@@ -8,17 +8,28 @@ import {
   acquireResourceQuoteGroup,
   admissionStatusToTaskState,
   evaluateResourceQuoteGroup,
+  qualificationForSecondaryTaskState,
+  validateSecondaryTaskSamplePair,
   verifySecondaryRequestClosure
 } from "../../.test-dist/render/gi/SecondaryTransportContract.js";
 import {
+  MAX_CERTIFICATE_TRIANGLES,
+  MAX_GPU_INTERIOR_SCAN_TRIANGLES,
   analyzePackedSolidShells,
-  certifyPackedSolidShell
+  certifyPackedSolidShell,
+  computeCertifiedNestedVolumePairs,
+  packedSolidRangesDetailed
 } from "../../.test-dist/render/gi/SecondaryPackedSolidCertificate.js";
+import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
+import { SecondaryTransport } from "../../.test-dist/render/gi/SecondaryTransport.js";
+import { importGeometryQueryIndex } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import {
+  GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY,
   GI_MEDIUM_IDENTITY_VERSION,
   GI_MEDIUM_UNCERTIFIED_VOLUME_BIT,
   GI_SECONDARY_MEDIUM_WGSL
 } from "../../.test-dist/shaders/gi/gi_secondary_medium.js";
+import { opaqueDeferredEnvGiWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 import { giSecondaryExteriorVacuumWgsl } from "../../.test-dist/shaders/gi/gi_secondary_medium_exterior.js";
 import { GI_DIELECTRIC_TRANSPORT_WGSL } from "../../.test-dist/shaders/gi/gi_dielectric_transport.js";
 import {
@@ -288,10 +299,14 @@ test("Item 3: real Volume/Boundary topology analysis rejects constant 0u and cer
   const invertedBox = packTriangles(boxTriangles([-1, -1, -1], [1, 1, 1]).map(([a, b, c]) => [a, c, b]));
   assert.equal(analyzePackedSolidShells(invertedBox).valid, false);
 
-  // 6. Exterior shader supports general non-convex + nested multi-solid occupancy with real volume IDs
+  // 6. Exterior shader supports general non-convex + nested multi-solid occupancy with real volume IDs,
+  // zero 50um near blind zone, exact solid-angle generalized winding, and strict 3D volume nesting proof.
   const extWgsl = giSecondaryExteriorVacuumWgsl(false, false);
   assert.ok(!extWgsl.includes("GI_MEDIUM_DEFAULT_VOLUME_ID"));
-  assert.ok(extWgsl.includes("fn solid_trace_jordan_ray("));
+  assert.ok(!extWgsl.includes("fn solid_trace_jordan_ray("), "finite-ray exit agreement must not be used as volume nesting proof");
+  assert.ok(!extWgsl.includes("5.0e-5"), "50um near blind zone must be eliminated in exterior/nested medium queries");
+  assert.ok(extWgsl.includes("fn solid_component_evaluate_point("));
+  assert.ok(extWgsl.includes("fn solid_prove_strict_nesting("));
   assert.ok(extWgsl.includes("fn solid_resolve_general_inside("));
   assert.ok(extWgsl.includes("gi_medium_cert_component("));
 });
@@ -533,5 +548,574 @@ test("Item 7 + T-CMU2: request closure conservation, dielectric bounds binding, 
   });
   assert.equal(knownZero.outcome, "known-zero");
   assert.equal(knownZero.qualification, "known-zero");
+
+  // Range-culled illuminated caster (> 22.0m) MUST qualify as provisional-approx (demand-culled), NEVER no-demand!
+  const rangeCulled = pendingPass.encodeDetailed({
+    ...readyQueryInput,
+    cameraPosition: [0, 0, 26],
+    sunActive: true,
+    sunIrradiance: [5, 5, 5],
+    casters: [{ min: [-0.5, 0, -0.5], max: [0.5, 1, 0.5] }]
+  });
+  assert.equal(rangeCulled.outcome, "demand-culled");
+  assert.equal(rangeCulled.qualification, "provisional-approx");
+  assert.equal(rangeCulled.rangeCulledCasterCount, 1);
+
+  // Range-culled caster with ZERO illumination remains known-zero
+  const darkRangeCulled = pendingPass.encodeDetailed({
+    ...readyQueryInput,
+    cameraPosition: [0, 0, 26],
+    sunActive: false,
+    sunIrradiance: [0, 0, 0],
+    casters: [{ min: [-0.5, 0, -0.5], max: [0.5, 1, 0.5] }]
+  });
+  assert.equal(darkRangeCulled.outcome, "known-zero");
+  assert.equal(darkRangeCulled.qualification, "known-zero");
+
+  // Positive-support faint punctual emitter culled by heuristic threshold MUST qualify as provisional-approx, NEVER known-zero!
+  const thresholdCulled = pendingPass.encodeDetailed({
+    ...readyQueryInput,
+    cameraPosition: [0, 0, 4],
+    sunActive: false,
+    sunIrradiance: [0, 0, 0],
+    casters: [{ min: [-0.5, 0, -0.5], max: [0.5, 1, 0.5] }],
+    punctualLights: [
+      {
+        position: [0, 3, 0],
+        range: 12,
+        colorIntensity: [0.5, 0.5, 0.5], // peakI / dist^2 = 0.5 / 6.25 = 0.08 < 0.35
+        isSpot: false,
+        direction: [0, -1, 0],
+        cosOuter: -1,
+        invCosRange: 1,
+        castsShadow: true,
+        radius: 0.02,
+        smoothM2: 0
+      }
+    ]
+  });
+  assert.equal(thresholdCulled.outcome, "demand-culled");
+  assert.equal(thresholdCulled.qualification, "provisional-approx");
+  assert.equal(thresholdCulled.thresholdCulledEmitterCount, 1);
+});
+
+test("Round-2 Closure: synchronous cache reclamation, detached slice lease, task/sample separation, uncertified medium boundary, and GI gap-fill separation", () => {
+  // 1. Synchronous reclaimForAdmission breaks activePressure without fabricating an async deadlock
+  const accounting = new ResourceAccounting();
+  const governor = new GpuVramGovernor(accounting, {
+    budgetBytes: 2000,
+    softWatermarkBytes: 1500,
+    highWatermarkBytes: 1800,
+    releaseWatermarkBytes: 1400,
+    normalTransientOverlapBytes: 400
+  });
+  // Persistent work-cache (never freed by trimTo) + idle pooled buffer (freed by trimTo)
+  accounting.created({ kind: "buffer", category: "work-cache", owner: "PassLut", bytes: 900 });
+  let cachedHandle = accounting.created({ kind: "buffer", category: "transient", owner: "GPUBufferAllocator", bytes: 1000 });
+  let cachedBytes = 1000;
+  governor.attachDefaultTargets({
+    bufferAllocator: {
+      reclaimableCacheBytes: (target = 0) => Math.max(0, cachedBytes - target),
+      trimTo: (target) => {
+        if (cachedHandle && cachedBytes > target) {
+          const freed = cachedBytes;
+          cachedBytes = 0;
+          accounting.destroyed(cachedHandle);
+          cachedHandle = null;
+          return freed;
+        }
+        return 0;
+      }
+    }
+  });
+  // Active spike triggers underPressure = true
+  const spike = accounting.created({ kind: "buffer", owner: "ActiveSpike", bytes: 1100 });
+  // Temporarily hold cachedBytes as non-reclaimable while active
+  const savedCached = cachedBytes;
+  cachedBytes = 0;
+  governor.tick(1);
+  assert.equal(governor.underPressure, true);
+  // Spike finishes and returns to idle cache: waitForBudgetRecovery MUST be null (synchronous cache, not async fence!)
+  accounting.destroyed(spike);
+  cachedBytes = savedCached;
+  assert.equal(governor.waitForBudgetRecovery(), null);
+  // acquireResourceQuoteGroup synchronously reclaims idle cache and clears underPressure!
+  const acquired = acquireResourceQuoteGroup(governor, {
+    items: [{ ownerKey: "secondary-primary", bytes: 500 }]
+  });
+  assert.equal(acquired.evaluation.status, "ready");
+  assert.equal(governor.underPressure, false);
+  assert.equal(cachedBytes, 0);
+
+  // 2. Detached slice lease survives releaseAll() and closes cleanly via commit() / cancel()
+  const lease = acquired.reservation.holdSlice("secondary-primary", 500);
+  acquired.reservation.releaseAll();
+  assert.equal(governor.transportReservedBytes, 500, "detached lease must survive releaseAll");
+  const committed = accounting.created({ kind: "buffer", owner: "SecondaryPrimary", bytes: 320 });
+  assert.equal(lease.commit(320), 320);
+  assert.equal(lease.remainingBytes, 180);
+  assert.equal(lease.cancel(), 180);
+  assert.equal(governor.transportReservedBytes, 0);
+  accounting.destroyed(committed);
+
+  // 3. Strict separation of non-terminal task states from terminal sample qualifications
+  for (const nonTerminal of [
+    SECONDARY_TASK_STATE.RUNNABLE,
+    SECONDARY_TASK_STATE.CPU_ENCODED,
+    SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION,
+    SECONDARY_TASK_STATE.WAIT_DEPENDENCY,
+    SECONDARY_TASK_STATE.WAIT_BUDGET,
+    SECONDARY_TASK_STATE.QUEUED_REPLAY
+  ]) {
+    assert.equal(
+      validateSecondaryTaskSamplePair(nonTerminal, SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE).valid,
+      false,
+      `${nonTerminal} must NEVER validate with EXACT_COMPLETE`
+    );
+    assert.notEqual(
+      qualificationForSecondaryTaskState(nonTerminal, SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE),
+      SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+    );
+  }
+  assert.equal(
+    validateSecondaryTaskSamplePair(SECONDARY_TASK_STATE.COMPLETE, SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE).valid,
+    true
+  );
+
+  // 4. Uncertified complex vs invalid-topology medium support boundary
+  assert.equal(MAX_CERTIFICATE_TRIANGLES, 4096);
+  assert.equal(MAX_GPU_INTERIOR_SCAN_TRIANGLES, 4096);
+  assert.equal(GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY, 4);
+  assert.ok(GI_SECONDARY_MEDIUM_WGSL.includes("GI_MEDIUM_DISALLOWED_INSTANCE_FLAGS"));
+  assert.ok(
+    GI_SECONDARY_MEDIUM_WGSL.includes(
+      "(volInfo.z & (GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY | GI_MEDIUM_CERT_FLAG_PENDING_TOPOLOGY)) != 0u"
+    )
+  );
+  assert.ok(
+    GI_SECONDARY_MEDIUM_WGSL.includes("if (hasUncertified && m.header.x > 1u)") &&
+      GI_SECONDARY_MEDIUM_WGSL.includes("if ((hitUncertified && depth > 0u) || stackHasUncertified)"),
+    "uncertified complex volume identities must be forbidden above stack depth 1"
+  );
+  const pendingRanges = packedSolidRangesDetailed(
+    [],
+    { copies: [], primitives: 0 },
+    { product: 1, generation: 1, reference: 0 }
+  );
+  assert.equal(pendingRanges.status, "pending");
+
+  const makeMockDescriptorLease = (triangleCount, maximumError = 0.5) => {
+    const assetRecords = new Uint8Array(128);
+    new DataView(assetRecords.buffer).setUint32(104, triangleCount, true);
+    const queryIndex = new Uint8Array(128);
+    const descriptor = { assetRecords, queryIndex };
+    importGeometryQueryIndex(descriptor, {
+      groupCount: 0,
+      clusterCount: 0,
+      pageCount: 0,
+      assetCount: 1,
+      groups: 0,
+      clusters: 0,
+      pages: 0,
+      incomingOffsets: new Uint32Array([0]),
+      incomingClusters: new Uint32Array(0),
+      roots: new Uint32Array([0])
+    });
+    return {
+      productTableSlot: 2,
+      productGeneration: 7,
+      assetReferenceBegin: 0,
+      segments: [],
+      cut: {
+        descriptor,
+        assets: [{ active: true, domain: null, maximumError }],
+        clusters: [],
+        missingGroups: [1]
+      }
+    };
+  };
+  assert.equal(
+    packedSolidRangesDetailed(
+      [makeMockDescriptorLease(2)],
+      { copies: [], primitives: 0 },
+      { product: 2, generation: 7, reference: 0 }
+    ).status,
+    "invalid-topology"
+  );
+  assert.equal(
+    packedSolidRangesDetailed(
+      [makeMockDescriptorLease(5000)],
+      { copies: [], primitives: 0 },
+      { product: 2, generation: 7, reference: 0 }
+    ).status,
+    "uncertified-complex"
+  );
+  assert.equal(
+    packedSolidRangesDetailed(
+      [makeMockDescriptorLease(12)],
+      { copies: [], primitives: 0 },
+      { product: 2, generation: 7, reference: 0 }
+    ).status,
+    "pending"
+  );
+  const openShell = analyzePackedSolidShells(
+    packTriangles(boxTriangles([-1, -1, -1], [1, 1, 1]).slice(1))
+  );
+  assert.equal(openShell.valid, false);
+
+  // 5. GI provisional hole-fill shader gate and GPU gap stats counter
+  const envGi = opaqueDeferredEnvGiWgsl(
+    {
+      physicalSun: true,
+      sunShadows: true,
+      globalIllumination: true,
+      reflections: "base",
+      ambientOcclusion: "fast"
+    },
+    "",
+    false
+  );
+  assert.ok(envGi.includes("let allow_provisional_gap_fill = (settings.source.w & 2u) == 0u;"));
+  assert.ok(envGi.includes("atomicAdd(&gi_gap_stats[0], 1u);"));
+  assert.ok(envGi.includes("atomicAdd(&gi_gap_stats[1], 1u);"));
+});
+
+function squareTorusTriangles(ro, ri, hz, customInner0 = null) {
+  const v = [
+    [-ro, -ro, -hz], [ro, -ro, -hz], [ro, ro, -hz], [-ro, ro, -hz],
+    customInner0 ? [customInner0[0], customInner0[1], -hz] : [-ri, -ri, -hz],
+    [ri, -ri, -hz], [ri, ri, -hz], [-ri, ri, -hz],
+    [-ro, -ro, hz], [ro, -ro, hz], [ro, ro, hz], [-ro, ro, hz],
+    customInner0 ? [customInner0[0], customInner0[1], hz] : [-ri, -ri, hz],
+    [ri, -ri, hz], [ri, ri, hz], [-ri, ri, hz]
+  ];
+  const tris = [];
+  for (let s = 0; s < 4; s++) {
+    const n = (s + 1) % 4;
+    const bOut0 = s, bOut1 = n, bIn0 = 4 + s, bIn1 = 4 + n;
+    const tOut0 = 8 + s, tOut1 = 8 + n, tIn0 = 12 + s, tIn1 = 12 + n;
+    // Outer wall
+    tris.push([v[bOut0], v[bOut1], v[tOut1]], [v[bOut0], v[tOut1], v[tOut0]]);
+    // Inner hole wall
+    tris.push([v[bIn0], v[tIn1], v[bIn1]], [v[bIn0], v[tIn0], v[tIn1]]);
+    // Top cap
+    tris.push([v[tOut0], v[tOut1], v[tIn1]], [v[tOut0], v[tIn1], v[tIn0]]);
+    // Bottom cap
+    tris.push([v[bOut0], v[bIn1], v[bOut1]], [v[bOut0], v[bIn0], v[bIn1]]);
+  }
+  return tris;
+}
+
+test("Second-round audit fixes: in-flight releaseSubmitted admission, aggressive hysteresis tick, non-convex torus nesting, self-intersection rejection, continuation state, and >48 caustic cap", async () => {
+  // 1. In-flight GPUBufferAllocator.releaseSubmitted(buf, fence) must classify as pending-budget (NOT unsupported-capability)
+  // and notify vram_governor when the submission fence settles.
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 1,
+    MAP_WRITE: 2,
+    COPY_SRC: 4,
+    COPY_DST: 8,
+    INDEX: 16,
+    VERTEX: 32,
+    UNIFORM: 64,
+    STORAGE: 128,
+    INDIRECT: 256
+  };
+  const accounting = new ResourceAccounting();
+  const governor = new GpuVramGovernor(accounting, {
+    budgetBytes: 128 * 1024 * 1024,
+    softWatermarkBytes: 100 * 1024 * 1024,
+    normalTransientOverlapBytes: 64 * 1024 * 1024,
+    pressureTransientOverlapBytes: 32 * 1024 * 1024
+  });
+  const mockDevice = {
+    limits: { maxBufferSize: 256 * 1024 * 1024, maxStorageBufferBindingSize: 256 * 1024 * 1024 },
+    lost: new Promise(() => {}),
+    createBuffer: (desc) => ({
+      size: desc.size,
+      usage: desc.usage,
+      label: desc.label ?? "",
+      destroy() {}
+    })
+  };
+  const bufAlloc = new GPUBufferAllocator(mockDevice, accounting);
+  governor.attachDefaultTargets({ bufferAllocator: bufAlloc });
+  bufAlloc.setSubmissionSettledListener(() => governor.notifyBudgetRecovery());
+
+  // Allocate 80 MiB transient buffer and releaseSubmitted behind an in-flight fence
+  const inFlightBuf = bufAlloc.get({ size: 80 * 1024 * 1024, usage: GPUBufferUsage.STORAGE });
+  let resolveFence;
+  const fence = new Promise((r) => {
+    resolveFence = r;
+  });
+  bufAlloc.releaseSubmitted(inFlightBuf, fence);
+  assert.equal(bufAlloc.reclaimableCacheBytes(0), 0);
+  assert.equal(bufAlloc.inFlightCacheBytes(0), 80 * 1024 * 1024);
+
+  // Requesting 40 MiB (> 20 MiB remaining headroom) while 80 MiB is in-flight cached must return pending-budget!
+  const waitEval = acquireResourceQuoteGroup(governor, {
+    items: [{ ownerKey: "secondary-primary", bytes: 40 * 1024 * 1024 }]
+  });
+  assert.equal(waitEval.evaluation.status, "pending-budget");
+  assert.equal(waitEval.evaluation.taskState, SECONDARY_TASK_STATE.WAIT_BUDGET);
+  assert.equal(waitEval.evaluation.recoveryTrigger, "retiring-fence");
+
+  const recoveryPromise = governor.waitForBudgetRecovery();
+  assert.notEqual(recoveryPromise, null, "in-flight cached buffer must provide a budget recovery promise");
+  resolveFence();
+  await recoveryPromise;
+  assert.equal(bufAlloc.reclaimableCacheBytes(0), 80 * 1024 * 1024);
+
+  // Now acquireResourceQuoteGroup synchronously reclaims the settled cache and succeeds!
+  const readyEval = acquireResourceQuoteGroup(governor, {
+    items: [{ ownerKey: "secondary-primary", bytes: 40 * 1024 * 1024 }]
+  });
+  assert.equal(readyEval.evaluation.status, "ready");
+  readyEval.reservation?.releaseAll();
+
+  // 2. GpuVramGovernor.tick() must trim past pressureBufCap (4 MiB) down to 0 when needed to cross releaseWatermarkBytes (90 MiB)
+  const liveResident = accounting.created({
+    kind: "buffer",
+    owner: "SceneGeometry",
+    category: "resident",
+    bytes: 88 * 1024 * 1024
+  });
+  const cachedSmall = bufAlloc.get({ size: 16 * 1024 * 1024, usage: GPUBufferUsage.STORAGE });
+  // While active (88 + 16 = 104 MiB > 100 MiB softWatermark), governor enters pressure
+  governor.tick(1);
+  assert.equal(governor.underPressure, true);
+  // Release 16 MiB into idle cache: gentle trim to 4 MiB (0.125 * 32 MiB) would leave 88 + 4 = 92 MiB > 90 MiB releaseWatermark!
+  // Aggressive stage-2b trim in tick() must trim all the way below 90 MiB and clear underPressure!
+  bufAlloc.release(cachedSmall);
+  governor.tick(2);
+  assert.equal(governor.underPressure, false);
+  accounting.destroyed(liveResident);
+  bufAlloc.destroy();
+
+  // 3. Non-convex genus-1 square torus topology certification, self-intersection rejection, and 3D strict nesting proof
+  assert.equal(MAX_GPU_INTERIOR_SCAN_TRIANGLES, MAX_CERTIFICATE_TRIANGLES);
+  const torusWords = packTriangles(squareTorusTriangles(1.0, 0.35, 0.5));
+  const torusAnalysis = analyzePackedSolidShells(torusWords);
+  assert.equal(torusAnalysis.valid, true, "genus-1 non-convex square torus must certify as valid closed 2-manifold");
+  assert.equal(torusAnalysis.componentCount, 1);
+  assert.equal(torusAnalysis.allConvex, false, "square torus must classify as non-convex");
+
+  // Self-intersecting non-convex closed combinatorial 2-manifold (inner corner dragged across outer wall, positive total volume)
+  const selfCrossingTorusWords = packTriangles(squareTorusTriangles(1.0, 0.25, 0.5, [1.4, -1.4]));
+  assert.equal(
+    analyzePackedSolidShells(selfCrossingTorusWords).valid,
+    false,
+    "self-intersecting closed combinatorial 2-manifold must be rejected"
+  );
+
+  const identityAffine = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  // Inner box [0.45..0.85, -0.2..0.2, -0.2..0.2] strictly inside the +X solid arm of the torus
+  const nestedInArmWords = packTriangles(boxTriangles([0.45, -0.2, -0.2], [0.85, 0.2, 0.2]));
+  // Box [-0.2..0.2, -0.2..0.2, -0.2..0.2] sitting in the EMPTY CENTRAL HOLE of the torus (strictly inside torus AABB, disjoint from torus boundary, NOT inside torus interior!)
+  const inEmptyHoleWords = packTriangles(boxTriangles([-0.2, -0.2, -0.2], [0.2, 0.2, 0.2]));
+  // Box [0.25..0.85, -0.2..0.2, -0.2..0.2] piercing the inner hole wall x = 0.35 of the torus
+  const piercingWallWords = packTriangles(boxTriangles([0.25, -0.2, -0.2], [0.85, 0.2, 0.2]));
+
+  const nestedPairs = computeCertifiedNestedVolumePairs([
+    {
+      volumeBaseId: 1,
+      componentCount: 1,
+      allConvex: false,
+      localTriangles: new Float32Array(torusWords.buffer),
+      affine: identityAffine,
+      mirror: false,
+      worldBox: { min: [-1, -1, -0.5], max: [1, 1, 0.5] }
+    },
+    {
+      volumeBaseId: 2,
+      componentCount: 1,
+      allConvex: true,
+      localTriangles: new Float32Array(nestedInArmWords.buffer),
+      affine: identityAffine,
+      mirror: false,
+      worldBox: { min: [0.45, -0.2, -0.2], max: [0.85, 0.2, 0.2] }
+    },
+    {
+      volumeBaseId: 3,
+      componentCount: 1,
+      allConvex: true,
+      localTriangles: new Float32Array(inEmptyHoleWords.buffer),
+      affine: identityAffine,
+      mirror: false,
+      worldBox: { min: [-0.2, -0.2, -0.2], max: [0.2, 0.2, 0.2] }
+    },
+    {
+      volumeBaseId: 4,
+      componentCount: 1,
+      allConvex: true,
+      localTriangles: new Float32Array(piercingWallWords.buffer),
+      affine: identityAffine,
+      mirror: false,
+      worldBox: { min: [0.25, -0.2, -0.2], max: [0.85, 0.2, 0.2] }
+    }
+  ]);
+  assert.deepEqual(
+    nestedPairs,
+    [[1, 2]],
+    "only solid [2] inside the torus arm is strictly nested; hole solid [3] and wall-piercing solid [4] must be rejected"
+  );
+
+  // 4. resolveDomainGpuQualification maps surviving continuation debt (pending=0, continuation>0) to IN_COMMAND_CONTINUATION (PARTIAL), never COMPLETE
+  const transport = new SecondaryTransport({
+    device: mockDevice,
+    resource_accounting: accounting,
+    vram_governor: governor
+  });
+  const fakeCmd = {
+    id: 901,
+    closed: false,
+    onAborted: { addOne() {} },
+    onFinished: { addOne() {} }
+  };
+  transport.recordDomainTaskReceipt(fakeCmd, {
+    domain: "reflection",
+    commandId: 901,
+    taskState: SECONDARY_TASK_STATE.CPU_ENCODED,
+    sampleQualification: SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+    requestedCount: 8192,
+    cpuEncodedCount: 8192,
+    admittedCount: 8192,
+    gpuWorkState: "gpu-indirect-unread",
+    gpuActualWorkCount: null,
+    gpuCompletedCount: null,
+    gpuPendingCount: null,
+    gpuContinuationCount: null,
+    encodedWaves: 16,
+    reason: null,
+    closure: verifySecondaryRequestClosure({
+      requested: 8192,
+      exactComplete: 0,
+      knownZero: 0,
+      rrTerminated: 0,
+      qualifiedApprox: 0,
+      partial: 0,
+      cpuEncodedUnverified: 8192,
+      waitDependency: 0,
+      waitBudget: 0,
+      inCommandContinuation: 0,
+      queuedReplay: 0,
+      unsupported: 0,
+      invalid: 0,
+      cancelledStale: 0
+    })
+  });
+  const contResolved = transport.resolveDomainGpuQualification(fakeCmd, "reflection", false, {
+    gpuActualWorkCount: 500,
+    gpuCompletedCount: 488,
+    gpuPendingCount: 0,
+    gpuContinuationCount: 12
+  });
+  assert.equal(contResolved?.taskState, SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION);
+  assert.equal(contResolved?.sampleQualification, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL);
+  assert.equal(contResolved?.gpuActualWorkCount, 500);
+  assert.equal(contResolved?.gpuCompletedCount, 488);
+  assert.equal(contResolved?.gpuPendingCount, 0);
+  assert.equal(contResolved?.gpuContinuationCount, 12);
+  assert.equal(contResolved?.closure?.valid, true);
+  assert.equal(contResolved?.closure?.inCommandContinuation, 12);
+  transport.retire();
+
+  // 5. RefractiveCausticsPass > 48 emitter cap truncation downgrades qualification to provisional-approx (encoded-culled)
+  const prevTexUsage = globalThis.GPUTextureUsage;
+  const prevBufUsage = globalThis.GPUBufferUsage;
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 1,
+    COPY_DST: 2,
+    TEXTURE_BINDING: 4,
+    STORAGE_BINDING: 8,
+    RENDER_ATTACHMENT: 16
+  };
+  globalThis.GPUBufferUsage ??= {
+    COPY_SRC: 1,
+    COPY_DST: 2,
+    INDEX: 16,
+    VERTEX: 32,
+    UNIFORM: 64,
+    STORAGE: 128,
+    INDIRECT: 256
+  };
+  try {
+    const capDevice = {
+      limits: { maxStorageBuffersPerShaderStage: 8 },
+      createBuffer: () => ({ label: "mock", destroy() {} }),
+      createTexture: () => ({ label: "mock", createView: () => ({}), destroy() {} }),
+      createBindGroupLayout: () => ({}),
+      createPipelineLayout: () => ({}),
+      createShaderModule: () => ({}),
+      createComputePipelineAsync: async () => ({}),
+      createBindGroup: () => ({}),
+      queue: { onSubmittedWorkDone: () => Promise.resolve() }
+    };
+    const capPass = new RefractiveCausticsPass(capDevice);
+    // Pre-seed ready pipeline state to exercise emitter cap truncation past shader readiness
+    capPass.pipelineStates.set("false/false", {
+      splatG0Layout: {},
+      splatG1Layout: {},
+      resolveLayout: {},
+      splatPipeline: {},
+      resolvePipeline: {}
+    });
+    const eighteenCasters = Array.from({ length: 18 }, (_, idx) => ({
+      min: [idx * 0.5, 0, 0],
+      max: [idx * 0.5 + 0.2, 0.2, 0.2],
+      singleConvex: true,
+      sunUnoccluded: true
+    }));
+    const mockPassEncoder = {
+      setPipeline() {},
+      setBindGroup() {},
+      dispatchWorkgroups() {},
+      dispatchWorkgroupsIndirect() {},
+      end() {}
+    };
+    const capResult = capPass.encodeDetailed({
+      command: {
+        writeBuffer() {},
+        gpu_encoder: {
+          clearBuffer() {},
+          copyTextureToTexture() {},
+          beginComputePass: () => mockPassEncoder
+        }
+      },
+      width: 64,
+      height: 64,
+      viewProjection: new Float32Array(16),
+      inverseViewProjection: new Float32Array(16),
+      cameraPosition: [4, 0, 5],
+      sunDirectionToLight: [0, 1, 0],
+      sunIrradiance: [5, 5, 5],
+      sunActive: true,
+      preExposure: 1,
+      casters: eighteenCasters,
+      disableDemandCulling: true,
+      deferredRt0: { createView: () => ({}) },
+      deferredRt2: { createView: () => ({}) },
+      sceneDepth: { createView: () => ({}) },
+      hdrIn: { createView: () => ({}) },
+      hdrOut: { createView: () => ({}) },
+      shadowQuery: {
+        shadowInlineReady: true,
+        hasWindGeometry: false,
+        hasMissingSubtrees: false,
+        geometryAttributeResources: null,
+        encodeInlineCore8ShadowGroup: () => ({})
+      }
+    });
+    assert.equal(capResult.encoded, true);
+    assert.equal(capResult.outcome, "encoded-culled");
+    assert.equal(capResult.qualification, "provisional-approx");
+    assert.equal(capResult.emitterCount, 16);
+    assert.equal(capResult.capTruncatedEmitterCount, 2);
+    capPass.destroy();
+  } finally {
+    if (prevTexUsage === undefined) delete globalThis.GPUTextureUsage;
+    else globalThis.GPUTextureUsage = prevTexUsage;
+    if (prevBufUsage === undefined) delete globalThis.GPUBufferUsage;
+    else globalThis.GPUBufferUsage = prevBufUsage;
+  }
 });
 

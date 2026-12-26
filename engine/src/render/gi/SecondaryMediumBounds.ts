@@ -15,6 +15,8 @@ export interface SecondaryOpticalBox {readonly min:Vec;readonly max:Vec}
 export interface SecondaryUniformSolid {
  readonly boxIndex:number;readonly ordinal:number;readonly material:number;readonly product:number;readonly generation:number;readonly reference:number;
  readonly optics:readonly[number,number,number,number];
+ readonly affine?:readonly number[];
+ readonly mirror?:boolean;
 }
 export interface SecondaryMediumBounds {
   readonly complete:boolean;
@@ -59,18 +61,20 @@ export function collectSecondaryMediumBounds(records:DataView,count:number,slots
     if(missing)pending++;
     // Out-of-frustum sources still count. True wind, impostor/proxy, pending or uncertified virtual geometry cannot prove exterior.
     let world:SecondaryOpticalBox|null=null;
+    let solidAffine:readonly number[]|undefined;
     if(!missing&&(flags&(F.WindAnimated|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor))===0){
       const object=(flags&F.VirtualGeometry)!==0?certified(records.getUint32(o+O.geometry_record_index,true)):
         [...Array.from({length:3},(_,j)=>records.getFloat32(o+O.bounds_min+j*4,true)),...Array.from({length:3},(_,j)=>records.getFloat32(o+O.bounds_max+j*4,true))];
       const affine=Array.from({length:12},(_,j)=>records.getFloat32(o+O.current_affine+j*4,true));
-      if(object)world=secondaryOpticalWorldBox(object,affine);
+      if(object){world=secondaryOpticalWorldBox(object,affine);if(world)solidAffine=Object.freeze(affine);}
     }
     if(!world){uncertified++;boundaryComplete=false;if(kind==="solid")complete=false;continue;}
     boundary.push(world);if(kind==="solid"){
       const boxIndex=boxes.length;boxes.push(world);const optics=uniform?.get(slot);
       if(optics&&(flags&F.VirtualGeometry)!==0&&(flags&F.AlphaTested)===0)uniformSolids.push(Object.freeze({
         boxIndex,ordinal:i,material:slot,product:records.getUint32(o+O.product_table_slot,true),
-        generation:records.getUint32(o+O.geometry_generation,true),reference:records.getUint32(o+O.geometry_record_index,true),optics}));
+        generation:records.getUint32(o+O.geometry_generation,true),reference:records.getUint32(o+O.geometry_record_index,true),optics,
+        affine:solidAffine,mirror:(flags&F.MirrorHandedness)!==0}));
     }
   }
   if(expectedResident!==undefined&&expectedResident!==transmittingResident){complete=false;boundaryComplete=false;}

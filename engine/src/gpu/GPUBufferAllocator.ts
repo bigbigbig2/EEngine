@@ -46,11 +46,16 @@ export class GPUBufferAllocator {
   private creationCount = 0;
   private readonly recentAge = 4;
   private readonly accountingHandles = new Map<GPUBuffer, AccountingResourceHandle>();
+  private onSubmissionSettled?: () => void;
 
   constructor(
     private device: GPUDevice,
     private readonly resourceAccounting?: ResourceAccounting
   ) {}
+
+  setSubmissionSettledListener(listener: (() => void) | undefined): void {
+    this.onSubmissionSettled = listener;
+  }
 
   increment_time(): void {
     this.time++;
@@ -165,6 +170,7 @@ export class GPUBufferAllocator {
         this.destroyBuffer(buffer);
       }
     }
+    this.onSubmissionSettled?.();
   }
 
   update(): void {
@@ -189,6 +195,36 @@ export class GPUBufferAllocator {
 
   get pending_count(): number {
     return this.pending.size;
+  }
+
+  reclaimableCacheBytes(targetCachedBytes = 0): number {
+    const cap = Math.max(0, targetCachedBytes);
+    const totalCached = this.recentBytes + this.agedBytes;
+    if (totalCached <= cap) {
+      return 0;
+    }
+    let idleBytes = 0;
+    for (const entry of this.recent) {
+      if (!this.lastSubmission.has(entry.buffer)) {
+        idleBytes += entry.buffer.size;
+      }
+    }
+    for (const entry of this.aged) {
+      if (!this.lastSubmission.has(entry.buffer)) {
+        idleBytes += entry.buffer.size;
+      }
+    }
+    return Math.min(idleBytes, totalCached - cap);
+  }
+
+  inFlightCacheBytes(targetCachedBytes = 0): number {
+    const cap = Math.max(0, targetCachedBytes);
+    const totalCached = this.recentBytes + this.agedBytes;
+    if (totalCached <= cap) {
+      return 0;
+    }
+    const excess = totalCached - cap;
+    return Math.max(0, excess - this.reclaimableCacheBytes(cap));
   }
 
   evidence(): GPUBufferAllocatorEvidence {

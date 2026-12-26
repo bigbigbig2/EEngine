@@ -1554,6 +1554,11 @@ fn main(@builtin(local_invocation_index) lane: u32) {
     args.sdf_args = vec4u(sx, sy, select(0u, 1u, s_groups != 0u), sdf_cnt);
 
     let total_miss = cwbvh_cnt + sdf_cnt;
+    let raw_miss = counts[1] + counts[2];
+    counts[392u] += raw_miss;
+    if (raw_miss > total_miss) {
+      counts[396u] += raw_miss - total_miss;
+    }
     let m_groups = (total_miss + 63u) / 64u;
     let mx = min(m_groups, max_x);
     let my = select(0u, (m_groups + max(mx, 1u) - 1u) / max(mx, 1u), m_groups != 0u);

@@ -155,6 +155,8 @@ export interface NativeSurfaceFrame {
   readonly reactive?: GPUTexture;
   /** Whether temporal anti-aliasing / reconstruction is active this frame. */
   readonly temporalActive?: boolean;
+  /** When true, disables provisional sub-probe GI gap fill (unresolved_gap_sky) so unresolved sub-probe pixels remain zero. */
+  readonly disableProvisionalGiGapFill?: boolean;
   /** Texture LOD bias in mips (`log2(s) - 0.25` when converged, `0` under `t2.mip-bias-zero`):
    * materials pick the mip of the output pixel footprint, not the internal one. */
   readonly mipBias?: number;
@@ -238,6 +240,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly giEnvDiffuse?: GPUTexture;
   readonly giEnvVisibility?: GPUTexture;
   readonly giReceiverCurrent?: GiReceiverCurrentResources;
+  readonly disableProvisionalGiGapFill?: boolean;
   readonly vbaoParams?: InlineVbaoParamsInput;
 }
 
@@ -1529,6 +1532,7 @@ export class NativeSurface {
   private readonly settingsFloats = new Float32Array(this.settingsData);
   private readonly shadingViewWords = new Uint32Array(4);
   private readonly routeZeroOffset = new Uint32Array(2);
+  private currentDisableProvisionalGiGapFill = false;
 
   constructor(
     private readonly device: GPUDevice,
@@ -2200,7 +2204,13 @@ export class NativeSurface {
           state.routes.length > 0 &&
           state.deferredGbuf === undefined
       );
-      words[3] = Number(frame.temporalActive ?? false);
+      const disableProvisionalGiGapFill =
+        frame.disableProvisionalGiGapFill === true ||
+        captureAmortizationOff("transport.disable-provisional-gi-gap");
+      this.currentDisableProvisionalGiGapFill = disableProvisionalGiGapFill;
+      words[3] =
+        Number(frame.temporalActive ?? false) |
+        (Number(disableProvisionalGiGapFill) << 1);
       this.currentHasActiveSunShadows = frame.hasActiveSunShadows ?? true;
       this.currentHasDeferredCoat = frame.hasDeferredCoat ?? true;
       this.currentHasDeferredTranslucency = frame.hasDeferredTranslucency ?? true;
@@ -3515,6 +3525,8 @@ export class NativeSurface {
         giEnvDiffuse: resolve?.giEnvDiffuse,
         giEnvVisibility: resolve?.giEnvVisibility,
         giReceiverCurrent: resolve?.giReceiverCurrent,
+        disableProvisionalGiGapFill:
+          resolve?.disableProvisionalGiGapFill ?? this.currentDisableProvisionalGiGapFill,
         vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams,
         consumeLocalClosureWaves: state.deferredGbuf.closurePoolPlan.maxWaves > 1
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)
