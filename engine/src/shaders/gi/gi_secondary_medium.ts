@@ -1,16 +1,27 @@
 /** Private actual solid dielectric path state. No binding or allocation
  * for ordinary paths. Each stack boundary is the physical world volume
- * identity `(instanceOrdinal, volumeId, productSlot, geometryGeneration)` in
- * the current lease, decoupled from surface material slot so multi-material
- * closed solids with consistent bulk optics enter and exit cleanly. */
+ * identity `(instanceOrdinal, volumeTag, productSlot, geometryGeneration)` in
+ * the current lease:
+ *   - Certified connected closed 2-manifold shell: bit 31 = 0, volumeTag >= 1
+ *     (`volumeBaseId + (componentId - 1)` from MediumBoundsOwner certificates),
+ *     decoupled from surface material slot so multi-material shells enter and
+ *     exit cleanly while disjoint shells in one instance stay distinct.
+ *   - Uncertified fallback: bit 31 = 1 (`0x80000000 | materialSlot`), never
+ *     collapsing arbitrary uncertified surfaces onto a constant 0 volume ID. */
 export const GI_SECONDARY_MEDIUM_DEPTH = 4;
 export const GI_SECONDARY_MEDIUM_BYTES = 16 + 32 * GI_SECONDARY_MEDIUM_DEPTH;
-export const GI_MEDIUM_IDENTITY_VERSION = 2;
-export const GI_MEDIUM_DEFAULT_VOLUME_ID = 0;
+export const GI_MEDIUM_IDENTITY_VERSION = 3;
+export const GI_MEDIUM_UNCERTIFIED_VOLUME_BIT = 0x80000000;
+export const GI_MEDIUM_CERT_HEADER_VEC4S = 4;
+export const GI_MEDIUM_CERT_FLAG_ALL_CONVEX = 1;
+export const GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE = 2;
 
 export const GI_SECONDARY_MEDIUM_WGSL = /* wgsl */ `
 const GI_MEDIUM_MAX_DEPTH: u32 = ${GI_SECONDARY_MEDIUM_DEPTH}u;
-const GI_MEDIUM_DEFAULT_VOLUME_ID: u32 = ${GI_MEDIUM_DEFAULT_VOLUME_ID}u;
+const GI_MEDIUM_UNCERTIFIED_VOLUME_BIT: u32 = ${GI_MEDIUM_UNCERTIFIED_VOLUME_BIT}u;
+const GI_MEDIUM_CERT_HEADER_VEC4S: u32 = ${GI_MEDIUM_CERT_HEADER_VEC4S}u;
+const GI_MEDIUM_CERT_FLAG_ALL_CONVEX: u32 = ${GI_MEDIUM_CERT_FLAG_ALL_CONVEX}u;
+const GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE: u32 = ${GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE}u;
 
 struct GiMediumBoundary {
   identity: vec4u,
@@ -38,17 +49,90 @@ fn gi_medium_vacuum(lease: u32) -> GiPathMedium {
 
 fn gi_medium_volume_identity(
   ordinal: u32,
-  volumeId: u32,
+  volumeTag: u32,
   product: u32,
   generation: u32
 ) -> vec4u {
-  return vec4u(ordinal, volumeId, product, generation);
+  return vec4u(ordinal, volumeTag, product, generation);
 }
 
-fn gi_medium_identity(hit: GiSceneHit) -> vec4u {
+fn gi_medium_uncertified_volume_tag(materialSlot: u32) -> u32 {
+  return GI_MEDIUM_UNCERTIFIED_VOLUME_BIT | (materialSlot & 0x7fffffffu);
+}
+
+fn gi_medium_cert_component(
+  boundsPtr: ptr<storage, array<vec4f>, read>,
+  compBase: u32,
+  compWords: u32,
+  srcPrim: u32
+) -> u32 {
+  let vecIndex = srcPrim >> 4u;
+  if (vecIndex >= compWords || compBase + vecIndex >= arrayLength(boundsPtr)) {
+    return 0u;
+  }
+  let packed = bitcast<vec4u>((*boundsPtr)[compBase + vecIndex]);
+  let word = packed[(srcPrim >> 2u) & 3u];
+  return (word >> ((srcPrim & 3u) * 8u)) & 0xffu;
+}
+
+// Resolves a hit's real physical volume identity from published certified solid
+// shells when available; falls back to an explicitly tagged uncertified surface
+// boundary (bit 31 = 1) rather than a constant 0 volume ID.
+fn gi_medium_resolve_identity(
+  hit: GiSceneHit,
+  boundsPtr: ptr<storage, array<vec4f>, read>,
+  lease: u32
+) -> vec4u {
+  let totalVecs = arrayLength(boundsPtr);
+  if (totalVecs >= 1u) {
+    let header = bitcast<vec4u>((*boundsPtr)[0]);
+    if (
+      header.y == 1u &&
+      header.z == lease &&
+      header.w > 0u &&
+      header.x <= (totalVecs - 1u) / 2u
+    ) {
+      var at = 1u + header.x * 2u;
+      for (var j = 0u; j < header.w; j++) {
+        if (at + GI_MEDIUM_CERT_HEADER_VEC4S > totalVecs) {
+          break;
+        }
+        let id = bitcast<vec4u>((*boundsPtr)[at]);
+        let desc = bitcast<vec4u>((*boundsPtr)[at + 1u]);
+        let volInfo = bitcast<vec4u>((*boundsPtr)[at + 3u]);
+        let bodyVecs = desc.y + volInfo.w;
+        if (bodyVecs > totalVecs - at - GI_MEDIUM_CERT_HEADER_VEC4S) {
+          break;
+        }
+        let compBase = at + GI_MEDIUM_CERT_HEADER_VEC4S + desc.y;
+        at = compBase + volInfo.w;
+        if (hit.identity.y != id.x || hit.geometry.x != id.z || hit.geometry.y != id.w) {
+          continue;
+        }
+        if (volInfo.x == 0u || (volInfo.x & GI_MEDIUM_UNCERTIFIED_VOLUME_BIT) != 0u || volInfo.y == 0u) {
+          break;
+        }
+        if (volInfo.y == 1u) {
+          return gi_medium_volume_identity(hit.identity.y, volInfo.x, hit.geometry.x, hit.geometry.y);
+        }
+        if ((volInfo.z & GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE) != 0u && hit.geometry.z < desc.z) {
+          let compId = gi_medium_cert_component(boundsPtr, compBase, volInfo.w, hit.geometry.z);
+          if (compId >= 1u && compId <= volInfo.y) {
+            return gi_medium_volume_identity(
+              hit.identity.y,
+              volInfo.x + (compId - 1u),
+              hit.geometry.x,
+              hit.geometry.y
+            );
+          }
+        }
+        break;
+      }
+    }
+  }
   return gi_medium_volume_identity(
     hit.identity.y,
-    GI_MEDIUM_DEFAULT_VOLUME_ID,
+    gi_medium_uncertified_volume_tag(hit.identity.z),
     hit.geometry.x,
     hit.geometry.y
   );
@@ -63,6 +147,9 @@ fn gi_medium_valid(m: GiPathMedium, lease: u32) -> bool {
     return false;
   }
   for (var i = 0u; i < m.header.x; i++) {
+    if (m.boundaries[i].identity.y == 0u) {
+      return false;
+    }
     let q = m.boundaries[i].optics;
     if (!fgi_rgb_valid(q.rgb) || !(q.w >= 1.0 && q.w < 100.0)) {
       return false;
@@ -80,7 +167,7 @@ fn gi_medium_eta(m: GiPathMedium) -> f32 {
 
 fn gi_medium_find_entry(m: GiPathMedium, targetId: vec4u, eta: f32) -> i32 {
   let depth = m.header.x;
-  if (depth == 0u || depth > GI_MEDIUM_MAX_DEPTH) {
+  if (depth == 0u || depth > GI_MEDIUM_MAX_DEPTH || targetId.y == 0u) {
     return -1;
   }
   for (var step = 0u; step < depth; step++) {
@@ -114,7 +201,8 @@ fn gi_medium_interface(
   hit: GiSceneHit,
   tail: GiSecondaryMaterial,
   lease: u32,
-  thin: bool
+  thin: bool,
+  volumeIdentity: vec4u
 ) -> GiMediumInterface {
   let etaI = gi_medium_eta(m);
   let eta = tail.specular.w;
@@ -122,6 +210,7 @@ fn gi_medium_interface(
     !gi_medium_valid(m, lease) ||
     hit.identity.x != 1u ||
     hit.attributes.geometric.w == 0.0 ||
+    volumeIdentity.y == 0u ||
     !(eta >= 1.0 && eta < 100.0) ||
     !fgi_rgb_valid(tail.specular.rgb)
   ) {
@@ -140,7 +229,7 @@ fn gi_medium_interface(
   }
   // Without a true actual pair, a back face is not evidence of camera-inside
   // or slab thickness. An explicitly authenticated volume stack entry is required.
-  let matchIndex = gi_medium_find_entry(m, gi_medium_identity(hit), eta);
+  let matchIndex = gi_medium_find_entry(m, volumeIdentity, eta);
   if (matchIndex < 0) {
     return GiMediumInterface(etaI, etaI, false, false, false);
   }
@@ -163,9 +252,10 @@ fn gi_medium_transition(
   tail: GiSecondaryMaterial,
   event: GiMediumInterface,
   changesMedium: bool,
-  lease: u32
+  lease: u32,
+  volumeIdentity: vec4u
 ) -> bool {
-  if (!event.valid) {
+  if (!event.valid || volumeIdentity.y == 0u) {
     return false;
   }
   if (!changesMedium || event.thin) {
@@ -176,16 +266,15 @@ fn gi_medium_transition(
     return false;
   }
   let depth = m.header.x;
-  let targetId = gi_medium_identity(hit);
   if (event.entering) {
     if (depth >= GI_MEDIUM_MAX_DEPTH) {
       return false;
     }
-    m.boundaries[depth] = GiMediumBoundary(targetId, vec4f(tail.specular.rgb, event.etaT));
+    m.boundaries[depth] = GiMediumBoundary(volumeIdentity, vec4f(tail.specular.rgb, event.etaT));
     m.header.x = depth + 1u;
     m.header.y = lease;
   } else {
-    let matchIndex = gi_medium_find_entry(m, targetId, tail.specular.w);
+    let matchIndex = gi_medium_find_entry(m, volumeIdentity, tail.specular.w);
     if (matchIndex < 0) {
       return false;
     }
@@ -209,4 +298,5 @@ fn gi_medium_transition(
   return true;
 }
 `;
+
 

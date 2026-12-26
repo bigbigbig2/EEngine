@@ -4407,9 +4407,12 @@ fn main(
       single_diff
     );
     let gi_far_sky = select(1.0, gi_sky, indoor_proven);
-    // Unresolved sub-probe gaps (e.g. distant sunlit ground seen through <16 px foreground slits) lack a
-    // depth-matching screen probe (gi_valid == 0, gi_sky == 0.002). Directly sunlit upward faces have
-    // unobstructed line of sight to the open sky (sunlit_vis == 0 in all rooms & shadows -> 0% indoor leak).
+    // Bounded provisional sub-probe gap fill (T-CMU2 qualification boundary):
+    // pixels that miss all screen probes after 4-tap + 6x6 LDS plane-distance
+    // upsampling (gi_valid <= 1e-4, e.g. distant sunlit ground seen through
+    // <16 px slits) keep NATIVE_GI_UNRESOLVED_SKY unless directly sunlit on an
+    // upward-facing normal (sunlit_vis == 0 in rooms/shadows -> 0% indoor leak).
+    // Reported as opticalGiProvisionalGapFill on the deferred lighting receipt.
     let unresolved_gap_sky = ${
       profile.physicalSun
         ? "select(gi_sky, max(gi_sky, sunlit_vis * smoothstep(0.05, 0.65, normal.y) * 0.95), gi_valid <= 1.0e-4 && sunlit_vis > 0.05)"

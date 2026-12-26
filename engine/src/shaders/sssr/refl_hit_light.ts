@@ -211,27 +211,101 @@ fn opaque_spawn_outside_solid_bounds(
   }
   return true;
 }
-fn certified_reflection_spawn(pixel:vec2u)->vec4u{
- let key=view_geometry_key_decode(textureLoad(winner_key,vec2i(pixel),0).xy);
- if !key.valid||key.instance_slot>=arrayLength(&source_instances)||key.instance_slot>=arrayLength(&ordinals)||arrayLength(&descriptors)<4u||key.descriptor_slot>=descriptors[0]{return vec4u(0xffffffffu);}
- let ordinal=ordinals[key.instance_slot];if ordinal>=0x0fffffffu{return vec4u(0xffffffffu);}
- let instance=source_instances[key.instance_slot];
- if !eengine_instance_active(instance)||!eengine_instance_virtual_geometry(instance){return vec4u(0xffffffffu);}
- let metaAt=descriptors[2]+key.descriptor_slot*COLD_CLUSTER_META_WORDS;
- if metaAt+3u>=arrayLength(&descriptors)||key.descriptor_slot*HOT_RASTER_CLUSTER_WORDS+7u>=arrayLength(&descriptors){return vec4u(0xffffffffu);}
- let cluster = cold_cluster_meta_read(&descriptors, key.descriptor_slot);
- let product=eengine_instance_product_table_slot(instance);
- if cluster.generation == 0u || cold_cluster_product(cluster) != product ||
-    key.primitive >= hot_raster_triangle_count(hot_raster_cluster_read(&descriptors, key.descriptor_slot)) {
-   return vec4u(0xffffffffu);
- }
- let wanted = vec3u(product, eengine_instance_geometry_generation(instance), cluster.cluster_id);
- var lo=0u;var hi=arrayLength(&spawn_rows)/2u;
- while lo<hi{let mid=lo+(hi-lo)/2u;if spawn_key_less(spawn_rows[mid*2u].xyz,wanted){lo=mid+1u;}else{hi=mid;}}
- if lo>=arrayLength(&spawn_rows)/2u{return vec4u(0xffffffffu);}
- let rowKey=spawn_rows[lo*2u];let row=spawn_rows[lo*2u+1u];
- if any(rowKey.xyz!=wanted)||rowKey.w!=instance.geometry_record_index||key.primitive>=row.z||row.x>=0x08000000u||row.y>=0x02000000u{return vec4u(0xffffffffu);}
- return vec4u(4u|((ordinal+1u)<<4u),11u|GI_RAY_SURFACE_SPAWN_BIT|(row.x<<5u),0u,(row.y<<7u)|key.primitive);
+const REFL_SPAWN_UNQUALIFIED: u32 = 0u;
+const REFL_SPAWN_EXACT_LEAF: u32 = 1u;
+const REFL_SPAWN_COARSE_OPAQUE: u32 = 2u;
+
+struct ReflSpawnClassification {
+  kind: u32,
+  rules: vec4u,
+}
+
+fn classify_reflection_spawn(pixel: vec2u) -> ReflSpawnClassification {
+  let key = view_geometry_key_decode(textureLoad(winner_key, vec2i(pixel), 0).xy);
+  if (
+    !key.valid ||
+    key.instance_slot >= arrayLength(&source_instances) ||
+    key.instance_slot >= arrayLength(&ordinals)
+  ) {
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+  }
+  let ordinal = ordinals[key.instance_slot];
+  if (ordinal >= 0x0fffffffu) {
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+  }
+  let instance = source_instances[key.instance_slot];
+  let disqualifiedFlags = ${
+    GPU_INSTANCE_FLAGS.Transparent |
+    GPU_INSTANCE_FLAGS.GeometryPending |
+    GPU_INSTANCE_FLAGS.WindAnimated |
+    GPU_INSTANCE_FLAGS.ImpostorProxyFollower |
+    GPU_INSTANCE_FLAGS.ForceImpostor
+  }u;
+  if (!eengine_instance_active(instance) || (instance.flags & disqualifiedFlags) != 0u) {
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+  }
+  if (!eengine_instance_virtual_geometry(instance)) {
+    return ReflSpawnClassification(REFL_SPAWN_COARSE_OPAQUE, vec4u(0u));
+  }
+  if (arrayLength(&descriptors) < 4u || key.descriptor_slot >= descriptors[0]) {
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+  }
+  let cullAt = descriptors[1] + key.descriptor_slot * HOT_CULL_CLUSTER_WORDS;
+  let metaAt = descriptors[2] + key.descriptor_slot * COLD_CLUSTER_META_WORDS;
+  if (
+    cullAt + 7u >= arrayLength(&descriptors) ||
+    metaAt + 3u >= arrayLength(&descriptors) ||
+    key.descriptor_slot * HOT_RASTER_CLUSTER_WORDS + 7u >= arrayLength(&descriptors)
+  ) {
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+  }
+  let cluster = cold_cluster_meta_read(&descriptors, key.descriptor_slot);
+  let product = eengine_instance_product_table_slot(instance);
+  if (
+    cluster.generation == 0u ||
+    cold_cluster_product(cluster) != product ||
+    key.primitive >= hot_raster_triangle_count(hot_raster_cluster_read(&descriptors, key.descriptor_slot))
+  ) {
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+  }
+  let wanted = vec3u(product, eengine_instance_geometry_generation(instance), cluster.cluster_id);
+  var lo = 0u;
+  var hi = arrayLength(&spawn_rows) / 2u;
+  while (lo < hi) {
+    let mid = lo + (hi - lo) / 2u;
+    if (spawn_key_less(spawn_rows[mid * 2u].xyz, wanted)) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < arrayLength(&spawn_rows) / 2u) {
+    let rowKey = spawn_rows[lo * 2u];
+    let row = spawn_rows[lo * 2u + 1u];
+    if (all(rowKey.xyz == wanted) && rowKey.w == instance.geometry_record_index) {
+      if (key.primitive >= row.z || row.x >= 0x08000000u || row.y >= 0x02000000u) {
+        return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+      }
+      return ReflSpawnClassification(
+        REFL_SPAWN_EXACT_LEAF,
+        vec4u(
+          4u | ((ordinal + 1u) << 4u),
+          11u | GI_RAY_SURFACE_SPAWN_BIT | (row.x << 5u),
+          0u,
+          (row.y << 7u) | key.primitive
+        )
+      );
+    }
+  }
+  // A rasterized LOD-0 leaf (refine_group_id == 0xffffffffu) absent from
+  // spawn_rows indicates an unrepresented or mismatched query cut and MUST stay
+  // unqualified (fail-closed pending). Only a verified coarser VG LOD cluster
+  // (refine_group_id != 0xffffffffu) is eligible for coarse-opaque offset spawn.
+  let cull = hot_cull_cluster_read(&descriptors, key.descriptor_slot);
+  if (cull.refine_group_id == 0xffffffffu) {
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+  }
+  return ReflSpawnClassification(REFL_SPAWN_COARSE_OPAQUE, vec4u(0u));
 }
 `:""}
 @compute @workgroup_size(64)
@@ -260,11 +334,17 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
   }
   let pixelAngle=abs(frame.inv_projection[1][1])*(2.0/max(f32(frame.dimensions.y),1.0));
   let ggx=0.5*surf.alpha;let cone=sqrt(pixelAngle*pixelAngle+ggx*ggx);
-  ${certifiedSpawn?`var rules = certified_reflection_spawn(chosen_pixel);
-  if (rules.x == 0xffffffffu) {
-    // Coarser VG LOD or non-VG opaque receivers outside all certified solid
-    // dielectric AABBs cannot cross or skip a solid interface along the offset
-    // + near segment, so standard offset spawn is physically sound.
+  ${certifiedSpawn?`let classified = classify_reflection_spawn(chosen_pixel);
+  if (classified.kind == REFL_SPAWN_UNQUALIFIED) {
+    return;
+  }
+  if (classified.kind == REFL_SPAWN_COARSE_OPAQUE) {
+    // Verified coarser VG LOD or non-VG resident opaque receiver: admit offset
+    // spawn strictly when geometric normal is valid and the entire origin ->
+    // offset -> near segment is strictly outside all certified solid AABBs.
+    if (!(dot(surf.geometric, surf.geometric) > 0.5)) {
+      return;
+    }
     let offset_origin = world_origin + surf.geometric * bias;
     if (!opaque_spawn_outside_solid_bounds(world_origin, offset_origin, direction, 0.005, chunk.info.w)) {
       return;
@@ -277,6 +357,7 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
     );
     return;
   }
+  var rules = classified.rules;
   rules.z = bitcast<u32>(cone);
   primary_origins[local_i] = vec4f(world_origin, 1.0);
   secondary_rays[local_i] = GiSceneRay(vec4f(world_origin, 0.0), vec4f(direction, 512.0), rules);`:`

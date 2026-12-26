@@ -3,6 +3,7 @@ import type { GlobalWindField } from "./foliage/GlobalWindField.js";
 import type { FoliageWindSnapshot } from "./foliage/WindState.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../gpu/GeometryPageStreamingRuntime.js";
+import type { GpuVramGroupReservation } from "../gpu/GpuVramGovernor.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { ResourceHandle } from "../gpu/ResourceAccounting.js";
@@ -273,43 +274,97 @@ export class WorldSceneQuery {
     return GiInlineShadowAlphaBatch.allocationBytes(this.graphics.device, cap);
   }
   get reflectionAlphaPreparation():Promise<void>|null{return this.inlineAlphaPending;}
-  reserveReflectionAlpha(snapshot:WorldSceneQuerySnapshot,wanted:number):boolean {
-    if(this.reflectionAlphaReservationBytes(snapshot,wanted)===Infinity)return false;
-    const q=snapshot.inlineQuery!,coverage=snapshot.coverageMaterials!;
-    return (this.ensureInlineAlphaBatch(wanted,coverage,q)?.capacity??0)>=wanted;
+  reserveReflectionAlpha(
+    snapshot: WorldSceneQuerySnapshot,
+    wanted: number,
+    reservation?: GpuVramGroupReservation
+  ): boolean {
+    if (this.reflectionAlphaReservationBytes(snapshot, wanted) === Infinity) {
+      return false;
+    }
+    const q = snapshot.inlineQuery!;
+    const coverage = snapshot.coverageMaterials!;
+    return (this.ensureInlineAlphaBatch(wanted, coverage, q, reservation)?.capacity ?? 0) >= wanted;
   }
 
-  private ensureInlineAlphaBatch(wanted: number, coverage: ActiveCoverageMaterials,query:GiSceneQuery): GiInlineShadowAlphaBatch | null {
-    if (this.stopped || !this.inlineAlphaDemand || !Number.isSafeInteger(wanted) || wanted < 1) return null;
+  private ensureInlineAlphaBatch(
+    wanted: number,
+    coverage: ActiveCoverageMaterials,
+    query: GiSceneQuery,
+    reservation?: GpuVramGroupReservation
+  ): GiInlineShadowAlphaBatch | null {
+    if (this.stopped || !this.inlineAlphaDemand || !Number.isSafeInteger(wanted) || wanted < 1) {
+      return null;
+    }
     const device = this.graphics.device;
-    const limit = Math.min(coverage.materials.capacity,
-      Math.floor(Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize) / GI_SCENE_HIT_BYTES),
-      device.limits.maxComputeWorkgroupsPerDimension * 32);
+    const limit = Math.min(
+      coverage.materials.capacity,
+      Math.floor(
+        Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize) /
+          GI_SCENE_HIT_BYTES
+      ),
+      device.limits.maxComputeWorkgroupsPerDimension * 32
+    );
     const capacity = Math.min(Math.ceil(wanted / 64) * 64, Math.floor(limit / 64) * 64);
-    if (capacity < 64) return null;
-    const withWpo=query.hasWindGeometry,partial=query.hasMissingSubtrees;
-    const profile=String(withWpo)+"/"+String(partial);
-    if(profile!==this.inlineAlphaProfile)return null;
+    if (capacity < 64) {
+      return null;
+    }
+    const withWpo = query.hasWindGeometry;
+    const partial = query.hasMissingSubtrees;
+    const profile = String(withWpo) + "/" + String(partial);
+    if (profile !== this.inlineAlphaProfile) {
+      return null;
+    }
     const previous = this.inlineAlphaBatch;
-    const sameProfile=previous!==null&&previous.withWpo===withWpo&&previous.partial===partial;
+    const sameProfile = previous !== null && previous.withWpo === withWpo && previous.partial === partial;
     if ((!sameProfile || previous!.capacity < capacity) && this.inlineAlphaPending === null) {
       const governor = this.graphics.vram_governor;
       const bytes = GiInlineShadowAlphaBatch.allocationBytes(device, capacity);
-      if (bytes > governor.transportAvailableBytes) {
-        return sameProfile && previous!.valid && previous!.capacity <= coverage.materials.capacity ? previous : null;
+      const heldSlice = reservation?.remainingFor("secondary-alpha") ?? 0;
+      if (bytes > heldSlice + governor.transportAvailableBytes) {
+        return sameProfile && previous!.valid && previous!.capacity <= coverage.materials.capacity
+          ? previous
+          : null;
       }
-      const task = governor.createTransportOwner(bytes, () =>
-        GiInlineShadowAlphaBatch.create(device, capacity, this.graphics.resource_accounting, withWpo, partial))
-        .then((created) => {
-          if (this.stopped || !this.inlineAlphaDemand || this.inlineAlphaProfile!==profile) { void created.retire(); return; }
-          const old = this.inlineAlphaBatch;
-          this.inlineAlphaBatch = created;
-          if (old !== null) this.scheduleRetire(() => old.retire());
-        }, (error) => { this.failure = error; })
-        .finally(() => { if (this.inlineAlphaPending === task) this.inlineAlphaPending = null; });
+      const createBatch = () =>
+        GiInlineShadowAlphaBatch.create(
+          device,
+          capacity,
+          this.graphics.resource_accounting,
+          withWpo,
+          partial
+        );
+      const pendingBatch =
+        reservation && heldSlice > 0
+          ? reservation.claim("secondary-alpha", bytes, createBatch)
+          : governor.createTransportOwner(bytes, createBatch);
+      const task = pendingBatch
+        .then(
+          (created) => {
+            if (this.stopped || !this.inlineAlphaDemand || this.inlineAlphaProfile !== profile) {
+              void created.retire();
+              return;
+            }
+            const old = this.inlineAlphaBatch;
+            this.inlineAlphaBatch = created;
+            if (old !== null) {
+              this.scheduleRetire(() => old.retire());
+            }
+          },
+          (error) => {
+            this.failure = error;
+          }
+        )
+        .finally(() => {
+          if (this.inlineAlphaPending === task) {
+            this.inlineAlphaPending = null;
+          }
+        });
       this.inlineAlphaPending = task;
     }
-    return sameProfile && previous!.valid && previous!.capacity <= coverage.materials.capacity ? previous : null;
+    return sameProfile && previous!.valid && previous!.capacity <= coverage.materials.capacity
+      ? previous
+      : null;
   }
 
   resolveActiveCoverageMaterials(command: GPUCommandContext): ActiveCoverageMaterials | null {

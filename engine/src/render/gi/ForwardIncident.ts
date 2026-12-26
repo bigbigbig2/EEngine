@@ -4,7 +4,15 @@ import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
 import type { GiRendererFrame } from "./GiRenderer.js";
-import { SecondaryTransport } from "./SecondaryTransport.js";
+import {
+  SECONDARY_SAMPLE_QUALIFICATION,
+  SECONDARY_TASK_STATE,
+  SecondaryTransport,
+  verifySecondaryRequestClosure,
+  type SecondaryDomainTaskReceipt,
+  type SecondarySampleQualification,
+  type SecondaryTaskState
+} from "./SecondaryTransport.js";
 import type { FogFrame } from "../environment/FogView.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
@@ -200,6 +208,8 @@ export interface ForwardIncidentEncoding {
  /** Actual trace submitted, NOT qualification of every receiver. */
  readonly incidentEncoded:boolean;
  readonly reason:string|null;
+ readonly taskState: SecondaryTaskState;
+ readonly sampleQualification: SecondarySampleQualification;
 }
 class PendingPublication extends GiGpuOwner{
  readonly heads:GPUTexture;readonly records:GPUTexture;readonly results:GPUTexture;readonly black:GPUTexture;
@@ -277,7 +287,81 @@ export class ForwardIncident {
  encode(command:GPUCommandContext,frame:ForwardIncidentFrame,input:ForwardIncidentInput):ForwardIncidentEncoding{
    const state=frame.internal,device=this.graphics.device;
    const p=sets.get(device)?.ready;
-   if(!p||frame.command!==command||!state.valid||command.closed||frame.indirectEnabled!==input.indirectEnabled||(input.visibilityEnabled!==undefined&&frame.visibilityEnabled!==input.visibilityEnabled))return {published:false,incidentEncoded:false,reason:"actual forward command unavailable"};
+   const recordForwardReceipt = (
+     published: boolean,
+     incidentEncoded: boolean,
+     taskState: SecondaryTaskState,
+     sampleQualification: SecondarySampleQualification,
+     reason: string | null,
+     admittedCount = 0,
+     encodedWaves = 0
+   ): ForwardIncidentEncoding => {
+     const requestedCount = Math.max(frame.capacity, this.observedCount);
+     const unAdmitted = Math.max(0, requestedCount - admittedCount);
+     const closure =
+       requestedCount > 0
+         ? verifySecondaryRequestClosure({
+             requested: requestedCount,
+             exactComplete:
+               taskState === SECONDARY_TASK_STATE.COMPLETE &&
+               sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+                 ? admittedCount
+                 : 0,
+             knownZero:
+               taskState === SECONDARY_TASK_STATE.COMPLETE &&
+               sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                 ? requestedCount
+                 : 0,
+             rrTerminated: 0,
+             qualifiedApprox: 0,
+             partial:
+               taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && admittedCount > 0
+                 ? admittedCount
+                 : 0,
+             waitDependency:
+               taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
+                 ? (admittedCount > 0 ? unAdmitted : requestedCount)
+                 : 0,
+             waitBudget:
+               taskState === SECONDARY_TASK_STATE.WAIT_BUDGET
+                 ? requestedCount
+                 : (taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+                     taskState === SECONDARY_TASK_STATE.COMPLETE) &&
+                     sampleQualification !== SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+                   ? unAdmitted
+                   : 0,
+             inCommandContinuation:
+               taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? admittedCount : 0,
+             queuedReplay: 0,
+             unsupported:
+               taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ? requestedCount : 0,
+             invalid: taskState === SECONDARY_TASK_STATE.INVALID_INPUT ? requestedCount : 0,
+             cancelledStale: taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? requestedCount : 0
+           })
+         : null;
+     const receipt: SecondaryDomainTaskReceipt = Object.freeze({
+       domain: "forward-incident",
+       commandId: command.id,
+       taskState,
+       sampleQualification,
+       requestedCount,
+       admittedCount,
+       encodedWaves,
+       reason,
+       closure
+     });
+     this.transport.recordDomainTaskReceipt(command, receipt);
+     return { published, incidentEncoded, reason, taskState, sampleQualification };
+   };
+   if(!p||frame.command!==command||!state.valid||command.closed||frame.indirectEnabled!==input.indirectEnabled||(input.visibilityEnabled!==undefined&&frame.visibilityEnabled!==input.visibilityEnabled)){
+     return recordForwardReceipt(
+       false,
+       false,
+       command.closed ? SECONDARY_TASK_STATE.CANCELLED_STALE : SECONDARY_TASK_STATE.WAIT_DEPENDENCY,
+       command.closed ? SECONDARY_SAMPLE_QUALIFICATION.INVALID : SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+       "actual forward command unavailable"
+     );
+   }
    state.observe(command);
    const pub=command.beginComputePass({label:"Forward incident current fragment publication"},326);
    pub.setPipeline(p.publish);
@@ -297,15 +381,19 @@ export class ForwardIncident {
    if(frame.visibilityEnabled&&world&&world.command===command&&world.epochsConsistent&&directQuery&&lightGrid?.hasShadowedSources){
      this.encodeDirect(command,frame,directQuery,lightGrid,p.prepare);
    }
-   if(!frame.indirectEnabled)return {published:true,incidentEncoded:false,reason:null};
+   if(!frame.indirectEnabled){
+     return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.COMPLETE, SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO, null, 0, 0);
+   }
    if(query&&!query.standaloneTraceReady)void query.ensureStandaloneTrace().catch(()=>undefined);
    if(!gi||!world||world.command!==command||!world.ready||!world.epochsConsistent||!query||!materials||
      !query.standaloneTraceReady){
-     return {published:true,incidentEncoded:false,reason:"current exact query/full materials not ready"};
+     return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.WAIT_DEPENDENCY, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL, "current exact query/full materials not ready");
    }
    const wantedBatch=Math.min(state.layout.batch,materials.capacity,Math.max(this.transport.capacity||Math.min(state.layout.batch,12288),this.observedCount));
    const scratch=this.transport.preparePrimary(command,wantedBatch,true,materials.secondaryRecordBytes,materials.secondaryDielectric,input.mediumEnabled===true||input.fog?.enabled===true);
-   if(!scratch)return {published:true,incidentEncoded:false,reason:"actual shared primary transport scratch pending"};
+   if(!scratch){
+     return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.WAIT_BUDGET, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL, "actual shared primary transport scratch pending");
+   }
    const actualSourceDemand=lightGrid!==null&&(lightGrid.lightCount??0)>0||(input.sourceEnvironment?.directEnvironment??(gi.input.physical!==null));
    const localScratch=actualSourceDemand&&directQuery?this.transport.prepareLocal(directQuery,scratch.capacity):null;
    const batch=Math.min(state.layout.batch,materials.capacity,scratch.capacity,localScratch?.capacity??Infinity);
@@ -313,7 +401,9 @@ export class ForwardIncident {
    const useExact=materials.secondaryExact;
    const medium=input.mediumEnabled===true||input.fog?.enabled===true;
    const plain=useExact?null:prepareShade(device,physical!==null,cache!==null,lightGrid!==null).ready;
-   if(!useExact&&(!plain||medium))return {published:true,incidentEncoded:false,reason:"actual current secondary material/medium profile pending"};
+   if(!useExact&&(!plain||medium)){
+     return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.WAIT_DEPENDENCY, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL, "actual current secondary material/medium profile pending");
+   }
    const sourceCount=lightGrid?.lightCount??fallback?.lightCount??(input.lights.source?.elements.length??0);
    const baseFlags=Number(input.lights.hasPublishedAuthoredRectSources)|(Number(sourceCount>0)<<1)|(Number(physical!==null)<<4)|(Number(frame.visibilityEnabled)<<5);
    const prepare=device.createBindGroup({layout:p.prepare.getBindGroupLayout(0),entries:[
@@ -336,7 +426,13 @@ export class ForwardIncident {
      source:lightGrid?device.createBindGroup({layout:plain.getBindGroupLayout(3),entries:sourceEntries}):null}:null;
    const needsFeedback=materials.virtual||(useExact&&materials.secondaryVirtual);
    const feedback=needsFeedback?materialOwner!.acquireVtQueryFeedback(command):undefined;
-   if(needsFeedback&&feedback===undefined)return {published:true,incidentEncoded:false,reason:"actual Native VT feedback unavailable"};
+   if(needsFeedback&&feedback===undefined){
+     return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.WAIT_DEPENDENCY, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL, "actual Native VT feedback unavailable");
+   }
+   let admittedTotal = 0;
+   let encodedWavesTotal = 0;
+   let blockedReason: string | null = null;
+   let finalState: SecondaryTaskState = SECONDARY_TASK_STATE.COMPLETE;
    for(let start=0;start<frame.capacity;start+=batch){
      const count=Math.min(batch,frame.capacity-start);
      const wave=command.allocateStagingSlice(new Uint32Array([start,count,world.epochs?.leaseSerial??0,baseFlags]),4,65536);command.copyBufferToBuffer(wave.buffer,wave.offset,state.wave,0,16);
@@ -348,11 +444,21 @@ export class ForwardIncident {
        clear.setBindGroup(0,device.createBindGroup({layout:p.clearMaterial.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:scratch.legacy}},{binding:1,resource:{buffer:state.args,size:16}}]}));clear.dispatchWorkgroupsIndirect(state.args,0);clear.end();}
      materials.encode(command,scratch.hits,scratch.legacy,false,feedback,count,undefined,state.args,0,326,"Forward actual initial hit",undefined,0,0,state.args,32,height,useExact?scratch.exactMaterials:undefined);
      if(useExact){
-       const solved=this.transport.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
+       const solved=this.transport.encode(command,{domain:"forward-incident",primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
          primaryLegacyStatus:{buffer:scratch.legacy,offset:0,size:count*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:state.args,count,query,materials,worldQuery:world,lights:input.lights,lightGrid,...(input.sourceEnvironment??{physical,authoredEnvironment:gi.input.authoredEnvironment}),
          cache,visibilityEnabled:frame.visibilityEnabled,feedback,frameIndex:frame.frameIndex,referenceCamera:input.referenceCamera,fog:input.fog,mediumEnabled:input.mediumEnabled,
          applyPrimaryMedium:true,mediumBounds:input.mediumBounds,gateActualCountClear:actualClear,diagnosticFirst:input.diagnosticSecondary},scratch);
        state.paths=solved.paths;
+       if (solved.encoded && solved.reason === null) {
+         admittedTotal += count;
+         encodedWavesTotal += solved.serviceWaves ?? 0;
+         if (finalState === SECONDARY_TASK_STATE.COMPLETE) {
+           finalState = solved.taskState;
+         }
+       } else {
+         blockedReason ??= solved.reason ?? "forward secondary transport incomplete";
+         finalState = solved.taskState;
+       }
        if(solved.encoded&&solved.paths)input.diagnosticCompleted?.(command,{paths:solved.paths,recordStart:start,recordCount:count,pathBytes:Math.floor(solved.paths.size/scratch.capacity)});
        if(solved.encoded&&solved.outgoing){
          const apply=command.beginComputePass({label:"Forward consume shared actual outgoing"},326);
@@ -361,10 +467,19 @@ export class ForwardIncident {
          ]}));apply.dispatchWorkgroupsIndirect(state.args,0);apply.end();
        }
      }else if(plain&&plainGroups){
+       admittedTotal += count;
        const out=command.beginComputePass({label:"Forward retained exact terminal source path"},326);out.setPipeline(plain);out.setBindGroup(0,plainGroups.material);out.setBindGroup(1,plainGroups.cache);out.setBindGroup(2,plainGroups.env);if(plainGroups.source)out.setBindGroup(3,plainGroups.source);out.dispatchWorkgroupsIndirect(state.args,0);out.end();
      }
    }
-   return {published:true,incidentEncoded:true,reason:null};
+   return recordForwardReceipt(
+     true,
+     true,
+     blockedReason === null ? finalState : SECONDARY_TASK_STATE.WAIT_DEPENDENCY,
+     blockedReason === null ? SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE : SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+     blockedReason,
+     admittedTotal,
+     encodedWavesTotal
+   );
  }
  /** Actual admitted+dropped demand from the same command fence, not a
   * same-frame CPU dependency. Keep at most two captures in flight so OIT

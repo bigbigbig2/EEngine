@@ -46,6 +46,22 @@ export interface CausticsAlphaContinuationTelemetry {
   readonly scratchBytes: number;
 }
 
+export type RefractiveCausticsOutcome =
+  | "encoded"
+  | "no-demand"
+  | "known-zero"
+  | "pending-dependency"
+  | "unsupported-capability";
+
+export interface RefractiveCausticsEncodeResult {
+  readonly encoded: boolean;
+  readonly outcome: RefractiveCausticsOutcome;
+  readonly qualification: "exact-complete" | "no-demand" | "known-zero" | "pending" | "unsupported";
+  readonly emitterCount: number;
+  readonly casterCount: number;
+  readonly reason: string | null;
+}
+
 export interface RefractiveCasterWorldBounds {
   readonly min: readonly [number, number, number];
   readonly max: readonly [number, number, number];
@@ -574,21 +590,82 @@ export class RefractiveCausticsPass {
     return ready;
   }
 
+  private lastEncodeResultValue: RefractiveCausticsEncodeResult | null = null;
+
+  get lastEncodeResult(): RefractiveCausticsEncodeResult | null {
+    return this.lastEncodeResultValue;
+  }
+
   encode(input: RefractiveCausticsEncodeInput): boolean {
-    if (
-      this.destroyed ||
-      this.device.limits.maxStorageBuffersPerShaderStage < 7 ||
-      !input.shadowQuery.shadowInlineReady
-    ) {
-      return false;
+    return this.encodeDetailed(input).encoded;
+  }
+
+  encodeDetailed(input: RefractiveCausticsEncodeInput): RefractiveCausticsEncodeResult {
+    const finish = (
+      encoded: boolean,
+      outcome: RefractiveCausticsOutcome,
+      qualification: RefractiveCausticsEncodeResult["qualification"],
+      casterCount: number,
+      emitterCount: number,
+      reason: string | null
+    ): RefractiveCausticsEncodeResult => {
+      const result = Object.freeze({
+        encoded,
+        outcome,
+        qualification,
+        emitterCount,
+        casterCount,
+        reason
+      });
+      this.lastEncodeResultValue = result;
+      return result;
+    };
+
+    if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 7) {
+      return finish(
+        false,
+        "unsupported-capability",
+        "unsupported",
+        0,
+        0,
+        this.destroyed
+          ? "caustics pass destroyed"
+          : "device maxStorageBuffersPerShaderStage < 7 required for refractive caustics"
+      );
+    }
+    if (!input.shadowQuery.shadowInlineReady) {
+      return finish(
+        false,
+        "pending-dependency",
+        "pending",
+        0,
+        0,
+        "inline world shadow query not ready for caustics"
+      );
     }
     const withWpo = input.shadowQuery.hasWindGeometry;
     const partial = input.shadowQuery.hasMissingSubtrees;
-    if (withWpo && (!input.shadowQuery.wpoAuxiliaryReady || input.shadowQuery.windBindings(input.command) === undefined)) return false;
+    if (withWpo && (!input.shadowQuery.wpoAuxiliaryReady || input.shadowQuery.windBindings(input.command) === undefined)) {
+      return finish(
+        false,
+        "pending-dependency",
+        "pending",
+        0,
+        0,
+        "wind WPO auxiliary bindings pending for caustics"
+      );
+    }
     const pipelineState = this.pipelineStates.get(`${withWpo}/${partial}`);
     if (pipelineState === undefined) {
       void this.prepare(PipelineCompilationPriority.Material, withWpo, partial).catch(() => undefined);
-      return false;
+      return finish(
+        false,
+        "pending-dependency",
+        "pending",
+        0,
+        0,
+        "caustics compute pipelines compiling"
+      );
     }
 
     const rawCasters: RefractiveCasterWorldBounds[] =
@@ -613,14 +690,28 @@ export class RefractiveCausticsPass {
           })
         : mergedCasters;
     if (casters.length === 0) {
-      return false;
+      return finish(
+        false,
+        "no-demand",
+        "no-demand",
+        0,
+        0,
+        "no refractive caustic casters within active range"
+      );
     }
 
     const sunPeak = Math.max(input.sunIrradiance[0], input.sunIrradiance[1], input.sunIrradiance[2]);
     const hasSun = input.sunActive !== false && sunPeak > 1e-4;
     const punctual = input.punctualLights ?? [];
     if (!hasSun && punctual.length === 0) {
-      return false;
+      return finish(
+        false,
+        "known-zero",
+        "known-zero",
+        casters.length,
+        0,
+        "no active solar or punctual illumination for refractive casters"
+      );
     }
 
     const baseGridDim =
@@ -849,7 +940,14 @@ export class RefractiveCausticsPass {
     }
 
     if (emitters.length === 0) {
-      return false;
+      return finish(
+        false,
+        "known-zero",
+        "known-zero",
+        casters.length,
+        0,
+        "no illuminated caster-emitter pairs within physical support"
+      );
     }
 
     const g1 = input.shadowQuery.encodeInlineCore8ShadowGroup(
@@ -858,7 +956,14 @@ export class RefractiveCausticsPass {
       { smoothNormals: true }
     );
     if (g1 === null) {
-      return false;
+      return finish(
+        false,
+        "pending-dependency",
+        "pending",
+        casters.length,
+        emitters.length,
+        "inline Core8 shadow bind group unavailable for caustics"
+      );
     }
 
     const { accumBuf, tileWordsBuf, indirectBuf, activeTilesView, paramsBuf, fallbackRt2Tex } =
@@ -919,7 +1024,16 @@ export class RefractiveCausticsPass {
         beginPass: (label) => beginNativeComputePass(input.command.gpu_encoder, 384, { label })
       });
     }
-    if (hasMask && alphaResult === null) return false;
+    if (hasMask && alphaResult === null) {
+      return finish(
+        false,
+        "pending-dependency",
+        "pending",
+        casters.length,
+        emitters.length,
+        "masked alpha continuation pending for caustics"
+      );
+    }
     if (alphaResult !== null) {
       this.alphaTelemetry = {
         active: true,
@@ -981,7 +1095,7 @@ export class RefractiveCausticsPass {
     resolvePass.dispatchWorkgroupsIndirect(indirectBuf, 0);
     resolvePass.end();
 
-    return true;
+    return finish(true, "encoded", "exact-complete", casters.length, emitters.length, null);
   }
 
   destroy(): void {

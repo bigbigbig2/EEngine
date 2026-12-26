@@ -893,8 +893,9 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
        if relation==2u{gi_record_unres(lid,hit.t,GI_QUERY_UNSUPPORTED);spawnExcluded=true;}
        else if relation==1u{spawnExcluded=true;}
        else{
+         let spawnOrigin=${withWpo ? "select(localOrigin, gi_rays[rayIdx].originNear.xyz, leafWpo)" : "localOrigin"};
          let spawnDir=${withWpo ? "select(localDirection, gi_rays[rayIdx].directionFar.xyz, leafWpo)" : "localDirection"};
-         spawnExcluded=gi_spawn_corner_same_parity(previous.points,actual,spawnDir,hit.front,hit.t);
+         spawnExcluded=gi_spawn_shared_boundary_same_parity(previous.points,actual,spawnOrigin,spawnDir,hit.front,hit.t);
        }
      }
    }
@@ -1009,8 +1010,9 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
        if relation==2u{gi_record_unres(lid,hit.t,GI_QUERY_UNSUPPORTED);spawnExcluded=true;}
        else if relation==1u{spawnExcluded=true;}
        else{
+         let spawnOrigin=${withWpo ? "select(localOrigin, gi_rays[rayIdx].originNear.xyz, leafWpo)" : "localOrigin"};
          let spawnDir=${withWpo ? "select(localDirection, gi_rays[rayIdx].directionFar.xyz, leafWpo)" : "localDirection"};
-         spawnExcluded=gi_spawn_corner_same_parity(previous.points,actual,spawnDir,hit.front,hit.t);
+         spawnExcluded=gi_spawn_shared_boundary_same_parity(previous.points,actual,spawnOrigin,spawnDir,hit.front,hit.t);
        }
      }
    }

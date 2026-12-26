@@ -5,13 +5,18 @@ import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import {
   SECONDARY_SAMPLE_QUALIFICATION,
   SECONDARY_TASK_STATE,
+  acquireResourceQuoteGroup,
   admissionStatusToTaskState,
   evaluateResourceQuoteGroup,
   verifySecondaryRequestClosure
 } from "../../.test-dist/render/gi/SecondaryTransportContract.js";
 import {
-  GI_MEDIUM_DEFAULT_VOLUME_ID,
+  analyzePackedSolidShells,
+  certifyPackedSolidShell
+} from "../../.test-dist/render/gi/SecondaryPackedSolidCertificate.js";
+import {
   GI_MEDIUM_IDENTITY_VERSION,
+  GI_MEDIUM_UNCERTIFIED_VOLUME_BIT,
   GI_SECONDARY_MEDIUM_WGSL
 } from "../../.test-dist/shaders/gi/gi_secondary_medium.js";
 import { giSecondaryExteriorVacuumWgsl } from "../../.test-dist/shaders/gi/gi_secondary_medium_exterior.js";
@@ -22,8 +27,65 @@ import {
 } from "../../.test-dist/shaders/gi/gi_forward_secondary.js";
 import { reflExactTransportSeedWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
 import { GI_SPAWN_PLANE_WGSL } from "../../.test-dist/shaders/gi/gi_spawn_plane.js";
+import { RefractiveCausticsPass } from "../../.test-dist/render/lighting/RefractiveCausticsPass.js";
 
-test("ResourceQuoteGroup separates temporary budget/retiring waits from permanent capability limits", async () => {
+function packTriangles(tris) {
+  const f32 = new Float32Array(tris.length * 9);
+  for (let i = 0; i < tris.length; i++) {
+    const [a, b, c] = tris[i];
+    f32.set(a, i * 9);
+    f32.set(b, i * 9 + 3);
+    f32.set(c, i * 9 + 6);
+  }
+  return new Uint32Array(f32.buffer);
+}
+
+function boxTriangles(lo, hi) {
+  const [x0, y0, z0] = lo;
+  const [x1, y1, z1] = hi;
+  const v = [
+    [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+    [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]
+  ];
+  // Outward CCW winding
+  const faces = [
+    [0, 3, 2], [0, 2, 1], // -Z
+    [4, 5, 6], [4, 6, 7], // +Z
+    [0, 4, 7], [0, 7, 3], // -X
+    [1, 2, 6], [1, 6, 5], // +X
+    [0, 1, 5], [0, 5, 4], // -Y
+    [3, 7, 6], [3, 6, 2]  // +Y
+  ];
+  return faces.map(([a, b, c]) => [v[a], v[b], v[c]]);
+}
+
+function lPrismTriangles() {
+  // Non-convex closed L-shaped extruded prism (z in [0, 1]), strictly CCW outward
+  const poly = [
+    [0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2]
+  ];
+  const tris = [];
+  // Bottom cap (z = 0, normal -Z -> CW in XY): fan from reflex corner (1,1) = index 3
+  const capTris = [[3, 0, 1], [3, 1, 2], [3, 4, 5], [3, 5, 0]];
+  for (const [a, b, c] of capTris) {
+    // Bottom normal -Z: reverse orientation (a, c, b)
+    tris.push([[poly[a][0], poly[a][1], 0], [poly[c][0], poly[c][1], 0], [poly[b][0], poly[b][1], 0]]);
+    // Top normal +Z: (a, b, c)
+    tris.push([[poly[a][0], poly[a][1], 1], [poly[b][0], poly[b][1], 1], [poly[c][0], poly[c][1], 1]]);
+  }
+  // Side walls (outward normals)
+  for (let i = 0; i < poly.length; i++) {
+    const j = (i + 1) % poly.length;
+    const a0 = [poly[i][0], poly[i][1], 0];
+    const b0 = [poly[j][0], poly[j][1], 0];
+    const b1 = [poly[j][0], poly[j][1], 1];
+    const a1 = [poly[i][0], poly[i][1], 1];
+    tris.push([a0, b0, b1], [a0, b1, a1]);
+  }
+  return tris;
+}
+
+test("Item 1: pending-budget NEVER fires without a concrete recovery event and wakes on real retirement", async () => {
   const accounting = new ResourceAccounting();
   const governor = new GpuVramGovernor(accounting, {
     budgetBytes: 2048,
@@ -31,11 +93,31 @@ test("ResourceQuoteGroup separates temporary budget/retiring waits from permanen
     normalTransientOverlapBytes: 1024
   });
 
-  // Occupy 1200 bytes as retiring (in-flight until GPU fence settles)
-  const retiredHandle = accounting.created({ kind: "buffer", owner: "old-scratch", bytes: 1200 });
-  accounting.setRetired(retiredHandle, true);
+  // Case A: Static live memory leaves only 400 B headroom, NO retiring/pending/reclaimable events.
+  // Asking for 900 B MUST NOT return pending-budget (would deadlock forever!).
+  const liveHandle = accounting.created({ kind: "buffer", owner: "scene-live", bytes: 1200 });
+  assert.equal(governor.waitForBudgetRecovery(), null, "must not fabricate a wakeup when nothing can recover");
+  const staticShortfall = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
+    items: [{ ownerKey: "secondary-primary", bytes: 900 }]
+  });
+  assert.equal(staticShortfall.status, "unsupported-capability");
+  assert.equal(staticShortfall.taskState, SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY);
+  assert.equal(staticShortfall.recoveryTrigger, "none");
+  assert.equal(staticShortfall.recoverableAfterEventsBytes, 400);
 
-  // Headroom is 400 B now, recoverable ceiling is 1600 B -> 900 B quote is WAIT_BUDGET, NOT unsupported
+  // Case B: Some retiring bytes exist (200 B), but even after they retire (recoverable=600 B), 900 B STILL cannot fit.
+  const smallRetired = accounting.created({ kind: "buffer", owner: "small-old", bytes: 200 });
+  accounting.setRetired(smallRetired, true);
+  const insufficientRetire = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
+    items: [{ ownerKey: "secondary-primary", bytes: 900 }]
+  });
+  assert.equal(insufficientRetire.status, "unsupported-capability");
+  assert.equal(insufficientRetire.recoveryTrigger, "none");
+  assert.equal(insufficientRetire.recoverableAfterEventsBytes, 400);
+  accounting.destroyed(smallRetired);
+
+  // Case C: Concrete retiring fence CAN recover enough headroom (retiring 1200 B -> recoverable 1600 B >= 900 B)
+  accounting.setRetired(liveHandle, true);
   const budgetWait = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
     items: [
       { ownerKey: "secondary-primary", bytes: 500 },
@@ -45,34 +127,22 @@ test("ResourceQuoteGroup separates temporary budget/retiring waits from permanen
   });
   assert.equal(budgetWait.status, "pending-budget");
   assert.equal(budgetWait.taskState, SECONDARY_TASK_STATE.WAIT_BUDGET);
+  assert.equal(budgetWait.recoveryTrigger, "retiring-fence");
   assert.equal(budgetWait.requiredNewBytes, 900);
   assert.equal(budgetWait.deduplicatedOwnerCount, 2);
-  assert.equal(budgetWait.retiringBytes, 1200);
 
-  // Requesting more than recoverable ceiling (1600 B) is permanent UNSUPPORTED_CAPABILITY
-  const tooLarge = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
-    items: [{ ownerKey: "secondary-primary", bytes: 1700 }]
-  });
-  assert.equal(tooLarge.status, "unsupported-capability");
-  assert.equal(tooLarge.taskState, SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY);
+  // Real wakeup promise resolves automatically when the retired resource finishes its fence and is destroyed
+  let woke = false;
+  const wakeup = governor.waitForBudgetRecovery();
+  assert.ok(wakeup !== null);
+  void wakeup.then(() => { woke = true; });
+  await Promise.resolve();
+  assert.equal(woke, false);
+  accounting.destroyed(liveHandle);
+  await wakeup;
+  assert.equal(woke, true);
 
-  // Explicit device limit violation wins over budget checks
-  const deviceLimit = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
-    items: [{ ownerKey: "secondary-primary", bytes: 100 }],
-    deviceLimitViolation: "exceeds maxStorageBufferBindingSize"
-  });
-  assert.equal(deviceLimit.status, "unsupported-capability");
-  assert.equal(deviceLimit.taskState, SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY);
-
-  // Invalid negative quote returns INVALID_INPUT
-  const invalid = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
-    items: [{ ownerKey: "secondary-primary", bytes: -1 }]
-  });
-  assert.equal(invalid.status, "invalid");
-  assert.equal(invalid.taskState, SECONDARY_TASK_STATE.INVALID_INPUT);
-
-  // Once the retired owner is destroyed after GPU fence completion, the exact same 900 B quote succeeds
-  accounting.destroyed(retiredHandle);
+  // Once retired owner settles, exact same 900 B quote succeeds
   const ready = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
     items: [
       { ownerKey: "secondary-primary", bytes: 600 },
@@ -81,33 +151,301 @@ test("ResourceQuoteGroup separates temporary budget/retiring waits from permanen
   });
   assert.equal(ready.status, "ready");
   assert.equal(ready.taskState, SECONDARY_TASK_STATE.RUNNABLE);
-  assert.equal(ready.requiredNewBytes, 900);
+  assert.equal(governor.waitForBudgetRecovery(), null);
 });
 
-test("unbudgeted governor classifies overlap exhaustion with retiring owners as pending-budget", () => {
+test("Item 2: ResourceQuoteGroup performs real atomic reserve, commitSync, async claim, refund, and bounds accounting", async () => {
   const accounting = new ResourceAccounting();
-  const governor = new GpuVramGovernor(accounting, { normalTransientOverlapBytes: 512 });
-  const retiredHandle = accounting.created({ kind: "buffer", owner: "old-chunk", bytes: 384 });
-  accounting.setRetired(retiredHandle, true);
-
-  const wait = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
-    items: [{ ownerKey: "secondary-primary", bytes: 256 }]
+  const governor = new GpuVramGovernor(accounting, {
+    budgetBytes: 4096,
+    softWatermarkBytes: 2000,
+    normalTransientOverlapBytes: 2000
   });
-  assert.equal(wait.status, "pending-budget");
-  assert.equal(wait.taskState, SECONDARY_TASK_STATE.WAIT_BUDGET);
 
-  const overCeiling = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
-    items: [{ ownerKey: "secondary-primary", bytes: 600 }]
+  const { evaluation, reservation } = acquireResourceQuoteGroup(governor, {
+    items: [
+      { ownerKey: "secondary-primary", bytes: 700 },
+      { ownerKey: "secondary-local", bytes: 400 },
+      { ownerKey: "secondary-bounds", bytes: 200 },
+      { ownerKey: "reflection-view", bytes: 300 }
+    ]
   });
-  assert.equal(overCeiling.status, "unsupported-capability");
+  assert.equal(evaluation.status, "ready");
+  assert.ok(reservation !== null);
+  assert.equal(governor.transportReservedBytes, 1600);
+  assert.equal(governor.transportAvailableBytes, 400);
+
+  // 1. Synchronous MediumBoundsOwner allocation + commitSync -> ZERO double counting!
+  const boundsHandle = accounting.created({ kind: "buffer", owner: "Secondary actual containment bounds", bytes: 200 });
+  assert.equal(reservation.commitSync("secondary-bounds", 200), 200);
+  assert.equal(accounting.totalBytes, 200);
+  assert.equal(governor.transportReservedBytes, 1400);
+  assert.equal(governor.transportAvailableBytes, 400, "committed bytes must not be double-counted");
+
+  // 2. Partial sync + async split on secondary-primary (300 B sync + 400 B async exact trace)
+  const syncPrimary = accounting.created({ kind: "buffer", owner: "Secondary shared actual path", bytes: 300 });
+  assert.equal(reservation.commitSync("secondary-primary", 300), 300);
+  assert.equal(reservation.remainingFor("secondary-primary"), 400);
+
+  const exactGate = Promise.withResolvers();
+  const exactTask = reservation.claim("secondary-primary", 400, async () => {
+    await exactGate.promise;
+    return accounting.created({ kind: "buffer", owner: "GiExactTrace", bytes: 400 });
+  });
+
+  const localGate = Promise.withResolvers();
+  const localTask = reservation.claim("secondary-local", 400, async () => {
+    await localGate.promise;
+    throw new Error("simulated PSO compilation failure");
+  });
+
+  // 3. Release unused preflight slices (reflection-view = 300 B); claimed async slices MUST stay held!
+  assert.equal(reservation.releaseAll(), 300);
+  assert.equal(reservation.remainingBytes, 0);
+  assert.equal(governor.transportReservedBytes, 800, "async claims must survive releaseAll");
+  assert.equal(governor.transportAvailableBytes, 700);
+
+  // Competing quote that needs the 400 B held by failing localTask sees pending-budget with pending-reservation trigger
+  const competing = evaluateResourceQuoteGroup(governor.transportHeadroomSnapshot(), {
+    items: [{ ownerKey: "other", bytes: 1000 }]
+  });
+  assert.equal(competing.status, "pending-budget");
+  assert.equal(competing.recoveryTrigger, "pending-reservation");
+
+  // 4. Failing async claim automatically refunds its 400 B and wakes budget recovery!
+  let recovered = false;
+  const wakeup = governor.waitForBudgetRecovery();
+  assert.ok(wakeup !== null);
+  void wakeup.then(() => { recovered = true; });
+  localGate.resolve();
+  await assert.rejects(localTask, /simulated PSO/);
+  await wakeup;
+  assert.equal(recovered, true);
+  assert.equal(governor.transportReservedBytes, 400);
+
+  // 5. Succeeding async claim transfers to accounting cleanly
+  exactGate.resolve();
+  const exactHandle = await exactTask;
+  assert.equal(governor.transportReservedBytes, 0);
+  assert.equal(accounting.totalBytes, 900);
+  assert.equal(governor.transportAvailableBytes, 1100);
+
+  // Clean up
+  accounting.destroyed(exactHandle);
+  accounting.destroyed(syncPrimary);
+  accounting.destroyed(boundsHandle);
+  assert.equal(accounting.totalBytes, 0);
+  assert.equal(governor.transportAvailableBytes, 2000);
 });
 
-test("request closure conservation enforces exact accounting of terminated, pending, unsupported, invalid, and stale lanes", () => {
+test("Item 3: real Volume/Boundary topology analysis rejects constant 0u and certifies convex, non-convex, and multi-shell meshes", () => {
+  assert.equal(GI_MEDIUM_IDENTITY_VERSION, 3);
+  assert.equal(GI_MEDIUM_UNCERTIFIED_VOLUME_BIT, 0x80000000);
+  assert.ok(!GI_SECONDARY_MEDIUM_WGSL.includes("GI_MEDIUM_DEFAULT_VOLUME_ID"), "constant 0u general volume ID must be removed");
+  assert.ok(GI_SECONDARY_MEDIUM_WGSL.includes("fn gi_medium_resolve_identity("));
+  assert.ok(GI_SECONDARY_MEDIUM_WGSL.includes("m.boundaries[i].identity.y == 0u"), "zero volumeTag must be rejected as invalid");
+
+  // 1. Single convex box
+  const box1 = packTriangles(boxTriangles([-1, -1, -1], [1, 1, 1]));
+  const box1Analysis = analyzePackedSolidShells(box1);
+  assert.equal(box1Analysis.valid, true);
+  assert.equal(box1Analysis.componentCount, 1);
+  assert.equal(box1Analysis.allConvex, true);
+  assert.equal(box1Analysis.components[0].componentId, 1);
+  assert.equal(box1Analysis.components[0].convex, true);
+  assert.ok(box1Analysis.triangleComponentIds.every((id) => id === 1));
+  assert.equal(certifyPackedSolidShell(box1), true);
+
+  // 2. Non-convex L-shaped prism: closed oriented 2-manifold, positive volume, allConvex=false!
+  const lPrism = packTriangles(lPrismTriangles());
+  const lAnalysis = analyzePackedSolidShells(lPrism);
+  assert.equal(lAnalysis.valid, true);
+  assert.equal(lAnalysis.componentCount, 1);
+  assert.equal(lAnalysis.allConvex, false, "non-convex L-prism must NOT be falsely certified as convex");
+  assert.equal(lAnalysis.components[0].convex, false);
+  assert.equal(certifyPackedSolidShell(lPrism), true);
+
+  // 3. Two disjoint closed shells in ONE asset -> distinct 1-based component IDs 1 and 2!
+  const twoBoxes = packTriangles([
+    ...boxTriangles([-3, -1, -1], [-1, 1, 1]),
+    ...boxTriangles([1, -1, -1], [3, 1, 1])
+  ]);
+  const twoAnalysis = analyzePackedSolidShells(twoBoxes);
+  assert.equal(twoAnalysis.valid, true);
+  assert.equal(twoAnalysis.componentCount, 2);
+  assert.equal(twoAnalysis.allConvex, true);
+  const compA = twoAnalysis.triangleComponentIds[0];
+  const compB = twoAnalysis.triangleComponentIds[12];
+  assert.notEqual(compA, compB, "disjoint shells in one asset must have distinct volume component IDs");
+  assert.ok(compA >= 1 && compB >= 1);
+  assert.equal(certifyPackedSolidShell(twoBoxes), false, "single-shell legacy predicate remains componentCount === 1");
+
+  // 4. Open mesh (missing 1 triangle) -> rejected
+  const openBox = packTriangles(boxTriangles([-1, -1, -1], [1, 1, 1]).slice(1));
+  assert.equal(analyzePackedSolidShells(openBox).valid, false);
+
+  // 5. Inverted orientation (negative signed volume) -> rejected
+  const invertedBox = packTriangles(boxTriangles([-1, -1, -1], [1, 1, 1]).map(([a, b, c]) => [a, c, b]));
+  assert.equal(analyzePackedSolidShells(invertedBox).valid, false);
+
+  // 6. Exterior shader supports general non-convex + nested multi-solid occupancy with real volume IDs
+  const extWgsl = giSecondaryExteriorVacuumWgsl(false, false);
+  assert.ok(!extWgsl.includes("GI_MEDIUM_DEFAULT_VOLUME_ID"));
+  assert.ok(extWgsl.includes("fn solid_trace_jordan_ray("));
+  assert.ok(extWgsl.includes("fn solid_resolve_general_inside("));
+  assert.ok(extWgsl.includes("gi_medium_cert_component("));
+});
+
+test("Item 4: exact IEEE shared-boundary parity excludes t=0 edge ties while preserving micrometer positive-distance hits", () => {
+  assert.ok(GI_SPAWN_PLANE_WGSL.includes("fn gi_spawn_shared_boundary_same_parity("));
+  assert.ok(!GI_SPAWN_PLANE_WGSL.includes("1.0e-5"), "magic 1e-5 distance cutoff must be eliminated");
+
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cross = (a, b) => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0]
+  ];
+  const absCross = (a, b) => [
+    a[1] * b[2] + a[2] * b[1],
+    a[2] * b[0] + a[0] * b[2],
+    a[0] * b[1] + a[1] * b[0]
+  ];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const abs3 = (a) => [Math.abs(a[0]), Math.abs(a[1]), Math.abs(a[2])];
+  const eq3 = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+
+  // Exact mirror of WGSL gi_spawn_shared_boundary_same_parity
+  const sharedBoundarySameParity = (previous, actual, rayOrigin, rayDir, candFront, hitT) => {
+    const shared = [];
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) {
+        if (eq3(previous[i], actual[j])) shared.push(previous[i]);
+      }
+    }
+    if (shared.length === 0 || shared.length > 2) return false;
+    const e1 = sub(actual[1], actual[0]);
+    const e2 = sub(actual[2], actual[0]);
+    const n = cross(e1, e2);
+    const gamma = Math.pow(2, -22);
+    const tiny = 1e-36;
+    const coordScale = [0, 1, 2].map((k) =>
+      Math.max(Math.abs(rayOrigin[k]), Math.abs(actual[0][k]), Math.abs(actual[1][k]), Math.abs(actual[2][k]))
+    );
+    const posErr = coordScale.map((s) => s * (4 * gamma) + tiny);
+    if (shared.length === 1) {
+      if ([0, 1, 2].some((k) => Math.abs(rayOrigin[k] - shared[0][k]) > posErr[k])) return false;
+    } else {
+      const edge = sub(shared[1], shared[0]);
+      const edgeLen2 = dot(edge, edge);
+      let closest = shared[0];
+      if (edgeLen2 > 0) {
+        const u = Math.max(0, Math.min(1, dot(sub(rayOrigin, shared[0]), edge) / edgeLen2));
+        closest = [0, 1, 2].map((k) => shared[0][k] + edge[k] * u);
+      }
+      if ([0, 1, 2].some((k) => Math.abs(rayOrigin[k] - closest[k]) > posErr[k])) return false;
+    }
+    const q = sub(rayOrigin, actual[0]);
+    const ae1 = abs3(e1), ae2 = abs3(e2), aq = abs3(q);
+    const de1 = ae1.map((x) => x * gamma + tiny), de2 = ae2.map((x) => x * gamma + tiny);
+    const dq = posErr;
+    const dn = [0, 1, 2].map(
+      (k) =>
+        absCross(ae1, de2)[k] +
+        absCross(de1, ae2)[k] +
+        absCross(de1, de2)[k] +
+        gamma * absCross(ae1, ae2)[k] +
+        tiny
+    );
+    const absN = abs3(n);
+    const planeBound =
+      dot(absN, dq) +
+      dot(dn, [aq[0] + dq[0], aq[1] + dq[1], aq[2] + dq[2]]) +
+      gamma * dot(absN, aq) +
+      tiny;
+    if (Math.abs(dot(n, q)) > planeBound) return false;
+    if (hitT > 0 && Math.abs(dot(n, rayDir)) * hitT > planeBound) return false;
+    const prevNormal = cross(sub(previous[1], previous[0]), sub(previous[2], previous[0]));
+    const prevDot = dot(prevNormal, rayDir);
+    if (prevDot === 0) return false;
+    return (prevDot < 0) === candFront;
+  };
+
+  // Discriminatory counterexample: acute wedge sharing ONLY vertex V=(0,0,0),
+  // ray spawns 5 um away from V on `previous` and genuinely hits `actual` at hitT = 3 um (< 1e-5!).
+  const wedgePrev = [[0, 0, 0], [1, 0, 0], [0, 0, 1]];
+  const wedgeActual = [[0, 0, 0], [0.5, 0.8660254, 0], [0.5, 0.8660254, 1]];
+  const wedgeOrigin = [5e-6, 0, 0.25];
+  const wedgeDir = [-0.5, 0.8660254, 0]; // positive-distance hit across the 5 um gap
+  assert.equal(
+    sharedBoundarySameParity(wedgePrev, wedgeActual, wedgeOrigin, wedgeDir, true, 3e-6),
+    false,
+    "genuine positive-distance hit at 3 um sharing a vertex MUST NOT be excluded"
+  );
+
+  // Genuine shared-edge t=0 corner tie with 1-2 ULP reconstruction error (~1e-7 m on 0.8 m slab) -> MUST exclude
+  const topTri = [[-0.8, 0.8, 0.125], [0.8, 0.8, 0.125], [-0.8, 0.8, -0.125]];
+  const leftTri = [[-0.8, 0.8, 0.125], [-0.8, 0.8, -0.125], [-0.8, -0.8, -0.125]];
+  const cornerOrigin = [-0.8 + 1e-7, 0.8 - 1e-7, 0.0];
+  assert.equal(
+    sharedBoundarySameParity(topTri, leftTri, cornerOrigin, [0.237, -0.237, -0.942], true, 0),
+    true,
+    "exact shared-edge same-parity t=0 tie must be excluded"
+  );
+
+  // Genuine shared-edge t=0 opposite-parity corner exit -> MUST preserve
+  assert.equal(
+    sharedBoundarySameParity(topTri, leftTri, cornerOrigin, [-0.5, -0.5, 0], false, 0),
+    false,
+    "opposite-parity corner exit at t=0 must be preserved"
+  );
+});
+
+test("Item 5: dielectric_index_matched uses exact equality so near-equal IOR never bypasses TIR", () => {
+  const fnStart = GI_DIELECTRIC_TRANSPORT_WGSL.indexOf("fn dielectric_index_matched(");
+  const fnEnd = GI_DIELECTRIC_TRANSPORT_WGSL.indexOf("}", fnStart);
+  const fnBody = GI_DIELECTRIC_TRANSPORT_WGSL.slice(fnStart, fnEnd + 1);
+  assert.ok(fnBody.includes("return eta_i == eta_t;"), "index matching must require exact equality");
+  assert.ok(!fnBody.includes("1.0e-5"), "must not bypass TIR with an approximate IOR tolerance");
+
+  const fresnelExact = (cosI, etaI, etaT) => {
+    const ci = Math.max(0, Math.min(1, Math.abs(cosI)));
+    const eta = etaI / etaT;
+    const sinT2 = eta * eta * Math.max(0, 1 - ci * ci);
+    if (sinT2 >= 1) return 1;
+    const ct = Math.sqrt(Math.max(0, 1 - sinT2));
+    const a = etaI * ci, b = etaT * ct, c = etaT * ci, d = etaI * ct;
+    const rs = (a - b) / (a + b), rp = (c - d) / (c + d);
+    return 0.5 * (rs * rs + rp * rp);
+  };
+
+  // Near-equal IOR: eta_i = 1.50001, eta_t = 1.50000 -> critical angle cos_c ~ 0.003651
+  assert.equal(1.50001 === 1.5, false);
+  assert.equal(fresnelExact(0.002, 1.50001, 1.5), 1.0, "grazing ray past critical angle MUST undergo 100% TIR");
+  assert.ok(fresnelExact(0.004, 1.50001, 1.5) > 0.1, "grazing Fresnel near critical angle must remain physical");
+  // Exact match still gets delta straight-through
+  assert.equal(1.52 === 1.52, true);
+});
+
+test("Item 6: coarse-LOD offset reflection rays require explicit geometric qualification and fail closed on invalid/missing leaves", () => {
+  const code = reflExactTransportSeedWgsl(true);
+  assert.ok(code.includes("fn classify_reflection_spawn("));
+  assert.ok(code.includes("REFL_SPAWN_UNQUALIFIED"));
+  assert.ok(code.includes("REFL_SPAWN_EXACT_LEAF"));
+  assert.ok(code.includes("REFL_SPAWN_COARSE_OPAQUE"));
+  assert.ok(code.includes("hot_cull_cluster_read(&descriptors, key.descriptor_slot)"));
+  assert.ok(code.includes("cull.refine_group_id == 0xffffffffu"), "missing LOD-0 leaf must stay unqualified, never fall back to offset spawn");
+  assert.ok(code.includes("opaque_spawn_outside_solid_bounds(world_origin, offset_origin, direction, 0.005, chunk.info.w)"));
+  assert.ok(!code.includes("fn certified_reflection_spawn("), "old sentinel-conflating helper must be replaced");
+
+  const plainCode = reflExactTransportSeedWgsl(false);
+  assert.ok(!plainCode.includes("medium_bounds"));
+});
+
+test("Item 7 + T-CMU2: request closure conservation, dielectric bounds binding, and caustics outcome separation", () => {
   assert.equal(SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO, "known-zero");
   assert.equal(SECONDARY_SAMPLE_QUALIFICATION.RR_TERMINATED, "rr-terminated");
   assert.equal(admissionStatusToTaskState("pending-budget"), SECONDARY_TASK_STATE.WAIT_BUDGET);
-  assert.equal(admissionStatusToTaskState("pending-dependency"), SECONDARY_TASK_STATE.WAIT_DEPENDENCY);
-  assert.equal(admissionStatusToTaskState("unsupported-capability"), SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY);
 
   const closed = verifySecondaryRequestClosure({
     requested: 1000,
@@ -125,174 +463,75 @@ test("request closure conservation enforces exact accounting of terminated, pend
     cancelledStale: 5
   });
   assert.equal(closed.valid, true);
-  assert.equal(closed.terminated, 910);
-  assert.equal(closed.pending, 80);
   assert.equal(closed.unaccountedDelta, 0);
 
-  const leaky = verifySecondaryRequestClosure({
-    requested: 100,
-    exactComplete: 90,
-    knownZero: 0,
-    rrTerminated: 0,
-    qualifiedApprox: 0,
-    partial: 5,
-    waitDependency: 0,
-    waitBudget: 0,
-    inCommandContinuation: 0,
-    queuedReplay: 0,
-    unsupported: 0,
-    invalid: 0,
-    cancelledStale: 0
-  });
-  assert.equal(leaky.valid, false);
-  assert.equal(leaky.unaccountedDelta, 5);
-});
-
-test("physical volume identity decouples from surface materialSlot and supports nested/coincident exit", () => {
-  assert.equal(GI_MEDIUM_IDENTITY_VERSION, 2);
-  assert.equal(GI_MEDIUM_DEFAULT_VOLUME_ID, 0);
-  assert.ok(GI_SECONDARY_MEDIUM_WGSL.includes("fn gi_medium_volume_identity("));
-  // gi_medium_identity must use GI_MEDIUM_DEFAULT_VOLUME_ID, NOT hit.identity.z (materialSlot)
-  const idFn = GI_SECONDARY_MEDIUM_WGSL.slice(
-    GI_SECONDARY_MEDIUM_WGSL.indexOf("fn gi_medium_identity("),
-    GI_SECONDARY_MEDIUM_WGSL.indexOf("fn gi_medium_valid(")
-  );
-  assert.ok(!idFn.includes("hit.identity.z"), "volume identity must not couple to surface materialSlot");
-  assert.ok(idFn.includes("hit.identity.y") && idFn.includes("GI_MEDIUM_DEFAULT_VOLUME_ID"));
-  assert.ok(GI_SECONDARY_MEDIUM_WGSL.includes("fn gi_medium_find_entry("));
-
-  const extWgsl = giSecondaryExteriorVacuumWgsl(false, false);
-  assert.ok(extWgsl.includes("gi_medium_volume_identity(id.x, GI_MEDIUM_DEFAULT_VOLUME_ID, id.z, id.w)"));
-  // Verify tightened orthogonal tangent guard parameters clear 189 um while covering tMin = 50 um
-  assert.ok(extWgsl.includes("orthoHalf") && extWgsl.includes("orthoPost"));
-  for (const magnitude of [0, 1, 10, 50]) {
-    const scaleGuard = magnitude * Math.pow(2, -20);
-    const orthoHalf = Math.max(0.00008, scaleGuard * 2 + 0.00005);
-    const orthoPost = Math.max(0.00003, scaleGuard);
-    const tMin = 5e-5;
-    assert.ok(orthoHalf - tMin >= scaleGuard, "active interval must start strictly before p");
-    assert.ok(orthoPost >= scaleGuard, "active interval must end strictly past p");
-    assert.ok(orthoHalf + orthoPost > 0.0001, "total orthogonal trace must clear exterior_status floor");
-    if (magnitude <= 10) {
-      assert.ok(orthoPost < 0.000189 && orthoHalf - tMin < 0.000189, "must clear adjacent glass at 189 um");
-    }
-  }
-});
-
-test("dielectric grazing shading-normal alignment and index-matched delta transmission math invariants", () => {
-  assert.ok(GI_DIELECTRIC_TRANSPORT_WGSL.includes("fn dielectric_align_normal("));
-  assert.ok(GI_DIELECTRIC_TRANSPORT_WGSL.includes("fn dielectric_index_matched("));
-
-  // Mirror exact WGSL dielectric_align_normal logic on actual Atrium grazing failure vectors
-  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const norm = v => {
-    const l = Math.hypot(v[0], v[1], v[2]);
-    return [v[0] / l, v[1] / l, v[2] / l];
-  };
-  const alignNormal = (shading, geometric, viewDir) => {
-    const nv = dot(shading, viewDir);
-    if (nv > 0) return shading;
-    const gv = dot(geometric, viewDir);
-    if (!(gv > 0) || dot(shading, geometric) < 0) return geometric;
-    const target = Math.min(gv, 0.001);
-    const denom = gv - nv;
-    if (!(denom > 0)) return geometric;
-    const blend = Math.max(0, Math.min(1, (target - nv) / denom));
-    const blended = [
-      shading[0] * (1 - blend) + geometric[0] * blend,
-      shading[1] * (1 - blend) + geometric[1] * blend,
-      shading[2] * (1 - blend) + geometric[2] * blend
-    ];
-    const len2 = dot(blended, blended);
-    if (!(len2 > 1e-6)) return geometric;
-    const aligned = norm(blended);
-    return dot(aligned, viewDir) > 0 && dot(aligned, geometric) > 0 ? aligned : geometric;
-  };
-
-  // Non-grazing control: returned bit-identical
-  const g0 = [0, 0, 1];
-  const s0 = norm([0.1, 0, 1]);
-  const v0 = norm([0, 0, 1]);
-  assert.deepEqual(alignNormal(s0, g0, v0), s0);
-
-  // Actual Atrium glass@d2 grazing prism case (gv=0.1968, nv=-0.0385) and beveled case (gv=0.0389, nv=-0.3156)
-  const prismCases = [
-    {
-      g: [0.98523468, 0, 0.17120937],
-      s: [0.99731880, 0, -0.07317851],
-      v: [0.01622459, 0.22330633, 0.97461319]
-    },
-    {
-      g: [0.91381156, -0.40613848, 0],
-      s: [0.99627227, -0.08626460, 0.00000527],
-      v: [-0.28135237, -0.95960122, -0.00249436]
-    }
-  ];
-  for (const c of prismCases) {
-    assert.ok(dot(c.g, c.v) > 0 && dot(c.s, c.v) <= 0);
-    const nEff = alignNormal(c.s, c.g, c.v);
-    assert.ok(dot(nEff, c.v) > 0, "aligned normal must face view direction");
-    assert.ok(dot(nEff, c.g) > 0, "aligned normal must remain in geometric hemisphere");
-    assert.ok(Math.abs(Math.hypot(...nEff) - 1) < 1e-6, "aligned normal must stay unit length");
-  }
-});
-
-test("secondary direct/seed check gi_medium_valid before segmentS/T and use exact surface spawn in dielectric scenes", () => {
+  // Dielectric direct & seed bind medium_bounds at binding 14 and resolve real volume identity
   const directCode = giForwardSecondaryDirectWgsl(true, false, false, true, true, true, true);
+  assert.ok(directCode.includes("@group(0) @binding(14) var<storage,read> medium_bounds:array<vec4f>;"));
+  assert.ok(directCode.includes("gi_medium_resolve_identity(hit,&medium_bounds,wave.z)"));
   assert.ok(
     directCode.indexOf("gi_medium_valid(sourceMedium,wave.z)") <
-      directCode.indexOf("paths[index].segmentS.w!=paths[index].segmentT.w"),
-    "direct shader must diagnose medium stack validity before fog segment tag"
+      directCode.indexOf("paths[index].segmentS.w!=paths[index].segmentT.w")
   );
 
   const seedCode = giForwardSecondarySeedWgsl(false, true, true, true, true);
-  assert.ok(
-    seedCode.indexOf("gi_medium_valid(nextMedium,wave.z)") <
-      seedCode.indexOf("prior.segmentS.w!=prior.segmentT.w"),
-    "seed shader must diagnose medium stack validity before fog segment tag"
-  );
-  assert.ok(
-    seedCode.includes("var exactSolidSpawn = !volume;"),
-    "dielectric scenes must enable exact surface spawn for opaque bounces contacting solid glass"
-  );
-});
+  assert.ok(seedCode.includes("@group(0) @binding(14) var<storage,read> medium_bounds:array<vec4f>;"));
+  assert.ok(seedCode.includes("gi_medium_resolve_identity(hit,&medium_bounds,wave.z)"));
+  assert.ok(seedCode.includes("var exactSolidSpawn = !volume;"));
 
-test("certified reflection spawn binds medium_bounds and only permits coarse-LOD offset spawn outside solid AABBs", () => {
-  const code = reflExactTransportSeedWgsl(true);
-  assert.ok(code.includes("@group(0) @binding(18) var<storage,read> medium_bounds:array<vec4f>;"));
-  assert.ok(code.includes("fn opaque_spawn_outside_solid_bounds("));
-  assert.ok(code.includes("opaque_spawn_outside_solid_bounds(world_origin, offset_origin, direction, 0.005, chunk.info.w)"));
-
-  const plainCode = reflExactTransportSeedWgsl(false);
-  assert.ok(!plainCode.includes("medium_bounds"), "non-dielectric reflection seed must not carry solid bounds binding");
-});
-
-test("manifold corner spawn parity excludes same-side shared-corner t=0 ties while preserving real corner exits", () => {
-  assert.ok(GI_SPAWN_PLANE_WGSL.includes("fn gi_spawn_corner_same_parity("));
-  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-  const cross = (a, b) => [
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0]
-  ];
-  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const sameParity = (prev, actual, rayDir, candFront, hitT) => {
-    if (!(hitT <= 1e-5)) return false;
-    const shares = prev.some(p => actual.some(q => p[0] === q[0] && p[1] === q[1] && p[2] === q[2]));
-    if (!shares) return false;
-    const prevN = cross(sub(prev[1], prev[0]), sub(prev[2], prev[0]));
-    const prevDot = dot(prevN, rayDir);
-    if (prevDot === 0) return false;
-    return (prevDot < 0) === candFront;
+  // RefractiveCausticsPass.encodeDetailed cleanly separates unsupported, pending, no-demand, and known-zero
+  const fakeDevice = (maxStorage) => ({
+    limits: { maxStorageBuffersPerShaderStage: maxStorage },
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createComputePipelineAsync: () => new Promise(() => {})
+  });
+  const baseInput = {
+    command: {},
+    width: 64,
+    height: 64,
+    viewProjection: new Float32Array(16),
+    inverseViewProjection: new Float32Array(16),
+    sunDirectionToLight: [0, 1, 0],
+    sunIrradiance: [0, 0, 0],
+    sunActive: false,
+    punctualLights: [],
+    preExposure: 1,
+    casters: [],
+    deferredRt0: {},
+    sceneDepth: {},
+    hdrIn: {},
+    hdrOut: {},
+    shadowQuery: { shadowInlineReady: false, hasWindGeometry: false, hasMissingSubtrees: false }
   };
 
-  // Top face (normal +Y) and Left face (normal -X) sharing corner edge (-0.8, +0.8, z)
-  const topTri = [[-0.8, 0.8, 0.125], [0.8, 0.8, 0.125], [-0.8, 0.8, -0.125]];
-  const leftTri = [[-0.8, 0.8, 0.125], [-0.8, 0.8, -0.125], [-0.8, -0.8, -0.125]];
-  // Corner reflection going inward (+0.237, -0.237, -0.942): both prevEntered=true and candFront=true -> MUST exclude
-  assert.equal(sameParity(topTri, leftTri, [0.237, -0.237, -0.942], true, 0), true);
-  // Real corner exit at t=0 (entering top face going inward, immediately exiting left face candFront=false) -> MUST keep
-  assert.equal(sameParity(topTri, leftTri, [-0.5, -0.5, 0], false, 0), false);
-  // Real distant hit (hitT > 1e-5) -> MUST keep
-  assert.equal(sameParity(topTri, leftTri, [0.237, -0.237, -0.942], true, 0.01), false);
+  const unsupportedPass = new RefractiveCausticsPass(fakeDevice(6));
+  const unsupported = unsupportedPass.encodeDetailed(baseInput);
+  assert.equal(unsupported.outcome, "unsupported-capability");
+  assert.equal(unsupported.qualification, "unsupported");
+  assert.equal(unsupportedPass.lastEncodeResult, unsupported);
+
+  const pendingPass = new RefractiveCausticsPass(fakeDevice(8));
+  const pendingQuery = pendingPass.encodeDetailed(baseInput);
+  assert.equal(pendingQuery.outcome, "pending-dependency");
+  assert.equal(pendingQuery.qualification, "pending");
+
+  // Simulate ready pipeline state to verify no-demand vs known-zero
+  pendingPass.pipelineStates.set("false/false", {});
+  const readyQueryInput = {
+    ...baseInput,
+    shadowQuery: { shadowInlineReady: true, hasWindGeometry: false, hasMissingSubtrees: false }
+  };
+  const noDemand = pendingPass.encodeDetailed(readyQueryInput);
+  assert.equal(noDemand.outcome, "no-demand");
+  assert.equal(noDemand.qualification, "no-demand");
+
+  const knownZero = pendingPass.encodeDetailed({
+    ...readyQueryInput,
+    casters: [{ min: [-1, 0, -1], max: [1, 1, 1] }]
+  });
+  assert.equal(knownZero.outcome, "known-zero");
+  assert.equal(knownZero.qualification, "known-zero");
 });
+

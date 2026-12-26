@@ -126,6 +126,7 @@ fn fgi_word(i:u32)->u32{return fgi_arena[i];}`}
 @group(0) @binding(11) var<storage,read> paths:array<FgiPath>;
 ${continuation?`@group(0) @binding(12) var<storage,read> activeMap:array<u32>;
 @group(0) @binding(13) var<uniform> activeCount:vec4u;`:""}
+${dielectric?`@group(0) @binding(14) var<storage,read> medium_bounds:array<vec4f>;`:""}
 ${generic?GI_SECONDARY_NUMERIC_WGSL:GI_FORWARD_ARENA_WGSL+FGI_SAMPLING_WGSL}
 ${GI_SECONDARY_BRDF_WGSL}
 ${extended?GI_SECONDARY_EXTENDED_BRDF_WGSL:""}
@@ -226,10 +227,11 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  ${dielectric?`if !volume&&(kind==6u||kind==7u){
    if wave.y+i>=arrayLength(&exactMaterials){sec_direct_pending(i,23u);return;}
    let tail=exactMaterials[wave.y+i];let thin=tail.normal.z==1.0;
-   let event=gi_medium_interface(sourceMedium,hit,tail,wave.z,thin);if !event.valid{sec_direct_pending(i,11u);return;}
+   let volumeId=gi_medium_resolve_identity(hit,&medium_bounds,wave.z);
+   let event=gi_medium_interface(sourceMedium,hit,tail,wave.z,thin,volumeId);if !event.valid{sec_direct_pending(i,11u);return;}
    let eval=dielectric_eval(s,tail,g,q.direction,event.etaI,event.etaT,event.entering,thin);if !eval.valid{sec_direct_pending(i,12u);return;}
    response=eval.value;
-   if dot(g.geometric_normal,q.direction)<0.0&&!thin{if s.emission.w!=1.0||!gi_medium_transition(&sourceMedium,hit,tail,event,true,wave.z){sec_direct_pending(i,13u);return;}}
+   if dot(g.geometric_normal,q.direction)<0.0&&!thin{if s.emission.w!=1.0||!gi_medium_transition(&sourceMedium,hit,tail,event,true,wave.z,volumeId){sec_direct_pending(i,13u);return;}}
  }`:""}
  var weighted=q.rgb*f32(total)*response;var mustBlock=false;
  ${dielectric?`if sourceMedium.header.x>0u{
@@ -286,6 +288,7 @@ ${generic?`@group(0) @binding(10) var<storage,read_write> outgoing:array<vec4f>;
 ${continuation?`@group(0) @binding(11) var<storage,read> activeMap:array<u32>;
 @group(0) @binding(12) var<uniform> activeCount:vec4u;`:""}
 ${dielectric&&!continuation?`@group(0) @binding(13) var<storage,read> primaryOrigins:array<vec4f>;`:""}
+${dielectric?`@group(0) @binding(14) var<storage,read> medium_bounds:array<vec4f>;`:""}
 ${generic?GI_SECONDARY_NUMERIC_WGSL:GI_FORWARD_ARENA_WGSL+FGI_SAMPLING_WGSL}
 ${GI_SECONDARY_BRDF_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
@@ -348,10 +351,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  }`:""}
  ${dielectric?`if !volume&&(kind==6u||kind==7u){
    if wave.y+i>=arrayLength(&exactMaterials){sec_seed_pending(index,11u);return;}let tail=exactMaterials[wave.y+i];
-   let thin=tail.normal.z==1.0;if !thin&&s.emission.w!=1.0{sec_seed_pending(index,5u);return;}exactSolidSpawn=exactSolidSpawn||!thin;let event=gi_medium_interface(nextMedium,hit,tail,wave.z,thin);if !event.valid{sec_seed_pending(index,12u);return;}
+   let thin=tail.normal.z==1.0;if !thin&&s.emission.w!=1.0{sec_seed_pending(index,5u);return;}exactSolidSpawn=exactSolidSpawn||!thin;
+   let volumeId=gi_medium_resolve_identity(hit,&medium_bounds,wave.z);
+   let event=gi_medium_interface(nextMedium,hit,tail,wave.z,thin,volumeId);if !event.valid{sec_seed_pending(index,12u);return;}
    let q=dielectric_sample(s,tail,geom,event.etaI,event.etaT,seed,event.entering,thin);
    if !q.valid{sec_seed_pending(index,13u);return;}
-   if q.changesMedium&&!gi_medium_transition(&nextMedium,hit,tail,event,true,wave.z){sec_seed_pending(index,14u);return;}
+   if q.changesMedium&&!gi_medium_transition(&nextMedium,hit,tail,event,true,wave.z,volumeId){sec_seed_pending(index,14u);return;}
    next=SecDirection(q.direction,q.weight,q.valid,q.delta);
  }`:""}
  // The actual authored material micro-aperture is a directional source

@@ -1,5 +1,15 @@
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
-import type {SecondaryTransport,SecondaryMediumBounds,SecondaryTransportEncoding,SecondaryAdmissionStatus} from "../gi/SecondaryTransport.js";
+import {
+  SECONDARY_SAMPLE_QUALIFICATION,
+  SECONDARY_TASK_STATE,
+  verifySecondaryRequestClosure,
+  type SecondaryAdmissionStatus,
+  type SecondaryMediumBounds,
+  type SecondarySampleQualification,
+  type SecondaryTaskState,
+  type SecondaryTransport,
+  type SecondaryTransportEncoding
+} from "../gi/SecondaryTransport.js";
 import type {WorldSceneQuerySnapshot} from "../WorldSceneQuery.js";
 import type {GPULightCollection} from "../../gpu/LightDatabase.js";
 import {reflExactTransportSeedWgsl} from "../../shaders/sssr/refl_hit_light.js";
@@ -491,7 +501,7 @@ export class HybridReflectionsRuntime {
   public gateEmptyAlphaWaves=true;
   private alphaWaveGateReceipt:Readonly<{tag:number;gbufFrameIndex:number;requested:boolean;eligible:boolean;used:boolean;chunks:number;sourceResetDirect:number;sourceResetGated:number;coreResetDirect:number;coreResetGated:number;replayAdvanceDirect:number;replayAdvanceGated:number}>|null=null;
   get lastAlphaWaveGateReceipt(){return this.alphaWaveGateReceipt;}
-  private sharedTransportReceipt:Readonly<{tag:number;gbufFrameIndex:number;encodedChunks:number;unresolvedChunks:number;coldSkippedChunks:number;primaryEncodedChunks:number;primaryUnresolvedChunks:number;effectiveChunkSize:number;allocatedChunkSize:number;reservedChunkSize:number}>|null=null;
+  private sharedTransportReceipt:Readonly<{tag:number;gbufFrameIndex:number;encodedChunks:number;unresolvedChunks:number;coldSkippedChunks:number;primaryEncodedChunks:number;primaryUnresolvedChunks:number;effectiveChunkSize:number;allocatedChunkSize:number;reservedChunkSize:number;taskState:SecondaryTaskState;sampleQualification:SecondarySampleQualification}>|null=null;
   get lastSharedTransportReceipt(){return this.sharedTransportReceipt;}
   get lastOpticalPendingBuffer(){
     const pending=this.pending;
@@ -519,6 +529,7 @@ export class HybridReflectionsRuntime {
   private lastFence: Promise<void> | null = null;
   private retiredBytes = 0;
   private retiredGpuBytes = 0;
+  private readonly retiringFences = new Set<Promise<void>>();
   private globalsAlive = true;
   private destroyed = false;
   private lost = false;
@@ -1643,6 +1654,10 @@ export class HybridReflectionsRuntime {
 
   private reservedSharedProfile="";
   private reservedSharedSize=REFL_HITLIGHT_CHUNK_SIZE;
+  budgetRecoveryTasks(): readonly Promise<unknown>[] {
+    return [...this.retiringFences];
+  }
+
   /** Call from existing publication-ready preflight before encoding a full
    * View; previous snapshot is used ONLY for owner preparation, not for
    * physical current-frame ray consumption. */
@@ -1655,7 +1670,8 @@ export class HybridReflectionsRuntime {
     medium: boolean,
     requiresLocal: boolean,
     diagnostic = false,
-    signalCapture = false
+    signalCapture = false,
+    mediumBounds?: SecondaryMediumBounds
   ): SecondaryAdmissionStatus {
     const materials = world.fullMaterials?.materials;
     const query = world.query;
@@ -1748,8 +1764,11 @@ export class HybridReflectionsRuntime {
         }
         continue;
       }
-      if (!owner.canAdmitReflectionViewBytes(charge, Boolean(active) && !same)) {
-        sawBudgetWait = true;
+      const viewAdmission = owner.evaluateReflectionViewAdmission(charge, Boolean(active) && !same);
+      if (viewAdmission.status !== "ready") {
+        if (viewAdmission.status === "pending-budget") {
+          sawBudgetWait = true;
+        }
         continue;
       }
       const oldCount = Math.min(c.rayQueueCapacity, 98304);
@@ -1765,7 +1784,15 @@ export class HybridReflectionsRuntime {
       if (!owner.canAdmitReflectionIsoGrowth(world, materials, medium, requiresLocal, oldCount, newCount, recovered)) {
         continue;
       }
-      const result = owner.reserveReflectionChunk(world, materials, medium, requiresLocal, newCount, charge);
+      const result = owner.reserveReflectionChunk(
+        world,
+        materials,
+        medium,
+        requiresLocal,
+        newCount,
+        charge,
+        mediumBounds
+      );
       if (result === "unsupported-capability") {
         continue;
       }
@@ -2904,6 +2931,7 @@ export class HybridReflectionsRuntime {
         const receiptPass=beginNativeComputePass(encoder,400,{label:"Refl/actual compact primary query receipt"});
         receiptPass.setPipeline(this.rrSnapshot!);receiptPass.setBindGroup(0,rrSnapshotGroup!);receiptPass.dispatchWorkgroupsIndirect(set.rrPrimaryArgs!,0);receiptPass.end();
           let result=context.owner.encode(cmd,{
+            domain:"reflection",
             primaryRays:set.rrPrimaryRays!,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryOrigins:sharedPrimary!.primaryOrigins,
             primaryLegacyStatus:{buffer:sharedPrimary!.legacy,size:actualChunkCap*GI_SCENE_MATERIAL_BYTES},
             count:actualChunkCap,primaryArgs:set.rrPrimaryArgs!,query:shadowQuery!,materials:materials!,worldQuery:context.worldQuery,
@@ -2946,8 +2974,80 @@ export class HybridReflectionsRuntime {
         if(restored?.reason!==null)sharedUnresolvedChunks++;
       }
       recordNativeFact(encoder,"refl.sharedTransportChunkSize",actualChunkSize);recordNativeFact(encoder,"refl.sharedTransportAllocatedChunkSize",set.capacity.hitLightChunkSize);recordNativeFact(encoder,"refl.sharedTransportEncodedChunks",sharedEncodedChunks);recordNativeFact(encoder,"refl.sharedTransportUnresolvedChunks",sharedUnresolvedChunks);recordNativeFact(encoder,"refl.sharedTransportColdSkippedChunks",sharedColdSkippedChunks);
-        const previous=this.sharedTransportReceipt?.tag===pending.frameTag&&this.sharedTransportReceipt.gbufFrameIndex===input.gbufFrameIndex?this.sharedTransportReceipt:null;
-        const receipt=Object.freeze({tag:pending.frameTag,gbufFrameIndex:input.gbufFrameIndex,encodedChunks:(previous?.encodedChunks??0)+sharedEncodedChunks,unresolvedChunks:(previous?.unresolvedChunks??0)+sharedUnresolvedChunks,coldSkippedChunks:(previous?.coldSkippedChunks??0)+sharedColdSkippedChunks,primaryEncodedChunks:(previous?.primaryEncodedChunks??0)+(mainPrimary?sharedEncodedChunks:0),primaryUnresolvedChunks:(previous?.primaryUnresolvedChunks??0)+(mainPrimary?sharedUnresolvedChunks:0),effectiveChunkSize:actualChunkSize,allocatedChunkSize:set.capacity.hitLightChunkSize,reservedChunkSize:this.reservedSharedSize});this.sharedTransportReceipt=receipt;const clearReceipt=()=>{if(this.sharedTransportReceipt===receipt)this.sharedTransportReceipt=null;};pending.command?.observeSubmission({submitted:fence=>{void fence.catch(clearReceipt);},aborted:clearReceipt,failed:clearReceipt});
+      const previous=this.sharedTransportReceipt?.tag===pending.frameTag&&this.sharedTransportReceipt.gbufFrameIndex===input.gbufFrameIndex?this.sharedTransportReceipt:null;
+      const totalEncodedChunks = (previous?.encodedChunks ?? 0) + sharedEncodedChunks;
+      const totalUnresolvedChunks = (previous?.unresolvedChunks ?? 0) + sharedUnresolvedChunks;
+      const totalColdSkippedChunks = (previous?.coldSkippedChunks ?? 0) + sharedColdSkippedChunks;
+      const reflTaskState: SecondaryTaskState =
+        totalUnresolvedChunks > 0 || totalColdSkippedChunks > 0
+          ? SECONDARY_TASK_STATE.WAIT_DEPENDENCY
+          : carry && lastQueue
+            ? SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
+            : SECONDARY_TASK_STATE.COMPLETE;
+      const reflSampleQualification: SecondarySampleQualification =
+        totalUnresolvedChunks > 0 || totalColdSkippedChunks > 0
+          ? SECONDARY_SAMPLE_QUALIFICATION.PARTIAL
+          : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE;
+      const receipt = Object.freeze({
+        tag: pending.frameTag,
+        gbufFrameIndex: input.gbufFrameIndex,
+        encodedChunks: totalEncodedChunks,
+        unresolvedChunks: totalUnresolvedChunks,
+        coldSkippedChunks: totalColdSkippedChunks,
+        primaryEncodedChunks: (previous?.primaryEncodedChunks ?? 0) + (mainPrimary ? sharedEncodedChunks : 0),
+        primaryUnresolvedChunks: (previous?.primaryUnresolvedChunks ?? 0) + (mainPrimary ? sharedUnresolvedChunks : 0),
+        effectiveChunkSize: actualChunkSize,
+        allocatedChunkSize: set.capacity.hitLightChunkSize,
+        reservedChunkSize: this.reservedSharedSize,
+        taskState: reflTaskState,
+        sampleQualification: reflSampleQualification
+      });
+      this.sharedTransportReceipt = receipt;
+      const clearReceipt = () => {
+        if (this.sharedTransportReceipt === receipt) {
+          this.sharedTransportReceipt = null;
+        }
+      };
+      pending.command?.observeSubmission({
+        submitted: (fence) => {
+          void fence.catch(clearReceipt);
+        },
+        aborted: clearReceipt,
+        failed: clearReceipt
+      });
+      const requestedChunkUnits = totalEncodedChunks + totalUnresolvedChunks;
+      const unresolvedNonCold = Math.max(0, totalUnresolvedChunks - totalColdSkippedChunks);
+      context.owner.recordDomainTaskReceipt(cmd, {
+        domain: "reflection",
+        commandId: cmd.id,
+        taskState: reflTaskState,
+        sampleQualification: reflSampleQualification,
+        requestedCount: requestedChunkUnits * actualChunkSize,
+        admittedCount: totalEncodedChunks * actualChunkSize,
+        encodedWaves: lastResult?.serviceWaves ?? 0,
+        reason:
+          totalColdSkippedChunks > 0
+            ? "reflection shared transport profile cold"
+            : totalUnresolvedChunks > 0
+              ? "reflection shared transport chunks unresolved"
+              : null,
+        closure: verifySecondaryRequestClosure({
+          requested: requestedChunkUnits,
+          exactComplete: reflTaskState === SECONDARY_TASK_STATE.COMPLETE ? totalEncodedChunks : 0,
+          knownZero: 0,
+          rrTerminated: 0,
+          qualifiedApprox: 0,
+          partial: unresolvedNonCold,
+          waitDependency: totalColdSkippedChunks,
+          waitBudget: 0,
+          inCommandContinuation:
+            reflTaskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? totalEncodedChunks : 0,
+          queuedReplay: 0,
+          unsupported: 0,
+          invalid: 0,
+          cancelledStale: 0
+        })
+      });
     }else if (route.cwbvh) {
       encoder.clearBuffer(set.l23Args,0,reflectionMirrorArgsOffset(set.capacity.ordinaryChunks));
       materials!.resetGatedDispatchArgs(pending.command!);
@@ -3673,7 +3773,11 @@ export class HybridReflectionsRuntime {
       }
       this.retiredBytes += set.charge;
       this.retiredGpuBytes += set.gpuBytes;
-      void fence.then(release, release);
+      const retirementTask = fence.then(release, release);
+      this.retiringFences.add(retirementTask);
+      void retirementTask.finally(() => {
+        this.retiringFences.delete(retirementTask);
+      });
     } else {
       release();
     }

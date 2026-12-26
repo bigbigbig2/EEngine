@@ -1,4 +1,9 @@
-import {packedSolidRanges,certifyPackedSolidShell,type PackedSolidCertificate,type PackedSolidSource} from "./SecondaryPackedSolidCertificate.js";
+import {
+  analyzePackedSolidShells,
+  packedSolidRanges,
+  type PackedSolidCertificate,
+  type PackedSolidSource
+} from "./SecondaryPackedSolidCertificate.js";
 import {GEOMETRY_QUERY_CLUSTER_BYTES,GEOMETRY_QUERY_GROUP_BYTES,geometryQueryClusterGroup,geometryQueryIndex} from "../../assets/geometry-product/GeometryQueryProduct.js";
 import {GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES,GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES} from "../../gpu/GeometryQueryDirectory.js";
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
@@ -2919,33 +2924,125 @@ export class GiSceneQuery extends GiGpuOwner {
   }
 
   /** Asynchronous exact immutable small-shell proof from the same compact
-   * triangle cache consumed by world rays. No CPU wait or full-scene readback.
-   * Certificate lifetime is this precise query/cache lease, never another cut. */
-  packedSolidCertificate(command:GPUCommandContext,source:PackedSolidSource):PackedSolidCertificate|null{
-    if(command.closed||!this.valid||!this.leasesValid||this.hasMissingSubtrees||this.triangleCache===null)return null;
-    const key=`${source.product}/${source.generation}/${source.reference}`;
-    const cached=this.packedSolidCertificates.get(key);
-    if(cached!==undefined)return cached==="pending"?null:cached;
-    const plan=packedSolidRanges(this.leases,this.index,source);
-    if(!plan){this.packedSolidCertificates.set(key,null);return null;}
-    let read:GPUBuffer;
-    try{read=this.allocate("small packed solid proof readback",plan.triangles*GI_CWBVH8_TRIANGLE_BYTES,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);}
-    catch{return null;}
-    this.packedSolidCertificates.set(key,"pending");this.observe(command);this.ensureTopLevelBuilt(command);
-    let offset=0;
-    for(const range of plan.ranges){const size=range.count*GI_CWBVH8_TRIANGLE_BYTES;
-      command.copyBufferToBuffer(this.triangleCache,range.first*GI_CWBVH8_TRIANGLE_BYTES,read,offset,size);offset+=size;}
-    let completed=false;
-    const fail=()=>{if(completed)return;completed=true;this.packedSolidCertificates.delete(key);this.releaseUnsubmitted([read]);};
+   * triangle cache consumed by world rays. Produces real per-component closed
+   * 2-manifold volume certificates (single or multi-component, convex or
+   * non-convex) tied to this precise query/cache lease. */
+  packedSolidCertificate(command: GPUCommandContext, source: PackedSolidSource): PackedSolidCertificate | null {
+    if (
+      command.closed ||
+      !this.valid ||
+      !this.leasesValid ||
+      this.hasMissingSubtrees ||
+      this.triangleCache === null ||
+      this.triangleOrig === null
+    ) {
+      return null;
+    }
+    const key = `${source.product}/${source.generation}/${source.reference}`;
+    const cached = this.packedSolidCertificates.get(key);
+    if (cached !== undefined) {
+      return cached === "pending" ? null : cached;
+    }
+    const plan = packedSolidRanges(this.leases, this.index, source);
+    if (!plan) {
+      this.packedSolidCertificates.set(key, null);
+      return null;
+    }
+    const triBytes = plan.triangles * GI_CWBVH8_TRIANGLE_BYTES;
+    const origBytes = plan.triangles * 4;
+    let read: GPUBuffer;
+    try {
+      read = this.allocate(
+        "small packed solid proof readback",
+        triBytes + origBytes,
+        GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+      );
+    } catch {
+      return null;
+    }
+    this.packedSolidCertificates.set(key, "pending");
+    this.observe(command);
+    this.ensureTopLevelBuilt(command);
+    let triOffset = 0;
+    let origOffset = triBytes;
+    for (const range of plan.ranges) {
+      const tSize = range.count * GI_CWBVH8_TRIANGLE_BYTES;
+      const oSize = range.count * 4;
+      command.copyBufferToBuffer(this.triangleCache, range.first * GI_CWBVH8_TRIANGLE_BYTES, read, triOffset, tSize);
+      command.copyBufferToBuffer(this.triangleOrig, range.first * 4, read, origOffset, oSize);
+      triOffset += tSize;
+      origOffset += oSize;
+    }
+    let completed = false;
+    const fail = (): void => {
+      if (completed) {
+        return;
+      }
+      completed = true;
+      this.packedSolidCertificates.delete(key);
+      this.releaseUnsubmitted([read]);
+    };
     command.onAborted.addOne(fail);
-    void command.gpuDone.then(async()=>{
-      if(completed)return;
-      try{await read.mapAsync(GPUMapMode.READ);
-        const valid=certifyPackedSolidShell(new Uint32Array(read.getMappedRange(),0,plan.triangles*9));
-        read.unmap();if(this.valid&&this.leasesValid)this.packedSolidCertificates.set(key,valid?plan:null);
-      }catch{this.packedSolidCertificates.delete(key);}
-      finally{completed=true;this.releaseAfterFence([read],Promise.resolve());}
-    },()=>{if(!completed){completed=true;this.packedSolidCertificates.delete(key);}});
+    void command.gpuDone.then(
+      async () => {
+        if (completed) {
+          return;
+        }
+        try {
+          await read.mapAsync(GPUMapMode.READ);
+          const mapped = read.getMappedRange(0, triBytes + origBytes);
+          const triWords = new Uint32Array(mapped, 0, plan.triangles * 9);
+          const origWords = new Uint32Array(mapped, triBytes, plan.triangles);
+          const analysis = analyzePackedSolidShells(triWords);
+          let certified: PackedSolidCertificate | null = null;
+          if (analysis.valid && analysis.componentCount >= 1 && analysis.componentCount <= 255) {
+            if (analysis.componentCount === 1) {
+              certified = Object.freeze({
+                ranges: plan.ranges,
+                triangles: plan.triangles,
+                componentCount: 1,
+                allConvex: analysis.allConvex
+              });
+            } else {
+              const sourcePrimComponentIds = new Uint8Array(plan.triangles);
+              let mappingValid = true;
+              for (let k = 0; k < plan.triangles; k++) {
+                const srcPrim = origWords[k]! >>> 7;
+                if (srcPrim >= plan.triangles || sourcePrimComponentIds[srcPrim] !== 0) {
+                  mappingValid = false;
+                  break;
+                }
+                sourcePrimComponentIds[srcPrim] = analysis.triangleComponentIds[k]!;
+              }
+              if (mappingValid) {
+                certified = Object.freeze({
+                  ranges: plan.ranges,
+                  triangles: plan.triangles,
+                  componentCount: analysis.componentCount,
+                  allConvex: analysis.allConvex,
+                  sourcePrimComponentIds
+                });
+              }
+            }
+          }
+          read.unmap();
+          if (this.valid && this.leasesValid) {
+            this.packedSolidCertificates.set(key, certified);
+          }
+        } catch {
+          this.packedSolidCertificates.delete(key);
+        } finally {
+          completed = true;
+          this.releaseAfterFence([read], Promise.resolve());
+        }
+      },
+      () => {
+        if (!completed) {
+          completed = true;
+          this.packedSolidCertificates.delete(key);
+        }
+      }
+    );
     return null;
   }
 

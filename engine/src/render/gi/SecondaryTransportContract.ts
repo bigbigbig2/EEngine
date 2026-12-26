@@ -1,4 +1,8 @@
-import type { GpuVramHeadroomSnapshot } from "../../gpu/GpuVramGovernor.js";
+import type {
+  GpuVramGovernor,
+  GpuVramGroupReservation,
+  GpuVramHeadroomSnapshot
+} from "../../gpu/GpuVramGovernor.js";
 
 /**
  * Physical sample qualification for secondary transport outputs.
@@ -47,6 +51,18 @@ export type SecondaryAdmissionStatus =
   | "unsupported-capability"
   | "invalid";
 
+export type SecondaryBudgetRecoveryTrigger =
+  | "none"
+  | "retiring-fence"
+  | "pending-reservation"
+  | "pressure-reclaim";
+
+export type SecondaryTransportDomain =
+  | "reflection"
+  | "glass"
+  | "gi-source-exact"
+  | "forward-incident";
+
 export interface ResourceQuoteItem {
   readonly ownerKey: string;
   readonly bytes: number;
@@ -62,15 +78,22 @@ export interface ResourceQuoteGroupInput {
 export interface ResourceQuoteEvaluation {
   readonly status: SecondaryAdmissionStatus;
   readonly taskState: SecondaryTaskState;
+  readonly recoveryTrigger: SecondaryBudgetRecoveryTrigger;
   readonly reason: string | null;
   readonly requiredNewBytes: number;
   readonly overlappingIncumbentBytes: number;
   readonly availableBytes: number;
   readonly recoverableCeilingBytes: number;
+  readonly recoverableAfterEventsBytes: number;
   readonly retiringBytes: number;
   readonly pendingReservedBytes: number;
   readonly underPressure: boolean;
   readonly deduplicatedOwnerCount: number;
+}
+
+export interface ResourceQuoteAcquisition {
+  readonly evaluation: ResourceQuoteEvaluation;
+  readonly reservation: GpuVramGroupReservation | null;
 }
 
 export interface SecondaryAdmissionDecision {
@@ -78,6 +101,18 @@ export interface SecondaryAdmissionDecision {
   readonly taskState: SecondaryTaskState;
   readonly reason: string | null;
   readonly quote: ResourceQuoteEvaluation | null;
+}
+
+export interface SecondaryDomainTaskReceipt {
+  readonly domain: SecondaryTransportDomain;
+  readonly commandId: number;
+  readonly taskState: SecondaryTaskState;
+  readonly sampleQualification: SecondarySampleQualification;
+  readonly requestedCount: number;
+  readonly admittedCount: number;
+  readonly encodedWaves: number;
+  readonly reason: string | null;
+  readonly closure: SecondaryRequestClosureCheck | null;
 }
 
 export interface SecondaryRequestClosureCounts {
@@ -107,8 +142,9 @@ export interface SecondaryRequestClosureCheck {
 
 /**
  * Evaluates a prospective multi-owner resource quote atomically before any
- * owner allocates. Permanent capability/device limits are classified separately
- * from temporary VRAM headroom, in-flight retirement, or active pressure.
+ * owner allocates. Permanent capability/device limits and unrecoverable static
+ * live-memory shortfalls are classified separately from event-backed temporary
+ * VRAM waits (retiring fences, pending reservations, or pressure reclaim).
  */
 export function evaluateResourceQuoteGroup(
   headroom: GpuVramHeadroomSnapshot,
@@ -116,38 +152,52 @@ export function evaluateResourceQuoteGroup(
 ): ResourceQuoteEvaluation {
   const byOwner = new Map<string, { bytes: number; overlap: number }>();
 
+  const buildResult = (
+    status: SecondaryAdmissionStatus,
+    taskState: SecondaryTaskState,
+    recoveryTrigger: SecondaryBudgetRecoveryTrigger,
+    reason: string | null,
+    requiredNewBytes: number,
+    overlappingIncumbentBytes: number
+  ): ResourceQuoteEvaluation =>
+    Object.freeze({
+      status,
+      taskState,
+      recoveryTrigger,
+      reason,
+      requiredNewBytes,
+      overlappingIncumbentBytes,
+      availableBytes: headroom.availableBytes,
+      recoverableCeilingBytes: headroom.recoverableCeilingBytes,
+      recoverableAfterEventsBytes: headroom.recoverableAfterEventsBytes,
+      retiringBytes: headroom.retiredBytes,
+      pendingReservedBytes: headroom.pendingTransportBytes,
+      underPressure: headroom.underPressure,
+      deduplicatedOwnerCount: byOwner.size
+    });
+
   for (let i = 0; i < input.items.length; i++) {
     const item = input.items[i]!;
     if (!item.ownerKey || !Number.isSafeInteger(item.bytes) || item.bytes < 0) {
-      return Object.freeze({
-        status: "invalid",
-        taskState: SECONDARY_TASK_STATE.INVALID_INPUT,
-        reason: `invalid resource quote for owner '${item.ownerKey || "<empty>"}'`,
-        requiredNewBytes: 0,
-        overlappingIncumbentBytes: 0,
-        availableBytes: headroom.availableBytes,
-        recoverableCeilingBytes: headroom.recoverableCeilingBytes,
-        retiringBytes: headroom.retiredBytes,
-        pendingReservedBytes: headroom.pendingTransportBytes,
-        underPressure: headroom.underPressure,
-        deduplicatedOwnerCount: byOwner.size
-      });
+      return buildResult(
+        "invalid",
+        SECONDARY_TASK_STATE.INVALID_INPUT,
+        "none",
+        `invalid resource quote for owner '${item.ownerKey || "<empty>"}'`,
+        0,
+        0
+      );
     }
     const overlap = item.overlappingIncumbentBytes ?? 0;
     if (!Number.isSafeInteger(overlap) || overlap < 0) {
-      return Object.freeze({
-        status: "invalid",
-        taskState: SECONDARY_TASK_STATE.INVALID_INPUT,
-        reason: `invalid overlap quote for owner '${item.ownerKey}'`,
-        requiredNewBytes: 0,
-        overlappingIncumbentBytes: 0,
-        availableBytes: headroom.availableBytes,
-        recoverableCeilingBytes: headroom.recoverableCeilingBytes,
-        retiringBytes: headroom.retiredBytes,
-        pendingReservedBytes: headroom.pendingTransportBytes,
-        underPressure: headroom.underPressure,
-        deduplicatedOwnerCount: byOwner.size
-      });
+      return buildResult(
+        "invalid",
+        SECONDARY_TASK_STATE.INVALID_INPUT,
+        "none",
+        `invalid overlap quote for owner '${item.ownerKey}'`,
+        0,
+        0
+      );
     }
     const prior = byOwner.get(item.ownerKey);
     if (!prior) {
@@ -166,90 +216,116 @@ export function evaluateResourceQuoteGroup(
   }
 
   if (input.deviceLimitViolation) {
-    return Object.freeze({
-      status: "unsupported-capability",
-      taskState: SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY,
-      reason: input.deviceLimitViolation,
+    return buildResult(
+      "unsupported-capability",
+      SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY,
+      "none",
+      input.deviceLimitViolation,
       requiredNewBytes,
-      overlappingIncumbentBytes,
-      availableBytes: headroom.availableBytes,
-      recoverableCeilingBytes: headroom.recoverableCeilingBytes,
-      retiringBytes: headroom.retiredBytes,
-      pendingReservedBytes: headroom.pendingTransportBytes,
-      underPressure: headroom.underPressure,
-      deduplicatedOwnerCount: byOwner.size
-    });
+      overlappingIncumbentBytes
+    );
   }
 
   if (requiredNewBytes === 0 && overlappingIncumbentBytes === 0) {
-    return Object.freeze({
-      status: "ready",
-      taskState: SECONDARY_TASK_STATE.RUNNABLE,
-      reason: null,
-      requiredNewBytes: 0,
-      overlappingIncumbentBytes: 0,
-      availableBytes: headroom.availableBytes,
-      recoverableCeilingBytes: headroom.recoverableCeilingBytes,
-      retiringBytes: headroom.retiredBytes,
-      pendingReservedBytes: headroom.pendingTransportBytes,
-      underPressure: headroom.underPressure,
-      deduplicatedOwnerCount: byOwner.size
-    });
+    return buildResult(
+      "ready",
+      SECONDARY_TASK_STATE.RUNNABLE,
+      "none",
+      null,
+      0,
+      0
+    );
   }
 
-  // A single prospective transaction larger than the entire recoverable ceiling
-  // cannot fit even after all in-flight retirements and pending reservations
-  // settle, so treat it as a permanent capacity ceiling rather than spinning.
   if (requiredNewBytes > headroom.recoverableCeilingBytes) {
-    return Object.freeze({
-      status: "unsupported-capability",
-      taskState: SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY,
-      reason: "prospective transport quote exceeds recoverable budget ceiling",
+    return buildResult(
+      "unsupported-capability",
+      SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY,
+      "none",
+      "prospective transport quote exceeds recoverable budget ceiling",
       requiredNewBytes,
-      overlappingIncumbentBytes,
-      availableBytes: headroom.availableBytes,
-      recoverableCeilingBytes: headroom.recoverableCeilingBytes,
-      retiringBytes: headroom.retiredBytes,
-      pendingReservedBytes: headroom.pendingTransportBytes,
-      underPressure: headroom.underPressure,
-      deduplicatedOwnerCount: byOwner.size
-    });
+      overlappingIncumbentBytes
+    );
   }
 
-  if (
-    (headroom.underPressure && !input.allowPressureBypass && requiredNewBytes > 0) ||
-    requiredNewBytes > headroom.availableBytes
-  ) {
-    return Object.freeze({
-      status: "pending-budget",
-      taskState: SECONDARY_TASK_STATE.WAIT_BUDGET,
-      reason: headroom.underPressure
-        ? "vram governor active memory pressure"
-        : "insufficient transient transport headroom until fence/retirement",
+  const blockedByPressure =
+    headroom.underPressure && !input.allowPressureBypass && requiredNewBytes > 0;
+  const blockedByHeadroom = requiredNewBytes > headroom.availableBytes;
+
+  if (blockedByPressure || blockedByHeadroom) {
+    const recoveryTrigger: SecondaryBudgetRecoveryTrigger =
+      headroom.retiredBytes > 0
+        ? "retiring-fence"
+        : headroom.pendingTransportBytes > 0
+          ? "pending-reservation"
+          : headroom.underPressure && headroom.reclaimableBytes > 0
+            ? "pressure-reclaim"
+            : "none";
+
+    // Only classify as pending-budget when a concrete recovery event exists AND
+    // settling those events can actually create enough headroom for this quote.
+    if (
+      recoveryTrigger !== "none" &&
+      requiredNewBytes <= headroom.recoverableAfterEventsBytes
+    ) {
+      return buildResult(
+        "pending-budget",
+        SECONDARY_TASK_STATE.WAIT_BUDGET,
+        recoveryTrigger,
+        blockedByPressure
+          ? "vram governor active memory pressure awaiting recovery event"
+          : "insufficient transient transport headroom until fence/retirement",
+        requiredNewBytes,
+        overlappingIncumbentBytes
+      );
+    }
+
+    return buildResult(
+      "unsupported-capability",
+      SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY,
+      "none",
+      recoveryTrigger === "none"
+        ? "prospective transport quote exceeds live VRAM headroom with no active recovery event"
+        : "prospective transport quote still exceeds budget after all active retirements and reclaim",
       requiredNewBytes,
-      overlappingIncumbentBytes,
-      availableBytes: headroom.availableBytes,
-      recoverableCeilingBytes: headroom.recoverableCeilingBytes,
-      retiringBytes: headroom.retiredBytes,
-      pendingReservedBytes: headroom.pendingTransportBytes,
-      underPressure: headroom.underPressure,
-      deduplicatedOwnerCount: byOwner.size
-    });
+      overlappingIncumbentBytes
+    );
   }
 
-  return Object.freeze({
-    status: "ready",
-    taskState: SECONDARY_TASK_STATE.RUNNABLE,
-    reason: null,
+  return buildResult(
+    "ready",
+    SECONDARY_TASK_STATE.RUNNABLE,
+    "none",
+    null,
     requiredNewBytes,
-    overlappingIncumbentBytes,
-    availableBytes: headroom.availableBytes,
-    recoverableCeilingBytes: headroom.recoverableCeilingBytes,
-    retiringBytes: headroom.retiredBytes,
-    pendingReservedBytes: headroom.pendingTransportBytes,
-    underPressure: headroom.underPressure,
-    deduplicatedOwnerCount: byOwner.size
-  });
+    overlappingIncumbentBytes
+  );
+}
+
+/**
+ * Evaluates and atomically reserves a multi-owner resource quote group against
+ * GpuVramGovernor. Callers must transfer slices via commitSync/claim and call
+ * reservation.releaseAll() in a finally block so unused or failed bytes refund.
+ */
+export function acquireResourceQuoteGroup(
+  governor: GpuVramGovernor,
+  input: ResourceQuoteGroupInput
+): ResourceQuoteAcquisition {
+  const evaluation = evaluateResourceQuoteGroup(
+    governor.transportHeadroomSnapshot(),
+    input
+  );
+  if (evaluation.status !== "ready") {
+    return Object.freeze({ evaluation, reservation: null });
+  }
+  const deduplicated = new Map<string, number>();
+  for (let i = 0; i < input.items.length; i++) {
+    const item = input.items[i]!;
+    const prior = deduplicated.get(item.ownerKey) ?? 0;
+    deduplicated.set(item.ownerKey, Math.max(prior, item.bytes));
+  }
+  const reservation = governor.reserveTransportGroup(deduplicated);
+  return Object.freeze({ evaluation, reservation });
 }
 
 /**

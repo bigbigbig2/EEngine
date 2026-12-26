@@ -90,32 +90,99 @@ fn gi_spawn_plane_relation(a:array<vec3f,3>,b:array<vec3f,3>)->u32{
  }
  return 2u;
 }
-fn gi_spawn_shares_vertex(a: array<vec3f, 3>, b: array<vec3f, 3>) -> bool {
-  for (var i = 0u; i < 3u; i++) {
-    for (var j = 0u; j < 3u; j++) {
-      if (gi_spawn_equal(a[i], b[j])) {
-        return true;
-      }
-    }
-  }
-  return false;
+fn gi_spawn_abs_cross(a: vec3f, b: vec3f) -> vec3f {
+  return a.yzx * b.zxy + a.zxy * b.yzx;
 }
 
-// Excludes zero-distance watertight boundary ties at a shared manifold corner
-// or edge where a ray leaving the prior face inward re-hits an adjacent face
-// with entering orientation (or leaving outward re-hits with exiting
-// orientation). Opposite-parity crossings (such as an exact corner exit at
-// t = 0) are always preserved.
-fn gi_spawn_corner_same_parity(
+// Excludes ONLY zero-distance watertight boundary ties where the ray origin
+// lies on a shared manifold edge or vertex between previous and actual
+// within pure IEEE-754 representation/reconstruction error and hits actual
+// with the same parity as leaving previous. Any positive-distance hit off
+// the shared edge/vertex (even at micrometer scale) and any opposite-parity
+// corner exit at t = 0 are strictly preserved.
+fn gi_spawn_shared_boundary_same_parity(
   previous: array<vec3f, 3>,
   actual: array<vec3f, 3>,
+  rayOrigin: vec3f,
   rayDir: vec3f,
   candFront: bool,
   hitT: f32
 ) -> bool {
-  if (!(hitT <= 1.0e-5) || !gi_spawn_shares_vertex(previous, actual)) {
+  var sharedCount = 0u;
+  var shared0 = vec3f(0.0);
+  var shared1 = vec3f(0.0);
+  for (var i = 0u; i < 3u; i++) {
+    for (var j = 0u; j < 3u; j++) {
+      if (gi_spawn_equal(previous[i], actual[j])) {
+        if (sharedCount == 0u) {
+          shared0 = previous[i];
+        } else if (sharedCount == 1u) {
+          shared1 = previous[i];
+        }
+        sharedCount++;
+      }
+    }
+  }
+  if (sharedCount == 0u || sharedCount > 2u) {
     return false;
   }
+
+  let e1 = actual[1] - actual[0];
+  let e2 = actual[2] - actual[0];
+  let n = cross(e1, e2);
+  if (!all(abs(n) < vec3f(1.0e20))) {
+    return false;
+  }
+
+  // Pure IEEE-754 coordinate reconstruction error bound (no magic distance cutoff).
+  let gamma = 0.0000002384185791015625; // 2^-22
+  let tiny = 1.0e-36;
+  let coordScale = max(
+    abs(rayOrigin),
+    max(abs(actual[0]), max(abs(actual[1]), abs(actual[2])))
+  );
+  let posErr = coordScale * (4.0 * gamma) + vec3f(tiny);
+
+  // Verify the ray origin actually lies on the shared vertex or shared edge segment.
+  if (sharedCount == 1u) {
+    if (any(abs(rayOrigin - shared0) > posErr)) {
+      return false;
+    }
+  } else {
+    let edge = shared1 - shared0;
+    let edgeLen2 = dot(edge, edge);
+    var closest = shared0;
+    if (edgeLen2 > 0.0) {
+      let u = clamp(dot(rayOrigin - shared0, edge) / edgeLen2, 0.0, 1.0);
+      closest = shared0 + edge * u;
+    }
+    if (any(abs(rayOrigin - closest) > posErr)) {
+      return false;
+    }
+  }
+
+  // Verify the origin and hit lie on actual's plane within IEEE roundoff error.
+  let q = rayOrigin - actual[0];
+  let ae1 = abs(e1);
+  let ae2 = abs(e2);
+  let aq = abs(q);
+  let de1 = ae1 * gamma + vec3f(tiny);
+  let de2 = ae2 * gamma + vec3f(tiny);
+  let dq = posErr;
+  let dn =
+    gi_spawn_abs_cross(ae1, de2) +
+    gi_spawn_abs_cross(de1, ae2) +
+    gi_spawn_abs_cross(de1, de2) +
+    gamma * gi_spawn_abs_cross(ae1, ae2) +
+    vec3f(tiny);
+  let planeBound = dot(abs(n), dq) + dot(dn, aq + dq) + gamma * dot(abs(n), aq) + tiny;
+  if (abs(dot(n, q)) > planeBound) {
+    return false;
+  }
+  if (hitT > 0.0 && abs(dot(n, rayDir)) * hitT > planeBound) {
+    return false;
+  }
+
   let prevNormal = cross(previous[1] - previous[0], previous[2] - previous[0]);
   let prevDot = dot(prevNormal, rayDir);
   if (prevDot == 0.0) {

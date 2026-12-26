@@ -2,7 +2,16 @@ import type {GraphicsContext} from "../../gpu/GraphicsContext.js";
 import type {GPUCommandContext} from "../../framegraph/GPUCommandContext.js";
 import {PipelineCompilationQueue} from "../../gpu/PipelineCompilationQueue.js";
 import {GiGpuOwner} from "./GiGpuOwner.js";
-import type {SecondaryTransport,SecondaryTransportInput} from "./SecondaryTransport.js";
+import {
+  SECONDARY_SAMPLE_QUALIFICATION,
+  SECONDARY_TASK_STATE,
+  admissionStatusToTaskState,
+  verifySecondaryRequestClosure,
+  type SecondaryDomainTaskReceipt,
+  type SecondaryRequestClosureCheck,
+  type SecondaryTransport,
+  type SecondaryTransportInput
+} from "./SecondaryTransport.js";
 import {GI_SCENE_RAY_BYTES} from "../../shaders/gi/gi_scene_query.js";
 import {GI_SCENE_MATERIAL_BYTES} from "../../shaders/gi/gi_scene_material.js";
 import {giForwardPathBytes,GI_FORWARD_MATERIAL_CLEAR_WGSL} from "../../shaders/gi/gi_forward_incident.js";
@@ -17,6 +26,7 @@ export interface GiSourceExactReceipt {
  readonly domain:"world"|"screen";readonly commandId:number;readonly requested:number;readonly pointRequests:number;
  readonly primaryProof:Readonly<{checked:number;qualified:number;rejected:number;sharedHitBytes:number;duplicateHitBytes:number;adapterBytes:number}>;
  readonly footprintPending:number;readonly overflow:number;readonly solved:number;readonly unresolved:number;readonly capacity:number;readonly maxSolvedRadiance:number;readonly textureSolved:number;
+ readonly closure?: SecondaryRequestClosureCheck;
  readonly glassProof:Readonly<{boundary:number;primaryHit:number;exactIdentity:number;exactClosure:number;exactDistance:number;outgoingReady:number;frontFace:number;pathUnstarted:number;pathActive:number;pathDone:number;mediumValid:number;mediumNonempty:number;twoOrMoreBounces:number;applied:number;positive:number;boundsComplete:boolean;boundsCount:number;materialMatch:number;ordinalMatch:number;primitiveMatch:number;mismatchCount:number;firstMismatch:readonly number[]}>;
 }
 let captureSourceReceipts=false;
@@ -58,6 +68,7 @@ export class GiSourceExactFallback {
  private diagnostics:ReceiptOwner|null=null;private readBusy=[false,false];
  readonly lastByDomain=new Map<"world"|"screen",GiSourceExactReceipt>();
  readonly lastPrimaryReadiness=new Map<"world"|"screen",Readonly<{commandId:number;capacity:number;profileReady:boolean;skippedColdPrimary:boolean}>>();
+ readonly lastTaskReceiptByDomain = new Map<"world" | "screen", SecondaryDomainTaskReceipt>();
  private receiptIssued=new Map<"world"|"screen",number>();
  lastReceipt:GiSourceExactReceipt|null=null;
  constructor(private readonly graphics:GraphicsContext){}
@@ -77,7 +88,7 @@ export class GiSourceExactFallback {
    if(context.materials.secondaryDielectric&&!context.query.solidSpawnTraceReady)void context.query.ensureSolidSpawnTrace().catch(()=>undefined);
    if(context.materials.hasSourceHeight&&!context.query.sourceHeightContextReady)void context.query.prepareSourceHeightContext().catch(()=>undefined);
    const wanted=transport.affordableGiSourceCapacity(context.worldQuery,context.materials,medium,requiresLocal,domain.capacity,adapterBytes);
-   const admitted=wanted>0?transport.reserveReflectionChunk(context.worldQuery,context.materials,medium,requiresLocal,wanted,adapterBytes(wanted)):"unsupported-capability";
+   const admitted=wanted>0?transport.reserveReflectionChunk(context.worldQuery,context.materials,medium,requiresLocal,wanted,adapterBytes(wanted),context.mediumBounds):"unsupported-capability";
    const scratch=admitted==="ready"&&(!context.materials.hasSourceHeight||context.query.sourceHeightContextReady)?transport.preparePrimary(command,wanted,false,context.materials.secondaryRecordBytes,context.materials.secondaryDielectric,medium):null;
    let capacity=Math.min(wanted,scratch?.capacity??0);
    if(!this.owner?.valid||this.owner.capacity<Math.max(1,capacity)||(captureSourceReceipts&&this.owner.counters.size<144)){
@@ -105,6 +116,10 @@ export class GiSourceExactFallback {
    const readiness=Object.freeze({commandId:command.id,capacity,profileReady:profile?.ready===true,skippedColdPrimary:canTrace&&profile!==null&&!profile.ready});
    this.lastPrimaryReadiness.set(domain.domain,readiness);
    const clearReadiness=()=>{if(this.lastPrimaryReadiness.get(domain.domain)===readiness)this.lastPrimaryReadiness.delete(domain.domain);};command.observeSubmission({submitted:fence=>{void fence.catch(clearReadiness);},aborted:clearReadiness,failed:clearReadiness});
+   let encodedWaves = 0;
+   let taskState: SecondaryDomainTaskReceipt["taskState"] = admissionStatusToTaskState(admitted);
+   let sampleQualification: SecondaryDomainTaskReceipt["sampleQualification"] = SECONDARY_SAMPLE_QUALIFICATION.PARTIAL;
+   let taskReason: string | null = null;
    if(scratch&&capacity>0&&context.query.standaloneTraceReady&&profile?.ready){
      const args=command.beginComputePass({label:"GI fractional actual compact arguments"},400);args.setPipeline(p.args);args.setBindGroup(0,group(p.args,[b(0,own.counters),b(1,own.args),b(2,rays),b(3,own.cfg)]));args.dispatchWorkgroups(1);args.end();
      const height=context.materials.hasSourceHeight;
@@ -119,15 +134,69 @@ export class GiSourceExactFallback {
      // No fabricated initial physical origin/medium certificate. Existing
      // common solver explicitly pend when initial medium needs one. No cache
      // recurrence: actual outgoing is solved by the shared RR.
-     const out=transport.encode(command,{...context,primaryRays:rays,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
+     const out=transport.encode(command,{...context,domain:"gi-source-exact",primaryRays:rays,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
        primaryLegacyStatus:{buffer:scratch.legacy,offset:0,size:capacity*GI_SCENE_MATERIAL_BYTES},
        primaryOrigins:scratch.primaryOrigins,primaryArgs:own.args,count:capacity,cache:null,gateActualCountClear:true,applyPrimaryMedium:true},scratch);
+     encodedWaves = out.serviceWaves ?? 0;
+     taskState = out.taskState;
+     sampleQualification = out.sampleQualification;
+     taskReason = out.reason;
      if(out.encoded&&out.reason===null&&out.outgoing&&out.paths){
        const apply=command.beginComputePass({label:"GI actual fractional outgoing publication"},400);apply.setPipeline(p.apply);
        apply.setBindGroup(0,group(p.apply,[b(0,domain.hits),b(1,own.map),b(2,out.outgoing),b(4,own.args,16),b(5,own.counters),b(6,own.cfg),b(7,out.paths,capacity*giForwardPathBytes(scratch.dielectric,scratch.medium))]));
        apply.dispatchWorkgroupsIndirect(own.args,0);apply.end();
      }
+   } else {
+     if (admitted === "pending-budget") {
+       taskState = SECONDARY_TASK_STATE.WAIT_BUDGET;
+       taskReason = "gi source-exact transport awaiting budget recovery";
+     } else if (admitted === "unsupported-capability") {
+       taskState = SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY;
+       sampleQualification = SECONDARY_SAMPLE_QUALIFICATION.UNSUPPORTED;
+       taskReason = "gi source-exact transport exceeds permanent capacity";
+     } else {
+       taskState = SECONDARY_TASK_STATE.WAIT_DEPENDENCY;
+       taskReason = readiness.skippedColdPrimary
+         ? "gi source-exact transport profile cold"
+         : "gi source-exact scratch or query compiling";
+     }
    }
+   const domainTaskReceipt: SecondaryDomainTaskReceipt = Object.freeze({
+     domain: "gi-source-exact",
+     commandId: command.id,
+     taskState,
+     sampleQualification,
+     requestedCount: domain.capacity,
+     admittedCount: capacity,
+     encodedWaves,
+     reason: taskReason,
+     closure: verifySecondaryRequestClosure({
+       requested: domain.capacity,
+       exactComplete: taskState === SECONDARY_TASK_STATE.COMPLETE ? capacity : 0,
+       knownZero: 0,
+       rrTerminated: 0,
+       qualifiedApprox: 0,
+       partial: taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && capacity > 0 ? capacity : 0,
+       waitDependency:
+         taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
+           ? (capacity > 0 ? domain.capacity - capacity : domain.capacity)
+           : 0,
+       waitBudget:
+         taskState === SECONDARY_TASK_STATE.WAIT_BUDGET
+           ? domain.capacity
+           : taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION || taskState === SECONDARY_TASK_STATE.COMPLETE
+             ? Math.max(0, domain.capacity - capacity)
+             : 0,
+       inCommandContinuation:
+         taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? capacity : 0,
+       queuedReplay: 0,
+       unsupported: taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ? domain.capacity : 0,
+       invalid: taskState === SECONDARY_TASK_STATE.INVALID_INPUT ? domain.capacity : 0,
+       cancelledStale: taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? domain.capacity : 0
+     })
+   });
+   this.lastTaskReceiptByDomain.set(domain.domain, domainTaskReceipt);
+   transport.recordDomainTaskReceipt(command, domainTaskReceipt);
    // Only actual diagnostic capture asks for readback. Reuse two accounted
    // buffers across commands and never map before its real submit fence.
    const free=this.readBusy.indexOf(false);
@@ -142,7 +211,22 @@ export class GiSourceExactFallback {
        let finished=false;const finish=()=>{if(!finished){finished=true;this.readBusy[free]=false;if(this.stopped&&!this.readBusy.some(Boolean)){void diag.retire();this.diagnostics=null;}}};
        const result=()=>{void read.mapAsync(GPUMapMode.READ).then(()=>{
          const x=new Uint32Array(read.getMappedRange().slice(0));read.unmap();
-         const r={domain:domain.domain,commandId:command.id,primaryProof:Object.freeze({checked:x[33]!,qualified:x[34]!,rejected:x[35]!,sharedHitBytes,duplicateHitBytes:0,adapterBytes:adapterBytesNow}),requested:x[0]!,pointRequests:x[1]!,footprintPending:x[2]!,overflow:x[3]!,solved:x[4]!,unresolved:x[5]!,capacity,maxSolvedRadiance:new Float32Array(x.buffer)[6]!,textureSolved:x[7]!,glassProof:Object.freeze({boundary:x[8]!,primaryHit:x[9]!,exactIdentity:x[10]!,exactClosure:x[11]!,exactDistance:x[12]!,outgoingReady:x[13]!,frontFace:x[14]!,pathUnstarted:x[15]!,pathActive:x[16]!,pathDone:x[17]!,mediumValid:x[18]!,mediumNonempty:x[19]!,twoOrMoreBounces:x[20]!,applied:x[21]!,positive:x[22]!,boundsComplete:context.mediumBounds?.complete===true,boundsCount:context.mediumBounds?.boxes.length??0,materialMatch:x[23]!,ordinalMatch:x[24]!,primitiveMatch:x[25]!,mismatchCount:x[32]!,firstMismatch:Object.freeze(Array.from(x.slice(26,32)))})};
+         const closure = verifySecondaryRequestClosure({
+           requested: x[0]!,
+           exactComplete: x[4]!,
+           knownZero: 0,
+           rrTerminated: 0,
+           qualifiedApprox: 0,
+           partial: x[5]!,
+           waitDependency: x[2]!,
+           waitBudget: x[3]!,
+           inCommandContinuation: 0,
+           queuedReplay: 0,
+           unsupported: 0,
+           invalid: 0,
+           cancelledStale: 0
+         });
+         const r={domain:domain.domain,commandId:command.id,primaryProof:Object.freeze({checked:x[33]!,qualified:x[34]!,rejected:x[35]!,sharedHitBytes,duplicateHitBytes:0,adapterBytes:adapterBytesNow}),requested:x[0]!,pointRequests:x[1]!,footprintPending:x[2]!,overflow:x[3]!,solved:x[4]!,unresolved:x[5]!,capacity,maxSolvedRadiance:new Float32Array(x.buffer)[6]!,textureSolved:x[7]!,closure,glassProof:Object.freeze({boundary:x[8]!,primaryHit:x[9]!,exactIdentity:x[10]!,exactClosure:x[11]!,exactDistance:x[12]!,outgoingReady:x[13]!,frontFace:x[14]!,pathUnstarted:x[15]!,pathActive:x[16]!,pathDone:x[17]!,mediumValid:x[18]!,mediumNonempty:x[19]!,twoOrMoreBounces:x[20]!,applied:x[21]!,positive:x[22]!,boundsComplete:context.mediumBounds?.complete===true,boundsCount:context.mediumBounds?.boxes.length??0,materialMatch:x[23]!,ordinalMatch:x[24]!,primitiveMatch:x[25]!,mismatchCount:x[32]!,firstMismatch:Object.freeze(Array.from(x.slice(26,32)))})};
          if(!this.stopped&&(this.lastByDomain.get(domain.domain)?.commandId??-1)<=r.commandId){this.lastByDomain.set(domain.domain,r);this.lastReceipt=r;}
        }).catch(()=>undefined).finally(finish);};
        command.observeSubmission({submitted:fence=>{void fence.then(result,finish);},aborted:finish,failed:finish});
@@ -150,5 +234,5 @@ export class GiSourceExactFallback {
    }
    return true; // mark pass is encoded; all unresolved source hits stay Unknown
  }
- retire():void{if(this.stopped)return;this.stopped=true;void this.owner?.retire();this.owner=null;if(!this.readBusy.some(Boolean)){void this.diagnostics?.retire();this.diagnostics=null;}this.lastByDomain.clear();this.lastPrimaryReadiness.clear();this.receiptIssued.clear();}
+ retire():void{if(this.stopped)return;this.stopped=true;void this.owner?.retire();this.owner=null;if(!this.readBusy.some(Boolean)){void this.diagnostics?.retire();this.diagnostics=null;}this.lastByDomain.clear();this.lastPrimaryReadiness.clear();this.lastTaskReceiptByDomain.clear();this.receiptIssued.clear();}
 }

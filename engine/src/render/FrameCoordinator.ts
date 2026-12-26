@@ -135,6 +135,10 @@ export class FrameCoordinator {
     }
     this.admissionProfile = value === 2 ? "latency" : "throughput";
   }
+  get inFlightCount(): number {
+    return this.inFlight.size;
+  }
+
   /** Browser-observed queue completion latency, not a GPU timestamp duration.
    * Bounded CPU samples reuse the existing fence; no readback or extra submit. */
   evidence() {

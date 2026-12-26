@@ -1821,8 +1821,29 @@ function compileSceneGraph(
           const command = context.encoder as GPUCommandContext;
           const g = frame.gi!;
           const wq = g.input.worldQuery;
-          receipt.produce("gi", command, [g.diffuse, g.visibility, g.identity, g.octFiltered, g.probeGeometry, g.envDiffuse, g.envVisibility], encodedGi && g.active && g.command === command, "screen probes not encoded with active current world");
-          if (wq) receipt.consume("world", "gi", command, [wq], encodedGi && g.active && wq.command === command && wq.fullMaterials !== null);
+          const skippedColdSourceExact = Array.from(
+            frame.secondaryTransport?.sourceExactPrimaryReadiness?.values() ?? []
+          ).some((entry) => entry.commandId === command.id && entry.skippedColdPrimary);
+          const giProduced = encodedGi && g.active && g.command === command && !skippedColdSourceExact;
+          receipt.produce(
+            "gi",
+            command,
+            [g.diffuse, g.visibility, g.identity, g.octFiltered, g.probeGeometry, g.envDiffuse, g.envVisibility],
+            giProduced,
+            skippedColdSourceExact
+              ? "GI exact fractional source primary skipped while profile cold"
+              : "screen probes not encoded with active current world",
+            giProduced ? "exact-complete" : "pending"
+          );
+          if (wq) {
+            receipt.consume(
+              "world",
+              "gi",
+              command,
+              [wq],
+              encodedGi && g.active && wq.command === command && wq.fullMaterials !== null
+            );
+          }
         }
       })
     );
@@ -2533,7 +2554,16 @@ function compileSceneGraph(
         });
         if (receipt) {
           if (giField !== undefined && giVisibility !== undefined && giMeta !== undefined && giOctFiltered !== undefined && giProbeGeom !== undefined && giEnvDiffuse !== undefined && giEnvVisibility !== undefined) {
-            receipt.consume("gi", "surface", command, [texture(giField), texture(giVisibility), texture(giMeta), texture(giOctFiltered), resources.get(giProbeGeom) as GPUBuffer, texture(giEnvDiffuse), texture(giEnvVisibility)], optical?.opticalGi === true && fadeWord === 65535, "GI resolve not encoded at full uploaded fade");
+            const giConsumedFully = optical?.opticalGi === true && fadeWord === 65535;
+            receipt.consume(
+              "gi",
+              "surface",
+              command,
+              [texture(giField), texture(giVisibility), texture(giMeta), texture(giOctFiltered), resources.get(giProbeGeom) as GPUBuffer, texture(giEnvDiffuse), texture(giEnvVisibility)],
+              giConsumedFully,
+              "GI resolve not encoded at full uploaded fade",
+              giConsumedFully ? "exact-complete" : "pending"
+            );
           }
           if (reflectionResolved) receipt.consume("reflection", "surface", command, [reflectionResolved.radiance, reflectionResolved.virtualMotion, reflectionResolved.statistics, reflectionResolved.secondaryBase, reflectionResolved.frameTag ?? 0], optical?.opticalReflection === true);
           if (sunShadowMask !== undefined) receipt.consume("sunShadow", "surface", command, [texture(sunShadowMask)], optical?.opticalSun === true);
@@ -3009,6 +3039,9 @@ function compileSceneGraph(
         const pe = f.view.environment.scene.physical_environment;
         const sunActive = Boolean(request.physicalEnvironment) && pe.solarEnabled && pe.sunDirectionWorld[1]! > 0.01;
         let encoded = false;
+        let causticsQualification: "exact-complete" | "no-demand" | "known-zero" | "pending" | "unsupported" = "pending";
+        let causticsValid = false;
+        let causticsReason: string | null = null;
         if (
           causticsOwner &&
           (bounds || (casters && casters.length > 0)) &&
@@ -3028,7 +3061,7 @@ function compileSceneGraph(
             : ([0, 0, 0] as const);
           const coverageMaterials = resolveCoverageMaterials(f);
           const hasMaskedMaterials = f.runtime.nativeMaterials?.hasMask === true;
-          encoded = causticsOwner.encode({
+          const result = causticsOwner.encodeDetailed({
             command,
             width: request.internalWidth,
             height: request.internalHeight,
@@ -3056,6 +3089,44 @@ function compileSceneGraph(
             hasMaskedMaterials,
             revertSingleUnionGrid: captureAmortizationOff("revert.m5-caustics")
           });
+          encoded = result.encoded;
+          causticsQualification = result.qualification;
+          causticsValid =
+            result.outcome === "encoded" ||
+            result.outcome === "no-demand" ||
+            result.outcome === "known-zero";
+          causticsReason = result.reason;
+        } else if (!bounds && !(casters && casters.length > 0)) {
+          causticsQualification = "no-demand";
+          causticsValid = true;
+          causticsReason = "no active refractive caustic casters";
+        } else if (!sunActive && punctualLights.length === 0) {
+          causticsQualification = "known-zero";
+          causticsValid = true;
+          causticsReason = "no active solar or punctual caustic illumination";
+        } else {
+          causticsQualification = "pending";
+          causticsValid = false;
+          causticsReason = "caustics query or G-Buffer dependency unavailable";
+        }
+        if (f.startupOpticalReceipt) {
+          f.startupOpticalReceipt.produce(
+            "caustics",
+            command,
+            [hdrOut],
+            causticsValid,
+            causticsReason,
+            causticsQualification
+          );
+          f.startupOpticalReceipt.consume(
+            "caustics",
+            "resolve",
+            command,
+            [hdrOut],
+            causticsValid,
+            causticsReason,
+            causticsQualification
+          );
         }
         if (!encoded) {
           command.gpu_encoder.copyTextureToTexture(

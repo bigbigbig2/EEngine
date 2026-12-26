@@ -2051,6 +2051,20 @@ export class Renderer {
   // Private passive source qualification for a real admission deferral.
   // Never an optical completion receipt or replacement for the current lease.
   private _lastPublicationGate:Readonly<Record<string,unknown>>|null=null;
+  /** Lightweight per-command optical qualification summary (zero GPU readbacks,
+   * zero fullscreen ledger). Combines startup/runtime optical domain states and
+   * secondary transport task/sample receipts for the latest encoded command. */
+  private _lastOpticalQualification: Readonly<{
+    readonly commandId: number;
+    readonly frameIndex: number;
+    readonly caustics: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsEncodeResult | null;
+    readonly secondaryAdmission: import("../gi/SecondaryTransport.js").SecondaryAdmissionDecision | null;
+    readonly secondaryDomains: Readonly<Partial<Record<import("../gi/SecondaryTransport.js").SecondaryTransportDomain, import("../gi/SecondaryTransport.js").SecondaryDomainTaskReceipt>>>;
+    readonly startupDomainQualifications: import("../program/StartupOpticalReceipt.js").OpticalFrameVerdict["domainQualifications"] | null;
+  }> | null = null;
+  get lastOpticalQualification() {
+    return this._lastOpticalQualification;
+  }
   private _width = 1;
   private _height = 1;
   private _output_resolution = new Vec2(1, 1);
@@ -5356,8 +5370,21 @@ export class Renderer {
         if(previousOptical?.ready&&previousOptical.epochsConsistent&&previousOptical.fullMaterials?.materials.secondaryExact){
           const pe=scene.physical_environment;
           const hasSources=scene.lights.elements.length>0||secondaryDirectEnvironmentDemand(pe.source,pe.solarEnabled,pe.sunIrradiance);
-          const reservation=state.reflection.reserveSharedTransport(previousOptical,state.secondaryTransport,
-            state.width,state.height,adaptiveReflRes,requestedFog,hasSources,diagnostic,signalCapture);
+          const previewMediumBounds = previousOptical.fullMaterials.materials.secondaryDielectric
+            ? currentSecondaryMediumBounds(runtime, this._graphics.gpu_scene)
+            : undefined;
+          const reservation=state.reflection.reserveSharedTransport(
+            previousOptical,
+            state.secondaryTransport,
+            state.width,
+            state.height,
+            adaptiveReflRes,
+            requestedFog,
+            hasSources,
+            diagnostic,
+            signalCapture,
+            previewMediumBounds
+          );
           if(reservation==="pending-dependency"){
             const tasks=state.secondaryTransport.reflectionReservationTasks(previousOptical,requestedFog,hasSources);
             const q=previousOptical.query,m=previousOptical.fullMaterials?.materials;
@@ -5373,13 +5400,26 @@ export class Renderer {
             // current frame preparation/encoding independently denies any
             // unavailable exact optical source and retains pending demand.
           }
-          if(reservation==="pending-budget"){
-            // Recoverable VRAM/retiring budget exhaustion: wait for real GPU
-            // fence completion and owner retirement rather than spinning on
-            // permanent capability limits or publishing a knowingly partial chunk.
-            state.activeFallbackHotToggles=null;
-            this._lastFrameDeferral="gpu-completion";
-            return false;
+          if (reservation === "pending-budget") {
+            // Defer frame progression ONLY when a concrete asynchronous budget
+            // recovery event (retiring fence, in-flight reservation, or in-flight
+            // frame) exists to wake the coordinator; never deadlock on static exhaustion.
+            const recoveryTasks: Promise<unknown>[] = [
+              ...state.reflection.budgetRecoveryTasks(),
+              ...state.secondaryTransport.budgetRecoveryTasks()
+            ];
+            const governorWakeup = this._graphics.vram_governor.waitForBudgetRecovery();
+            if (governorWakeup) {
+              recoveryTasks.push(governorWakeup);
+            }
+            if (recoveryTasks.length > 0 || this._frameCoordinator.inFlightCount > 0) {
+              for (const task of recoveryTasks) {
+                this.observePendingWakeup(task);
+              }
+              state.activeFallbackHotToggles = null;
+              this._lastFrameDeferral = "gpu-completion";
+              return false;
+            }
           }
         }
         if (
@@ -7651,6 +7691,14 @@ export class Renderer {
         }
         if(hasOit)demand.transparency=["environment"];
         if(hasSeparateTranslucency)demand.separate=["compose"];
+        if (
+          hasRefractiveCaustics &&
+          actualDeferred &&
+          (world.physical !== null || hasLit) &&
+          this._render_debug_view !== RenderDebugViewValue.AmbientOcclusionTemporal
+        ) {
+          demand.caustics = ["resolve"];
+        }
         if (hasRefractiveTransmission) { demand.glass = ["resolve"]; if (worldQueryDemand.glass) worldConsumers.push("glass"); }
         if (worldConsumers.length > 0) demand.world = worldConsumers;
         const scope = { command, scene, view: descriptor, session: this.startupOpticalSession!.token, frameIndex, sceneEpoch: state.sceneEpoch, deviceEpoch: this.deviceEpoch };
@@ -7724,6 +7772,25 @@ export class Renderer {
         for(const query of queries)startupReceipt.qualifyGpu("world",command,query.missingGeometryQualification(command),"current exact query encountered missing source geometry");
       }
       const opticalVerdict = startupReceipt?.seal(!bootstrapShading && fb === null && !materialSwitchDeferred, true) ?? null;
+      const secondaryDomains: Partial<
+        Record<
+          import("../gi/SecondaryTransport.js").SecondaryTransportDomain,
+          import("../gi/SecondaryTransport.js").SecondaryDomainTaskReceipt
+        >
+      > = {};
+      for (const [domain, receipt] of state.secondaryTransport.lastDomainReceipts) {
+        if (receipt.commandId === command.id) {
+          secondaryDomains[domain] = receipt;
+        }
+      }
+      this._lastOpticalQualification = Object.freeze({
+        commandId: command.id,
+        frameIndex,
+        caustics: hasRefractiveCaustics ? state.refractiveCaustics.lastEncodeResult : null,
+        secondaryAdmission: state.secondaryTransport.lastAdmissionDecision,
+        secondaryDomains: Object.freeze(secondaryDomains),
+        startupDomainQualifications: opticalVerdict?.domainQualifications ?? null
+      });
       const qualifiedOptical=opticalVerdict?startupReceipt!.afterGpu(opticalVerdict):Promise.resolve(null);
       command.diagnostics?.hostFact("temporal.historyInputValid", Number(state.seed.inputHistoryValid));
       if (temporalPolicy !== "bypass") {

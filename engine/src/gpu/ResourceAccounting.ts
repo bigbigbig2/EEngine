@@ -111,6 +111,7 @@ export class ResourceAccounting {
   private livePeakBytes = 0;
   private retiredPeakBytes = 0;
   private readonly retired = new Set<number>();
+  private readonly retiredDestroyedListeners = new Set<() => void>();
   private readonly physical = new WeakMap<object, ResourceHandle>();
   private readonly resources = new Map<number, ResourceHandle>();
   private readonly resourceStates = new Map<number, ResourceLifecycleState>();
@@ -146,8 +147,19 @@ export class ResourceAccounting {
     return this.retiredBytes;
   }
 
+  get reusableCacheBytes(): number {
+    return this.stateStats.get("reusable-cache")?.bytes ?? 0;
+  }
+
   get peakTotalBytes(): number {
     return this.peakBytes;
+  }
+
+  onRetiredDestroyed(listener: () => void): () => void {
+    this.retiredDestroyedListeners.add(listener);
+    return () => {
+      this.retiredDestroyedListeners.delete(listener);
+    };
   }
 
   resourceDetails(): ResourceAccountingRecording["initial"] {
@@ -298,7 +310,8 @@ export class ResourceAccounting {
     this.preRetireState.delete(handle.id);
     this.revision++;
     this.currentBytes -= current.bytes;
-    if (this.retired.delete(handle.id)) {
+    const wasRetired = this.retired.delete(handle.id);
+    if (wasRetired) {
       this.retiredBytes -= current.bytes;
     }
     this.destroyedCount++;
@@ -309,6 +322,11 @@ export class ResourceAccounting {
     stateBucket.bytes -= current.bytes;
     stateBucket.count--;
     this.recordEvent("destroyed", current);
+    if (wasRetired && this.retiredDestroyedListeners.size > 0) {
+      for (const listener of this.retiredDestroyedListeners) {
+        listener();
+      }
+    }
   }
 
   trackBuffer(

@@ -13,8 +13,10 @@ fn dielectric_zero(l: vec3f, valid: bool) -> DielectricDirection {
   return DielectricDirection(l, vec3f(0.0), 0.0, valid, false, false, false);
 }
 
+// Exact IEEE equality only: approximate tolerances bypass Total Internal
+// Reflection and grazing Fresnel when eta_i > eta_t by even a tiny delta.
 fn dielectric_index_matched(eta_i: f32, eta_t: f32) -> bool {
-  return abs(eta_i - eta_t) <= 1.0e-5 * max(eta_i, eta_t);
+  return eta_i == eta_t;
 }
 
 // Smooth vertex normals on curved/beveled glass can tilt past the view horizon

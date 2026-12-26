@@ -97,6 +97,8 @@ export interface OpaqueDeferredWaveSpillContext {
   }>;
   readonly replayEnvironment: boolean;
   readonly opticalGi: boolean;
+  readonly opticalGiReceiverCurrent: boolean;
+  readonly opticalGiProvisionalGapFill: boolean;
   readonly opticalReflection: boolean;
   readonly opticalSun: boolean;
   readonly opticalLocal: GPUTexture | null;
@@ -4668,6 +4670,8 @@ export class OpaqueDeferredLightingPass {
       ...(waveLocal !== undefined ? { local: waveLocal } : {}),
       replayEnvironment,
       opticalGi: halfGiTargets !== null,
+      opticalGiReceiverCurrent: halfGiTargets !== null && frame.giReceiverCurrent !== undefined,
+      opticalGiProvisionalGapFill: halfGiTargets !== null && envProfile.physicalSun,
       opticalReflection: reflections,
       opticalSun: effectiveSunShadows,
       opticalLocal: ranLocalPass ? (frame.deferredLocalDirect ?? null) : null,

@@ -76,3 +76,20 @@ test("all actual qualifications resolve on the same receipt, never its replaced 
   const final=await r.afterGpu(r.seal(true,true));
   assert.equal(canCompleteStartupOptical(final,s),true);assert.equal(canCompleteStartupOptical(final,{...s,session:{}}),false);
 });
+
+test("caustics domain distinguishes known-zero and no-demand from pending dependencies",()=>{
+  const s=context(),hdr=[{}];
+  const rPending=new StartupOpticalReceipt(s,{caustics:["resolve"]});
+  rPending.produce("caustics",s.command,hdr,false,"caustics compute pipelines compiling","pending");
+  rPending.consume("caustics","resolve",s.command,hdr,false,"caustics compute pipelines compiling","pending");
+  const vPending=rPending.seal(true,true);
+  assert.equal(vPending.complete,false);
+  assert.equal(vPending.domainQualifications.caustics,"pending");
+
+  const rZero=new StartupOpticalReceipt(s,{caustics:["resolve"]});
+  rZero.produce("caustics",s.command,hdr,true,"no active solar or punctual illumination","known-zero");
+  rZero.consume("caustics","resolve",s.command,hdr,true,"no active solar or punctual illumination","known-zero");
+  const vZero=rZero.seal(true,true);
+  assert.equal(vZero.complete,true);
+  assert.equal(vZero.domainQualifications.caustics,"known-zero");
+});
