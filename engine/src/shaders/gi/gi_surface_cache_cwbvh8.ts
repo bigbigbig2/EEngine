@@ -1376,7 +1376,7 @@ fn gi_sc_split_shade(@builtin(global_invocation_id) id: vec3u) {
             rad = gi_world_radiance_core(qP, qN, qCreate, qMask);
           }
           if wantBil && (preferBil || !rad.ready) {
-            let bil = gi_world_radiance_bilinear_only_demand(bilP,bilN,GI_SURFACE_CACHE_QUERIED_BIT);
+            let bil = gi_world_radiance_bilinear_only(bilP,bilN);
             if bil.ready {
               rad = bil;
             }

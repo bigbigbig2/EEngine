@@ -2426,7 +2426,7 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
   let sunSpecRough = select(0.0, 0.32, probeSunSpec);
   var rad = gi_world_radiance_probe_ex(queryP, hitN, viewDir, sunSpecRough, 1u | select(0u, 4u, wallShifted));
   if !rad.ready && !wallShifted && (gi_probe_params.prevDims.w & 128u) == 0u {
-    rad = gi_world_radiance_probe_bilinear_only_demand(queryP,hitN,viewDir,sunSpecRough,GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
+    rad = gi_world_radiance_probe_bilinear_only(queryP,hitN,viewDir,sunSpecRough);
   }
   if rad.ready {
     gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
