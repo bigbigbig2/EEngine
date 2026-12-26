@@ -112,7 +112,7 @@ fn fgi_rgb_valid(v:vec3f)->bool{return all(v>=vec3f(0.0))&&all(v<=vec3f(3.402823
  records[at].lastHit=vec4u(hit.identity.x,hit.identity.y,hit.geometry.z,bitcast<u32>(m.energy.w));
  records[at].lastRayOrigin=ray.originNear;records[at].lastRayDirection=ray.directionFar;records[at].lastRayRules=ray.rules;records[at].lastPhysicalOrigin=path.position;
  if path.medium.header.x>0u{
-  let same=all(path.medium.boundaries[0].identity==vec4u(records[at].identity.yz,records[at].geometry.xy));
+  let same=all(path.medium.boundaries[0].identity==gi_medium_volume_identity(records[at].identity.y,GI_MEDIUM_DEFAULT_VOLUME_ID,records[at].geometry.x,records[at].geometry.y));
   let source=hit.identity.x==1u&&hit.identity.y==records[at].identity.y&&hit.identity.z==records[at].identity.z&&all(hit.geometry.xy==records[at].geometry.xy);
   records[at].counters.x+=1u;
   if !same||!source||path.medium.header.x!=1u||path.medium.header.z!=1u||hit.surface.w!=0.0{records[at].counters.y+=1u;}

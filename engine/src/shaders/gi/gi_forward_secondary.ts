@@ -163,10 +163,10 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  if paths[index].state.x==2u${continuation?"||paths[index].state.x!=1u":""}{return;}
  let hit=primaryHits[i];let ray=primaryRays[i];let s=exactMaterials[i];
  let volume=${medium?"paths[index].segmentS.w==3.0":"false"};
+ ${dielectric?`var sourceMedium=paths[index].medium;if !gi_medium_valid(sourceMedium,wave.z){sec_direct_pending(i,3u);return;}`:""}
  ${medium?"if !volume&&((paths[index].segmentS.w!=1.0&&paths[index].segmentS.w!=2.0)||paths[index].segmentS.w!=paths[index].segmentT.w){sec_direct_pending(i,1u);return;}":""}
  if !volume&&!sec_supported(hit,s,ray,${extended?"true":"false"},${dielectric?"true":"false"}){sec_direct_pending(i,2u);return;}
  let kind=bitcast<u32>(s.glossy.w);
- ${dielectric?`var sourceMedium=paths[index].medium;if !gi_medium_valid(sourceMedium,wave.z){sec_direct_pending(i,3u);return;}`:""}
  let localCount=${medium?"select(grid.counts.x,0u,volume&&(nee_fog.control_and_counts.x&FOG_FLAG_LOCAL_LIGHTS_BIT)==0u)":"grid.counts.x"};if localCount>arrayLength(&lights){sec_direct_pending(i,4u);return;}
  let p=${medium?"select(ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x,paths[index].eventPosition.xyz,volume)":"ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x"};
  let g=SurfaceGeometry(s.normal.xyz,hit.attributes.geometric.xyz,p,-ray.directionFar.xyz);
@@ -307,7 +307,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  ${generic?"":"let recordIndex=wave.x+index;"}
  if index>=wave.y${generic?"":"||recordIndex>=fgi_count()"}||index>=arrayLength(&paths){return;}
  ${generic&&!medium?"if (wave.w&64u)!=0u{sec_seed_pending(index,1u);return;}":""}
- let prior=paths[index];let volume=${medium?"prior.segmentS.w==3.0":"false"};${medium?"if !volume&&((prior.segmentS.w!=1.0&&prior.segmentS.w!=2.0)||prior.segmentS.w!=prior.segmentT.w){sec_seed_pending(index,2u);return;}":""}if prior.state.x==2u{return;}${continuation?"if prior.state.x!=1u{sec_seed_pending(index,3u);return;}":""}
+ let prior=paths[index];
+ if prior.state.x==2u{return;}
+ ${continuation?"if prior.state.x!=1u{sec_seed_pending(index,3u);return;}":""}
+ ${dielectric?`var nextMedium=prior.medium;if !gi_medium_valid(nextMedium,wave.z){sec_seed_pending(index,8u);return;}`:""}
+ let volume=${medium?"prior.segmentS.w==3.0":"false"};
+ ${medium?"if !volume&&((prior.segmentS.w!=1.0&&prior.segmentS.w!=2.0)||prior.segmentS.w!=prior.segmentT.w){sec_seed_pending(index,2u);return;}":""}
  let hit=primaryHits[i];let ray=primaryRays[i];let s=exactMaterials[i];
  if !volume&&!sec_supported(hit,s,ray,${extended?"true":"false"},${dielectric?"true":"false"}){sec_seed_pending(index,4u);return;}
  let kind=bitcast<u32>(s.glossy.w);
@@ -325,8 +330,10 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  ${medium?`if volume{var eventSeed=seed^0x71b53f2du;let phase=fog_sparse_phase(secondary_gas_event(prior),prior.eventDirection.xyz,nee_fog,&nee_volumes,nee_wind,nee_gust,nee_gust_sampler,&eventSeed);next=SecDirection(phase.direction,phase.weight,phase.valid,false);}`:""}
  var interval=vec3f(1.0);
  ${dielectric?`
- var nextMedium=prior.medium;if !gi_medium_valid(nextMedium,wave.z){sec_seed_pending(index,8u);return;}
- var exactSolidSpawn=nextMedium.header.x>0u;
+ // In a dielectric scene, every non-volume surface bounce uses exact boundary
+ // spawn (GI_RAY_SURFACE_SPAWN_BIT, tNear=0) so opaque surfaces contacting a
+ // solid glass interface never skip its front face via a 0.5mm+0.5mm blind zone.
+ var exactSolidSpawn = !volume;
  if nextMedium.header.x>0u${continuation?"":"&&(wave.w&1024u)!=0u"}{
    let origin=${continuation?"prior.position.xyz":"primaryOrigins[i].xyz"};
    ${continuation?"":"if primaryOrigins[i].w!=1.0{sec_seed_pending(index,9u);return;}"}

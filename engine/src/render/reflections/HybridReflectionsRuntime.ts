@@ -1,5 +1,5 @@
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
-import type {SecondaryTransport,SecondaryMediumBounds,SecondaryTransportEncoding} from "../gi/SecondaryTransport.js";
+import type {SecondaryTransport,SecondaryMediumBounds,SecondaryTransportEncoding,SecondaryAdmissionStatus} from "../gi/SecondaryTransport.js";
 import type {WorldSceneQuerySnapshot} from "../WorldSceneQuery.js";
 import type {GPULightCollection} from "../../gpu/LightDatabase.js";
 import {reflExactTransportSeedWgsl} from "../../shaders/sssr/refl_hit_light.js";
@@ -1243,7 +1243,7 @@ export class HybridReflectionsRuntime {
         const u=(binding:number,dynamic=false):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"uniform",hasDynamicOffset:dynamic}});
         const st=(binding:number,write=false):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:write?"storage":"read-only-storage"}});
         const tex=(binding:number,sampleType:GPUTextureSampleType):GPUBindGroupLayoutEntry=>({binding,visibility,texture:{sampleType}});
-        const g0=this.device.createBindGroupLayout({entries:[u(0),u(1),u(2,true),st(3),st(4),st(5),tex(6,"unfilterable-float"),tex(7,"uint"),tex(8,"depth"),tex(9,"uint"),st(10,true),st(11,true),st(12,true),tex(13,"uint"),st(14),st(15),st(16),st(17)]});
+        const g0=this.device.createBindGroupLayout({entries:[u(0),u(1),u(2,true),st(3),st(4),st(5),tex(6,"unfilterable-float"),tex(7,"uint"),tex(8,"depth"),tex(9,"uint"),st(10,true),st(11,true),st(12,true),tex(13,"uint"),st(14),st(15),st(16),st(17),st(18)]});
         const layout=this.device.createPipelineLayout({label,bindGroupLayouts:[g0]});
         const module=this.device.createShaderModule({label,code:reflExactTransportSeedWgsl(true)});
         this.rrSpawnSeedPending=PipelineCompilationQueue.forDevice(this.device).run(()=>this.device.createComputePipelineAsync({label,layout,compute:{module,entryPoint:"main"}}),label,PipelineCompilationPriority.Normal).then(p=>{this.rrSpawnSeed=p;return p;});
@@ -1646,40 +1646,144 @@ export class HybridReflectionsRuntime {
   /** Call from existing publication-ready preflight before encoding a full
    * View; previous snapshot is used ONLY for owner preparation, not for
    * physical current-frame ray consumption. */
-  reserveSharedTransport(world:WorldSceneQuerySnapshot,owner:SecondaryTransport,width:number,height:number,
-    resolution:ScreenSpaceReflectionsSettings["reflectionResolution"],medium:boolean,requiresLocal:boolean,diagnostic=false,signalCapture=false):"ready"|"pending"|"unsupported" {
-    const materials=world.fullMaterials?.materials,query=world.query;
-    if(!materials||!query||!world.ready||!world.epochsConsistent||!materials.secondaryExact)return "pending";
-    const profile=[width,height,resolution,materials.hasSourceHeight,materials.secondaryExtended,materials.secondaryDielectric,medium,requiresLocal,query.hasWindGeometry,query.hasMissingSubtrees,query.hasAlphaTestedGeometry,diagnostic,signalCapture].join("/");
-    if(profile!==this.reservedSharedProfile){this.reservedSharedProfile=profile;this.reservedSharedSize=REFL_HITLIGHT_CHUNK_SIZE;}
-    const plan=(size:number)=>planSssrCapacity(width,height,this.device.limits,this.memory,diagnostic,1,signalCapture,resolution,materials.hasSourceHeight,true,materials.secondaryExtended,true,size);
-    let base:SssrCapacity;try{base=plan(REFL_HITLIGHT_CHUNK_SIZE);}catch(e){if(e instanceof RangeError)return "unsupported";throw e;}
+  reserveSharedTransport(
+    world: WorldSceneQuerySnapshot,
+    owner: SecondaryTransport,
+    width: number,
+    height: number,
+    resolution: ScreenSpaceReflectionsSettings["reflectionResolution"],
+    medium: boolean,
+    requiresLocal: boolean,
+    diagnostic = false,
+    signalCapture = false
+  ): SecondaryAdmissionStatus {
+    const materials = world.fullMaterials?.materials;
+    const query = world.query;
+    if (!materials || !query || !world.ready || !world.epochsConsistent || !materials.secondaryExact) {
+      return "pending-dependency";
+    }
+    const profile = [
+      width,
+      height,
+      resolution,
+      materials.hasSourceHeight,
+      materials.secondaryExtended,
+      materials.secondaryDielectric,
+      medium,
+      requiresLocal,
+      query.hasWindGeometry,
+      query.hasMissingSubtrees,
+      query.hasAlphaTestedGeometry,
+      diagnostic,
+      signalCapture
+    ].join("/");
+    if (profile !== this.reservedSharedProfile) {
+      this.reservedSharedProfile = profile;
+      this.reservedSharedSize = REFL_HITLIGHT_CHUNK_SIZE;
+    }
+    const plan = (size: number) =>
+      planSssrCapacity(
+        width,
+        height,
+        this.device.limits,
+        this.memory,
+        diagnostic,
+        1,
+        signalCapture,
+        resolution,
+        materials.hasSourceHeight,
+        true,
+        materials.secondaryExtended,
+        true,
+        size
+      );
+    let base: SssrCapacity;
+    try {
+      base = plan(REFL_HITLIGHT_CHUNK_SIZE);
+    } catch (e) {
+      if (e instanceof RangeError) {
+        return "unsupported-capability";
+      }
+      throw e;
+    }
     // Do not reserve an empty larger chunk when the actual frame's entire
     // possible ray domain fits fewer chunks. The final partial chunk only
     // needs its actual admitted ray count, not padding up to the stride.
-    const max=Math.min(reflectionSharedChunkSize(materials.hitCapacity),Math.max(1,Math.ceil(base.rayQueueCapacity/REFL_HITLIGHT_CHUNK_SIZE))*REFL_HITLIGHT_CHUNK_SIZE);
-    for(let size=Math.min(max,this.reservedSharedSize>REFL_HITLIGHT_CHUNK_SIZE?this.reservedSharedSize:max);size>=REFL_HITLIGHT_CHUNK_SIZE;size-=REFL_HITLIGHT_CHUNK_SIZE){
-      let c:SssrCapacity;try{c=plan(size);}catch(e){if(e instanceof RangeError)continue;throw e;}
-      const active=this.active,debug=(diagnostic?4*c.workPixels:0)+(signalCapture?8*c.workPixels:0);
-      const same=active?.capacity.width===c.width&&active.capacity.height===c.height&&active.capacity.rate===c.rate&&active.capacity.traceMode===c.traceMode&&active.capacity.sourceHeight===c.sourceHeight&&active.capacity.secondaryExtended===c.secondaryExtended&&active.capacity.sharedTransport&&active.capacity.hitLightChunkSize===size;
-      const charge=same?0:c.activeBytes-SSSR_NOISE_BYTES;
-      if(SSSR_NOISE_BYTES+(active?.charge??0)+charge+debug+this.retiredBytes>this.memory.ownerMaxBytes||
-        !owner.canAdmitReflectionViewBytes(charge,Boolean(active)&&!same))continue;
-      const oldCount=Math.min(c.rayQueueCapacity,98304),newCount=Math.min(c.rayQueueCapacity,size);
+    const max = Math.min(
+      reflectionSharedChunkSize(materials.hitCapacity),
+      Math.max(1, Math.ceil(base.rayQueueCapacity / REFL_HITLIGHT_CHUNK_SIZE)) * REFL_HITLIGHT_CHUNK_SIZE
+    );
+    let sawBudgetWait = false;
+    const startSize = Math.min(
+      max,
+      this.reservedSharedSize > REFL_HITLIGHT_CHUNK_SIZE ? this.reservedSharedSize : max
+    );
+    for (let size = startSize; size >= REFL_HITLIGHT_CHUNK_SIZE; size -= REFL_HITLIGHT_CHUNK_SIZE) {
+      let c: SssrCapacity;
+      try {
+        c = plan(size);
+      } catch (e) {
+        if (e instanceof RangeError) {
+          continue;
+        }
+        throw e;
+      }
+      const active = this.active;
+      const debug = (diagnostic ? 4 * c.workPixels : 0) + (signalCapture ? 8 * c.workPixels : 0);
+      const same =
+        active?.capacity.width === c.width &&
+        active.capacity.height === c.height &&
+        active.capacity.rate === c.rate &&
+        active.capacity.traceMode === c.traceMode &&
+        active.capacity.sourceHeight === c.sourceHeight &&
+        active.capacity.secondaryExtended === c.secondaryExtended &&
+        active.capacity.sharedTransport &&
+        active.capacity.hitLightChunkSize === size;
+      const charge = same ? 0 : c.activeBytes - SSSR_NOISE_BYTES;
+      const ownerExceedsNow = SSSR_NOISE_BYTES + (active?.charge ?? 0) + charge + debug + this.retiredBytes > this.memory.ownerMaxBytes;
+      const ownerFitsAfterRetire = SSSR_NOISE_BYTES + (active?.charge ?? 0) + charge + debug <= this.memory.ownerMaxBytes;
+      if (ownerExceedsNow) {
+        if (ownerFitsAfterRetire && this.retiredBytes > 0) {
+          sawBudgetWait = true;
+        }
+        continue;
+      }
+      if (!owner.canAdmitReflectionViewBytes(charge, Boolean(active) && !same)) {
+        sawBudgetWait = true;
+        continue;
+      }
+      const oldCount = Math.min(c.rayQueueCapacity, 98304);
+      const newCount = Math.min(c.rayQueueCapacity, size);
       // Before the shared-primary alias, Reflection owned full first-hit
       // context and exact Native sidecar. Keep the actual reused denoise/
       // miss storage in both quotes. No unmeasured physical headroom assumed.
-      const queueBytes=c.rayQueueCapacity*REFL_RAY_ENTRY_BYTES;
-      const recovered=Math.max(queueBytes,oldCount*(materials.hasSourceHeight?2*GI_SCENE_HIT_BYTES:GI_SCENE_HIT_BYTES+4))+
-        oldCount*materials.secondaryRecordBytes-Math.max(queueBytes,newCount*16);
-      if(!owner.canAdmitReflectionIsoGrowth(world,materials,medium,requiresLocal,oldCount,newCount,recovered))continue;
-      const result=owner.reserveReflectionChunk(world,materials,medium,requiresLocal,newCount,charge);
-      if(result==="unsupported")continue;
+      const queueBytes = c.rayQueueCapacity * REFL_RAY_ENTRY_BYTES;
+      const recovered =
+        Math.max(queueBytes, oldCount * (materials.hasSourceHeight ? 2 * GI_SCENE_HIT_BYTES : GI_SCENE_HIT_BYTES + 4)) +
+        oldCount * materials.secondaryRecordBytes -
+        Math.max(queueBytes, newCount * 16);
+      if (!owner.canAdmitReflectionIsoGrowth(world, materials, medium, requiresLocal, oldCount, newCount, recovered)) {
+        continue;
+      }
+      const result = owner.reserveReflectionChunk(world, materials, medium, requiresLocal, newCount, charge);
+      if (result === "unsupported-capability") {
+        continue;
+      }
+      if (result === "pending-budget") {
+        sawBudgetWait = true;
+        continue;
+      }
+      if (result === "invalid") {
+        return "invalid";
+      }
       // Pending preparation is not an admitted current scratch size. Keep
       // the last ready reservation until all actual owners have settled.
-      if(result==="ready")this.reservedSharedSize=size;return result;
+      if (result === "ready") {
+        this.reservedSharedSize = size;
+      }
+      return result;
     }
-    return "unsupported";
+    return sawBudgetWait ? "pending-budget" : "unsupported-capability";
   }
   get reservedReflectionChunkSize():number{return this.reservedSharedSize;}
   private admittedSharedChunk(input:HybridReflectionsFrameInput):number {
@@ -2075,7 +2179,7 @@ export class HybridReflectionsRuntime {
       floats.set(matrices[m]!, 24 + m * 16);
     }
     if(set.capacity.secondaryExact){
-      const lease=(input.worldQuery?.leaseSerial??0)>>>0;
+      const lease=((input.secondaryTransport?.worldQuery.epochs?.leaseSerial??input.worldQuery?.leaseSerial??0)>>>0);
       const size=pending.sharedChunkSize??REFL_HITLIGHT_CHUNK_SIZE;
       if(set.chunkLeaseSerial!==lease||set.chunkPublishedSize!==size){
         const words=set.capacity.chunkUniformStride/4,chunkData=new Uint32Array(set.capacity.ordinaryChunks*words);
@@ -2736,13 +2840,24 @@ export class HybridReflectionsRuntime {
 
     if(route.cwbvh&&sharedTransport){
       const cmd=pending.command!,context=input.secondaryTransport!,scratch=sharedPrimary!;
+      const leaseSerial=(context.worldQuery.epochs?.leaseSerial??0)>>>0;
+      const mediumBoundsBinding=certifiedSpawn
+        ? context.owner.ensureMediumBounds(cmd,context.mediumBounds,leaseSerial,shadowQuery!)
+        : null;
       const chunkUniformBinding={buffer:set.chunkUniforms,offset:0,size:16};
       const rrSeedG0=rrCurrentSeed?this.groups.create(this.device,{layout:rrCurrentSeed.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:set.uniform}},{binding:1,resource:{buffer:set.args}},{binding:2,resource:chunkUniformBinding},
         {binding:3,resource:{buffer:set.rawAndAux}},{binding:4,resource:{buffer:set.rayAndMissBuf}},{binding:5,resource:{buffer:set.secondaryBase}},
         {binding:6,resource:this.view(input.gbufRt1)},{binding:7,resource:this.view(input.gbufRt2)},{binding:8,resource:this.view(input.depth)},
         {binding:9,resource:reflectionLobes},{binding:10,resource:{buffer:set.rrPrimaryRays!}},{binding:11,resource:{buffer:scratch.primaryOrigins}},{binding:12,resource:{buffer:scratch.legacy}},
-        ...(certifiedSpawn?[{binding:13,resource:this.view(input.primaryVisibilityKey!)},{binding:14,resource:{buffer:input.primaryDescriptorHeap!}},{binding:15,resource:{buffer:shadowQuery!.physicalOrdinalBuffer}},{binding:16,resource:{buffer:input.sourceInstances!}},{binding:17,resource:{buffer:spawnRows!}}]:[])
+        ...(certifiedSpawn?[
+          {binding:13,resource:this.view(input.primaryVisibilityKey!)},
+          {binding:14,resource:{buffer:input.primaryDescriptorHeap!}},
+          {binding:15,resource:{buffer:shadowQuery!.physicalOrdinalBuffer}},
+          {binding:16,resource:{buffer:input.sourceInstances!}},
+          {binding:17,resource:{buffer:spawnRows!}},
+          {binding:18,resource:mediumBoundsBinding?{buffer:mediumBoundsBinding.buffer,size:mediumBoundsBinding.size}:{buffer:scratch.zeroOrigins,size:16}}
+        ]:[])
       ]}):null;
       const rrSnapshotGroup=this.rrSnapshot?this.groups.create(this.device,{layout:this.rrSnapshot.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:scratch.hits,size:actualChunkCap*GI_SCENE_HIT_BYTES}},

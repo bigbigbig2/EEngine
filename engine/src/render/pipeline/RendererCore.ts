@@ -5358,7 +5358,7 @@ export class Renderer {
           const hasSources=scene.lights.elements.length>0||secondaryDirectEnvironmentDemand(pe.source,pe.solarEnabled,pe.sunIrradiance);
           const reservation=state.reflection.reserveSharedTransport(previousOptical,state.secondaryTransport,
             state.width,state.height,adaptiveReflRes,requestedFog,hasSources,diagnostic,signalCapture);
-          if(reservation==="pending"){
+          if(reservation==="pending-dependency"){
             const tasks=state.secondaryTransport.reflectionReservationTasks(previousOptical,requestedFog,hasSources);
             const q=previousOptical.query,m=previousOptical.fullMaterials?.materials;
             this._lastPublicationGate=Object.freeze({kind:tasks.length?"reflection-reservation-task":"reflection-current-publication-needed",pendingTasks:tasks.length,previousReady:previousOptical.ready,previousCommandClosed:previousOptical.command.closed,previousEpochsConsistent:previousOptical.epochsConsistent,previousLease:previousOptical.epochs.leaseSerial,queryValid:q?.valid??false,standaloneReady:q?.standaloneTraceReady??false,solidSpawnReady:q?.solidSpawnTraceReady??false,materialValid:m?.valid??false,materialExact:m?.secondaryExact??false,dielectric:m?.secondaryDielectric??false,requiresLocal:hasSources,medium:requestedFog,sharedCapacity:state.secondaryTransport.capacity,reservedChunk:state.reflection.reservedReflectionChunkSize});
@@ -5373,9 +5373,10 @@ export class Renderer {
             // current frame preparation/encoding independently denies any
             // unavailable exact optical source and retains pending demand.
           }
-          if(reservation==="unsupported"&&state.reflection.reservedReflectionChunkSize>24576){
-            // No fake complete frame with a knowingly unavailable admitted
-            // shared workset: wait for real device budget/owner retirement.
+          if(reservation==="pending-budget"){
+            // Recoverable VRAM/retiring budget exhaustion: wait for real GPU
+            // fence completion and owner retirement rather than spinning on
+            // permanent capability limits or publishing a knowingly partial chunk.
             state.activeFallbackHotToggles=null;
             this._lastFrameDeferral="gpu-completion";
             return false;

@@ -22,6 +22,39 @@ import { SecondaryMediumSegment } from "./SecondaryMediumSegment.js";
 import { GI_SECONDARY_MEDIUM_BYTES } from "../../shaders/gi/gi_secondary_medium.js";
 import { giForwardPathBytes,GI_FORWARD_MATERIAL_CLEAR_WGSL,giForwardShadeWgsl } from "../../shaders/gi/gi_forward_incident.js";
 import { giForwardSecondaryDirectWgsl,giForwardSecondarySeedWgsl,GI_FORWARD_SECONDARY_TAIL_WGSL,giSecondaryMediumInitWgsl } from "../../shaders/gi/gi_forward_secondary.js";
+import {
+  SECONDARY_SAMPLE_QUALIFICATION,
+  SECONDARY_TASK_STATE,
+  admissionStatusToTaskState,
+  evaluateResourceQuoteGroup,
+  verifySecondaryRequestClosure,
+  type ResourceQuoteEvaluation,
+  type ResourceQuoteGroupInput,
+  type ResourceQuoteItem,
+  type SecondaryAdmissionDecision,
+  type SecondaryAdmissionStatus,
+  type SecondaryRequestClosureCheck,
+  type SecondaryRequestClosureCounts,
+  type SecondarySampleQualification,
+  type SecondaryTaskState
+} from "./SecondaryTransportContract.js";
+
+export {
+  SECONDARY_SAMPLE_QUALIFICATION,
+  SECONDARY_TASK_STATE,
+  admissionStatusToTaskState,
+  evaluateResourceQuoteGroup,
+  verifySecondaryRequestClosure,
+  type ResourceQuoteEvaluation,
+  type ResourceQuoteGroupInput,
+  type ResourceQuoteItem,
+  type SecondaryAdmissionDecision,
+  type SecondaryAdmissionStatus,
+  type SecondaryRequestClosureCheck,
+  type SecondaryRequestClosureCounts,
+  type SecondarySampleQualification,
+  type SecondaryTaskState
+};
 
 /** One private physical outgoing-radiance product shared by actual Forward
  * receivers and current Reflection world hits. Caller consumes output before
@@ -98,6 +131,7 @@ export interface SecondaryTransportEncoding {
   readonly paths:GPUBuffer|null;
   readonly encoded:boolean;
   readonly reason:string|null;
+  readonly taskState:SecondaryTaskState;
   readonly clearMode?:"actual-count"|"admitted-capacity";
   readonly admittedCount?:number;
   readonly serviceWaves?:number;
@@ -280,8 +314,10 @@ export class SecondaryTransport {
    return this.bindGroups.create(this.graphics.device,{layout,entries:descriptor.entries});
  }
  private boundsOwner:MediumBoundsOwner|null=null;private boundsPublication:BoundsPublication|null=null;
+ private pendingBoundsReceipt:{commandId:number;allocations:number;uploads:number}|null=null;
  gateActualCountClear=true;
  private continuationSerial=0;
+ lastAdmissionDecision:SecondaryAdmissionDecision|null=null;
  lastCommandReceipt:{commandId:number;mode:"actual-count"|"admitted-capacity";chunks:number;admittedCount:number;serviceWaves:number;encodedServiceWaves:number;resumedWaves?:number;actualCompactWork:"gpu-indirect-unread";boundsAllocations:number;boundsUploads:number;boundsSource?:Readonly<{complete:boolean;boxes:number;boundaryComplete:boolean|null;boundaryBoxes:number;source:SecondaryMediumBounds["source"]}>}|null=null;
  constructor(private readonly graphics:GraphicsContext){}
  get capacity():number{return this.owner?.capacity??0;}
@@ -326,45 +362,168 @@ export class SecondaryTransport {
  }
 
  /** Bound all prospective actual owners before any one allocation; old
-  * incompatible owners remain charged until their real fence. No guessed
-  * device model, no global budget substitution when host has no budget. */
- reserveReflectionChunk(world:WorldSceneQuerySnapshot,materials:GiSceneMaterials,medium:boolean,requiresLocal:boolean,wanted:number,viewBytes:number):"ready"|"pending"|"unsupported" {
-   const q=world.query;
-   if(this.closed||!q||!q.valid||!world.ready||!world.epochsConsistent||!materials.valid||
-      world.fullMaterials?.materials!==materials||!materials.secondaryExact)return "pending";
-   if(this.reservationQuery!==q){this.reservationQuery=q;this.reservationQueryTask=null;this.reservationQueryFailure=null;}
-   if(this.reservationQueryFailure!==null)throw this.reservationQueryFailure;
-   if(!q.standaloneTraceReady||(materials.secondaryDielectric&&!q.solidSpawnTraceReady)){
-     if(!q.standaloneTraceSupported)return "unsupported";
-     if(!this.reservationQueryTask){const task=Promise.all([q.ensureStandaloneTrace(),...(materials.secondaryDielectric?[q.ensureSolidSpawnTrace()]:[])]).then(()=>undefined);this.reservationQueryTask=task;
-       void task.then(()=>{if(this.reservationQueryTask===task){this.reservationQueryTask=null;if(!q.standaloneTraceReady||(materials.secondaryDielectric&&!q.solidSpawnTraceReady))this.reservationQueryFailure=new Error("actual shared standalone query preparation unavailable");}},error=>{if(this.reservationQueryTask===task){this.reservationQueryTask=null;this.reservationQueryFailure=error;}});}
-     return "pending";
+  * incompatible owners remain charged until their real fence. Permanent device
+  * capability/limit violations are separated from temporary VRAM budget waits. */
+ reserveReflectionChunk(
+   world: WorldSceneQuerySnapshot,
+   materials: GiSceneMaterials,
+   medium: boolean,
+   requiresLocal: boolean,
+   wanted: number,
+   viewBytes: number
+ ): SecondaryAdmissionStatus {
+   const recordDecision = (
+     status: SecondaryAdmissionStatus,
+     reason: string | null,
+     quote: ResourceQuoteEvaluation | null = null
+   ): SecondaryAdmissionStatus => {
+     this.lastAdmissionDecision = Object.freeze({
+       status,
+       taskState: admissionStatusToTaskState(status),
+       reason,
+       quote
+     });
+     return status;
+   };
+   const q = world.query;
+   if (
+     this.closed ||
+     !q ||
+     !q.valid ||
+     !world.ready ||
+     !world.epochsConsistent ||
+     !materials.valid ||
+     world.fullMaterials?.materials !== materials ||
+     !materials.secondaryExact
+   ) {
+     return recordDecision("pending-dependency", "current exact secondary world/material publication unavailable");
    }
-   const limits=this.graphics.device.limits,record=materials.secondaryRecordBytes,dielectric=materials.secondaryDielectric;
-   const largest=Math.max(1.5*GI_SCENE_HIT_BYTES,record,giForwardPathBytes(dielectric,medium),64);
-   if(wanted<1||wanted>materials.hitCapacity||wanted*largest>Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize)||giSourceHeightHitBytes(wanted)>Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize)||
-      wanted>limits.maxComputeWorkgroupsPerDimension*32)return "unsupported";
-   const own=this.owner,primaryFits=own?.valid&&own.capacity>=wanted&&own.recordBytes===record&&own.dielectric===dielectric&&own.medium===medium;
-   const local=this.localStates.get(dielectric),localFits=local?.capacity!==undefined&&local.capacity>=wanted&&local.key===giDynamicLocalProfileKey(giDynamicLocalProfile(q));
-   const primaryBytes = primaryFits ? 0 : sharedBytes(wanted, record, dielectric, medium);
-   const localBytes = !requiresLocal || localFits ? 0 : GiDynamicLocalShadow.allocationBytes(this.graphics.device, wanted);
-   const alphaBytes=requiresLocal&&q.hasAlphaTestedGeometry?world.owner.reflectionAlphaReservationBytes(world,wanted):0;
-   if(alphaBytes===Infinity)return "unsupported";
-   const g=this.graphics.vram_governor;
-   const available = g.transportAvailableBytes;
-   if (!Number.isSafeInteger(viewBytes) || viewBytes < 0 ||
-       primaryBytes + localBytes + alphaBytes + viewBytes + this.auxiliaryBytes(medium) > available) return "unsupported";
-   const primary=this.reservePrimary(wanted,false,record,dielectric,medium);
-   const direct=requiresLocal?this.prepareLocal(q,wanted,dielectric):null;
-   const alphaReady=!requiresLocal||!q.hasAlphaTestedGeometry||world.owner.reserveReflectionAlpha(world,wanted);
-   if(!primary||(requiresLocal&&!direct)||!alphaReady){
-     if(this.failure!==null)throw this.failure;
-     if(!this.owner?.valid||this.owner.capacity<wanted||
-       (requiresLocal&&(this.localStates.get(dielectric)?.capacity??0)<wanted)||
-       (!alphaReady&&!world.owner.reflectionAlphaPreparation))return "unsupported";
-     return "pending";
+   if (this.reservationQuery !== q) {
+     this.reservationQuery = q;
+     this.reservationQueryTask = null;
+     this.reservationQueryFailure = null;
    }
-   return "ready";
+   if (this.reservationQueryFailure !== null) {
+     throw this.reservationQueryFailure;
+   }
+   if (!q.standaloneTraceReady || (materials.secondaryDielectric && !q.solidSpawnTraceReady)) {
+     if (!q.standaloneTraceSupported) {
+       return recordDecision("unsupported-capability", "standalone exact trace profile unsupported on current query");
+     }
+     if (!this.reservationQueryTask) {
+       const task = Promise.all([
+         q.ensureStandaloneTrace(),
+         ...(materials.secondaryDielectric ? [q.ensureSolidSpawnTrace()] : [])
+       ]).then(() => undefined);
+       this.reservationQueryTask = task;
+       void task.then(
+         () => {
+           if (this.reservationQueryTask === task) {
+             this.reservationQueryTask = null;
+             if (!q.standaloneTraceReady || (materials.secondaryDielectric && !q.solidSpawnTraceReady)) {
+               this.reservationQueryFailure = new Error("actual shared standalone query preparation unavailable");
+             }
+           }
+         },
+         error => {
+           if (this.reservationQueryTask === task) {
+             this.reservationQueryTask = null;
+             this.reservationQueryFailure = error;
+           }
+         }
+       );
+     }
+     return recordDecision("pending-dependency", "standalone or solid-spawn trace pipelines compiling");
+   }
+   if (!Number.isSafeInteger(wanted) || wanted < 1 || !Number.isSafeInteger(viewBytes) || viewBytes < 0) {
+     return recordDecision("invalid", "invalid reflection chunk count or view byte quote");
+   }
+   const limits = this.graphics.device.limits;
+   const record = materials.secondaryRecordBytes;
+   const dielectric = materials.secondaryDielectric;
+   const maxBinding = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
+   const largest = Math.max(1.5 * GI_SCENE_HIT_BYTES, record, giForwardPathBytes(dielectric, medium), 64);
+   let deviceLimitViolation: string | null = null;
+   if (
+     wanted > materials.hitCapacity ||
+     wanted * largest > maxBinding ||
+     giSourceHeightHitBytes(wanted) > maxBinding ||
+     wanted > limits.maxComputeWorkgroupsPerDimension * 32
+   ) {
+     deviceLimitViolation = "requested reflection chunk exceeds negotiated device or material capacity limits";
+   }
+   const own = this.owner;
+   const primaryFits =
+     own?.valid &&
+     own.capacity >= wanted &&
+     own.recordBytes === record &&
+     own.dielectric === dielectric &&
+     own.medium === medium;
+   const local = this.localStates.get(dielectric);
+   const localFits =
+     local?.capacity !== undefined &&
+     local.capacity >= wanted &&
+     local.key === giDynamicLocalProfileKey(giDynamicLocalProfile(q));
+   const primaryRequired = primaryFits ? 0 : sharedBytes(wanted, record, dielectric, medium);
+   const localRequired = !requiresLocal || localFits ? 0 : GiDynamicLocalShadow.allocationBytes(this.graphics.device, wanted);
+   const alphaBytes = requiresLocal && q.hasAlphaTestedGeometry
+     ? world.owner.reflectionAlphaReservationBytes(world, wanted)
+     : 0;
+   if (alphaBytes === Infinity) {
+     deviceLimitViolation ??= "inline alpha reservation exceeds permanent capacity limits";
+   }
+   const quote = evaluateResourceQuoteGroup(this.graphics.vram_governor.transportHeadroomSnapshot(), {
+     items: [
+       {
+         ownerKey: "secondary-primary",
+         bytes: primaryRequired,
+         overlappingIncumbentBytes: !primaryFits && own?.valid ? own.byteLength : 0
+       },
+       {
+         ownerKey: "secondary-local",
+         bytes: localRequired,
+         overlappingIncumbentBytes: requiresLocal && !localFits && local?.task.ready ? local.task.ready.byteLength : 0
+       },
+       {
+         ownerKey: "secondary-alpha",
+         bytes: Number.isFinite(alphaBytes) ? alphaBytes : 0
+       },
+       {
+         ownerKey: "reflection-view",
+         bytes: viewBytes
+       },
+       {
+         ownerKey: "secondary-aux",
+         bytes: this.auxiliaryBytes(medium)
+       }
+     ],
+     deviceLimitViolation
+   });
+   if (quote.status !== "ready") {
+     return recordDecision(quote.status, quote.reason, quote);
+   }
+   const primary = this.reservePrimary(wanted, false, record, dielectric, medium);
+   const direct = requiresLocal ? this.prepareLocal(q, wanted, dielectric) : null;
+   const alphaReady = !requiresLocal || !q.hasAlphaTestedGeometry || world.owner.reserveReflectionAlpha(world, wanted);
+   if (!primary || (requiresLocal && !direct) || !alphaReady) {
+     if (this.failure !== null) {
+       throw this.failure;
+     }
+     if (
+       !this.owner?.valid ||
+       this.owner.capacity < wanted ||
+       (requiresLocal && (this.localStates.get(dielectric)?.capacity ?? 0) < wanted) ||
+       (!alphaReady && !world.owner.reflectionAlphaPreparation)
+     ) {
+       return recordDecision(
+         "pending-budget",
+         "owner allocation deferred while overlapping transport headroom settles",
+         quote
+       );
+     }
+     return recordDecision("pending-dependency", "asynchronous secondary transport owners compiling", quote);
+   }
+   return recordDecision("ready", null, quote);
  }
  /** Exact source GI uses the same admitted full current demand envelope as
   * optical chunks. The private independent primary bytes are charged together
@@ -507,6 +666,41 @@ export class SecondaryTransport {
    const {task}=this.currentProfile(command,input);
    return {ready:task.ready!==null,promise:task.promise,failure:task.failure};
  }
+ /** Ensure the shared per-command solid medium bounds buffer is published so
+  * certified reflection spawn and secondary medium init share one upload. */
+ ensureMediumBounds(
+   command: GPUCommandContext,
+   source: SecondaryMediumBounds | undefined,
+   lease: number,
+   query?: GiSceneQuery
+ ): Readonly<{ buffer: GPUBuffer; size: number }> | null {
+   if (this.closed || command.closed) {
+     return null;
+   }
+   const published = this.publishBounds(command, source, lease, query);
+   if (!published) {
+     return null;
+   }
+   if (published.allocated || published.uploaded) {
+     if (this.pendingBoundsReceipt?.commandId === command.id) {
+       this.pendingBoundsReceipt.allocations += Number(published.allocated);
+       this.pendingBoundsReceipt.uploads += Number(published.uploaded);
+     } else {
+       this.pendingBoundsReceipt = {
+         commandId: command.id,
+         allocations: Number(published.allocated),
+         uploads: Number(published.uploaded)
+       };
+       command.onAborted.addOne(() => {
+         if (this.pendingBoundsReceipt?.commandId === command.id) {
+           this.pendingBoundsReceipt = null;
+         }
+       });
+     }
+   }
+   return Object.freeze({ buffer: published.buffer, size: published.size });
+ }
+
  private publishBounds(command:GPUCommandContext,source:SecondaryMediumBounds|undefined,lease:number,query?:GiSceneQuery):BoundsPublication|null{
    const previous=this.boundsPublication;
    if(previous?.command===command&&previous.lease===lease&&previous.source===source&&this.boundsOwner?.valid)return {...previous,allocated:false,uploaded:false};
@@ -539,27 +733,34 @@ export class SecondaryTransport {
  }
  encode(command:GPUCommandContext,input:SecondaryTransportInput,borrowed?:SecondaryTransportScratch):SecondaryTransportEncoding{
    const serial=++this.continuationSerial;
-   const pending=(reason:string,outgoing:GPUBuffer|null=null):SecondaryTransportEncoding=>({outgoing,paths:null,encoded:false,reason});
+   const pending=(reason:string,outgoing:GPUBuffer|null=null,taskState:SecondaryTaskState=SECONDARY_TASK_STATE.WAIT_DEPENDENCY):SecondaryTransportEncoding=>({outgoing,paths:null,encoded:false,reason,taskState});
    if (this.closed || command.closed || input.worldQuery.command !== command || !input.worldQuery.ready ||
        !input.worldQuery.epochsConsistent || input.worldQuery.query !== input.query || !input.query.valid ||
        input.worldQuery.fullMaterials?.materials !== input.materials || !input.materials.valid ||
-       !input.materials.secondaryExact || input.count < 1) return pending("current exact secondary source unavailable");
+       !input.materials.secondaryExact || input.count < 1) {
+     const state = this.closed || command.closed
+       ? SECONDARY_TASK_STATE.CANCELLED_STALE
+       : input.count < 1
+         ? SECONDARY_TASK_STATE.INVALID_INPUT
+         : SECONDARY_TASK_STATE.WAIT_DEPENDENCY;
+     return pending("current exact secondary source unavailable", null, state);
+   }
    if(!input.query.standaloneTraceReady){
      // Inline-only world publication is not enough for actual multi-hit
      // continuation. Request once for this exact lease; do not convert the
      // uncompiled/incompatible path into a miss or repeatedly compile it.
      if(!this.requestedStandalone.has(input.query)){this.requestedStandalone.add(input.query);void input.query.ensureStandaloneTrace().catch(()=>undefined);}
-     return pending("current standalone exact query pending");
+     return pending("current standalone exact query pending", null, SECONDARY_TASK_STATE.WAIT_DEPENDENCY);
    }
    if(this.bindingCommand!==command){this.bindGroups.clear();this.bindingCommand=command;
      const release=()=>{if(this.bindingCommand===command){this.bindingCommand=null;this.bindGroups.clear();}};command.onFinished.addOne(release);command.onAborted.addOne(release);}
    const medium=input.mediumEnabled===true||input.fog?.enabled===true;const dielectric=input.materials.secondaryDielectric;const recordBytes=input.materials.secondaryRecordBytes;
-   if(dielectric&&!input.query.solidSpawnTraceReady){void input.query.ensureSolidSpawnTrace().catch(()=>undefined);return pending("current exact solid boundary spawn query pending");}
+   if(dielectric&&!input.query.solidSpawnTraceReady){void input.query.ensureSolidSpawnTrace().catch(()=>undefined);return pending("current exact solid boundary spawn query pending", null, SECONDARY_TASK_STATE.WAIT_DEPENDENCY);}
    borrowed??=this.preparePrimary(command,input.count,false,recordBytes,dielectric,medium)??undefined;
-   if(!borrowed||borrowed.capacity<input.count||borrowed.recordBytes!==recordBytes||borrowed.dielectric!==dielectric||borrowed.medium!==medium)return pending("current secondary exact scratch pipeline pending");
+   if(!borrowed||borrowed.capacity<input.count||borrowed.recordBytes!==recordBytes||borrowed.dielectric!==dielectric||borrowed.medium!==medium)return pending("current secondary exact scratch pipeline pending", null, SECONDARY_TASK_STATE.WAIT_DEPENDENCY);
    const s=borrowed;
    if (this.auxiliaryBytes(medium) > this.graphics.vram_governor.transportAvailableBytes) {
-     return pending("secondary binding and medium parameters exceed admission");
+     return pending("secondary binding and medium parameters exceed admission", null, SECONDARY_TASK_STATE.WAIT_BUDGET);
    }
    const aux=this.aux??(this.aux=new AuxiliaryOwner(this.graphics));aux.observe(command);
    const {grid,cache,task}=this.currentProfile(command,input);
@@ -646,9 +847,19 @@ export class SecondaryTransport {
      const tail=command.beginComputePass({label:"Shared secondary actual compact padding"},400);tail.setPipeline(p.tail);tail.setBindGroup(0,this.bindingGroup(p.tail,0,{entries:[{binding:0,resource:{buffer:dstRays}},{binding:1,resource:{buffer:dstArgs,size:16}}]}));tail.dispatchWorkgroups(1);tail.end();
    };
    const receiptMode=(input.gateActualCountClear??this.gateActualCountClear)?"actual-count":"admitted-capacity";
-   const record=(waves:number)=>{const r=this.lastCommandReceipt;if(r?.commandId===command.id&&r.mode===receiptMode){r.chunks++;r.admittedCount+=input.count;r.serviceWaves+=waves;r.encodedServiceWaves+=waves;r.boundsAllocations+=Number(boundsReceipt?.allocated===true);r.boundsUploads+=Number(boundsReceipt?.uploaded===true);}else{this.lastCommandReceipt={commandId:command.id,mode:receiptMode,chunks:1,admittedCount:input.count,serviceWaves:waves,encodedServiceWaves:waves,actualCompactWork:"gpu-indirect-unread",boundsAllocations:Number(boundsReceipt?.allocated===true),boundsUploads:Number(boundsReceipt?.uploaded===true),...(input.mediumBounds?{boundsSource:{complete:input.mediumBounds.complete,boxes:input.mediumBounds.boxes.length,boundaryComplete:input.mediumBounds.boundary?.complete??null,boundaryBoxes:input.mediumBounds.boundary?.boxes.length??0,source:input.mediumBounds.source}}:{})};command.onAborted.addOne(()=>{if(this.lastCommandReceipt?.commandId===command.id)this.lastCommandReceipt=null;});}};
+   const record=(waves:number)=>{
+     const pendingBounds = this.pendingBoundsReceipt?.commandId === command.id ? this.pendingBoundsReceipt : null;
+     const allocDelta = Number(boundsReceipt?.allocated===true) + (pendingBounds?.allocations ?? 0);
+     const uploadDelta = Number(boundsReceipt?.uploaded===true) + (pendingBounds?.uploads ?? 0);
+     if (pendingBounds) {
+       this.pendingBoundsReceipt = null;
+     }
+     const r=this.lastCommandReceipt;
+     if(r?.commandId===command.id&&r.mode===receiptMode){r.chunks++;r.admittedCount+=input.count;r.serviceWaves+=waves;r.encodedServiceWaves+=waves;r.boundsAllocations+=allocDelta;r.boundsUploads+=uploadDelta;}
+     else{this.lastCommandReceipt={commandId:command.id,mode:receiptMode,chunks:1,admittedCount:input.count,serviceWaves:waves,encodedServiceWaves:waves,actualCompactWork:"gpu-indirect-unread",boundsAllocations:allocDelta,boundsUploads:uploadDelta,...(input.mediumBounds?{boundsSource:{complete:input.mediumBounds.complete,boxes:input.mediumBounds.boxes.length,boundaryComplete:input.mediumBounds.boundary?.complete??null,boundaryBoxes:input.mediumBounds.boundary?.boxes.length??0,source:input.mediumBounds.source}}:{})};command.onAborted.addOne(()=>{if(this.lastCommandReceipt?.commandId===command.id)this.lastCommandReceipt=null;});}
+   };
    const initial=sourcePass(input.primaryRays,input.primaryHits,input.primaryExactMaterials,input.primaryArgs,null);
-   if(!initial.ready){record(0);return {outgoing:s.outgoing,paths:s.paths,encoded:true,reason:"actual secondary source/medium pending"};}
+   if(!initial.ready){record(0);return {outgoing:s.outgoing,paths:s.paths,encoded:true,reason:"actual secondary source/medium pending",taskState:SECONDARY_TASK_STATE.WAIT_DEPENDENCY};}
    writeWave(flags|(Number(directDemand)<<2));
    const firstParity=input.primaryRays===s.rays[0]?1:0;
    seed(input.primaryRays,input.primaryHits,input.primaryExactMaterials,input.primaryArgs,null,firstParity,initial.result);
@@ -677,8 +888,17 @@ export class SecondaryTransport {
    // The same path buffer, compact map, actual queued rays, current source
    // lease, RGB throughput/local, RNG/depth and medium state stay live here.
    // Borrowed storage is valid solely until the current consumer shades it.
-   const snapshot=():SecondaryTransportEncoding=>({outgoing:s.outgoing,paths:s.paths,encoded:true,reason:blockedReason,clearMode:actualClear?"actual-count":"admitted-capacity",admittedCount:input.count,serviceWaves:encodedWaves,
-     ...(blockedReason===null?{survivorQueue:{rays:s.rays[frontierParity]!,map:s.maps[frontierParity]!,args:s.args[frontierParity]!},resumeCurrent}: {})});
+   const snapshot=():SecondaryTransportEncoding=>({
+     outgoing:s.outgoing,
+     paths:s.paths,
+     encoded:true,
+     reason:blockedReason,
+     taskState:blockedReason===null?SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION:SECONDARY_TASK_STATE.WAIT_DEPENDENCY,
+     clearMode:actualClear?"actual-count":"admitted-capacity",
+     admittedCount:input.count,
+     serviceWaves:encodedWaves,
+     ...(blockedReason===null?{survivorQueue:{rays:s.rays[frontierParity]!,map:s.maps[frontierParity]!,args:s.args[frontierParity]!},resumeCurrent}: {})
+   });
    const resumeCurrent=(additionalWaves:number):SecondaryTransportEncoding=>{
      if(this.closed||command.closed||this.continuationSerial!==serial||input.worldQuery.command!==command||blockedReason!==null)
        throw new Error("Shared current secondary frontier is no longer owned by this consumer");
@@ -689,6 +909,6 @@ export class SecondaryTransport {
    };
    service(waves);record(attemptedWaves);return snapshot();
  }
- retire():void{if(this.closed)return;this.closed=true;this.sourceExactFallback?.retire();this.sourceExactFallback=null;void this.owner?.retire();this.owner=null;void this.aux?.retire();this.aux=null;for(const local of this.localStates.values())void local.task.promise.then(v=>v.retire(),()=>undefined);this.localStates.clear();this.mediumOwner?.retire();this.mediumOwner=null;void this.boundsOwner?.retire();this.boundsOwner=null;this.boundsPublication=null;this.bindGroups.clear();this.bindingCommand=null;this.lastCommandReceipt=null;}
+ retire():void{if(this.closed)return;this.closed=true;this.sourceExactFallback?.retire();this.sourceExactFallback=null;void this.owner?.retire();this.owner=null;void this.aux?.retire();this.aux=null;for(const local of this.localStates.values())void local.task.promise.then(v=>v.retire(),()=>undefined);this.localStates.clear();this.mediumOwner?.retire();this.mediumOwner=null;void this.boundsOwner?.retire();this.boundsOwner=null;this.boundsPublication=null;this.pendingBoundsReceipt=null;this.bindGroups.clear();this.bindingCommand=null;this.lastCommandReceipt=null;this.lastAdmissionDecision=null;}
 }
 

@@ -90,4 +90,38 @@ fn gi_spawn_plane_relation(a:array<vec3f,3>,b:array<vec3f,3>)->u32{
  }
  return 2u;
 }
+fn gi_spawn_shares_vertex(a: array<vec3f, 3>, b: array<vec3f, 3>) -> bool {
+  for (var i = 0u; i < 3u; i++) {
+    for (var j = 0u; j < 3u; j++) {
+      if (gi_spawn_equal(a[i], b[j])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Excludes zero-distance watertight boundary ties at a shared manifold corner
+// or edge where a ray leaving the prior face inward re-hits an adjacent face
+// with entering orientation (or leaving outward re-hits with exiting
+// orientation). Opposite-parity crossings (such as an exact corner exit at
+// t = 0) are always preserved.
+fn gi_spawn_corner_same_parity(
+  previous: array<vec3f, 3>,
+  actual: array<vec3f, 3>,
+  rayDir: vec3f,
+  candFront: bool,
+  hitT: f32
+) -> bool {
+  if (!(hitT <= 1.0e-5) || !gi_spawn_shares_vertex(previous, actual)) {
+    return false;
+  }
+  let prevNormal = cross(previous[1] - previous[0], previous[2] - previous[0]);
+  let prevDot = dot(prevNormal, rayDir);
+  if (prevDot == 0.0) {
+    return false;
+  }
+  let prevEntered = prevDot < 0.0;
+  return prevEntered == candFront;
+}
 `;

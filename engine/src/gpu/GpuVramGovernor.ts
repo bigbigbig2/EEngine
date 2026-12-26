@@ -32,6 +32,18 @@ export interface GpuVramGovernorTargets {
   readonly evictColdGeometryPages?: (maxBytes: number, frameIndex: number) => number;
 }
 
+export interface GpuVramHeadroomSnapshot {
+  readonly budgetBytes: number | null;
+  readonly softWatermarkBytes: number | null;
+  readonly currentBytes: number;
+  readonly retiredBytes: number;
+  readonly pendingTransportBytes: number;
+  readonly availableBytes: number;
+  readonly recoverableCeilingBytes: number;
+  readonly normalTransientOverlapBytes: number;
+  readonly underPressure: boolean;
+}
+
 export interface GpuVramGovernorEvidence {
   readonly schemaVersion: 1;
   readonly budgetBytes: number | null;
@@ -93,6 +105,35 @@ export class GpuVramGovernor {
 
   get transportReservedBytes(): number {
     return this.pendingTransportBytes;
+  }
+
+  get currentRetiredBytes(): number {
+    return this.accounting.currentRetiredBytes;
+  }
+
+  /**
+   * Maximum prospective transport allocation window once active retirements,
+   * in-flight async reservations, and temporary pressure settle.
+   */
+  get transportRecoverableCeilingBytes(): number {
+    if (this.softWatermarkBytes === null) {
+      return this.normalTransientOverlapBytes;
+    }
+    return this.softWatermarkBytes;
+  }
+
+  transportHeadroomSnapshot(): GpuVramHeadroomSnapshot {
+    return Object.freeze({
+      budgetBytes: this.budgetBytes,
+      softWatermarkBytes: this.softWatermarkBytes,
+      currentBytes: this.accounting.totalBytes,
+      retiredBytes: this.accounting.currentRetiredBytes,
+      pendingTransportBytes: this.pendingTransportBytes,
+      availableBytes: this.transportAvailableBytes,
+      recoverableCeilingBytes: this.transportRecoverableCeilingBytes,
+      normalTransientOverlapBytes: this.normalTransientOverlapBytes,
+      underPressure: this.activePressure
+    });
   }
 
   /** Constructors allocate after asynchronous PSO creation. Hold the quote

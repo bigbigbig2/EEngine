@@ -9,7 +9,44 @@
 export const GI_DIELECTRIC_TRANSPORT_WGSL=/* wgsl */ `
 struct DielectricEval {value:vec3f,pdf:f32,valid:bool}
 struct DielectricDirection {direction:vec3f,weight:vec3f,pdf:f32,valid:bool,transmitted:bool,changesMedium:bool,delta:bool}
-fn dielectric_zero(l:vec3f,valid:bool)->DielectricDirection{return DielectricDirection(l,vec3f(0.0),0.0,valid,false,false,false);}
+fn dielectric_zero(l: vec3f, valid: bool) -> DielectricDirection {
+  return DielectricDirection(l, vec3f(0.0), 0.0, valid, false, false, false);
+}
+
+fn dielectric_index_matched(eta_i: f32, eta_t: f32) -> bool {
+  return abs(eta_i - eta_t) <= 1.0e-5 * max(eta_i, eta_t);
+}
+
+// Smooth vertex normals on curved/beveled glass can tilt past the view horizon
+// while the geometric face is genuinely incident (gv > 0, nv <= 0). Both eval
+// and sample apply this identical deterministic alignment so PDF and BSDF stay
+// consistent; non-grazing hits (nv > 0) are returned bit-for-bit unchanged.
+fn dielectric_align_normal(shading: vec3f, geometric: vec3f, viewDir: vec3f) -> vec3f {
+  let nv = dot(shading, viewDir);
+  if (nv > 0.0) {
+    return shading;
+  }
+  let gv = dot(geometric, viewDir);
+  if (!(gv > 0.0) || dot(shading, geometric) < 0.0) {
+    return geometric;
+  }
+  let minCos = min(gv, 0.001);
+  let denom = gv - nv;
+  if (!(denom > 0.0)) {
+    return geometric;
+  }
+  let blend = clamp((minCos - nv) / denom, 0.0, 1.0);
+  let blended = shading * (1.0 - blend) + geometric * blend;
+  let len2 = dot(blended, blended);
+  if (!(len2 > 1.0e-6)) {
+    return geometric;
+  }
+  let aligned = blended * inverseSqrt(len2);
+  if (dot(aligned, viewDir) > 0.0 && dot(aligned, geometric) > 0.0) {
+    return aligned;
+  }
+  return geometric;
+}
 fn dielectric_fresnel_exact(cos_i:f32,eta_i:f32,eta_t:f32)->f32 {
   let ci=clamp(abs(cos_i),0.0,1.0);let eta=eta_i/eta_t;
   let sin_t2=eta*eta*max(0.0,1.0-ci*ci);
@@ -62,14 +99,24 @@ fn dielectric_thin_G(alpha:f32,nv:f32,nl:f32,vh:f32,lh:f32)->f32{
   return dielectric_thin_G1(alpha,vh,nv)*dielectric_thin_G1(alpha,lh,nl);
 }
 fn dielectric_base_eval(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:SurfaceGeometry,l:vec3f,eta_i:f32,eta_t:f32,entering:bool,thin:bool)->DielectricEval{
-  let kind=bitcast<u32>(base.glossy.w);let n=geom.shading_normal;let v=geom.view_direction;
-  let nv=dot(n,v);let nl=dot(n,l);let gv=dot(geom.geometric_normal,v);let gl=dot(geom.geometric_normal,l);
-  if !(nv>0.0&&gv>0.0&&eta_i>0.0&&eta_t>0.0)||tail.normal.y>0.0{return DielectricEval(vec3f(0.0),0.0,false);}
+  let kind=bitcast<u32>(base.glossy.w);
+  let v=geom.view_direction;
+  let gv=dot(geom.geometric_normal,v);
+  let gl=dot(geom.geometric_normal,l);
+  if !(gv>0.0&&eta_i>0.0&&eta_t>0.0)||tail.normal.y>0.0{return DielectricEval(vec3f(0.0),0.0,false);}
+  let n=dielectric_align_normal(geom.shading_normal,geom.geometric_normal,v);
+  let geomEff=SurfaceGeometry(n,geom.geometric_normal,geom.position,v);
+  let nv=dot(n,v);
+  let nl=dot(n,l);
+  if !(nv>0.0){return DielectricEval(vec3f(0.0),0.0,false);}
   let pd=dielectric_proposals(base,tail);let same=gl>0.0&&nl>0.0;
-  let diffuse=select(vec3f(0.0),dielectric_diffuse(base,geom,l),same);
+  let diffuse=select(vec3f(0.0),dielectric_diffuse(base,geomEff,l),same);
   let pdfD=select(0.0,nl*RECIPROCAL_PI,same);
   if kind==7u{return DielectricEval(diffuse,pd*pdfD,true);} // only continuous diffuse at delta
   if kind!=6u{return DielectricEval(vec3f(0.0),0.0,false);}
+  if (!thin && dielectric_index_matched(eta_i, eta_t)) {
+    return DielectricEval(diffuse, pd * pdfD, true);
+  }
   let a=base.normal.w*base.normal.w;
   if !(a>0.0){return DielectricEval(vec3f(0.0),0.0,false);}
   let eta=eta_t/eta_i;let trans=tail.diffuse.w;
@@ -117,18 +164,32 @@ fn dielectric_base_eval(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:S
   return DielectricEval(value,pdf,fgi_rgb_valid(value)&&pdf>=0.0&&pdf<=3.402823466e38);
 }
 fn dielectric_base_sample(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:SurfaceGeometry,eta_i:f32,eta_t:f32,seed:u32,entering:bool,thin:bool)->DielectricDirection{
-  let kind=bitcast<u32>(base.glossy.w);let n=geom.shading_normal;let v=geom.view_direction;
-  let nv=dot(n,v);let gv=dot(geom.geometric_normal,v);let trans=tail.diffuse.w;
-  if !(nv>0.0&&gv>0.0&&eta_i>0.0&&eta_t>0.0&&trans>=0.0&&trans<=1.0&&(kind==6u||kind==7u))||tail.normal.y>0.0{return dielectric_zero(vec3f(0.0),false);}
+  let kind=bitcast<u32>(base.glossy.w);
+  let v=geom.view_direction;
+  let gv=dot(geom.geometric_normal,v);
+  let trans=tail.diffuse.w;
+  if !(gv>0.0&&eta_i>0.0&&eta_t>0.0&&trans>=0.0&&trans<=1.0&&(kind==6u||kind==7u))||tail.normal.y>0.0{return dielectric_zero(vec3f(0.0),false);}
+  let n=dielectric_align_normal(geom.shading_normal,geom.geometric_normal,v);
+  let geomEff=SurfaceGeometry(n,geom.geometric_normal,geom.position,v);
+  let nv=dot(n,v);
+  if !(nv>0.0){return dielectric_zero(vec3f(0.0),false);}
   let pd=dielectric_proposals(base,tail);let chooseDiffuse=fgi_rand(seed)<pd;
   let u=fgi_rand(seed^0x91f63a17u);let phi=6.283185307179586*fgi_rand(seed^0xac759e83u);
   if chooseDiffuse{
     let r=sqrt(u);let l=normalize(fgi_basis(n)*vec3f(r*cos(phi),r*sin(phi),sqrt(1.0-u)));
-    let eval=dielectric_base_eval(base,tail,geom,l,eta_i,eta_t,entering,thin);
+    let eval=dielectric_base_eval(base,tail,geomEff,l,eta_i,eta_t,entering,thin);
     if dot(l,geom.geometric_normal)<=0.0{return dielectric_zero(l,true);}
     if !eval.valid||!(eval.pdf>0.0){return dielectric_zero(l,false);}
     let weight=eval.value/eval.pdf;
     return DielectricDirection(l,weight,eval.pdf,fgi_rgb_valid(weight),false,false,false);
+  }
+  if (!thin && dielectric_index_matched(eta_i, eta_t)) {
+    let pdf = 1.0 - pd;
+    if (!(trans > 0.0) || !(pdf > 0.0)) {
+      return dielectric_zero(-v, true);
+    }
+    let weight = dielectric_tint(tail, entering, false) * (trans / pdf);
+    return DielectricDirection(-v, weight, pdf, fgi_rgb_valid(weight), true, true, true);
   }
   let delta=kind==7u;
   var h=n;
@@ -156,7 +217,7 @@ fn dielectric_base_sample(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom
     let weight=value/pdf;
     return DielectricDirection(l,weight,pdf,fgi_rgb_valid(weight),!reflectBranch,!reflectBranch&&!thin,true);
   }
-  let eval=dielectric_base_eval(base,tail,geom,l,eta_i,eta_t,entering,thin);
+  let eval=dielectric_base_eval(base,tail,geomEff,l,eta_i,eta_t,entering,thin);
   if !eval.valid||!(eval.pdf>0.0){return dielectric_zero(l,false);}
   let weight=eval.value/eval.pdf;
   return DielectricDirection(l,weight,eval.pdf,fgi_rgb_valid(weight),!reflectBranch,!reflectBranch&&!thin,false);
@@ -165,13 +226,15 @@ fn dielectric_base_sample(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom
 // weights the base (including thin transmission and emission) by one minus
 // the declared Schlick macro-normal layer weight. The top BRDF uses GGX.
 // This follows the documented source closure, not a full layered medium.
-fn dielectric_coat_weight(tail:GiSecondaryMaterial,v:vec3f)->f32 {
-  let x=1.0-clamp(dot(tail.glossy.xyz,v),0.0,1.0);
+fn dielectric_coat_weight(tail:GiSecondaryMaterial,geom:SurfaceGeometry)->f32 {
+  let n=dielectric_align_normal(tail.glossy.xyz,geom.geometric_normal,geom.view_direction);
+  let x=1.0-clamp(dot(n,geom.view_direction),0.0,1.0);
   let f=0.04+0.96*x*x*x*x*x;
   return tail.glossy.w*f;
 }
 fn dielectric_coat_eval(tail:GiSecondaryMaterial,geom:SurfaceGeometry,l:vec3f)->DielectricEval{
-  let n=tail.glossy.xyz;let v=geom.view_direction;
+  let v=geom.view_direction;
+  let n=dielectric_align_normal(tail.glossy.xyz,geom.geometric_normal,v);
   let nv=dot(n,v);let nl=dot(n,l);
   if !(nv>0.0){return DielectricEval(vec3f(0.0),0.0,false);}
   if !(nl>0.0&&dot(geom.geometric_normal,l)>0.0){return DielectricEval(vec3f(0.0),0.0,true);}
@@ -191,7 +254,7 @@ fn dielectric_eval(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:Surfac
   if !thin||bitcast<u32>(base.glossy.w)!=6u||!b.valid{return DielectricEval(vec3f(0.0),0.0,false);}
   let c=dielectric_coat_eval(tail,geom,l);
   if !c.valid{return DielectricEval(vec3f(0.0),0.0,false);}
-  let w=dielectric_coat_weight(tail,geom.view_direction);
+  let w=dielectric_coat_weight(tail,geom);
   // Positive coat and base each retain support; use the actual declared
   // layer mixing weight as proposal probability with a representable floor
   // only for proposal support, never for physical contribution.
@@ -203,11 +266,13 @@ fn dielectric_eval(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:Surfac
 fn dielectric_sample(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:SurfaceGeometry,eta_i:f32,eta_t:f32,seed:u32,entering:bool,thin:bool)->DielectricDirection{
   if tail.glossy.w==0.0{return dielectric_base_sample(base,tail,geom,eta_i,eta_t,seed,entering,thin);}
   if !thin||bitcast<u32>(base.glossy.w)!=6u{return dielectric_zero(vec3f(0.0),false);}
-  let w=dielectric_coat_weight(tail,geom.view_direction);
+  let w=dielectric_coat_weight(tail,geom);
   let pc=clamp(w,0.0625,0.9375);
   var l=vec3f(0.0);
   if fgi_rand(seed^0x72d19fa3u)<pc{
-    let n=tail.glossy.xyz;let v=geom.view_direction;let a=tail.emission.w*tail.emission.w;
+    let v=geom.view_direction;
+    let n=dielectric_align_normal(tail.glossy.xyz,geom.geometric_normal,v);
+    let a=tail.emission.w*tail.emission.w;
     let u=fgi_rand(seed^0xe8a54d71u);let phi=6.283185307179586*fgi_rand(seed^0x13e2c5b7u);
     // Tangent radius form retains true small-angle GGX support.
     let r=a*sqrt(u/max(1.0-u,1.0e-20));

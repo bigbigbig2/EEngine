@@ -104,8 +104,13 @@ fn solid_inside(p:vec3f,boxIndex:u32,h:vec4u,lid:u32)->GiPathMedium{
    let after=rfr_trace_with_alpha_candidate(p,d,0.0,tmax,4u,ord,false,false,false,lid,exit.key);
    if after.status==RFR_QUERY_UNRESOLVED||after.status==RFR_QUERY_ALPHA{return unknown;}
    if after.status!=RFR_QUERY_MISS{continue;}
-   var state=gi_medium_vacuum(wave.z);state.header.x=1u;
-   state.boundaries[0]=GiMediumBoundary(id,optics);return state;
+   var state = gi_medium_vacuum(wave.z);
+   state.header.x = 1u;
+   state.boundaries[0] = GiMediumBoundary(
+     gi_medium_volume_identity(id.x, GI_MEDIUM_DEFAULT_VOLUME_ID, id.z, id.w),
+     optics
+   );
+   return state;
   }
   return unknown;
  }
@@ -130,41 +135,76 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
  }
  // Multiple overlapping ambiguous sources require an ordered actual stack;
  // no per-source AABB or guessed relative-medium order is accepted here.
- // Roundoff guard for coordinate reconstruction, plus enough world length
- // to keep the shader's 5e-5 near clamp strictly outside every boundary.
- let magnitude=max(max(abs(p),abs(lo)),abs(hi));
- let margin=max(vec3f(0.00025),magnitude*vec3f(0.00000095367431640625));
- var tried=0u;
- var witnessAxis=3u;
- for(var k=0u;k<6u;k++){
-   var face=6u;var best=1.0e20;
-   for(var j=0u;j<6u;j++){
-     if (tried&(1u<<j))!=0u{continue;}
-     let axis=j>>1u;let cost=select(p[axis]-lo[axis],hi[axis]-p[axis],(j&1u)!=0u);
-     if cost<best{best=cost;face=j;}
+ // Scale-relative roundoff guard plus minimal clearance over rfr_trace's 5e-5
+ // near clamp so near-glass opaque points (> 30 um clear) are not falsely cut.
+ let magnitude = max(max(abs(p), abs(lo)), abs(hi));
+ let scaleGuard = magnitude * vec3f(0.00000095367431640625);
+ let startPad = max(vec3f(0.0001), scaleGuard * 2.0);
+ let witnessPost = max(vec3f(0.00002), scaleGuard);
+ let orthoHalf = max(vec3f(0.00008), scaleGuard * 2.0 + vec3f(0.00005));
+ let orthoPost = max(vec3f(0.00003), scaleGuard);
+ var tried = 0u;
+ var witnessAxis = 3u;
+ for (var k = 0u; k < 6u; k++) {
+   var face = 6u;
+   var best = 1.0e20;
+   for (var j = 0u; j < 6u; j++) {
+     if ((tried & (1u << j)) != 0u) {
+       continue;
+     }
+     let axis = j >> 1u;
+     let cost = select(p[axis] - lo[axis], hi[axis] - p[axis], (j & 1u) != 0u);
+     if (cost < best) {
+       best = cost;
+       face = j;
+     }
    }
-   if face>=6u{return;}tried|=1u<<face;
-   let axis=face>>1u;let high=(face&1u)!=0u;
-   var d=vec3f(0);d[axis]=select(1.0,-1.0,high);
-   var start=p;start[axis]=select(lo[axis]-margin[axis],hi[axis]+margin[axis],high);
-   if !(select(start[axis]<lo[axis],start[axis]>hi[axis],high)){return;}
-   let dist=abs(p[axis]-start[axis])+margin[axis];
-   let status=exterior_status(start,d,dist,lid);
-   if status==RFR_QUERY_MISS{witnessAxis=axis;break;}
-   if status!=RFR_QUERY_HIT{return;}
+   if (face >= 6u) {
+     return;
+   }
+   tried |= 1u << face;
+   let axis = face >> 1u;
+   let high = (face & 1u) != 0u;
+   var d = vec3f(0.0);
+   d[axis] = select(1.0, -1.0, high);
+   var start = p;
+   start[axis] = select(lo[axis] - startPad[axis], hi[axis] + startPad[axis], high);
+   if (!select(start[axis] < lo[axis], start[axis] > hi[axis], high)) {
+     return;
+   }
+   let dist = abs(p[axis] - start[axis]) + witnessPost[axis];
+   let status = exterior_status(start, d, dist, lid);
+   if (status == RFR_QUERY_MISS) {
+     witnessAxis = axis;
+     break;
+   }
+   if (status != RFR_QUERY_HIT) {
+     return;
+   }
  }
- if witnessAxis>=3u{return;}
+ if (witnessAxis >= 3u) {
+   return;
+ }
  // A ray tangent to an open or closed boundary is not a point-membership
- // witness. The exterior ray certifies its axis; the other two short
- // orthogonal intervals guard any actual nondegenerate triangle at p.
- for(var axis=0u;axis<3u;axis++){
-   if axis==witnessAxis{continue;}
-   var d=vec3f(0);d[axis]=1.0;
-   var start=p;start[axis]-=margin[axis]*2.0;
-   let end=p[axis]+margin[axis]*2.0;
-   if !(start[axis]<p[axis]&&end>p[axis]){return;}
-   if exterior_status(start,d,end-start[axis]+margin[axis],lid)!=RFR_QUERY_MISS{return;}
+ // witness. The exterior ray certifies its axis; the two orthogonal micro-spans
+ // straddle p across [p - (orthoHalf - 5e-5), p + orthoPost] to guard any
+ // nondegenerate triangle containing p without probing into adjacent panels.
+ for (var axis = 0u; axis < 3u; axis++) {
+   if (axis == witnessAxis) {
+     continue;
+   }
+   var d = vec3f(0.0);
+   d[axis] = 1.0;
+   var start = p;
+   start[axis] -= orthoHalf[axis];
+   let end = p[axis] + orthoPost[axis];
+   if (!(start[axis] < p[axis] && end > p[axis])) {
+     return;
+   }
+   if (exterior_status(start, d, end - start[axis], lid) != RFR_QUERY_MISS) {
+     return;
+   }
  }
- paths[i].medium=gi_medium_vacuum(wave.z);
+ paths[i].medium = gi_medium_vacuum(wave.z);
 }
 `;}

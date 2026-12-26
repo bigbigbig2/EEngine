@@ -169,7 +169,48 @@ ${GPU_INSTANCE_RECORD_WGSL}
 @group(0) @binding(15) var<storage,read> ordinals:array<u32>;
 @group(0) @binding(16) var<storage,read> source_instances:array<EEngineInstanceRecord>;
 @group(0) @binding(17) var<storage,read> spawn_rows:array<vec4u>;
+@group(0) @binding(18) var<storage,read> medium_bounds:array<vec4f>;
 fn spawn_key_less(a:vec3u,b:vec3u)->bool{return a.x<b.x||(a.x==b.x&&(a.y<b.y||(a.y==b.y&&a.z<b.z)));}
+fn opaque_spawn_outside_solid_bounds(
+  world_origin: vec3f,
+  offset_origin: vec3f,
+  direction: vec3f,
+  t_near: f32,
+  lease: u32
+) -> bool {
+  if (arrayLength(&medium_bounds) < 1u) {
+    return false;
+  }
+  if (!all(abs(world_origin) <= vec3f(1.0e18)) || !all(abs(offset_origin) <= vec3f(1.0e18))) {
+    return false;
+  }
+  let header = bitcast<vec4u>(medium_bounds[0]);
+  if (header.y != 1u || header.z != lease || header.x > (arrayLength(&medium_bounds) - 1u) / 2u) {
+    return false;
+  }
+  let near_end = offset_origin + direction * t_near;
+  let raw_min = min(world_origin, min(offset_origin, near_end));
+  let raw_max = max(world_origin, max(offset_origin, near_end));
+  let scale = max(abs(raw_min), abs(raw_max));
+  let pad = max(vec3f(0.0001), scale * vec3f(0.00000095367431640625));
+  let seg_min = raw_min - pad;
+  let seg_max = raw_max + pad;
+  for (var j = 0u; j < header.x; j++) {
+    let box_min = medium_bounds[1u + 2u * j].xyz;
+    let box_max = medium_bounds[2u + 2u * j].xyz;
+    if (
+      !all(box_min <= box_max) ||
+      !all(abs(box_min) < vec3f(1.0e18)) ||
+      !all(abs(box_max) < vec3f(1.0e18))
+    ) {
+      return false;
+    }
+    if (all(seg_max >= box_min) && all(seg_min <= box_max)) {
+      return false;
+    }
+  }
+  return true;
+}
 fn certified_reflection_spawn(pixel:vec2u)->vec4u{
  let key=view_geometry_key_decode(textureLoad(winner_key,vec2i(pixel),0).xy);
  if !key.valid||key.instance_slot>=arrayLength(&source_instances)||key.instance_slot>=arrayLength(&ordinals)||arrayLength(&descriptors)<4u||key.descriptor_slot>=descriptors[0]{return vec4u(0xffffffffu);}
@@ -219,11 +260,26 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
   }
   let pixelAngle=abs(frame.inv_projection[1][1])*(2.0/max(f32(frame.dimensions.y),1.0));
   let ggx=0.5*surf.alpha;let cone=sqrt(pixelAngle*pixelAngle+ggx*ggx);
-  ${certifiedSpawn?`var rules=certified_reflection_spawn(chosen_pixel);
-  if rules.x==0xffffffffu{return;} // actual unqualified receiver remains pending
-  rules.z=bitcast<u32>(cone);
-  primary_origins[local_i]=vec4f(world_origin,1.0);
-  secondary_rays[local_i]=GiSceneRay(vec4f(world_origin,0.0),vec4f(direction,512.0),rules);`:`
+  ${certifiedSpawn?`var rules = certified_reflection_spawn(chosen_pixel);
+  if (rules.x == 0xffffffffu) {
+    // Coarser VG LOD or non-VG opaque receivers outside all certified solid
+    // dielectric AABBs cannot cross or skip a solid interface along the offset
+    // + near segment, so standard offset spawn is physically sound.
+    let offset_origin = world_origin + surf.geometric * bias;
+    if (!opaque_spawn_outside_solid_bounds(world_origin, offset_origin, direction, 0.005, chunk.info.w)) {
+      return;
+    }
+    primary_origins[local_i] = vec4f(world_origin, 1.0);
+    secondary_rays[local_i] = GiSceneRay(
+      vec4f(offset_origin, 0.005),
+      vec4f(direction, 512.0),
+      vec4u(4u, 11u, bitcast<u32>(cone), 0u)
+    );
+    return;
+  }
+  rules.z = bitcast<u32>(cone);
+  primary_origins[local_i] = vec4f(world_origin, 1.0);
+  secondary_rays[local_i] = GiSceneRay(vec4f(world_origin, 0.0), vec4f(direction, 512.0), rules);`:`
   primary_origins[local_i]=vec4f(world_origin,1.0);
   secondary_rays[local_i]=GiSceneRay(vec4f(world_origin+surf.geometric*bias,0.005),vec4f(direction,512.0),vec4u(4u,11u,bitcast<u32>(cone),0u));`}
 }

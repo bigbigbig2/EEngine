@@ -891,7 +891,11 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
        }}`:""}
        let relation=gi_spawn_plane_relation(previous.points,actual);
        if relation==2u{gi_record_unres(lid,hit.t,GI_QUERY_UNSUPPORTED);spawnExcluded=true;}
-       else{spawnExcluded=relation==1u;}
+       else if relation==1u{spawnExcluded=true;}
+       else{
+         let spawnDir=${withWpo ? "select(localDirection, gi_rays[rayIdx].directionFar.xyz, leafWpo)" : "localDirection"};
+         spawnExcluded=gi_spawn_corner_same_parity(previous.points,actual,spawnDir,hit.front,hit.t);
+       }
      }
    }
  }
@@ -1003,7 +1007,11 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
        ${withWpo?`if leafWpo{let vert=grpBase+meshlet.vertex_byte_offset;let color=(format.mask&32u)!=0u;for(var k=0u;k<3u;k++){let c=indices[k];actual[k]=world_wpo_vertex(actual[k],world_wpo_raw_normal(vert,meshlet,format,c),world_wpo_raw_color(vert,meshlet,format,c),color,wpoInstance);}}`:""}
        let relation=gi_spawn_plane_relation(previous.points,actual);
        if relation==2u{gi_record_unres(lid,hit.t,GI_QUERY_UNSUPPORTED);spawnExcluded=true;}
-       else{spawnExcluded=relation==1u;}
+       else if relation==1u{spawnExcluded=true;}
+       else{
+         let spawnDir=${withWpo ? "select(localDirection, gi_rays[rayIdx].directionFar.xyz, leafWpo)" : "localDirection"};
+         spawnExcluded=gi_spawn_corner_same_parity(previous.points,actual,spawnDir,hit.front,hit.t);
+       }
      }
    }
  }

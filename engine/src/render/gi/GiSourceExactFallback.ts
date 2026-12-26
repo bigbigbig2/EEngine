@@ -77,7 +77,7 @@ export class GiSourceExactFallback {
    if(context.materials.secondaryDielectric&&!context.query.solidSpawnTraceReady)void context.query.ensureSolidSpawnTrace().catch(()=>undefined);
    if(context.materials.hasSourceHeight&&!context.query.sourceHeightContextReady)void context.query.prepareSourceHeightContext().catch(()=>undefined);
    const wanted=transport.affordableGiSourceCapacity(context.worldQuery,context.materials,medium,requiresLocal,domain.capacity,adapterBytes);
-   const admitted=wanted>0?transport.reserveReflectionChunk(context.worldQuery,context.materials,medium,requiresLocal,wanted,adapterBytes(wanted)):"unsupported";
+   const admitted=wanted>0?transport.reserveReflectionChunk(context.worldQuery,context.materials,medium,requiresLocal,wanted,adapterBytes(wanted)):"unsupported-capability";
    const scratch=admitted==="ready"&&(!context.materials.hasSourceHeight||context.query.sourceHeightContextReady)?transport.preparePrimary(command,wanted,false,context.materials.secondaryRecordBytes,context.materials.secondaryDielectric,medium):null;
    let capacity=Math.min(wanted,scratch?.capacity??0);
    if(!this.owner?.valid||this.owner.capacity<Math.max(1,capacity)||(captureSourceReceipts&&this.owner.counters.size<144)){
