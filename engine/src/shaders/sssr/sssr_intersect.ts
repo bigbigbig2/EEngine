@@ -1385,11 +1385,13 @@ fn main(
           atomicAdd(&wg_miss_hist[bin64], 1u);
           queued_world = true;
         }
-      } else if (has_sdf&&!requires_independent_hit) {
-        let back_idx = atomicAdd(&counts[2], 1u);
-        if (back_idx < cap && (cap - 1u - back_idx) < arrayLength(&hit_work_unsorted)) {
-          hit_work_unsorted[cap - 1u - back_idx] = entry;
-          queued_world = true;
+      } else if (has_sdf) {
+        if (!requires_independent_hit) {
+          let back_idx = atomicAdd(&counts[2], 1u);
+          if (back_idx < cap && (cap - 1u - back_idx) < arrayLength(&hit_work_unsorted)) {
+            hit_work_unsorted[cap - 1u - back_idx] = entry;
+            queued_world = true;
+          }
         }
       }
       if (!queued_world&&(requires_independent_hit||(frame.work.w&2048u)!=0u)) {shaded_inline=true;medium_pending=true;out_conf=0.0;}
