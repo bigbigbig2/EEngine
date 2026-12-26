@@ -52,13 +52,8 @@ BASELINE 正式裁决原件见 `baseline-boundary-user-decision.json`。
 - 实测现役等价路径GPU整帧约84/154ms，距12.4ms挑战目标仍远；G准出仅证明几何/可见性产品的原C/P/X。真实材质/光源/白炉、反射/GI/介质等Transport义务仍独立，不将本次准出冒充现代AAA整机目标。
 - 最终真实准出索引：`.local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json`；先前未证索引与原件保留。实际测试渲染树隔离重建SHA完全吻合，最终默认仅启用已测路径并限定实际证明域；最终构建/治理通过，GPU锁释放、实际暂存空、未提交或推送。独立own overlay可与原冻结owner patch分开恢复。
 
-## TRANSPORT 当前实际进度（仍未准出）
+## TRANSPORT 当前进度（v1.3 CMU 重构启动，仍未准出）
 
-Slice A/B/C 通过当前定向门和资源/资格收据，Slice D 定向 oracle 已通过。自然 Classroom 仍有约 1,600 个反射未决，介质栈 transition 是当前主要 blocker，T-P1 未测。详细中间证据见 `.local/validation/transport-v2-A-20261226/slice-progress.json`。
-入口：`npm run core:status`、`npm run core:plan -- TRANSPORT`、`npm run core:check`。
-
-## TRANSPORT v2 开工前重规划
-
-用户已明确启动 [Transport v2](core-reset/transport-replan-v2.md)，从 Slice A 资源准入与当前帧资格开始，按内部依赖连续推进到第三阶段正式准出。当前入口为 `npm run core:plan -- TRANSPORT`。
-
-当前施工记录保存在 `.local/validation/transport-v2-A-20261226/slice-progress.json`。Slice A 已取得三帧 current C 和 2 GiB 诊断准入，Slice B 的直接光/材质/AO 定向合同通过，Slice C 的局部光格、动态恢复、闭腔与开放白炉控制通过，Slice D 的反射/Alpha/Glass/Fog/Transparency 定向控制通过。自然 Classroom 仍有约 1,600 个反射未决，主要拒绝原件归因到介质栈 transition，T-P1 尚未测量。当前仍是阶段施工中，未准出。
+- 2026-12-26 用户正式批准按 [v1.3 设计书](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) §16.1.2 统一施工时序（保留原有 C/P/X、物理门槛、公共 ABI、阶段 DAG 及历史红门），废除逐切片混合链整机验收与 30 分钟强制回退，改为完整因果迁移单元（CMU）连续施工、源闭合切换后集中验收；详则已同步至 [Transport v2](core-reset/transport-replan-v2.md)。
+- 历史 Slice A/B/C/D 定位证据保留在 `.local/validation/transport-v2-A-20261226/slice-progress.json`（Slice A 2 GiB 准入、B/C/D 定向控制通过；Classroom `reflectionPending` 1,614 与 Atrium `HEAD=acdcce4f8` 实测 `medium segment invalid` 8,754 / `opticalPending` 1,587 / `glassPending` 169 为当前真实 blocker；`t-proof` 未实现、T-P1 未测）。
+- W-BOOT 治理统一已完成（`core:check` / `check:docs` PASS），W0 基线/Cost Card 与 `T-CMU1` 边界/进展记于 `.local/validation/core-reset-v13-w0-2026-12-26/`。`T-CMU1` 核心源码（任务/样本状态分离与前瞻性资源报价、体标识去材质槽耦合与嵌套/角点奇偶排除、粗糙/折射率匹配/掠射法线介质闭环、30µm 外部见证与粗 LOD 反射安全生成）已完成首轮闭合（VERIFIED_UNCOMMITTED；L0 15/15、156/156 着色器及定向 L1 GPU 实机 PASS），待续接 `T-CMU2`/`T-CMU3` 后进入 `T-FINAL` 集中验收。入口：`npm run core:status`、`npm run core:plan -- TRANSPORT`、`npm run core:check`。

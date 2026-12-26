@@ -16,138 +16,95 @@ verifies:
     - engine/src/render/reflections/HybridReflectionsRuntime.ts
 ---
 
-# EEngine Transport v2 开工前设计
+# EEngine Transport v2 执行与 CMU 施工规则
 
-> 这是第三阶段的执行设计。它保留 `plan.json` 中的 T-C1 到 T-C4、T-X1 到 T-X3 和 T-P1 作为正式准出合同，将施工改成一条垂直闭环路线。当前文档只完成设计和治理准备，不代表实现或验收通过。
+> 这是第三阶段（`TRANSPORT`）的现役施工执行细则。2026-12-26 已获用户正式批准按 `v1.3 §16.1.2` 完成一次性施工时序统一：完整保留 `plan.json` 中的 T-C1 到 T-C4、T-X1 到 T-X3、T-P1、原有物理门槛、资源安全前置与历史失败原件；废除“每个未完成切片强制通过完整自然验收、30 分钟回退半成品或用临时兼容桥维持混合链运行”的冲突条款，改为按完整因果迁移单元（CMU）连续施工、源闭合切换后再集中验收。本文件不代替正式产品验收。
 
 ## 1. 当前根因判断
 
-步骤三卡住的主因是阶段边界和施工顺序失配，当前源码仍有真实缺陷，但单靠继续补 shader 不能解决吞吐问题。
+步骤三卡住的主因包括两方面：既有源码的多 readiness / 身份 / 资源准入断层，以及旧的逐切片混合链验收流程放大了施工摩擦。
 
-- 当前阶段把材质、直接光、GI、反射、玻璃、介质、透明、整帧性能和四个自然场景放进同一轮施工。`plan.json` 同时登记四个物理合同、三个候选算法和二十多个验证入口，其中 `t-proof` 仍是 `FIXTURE_REQUIRED`。局部通过无法形成阶段产品。
-- 当前路径存在多个 readiness 和 owner 判断。`HybridReflectionsRuntime` 同时判断 shared profile、world、material、feedback、secondary scratch 和 route，`SecondaryTransport` 还分别管理 primary、local、alpha、medium 和 replacement。任何一处未就绪都会在自然场景才暴露，早期夹具无法证明完整 current C。
-- 资源准入仍晚于部分路径选择。`SecondaryTransport` 的若干容量计算在 `budgetBytes === null` 时使用无限可用空间，当前 `GpuVramGovernor` 也允许没有显式预算的路径继续增长。已有 Transport 现场收据出现约 1 GiB 级 owner/buffer 峰值并触发 host safety guard。
-- 可选优化先于正确性闭合进入源码。历史证据已经否决全局共享、全局续跳压紧和切向证书路线，1080p GI 精确 spill 约占 69–73%。继续维护这些路线会扩大 owner、ABI 和验证面积。
-- 生产路径仍保留多个 provisional fallback。问题登记中的 TR-011 到 TR-014 已经指出雾、玻璃、透明和有色介质可能用代理或补洞影响真实能量。没有统一 current C 之前，任何整帧性能数字都没有归因价值。
-- 原始收据生成速度已经超过汇总索引更新速度。不同 dirtyHash 的局部 PASS 被集中写入同一阶段，容易把不同源码快照拼成一个看似连续的进度。
+- 当前路径存在多个 readiness 和 owner 判断。`HybridReflectionsRuntime` 同时判断 shared profile、world、material、feedback、secondary scratch 和 route，`SecondaryTransport` 还分别管理 primary、local、alpha、medium 和 replacement。任何一处未就绪都会在自然场景暴露，早期夹具无法证明完整 current C。
+- 资源准入仍存在临时 headroom 不足误判为永久 `unsupported`、以及多 owner 未原子汇总预约的风险；`SecondaryTransport` 与 `GpuVramGovernor` 必须先做完整 prospective peak 与明确 `pending` / `unsupported` 分离。
+- 可选优化不能先于正确性闭合进入默认路径。历史证据已经否决全局共享、全局续跳压紧和切向证书路线，1080p GI 精确 spill 约占 69–73%；在完整产品 C 闭合前，dense exact 为首个参考实现，T-X 候选不提前主导施工。
+- 生产路径仍保留多个 provisional 估计（如 `unresolved_gap_sky`、焦散无需求/未完成资格缺失、自然反射/介质 transition 未决）。没有统一 current C 和合法最小正确参考（RenderRef `A1`）之前，旧 A0 整帧性能不能直接作为同品质 P 基准。
+- 原始收据与不同 `dirtyHash` 的局部 PASS 不能拼接成完整阶段准出；在受影响 producer→consumer 链尚未完成迁移时反复跑完整自然场景或回退半成品，既无决策价值，又会诱导临时兼容层。
 
-结论是先收敛物理产品边界，再推进优化。步骤三继续保留为一个完整产品和一次授权，内部施工按五个可独立判定的垂直 slice 顺序执行。
+结论：保留五个垂直物理域合同（Admission、Opaque Direct、Opaque GI、Secondary Optical、Natural Integration）和资源安全前置，但在施工时序上改用完整因果迁移单元（`T-CMU1` / `T-CMU2` / `T-CMU3` → `CUTOVER_READY` → `CANDIDATE_ACTIVE` smoke → `T-FINAL` 集中自然 C 与合法 `A1/B` P/X）。
 
 ## 2. 目标和硬边界
 
-目标保持产品合同不变。
+目标保持产品合同与原物理门槛不变。
 
 - 真实材质闭包、光源身份、方向入射、visibility、PDF、generation 和介质段必须一路传到最后消费者。
 - `known zero`、`positive`、`unknown`、`pending` 和 `unsupported` 必须由同一物理产品发布，任何状态都不能被另一个 owner 重新解释。
-- 资源先准入后创建。所有 prospective peak、旧代重叠、retiring 和 fallback 工作都计入同一设备账本。
+- 资源先准入后创建。所有 prospective peak、旧代重叠、retiring 和 fallback 工作都计入同一设备账本；资源安全前置不可延后到最终。
 - 高吞吐路径优先消除无效工作。dense exact 是 Transport 的首个参考实现，sparse、共享、压紧、缓存和特殊证书只在产品闭合后参加 T-X 判定。
-- 12.4 ms 继续作为最终挑战预算。任何 slice 都不能通过降低物理支持域、分辨率、材质闭包或动态响应来改善数字。
-- 普通生产路径保持单一。slice 期间允许显式 fixture profile 隔离未施工域，不能把隔离 profile 作为默认产品路线。
+- 12.4 ms 继续作为最终挑战预算。任何迁移单元都不能通过降低物理支持域、分辨率、材质闭包或动态响应来改善数字。
+- 普通生产路径保持单一。禁止为维持新旧混合状态而建立永久兼容 adapter、重复 owner 或复活已退役旧内部路线。
 
-## 3. 五个垂直 slice
+## 3. 五个物理域义务与 CMU 施工映射
 
-每个 slice 只有一个当前实现 owner。其他文件只能因 producer、ABI 或直接 consumer 的真实依赖被修改。一个 patch 只回答一个根因。一个 receipt 只绑定一个 source snapshot。
+实现按真实因果依赖边界（CMU）连续推进，不再因下游消费者尚未接通而阻止相关 producer/consumer 接口施工，也不要求未闭合的半成品通过完整自然场景验收；但下列五个域的全部物理义务和独立控制均完整保留，按依赖在源闭合后集中验证。
 
-### Slice A · Admission and Current Qualification
+### 域 A · Admission and Current Qualification（硬前置，不延后）
 
 范围集中在 `GpuVramGovernor`、`SecondaryTransport`、`GiSceneMaterials`、`WorldSceneQuery` 和当前 FrameProgram 接线。
 
-交付结果是一个可重复生成的 current C。它必须同时给出当前 world、material、query、epoch、source profile、capacity、pending 和 unknown 的真实状态。任何 owner 未就绪时返回可解释的 `pending` 或 `unsupported`。
+- 没有显式预算时，Transport 不能把可用容量当作无限，也不得将临时 headroom 不足或等待 retiring 误判为永久 `unsupported`。
+- 创建 primary、local、alpha、medium 和 replacement owner 之前计算完整 prospective peak 与组预约；旧 owner 在真实 fence 前继续计费。
+- 一个 frame 只能有一个 current material/optical profile；shared profile、world、epochs、material feedback 和 query owner 必须引用同一代产品。
+- readiness 失败必须在进入 expensive pass 前返回可解释的 `pending` 或 `unsupported`，不得先分配再由 host safety guard 中止。
+- 原“同一 source 连续三次 current C readiness 收据”若当前未受修改影响可直接复用（见 `.local/validation/transport-v2-A-20261226/slice-progress.json`）；修改准入链后在对应 CMU/切换点必要补证一次，不反复重跑。
 
-必须先解决以下问题。
-
-- 没有显式预算时，Transport 不能把可用容量当作无限。诊断 cap 必须由入口显式提供并写入 receipt，诊断 cap 不能改变物理质量。
-- 创建 primary、local、alpha、medium 和 replacement owner 之前计算完整 prospective peak。旧 owner 在真实 fence 前继续计费。
-- 一个 frame 只能有一个 current material/optical profile。shared profile、world、epochs、material feedback 和 query owner 必须引用同一代产品。
-- readiness 失败必须在进入 expensive pass 前返回。不得先分配再由 host safety guard 中止。
-
-Slice A 的退出条件如下。
-
-- 同一 source snapshot 连续三次产生可解释的 current C。
-- 没有 device loss、host safety abort 或无法归属的资源峰值。
-- `pending` 和 `unknown` 都有 producer、consumer、generation 和恢复路径。
-- 所有 shared route 的容量来自实际 admitted owner。
-- 现有旧代资源的退休和回收有真实 fence 记录。
-
-Slice A 失败时停止所有新物理路径，只修 admission 和 qualification。
-
-### Slice B · Opaque Surface and Direct Incident
+### 域 B · Opaque Surface and Direct Incident（纳入完整 Transport 因果链）
 
 范围集中在 `NativeSurface`、`LightDatabase`、`LocalLightWorkGenerator`、`OpaqueDeferredLightingPass` 和直接光 shader。
 
-fixture 只启用 opaque surface、sun、local light、authored source 和 direct visibility。GI、reflection、glass、fog/media 和 transparent GI 在 fixture profile 中关闭，生产默认不变。
-
-必须建立一条从真实 source 到最终 opaque pixel 的闭环。
-
 - 材质闭包独立携带 albedo、roughness、IOR、emission、height/derivative 和各 lobe 权重。
-- 光源携带稳定 identity、radiometry、方向、作用域、visibility 支持和实际 PDF。
-- blocked、clear、unshadowed 和 unsupported 的贡献保持物理区分。
-- AO 只能由一个已登记的 owner 消费。
-- 采样补偿与实际 proposal PDF 使用同一 source distribution。
+- 光源携带稳定 identity、radiometry、方向、作用域、visibility 支持和实际 PDF（含离散 PMF 与立体角换算）。
+- blocked、clear、unshadowed 和 unsupported 贡献保持物理区分；AO 唯一归属；NEE/BSDF/Emission/MIS 同一光路只计一次。
+- 最小判例与定向控制全部保留；若未改动其 producer/consumer 且已有有效收据可按影响分析复用，变更时先做 L0/定向 L1 风险检查，完整闭合后随 `T-FINAL` 复验。
 
-最小判例固定为黑 world、单个清晰局部光、同光源被遮挡、一个 authored rect、粗糙介质和镜面窄瓣。每次只改变一个物理输入。receipt 必须有 raw linear lobe、source identity、PDF、visibility、current C 和最终消费词数。
+### 域 C · Opaque GI Incident（纳入完整 Transport 因果链）
 
-Slice B 的退出条件是 direct source、closure、visibility 和 final consumer 在一个同命令链上闭合。没有这条闭环，不进入 Slice C。
+范围集中在 `GiSceneMaterials`、`GiSceneQuery`、`GiScreenProbes`、`GiSurfaceCache` 和 GI shader。首个实现保持 dense exact receiver 和有限精确 fallback。
 
-### Slice C · Opaque GI Incident
+- 真实黑、当前有支持的正入射、未知和 pending 分开发布；`unresolved_gap_sky` 等展示补洞与正式方向入射分离资格。
+- closed furnace、open furnace、wall plus geometry、黑 world 及动态恢复控制全部保留且不放松原 ±3% 均值 / 8% 尾部等物理门。
+- 超出 local light grid 的有限光源走精确支持路径；不要求在次级光学消费者尚未切换的混合链上单独反复跑全自然场景 B/C，同源自然 opaque + GI 在完整切换后集中验证。
 
-范围集中在 `GiSceneMaterials`、`GiSceneQuery`、`GiScreenProbes`、`GiSurfaceCache` 和 GI shader。首个实现选择 dense exact receiver 和有限精确 fallback。
+### 域 D · Secondary Optical Transport（`T-CMU1` / `T-CMU2` / `T-CMU3` 联合闭合）
 
-fixture 继续关闭 reflection、glass、fog/media 和 transparent GI，只验证 opaque GI 的当前入射。
+涵盖 D1（Reflection & Alpha）、D2（Glass & Medium）、D3（Transparent GI & OIT）的全部原有物理义务：
 
-必须完成以下物理判定。
+- **D1 Reflection & Alpha**：mirror、rough reflection、alpha continuation、source hit identity、continuation tail 归因与资源峰值约束。
+- **D2 Glass & Medium**：真实 volume/boundary 身份、初始介质占据、TIR、Beer-Lambert、RGB extinction、fog directional incident、ordered interfaces；厚度代理、中心可见性、固定 opacity 和 fallback color 不得冒充完成。
+- **D3 Transparent GI & OIT**：coplanar 片元、近远/反序、密集多层与容量溢出，保留完整 depth/primitive/RGB/alpha 语义及溢出未决。
+- 施工期按实际因果边界划分为 `T-CMU1`（真实介质/边界/路径样本与任务状态/资源准入）、`T-CMU2`（光学结果资格、GI provisional、焦散/玻璃/透明归属与诊断布局）、`T-CMU3`（估计器唯一计能、`t-proof` 与工具观测迁移）；若三者消费者语义相互依赖，作为联合闭包完成 `CUTOVER_READY` 后一次性本地切换，不在中间状态强行跑混合链整机验收。施工期仅对高风险数学/介质/ABI 假设执行具名 L0 与有判别力的最小 L1，完整 D1–D3 已登记定向义务在链闭合后集中复验。
 
-- 真实黑、当前有支持的正入射、未知和 pending 分开发布。
-- closed furnace、open furnace、wall plus geometry 和黑 world 控制使用独立真值。
-- 超出 local light grid 的有限光源仍能走精确支持路径，不因为没有 grid entry 变成黑。
-- 动态遮挡和局部灯变化撤销旧资格，恢复路径必须在当前 source generation 下闭合。
-- 任何 mean fill、camera-center proxy 或旧 history 不能作为 observed incident。
+### 域 E / `T-FINAL` · Natural Integration and Product Performance（集中正式验收）
 
-Slice C 的退出条件是至少一个代表性自然场景在同源 B/C 下完成 opaque direct plus GI current C，所有未决都有归因。精确 spill 只作为工作事实记录，不能用稀疏重建替代支持域。
+完整 Transport 候选达到 `CUTOVER_READY` → `CANDIDATE_ACTIVE` 且通过最小运行 smoke 后，集中执行本阶段正式 L2 验收：
 
-### Slice D · Secondary Optical Transport
+- 运行 Classroom、Barcelona、Bistro 和 Atelier Lumière 正式代表镜头（native 与 0.67 scaled，覆盖 steady、motion、stop、reverse、first exposure、light/material 编辑与 capacity boundary），补齐 `t-proof` 义务。
+- 先闭合 T-C1..T-C4 完整物理正确性与同源 Asset A/B/C 分解，再建立或复用合法同品质参考 RenderRef `A1`（将旧缺陷 `A0 → A1` 必要正确性新增成本单独记账），随后在同品质 `A1 vs B` 上执行 A/A 噪声校准与普通整帧串行 ABBA（T-P1）及 T-X1..T-X3。
+- 任何物理域回归单独记账，不得用其他模块收益掩盖，也不得因旧脚本内部开关失效而复活已废弃旧 owner。
 
-Slice D 分三次进入，每次只打开一个物理域。
+## 4. 统一 receipt 与分层验证口径
 
-#### D1 Reflection and Alpha
+- **L0（构建与合同）**：在每个连贯实现批次完成后执行，含 typecheck、`verifyTestBuild`（仅在过期时重建）、具名 `node tools/test-node.mjs --strict <具体文件>` 与独立数值参考。
+- **L1（判别性风险试验）**：仅当某个高风险假设无法由 L0 判定、错误将导致大范围返工、或 CMU 切换后需最小运行 smoke 时执行，使用单一场景/单一变量/单一注册 GPU oracle（持有跨 worktree 独占锁）。
+- **L2（`T-FINAL` 集中正式验收）**：完整候选切换并确认生产链真实运行后，按 `plan.json` 集中执行原 T-C1..4、自然场景、合法 `A1/B` T-P1 及 T-X1..3。
+- 复用已有合法证据必须核对源身份、构建 SHA、工具/诊断 schema、资产/镜头与设备能力；未受当前修改影响的已证原件直接复用，不重复运行无新增决策价值的测试。
 
-先闭合 mirror、rough reflection、alpha continuation 和 source hit identity。使用现有 directional reflection、alpha 和 retained frontier 入口。自然场景只使用 Barcelona 或 Atelier 中能稳定复现反射尾部的一个镜头。
-
-退出条件包括 continuation tail 为零或每个尾部都有明确 pending/unsupported 归因，source hit、direction、Le、lobe 和 receiver identity 一致，资源峰值仍通过 Slice A。
-
-#### D2 Glass and Medium
-
-玻璃、TIR、Beer-Lambert、RGB extinction、fog directional incident 和 ordered interfaces 单独闭合。厚度代理、中心可见性、固定 opacity 和 fallback color 都不能参与真实完成标记。
-
-先使用平板、曲面、楔形、纯 Glass、普通 dielectric、TIR 和多介质段控制，再使用 Bistro 或含玻璃的自然镜头。每个段输出真实 hit identity、distance、T、S、Le 和 status。
-
-#### D3 Transparent GI and OIT
-
-最后才进入透明 GI 和 OIT。控制包含 coplanar 片元、近远顺序、反序、密集多层和容量溢出。每个 fragment 必须保留完整 depth、primitive identity、RGB 和 alpha，容量不足保持 failure/pending。
-
-Slice D 的三个子域都闭合后才允许进入 Slice E。
-
-### Slice E · Natural Integration and Product Performance
-
-此 slice 才打开完整 Transport 产品，运行 Classroom、Barcelona、Bistro 和 Atelier Lumière 的正式代表镜头。
-
-固定 native 和 0.67 scaled，覆盖 steady、motion、stop、reverse、first exposure、light change、material edit 和 capacity boundary。统一记录 source、device、resolution、scale、frame range、current C、pending、unknown、worst ROI、CPU wall、GPU P50/P95、峰值 bytes、retire 和 cold/hot。
-
-先做同源 C correctness，再做 A/A noise calibration，最后做普通整帧 ABBA。T-X1、T-X2 和 T-X3 只有在完整产品已经稳定后才运行。任何一个物理域的回归都单独记账，不能用另一个模块的收益平均掉。
-
-## 4. 统一 receipt 口径
-
-Fast loop 用来判断当前 slice 是否闭合，不能签发阶段。它使用一个场景、一个物理域和一个 GPU oracle，目标墙时 5–15 分钟。尺寸可以是 640×360 或 960×540，结果必须明确标为诊断。
-
-Acceptance loop 用于 slice 退出和阶段集中验收。它使用当前合法 source、native 与 0.67 scaled、32 帧、同源 A/A 和 C 对照。运行期间源码、fixture、reference 和设备状态保持不变。
-
-每个 receipt 至少包含以下内容。
+每个正式或关键风险 receipt 保留以下核心字段（允许按实际迁移后的诊断 schema 携带版本/布局指纹）：
 
 ```json
 {
-  "status": "PASS | FAIL | BLOCKED",
+  "status": "PASS | FAIL | BLOCKED | UNCOVERED",
   "snapshot": { "head": "", "dirtyHash": "", "untrackedCount": 0 },
-  "scope": { "slice": "A|B|C|D1|D2|D3|E", "scene": "", "feature": "", "size": "", "scale": 1, "frames": 0 },
+  "scope": { "unit": "W0|T-CMU1|T-CMU2|T-CMU3|T-FINAL", "scene": "", "feature": "", "size": "", "scale": 1, "frames": 0 },
   "readiness": { "currentC": false, "worldReady": false, "epochsConsistent": false, "sharedProfileReady": false, "pending": 0, "unknown": 0 },
   "correctness": { "sourceIdentity": "", "visibility": "", "pdf": "", "lobe": "", "furnace": "", "energyRatio": null },
   "resource": { "transportBytes": 0, "totalBytes": 0, "peakBytes": 0, "capBytes": 0, "retiredBytes": 0 },
@@ -156,40 +113,22 @@ Acceptance loop 用于 slice 退出和阶段集中验收。它使用当前合法
 }
 ```
 
-以下情况一律记为 `BLOCKED`。
+以下情况一律记为 `BLOCKED`（不签绿）：current C 不可用或未归属、采样期间 `dirtyHash` 变化、source/consumer/generation/capacity 不能归属、资源越过准入创建或触发 host safety abort、无合法 timed legs。
 
-- preflight 已结束但没有合法 timed legs。
-- current C 不可用。
-- dirtyHash 在采样期间改变。
-- source、consumer、generation 或 capacity 不能归属。
-- 资源在 admission 之前已创建，或 host safety guard 中止。
+## 5. 施工节奏与停止规则
 
-## 5. 开工节奏
+1. **W-BOOT → W0**：核对 HEAD、工作树、锁、已有合法原件与自然失败实证，建立简洁 Cost Card（实测/上界/未知分列），禁止在 W0 重跑完整自然性能矩阵。
+2. **CMU 连续施工**：按完整因果闭包（producer→产品→ABI/WGSL/TS/诊断读者→所有直接 consumer→资源释放）连续实现，不逐文件停顿、不为混合链做整机验收、不堆临时兼容桥。
+3. **验证前自检**：每次测试必须回答明确工程决策；优先最小具名 L0/L1。
+4. **完整切换与集中验收**：受影响链达到 `CUTOVER_READY` 后一次性替换旧链、清理失效旧 owner，最小 smoke 后进入 `T-FINAL` 集中 C/P/X。
 
-第一轮只做 Slice A。第一条命令是只读 status 和 source identity。随后做具名 CPU contract 检查，再运行一个 readiness fast loop。第一轮必须在一个短周期内产出 `PASS` 或带单一根因的 `BLOCKED` receipt。
+停止规则：
 
-每轮实现遵循以下顺序。
+- **30 分钟停止重复诊断（不回退架构）**：若对同一失败/诊断循环约 30 分钟仍无新增判别证据，停止该重复循环并排查源码/输入/锁/设备后改换判别假设或继续独立实装；**不要求把尚未闭合的连贯 CMU 实现回退到旧绿色版本**。
+- 连续两个独立技术假设被实际测量证伪，回到源码和物理方程重新设计，不盲扫参数或扩大样本凑绿。
+- 出现未归属的资源峰值、设备失效或合同冲突时立即按真实根因处理；涉及公共 ABI、正式验收门槛或跨阶段边界时请求用户裁决。
 
-1. 写下唯一假设、源码位置、预期工作上界和最小反例。
-2. 只改一个 owner 范围和一个可回退 patch。
-3. 先做 L0/L1 检查，再做同一 slice 的 fast loop。
-4. fast loop 通过后才能进入 acceptance loop。
-5. 记录 receipt 和 dirtyHash，再决定继续、退回或退役候选。
+## 6. 当前施工状态
 
-以下停止规则强制执行。
-
-- 30 分钟内没有可解释的 fast-loop 绿色结果，停止叠加，回到最近绿色 snapshot。
-- 连续两个独立假设被实际测量否定，回到源码链路重新设计。
-- 任何未归属的 pending、unknown、能量或资源峰值出现，停止下游 slice。
-- 发现路线依赖旧历史、稀疏理论或局部 scope 收益才能成立时，立即标为候选，进入 T-X 阶段等待完整产品。
-- 测量期间不新增 oracle。现有入口不能判定当前物理量时，先补产品收据设计，再决定是否新增一个最小 oracle。
-
-## 6. 开工前状态
-
-- `TRANSPORT` 仍是唯一 active stage，正式 C/P/X 合同不改签。
-- 当前 dirty tree 和冻结 snapshot 都保留，任何现有 owner 的未提交内容不覆盖、不撤销、不暂存进新 patch。
-- 当前 Transport 局部 receipt 只作定位材料。不同 dirtyHash 的局部 PASS 不拼成当前阶段结论。
-- 新一轮施工从 Slice A 开始，Slice B、C、D、E 必须按顺序进入。
-- 当前不创建新公共 ABI，不运行全仓测试，不启动下游阶段。
-
-收到开始指令后，先执行 Slice A 的只读身份核对和最小 readiness 检查。只有 Slice A 形成合法 current C，才修改下一个物理域。
+- `TRANSPORT` 仍是唯一 active stage；历史 Slice A/B/C/D 收据保留在 `.local/validation/transport-v2-A-20261226/slice-progress.json` 作为定位与可复用前置材料，不拼凑为阶段签收。
+- 已完成 W-BOOT 一次性治理统一；按 W0 真实基线与首个因果迁移单元 `T-CMU1` 连续推进，保护冻结原件、他人修改、公开 ABI 与历史红门。

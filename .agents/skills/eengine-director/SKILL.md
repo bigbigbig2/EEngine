@@ -11,10 +11,10 @@ description: Use when authoring, lighting, lookdev-tuning, visually auditing, sh
 
 - **CLI**：`node tools/ecp.mjs <cmd>`（或 `npm run ecp -- <cmd>`）
 - **MCP Server（零依赖 stdio，9 工具）**：`node tools/eengine-mcp.mjs`（或 `npm run ecp:mcp`）
-- **生产零开销**：URL 不带 `?ecp=1` 时引擎不挂载 `EngineAgentBridge`（`0 B / 0 Pass`）。守护进程仅监听 `127.0.0.1` + 随机 Bearer Token，并持有 `.local/gpu-lock.json` 保证 GPU 严格串行。
+- **生产零开销**：URL 不带 `?ecp=1` 时引擎不挂载 `EngineAgentBridge`（`0 B / 0 Pass`）。守护进程仅监听 `127.0.0.1` + 随机 Bearer Token，并持有跨工作树用户级独占锁（默认 `~/.eengine/gpu-lock.json`，可由 `EENGINE_GPU_LOCK` 覆盖，见 `tools/ecp/gpu-lock.mjs`）保证 GPU 严格串行。
 - **硬性护栏**：
-  1. **GPU 严格串行**：同一时刻只允许一个任务占用 GPU，绝不并行启动多个 ECP/Oracle 进程。
-  2. **任务结束必须释放**：收尾执行 `node tools/ecp.mjs stop`，确认 Chrome/Vite 退出且 `.local/gpu-lock.json` 已移除。
+  1. **GPU 严格串行与锁尊重**：同一时刻只允许一个任务占用 GPU，绝不并行启动多个 ECP/Oracle 进程；已有外层相同真实锁时仅调用规定 raw oracle 避免双锁；他人持有效锁时不得强行删除他人锁文件或终止他人任务，应继续非交叠 CPU/源码工作。
+  2. **任务结束必须释放**：收尾执行 `node tools/ecp.mjs stop`，确认 Chrome/Vite 退出且自身持有的 GPU 锁（默认 `~/.eengine/gpu-lock.json` 或 `EENGINE_GPU_LOCK` 解析路径）已释放。
   3. **先看图与数据，禁止盲调**：每次大改动前保留检查点（`checkpoint_save`），每次修改后用 `capture` / `contact-sheet` / `pixel` / `scan-hdr` 验证，不靠猜测声称画面改善。
   4. **选对舞台**：做完整 PBR + 物理天空 + GI + VSM 影视级 Lookdev 时，优先基于启用了 `physical_environment` 的完整舞台（如 `sponza`、`bistro-texture-compression`）；`hello-cube` 默认关闭了物理天空与 IBL，仅适合最小回归或显式补齐正面主光/环境光后使用。
   5. **默认零重载 / 热替换优先**：调参数走 ECP 零重载（`20–90 ms`）；改第 1 层 WGSL 或第 2 层独立 Pass 走 `hotswap`（`0.48–1.32 s`，保留常驻场景显存）；仅改核心调度/GPU ABI/驻留层时走整页 `reload`（`hotswap` 会按 Vite 依赖图自动安全降级）。

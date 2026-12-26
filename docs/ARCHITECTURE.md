@@ -52,7 +52,7 @@ verifies:
 
 精确和近似不是模块名称。近似须先说明物理目标、完整支持和保证、失效/偏差方向、守恒与动态误差；使用独立真值和负控制证明，再比较同质量成本。间接高阶色溢允许有证渐进，但变化当帧必须撤旧资格并发布可追溯的当前响应，不能用无限延迟伪造收敛。
 
-**Transport 开工顺序：** 产品 B 采用单一 current C 语义，内部按 Admission、Opaque Direct、Opaque GI、Secondary Optical、Natural Integration 五个垂直 slice 施工。先完成资源准入、world/material/query 代际和 pending/unknown 资格，再闭合材质与直接光，随后闭合 dense exact GI，最后分别接入反射、玻璃/介质和透明。稀疏接收、全局共享、续跳压紧和特殊证书在完整产品通过前只作为候选保留。每个 slice 必须绑定一个 source snapshot、一个 owner 范围、一个物理反例和一个可解释的 current C receipt。详细开工纪律见 [Transport v2](core-reset/transport-replan-v2.md)。
+**Transport 开工顺序（2026-12-26 经批准按 v1.3 §16.1.2 统一）：** 产品 B 采用单一 current C 语义，保留 Admission、Opaque Direct、Opaque GI、Secondary Optical、Natural Integration 五个垂直物理域义务与资源安全前置，但在施工期按完整因果迁移单元（`T-CMU1` 介质/边界/路径与准入 → `T-CMU2` 光学资格与贡献归属 → `T-CMU3` 估计器与 proof/读者迁移）连续闭合；不要求半完成混合链反复通过完整自然场景验收，也不保留临时兼容桥。完整候选达到源闭合切换后，在 `T-FINAL` 集中执行自然场景 C、建立/复用合法同品质参考 RenderRef `A1` 及正式 T-P1/T-X1..3。稀疏接收、全局共享、续跳压紧和特殊证书在完整产品通过前仍只作为候选保留。详细执行口径见 [Transport v2](core-reset/transport-replan-v2.md)。
 
 ## 4. 产品 C：实际需求驱动执行与设备级预算
 
