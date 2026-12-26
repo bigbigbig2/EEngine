@@ -103,6 +103,14 @@ test("transport readiness requires explicit positive bytes and excludes ordinary
   assert.throws(() => shortOptions("quick", ["--transport-readiness-bytes", "2048"]), /readiness/);
 });
 
+test("opaque transport scope isolates Gate B from downstream optical acceptance", () => {
+  const args = ["--event", "core-transport", "--frames", "32", "--size", "1920x1080", "--scene", "hello-standard", "--pose", "atrium"];
+  assert.equal(shortOptions("quick", [...args, "--transport-scope", "opaque"])["transport-scope"], "opaque");
+  assert.equal(shortOptions("quick", [...args, "--transport-scope", "full"])["transport-scope"], "full");
+  assert.throws(() => shortOptions("quick", [...args, "--transport-scope", "optical"]), /transport-scope/);
+  assert.throws(() => shortOptions("quick", ["--transport-scope", "opaque"]), /transport-scope/);
+});
+
 test("core baseline fixes real natural grid/trajectory and only resumes missing diagnostics",()=>{
   const args=["--event","core-baseline","--frames","32","--size","1920x1080","--scene","hello-standard","--pose","atrium"];
   assert.equal(shortOptions("quick",[...args,"--scale","0.67"]).event,"core-baseline");

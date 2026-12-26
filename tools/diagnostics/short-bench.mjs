@@ -19,7 +19,7 @@ const digest = data => createHash("sha256").update(data).digest("hex");
 const git = (...args) => execFileSync("git", args, { cwd: REPO_ROOT, maxBuffer: 16777216 });
 
 export function shortOptions(command, args) {
-  const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference", "reference-dir", "gv-preflight", "gv-product", "gv-local", "transport-census"];
+  const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference", "reference-dir", "gv-preflight", "gv-product", "gv-local", "transport-census", "transport-scope"];
   fields.push("transport-readiness-bytes");
   const { values } = parseArgs({ args, options: Object.fromEntries(fields.map(key => [key, { type: "string" }])) });
   if (command === "compare") {
@@ -58,6 +58,10 @@ export function shortOptions(command, args) {
     if (options.event !== "core-transport" || !Number.isSafeInteger(cap) || cap <= 0 || values["transport-census"] !== undefined) {
       throw Error("transport readiness requires core-transport, positive byte limit and no census");
     }
+  }
+  if (values["transport-scope"] !== undefined &&
+      (options.event !== "core-transport" || !["full", "opaque"].includes(values["transport-scope"]))) {
+    throw Error("transport-scope requires core-transport and must be full or opaque");
   }
   if(values["gv-preflight"]!==undefined&&(options.event!=="core-gv"||values["gv-preflight"]!=="1"))throw Error("gv-preflight 1 is only valid for core-gv");
   if(values["gv-product"]!==undefined&&(options.event!=="core-gv"||values["gv-product"]!=="1"))throw Error("gv-product 1 is only valid for core-gv");
@@ -601,6 +605,25 @@ function coreTransportQualified(row,value,density=false){
     (!density||(r.receiver!==null&&r.receiver.dense===(value===1)))&&
     w?.ready===true&&w.inlineReady===true&&w.epochsConsistent===true&&q?.unrepresentedAssetCount===0&&q.unmatchedInstanceCount===0&&q.pendingInstanceCount===0;
 }
+
+// Gate B is deliberately narrower than the full Transport acceptance route.
+// It proves only the opaque direct/GI producer-to-consumer closure. Reflection,
+// alpha, glass and media remain out of scope until their dedicated slices.
+function coreOpaqueTransportQualified(row, value, density=false) {
+  const r = row?.transport, d = r?.direct, w = r?.world, q = w?.support, t = r?.shared;
+  const hybrid = d?.hybrid === true && d?.allStoch === false && d?.detProducer === true;
+  const allStochastic = d?.hybrid === false && d?.allStoch === true && d?.detProducer === false;
+  return r?.value === value && d?.active === true && (hybrid || allStochastic) &&
+    d.requestedOld === (value === 0) && Number.isSafeInteger(d.commandId) &&
+    d.commandId === w?.commandId && d.frameIndex === r.phase &&
+    d.demandWords === Math.ceil(d.width * d.height / 32) && d.demandOffsetBytes >= 0 &&
+    d.bufferSize >= d.demandOffsetBytes + 4 * d.demandWords && t != null &&
+    t.commandId === d.commandId && t.mode === (value === 1 ? "actual-count" : "admitted-capacity") &&
+    t.chunks > 0 && w?.ready === true && w.inlineReady === true &&
+    w.epochsConsistent === true && q?.unrepresentedAssetCount === 0 &&
+    q.unmatchedInstanceCount === 0 && q.pendingInstanceCount === 0 &&
+    (!density || r.receiver !== null);
+}
 function transportDemandQualified(d,counts){
   return d?.allStoch===true&&d.hybrid===false&&d.detProducer===false?counts.positive===0&&counts.zero===counts.total:
     d?.allStoch===false&&d.hybrid===true&&d.detProducer===true&&counts.positive>0;
@@ -902,8 +925,21 @@ export async function shortBench(command, args, inspectScene) {
         // admitted full history beyond the old local budget. No forced memory.
         options.transportDensity=options.scale===1&&receiver?.dense===true&&receiver.baseBytes+receiver.allocatedBytes>receiver.localBudget;
         report.coreTransport={preflight:{...preflight,counts,transportDensity:options.transportDensity}};
-        const routeQualified=coreTransportQualified(preflight.witness,1)&&transportDemandQualified(d,counts);
+        const opaqueScope = options["transport-scope"] === "opaque";
+        const routeQualified = (opaqueScope ? coreOpaqueTransportQualified(preflight.witness, 1, options.transportDensity) :
+          coreTransportQualified(preflight.witness, 1, options.transportDensity)) && transportDemandQualified(d, counts);
         report.coreTransport.preflight.routeQualified=routeQualified;
+        report.coreTransport.preflight.scope = opaqueScope ? "opaque" : "full";
+        if (opaqueScope) {
+          report.coreTransport.optical = {
+            scope: "out-of-scope",
+            reflectionPending: preflight.opticalPending,
+            glassPending: preflight.glassPending
+          };
+          if (!routeQualified) throw Error("opaque direct/GI route preflight did not qualify current shared work");
+          report.coreTransport.status = "OPAQUE_PREFLIGHT_CAPTURED";
+          return;
+        }
         if(options["transport-census"]==="1"||options["transport-census"]==="2"){
           report.coreTransport.opticalResolved=preflight.opticalPending===0&&preflight.glassPending===0;
           if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("transport census source changed");
@@ -977,7 +1013,8 @@ export async function shortBench(command, args, inspectScene) {
       }
     };
     await Promise.race([run(), new Promise((_, reject) => { timer = setTimeout(() => { cancelled = true; reject(new Error("short probe timeout")); }, options.timeout); })]);
-    report.status = options["transport-readiness-bytes"] ? report.readiness.status :
+    report.status = options["transport-scope"] === "opaque" ? report.coreTransport.status :
+      options["transport-readiness-bytes"] ? report.readiness.status :
       options["gv-preflight"]==="1"||options["transport-census"]==="1"||(options["transport-census"]==="2"&&report.legs.length===0)?"PREFLIGHT_CAPTURED":"MEASURED";
   } catch (error) {
     report.error = String(error.message);
