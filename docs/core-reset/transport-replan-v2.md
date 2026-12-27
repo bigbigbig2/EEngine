@@ -14,6 +14,10 @@ verifies:
     - engine/src/render/gi/GiSceneMaterials.ts
     - engine/src/render/WorldSceneQuery.ts
     - engine/src/render/reflections/HybridReflectionsRuntime.ts
+    - engine/src/render/lighting/RefractiveCausticsPass.ts
+    - engine/src/render/program/StartupOpticalReceipt.ts
+    - engine/tests/oracle/transport-product-proof-gpu.mjs
+    - tools/diagnostics/lib/transport-proof.mjs
 ---
 
 # EEngine Transport v2 执行与 CMU 施工规则
@@ -131,4 +135,12 @@ verifies:
 ## 6. 当前施工状态
 
 - `TRANSPORT` 仍是唯一 active stage；历史 Slice A/B/C/D 收据保留在 `.local/validation/transport-v2-A-20261226/slice-progress.json` 作为定位与可复用前置材料，不拼凑为阶段签收。
-- 已完成 W-BOOT 一次性治理统一；按 W0 真实基线与首个因果迁移单元 `T-CMU1` 连续推进，保护冻结原件、他人修改、公开 ABI 与历史红门。
+- `W-BOOT`（`5e0250b7`）、`T-CMU1/2/3` 及三轮独立源码审查收口（`91844732` / `5e0983ac` / `e227f7ab` / `fc79d1ad`）已完成，正式结束 W1/W2 与 CMU 开放式补丁循环，进入 **`W3 / T-FINAL` 完整候选实机运行与集中验证阶段**（完整评估索引 `.local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json`）。
+- **已验证能力与明确支持边界（不伪造通过）**：
+  - 20 项注册 `TRANSPORT` GPU oracle 中 **19 项通过**（含 `t-proof`、`t-ao` `838/838` 0 违例、`t-furnace` 全组通过、`t-glass-ordered-solid`、`t-source`）；原生 1080p 中庭反射 `48,864 / 48,864`、玻璃 `96,312 / 96,312` 与 Barcelona `18,424 / 18,424`（Cycles T1 能量比 `0.97501`）均达 `0` 未决，Classroom 运动轨迹 `0` 未决。
+  - 介质与场景容量边界：`<= 4096` 三角无自交闭合二维流形 + 租约级 `"NEST"` 预证明支持最高 4 层有序嵌套 `exact-complete`；`> 4096` 三角未认证复杂介质仅允许孤立单壳 `depth <= 1` 准入（嵌套重叠严格 fail-closed 为 `wait-dependency`），开边界表面须走薄壁透射；`Lone Monk`（省去 52 资产）与 `Bistro` 超出 `78 MiB` `GiSceneLease` 精确世界预算，诚实报告 `partial-exact-assets` / `pending`。
+  - 性能三分与 A/A 隔离：历史缺损 `A0` 不作同品质基准，`A0 → A1` 16 波段多界面物理输运必要成本单列（`.67 +91.04 ms` / 原生 `+161.53 ms`）；同品质 `A1 vs B` 8-leg ABBA 整帧净胜 `.67 −17.61 ms`（`175.14 → 157.53 ms`）、原生 `−35.48 ms`（`315.41 → 279.93 ms`）；同配置 `--transport-baseline coherent` 重复运行（`+0.41 ms`）强制标为 `AA_NOISE_BASELINE_ONLY_NO_AB_P`，仅作 A/A 噪声校准。
+- **正式签发 `TRANSPORT COMPLETE`（进入 `W4` 前）待闭环或裁决的真实阻断**：
+  1. `T-C2`：`t-refl`（`p1-refl-hit-light`）门 2b/2c 宽窗 `[0.44, 0.56]` `3 m vs 9 m` 视距偏轴点光高光足迹差异（光轴中心 `[0.49, 0.51]` 误差 `7.97% / 8.70% <= 15%`）与门 4b `r = 0.002` 纯镜面 `1-spp` 间接漫反射相对旧平滑 SHaRC 门的采样方差，以及中庭 `.67` 动态 `1..3` 条与 Classroom 静态 `2 / 78,418` 边缘亚像素未决；
+  2. `T-C1 / T-C3 / T-C4` 自然场景域：中庭/Classroom 亚探针 GI `provisional-approx` 补洞、Classroom `localLights` 与 Barcelona `sunShadow` 未决、以及 `78 MiB` GI 场景租约覆盖上限；
+  3. `T-P1`：移动端显卡首腿排空期空闲降频（`1935 → 360 MHz > 2%`）与 `GI → Shared` 作用域重分配使自动门保持 `UNCOVERED`。

@@ -1,5 +1,7 @@
 # 渲染诊断工具（`tools/diagnostics/`）
 
+**Core Reset Transport 集中验证（W3 / T-FINAL）**：`node tools/gpu-oracle-locked.mjs core-transport-product-proof --json` 执行多光学瓣端到端 `t-proof`；`node tools/diagnostics/bench.mjs quick --scene hello-standard --pose atrium --event core-transport --frames 32 --size 1920x1080 --scale 1 --transport-census 1` 执行非计时围栏后 GPU 光学资格与 `secondary_census` v2 校验（`lib/transport-proof.mjs`，缺域证据、缺围栏读回或焦散未验证一律 fail-closed 拒过）；不带 `--transport-census 1` 时在资格预检后进入 8-leg `A1 vs B` 普通整帧串行 ABBA；加 `--transport-baseline coherent` 执行 `[1,1,1,1,1,1,1,1]` 同配置重复采样，输出强制标记为 `AA_NOISE_BASELINE_ONLY_NO_AB_P`，仅用于 A/A 稳定性与噪声基线，不得冒充 `A1 vs B` 架构净胜。
+
 **R0.09a 旗舰冻结**：`npm run bench -- quick --card R0.09a --scene classroom --frames 2`，另两个 ID 为 barcelona、lone-monk。单场，原相机、固定曝光 1、默认画框 640×360，先采 8 帧中心每步约 0.25 px 的转向急停，再关闭采集测原位。原图 0/4/7，热图按停止后四帧对末帧的物理线性最大通道差，仅定位；运动区另报同源 MV 残差。compare 复算时间并核帧序和事件，缺独立源证据保持 UNCOVERED。归因候选不是定因；不得用缩小画幅与固定曝光签署产品质量。
 
 **R0.09 分轴**：`npm run bench -- quick --card R0.09 --event coat --size 640x360 --frames 2`。固定清漆装置，Lab 重放原 345 的同帧输入，隔离 HDR/响应输出，额外用 alpha 标分支；A/A 非零或变更资源代拒收。计数分别为副瓣 tile 请求/容量、345 有效副瓣及 fallback、单 AO/接触分支、相对同帧基准的 RGB16F 位差。trace-bit-only 仅证明 producer 参数传递与队列观察，不推断跨帧图像因果。no-pixel-change 不是通过；未溢出时不认证溢出效果。work.z 原低 7 位不变，7–13 位分离采样、两瓣运动、时域、锥与 producer；layout_info.x 另管合成。无新增生产绑定、LDS、原子或变体，分类/时域/空间及合成仍 8×8。T2 显式同时请求 checkerboard 和 secondary-capacity，单独关棋盘不放宽池。
