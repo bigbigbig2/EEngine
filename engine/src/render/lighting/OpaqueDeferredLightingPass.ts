@@ -3752,6 +3752,7 @@ export class OpaqueDeferredLightingPass {
           // + optional decoupled 28-VGPR LocalVsmStoch for ALL_STOCHASTIC Local VSM lights.
           const runVsmStoch = shadeLitLocalVsm && compiledLocalVsmStoch !== null;
           const alphaPartition = useExactAlpha && runTrace ? alphaSource!.batch.partition(frame.command!,alphaDomain,compactSort?32:64,1,compactSort?hist.countsBuffer:undefined) : null;
+          const alphaAnyHitFrontier = alphaPartition !== null ? alphaSource!.batch.prepareAnyHitFrontier(frame.command!, frame.shadowQuery!) : false;
           if(alphaPartition!==null) alphaSource!.coverage.materials.resetGatedDispatchArgs(frame.command!);
           if ((runTrace && compiledTrace !== null && traceG1 !== null) || runVsmStoch) {
             const tracePass = beginNativeComputePass(encoder, 380, {
@@ -3795,7 +3796,7 @@ export class OpaqueDeferredLightingPass {
                   batch.reset(frame.command!,tracePass);
                   tracePass.setPipeline(compiledTrace.pipeline!);tracePass.setBindGroup(0,traceG0,[offset]);tracePass.setBindGroup(1,traceG1);
                   tracePass.dispatchWorkgroupsIndirect(alphaPartition.args,offset);
-                  if(batch.encode(frame.command!,tracePass,frame.shadowQuery!,alphaSource.coverage.materials,alphaSource.feedback)) {
+                  if(batch.encode(frame.command!,tracePass,frame.shadowQuery!,alphaSource.coverage.materials,alphaSource.feedback,undefined,alphaAnyHitFrontier)) {
                     tracePass.setPipeline(alphaResolve.pipeline!);tracePass.setBindGroup(0,r0);tracePass.setBindGroup(1,r1);
                     tracePass.dispatchWorkgroupsIndirect(batch.args,0);
                   }

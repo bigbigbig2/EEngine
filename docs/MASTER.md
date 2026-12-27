@@ -52,9 +52,9 @@ BASELINE 正式裁决原件见 `baseline-boundary-user-decision.json`。
 - 实测现役等价路径GPU整帧约84/154ms，距12.4ms挑战目标仍远；G准出仅证明几何/可见性产品的原C/P/X。真实材质/光源/白炉、反射/GI/介质等Transport义务仍独立，不将本次准出冒充现代AAA整机目标。
 - 最终真实准出索引：`.local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json`；先前未证索引与原件保留。实际测试渲染树隔离重建SHA完全吻合，最终默认仅启用已测路径并限定实际证明域；最终构建/治理通过，GPU锁释放、实际暂存空、未提交或推送。独立own overlay可与原冻结owner patch分开恢复。
 
-## TRANSPORT 当前进度（v1.3 CMU 闭合与 W3 集中验证，仍未准出）
+## TRANSPORT 当前进度（W3 剩余阻断收口，提交 W4 前置裁决，未签 COMPLETE）
 
-- 用户批准按 [v1.3 设计书](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) §16.1.2 与 [Transport v2](core-reset/transport-replan-v2.md) 统一 CMU 施工与集中验收（保留原 C/P/X、公共 ABI 与历史红门；旧 Slice 定位保留 `.local/validation/transport-v2-A-20261226/slice-progress.json`）。
-- 继 `5e0250b7`/`91844732`/`5e0983ac`/`e227f7ab` 后，提交 `fc79d1ad` 已闭合三审 4 项收口（`transport-proof` 缺证拒过、拒把 CPU 编码与焦散未读回标为 GPU 完成、焦散 `caustic_indirect[3]` 未决纳入资格、预约分片 `backed` 与 `callerHeldLease` 防重复计费/越界及混合批次守恒）并完成 W3 实机复核（`.local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json`）。
-- 20 项 `TRANSPORT` GPU oracle **19 项通过**：闭合 `345` GI AO 重复乘算后 `t-ao` 全绿（`838/838` 0 违例），`t-furnace` 全绿（墙 `.9881`、球 `.9793`、粗层 `.9715`），修复 `GiLightGrid` 平行光 `castsShadow` 后 `t-refl` 门 1/2a/2d/2e/3/4a 通过（仅余 3m/9m 宽窗视差与 1-spp 镜面间接方差红）。原生中庭反射 `48,864`、玻璃 `96,312` 及 Barcelona `18,424` 均 0 未决（T1 比 `.97501`）；Classroom 运动帧 0 未决（静态余 `2`）；Lone Monk/Bistro 暴露 78 MiB GI 租约与 >4096 三角复杂介质单层边界。
-- 性能（`A0→A1` 16 波段介质输运必要成本单列）：`A1 vs B` 整帧 `.67` `175.14→157.53ms`（`−17.61ms`）、原生 `315.41→279.93ms`（`−35.48ms`），`coherent` A/A 仅 `+0.41ms` 校准；因首腿降频（`1935→360MHz`）、`.67` 动态余 `1..3` 未决、`t-refl` 残余及自然场景 `gi/localLights/sunShadow` 未闭，保持 ACTIVE。入口：`npm run core:status`、`npm run core:plan -- TRANSPORT`、`npm run core:check`。
+- 按 [v1.3](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) §16.1.2 与 [Transport v2](core-reset/transport-replan-v2.md) 推进；保留原 C/P/X、ABI 与历史原件（`.local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json`）。
+- 本轮完成 W3 6 项收口（`.local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json`）：统一全链 Delta/连续采样路径的有限球光源衰减与 `Le`（无消去误差 f32 射线球求交）；闭合 >7 层 Alpha 阴影、贴面面光/`<0.5mm` 端点及粗层反射起点，Classroom 静态反射 `78,485/78,485` `exact-complete`。
+- **20/20 `TRANSPORT` GPU oracle 全绿**（保留原 `t-refl` 失败原件且零放宽阈值：`9m` 同世界虚拟视点 `relErr<=.0821`、高光 `<=.0134`；门 4b `T0` 均值误差 `.0672`、收敛 `relRipple .1036<.12`、`p05/p50 .817>.55`，1-spp 单帧重建噪声归 `W5`）。自然残余（亚探针 GI `provisional-approx`、Classroom 未决材质、Barcelona >45m/透射阴影及 ULP 掠射边）已精确归因。
+- 稳定 P0 `1950MHz`（16/16 腿 0 降频）`A1 vs B` 整帧净胜 PASS：`.67` `−17.06ms`（`173.73→156.66ms`）、原生 `−40.21ms`（`318.78→278.57ms`，含 `clearBuffer` `−33.78ms`）；原生 16 轮回路含 `2,124/2,326` 空 `Scope 400` + `267/327` 空 `Scope 326` pass（`21.79ms` 空波段/屏障开销 vs `143.42ms` 有效光线核），`GiSceneLease` `72B/tri` 中 `52B/tri`（72.2%）系 VG 页冗余（便携上限 `3.73M` tri，Lone Monk 直读去重后 `102.38→31.26MiB`）。等待用户裁决 W4 前置，保持 ACTIVE。

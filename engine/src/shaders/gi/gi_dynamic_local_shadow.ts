@@ -45,20 +45,11 @@ fn sample_incident(l:GridLight,p:vec3f,n:vec3f,xi:vec2f)->Incident{
  let quadraticSmooth=light_grid_quadratic_smooth(&gridData,l.posOrDirType.w);
  if t<2u{
   let radius=max(l.penumbraRadius.y,0.0);let centerDistance=length(l.posOrDirType.xyz-p);
-  if quadraticSmooth<=0.0 && radius>0.0 && centerDistance<=radius{q.valid=false;return q;}
+  if quadraticSmooth<=0.0 && radius>0.0 && centerDistance<=radius{return q;}
   let s=ee_sample_authored_sphere(p,l.posOrDirType.xyz,radius,xi);
   if !s.valid{q.valid=false;return q;}
   q.direction=s.direction;q.distance=sqrt(s.distance_sq);
-  if quadraticSmooth>0.0{
-   q.rgb=authored_sphere_sample_incident(s,l.colorRange.xyz,radius,l.colorRange.w,quadraticSmooth);
-  }else{
-   var window=1.0;
-   if l.colorRange.w>0.0&&l.colorRange.w<1e18{
-    let ratio=max(0.0,centerDistance-radius)/l.colorRange.w;
-    let w=max(0.0,1.0-ratio*ratio*ratio*ratio);window=w*w;
-   }
-   q.rgb=authored_sphere_sample_incident(s,l.colorRange.xyz,radius,0.0,0.0)*window;
-  }
+  q.rgb=light_finite_sphere_sample_incident(s,centerDistance,l.colorRange.xyz,radius,l.colorRange.w,quadraticSmooth);
   if t==1u{q.rgb*=light_get_spot_attenuation(l.spotDirCone.w,l.penumbraRadius.x,dot(-q.direction,l.spotDirCone.xyz));}
  }else if t==2u{
   q.direction=normalize(l.posOrDirType.xyz);q.distance=3.402823e38;q.rgb=l.colorRange.xyz;

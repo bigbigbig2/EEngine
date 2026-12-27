@@ -347,49 +347,41 @@ fn authored_rect_sample_incident(database:ptr<storage,array<u32>,read>,slot:u32,
  result.color=authored_rect_le(database,slot,src,-wi)*(window*light_quadratic_smooth_factor(d2,src.quadratic_smooth)/pdf);
  return result;
 }
-fn authored_point_sample_incident(src:${POINT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
- if(src.quadratic_smooth<=0.0){return get_point_light_info(src,pos);}
- let q=ee_sample_authored_sphere(pos,src.position,src.radius,xi);var inc:${LIGHT_INCIDENT_TYPE.wgsl_ref};
- inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
- inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth);return inc;
-}
-fn authored_spot_sample_incident(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
- if(src.quadratic_smooth<=0.0){return get_spot_light_info(src,pos);}
- let q=ee_sample_authored_sphere(pos,src.position,src.radius,xi);var inc:${LIGHT_INCIDENT_TYPE.wgsl_ref};
- inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
- inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth)*light_get_spot_attenuation(src.coneCos,src.penumbraCos,dot(-q.direction,src.direction));return inc;
-}
 // R3 exact finite-source option for an independently authored directional
 // BRDF that cannot be convolved with the legacy center-light approximation.
 // Preserve ordinary lighting's nearest emitting surface range, and never
 // double-apply distance or angular normalization to the finite sphere sample.
 fn finite_sphere_receiver_window(centerDistance:f32,radius:f32,range:f32)->f32 {
- if(range<=0.0 || range>=1e18){return 1.0;}
- let ratio=max(0.0,centerDistance-radius)/range;
- let w=max(0.0,1.0-ratio*ratio*ratio*ratio);return w*w;
+ return light_finite_sphere_surface_window(centerDistance,radius,range);
 }
 fn sample_finite_point_incident(src:${POINT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
- if(src.quadratic_smooth>0.0){return authored_point_sample_incident(src,pos,xi);}
  let radius=max(src.radius,0.0);let centerDistance=length(src.position-pos);
  var inc:${LIGHT_INCIDENT_TYPE.wgsl_ref};inc.color=vec3f(0.0);inc.direction=vec3f(0.0,1.0,0.0);inc.distance=0.0;inc.radius=0.0;
  // Point intensity is outward spherical radiant intensity I; the one-sided
  // emitter Le=I/(pi*r^2) has no inward contribution to an interior receiver.
- if(radius>0.0 && centerDistance<=radius){return inc;}
+ if(src.quadratic_smooth<=0.0 && radius>0.0 && centerDistance<=radius){return inc;}
  let q=ee_sample_authored_sphere(pos,src.position,radius,xi);if(!q.valid){return inc;}
  inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);
- inc.color=authored_sphere_sample_incident(q,src.color,radius,0.0,0.0)*finite_sphere_receiver_window(centerDistance,radius,src.distance);
+ inc.color=light_finite_sphere_sample_incident(q,centerDistance,src.color,radius,src.distance,src.quadratic_smooth);
  return inc;
 }
 fn sample_finite_spot_incident(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
- if(src.quadratic_smooth>0.0){return authored_spot_sample_incident(src,pos,xi);}
  let radius=max(src.radius,0.0);let centerDistance=length(src.position-pos);
  var inc:${LIGHT_INCIDENT_TYPE.wgsl_ref};inc.color=vec3f(0.0);inc.direction=vec3f(0.0,1.0,0.0);inc.distance=0.0;inc.radius=0.0;
- if(radius>0.0 && centerDistance<=radius){return inc;}
+ if(src.quadratic_smooth<=0.0 && radius>0.0 && centerDistance<=radius){return inc;}
  let q=ee_sample_authored_sphere(pos,src.position,radius,xi);if(!q.valid){return inc;}
  inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);
  let cone=light_get_spot_attenuation(src.coneCos,src.penumbraCos,dot(-q.direction,src.direction));
- inc.color=authored_sphere_sample_incident(q,src.color,radius,0.0,0.0)*finite_sphere_receiver_window(centerDistance,radius,src.distance)*cone;
+ inc.color=light_finite_sphere_sample_incident(q,centerDistance,src.color,radius,src.distance,src.quadratic_smooth)*cone;
  return inc;
+}
+fn authored_point_sample_incident(src:${POINT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
+ if(src.quadratic_smooth<=0.0){return get_point_light_info(src,pos);}
+ return sample_finite_point_incident(src,pos,xi);
+}
+fn authored_spot_sample_incident(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,xi:vec2f)->${LIGHT_INCIDENT_TYPE.wgsl_ref}{
+ if(src.quadratic_smooth<=0.0){return get_spot_light_info(src,pos);}
+ return sample_finite_spot_incident(src,pos,xi);
 }
 fn get_directional_light_info_by_index(database: ptr<storage, array<u32>>, index: u32) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     let light = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(database, index);

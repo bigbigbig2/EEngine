@@ -110,3 +110,165 @@ export function sampleAuthoredSphere(receiver: Vec3, center: Vec3, radius: numbe
     direction, distanceSq:dist*dist, pdfOmega:1/(2*Math.PI*cap), valid:true, delta:false,
   };
 }
+
+/** CPU contract mirror of light_finite_sphere_surface_window (outward sphere range law, smooth <= 0). */
+export function finiteSphereSurfaceWindow(
+  centerDistance: number,
+  radius: number,
+  cutoff: number
+): number {
+  if (!(cutoff > 0 && cutoff < 1e18)) {
+    return 1.0;
+  }
+  const surfaceDistance = Math.max(0.0, centerDistance - Math.max(radius, 0.0));
+  const ratio = surfaceDistance / cutoff;
+  const ratio2 = ratio * ratio;
+  const w = Math.max(0.0, 1.0 - ratio2 * ratio2);
+  return w * w;
+}
+
+/** CPU contract mirror of light_sample_distance_window (Cycles quadratic-smooth range law, smooth > 0). */
+export function sampleDistanceWindow(
+  sampleDistanceSq: number,
+  cutoff: number
+): number {
+  if (!(cutoff > 0 && cutoff < 1e18)) {
+    return 1.0;
+  }
+  const ratio2 = sampleDistanceSq / (cutoff * cutoff);
+  const w = Math.max(0.0, 1.0 - ratio2 * ratio2);
+  return w * w;
+}
+
+/** CPU contract mirror of light_quadratic_smooth_factor. */
+export function quadraticSmoothFactor(
+  sampleDistanceSq: number,
+  smoothM2: number
+): number {
+  if (smoothM2 <= 0.0) {
+    return 1.0;
+  }
+  return sampleDistanceSq / (sampleDistanceSq + smoothM2);
+}
+
+/** CPU contract mirror of light_get_spot_attenuation. */
+export function spotConeAttenuation(
+  coneCos: number,
+  penumbraCos: number,
+  angleCos: number
+): number {
+  if (coneCos === penumbraCos) {
+    return angleCos >= coneCos ? 1.0 : 0.0;
+  }
+  const t = Math.max(0.0, Math.min(1.0, (angleCos - coneCos) / (penumbraCos - coneCos)));
+  return t * t * (3.0 - 2.0 * t);
+}
+
+/** CPU contract mirror of light_finite_sphere_sample_incident (continuous solid-angle proposal weight Le / pdfOmega). */
+export function evaluateFiniteSphereSampleIncident(
+  sample: AuthoredSphereSample,
+  centerDistance: number,
+  intensity: Vec3,
+  radius: number,
+  cutoff: number,
+  smoothM2: number
+): Vec3 {
+  if (!sample.valid) {
+    return [0, 0, 0];
+  }
+  const r = Math.max(radius, 0.0);
+  if (smoothM2 > 0.0) {
+    const factor = quadraticSmoothFactor(sample.distanceSq, smoothM2) * sampleDistanceWindow(sample.distanceSq, cutoff);
+    if (!(factor > 0.0)) {
+      return [0, 0, 0];
+    }
+    const scale = sample.delta
+      ? factor / sample.distanceSq
+      : factor / (Math.PI * r * r * sample.pdfOmega);
+    return [intensity[0] * scale, intensity[1] * scale, intensity[2] * scale];
+  }
+  if (r > 0.0 && centerDistance <= r) {
+    return [0, 0, 0];
+  }
+  const window = finiteSphereSurfaceWindow(centerDistance, r, cutoff);
+  if (!(window > 0.0)) {
+    return [0, 0, 0];
+  }
+  if (sample.delta) {
+    const distEff = Math.max(Math.sqrt(sample.distanceSq), 1.0e-2);
+    const scale = window / (distEff * distEff);
+    return [intensity[0] * scale, intensity[1] * scale, intensity[2] * scale];
+  }
+  const scale = window / (Math.PI * r * r * sample.pdfOmega);
+  return [intensity[0] * scale, intensity[1] * scale, intensity[2] * scale];
+}
+
+/** CPU contract mirror of light_finite_sphere_ray_hit_t (Dirac delta ray-sphere distance t > 0, or -1 on miss). */
+export function intersectFiniteSphereDeltaRay(
+  origin: Vec3,
+  direction: Vec3,
+  center: Vec3,
+  radius: number,
+  smoothM2: number
+): number {
+  if (!(radius > 0.0)) {
+    return -1.0;
+  }
+  const ox = center[0] - origin[0];
+  const oy = center[1] - origin[1];
+  const oz = center[2] - origin[2];
+  const centerDistSq = ox * ox + oy * oy + oz * oz;
+  const r2 = radius * radius;
+  if (smoothM2 <= 0.0 && centerDistSq <= r2) {
+    return -1.0;
+  }
+  const tProj = ox * direction[0] + oy * direction[1] + oz * direction[2];
+  const px = ox - direction[0] * tProj;
+  const py = oy - direction[1] * tProj;
+  const pz = oz - direction[2] * tProj;
+  const perpSq = px * px + py * py + pz * pz;
+  if (perpSq > r2) {
+    return -1.0;
+  }
+  const halfChord = Math.sqrt(Math.max(0.0, r2 - perpSq));
+  let tHit = -1.0;
+  if (centerDistSq > r2) {
+    if (tProj > 0.0) {
+      tHit = (centerDistSq - r2) / (tProj + halfChord);
+    }
+  } else if (centerDistSq < r2 && tProj < 0.0) {
+    tHit = (r2 - centerDistSq) / (halfChord - tProj);
+  } else {
+    tHit = tProj + halfChord;
+  }
+  return tHit > 0.0 ? tHit : -1.0;
+}
+
+/** CPU contract mirror of light_finite_sphere_delta_le (Dirac delta ray surface radiance Le). */
+export function evaluateFiniteSphereDeltaRayLe(
+  centerDistance: number,
+  tHit: number,
+  intensity: Vec3,
+  radius: number,
+  cutoff: number,
+  smoothM2: number
+): Vec3 {
+  if (!(radius > 0.0) || !(tHit > 0.0)) {
+    return [0, 0, 0];
+  }
+  const t2 = tHit * tHit;
+  let factor = 1.0;
+  if (smoothM2 > 0.0) {
+    factor = quadraticSmoothFactor(t2, smoothM2) * sampleDistanceWindow(t2, cutoff);
+  } else {
+    if (centerDistance <= radius) {
+      return [0, 0, 0];
+    }
+    factor = finiteSphereSurfaceWindow(centerDistance, radius, cutoff);
+  }
+  if (!(factor > 0.0)) {
+    return [0, 0, 0];
+  }
+  const scale = factor / (Math.PI * radius * radius);
+  return [intensity[0] * scale, intensity[1] * scale, intensity[2] * scale];
+}

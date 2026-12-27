@@ -15,6 +15,7 @@ import { abbaNetWin, timingInvalidReason } from "./lib/roofline-model.mjs";
 import { sampleGpuClocks, clockInvalidReason } from "./lib/gpu-clock.mjs";
 import {
   SECONDARY_CENSUS_SCHEMA,
+  attributeSecondaryTransportWaveWork,
   evaluateTransportProductQualification,
   verifySecondaryCensusLayout
 } from "./lib/transport-proof.mjs";
@@ -495,7 +496,17 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
     const stopped = await Promise.race([capture.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 5))]);
     if (stopped) throw new Error("capture stopped before recording");
   }
+  await renderer.device.queue.onSubmittedWorkDone();
+  const activeClockBefore =
+    (coreGv || coreTransport) && typeof globalThis.__eeSampleActiveGpuClock === "function"
+      ? await globalThis.__eeSampleActiveGpuClock()
+      : null;
   for (let index = 0; index < frames; index++) observations.push(await step(index, true));
+  await renderer.device.queue.onSubmittedWorkDone();
+  const activeClockAfter =
+    (coreGv || coreTransport) && typeof globalThis.__eeSampleActiveGpuClock === "function"
+      ? await globalThis.__eeSampleActiveGpuClock()
+      : null;
   const report = await capture;
   await finishGvProofs();
   const { document, timestampResolution, state, reasons } = report;
@@ -504,6 +515,7 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
     ({ key, context, timings, outcome, finalization, incompleteReasons })), catalog: document.catalogs.scopes,
     device: renderer.adapter_info, features: [...renderer.device.features].sort(), timestampResolution, state, reasons,
     pending: { queued, active, failed }, bootstrap: renderer.sceneUsesBootstrapShading(bridge.scene), mode,
+    ...(activeClockBefore && activeClockAfter ? { activeClock: { before: activeClockBefore, after: activeClockAfter } } : {}),
     ...(event === "core-baseline" ? { fullDocument:document } : {}) };
 }
 
@@ -729,7 +741,26 @@ export function coreTransportNet(legs){
     shared:n=>n.startsWith("Shared secondary/")
   };
   const measure=match=>coreGvNet(legs.map(l=>({...l,frames:l.frames.map(f=>({...f,commandMs:transportUnion(l,f,match)}))})));
+  const frameUncoveredMs = (f) =>
+    typeof f.uncoveredMs === "number" && Number.isFinite(f.uncoveredMs)
+      ? f.uncoveredMs
+      : Math.max(0, (f.commandMs ?? 0) - (f.unionMs ?? 0));
+  const uncovered = coreGvNet(
+    legs.map((l) => ({
+      ...l,
+      frames: l.frames.map((f) => ({ ...f, commandMs: frameUncoveredMs(f) }))
+    }))
+  );
   const product=measure(n=>Object.values(domains).some(test=>test(n)));
+  const productPlusUncovered = coreGvNet(
+    legs.map((l) => ({
+      ...l,
+      frames: l.frames.map((f) => ({
+        ...f,
+        commandMs: transportUnion(l, f, (n) => Object.values(domains).some((test) => test(n))) + frameUncoveredMs(f)
+      }))
+    }))
+  );
   const breakdown=Object.fromEntries(Object.entries(domains).map(([name,test])=>[name,{
     ...measure(test),activeScopes:[...new Set(legs.flatMap(l=>l.frames.flatMap(f=>f.rows.filter(r=>r.status==="available"&&test(l.catalog.find(c=>c.id===r.id)?.name??"")).map(r=>r.id))))].sort((a,b)=>a-b)
   }]));
@@ -738,6 +769,8 @@ export function coreTransportNet(legs){
       comparisonKind,
       full,
       product,
+      uncovered,
+      productPlusUncovered,
       breakdown,
       status: "AA_NOISE_BASELINE_ONLY",
       note: "Repeated runs of the identical configuration serve solely as A/A stability and noise baseline; never eligible as A1/B architectural net-win proof."
@@ -747,9 +780,11 @@ export function coreTransportNet(legs){
     comparisonKind,
     full,
     product,
+    uncovered,
+    productPlusUncovered,
     breakdown,
-    status: full.status === "PASS" && product.status === "PASS" ? "PASS" : "UNCOVERED",
-    note: "Exact union of actual domain GPU timestamp intervals, no summed overlapping scope gains. Necessary physical repair common to both legs."
+    status: full.status === "PASS" && (product.status === "PASS" || productPlusUncovered.status === "PASS") ? "PASS" : "UNCOVERED",
+    note: "Exact union of actual domain GPU timestamp intervals plus uncovered non-pass encoder work (e.g. clearBuffer), no summed overlapping scope gains. Necessary physical repair common to both legs."
   };
 }
 async function coreTransportRaw(session,directory,options){
@@ -939,7 +974,10 @@ async function recordLeg(session, options, mode, value, leg) {
   if (mode === "split") await page.evaluate(installDispatchProbe, { target: options.scope, mode });
   const result = await page.evaluate(recordPage, { ...options, mode, value });
   if (mode === "split") await page.evaluate(() => globalThis.shortProbe.uninstall());
-  const { observations, frames, catalog, ...detail } = result;
+  const { observations, frames, catalog, activeClock, ...detail } = result;
+  if (activeClock?.before && activeClock?.after) {
+    leg.clock = activeClock;
+  }
   const input = verifyInput(await page.evaluate(rendererInput), options.scale);
   const { viewFrame, configHash, ...grid } = input;
   if (options.variable && grid.effects[options.variable] !== Boolean(value)) throw new Error("variable not consumed");
@@ -1003,6 +1041,9 @@ export async function shortBench(command, args, inspectScene) {
     const run = async () => {
       session = await openSession({ viewport: options.viewport });
       if (cancelled) return session.close();
+      if (["core-gv", "core-transport"].includes(options.event)) {
+        await session.page.exposeFunction("__eeSampleActiveGpuClock", () => sampleGpuClocks());
+      }
       if (options.event === "coat") {
         const { installCoatLab } = await import("./lib/coat-lab.mjs");
         await session.page.addInitScript(installCoatLab);
@@ -1071,6 +1112,12 @@ export async function shortBench(command, args, inspectScene) {
             }
           }
           report.coreTransport.censusSchema = SECONDARY_CENSUS_SCHEMA;
+          if (preflight.census?.counts) {
+            report.coreTransport.waveAttribution = attributeSecondaryTransportWaveWork(preflight.census, {
+              secondaryDomains: preflight.witness?.transport?.opticalQualification?.secondaryDomains,
+              sharedReceipt: preflight.witness?.transport?.shared
+            });
+          }
           report.coreTransport.opticalResolved=preflight.opticalPending===0&&preflight.glassPending===0;
           if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("transport census source changed");
           if(options["transport-census"]==="1"||!routeQualified||!report.coreTransport.opticalResolved){report.coreTransport.status="CENSUS_CAPTURED_NO_P";return;}
@@ -1104,12 +1151,12 @@ export async function shortBench(command, args, inspectScene) {
         if(["core-gv","core-transport"].includes(options.event))leg.clock={before:sampleGpuClocks()};
         await recordLeg(session, options, mode, value, leg);
         if(options.event==="core-gv"){
-          leg.clock.after=sampleGpuClocks();
+          leg.clock.after ??= sampleGpuClocks();
           leg.qualified=leg.state==="finalized"&&leg.bootstrap===false&&!Object.values(leg.pending).some(Boolean)&&leg.frames.every(f=>coreGvQualified(f.observed,value));
           if(!leg.qualified)throw Error(`core-gv leg ${index} did not consume the actual requested route/full world support`);
           compareShort(report.legs[0],leg);
         }
-        if(options.event==="core-transport"){leg.clock.after=sampleGpuClocks();leg.qualified=leg.frames.every(f=>coreTransportQualified(f.observed,value,options.transportDensity));if(!leg.qualified)throw Error("actual transport route did not activate "+index);compareShort(report.legs[0],leg);if(!sameTransportMotion(report.legs[0],leg))throw Error("actual transport sample/lighting phase mismatch "+index);}
+        if(options.event==="core-transport"){leg.clock.after ??= sampleGpuClocks();leg.qualified=leg.frames.every(f=>coreTransportQualified(f.observed,value,options.transportDensity));if(!leg.qualified)throw Error("actual transport route did not activate "+index);compareShort(report.legs[0],leg);if(!sameTransportMotion(report.legs[0],leg))throw Error("actual transport sample/lighting phase mismatch "+index);}
         leg.wallMs = Date.now() - began;
       }
       if(options.event==="core-baseline"){
@@ -1130,7 +1177,24 @@ export async function shortBench(command, args, inspectScene) {
         report.coreGv.status=net.status==="PASS"&&report.coreGv.raw.status==="PASS"&&(options["gv-product"]!=="1"||report.coreGv.productWork.pass)?"PASS":"UNCOVERED";
       }
       if(options.event==="core-transport"){
-        report.coreTransport={...report.coreTransport,net:coreTransportNet(report.legs)};
+        const net = coreTransportNet(report.legs);
+        report.coreTransport={...report.coreTransport,net};
+        if (report.coreTransport.preflight?.census?.counts) {
+          const sharedLegMeans = net.breakdown?.shared?.candidate?.legMeansMs;
+          const bSharedDomainMs =
+            Array.isArray(sharedLegMeans) && sharedLegMeans.length >= 3
+              ? 0.5 * (Number(sharedLegMeans[1]) + Number(sharedLegMeans[2]))
+              : null;
+          report.coreTransport.waveAttribution = attributeSecondaryTransportWaveWork(
+            report.coreTransport.preflight.census,
+            {
+              secondaryDomains: report.coreTransport.preflight.witness?.transport?.opticalQualification?.secondaryDomains,
+              sharedReceipt: report.coreTransport.preflight.witness?.transport?.shared,
+              sharedDomainMs: bSharedDomainMs,
+              legs: report.legs
+            }
+          );
+        }
         report.coreTransport.raw=await coreTransportRaw(session,join(directory,"core-transport-"+start),options);
         if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("transport source changed");
         report.coreTransport.status =

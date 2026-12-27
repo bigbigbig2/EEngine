@@ -7,6 +7,7 @@ import {
 } from "../../engine/.test-dist/shaders/gi/gi_secondary_medium.js";
 import {
   SECONDARY_CENSUS_SCHEMA,
+  attributeSecondaryTransportWaveWork,
   evaluateStochasticTransportEquivalence,
   evaluateTransportProductQualification,
   expectedSecondaryPathWords,
@@ -611,4 +612,172 @@ test("Round-3 Closure: transport-proof rejects missing required evidence and for
   assert.equal(aaNet.comparisonKind, "AA_NOISE_BASELINE");
   assert.equal(aaNet.status, "AA_NOISE_BASELINE_ONLY");
   assert.notEqual(aaNet.status, "PASS");
+});
+
+test("attributeSecondaryTransportWaveWork separates active ray-bounce work from empty 16-wave/chunk dispatches and coreTransportNet accounts for uncovered clearBuffer savings", () => {
+  const makeWaveRow = (product, batch, depth, count, active, localReq = 0) => {
+    const words = new Array(80).fill(0);
+    words[0] = active;
+    words[1] = active > 0 ? Math.ceil(active * 0.5) : 0;
+    words[70] = localReq;
+    return {
+      schemaVersion: 2,
+      mediumIdentityVersion: 3,
+      mediumCertHeaderVec4s: 4,
+      product,
+      batch,
+      depth,
+      count,
+      pathWords: 76,
+      dielectric: true,
+      medium: true,
+      words
+    };
+  };
+
+  const counts = [];
+  // Reflection: 2 chunks (chunk 0 active up to depth 2, chunk 1 completely empty across 17 rows)
+  for (let d = 0; d <= 16; d++) {
+    const active = d === 0 ? 1000 : d === 1 ? 400 : d === 2 ? 100 : 0;
+    counts.push(makeWaveRow("reflection", 0, d, 98304, active, active > 0 ? 50 : 0));
+  }
+  for (let d = 0; d <= 16; d++) {
+    counts.push(makeWaveRow("reflection", 1, d, 98304, 0, 0));
+  }
+  // Glass: 1 chunk active at depth 0..1
+  for (let d = 0; d <= 16; d++) {
+    const active = d === 0 ? 2000 : d === 1 ? 800 : 0;
+    counts.push(makeWaveRow("glass", 2, d, 98304, active, active > 0 ? 80 : 0));
+  }
+
+  const attr = attributeSecondaryTransportWaveWork(
+    { counts },
+    {
+      secondaryDomains: {
+        "gi-source-exact": {
+          encodedWaves: 32,
+          admittedCount: 114432,
+          gpuActualWorkCount: 0
+        }
+      },
+      sharedReceipt: { encodedServiceWaves: 83 },
+      sharedDomainMs: 160.0,
+      measuredScope400PassesPerFrame: 664
+    }
+  );
+
+  assert.equal(attr.totalEncodedChunks, 5); // 2 reflection + 1 glass + 2 synthetic gi-source-exact
+  assert.equal(attr.totalActiveChunks, 2);
+  assert.equal(attr.totalEmptyChunks, 3);
+  assert.equal(attr.totalEncodedWaves, 17 * 3 + 32); // 83 waves
+  assert.equal(attr.totalActiveWaves, 5); // 3 reflection + 2 glass
+  assert.equal(attr.totalEmptyWaves, 78);
+  assert.equal(attr.totalPrimaryRays, 3000);
+  assert.equal(attr.totalActiveRayBounces, 1500 + 2800);
+  assert.equal(attr.globalMaxActiveDepth, 2);
+  assert.equal(attr.totalLocalShadowRequests, 150 + 160);
+  assert.ok(attr.emptyWaveFraction > 0.9);
+  assert.ok(attr.costAttribution !== null);
+  assert.equal(attr.costAttribution.attributionSource, "pass-count-analytical-fallback");
+  assert.ok(attr.costAttribution.estimatedEmptyWaveComputePasses > 500);
+  assert.ok(attr.costAttribution.estimatedEmptyPassSchedulingOverheadRangeMs[1] > 0);
+
+  // Verify hardware-timestamp attribution from timed A1/B legs without double-counting non-wave clearBuffer
+  // or active interleaved Scope 326 passes as "inter-pass barrier gap".
+  const buildWaveLeg = (value, clearBufferGapNs) => {
+    const rows = [{ id: 227, status: "available", rawStartNs: "0", rawEndNs: "200000000" }];
+    let cursor = 1_000_000n;
+    // Pre-wave clearBuffer gap before first Scope 400 pass (must NEVER be counted as Scope 400 barrier gap!)
+    rows.push({ id: 322, status: "available", rawStartNs: String(cursor), rawEndNs: String(cursor + 500_000n) });
+    cursor += 500_000n + BigInt(clearBufferGapNs);
+    // Active wave: 2 active Scope 400 passes (500 us each, 2 us adjacent gap) + 1 active Scope 326 pass (25 us, 1 us transition gaps)
+    rows.push({ id: 400, status: "available", rawStartNs: String(cursor), rawEndNs: String(cursor + 500_000n) });
+    cursor += 502_000n;
+    rows.push({ id: 400, status: "available", rawStartNs: String(cursor), rawEndNs: String(cursor + 500_000n) });
+    cursor += 501_000n;
+    rows.push({ id: 326, status: "available", rawStartNs: String(cursor), rawEndNs: String(cursor + 25_000n) });
+    cursor += 26_000n;
+    // Empty wave: 2 empty Scope 400 passes (8 us each, 1 us adjacent gap) + 1 empty Scope 326 pass (5 us) + 1 trailing empty Scope 400 pass (8 us)
+    rows.push({ id: 400, status: "available", rawStartNs: String(cursor), rawEndNs: String(cursor + 8_000n) });
+    cursor += 9_000n;
+    rows.push({ id: 400, status: "available", rawStartNs: String(cursor), rawEndNs: String(cursor + 8_000n) });
+    cursor += 9_000n;
+    rows.push({ id: 326, status: "available", rawStartNs: String(cursor), rawEndNs: String(cursor + 5_000n) });
+    cursor += 6_000n;
+    rows.push({ id: 400, status: "available", rawStartNs: String(cursor), rawEndNs: String(cursor + 8_000n) });
+    return { value, frames: [{ rows }] };
+  };
+  const hwAttr = attributeSecondaryTransportWaveWork(
+    { counts },
+    {
+      legs: [buildWaveLeg(0, 35_000_000), buildWaveLeg(1, 2_000_000)]
+    }
+  );
+  assert.ok(hwAttr.costAttribution !== null);
+  assert.equal(hwAttr.costAttribution.attributionSource, "hardware-gpu-timestamps");
+  assert.equal(hwAttr.hardwareTimestampAttribution.B.scope400PassesPerFrame, 5);
+  assert.equal(hwAttr.hardwareTimestampAttribution.B.scope400ActiveKernelMs, 1.0);
+  assert.equal(hwAttr.hardwareTimestampAttribution.B.scope400EmptyOrTinyKernelMs, 0.024);
+  assert.equal(hwAttr.hardwareTimestampAttribution.B.scope400AdjacentInterPassGapMs, 0.003);
+  assert.equal(hwAttr.hardwareTimestampAttribution.B.interleavedScope326ActiveKernelMs, 0.025);
+  assert.equal(hwAttr.hardwareTimestampAttribution.B.interleavedScope326EmptyKernelMs, 0.005);
+  // Pre-wave 35 ms clearBuffer in A1 is NOT double-counted inside A1's Scope 400 barrier gap!
+  assert.equal(hwAttr.hardwareTimestampAttribution.A1.scope400AdjacentInterPassGapMs, 0.003);
+  assert.ok(hwAttr.hardwareTimestampAttribution.A1.totalEmptyWaveAndPassSchedulingOverheadMs < 0.1);
+
+  // Verify coreTransportNet accounts for non-pass uncoveredMs (e.g. command.clearBuffer elimination)
+  // when scope tags redistribute between GI (322) and Shared (400).
+  const okClock = {
+    available: true,
+    smMHz: 1920,
+    memMHz: 6001,
+    maxSmMHz: 1935,
+    throttle: "0x0000000000000000"
+  };
+  const makeAbLeg = (value, giMs, sharedMs, uncoveredMs) => {
+    const unionMs = giMs + sharedMs;
+    const commandMs = unionMs + uncoveredMs;
+    return {
+      value,
+      timestampResolution: { samples: 64, gcdNs: 1, quantized: false },
+      clock: { before: okClock, after: okClock },
+      catalog: [
+        { id: 322, name: "GI/world birth query" },
+        { id: 400, name: "Shared secondary/transport" }
+      ],
+      frames: Array.from({ length: 32 }, (_, idx) => ({
+        commandMs: commandMs + (idx % 2 === 0 ? 0.01 : -0.01),
+        unionMs,
+        uncoveredMs: uncoveredMs + (idx % 2 === 0 ? 0.01 : -0.01),
+        observed: { transport: { coherent: false } },
+        rows: [
+          { id: 322, status: "available", rawStartNs: "0", rawEndNs: String(Math.round(giMs * 1e6)) },
+          {
+            id: 400,
+            status: "available",
+            rawStartNs: String(Math.round(giMs * 1e6)),
+            rawEndNs: String(Math.round((giMs + sharedMs) * 1e6))
+          }
+        ]
+      }))
+    };
+  };
+  // A1: GI=83ms, Shared=80ms (union=163ms), uncovered=36ms (clearBuffer) -> command=199ms
+  // B:  GI=3ms,  Shared=160ms (union=163ms), uncovered=2.5ms            -> command=165.5ms (-33.5ms!)
+  const abLegs = [
+    makeAbLeg(0, 83, 80, 36),
+    makeAbLeg(0, 83, 80, 36),
+    makeAbLeg(0, 83, 80, 36),
+    makeAbLeg(0, 83, 80, 36),
+    makeAbLeg(0, 83, 80, 36),
+    makeAbLeg(1, 3, 160, 2.5),
+    makeAbLeg(1, 3, 160, 2.5),
+    makeAbLeg(0, 83, 80, 36)
+  ];
+  const abNet = coreTransportNet(abLegs);
+  assert.equal(abNet.comparisonKind, "AB_PAIRED_COMPARISON");
+  assert.equal(abNet.full.status, "PASS");
+  assert.equal(abNet.uncovered.status, "PASS");
+  assert.equal(abNet.productPlusUncovered.status, "PASS");
+  assert.equal(abNet.status, "PASS");
 });

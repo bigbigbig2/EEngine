@@ -256,7 +256,17 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  if !celestial{
    if !(q.distance>0.0&&q.distance<1.0e20){sec_direct_pending(i,20u);return;}
    let delta=p+q.direction*q.distance-ro;let t=length(delta);
-   far=bitcast<f32>(bitcast<u32>(t)-1u);if !(far>0.0005){sec_direct_pending(i,21u);return;}
+   if !(t>0.0005){
+     if mustBlock{sec_direct_pending(i,21u);return;}
+     localResults[i]=vec4f(weighted*aperture,1.0);return;
+   }
+   far=bitcast<f32>(bitcast<u32>(t)-1u);
+   if !(far>0.0005){
+     // q.distance > 0 is already proved; far <= 0.0005 means the normal-offset
+     // ray interval [0.0005, far] to a flush emitter surface is empty.
+     if mustBlock{sec_direct_pending(i,21u);return;}
+     localResults[i]=vec4f(weighted*aperture,1.0);return;
+   }
    direction=delta/t;
  }
  let slot=atomicAdd(&args[3],1u);

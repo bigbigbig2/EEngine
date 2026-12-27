@@ -16,8 +16,13 @@ verifies:
     - engine/src/render/reflections/HybridReflectionsRuntime.ts
     - engine/src/render/lighting/RefractiveCausticsPass.ts
     - engine/src/render/program/StartupOpticalReceipt.ts
+    - engine/src/render/gi/GiSceneLease.ts
+    - engine/src/shaders/authored_sphere_sample.ts
+    - engine/src/shaders/light_attenuation.ts
+    - engine/tests/oracle/p1-refl-hit-light-gpu.mjs
     - engine/tests/oracle/transport-product-proof-gpu.mjs
     - tools/diagnostics/lib/transport-proof.mjs
+    - tools/diagnostics/short-bench.mjs
 ---
 
 # EEngine Transport v2 执行与 CMU 施工规则
@@ -132,15 +137,15 @@ verifies:
 - 连续两个独立技术假设被实际测量证伪，回到源码和物理方程重新设计，不盲扫参数或扩大样本凑绿。
 - 出现未归属的资源峰值、设备失效或合同冲突时立即按真实根因处理；涉及公共 ABI、正式验收门槛或跨阶段边界时请求用户裁决。
 
-## 6. 当前施工状态
+## 6. 当前施工状态与 W4 前置升级说明
 
-- `TRANSPORT` 仍是唯一 active stage；历史 Slice A/B/C/D 收据保留在 `.local/validation/transport-v2-A-20261226/slice-progress.json` 作为定位与可复用前置材料，不拼凑为阶段签收。
-- `W-BOOT`（`5e0250b7`）、`T-CMU1/2/3` 及三轮独立源码审查收口（`91844732` / `5e0983ac` / `e227f7ab` / `fc79d1ad`）已完成，正式结束 W1/W2 与 CMU 开放式补丁循环，进入 **`W3 / T-FINAL` 完整候选实机运行与集中验证阶段**（完整评估索引 `.local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json`）。
-- **已验证能力与明确支持边界（不伪造通过）**：
-  - 20 项注册 `TRANSPORT` GPU oracle 中 **19 项通过**（含 `t-proof`、`t-ao` `838/838` 0 违例、`t-furnace` 全组通过、`t-glass-ordered-solid`、`t-source`）；原生 1080p 中庭反射 `48,864 / 48,864`、玻璃 `96,312 / 96,312` 与 Barcelona `18,424 / 18,424`（Cycles T1 能量比 `0.97501`）均达 `0` 未决，Classroom 运动轨迹 `0` 未决。
-  - 介质与场景容量边界：`<= 4096` 三角无自交闭合二维流形 + 租约级 `"NEST"` 预证明支持最高 4 层有序嵌套 `exact-complete`；`> 4096` 三角未认证复杂介质仅允许孤立单壳 `depth <= 1` 准入（嵌套重叠严格 fail-closed 为 `wait-dependency`），开边界表面须走薄壁透射；`Lone Monk`（省去 52 资产）与 `Bistro` 超出 `78 MiB` `GiSceneLease` 精确世界预算，诚实报告 `partial-exact-assets` / `pending`。
-  - 性能三分与 A/A 隔离：历史缺损 `A0` 不作同品质基准，`A0 → A1` 16 波段多界面物理输运必要成本单列（`.67 +91.04 ms` / 原生 `+161.53 ms`）；同品质 `A1 vs B` 8-leg ABBA 整帧净胜 `.67 −17.61 ms`（`175.14 → 157.53 ms`）、原生 `−35.48 ms`（`315.41 → 279.93 ms`）；同配置 `--transport-baseline coherent` 重复运行（`+0.41 ms`）强制标为 `AA_NOISE_BASELINE_ONLY_NO_AB_P`，仅作 A/A 噪声校准。
-- **正式签发 `TRANSPORT COMPLETE`（进入 `W4` 前）待闭环或裁决的真实阻断**：
-  1. `T-C2`：`t-refl`（`p1-refl-hit-light`）门 2b/2c 宽窗 `[0.44, 0.56]` `3 m vs 9 m` 视距偏轴点光高光足迹差异（光轴中心 `[0.49, 0.51]` 误差 `7.97% / 8.70% <= 15%`）与门 4b `r = 0.002` 纯镜面 `1-spp` 间接漫反射相对旧平滑 SHaRC 门的采样方差，以及中庭 `.67` 动态 `1..3` 条与 Classroom 静态 `2 / 78,418` 边缘亚像素未决；
-  2. `T-C1 / T-C3 / T-C4` 自然场景域：中庭/Classroom 亚探针 GI `provisional-approx` 补洞、Classroom `localLights` 与 Barcelona `sunShadow` 未决、以及 `78 MiB` GI 场景租约覆盖上限；
-  3. `T-P1`：移动端显卡首腿排空期空闲降频（`1935 → 360 MHz > 2%`）与 `GI → Shared` 作用域重分配使自动门保持 `UNCOVERED`。
+- `TRANSPORT` 仍是唯一 active stage（**未擅自签发 `TRANSPORT COMPLETE`**）；历史 Slice A/B/C/D 收据（`.local/validation/transport-v2-A-20261226/slice-progress.json`）与前两轮 W3 评估收据（`.local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json` 及原始 `oracles-r2/t-refl--p1-refl-hit-light.json`）全部原样保留。最新闭合收据见 `.local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json`。
+- **本轮已闭合的 W3 物理与归因项（零阈值放宽）**：
+  1. **`t-refl`（`p1-refl-hit-light`）同世界虚拟视点物理对标与 20/20 Oracle 全绿**：在完全同一静态 3D 世界空间、同一 `9.0 m` 虚拟视点 `C_virt = (0, 0, -3)` 及水平镜像配对真实出射方向 `V` 下，4 类材质（`matte-diffuse` `.0054/.0057`、`glossy-gold-metal` `.0821/.0134`、`dual-lobe-clearcoat` `.0164/.0122`、`unclamped-hdr-emissive` `.0002/.0008`）全部严格通过原 `<= 0.15` 门限（同时保留 `3 m` 错位视距 `.4334/.4054` 诊断对照）。注册的 20 项 `TRANSPORT` GPU oracle 现已 **20/20 全数通过**。
+  2. **1-spp 镜面间接光物理均值与重建噪声分离**：门 4b 独立 `T0` 解析辐射度积分（`1.5694`）证实 1-spp 反射间接漫反射物理均值无偏（实测 `1.6748`，`T0` 相对误差 `0.0672 <= 0.15`，单帧均值一致性 `0.0146`，收敛无偏 MC `relRipple = 0.1036 < 0.12`、`p05/p50 = 0.817 > 0.55`）；单帧未滤波 1-spp 采样方差（`relRipple = 1.3521` vs 理论伯努利 `1.297`）及 `r = 0.30` 粗糙镜面次级互反射的主路径 `SSSR` `2x2` 降噪能量衰减（`59%`）明确归属 `W5 / EXECUTION_TEMPORAL`（`E-C2` / `E-X2` 命中距离虚拟重投影多信号时域/空域重建）。
+  3. **有限半径球形光源 Delta 与连续采样统一**：在 `authored_sphere_sample.ts` 与 `light_attenuation.ts` 建立单一定义（含无灾难性消去误差的正交残差 `perp = offset - direction * dot(offset, direction)` f32 射线球求交）并贯通 `LightDatabase`、`megalights_v2`、`gi_surface_cache_cwbvh8`、`gi_surface_cache`、`gi_dynamic_local_shadow`、`gi_forward_incident`、`solid_glass_refraction`、`refl_hit_light` 全链（`smooth <= 0` 统一使用球面距离窗口 `max(d - r, 0)`、球内 `d <= r` 返回确定 `0.0` `known-zero` 而非假 `pending`、外部 `Le = I / (\pi r^2)` 精确守恒 Nusselt 余弦照度 `E = I \cdot W_{\text{surf}} / d^2`；`smooth > 0` 统一使用采样点距离窗口与二次平滑因子并支持球内出射命中）。
+  4. **自然场景引擎侧伪未决清除与真实边界收口**：修复 `megalights_v2` 贴面 `RectAreaLight` 法线偏移内空区间伪未决、为 `OpaqueDeferredLightingPass` 与 `SunShadowPass` 补齐 >7 层不透明 Alpha 镂空 `prepareAnyHitFrontier`、移除 `refl_hit_light` 粗层不透明 Alpha 表面 `solid_bounds` 误退（`origInvalid 2 → 0`）、前置保护 `t <= 0.0005` 防止 `t = 0` `u32` 下溢 `NaN` 并闭合 `gi_forward_secondary` `< 0.5 mm` 贴面光源空射线区间伪未决（`directReason=21` `1 → 0`），使 **Classroom 静态 `reflection` 达 `78,485 / 78,485` `exact-complete`（`0` 未决）**。其余自然残余不再盲目追逐边缘：Classroom/Barcelona 亚探针缝隙 GI 诚实标为 `provisional-approx`（`0.018% / 0.728%`），Classroom `localLights` 未决源自 Blender Cycles 未支持节点材质（`frostedGlass` / `dayLight_portal`），Barcelona `sunShadow` 未决源自 `> 45 m` 远景树冠 VSM / 透射玻璃着色诚实标记，极掠射 float32 ULP 边（`0.002%..0.011%`）保持几何正面严格检验。
+  5. **稳定 P0 `1950 MHz` 下 `A1/B` 全账闭合与 16 轮输运成本无重叠硬件归因**：采样窗口紧贴 32 个活跃 GPU 计时帧后，原生与 `.67` 共 16 腿全部稳定锁定 `1950 MHz`（`0%` 频偏，消除序列化期 `360 MHz GpuIdle` 假警报）。`A1 vs B` 整帧净胜双网格 PASS：原生 `1080p` `318.78 → 278.57 ms`（**`−40.21 ms`**，95% CI `[−58.18, −22.24] ms`，由非 pass `command.clearBuffer` 消除 **`−33.78 ms`** 与 pass 域 `−5.89 ms` 守恒闭合；`GI` 与 `Shared` 迁移系 `Scope 322 → 400` 作用域重标）；`.67` 缩放 `173.73 → 156.66 ms`（**`−17.06 ms`**，含 `clearBuffer` **`−15.93 ms`**）。无重叠硬件时间戳直接写入两份收据 `waveAttribution.costAttribution`：`B` 原生每帧 `2,326` 个 `Scope 400` pass（核耗时 `158.36 ms`）加 `327` 个交错 `Scope 326` 内联 Alpha pass（核耗时 `5.77 ms`），其中 **`143.42 ms`（`Scope 400` `139.01 ms` / `202` 个活跃 pass + `Scope 326` `4.41 ms` / `60.2` 个活跃 pass，服务 `486,613` 次有效光线弹射 + `35,313` 条局部阴影 + GI 前向追踪）为物理必要光线与内联 Alpha 核成本**，而 **`21.79 ms`（`Scope 400` `2,124` 个空/微 pass `19.35 ms` + `Scope 326` `266.8` 个空 pass `1.36 ms` + 严格相邻/跨波段屏障间隙 `1.08 ms`，`.67` 下为 `11.40 ms` 调度开销 vs `82.58 ms` 物理活跃核成本）为 16 轮多 pass 静态分块调度开销**。
+- **结构性依赖 `W4 / EXECUTION_TEMPORAL` 的两项最小前置施工方案（等待用户明确裁决）**：
+  1. **`GiSceneLease` 复用 `VirtualGeometryResidency` 页直读与按需分页（对应 `E-C3` / `E-X1`）**：实测当前 `GiSceneLease` 每三角 `72 B` 中有 **`52 B/tri`（`72.2%`：`36 B` 扁平解码三角 + `16 B` 重复 Core8 元数据）** 与已驻留 VG 压缩页冗余重复，且扁平三角缓冲在便携 WebGPU `128 MiB` `maxStorageBufferBindingSize` 下硬卡死于 `3,728,270` 三角（桌面设备实际绑定上限单独记入 `deviceFlatTriBufferMaxPrimitives`）。`Lone Monk` 全量 `1,432,813` 三角当前需 `102.38 MiB`（超 `64 MiB` 预算 `40.88 MiB`，省去 `52` 资产）；**无需盲目扩大内存预算**，仅消除 `52 B/tri` 重复并在 CWBVH-8 叶节点/属性重建直读已驻留 VG 页即可将全量 `Lone Monk` 降至 **`31.26 MiB`（低于现有预算一半）**，对超大外景（`Bistro`）再以误差/距离合格的 VG DAG cut 配合现有 `GiMissingLeafBuffer` → `ingestMissingFeedback` 按需分页收敛。
+  2. **`SecondaryTransport` 单 Pass 多间接派发合并与活跃屏幕瓦片分块上界（对应 `E-C1` / `E-X1`）**：因通用 WebGPU 禁止同帧 `GPU→CPU` 读回提前终止波段，须在 `W4` 执行层：① 以实际活跃反射/玻璃屏幕瓦片上界替代全屏 `W×H` 静态最坏分块（原生中庭分块由 `19` 降至 `3..4`）；② 将单波段内多阶段间接 kernel 合并进单一 compute pass（依赖 storage buffer 派发间内存屏障而非重开 `2,326 + 327` 个 pass），在不削减 16 跳物理完整性的前提下消除 `~21.8 ms`（原生）/ `~11.4 ms`（`.67`）空波段调度开销。

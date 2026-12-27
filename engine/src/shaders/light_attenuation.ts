@@ -57,20 +57,144 @@ fn light_grid_authored_sky_le(grid:ptr<storage,array<u32>,read>, type_tag:f32, w
     let base=arrayLength(grid)-offset;
     return ee_authored_sky_le(grid,base,wo,-emitter_direction,select(1.0,0.0,dot(wo,emitter_direction)>0.0));
 }
+fn light_finite_sphere_surface_window(
+    center_distance: f32,
+    radius: f32,
+    cutoff: f32
+) -> f32 {
+    if (cutoff <= 0.0 || cutoff >= 1.0e18) {
+        return 1.0;
+    }
+    let surface_distance = max(0.0, center_distance - max(radius, 0.0));
+    let ratio = surface_distance / cutoff;
+    let ratio2 = ratio * ratio;
+    let w = max(0.0, 1.0 - ratio2 * ratio2);
+    return w * w;
+}
+
+fn light_sample_distance_window(
+    sample_distance_sq: f32,
+    cutoff: f32
+) -> f32 {
+    if (cutoff <= 0.0 || cutoff >= 1.0e18) {
+        return 1.0;
+    }
+    let ratio2 = sample_distance_sq / (cutoff * cutoff);
+    let w = max(0.0, 1.0 - ratio2 * ratio2);
+    return w * w;
+}
+
 fn authored_sphere_sample_incident(s: EeAuthoredSphereSample, intensity:vec3f, radius:f32, cutoff:f32, smooth_factor:f32)->vec3f {
     if (!s.valid) { return vec3f(0.0); }
-    var window=1.0;
-    if(cutoff>0.0 && cutoff<1e18){
-      let ratio=s.distance_sq/(cutoff*cutoff);
-      let w=max(0.0,1.0-ratio*ratio);
-      window=w*w;
-    }
+    let window = light_sample_distance_window(s.distance_sq, cutoff);
     let factor=light_quadratic_smooth_factor(s.distance_sq,smooth_factor)*window;
     if(s.delta){return intensity*(factor/s.distance_sq);}
     // Point intensity is radiant flux/(4*pi). A normalized Lambertian
     // sphere has authored surface Le=I/(pi*r^2). Uniform solid-angle
     // proposal returns that Le divided by its actual continuous PDF.
     return intensity*(factor/(3.141592653589793*radius*radius*s.pdf_omega));
+}
+
+// Unified continuous solid-angle incident estimator for finite-radius spherical lights:
+// - smooth_m2 > 0: Cycles Quadratic-Smooth law evaluated at actual sample distance t (exterior & interior).
+// - smooth_m2 <= 0: Outward one-sided Lambertian sphere (known-zero for center_distance <= r) with
+//   surface-distance cutoff window W_surf(center_distance, r, cutoff), matching light_sphere_distance_attenuation
+//   and light_finite_sphere_delta_le identically.
+fn light_finite_sphere_sample_incident(
+    sample: EeAuthoredSphereSample,
+    center_distance: f32,
+    intensity: vec3f,
+    radius: f32,
+    cutoff: f32,
+    smooth_m2: f32
+) -> vec3f {
+    if (!sample.valid) {
+        return vec3f(0.0);
+    }
+    let r = max(radius, 0.0);
+    if (smooth_m2 > 0.0) {
+        return authored_sphere_sample_incident(sample, intensity, r, cutoff, smooth_m2);
+    }
+    if (r > 0.0 && center_distance <= r) {
+        return vec3f(0.0);
+    }
+    let window = light_finite_sphere_surface_window(center_distance, r, cutoff);
+    if (!(window > 0.0)) {
+        return vec3f(0.0);
+    }
+    if (sample.delta) {
+        let dist_eff = max(sqrt(sample.distance_sq), 1.0e-2);
+        return intensity * (window / (dist_eff * dist_eff));
+    }
+    return intensity * (window / (3.141592653589793 * r * r * sample.pdf_omega));
+}
+
+// Unified Dirac delta ray-sphere intersection distance (returns -1.0 on miss or zero-measure source).
+// Outward one-sided spheres (smooth_m2 <= 0) emit outward only (no interior hit when center_dist_sq <= r^2);
+// Cycles Quadratic-Smooth authored spheres (smooth_m2 > 0) select the positive exit hit when enclosed.
+fn light_finite_sphere_ray_hit_t(
+    origin: vec3f,
+    direction: vec3f,
+    center: vec3f,
+    radius: f32,
+    smooth_m2: f32
+) -> f32 {
+    if (!(radius > 0.0)) {
+        return -1.0;
+    }
+    let offset = center - origin;
+    let center_dist_sq = dot(offset, offset);
+    let r2 = radius * radius;
+    if (smooth_m2 <= 0.0 && center_dist_sq <= r2) {
+        return -1.0;
+    }
+    let t_proj = dot(offset, direction);
+    let perp = offset - direction * t_proj;
+    let perp_sq = dot(perp, perp);
+    if (perp_sq > r2) {
+        return -1.0;
+    }
+    let half_chord = sqrt(max(0.0, r2 - perp_sq));
+    var t_hit = -1.0;
+    if (center_dist_sq > r2) {
+        if (t_proj > 0.0) {
+            t_hit = (center_dist_sq - r2) / (t_proj + half_chord);
+        }
+    } else if (center_dist_sq < r2 && t_proj < 0.0) {
+        t_hit = (r2 - center_dist_sq) / (half_chord - t_proj);
+    } else {
+        t_hit = t_proj + half_chord;
+    }
+    return select(-1.0, t_hit, t_hit > 0.0);
+}
+
+// Unified Dirac delta ray-sphere surface radiance Le = I * attenuation / (pi * r^2),
+// sharing the exact same regime and window law as light_finite_sphere_sample_incident.
+fn light_finite_sphere_delta_le(
+    center_distance: f32,
+    t_hit: f32,
+    intensity: vec3f,
+    radius: f32,
+    cutoff: f32,
+    smooth_m2: f32
+) -> vec3f {
+    if (!(radius > 0.0) || !(t_hit > 0.0)) {
+        return vec3f(0.0);
+    }
+    let t2 = t_hit * t_hit;
+    var factor = 1.0;
+    if (smooth_m2 > 0.0) {
+        factor = light_quadratic_smooth_factor(t2, smooth_m2) * light_sample_distance_window(t2, cutoff);
+    } else {
+        if (center_distance <= radius) {
+            return vec3f(0.0);
+        }
+        factor = light_finite_sphere_surface_window(center_distance, radius, cutoff);
+    }
+    if (!(factor > 0.0)) {
+        return vec3f(0.0);
+    }
+    return intensity * (factor / (3.141592653589793 * radius * radius));
 }
 fn light_pow2(value: f32) -> f32 {
     return value * value;
@@ -90,10 +214,7 @@ fn light_sphere_distance_attenuation(
     let radius_effective = max(radius, MIN_RADIUS);
     let distance_effective = max(distance_to_center, radius_effective);
     var attenuation = 1.0 / (distance_effective * distance_effective);
-    if (cutoff_distance > 0.0) {
-        let surface_distance = max(0.0, distance_to_center - radius);
-        attenuation *= light_pow2(saturate(1.0 - light_pow4(surface_distance / cutoff_distance)));
-    }
+    attenuation *= light_finite_sphere_surface_window(distance_to_center, radius, cutoff_distance);
     return attenuation;
 }
 

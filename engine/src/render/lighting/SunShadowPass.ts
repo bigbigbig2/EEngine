@@ -1694,6 +1694,7 @@ export class SunShadowPass {
 
     // Stage 2: Indirect Merged-CWBVH-8 uncertain 8x8 tile sun trace (R2.11 unified 1-SPP: opaque + transmissive).
     if (useAlphaBatch) alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
+    const alphaOpaqueAnyHitFrontier = useAlphaBatch ? alphaSource!.batch.prepareAnyHitFrontier(command, shadowQuery!) : false;
     if (useCwbvh && cwbvhOpaqueG1 !== null) {
       const cwbvhBaseG0Entries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: inputs.settings } },
@@ -1765,7 +1766,7 @@ export class SunShadowPass {
             batch.reset(command,pass2);
             pass2.setPipeline(p);pass2.setBindGroup(0,g0,[offset]);pass2.setBindGroup(1,g1);
             pass2.dispatchWorkgroupsIndirect(this.alphaChunkArgs!,offset);
-            if (batch.encode(command,pass2,shadowQuery!,source.coverage.materials,source.feedback)) {
+            if (batch.encode(command,pass2,shadowQuery!,source.coverage.materials,source.feedback,undefined,kind===0&&alphaOpaqueAnyHitFrontier)) {
               pass2.setPipeline(resolve);pass2.setBindGroup(0,resolveG0);pass2.setBindGroup(1,resolveG1);
               pass2.dispatchWorkgroupsIndirect(batch.args,0);
             }

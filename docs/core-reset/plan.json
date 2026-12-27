@@ -632,12 +632,24 @@
               "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
               "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
               "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/oracles/t-proof--core-transport-product-proof.json",
+              "sha256": "44443f05c7132b4ba85624bfc1a365f3ea65e4639c99ef8b66e2d42eae8e25f7",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json",
+              "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
             }
           ]
         },
         {
           "id": "T-C2",
-          "status": "FAIL",
+          "status": "UNCOVERED",
           "requirement": "Physical visibility and ordered transport through reflections, multiple interfaces, glass and media, separate lobes and directions; true source hit vs sampled light consistent.",
           "evidence": [
             {
@@ -693,6 +705,18 @@
               "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
               "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
               "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/oracles/t-refl--p1-refl-hit-light.json",
+              "sha256": "830c77420e7289f231d7b76d81ec6d4566dc32d7c1f2f3ccc4262c3b9709fee3",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json",
+              "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
             }
           ]
         },
@@ -748,6 +772,12 @@
               "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
               "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
               "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json",
+              "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
             }
           ]
         },
@@ -803,6 +833,12 @@
               "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
               "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
               "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json",
+              "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
             }
           ]
         }
@@ -830,6 +866,24 @@
               "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
               "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
               "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-tp1-scaled-067.json.gz",
+              "sha256": "fc7be6027a1f5e3509fe20d2c942d2637818d2506fbc9fff75748f0823a9e73d",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-tp1-native-100.json.gz",
+              "sha256": "fe314998cc82d045667f128f440f96838d21263f658523cdd8279f5cf09812d4",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json",
+              "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
             }
           ]
         },
@@ -849,6 +903,24 @@
               "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
               "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
               "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-tp1-scaled-067.json.gz",
+              "sha256": "fc7be6027a1f5e3509fe20d2c942d2637818d2506fbc9fff75748f0823a9e73d",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-tp1-native-100.json.gz",
+              "sha256": "fe314998cc82d045667f128f440f96838d21263f658523cdd8279f5cf09812d4",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json",
+              "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
             }
           ]
         },
@@ -880,6 +952,24 @@
               "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
               "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
               "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-tp1-scaled-067.json.gz",
+              "sha256": "fc7be6027a1f5e3509fe20d2c942d2637818d2506fbc9fff75748f0823a9e73d",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-tp1-native-100.json.gz",
+              "sha256": "fe314998cc82d045667f128f440f96838d21263f658523cdd8279f5cf09812d4",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json",
+              "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
+              "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+              "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
             }
           ]
         }
@@ -930,6 +1020,24 @@
             "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
             "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
             "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-tp1-scaled-067.json.gz",
+            "sha256": "fc7be6027a1f5e3509fe20d2c942d2637818d2506fbc9fff75748f0823a9e73d",
+            "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+            "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-tp1-native-100.json.gz",
+            "sha256": "fe314998cc82d045667f128f440f96838d21263f658523cdd8279f5cf09812d4",
+            "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+            "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json",
+            "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
+            "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
+            "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
           }
         ]
       },
@@ -940,6 +1048,7 @@
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
           "files": [
+            "engine/tests/unit/authored-sphere-sample.test.mjs",
             "engine/tests/contract/material-closure-v2.test.mjs",
             "engine/tests/contract/local-light-work.test.mjs",
             "engine/tests/contract/sssr.test.mjs",

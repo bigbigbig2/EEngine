@@ -665,3 +665,442 @@ export function evaluateStochasticTransportEquivalence(samplesA, samplesB, optio
     reasons: Object.freeze(reasons)
   });
 }
+
+function summarizeWaveHardwareTimestampsForLegs(legsGroup) {
+  if (!Array.isArray(legsGroup) || legsGroup.length === 0) {
+    return null;
+  }
+  let frameCount = 0;
+  let scope400Passes = 0;
+  let scope400ActivePassesGe40us = 0;
+  let scope400EmptyOrTinyPassesLt40us = 0;
+  let scope400TotalKernelMs = 0;
+  let scope400ActiveKernelMs = 0;
+  let scope400EmptyOrTinyKernelMs = 0;
+  let scope400AdjacentInterPassGapMs = 0;
+  let interleavedScope326Passes = 0;
+  let interleavedScope326ActivePassesGe10us = 0;
+  let interleavedScope326EmptyPassesLt10us = 0;
+  let interleavedScope326TotalKernelMs = 0;
+  let interleavedScope326ActiveKernelMs = 0;
+  let interleavedScope326EmptyKernelMs = 0;
+  let waveTransitionUncoveredGapMs = 0;
+
+  for (const leg of legsGroup) {
+    if (!isPlainObject(leg) || !Array.isArray(leg.frames)) {
+      continue;
+    }
+    for (const frame of leg.frames) {
+      if (!isPlainObject(frame) || !Array.isArray(frame.rows)) {
+        continue;
+      }
+      // Exclude outer command-envelope scope 227 so adjacent rows represent true sequential passes.
+      const rows = frame.rows.filter(
+        (r) =>
+          isPlainObject(r) &&
+          r.status === "available" &&
+          r.id !== 227 &&
+          r.rawStartNs !== undefined &&
+          r.rawEndNs !== undefined
+      );
+      if (rows.length === 0) {
+        continue;
+      }
+      frameCount += 1;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const startNs = BigInt(r.rawStartNs);
+        const endNs = BigInt(r.rawEndNs);
+        const durMs = endNs > startNs ? Number(endNs - startNs) / 1e6 : 0;
+        if (r.id === 400) {
+          scope400Passes += 1;
+          scope400TotalKernelMs += durMs;
+          if (durMs >= 0.04) {
+            scope400ActivePassesGe40us += 1;
+            scope400ActiveKernelMs += durMs;
+          } else {
+            scope400EmptyOrTinyPassesLt40us += 1;
+            scope400EmptyOrTinyKernelMs += durMs;
+          }
+          if (i > 0 && rows[i - 1].id === 400) {
+            const prevEndNs = BigInt(rows[i - 1].rawEndNs);
+            if (startNs > prevEndNs) {
+              scope400AdjacentInterPassGapMs += Number(startNs - prevEndNs) / 1e6;
+            }
+          }
+        } else if (
+          r.id === 326 &&
+          i > 0 &&
+          i + 1 < rows.length &&
+          rows[i - 1].id === 400 &&
+          rows[i + 1].id === 400
+        ) {
+          interleavedScope326Passes += 1;
+          interleavedScope326TotalKernelMs += durMs;
+          if (durMs >= 0.01) {
+            interleavedScope326ActivePassesGe10us += 1;
+            interleavedScope326ActiveKernelMs += durMs;
+          } else {
+            interleavedScope326EmptyPassesLt10us += 1;
+            interleavedScope326EmptyKernelMs += durMs;
+          }
+          const prevEndNs = BigInt(rows[i - 1].rawEndNs);
+          const nextStartNs = BigInt(rows[i + 1].rawStartNs);
+          if (startNs > prevEndNs) {
+            waveTransitionUncoveredGapMs += Number(startNs - prevEndNs) / 1e6;
+          }
+          if (nextStartNs > endNs) {
+            waveTransitionUncoveredGapMs += Number(nextStartNs - endNs) / 1e6;
+          }
+        }
+      }
+    }
+  }
+
+  if (frameCount === 0 || scope400Passes === 0) {
+    return null;
+  }
+
+  const inv = 1 / frameCount;
+  const s400Kernel = scope400TotalKernelMs * inv;
+  const s400Active = scope400ActiveKernelMs * inv;
+  const s400Empty = scope400EmptyOrTinyKernelMs * inv;
+  const s400Gap = scope400AdjacentInterPassGapMs * inv;
+  const s326Total = interleavedScope326TotalKernelMs * inv;
+  const s326Active = interleavedScope326ActiveKernelMs * inv;
+  const s326Empty = interleavedScope326EmptyKernelMs * inv;
+  const transGap = waveTransitionUncoveredGapMs * inv;
+  const totalPhysicalKernelMs = s400Active + s326Active;
+  const totalSchedulingOverheadMs = s400Empty + s326Empty + s400Gap + transGap;
+
+  return Object.freeze({
+    sampledFrames: frameCount,
+    scope400PassesPerFrame: +(scope400Passes * inv).toFixed(1),
+    scope400ActivePassesGe40usPerFrame: +(scope400ActivePassesGe40us * inv).toFixed(1),
+    scope400EmptyOrTinyPassesLt40usPerFrame: +(scope400EmptyOrTinyPassesLt40us * inv).toFixed(1),
+    scope400TotalKernelMs: +s400Kernel.toFixed(3),
+    scope400ActiveKernelMs: +s400Active.toFixed(3),
+    scope400EmptyOrTinyKernelMs: +s400Empty.toFixed(3),
+    scope400AdjacentInterPassGapMs: +s400Gap.toFixed(3),
+    interleavedScope326PassesPerFrame: +(interleavedScope326Passes * inv).toFixed(1),
+    interleavedScope326ActivePassesGe10usPerFrame: +(interleavedScope326ActivePassesGe10us * inv).toFixed(1),
+    interleavedScope326EmptyPassesLt10usPerFrame: +(interleavedScope326EmptyPassesLt10us * inv).toFixed(1),
+    interleavedScope326TotalKernelMs: +s326Total.toFixed(3),
+    interleavedScope326ActiveKernelMs: +s326Active.toFixed(3),
+    interleavedScope326EmptyKernelMs: +s326Empty.toFixed(3),
+    waveTransitionUncoveredGapMs: +transGap.toFixed(3),
+    totalPhysicalActiveRayAndAlphaKernelMs: +totalPhysicalKernelMs.toFixed(3),
+    totalEmptyWaveAndPassSchedulingOverheadMs: +totalSchedulingOverheadMs.toFixed(3)
+  });
+}
+
+/**
+ * Attributes 16-wave `SecondaryTransport` execution into physically necessary active ray-bounce work
+ * versus static 16-wave / multi-chunk empty-wave scheduling overhead (empty indirect dispatches,
+ * per-pass WebGPU barrier transitions, and fixed 1-workgroup tail/reset dispatches).
+ *
+ * Uses actual GPU census wave rows (`counts[i].words[0]` = active GPU lane count at `(batch, depth)`,
+ * `counts[i].words[70]` = local shadow ray requests) plus hardware GPU timestamp rows (`Scope 400`
+ * and strictly wave-interleaved `Scope 326` inline-alpha passes, with zero double-counting of
+ * non-pass `command.clearBuffer` or active `Scope 326` work).
+ */
+export function attributeSecondaryTransportWaveWork(census, options = {}) {
+  const rows = Array.isArray(census?.counts) ? census.counts : [];
+  const secondaryDomains = isPlainObject(options.secondaryDomains) ? options.secondaryDomains : {};
+  const sharedReceipt = isPlainObject(options.sharedReceipt) ? options.sharedReceipt : null;
+  const legs = Array.isArray(options.legs) ? options.legs : [];
+  const bLegs = legs.filter((l) => isPlainObject(l) && Boolean(l.value) === true);
+  const aLegs = legs.filter((l) => isPlainObject(l) && Boolean(l.value) === false);
+  const bHw = summarizeWaveHardwareTimestampsForLegs(bLegs.length > 0 ? bLegs : legs);
+  const aHw = bLegs.length > 0 && aLegs.length > 0 ? summarizeWaveHardwareTimestampsForLegs(aLegs) : null;
+
+  const sharedDomainMs =
+    typeof options.sharedDomainMs === "number" && Number.isFinite(options.sharedDomainMs) && options.sharedDomainMs >= 0
+      ? options.sharedDomainMs
+      : bHw !== null
+        ? bHw.scope400TotalKernelMs
+        : null;
+  // In SecondaryTransport.encode, each encoded service wave opens ~7-8 compute passes on average
+  // (2,326 Scope-400 passes / ~308 service waves in 1080p Atrium = ~7.55 passes/wave).
+  const measuredScope400PassesPerFrame =
+    typeof options.measuredScope400PassesPerFrame === "number" &&
+    Number.isFinite(options.measuredScope400PassesPerFrame) &&
+    options.measuredScope400PassesPerFrame > 0
+      ? options.measuredScope400PassesPerFrame
+      : bHw !== null
+        ? bHw.scope400PassesPerFrame
+        : null;
+
+  const byDomain = new Map();
+  const ensureDomain = (name) => {
+    let entry = byDomain.get(name);
+    if (!entry) {
+      entry = {
+        domain: name,
+        batches: new Map(),
+        encodedWaves: 0,
+        activeWaves: 0,
+        emptyWaves: 0,
+        admittedLaneCapacity: 0,
+        actualPrimaryRays: 0,
+        totalActiveRayBounces: 0,
+        totalCompletedTerminalPaths: 0,
+        totalRayMisses: 0,
+        totalPendingPaths: 0,
+        totalLocalShadowRequests: 0,
+        maxActiveDepth: -1,
+        activeLanesByDepth: new Array(17).fill(0)
+      };
+      byDomain.set(name, entry);
+    }
+    return entry;
+  };
+
+  for (const row of rows) {
+    if (!isPlainObject(row) || typeof row.product !== "string" || !Array.isArray(row.words)) {
+      continue;
+    }
+    const d = ensureDomain(row.product);
+    const depth = Number.isInteger(row.depth) ? row.depth : 0;
+    const activeLanes = Number(row.words[0] ?? 0);
+    const completedLanes = Number(row.words[1] ?? 0);
+    const missLanes = Number(row.words[4] ?? 0);
+    const pendingLanes = Number(row.words[18] ?? 0);
+    const localShadowLanes = Number(row.words[70] ?? 0);
+
+    let batchInfo = d.batches.get(row.batch);
+    if (!batchInfo) {
+      batchInfo = {
+        batch: row.batch,
+        capacity: Number(row.count ?? 0),
+        encodedWaves: 0,
+        activeWaves: 0,
+        primaryRays: 0,
+        activeRayBounces: 0
+      };
+      d.batches.set(row.batch, batchInfo);
+    }
+    batchInfo.encodedWaves += 1;
+    d.encodedWaves += 1;
+    if (depth === 0) {
+      d.admittedLaneCapacity += Number(row.count ?? 0);
+      d.actualPrimaryRays += activeLanes;
+      batchInfo.primaryRays += activeLanes;
+    }
+    if (activeLanes > 0) {
+      d.activeWaves += 1;
+      batchInfo.activeWaves += 1;
+      d.totalActiveRayBounces += activeLanes;
+      batchInfo.activeRayBounces += activeLanes;
+      if (depth > d.maxActiveDepth) {
+        d.maxActiveDepth = depth;
+      }
+      if (depth >= 0 && depth < d.activeLanesByDepth.length) {
+        d.activeLanesByDepth[depth] += activeLanes;
+      }
+    } else {
+      d.emptyWaves += 1;
+    }
+    d.totalCompletedTerminalPaths += completedLanes;
+    d.totalRayMisses += missLanes;
+    d.totalPendingPaths += pendingLanes;
+    d.totalLocalShadowRequests += localShadowLanes;
+  }
+
+  // Include encoded 0-demand domains (such as `gi-source-exact`) reported in `secondaryDomains`
+  // even when they do not emit per-wave census rows in reflection/glass hooks.
+  for (const [domainName, receipt] of Object.entries(secondaryDomains)) {
+    if (!isPlainObject(receipt) || byDomain.has(domainName)) {
+      continue;
+    }
+    const encodedWaves = Number(receipt.encodedWaves ?? 0);
+    const admittedCap = Number(receipt.admittedCount ?? receipt.cpuEncodedCount ?? 0);
+    const actualWork = Number(receipt.gpuActualWorkCount ?? receipt.requestedCount ?? 0);
+    if (encodedWaves <= 0 && admittedCap <= 0) {
+      continue;
+    }
+    const d = ensureDomain(domainName);
+    const syntheticChunks = Math.max(1, Math.round(encodedWaves / 16));
+    const perChunkCap = syntheticChunks > 0 ? Math.round(admittedCap / syntheticChunks) : admittedCap;
+    for (let c = 0; c < syntheticChunks; c++) {
+      d.batches.set(`domain-${c}`, {
+        batch: `domain-${c}`,
+        capacity: perChunkCap,
+        encodedWaves: Math.round(encodedWaves / syntheticChunks),
+        activeWaves: c === 0 && actualWork > 0 ? 1 : 0,
+        primaryRays: c === 0 ? actualWork : 0,
+        activeRayBounces: c === 0 ? actualWork : 0
+      });
+    }
+    d.encodedWaves = encodedWaves;
+    d.activeWaves = actualWork > 0 ? 1 : 0;
+    d.emptyWaves = Math.max(0, encodedWaves - d.activeWaves);
+    d.admittedLaneCapacity = admittedCap;
+    d.actualPrimaryRays = actualWork;
+    d.totalActiveRayBounces = actualWork;
+    if (actualWork > 0) {
+      d.maxActiveDepth = 0;
+      d.activeLanesByDepth[0] = actualWork;
+    }
+  }
+
+  const domainsOut = {};
+  let totalEncodedChunks = 0;
+  let totalActiveChunks = 0;
+  let totalEmptyChunks = 0;
+  let totalEncodedWaves = 0;
+  let totalActiveWaves = 0;
+  let totalEmptyWaves = 0;
+  let totalAdmittedLaneCapacity = 0;
+  let totalPrimaryRays = 0;
+  let totalActiveRayBounces = 0;
+  let totalLocalShadowRequests = 0;
+  let globalMaxActiveDepth = -1;
+
+  for (const [name, d] of byDomain.entries()) {
+    const batches = [...d.batches.values()];
+    const encodedChunks = batches.length;
+    const activeChunks = batches.filter((b) => b.activeRayBounces > 0).length;
+    const emptyChunks = encodedChunks - activeChunks;
+    totalEncodedChunks += encodedChunks;
+    totalActiveChunks += activeChunks;
+    totalEmptyChunks += emptyChunks;
+    totalEncodedWaves += d.encodedWaves;
+    totalActiveWaves += d.activeWaves;
+    totalEmptyWaves += d.emptyWaves;
+    totalAdmittedLaneCapacity += d.admittedLaneCapacity;
+    totalPrimaryRays += d.actualPrimaryRays;
+    totalActiveRayBounces += d.totalActiveRayBounces;
+    totalLocalShadowRequests += d.totalLocalShadowRequests;
+    if (d.maxActiveDepth > globalMaxActiveDepth) {
+      globalMaxActiveDepth = d.maxActiveDepth;
+    }
+    domainsOut[name] = Object.freeze({
+      domain: name,
+      encodedChunks,
+      activeChunks,
+      emptyChunks,
+      encodedWaves: d.encodedWaves,
+      activeWaves: d.activeWaves,
+      emptyWaves: d.emptyWaves,
+      emptyWaveFraction: d.encodedWaves > 0 ? d.emptyWaves / d.encodedWaves : 0,
+      admittedLaneCapacity: d.admittedLaneCapacity,
+      actualPrimaryRays: d.actualPrimaryRays,
+      laneUtilizationAtSpawn:
+        d.admittedLaneCapacity > 0 ? d.actualPrimaryRays / d.admittedLaneCapacity : 0,
+      totalActiveRayBounces: d.totalActiveRayBounces,
+      meanBouncesPerPrimaryRay:
+        d.actualPrimaryRays > 0 ? d.totalActiveRayBounces / d.actualPrimaryRays : 0,
+      maxActiveDepth: d.maxActiveDepth,
+      totalLocalShadowRequests: d.totalLocalShadowRequests,
+      totalCompletedTerminalPaths: d.totalCompletedTerminalPaths,
+      totalRayMisses: d.totalRayMisses,
+      totalPendingPaths: d.totalPendingPaths,
+      activeLanesByDepth: Object.freeze([...d.activeLanesByDepth])
+    });
+  }
+
+  const reportedServiceWaves = Number(sharedReceipt?.encodedServiceWaves ?? sharedReceipt?.serviceWaves ?? totalEncodedWaves);
+  const avgPassesPerWave =
+    measuredScope400PassesPerFrame !== null && totalEncodedWaves > 0
+      ? measuredScope400PassesPerFrame / totalEncodedWaves
+      : 7.2;
+  const estimatedEmptyWaveComputePasses = Math.round(totalEmptyWaves * avgPassesPerWave);
+  const estimatedActiveWaveComputePasses = Math.round(totalActiveWaves * avgPassesPerWave);
+
+  const hardwareTimestampAttribution =
+    bHw !== null
+      ? Object.freeze({
+          B: bHw,
+          ...(aHw !== null ? { A1: aHw } : {})
+        })
+      : null;
+
+  let costAttribution = null;
+  if (bHw !== null) {
+    costAttribution = Object.freeze({
+      attributionSource: "hardware-gpu-timestamps",
+      sharedDomainMs: bHw.scope400TotalKernelMs,
+      measuredScope400PassesPerFrame: bHw.scope400PassesPerFrame,
+      avgPassesPerWave: +avgPassesPerWave.toFixed(3),
+      estimatedActiveWaveComputePasses,
+      estimatedEmptyWaveComputePasses,
+      measuredScope400ActiveKernelMs: bHw.scope400ActiveKernelMs,
+      measuredScope400EmptyOrTinyKernelMs: bHw.scope400EmptyOrTinyKernelMs,
+      measuredScope400AdjacentInterPassGapMs: bHw.scope400AdjacentInterPassGapMs,
+      measuredInterleavedScope326ActiveKernelMs: bHw.interleavedScope326ActiveKernelMs,
+      measuredInterleavedScope326EmptyKernelMs: bHw.interleavedScope326EmptyKernelMs,
+      measuredWaveTransitionUncoveredGapMs: bHw.waveTransitionUncoveredGapMs,
+      measuredPhysicalActiveRayAndAlphaKernelMs: bHw.totalPhysicalActiveRayAndAlphaKernelMs,
+      measuredEmptyWaveSchedulingOverheadMs: bHw.totalEmptyWaveAndPassSchedulingOverheadMs,
+      estimatedEmptyPassSchedulingOverheadRangeMs: Object.freeze([
+        bHw.scope400EmptyOrTinyKernelMs,
+        bHw.totalEmptyWaveAndPassSchedulingOverheadMs
+      ]),
+      estimatedPhysicalRayWorkRangeMs: Object.freeze([
+        bHw.scope400ActiveKernelMs,
+        bHw.totalPhysicalActiveRayAndAlphaKernelMs
+      ]),
+      meanEffectiveUsPerActiveRayBounce:
+        totalActiveRayBounces > 0
+          ? +((bHw.scope400ActiveKernelMs * 1000) / totalActiveRayBounces).toFixed(4)
+          : null,
+      hardwareTimestampAttribution,
+      w4DependencyReason:
+        "WebGPU forbids same-frame GPU->CPU readback; eliminating empty wave/chunk passes without relaxing 16-bounce physical completeness requires W4 Execution/Temporal coalesced multi-dispatch wave passes and actual screen-tile upper-bound chunking."
+    });
+  } else if (sharedDomainMs !== null) {
+    // Fallback model when only scalar sharedDomainMs is supplied without per-pass timestamp rows.
+    const lowPerEmptyPassMs = 0.008;
+    const highPerEmptyPassMs = 0.012;
+    const schedulingOverheadLowMs = Math.min(sharedDomainMs, estimatedEmptyWaveComputePasses * lowPerEmptyPassMs);
+    const schedulingOverheadHighMs = Math.min(sharedDomainMs, estimatedEmptyWaveComputePasses * highPerEmptyPassMs);
+    costAttribution = Object.freeze({
+      attributionSource: "pass-count-analytical-fallback",
+      sharedDomainMs,
+      measuredScope400PassesPerFrame,
+      avgPassesPerWave: +avgPassesPerWave.toFixed(3),
+      estimatedActiveWaveComputePasses,
+      estimatedEmptyWaveComputePasses,
+      estimatedEmptyPassSchedulingOverheadRangeMs: Object.freeze([
+        +schedulingOverheadLowMs.toFixed(3),
+        +schedulingOverheadHighMs.toFixed(3)
+      ]),
+      estimatedPhysicalRayWorkRangeMs: Object.freeze([
+        +Math.max(0, sharedDomainMs - schedulingOverheadHighMs).toFixed(3),
+        +Math.max(0, sharedDomainMs - schedulingOverheadLowMs).toFixed(3)
+      ]),
+      meanEffectiveUsPerActiveRayBounce:
+        totalActiveRayBounces > 0 ? +((sharedDomainMs * 1000) / totalActiveRayBounces).toFixed(4) : null,
+      hardwareTimestampAttribution: null,
+      w4DependencyReason:
+        "WebGPU forbids same-frame GPU->CPU readback; eliminating empty wave/chunk passes without relaxing 16-bounce physical completeness requires W4 Execution/Temporal coalesced multi-dispatch wave passes and actual screen-tile upper-bound chunking."
+    });
+  }
+
+  return Object.freeze({
+    totalEncodedChunks,
+    totalActiveChunks,
+    totalEmptyChunks,
+    emptyChunkFraction: totalEncodedChunks > 0 ? totalEmptyChunks / totalEncodedChunks : 0,
+    totalEncodedWaves,
+    reportedServiceWaves,
+    totalActiveWaves,
+    totalEmptyWaves,
+    emptyWaveFraction: totalEncodedWaves > 0 ? totalEmptyWaves / totalEncodedWaves : 0,
+    totalAdmittedLaneCapacity,
+    totalPrimaryRays,
+    spawnCapacityUtilization:
+      totalAdmittedLaneCapacity > 0 ? totalPrimaryRays / totalAdmittedLaneCapacity : 0,
+    totalActiveRayBounces,
+    meanBouncesPerPrimaryRay:
+      totalPrimaryRays > 0 ? totalActiveRayBounces / totalPrimaryRays : 0,
+    globalMaxActiveDepth,
+    totalLocalShadowRequests,
+    estimatedActiveWaveComputePasses,
+    estimatedEmptyWaveComputePasses,
+    domains: Object.freeze(domainsOut),
+    hardwareTimestampAttribution,
+    costAttribution
+  });
+}

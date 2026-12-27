@@ -253,10 +253,12 @@ fn gi_sc_eval_local_light(rec: GiLightRecord, pos: vec3f, normal: vec3f, xi: vec
 
   let authoredSmooth=light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w);
   if(ltype<2u && authoredSmooth>0.0){
-    let q=ee_sample_authored_sphere(pos,rec.posOrDirType.xyz,max(rec.penumbraRadius.y,0.0),xi);
-    if(!q.valid){return result;}
-    var value=authored_sphere_sample_incident(q,rec.colorRange.xyz,max(rec.penumbraRadius.y,0.0),rec.colorRange.w,authoredSmooth)*max(dot(normal,q.direction),0.0);
-    if(ltype==1u){value*=light_get_spot_attenuation(rec.spotDirCone.w,rec.penumbraRadius.x,dot(-q.direction,rec.spotDirCone.xyz));}
+    let radius = max(rec.penumbraRadius.y, 0.0);
+    let centerDistance = length(rec.posOrDirType.xyz - pos);
+    let q = ee_sample_authored_sphere(pos, rec.posOrDirType.xyz, radius, xi);
+    if (!q.valid) { return result; }
+    var value = light_finite_sphere_sample_incident(q, centerDistance, rec.colorRange.xyz, radius, rec.colorRange.w, authoredSmooth) * max(dot(normal, q.direction), 0.0);
+    if (ltype == 1u) { value *= light_get_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-q.direction, rec.spotDirCone.xyz)); }
     result.irradiance=value;result.direction=q.direction;result.distance=sqrt(q.distance_sq);result.endBias=0.0;return result;
   }
   if (ltype == 2u) {
@@ -692,10 +694,12 @@ fn gi_dyn_eval_single_light(rec: GiDynLightRecord, pos: vec3f, normal: vec3f, xi
 
   let authoredSmooth=light_grid_quadratic_smooth(&gi_dyn_light_grid_data,rec.posOrDirType.w);
   if(ltype<2u && authoredSmooth>0.0){
-    let q=ee_sample_authored_sphere(pos,rec.posOrDirType.xyz,max(rec.penumbraRadius.y,0.0),xi);
-    if(!q.valid){return vec3f(0.0);}
-    var value=authored_sphere_sample_incident(q,rec.colorRange.xyz,max(rec.penumbraRadius.y,0.0),rec.colorRange.w,authoredSmooth)*max(dot(normal,q.direction),0.0);
-    if(ltype==1u){value*=light_get_spot_attenuation(rec.spotDirCone.w,rec.penumbraRadius.x,dot(-q.direction,rec.spotDirCone.xyz));}
+    let radius = max(rec.penumbraRadius.y, 0.0);
+    let centerDistance = length(rec.posOrDirType.xyz - pos);
+    let q = ee_sample_authored_sphere(pos, rec.posOrDirType.xyz, radius, xi);
+    if (!q.valid) { return vec3f(0.0); }
+    var value = light_finite_sphere_sample_incident(q, centerDistance, rec.colorRange.xyz, radius, rec.colorRange.w, authoredSmooth) * max(dot(normal, q.direction), 0.0);
+    if (ltype == 1u) { value *= light_get_spot_attenuation(rec.spotDirCone.w, rec.penumbraRadius.x, dot(-q.direction, rec.spotDirCone.xyz)); }
     return value;
   }
   if (ltype == 2u) {

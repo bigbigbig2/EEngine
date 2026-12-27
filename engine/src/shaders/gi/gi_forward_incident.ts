@@ -242,28 +242,13 @@ fn fgi_delta_source_eval(ray:GiSceneRay,hit:GiSceneHit,gasActive:bool)->vec4f{
      let r=max(0.0,src.penumbraRadius.y);
      // Singular 0-radius point lights have zero solid-angle measure.
      if !(r>0.0){continue;}
-     let v=src.posOrDirType.xyz-p;let distCenter2=dot(v,v);let tProj=dot(v,d);
-     let perp2=distCenter2-tProj*tProj;if perp2>r*r{continue;}
-     let halfChord=sqrt(max(0.0,r*r-perp2));
-     if distCenter2<=r*r{
-       if tProj+halfChord>0.0&&quadraticSmooth<=0.0{return vec4f(0.0,0.0,0.0,-1.0);}
-       continue;
-     }
-     let tHit=tProj-halfChord;
+     let centerDistance=length(src.posOrDirType.xyz-p);
+     let tHit=light_finite_sphere_ray_hit_t(p,d,src.posOrDirType.xyz,r,quadraticSmooth);
      if !(tHit>0.0&&tHit<=lim){continue;}
-     let d2=tHit*tHit;var window=1.0;
-     if quadraticSmooth>0.0{
-       if src.colorRange.w>0.0&&src.colorRange.w<1.0e18{
-         let ratio=d2/(src.colorRange.w*src.colorRange.w);let w=max(0.0,1.0-ratio*ratio);window=w*w;
-       }
-     }else if src.colorRange.w>0.0&&src.colorRange.w<1.0e18{
-       let ratio=max(0.0,sqrt(distCenter2)-r)/src.colorRange.w;let w=max(0.0,1.0-ratio*ratio*ratio*ratio);window=w*w;
-     }
-     var atten=light_quadratic_smooth_factor(d2,quadraticSmooth)*window;
-     if kind==1u{atten*=light_get_spot_attenuation(src.spotDirCone.w,src.penumbraRadius.x,dot(-d,src.spotDirCone.xyz));}
-     if !(atten>0.0){continue;}
+     var le=light_finite_sphere_delta_le(centerDistance,tHit,src.colorRange.xyz,r,src.colorRange.w,quadraticSmooth);
+     if kind==1u{le*=light_get_spot_attenuation(src.spotDirCone.w,src.penumbraRadius.x,dot(-d,src.spotDirCone.xyz));}
+     if !any(le>vec3f(0.0)){continue;}
      if gasActive{return vec4f(0.0,0.0,0.0,-1.0);}
-     let le=src.colorRange.xyz*(atten/(3.141592653589793*r*r));
      if !all(le>=vec3f(0.0))||!all(le<=vec3f(3.402823466e38)){return vec4f(0.0,0.0,0.0,-1.0);}
      totalLe+=le;continue;
    }

@@ -1003,28 +1003,26 @@ fn glass_authored_incident(pl:SolidGlassSourceLight,p:vec3f,salt:u32)->GlassAuth
    let wi=normalize((1.0-om)*n+sqrt(om*(2.0-om))*(cos(phi)*tm+sin(phi)*bt));
    return GlassAuthoredIncident(wi,pl.color_type.rgb*(2.0/(2.0-ommax)),1e30);
  }
- let dp=pl.pos_range.xyz-p;let cutoff=pl.pos_range.w;
- if cutoff>0.0&&cutoff<1e18&&dot(dp,dp)>pow(cutoff+pl.spot_shadow.w,2.0){return GlassAuthoredIncident(vec3f(0.0,1.0,0.0),vec3f(0.0),0.0);}
- let q=ee_sample_authored_sphere(p,pl.pos_range.xyz,pl.spot_shadow.w,xi);
- var col=authored_sphere_sample_incident(q,pl.color_type.rgb,pl.spot_shadow.w,pl.pos_range.w,pl.spot_shadow.z);
+ let dp=pl.pos_range.xyz-p;let cutoff=pl.pos_range.w;let radius=max(pl.spot_shadow.w,0.0);let centerDistance=length(dp);
+ if cutoff>0.0&&cutoff<1e18&&centerDistance>=cutoff+radius{return GlassAuthoredIncident(vec3f(0.0,1.0,0.0),vec3f(0.0),0.0);}
+ if pl.spot_shadow.z<=0.0&&radius>0.0&&centerDistance<=radius{return GlassAuthoredIncident(vec3f(0.0,1.0,0.0),vec3f(0.0),0.0);}
+ let q=ee_sample_authored_sphere(p,pl.pos_range.xyz,radius,xi);
+ if !q.valid{return GlassAuthoredIncident(vec3f(0.0,1.0,0.0),vec3f(0.0),0.0);}
+ var col=light_finite_sphere_sample_incident(q,centerDistance,pl.color_type.rgb,radius,cutoff,pl.spot_shadow.z);
  if pl.color_type.w==1.0 {col*=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.spot_shadow.x,dot(-q.direction,normalize(pl.dir_cos_outer.xyz)));}
  return GlassAuthoredIncident(q.direction,col,sqrt(q.distance_sq));
 }
-fn glass_authored_sphere_ray_t(origin:vec3f,direction:vec3f,center:vec3f,r:f32)->f32{
- let o=origin-center;let b=dot(o,direction);let perpendicular=cross(o,direction);let disc=r*r-dot(perpendicular,perpendicular);
- if(!(r>0.0)||disc<0.0){return -1.0;}
- let root=sqrt(disc);let t_near=-b-root;
- return select(-b+root,t_near,t_near>0.0);
+fn glass_authored_sphere_ray_t(origin:vec3f,direction:vec3f,center:vec3f,r:f32,smooth_m2:f32)->f32{
+ return light_finite_sphere_ray_hit_t(origin,direction,center,r,smooth_m2);
 }
 // Actual finite emitter ray hit uses the very same range/smooth/spot law
 // as the shared sampled incident product, without a sampling PDF for delta.
-fn glass_authored_sphere_ray_le(pl:SolidGlassSourceLight,direction:vec3f,t:f32)->vec3f{
- let r=pl.spot_shadow.w;if(!(r>0.0)||!(t>0.0)){return vec3f(0.0);}
- let d2=t*t;let cutoff=pl.pos_range.w;var window=1.0;
- if cutoff>0.0&&cutoff<1e18 {let ratio=d2/(cutoff*cutoff);let w=max(0.0,1.0-ratio*ratio);window=w*w;}
- var spot=1.0;
- if pl.color_type.w==1.0 {spot=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.spot_shadow.x,dot(-direction,normalize(pl.dir_cos_outer.xyz)));}
- return pl.color_type.rgb*(spot*window*light_quadratic_smooth_factor(d2,pl.spot_shadow.z)/(3.141592653589793*r*r));
+fn glass_authored_sphere_ray_le(pl:SolidGlassSourceLight,origin:vec3f,direction:vec3f,t:f32)->vec3f{
+ let r=max(pl.spot_shadow.w,0.0);if(!(r>0.0)||!(t>0.0)){return vec3f(0.0);}
+ let centerDistance=length(pl.pos_range.xyz-origin);
+ var le=light_finite_sphere_delta_le(centerDistance,t,pl.color_type.rgb,r,pl.pos_range.w,pl.spot_shadow.z);
+ if pl.color_type.w==1.0 {le*=light_get_spot_attenuation(pl.dir_cos_outer.w,pl.spot_shadow.x,dot(-direction,normalize(pl.dir_cos_outer.xyz)));}
+ return le;
 }
 fn glass_source_is_same_actual_hit(pl:SolidGlassSourceLight,slot:u32,tri:u32)->bool{
  return (glass_source_flags(pl)&${SOLID_GLASS_SOURCE_BOUND}u)!=0u && slot!=0xffffffffu && tri!=0xffffffffu && pl.source_identity.x==slot && (pl.source_identity.y==tri||pl.source_identity.z==tri);
@@ -1042,11 +1040,10 @@ fn glass_source_ray_le(pl:SolidGlassSourceLight,origin:vec3f,direction:vec3f,end
    // A true zero-width directional delta never receives invented finite area.
    return vec3f(0.0);
  }
- let sphereRadius=pl.spot_shadow.w;let sphereOffset=origin-pl.pos_range.xyz;
- // Lambertian finite sources emit outward only, as in the shared sphere proposal.
- if !(sphereRadius>0.0)||dot(sphereOffset,sphereOffset)<=sphereRadius*sphereRadius{return vec3f(0.0);}
- let t=glass_authored_sphere_ray_t(origin,direction,pl.pos_range.xyz,pl.spot_shadow.w);
- if t>0.0002&&t<limit{return glass_authored_sphere_ray_le(pl,direction,t);}
+ let sphereRadius=max(pl.spot_shadow.w,0.0);
+ if !(sphereRadius>0.0){return vec3f(0.0);}
+ let t=glass_authored_sphere_ray_t(origin,direction,pl.pos_range.xyz,sphereRadius,pl.spot_shadow.z);
+ if t>0.0002&&t<limit{return glass_authored_sphere_ray_le(pl,origin,direction,t);}
  return vec3f(0.0);
 }
 `;

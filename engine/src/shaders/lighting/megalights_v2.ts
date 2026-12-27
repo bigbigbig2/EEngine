@@ -2425,7 +2425,7 @@ fn main(
                   ray_dir=visibility_ray.xyz;
                   ray_dist=visibility_ray.w;
                   trace_ray=ray_dist>0.0;
-                  visibility_unresolved=visibility_unresolved||!trace_ray;
+                  // By Cauchy-Schwarz, when q_dist > 0, ml_rect_visibility_ray returns 0 only for flush sub-bias contact (q_dist <= |ray_orig - world_pos|), which is unobstructed.
                   use_mis_spec = true;
                 } else {
                   // Unbiased 0-radiance VNDF miss: skip Cwbvh8Trace & ShadeLitStoch completely!
@@ -2448,7 +2448,7 @@ fn main(
                   ray_dir=visibility_ray.xyz;
                   ray_dist=visibility_ray.w;
                   trace_ray=ray_dist>0.0;
-                  visibility_unresolved=visibility_unresolved||!trace_ray;
+                  // By Cauchy-Schwarz, when q_dist > 0, ml_rect_visibility_ray returns 0 only for flush sub-bias contact (q_dist <= |ray_orig - world_pos|), which is unobstructed.
                   use_mis_spec = true;
                 } else {
                   mis_miss = true;
@@ -2481,16 +2481,19 @@ fn main(
                 ray_dir=visibility_ray.xyz;
                 ray_dist=visibility_ray.w;
                 trace_ray=ray_dist>0.0;
-                visibility_unresolved=visibility_unresolved||!trace_ray;
+                // By Cauchy-Schwarz, when q_dist > 0, ml_rect_visibility_ray returns 0 only for flush sub-bias contact (q_dist <= |ray_orig - world_pos|), which is unobstructed.
               }
             }
           } else {
-            let q=ee_sample_authored_sphere(world_pos,l_pos,l_rad,u2);
-            if(q.valid){
-              let to_q=q.position-ray_orig;let q_dist=length(to_q);
-              if(q_dist>1.0e-4){ray_dir=to_q/q_dist;ray_dist=q_dist;trace_ray=true;}
-            }else{mis_miss=true;}
-
+            if (!smooth_punctual && l_rad > 0.0 && length(l_pos - world_pos) <= l_rad) {
+              mis_miss = true;
+            } else {
+              let q=ee_sample_authored_sphere(world_pos,l_pos,l_rad,u2);
+              if(q.valid){
+                let to_q=q.position-ray_orig;let q_dist=length(to_q);
+                if(q_dist>1.0e-4){ray_dir=to_q/q_dist;ray_dist=q_dist;trace_ray=true;}
+              }else{mis_miss=true;}
+            }
           }
         }
 
@@ -3115,18 +3118,16 @@ fn ml_authored_sample_xi(pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool)->vec
  return ml_stbn_3d(pixel,select(px_visit,px_visit>>1u,want_d!=want_s)).xy;
 }
 fn ml_authored_point_info(src:${POINT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool,independent:bool,traced:bool)->GpuPrimitiveTypeTable{
- if independent || traced { return sample_finite_point_incident(src,pos,ml_authored_sample_xi(pixel,frame_idx,want_d,want_s)); }
- if(src.quadratic_smooth<=0.0){return get_point_light_info(src,pos);}
- let q=ee_sample_authored_sphere(pos,src.position,src.radius,ml_authored_sample_xi(pixel,frame_idx,want_d,want_s));var inc:GpuPrimitiveTypeTable;
- inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
- inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth);return inc;
+ if (independent || traced || src.quadratic_smooth > 0.0) {
+  return sample_finite_point_incident(src, pos, ml_authored_sample_xi(pixel, frame_idx, want_d, want_s));
+ }
+ return get_point_light_info(src, pos);
 }
 fn ml_authored_spot_info(src:${SPOT_LIGHT_RECORD_TYPE.wgsl_ref},pos:vec3f,pixel:vec2u,frame_idx:u32,want_d:bool,want_s:bool,independent:bool,traced:bool)->GpuPrimitiveTypeTable{
- if independent || traced { return sample_finite_spot_incident(src,pos,ml_authored_sample_xi(pixel,frame_idx,want_d,want_s)); }
- if(src.quadratic_smooth<=0.0){return get_spot_light_info(src,pos);}
- let q=ee_sample_authored_sphere(pos,src.position,src.radius,ml_authored_sample_xi(pixel,frame_idx,want_d,want_s));var inc:GpuPrimitiveTypeTable;
- inc.direction=q.direction;inc.distance=sqrt(q.distance_sq);inc.radius=0.0;
- inc.color=authored_sphere_sample_incident(q,src.color,src.radius,src.distance,src.quadratic_smooth)*light_get_spot_attenuation(src.coneCos,src.penumbraCos,dot(-q.direction,src.direction));return inc;
+ if (independent || traced || src.quadratic_smooth > 0.0) {
+  return sample_finite_spot_incident(src, pos, ml_authored_sample_xi(pixel, frame_idx, want_d, want_s));
+ }
+ return get_spot_light_info(src, pos);
 }
 ` : "";
 

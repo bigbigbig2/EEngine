@@ -1201,6 +1201,7 @@ export class GiRenderer {
       buildBacklog: this.worldSdf?.diagnostics.backlog ?? null,
       leaseGeneration: generation?.serial ?? 0,
       leaseDomain: generation?.domain ?? null,
+      leaseSupport: generation?.support ?? null,
       worldEpoch: this.changeSources.sunEpoch,
       worldUpdates: this.surfaceCache?.diagnostics.steps ?? 0,
       epochCycles: 0,

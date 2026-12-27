@@ -22,6 +22,10 @@ import {
 } from "../../.test-dist/render/gi/SecondaryPackedSolidCertificate.js";
 import { GPUBufferAllocator } from "../../.test-dist/gpu/GPUBufferAllocator.js";
 import { SecondaryTransport } from "../../.test-dist/render/gi/SecondaryTransport.js";
+import {
+  GI_LEASE_MAX_BYTES_PERFORMANCE,
+  quantifyGiSceneLeaseCostBreakdown
+} from "../../.test-dist/render/gi/GiSceneLease.js";
 import { importGeometryQueryIndex } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import {
   GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY,
@@ -36,7 +40,16 @@ import {
   giForwardSecondaryDirectWgsl,
   giForwardSecondarySeedWgsl
 } from "../../.test-dist/shaders/gi/gi_forward_secondary.js";
-import { reflExactTransportSeedWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
+import { giForwardShadeWgsl } from "../../.test-dist/shaders/gi/gi_forward_incident.js";
+import { giDynamicLocalSamplerWgsl } from "../../.test-dist/shaders/gi/gi_dynamic_local_shadow.js";
+import { solidGlassTraceWgsl } from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
+import { LIGHT_DATABASE_READ_WGSL } from "../../.test-dist/gpu/LightDatabase.js";
+import { megaLightsV2ShadeLitStochWgsl } from "../../.test-dist/shaders/lighting/megalights_v2.js";
+import {
+  giDynamicLocalLightEvalWgsl,
+  giSurfaceCacheSplitRaygenWgsl
+} from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
+import { reflCwbvhDirectEvalWgsl, reflExactTransportSeedWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
 import { GI_SPAWN_PLANE_WGSL } from "../../.test-dist/shaders/gi/gi_spawn_plane.js";
 import { RefractiveCausticsPass } from "../../.test-dist/render/lighting/RefractiveCausticsPass.js";
 import {
@@ -1644,5 +1657,121 @@ test("analyzePackedSolidShells certifies closed UV-sphere with collapsed pole-ca
   const sliverAnalysis = analyzePackedSolidShells(new Uint32Array(boxWithCollinearSliver.buffer));
   assert.equal(sliverAnalysis.valid, false, "3-distinct-vertex collinear T-junction sliver must be rejected");
 });
+
+test("W3 finite-radius spherical lights share one canonical Delta and continuous attenuation/radiance definition and coarse-opaque alpha-tested spawn stays valid", () => {
+  const dynLocal = giDynamicLocalSamplerWgsl(false);
+  const fwdDelta = giForwardShadeWgsl(true, true, true, "secondary", true, true);
+  const fwdSecDirect = giForwardSecondaryDirectWgsl(true, true, false, false, true, true, true);
+  const glass = solidGlassTraceWgsl(true, false, false);
+  const reflEval = reflCwbvhDirectEvalWgsl(true);
+  const lightDb = LIGHT_DATABASE_READ_WGSL;
+  const mlShade = megaLightsV2ShadeLitStochWgsl(true, true, true, false);
+  const giCacheEval = giSurfaceCacheSplitRaygenWgsl(true, false);
+  const giDynEval = giDynamicLocalLightEvalWgsl(0, 0, 1, 2);
+
+  for (const [name, wgsl] of [
+    ["LightDatabase", lightDb],
+    ["MegaLightsShadeLitStoch", mlShade],
+    ["GiSurfaceCacheSplitRaygen", giCacheEval],
+    ["GiDynamicLocalLightEval", giDynEval],
+    ["GiDynamicLocalShadow", dynLocal],
+    ["SolidGlassRefraction", glass],
+    ["ReflDirectEval", reflEval]
+  ]) {
+    assert.ok(
+      wgsl.includes("light_finite_sphere_sample_incident("),
+      `${name} continuous sampling must use canonical light_finite_sphere_sample_incident`
+    );
+  }
+  // Verify authored_point/spot_sample_incident and ml_authored_point/spot_info delegate through sample_finite_*_incident
+  // so invalid samples never return zero-length direction = vec3f(0.0).
+  assert.ok(
+    lightDb.includes("return sample_finite_point_incident(src,pos,xi);") &&
+      lightDb.includes("return sample_finite_spot_incident(src,pos,xi);"),
+    "LightDatabase authored_point/spot_sample_incident must delegate to sample_finite_point/spot_incident"
+  );
+  assert.ok(
+    !mlShade.includes("inc.color=authored_sphere_sample_incident("),
+    "MegaLights ShadeLitStoch must not bypass sample_finite_point/spot_incident"
+  );
+  for (const [name, wgsl] of [
+    ["GiForwardIncident", fwdDelta],
+    ["SolidGlassRefraction", glass]
+  ]) {
+    assert.ok(
+      wgsl.includes("light_finite_sphere_ray_hit_t(") && wgsl.includes("light_finite_sphere_delta_le("),
+      `${name} Delta ray hit must use canonical light_finite_sphere_ray_hit_t and light_finite_sphere_delta_le`
+    );
+    assert.ok(
+      wgsl.includes("let perp = offset - direction * t_proj;"),
+      `${name} ray-sphere intersection must compute cancellation-free orthogonal residual vector`
+    );
+  }
+  // Outward one-sided interior receivers (centerDistance <= radius, smooth <= 0) are valid known-zero, never pending!
+  assert.ok(
+    !dynLocal.includes("centerDistance<=radius{q.valid=false;"),
+    "GiDynamicLocalShadow must return valid known-zero (not invalid/pending) inside an outward one-sided sphere"
+  );
+  assert.ok(
+    !fwdDelta.includes("tProj+halfChord>0.0&&quadraticSmooth<=0.0{return vec4f(0.0,0.0,0.0,-1.0);}"),
+    "GiForwardIncident must not emit pending (-1.0) inside an outward one-sided sphere"
+  );
+  // Secondary direct shadow interval must guard t <= 0.0005 BEFORE bitcast<u32>(t) - 1u to prevent u32 wraparound to NaN when t == 0.0f.
+  const tGuardPos = fwdSecDirect.indexOf("if !(t>0.0005)");
+  const bitcastPos = fwdSecDirect.indexOf("far=bitcast<f32>(bitcast<u32>(t)-1u)");
+  assert.ok(
+    tGuardPos !== -1 && bitcastPos !== -1 && tGuardPos < bitcastPos,
+    "gi_forward_secondary must guard !(t > 0.0005) before bitcast<u32>(t) - 1u"
+  );
+
+  // Coarse-opaque alpha-tested reflection receivers overlapping a solid AABB spawn with self-floor sentinel
+  const seed = reflExactTransportSeedWgsl(true);
+  assert.ok(!seed.includes("if (classified.alphaTested) {\n      return;\n    }"));
+});
+
+test("W3 GiSceneLease cost breakdown quantifies exact 72 B/tri marginal cost, 52 B/tri VG/Core8 duplication, and mega-scene shortfall", () => {
+  const fullCut = {
+    primitiveCount: 1_500_000,
+    clusters: { length: 12_000 },
+    pages: { length: 480 },
+    assets: { length: 188 },
+    missingGroups: []
+  };
+  const residentCut = {
+    primitiveCount: 780_000,
+    clusters: { length: 6_200 },
+    pages: { length: 250 },
+    assets: { length: 188 },
+    missingGroups: new Array(118)
+  };
+  const breakdown = quantifyGiSceneLeaseCostBreakdown({
+    cuts: [residentCut],
+    fullCuts: [fullCut],
+    instanceCount: 7797,
+    queryBudgetBytes: GI_LEASE_MAX_BYTES_PERFORMANCE,
+    includeInlineCache: true,
+    maxStorageBufferBindingSize: 2147483644
+  });
+  assert.equal(breakdown.bytesPerPrimitiveTotal, 72);
+  assert.equal(breakdown.bytesPerClusterTotal, 340);
+  assert.equal(breakdown.residentDecodedTriangleBytes, 780_000 * 36);
+  assert.equal(breakdown.residentInlineAttrMetaBytes, 780_000 * 16);
+  assert.equal(breakdown.residentDuplicatedCore8MetaBytes, 780_000 * 16);
+  assert.equal(
+    breakdown.reclaimableByVgPageDirectAndMetaDedupBytes,
+    780_000 * 52,
+    "36 B decoded flat triangle cache + 16 B duplicated Core8 meta = 52 B/tri reclaimable via VG page-direct access"
+  );
+  assert.ok(breakdown.budgetShortfallBytes > 40 * 1024 * 1024);
+  assert.equal(
+    breakdown.portableFlatTriBufferMaxPrimitives,
+    Math.floor((128 * 1024 * 1024) / 36),
+    "portable WebGPU 128 MiB ceiling (3,728,270 tris) must not be overwritten by 2 GiB desktop device limit"
+  );
+  assert.equal(breakdown.deviceMaxStorageBufferBindingSize, 2147483644);
+  assert.equal(breakdown.deviceFlatTriBufferMaxPrimitives, Math.floor(2147483644 / 36));
+});
+
+
 
 

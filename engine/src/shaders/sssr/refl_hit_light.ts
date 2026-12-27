@@ -363,9 +363,6 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
       );
       return;
     }
-    if (classified.alphaTested) {
-      return;
-    }
     primary_origins[local_i] = vec4f(world_origin, 1.0);
     secondary_rays[local_i] = GiSceneRay(
       vec4f(world_origin, 0.0),
@@ -1130,9 +1127,12 @@ fn refl_hl_eval_local_light(
 
   let authoredSmooth=light_grid_quadratic_smooth(&gi_light_grid_data,rec.posOrDirType.w);
   if(ltype<2u && (authoredSmooth>0.0||independent)){
-    let q=ee_sample_authored_sphere(pos,rec.posOrDirType.xyz,max(rec.penumbraRadius.y,0.0),xi);
+    let radius=max(rec.penumbraRadius.y,0.0);
+    let centerDistance=length(rec.posOrDirType.xyz-pos);
+    if(authoredSmooth<=0.0 && radius>0.0 && centerDistance<=radius){return result;}
+    let q=ee_sample_authored_sphere(pos,rec.posOrDirType.xyz,radius,xi);
     if(!q.valid){return result;}
-    var value=authored_sphere_sample_incident(q,rec.colorRange.xyz,max(rec.penumbraRadius.y,0.0),rec.colorRange.w,authoredSmooth)*select(max(dot(normal,q.direction),0.0),1.0,independent);
+    var value=light_finite_sphere_sample_incident(q,centerDistance,rec.colorRange.xyz,radius,rec.colorRange.w,authoredSmooth)*select(max(dot(normal,q.direction),0.0),1.0,independent);
     if(ltype==1u){value*=light_get_spot_attenuation(rec.spotDirCone.w,rec.penumbraRadius.x,dot(-q.direction,rec.spotDirCone.xyz));}
     result.irradiance=value;result.direction=q.direction;result.distance=sqrt(q.distance_sq);result.endBias=0.0;return result;
   }
