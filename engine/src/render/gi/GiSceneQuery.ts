@@ -1592,7 +1592,7 @@ export class GiSceneQuery extends GiGpuOwner {
           const group=ix.groups+geometryQueryClusterGroup(ix,cluster)*GEOMETRY_QUERY_GROUP_BYTES;
           const asset=ix.view.getUint32(group+4,true);
           const word=(copy.offset+GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES+row*GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES)/4;
-          if(!Number.isInteger(word)||word>=0x08000000||row>=0x02000000||count<1||count>128)continue;
+          if(!Number.isInteger(word)||word>=0x07ffffff||row>=0x02000000||count<1||count>128)continue;
           rows.push([lease.productTableSlot,lease.productGeneration,cluster,lease.assetReferenceBegin+asset,word,row,count,0]);
         }
         begin+=copy.rows;
@@ -1748,7 +1748,7 @@ export class GiSceneQuery extends GiGpuOwner {
   encodeRasterOwnerReplayAttributes(command:GPUCommandContext,rays:GPUBuffer,hits:GPUBuffer,count:number,seams:GPUBuffer,args:GPUBuffer,sourceHeight:boolean,rasterPixels:GPUBuffer,rasterParams:GPUBuffer,rasterDepth:GPUTextureView):boolean{
     const pipeline=this.rasterOwnerReplayPipelines.get(sourceHeight);
     const raySize=count*GI_SCENE_RAY_BYTES,hitSize=giSourceHeightHitBytes(count,sourceHeight);
-    if(!pipeline||!this.valid||command.closed||count<1||raySize>rays.size||hitSize>hits.size||count*4>seams.size||count*4>rasterPixels.size||rasterParams.size<176||args.size<16||this.leases.some(l=>!l.valid))return false;
+    if(!pipeline||!this.valid||command.closed||count<1||raySize>rays.size||hitSize>hits.size||count*4>seams.size||count*32>rasterPixels.size||rasterParams.size<176||args.size<16||this.leases.some(l=>!l.valid))return false;
     this.observe(command);
     const group=this.exactQueryBindGroup(command,pipeline,0,[
       ...this.leases[0]!.banks.map((buffer,binding)=>({binding,resource:{buffer}})),
@@ -1756,7 +1756,7 @@ export class GiSceneQuery extends GiGpuOwner {
       {binding:6,resource:{buffer:rays,size:raySize}},{binding:7,resource:{buffer:hits,size:hitSize}},
       {binding:8,resource:{buffer:seams,size:count*4}},{binding:9,resource:{buffer:args,size:16}},
       ...(this.hasWindGeometry?[{binding:10,resource:{buffer:this.source.sourceSnapshot}}]:[]),...this.windEntries(command,11),
-      {binding:14,resource:{buffer:rasterPixels,size:count*4}},{binding:15,resource:{buffer:rasterParams,size:176}},{binding:16,resource:rasterDepth}
+      {binding:14,resource:{buffer:rasterPixels,size:count*32}},{binding:15,resource:{buffer:rasterParams,size:176}},{binding:16,resource:rasterDepth}
     ],"seam");
     const pass=command.beginComputePass({label:"Glass exact raster-owned seam attributes"},326);
     pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroupsIndirect(args,0);pass.end();return true;

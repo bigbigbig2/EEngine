@@ -178,11 +178,15 @@ export function analyzePackedSolidShells(words: Uint32Array): PackedSolidShellAn
   if (words.length % 9 !== 0 || words.length < 36 || words.length / 9 > MAX_CERTIFICATE_TRIANGLES) {
     return invalid();
   }
+  const totalRawTris = words.length / 9;
   const vertices: V[] = [];
   const byKey = new Map<string, number>();
   const triangles: number[][] = [];
+  const faceSourceTri: number[] = [];
   const faceNormals: V[] = [];
+  const collapsedRawTris: { rawIndex: number; vertices: readonly number[] }[] = [];
   for (let at = 0; at < words.length; at += 9) {
+    const rawIndex = at / 9;
     const tri: number[] = [];
     for (let v = 0; v < 3; v++) {
       const p = [lattice(words[at + v * 3]!), lattice(words[at + v * 3 + 1]!), lattice(words[at + v * 3 + 2]!)];
@@ -199,8 +203,12 @@ export function analyzePackedSolidShells(words: Uint32Array): PackedSolidShellAn
       }
       tri.push(id);
     }
-    if (new Set(tri).size !== 3) {
-      return invalid();
+    if (new Set(tri).size < 3) {
+      // Collapsed 2-vertex UV-pole cap simplex [p, p, q] has zero 1-chain
+      // boundary d[p, p, q] = (p->q) + (q->p) = 0 and zero volume; its
+      // vertices must still belong to a certified closed manifold shell below.
+      collapsedRawTris.push({ rawIndex, vertices: tri });
+      continue;
     }
     const a = vertices[tri[0]!]!;
     const b = vertices[tri[1]!]!;
@@ -210,7 +218,11 @@ export function analyzePackedSolidShells(words: Uint32Array): PackedSolidShellAn
       return invalid();
     }
     triangles.push(tri);
+    faceSourceTri.push(rawIndex);
     faceNormals.push(normal);
+  }
+  if (triangles.length < 4) {
+    return invalid();
   }
 
   const edges = new Map<string, { a: number; b: number; face: number }[]>();
@@ -284,12 +296,14 @@ export function analyzePackedSolidShells(words: Uint32Array): PackedSolidShellAn
     }
   }
 
-  const triangleComponentIds = new Uint32Array(triangles.length);
+  const faceComponentIds = new Uint32Array(triangles.length);
+  const rawTriangleComponentIds = new Uint32Array(totalRawTris);
+  const vertexComponentIds = new Uint32Array(vertices.length);
   const components: PackedSolidComponentInfo[] = [];
   let allConvex = true;
 
   for (let startFace = 0; startFace < triangles.length; startFace++) {
-    if (triangleComponentIds[startFace] !== 0) {
+    if (faceComponentIds[startFace] !== 0) {
       continue;
     }
     const componentId = components.length + 1;
@@ -299,17 +313,21 @@ export function analyzePackedSolidShells(words: Uint32Array): PackedSolidShellAn
     const compFaces: number[] = [];
     const compVertices = new Set<number>();
     const stack = [startFace];
-    triangleComponentIds[startFace] = componentId;
+    faceComponentIds[startFace] = componentId;
     while (stack.length > 0) {
       const face = stack.pop()!;
       compFaces.push(face);
+      rawTriangleComponentIds[faceSourceTri[face]!] = componentId;
       const tri = triangles[face]!;
       compVertices.add(tri[0]!);
       compVertices.add(tri[1]!);
       compVertices.add(tri[2]!);
+      vertexComponentIds[tri[0]!] = componentId;
+      vertexComponentIds[tri[1]!] = componentId;
+      vertexComponentIds[tri[2]!] = componentId;
       for (const adj of neighbors[face]!) {
-        if (triangleComponentIds[adj] === 0) {
-          triangleComponentIds[adj] = componentId;
+        if (faceComponentIds[adj] === 0) {
+          faceComponentIds[adj] = componentId;
           stack.push(adj);
         }
       }
@@ -344,7 +362,7 @@ export function analyzePackedSolidShells(words: Uint32Array): PackedSolidShellAn
     if (!convex) {
       allConvex = false;
     }
-    if (!convex && hasNonAdjacentSelfIntersection(words, triangles, compFaces)) {
+    if (!convex && hasNonAdjacentSelfIntersection(words, triangles, faceSourceTri, compFaces)) {
       return invalid();
     }
     components.push(
@@ -356,12 +374,28 @@ export function analyzePackedSolidShells(words: Uint32Array): PackedSolidShellAn
     );
   }
 
+  for (const collapsed of collapsedRawTris) {
+    const c0 = vertexComponentIds[collapsed.vertices[0]!]!;
+    const c1 = vertexComponentIds[collapsed.vertices[1]!]!;
+    const c2 = vertexComponentIds[collapsed.vertices[2]!]!;
+    if (c0 === 0 || c0 !== c1 || c0 !== c2) {
+      return invalid();
+    }
+    rawTriangleComponentIds[collapsed.rawIndex] = c0;
+    const entry = components[c0 - 1]!;
+    components[c0 - 1] = Object.freeze({
+      componentId: entry.componentId,
+      triangleCount: entry.triangleCount + 1,
+      convex: entry.convex
+    });
+  }
+
   return Object.freeze({
     valid: components.length > 0,
     componentCount: components.length,
     allConvex: components.length > 0 && allConvex,
     components: Object.freeze(components),
-    triangleComponentIds
+    triangleComponentIds: rawTriangleComponentIds
   });
 }
 
@@ -425,6 +459,7 @@ function segmentIntersectsTriangleInteriorOrFace(
 function hasNonAdjacentSelfIntersection(
   words: Uint32Array,
   triangles: readonly (readonly number[])[],
+  faceSourceTri: readonly number[],
   compFaces: readonly number[]
 ): boolean {
   const n = compFaces.length;
@@ -437,7 +472,7 @@ function hasNonAdjacentSelfIntersection(
   for (let i = 0; i < n; i++) {
     order[i] = i;
     const face = compFaces[i]!;
-    const b = face * 9;
+    const b = faceSourceTri[face]! * 9;
     const x0 = floats[b]!, y0 = floats[b + 1]!, z0 = floats[b + 2]!;
     const x1 = floats[b + 3]!, y1 = floats[b + 4]!, z1 = floats[b + 5]!;
     const x2 = floats[b + 6]!, y2 = floats[b + 7]!, z2 = floats[b + 8]!;
@@ -458,7 +493,7 @@ function hasNonAdjacentSelfIntersection(
     const minZa = bounds[oa + 2]!, maxZa = bounds[oa + 5]!;
     const fa = compFaces[ia]!;
     const ta = triangles[fa]!;
-    const ba = fa * 9;
+    const ba = faceSourceTri[fa]! * 9;
     for (let jj = ii + 1; jj < n; jj++) {
       const ib = order[jj]!;
       const ob = ib * 6;
@@ -490,7 +525,7 @@ function hasNonAdjacentSelfIntersection(
       if (sharedCount >= 2) {
         continue;
       }
-      const bb = fb * 9;
+      const bb = faceSourceTri[fb]! * 9;
       if (sharedCount === 1) {
         const aOpp0 = ((sharedA + 1) % 3) * 3;
         const aOpp1 = ((sharedA + 2) % 3) * 3;

@@ -39,6 +39,11 @@ import {
 import { reflExactTransportSeedWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
 import { GI_SPAWN_PLANE_WGSL } from "../../.test-dist/shaders/gi/gi_spawn_plane.js";
 import { RefractiveCausticsPass } from "../../.test-dist/render/lighting/RefractiveCausticsPass.js";
+import {
+  refractiveCausticsJacobianSplatWgsl,
+  refractiveCausticsSplatWgsl,
+  refractiveCausticsTraceAlphaWgsl
+} from "../../.test-dist/shaders/lighting/refractive_caustics.js";
 
 function packTriangles(tris) {
   const f32 = new Float32Array(tris.length * 9);
@@ -1118,4 +1123,526 @@ test("Second-round audit fixes: in-flight releaseSubmitted admission, aggressive
     else globalThis.GPUBufferUsage = prevBufUsage;
   }
 });
+
+test("Third-round audit closure: forbid CPU capacity as GPU completion, caustics GPU pending qualification, zero double-charge / no ready RangeError, and mixed-batch state conservation", async () => {
+  const accounting = new ResourceAccounting();
+  const governor = new GpuVramGovernor(accounting, {
+    budgetBytes: 1200,
+    softWatermarkBytes: 1000,
+    normalTransientOverlapBytes: 1000
+  });
+  const mockDevice = {
+    limits: { maxBufferSize: 256 * 1024 * 1024, maxStorageBufferBindingSize: 256 * 1024 * 1024, maxStorageBuffersPerShaderStage: 8 },
+    lost: new Promise(() => {}),
+    createBuffer: (desc) => ({ size: desc.size, usage: desc.usage, label: desc.label ?? "", destroy() {} }),
+    createTexture: () => ({ label: "mock", createView: () => ({}), destroy() {} }),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createShaderModule: () => ({}),
+    createComputePipelineAsync: async () => ({}),
+    createBindGroup: () => ({}),
+    queue: { onSubmittedWorkDone: () => Promise.resolve() }
+  };
+
+  // --- Item 4A: No double-charge & no RangeError after evaluation.status === "ready" ---
+  // Step 1: Reserve 600 B for reflection-view out of 1000 B window -> availableBytes = 400 B, reserved = 600 B.
+  const first = acquireResourceQuoteGroup(governor, {
+    items: [{ ownerKey: "reflection-view", bytes: 600 }]
+  });
+  assert.equal(first.evaluation.status, "ready");
+  const heldViewLease = first.reservation.holdSlice("reflection-view", 600);
+  first.reservation.releaseAll();
+  assert.equal(governor.transportReservedBytes, 600);
+  assert.equal(governor.transportAvailableBytes, 400);
+
+  // Step 2a: Acquire 600 B view + 300 B primary = 900 B (> 400 B available, <= 400 + 600 = 1000 B) via callerHeldBytes alone!
+  // Previously threw RangeError("Transport group reservation exceeds available allocation window") after ready,
+  // or double-charged 600 B into 1500 B when watermark was larger!
+  const secondNumeric = acquireResourceQuoteGroup(governor, {
+    items: [
+      { ownerKey: "reflection-view", bytes: 600 },
+      { ownerKey: "secondary-primary", bytes: 300 }
+    ],
+    callerHeldBytes: 600
+  });
+  assert.equal(secondNumeric.evaluation.status, "ready");
+  assert.ok(secondNumeric.reservation !== null);
+  assert.equal(
+    governor.transportReservedBytes,
+    900,
+    "must credit callerHeldBytes without double-charging 600 + 900 = 1500 B"
+  );
+  assert.equal(secondNumeric.reservation.remainingFor("reflection-view"), 600);
+  assert.equal(secondNumeric.reservation.remainingFor("secondary-primary"), 300);
+  const numericDetachedView = secondNumeric.reservation.holdSlice("reflection-view", 600);
+  assert.equal(numericDetachedView.active, true, "credited holdSlice must retain full 600 B slice entitlement");
+  assert.equal(numericDetachedView.remainingBytes, 600);
+  numericDetachedView.cancel();
+  secondNumeric.reservation.releaseAll();
+  assert.equal(
+    governor.transportReservedBytes,
+    600,
+    "releasing credited reservation and detached credited slice must preserve caller's external 600 B lease without underflow"
+  );
+
+  // Step 2a-ii: Spillover credit across owners (reflection-view = 0 B, secondary-primary = 800 B with callerHeldBytes = 600)
+  // must retain full 800 B remainingFor('secondary-primary') and allow async claim(800) with zero post-ready RangeError!
+  const spilloverNumeric = acquireResourceQuoteGroup(governor, {
+    items: [
+      { ownerKey: "reflection-view", bytes: 0 },
+      { ownerKey: "secondary-primary", bytes: 800 }
+    ],
+    callerHeldBytes: 600
+  });
+  assert.equal(spilloverNumeric.evaluation.status, "ready");
+  assert.ok(spilloverNumeric.reservation !== null);
+  assert.equal(spilloverNumeric.reservation.remainingFor("secondary-primary"), 800);
+  assert.equal(governor.transportReservedBytes, 800);
+  let claimedSync = false;
+  await spilloverNumeric.reservation.claim("secondary-primary", 800, async () => {
+    claimedSync = true;
+    return "ok";
+  });
+  assert.equal(claimedSync, true);
+  spilloverNumeric.reservation.releaseAll();
+  assert.equal(governor.transportReservedBytes, 600);
+
+  // Step 2b: Acquire 600 B view + 350 B primary = 950 B via callerHeldLease -> atomically retires old lease into new group!
+  const secondLease = acquireResourceQuoteGroup(governor, {
+    items: [
+      { ownerKey: "reflection-view", bytes: 600 },
+      { ownerKey: "secondary-primary", bytes: 350 }
+    ],
+    callerHeldLease: heldViewLease
+  });
+  assert.equal(secondLease.evaluation.status, "ready");
+  assert.ok(secondLease.reservation !== null);
+  assert.equal(heldViewLease.active, false);
+  assert.equal(governor.transportReservedBytes, 950);
+  const nextHeldLease = secondLease.reservation.holdSlice("reflection-view", 600);
+  secondLease.reservation.releaseAll();
+  assert.equal(governor.transportReservedBytes, 600);
+
+  // Step 2c: Concurrent non-transport allocation shrinks rawHeadroomBytes (1000 - 500 = 500 < 600 pending -> availableBytes = 0).
+  // Asking for 550 B (> 500 B actual raw headroom!) with callerHeldBytes=600 MUST NOT falsely report "ready" and throw RangeError!
+  const externalAlloc = accounting.created({ kind: "buffer", owner: "NonTransportPass", bytes: 500 });
+  assert.equal(governor.transportAvailableBytes, 0);
+  const overSubscribed = acquireResourceQuoteGroup(governor, {
+    items: [{ ownerKey: "reflection-view", bytes: 550 }],
+    callerHeldLease: nextHeldLease
+  });
+  assert.notEqual(overSubscribed.evaluation.status, "ready");
+  assert.equal(overSubscribed.reservation, null);
+  assert.equal(nextHeldLease.active, true, "unsuccessful quote must not cancel caller's existing lease");
+  accounting.destroyed(externalAlloc);
+  nextHeldLease.cancel();
+  assert.equal(governor.transportReservedBytes, 0);
+
+  // --- Item 2: Forbid certifying CPU requested capacity as GPU actual/completed count when real GPU counts are missing ---
+  const transport = new SecondaryTransport({
+    device: mockDevice,
+    resource_accounting: accounting,
+    vram_governor: governor
+  });
+  const cmdA = {
+    id: 1201,
+    closed: false,
+    onAborted: { addOne() {} },
+    onFinished: { addOne() {} }
+  };
+  transport.recordDomainTaskReceipt(cmdA, {
+    domain: "reflection",
+    commandId: 1201,
+    taskState: SECONDARY_TASK_STATE.CPU_ENCODED,
+    sampleQualification: SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+    requestedCount: 24576,
+    cpuEncodedCount: 24576,
+    admittedCount: 24576,
+    gpuWorkState: "gpu-indirect-unread",
+    gpuActualWorkCount: null,
+    gpuCompletedCount: null,
+    gpuPendingCount: null,
+    gpuContinuationCount: null,
+    encodedWaves: 16,
+    reason: null,
+    closure: verifySecondaryRequestClosure({
+      requested: 24576,
+      exactComplete: 0,
+      knownZero: 0,
+      rrTerminated: 0,
+      qualifiedApprox: 0,
+      partial: 0,
+      cpuEncodedUnverified: 24576,
+      waitDependency: 0,
+      waitBudget: 0,
+      inCommandContinuation: 0,
+      queuedReplay: 0,
+      unsupported: 0,
+      invalid: 0,
+      cancelledStale: 0
+    })
+  });
+  const missingGpuCounts = transport.resolveDomainGpuQualification(cmdA, "reflection", true, {});
+  assert.notEqual(
+    missingGpuCounts?.taskState,
+    SECONDARY_TASK_STATE.COMPLETE,
+    "missing GPU counts must NEVER certify taskState COMPLETE"
+  );
+  assert.notEqual(missingGpuCounts?.gpuWorkState, "gpu-verified");
+  assert.equal(missingGpuCounts?.gpuActualWorkCount, null);
+  assert.equal(missingGpuCounts?.gpuCompletedCount, null);
+  assert.equal(missingGpuCounts?.sampleQualification, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL);
+
+  // --- Item 4B: Mixed-batch CPU and GPU state counting conservation ---
+  const cmdMixed = {
+    id: 1202,
+    closed: false,
+    onAborted: { addOne() {} },
+    onFinished: { addOne() {} }
+  };
+  // Batch "world" is CPU_ENCODED (4096 slots), Batch "screen" is WAIT_BUDGET (8192 slots)
+  transport.recordDomainTaskReceipt(
+    cmdMixed,
+    {
+      domain: "gi-source-exact",
+      commandId: 1202,
+      taskState: SECONDARY_TASK_STATE.CPU_ENCODED,
+      sampleQualification: SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+      requestedCount: 4096,
+      cpuEncodedCount: 4096,
+      admittedCount: 4096,
+      gpuWorkState: "gpu-indirect-unread",
+      gpuActualWorkCount: null,
+      gpuCompletedCount: null,
+      gpuPendingCount: null,
+      gpuContinuationCount: null,
+      encodedWaves: 8,
+      reason: null,
+      closure: verifySecondaryRequestClosure({
+        requested: 4096,
+        exactComplete: 0,
+        knownZero: 0,
+        rrTerminated: 0,
+        qualifiedApprox: 0,
+        partial: 0,
+        cpuEncodedUnverified: 4096,
+        waitDependency: 0,
+        waitBudget: 0,
+        inCommandContinuation: 0,
+        queuedReplay: 0,
+        unsupported: 0,
+        invalid: 0,
+        cancelledStale: 0
+      })
+    },
+    "world"
+  );
+  transport.recordDomainTaskReceipt(
+    cmdMixed,
+    {
+      domain: "gi-source-exact",
+      commandId: 1202,
+      taskState: SECONDARY_TASK_STATE.WAIT_BUDGET,
+      sampleQualification: SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+      requestedCount: 8192,
+      cpuEncodedCount: 0,
+      admittedCount: 0,
+      gpuWorkState: "not-encoded",
+      gpuActualWorkCount: null,
+      gpuCompletedCount: null,
+      gpuPendingCount: null,
+      gpuContinuationCount: null,
+      encodedWaves: 0,
+      reason: "awaiting VRAM budget",
+      closure: verifySecondaryRequestClosure({
+        requested: 8192,
+        exactComplete: 0,
+        knownZero: 0,
+        rrTerminated: 0,
+        qualifiedApprox: 0,
+        partial: 0,
+        cpuEncodedUnverified: 0,
+        waitDependency: 0,
+        waitBudget: 8192,
+        inCommandContinuation: 0,
+        queuedReplay: 0,
+        unsupported: 0,
+        invalid: 0,
+        cancelledStale: 0
+      })
+    },
+    "screen"
+  );
+  const cpuMerged = transport.lastDomainReceipts.get("gi-source-exact");
+  assert.equal(cpuMerged?.taskState, SECONDARY_TASK_STATE.WAIT_BUDGET);
+  assert.equal(cpuMerged?.closure?.valid, true);
+  assert.equal(cpuMerged?.closure?.counts?.cpuEncodedUnverified, 4096);
+  assert.equal(cpuMerged?.closure?.counts?.waitBudget, 8192);
+
+  // Post-fence GPU readback resolves ONLY "world" (50 actual, 50 completed):
+  // MUST preserve "screen"'s 8192 waitBudget requests and NEVER overwrite domain to COMPLETE!
+  const afterWorldGpu = transport.resolveDomainGpuQualification(
+    cmdMixed,
+    "gi-source-exact",
+    true,
+    {
+      batchKey: "world",
+      gpuActualWorkCount: 50,
+      gpuCompletedCount: 50,
+      gpuPendingCount: 0,
+      gpuContinuationCount: 0
+    }
+  );
+  assert.equal(afterWorldGpu?.taskState, SECONDARY_TASK_STATE.WAIT_BUDGET);
+  assert.equal(afterWorldGpu?.sampleQualification, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL);
+  assert.equal(afterWorldGpu?.closure?.valid, true);
+  assert.equal(afterWorldGpu?.closure?.counts?.exactComplete, 50);
+  assert.equal(afterWorldGpu?.closure?.counts?.waitBudget, 8192);
+  assert.equal(afterWorldGpu?.requestedCount, 8242);
+
+  // Two CPU_ENCODED batches ("oit" + "separate") only reach COMPLETE after BOTH resolve on GPU
+  const cmdTwo = {
+    id: 1203,
+    closed: false,
+    onAborted: { addOne() {} },
+    onFinished: { addOne() {} }
+  };
+  for (const key of ["forward:oit", "forward:separate"]) {
+    transport.recordDomainTaskReceipt(
+      cmdTwo,
+      {
+        domain: "forward-incident",
+        commandId: 1203,
+        taskState: SECONDARY_TASK_STATE.CPU_ENCODED,
+        sampleQualification: SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+        requestedCount: 1024,
+        cpuEncodedCount: 1024,
+        admittedCount: 1024,
+        gpuWorkState: "gpu-indirect-unread",
+        gpuActualWorkCount: null,
+        gpuCompletedCount: null,
+        gpuPendingCount: null,
+        gpuContinuationCount: null,
+        encodedWaves: 4,
+        reason: null,
+        closure: verifySecondaryRequestClosure({
+          requested: 1024,
+          exactComplete: 0,
+          knownZero: 0,
+          rrTerminated: 0,
+          qualifiedApprox: 0,
+          partial: 0,
+          cpuEncodedUnverified: 1024,
+          waitDependency: 0,
+          waitBudget: 0,
+          inCommandContinuation: 0,
+          queuedReplay: 0,
+          unsupported: 0,
+          invalid: 0,
+          cancelledStale: 0
+        })
+      },
+      key
+    );
+  }
+  const firstHalf = transport.resolveDomainGpuQualification(cmdTwo, "forward-incident", true, {
+    batchKey: "forward:oit",
+    gpuActualWorkCount: 40,
+    gpuCompletedCount: 40,
+    gpuPendingCount: 0,
+    gpuContinuationCount: 0
+  });
+  assert.equal(firstHalf?.taskState, SECONDARY_TASK_STATE.CPU_ENCODED);
+  assert.equal(firstHalf?.gpuWorkState, "gpu-indirect-unread");
+  const secondHalf = transport.resolveDomainGpuQualification(cmdTwo, "forward-incident", true, {
+    batchKey: "forward:separate",
+    gpuActualWorkCount: 60,
+    gpuCompletedCount: 60,
+    gpuPendingCount: 0,
+    gpuContinuationCount: 0
+  });
+  assert.equal(secondHalf?.taskState, SECONDARY_TASK_STATE.COMPLETE);
+  assert.equal(secondHalf?.sampleQualification, SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE);
+  assert.equal(secondHalf?.gpuWorkState, "gpu-verified");
+  assert.equal(secondHalf?.gpuActualWorkCount, 100);
+  assert.equal(secondHalf?.gpuCompletedCount, 100);
+  assert.equal(secondHalf?.closure?.valid, true);
+  assert.equal(secondHalf?.closure?.counts?.exactComplete, 100);
+  transport.retire();
+
+  // --- Item 3: Caustics WGSL pending counter accumulation and RefractiveCausticsPass.resolveGpuQualification ---
+  const splatPartialWgsl = refractiveCausticsSplatWgsl(false, true);
+  const alphaTraceWgsl = refractiveCausticsTraceAlphaWgsl(false, false);
+  const jacobianWgsl = refractiveCausticsJacobianSplatWgsl();
+  assert.ok(splatPartialWgsl.includes("if (compact_hit.y == GI_COMPACT_UNRESOLVED) {\n      atomicAdd(&caustic_indirect[3], 1u);"));
+  assert.ok(alphaTraceWgsl.includes("if (compact_hit.y == GI_COMPACT_UNRESOLVED) {\n      caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0, 0.0, 0.0, -1.0), vec4u(0u));"));
+  assert.ok(jacobianWgsl.includes("if (outcome.posAndValid.w < -0.5) {\n        atomicAdd(&caustic_indirect[3], 1u);"));
+
+  const prevTex = globalThis.GPUTextureUsage;
+  const prevBuf = globalThis.GPUBufferUsage;
+  globalThis.GPUTextureUsage ??= { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 };
+  globalThis.GPUBufferUsage ??= { COPY_SRC: 1, COPY_DST: 2, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128, INDIRECT: 256 };
+  try {
+    const cPass = new RefractiveCausticsPass(mockDevice);
+    cPass.pipelineStates.set("false/false", {
+      splatG0Layout: {},
+      splatG1Layout: {},
+      resolveLayout: {},
+      splatPipeline: {},
+      resolvePipeline: {}
+    });
+    const mockPassEnc = {
+      setPipeline() {},
+      setBindGroup() {},
+      dispatchWorkgroups() {},
+      dispatchWorkgroupsIndirect() {},
+      end() {}
+    };
+    const encodedRes = cPass.encodeDetailed({
+      command: {
+        id: 555,
+        writeBuffer() {},
+        gpu_encoder: {
+          clearBuffer() {},
+          copyTextureToTexture() {},
+          beginComputePass: () => mockPassEnc
+        }
+      },
+      width: 64,
+      height: 64,
+      viewProjection: new Float32Array(16),
+      inverseViewProjection: new Float32Array(16),
+      cameraPosition: [0, 1, 3],
+      sunDirectionToLight: [0, 1, 0],
+      sunIrradiance: [6, 6, 6],
+      sunActive: true,
+      preExposure: 1,
+      casters: [{ min: [-0.2, 0.5, -0.2], max: [0.2, 0.9, 0.2], singleConvex: true, sunUnoccluded: true }],
+      deferredRt0: { createView: () => ({}) },
+      deferredRt2: { createView: () => ({}) },
+      sceneDepth: { createView: () => ({}) },
+      hdrIn: { createView: () => ({}) },
+      hdrOut: { createView: () => ({}) },
+      shadowQuery: {
+        shadowInlineReady: true,
+        hasWindGeometry: false,
+        hasMissingSubtrees: false,
+        geometryAttributeResources: null,
+        encodeInlineCore8ShadowGroup: () => ({})
+      }
+    });
+    assert.equal(encodedRes.encoded, true);
+    assert.equal(
+      encodedRes.qualification,
+      "pending",
+      "CPU-encoded caustics must stay 'pending' until post-fence GPU pending counter verification"
+    );
+    assert.equal(encodedRes.gpuVerified, false);
+    assert.equal(encodedRes.gpuPendingCount, null);
+    assert.equal(cPass.lastOpticalPendingBuffer?.byteOffset, 12);
+    assert.equal(cPass.lastOpticalPendingBuffer?.commandId, 555);
+
+    // Non-zero GPU pending count downgrades caustics qualification to "pending"
+    const downgraded = cPass.resolveGpuQualification(555, 7);
+    assert.equal(downgraded?.qualification, "pending");
+    assert.equal(downgraded?.gpuVerified, true);
+    assert.equal(downgraded?.gpuPendingCount, 7);
+
+    // Zero GPU pending count restores certifying verification when re-encoded cleanly
+    cPass.encodeDetailed({
+      command: {
+        id: 556,
+        writeBuffer() {},
+        gpu_encoder: {
+          clearBuffer() {},
+          copyTextureToTexture() {},
+          beginComputePass: () => mockPassEnc
+        }
+      },
+      width: 64,
+      height: 64,
+      viewProjection: new Float32Array(16),
+      inverseViewProjection: new Float32Array(16),
+      cameraPosition: [0, 1, 3],
+      sunDirectionToLight: [0, 1, 0],
+      sunIrradiance: [6, 6, 6],
+      sunActive: true,
+      preExposure: 1,
+      casters: [{ min: [-0.2, 0.5, -0.2], max: [0.2, 0.9, 0.2], singleConvex: true, sunUnoccluded: true }],
+      deferredRt0: { createView: () => ({}) },
+      deferredRt2: { createView: () => ({}) },
+      sceneDepth: { createView: () => ({}) },
+      hdrIn: { createView: () => ({}) },
+      hdrOut: { createView: () => ({}) },
+      shadowQuery: {
+        shadowInlineReady: true,
+        hasWindGeometry: false,
+        hasMissingSubtrees: false,
+        geometryAttributeResources: null,
+        encodeInlineCore8ShadowGroup: () => ({})
+      }
+    });
+    const verifiedZero = cPass.resolveGpuQualification(556, 0);
+    assert.equal(verifiedZero?.qualification, "exact-complete");
+    assert.equal(verifiedZero?.gpuVerified, true);
+    assert.equal(verifiedZero?.gpuPendingCount, 0);
+    cPass.destroy();
+  } finally {
+    if (prevTex === undefined) delete globalThis.GPUTextureUsage;
+    else globalThis.GPUTextureUsage = prevTex;
+    if (prevBuf === undefined) delete globalThis.GPUBufferUsage;
+    else globalThis.GPUBufferUsage = prevBuf;
+  }
+});
+
+test("analyzePackedSolidShells certifies closed UV-sphere with collapsed pole-cap simplices while rejecting collinear 3-vertex T-junction slivers", () => {
+  // Build an 8x12 closed UV sphere that emits quad pole rows (including collapsed 2-vertex pole simplices).
+  const stacks = 8;
+  const slices = 12;
+  const tris = [];
+  const ringPos = (i, j) => {
+    if (i === 0) return [0, 1, 0];
+    if (i === stacks) return [0, -1, 0];
+    const phi = (i / stacks) * Math.PI;
+    const sp = Math.sin(phi);
+    const cp = Math.cos(phi);
+    const wj = j === slices ? 0 : j;
+    const theta = (wj / slices) * Math.PI * 2;
+    const ct = wj === 0 ? 1 : Math.cos(theta);
+    const st = wj === 0 ? 0 : Math.sin(theta);
+    return [Math.fround(sp * ct), Math.fround(cp), Math.fround(sp * st)];
+  };
+  for (let i = 0; i < stacks; i++) {
+    for (let j = 0; j < slices; j++) {
+      const a0 = ringPos(i, j);
+      const a1 = ringPos(i, j + 1);
+      const b0 = ringPos(i + 1, j);
+      const b1 = ringPos(i + 1, j + 1);
+      // Outward CCW winding: cross(a1 - a0, b0 - a0) points radially outward (+X at theta = 0)
+      tris.push(...a0, ...a1, ...b0);
+      tris.push(...a1, ...b1, ...b0);
+    }
+  }
+  const f32 = Float32Array.from(tris);
+  const words = new Uint32Array(f32.buffer);
+  const sphereAnalysis = analyzePackedSolidShells(words);
+  assert.equal(sphereAnalysis.valid, true, "closed UV sphere with collapsed pole simplices must certify");
+  assert.equal(sphereAnalysis.componentCount, 1);
+  assert.equal(sphereAnalysis.triangleComponentIds.length, stacks * slices * 2);
+  assert.ok(sphereAnalysis.triangleComponentIds.every((id) => id === 1));
+
+  // A 3-distinct-vertex collinear T-junction sliver [0,1,0], [0.5,1,0], [1,1,0] must still fail closed.
+  const boxWithCollinearSliver = Float32Array.from([
+    // Unit tetrahedron (outward)
+    0, 0, 0, 0, 1, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 1, 0, 1, 0,
+    0, 0, 0, 1, 0, 0, 0, 0, 1,
+    1, 0, 0, 0, 1, 0, 0, 0, 1,
+    // Collinear 3-distinct-vertex T-junction cap
+    0, 0, 0, 0.5, 0, 0, 1, 0, 0
+  ]);
+  const sliverAnalysis = analyzePackedSolidShells(new Uint32Array(boxWithCollinearSliver.buffer));
+  assert.equal(sliverAnalysis.valid, false, "3-distinct-vertex collinear T-junction sliver must be rejected");
+});
+
 

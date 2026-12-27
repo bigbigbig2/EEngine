@@ -228,11 +228,16 @@ fn dielectric_base_sample(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom
 // weights the base (including thin transmission and emission) by one minus
 // the declared Schlick macro-normal layer weight. The top BRDF uses GGX.
 // This follows the documented source closure, not a full layered medium.
-fn dielectric_coat_weight(tail:GiSecondaryMaterial,geom:SurfaceGeometry)->f32 {
-  let n=dielectric_align_normal(tail.glossy.xyz,geom.geometric_normal,geom.view_direction);
-  let x=1.0-clamp(dot(n,geom.view_direction),0.0,1.0);
-  let f=0.04+0.96*x*x*x*x*x;
-  return tail.glossy.w*f;
+fn dielectric_coat_weight(tail: GiSecondaryMaterial, v: vec3f) -> f32 {
+  let x = 1.0 - clamp(dot(tail.glossy.xyz, v), 0.0, 1.0);
+  let f = 0.04 + 0.96 * x * x * x * x * x;
+  return tail.glossy.w * f;
+}
+fn dielectric_coat_weight_geom(tail: GiSecondaryMaterial, geom: SurfaceGeometry) -> f32 {
+  let n = dielectric_align_normal(tail.glossy.xyz, geom.geometric_normal, geom.view_direction);
+  let x = 1.0 - clamp(dot(n, geom.view_direction), 0.0, 1.0);
+  let f = 0.04 + 0.96 * x * x * x * x * x;
+  return tail.glossy.w * f;
 }
 fn dielectric_coat_eval(tail:GiSecondaryMaterial,geom:SurfaceGeometry,l:vec3f)->DielectricEval{
   let v=geom.view_direction;
@@ -256,7 +261,7 @@ fn dielectric_eval(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:Surfac
   if !thin||bitcast<u32>(base.glossy.w)!=6u||!b.valid{return DielectricEval(vec3f(0.0),0.0,false);}
   let c=dielectric_coat_eval(tail,geom,l);
   if !c.valid{return DielectricEval(vec3f(0.0),0.0,false);}
-  let w=dielectric_coat_weight(tail,geom);
+  let w = dielectric_coat_weight_geom(tail, geom);
   // Positive coat and base each retain support; use the actual declared
   // layer mixing weight as proposal probability with a representable floor
   // only for proposal support, never for physical contribution.
@@ -268,7 +273,7 @@ fn dielectric_eval(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:Surfac
 fn dielectric_sample(base:GiSecondaryMaterial,tail:GiSecondaryMaterial,geom:SurfaceGeometry,eta_i:f32,eta_t:f32,seed:u32,entering:bool,thin:bool)->DielectricDirection{
   if tail.glossy.w==0.0{return dielectric_base_sample(base,tail,geom,eta_i,eta_t,seed,entering,thin);}
   if !thin||bitcast<u32>(base.glossy.w)!=6u{return dielectric_zero(vec3f(0.0),false);}
-  let w=dielectric_coat_weight(tail,geom);
+  let w = dielectric_coat_weight_geom(tail, geom);
   let pc=clamp(w,0.0625,0.9375);
   var l=vec3f(0.0);
   if fgi_rand(seed^0x72d19fa3u)<pc{

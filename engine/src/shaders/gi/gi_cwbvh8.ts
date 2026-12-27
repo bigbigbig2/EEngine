@@ -880,7 +880,8 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
  var spawnExcluded=false;
  if spawnSameOwner{
    let sr=gi_rays[rayIdx];let at=dirBase+${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+leaf.row*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
-   if at==(sr.rules.y>>5u)&&origCand==(sr.rules.w&127u){spawnExcluded=true;}
+   if (sr.rules.y>>5u)==0x07ffffffu{spawnExcluded=hit.t<=bitcast<f32>(sr.rules.w);}
+   else if at==(sr.rules.y>>5u)&&origCand==(sr.rules.w&127u){spawnExcluded=true;}
    else{
      let previous=gi_spawn_prior_triangle(sr${withWpo?",leafWpo,wpoInstance":""});
      if !previous.valid{gi_record_unres(lid,hit.t,GI_QUERY_UNSUPPORTED);spawnExcluded=true;}
@@ -999,7 +1000,8 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
  var spawnExcluded=false;
  if spawnSameOwner{
    let sr=gi_rays[rayIdx];let at=dirBase+${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+leaf.row*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
-   if at==(sr.rules.y>>5u)&&candidate==(sr.rules.w&127u){spawnExcluded=true;}
+   if (sr.rules.y>>5u)==0x07ffffffu{spawnExcluded=hit.t<=bitcast<f32>(sr.rules.w);}
+   else if at==(sr.rules.y>>5u)&&candidate==(sr.rules.w&127u){spawnExcluded=true;}
    else{
      let previous=gi_spawn_prior_triangle(sr${withWpo?",leafWpo,wpoInstance":""});
      if !previous.valid{gi_record_unres(lid,hit.t,GI_QUERY_UNSUPPORTED);spawnExcluded=true;}
@@ -1829,7 +1831,7 @@ ${residentGeometryBanks(0, 0, bankCount)}
 @group(0) @binding(5) var<storage, read> gi_transforms: array<GeometryQueryInstance>;
 ${input?.bindings ?? "@group(0) @binding(6) var<storage, read> gi_rays: array<GiSceneRay>;"}
 @group(0) @binding(7) var<storage, read_write> gi_hits: array<GiSceneHit>;
-${rasterOwnerReplay?"@group(0) @binding(8) var<storage,read> seam_map:array<u32>; @group(0) @binding(9) var<uniform> seam_args:vec4u; @group(0) @binding(14) var<storage,read> seam_pixels:array<u32>; struct SeamRasterFrame{invVP:mat4x4f,vp:mat4x4f,camera:vec4f,dims:vec4u,batch:vec4u} @group(0) @binding(15) var<uniform> seam_raster:SeamRasterFrame; @group(0) @binding(16) var seam_depth:texture_depth_2d;":""}
+${rasterOwnerReplay?"@group(0) @binding(8) var<storage,read> seam_map:array<u32>; @group(0) @binding(9) var<uniform> seam_args:vec4u; @group(0) @binding(14) var<storage,read> seam_pixels:array<vec4u>; struct SeamRasterFrame{invVP:mat4x4f,vp:mat4x4f,camera:vec4f,dims:vec4u,batch:vec4u} @group(0) @binding(15) var<uniform> seam_raster:SeamRasterFrame; @group(0) @binding(16) var seam_depth:texture_depth_2d;":""}
 ${withWpo ? "@group(0) @binding(10) var<storage, read> gi_wpo_source_instances: array<EEngineInstanceRecord>;" : ""}
 
 const GI_LEAF_FORMAT_ADDRESS: u32 = 0x80000000u;
@@ -1904,13 +1906,25 @@ fn seam_clip_interval(m:mat4x4f,p:array<SeamInterval,4>,dims:vec2u)->array<SeamI
   var sum=seam_exact(0.0);
   for(var j=0u;j<4u;j++){sum=seam_add(sum,seam_mul(seam_exact(m[j][row]),p[j]));}
   q[i]=seam_mul(sum,seam_exact(select(f32(dims[min(i,1u)]),1.0,i==2u)));
- }return q;
+ }
+ if q[2].hi>0.0{
+  // Hardware fixed-point viewport vertex snap (D3D12/Vulkan 16.8 subpixel grid:
+  // +-1/256 px in screen coordinates = +-1/128 in 2*px-dims homogeneous units).
+  let snap=seam_up(q[2].hi*0.0078125);
+  let snapPad=SeamInterval(-snap,snap);
+  q[0]=seam_add(q[0],snapPad);
+  q[1]=seam_add(q[1],snapPad);
+ }
+ return q;
 }
 fn seam_projected_edge(x:array<SeamInterval,3>,y:array<SeamInterval,3>,px:SeamInterval,py:SeamInterval)->SeamInterval{
- let ex=seam_sub(seam_mul(x[1],y[2]),seam_mul(x[2],y[1]));
- let ey=seam_sub(seam_mul(x[2],y[0]),seam_mul(x[0],y[2]));
- let ew=seam_sub(seam_mul(x[0],y[1]),seam_mul(x[1],y[0]));
- return seam_add(seam_add(seam_mul(ex,px),seam_mul(ey,py)),ew);
+ // Pixel-centered 2x2 determinant det([X_a - px*W_a, X_b - px*W_b; Y_a - py*W_a, Y_b - py*W_b])
+ // avoids O(dims^2) interval blow-up when subpixel snap is present on tall triangles.
+ let dxa=seam_sub(x[0],seam_mul(px,x[2]));
+ let dya=seam_sub(x[1],seam_mul(py,x[2]));
+ let dxb=seam_sub(y[0],seam_mul(px,y[2]));
+ let dyb=seam_sub(y[1],seam_mul(py,y[2]));
+ return seam_sub(seam_mul(dxa,dyb),seam_mul(dxb,dya));
 }
 // Prove the actual raster depth against the same retained source triangle,
 // not the independently reconstructed query point. q are homogeneous
@@ -1930,9 +1944,26 @@ fn seam_source_depth_proved(points:array<vec3f,3>,m:array<f32,12>,pixel:vec2u)->
  var q:array<SeamInterval,3>;q[0]=seam_projected_edge(c[1],c[2],px,py);q[1]=seam_projected_edge(c[2],c[0],px,py);q[2]=seam_projected_edge(c[0],c[1],px,py);
  var numerator=seam_exact(0.0);var denominator=seam_exact(0.0);
  for(var k=0u;k<3u;k++){numerator=seam_add(numerator,seam_mul(q[k],cz[k]));denominator=seam_add(denominator,seam_mul(q[k],c[k][2]));}
- let positive=denominator.lo>0.0;if !positive&&!(denominator.hi<0.0){return false;}
+ let positive=denominator.lo>0.0;
+ let negative=denominator.hi<0.0;
+ if !positive&&!negative{
+  // Grazing foreshortened triangles (< 0.25 px wide) can straddle 0 in denominator
+  // under 16.8 subpixel snap while every vertex depth [z_min, z_max] brackets z.
+  var zLo=1.0e20;var zHi=-1.0e20;
+  for(var k=0u;k<3u;k++){
+   zLo=min(zLo,seam_down(cz[k].lo/c[k][2].hi));
+   zHi=max(zHi,seam_up(cz[k].hi/c[k][2].lo));
+  }
+  for(var k=0u;k<3u;k++){if q[k].hi<0.0&&q[k].lo<0.0{}}
+  let canAllPos=q[0].hi>=0.0&&q[1].hi>=0.0&&q[2].hi>=0.0;
+  let canAllNeg=q[0].lo<=0.0&&q[1].lo<=0.0&&q[2].lo<=0.0;
+  if !canAllPos&&!canAllNeg{return false;}
+  let zPad=max(1.0e-7,z*0.000030517578125);
+  return z>=zLo-zPad&&z<=zHi+zPad;
+ }
  for(var k=0u;k<3u;k++){if (positive&&q[k].hi<0.0)||(!positive&&q[k].lo>0.0){return false;}}
- let measured=SeamInterval(seam_down(z),seam_up(z));
+ let zPad=max(1.1920928955078125e-7,z*0.000003814697265625);
+ let measured=SeamInterval(seam_down(z-zPad),seam_up(z+zPad));
  let residual=seam_sub(numerator,seam_mul(measured,denominator));
  return gi_leaf_finite(residual.lo)&&gi_leaf_finite(residual.hi)&&residual.lo<=0.0&&residual.hi>=0.0;
 }
@@ -1945,17 +1976,14 @@ fn seam_edge_contains_pixel(a:vec3f,b:vec3f,m:array<f32,12>,pixel:vec2u)->bool{
  if !(x[2].lo>0.0&&y[2].lo>0.0){return false;}
  let px=seam_exact(f32(i32(pixel.x)*2+1-i32(dims.x)));
  let py=seam_exact(f32(i32(dims.y)-i32(pixel.y)*2-1));
- let ex=seam_sub(seam_mul(x[1],y[2]),seam_mul(x[2],y[1]));
- let ey=seam_sub(seam_mul(x[2],y[0]),seam_mul(x[0],y[2]));
- let ew=seam_sub(seam_mul(x[0],y[1]),seam_mul(x[1],y[0]));
- let det=seam_add(seam_add(seam_mul(ex,px),seam_mul(ey,py)),ew);
+ let det=seam_projected_edge(x,y,px,py);
  return gi_leaf_finite(det.lo)&&gi_leaf_finite(det.hi)&&det.lo<=0.0&&det.hi>=0.0;
 }
 `:""}
 
 @compute @workgroup_size(${GI_CWBVH8_WORKGROUP})
 fn gi_cwbvh8_resolve_attributes(@builtin(global_invocation_id) ${rasterOwnerReplay?"dispatchId":"id"}: vec3u) {
-${rasterOwnerReplay?`if dispatchId.x>=seam_args.w||dispatchId.x>=arrayLength(&seam_map)||dispatchId.x>=arrayLength(&seam_pixels){return;}
+${rasterOwnerReplay?`if dispatchId.x>=seam_args.w||dispatchId.x>=arrayLength(&seam_map)||dispatchId.x*2u+1u>=arrayLength(&seam_pixels){return;}
  let selected=seam_map[dispatchId.x];let wanted=selected>>24u;let id=vec3u(selected&0xffffffu,0u,0u);`:""}
 ${input?.load ?? /* wgsl */ `
   if (id.x >= arrayLength(&gi_hits) || id.x >= arrayLength(&gi_rays)) {
@@ -1970,6 +1998,127 @@ ${input?.load ?? /* wgsl */ `
   // Inactive/degenerate/missing hits never inherit an old context validity.
   gi_clear_source_height(logicalCount,id.x);
   ` : ""}
+  ${rasterOwnerReplay?`
+  var silhouetteReplayed=false;
+  if hit.identity.x==0u||(hit.identity.x==2u&&(hit.work.w&0xffu)==1u&&hit.surface.x>=ray.directionFar.w){
+    // Pure subpixel silhouette miss (zero opaque or transparent hit anywhere in [tNear, tFar]):
+    // locate the exact physical resident meshlet in gi_leaf_directory and require both
+    // outward interval source-depth proof and outward subpixel edge containment.
+    let meta0=seam_pixels[dispatchId.x*2u];
+    let meta1=seam_pixels[dispatchId.x*2u+1u];
+    let sPixel=vec2u(meta0.x&65535u,meta0.x>>16u);
+    let sCluster=meta0.y;
+    let sOrdinal=meta0.z;
+    let sTriWord=meta0.w&0x3fffffffu;
+    let sBank=meta0.w>>30u;
+    let sProduct=meta1.x;
+    let sGen=meta1.y;
+    let sMat=meta1.z;
+    let sFlags=meta1.w;
+    if sOrdinal>=arrayLength(&gi_transforms)||sBank>=${bankCount}u||
+       (sFlags&(${GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending}u))!=0u{
+      return;
+    }
+    var segBase=0u;
+    var foundSeg=0xffffffffu;
+    var foundRow=0xffffffffu;
+    let wantedTriByte=sTriWord<<2u;
+    while segBase+8u<=arrayLength(&gi_leaf_directory){
+      if gi_leaf_directory[segBase]!=0x31445147u{
+        segBase+=4u;continue;
+      }
+      let segWords=max(4u,((gi_leaf_directory[segBase+3u]+15u)>>4u)*4u);
+      let segRows=gi_leaf_directory[segBase+2u];
+      for(var r=0u;r<segRows;r++){
+        let candAt=${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+r*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
+        if segBase+candAt+27u>=arrayLength(&gi_leaf_directory){break;}
+        if gi_leaf_directory[segBase+candAt+15u]==sCluster&&gi_leaf_directory[segBase+candAt+20u]==sBank{
+          let rBase=gi_leaf_directory[segBase+candAt+21u];
+          let rPayload=gi_leaf_directory[segBase+candAt+22u];
+          if wantedTriByte>=rBase&&wantedTriByte<rBase+rPayload{
+            foundSeg=segBase;foundRow=r;break;
+          }
+        }
+      }
+      if foundRow!=0xffffffffu{break;}
+      segBase+=segWords;
+    }
+    if foundRow==0xffffffffu{return;}
+    gi_leaf_directory_base=foundSeg;
+    let sAt=${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+foundRow*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
+    let sBase=gi_leaf_word(sAt+21u);
+    let sPayload=gi_leaf_word(sAt+22u);
+    let sMeshletOff=${OEGPACK_V4_GROUP_HEADER_BYTES}u+gi_leaf_word(sAt+2u)*${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u;
+    if sPayload<${OEGPACK_V4_GROUP_HEADER_BYTES}u||sMeshletOff+${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u>sPayload{return;}
+    gi_leaf_bank=sBank;
+    gi_leaf_format_word=sAt+24u;
+    let sMeshlet=geometry_v5_meshlet_header(sBase+sMeshletOff);
+    let sFormat=geometry_v5_format(GI_LEAF_FORMAT_ADDRESS);
+    let sSrcPrimBase=gi_leaf_word(sAt+18u);
+    if ((sBase+sMeshlet.triangle_byte_offset)>>2u)!=sTriWord||wanted>=sMeshlet.triangle_count||
+       foundSeg+sSrcPrimBase+wanted>=arrayLength(&gi_leaf_directory){return;}
+    let sCorners=gi_attr_tri_indices(sBank,sTriWord,wanted);
+    if any(sCorners>=vec3u(sMeshlet.vertex_count)){return;}
+    let sVert=sBase+sMeshlet.vertex_byte_offset;
+    var sPoints:array<vec3f,3>;
+    for(var k=0u;k<3u;k++){sPoints[k]=frame_vertex_position_v5(sVert,sMeshlet,sFormat,sCorners[k]);}
+    let sTransform=gi_transforms[sOrdinal];
+    if !seam_source_depth_proved(sPoints,sTransform.objectToWorld,sPixel){return;}
+    var certEk=3u;
+    for(var ek=0u;ek<3u;ek++){
+      if seam_edge_contains_pixel(sPoints[ek],sPoints[(ek+1u)%3u],sTransform.objectToWorld,sPixel){
+        certEk=ek;break;
+      }
+    }
+    if certEk>=3u{return;}
+    var wp:array<vec3f,3>;var clip:array<vec4f,3>;
+    for(var k=0u;k<3u;k++){
+      wp[k]=gi_attr_affine(sTransform.objectToWorld,sPoints[k],1.0);clip[k]=seam_raster.vp*vec4f(wp[k],1.0);
+      if !(clip[k].w>0.0){return;}
+    }
+    var baryWeights=vec3f(0.0);
+    var haveUnclamped=false;
+    let interpolation=winner_interpolate(winner_build_coefficients(clip[0],clip[1],clip[2]),vec2f(sPixel)+0.5,vec2f(seam_raster.dims.xy));
+    if (interpolation.flags&WINNER_VALUE_VALID)!=0u{
+      var negOk=true;
+      for(var k=0u;k<3u;k++){
+        if interpolation.weights[k]<0.0&&!seam_edge_contains_pixel(sPoints[(k+1u)%3u],sPoints[(k+2u)%3u],sTransform.objectToWorld,sPixel){negOk=false;}
+      }
+      if negOk{
+        let candPoint=wp[0]*interpolation.weights.x+wp[1]*interpolation.weights.y+wp[2]*interpolation.weights.z;
+        let candT=dot(candPoint-ray.originNear.xyz,ray.directionFar.xyz);
+        if gi_leaf_finite(candT)&&candT>=ray.originNear.w&&candT<=ray.directionFar.w{
+          baryWeights=interpolation.weights;
+          haveUnclamped=true;
+        }
+      }
+    }
+    if !haveUnclamped{
+      // Grazing horizon silhouette triangle (< 0.01 px wide): project onto the
+      // certified silhouette edge rather than extrapolating depth off the surface.
+      let eb=(certEk+1u)%3u;
+      let edgeVec=wp[eb]-wp[certEk];
+      let rel=wp[certEk]-ray.originNear.xyz;
+      let rd=ray.directionFar.xyz;
+      let ee=dot(edgeVec,edgeVec);
+      let ed=dot(edgeVec,rd);
+      let denom=max(ee-ed*ed,0.0);
+      let u=select(0.5,clamp((dot(rel,rd)*ed-dot(rel,edgeVec))/denom,0.0,1.0),denom>1.0e-18);
+      baryWeights[certEk]=1.0-u;
+      baryWeights[eb]=u;
+    }
+    let actualPoint=wp[0]*baryWeights.x+wp[1]*baryWeights.y+wp[2]*baryWeights.z;
+    let t=dot(actualPoint-ray.originNear.xyz,ray.directionFar.xyz);
+    if !gi_leaf_finite(t)||t<ray.originNear.w||t>ray.directionFar.w{return;}
+    hit.identity=vec4u(1u,sOrdinal,sMat,sFlags);
+    hit.geometry=vec4u(sProduct,sGen,gi_leaf_word(sSrcPrimBase+wanted),sCluster);
+    hit.surface=vec4f(t,baryWeights.yz,1.0);
+    hit.uvUnknown=vec4f(0.0,0.0,3.402823466e38,bitcast<f32>((foundRow<<7u)|wanted));
+    hit.work=vec4u(hit.work.x,hit.work.y,foundSeg,0x80000000u);
+    gi_hits[id.x]=hit;
+    silhouetteReplayed=true;
+  }
+  `:""}
   if (hit.identity.x != 1u) {
     return;
   }
@@ -1980,31 +2129,76 @@ ${input?.load ?? /* wgsl */ `
     return;
   }
   let leafPacked = bitcast<u32>(hit.uvUnknown.w);
-  let row = leafPacked >> 7u;
+  ${rasterOwnerReplay?"var":"let"} row = leafPacked >> 7u;
   ${rasterOwnerReplay?"var":"let"} primitive = leafPacked & 127u;
   gi_leaf_directory_base = hit.work.z;
-  let at = ${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES / 4}u + row * ${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES / 4}u;
+  ${rasterOwnerReplay?"var":"let"} at = ${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES / 4}u + row * ${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES / 4}u;
   gi_leaf_bank = gi_leaf_word(at + 20u);
   gi_leaf_format_word = at + 24u;
   if (hit.geometry.w == 0xffffffffu) {
-    gi_hits[id.x].geometry.w = gi_leaf_word(at + 15u);
+    hit.geometry.w = gi_leaf_word(at + 15u);
+    gi_hits[id.x].geometry.w = hit.geometry.w;
   }
-  let base = gi_leaf_word(at + 21u);
-  let meshlet = geometry_v5_meshlet_header(
+  ${rasterOwnerReplay?"var":"let"} base = gi_leaf_word(at + 21u);
+  ${rasterOwnerReplay?"var":"let"} meshlet = geometry_v5_meshlet_header(
     base + ${OEGPACK_V4_GROUP_HEADER_BYTES}u + gi_leaf_word(at + 2u) * ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u
   );
-  let format = geometry_v5_format(GI_LEAF_FORMAT_ADDRESS);
+  ${rasterOwnerReplay?"var":"let"} format = geometry_v5_format(GI_LEAF_FORMAT_ADDRESS);
   ${rasterOwnerReplay?`
-  { // Replay locals must not shadow the shared attribute resolver locals.
+  if !silhouetteReplayed { // Replay locals must not shadow the shared attribute resolver locals.
   // The raster marker is only a candidate. Recompute exact actual retained
-  // positions and prove the two source triangles share this actual ray edge.
-  if wanted>=meshlet.triangle_count||primitive>=meshlet.triangle_count||
+  // positions and prove the two source triangles share this actual ray edge,
+  // including across adjacent V5 meshlet clusters of the same retained owner.
+  let seamMeta=seam_pixels[dispatchId.x*2u];
+  let packedPixel=seamMeta.x;
+  let wantedCluster=seamMeta.y;
+  let pixel=vec2u(packedPixel&65535u,packedPixel>>16u);
+  let oldBank=gi_leaf_bank;
+  let actualCluster=gi_leaf_word(at+15u);
+  var targetRow=row;
+  var targetAt=at;
+  var targetBank=oldBank;
+  var targetBase=base;
+  var targetMeshlet=meshlet;
+  var targetFormat=format;
+  if wantedCluster!=actualCluster{
+    let dirRowCount=gi_leaf_word(2u);
+    var foundRow=0xffffffffu;
+    for(var r=0u;r<dirRowCount;r++){
+      let candAt=${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+r*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
+      if gi_leaf_directory_base+candAt+27u<arrayLength(&gi_leaf_directory)&&gi_leaf_word(candAt+15u)==wantedCluster{
+        foundRow=r;break;
+      }
+    }
+    if foundRow==0xffffffffu{
+      gi_hits[id.x].identity.x=2u;gi_hits[id.x].attributes.geometric.w=0.0;return;
+    }
+    targetRow=foundRow;
+    targetAt=${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+targetRow*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
+    targetBank=gi_leaf_word(targetAt+20u);
+    targetBase=gi_leaf_word(targetAt+21u);
+    let targetPayload=gi_leaf_word(targetAt+22u);
+    let targetMeshletOff=${OEGPACK_V4_GROUP_HEADER_BYTES}u+gi_leaf_word(targetAt+2u)*${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u;
+    if targetBank>=${bankCount}u||targetPayload<${OEGPACK_V4_GROUP_HEADER_BYTES}u||targetMeshletOff+${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u>targetPayload{
+      gi_hits[id.x].identity.x=2u;gi_hits[id.x].attributes.geometric.w=0.0;return;
+    }
+    gi_leaf_bank=targetBank;
+    gi_leaf_format_word=targetAt+24u;
+    targetMeshlet=geometry_v5_meshlet_header(targetBase+targetMeshletOff);
+    targetFormat=geometry_v5_format(GI_LEAF_FORMAT_ADDRESS);
+    gi_leaf_bank=oldBank;
+    gi_leaf_format_word=at+24u;
+  }
+  if wanted>=targetMeshlet.triangle_count||primitive>=meshlet.triangle_count||
      (hit.identity.w&${GPU_INSTANCE_FLAGS.AlphaTested}u)!=0u{
     gi_hits[id.x].identity.x=2u;gi_hits[id.x].attributes.geometric.w=0.0;return;
   }
-  let triBase=(base+meshlet.triangle_byte_offset)>>2u;
-  let oldCorners=gi_attr_tri_indices(gi_leaf_bank,triBase,primitive);let newCorners=gi_attr_tri_indices(gi_leaf_bank,triBase,wanted);
-  let vert=base+meshlet.vertex_byte_offset;
+  let oldTriBase=(base+meshlet.triangle_byte_offset)>>2u;
+  let newTriBase=(targetBase+targetMeshlet.triangle_byte_offset)>>2u;
+  let oldCorners=gi_attr_tri_indices(oldBank,oldTriBase,primitive);
+  let newCorners=gi_attr_tri_indices(targetBank,newTriBase,wanted);
+  let oldVert=base+meshlet.vertex_byte_offset;
+  let newVert=targetBase+targetMeshlet.vertex_byte_offset;
   let transform=gi_transforms[hit.identity.y];
   var oldPoints:array<vec3f,3>;var newPoints:array<vec3f,3>;
   var ro=gi_attr_affine(transform.worldToObject,ray.originNear.xyz,1.0);
@@ -2018,30 +2212,43 @@ ${input?.load ?? /* wgsl */ `
   `:""}
   for(var k=0u;k<3u;k++){
     let a=oldCorners[k];let b=newCorners[k];
-    if a>=meshlet.vertex_count||b>=meshlet.vertex_count{gi_hits[id.x].identity.x=2u;return;}
-    var pa=frame_vertex_position_v5(vert,meshlet,format,a);var pb=frame_vertex_position_v5(vert,meshlet,format,b);
+    if a>=meshlet.vertex_count||b>=targetMeshlet.vertex_count{gi_hits[id.x].identity.x=2u;return;}
+    gi_leaf_bank=oldBank;
+    gi_leaf_format_word=at+24u;
+    var pa=frame_vertex_position_v5(oldVert,meshlet,format,a);
     ${withWpo?`
     if replayWpo{
       let source=gi_wpo_source_instances[hit.identity.y];
       let inst=WorldWpoInstance(source.current_affine_0,source.current_affine_1,source.current_affine_2,source.bounds_min.xyz,source.bounds_max.xyz,eengine_instance_wind_params_bits(source));
-      let color=(format.mask&32u)!=0u;
-      pa=world_wpo_vertex(pa,world_wpo_raw_normal(vert,meshlet,format,a),world_wpo_raw_color(vert,meshlet,format,a),color,inst);
-      pb=world_wpo_vertex(pb,world_wpo_raw_normal(vert,meshlet,format,b),world_wpo_raw_color(vert,meshlet,format,b),color,inst);
+      let oldColor=(format.mask&32u)!=0u;
+      pa=world_wpo_vertex(pa,world_wpo_raw_normal(oldVert,meshlet,format,a),world_wpo_raw_color(oldVert,meshlet,format,a),oldColor,inst);
+    }
+    `:""}
+    gi_leaf_bank=targetBank;
+    gi_leaf_format_word=targetAt+24u;
+    var pb=frame_vertex_position_v5(newVert,targetMeshlet,targetFormat,b);
+    ${withWpo?`
+    if replayWpo{
+      let source=gi_wpo_source_instances[hit.identity.y];
+      let inst=WorldWpoInstance(source.current_affine_0,source.current_affine_1,source.current_affine_2,source.bounds_min.xyz,source.bounds_max.xyz,eengine_instance_wind_params_bits(source));
+      let newColor=(targetFormat.mask&32u)!=0u;
+      pb=world_wpo_vertex(pb,world_wpo_raw_normal(newVert,targetMeshlet,targetFormat,b),world_wpo_raw_color(newVert,targetMeshlet,targetFormat,b),newColor,inst);
     }
     `:""}
     oldPoints[k]=pa;newPoints[k]=pb;
   }
-  if wanted==primitive{
+  gi_leaf_bank=oldBank;
+  gi_leaf_format_word=at+24u;
+  if wantedCluster==actualCluster&&wanted==primitive{
     // Exact same nearest source primitive and current descriptor are already
     // certified by the selective candidate. Verify its source raster depth
     // directly while preserving actual query intersection and barycentrics.
     ${withWpo?"if replayWpo{return;}":""}
-    let packedPixel=seam_pixels[dispatchId.x];let pixel=vec2u(packedPixel&65535u,packedPixel>>16u);
     let srcPrimBase=gi_leaf_word(at+18u);
     if gi_leaf_directory_base+srcPrimBase+primitive>=arrayLength(&gi_leaf_directory)||gi_leaf_word(srcPrimBase+primitive)!=hit.geometry.z{return;}
     if seam_source_depth_proved(newPoints,transform.objectToWorld,pixel){hit.work.w|=0x80000000u;gi_hits[id.x]=hit;}else{return;}
   }else{
-  // Same actual geometric endpoints, independent of UV/material vertex
+  // Same actual geometric endpoints, independent of UV/material/meshlet vertex
   // duplication. WPO must agree on the displaced positions too.
   var sharedCount=0u;var edge:array<vec3f,2>;
   for(var a=0u;a<3u;a++){
@@ -2049,52 +2256,106 @@ ${input?.load ?? /* wgsl */ `
     for(var b=0u;b<3u;b++){if all(oldPoints[a]==newPoints[b]){matches=true;}}
     if matches{if sharedCount<2u{edge[sharedCount]=oldPoints[a];}sharedCount++;}
   }
-  if sharedCount!=2u||all(edge[0]==edge[1]){
-    gi_hits[id.x].identity.x=2u;gi_hits[id.x].attributes.geometric.w=0.0;return;
-  }
+  let hasSharedEdge=sharedCount==2u&&!all(edge[0]==edge[1]);
   let setup=gi_watertight_setup(ro,rd);
-  let p0=edge[0]-setup.origin;let p1=edge[1]-setup.origin;
-  let e0=vec2f(dot(p0,setup.shearX),dot(p0,setup.shearY));let e1=vec2f(dot(p1,setup.shearX),dot(p1,setup.shearY));
   let oldReplay=gi_watertight_intersect(oldPoints[0],oldPoints[1],oldPoints[2],setup,ray.originNear.w,ray.directionFar.w);
   var newReplay=gi_watertight_intersect(newPoints[0],newPoints[1],newPoints[2],setup,ray.originNear.w,ray.directionFar.w);
-  let srcPrimBase=gi_leaf_word(at+18u);
+  let oldSrcPrimBase=gi_leaf_word(at+18u);
+  let targetSrcPrimBase=gi_leaf_word(targetAt+18u);
   if !oldReplay.accepted||oldReplay.unknown||
-     gi_leaf_directory_base+srcPrimBase+max(primitive,wanted)>=arrayLength(&gi_leaf_directory)||
-     gi_leaf_word(srcPrimBase+primitive)!=hit.geometry.z{
+     gi_leaf_directory_base+oldSrcPrimBase+primitive>=arrayLength(&gi_leaf_directory)||
+     gi_leaf_directory_base+targetSrcPrimBase+wanted>=arrayLength(&gi_leaf_directory)||
+     gi_leaf_word(oldSrcPrimBase+primitive)!=hit.geometry.z{
     gi_hits[id.x].identity.x=2u;gi_hits[id.x].attributes.geometric.w=0.0;return;
   }
-  if gi_watertight_edge(e0,e1)!=0.0||!newReplay.accepted||newReplay.unknown{
+  let depthProved=seam_source_depth_proved(newPoints,transform.objectToWorld,pixel);
+  var exactEdgeHit=false;
+  if hasSharedEdge{
+    let p0=edge[0]-setup.origin;let p1=edge[1]-setup.origin;
+    let e0=vec2f(dot(p0,setup.shearX),dot(p0,setup.shearY));let e1=vec2f(dot(p1,setup.shearX),dot(p1,setup.shearY));
+    exactEdgeHit=gi_watertight_edge(e0,e1)==0.0&&newReplay.accepted&&!newReplay.unknown;
+  }else if !depthProved{
+    gi_hits[id.x].identity.x=2u;gi_hits[id.x].attributes.geometric.w=0.0;return;
+  }
+  if !exactEdgeHit&&!( !hasSharedEdge&&depthProved&&newReplay.accepted&&!newReplay.unknown ){
     // The actual raster's coverage/key/depth already owns the pixel. A
-    // direct reconstruction may round to the opposite source triangle.
-    // Only an outward interval containing the projected shared edge permits
-    // the existing raster winner interpolation, never a distance epsilon.
+    // direct reconstruction may round to the opposite source triangle or across
+    // a subpixel chamfer strip of the same solid owner. Require an outward
+    // interval containing a projected edge of the target triangle.
     ${withWpo?"if replayWpo{gi_hits[id.x].identity.x=2u;return;}":""}
-    let packedPixel=seam_pixels[dispatchId.x];let pixel=vec2u(packedPixel&65535u,packedPixel>>16u);
-    if !seam_edge_contains_pixel(edge[0],edge[1],transform.objectToWorld,pixel){gi_hits[id.x].identity.x=2u;gi_hits[id.x].attributes.geometric.w=0.0;return;}
+    var certEk=3u;
+    if hasSharedEdge{
+      for(var ek=0u;ek<3u;ek++){
+        let ea=newPoints[ek];let eb=newPoints[(ek+1u)%3u];
+        if (all(ea==edge[0])&&all(eb==edge[1]))||(all(ea==edge[1])&&all(eb==edge[0])){
+          if seam_edge_contains_pixel(edge[0],edge[1],transform.objectToWorld,pixel){certEk=ek;}
+          break;
+        }
+      }
+    }else{
+      for(var ek=0u;ek<3u;ek++){
+        if seam_edge_contains_pixel(newPoints[ek],newPoints[(ek+1u)%3u],transform.objectToWorld,pixel){
+          certEk=ek;break;
+        }
+      }
+    }
+    if certEk>=3u{gi_hits[id.x].identity.x=2u;gi_hits[id.x].attributes.geometric.w=0.0;return;}
     var wp:array<vec3f,3>;var clip:array<vec4f,3>;
     for(var k=0u;k<3u;k++){
       wp[k]=gi_attr_affine(transform.objectToWorld,newPoints[k],1.0);clip[k]=seam_raster.vp*vec4f(wp[k],1.0);
       if !(clip[k].w>0.0){gi_hits[id.x].identity.x=2u;return;}
     }
+    var baryWeights=vec3f(0.0);
+    var haveUnclamped=false;
     let interpolation=winner_interpolate(winner_build_coefficients(clip[0],clip[1],clip[2]),vec2f(pixel)+0.5,vec2f(seam_raster.dims.xy));
-    if (interpolation.flags&WINNER_VALUE_VALID)==0u{gi_hits[id.x].identity.x=2u;return;}
-    // The only potential negative weight is opposite the certified shared
-    // edge. The other edges have no such proof; keep them unresolved.
-    for(var k=0u;k<3u;k++){
-      if (all(newPoints[k]==edge[0])||all(newPoints[k]==edge[1]))&&interpolation.weights[k]<0.0{gi_hits[id.x].identity.x=2u;return;}
+    if (interpolation.flags&WINNER_VALUE_VALID)!=0u{
+      var negOk=true;
+      for(var k=0u;k<3u;k++){
+        if interpolation.weights[k]<0.0&&!seam_edge_contains_pixel(newPoints[(k+1u)%3u],newPoints[(k+2u)%3u],transform.objectToWorld,pixel){
+          negOk=false;
+        }
+      }
+      if negOk{
+        let candPoint=wp[0]*interpolation.weights.x+wp[1]*interpolation.weights.y+wp[2]*interpolation.weights.z;
+        let candT=dot(candPoint-ray.originNear.xyz,ray.directionFar.xyz);
+        if gi_leaf_finite(candT)&&candT>=ray.originNear.w&&candT<=ray.directionFar.w{
+          baryWeights=interpolation.weights;
+          haveUnclamped=true;
+        }
+      }
     }
-    let actualPoint=wp[0]*interpolation.weights.x+wp[1]*interpolation.weights.y+wp[2]*interpolation.weights.z;
+    if !haveUnclamped{
+      let eb=(certEk+1u)%3u;
+      let edgeVec=wp[eb]-wp[certEk];
+      let rel=wp[certEk]-ray.originNear.xyz;
+      let rdWorld=ray.directionFar.xyz;
+      let ee=dot(edgeVec,edgeVec);
+      let ed=dot(edgeVec,rdWorld);
+      let denom=max(ee-ed*ed,0.0);
+      let u=select(0.5,clamp((dot(rel,rdWorld)*ed-dot(rel,edgeVec))/denom,0.0,1.0),denom>1.0e-18);
+      baryWeights[certEk]=1.0-u;
+      baryWeights[eb]=u;
+    }
+    let actualPoint=wp[0]*baryWeights.x+wp[1]*baryWeights.y+wp[2]*baryWeights.z;
     let t=dot(actualPoint-ray.originNear.xyz,ray.directionFar.xyz);
     if !gi_leaf_finite(t)||t<ray.originNear.w||t>ray.directionFar.w{gi_hits[id.x].identity.x=2u;return;}
-    // Do not clamp the real homogeneous raster weights: this is the exact
-    // existing primary winner interpolation, not an arbitrary ray projection.
-    newReplay=GiWatertightHit(true,false,oldReplay.front,t,interpolation.weights.yz);
+    newReplay=GiWatertightHit(true,false,oldReplay.front,t,baryWeights.yz);
   }
   // The raster's current source winner owns primary attributes. Exact
   // watertight edge remains preferred; representation-overlap fallback
   // uses the same true projected winner source.
-  primitive=wanted;hit.geometry.z=gi_leaf_word(srcPrimBase+wanted);
-  hit.uvUnknown.w=bitcast<f32>((row<<7u)|wanted);
+  if depthProved{hit.work.w|=0x80000000u;}
+  row=targetRow;
+  at=targetAt;
+  gi_leaf_bank=targetBank;
+  gi_leaf_format_word=targetAt+24u;
+  base=targetBase;
+  meshlet=targetMeshlet;
+  format=targetFormat;
+  primitive=wanted;
+  hit.geometry.z=gi_leaf_word(targetSrcPrimBase+wanted);
+  hit.geometry.w=wantedCluster;
+  hit.uvUnknown.w=bitcast<f32>((targetRow<<7u)|wanted);
   hit.surface=vec4f(newReplay.t,newReplay.barycentrics,f32(newReplay.front));
   gi_hits[id.x]=hit;
   } // distinct source primitive seam

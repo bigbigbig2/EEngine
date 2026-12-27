@@ -226,25 +226,77 @@ fn fgi_source_matches_placement(rec:FgiGridLight,hitP:vec3f)->bool{
  let h=hitP-rec.posOrDirType.xyz;let tolerance=0.0001+length(hitP)*1.0e-6;
  return abs(dot(h,dir))<=tolerance&&abs(dot(h,right))<=abs(rec.spotDirCone.w)+tolerance&&abs(dot(h,up))<=rec.penumbraRadius.w+tolerance;
 }
-fn fgi_delta_source_overlap(ray:GiSceneRay,hit:GiSceneHit)->bool{
+// Evaluates analytic emitter surface radiance Le intersected along a Dirac
+// delta ray segment (0, lim]. Returns vec4f(totalLe, 1.0) on exact evaluation,
+// or vec4f(0.0, 0.0, 0.0, -1.0) when a singular directional overlap or active
+// heterogeneous gas segment lacks a finite closed-form density.
+fn fgi_delta_source_eval(ray:GiSceneRay,hit:GiSceneHit,gasActive:bool)->vec4f{
  let lim=select(ray.directionFar.w,hit.surface.x,hit.identity.x==1u);let p=ray.originNear.xyz;let d=ray.directionFar.xyz;
+ var totalLe=vec3f(0.0);
  for(var i=0u;i<min(sourceGrid.counts.x,arrayLength(&sourceRecords));i++){
    let src=sourceRecords[i];let kind=light_grid_decode_tag(src.posOrDirType.w)&3u;
    if !any(src.colorRange.xyz>vec3f(0.0))&&!light_grid_has_authored_sky(src.posOrDirType.w){continue;}
-   if kind==2u{if hit.identity.x==0u&&dot(normalize(src.posOrDirType.xyz),d)>0.9999999{return true;}continue;}
-   if kind<2u{let v=src.posOrDirType.xyz-p;let t=dot(v,d);let r=max(0.0,src.penumbraRadius.y);
-     if t>0.0&&t-r<=lim&&dot(v,v)-t*t<=r*r{return true;}continue;}
-   let n=src.spotDirCone.xyz;let a=dot(d,n);if abs(a)<=1.0e-8{continue;}
+   if kind==2u{if hit.identity.x==0u&&dot(normalize(src.posOrDirType.xyz),d)>0.9999999{return vec4f(0.0,0.0,0.0,-1.0);}continue;}
+   let quadraticSmooth=light_grid_quadratic_smooth(&sourceData,src.posOrDirType.w);
+   if kind<2u{
+     let r=max(0.0,src.penumbraRadius.y);
+     // Singular 0-radius point lights have zero solid-angle measure.
+     if !(r>0.0){continue;}
+     let v=src.posOrDirType.xyz-p;let distCenter2=dot(v,v);let tProj=dot(v,d);
+     let perp2=distCenter2-tProj*tProj;if perp2>r*r{continue;}
+     let halfChord=sqrt(max(0.0,r*r-perp2));
+     if distCenter2<=r*r{
+       if tProj+halfChord>0.0&&quadraticSmooth<=0.0{return vec4f(0.0,0.0,0.0,-1.0);}
+       continue;
+     }
+     let tHit=tProj-halfChord;
+     if !(tHit>0.0&&tHit<=lim){continue;}
+     let d2=tHit*tHit;var window=1.0;
+     if quadraticSmooth>0.0{
+       if src.colorRange.w>0.0&&src.colorRange.w<1.0e18{
+         let ratio=d2/(src.colorRange.w*src.colorRange.w);let w=max(0.0,1.0-ratio*ratio);window=w*w;
+       }
+     }else if src.colorRange.w>0.0&&src.colorRange.w<1.0e18{
+       let ratio=max(0.0,sqrt(distCenter2)-r)/src.colorRange.w;let w=max(0.0,1.0-ratio*ratio*ratio*ratio);window=w*w;
+     }
+     var atten=light_quadratic_smooth_factor(d2,quadraticSmooth)*window;
+     if kind==1u{atten*=light_get_spot_attenuation(src.spotDirCone.w,src.penumbraRadius.x,dot(-d,src.spotDirCone.xyz));}
+     if !(atten>0.0){continue;}
+     if gasActive{return vec4f(0.0,0.0,0.0,-1.0);}
+     let le=src.colorRange.xyz*(atten/(3.141592653589793*r*r));
+     if !all(le>=vec3f(0.0))||!all(le<=vec3f(3.402823466e38)){return vec4f(0.0,0.0,0.0,-1.0);}
+     totalLe+=le;continue;
+   }
+   let n=src.spotDirCone.xyz;let two=src.spotDirCone.w<0.0;
+   let halfW=abs(src.spotDirCone.w);let halfH=src.penumbraRadius.w;
+   let a=dot(d,n);if abs(a)<=1.0e-8||(!two&&a>=0.0){continue;}
    let t=dot(src.posOrDirType.xyz-p,n)/a;let q=p+d*t;
    if t>0.0&&t<=lim&&fgi_source_matches_placement(src,q){
      // An actual authored terminal hit with the same placement consumes full
      // Le along the delta branch, no duplicated analytic contribution.
      let idx=light_grid_authored_coverage_record(&sourceData,sourceGrid.origin.w,hit.identity.z,hit.geometry.z);
      if hit.identity.x==1u&&idx==i&&light_grid_has_authored_sky(src.posOrDirType.w)&&abs(t-lim)<0.001{continue;}
-     return true;
+     let right=src.penumbraRadius.xyz;let up=cross(n,right);let rel=p-src.posOrDirType.xyz;
+     var window=1.0;
+     if src.colorRange.w>0.0&&src.colorRange.w<1.0e18{
+       let nearest=src.posOrDirType.xyz+right*clamp(dot(rel,right),-halfW,halfW)+up*clamp(dot(rel,up),-halfH,halfH);
+       let ratio=dot(nearest-p,nearest-p)/(src.colorRange.w*src.colorRange.w);
+       let w=max(0.0,1.0-ratio*ratio);window=w*w;
+     }
+     let factor=window*light_quadratic_smooth_factor(t*t,quadraticSmooth);
+     if !(factor>0.0){continue;}
+     let area=4.0*halfW*halfH;
+     if !(area>0.0)||gasActive{return vec4f(0.0,0.0,0.0,-1.0);}
+     var le=src.colorRange.xyz*(factor/(area*3.141592653589793*select(1.0,2.0,two)));
+     if light_grid_has_authored_sky(src.posOrDirType.w){
+       le=light_grid_authored_sky_le(&sourceData,src.posOrDirType.w,-d,n)*factor;
+     }
+     if !all(le>=vec3f(0.0))||!all(le<=vec3f(3.402823466e38)){return vec4f(0.0,0.0,0.0,-1.0);}
+     totalLe+=le;
    }
  }
- return false;
+ if !all(totalLe>=vec3f(0.0))||!all(totalLe<=vec3f(3.402823466e38)){return vec4f(0.0,0.0,0.0,-1.0);}
+ return vec4f(totalLe,1.0);
 }
 fn fgi_source_partition(hit:GiSceneHit,receiver:vec3f,hitP:vec3f)->f32{
  let index=light_grid_authored_coverage_record(&sourceData,sourceGrid.origin.w,hit.identity.z,hit.geometry.z);
@@ -395,8 +447,16 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  // qualified product is available, no clear/black substitution.
  ${medium?"if path.segmentS.w==3.0||(path.segmentS.w!=1.0&&path.segmentS.w!=2.0)||path.segmentT.w!=path.segmentS.w{return;}":"if (wave.w&64u)!=0u{return;"+"}"}
  let ray=rays[lane];let hit=hits[lane];
+ var pathLocal=path.local.rgb;
  if path.throughput.w==2.0{
-   ${sourceGrid?"if fgi_delta_source_overlap(ray,hit){paths[index].state.x=3u;return;}":"if (wave.w&2u)!=0u{paths[index].state.x=3u;return;}"}
+   ${sourceGrid?`let deltaGas=${medium?"path.segmentS.w!=1.0||(wave.w&64u)!=0u":"(wave.w&64u)!=0u"}||${dielectric?"path.medium.header.x>0u":"false"};
+   let deltaEval=fgi_delta_source_eval(ray,hit,deltaGas);
+   if deltaEval.w<0.0{paths[index].state.x=3u;return;}
+   if any(deltaEval.xyz>vec3f(0.0)){
+     let nextLocal=pathLocal+path.throughput.rgb*deltaEval.xyz;
+     if !fgi_rgb_valid(nextLocal){paths[index].state.x=3u;return;}
+     pathLocal=nextLocal;paths[index].local=vec4f(pathLocal,1.0);
+   }`:"if (wave.w&2u)!=0u{paths[index].state.x=3u;return;}"}
    ${physical?"if hit.identity.x==0u&&(dot(ray.directionFar.xyz,atmosphere.sun_direction_world)>=cos(0.004675)||dot(ray.directionFar.xyz,atmosphere.moon_direction_world)>=cos(0.00455)){paths[index].state.x=3u;return;}":""}
  }
  var interval=vec3f(1.0);
@@ -415,7 +475,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
      incident.rgb=atmosphere_sky_radiance_lut(planet,ray.directionFar.xyz,atmosphere,transmittance,sky_view,atmosphere_sampler)*atmosphere.sky_luminance_scale*path.skySource.x;
    }else if atmosphere.sky_ibl_scale>0.0{incident.rgb*=path.skySource.x/atmosphere.sky_ibl_scale;}
    else{incident.ready=false;}`:`incident.rgb*=path.skySource.x;`} }`:""}
- if incident.ready&&fgi_rgb_valid(incident.rgb){generic_publish(index,path.local.rgb+path.throughput.rgb*(${medium?"path.segmentS.rgb+path.segmentT.rgb*":""}interval*incident.rgb));}
+ if incident.ready&&fgi_rgb_valid(incident.rgb){generic_publish(index,pathLocal+path.throughput.rgb*(${medium?"path.segmentS.rgb+path.segmentT.rgb*":""}interval*incident.rgb));}
  `:`
  if lane>=arrayLength(&paths)||lane>=arrayLength(&outgoing){return;}
  var clear:FgiPath;${dielectric?"clear.medium=paths[lane].medium;":""}${medium?"clear.segmentS=paths[lane].segmentS;clear.segmentT=paths[lane].segmentT;clear.skySource=vec4f(1,0,0,paths[lane].skySource.w);clear.eventPosition=paths[lane].eventPosition;clear.eventCoeff=paths[lane].eventCoeff;clear.eventDirection=paths[lane].eventDirection;":""}paths[lane]=clear;outgoing[lane]=vec4f(0.0);

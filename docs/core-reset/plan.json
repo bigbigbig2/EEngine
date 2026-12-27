@@ -602,6 +602,36 @@
               "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
               "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
               "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/oracles/t-proof--core-transport-product-proof.json",
+              "sha256": "d2ef0e650128d0049af8c8696642d76995372d5b7ddc198bec774dc8d5be241b",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index.json",
+              "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/oracles-r2/t-proof--core-transport-product-proof.json",
+              "sha256": "6abb8ab8899267f9b1196159e7de39c33b1980336fcf7e79c4561b275da9217c",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/atrium-native-1080p-census-r2.json",
+              "sha256": "2be7b058e3d56806f88689145a8d4407ed611b93f50c008fbdc80e6787b50a88",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json",
+              "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
             }
           ]
         },
@@ -633,6 +663,36 @@
               "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
               "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
               "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/oracles/t-proof--core-transport-product-proof.json",
+              "sha256": "d2ef0e650128d0049af8c8696642d76995372d5b7ddc198bec774dc8d5be241b",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index.json",
+              "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/oracles-r2/t-refl--p1-refl-hit-light.json",
+              "sha256": "1318d1ff42d72fd3e338a0a6a8158e2488256cfb919dbc29d8c887a24e2df1a7",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/atrium-native-1080p-census-r2.json",
+              "sha256": "2be7b058e3d56806f88689145a8d4407ed611b93f50c008fbdc80e6787b50a88",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json",
+              "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
             }
           ]
         },
@@ -664,12 +724,36 @@
               "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
               "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
               "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/oracles/t-furnace--t3-closed-cavity-furnace.json",
+              "sha256": "4387479bebea690f0e3ef03813dad619d7f19b7112b3c6ba81be4ba39a75ea71",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2151f159dd301a440090f0f4e19496ad2f218c3e29d146d06f7d3a9d6c94f649"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index.json",
+              "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/oracles-r2/t-furnace--t3-closed-cavity-furnace.json",
+              "sha256": "1f368df07b253c4318db005c968b96b555c606ae0184d9261ccff7f0e07ac3ea",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json",
+              "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
             }
           ]
         },
         {
           "id": "T-C4",
-          "status": "FAIL",
+          "status": "UNCOVERED",
           "requirement": "Correct material/lighting/AO consumption without double counting; preserve high-frequency/lobe support and signed residual; no fake color/radiance normalization.",
           "evidence": [
             {
@@ -695,6 +779,30 @@
               "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
               "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
               "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/oracles/t-ao--transport-ao-ownership.json",
+              "sha256": "4b766299fec4e5908448dfe848b08e48791274bb04aa5258a12e243e6b521502",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2151f159dd301a440090f0f4e19496ad2f218c3e29d146d06f7d3a9d6c94f649"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index.json",
+              "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/oracles-r2/t-ao--transport-ao-ownership.json",
+              "sha256": "b2fe16bc37d1fd3335057a600c231910f6a92f4411513326fbe6102524e393b8",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json",
+              "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
             }
           ]
         }
@@ -702,26 +810,83 @@
       "candidateAlgorithms": [
         {
           "id": "T-X1",
-          "status": "NOT_RUN",
+          "status": "UNCOVERED",
           "requirement": "Direction/cell/visibility sharing only with sufficient physical support and actual whole-consumer work reduction; reject overhead or insufficient domain.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-scaled-067.json.gz",
+              "sha256": "4eaa15a09bc08c62feeafa9cf32c1421b89dd1d7004d25b3296e5d41362d7f9c",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "c90a06952316e43ad60594e909d2f7ecdafd83dfff0ef8adede325d651656346"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-native-100.json.gz",
+              "sha256": "54dbf18c11156023dccf6537d8fdb7dc93f3c0a26b3cc3900fefd13727075ad7",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2151f159dd301a440090f0f4e19496ad2f218c3e29d146d06f7d3a9d6c94f649"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index.json",
+              "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            }
+          ]
         },
         {
           "id": "T-X2",
-          "status": "NOT_RUN",
+          "status": "UNCOVERED",
           "requirement": "Dense versus sparse receiver and light estimator alternatives; exact fallback, declared variance/error and attributable work conservation.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-native-100.json.gz",
+              "sha256": "54dbf18c11156023dccf6537d8fdb7dc93f3c0a26b3cc3900fefd13727075ad7",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2151f159dd301a440090f0f4e19496ad2f218c3e29d146d06f7d3a9d6c94f649"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index.json",
+              "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            }
+          ]
         },
         {
           "id": "T-X3",
-          "status": "NOT_RUN",
+          "status": "UNCOVERED",
           "requirement": "Wave-local vs queue compaction and adaptive physical updates, not owner-dependent duplicated passes.",
-          "evidence": []
+          "evidence": [
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-scaled-067.json.gz",
+              "sha256": "4eaa15a09bc08c62feeafa9cf32c1421b89dd1d7004d25b3296e5d41362d7f9c",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "c90a06952316e43ad60594e909d2f7ecdafd83dfff0ef8adede325d651656346"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-native-100.json.gz",
+              "sha256": "54dbf18c11156023dccf6537d8fdb7dc93f3c0a26b3cc3900fefd13727075ad7",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2151f159dd301a440090f0f4e19496ad2f218c3e29d146d06f7d3a9d6c94f649"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-native-100-aa-coherent.json.gz",
+              "sha256": "7c70407a8d0613cd406a1784b28ceee54045a21c70a425f4e8374574c54d8354",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2151f159dd301a440090f0f4e19496ad2f218c3e29d146d06f7d3a9d6c94f649"
+            },
+            {
+              "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index.json",
+              "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
+              "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+              "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+            }
+          ]
         }
       ],
       "performance": {
         "id": "T-P1",
-        "status": "NOT_MEASURED",
+        "status": "UNCOVERED",
         "requirement": "Fresh product-specific same-quality direct/reflection/GI/media and unified transport costs plus ordinary full frame, native/scaled dynamic scenes. Necessary physical repairs cost explicitly; reject optional hypotheses without relabeling their old red evidence.",
         "evidence": [
           {
@@ -729,6 +894,42 @@
             "sha256": "dc02b52499e7f769c2d000ece67ad046fea5beee9c66053f9d582cdac4c426f0",
             "head": "b7fc005e758713fb71a81821b17c574d673f2a5f",
             "dirtyHash": "f357eca873f6c98af728e8b6ebd301f1402b741391f131a77fb86ef35b108e97"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-scaled-067.json.gz",
+            "sha256": "4eaa15a09bc08c62feeafa9cf32c1421b89dd1d7004d25b3296e5d41362d7f9c",
+            "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+            "dirtyHash": "c90a06952316e43ad60594e909d2f7ecdafd83dfff0ef8adede325d651656346"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-native-100.json.gz",
+            "sha256": "54dbf18c11156023dccf6537d8fdb7dc93f3c0a26b3cc3900fefd13727075ad7",
+            "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+            "dirtyHash": "2151f159dd301a440090f0f4e19496ad2f218c3e29d146d06f7d3a9d6c94f649"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-tp1-native-100-aa-coherent.json.gz",
+            "sha256": "7c70407a8d0613cd406a1784b28ceee54045a21c70a425f4e8374574c54d8354",
+            "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+            "dirtyHash": "2151f159dd301a440090f0f4e19496ad2f218c3e29d146d06f7d3a9d6c94f649"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index.json",
+            "sha256": "5dfee1558d4ba35ed60c173b241c6a0b41c821ff47397163d096f79bd0bafef8",
+            "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+            "dirtyHash": "2534fe54ee842507c90d820887402aca1da99e4fca1a96d8d8b4bcbb1d721954"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-2026-12-27/atrium-native-1080p-census-r2.json",
+            "sha256": "2be7b058e3d56806f88689145a8d4407ed611b93f50c008fbdc80e6787b50a88",
+            "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+            "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
+          },
+          {
+            "path": ".local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json",
+            "sha256": "794d99bc25caae7706fca7857ff9da34e5e75b773cb0f5ccf410aa9f6917957b",
+            "head": "e227f7ab9eb4a5d1867ce316f4f72ae73ac00414",
+            "dirtyHash": "2b026b68484f41961ad195eb98d112dafab903b64e100af32e6ba6c796e469ed"
           }
         ]
       },

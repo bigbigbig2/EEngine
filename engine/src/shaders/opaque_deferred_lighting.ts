@@ -2692,6 +2692,7 @@ fn half_gi_eval_diff_exact(probe: NativeGiProbe, smooth_n: vec3f, geo_n: vec3f) 
 fn half_gi_eval_sh_spec(
   probe: NativeGiProbe,
   smooth_n: vec3f,
+  geo_n: vec3f,
   spec_dir: vec3f,
   refl_dir: vec3f,
   dipole_atten: f32,
@@ -2708,20 +2709,34 @@ fn half_gi_eval_sh_spec(
     // M3 exact linear-in-cos(theta) SH-L1 grazing rough-GGX reconstruction:
     // H = 2*sh.x = int_0^1 L(c) dc (centroid c=1/2) and C = cos_spec = 2*int_0^1 L(c)*c dc (centroid c=2/3)
     // uniquely determine L(c) = H*(4 - 6c) + C*(6c - 3) with exact 1.0000 White Furnace for all c.
-    // Evaluated at the grazing visible-normal GGX elevation c_eff = mix(0.40, 0.70, NoV) using true NoV = dot(R, N)
-    // (NOT dom_f-pulled spec_dir) plus tangential reflection dipole along refl_dir, restoring ~28-39% lost
-    // grazing horizon-wall bounce on rough floors, steps, red walls, and rough clearcoat rims.
+    // Both H and C must be evaluated over the probe's own geo_n carrier hemisphere so curved-mesh
+    // facet-to-smooth normal differences (geo_n != smooth_n) never bias C < H or inject a fake facet dipole.
     let cos_view = saturate(dot(refl_dir, smooth_n));
     let c_eff = mix(0.40, 0.70, cos_view);
     let hemi_base = vec3f(sh_r.x, sh_g.x, sh_b.x) * 2.0;
+    let cos_carrier = select(
+      cos_spec,
+      max(
+        vec3f(
+          4.0 * dot(sh_r.yzw, geo_n),
+          4.0 * dot(sh_g.yzw, geo_n),
+          4.0 * dot(sh_b.yzw, geo_n)
+        ),
+        vec3f(0.0)
+      ),
+      (settings.source_payload.x & 4u) == 0u
+    );
     let base_spec = clamp(
-      hemi_base * (4.0 - 6.0 * c_eff) + cos_spec * (6.0 * c_eff - 3.0),
+      hemi_base * (4.0 - 6.0 * c_eff) + cos_carrier * (6.0 * c_eff - 3.0),
       hemi_base * 0.25,
       hemi_base * 1.85
     );
-    let dr_tan = sh_r.yzw - dot(sh_r.yzw, smooth_n) * smooth_n;
-    let dg_tan = sh_g.yzw - dot(sh_g.yzw, smooth_n) * smooth_n;
-    let db_tan = sh_b.yzw - dot(sh_b.yzw, smooth_n) * smooth_n;
+    let dr_aniso = sh_r.yzw - (0.5 * sh_r.x) * geo_n;
+    let dg_aniso = sh_g.yzw - (0.5 * sh_g.x) * geo_n;
+    let db_aniso = sh_b.yzw - (0.5 * sh_b.x) * geo_n;
+    let dr_tan = dr_aniso - dot(dr_aniso, smooth_n) * smooth_n;
+    let dg_tan = dg_aniso - dot(dg_aniso, smooth_n) * smooth_n;
+    let db_tan = db_aniso - dot(db_aniso, smooth_n) * smooth_n;
     let dipole_dir = native_safe_normal(mix(spec_dir, refl_dir, 0.50), spec_dir);
     spec_eval = vec3f(
       max(base_spec.r + 3.0 * dipole_atten * dot(dr_tan, dipole_dir), base_spec.r * 0.25),
@@ -2939,10 +2954,10 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
       dipole_atten = 1.0 - 0.35 * rep_a;
     }
     let rep_a2 = rep_a * rep_a;
-    var spec_local = half_gi_eval_sh_spec(gi_probe, smooth_normal, spec_dir, reflection, dipole_atten, diff_local, rep_a2, single_spec_half);
+    var spec_local = half_gi_eval_sh_spec(gi_probe, smooth_normal, geometry_normal, spec_dir, reflection, dipole_atten, diff_local, rep_a2, single_spec_half);
     var spec_env = vec3f(0.0);
     if (env_probe.valid > 0.0) {
-      spec_env = half_gi_eval_sh_spec(env_probe, smooth_normal, spec_dir, reflection, dipole_atten, diff_env_scaled, rep_a2, single_spec_half) * inv_half_gi_scale;
+      spec_env = half_gi_eval_sh_spec(env_probe, smooth_normal, geometry_normal, spec_dir, reflection, dipole_atten, diff_env_scaled, rep_a2, single_spec_half) * inv_half_gi_scale;
     } else if (gi_probe.visibility.r > 1.0e-4) {
       spec_env = sample_native_environment_atlas(environment_specular, environment_sampler, spec_dir, eff_spec_r) *
         saturate(gi_probe.visibility.r);
@@ -4472,8 +4487,7 @@ fn main(
       // geometry visibility. A screen scalar and an unrelated probe scalar
       // cannot determine overlapping directional support. Apply authored
       // material micro visibility once, not a second geometric AO factor.
-      let w_micro = vbao_conditional_range_split_ratio(ao_screen, half_gi.probe_near_vis, mat_diffuse);
-      let gi_ao = min(native_diffuse_multi_bounce(mat_occ, mat_diffuse), w_micro);
+      let gi_ao = native_diffuse_multi_bounce(mat_occ, mat_diffuse);
       ${hasDebugView ? "dbg_gi_scale = gi_ao;" : ""}
       let gi_diffuse = gi_diffuse_rgb * mat_diffuse * gi_ao;
       diffuse = select(mix(diffuse, gi_diffuse, gi_weight), gi_diffuse, gi_weight >= 0.9999);${T(`

@@ -45,6 +45,7 @@ export interface GpuVramHeadroomSnapshot {
   readonly reclaimableBytes: number;
   readonly inFlightCacheBytes?: number;
   readonly pendingTransportBytes: number;
+  readonly rawHeadroomBytes?: number;
   readonly availableBytes: number;
   readonly recoverableCeilingBytes: number;
   readonly recoverableAfterEventsBytes: number;
@@ -278,6 +279,13 @@ export class GpuVramGovernor {
     const reclaimableBytes = this.actualReclaimableBytes(true);
     const inFlightCacheBytes = this.actualInFlightCacheBytes(true);
     const pendingTransportBytes = this.pendingTransportBytes;
+    const window = this.activePressure
+      ? this.pressureTransientOverlapBytes
+      : this.normalTransientOverlapBytes;
+    const rawHeadroomBytes =
+      this.softWatermarkBytes === null
+        ? window - retiredBytes
+        : this.softWatermarkBytes - currentBytes;
     const availableBytes = this.transportAvailableBytes;
     const hasAsyncEvent = retiredBytes > 0 || pendingTransportBytes > 0 || inFlightCacheBytes > 0;
     const hasSyncReclaim = reclaimableBytes > 0;
@@ -302,6 +310,7 @@ export class GpuVramGovernor {
       reclaimableBytes,
       inFlightCacheBytes,
       pendingTransportBytes,
+      rawHeadroomBytes,
       availableBytes,
       recoverableCeilingBytes: this.transportRecoverableCeilingBytes,
       recoverableAfterEventsBytes:
@@ -350,7 +359,13 @@ export class GpuVramGovernor {
    * so concurrent or sequenced owners transfer ownership synchronously (commitSync),
    * hold across frame-phase gaps (holdSlice), or claim asynchronously (claim)
    * without double-counting or leaking on failure. */
-  reserveTransportGroup(slices: ReadonlyMap<string, number>): GpuVramGroupReservation {
+  reserveTransportGroup(
+    slices: ReadonlyMap<string, number>,
+    options?: Readonly<{
+      creditedHeldBytes?: number;
+      creditedOwnerKey?: string;
+    }>
+  ): GpuVramGroupReservation {
     let total = 0;
     const remaining = new Map<string, number>();
     for (const [ownerKey, bytes] of slices.entries()) {
@@ -362,12 +377,51 @@ export class GpuVramGovernor {
         total += bytes;
       }
     }
-    if (total > this.transportAvailableBytes) {
+    const rawCredited = options?.creditedHeldBytes ?? 0;
+    if (!Number.isSafeInteger(rawCredited) || rawCredited < 0) {
+      throw new RangeError("Invalid creditedHeldBytes in group reservation");
+    }
+    const credited = Math.min(total, this.pendingTransportBytes, rawCredited);
+    const netNew = total - credited;
+    if (netNew > this.transportAvailableBytes) {
       throw new RangeError("Transport group reservation exceeds available allocation window");
     }
-    this.pendingTransportBytes += total;
+    // Keep full requested slice entitlements in `remaining` so `remainingFor`,
+    // `holdSlice`, `commitSync`, and `claim` never under-admit or throw a
+    // post-ready RangeError, while tracking per-slice `backed` bytes (summing
+    // to `netNew`) so releasing/committing credited slices never double-charges
+    // or underflows the caller's external held lease.
+    const backed = new Map<string, number>(remaining);
+    if (credited > 0) {
+      let leftToCredit = credited;
+      const creditSlice = (ownerKey: string): void => {
+        if (leftToCredit <= 0) {
+          return;
+        }
+        const curBacked = backed.get(ownerKey) ?? 0;
+        if (curBacked <= 0) {
+          return;
+        }
+        const deduct = Math.min(curBacked, leftToCredit);
+        leftToCredit -= deduct;
+        backed.set(ownerKey, curBacked - deduct);
+      };
+      if (options?.creditedOwnerKey) {
+        creditSlice(options.creditedOwnerKey);
+      }
+      if (leftToCredit > 0) {
+        for (const ownerKey of remaining.keys()) {
+          creditSlice(ownerKey);
+          if (leftToCredit <= 0) {
+            break;
+          }
+        }
+      }
+    }
+    this.pendingTransportBytes += netNew;
     const ownerKeys = Object.freeze([...remaining.keys()]);
     let remainingTotal = total;
+    let remainingBackedTotal = netNew;
 
     const subtractPending = (bytes: number): void => {
       if (bytes <= 0) {
@@ -377,22 +431,32 @@ export class GpuVramGovernor {
       this.notifyBudgetRecovery();
     };
 
-    const takeFromSlice = (ownerKey: string, requested: number): number => {
+    const takeFromSlice = (
+      ownerKey: string,
+      requested: number
+    ): Readonly<{ taken: number; backedTaken: number }> => {
       if (!Number.isSafeInteger(requested) || requested < 0) {
         throw new RangeError(`Invalid slice transfer for '${ownerKey}'`);
       }
       const held = remaining.get(ownerKey) ?? 0;
       const taken = Math.min(held, requested);
+      let backedTaken = 0;
       if (taken > 0) {
+        const curBacked = backed.get(ownerKey) ?? 0;
+        backedTaken = Math.min(curBacked, taken);
         const next = held - taken;
+        const nextBacked = curBacked - backedTaken;
         if (next === 0) {
           remaining.delete(ownerKey);
+          backed.delete(ownerKey);
         } else {
           remaining.set(ownerKey, next);
+          backed.set(ownerKey, nextBacked);
         }
         remainingTotal -= taken;
+        remainingBackedTotal -= backedTaken;
       }
-      return taken;
+      return { taken, backedTaken };
     };
 
     return {
@@ -407,15 +471,16 @@ export class GpuVramGovernor {
       commitSync(ownerKey: string, committedBytes?: number): number {
         const held = remaining.get(ownerKey) ?? 0;
         const target = committedBytes === undefined ? held : committedBytes;
-        const taken = takeFromSlice(ownerKey, target);
-        subtractPending(taken);
+        const { taken, backedTaken } = takeFromSlice(ownerKey, target);
+        subtractPending(backedTaken);
         return taken;
       },
       holdSlice(ownerKey: string, requestedBytes?: number): GpuVramSliceLease {
         const held = remaining.get(ownerKey) ?? 0;
         const target = requestedBytes === undefined ? held : requestedBytes;
-        const detached = takeFromSlice(ownerKey, target);
+        const { taken: detached, backedTaken } = takeFromSlice(ownerKey, target);
         let leaseRemaining = detached;
+        let leaseBacked = backedTaken;
         return {
           ownerKey,
           bytes: detached,
@@ -434,14 +499,18 @@ export class GpuVramGovernor {
               throw new RangeError(`Invalid lease commit for '${ownerKey}'`);
             }
             const used = Math.min(leaseRemaining, want);
+            const usedBacked = Math.min(leaseBacked, used);
             leaseRemaining -= used;
-            subtractPending(used);
+            leaseBacked -= usedBacked;
+            subtractPending(usedBacked);
             return used;
           },
           cancel(): number {
             const refunded = leaseRemaining;
+            const refundedBacked = leaseBacked;
             leaseRemaining = 0;
-            subtractPending(refunded);
+            leaseBacked = 0;
+            subtractPending(refundedBacked);
             return refunded;
           }
         };
@@ -450,13 +519,15 @@ export class GpuVramGovernor {
         if (!Number.isSafeInteger(bytes) || bytes < 0) {
           throw new RangeError("Transport owner claim must be a non-negative safe integer");
         }
-        const fromSlice = takeFromSlice(ownerKey, bytes);
+        const { taken: fromSlice, backedTaken } = takeFromSlice(ownerKey, bytes);
         const extra = bytes - fromSlice;
         if (extra > this.transportAvailableBytes) {
           // Restore un-transferred slice before throwing.
           if (fromSlice > 0) {
             remaining.set(ownerKey, (remaining.get(ownerKey) ?? 0) + fromSlice);
+            backed.set(ownerKey, (backed.get(ownerKey) ?? 0) + backedTaken);
             remainingTotal += fromSlice;
+            remainingBackedTotal += backedTaken;
           }
           throw new RangeError("Transport owner claim exceeds available allocation window");
         }
@@ -466,20 +537,23 @@ export class GpuVramGovernor {
         try {
           return await create();
         } finally {
-          subtractPending(bytes);
+          subtractPending(backedTaken + extra);
         }
       },
       refund(ownerKey: string): number {
         const held = remaining.get(ownerKey) ?? 0;
-        const taken = takeFromSlice(ownerKey, held);
-        subtractPending(taken);
+        const { taken, backedTaken } = takeFromSlice(ownerKey, held);
+        subtractPending(backedTaken);
         return taken;
       },
       releaseAll(): number {
         const released = remainingTotal;
+        const releasedBacked = remainingBackedTotal;
         remaining.clear();
+        backed.clear();
         remainingTotal = 0;
-        subtractPending(released);
+        remainingBackedTotal = 0;
+        subtractPending(releasedBacked);
         return released;
       }
     };

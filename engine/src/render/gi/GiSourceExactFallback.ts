@@ -290,7 +290,7 @@ export class GiSourceExactFallback {
      })
    });
    this.lastTaskReceiptByDomain.set(domain.domain, domainTaskReceipt);
-   transport.recordDomainTaskReceipt(command, domainTaskReceipt);
+   transport.recordDomainTaskReceipt(command, domainTaskReceipt, domain.domain);
    if (
      !capture &&
      transport.gpuQualificationCommandId === command.id &&
@@ -327,6 +327,7 @@ export class GiSourceExactFallback {
                    "gi-source-exact",
                    ok,
                    {
+                     batchKey: domain.domain,
                      gpuActualWorkCount: requestedCount,
                      gpuCompletedCount: solved,
                      gpuPendingCount: gpuPending,
@@ -385,6 +386,7 @@ export class GiSourceExactFallback {
            "gi-source-exact",
            gpuPending === 0 && x[0]! === x[4]!,
            {
+             batchKey: domain.domain,
              gpuActualWorkCount: x[0]!,
              gpuCompletedCount: x[4]!,
              gpuPendingCount: gpuPending,

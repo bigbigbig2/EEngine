@@ -111,13 +111,19 @@ fn gi_spawn_shared_boundary_same_parity(
   var sharedCount = 0u;
   var shared0 = vec3f(0.0);
   var shared1 = vec3f(0.0);
+  var ai = vec2u(0u);
+  var bi = vec2u(0u);
   for (var i = 0u; i < 3u; i++) {
     for (var j = 0u; j < 3u; j++) {
       if (gi_spawn_equal(previous[i], actual[j])) {
         if (sharedCount == 0u) {
           shared0 = previous[i];
+          ai.x = i;
+          bi.x = j;
         } else if (sharedCount == 1u) {
           shared1 = previous[i];
+          ai.y = i;
+          bi.y = j;
         }
         sharedCount++;
       }
@@ -125,6 +131,16 @@ fn gi_spawn_shared_boundary_same_parity(
   }
   if (sharedCount == 0u || sharedCount > 2u) {
     return false;
+  }
+  if (sharedCount == 2u) {
+    if (ai.x == ai.y || bi.x == bi.y) {
+      return false;
+    }
+    // Adjacent manifold faces traverse their shared edge in opposite directions;
+    // non-manifold or back-to-back overlapping sheets are never excluded here.
+    if (((ai.x + 1u) % 3u == ai.y) == ((bi.x + 1u) % 3u == bi.y)) {
+      return false;
+    }
   }
 
   let e1 = actual[1] - actual[0];
@@ -143,24 +159,6 @@ fn gi_spawn_shared_boundary_same_parity(
   );
   let posErr = coordScale * (4.0 * gamma) + vec3f(tiny);
 
-  // Verify the ray origin actually lies on the shared vertex or shared edge segment.
-  if (sharedCount == 1u) {
-    if (any(abs(rayOrigin - shared0) > posErr)) {
-      return false;
-    }
-  } else {
-    let edge = shared1 - shared0;
-    let edgeLen2 = dot(edge, edge);
-    var closest = shared0;
-    if (edgeLen2 > 0.0) {
-      let u = clamp(dot(rayOrigin - shared0, edge) / edgeLen2, 0.0, 1.0);
-      closest = shared0 + edge * u;
-    }
-    if (any(abs(rayOrigin - closest) > posErr)) {
-      return false;
-    }
-  }
-
   // Verify the origin and hit lie on actual's plane within IEEE roundoff error.
   let q = rayOrigin - actual[0];
   let ae1 = abs(e1);
@@ -176,10 +174,36 @@ fn gi_spawn_shared_boundary_same_parity(
     gamma * gi_spawn_abs_cross(ae1, ae2) +
     vec3f(tiny);
   let planeBound = dot(abs(n), dq) + dot(dn, aq + dq) + gamma * dot(abs(n), aq) + tiny;
-  if (abs(dot(n, q)) > planeBound) {
+  // On two consistently-oriented manifold triangles sharing an edge, exact
+  // positive-distance intersections always satisfy (t d.n_prev)(t d.n_act) <= 0
+  // (opposite parity). Same-parity hits near the shared edge arise solely from
+  // world-to-local rayOrigin roundoff and V5 16-bit meshlet quad quantization.
+  let manifoldPlaneBound = max(4.0 * planeBound, length(n) * 5.0e-4);
+
+  var onSharedBoundary = false;
+  if (sharedCount == 1u) {
+    onSharedBoundary = all(abs(rayOrigin - shared0) <= posErr);
+  } else {
+    let edge = shared1 - shared0;
+    let edgeLen2 = dot(edge, edge);
+    var closest = shared0;
+    if (edgeLen2 > 0.0) {
+      let u = clamp(dot(rayOrigin - shared0, edge) / edgeLen2, 0.0, 1.0);
+      closest = shared0 + edge * u;
+    }
+    onSharedBoundary =
+      all(abs(rayOrigin - closest) <= posErr) ||
+      (abs(dot(n, q)) <= manifoldPlaneBound && abs(dot(n, rayDir)) * hitT <= manifoldPlaneBound);
+  }
+  if (!onSharedBoundary) {
     return false;
   }
-  if (hitT > 0.0 && abs(dot(n, rayDir)) * hitT > planeBound) {
+
+  let effectivePlaneBound = select(planeBound, manifoldPlaneBound, sharedCount == 2u);
+  if (abs(dot(n, q)) > effectivePlaneBound) {
+    return false;
+  }
+  if (hitT > 0.0 && abs(dot(n, rayDir)) * hitT > effectivePlaneBound) {
     return false;
   }
 

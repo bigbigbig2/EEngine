@@ -1808,6 +1808,7 @@ export class HybridReflectionsRuntime {
         mediumBounds,
         {
           callerHeldViewBytes: heldBytes,
+          callerHeldViewLease: this.heldViewReservation,
           onHoldViewLease: (lease) => {
             nextLease = lease;
           }
@@ -3050,45 +3051,51 @@ export class HybridReflectionsRuntime {
       });
       const requestedChunkUnits = totalEncodedChunks + totalUnresolvedChunks;
       const unresolvedNonCold = Math.max(0, totalUnresolvedChunks - totalColdSkippedChunks);
+      const requestedLanes = requestedChunkUnits * actualChunkSize;
       const cpuEncodedLanes = totalEncodedChunks * actualChunkSize;
-      context.owner.recordDomainTaskReceipt(cmd, {
-        domain: "reflection",
-        commandId: cmd.id,
-        taskState: reflTaskState,
-        sampleQualification: reflSampleQualification,
-        requestedCount: requestedChunkUnits * actualChunkSize,
-        cpuEncodedCount: cpuEncodedLanes,
-        admittedCount: cpuEncodedLanes,
-        gpuWorkState: totalEncodedChunks > 0 ? "gpu-indirect-unread" : "not-encoded",
-        gpuActualWorkCount: null,
-        gpuCompletedCount: null,
-        gpuPendingCount: null,
-        gpuContinuationCount: null,
-        encodedWaves: (lastResult?.serviceWaves ?? 0) + (carry && lastQueue ? 4 : 0),
-        reason:
-          totalColdSkippedChunks > 0
-            ? "reflection shared transport profile cold"
-            : totalUnresolvedChunks > 0
-              ? "reflection shared transport chunks unresolved"
-              : null,
-        closure: verifySecondaryRequestClosure({
-          requested: requestedChunkUnits,
-          exactComplete: 0,
-          knownZero: 0,
-          rrTerminated: 0,
-          qualifiedApprox: 0,
-          partial: unresolvedNonCold,
-          cpuEncodedUnverified:
-            reflTaskState === SECONDARY_TASK_STATE.CPU_ENCODED ? totalEncodedChunks : 0,
-          waitDependency: totalColdSkippedChunks,
-          waitBudget: 0,
-          inCommandContinuation: 0,
-          queuedReplay: 0,
-          unsupported: 0,
-          invalid: 0,
-          cancelledStale: 0
-        })
-      });
+      const partialLanes = unresolvedNonCold * actualChunkSize;
+      const coldWaitLanes = totalColdSkippedChunks * actualChunkSize;
+      context.owner.recordDomainTaskReceipt(
+        cmd,
+        {
+          domain: "reflection",
+          commandId: cmd.id,
+          taskState: reflTaskState,
+          sampleQualification: reflSampleQualification,
+          requestedCount: requestedLanes,
+          cpuEncodedCount: cpuEncodedLanes,
+          admittedCount: cpuEncodedLanes,
+          gpuWorkState: totalEncodedChunks > 0 ? "gpu-indirect-unread" : "not-encoded",
+          gpuActualWorkCount: null,
+          gpuCompletedCount: null,
+          gpuPendingCount: null,
+          gpuContinuationCount: null,
+          encodedWaves: (lastResult?.serviceWaves ?? 0) + (carry && lastQueue ? 4 : 0),
+          reason:
+            totalColdSkippedChunks > 0
+              ? "reflection shared transport profile cold"
+              : totalUnresolvedChunks > 0
+                ? "reflection shared transport chunks unresolved"
+                : null,
+          closure: verifySecondaryRequestClosure({
+            requested: requestedLanes,
+            exactComplete: 0,
+            knownZero: 0,
+            rrTerminated: 0,
+            qualifiedApprox: 0,
+            partial: partialLanes,
+            cpuEncodedUnverified: cpuEncodedLanes,
+            waitDependency: coldWaitLanes,
+            waitBudget: 0,
+            inCommandContinuation: 0,
+            queuedReplay: 0,
+            unsupported: 0,
+            invalid: 0,
+            cancelledStale: 0
+          })
+        },
+        "reflection-shared"
+      );
     }else if (route.cwbvh) {
       encoder.clearBuffer(set.l23Args,0,reflectionMirrorArgsOffset(set.capacity.ordinaryChunks));
       materials!.resetGatedDispatchArgs(pending.command!);

@@ -13,7 +13,11 @@ import {
   verifySecondaryCensusLayout,
   verifySecondaryDomainReceipt
 } from "../diagnostics/lib/transport-proof.mjs";
-import { shortOptions } from "../diagnostics/short-bench.mjs";
+import {
+  classifyTransportComparisonLegs,
+  coreTransportNet,
+  shortOptions
+} from "../diagnostics/short-bench.mjs";
 
 test("SECONDARY_CENSUS_SCHEMA matches WGSL FgiPath and GiPathMedium v3 ABI word-for-word", () => {
   assert.equal(SECONDARY_CENSUS_SCHEMA.mediumIdentityVersion, GI_MEDIUM_IDENTITY_VERSION);
@@ -82,7 +86,9 @@ test("evaluateTransportProductQualification enforces task/sample separation and 
       caustics: {
         encoded: true,
         outcome: "encoded",
-        qualification: "exact-complete",
+        qualification: "pending",
+        gpuVerified: false,
+        gpuPendingCount: null,
         rangeCulledCasterCount: 0,
         thresholdCulledEmitterCount: 0,
         capTruncatedEmitterCount: 0
@@ -128,6 +134,8 @@ test("evaluateTransportProductQualification enforces task/sample separation and 
         encoded: true,
         outcome: "encoded",
         qualification: "exact-complete",
+        gpuVerified: true,
+        gpuPendingCount: 0,
         rangeCulledCasterCount: 0,
         thresholdCulledEmitterCount: 0,
         capTruncatedEmitterCount: 0
@@ -284,4 +292,323 @@ test("shortOptions validates --transport-baseline legacy|coherent exclusively on
     () => shortOptions("quick", ["--transport-baseline", "coherent"]),
     /transport-baseline/
   );
+});
+
+test("Round-3 Closure: transport-proof rejects missing required evidence and forbids A/A legs from passing as A1/B net win", () => {
+  // 1. Minimal bare opticalQualification object MUST fail basic, requireGpuVerified, and requireExactOptical
+  assert.equal(
+    evaluateTransportProductQualification({ opticalQualification: { commandId: 1 } }).valid,
+    false
+  );
+  // Empty secondaryDomains {} with no startupDomains/caustics MUST fail even in basic mode (zero options)
+  assert.equal(
+    evaluateTransportProductQualification({
+      opticalQualification: { commandId: 1, secondaryDomains: {} }
+    }).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification(
+      { opticalQualification: { commandId: 1, secondaryDomains: {} } },
+      { requireGpuVerified: true }
+    ).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification(
+      { opticalQualification: { commandId: 1, secondaryDomains: {} } },
+      { requireExactOptical: true }
+    ).valid,
+    false
+  );
+  // startupDomainQualifications containing ONLY 'world' without any optical lighting domain MUST fail
+  assert.equal(
+    evaluateTransportProductQualification(
+      {
+        opticalQualification: {
+          commandId: 1,
+          gpuQualified: true,
+          opticalComplete: true,
+          secondaryDomains: {},
+          startupDomainQualifications: { world: "exact-complete" }
+        }
+      },
+      { requireExactOptical: true }
+    ).valid,
+    false
+  );
+  // Unverified CPU-encoded caustics claiming exact-complete MUST fail even without requireGpuVerified
+  assert.equal(
+    evaluateTransportProductQualification({
+      opticalQualification: {
+        commandId: 1,
+        secondaryDomains: {},
+        caustics: {
+          encoded: true,
+          outcome: "encoded",
+          qualification: "exact-complete",
+          gpuVerified: false,
+          gpuPendingCount: null
+        }
+      }
+    }).valid,
+    false
+  );
+  // Active transport.reflection / glassRequired witness missing secondaryDomains receipt MUST fail
+  assert.equal(
+    evaluateTransportProductQualification({
+      transport: {
+        reflection: { encodedChunks: 2, unresolvedChunks: 0 },
+        glassRequired: true,
+        world: {
+          commandId: 1,
+          ready: true,
+          inlineReady: true,
+          epochsConsistent: true,
+          support: { unrepresentedAssetCount: 0, unmatchedInstanceCount: 0, pendingInstanceCount: 0 }
+        },
+        opticalQualification: {
+          commandId: 1,
+          secondaryDomains: {
+            "gi-source-exact": {
+              domain: "gi-source-exact",
+              commandId: 1,
+              taskState: "cpu-encoded",
+              sampleQualification: "partial",
+              gpuWorkState: "gpu-indirect-unread",
+              closure: { valid: true, unaccountedDelta: 0 }
+            }
+          }
+        }
+      }
+    }).valid,
+    false
+  );
+
+  // 2. Empty or incomplete secondary domain receipt MUST fail even without requireGpuVerified
+  assert.equal(verifySecondaryDomainReceipt({ domain: "reflection" }).valid, false);
+  assert.equal(
+    verifySecondaryDomainReceipt({
+      domain: "reflection",
+      taskState: "cpu-encoded",
+      sampleQualification: "partial",
+      gpuWorkState: "gpu-indirect-unread",
+      requestedCount: 64,
+      closure: null
+    }).valid,
+    false
+  );
+  assert.equal(
+    verifySecondaryDomainReceipt({
+      domain: "reflection",
+      taskState: "complete",
+      sampleQualification: "exact-complete",
+      gpuWorkState: "not-encoded",
+      requestedCount: 64,
+      closure: { valid: true, unaccountedDelta: 0 }
+    }).valid,
+    false
+  );
+  // Null gpuPendingCount / gpuContinuationCount must fail requireGpuVerified
+  assert.equal(
+    verifySecondaryDomainReceipt(
+      {
+        domain: "reflection",
+        taskState: "complete",
+        sampleQualification: "exact-complete",
+        gpuWorkState: "gpu-verified",
+        gpuActualWorkCount: 64,
+        gpuCompletedCount: 64,
+        gpuPendingCount: null,
+        gpuContinuationCount: 0,
+        closure: { valid: true, unaccountedDelta: 0 }
+      },
+      { requireGpuVerified: true }
+    ).valid,
+    false
+  );
+
+  const validVerifiedBase = {
+    commandId: 77,
+    frameIndex: 12,
+    gpuQualified: true,
+    opticalComplete: true,
+    caustics: {
+      encoded: true,
+      outcome: "encoded",
+      qualification: "exact-complete",
+      gpuVerified: true,
+      gpuPendingCount: 0,
+      rangeCulledCasterCount: 0,
+      thresholdCulledEmitterCount: 0,
+      capTruncatedEmitterCount: 0
+    },
+    giGapStats: {
+      commandId: 77,
+      unresolvedGapPixels: 0,
+      provisionalFillPixels: 0,
+      provisionalFillAllowed: true
+    },
+    secondaryDomains: {
+      reflection: {
+        domain: "reflection",
+        commandId: 77,
+        taskState: "complete",
+        sampleQualification: "exact-complete",
+        gpuWorkState: "gpu-verified",
+        gpuActualWorkCount: 320,
+        gpuCompletedCount: 320,
+        gpuPendingCount: 0,
+        gpuContinuationCount: 0,
+        closure: { valid: true, unaccountedDelta: 0 }
+      },
+      glass: {
+        domain: "glass",
+        commandId: 77,
+        taskState: "complete",
+        sampleQualification: "exact-complete",
+        gpuWorkState: "gpu-verified",
+        gpuActualWorkCount: 128,
+        gpuCompletedCount: 128,
+        gpuPendingCount: 0,
+        gpuContinuationCount: 0,
+        closure: { valid: true, unaccountedDelta: 0 }
+      }
+    },
+    startupDomainQualifications: {
+      world: "exact-complete",
+      gi: "exact-complete",
+      reflection: "exact-complete",
+      caustics: "exact-complete",
+      glass: "exact-complete"
+    }
+  };
+  assert.equal(
+    evaluateTransportProductQualification(
+      { opticalQualification: validVerifiedBase },
+      { requireGpuVerified: true, requireExactOptical: true }
+    ).valid,
+    true
+  );
+
+  // Missing gpuQualified, opticalComplete: null, or missing startupDomainQualifications must fail
+  assert.equal(
+    evaluateTransportProductQualification(
+      { opticalQualification: { ...validVerifiedBase, gpuQualified: false } },
+      { requireGpuVerified: true }
+    ).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification(
+      { opticalQualification: { ...validVerifiedBase, opticalComplete: null } },
+      { requireExactOptical: true }
+    ).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification(
+      { opticalQualification: { ...validVerifiedBase, startupDomainQualifications: {} } },
+      { requireExactOptical: true }
+    ).valid,
+    false
+  );
+
+  // Missing demanded caustics, missing giGapStats, missing secondaryDomains.glass, or caustics gpuPendingCount > 0 must fail
+  assert.equal(
+    evaluateTransportProductQualification(
+      { opticalQualification: { ...validVerifiedBase, caustics: null } },
+      { requireGpuVerified: true, requireExactOptical: true }
+    ).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification(
+      {
+        opticalQualification: {
+          ...validVerifiedBase,
+          caustics: { ...validVerifiedBase.caustics, gpuVerified: false, gpuPendingCount: null }
+        }
+      },
+      { requireGpuVerified: true }
+    ).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification(
+      {
+        opticalQualification: {
+          ...validVerifiedBase,
+          caustics: { ...validVerifiedBase.caustics, gpuPendingCount: 4 }
+        }
+      },
+      { requireGpuVerified: true }
+    ).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification(
+      { opticalQualification: { ...validVerifiedBase, giGapStats: null } },
+      { requireExactOptical: true }
+    ).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification(
+      {
+        opticalQualification: {
+          ...validVerifiedBase,
+          secondaryDomains: { reflection: validVerifiedBase.secondaryDomains.reflection }
+        }
+      },
+      { requireGpuVerified: true }
+    ).valid,
+    false
+  );
+
+  // Present observation.transport with missing world or missing world.support must fail
+  assert.equal(
+    evaluateTransportProductQualification({
+      transport: { opticalQualification: validVerifiedBase, world: null }
+    }).valid,
+    false
+  );
+  assert.equal(
+    evaluateTransportProductQualification({
+      transport: {
+        opticalQualification: validVerifiedBase,
+        world: { commandId: 77, ready: true, inlineReady: true, epochsConsistent: true, support: null }
+      }
+    }).valid,
+    false
+  );
+
+  // 3. Repeated identical coherent legs [1,1,1,1,1,1,1,1] MUST classify solely as AA_NOISE_BASELINE_ONLY, NEVER PASS
+  const makeFakeLeg = (value, ms) => ({
+    value,
+    clock: { before: null, after: null },
+    catalog: [{ id: 241, name: "GI/ScreenProbes" }],
+    frames: Array.from({ length: 8 }, () => ({
+      commandMs: ms,
+      observed: { transport: { coherent: value === 1 && false } },
+      rows: [{ id: 241, status: "available", rawStartNs: "0", rawEndNs: String(Math.round(ms * 1e6)) }]
+    }))
+  });
+  // Even if legs 5 & 6 happen to run faster (8.0 ms vs 10.0 ms) due to thermal drift,
+  // identical value=1 across all 8 legs MUST NEVER report status === "PASS"!
+  const aaLegs = [
+    makeFakeLeg(1, 10.0),
+    makeFakeLeg(1, 10.0),
+    makeFakeLeg(1, 10.0),
+    makeFakeLeg(1, 10.0),
+    makeFakeLeg(1, 10.0),
+    makeFakeLeg(1, 8.0),
+    makeFakeLeg(1, 8.0),
+    makeFakeLeg(1, 10.0)
+  ];
+  assert.equal(classifyTransportComparisonLegs(aaLegs), "AA_NOISE_BASELINE");
+  const aaNet = coreTransportNet(aaLegs);
+  assert.equal(aaNet.comparisonKind, "AA_NOISE_BASELINE");
+  assert.equal(aaNet.status, "AA_NOISE_BASELINE_ONLY");
+  assert.notEqual(aaNet.status, "PASS");
 });

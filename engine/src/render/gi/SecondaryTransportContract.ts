@@ -1,7 +1,8 @@
 import type {
   GpuVramGovernor,
   GpuVramGroupReservation,
-  GpuVramHeadroomSnapshot
+  GpuVramHeadroomSnapshot,
+  GpuVramSliceLease
 } from "../../gpu/GpuVramGovernor.js";
 
 /**
@@ -91,6 +92,10 @@ export interface ResourceQuoteGroupInput {
   readonly allowPressureBypass?: boolean;
   /** Bytes already held in pendingTransportBytes by the caller's own active lease. */
   readonly callerHeldBytes?: number;
+  /** Active slice lease already held by caller; atomically retired into the new group reservation on ready. */
+  readonly callerHeldLease?: GpuVramSliceLease | null;
+  /** Owner slice key corresponding to callerHeldBytes when no lease handle is supplied. */
+  readonly callerHeldOwnerKey?: string;
 }
 
 export interface ResourceQuoteEvaluation {
@@ -165,6 +170,7 @@ export interface SecondaryRequestClosureCheck {
   readonly inCommandContinuation: number;
   readonly unaccountedDelta: number;
   readonly reason: string | null;
+  readonly counts?: SecondaryRequestClosureCounts;
 }
 
 const TERMINAL_SAMPLE_QUALIFICATIONS = new Set<SecondarySampleQualification>([
@@ -261,6 +267,24 @@ export function qualificationForSecondaryTaskState(
   }
 }
 
+function resolveCallerHeldBytes(input: ResourceQuoteGroupInput): number {
+  if (
+    input.callerHeldBytes !== undefined &&
+    (!Number.isSafeInteger(input.callerHeldBytes) || input.callerHeldBytes < 0)
+  ) {
+    return -1;
+  }
+  if (input.callerHeldLease !== undefined && input.callerHeldLease !== null) {
+    const liveLeaseBytes = input.callerHeldLease.active
+      ? input.callerHeldLease.remainingBytes
+      : 0;
+    return Number.isSafeInteger(liveLeaseBytes) && liveLeaseBytes >= 0
+      ? liveLeaseBytes
+      : -1;
+  }
+  return input.callerHeldBytes ?? 0;
+}
+
 /**
  * Evaluates a prospective multi-owner resource quote atomically before any
  * owner allocates. Permanent capability/device limits and unrecoverable static
@@ -297,8 +321,8 @@ export function evaluateResourceQuoteGroup(
       deduplicatedOwnerCount: byOwner.size
     });
 
-  const callerHeldBytes = input.callerHeldBytes ?? 0;
-  if (!Number.isSafeInteger(callerHeldBytes) || callerHeldBytes < 0) {
+  const callerHeldBytes = resolveCallerHeldBytes(input);
+  if (callerHeldBytes < 0) {
     return buildResult(
       "invalid",
       SECONDARY_TASK_STATE.INVALID_INPUT,
@@ -381,14 +405,19 @@ export function evaluateResourceQuoteGroup(
     );
   }
 
-  const effectiveAvailableBytes = headroom.availableBytes + callerHeldBytes;
-  const unheldRequiredBytes = Math.max(0, requiredNewBytes - callerHeldBytes);
+  const creditedHeldBytes = Math.min(callerHeldBytes, headroom.pendingTransportBytes);
+  const remainingOtherPendingBytes = Math.max(0, headroom.pendingTransportBytes - creditedHeldBytes);
+  const effectiveAvailableBytes =
+    headroom.rawHeadroomBytes !== undefined
+      ? Math.max(0, headroom.rawHeadroomBytes - remainingOtherPendingBytes)
+      : headroom.availableBytes + creditedHeldBytes;
+  const unheldRequiredBytes = Math.max(0, requiredNewBytes - creditedHeldBytes);
   const blockedByPressure =
     headroom.underPressure && !input.allowPressureBypass && unheldRequiredBytes > 0;
   const blockedByHeadroom = requiredNewBytes > effectiveAvailableBytes;
 
   if (blockedByPressure || blockedByHeadroom) {
-    const otherPendingBytes = Math.max(0, headroom.pendingTransportBytes - callerHeldBytes);
+    const otherPendingBytes = remainingOtherPendingBytes;
     const recoveryTrigger: SecondaryBudgetRecoveryTrigger =
       headroom.retiredBytes > 0 || (headroom.inFlightCacheBytes ?? 0) > 0
         ? "retiring-fence"
@@ -449,6 +478,7 @@ export function acquireResourceQuoteGroup(
   governor: GpuVramGovernor,
   input: ResourceQuoteGroupInput
 ): ResourceQuoteAcquisition {
+  const rawCallerHeld = resolveCallerHeldBytes(input);
   let evaluation = evaluateResourceQuoteGroup(
     governor.transportHeadroomSnapshot(),
     input
@@ -459,7 +489,13 @@ export function acquireResourceQuoteGroup(
     !input.deviceLimitViolation
   ) {
     const prevUnderPressure = governor.underPressure;
-    const reclaimed = governor.reclaimForAdmission(evaluation.requiredNewBytes);
+    const creditedNow =
+      rawCallerHeld > 0
+        ? Math.min(rawCallerHeld, governor.transportReservedBytes)
+        : 0;
+    const reclaimed = governor.reclaimForAdmission(
+      Math.max(0, evaluation.requiredNewBytes - creditedNow)
+    );
     if (reclaimed > 0 || governor.underPressure !== prevUnderPressure) {
       evaluation = evaluateResourceQuoteGroup(
         governor.transportHeadroomSnapshot(),
@@ -476,7 +512,26 @@ export function acquireResourceQuoteGroup(
     const prior = deduplicated.get(item.ownerKey) ?? 0;
     deduplicated.set(item.ownerKey, Math.max(prior, item.bytes));
   }
-  const reservation = governor.reserveTransportGroup(deduplicated);
+  if (input.callerHeldLease !== undefined && input.callerHeldLease !== null) {
+    if (input.callerHeldLease.active) {
+      input.callerHeldLease.cancel();
+    }
+    const reservation = governor.reserveTransportGroup(deduplicated);
+    return Object.freeze({ evaluation, reservation });
+  }
+  const creditedHeldBytes =
+    rawCallerHeld > 0
+      ? Math.min(rawCallerHeld, governor.transportReservedBytes)
+      : 0;
+  const reservation =
+    creditedHeldBytes > 0
+      ? governor.reserveTransportGroup(deduplicated, {
+          creditedHeldBytes,
+          creditedOwnerKey:
+            input.callerHeldOwnerKey ??
+            (deduplicated.has("reflection-view") ? "reflection-view" : undefined)
+        })
+      : governor.reserveTransportGroup(deduplicated);
   return Object.freeze({ evaluation, reservation });
 }
 
@@ -541,6 +596,23 @@ export function verifySecondaryRequestClosure(
     counts.cancelledStale;
   const unaccountedDelta = counts.requested - accounted;
 
+  const normalizedCounts: SecondaryRequestClosureCounts = Object.freeze({
+    requested: counts.requested,
+    exactComplete: counts.exactComplete,
+    knownZero: counts.knownZero,
+    rrTerminated: counts.rrTerminated,
+    qualifiedApprox: counts.qualifiedApprox,
+    partial: counts.partial,
+    cpuEncodedUnverified,
+    waitDependency: counts.waitDependency,
+    waitBudget: counts.waitBudget,
+    inCommandContinuation: counts.inCommandContinuation,
+    queuedReplay: counts.queuedReplay,
+    unsupported: counts.unsupported,
+    invalid: counts.invalid,
+    cancelledStale: counts.cancelledStale
+  });
+
   return Object.freeze({
     valid: unaccountedDelta === 0,
     requested: counts.requested,
@@ -552,7 +624,58 @@ export function verifySecondaryRequestClosure(
     reason:
       unaccountedDelta === 0
         ? null
-        : `request closure mismatch: delta=${unaccountedDelta}`
+        : `request closure mismatch: delta=${unaccountedDelta}`,
+    counts: normalizedCounts
+  });
+}
+
+/**
+ * Sums two per-batch request closure ledgers component-wise so mixed-state
+ * multi-batch commands preserve exact per-bucket request conservation without
+ * collapsing distinct batch states into a single synthetic bucket.
+ */
+export function mergeSecondaryRequestClosures(
+  a: SecondaryRequestClosureCheck | null,
+  b: SecondaryRequestClosureCheck | null
+): SecondaryRequestClosureCheck | null {
+  if (a === null) {
+    return b;
+  }
+  if (b === null) {
+    return a;
+  }
+  if (!a.valid || !b.valid || !a.counts || !b.counts) {
+    const invalidDelta =
+      (Number.isFinite(a.unaccountedDelta) ? a.unaccountedDelta : 1) +
+      (Number.isFinite(b.unaccountedDelta) ? b.unaccountedDelta : 1);
+    return Object.freeze({
+      valid: false,
+      requested: a.requested + b.requested,
+      terminated: a.terminated + b.terminated,
+      pending: a.pending + b.pending,
+      cpuEncodedUnverified: a.cpuEncodedUnverified + b.cpuEncodedUnverified,
+      inCommandContinuation: a.inCommandContinuation + b.inCommandContinuation,
+      unaccountedDelta: invalidDelta === 0 ? NaN : invalidDelta,
+      reason: a.reason ?? b.reason ?? "cannot merge invalid batch closure"
+    });
+  }
+  const ca = a.counts;
+  const cb = b.counts;
+  return verifySecondaryRequestClosure({
+    requested: ca.requested + cb.requested,
+    exactComplete: ca.exactComplete + cb.exactComplete,
+    knownZero: ca.knownZero + cb.knownZero,
+    rrTerminated: ca.rrTerminated + cb.rrTerminated,
+    qualifiedApprox: ca.qualifiedApprox + cb.qualifiedApprox,
+    partial: ca.partial + cb.partial,
+    cpuEncodedUnverified: (ca.cpuEncodedUnverified ?? 0) + (cb.cpuEncodedUnverified ?? 0),
+    waitDependency: ca.waitDependency + cb.waitDependency,
+    waitBudget: ca.waitBudget + cb.waitBudget,
+    inCommandContinuation: ca.inCommandContinuation + cb.inCommandContinuation,
+    queuedReplay: ca.queuedReplay + cb.queuedReplay,
+    unsupported: ca.unsupported + cb.unsupported,
+    invalid: ca.invalid + cb.invalid,
+    cancelledStale: ca.cancelledStale + cb.cancelledStale
   });
 }
 

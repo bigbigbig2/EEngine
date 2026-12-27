@@ -30,6 +30,9 @@ import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { Mesh } from "../../.test-dist/scene/Mesh.js";
 import { Geometry } from "../../.test-dist/geometry/Geometry.js";
+import { GeometryBuilder } from "../../.test-dist/geometry/GeometryBuilder.js";
+import { Attribute } from "../../.test-dist/geometry/Attribute.js";
+import { GeometryAttribute } from "../../.test-dist/geometry/GeometryAttribute.js";
 import { BoxGeometry, buildBoxSourceGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
@@ -45,7 +48,11 @@ import {
   prepareSecondaryExteriorVacuum
 } from "../../.test-dist/render/gi/SecondaryMediumExterior.js";
 import { giForwardPathBytes } from "../../.test-dist/shaders/gi/gi_forward_incident.js";
-import { evaluationImageKernels } from "./texture-fixture.mjs";
+import {
+  authoredTexture,
+  evaluationImageKernels,
+  releaseFixtureTexture
+} from "./texture-fixture.mjs";
 import {
   evaluateStochasticTransportEquivalence,
   evaluateTransportProductQualification
@@ -429,6 +436,18 @@ export async function runCoreTransportProductProofGpu() {
       assert.equal(rec.sampleQualification, "partial");
       assert.equal(rec.gpuWorkState, "gpu-indirect-unread");
     }
+    assert.equal(
+      ordinaryQual.caustics?.encoded,
+      true,
+      "expected active caustics on ordinary frame"
+    );
+    assert.equal(
+      ordinaryQual.caustics?.qualification,
+      "pending",
+      "ordinary frame without GPU readback must not certify caustics as exact-complete"
+    );
+    assert.equal(ordinaryQual.caustics?.gpuVerified, false);
+    assert.equal(ordinaryQual.caustics?.gpuPendingCount, null);
 
     // --- 1B. Post-fence GPU-verified qualification on ordinary production shaders ---
     renderer.armOpticalQualificationReadback(true);
@@ -447,6 +466,8 @@ export async function runCoreTransportProductProofGpu() {
     assert.equal(verifiedQual.gpuQualified, true);
     assert.equal(verifiedQual.opticalComplete, true);
     assert.equal(verifiedQual.caustics?.qualification, "exact-complete");
+    assert.equal(verifiedQual.caustics?.gpuVerified, true);
+    assert.equal(verifiedQual.caustics?.gpuPendingCount, 0);
     assert.equal(verifiedQual.giGapStats?.unresolvedGapPixels, 0);
     for (const domainName of ["reflection", "glass"]) {
       const rec = verifiedQual.secondaryDomains[domainName];
@@ -616,10 +637,133 @@ export async function runCoreTransportProductProofGpu() {
     assert.equal(culled31?.caustics?.qualification, "provisional-approx");
     assert.equal(culled31?.opticalComplete, false, "31m pre-culled caustics must not certify opticalComplete");
 
-    // Restore near camera
+    // Restore near camera and prove real GPU caustics pending state (8 > GI_MAX_MASK_CONTINUATION_STEPS=6 alpha-tested layers)
+    // downgrades caustics product qualification to "pending" (opticalComplete === false), then recovers on removal!
     camera.position.set(0, 1.28, 3.2);
     camera.lookAt({ x: 0, y: 0.72, z: -1.2 });
     camera.update();
+    // Center-hole alpha texture: central 75% is transparent (alpha=0), outer 12.5% rim is opaque (alpha=255)
+    // so SW-OMM classifies the 2 quad triangles as mixed/Unknown and invokes RFR_QUERY_ALPHA on every layer!
+    const texCenterHole = await authoredTexture(
+      "base-color-srgb",
+      (x, y, size) => {
+        const inHole = x >= size / 8 && x < (size * 7) / 8 && y >= size / 8 && y < (size * 7) / 8;
+        return inHole ? [220, 220, 220, 0] : [220, 220, 220, 255];
+      },
+      16
+    );
+    const maskCutoutMat = new StandardMaterial();
+    maskCutoutMat.diffuse_color.set(0.1, 0.1, 0.1, 1.0);
+    maskCutoutMat.roughness_factor = 0.9;
+    maskCutoutMat.texture_albedo = texCenterHole;
+    maskCutoutMat.alpha_cutoff = 0.5;
+    maskCutoutMat.transparency_mode = TransparencyMode.AlphaTested;
+    maskCutoutMat.draw_side = DrawSide.Double;
+    const cutoutBuilder = new GeometryBuilder();
+    cutoutBuilder.name = "t-proof-caustic-alpha-cutout-stack";
+    cutoutBuilder.index = Attribute.from(new Uint32Array([0, 2, 1, 0, 3, 2]), 1, "index");
+    cutoutBuilder.addAttribute(
+      Attribute.from(
+        new Float32Array([-2.5, 0, -2.5, 2.5, 0, -2.5, 2.5, 0, 2.5, -2.5, 0, 2.5]),
+        3,
+        GeometryAttribute.Position
+      )
+    );
+    cutoutBuilder.addAttribute(
+      Attribute.from(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3, GeometryAttribute.Normal)
+    );
+    cutoutBuilder.addAttribute(
+      Attribute.from(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2, GeometryAttribute.Uv0)
+    );
+    cutoutBuilder.computeTangents();
+    const horizontalCutoutGeo = new Geometry(
+      cutoutBuilder.toSourceGeometry({ sourceId: "t-proof-caustic-alpha-cutout-stack" })
+    );
+    const stackedCutouts = [];
+    for (let layer = 0; layer < 8; layer++) {
+      const m = Mesh.from(horizontalCutoutGeo, maskCutoutMat);
+      m.position.set(0, 0.12 + layer * 0.08, -0.6);
+      m.castShadow = true;
+      stackedCutouts.push(m);
+      scene.add(m);
+    }
+    try {
+      await renderer.prepare(scene);
+      const maskWarmDeadline = Math.min(deadline, performance.now() + 45000);
+      while (performance.now() < maskWarmDeadline) {
+        await stepSubmittedFrame(renderer, view, maskWarmDeadline, "caustics-alpha-overflow-warmup");
+        const prep = renderer.pipelinePreparationEvidence();
+        const vsCur = renderer.viewStates.get(view) ?? renderer._defaultViewState;
+        if (
+          !prep.active &&
+          !prep.queued &&
+          !renderer.sceneUsesBootstrapShading(scene) &&
+          vsCur?.refractiveCaustics?.lastAlphaContinuationTelemetry?.active === true
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 16));
+      }
+      await stepSubmittedFrame(renderer, view, deadline, "caustics-alpha-gpu-pending-verify");
+      const pendingCausticQual = await renderer.awaitLastOpticalQualification();
+      assert.equal(
+        pendingCausticQual?.caustics?.encoded,
+        true,
+        `expected encoded caustics with active alpha continuation, got ${JSON.stringify(pendingCausticQual?.caustics)}`
+      );
+      assert.equal(pendingCausticQual?.caustics?.gpuVerified, true);
+      assert.ok(
+        (pendingCausticQual?.caustics?.gpuPendingCount ?? 0) > 0,
+        `expected >0 caustics GPU pending photons under 8-layer (>6) alpha continuation exhaustion, got ${JSON.stringify(pendingCausticQual?.caustics)}`
+      );
+      assert.equal(
+        pendingCausticQual?.caustics?.qualification,
+        "pending",
+        "non-zero caustics GPU pending count must downgrade caustics qualification to 'pending'"
+      );
+      assert.equal(pendingCausticQual?.startupDomainQualifications?.caustics, "pending");
+      assert.equal(pendingCausticQual?.opticalComplete, false);
+      assert.equal(
+        evaluateTransportProductQualification(
+          { opticalQualification: pendingCausticQual },
+          { requireGpuVerified: true, requireExactOptical: true }
+        ).valid,
+        false,
+        "evaluateTransportProductQualification must reject caustics with non-zero GPU pending photons"
+      );
+    } finally {
+      for (const m of stackedCutouts) {
+        scene.remove(m);
+      }
+      releaseFixtureTexture(texCenterHole);
+    }
+    await renderer.prepare(scene);
+    const recoverDeadline = Math.min(deadline, performance.now() + 30000);
+    while (performance.now() < recoverDeadline) {
+      await stepSubmittedFrame(renderer, view, recoverDeadline, "caustics-alpha-recover");
+      const prep = renderer.pipelinePreparationEvidence();
+      const vsRec = renderer.viewStates.get(view) ?? renderer._defaultViewState;
+      const qRec = await renderer.awaitLastOpticalQualification();
+      if (
+        !prep.active &&
+        !prep.queued &&
+        !renderer.sceneUsesBootstrapShading(scene) &&
+        vsRec?.refractiveCaustics?.lastAlphaContinuationTelemetry?.active === false &&
+        qRec?.caustics?.qualification === "exact-complete"
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 16));
+    }
+    await stepSubmittedFrame(renderer, view, deadline, "caustics-alpha-recover-verify");
+    const recoveredCausticQual = await renderer.awaitLastOpticalQualification();
+    assert.equal(
+      recoveredCausticQual?.caustics?.qualification,
+      "exact-complete",
+      `caustics did not recover after alpha stack removal: ${JSON.stringify(recoveredCausticQual?.caustics)}`
+    );
+    assert.equal(recoveredCausticQual?.caustics?.gpuVerified, true);
+    assert.equal(recoveredCausticQual?.caustics?.gpuPendingCount, 0);
     renderer.armOpticalQualificationReadback(false);
 
     // --- 4. Memory-Pressure Cache Reclamation Preflight Proof (Item 1) ---

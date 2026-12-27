@@ -21,6 +21,15 @@ const readPlan = () => {
     for(const g of [...s.physicalContracts,...s.candidateAlgorithms,s.performance]) {
       g.status=g===s.performance?"NOT_MEASURED":"NOT_RUN";g.evidence=[];
     }
+    if (!s.verification.some(e => e.kind === "FIXTURE_REQUIRED")) {
+      s.verification.push({
+        id: `${s.id.toLowerCase().replaceAll("_", "-")}-synthetic-prep-fixture`,
+        kind: "FIXTURE_REQUIRED",
+        availability: "NOT_IMPLEMENTED",
+        authorization: "STAGE_APPROVAL_REQUIRED",
+        requirement: "Synthetic preparation-only fixture placeholder for completed/active stages."
+      });
+    }
     s.acceptance={state:"NOT_EVALUATED",evidence:[]};
   }
   return p;
@@ -217,12 +226,16 @@ test("portable checkout can pass structural governance but explicitly cannot cla
     }
   }
   for (const file of files) put(root, file);
+  const oracleEntriesByFile = new Map();
   for (const stage of plan.stages) for (const entry of stage.verification) {
     if (entry.kind === "GPU_ORACLE") {
       const oracle = findOracle(entry.name);
-      put(root, oracle.file, oracle.entry);
+      const list = oracleEntriesByFile.get(oracle.file) ?? [];
+      list.push(oracle.entry);
+      oracleEntriesByFile.set(oracle.file, list);
     }
   }
+  for (const [file, entries] of oracleEntriesByFile) put(root, file, entries.join("\n"));
   for (const path of Object.keys(DOC_LIMITS)) put(root, path, "Current authority: docs/core-reset/plan.json\n");
   for (const file of plan.historical.migrationStubs) put(root, file, "---\nstate: history\n---\n");
   put(root, plan.historical.protectedOriginal);

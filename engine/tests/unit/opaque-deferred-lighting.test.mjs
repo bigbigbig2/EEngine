@@ -181,9 +181,9 @@ test("Pass 2A & 2B: Split MRT LocalLight early-out and Option A inline 4-tap bil
   assert.doesNotMatch(envWgsl, /native_gi_sample\(/);
   assert.match(envWgsl, /sample_native_environment_atlas\(/);
   assert.match(envWgsl, /smoothstep\(34\.0, 40\.0, view_depth\)/);
-  // M3 zero-overlap conditional range-split GI AO (W_micro(rho)), single-source diffInd, dielectric diffuse F0 conservation.
-  assert.match(envWgsl, /let w_micro = vbao_conditional_range_split_ratio\(ao_screen, half_gi\.probe_near_vis, mat_diffuse\);/);
-  assert.match(envWgsl, /gi_ao = min\(native_diffuse_multi_bounce\(mat_occ, mat_diffuse\), w_micro\);/);
+  // T-C4 single-ownership GI AO: sampled GI probes own geometric visibility; Pass 345 applies authored material micro-occlusion once without screen-AO double counting.
+  assert.doesNotMatch(envWgsl, /let w_micro = vbao_conditional_range_split_ratio/);
+  assert.match(envWgsl, /let gi_ao = native_diffuse_multi_bounce\(mat_occ, mat_diffuse\);/);
   assert.match(envWgsl, /select\(0\.0, 1\.0, gi_active && gi_valid > 1\.0e-4\)/);
   assert.match(envWgsl, /let diff_f0 = select\(min\(mat_f0, vec3f\(0\.04\)\), mat_f0,/);
   // HDR alpha = view-independent luminance fraction for GI screen hits (M1 2026-12-11).

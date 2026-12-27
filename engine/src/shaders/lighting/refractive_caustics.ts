@@ -610,6 +610,8 @@ fn caustics_mark_screen_tile(tx: i32, ty: i32, tiles_w: i32, tiles_h: i32) {
         vec2i(i32(slot & 255u), i32(slot >> 8u)),
         vec4u((u32(ty) << 16u) | u32(tx), 0u, 0u, 0u)
       );
+    } else {
+      atomicAdd(&caustic_indirect[3], 1u);
     }
   }
 }
@@ -744,6 +746,12 @@ fn main(
     }
 
     let compact_hit = rfr_trace_compact(q_o, q_d, q_tmin, q_tmax, q_mask, q_filter, false, q_any, q_shadow, lid);
+
+    if (compact_hit.y == GI_COMPACT_UNRESOLVED) {
+      atomicAdd(&caustic_indirect[3], 1u);
+      alive = false;
+      break;
+    }
 
     if (phase == 0u) {
       if (compact_hit.y != GI_COMPACT_ESCAPED) {
@@ -1081,6 +1089,7 @@ fn main(
     if (photon_index >= arrayLength(&caustic_outcomes)) {
       return;
     }
+    caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0), vec4u(0u));
   }
 
   var recv_pos = vec3f(0.0);
@@ -1187,17 +1196,19 @@ fn main(
             caustic_alpha_jobs[slot].hitGeometry = hit.geometry;
             caustic_alpha_jobs[slot].hitSurface = hit.surface;
             caustic_alpha_jobs[slot].hitLocation = vec4u(hit.work.z, bitcast<u32>(hit.uvUnknown.w), result.key.z, 0u);
+            caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0, 0.0, 0.0, -1.0), vec4u(0u));
             return;
           }
         }
+        caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0, 0.0, 0.0, -1.0), vec4u(0u));
+        return;
       }
     }
 
-    ${partial ? /* wgsl */ `
-    if compact_hit.y == GI_COMPACT_UNRESOLVED {
-      caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0,0.0,0.0,-1.0), vec4u(0u));
+    if (compact_hit.y == GI_COMPACT_UNRESOLVED) {
+      caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0, 0.0, 0.0, -1.0), vec4u(0u));
       return;
-    }` : ""}
+    }
     if (phase == 0u) {
       if (compact_hit.y != GI_COMPACT_ESCAPED) {
         alive = false;
@@ -1440,6 +1451,8 @@ fn caustics_mark_screen_tile(tx: i32, ty: i32, tiles_w: i32, tiles_h: i32) {
         vec2i(i32(slot & 255u), i32(slot >> 8u)),
         vec4u((u32(ty) << 16u) | u32(tx), 0u, 0u, 0u)
       );
+    } else {
+      atomicAdd(&caustic_indirect[3], 1u);
     }
   }
 }
@@ -1468,7 +1481,9 @@ fn main(
     let photon_index = (ez * grid_dim + id.y) * grid_dim + id.x;
     if (photon_index < arrayLength(&caustic_outcomes)) {
       let outcome = caustic_outcomes[photon_index];
-      if (outcome.posAndValid.w > 0.5) {
+      if (outcome.posAndValid.w < -0.5) {
+        atomicAdd(&caustic_indirect[3], 1u);
+      } else if (outcome.posAndValid.w > 0.5) {
         recv_pos = outcome.posAndValid.xyz;
         cur_dir = caustics_oct_unpack(outcome.dirAndMeta.x);
         recv_normal_oct = outcome.dirAndMeta.y;
@@ -1524,6 +1539,9 @@ fn main(
   @builtin(workgroup_id) wg_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
+  if (wg_id.x >= 65536u) {
+    return;
+  }
   let dims = params.dims_half.xy;
   let half_dims = params.dims_half.zw;
   let packed_tile = textureLoad(caustic_active_tiles, vec2i(i32(wg_id.x & 255u), i32(wg_id.x >> 8u)), 0).x;

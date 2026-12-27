@@ -11,6 +11,7 @@ import { notifyDevToolsChange, registerDevToolsController } from "./devtools-bri
 export const DEMO_CAPTURE_BUDGET = Object.freeze({
   ...DEFAULT_RENDERER_DEVTOOLS_BUDGET,
   captureFrames: 512,
+  spansPerFrame: 4096,
   maxBytes: 512 * 1024 * 1024
 });
 

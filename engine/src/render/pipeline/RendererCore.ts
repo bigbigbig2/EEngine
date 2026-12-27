@@ -7818,6 +7818,9 @@ export class Renderer {
                 rangeCulledCasterCount: viewVisibility.preCulledCausticCasterCount,
                 thresholdCulledEmitterCount: refractivePunctualSelection.preCulledEmitterCount,
                 capTruncatedEmitterCount: 0,
+                commandId: command.id,
+                gpuVerified: !hasLightSupport,
+                gpuPendingCount: hasLightSupport ? null : 0,
                 reason: hasLightSupport
                   ? "physically illuminated refractive caustic casters culled by camera distance heuristic"
                   : "no active solar or punctual illumination for refractive casters"

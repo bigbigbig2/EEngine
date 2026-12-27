@@ -242,6 +242,8 @@ class PendingPublication extends GiGpuOwner{
 /** View-owned private actual forward receiver route. No private submit,
  * readback, opaque-history borrowing, or fixed receiver prefix. */
 export class ForwardIncident {
+ private static nextBatchId = 1;
+ private readonly batchKey = `forward:${ForwardIncident.nextBatchId++}`;
  private state:ForwardIncidentStorage|null=null;
  private pending:PendingPublication|null=null;
  private closed=false;
@@ -299,7 +301,7 @@ export class ForwardIncident {
          invalid: taskState === SECONDARY_TASK_STATE.INVALID_INPUT ? requestedUpper : 0,
          cancelledStale: taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? requestedUpper : 0
        })
-     });
+     }, this.batchKey);
      return null;
    };
    const prepared=preparePipelines(this.graphics.device);
@@ -388,57 +390,52 @@ export class ForwardIncident {
      admittedCount = 0,
      encodedWaves = 0
    ): ForwardIncidentEncoding => {
-     const requestedCount = Math.max(frame.capacity, this.observedCount);
      const isKnownZero =
        taskState === SECONDARY_TASK_STATE.COMPLETE &&
        sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO;
-     const cpuEncodedCount =
-       taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
-       taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
-       (taskState === SECONDARY_TASK_STATE.COMPLETE && !isKnownZero)
-         ? admittedCount
-         : 0;
-     const unAdmitted = Math.max(0, requestedCount - admittedCount);
-     const closure =
-       requestedCount > 0
-         ? verifySecondaryRequestClosure({
-             requested: requestedCount,
-             exactComplete:
-               taskState === SECONDARY_TASK_STATE.COMPLETE &&
-               sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
-                 ? admittedCount
-                 : 0,
-             knownZero: isKnownZero ? requestedCount : 0,
-             rrTerminated: 0,
-             qualifiedApprox: 0,
-             partial:
-               taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && admittedCount > 0
-                 ? admittedCount
-                 : 0,
-             cpuEncodedUnverified:
-               taskState === SECONDARY_TASK_STATE.CPU_ENCODED ? cpuEncodedCount : 0,
-             waitDependency:
-               taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
-                 ? (admittedCount > 0 ? unAdmitted : requestedCount)
-                 : 0,
-             waitBudget:
-               taskState === SECONDARY_TASK_STATE.WAIT_BUDGET
-                 ? requestedCount
-                 : (taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
-                     taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
-                     taskState === SECONDARY_TASK_STATE.COMPLETE) &&
-                     !isKnownZero
-                   ? unAdmitted
-                   : 0,
-             inCommandContinuation:
-               taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? admittedCount : 0,
-             queuedReplay: 0,
-             unsupported:
-               taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ? requestedCount : 0,
-             invalid: taskState === SECONDARY_TASK_STATE.INVALID_INPUT ? requestedCount : 0,
-             cancelledStale: taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? requestedCount : 0
-           })
-         : null;
+     const requestedCount = isKnownZero ? 0 : Math.max(frame.capacity, this.observedCount);
+     const clampedAdmitted = Math.min(requestedCount, Math.max(0, admittedCount));
+     const cpuEncodedCount = isKnownZero ? 0 : clampedAdmitted;
+     const unAdmitted = Math.max(0, requestedCount - clampedAdmitted);
+     const closure = verifySecondaryRequestClosure({
+       requested: requestedCount,
+       exactComplete:
+         taskState === SECONDARY_TASK_STATE.COMPLETE &&
+         sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+           ? clampedAdmitted
+           : 0,
+       knownZero: 0,
+       rrTerminated: 0,
+       qualifiedApprox: 0,
+       partial: 0,
+       cpuEncodedUnverified:
+         !isKnownZero &&
+         taskState !== SECONDARY_TASK_STATE.COMPLETE &&
+         taskState !== SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
+           ? cpuEncodedCount
+           : 0,
+       waitDependency:
+         taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY ? unAdmitted : 0,
+       waitBudget:
+         taskState === SECONDARY_TASK_STATE.WAIT_BUDGET ||
+         ((taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+           taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+           taskState === SECONDARY_TASK_STATE.COMPLETE ||
+           taskState === SECONDARY_TASK_STATE.RUNNABLE) &&
+           !isKnownZero)
+           ? unAdmitted
+           : 0,
+       inCommandContinuation:
+         taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? cpuEncodedCount : 0,
+       queuedReplay:
+         taskState === SECONDARY_TASK_STATE.QUEUED_REPLAY ? unAdmitted : 0,
+       unsupported:
+         taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ? unAdmitted : 0,
+       invalid:
+         taskState === SECONDARY_TASK_STATE.INVALID_INPUT ? unAdmitted : 0,
+       cancelledStale:
+         taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? unAdmitted : 0
+     });
      const receipt: SecondaryDomainTaskReceipt = Object.freeze({
        domain: "forward-incident",
        commandId: command.id,
@@ -446,7 +443,7 @@ export class ForwardIncident {
        sampleQualification,
        requestedCount,
        cpuEncodedCount,
-       admittedCount,
+       admittedCount: clampedAdmitted,
        gpuWorkState: isKnownZero
          ? "known-zero"
          : cpuEncodedCount > 0
@@ -460,7 +457,7 @@ export class ForwardIncident {
        reason,
        closure
      });
-     this.transport.recordDomainTaskReceipt(command, receipt);
+     this.transport.recordDomainTaskReceipt(command, receipt, this.batchKey);
      return { published, incidentEncoded, reason, taskState, sampleQualification };
    };
    if(!p||frame.command!==command||!state.valid||command.closed||frame.indirectEnabled!==input.indirectEnabled||(input.visibilityEnabled!==undefined&&frame.visibilityEnabled!==input.visibilityEnabled)){
@@ -675,6 +672,7 @@ export class ForwardIncident {
            const ok=dropped===0&&count<=frame.capacity&&w[2]===frame.width&&w[3]===frame.height&&w[4]===frame.capacity&&w[6]===frame.frameIndex&&completed===count;
            staging.unmap();
            this.transport.resolveDomainGpuQualification(command, "forward-incident", ok, {
+             batchKey: this.batchKey,
              gpuActualWorkCount: count + dropped,
              gpuCompletedCount: completed,
              gpuPendingCount: dropped + Math.max(0, count - completed),

@@ -85,17 +85,22 @@ export function createSmoothSpherePart(
   const indices: number[] = [];
   let v = 0;
   for (let i = 0; i <= stacks; i++) {
+    const isNorthPole = i === 0;
+    const isSouthPole = i === stacks;
     const phi = (i / stacks) * Math.PI;
-    const sp = Math.sin(phi);
-    const cp = Math.cos(phi);
+    const sp = isNorthPole || isSouthPole ? 0.0 : Math.sin(phi);
+    const cp = isNorthPole ? 1.0 : isSouthPole ? -1.0 : Math.cos(phi);
     for (let j = 0; j <= slices; j++) {
-      const theta = (j / slices) * Math.PI * 2;
-      const nx = sp * Math.cos(theta);
+      const wrappedJ = j === slices ? 0 : j;
+      const theta = (wrappedJ / slices) * Math.PI * 2;
+      const ct = wrappedJ === 0 ? 1.0 : Math.cos(theta);
+      const st = wrappedJ === 0 ? 0.0 : Math.sin(theta);
+      const nx = sp * ct;
       const ny = cp;
-      const nz = sp * Math.sin(theta);
-      positions[v * 3] = nx * radius;
+      const nz = sp * st;
+      positions[v * 3] = isNorthPole || isSouthPole ? 0.0 : nx * radius;
       positions[v * 3 + 1] = ny * radius;
-      positions[v * 3 + 2] = nz * radius;
+      positions[v * 3 + 2] = isNorthPole || isSouthPole ? 0.0 : nz * radius;
       normals[v * 3] = nx;
       normals[v * 3 + 1] = ny;
       normals[v * 3 + 2] = nz;
@@ -112,7 +117,12 @@ export function createSmoothSpherePart(
     for (let j = 0; j < slices; j++) {
       const a = i * stride + j;
       const b = (i + 1) * stride + j;
-      indices.push(a, a + 1, b, a + 1, b + 1, b);
+      if (i > 0) {
+        indices.push(a, a + 1, b);
+      }
+      if (i + 1 < stacks) {
+        indices.push(a + 1, b + 1, b);
+      }
     }
   }
   return transformPart(

@@ -383,7 +383,8 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  if !fgi_rgb_valid(local)||!fgi_rgb_valid(throughput){sec_seed_pending(index,17u);return;}
  if any(throughput>vec3f(0.0)){
    let etaImportance=${dielectric?"bitcast<f32>(nextMedium.header.w)/bitcast<f32>(prior.medium.header.w)":"1.0"};
-   survival=clamp(max(next.weight.r,max(next.weight.g,next.weight.b))*etaImportance,0.1,0.85);
+   let rrCap=${dielectric?"select(0.85,select(0.35,0.10,prior.state.z>=11u||(nextMedium.header.x==0u&&prior.state.z>=12u)),(nextMedium.header.x>0u&&prior.state.z>=7u)||prior.state.z>=10u)":"0.85"};
+   survival=clamp(max(next.weight.r,max(next.weight.g,next.weight.b))*etaImportance,0.1,rrCap);
    let roulette=fgi_rand(seed^0xf34789bdu);
    // Actual emitting diffuse source provides only a control variate for the
    // independent RR coin, not a substituted incoming radiance/cache.

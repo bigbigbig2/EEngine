@@ -301,8 +301,13 @@ export class GiSceneLease {
   /** Updates standalone-trace demand without rebuilding the live generation or BVH. */
   setNeedStandaloneTrace(need: boolean): void {
     this.needStandaloneTrace = need;
-    if (need && this.current !== null && this.current.query.standaloneTraceSupported && !this.current.query.standaloneTraceReady) {
-      void this.current.query.ensureStandaloneTrace().catch(() => undefined);
+    if (need && this.current !== null && this.current.query.standaloneTraceSupported) {
+      if (!this.current.query.standaloneTraceReady) {
+        void this.current.query.ensureStandaloneTrace().catch(() => undefined);
+      }
+      if (!this.current.query.solidSpawnTraceReady) {
+        void this.current.query.ensureSolidSpawnTrace().catch(() => undefined);
+      }
     }
   }
 
@@ -865,6 +870,9 @@ export class GiSceneLease {
           this.accountingOwner,
           this.needStandaloneTrace
         );
+        if (this.needStandaloneTrace && query.standaloneTraceSupported) {
+          await query.ensureSolidSpawnTrace();
+        }
       } catch (error) {
         transforms.destroy();
         if (pending.abandoned || this.pending !== pending || this.stopped) {

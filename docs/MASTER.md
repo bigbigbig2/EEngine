@@ -52,8 +52,9 @@ BASELINE 正式裁决原件见 `baseline-boundary-user-decision.json`。
 - 实测现役等价路径GPU整帧约84/154ms，距12.4ms挑战目标仍远；G准出仅证明几何/可见性产品的原C/P/X。真实材质/光源/白炉、反射/GI/介质等Transport义务仍独立，不将本次准出冒充现代AAA整机目标。
 - 最终真实准出索引：`.local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json`；先前未证索引与原件保留。实际测试渲染树隔离重建SHA完全吻合，最终默认仅启用已测路径并限定实际证明域；最终构建/治理通过，GPU锁释放、实际暂存空、未提交或推送。独立own overlay可与原冻结owner patch分开恢复。
 
-## TRANSPORT 当前进度（v1.3 CMU 重构启动，仍未准出）
+## TRANSPORT 当前进度（v1.3 CMU 闭合与 W3 集中验证，仍未准出）
 
-- 2026-12-26 用户正式批准按 [v1.3 设计书](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) §16.1.2 统一施工时序（保留原有 C/P/X、物理门槛、公共 ABI、阶段 DAG 及历史红门），废除逐切片混合链整机验收与 30 分钟强制回退，改为完整因果迁移单元（CMU）连续施工、源闭合切换后集中验收；详则已同步至 [Transport v2](core-reset/transport-replan-v2.md)。
-- 历史 Slice A/B/C/D 定位证据保留在 `.local/validation/transport-v2-A-20261226/slice-progress.json`（Slice A 2 GiB 准入、B/C/D 定向控制通过；Classroom `reflectionPending` 1,614 与 Atrium `HEAD=acdcce4f8` 实测 `medium segment invalid` 8,754 / `opticalPending` 1,587 / `glassPending` 169 为当前真实 blocker；`t-proof` 未实现、T-P1 未测）。
-- W-BOOT（`5e0250b7`）、首轮 `T-CMU1`（`91844732`）与一审修复（`5e0983ac`）已提交；本轮连续完成二审全部 8 项 Transport 源码闭合及 `t-proof`（`core-transport-product-proof`）与诊断工具迁移（内存压力预回收破除循环等待、资源组租约与实际 owner/取消/退休全生命周期闭合、CPU 编码与 GPU 实际工作/物理完成/未决/续跳严格分离、`StartupOpticalReceipt` 严拒非认证态、平移不变零盲区嵌套占据与 Jordan-Brouwer 严格嵌套预证明、未认证复杂/未决拓扑安全边界、GI 临时补洞与焦散需求裁剪同物理资格分离；L0 14 文件 99 项与 L1 6 项实机 GPU oracle 全绿），可统一进入正式物理、画质与性能验收。入口：`npm run core:status`、`npm run core:plan -- TRANSPORT`、`npm run core:check`。
+- 用户批准按 [v1.3 设计书](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) §16.1.2 与 [Transport v2](core-reset/transport-replan-v2.md) 统一 CMU 施工与集中验收（保留原 C/P/X、公共 ABI 与历史红门；旧 Slice 定位保留 `.local/validation/transport-v2-A-20261226/slice-progress.json`）。
+- 继 `5e0250b7`/`91844732`/`5e0983ac`/`e227f7ab` 后，本轮闭合三审 4 项收口（`transport-proof` 缺证拒过、拒把 CPU 编码与焦散未读回标为 GPU 完成、焦散 `caustic_indirect[3]` 未决纳入资格、预约分片 `backed` 与 `callerHeldLease` 防重复计费/越界及混合批次守恒）并完成 W3 实机复核（`.local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json`）。
+- 20 项 `TRANSPORT` GPU oracle **19 项通过**：闭合 `345` GI AO 重复乘算后 `t-ao` 全绿（`838/838` 0 违例），`t-furnace` 全绿（墙 `.9881`、球 `.9793`、粗层 `.9715`），修复 `GiLightGrid` 平行光 `castsShadow` 后 `t-refl` 门 1/2a/2d/2e/3/4a 通过（仅余 3m/9m 宽窗视差与 1-spp 镜面间接方差红）。原生中庭反射 `48,864`、玻璃 `96,312` 及 Barcelona `18,424` 均 0 未决（T1 比 `.97501`）；Classroom 运动帧 0 未决（静态余 `2`）；Lone Monk/Bistro 暴露 78 MiB GI 租约与 >4096 三角复杂介质单层边界。
+- 性能（`A0→A1` 16 波段介质输运必要成本单列）：`A1 vs B` 整帧 `.67` `175.14→157.53ms`（`−17.61ms`）、原生 `315.41→279.93ms`（`−35.48ms`），`coherent` A/A 仅 `+0.41ms` 校准；因首腿降频（`1935→360MHz`）、`.67` 动态余 `1..3` 未决、`t-refl` 残余及自然场景 `gi/localLights/sunShadow` 未闭，保持 ACTIVE。入口：`npm run core:status`、`npm run core:plan -- TRANSPORT`、`npm run core:check`。

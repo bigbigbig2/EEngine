@@ -71,6 +71,9 @@ export interface RefractiveCausticsEncodeResult {
   readonly rangeCulledCasterCount: number;
   readonly thresholdCulledEmitterCount: number;
   readonly capTruncatedEmitterCount: number;
+  readonly commandId?: number | null;
+  readonly gpuVerified: boolean;
+  readonly gpuPendingCount: number | null;
   readonly reason: string | null;
 }
 
@@ -425,6 +428,7 @@ export class RefractiveCausticsPass {
     this.activeTilesView = null;
     this.paramsBuf = null;
     this.fallbackRt2Tex = null;
+    this.lastPendingBufferValue = null;
     this.bindGroups.clear();
   }
 
@@ -468,7 +472,11 @@ export class RefractiveCausticsPass {
       this.indirectBuf = this.device.createBuffer({
         label: "RefractiveCaustics/indirect args",
         size: CAUSTIC_INDIRECT_BYTES,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+        usage:
+          GPUBufferUsage.STORAGE |
+          GPUBufferUsage.INDIRECT |
+          GPUBufferUsage.COPY_DST |
+          GPUBufferUsage.COPY_SRC
       });
       this.track(this.indirectBuf, "buffer", CAUSTIC_INDIRECT_BYTES, this.indirectBuf.label);
       this.bindGroups.clear();
@@ -606,9 +614,66 @@ export class RefractiveCausticsPass {
   }
 
   private lastEncodeResultValue: RefractiveCausticsEncodeResult | null = null;
+  private lastPendingBufferValue: Readonly<{
+    readonly buffer: GPUBuffer;
+    readonly byteOffset: number;
+    readonly commandId: number;
+  }> | null = null;
 
   get lastEncodeResult(): RefractiveCausticsEncodeResult | null {
     return this.lastEncodeResultValue;
+  }
+
+  get lastOpticalPendingBuffer(): Readonly<{
+    readonly buffer: GPUBuffer;
+    readonly byteOffset: number;
+    readonly commandId: number;
+  }> | null {
+    return this.lastPendingBufferValue;
+  }
+
+  resolveGpuQualification(
+    commandId: number,
+    gpuPendingCount: number | null,
+    failureReason?: string | null
+  ): RefractiveCausticsEncodeResult | null {
+    const cur = this.lastEncodeResultValue;
+    if (!cur || (cur.commandId !== null && cur.commandId !== undefined && cur.commandId !== commandId)) {
+      return null;
+    }
+    const validCount =
+      gpuPendingCount !== null &&
+      Number.isSafeInteger(gpuPendingCount) &&
+      gpuPendingCount >= 0;
+    const hasPendingFailure =
+      !validCount || gpuPendingCount! > 0 || Boolean(failureReason);
+    const upgradesToExact =
+      !hasPendingFailure && cur.encoded && cur.outcome === "encoded";
+    const nextQualification: RefractiveCausticsEncodeResult["qualification"] =
+      hasPendingFailure
+        ? cur.qualification === "unsupported"
+          ? "unsupported"
+          : "pending"
+        : upgradesToExact
+          ? "exact-complete"
+          : cur.qualification;
+    const nextReason = hasPendingFailure
+      ? (failureReason ??
+         (!validCount
+           ? "caustics GPU pending counter readback unavailable"
+           : "refractive caustics GPU trace left unresolved geometry, coverage, or continuation overflow"))
+      : upgradesToExact
+        ? null
+        : cur.reason;
+    const updated: RefractiveCausticsEncodeResult = Object.freeze({
+      ...cur,
+      qualification: nextQualification,
+      gpuVerified: validCount,
+      gpuPendingCount: validCount ? gpuPendingCount! : null,
+      reason: nextReason
+    });
+    this.lastEncodeResultValue = updated;
+    return updated;
   }
 
   encode(input: RefractiveCausticsEncodeInput): boolean {
@@ -616,6 +681,9 @@ export class RefractiveCausticsPass {
   }
 
   encodeDetailed(input: RefractiveCausticsEncodeInput): RefractiveCausticsEncodeResult {
+    this.lastPendingBufferValue = null;
+    const rawCommandId = (input.command as { readonly id?: number }).id;
+    const commandId = Number.isSafeInteger(rawCommandId) ? rawCommandId! : null;
     const preCulledCasters = Math.max(0, input.preCulledCasterCount ?? 0);
     const preCulledEmitters = Math.max(0, input.preCulledEmitterCount ?? 0);
     const disableDemandCulling = input.disableDemandCulling === true;
@@ -633,6 +701,7 @@ export class RefractiveCausticsPass {
         readonly capTruncatedEmitterCount?: number;
       }
     ): RefractiveCausticsEncodeResult => {
+      const syncZeroVerified = !encoded && (outcome === "no-demand" || outcome === "known-zero");
       const result = Object.freeze({
         encoded,
         outcome,
@@ -643,6 +712,9 @@ export class RefractiveCausticsPass {
         rangeCulledCasterCount: counts?.rangeCulledCasterCount ?? preCulledCasters,
         thresholdCulledEmitterCount: counts?.thresholdCulledEmitterCount ?? preCulledEmitters,
         capTruncatedEmitterCount: counts?.capTruncatedEmitterCount ?? 0,
+        commandId,
+        gpuVerified: syncZeroVerified,
+        gpuPendingCount: syncZeroVerified ? 0 : null,
         reason
       });
       this.lastEncodeResultValue = result;
@@ -1270,6 +1342,22 @@ export class RefractiveCausticsPass {
     resolvePass.dispatchWorkgroupsIndirect(indirectBuf, 0);
     resolvePass.end();
 
+    const pendingRecord = Object.freeze({
+      buffer: indirectBuf,
+      byteOffset: 12,
+      commandId: commandId ?? -1
+    });
+    this.lastPendingBufferValue = pendingRecord;
+    (
+      input.command as {
+        readonly onAborted?: { addOne(cb: () => void): void };
+      }
+    ).onAborted?.addOne(() => {
+      if (this.lastPendingBufferValue === pendingRecord) {
+        this.lastPendingBufferValue = null;
+      }
+    });
+
     if (anyHeuristicDrop) {
       return finish(
         true,
@@ -1281,7 +1369,15 @@ export class RefractiveCausticsPass {
         cullingCounts
       );
     }
-    return finish(true, "encoded", "exact-complete", casters.length, emitters.length, null, cullingCounts);
+    return finish(
+      true,
+      "encoded",
+      "pending",
+      casters.length,
+      emitters.length,
+      "caustics GPU pending counter unread",
+      cullingCounts
+    );
   }
 
   destroy(): void {

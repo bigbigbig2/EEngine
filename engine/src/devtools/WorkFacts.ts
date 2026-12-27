@@ -3,6 +3,16 @@ import type { MetricDescriptor } from "./MetricCatalog.js";
 const FACTS = [
   ["fog.cells","FogView","cell","Camera column prefix cells; complex profiles also publish incident cells"],
   ["refl.exactGeometryPending","HybridReflectionsRuntime","boolean","Exact world geometry is required but the current reflection world-query route is not encoded"],
+  ["refl.sharedTransportChunkSize","HybridReflectionsRuntime","lane","Effective lane capacity per reflection shared secondary transport chunk"],
+  ["refl.sharedTransportAllocatedChunkSize","HybridReflectionsRuntime","lane","Allocated lane capacity per reflection shared secondary transport chunk"],
+  ["refl.sharedTransportEncodedChunks","HybridReflectionsRuntime","chunk","Encoded reflection shared secondary transport chunks"],
+  ["refl.sharedTransportUnresolvedChunks","HybridReflectionsRuntime","chunk","Unresolved reflection shared secondary transport chunks"],
+  ["refl.sharedTransportColdSkippedChunks","HybridReflectionsRuntime","chunk","Cold-skipped reflection shared secondary transport chunks"],
+  ["refl.alphaGateEligible","HybridReflectionsRuntime","boolean","Reflection alpha continuation gate eligibility for the encoded frame"],
+  ["refl.alphaGateUsed","HybridReflectionsRuntime","boolean","Whether reflection alpha continuation gating was used"],
+  ["refl.alphaGateChunks","HybridReflectionsRuntime","chunk","Reflection alpha continuation chunks evaluated"],
+  ["refl.alphaResetDirectCommands","HybridReflectionsRuntime","dispatch","Direct reset commands issued for reflection alpha continuation"],
+  ["refl.alphaResetGatedCommands","HybridReflectionsRuntime","dispatch","Gated reset commands issued for reflection alpha continuation"],
   ["fog.bytes","FogView","byte","View media records, current incident and camera joint prefix bytes"],
   [
     "transparency.routes",

@@ -53,6 +53,7 @@ import { TextureFilterType } from "../../.test-dist/texture/TextureFilterType.js
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { armCaptureOverrides, clearCaptureOverrides } from "../../.test-dist/devtools/CaptureOverrides.js";
+import { authoredTexture, evaluationImageKernels, releaseFixtureTexture } from "./texture-fixture.mjs";
 
 const check = (cond, msg) => {
   if (!cond) {
@@ -123,31 +124,17 @@ function makeConstantEnv(rgb) {
   return Texture.from(img);
 }
 
-function makeCheckerTexture(size = 128, cells = 4) {
-  const sampler = Sampler2D.uint8(4, size, size);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const cx = Math.floor((x / size) * cells);
-      const cy = Math.floor((y / size) * cells);
+async function makeCheckerTexture(size = 128, cells = 4) {
+  return authoredTexture(
+    "emissive-srgb",
+    (x, y, s) => {
+      const cx = Math.floor((x / s) * cells);
+      const cy = Math.floor((y / s) * cells);
       const isRed = (cx + cy) % 2 === 0;
-      const o = (y * size + x) * 4;
-      // Linear-safe high-contrast sRGB values: red vs green
-      sampler.data[o] = isRed ? 245 : 30;
-      sampler.data[o + 1] = isRed ? 30 : 245;
-      sampler.data[o + 2] = 25;
-      sampler.data[o + 3] = 255;
-    }
-  }
-  const img = TextureImage.fromSampler2D(sampler);
-  img.color_space = 1;
-  const tex = Texture.from(img);
-  tex.label = "P1CheckerTex";
-  tex.wrapS = 1;
-  tex.wrapT = 1;
-  tex.minFilter = TextureFilterType.Linear;
-  tex.magFilter = TextureFilterType.Linear;
-  tex.mipmapFilter = TextureFilterType.Linear;
-  return tex;
+      return [isRed ? 245 : 30, isRed ? 30 : 245, 25, 255];
+    },
+    size
+  );
 }
 
 async function readRgba16f(device, tex) {
@@ -214,8 +201,9 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
   const renderer = new Renderer({
     autoExposure: false,
     fixedExposure: 1,
-    enablePhysicalEnvironment: opts.enablePhysicalEnvironment ?? false,
-    enableVsm: opts.enableVsm ?? false
+    enablePhysicalEnvironment: opts.enablePhysicalEnvironment ?? true,
+    enableVsm: opts.enableVsm ?? false,
+    imageTextureKernels: await evaluationImageKernels()
   });
   const canvas = new OffscreenCanvas(W, H);
   const context = canvas.getContext("webgpu");
@@ -353,6 +341,16 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
     }
   };
 
+  const hasActiveWorldReflPasses = (passes) =>
+    (passes.includes("Refl/actual shared transport rays") &&
+      passes.includes("Refl/shared actual outgoing")) ||
+    (passes.includes("Refl/TraceCwbvh8") &&
+      passes.includes("Refl/HitLight") &&
+      passes.includes("Refl/ShadeWorld"));
+  const hasActiveHitMaterialPasses = (passes) =>
+    passes.includes("Refl/HitLight") ||
+    passes.includes("Refl/actual shared transport rays");
+
   const waitWorldReady = async (scene, camera, _legacyMaxFrames = 140) => {
     const deadline=performance.now()+120000;
     await prepareCold(scene,deadline);
@@ -360,7 +358,11 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
     while(performance.now()<deadline){
       await submitFreshView(scene,camera,deadline);accepted++;
       const s=snapshot(scene);
-      if(s.world?.worldReady&&s.nativeHdr&&s.ownerActive&&s.ownerFence&&s.passes.includes("Refl/TraceCwbvh8")&&s.passes.includes("Refl/HitLight")&&s.passes.includes("Refl/ShadeWorld"))return accepted;
+      const r=view()?.reflection;
+      const sr=r?.lastSharedTransportReceipt??null;
+      const sharedSettled=!s.passes.includes("Refl/actual shared transport rays")||(sr!==null&&sr.encodedChunks>0&&sr.unresolvedChunks===0&&sr.coldSkippedChunks===0);
+      const prep=s.pending.preparation;
+      if(!s.bootstrap&&s.world?.worldReady&&s.nativeHdr&&s.ownerActive&&s.ownerFence&&hasActiveWorldReflPasses(s.passes)&&sharedSettled&&prep.active===0&&prep.queued===0)return accepted;
       await drainPending(scene,deadline);
     }
     throw new Error("P1 actual world/HitLight not ready: "+JSON.stringify(snapshot(scene)));
@@ -387,7 +389,7 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
       const serial = renderer.frame_count;
       await tick(scene, camera, 1);
       check(renderer.frame_count === serial + 1, "Rank replay did not submit exactly one frame");
-      check(lastReflPasses.includes("Refl/HitLight"), "Rank replay skipped production hit materials");
+      check(hasActiveHitMaterialPasses(lastReflPasses), "Rank replay skipped production hit materials");
       await data.mapAsync(GPUMapMode.READ);
       return new Uint32Array(data.getMappedRange().slice(0));
     } finally {
@@ -509,7 +511,7 @@ export async function runR301WeakLightGpuOracle() {
     // preserve the existing physical fixture and never infer readiness from
     // the legacy helper's return of maxFrames.
     const started=performance.now(),startCount=h.renderer.frame_count,deferrals={};let calls=0;
-    const ready=()=>{const route=h.getRoute(),passes=h.getPasses(),world=h.renderer.globalIlluminationEvidence(scene);return world?.worldReady&&route?.shadow&&route.materials&&route.cwbvhSelected&&passes.includes("Refl/HitLight");};
+    const ready=()=>{const route=h.getRoute(),passes=h.getPasses(),world=h.renderer.globalIlluminationEvidence(scene);return world?.worldReady&&route?.shadow&&route.materials&&(route.cwbvhSelected||passes.includes("Refl/actual shared transport rays"))&&((passes.includes("Refl/actual shared transport rays")&&passes.includes("Refl/shared actual outgoing"))||passes.includes("Refl/HitLight"));};
     while(!ready()&&performance.now()-started<90000){
       const before=h.renderer.frame_count;h.renderer.render(scene,camera);await h.device.queue.onSubmittedWorkDone();calls++;
       const why=h.renderer._lastFrameDeferral??"unknown";deferrals[why]=(deferrals[why]??0)+1;
@@ -520,7 +522,7 @@ export async function runR301WeakLightGpuOracle() {
     check(ready(),label+": missing actual HitLight route "+JSON.stringify(prepared));
     await h.tick(scene,camera,6);
     const settled=prepared.submitted,route=h.getRoute(),passes=h.getPasses();
-    check(passes.includes("Refl/HitLight")&&route?.shadow&&route.materials,label+": actual HitLight route lost after ready "+JSON.stringify({prepared,route,passes}));
+    check(((passes.includes("Refl/actual shared transport rays")&&passes.includes("Refl/shared actual outgoing"))||passes.includes("Refl/HitLight"))&&route?.shadow&&route.materials,label+": actual HitLight route lost after ready "+JSON.stringify({prepared,route,passes}));
     const roi=roiStatsRgb709(await h.getHdr(),.47,.53,.46,.54);
     const receipt={label,settled,prepared,route,passes,luma:luma709(roi.mean),rgb:roi.mean,count:roi.count};physicalReceipts.push(receipt);return receipt;
   };
@@ -558,7 +560,14 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
   const H = 192;
   const harness = await createOracleHarness(W, H, { enableVsm: false });
   const scenes = [];
+  const fixtureTextures = [];
   const results = [];
+  const gateFailures = [];
+  const recordGate = (cond, msg) => {
+    if (!cond) {
+      gateFailures.push(msg);
+    }
+  };
 
   try {
     // =========================================================================
@@ -569,6 +578,8 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       scenes.push(scene);
       scene.lights.environment = makeConstantEnv([0, 0, 0]);
       scene.physical_environment.setSource("authored");
+      scene.physical_environment.setSolarEnabled(false);
+      scene.physical_environment.setSkyLuminanceScale(0);
 
       const camera = new PerspectiveCamera({ fovDegrees: 45, aspect: W / H, near: 0.1, far: 100 });
       camera.position.set(0, 0, 3.0);
@@ -594,7 +605,9 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       checkerMat.diffuse_color.set(0, 0, 0, 1);
       checkerMat.roughness_factor = 0.9;
       checkerMat.emissive_factor.set(4.0, 4.0, 4.0);
-      checkerMat.texture_emissive = makeCheckerTexture(128, 4);
+      const checkerTex = await makeCheckerTexture(128, 4);
+      fixtureTextures.push(checkerTex);
+      checkerMat.texture_emissive = checkerTex;
       const checkerQuad = Mesh.from(new BoxGeometry(2.6, 2.2, 0.2), checkerMat);
       checkerQuad.position.set(-2.1, 1.5, 6.1);
       checkerQuad.updateMatrices();
@@ -637,8 +650,9 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       scene.add(dynBox);
 
       await harness.waitWorldReady(scene, camera, 140);
-      // Move dynamic box across 8 frames to guarantee non-identity motion matrix & exact HitLight tracking
-      await harness.tick(scene, camera, 8, (i) => {
+      // Allow VT feedback/upload + temporal buffer to settle on offscreen emissive checkerboard,
+      // then move dynamic box across 16 frames to guarantee non-identity motion matrix & exact tracking
+      await harness.tick(scene, camera, 16, (i) => {
         dynBox.position.set(2.1 + (i % 2 === 0 ? 0.04 : -0.04), -1.5, 6.1);
         dynBox.updateMatrices();
       });
@@ -646,8 +660,12 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       const hdr = await harness.getHdr();
       const passes = harness.getPasses();
       check(
-        passes.includes("Refl/TraceCwbvh8") && passes.includes("Refl/HitLight") && passes.includes("Refl/ShadeWorld"),
-        `Gate 1 expected active HitLight passes, got: ${passes.join(", ")}; ${JSON.stringify(harness.getRoute())}`
+        (passes.includes("Refl/actual shared transport rays") &&
+          passes.includes("Refl/shared actual outgoing")) ||
+          (passes.includes("Refl/TraceCwbvh8") &&
+            passes.includes("Refl/HitLight") &&
+            passes.includes("Refl/ShadeWorld")),
+        `Gate 1 expected active world reflection transport passes, got: ${passes.join(", ")}; ${JSON.stringify(harness.getRoute())}`
       );
 
       if (materialOnly) {
@@ -718,26 +736,38 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
             checkerGreens.push(rgb[1] / Math.max(rgb[0], 0.05));
           }
         } else if (expectKind === "blueSphere") {
-          if (!(rgb[2] > 2.5 && rgb[2] > rgb[0] * 5.0)) wrongHits++;
+          if (!(rgb[2] > 2.5 && rgb[2] > rgb[0] * 5.0)) {
+            wrongHits++;
+            checkerFailures.push({ expectKind, qx, qy, x: Math.round(px), y: Math.round(py), rgb });
+          }
         } else if (expectKind === "yellowNegBox") {
-          if (!(rgb[0] > 2.5 && rgb[1] > 2.0 && rgb[0] > rgb[2] * 5.0)) wrongHits++;
+          if (!(rgb[0] > 2.5 && rgb[1] > 2.0 && rgb[0] > rgb[2] * 5.0)) {
+            wrongHits++;
+            checkerFailures.push({ expectKind, qx, qy, x: Math.round(px), y: Math.round(py), rgb });
+          }
         } else if (expectKind === "magentaDynBox") {
-          if (!(rgb[0] > 2.5 && rgb[2] > 2.5 && rgb[0] > rgb[1] * 5.0)) wrongHits++;
+          if (!(rgb[0] > 2.5 && rgb[2] > 2.5 && rgb[0] > rgb[1] * 5.0)) {
+            wrongHits++;
+            checkerFailures.push({ expectKind, qx, qy, x: Math.round(px), y: Math.round(py), rgb });
+          }
         } else if (expectKind === "blackGap") {
-          if (luma709(rgb) > 0.05) wrongHits++;
+          if (luma709(rgb) > 0.05) {
+            wrongHits++;
+            checkerFailures.push({ expectKind, qx, qy, x: Math.round(px), y: Math.round(py), rgb });
+          }
         }
       }
 
-      check(
+      recordGate(
         wrongHits === 0,
         `Gate 1 failed: ${wrongHits}/${testedPts} deterministic rays hit wrong primitive/material (checkerReds=${checkerReds.length}, checkerGreens=${checkerGreens.length}); ${JSON.stringify(checkerFailures)}`
       );
-      check(
+      recordGate(
         checkerReds.length === 8 && checkerGreens.length === 8,
         `Gate 1 checkerboard UV mismatch: expected 8 red + 8 green cells, got ${checkerReds.length} red + ${checkerGreens.length} green`
       );
       const minCheckerContrast = Math.min(...checkerReds, ...checkerGreens);
-      check(minCheckerContrast > 4.0, `Gate 1 checkerboard edge contrast too blurry: ${minCheckerContrast.toFixed(2)}`);
+      recordGate(minCheckerContrast > 4.0, `Gate 1 checkerboard edge contrast too blurry: ${minCheckerContrast.toFixed(2)}`);
       results.push({
         gate: "deterministic-ray-zero-wrong-primitive",
         testedRays: testedPts,
@@ -753,8 +783,10 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
     {
       const scene = new Scene();
       scenes.push(scene);
-      scene.environment = makeConstantEnv([0, 0, 0]);
-      scene.environmentIntensity = 0;
+      scene.lights.environment = makeConstantEnv([0, 0, 0]);
+      scene.physical_environment.setSource("authored");
+      scene.physical_environment.setSolarEnabled(false);
+      scene.physical_environment.setSkyLuminanceScale(0);
 
       // Exact symmetry:
       // - Mirror at z = 0 facing +Z (F0 = 1.0, r = 0.002)
@@ -779,7 +811,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       sun.intensity = 4.0;
       sun.casts_shadow = true;
       sun.position.set(0, 3.5, -3.5);
-      sun.lookAt(0, 0, 6.0);
+      sun.lookAt({ x: 0, y: 0, z: 6.0 });
       sun.updateMatrices();
       scene.add(sun);
 
@@ -800,38 +832,51 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       targetPanel.updateMatrices();
       scene.add(targetPanel);
 
-      const camera = new PerspectiveCamera(45, W / H, 0.1, 100);
+      const camera = new PerspectiveCamera({ fovDegrees: 45, aspect: W / H, near: 0.1, far: 100 });
       camera.position.set(0, 0, 3.0);
 
       // Measure a single material condition in BOTH primary (+Z) and secondary (-Z via mirror) views
       const measurePair = async (label, configureMat) => {
         configureMat(targetMat);
         // Primary: camera looks directly at target (0, 0, 6)
-        camera.lookAt(0, 0, 6.0);
-        camera.updateMatrices();
+        camera.lookAt({ x: 0, y: 0, z: 6.0 });
+        camera.update();
         await harness.tick(scene, camera, 6);
         const priHdr = await harness.getHdr();
         const pri = roiStatsRgb709(priHdr, 0.44, 0.56, 0.44, 0.56).mean;
+        const priCenter = roiStatsRgb709(priHdr, 0.49, 0.51, 0.49, 0.51).mean;
 
         // Secondary: camera looks at mirror (0, 0, 0) reflecting target at (0, 0, 6)
-        camera.lookAt(0, 0, 0.0);
-        camera.updateMatrices();
+        camera.lookAt({ x: 0, y: 0, z: 0.0 });
+        camera.update();
         await harness.waitWorldReady(scene, camera, 100);
         await harness.tick(scene, camera, 12);
         const secHdr = await harness.getHdr();
         const sec = roiStatsRgb709(secHdr, 0.44, 0.56, 0.44, 0.56).mean;
+        const secCenter = roiStatsRgb709(secHdr, 0.49, 0.51, 0.49, 0.51).mean;
 
         const priL = luma709(pri);
         const secL = luma709(sec);
         const relErr = Math.abs(secL - priL) / Math.max(priL, 0.05);
-        return { label, pri: pri.map((v) => +v.toFixed(3)), sec: sec.map((v) => +v.toFixed(3)), relErr: +relErr.toFixed(4) };
+        const priCenterL = luma709(priCenter);
+        const secCenterL = luma709(secCenter);
+        const centerRelErr = Math.abs(secCenterL - priCenterL) / Math.max(priCenterL, 0.05);
+        return {
+          label,
+          pri: pri.map((v) => +v.toFixed(3)),
+          sec: sec.map((v) => +v.toFixed(3)),
+          relErr: +relErr.toFixed(4),
+          priCenter: priCenter.map((v) => +v.toFixed(3)),
+          secCenter: secCenter.map((v) => +v.toFixed(3)),
+          centerRelErr: +centerRelErr.toFixed(4)
+        };
       };
 
       const parityCases = [];
       // 2a: Matte diffuse plaster (Sun + Point direct)
       parityCases.push(
         await measurePair("matte-diffuse", (m) => {
-          m.base_color_factor.set(0.75, 0.30, 0.18, 1);
+          m.diffuse_color.set(0.75, 0.30, 0.18, 1);
           m.metallic_factor = 0.0;
           m.roughness_factor = 0.90;
           m.clearcoat_factor = 0.0;
@@ -841,7 +886,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       // 2b: Glossy brushed gold metal (m = 1.0, r = 0.30, strong GGX specular highlight!)
       parityCases.push(
         await measurePair("glossy-gold-metal", (m) => {
-          m.base_color_factor.set(1.0, 0.77, 0.34, 1);
+          m.diffuse_color.set(1.0, 0.77, 0.34, 1);
           m.metallic_factor = 1.0;
           m.roughness_factor = 0.30;
           m.clearcoat_factor = 0.0;
@@ -851,7 +896,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       // 2c: Dual-lobe OpenPBR clearcoat (carPaint: base r = 0.42, m = 0.55 + sharp coat r = 0.03)
       parityCases.push(
         await measurePair("dual-lobe-clearcoat", (m) => {
-          m.base_color_factor.set(0.55, 0.03, 0.03, 1);
+          m.diffuse_color.set(0.55, 0.03, 0.03, 1);
           m.metallic_factor = 0.55;
           m.roughness_factor = 0.42;
           m.clearcoat_factor = 1.0;
@@ -862,7 +907,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       // 2d: Unclamped linear HDR emissive ([12, 6, 2] >> 3.5 legacy SHaRC crush!)
       parityCases.push(
         await measurePair("unclamped-hdr-emissive", (m) => {
-          m.base_color_factor.set(0.0, 0.0, 0.0, 1);
+          m.diffuse_color.set(0.0, 0.0, 0.0, 1);
           m.metallic_factor = 0.0;
           m.roughness_factor = 0.9;
           m.clearcoat_factor = 0.0;
@@ -871,20 +916,20 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       );
 
       for (const c of parityCases) {
-        check(
+        recordGate(
           c.relErr <= 0.15,
-          `Gate 2 primary/secondary lobe mismatch on ${c.label}: primary=${JSON.stringify(c.pri)} secondary=${JSON.stringify(c.sec)} relErr=${c.relErr}`
+          `Gate 2 primary/secondary lobe mismatch on ${c.label}: primary=${JSON.stringify(c.pri)} secondary=${JSON.stringify(c.sec)} relErr=${c.relErr} (centerRelErr=${c.centerRelErr})`
         );
       }
       const emitCase = parityCases.find((c) => c.label === "unclamped-hdr-emissive");
-      check(
+      recordGate(
         emitCase.sec[0] > 10.5 && emitCase.sec[1] > 5.0,
         `Gate 2 HDR emissive crushed below unclamped linear [12,6,2]: got ${JSON.stringify(emitCase.sec)}`
       );
 
       // 2e: Off-screen CWBVH-8 Sun Shadow accuracy inside reflection
       pt.intensity = 0;
-      targetMat.base_color_factor.set(0.8, 0.8, 0.8, 1);
+      targetMat.diffuse_color.set(0.8, 0.8, 0.8, 1);
       targetMat.metallic_factor = 0.0;
       targetMat.roughness_factor = 0.9;
       targetMat.clearcoat_factor = 0.0;
@@ -896,8 +941,8 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       blocker.updateMatrices();
       scene.add(blocker);
 
-      camera.lookAt(0, 0, 0.0);
-      camera.updateMatrices();
+      camera.lookAt({ x: 0, y: 0, z: 0.0 });
+      camera.update();
       await harness.waitWorldReady(scene, camera, 100);
       await harness.tick(scene, camera, 16);
       const shadHdr = await harness.getHdr();
@@ -906,7 +951,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       const shadL = luma709(roiStatsRgb709(shadHdr, 0.34, 0.40, 0.46, 0.54).mean);
       const litL = luma709(roiStatsRgb709(shadHdr, 0.60, 0.66, 0.46, 0.54).mean);
       const shadowRatio = shadL / Math.max(litL, 1e-4);
-      check(
+      recordGate(
         litL > 0.5 && shadowRatio < 0.12,
         `Gate 2e CWBVH-8 reflection shadow failed: lit=${litL.toFixed(3)}, shadowed=${shadL.toFixed(3)}, ratio=${shadowRatio.toFixed(3)}`
       );
@@ -924,8 +969,10 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
     {
       const scene = new Scene();
       scenes.push(scene);
-      scene.environment = makeConstantEnv([0, 0, 0]);
-      scene.environmentIntensity = 0;
+      scene.lights.environment = makeConstantEnv([0, 0, 0]);
+      scene.physical_environment.setSource("authored");
+      scene.physical_environment.setSolarEnabled(false);
+      scene.physical_environment.setSkyLuminanceScale(0);
 
       // Completely sealed black room (6 walls, 0 lights, 0 sun, 0 env)
       const black = makeBlackMat();
@@ -949,7 +996,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
 
       // High-albedo diffuse DYNAMIC moving object directly reflected in the mirror (is_dyn == 1)
       const dynDiffMat = new StandardMaterial();
-      dynDiffMat.base_color_factor.set(0.9, 0.9, 0.9, 1.0);
+      dynDiffMat.diffuse_color.set(0.9, 0.9, 0.9, 1.0);
       dynDiffMat.metallic_factor = 0.0;
       dynDiffMat.roughness_factor = 0.85;
       const dynObj = Mesh.from(new BoxGeometry(3.2, 2.4, 0.4), dynDiffMat);
@@ -957,10 +1004,10 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       dynObj.updateMatrices();
       scene.add(dynObj);
 
-      const camera = new PerspectiveCamera(45, W / H, 0.1, 100);
+      const camera = new PerspectiveCamera({ fovDegrees: 45, aspect: W / H, near: 0.1, far: 100 });
       camera.position.set(0, 0, 3.0);
-      camera.lookAt(0, 0, 0);
-      camera.updateMatrices();
+      camera.lookAt({ x: 0, y: 0, z: 0 });
+      camera.update();
 
       await harness.waitWorldReady(scene, camera, 100);
       await harness.tick(scene, camera, 20, (i) => {
@@ -970,7 +1017,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
 
       const hdr = await harness.getHdr();
       const darkStats = roiStatsRgb709(hdr, 0.25, 0.75, 0.25, 0.75);
-      check(
+      recordGate(
         darkStats.maxAbs <= 1e-4,
         `Gate 3 dark-room dynamic hit leaked non-zero radiance: maxAbs=${darkStats.maxAbs.toExponential(3)}, mean=${JSON.stringify(darkStats.mean)}`
       );
@@ -988,8 +1035,10 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
     {
       const scene = new Scene();
       scenes.push(scene);
-      scene.environment = makeConstantEnv([0, 0, 0]);
-      scene.environmentIntensity = 0;
+      scene.lights.environment = makeConstantEnv([0, 0, 0]);
+      scene.physical_environment.setSource("authored");
+      scene.physical_environment.setSolarEnabled(false);
+      scene.physical_environment.setSkyLuminanceScale(0);
 
       // Mirror at z = 0 facing +Z
       const mirror = Mesh.from(new BoxGeometry(10, 8, 0.2), makeMirrorMat());
@@ -1001,7 +1050,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       // Uniform matte white off-screen wall at z = 6.0 facing -Z, lit ONLY indirectly by a bright
       // emissive floor/ceiling bounce panel (0 direct light on z = 6.0 wall!) so SHaRC E_ind drives it.
       const plaster = new StandardMaterial();
-      plaster.base_color_factor.set(0.78, 0.77, 0.74, 1.0);
+      plaster.diffuse_color.set(0.78, 0.77, 0.74, 1.0);
       plaster.roughness_factor = 0.90;
       const offWall = Mesh.from(new BoxGeometry(14, 10, 0.3), plaster);
       offWall.position.set(0, 0, 6.15);
@@ -1010,7 +1059,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
 
       // Broad warm emissive bounce floor at y = -2.4 facing +Y illuminating offWall smoothly via GI bounce
       const emitterMat = new StandardMaterial();
-      emitterMat.base_color_factor.set(0.2, 0.2, 0.2, 1);
+      emitterMat.diffuse_color.set(0.2, 0.2, 0.2, 1);
       emitterMat.roughness_factor = 0.9;
       emitterMat.emissive_factor.set(6.0, 5.4, 4.5);
       const bounceFloor = Mesh.from(new BoxGeometry(12, 0.2, 6), emitterMat);
@@ -1020,7 +1069,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
 
       // High-frequency 3-bar emissive window-frame grill mounted on upper offWall (y in [0.7, 1.7], z = 5.96)
       const winMat = new StandardMaterial();
-      winMat.base_color_factor.set(0, 0, 0, 1);
+      winMat.diffuse_color.set(0, 0, 0, 1);
       winMat.emissive_factor.set(3.5, 4.5, 6.0);
       const mullionMat = makeBlackMat();
       for (const wx of [-1.4, 0.0, 1.4]) {
@@ -1036,10 +1085,10 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
         scene.add(mullion);
       }
 
-      const camera = new PerspectiveCamera(45, W / H, 0.1, 100);
+      const camera = new PerspectiveCamera({ fovDegrees: 45, aspect: W / H, near: 0.1, far: 100 });
       camera.position.set(0, 0, 3.0);
-      camera.lookAt(0, 0, 0);
-      camera.updateMatrices();
+      camera.lookAt({ x: 0, y: 0, z: 0 });
+      camera.update();
 
       await harness.waitWorldReady(scene, camera, 140);
       // Settle SHaRC indirect bounce on the off-screen wall
@@ -1062,7 +1111,7 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       const minPeak = Math.min(...panePeaks);
       const maxValley = Math.max(...mullionValleys);
       const contourContrast = minPeak / Math.max(maxValley, 0.01);
-      check(
+      recordGate(
         minPeak > 2.5 && contourContrast > 8.0,
         `Gate 4a window-frame contour unresolved: peaks=${panePeaks.map((v) => v.toFixed(2))}, valleys=${mullionValleys.map((v) => v.toFixed(3))}, contrast=${contourContrast.toFixed(2)}`
       );
@@ -1107,11 +1156,11 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
       const sorted = Array.from(lumas).sort((a, b) => a - b);
       const p05 = sorted[Math.floor(sorted.length * 0.05)];
       const p50 = sorted[Math.floor(sorted.length * 0.50)];
-      check(
+      recordGate(
         mean > 0.08,
         `Gate 4b off-screen indirectly lit wall stayed dark (SHaRC indirect missing): mean=${mean.toFixed(4)}`
       );
-      check(
+      recordGate(
         relRipple < 0.12 && p05 / Math.max(p50, 1e-4) > 0.55,
         `Gate 4b visible SHaRC grid/holes detected: mean=${mean.toFixed(4)}, relRipple=${relRipple.toFixed(4)}, p05/p50=${(p05 / Math.max(p50, 1e-4)).toFixed(3)}`
       );
@@ -1128,8 +1177,17 @@ export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) 
     }
 
     check(harness.errors.length === 0, `WebGPU validation errors: ${harness.errors.join("; ")}`);
+    check(
+      gateFailures.length === 0,
+      `${gateFailures.join(" || ")} :: results=${JSON.stringify(results)}`
+    );
     return { passed: true, checks: results.length, results };
   } finally {
+    for (const tex of fixtureTextures) {
+      try {
+        releaseFixtureTexture(tex);
+      } catch {}
+    }
     await harness.dispose(scenes);
   }
 }

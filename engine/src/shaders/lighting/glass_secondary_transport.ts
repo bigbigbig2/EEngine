@@ -1,5 +1,6 @@
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { GI_SECONDARY_MATERIAL_WGSL } from "../gi/gi_scene_material.js";
+import { AUTHORED_SPECULAR_NORMAL_WGSL } from "../authored_height_bump.js";
 import { RESIDENT_CLUSTER_WGSL } from "../../gpu/ResidentClusterAbi.js";
 import { GPU_INSTANCE_FLAGS,GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../../gpu/ViewGeometryAbi.js";
@@ -88,12 +89,13 @@ export const GLASS_SECONDARY_SEED=PARAMS+GI_SCENE_RAY_WGSL+/* wgsl */`
  if !(dist>=nearDist&&dist<1.0e20){return;}
  let dx=glass_world(center+vec2f(1,0),z)-point;let dy=glass_world(center+vec2f(0,1),z)-point;
  let cone=max(length(dx),length(dy))/max(dist,1.0e-5);
- let tError=max(1.0e-5,dist*0.0000152587890625);
- rays[i]=GiSceneRay(vec4f(origin,max(0.0,nearDist-tError)),vec4f(direction,dist+tError),vec4u(4u,11u,bitcast<u32>(cone),0u));
+ let tError=max(5.0e-5,dist*0.00018310546875);
+ let tNearWindow=max(5.0e-4,max(tError*2.0,dist*0.0005));
+ rays[i]=GiSceneRay(vec4f(origin,max(0.0,max(nearDist-tError,dist-tNearWindow))),vec4f(direction,dist+tError),vec4u(4u,11u,bitcast<u32>(cone),0u));
  origins[i]=vec4f(origin,1);
 }
 `;
-export const GLASS_SECONDARY_QUALIFY=PARAMS+GI_SCENE_RAY_WGSL+GI_SECONDARY_MATERIAL_WGSL+RESIDENT_CLUSTER_WGSL+VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+/* wgsl */`
+export const GLASS_SECONDARY_QUALIFY=PARAMS+GI_SCENE_RAY_WGSL+GI_SECONDARY_MATERIAL_WGSL+AUTHORED_SPECULAR_NORMAL_WGSL+RESIDENT_CLUSTER_WGSL+VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+/* wgsl */`
 @group(0) @binding(1) var depth:texture_depth_2d;
 @group(0) @binding(2) var<storage,read> tiles:array<u32>;
 @group(0) @binding(3) var<uniform> args:vec4u;
@@ -153,10 +155,13 @@ export const GLASS_SECONDARY_QUALIFY=PARAMS+GI_SCENE_RAY_WGSL+GI_SECONDARY_MATER
   hits[i].work=vec4u(pair,expected,0x474c0000u|((hit.identity.x&255u)<<8u)|why);
   hits[i].identity.x=2u;exact[i].energy.w=0.0;return;
  }
- let facing=normalize(hit.attributes.geometric.xyz);var mapped=glass_decode_oct(g.x);
+ let facing=normalize(hit.attributes.geometric.xyz);
+ let wi=-rays[i].directionFar.xyz;
+ var mapped=glass_decode_oct(g.x);
  if dot(mapped,facing)<0.0{mapped=-mapped;}
- if dot(mapped,-rays[i].directionFar.xyz)<=0.0{
-  hits[i].work=vec4u(g.zw,bitcast<u32>(dot(mapped,-rays[i].directionFar.xyz)),0x474c010fu);
+ if dot(facing,wi)>0.0{mapped=ee_authored_valid_specular_normal(facing,wi,mapped);}
+ if dot(mapped,wi)<=0.0{
+  hits[i].work=vec4u(g.zw,bitcast<u32>(dot(mapped,wi)),0x474c010fu);
   hits[i].identity.x=2u;exact[i].energy.w=0.0;return;
  }
  exact[i].normal=vec4f(mapped,m.normal.w);
@@ -199,25 +204,46 @@ export const GLASS_SECONDARY_SEAM_MARK=PARAMS+GI_SCENE_RAY_WGSL+RESIDENT_CLUSTER
 @group(0) @binding(9) var<storage,read> source_instances:array<EEngineInstanceRecord>;
 @group(0) @binding(10) var<storage,read_write> seam_map:array<u32>;
 @group(0) @binding(11) var<storage,read_write> seam_args:array<atomic<u32>>;
-@group(0) @binding(12) var<storage,read_write> seam_pixels:array<u32>;
+@group(0) @binding(12) var<storage,read_write> seam_pixels:array<vec4u>;
 `+PIXEL+/* wgsl */`
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=args.w||i>=arrayLength(&hits)||i>=arrayLength(&rays)||i>=0x01000000u{return;}
- let p=glass_pixel(i);if any(p>=cfg.dims.xy){return;}
+ let p=glass_pixel(i);if any(p>=cfg.dims.xy)||any(p>=vec2u(65536u)){return;}
  let z=textureLoad(depth,vec2i(p),0);if !(z>0.0&&z<=1.0){return;}
  let g=textureLoad(gbuf,vec2i(p),0);let key=view_geometry_key_decode(g.zw);let hit=hits[i];
- // Replay must not bypass actual MASK coverage. Current refractive source
- // is non-alpha-tested; an unrelated MASK disagreement remains pending.
- if !key.valid||hit.identity.x!=1u||(hit.identity.w&${GPU_INSTANCE_FLAGS.AlphaTested}u)!=0u{return;}
+ if !key.valid{return;}
  if key.instance_slot>=arrayLength(&ordinals)||key.instance_slot>=arrayLength(&source_instances)||key.descriptor_slot>=descriptors[0]{return;}
- let off=descriptors[2]+key.descriptor_slot*COLD_CLUSTER_META_WORDS;if off+3u>=arrayLength(&descriptors){return;}
- let desc=cold_cluster_meta_read(&descriptors,key.descriptor_slot);let source=source_instances[key.instance_slot];
- if desc.generation==0u||hit.identity.y!=ordinals[key.instance_slot]||hit.geometry.x!=cold_cluster_product(desc)||hit.geometry.x!=eengine_instance_product_table_slot(source)||hit.geometry.y!=eengine_instance_geometry_generation(source)||hit.geometry.w!=desc.cluster_id{return;}
- let point=rays[i].originNear.xyz+rays[i].directionFar.xyz*hit.surface.x;let clip=cfg.vp*vec4f(point,1);let zz=clip.z/clip.w;
- let a=bitcast<u32>(z);let b=bitcast<u32>(zz);let oldDepthQualified=zz>0.0&&zz<=1.0&&max(a,b)-min(a,b)<=32u;let samePrimitive=key.primitive==(bitcast<u32>(hit.uvUnknown.w)&127u);
- if samePrimitive==oldDepthQualified{return;}
- if any(p>=vec2u(65536u)){return;}
- let slot=atomicAdd(&seam_args[3],1u);if slot>=arrayLength(&seam_map)||slot>=arrayLength(&seam_pixels){return;}
- seam_map[slot]=i|(key.primitive<<24u);seam_pixels[slot]=p.x|(p.y<<16u);atomicMax(&seam_args[0],(slot+64u)/64u);
+ let off=descriptors[2]+key.descriptor_slot*COLD_CLUSTER_META_WORDS;
+ let hotOff=key.descriptor_slot*HOT_RASTER_CLUSTER_WORDS;
+ if off+3u>=arrayLength(&descriptors)||hotOff+7u>=arrayLength(&descriptors){return;}
+ let desc=cold_cluster_meta_read(&descriptors,key.descriptor_slot);
+ let hot=hot_raster_cluster_read(&descriptors,key.descriptor_slot);
+ let source=source_instances[key.instance_slot];
+ let wantedOrdinal=ordinals[key.instance_slot];
+ let wantedProduct=cold_cluster_product(desc);
+ let wantedGen=eengine_instance_geometry_generation(source);
+ // Replay must not bypass actual MASK coverage or any closer opaque world hit.
+ if desc.generation==0u||wantedProduct!=eengine_instance_product_table_slot(source)||
+    (source.flags&${GPU_INSTANCE_FLAGS.Active}u)==0u||
+    (source.flags&${GPU_INSTANCE_FLAGS.Transparent}u)==0u||
+    (source.flags&(${GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.GeometryPending}u))!=0u{return;}
+ let pureSilhouetteMiss=
+  hit.identity.x==0u||
+  (hit.identity.x==2u&&(hit.work.w&0xffu)==1u&&hit.surface.x>=rays[i].directionFar.w);
+ if !pureSilhouetteMiss{
+  if hit.identity.x!=1u||(hit.identity.w&${GPU_INSTANCE_FLAGS.AlphaTested}u)!=0u||
+     hit.identity.y!=wantedOrdinal||hit.geometry.x!=wantedProduct||hit.geometry.y!=wantedGen{return;}
+  let point=rays[i].originNear.xyz+rays[i].directionFar.xyz*hit.surface.x;let clip=cfg.vp*vec4f(point,1);let zz=clip.z/clip.w;
+  let a=bitcast<u32>(z);let b=bitcast<u32>(zz);let oldDepthQualified=zz>0.0&&zz<=1.0&&max(a,b)-min(a,b)<=32u;
+  let samePrimitive=hit.geometry.w==desc.cluster_id&&key.primitive==(bitcast<u32>(hit.uvUnknown.w)&127u);
+  if samePrimitive&&oldDepthQualified{return;}
+ }else if (source.flags&${GPU_INSTANCE_FLAGS.WindAnimated}u)!=0u||hot.tri_word>=0x40000000u{
+  return;
+ }
+ let slot=atomicAdd(&seam_args[3],1u);if slot>=arrayLength(&seam_map)||slot*2u+1u>=arrayLength(&seam_pixels){return;}
+ seam_map[slot]=i|(key.primitive<<24u);
+ seam_pixels[slot*2u]=vec4u(p.x|(p.y<<16u),desc.cluster_id,wantedOrdinal,(hot.tri_word&0x3fffffffu)|(hot_raster_bank(hot)<<30u));
+ seam_pixels[slot*2u+1u]=vec4u(wantedProduct,wantedGen,source.material_handle,source.flags);
+ atomicMax(&seam_args[0],(slot+64u)/64u);
 }
 `;

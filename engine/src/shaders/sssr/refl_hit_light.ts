@@ -214,9 +214,12 @@ fn opaque_spawn_outside_solid_bounds(
 const REFL_SPAWN_UNQUALIFIED: u32 = 0u;
 const REFL_SPAWN_EXACT_LEAF: u32 = 1u;
 const REFL_SPAWN_COARSE_OPAQUE: u32 = 2u;
+const GI_RAY_SPAWN_SELF_FLOOR_SENTINEL: u32 = 0x07ffffffu;
 
 struct ReflSpawnClassification {
   kind: u32,
+  ordinal: u32,
+  alphaTested: bool,
   rules: vec4u,
 }
 
@@ -227,11 +230,11 @@ fn classify_reflection_spawn(pixel: vec2u) -> ReflSpawnClassification {
     key.instance_slot >= arrayLength(&source_instances) ||
     key.instance_slot >= arrayLength(&ordinals)
   ) {
-    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, 0u, false, vec4u(0u));
   }
   let ordinal = ordinals[key.instance_slot];
   if (ordinal >= 0x0fffffffu) {
-    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, 0u, false, vec4u(0u));
   }
   let instance = source_instances[key.instance_slot];
   let disqualifiedFlags = ${
@@ -242,13 +245,14 @@ fn classify_reflection_spawn(pixel: vec2u) -> ReflSpawnClassification {
     GPU_INSTANCE_FLAGS.ForceImpostor
   }u;
   if (!eengine_instance_active(instance) || (instance.flags & disqualifiedFlags) != 0u) {
-    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, 0u, false, vec4u(0u));
   }
+  let alphaTested = (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
   if (!eengine_instance_virtual_geometry(instance)) {
-    return ReflSpawnClassification(REFL_SPAWN_COARSE_OPAQUE, vec4u(0u));
+    return ReflSpawnClassification(REFL_SPAWN_COARSE_OPAQUE, ordinal, alphaTested, vec4u(0u));
   }
   if (arrayLength(&descriptors) < 4u || key.descriptor_slot >= descriptors[0]) {
-    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, 0u, false, vec4u(0u));
   }
   let cullAt = descriptors[1] + key.descriptor_slot * HOT_CULL_CLUSTER_WORDS;
   let metaAt = descriptors[2] + key.descriptor_slot * COLD_CLUSTER_META_WORDS;
@@ -257,7 +261,7 @@ fn classify_reflection_spawn(pixel: vec2u) -> ReflSpawnClassification {
     metaAt + 3u >= arrayLength(&descriptors) ||
     key.descriptor_slot * HOT_RASTER_CLUSTER_WORDS + 7u >= arrayLength(&descriptors)
   ) {
-    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, 0u, false, vec4u(0u));
   }
   let cluster = cold_cluster_meta_read(&descriptors, key.descriptor_slot);
   let product = eengine_instance_product_table_slot(instance);
@@ -266,7 +270,7 @@ fn classify_reflection_spawn(pixel: vec2u) -> ReflSpawnClassification {
     cold_cluster_product(cluster) != product ||
     key.primitive >= hot_raster_triangle_count(hot_raster_cluster_read(&descriptors, key.descriptor_slot))
   ) {
-    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, 0u, false, vec4u(0u));
   }
   let wanted = vec3u(product, eengine_instance_geometry_generation(instance), cluster.cluster_id);
   var lo = 0u;
@@ -283,11 +287,13 @@ fn classify_reflection_spawn(pixel: vec2u) -> ReflSpawnClassification {
     let rowKey = spawn_rows[lo * 2u];
     let row = spawn_rows[lo * 2u + 1u];
     if (all(rowKey.xyz == wanted) && rowKey.w == instance.geometry_record_index) {
-      if (key.primitive >= row.z || row.x >= 0x08000000u || row.y >= 0x02000000u) {
-        return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+      if (key.primitive >= row.z || row.x >= GI_RAY_SPAWN_SELF_FLOOR_SENTINEL || row.y >= 0x02000000u) {
+        return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, 0u, false, vec4u(0u));
       }
       return ReflSpawnClassification(
         REFL_SPAWN_EXACT_LEAF,
+        ordinal,
+        alphaTested,
         vec4u(
           4u | ((ordinal + 1u) << 4u),
           11u | GI_RAY_SURFACE_SPAWN_BIT | (row.x << 5u),
@@ -300,12 +306,12 @@ fn classify_reflection_spawn(pixel: vec2u) -> ReflSpawnClassification {
   // A rasterized LOD-0 leaf (refine_group_id == 0xffffffffu) absent from
   // spawn_rows indicates an unrepresented or mismatched query cut and MUST stay
   // unqualified (fail-closed pending). Only a verified coarser VG LOD cluster
-  // (refine_group_id != 0xffffffffu) is eligible for coarse-opaque offset spawn.
+  // (refine_group_id != 0xffffffffu) is eligible for coarse-opaque spawn.
   let cull = hot_cull_cluster_read(&descriptors, key.descriptor_slot);
   if (cull.refine_group_id == 0xffffffffu) {
-    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, vec4u(0u));
+    return ReflSpawnClassification(REFL_SPAWN_UNQUALIFIED, 0u, false, vec4u(0u));
   }
-  return ReflSpawnClassification(REFL_SPAWN_COARSE_OPAQUE, vec4u(0u));
+  return ReflSpawnClassification(REFL_SPAWN_COARSE_OPAQUE, ordinal, alphaTested, vec4u(0u));
 }
 `:""}
 @compute @workgroup_size(64)
@@ -339,21 +345,37 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
     return;
   }
   if (classified.kind == REFL_SPAWN_COARSE_OPAQUE) {
-    // Verified coarser VG LOD or non-VG resident opaque receiver: admit offset
-    // spawn strictly when geometric normal is valid and the entire origin ->
-    // offset -> near segment is strictly outside all certified solid AABBs.
+    // Verified coarser VG LOD or non-VG resident opaque receiver: when outside
+    // all solid AABBs use fast geometric offset; when overlapping a solid AABB
+    // (e.g. window mullion or staircase inside an inclined glass rail's AABB),
+    // spawn at exact world_origin (tNear = 0) with self-only floor so nearby
+    // dielectric interfaces are tested from t >= 0 with zero blind zone.
     if (!(dot(surf.geometric, surf.geometric) > 0.5)) {
       return;
     }
     let offset_origin = world_origin + surf.geometric * bias;
-    if (!opaque_spawn_outside_solid_bounds(world_origin, offset_origin, direction, 0.005, chunk.info.w)) {
+    if (opaque_spawn_outside_solid_bounds(world_origin, offset_origin, direction, 0.005, chunk.info.w)) {
+      primary_origins[local_i] = vec4f(world_origin, 1.0);
+      secondary_rays[local_i] = GiSceneRay(
+        vec4f(offset_origin, 0.005),
+        vec4f(direction, 512.0),
+        vec4u(4u, 11u, bitcast<u32>(cone), 0u)
+      );
+      return;
+    }
+    if (classified.alphaTested) {
       return;
     }
     primary_origins[local_i] = vec4f(world_origin, 1.0);
     secondary_rays[local_i] = GiSceneRay(
-      vec4f(offset_origin, 0.005),
+      vec4f(world_origin, 0.0),
       vec4f(direction, 512.0),
-      vec4u(4u, 11u, bitcast<u32>(cone), 0u)
+      vec4u(
+        4u | ((classified.ordinal + 1u) << 4u),
+        11u | GI_RAY_SURFACE_SPAWN_BIT | (GI_RAY_SPAWN_SELF_FLOOR_SENTINEL << 5u),
+        bitcast<u32>(cone),
+        bitcast<u32>(bias + 0.005)
+      )
     );
     return;
   }

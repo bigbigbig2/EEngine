@@ -581,7 +581,7 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
       out.push({
         id, type: GI_LIGHT_TYPE_DIRECTIONAL,
         posOrDir: triple(r.direction).map(v => -v) as [number, number, number],
-        colorIntensity: ci, quadraticSmooth, castsShadow: false, range: 0, spotDir: [0, -1, 0],
+        colorIntensity: ci, quadraticSmooth, castsShadow: el.casts_shadow, range: 0, spotDir: [0, -1, 0],
         coneCos: -1, penumbraCos: -1, radius: 0, importance: lum * 100,
       });
     }

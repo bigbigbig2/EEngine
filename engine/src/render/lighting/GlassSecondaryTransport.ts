@@ -61,48 +61,43 @@ export class GlassSecondaryTransport extends GiGpuOwner{
    encodedWaves: number,
    reason: string | null
  ): void => {
-   const cpuEncodedCount =
-     taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
-     taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
-     taskState === SECONDARY_TASK_STATE.COMPLETE
-       ? admittedCount
-       : 0;
-   const pendingLanes = Math.max(0, requestedCount - admittedCount);
+   const clampedAdmitted = Math.min(requestedCount, Math.max(0, admittedCount));
+   const cpuEncodedCount = clampedAdmitted;
+   const pendingLanes = Math.max(0, requestedCount - clampedAdmitted);
    const closure =
      requestedCount > 0
        ? verifySecondaryRequestClosure({
            requested: requestedCount,
-           exactComplete: taskState === SECONDARY_TASK_STATE.COMPLETE ? admittedCount : 0,
+           exactComplete: taskState === SECONDARY_TASK_STATE.COMPLETE ? clampedAdmitted : 0,
            knownZero: 0,
            rrTerminated: 0,
            qualifiedApprox: 0,
-           partial:
-             taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && admittedCount > 0
-               ? admittedCount
-               : 0,
+           partial: 0,
            cpuEncodedUnverified:
-             taskState === SECONDARY_TASK_STATE.CPU_ENCODED ? cpuEncodedCount : 0,
-           waitDependency:
-             taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
-               ? (admittedCount > 0 ? pendingLanes : requestedCount)
+             taskState !== SECONDARY_TASK_STATE.COMPLETE &&
+             taskState !== SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
+               ? cpuEncodedCount
                : 0,
+           waitDependency:
+             taskState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY ? pendingLanes : 0,
            waitBudget:
-             taskState === SECONDARY_TASK_STATE.WAIT_BUDGET
-               ? requestedCount
-               : pendingLanes > 0 &&
-                   taskState !== SECONDARY_TASK_STATE.WAIT_DEPENDENCY &&
-                   taskState !== SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY &&
-                   taskState !== SECONDARY_TASK_STATE.INVALID_INPUT &&
-                   taskState !== SECONDARY_TASK_STATE.CANCELLED_STALE
-                 ? pendingLanes
-                 : 0,
+             taskState === SECONDARY_TASK_STATE.WAIT_BUDGET ||
+             taskState === SECONDARY_TASK_STATE.CPU_ENCODED ||
+             taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
+             taskState === SECONDARY_TASK_STATE.COMPLETE ||
+             taskState === SECONDARY_TASK_STATE.RUNNABLE
+               ? pendingLanes
+               : 0,
            inCommandContinuation:
-             taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? admittedCount : 0,
-           queuedReplay: 0,
+             taskState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ? clampedAdmitted : 0,
+           queuedReplay:
+             taskState === SECONDARY_TASK_STATE.QUEUED_REPLAY ? pendingLanes : 0,
            unsupported:
-             taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ? requestedCount : 0,
-           invalid: taskState === SECONDARY_TASK_STATE.INVALID_INPUT ? requestedCount : 0,
-           cancelledStale: taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? requestedCount : 0
+             taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ? pendingLanes : 0,
+           invalid:
+             taskState === SECONDARY_TASK_STATE.INVALID_INPUT ? pendingLanes : 0,
+           cancelledStale:
+             taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? pendingLanes : 0
          })
        : null;
    const receipt: SecondaryDomainTaskReceipt = Object.freeze({
@@ -112,7 +107,7 @@ export class GlassSecondaryTransport extends GiGpuOwner{
      sampleQualification,
      requestedCount,
      cpuEncodedCount,
-     admittedCount,
+     admittedCount: clampedAdmitted,
      gpuWorkState: cpuEncodedCount > 0 ? "gpu-indirect-unread" : "not-encoded",
      gpuActualWorkCount: null,
      gpuCompletedCount: null,
@@ -123,7 +118,7 @@ export class GlassSecondaryTransport extends GiGpuOwner{
      closure
    });
    this.lastTaskReceipt = receipt;
-   context.owner.recordDomainTaskReceipt(command, receipt);
+   context.owner.recordDomainTaskReceipt(command, receipt, "glass-primary");
  };
  const desiredTiles = Math.min(this.tileCapacity, Math.max(4, input.maxActiveTilesHint ?? this.tileCapacity));
  const requestedUpper = desiredTiles * 64;
@@ -191,9 +186,9 @@ export class GlassSecondaryTransport extends GiGpuOwner{
  if(seamState==="ready"){
    // Borrow existing compact continuation scratch before the common
    // transport starts; GPU dispatch is zero for a scene with no seam.
-   const seamArgs=scratch.args[0],seamMap=scratch.maps[0],seamPixels=scratch.maps[1];
+   const seamArgs=scratch.args[0],seamMap=scratch.maps[0],seamPixels=scratch.rays[1];
    const reset=command.allocateStagingSlice(new Uint32Array([0,1,1,0,0,1,1,0]));command.copyBufferToBuffer(reset.buffer,reset.offset,seamArgs,0,32);
-   dispatch(p[6]!,"Glass actual raster-owned seam candidates",[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,scratch.rays[0]),buf(5,scratch.hits),tex(6,input.glassGbuf.createView()),buf(7,context.descriptorHeap),buf(8,query.physicalOrdinalBuffer),buf(9,context.sourceInstances),buf(10,seamMap),buf(11,seamArgs),buf(12,seamPixels)],0);
+   dispatch(p[6]!,"Glass actual raster-owned seam candidates",[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,scratch.rays[0]),buf(5,scratch.hits),tex(6,input.glassGbuf.createView()),buf(7,context.descriptorHeap),buf(8,query.physicalOrdinalBuffer),buf(9,context.sourceInstances),buf(10,seamMap),buf(11,seamArgs),buf(12,seamPixels,lanes*32)],0);
    if(!query.encodeRasterOwnerReplayAttributes(command,scratch.rays[0],scratch.hits,lanes,seamMap,seamArgs,height,seamPixels,this.params,depth)){
      recordGlassReceipt(SECONDARY_TASK_STATE.WAIT_DEPENDENCY, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL, requestedUpper, encodedLanes, totalWaves, "glass seam replay encoding failed");
      return false;
@@ -202,7 +197,7 @@ export class GlassSecondaryTransport extends GiGpuOwner{
  dispatch(p[5]!,"Glass clear actual front material status",[buf(0,scratch.legacy),buf(1,this.args,16)],0);
  materials.encode(command,scratch.hits,scratch.legacy,false,feedback,lanes,undefined,this.args,0,386,"Glass exact front",undefined,0,0,undefined,0,height,scratch.exactMaterials);
  dispatch(p[3]!,"Glass actual raster-world source identity",[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,scratch.rays[0]),buf(5,scratch.hits),buf(6,scratch.exactMaterials),tex(7,input.glassGbuf.createView()),buf(8,context.descriptorHeap),buf(9,query.physicalOrdinalBuffer),buf(10,context.sourceInstances)],0);
- const solved=context.owner.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryLegacyStatus:{buffer:scratch.legacy,size:lanes*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:this.args,count:lanes,query,materials,worldQuery:world,lights:context.lights,lightGrid,physical:context.physical,authoredEnvironment:context.authoredEnvironment,environmentSource:context.environmentSource,directEnvironment:context.directEnvironment,cache:context.cache,visibilityEnabled:context.visibilityEnabled,feedback,frameIndex:context.frameIndex,referenceCamera:context.referenceCamera,fog:context.fog,mediumEnabled:context.mediumEnabled,applyPrimaryMedium:true,primaryCameraPresentation:true,primaryVacuumQualified:context.primaryVacuumQualified,mediumBounds:context.mediumBounds},scratch);
+ let solved=context.owner.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryLegacyStatus:{buffer:scratch.legacy,size:lanes*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:this.args,count:lanes,query,materials,worldQuery:world,lights:context.lights,lightGrid,physical:context.physical,authoredEnvironment:context.authoredEnvironment,environmentSource:context.environmentSource,directEnvironment:context.directEnvironment,cache:context.cache,visibilityEnabled:context.visibilityEnabled,feedback,frameIndex:context.frameIndex,referenceCamera:context.referenceCamera,fog:context.fog,mediumEnabled:context.mediumEnabled,applyPrimaryMedium:true,primaryCameraPresentation:true,primaryVacuumQualified:context.primaryVacuumQualified,mediumBounds:context.mediumBounds},scratch);
  const batchLanes = Math.min(lanes, Math.max(0, requestedUpper - start * 64));
  if (solved.encoded && solved.reason === null) {
    encodedLanes += batchLanes;

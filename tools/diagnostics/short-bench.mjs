@@ -45,7 +45,7 @@ export function shortOptions(command, args) {
     options.size = options.viewport.join("x");
   }
   if (!hero && options["reference-dir"]) throw new Error("reference-dir requires a flagship probe");
-  const maxTimeout = hero || ["core-gv","core-transport"].includes(options.event) ? 300000 : 120000;
+  const maxTimeout = options.event === "core-transport" ? 900000 : hero || options.event === "core-gv" ? 300000 : 120000;
   if ((!hero && (options.scene !== "hello-standard" || !["atrium", "sculpture"].includes(options.pose))) ||
       (!hero && !["rings", "static", "stop", "pan-stop", "work-cycle", "coat", "core-baseline", "core-gv", "core-transport"].includes(options.event)) || !["ordinary", "split", "counts", "sandwich", "baseline-diagnostics"].includes(options.mode) ||
       ![241, 342, 378, 379, 390, 393, 396].includes(options.scope) || options.viewport.length !== 2 ||
@@ -701,7 +701,26 @@ function transportUnion(leg,frame,match){
   for(const [a,b] of spans){if(start===null){start=a;end=b;}else if(a>end){sum+=end-start;start=a;end=b;}else if(b>end)end=b;}
   if(start!==null)sum+=end-start;return Number(sum)/1e6;
 }
-function coreTransportNet(legs){
+export function classifyTransportComparisonLegs(legs) {
+  if (!Array.isArray(legs) || legs.length === 0) {
+    return "INVALID";
+  }
+  const effectiveValues = legs.map((leg) => {
+    const firstTransport = leg?.frames?.[0]?.observed?.transport;
+    if (firstTransport?.coherent === true) {
+      return 1;
+    }
+    return leg?.value;
+  });
+  const first = effectiveValues[0];
+  if (effectiveValues.every((v) => v === first)) {
+    return "AA_NOISE_BASELINE";
+  }
+  return "AB_PAIRED_COMPARISON";
+}
+
+export function coreTransportNet(legs){
+  const comparisonKind = classifyTransportComparisonLegs(legs);
   const full=coreGvNet(legs),domains={
     direct:n=>["MegaLights/","Opaque deferred/local","Opaque deferred/ReSTIR","Opaque directional/","LocalLightWorkGenerator/"].some(p=>n.startsWith(p)),
     gi:n=>["GI/","Opaque deferred/GI","Opaque deferred/VBAO"].some(p=>n.startsWith(p)),
@@ -714,12 +733,30 @@ function coreTransportNet(legs){
   const breakdown=Object.fromEntries(Object.entries(domains).map(([name,test])=>[name,{
     ...measure(test),activeScopes:[...new Set(legs.flatMap(l=>l.frames.flatMap(f=>f.rows.filter(r=>r.status==="available"&&test(l.catalog.find(c=>c.id===r.id)?.name??"")).map(r=>r.id))))].sort((a,b)=>a-b)
   }]));
-  return {full,product,breakdown,status:full.status==="PASS"&&product.status==="PASS"?"PASS":"UNCOVERED",note:"Exact union of actual domain GPU timestamp intervals, no summed overlapping scope gains. Necessary physical repair common to both legs."};
+  if (comparisonKind === "AA_NOISE_BASELINE") {
+    return {
+      comparisonKind,
+      full,
+      product,
+      breakdown,
+      status: "AA_NOISE_BASELINE_ONLY",
+      note: "Repeated runs of the identical configuration serve solely as A/A stability and noise baseline; never eligible as A1/B architectural net-win proof."
+    };
+  }
+  return {
+    comparisonKind,
+    full,
+    product,
+    breakdown,
+    status: full.status === "PASS" && product.status === "PASS" ? "PASS" : "UNCOVERED",
+    note: "Exact union of actual domain GPU timestamp intervals, no summed overlapping scope gains. Necessary physical repair common to both legs."
+  };
 }
 async function coreTransportRaw(session,directory,options){
   mkdirSync(directory,{recursive:true});
   const rows=[];
-  const rawSequence = options["transport-baseline"] === "coherent" ? [1, 1, 1] : [0, 0, 1];
+  const isCoherentAaOnly = options["transport-baseline"] === "coherent";
+  const rawSequence = isCoherentAaOnly ? [1, 1, 1] : [0, 0, 1];
   for(const [index,value] of rawSequence.entries()){
     const r=await session.page.evaluate(recordPage,{...options,value,transportProbe:"raw"});
     const row={...r,value,qualified:coreTransportQualified(r.witness,value,options.transportDensity),channels:[]};
@@ -743,14 +780,35 @@ async function coreTransportRaw(session,directory,options){
     if(records.some(r=>!r?.available))continue;
     const arrays=records.map(r=>{const b=readFileSync(r.file);return new Float32Array(b.buffer,b.byteOffset,b.length/4);});
     const compare=(a,b)=>{let n=0,max=0,sum=0,invalid=0;for(let i=0;i<a.length;i++){if(!Number.isFinite(a[i])||!Number.isFinite(b[i])){invalid++;continue;}const e=Math.abs(a[i]-b[i]);if(e!==0)n++;max=Math.max(max,e);sum+=e;}return {count:a.length,different:n,invalid,max,meanAbsolute:sum/a.length};};
-    channelStats[name]={aa:compare(arrays[0],arrays[1]),ab:compare(arrays[0],arrays[2])};
+    channelStats[name] = isCoherentAaOnly
+      ? { aa: compare(arrays[0], arrays[1]), aaRepeat: compare(arrays[0], arrays[2]) }
+      : { aa: compare(arrays[0], arrays[1]), ab: compare(arrays[0], arrays[2]) };
   }
   const receiverEvidence=rows.map(r=>({value:r.value,counts:r.receiverCounts,admission:r.witness.transport.receiver}));
   const opticalResolved=rows.every(r=>r.opticalPending===0&&r.glassPending===0);
-  const finiteProducts=["local_direct","sssr_raw","indirect_diffuse","linear_hdr"].every(k=>channelStats[k]&&channelStats[k].aa.invalid===0&&channelStats[k].ab.invalid===0);
+  const finiteProducts=["local_direct","sssr_raw","indirect_diffuse","linear_hdr"].every((k) => {
+    const stat = channelStats[k];
+    if (!stat) return false;
+    const secondLeg = isCoherentAaOnly ? stat.aaRepeat : stat.ab;
+    return stat.aa.invalid === 0 && secondLeg.invalid === 0;
+  });
   const receiverExact=!options.transportDensity||receiverEvidence.every(r=>r.counts&&r.counts[0]===r.counts[1]+r.counts[2]&&r.counts[1]<=r.counts[3]&&(r.value===0?r.counts[2]>0:r.counts[2]===0))&&receiverEvidence.every(r=>r.counts[0]===receiverEvidence[0].counts[0]);
   const demandQualified=rows.every(r=>{const x=r.witness.transport.direct;return transportDemandQualified(x,transportDemandCounts(r.words,x.width,x.height))&&["hybrid","allStoch","detProducer"].every(k=>x[k]===d[k]);});
-  return {demandQualified,status:exact&&demandQualified&&receiverExact&&opticalResolved&&finiteProducts?"DEMAND_BITWISE_OBSERVED":"RED",samePhase,counts,receiverEvidence,receiverExact,opticalResolved,finiteProducts,rows,channelStats,note:"Natural raw same-frame optical qualification and finite complete products. A/A and A/B stochastic differences retained; exact same-input direct/compact/receiver controls separately required. Never promote mean similarity to equality."};
+  const passStatus = isCoherentAaOnly ? "AA_DEMAND_BITWISE_OBSERVED" : "DEMAND_BITWISE_OBSERVED";
+  return {
+    comparisonKind: isCoherentAaOnly ? "AA_STABILITY_ONLY" : "AB_PAIRED_RAW",
+    demandQualified,
+    status: exact && demandQualified && receiverExact && opticalResolved && finiteProducts ? passStatus : "RED",
+    samePhase,
+    counts,
+    receiverEvidence,
+    receiverExact,
+    opticalResolved,
+    finiteProducts,
+    rows,
+    channelStats,
+    note: "Natural raw same-frame optical qualification and finite complete products. A/A and A/B stochastic differences retained; exact same-input direct/compact/receiver controls separately required. Never promote mean similarity to equality."
+  };
 }
 
 // Diagnostic only. Read each committed view before advancing the paused scene.
@@ -979,7 +1037,8 @@ export async function shortBench(command, args, inspectScene) {
         const reflectionScope = options["transport-scope"] === "reflection";
         const routeQualified = (opaqueScope ? coreOpaqueTransportQualified(preflight.witness, 1, options.transportDensity) :
           reflectionScope ? coreReflectionTransportQualified(preflight.witness, 1, options.transportDensity) :
-          coreTransportQualified(preflight.witness, 1, options.transportDensity)) && transportDemandQualified(d, counts);
+          (coreTransportQualified(preflight.witness, 1, options.transportDensity) &&
+           report.coreTransport.preflight.transportQualification.valid === true)) && transportDemandQualified(d, counts);
         report.coreTransport.preflight.routeQualified=routeQualified;
         report.coreTransport.preflight.scope = opaqueScope ? "opaque" : reflectionScope ? "reflection" : "full";
         if (opaqueScope || reflectionScope) {
@@ -1074,7 +1133,15 @@ export async function shortBench(command, args, inspectScene) {
         report.coreTransport={...report.coreTransport,net:coreTransportNet(report.legs)};
         report.coreTransport.raw=await coreTransportRaw(session,join(directory,"core-transport-"+start),options);
         if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("transport source changed");
-        report.coreTransport.status=report.coreTransport.net.status==="PASS"&&report.coreTransport.raw.status==="DEMAND_BITWISE_OBSERVED"?"NET_AND_NATURAL_WITNESS_PASS_C_CONTROLS_REQUIRED":"UNCOVERED";
+        report.coreTransport.status =
+          report.coreTransport.net.comparisonKind === "AA_NOISE_BASELINE"
+            ? (report.coreTransport.raw.status === "AA_DEMAND_BITWISE_OBSERVED"
+                ? "AA_NOISE_BASELINE_ONLY_NO_AB_P"
+                : "UNCOVERED")
+            : report.coreTransport.net.status === "PASS" &&
+                report.coreTransport.raw.status === "DEMAND_BITWISE_OBSERVED"
+              ? "NET_AND_NATURAL_WITNESS_PASS_C_CONTROLS_REQUIRED"
+              : "UNCOVERED";
       }
       if (command === "abba") report.pairs = [compareShort(report.legs[0], report.legs[1], options.variable),
         compareShort(report.legs[3], report.legs[2], options.variable)];

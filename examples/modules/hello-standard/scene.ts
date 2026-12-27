@@ -398,11 +398,11 @@ export async function createHelloStandardScene(
     const [z0, z1] = glassBayBounds[i]!;
     const len = z1 - z0;
     const cz = (z0 + z1) * 0.5;
-    addBox(`mezz-glass-panel-${i}`, 0.028, 1.04, len - 0.06, 4.24, 5.22, cz, mats.balustradeGlass, 0.003);
+    addBox(`mezz-glass-panel-${i}`, 0.028, 1.028, len - 0.06, 4.24, 5.2235, cz, mats.balustradeGlass, 0.003);
   }
   // Return glass guardrail guarding the open stairwell edge at X = 7.34, Z ∈ [0.95, 8.55]
   addBox("stairwell-guard-channel", 0.07, 0.06, 7.6, 7.34, 4.675, 4.75, mats.darkGunmetal, 0.004);
-  addBox("stairwell-guard-glass", 0.028, 1.04, 7.48, 7.34, 5.22, 4.75, mats.balustradeGlass, 0.003);
+  addBox("stairwell-guard-glass", 0.028, 1.031, 7.48, 7.34, 5.2225, 4.75, mats.balustradeGlass, 0.003);
   addBox("stairwell-guard-rail", 0.05, 0.04, 7.6, 7.34, 5.76, 4.75, mats.brushedBronze, 0.005);
 
   // Floating Cantilevered Architectural Staircase ascending cleanly inside the stairwell void

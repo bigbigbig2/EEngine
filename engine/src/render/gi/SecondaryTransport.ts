@@ -42,6 +42,7 @@ import {
   admissionStatusToTaskState,
   evaluateResourceQuoteGroup,
   isTerminalSampleQualification,
+  mergeSecondaryRequestClosures,
   qualificationForSecondaryTaskState,
   validateSecondaryTaskSamplePair,
   verifySecondaryRequestClosure,
@@ -68,6 +69,7 @@ export {
   admissionStatusToTaskState,
   evaluateResourceQuoteGroup,
   isTerminalSampleQualification,
+  mergeSecondaryRequestClosures,
   qualificationForSecondaryTaskState,
   validateSecondaryTaskSamplePair,
   verifySecondaryRequestClosure,
@@ -430,6 +432,11 @@ export class SecondaryTransport {
  private pendingBoundsReceipt:{commandId:number;allocations:number;uploads:number}|null=null;
  private readonly retiringTasks = new Set<Promise<void>>();
  private readonly domainReceiptListeners = new Set<(receipt: SecondaryDomainTaskReceipt) => void>();
+ private readonly commandDomainBatches = new Map<
+   number,
+   Map<SecondaryTransportDomain, Map<string, SecondaryDomainTaskReceipt>>
+ >();
+ private domainBatchSerial = 0;
  gpuQualificationCommandId: number | null = null;
  private pendingSourceExactQualifications = new Map<number, Promise<boolean>[]>();
  recordPendingSourceExactQualification(command: GPUCommandContext, promise: Promise<boolean>): void {
@@ -607,6 +614,7 @@ export class SecondaryTransport {
    mediumBounds?: SecondaryMediumBounds,
    options?: Readonly<{
      callerHeldViewBytes?: number;
+     callerHeldViewLease?: GpuVramSliceLease | null;
      onHoldViewLease?: (lease: GpuVramSliceLease) => void;
    }>
  ): SecondaryAdmissionStatus {
@@ -752,7 +760,9 @@ export class SecondaryTransport {
        }
      ],
      deviceLimitViolation,
-     callerHeldBytes: options?.callerHeldViewBytes ?? 0
+     callerHeldBytes: options?.callerHeldViewBytes,
+     callerHeldLease: options?.callerHeldViewLease ?? null,
+     callerHeldOwnerKey: "reflection-view"
    });
    if (quote.status !== "ready" || reservation === null) {
      return recordDecision(quote.status, quote.reason, quote);
@@ -1302,122 +1312,231 @@ export class SecondaryTransport {
    if(previous?.command!==command){const release=()=>{if(this.boundsPublication?.command===command)this.boundsPublication=null;};command.onFinished.addOne(release);command.onAborted.addOne(release);}
    return publication;
  }
- recordDomainTaskReceipt(command: GPUCommandContext, receipt: SecondaryDomainTaskReceipt): void {
+ private static taskStateRank(state: SecondaryTaskState): number {
+   switch (state) {
+     case SECONDARY_TASK_STATE.INVALID_INPUT:
+       return 8;
+     case SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY:
+       return 7;
+     case SECONDARY_TASK_STATE.CANCELLED_STALE:
+       return 6;
+     case SECONDARY_TASK_STATE.WAIT_BUDGET:
+       return 5;
+     case SECONDARY_TASK_STATE.WAIT_DEPENDENCY:
+       return 4;
+     case SECONDARY_TASK_STATE.QUEUED_REPLAY:
+     case SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION:
+       return 3;
+     case SECONDARY_TASK_STATE.RUNNABLE:
+       return 2;
+     case SECONDARY_TASK_STATE.CPU_ENCODED:
+       return 1;
+     case SECONDARY_TASK_STATE.COMPLETE:
+       return 0;
+   }
+ }
+
+ private static terminalQualificationRank(qual: SecondarySampleQualification): number {
+   switch (qual) {
+     case SECONDARY_SAMPLE_QUALIFICATION.QUALIFIED_APPROX:
+       return 3;
+     case SECONDARY_SAMPLE_QUALIFICATION.RR_TERMINATED:
+       return 2;
+     case SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE:
+       return 1;
+     case SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO:
+       return 0;
+     default:
+       return 0;
+   }
+ }
+
+ private static zeroRequestClosure(): SecondaryRequestClosureCheck {
+   return verifySecondaryRequestClosure({
+     requested: 0,
+     exactComplete: 0,
+     knownZero: 0,
+     rrTerminated: 0,
+     qualifiedApprox: 0,
+     partial: 0,
+     cpuEncodedUnverified: 0,
+     waitDependency: 0,
+     waitBudget: 0,
+     inCommandContinuation: 0,
+     queuedReplay: 0,
+     unsupported: 0,
+     invalid: 0,
+     cancelledStale: 0
+   });
+ }
+
+ private aggregateDomainBatches(
+   domain: SecondaryTransportDomain,
+   commandId: number,
+   batches: ReadonlyMap<string, SecondaryDomainTaskReceipt>
+ ): SecondaryDomainTaskReceipt {
+   const entries = [...batches.values()];
+   if (entries.length === 1) {
+     return entries[0]!;
+   }
+   let resolvedState: SecondaryTaskState = SECONDARY_TASK_STATE.COMPLETE;
+   let bestTerminalQual: SecondarySampleQualification = SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO;
+   let reason: string | null = null;
+   let requestedSum = 0;
+   let cpuEncodedSum = 0;
+   let admittedSum = 0;
+   let wavesSum = 0;
+   let hasIndirectUnread = false;
+   let hasNotEncoded = false;
+   let hasGpuVerified = false;
+   let allGpuCountsAvailable = true;
+   let gpuActualSum = 0;
+   let gpuCompletedSum = 0;
+   let gpuPendingSum = 0;
+   let gpuContinuationSum = 0;
+   let mergedClosure: SecondaryRequestClosureCheck | null = null;
+
+   for (let i = 0; i < entries.length; i++) {
+     const item = entries[i]!;
+     const itemRank = SecondaryTransport.taskStateRank(item.taskState);
+     const curRank = SecondaryTransport.taskStateRank(resolvedState);
+     if (i === 0 || itemRank > curRank) {
+       resolvedState = item.taskState;
+       if (item.reason !== null) {
+         reason = item.reason;
+       }
+     } else if (reason === null && itemRank === curRank && item.reason !== null) {
+       reason = item.reason;
+     }
+     if (
+       item.taskState === SECONDARY_TASK_STATE.COMPLETE &&
+       SecondaryTransport.terminalQualificationRank(item.sampleQualification) >
+         SecondaryTransport.terminalQualificationRank(bestTerminalQual)
+     ) {
+       bestTerminalQual = item.sampleQualification;
+     }
+     requestedSum += item.requestedCount;
+     cpuEncodedSum += item.cpuEncodedCount;
+     admittedSum += item.admittedCount;
+     wavesSum += item.encodedWaves;
+     if (item.gpuWorkState === "gpu-indirect-unread") {
+       hasIndirectUnread = true;
+     } else if (item.gpuWorkState === "not-encoded") {
+       hasNotEncoded = true;
+     } else if (item.gpuWorkState === "gpu-verified") {
+       hasGpuVerified = true;
+     }
+     const isZeroWorkBatch =
+       item.gpuWorkState === "known-zero" && (item.requestedCount ?? 0) === 0;
+     if (
+       item.gpuWorkState === "gpu-verified" &&
+       Number.isSafeInteger(item.gpuActualWorkCount) &&
+       Number.isSafeInteger(item.gpuCompletedCount) &&
+       Number.isSafeInteger(item.gpuPendingCount) &&
+       Number.isSafeInteger(item.gpuContinuationCount)
+     ) {
+       gpuActualSum += item.gpuActualWorkCount!;
+       gpuCompletedSum += item.gpuCompletedCount!;
+       gpuPendingSum += item.gpuPendingCount!;
+       gpuContinuationSum += item.gpuContinuationCount!;
+     } else if (
+       item.gpuWorkState === "known-zero" &&
+       (isZeroWorkBatch ||
+         (Number.isSafeInteger(item.gpuActualWorkCount) &&
+           Number.isSafeInteger(item.gpuCompletedCount) &&
+           Number.isSafeInteger(item.gpuPendingCount) &&
+           Number.isSafeInteger(item.gpuContinuationCount)))
+     ) {
+       gpuActualSum += item.gpuActualWorkCount ?? 0;
+       gpuCompletedSum += item.gpuCompletedCount ?? 0;
+       gpuPendingSum += item.gpuPendingCount ?? 0;
+       gpuContinuationSum += item.gpuContinuationCount ?? 0;
+     } else {
+       allGpuCountsAvailable = false;
+     }
+     const itemClosure =
+       item.closure ??
+       (item.requestedCount === 0 ? SecondaryTransport.zeroRequestClosure() : null);
+     mergedClosure =
+       i === 0 ? itemClosure : mergeSecondaryRequestClosures(mergedClosure, itemClosure);
+   }
+
+   const resolvedQual =
+     resolvedState === SECONDARY_TASK_STATE.COMPLETE
+       ? qualificationForSecondaryTaskState(resolvedState, bestTerminalQual)
+       : qualificationForSecondaryTaskState(resolvedState);
+   const gpuWorkState: SecondaryGpuWorkState = hasIndirectUnread
+     ? "gpu-indirect-unread"
+     : hasNotEncoded
+       ? "not-encoded"
+       : hasGpuVerified
+         ? "gpu-verified"
+         : "known-zero";
+
+   return Object.freeze({
+     domain,
+     commandId,
+     taskState: resolvedState,
+     sampleQualification: resolvedQual,
+     requestedCount: requestedSum,
+     cpuEncodedCount: cpuEncodedSum,
+     admittedCount: admittedSum,
+     gpuWorkState,
+     gpuActualWorkCount: allGpuCountsAvailable ? gpuActualSum : null,
+     gpuCompletedCount: allGpuCountsAvailable ? gpuCompletedSum : null,
+     gpuPendingCount: allGpuCountsAvailable ? gpuPendingSum : null,
+     gpuContinuationCount: allGpuCountsAvailable ? gpuContinuationSum : null,
+     encodedWaves: wavesSum,
+     reason: resolvedState === SECONDARY_TASK_STATE.COMPLETE ? null : reason,
+     closure: mergedClosure
+   });
+ }
+
+ private ensureCommandDomainBatches(
+   command: GPUCommandContext,
+   domain: SecondaryTransportDomain
+ ): Map<string, SecondaryDomainTaskReceipt> {
+   let byDomain = this.commandDomainBatches.get(command.id);
+   if (!byDomain) {
+     if (this.commandDomainBatches.size >= 8) {
+       const oldestKey = this.commandDomainBatches.keys().next().value;
+       if (oldestKey !== undefined) {
+         this.commandDomainBatches.delete(oldestKey);
+       }
+     }
+     byDomain = new Map();
+     this.commandDomainBatches.set(command.id, byDomain);
+     command.onAborted.addOne(() => {
+       this.commandDomainBatches.delete(command.id);
+     });
+   }
+   let batches = byDomain.get(domain);
+   if (!batches) {
+     batches = new Map();
+     byDomain.set(domain, batches);
+   }
+   return batches;
+ }
+
+ recordDomainTaskReceipt(
+   command: GPUCommandContext,
+   receipt: SecondaryDomainTaskReceipt,
+   batchKey?: string
+ ): void {
    const check = validateSecondaryTaskSamplePair(receipt.taskState, receipt.sampleQualification);
    if (!check.valid) {
      throw new RangeError(check.reason ?? "Invalid secondary transport task/sample qualification pair");
    }
-   const prior = this.lastDomainReceipts.get(receipt.domain);
-   let merged = receipt;
-   if (prior && prior.commandId === command.id) {
-     const rank = (state: SecondaryTaskState): number => {
-       switch (state) {
-         case SECONDARY_TASK_STATE.INVALID_INPUT:
-           return 8;
-         case SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY:
-           return 7;
-         case SECONDARY_TASK_STATE.CANCELLED_STALE:
-           return 6;
-         case SECONDARY_TASK_STATE.WAIT_BUDGET:
-           return 5;
-         case SECONDARY_TASK_STATE.WAIT_DEPENDENCY:
-           return 4;
-         case SECONDARY_TASK_STATE.QUEUED_REPLAY:
-         case SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION:
-           return 3;
-         case SECONDARY_TASK_STATE.RUNNABLE:
-           return 2;
-         case SECONDARY_TASK_STATE.CPU_ENCODED:
-           return 1;
-         case SECONDARY_TASK_STATE.COMPLETE:
-           return 0;
-       }
-     };
-     const worsePrior = rank(prior.taskState) > rank(receipt.taskState);
-     const resolvedState = worsePrior ? prior.taskState : receipt.taskState;
-     const resolvedQual = worsePrior ? prior.sampleQualification : receipt.sampleQualification;
-     const requestedSum = prior.requestedCount + receipt.requestedCount;
-     const cpuEncodedSum = prior.cpuEncodedCount + receipt.cpuEncodedCount;
-     const admittedSum = prior.admittedCount + receipt.admittedCount;
-     const wavesSum = prior.encodedWaves + receipt.encodedWaves;
-     const mergedClosure =
-       requestedSum > 0
-         ? verifySecondaryRequestClosure({
-             requested: requestedSum,
-             exactComplete:
-               resolvedState === SECONDARY_TASK_STATE.COMPLETE &&
-               resolvedQual === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
-                 ? admittedSum
-                 : 0,
-             knownZero:
-               resolvedState === SECONDARY_TASK_STATE.COMPLETE &&
-               resolvedQual === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
-                 ? requestedSum
-                 : 0,
-             rrTerminated: 0,
-             qualifiedApprox: 0,
-             partial:
-               resolvedState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY && admittedSum > 0
-                 ? admittedSum
-                 : 0,
-             cpuEncodedUnverified:
-               resolvedState === SECONDARY_TASK_STATE.CPU_ENCODED ? cpuEncodedSum : 0,
-             waitDependency:
-               resolvedState === SECONDARY_TASK_STATE.WAIT_DEPENDENCY
-                 ? Math.max(0, requestedSum - admittedSum)
-                 : 0,
-             waitBudget:
-               resolvedState === SECONDARY_TASK_STATE.WAIT_BUDGET
-                 ? requestedSum
-                 : (resolvedState === SECONDARY_TASK_STATE.CPU_ENCODED ||
-                     resolvedState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION ||
-                     resolvedState === SECONDARY_TASK_STATE.COMPLETE) &&
-                     resolvedQual !== SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
-                   ? Math.max(0, requestedSum - admittedSum)
-                   : 0,
-             inCommandContinuation:
-               resolvedState === SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
-                 ? cpuEncodedSum
-                 : 0,
-             queuedReplay:
-               resolvedState === SECONDARY_TASK_STATE.QUEUED_REPLAY ? requestedSum : 0,
-             unsupported:
-               resolvedState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY
-                 ? requestedSum
-                 : 0,
-             invalid:
-               resolvedState === SECONDARY_TASK_STATE.INVALID_INPUT ? requestedSum : 0,
-             cancelledStale:
-               resolvedState === SECONDARY_TASK_STATE.CANCELLED_STALE
-                 ? requestedSum
-                 : 0
-           })
-         : null;
-     merged = {
-       ...receipt,
-       taskState: resolvedState,
-       sampleQualification: resolvedQual,
-       requestedCount: requestedSum,
-       cpuEncodedCount: cpuEncodedSum,
-       admittedCount: admittedSum,
-       gpuWorkState:
-         cpuEncodedSum > 0
-           ? "gpu-indirect-unread"
-           : prior.gpuWorkState === "known-zero" && receipt.gpuWorkState === "known-zero"
-             ? "known-zero"
-             : "not-encoded",
-       encodedWaves: wavesSum,
-       reason: worsePrior ? (prior.reason ?? receipt.reason) : (receipt.reason ?? prior.reason),
-       closure: mergedClosure
-     };
-   }
-   const frozen = Object.freeze(merged);
+   const batches = this.ensureCommandDomainBatches(command, receipt.domain);
+   const resolvedKey = batchKey ?? `batch:${++this.domainBatchSerial}`;
+   batches.set(resolvedKey, Object.freeze({ ...receipt }));
+   const frozen = this.aggregateDomainBatches(receipt.domain, command.id, batches);
    this.lastDomainReceipts.set(frozen.domain, frozen);
    for (const listener of this.domainReceiptListeners) {
      listener(frozen);
    }
    command.onAborted.addOne(() => {
-     if (this.lastDomainReceipts.get(frozen.domain) === frozen) {
+     if (this.lastDomainReceipts.get(frozen.domain)?.commandId === command.id) {
        this.lastDomainReceipts.delete(frozen.domain);
      }
    });
@@ -1425,12 +1544,14 @@ export class SecondaryTransport {
 
  /** Upgrades a CPU-encoded or in-command continuation domain receipt using an
   * actual post-fence GPU qualification result (reusing existing GPU counters,
-  * zero extra steady-state readback). */
+  * zero extra steady-state readback). Never substitutes CPU requested capacity
+  * when real GPU work/completion counts are missing. */
  resolveDomainGpuQualification(
    command: GPUCommandContext,
    domain: SecondaryTransportDomain,
    qualified: boolean,
    details?: Readonly<{
+     batchKey?: string;
      gpuActualWorkCount?: number;
      gpuCompletedCount?: number;
      gpuPendingCount?: number;
@@ -1443,127 +1564,174 @@ export class SecondaryTransport {
    if (!current || current.commandId !== command.id) {
      return null;
    }
-   if (
-     current.taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ||
-     current.taskState === SECONDARY_TASK_STATE.INVALID_INPUT ||
-     current.taskState === SECONDARY_TASK_STATE.CANCELLED_STALE
-   ) {
+   const batches = this.ensureCommandDomainBatches(command, domain);
+   if (batches.size === 0) {
+     batches.set("batch:0", current);
+   }
+   let targetKey: string | undefined =
+     details?.batchKey !== undefined && batches.has(details.batchKey)
+       ? details.batchKey
+       : undefined;
+   if (targetKey === undefined) {
+     for (const [key, item] of batches.entries()) {
+       if (item.gpuWorkState !== "gpu-verified") {
+         targetKey = key;
+         break;
+       }
+     }
+     targetKey ??= [...batches.keys()].at(-1);
+   }
+   if (targetKey === undefined) {
      return current;
    }
-   const alreadyVerified = current.gpuWorkState === "gpu-verified";
-   const priorQualified = alreadyVerified
-     ? current.taskState === SECONDARY_TASK_STATE.COMPLETE
-     : true;
-   const subContinuation = details?.gpuContinuationCount ?? 0;
-   const subRequested = details?.gpuActualWorkCount ?? current.requestedCount;
-   const subCompleted =
-     details?.gpuCompletedCount ??
-     (qualified && subContinuation === 0 ? subRequested : 0);
-   const subPending =
-     details?.gpuPendingCount ??
-     (qualified && subContinuation === 0
-       ? 0
-       : Math.max(0, subRequested - subCompleted - subContinuation));
-   const requested =
-     alreadyVerified && details?.gpuActualWorkCount !== undefined && current.gpuActualWorkCount !== null
-       ? current.gpuActualWorkCount + details.gpuActualWorkCount
-       : subRequested;
-   const completed =
-     alreadyVerified && details?.gpuCompletedCount !== undefined && current.gpuCompletedCount !== null
-       ? current.gpuCompletedCount + details.gpuCompletedCount
-       : subCompleted;
-   const continuation =
-     alreadyVerified && current.gpuContinuationCount !== null
-       ? current.gpuContinuationCount + subContinuation
-       : subContinuation;
-   const pending =
-     alreadyVerified && current.gpuPendingCount !== null
-       ? current.gpuPendingCount + subPending
-       : subPending;
-   const effectiveQualified =
-     priorQualified &&
-     qualified &&
-     pending === 0 &&
-     continuation === 0 &&
-     completed === requested;
-   const nextState: SecondaryTaskState = effectiveQualified
-     ? SECONDARY_TASK_STATE.COMPLETE
-     : pending === 0 && continuation > 0
-       ? SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
-       : SECONDARY_TASK_STATE.WAIT_DEPENDENCY;
-   const terminalQual =
-     alreadyVerified &&
-     current.sampleQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE &&
-     details?.terminalQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
-       ? SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
-       : details?.terminalQualification ??
-         (requested === 0
-           ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
-           : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE);
-   const nextQualification = qualificationForSecondaryTaskState(nextState, terminalQual);
-   const clampedCompleted = Math.min(requested, Math.max(0, completed));
-   const clampedContinuation = Math.min(
-     Math.max(0, requested - clampedCompleted),
-     Math.max(0, continuation)
-   );
-   const remainingPending = Math.max(0, requested - clampedCompleted - clampedContinuation);
-   const closure =
-     requested > 0
-       ? verifySecondaryRequestClosure({
-           requested,
-           exactComplete:
-             effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
-               ? requested
-               : 0,
-           knownZero:
-             effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
-               ? requested
-               : 0,
-           rrTerminated:
-             effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.RR_TERMINATED
-               ? requested
-               : 0,
-           qualifiedApprox:
-             effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.QUALIFIED_APPROX
-               ? requested
-               : 0,
-           partial: effectiveQualified ? 0 : clampedCompleted,
-           cpuEncodedUnverified: 0,
-           waitDependency: effectiveQualified ? 0 : remainingPending,
-           waitBudget: 0,
-           inCommandContinuation: effectiveQualified ? 0 : clampedContinuation,
-           queuedReplay: 0,
-           unsupported: 0,
-           invalid: 0,
-           cancelledStale: 0
-         })
-       : null;
-   const updated: SecondaryDomainTaskReceipt = Object.freeze({
-     ...current,
-     taskState: nextState,
-     sampleQualification: nextQualification,
-     requestedCount: requested,
-     gpuWorkState: "gpu-verified",
-     gpuActualWorkCount: requested,
-     gpuCompletedCount: clampedCompleted,
-     gpuPendingCount: remainingPending,
-     gpuContinuationCount: clampedContinuation,
-     reason: effectiveQualified
-       ? null
-       : (!priorQualified && current.reason
-           ? current.reason
-           : (details?.reason ??
-              current.reason ??
-              (clampedContinuation > 0 && remainingPending === 0
-                ? "gpu continuation rays survived current service wave envelope"
-                : "gpu pending count non-zero"))),
-     closure
-   });
-   this.lastDomainReceipts.set(domain, updated);
-   for (const listener of this.domainReceiptListeners) {
-     listener(updated);
+   const target = batches.get(targetKey)!;
+   if (
+     target.taskState === SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY ||
+     target.taskState === SECONDARY_TASK_STATE.INVALID_INPUT ||
+     target.taskState === SECONDARY_TASK_STATE.CANCELLED_STALE
+   ) {
+     return this.lastDomainReceipts.get(domain) ?? current;
    }
-   return updated;
+
+   const hasVerifiedGpuCounts =
+     details !== undefined &&
+     Number.isSafeInteger(details.gpuActualWorkCount) &&
+     details.gpuActualWorkCount! >= 0 &&
+     Number.isSafeInteger(details.gpuCompletedCount) &&
+     details.gpuCompletedCount! >= 0;
+
+   let updatedBatch: SecondaryDomainTaskReceipt;
+   if (!hasVerifiedGpuCounts) {
+     const fallbackRequested = Math.max(0, target.requestedCount);
+     const fallbackEncoded = Math.max(0, Math.min(fallbackRequested, target.cpuEncodedCount));
+     const fallbackUnencoded = Math.max(0, fallbackRequested - fallbackEncoded);
+     updatedBatch = Object.freeze({
+       ...target,
+       taskState: SECONDARY_TASK_STATE.WAIT_DEPENDENCY,
+       sampleQualification: SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,
+       gpuWorkState: target.cpuEncodedCount > 0 ? "gpu-indirect-unread" : "not-encoded",
+       gpuActualWorkCount: null,
+       gpuCompletedCount: null,
+       gpuPendingCount: null,
+       gpuContinuationCount: null,
+       reason:
+         details?.reason ??
+         target.reason ??
+         "missing verified GPU actual work and completion counts",
+       closure: verifySecondaryRequestClosure({
+         requested: fallbackRequested,
+         exactComplete: 0,
+         knownZero: 0,
+         rrTerminated: 0,
+         qualifiedApprox: 0,
+         partial: 0,
+         cpuEncodedUnverified: fallbackEncoded,
+         waitDependency: fallbackUnencoded,
+         waitBudget: 0,
+         inCommandContinuation: 0,
+         queuedReplay: 0,
+         unsupported: 0,
+         invalid: 0,
+         cancelledStale: 0
+       })
+     });
+   } else {
+     const rawActual = details!.gpuActualWorkCount!;
+     const rawCompleted = details!.gpuCompletedCount!;
+     const rawContinuation =
+       details!.gpuContinuationCount !== undefined &&
+       Number.isSafeInteger(details!.gpuContinuationCount) &&
+       details!.gpuContinuationCount >= 0
+         ? details!.gpuContinuationCount
+         : 0;
+     const clampedCompleted = Math.min(rawActual, Math.max(0, rawCompleted));
+     const clampedContinuation = Math.min(
+       Math.max(0, rawActual - clampedCompleted),
+       rawContinuation
+     );
+     const inferredPending = Math.max(0, rawActual - clampedCompleted - clampedContinuation);
+     const remainingPending =
+       details!.gpuPendingCount !== undefined &&
+       Number.isSafeInteger(details!.gpuPendingCount) &&
+       details!.gpuPendingCount >= 0
+         ? Math.max(inferredPending, details!.gpuPendingCount)
+         : inferredPending;
+     const effectiveRequested = Math.max(
+       rawActual,
+       clampedCompleted + clampedContinuation + remainingPending
+     );
+     const effectiveQualified =
+       qualified &&
+       remainingPending === 0 &&
+       clampedContinuation === 0 &&
+       clampedCompleted === effectiveRequested;
+     const nextState: SecondaryTaskState = effectiveQualified
+       ? SECONDARY_TASK_STATE.COMPLETE
+       : remainingPending === 0 && clampedContinuation > 0
+         ? SECONDARY_TASK_STATE.IN_COMMAND_CONTINUATION
+         : SECONDARY_TASK_STATE.WAIT_DEPENDENCY;
+     const terminalQual =
+       details?.terminalQualification ??
+       (effectiveRequested === 0
+         ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+         : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE);
+     const nextQualification = qualificationForSecondaryTaskState(nextState, terminalQual);
+     const closure = verifySecondaryRequestClosure({
+       requested: effectiveRequested,
+       exactComplete:
+         effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+           ? effectiveRequested
+           : 0,
+       knownZero:
+         effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
+           ? effectiveRequested
+           : 0,
+       rrTerminated:
+         effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.RR_TERMINATED
+           ? effectiveRequested
+           : 0,
+       qualifiedApprox:
+         effectiveQualified && nextQualification === SECONDARY_SAMPLE_QUALIFICATION.QUALIFIED_APPROX
+           ? effectiveRequested
+           : 0,
+       partial: effectiveQualified ? 0 : clampedCompleted,
+       cpuEncodedUnverified: 0,
+       waitDependency: effectiveQualified ? 0 : remainingPending,
+       waitBudget: 0,
+       inCommandContinuation: effectiveQualified ? 0 : clampedContinuation,
+       queuedReplay: 0,
+       unsupported: 0,
+       invalid: 0,
+       cancelledStale: 0
+     });
+     updatedBatch = Object.freeze({
+       ...target,
+       taskState: nextState,
+       sampleQualification: nextQualification,
+       requestedCount: effectiveRequested,
+       gpuWorkState: "gpu-verified",
+       gpuActualWorkCount: effectiveRequested,
+       gpuCompletedCount: clampedCompleted,
+       gpuPendingCount: remainingPending,
+       gpuContinuationCount: clampedContinuation,
+       reason: effectiveQualified
+         ? null
+         : (details?.reason ??
+            target.reason ??
+            (clampedContinuation > 0 && remainingPending === 0
+              ? "gpu continuation rays survived current service wave envelope"
+              : "gpu pending count non-zero")),
+       closure
+     });
+   }
+
+   batches.set(targetKey, updatedBatch);
+   const aggregated = this.aggregateDomainBatches(domain, command.id, batches);
+   this.lastDomainReceipts.set(domain, aggregated);
+   for (const listener of this.domainReceiptListeners) {
+     listener(aggregated);
+   }
+   return aggregated;
  }
 
  encode(command:GPUCommandContext,input:SecondaryTransportInput,borrowed?:SecondaryTransportScratch):SecondaryTransportEncoding{
@@ -1618,23 +1786,27 @@ export class SecondaryTransport {
                taskState === SECONDARY_TASK_STATE.CANCELLED_STALE ? requestedCount : 0
            })
          : null;
-     this.recordDomainTaskReceipt(command, {
-       domain: input.domain,
-       commandId: command.id,
-       taskState,
-       sampleQualification,
-       requestedCount,
-       cpuEncodedCount,
-       admittedCount: cpuEncodedCount,
-       gpuWorkState: cpuEncodedCount > 0 ? "gpu-indirect-unread" : "not-encoded",
-       gpuActualWorkCount: null,
-       gpuCompletedCount: null,
-       gpuPendingCount: null,
-       gpuContinuationCount: null,
-       encodedWaves,
-       reason,
-       closure
-     });
+     this.recordDomainTaskReceipt(
+       command,
+       {
+         domain: input.domain,
+         commandId: command.id,
+         taskState,
+         sampleQualification,
+         requestedCount,
+         cpuEncodedCount,
+         admittedCount: cpuEncodedCount,
+         gpuWorkState: cpuEncodedCount > 0 ? "gpu-indirect-unread" : "not-encoded",
+         gpuActualWorkCount: null,
+         gpuCompletedCount: null,
+         gpuPendingCount: null,
+         gpuContinuationCount: null,
+         encodedWaves,
+         reason,
+         closure
+       },
+       `encode:${serial}`
+     );
    };
    const pending = (
      reason: string,
@@ -1856,6 +2028,6 @@ export class SecondaryTransport {
    };
    service(waves);record(attemptedWaves);return snapshot();
  }
- retire():void{if(this.closed)return;this.closed=true;this.sourceExactFallback?.retire(this);this.sourceExactFallback=null;this.trackRetire(this.owner?.retire());this.owner=null;this.trackRetire(this.aux?.retire());this.aux=null;for(const local of this.localStates.values()){local.cancelled=true;this.trackRetire(local.task.promise.then(v=>v.retire(),()=>undefined));}this.localStates.clear();this.trackRetire(this.mediumOwner?.retire());this.mediumOwner=null;this.trackRetire(this.boundsOwner?.retire());this.boundsOwner=null;this.boundsPublication=null;this.pendingBoundsReceipt=null;this.bindGroups.clear();this.bindingCommand=null;this.lastCommandReceipt=null;this.lastAdmissionDecision=null;this.lastDomainReceipts.clear();this.domainReceiptListeners.clear();}
+ retire():void{if(this.closed)return;this.closed=true;this.sourceExactFallback?.retire(this);this.sourceExactFallback=null;this.trackRetire(this.owner?.retire());this.owner=null;this.trackRetire(this.aux?.retire());this.aux=null;for(const local of this.localStates.values()){local.cancelled=true;this.trackRetire(local.task.promise.then(v=>v.retire(),()=>undefined));}this.localStates.clear();this.trackRetire(this.mediumOwner?.retire());this.mediumOwner=null;this.trackRetire(this.boundsOwner?.retire());this.boundsOwner=null;this.boundsPublication=null;this.pendingBoundsReceipt=null;this.bindGroups.clear();this.bindingCommand=null;this.lastCommandReceipt=null;this.lastAdmissionDecision=null;this.lastDomainReceipts.clear();this.commandDomainBatches.clear();this.domainReceiptListeners.clear();}
 }
 

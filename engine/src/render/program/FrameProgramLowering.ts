@@ -2335,20 +2335,21 @@ function compileSceneGraph(
                       );
                       return ok ? true : { ok: false, failureQualification: "pending" as const, reason: reason ?? undefined };
                     })
-                  : (pending
+                  : curReflTask !== undefined
+                    ? Promise.resolve().then(() => {
+                        frame.secondaryTransport?.resolveDomainGpuQualification(
+                          command,
+                          "reflection",
+                          false,
+                          {
+                            reason: "reflection GPU actual work and completion counters unavailable"
+                          }
+                        );
+                        return false;
+                      })
+                    : pending
                       ? qualifyCounterZero(command, pending.buffer, pending.byteOffset)
-                      : Promise.resolve(false)
-                    ).then((ok) => {
-                      frame.secondaryTransport?.resolveDomainGpuQualification(
-                        command,
-                        "reflection",
-                        ok,
-                        {
-                          reason: ok ? null : "actual reflection source/visibility/medium support pending"
-                        }
-                      );
-                      return ok;
-                    });
+                      : Promise.resolve(false);
               receipt.qualifyGpu(
                 "reflection",
                 command,
@@ -3331,12 +3332,16 @@ function compileSceneGraph(
             preCulledEmitterCount: preCulledEmitters
           });
           encoded = result.encoded;
-          causticsQualification = result.qualification;
+          const prospectiveExact =
+            result.encoded &&
+            result.outcome === "encoded" &&
+            Boolean(f.startupOpticalReceipt?.wants("caustics"));
+          causticsQualification = prospectiveExact ? "exact-complete" : result.qualification;
           causticsValid =
-            result.qualification === "exact-complete" ||
-            result.qualification === "no-demand" ||
-            result.qualification === "known-zero";
-          causticsReason = result.reason;
+            causticsQualification === "exact-complete" ||
+            causticsQualification === "no-demand" ||
+            causticsQualification === "known-zero";
+          causticsReason = prospectiveExact ? null : result.reason;
         } else if (!bounds && !(casters && casters.length > 0) && preCulledCasters === 0) {
           causticsQualification = "no-demand";
           causticsValid = true;
@@ -3372,6 +3377,60 @@ function compileSceneGraph(
             causticsReason,
             causticsQualification
           );
+          if (encoded && causticsOwner && f.startupOpticalReceipt.wants("caustics")) {
+            const pendingBuf = causticsOwner.lastOpticalPendingBuffer;
+            const causticsQualified =
+              pendingBuf &&
+              pendingBuf.commandId === command.id &&
+              pendingBuf.byteOffset + 4 <= pendingBuf.buffer.size
+                ? Promise.all([
+                    readQualifiedCounterSlices(command, "Startup caustics GPU qualification", [
+                      { source: pendingBuf.buffer, offset: pendingBuf.byteOffset, wordCount: 1 }
+                    ]),
+                    shadowQuery
+                      ? shadowQuery.missingGeometryQualification(command)
+                      : Promise.resolve(true)
+                  ]).then(([words, geomOk]) => {
+                    const gpuPending = words && words.length >= 1 ? words[0]! : null;
+                    const geomReason = !geomOk
+                      ? "refractive caustics intersected missing source geometry"
+                      : null;
+                    const updated = causticsOwner.resolveGpuQualification(
+                      command.id,
+                      gpuPending,
+                      geomReason
+                    );
+                    if (gpuPending === 0 && geomOk) {
+                      return true;
+                    }
+                    return {
+                      ok: false,
+                      failureQualification: "pending" as const,
+                      reason:
+                        updated?.reason ??
+                        "refractive caustics GPU trace left unresolved geometry, coverage, or continuation overflow"
+                    };
+                  })
+                : Promise.resolve().then(() => {
+                    const updated = causticsOwner.resolveGpuQualification(
+                      command.id,
+                      null,
+                      "caustics GPU pending counter readback unavailable"
+                    );
+                    return {
+                      ok: false,
+                      failureQualification: "pending" as const,
+                      reason: updated?.reason ?? "caustics GPU pending counter readback unavailable"
+                    };
+                  });
+            f.startupOpticalReceipt.qualifyGpu(
+              "caustics",
+              command,
+              causticsQualified,
+              "refractive caustics GPU trace left unresolved geometry, coverage, or continuation overflow",
+              "pending"
+            );
+          }
         }
         if (!encoded) {
           command.gpu_encoder.copyTextureToTexture(
@@ -4016,14 +4075,16 @@ function compileSceneGraph(
                   });
                   return ok ? true : { ok: false, failureQualification: "pending" as const, reason: reason ?? undefined };
                 })
-              : (pending ? qualifyCounterZero(command, pending) : Promise.resolve(false)).then(
-                  (ok) => {
-                    f.secondaryTransport?.resolveDomainGpuQualification(command, "glass", ok, {
-                      reason: ok ? null : "actual glass optical path pending"
+              : curGlass !== undefined
+                ? Promise.resolve().then(() => {
+                    f.secondaryTransport?.resolveDomainGpuQualification(command, "glass", false, {
+                      reason: "glass GPU actual work and completion counters unavailable"
                     });
-                    return ok;
-                  }
-                );
+                    return false;
+                  })
+                : pending
+                  ? qualifyCounterZero(command, pending)
+                  : Promise.resolve(false);
           f.startupOpticalReceipt.qualifyGpu(
             "glass",
             command,

@@ -83,15 +83,29 @@ fn abs_cross(a: vec3f, b: vec3f) -> vec3f {
   return a.yzx * b.zxy + a.zxy * b.yzx;
 }
 
-fn solid_point_behind(ord: u32, tri: GiCwbvh8Tri, p: vec3f, mirror: bool) -> bool {
-  let pRel = p - solid_translation(ord);
-  let a = solid_linear(ord, vec3f(tri.v0x, tri.v0y, tri.v0z));
-  let b = solid_linear(ord, vec3f(tri.v1x, tri.v1y, tri.v1z));
-  let c = solid_linear(ord, vec3f(tri.v2x, tri.v2y, tri.v2z));
+// Certified IEEE-754 half-space sign of pRel against affine-transformed face (a, b, c):
+//   -2 = degenerate non-collapsed or non-finite normal (fail-closed)
+//   -1 = strictly behind outward plane (signed < -bound)
+//    0 = within IEEE uncertainty band [-bound, +bound]
+//   +1 = strictly outside outward plane (signed > +bound)
+//    2 = collapsed 2-vertex UV-pole simplex (zero 1-boundary, carries no plane)
+fn solid_face_halfspace_sign(
+  a: vec3f,
+  b: vec3f,
+  c: vec3f,
+  pRel: vec3f,
+  mirror: bool
+) -> i32 {
+  if (all(a == b) || all(b == c) || all(a == c)) {
+    return 2;
+  }
   let e = b - a;
   let f = c - a;
-  let q = p - a;
+  let q = pRel - a;
   let n = select(cross(e, f), -cross(e, f), mirror);
+  if (all(n == vec3f(0.0)) || !all(abs(n) < vec3f(1.0e20))) {
+    return -2;
+  }
   let gamma = 0.00000095367431640625;
   let tiny = 1.0e-36;
   let ae = abs(e);
@@ -102,8 +116,26 @@ fn solid_point_behind(ord: u32, tri: GiCwbvh8Tri, p: vec3f, mirror: bool) -> boo
   let dq = aq * gamma + vec3f(tiny);
   let dn = abs_cross(ae, df) + abs_cross(de, af) + abs_cross(de, df) + gamma * abs_cross(ae, af) + vec3f(tiny);
   let bound = dot(abs(n), dq) + dot(dn, aq + dq) + gamma * dot(abs(n), aq) + tiny;
+  if (!(bound >= 0.0)) {
+    return -2;
+  }
   let signed = dot(n, q);
-  return all(abs(n) < vec3f(1.0e20)) && bound >= 0.0 && signed < -bound;
+  if (signed < -bound) {
+    return -1;
+  }
+  if (signed > bound) {
+    return 1;
+  }
+  return 0;
+}
+
+fn solid_point_behind(ord: u32, tri: GiCwbvh8Tri, p: vec3f, mirror: bool) -> bool {
+  let pRel = p - solid_translation(ord);
+  let a = solid_linear(ord, vec3f(tri.v0x, tri.v0y, tri.v0z));
+  let b = solid_linear(ord, vec3f(tri.v1x, tri.v1y, tri.v1z));
+  let c = solid_linear(ord, vec3f(tri.v2x, tri.v2y, tri.v2z));
+  let hs = solid_face_halfspace_sign(a, b, c, pRel, mirror);
+  return hs == -1 || hs == 2;
 }
 
 // Exact Voronoi projection of point p onto triangle (a, b, c) (Ericson 5.1.5).
@@ -406,8 +438,13 @@ fn solid_component_evaluate_point(
   let tiny = 1.0e-30;
   let t0 = solid_translation(cert.id.x);
   let pRel = p - t0;
+  let isSingleConvex =
+    cert.volInfo.y == 1u && (cert.volInfo.z & GI_MEDIUM_CERT_FLAG_ALL_CONVEX) != 0u;
   var totalTris = 0u;
   var compTris = 0u;
+  var nonCollapsedTris = 0u;
+  var convexAllBehind = true;
+  var convexAnyOutside = false;
   var solidAngleSum = 0.0;
 
   for (var k = 0u; k < cert.desc.y; k++) {
@@ -444,6 +481,25 @@ fn solid_component_evaluate_point(
       out.compLo = min(out.compLo, triLoRel + t0);
       out.compHi = max(out.compHi, triHiRel + t0);
 
+      if (all(aRel == bRel) || all(bRel == cRel) || all(aRel == cRel)) {
+        continue;
+      }
+      nonCollapsedTris += 1u;
+
+      if (isSingleConvex) {
+        let hs = solid_face_halfspace_sign(aRel, bRel, cRel, pRel, cert.mirror);
+        if (hs == -2) {
+          return out;
+        }
+        if (hs != -1) {
+          convexAllBehind = false;
+        }
+        if (hs == 1) {
+          convexAnyOutside = true;
+        }
+        continue;
+      }
+
       let relScale = max(max(abs(pRel), abs(triLoRel)), abs(triHiRel));
       let posErr = relScale * gamma + vec3f(tiny);
       if (all(pRel >= triLoRel - posErr) && all(pRel <= triHiRel + posErr)) {
@@ -466,8 +522,28 @@ fn solid_component_evaluate_point(
       let ua = pa / la;
       let ub = pb / lb;
       let uc = pc / lc;
-      let num = select(dot(ua, cross(ub, uc)), -dot(ua, cross(ub, uc)), cert.mirror);
-      let den = 1.0 + dot(ua, ub) + dot(ub, uc) + dot(uc, ua);
+      let rawNum = dot(pa, cross(bRel - aRel, cRel - aRel)) / ((la * lb) * lc);
+      let num = select(rawNum, -rawNum, cert.mirror);
+      let dab = dot(ua, ub);
+      let dbc = dot(ub, uc);
+      let dca = dot(uc, ua);
+      var den = 0.0;
+      if (dab >= dbc && dab >= dca) {
+        let sbc = ub + uc;
+        let sca = uc + ua;
+        let diffAb = ua - ub;
+        den = 0.5 * ((dot(sbc, sbc) + dot(sca, sca)) - dot(diffAb, diffAb));
+      } else if (dbc >= dab && dbc >= dca) {
+        let sca = uc + ua;
+        let sab = ua + ub;
+        let diffBc = ub - uc;
+        den = 0.5 * ((dot(sca, sca) + dot(sab, sab)) - dot(diffBc, diffBc));
+      } else {
+        let sab = ua + ub;
+        let sbc = ub + uc;
+        let diffCa = uc - ua;
+        den = 0.5 * ((dot(sab, sab) + dot(sbc, sbc)) - dot(diffCa, diffCa));
+      }
       if (abs(num) <= tiny && den <= 0.0) {
         // Point lies directly on a triangle edge or interior in exact directions.
         return out;
@@ -476,7 +552,16 @@ fn solid_component_evaluate_point(
     }
   }
 
-  if (totalTris != cert.desc.z || compTris < 4u || !all(out.compLo <= out.compHi)) {
+  if (totalTris != cert.desc.z || compTris < 4u || nonCollapsedTris < 4u || !all(out.compLo <= out.compHi)) {
+    return out;
+  }
+
+  if (isSingleConvex) {
+    if (convexAllBehind) {
+      out.state = 1u;
+    } else if (convexAnyOutside) {
+      out.state = 0u;
+    }
     return out;
   }
 

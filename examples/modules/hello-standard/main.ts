@@ -1,3 +1,4 @@
+import { DEMO_CAPTURE_BUDGET } from "../../shared/devtools-host.ts";
 import { runExampleApp } from "../../shared/example-app.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { createHelloStandardScene, HELLO_STANDARD_VIEWS } from "./scene.ts";
@@ -13,8 +14,10 @@ runExampleApp({
   mode: "procedural",
   renderer: async (query) => {
     const cap = query.get("ecp") === "1" ? query.get("transportBudgetBytes") : null;
+    const captureEnabled = query.get("ecp") === "1" || query.get("devtools") !== "0";
     return {
       preset: "standard",
+      ...(captureEnabled ? { devtoolsBudget: DEMO_CAPTURE_BUDGET } : {}),
       ...(cap === null ? {} : { vramGovernor: { budgetBytes: Number(cap) } }),
       imageTextureKernels: await exampleImageKernels()
     };
