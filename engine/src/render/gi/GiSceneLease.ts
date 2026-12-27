@@ -42,6 +42,9 @@ export interface GiSceneLeaseCostBreakdown {
   readonly topReserveBytes: number;
   readonly availableCutBudgetBytes: number;
   readonly includeInlineCache: boolean;
+  readonly vgPageDirect?: boolean;
+  readonly boundedHotTriangleCacheBytes?: number;
+  readonly boundedHotTriangleCacheCapBytes?: number;
   readonly bytesPerPrimitiveTotal: number;
   readonly bytesPerClusterTotal: number;
   readonly residentPrimitiveCount: number;
@@ -119,22 +122,47 @@ function estimateCutIndexBytes(cut: GeometryQueryCut): number {
 const WEBGPU_PORTABLE_MAX_STORAGE_BUFFER_BINDING_BYTES = 128 * 1024 * 1024;
 const GI_DECODED_TRIANGLE_VERTEX_BYTES_PER_PRIMITIVE = 36;
 const GI_INLINE_ATTR_META_BYTES_PER_PRIMITIVE = 16;
-/** Exact per-primitive decoded CWBVH-8 triangle cache footprint (`36 B tri + 4 B orig + 12 B normal + 16 B Core8 meta copy = 68 B`). */
-const GI_INLINE_CACHE_BYTES_PER_PRIMITIVE =
+const GI_LEGACY_INLINE_CACHE_BYTES_PER_PRIMITIVE =
   GI_DECODED_TRIANGLE_VERTEX_BYTES_PER_PRIMITIVE + GI_INLINE_ATTR_META_BYTES_PER_PRIMITIVE;
-/** Additional Core8 merged-meta arena copy bytes per primitive (`4 B triOrig + 12 B triNormals`) so Core8 never fails after cache admission. */
-const GI_CORE8_META_BYTES_PER_PRIMITIVE = 16;
-const GI_INLINE_CWBVH8_CLUSTER_NODE_BYTES = 160;
+const GI_LEGACY_CORE8_META_BYTES_PER_PRIMITIVE = 16;
+const GI_LEGACY_INLINE_CWBVH8_CLUSTER_NODE_BYTES = 160;
 
-function estimateCutBudgetBytes(cut: GeometryQueryCut, includeInlineCache: boolean): number {
-  const indexBytes = estimateCutIndexBytes(cut)+(cut.missingGroups?.length??0)*192;
+/**
+ * W4-PREREQ-1 VG-page-direct byte footprint:
+ * - `0 B/tri` flat decoded triangle buffer (`resident_bank_0..N` V5 pages read directly).
+ * - `4 B/tri` primitive remap word in `directories` + `4 B/tri` mirrored inside `Core8` merged arena = `8 B/tri` total.
+ * - Per-cluster extra above `estimateCutIndexBytes` (`180 B/cluster`):
+ *   - Partial cut (`missingGroups > 0`, micro-leaf subdivision off): `32 B` `GiClusterDecodeHeader` + `148 B` `Core8` copy + `56 B` outer CWBVH-8 = `236 B/cluster` (`416 B/cluster` total).
+ *   - Full exact cut (`missingGroups === 0`, `5`-node / `32`-leaf micro-tree active): `236 B + 912 B = 1,148 B/cluster` (`1,328 B/cluster` total).
+ */
+const GI_VG_DIRECT_CORE8_DIR_BYTES_PER_PRIMITIVE = 4;
+const GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_PARTIAL = 236;
+const GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_FULL = 1148;
+
+function estimateLegacyFlatTriCutBudgetBytes(cut: GeometryQueryCut, includeInlineCache: boolean): number {
+  const indexBytes = estimateCutIndexBytes(cut) + (cut.missingGroups?.length ?? 0) * 192;
   if (!includeInlineCache) {
     return indexBytes;
   }
   return (
     indexBytes +
-    cut.primitiveCount * (GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_CORE8_META_BYTES_PER_PRIMITIVE) +
-    cut.clusters.length * GI_INLINE_CWBVH8_CLUSTER_NODE_BYTES
+    cut.primitiveCount * (GI_LEGACY_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_LEGACY_CORE8_META_BYTES_PER_PRIMITIVE) +
+    cut.clusters.length * GI_LEGACY_INLINE_CWBVH8_CLUSTER_NODE_BYTES
+  );
+}
+
+function estimateCutBudgetBytes(cut: GeometryQueryCut, includeInlineCache: boolean): number {
+  const missingCount = cut.missingGroups?.length ?? 0;
+  const indexBytes = estimateCutIndexBytes(cut) + missingCount * 192;
+  if (!includeInlineCache) {
+    return indexBytes;
+  }
+  const clusterExtra =
+    missingCount === 0 ? GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_FULL : GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_PARTIAL;
+  return (
+    indexBytes +
+    cut.primitiveCount * GI_VG_DIRECT_CORE8_DIR_BYTES_PER_PRIMITIVE +
+    cut.clusters.length * clusterExtra
   );
 }
 
@@ -149,17 +177,24 @@ export function quantifyGiSceneLeaseCostBreakdown(input: {
   readonly queryBudgetBytes: number;
   readonly includeInlineCache: boolean;
   readonly maxStorageBufferBindingSize?: number;
+  readonly vgPageDirect?: boolean;
 }): GiSceneLeaseCostBreakdown {
   const topReserveBytes = estimateTopReserveBytes(input.instanceCount);
   const availableCutBudgetBytes = Math.max(0, Math.floor(input.queryBudgetBytes) - topReserveBytes);
   const includeInlineCache = input.includeInlineCache;
-  const bytesPerPrimitiveTotal =
-    4 + (includeInlineCache ? GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_CORE8_META_BYTES_PER_PRIMITIVE : 0);
+  const vgPageDirect = input.vgPageDirect === true;
+  const bytesPerPrimitiveTotal = vgPageDirect
+    ? 4 + (includeInlineCache ? GI_VG_DIRECT_CORE8_DIR_BYTES_PER_PRIMITIVE : 0)
+    : 4 + (includeInlineCache ? GI_LEGACY_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_LEGACY_CORE8_META_BYTES_PER_PRIMITIVE : 0);
   const bytesPerClusterTotal =
     GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES +
     4 +
     2 * GI_SCENE_NODE_BYTES +
-    (includeInlineCache ? GI_INLINE_CWBVH8_CLUSTER_NODE_BYTES : 0);
+    (includeInlineCache
+      ? vgPageDirect
+        ? GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_FULL
+        : GI_LEGACY_INLINE_CWBVH8_CLUSTER_NODE_BYTES
+      : 0);
 
   let residentPrimitiveCount = 0;
   let residentClusterCount = 0;
@@ -175,17 +210,22 @@ export function quantifyGiSceneLeaseCostBreakdown(input: {
       4 +
       cut.assets.length * GI_SCENE_ASSET_BYTES +
       (cut.missingGroups?.length ?? 0) * 192;
-    residentCutTotalBytes += estimateCutBudgetBytes(cut, includeInlineCache);
+    residentCutTotalBytes += vgPageDirect
+      ? estimateCutBudgetBytes(cut, includeInlineCache)
+      : estimateLegacyFlatTriCutBudgetBytes(cut, includeInlineCache);
   }
 
-  const residentDecodedTriangleBytes = includeInlineCache
-    ? residentPrimitiveCount * GI_DECODED_TRIANGLE_VERTEX_BYTES_PER_PRIMITIVE
-    : 0;
-  const residentInlineAttrMetaBytes = includeInlineCache
-    ? residentPrimitiveCount * GI_INLINE_ATTR_META_BYTES_PER_PRIMITIVE
-    : 0;
+  const residentDecodedTriangleBytes =
+    includeInlineCache && !vgPageDirect
+      ? residentPrimitiveCount * GI_DECODED_TRIANGLE_VERTEX_BYTES_PER_PRIMITIVE
+      : 0;
+  const residentInlineAttrMetaBytes =
+    includeInlineCache && !vgPageDirect
+      ? residentPrimitiveCount * GI_INLINE_ATTR_META_BYTES_PER_PRIMITIVE
+      : 0;
   const residentDuplicatedCore8MetaBytes = includeInlineCache
-    ? residentPrimitiveCount * GI_CORE8_META_BYTES_PER_PRIMITIVE
+    ? residentPrimitiveCount *
+      (vgPageDirect ? GI_VG_DIRECT_CORE8_DIR_BYTES_PER_PRIMITIVE : GI_LEGACY_CORE8_META_BYTES_PER_PRIMITIVE)
     : 0;
   const residentDirectoryPrimitiveBytes = residentPrimitiveCount * 4;
   const residentClusterBvhAndDirectoryBytes = residentClusterCount * bytesPerClusterTotal;
@@ -197,15 +237,33 @@ export function quantifyGiSceneLeaseCostBreakdown(input: {
   for (const cut of fullSourceCuts) {
     fullRequiredPrimitiveCount += cut.primitiveCount;
     fullRequiredClusterCount += cut.clusters.length;
-    fullRequiredCutBytes += estimateCutBudgetBytes(cut, includeInlineCache);
+    fullRequiredCutBytes += vgPageDirect
+      ? estimateCutBudgetBytes(cut, includeInlineCache)
+      : estimateLegacyFlatTriCutBudgetBytes(cut, includeInlineCache);
   }
 
   const maxBindingBytes = input.maxStorageBufferBindingSize ?? WEBGPU_PORTABLE_MAX_STORAGE_BUFFER_BINDING_BYTES;
+  const boundedHotCapBytes = 12 * 1024 * 1024;
+  const boundedHotTriangleCacheBytes =
+    vgPageDirect && includeInlineCache
+      ? Math.min(
+          residentPrimitiveCount * GI_DECODED_TRIANGLE_VERTEX_BYTES_PER_PRIMITIVE,
+          boundedHotCapBytes,
+          Math.floor(Math.max(0, availableCutBudgetBytes - residentCutTotalBytes) / 2)
+        )
+      : 0;
   return Object.freeze({
     queryBudgetBytes: Math.floor(input.queryBudgetBytes),
     topReserveBytes,
     availableCutBudgetBytes,
     includeInlineCache,
+    ...(vgPageDirect
+      ? {
+          vgPageDirect: true,
+          boundedHotTriangleCacheBytes,
+          boundedHotTriangleCacheCapBytes: boundedHotCapBytes
+        }
+      : {}),
     bytesPerPrimitiveTotal,
     bytesPerClusterTotal,
     residentPrimitiveCount,
@@ -218,8 +276,9 @@ export function quantifyGiSceneLeaseCostBreakdown(input: {
     residentClusterBvhAndDirectoryBytes,
     residentAssetAndMissingRecordBytes,
     residentCutTotalBytes,
-    reclaimableByVgPageDirectAndMetaDedupBytes:
-      residentDecodedTriangleBytes + residentDuplicatedCore8MetaBytes,
+    reclaimableByVgPageDirectAndMetaDedupBytes: vgPageDirect
+      ? 0
+      : residentDecodedTriangleBytes + residentDuplicatedCore8MetaBytes,
     fullRequiredPrimitiveCount,
     fullRequiredClusterCount,
     fullRequiredCutBytes,
@@ -295,8 +354,13 @@ export function selectExactLeaseCut(
     const overlaps=region==null||[0,1,2].every(axis=>index.view.getFloat32(group+44+axis*4,true)>=region.min[axis]!&&
       index.view.getFloat32(group+32+axis*4,true)<=region.max[axis]!);
     item.wanted||=preferred[asset]===true&&overlaps;
-    item.bytes+=GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES+4+2*GI_SCENE_NODE_BYTES+(includeInlineCache?160:0)+
-      (index.view.getUint32(index.clusters+cluster*8+4,true)&65535)*(4+(includeInlineCache?GI_INLINE_CACHE_BYTES_PER_PRIMITIVE+GI_CORE8_META_BYTES_PER_PRIMITIVE:0));
+    item.bytes +=
+      GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES +
+      4 +
+      2 * GI_SCENE_NODE_BYTES +
+      (includeInlineCache ? GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_PARTIAL : 0) +
+      (index.view.getUint32(index.clusters + cluster * 8 + 4, true) & 65535) *
+        (4 + (includeInlineCache ? GI_VG_DIRECT_CORE8_DIR_BYTES_PER_PRIMITIVE : 0));
   }
   const empty=geometryQueryPartialExactCut(full,new Set());
   let bytes=estimateCutBudgetBytes(empty,includeInlineCache);
@@ -365,12 +429,15 @@ export function estimateProductsFitGiInlineCache(
   if (totalLeafClusters === 0 || totalLeafPrimitives === 0) {
     return true;
   }
-  const cacheBytes = totalLeafPrimitives * 36;
-  const totalCacheAndMeta = totalLeafPrimitives * GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + totalLeafClusters * 160;
+  const buildGroupsY = Math.ceil(totalLeafClusters / 65535);
+  const directoryAndHeaderBytes = totalLeafClusters * 148 + totalLeafPrimitives * 4;
+  const totalQueryBytes =
+    totalLeafPrimitives * (4 + GI_VG_DIRECT_CORE8_DIR_BYTES_PER_PRIMITIVE) +
+    totalLeafClusters * (GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES + 4 + 2 * GI_SCENE_NODE_BYTES + GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_FULL);
   if (
-    totalLeafClusters <= maxWorkgroups &&
-    cacheBytes <= maxBinding &&
-    totalCacheAndMeta <= queryBytes * 0.85
+    buildGroupsY <= maxWorkgroups &&
+    directoryAndHeaderBytes <= maxBinding &&
+    totalQueryBytes <= queryBytes * 0.85
   ) {
     return true;
   }
@@ -460,20 +527,22 @@ export class GiSceneLease {
       const maxWorkgroups = this.device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
       let totalClusters = 0;
       let totalPrimitives = 0;
-      let totalIndexBytes = 0;
+      let totalCutBytes = 0;
       for (const cut of pending.cuts) {
         totalClusters += cut!.clusters.length;
         totalPrimitives += cut!.primitiveCount;
-        totalIndexBytes += estimateCutIndexBytes(cut!);
+        totalCutBytes += estimateCutBudgetBytes(cut!, true);
       }
       const topReserve = estimateTopReserveBytes(pending.source.count);
-      const cacheBytes = totalPrimitives * 36;
-      const totalNeeded =
-        totalIndexBytes +
-        topReserve +
-        totalPrimitives * (GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_CORE8_META_BYTES_PER_PRIMITIVE) +
-        totalClusters * 160;
-      return totalClusters > 0 && totalClusters <= maxWorkgroups && cacheBytes <= maxBinding && totalNeeded <= pending.queryBytes;
+      const buildGroupsY = totalClusters > 0 ? Math.ceil(totalClusters / 65535) : 0;
+      const directoryAndHeaderBytes = totalClusters * 148 + totalPrimitives * 4;
+      const totalNeeded = totalCutBytes + topReserve;
+      return (
+        totalClusters > 0 &&
+        buildGroupsY <= maxWorkgroups &&
+        directoryAndHeaderBytes <= maxBinding &&
+        totalNeeded <= pending.queryBytes
+      );
     }
     return null;
   }
@@ -935,17 +1004,21 @@ export class GiSceneLease {
       }
       throw error;
     }
-    const minimumIndexBytes = leases.reduce(
-      (total, lease) =>
+    const minimumIndexBytes = leases.reduce((total, lease) => {
+      const missingCount = lease.cut.missingGroups?.length ?? 0;
+      const clusterExtra = this.requireInlineCache
+        ? missingCount === 0
+          ? GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_FULL
+          : GI_VG_DIRECT_CLUSTER_EXTRA_BYTES_PARTIAL
+        : 0;
+      return (
         total +
         lease.metadataByteLength +
         lease.cut.assets.length * GI_SCENE_ASSET_BYTES +
-        lease.cut.clusters.length * (2 * GI_SCENE_NODE_BYTES + (this.requireInlineCache ? 160 : 0)) +
-        (this.requireInlineCache
-          ? lease.cut.primitiveCount * (GI_INLINE_CACHE_BYTES_PER_PRIMITIVE + GI_CORE8_META_BYTES_PER_PRIMITIVE)
-          : 0),
-      0
-    );
+        lease.cut.clusters.length * (2 * GI_SCENE_NODE_BYTES + clusterExtra) +
+        (this.requireInlineCache ? lease.cut.primitiveCount * GI_VG_DIRECT_CORE8_DIR_BYTES_PER_PRIMITIVE : 0)
+      );
+    }, 0);
     if (minimumIndexBytes + topReserveBytes > pending.queryBytes) {
       for (const lease of leases) lease.release();
       if(this.stepDownFineCut(pending))this.abandon(pending);
@@ -1045,7 +1118,8 @@ export class GiSceneLease {
         instanceCount: pending.source.count,
         queryBudgetBytes: pending.queryBytes,
         includeInlineCache: this.requireInlineCache,
-        maxStorageBufferBindingSize: this.device.limits.maxStorageBufferBindingSize
+        maxStorageBufferBindingSize: this.device.limits.maxStorageBufferBindingSize,
+        vgPageDirect: true
       });
       const support:GiSceneGeometrySupport=Object.freeze({exactAssetCount,omittedAssetCount,unrepresentedAssetCount,unmatchedInstanceCount:unmatched,missingSubtreeCount,
         scope:omittedAssetCount===0&&unmatched===0?"global-exact-assets":"partial-exact-assets",selectionDomain:domain,costBreakdown});

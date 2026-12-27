@@ -886,3 +886,9 @@ export class GiSceneMaterials extends GiGpuOwner {
     if (sharedPass === undefined||ownGatedPass) evaluate.end();
   }
 }
+
+const CANONICAL_GI_MATERIALS_ENCODE = GiSceneMaterials.prototype.encode;
+
+export function giMaterialsEncodeInterposed(): boolean {
+  return GiSceneMaterials.prototype.encode !== CANONICAL_GI_MATERIALS_ENCODE;
+}

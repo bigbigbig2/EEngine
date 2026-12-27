@@ -129,11 +129,14 @@ fn solid_face_halfspace_sign(
   return 0;
 }
 
-fn solid_point_behind(ord: u32, tri: GiCwbvh8Tri, p: vec3f, mirror: bool) -> bool {
+fn solid_point_behind(ord: u32, tri: shi_core_v5_ClusterTri, p: vec3f, mirror: bool) -> bool {
+  if (!tri.valid) {
+    return false;
+  }
   let pRel = p - solid_translation(ord);
-  let a = solid_linear(ord, vec3f(tri.v0x, tri.v0y, tri.v0z));
-  let b = solid_linear(ord, vec3f(tri.v1x, tri.v1y, tri.v1z));
-  let c = solid_linear(ord, vec3f(tri.v2x, tri.v2y, tri.v2z));
+  let a = solid_linear(ord, tri.v0);
+  let b = solid_linear(ord, tri.v1);
+  let c = solid_linear(ord, tri.v2);
   let hs = solid_face_halfspace_sign(a, b, c, pRel, mirror);
   return hs == -1 || hs == 2;
 }
@@ -398,15 +401,11 @@ fn solid_find_certified(boxIndex: u32, h: vec4u) -> SolidCertRef {
   return missing;
 }
 
-fn solid_tri_component(cert: SolidCertRef, triCacheIdx: u32) -> u32 {
+fn solid_tri_component(cert: SolidCertRef, clusterIdx: u32, lane: u32) -> u32 {
   if (cert.volInfo.y == 1u) {
     return 1u;
   }
-  let metaIdx = shi_core_cfg.offsets1.z + triCacheIdx;
-  if (metaIdx >= arrayLength(&shi_core_meta)) {
-    return 0u;
-  }
-  let origTriIdx = shi_core_meta[metaIdx] >> 7u;
+  let origTriIdx = shi_core_cluster_orig_tri(clusterIdx, lane);
   if (origTriIdx >= cert.desc.z) {
     return 0u;
   }
@@ -450,27 +449,29 @@ fn solid_component_evaluate_point(
   for (var k = 0u; k < cert.desc.y; k++) {
     let range = bitcast<vec4u>(bounds[cert.rangeBase + k]);
     if (
-      range.x >= arrayLength(&shi_cwbvh8_tris) ||
+      range.x >= shi_core_cfg.offsets1.w ||
       range.y == 0u ||
-      range.y > arrayLength(&shi_cwbvh8_tris) - range.x ||
+      range.y > 128u ||
       range.y > cert.desc.z - totalTris
     ) {
       return out;
     }
     totalTris += range.y;
     for (var t = 0u; t < range.y; t++) {
-      let triIdx = range.x + t;
-      let compId = solid_tri_component(cert, triIdx);
+      let compId = solid_tri_component(cert, range.x, t);
       if (compId == 0u) {
         return out;
       }
       if (compId != targetComp) {
         continue;
       }
-      let tri = shi_cwbvh8_tris[triIdx];
-      let aRel = solid_linear(cert.id.x, vec3f(tri.v0x, tri.v0y, tri.v0z));
-      let bRel = solid_linear(cert.id.x, vec3f(tri.v1x, tri.v1y, tri.v1z));
-      let cRel = solid_linear(cert.id.x, vec3f(tri.v2x, tri.v2y, tri.v2z));
+      let tri = shi_core_load_cluster_tri(range.x, t);
+      if (!tri.valid) {
+        return out;
+      }
+      let aRel = solid_linear(cert.id.x, tri.v0);
+      let bRel = solid_linear(cert.id.x, tri.v1);
+      let cRel = solid_linear(cert.id.x, tri.v2);
       if (compTris == 0u) {
         out.sampleVertex = aRel + t0;
       }
@@ -585,16 +586,16 @@ fn solid_convex_single_inside(p: vec3f, boxIndex: u32, cert: SolidCertRef, lid: 
   for (var k = 0u; k < cert.desc.y; k++) {
     let range = bitcast<vec4u>(bounds[cert.rangeBase + k]);
     if (
-      range.x >= arrayLength(&shi_cwbvh8_tris) ||
+      range.x >= shi_core_cfg.offsets1.w ||
       range.y == 0u ||
-      range.y > arrayLength(&shi_cwbvh8_tris) - range.x ||
+      range.y > 128u ||
       range.y > cert.desc.z - count
     ) {
       return unknown;
     }
     count += range.y;
     for (var t = 0u; t < range.y; t++) {
-      if (!solid_point_behind(cert.id.x, shi_cwbvh8_tris[range.x + t], p, cert.mirror)) {
+      if (!solid_point_behind(cert.id.x, shi_core_load_cluster_tri(range.x, t), p, cert.mirror)) {
         return unknown;
       }
     }
@@ -658,7 +659,7 @@ fn solid_point_behind_all_convex_faces(p: vec3f, outerCert: SolidCertRef) -> boo
   for (var k = 0u; k < outerCert.desc.y; k++) {
     let range = bitcast<vec4u>(bounds[outerCert.rangeBase + k]);
     for (var t = 0u; t < range.y; t++) {
-      if (!solid_point_behind(outerCert.id.x, shi_cwbvh8_tris[range.x + t], p, outerCert.mirror)) {
+      if (!solid_point_behind(outerCert.id.x, shi_core_load_cluster_tri(range.x, t), p, outerCert.mirror)) {
         return false;
       }
     }
@@ -694,14 +695,16 @@ fn solid_prove_strict_nesting(
     for (var ki = 0u; ki < innerCert.desc.y; ki++) {
       let rIn = bitcast<vec4u>(bounds[innerCert.rangeBase + ki]);
       for (var ti = 0u; ti < rIn.y; ti++) {
-        let idxIn = rIn.x + ti;
-        if (solid_tri_component(innerCert, idxIn) != innerComp) {
+        if (solid_tri_component(innerCert, rIn.x, ti) != innerComp) {
           continue;
         }
-        let triIn = shi_cwbvh8_tris[idxIn];
-        let a0 = solid_world(innerCert.id.x, vec3f(triIn.v0x, triIn.v0y, triIn.v0z));
-        let a1 = solid_world(innerCert.id.x, vec3f(triIn.v1x, triIn.v1y, triIn.v1z));
-        let a2 = solid_world(innerCert.id.x, vec3f(triIn.v2x, triIn.v2y, triIn.v2z));
+        let triIn = shi_core_load_cluster_tri(rIn.x, ti);
+        if (!triIn.valid) {
+          return false;
+        }
+        let a0 = solid_world(innerCert.id.x, triIn.v0);
+        let a1 = solid_world(innerCert.id.x, triIn.v1);
+        let a2 = solid_world(innerCert.id.x, triIn.v2);
         if (
           !solid_point_behind_all_convex_faces(a0, outerCert) ||
           !solid_point_behind_all_convex_faces(a1, outerCert) ||
@@ -730,28 +733,32 @@ fn solid_prove_strict_nesting(
   for (var ki = 0u; ki < innerCert.desc.y; ki++) {
     let rIn = bitcast<vec4u>(bounds[innerCert.rangeBase + ki]);
     for (var ti = 0u; ti < rIn.y; ti++) {
-      let idxIn = rIn.x + ti;
-      if (solid_tri_component(innerCert, idxIn) != innerComp) {
+      if (solid_tri_component(innerCert, rIn.x, ti) != innerComp) {
         continue;
       }
-      let triIn = shi_cwbvh8_tris[idxIn];
-      let a0 = solid_world(innerCert.id.x, vec3f(triIn.v0x, triIn.v0y, triIn.v0z));
-      let a1 = solid_world(innerCert.id.x, vec3f(triIn.v1x, triIn.v1y, triIn.v1z));
-      let a2 = solid_world(innerCert.id.x, vec3f(triIn.v2x, triIn.v2y, triIn.v2z));
+      let triIn = shi_core_load_cluster_tri(rIn.x, ti);
+      if (!triIn.valid) {
+        return false;
+      }
+      let a0 = solid_world(innerCert.id.x, triIn.v0);
+      let a1 = solid_world(innerCert.id.x, triIn.v1);
+      let a2 = solid_world(innerCert.id.x, triIn.v2);
       let aLo = min(a0, min(a1, a2)) - sepVec;
       let aHi = max(a0, max(a1, a2)) + sepVec;
 
       for (var ko = 0u; ko < outerCert.desc.y; ko++) {
         let rOut = bitcast<vec4u>(bounds[outerCert.rangeBase + ko]);
         for (var to = 0u; to < rOut.y; to++) {
-          let idxOut = rOut.x + to;
-          if (solid_tri_component(outerCert, idxOut) != outerComp) {
+          if (solid_tri_component(outerCert, rOut.x, to) != outerComp) {
             continue;
           }
-          let triOut = shi_cwbvh8_tris[idxOut];
-          let b0 = solid_world(outerCert.id.x, vec3f(triOut.v0x, triOut.v0y, triOut.v0z));
-          let b1 = solid_world(outerCert.id.x, vec3f(triOut.v1x, triOut.v1y, triOut.v1z));
-          let b2 = solid_world(outerCert.id.x, vec3f(triOut.v2x, triOut.v2y, triOut.v2z));
+          let triOut = shi_core_load_cluster_tri(rOut.x, to);
+          if (!triOut.valid) {
+            return false;
+          }
+          let b0 = solid_world(outerCert.id.x, triOut.v0);
+          let b1 = solid_world(outerCert.id.x, triOut.v1);
+          let b2 = solid_world(outerCert.id.x, triOut.v2);
           let bLo = min(b0, min(b1, b2));
           let bHi = max(b0, max(b1, b2));
           if (any(aHi < bLo) || any(bHi < aLo)) {

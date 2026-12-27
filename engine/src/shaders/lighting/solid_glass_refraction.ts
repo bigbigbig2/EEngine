@@ -26,7 +26,11 @@ import { giMissingLeafFeedbackWgsl } from "../gi/gi_missing_leaf_feedback.js";
  *    front Fresnel reflection and transmitted radiance (`<= 1.0%` vs T0 analytic truth).
  * 6. Strictly on-demand: `0 Pass / 0 B` when no refractive glass is visible.
  */
-import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
+import {
+  giCwbvh8RefractTraceCore8InlineWgsl,
+  giSplitResidentBanksWgsl,
+  giV5ClusterDecodeHelpersWgsl
+} from "../gi/gi_cwbvh8.js";
 import { GI_CORE8_ALPHA_FLAGS } from "../gi/gi_core8_alpha.js";
 import { GLASS_ALPHA_ABI_WGSL, GLASS_ALPHA_TRACE_BINDINGS_WGSL } from "./glass_alpha_resume.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
@@ -2108,16 +2112,12 @@ export function solidGlassRefractionWgsl(
   lightingTerms = false,
   withSharc = false,
   withWpo = false,
-  rgbExtinction=false,directionalIncident=false
+  rgbExtinction=false,directionalIncident=false,
+  bankCount = 1
 ): string {
   const cwbvhBlock = withCwbvh
     ? /* wgsl */ `
 ${GLASS_TRACE_RECORD_WGSL}
-struct GiCwbvh8Tri {
-  v0x: f32, v0y: f32, v0z: f32,
-  v1x: f32, v1y: f32, v1z: f32,
-  v2x: f32, v2y: f32, v2z: f32,
-}
 struct GiCwbvh8ShadowOptics {
   sigmaAIor: vec4f,
   optMeta: vec4u,
@@ -2135,9 +2135,38 @@ struct GlassHitNormals {
   worldNormal: vec3f,
   worldGeomNormal: vec3f,
 }
-@group(1) @binding(0) var<storage, read> shi_cwbvh8_tris: array<GiCwbvh8Tri>;
+${giSplitResidentBanksWgsl(1, 0, 14, bankCount, "glass_core_v5")}
 @group(1) @binding(1) var<storage, read> shi_core_meta: array<u32>;
 @group(1) @binding(2) var<uniform> shi_core_cfg: GiCore8MetaConfig;
+
+fn glass_core_meta_word(word: u32) -> u32 {
+  return shi_core_meta[word];
+}
+fn glass_core_meta_len() -> u32 {
+  return arrayLength(&shi_core_meta);
+}
+${giV5ClusterDecodeHelpersWgsl(
+  "glass_core_v5",
+  "glass_core_v5_bank_word",
+  "glass_core_v5_bank_len",
+  "glass_core_meta_word",
+  "glass_core_meta_len"
+)}
+fn glass_core_meta_base() -> u32 {
+  return shi_core_cfg.offsets1.z + shi_core_cfg.limits.z;
+}
+fn glass_core_orig_tri(hitRef: u32) -> u32 {
+  let clusterIdx = hitRef >> 7u;
+  if (clusterIdx >= shi_core_cfg.offsets1.w) {
+    return 0xffffffffu;
+  }
+  return glass_core_v5_cluster_orig_tri(
+    shi_core_cfg.offsets1.z,
+    glass_core_meta_base(),
+    clusterIdx,
+    hitRef & 127u
+  );
+}
 ${withWpo ? /* wgsl */ `
 ${worldWpoVertexWgsl(1,11,12,13)}
 fn shi_wpo_word(at:u32)->u32{return shi_core_meta[shi_core_cfg.offsets3.x+at];}
@@ -2204,10 +2233,19 @@ fn glass_authored_profile_base(slot:u32)->u32{
   return 0xffffffffu;
 }
 fn glass_decode_tri_normals(hit: GlassPostHit) -> GlassHitNormals {
-  let tri = shi_cwbvh8_tris[hit.triIdx];
-  let v0 = vec3f(tri.v0x, tri.v0y, tri.v0z);
-  let e1 = vec3f(tri.v1x, tri.v1y, tri.v1z) - v0;
-  let e2 = vec3f(tri.v2x, tri.v2y, tri.v2z) - v0;
+  let clusterIdx = hit.triIdx >> 7u;
+  let origLane = hit.triIdx & 127u;
+  if (clusterIdx >= shi_core_cfg.offsets1.w) {
+    return GlassHitNormals(vec3f(0.0, 1.0, 0.0), vec3f(0.0, 1.0, 0.0));
+  }
+  let metaBase = glass_core_meta_base();
+  let tri = glass_core_v5_load_cluster_tri(shi_core_cfg.offsets1.z, metaBase, clusterIdx, origLane);
+  if (!tri.valid) {
+    return GlassHitNormals(vec3f(0.0, 1.0, 0.0), vec3f(0.0, 1.0, 0.0));
+  }
+  let v0 = tri.v0;
+  let e1 = tri.v1 - v0;
+  let e2 = tri.v2 - v0;
   let local_n = cross(e1, e2);
   let ord = hit.ord;
   let ord_flags = shi_inst_flags(ord);
@@ -2221,17 +2259,9 @@ fn glass_decode_tri_normals(hit: GlassPostHit) -> GlassHitNormals {
   let wgl2 = dot(wgn, wgn);
   let geom_n = select(vec3f(0.0, 1.0, 0.0), wgn * inverseSqrt(max(wgl2, 1.0e-18)), wgl2 > 1.0e-18);
   var surf_n = geom_n;
-  if (hit.triIdx < shi_core_cfg.counts.w) {
-    let nb = shi_core_cfg.offsets1.w + hit.triIdx * 3u;
-    let w0 = shi_core_meta[nb];
-    let w1 = shi_core_meta[nb + 1u];
-    let w2 = shi_core_meta[nb + 2u];
-    if ((w0 | w1 | w2) != 0u) {
-      let vn0 = glass_oct_decode(unpack2x16snorm(w0));
-      let vn1 = glass_oct_decode(unpack2x16snorm(w1));
-      let vn2 = glass_oct_decode(unpack2x16snorm(w2));
-      let bw = max(0.0, 1.0 - hit.baryUV.x - hit.baryUV.y);
-      let ls = vn0 * bw + vn1 * hit.baryUV.x + vn2 * hit.baryUV.y;
+  if (shi_core_cfg.counts.w > 0u) {
+    let ls = glass_core_v5_cluster_smooth_normal(metaBase, clusterIdx, origLane, hit.baryUV);
+    if (dot(ls, ls) > 1.0e-12) {
       var wsn = vec3f(dot(m0, ls), dot(m1, ls), dot(m2, ls));
       let wsl2 = dot(wsn, wsn);
       if (wsl2 > 1.0e-12) {
@@ -2245,25 +2275,34 @@ fn glass_decode_tri_normals(hit: GlassPostHit) -> GlassHitNormals {
   }
   ${withWpo ? /* wgsl */ `
   if (ord_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active() {
-    let original=shi_core_meta[shi_core_cfg.offsets1.z+hit.triIdx]&127u;
-    let attrs=world_wpo_aux_triangle_from_index(hit.triIdx,original);
-    // Trace only emits confirmed WPO hit records from this same immutable query.
-    if !attrs.valid { return GlassHitNormals(vec3f(0.0),vec3f(0.0)); }
-    let instance=shi_wpo_instance(ord);
-    let w0=world_wpo_vertex(v0,attrs.normal.x,attrs.color.x,attrs.hasColor,instance);
-    let w1=world_wpo_vertex(vec3f(tri.v1x,tri.v1y,tri.v1z),attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
-    let w2=world_wpo_vertex(vec3f(tri.v2x,tri.v2y,tri.v2z),attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
-    let geom=cross(w1-w0,w2-w0);
-    let len2=dot(geom,geom);
-    if !(len2>1.0e-18) { return GlassHitNormals(vec3f(0.0),vec3f(0.0)); }
-    let wgn=geom*inverseSqrt(len2);
-    let bw=max(0.0,1.0-hit.baryUV.x-hit.baryUV.y);
-    let ls=world_wpo_oct_decode(attrs.normal.x)*bw+world_wpo_oct_decode(attrs.normal.y)*hit.baryUV.x+world_wpo_oct_decode(attrs.normal.z)*hit.baryUV.y;
-    let sn=vec3f(dot(m0,ls),dot(m1,ls),dot(m2,ls));
-    let sl2=dot(sn,sn);
-    var wn=wgn;
-    if sl2>1.0e-12 { let unit=sn*inverseSqrt(sl2); wn=select(unit,-unit,dot(unit,wgn)<0.0); }
-    return GlassHitNormals(wn,wgn);
+    let firstTri = glass_core_v5_cluster_first_tri(shi_core_cfg.offsets1.z, metaBase, clusterIdx);
+    if (firstTri == 0xffffffffu) {
+      return GlassHitNormals(vec3f(0.0), vec3f(0.0));
+    }
+    let attrs = world_wpo_aux_triangle_from_index(firstTri + origLane, origLane);
+    if (!attrs.valid) {
+      return GlassHitNormals(vec3f(0.0), vec3f(0.0));
+    }
+    let instance = shi_wpo_instance(ord);
+    let w0 = world_wpo_vertex(v0, attrs.normal.x, attrs.color.x, attrs.hasColor, instance);
+    let w1 = world_wpo_vertex(tri.v1, attrs.normal.y, attrs.color.y, attrs.hasColor, instance);
+    let w2 = world_wpo_vertex(tri.v2, attrs.normal.z, attrs.color.z, attrs.hasColor, instance);
+    let geom = cross(w1 - w0, w2 - w0);
+    let len2 = dot(geom, geom);
+    if !(len2 > 1.0e-18) {
+      return GlassHitNormals(vec3f(0.0), vec3f(0.0));
+    }
+    let wgn = geom * inverseSqrt(len2);
+    let bw = max(0.0, 1.0 - hit.baryUV.x - hit.baryUV.y);
+    let ls = world_wpo_oct_decode(attrs.normal.x) * bw + world_wpo_oct_decode(attrs.normal.y) * hit.baryUV.x + world_wpo_oct_decode(attrs.normal.z) * hit.baryUV.y;
+    let sn = vec3f(dot(m0, ls), dot(m1, ls), dot(m2, ls));
+    let sl2 = dot(sn, sn);
+    var wn = wgn;
+    if sl2 > 1.0e-12 {
+      let unit = sn * inverseSqrt(sl2);
+      wn = select(unit, -unit, dot(unit, wgn) < 0.0);
+    }
+    return GlassHitNormals(wn, wgn);
   }` : ""}
   return GlassHitNormals(surf_n, geom_n);
 }
@@ -2947,14 +2986,14 @@ fn main(
     } else if (refl_code == GLASS_UNRESOLVED || refl_code == GLASS_DEFERRED || refl_code==GLASS_BLOCKED) {
       refl_resolved = true;
     } else if (refl_code == GLASS_WORLD && (params.dims_flags.z & 16u) == 0u) {
-      post_r = glass_decode_world_record(trace_records_in[rec_base + 4u], shi_core_cfg.counts.x, arrayLength(&shi_cwbvh8_tris));
+      post_r = glass_decode_world_record(trace_records_in[rec_base + 4u], shi_core_cfg.counts.x, shi_core_cfg.offsets1.w << 7u);
       if(!post_r.valid){optical_pending=true;}
       if (post_r.valid) {
         vm_refl_dist = post_r.hitT;
         delta_refl_end = post_r.hitT;
         if (shi_inst_flags(post_r.ord)&${GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement}u)!=0u {
           refl_source_slot=shi_inst_mat_slot(post_r.ord);
-          refl_source_tri=shi_core_meta[shi_core_cfg.offsets1.z+post_r.triIdx]>>7u;
+          refl_source_tri=glass_core_orig_tri(post_r.triIdx);
         }
         let p_rw = refl_origin + refl_dir * post_r.hitT;
         p_rw_saved = p_rw;
@@ -3021,7 +3060,7 @@ fn main(
     var hit_exact_sun_saved = 0u;
     var hit_exact_punc0_saved = 0u;
     if (final_code == GLASS_WORLD) {
-      record = glass_decode_world_record(trace_records_in[rec_base + 3u], shi_core_cfg.counts.x, arrayLength(&shi_cwbvh8_tris));
+      record = glass_decode_world_record(trace_records_in[rec_base + 3u], shi_core_cfg.counts.x, shi_core_cfg.offsets1.w << 7u);
       if(!record.valid){optical_pending=true;}
     }
     active_trans = final_code != GLASS_BLOCKED && final_code != GLASS_UNRESOLVED && final_code != GLASS_DEFERRED &&
@@ -3062,7 +3101,7 @@ fn main(
         final_hit_t = record.hitT;
         if (shi_inst_flags(record.ord)&${GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement}u)!=0u {
           refr_source_slot=shi_inst_mat_slot(record.ord);
-          refr_source_tri=shi_core_meta[shi_core_cfg.offsets1.z+record.triIdx]>>7u;
+          refr_source_tri=glass_core_orig_tri(record.triIdx);
         }
         let p_hit_0 = ray_o_rec + ray_d_rec * record.hitT;
         p_hit_0_saved = p_hit_0;

@@ -134,21 +134,53 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   }
 
   /** Traces `count` rays of `rays` into `hits` (both indexed from 0). */
-  trace(command: GPUCommandContext, query: GiSceneQuery, materials: GiSceneMaterials, rays: GPUBuffer, hits: GPUBuffer,
-    count: number, timings?: (stage: string) => GPUComputePassTimestampWrites | undefined, stage = "exact",
-    indirectDispatch?: GPUBuffer, indirectOffset = 0, uncachedQueryIndirectOffset = indirectOffset, sourceHeightContext = false, feedback?:GPUBuffer, actualCountIndirect=false,actualGate?:{readonly buffer:GPUBuffer;readonly offset:number},solidSpawn=false): void {
-    if (!Number.isSafeInteger(count) || count < 0 || count > this.capacity ||
-      rays.size < count * GI_SCENE_RAY_BYTES || hits.size < giSourceHeightHitBytes(count,sourceHeightContext)) {
+  trace(
+    command: GPUCommandContext,
+    query: GiSceneQuery,
+    materials: GiSceneMaterials,
+    rays: GPUBuffer,
+    hits: GPUBuffer,
+    count: number,
+    timings?: (stage: string) => GPUComputePassTimestampWrites | undefined,
+    stage = "exact",
+    indirectDispatch?: GPUBuffer,
+    indirectOffset = 0,
+    uncachedQueryIndirectOffset = indirectOffset,
+    sourceHeightContext = false,
+    feedback?: GPUBuffer,
+    actualCountIndirect = false,
+    actualGate?: { readonly buffer: GPUBuffer; readonly offset: number },
+    solidSpawn = false,
+    externalPass?: GPUComputePassEncoder
+  ): void {
+    if (
+      !Number.isSafeInteger(count) ||
+      count < 0 ||
+      count > this.capacity ||
+      rays.size < count * GI_SCENE_RAY_BYTES ||
+      hits.size < giSourceHeightHitBytes(count, sourceHeightContext)
+    ) {
       throw new RangeError("GI exact batch exceeds its admitted ray and continuation capacity");
     }
     if (count === 0) {
       return;
     }
-    this.observe(command);this.beginBindings(command);
-    const fused=timings===undefined&&actualCountIndirect&&indirectDispatch!==undefined&&actualGate!==undefined&&
-      !captureAmortizationOff("revert.transport-shared-exact-pass")&&query.prepareSharedIndirect(command,count,solidSpawn);
-    const sharedPass=fused?command.beginComputePass({label:"Shared exact query and MASK continuation"},400):undefined;
-    const sharedQuery=sharedPass?{pass:sharedPass,reset:this.pipelines[5]}:undefined;
+    this.observe(command);
+    this.beginBindings(command);
+    const fused =
+      externalPass !== undefined ||
+      (timings === undefined &&
+        actualCountIndirect &&
+        indirectDispatch !== undefined &&
+        actualGate !== undefined &&
+        !captureAmortizationOff("revert.transport-shared-exact-pass") &&
+        query.prepareSharedIndirect(command, count, solidSpawn));
+    const ownPass =
+      externalPass === undefined && fused
+        ? command.beginComputePass({ label: "Shared exact query and MASK continuation" }, 400)
+        : undefined;
+    const sharedPass = externalPass ?? ownPass;
+    const sharedQuery = sharedPass ? { pass: sharedPass, reset: this.pipelines[5] } : undefined;
     const resetArgs=(buffer:GPUBuffer)=>{
       if(!sharedPass){command.copyBufferToBuffer(this.continuationReset,0,buffer,0,48);return;}
       sharedPass.setPipeline(this.pipelines[4]);
@@ -192,13 +224,14 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     const skipMask=qualifiedZeroAlpha&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
     query.recordExactAlphaRoute(command,qualifiedZeroAlpha,skipMask,count,indirectDispatch!==undefined,sourceHeightContext);
     if (skipMask) {
-      resolveHeight();sharedPass?.end();
+      resolveHeight();
+      ownPass?.end();
       return;
     }
     if (!materials.hasCoverage) {
       // Anchor A3: if no coverage routes were compiled yet an AlphaTested instance was struck,
       // convert that unresolved MASK hit to GI_LEAF_UNKNOWN (2u) instead of leaving solid GI_LEAF_HIT.
-      clearCoverage(indirectDispatch,indirectOffset);
+      clearCoverage(indirectDispatch, indirectOffset);
       resetArgs(this.continuationIndirect[0]);
       this.pass(
         command,
@@ -209,13 +242,15 @@ fn main(@builtin(global_invocation_id) id:vec3u){
           [1, hits, 0, hitBytes],
           [2, this.coverage, 0, coverageBytes],
           [3, this.continuation, 0, rayBytes],
-          [5, this.continuationIndirect[0], 0, 48],
+          [5, this.continuationIndirect[0], 0, 48]
         ],
         timings?.(`${stage} mask`),
         indirectDispatch,
-        indirectOffset,sharedPass
+        indirectOffset,
+        sharedPass
       );
-      resolveHeight();sharedPass?.end();
+      resolveHeight();
+      ownPass?.end();
       return;
     }
     clearCoverage(indirectDispatch,indirectOffset,actualGate?.buffer);
@@ -291,7 +326,8 @@ fn main(@builtin(global_invocation_id) id:vec3u){
         );
       }
     }
-    resolveHeight();sharedPass?.end();
+    resolveHeight();
+    ownPass?.end();
   }
 
   private pass(command: GPUCommandContext, stage: 0 | 1 | 2, count: number,

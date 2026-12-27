@@ -6,6 +6,7 @@ import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { FogFrame } from "../environment/FogView.js";
 import type { GiSurfaceCache } from "../gi/GiSurfaceCache.js";
+import { giMaterialsEncodeInterposed } from "../gi/GiSceneMaterials.js";
 import type { GiLightGridResources } from "../gi/GiLightGrid.js";
 import {
   SECONDARY_SAMPLE_QUALIFICATION,
@@ -48,7 +49,7 @@ export class GlassSecondaryTransport extends GiGpuOwner{
  this.params=this.allocate("actual primary frame",176,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
  this.tiles=this.allocate("active raster tiles",tileCapacity*4,storage);
  this.count=this.allocate("actual tile count",16,storage);
- this.args=this.allocate("actual chunk count",32,storage|GPUBufferUsage.INDIRECT|GPUBufferUsage.UNIFORM);
+ this.args=this.allocate("actual chunk count",48,storage|GPUBufferUsage.INDIRECT|GPUBufferUsage.UNIFORM);
  this.zero=this.allocate("unavailable outgoing",16,storage);
  }
  encode(input:SolidGlassRefractionEncodeInput,context:GlassSharedTransportInput,dummyMotion:GPUTextureView,dummyMotionOut:GPUTextureView):boolean{
@@ -179,10 +180,22 @@ export class GlassSecondaryTransport extends GiGpuOwner{
  let lastState: SecondaryDomainTaskReceipt["taskState"] = SECONDARY_TASK_STATE.COMPLETE;
  for(let start=0;start<desired;start+=batch){
  write(start);
- dispatch(p[1]!,"Glass actual bounded batch",[buf(0,this.params),buf(1,this.count),buf(2,this.args),buf(3,this.opticalPending)]);
- dispatch(p[2]!,"Glass actual camera rays",[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,scratch.rays[0]),buf(5,scratch.primaryOrigins)],16);
  const height=materials.hasSourceHeight;
- scratch.exact.trace(command,query,materials,scratch.rays[0],scratch.hits,lanes,undefined,"Glass actual front",this.args,0,16,height,feedback,true);
+ const canFuseFront = query.prepareSharedIndirect(command, lanes, false);
+ const frontPass = command.beginComputePass({label:"Glass actual front rays & exact query"},386);
+ frontPass.setPipeline(p[1]!);
+ frontPass.setBindGroup(0,group(p[1]!,[buf(0,this.params),buf(1,this.count),buf(2,this.args),buf(3,this.opticalPending)]));
+ frontPass.dispatchWorkgroups(1,1);
+ frontPass.setPipeline(p[2]!);
+ frontPass.setBindGroup(0,group(p[2]!,[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,scratch.rays[0]),buf(5,scratch.primaryOrigins)]));
+ frontPass.dispatchWorkgroupsIndirect(this.args,16);
+ if (canFuseFront) {
+   scratch.exact.trace(command,query,materials,scratch.rays[0],scratch.hits,lanes,undefined,"Glass actual front",this.args,0,16,height,feedback,true,{buffer:this.args,offset:32},false,frontPass);
+   frontPass.end();
+ } else {
+   frontPass.end();
+   scratch.exact.trace(command,query,materials,scratch.rays[0],scratch.hits,lanes,undefined,"Glass actual front",this.args,0,16,height,feedback,true,{buffer:this.args,offset:32});
+ }
  if(seamState==="ready"){
    // Borrow existing compact continuation scratch before the common
    // transport starts; GPU dispatch is zero for a scene with no seam.
@@ -194,9 +207,24 @@ export class GlassSecondaryTransport extends GiGpuOwner{
      return false;
    }
  }
- dispatch(p[5]!,"Glass clear actual front material status",[buf(0,scratch.legacy),buf(1,this.args,16)],0);
- materials.encode(command,scratch.hits,scratch.legacy,false,feedback,lanes,undefined,this.args,0,386,"Glass exact front",undefined,0,0,undefined,0,height,scratch.exactMaterials);
- dispatch(p[3]!,"Glass actual raster-world source identity",[buf(0,this.params),tex(1,depth),buf(2,this.tiles),buf(3,this.args,16),buf(4,scratch.rays[0]),buf(5,scratch.hits),buf(6,scratch.exactMaterials),tex(7,input.glassGbuf.createView()),buf(8,context.descriptorHeap),buf(9,query.physicalOrdinalBuffer),buf(10,context.sourceInstances)],0);
+ const canCoalesceFrontMaterial =
+   !Object.prototype.hasOwnProperty.call(command, "beginComputePass") &&
+   !giMaterialsEncodeInterposed();
+ if (canCoalesceFrontMaterial) {
+   const frontMatPass = command.beginComputePass({ label: "Glass exact front material & source identity" }, 386);
+   frontMatPass.setPipeline(p[5]!);
+   frontMatPass.setBindGroup(0, group(p[5]!, [buf(0, scratch.legacy), buf(1, this.args, 16)]));
+   frontMatPass.dispatchWorkgroupsIndirect(this.args, 0);
+   materials.encode(command, scratch.hits, scratch.legacy, false, feedback, lanes, undefined, this.args, 0, 386, "Glass exact front", frontMatPass, 0, 0, this.args, 32, height, scratch.exactMaterials);
+   frontMatPass.setPipeline(p[3]!);
+   frontMatPass.setBindGroup(0, group(p[3]!, [buf(0, this.params), tex(1, depth), buf(2, this.tiles), buf(3, this.args, 16), buf(4, scratch.rays[0]), buf(5, scratch.hits), buf(6, scratch.exactMaterials), tex(7, input.glassGbuf.createView()), buf(8, context.descriptorHeap), buf(9, query.physicalOrdinalBuffer), buf(10, context.sourceInstances)]));
+   frontMatPass.dispatchWorkgroupsIndirect(this.args, 0);
+   frontMatPass.end();
+ } else {
+   dispatch(p[5]!, "Glass clear front material lanes", [buf(0, scratch.legacy), buf(1, this.args, 16)], 0);
+   materials.encode(command, scratch.hits, scratch.legacy, false, feedback, lanes, undefined, this.args, 0, 386, "Glass exact front", undefined, 0, 0, undefined, 0, height, scratch.exactMaterials);
+   dispatch(p[3]!, "Glass actual source identity", [buf(0, this.params), tex(1, depth), buf(2, this.tiles), buf(3, this.args, 16), buf(4, scratch.rays[0]), buf(5, scratch.hits), buf(6, scratch.exactMaterials), tex(7, input.glassGbuf.createView()), buf(8, context.descriptorHeap), buf(9, query.physicalOrdinalBuffer), buf(10, context.sourceInstances)], 0);
+ }
  let solved=context.owner.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryLegacyStatus:{buffer:scratch.legacy,size:lanes*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:this.args,count:lanes,query,materials,worldQuery:world,lights:context.lights,lightGrid,physical:context.physical,authoredEnvironment:context.authoredEnvironment,environmentSource:context.environmentSource,directEnvironment:context.directEnvironment,cache:context.cache,visibilityEnabled:context.visibilityEnabled,feedback,frameIndex:context.frameIndex,referenceCamera:context.referenceCamera,fog:context.fog,mediumEnabled:context.mediumEnabled,applyPrimaryMedium:true,primaryCameraPresentation:true,primaryVacuumQualified:context.primaryVacuumQualified,mediumBounds:context.mediumBounds},scratch);
  const batchLanes = Math.min(lanes, Math.max(0, requestedUpper - start * 64));
  if (solved.encoded && solved.reason === null) {

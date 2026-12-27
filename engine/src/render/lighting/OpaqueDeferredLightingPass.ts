@@ -2284,6 +2284,7 @@ export class OpaqueDeferredLightingPass {
     return this.dummyDepthPyramidView;
   }
 
+  private megaV2DetDemandDirty = false;
   private ensureMegaLightsV2History(width: number, height: number, compactSort: boolean): {
     readonly prevHistBuffer: GPUBuffer;
     readonly currHistBuffer: GPUBuffer;
@@ -2335,7 +2336,7 @@ export class OpaqueDeferredLightingPass {
             ? "MegaLightsV2/ray req quad-res (transient 16 B/2x2-quad)"
             : "MegaLightsV2/ray req half-res (transient 16 B/half-px)",
           size: rayReqBytes,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
         }),
         rayReqBytes,
         compactSort
@@ -2349,7 +2350,7 @@ export class OpaqueDeferredLightingPass {
         this.device.createBuffer({
           label: "MegaLightsV2/det direct carry (radiance + demand tail)",
           size: detBytes,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
         }),
         detBytes,
         "MegaLightsV2/det direct carry (transient 8 B/px)",
@@ -2405,6 +2406,7 @@ export class OpaqueDeferredLightingPass {
       this.megaV2Compact = compactSort;
       this.megaV2Ping = 0;
       this.megaV2HistoryValid = false;
+      this.megaV2DetDemandDirty = false;
       this.bindGroups.clear();
       resized = true;
     }
@@ -3696,11 +3698,18 @@ export class OpaqueDeferredLightingPass {
             layout: compiledRayGen.layouts[1]!,
             entries: frame.lightingEntries.filter((entry) => stochG1Wanted.has(entry.binding))
           });
+          const detDemandOffsetBytes = megaLightsRadianceBufferBytes(frame.width * frame.height);
+          const detDemandBytes = Math.ceil((frame.width * frame.height) / 32) * 4;
+          if (!(hasDetWork && compiledDetDirect !== null) && this.megaV2DetDemandDirty) {
+            encoder.clearBuffer(hist.detBuffer, 0, Math.min(hist.detBuffer.size, detDemandOffsetBytes + detDemandBytes));
+            this.megaV2DetDemandDirty = false;
+          }
           const prepPass = beginNativeComputePass(encoder, 382, {
             label: "MegaLights/PrepAndDirect"
           });
           let megaDetWave: OpaqueDeferredWaveSpillContext["local"];
           if (hasDetWork && compiledDetDirect !== null) {
+            this.megaV2DetDemandDirty = true;
             const detG0 = this.bindGroups.create(this.device, {
               layout: compiledDetDirect.layouts[0]!,
               entries: [
@@ -4403,7 +4412,7 @@ export class OpaqueDeferredLightingPass {
           this.device.createBuffer({
             label: "Opaque deferred/lighting terms (capture-only)",
             size: termsBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_DST
           }),
           termsBytes,
           "Opaque deferred/lighting terms (capture-only)",
@@ -4417,7 +4426,7 @@ export class OpaqueDeferredLightingPass {
           this.device.createBuffer({
             label: "Opaque deferred/lighting terms ext (capture-only)",
             size: termsExtBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_DST
           }),
           termsExtBytes,
           "Opaque deferred/lighting terms ext (capture-only)",

@@ -177,6 +177,382 @@ fn gi_cwbvh8_key_less(first: vec3u, second: vec3u) -> bool {
 /** Bound tail is only present on a missing subtree leaf, never a source
  * triangle. A malformed bound stays conservative over the caller's actual
  * interval instead of becoming a miss. */
+export const GI_CWBVH8_CLUSTER_HEADER_WORDS = 8;
+export const GI_CWBVH8_CLUSTER_HEADER_BYTES = 32;
+export const GI_CLUSTER_HOT_CACHED_BIT = 0x20000000;
+export const GI_HOT_TRIANGLE_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+export const GI_HOT_TRIANGLE_CACHE_MAX_TRIS = Math.floor(
+  GI_HOT_TRIANGLE_CACHE_MAX_BYTES / GI_CWBVH8_TRIANGLE_BYTES
+);
+
+export function giSplitResidentBanksWgsl(
+  group: number,
+  bank0Binding: number,
+  extraFirstBinding: number,
+  bankCount: number,
+  prefix: string
+): string {
+  if (!Number.isInteger(bankCount) || bankCount < 1 || bankCount > 4) {
+    throw new RangeError("Invalid CWBVH-8 resident geometry bank count");
+  }
+  const declarations: string[] = [
+    `@group(${group}) @binding(${bank0Binding}) var<storage, read> ${prefix}_bank_0: array<u32>;`
+  ];
+  for (let bank = 1; bank < bankCount; bank++) {
+    declarations.push(
+      `@group(${group}) @binding(${extraFirstBinding + bank - 1}) var<storage, read> ${prefix}_bank_${bank}: array<u32>;`
+    );
+  }
+  if (bankCount === 1) {
+    return /* wgsl */ `
+${declarations[0]}
+fn ${prefix}_bank_len(bank: u32) -> u32 {
+  if (bank == 0u) {
+    return arrayLength(&${prefix}_bank_0);
+  }
+  return 0u;
+}
+fn ${prefix}_bank_word(_bank: u32, word: u32) -> u32 {
+  return ${prefix}_bank_0[word];
+}
+`;
+  }
+  const lenBranches: string[] = [];
+  const wordBranches: string[] = [];
+  for (let bank = 0; bank < bankCount; bank++) {
+    lenBranches.push(`  if (bank == ${bank}u) {\n    return arrayLength(&${prefix}_bank_${bank});\n  }`);
+    wordBranches.push(`  if (bank == ${bank}u) {\n    return ${prefix}_bank_${bank}[word];\n  }`);
+  }
+  return /* wgsl */ `
+${declarations.join("\n")}
+fn ${prefix}_bank_len(bank: u32) -> u32 {
+${lenBranches.join("\n")}
+  return 0u;
+}
+fn ${prefix}_bank_word(bank: u32, word: u32) -> u32 {
+${wordBranches.join("\n")}
+  return 0u;
+}
+`;
+}
+
+export function giV5ClusterDecodeHelpersWgsl(
+  prefix: string,
+  readBankFn: string,
+  bankLenFn: string,
+  readMetaFn: string,
+  metaLenFn: string
+): string {
+  return /* wgsl */ `
+struct ${prefix}_ClusterTri {
+  valid: bool,
+  v0: vec3f,
+  v1: vec3f,
+  v2: vec3f,
+}
+
+fn ${prefix}_v5_tri_indices(bank: u32, triBaseWord: u32, lane: u32) -> vec4u {
+  let w = ${readBankFn}(bank, triBaseWord + lane);
+  let rot = (w >> 24u) & 3u;
+  if (rot == 3u) {
+    return vec4u(0u, 0u, 0u, 0u);
+  }
+  let i0 = w & 0xffu;
+  let i1 = (w >> 8u) & 0xffu;
+  let i2 = (w >> 16u) & 0xffu;
+  if (rot == 1u) {
+    return vec4u(i2, i0, i1, 1u);
+  }
+  if (rot == 2u) {
+    return vec4u(i1, i2, i0, 1u);
+  }
+  return vec4u(i0, i1, i2, 1u);
+}
+
+fn ${prefix}_v5_pos(
+  bank: u32,
+  posBaseWord: u32,
+  isWide: bool,
+  posOrigin: vec3i,
+  posScale: f32,
+  vertex: u32
+) -> vec3f {
+  var offset: vec3u;
+  if (!isWide) {
+    let at = posBaseWord + vertex * 2u;
+    let xy = ${readBankFn}(bank, at);
+    let z = ${readBankFn}(bank, at + 1u);
+    offset = vec3u(xy & 0xffffu, xy >> 16u, z & 0xffffu);
+  } else {
+    let at = posBaseWord + vertex * 3u;
+    offset = vec3u(
+      ${readBankFn}(bank, at),
+      ${readBankFn}(bank, at + 1u),
+      ${readBankFn}(bank, at + 2u)
+    );
+  }
+  return vec3f(posOrigin + bitcast<vec3i>(offset)) * posScale;
+}
+
+fn ${prefix}_load_cluster_tri(
+  dirOrigin: u32,
+  metaBase: u32,
+  clusterIdx: u32,
+  origLane: u32
+) -> ${prefix}_ClusterTri {
+  var out: ${prefix}_ClusterTri;
+  let metaLen = ${metaLenFn}();
+  let hdrAt = metaBase + clusterIdx * 8u;
+  if (hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+    return out;
+  }
+  let hw1 = ${readMetaFn}(hdrAt + 1u);
+  let hw2 = ${readMetaFn}(hdrAt + 2u);
+  if ((hw1 & 0x80000000u) == 0u) {
+    return out;
+  }
+  let cTriCnt = (hw2 >> 8u) & 0xffu;
+  if (origLane >= cTriCnt) {
+    return out;
+  }
+  let hw0 = ${readMetaFn}(hdrAt);
+  let cBank = hw0 >> 30u;
+  let cTriBase = hw0 & 0x3fffffffu;
+  let cIsWide = (hw1 & 0x40000000u) != 0u;
+  let cPosBase = hw1 & 0x1fffffffu;
+  let cVertCnt = hw2 & 0xffu;
+  if (cVertCnt < 3u) {
+    return out;
+  }
+  let bankWords = ${bankLenFn}(cBank);
+  let vertWords = cVertCnt * select(2u, 3u, cIsWide);
+  if (
+    cTriBase > bankWords ||
+    cTriCnt > bankWords - cTriBase ||
+    cPosBase > bankWords ||
+    vertWords > bankWords - cPosBase
+  ) {
+    return out;
+  }
+  let idx = ${prefix}_v5_tri_indices(cBank, cTriBase, origLane);
+  if (idx.w == 0u || any(idx.xyz >= vec3u(cVertCnt))) {
+    return out;
+  }
+  let isHotHdr = (hw1 & 0x20000000u) != 0u;
+  let cScale = select(
+    bitcast<f32>(${readMetaFn}(hdrAt + 3u)),
+    exp2(f32(bitcast<i32>(${readMetaFn}(hdrAt + 7u)) >> 24u)),
+    isHotHdr
+  );
+  let cOrigin = vec3i(
+    bitcast<i32>(${readMetaFn}(hdrAt + 4u)),
+    bitcast<i32>(${readMetaFn}(hdrAt + 5u)),
+    bitcast<i32>(${readMetaFn}(hdrAt + 6u))
+  );
+  out.valid = true;
+  out.v0 = ${prefix}_v5_pos(cBank, cPosBase, cIsWide, cOrigin, cScale, idx.x);
+  out.v1 = ${prefix}_v5_pos(cBank, cPosBase, cIsWide, cOrigin, cScale, idx.y);
+  out.v2 = ${prefix}_v5_pos(cBank, cPosBase, cIsWide, cOrigin, cScale, idx.z);
+  return out;
+}
+
+fn ${prefix}_cluster_orig_tri(
+  dirOrigin: u32,
+  metaBase: u32,
+  clusterIdx: u32,
+  origLane: u32
+) -> u32 {
+  let metaLen = ${metaLenFn}();
+  let hdrAt = metaBase + clusterIdx * 8u;
+  if (hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+    return 0xffffffffu;
+  }
+  let hw1 = ${readMetaFn}(hdrAt + 1u);
+  let cTriCnt = (${readMetaFn}(hdrAt + 2u) >> 8u) & 0xffu;
+  if ((hw1 & 0x80000000u) == 0u || origLane >= cTriCnt) {
+    return 0xffffffffu;
+  }
+  let rawHw7 = ${readMetaFn}(hdrAt + 7u);
+  let recRel = select(rawHw7, rawHw7 & 0x00ffffffu, (hw1 & 0x20000000u) != 0u);
+  if (recRel >= metaLen - dirOrigin || 20u > metaLen - dirOrigin - recRel) {
+    return 0xffffffffu;
+  }
+  let remapRel = ${readMetaFn}(dirOrigin + recRel + 17u);
+  if (remapRel >= metaLen - dirOrigin || origLane >= metaLen - dirOrigin - remapRel) {
+    return 0xffffffffu;
+  }
+  return ${readMetaFn}(dirOrigin + remapRel + origLane);
+}
+
+fn ${prefix}_cluster_first_tri(
+  dirOrigin: u32,
+  metaBase: u32,
+  clusterIdx: u32
+) -> u32 {
+  let metaLen = ${metaLenFn}();
+  let hdrAt = metaBase + clusterIdx * 8u;
+  if (hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+    return 0xffffffffu;
+  }
+  let hw1 = ${readMetaFn}(hdrAt + 1u);
+  if ((hw1 & 0x80000000u) == 0u) {
+    return 0xffffffffu;
+  }
+  let rawHw7 = ${readMetaFn}(hdrAt + 7u);
+  let recRel = select(rawHw7, rawHw7 & 0x00ffffffu, (hw1 & 0x20000000u) != 0u);
+  if (recRel >= metaLen - dirOrigin || 20u > metaLen - dirOrigin - recRel) {
+    return 0xffffffffu;
+  }
+  return ${readMetaFn}(dirOrigin + recRel + 19u);
+}
+
+fn ${prefix}_v5_oct_decode(packed: u32) -> vec3f {
+  let e = unpack2x16snorm(packed);
+  var v = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (v.z < 0.0) {
+    let oldXY = v.xy;
+    v.x = (1.0 - abs(oldXY.y)) * select(-1.0, 1.0, oldXY.x >= 0.0);
+    v.y = (1.0 - abs(oldXY.x)) * select(-1.0, 1.0, oldXY.y >= 0.0);
+  }
+  let len2 = dot(v, v);
+  if (len2 <= 1.0e-18) {
+    return vec3f(0.0);
+  }
+  return v * inverseSqrt(len2);
+}
+
+fn ${prefix}_cluster_smooth_normal(
+  metaBase: u32,
+  clusterIdx: u32,
+  origLane: u32,
+  baryUV: vec2f
+) -> vec3f {
+  let metaLen = ${metaLenFn}();
+  let hdrAt = metaBase + clusterIdx * 8u;
+  if (hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+    return vec3f(0.0);
+  }
+  let hw0 = ${readMetaFn}(hdrAt);
+  let hw1 = ${readMetaFn}(hdrAt + 1u);
+  let hw2 = ${readMetaFn}(hdrAt + 2u);
+  let aosStride = (hw2 >> 16u) & 0xffu;
+  let formatMask = (hw2 >> 24u) & 0xffu;
+  if ((hw1 & 0x80000000u) == 0u || aosStride == 0u || (formatMask & 2u) == 0u) {
+    return vec3f(0.0);
+  }
+  let cBank = hw0 >> 30u;
+  let cTriBase = hw0 & 0x3fffffffu;
+  let cIsWide = (hw1 & 0x40000000u) != 0u;
+  let cPosBase = hw1 & 0x1fffffffu;
+  let cVertCnt = hw2 & 0xffu;
+  let cTriCnt = (hw2 >> 8u) & 0xffu;
+  if (origLane >= cTriCnt || cVertCnt < 3u) {
+    return vec3f(0.0);
+  }
+  let attrBase = cPosBase + cVertCnt * select(2u, 3u, cIsWide);
+  let attrWords = cVertCnt * aosStride;
+  let bankWords = ${bankLenFn}(cBank);
+  if (
+    cTriBase > bankWords ||
+    cTriCnt > bankWords - cTriBase ||
+    attrBase > bankWords ||
+    attrWords > bankWords - attrBase
+  ) {
+    return vec3f(0.0);
+  }
+  let idx = ${prefix}_v5_tri_indices(cBank, cTriBase, origLane);
+  if (idx.w == 0u || any(idx.xyz >= vec3u(cVertCnt))) {
+    return vec3f(0.0);
+  }
+  let w0 = ${readBankFn}(cBank, attrBase + idx.x * aosStride);
+  let w1 = ${readBankFn}(cBank, attrBase + idx.y * aosStride);
+  let w2 = ${readBankFn}(cBank, attrBase + idx.z * aosStride);
+  if ((w0 | w1 | w2) == 0u) {
+    return vec3f(0.0);
+  }
+  let vn0 = ${prefix}_v5_oct_decode(w0);
+  let vn1 = ${prefix}_v5_oct_decode(w1);
+  let vn2 = ${prefix}_v5_oct_decode(w2);
+  let baryW = max(0.0, 1.0 - baryUV.x - baryUV.y);
+  return vn0 * baryW + vn1 * baryUV.x + vn2 * baryUV.y;
+}
+`;
+}
+
+/**
+ * Cold once-per-lease topology certificate decoder for bounded closed solids (`<= 4,096` triangles).
+ * Decodes only the target asset's resident V5 clusters into a transient staging slice so CPU BigInt
+ * 2-manifold certification operates on the exact IEEE-754 vertices intersected by GPU ray traversal
+ * without maintaining a scene-wide decoded triangle cache.
+ */
+export function giCwbvh8DecodePackedSolidClustersWgsl(bankCount = 1): string {
+  return /* wgsl */ `
+${giSplitResidentBanksWgsl(0, 0, 5, bankCount, "solid_dec")}
+@group(0) @binding(1) var<storage, read> solid_dec_meta: array<u32>;
+@group(0) @binding(2) var<storage, read> solid_dec_ranges: array<vec4u>;
+@group(0) @binding(3) var<storage, read_write> solid_dec_out: array<u32>;
+@group(0) @binding(4) var<uniform> solid_dec_cfg: vec4u; // x = metaBase, y = rangeCount, z = totalTris, w = 0
+
+fn solid_dec_meta_word(word: u32) -> u32 {
+  return solid_dec_meta[word];
+}
+fn solid_dec_meta_len() -> u32 {
+  return arrayLength(&solid_dec_meta);
+}
+
+${giV5ClusterDecodeHelpersWgsl(
+  "solid_dec",
+  "solid_dec_bank_word",
+  "solid_dec_bank_len",
+  "solid_dec_meta_word",
+  "solid_dec_meta_len"
+)}
+
+@compute @workgroup_size(64)
+fn gi_cwbvh8_decode_packed_solid(@builtin(global_invocation_id) gid: vec3u) {
+  let outTriIdx = gid.x;
+  let totalTris = solid_dec_cfg.z;
+  if (outTriIdx >= totalTris) {
+    return;
+  }
+  var rangeIdx = 0xffffffffu;
+  var lane = 0u;
+  let rangeCount = solid_dec_cfg.y;
+  for (var r = 0u; r < rangeCount; r++) {
+    let spec = solid_dec_ranges[r];
+    if (outTriIdx >= spec.z && outTriIdx < spec.z + spec.y) {
+      rangeIdx = r;
+      lane = outTriIdx - spec.z;
+      break;
+    }
+  }
+  let triOutBase = outTriIdx * 9u;
+  let origOutAt = totalTris * 9u + outTriIdx;
+  if (rangeIdx == 0xffffffffu || origOutAt >= arrayLength(&solid_dec_out)) {
+    return;
+  }
+  let clusterIdx = solid_dec_ranges[rangeIdx].x;
+  let tri = solid_dec_load_cluster_tri(0u, solid_dec_cfg.x, clusterIdx, lane);
+  let origTri = solid_dec_cluster_orig_tri(0u, solid_dec_cfg.x, clusterIdx, lane);
+  if (!tri.valid || origTri == 0xffffffffu) {
+    solid_dec_out[triOutBase] = 0x7fc00000u;
+    solid_dec_out[origOutAt] = 0xffffffffu;
+    return;
+  }
+  solid_dec_out[triOutBase + 0u] = bitcast<u32>(tri.v0.x);
+  solid_dec_out[triOutBase + 1u] = bitcast<u32>(tri.v0.y);
+  solid_dec_out[triOutBase + 2u] = bitcast<u32>(tri.v0.z);
+  solid_dec_out[triOutBase + 3u] = bitcast<u32>(tri.v1.x);
+  solid_dec_out[triOutBase + 4u] = bitcast<u32>(tri.v1.y);
+  solid_dec_out[triOutBase + 5u] = bitcast<u32>(tri.v1.z);
+  solid_dec_out[triOutBase + 6u] = bitcast<u32>(tri.v2.x);
+  solid_dec_out[triOutBase + 7u] = bitcast<u32>(tri.v2.y);
+  solid_dec_out[triOutBase + 8u] = bitcast<u32>(tri.v2.z);
+  solid_dec_out[origOutAt] = (origTri << 7u) | (lane & 127u);
+}
+`;
+}
+
 function missingSubtreeSpanWgsl(array:string,interval:string,staticSpan:string,wpoSpan:string):string {
   return /* wgsl */ `
   var missingSpan=${interval};
@@ -194,16 +570,62 @@ function missingSubtreeSpanWgsl(array:string,interval:string,staticSpan:string,w
 }
 
 export function giCwbvh8BuildTrianglesWgsl(bankCount = 4): string {
+  const bankLenBranches: string[] = [];
+  for (let b = 0; b < bankCount; b++) {
+    bankLenBranches.push(
+      `  if (bank == ${b}u) {\n    return arrayLength(&resident_bank_${b});\n  }`
+    );
+  }
   return /* wgsl */ `
-${giExactLeafWgsl(0, 0, false, bankCount)}
+${residentGeometryBanks(0, 0, bankCount)}
+fn gi_bt_bank_len(bank: u32) -> u32 {
+${bankLenBranches.join("\n")}
+  return 0u;
+}
 ${GI_CWBVH8_STRUCTS_WGSL}
 
-@group(0) @binding(5) var<storage, read_write> cwbvh8Triangles: array<GiCwbvh8Tri>;
-@group(0) @binding(6) var<uniform> buildConfig: vec4u; // x = outerNodeCount, y = outerLeafCount, z = subdivideEnabled, w = 0
+struct GiBuildTrianglesConfig {
+  main: vec4u,     // x = outerNodeCount, y = outerLeafCount, z = subdivideEnabled, w = clusterHeaderWordOffset
+  hotCache: vec4u, // x = hotTriWordOffset, y = hotTriCapacity, z = 0, w = 0
+}
+
+@group(0) @binding(4) var<storage, read_write> gi_leaf_directory: array<u32>;
+@group(0) @binding(6) var<uniform> buildConfig: GiBuildTrianglesConfig;
 @group(0) @binding(7) var<storage, read_write> cwbvh8Nodes: array<GiCwbvh8Node>;
 @group(0) @binding(8) var<storage, read_write> cwbvh8Leaves: array<GiCwbvh8Leaf>;
-@group(0) @binding(9) var<storage, read_write> cwbvh8TriOrig: array<u32>;
-@group(0) @binding(10) var<storage, read_write> cwbvh8TriNormals: array<u32>;
+
+const GI_BT_FORMAT_ADDRESS: u32 = 0x80000000u;
+var<private> gi_leaf_bank: u32;
+var<private> gi_leaf_format_word: u32;
+var<private> gi_leaf_directory_base: u32;
+
+fn gi_leaf_word(word: u32) -> u32 {
+  return gi_leaf_directory[gi_leaf_directory_base + word];
+}
+
+fn geometry_v5_word(word: u32) -> u32 {
+  let formatBase = GI_BT_FORMAT_ADDRESS >> 2u;
+  if (word >= formatBase) {
+    return gi_leaf_word(gi_leaf_format_word + (word - formatBase));
+  }
+  return resident_bank_word(gi_leaf_bank, word);
+}
+${GEOMETRY_SOURCE_DECODE_V5_WGSL}
+
+fn gi_leaf_tri_indices(bank: u32, triBaseWord: u32, primitive: u32) -> vec3u {
+  let w = resident_bank_word(bank, triBaseWord + primitive);
+  let i0 = w & 0xffu;
+  let i1 = (w >> 8u) & 0xffu;
+  let i2 = (w >> 16u) & 0xffu;
+  let rot = (w >> 24u) & 3u;
+  if (rot == 1u) {
+    return vec3u(i2, i0, i1);
+  }
+  if (rot == 2u) {
+    return vec3u(i1, i2, i0);
+  }
+  return vec3u(i0, i1, i2);
+}
 
 var<workgroup> wg_v0: array<vec3f, 128>;
 var<workgroup> wg_v1: array<vec3f, 128>;
@@ -211,22 +633,8 @@ var<workgroup> wg_v2: array<vec3f, 128>;
 var<workgroup> wg_rmin: array<vec3f, 128>;
 var<workgroup> wg_rmax: array<vec3f, 128>;
 var<workgroup> wg_keys: array<u32, 128>;
-var<workgroup> wg_nrm: array<u32, 384>;
-var<workgroup> wg_build_missing:u32;
-
-fn gi_bt_pack_oct_normal(nIn: vec3f) -> u32 {
-  let len2 = dot(nIn, nIn);
-  if (len2 <= 1.0e-12) {
-    return 0u;
-  }
-  let n = nIn * inverseSqrt(len2);
-  let l1 = abs(n.x) + abs(n.y) + abs(n.z);
-  var p = n.xy / max(l1, 1.0e-8);
-  if (n.z < 0.0) {
-    p = (vec2f(1.0) - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
-  }
-  return pack2x16snorm(clamp(p, vec2f(-1.0), vec2f(1.0)));
-}
+var<workgroup> wg_build_missing: u32;
+var<workgroup> wg_invalid_tri: atomic<u32>;
 
 fn gi_bt_expand5(v_in: u32) -> u32 {
   var x = v_in & 31u;
@@ -260,7 +668,6 @@ fn gi_bt_build_node(
     pLow = vec3f(0.0);
     pHigh = vec3f(0.0);
   }
-  // Bake conservative bounds padding at build time so runtime CWBVH-8 needs zero pad(3)/adjHi(3) VGPRs.
   let padEps = max(vec3f(1.0e-5), max(abs(pLow), abs(pHigh)) * 4.0e-6);
   pLow -= padEps;
   pHigh += padEps;
@@ -316,70 +723,104 @@ fn gi_cwbvh8_build_triangles(
   @builtin(workgroup_id) group: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  let leafIdx = group.x;
-  if (leafIdx >= buildConfig.y) {
+  let leafIdx = group.x + group.y * 65535u;
+  if (leafIdx >= buildConfig.main.y) {
     return;
   }
   let leaf = cwbvh8Leaves[leafIdx];
-  // Storage reads are not statically uniform in WGSL even when the index is
-  // the common workgroup id. The real missing root skips the whole group.
-  if(lane==0u){wg_build_missing=select(0u,1u,leaf.directoryBase==0x7ffffffdu);}
-  if(workgroupUniformLoad(&wg_build_missing)!=0u){return;}
+  let compactFirstTri = leaf.firstTri;
+  let hdrBase = buildConfig.main.w + leafIdx * 8u;
+  if (lane == 0u) {
+    wg_build_missing = select(0u, 1u, leaf.directoryBase == 0x7ffffffdu);
+    atomicStore(&wg_invalid_tri, 0u);
+    if (leaf.directoryBase == 0x7ffffffdu && hdrBase + 7u < arrayLength(&gi_leaf_directory)) {
+      gi_leaf_directory[hdrBase + 1u] = 0u;
+    }
+  }
+  if (workgroupUniformLoad(&wg_build_missing) != 0u) {
+    return;
+  }
   let hasDir = leaf.directoryBase != 0xffffffffu;
   let dirBase = select(0u, leaf.directoryBase, hasDir);
   let row = leaf.row;
   gi_leaf_directory_base = dirBase;
   let at = ${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES / 4}u + row * ${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES / 4}u;
-  let validRow = hasDir && row < gi_leaf_word(2u);
-  let triCount = select(0u, min(gi_leaf_word(at + 3u), 128u), validRow);
-  let firstTri = select(0u, gi_leaf_word(at + 19u), validRow);
+  let dirLen = arrayLength(&gi_leaf_directory);
+  let validRow = hasDir && dirBase < dirLen && at + 28u <= dirLen - dirBase && row < gi_leaf_word(2u);
+  let rawTriCount = select(0u, gi_leaf_word(at + 3u), validRow);
+  let triCount = min(rawTriCount, 128u);
   let remapBase = select(0u, gi_leaf_word(at + 18u), validRow);
-  let validLeaf = validRow && triCount > 0u;
-  let doSubdivide = validLeaf && triCount > 4u && buildConfig.z != 0u;
+
+  var validMeshlet = false;
+  var bank = 0u;
+  var base = 0u;
+  var meshlet: GeometryV5Meshlet;
+  var format: GeometryV5Format;
+  var posScale = 1.0;
+  if (validRow && triCount > 0u && rawTriCount <= 128u) {
+    bank = gi_leaf_word(at + 20u);
+    base = gi_leaf_word(at + 21u);
+    let payload = gi_leaf_word(at + 22u);
+    let meshletOff = ${OEGPACK_V4_GROUP_HEADER_BYTES}u + gi_leaf_word(at + 2u) * ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u;
+    if (
+      bank < ${bankCount}u &&
+      payload >= ${OEGPACK_V4_GROUP_HEADER_BYTES}u &&
+      meshletOff + ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u <= payload
+    ) {
+      gi_leaf_bank = bank;
+      gi_leaf_format_word = at + 24u;
+      meshlet = geometry_v5_meshlet_header(base + meshletOff);
+      format = geometry_v5_format(GI_BT_FORMAT_ADDRESS);
+      let triByte = base + meshlet.triangle_byte_offset;
+      let vertByte = base + meshlet.vertex_byte_offset;
+      if (
+        meshlet.triangle_count == triCount &&
+        meshlet.material_id == gi_leaf_word(at + 4u) &&
+        (triByte >> 2u) < 0x40000000u &&
+        (vertByte >> 2u) < 0x20000000u
+      ) {
+        posScale = exp2(f32(format.position_step_log2));
+        validMeshlet = true;
+      }
+    }
+  }
+
+  let doSubdivide = validMeshlet && triCount > 4u && buildConfig.main.z != 0u;
 
   var v0 = vec3f(0.0);
   var v1 = vec3f(0.0);
   var v2 = vec3f(0.0);
-  var pn0 = 0u;
-  var pn1 = 0u;
-  var pn2 = 0u;
-  if (validLeaf && lane < triCount) {
-    gi_leaf_bank = gi_leaf_word(at + 20u);
-    gi_leaf_format_word = at + 24u;
-    let base = gi_leaf_word(at + 21u);
-    let meshlet = geometry_v5_meshlet_header(
-      base + ${OEGPACK_V4_GROUP_HEADER_BYTES}u + gi_leaf_word(at + 2u) * ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u
-    );
-    let format = geometry_v5_format(GI_LEAF_FORMAT_ADDRESS);
-    let corners = gi_leaf_tri_indices(gi_leaf_bank, (base + meshlet.triangle_byte_offset) >> 2u, lane);
+  if (validMeshlet && lane < triCount) {
+    let triBaseWord = (base + meshlet.triangle_byte_offset) >> 2u;
     let vertex = base + meshlet.vertex_byte_offset;
-    v0 = frame_vertex_position_v5(vertex, meshlet, format, corners.x);
-    v1 = frame_vertex_position_v5(vertex, meshlet, format, corners.y);
-    v2 = frame_vertex_position_v5(vertex, meshlet, format, corners.z);
-    pn0 = gi_bt_pack_oct_normal(frame_vertex_normal_v5(vertex, meshlet, format, corners.x));
-    pn1 = gi_bt_pack_oct_normal(frame_vertex_normal_v5(vertex, meshlet, format, corners.y));
-    pn2 = gi_bt_pack_oct_normal(frame_vertex_normal_v5(vertex, meshlet, format, corners.z));
+    let posBaseWord = vertex >> 2u;
+    let isWide = (meshlet.flags & ${GEOMETRY_LAYOUT_V5.meshletFlags.widePosition}u) != 0u;
+    let bankWords = gi_bt_bank_len(bank);
+    let vertWords = meshlet.vertex_count * select(2u, 3u, isWide);
+    if (
+      meshlet.vertex_count < 3u ||
+      triBaseWord > bankWords ||
+      triCount > bankWords - triBaseWord ||
+      posBaseWord > bankWords ||
+      vertWords > bankWords - posBaseWord
+    ) {
+      atomicStore(&wg_invalid_tri, 1u);
+    } else {
+      let rawTriWord = resident_bank_word(bank, triBaseWord + lane);
+      let corners = gi_leaf_tri_indices(bank, triBaseWord, lane);
+      if (((rawTriWord >> 24u) & 3u) == 3u || any(corners >= vec3u(meshlet.vertex_count))) {
+        atomicStore(&wg_invalid_tri, 1u);
+      } else {
+        v0 = frame_vertex_position_v5_scaled(vertex, meshlet, format, posScale, corners.x);
+        v1 = frame_vertex_position_v5_scaled(vertex, meshlet, format, posScale, corners.y);
+        v2 = frame_vertex_position_v5_scaled(vertex, meshlet, format, posScale, corners.z);
+      }
+    }
   }
-
-  // Fast path: <= 4 tris or subdivision disabled -> pack (sourceTriIdx << 7) | origLane (0..127).
-  if (validLeaf && !doSubdivide && lane < triCount) {
-    let srcTri = gi_leaf_word(remapBase + lane);
-    let outIdx = firstTri + lane;
-    cwbvh8Triangles[outIdx] = GiCwbvh8Tri(v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z);
-    cwbvh8TriOrig[outIdx] = (srcTri << 7u) | (lane & 127u);
-    cwbvh8TriNormals[outIdx * 3u] = pn0;
-    cwbvh8TriNormals[outIdx * 3u + 1u] = pn1;
-    cwbvh8TriNormals[outIdx * 3u + 2u] = pn2;
-  }
-
-  // Store vertices & centroids in LDS for 128-element 3D Morton Bitonic Sort + micro-leaf CWBVH-8 quantization.
   if (doSubdivide && lane < triCount) {
     wg_v0[lane] = v0;
     wg_v1[lane] = v1;
     wg_v2[lane] = v2;
-    wg_nrm[lane * 3u] = pn0;
-    wg_nrm[lane * 3u + 1u] = pn1;
-    wg_nrm[lane * 3u + 2u] = pn2;
     let cent = (v0 + v1 + v2) * (1.0 / 3.0);
     wg_rmin[lane] = cent;
     wg_rmax[lane] = cent;
@@ -388,6 +829,54 @@ fn gi_cwbvh8_build_triangles(
     wg_rmax[lane] = vec3f(-3.0e38);
   }
   workgroupBarrier();
+
+  let allTrisValid = atomicLoad(&wg_invalid_tri) == 0u;
+  let recWord = dirBase + at;
+  let canHotCache =
+    validMeshlet &&
+    allTrisValid &&
+    recWord <= 0x00ffffffu &&
+    compactFirstTri < buildConfig.hotCache.y &&
+    triCount <= buildConfig.hotCache.y - compactFirstTri &&
+    buildConfig.hotCache.x <= dirLen &&
+    (compactFirstTri + triCount) * 9u <= dirLen - buildConfig.hotCache.x;
+  let hotWordBase = buildConfig.hotCache.x + compactFirstTri * 9u;
+
+  if (lane == 0u && hdrBase + 7u < dirLen) {
+    if (validMeshlet) {
+      let triBaseWord = (base + meshlet.triangle_byte_offset) >> 2u;
+      let posBaseWord = (base + meshlet.vertex_byte_offset) >> 2u;
+      let isWideBit = select(0u, 0x40000000u, (meshlet.flags & ${GEOMETRY_LAYOUT_V5.meshletFlags.widePosition}u) != 0u);
+      let isHotBit = select(0u, 0x20000000u, canHotCache);
+      let aosStride = geometry_v5_aos_stride_words(format.mask, meshlet);
+      let stepBits = (u32(format.position_step_log2) & 0xffu) << 24u;
+      gi_leaf_directory[recWord + 17u] = dirBase + remapBase;
+      gi_leaf_directory[hdrBase + 0u] = ((bank & 3u) << 30u) | (triBaseWord & 0x3fffffffu);
+      gi_leaf_directory[hdrBase + 1u] = 0x80000000u | isWideBit | isHotBit | (posBaseWord & 0x1fffffffu);
+      gi_leaf_directory[hdrBase + 2u] =
+        (meshlet.vertex_count & 0xffu) |
+        ((triCount & 0xffu) << 8u) |
+        ((aosStride & 0xffu) << 16u) |
+        ((format.mask & 0xffu) << 24u);
+      gi_leaf_directory[hdrBase + 3u] = select(bitcast<u32>(posScale), hotWordBase, canHotCache);
+      gi_leaf_directory[hdrBase + 4u] = bitcast<u32>(meshlet.position_origin.x);
+      gi_leaf_directory[hdrBase + 5u] = bitcast<u32>(meshlet.position_origin.y);
+      gi_leaf_directory[hdrBase + 6u] = bitcast<u32>(meshlet.position_origin.z);
+      gi_leaf_directory[hdrBase + 7u] = select(recWord, stepBits | (recWord & 0x00ffffffu), canHotCache);
+    } else {
+      gi_leaf_directory[hdrBase + 1u] = 0u;
+    }
+
+    if (!validMeshlet) {
+      cwbvh8Leaves[leafIdx] = GiCwbvh8Leaf(dirBase, row, 0u, 0u);
+    } else if (!doSubdivide) {
+      if (triCount <= 4u) {
+        cwbvh8Leaves[leafIdx] = GiCwbvh8Leaf(dirBase, row, 0x03020100u, ((leafIdx & 0x03ffffffu) << 3u) | triCount);
+      } else {
+        cwbvh8Leaves[leafIdx] = GiCwbvh8Leaf(dirBase, row, triCount, 0x40000000u | (leafIdx & 0x3fffffffu));
+      }
+    }
+  }
 
   for (var stride = 64u; stride > 0u; stride >>= 1u) {
     if (lane < stride) {
@@ -426,22 +915,29 @@ fn gi_cwbvh8_build_triangles(
     }
   }
 
-  // Write Morton-sorted 36 B triangles + original global primitive index, and store sorted triangle AABBs.
   var sv0 = vec3f(0.0);
   var sv1 = vec3f(0.0);
   var sv2 = vec3f(0.0);
   if (doSubdivide && lane < triCount) {
     let origLane = wg_keys[lane] & 127u;
-    let srcTri = gi_leaf_word(remapBase + origLane);
     sv0 = wg_v0[origLane];
     sv1 = wg_v1[origLane];
     sv2 = wg_v2[origLane];
-    let outIdx = firstTri + lane;
-    cwbvh8Triangles[outIdx] = GiCwbvh8Tri(sv0.x, sv0.y, sv0.z, sv1.x, sv1.y, sv1.z, sv2.x, sv2.y, sv2.z);
-    cwbvh8TriOrig[outIdx] = (srcTri << 7u) | (origLane & 127u);
-    cwbvh8TriNormals[outIdx * 3u] = wg_nrm[origLane * 3u];
-    cwbvh8TriNormals[outIdx * 3u + 1u] = wg_nrm[origLane * 3u + 1u];
-    cwbvh8TriNormals[outIdx * 3u + 2u] = wg_nrm[origLane * 3u + 2u];
+  }
+  if (canHotCache && lane < triCount) {
+    let hv0 = select(v0, sv0, doSubdivide);
+    let hv1 = select(v1, sv1, doSubdivide);
+    let hv2 = select(v2, sv2, doSubdivide);
+    let tAt = hotWordBase + lane * 9u;
+    gi_leaf_directory[tAt + 0u] = bitcast<u32>(hv0.x);
+    gi_leaf_directory[tAt + 1u] = bitcast<u32>(hv0.y);
+    gi_leaf_directory[tAt + 2u] = bitcast<u32>(hv0.z);
+    gi_leaf_directory[tAt + 3u] = bitcast<u32>(hv1.x);
+    gi_leaf_directory[tAt + 4u] = bitcast<u32>(hv1.y);
+    gi_leaf_directory[tAt + 5u] = bitcast<u32>(hv1.z);
+    gi_leaf_directory[tAt + 6u] = bitcast<u32>(hv2.x);
+    gi_leaf_directory[tAt + 7u] = bitcast<u32>(hv2.y);
+    gi_leaf_directory[tAt + 8u] = bitcast<u32>(hv2.z);
   }
   workgroupBarrier();
 
@@ -452,27 +948,39 @@ fn gi_cwbvh8_build_triangles(
   workgroupBarrier();
 
   let numSubLeaves = (triCount + 3u) >> 2u;
-  let subNodeBase = buildConfig.x + leafIdx * 5u;
-  let subLeafBase = buildConfig.y + leafIdx * 32u;
+  let subNodeBase = buildConfig.main.x + leafIdx * 5u;
+  let subLeafBase = buildConfig.main.y + leafIdx * 32u;
 
-  // Reuse wg_v0[0..31] / wg_v1[0..31] for the <= 32 micro-leaf AABBs.
   if (doSubdivide && lane < numSubLeaves) {
     let s0 = lane * 4u;
     let sCnt = min(4u, triCount - s0);
     var bLo = vec3f(3.0e38);
     var bHi = vec3f(-3.0e38);
+    var packedLanes = 0u;
     for (var i = 0u; i < sCnt; i++) {
+      let origLane = wg_keys[s0 + i] & 127u;
+      packedLanes |= origLane << (i * 8u);
       bLo = min(bLo, wg_rmin[s0 + i]);
       bHi = max(bHi, wg_rmax[s0 + i]);
     }
     wg_v0[lane] = bLo;
     wg_v1[lane] = bHi;
-    cwbvh8Leaves[subLeafBase + lane] = GiCwbvh8Leaf(dirBase, row, firstTri + s0, sCnt);
+    let sLaneBits =
+      ((lane & 1u) << 7u) |
+      ((lane & 2u) << 14u) |
+      ((lane & 4u) << 21u) |
+      ((lane & 8u) << 28u);
+    let sLaneHi = (lane & 16u) << 25u;
+    cwbvh8Leaves[subLeafBase + lane] = GiCwbvh8Leaf(
+      dirBase,
+      row,
+      packedLanes | sLaneBits,
+      sLaneHi | ((leafIdx & 0x03ffffffu) << 3u) | sCnt
+    );
   }
   workgroupBarrier();
 
   let numGroups = (numSubLeaves + 7u) >> 3u;
-  // Store group AABBs into wg_v0[32..35] / wg_v1[32..35] when 2-level sub-tree (> 8 micro-leaves).
   if (doSubdivide && numSubLeaves > 8u && lane < numGroups) {
     let gStart = lane * 8u;
     let gCount = min(8u, numSubLeaves - gStart);
@@ -769,13 +1277,25 @@ export function giCwbvh8TraceWgsl(
   const effectiveStackDepth = Math.max(1, Math.min(64, Math.floor(stackDepth)));
   const leafSupportWgsl = cachedTriangles
     ? /* wgsl */ `
+${giSplitResidentBanksWgsl(0, 0, 1, bankCount, "gi_tr")}
+@group(0) @binding(4) var<storage, read> gi_leaf_directory: array<u32>;
+fn gi_tr_meta_word(word: u32) -> u32 {
+  return gi_leaf_directory[word];
+}
+fn gi_tr_meta_len() -> u32 {
+  return arrayLength(&gi_leaf_directory);
+}
+${giV5ClusterDecodeHelpersWgsl(
+  "gi_tr",
+  "gi_tr_bank_word",
+  "gi_tr_bank_len",
+  "gi_tr_meta_word",
+  "gi_tr_meta_len"
+)}
 fn gi_leaf_finite(value: f32) -> bool {
   return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
 }
 ${GI_WATERTIGHT_WGSL}
-@group(0) @binding(4) var<storage, read> gi_leaf_directory: array<u32>;
-@group(0) @binding(17) var<storage, read> gi_cwbvh8_tris: array<GiCwbvh8Tri>;
-@group(0) @binding(18) var<storage, read> gi_cwbvh8_tri_orig: array<u32>;
 `
     : /* wgsl */ `
 ${giExactLeafWgsl(0, 0, false, bankCount)}
@@ -788,21 +1308,56 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
  var result:GiSpawnTriangle;
  let priorAt=ray.rules.y>>5u;let priorPacked=ray.rules.w;let priorLocal=priorPacked&127u;let priorRow=priorPacked>>7u;
  let localAt=${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+priorRow*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
- if priorAt<localAt||priorAt+24u>=arrayLength(&gi_leaf_directory){return result;}
+ if priorAt<localAt||priorAt+27u>=arrayLength(&gi_leaf_directory){return result;}
  let priorDir=priorAt-localAt;if priorDir+2u>=arrayLength(&gi_leaf_directory)||priorRow>=gi_leaf_directory[priorDir+2u]{return result;}let count=gi_leaf_directory[priorAt+3u];if priorLocal>=count||count>128u{return result;}
  ${cachedTriangles?`
- let first=gi_leaf_directory[priorAt+19u];
- if first>arrayLength(&gi_cwbvh8_tris)||count>arrayLength(&gi_cwbvh8_tris)-first||first>arrayLength(&gi_cwbvh8_tri_orig)||count>arrayLength(&gi_cwbvh8_tri_orig)-first{return result;}
- for(var k=0u;k<count;k++){
-   if (gi_cwbvh8_tri_orig[first+k]&127u)!=priorLocal{continue;}
-   let tri=gi_cwbvh8_tris[first+k];result.points=array<vec3f,3>(vec3f(tri.v0x,tri.v0y,tri.v0z),vec3f(tri.v1x,tri.v1y,tri.v1z),vec3f(tri.v2x,tri.v2y,tri.v2z));
-   ${withWpo?`if leafWpo{let attrs=world_wpo_aux_triangle(priorDir,priorRow,priorLocal);if !attrs.valid{return result;}
-    result.points[0]=world_wpo_vertex(result.points[0],attrs.normal.x,attrs.color.x,attrs.hasColor,inst);
-    result.points[1]=world_wpo_vertex(result.points[1],attrs.normal.y,attrs.color.y,attrs.hasColor,inst);
-    result.points[2]=world_wpo_vertex(result.points[2],attrs.normal.z,attrs.color.z,attrs.hasColor,inst);
-   }`:""}
-   result.valid=true;return result;
- }`: `
+ let pBank = gi_leaf_directory[priorAt + 20u];
+ let pBase = gi_leaf_directory[priorAt + 21u];
+ let pPayload = gi_leaf_directory[priorAt + 22u];
+ let pMeshletOff = ${OEGPACK_V4_GROUP_HEADER_BYTES}u + gi_leaf_directory[priorAt + 2u] * ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u;
+ let bankWords = gi_tr_bank_len(pBank);
+ if (pBank >= ${bankCount}u || pPayload < ${OEGPACK_V4_GROUP_HEADER_BYTES}u || pMeshletOff + ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u > pPayload) {
+   return result;
+ }
+ let mWord = (pBase + pMeshletOff) >> 2u;
+ if (mWord + 14u > bankWords) {
+   return result;
+ }
+ let m0 = gi_tr_bank_word(pBank, mWord);
+ let vCnt = m0 & 0xffu;
+ let tCnt = (m0 >> 8u) & 0xffu;
+ let isWide = ((m0 >> 16u) & ${GEOMETRY_LAYOUT_V5.meshletFlags.widePosition}u) != 0u;
+ let vOff = gi_tr_bank_word(pBank, mWord + 1u);
+ let tOff = gi_tr_bank_word(pBank, mWord + 2u);
+ let triBaseWord = (pBase + tOff) >> 2u;
+ let posBaseWord = (pBase + vOff) >> 2u;
+ let vertWords = vCnt * select(2u, 3u, isWide);
+ if (tCnt != count || vCnt < 3u || triBaseWord > bankWords || tCnt > bankWords - triBaseWord || posBaseWord > bankWords || vertWords > bankWords - posBaseWord) {
+   return result;
+ }
+ let corners = gi_tr_v5_tri_indices(pBank, triBaseWord, priorLocal);
+ if (corners.w == 0u || any(corners.xyz >= vec3u(vCnt))) {
+   return result;
+ }
+ let posStepLog2 = bitcast<i32>((gi_leaf_directory[priorAt + 27u] & 0xffu) << 24u) >> 24u;
+ let posScale = exp2(f32(posStepLog2));
+ let posOrigin = vec3i(
+   bitcast<i32>(gi_tr_bank_word(pBank, mWord + 11u)),
+   bitcast<i32>(gi_tr_bank_word(pBank, mWord + 12u)),
+   bitcast<i32>(gi_tr_bank_word(pBank, mWord + 13u))
+ );
+ result.points = array<vec3f, 3>(
+   gi_tr_v5_pos(pBank, posBaseWord, isWide, posOrigin, posScale, corners.x),
+   gi_tr_v5_pos(pBank, posBaseWord, isWide, posOrigin, posScale, corners.y),
+   gi_tr_v5_pos(pBank, posBaseWord, isWide, posOrigin, posScale, corners.z)
+ );
+ ${withWpo?`if leafWpo{let attrs=world_wpo_aux_triangle(priorDir,priorRow,priorLocal);if !attrs.valid{return result;}
+  result.points[0]=world_wpo_vertex(result.points[0],attrs.normal.x,attrs.color.x,attrs.hasColor,inst);
+  result.points[1]=world_wpo_vertex(result.points[1],attrs.normal.y,attrs.color.y,attrs.hasColor,inst);
+  result.points[2]=world_wpo_vertex(result.points[2],attrs.normal.z,attrs.color.z,attrs.hasColor,inst);
+ }`:""}
+ result.valid = true;
+ `: `
  // Restore the same invocation's current leaf decoder after the prior
  // immutable source triangle has been recovered from its own directory.
  let saveBank=gi_leaf_bank;let saveDir=gi_leaf_directory_base;let saveFormat=gi_leaf_format_word;
@@ -827,55 +1382,116 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
 `;
   const leafTriIntersectWgsl = cachedTriangles
     ? /* wgsl */ `
-        let firstTri = leaf.firstTri;
-        for (var candidate = 0u; candidate < triangles; candidate++) {
-          let tri = gi_cwbvh8_tris[firstTri + candidate];
-          let v0 = vec3f(tri.v0x, tri.v0y, tri.v0z);
-          let v1 = vec3f(tri.v1x, tri.v1y, tri.v1z);
-          let v2 = vec3f(tri.v2x, tri.v2y, tri.v2z);
-          ${withWpo ? /* wgsl */ `
-          var hit:GiWatertightHit;
-          if leafWpo {
-            let original=gi_cwbvh8_tri_orig[firstTri+candidate]&127u;
-            let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,original);
-            if !attrs.valid {gi_record_unres(lid,near,GI_QUERY_MISSING);break;}
-            let w0=world_wpo_vertex(v0,attrs.normal.x,attrs.color.x,attrs.hasColor,wpoInstance);
-            let w1=world_wpo_vertex(v1,attrs.normal.y,attrs.color.y,attrs.hasColor,wpoInstance);
-            let w2=world_wpo_vertex(v2,attrs.normal.z,attrs.color.z,attrs.hasColor,wpoInstance);
-            hit=gi_watertight_intersect(w0,w1,w2,gi_watertight_setup(gi_rays[rayIdx].originNear.xyz,gi_rays[rayIdx].directionFar.xyz),near,bestT);
-          }else{hit=gi_watertight_intersect(v0,v1,v2,setup,near,bestT);}
-          ` : "let hit = gi_watertight_intersect(v0, v1, v2, setup, near, bestT);"}
-          triTests++;
-          if (hit.unknown) {
-            gi_record_unres(lid, near, (GI_QUERY_BUDGET | (1u << 8u)));
-            break;
+        let hdrAt = gi_query_limits.z + clusterIdx * 8u;
+        let metaLen = arrayLength(&gi_leaf_directory);
+        if (hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+          gi_record_unres(lid, near, GI_QUERY_INVALID);
+        } else {
+          let hw1 = gi_leaf_directory[hdrAt + 1u];
+          let cTriCnt = (gi_leaf_directory[hdrAt + 2u] >> 8u) & 0xffu;
+          let isHot = (hw1 & 0x20000000u) != 0u;
+          var tAt = 0u;
+          var leafOk = (hw1 & 0x80000000u) != 0u && cTriCnt > 0u;
+          if (leafOk && isHot) {
+            let hotBase = gi_leaf_directory[hdrAt + 3u];
+            let fTri = leaf.firstTri;
+            let sLane =
+              ((fTri >> 7u) & 1u) |
+              ((fTri >> 14u) & 2u) |
+              ((fTri >> 21u) & 4u) |
+              ((fTri >> 28u) & 8u) |
+              ((leaf.triCount >> 25u) & 16u);
+            let subOff = select(sLane * 4u, 0u, isFullCluster);
+            leafOk =
+              subOff < cTriCnt &&
+              triangles <= cTriCnt - subOff &&
+              hotBase <= metaLen &&
+              cTriCnt * 9u <= metaLen - hotBase;
+            tAt = hotBase + subOff * 9u;
           }
-          if (hit.accepted) {
-            let rawOrig = gi_cwbvh8_tri_orig[firstTri + candidate];
-            let origCand = rawOrig & 127u;
-            let instMeta = wg_tr_ctx[6u * ${GI_CWBVH8_WORKGROUP}u + lid];
-            let ordinal = instMeta & 0x0fffffffu;
-            let det_neg = (instMeta & 0x10000000u) != 0u;
-            let anyOpaque = (instMeta & 0x20000000u) != 0u;
-            let rulesX = gi_rays[rayIdx].rules.x;
-            let rulesW = gi_rays[rayIdx].rules.w;
-            let prevMaskOrdPlus1 = rulesX >> 4u;
-            let hasPrevMask = prevMaskOrdPlus1 != 0u;
-            let prevMaskOrd = select(0u, prevMaskOrdPlus1 - 1u, hasPrevMask);
-            ${solidSpawn?`let isSpawn=(gi_rays[rayIdx].rules.y&GI_RAY_SURFACE_SPAWN_BIT)!=0u;`:"let isSpawn=false;"}
-            let excluded = select(0xffffffffu, rulesW, !isSpawn && hasPrevMask && ordinal == prevMaskOrd);
-            let floorMode = select(
-              0u,
-              select(0u, select(1u, 2u, ordinal == prevMaskOrd), ordinal <= prevMaskOrd),
-              hasPrevMask&&!isSpawn
-            );
-            let tFloor = gi_rays[rayIdx].originNear.w;
-            let candSrc = rawOrig >> 7u;
-            let passesFloor =
-              floorMode == 0u ||
-              (floorMode == 1u && hit.t > tFloor) ||
-              (floorMode == 2u && (hit.t > tFloor || (hit.t == tFloor && candSrc > excluded)));
-            ${solidSpawn?`
+          if (!leafOk) {
+            gi_record_unres(lid, near, GI_QUERY_INVALID);
+          } else {
+            for (var candidate = 0u; candidate < triangles; candidate++) {
+              let origCand = select((leaf.firstTri >> (candidate * 8u)) & 127u, candidate, isFullCluster);
+              if (origCand >= cTriCnt) {
+                gi_record_unres(lid, near, GI_QUERY_INVALID);
+                break;
+              }
+              var v0: vec3f;
+              var v1: vec3f;
+              var v2: vec3f;
+              if (isHot) {
+                v0 = vec3f(
+                  bitcast<f32>(gi_leaf_directory[tAt]),
+                  bitcast<f32>(gi_leaf_directory[tAt + 1u]),
+                  bitcast<f32>(gi_leaf_directory[tAt + 2u])
+                );
+                v1 = vec3f(
+                  bitcast<f32>(gi_leaf_directory[tAt + 3u]),
+                  bitcast<f32>(gi_leaf_directory[tAt + 4u]),
+                  bitcast<f32>(gi_leaf_directory[tAt + 5u])
+                );
+                v2 = vec3f(
+                  bitcast<f32>(gi_leaf_directory[tAt + 6u]),
+                  bitcast<f32>(gi_leaf_directory[tAt + 7u]),
+                  bitcast<f32>(gi_leaf_directory[tAt + 8u])
+                );
+                tAt += 9u;
+              } else {
+                let coldTri = gi_tr_load_cluster_tri(0u, gi_query_limits.z, clusterIdx, origCand);
+                if (!coldTri.valid) {
+                  gi_record_unres(lid, near, GI_QUERY_INVALID);
+                  break;
+                }
+                v0 = coldTri.v0;
+                v1 = coldTri.v1;
+                v2 = coldTri.v2;
+              }
+              ${withWpo ? /* wgsl */ `
+              var hit:GiWatertightHit;
+              if leafWpo {
+                let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,origCand);
+                if !attrs.valid {gi_record_unres(lid,near,GI_QUERY_MISSING);break;}
+                let w0=world_wpo_vertex(v0,attrs.normal.x,attrs.color.x,attrs.hasColor,wpoInstance);
+                let w1=world_wpo_vertex(v1,attrs.normal.y,attrs.color.y,attrs.hasColor,wpoInstance);
+                let w2=world_wpo_vertex(v2,attrs.normal.z,attrs.color.z,attrs.hasColor,wpoInstance);
+                hit=gi_watertight_intersect(w0,w1,w2,gi_watertight_setup(gi_rays[rayIdx].originNear.xyz,gi_rays[rayIdx].directionFar.xyz),near,bestT);
+              }else{hit=gi_watertight_intersect(v0,v1,v2,setup,near,bestT);}
+              ` : "let hit = gi_watertight_intersect(v0, v1, v2, setup, near, bestT);"}
+              triTests++;
+              if (hit.unknown) {
+                gi_record_unres(lid, near, (GI_QUERY_BUDGET | (1u << 8u)));
+                break;
+              }
+              if (hit.accepted) {
+                let candSrc = gi_tr_cluster_orig_tri(0u, gi_query_limits.z, clusterIdx, origCand);
+                if (candSrc == 0xffffffffu) {
+                  gi_record_unres(lid, near, GI_QUERY_INVALID);
+                  break;
+                }
+                let instMeta = wg_tr_ctx[6u * ${GI_CWBVH8_WORKGROUP}u + lid];
+                let ordinal = instMeta & 0x0fffffffu;
+                let det_neg = (instMeta & 0x10000000u) != 0u;
+                let anyOpaque = (instMeta & 0x20000000u) != 0u;
+                let rulesX = gi_rays[rayIdx].rules.x;
+                let rulesW = gi_rays[rayIdx].rules.w;
+                let prevMaskOrdPlus1 = rulesX >> 4u;
+                let hasPrevMask = prevMaskOrdPlus1 != 0u;
+                let prevMaskOrd = select(0u, prevMaskOrdPlus1 - 1u, hasPrevMask);
+                ${solidSpawn?`let isSpawn=(gi_rays[rayIdx].rules.y&GI_RAY_SURFACE_SPAWN_BIT)!=0u;`:"let isSpawn=false;"}
+                let excluded = select(0xffffffffu, rulesW, !isSpawn && hasPrevMask && ordinal == prevMaskOrd);
+                let floorMode = select(
+                  0u,
+                  select(0u, select(1u, 2u, ordinal == prevMaskOrd), ordinal <= prevMaskOrd),
+                  hasPrevMask&&!isSpawn
+                );
+                let tFloor = gi_rays[rayIdx].originNear.w;
+                let passesFloor =
+                  floorMode == 0u ||
+                  (floorMode == 1u && hit.t > tFloor) ||
+                  (floorMode == 2u && (hit.t > tFloor || (hit.t == tFloor && candSrc > excluded)));
+                ${solidSpawn?`
  let spawnSameOwner=isSpawn&&hasPrevMask&&ordinal==prevMaskOrd;
  var spawnExcluded=false;
  if spawnSameOwner{
@@ -902,22 +1518,24 @@ fn gi_spawn_prior_triangle(ray:GiSceneRay${withWpo?",leafWpo:bool,inst:WorldWpoI
    }
  }
  `:"let spawnExcluded=false;"}
-            if (candSrc != excluded && passesFloor && !spawnExcluded) {
-              let bestInst = wg_tr_ctx[3u * ${GI_CWBVH8_WORKGROUP}u + lid];
-              let bestPrim = wg_tr_ctx[4u * ${GI_CWBVH8_WORKGROUP}u + lid];
-              let winsTie = ordinal < bestInst || (ordinal == bestInst && candSrc < bestPrim);
-              if (bestInst == 0xffffffffu || hit.t < gi_best_t || (hit.t == gi_best_t && winsTie)) {
-                bestT = hit.t;
-                gi_best_t = hit.t;
-                wg_tr_ctx[3u * ${GI_CWBVH8_WORKGROUP}u + lid] = ordinal;
-                wg_tr_ctx[4u * ${GI_CWBVH8_WORKGROUP}u + lid] = candSrc;
-                gi_hits[rayIdx].surface = vec4f(hit.t, hit.barycentrics, f32(hit.front != (det_neg ${withWpo ? "&& !leafWpo" : ""})));
-                gi_hits[rayIdx].uvUnknown.w = bitcast<f32>(leaf.row * 128u + origCand);
-                gi_hits[rayIdx].work.z = dirBase;
-                if (anyOpaque) {
-                  wg_tr_ctx[7u * ${GI_CWBVH8_WORKGROUP}u + lid] = 0u;
-                  earlyOpaque = true;
-                  break;
+                if (candSrc != excluded && passesFloor && !spawnExcluded) {
+                  let bestInst = wg_tr_ctx[3u * ${GI_CWBVH8_WORKGROUP}u + lid];
+                  let bestPrim = wg_tr_ctx[4u * ${GI_CWBVH8_WORKGROUP}u + lid];
+                  let winsTie = ordinal < bestInst || (ordinal == bestInst && candSrc < bestPrim);
+                  if (bestInst == 0xffffffffu || hit.t < gi_best_t || (hit.t == gi_best_t && winsTie)) {
+                    bestT = hit.t;
+                    gi_best_t = hit.t;
+                    wg_tr_ctx[3u * ${GI_CWBVH8_WORKGROUP}u + lid] = ordinal;
+                    wg_tr_ctx[4u * ${GI_CWBVH8_WORKGROUP}u + lid] = candSrc;
+                    gi_hits[rayIdx].surface = vec4f(hit.t, hit.barycentrics, f32(hit.front != (det_neg ${withWpo ? "&& !leafWpo" : ""})));
+                    gi_hits[rayIdx].uvUnknown.w = bitcast<f32>(leaf.row * 128u + origCand);
+                    gi_hits[rayIdx].work.z = dirBase;
+                    if (anyOpaque) {
+                      wg_tr_ctx[7u * ${GI_CWBVH8_WORKGROUP}u + lid] = 0u;
+                      earlyOpaque = true;
+                      break;
+                    }
+                  }
                 }
               }
             }
@@ -1076,7 +1694,7 @@ fn gi_wpo_instance(ord:u32)->WorldWpoInstance{
 }
 ${cachedTriangles ? /* wgsl */ `
 @group(0) @binding(20) var<uniform> gi_wpo_aux_info: vec4u;
-fn gi_wpo_word(at:u32)->u32{return gi_cwbvh8_tri_orig[gi_wpo_aux_info.x+at];}
+fn gi_wpo_word(at:u32)->u32{return gi_leaf_directory[gi_wpo_aux_info.x+at];}
 fn gi_wpo_word_count()->u32{return gi_wpo_aux_info.y;}
 ${worldWpoAuxReadWgsl("gi_wpo_word","gi_wpo_word_count")}
 ` : WORLD_WPO_V5_ATTR_WGSL}
@@ -1466,7 +2084,11 @@ fn gi_cwbvh8_trace_run(
       if (near > farLim) {
         continue;
       }
-      let triangles = leaf.triCount;
+      ${cachedTriangles
+        ? `let isFullCluster = (leaf.triCount & 0x40000000u) != 0u;
+      let clusterIdx = select((leaf.triCount >> 3u) & 0x03ffffffu, leaf.triCount & 0x3fffffffu, isFullCluster);
+      let triangles = select(leaf.triCount & 7u, leaf.firstTri & 0xffu, isFullCluster);`
+        : "let triangles = leaf.triCount;"}
       let workPackT = wg_tr_ctx[2u * ${GI_CWBVH8_WORKGROUP}u + lid];
       let workTris = workPackT >> 20u;
       // A real leaf contains at most 128 validated source triangles. Test
@@ -1475,9 +2097,6 @@ fn gi_cwbvh8_trace_run(
         gi_record_unres(lid, near, (GI_QUERY_BUDGET | (13u << 8u)));
         continue;
       }
-      ${cachedTriangles?`if leaf.firstTri>arrayLength(&gi_cwbvh8_tris)||triangles>arrayLength(&gi_cwbvh8_tris)-leaf.firstTri||leaf.firstTri>arrayLength(&gi_cwbvh8_tri_orig)||triangles>arrayLength(&gi_cwbvh8_tri_orig)-leaf.firstTri{
-        gi_record_unres(lid,near,GI_QUERY_INVALID);continue;
-      }`:""}
       let setup = gi_watertight_setup(localOrigin, localDirection);
       if (!gi_cwbvh8_finite(setup.shearZ.x) || !gi_cwbvh8_finite(setup.shearZ.y) || !gi_cwbvh8_finite(setup.shearZ.z)) {
         gi_record_unres(lid, near, (GI_QUERY_BUDGET | (8u << 8u)));
@@ -2509,7 +3128,7 @@ ${input?.load ?? /* wgsl */ `
  *   dual-interface Fresnel + Beer-Lambert RGB transmittance (`sigma_a`, `ior`) with entry/exit thickness tracking.
  * - Both read pre-resolved `sh_instance_cwbvh[ordinal]` in `O(1)` (`0` binary search) + LDS-cached `invDir`.
  */
-export function giCwbvh8ShadowTraceWgsl(transmissive: boolean, withWpo = false): string {
+export function giCwbvh8ShadowTraceWgsl(transmissive: boolean, withWpo = false, bankCount = 1): string {
   const ctxSlots = transmissive ? 11 : 8;
   const invSlotX = transmissive ? 8 : 4;
   const invSlotY = transmissive ? 9 : 5;
@@ -2633,7 +3252,7 @@ struct GiCwbvh8ShadowOptics {
 
 @group(0) @binding(0) var<storage, read> sh_cwbvh8_nodes: array<GiCwbvh8Node>;
 @group(0) @binding(1) var<storage, read> sh_cwbvh8_leaves: array<GiCwbvh8Leaf>;
-@group(0) @binding(2) var<storage, read> sh_cwbvh8_tris: array<GiCwbvh8Tri>;
+${giSplitResidentBanksWgsl(0, 2, 17, bankCount, "sh_v5")}
 @group(0) @binding(3) var<storage, read> sh_instance_cwbvh: array<vec4u>;
 @group(0) @binding(4) var<storage, read> sh_instances: array<EEngineInstanceRecord>;
 @group(0) @binding(5) var<storage, read> sh_transforms: array<GeometryQueryInstance>;
@@ -2643,11 +3262,25 @@ struct GiCwbvh8ShadowOptics {
 @group(0) @binding(9) var<storage, read> sh_omm_words: array<u32>;
 @group(0) @binding(10) var<storage, read> sh_optics: array<GiCwbvh8ShadowOptics>;
 @group(0) @binding(11) var<uniform> sh_limits: vec4u;
-@group(0) @binding(12) var<storage, read> sh_cwbvh8_tri_orig: array<u32>;
+@group(0) @binding(12) var<storage, read> sh_cluster_dir: array<u32>;
+
+fn sh_meta_word(word: u32) -> u32 {
+  return sh_cluster_dir[word];
+}
+fn sh_meta_len() -> u32 {
+  return arrayLength(&sh_cluster_dir);
+}
+${giV5ClusterDecodeHelpersWgsl(
+  "sh_v5",
+  "sh_v5_bank_word",
+  "sh_v5_bank_len",
+  "sh_meta_word",
+  "sh_meta_len"
+)}
 ${withWpo ? /* wgsl */ `
 @group(0) @binding(13) var<uniform> sh_wpo_info: vec4u;
 ${worldWpoVertexWgsl(0,14,15,16)}
-fn sh_wpo_word(at:u32)->u32{return sh_cwbvh8_tri_orig[sh_wpo_info.x+at];}
+fn sh_wpo_word(at:u32)->u32{return sh_cluster_dir[sh_wpo_info.x+at];}
 fn sh_wpo_word_count()->u32{return sh_wpo_info.y;}
 ${worldWpoAuxReadWgsl("sh_wpo_word","sh_wpo_word_count")}
 fn sh_wpo_instance(ord:u32)->WorldWpoInstance{
@@ -2903,20 +3536,88 @@ fn gi_cwbvh8_shadow_trace(
       let instPacked = wg_sh_ctx[3u * ${GI_CWBVH8_WORKGROUP}u + lid];
       let ordinal = instPacked & 0x0fffffffu;
       let instClassMask = instPacked >> 28u;
+      let isFullCluster = (leaf.triCount & 0x40000000u) != 0u;
+      let clusterIdx = select((leaf.triCount >> 3u) & 0x03ffffffu, leaf.triCount & 0x3fffffffu, isFullCluster);
+      let triCountInLeaf = select(leaf.triCount & 7u, leaf.firstTri & 0xffu, isFullCluster);
+      if (triCountInLeaf == 0u) {
+        continue;
+      }
+      let hdrAt = sh_limits.z + clusterIdx * 8u;
+      let metaLen = arrayLength(&sh_cluster_dir);
+      if (hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+        sh_hits[id.x].statusHit.x |= ${GI_CWBVH8_SHADOW_UNKNOWN}u;
+        continue;
+      }
+      let hw1 = sh_cluster_dir[hdrAt + 1u];
+      let cTriCnt = (sh_cluster_dir[hdrAt + 2u] >> 8u) & 0xffu;
+      let isHot = (hw1 & 0x20000000u) != 0u;
+      var tAt = 0u;
+      var leafOk = (hw1 & 0x80000000u) != 0u && cTriCnt > 0u;
+      if (leafOk && isHot) {
+        let hotBase = sh_cluster_dir[hdrAt + 3u];
+        let fTri = leaf.firstTri;
+        let sLane =
+          ((fTri >> 7u) & 1u) |
+          ((fTri >> 14u) & 2u) |
+          ((fTri >> 21u) & 4u) |
+          ((fTri >> 28u) & 8u) |
+          ((leaf.triCount >> 25u) & 16u);
+        let subOff = select(sLane * 4u, 0u, isFullCluster);
+        leafOk =
+          subOff < cTriCnt &&
+          triCountInLeaf <= cTriCnt - subOff &&
+          hotBase <= metaLen &&
+          cTriCnt * 9u <= metaLen - hotBase;
+        tAt = hotBase + subOff * 9u;
+      }
+      if (!leafOk) {
+        sh_hits[id.x].statusHit.x |= ${GI_CWBVH8_SHADOW_UNKNOWN}u;
+        continue;
+      }
       var triCountHit = 0u;
       var occluded = false;
 
-      for (var ci = 0u; ci < leaf.triCount; ci++) {
-        let triIdx = leaf.firstTri + ci;
-        let tri = sh_cwbvh8_tris[triIdx];
-        var v0 = vec3f(tri.v0x, tri.v0y, tri.v0z);
-        var v1 = vec3f(tri.v1x, tri.v1y, tri.v1z);
-        var v2 = vec3f(tri.v2x, tri.v2y, tri.v2z);
+      for (var ci = 0u; ci < triCountInLeaf; ci++) {
+        let origLane = select((leaf.firstTri >> (ci * 8u)) & 127u, ci, isFullCluster);
+        if (origLane >= cTriCnt) {
+          sh_hits[id.x].statusHit.x |= ${GI_CWBVH8_SHADOW_UNKNOWN}u;
+          continue;
+        }
+        var v0: vec3f;
+        var v1: vec3f;
+        var v2: vec3f;
+        if (isHot) {
+          v0 = vec3f(
+            bitcast<f32>(sh_cluster_dir[tAt]),
+            bitcast<f32>(sh_cluster_dir[tAt + 1u]),
+            bitcast<f32>(sh_cluster_dir[tAt + 2u])
+          );
+          v1 = vec3f(
+            bitcast<f32>(sh_cluster_dir[tAt + 3u]),
+            bitcast<f32>(sh_cluster_dir[tAt + 4u]),
+            bitcast<f32>(sh_cluster_dir[tAt + 5u])
+          );
+          v2 = vec3f(
+            bitcast<f32>(sh_cluster_dir[tAt + 6u]),
+            bitcast<f32>(sh_cluster_dir[tAt + 7u]),
+            bitcast<f32>(sh_cluster_dir[tAt + 8u])
+          );
+          tAt += 9u;
+        } else {
+          let coldTri = sh_v5_load_cluster_tri(0u, sh_limits.z, clusterIdx, origLane);
+          if (!coldTri.valid) {
+            sh_hits[id.x].statusHit.x |= ${GI_CWBVH8_SHADOW_UNKNOWN}u;
+            continue;
+          }
+          v0 = coldTri.v0;
+          v1 = coldTri.v1;
+          v2 = coldTri.v2;
+        }
         ${withWpo ? /* wgsl */ `
         var h:vec4f;
         var hitDirection=localDir;
         if (sh_instances[ordinal].flags&${GPU_INSTANCE_FLAGS.WindAnimated}u)!=0u&&foliage_wind_is_active(){
-          let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,sh_cwbvh8_tri_orig[triIdx]&127u);
+          let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,origLane);
           if !attrs.valid{sh_hits[id.x].statusHit.x|=${GI_CWBVH8_SHADOW_UNKNOWN}u;continue;}
           let instance=sh_wpo_instance(ordinal);
           v0=world_wpo_vertex(v0,attrs.normal.x,attrs.color.x,attrs.hasColor,instance);
@@ -2932,7 +3633,11 @@ fn gi_cwbvh8_shadow_trace(
         if (h.w < 0.5) {
           continue;
         }
-        let origTriIdx = sh_cwbvh8_tri_orig[triIdx] >> 7u;
+        let origTriIdx = sh_v5_cluster_orig_tri(0u, sh_limits.z, clusterIdx, origLane);
+        if (origTriIdx == 0xffffffffu) {
+          sh_hits[id.x].statusHit.x |= ${GI_CWBVH8_SHADOW_UNKNOWN}u;
+          continue;
+        }
         if (instClassMask == ${GI_CWBVH8_MASK_OPAQUE}u) {
           let prevDist = sh_hits[id.x].transmittanceDist.w;
           sh_hits[id.x].transmittanceDist = vec4f(0.0, 0.0, 0.0, min(prevDist, h.x));
@@ -2943,12 +3648,9 @@ fn gi_cwbvh8_shadow_trace(
           break;
         }
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
-          // Default to UnknownOpaque when no verified OMM sidecar is bound so unbaked or
-          // rejected-generation MASK instances fall back to exact coverage instead of solid occlusion.
           var ommState = SW_OMM_STATE_UNKNOWN_OPAQUE;
           var ommBase = 0xffffffffu;
           var ommTriBase = 0u;
-          // Coverage identity belongs to the instance ordinal, never the material slot.
           let ommWords = arrayLength(&sh_omm_words);
           if (ommWords >= 4u && sh_omm_words[0u] == 0x4f4d4d33u) {
             if (ordinal < min(sh_omm_words[1u], (ommWords - 2u) / 2u)) {
@@ -3140,7 +3842,8 @@ export function giCwbvh8ShadowInlineWgsl(
   tileCandidates=false,
   withWpo=false,
   leanOpaque=false,
-  strictStraight=false
+  strictStraight=false,
+  bankCount=1
 ): string {
   if(strictStraight&&(wantHitDist||hasBackBias||tileCandidates||opaqueWitness))throw new Error("Strict straight NEE is a visibility-only exact segment");
   if(leanOpaque&&(transmissive||tileCandidates||withWpo||!wantHitDist))throw new Error("Lean opaque nearest requires the exact scalar nontransmissive profile");
@@ -3264,7 +3967,7 @@ struct GiCwbvh8ShadowOptics {
 
 @group(${groupIndex}) @binding(0) var<storage, read> shi_cwbvh8_nodes: array<GiCwbvh8Node>;
 @group(${groupIndex}) @binding(1) var<storage, read> shi_cwbvh8_leaves: array<GiCwbvh8Leaf>;
-@group(${groupIndex}) @binding(2) var<storage, read> shi_cwbvh8_tris: array<GiCwbvh8Tri>;
+${giSplitResidentBanksWgsl(groupIndex, 2, 16, bankCount, "shi_v5")}
 @group(${groupIndex}) @binding(3) var<storage, read> shi_instance_cwbvh: array<vec4u>;
 @group(${groupIndex}) @binding(4) var<storage, read> shi_instances: array<EEngineInstanceRecord>;
 @group(${groupIndex}) @binding(5) var<storage, read> shi_transforms: array<GeometryQueryInstance>;
@@ -3272,11 +3975,25 @@ struct GiCwbvh8ShadowOptics {
 @group(${groupIndex}) @binding(7) var<storage, read> shi_omm_words: array<u32>;
 @group(${groupIndex}) @binding(8) var<storage, read> shi_optics: array<GiCwbvh8ShadowOptics>;
 @group(${groupIndex}) @binding(9) var<uniform> shi_limits: vec4u;
-@group(${groupIndex}) @binding(10) var<storage, read> shi_cwbvh8_tri_orig: array<u32>;
+@group(${groupIndex}) @binding(10) var<storage, read> shi_cluster_dir: array<u32>;
+
+fn shi_meta_word(word: u32) -> u32 {
+  return shi_cluster_dir[word];
+}
+fn shi_meta_len() -> u32 {
+  return arrayLength(&shi_cluster_dir);
+}
+${giV5ClusterDecodeHelpersWgsl(
+  "shi_v5",
+  "shi_v5_bank_word",
+  "shi_v5_bank_len",
+  "shi_meta_word",
+  "shi_meta_len"
+)}
 ${withWpo ? /* wgsl */ `
 @group(${groupIndex}) @binding(11) var<uniform> shi_wpo_info: vec4u;
 ${worldWpoVertexWgsl(groupIndex,12,13,14)}
-fn shi_wpo_word(at:u32)->u32{return shi_cwbvh8_tri_orig[shi_wpo_info.x+at];}
+fn shi_wpo_word(at:u32)->u32{return shi_cluster_dir[shi_wpo_info.x+at];}
 fn shi_wpo_word_count()->u32{return shi_wpo_info.y;}
 ${worldWpoAuxReadWgsl("shi_wpo_word","shi_wpo_word_count")}
 fn shi_wpo_instance(ord:u32)->WorldWpoInstance{
@@ -3375,21 +4092,21 @@ fn shi_intersect_tri(
 // intersects the very same triangle and transform using the R2 intersection.
 var<private> shi_opaque_witness:vec2u;
 fn shi_opaque_witness_zeros(witness:vec2u,origin:vec3f,rayDir:vec3f,near:f32,far:f32,mask:u32)->bool{
-  let ordinal=witness.x;let tri=witness.y;
-  if (mask&${GI_CWBVH8_MASK_OPAQUE}u)==0u || ordinal>=arrayLength(&shi_instances)||ordinal>=arrayLength(&shi_transforms)||ordinal>=arrayLength(&shi_instance_cwbvh)||tri>=arrayLength(&shi_cwbvh8_tris){return false;}
+  let ordinal=witness.x;let hitRef=witness.y;
+  if (mask&${GI_CWBVH8_MASK_OPAQUE}u)==0u || ordinal>=arrayLength(&shi_instances)||ordinal>=arrayLength(&shi_transforms)||ordinal>=arrayLength(&shi_instance_cwbvh){return false;}
   let flags=shi_instances[ordinal].flags;
   if (flags&${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.CastsShadow}u)!=${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.CastsShadow}u || (flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending}u)!=0u{return false;}
   let root=shi_instance_cwbvh[ordinal].x;let tf=shi_transforms[ordinal];
   if root>=arrayLength(&shi_cwbvh8_nodes)||tf.shardGenerationMaskFlags[2]==0u||(tf.shardGenerationMaskFlags[3]&0x80000000u)!=0u{return false;}
+  let tri=shi_v5_load_cluster_tri(0u,shi_limits.z,hitRef>>7u,hitRef&127u);
+  if !tri.valid{return false;}
   let r0=vec4f(tf.worldToObject[0],tf.worldToObject[4],tf.worldToObject[8],tf.worldToObject[3]);
   let r1=vec4f(tf.worldToObject[1],tf.worldToObject[5],tf.worldToObject[9],tf.worldToObject[7]);
   let r2=vec4f(tf.worldToObject[2],tf.worldToObject[6],tf.worldToObject[10],tf.worldToObject[11]);
   let ro=vec3f(dot(r0.xyz,origin)+r0.w,dot(r1.xyz,origin)+r1.w,dot(r2.xyz,origin)+r2.w);
   let rd=vec3f(dot(r0.xyz,rayDir),dot(r1.xyz,rayDir),dot(r2.xyz,rayDir));
-  let t=shi_cwbvh8_tris[tri];let v0=vec3f(t.v0x,t.v0y,t.v0z);let e1=vec3f(t.v1x,t.v1y,t.v1z)-v0;let e2=vec3f(t.v2x,t.v2y,t.v2z)-v0;
+  let v0=tri.v0;let e1=tri.v1-v0;let e2=tri.v2-v0;
   let h=shi_intersect_tri(v0,e1,e2,ro,rd,near,far);
-  // Strict interior only: do not reuse the trace's edge tolerance or t interval
-  // boundary as a certificate. Every rejected condition falls back to R2.
   let guard=max(abs(h.x)*8.0*1.1920928955078125e-7,1.0e-8);
   return h.w>0.5&&gi_cwbvh8_finite(h.x)&&h.x>near+guard&&h.x<far-guard&&h.y>1.0e-4&&h.z>1.0e-4&&h.y+h.z<1.0-1.0e-4;
 }`:""}
@@ -3796,24 +4513,89 @@ fn sh_trace_shadow_ray(
       }
       let ordinal = instPacked & 0x0fffffffu;
       let instClassMask = instPacked >> 28u;
+      let isFullCluster = (leaf.triCount & 0x40000000u) != 0u;
+      let clusterIdx = select((leaf.triCount >> 3u) & 0x03ffffffu, leaf.triCount & 0x3fffffffu, isFullCluster);
+      let triCountInLeaf = select(leaf.triCount & 7u, leaf.firstTri & 0xffu, isFullCluster);
+      if (triCountInLeaf == 0u) {
+        continue;
+      }
+      let hdrAt = shi_limits.z + clusterIdx * 8u;
+      let metaLen = arrayLength(&shi_cluster_dir);
+      if (hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+        return shi_unresolved_visibility();
+      }
+      let hw1 = shi_cluster_dir[hdrAt + 1u];
+      let cTriCnt = (shi_cluster_dir[hdrAt + 2u] >> 8u) & 0xffu;
+      let isHot = (hw1 & 0x20000000u) != 0u;
+      var tAt = 0u;
+      var leafOk = (hw1 & 0x80000000u) != 0u && cTriCnt > 0u;
+      if (leafOk && isHot) {
+        let hotBase = shi_cluster_dir[hdrAt + 3u];
+        let fTri = leaf.firstTri;
+        let sLane =
+          ((fTri >> 7u) & 1u) |
+          ((fTri >> 14u) & 2u) |
+          ((fTri >> 21u) & 4u) |
+          ((fTri >> 28u) & 8u) |
+          ((leaf.triCount >> 25u) & 16u);
+        let subOff = select(sLane * 4u, 0u, isFullCluster);
+        leafOk =
+          subOff < cTriCnt &&
+          triCountInLeaf <= cTriCnt - subOff &&
+          hotBase <= metaLen &&
+          cTriCnt * 9u <= metaLen - hotBase;
+        tAt = hotBase + subOff * 9u;
+      }
+      if (!leafOk) {
+        return shi_unresolved_visibility();
+      }
 
-      if (leaf.firstTri > arrayLength(&shi_cwbvh8_tris) || leaf.triCount > arrayLength(&shi_cwbvh8_tris) - leaf.firstTri) { return shi_unresolved_visibility(); }
-      for (var ci = 0u; ci < leaf.triCount; ci++) {${auditCounters ? "\n        shi_audit_tris += 1u;" : ""}
-        let triIdx = leaf.firstTri + ci;
-        var v0 = vec3f(shi_cwbvh8_tris[triIdx].v0x, shi_cwbvh8_tris[triIdx].v0y, shi_cwbvh8_tris[triIdx].v0z);
-        var e1 = vec3f(shi_cwbvh8_tris[triIdx].v1x, shi_cwbvh8_tris[triIdx].v1y, shi_cwbvh8_tris[triIdx].v1z) - v0;
-        var e2 = vec3f(shi_cwbvh8_tris[triIdx].v2x, shi_cwbvh8_tris[triIdx].v2y, shi_cwbvh8_tris[triIdx].v2z) - v0;
+      for (var ci = 0u; ci < triCountInLeaf; ci++) {${auditCounters ? "\n        shi_audit_tris += 1u;" : ""}
+        let origLane = select((leaf.firstTri >> (ci * 8u)) & 127u, ci, isFullCluster);
+        if (origLane >= cTriCnt) {
+          return shi_unresolved_visibility();
+        }
+        var v0: vec3f;
+        var p1: vec3f;
+        var p2: vec3f;
+        if (isHot) {
+          v0 = vec3f(
+            bitcast<f32>(shi_cluster_dir[tAt]),
+            bitcast<f32>(shi_cluster_dir[tAt + 1u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 2u])
+          );
+          p1 = vec3f(
+            bitcast<f32>(shi_cluster_dir[tAt + 3u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 4u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 5u])
+          );
+          p2 = vec3f(
+            bitcast<f32>(shi_cluster_dir[tAt + 6u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 7u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 8u])
+          );
+          tAt += 9u;
+        } else {
+          let coldTri = shi_v5_load_cluster_tri(0u, shi_limits.z, clusterIdx, origLane);
+          if (!coldTri.valid) {
+            return shi_unresolved_visibility();
+          }
+          v0 = coldTri.v0;
+          p1 = coldTri.v1;
+          p2 = coldTri.v2;
+        }
+        var e1 = p1 - v0;
+        var e2 = p2 - v0;
         ${withWpo ? /* wgsl */ `
         var h:vec4f;
         var hitDirection=localDir;
         if (shi_instances[ordinal].flags&${GPU_INSTANCE_FLAGS.WindAnimated}u)!=0u&&foliage_wind_is_active(){
-          if triIdx>=shi_wpo_info.x{return shi_unresolved_visibility();}
-          let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,shi_cwbvh8_tri_orig[triIdx]&127u);
+          let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,origLane);
           if !attrs.valid{return shi_unresolved_visibility();}
           let instance=shi_wpo_instance(ordinal);
           let w0=world_wpo_vertex(v0,attrs.normal.x,attrs.color.x,attrs.hasColor,instance);
-          let w1=world_wpo_vertex(vec3f(shi_cwbvh8_tris[triIdx].v1x,shi_cwbvh8_tris[triIdx].v1y,shi_cwbvh8_tris[triIdx].v1z),attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
-          let w2=world_wpo_vertex(vec3f(shi_cwbvh8_tris[triIdx].v2x,shi_cwbvh8_tris[triIdx].v2y,shi_cwbvh8_tris[triIdx].v2z),attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
+          let w1=world_wpo_vertex(p1,attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
+          let w2=world_wpo_vertex(p2,attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
           v0=w0;e1=w1-w0;e2=w2-w0;hitDirection=rayDir;
           let exact=gi_watertight_intersect(w0,w1,w2,gi_watertight_setup(origin,rayDir),bBounds.x,bBounds.y);
           if exact.unknown{return shi_unresolved_visibility();}
@@ -3829,14 +4611,12 @@ fn sh_trace_shadow_ray(
           transmittance = ${zeroTransmittance};
           bBounds.y = min(bBounds.y, bestHitDist);
           continue;`
-            : `${opaqueWitness?`if((shi_instances[ordinal].flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending}u)==0u){shi_opaque_witness=vec2u(ordinal,triIdx);}`:""}return vec4f(0.0);`}
+            : `${opaqueWitness?`if((shi_instances[ordinal].flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending}u)==0u){shi_opaque_witness=vec2u(ordinal,(clusterIdx<<7u)|origLane);}`:""}return vec4f(0.0);`}
         }
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
-          // No sidecar, rejected owner stamp, or Unknown all require the very same
-          // native hit/UV/coverage query. OMM states 2/3 are hints, never attenuation.
           var ommState = 3u;${hasAlphaOmm ? `
-          if (triIdx >= arrayLength(&shi_cwbvh8_tri_orig)) { return shi_unresolved_visibility(); }
-          let origTriIdx = shi_cwbvh8_tri_orig[triIdx] >> 7u;
+          let origTriIdx = shi_v5_cluster_orig_tri(0u, shi_limits.z, clusterIdx, origLane);
+          if (origTriIdx == 0xffffffffu) { return shi_unresolved_visibility(); }
           var ommBase = 0xffffffffu;
           var ommTriBase = 0u;
           let ommWords = arrayLength(&shi_omm_words);
@@ -4027,6 +4807,7 @@ export interface GiCwbvh8RefractTraceOptions {
   readonly needGeoAttrs?: boolean;
   readonly allowAnyHit?: boolean;
   readonly withWpo?: boolean;
+  readonly bankCount?: number;
 }
 
 export function giCwbvh8RefractTraceInlineWgsl(
@@ -4040,6 +4821,7 @@ export function giCwbvh8RefractTraceInlineWgsl(
   const needGeoAttrs = options.needGeoAttrs !== false;
   const allowAnyHit = options.allowAnyHit !== false || !leanOpaque;
   const withWpo = options.withWpo === true;
+  const bankCount = options.bankCount ?? 1;
   return /* wgsl */ `
 ${includeInstanceRecord ? GPU_INSTANCE_RECORD_WGSL : ""}
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
@@ -4068,7 +4850,7 @@ struct GiCwbvh8RefractHit {
 
 @group(${groupIndex}) @binding(0) var<storage, read> shi_cwbvh8_nodes: array<GiCwbvh8Node>;
 @group(${groupIndex}) @binding(1) var<storage, read> shi_cwbvh8_leaves: array<GiCwbvh8Leaf>;
-@group(${groupIndex}) @binding(2) var<storage, read> shi_cwbvh8_tris: array<GiCwbvh8Tri>;
+${giSplitResidentBanksWgsl(groupIndex, 2, 16, bankCount, "shi_v5")}
 @group(${groupIndex}) @binding(3) var<storage, read> shi_instance_cwbvh: array<vec4u>;
 @group(${groupIndex}) @binding(4) var<storage, read> shi_instances: array<EEngineInstanceRecord>;
 @group(${groupIndex}) @binding(5) var<storage, read> shi_transforms: array<GeometryQueryInstance>;
@@ -4076,11 +4858,25 @@ struct GiCwbvh8RefractHit {
 @group(${groupIndex}) @binding(7) var<storage, read> shi_omm_words: array<u32>;
 @group(${groupIndex}) @binding(8) var<storage, read> shi_optics: array<GiCwbvh8ShadowOptics>;
 @group(${groupIndex}) @binding(9) var<uniform> shi_limits: vec4u;
-@group(${groupIndex}) @binding(10) var<storage, read> shi_cwbvh8_tri_orig: array<u32>;
+@group(${groupIndex}) @binding(10) var<storage, read> shi_cluster_dir: array<u32>;
+
+fn shi_meta_word(word: u32) -> u32 {
+  return shi_cluster_dir[word];
+}
+fn shi_meta_len() -> u32 {
+  return arrayLength(&shi_cluster_dir);
+}
+${giV5ClusterDecodeHelpersWgsl(
+  "shi_v5",
+  "shi_v5_bank_word",
+  "shi_v5_bank_len",
+  "shi_meta_word",
+  "shi_meta_len"
+)}
 ${withWpo ? /* wgsl */ `
 @group(${groupIndex}) @binding(11) var<uniform> shi_wpo_info: vec4u;
 ${worldWpoVertexWgsl(groupIndex,12,13,14)}
-fn shi_wpo_word(at:u32)->u32{return shi_cwbvh8_tri_orig[shi_wpo_info.x+at];}
+fn shi_wpo_word(at:u32)->u32{return shi_cluster_dir[shi_wpo_info.x+at];}
 fn shi_wpo_word_count()->u32{return shi_wpo_info.y;}
 ${worldWpoAuxReadWgsl("shi_wpo_word","shi_wpo_word_count")}
 fn shi_wpo_instance(ord:u32)->WorldWpoInstance{
@@ -4405,21 +5201,91 @@ fn rfr_trace_ray(
       }
       let curOrd = curInstPack & 0x7fffffffu;
       let curIsAlpha = (curInstPack & 0x80000000u) != 0u;
-      for (var ci = 0u; ci < leaf.triCount; ci++) {
-        let triIdx = leaf.firstTri + ci;
-        let v0 = vec3f(shi_cwbvh8_tris[triIdx].v0x, shi_cwbvh8_tris[triIdx].v0y, shi_cwbvh8_tris[triIdx].v0z);
-        let e1 = vec3f(shi_cwbvh8_tris[triIdx].v1x, shi_cwbvh8_tris[triIdx].v1y, shi_cwbvh8_tris[triIdx].v1z) - v0;
-        let e2 = vec3f(shi_cwbvh8_tris[triIdx].v2x, shi_cwbvh8_tris[triIdx].v2y, shi_cwbvh8_tris[triIdx].v2z) - v0;
+      let isFullCluster = (leaf.triCount & 0x40000000u) != 0u;
+      let clusterIdx = select((leaf.triCount >> 3u) & 0x03ffffffu, leaf.triCount & 0x3fffffffu, isFullCluster);
+      let triCountInLeaf = select(leaf.triCount & 7u, leaf.firstTri & 0xffu, isFullCluster);
+      if (triCountInLeaf == 0u) {
+        continue;
+      }
+      let hdrAt = shi_limits.z + clusterIdx * 8u;
+      let metaLen = arrayLength(&shi_cluster_dir);
+      if (hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+        unresT = min(unresT, bBounds.x);
+        continue;
+      }
+      let hw1 = shi_cluster_dir[hdrAt + 1u];
+      let cTriCnt = (shi_cluster_dir[hdrAt + 2u] >> 8u) & 0xffu;
+      let isHot = (hw1 & 0x20000000u) != 0u;
+      var tAt = 0u;
+      var leafOk = (hw1 & 0x80000000u) != 0u && cTriCnt > 0u;
+      if (leafOk && isHot) {
+        let hotBase = shi_cluster_dir[hdrAt + 3u];
+        let fTri = leaf.firstTri;
+        let sLane =
+          ((fTri >> 7u) & 1u) |
+          ((fTri >> 14u) & 2u) |
+          ((fTri >> 21u) & 4u) |
+          ((fTri >> 28u) & 8u) |
+          ((leaf.triCount >> 25u) & 16u);
+        let subOff = select(sLane * 4u, 0u, isFullCluster);
+        leafOk =
+          subOff < cTriCnt &&
+          triCountInLeaf <= cTriCnt - subOff &&
+          hotBase <= metaLen &&
+          cTriCnt * 9u <= metaLen - hotBase;
+        tAt = hotBase + subOff * 9u;
+      }
+      if (!leafOk) {
+        unresT = min(unresT, bBounds.x);
+        continue;
+      }
+      for (var ci = 0u; ci < triCountInLeaf; ci++) {
+        let origLane = select((leaf.firstTri >> (ci * 8u)) & 127u, ci, isFullCluster);
+        if (origLane >= cTriCnt) {
+          unresT = min(unresT, bBounds.x);
+          continue;
+        }
+        var v0: vec3f;
+        var p1: vec3f;
+        var p2: vec3f;
+        if (isHot) {
+          v0 = vec3f(
+            bitcast<f32>(shi_cluster_dir[tAt]),
+            bitcast<f32>(shi_cluster_dir[tAt + 1u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 2u])
+          );
+          p1 = vec3f(
+            bitcast<f32>(shi_cluster_dir[tAt + 3u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 4u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 5u])
+          );
+          p2 = vec3f(
+            bitcast<f32>(shi_cluster_dir[tAt + 6u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 7u]),
+            bitcast<f32>(shi_cluster_dir[tAt + 8u])
+          );
+          tAt += 9u;
+        } else {
+          let coldTri = shi_v5_load_cluster_tri(0u, shi_limits.z, clusterIdx, origLane);
+          if (!coldTri.valid) {
+            unresT = min(unresT, bBounds.x);
+            continue;
+          }
+          v0 = coldTri.v0;
+          p1 = coldTri.v1;
+          p2 = coldTri.v2;
+        }
+        let e1 = p1 - v0;
+        let e2 = p2 - v0;
         ${withWpo ? /* wgsl */ `
         var triHit:vec3f;
         if (shi_instances[curOrd].flags&${GPU_INSTANCE_FLAGS.WindAnimated}u)!=0u&&foliage_wind_is_active(){
-          if triIdx>=shi_wpo_info.x{unresT=min(unresT,bBounds.x);continue;}
-          let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,shi_cwbvh8_tri_orig[triIdx]&127u);
+          let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,origLane);
           if !attrs.valid{unresT=min(unresT,bBounds.x);continue;}
           let instance=shi_wpo_instance(curOrd);
           let w0=world_wpo_vertex(v0,attrs.normal.x,attrs.color.x,attrs.hasColor,instance);
-          let w1=world_wpo_vertex(vec3f(shi_cwbvh8_tris[triIdx].v1x,shi_cwbvh8_tris[triIdx].v1y,shi_cwbvh8_tris[triIdx].v1z),attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
-          let w2=world_wpo_vertex(vec3f(shi_cwbvh8_tris[triIdx].v2x,shi_cwbvh8_tris[triIdx].v2y,shi_cwbvh8_tris[triIdx].v2z),attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
+          let w1=world_wpo_vertex(p1,attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
+          let w2=world_wpo_vertex(p2,attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
           let exact=gi_watertight_intersect(w0,w1,w2,gi_watertight_setup(rayOrigin,rayDir),bBounds.x,min(bBounds.y,bestT));
           if exact.unknown{unresT=min(unresT,bBounds.x);continue;}
           if !exact.accepted{continue;}
@@ -4428,7 +5294,11 @@ fn rfr_trace_ray(
         ` : "let triHit = rfr_intersect_tri(v0, e1, e2, localOrigin, localDir, bBounds.x, min(bBounds.y, bestT));"}
         if (triHit.x > 0.0 && triHit.x < bestT) {
           if (curIsAlpha) {
-            let origTri = shi_cwbvh8_tri_orig[triIdx] >> 7u;
+            let origTri = shi_v5_cluster_orig_tri(0u, shi_limits.z, clusterIdx, origLane);
+            if (origTri == 0xffffffffu) {
+              unresT = min(unresT, triHit.x);
+              continue;
+            }
             var ommState = 3u;
             var ommBase = 0xffffffffu;
             var ommTriBase = 0u;
@@ -4444,8 +5314,6 @@ fn rfr_trace_ray(
             }
             if (ommState == 0u) {continue;}
             if (ommState != 1u) {
-              // A closer possible MASK intersection cannot be replaced by either
-              // majority hint. Keep it unresolved for actual Native coverage.
               unresT=min(unresT,triHit.x);
               continue;
             }
@@ -4456,7 +5324,7 @@ fn rfr_trace_ray(
           }
           bBounds.y = min(bBounds.y, bestT);
           bestOrdinal = curOrd;
-          bestTriIdx = triIdx;
+          bestTriIdx = (clusterIdx << 7u) | origLane;
           ${
             needGeoAttrs
               ? `bestLeafIdx = leafIdx;
@@ -4625,29 +5493,44 @@ fn rfr_trace_ray(
   result.baryUV = ${needGeoAttrs ? "bestBaryUV" : "vec2f(0.0)"};
   result.worldNormal = vec3f(0.0, 1.0, 0.0);
   if (hitFound) {
-    // Reconstruct local normal, material slot, and optional geo attrs ONCE post-loop (saves 14 VGPRs inside BLAS loop).
     let ord = bestOrdinal;
     let ordFlags = shi_instances[ord].flags;
     result.matSlot = shi_instances[ord].material_handle;
-    let hv0 = vec3f(shi_cwbvh8_tris[bestTriIdx].v0x, shi_cwbvh8_tris[bestTriIdx].v0y, shi_cwbvh8_tris[bestTriIdx].v0z);
-    let he1 = vec3f(shi_cwbvh8_tris[bestTriIdx].v1x, shi_cwbvh8_tris[bestTriIdx].v1y, shi_cwbvh8_tris[bestTriIdx].v1z) - hv0;
-    let he2 = vec3f(shi_cwbvh8_tris[bestTriIdx].v2x, shi_cwbvh8_tris[bestTriIdx].v2y, shi_cwbvh8_tris[bestTriIdx].v2z) - hv0;
+    let bestClusterIdx = bestTriIdx >> 7u;
+    let bestOrigLane = bestTriIdx & 127u;
+    let hitTri = shi_v5_load_cluster_tri(0u, shi_limits.z, bestClusterIdx, bestOrigLane);
+    if (!hitTri.valid) {
+      result.hit = false;
+      result.escaped = false;
+      return result;
+    }
+    let hv0 = hitTri.v0;
+    let he1 = hitTri.v1 - hv0;
+    let he2 = hitTri.v2 - hv0;
     let bestLocalN = cross(he1, he2);
     ${
       needGeoAttrs
         ? `let bestLeaf = shi_cwbvh8_leaves[bestLeafIdx];
-    let bestTriOrigWord = shi_cwbvh8_tri_orig[bestTriIdx];
-    result.origTriIdx = bestTriOrigWord >> 7u;
+    let bestOrigTri = shi_v5_cluster_orig_tri(0u, shi_limits.z, bestClusterIdx, bestOrigLane);
+    if (bestOrigTri == 0xffffffffu) {
+      result.hit = false;
+      result.escaped = false;
+      return result;
+    }
+    result.origTriIdx = bestOrigTri;
     result.dirBase = bestLeaf.directoryBase;
     result.leafRow = bestLeaf.row;
-    result.localPrim = bestTriOrigWord & 127u;`
-        : `// A true transparent closest hit must retain global source identity
-    // even in the lean GI profile. No live barycentric/leaf state or opaque read.
-    if ((ordFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u) {
-      result.origTriIdx = shi_cwbvh8_tri_orig[bestTriIdx] >> 7u;
+    result.localPrim = bestOrigLane;`
+        : `if ((ordFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u) {
+      let bestOrigTri = shi_v5_cluster_orig_tri(0u, shi_limits.z, bestClusterIdx, bestOrigLane);
+      if (bestOrigTri == 0xffffffffu) {
+        result.hit = false;
+        result.escaped = false;
+        return result;
+      }
+      result.origTriIdx = bestOrigTri;
     }`
     }
-    // Transform local face normal to world space via (worldToObject_3x3)^T, honoring MirrorHandedness!
     let m0 = vec3f(shi_transforms[ord].worldToObject[0], shi_transforms[ord].worldToObject[1], shi_transforms[ord].worldToObject[2]);
     let m1 = vec3f(shi_transforms[ord].worldToObject[4], shi_transforms[ord].worldToObject[5], shi_transforms[ord].worldToObject[6]);
     let m2 = vec3f(shi_transforms[ord].worldToObject[8], shi_transforms[ord].worldToObject[9], shi_transforms[ord].worldToObject[10]);
@@ -4657,12 +5540,14 @@ fn rfr_trace_ray(
     }
     ${withWpo ? /* wgsl */ `
     if (ordFlags&${GPU_INSTANCE_FLAGS.WindAnimated}u)!=0u&&foliage_wind_is_active(){
-      let attrs=world_wpo_aux_triangle_from_index(bestTriIdx,shi_cwbvh8_tri_orig[bestTriIdx]&127u);
+      let firstTri=shi_v5_cluster_first_tri(0u,shi_limits.z,bestClusterIdx);
+      if firstTri==0xffffffffu{result.hit=false;result.escaped=false;return result;}
+      let attrs=world_wpo_aux_triangle_from_index(firstTri+bestOrigLane,bestOrigLane);
       if !attrs.valid{result.hit=false;result.escaped=false;return result;}
       let instance=shi_wpo_instance(ord);
       let w0=world_wpo_vertex(hv0,attrs.normal.x,attrs.color.x,attrs.hasColor,instance);
-      let w1=world_wpo_vertex(vec3f(shi_cwbvh8_tris[bestTriIdx].v1x,shi_cwbvh8_tris[bestTriIdx].v1y,shi_cwbvh8_tris[bestTriIdx].v1z),attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
-      let w2=world_wpo_vertex(vec3f(shi_cwbvh8_tris[bestTriIdx].v2x,shi_cwbvh8_tris[bestTriIdx].v2y,shi_cwbvh8_tris[bestTriIdx].v2z),attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
+      let w1=world_wpo_vertex(hitTri.v1,attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
+      let w2=world_wpo_vertex(hitTri.v2,attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
       wn=cross(w1-w0,w2-w0);
       if !(dot(wn,wn)>1.0e-18){result.hit=false;result.escaped=false;return result;}
     }` : ""}
@@ -4703,7 +5588,8 @@ export function giCwbvh8RefractTraceCore8InlineWgsl(
   withAlphaCandidateHit = false,
   withWpo = false,
   alphaFrontier = false,
-  exactZeroNear = false
+  exactZeroNear = false,
+  bankCount = 1
 ): string {
   return /* wgsl */ `
 ${GI_CWBVH8_STRUCTS_WGSL}
@@ -4715,10 +5601,10 @@ struct GiCwbvh8ShadowOptics {
 }
 
 struct GiCore8MetaConfig {
-  limits: vec4u,   // x = instanceCount, y = maxBlasSteps, z = maxTotalSteps, w = leafCount
+  limits: vec4u,   // x = instanceCount, y = maxBlasSteps, z = clusterHeaderRelWordOff, w = leafCount
   offsets0: vec4u, // x = topWordOff, y = instCwbvhWordOff, z = instancesWordOff, w = transformsWordOff
-  offsets1: vec4u, // x = opticsWordOff, y = ommWordOff, z = triOrigWordOff, w = triNormalsWordOff
-  counts: vec4u,   // x = instCwbvhCount, y = opticsCount, z = ommWordCount, w = triNormalsTriCount
+  offsets1: vec4u, // x = opticsWordOff, y = ommWordOff, z = directoryWordOff, w = outerClusterCount
+  counts: vec4u,   // x = instCwbvhCount, y = opticsCount, z = ommWordCount, w = smoothNormalsFlag
   offsets2: vec4u, // x = physToOrdWordOff, y = physToOrdCount, z/w = authored profile
   ${withWpo ? "offsets3: vec4u, // x/y = compact WPO aux arena word offset/count" : ""}
 }
@@ -4738,9 +5624,45 @@ struct GiCwbvh8RefractHit {
 
 @group(${groupIndex}) @binding(0) var<storage, read> shi_cwbvh8_nodes: array<GiCwbvh8Node>;
 @group(${groupIndex}) @binding(1) var<storage, read> shi_cwbvh8_leaves: array<GiCwbvh8Leaf>;
-@group(${groupIndex}) @binding(2) var<storage, read> shi_cwbvh8_tris: array<GiCwbvh8Tri>;
+${giSplitResidentBanksWgsl(groupIndex, 2, 14, bankCount, "shi_core_v5")}
 @group(${groupIndex}) @binding(3) var<storage, read> shi_core_meta: array<u32>;
 @group(${groupIndex}) @binding(4) var<uniform> shi_core_cfg: GiCore8MetaConfig;
+
+fn shi_core_meta_word(word: u32) -> u32 {
+  return shi_core_meta[word];
+}
+fn shi_core_meta_len() -> u32 {
+  return arrayLength(&shi_core_meta);
+}
+${giV5ClusterDecodeHelpersWgsl(
+  "shi_core_v5",
+  "shi_core_v5_bank_word",
+  "shi_core_v5_bank_len",
+  "shi_core_meta_word",
+  "shi_core_meta_len"
+)}
+fn shi_core_meta_base() -> u32 {
+  return shi_core_cfg.offsets1.z + shi_core_cfg.limits.z;
+}
+fn shi_core_load_cluster_tri(clusterIdx: u32, origLane: u32) -> shi_core_v5_ClusterTri {
+  if (clusterIdx >= shi_core_cfg.offsets1.w) {
+    var invalid: shi_core_v5_ClusterTri;
+    return invalid;
+  }
+  return shi_core_v5_load_cluster_tri(shi_core_cfg.offsets1.z, shi_core_meta_base(), clusterIdx, origLane);
+}
+fn shi_core_cluster_orig_tri(clusterIdx: u32, origLane: u32) -> u32 {
+  if (clusterIdx >= shi_core_cfg.offsets1.w) {
+    return 0xffffffffu;
+  }
+  return shi_core_v5_cluster_orig_tri(shi_core_cfg.offsets1.z, shi_core_meta_base(), clusterIdx, origLane);
+}
+fn shi_core_cluster_first_tri(clusterIdx: u32) -> u32 {
+  if (clusterIdx >= shi_core_cfg.offsets1.w) {
+    return 0xffffffffu;
+  }
+  return shi_core_v5_cluster_first_tri(shi_core_cfg.offsets1.z, shi_core_meta_base(), clusterIdx);
+}
 
 ${withWpo ? /* wgsl */ `
 ${worldWpoVertexWgsl(groupIndex,11,12,13)}
@@ -4849,8 +5771,7 @@ fn sw_omm_word_count() -> u32 {
 
 ${swOmmEvalTriN3ForWordsWgsl("shi_omm_eval_core8_n3")}
 
-fn rfr_alpha_omm_state(ordinal: u32, triangle: u32, barycentric: vec2f) -> u32 {
-  let original = shi_core_meta[shi_core_cfg.offsets1.z + triangle] >> 7u;
+fn rfr_alpha_omm_state(ordinal: u32, original: u32, barycentric: vec2f) -> u32 {
   let omm_len = shi_core_cfg.counts.z;
   var base = 0xffffffffu;
   var first = 0u;
@@ -5319,27 +6240,103 @@ fn rfr_trace_with_alpha_candidate(
         nodeGroup = subRoot | (1u << 24u);
         continue;
       }
-      if leaf.firstTri>arrayLength(&shi_cwbvh8_tris)||leaf.triCount>arrayLength(&shi_cwbvh8_tris)-leaf.firstTri{truncated=true;unresT=min(unresT,bBounds.x);continue;}
+      let isFullCluster = (leaf.triCount & 0x40000000u) != 0u;
+      let clusterIdx = select((leaf.triCount >> 3u) & 0x03ffffffu, leaf.triCount & 0x3fffffffu, isFullCluster);
+      let triCountInLeaf = select(leaf.triCount & 7u, leaf.firstTri & 0xffu, isFullCluster);
+      if (triCountInLeaf == 0u) {
+        continue;
+      }
+      let metaBase = shi_core_meta_base();
+      let hdrAt = metaBase + clusterIdx * 8u;
+      let metaLen = arrayLength(&shi_core_meta);
+      if (clusterIdx >= shi_core_cfg.offsets1.w || hdrAt >= metaLen || 8u > metaLen - hdrAt) {
+        truncated = true;
+        unresT = min(unresT, bBounds.x);
+        continue;
+      }
+      let dirOrigin = shi_core_cfg.offsets1.z;
+      let hw1 = shi_core_meta[hdrAt + 1u];
+      let cTriCnt = (shi_core_meta[hdrAt + 2u] >> 8u) & 0xffu;
+      let isHot = (hw1 & 0x20000000u) != 0u;
+      var tAt = 0u;
+      var leafOk = (hw1 & 0x80000000u) != 0u && cTriCnt > 0u;
+      if (leafOk && isHot) {
+        let hotRel = shi_core_meta[hdrAt + 3u];
+        let fTri = leaf.firstTri;
+        let sLane =
+          ((fTri >> 7u) & 1u) |
+          ((fTri >> 14u) & 2u) |
+          ((fTri >> 21u) & 4u) |
+          ((fTri >> 28u) & 8u) |
+          ((leaf.triCount >> 25u) & 16u);
+        let subOff = select(sLane * 4u, 0u, isFullCluster);
+        leafOk =
+          subOff < cTriCnt &&
+          triCountInLeaf <= cTriCnt - subOff &&
+          dirOrigin <= metaLen &&
+          hotRel <= metaLen - dirOrigin &&
+          cTriCnt * 9u <= metaLen - dirOrigin - hotRel;
+        tAt = dirOrigin + hotRel + subOff * 9u;
+      }
+      if (!leafOk) {
+        truncated = true;
+        unresT = min(unresT, bBounds.x);
+        continue;
+      }
       let curOrdinal = curInstPack & 0x7fffffffu;
       let curIsAlpha = (curInstPack & 0x80000000u) != 0u;
-      for (var ci = 0u; ci < leaf.triCount; ci++) {
-        let triIdx = leaf.firstTri + ci;
-        let v0 = vec3f(shi_cwbvh8_tris[triIdx].v0x, shi_cwbvh8_tris[triIdx].v0y, shi_cwbvh8_tris[triIdx].v0z);
-        let e1 = vec3f(shi_cwbvh8_tris[triIdx].v1x, shi_cwbvh8_tris[triIdx].v1y, shi_cwbvh8_tris[triIdx].v1z) - v0;
-        let e2 = vec3f(shi_cwbvh8_tris[triIdx].v2x, shi_cwbvh8_tris[triIdx].v2y, shi_cwbvh8_tris[triIdx].v2z) - v0;
+      for (var ci = 0u; ci < triCountInLeaf; ci++) {
+        let origLane = select((leaf.firstTri >> (ci * 8u)) & 127u, ci, isFullCluster);
+        if (origLane >= cTriCnt) {
+          truncated = true;
+          unresT = min(unresT, bBounds.x);
+          continue;
+        }
+        var v0: vec3f;
+        var p1: vec3f;
+        var p2: vec3f;
+        if (isHot) {
+          v0 = vec3f(
+            bitcast<f32>(shi_core_meta[tAt]),
+            bitcast<f32>(shi_core_meta[tAt + 1u]),
+            bitcast<f32>(shi_core_meta[tAt + 2u])
+          );
+          p1 = vec3f(
+            bitcast<f32>(shi_core_meta[tAt + 3u]),
+            bitcast<f32>(shi_core_meta[tAt + 4u]),
+            bitcast<f32>(shi_core_meta[tAt + 5u])
+          );
+          p2 = vec3f(
+            bitcast<f32>(shi_core_meta[tAt + 6u]),
+            bitcast<f32>(shi_core_meta[tAt + 7u]),
+            bitcast<f32>(shi_core_meta[tAt + 8u])
+          );
+          tAt += 9u;
+        } else {
+          let coldTri = shi_core_v5_load_cluster_tri(dirOrigin, metaBase, clusterIdx, origLane);
+          if (!coldTri.valid) {
+            truncated = true;
+            unresT = min(unresT, bBounds.x);
+            continue;
+          }
+          v0 = coldTri.v0;
+          p1 = coldTri.v1;
+          p2 = coldTri.v2;
+        }
+        let e1 = p1 - v0;
+        let e2 = p2 - v0;
         ${withWpo ? /* wgsl */ `
         var triHit:vec3f;
         if (shi_inst_flags(curOrdinal)&${GPU_INSTANCE_FLAGS.WindAnimated}u)!=0u && foliage_wind_is_active(){
-          let original=shi_core_meta[shi_core_cfg.offsets1.z+triIdx]&127u;
-          let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,original);
+          let attrs=world_wpo_aux_triangle(leaf.directoryBase,leaf.row,origLane);
           if !attrs.valid{
             unresT=min(unresT,bBounds.x);
             continue;
           }
           let instance=shi_wpo_instance(curOrdinal);
           let w0=world_wpo_vertex(v0,attrs.normal.x,attrs.color.x,attrs.hasColor,instance);
-          let w1=world_wpo_vertex(vec3f(shi_cwbvh8_tris[triIdx].v1x,shi_cwbvh8_tris[triIdx].v1y,shi_cwbvh8_tris[triIdx].v1z),attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
-          let w2=world_wpo_vertex(vec3f(shi_cwbvh8_tris[triIdx].v2x,shi_cwbvh8_tris[triIdx].v2y,shi_cwbvh8_tris[triIdx].v2z),attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
+          let w1=world_wpo_vertex(p1,attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
+          let w2=world_wpo_vertex(p2,attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
           let exact=gi_watertight_intersect(w0,w1,w2,gi_watertight_setup(rayOrigin,rayDir),bBounds.x,min(bBounds.y,bestT));
           if exact.unknown{unresT=min(unresT,bBounds.x);continue;}
           if !exact.accepted{continue;}
@@ -5348,22 +6345,27 @@ fn rfr_trace_with_alpha_candidate(
           triHit=rfr_intersect_tri(v0,e1,e2,localOrigin,localDir,bBounds.x,min(bBounds.y,bestT));
         }` : "let triHit = rfr_intersect_tri(v0, e1, e2, localOrigin, localDir, bBounds.x, min(bBounds.y, bestT));"}
         if (triHit.x <= 0.0 || triHit.x >= tMaxIn) { continue; }
-        let key = vec3u(bitcast<u32>(triHit.x), curOrdinal, triIdx);
+        let hitRef = (clusterIdx << 7u) | origLane;
+        let key = vec3u(bitcast<u32>(triHit.x), curOrdinal, hitRef);
         if (!rfr_key_less(after, key) || (!anyHit && !rfr_key_less(key, best.key))) { continue; }
+        let origTri = shi_core_cluster_orig_tri(clusterIdx, origLane);
+        if (origTri == 0xffffffffu) {
+          truncated = true;
+          unresT = min(unresT, triHit.x);
+          continue;
+        }
         var status = RFR_QUERY_HIT;
         if (curIsAlpha) {
-          let omm_state = rfr_alpha_omm_state(curOrdinal, triIdx, triHit.yz);
+          let omm_state = rfr_alpha_omm_state(curOrdinal, origTri, triHit.yz);
           if (omm_state == SW_OMM_STATE_TRANSPARENT) { continue; }
           if (omm_state != SW_OMM_STATE_OPAQUE) { status = RFR_QUERY_ALPHA; }
         }
         if (anyHit && status == RFR_QUERY_ALPHA && !rfr_key_less(key, best.key)) { continue; }
         let candidate = RfrQueryResult(key, status, triHit.yz, leaf.directoryBase, leaf.row,
-          shi_core_meta[shi_core_cfg.offsets1.z + triIdx]);
+          (origTri << 7u) | origLane);
         ${alphaFrontier?"if(anyHit&&status==RFR_QUERY_ALPHA){rfr_frontier_append(candidate);continue;}":""}
         if (anyHit && status == RFR_QUERY_HIT) { return candidate; }
         best = candidate;
-        // An unknown alpha hit cannot settle an any-hit query. A solid behind
-        // it can still prove occlusion, so retain the original traversal interval.
         if (!anyHit) {
           bestT = triHit.x;
           bBounds.y = min(bBounds.y, bestT);
@@ -5557,11 +6559,20 @@ fn rfr_decode_compact_hit(compact: vec4u, rayDir: vec3f) -> GiCwbvh8RefractHit {
   result.worldGeomNormal = vec3f(0.0, 1.0, 0.0);
   if (hitFound) {
     let ord = bestOrdinal;
+    let bestClusterIdx = bestTriIdx >> 7u;
+    let bestOrigLane = bestTriIdx & 127u;
+    let hitTri = shi_core_load_cluster_tri(bestClusterIdx, bestOrigLane);
+    let origTri = shi_core_cluster_orig_tri(bestClusterIdx, bestOrigLane);
+    if (!hitTri.valid || origTri == 0xffffffffu) {
+      result.hit = false;
+      result.escaped = false;
+      return result;
+    }
     result.matSlot = shi_inst_mat_slot(ord);
-    result.origTriIdx = shi_core_meta[shi_core_cfg.offsets1.z + bestTriIdx] >> 7u;
-    let ht0 = vec3f(shi_cwbvh8_tris[bestTriIdx].v0x, shi_cwbvh8_tris[bestTriIdx].v0y, shi_cwbvh8_tris[bestTriIdx].v0z);
-    let he1 = vec3f(shi_cwbvh8_tris[bestTriIdx].v1x, shi_cwbvh8_tris[bestTriIdx].v1y, shi_cwbvh8_tris[bestTriIdx].v1z) - ht0;
-    let he2 = vec3f(shi_cwbvh8_tris[bestTriIdx].v2x, shi_cwbvh8_tris[bestTriIdx].v2y, shi_cwbvh8_tris[bestTriIdx].v2z) - ht0;
+    result.origTriIdx = origTri;
+    let ht0 = hitTri.v0;
+    let he1 = hitTri.v1 - ht0;
+    let he2 = hitTri.v2 - ht0;
     let bestLocalN = cross(he1, he2);
     let ordFlags = shi_inst_flags(ord);
     let m0 = vec3f(shi_w2o_elem(ord, 0u), shi_w2o_elem(ord, 1u), shi_w2o_elem(ord, 2u));
@@ -5575,17 +6586,14 @@ fn rfr_decode_compact_hit(compact: vec4u, rayDir: vec3f) -> GiCwbvh8RefractHit {
     result.worldGeomNormal = select(vec3f(0.0, 1.0, 0.0), wgn * inverseSqrt(wgLen2), wgLen2 > 1.0e-18);
     result.worldNormal = result.worldGeomNormal;
 
-    if (bestTriIdx < shi_core_cfg.counts.w) {
-      let nb = shi_core_cfg.offsets1.w + bestTriIdx * 3u;
-      let w0 = shi_core_meta[nb];
-      let w1 = shi_core_meta[nb + 1u];
-      let w2 = shi_core_meta[nb + 2u];
-      if ((w0 | w1 | w2) != 0u) {
-        let vn0 = shi_oct_decode_snorm(unpack2x16snorm(w0));
-        let vn1 = shi_oct_decode_snorm(unpack2x16snorm(w1));
-        let vn2 = shi_oct_decode_snorm(unpack2x16snorm(w2));
-        let baryW = 1.0 - bestBaryUV.x - bestBaryUV.y;
-        let localSmooth = vn0 * baryW + vn1 * bestBaryUV.x + vn2 * bestBaryUV.y;
+    if (shi_core_cfg.counts.w > 0u) {
+      let localSmooth = shi_core_v5_cluster_smooth_normal(
+        shi_core_meta_base(),
+        bestClusterIdx,
+        bestOrigLane,
+        bestBaryUV
+      );
+      if (dot(localSmooth, localSmooth) > 1.0e-12) {
         var wsn = vec3f(dot(m0, localSmooth), dot(m1, localSmooth), dot(m2, localSmooth));
         let wsLen2 = dot(wsn, wsn);
         if (wsLen2 > 1.0e-12) {
@@ -5600,13 +6608,14 @@ fn rfr_decode_compact_hit(compact: vec4u, rayDir: vec3f) -> GiCwbvh8RefractHit {
 
     ${withWpo ? /* wgsl */ `
     if (ordFlags&${GPU_INSTANCE_FLAGS.WindAnimated}u)!=0u && foliage_wind_is_active(){
-      let original=shi_core_meta[shi_core_cfg.offsets1.z+bestTriIdx]&127u;
-      let attrs=world_wpo_aux_triangle_from_index(bestTriIdx,original);
+      let firstTri=shi_core_cluster_first_tri(bestClusterIdx);
+      if firstTri==0xffffffffu{result.hit=false;result.escaped=false;return result;}
+      let attrs=world_wpo_aux_triangle_from_index(firstTri+bestOrigLane,bestOrigLane);
       if !attrs.valid{result.hit=false;result.escaped=false;return result;}
       let instance=shi_wpo_instance(ord);
       let w0=world_wpo_vertex(ht0,attrs.normal.x,attrs.color.x,attrs.hasColor,instance);
-      let w1=world_wpo_vertex(vec3f(shi_cwbvh8_tris[bestTriIdx].v1x,shi_cwbvh8_tris[bestTriIdx].v1y,shi_cwbvh8_tris[bestTriIdx].v1z),attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
-      let w2=world_wpo_vertex(vec3f(shi_cwbvh8_tris[bestTriIdx].v2x,shi_cwbvh8_tris[bestTriIdx].v2y,shi_cwbvh8_tris[bestTriIdx].v2z),attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
+      let w1=world_wpo_vertex(hitTri.v1,attrs.normal.y,attrs.color.y,attrs.hasColor,instance);
+      let w2=world_wpo_vertex(hitTri.v2,attrs.normal.z,attrs.color.z,attrs.hasColor,instance);
       let geom=cross(w1-w0,w2-w0);
       let geomLen2=dot(geom,geom);
       if !(geomLen2>1.0e-18){result.hit=false;result.escaped=false;return result;}

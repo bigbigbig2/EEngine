@@ -46,12 +46,79 @@ export function conservativeSecondaryTileRect(box:readonly number[],affine:reado
   const planes=[[1,0,0,1],[-1,0,0,1],[0,1,0,1],[0,-1,0,1],[0,0,1,0],[0,0,-1,1]];
   // Reject only if every corner plus the common error bound fails one same clip plane.
   if(planes.some(p=>corners.every(v=>p.reduce((s,x,i)=>s+x*v[i]!+Math.abs(x)*clipError[i]!,0)<0)))return"empty";
-  if(corners.some(v=>v[3]!-clipError[3]!<=1e-6||v[2]!-clipError[2]!<=0||v[3]!-v[2]!-clipError[3]!-clipError[2]!<=0))return"unknown";
-  const xs:number[]=[],ys:number[]=[];
-  for(const v of corners)for(const sign of [-1,1])for(const wsign of [-1,1]){
-    const w=v[3]!+wsign*clipError[3]!;
-    xs.push((v[0]!+sign*clipError[0]!)/w);
-    ys.push((v[1]!+sign*clipError[1]!)/w);
+  // If all corners satisfy w - errW > 1e-6 and lie strictly inside [0, w] in z, project corners directly.
+  // Otherwise, if the convex box crosses z = 0 (near plane) or z = w (far plane), clip the 12 box edges
+  // against the conservative half-space w + errW >= wFloor so large floor/wall receivers that extend
+  // behind the camera still produce a tight conservative 2D screen tile rect instead of 100% view.
+  const wFloor = 1.0e-3;
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const allPositiveZ = corners.every(
+    (v) =>
+      v[3]! - clipError[3]! > 1e-6 &&
+      v[2]! - clipError[2]! > 0 &&
+      v[3]! - v[2]! - clipError[3]! - clipError[2]! > 0
+  );
+  if (allPositiveZ) {
+    for (const v of corners) {
+      for (const sign of [-1, 1]) {
+        for (const wsign of [-1, 1]) {
+          const w = v[3]! + wsign * clipError[3]!;
+          xs.push((v[0]! + sign * clipError[0]!) / w);
+          ys.push((v[1]! + sign * clipError[1]!) / w);
+        }
+      }
+    }
+  } else {
+    // Conservative homogeneous clip-space polygon clipping against w >= wFloor:
+    // Any point inside the box with w in [-errW, wFloor + errW] could cross the eye plane;
+    // if the box overlaps both X and Y around 0 at w <= wFloor, perspective divide spans all directions.
+    let poly: number[][] = [];
+    const edges: readonly [number, number][] = [
+      [0, 1], [2, 3], [4, 5], [6, 7],
+      [0, 2], [1, 3], [4, 6], [5, 7],
+      [0, 4], [1, 5], [2, 6], [3, 7]
+    ];
+    for (const v of corners) {
+      if (v[3]! + clipError[3]! >= wFloor) {
+        if (v[3]! - clipError[3]! <= wFloor) {
+          return "unknown";
+        }
+        poly.push(v);
+      }
+    }
+    for (const [ia, ib] of edges) {
+      const a0 = corners[ia]!;
+      const b0 = corners[ib]!;
+      const da = a0[3]! - wFloor;
+      const db = b0[3]! - wFloor;
+      if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+        const t = da / (da - db);
+        const p = [
+          a0[0]! + (b0[0]! - a0[0]!) * t,
+          a0[1]! + (b0[1]! - a0[1]!) * t,
+          a0[2]! + (b0[2]! - a0[2]!) * t,
+          wFloor
+        ];
+        // If the near-plane crossing passes through the camera origin neighborhood (|x| <= errX or |y| <= errY),
+        // NDC quotient x / w is unbounded -> conservatively return "unknown".
+        if (Math.abs(p[0]!) <= clipError[0]! * 4 + wFloor * 4 && Math.abs(p[1]!) <= clipError[1]! * 4 + wFloor * 4) {
+          return "unknown";
+        }
+        poly.push(p);
+      }
+    }
+    if (poly.length === 0) {
+      return "empty";
+    }
+    for (const v of poly) {
+      const wLo = Math.max(1.0e-5, v[3]! - clipError[3]!);
+      const wHi = Math.max(1.0e-5, v[3]! + clipError[3]!);
+      for (const sign of [-1, 1]) {
+        xs.push((v[0]! + sign * clipError[0]!) / wLo, (v[0]! + sign * clipError[0]!) / wHi);
+        ys.push((v[1]! + sign * clipError[1]!) / wLo, (v[1]! + sign * clipError[1]!) / wHi);
+      }
+    }
   }
   if(![...xs,...ys].every(Number.isFinite))return"unknown";
   // Actual SW uses 24.8 fixed raster rounding, HW uses subpixel raster coverage.
@@ -70,8 +137,35 @@ export function boundSecondaryReceivers(runtime:GpuRenderWorldRuntime,scene:GpuS
   let coatInstances=0;const result=(upper:number,reason:string):SecondaryReceiverBound=>({upper,reason,coatInstances,materialRevision:revision,frameIndex,instanceRevision});
   const slots=materials?.secondaryCoatSlots;
   const product=runtime.virtualGeometry;
-  if(!scene||!slots||!product?.certifiedRenderBounds||extraGeometry||runtime.hasImpostors)return result(c.traceTiles,"unknown-material-or-extra-geometry");
+  if(!scene||!slots||extraGeometry)return result(c.traceTiles,"unknown-material-or-extra-geometry");
+  let anyCoatMaterialSlot = false;
+  for (const hasCoat of slots.values()) {
+    if (hasCoat) {
+      anyCoatMaterialSlot = true;
+      break;
+    }
+  }
   const records=scene.geometryTraversalRecords(runtime.instanceHandle);
+  if (!anyCoatMaterialSlot) {
+    for (const member of scene.geometryTraversalMembers(runtime.instanceHandle)) {
+      const at = member.ordinal * GPU_INSTANCE_RECORD_STRIDE;
+      if (at + GPU_INSTANCE_RECORD_STRIDE > records.byteLength) {
+        return result(c.traceTiles, "unknown-instance-record");
+      }
+      const flags = records.getUint32(at + O.flags, true);
+      if (!(flags & F.Active) || (flags & F.Transparent) || (flags & F.Unlit)) {
+        continue;
+      }
+      const slot = records.getUint32(at + O.material_handle, true);
+      if (slots.get(slot) === undefined) {
+        return result(c.traceTiles, "unknown-material-slot");
+      }
+    }
+    return result(0, "zero-coat-materials");
+  }
+  if(!product?.certifiedRenderBounds||runtime.hasImpostors)return result(c.traceTiles,"unknown-material-or-extra-geometry");
+  const tileMaskWords = Math.ceil(c.traceTiles / 32);
+  const coveredTileBits = tileMaskWords > 0 && tileMaskWords <= 4096 ? new Uint32Array(tileMaskWords) : null;
   let sum=0;
   for(const member of scene.geometryTraversalMembers(runtime.instanceHandle)){
     const at=member.ordinal*GPU_INSTANCE_RECORD_STRIDE;
@@ -89,7 +183,22 @@ export function boundSecondaryReceivers(runtime:GpuRenderWorldRuntime,scene:GpuS
     const rect=conservativeSecondaryTileRect(box,affine,vp,c);
     if(rect==="unknown")return result(c.traceTiles,"uncertain-clip-envelope");
     if(rect==="empty")continue;
-    sum+=(rect[2]-rect[0]+1)*(rect[3]-rect[1]+1);
+    if (coveredTileBits !== null) {
+      for (let ty = rect[1]; ty <= rect[3]; ty++) {
+        const rowBase = ty * c.traceTilesX;
+        for (let tx = rect[0]; tx <= rect[2]; tx++) {
+          const idx = rowBase + tx;
+          const wIdx = idx >>> 5;
+          const bit = (1 << (idx & 31)) >>> 0;
+          if ((coveredTileBits[wIdx]! & bit) === 0) {
+            coveredTileBits[wIdx] = (coveredTileBits[wIdx]! | bit) >>> 0;
+            sum++;
+          }
+        }
+      }
+    } else {
+      sum+=(rect[2]-rect[0]+1)*(rect[3]-rect[1]+1);
+    }
     if(sum>=c.traceTiles)return result(c.traceTiles,"saturated-view");
   }
   return result(sum,"current-certified-render-bounds");

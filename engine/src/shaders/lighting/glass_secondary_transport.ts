@@ -61,6 +61,7 @@ export const GLASS_SECONDARY_ARGS=PARAMS+/* wgsl */`
  let n=min(admitted-min(admitted,cfg.batch.x),cfg.batch.y)*64u;
  args[0]=(n+31u)/32u;args[1]=1u;args[2]=1u;args[3]=n;
  args[4]=(n+63u)/64u;args[5]=1u;args[6]=1u;args[7]=n;
+ if arrayLength(&args)>8u{args[8]=u32(n>0u);args[9]=1u;args[10]=1u;args[11]=0u;}
  if cfg.batch.x==0u&&count[2]>0u{atomicAdd(&pending[0],count[2]);}
 }
 `;

@@ -3,6 +3,7 @@ import type {GeometryQueryGeometryLease} from "../../gpu/VirtualGeometryResidenc
 import type {GiSceneCwbvh8Index} from "./GiSceneIndex.js";
 
 export interface PackedSolidRange {readonly first:number;readonly count:number}
+export interface PackedSolidClusterRange {readonly cluster:number;readonly count:number}
 export interface PackedSolidSource {readonly product:number;readonly generation:number;readonly reference:number}
 export interface PackedSolidComponentInfo {
   readonly componentId: number;
@@ -18,6 +19,7 @@ export interface PackedSolidShellAnalysis {
 }
 export interface PackedSolidCertificate {
   readonly ranges: readonly PackedSolidRange[];
+  readonly clusters?: readonly PackedSolidClusterRange[];
   readonly triangles: number;
   readonly componentCount?: number;
   readonly allConvex?: boolean;
@@ -53,10 +55,13 @@ export function packedSolidRangesDetailed(
   source: PackedSolidSource
 ): PackedSolidRangeOutcome {
   let global = 0;
+  let globalCluster = 0;
   let copyIndex = 0;
   let expected = 0;
   let found = false;
   const ranges: PackedSolidRange[] = [];
+  const rawClusters: { readonly dirWord: number; readonly segRow: number; readonly fallback: number; readonly count: number }[] = [];
+  const targetDirWords = new Set<number>();
   for (const lease of leases) {
     const ix = geometryQueryIndex(lease.cut.descriptor);
     const selected =
@@ -99,6 +104,7 @@ export function packedSolidRangesDetailed(
       if (!copy || copy.buffer !== segment.metadata || copy.firstPrimitive !== global || row + copy.rows > lease.cut.clusters.length) {
         return Object.freeze({ status: "pending", reason: "query segment copy mismatch" });
       }
+      const dirWord = copy.offset >>> 2;
       for (let j = 0; j < copy.rows; j++) {
         const cluster = lease.cut.clusters[row++]!;
         const at = ix.clusters + cluster * GEOMETRY_QUERY_CLUSTER_BYTES;
@@ -115,8 +121,11 @@ export function packedSolidRangesDetailed(
           } else {
             ranges.push({ first: global, count });
           }
+          targetDirWords.add(dirWord);
+          rawClusters.push({ dirWord, segRow: j, fallback: globalCluster, count });
         }
         global += count;
+        globalCluster += 1;
       }
     }
     if (row !== lease.cut.clusters.length) {
@@ -129,10 +138,35 @@ export function packedSolidRangesDetailed(
   if (ranges.reduce((sum, r) => sum + r.count, 0) !== expected) {
     return Object.freeze({ status: "invalid-topology", reason: "resident leaf triangle sum mismatch" });
   }
+  const clusters: PackedSolidClusterRange[] = [];
+  const leafCount = query.cwbvh8LeafCount ?? 0;
+  const leafWords = query.leafWords;
+  if (leafWords && leafCount > 0 && leafWords.length >= leafCount * 4 && leafWords[0] !== 0xffffffff) {
+    const outerLeafByDirRow = new Map<string, number>();
+    for (let li = 0; li < leafCount; li++) {
+      const lwDir = leafWords[li * 4]!;
+      if (targetDirWords.has(lwDir)) {
+        const lwRow = leafWords[li * 4 + 1]!;
+        outerLeafByDirRow.set(`${lwDir}:${lwRow}`, li);
+      }
+    }
+    for (const rc of rawClusters) {
+      const outerLeaf = outerLeafByDirRow.get(`${rc.dirWord}:${rc.segRow}`);
+      if (outerLeaf === undefined) {
+        return Object.freeze({ status: "pending", reason: "solid cluster missing from CWBVH-8 outer leaf table" });
+      }
+      clusters.push({ cluster: outerLeaf, count: rc.count });
+    }
+  } else {
+    for (const rc of rawClusters) {
+      clusters.push({ cluster: rc.fallback, count: rc.count });
+    }
+  }
   return Object.freeze({
     status: "ready",
     certificate: Object.freeze({
       ranges: Object.freeze(ranges.map((r) => Object.freeze(r))),
+      clusters: Object.freeze(clusters.map((c) => Object.freeze(c))),
       triangles: expected
     })
   });

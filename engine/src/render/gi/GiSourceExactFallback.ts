@@ -194,15 +194,34 @@ export class GiSourceExactFallback {
    let sampleQualification: SecondaryDomainTaskReceipt["sampleQualification"] = SECONDARY_SAMPLE_QUALIFICATION.PARTIAL;
    let taskReason: string | null = null;
    if(scratch&&capacity>0&&context.query.standaloneTraceReady&&profile?.ready){
-     const args=command.beginComputePass({label:"GI fractional actual compact arguments"},400);args.setPipeline(p.args);args.setBindGroup(0,group(p.args,[b(0,own.counters),b(1,own.args),b(2,rays),b(3,own.cfg)]));args.dispatchWorkgroups(1);args.end();
      const height=context.materials.hasSourceHeight;
-     scratch.exact.trace(command,context.query,context.materials,rays,scratch.hits,capacity,undefined,"GI fractional actual source",own.args,0,16,height,context.feedback,true,{buffer:own.args,offset:32});
-     const clear=command.beginComputePass({label:"GI fractional clear actual material lanes"},400);clear.setPipeline(p.clear);clear.setBindGroup(0,group(p.clear,[b(0,scratch.legacy,capacity*GI_SCENE_MATERIAL_BYTES),b(1,own.args,16)]));clear.dispatchWorkgroupsIndirect(own.args,0);clear.end();
-     context.materials.encode(command,scratch.hits,scratch.legacy,false,context.feedback,capacity,undefined,own.args,0,400,"GI fractional exact material",undefined,0,0,own.args,32,height,scratch.exactMaterials);
-     {
-       const proof=command.beginComputePass({label:"GI actual initial physical source proof"},400);proof.setPipeline(p.proof);
-       proof.setBindGroup(0,group(p.proof,[b(0,own.map),b(1,domain.hits),b(2,scratch.hits),b(3,scratch.exactMaterials),b(4,own.args,16),b(5,own.cfg),b(6,own.counters)]));
-       proof.dispatchWorkgroupsIndirect(own.args,0);proof.end();
+     const canFusePrimary = context.query.prepareSharedIndirect(command, capacity, false);
+     const prePass = command.beginComputePass({label:"GI fractional actual primary source"},400);
+     prePass.setPipeline(p.args);
+     prePass.setBindGroup(0,group(p.args,[b(0,own.counters),b(1,own.args),b(2,rays),b(3,own.cfg)]));
+     prePass.dispatchWorkgroups(1);
+     if (canFusePrimary) {
+       scratch.exact.trace(command,context.query,context.materials,rays,scratch.hits,capacity,undefined,"GI fractional actual source",own.args,0,16,height,context.feedback,true,{buffer:own.args,offset:32},false,prePass);
+       prePass.setPipeline(p.clear);
+       prePass.setBindGroup(0,group(p.clear,[b(0,scratch.legacy,capacity*GI_SCENE_MATERIAL_BYTES),b(1,own.args,16)]));
+       prePass.dispatchWorkgroupsIndirect(own.args,0);
+       context.materials.encode(command,scratch.hits,scratch.legacy,false,context.feedback,capacity,undefined,own.args,0,400,"GI fractional exact material",prePass,0,0,own.args,32,height,scratch.exactMaterials);
+       prePass.setPipeline(p.proof);
+       prePass.setBindGroup(0,group(p.proof,[b(0,own.map),b(1,domain.hits),b(2,scratch.hits),b(3,scratch.exactMaterials),b(4,own.args,16),b(5,own.cfg),b(6,own.counters)]));
+       prePass.dispatchWorkgroupsIndirect(own.args,0);
+       prePass.end();
+     } else {
+       prePass.end();
+       scratch.exact.trace(command,context.query,context.materials,rays,scratch.hits,capacity,undefined,"GI fractional actual source",own.args,0,16,height,context.feedback,true,{buffer:own.args,offset:32});
+       const matPass=command.beginComputePass({label:"GI fractional exact material & proof"},400);
+       matPass.setPipeline(p.clear);
+       matPass.setBindGroup(0,group(p.clear,[b(0,scratch.legacy,capacity*GI_SCENE_MATERIAL_BYTES),b(1,own.args,16)]));
+       matPass.dispatchWorkgroupsIndirect(own.args,0);
+       context.materials.encode(command,scratch.hits,scratch.legacy,false,context.feedback,capacity,undefined,own.args,0,400,"GI fractional exact material",matPass,0,0,own.args,32,height,scratch.exactMaterials);
+       matPass.setPipeline(p.proof);
+       matPass.setBindGroup(0,group(p.proof,[b(0,own.map),b(1,domain.hits),b(2,scratch.hits),b(3,scratch.exactMaterials),b(4,own.args,16),b(5,own.cfg),b(6,own.counters)]));
+       matPass.dispatchWorkgroupsIndirect(own.args,0);
+       matPass.end();
      }
      // No fabricated initial physical origin/medium certificate. Existing
      // common solver explicitly pend when initial medium needs one. No cache

@@ -346,20 +346,103 @@ fn fgi_publish(recordIndex:u32,d:vec3f,s:vec3f){
  ${phase!=="plain"?`paths[recordIndex-wave.x].state.x=2u;`:""}
 }
 `}
-struct FgiIncident {rgb:vec3f,ready:bool}
-fn fgi_incident(ray:GiSceneRay,hit:GiSceneHit,mat:GiSceneMaterial,receiver:vec3f,lane:u32,delta:bool)->FgiIncident{
+struct FgiIncident {
+  rgb: vec3f,
+  ready: bool,
+  cachedIndirect: bool,
+}
+${
+  cache && generic
+    ? `fn fgi_sample_sharc_indirect_2x2(p: vec3f, n: vec3f, baseAxis: u32, baseLod: u32) -> vec4f {
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(baseLod));
+  let posCell = p / s;
+  let baseCell = vec3i(floor(posCell));
+  let nAxis = min(baseAxis >> 1u, 2u);
+  let uAxis = select(0u, 1u, nAxis == 0u);
+  let vAxis = select(2u, 1u, nAxis == 2u);
+  let posN = posCell[nAxis];
+  let n0 = i32(floor(posN));
+  let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
+  let uF = posCell[uAxis] - 0.5;
+  let vF = posCell[vAxis] - 0.5;
+  let u0 = i32(floor(uF));
+  let v0 = i32(floor(vF));
+  let fu = uF - f32(u0);
+  let fv = vF - f32(v0);
+  let planeTol = min(0.55 * s, 0.20);
+  var acc = vec3f(0.0);
+  var wSum = 0.0;
+  let tapMax = select(4u, 0u, baseLod > 4u);
+  for (var tap = 0u; tap < tapMax; tap++) {
+    let du = i32(tap & 1u);
+    let dv = i32(tap >> 1u);
+    let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
+    if (bw <= 1.0e-3) {
+      continue;
+    }
+    var c = baseCell;
+    c[nAxis] = n0;
+    c[uAxis] = u0 + du;
+    c[vAxis] = v0 + dv;
+    var slot = gi_surface_cache_find_ready_readonly_cell(c, baseAxis, baseLod);
+    if (slot < 0) {
+      c[nAxis] = nAlt;
+      slot = gi_surface_cache_find_ready_readonly_cell(c, baseAxis, baseLod);
+    }
+    if (slot >= 0) {
+      let uSlot = u32(slot);
+      let g = gi_surface_cache_read_geometry(uSlot);
+      let ind = gi_surface_cache_read_indirect_solver(uSlot);
+      if (dot(g.normal, n) >= 0.80 && abs(dot(g.position - p, n)) <= planeTol && ind.w >= 0.95) {
+        acc += max(ind.xyz, vec3f(0.0)) * bw;
+        wSum += bw;
+      }
+    }
+  }
+  if (wSum >= 0.15) {
+    return vec4f(acc / wSum, wSum);
+  }
+  for (var coarseStep = 1u; coarseStep <= 2u; coarseStep++) {
+    let coarseLod = baseLod + coarseStep;
+    if (coarseLod > 4u) {
+      break;
+    }
+    let slot = gi_surface_cache_find_ready_readonly_at_lod(p, baseAxis, coarseLod);
+    if (slot >= 0) {
+      let uSlot = u32(slot);
+      let g = gi_surface_cache_read_geometry(uSlot);
+      let ind = gi_surface_cache_read_indirect_solver(uSlot);
+      let coarseTol = min(0.55 * GI_SURFACE_CACHE_S0 * exp2(f32(coarseLod)), 0.20);
+      if (dot(g.normal, n) >= 0.85 && abs(dot(g.position - p, n)) <= coarseTol && ind.w >= 0.95) {
+        return vec4f(max(ind.xyz, vec3f(0.0)), 0.5);
+      }
+    }
+  }
+  return vec4f(0.0);
+}`
+    : ""
+}
+fn fgi_incident(
+  ray: GiSceneRay,
+  hit: GiSceneHit,
+  mat: GiSceneMaterial,
+  receiver: vec3f,
+  lane: u32,
+  delta: bool,
+  inVacuum: bool
+) -> FgiIncident {
  if hit.identity.x==0u {
    ${physical?`// A coincident delta BSDF and delta directional source lacks a
    // finite-density direct sample. Preserve the existing typed directional
    // overlap policy instead of treating that singular source as sky black.
-   if delta&&(wave.w&16u)!=0u&&atmosphere.ground_sun_transmittance.w>0.5&&atmosphere.solar_disabled==0u&&any(atmosphere.sun_irradiance>vec3f(0.0))&&dot(normalize(atmosphere.sun_direction_world),ray.directionFar.xyz)>0.9999999{return FgiIncident(vec3f(0.0),false);}`:""}
+   if delta&&(wave.w&16u)!=0u&&atmosphere.ground_sun_transmittance.w>0.5&&atmosphere.solar_disabled==0u&&any(atmosphere.sun_irradiance>vec3f(0.0))&&dot(normalize(atmosphere.sun_direction_world),ray.directionFar.xyz)>0.9999999{return FgiIncident(vec3f(0.0),false,false);}`:""}
    // Actual authored/none source explicitly owns the raw escape map, even
    // while its separate directional Sun or gas parameters remain bound.
-   ${generic?'if (wave.w&2048u)!=0u{return FgiIncident(sample_native_environment_mip(environment_map,ray.directionFar.xyz,0u),true);}':""}
-   return FgiIncident(gi_environment(ray.originNear.xyz,ray.directionFar.xyz),true);
+   ${generic?'if (wave.w&2048u)!=0u{return FgiIncident(sample_native_environment_mip(environment_map,ray.directionFar.xyz,0u),true,false);}':""}
+   return FgiIncident(gi_environment(ray.originNear.xyz,ray.directionFar.xyz),true,false);
  }
- if hit.identity.x!=1u||hit.attributes.geometric.w==0.0||mat.diffuse.w<=0.0 {return FgiIncident(vec3f(0.0),false);}
- if (hit.identity.w & ${GPU_INSTANCE_FLAGS.Transparent}u)!=0u{return FgiIncident(vec3f(0.0),false);}
+ if hit.identity.x!=1u||hit.attributes.geometric.w==0.0||mat.diffuse.w<=0.0 {return FgiIncident(vec3f(0.0),false,false);}
+ if (hit.identity.w & ${GPU_INSTANCE_FLAGS.Transparent}u)!=0u{return FgiIncident(vec3f(0.0),false,false);}
  ${phase!=="plain"?`
  let full=exactMaterials[lane];
  let kind=bitcast<u32>(full.glossy.w);
@@ -380,10 +463,10 @@ fn fgi_incident(ray:GiSceneRay,hit:GiSceneHit,mat:GiSceneMaterial,receiver:vec3f
  `}
  // Existing Native exact directionally-evaluated terminal sky.
  if terminal{
-   if terminalUnlit||delta{return FgiIncident(materialEmission,true);}
+   if terminalUnlit||delta{return FgiIncident(materialEmission,true,false);}
    ${sourceGrid?`let hitP=ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x;
    let fraction=fgi_source_partition(hit,receiver,hitP);
-   if fraction>=0.0&&fraction<=1.0{return FgiIncident(materialEmission*(1.0-fraction),true);}`:`if (wave.w&1u)==0u{return FgiIncident(materialEmission,true);}`}
+   if fraction>=0.0&&fraction<=1.0{return FgiIncident(materialEmission*(1.0-fraction),true,false);}`:`if (wave.w&1u)==0u{return FgiIncident(materialEmission,true,false);}`}
  }
  ${cache?`
  // Only actual source-chart Lambert irradiance with current exact hit
@@ -410,15 +493,162 @@ fn fgi_incident(ray:GiSceneRay,hit:GiSceneHit,mat:GiSceneMaterial,receiver:vec3f
          let incoming=ind.xyz+currentLocal;
          if fgi_rgb_valid(incoming){
            atomicOr(&gi_surface_cache_life[slot],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
-           return FgiIncident(materialEmission+materialDiffuse*RECIPROCAL_PI*incoming,true);
+           return FgiIncident(materialEmission+materialDiffuse*RECIPROCAL_PI*incoming,true,false);
          }
        }
      }
    }
  }
+ ${
+   generic
+     ? `
+ // W4 demand-driven secondary multi-bounce radiance sharing:
+ // Pure read-only reuse (zero cell creation and zero life-word writes, so
+ // secondary transport never dilutes GiSurfaceCache's primary update queue).
+ // - On non-delta secondary bounces (depth >= 1, !delta), terminates directly
+ //   with full SHaRC 2.0 (eSun + eLoc + ind.xyz) + emission.
+ // - On primary reflection/glass hits (depth 0) or sharp delta bounces
+ //   (e.g. exiting clear glass onto an opaque matte room surface), preserves
+ //   100% pixel-exact hit-point NEE direct lighting & shadows in p.direct /
+ //   p.continuedDirect, and hands off certified multi-bounce indirect (ind.xyz)
+ //   to p.seed / p.continuedSeed to eliminate multi-bounce diffuse tail waves.
+ if (
+   inVacuum &&
+   wave.x >= 24u &&
+   full.energy.w == 1.0 &&
+   full.emission.w >= 0.0 &&
+   full.emission.w <= 1.0 &&
+   kind == 0u &&
+   full.normal.w >= 0.50 &&
+   all(full.specular.rgb <= vec3f(0.08)) &&
+   (all(materialEmission == vec3f(0.0)) || (wave.w & 1u) == 0u)
+ ) {
+   let p = ray.originNear.xyz + ray.directionFar.xyz * hit.surface.x;
+   let n = materialNormal;
+   let rawGeomN = hit.attributes.geometric.xyz;
+   let geomLen2 = dot(rawGeomN, rawGeomN);
+   let unitGeomN = select(n, rawGeomN * inverseSqrt(geomLen2), geomLen2 > 1.0e-12);
+   let lookupN = select(-unitGeomN, unitGeomN, dot(unitGeomN, -ray.directionFar.xyz) >= 0.0);
+   let distCam = length(p - gi_surface_cache_world.referenceCamera.xyz);
+   let baseLod = u32(clamp(floor(log2(max(distCam, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0)), 0.0, 4.0));
+   let baseAxis = gi_surface_cache_axis(lookupN);
+   let aoVis = clamp(full.emission.w, 0.0, 1.0);
+   var aoHemiScale = 1.0;
+   if (aoVis < 0.99) {
+     let omAo = max(1.0000001 - aoVis, 1.0e-7);
+     let aoInv = inverseSqrt(omAo);
+     let aoUc = clamp(sqrt(omAo) - 0.1, 0.0, 1.0);
+     let aoUc2 = aoUc * aoUc;
+     aoHemiScale = clamp((1.0 - aoUc2) + aoInv * aoUc2 * ((2.0 / 3.0) * aoUc + 0.1), 0.0, 1.0);
+   }
+   let noV = saturate(dot(n, -ray.directionFar.xyz));
+   var hemiAlbedo = materialDiffuse;
+   if (full.specular.w > 0.0 || any(full.specular.rgb > vec3f(0.0))) {
+     let diffTrans = openpbr_dielectric_diffuse_trans(
+       full.specular.rgb,
+       vec3f(0.0),
+       noV,
+       full.normal.w,
+       false,
+       false,
+       full.specular.w
+     );
+     let rClamped = clamp(full.normal.w, 0.002, 1.0);
+     let r2 = rClamped * rClamped;
+     let omv = 1.0 - noV;
+     let omv5 = (omv * omv) * (omv * omv) * omv;
+     let eNum = max(
+       3.8718 - 4.53598 * noV - 8.20863 * rClamped + 16.22648 * noV * rClamped - 3.50057 * noV * noV + 4.36717 * r2,
+       0.0
+     );
+     let eDen = max(1.0 + 1.03728 * noV + 2.49429 * rClamped, 0.1);
+     let eGgx = clamp(1.0 / (1.0 + r2 * (eNum / eDen)), 0.25, 1.0);
+     let fcDen = max(
+       1.0 +
+         rClamped * (-0.51682 + 4.28871 * rClamped + 16.67636 * r2 - 2.2332 * noV - 16.02292 * noV * rClamped) +
+         0.328 * (rClamped * sqrt(rClamped)) / (noV + 0.05735),
+       1.0
+     );
+     let fc = clamp(omv5 / fcDen, 0.0, eGgx);
+     let f0 = clamp(full.specular.rgb, vec3f(0.0), vec3f(1.0));
+     let f90 = clamp(full.specular.w, 0.0, 1.0);
+     let eSs = select(f0 * (eGgx - fc) + vec3f(f90 * fc), mix(vec3f(fc), vec3f(eGgx), f0), f90 == 1.0);
+     let specHemi = clamp(eSs * full.energy.rgb, vec3f(0.0), vec3f(1.0));
+     hemiAlbedo = clamp(materialDiffuse * diffTrans + specHemi, vec3f(0.0), vec3f(1.0));
+   }
+   hemiAlbedo *= aoHemiScale;
+   ${
+     secondary
+       ? `if (!delta && (wave.w & 64u) == 0u) {
+     var queryLod = baseLod;
+     var readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, baseAxis, baseLod);
+     if (readySlot < 0 && baseLod < 4u) {
+       readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, baseAxis, baseLod + 1u);
+       if (readySlot >= 0) {
+         queryLod = baseLod + 1u;
+       }
+     }
+     if (readySlot >= 0) {
+       let slot = u32(readySlot);
+       let lifeWord = atomicLoad(&gi_surface_cache_life[slot]);
+       let cellSize = GI_SURFACE_CACHE_S0 * exp2(f32(queryLod));
+       let cellGeom = gi_surface_cache_read_geometry(slot);
+       let cellMat = gi_surface_cache_read_material(slot);
+       let ind = gi_surface_cache_read_indirect_solver(slot);
+       let loc = gi_surface_cache_read_local(slot);
+       let sunWord = gi_surface_cache_sun[slot];
+       let sunVal = gi_surface_cache_unpack_sun(sunWord);
+       let hasSunIrr = (wave.w & 16u) != 0u && any(gi_surface_cache_world.sunIrradiance.xyz > vec3f(0.0));
+       let sunOk = !hasSunIrr || (sunWord >> 16u) != 0u;
+       let moonClear = ${
+         physical
+           ? "atmosphere.ground_sun_transmittance.w > 0.5 || (wave.w & 16u) == 0u || !any(atmosphere_moon_direct_irradiance(p, atmosphere, transmittance, atmosphere_sampler) > vec3f(0.0))"
+           : "true"
+       };
+       let locOk = (wave.w & 2u) == 0u || loc.w > 0.0;
+       if (
+         (lifeWord & GI_SURFACE_CACHE_STALE_DIRECT) == 0u &&
+         cellMat.independentKind == 0u &&
+         dot(cellGeom.normal, lookupN) >= 0.90 &&
+         dot(cellGeom.normal, n) >= 0.25 &&
+         abs(dot(cellGeom.position - p, cellGeom.normal)) <= min(0.55 * cellSize, 0.16) &&
+         ind.w >= 3.95 &&
+         sunOk &&
+         moonClear &&
+         locOk
+       ) {
+         let eSun = select(
+           vec3f(0.0),
+           gi_surface_cache_world.sunIrradiance.xyz * sunVal.x * max(dot(n, gi_surface_cache_world.sunDirection.xyz), 0.0),
+           hasSunIrr
+         );
+         let eLoc = select(vec3f(0.0), loc.xyz, (wave.w & 2u) != 0u);
+         let totalIrr = eSun + eLoc + ind.xyz;
+         let cachedLo = materialEmission + hemiAlbedo * RECIPROCAL_PI * totalIrr;
+         if (fgi_rgb_valid(totalIrr) && fgi_rgb_valid(cachedLo)) {
+           return FgiIncident(cachedLo, true, false);
+         }
+       }
+     }
+   }`
+       : ""
+   }
+   if (dot(lookupN, n) >= 0.25) {
+     let sampledInd = fgi_sample_sharc_indirect_2x2(p, lookupN, baseAxis, baseLod);
+     if (sampledInd.w >= 0.15) {
+       let cachedInd = hemiAlbedo * RECIPROCAL_PI * sampledInd.xyz;
+       if (fgi_rgb_valid(sampledInd.xyz) && fgi_rgb_valid(cachedInd)) {
+         return FgiIncident(cachedInd, false, true);
+       }
+     }
+   }
+ }
+`
+     : ""
+ }
 `:""}
 
- return FgiIncident(vec3f(0.0),false);
+ return FgiIncident(vec3f(0.0),false,false);
 }
 @compute @workgroup_size(32)
 fn main(@builtin(global_invocation_id) id:vec3u){
@@ -454,13 +684,14 @@ fn main(@builtin(global_invocation_id) id:vec3u){
    if beer.w!=1.0{return;}interval=beer.rgb;
  }
  `:""}
- var incident=fgi_incident(ray,hit,materials[lane],path.position.xyz,lane,path.throughput.w==2.0);
+ var incident=fgi_incident(ray,hit,materials[lane],path.position.xyz,lane,path.throughput.w==2.0,${dielectric ? "path.medium.header.x==0u" : "true"});
  ${medium?`if hit.identity.x==0u&&path.skySource.y==1.0{ ${physical?`if textureDimensions(environment_map,0).x<=1u{
      let planet=atmosphere_world_to_planet_radius(ray.originNear.xyz,atmosphere.world_to_unit,atmosphere.bottom_radius);
      incident.rgb=atmosphere_sky_radiance_lut(planet,ray.directionFar.xyz,atmosphere,transmittance,sky_view,atmosphere_sampler)*atmosphere.sky_luminance_scale*path.skySource.x;
    }else if atmosphere.sky_ibl_scale>0.0{incident.rgb*=path.skySource.x/atmosphere.sky_ibl_scale;}
    else{incident.ready=false;}`:`incident.rgb*=path.skySource.x;`} }`:""}
  if incident.ready&&fgi_rgb_valid(incident.rgb){generic_publish(index,pathLocal+path.throughput.rgb*(${medium?"path.segmentS.rgb+path.segmentT.rgb*":""}interval*incident.rgb));}
+ else if incident.cachedIndirect&&fgi_rgb_valid(incident.rgb){outgoing[index]=vec4f(incident.rgb,-2.0);}
  `:`
  if lane>=arrayLength(&paths)||lane>=arrayLength(&outgoing){return;}
  var clear:FgiPath;${dielectric?"clear.medium=paths[lane].medium;":""}${medium?"clear.segmentS=paths[lane].segmentS;clear.segmentT=paths[lane].segmentT;clear.skySource=vec4f(1,0,0,paths[lane].skySource.w);clear.eventPosition=paths[lane].eventPosition;clear.eventCoeff=paths[lane].eventCoeff;clear.eventDirection=paths[lane].eventDirection;":""}paths[lane]=clear;outgoing[lane]=vec4f(0.0);
@@ -484,15 +715,16 @@ fn main(@builtin(global_invocation_id) id:vec3u){
    }
  }
  `:""}
- let incident=fgi_incident(ray,hits[lane],materials[lane],origin,lane,false);
+ let incident=fgi_incident(ray,hits[lane],materials[lane],origin,lane,false,${dielectric ? "clear.medium.header.x==0u" : "true"});
  if incident.ready{generic_publish(lane,${medium?"clear.segmentS.rgb+clear.segmentT.rgb*":""}interval*incident.rgb);}
+ else if incident.cachedIndirect&&fgi_rgb_valid(incident.rgb){outgoing[lane]=vec4f(incident.rgb,-2.0);}
  `}
  `:phase==="secondary"?`
  let lane=id.x;if lane>=secondaryCount.w||lane>=arrayLength(&pathMap){return;}
  let i=pathMap[lane];let recordIndex=wave.x+i;
  if i>=wave.y||recordIndex>=fgi_count()||i>=arrayLength(&paths){return;}
  let path=paths[i];if path.state.x!=1u||path.local.w!=1.0||path.throughput.w!=1.0{return;}
- let ray=rays[lane];let incident=fgi_incident(ray,hits[lane],materials[lane],path.position.xyz,lane,false);
+ let ray=rays[lane];let incident=fgi_incident(ray,hits[lane],materials[lane],path.position.xyz,lane,false,true);
  if !incident.ready||!fgi_rgb_valid(incident.rgb){return;}
  let receiver=fgi_record_word(recordIndex);let incoming=path.local.rgb+path.throughput.rgb*incident.rgb;
  let response=fgi_receiver_response(receiver,fgi_sample(receiver),incoming);
@@ -507,7 +739,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let l=fgi_sample(p);let n=fgi_readf(p+12u).xyz;let g=fgi_readf(p+8u).xyz;
  if dot(l,g)<=0.0||dot(l,n)<=0.0{fgi_publish(recordIndex,vec3f(0.0),vec3f(0.0));return;}
  let ray=rays[i];if dot(ray.directionFar.xyz,l)<0.99999{return;}
- let incoming=fgi_incident(ray,hits[i],materials[i],fgi_readf(p+4u).xyz,i,false);
+ let incoming=fgi_incident(ray,hits[i],materials[i],fgi_readf(p+4u).xyz,i,false,true);
  if !incoming.ready{return;}
  let response=fgi_receiver_response(p,l,incoming.rgb);
  if response.valid{fgi_publish(recordIndex,response.d,response.s);}

@@ -680,9 +680,8 @@ test("R2.01 Core8 prepareCoreMeta copies updated optics/omm on in-place epoch bu
   const recs = makeBuf("recs", 64);
   const optics = makeBuf("optics", 48);
   const omm = makeBuf("omm", 16);
-  const triCache = makeBuf("triCache", 64);
-  const triOrig = makeBuf("triOrig", 16);
-  const triNormals = makeBuf("triNormals", 48);
+  const bank0 = makeBuf("bank0", 64);
+  const directories = makeBuf("directories", 64);
   const physToOrd = makeBuf("physToOrd", 16);
   const arena = makeBuf("arena", 4096);
 
@@ -693,9 +692,11 @@ test("R2.01 Core8 prepareCoreMeta copies updated optics/omm on in-place epoch bu
     top,
     instanceCwbvh: inst,
     source: { sourceSnapshot: snap, records: recs, count: 1 },
-    triangleCache: triCache,
-    triangleOrig: triOrig,
-    triangleNormals: triNormals,
+    leases: [{ banks: [bank0] }],
+    directories,
+    clusterHeadersEnabled: true,
+    clusterHeaderWordOffset: 0,
+    outerClusterCount: 1,
     physToOrdinal: physToOrd,
     physToOrdinalCount: 4,
     emptyShadowOptics: optics,
@@ -764,8 +765,9 @@ function coreMetaGenerationFixture() {
     device, maximumBytes: 1024 * 1024, buffers: [], textures: [],
     top: make("top"), instanceCwbvh: make("inst"),
     source: { sourceSnapshot: make("snapshot"), records: make("records"), count: 1 },
-    triangleCache: make("triCache"), triangleOrig: make("triOrig"),
-    triangleNormals: make("triNormals"), physToOrdinal: make("physToOrdinal"),
+    leases: [{ banks: [make("bank0")] }], directories: make("directories"),
+    clusterHeadersEnabled: true, clusterHeaderWordOffset: 0, outerClusterCount: 1,
+    physToOrdinal: make("physToOrdinal"),
     cwbvh8Nodes: make("nodes"), cwbvh8Leaves: make("leaves"), physToOrdinalCount: 1,
     index: { primitives: 1 },
     shadowOpticsBuffer: optics, shadowOmmWords: omm, shadowOpticsEpochValue: 1, shadowOmmEpochValue: 1,

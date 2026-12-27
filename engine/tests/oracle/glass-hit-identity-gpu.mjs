@@ -12,7 +12,8 @@ import { SW_OMM_INSTANCE_TABLE_MAGIC, SW_OMM_SUB_STATE, swOmmBaryToSubtriN3 } fr
 import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 
 const ordinals = [2047, 2048, 4095, 4096, 65535];
-const triBase = 1 << 20;
+const clusterIdx = 8192;
+const triBase = (clusterIdx << 7) + 15;
 
 async function checkGlassAlphaResume(device, make, makeTexture, compile, coreBuffers) {
   const storage = GPUBufferUsage.STORAGE;
@@ -164,18 +165,33 @@ export async function runGlassHitIdentityGpu(device) {
     nodeWords[10] = 0x0202;
     nodeWords[14] = 0x0202;
     nodeWords[18] = 0x0808;
-    const leaves = Uint32Array.of(0, 0, triBase + 1, 1, 0, 0, triBase - 1, 2, 0, 0, triBase, 1, 128, 17, triBase - 1, 2);
-    const triangles = make((triBase + 2) * 36, storage | GPUBufferUsage.COPY_DST);
-    device.queue.writeBuffer(triangles, (triBase - 1) * 36, Float32Array.of(
+    const leafPack1 = (clusterIdx << 3) | 1;
+    const leafPack2 = (clusterIdx << 3) | 2;
+    const packedPair = 14 | (15 << 8);
+    const leaves = Uint32Array.of(
+      0, 0, 16, leafPack1,
+      0, 0, packedPair, leafPack2,
+      0, 0, 15, leafPack1,
+      128, 17, packedPair, leafPack2
+    );
+    const bankWords = new Uint32Array(64);
+    for (let i = 0; i < 14; i++) {
+      bankWords[i] = 3 << 24;
+    }
+    bankWords[14] = 0 | (1 << 8) | (2 << 16);
+    bankWords[15] = 3 | (4 << 8) | (5 << 16);
+    bankWords[16] = 6 | (7 << 8) | (8 << 16);
+    const bankInts = new Int32Array(bankWords.buffer);
+    bankInts.set([
       -1, -1, 2, 1, -1, 2, -1, 1, 2,
       -1, -1, 3, 1, -1, 3, -1, 1, 3,
       -1, -1, 4, 1, -1, 4, -1, 1, 4
-    ));
+    ], 20);
+    const triangles = make(bankWords.byteLength, storage | GPUBufferUsage.COPY_DST, bankWords);
     const roots = 4 * 8;
     const transforms = roots + 65536 * 4;
     const instances = transforms + 65536 * 32;
-    const originals = instances + 44 * 3;
-    const ommOffset = originals + triBase + 2;
+    const ommOffset = instances + 44 * 3;
     const ommWords = Uint32Array.of(SW_OMM_INSTANCE_TABLE_MAGIC, 3, 0xffffffff, 0, 0xffffffff, 0, 8, 0,
       2, 1, 1, 7, 0, 2, 1, 0, 0, 0, 0);
     const stateCases = [SW_OMM_SUB_STATE.Transparent, SW_OMM_SUB_STATE.Opaque,
@@ -184,12 +200,23 @@ export async function runGlassHitIdentityGpu(device) {
       const sub = swOmmBaryToSubtriN3(0.125 * index + 0.03125, 0.0625);
       ommWords[15 + (sub >>> 4)] |= state << ((sub & 15) * 2);
     }
-    const meta = new Uint32Array(ommOffset + ommWords.length);
+    const directoryOffset = ommOffset + ommWords.length;
+    const clusterHeaderRel = 48;
+    const outerClusters = clusterIdx + 1;
+    const meta = new Uint32Array(directoryOffset + clusterHeaderRel + outerClusters * 8);
     meta.set(ommWords, ommOffset);
     meta[roots + alphaOrdinal * 4] = 3;
     meta[instances + alphaOrdinal * 44 + 2] = GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.AlphaTested;
-    meta[originals + triBase - 1] = 14;
-    meta[originals + triBase] = (1 << 7) | 15;
+    meta[directoryOffset + 17] = 20;
+    meta[directoryOffset + 20 + 14] = 0;
+    meta[directoryOffset + 20 + 15] = 1;
+    meta[directoryOffset + 20 + 16] = 2;
+    const hdrAt = directoryOffset + clusterHeaderRel + clusterIdx * 8;
+    meta[hdrAt + 0] = 0;
+    meta[hdrAt + 1] = 0x80000000 | 0x40000000 | 20;
+    meta[hdrAt + 2] = 9 | (17 << 8);
+    meta[hdrAt + 3] = 0x3f800000;
+    meta[hdrAt + 7] = 0;
     meta[transforms + alphaOrdinal * 32 + 30] = 1;
     const floats = new Float32Array(meta.buffer);
     const transparentOrdinal = 1;
@@ -214,7 +241,7 @@ export async function runGlassHitIdentityGpu(device) {
       floats[base + 12] = floats[base + 17] = floats[base + 22] = 1;
     }
     const config = (steps, count, ommLength) => Uint32Array.of(
-      65536, steps, 32, 2, 0, roots, instances, transforms, 0, ommOffset, originals, 0, count, 0, ommLength, 0, 0, 0, 0, 0
+      65536, steps, clusterHeaderRel, 2, 0, roots, instances, transforms, 0, ommOffset, directoryOffset, outerClusters, count, 0, ommLength, 0, 0, 0, 0, 0
     );
     const args = make(inputs.byteLength, storage, inputs);
     const records = make(cases * GLASS_TRACE_RECORD_BYTES, storage);
@@ -296,7 +323,7 @@ export async function runGlassHitIdentityGpu(device) {
     for (const [steps, ommLength, coincident] of [[8, ommWords.length, false], [1, ommWords.length, false],
       [8, 0, false], [8, 0, true]]) {
       if (coincident) {
-        device.queue.writeBuffer(triangles, triBase * 36, Float32Array.of(-1, -1, 2, 1, -1, 2, -1, 1, 2));
+        device.queue.writeBuffer(triangles, 29 * 4, Int32Array.of(-1, -1, 2, 1, -1, 2, -1, 1, 2));
       }
       const cfg = config(steps, steps === 1 ? 65535 : 65536, ommLength);
       const configBuffer = make(cfg.byteLength, GPUBufferUsage.UNIFORM, cfg);

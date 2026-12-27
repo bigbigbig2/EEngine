@@ -6714,6 +6714,11 @@ export class Renderer {
         const tilesW = Math.max(1, Math.ceil(width / 8));
         const tilesH = Math.max(1, Math.ceil(height / 8));
         const fullTiles = tilesW * tilesH;
+        const refrTileMaskWords = Math.ceil(fullTiles / 32);
+        const refrCoveredTileBits =
+          sceneHasRefractive && refrTileMaskWords > 0 && refrTileMaskWords <= 4096
+            ? new Uint32Array(refrTileMaskWords)
+            : null;
         let rCastMinX = Infinity, rCastMinY = Infinity, rCastMinZ = Infinity;
         let rCastMaxX = -Infinity, rCastMaxY = -Infinity, rCastMaxZ = -Infinity;
         let foundRefractiveBounds = false;
@@ -6835,9 +6840,31 @@ export class Renderer {
                 const v0 = Math.max(0, Math.min(1, 0.5 - syMax * 0.5));
                 const v1 = Math.max(0, Math.min(1, 0.5 - syMin * 0.5));
                 if (visibleRefractiveTileBudget < fullTiles) {
-                  const tw = Math.min(tilesW, Math.ceil((u1 - u0) * tilesW) + 2);
-                  const th = Math.min(tilesH, Math.ceil((v1 - v0) * tilesH) + 2);
-                  visibleRefractiveTileBudget = Math.min(fullTiles, visibleRefractiveTileBudget + Math.max(0, tw * th));
+                  if (refrCoveredTileBits !== null) {
+                    const tx0 = Math.max(0, Math.floor(u0 * tilesW) - 1);
+                    const tx1 = Math.min(tilesW - 1, Math.ceil(u1 * tilesW) + 1);
+                    const ty0 = Math.max(0, Math.floor(v0 * tilesH) - 1);
+                    const ty1 = Math.min(tilesH - 1, Math.ceil(v1 * tilesH) + 1);
+                    for (let ty = ty0; ty <= ty1; ty++) {
+                      const rowBase = ty * tilesW;
+                      for (let tx = tx0; tx <= tx1; tx++) {
+                        const idx = rowBase + tx;
+                        const wIdx = idx >>> 5;
+                        const bit = (1 << (idx & 31)) >>> 0;
+                        if ((refrCoveredTileBits[wIdx]! & bit) === 0) {
+                          refrCoveredTileBits[wIdx] = (refrCoveredTileBits[wIdx]! | bit) >>> 0;
+                          visibleRefractiveTileBudget++;
+                        }
+                      }
+                    }
+                  } else {
+                    const tw = Math.min(tilesW, Math.ceil((u1 - u0) * tilesW) + 2);
+                    const th = Math.min(tilesH, Math.ceil((v1 - v0) * tilesH) + 2);
+                    visibleRefractiveTileBudget = Math.min(
+                      fullTiles,
+                      visibleRefractiveTileBudget + Math.max(0, tw * th)
+                    );
+                  }
                 }
                 if (!meshConvex) {
                   markColsRange(u0 - 0.03, u1 + 0.03);

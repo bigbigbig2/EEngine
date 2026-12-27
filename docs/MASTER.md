@@ -52,9 +52,9 @@ BASELINE 正式裁决原件见 `baseline-boundary-user-decision.json`。
 - 实测现役等价路径GPU整帧约84/154ms，距12.4ms挑战目标仍远；G准出仅证明几何/可见性产品的原C/P/X。真实材质/光源/白炉、反射/GI/介质等Transport义务仍独立，不将本次准出冒充现代AAA整机目标。
 - 最终真实准出索引：`.local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json`；先前未证索引与原件保留。实际测试渲染树隔离重建SHA完全吻合，最终默认仅启用已测路径并限定实际证明域；最终构建/治理通过，GPU锁释放、实际暂存空、未提交或推送。独立own overlay可与原冻结owner patch分开恢复。
 
-## TRANSPORT 当前进度（W3 剩余阻断收口，提交 W4 前置裁决，未签 COMPLETE）
+## TRANSPORT 当前进度（W3 收口 + W4-PREREQ-1/2 切换落地，保持 ACTIVE）
 
-- 按 [v1.3](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) §16.1.2 与 [Transport v2](core-reset/transport-replan-v2.md) 推进；保留原 C/P/X、ABI 与历史原件（`.local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json`）。
-- 提交 `e8c606af` 完成 W3 6 项收口（`.local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json`）：统一全链 Delta/连续采样路径的有限球光源衰减与 `Le`（无消去误差 f32 射线球求交）；闭合 >7 层 Alpha 阴影、贴面面光/`<0.5mm` 端点及粗层反射起点，Classroom 静态反射 `78,485/78,485` `exact-complete`。
-- **20/20 `TRANSPORT` GPU oracle 全绿**（保留原 `t-refl` 失败原件且零放宽阈值：`9m` 同世界虚拟视点 `relErr<=.0821`、高光 `<=.0134`；门 4b `T0` 均值误差 `.0672`、收敛 `relRipple .1036<.12`、`p05/p50 .817>.55`，1-spp 单帧重建噪声归 `W5`）。自然残余（亚探针 GI `provisional-approx`、Classroom 未决材质、Barcelona >45m/透射阴影及 ULP 掠射边）已精确归因。
-- 稳定 P0 `1950MHz`（16/16 腿 0 降频）`A1 vs B` 整帧净胜 PASS：`.67` `−17.06ms`（`173.73→156.66ms`）、原生 `−40.21ms`（`318.78→278.57ms`，含 `clearBuffer` `−33.78ms`）；原生 16 轮回路含 `2,124/2,326` 空 `Scope 400` + `267/327` 空 `Scope 326` pass（`21.79ms` 空波段/屏障开销 vs `143.42ms` 有效光线核），`GiSceneLease` `72B/tri` 中 `52B/tri`（72.2%）系 VG 页冗余（便携上限 `3.73M` tri，Lone Monk 直读去重后 `102.38→31.26MiB`）。等待用户裁决 W4 前置，保持 ACTIVE。
+- 按 [v1.3](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) §16.1.2 与 [Transport v2](core-reset/transport-replan-v2.md) 收口 W3（保留 `e8c606af` 全部成果与历史原件），1-spp 单帧噪声与 `r=.30` 粗糙镜面重建损失正式归 `W5`，物理门槛零放宽。
+- **`W4-PREREQ-1` 页直读统一**：移除 `36B/tri` 展开三角缓存与 `16B/tri` 重复 Core8 元数据，CWBVH8 直读 VG v5 压缩页 + 有界 `hotTriangleCache`，缺页保持未决。**32/32 GPU oracle（12 GV + 20 TRANSPORT）全绿**；三大旗舰全达 `global-exact-assets`（0 省略）：Lone Monk `188/188`（`1.43M` tri）`WorldSceneQuery` `50.20→22.51MiB`（`−55.2%`）、整机 `peakBytes` `845.39→770.50MiB`（`−74.89MiB`，页池 0 扩容）；Classroom `236/236`（`8.78MiB`）；Barcelona `81/81`（`18.50MiB`，反射 `18,429/18,429` 0 未决）。
+- **`W4-PREREQ-2` + 首批 `W4` 复用**：零同帧回读合并同 Pass 间接派发，原生 `Scope 400` pass `2,326→104`（`−95.5%`）、`Scope 326` `327→0`、空波段耗时 `21.79→0.85ms`（`−96.1%`；`.67` `1,242→57` pass、`11.40→0.42ms`）；次级漫反射只读 `GiSurfaceCache` + `depth>=2` 吞吐 RR 将活跃弹射压至 `.67` `213,153→184,162`、原生 `486,613→453,768`。
+- 锁频 `1935MHz` 新架构 `A1 vs B` 整帧净胜 PASS（`.67` `183.91→165.64ms` `−18.27ms`、原生 `325.91→289.07ms` `−36.84ms`）；较 W3 扁平缓存 `B`（`157.45/280.05ms`）如实记 `+8.19/+9.02ms` 页解码寄存器成本，剩余 12 个反射主种子空块与 `~35.4万` 玻璃/光泽弹射转入下批 `W4`。索引见 `.local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json`。

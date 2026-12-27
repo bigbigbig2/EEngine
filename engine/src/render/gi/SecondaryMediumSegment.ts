@@ -38,47 +38,133 @@ export class SecondaryMediumSegment extends GiGpuOwner{
   ]});
  }
 
- encode(command:GPUCommandContext,input:SecondaryMediumSegmentInput):boolean{
- const fog=input.fog,physical=input.physical;
- if(!this.valid||command.closed||!fog.enabled||input.count<1||
-   (input.primary?input.primaryOrigins===null:input.map===null))return false;
- const rgb=fog.rgbExtinction,directional=fog.directionalIncident;
- if(rgb&&!fog.scatterExtinctionView||directional&&!fog.incidentBuffer)return false;
- const cameraPresentation=input.primary&&input.primaryCameraPresentation===true;
- if(cameraPresentation&&(!physical.atmosphereView||(rgb&&!fog.integratedTransmittanceView)))return false;
- const p=prepare(this.device,rgb,directional,input.dielectric,input.primary,cameraPresentation).ready;if(!p)return false;
- // The actual current event source is exact in the admitted primary-only
- // and isotropic-local domains. Local positive scattering with nonzero g
- // currently has an averaged/distance-modified phase producer; it remains
- // explicitly unknown until the constituent source transport is published.
- const h=fog.snapshot.height,local=fog.snapshot.volumes.slice(0,fog.volumeCount);
- const primaryScattering=h.enabled&&Array.from(h.scattering).some(v=>Math.fround(v)>0);
- const localScattering=local.filter(v=>Array.from(v.particle_spec.scattering).some(c=>Math.fround(c)>0));
- // A directional incident arena carries the actual phase/source response for
- // anisotropic height and local media.  Do not reject that path using the
- // isotropic-only shortcut below: the shortcut is only the admission test
- // when no directional product was published.  Otherwise every current
- // segment is stamped unknown before the WGSL can consume fog_incident.
- const phaseQualified=directional||localScattering.length===0||((!primaryScattering||Math.fround(h.g)===0)&&localScattering.every(v=>Math.fround(v.particle_spec.g)===0));
- const bytes=new ArrayBuffer(80);new Float32Array(bytes).set(fog.viewProjection,0);new Uint32Array(bytes).set([Number(input.applyPrimaryMedium),Number(phaseQualified),input.leaseSerial>>>0,input.frameIndex>>>0],16);
- this.observe(command);command.writeBuffer(this.params,0,bytes,0,80);
- const group0=this.device.createBindGroup({layout:p.getBindGroupLayout(0),entries:[
-  {binding:0,resource:{buffer:input.args,size:16}},{binding:1,resource:{buffer:input.rays}},{binding:2,resource:{buffer:input.hits}},
-  {binding:3,resource:{buffer:input.paths}},{binding:4,resource:{buffer:(input.primary?input.primaryOrigins:input.map)!}},{binding:5,resource:{buffer:this.params}}
- ]});
- const group1=this.device.createBindGroup({layout:p.getBindGroupLayout(1),entries:[
-  {binding:0,resource:{buffer:fog.parametersBuffer}},{binding:1,resource:{buffer:physical.parameters}},
-  {binding:2,resource:fog.scatterView},{binding:3,resource:physical.luts.views.transmittance},{binding:4,resource:physical.luts.views.irradiance},{binding:5,resource:physical.luts.sampler},
-  ...(rgb?[{binding:6,resource:fog.scatterExtinctionView!}]:[]),
-  ...(directional?[{binding:7,resource:{buffer:fog.incidentBuffer!}},{binding:8,resource:physical.atmosphereView?.skyView??physical.luts.views.worldSkyView}]:[]),
-  {binding:9,resource:{buffer:fog.volumesBuffer}},{binding:10,resource:{buffer:physical.wind.uniform}},{binding:11,resource:physical.wind.gustView},{binding:12,resource:physical.wind.sampler},{binding:13,resource:physical.luts.views.multiScattering},
-  ...(cameraPresentation?[
-    {binding:14,resource:fog.integratedView},
-    ...(rgb?[{binding:15,resource:fog.integratedTransmittanceView!}]:[]),
-    {binding:16,resource:physical.atmosphereView!.skyView},
-    {binding:17,resource:physical.atmosphereView!.aerialPerspective}
-  ]:[])
- ]});
- const pass=command.beginComputePass({label:"Shared actual ordered medium interval"},326);pass.setPipeline(p);pass.setBindGroup(0,group0);pass.setBindGroup(1,group1);pass.dispatchWorkgroupsIndirect(input.args,0);pass.end();return true;
- }
+  canEncode(command: GPUCommandContext, input: SecondaryMediumSegmentInput): boolean {
+    const fog = input.fog;
+    const physical = input.physical;
+    if (
+      !this.valid ||
+      command.closed ||
+      !fog.enabled ||
+      input.count < 1 ||
+      (input.primary ? input.primaryOrigins === null : input.map === null)
+    ) {
+      return false;
+    }
+    const rgb = fog.rgbExtinction;
+    const directional = fog.directionalIncident;
+    if ((rgb && !fog.scatterExtinctionView) || (directional && !fog.incidentBuffer)) {
+      return false;
+    }
+    const cameraPresentation = input.primary && input.primaryCameraPresentation === true;
+    if (cameraPresentation && (!physical.atmosphereView || (rgb && !fog.integratedTransmittanceView))) {
+      return false;
+    }
+    return prepare(this.device, rgb, directional, input.dielectric, input.primary, cameraPresentation).ready !== null;
+  }
+
+  prepareParams(
+    command: GPUCommandContext,
+    fog: FogFrame,
+    applyPrimaryMedium: boolean,
+    leaseSerial: number,
+    frameIndex: number
+  ): void {
+    const directional = fog.directionalIncident;
+    const h = fog.snapshot.height;
+    const local = fog.snapshot.volumes.slice(0, fog.volumeCount);
+    const primaryScattering = h.enabled && Array.from(h.scattering).some((v) => Math.fround(v) > 0);
+    const localScattering = local.filter((v) =>
+      Array.from(v.particle_spec.scattering).some((c) => Math.fround(c) > 0)
+    );
+    const phaseQualified =
+      directional ||
+      localScattering.length === 0 ||
+      ((!primaryScattering || Math.fround(h.g) === 0) &&
+        localScattering.every((v) => Math.fround(v.particle_spec.g) === 0));
+    const bytes = new ArrayBuffer(80);
+    new Float32Array(bytes).set(fog.viewProjection, 0);
+    new Uint32Array(bytes).set(
+      [Number(applyPrimaryMedium), Number(phaseQualified), leaseSerial >>> 0, frameIndex >>> 0],
+      16
+    );
+    this.observe(command);
+    command.writeBuffer(this.params, 0, bytes, 0, 80);
+  }
+
+  encode(
+    command: GPUCommandContext,
+    input: SecondaryMediumSegmentInput,
+    sharedPass?: GPUComputePassEncoder,
+    paramsPrepared = false
+  ): boolean {
+    const fog = input.fog;
+    const physical = input.physical;
+    if (!this.canEncode(command, input)) {
+      return false;
+    }
+    const rgb = fog.rgbExtinction;
+    const directional = fog.directionalIncident;
+    const cameraPresentation = input.primary && input.primaryCameraPresentation === true;
+    const p = prepare(this.device, rgb, directional, input.dielectric, input.primary, cameraPresentation).ready;
+    if (!p) {
+      return false;
+    }
+    if (!paramsPrepared) {
+      this.prepareParams(command, fog, input.applyPrimaryMedium, input.leaseSerial, input.frameIndex);
+    } else {
+      this.observe(command);
+    }
+    const group0 = this.device.createBindGroup({
+      layout: p.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: input.args, size: 16 } },
+        { binding: 1, resource: { buffer: input.rays } },
+        { binding: 2, resource: { buffer: input.hits } },
+        { binding: 3, resource: { buffer: input.paths } },
+        { binding: 4, resource: { buffer: (input.primary ? input.primaryOrigins : input.map)! } },
+        { binding: 5, resource: { buffer: this.params } }
+      ]
+    });
+    const group1 = this.device.createBindGroup({
+      layout: p.getBindGroupLayout(1),
+      entries: [
+        { binding: 0, resource: { buffer: fog.parametersBuffer } },
+        { binding: 1, resource: { buffer: physical.parameters } },
+        { binding: 2, resource: fog.scatterView },
+        { binding: 3, resource: physical.luts.views.transmittance },
+        { binding: 4, resource: physical.luts.views.irradiance },
+        { binding: 5, resource: physical.luts.sampler },
+        ...(rgb ? [{ binding: 6, resource: fog.scatterExtinctionView! }] : []),
+        ...(directional
+          ? [
+              { binding: 7, resource: { buffer: fog.incidentBuffer! } },
+              { binding: 8, resource: physical.atmosphereView?.skyView ?? physical.luts.views.worldSkyView }
+            ]
+          : []),
+        { binding: 9, resource: { buffer: fog.volumesBuffer } },
+        { binding: 10, resource: { buffer: physical.wind.uniform } },
+        { binding: 11, resource: physical.wind.gustView },
+        { binding: 12, resource: physical.wind.sampler },
+        { binding: 13, resource: physical.luts.views.multiScattering },
+        ...(cameraPresentation
+          ? [
+              { binding: 14, resource: fog.integratedView },
+              ...(rgb ? [{ binding: 15, resource: fog.integratedTransmittanceView! }] : []),
+              { binding: 16, resource: physical.atmosphereView!.skyView },
+              { binding: 17, resource: physical.atmosphereView!.aerialPerspective }
+            ]
+          : [])
+      ]
+    });
+    const pass =
+      sharedPass ?? command.beginComputePass({ label: "Shared actual ordered medium interval" }, 326);
+    pass.setPipeline(p);
+    pass.setBindGroup(0, group0);
+    pass.setBindGroup(1, group1);
+    pass.dispatchWorkgroupsIndirect(input.args, 0);
+    if (!sharedPass) {
+      pass.end();
+    }
+    return true;
+  }
 }

@@ -1,4 +1,5 @@
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import {GiSourceExactFallback,type GiSourceExactDomain,type GiSourceExactContext} from "./GiSourceExactFallback.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GpuVramGroupReservation, GpuVramSliceLease } from "../../gpu/GpuVramGovernor.js";
@@ -10,7 +11,7 @@ import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { FogFrame } from "../environment/FogView.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
-import type { GiSceneMaterials } from "./GiSceneMaterials.js";
+import { giMaterialsEncodeInterposed, type GiSceneMaterials } from "./GiSceneMaterials.js";
 import type { GiSurfaceCache } from "./GiSurfaceCache.js";
 import { GiExactTrace } from "./GiExactTrace.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
@@ -191,7 +192,17 @@ function shadeLayout(device:GPUDevice,physical:boolean,cache:boolean,grid:boolea
  const g2:GPUBindGroupLayoutEntry[]=physical?[tex(2),u(3),tex(4),tex(5),{binding:7,visibility,sampler:{type:"filtering"}}]:[tex(2)];
  return device.createPipelineLayout({bindGroupLayouts:[g0,g1,g2,...(grid?[[u(0),s(1,true),s(2,true)]]:[])].map(entries=>device.createBindGroupLayout({entries}))});
 }
-type Pipelines={first:GPUComputePipeline;terminal:GPUComputePipeline;direct:GPUComputePipeline;continuedDirect:GPUComputePipeline;seed:GPUComputePipeline;continuedSeed:GPUComputePipeline;tail:GPUComputePipeline;clear:GPUComputePipeline;init:GPUComputePipeline|null};
+const GI_SECONDARY_RESET_ARGS_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> args: array<u32>;
+@compute @workgroup_size(1)
+fn main() {
+  for (var i = 0u; i < 12u; i++) {
+    args[i] = select(0u, 1u, (i & 3u) == 1u || (i & 3u) == 2u);
+  }
+}
+`;
+
+type Pipelines={first:GPUComputePipeline;terminal:GPUComputePipeline;direct:GPUComputePipeline;continuedDirect:GPUComputePipeline;seed:GPUComputePipeline;continuedSeed:GPUComputePipeline;tail:GPUComputePipeline;clear:GPUComputePipeline;resetArgs:GPUComputePipeline;init:GPUComputePipeline|null};
 const cachePipelines=new WeakMap<GPUDevice,Map<string,Task<Pipelines>>>();
 // A complete physical profile is not a stage specialization. Many actual
 // consumers differ only in cache/grid readiness or clouds, while using exactly
@@ -207,7 +218,7 @@ export function secondaryTransportStageKeys(physical:boolean,cache:boolean,grid:
   continuedDirect:key("continuedDirect",physical,clouds,extended,dielectric,medium),
   seed:key("seed",extended,dielectric,medium),
   continuedSeed:key("continuedSeed",extended,dielectric,medium),
-  tail:"tail",clear:"clear",init:dielectric?key("init",medium):null
+  tail:"tail",clear:"clear",resetArgs:"resetArgs",init:dielectric?key("init",medium):null
  };
 }
 function prepare(device:GPUDevice,physical:boolean,cache:boolean,grid:boolean,clouds:boolean,extended:boolean,dielectric:boolean,medium:boolean){
@@ -231,8 +242,9 @@ function prepare(device:GPUDevice,physical:boolean,cache:boolean,grid:boolean,cl
      obtain(keys.continuedSeed,()=>pipe(device,"Secondary actual roulette survival "+keys.continuedSeed,giForwardSecondarySeedWgsl(true,true,extended,dielectric,medium))),
      obtain(keys.tail,()=>pipe(device,"Secondary actual ray padding",GI_FORWARD_SECONDARY_TAIL_WGSL)),
      obtain(keys.clear,()=>pipe(device,"Secondary actual material lanes clear",GI_FORWARD_MATERIAL_CLEAR_WGSL)),
+     obtain(keys.resetArgs,()=>pipe(device,"Secondary actual compact args reset",GI_SECONDARY_RESET_ARGS_WGSL)),
      keys.init?obtain(keys.init,()=>pipe(device,"Secondary actual initial medium "+keys.init,giSecondaryMediumInitWgsl(medium))):Promise.resolve(null)
-   ]).then(([first,terminal,direct,continuedDirect,seed,continuedSeed,tail,clear,init])=>({first,terminal,direct,continuedDirect,seed,continuedSeed,tail,clear,init})));
+   ]).then(([first,terminal,direct,continuedDirect,seed,continuedSeed,tail,clear,resetArgs,init])=>({first,terminal,direct,continuedDirect,seed,continuedSeed,tail,clear,resetArgs,init})));
    // Preserve existing per-profile failure receipt and do not loop retry an
    // unavailable physical profile every frame. Its failed stage entry is evicted
    // so another genuine profile request is not bound to a rejected promise.
@@ -1220,7 +1232,7 @@ export class SecondaryTransport {
      certs.reduce(
        (bytes, x) =>
          bytes +
-         (GI_MEDIUM_CERT_HEADER_VEC4S + (x.proof ? x.proof.ranges.length : 0) + compVec4Count(x.proof)) * 16,
+         (GI_MEDIUM_CERT_HEADER_VEC4S + (x.proof ? (x.proof.clusters ?? x.proof.ranges).length : 0) + compVec4Count(x.proof)) * 16,
        0
      ) +
      nestTableVec4s * 16;
@@ -1284,12 +1296,15 @@ export class SecondaryTransport {
        (compVec4s > 0 ? GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE : 0);
      const volumeBaseId = nextVolumeId;
      nextVolumeId += componentCount;
-     ints.set([s.ordinal, s.material, s.product, s.generation, s.reference, proof.ranges.length, proof.triangles, s.boxIndex], at);
+     const clusterRanges = proof.clusters !== undefined
+       ? proof.clusters.map((c) => [c.cluster, c.count] as const)
+       : proof.ranges.map((r) => [r.first, r.count] as const);
+     ints.set([s.ordinal, s.material, s.product, s.generation, s.reference, clusterRanges.length, proof.triangles, s.boxIndex], at);
      data.set(s.optics, at + 8);
      ints.set([volumeBaseId, componentCount, certFlags, compVec4s], at + 12);
      at += GI_MEDIUM_CERT_HEADER_VEC4S * 4;
-     for (const range of proof.ranges) {
-       ints.set([range.first, range.count, 0, 0], at);
+     for (const [cluster, count] of clusterRanges) {
+       ints.set([cluster, count, 0, 0], at);
        at += 4;
      }
      if (compVec4s > 0 && proof.sourcePrimComponentIds) {
@@ -1856,29 +1871,162 @@ export class SecondaryTransport {
    const p=task.ready;
    if(!p)return pending("current common outgoing pipeline pending",s.outgoing);
    const flags=Number(input.lights.hasPublishedAuthoredRectSources)|(Number(sourceCount>0)<<1)|(Number(environmentDirect)<<4)|(Number(input.visibilityEnabled)<<5)|(Number(medium)<<6)|(Number(medium&&input.applyPrimaryMedium===true)<<7)|(Number(input.primaryVacuumQualified===true)<<8)|(Number(input.primaryMedium!==undefined)<<9)|(Number(input.applyPrimaryMedium===true)<<10)|(Number(input.environmentSource==="none"||input.environmentSource==="authored")<<11)|(Number(input.diagnosticCensus!==undefined)<<31);
-   const writeWave=(value:number)=>{const u=command.allocateStagingSlice(new Uint32Array([input.frameIndex,input.count,input.worldQuery.epochs?.leaseSerial??0,value]),4,65536);command.copyBufferToBuffer(u.buffer,u.offset,aux.wave,0,16);};
-   writeWave(flags);
+   const leaseSerial = input.worldQuery.epochs?.leaseSerial ?? 0;
+   const writeWave=(value:number)=>{const u=command.allocateStagingSlice(new Uint32Array([input.frameIndex,input.count,leaseSerial,value]),4,65536);command.copyBufferToBuffer(u.buffer,u.offset,aux.wave,0,16);};
    let boundsReceipt:BoundsPublication|null=null;
    if(p.init){
-     const support=input.worldQuery.support;
-     const fullInline=input.worldQuery.inlineQuery===input.query&&support?.scope==="global-exact-assets"&&
-       support.pendingInstanceCount===0&&support.unmatchedInstanceCount===0&&support.unrepresentedAssetCount===0&&
-       support.omittedAssetCount===0&&support.missingSubtreeCount===0;
-     boundsReceipt=this.publishBounds(command,input.mediumBounds,input.worldQuery.epochs?.leaseSerial??0,input.query);
+     boundsReceipt=this.publishBounds(command,input.mediumBounds,leaseSerial,input.query);
      if(!boundsReceipt){command.clearBuffer(s.outgoing,0,input.count*16);return pending("actual medium containment publication unavailable",s.outgoing);}
-     const pass=command.beginComputePass({label:"Shared actual initial medium identity"},400);pass.setPipeline(p.init);pass.setBindGroup(0,this.bindingGroup(p.init,0,{entries:[
-       {binding:0,resource:{buffer:s.paths}},{binding:1,resource:{buffer:input.primaryMedium??s.zeroMedium}},{binding:2,resource:{buffer:input.primaryOrigins??s.zeroOrigins}},{binding:3,resource:{buffer:boundsReceipt.buffer,size:boundsReceipt.size}},{binding:4,resource:{buffer:input.primaryArgs,size:16}},{binding:5,resource:{buffer:aux.wave}}]}));pass.dispatchWorkgroupsIndirect(input.primaryArgs,0);pass.end();
-     if(input.primaryOrigins&&input.mediumBounds?.complete===true&&input.mediumBounds.boxes.length>0&&
-        !input.primaryMedium&&!input.primaryVacuumQualified&&input.worldQuery.inlineQuery===input.query){
-       encodeSecondaryExteriorVacuum(command,input.query,medium,s.paths,input.primaryOrigins,boundsReceipt.buffer,boundsReceipt.size,input.primaryArgs,aux.wave);
+   }
+   const mediumOwner = medium ? (this.mediumOwner ?? (this.mediumOwner = new SecondaryMediumSegment(this.graphics))) : null;
+   const buildMediumInput = (rays: GPUBuffer, hits: GPUBuffer, args: GPUBuffer, map: GPUBuffer | null) => ({
+     rays,
+     hits,
+     paths: s.paths,
+     map,
+     args,
+     count: input.count,
+     dielectric,
+     primaryOrigins: input.primaryOrigins ?? s.zeroOrigins,
+     primary: map === null,
+     applyPrimaryMedium: input.applyPrimaryMedium === true,
+     primaryCameraPresentation: input.primaryCameraPresentation === true,
+     fog: input.fog!,
+     physical: input.physical!,
+     leaseSerial,
+     frameIndex: input.frameIndex
+   });
+   if (medium) {
+     if (!input.fog || !input.physical || !mediumOwner!.canEncode(command, buildMediumInput(input.primaryRays, input.primaryHits, input.primaryArgs, null))) {
+       command.clearBuffer(s.outgoing, 0, input.count * 16);
+       return pending("actual medium segment pending", s.outgoing);
+     }
+     mediumOwner!.prepareParams(command, input.fog, input.applyPrimaryMedium === true, leaseSerial, input.frameIndex);
+   }
+   const contMediumReady =
+     !medium ||
+     Boolean(
+       input.fog &&
+         input.physical &&
+         mediumOwner!.canEncode(command, buildMediumInput(s.rays[0]!, s.hits, s.args[0]!, s.maps[0]!))
+     );
+   const mediumSegment = (
+     rays: GPUBuffer,
+     hits: GPUBuffer,
+     args: GPUBuffer,
+     map: GPUBuffer | null,
+     sharedPass?: GPUComputePassEncoder
+   ): boolean => {
+     if (!medium) return true;
+     if (!input.fog || !input.physical) return false;
+     return mediumOwner!.encode(command, buildMediumInput(rays, hits, args, map), sharedPass, true);
+   };
+   const sourceGroups=(pipeline:GPUComputePipeline)=>{const dirs:GPUBindGroup[]=[];if(physical||medium)dirs.push(this.bindingGroup(pipeline,1,{entries:physical?[
+     {binding:0,resource:{buffer:physical.parameters}},{binding:1,resource:physical.luts.views.transmittance},{binding:2,resource:physical.luts.sampler},
+     ...(physical.clouds?[{binding:3,resource:{buffer:physical.clouds.parameters}},{binding:4,resource:physical.clouds.bsm}]:[])
+   ]:[]}));if(medium){const group=input.fog&&physical?this.mediumOwner?.directGroup(command,pipeline,input.fog,physical):null;if(!group)return null;dirs.push(group);}return dirs;};
+   type PreparedSourcePlan = {
+     readonly result: GPUBuffer;
+     readonly ready: boolean;
+     readonly encode: ((pass: GPUComputePassEncoder) => void) | null;
+   };
+   const prepareSourcePlan = (
+     rays: GPUBuffer,
+     hits: GPUBuffer,
+     exact: GPUBuffer,
+     args: GPUBuffer,
+     map: GPUBuffer | null
+   ): PreparedSourcePlan => {
+     if (!directDemand) {
+       return { result: s.zeroDirect, ready: true, encode: null };
+     }
+     if (!local || local.capacity < input.count || !grid) {
+       return { result: s.zeroDirect, ready: false, encode: null };
+     }
+     const generator = map ? p.continuedDirect : p.direct;
+     const extra = sourceGroups(generator);
+     if (!extra) {
+       return { result: s.zeroDirect, ready: false, encode: null };
+     }
+     const plan = local.prepareCustom(command, {
+       query: input.query,
+       capacity: input.count,
+       dispatch: args,
+       dispatchOffset: 16,
+       generate: generator,
+       entries: (requests, results, localArgs) => [
+         ...(!map ? [{ binding: 0, resource: { buffer: args, size: 16 } }] : []),
+         { binding: 1, resource: { buffer: aux.wave } },
+         { binding: 2, resource: { buffer: rays } },
+         { binding: 3, resource: { buffer: requests } },
+         { binding: 4, resource: { buffer: results } },
+         { binding: 5, resource: { buffer: localArgs } },
+         { binding: 6, resource: { buffer: grid!.uniform } },
+         { binding: 7, resource: { buffer: grid!.records } },
+         { binding: 8, resource: { buffer: grid!.gridData } },
+         { binding: 9, resource: { buffer: hits } },
+         { binding: 10, resource: { buffer: exact, size: input.count * recordBytes } },
+         { binding: 11, resource: { buffer: s.paths } },
+         ...(map ? [{ binding: 12, resource: { buffer: map } }, { binding: 13, resource: { buffer: args, size: 16 } }] : []),
+         ...(dielectric && boundsReceipt ? [{ binding: 14, resource: { buffer: boundsReceipt.buffer, size: boundsReceipt.size } }] : [])
+       ],
+       ...(extra.length ? { extraGroups: () => extra } : {})
+     });
+     if (!plan) {
+       return { result: s.zeroDirect, ready: false, encode: null };
+     }
+     return { result: plan.results, ready: true, encode: plan.encode };
+   };
+   const initialPlan = prepareSourcePlan(
+     input.primaryRays,
+     input.primaryHits,
+     input.primaryExactMaterials,
+     input.primaryArgs,
+     null
+   );
+   // Bit 2 (directReady) is only inspected by seed/continuedSeed; p.init, p.first,
+   // and p.direct/p.continuedDirect do not read bit 2, so one staging upload before
+   // the coalesced compute pass serves the entire chunk without mid-pass copies.
+   writeWave(initialPlan.ready ? flags | (Number(directDemand) << 2) : flags);
+   if (p.init && boundsReceipt) {
+     const pass = command.beginComputePass({ label: "Shared actual initial medium identity" }, 400);
+     pass.setPipeline(p.init);
+     pass.setBindGroup(
+       0,
+       this.bindingGroup(p.init, 0, {
+         entries: [
+           { binding: 0, resource: { buffer: s.paths } },
+           { binding: 1, resource: { buffer: input.primaryMedium ?? s.zeroMedium } },
+           { binding: 2, resource: { buffer: input.primaryOrigins ?? s.zeroOrigins } },
+           { binding: 3, resource: { buffer: boundsReceipt.buffer, size: boundsReceipt.size } },
+           { binding: 4, resource: { buffer: input.primaryArgs, size: 16 } },
+           { binding: 5, resource: { buffer: aux.wave } }
+         ]
+       })
+     );
+     pass.dispatchWorkgroupsIndirect(input.primaryArgs, 0);
+     pass.end();
+     if (
+       input.primaryOrigins &&
+       input.mediumBounds?.complete === true &&
+       input.mediumBounds.boxes.length > 0 &&
+       !input.primaryMedium &&
+       !input.primaryVacuumQualified &&
+       input.worldQuery.inlineQuery === input.query
+     ) {
+       encodeSecondaryExteriorVacuum(
+         command,
+         input.query,
+         medium,
+         s.paths,
+         input.primaryOrigins,
+         boundsReceipt.buffer,
+         boundsReceipt.size,
+         input.primaryArgs,
+         aux.wave
+       );
      }
    }
-   const mediumSegment=(rays:GPUBuffer,hits:GPUBuffer,args:GPUBuffer,map:GPUBuffer|null):boolean=>{
-     if(!medium)return true;
-     if(!input.fog||!input.physical)return false;
-     const owner=this.mediumOwner??(this.mediumOwner=new SecondaryMediumSegment(this.graphics));
-     return owner.encode(command,{rays,hits,paths:s.paths,map,args,count:input.count,dielectric,primaryOrigins:input.primaryOrigins??s.zeroOrigins,primary:map===null,applyPrimaryMedium:input.applyPrimaryMedium===true,primaryCameraPresentation:input.primaryCameraPresentation===true,fog:input.fog,physical:input.physical,leaseSerial:input.worldQuery.epochs?.leaseSerial??0,frameIndex:input.frameIndex});
-   };
    const sky=input.environmentSource==="none"?aux.blackView:
      input.authoredEnvironment??(physical?.ibl?.hasDynamicSkyContent?physical.ibl.views.skyCloudField:aux.blackView);
    const envEntries:GPUBindGroupEntry[]=physical?[{binding:2,resource:sky},{binding:3,resource:{buffer:physical.parameters}},
@@ -1894,41 +2042,108 @@ export class SecondaryTransport {
      ...(map?[{binding:7,resource:{buffer:map}},{binding:8,resource:{buffer:args,size:16}},{binding:9,resource:{buffer:exact,size:input.count*recordBytes}}]:
        [{binding:7,resource:{buffer:exact,size:input.count*recordBytes}},{binding:8,resource:{buffer:input.primaryOrigins??s.zeroOrigins}}])
    ]});
-   if(!mediumSegment(input.primaryRays,input.primaryHits,input.primaryArgs,null)){command.clearBuffer(s.outgoing,0,input.count*16);return pending("actual medium segment pending",s.outgoing);}
-   const first=command.beginComputePass({label:"Shared secondary actual initial outgoing"},400);
-   first.setPipeline(p.first);first.setBindGroup(0,bindTerminal(p.first,input.primaryArgs,input.primaryRays,input.primaryHits,input.primaryLegacyStatus,input.primaryExactMaterials,null));
-   first.setBindGroup(1,firstGroups.cache);first.setBindGroup(2,firstGroups.env);if(firstGroups.source)first.setBindGroup(3,firstGroups.source);
-   first.dispatchWorkgroupsIndirect(input.primaryArgs,0);first.end();
-   const sourceGroups=(pipeline:GPUComputePipeline)=>{const dirs:GPUBindGroup[]=[];if(physical||medium)dirs.push(this.bindingGroup(pipeline,1,{entries:physical?[
-     {binding:0,resource:{buffer:physical.parameters}},{binding:1,resource:physical.luts.views.transmittance},{binding:2,resource:physical.luts.sampler},
-     ...(physical.clouds?[{binding:3,resource:{buffer:physical.clouds.parameters}},{binding:4,resource:physical.clouds.bsm}]:[])
-   ]:[]}));if(medium){const group=input.fog&&physical?this.mediumOwner?.directGroup(command,pipeline,input.fog,physical):null;if(!group)return null;dirs.push(group);}return dirs;};
-   const sourcePass=(rays:GPUBuffer,hits:GPUBuffer,exact:GPUBuffer,args:GPUBuffer,map:GPUBuffer|null)=>{
-     if(!directDemand)return {result:s.zeroDirect,ready:true};
-     if(!local||local.capacity<input.count||!grid)return {result:s.zeroDirect,ready:false};
-     const generator=map?p.continuedDirect:p.direct;const extra=sourceGroups(generator);if(!extra)return {result:s.zeroDirect,ready:false};
-     const plan=local.prepareCustom(command,{query:input.query,capacity:input.count,dispatch:args,dispatchOffset:16,generate:map?p.continuedDirect:p.direct,entries:(requests,results,localArgs)=>[
-       ...(!map?[{binding:0,resource:{buffer:args,size:16}}]:[]),{binding:1,resource:{buffer:aux.wave}},{binding:2,resource:{buffer:rays}},
-       {binding:3,resource:{buffer:requests}},{binding:4,resource:{buffer:results}},{binding:5,resource:{buffer:localArgs}},
-       {binding:6,resource:{buffer:grid!.uniform}},{binding:7,resource:{buffer:grid!.records}},{binding:8,resource:{buffer:grid!.gridData}},
-       {binding:9,resource:{buffer:hits}},{binding:10,resource:{buffer:exact,size:input.count*recordBytes}},{binding:11,resource:{buffer:s.paths}},
-       ...(map?[{binding:12,resource:{buffer:map}},{binding:13,resource:{buffer:args,size:16}}]:[]),
-       ...(dielectric&&boundsReceipt?[{binding:14,resource:{buffer:boundsReceipt.buffer,size:boundsReceipt.size}}]:[])
-     ],...(extra.length?{extraGroups:()=>extra}:{})});
-     if(!plan)return {result:s.zeroDirect,ready:false};const pass=command.beginComputePass({label:"Shared secondary actual current source visibility"},400);plan.encode(pass);pass.end();return {result:plan.results,ready:true};
+   const runSourcePlan = (plan: PreparedSourcePlan, sharedPass?: GPUComputePassEncoder): boolean => {
+     if (!plan.ready) {
+       return false;
+     }
+     if (plan.encode !== null) {
+       const pass =
+         sharedPass ??
+         command.beginComputePass({ label: "Shared secondary actual current source visibility" }, 400);
+       plan.encode(pass);
+       if (!sharedPass) {
+         pass.end();
+       }
+     }
+     return true;
    };
-   const seed=(rays:GPUBuffer,hits:GPUBuffer,exact:GPUBuffer,args:GPUBuffer,map:GPUBuffer|null,parity:number,localResult:GPUBuffer)=>{
-     const dstArgs=s.args[parity]!,dstRays=s.rays[parity]!,dstMap=s.maps[parity]!;
-     command.copyBufferToBuffer(s.resetArgs,0,dstArgs,0,48);
-     const pipeline=map?p.continuedSeed:p.seed;const mediumGroup=medium&&input.fog&&physical?this.mediumOwner?.directGroup(command,pipeline,input.fog,physical,1):null;if(medium&&!mediumGroup)return;const pass=command.beginComputePass({label:"Shared secondary compact physical continuation"},400);
-     pass.setPipeline(pipeline);pass.setBindGroup(0,this.bindingGroup(pipeline,0,{entries:[
-       ...(!map?[{binding:0,resource:{buffer:args,size:16}}]:[]),{binding:1,resource:{buffer:aux.wave}},{binding:2,resource:{buffer:rays}},
-       {binding:3,resource:{buffer:hits}},{binding:4,resource:{buffer:exact,size:input.count*recordBytes}},{binding:5,resource:{buffer:localResult}},
-       {binding:6,resource:{buffer:s.paths}},{binding:7,resource:{buffer:dstRays}},{binding:8,resource:{buffer:dstMap}},{binding:9,resource:{buffer:dstArgs}},
-       {binding:10,resource:{buffer:s.outgoing}},...(map?[{binding:11,resource:{buffer:map}},{binding:12,resource:{buffer:args,size:16}}]:dielectric?[{binding:13,resource:{buffer:input.primaryOrigins??s.zeroOrigins}}]:[]),
-       ...(dielectric&&boundsReceipt?[{binding:14,resource:{buffer:boundsReceipt.buffer,size:boundsReceipt.size}}]:[])
-     ]}));if(mediumGroup)pass.setBindGroup(1,mediumGroup);pass.dispatchWorkgroupsIndirect(args,16);pass.end();
-     const tail=command.beginComputePass({label:"Shared secondary actual compact padding"},400);tail.setPipeline(p.tail);tail.setBindGroup(0,this.bindingGroup(p.tail,0,{entries:[{binding:0,resource:{buffer:dstRays}},{binding:1,resource:{buffer:dstArgs,size:16}}]}));tail.dispatchWorkgroups(1);tail.end();
+   const seed = (
+     rays: GPUBuffer,
+     hits: GPUBuffer,
+     exact: GPUBuffer,
+     args: GPUBuffer,
+     map: GPUBuffer | null,
+     parity: number,
+     localResult: GPUBuffer,
+     sharedPass?: GPUComputePassEncoder
+   ) => {
+     const dstArgs = s.args[parity]!;
+     const dstRays = s.rays[parity]!;
+     const dstMap = s.maps[parity]!;
+     const pipeline = map ? p.continuedSeed : p.seed;
+     const mediumGroup =
+       medium && input.fog && physical
+         ? this.mediumOwner?.directGroup(command, pipeline, input.fog, physical, 1)
+         : null;
+     if (medium && !mediumGroup) {
+       return;
+     }
+     if (sharedPass !== undefined) {
+       sharedPass.setPipeline(p.resetArgs);
+       sharedPass.setBindGroup(
+         0,
+         this.bindingGroup(p.resetArgs, 0, { entries: [{ binding: 0, resource: { buffer: dstArgs } }] })
+       );
+       sharedPass.dispatchWorkgroups(1);
+     } else {
+       command.copyBufferToBuffer(s.resetArgs, 0, dstArgs, 0, 48);
+     }
+     const pass =
+       sharedPass ??
+       command.beginComputePass({ label: "Shared secondary compact physical continuation" }, 400);
+     pass.setPipeline(pipeline);
+     pass.setBindGroup(
+       0,
+       this.bindingGroup(pipeline, 0, {
+         entries: [
+           ...(!map ? [{ binding: 0, resource: { buffer: args, size: 16 } }] : []),
+           { binding: 1, resource: { buffer: aux.wave } },
+           { binding: 2, resource: { buffer: rays } },
+           { binding: 3, resource: { buffer: hits } },
+           { binding: 4, resource: { buffer: exact, size: input.count * recordBytes } },
+           { binding: 5, resource: { buffer: localResult } },
+           { binding: 6, resource: { buffer: s.paths } },
+           { binding: 7, resource: { buffer: dstRays } },
+           { binding: 8, resource: { buffer: dstMap } },
+           { binding: 9, resource: { buffer: dstArgs } },
+           { binding: 10, resource: { buffer: s.outgoing } },
+           ...(map
+             ? [
+                 { binding: 11, resource: { buffer: map } },
+                 { binding: 12, resource: { buffer: args, size: 16 } }
+               ]
+             : dielectric
+               ? [{ binding: 13, resource: { buffer: input.primaryOrigins ?? s.zeroOrigins } }]
+               : []),
+           ...(dielectric && boundsReceipt
+             ? [{ binding: 14, resource: { buffer: boundsReceipt.buffer, size: boundsReceipt.size } }]
+             : [])
+         ]
+       })
+     );
+     if (mediumGroup) {
+       pass.setBindGroup(1, mediumGroup);
+     }
+     pass.dispatchWorkgroupsIndirect(args, 16);
+     if (!sharedPass) {
+       pass.end();
+     }
+     const tail =
+       sharedPass ?? command.beginComputePass({ label: "Shared secondary actual compact padding" }, 400);
+     tail.setPipeline(p.tail);
+     tail.setBindGroup(
+       0,
+       this.bindingGroup(p.tail, 0, {
+         entries: [
+           { binding: 0, resource: { buffer: dstRays } },
+           { binding: 1, resource: { buffer: dstArgs, size: 16 } }
+         ]
+       })
+     );
+     tail.dispatchWorkgroups(1);
+     if (!sharedPass) {
+       tail.end();
+     }
    };
    const receiptMode=(input.gateActualCountClear??this.gateActualCountClear)?"actual-count":"admitted-capacity";
    const record=(waves:number)=>{
@@ -1942,8 +2157,32 @@ export class SecondaryTransport {
      if(r?.commandId===command.id&&r.mode===receiptMode){r.chunks++;r.admittedCount+=input.count;r.serviceWaves+=waves;r.encodedServiceWaves+=waves;r.boundsAllocations+=allocDelta;r.boundsUploads+=uploadDelta;}
      else{this.lastCommandReceipt={commandId:command.id,mode:receiptMode,chunks:1,admittedCount:input.count,serviceWaves:waves,encodedServiceWaves:waves,actualCompactWork:"gpu-indirect-unread",boundsAllocations:allocDelta,boundsUploads:uploadDelta,...(input.mediumBounds?{boundsSource:{complete:input.mediumBounds.complete,boxes:input.mediumBounds.boxes.length,boundaryComplete:input.mediumBounds.boundary?.complete??null,boundaryBoxes:input.mediumBounds.boundary?.boxes.length??0,source:input.mediumBounds.source}}:{})};command.onAborted.addOne(()=>{if(this.lastCommandReceipt?.commandId===command.id)this.lastCommandReceipt=null;});}
    };
-   const initial=sourcePass(input.primaryRays,input.primaryHits,input.primaryExactMaterials,input.primaryArgs,null);
-   if(!initial.ready){
+   if (!initialPlan.ready) {
+     if (!mediumSegment(input.primaryRays, input.primaryHits, input.primaryArgs, null)) {
+       command.clearBuffer(s.outgoing, 0, input.count * 16);
+       return pending("actual medium segment pending", s.outgoing);
+     }
+     const first = command.beginComputePass({ label: "Shared secondary actual initial outgoing" }, 400);
+     first.setPipeline(p.first);
+     first.setBindGroup(
+       0,
+       bindTerminal(
+         p.first,
+         input.primaryArgs,
+         input.primaryRays,
+         input.primaryHits,
+         input.primaryLegacyStatus,
+         input.primaryExactMaterials,
+         null
+       )
+     );
+     first.setBindGroup(1, firstGroups.cache);
+     first.setBindGroup(2, firstGroups.env);
+     if (firstGroups.source) {
+       first.setBindGroup(3, firstGroups.source);
+     }
+     first.dispatchWorkgroupsIndirect(input.primaryArgs, 0);
+     first.end();
      record(0);
      emitDomainReceipt(
        SECONDARY_TASK_STATE.WAIT_DEPENDENCY,
@@ -1961,31 +2200,178 @@ export class SecondaryTransport {
        sampleQualification: SECONDARY_SAMPLE_QUALIFICATION.PARTIAL
      };
    }
-   writeWave(flags|(Number(directDemand)<<2));
-   const firstParity=input.primaryRays===s.rays[0]?1:0;
-   seed(input.primaryRays,input.primaryHits,input.primaryExactMaterials,input.primaryArgs,null,firstParity,initial.result);
-   input.diagnosticCensus?.(command,{depth:0,count:input.count,pathWords:giForwardPathBytes(dielectric,medium)/4,dielectric,medium,directDemand,args:input.primaryArgs,hits:input.primaryHits,legacy:input.primaryLegacyStatus.buffer,exact:input.primaryExactMaterials,local:initial.result,paths:s.paths,outgoing:s.outgoing,map:null,nextArgs:s.args[firstParity]!,rays:input.primaryRays,origins:input.primaryOrigins??s.zeroOrigins,bounds:boundsReceipt?.buffer??null,localRequests:local?.diagnosticResources.requests??null,localArgs:local?.diagnosticResources.args??null});
+   const wavePlans: readonly [PreparedSourcePlan, PreparedSourcePlan] = [
+     prepareSourcePlan(s.rays[0]!, s.hits, s.exactMaterials, s.args[0]!, s.maps[0]!),
+     prepareSourcePlan(s.rays[1]!, s.hits, s.exactMaterials, s.args[1]!, s.maps[1]!)
+   ];
+   const height = input.materials.hasSourceHeight;
+   const actualClear = input.gateActualCountClear ?? this.gateActualCountClear;
+   const canCoalesce =
+     actualClear &&
+     contMediumReady &&
+     wavePlans[0].ready &&
+     wavePlans[1].ready &&
+     input.diagnosticCensus === undefined &&
+     input.diagnosticFirst === undefined &&
+     !Object.prototype.hasOwnProperty.call(command, "beginComputePass") &&
+     !giMaterialsEncodeInterposed() &&
+     !captureAmortizationOff("revert.transport-shared-exact-pass") &&
+     input.query.prepareSharedIndirect(command, input.count, dielectric);
+
+   let activePass: GPUComputePassEncoder | undefined = canCoalesce
+     ? command.beginComputePass({ label: "Shared secondary transport" }, 400)
+     : undefined;
+
+   if (!mediumSegment(input.primaryRays, input.primaryHits, input.primaryArgs, null, activePass)) {
+     activePass?.end();
+     command.clearBuffer(s.outgoing, 0, input.count * 16);
+     return pending("actual medium segment pending", s.outgoing);
+   }
+   const first =
+     activePass ?? command.beginComputePass({ label: "Shared secondary actual initial outgoing" }, 400);
+   first.setPipeline(p.first);
+   first.setBindGroup(
+     0,
+     bindTerminal(
+       p.first,
+       input.primaryArgs,
+       input.primaryRays,
+       input.primaryHits,
+       input.primaryLegacyStatus,
+       input.primaryExactMaterials,
+       null
+     )
+   );
+   first.setBindGroup(1, firstGroups.cache);
+   first.setBindGroup(2, firstGroups.env);
+   if (firstGroups.source) {
+     first.setBindGroup(3, firstGroups.source);
+   }
+   first.dispatchWorkgroupsIndirect(input.primaryArgs, 0);
+   if (!activePass) {
+     first.end();
+   }
+   runSourcePlan(initialPlan, activePass);
+   const firstParity = input.primaryRays === s.rays[0] ? 1 : 0;
+   seed(
+     input.primaryRays,
+     input.primaryHits,
+     input.primaryExactMaterials,
+     input.primaryArgs,
+     null,
+     firstParity,
+     initialPlan.result,
+     activePass
+   );
+   input.diagnosticCensus?.(command,{depth:0,count:input.count,pathWords:giForwardPathBytes(dielectric,medium)/4,dielectric,medium,directDemand,args:input.primaryArgs,hits:input.primaryHits,legacy:input.primaryLegacyStatus.buffer,exact:input.primaryExactMaterials,local:initialPlan.result,paths:s.paths,outgoing:s.outgoing,map:null,nextArgs:s.args[firstParity]!,rays:input.primaryRays,origins:input.primaryOrigins??s.zeroOrigins,bounds:boundsReceipt?.buffer??null,localRequests:local?.diagnosticResources.requests??null,localArgs:local?.diagnosticResources.args??null});
    input.diagnosticFirst?.(command,{paths:s.paths,primaryRays:input.primaryRays,secondaryRays:s.rays[firstParity]!,secondaryArgs:s.args[firstParity]!});
-   const waves=Math.max(1,Math.min(16,input.serviceWaves??16));
-   const height=input.materials.hasSourceHeight;const actualClear=input.gateActualCountClear??this.gateActualCountClear;
-   let encodedWaves=0,attemptedWaves=0,frontierParity=firstParity,blockedReason:string|null=null;
-   const service=(rounds:number)=>{for(let wave=0;wave<rounds;wave++){
-     attemptedWaves++;
-     const parity=frontierParity,rays=s.rays[parity]!,args=s.args[parity]!,map=s.maps[parity]!;
-     s.exact.trace(command,input.query,input.materials,rays,s.hits,input.count,undefined,"Shared secondary actual exact",args,0,16,height,input.feedback,actualClear,{buffer:args,offset:32},dielectric);
-     if(!actualClear)command.clearBuffer(s.legacy,0,input.count*GI_SCENE_MATERIAL_BYTES);else {const clear=command.beginComputePass({label:"Shared secondary actual material lane clear"},400);clear.setPipeline(p.clear);clear.setBindGroup(0,this.bindingGroup(p.clear,0,{entries:[{binding:0,resource:{buffer:s.legacy}},{binding:1,resource:{buffer:args,size:16}}]}));clear.dispatchWorkgroupsIndirect(args,0);clear.end();}
-     input.materials.encode(command,s.hits,s.legacy,false,input.feedback,input.count,undefined,args,0,400,"Shared secondary",undefined,0,0,args,32,height,s.exactMaterials);
-     if(!mediumSegment(rays,s.hits,args,map)){blockedReason="current secondary continuation medium unavailable";break;}
-     const term=command.beginComputePass({label:"Shared secondary actual outgoing response"},400);term.setPipeline(p.terminal);
-     term.setBindGroup(0,bindTerminal(p.terminal,args,rays,s.hits,{buffer:s.legacy},s.exactMaterials,map));term.setBindGroup(1,termGroups.cache);term.setBindGroup(2,termGroups.env);if(termGroups.source)term.setBindGroup(3,termGroups.source);term.dispatchWorkgroupsIndirect(args,0);term.end();
-     // Evaluate the current actual hit and its independent roulette even at
-     // the service boundary. Only paths with genuinely positive sampled
-     // continuation become survivor debt; no contribution is dropped.
-     const next=sourcePass(rays,s.hits,s.exactMaterials,args,map);if(!next.ready){blockedReason="current secondary continuation source unavailable";break;}
-     seed(rays,s.hits,s.exactMaterials,args,map,1-parity,next.result);
-     frontierParity=1-parity;encodedWaves++;
-     input.diagnosticCensus?.(command,{depth:encodedWaves,count:input.count,pathWords:giForwardPathBytes(dielectric,medium)/4,dielectric,medium,directDemand,args,hits:s.hits,legacy:s.legacy,exact:s.exactMaterials,local:next.result,paths:s.paths,outgoing:s.outgoing,map,nextArgs:s.args[1-parity]!,rays,origins:input.primaryOrigins??s.zeroOrigins,bounds:boundsReceipt?.buffer??null,localRequests:local?.diagnosticResources.requests??null,localArgs:local?.diagnosticResources.args??null});
-   }};
+   const waves = Math.max(1, Math.min(16, input.serviceWaves ?? 16));
+   let encodedWaves = 0;
+   let attemptedWaves = 0;
+   let frontierParity = firstParity;
+   let blockedReason: string | null = null;
+   const service = (rounds: number, sharedPass?: GPUComputePassEncoder) => {
+     for (let wave = 0; wave < rounds; wave++) {
+       attemptedWaves++;
+       const parity = frontierParity;
+       const rays = s.rays[parity]!;
+       const args = s.args[parity]!;
+       const map = s.maps[parity]!;
+       s.exact.trace(
+         command,
+         input.query,
+         input.materials,
+         rays,
+         s.hits,
+         input.count,
+         undefined,
+         "Shared secondary actual exact",
+         args,
+         0,
+         16,
+         height,
+         input.feedback,
+         actualClear,
+         { buffer: args, offset: 32 },
+         dielectric,
+         sharedPass
+       );
+       if (!actualClear) {
+         command.clearBuffer(s.legacy, 0, input.count * GI_SCENE_MATERIAL_BYTES);
+       } else {
+         const clear =
+           sharedPass ??
+           command.beginComputePass({ label: "Shared secondary actual material lane clear" }, 400);
+         clear.setPipeline(p.clear);
+         clear.setBindGroup(
+           0,
+           this.bindingGroup(p.clear, 0, {
+             entries: [
+               { binding: 0, resource: { buffer: s.legacy } },
+               { binding: 1, resource: { buffer: args, size: 16 } }
+             ]
+           })
+         );
+         clear.dispatchWorkgroupsIndirect(args, 0);
+         if (!sharedPass) {
+           clear.end();
+         }
+       }
+       input.materials.encode(
+         command,
+         s.hits,
+         s.legacy,
+         false,
+         input.feedback,
+         input.count,
+         undefined,
+         args,
+         0,
+         400,
+         "Shared secondary",
+         sharedPass,
+         0,
+         0,
+         args,
+         32,
+         height,
+         s.exactMaterials
+       );
+       if (!mediumSegment(rays, s.hits, args, map, sharedPass)) {
+         blockedReason = "current secondary continuation medium unavailable";
+         break;
+       }
+       const term =
+         sharedPass ??
+         command.beginComputePass({ label: "Shared secondary actual outgoing response" }, 400);
+       term.setPipeline(p.terminal);
+       term.setBindGroup(
+         0,
+         bindTerminal(p.terminal, args, rays, s.hits, { buffer: s.legacy }, s.exactMaterials, map)
+       );
+       term.setBindGroup(1, termGroups.cache);
+       term.setBindGroup(2, termGroups.env);
+       if (termGroups.source) {
+         term.setBindGroup(3, termGroups.source);
+       }
+       term.dispatchWorkgroupsIndirect(args, 0);
+       if (!sharedPass) {
+         term.end();
+       }
+       // Evaluate the current actual hit and its independent roulette even at
+       // the service boundary. Only paths with genuinely positive sampled
+       // continuation become survivor debt; no contribution is dropped.
+       const wavePlan = wavePlans[parity]!;
+       if (!runSourcePlan(wavePlan, sharedPass)) {
+         blockedReason = "current secondary continuation source unavailable";
+         break;
+       }
+       seed(rays, s.hits, s.exactMaterials, args, map, 1 - parity, wavePlan.result, sharedPass);
+       frontierParity = 1 - parity;
+       encodedWaves++;
+       input.diagnosticCensus?.(command,{depth:encodedWaves,count:input.count,pathWords:giForwardPathBytes(dielectric,medium)/4,dielectric,medium,directDemand,args,hits:s.hits,legacy:s.legacy,exact:s.exactMaterials,local:wavePlan.result,paths:s.paths,outgoing:s.outgoing,map,nextArgs:s.args[1-parity]!,rays,origins:input.primaryOrigins??s.zeroOrigins,bounds:boundsReceipt?.buffer??null,localRequests:local?.diagnosticResources.requests??null,localArgs:local?.diagnosticResources.args??null});
+     }
+   };
    // The same path buffer, compact map, actual queued rays, current source
    // lease, RGB throughput/local, RNG/depth and medium state stay live here.
    // Borrowed storage is valid solely until the current consumer shades it.
@@ -2018,15 +2404,40 @@ export class SecondaryTransport {
          : {})
      };
    };
-   const resumeCurrent=(additionalWaves:number):SecondaryTransportEncoding=>{
-     if(this.closed||command.closed||this.continuationSerial!==serial||input.worldQuery.command!==command||blockedReason!==null)
+   const resumeCurrent = (additionalWaves: number): SecondaryTransportEncoding => {
+     if (
+       this.closed ||
+       command.closed ||
+       this.continuationSerial !== serial ||
+       input.worldQuery.command !== command ||
+       blockedReason !== null
+     ) {
        throw new Error("Shared current secondary frontier is no longer owned by this consumer");
-     if(!Number.isSafeInteger(additionalWaves)||additionalWaves<1||additionalWaves>16)throw new RangeError("Invalid shared continuation service quantum");
-     const before=attemptedWaves;service(additionalWaves);const added=attemptedWaves-before;
-     const receipt=this.lastCommandReceipt;if(receipt?.commandId===command.id){receipt.serviceWaves+=added;receipt.encodedServiceWaves+=added;receipt.resumedWaves=(receipt.resumedWaves??0)+added;}
+     }
+     if (!Number.isSafeInteger(additionalWaves) || additionalWaves < 1 || additionalWaves > 16) {
+       throw new RangeError("Invalid shared continuation service quantum");
+     }
+     const resumePass =
+       canCoalesce && input.query.prepareSharedIndirect(command, input.count, dielectric)
+         ? command.beginComputePass({ label: "Shared secondary transport resume" }, 400)
+         : undefined;
+     const before = attemptedWaves;
+     service(additionalWaves, resumePass);
+     resumePass?.end();
+     const added = attemptedWaves - before;
+     const receipt = this.lastCommandReceipt;
+     if (receipt?.commandId === command.id) {
+       receipt.serviceWaves += added;
+       receipt.encodedServiceWaves += added;
+       receipt.resumedWaves = (receipt.resumedWaves ?? 0) + added;
+     }
      return snapshot();
    };
-   service(waves);record(attemptedWaves);return snapshot();
+   service(waves, activePass);
+   activePass?.end();
+   activePass = undefined;
+   record(attemptedWaves);
+   return snapshot();
  }
  retire():void{if(this.closed)return;this.closed=true;this.sourceExactFallback?.retire(this);this.sourceExactFallback=null;this.trackRetire(this.owner?.retire());this.owner=null;this.trackRetire(this.aux?.retire());this.aux=null;for(const local of this.localStates.values()){local.cancelled=true;this.trackRetire(local.task.promise.then(v=>v.retire(),()=>undefined));}this.localStates.clear();this.trackRetire(this.mediumOwner?.retire());this.mediumOwner=null;this.trackRetire(this.boundsOwner?.retire());this.boundsOwner=null;this.boundsPublication=null;this.pendingBoundsReceipt=null;this.bindGroups.clear();this.bindingCommand=null;this.lastCommandReceipt=null;this.lastAdmissionDecision=null;this.lastDomainReceipts.clear();this.commandDomainBatches.clear();this.domainReceiptListeners.clear();}
 }

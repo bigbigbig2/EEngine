@@ -644,6 +644,18 @@
               "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
               "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
               "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/oracles/t-proof--core-transport-product-proof.json",
+              "sha256": "be27c9694502bb19baa43b39dd22ad2dbfd6315d1e063a273c64cb214a31a92a",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json",
+              "sha256": "ac80747d2d1cba1b39cdcdff20355b9e47e3109841f3d334492474ae5bbcd3c5",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
             }
           ]
         },
@@ -717,6 +729,24 @@
               "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
               "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
               "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/oracles/t-glass--glass-hit-identity.json",
+              "sha256": "add8d461f4e30b97a26d6eee9387cb5a154b084dbc9ce372240667a738192959",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/live-c/lone-monk/live_meta.json",
+              "sha256": "8ecbce2dd3df74a6683c35b8bb976372f250dc70a2aec9e36a6c0a8d98562695",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json",
+              "sha256": "ac80747d2d1cba1b39cdcdff20355b9e47e3109841f3d334492474ae5bbcd3c5",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
             }
           ]
         },
@@ -778,6 +808,18 @@
               "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
               "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
               "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/oracles/t-furnace--t3-closed-cavity-furnace.json",
+              "sha256": "e64910cf8e4b9d55098a83bc14b07f11a6f35bfea2637f8b51727ae55ac4b6ad",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json",
+              "sha256": "ac80747d2d1cba1b39cdcdff20355b9e47e3109841f3d334492474ae5bbcd3c5",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
             }
           ]
         },
@@ -839,6 +881,18 @@
               "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
               "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
               "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/oracles/t-proof--core-transport-product-proof.json",
+              "sha256": "be27c9694502bb19baa43b39dd22ad2dbfd6315d1e063a273c64cb214a31a92a",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json",
+              "sha256": "ac80747d2d1cba1b39cdcdff20355b9e47e3109841f3d334492474ae5bbcd3c5",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
             }
           ]
         }
@@ -884,6 +938,24 @@
               "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
               "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
               "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-tp1-scaled-067.json.gz",
+              "sha256": "81ee5a8b57533a0abc188f27ff6c521eda23c1b31fd72799fa742330ed7713cc",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-tp1-native-100.json.gz",
+              "sha256": "b62e9a5cc284b5930f92e46697575414729af75ee7e6b2f0cd2bf963bae076ee",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json",
+              "sha256": "ac80747d2d1cba1b39cdcdff20355b9e47e3109841f3d334492474ae5bbcd3c5",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
             }
           ]
         },
@@ -921,6 +993,24 @@
               "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
               "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
               "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-tp1-scaled-067.json.gz",
+              "sha256": "81ee5a8b57533a0abc188f27ff6c521eda23c1b31fd72799fa742330ed7713cc",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-tp1-native-100.json.gz",
+              "sha256": "b62e9a5cc284b5930f92e46697575414729af75ee7e6b2f0cd2bf963bae076ee",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json",
+              "sha256": "ac80747d2d1cba1b39cdcdff20355b9e47e3109841f3d334492474ae5bbcd3c5",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
             }
           ]
         },
@@ -970,6 +1060,24 @@
               "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
               "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
               "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-tp1-scaled-067.json.gz",
+              "sha256": "81ee5a8b57533a0abc188f27ff6c521eda23c1b31fd72799fa742330ed7713cc",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-tp1-native-100.json.gz",
+              "sha256": "b62e9a5cc284b5930f92e46697575414729af75ee7e6b2f0cd2bf963bae076ee",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+            },
+            {
+              "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json",
+              "sha256": "ac80747d2d1cba1b39cdcdff20355b9e47e3109841f3d334492474ae5bbcd3c5",
+              "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+              "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
             }
           ]
         }
@@ -1038,6 +1146,30 @@
             "sha256": "ebc9664e6e65647516864ab31bb3d7c15af6208e6c655ea255121812c42b1857",
             "head": "4514e17bc4294130e6d5e5ce5256c3cddd30869c",
             "dirtyHash": "916545b823adcd1f643f7ad4c454fc3acca4f832fceddc5862265f7d14704aef"
+          },
+          {
+            "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/live-c/lone-monk/live_meta.json",
+            "sha256": "8ecbce2dd3df74a6683c35b8bb976372f250dc70a2aec9e36a6c0a8d98562695",
+            "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+            "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+          },
+          {
+            "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-tp1-scaled-067.json.gz",
+            "sha256": "81ee5a8b57533a0abc188f27ff6c521eda23c1b31fd72799fa742330ed7713cc",
+            "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+            "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+          },
+          {
+            "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-tp1-native-100.json.gz",
+            "sha256": "b62e9a5cc284b5930f92e46697575414729af75ee7e6b2f0cd2bf963bae076ee",
+            "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+            "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
+          },
+          {
+            "path": ".local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json",
+            "sha256": "ac80747d2d1cba1b39cdcdff20355b9e47e3109841f3d334492474ae5bbcd3c5",
+            "head": "e738ae346db0a485b47ba10270df7ada2540a99c",
+            "dirtyHash": "325c5f2c02179bb498a03b143affe9890d35b52358c0822bc694f1eb2dfb9db2"
           }
         ]
       },

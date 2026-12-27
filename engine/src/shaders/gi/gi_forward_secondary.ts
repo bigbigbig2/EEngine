@@ -322,6 +322,17 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  ${generic&&!medium?"if (wave.w&64u)!=0u{sec_seed_pending(index,1u);return;}":""}
  let prior=paths[index];
  if prior.state.x==2u{return;}
+ ${
+   generic
+     ? `var hasCachedIndirect = false;
+ var cachedIndirect = vec3f(0.0);
+ if (index < arrayLength(&outgoing) && outgoing[index].w == -2.0) {
+   cachedIndirect = outgoing[index].rgb;
+   hasCachedIndirect = fgi_rgb_valid(cachedIndirect);
+   outgoing[index] = vec4f(0.0);
+ }`
+     : ""
+ }
  ${continuation?"if prior.state.x!=1u{sec_seed_pending(index,3u);return;}":""}
  ${dielectric?`var nextMedium=prior.medium;if !gi_medium_valid(nextMedium,wave.z){sec_seed_pending(index,8u);return;}`:""}
  let volume=${medium?"prior.segmentS.w==3.0":"false"};
@@ -376,6 +387,14 @@ fn main(@builtin(global_invocation_id) id:vec3u){
    next.weight*=native_micro_aperture(dot(s.normal.xyz,next.direction),s.emission.w);
  }
  var local=${medium?"prior.segmentS.rgb+prior.segmentT.rgb*":""}interval*(s.emission.rgb+direct);var throughput=${medium?"prior.segmentT.rgb*":""}interval*next.weight;var survival=1.0;var rouletteTerminated=false;
+ ${
+   generic
+     ? `if (hasCachedIndirect && !volume ${dielectric ? "&& nextMedium.header.x == 0u" : ""}) {
+   local = ${medium ? "prior.segmentS.rgb + prior.segmentT.rgb *" : ""} interval * (s.emission.rgb + direct + cachedIndirect);
+   throughput = vec3f(0.0);
+ }`
+     : ""
+ }
  ${medium?`var skySource=prior.skySource;skySource.z=0.0;
  if volume{
    let event=secondary_gas_event(prior);if !(event.sigmaT>0.0){sec_seed_pending(index,15u);return;}
@@ -394,7 +413,16 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  if any(throughput>vec3f(0.0)){
    let etaImportance=${dielectric?"bitcast<f32>(nextMedium.header.w)/bitcast<f32>(prior.medium.header.w)":"1.0"};
    let rrCap=${dielectric?"select(0.85,select(0.35,0.10,prior.state.z>=11u||(nextMedium.header.x==0u&&prior.state.z>=12u)),(nextMedium.header.x>0u&&prior.state.z>=7u)||prior.state.z>=10u)":"0.85"};
-   survival=clamp(max(next.weight.r,max(next.weight.g,next.weight.b))*etaImportance,0.1,rrCap);
+   let localWeight=max(next.weight.r,max(next.weight.g,next.weight.b));
+   ${
+     generic
+       ? `let pathThroughputMax=max(throughput.r,max(throughput.g,throughput.b));
+   let useCumulativeWeight=prior.state.z>=2u&&!next.delta&&!any(s.emission.rgb>vec3f(0.0))${dielectric ? "&&nextMedium.header.x==0u&&kind!=6u&&kind!=7u" : ""};
+   let rrFloor=select(0.1,0.05,useCumulativeWeight);
+   let rrMetric=select(localWeight,min(localWeight,pathThroughputMax),useCumulativeWeight);
+   survival=clamp(rrMetric*etaImportance,rrFloor,rrCap);`
+       : `survival=clamp(localWeight*etaImportance,0.1,rrCap);`
+   }
    let roulette=fgi_rand(seed^0xf34789bdu);
    // Actual emitting diffuse source provides only a control variate for the
    // independent RR coin, not a substituted incoming radiance/cache.
