@@ -1,8 +1,10 @@
+import {FOG_ANALYTIC_EXTINCTION_WGSL} from "./fog_analytic_extinction.js";
 /** Proposed shared actual world density. Consumers include FOG_CORE_TYPES,
  * FOG_LOCAL_VOLUME_WGSL (authored volume shape + lattice noise) and
  * GLOBAL_WIND_TYPES_WGSL from existing source. No camera depth, WG centre,
  * camera projection or previous-frame scattering enters this field. */
 export const FOG_WORLD_DENSITY_WGSL=/* wgsl */`
+${FOG_ANALYTIC_EXTINCTION_WGSL}
 struct FogWorldDensity {primary:vec3f,scattering:vec3f,extinction:vec3f,weight:f32,weightedG:f32,valid:bool}
 fn fog_world_height_base(p:vec3f,f:FogParameters)->f32{
  let d0=exp(-max(f.primary_extinction_falloff.w,0.0)*max(p.y-f.height_range_and_flags.x,0.0));
@@ -44,25 +46,6 @@ fn fog_world_phase_hg(p:vec3f,cosTheta:f32,field:FogWorldDensity,f:FogParameters
   let vol=(*volumes)[i];let w=fog_eval_local_volume(p,vol);
   coeff+=w*vol.scattering_g.rgb*fog_hg_phase(vol.scattering_g.w,cosTheta);
  }return coeff;
-}
-// Density integral of an unclamped exponential layer along actual world
-// interval. Evaluate from lower height to avoid reciprocal overflow; exact
-// zero-falloff limit and stable small-x expansion.
-fn fog_world_layer_integral(y:f32,dy:f32,t0:f32,t1:f32,base:f32,k:f32)->f32{
- let len=max(t1-t0,0.0);if len==0.0||k<=0.0{return len;}
- let h0=y+dy*t0-base;let h1=y+dy*t1-base;
- if h0<=0.0&&h1<=0.0{return len;}
- var positive=len;var flat=0.0;
- if h0*h1<0.0{let fraction=abs(h0)/abs(h1-h0);flat=select(len*(1.0-fraction),len*fraction,h0<0.0);positive=len-flat;}
- let low=max(min(h0,h1),0.0);let high=max(max(h0,h1),0.0);
- let x=k*(high-low);
- var mean=1.0;
- if x<1.0e-3{mean=1.0-x*0.5+x*x/6.0-x*x*x/24.0;}else{mean=(1.0-exp(-x))/x;}
- return flat+positive*exp(-k*low)*mean;
-}
-fn fog_world_primary_base_integral(origin:vec3f,d:vec3f,t0:f32,t1:f32,f:FogParameters)->f32{
- return fog_world_layer_integral(origin.y,d.y,t0,t1,f.height_range_and_flags.x,f.primary_extinction_falloff.w)+
- max(f.second_layer_and_noise.x,0.0)*fog_world_layer_integral(origin.y,d.y,t0,t1,f.height_range_and_flags.z,f.height_range_and_flags.w);
 }
 // Global upper bound for the derivative of the actual noise multiplier along
 // a unit world ray. Lattice noise interpolation derivative <=1.5 per axis;

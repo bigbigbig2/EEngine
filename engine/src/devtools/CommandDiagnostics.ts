@@ -17,7 +17,7 @@ import {
   RendererMetric
 } from "./RendererInstrumentation.js";
 import { NATIVE_SCOPE_CATALOG } from "./NativeScopeCatalog.js";
-import { WORK_FACTS } from "./WorkFacts.js";
+import { WORK_FACTS, type WorkFactId } from "./WorkFacts.js";
 
 const SCOPE_CAPACITY = 1 + Math.max(...NATIVE_SCOPE_CATALOG.map((scope) => scope.id));
 
@@ -135,7 +135,7 @@ export class CommandDiagnostics {
     }
   }
   private readonly weatherFacts = new Map<string, number | null>();
-  hostFact(id: string, value: number | null): void {
+  hostFact(id: WorkFactId, value: number | null): void {
     if (!this.owner.runtime.requestMetric(this.frame, id)) {
       return;
     }

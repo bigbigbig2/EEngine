@@ -105,7 +105,7 @@ function parseArgs(argv) {
     else if (argv[i] === "--knobs") o.knobs = true;
     else throw new Error(`unknown option ${argv[i]}`);
   }
-  if (!["smoke", "layer", "full", "plan", "product"].includes(o.tier)) throw new Error("usage: gate.mjs smoke|layer|full|plan|product [--receipt file] [--base rev] [--files a,b] [--knobs]");
+  if (!["plan", "product"].includes(o.tier)) throw new Error("Execution gates retired. Only read-only plan|product remain; run individually approved explicit evidence commands.");
   return o;
 }
 
@@ -200,47 +200,12 @@ function main() {
     console.log(JSON.stringify({ stage: "product-coverage", plan, identity, decision }));
     return exitCodeFor(decision.status);
   }
-  const runner = resolve(REPO_ROOT, "tools/diagnostics/run.mjs");
-  const caseRun = (argv) => {
-    const plan = requestedCases(argv.slice(1));
-    const directory = mkdtempSync(resolve(tmpdir(), "eengine-gate-"));
-    const file = resolve(directory, "result.json");
-    try {
-      const code = run([...argv, "--gate-result", file]);
-      let report;
-      if (existsSync(file)) {
-        try { report = JSON.parse(readFileSync(file, "utf8")); } catch { report = null; }
-      }
-      return caseResult(argv.slice(1), code, report, plan);
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  };
-  if (args.tier === "smoke") return finish([caseRun([runner, ...MAP.tiers.smoke.cases, ...MAP.tiers.smoke.args])]);
-  if (args.tier === "full") {
-    const subruns = [caseRun([runner, ...MAP.tiers.full.cases])];
-    if (args.knobs) {
-      const code = run([resolve(REPO_ROOT, "tools/diagnostics/knobs/sweep.mjs")]);
-      subruns.push({ kind: "knobs", code, status: statusForExitCode(code) });
-    }
-    return finish(subruns);
-  }
   const { files, source } = changedFiles(args);
   const selection = selectCases(files);
   const { cases, checks, uncovered, byFile } = selection;
   const product = productPlan(REPO_ROOT, MAP, selection);
   console.log(JSON.stringify({ stage: "gate-plan", changed: files.length, source, cases, checks: checks.map(({ files: f, ...c }) => ({ ...c, files: f.length })), uncovered, coverage: product.review.length ? "gaps" : "complete", byFile, product }));
-  if (args.tier === "plan") return;
-  if (product.review.length) return finish([{ kind: "uncovered", files: product.review, status: "UNCOVERED" }]);
-  const subruns = [];
-  // One runner process per distinct pose subset keeps a single browser per process; cases with "all poses" share one.
-  const runnable = cases.filter((item) => !product.probes.some((probe) => probe.id === item.id && probe.runner === "parity"));
-  const all = runnable.filter((c) => c.poses === null).map((c) => c.id);
-  if (all.length) subruns.push(caseRun([runner, ...all]));
-  for (const c of runnable.filter((x) => x.poses !== null)) subruns.push(caseRun([runner, c.id, "--poses", c.poses.join(",")]));
-  for (const ch of checks) subruns.push(runCheck(ch));
-  if (runnable.length !== cases.length) subruns.push({ kind: "parity", status: "UNCOVERED", reason: "requires independent parity evidence" });
-  return finish(subruns);
+  return;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {

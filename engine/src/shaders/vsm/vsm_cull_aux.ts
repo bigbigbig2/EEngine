@@ -254,7 +254,7 @@ fn clear_hpb_and_header(@builtin(global_invocation_id) id: vec3u) {
     atomicStore(&aux_out[10], bitcast<u32>(dr.z));
     let depth_valid = select(0u, 2u, dr.w != 0.0);
     let existing_hzb = atomicLoad(&aux_out[11]) & 4u;
-    atomicStore(&aux_out[11], 1u | depth_valid | existing_hzb);
+    atomicStore(&aux_out[11], 1u | depth_valid | existing_hzb | (aux_constants.control.w&8u));
     atomicStore(&aux_out[12], aux_constants.control.x);
     atomicStore(&aux_out[13], aux_constants.control.y);
     atomicStore(&aux_out[14], aux_constants.control.z);

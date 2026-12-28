@@ -1,12 +1,19 @@
+import type {GiBroadUncertainBounds} from "./GiBroadUncertainBounds.js";
+import type {GiBroadUncertainRiskResources} from "./GiBroadUncertainRisk.js";
+import {GI_SCENE_RAY_BYTES,giCompactFactArenaLayout,giCompactFactArenaFooter} from "../../shaders/gi/gi_scene_query.js";
+import {giSourcePrimaryReady,encodeGiSourcePrimary} from "./GiSourcePrimary.js";
 import type {GiSourceExactDomain} from "./GiSourceExactFallback.js";
 import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
-import { giReceiverAtlasLayout } from "../../shaders/gi/gi_receiver_atlas.js";
+import { giReceiverAtlasLayout,giReceiverScheduleBytes,giReceiverScheduleWgsl } from "../../shaders/gi/gi_receiver_atlas.js";
 import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "./GiInlineAlphaReplay.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff,captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { GI_CURRENT_LIGHTING_FIELD_CAPACITY } from "../../shaders/gi/gi_current_lighting_field.js";
+import { GI_SURFACE_CACHE_PROBE_EDGE_APPLY_WGSL } from "../../shaders/gi/gi_surface_cache.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue, lazyPipelineShaderModule } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import type { FogFrame } from "../environment/FogView.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 import type { PrevLitHistorySnapshot } from "../PrevLitHistory.js";
@@ -36,12 +43,14 @@ import {
   giScreenProbePrepareWgsl,
   giScreenProbeRaysPerProbe,
   giScreenProbeScreenResolveWgsl,
+  giScreenProbeCurrentScreenWgsl,GI_SCREEN_PROBE_CURRENT_SCREEN_MERGE_WGSL,
   giScreenProbeScreenTraceWgsl,
   giScreenProbeShSpatialWgsl,
   giScreenProbeSortMissesWgsl,
   giScreenProbeWorldShadeCwbvh8Wgsl,
   giScreenProbeWorldTraceCwbvh8Wgsl,
   giScreenProbeWorldTraceWgsl,
+  giScreenProbeBroadWorldWgsl,GI_SCREEN_PROBE_BROAD_FINALIZE_WGSL,giScreenProbeBrickFeedbackWgsl,
 } from "../../shaders/gi/gi_screen_probe.js";
 import { GI_DYNAMIC_MASK_WORDS } from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
@@ -72,6 +81,15 @@ export interface GiScreenProbeOutput {
 
 export interface GiScreenProbeEncodeInput {
   readonly sourceExact?:(domain:GiSourceExactDomain)=>boolean;
+  readonly sourceFog?:FogFrame|null;
+  readonly sourceWindDisplacement?:number;
+  readonly sourceMediumPhysical?:PhysicalEnvironmentView|null;
+  readonly broadUncertainBounds?:GiBroadUncertainBounds;
+  readonly broadUncertainRisk?:GiBroadUncertainRiskResources;
+  readonly sourcePrimaryEligible?:boolean;
+  /** Complete any delayed same-command world source product before shading. */
+  readonly pendingWorldSource?:()=>boolean;
+  readonly flushWorldSource?:()=>void;
   readonly opticalBroadphase?:{readonly active:boolean;readonly complete:boolean;readonly boxes:readonly {readonly min:readonly[number,number,number];readonly max:readonly[number,number,number]}[]};
   readonly view: GPUViewContext;
   readonly width: number;
@@ -121,6 +139,7 @@ interface ScreenProbeCorePipelines {
   readonly probeShSpatial8: GPUComputePipeline;
   readonly probeWorldFeedback: GPUComputePipeline;
   readonly edgeStabilize: GPUComputePipeline;
+  readonly receiverSchedule: GPUComputePipeline;
 }
 
 interface ScreenProbeCwbvh8TracePipeline {
@@ -247,20 +266,20 @@ function compileCwbvh8TracePipeline(
 function compileCwbvh8ShadePipeline(
   device: GPUDevice,
   physical: boolean,
-  priority = PipelineCompilationPriority.Normal,resolvedDynamicLocal=false
+  priority = PipelineCompilationPriority.Normal,resolvedDynamicLocal=false,brickFeedback=false
 ): Promise<GPUComputePipeline> {
   let byPhys = cwbvh8ShadePipelineCache.get(device);
   if (byPhys === undefined) {
     byPhys = new Map();
     cwbvh8ShadePipelineCache.set(device, byPhys);
   }
-  const key=physical+"/"+resolvedDynamicLocal;
+  const key=physical+"/"+resolvedDynamicLocal+"/"+brickFeedback;
   let pending = byPhys.get(key);
   if (pending === undefined) {
     pending = compileCompute(
       device,
       `GI/screen probe world shade CWBVH-8 (${physical ? "physical" : "authored"})`,
-      giScreenProbeWorldShadeCwbvh8Wgsl(physical,resolvedDynamicLocal),
+      giScreenProbeWorldShadeCwbvh8Wgsl(physical,resolvedDynamicLocal,brickFeedback),
       "gi_screen_probe_world_shade_cwbvh8",
       priority
     );
@@ -312,7 +331,8 @@ function compileCorePipelines(
       compileCompute(device, "GI/screen probe sh spatial s8", giScreenProbeShSpatialWgsl(8, 6, false, true), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe world feedback", giScreenProbeWorldFeedbackWgsl(), "gi_screen_probe_world_feedback", priority),
       compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(true), "gi_edge_stabilize", priority),
-    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeEnvShSpatial, probeEnvShSpatial2Temporal, probeShSpatial3, probeShSpatial4, probeShSpatial8, probeWorldFeedback, edgeStabilize]) => ({
+      compileCompute(device, "GI/receiver exact demand reservation",giReceiverScheduleWgsl(),"gi_receiver_schedule",priority),
+    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeEnvShSpatial, probeEnvShSpatial2Temporal, probeShSpatial3, probeShSpatial4, probeShSpatial8, probeWorldFeedback, edgeStabilize,receiverSchedule]) => ({
       place,
       prepare,
       sortMisses,
@@ -325,6 +345,7 @@ function compileCorePipelines(
       probeShSpatial8,
       probeWorldFeedback,
       edgeStabilize,
+      receiverSchedule,
     }));
     corePipelineCache.set(device, pending);
     void pending.catch(() => {
@@ -414,7 +435,7 @@ interface ScreenProbeViewResources {
   readonly octSize: 4 | 8;
   readonly spp: number;
   readonly maxRays: number;
-  readonly bytes: number;
+  bytes: number;
   readonly handles: ResourceHandle[];
   readonly octHistory: readonly [GPUTexture, GPUTexture];
   readonly octHistoryView: readonly [GPUTextureView, GPUTextureView];
@@ -457,6 +478,8 @@ interface ScreenProbeViewResources {
   readonly rayQueue: GPUBuffer;
   readonly sortedMissQueue: GPUBuffer;
   readonly cwbvhHits: GPUBuffer;
+  sourcePrimaryScratch:{rays:GPUBuffer;facts:GPUBuffer;bytes:number;handles:ResourceHandle[]}|null;
+  brickProbeScratch:{packets:GPUBuffer;bytes:number;handles:ResourceHandle[]}|null;
   readonly counters: GPUBuffer;
   readonly indirectArgs: GPUBuffer;
   readonly paramsUniform: GPUBuffer;
@@ -545,7 +568,113 @@ export class GiScreenProbes {
   private readonly cwbvh8ProfilePipelines=new Map<string,ScreenProbeCwbvh8TracePipeline>();
   private readonly cwbvh8ShadePipelines = new Map<boolean, GPUComputePipeline>();
   private readonly cwbvh8ResolvedDynamicShadePipelines=new Map<boolean,GPUComputePipeline>();
+  private readonly cwbvh8BrickShadePipelines=new Map<boolean,GPUComputePipeline>();
+  private readonly cwbvh8BrickResolvedShadePipelines=new Map<boolean,GPUComputePipeline>();
+  private readonly brickProbeFeedbackPipelines=new Map<string,GPUComputePipeline>();
+  private brickProbeApplyPipeline:GPUComputePipeline|null=null;
+  // One source-slot winner bank shared by the ordered screen feedback and
+  // Native primary-direct operations. It is not a screen-probe product:
+  // Native may need it when the world tick or screen shader is unavailable.
+  private brickWinner:{buffer:GPUBuffer;handle:ResourceHandle|null}|null=null;
+  private readonly brickWinners=new WeakMap<GPUCommandContext,GPUBuffer>();
+  private canAdmitScratchBytes(totalBytes: number, maxSingleBindingBytes = totalBytes): boolean {
+    const limit = Math.min(
+      this.device.limits.maxBufferSize,
+      this.device.limits.maxStorageBufferBindingSize
+    );
+    if (maxSingleBindingBytes > limit) {
+      return false;
+    }
+    const budget = this.receiverBudget?.() ?? null;
+    if (budget !== null && (budget.underPressure || budget.currentBytes + totalBytes > budget.ceiling)) {
+      return false;
+    }
+    return true;
+  }
+
+  /** This is a scratch lease, not evidence of a prior probe publication.
+   * Each producer clears before its own use; the frame program orders probe
+   * apply before Native direct. A failed/aborted command publishes no lease. */
+  currentSceneFieldWinnerScratch(command:GPUCommandContext):GPUBuffer|null{
+    if (command.closed || this.stopped || !captureSceneFieldCandidate()) {
+      return null;
+    }
+    const prior = this.brickWinners.get(command);
+    if (prior) {
+      return prior;
+    }
+    if (!this.brickWinner) {
+      const bytes = GI_CURRENT_LIGHTING_FIELD_CAPACITY * 4;
+      if (!this.canAdmitScratchBytes(bytes)) {
+        return null;
+      }
+      const label = "GI scene source winner scratch";
+      const buffer = this.device.createBuffer({
+        label,
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      });
+      this.brickWinner = {
+        buffer,
+        handle:
+          this.accounting?.created(
+            { kind: "buffer", category: "resident", owner: "GI/screen probes", label, bytes },
+            buffer
+          ) ?? null
+      };
+    }
+    const buffer = this.brickWinner.buffer;
+    this.brickWinners.set(command, buffer);
+    const release = () => {
+      this.brickWinners.delete(command);
+    };
+    command.observeSubmission({
+      submitted: (fence) => {
+        void fence.then(release, release);
+      },
+      aborted: release,
+      failed: release
+    });
+    return buffer;
+  }
+  private ensureBrickProbeFeedback(physical:boolean,oct:4|8):void{
+    const profile=physical+"/"+oct,key="brick-probe-feedback/"+profile;
+    if(!this.brickProbeFeedbackPipelines.has(profile)&&!this.pendingVariants.has(key)){
+      this.pendingVariants.add(key);
+      this.trackJob(compileCompute(this.device,key,giScreenProbeBrickFeedbackWgsl(physical,oct),"main",PipelineCompilationPriority.Normal)
+        .then(p=>{if(!this.stopped)this.brickProbeFeedbackPipelines.set(profile,p);}).finally(()=>this.pendingVariants.delete(key)),key);
+    }
+    const apply="brick-probe-apply";
+    if(!this.brickProbeApplyPipeline&&!this.pendingVariants.has(apply)){
+      this.pendingVariants.add(apply);
+      this.trackJob(compileCompute(this.device,apply,GI_SURFACE_CACHE_PROBE_EDGE_APPLY_WGSL,"main",PipelineCompilationPriority.Normal)
+        .then(p=>{if(!this.stopped)this.brickProbeApplyPipeline=p;}).finally(()=>this.pendingVariants.delete(apply)),apply);
+    }
+  }
   private sdfWorldTracePipeline: GPUComputePipeline | null = null;
+  private broadWorldPipelines=new Map<string,{trace:GPUComputePipeline;finalize:GPUComputePipeline}>();
+  private ensureBroadWorld(mode:"none"|"air"|"fog",brick=false):void{
+    const profile=mode+"/"+brick,key="broad-current-world/"+profile;
+    if(this.stopped||this.broadWorldPipelines.has(profile)||this.pendingVariants.has(key))return;
+    this.pendingVariants.add(key);
+    const promise=Promise.all([
+      compileCompute(this.device,key,giScreenProbeBroadWorldWgsl(mode,brick),"main",PipelineCompilationPriority.Normal),
+      compileCompute(this.device,key+"/finalize",GI_SCREEN_PROBE_BROAD_FINALIZE_WGSL,"main",PipelineCompilationPriority.Normal),
+    ]).then(([trace,finalize])=>{if(!this.stopped)this.broadWorldPipelines.set(profile,{trace,finalize});})
+      .finally(()=>this.pendingVariants.delete(key));
+    this.trackJob(promise,key);
+  }
+  private currentScreenPipes=new Map<string,{resolve:GPUComputePipeline;merge:GPUComputePipeline}>();
+  private ensureCurrentScreen(mode:"none"|"air"|"fog"):void{
+    const key="current-screen/"+mode;
+    if(this.stopped||this.currentScreenPipes.has(mode)||this.pendingVariants.has(key))return;
+    this.pendingVariants.add(key);
+    const p=Promise.all([
+      compileCompute(this.device,key,giScreenProbeCurrentScreenWgsl(mode),"main",PipelineCompilationPriority.Normal),
+      compileCompute(this.device,key+"/merge",GI_SCREEN_PROBE_CURRENT_SCREEN_MERGE_WGSL,"main",PipelineCompilationPriority.Normal)
+    ]).then(([resolve,merge])=>{if(!this.stopped)this.currentScreenPipes.set(mode,{resolve,merge});}).finally(()=>this.pendingVariants.delete(key));
+    this.trackJob(p,key);
+  }
   private readonly octPipelines = new Map<4 | 8, ScreenProbeOctPipelines>();
   private readonly octSpatialShPipelines = new Map<string, GPUComputePipeline>();
   private readonly pendingVariants = new Set<string>();
@@ -768,14 +897,14 @@ export class GiScreenProbes {
     this.trackJob(job, key);
   }
 
-  private ensureCwbvh8ShadeVariant(physical: boolean,resolvedDynamicLocal=false): void {
-    const key = `cwbvh8-shade:${physical ? "phys" : "auth"}:${resolvedDynamicLocal}`;
-    const pipelines=resolvedDynamicLocal?this.cwbvh8ResolvedDynamicShadePipelines:this.cwbvh8ShadePipelines;
+  private ensureCwbvh8ShadeVariant(physical: boolean,resolvedDynamicLocal=false,brickFeedback=false): void {
+    const key = `cwbvh8-shade:${physical ? "phys" : "auth"}:${resolvedDynamicLocal}:${brickFeedback}`;
+    const pipelines=brickFeedback?(resolvedDynamicLocal?this.cwbvh8BrickResolvedShadePipelines:this.cwbvh8BrickShadePipelines):(resolvedDynamicLocal?this.cwbvh8ResolvedDynamicShadePipelines:this.cwbvh8ShadePipelines);
     if (this.stopped || pipelines.has(physical) || this.pendingVariants.has(key)) {
       return;
     }
     this.pendingVariants.add(key);
-    const job = compileCwbvh8ShadePipeline(this.device, physical, PipelineCompilationPriority.Normal,resolvedDynamicLocal)
+    const job = compileCwbvh8ShadePipeline(this.device,physical,PipelineCompilationPriority.Normal,resolvedDynamicLocal,brickFeedback)
       .then((compiled) => {
         if (this.stopped) return;
         pipelines.set(physical, compiled);
@@ -895,7 +1024,7 @@ export class GiScreenProbes {
   }
 
   get byteLength(): number {
-    let total = this.dummyNoise.size + this.physDynamicMask.size + (this.noiseBuffer?.size ?? 0);
+    let total = this.dummyNoise.size + this.physDynamicMask.size + (this.noiseBuffer?.size ?? 0) + (this.brickWinner?.buffer.size ?? 0);
     for (const view of this.views.values()) {
       total += view.bytes;
     }
@@ -950,7 +1079,7 @@ export class GiScreenProbes {
       sortedMissQueue: state.sortedMissQueue,
       cwbvhHits: state.cwbvhHits,
       receiverDenseAdmission:state.receiverDenseAdmission,receiverFineCapacity:state.receiverFineCapacity,
-      receiverAllocatedBytes:2*(state.outSh0[0].width*state.outSh0[0].height*16+state.outSh1[0].width*state.outSh1[0].height*16+state.outMeta[0].width*state.outMeta[0].height*8),
+      receiverAllocatedBytes:state.receiverCounter.size+2*(state.outSh0[0].width*state.outSh0[0].height*16+state.outSh1[0].width*state.outSh1[0].height*16+state.outMeta[0].width*state.outMeta[0].height*8),
       counters: state.counters,
       octHistory: state.octHistory,
       probeSh0: state.probeSh0,
@@ -1135,12 +1264,12 @@ export class GiScreenProbes {
     // A known fixed parent history and actual admitted fine records share the
     // original performance memory ceiling. Reserve exact 40B packets and a
     // compact directory. Admission beyond this capacity takes current-only spill.
-    const receiverCounter=makeBuf("GI/receiver sparse demand",16,rw);
     let hi=pxGrid.count,lo=0;
     const budget=profile==="performance"?36*1024*1024:Number.MAX_SAFE_INTEGER;
     const denseBytes=pxGrid.count*80;
     const globalBudget=captureAmortizationOff("revert.gi-receiver-budget")?null:this.receiverBudget?.()??null;
-    const dense=giReceiverDenseAdmission(bytes,denseBytes,budget,globalBudget);
+    const dense=giReceiverDenseAdmission(bytes+16,denseBytes,budget,globalBudget);
+    const receiverCounter=makeBuf("GI/receiver sparse demand",dense?16:giReceiverScheduleBytes(pxGrid.width,pxGrid.height),rw);
     if(!dense)while(lo<hi){const m=Math.ceil((lo+hi)/2);if(bytes+giReceiverAtlasLayout(width,height,m).bytes<=budget)lo=m;else hi=m-1;}
     const atlas=giReceiverAtlasLayout(width,height,lo);
     const receiverDenseAdmission=Object.freeze({dense,localBudget:budget,denseBytes,global:globalBudget});
@@ -1201,7 +1330,7 @@ export class GiScreenProbes {
       rayDirs,
       rayQueue,
       sortedMissQueue,
-      cwbvhHits,
+      cwbvhHits,sourcePrimaryScratch:null,brickProbeScratch:null,
       counters,
       indirectArgs,
       paramsUniform,
@@ -1459,6 +1588,102 @@ export class GiScreenProbes {
     state.cachedTransportOwner = transportOwner;
   }
 
+  private destroySourcePrimaryScratch(scratch:NonNullable<ScreenProbeViewResources["sourcePrimaryScratch"]>):void{
+    scratch.rays.destroy();scratch.facts.destroy();for(const handle of scratch.handles)this.accounting?.destroyed(handle);
+  }
+  private retireSourcePrimaryScratch(command:GPUCommandContext,state:ScreenProbeViewResources):void{
+    const scratch=state.sourcePrimaryScratch;if(!scratch)return;
+    state.sourcePrimaryScratch=null;state.bytes-=scratch.bytes;
+    for(const h of scratch.handles)this.accounting?.setRetired(h,true);
+    const free=(fence:Promise<void>)=>{void fence.catch(()=>undefined).then(()=>this.destroySourcePrimaryScratch(scratch));};
+    command.observeSubmission({submitted:free,aborted:()=>free(this.device.queue.onSubmittedWorkDone()),failed:()=>free(this.device.queue.onSubmittedWorkDone())});
+  }
+  private ensureSourcePrimaryScratch(
+    state: ScreenProbeViewResources
+  ): ScreenProbeViewResources["sourcePrimaryScratch"] {
+    if (state.sourcePrimaryScratch) {
+      return state.sourcePrimaryScratch;
+    }
+    const layout = giCompactFactArenaLayout(
+      state.maxRays,
+      this.device.limits.minStorageBufferOffsetAlignment
+    );
+    const rayBytes = state.maxRays * GI_SCENE_RAY_BYTES;
+    const bytes = rayBytes + layout.bytes;
+    if (!this.canAdmitScratchBytes(bytes, Math.max(rayBytes, layout.bytes))) {
+      return null;
+    }
+    const handles: ResourceHandle[] = [];
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const make = (label: string, size: number) => {
+      const buf = this.device.createBuffer({ label, size, usage });
+      if (this.accounting) {
+        handles.push(
+          this.accounting.created(
+            { kind: "buffer", category: "resident", owner: "GI/screen probes", label, bytes: size },
+            buf
+          )
+        );
+      }
+      return buf;
+    };
+    const rays = make("GI/screen canonical original rays", rayBytes);
+    const facts = make("GI/screen canonical original facts", layout.bytes);
+    this.device.queue.writeBuffer(
+      facts,
+      layout.footerOffset,
+      new Uint32Array(giCompactFactArenaFooter(layout))
+    );
+    const scratch = { rays, facts, bytes, handles };
+    state.sourcePrimaryScratch = scratch;
+    state.bytes += bytes;
+    return scratch;
+  }
+
+  private destroyBrickProbeScratch(s:NonNullable<ScreenProbeViewResources["brickProbeScratch"]>):void{
+    s.packets.destroy();for(const h of s.handles)this.accounting?.destroyed(h);
+  }
+  private retireBrickProbeScratch(command:GPUCommandContext,state:ScreenProbeViewResources):void{
+    const s=state.brickProbeScratch;if(!s)return;state.brickProbeScratch=null;state.bytes-=s.bytes;
+    for(const h of s.handles)this.accounting?.setRetired(h,true);
+    const free=(fence:Promise<void>)=>{void fence.catch(()=>undefined).then(()=>this.destroyBrickProbeScratch(s));};
+    command.observeSubmission({submitted:free,aborted:()=>free(this.device.queue.onSubmittedWorkDone()),failed:()=>free(this.device.queue.onSubmittedWorkDone())});
+  }
+  private ensureBrickProbeScratch(
+    state: ScreenProbeViewResources
+  ): ScreenProbeViewResources["brickProbeScratch"] {
+    if (state.brickProbeScratch) {
+      return state.brickProbeScratch;
+    }
+    const packetBytes = state.gridW * state.gridH * 80;
+    const bytes = packetBytes;
+    if (!this.canAdmitScratchBytes(bytes, packetBytes)) {
+      return null;
+    }
+    const handles: ResourceHandle[] = [];
+    const make = (name: string, size: number) => {
+      const b = this.device.createBuffer({
+        label: name,
+        size,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      });
+      if (this.accounting) {
+        handles.push(
+          this.accounting.created(
+            { kind: "buffer", category: "resident", owner: "GI/screen probes", label: name, bytes: size },
+            b
+          )
+        );
+      }
+      return b;
+    };
+    const packets = make("GI current independent probe edge packets", packetBytes);
+    const s = { packets, bytes, handles };
+    state.brickProbeScratch = s;
+    state.bytes += bytes;
+    return s;
+  }
+
   private destroyViewResources(state: ScreenProbeViewResources): void {
     state.octHistory[0].destroy();
     state.octHistory[1].destroy();
@@ -1493,6 +1718,8 @@ export class GiScreenProbes {
     state.rayQueue.destroy();
     state.sortedMissQueue.destroy();
     state.cwbvhHits.destroy();
+    if(state.sourcePrimaryScratch)this.destroySourcePrimaryScratch(state.sourcePrimaryScratch);
+    if(state.brickProbeScratch)this.destroyBrickProbeScratch(state.brickProbeScratch);
     state.counters.destroy();
     state.indirectArgs.destroy();
     state.paramsUniform.destroy();
@@ -1615,11 +1842,8 @@ export class GiScreenProbes {
     u32[12] = state.gridW;
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;
-    const allowCwbvh8 =
-      input.preferCwbvh8 !== false &&
-      input.query != null &&
-      input.query.shadowInlineReady &&
-      !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
+    const wantsCwbvh8=input.preferCwbvh8!==false&&!captureAmortizationOff("revert.m3-gi-cwbvh8");
+    const allowCwbvh8 = wantsCwbvh8 && input.query != null && input.query.shadowInlineReady &&
       (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
     const withWpo=input.query?.hasWindGeometry===true;
     const partial=input.query?.hasMissingSubtrees===true;
@@ -1635,10 +1859,36 @@ export class GiScreenProbes {
       allowCwbvh8 &&
       cwbvhPipe !== null &&
       cwbvhShadePipe !== null;
-    if ((withWpo||partial)&&!cwbvh8Active)return false;
-    if (!cwbvh8Active && this.sdfWorldTracePipeline === null) {
+    if ((wantsCwbvh8||withWpo||partial)&&!cwbvh8Active)return false;
+    if (!wantsCwbvh8 && this.sdfWorldTracePipeline === null) {
       this.ensureSdfWorldTrace();
     }
+    // The current low-frequency field and independent screen injection are
+    // a single candidate-only owner, not a second default renderer.
+    const sceneCandidate=captureSceneFieldCandidate();
+    const currentField=sceneCandidate?input.surfaceCache.currentLowFrequencyField(command):null;
+    if(sceneCandidate&&cwbvh8Active){
+      this.ensureBrickProbeFeedback(physical,state.octSize);
+      this.ensureCwbvh8ShadeVariant(physical,false,true);
+    }
+    const brickGather=this.brickProbeFeedbackPipelines.get(physical+"/"+state.octSize)??null;
+    const brickShade=this.cwbvh8BrickShadePipelines.get(physical)??null;
+    const brickApply=this.brickProbeApplyPipeline;
+    const brickPotential=sceneCandidate&&input.surfaceCache.currentBrickProducerReady(command)&&cwbvh8Active&&currentField!==null&&input.query!==null&&input.query!==undefined&&input.instanceId!==undefined&&brickGather!==null&&brickShade!==null&&brickApply!==null;
+    const brickWins=brickPotential?this.currentSceneFieldWinnerScratch(command):null;
+    const brickScratch=brickWins?this.ensureBrickProbeScratch(state):null;
+    const brickFeedback=brickPotential&&brickScratch!==null&&brickWins!==null;
+    if(!sceneCandidate&&state.brickProbeScratch)this.retireBrickProbeScratch(command,state);
+    if(brickFeedback)command.clearBuffer(brickWins!);
+    const mediumPhysical=input.sourceFog?.enabled===true?(input.sourceMediumPhysical??null):input.physical;
+    const broadMode:"none"|"air"|"fog"|null=input.sourceFog?.enabled===true?(mediumPhysical?"fog":null):(input.physical?"air":"none");
+    const broadRequested=captureAmortizationOff("candidate.transport-screen-broad-sdf")&&(input.query?.hasWindGeometry!==true||(input.sourceWindDisplacement!==undefined&&Number.isFinite(input.sourceWindDisplacement)&&input.sourceWindDisplacement>=0&&input.sourceWindDisplacement<=16))&&currentField!==null&&cwbvh8Active&&input.worldSdf.qualifiedTraceReady(command,currentField.lease)&&input.broadUncertainRisk?.commandId===command.id&&input.broadUncertainRisk.lease===currentField.lease&&broadMode!==null;
+    if(broadRequested)this.ensureBroadWorld(broadMode!,brickFeedback);
+    const broad=broadRequested?this.broadWorldPipelines.get(broadMode!+"/"+brickFeedback)??null:null;
+    const wind=input.query?.hasWindGeometry===true?input.sourceWindDisplacement:0;
+    const windReady=wind!==undefined&&Number.isFinite(wind)&&wind>=0&&wind<=16;
+    if(broad&&broadMode&&windReady&&input.instanceId&&input.gbufRt2&&input.query)this.ensureCurrentScreen(broadMode);
+    const currentScreen=broad&&broadMode&&windReady&&input.instanceId&&input.gbufRt2&&input.query?this.currentScreenPipes.get(broadMode)??null:null;
     // bit 4: GI screen hits keep only the view-independent part of prev-lit (M1 2026-12-11; revert.gi-screen-diffuse).
     // bit 8: the two biased probe spike clamps (static temporal cap, brightest-tap rejection); revert.gi-probe-clamps.
     // bit 16: bounded 25–38 real-frame octahedral temporal time constant; revert.gi-probe-lag.
@@ -1650,7 +1900,7 @@ export class GiScreenProbes {
     // bit 4096: revert M3 real dynamic surface shading (restores legacy amb.diffuse * 0.35 fake fill).
     // bit 8192: revert M3 GI Roofline split/slimming.
     // bit 16384: flush EnvDirect temporal history on frame 0 (sky/sun/cloud/weather change -> 0-frame lag).
-    const balancedCurrent=octPipes.balancedCurrent&&state.spp===8&&cwbvh8Active&&!withWpo&&!partial&&input.opticalBroadphase?.active!==true&&exactPriorView&&responseCode===0&&
+    const balancedCurrent=!brickFeedback&&octPipes.balancedCurrent&&state.spp===8&&cwbvh8Active&&!withWpo&&!partial&&input.opticalBroadphase?.active!==true&&exactPriorView&&responseCode===0&&
       input.surfaceCache.currentTransportDirtyCount===0&&!input.resetEnvHistory&&
       !captureAmortizationOff("revert.gi-balanced-current-moments");
     u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0) |
@@ -1665,7 +1915,7 @@ export class GiScreenProbes {
       (captureAmortizationOff("revert.m3-gi-dynamic-shading") ? 4096 : 0) |
       (captureAmortizationOff("revert.m3-gi-roofline-split") ? 8192 : 0) |
       (input.resetEnvHistory ? 16384 : 0) |
-      (captureAmortizationOff("revert.gi-complete-probe-spatial-support") ? 2097152 : 0) | (balancedCurrent?4194304:0);
+      (captureAmortizationOff("revert.gi-complete-probe-spatial-support") ? 2097152 : 0) | (balancedCurrent?4194304:0)|(brickFeedback?8388608:0)|(brickFeedback&&input.sourceFog?.enabled!==true?16777216:0)|(currentScreen?33554432:0)|(sceneCandidate&&input.sourceFog?.enabled===true&&!currentScreen?67108864:0);
     const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
@@ -1699,6 +1949,7 @@ export class GiScreenProbes {
         }
       }
     }
+    f32[115]=windReady?wind!:0; // unused opticalBounds[15].w, actual current source displacement
     this.device.queue.writeBuffer(state.paramsUniform, 0, this.paramsData);
 
     // Upload edge-stabilize uniform parameters up front so all dispatches coalesce into 1 compute pass.
@@ -1853,6 +2104,46 @@ export class GiScreenProbes {
           ],
         })
       : null;
+    // Screen hits occupy the opposite end of rayQueue; the compact fallback
+    // consumes only the original miss prefix, so neither queue can overlap.
+    const worldMissQueue=broad?state.rayQueue:state.sortedMissQueue;
+    const broadG0=broad?this.bindGroups.create(this.device,{layout:broad.trace.getBindGroupLayout(0),entries:[
+      {binding:0,resource:{buffer:traceRes.fineTable}},{binding:1,resource:{buffer:traceRes.coarseTable}},
+      {binding:2,resource:traceRes.fineAtlasView},{binding:3,resource:traceRes.coarseAtlasView},
+      {binding:4,resource:{buffer:traceRes.window}},{binding:7,resource:traceRes.linearSampler},{binding:8,resource:{buffer:traceRes.sdfBlob}}
+    ]}):null;
+    const broadG1=broad?this.bindGroups.create(this.device,{layout:broad.trace.getBindGroupLayout(1),entries:[{binding:0,resource:{buffer:currentField!.geometry}},{binding:1,resource:{buffer:input.broadUncertainRisk!.buffer,size:input.broadUncertainRisk!.size}}]}):null;
+    const broadG2=broad?this.bindGroups.create(this.device,{layout:broad.trace.getBindGroupLayout(2),entries:[
+      {binding:0,resource:{buffer:state.sortedMissQueue}},{binding:1,resource:{buffer:state.counters}},
+      {binding:2,resource:{buffer:state.rayQueue}},{binding:3,resource:{buffer:state.raySamples}},
+      {binding:4,resource:{buffer:state.paramsUniform}},...(brickFeedback?[
+        {binding:5,resource:{buffer:state.rayDirs}},{binding:6,resource:{buffer:brickScratch!.packets}}
+      ]:[])
+    ]}):null;
+    const broadG3=broad&&mediumPhysical&&broadMode!=="none"?this.bindGroups.create(this.device,{layout:broad.trace.getBindGroupLayout(3),entries:[
+      ...(broadMode==="fog"?[{binding:0,resource:{buffer:input.sourceFog!.parametersBuffer}}]:[]),
+      {binding:1,resource:{buffer:mediumPhysical.parameters}},{binding:2,resource:mediumPhysical.luts.views.transmittance},
+      {binding:3,resource:mediumPhysical.luts.views.irradiance},{binding:4,resource:mediumPhysical.luts.views.multiScattering},
+      {binding:5,resource:mediumPhysical.luts.sampler}
+    ]}):null;
+    const broadFinalize=broad?this.bindGroups.create(this.device,{layout:broad.finalize.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:state.counters}},{binding:1,resource:{buffer:state.indirectArgs}}]}):null;
+    const cs0=currentScreen?this.bindGroups.create(this.device,{layout:currentScreen.resolve.getBindGroupLayout(0),entries:[
+      {binding:0,resource:{buffer:state.rayQueue}},{binding:1,resource:{buffer:state.sortedMissQueue}},{binding:2,resource:{buffer:state.counters}},
+      {binding:3,resource:{buffer:state.raySamples}},{binding:4,resource:{buffer:state.paramsUniform}},{binding:5,resource:{buffer:state.probeGeometry}},
+      {binding:6,resource:instanceIdView},{binding:7,resource:gbufRt2View},{binding:8,resource:{buffer:input.query!.physicalOrdinalBuffer}},
+      {binding:9,resource:{buffer:input.query!.instanceSource.sourceSnapshot}},{binding:10,resource:{buffer:state.rayDirs}}
+    ]}):null;
+    const cs1=currentScreen?this.bindGroups.create(this.device,{layout:currentScreen.resolve.getBindGroupLayout(1),entries:[
+      {binding:0,resource:{buffer:currentField!.geometry}},{binding:1,resource:{buffer:input.broadUncertainRisk!.buffer,size:input.broadUncertainRisk!.size}}
+    ]}):null;
+    const cs3=currentScreen&&mediumPhysical&&broadMode!=="none"?this.bindGroups.create(this.device,{layout:currentScreen.resolve.getBindGroupLayout(2),entries:[
+      ...(broadMode==="fog"?[{binding:0,resource:{buffer:input.sourceFog!.parametersBuffer}}]:[]),
+      {binding:1,resource:{buffer:mediumPhysical.parameters}},{binding:2,resource:mediumPhysical.luts.views.transmittance},
+      {binding:3,resource:mediumPhysical.luts.views.irradiance},{binding:4,resource:mediumPhysical.luts.views.multiScattering},{binding:5,resource:mediumPhysical.luts.sampler}
+    ]}):null;
+    const csMerge=currentScreen?this.bindGroups.create(this.device,{layout:currentScreen.merge.getBindGroupLayout(0),entries:[
+      {binding:0,resource:{buffer:state.counters}},{binding:1,resource:{buffer:state.indirectArgs}}
+    ]}):null;
     const sdfWorldPipe = this.sdfWorldTracePipeline;
     const worldTraceG0 =
       !cwbvh8Active && sdfWorldPipe !== null
@@ -1893,19 +2184,32 @@ export class GiScreenProbes {
             label: "GI/screen world trace io g2",
             layout: sdfWorldPipe.getBindGroupLayout(2),
             entries: [
-              { binding: 0, resource: { buffer: state.sortedMissQueue } },
+              { binding: 0, resource: { buffer: worldMissQueue } },
               { binding: 1, resource: { buffer: state.counters } },
               { binding: 2, resource: { buffer: state.raySamples } },
               { binding: 3, resource: { buffer: state.paramsUniform } },
             ],
           })
         : null;
+    // Same actual GI owner: a current low-frequency field may answer a true
+    // ordinary hit before the follow-up geometry/lighting work, not before
+    // the canonical visibility query. Missing/cold field retains the exact route.
+    const sourceEligible=(input.sourceExact!==undefined||currentField!==null)&&input.sourcePrimaryEligible===true&&cwbvh8Active&&this.receiverBudget?.()?.underPressure!==true;
+    const fieldPrimary=sourceEligible&&currentField!==null&&!physical&&input.sourceFog?.enabled!==true?giSourcePrimaryReady(this.device,command,input.query!,"screen",true):null;
+    const sourcePrimary=fieldPrimary??(sourceEligible&&input.sourceExact?giSourcePrimaryReady(this.device,command,input.query!,"screen"):null);
+    const sourceScratch=sourcePrimary?this.ensureSourcePrimaryScratch(state):null;
+    if(!sourcePrimary&&state.sourcePrimaryScratch)this.retireSourcePrimaryScratch(command,state);
+    const sourcePrimaryCore=sourcePrimary&&sourceScratch?input.query!.encodeInlineCore8ShadowGroup(command,sourcePrimary.core,{smoothNormals:false}):null;
+    const sourcePrimaryG0=sourcePrimary&&sourcePrimaryCore&&sourceScratch?this.bindGroups.create(this.device,{layout:sourcePrimary.g0,entries:[
+      {binding:0,resource:{buffer:worldMissQueue}},{binding:1,resource:{buffer:state.counters}},{binding:2,resource:{buffer:state.cwbvhHits}},
+      {binding:3,resource:{buffer:cacheRes.dynamicMask}},{binding:4,resource:{buffer:cacheRes.worldUniform}},{binding:5,resource:{buffer:sourceScratch.facts}},...(sourcePrimary.currentField&&currentField?[{binding:6,resource:{buffer:currentField.geometry}}]:[])
+    ]}):null;
     const worldTraceCwbvhG0 = cwbvh8Active
       ? this.bindGroups.create(this.device, {
           label: "GI/screen world trace CWBVH-8 g0",
           layout: cwbvhPipe!.g0Layout,
           entries: [
-            { binding: 0, resource: { buffer: state.sortedMissQueue } },
+            { binding: 0, resource: { buffer: worldMissQueue } },
             { binding: 1, resource: { buffer: state.counters } },
             { binding: 2, resource: { buffer: state.cwbvhHits } },
             { binding: 3, resource: { buffer: cacheRes.dynamicMask } },
@@ -1927,23 +2231,25 @@ export class GiScreenProbes {
     if(cwbvh8Active&&input.query!.hasAlphaTestedGeometry&&alphaPlan===null)return false;
     if(alphaPlan!==null)alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
     const wantsDynamicLocal=cwbvh8Active&&input.surfaceCache.hasDynamicLocalDemand(input.lightGrid);
-    const resolvedDynamicShade=wantsDynamicLocal?this.cwbvh8ResolvedDynamicShadePipelines.get(physical)??null:null;
-    if(wantsDynamicLocal&&resolvedDynamicShade===null)this.ensureCwbvh8ShadeVariant(physical,true);
+    const resolvedShadeMap=brickFeedback?this.cwbvh8BrickResolvedShadePipelines:this.cwbvh8ResolvedDynamicShadePipelines;
+    const resolvedDynamicShade=wantsDynamicLocal?resolvedShadeMap.get(physical)??null:null;
+    if(wantsDynamicLocal&&resolvedDynamicShade===null)this.ensureCwbvh8ShadeVariant(physical,true,brickFeedback);
     const dynamicLocalPlan=resolvedDynamicShade&&input.query&&input.lightGrid?input.surfaceCache.prepareDynamicLocal(command,{
-      domain:"screen",query:input.query,primary:state.sortedMissQueue,hits:state.cwbvhHits,counts:state.counters,
+      domain:"screen",query:input.query,primary:worldMissQueue,hits:state.cwbvhHits,counts:state.counters,
       lightGrid:input.lightGrid,dispatch:state.indirectArgs,dispatchOffset:0,capacity:state.maxRays}):null;
-    const shadePipe = cwbvh8Active ? (dynamicLocalPlan&&resolvedDynamicShade?resolvedDynamicShade:cwbvhShadePipe) : null;
+    const shadePipe=cwbvh8Active?(dynamicLocalPlan&&resolvedDynamicShade?resolvedDynamicShade:brickFeedback?brickShade:cwbvhShadePipe):null;
     const worldShadeCwbvhG0 = shadePipe !== null
       ? this.bindGroups.create(this.device, {
           label: "GI/screen world shade CWBVH-8 io g0",
           layout: shadePipe.getBindGroupLayout(0),
           entries: [
-            { binding: 0, resource: { buffer: state.sortedMissQueue } },
+            { binding: 0, resource: { buffer: worldMissQueue } },
             { binding: 1, resource: { buffer: state.counters } },
             { binding: 2, resource: { buffer: state.raySamples } },
             { binding: 3, resource: { buffer: state.paramsUniform } },
             { binding: 4, resource: { buffer: state.cwbvhHits } },
             ...(dynamicLocalPlan?[{binding:5,resource:{buffer:dynamicLocalPlan.results}}]:[]),
+            ...(brickFeedback?[{binding:6,resource:{buffer:state.rayDirs}},{binding:7,resource:{buffer:brickScratch!.packets}}]:[]),
           ],
         })
       : null;
@@ -2196,6 +2502,25 @@ export class GiScreenProbes {
     pass.setBindGroup(0, state.sortMissesG0!);
     pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
 
+    // Current known-screen Lo consumes real source facts before world tracing.
+    // Its rejected lanes append after the sorted original misses in the
+    // other buffer, never overwriting the unread two-ended input queue.
+    if(currentScreen&&cs0&&cs1&&csMerge){
+      pass.setPipeline(currentScreen.resolve);pass.setBindGroup(0,cs0);pass.setBindGroup(1,cs1);
+      if(cs3)pass.setBindGroup(2,cs3);
+      pass.dispatchWorkgroupsIndirect(state.indirectArgs,16);
+      pass.setPipeline(currentScreen.merge);pass.setBindGroup(0,csMerge);pass.dispatchWorkgroups(1);
+    }
+    // Normal broad production first, before any canonical geometry/Native
+    // material or secondary transport. Only actual unresolved lanes enter
+    // the original exact route, including when a coarse ray escapes.
+    if(broad&&broadG0&&broadG1&&broadG2&&broadFinalize){
+      pass.setPipeline(broad.trace);pass.setBindGroup(0,broadG0);pass.setBindGroup(1,broadG1);pass.setBindGroup(2,broadG2);
+      if(broadG3)pass.setBindGroup(3,broadG3);
+      pass.dispatchWorkgroupsIndirect(state.indirectArgs,0);
+      pass.setPipeline(broad.finalize);pass.setBindGroup(0,broadFinalize);pass.dispatchWorkgroups(1);
+    }
+
     // 4. Indirect World Trace + Surface Cache Lookup:
     //    - Primary (M3): Merged-CWBVH-8 exact-triangle trace + lean zero-SDF shade pass (cm-scale bias, real dynamic shading).
     //    - Fallback (revert.m3-gi-cwbvh8 or no CWBVH-8): legacy HW-SDF cone trace + shade pass.
@@ -2208,7 +2533,13 @@ export class GiScreenProbes {
       worldShadeCwbvhG1 !== null &&
       worldShadeCwbvhG2 !== null
     ) {
-      if(alphaPlan!==null)alphaPlan.encode(pass,worldTraceCwbvhG0);
+      if(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch){
+        pass.end();
+        encodeGiSourcePrimary(command,input.query!,sourcePrimary,worldMissQueue,state.counters,sourceScratch.rays,sourceScratch.facts,state.maxRays,state.indirectArgs);
+        pass=command.beginComputePass({label:"GI/Screen canonical exact follow-up"},241);
+        pass.setPipeline(sourcePrimary.follow);pass.setBindGroup(0,sourcePrimaryG0);pass.setBindGroup(1,sourcePrimaryCore);
+        pass.dispatchWorkgroupsIndirect(state.indirectArgs,0);
+      }else if(alphaPlan!==null)alphaPlan.encode(pass,worldTraceCwbvhG0);
       else {
         pass.setPipeline(cwbvhPipe!.tracePipeline);
         pass.setBindGroup(0, worldTraceCwbvhG0);
@@ -2219,7 +2550,8 @@ export class GiScreenProbes {
       let exactAdmitted=true;
       if(input.sourceExact){
         pass.end();
-        exactAdmitted=input.sourceExact({domain:"screen",rays:state.sortedMissQueue,hits:state.cwbvhHits,counts:state.counters,dispatch:state.indirectArgs,capacity:state.sortedMissQueue.size/GI_SCREEN_PROBE_QUEUE_ITEM_BYTES});
+        exactAdmitted=input.sourceExact({domain:"screen",rays:worldMissQueue,hits:state.cwbvhHits,counts:state.counters,dispatch:state.indirectArgs,capacity:worldMissQueue.size/GI_SCREEN_PROBE_QUEUE_ITEM_BYTES,...(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?{primaryFacts:sourceScratch.facts,primaryRays:sourceScratch.rays}:{})});
+        input.flushWorldSource?.();
         pass=command.beginComputePass({label:"GI/ScreenProbes source resolve"},241);
       }
       if(exactAdmitted){
@@ -2231,7 +2563,7 @@ export class GiScreenProbes {
       pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
       }
     } else if (
-      !input.sourceExact && sdfWorldPipe !== null &&
+      !wantsCwbvh8 && !input.sourceExact && sdfWorldPipe !== null &&
       worldTraceG0 !== null &&
       worldTraceG1 !== null &&
       worldTraceG2 !== null
@@ -2243,11 +2575,41 @@ export class GiScreenProbes {
       pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
     }
 
+    // If no compatible screen primary route existed, the world-only exact
+    // product is still owed before any screen radiance resolve. Never consume
+    // the prior world field merely because this batch was unavailable.
+    if(input.pendingWorldSource?.()){
+      pass.end();input.flushWorldSource?.();pass=command.beginComputePass({label:"GI/ScreenProbes world source ready"},241);
+    }
     // 5. Indirect Screen-Hit Resolve (shared prev_lit_hdr_half + far LOD 3/4 inject)
-    pass.setPipeline(pipes.screenResolve);
-    pass.setBindGroup(0, screenResolveG0);
-    pass.setBindGroup(1, screenResolveG1);
-    pass.dispatchWorkgroupsIndirect(state.indirectArgs, 16);
+    if(!currentScreen){
+      pass.setPipeline(pipes.screenResolve);
+      pass.setBindGroup(0, screenResolveG0);
+      pass.setBindGroup(1, screenResolveG1);
+      pass.dispatchWorkgroupsIndirect(state.indirectArgs, 16);
+    }
+
+    if(brickFeedback&&brickGather&&brickApply&&brickScratch&&brickWins&&input.query&&currentField){
+      // Before any display history, inject the actual independently generated
+      // ray's source-qualified incoming energy and directional moment.
+      const g0=this.bindGroups.create(this.device,{layout:brickGather.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:state.paramsUniform}},{binding:1,resource:{buffer:state.probeGeometry}},
+        {binding:2,resource:{buffer:state.raySamples}},{binding:3,resource:{buffer:state.rayDirs}},
+        {binding:4,resource:instanceIdView},{binding:5,resource:{buffer:input.query.physicalOrdinalBuffer}},
+        {binding:6,resource:{buffer:input.query.instanceSource.sourceSnapshot}},{binding:7,resource:{buffer:currentField.geometry}},
+        {binding:8,resource:{buffer:brickScratch.packets}},{binding:9,resource:{buffer:brickWins}}
+      ]});
+      const a0=this.bindGroups.create(this.device,{layout:brickApply.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:brickScratch.packets}},{binding:1,resource:{buffer:brickWins}}
+      ]});
+      const a1=this.bindGroups.create(this.device,{layout:brickApply.getBindGroupLayout(1),entries:[
+        {binding:1,resource:{buffer:cacheRes.life}},{binding:2,resource:{buffer:cacheRes.geometry}},
+        {binding:3,resource:{buffer:cacheRes.material}},{binding:6,resource:{buffer:cacheRes.worldUniform}}
+      ]});
+      const groups=Math.ceil(state.gridW*state.gridH/64);
+      pass.setPipeline(brickGather);pass.setBindGroup(0,g0);pass.dispatchWorkgroups(groups);
+      pass.setPipeline(brickApply);pass.setBindGroup(0,a0);pass.setBindGroup(1,a1);pass.dispatchWorkgroups(groups);
+    }
 
     const octProbesPerWg = giScreenProbeOctProbesPerWg(state.octSize);
     const octDispatchX = Math.ceil(state.gridW / octProbesPerWg);
@@ -2272,7 +2634,7 @@ export class GiScreenProbes {
     pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
     // 7B. Dedicated 1-thread-per-probe SHaRC World Surface Cache feedback (8,160 threads vs 522,240 threads)
-    if (!resetHistory) {
+    if (!resetHistory&&!sceneCandidate) {
       pass.setPipeline(pipes.probeWorldFeedback);
       pass.setBindGroup(0, state.probeWorldFeedbackG0![cur]);
       pass.setBindGroup(1, probeWorldFeedbackG1);
@@ -2317,6 +2679,13 @@ export class GiScreenProbes {
     pass.dispatchWorkgroups(gx, gy);
 
     // 10. 1-Pass 16x16 (14x14 interior, 10.2 KiB LDS) Edge Stabilizer -> Anchor A6 ping-pong output
+    if(!state.receiverDenseAdmission.dense&&(pu32[15]&16)===0){
+      const scheduleG0=this.bindGroups.create(this.device,{label:"GI/receiver exact demand reservation",layout:pipes.receiverSchedule.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:state.pixelParamsUniform}},
+        {binding:1,resource:{buffer:state.receiverCounter}},
+      ]});
+      pass.setPipeline(pipes.receiverSchedule);pass.setBindGroup(0,scheduleG0);pass.dispatchWorkgroups(1);
+    }
     pass.setPipeline(pipes.edgeStabilize);
     pass.setBindGroup(0, edgeG0);
     pass.setBindGroup(1, edgeG1);
@@ -2395,6 +2764,7 @@ export class GiScreenProbes {
       this.destroyViewResources(state);
     }
     this.views.clear();
+    if(this.brickWinner){this.brickWinner.buffer.destroy();if(this.brickWinner.handle)this.accounting?.destroyed(this.brickWinner.handle);this.brickWinner=null;}
     this.bindGroups.clear();
     this.dummyNoise.destroy();
     this.physDynamicMask.destroy();

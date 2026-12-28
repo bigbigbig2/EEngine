@@ -1,3 +1,4 @@
+import {giBroadUncertainRiskWgsl} from "../gi/gi_broad_uncertain_risk.js";
 import { giMissingLeafFeedbackWgsl } from "../gi/gi_missing_leaf_feedback.js";
 /**
  * Card H2 (V2-H2-Ultra Pillar 1): 3-Stage Hybrid Sun Shadow + Posterior-Variance Elliptical SIGMA-Pyramid.
@@ -58,6 +59,14 @@ export const SUN_SHADOW_V2_MAX_MOVING_BOXES = 8;
 export const SUN_SHADOW_V2_PARAMS_BYTES =
   160 + SUN_SHADOW_V2_MAX_TRANS_BOXES * 32 + SUN_SHADOW_V2_MAX_MOVING_BOXES * 32;
 export const SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS = 4;
+// Two original compact lists followed, only for a transmissive source, by
+// tile-major u64 actual-transmission and cone-support masks. No pixel record,
+// global compaction or additional storage binding; both lists retain capacity.
+export const SUN_SHADOW_TYPED_LANE_WORDS_PER_TILE = 4;
+export function sunShadowActiveTileBytes(tiles:number,typedLanes:boolean):number {
+  if(!Number.isSafeInteger(tiles)||tiles<1) throw Error("invalid Sun tile capacity");
+  return (SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS+tiles*(2+(typedLanes?SUN_SHADOW_TYPED_LANE_WORDS_PER_TILE:0)))*4;
+}
 // 1.5 cm CWBVH-8 ray start (decoupled from Stage 1A 0-25 cm contact pre-march):
 // closes the [1.5 cm, 25 cm] corner light-leak gap without collapsing grass/slender-leg contact shadows.
 export const SUN_SHADOW_V2_DEFAULT_CWBVH_START_M = 0.015;
@@ -238,6 +247,8 @@ export interface SunShadowV2ParamsInput {
   readonly disableHardHistoryForAudit?: boolean;
   /** Actual device per-dimension indirect dispatch bound (diagnostic lower limit may be used). */
   readonly dispatchLimit?: number;
+  /** Same-command real scene risk publication; zero keeps strict reference. */
+  readonly primarySmrtLease?:number;
 }
 
 export function packSunShadowV2Params(
@@ -450,7 +461,7 @@ export function packSunShadowV2Params(
   const dispatchWord = movBoxesBase + SUN_SHADOW_V2_MAX_MOVING_BOXES * 8;
   u32[dispatchWord] = dispatchLimit >>> 0;
   u32[dispatchWord + 1] = input.alphaTilesPerBatch ?? 0;
-  u32[dispatchWord + 2] = 0;
+  u32[dispatchWord + 2] = input.primarySmrtLease??0;
   u32[dispatchWord + 3] = 0;
   return target;
 }
@@ -503,11 +514,18 @@ export function computeSunShadowHandoffWeightCpu(
   return t * t * (3 - 2 * t);
 }
 
-// The three mutually exclusive compact lists share one buffer with separate exact counts
-// (opaque, transmissive, SIGMA). SIGMA reuses the opaque payload only after Stage 2.
+// The three compact lists share one buffer with separate exact counts. Mixed tiles
+// may own both opaque and transmission lists, with disjoint pending lane masks.
+// SIGMA reuses the opaque payload only after Stage 2.
 // Indirect args are monotonic dimensions and are never themselves a request count.
 export const SUN_SHADOW_COMPACT_LIST_WGSL = /* wgsl */ `
 const SUN_ACTIVE_HEADER_WORDS: u32 = 4u;
+// Slice 0 bits 0..23 are existing visibility/certificate/halo metadata.
+// Bit24 independently receipts an opaque-list entry on mixed tiles.
+const SUN_TILE_OPAQUE_WORK:u32=0x01000000u;
+fn sun_typed_lane_offset(tile:u32,cap:u32,lane:u32,support:bool)->u32{
+  return SUN_ACTIVE_HEADER_WORDS+cap*2u+tile*4u+select(0u,2u,support)+(lane>>5u);
+}
 fn sun_compact_append(list: ptr<storage, array<atomic<u32>>, read_write>,
                       args: ptr<storage, array<atomic<u32>>, read_write>,
                       countWord: u32, argBase: u32, listBase: u32, capacity: u32,
@@ -652,7 +670,7 @@ fn sun_geometry_query_ray(position:vec3f,sun_face:vec3f,mapped_face:vec3f,cam_di
   let grazing=1.0-max(dot(sun_face,sun_dir),0.0);
   let curve=select(clamp((1.0-max(dot(sun_face,mapped_face),0.0))*20.0,0.0,1.0),1.0,revert||!hasRt2);
   let lift=max(0.0015,cam_dist*0.00025)+max(0.0095,cam_dist*0.00095)*grazing*grazing*curve;
-  return SunQueryRay(vec4f(position+sun_face*lift,p.range_params.x),vec4f(ray_dir,max(p.range_params.z,45.0)));
+  return SunQueryRay(vec4f(position+sun_face*lift,p.range_params.x),vec4f(ray_dir,select(max(p.range_params.z,45.0),3.402823466e38,p.dispatch_limits.z!=0u)));
 }
 
 fn sun_pack_raw(vis: f32, dist_m: f32, needs_cwbvh: bool) -> u32 {
@@ -846,7 +864,10 @@ export function sunShadowClassifyAndPreMarchWgsl(
   hasRt2 = true,
   needFarSmrt = true,
   certPixelAudit=false,
-  independentSource=false
+  independentSource=false,
+  typedLanes=false,
+  primarySmrt=false,
+  primaryReceiverDepth=false
 ): string {
   const isSmrt = mode === "smrt";
   const isPoint = mode === "point";
@@ -888,7 +909,7 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
 `;
 
   const hzbClassifyWgsl =
-    vsmActive && isSmrt
+    vsmActive && isSmrt && !primarySmrt
       ? /* wgsl */ `
   // R2.11: Certificate-driven selective sun shadow trace.
   // R2.10's verified 0-FP VSM PageHZB certificate (conservative floor/ceil 8x8 HZB + word-64 slot_minmax
@@ -1372,6 +1393,44 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
     }
   }
 `
+        : primarySmrt
+          ? /* wgsl */ `
+  // Ordinary opaque current shadow-map ray tracing. Exact risk uses the
+  // actual same sampled ray; no whole-cone certificate or distance halo.
+  // The procedural receiver and screen-contact caster are not part of
+  // the canonical world query. Preserve the current legacy depth/VSM
+  // estimate explicitly as provisional, not exact or native SMRT.
+  if !native_receiver||ground_contact {
+    needs_cwbvh=false;ground_provisional=true;
+    px_cert_state=SUN_CERT_UNKNOWN;px_cert_reasons|=SUN_CERT_REASON_THIN_CONTACT|SUN_CERT_REASON_UNKNOWN_MATERIAL;
+    atomicOr(&wg_tile_needs_cwbvh,32u);
+    if trans_hit_px{vsm_pending=true;}
+    else if backface_culled{vis=0.0;blocker_dist=.05;}
+    else if receives_shadow&&contact_vis>0.0{
+      let bn=sun_stbn_2d(pixel,sun_params.flags_frame.x);
+      let sample=vsm_sample_qualified_smrt(position,sun_bias_n,sun_dir,sun_concentric_disk(bn),sun_params.sun_dir_tan.w,bn.y);
+      vsm_pending=!sample.qualified;
+      if sample.qualified{vis=min(contact_vis,sample.visibility*term_fade);blocker_dist=select(contact_dist,min(contact_dist,sample.distance),sample.visibility<.999);}
+    }
+  }
+  else if backface_culled {vis=0.0;blocker_dist=.05;}
+  else if receives_shadow&&needs_cwbvh&&${hasRt2?"rt2_valid&&":""}!trans_hit_px&&!is_translucent&&!wpo_near&&contact_vis>=.999&&
+     (flags&SUN_FLAG_CERT_AUDIT_FORCE_TRACE)==0u&&
+     sun_params.dispatch_limits.z!=0u&&arrayLength(&vsm_cull_aux)>11u&&(vsm_cull_aux[11]&8u)!=0u{
+     if primary_risk_clear{
+       if primary_exit.t<=primary_ray.originNear.w{
+          vis=1.0;blocker_dist=SUN_NO_HIT_DIST;needs_cwbvh=false;primary_solved=true;
+       }else{
+         let footprint=max(cam_dist*sun_params.screen_params.z,1e-5);
+         let sample=vsm_sample_primary_smrt(primary_ray.originNear.xyz,primary_ray.directionFar.xyz,primary_ray.originNear.w,primary_exit.t,cam_dist,footprint,primary_stbn.y);
+         if sample.qualified{
+           vis=sample.visibility;blocker_dist=sample.distance;needs_cwbvh=false;primary_solved=true;
+         }
+       }
+     }
+  }
+  if primary_solved{atomicOr(&wg_tile_needs_cwbvh,16u);px_cert_state=SUN_CERT_UNKNOWN;px_cert_reasons|=SUN_CERT_REASON_BLOCKERS_AMBIGUOUS;}
+`
         : needFarSmrt
           ? /* wgsl */ `
   let need_vsm_now =
@@ -1413,11 +1472,13 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
   const normalDecodeWgsl = hasRt2
     ? /* wgsl */ `
       let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-      let rt2_valid = deferred_is_valid_pixel(rt2.y, shading_view.frame_index);
+      let rt2_valid = deferred_is_valid_pixel(rt2.y, shading_view.frame_index)&&native_receiver;
       let view_dir = native_safe_normal(cam_pos - position, vec3f(0.0, 1.0, 0.0));
       let receives_shadow = select(true, (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u, rt2_valid);
       let is_translucent = select(true, (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u, rt2_valid);
-      let geometry_normal = select(view_dir, deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu), rt2_valid);
+      let raw_geometry_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+      var geometry_normal=select(view_dir,raw_geometry_normal,rt2_valid);
+      ${primaryReceiverDepth?"if !native_receiver{geometry_normal=sun_reconstruct_normal_2tap(pixel,dims,position,cam_pos,contact_depth,settings.inverse_view_projection);}":""}
       let rt2_x_packed = rt2.x;
 `
     : /* wgsl */ `
@@ -1445,8 +1506,9 @@ ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
 ${SUN_SHADOW_V2_COMMON_WGSL}
 ${isSmrt ? SUN_SHADOW_COMPACT_LIST_WGSL : ""}
-${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
+${hasRt2&&!primaryReceiverDepth ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
 ${vsmDirectoryWgsl}
+${primarySmrt?giBroadUncertainRiskWgsl("sun_risk"):""}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
@@ -1456,6 +1518,8 @@ ${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
 ${vsmActive && isSmrt ? "@group(0) @binding(4) var<storage, read> vsm_cull_aux: array<u32>;" : ""}
 @group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
 ${isSmrt ? "@group(0) @binding(6) var<storage, read_write> active_tiles: array<atomic<u32>>;\n@group(0) @binding(7) var<storage, read_write> tile_indirect: array<atomic<u32>>;\n@group(0) @binding(9) var<storage, read_write> tile_flags: array<u32>;\n@group(0) @binding(10) var<storage, read_write> tile_evidence: array<SunShadowTileEvidence>;" : ""}
+${primarySmrt?"@group(0) @binding(13) var<storage,read> sun_risk:array<u32>;":""}
+${primaryReceiverDepth?"@group(0) @binding(14) var native_receiver_depth:texture_depth_2d;":""}
 ${certPixelAudit&&isSmrt?"@group(0) @binding(11) var<storage,read_write> trace_audit:array<atomic<u32>>;":""}
 ${isSmrt ? "" : "@group(0) @binding(8) var direct_out: texture_storage_2d<rgba8unorm, write>;"}
 
@@ -1465,6 +1529,7 @@ ${
   isSmrt
     ? `var<workgroup> wg_tile_needs_cwbvh: atomic<u32>;
 var<workgroup> wg_tile_vis_flags: atomic<u32>;
+${typedLanes?"var<workgroup> wg_sun_lane_masks:array<atomic<u32>,4>;":""}
 // Lock-free 64-thread vectorized tree reduction for TileEvidence (1.25 KiB LDS, 1 u32 + 1 vec4f min!).
 var<workgroup> wg_r_packed: array<u32, 64>;
 var<workgroup> wg_r_bounds: array<vec4f, 64>;`
@@ -1482,6 +1547,7 @@ fn main(
       ? `if (lid == 0u) {
     atomicStore(&wg_tile_needs_cwbvh, 0u);
     atomicStore(&wg_tile_vis_flags, 0u);
+    ${typedLanes?"for(var i=0u;i<4u;i++){atomicStore(&wg_sun_lane_masks[i],0u);}":""}
   }
   workgroupBarrier();
   var th_cert_packed = 0u;
@@ -1516,6 +1582,9 @@ fn main(
       let cam_pos = settings.camera_position_exposure.xyz;
       let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
       let cam_dist = length(position - cam_pos);
+      // Native and procedural depth share one jitter/projection. Only an
+      // actually different current depth is an unrepresented receiver.
+      let native_receiver=${primaryReceiverDepth?"textureLoad(native_receiver_depth,vec2i(pixel),0)==reverse_z":"true"};
       ${normalDecodeWgsl}
 
       let sun_face = select(geometry_normal, -geometry_normal, dot(geometry_normal, view_dir) < 0.0);
@@ -1535,10 +1604,12 @@ fn main(
       //   (jitter_contact_params.z) to bridge VSM texel bias.
       var contact_vis = 1.0;
       var contact_dist = SUN_NO_HIT_DIST;
+      var ground_contact=false;
+      var ground_provisional=false;
       ${
         isDebug
           ? ""
-          : `let cwbvh_covers = (flags & SUN_FLAG_CWBVH) != 0u && cam_dist <= sun_params.range_params.z;
+          : `let cwbvh_covers = native_receiver&&(flags & SUN_FLAG_CWBVH) != 0u && cam_dist <= sun_params.range_params.z;
       if (receives_shadow && !backface_rough && (flags & SUN_FLAG_CONTACT) != 0u && cam_dist < 18.0 && (!cwbvh_covers || sun_ndl_g > 0.12)) {
         // M2: decoupled 0-25 cm screen-depth contact pre-march (independent of 1.5 cm CWBVH-8 range_params.x).
         let max_contact_raw = sun_params.jitter_contact_params.z;
@@ -1592,6 +1663,7 @@ fn main(
             if (delta > min_sep_m && delta < thick_m) {
               contact_vis = 0.0;
               contact_dist = t_m;
+              ${primaryReceiverDepth?"ground_contact=textureLoad(native_receiver_depth,spx,0)!=sample_rz;":""}
               break;
             }
           }
@@ -1599,8 +1671,13 @@ fn main(
       }`
       }
 
-      let base_shading_normal = ${hasRt2 ? "select(view_dir, deferred_oct_decode(unpack2x16snorm(rt2_x_packed)), rt2_valid)" : "geometry_normal"};
-      let shading_normal = ${independentSource && hasRt2 ? "select(base_shading_normal,sun_source_support_normal(pixel,base_shading_normal,sun_dir),rt2_valid)" : "base_shading_normal"};
+      // Decode the receiver facts once. The exact query's geometric/raw source
+      // normal and the validity-qualified raster receiver are two views of the
+      // same input, not two texture/closure decodes. Invalid RT2 retains the
+      // raster's view-normal fallback without modifying the exact query facts.
+      let raw_mapped_normal = ${hasRt2 ? "deferred_oct_decode(unpack2x16snorm(rt2_x_packed))" : "geometry_normal"};
+      let raw_source_normal = ${independentSource && hasRt2 ? "sun_source_support_normal(pixel,raw_mapped_normal,sun_dir)" : "raw_mapped_normal"};
+      let shading_normal = ${hasRt2?"select(view_dir,raw_source_normal,rt2_valid)":"raw_source_normal"};
       let sun_cos_gs = clamp(dot(sun_face, shading_normal), 0.0, 1.0);
       let sun_back_tol = clamp(sqrt(max(1.0 - sun_cos_gs * sun_cos_gs, 0.0)) * 0.55, 0.0, 0.12);
       let backface_culled = !is_translucent && sun_ndl_g <= -sun_back_tol;
@@ -1616,14 +1693,83 @@ fn main(
       var vis = contact_vis;
       var blocker_dist = contact_dist;
       var vsm_pending=false;
+      var primary_solved=false;
       let wpo_near = (flags & SUN_FLAG_WPO) != 0u && cam_dist <= sun_params.range_params.w;
       var needs_cwbvh = ${
         isSmrt
-          ? "receives_shadow && !backface_culled && contact_vis > 0.0 && (flags & SUN_FLAG_CWBVH) != 0u && cam_dist <= sun_params.range_params.z"
+          ? primarySmrt?"receives_shadow && !backface_culled && (flags & SUN_FLAG_CWBVH) != 0u":"receives_shadow && !backface_culled && contact_vis > 0.0 && (flags & SUN_FLAG_CWBVH) != 0u && cam_dist <= sun_params.range_params.z"
           : "false"
       };
-      let trans_hit_px=receives_shadow&&!backface_culled&&contact_vis>0.0&&
-        (flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_dir,sun_params,max(sun_params.range_params.z,45.0),flags);
+      ${primarySmrt?`
+      // One actual finite solar proposal owns ordinary-vs-exact admission.
+      // Risk is tested before any VSM samples. A positive exact tail does
+      // not pay for a discarded 8–16 step SMRT evaluation or center ray.
+      let primary_stbn=sun_stbn_2d(pixel,sun_params.flags_frame.x);
+      var primary_ray:SunQueryRay;var primary_exit:GiBroadSceneExit;var primary_risk_clear=false;
+      if receives_shadow&&!backface_culled{
+        ${hasRt2?`let trace_geometry=raw_geometry_normal;let trace_translucent=(rt2.y&${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u)!=0u;`:`let trace_geometry=geometry_normal;let trace_translucent=false;`}
+        let trace_view=native_safe_normal(cam_pos-position,trace_geometry);
+        let trace_face=select(trace_geometry,-trace_geometry,dot(trace_geometry,trace_view)<0.0);
+        let trace_shading_face=select(raw_source_normal,-raw_source_normal,dot(raw_source_normal,trace_view)<0.0);
+        primary_ray=sun_geometry_query_ray(position,trace_face,trace_shading_face,cam_dist,primary_stbn,sun_params,flags,${hasRt2?"true":"false"});
+        if needs_cwbvh&&native_receiver&&!ground_contact&&${hasRt2?"rt2_valid&&":""}!is_translucent&&!wpo_near&&contact_vis>=.999&&
+           (flags&SUN_FLAG_CERT_AUDIT_FORCE_TRACE)==0u&&sun_params.dispatch_limits.z!=0u&&arrayLength(&vsm_cull_aux)>11u&&(vsm_cull_aux[11]&8u)!=0u{
+          let o=primary_ray.originNear.xyz;let d=primary_ray.directionFar.xyz;
+          primary_exit=gi_broad_scene_exit(o,d,primary_ray.directionFar.w,0u,sun_params.dispatch_limits.z);
+          if primary_exit.valid{
+            primary_risk_clear=primary_exit.t<=primary_ray.originNear.w||gi_broad_uncertain_clear_from_source(o,o+d*primary_exit.t,0.0,0u,sun_params.dispatch_limits.z,0xfffffffdu);
+          }
+        }
+      }
+      // The shared risk root contains every actual transparent source.
+      // Only unresolved/risky lanes need specific transparency routing;
+      // the exact fallback uses the same nonzero disk ray, never its center.
+      var sampled_trans=false;
+      if receives_shadow&&!backface_culled&&!primary_risk_clear&&(flags&SUN_FLAG_TRANSPARENT)!=0u{
+        sampled_trans=sun_ray_hits_trans_aabb(primary_ray.originNear.xyz,primary_ray.directionFar.xyz,sun_params,primary_ray.directionFar.w,flags);
+        ${hasRt2?`if !sampled_trans&&is_translucent&&dot(primary_ray.directionFar.xyz,sun_face)<0.0{
+          sampled_trans=sun_ray_hits_trans_aabb(primary_ray.originNear.xyz-sun_face*.015,primary_ray.directionFar.xyz,sun_params,primary_ray.directionFar.w,flags);
+        }`:""}
+      }
+      let trans_hit_px=sampled_trans;
+      ${typedLanes?`if sampled_trans{atomicOr(&wg_sun_lane_masks[lid>>5u],1u<<(lid&31u));atomicOr(&wg_sun_lane_masks[2u+(lid>>5u)],1u<<(lid&31u));}`:""}
+      `:`      let trans_center_hit=receives_shadow&&!backface_culled&&(contact_vis>0.0||sun_params.dispatch_limits.z!=0u)&&
+        (flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_dir,sun_params,select(max(sun_params.range_params.z,45.0),3.402823466e38,sun_params.dispatch_limits.z!=0u),flags);
+      ${isSmrt&&typedLanes?`// Classify the actual sampled ray, not its whole tile or only its center
+      // cone. Reproduce the Stage 2 normal convention even on an invalid RT2
+      // receiver. Preserve the cone support separately for VSM/hand-off.
+      var sampled_trans=false;
+      if(receives_shadow&&!backface_culled&&(contact_vis>0.0||sun_params.dispatch_limits.z!=0u)&&(flags&SUN_FLAG_TRANSPARENT)!=0u){
+        // The padded union is a broad phase only. A normalized disk direction
+        // deviates from the central ray by <= tan(radius)*t; the maximum
+        // normal lift and optional 1.5cm shift bound all query origins.
+        let reach=max(sun_params.range_params.z,45.0);
+        let liftBound=max(0.0015,cam_dist*0.00025)+max(0.0095,cam_dist*0.00095)+0.015;
+        let coordScale=max(max(abs(position.x),abs(position.y)),abs(position.z));
+        let expand=vec3f(reach*sun_params.sun_dir_tan.w+liftBound+0.001+coordScale*1.0e-6);
+        let invSun=vec3f(select(1.0/sun_dir.x,1.0e12,abs(sun_dir.x)<1.0e-8),select(1.0/sun_dir.y,1.0e12,abs(sun_dir.y)<1.0e-8),select(1.0/sun_dir.z,1.0e12,abs(sun_dir.z)<1.0e-8));
+        let broad=sun_params.dispatch_limits.z!=0u||trans_center_hit||sun_params.trans_aabb_min.w<0.5||sun_ray_hits_aabb_inv(position,invSun,sun_params.trans_aabb_min.xyz-expand,sun_params.trans_aabb_max.xyz+expand,reach);
+        if broad {
+        ${hasRt2?`let trace_geometry=raw_geometry_normal;
+        let trace_translucent=(rt2.y&${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u)!=0u;`:`let trace_geometry=geometry_normal;let trace_translucent=false;`}
+        let trace_view=native_safe_normal(cam_pos-position,trace_geometry);
+        let trace_face=select(trace_geometry,-trace_geometry,dot(trace_geometry,trace_view)<0.0);
+        let trace_source=raw_source_normal;
+        let trace_shading_face=select(trace_source,-trace_source,dot(trace_source,trace_view)<0.0);
+        let trace_ray=sun_geometry_query_ray(position,trace_face,trace_shading_face,cam_dist,sun_stbn_2d(pixel,sun_params.flags_frame.x),sun_params,flags,${hasRt2?"true":"false"});
+        sampled_trans=sun_ray_hits_trans_aabb(trace_ray.originNear.xyz,trace_ray.directionFar.xyz,sun_params,trace_ray.directionFar.w,flags);
+        // The actual inline query can shift a backface origin. The old broad
+        // padded bounds remain conservative; test that origin as well on the
+        // rare shifted lane rather than treating uncertain admission as opaque.
+        if(!sampled_trans&&trace_translucent&&dot(trace_ray.directionFar.xyz,trace_face)<0.0){
+          sampled_trans=sun_ray_hits_trans_aabb(trace_ray.originNear.xyz-trace_face*0.015,trace_ray.directionFar.xyz,sun_params,trace_ray.directionFar.w,flags);
+        }
+        }
+      }
+      let trans_hit_px=trans_center_hit||sampled_trans;
+      if(sampled_trans){atomicOr(&wg_sun_lane_masks[lid>>5u],1u<<(lid&31u));}
+      if(trans_hit_px){atomicOr(&wg_sun_lane_masks[2u+(lid>>5u)],1u<<(lid&31u));}`:"let trans_hit_px=trans_center_hit;"}
+`}
       var trans_component_pending=trans_hit_px&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u;
       ${isSmrt?"if trans_hit_px&&!trans_component_pending&&(flags&SUN_FLAG_CWBVH)!=0u {needs_cwbvh=true;}":""}
       var hzb_short_circuit = false;
@@ -1636,13 +1782,13 @@ fn main(
       let moving_hit =
         receives_shadow &&
         !backface_culled &&
-        cam_dist <= sun_params.range_params.z &&
+        (cam_dist <= sun_params.range_params.z||sun_params.dispatch_limits.z!=0u) &&
         (flags & SUN_FLAG_MOVING_BOUNDED) != 0u &&
         sun_ray_hits_moving_aabb(
           position,
           sun_dir,
           sun_params,
-          sun_params.range_params.z,
+          select(sun_params.range_params.z,3.402823466e38,sun_params.dispatch_limits.z!=0u),
           flags
         );
       var px_cert_reasons = 0u;
@@ -1661,7 +1807,7 @@ fn main(
         if (trans_hit_px || is_translucent || wpo_near) {
           px_cert_reasons |= SUN_CERT_REASON_UNKNOWN_MATERIAL;
         }
-        if (contact_vis < 0.999 || (flags & SUN_FLAG_HAS_GROUND_COVER) != 0u || cam_dist <= 0.35) {
+        if (contact_vis < 0.999 || ${primaryReceiverDepth?"!native_receiver":"(flags & SUN_FLAG_HAS_GROUND_COVER) != 0u"} || cam_dist <= 0.35) {
           px_cert_reasons |= SUN_CERT_REASON_THIN_CONTACT;
         }
         if (cam_dist >= sun_params.range_params.y) {
@@ -1688,9 +1834,9 @@ fn main(
       // Promote only pixels admitted to the same exact query in the forced control.
       let distance_approx=cert_was_eligible&&hzb_short_circuit&&px_cert_state==SUN_CERT_ALL_DARK&&vis==0.0&&!component_pending&&
         (flags&SUN_FLAG_DISABLE_TILE_EVIDENCE)==0u&&!(trans_hit_px&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u);
-      if(distance_approx){atomicOr(&wg_tile_needs_cwbvh,4u|select(0u,8u,trans_hit_px));}
+      if(distance_approx){atomicOr(&wg_tile_needs_cwbvh,4u|select(0u,8u,${typedLanes?"sampled_trans":"trans_hit_px"}));}
       if (needs_cwbvh) {
-        atomicOr(&wg_tile_needs_cwbvh, select(1u, 2u, trans_hit_px));
+        atomicOr(&wg_tile_needs_cwbvh, select(1u, 2u, ${typedLanes?"sampled_trans":"trans_hit_px"}));
       } else {
         let vf_px = select(0u, 1u, vis > 0.001) | select(0u, 2u, vis < 0.999);
         atomicOr(&wg_tile_vis_flags, select(vf_px,3u,component_pending));
@@ -1715,7 +1861,7 @@ fn main(
       let receipt=1u|select(4u,2u,cert_was_eligible)|select(0u,8u,hzb_short_circuit)|
         select(0u,16u,needs_cwbvh)|select(256u,128u,pending_now)|
         select(0u,1024u,px_cert_state==SUN_CERT_ALL_LIT)|select(0u,2048u,px_cert_state==SUN_CERT_ALL_DARK)|
-        select(0u,4096u,vsm_pending)|select(0u,16384u,trans_component_pending);
+        select(0u,4096u,vsm_pending)|select(0u,16384u,trans_component_pending)|select(0u,32768u,primary_solved)|select(0u,131072u,ground_provisional);
       atomicStore(&trace_audit[ab],receipt);atomicStore(&trace_audit[ab+1u],px_cert_reasons);
       let audit_face=select(shading_normal,-shading_normal,${independentSource && hasRt2 ? "dot(shading_normal,view_dir)<0.0" : "dot(geometry_normal,view_dir)<0.0"});
       let audit_ray=sun_geometry_query_ray(position,sun_face,audit_face,cam_dist,sun_stbn_2d(pixel,sun_params.flags_frame.x),sun_params,flags,${hasRt2?"true":"false"});
@@ -1752,17 +1898,22 @@ fn main(
     let cb_receipt=atomicLoad(&wg_tile_needs_cwbvh);
     let has_approx=(cb_receipt&4u)!=0u;
     let has_approx_trans=(cb_receipt&8u)!=0u;
-    // An existing opaque list entry must also be able to resolve any later
+    ${typedLanes?`// Publish both disjoint lane masks before the exact dispatches. The
+    // halo pass may independently append either previously absent route.
+    // Each route owns at most one tile entry; each pixel one producer.
+    let cb_mask=cb_receipt&3u;
+    let route_base=SUN_ACTIVE_HEADER_WORDS+2u*max_tiles+4u*tidx;
+    if(tidx<max_tiles&&route_base+3u<arrayLength(&active_tiles)){
+      for(var i=0u;i<4u;i++){atomicStore(&active_tiles[route_base+i],atomicLoad(&wg_sun_lane_masks[i]));}
+    }`:`// An existing opaque list entry must also be able to resolve any later
     // promoted glass lane. A tile is still appended only once.
-    let cb_mask = (cb_receipt&3u)|select(0u,2u,(cb_receipt&3u)!=0u&&has_approx_trans);
+    let cb_mask = (cb_receipt&3u)|select(0u,2u,(cb_receipt&3u)!=0u&&has_approx_trans);`}
     var out_vf = 3u;
     if (cb_mask != 0u) {
       let packed = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
       if ((cb_mask & 2u) != 0u) {
-        // Uncertain transmissive-glass tiles append to the second payload.
         sun_compact_append(&active_tiles, &tile_indirect, 1u, 4u, SUN_ACTIVE_HEADER_WORDS + max_tiles, max_tiles, sun_params.dispatch_limits.x, packed);
-      } else {
-        // Uncertain opaque tiles append to the first payload.
+      } ${typedLanes?"if ((cb_mask&1u)!=0u)":"else"} {
         sun_compact_append(&active_tiles, &tile_indirect, 0u, 0u, SUN_ACTIVE_HEADER_WORDS, max_tiles, sun_params.dispatch_limits.x, packed);
       }
       if (tidx < max_tiles) {
@@ -1814,7 +1965,7 @@ fn main(
         select(0u, 1u << 20u, any_surf) |
         select(0u, 1u << 21u, (states & 16u) != 0u) |
         select(0u, 1u << 22u, (states & 32u) != 0u) |
-        select(0u, 1u << 23u, (states & 64u) != 0u);
+        select(0u, 1u << 23u, (states & 64u) != 0u)|select(0u,1u<<24u,(cb_receipt&16u)!=0u)|select(0u,1u<<25u,(cb_receipt&32u)!=0u);
       tile_evidence[tidx] = SunShadowTileEvidence(meta_bits, min_blk, max_blk, recv_span);
       // R2.12: pack verified certificate state, dynamic/trans cone bits, and d14 minBlockerM into
       // tile_flags Slice 0 (zero new storage bindings; TemporalAccum stays <= 8 storage buffers Core).
@@ -1828,13 +1979,13 @@ fn main(
         select(0u, 128u, cb_mask != 0u) |
         ((min_blk_d14 & 0x3fffu) << 8u) |
         select(0u,0x00400000u,has_approx) |
-        select(0u,0x00800000u,has_approx_trans);
+        select(0u,0x00800000u,has_approx_trans)${typedLanes?"|select(0u,SUN_TILE_OPAQUE_WORK,(cb_mask&1u)!=0u)":""};
     } else if (tidx < max_tiles) {
       tile_flags[tidx] =
         (out_vf & 3u) |
         32u |
         select(0u, 64u, (cb_mask & 2u) != 0u) |
-        select(0u, 128u, cb_mask != 0u);
+        select(0u, 128u, cb_mask != 0u)${typedLanes?"|select(0u,SUN_TILE_OPAQUE_WORK,(cb_mask&1u)!=0u)":""};
     }
   }`
       : ""
@@ -1850,7 +2001,7 @@ fn main(
  * potentially consumed certified-dark distance. A hard interior cannot affect
  * that local footprint. Reuse the existing raw sign receipt and compact lists;
  * no extra full-resolution allocation, binding on consumers, or submit. */
-export function sunShadowDistanceHaloWgsl(audit=false):string {
+export function sunShadowDistanceHaloWgsl(audit=false,typedLanes=false):string {
   return /* wgsl */ `
 ${SUN_SHADOW_V2_COMMON_WGSL}
 ${SUN_SHADOW_COMPACT_LIST_WGSL}
@@ -1897,14 +2048,24 @@ var<workgroup> changed:atomic<u32>;
     // lane to real near-query pending, clearing the provenance tag.
     if((word&0x8000ffffu)==SUN_RAW_VSM_UNQUALIFIED){
       raw[i]=(word&~SUN_RAW_VSM_UNQUALIFIED)|0x80000000u;
-      atomicOr(&changed,1u);
+      ${typedLanes?`let offset=sun_typed_lane_offset(tile,max_tiles,lid,false);
+      // A malformed/missing receipt fails closed (raw pending stays set).
+      if(offset<arrayLength(&active_tiles)){
+        let route=(atomicLoad(&active_tiles[offset])&(1u<<(lid&31u)))!=0u;
+        atomicOr(&changed,select(1u,2u,route));
+      }`:"atomicOr(&changed,1u);"}
       ${audit?`let ab=256u+i*12u; if(ab<arrayLength(&trace_audit)){atomicAnd(&trace_audit[ab],~(8u|256u));atomicOr(&trace_audit[ab],16u|128u|32768u);}`:""}
     }
   }
   workgroupBarrier();
   if(lid==0u&&atomicLoad(&changed)!=0u){
     let tf=atomicLoad(&tile_flags[tile]);
-    let trans=(tf&0x00800000u)!=0u;
+    ${typedLanes?`let routes=atomicLoad(&changed);
+    let previous=atomicOr(&tile_flags[tile],128u|3u|select(0u,64u,(routes&2u)!=0u)|select(0u,SUN_TILE_OPAQUE_WORK,(routes&1u)!=0u));
+    atomicOr(&evidence[tile*4u],1u<<21u);
+    let packed=(g.x&0xffffu)|((g.y&0xffffu)<<16u);
+    if((routes&2u)!=0u&&(previous&64u)==0u){sun_compact_append(&active_tiles,&tile_indirect,1u,4u,SUN_ACTIVE_HEADER_WORDS+max_tiles,max_tiles,sun_params.dispatch_limits.x,packed);}
+    if((routes&1u)!=0u&&(previous&SUN_TILE_OPAQUE_WORK)==0u){sun_compact_append(&active_tiles,&tile_indirect,0u,0u,SUN_ACTIVE_HEADER_WORDS,max_tiles,sun_params.dispatch_limits.x,packed);}`:`let trans=(tf&0x00800000u)!=0u;
     let previous=atomicOr(&tile_flags[tile],128u|3u|select(0u,64u,trans));
     atomicOr(&evidence[tile*4u],1u<<21u);
     // A pre-existing opaque/transmissive tile already owns these promoted
@@ -1913,7 +2074,7 @@ var<workgroup> changed:atomic<u32>;
       let packed=(g.x&0xffffu)|((g.y&0xffffu)<<16u);
       if(trans){sun_compact_append(&active_tiles,&tile_indirect,1u,4u,SUN_ACTIVE_HEADER_WORDS+max_tiles,max_tiles,sun_params.dispatch_limits.x,packed);}
       else{sun_compact_append(&active_tiles,&tile_indirect,0u,0u,SUN_ACTIVE_HEADER_WORDS,max_tiles,sun_params.dispatch_limits.x,packed);}
-    }
+    }`}
   }
 }
 `;
@@ -1933,7 +2094,7 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   traceAudit = false,
   alphaBatch = false,
   independentSource=false,
-  tileCandidates=false,withWpo=false,partial=false,leanOpaque=false
+  tileCandidates=false,withWpo=false,partial=false,leanOpaque=false,typedLanes=false
 ): string {
   if(tileCandidates&&(transmissive||alphaBatch))throw Error("Sun tile candidates only supports exact nontransmissive scene route");
   const tintBinding = transmissive
@@ -1989,6 +2150,18 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
     return;
   }
   let pixel_idx = pixel.y * dims.x + pixel.x;
+  ${typedLanes?`let route_tile=(pixel.y>>3u)*((dims.x+7u)>>3u)+(pixel.x>>3u);
+  let route_lane=(pixel.x&7u)|((pixel.y&7u)<<3u);
+  let route_offset=sun_typed_lane_offset(route_tile,sun_params.flags_frame.z,route_lane,false);
+  let support_offset=sun_typed_lane_offset(route_tile,sun_params.flags_frame.z,route_lane,true);
+  if(support_offset>=arrayLength(&active_tiles)){return;}
+  let route_bit=1u<<(route_lane&31u);
+  let route_trans=(active_tiles[route_offset]&route_bit)!=0u;
+  if(route_trans!=${transmissive?"true":"false"}){
+    ${transmissive?"raw_tint_out[pixel_idx]=0xffffffffu;":""}
+    return;
+  }
+  let route_support=(active_tiles[support_offset]&route_bit)!=0u;`:""}
   if ((raw_vis_dist[pixel_idx] & 0x80000000u) == 0u) {
     ${transmissive ? "raw_tint_out[pixel_idx] = 0xffffffffu;" : ""}
     return;
@@ -2007,7 +2180,7 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
 
   let flags = sun_params.flags_frame.y;
   let wpo_near = (flags & SUN_FLAG_WPO) != 0u && cam_dist <= sun_params.range_params.w;
-  let trans_needed=(flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_params.sun_dir_tan.xyz,sun_params,max(sun_params.range_params.z,45.0),flags);
+  let trans_needed=${typedLanes?"route_support":"(flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_params.sun_dir_tan.xyz,sun_params,max(sun_params.range_params.z,45.0),flags)"};
   if trans_needed&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u {return;}
   let vsm_pending=sun_raw_vsm_unqualified(raw_vis_dist[pixel_idx]);
   // A distant missing VSM value may share a tile with a near native request.
@@ -2016,7 +2189,7 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   if vsm_pending && (cam_dist>sun_params.range_params.z || wpo_near || (flags&SUN_FLAG_CWBVH)==0u) { return; }
   let handoff_start = sun_params.range_params.y;
   let stbn = sun_stbn_2d(pixel, sun_params.flags_frame.x);
-  if (cam_dist >= handoff_start && !vsm_pending && !trans_needed) {
+  if (sun_params.dispatch_limits.z==0u && cam_dist >= handoff_start && !vsm_pending && !trans_needed) {
     let blend = smoothstep(handoff_start, sun_params.range_params.z, cam_dist);
     if (stbn.y < blend) {
       let raw_word = raw_vis_dist[pixel_idx];
@@ -2033,7 +2206,7 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   let ray_origin=ray.originNear.xyz;
   let ray_t_max=ray.directionFar.w;
   let eff_ray_mask = ${
-    transmissive
+    transmissive && !typedLanes
       ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, ray_dir, sun_params, ray_t_max, flags))`
       : rayMaskExpr
   };
@@ -2148,7 +2321,7 @@ fn main(
     if shi_alpha_pending(tr) {
       let exactOrigin = ray_origin + select(vec3f(0.0), -sun_face * select(0.0, 0.015, is_translucent), dot(ray_dir,sun_face) < 0.0);
       let admitted = shi_append_alpha(tr, exactOrigin, ray_dir, sun_params.range_params.x, ray_t_max, eff_ray_mask, false,
-        pixel_idx | select(0u, 0x80000000u, wpo_near||(trans_needed&&cam_dist>=sun_params.range_params.y)));
+        pixel_idx | select(0u, 0x80000000u, sun_params.dispatch_limits.z==0u&&(wpo_near||(trans_needed&&cam_dist>=sun_params.range_params.y))));
       ${traceAudit ? "if admitted { atomicAdd(&trace_audit[10],1u);if arrayLength(&trace_audit)>256u+pixel_idx*12u {atomicOr(&trace_audit[256u+pixel_idx*12u],8192u);} } else { atomicAdd(&trace_audit[14],1u); }" : "_ = admitted;"}
     }` : ""}
     return;
@@ -2159,7 +2332,7 @@ fn main(
   var final_dist = tr.w;
   ${transmissive ? "var final_tint = select(vec3f(1.0), tr.xyz / max(cwbvh_luma, 1.0e-4), cwbvh_luma > 1.0e-4);" : ""}
 
-  if (wpo_near||(trans_needed&&cam_dist>=sun_params.range_params.y)) {
+  if (sun_params.dispatch_limits.z==0u&&(wpo_near||(trans_needed&&cam_dist>=sun_params.range_params.y))) {
     let raw_word = raw_vis_dist[pixel_idx];
     let vsm_vis = sun_unpack_raw_vis(raw_word);
     if (vsm_vis < final_vis) {
@@ -2519,7 +2692,7 @@ fn main(
           wpos_m,
           sun_params.sun_dir_tan.xyz,
           sun_params,
-          sun_params.range_params.z,
+          select(sun_params.range_params.z,3.402823466e38,sun_params.dispatch_limits.z!=0u),
           flags
         );
       }

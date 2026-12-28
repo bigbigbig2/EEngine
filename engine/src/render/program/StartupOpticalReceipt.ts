@@ -41,6 +41,8 @@ export type OpticalGpuQualificationOutcome =
   | boolean
   | Readonly<{
       ok: boolean;
+      /** Actual GPU-confirmed nonempty domain demand, not capacity/no-demand. */
+      actualDemand?:boolean;
       failureQualification?: OpticalDomainQualification;
       reason?: string;
     }>;
@@ -58,6 +60,10 @@ type DomainEvidence = {
   product: RecordEntry | null;
   consumed: Map<string, RecordEntry>;
 };
+type GpuQualificationEntry={domain:OpticalDomain;qualified:Promise<OpticalGpuQualificationOutcome>;reason:string;failureQualification:OpticalDomainQualification};
+type SettledGpuQualification={x:GpuQualificationEntry;ok:boolean;positive:boolean;failureQualification:OpticalDomainQualification;reason:string};
+type StrictDomainGpuProof=Readonly<{scope:OpticalFrameScope;domain:"reflection"|"glass"}>;
+
 
 export type OpticalFrameVerdict = Readonly<{
   scope: OpticalFrameScope;
@@ -166,12 +172,11 @@ export class StartupOpticalReceipt {
   private sealed = false;
   private sharedShadowQualified = false;
   private readonly errors: string[] = [];
-  private readonly gpuQualifications: {
-    domain: OpticalDomain;
-    qualified: Promise<OpticalGpuQualificationOutcome>;
-    reason: string;
-    failureQualification: OpticalDomainQualification;
-  }[] = [];
+  private readonly settledPositiveGpuDomains=new Set<OpticalDomain>();
+  private settledGpuVerdict:OpticalFrameVerdict|null=null;
+  private readonly gpuQualifications:GpuQualificationEntry[]=[];
+  private readonly gpuOutcomePromises=new Map<GpuQualificationEntry,Promise<SettledGpuQualification>>();
+  private readonly strictDomainProofs=new Map<"reflection"|"glass",StrictDomainGpuProof>();
 
   constructor(scope: OpticalFrameScope, demand: OpticalDemands) {
     this.scope = Object.freeze({ ...scope });
@@ -318,50 +323,47 @@ export class StartupOpticalReceipt {
     return this.gpuQualifications.length !== 0;
   }
 
+  /** Only a settled real positive GPU count can authorize that domain's
+   * first exact-to-provisional transition. */
+  positiveGpuDemandSettled(domain:OpticalDomain):boolean{return this.settledPositiveGpuDomains.has(domain);}
+  isSettledGpuVerdict(verdict:OpticalFrameVerdict):boolean{return this.settledGpuVerdict===verdict;}
+  private gpuOutcome(x:GpuQualificationEntry):Promise<SettledGpuQualification>{
+    let result=this.gpuOutcomePromises.get(x);if(result)return result;
+    result=(async()=>{
+      try{
+        const outcome=await x.qualified;
+        if(typeof outcome==="boolean")return{x,ok:outcome,positive:false,failureQualification:x.failureQualification,reason:x.reason};
+        const failure=outcome.failureQualification===undefined?x.failureQualification:sanitizeOpticalQualification(outcome.failureQualification,"pending");
+        return{x,ok:outcome.ok===true,positive:outcome.ok===true&&outcome.actualDemand===true,
+          failureQualification:isCertifyingOpticalQualification(failure)?"pending":failure,reason:outcome.reason??x.reason};
+      }catch{return{x,ok:false,positive:false,failureQualification:x.failureQualification,reason:x.reason};}
+    })();this.gpuOutcomePromises.set(x,result);return result;
+  }
+  /** Independent current strict domain proof. Never awaits unrelated GPU
+   * qualifications, and never produces a whole-frame verdict. The caller
+   * additionally waits the real successful command fence and scope. */
+  async afterGpuStrictDomain(verdict:OpticalFrameVerdict,domain:"reflection"|"glass"):Promise<StrictDomainGpuProof|null>{
+    if(verdict.scope!==this.scope||!this.sealed)throw new Error("Wrong startup optical domain verdict");
+    const errors=verdict.reasons;
+    if(errors.some(r=>!verdict.demanded.some(d=>r.startsWith(d+":")||r.startsWith(d+"/")))||
+      !verdict.demanded.includes(domain)||!verdict.produced.includes(domain)||!verdict.consumed.includes(domain)||
+      verdict.domainQualifications[domain]!=="exact-complete"||errors.some(r=>r.startsWith(domain+":")||r.startsWith(domain+"/")))return null;
+    const own=this.gpuQualifications.filter(x=>x.domain===domain);if(own.length===0)return null;
+    const results=await Promise.all(own.map(x=>this.gpuOutcome(x)));
+    if(results.some(x=>!x.ok)||!results.some(x=>x.positive))return null;
+    let proof=this.strictDomainProofs.get(domain);if(!proof){proof=Object.freeze({scope:this.scope,domain});this.strictDomainProofs.set(domain,proof);}
+    return proof;
+  }
+  ownsStrictDomainGpuProof(proof:StrictDomainGpuProof):boolean{return this.strictDomainProofs.get(proof.domain)===proof;}
   async afterGpu(verdict: OpticalFrameVerdict): Promise<OpticalFrameVerdict> {
-    if (verdict.scope !== this.scope || !this.sealed) {
-      throw new Error("Wrong startup optical verdict");
-    }
-    if (this.gpuQualifications.length === 0) {
-      return verdict;
-    }
-    const results = await Promise.all(
-      this.gpuQualifications.map(async (x) => {
-        try {
-          const outcome = await x.qualified;
-          if (typeof outcome === "boolean") {
-            return {
-              x,
-              ok: outcome,
-              failureQualification: x.failureQualification,
-              reason: x.reason
-            };
-          }
-          const resolvedFailure =
-            outcome.failureQualification !== undefined
-              ? sanitizeOpticalQualification(outcome.failureQualification, "pending")
-              : x.failureQualification;
-          return {
-            x,
-            ok: outcome.ok === true,
-            failureQualification: isCertifyingOpticalQualification(resolvedFailure)
-              ? "pending"
-              : resolvedFailure,
-            reason: outcome.reason ?? x.reason
-          };
-        } catch {
-          return {
-            x,
-            ok: false,
-            failureQualification: x.failureQualification,
-            reason: x.reason
-          };
-        }
-      })
-    );
+    if(verdict.scope!==this.scope||!this.sealed)throw new Error("Wrong startup optical verdict");
+    if(this.gpuQualifications.length===0){this.settledGpuVerdict=verdict;return verdict;}
+    const results=await Promise.all(this.gpuQualifications.map(x=>this.gpuOutcome(x)));
     const failed = results.filter((y) => !y.ok);
+    this.settledPositiveGpuDomains.clear();
+    for(const r of results)if(r.positive&&!failed.some(f=>f.x.domain===r.x.domain))this.settledPositiveGpuDomains.add(r.x.domain);
     if (!failed.length) {
-      return verdict;
+      this.settledGpuVerdict=verdict;return verdict;
     }
     const domains = new Set(failed.map((y) => y.x.domain));
     const nextQualifications: Partial<Record<OpticalDomain, OpticalDomainQualification>> = {
@@ -375,7 +377,7 @@ export class StartupOpticalReceipt {
         item.failureQualification
       );
     }
-    return Object.freeze({
+    const result=Object.freeze({
       ...verdict,
       complete: false,
       reasons: Object.freeze([
@@ -386,6 +388,7 @@ export class StartupOpticalReceipt {
       consumed: Object.freeze(verdict.consumed.filter((d) => !domains.has(d))),
       domainQualifications: Object.freeze(nextQualifications)
     });
+    this.settledGpuVerdict=result;return result;
   }
 
   seal(baseMaterialReady: boolean, graphEncoded: boolean): OpticalFrameVerdict {
@@ -501,4 +504,36 @@ export function canCompleteStartupOptical(
     s.sceneEpoch === current.sceneEpoch &&
     s.deviceEpoch === current.deviceEpoch
   );
+}
+
+
+/** Independent startup progress is NOT a complete optical startup receipt.
+ * A domain's first genuine nonempty strict result can release its ordinary
+ * work while unrelated domains remain pending. When all independent blockers
+ * have actually cleared, the next attempt returns every chart domain to the
+ * strict path for the original all-domain, same-frame startup contract. */
+export class StartupOpticalDomainProgress {
+  private readonly exact=new Set<"reflection"|"glass">();
+  private latestFrame=-1;
+  private jointRetry=false;
+  allowsOrdinary(domain:"reflection"|"glass"):boolean{return this.exact.has(domain)&&!this.jointRetry;}
+  observeDomain(receipt:StartupOpticalReceipt,proof:StrictDomainGpuProof,current:Omit<OpticalFrameScope,"command"|"frameIndex">):void{
+    const s=proof.scope;
+    if(receipt.scope===s&&receipt.ownsStrictDomainGpuProof(proof)&&s.session===current.session&&s.scene===current.scene&&s.view===current.view&&s.sceneEpoch===current.sceneEpoch&&s.deviceEpoch===current.deviceEpoch)this.exact.add(proof.domain);
+  }
+  observe(receipt:StartupOpticalReceipt,verdict:OpticalFrameVerdict,current:Omit<OpticalFrameScope,"command"|"frameIndex">):void{
+    const s=verdict.scope;
+    if(receipt.scope!==s||!receipt.isSettledGpuVerdict(verdict))return;
+    if(s.session!==current.session||s.scene!==current.scene||s.view!==current.view||s.sceneEpoch!==current.sceneEpoch||s.deviceEpoch!==current.deviceEpoch)return;
+    // A torn material publication or graph cannot prove an independent domain.
+    const globalFailure=verdict.reasons.some(r=>!verdict.demanded.some(d=>r.startsWith(d+":")||r.startsWith(d+"/")));
+    if(globalFailure)return;
+    const certifies=(d:OpticalDomain)=>verdict.demanded.includes(d)&&verdict.produced.includes(d)&&verdict.consumed.includes(d)&&isCertifyingOpticalQualification(verdict.domainQualifications[d])&&!verdict.reasons.some(r=>r.startsWith(d+":")||r.startsWith(d+"/"));
+    for(const d of ["reflection","glass"] as const){
+      if(certifies(d)&&verdict.domainQualifications[d]==="exact-complete"&&receipt.positiveGpuDemandSettled(d))this.exact.add(d);
+    }
+    if(s.frameIndex<this.latestFrame)return;
+    this.latestFrame=s.frameIndex;
+    this.jointRetry=verdict.demanded.every(d=>d==="reflection"||d==="glass"?this.exact.has(d)||certifies(d):certifies(d));
+  }
 }

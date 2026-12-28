@@ -106,6 +106,11 @@ fn shadow_survives_vsm_cull_aux(
     if ((hpb_bits & required_dirty_mask) == 0u) {
       continue;
     }
+    // A retained atlas page must remain complete when an oblique sample
+    // later crosses a previously unused receiver subcell. Dirty page HPB
+    // still removes unrelated clusters; only receiver-dependent omission
+    // inside an actual dirty page is disabled for complete page content.
+    if (vsm_cull_aux[11]&8u)!=0u{return true;}
     // Stage 2 & 3: SMRT-dilated 8x4 ReceiverMask + conservative receiver_min_rz depth test on small footprints.
     let span = hi - lo + vec2i(1);
     if (span.x > 4 || span.y > 4) {

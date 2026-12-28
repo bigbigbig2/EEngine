@@ -3,8 +3,8 @@ import { GI_SCENE_MATERIAL_WORKGROUP, GI_SCENE_MATERIAL_WGSL } from "../gi/gi_sc
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 
 export const CAUSTICS_ALPHA_WORKGROUP = GI_CWBVH8_WORKGROUP;
-export const CAUSTICS_OUTCOME_BYTES = 32;
-export const CAUSTICS_ALPHA_JOB_BYTES = 208;
+export const CAUSTICS_OUTCOME_BYTES = 80;
+export const CAUSTICS_ALPHA_JOB_BYTES = 240;
 export const CAUSTICS_ALPHA_ARGS_BYTES = 48;
 export const CAUSTICS_ALPHA_QUEUE_MATERIAL_ARGS_OFFSET = 16;
 export const CAUSTICS_ALPHA_NONEMPTY_ARGS_OFFSET = 32;
@@ -15,6 +15,9 @@ export const CAUSTICS_OUTCOME_WGSL = /* wgsl */ `
 struct CausticPhotonOutcome {
   posAndValid: vec4f, // xyz = recv_pos, w = 1.0 if valid settled hit else 0.0
   dirAndMeta: vec4u,  // x = oct(cur_dir), y = recv_normal_oct, z = packed_th.x, w = packed_th.y
+  identity:vec4u, // actual ordinal, material, product, generation
+  geometry:vec4u, // primitive, bary U/V bits, actual receiver geom normal
+  pathWeight:vec4f, // actual full precision spectral path throughput
 }
 `;
 
@@ -31,6 +34,8 @@ struct CausticAlphaJob {
   hitGeometry: vec4u,
   hitSurface: vec4f,
   hitLocation: vec4u,
+  physicalThroughput:vec4f,
+  physicalOrigin:vec4f,
 }
 `;
 

@@ -63,6 +63,10 @@ fn secondary_nee_transmittance_exact(origin:vec3f,direction:vec3f,distance:f32,c
  return vec4f(select(exp(-sigma*path),vec3f(1),sigma==vec3f(0)),1);
 }
 fn secondary_nee_transmittance(origin:vec3f,direction:vec3f,distance:f32,celestial:bool,seedIn:u32,heroKey:f32)->vec4f{
+ // A mixture path already paid its own free-flight proposal. Independent
+ // NEE is a true RGB shadow transmittance, not another hero draw or inverse
+ // probability. The actual analytic height profile is the same source.
+ if heroKey==4.0{return fog_sparse_analytic_transmittance(origin,direction,distance,celestial,nee_fog);}
  let exact=secondary_nee_transmittance_exact(origin,direction,distance,celestial);if exact.w==1.0{return exact;}
  return secondary_nee_world_fallback(origin,direction,distance,celestial,nee_fog,&nee_volumes,nee_wind,nee_gust,nee_gust_sampler,seedIn,heroKey);
 }

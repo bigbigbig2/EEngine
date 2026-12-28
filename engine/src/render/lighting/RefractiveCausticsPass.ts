@@ -1,3 +1,8 @@
+import { FOG_UNIFORM_BYTES } from "../../shaders/atmosphere/height_fog.js";
+import { PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } from "../environment/PhysicalEnvironmentState.js";
+import type { FogFrame } from "../environment/FogView.js";
+import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import { CAUSTIC_WORLD_EVENT_BYTES, CAUSTIC_WORLD_HEADER_BYTES } from "../../shaders/lighting/caustic_world_product.js";
 import { core8WindLayout } from "./Core8GeometryProfile.js";
 /**
  * M5 On-Demand Per-Object Arbitrary-Triangle-Mesh Refractive Caustics Pass
@@ -21,6 +26,7 @@ import {
   REFRACTIVE_CAUSTICS_MAX_EMITTERS,
   REFRACTIVE_CAUSTICS_PARAMS_BYTES,
   REFRACTIVE_CAUSTICS_RESOLVE_WGSL,
+  CAUSTICS_SCREEN_EVENT_SPLAT_WGSL,
   refractiveCausticsSplatWgsl,
   type RefractiveCausticEmitterGpuJob
 } from "../../shaders/lighting/refractive_caustics.js";
@@ -82,12 +88,27 @@ export interface RefractiveCasterWorldBounds {
   readonly max: readonly [number, number, number];
   /** True when this caster is a single non-overlapping convex solid (exiting photons cannot re-enter glass). */
   readonly singleConvex?: boolean;
+  readonly sourceIdentity?:readonly[number,number,number,number];
   /** True when no opaque shadow-casting AABB intersects the solar extrusion above this caster. */
   readonly sunUnoccluded?: boolean;
   /** Optional nearby opaque shadow-caster AABBs for exact O(1) punctual light occlusion pre-check. */
   readonly opaqueBlockers?: readonly (readonly [number, number, number, number, number, number])[];
 }
 
+export interface CausticRectLightInput {
+  readonly position:readonly [number,number,number];
+  readonly direction:readonly [number,number,number];
+  readonly rightHalf:readonly [number,number,number];
+  readonly upHalf:readonly [number,number,number];
+  readonly radiance:readonly [number,number,number];
+  readonly range:number;
+  readonly twoSided:boolean;
+  readonly smoothM2:number;
+  readonly authoredDirectional:boolean;
+  readonly sourceId?:number;readonly sourceGeneration?:number;
+}
+
+export type CausticPunctualLightInput=SolidGlassPunctualLightInput&Readonly<{sourceId?:number;sourceGeneration?:number}>;
 export interface RefractiveCausticsEncodeInput {
   readonly command: GPUCommandContext;
   readonly width: number;
@@ -98,15 +119,25 @@ export interface RefractiveCausticsEncodeInput {
   readonly sunDirectionToLight: readonly [number, number, number];
   readonly sunIrradiance: readonly [number, number, number];
   readonly sunActive?: boolean;
-  readonly punctualLights?: readonly SolidGlassPunctualLightInput[];
+  readonly punctualLights?: readonly CausticPunctualLightInput[];
+  readonly rectLights?:readonly CausticRectLightInput[];
   readonly preExposure: number;
   readonly casterBounds?: RefractiveCasterWorldBounds | null;
   readonly casters?: readonly RefractiveCasterWorldBounds[];
-  readonly deferredRt0: GPUTexture;
+  readonly deferredRt0?: GPUTexture;
   readonly deferredRt2?: GPUTexture | null;
   readonly sceneDepth: GPUTexture;
-  readonly hdrIn: GPUTexture;
-  readonly hdrOut: GPUTexture;
+  readonly hdrIn?: GPUTexture;
+  readonly hdrOut?: GPUTexture;
+  readonly deferResolve?:boolean;
+  readonly worldSourceLease?:number;
+  readonly worldPhotonBudgetBytes?:number;
+  readonly sunTanRadius?:number;
+  readonly sourceFog?:FogFrame|null;
+  readonly sourceAir?:PhysicalEnvironmentView|null;
+  readonly sourceClouds?:boolean;
+  readonly receiverFrameIndex?:number;
+  readonly sunSourceRevision?:number;readonly unsupportedWorldCasterCount?:number;
   readonly shadowQuery: GiSceneQuery;
   readonly coverageMaterials?: ActiveCoverageMaterials | null;
   readonly hasMaskedMaterials?: boolean;
@@ -117,12 +148,19 @@ export interface RefractiveCausticsEncodeInput {
   readonly preCulledEmitterCount?: number;
 }
 
+export interface CausticWorldPhotonProduct {
+ readonly events:GPUBuffer;readonly args:GPUBuffer;readonly eventsOffsetBytes:number;
+ readonly capacity:number;readonly commandId:number;readonly leaseSerial:number;
+ readonly supports:GPUBuffer;readonly supportOffsetBytes:number;readonly supportCount:number;
+ readonly hasSingularSource:boolean;
+}
 interface CausticsPipelines {
   readonly splatG0Layout: GPUBindGroupLayout;
   readonly splatG1Layout: GPUBindGroupLayout;
   readonly resolveLayout: GPUBindGroupLayout;
   readonly splatPipeline: GPUComputePipeline;
   readonly resolvePipeline: GPUComputePipeline;
+  readonly screenEventPipeline:GPUComputePipeline;readonly screenEventLayout:GPUBindGroupLayout;
 }
 
 function buildLightBasis(
@@ -219,6 +257,15 @@ export class RefractiveCausticsPass {
 
   private readonly pipelineStates = new Map<string, CausticsPipelines>();
   private readonly pipelineReady = new Map<string, Promise<void>>();
+  private zeroClosurePool:GPUBuffer|null=null;
+  private zeroFog:GPUBuffer|null=null;
+  private zeroAir:GPUBuffer|null=null;
+  private zeroAirTexture:GPUTexture|null=null;
+  private zeroAirSampler:GPUSampler|null=null;
+  private worldArena:GPUBuffer|null=null;
+  private worldArenaCapacity=0;private worldSupportSlots=0;private worldSupportCount=0;
+  private worldProduct:CausticWorldPhotonProduct|null=null;
+  private currentResolve:{command:GPUCommandContext;pipeline:CausticsPipelines;result:RefractiveCausticsEncodeResult}|null=null;
   private accumBuf: GPUBuffer | null = null;
   private accumBytes = 0;
   private tileWordsBuf: GPUBuffer | null = null;
@@ -254,6 +301,82 @@ export class RefractiveCausticsPass {
     return this.accumBuf;
   }
 
+  currentWorldPhotonProduct(command:GPUCommandContext):CausticWorldPhotonProduct|null{
+    return this.worldProduct?.commandId===command.id?this.worldProduct:null;
+  }
+  private mediumBindings(input: RefractiveCausticsEncodeInput): readonly GPUBindGroupEntry[] {
+    if (!input.sourceFog && !this.zeroFog) {
+      this.zeroFog = this.device.createBuffer({
+        label: "caustic actual no-gas profile",
+        size: FOG_UNIFORM_BYTES,
+        usage: GPUBufferUsage.UNIFORM
+      });
+      this.track(this.zeroFog, "buffer", FOG_UNIFORM_BYTES, this.zeroFog.label);
+    }
+    if (!input.sourceAir && !this.zeroAir) {
+      this.zeroAir = this.device.createBuffer({
+        label: "caustic no-Air binding",
+        size: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,
+        usage: GPUBufferUsage.UNIFORM
+      });
+      this.track(this.zeroAir, "buffer", PHYSICAL_ATMOSPHERE_UNIFORM_BYTES, this.zeroAir.label);
+      this.zeroAirTexture = this.device.createTexture({
+        label: "caustic no-Air unused LUT",
+        size: [1, 1],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      });
+      this.track(this.zeroAirTexture, "texture", 4, this.zeroAirTexture.label);
+      this.zeroAirSampler =
+        this.device.createSampler?.({ minFilter: "linear", magFilter: "linear" }) ??
+        ({} as GPUSampler);
+    }
+    return [
+      { binding: 7, resource: { buffer: input.sourceFog?.parametersBuffer ?? this.zeroFog! } },
+      { binding: 8, resource: { buffer: input.sourceAir?.parameters ?? this.zeroAir! } },
+      {
+        binding: 9,
+        resource: input.sourceAir?.luts.views.transmittance ?? this.zeroAirTexture!.createView()
+      },
+      { binding: 10, resource: input.sourceAir?.luts.sampler ?? this.zeroAirSampler! }
+    ];
+  }
+  private ensureWorldArena(command:GPUCommandContext,emitters:readonly RefractiveCausticEmitterGpuJob[],gridDim:number,lease:number,budget:number,omitted:number):GPUBuffer{
+    const jobCount=lease>0?emitters.length:0;
+    const slots=Math.ceil(jobCount/8)*8;
+    const supportBytes=slots*CAUSTIC_WORLD_EVENT_BYTES;
+    const base=CAUSTIC_WORLD_HEADER_BYTES+supportBytes;
+    const physical=Math.min(this.device.limits.maxBufferSize??Infinity,this.device.limits.maxStorageBufferBindingSize??Infinity);
+    const maximum=gridDim*gridDim*jobCount;
+    const oldCapacity=this.worldArena?Math.max(0,Math.floor((this.worldArena.size-base)/CAUSTIC_WORLD_EVENT_BYTES)):0;
+    const admittedBudget=Math.min(physical,Math.max(0,budget));
+    const target=Math.max(0,Math.min(maximum,Math.floor((admittedBudget-base)/CAUSTIC_WORLD_EVENT_BYTES)));
+    const canSupport=base+CAUSTIC_WORLD_EVENT_BYTES<=physical&&(admittedBudget>=base+CAUSTIC_WORLD_EVENT_BYTES||!!this.worldArena&&this.worldArena.size>=base+CAUSTIC_WORLD_EVENT_BYTES);
+    this.worldSupportSlots=canSupport?slots:0;this.worldSupportCount=canSupport?jobCount:0;
+    const capacity=canSupport?Math.min(maximum,Math.max(target,oldCapacity)):0;
+    const bytes=CAUSTIC_WORLD_HEADER_BYTES+this.worldSupportSlots*CAUSTIC_WORLD_EVENT_BYTES+Math.max(1,capacity)*CAUSTIC_WORLD_EVENT_BYTES;
+    if(!this.worldArena||this.worldArena.size<bytes||(!lease&&this.worldArena.size>bytes)){
+      this.releaseTracked(this.worldArena);
+      this.worldArena=this.device.createBuffer({label:"current world caustic photon events and support",size:bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
+      this.track(this.worldArena,"buffer",bytes,this.worldArena.label);
+    }
+    this.worldArenaCapacity=capacity;
+    const header=new Uint32Array(64);header[0]=lease>0?1:0;header[1]=header[2]=1;header[4]=capacity;header[8]=this.worldSupportSlots;header[9]=this.worldSupportCount;header[10]=omitted+(this.worldSupportCount===0?jobCount:0);
+    command.writeBuffer(this.worldArena,0,header.buffer,0,CAUSTIC_WORLD_HEADER_BYTES);
+    if(this.worldSupportCount>0){
+      const support=new ArrayBuffer(supportBytes),u=new Uint32Array(support),f=new Float32Array(support);
+      for(let i=0;i<jobCount;i++){
+        const job=emitters[i]!,n=i*24,src=job.sourceIdentity??[0xffffffff,0,0xffffffff,0],caster=job.casterIdentity??[0xffffffff,0xffffffff,0xffffffff,0xffffffff];
+        f.set(job.boxMin??[0,0,0],n);u[n+3]=Number(caster[0]!==0xffffffff)|(Number(src[2]!==0xffffffff)<<1)|((src[3]!&1)<<2);
+        f.set(job.boxMax??[0,0,0],n+4);u[n+7]=src[2]!;
+        f.set(job.origin,n+8);f[n+11]=job.cellMeasure;
+        f.set(job.radiometry,n+12);u[n+15]=gridDim*gridDim;
+        u.set(caster,n+16);u[n+20]=src[0]!;u[n+21]=src[1]!;
+      }
+      command.writeBuffer(this.worldArena,CAUSTIC_WORLD_HEADER_BYTES,support,0,support.byteLength);
+    }
+    return this.worldArena;
+  }
   get allocatedBytes(): number {
     return (
       (this.accumBuf !== null ? this.accumBytes : 0) +
@@ -262,7 +385,7 @@ export class RefractiveCausticsPass {
       (this.activeTilesTex !== null ? CAUSTIC_ACTIVE_TILES_BYTES : 0) +
       (this.paramsBuf !== null ? REFRACTIVE_CAUSTICS_PARAMS_BYTES : 0) +
       (this.fallbackRt2Tex !== null ? 8 : 0) +
-      (this.alphaContinuation?.byteLength ?? 0)
+      (this.alphaContinuation?.byteLength ?? 0)+(this.worldArena?.size??0)+(this.zeroFog?.size??0)+(this.zeroAir?.size??0)+(this.zeroAirTexture?4:0)+(this.zeroClosurePool?.size??0)
     );
   }
 
@@ -289,7 +412,7 @@ export class RefractiveCausticsPass {
     materialsCapacity: number,
     bankCount: number,
     withWpo = false,
-    partial = false
+    partial = false,physicalWorld=false
   ): RefractiveCausticsAlphaContinuation | null {
     if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 8) {
       return null;
@@ -305,12 +428,12 @@ export class RefractiveCausticsPass {
       this.alphaContinuation.maxPhotons >= totalPhotons &&
       this.alphaContinuation.sliceCapacity <= materialsCapacity &&
       this.alphaContinuation.bankCount === bankCount &&
-      this.alphaContinuation.withWpo === withWpo && this.alphaContinuation.partial === partial &&
+      this.alphaContinuation.withWpo === withWpo && this.alphaContinuation.partial === partial && this.alphaContinuation.physicalWorld===physicalWorld &&
       this.alphaContinuation.waveCapacity >= waves
     ) {
       return this.alphaContinuation;
     }
-    const key = `${maxPhotons}/${sliceCapacity}/${waves}/${bankCount}/${withWpo}/${partial}`;
+    const key = `${maxPhotons}/${sliceCapacity}/${waves}/${bankCount}/${withWpo}/${partial}/${physicalWorld}`;
     if (this.alphaContinuationPending !== null && this.alphaContinuationKey === key) {
       return null;
     }
@@ -328,7 +451,7 @@ export class RefractiveCausticsPass {
       waves,
       maxBytes,
       bankCount,
-      this.accounting, withWpo, partial
+      this.accounting, withWpo, partial,physicalWorld
     )
       .then((owner) => {
         if (this.destroyed || this.alphaContinuationKey !== key) {
@@ -403,6 +526,9 @@ export class RefractiveCausticsPass {
   /** Strictly releases all GPU buffers (`0 B`) when no refractive casters are active. */
   releaseResources(immediate = false): void {
     this.retireAlphaContinuation();
+    this.releaseTracked(this.zeroClosurePool,immediate);this.zeroClosurePool=null;
+    this.releaseTracked(this.zeroFog,immediate);this.releaseTracked(this.zeroAir,immediate);this.releaseTracked(this.zeroAirTexture,immediate);this.zeroFog=null;this.zeroAir=null;this.zeroAirTexture=null;this.zeroAirSampler=null;
+    this.releaseTracked(this.worldArena,immediate);this.worldArena=null;this.worldArenaCapacity=0;this.worldSupportSlots=0;this.worldSupportCount=0;this.worldProduct=null;this.currentResolve=null;
     if (
       this.accumBuf === null &&
       this.tileWordsBuf === null &&
@@ -427,17 +553,21 @@ export class RefractiveCausticsPass {
     this.activeTilesTex = null;
     this.activeTilesView = null;
     this.paramsBuf = null;
+    this.paramsBytes = 0;
     this.fallbackRt2Tex = null;
     this.lastPendingBufferValue = null;
     this.bindGroups.clear();
   }
 
-  private ensureResources(width: number, height: number): {
+  private paramsBytes = 0;
+
+  private ensureResources(width: number, height: number, paramChunks = 1): {
     readonly accumBuf: GPUBuffer;
     readonly tileWordsBuf: GPUBuffer;
     readonly indirectBuf: GPUBuffer;
     readonly activeTilesView: GPUTextureView;
     readonly paramsBuf: GPUBuffer;
+    readonly paramStride: number;
     readonly fallbackRt2Tex: GPUTexture;
   } {
     const halfW = Math.max(1, (width + 1) >>> 1);
@@ -492,13 +622,18 @@ export class RefractiveCausticsPass {
       this.activeTilesView = this.activeTilesTex.createView();
       this.bindGroups.clear();
     }
-    if (this.paramsBuf === null) {
+    const uniformAlign = Math.max(256, this.device.limits?.minUniformBufferOffsetAlignment ?? 256);
+    const paramStride = Math.ceil(REFRACTIVE_CAUSTICS_PARAMS_BYTES / uniformAlign) * uniformAlign;
+    const neededParamsBytes = Math.max(1, paramChunks) * paramStride;
+    if (this.paramsBuf === null || this.paramsBytes < neededParamsBytes) {
+      this.releaseTracked(this.paramsBuf, false);
       this.paramsBuf = this.device.createBuffer({
         label: "RefractiveCaustics/params",
-        size: REFRACTIVE_CAUSTICS_PARAMS_BYTES,
+        size: neededParamsBytes,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
-      this.track(this.paramsBuf, "buffer", REFRACTIVE_CAUSTICS_PARAMS_BYTES, this.paramsBuf.label);
+      this.paramsBytes = neededParamsBytes;
+      this.track(this.paramsBuf, "buffer", neededParamsBytes, this.paramsBuf.label);
       this.bindGroups.clear();
     }
     if (this.fallbackRt2Tex === null) {
@@ -516,15 +651,16 @@ export class RefractiveCausticsPass {
       indirectBuf: this.indirectBuf,
       activeTilesView: this.activeTilesView!,
       paramsBuf: this.paramsBuf,
+      paramStride,
       fallbackRt2Tex: this.fallbackRt2Tex
     };
   }
 
-  prepare(priority = PipelineCompilationPriority.Normal, withWpo = false, partial = false): Promise<void> {
-    if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 7) {
+  prepare(priority = PipelineCompilationPriority.Normal, withWpo = false, partial = false, physicalWorld = false): Promise<void> {
+    if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 8) {
       return Promise.resolve();
     }
-    const key = `${withWpo}/${partial}`;
+    const key = physicalWorld ? `${withWpo}/${partial}/true` : `${withWpo}/${partial}`;
     const existing = this.pipelineReady.get(key);
     if (existing !== undefined) return existing;
     const read = (binding: number): GPUBindGroupLayoutEntry => ({
@@ -540,7 +676,12 @@ export class RefractiveCausticsPass {
         { binding: 2, visibility: COMPUTE, buffer: { type: "storage" } },
         { binding: 3, visibility: COMPUTE, buffer: { type: "storage" } },
         { binding: 4, visibility: COMPUTE, buffer: { type: "storage" } },
-        { binding: 5, visibility: COMPUTE, storageTexture: { format: "r32uint", access: "write-only" } }
+        { binding: 5, visibility: COMPUTE, storageTexture: { format: "r32uint", access: "write-only" } },
+        { binding:6,visibility:COMPUTE,buffer:{type:"storage"} },
+        {binding:7,visibility:COMPUTE,buffer:{type:"uniform"}},
+        {binding:8,visibility:COMPUTE,buffer:{type:"uniform"}},
+        {binding:9,visibility:COMPUTE,texture:{sampleType:"float"}},
+        {binding:10,visibility:COMPUTE,sampler:{type:"filtering"}}
       ]
     });
     const splatG1Layout = this.device.createBindGroupLayout({
@@ -554,6 +695,22 @@ export class RefractiveCausticsPass {
         ...core8WindLayout(withWpo)
       ]
     });
+    const screenEventLayout=this.device.createBindGroupLayout({label:"caustics current world endpoint screen splat",entries:[
+      {binding:0,visibility:COMPUTE,buffer:{type:"uniform"}},
+      {binding:1,visibility:COMPUTE,texture:{sampleType:"depth"}},
+      {binding:2,visibility:COMPUTE,buffer:{type:"storage"}},
+      {binding:3,visibility:COMPUTE,buffer:{type:"storage"}},
+      {binding:4,visibility:COMPUTE,buffer:{type:"storage"}},
+      {binding:5,visibility:COMPUTE,storageTexture:{format:"r32uint",access:"write-only"}},
+      {binding:6,visibility:COMPUTE,buffer:{type:"read-only-storage"}},
+      {binding:7,visibility:COMPUTE,texture:{sampleType:"unfilterable-float"}},
+      {binding:8,visibility:COMPUTE,texture:{sampleType:"unfilterable-float"}},
+      {binding:9,visibility:COMPUTE,texture:{sampleType:"uint"}},
+      {binding:10,visibility:COMPUTE,texture:{sampleType:"uint"}},
+      {binding:11,visibility:COMPUTE,buffer:{type:"read-only-storage"}},
+      {binding:12,visibility:COMPUTE,buffer:{type:"read-only-storage"}},
+      {binding:13,visibility:COMPUTE,buffer:{type:"read-only-storage"}}
+    ]});
     const resolveLayout = this.device.createBindGroupLayout({
       label: "RefractiveCaustics/resolve g0",
       entries: [
@@ -564,7 +721,8 @@ export class RefractiveCausticsPass {
         { binding: 4, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 5, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 6, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
-        { binding: 7, visibility: COMPUTE, texture: { sampleType: "uint" } }
+        { binding: 7, visibility: COMPUTE, texture: { sampleType: "uint" } },
+        {binding:8,visibility:COMPUTE,texture:{sampleType:"uint"}}
       ]
     });
 
@@ -582,7 +740,7 @@ export class RefractiveCausticsPass {
         this.device.createComputePipelineAsync({
           label: "Caustics/RefractivePhotonSplat",
           layout: this.device.createPipelineLayout({ bindGroupLayouts: [splatG0Layout, splatG1Layout] }),
-          compute: { module: splatMod, entryPoint: "main" }
+          compute: { module: splatMod, entryPoint: "main",constants:{caustic_world_primary:Number(physicalWorld)} }
         }),
       { label: "Caustics/RefractivePhotonSplat", caller: "RefractiveCausticsPass", phase: "glass-caustics", priority }
     );
@@ -601,9 +759,15 @@ export class RefractiveCausticsPass {
         dependencies: [splatTracked.jobId]
       }
     );
-    const ready = Promise.all([splatTracked.promise, resolveTracked.promise])
-      .then(([splatPipeline, resolvePipeline]) => {
-        this.pipelineStates.set(key, { splatG0Layout, splatG1Layout, resolveLayout, splatPipeline, resolvePipeline });
+    const screenEventTracked=queue.runTracked(
+      ()=>this.device.createComputePipelineAsync({label:"Caustics/CurrentWorldEventsScreenSplat",
+        layout:this.device.createPipelineLayout({bindGroupLayouts:[screenEventLayout]}),
+        compute:{module:this.device.createShaderModule({code:CAUSTICS_SCREEN_EVENT_SPLAT_WGSL}),entryPoint:"main"}}),
+      {label:"Caustics/CurrentWorldEventsScreenSplat",caller:"RefractiveCausticsPass",phase:"glass-caustics",priority}
+    );
+    const ready = Promise.all([splatTracked.promise, resolveTracked.promise,screenEventTracked.promise])
+      .then(([splatPipeline, resolvePipeline,screenEventPipeline]) => {
+        this.pipelineStates.set(key, { splatG0Layout, splatG1Layout, resolveLayout, splatPipeline, resolvePipeline,screenEventPipeline,screenEventLayout });
       })
       .catch((error) => {
         this.pipelineReady.delete(key);
@@ -648,7 +812,7 @@ export class RefractiveCausticsPass {
     const hasPendingFailure =
       !validCount || gpuPendingCount! > 0 || Boolean(failureReason);
     const upgradesToExact =
-      !hasPendingFailure && cur.encoded && cur.outcome === "encoded";
+      !hasPendingFailure && cur.encoded && cur.outcome === "encoded"&&this.worldProduct?.commandId!==commandId;
     const nextQualification: RefractiveCausticsEncodeResult["qualification"] =
       hasPendingFailure
         ? cur.qualification === "unsupported"
@@ -681,12 +845,11 @@ export class RefractiveCausticsPass {
   }
 
   encodeDetailed(input: RefractiveCausticsEncodeInput): RefractiveCausticsEncodeResult {
-    this.lastPendingBufferValue = null;
+    this.lastPendingBufferValue = null;this.worldProduct=null;this.currentResolve=null;
     const rawCommandId = (input.command as { readonly id?: number }).id;
     const commandId = Number.isSafeInteger(rawCommandId) ? rawCommandId! : null;
     const preCulledCasters = Math.max(0, input.preCulledCasterCount ?? 0);
     const preCulledEmitters = Math.max(0, input.preCulledEmitterCount ?? 0);
-    const disableDemandCulling = input.disableDemandCulling === true;
     const finish = (
       encoded: boolean,
       outcome: RefractiveCausticsOutcome,
@@ -721,7 +884,7 @@ export class RefractiveCausticsPass {
       return result;
     };
 
-    if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 7) {
+    if (this.destroyed || this.device.limits.maxStorageBuffersPerShaderStage < 8) {
       return finish(
         false,
         "unsupported-capability",
@@ -730,7 +893,7 @@ export class RefractiveCausticsPass {
         0,
         this.destroyed
           ? "caustics pass destroyed"
-          : "device maxStorageBuffersPerShaderStage < 7 required for refractive caustics"
+          : "device maxStorageBuffersPerShaderStage < 8 required for refractive caustics"
       );
     }
     if (!input.shadowQuery.shadowInlineReady) {
@@ -755,9 +918,11 @@ export class RefractiveCausticsPass {
         "wind WPO auxiliary bindings pending for caustics"
       );
     }
-    const pipelineState = this.pipelineStates.get(`${withWpo}/${partial}`);
+    const physicalWorld = input.deferResolve === true && (input.worldSourceLease ?? 0) > 0;
+    const pipelineKey = physicalWorld ? `${withWpo}/${partial}/true` : `${withWpo}/${partial}`;
+    const pipelineState = this.pipelineStates.get(pipelineKey);
     if (pipelineState === undefined) {
-      void this.prepare(PipelineCompilationPriority.Material, withWpo, partial).catch(() => undefined);
+      void this.prepare(PipelineCompilationPriority.Material, withWpo, partial,physicalWorld).catch(() => undefined);
       return finish(
         false,
         "pending-dependency",
@@ -774,7 +939,7 @@ export class RefractiveCausticsPass {
         : input.casterBounds
           ? [input.casterBounds]
           : [];
-    const mergedCasters = input.revertSingleUnionGrid
+    const mergedCasters = input.deferResolve?rawCasters:input.revertSingleUnionGrid
       ? input.casterBounds
         ? [input.casterBounds]
         : []
@@ -799,86 +964,20 @@ export class RefractiveCausticsPass {
 
     const sunPeak = Math.max(input.sunIrradiance[0], input.sunIrradiance[1], input.sunIrradiance[2]);
     const sunPhysicallyPositive = input.sunActive !== false && sunPeak > 0;
-    const hasSun = disableDemandCulling
-      ? sunPhysicallyPositive
-      : input.sunActive !== false && sunPeak > 1e-4;
+    const hasSun = sunPhysicallyPositive;
     const punctual = input.punctualLights ?? [];
+    const rects=input.rectLights??[];
+    const hasPositiveRect=rects.some(r=>Math.max(...r.radiance)>0);
     const hasPositivePunctual = punctual.some(
       (light) => Math.max(light.colorIntensity[0], light.colorIntensity[1], light.colorIntensity[2]) > 0
     );
-    const casterHasPhysicalLightSupport = (box: RefractiveCasterWorldBounds): boolean => {
-      if (sunPhysicallyPositive || preCulledEmitters > 0) {
-        return true;
-      }
-      const cx = 0.5 * (box.min[0] + box.max[0]);
-      const cy = 0.5 * (box.min[1] + box.max[1]);
-      const cz = 0.5 * (box.min[2] + box.max[2]);
-      const halfDiag =
-        0.5 *
-        Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]);
-      for (const light of punctual) {
-        const peakI = Math.max(light.colorIntensity[0], light.colorIntensity[1], light.colorIntensity[2]);
-        if (!(peakI > 0)) {
-          continue;
-        }
-        const dx = cx - light.position[0];
-        const dy = cy - light.position[1];
-        const dz = cz - light.position[2];
-        const distCenter = Math.hypot(dx, dy, dz);
-        if (distCenter - halfDiag > light.range) {
-          continue;
-        }
-        if (light.isSpot && distCenter > 1e-6) {
-          const basis = buildLightBasis([dx / distCenter, dy / distCenter, dz / distCenter]);
-          const spotLen = Math.max(
-            Math.hypot(light.direction[0], light.direction[1], light.direction[2]),
-            1e-6
-          );
-          const sx = light.direction[0] / spotLen;
-          const sy = light.direction[1] / spotLen;
-          const sz = light.direction[2] / spotLen;
-          const cosCenter = basis.dir[0] * sx + basis.dir[1] * sy + basis.dir[2] * sz;
-          const sinHalfSubtend = Math.min(0.98, halfDiag / Math.max(distCenter, 1e-3));
-          const maxCosPossible = Math.cos(
-            Math.max(0, Math.acos(Math.min(Math.max(cosCenter, -1), 1)) - Math.asin(sinHalfSubtend))
-          );
-          if (maxCosPossible < light.cosOuter) {
-            continue;
-          }
-        }
-        return true;
-      }
-      return false;
-    };
-
-    const camPos = input.cameraPosition;
-    const casters: RefractiveCasterWorldBounds[] = [];
-    let culledIlluminatedCasterCount =
-      preCulledCasters > 0 && (sunPhysicallyPositive || hasPositivePunctual || preCulledEmitters > 0)
-        ? preCulledCasters
-        : 0;
-    let rangeCulledCasterCount = preCulledCasters;
-    for (const box of mergedCasters) {
-      if (!input.revertSingleUnionGrid && !disableDemandCulling && camPos !== undefined) {
-        const cx = 0.5 * (box.min[0] + box.max[0]);
-        const cy = 0.5 * (box.min[1] + box.max[1]);
-        const cz = 0.5 * (box.min[2] + box.max[2]);
-        if (Math.hypot(cx - camPos[0], cy - camPos[1], cz - camPos[2]) > 22.0) {
-          rangeCulledCasterCount++;
-          if (casterHasPhysicalLightSupport(box)) {
-            culledIlluminatedCasterCount++;
-          }
-          continue;
-        }
-      }
-      casters.push(box);
-    }
-
-    let thresholdCulledEmitterCount = preCulledEmitters;
-    let capTruncatedEmitterCount = 0;
-    if (sunPhysicallyPositive && !hasSun && casters.length > 0) {
-      thresholdCulledEmitterCount += casters.length;
-    }
+    // Camera distance is not a support condition for refracted light. Keep
+    // all admitted caster bounds; only actual source support may reject jobs.
+    const casters = mergedCasters;
+    const culledIlluminatedCasterCount=preCulledCasters;
+    const rangeCulledCasterCount=preCulledCasters;
+    let thresholdCulledEmitterCount=preCulledEmitters;
+    let capTruncatedEmitterCount=0;
 
     if (casters.length === 0) {
       const counts = {
@@ -890,11 +989,11 @@ export class RefractiveCausticsPass {
       if (culledIlluminatedCasterCount > 0 || thresholdCulledEmitterCount > 0) {
         return finish(
           false,
-          "demand-culled",
-          "provisional-approx",
+          "pending-dependency",
+          "pending",
           0,
           0,
-          "physically illuminated refractive caustic casters culled by camera distance heuristic",
+          "upstream caustic support omitted; complete source enumeration required",
           counts
         );
       }
@@ -909,7 +1008,7 @@ export class RefractiveCausticsPass {
       );
     }
 
-    if (!sunPhysicallyPositive && !hasPositivePunctual && preCulledEmitters === 0) {
+    if (!sunPhysicallyPositive && !hasPositivePunctual && !hasPositiveRect && preCulledEmitters === 0) {
       return finish(
         false,
         "known-zero",
@@ -940,10 +1039,6 @@ export class RefractiveCausticsPass {
       ];
       const basis = buildLightBasis(sunToScene);
       for (const box of casters) {
-        if (emitters.length >= REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
-          capTruncatedEmitterCount++;
-          continue;
-        }
         let uMin = Infinity;
         let uMax = -Infinity;
         let vMin = Infinity;
@@ -968,7 +1063,7 @@ export class RefractiveCausticsPass {
             }
           }
         }
-        const pad = 0.03;
+        const pad=input.deferResolve?Math.max(.03,(zMax-zMin+.1)*(input.sunTanRadius??.00465)):.03;
         const spanU = Math.max(uMax - uMin + pad * 2, 0.05);
         const spanV = Math.max(vMax - vMin + pad * 2, 0.05);
         const uMid = 0.5 * (uMin + uMax);
@@ -985,7 +1080,7 @@ export class RefractiveCausticsPass {
         ];
         const boxPad = 0.015;
         emitters.push({
-          origin,
+          origin,sourceIdentity:[0xffffffff,input.sunSourceRevision??0,0,1],casterIdentity:box.sourceIdentity,
           cellMeasure: (spanU * spanV) / (gridDim * gridDim),
           basisU: basis.u,
           spanU,
@@ -1024,15 +1119,24 @@ export class RefractiveCausticsPass {
           const halfDiag =
             0.5 *
             Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]);
-          if (distCenter - halfDiag > light.range) {
+          if (!Number.isFinite(light.range) || light.range < 0) {
+            thresholdCulledEmitterCount++;
             continue;
           }
-          if (distCenter <= halfDiag + 0.04) {
+          const authoredRadius=Math.max(0,light.radius??0);
+          // The present tangent-plane photon producer samples a pinhole.
+          // Authored finite spheres require their real emission support;
+          // Smooth with a true delta point uses the sampled-distance law.
+          if(authoredRadius>0){
+            thresholdCulledEmitterCount++;
+            continue;
+          }
+          if (distCenter <= 1e-6) {
             thresholdCulledEmitterCount++;
             continue;
           }
           const basis = buildLightBasis([dx / distCenter, dy / distCenter, dz / distCenter]);
-          if (light.isSpot) {
+          if (light.isSpot && distCenter > halfDiag) {
             const spotLen = Math.max(
               Math.hypot(light.direction[0], light.direction[1], light.direction[2]),
               1e-6
@@ -1041,7 +1145,7 @@ export class RefractiveCausticsPass {
             const sy = light.direction[1] / spotLen;
             const sz = light.direction[2] / spotLen;
             const cosCenter = basis.dir[0] * sx + basis.dir[1] * sy + basis.dir[2] * sz;
-            const sinHalfSubtend = Math.min(0.98, halfDiag / Math.max(distCenter, 1e-3));
+            const sinHalfSubtend = Math.min(1.0, halfDiag / distCenter);
             const maxCosPossible = Math.cos(
               Math.max(0, Math.acos(Math.min(Math.max(cosCenter, -1), 1)) - Math.asin(sinHalfSubtend))
             );
@@ -1049,14 +1153,6 @@ export class RefractiveCausticsPass {
               continue;
             }
           }
-          if (
-            !disableDemandCulling &&
-            (peakI <= 1e-3 || peakI / Math.max(distCenter * distCenter, 0.04) < 0.35)
-          ) {
-            thresholdCulledEmitterCount++;
-            continue;
-          }
-
           let tuMin = Infinity;
           let tuMax = -Infinity;
           let tvMin = Infinity;
@@ -1086,19 +1182,16 @@ export class RefractiveCausticsPass {
             thresholdCulledEmitterCount++;
             continue;
           }
-          if (emitters.length >= REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
-            capTruncatedEmitterCount++;
-            continue;
-          }
           const tanPad = 0.025;
-          tuMin = Math.max(-2.5, tuMin - tanPad);
-          tuMax = Math.min(2.5, tuMax + tanPad);
-          tvMin = Math.max(-2.5, tvMin - tanPad);
-          tvMax = Math.min(2.5, tvMax + tanPad);
+          tuMin -= tanPad;
+          tuMax += tanPad;
+          tvMin -= tanPad;
+          tvMax += tanPad;
           const tanSpanU = Math.max(tuMax - tuMin, 0.02);
           const tanSpanV = Math.max(tvMax - tvMin, 0.02);
           const boxPad = 0.015;
           emitters.push({
+            sourceIdentity:[light.sourceId??0xffffffff,light.sourceGeneration??0,light.isSpot?2:1,Number(light.sourceId!==undefined)],casterIdentity:box.sourceIdentity,
             origin: light.position,
             cellMeasure: (tanSpanU * tanSpanV) / (gridDim * gridDim),
             basisU: basis.u,
@@ -1106,7 +1199,8 @@ export class RefractiveCausticsPass {
             basisV: basis.v,
             spanV: tanSpanV,
             basisDir: basis.dir,
-            maxTraceOrRangeM: Math.max(light.range, distCenter + halfDiag + 1.0),
+            maxTraceOrRangeM: distCenter+halfDiag+0.1,
+            sourceRangeM:light.range,rectSmoothM2:light.smoothM2??0,
             radiometry: light.colorIntensity,
             isPunctual: true,
             lightRadiusM: light.radius ?? 0,
@@ -1119,41 +1213,66 @@ export class RefractiveCausticsPass {
             boxMin: [box.min[0] - boxPad, box.min[1] - boxPad, box.min[2] - boxPad] as const,
             boxMax: [box.max[0] + boxPad, box.max[1] + boxPad, box.max[2] + boxPad] as const,
             singleConvex: box.singleConvex === true,
-            upstreamUnoccluded: (() => {
-              const blk = box.opaqueBlockers;
-              if (!blk) return false;
-              const hMinX = Math.min(light.position[0], box.min[0]) + 0.01;
-              const hMaxX = Math.max(light.position[0], box.max[0]) - 0.01;
-              const hMinY = Math.min(light.position[1], box.min[1] + 0.02);
-              const hMaxY = Math.max(light.position[1], box.max[1]) - 0.01;
-              const hMinZ = Math.min(light.position[2], box.min[2]) + 0.01;
-              const hMaxZ = Math.max(light.position[2], box.max[2]) - 0.01;
-              for (let bi = 0; bi < blk.length; bi++) {
-                const ob = blk[bi]!;
-                if (
-                  ob[3] >= hMinX && ob[0] <= hMaxX &&
-                  ob[4] >= hMinY && ob[1] <= hMaxY &&
-                  ob[5] >= hMinZ && ob[2] <= hMaxZ
-                ) {
-                  return false;
-                }
-              }
-              return true;
-            })()
+            // A partial list of blocker boxes (and its shrunken segment)
+            // cannot certify the complete current visibility domain.
+            upstreamUnoccluded: false
           });
         }
       }
     }
 
-    // Size per-emitter photon grid after final emitter count is known so multi-caster + punctual scenes
-    // keep constant total photon work (~32k-65k photons, 100% energy-conserving via cellMeasure scaling)
-    // and stay within a tight <= 0.45 ms photon budget while 1-2 casters keep sharp 128x128 focus.
-    const finalGridDim = Math.max(
-      48,
-      (input.gridDim ??
-        (emitters.length <= 2 ? 128 : emitters.length <= 4 ? 96 : emitters.length <= 8 ? 80 : 64)) >>>
-        0
-    );
+    // Uniform Lambertian area emission, using real packed Le and actual
+    // transformed half axes. A fixed conservative tangent cone encloses every
+    // caster-corner / source-corner difference. No camera or strength gate.
+    for(const light of rects){
+      if(!(Math.max(...light.radiance)>0))continue;
+      const rr=light.rightHalf,uu=light.upHalf,n=light.direction,o=light.position;
+      const area=4*Math.hypot(rr[1]*uu[2]-rr[2]*uu[1],rr[2]*uu[0]-rr[0]*uu[2],rr[0]*uu[1]-rr[1]*uu[0]);
+      if(!Number.isFinite(area)||!(area>0)||!Number.isFinite(light.range)||!(Math.hypot(...n)>0)){
+        thresholdCulledEmitterCount++;continue;
+      }
+      const sourceCorners: [number,number,number][]=[];
+      for(const a of [-1,1])for(const b of [-1,1])sourceCorners.push([o[0]+a*rr[0]+b*uu[0],o[1]+a*rr[1]+b*uu[1],o[2]+a*rr[2]+b*uu[2]]);
+      for(const box of casters){
+        const center: [number,number,number]=[(box.min[0]+box.max[0])*0.5,(box.min[1]+box.max[1])*0.5,(box.min[2]+box.max[2])*0.5];
+        const boxCorners: [number,number,number][]=[];
+        for(let i=0;i<8;i++)boxCorners.push([i&1?box.max[0]:box.min[0],i&2?box.max[1]:box.min[1],i&4?box.max[2]:box.min[2]]);
+        const ndotMax=Math.max(...boxCorners.map(p=>(p[0]-o[0])*n[0]+(p[1]-o[1])*n[1]+(p[2]-o[2])*n[2]));
+        if(!light.twoSided&&ndotMax<=0)continue;
+        if(light.authoredDirectional){thresholdCulledEmitterCount++;continue;}
+        const axis:[number,number,number]=[center[0]-o[0],center[1]-o[1],center[2]-o[2]];
+        if(Math.hypot(...axis)<=1e-6){thresholdCulledEmitterCount++;continue;}
+        const basis=buildLightBasis(axis);
+        let uMin=Infinity,uMax=-Infinity,vMin=Infinity,vMax=-Infinity,reach=0,valid=true;
+        for(const a of sourceCorners)for(const b of boxCorners){
+          const x=b[0]-a[0],y=b[1]-a[1],z=b[2]-a[2];
+          reach=Math.max(reach,Math.hypot(x,y,z));
+          const depth=x*basis.dir[0]+y*basis.dir[1]+z*basis.dir[2];
+          if(!(depth>0.03)){valid=false;continue;}
+          const u=(x*basis.u[0]+y*basis.u[1]+z*basis.u[2])/depth;
+          const v=(x*basis.v[0]+y*basis.v[1]+z*basis.v[2])/depth;
+          uMin=Math.min(uMin,u);uMax=Math.max(uMax,u);vMin=Math.min(vMin,v);vMax=Math.max(vMax,v);
+        }
+        if(!Number.isFinite(reach)||!(reach>0)){thresholdCulledEmitterCount++;continue;}
+        const sourceBoxDisjoint=[0,1,2].some(k=>Math.max(...sourceCorners.map(p=>p[k]!))<box.min[k]!||Math.min(...sourceCorners.map(p=>p[k]!))>box.max[k]!);
+        // Pole crossing outside the actual caster bound has a full uniform
+        // hemisphere/sphere fallback. A possible emitter inside the medium
+        // needs initial-medium identity, not an invented vacuum.
+        if(!valid&&!sourceBoxDisjoint){thresholdCulledEmitterCount++;continue;}
+        const global=!valid;
+        const pad=0.025;uMin-=pad;uMax+=pad;vMin-=pad;vMax+=pad;
+        const spanU=global?1:Math.max(uMax-uMin,0.02),spanV=global?1:Math.max(vMax-vMin,0.02),boxPad=0.015;
+        const angularMeasure=global?Math.PI*(light.twoSided?4:2):spanU*spanV;
+        emitters.push({origin:o,sourceIdentity:[light.sourceId??0xffffffff,light.sourceGeneration??0,3,Number(light.sourceId!==undefined)],casterIdentity:box.sourceIdentity,cellMeasure:angularMeasure/(gridDim*gridDim),basisU:basis.u,spanU,basisV:basis.v,spanV,basisDir:basis.dir,
+          maxTraceOrRangeM:reach+0.1,radiometry:light.radiance,isPunctual:true,tanUMid:global?0:(uMin+uMax)*0.5,tanVMid:global?0:(vMin+vMax)*0.5,
+          rectRightHalf:rr,rectUpHalf:uu,rectNormal:n,rectTwoSided:light.twoSided,rectGlobalDirections:global,rectSmoothM2:light.smoothM2,sourceRangeM:light.range,
+          boxMin:[box.min[0]-boxPad,box.min[1]-boxPad,box.min[2]-boxPad],boxMax:[box.max[0]+boxPad,box.max[1]+boxPad,box.max[2]+boxPad],singleConvex:box.singleConvex===true,upstreamUnoccluded:false});
+      }
+    }
+
+    // Adding a positive emitter must not reduce the established per-caster
+    // sampling lattice. Work increases only because real support was omitted.
+    const finalGridDim = emitters.some(e=>e.rectNormal)?Math.ceil(Math.max(48,gridDim)/16)*16:Math.max(48,gridDim);
     if (finalGridDim !== gridDim) {
       const scale = (gridDim * gridDim) / (finalGridDim * finalGridDim);
       for (let i = 0; i < emitters.length; i++) {
@@ -1172,18 +1291,15 @@ export class RefractiveCausticsPass {
       thresholdCulledEmitterCount > 0 ||
       capTruncatedEmitterCount > 0;
 
+    // The existing uniform holds only 16 emitters. Do not publish a fixed
+    // prefix or claim omitted near/pole-crossing projection as known zero.
+    // A later complete source-domain representation may remove this limit.
+    if(anyHeuristicDrop&&(!input.deferResolve||emitters.length===0)){
+      return finish(false,capTruncatedEmitterCount>0?"unsupported-capability":"pending-dependency",
+        capTruncatedEmitterCount>0?"unsupported":"pending",casters.length,emitters.length,
+        capTruncatedEmitterCount>0?"positive caustic source set exceeds emitter ABI; no prefix published":"positive caustic support omitted upstream or current pinhole/projection ABI cannot represent authored source",cullingCounts);
+    }
     if (emitters.length === 0) {
-      if (anyHeuristicDrop) {
-        return finish(
-          false,
-          "demand-culled",
-          "provisional-approx",
-          casters.length,
-          0,
-          "positive-support caustic emitters culled by irradiance or projection heuristic",
-          cullingCounts
-        );
-      }
       return finish(
         false,
         "known-zero",
@@ -1212,33 +1328,18 @@ export class RefractiveCausticsPass {
       );
     }
 
-    const { accumBuf, tileWordsBuf, indirectBuf, activeTilesView, paramsBuf, fallbackRt2Tex } =
-      this.ensureResources(input.width, input.height);
+    const emitterChunks = Math.max(1, Math.ceil(emitters.length / REFRACTIVE_CAUSTICS_MAX_EMITTERS));
+    const { accumBuf, tileWordsBuf, indirectBuf, activeTilesView, paramsBuf, paramStride, fallbackRt2Tex } =
+      this.ensureResources(input.width, input.height, emitterChunks);
     const hasNormalRt2 = input.deferredRt2 != null && !input.revertSingleUnionGrid;
-    const packed = packRefractiveCausticsParams(
-      {
-        viewProjection: input.viewProjection,
-        inverseViewProjection: input.inverseViewProjection,
-        cameraPosition: input.cameraPosition,
-        preExposure: input.preExposure,
-        width: input.width,
-        height: input.height,
-        gridDim: finalGridDim,
-        flags: hasNormalRt2 ? 1 : 0,
-        emitters
-      },
-      this.paramsData
-    );
-    input.command.writeBuffer(paramsBuf, 0, packed, 0, REFRACTIVE_CAUSTICS_PARAMS_BYTES);
     input.command.writeBuffer(indirectBuf, 0, CAUSTIC_INDIRECT_INIT.buffer, 0, CAUSTIC_INDIRECT_BYTES);
 
     input.command.gpu_encoder.clearBuffer(accumBuf, 0, this.accumBytes);
     input.command.gpu_encoder.clearBuffer(tileWordsBuf, 0, this.tileWordsBytes);
-    input.command.gpu_encoder.copyTextureToTexture(
-      { texture: input.hdrIn },
-      { texture: input.hdrOut },
-      [input.width, input.height, 1]
-    );
+    const sourceLease=input.worldSourceLease??0;
+    const worldRequested=sourceLease>0&&input.deferResolve===true;
+    const worldArena=this.ensureWorldArena(input.command,emitters,finalGridDim,sourceLease,input.worldPhotonBudgetBytes??0,thresholdCulledEmitterCount+culledIlluminatedCasterCount+(input.unsupportedWorldCasterCount??0));
+    const mediumEntries=this.mediumBindings(input);
 
     const sceneDepthView = input.sceneDepth.createView({ aspect: "depth-only" });
     const coverage = input.coverageMaterials ?? null;
@@ -1247,50 +1348,13 @@ export class RefractiveCausticsPass {
       this.retireAlphaContinuation();
     }
     const geometry = input.shadowQuery.geometryAttributeResources;
-    const totalPhotons = finalGridDim * finalGridDim * emitters.length;
+    const totalPhotons = finalGridDim * finalGridDim * Math.min(REFRACTIVE_CAUSTICS_MAX_EMITTERS,emitters.length);
     const alphaOwner =
       coverage !== null && coverage.materials.hasCoverage && geometry !== null
-        ? this.ensureAlphaContinuation(totalPhotons, coverage.materials.capacity, geometry.bankCount, withWpo, partial)
+        ? this.ensureAlphaContinuation(totalPhotons, coverage.materials.capacity, geometry.bankCount, withWpo, partial,physicalWorld)
         : null;
-    let alphaResult = null;
-    if (alphaOwner !== null && coverage !== null) {
-      const feedback = coverage.acquireVtQueryFeedback(input.command);
-      alphaResult = alphaOwner.encodeFrame(input.command, input.shadowQuery, coverage.materials, {
-        paramsBuf,
-        sceneDepthView,
-        accumBuf,
-        tileWordsBuf,
-        indirectBuf,
-        activeTilesView,
-        gridDim: finalGridDim,
-        emitterCount: emitters.length,
-        waves: GI_MAX_MASK_CONTINUATION_STEPS,
-        shadow: { smoothNormals: true },
-        feedback,
-        beginPass: (label) => beginNativeComputePass(input.command.gpu_encoder, 384, { label })
-      });
-    }
-    if (hasMask && alphaResult === null) {
-      return finish(
-        false,
-        "pending-dependency",
-        "pending",
-        casters.length,
-        emitters.length,
-        "masked alpha continuation pending for caustics",
-        cullingCounts
-      );
-    }
-    if (alphaResult !== null) {
-      this.alphaTelemetry = {
-        active: true,
-        maxPhotons: alphaOwner!.maxPhotons,
-        sliceCapacity: alphaOwner!.sliceCapacity,
-        encodedSlices: alphaResult.encodedSlices,
-        wavesPerSlice: alphaResult.wavesPerSlice,
-        scratchBytes: alphaResult.scratchBytes
-      };
-    } else {
+    let totalAlphaSlices = 0;
+    if (alphaOwner === null && !hasMask) {
       this.alphaTelemetry = {
         active: false,
         maxPhotons: this.alphaContinuation?.maxPhotons ?? 0,
@@ -1299,48 +1363,132 @@ export class RefractiveCausticsPass {
         wavesPerSlice: 0,
         scratchBytes: this.alphaContinuation?.byteLength ?? 0
       };
-      const splatG0 = this.bindGroups.create(this.device, {
-        layout: pipelineState.splatG0Layout,
-        entries: [
-          { binding: 0, resource: { buffer: paramsBuf } },
-          { binding: 1, resource: sceneDepthView },
-          { binding: 2, resource: { buffer: accumBuf } },
-          { binding: 3, resource: { buffer: tileWordsBuf } },
-          { binding: 4, resource: { buffer: indirectBuf } },
-          { binding: 5, resource: activeTilesView }
-        ]
-      });
+      const chunkDispatches: Array<{ readonly group: GPUBindGroup; readonly count: number }> = [];
+      for (let base = 0, chunkIdx = 0; base < emitters.length; base += REFRACTIVE_CAUSTICS_MAX_EMITTERS, chunkIdx++) {
+        const batch = emitters.slice(base, base + REFRACTIVE_CAUSTICS_MAX_EMITTERS);
+        const packed = packRefractiveCausticsParams(
+          {
+            viewProjection: input.viewProjection,
+            inverseViewProjection: input.inverseViewProjection,
+            cameraPosition: input.cameraPosition,
+            preExposure: input.preExposure,
+            width: input.width,
+            height: input.height,
+            gridDim: finalGridDim,
+            flags: (hasNormalRt2 ? 1 : 0) | (worldRequested ? 2 : 0) | (((input.receiverFrameIndex ?? 0) & 127) << 16),
+            sampleSeed: ((commandId ?? 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0,
+            sourceLease,
+            sourceJobBase: base,
+            sunTanRadius: input.sunTanRadius,
+            sourceHasAir: !!input.sourceAir,
+            sourceClouds: input.sourceClouds,
+            emitters: batch
+          },
+          this.paramsData
+        );
+        const chunkOffset = chunkIdx * paramStride;
+        input.command.writeBuffer(paramsBuf, chunkOffset, packed, 0, REFRACTIVE_CAUSTICS_PARAMS_BYTES);
+        const splatG0 = this.bindGroups.create(this.device, {
+          layout: pipelineState.splatG0Layout,
+          entries: [
+            {
+              binding: 0,
+              resource: {
+                buffer: paramsBuf,
+                offset: chunkOffset,
+                size: REFRACTIVE_CAUSTICS_PARAMS_BYTES
+              }
+            },
+            { binding: 1, resource: sceneDepthView },
+            { binding: 2, resource: { buffer: accumBuf } },
+            { binding: 3, resource: { buffer: tileWordsBuf } },
+            { binding: 4, resource: { buffer: indirectBuf } },
+            { binding: 5, resource: activeTilesView },
+            { binding: 6, resource: { buffer: worldArena } },
+            ...mediumEntries
+          ]
+        });
+        chunkDispatches.push({ group: splatG0, count: batch.length });
+      }
       const splatPass = beginNativeComputePass(input.command.gpu_encoder, 384, {
         label: "Caustics/RefractivePhotonSplat"
       });
       splatPass.setPipeline(pipelineState.splatPipeline);
-      splatPass.setBindGroup(0, splatG0);
       splatPass.setBindGroup(1, g1);
-      splatPass.dispatchWorkgroups(Math.ceil(finalGridDim / 8), Math.ceil(finalGridDim / 4), emitters.length);
+      const groupsX = Math.ceil(finalGridDim / 8);
+      const groupsY = Math.ceil(finalGridDim / 4);
+      for (const dispatch of chunkDispatches) {
+        splatPass.setBindGroup(0, dispatch.group);
+        splatPass.dispatchWorkgroups(groupsX, groupsY, dispatch.count);
+      }
       splatPass.end();
+    } else {
+      for (let base = 0; base < emitters.length; base += REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
+        const batch = emitters.slice(base, base + REFRACTIVE_CAUSTICS_MAX_EMITTERS);
+        const packed = packRefractiveCausticsParams(
+          {
+            viewProjection: input.viewProjection,
+            inverseViewProjection: input.inverseViewProjection,
+            cameraPosition: input.cameraPosition,
+            preExposure: input.preExposure,
+            width: input.width,
+            height: input.height,
+            gridDim: finalGridDim,
+            flags: (hasNormalRt2 ? 1 : 0) | (worldRequested ? 2 : 0) | (((input.receiverFrameIndex ?? 0) & 127) << 16),
+            sampleSeed: ((commandId ?? 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0,
+            sourceLease,
+            sourceJobBase: base,
+            sunTanRadius: input.sunTanRadius,
+            sourceHasAir: !!input.sourceAir,
+            sourceClouds: input.sourceClouds,
+            emitters: batch
+          },
+          this.paramsData
+        );
+        input.command.writeBuffer(paramsBuf, 0, packed, 0, REFRACTIVE_CAUSTICS_PARAMS_BYTES);
+        let alphaResult = null;
+        if (alphaOwner !== null && coverage !== null) {
+          const feedback = coverage.acquireVtQueryFeedback(input.command);
+          alphaResult = alphaOwner.encodeFrame(input.command, input.shadowQuery, coverage.materials, {
+            paramsBuf,
+            sceneDepthView,
+            worldArena,
+            mediumEntries,
+            accumBuf,
+            tileWordsBuf,
+            indirectBuf,
+            activeTilesView,
+            gridDim: finalGridDim,
+            emitterCount: batch.length,
+            waves: GI_MAX_MASK_CONTINUATION_STEPS,
+            shadow: { smoothNormals: true },
+            feedback,
+            beginPass: (label) => beginNativeComputePass(input.command.gpu_encoder, 384, { label })
+          });
+        }
+        if (hasMask && alphaResult === null) {
+          return finish(
+            false,
+            "pending-dependency",
+            "pending",
+            casters.length,
+            emitters.length,
+            "masked alpha continuation pending for caustics",
+            cullingCounts
+          );
+        }
+        if (alphaResult !== null) {
+          this.alphaTelemetry = {
+            active: true,
+            maxPhotons: alphaOwner!.maxPhotons,
+            sliceCapacity: alphaOwner!.sliceCapacity,
+            encodedSlices: (totalAlphaSlices += alphaResult.encodedSlices),
+            wavesPerSlice: alphaResult.wavesPerSlice,
+            scratchBytes: alphaResult.scratchBytes
+          };
+        }
+      }
     }
-
-    const rt2Tex = input.deferredRt2 ?? fallbackRt2Tex;
-    const resolveG0 = this.bindGroups.create(this.device, {
-      layout: pipelineState.resolveLayout,
-      entries: [
-        { binding: 0, resource: { buffer: paramsBuf } },
-        { binding: 1, resource: input.deferredRt0.createView() },
-        { binding: 2, resource: rt2Tex.createView() },
-        { binding: 3, resource: sceneDepthView },
-        { binding: 4, resource: { buffer: accumBuf } },
-        { binding: 5, resource: input.hdrIn.createView() },
-        { binding: 6, resource: input.hdrOut.createView() },
-        { binding: 7, resource: activeTilesView }
-      ]
-    });
-    const resolvePass = beginNativeComputePass(input.command.gpu_encoder, 385, {
-      label: "Caustics/BilateralResolve"
-    });
-    resolvePass.setPipeline(pipelineState.resolvePipeline);
-    resolvePass.setBindGroup(0, resolveG0);
-    resolvePass.dispatchWorkgroupsIndirect(indirectBuf, 0);
-    resolvePass.end();
 
     const pendingRecord = Object.freeze({
       buffer: indirectBuf,
@@ -1358,26 +1506,83 @@ export class RefractiveCausticsPass {
       }
     });
 
-    if (anyHeuristicDrop) {
-      return finish(
-        true,
-        "encoded-culled",
-        "provisional-approx",
-        casters.length,
-        emitters.length,
-        "subset of physically illuminated caustic casters or emitters culled by demand budget",
-        cullingCounts
-      );
-    }
-    return finish(
-      true,
-      "encoded",
-      "pending",
-      casters.length,
-      emitters.length,
-      "caustics GPU pending counter unread",
-      cullingCounts
+    const result=finish(
+      true,"encoded",worldRequested?"provisional-approx":"pending",casters.length,emitters.length,worldRequested?"bounded actual solid-chain photon product; total path ownership unresolved":"caustics GPU pending counter unread",cullingCounts
     );
+    if(worldRequested&&commandId!==null){
+      this.worldProduct=Object.freeze({events:worldArena,args:worldArena,eventsOffsetBytes:CAUSTIC_WORLD_HEADER_BYTES+this.worldSupportSlots*CAUSTIC_WORLD_EVENT_BYTES,capacity:this.worldArenaCapacity,commandId,leaseSerial:sourceLease,supports:worldArena,supportOffsetBytes:CAUSTIC_WORLD_HEADER_BYTES,supportCount:this.worldSupportCount,hasSingularSource:emitters.some(e=>e.casterIdentity?.[0]!==undefined&&e.casterIdentity[0]!==0xffffffff&&e.sourceIdentity!==undefined&&e.sourceIdentity[0]!==0xffffffff&&e.sourceIdentity[3]!==0&&(e.sourceIdentity[2]===1||e.sourceIdentity[2]===2)&&(e.lightRadiusM??0)===0)});
+      input.command.onAborted.addOne(()=>{if(this.worldProduct?.commandId===commandId)this.worldProduct=null;});
+    }
+    this.currentResolve={command:input.command,pipeline:pipelineState,result};
+    if(!input.deferResolve){
+      if(!input.hdrIn||!input.hdrOut||!input.deferredRt0)throw Error("caustic resolve requires actual HDR/GBuffer input/output");
+      this.resolveCurrentPhotonProducts(input.command,{...input,hdrIn:input.hdrIn,hdrOut:input.hdrOut,deferredRt0:input.deferredRt0});
+    }
+    return result;
+  }
+  resolveCurrentPhotonProducts(command:GPUCommandContext,input:{width:number;height:number;deferredRt0:GPUTexture;deferredRt2?:GPUTexture|null;sceneDepth:GPUTexture;hdrIn:GPUTexture;hdrOut:GPUTexture;receiver?:{rt1:GPUTexture;winner:GPUTexture;instances:GPUBuffer;ordinals:GPUBuffer;closurePool:GPUBuffer|null}}):RefractiveCausticsEncodeResult|null{
+    const current=this.currentResolve;
+    if(!current||current.command!==command||!this.paramsBuf||!this.accumBuf||!this.indirectBuf||!this.activeTilesView||!this.fallbackRt2Tex)return null;
+    const pipelineState=current.pipeline,paramsBuf=this.paramsBuf,accumBuf=this.accumBuf,indirectBuf=this.indirectBuf,activeTilesView=this.activeTilesView,fallbackRt2Tex=this.fallbackRt2Tex;
+    const sceneDepthView=input.sceneDepth.createView();
+    command.gpu_encoder.copyTextureToTexture({texture:input.hdrIn},{texture:input.hdrOut},[input.width,input.height,1]);
+    const source=this.currentWorldPhotonProduct(command);
+    if(source&&!source.hasSingularSource){this.currentResolve=null;return current.result;}
+    if(source&&(!input.receiver||!input.deferredRt2||!this.tileWordsBuf)){
+      const pending=Object.freeze({...current.result,qualification:"pending" as const,reason:"current singular caustic Native receiver closure/identity unavailable"});
+      this.lastEncodeResultValue=pending;this.currentResolve=null;return pending;
+    }
+    if(source&&this.tileWordsBuf&&input.receiver&&input.deferredRt2){
+      const receiver=input.receiver;
+      if(!receiver.closurePool&&!this.zeroClosurePool){
+        // Actual no-extended-material sparse pool marker, never a fake closure.
+        this.zeroClosurePool=this.device.createBuffer({label:"caustic absent Native sparse closure pool",size:16,usage:GPUBufferUsage.STORAGE});
+        this.track(this.zeroClosurePool,"buffer",16,this.zeroClosurePool.label);
+      }
+      const group=this.bindGroups.create(this.device,{layout:pipelineState.screenEventLayout,entries:[
+        {binding:0,resource:{buffer:paramsBuf,offset:0,size:REFRACTIVE_CAUSTICS_PARAMS_BYTES}},{binding:1,resource:sceneDepthView},
+        {binding:2,resource:{buffer:accumBuf}},{binding:3,resource:{buffer:this.tileWordsBuf}},
+        {binding:4,resource:{buffer:indirectBuf}},{binding:5,resource:activeTilesView},{binding:6,resource:{buffer:source.events}},
+        {binding:7,resource:input.deferredRt0.createView()},{binding:8,resource:receiver.rt1.createView()},
+        {binding:9,resource:input.deferredRt2.createView()},{binding:10,resource:receiver.winner.createView()},
+        {binding:11,resource:{buffer:receiver.instances}},{binding:12,resource:{buffer:receiver.ordinals}},
+        {binding:13,resource:{buffer:receiver.closurePool??this.zeroClosurePool!}}
+      ]});
+      const pass=beginNativeComputePass(command.gpu_encoder,384,{label:"Caustics/CurrentWorldEventsScreenSplat"});
+      pass.setPipeline(pipelineState.screenEventPipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroupsIndirect(source.args,0);pass.end();
+    }
+    const rt2Tex = input.deferredRt2 ?? fallbackRt2Tex;
+    const resolveG0 = this.bindGroups.create(this.device, {
+      layout: pipelineState.resolveLayout,
+      entries: [
+        {
+          binding: 0,
+          resource: {
+            buffer: paramsBuf,
+            offset: 0,
+            size: REFRACTIVE_CAUSTICS_PARAMS_BYTES
+          }
+        },
+        { binding: 1, resource: input.deferredRt0.createView() },
+        { binding: 2, resource: rt2Tex.createView() },
+        { binding: 3, resource: sceneDepthView },
+        { binding: 4, resource: { buffer: accumBuf } },
+        { binding: 5, resource: input.hdrIn.createView() },
+        { binding: 6, resource: input.hdrOut.createView() },
+        { binding: 7, resource: activeTilesView },
+        {binding:8,resource:(input.receiver?.winner??fallbackRt2Tex).createView()}
+      ]
+    });
+    const resolvePass = beginNativeComputePass(command.gpu_encoder, 385, {
+      label: "Caustics/BilateralResolve"
+    });
+    resolvePass.setPipeline(pipelineState.resolvePipeline);
+    resolvePass.setBindGroup(0, resolveG0);
+    resolvePass.dispatchWorkgroupsIndirect(indirectBuf, 0);
+    resolvePass.end();
+
+    this.currentResolve=null;
+    return current.result;
   }
 
   destroy(): void {

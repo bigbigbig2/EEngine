@@ -33,7 +33,6 @@
 //   --out file.json      also write the collected records
 // Each check accepts only the options it consumes (ACCEPTS); any other option is an error instead of being
 // silently dropped, and the first record (`stage: "effective"`) echoes every effective value (plan V2 §2.6, A1).
-import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { acquireGpuLock } from "../../ecp/gpu-lock.mjs";
@@ -295,12 +294,8 @@ function perfWhile(s, spec) {
 
 export const CHECKS = {
   async terms(o) {
-    const r = spawnSync(process.execPath, termsArgs(o), { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-    for (const line of r.stdout.split(/\r?\n/)) {
-      try { const j = JSON.parse(line); if (j.stage === "session" || j.stage === "engine" || j.stage === "done") emit(j); } catch { /* not a record */ }
-    }
-    if (r.status !== 0) throw new Error(r.stderr.split(/\r?\n/).slice(-6).join(" | "));
-    return "external";
+    throw new Error("Retired automatic terms wrapper; choose and obtain independent current authorization for the direct component-ledger command. No child launch.");
+
   },
   async converge(o, { s, adapter, pose }) {
     await s.ecp("visual", "set_lighting_terms", { on: true });

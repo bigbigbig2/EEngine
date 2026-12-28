@@ -21,19 +21,19 @@ import {GPU_INSTANCE_RECORD_WGSL} from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import {evaluationImageKernels} from "./texture-fixture.mjs";
 import {decodeFloat16} from "../../.test-dist/core/Float16.js";
 
-const W=160,H=120,PIXELS=W*H,WORDS=108,PITCH=256*Math.ceil(W*8/256),THICKNESS=.25,IOR=1.5,TINT=[.8,.9,.95],SIGMA=[.8,.35,.12],TOL=.025;
+const W=160,H=120,PIXELS=W*H,WORDS=128,PITCH=256*Math.ceil(W*8/256),THICKNESS=.25,IOR=1.5,TINT=[.8,.9,.95],SIGMA=[.8,.35,.12],TOL=.025;
 const base=GI_SCENE_RAY_WGSL+GI_SECONDARY_MATERIAL_WGSL+`
 struct GlassFrame {invVP:mat4x4f,vp:mat4x4f,camera:vec4f,dims:vec4u,batch:vec4u}
 struct Audit {
  identity:vec4u,geometry:vec4u,ray:vec4f,tint:vec4f,sigma:vec4f,origin:vec4f,entry:vec4f,
- interval:vec4f,counters:vec4u,terminal:vec4f,outgoing:vec4f,proof:vec4f,diag0:vec4u,diag1:vec4u,diag2:vec4u,diag3:vec4u,diag4:vec4u,diag5:vec4u,after:vec4u,finalPath:vec4u,finalMedium:vec4u,finalLocal:vec4f,lastHit:vec4u,lastRayOrigin:vec4f,lastRayDirection:vec4f,lastRayRules:vec4u,lastPhysicalOrigin:vec4f
+ interval:vec4f,counters:vec4u,terminal:vec4f,outgoing:vec4f,proof:vec4f,diag0:vec4u,diag1:vec4u,diag2:vec4u,diag3:vec4u,diag4:vec4u,diag5:vec4u,after:vec4u,finalPath:vec4u,finalMedium:vec4u,finalLocal:vec4f,lastHit:vec4u,lastRayOrigin:vec4f,lastRayDirection:vec4f,lastRayRules:vec4u,lastPhysicalOrigin:vec4f,guidePrimary:vec4f,guideNormal:vec4f,guideLocal:vec4f,guideEnd:vec4f,guideIdentity:vec4u
 }
 @group(0) @binding(0) var<uniform> cfg:GlassFrame;
 @group(0) @binding(1) var<storage,read> tiles:array<u32>;
 @group(0) @binding(2) var<uniform> actual:vec4u;
 @group(0) @binding(3) var<storage,read_write> records:array<Audit>;
 fn pixel(i:u32)->vec2u{
- let tile=tiles[cfg.batch.x+i/64u];return vec2u(tile&65535u,tile>>16u)*8u+vec2u(i&7u,(i>>3u)&7u);
+ let packed=tiles[cfg.batch.x+i];return vec2u(packed&65535u,packed>>16u);
 }
 fn record_at(i:u32)->u32{let p=pixel(i);if any(p>=cfg.dims.xy){return 0xffffffffu;}return p.y*cfg.dims.x+p.x;}
 `;
@@ -142,6 +142,10 @@ fn fgi_rgb_valid(v:vec3f)->bool{return all(v>=vec3f(0.0))&&all(v<=vec3f(3.402823
   let z=bitcast<f32>(records[at].diag5.x);if records[at].diag0.x!=1u||!(z>0.0&&z<=1.0){return;}
   records[at].outgoing=outgoing[i];
   if i<arrayLength(&paths){let p=paths[i];records[at].finalPath=p.state;records[at].finalMedium=p.medium.header;records[at].finalLocal=p.local;}
+  let n=cfg.batch.y;
+  if arrayLength(&outgoing)>=6u*n{
+    records[at].guidePrimary=outgoing[n+i];records[at].guideNormal=outgoing[2u*n+i];records[at].guideLocal=outgoing[3u*n+i];records[at].guideEnd=outgoing[4u*n+i];records[at].guideIdentity=bitcast<vec4u>(outgoing[5u*n+i]);
+  }
  }
 }`;
 const close=(a,b,t)=>Math.abs(a-b)<=t;
@@ -155,7 +159,10 @@ export async function runTransportGlassOrderedSolidGpu(){
  const renderer=new Renderer({imageTextureKernels:await evaluationImageKernels(),enableVsm:true,autoExposure:false,fixedExposure:1,
   globalIllumination:{enabled:false},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false}});
  const oldGlass=SolidGlassRefractionPass.prototype.encode,oldAdapter=GlassSecondaryTransport.prototype.encode,oldSecondary=SecondaryTransport.prototype.encode,oldMaterials=GiSceneMaterials.prototype.encode,oldPreparePrimary=SecondaryTransport.prototype.preparePrimary;
- let device,prevTexture,target,probe,read,outputRead,pendingRead,preQualifyPipe,firstPipe,continuedPipe,outputPipe,active=null,continuation=null,captured=0,preExposure=1,leaseSerial=0,actualSolution=false;
+ let device,prevTexture,target,probe,read,outputRead,pendingRead,countRead,motionRead,guideMotion,preQualifyPipe,firstPipe,continuedPipe,outputPipe,active=null,continuation=null,captured=0,preExposure=1,leaseSerial=0,actualSolution=false;
+ let previousActualVP=null,currentActualVP=null,currentGuidePrev=null,staticMotionResult=null,motionStage=0;
+ let historyStage=0,historyCaptured=false,historySupport=null,originalResult=null;
+ const historyA=[],historyB=[],historySource=[];let lastCandidate=false,lastAdapterObject=null,lastSecondaryOwner=null,finalHistoryResult=null,retiredGuide=null,retiredHistory=null;
  const errors=[];let frames=0,last=null;
  try{
   await renderer.initialize({context:new OffscreenCanvas(W,H).getContext("webgpu")});device=renderer.device;device.addEventListener("uncapturederror",e=>errors.push(e.error.message));
@@ -165,31 +172,37 @@ export async function runTransportGlassOrderedSolidGpu(){
   probe=device.createBuffer({size:PIXELS*WORDS*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
   read=device.createBuffer({size:probe.size,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
   outputRead=device.createBuffer({size:PITCH*H,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
-  pendingRead=device.createBuffer({size:16,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+  pendingRead=device.createBuffer({size:32,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+  countRead=device.createBuffer({size:16,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+  motionRead=device.createBuffer({size:PITCH*H,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+  guideMotion=device.createTexture({size:[W,H],format:"rgba16float",usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING});
   const binding=(binding,buffer,size)=>({binding,resource:{buffer,...(size===undefined?{}:{size})}});
   const dispatch=(cmd,pipe,adapter,args,extra)=>{
     const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[binding(0,adapter.params),binding(1,adapter.tiles),binding(2,args,16),binding(3,probe),...extra]});
     const pass=cmd.gpu_encoder.beginComputePass({label:"read-only actual ordered solid audit"});pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.dispatchWorkgroupsIndirect(args,0);pass.end();
   };
   GlassSecondaryTransport.prototype.encode=function(input,context,...rest){
-    const prior=active;active={adapter:this,context,input};try{return oldAdapter.call(this,input,context,...rest);}finally{active=prior;}
+    const prior=active;active={adapter:this,context,input};lastAdapterObject=this;lastSecondaryOwner=context.owner;
+    if(historyStage){const q=context.worldQuery.query,m=context.worldQuery.fullMaterials?.materials;historySupport={currentAuthored:context.currentAuthoredOpticalContent,cache:!!context.cache,physical:!!context.physical,fog:!!context.fog?.enabled,source:context.environmentSource,direct:context.directEnvironment,wind:q?.hasWindGeometry,missing:q?.hasMissingSubtrees,alpha:q?.hasAlphaTestedGeometry,virtual:m?.virtual,secondaryVirtual:m?.secondaryVirtual};}
+    try{return oldAdapter.call(this,input,context,...rest);}finally{active=prior;}
   };
   SecondaryTransport.prototype.preparePrimary=function(...args){
     const scratch=oldPreparePrimary.apply(this,args);if(active&&active.context.owner===this&&scratch&&!active.scratch)active.scratch=scratch;return scratch;
   };
   SecondaryTransport.prototype.encode=function(cmd,input,scratch){
     if(!active||active.context.owner!==this||!scratch)return oldSecondary.call(this,cmd,input,scratch);
+    if(historyStage){const solved=oldSecondary.call(this,cmd,input,scratch);if(solved.encoded&&solved.outgoing&&solved.reason===null)actualSolution=true;return solved;}
     assert.equal(input.materials.secondaryRecordBytes,192);assert.equal(input.materials.secondaryDielectric,true);
     const c={cmd,input,scratch,adapter:active.adapter};const previous=continuation;continuation=c;
     try{
       dispatch(cmd,firstPipe,c.adapter,input.primaryArgs,[binding(4,input.primaryHits,input.count*GI_SCENE_HIT_BYTES),binding(5,input.primaryExactMaterials,input.count*192),binding(6,input.primaryRays),binding(7,input.primaryOrigins)]);
       const solved=oldSecondary.call(this,cmd,{...input,frameIndex:23},scratch); // one fixed actual phase; no winner override
-      if(solved.encoded&&solved.outgoing&&solved.paths&&solved.reason===null){actualSolution=true;leaseSerial=input.worldQuery.epochs.leaseSerial;dispatch(cmd,outputPipe,c.adapter,input.primaryArgs,[binding(4,solved.outgoing),binding(5,solved.paths)]);}
+      if(solved.encoded&&solved.outgoing&&solved.paths&&solved.reason===null){assert.equal(solved.opticalSamples,true,"actual optional optical guidance admitted on fixture");actualSolution=true;leaseSerial=input.worldQuery.epochs.leaseSerial;dispatch(cmd,outputPipe,c.adapter,input.primaryArgs,[binding(4,solved.outgoing,input.count*96),binding(5,solved.paths)]);}
       return solved;
     }finally{continuation=previous;}
   };
   GiSceneMaterials.prototype.encode=function(...args){
-    const result=oldMaterials.apply(this,args),c=continuation;
+    const result=oldMaterials.apply(this,args),c=continuation;if(historyStage)return result;
     const [command,hits,,coverage,,count,,indirect,,,label,sharedPass,,,,,,sidecar]=args;
     if(active&&this===active.context.worldQuery.fullMaterials?.materials&&!coverage&&label==="Glass exact front"&&!sharedPass&&sidecar){
       const a=active,query=a.context.worldQuery.query;assert.ok(query&&indirect===a.adapter.args);
@@ -208,10 +221,15 @@ export async function runTransportGlassOrderedSolidGpu(){
   };
   SolidGlassRefractionPass.prototype.encode=function(input){
     if(!input.sharedTransport)return oldGlass.call(this,input);assert.equal(input.width,W,"actual internal fixture width");assert.equal(input.height,H,"actual internal fixture height");input.command.clearBuffer(probe);actualSolution=false;
-    const ok=oldGlass.call(this,input);if(!ok||!actualSolution)return ok;
+    currentActualVP=Array.from(input.viewProjection);currentGuidePrev=motionStage===0?currentActualVP:previousActualVP;
+    const ok=oldGlass.call(this,{...input,enableStaticOpticalHistory:historyStage>0,opticalVirtualMotionOut:guideMotion,prevViewProjection:Float32Array.from(currentGuidePrev),revertOpticalVmotion:false});if(!ok||!actualSolution)return ok;
     const receipt=this.lastOpticalPendingEvidence;assert.equal(receipt?.commandId,input.command.id,"actual same-command product");
-    const enc=input.command.gpu_encoder;enc.copyBufferToBuffer(probe,0,read,0,read.size);enc.copyBufferToBuffer(receipt.buffer,0,pendingRead,0,16);
-    enc.copyTextureToBuffer({texture:input.outputHdr},{buffer:outputRead,bytesPerRow:PITCH},[W,H]);preExposure=input.preExposure;captured++;return ok;
+    const enc=input.command.gpu_encoder;
+    if(historyStage&&historyStage!==3&&!receipt.historyCandidate)return ok;
+    lastCandidate=receipt.historyCandidate===true;
+    if(!historyStage){enc.copyBufferToBuffer(probe,0,read,0,read.size);enc.copyTextureToBuffer({texture:guideMotion},{buffer:motionRead,bytesPerRow:PITCH},[W,H]);}
+    enc.copyBufferToBuffer(receipt.buffer,0,pendingRead,0,32);enc.copyBufferToBuffer(receipt.countBuffer,0,countRead,0,16);
+    enc.copyTextureToBuffer({texture:input.outputHdr},{buffer:outputRead,bytesPerRow:PITCH},[W,H]);preExposure=input.preExposure;captured++;historyCaptured=historyStage>0;return ok;
   };
   renderer.resize(W,H);renderer.bloom_enabled=false;renderer.fsr3_enabled=false;renderer.temporal_jitter_enabled=false;renderer.setToneMapping("neutral");
   target=device.createTexture({size:[W,H],format:"rgba8unorm",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING});
@@ -223,16 +241,72 @@ export async function runTransportGlassOrderedSolidGpu(){
   const slab=Mesh.from(new BoxGeometry(1.6,1.6,THICKNESS),dielectric);slab.position.set(0,0,0);scene.add(slab);
   const white=new StandardMaterial();white.is_unlit=true;white.diffuse_color.set(1,1,1,1);white.draw_side=DrawSide.Double;
   const back=Mesh.from(new BoxGeometry(4,4,.02),white);back.position.set(0,0,-1);back.castShadow=false;scene.add(back);
+  // Actual mirror-return endpoint only for far-right peripheral rays, never
+  // the original 96x72 analytic transmission ROI or primary camera cone.
+  const reflectedTarget=Mesh.from(new BoxGeometry(.18,3,.02),white);reflectedTarget.position.set(.59,0,1.5);reflectedTarget.castShadow=false;scene.add(reflectedTarget);
   const camera=new PerspectiveCamera({aspect:W/H,fov:18,near:.05,far:20});camera.position.set(0,0,2);camera.lookAt({x:0,y:0,z:0});camera.update();
   const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});await renderer.prepare(scene);
-  const deadline=performance.now()+75000;
+  const deadline=performance.now()+150000;
   while(performance.now()<deadline){
     const f0=renderer.frame_count,c0=captured;
     while(renderer.frame_count===f0&&performance.now()<deadline){renderer.render(view);await new Promise(r=>setTimeout(r,4));}
     assert.ok(renderer.frame_count>f0,"actual ordered solid frame did not submit");await device.queue.onSubmittedWorkDone();frames++;assert.equal(errors.length,0,errors.join(";"));
+    if(historyStage===4){
+      if(lastAdapterObject?.valid===false&&lastSecondaryOwner?.opticalSampleOwner===null){
+        assert.ok(retiredGuide?.valid===false&&retiredHistory?.valid===false,"old optional owners enter fence retirement on demand disappearance");
+        const accounting=lastSecondaryOwner.graphics.resource_accounting;
+        const ownerBytes=()=>{const a=accounting.snapshot().owners;return {
+          guide:a["Current optical sample guidance"]?.buffer??0,
+          history:a["Sparse static glass history"]?.buffer??0,
+          adapter:a["Actual Glass primary adapter"]?.buffer??0
+        };};
+        const before=ownerBytes();await device.queue.onSubmittedWorkDone();
+        await Promise.all([retiredGuide.retire(),retiredHistory.retire(),lastAdapterObject.retire()]);
+        const after=ownerBytes();
+        assert.deepEqual(after,{guide:0,history:0,adapter:0},"actual resource accounting, not nominal destroyed buffer size");
+        return {...finalHistoryResult,zeroDemand:{accountedBeforeFence:before,accountedAfterFence:after,nominalRetiredGuideBytes:retiredGuide.byteLength,nominalRetiredHistoryBytes:retiredHistory.byteLength}};
+      }
+      continue;
+    }
     if(captured===c0)continue;
-    await Promise.all([read,outputRead,pendingRead].map(b=>b.mapAsync(GPUMapMode.READ)));
-    const mapped=read.getMappedRange(),u=new Uint32Array(mapped),f=new Float32Array(mapped),out=new DataView(outputRead.getMappedRange()),pending=new Uint32Array(pendingRead.getMappedRange())[0];
+    if(historyCaptured){
+      await Promise.all([outputRead,pendingRead,countRead].map(b=>b.mapAsync(GPUMapMode.READ)));
+      const counters=Array.from(new Uint32Array(countRead.getMappedRange())),pending=Array.from(new Uint32Array(pendingRead.getMappedRange())),out=new DataView(outputRead.getMappedRange());
+      const sums=[0,0,0];for(let y=24;y<96;y++)for(let x=32;x<128;x++)for(let k=0;k<3;k++)sums[k]+=decodeFloat16(out.getUint16(y*PITCH+x*8+k*2,true))/preExposure;
+      const means=sums.map(s=>s/(96*72));
+      for(const b of [outputRead,pendingRead,countRead])b.unmap();
+      const row={frame:frames,candidate:lastCandidate,sourceCurrent:historySupport?.currentAuthored,freshDemand:counters[0],positive:counters[1],fresh:pending[1],reused:counters[3],unresolved:pending[0],continuation:pending[2],reuseReceipt:pending[3],provisionalIncident:pending[4],means};
+      assert.equal(row.positive,row.fresh+row.reused,"actual fresh/reconstructed receiver equation "+JSON.stringify(row));assert.equal(row.reused,row.reuseReceipt);assert.equal(row.provisionalIncident,0,"exact ordered-solid fixture does not admit provisional incident");assert.equal(row.unresolved+row.continuation+counters[2],0,JSON.stringify(row));assert.ok(row.positive>0);
+      if(historyStage<3){
+        const list=historyStage===1?historyA:historyB;list.push(row);
+        // Pre-fixed eight fresh observations and all four exploitation phases.
+        if(list.length<=8)assert.equal(row.reused,0,"no reuse before eight real independent observations");
+        assert.ok(means.every((v,k)=>Math.abs(v-originalResult.analytic[k])<=TOL),"physical ROI at reconstructed sample phase "+JSON.stringify(row));
+        if(list.length<12)continue;
+        assert.ok(list.slice(8).every(r=>r.reused>r.positive*.60&&r.fresh<r.positive*.40),"meaningful actual new path reduction "+JSON.stringify(list));
+        if(historyStage===1){
+          // First changed camera publication with a warm estimator must be dense.
+          historyStage=2;camera.position.set(.06,0,2);camera.lookAt({x:.06,y:0,z:0});camera.update();continue;
+        }
+        // Independently change real authored terminal material while history is warm
+        // and the camera is fixed. Source truth is precisely black, no old mean.
+        historyStage=3;white.diffuse_color.set(0,0,0,1);continue;
+      }
+      historySource.push(row);
+      assert.equal(row.reused,0,"changed authored emission/reflectance cannot reuse old radiance "+JSON.stringify(row));
+      // Ordinary rendering can temporarily draw the old physical publication
+      // while the new authored source is compiling. It must be dense, not
+      // historical. Only judge black when the real current publication arrives.
+      if(!row.sourceCurrent){assert.equal(row.candidate,false,"pending source cannot admit static reconstruction");continue;}
+      assert.ok(row.means.every(v=>Math.abs(v)<1e-5),"changed real terminal source must not leak historical white "+JSON.stringify(row));
+      finalHistoryResult={...originalResult,scope:originalResult.scope+"; optional static sparse estimates, real fresh work and independent camera/source reset",staticHistory:{support:historySupport,stableA:historyA,afterCamera:historyB,afterSource:historySource}};
+      retiredGuide=lastSecondaryOwner.opticalSampleOwner;retiredHistory=lastAdapterObject.history;
+      assert.ok(retiredGuide?.valid&&retiredHistory?.valid,"actual guide and sparse estimator are live before no-demand control");
+      historyStage=4;slab.position.set(100,0,0);slab.updateMatrices();continue;
+    }
+    await Promise.all([read,outputRead,pendingRead,motionRead].map(b=>b.mapAsync(GPUMapMode.READ)));
+    const mapped=read.getMappedRange(),u=new Uint32Array(mapped),f=new Float32Array(mapped),out=new DataView(outputRead.getMappedRange()),pendingWords=new Uint32Array(pendingRead.getMappedRange()),pending=pendingWords[0],motion=new DataView(motionRead.getMappedRange());
+    assert.equal(pendingWords[4],0,"exact ordered-solid fixture does not admit provisional incident");
     const frontSummary={admitted:0,accepted:0,centralMissing:0,issues:{},after:{},examples:[],pendingAll:0,pendingExamples:[]};
     for(let y=0;y<H;y++)for(let x=0;x<W;x++){
       const b=(y*W+x)*WORDS;frontSummary.admitted+=u[b+48];frontSummary.accepted+=u[b];
@@ -252,6 +326,34 @@ export async function runTransportGlassOrderedSolidGpu(){
     }
     assert.equal(frontSummary.centralMissing,0,"actual front dielectric identity for every central sample: "+JSON.stringify({pendingPixels:pending,frontSummary,frames,captured}));
     const actual=[0,0,0],truth=[0,0,0],square=[0,0,0];let n=0,inside=0,direct=0,stackErrors=0,metricError=0,beerError=0,publishError=0,sourceError=0,multi=0,identityErrors=0;
+    let opticalReflect=0,opticalTransmit=0,opticalEndpoint=0,opticalDirectionError=0,virtualCount=0,maxMotionError=0,maxVirtualPx=0;
+    const project=(m,p)=>{const c=Array.from({length:4},(_,j)=>m[j]*p[0]+m[j+4]*p[1]+m[j+8]*p[2]+m[j+12]);return [.5+.5*c[0]/c[3],.5-.5*c[1]/c[3]];};
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+      const b=(y*W+x)*WORDS,off=y*PITCH+x*8;
+      if(u[b]!==1||f[b+43]!==2)continue;
+      const branch=f[b+111];assert.ok(branch===3||branch===4,"actual sampled first delta reflection or transmission");
+      opticalReflect+=Number(branch===3);opticalTransmit+=Number(branch===4);
+      for(let k=0;k<3;k++)assert.equal(u[b+108+k],u[b+24+k],"actual source point retained, not reconstructed from depth");
+      const pdf=f[b+115],cos=Math.abs(f[b+10]),ct=Math.sqrt(1-(1-cos*cos)/(IOR*IOR)),rs=(cos-IOR*ct)/(cos+IOR*ct),rp=(IOR*cos-ct)/(IOR*cos+ct),r=(rs*rs+rp*rp)/2;
+      opticalDirectionError=Math.max(opticalDirectionError,Math.abs(pdf-(branch===3?r:1-r)));
+      const endType=u[b+123]?Math.trunc(f[b+123])&3:0,endDepth=Math.trunc(f[b+123])>>>2;
+      if(endType){opticalEndpoint++;assert.ok(endDepth>0&&[1,2].includes(endType));if(endType===1){assert.equal(u[b+124],u[b+89],"actual terminal world ordinal");assert.equal(u[b+127],u[b+90],"actual terminal source primitive");}}
+      const mv=Array.from({length:4},(_,k)=>decodeFloat16(motion.getUint16(off+k*2,true)));
+      assert.ok(mv.every(Number.isFinite));
+      if(branch===4)assert.equal(mv[2],0,"transmission is never relabelled a mirror correspondence");
+      if(mv[2]>=.95){
+        assert.equal(branch,3);assert.equal(endType,1);assert.equal(endDepth,1);
+        const P=Array.from(f.slice(b+108,b+111)),N=Array.from(f.slice(b+112,b+115)),E=Array.from(f.slice(b+120,b+123));
+        const d=E.reduce((a,v,k)=>a+(v-P[k])*N[k],0),virt=E.map((v,k)=>v-2*N[k]*d);
+        const uv=project(currentGuidePrev,virt),expected=[(x+.5)/W-uv[0],(y+.5)/H-uv[1]];
+        maxMotionError=Math.max(maxMotionError,Math.abs(mv[0]-expected[0])*W,Math.abs(mv[1]-expected[1])*H);
+        maxVirtualPx=Math.max(maxVirtualPx,Math.hypot(mv[0]*W,mv[1]*H));virtualCount++;
+      }
+    }
+    assert.ok(opticalReflect>0&&opticalTransmit>0&&opticalEndpoint>0&&opticalDirectionError<.00005,"actual optical path guide preserves independent delta proposals");
+    assert.ok(virtualCount>0&&maxMotionError<.02,"independent actual planar mirror virtual motion "+JSON.stringify({virtualCount,maxMotionError,maxVirtualPx,motionStage}));
+    if(motionStage===0)assert.ok(maxVirtualPx<.02,"static view correspondence has no invented motion");
+    else assert.ok(maxVirtualPx>.2,"actual moved camera produces nonzero optical motion");
     // Fixed 96x72 interior support, all independent spatial outcomes retained,
     // including true black reflection and unbiased roulette termination.
     for(let y=24;y<96;y++)for(let x=32;x<128;x++){
@@ -274,17 +376,20 @@ export async function runTransportGlassOrderedSolidGpu(){
         }
       }n++;
     }
-    for(const b of [read,outputRead,pendingRead])b.unmap();
+    for(const b of [read,outputRead,pendingRead,motionRead])b.unmap();
     const means=actual.map(v=>v/n),expected=truth.map(v=>v/n),se=square.map((v,k)=>Math.sqrt(Math.max(0,v/n-means[k]*means[k])/n));
     last={frames,captured,pendingPixels:pending,frontSummary,samples:n,actual:means,analytic:expected,se,inside,direct,multi,stackErrors,identityErrors,metricError,sourceError,beerError,publishError,leaseSerial};
     assert.equal(frontSummary.pendingAll,pending,"exact pending optical lane receipt "+JSON.stringify(last));assert.equal(pending,0,JSON.stringify(last));assert.ok(inside>n*.8&&direct>n*.5&&multi>0,JSON.stringify(last));
     assert.equal(stackErrors+identityErrors,0,JSON.stringify(last));assert.ok(metricError<.0005&&sourceError<.00005&&beerError<.0005&&publishError<.002,JSON.stringify(last));
     assert.ok(means.every((v,k)=>Math.abs(v-expected[k])<=TOL),"pre-fixed analytic slab equivalence "+JSON.stringify(last));
-    return {ok:true,scope:"actual current closed solid .25m authenticated delta, independent analytic Fresnel+Beer series, one fixed spatial sample field; actual current source identity/stack/lease/interval/RR and HDR publication",...last};
+    const guide={opticalReflect,opticalTransmit,opticalEndpoint,opticalDirectionError,virtualCount,maxMotionError,maxVirtualPx};
+    if(motionStage===0){staticMotionResult=guide;previousActualVP=currentActualVP;motionStage=1;camera.position.set(.03,0,2);camera.lookAt({x:.03,y:0,z:0});camera.update();continue;}
+    originalResult={ok:true,scope:"actual current closed solid .25m delta, independent Fresnel+Beer series, original central ROI, actual optical guides and physically reflected virtual endpoint on static/moved camera, distinct transmission",...last,opticalGuide:{static:staticMotionResult,moving:guide}};
+    historyStage=1;continue;
   }
-  throw new Error("Actual ordered solid product unavailable "+JSON.stringify(last));
+  throw new Error("Actual ordered solid product unavailable "+JSON.stringify({last,historyStage,historySupport,historyA,historyB,historySource}));
  }finally{
   GiSceneMaterials.prototype.encode=oldMaterials;SecondaryTransport.prototype.preparePrimary=oldPreparePrimary;SecondaryTransport.prototype.encode=oldSecondary;GlassSecondaryTransport.prototype.encode=oldAdapter;SolidGlassRefractionPass.prototype.encode=oldGlass;
-  if(device&&prevTexture)device.createTexture=prevTexture;for(const b of [probe,read,outputRead,pendingRead])b?.destroy();target?.destroy();renderer.destroy();
+  if(device&&prevTexture)device.createTexture=prevTexture;for(const b of [probe,read,outputRead,pendingRead,countRead,motionRead])b?.destroy();guideMotion?.destroy();target?.destroy();renderer.destroy();
  }
 }

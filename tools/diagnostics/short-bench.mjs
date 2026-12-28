@@ -26,7 +26,7 @@ const git = (...args) => execFileSync("git", args, { cwd: REPO_ROOT, maxBuffer: 
 
 export function shortOptions(command, args) {
   const fields = ["scene", "pose", "event", "frames", "seed", "scale", "timeout", "mode", "scope", "size", "variable", "left", "right", "card", "reference", "reference-dir", "gv-preflight", "gv-product", "gv-local", "transport-census", "transport-scope", "transport-baseline"];
-  fields.push("transport-readiness-bytes");
+  fields.push("transport-readiness-bytes","transport-candidate-probe","transport-budget-bytes");
   const { values } = parseArgs({ args, options: Object.fromEntries(fields.map(key => [key, { type: "string" }])) });
   if (command === "compare") {
     if (!values.left || !values.right || Object.keys(values).length !== 2) throw new Error("compare --left receipt --right receipt");
@@ -57,8 +57,17 @@ export function shortOptions(command, args) {
       !(options.scale > 0 && options.scale <= 1) || values.left || values.right) throw new Error("invalid short probe input");
   if (options.event === "core-baseline" && (command !== "quick" || !["ordinary","baseline-diagnostics"].includes(options.mode) || options.pose !== "atrium" || options.frames !== 32 || options.seed !== 0 || options.size !== "1920x1080" || ![1,0.67].includes(options.scale))) throw new Error("core-baseline requires natural atrium, 32 frames, 1920x1080, native or .67");
   if (options.event === "core-gv" && (command !== "quick" || options.mode !== "ordinary" || options.pose !== "atrium" || options.frames !== 32 || options.seed !== 0 || options.size !== "1920x1080" || ![1,0.67].includes(options.scale) || values.variable)) throw new Error("core-gv requires ordinary natural atrium, 32 frames, 1920x1080, native or .67");
-  if (options.event === "core-transport" && (command !== "quick" || options.mode !== "ordinary" || options.pose !== "atrium" || options.frames !== 32 || options.seed !== 0 || options.size !== "1920x1080" || ![1,0.67].includes(options.scale) || values.variable)) throw Error("core-transport requires same-source ordinary natural atrium, 32 frames, native or .67");
+  const candidateProbe=values["transport-candidate-probe"];
+  if(candidateProbe==="chart-closure"||candidateProbe==="optical-source")throw Error("Retired optics diagnostics: preserve quick-1798406660288.json and quick-1798409212031.json; no natural rerun.");
+  if(candidateProbe==="lobe-closure")throw Error("Retired joint optical lobe estimator: preserve quick-1798412153842.json and both raw arms; no natural rerun.");
+  if(candidateProbe==="observation")throw Error("Retired optical observation estimator: preserve quick-1798415189079.json and independent raw; no natural rerun.");
+  if(candidateProbe!==undefined&&(options.event!=="core-transport"||!["both","owner-first","secondary-fanout","current","lumen-field"].includes(candidateProbe)||options.frames!==8||Object.keys(values).some(k=>k.startsWith("transport-")&&k!=="transport-candidate-probe"&&k!=="transport-budget-bytes")))throw Error("transport candidate probe is diagnostic only: native/.67 atrium, exactly 8 frames per leg, no formal preflight/census or other comparison");
+  if (options.event === "core-transport" && (command !== "quick" || options.mode !== "ordinary" || options.pose !== "atrium" || options.frames !== (candidateProbe?8:32) || options.seed !== 0 || options.size !== "1920x1080" || ![1,0.67].includes(options.scale) || values.variable)) throw Error("core-transport requires same-source ordinary natural atrium, 32 formal or 8 explicitly diagnostic frames, native or .67");
   if(values["transport-census"]!==undefined&&(options.event!=="core-transport"||!["1","2"].includes(values["transport-census"])))throw Error("transport-census 1/2 requires core-transport");
+  if(values["transport-budget-bytes"]!==undefined){
+    const cap=Number(values["transport-budget-bytes"]);
+    if(options.event!=="core-transport"||!Number.isSafeInteger(cap)||cap<=0||values["transport-readiness-bytes"]!==undefined)throw Error("transport budget requires core-transport, explicit positive byte ceiling, no readiness probe");
+  }
   if (values["transport-readiness-bytes"] !== undefined) {
     const cap = Number(values["transport-readiness-bytes"]);
     if (options.event !== "core-transport" || !Number.isSafeInteger(cap) || cap <= 0 || values["transport-census"] !== undefined) {
@@ -90,7 +99,7 @@ export function shortOptions(command, args) {
   return options;
 }
 
-async function recordPage({ frames, mode, pose, seed, event, timeout, variable, value, gvProbe = null, transportProbe = null, "transport-census":transportCensusOption, "transport-baseline":transportBaselineOption, transportDensity=false, "gv-product":gvProductOption, "gv-local":gvLocalOption }) {
+async function recordPage({ frames, mode, pose, seed, event, timeout, variable, value, gvProbe = null, transportProbe = null, "transport-census":transportCensusOption, "transport-baseline":transportBaselineOption, "transport-candidate-probe":candidateProbe, transportDensity=false, "gv-product":gvProductOption, "gv-local":gvLocalOption }) {
   const bridge = globalThis.__EENGINE_ECP__;
   const renderer = bridge.renderer;
   const host = globalThis.eengineSceneHost;
@@ -121,12 +130,24 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     }
   }
   const coreTransport=event==="core-transport";
-  const coherentTransport=coreTransport&&transportBaselineOption==="coherent";
+  const coherentTransport=coreTransport&&(transportBaselineOption==="coherent"||Boolean(candidateProbe));
   if(coreTransport && transportProbe !== "next"){
     const state=renderer._defaultViewState;
     if(!state?.reflection||typeof state.secondaryTransport?.gateActualCountClear!=="boolean")throw Error("actual shared transport comparison owner missing");
     state.secondaryTransport.gateActualCountClear=coherentTransport?true:value===1;
-    await bridge.invoke("visual","set_capture_overrides",{off:!coherentTransport&&value===0?["revert.transport-direct-demand-skip","revert.transport-exact-zero-alpha","revert.transport-coverage-fanout","revert.transport-coverage-clear",...(transportDensity?["revert.gi-receiver-budget"]:[])]:[]});
+    const candidateOff=candidateProbe==="lumen-field"?(value===0?["revert.transport-lumen-field","revert.sun-smrt-primary"]:[]):value===0&&candidateProbe?[
+      ...(candidateProbe!=="secondary-fanout"?["revert.transport-owner-first"]:[]),
+      ...(candidateProbe!=="owner-first"?["revert.transport-secondary-fanout"]:[])
+    ]:[];
+    await bridge.invoke("visual","set_capture_overrides",{off:candidateProbe?candidateOff:!coherentTransport&&value===0?["revert.transport-direct-demand-skip","revert.transport-exact-zero-alpha","revert.transport-coverage-fanout","revert.transport-coverage-clear",...(transportDensity?["revert.gi-receiver-budget"]:[])]:[]});
+    // Both independent inputs start with the same empty physical cache.
+    // Otherwise a reference leg's deliberately disabled field rows could
+    // collide with the candidate's actual source/hash publication.
+    if(candidateProbe==="lumen-field"){
+      const cache=renderer.globalIlluminationOracleWorldState(bridge.scene)?.surfaceCache;
+      if(!cache)throw Error("current scene lighting field owner unavailable");
+      cache.requestDiagnosticClear();
+    }
     if(transportDensity){
       // Both arms start from a fresh receiver allocation on the real same
       // paused view and its last GPU fence. No ordinary timed-frame readback.
@@ -147,8 +168,9 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     const snapshot=queryOwner()?.currentSnapshot, support=snapshot?.support, alpha=snapshot?.query?.lastExactAlphaRouteEvidence;
     const materialOwners=new Set([snapshot?.fullMaterials?.materials,snapshot?.coverageMaterials?.materials].filter(Boolean));
     const coverageFanout=[...materialOwners].map(owner=>owner.lastBindGroupReceipt?.primary).filter(x=>x?.commandId===snapshot?.command?.id).map(x=>({commandId:x.commandId,coverageCalls:x.coverageCalls,fanoutCalls:x.coverageFanoutCalls??0,fanoutDispatches:x.coverageFanoutDispatches??0,avoidedDispatches:x.coverageFanoutAvoidedDispatches??0}));
+    const secondaryFanout=candidateProbe?[...materialOwners].map(owner=>({routes:owner.secondaryRouteCount,receipt:owner.lastBindGroupReceipt?.secondary})).filter(x=>x.receipt&&x.receipt.commandId===snapshot?.command?.id).map(x=>({routes:x.routes,calls:x.receipt.secondaryFanoutCalls??0,dispatches:x.receipt.secondaryFanoutDispatches??0,avoided:x.receipt.secondaryFanoutAvoidedDispatches??0})):[];
     const d=direct?{active:direct.active,hybrid:direct.hybrid,allStoch:direct.allStoch,detProducer:direct.detProducer,requestedOld:direct.revertDemandSkip,commandId:direct.commandId,frameIndex:direct.frameIndex,width:direct.width,height:direct.height,demandWords:direct.demandWords,demandOffsetBytes:direct.demandOffsetBytes,bufferSize:direct.buffer?.size??0}:null;
-    return {value,coherent:coherentTransport,opticalQualification:renderer.lastOpticalQualification,direct:d,coverageFanout,reflection:reflection?{...reflection}:null,shared:shared?{...shared}:null,alpha:alpha&&alpha.commandId===snapshot?.command?.id?{...alpha}:null,glassRequired,glass:glass?{commandId:glass.commandId}:null,receiver,surfaceFrame:state?.surface?.currentFrameIndex??null,phase:state?state.frameCount-1-state.samplePhaseBase:null,
+    return {value,coherent:coherentTransport,opticalQualification:renderer.lastOpticalQualification,direct:d,coverageFanout,...(candidateProbe?{candidateProbe,secondaryFanout,reflectionRoute:state?.reflection?.lastCurrentSharedRouteEvidence??null,reflectionAdmission:state?.secondaryTransport?.lastReflectionAdmissionEvidence??null}:{}),reflection:reflection?{...reflection}:null,shared:shared?{...shared}:null,alpha:alpha&&alpha.commandId===snapshot?.command?.id?{...alpha}:null,glassRequired,glass:glass?{commandId:glass.commandId,adaptiveCandidate:glass.adaptiveCandidate===true,historyCandidate:glass.historyCandidate===true,rasterActivation:glass.rasterActivation??null}:null,receiver,surfaceFrame:state?.surface?.currentFrameIndex??null,phase:state?state.frameCount-1-state.samplePhaseBase:null,
       world:snapshot?{commandId:snapshot.command?.id??null,ready:snapshot.ready,inlineReady:snapshot.inlineReady,epochsConsistent:snapshot.epochsConsistent,support:support?{...support}:null}:null};
   };
   const gvProofs=[];
@@ -184,7 +206,7 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     return row;
   };
   const step = async (index, record) => {
-    const phase = (event === "core-baseline" || coreGv || coreTransport) ? Math.max(0, Math.min(16,index-7)) : event === "pan-stop" || event === "work-cycle" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
+    const phase = candidateProbe?Math.max(0,index):(event === "core-baseline" || coreGv || coreTransport) ? Math.max(0, Math.min(16,index-7)) : event === "pan-stop" || event === "work-cycle" ? -1 : event === "static" ? 0 : event === "stop" ? Math.min(index, Math.floor(frames / 2)) : index;
     const sample = { position: preset.position, target: preset.target, fov: preset.fovDegrees, animT: (seed + phase + 1) / 60 };
     if (pose === "original") {
       delete sample.animT;
@@ -215,7 +237,13 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     const demanded=[...sun.cwbvhPipelines.entries()].filter(([key])=>key.split("/")[gvProduct?9:6]==="1");
     await Promise.all(demanded.map(([,entry])=>entry.ready));
   }
-  if (event === "core-baseline" || coreGv || (coreTransport && transportProbe !== "next")) for(let i=0;i<8;i++) await step(0,false);
+  if (event === "core-baseline" || coreGv || (coreTransport && transportProbe !== "next")) for(let i=0;i<(candidateProbe==="lumen-field"?32:8);i++) await step(0,false);
+  if(candidateProbe==="lumen-field"){
+    const deadline=performance.now()+60000;
+    // Candidate source programs are triggered by actual first publication
+    // during the fixed initialization above. Do not measure a PSO swap.
+    while(true){const q=renderer.pipelinePreparationEvidence();if(q.failed)throw Error("actual production PSO failure "+JSON.stringify(q));if(!q.active&&!q.queued)break;if(performance.now()>deadline)throw Error("actual production PSO readiness "+JSON.stringify(q));await step(0,false);await new Promise(r=>setTimeout(r,20));}
+  }
   if(coreTransport && ["preflight", "raw", "next"].includes(transportProbe)){
     const censusRequested=(transportCensusOption==="1"||transportCensusOption==="2")&&transportProbe==="preflight";
     let witness;
@@ -288,19 +316,33 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
 @group(0) @binding(14) var<uniform> localArgs:vec4u;
 @group(0) @binding(15) var<storage,read> censusRays:array<u32>;
 fn ray_receipt(at:u32,lane:u32,original:u32){for(var j=0u;j<12u;j++){atomicStore(&result[at+j],censusRays[lane*12u+j]);}let oo=bitcast<vec4u>(origins[original]);for(var j=0u;j<4u;j++){atomicStore(&result[at+12u+j],oo[j]);}}
+fn compact()->bool{return (config.z&64u)!=0u;}
+fn path_common(original:u32)->u32{return 4u+original*16u;}
+fn path_medium(original:u32)->u32{return 4u+paths[0]*16u+original*4u;}
+fn path_sky(original:u32)->u32{return 4u+paths[0]*select(16u,select(52u,24u,(config.z&128u)!=0u),(config.z&1u)!=0u)+original*4u;}
+fn legacy_status(lane:u32)->u32{if compact(){return 0u;}return legacy[lane*12u+3u];}
+fn hit_word(lane:u32,word:u32)->u32{
+ if !compact(){return hits[lane*48u+word];}
+ if word<20u{return hits[lane*20u+word];}
+ if word>=24u&&word<28u{return hits[hits[arrayLength(&hits)-3u]+lane*4u+word-24u];}
+ if word==31u{return bitcast<u32>(-bitcast<f32>(censusRays[lane*12u+4u]));}
+ if word==42u{return bitcast<u32>(-bitcast<f32>(censusRays[lane*12u+5u]));}
+ if word==43u{return bitcast<u32>(-bitcast<f32>(censusRays[lane*12u+6u]));}
+ return 0u; // absent decoded attribute, explicitly marked by receipt schema
+}
 fn add(i:u32){atomicAdd(&result[i],1u);}
 // Capture only a small bounded sample of actual first dead material lanes.
 // Record includes original compact owner and complete exact ray hit/closure.
 fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
  let slot=atomicAdd(&result[80],1u);if slot>=16u{return;}let out=81u+slot*80u;
- atomicStore(&result[out],lane);atomicStore(&result[out+1u],original);atomicStore(&result[out+2u],legacy[lane*12u+3u]);atomicStore(&result[out+3u],paths[p]);
- for(var j=0u;j<48u;j++){atomicStore(&result[out+4u+j],hits[h+j]);}
+ atomicStore(&result[out],lane);atomicStore(&result[out+1u],original);atomicStore(&result[out+2u],legacy_status(lane));atomicStore(&result[out+3u],paths[p]);
+ for(var j=0u;j<48u;j++){atomicStore(&result[out+4u+j],hit_word(lane,j));}
  for(var j=0u;j<24u;j++){atomicStore(&result[out+52u+j],exact[m+j]);}
  if lane<arrayLength(&local){let v=bitcast<vec4u>(local[lane]);for(var j=0u;j<4u;j++){atomicStore(&result[out+76u+j],v[j]);}}
- let extra=1489u+slot*8u;let off=select(0u,36u,(config.z&1u)!=0u);
+ let extra=1489u+slot*8u;
  atomicStore(&result[extra],bitcast<u32>(outgoing[original].x));atomicStore(&result[extra+1u],paths[p]);
  atomicStore(&result[extra+2u],paths[p+2u]);atomicStore(&result[extra+3u],exact[m+15u]);
- if (config.z&2u)!=0u{atomicStore(&result[extra+4u],paths[p+off+19u]);atomicStore(&result[extra+5u],paths[p+off+23u]);}
+ if (config.z&2u)!=0u{atomicStore(&result[extra+4u],paths[path_sky(original)+2u]);atomicStore(&result[extra+5u],0u);}
  atomicStore(&result[extra+6u],exact[m+19u]);atomicStore(&result[extra+7u],config.z);
  ray_receipt(1954u+slot*16u,lane,original);
 
@@ -308,17 +350,17 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){let i=id.x;if (config.z&16u)!=0u&&i<localArgs.w&&i<arrayLength(&localRequests)/16u{let k=i*16u;let dst=localRequests[k+11u];add(70u);if dst>=arrayLength(&local){add(76u);}else if local[dst].w!=1.0{add(71u);let v=bitcast<f32>(localRequests[k+15u]);if v>=0.0{add(72u);}else if v<=-2.0{add(73u);}else if v==-1.0{add(74u);}else{add(75u);}}}
  let i0=i;if i0==0u{atomicStore(&result[20],nextArgs.w);if (config.z&8u)!=0u{atomicStore(&result[22],boundsHeader[0]);atomicStore(&result[23],boundsHeader[1]);atomicStore(&result[24],boundsHeader[2]);atomicStore(&result[68],boundsHeader[3]);}} if i>=args.w{return;}if config.x==0u&&origins[i].w!=1.0{add(21u);}
  if config.x==0u&&(config.z&32u)!=0u&&origins[i].w==1.0{
-  let h=i*48u;let marker=hits[h+19u];let why=marker&255u;
+  let h=i*48u;let marker=hit_word(i,19u);let why=marker&255u;
   if (marker&0xffff0000u)==0x474c0000u&&why>=1u&&why<=15u{
    add(1617u+why);let slot=atomicAdd(&result[1633],1u);
    if slot<16u{let at=1634u+slot*20u;atomicStore(&result[at],i);
-    for(var j=0u;j<4u;j++){atomicStore(&result[at+1u+j],hits[h+j]);atomicStore(&result[at+5u+j],hits[h+4u+j]);atomicStore(&result[at+9u+j],hits[h+16u+j]);atomicStore(&result[at+13u+j],hits[h+8u+j]);}
-    atomicStore(&result[at+17u],hits[h+15u]);atomicStore(&result[at+18u],exact[i*24u+15u]);atomicStore(&result[at+19u],exact[i*24u+23u]);ray_receipt(2210u+slot*16u,i,i);
+    for(var j=0u;j<4u;j++){atomicStore(&result[at+1u+j],hit_word(i,j));atomicStore(&result[at+5u+j],hit_word(i,4u+j));atomicStore(&result[at+9u+j],hit_word(i,16u+j));atomicStore(&result[at+13u+j],hit_word(i,8u+j));}
+    atomicStore(&result[at+17u],hit_word(i,15u));atomicStore(&result[at+18u],exact[i*24u+15u]);atomicStore(&result[at+19u],exact[i*24u+23u]);ray_receipt(2210u+slot*16u,i,i);
    }
   }
  }
 
- var original=i;if config.x>0u{original=mapping[i];}let p=original*config.y;let h=i*48u;let m=i*24u;
+ var original=i;if config.x>0u{original=mapping[i];}let p=path_common(original);let h=i*48u;let m=i*24u;
  add(0u);if outgoing[original].w==2.0{add(1u);return;}
  let status=paths[p];let stage=paths[p+2u];
  // Old state=1 alone is not next queue ownership. Actual stage increment and true compact count required.
@@ -328,18 +370,18 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
  add(1361u+sr);let state=paths[p];add(1410u+min(state,4u));
  let k=exact[m+15u];add(1417u+min(k,8u));
  let ao=bitcast<f32>(exact[m+19u]);add(1433u+select(select(2u,1u,ao>=0.0&&ao<1.0),0u,ao==1.0));
- if (config.z&2u)!=0u{let off=select(0u,36u,(config.z&1u)!=0u);
-  let st=bitcast<f32>(paths[p+off+19u]);let tt=bitcast<f32>(paths[p+off+23u]);
+ if (config.z&2u)!=0u{
+  let st=bitcast<f32>(paths[path_sky(original)+2u]);
   add(1393u+select(0u,u32(st),st>=1.0&&st<=3.0));
-  add(1401u+select(0u,u32(tt),tt>=1.0&&tt<=3.0));}
+}
  if i<arrayLength(&local){let w=local[i].w;add(1441u+select(select(3u,2u,w==0.0),select(1u,0u,w==1.0),w==1.0||w==-1.0));}
- let hit=hits[h];if hit==0u{add(4u);}else if hit!=1u{add(5u);let why=hits[h+19u];if why>=1u&&why<=4u{add(24u+why);}else{add(29u);}if why==2u{let work=hits[h+18u];let cause=work>>10u;if cause<=13u{add(32u+cause);}atomicMax(&result[46],hits[h+16u]);atomicMax(&result[47],hits[h+17u]);atomicMax(&result[48],work&1023u);}}else if hits[h+27u]==0u{add(6u);}else if bitcast<f32>(exact[m+23u])==0.0{add(7u);let why=bitcast<f32>(legacy[i*12u+3u]);if why<0.0&&why>=-6.0{add(8u+u32(-why));if why==-1.0{material_failure(i,original,h,m,p);}}}else{add(8u);}
+ let hit=hit_word(i,0u);if hit==0u{add(4u);}else if hit!=1u{add(5u);let why=hit_word(i,19u);if why>=1u&&why<=4u{add(24u+why);}else{add(29u);}if why==2u{let work=hit_word(i,18u);let cause=work>>10u;if cause<=13u{add(32u+cause);}atomicMax(&result[46],hit_word(i,16u));atomicMax(&result[47],hit_word(i,17u));atomicMax(&result[48],work&1023u);}}else if hit_word(i,27u)==0u{add(6u);}else if bitcast<f32>(exact[m+23u])==0.0{add(7u);let why=bitcast<f32>(legacy_status(i));if compact(){material_failure(i,original,h,m,p);}else if why<0.0&&why>=-6.0{add(8u+u32(-why));if why==-1.0{material_failure(i,original,h,m,p);}}}else{add(8u);}
  if (config.z&4u)!=0u{if i>=arrayLength(&local)||local[i].w!=1.0{add(15u);if i<arrayLength(&local){let w=local[i].w;if w==-1.0{add(49u);if hit==1u&&bitcast<f32>(exact[m+23u])==1.0{material_failure(i,original,h,m,p);}}else if w==0.0{add(50u);}else{add(51u);}}
- let ew=bitcast<f32>(exact[m+23u]);if ew==0.0{add(52u);}else if ew==1.0{add(53u);}else if ew==2.0{add(54u);}else{add(55u);}let ao=bitcast<f32>(exact[m+19u]);if !(ao>=0.0&&ao<=1.0){add(56u);}let kind=exact[m+15u];if kind<=7u{add(57u+kind);}let flags=hits[h+3u];if (flags&64u)!=0u{add(65u);}if (flags&4u)!=0u{add(66u);}if (flags&4096u)!=0u{add(67u);}}}
+ let ew=bitcast<f32>(exact[m+23u]);if ew==0.0{add(52u);}else if ew==1.0{add(53u);}else if ew==2.0{add(54u);}else{add(55u);}let ao=bitcast<f32>(exact[m+19u]);if !(ao>=0.0&&ao<=1.0){add(56u);}let kind=exact[m+15u];if kind<=7u{add(57u+kind);}let flags=hit_word(i,3u);if (flags&64u)!=0u{add(65u);}if (flags&4u)!=0u{add(66u);}if (flags&4096u)!=0u{add(67u);}}}
  if sr>0u&&hit==1u&&bitcast<f32>(exact[m+23u])==1.0&&
    ((config.z&4u)==0u||i>=arrayLength(&local)||local[i].w!=-1.0){material_failure(i,original,h,m,p);}
- if (config.z&1u)!=0u&&paths[p+18u]!=1u{add(16u);}
- if (config.z&2u)!=0u{let offset=select(0u,36u,(config.z&1u)!=0u);let a=bitcast<f32>(paths[p+offset+19u]);let b=bitcast<f32>(paths[p+offset+23u]);if a!=b||(a!=1.0&&a!=2.0&&a!=3.0){add(17u);}}
+ if (config.z&1u)!=0u&&paths[path_medium(original)+2u]!=1u{add(16u);}
+ if (config.z&2u)!=0u{let a=bitcast<f32>(paths[path_sky(original)+2u]);if (a!=1.0&&a!=2.0&&a!=3.0){add(17u);}}
  if status==3u{add(18u);}if status==1u{add(19u);}
 }`});const p=await device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"main"}});
           owner.encode=function(command,input,...rest){const refl=state.reflection,glass=state.solidGlassRefraction?.sharedGlass;
@@ -356,7 +398,7 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
             const oldPrepare=this.prepareLocal,oldReady=input.query.diagnosticInlineAlphaResolution,hooks=new Map();let alphaDepth=0;
             input.query.diagnosticInlineAlphaResolution=(cmd,reason,wantedLanes)=>{alphaReady.push({command:cmd.id,depth:alphaDepth,frame:input.frameIndex,product,batch,reason,wantedLanes});oldReady?.(cmd,reason,wantedLanes);};
             this.prepareLocal=function(...args){const local=oldPrepare.apply(this,args);if(local&&!hooks.has(local)){hooks.set(local,local.diagnosticAlphaReplay);local.diagnosticAlphaReplay=(cmd,pass,e)=>alphaRecord(cmd,pass,e,alphaDepth,input.frameIndex,product,batch);}return local;};
-            try{return old.call(this,command,{...input,diagnosticCensus:(cmd,x)=>{alphaDepth=x.depth+1;const buffer=device.createBuffer({size:9864,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});const config=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});device.queue.writeBuffer(config,0,new Uint32Array([x.depth,x.pathWords,Number(x.dielectric)|Number(x.medium)*2|Number(x.directDemand)*4|Number(x.bounds!==null)*8|Number(x.localRequests!==null&&x.localArgs!==null)*16|Number(product==="glass")*32,0]));const pass=cmd.beginComputePass({label:"capture-only actual secondary status census"},400);pass.setPipeline(p);const entries=[x.args,x.hits,x.legacy,x.exact,x.local,x.paths,x.outgoing,x.map??x.paths,buffer,x.nextArgs,config,x.origins,x.bounds??x.paths,x.localRequests??x.paths,x.localArgs??x.args,x.rays].map((buffer,binding)=>({binding,resource:{buffer,...([0,9,10,12,14].includes(binding)?{size:16}:{})}}));pass.setBindGroup(0,device.createBindGroup({layout:p.getBindGroupLayout(0),entries}));pass.dispatchWorkgroupsIndirect(x.args,0);pass.end();const row={command:cmd.id,depth:x.depth,count:x.count,frame:input.frameIndex,product,batch,primaryCameraPresentation:input.primaryCameraPresentation===true,primaryVacuumQualified:input.primaryVacuumQualified===true,applyPrimaryMedium:input.applyPrimaryMedium===true,pathWords:x.pathWords,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.bounds!==null,buffer,config};rows.push(row);cmd.onAborted.addOne(()=>{row.aborted=true;buffer.destroy();config.destroy();});}},...rest);}finally{this.prepareLocal=oldPrepare;input.query.diagnosticInlineAlphaResolution=oldReady;for(const [local,hook] of hooks)local.diagnosticAlphaReplay=hook;}};
+            try{return old.call(this,command,{...input,diagnosticCensus:(cmd,x)=>{alphaDepth=x.depth+1;const buffer=device.createBuffer({size:9864,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});const config=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});device.queue.writeBuffer(config,0,new Uint32Array([x.depth,x.pathWords,Number(x.dielectric)|Number(x.medium)*2|Number(x.directDemand)*4|Number(x.bounds!==null)*8|Number(x.localRequests!==null&&x.localArgs!==null)*16|Number(product==="glass")*32|Number(x.compactFacts&&x.compactMaterials)*64|Number(x.uniformStack)*128,0]));const pass=cmd.beginComputePass({label:"capture-only actual secondary status census"},400);pass.setPipeline(p);const entries=[x.args,x.hits,x.legacy,x.exact,x.local,x.paths,x.outgoing,x.map??x.paths,buffer,x.nextArgs,config,x.origins,x.bounds??x.paths,x.localRequests??x.paths,x.localArgs??x.args,x.rays].map((buffer,binding)=>({binding,resource:{buffer,...([0,9,10,12,14].includes(binding)?{size:16}:{})}}));pass.setBindGroup(0,device.createBindGroup({layout:p.getBindGroupLayout(0),entries}));pass.dispatchWorkgroupsIndirect(x.args,0);pass.end();const row={command:cmd.id,depth:x.depth,count:x.count,frame:input.frameIndex,product,batch,primaryCameraPresentation:input.primaryCameraPresentation===true,primaryVacuumQualified:input.primaryVacuumQualified===true,applyPrimaryMedium:input.applyPrimaryMedium===true,pathWords:x.pathWords,uniformStack:x.uniformStack,compactFacts:x.compactFacts,compactMaterials:x.compactMaterials,pathArenaVersion:x.pathArenaVersion,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.bounds!==null,buffer,config};rows.push(row);cmd.onAborted.addOne(()=>{row.aborted=true;buffer.destroy();config.destroy();});}},...rest);}finally{this.prepareLocal=oldPrepare;input.query.diagnosticInlineAlphaResolution=oldReady;for(const [local,hook] of hooks)local.diagnosticAlphaReplay=hook;}};
           globalThis.__eeSecondaryCensus={owner,old,ownEncode,rows,alphaRows,alphaReady,alphaPages,glassBatches};
     })();}
     const prevOpticalReadback = renderer.opticalQualificationReadbackEnabled === true;
@@ -392,14 +434,14 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
       device.queue.submit([e.finish()]);
       await read.mapAsync(GPUMapMode.READ);const mapped=new Uint32Array(read.getMappedRange()),words=Array.from(mapped.subarray(0,n/4)),receiverCounts=receiver?Array.from(mapped.subarray(n/4,n/4+4)):null,opticalPending=opticalCurrent?mapped[n/4+4]:null,glassPending=glassCurrent?mapped[n/4+5]:witness.transport.glassRequired?null:0,reflectionTailDebt=tailCurrent?mapped[n/4+6]:null,reflectionRetained=retainedCurrent?{overflow:mapped[n/4+7],admitted:mapped[n/4+8]}:null;read.unmap();
       let census=null;
-      if(censusRequested)census=await (async()=>{const h=globalThis.__eeSecondaryCensus,r=globalThis.__EENGINE_ECP__.renderer,state=r._defaultViewState,rr=state.reflection?.lastSharedTransportReceipt,world=r.worldStates.get(globalThis.__EENGINE_ECP__.scene)?.worldQuery?.currentSnapshot;if(h.ownEncode)Object.defineProperty(h.owner,"encode",h.ownEncode);else delete h.owner.encode;const rows=h.rows.filter(x=>!x.aborted&&x.command===world?.command?.id);const alphaRows=h.alphaRows.filter(x=>x.command===world?.command?.id&&!x.page?.aborted),alphaReady=h.alphaReady.filter(x=>x.command===world?.command?.id);const alphaBase=rows.length*9864;const dst=r.device.createBuffer({size:Math.max(9864,alphaBase+alphaRows.length*144),usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const e=r.device.createCommandEncoder();rows.forEach((x,i)=>e.copyBufferToBuffer(x.buffer,0,dst,i*9864,9864));alphaRows.forEach((x,i)=>{if(x.page)e.copyBufferToBuffer(x.page.buffer,x.offset,dst,alphaBase+i*144,144);});r.device.queue.submit([e.finish()]);await dst.mapAsync(GPUMapMode.READ);const data=new Uint32Array(dst.getMappedRange());const counts=rows.map((x,i)=>({schemaVersion:2,mediumIdentityVersion:3,mediumCertHeaderVec4s:4,recordBytes:96,boundsCertCount:x.hasBounds?data[i*2466+68]:0,depth:x.depth,count:x.count,frame:x.frame,product:x.product,batch:x.batch,primaryCameraPresentation:x.primaryCameraPresentation,primaryVacuumQualified:x.primaryVacuumQualified,applyPrimaryMedium:x.applyPrimaryMedium,pathWords:x.pathWords,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.hasBounds,
+      if(censusRequested)census=await (async()=>{const h=globalThis.__eeSecondaryCensus,r=globalThis.__EENGINE_ECP__.renderer,state=r._defaultViewState,rr=state.reflection?.lastSharedTransportReceipt,world=r.worldStates.get(globalThis.__EENGINE_ECP__.scene)?.worldQuery?.currentSnapshot;if(h.ownEncode)Object.defineProperty(h.owner,"encode",h.ownEncode);else delete h.owner.encode;const rows=h.rows.filter(x=>!x.aborted&&x.command===world?.command?.id);const alphaRows=h.alphaRows.filter(x=>x.command===world?.command?.id&&!x.page?.aborted),alphaReady=h.alphaReady.filter(x=>x.command===world?.command?.id);const alphaBase=rows.length*9864;const dst=r.device.createBuffer({size:Math.max(9864,alphaBase+alphaRows.length*144),usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const e=r.device.createCommandEncoder();rows.forEach((x,i)=>e.copyBufferToBuffer(x.buffer,0,dst,i*9864,9864));alphaRows.forEach((x,i)=>{if(x.page)e.copyBufferToBuffer(x.page.buffer,x.offset,dst,alphaBase+i*144,144);});r.device.queue.submit([e.finish()]);await dst.mapAsync(GPUMapMode.READ);const data=new Uint32Array(dst.getMappedRange());const counts=rows.map((x,i)=>({schemaVersion:3,mediumIdentityVersion:3,mediumCertHeaderVec4s:4,recordBytes:96,boundsCertCount:x.hasBounds?data[i*2466+68]:0,depth:x.depth,count:x.count,frame:x.frame,product:x.product,batch:x.batch,primaryCameraPresentation:x.primaryCameraPresentation,primaryVacuumQualified:x.primaryVacuumQualified,applyPrimaryMedium:x.applyPrimaryMedium,pathWords:x.pathWords,uniformStack:x.uniformStack,compactFacts:x.compactFacts,compactMaterials:x.compactMaterials,pathArenaVersion:x.pathArenaVersion,dielectric:x.dielectric,medium:x.medium,directDemand:x.directDemand,hasBounds:x.hasBounds,
  words:Array.from(data.slice(i*2466,i*2466+80)),
  seedReasonCounts:Array.from(data.slice(i*2466+1361,i*2466+1393)),
- segmentSTags:Array.from(data.slice(i*2466+1393,i*2466+1397)),segmentTTags:Array.from(data.slice(i*2466+1401,i*2466+1405)),
+ mediumSourceTags:Array.from(data.slice(i*2466+1393,i*2466+1397)),
  pathStateCounts:Array.from(data.slice(i*2466+1410,i*2466+1415)),kindCounts:Array.from(data.slice(i*2466+1417,i*2466+1426)),
  aoCounts:Array.from(data.slice(i*2466+1433,i*2466+1436)),localStatusCounts:Array.from(data.slice(i*2466+1441,i*2466+1445)),glassQualificationReasons:Array.from(data.slice(i*2466+1617,i*2466+1633)),glassQualificationSampleCount:data[i*2466+1633],glassQualificationSamples:Array.from({length:Math.min(16,data[i*2466+1633])},(_,j)=>{const at=i*2466+1634+j*20,raw=Array.from(data.slice(at,at+20));const rayRaw=Array.from(data.slice(i*2466+2210+j*16,i*2466+2210+(j+1)*16)),rayFloat=new Float32Array(Uint32Array.from(rayRaw).buffer);return{rayRaw,rayOrigin:[...rayFloat.slice(0,4)],rayDirectionFar:[...rayFloat.slice(4,8)],rayRules:rayRaw.slice(8,12),truePrimaryOrigin:[...rayFloat.slice(12,16)],lane:raw[0],identity:raw.slice(1,5),geometry:raw.slice(5,9),work:raw.slice(9,13),surfaceBits:raw.slice(13,17),actualPrimitive:raw[17]&127,kind:raw[18],exactStatusBits:raw[19],reason:raw[12]&255,sourceHitState:(raw[12]>>>8)&255,rasterDepthBits:(raw[12]&255)===14?raw[9]:null,queryDepthBits:(raw[12]&255)===14?raw[10]:null,rasterKey:(raw[12]&255)===14?null:raw.slice(9,11),expected:raw[11]};})}));const materialFailures=[],directFailures=[],seedFailures=[];const failureSlots=new Set();
               for(let i=0;i<rows.length;i++){const base=i*2466,n=data[base+80];for(let j=0;j<Math.min(16,n);j++){const at=base+81+j*80,raw=Array.from(data.slice(at,at+80)),hit=raw.slice(4,52),exact=raw.slice(52,76),floats=new Float32Array(Uint32Array.from(hit).buffer);failureSlots.add(hit[2]);const extra=Array.from(data.slice(base+1489+j*8,base+1489+(j+1)*8));const ef=new Float32Array(Uint32Array.from(extra).buffer);const seedReason=ef[0];const rayRaw=Array.from(data.slice(base+1954+j*16,base+1954+(j+1)*16)),rayFloat=new Float32Array(Uint32Array.from(rayRaw).buffer);
- const direct=exact[23]===0x3f800000&&raw[79]===0xbf800000;const directReason=direct?new Float32Array(Uint32Array.of(raw[76]).buffer)[0]:null;(direct?directFailures:seedReason>0&&exact[23]===0x3f800000?seedFailures:materialFailures).push({rayRaw,rayOrigin:[...rayFloat.slice(0,4)],rayDirectionFar:[...rayFloat.slice(4,8)],rayRules:rayRaw.slice(8,12),truePrimaryOrigin:[...rayFloat.slice(12,16)],directReason,seedReason,pathStateExact:extra[1],pathDepth:extra[2],kind:extra[3],segmentS:ef[4],segmentT:ef[5],actualAO:ef[6],profileFlags:extra[7],product:rows[i].product,batch:rows[i].batch,frame:rows[i].frame,depth:rows[i].depth,count:n,lane:raw[0],originalLane:raw[1],legacyBits:raw[2],pathState:raw[3],identity:hit.slice(0,4),geometry:hit.slice(4,8),surface:[...floats.slice(8,12)],geometric:[...floats.slice(24,28)],normal:[...floats.slice(28,32)],outgoing:[floats[31],floats[42],floats[43]],uv1Center:[...floats.slice(40,44)],uv1Footprint:[...floats.slice(44,48)],hitRaw:hit,exactRaw:exact,localRaw:raw.slice(76,80)});}if(n>16)materialFailures.push({product:rows[i].product,batch:rows[i].batch,frame:rows[i].frame,depth:rows[i].depth,omitted:n-16});}
+ const direct=exact[23]===0x3f800000&&raw[79]===0xbf800000;const directReason=direct?new Float32Array(Uint32Array.of(raw[76]).buffer)[0]:null;(direct?directFailures:seedReason>0&&exact[23]===0x3f800000?seedFailures:materialFailures).push({rayRaw,rayOrigin:[...rayFloat.slice(0,4)],rayDirectionFar:[...rayFloat.slice(4,8)],rayRules:rayRaw.slice(8,12),truePrimaryOrigin:[...rayFloat.slice(12,16)],directReason,seedReason,pathStateExact:extra[1],pathDepth:extra[2],kind:extra[3],mediumSourceTag:ef[4],actualAO:ef[6],profileFlags:extra[7],product:rows[i].product,batch:rows[i].batch,frame:rows[i].frame,depth:rows[i].depth,count:n,lane:raw[0],originalLane:raw[1],legacyBits:rows[i].compactMaterials?null:raw[2],hitAttributeAvailability:rows[i].compactFacts?"fact-geometric-actual-ray":"full",pathState:raw[3],identity:hit.slice(0,4),geometry:hit.slice(4,8),surface:[...floats.slice(8,12)],geometric:[...floats.slice(24,28)],normal:rows[i].compactFacts?null:[...floats.slice(28,32)],outgoing:[floats[31],floats[42],floats[43]],uv1Center:rows[i].compactFacts?null:[...floats.slice(40,44)],uv1Footprint:rows[i].compactFacts?null:[...floats.slice(44,48)],hitRaw:hit,exactRaw:exact,localRaw:raw.slice(76,80)});}if(n>16)materialFailures.push({product:rows[i].product,batch:rows[i].batch,frame:rows[i].frame,depth:rows[i].depth,omitted:n-16});}
               const native=r.graphics.render_world.runtime(globalThis.__EENGINE_ECP__.scene)?.nativeMaterials;
               const named=native?.materialSources??[];const leaseSources=world?.fullMaterials?.materials?.lease?.sources??[];
               const failedMaterialSources=[...failureSlots].map(slot=>{const source=leaseSources.find(s=>s.materialSlot===slot),label=named.find(s=>s.materialSlot===slot)?.material,p=source?.program;return {slot,label:label?.name??null,publicationRevision:world?.fullMaterials?.materials?.lease?.revision??null,bindingSet:source?.bindingSet??null,shadowOptics:source?.shadowOptics??null,surfaceSummary:source?.surfaceSummary??null,parameters:source?.parameters??null,inputs:p?.inputs?.map(x=>({name:x.name,domain:x.domain}))??null,outputs:p?Object.keys(p.outputs):null,textureQueries:p?.textureQueries??null,productQueries:p?.productQueries??null,sourceMaterial:label?{transmission:label.transmission_factor,thickness:label.thickness_factor,coat:label.clearcoat_factor,coatRoughness:label.clearcoat_roughness_factor,metallic:label.metallic_factor,roughness:label.roughness_factor,ior:label.ior_factor,specular:label.specular_factor,thinFilm:label.thin_film_weight,fuzz:label.fuzz_weight,eon:label.diffuse_roughness_factor}:null};});
@@ -408,7 +450,7 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
  const glassEvidence=state.solidGlassRefraction?.lastOpticalPendingEvidence;let glassFinal=null;if(glassEvidence?.commandId===world?.command?.id){const b=r.device.createBuffer({size:16,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const cmd=r.device.createCommandEncoder();cmd.copyBufferToBuffer(glassEvidence.buffer,0,b,0,16);r.device.queue.submit([cmd.finish()]);await b.mapAsync(GPUMapMode.READ);glassFinal=Array.from(new Uint32Array(b.getMappedRange()));b.unmap();}finally{b.destroy();}}
  const totalTiles=glassBatchRows[0]?.tiles??null,admittedTiles=glassBatchRows.reduce((a,b)=>a+b.lanes/64,0);
  const glass={command:glassEvidence?.commandId??null,batches:glassBatchRows,totalTiles,admittedTiles,overflowTiles:totalTiles===null?null:totalTiles-admittedTiles,consistent:glassBatchRows.every(x=>x.tiles===totalTiles&&x.lanes%64===0&&x.lanes<=x.capacity&&x.words[7]===x.lanes),finalPending:glassFinal};
- return {schemaVersion:2,mediumIdentityVersion:3,mediumCertHeaderVec4s:4,glassQualificationReasonNames:["unused","invalid raster key","actual query hit","exact material incomplete","raster directory or instance index","non dielectric closure kind","descriptor metadata range","descriptor generation","physical ordinal","descriptor product","instance product","instance generation","cluster","primitive","depth","mapped normal"],rawWords,command:world?.command?.id,reflection:rr,glass,counts,materialFailures,directFailures,seedFailures,seedReasonNames:["unknown","missing medium profile","medium segment invalid","prior path state","actual hit/closure/normal","non-unity material AO","direct source unavailable","direct result pending","medium stack","primary origin","Beer","exact tail range","dielectric interface","dielectric sample","solid transition","volume sigma","sample invalid","accumulated value","RR value","solid spawn encoding","next queue overflow","local radiance"],directReasonNames:["unknown","medium segment","actual hit/closure/normal","medium stack","local source count","celestial values","moon cloud support","source selection","incident value","incident direction","volume phase","dielectric interface","dielectric eval","solid transition","Beer","gas transmittance","typed infinite Air","Air transmittance","weighted value","unshadowed interior","source distance","offset endpoint","request overflow","exact tail range"],failedMaterialSources,alphaReady,alphaReplay,alphaWordNames:["actualLanes","candidates","overflow","unfinishedPhase","unresolved","miss","hit","invalidRequest","invalidDestination","resolvedConsumer","positiveConsumer","pendingConsumer","strictInsidePending","wrongInitialMarker","includesTransparent","queryUnresolved","coverageUnresolved","lastCandidateRejected","unknownUnresolvedProvenance","coverageUnsupportedInput","coverageMissingSlot","coverageDegenerateFootprint","coverageTransparent","coverageMissingBinding","coverageMissingCoverage","coverageOther","coverageMaxSlot","coverageMinSlotComplement","rejectionLimitMaxSlot","rejectionLimitMinSlotComplement","queryAfterProvedRejection","frontierDebtLanes","frontierCandidates","frontierOverflow","frontierDebtHighWater","reserved","frontierActuallyAdmitted"]};}finally{dst.destroy();for(const x of h.rows)if(!x.aborted){x.buffer.destroy();x.config.destroy();}for(const page of h.alphaPages)if(!page.aborted)page.buffer.destroy();for(const x of h.glassBatches)if(!x.aborted)x.buffer.destroy();delete globalThis.__eeSecondaryCensus;}})();
+ return {schemaVersion:3,mediumIdentityVersion:3,mediumCertHeaderVec4s:4,glassQualificationReasonNames:["unused","invalid raster key","actual query hit","exact material incomplete","raster directory or instance index","non dielectric closure kind","descriptor metadata range","descriptor generation","physical ordinal","descriptor product","instance product","instance generation","cluster","primitive","depth","mapped normal"],rawWords,command:world?.command?.id,reflection:rr,glass,counts,materialFailures,directFailures,seedFailures,seedReasonNames:["unknown","missing medium profile","medium segment invalid","prior path state","actual hit/closure/normal","non-unity material AO","direct source unavailable","direct result pending","medium stack","primary origin","Beer","exact tail range","dielectric interface","dielectric sample","solid transition","volume sigma","sample invalid","accumulated value","RR value","solid spawn encoding","next queue overflow","local radiance"],directReasonNames:["unknown","medium segment","actual hit/closure/normal","medium stack","local source count","celestial values","moon cloud support","source selection","incident value","incident direction","volume phase","dielectric interface","dielectric eval","solid transition","Beer","gas transmittance","typed infinite Air","Air transmittance","weighted value","unshadowed interior","source distance","offset endpoint","request overflow","exact tail range"],failedMaterialSources,alphaReady,alphaReplay,alphaWordNames:["actualLanes","candidates","overflow","unfinishedPhase","unresolved","miss","hit","invalidRequest","invalidDestination","resolvedConsumer","positiveConsumer","pendingConsumer","strictInsidePending","wrongInitialMarker","includesTransparent","queryUnresolved","coverageUnresolved","lastCandidateRejected","unknownUnresolvedProvenance","coverageUnsupportedInput","coverageMissingSlot","coverageDegenerateFootprint","coverageTransparent","coverageMissingBinding","coverageMissingCoverage","coverageOther","coverageMaxSlot","coverageMinSlotComplement","rejectionLimitMaxSlot","rejectionLimitMinSlotComplement","queryAfterProvedRejection","frontierDebtLanes","frontierCandidates","frontierOverflow","frontierDebtHighWater","reserved","frontierActuallyAdmitted"]};}finally{dst.destroy();for(const x of h.rows)if(!x.aborted){x.buffer.destroy();x.config.destroy();}for(const page of h.alphaPages)if(!page.aborted)page.buffer.destroy();for(const x of h.glassBatches)if(!x.aborted)x.buffer.destroy();delete globalThis.__eeSecondaryCensus;}})();
       if(censusRequested&&(!census.counts.length||census.command!==witness.transport.world.commandId||census.reflection?.tag!==witness.transport.reflection?.tag||census.counts.some(x=>x.frame!==witness.transport.surfaceFrame)||!census.counts.some(x=>x.product==="reflection")||(witness.transport.glassRequired&&(!census.counts.some(x=>x.product==="glass")||census.glass.command!==witness.transport.world.commandId||!census.glass.consistent||census.glass.finalPending?.[0]!==glassPending))))throw Error("current actual secondary census absent or identity mismatch");
       return {witness,words,receiverCounts,opticalPending,glassPending,reflectionTailDebt,reflectionRetained,...(censusRequested?{census}: {})};
     }finally{read.destroy();}
@@ -508,6 +550,209 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
       ? await globalThis.__eeSampleActiveGpuClock()
       : null;
   const report = await capture;
+  // Candidate only: copy actual final ordinary counter banks after the timing
+  // window. If the final frame was the independent pilot, obtain just ONE
+  // separate current adaptive frame, never include it in ordinary timing.
+  let candidatePostFrame=null;
+  if(candidateProbe==="current"||candidateProbe==="lumen-field"){
+    const collect=async(witness,extraFrame)=>{
+      const state=renderer._defaultViewState,device=renderer.device;
+      const r=state?.reflection?.lastOpticalPendingBuffer,g=state?.solidGlassRefraction?.lastOpticalPendingEvidence;
+      const parts=[];
+      if(r?.buffer?.size>=406*4)parts.push({key:"reflection392to405",buffer:r.buffer,offset:392*4,size:14*4});
+      if(r?.buffer?.size>=409*4)parts.push({key:"reflectionBroad406to408",buffer:r.buffer,offset:406*4,size:3*4});
+      const giScreen=renderer.globalIlluminationOracleWorldState(bridge.scene)?.screenProbes?.oracleViewResources();
+      if(giScreen?.counters?.size>=16)parts.push({key:"giBroadWorldQueue",buffer:giScreen.counters,offset:0,size:16});
+      if(g?.buffer?.size>=20)parts.push({key:"glassPending",buffer:g.buffer,offset:0,size:20});
+      if(g?.countBuffer?.size>=16)parts.push({key:"glassCurrentReceiverCounts",buffer:g.countBuffer,offset:0,size:16});
+      if(g?.rasterRouteBuffer?.size>=16)parts.push({key:"glassRasterRouting",buffer:g.rasterRouteBuffer,offset:0,size:16});
+      const bytes=parts.reduce((n,x)=>n+x.size,0),banks={};
+      if(bytes>0){const staging=device.createBuffer({size:bytes,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{
+        const enc=device.createCommandEncoder({label:"post-window actual transport source counters"});let at=0;
+        for(const row of parts){enc.copyBufferToBuffer(row.buffer,row.offset,staging,at,row.size);at+=row.size;}
+        device.queue.submit([enc.finish()]);await staging.mapAsync(GPUMapMode.READ);const words=new Uint32Array(staging.getMappedRange());at=0;
+        for(const row of parts){banks[row.key]=Array.from(words.slice(at/4,(at+row.size)/4));at+=row.size;}staging.unmap();
+      }finally{staging.destroy();}}
+      const memory=renderer.memoryEvidence();const giDemand=Array.from(state?.secondaryTransport?.sourceExactDemandFeedback?.values()??[]);return {extraFrame,view:witness.view,rendererIndex:witness.rendererIndex,transport:witness.transport,banks,giDemand,glassFields:{receiverCounts:["fresh","actual","overflow","reused"],pending:["unfinished","completedFresh","continuation","reuseReceipt","provisional"]},reflectionFields:["worldRequests",null,null,null,"pending", "tailDebt","retainedOverflow","retained", "provisionalIncident","legacyCamera", "suppressed","reconstructed","fallbackRequested","eligibleStrata"],memory:{allocatedBytes:memory.allocatedBytes,retiringBytes:memory.retiringBytes,vramGovernor:memory.vramGovernor}};
+    };
+    candidatePostFrame=await collect(observations.at(-1),false);
+    if(candidateProbe==="lumen-field"){
+      // One extra current quality/work observation per arm, never included in
+      // ordinary frame timing. Same actual input, original strict reference
+      // vs one complete current Native/conditional/Reflection product.
+      const device=renderer.device,state=renderer._defaultViewState,owner=state.secondaryTransport;
+      const old=owner.encode,own=Object.getOwnPropertyDescriptor(owner,"encode"),rows=[];
+      const stride=Math.max(144,device.limits.minStorageBufferOffsetAlignment),capacity=512;
+      const configStride=Math.max(16,device.limits.minUniformBufferOffsetAlignment);
+      const work=device.createBuffer({label:"current joined scene lighting actual frontier receipts",size:capacity*stride,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});
+      const stage=device.createBuffer({size:capacity*stride,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const configs=device.createBuffer({size:capacity*configStride,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+      // Current physical medium participation is carried per original path ID,
+      // not inferred from the camera-visible material or a ray hit count.
+      const entered=device.createBuffer({size:1048576*4,usage:GPUBufferUsage.STORAGE});
+      const pipe=await device.createComputePipelineAsync({label:"capture-only current scene lighting frontier",layout:"auto",compute:{module:device.createShaderModule({code:`
+        @group(0) @binding(0) var<storage,read> actual:array<u32>;
+        @group(0) @binding(1) var<storage,read> next:array<u32>;
+        @group(0) @binding(2) var<storage,read_write> dst:array<atomic<u32>>;
+        @group(0) @binding(3) var<storage,read> paths:array<vec4u>;
+        @group(0) @binding(4) var<storage,read> mapping:array<u32>;
+        @group(0) @binding(5) var<storage,read> outgoing:array<vec4f>;
+        @group(0) @binding(6) var<storage,read> hits:array<u32>;
+        @group(0) @binding(7) var<storage,read_write> entered:array<u32>;
+        @group(0) @binding(8) var<uniform> c:vec4u;
+        @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) gid:vec3u){
+          let lane=gid.x;
+          if lane==0u{atomicStore(&dst[0],actual[3]);atomicStore(&dst[1],next[3]);atomicStore(&dst[2],actual[0]);atomicStore(&dst[3],next[0]);}
+          if lane>=actual[3]{return;}
+          var i=lane;if c.x>0u{i=mapping[lane];}
+          if i>=arrayLength(&entered)||i>=paths[0].x||i>=arrayLength(&outgoing){atomicAdd(&dst[9],1u);return;}
+          let state=paths[1u+4u*i];var mediumCount=0u;
+          if c.y!=0u{mediumCount=paths[1u+4u*paths[0].x+i].x;}
+          if c.x==0u{entered[i]=0u;}if mediumCount>0u{entered[i]=1u;}
+          let marker=state.y;
+          if (marker&0xfffffff0u)!=0xfffffff0u||state.x!=2u||outgoing[i].w!=3.0{return;}
+          let kind=marker&3u;if kind!=1u&&kind!=2u{return;}
+          let h=lane*select(48u,20u,c.z!=0u);
+          if h+7u>=arrayLength(&hits)||hits[h]!=1u{return;}
+          atomicAdd(&dst[3u+kind],1u);
+          if (marker&4u)!=0u{atomicAdd(&dst[30],1u);}if (marker&8u)!=0u{atomicAdd(&dst[31],1u);}
+          let exited=c.w!=0u&&entered[i]!=0u&&mediumCount==0u;
+          if exited{atomicAdd(&dst[6],1u);}
+          let slot=atomicAdd(&dst[7],1u);
+          if slot==0u{atomicStore(&dst[10],i);atomicStore(&dst[11],kind);atomicStore(&dst[12],lane);atomicStore(&dst[13],state.x);
+            for(var k=0u;k<8u;k++){atomicStore(&dst[14u+k],hits[h+k]);}}
+          if exited&&atomicAdd(&dst[8],1u)==0u{atomicStore(&dst[22],i);atomicStore(&dst[23],kind);atomicStore(&dst[24],lane);atomicStore(&dst[25],mediumCount);
+            for(var k=0u;k<4u;k++){atomicStore(&dst[26u+k],hits[h+k]);}}
+        }
+      `}),entryPoint:"main"}});
+      let batch=0;const prevOptical=renderer.opticalQualificationReadbackEnabled===true;
+      let boundWorld=null;
+      owner.encode=function(command,input,...rest){
+        const invocation=batch++,domain=input.physicalChartConsumer??input.domain??(input.primaryCameraPresentation?"glass":"source");
+        if(input.lightingField)boundWorld=input.lightingField;
+        return old.call(this,command,{...input,diagnosticCensus:(cmd,x)=>{
+          input.diagnosticCensus?.(cmd,x);if(rows.length>=capacity)throw Error("scene lighting frontier receipt capacity");const row=rows.length;
+          device.queue.writeBuffer(configs,row*configStride,new Uint32Array([x.depth,Number(x.dielectric),Number(x.compactFacts),Number(domain==="glass")]));
+          const pass=cmd.beginComputePass({label:"capture-only current scene lighting actual frontier"},400);
+          pass.setPipeline(pipe);pass.setBindGroup(0,device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[
+            {binding:0,resource:{buffer:x.args,size:16}},{binding:1,resource:{buffer:x.nextArgs,size:16}},
+            {binding:2,resource:{buffer:work,offset:row*stride,size:128}},
+            {binding:3,resource:{buffer:x.paths}},{binding:4,resource:{buffer:x.map??x.paths}},
+            {binding:5,resource:{buffer:x.outgoing}},{binding:6,resource:{buffer:x.hits}},
+            {binding:7,resource:{buffer:entered}},{binding:8,resource:{buffer:configs,offset:row*configStride,size:16}}
+          ]}));pass.dispatchWorkgroupsIndirect(x.args,0);pass.end();
+          if(x.broadRoute)cmd.copyBufferToBuffer(x.broadRoute,0,work,row*stride+128,16);
+          rows.push({command:cmd.id,domain,batch:invocation,depth:x.depth,capacity:x.count,lightingField:!!input.lightingField,visibleLighting:!!input.visibleLighting,broadRouted:!!x.broadRoute});
+        }},...rest);
+      };
+      const readWords=async(buffer,count,offset=0)=>{
+        if(!buffer||count<1||offset<0||offset+count*4>buffer.size)return [];
+        const stage=device.createBuffer({size:count*4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+        try{const enc=device.createCommandEncoder();enc.copyBufferToBuffer(buffer,offset,stage,0,count*4);device.queue.submit([enc.finish()]);await stage.mapAsync(GPUMapMode.READ);const words=Array.from(new Uint32Array(stage.getMappedRange()));stage.unmap();return words;}finally{stage.destroy();}
+      };
+      // Isolate publication coverage from whether a consumer actually
+      // accepted and terminated. This runs after the diagnostic frame only.
+      const fieldPublication=async()=>{
+        const result={world:null,primaryDirect:null,sun:null,sceneDemand:null,directBirth:null,broadWorldUpdate:null,broadProduction:null};
+        const oracle=renderer.globalIlluminationOracleWorldState(bridge.scene);
+        result.broadProduction=oracle?.broadProduction??null;
+        const cache=oracle?.surfaceCache?.lookupResources;
+        const birth=cache?.lastDirectBirthReceipt,world=cache?.lastBroadWorldReceipt;
+        if(birth){
+          const [count]=await readWords(birth.counters,1,birth.actualBirthCountOffset);
+          const [fallback]=await readWords(birth.args,1,birth.actualFallbackCountOffset);
+          result.directBirth={command:birth.commandId,count,capacity:birth.count,fallback,direct:count>=fallback?count-fallback:null};
+        }
+        if(world){
+          const [count]=await readWords(world.counters,1,world.actualUpdateCountOffset);
+          if(Number.isInteger(count)&&count>=0&&count<=world.count){
+            const words=await readWords(world.staging,count*world.stagingStride/4);
+            const f=new Float32Array(Uint32Array.from(words).buffer);
+            let accepted=0;for(let i=0;i<count;i++)if((Math.trunc(f[i*world.stagingStride/4])&world.acceptedFlag)!==0)accepted++;
+            const actualSampleDebt={broadPaidSamples:0,paidDirectCells:0,emittedExactBounce:0,completedExactResidual:0,exactRayCount:null};
+            if(world.appendStride>0&&Number.isInteger(world.appendOffsetBytes)&&world.acceptedMaskOffsetBytes>=0&&world.routeMetadataOffsetBytes>=0){
+              const packed=await readWords(world.staging,count*world.appendStride/4,world.appendOffsetBytes);
+              const payload=new Float32Array(Uint32Array.from(packed).buffer);
+              for(let i=0;i<count;i++){
+                const at=i*world.appendStride/4;
+                let mask=Math.trunc(payload[at+world.acceptedMaskOffsetBytes/4])&15;
+                while(mask){actualSampleDebt.broadPaidSamples++;mask&=mask-1;}
+                const meta=Math.trunc(payload[at+world.routeMetadataOffsetBytes/4]);
+                actualSampleDebt.paidDirectCells+=(meta>>8)&1;
+                actualSampleDebt.emittedExactBounce+=meta&255;
+                actualSampleDebt.completedExactResidual+=(meta>>16)&255;
+              }
+              const [exact]=await readWords(world.splitCounters,1,world.exactRayCountOffsetBytes);
+              actualSampleDebt.exactRayCount=Number.isInteger(exact)?exact:null;
+            }
+            result.broadWorldUpdate={command:world.commandId,count,capacity:world.count,accepted,exactOrPending:count-accepted,frame:world.frame,actualSampleDebt};
+          }
+        }
+        const demand=oracle?.sceneSurfaceDemand;
+        if(demand)result.sceneDemand={command:demand.commandId,capacity:demand.publication.capacity,receipt:await readWords(demand.publication.receipt,Math.min(16,demand.publication.receipt.size/4))};
+        const reduce=async(code,entries,groups)=>{
+          const out=device.createBuffer({size:48,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+          try{const p=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code}),entryPoint:"main"}});
+          const enc=device.createCommandEncoder({label:"post-window publication coverage"}),pass=enc.beginComputePass();
+          pass.setPipeline(p);pass.setBindGroup(0,device.createBindGroup({layout:p.getBindGroupLayout(0),entries:[...entries,{binding:1,resource:{buffer:out}}]}));
+          pass.dispatchWorkgroups(...groups);pass.end();device.queue.submit([enc.finish()]);return await readWords(out,12);
+          }finally{out.destroy();}
+        };
+        const direct=renderer._defaultViewState?.surface?.deferredLighting;
+        result.primaryDirect={command:direct?.lastPrimaryDirectEncodedCommand??null,phases:16,oldFullscreenPublication:false};
+        const sun=renderer._sunShadowPass;
+        if(sun?.tileEvidenceBuffer&&sun?.activeTilesBuffer){
+          const evidence=await readWords(sun.tileEvidenceBuffer,Math.min(sun.tileEvidenceBuffer.size/4,(sun.maxActiveTiles??0)*4));
+          let surfaces=0,smrt=0,ground=0;for(let i=0;i+3<evidence.length;i+=4){const f=evidence[i];surfaces+=Number((f&(1<<20))!==0);smrt+=Number((f&(1<<24))!==0);ground+=Number((f&(1<<25))!==0);}
+          result.sun={actualPrimaryProfile:sun.lastUsedPrimarySmrt===true,sourceTiles:surfaces,smrtTouchedTiles:smrt,proceduralProvisionalTiles:ground,exactOpaqueAndTransparentTiles:await readWords(sun.activeTilesBuffer,2)};
+        }
+        if(boundWorld){
+          result.world={command:boundWorld.commandId,frame:boundWorld.frame,lease:boundWorld.lease,fields:["lease","frame","source-support","current-valid","current-fresh","current-outgoing","direct-stamped","ever-claimed","brick-edge-observed","primary-direct-source","primary-direct-this-frame","independent-direct"],counts:await reduce(`
+            @group(0) @binding(0) var<storage,read> field:array<u32>;
+            @group(0) @binding(1) var<storage,read_write> out:array<atomic<u32>>;
+            @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) q:vec3u){
+              let n=arrayLength(&field);if n<2097152u+262144u*32u+16u||q.x>=262144u{return;}
+              let h=n-16u;if field[h]!=0x47494632u||field[h+1u]!=262144u{return;}
+              let b=h-2097152u-262144u*32u+q.x*32u;
+              if q.x==0u{atomicStore(&out[0],field[h+2u]);atomicStore(&out[1],field[h+3u]);}
+              if (field[b+1u]&8u)!=0u{atomicAdd(&out[2],1u);}
+              if (field[b+1u]&64u)!=0u&&field[b+28u]!=0u{atomicAdd(&out[6],1u);}
+              if field[b+27u]!=0u{atomicAdd(&out[7],1u);}
+              let flags=field[b+1u];let current=field[b+25u]==field[h+14u];
+              if current&&(flags&512u)!=0u&&field[b+11u]>0u{atomicAdd(&out[8],1u);}
+              if current&&(flags&2048u)!=0u&&field[b+28u]>0u{atomicAdd(&out[9],1u);if field[b+28u]==field[h+3u]+1u{atomicAdd(&out[10],1u);}}
+              if current&&(flags&1024u)!=0u&&field[b+28u]>0u{atomicAdd(&out[11],1u);}
+              if field[b]!=0u&&(field[b+1u]&1u)!=0u&&field[b+25u]==field[h+14u]&&field[b]<=field[h+3u]+1u{
+                atomicAdd(&out[3],1u);if field[h+3u]+1u-field[b]<=select(32u,16u,(field[h+15u]&2u)!=0u){atomicAdd(&out[4],1u);}
+                if (field[b+1u]&4u)!=0u{atomicAdd(&out[5],1u);}
+              }
+            }`,[{binding:0,resource:{buffer:boundWorld.geometry}}],[4096])};
+        }
+        return result;
+      };
+      await bridge.invoke("visual","set_capture_taps",{taps:["physical.composite","taa.input"]});
+      renderer.armOpticalQualificationReadback?.(true);
+      try{
+        const extra=await step(frames,false);await device.queue.onSubmittedWorkDone();
+        const settled=await renderer.awaitLastOpticalQualification?.();
+        if(settled?.commandId===extra.transport?.world?.commandId)extra.transport.opticalQualification=settled;
+        const enc=device.createCommandEncoder();enc.copyBufferToBuffer(work,0,stage,0,capacity*stride);device.queue.submit([enc.finish()]);
+        await stage.mapAsync(GPUMapMode.READ);const words=new Uint32Array(stage.getMappedRange());
+        const actualWork=rows.map((r,i)=>({...r,actual:words[i*stride/4],next:words[i*stride/4+1],groups:words[i*stride/4+2],nextGroups:words[i*stride/4+3],fieldWorld:words[i*stride/4+4],fieldVisible:words[i*stride/4+5],glassExitedField:words[i*stride/4+6],fieldTerminated:words[i*stride/4+7],firstFieldWitness:words[i*stride/4+7]?Array.from(words.slice(i*stride/4+10,i*stride/4+22)):null,firstGlassExitedWitness:words[i*stride/4+8]?Array.from(words.slice(i*stride/4+22,i*stride/4+30)):null,invalidReceiptIndex:words[i*stride/4+9],actualWrongSideRejected:words[i*stride/4+30],actualStaleRejected:words[i*stride/4+31],selectedWorld:r.broadRouted?Array.from(words.slice(i*stride/4+32,i*stride/4+36)):null}));stage.unmap();
+        const final=await collect(extra,true);
+        if(!actualWork.length||actualWork.some(r=>r.command!==final.transport.world.commandId||r.actual>r.capacity||r.next>r.capacity))throw Error("mixed scene lighting frontier receipts");
+        const glassOwner=state.solidGlassRefraction?.sharedGlass,counts=final.banks.glassCurrentReceiverCounts;
+        const glassPixels=glassOwner?.tiles&&counts&&counts[0]>0&&counts[0]===counts[1]&&counts[3]===0?await readWords(glassOwner.tiles,counts[0]):[];
+        candidatePostFrame={...final,ordinaryFinal:candidatePostFrame,actualWork,glassPixels,fieldPublication:await fieldPublication(),qualityFrameOnly:true};
+      }finally{
+        if(own)Object.defineProperty(owner,"encode",own);else delete owner.encode;
+        renderer.armOpticalQualificationReadback?.(prevOptical);work.destroy();stage.destroy();configs.destroy();entered.destroy();
+      }
+    }else if(candidatePostFrame.transport?.reflection?.adaptiveStratumActive!==true){
+      const extra=await step(frames,false);await renderer.device.queue.onSubmittedWorkDone();
+      candidatePostFrame={...await collect(extra,true),ordinaryFinal:candidatePostFrame};
+    }
+  }
   await finishGvProofs();
   const { document, timestampResolution, state, reasons } = report;
   const { queued, active, failed } = renderer.pipelinePreparationEvidence();
@@ -516,7 +761,7 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
     device: renderer.adapter_info, features: [...renderer.device.features].sort(), timestampResolution, state, reasons,
     pending: { queued, active, failed }, bootstrap: renderer.sceneUsesBootstrapShading(bridge.scene), mode,
     ...(activeClockBefore && activeClockAfter ? { activeClock: { before: activeClockBefore, after: activeClockAfter } } : {}),
-    ...(event === "core-baseline" ? { fullDocument:document } : {}) };
+    ...(event === "core-baseline" ? { fullDocument:document } : {}),...(candidatePostFrame?{candidatePostFrame}:{}) };
 }
 
 // The new baseline needs actual physical pixels and producer/consumer context, not
@@ -908,8 +1153,11 @@ async function transportReadiness(session, options, report) {
 async function preparePage(session, options, report) {
   const { page } = session;
   const query = new URLSearchParams({ ecp: "1", view: options.pose, renderScale: String(options.scale) });
-  if (options["transport-readiness-bytes"]) {
-    query.set("transportBudgetBytes", options["transport-readiness-bytes"]);
+  const physicalBudget=options["transport-budget-bytes"]??options["transport-readiness-bytes"];
+  if(physicalBudget)query.set("transportBudgetBytes",physicalBudget);
+  if(options["transport-readiness-bytes"]||options["transport-candidate-probe"]){
+    // Capture the actual validation message even when initialization fails
+    // before the demo installs its bridge. This is read-only diagnostic data.
     await page.addInitScript(() => {
       const request = GPUAdapter.prototype.requestDevice;
       GPUAdapter.prototype.requestDevice = async function (...args) {
@@ -939,7 +1187,7 @@ async function preparePage(session, options, report) {
       const bridge = globalThis.__EENGINE_ECP__;
       const renderer = bridge?.renderer;
       const phase = document.getElementById("phase")?.textContent;
-      if (!renderer || !globalThis.eengineSceneHost) return { phase, frame: 0 };
+      if (!renderer || !globalThis.eengineSceneHost) return { phase, frame: 0,gpuErrors:globalThis.transportErrors??[] };
       const { queued, active, failed, activeLabel } = renderer.pipelinePreparationEvidence();
       const bootstrap = renderer.sceneUsesBootstrapShading(bridge.scene);
       const gi = renderer.globalIlluminationEvidence(bridge.scene);
@@ -950,11 +1198,15 @@ async function preparePage(session, options, report) {
         steps: gi.worldUpdates, screenCount: gi.screens };
       const requested = renderer.globalIlluminationSettings.enabled;
       const ready = renderer.frame_count >= 15 && !bootstrap && !queued && !active && (!requested || (gi?.worldReady === true && owners?.screenCount > 0 && owners.steps > 0));
+      const q=renderer.worldStates.get(bridge.scene)?.worldQuery?.currentSnapshot;
+      const state=renderer._defaultViewState;
+      const sourcePublication=q?{ready:q.ready,reason:q.unreadyReason,qualificationFailure:q.qualificationFailure,commandId:q.command?.id,epochs:q.epochs}:null;
+      const sharedAdmission=state?.secondaryTransport?.lastReflectionAdmissionEvidence??null;
       const demo = globalThis.blenderDemo?.report?.();
-      const gpuErrors = demo?.gpuErrors ?? [];
+      const gpuErrors = [...(demo?.gpuErrors??[]),...(globalThis.transportErrors??[])];
       const demoFailure = demo?.failure ?? null;
       return { ready, phase, owners, frame: renderer.frame_count, bootstrap, queued, active, failed, activeLabel,
-        requested, world: gi?.worldReady ?? null, backlog: gi?.buildBacklog, capacityFailure: gi?.capacityFailure, generation: gi?.leaseGeneration,
+        requested, world: gi?.worldReady ?? null, backlog: gi?.buildBacklog, capacityFailure: gi?.capacityFailure, generation: gi?.leaseGeneration,sourcePublication,sharedAdmission,
         ...(gpuErrors.length ? { gpuErrors } : {}), ...(demoFailure ? { demoFailure } : {}) };
     });
     report.lastWait = status;
@@ -962,6 +1214,11 @@ async function preparePage(session, options, report) {
     if (elapsed >= report.wait.length * 5000) report.wait.push({ elapsed, ...status });
     if (session.consoleErrors.length || status.failed || status.capacityFailure || status.gpuErrors?.length || status.demoFailure) throw new Error("page preparation failed: " + JSON.stringify(status));
     if (status.ready) break;
+    if(options["transport-candidate-probe"]&&report.wait.length>=6){
+      const recent=report.wait.slice(-6);
+      const first=recent[0],last=recent.at(-1);
+      if(last.elapsed-first.elapsed>=24000&&recent.every(x=>x.queued===0&&x.active===0&&x.requested&&x.world===false&&x.sourcePublication?.reason==="stale-epoch"&&x.backlog===first.backlog&&x.owners?.steps===first.owners?.steps&&x.owners?.pages===first.owners?.pages))throw Error("current actual geometry/source publication made no progress across six settled samples: "+JSON.stringify(last));
+    }
     if (status.owners?.compileError) throw new Error("GI compilation failure: " + status.owners.compileError);
     if (elapsed >= (options.event==="core-gv"?Math.min(90000,options.timeout):options.timeout)) throw new Error("page preparation timeout");
     await page.waitForTimeout(250);
@@ -995,7 +1252,7 @@ async function recordLeg(session, options, mode, value, leg) {
   if (expectedScope && leg.frames.some(frame => frame.rows.some(row => row.id === expectedScope) !== Boolean(value))) {
     throw new Error("scope consumption mismatch: " + expectedScope);
   }
-  if (viewFrame !== observations.at(-1).view || result.state !== "finalized" || result.bootstrap || Object.values(result.pending).some(Boolean) ||
+  if (viewFrame !== (result.candidatePostFrame?.extraFrame?result.candidatePostFrame.view:observations.at(-1).view) || result.state !== "finalized" || result.bootstrap || Object.values(result.pending).some(Boolean) ||
       session.consoleErrors.length) throw new Error("unstable capture: " + JSON.stringify([result.pending, result.reasons, session.consoleErrors.slice(-2)]));
 }
 
@@ -1036,7 +1293,8 @@ export async function shortBench(command, args, inspectScene) {
     report.head = git("rev-parse", "HEAD").toString().trim();
     report.diff = digest(git("diff", "--no-color", "HEAD", "--", "engine/src", "examples", "tools/diagnostics"));
     const modes = options.mode === "sandwich" ? ["ordinary", "split", "ordinary"] : [options.mode];
-    const sequence = command === "abba" ? [1, 0, 0, 1] : options.mode === "baseline-diagnostics" ? [] : options.event === "core-transport" && options["transport-baseline"] === "coherent" ? [1,1,1,1,1,1,1,1] : ["core-gv","core-transport"].includes(options.event) ? [0,0,0,0,0,1,1,0] : options.event === "core-baseline" ? [null,null] : modes.map(() => null);
+    const candidateProbe=options["transport-candidate-probe"];
+    const sequence = candidateProbe==="current"?[1]:candidateProbe==="lumen-field"?[0,1]:candidateProbe?[0,1,1,0]:command === "abba" ? [1, 0, 0, 1] : options.mode === "baseline-diagnostics" ? [] : options.event === "core-transport" && options["transport-baseline"] === "coherent" ? [1,1,1,1,1,1,1,1] : ["core-gv","core-transport"].includes(options.event) ? [0,0,0,0,0,1,1,0] : options.event === "core-baseline" ? [null,null] : modes.map(() => null);
     let cancelled = false;
     const run = async () => {
       session = await openSession({ viewport: options.viewport });
@@ -1066,7 +1324,7 @@ export async function shortBench(command, args, inspectScene) {
         }
         if(!qualified) throw Error("core-gv B preflight actual route/full source not qualified; no P");
       }
-      if(options.event==="core-transport"){
+      if(options.event==="core-transport"&&!candidateProbe){
         const preflight=await session.page.evaluate(recordPage,{...options,value:1,transportProbe:"preflight"});
         const d=preflight.witness.transport.direct,counts=transportDemandCounts(preflight.words,d.width,d.height);
         const receiver=preflight.witness.transport.receiver;
@@ -1150,13 +1408,33 @@ export async function shortBench(command, args, inspectScene) {
         const began = Date.now();
         if(["core-gv","core-transport"].includes(options.event))leg.clock={before:sampleGpuClocks()};
         await recordLeg(session, options, mode, value, leg);
+        if(candidateProbe==="lumen-field"){
+          try{
+            const quality=await captureChannels(session,["physical_composite","pre_taa_hdr","sssr_raw"],{float32:false});
+            const outDir=join(directory,"lumen-field-"+start+"-"+index);mkdirSync(outDir,{recursive:true});
+            const outputs={};
+            for(const [name,c] of Object.entries(quality)){
+              if(!c.available||c.meta.viewFrame!==leg.candidatePostFrame.view){outputs[name]={available:false,reason:c.reason??"stale actual quality frame",actualView:c.meta?.viewFrame};continue;}
+              let signal;try{signal=name==="sssr_raw"?{name,view:c.meta.viewFrame,grid:[c.width,c.height],units:c.colorSpace,preExposure:c.meta.preExposure}:signalIdentity(name,c);}catch(e){outputs[name]={available:false,reason:String(e)};continue;}
+              const file=join(outDir,name+".f32");writeFileSync(file,Buffer.from(c.data.buffer,c.data.byteOffset,c.data.byteLength));
+              outputs[name]={available:true,file,sha256:digest(readFileSync(file)),width:c.width,height:c.height,stride:c.stride,signal};
+            }
+            const mask=Uint32Array.from(leg.candidatePostFrame.glassPixels),maskFile=join(outDir,"glass-actual-pixels.u32");writeFileSync(maskFile,Buffer.from(mask.buffer));
+            delete leg.candidatePostFrame.glassPixels;
+            leg.sceneLightingQuality={qualification:"one actual matched-input quality/coverage observation per arm after 32 fixed warmup frames (24 cold fine compose + 8 pipeline/source service); not formal C or P",outputs,glassMask:{file:maskFile,sha256:digest(readFileSync(maskFile)),count:mask.length}};
+          }finally{await session.ecp("visual","clear_capture_taps",{});}
+        }
         if(options.event==="core-gv"){
           leg.clock.after ??= sampleGpuClocks();
           leg.qualified=leg.state==="finalized"&&leg.bootstrap===false&&!Object.values(leg.pending).some(Boolean)&&leg.frames.every(f=>coreGvQualified(f.observed,value));
           if(!leg.qualified)throw Error(`core-gv leg ${index} did not consume the actual requested route/full world support`);
           compareShort(report.legs[0],leg);
         }
-        if(options.event==="core-transport"){leg.clock.after ??= sampleGpuClocks();leg.qualified=leg.frames.every(f=>coreTransportQualified(f.observed,value,options.transportDensity));if(!leg.qualified)throw Error("actual transport route did not activate "+index);compareShort(report.legs[0],leg);if(!sameTransportMotion(report.legs[0],leg))throw Error("actual transport sample/lighting phase mismatch "+index);}
+        if(options.event==="core-transport"){
+          leg.clock.after ??= sampleGpuClocks();
+          if(candidateProbe){leg.qualified=false;leg.diagnosticCaptured=true;compareShort(report.legs[0],leg);}
+          else{leg.qualified=leg.frames.every(f=>coreTransportQualified(f.observed,value,options.transportDensity));if(!leg.qualified)throw Error("actual transport route did not activate "+index);compareShort(report.legs[0],leg);if(!sameTransportMotion(report.legs[0],leg))throw Error("actual transport sample/lighting phase mismatch "+index);}
+        }
         leg.wallMs = Date.now() - began;
       }
       if(options.event==="core-baseline"){
@@ -1176,7 +1454,16 @@ export async function shortBench(command, args, inspectScene) {
         if(JSON.stringify(sourceIdentity(REPO_ROOT))!==JSON.stringify(report.implementation))throw Error("core-gv source changed");
         report.coreGv.status=net.status==="PASS"&&report.coreGv.raw.status==="PASS"&&(options["gv-product"]!=="1"||report.coreGv.productWork.pass)?"PASS":"UNCOVERED";
       }
-      if(options.event==="core-transport"){
+      if(candidateProbe){
+        // Localization only. Preserve every ordinary frame and actual optical
+        // qualification, including RED. No confidence or formal T-P1 claim.
+        const mean=values=>values.reduce((a,b)=>a+b,0)/values.length;
+        const legMeansMs=report.legs.map(l=>mean(l.frames.map(f=>f.commandMs)));
+        const sharedMeansMs=report.legs.map(l=>mean(l.frames.map(f=>f.rows.filter(r=>r.id===400&&r.ms!==null).reduce((a,r)=>a+r.ms,0))));
+        report.transportCandidateProbe={status:"DIAGNOSTIC_CAPTURED_NO_P",mode:candidateProbe,legMeansMs,sharedMeansMs,abMs:candidateProbe==="current"?null:legMeansMs[1]-legMeansMs[0],baMs:(candidateProbe==="current"||candidateProbe==="lumen-field")?null:legMeansMs[2]-legMeansMs[3],sourceUnchanged:JSON.stringify(sourceIdentity(REPO_ROOT))===JSON.stringify(report.implementation)};
+        if(!report.transportCandidateProbe.sourceUnchanged)throw Error("transport diagnostic source changed");
+      }
+      if(options.event==="core-transport"&&!candidateProbe){
         const net = coreTransportNet(report.legs);
         report.coreTransport={...report.coreTransport,net};
         if (report.coreTransport.preflight?.census?.counts) {
@@ -1215,7 +1502,7 @@ export async function shortBench(command, args, inspectScene) {
       }
     };
     await Promise.race([run(), new Promise((_, reject) => { timer = setTimeout(() => { cancelled = true; reject(new Error("short probe timeout")); }, options.timeout); })]);
-    report.status = ["opaque", "reflection"].includes(options["transport-scope"]) ? report.coreTransport.status :
+    report.status = candidateProbe?"DIAGNOSTIC_CAPTURED_NO_P":["opaque", "reflection"].includes(options["transport-scope"]) ? report.coreTransport.status :
       options["transport-readiness-bytes"] ? report.readiness.status :
       options["gv-preflight"]==="1"||options["transport-census"]==="1"||(options["transport-census"]==="2"&&report.legs.length===0)?"PREFLIGHT_CAPTURED":"MEASURED";
   } catch (error) {

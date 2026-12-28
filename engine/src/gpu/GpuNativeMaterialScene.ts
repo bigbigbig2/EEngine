@@ -165,8 +165,8 @@ export function nativeConstantEonByte(source:Pick<NativeSceneMaterialSource,"gra
  * or snapshot reuse decision. No independent approximation or fallback row. */
 function nativeMaterialLightingRecord(
   source:NativeSceneMaterialSource,
-  profile:Readonly<{transparent:boolean;masked:boolean;unlit:boolean}>,
-  program:NativeMaterialPublicationSource["program"]
+  profile:Readonly<{transparent:boolean;masked:boolean;unlit:boolean;wind?:boolean}>,
+  program:NativeMaterialPublicationSource["program"],surfaceWeather=false
 ):Pick<NativeMaterialPublicationSource,"shadowOptics"|"surfaceSummary"> {
   const matObj = source.material;
   const baseR = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.r) ? matObj.diffuse_color.r : 0.8));
@@ -324,7 +324,34 @@ function nativeMaterialLightingRecord(
       transmission,
       dispersion: medium.dispersion
     });
-    return {surfaceSummary,shadowOptics};
+    // The simple-solid caustic source must be proven from the actual current
+    // graph, not from its approximate lighting summary.  Standard vertex
+    // color is replaced by its neutral value solely for this certificate;
+    // the hit consumer must independently establish the actual absent/white
+    // attribute and use the real interpolated normal. No authored height/WPO
+    // or texture/product normal input may masquerade as a constant surface.
+    const graph=source.graph;
+    const params=standardAppearanceParameters(mat);
+    const parameter=(key:string,channel:number)=>{const value=mat.appearance_inputs.get(key)?.[channel]??params.get(key);return value===undefined?undefined:Math.fround(value);};
+    const noDynamic=graph.samples.length===0&&program.textureQueries.length===0&&program.productQueries.length===0&&!program.virtualTextures&&
+      graph.instructions.every(op=>op.kind!=="input"||op.input==="vertexColor")&&
+      !Object.keys(graph.outputs).some(key=>key.startsWith("_ee")&&key!=="_eeAuthoredDeltaGlass");
+    const whiteVertexGraph={...graph,instructions:graph.instructions.map(op=>op.kind==="input"&&op.input==="vertexColor"?{...op,kind:"constant" as const,value:1,args:[]}:op)};
+    const eq=(name:string,expected:readonly number[],neutral:readonly number[]=expected)=>graph.outputs[name]===undefined
+      ?expected.every((v,j)=>Math.fround(v)===Math.fround(neutral[j]!))
+      :appearanceFieldEquals(whiteVertexGraph,name,expected.map(Math.fround),parameter);
+    const literalTint=[mat.diffuse_color.r,mat.diffuse_color.g,mat.diffuse_color.b];
+    const rough=Math.fround(Math.min(1,Math.max(authoredDeltaGlass?0:.002,mat.roughness_factor)));
+    const qualifiedSolid=!!isRefractive&&!profile.masked&&!profile.unlit&&!profile.wind&&!surfaceWeather&&!mat.wind_vertex_color_weights&&mat.alpha_method!=="hashed"&&
+      noDynamic&&Number.isFinite(rough)&&Number.isFinite(transmission)&&Number.isFinite(thinThickness)&&((authoredDeltaGlass&&rough===0&&transmission===1)||(!authoredDeltaGlass&&rough>0&&thinThickness>0))&&
+      Number.isFinite(medium.ior)&&medium.ior>=1&&medium.ior<100&&Math.fround(medium.dispersion??0)===0&&
+      sigmaA.every(v=>Number.isFinite(v)&&v>=0)&&literalTint.every(v=>Number.isFinite(v)&&v>=0&&v<=1)&&
+      eq("baseColor",literalTint,[.8,.8,.8])&&eq("roughness",[Math.fround(Math.min(1,Math.max(0,mat.roughness_factor)))],[.05])&&
+      eq("normalTS",[0,0,1])&&eq("alpha",[1])&&eq("ior",[medium.ior],[1.5])&&eq("metallic",[0])&&eq("coatWeight",[0])&&
+      eq("anisotropyStrength",[0])&&eq("f82Tint",[1,1,1])&&eq("diffuseRoughness",[0])&&eq("thinFilmWeight",[0])&&
+      eq("specularWeight",[1])&&eq("specularColor",[1,1,1])&&eq("fuzzWeight",[0])&&eq("translucencyWeight",[0])&&
+      (!authoredDeltaGlass||eq("_eeAuthoredDeltaGlass",[1]));
+    return {surfaceSummary:qualifiedSolid?Object.freeze({...surfaceSummary,causticSolidRoughness:rough}):surfaceSummary,shadowOptics};
   }
   return {surfaceSummary};
 }
@@ -1296,6 +1323,27 @@ export class GpuNativeMaterialScene {
     }
     this.uniformMediumBySources.set(s.sources,result);return result;
   }
+  private readonly uniformOpticalSurfaceBySources=new WeakMap<readonly NativeMaterialPublicationSource[],ReadonlySet<number>>();
+  /** Plane reconstruction requires the complete actual uniform optical surface,
+   * not merely constant bulk absorption. Vertex color is permitted here only
+   * because the actual receiver descriptor independently proves it absent. */
+  get secondaryUniformOpticalSurfaceSlots():ReadonlySet<number>|null{
+    const s=this.prepared??this.candidate??this.active;if(!s||s.bootstrap||s.surfaceWeather||s.hasImpostors)return null;
+    const prior=this.uniformOpticalSurfaceBySources.get(s.sources);if(prior)return prior;
+    const bulk=this.secondaryUniformMediumSlots;if(!bulk)return null;
+    const result=new Set<number>();
+    for(const src of s.sources){
+      if(!bulk.has(src.materialSlot)||src.raster?.wind||src.program.textureQueries.length||src.program.productQueries.length)continue;
+      const source=this.materialSources.find(x=>x.materialSlot===src.materialSlot);if(!source)continue;
+      const graph=source.graph;const pending=Object.values(graph.outputs).flat();const seen=new Set<number>();let uniform=true;
+      while(pending.length){const i=pending.pop()!;if(seen.has(i))continue;seen.add(i);const op=graph.instructions[i];
+        if(!op||op.kind==="texture"||op.kind==="product"||op.kind==="normal-product"||(op.kind==="input"&&op.input!=="vertexColor")){uniform=false;break;}
+        pending.push(...op.args);
+      }
+      if(uniform)result.add(src.materialSlot);
+    }
+    this.uniformOpticalSurfaceBySources.set(s.sources,result);return result;
+  }
   private readonly secondaryCoatByPublication = new WeakMap<GpuNativeMaterialPublication,ReadonlyMap<number,boolean>>();
   /** Actual Native prepared closure source, not live mutable StandardMaterial. */
   get secondaryCoatSlots():ReadonlyMap<number,boolean>|null{
@@ -1308,6 +1356,33 @@ export class GpuNativeMaterialScene {
       slots=values;this.secondaryCoatByPublication.set(s.publication,slots);
     }
     return slots;
+  }
+  /** Conservative lower bound of the actual native deferred RT1 roughness.
+   * Frozen scalar roots only; independent/material/weather variants cannot
+   * establish a base-only proof. Native normal AA and coat broadening increase
+   * roughness, but the source code and quantization proof below own exclusion. */
+  private readonly reflectionRoughnessByPublication=new WeakMap<GpuNativeMaterialPublication,ReadonlyMap<number,number>>();
+  get primaryReflectionRoughnessLowerSlots():ReadonlyMap<number,number>|null {
+    const s=this.prepared??this.candidate??this.active;
+    if(!s||s.bootstrap||s.surfaceWeather||s.hasImpostors)return null;
+    const old=this.reflectionRoughnessByPublication.get(s.publication);if(old)return old;
+    const result=new Map<number,number>();
+    for(const src of s.sources){
+      if(!src.raster)return null;
+      const source=this.materialSources.find(x=>x.materialSlot===src.materialSlot);
+      let lower=0;
+      if(source&&source.graph.outputs._eeClosureDistribution===undefined&&((src.raster.extendedTileFlags??0)&2)===0){
+        const root=source.graph.outputs.roughness;
+        if(root===undefined)lower=1;
+        else if(root.length===1){
+          const x=source.graph.instructions[root[0]!]!;
+          const v=x.kind==="constant"?x.value:x.kind==="parameter"?(src.parameters?.[x.parameter!]?.[x.channel??0]??x.value):undefined;
+          if(v!==undefined&&Number.isFinite(v))lower=Math.max(0.002,Math.min(1,Math.fround(v)));
+        }
+      }
+      result.set(src.materialSlot,lower);
+    }
+    this.reflectionRoughnessByPublication.set(s.publication,result);return result;
   }
   get hasDeferredCoat():boolean {return Boolean((this.prepared??this.candidate??this.active)?.surfaceWeather)||this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&2)!==0);}
   get hasDeferredTranslucency():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&4)!==0);}
@@ -1366,6 +1441,13 @@ export class GpuNativeMaterialScene {
   get giContentRevision(): number {
     return (this.prepared??this.active)?.giContentRevision??0;
   }
+  /** A previously committed publication can still be drawn while a newer
+   * authored material snapshot is compiling. Optical history must never treat
+   * that frame's old publication revision as a proof of unchanged source. */
+  get currentAuthoredOpticalContent(): boolean {
+    const snapshot=this.prepared??this.active;
+    return snapshot!==null&&!snapshot.bootstrap&&snapshot.giContentRevision===this.giContentVersion*2+1;
+  }
 
   get reflectionProfile(): SssrProfile {
     return (this.prepared ?? this.candidate ?? this.active)?.reflections ?? "off";
@@ -1378,7 +1460,7 @@ export class GpuNativeMaterialScene {
   private reconcileTransparentLighting(index:number,snapshot:Snapshot|null):void {
     const captured=snapshot?.sources[index];
     if(!captured)return;
-    const row=packNativeLightingRecord(nativeMaterialLightingRecord(this.materialSources[index]!,this.materialProfiles[index]!,captured.program));
+    const row=packNativeLightingRecord(nativeMaterialLightingRecord(this.materialSources[index]!,this.materialProfiles[index]!,captured.program,snapshot!.surfaceWeather));
     if(sameNativeLightingRecord(row,snapshot!.lightingRecords[index]))this.staleTransparentLighting.delete(index);
     else this.staleTransparentLighting.add(index);
   }
@@ -1472,14 +1554,14 @@ export class GpuNativeMaterialScene {
     for(const index of this.observedTransparentLighting){
       const source=this.materialSources[index],captured=active.sources[index],old=active.lightingRecords[index];
       if(!source||!captured||!old||!this.materialProfiles[index]!.transparent)return false;
-      const lighting=nativeMaterialLightingRecord(source,this.materialProfiles[index]!,captured.program);
+      const lighting=nativeMaterialLightingRecord(source,this.materialProfiles[index]!,captured.program,active.surfaceWeather);
       const row=packNativeLightingRecord(lighting);
       if(sameNativeLightingRecord(row,old))continue;
       // Attenuation edits may change absorption only. Any other actual physical
       // word change is a failed narrow proof and must use the full publisher.
       if(!row.subarray(3).every((word,i)=>word===old[i+3]))return false;
       // Main/coverage material data and its value revision are unchanged.
-      sources[index]={...captured,...lighting};
+      sources[index]={...captured,...lighting,...(captured.rasterOpticalSource?{rasterOpticalSource:Float32Array.of(...lighting.shadowOptics!.sigmaA,...captured.rasterOpticalSource.subarray(3))}:{})};
       lightingRecords[index]=row;patches.push({slot:captured.materialSlot,row});
     }
     if(patches.length===0){
@@ -1965,6 +2047,11 @@ export class GpuNativeMaterialScene {
       const destination=selected.publication.shadowOpticsBuffer;
       if(!destination||!selected.opticalPatches)throw new Error("Optical transaction has no exact update row");
       command.uploadRegions(selected.opticalPatches.map(({slot,row})=>({destination,destinationOffset:slot*48,bytes:new Uint8Array(row.buffer,row.byteOffset,row.byteLength)})));
+      const rasterDestination=selected.publication.rasterOpticalSourceBuffer;
+      if(rasterDestination){
+        const rows=selected.opticalPatches.flatMap(({slot})=>{const row=selected.sources.find(s=>s.materialSlot===slot)?.rasterOpticalSource;return row?[{destination:rasterDestination,destinationOffset:slot*32,bytes:new Uint8Array(row.buffer,row.byteOffset,row.byteLength)}]:[];});
+        if(rows.length)command.uploadRegions(rows);
+      }
     }
     this.prepared = selected;
     this.preparedCommand = command;
@@ -2358,7 +2445,7 @@ export class GpuNativeMaterialScene {
           : (previous?.sources.findIndex((entry) => entry.materialSlot === source.materialSlot) ?? -1);
       const old = oldIndex < 0 ? undefined : previous!.sources[oldIndex];
       const mp=this.materialProfiles[sourceIndex]!;
-      const lighting=nativeMaterialLightingRecord(source,mp,program);
+      const lighting=nativeMaterialLightingRecord(source,mp,program,this.surfaceWeather);
       const lightingRecord=packNativeLightingRecord(lighting);lightingRecords.push(lightingRecord);
       const unchanged =
         old !== undefined &&
@@ -2593,10 +2680,26 @@ export class GpuNativeMaterialScene {
         );
         const order = this.materialProfiles[index]!.transparencyOrder;
         if (isRefractive) {
+          // Match the actual authored bulk values used by secondary Native.
+          // Surface-dependent color and roughness are evaluated per raster winner,
+          // including textures/vertex attributes: never certify them as uniform.
+          const graph=this.materialSources[index]!.graph;
+          const delta=surfaceSummary.authoredDeltaGlass===true;
+          const validIor=graph.outputs.ior===undefined?Math.fround(shadowOptics.ior)===1.5:
+            appearanceFieldEquals(graph,"ior",[shadowOptics.ior],(key,channel)=>source.parameters?.[key]?.[channel]);
+          const validOptics=validIor&&Number.isFinite(shadowOptics.ior)&&shadowOptics.ior>=1&&shadowOptics.ior<100&&
+            shadowOptics.sigmaA.every(v=>Number.isFinite(v)&&v>=0)&&Number.isFinite(shadowOptics.minSlabThicknessM)&&shadowOptics.minSlabThicknessM>=0&&
+            Number.isFinite(shadowOptics.transmission)&&shadowOptics.transmission!>0&&shadowOptics.transmission!<=1&&Math.fround(shadowOptics.dispersion??0)===0&&
+            (!delta||shadowOptics.transmission===1)&&!source.coverage&&!source.raster?.alphaMask&&!source.raster?.alphaHash&&!source.raster?.wind&&
+            !this.surfaceWeather&&this.graphics.device.limits.maxColorAttachments>=2&&this.graphics.device.limits.maxColorAttachmentBytesPerSample>=32;
+          const rasterOpticalSource=validOptics?giSecondaryOpticsWords(shadowOptics):undefined;
+          if(rasterOpticalSource)rasterOpticalSource[7]=delta?7:6;
+          const rasterClosureCapable=this.graphics.device.limits.maxColorAttachments>=2&&this.graphics.device.limits.maxColorAttachmentBytesPerSample>=32;
           complete.push({
             ...source,
             shadowOptics,
             surfaceSummary,
+            ...(rasterOpticalSource?{rasterOpticalSource}:{}),
             forward: {
               order: "separate",
               refractive: true,
@@ -2608,6 +2711,9 @@ export class GpuNativeMaterialScene {
                 layers: "refractive",
                 bankCount: this.geometryBankCount
               }),
+              ...(rasterClosureCapable?{refractiveClosure:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
+                indirectFirstInstance,unlit:true,physical:false,vsmFilter:this.vsmFilter,layers:"refractive",refractiveClosure:true,bankCount:this.geometryBankCount
+              })}:{}),
               materialEntries: bindings[index]!.entries,
               unlit: true
             }

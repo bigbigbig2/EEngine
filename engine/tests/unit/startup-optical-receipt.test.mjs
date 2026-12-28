@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { StartupOpticalReceipt, canCompleteStartupOptical } from "../../.test-dist/render/program/StartupOpticalReceipt.js";
+import { StartupOpticalReceipt, StartupOpticalDomainProgress, canCompleteStartupOptical } from "../../.test-dist/render/program/StartupOpticalReceipt.js";
 
 const context = () => ({ command: {}, scene: {}, view: {}, session: {}, frameIndex: 0, sceneEpoch: 1, deviceEpoch: 2 });
 const full = (frame, demand={gi:["surface"],reflection:["surface"]}) => {
@@ -192,4 +192,61 @@ test("pending, invalid, unsupported, and provisional-approx qualifications can n
   assert.equal(vDyn.complete, false);
   assert.equal(vDyn.domainQualifications.gi, "pending");
   assert.ok(vDyn.reasons.some((msg) => msg.includes("unresolved indoor gaps")));
+});
+
+test("independent actual positive strict domains progress without forging global first-full",async()=>{
+ const session=context(),progress=new StartupOpticalDomainProgress(),p=[{}];
+ const create=(frame,reflect,glass,gi,positiveR=true,positiveG=true)=>{
+   const s={...session,command:{},frameIndex:frame},r=new StartupOpticalReceipt(s,{reflection:["surface"],glass:["resolve"],gi:["surface"]});
+   for(const [domain,consumer] of [["reflection","surface"],["glass","resolve"],["gi","surface"]]){
+     r.produce(domain,s.command,p,true);r.consume(domain,consumer,s.command,p,true);
+   }
+   r.qualifyGpu("reflection",s.command,Promise.resolve(reflect?{ok:true,actualDemand:positiveR}:{ok:false,failureQualification:"pending"}),"reflection actual pending");
+   r.qualifyGpu("glass",s.command,Promise.resolve(glass?{ok:true,actualDemand:positiveG}:{ok:false,failureQualification:"pending"}),"glass actual pending");
+   r.qualifyGpu("gi",s.command,Promise.resolve(gi),"actual GI pending");
+   return {s,r,v:r.seal(true,true)};
+ };
+ const first=create(1,true,false,false);
+ // Preliminary CPU receipt cannot be used as GPU first proof.
+ progress.observe(first.r,first.v,session);assert.equal(progress.allowsOrdinary("reflection"),false);
+ let v=await first.r.afterGpu(first.v);progress.observe(first.r,v,session);
+ assert.equal(progress.allowsOrdinary("reflection"),true);assert.equal(progress.allowsOrdinary("glass"),false);
+ assert.equal(canCompleteStartupOptical(v,session),false);
+ const noGlass=create(2,true,true,false,true,false);v=await noGlass.r.afterGpu(noGlass.v);progress.observe(noGlass.r,v,session);
+ assert.equal(progress.allowsOrdinary("glass"),false,"zero demand receipt must not release first positive exact requirement");
+ const second=create(3,true,true,false);v=await second.r.afterGpu(second.v);progress.observe(second.r,v,session);
+ assert.equal(progress.allowsOrdinary("reflection"),true);assert.equal(progress.allowsOrdinary("glass"),true);assert.equal(canCompleteStartupOptical(v,session),false);
+ // Previous exact independent chart proofs survive a current provisional frame;
+ // once every non-chart blocker is proven, next joint attempt is all strict.
+ const s={...session,command:{},frameIndex:4},r=new StartupOpticalReceipt(s,{reflection:["surface"],glass:["resolve"],gi:["surface"]});
+ for(const [d,c] of [["reflection","surface"],["glass","resolve"],["gi","surface"]]){r.produce(d,s.command,p,true);r.consume(d,c,s.command,p,true);}
+ r.qualifyGpu("reflection",s.command,Promise.resolve({ok:false,failureQualification:"provisional-approx"}),"real provisional reflection");
+ r.qualifyGpu("glass",s.command,Promise.resolve({ok:false,failureQualification:"provisional-approx"}),"real provisional glass");
+ r.qualifyGpu("gi",s.command,Promise.resolve(true),"GI actual pending");
+ v=await r.afterGpu(r.seal(true,true));progress.observe(r,v,session);
+ assert.equal(progress.allowsOrdinary("reflection"),false);assert.equal(progress.allowsOrdinary("glass"),false);assert.equal(canCompleteStartupOptical(v,session),false);
+ const joint=create(5,true,true,true);v=await joint.r.afterGpu(joint.v);progress.observe(joint.r,v,session);
+ assert.equal(canCompleteStartupOptical(v,session),true);
+ const stale=new StartupOpticalDomainProgress();stale.observe(joint.r,v,{...session,session:{}});assert.equal(stale.allowsOrdinary("glass"),false);
+});
+test("torn publication and own mixed pending GPU witness cannot admit a current domain",async()=>{
+ const s=context(),p=[{}],r=new StartupOpticalReceipt(s,{reflection:["surface"],gi:["surface"]}),progress=new StartupOpticalDomainProgress();
+ r.produce("reflection",s.command,p,true);r.consume("reflection","surface",s.command,p,true);
+ r.qualifyGpu("reflection",s.command,Promise.resolve({ok:true,actualDemand:true}),"actual positive");
+ r.qualifyGpu("reflection",s.command,Promise.resolve(false),"actual visibility still pending");
+ const v=await r.afterGpu(r.seal(false,true));progress.observe(r,v,s);
+ assert.equal(r.positiveGpuDemandSettled("reflection"),false);assert.equal(progress.allowsOrdinary("reflection"),false);assert.equal(v.complete,false);
+});
+
+test("independent strict domain waits only its actual GPU outcome, not unrelated unresolved promises",async()=>{
+ const s=context(),p=[{}],r=new StartupOpticalReceipt(s,{reflection:["surface"],gi:["surface"]}),progress=new StartupOpticalDomainProgress();
+ for(const domain of ["reflection","gi"]){r.produce(domain,s.command,p,true);r.consume(domain,"surface",s.command,p,true);}
+ let settleGi;const giGpu=new Promise(resolve=>{settleGi=resolve;});
+ r.qualifyGpu("reflection",s.command,Promise.resolve({ok:true,actualDemand:true}),"actual reflection pending");
+ r.qualifyGpu("gi",s.command,giGpu,"unrelated GI not yet settled");
+ const preliminary=r.seal(true,true);let globalSettled=false;const full=r.afterGpu(preliminary).then(v=>{globalSettled=true;return v;});
+ const proof=await r.afterGpuStrictDomain(preliminary,"reflection");
+ assert.ok(proof);progress.observeDomain(r,proof,s);assert.equal(progress.allowsOrdinary("reflection"),true);assert.equal(globalSettled,false);
+ const fakeProgress=new StartupOpticalDomainProgress();fakeProgress.observeDomain(r,{...proof},s);assert.equal(fakeProgress.allowsOrdinary("reflection"),false,"copied proof is not actual receipt identity");
+ settleGi(false);const final=await full;progress.observe(r,final,s);assert.equal(final.complete,false);assert.equal(progress.allowsOrdinary("reflection"),true);
 });

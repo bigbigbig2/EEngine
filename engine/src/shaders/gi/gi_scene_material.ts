@@ -1,9 +1,9 @@
 import { RAY_MATERIAL_INPUT, RAY_MATERIAL_INPUT_NAMES } from "../native/native_ray_material_context.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
-import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
+import { GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl } from "./gi_scene_query.js";
 import { giProgramNeedsSourceHeight,GI_SOURCE_HEIGHT_PACKED_READ_WGSL } from "./gi_source_height_context.js";
-import { GI_SECONDARY_MATERIAL_WGSL, giSecondaryHitMaterialWgsl } from "./gi_secondary_material.js";
-export { GI_SECONDARY_MATERIAL_BYTES, GI_SECONDARY_MATERIAL_WGSL } from "./gi_secondary_material.js";
+import { GI_SECONDARY_MATERIAL_WGSL, giSecondaryHitMaterialWgsl,giCompactMaterialArenaWgsl } from "./gi_secondary_material.js";
+export { GI_SECONDARY_MATERIAL_BYTES, GI_SECONDARY_MATERIAL_WGSL,giCompactMaterialArenaWgsl,giCompactMaterialArenaLayout,giCompactMaterialArenaFooter } from "./gi_secondary_material.js";
 import { giHitMaterialWgsl } from "./gi_hit_material.js";
 import {VIRTUAL_TEXTURE_SAMPLE_WGSL} from "../virtual_texture.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
@@ -236,14 +236,93 @@ function giPointSourceProgram(program:NativeMaterialProgram):NativeMaterialProgr
   source=source.replaceAll("if reference == EENGINE_TEXTURE_REF_INVALID {","if reference == EENGINE_TEXTURE_REF_INVALID { if(native_gi_exact_point){native_gi_point_valid=false;}");
   return {...program,source:`var<private> native_gi_exact_point:bool;\nvar<private> native_gi_point_valid:bool;\n${source}`};
 }
-export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: boolean, secondaryExact = false): string {
+
+/** Actual sparse material packet storage: one lane index per admitted lane,
+ * plus a bounded directory of packets of <=32 member lanes. No R*N lane arrays.
+ * All offsets are derived from the complete allocation, never a transient count. */
+export const GI_COMPACT_MATERIAL_PACKET_GROUP=256;
+export function giCompactMaterialPacketLayout(count:number,routes:number){
+  if(!Number.isSafeInteger(count)||count<1||!Number.isSafeInteger(routes)||routes<1||routes>8)throw new RangeError("Invalid material packet domain");
+  const groups=Math.ceil(count/GI_COMPACT_MATERIAL_PACKET_GROUP),capacity=groups*GI_COMPACT_MATERIAL_PACKET_GROUP;
+  return {capacity,groups,routes,packetCapacity:groups*8,payloadBytes:groups*(256+16*routes)*4,argsBytes:routes*16,classifyArgsBytes:16};
+}
+export function giCompactMaterialPacketsWgsl(routes:number,payload:string):string{return `
+fn gi_material_packet_groups()->u32{return arrayLength(&${payload})/${256+16*routes}u;}
+fn gi_material_packet_capacity()->u32{return gi_material_packet_groups()*8u;}
+fn gi_material_packet_offset(route:u32,packet:u32)->u32{
+  return gi_material_packet_groups()*256u+(route*gi_material_packet_capacity()+packet)*2u;
+}
+fn gi_material_packet_load(route:u32,packet:u32)->vec2u{
+  if route>=${routes}u||packet>=gi_material_packet_capacity(){return vec2u(0u);}
+  let at=gi_material_packet_offset(route,packet);return vec2u(${payload}[at],${payload}[at+1u]);
+}
+`;}
+/** Classify exactly the actual launched old 32-lane span; the original
+ * indirect x includes only the final padded workgroup. Stable raw identity
+ * and frozen slot membership are the sole routing authorities. */
+export function giCompactMaterialPacketClassifyWgsl(routes:number,selectedFallback=false):string{return `
+${GI_SCENE_RAY_WGSL}
+${GI_SECONDARY_MATERIAL_WGSL}
+@group(0) @binding(0) var<storage,read_write> gi_fact_arena:array<u32>;
+@group(0) @binding(1) var<storage,read> gi_rays:array<GiSceneRay>;
+@group(0) @binding(2) var<storage,read> gi_slot_route:array<u32>;
+@group(0) @binding(3) var<storage,read_write> gi_material_arena:array<u32>;
+@group(0) @binding(4) var<storage,read_write> gi_packets:array<u32>;
+@group(0) @binding(5) var<storage,read_write> gi_dispatch:array<atomic<u32>>;
+@group(0) @binding(6) var<storage,read> gi_input_dispatch:array<u32>;
+@group(0) @binding(7) var<storage,read_write> gi_packet_extension_counter:array<atomic<u32>>;
+@group(0) @binding(8) var<storage,read_write> gi_classify_dispatch:array<u32>;
+${selectedFallback?"@group(0) @binding(9) var<storage,read> gi_selected_fallback:array<u32>;":""}
+${giCompactFactArenaWgsl("gi_fact_arena",true)}
+${giCompactMaterialArenaWgsl("gi_material_arena",true)}
+${giCompactMaterialPacketsWgsl(routes,"gi_packets")}
+var<workgroup> routeCount:array<atomic<u32>,${routes}>;
+var<workgroup> routeBase:array<u32,${routes}>;
+@compute @workgroup_size(32) fn gi_reset_packets(@builtin(local_invocation_index) lid:u32){
+  ${selectedFallback?"":"if lid<4u{atomicStore(&gi_packet_extension_counter[lid],0u);}"}
+  if lid==0u{gi_classify_dispatch[0]=(gi_input_dispatch[0]+7u)/8u;gi_classify_dispatch[1]=1u;gi_classify_dispatch[2]=1u;gi_classify_dispatch[3]=0u;}
+  if lid<${routes}u{
+    let at=lid*4u;atomicStore(&gi_dispatch[at],0u);
+    atomicStore(&gi_dispatch[at+1u],1u);atomicStore(&gi_dispatch[at+2u],1u);atomicStore(&gi_dispatch[at+3u],0u);
+  }
+}
+@compute @workgroup_size(256) fn gi_classify_packets(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lid:u32){
+  if lid<${routes}u{atomicStore(&routeCount[lid],0u);}
+  workgroupBarrier();
+  let cap=gi_compact_hit_capacity();let job=group.x*256u+lid;
+  ${selectedFallback?"var index=0xffffffffu;if arrayLength(&gi_selected_fallback)>=4u&&job<gi_selected_fallback[0]&&job+4u<arrayLength(&gi_selected_fallback){index=gi_selected_fallback[job+4u];}":"let index=job;"}
+  var route=0xffffffffu;var localSlot=0u;
+  if index<min(min(arrayLength(&gi_rays),cap),gi_compact_material_capacity())&&job<gi_input_dispatch[0]*32u{
+    let identity=gi_compact_fact_vec(index*20u);
+    var word=0x80000002u;
+    if identity.x==1u&&identity.z<arrayLength(&gi_slot_route){word=gi_slot_route[identity.z];}
+    var unknown:GiSecondaryMaterial;unknown.energy.x=f32(max(word&0x7fffffffu,1u));
+    if word<${routes}u{unknown.energy.x=2.0;route=word;localSlot=atomicAdd(&routeCount[route],1u);}
+    gi_compact_material_store(index,unknown);gi_compact_geometric_clear(index,cap);gi_compact_material_extension_clear(index);
+  }
+  workgroupBarrier();
+  if lid<${routes}u{
+    var prefix=0u;for(var r=0u;r<lid;r++){prefix+=atomicLoad(&routeCount[r]);}
+    let n=atomicLoad(&routeCount[lid]);let packets=(n+31u)/32u;
+    routeBase[lid]=prefix;
+    if packets>0u{
+      let first=atomicAdd(&gi_dispatch[lid*4u],packets);
+      for(var p=0u;p<packets;p++){let at=gi_material_packet_offset(lid,first+p);gi_packets[at]=group.x*256u+prefix+p*32u;gi_packets[at+1u]=min(32u,n-p*32u);}
+    }
+  }
+  workgroupBarrier();
+  if route<${routes}u{gi_packets[group.x*256u+routeBase[route]+localSlot]=index;}
+}
+`;}
+
+export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: boolean, secondaryExact = false,compactGeometry?:string,packetRoutes=0): string {
   const secondary=secondaryExact&&!coverage;
   const pointTextures=(secondary||coverage)&&(program.textureQueries??[]).some(n=>n>0);
   if(pointTextures)program=giPointSourceProgram(program);
   const inputs=program.inputs??[];
   const productQueries=program.productQueries??[];
   const textureQueries=program.textureQueries??[];
-  const reportUnresolved = (reason: string) => coverage
+  const reportUnresolved = (reason: string) => compactGeometry?`gi_compact_material_unknown(index,f32(${reason}));`:coverage
     ? `gi_materials[index].emission.w = -f32(${reason});`
     : `gi_materials[index].diffuse = vec4f(0.0, 0.0, 0.0, -f32(${reason}));`;
   const height = !coverage && giProgramNeedsSourceHeight(program);
@@ -290,6 +369,68 @@ export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: bo
       `inputs.x[${index}u] = vec4f(${pointHeight?`select(${uv} + ${gradients}.xy,${gradients}.xy,analyticHeight)`:`${uv} + ${gradients}.xy`}, 0.0, 0.0);`,
       `inputs.y[${index}u] = vec4f(${pointHeight?`select(${uv} + ${gradients}.zw,${gradients}.zw,analyticHeight)`:`${uv} + ${gradients}.zw`}, 0.0, 0.0);`];
   });
+  if(compactGeometry){
+    if(!secondary)throw new RangeError("Compact material evaluation requires actual Native exact secondary route");
+    return /* wgsl */ `
+${GI_SCENE_RAY_WGSL}
+${GI_SECONDARY_MATERIAL_WGSL}
+${giSecondaryHitMaterialWgsl(program)}
+${compactGeometry}
+@group(0) @binding(0) var<storage,read_write> gi_fact_arena:array<u32>;
+@group(0) @binding(1) var<storage,read> gi_rays:array<GiSceneRay>;
+@group(0) @binding(2) var<storage,read> gi_base:array<u32>;
+@group(0) @binding(3) var<storage,read> gi_constants:array<f32>;
+@group(0) @binding(4) var<storage,read_write> gi_material_arena:array<u32>;
+@group(0) @binding(5) var<uniform> gi_route:vec4u;
+@group(0) @binding(6) var<storage,read_write> gi_extension_counter:array<atomic<u32>>;
+${giCompactFactArenaWgsl("gi_fact_arena",true)}
+${giCompactMaterialArenaWgsl("gi_material_arena",true)}
+${packetRoutes>0?`@group(0) @binding(7) var<storage,read> gi_packets:array<u32>;
+${giCompactMaterialPacketsWgsl(packetRoutes,"gi_packets")}`:""}
+fn native_material_constant(base:u32,offset:u32)->f32{return gi_constants[base+offset];}
+fn gi_compact_material_unknown(index:u32,reason:f32){
+  var unknown:GiSecondaryMaterial;unknown.energy.x=reason;
+  gi_compact_material_store(index,unknown);
+}
+@compute @workgroup_size(${GI_SCENE_MATERIAL_WORKGROUP})
+fn gi_evaluate_material(@builtin(global_invocation_id) id:vec3u${packetRoutes>0?",@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lid:u32":""}){
+  ${packetRoutes>0?`let packet=gi_material_packet_load(gi_route.x,group.x);if lid>=packet.y{return;}let index=gi_packets[packet.x+lid];`:"let index=id.x;"}let capacity=gi_compact_hit_capacity();
+  if index>=capacity||index>=gi_route.y||index>=arrayLength(&gi_rays)||index>=gi_compact_material_capacity(){return;}
+  // Route zero member zero is the exclusive status/geometry initialization
+  // owner. Other membership routes never clear a lane owned by another graph.
+  ${packetRoutes>0?"":`if gi_route.x==0u&&(gi_route.z==0u||gi_route.z==1u){
+    gi_compact_material_unknown(index,${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}.0);
+    gi_compact_geometric_clear(index,capacity);gi_compact_material_extension_clear(index);
+  }`}
+  let fact=gi_compact_fact_load(index,capacity);
+  if fact.identity.x!=1u||fact.identity.z>=arrayLength(&gi_base){return;}
+  let slot=fact.identity.z;let base=gi_base[slot];
+  if gi_route.w!=0u&&(slot>=gi_route.w||gi_route.w+slot>=arrayLength(&gi_base)||gi_base[gi_route.w+slot]+1u!=gi_route.z){return;}
+  if base==0xffffffffu{return;}
+  if (base&0x80000000u)!=0u{gi_compact_material_unknown(index,f32(max(base&0x7fffffffu,1u)));return;}
+  let resolved=gi_compact_resolve_hit(fact,gi_rays[index]);
+  let hit=resolved.hit;
+  gi_compact_fact_store(index,capacity,hit);
+  if !gi_hit_ray_context_valid(hit){${reportUnresolved("1u")}return;}
+  ${(height&&!pointHeight||productQueries.some(n=>n>0))?`if hit.attributes.geometric.w==2.0{${reportUnresolved("1u")}return;}`:""}
+  let context=resolved.context;
+  ${height?`if (hit.identity.w&${GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)==0u{${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput}u`)}return;}
+  ${pointHeight?"let analyticHeight=hit.attributes.geometric.w==2.0;":""}
+  if context.attributes.normal.w!=${pointHeight?"select(1.0,2.0,analyticHeight)":"1.0"}{${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.degenerateFootprint}u`)}return;}`:""}
+  ${pointTextures?"native_gi_exact_point=hit.attributes.geometric.w==2.0;native_gi_point_valid=true;":""}
+  var inputs:NativeMaterialInputs;
+  ${assignments.join("\n  ")}
+  let full=gi_hit_material_secondary(base,inputs,hit,context);
+  ${pointTextures?`if native_gi_exact_point&&!native_gi_point_valid{${reportUnresolved("1u")}return;}`:""}
+  ${program.secondaryExtended?`if full.energy.w==1.0&&bitcast<u32>(full.glossy.w)>=5u&&bitcast<u32>(full.glossy.w)<=7u{
+    let ext=atomicAdd(&gi_extension_counter[0],1u);
+    if !gi_compact_material_extension_store(index,ext,gi_secondary_extension){gi_compact_material_unknown(index,${GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput}.0);return;}
+
+  }`:""}
+  gi_compact_material_store(index,full);
+}
+`;
+  }
   return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
 ${GI_SCENE_MATERIAL_WGSL}
@@ -318,30 +459,33 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
     if index >= limit {
       return;
     }
-    ${secondary?"gi_secondary_materials[index].energy.w=0.0;":""}
     hit = gi_hits[index];
     if hit.identity.x != 1u ${coverage ? `|| (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) == 0u` : ""} {
+      ${secondary?"if gi_route.z==2u&&gi_route.x!=0u{return;}gi_secondary_materials[index].energy.w=0.0;":""}
       ${coverage ? "" : `if index < arrayLength(&gi_materials) {
         gi_materials[index].diffuse = vec4f(0.0);
       }`}
       return;
     }
     if hit.attributes.geometric.w == 0.0 {
-      ${coverage?"if gi_route.z==2u&&gi_route.x!=0u{return;}":""}
+      ${coverage||secondary?"if gi_route.z==2u&&gi_route.x!=0u{return;}":""}
+      ${secondary?"gi_secondary_materials[index].energy.w=0.0;":""}
       if index < arrayLength(&gi_materials) {
         ${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.degenerateFootprint}u`)}
       }
       return;
     }
     if hit.identity.z >= arrayLength(&gi_base) {
-      ${coverage?"if gi_route.z==2u&&gi_route.x!=0u{return;}":""}
+      ${coverage||secondary?"if gi_route.z==2u&&gi_route.x!=0u{return;}":""}
+      ${secondary?"gi_secondary_materials[index].energy.w=0.0;":""}
       if index < arrayLength(&gi_materials) {
         ${reportUnresolved(`${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}u`)}
       }
       return;
     }
     base = gi_base[hit.identity.z];
-    ${coverage?"if gi_route.z==2u&&base==0xffffffffu{return;}":""}
+    ${coverage||secondary?"if gi_route.z==2u&&base==0xffffffffu{return;}":""}
+    ${secondary?"gi_secondary_materials[index].energy.w=0.0;":""}
     if (base & 0x80000000u) != 0u {
       if index < arrayLength(&gi_materials) {
         ${reportUnresolved("max(base & 0x7fffffffu, 1u)")}

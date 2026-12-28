@@ -336,7 +336,53 @@ function directCurrentBody():string {
  if(c<0||d<0||e<0)throw new Error("GI current source direct body boundary changed");
  return s.slice(0,c)+s.slice(d+"          } else {\n".length,e)+s.slice(e+"          }\n".length);
 }
-export function giReceiverCurrentOnlyWgsl():string {
+// Production half-res spill resolver: immutable probe facts are shared per
+// exact 8x8 half-resolution tile. Every participating receiver retains its
+// independent plane/depth/visibility test and weights; only identical reads,
+// oct decoding and world-position reconstruction are shared. The caller must
+// invoke preload uniformly before any early return (or select direct mode).
+const GI_RECEIVER_SPILL_PROBE_LDS_WGSL = /* wgsl */ `
+var<workgroup> wg_p_meta: array<vec4f,16>;
+var<workgroup> wg_p_sh0: array<vec4u,16>;
+var<workgroup> wg_p_sh1: array<vec4u,16>;
+var<workgroup> wg_p_pos_fx: array<vec4f,16>;
+var<workgroup> wg_p_norm_fy: array<vec4f,16>;
+var<workgroup> wg_p_spill_ready:u32;
+fn gi_receiver_current_preload(wg:vec2u,lid:u32,spillGroup:bool){
+  let tileU=max(gi_px_params.pixelGrid.w,1u);
+  let ext=gi_px_params.dims.xy;
+  let probeGrid=vec2i(gi_px_params.dims.zw);
+  // One half-res 8x8 tile maps to one full-res 16x16 probe tile.
+  // A future different lattice retains the direct source path.
+  let eligible=spillGroup&&gi_px_params.pixelGrid.z==2u&&tileU==16u&&(gi_px_params.prevGrid.w&16u)==0u&&
+    all(gi_px_params.pixelGrid.xy==((ext+vec2u(1u))>>vec2u(1u)));
+  if lid==0u {wg_p_spill_ready=u32(eligible);}
+  if eligible&&lid<9u{
+    let local=vec2u(lid%3u,lid/3u);
+    let slot=local.y*4u+local.x;
+    let at=vec2i(wg)+vec2i(local)-vec2i(1);
+    var pm=vec4f(0.0);var raw0=vec4u(0u);var raw1=vec4u(0u);
+    var posFx=vec4f(0.0);var normFy=vec4f(0.0,1.0,0.0,0.0);
+    if all(at>=vec2i(0))&&all(at<probeGrid){
+      pm=textureLoad(gi_probe_meta,at,0);
+      if pm.a>0.0&&pm.b>0.0{
+        raw1=textureLoad(gi_probe_sh1,at,0);
+        if unpack2x16float(raw1.z).y>1e-4{
+          raw0=textureLoad(gi_probe_sh0,at,0);
+          let center=gi_px_probe_full_px(at,pm,tileU,ext);
+          let world=gi_px_reconstruct_probe_world_pos(center,pm.b,ext);
+          posFx=vec4f(world,center.x);
+          normFy=vec4f(gi_probe_oct_decode(pm.xy),center.y);
+        }else{pm.a=0.0;}
+      }
+    }
+    wg_p_meta[slot]=pm;wg_p_sh0[slot]=raw0;wg_p_sh1[slot]=raw1;
+    wg_p_pos_fx[slot]=posFx;wg_p_norm_fy[slot]=normFy;
+  }
+  workgroupBarrier();
+}
+`;
+export function giReceiverCurrentOnlyWgsl(sharedProbeFacts=false):string {
  return /* wgsl */ `
 ${GI_SURFACE_CACHE_LOOKUP_WGSL.replaceAll("@group(1)","@group(2)")}
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
@@ -351,6 +397,7 @@ struct GiPixelDenoiseParams {
 @group(3) @binding(5) var gi_depth_pyramid:texture_2d<f32>;
 ${GI_RECEIVER_CURRENT_GEOMETRY_WGSL}
 fn gi_probe_oct_decode(e:vec2f)->vec3f {return native_gi_oct_decode(e);}
+${sharedProbeFacts?GI_RECEIVER_SPILL_PROBE_LDS_WGSL:""}
 struct GiSpilledCurrent {r:vec4f,g:vec4f,b:vec4f,vis:vec4f,valid:f32,}
 fn gi_spill_round4(v:vec4f)->vec4f {let q=clamp(v,vec4f(-65000.0),vec4f(65000.0));return vec4f(unpack2x16float(pack2x16float(q.xy)),unpack2x16float(pack2x16float(q.zw)));}
 fn gi_receiver_current_only(fullPx:vec2u,worldPos:vec3f,viewDepth:f32,geoN:vec3f,isDynReceiver:bool)->GiSpilledCurrent {
@@ -364,7 +411,9 @@ fn gi_receiver_current_only(fullPx:vec2u,worldPos:vec3f,viewDepth:f32,geoN:vec3f
  let coplanarMaxRelS1=clamp(0.14/max(cosViewN,0.28),0.14,0.50);
  let preFilterRel=max(0.18,coplanarMaxRelS1);
  let curScale=clamp(select(1.0,gi_px_params.exposureScale.x,gi_px_params.exposureScale.x>0.0),1e-4,1e4);
- ${directCurrentBody()}
+ ${sharedProbeFacts?`let useProbeLds=wg_p_spill_ready!=0u;
+ let wgProbeBase=vec2i(fullPx/tileU)-vec2i(1);
+ ${GI_RECEIVER_CURRENT_BODY_WGSL}`:directCurrentBody()}
  if !hasCur {return GiSpilledCurrent(vec4f(0.0),vec4f(0.0),vec4f(0.0),vec4f(0.002,0.0,0.0,0.0),0.0);}
  // Same current-only history branch, exact existing half publication measure.
  let resp=gi_px_params.flags.y;

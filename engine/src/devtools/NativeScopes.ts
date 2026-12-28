@@ -1,3 +1,4 @@
+import type { WorkFactId } from "./WorkFacts.js";
 import type { GpuTimingFrame } from "./GpuTimingRuntime.js";
 
 export interface NativeScopeBinding {
@@ -6,14 +7,14 @@ export interface NativeScopeBinding {
   readonly clockDomain: string;
   topologyId: number | null;
   passId: number | null;
-  fact?: (id: string, value: number) => void;
+  fact?: (id: WorkFactId, value: number) => void;
 }
 
 const bindings = new WeakMap<GPUCommandEncoder, NativeScopeBinding>();
 type EncoderSource = GPUCommandEncoder | { readonly gpu_encoder: GPUCommandEncoder };
 
 /** CPU encode facts share the existing command binding; no GPU work or retained values here. */
-export function recordNativeFact(encoder: GPUCommandEncoder, id: string, value: number): void {
+export function recordNativeFact(encoder: GPUCommandEncoder, id: WorkFactId, value: number): void {
   bindings.get(encoder)?.fact?.(id, value);
 }
 

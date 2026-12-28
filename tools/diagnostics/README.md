@@ -1,3 +1,5 @@
+> **历史诊断资料，仅供查阅。** 下文命令、批次、默认示例均不构成施工或测试指令。当前执行规则以 [AGENTS](../../AGENTS.md) 和 [VALIDATION](../../docs/VALIDATION.md) 末尾新授权边界为准。自然整帧/GPU/全量须用户每次明确授权；旧 diag 执行矩阵与自动 terms 包装入口已退役。不可复制旧命令启动测试。
+
 # 渲染诊断工具（`tools/diagnostics/`）
 
 **Core Reset Transport 集中验证（W3 / T-FINAL）**：`node tools/gpu-oracle-locked.mjs core-transport-product-proof --json` 执行多光学瓣端到端 `t-proof`；`node tools/diagnostics/bench.mjs quick --scene hello-standard --pose atrium --event core-transport --frames 32 --size 1920x1080 --scale 1 --transport-census 1` 执行非计时围栏后 GPU 光学资格与 `secondary_census` v2 校验（`lib/transport-proof.mjs`，缺域证据、缺围栏读回或焦散未验证一律 fail-closed 拒过）；`--transport-census 2` 在完成非计时工作量普查并卸载钩子后继续执行 8-leg `A1 vs B` 普通整帧串行 ABBA，自动基于无重叠硬件 GPU 时间戳产出 16 轮回路物理活跃核耗时与空波段/多 Pass 调度开销拆解（`waveAttribution.costAttribution`）；加 `--transport-baseline coherent` 执行 `[1,1,1,1,1,1,1,1]` 同配置重复采样，输出强制标记为 `AA_NOISE_BASELINE_ONLY_NO_AB_P`，仅用于 A/A 稳定性与噪声基线，不得冒充 `A1 vs B` 架构净胜；`node tools/diagnostics/capture-flagship-live-c.mjs --core-baseline --secondary-census` 同步采集旗舰场景光学资格与 `GiSceneLeaseCostBreakdown`（便携 `128 MiB` vs 设备单缓冲图元上限及 VG 页冗余字节拆解）。

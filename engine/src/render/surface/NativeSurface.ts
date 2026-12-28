@@ -48,7 +48,7 @@ import { FINAL_PIXEL_LIGHTING_RANGES_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext } from "../lighting/OpaqueDeferredLightingPass.js";
+import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext, type CurrentVisibleLightingResources, type CurrentPrimaryDirectInputs, type DeferredIncidentDefer, type DeferredIncidentFinish } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
   OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
   planSparseTileClosurePool,
@@ -235,6 +235,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly command?: GPUCommandContext;
   readonly reflectionResolved?: SssrResolvedProduct;
   readonly hasActiveGlobalIllumination?: boolean;
+  readonly scenePrimaryDirect?:CurrentPrimaryDirectInputs;
   readonly giOctFiltered?: GPUTexture;
   readonly giProbeGeometry?: GPUBuffer;
   readonly giEnvDiffuse?: GPUTexture;
@@ -3428,9 +3429,29 @@ export class NativeSurface {
   }
 
   /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + GI + IBL + ContactAO -> HDR/Reactive/SSSR. */
+  private publishedVisibleLighting:{command:GPUCommandContext;resources:CurrentVisibleLightingResources}|null=null;
+  private preparedDeferredIncident:{command:GPUCommandContext;finish:DeferredIncidentFinish;resources:CurrentVisibleLightingResources|null}|null=null;
+  /** The source/visibility products are encoded before optics, in the same native command. */
+  encodeDeferredIncident(encoder:GPUCommandEncoder,resolve:NativeSurfaceDeferredResolveInput):CurrentVisibleLightingResources|null {
+    const command=resolve.command;
+    if(!command||command.closed||command.gpu_encoder!==encoder||!this.preparedState?.deferredProfile)return null;
+    if(this.preparedDeferredIncident?.command===command)return this.preparedDeferredIncident.resources;
+    this.preparedDeferredIncident=null;
+    let current:CurrentVisibleLightingResources|null=null;
+    this.encodeDeferredResolve(encoder,resolve,(finish,resources)=>{
+      current=resources;if(resources)this.publishedVisibleLighting={command,resources};else this.publishedVisibleLighting=null;
+      this.preparedDeferredIncident={command,finish,resources};
+      command.observeSubmission({submitted:()=>{if(this.preparedDeferredIncident?.command===command)this.preparedDeferredIncident=null;if(this.publishedVisibleLighting?.command===command)this.publishedVisibleLighting=null;},aborted:()=>{if(this.preparedDeferredIncident?.command===command)this.preparedDeferredIncident=null;if(this.publishedVisibleLighting?.command===command)this.publishedVisibleLighting=null;},failed:()=>{if(this.preparedDeferredIncident?.command===command)this.preparedDeferredIncident=null;if(this.publishedVisibleLighting?.command===command)this.publishedVisibleLighting=null;}});
+    });
+    return current;
+  }
+  currentVisibleLightingResources(command:GPUCommandContext):CurrentVisibleLightingResources|null {
+    return !command.closed&&this.publishedVisibleLighting?.command===command?this.publishedVisibleLighting.resources:null;
+  }
   encodeDeferredResolve(
     encoder: GPUCommandEncoder,
-    resolve?: NativeSurfaceDeferredResolveInput
+    resolve?: NativeSurfaceDeferredResolveInput,
+    deferFinal?:DeferredIncidentDefer
   ): OpaqueDeferredWaveSpillContext | null {
     if (!this.prepared || !this.gbufferEncoded || this.preparedState === null) {
       throw new Error("NativeSurface.encodeDeferredResolve requires encodeGBuffer first");
@@ -3443,6 +3464,11 @@ export class NativeSurface {
     }
     if (this.encoded) {
       throw new Error("NativeSurface.encodeDeferredResolve already encoded for this frame");
+    }
+    if(!deferFinal&&this.preparedDeferredIncident!==null){
+      const prepared=this.preparedDeferredIncident;this.preparedDeferredIncident=null;
+      if(prepared.command===resolve?.command&&!prepared.command.closed)return prepared.finish(resolve.reflectionResolved);
+      // No old prepared graph product can leak into another command.
     }
     let optical: OpaqueDeferredWaveSpillContext | null = null;
     if (state.deferredGbuf !== undefined && state.reactive !== undefined) {
@@ -3469,6 +3495,24 @@ export class NativeSurface {
       if (resolve?.depthPyramid !== undefined) {
         this.currentDepthPyramid = resolve.depthPyramid;
       }
+      const deferredGbuf=state.deferredGbuf;
+      const finish=(spillCtx:OpaqueDeferredWaveSpillContext|null):OpaqueDeferredWaveSpillContext|null=>{
+      if (spillCtx !== null && deferredGbuf.closurePoolPlan.maxWaves > 1) {
+        this.encodeClosureWaves(
+          encoder,
+          state,
+          (pass, indirect, offset) => {
+            this.deferredLighting.encodeWaveSpillDispatches(pass, spillCtx, indirect, offset);
+          },
+          spillCtx.replayEnvironment ? 0 : 1
+        );
+      }
+      if (spillCtx !== null) this.observeClosureCapacity(encoder, deferredGbuf, resolve?.command, this.currentFrameIndex);
+        this.encoded=true;
+        recordNativeFact(encoder,"surface.programRoutes",state.routes.length);
+        recordNativeFact(encoder,"surface.dispatchCommands",state.routes.length);
+        return spillCtx;
+      };
       const spillCtx = this.deferredLighting.encode(encoder, {
         profile: state.deferredProfile,
         width: state.width,
@@ -3520,6 +3564,7 @@ export class NativeSurface {
         hasDebugView: this.currentHasDebugView,
         reflectionResolved: resolve?.reflectionResolved,
         hasActiveGlobalIllumination: resolve?.hasActiveGlobalIllumination,
+        scenePrimaryDirect:resolve?.scenePrimaryDirect,
         giOctFiltered: resolve?.giOctFiltered,
         giProbeGeometry: resolve?.giProbeGeometry,
         giEnvDiffuse: resolve?.giEnvDiffuse,
@@ -3531,23 +3576,11 @@ export class NativeSurface {
         consumeLocalClosureWaves: state.deferredGbuf.closurePoolPlan.maxWaves > 1
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)
           : undefined
-      });
-      optical = spillCtx;
-      if (spillCtx !== null && state.deferredGbuf.closurePoolPlan.maxWaves > 1) {
-        this.encodeClosureWaves(
-          encoder,
-          state,
-          (pass, indirect, offset) => {
-            this.deferredLighting.encodeWaveSpillDispatches(pass, spillCtx, indirect, offset);
-          },
-          spillCtx.replayEnvironment ? 0 : 1
-        );
-      }
-      if (spillCtx !== null) this.observeClosureCapacity(encoder, state.deferredGbuf, resolve?.command, this.currentFrameIndex);
+      },deferFinal?(late,resources)=>deferFinal(resolved=>finish(late(resolved)),resources):undefined);
+      if(deferFinal)return null;
+      optical=finish(spillCtx);return optical;
     }
-    this.encoded = true;
-    recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
-    recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);
+    if(!deferFinal)this.encoded=true;
     return optical;
   }
 

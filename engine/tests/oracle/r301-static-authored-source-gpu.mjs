@@ -1,3 +1,4 @@
+import {GI_SC_SPLIT_CELL_DIRECT_BYTES} from "../../.test-dist/shaders/gi/gi_surface_direct_abi.js";
 /** Capture-only audit of actual GI/World split trace+shade; no shader variant,
  * no diagnostic GPU work, no production allocation or timing-path changes.
  * Call with the actual module's GiSurfaceCache class before a representative
@@ -58,9 +59,9 @@ export function installR301StaticAuthoredAudit({cacheClass=GiSurfaceCache,maximu
     receiverIndices.add(i);receiverRays.push({i,origin,dir,expectedSourceIntersection:support.expectedSourceIntersection,kind:u[h]&3,actualSource:byRay.has(i),actualHit:byRay.get(i)??null});
    }
    const zeroTuples=[],independentTuples=[],blackMixedTuples=[];
-   const directSize=(ps-pd)/12;
+   const directStride=GI_SC_SPLIT_CELL_DIRECT_BYTES/4,directSize=(ps-pd)/directStride;
    for(let i=0;i<directSize;i++){
-    const d=pd+i*12,first=u[d+4],n=u[d+5];if(first===0xffffffff||n===0||n>4||first+n>count)continue;
+    const d=pd+i*directStride,first=u[d+4],n=u[d+5];if(first===0xffffffff||n===0||n>4||first+n>count)continue;
     const tuple=Array.from({length:n},(_,k)=>byRay.get(first+k));
     const stage=ps+i*8,flags=f[stage]>>>0;if((flags&4)===0)continue;
     const actual=[f[stage+1],f[stage+2],f[stage+3]];

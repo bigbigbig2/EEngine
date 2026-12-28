@@ -47,6 +47,7 @@ import { GeometryBuilder } from "../../.test-dist/geometry/GeometryBuilder.js";
 import { Attribute } from "../../.test-dist/geometry/Attribute.js";
 import { GeometryAttribute } from "../../.test-dist/geometry/GeometryAttribute.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { DrawSide } from "../../.test-dist/material/enums.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { PointLight } from "../../.test-dist/light/PointLight.js";
 import { RectAreaLight } from "../../.test-dist/light/RectAreaLight.js";
@@ -255,6 +256,7 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
   let lastReflPasses = [];
   let lastWorldRoute = null;
   let rankCapture = null;
+  let opticalEstimatorCapture=null;
   const origCreateTexture = device.createTexture.bind(device);
   device.createTexture = (desc) => origCreateTexture({ ...desc, usage: desc.usage | GPUTextureUsage.COPY_SRC });
 
@@ -277,6 +279,16 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
     if (rankCapture) this.submittedPhase = rankCapture.phase;
     encoder.beginComputePass = (desc) => {
       labels.push(desc?.label ?? "");
+      if(opticalEstimatorCapture&&desc?.label==="Refl/Denoise"){
+        const p=this.pending,set=p.set,c=set.capacity;
+        const r=opticalEstimatorCapture;
+        r.capacity=c;r.mode=!!p.staticEstimatorKey;r.reuse=p.staticEstimatorReuse;
+        const make=(size)=>device.createBuffer({size,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+        r.raw=make(c.tracePixels*8);r.source=make(c.tracePixels*4);r.meta=make(c.workWidth*c.workHeight*4);
+        r.pitch=Math.ceil(c.workWidth*4/256)*256;r.signal=make(r.pitch*c.workHeight);r.polished=make(r.pitch*c.workHeight);
+        encoder.copyBufferToBuffer(set.rawAndAux,0,r.raw,0,r.raw.size);
+        encoder.copyBufferToBuffer(set.secondaryBase,c.secondaryLayout.primaryTraceSourceOffsetWords*4,r.source,0,r.source.size);
+      }
       if (rankCapture && desc?.label === "Refl/Denoise") {
         const set = this.pending.set;
         encoder.copyBufferToBuffer(set.rawAndAux, 0, rankCapture.data, 0, rankCapture.bytes);
@@ -285,7 +297,15 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
       return origBegin(desc);
     };
     try {
-      return origReflEncode.call(this, encoder);
+      const result=origReflEncode.call(this, encoder);
+      const r=opticalEstimatorCapture,p=this.pending;
+      if(r?.signal&&p){
+        const set=p.set,c=set.capacity;
+        encoder.copyBufferToBuffer(set.statistics[p.write],c.secondaryLayout.primaryMetaOffsetWords*4,r.meta,0,r.meta.size);
+        encoder.copyTextureToBuffer({texture:set.radiance[p.write]},{buffer:r.signal,bytesPerRow:r.pitch},[c.workWidth,c.workHeight]);
+        encoder.copyTextureToBuffer({texture:result.radiance},{buffer:r.polished,bytesPerRow:r.pitch},[c.workWidth,c.workHeight]);
+      }
+      return result;
     } finally {
       encoder.beginComputePass = origBegin;
       this.submittedPhase = savedPhase;
@@ -331,7 +351,7 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
   const snapshot = (scene) => {
     const v=view(), w=renderer.worldStates.get(scene), gi=w?.gi, q=w?.worldQuery, r=v?.reflection;
     return {rendererFrame:renderer.frame_count,viewFrame:v?.frameCount,deferral:renderer._lastFrameDeferral,
-      bootstrap:renderer.sceneUsesBootstrapShading(scene),world:renderer.globalIlluminationEvidence(scene),
+      bootstrap:renderer.sceneUsesBootstrapShading(scene),world:renderer.globalIlluminationEvidence(scene),worldQueryReady:q?.currentSnapshot?.ready===true&&q?.currentSnapshot?.epochsConsistent===true,
       nativeHdr:latestHdrTex?{format:latestHdrTex.format,width:latestHdrTex.width,height:latestHdrTex.height}:null,
       passes:[...lastReflPasses],route:lastWorldRoute,ownerActive:!!r?.active,ownerFence:!!r?.lastFence,
       pending:{reflection:!!v?.reflectionReady,reflectionError:String(v?.reflectionError??""),worldSdf:!!gi?.worldSdfPending,
@@ -401,7 +421,7 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
       const sr=r?.lastSharedTransportReceipt??null;
       const sharedSettled=!s.passes.includes("Refl/actual shared transport rays")||(sr!==null&&sr.encodedChunks>0&&sr.unresolvedChunks===0&&sr.coldSkippedChunks===0);
       const prep=s.pending.preparation;
-      if(!s.bootstrap&&s.world?.worldReady&&s.nativeHdr&&s.ownerActive&&s.ownerFence&&hasActiveWorldReflPasses(s.passes)&&sharedSettled&&prep.active===0&&prep.queued===0)return accepted;
+      if(!s.bootstrap&&(opts.allowNoGiWorld?s.worldQueryReady:s.world?.worldReady)&&s.nativeHdr&&s.ownerActive&&s.ownerFence&&hasActiveWorldReflPasses(s.passes)&&sharedSettled&&prep.active===0&&prep.queued===0)return accepted;
       await drainPending(scene,deadline);
     }
     throw new Error("P1 actual world/HitLight not ready: "+JSON.stringify(snapshot(scene)));
@@ -438,6 +458,16 @@ async function createOracleHarness(W = 256, H = 192, opts = {}) {
     }
   };
 
+  const readOpticalEstimatorFrame=async(scene,camera)=>{
+    const r={};opticalEstimatorCapture=r;
+    try{
+      await tick(scene,camera,1);
+      check(r.raw&&r.source&&r.meta&&r.signal,"actual reflection temporal product not captured");
+      const bs=[r.raw,r.source,r.meta,r.signal,r.polished];await Promise.all(bs.map(b=>b.mapAsync(GPUMapMode.READ)));
+      const views=bs.map(b=>new Uint32Array(b.getMappedRange().slice(0)));
+      return {capacity:r.capacity,mode:r.mode,reuse:r.reuse,pitch:r.pitch/4,raw:views[0],source:views[1],meta:views[2],signal:views[3],polished:views[4]};
+    }finally{opticalEstimatorCapture=null;for(const b of [r.raw,r.source,r.meta,r.signal,r.polished])b?.destroy();}
+  };
   let accumPipeline = null;
   const accumulateHdrFrames = async (scene, camera, frameCount) => {
     check(frameCount >= 1, "frameCount must be >= 1");
@@ -538,6 +568,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     getPasses: () => [...lastReflPasses],
     getRoute: () => lastWorldRoute,
     readRankOrder,
+    readOpticalEstimatorFrame,
     dispose
   };
 }
@@ -708,6 +739,73 @@ export async function runR301WeakLightGpuOracle() {
 
 export async function runReflectionHitMaterialSmokeGpuOracle() {
   return runP1ReflHitLightGpuOracle(undefined, true);
+}
+
+/** Actual mixed endpoint proposal/history: same rough mirror receiver
+ * sees both bright emissive world geometry and truly black environment. */
+export async function runStaticReflectionEstimatorGpuOracle(){
+ const W=640,H=512,h=await createOracleHarness(W,H,{enableVsm:false,allowNoGiWorld:true});
+ const scene=new Scene();
+ const decode=(p)=>{const e=2**((p>>>27)-24);return [(p&511)*e,((p>>>9)&511)*e,((p>>>18)&511)*e];};
+ try{
+  h.renderer.setGlobalIlluminationSettings({enabled:false});
+  scene.physical_environment.setSource("authored");scene.physical_environment.setSolarEnabled(false);
+  scene.lights.environment=makeConstantEnv([0,0,0]);
+  const mirror=makeMirrorMat();mirror.roughness_factor=.30;mirror.draw_side=DrawSide.Front;
+  const plane=Mesh.from(buildOneSidedMirrorQuad(10,8),mirror);plane.castShadow=false;scene.add(plane);
+  const emitter=new StandardMaterial();emitter.diffuse_color.set(0,0,0,1);emitter.emissive_factor.set(12,6,2);
+  emitter.draw_side=DrawSide.Double;emitter.roughness_factor=1;
+  const target=Mesh.from(new BoxGeometry(1.2,1.2,.02),emitter);target.position.set(0,0,6);target.castShadow=false;scene.add(target);
+  const camera=new PerspectiveCamera({aspect:W/H,fov:40,near:.05,far:30});camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();
+  await h.waitWorldReady(scene,camera,100);
+  armCaptureOverrides(["transport.enable-static-reflection-estimator"]);
+  const n=W*H,count=new Uint16Array(n),sums=new Float64Array(n*3),first=new Uint32Array(n),mixed=new Uint8Array(n),positive=new Uint8Array(n),zero=new Uint8Array(n);
+  const phaseStats=[];let last=null;
+  // A fixed 16 phase window gives exactly four coherent 2x2 proposals per
+  // receiver. Compare against CPU accumulation of the SAME actual raw samples,
+  // including every black observation. Do not expect a rare random event.
+  for(let frame=0;frame<16;frame++){
+   const r=await h.readOpticalEstimatorFrame(scene,camera);last=r;
+   check(r.mode&&r.capacity.traceMode===2&&r.capacity.rate===1,"real static estimator and 2x2 trace not admitted "+JSON.stringify({mode:r.mode,trace:r.capacity.traceMode,rate:r.capacity.rate}));
+   check(r.reuse===(frame>0),"actual distribution reuse phase "+JSON.stringify({frame,reuse:r.reuse}));
+   let samples=0,mixCount=0,bad=0,maxError=0,avgSum=0,avgActual=0,wholeTruth=0,wholeHistory=0,wholePolished=0;
+   for(let ty=0;ty<r.capacity.traceHeight;ty++)for(let tx=0;tx<r.capacity.traceWidth;tx++){
+    const t=ty*r.capacity.traceWidth+tx,source=r.source[t],packed=r.raw[2*t];
+    if(source===0||packed===0)continue;
+    const sub=r.raw[2*t+1]&3,x=tx*2+(sub&1),y=ty*2+(sub>>>1);if(x>=W||y>=H)continue;
+    const i=y*W+x,meta=r.meta[i];if((meta&0x40000000)===0)continue;
+    if(first[i]===0)first[i]=source;else if(first[i]!==source)mixed[i]=1;
+    const rgb=decode(packed);count[i]++;samples++;for(let k=0;k<3;k++)sums[i*3+k]+=rgb[k];
+    if(rgb.some(v=>v>0))positive[i]=1;else zero[i]=1;
+   }
+   for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const i=y*W+x;if(count[i]===0)continue;
+    const meta=r.meta[i],k=meta&0xffffff;
+    if((meta&0x40000000)===0||k!==count[i]){bad++;continue;}
+    const histRgb=decode(r.signal[y*r.pitch+x]),polishedRgb=decode(r.polished[y*r.pitch+x]);
+    for(let c=0;c<3;c++){wholeTruth+=sums[i*3+c]/count[i];wholeHistory+=histRgb[c];wholePolished+=polishedRgb[c];}
+    if(mixed[i]&&positive[i]&&zero[i]){
+      const p=r.signal[y*r.pitch+x],rgb=decode(p);mixCount++;
+      for(let c=0;c<3;c++){const truth=sums[i*3+c]/count[i];maxError=Math.max(maxError,Math.abs(rgb[c]-truth));avgSum+=truth;avgActual+=rgb[c];}
+    }
+   }
+   check(bad===0,"actual own observation count must not count neighbor estimates "+JSON.stringify({frame,bad,samples,mixCount}));
+   phaseStats.push({frame,samples,mixCount,maxError,avgSum,avgActual,wholeTruth,wholeHistory,wholePolished});
+  }
+  const final=phaseStats.at(-1);
+  check(final.mixCount>300&&final.avgSum>0,"actual mixed bright/black endpoints present "+JSON.stringify(phaseStats));
+  // Actual RGB9E5 accumulation uses stochastic rounding; bound the aggregate
+  // energy and individual error conservatively by four 9-bit quantizations.
+  check(Math.abs(final.avgActual-final.avgSum)/final.avgSum<.01&&final.maxError<.12,"raw proposal mean mismatch "+JSON.stringify(phaseStats));
+  // Change real camera with warm receiver history: no stale aggregate sample
+  // counts or endpoint-labeled motion can be kept. One actual phase only.
+  camera.position.set(.05,0,3);camera.lookAt({x:.05,y:0,z:0});camera.update();
+  const moved=await h.readOpticalEstimatorFrame(scene,camera);
+  check(moved.mode&&!moved.reuse,"actual moved camera resets source distribution");
+  let movedMax=0;for(const m of moved.meta)if(m&0x40000000)movedMax=Math.max(movedMax,m&0xffffff);
+  check(movedMax<=1,"moved receiver cannot inherit old own count "+movedMax);
+  return {passed:true,scope:"actual 2x2 mixed stochastic endpoints, CPU mean of identical actual raw proposals, no endpoint-conditioned history, camera invalidation",phaseStats,movedMax,tracePixels:last.capacity.tracePixels,workPixels:W*H};
+ }finally{clearCaptureOverrides();await h.dispose([scene]);}
 }
 
 export async function runP1ReflHitLightGpuOracle(_device, materialOnly = false) {

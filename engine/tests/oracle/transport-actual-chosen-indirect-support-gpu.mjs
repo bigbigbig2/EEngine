@@ -1,3 +1,4 @@
+import {GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES} from "../../../engine/.test-dist/shaders/gi/gi_surface_direct_abi.js";
 // Optional one-dispatch exact chosen support control; copy into engine/tests/oracle
 // or .local/validation/R4-R5, both existing relative import paths work.
 import {GI_SURFACE_CACHE_LOOKUP_WGSL,GI_SURFACE_CACHE_CAPACITY,GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS,
@@ -46,7 +47,7 @@ export async function runActualChosenIndirectSupportControl(device){
  const create=(label,size,usage=GPUBufferUsage.STORAGE)=>device.createBuffer({label,size,usage:usage|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
  const keys=create("actual cache keys",(C+GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS)*4),life=create("actual selected demand",C*4),
  geometry=create("actual selected geometry",words*4),ind=create("actual independent irradiance",C*GI_SURFACE_CACHE_INDIRECT_WORDS*4),
- world=create("actual world uniform",48,GPUBufferUsage.UNIFORM),result=create("actual selected support result",64);
+ world=create("actual world uniform",GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES,GPUBufferUsage.UNIFORM),result=create("actual selected support result",64);
  const read=device.createBuffer({size:64,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
  try{
   const g0=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:result}}]});

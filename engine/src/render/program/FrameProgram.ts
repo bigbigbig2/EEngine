@@ -1,4 +1,5 @@
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
+import { captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
 import { captureTapArmed } from "../../devtools/CaptureTaps.js";
 import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
@@ -167,6 +168,8 @@ export type FrameProgramRequest = FrameProgramBase &
         depthOfFieldEnabled?: boolean;
         /** Optional Post-FSR3 McGuire 2012/2014 Velocity Motion Blur (output domain). */
         motionBlurEnabled?: boolean;
+        /** Production scene lighting field mode; false compiles the zero-leak reference graph. */
+        sceneLightingField?: boolean;
         capturePhysicalComposite?: boolean;
         /** Optional final debug resolve. `none` keeps the production presentation. */
         debugView?: RenderDebugView;
@@ -817,6 +820,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   return Object.freeze({
     ...request,
     hasTransparency,
+    sceneLightingField: request.sceneLightingField ?? captureSceneFieldCandidate(),
     capturePhysicalComposite: captureTapArmed("physical.composite"),
     hasOit,
     hasSeparateTranslucency,
@@ -868,6 +872,7 @@ function structuralKey(request: FrameProgramRequest): string {
     `|${request.lensFlareEnabled === true ? 1 : 0}|${request.localExposureEnabled === true ? 1 : 0}` +
     `|${request.depthOfFieldEnabled === true ? 1 : 0}|${request.motionBlurEnabled === true ? 1 : 0}` +
     `|${request.debugView ?? RenderDebugViewValue.None}` +
+    (request.sceneLightingField === false ? "|revert.lumen-field" : "") +
     (request.capturePhysicalComposite ? "|physical.composite" : "")
   );
 }

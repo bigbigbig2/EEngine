@@ -504,7 +504,7 @@ test("Item 7 + T-CMU2: request closure conservation, dielectric bounds binding, 
   assert.ok(directCode.includes("gi_medium_resolve_identity(hit,&medium_bounds,wave.z)"));
   assert.ok(
     directCode.indexOf("gi_medium_valid(sourceMedium,wave.z)") <
-      directCode.indexOf("paths[index].segmentS.w!=paths[index].segmentT.w")
+      directCode.indexOf("fgi_sky_source(index).z!=1.0")
   );
 
   const seedCode = giForwardSecondarySeedWgsl(false, true, true, true, true);
@@ -567,19 +567,20 @@ test("Item 7 + T-CMU2: request closure conservation, dielectric bounds binding, 
   assert.equal(knownZero.outcome, "known-zero");
   assert.equal(knownZero.qualification, "known-zero");
 
-  // Range-culled illuminated caster (> 22.0m) MUST qualify as provisional-approx (demand-culled), NEVER no-demand!
-  const rangeCulled = pendingPass.encodeDetailed({
+  // Upstream omitted illuminated caster MUST fail closed as pending-dependency (pending), NEVER no-demand or known-zero!
+  const omittedCaster = pendingPass.encodeDetailed({
     ...readyQueryInput,
     cameraPosition: [0, 0, 26],
     sunActive: true,
     sunIrradiance: [5, 5, 5],
-    casters: [{ min: [-0.5, 0, -0.5], max: [0.5, 1, 0.5] }]
+    preCulledCasterCount: 1,
+    casters: []
   });
-  assert.equal(rangeCulled.outcome, "demand-culled");
-  assert.equal(rangeCulled.qualification, "provisional-approx");
-  assert.equal(rangeCulled.rangeCulledCasterCount, 1);
+  assert.equal(omittedCaster.outcome, "pending-dependency");
+  assert.equal(omittedCaster.qualification, "pending");
+  assert.equal(omittedCaster.rangeCulledCasterCount, 1);
 
-  // Range-culled caster with ZERO illumination remains known-zero
+  // Far caster (> 22.0m) with ZERO illumination remains known-zero
   const darkRangeCulled = pendingPass.encodeDetailed({
     ...readyQueryInput,
     cameraPosition: [0, 0, 26],
@@ -590,8 +591,8 @@ test("Item 7 + T-CMU2: request closure conservation, dielectric bounds binding, 
   assert.equal(darkRangeCulled.outcome, "known-zero");
   assert.equal(darkRangeCulled.qualification, "known-zero");
 
-  // Positive-support faint punctual emitter culled by heuristic threshold MUST qualify as provisional-approx, NEVER known-zero!
-  const thresholdCulled = pendingPass.encodeDetailed({
+  // Finite-radius punctual emitter unrepresentable by pinhole producer MUST fail closed as pending-dependency (pending), NEVER known-zero!
+  const unrepresentedFiniteRadius = pendingPass.encodeDetailed({
     ...readyQueryInput,
     cameraPosition: [0, 0, 4],
     sunActive: false,
@@ -601,7 +602,7 @@ test("Item 7 + T-CMU2: request closure conservation, dielectric bounds binding, 
       {
         position: [0, 3, 0],
         range: 12,
-        colorIntensity: [0.5, 0.5, 0.5], // peakI / dist^2 = 0.5 / 6.25 = 0.08 < 0.35
+        colorIntensity: [0.5, 0.5, 0.5],
         isSpot: false,
         direction: [0, -1, 0],
         cosOuter: -1,
@@ -612,9 +613,9 @@ test("Item 7 + T-CMU2: request closure conservation, dielectric bounds binding, 
       }
     ]
   });
-  assert.equal(thresholdCulled.outcome, "demand-culled");
-  assert.equal(thresholdCulled.qualification, "provisional-approx");
-  assert.equal(thresholdCulled.thresholdCulledEmitterCount, 1);
+  assert.equal(unrepresentedFiniteRadius.outcome, "pending-dependency");
+  assert.equal(unrepresentedFiniteRadius.qualification, "pending");
+  assert.equal(unrepresentedFiniteRadius.thresholdCulledEmitterCount, 1);
 });
 
 test("Round-2 Closure: synchronous cache reclamation, detached slice lease, task/sample separation, uncertified medium boundary, and GI gap-fill separation", () => {
@@ -1124,10 +1125,10 @@ test("Second-round audit fixes: in-flight releaseSubmitted admission, aggressive
       }
     });
     assert.equal(capResult.encoded, true);
-    assert.equal(capResult.outcome, "encoded-culled");
-    assert.equal(capResult.qualification, "provisional-approx");
-    assert.equal(capResult.emitterCount, 16);
-    assert.equal(capResult.capTruncatedEmitterCount, 2);
+    assert.equal(capResult.outcome, "encoded");
+    assert.equal(capResult.qualification, "pending");
+    assert.equal(capResult.emitterCount, 18);
+    assert.equal(capResult.capTruncatedEmitterCount, 0);
     capPass.destroy();
   } finally {
     if (prevTexUsage === undefined) delete globalThis.GPUTextureUsage;
@@ -1488,7 +1489,7 @@ test("Third-round audit closure: forbid CPU capacity as GPU completion, caustics
   const alphaTraceWgsl = refractiveCausticsTraceAlphaWgsl(false, false);
   const jacobianWgsl = refractiveCausticsJacobianSplatWgsl();
   assert.ok(splatPartialWgsl.includes("if (compact_hit.y == GI_COMPACT_UNRESOLVED) {\n      atomicAdd(&caustic_indirect[3], 1u);"));
-  assert.ok(alphaTraceWgsl.includes("if (compact_hit.y == GI_COMPACT_UNRESOLVED) {\n      caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0, 0.0, 0.0, -1.0), vec4u(0u));"));
+  assert.ok(alphaTraceWgsl.includes("if (compact_hit.y == GI_COMPACT_UNRESOLVED) {\n      caustic_outcomes[photon_index] = CausticPhotonOutcome(vec4f(0.0, 0.0, 0.0, -1.0),vec4u(0u)"));
   assert.ok(jacobianWgsl.includes("if (outcome.posAndValid.w < -0.5) {\n        atomicAdd(&caustic_indirect[3], 1u);"));
 
   const prevTex = globalThis.GPUTextureUsage;

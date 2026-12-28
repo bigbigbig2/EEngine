@@ -1,16 +1,24 @@
+import {GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES} from "../../shaders/gi/gi_surface_direct_abi.js";
+import { encodeFloat16 } from "../../core/Float16.js";
+import {FOG_UNIFORM_BYTES} from "../../shaders/atmosphere/height_fog.js";
+import type {GiBroadUncertainBounds} from "./GiBroadUncertainBounds.js";
+import type {GiBroadUncertainRiskResources} from "./GiBroadUncertainRisk.js";
+import {GI_CURRENT_LIGHTING_FIELD_BYTES,GI_CURRENT_LIGHTING_FIELD_MAGIC,GI_CLF_SPATIAL_BYTES,GI_CLF_SPATIAL_INDEX_WGSL,GI_CLF_CAUSTIC_BYTES} from "../../shaders/gi/gi_current_lighting_field.js";
+import {giCompactFactArenaLayout,giCompactFactArenaFooter} from "../../shaders/gi/gi_scene_query.js";
+import {giSourcePrimaryReady,encodeGiSourcePrimary} from "./GiSourcePrimary.js";
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
 import type {GiSourceExactDomain} from "./GiSourceExactFallback.js";
 import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
 import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "./GiInlineAlphaReplay.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff, captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue, PipelineDeviceDestroyedError, lazyPipelineShaderModule } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import {
-  giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS, GI_SURFACE_CACHE_SOURCE_WORDS, GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS,GI_SURFACE_CACHE_SERVICE_WORDS,GI_SURFACE_CACHE_SOLVER_LOW_WORDS,GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS,GI_SURFACE_CACHE_SERVICE_DEBT_BIT,GI_SURFACE_CACHE_SERVICE_PHYSICAL_BIT,
+  giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_SCENE_DEMAND_WGSL, GI_SURFACE_CACHE_DIRECT_BIRTH_WGSL, GI_SURFACE_CACHE_DIRECT_BIRTH_SCATTER_WGSL, GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS, GI_SURFACE_CACHE_SOURCE_WORDS, GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS,GI_SURFACE_CACHE_PHYSICAL_CHART_WORDS,GI_SURFACE_CACHE_PHYSICAL_CHART_BASE_WORDS,GI_SURFACE_CACHE_SERVICE_WORDS,GI_SURFACE_CACHE_SOLVER_LOW_WORDS,GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS,GI_SURFACE_CACHE_SERVICE_DEBT_BIT,GI_SURFACE_CACHE_SERVICE_PHYSICAL_BIT,
   GI_SURFACE_CACHE_IDENTITY_WORDS, GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_LOCAL_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH,
   GI_SURFACE_CACHE_N_BIRTH_PER_STEP, GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS,
   GI_SURFACE_CACHE_U_CELLS_RESPONSE, GI_SURFACE_CACHE_U_CELLS_SHARC_STEADY, GI_SURFACE_CACHE_U_CELLS_STEADY, GI_SURFACE_CACHE_SETTLE_STEPS, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
@@ -26,6 +34,7 @@ import {
 } from "../../shaders/gi/gi_surface_cache.js";
 import {
   GI_SC_SPLIT_CELL_DIRECT_BYTES,
+  GI_SC_SPLIT_DIRECT_ROUTE_TAIL_WORDS,
   GI_SC_SPLIT_COUNTER_WORDS,
   GI_SC_SPLIT_HIT_BYTES,
   GI_SC_SPLIT_INDIRECT_BYTES,
@@ -726,8 +735,38 @@ export interface GiSunVsmInputs {
 
 /** Inputs the World reference camera, sun and environment that `step()` needs each serial;
  * supplied by `GiRenderer.encode` from its `GiRendererFrameInput`. */
+export type GiCurrentLightingFieldResources=Readonly<{geometry:GPUBuffer;commandId:number;lease:number;frame:number}>;
+/** Read-side diagnostic views of already paid production work; no extra
+ * counter, dispatch, copy or readback is encoded by these receipts. */
+export type GiDirectBirthReceipt=Readonly<{
+  commandId:number;args:GPUBuffer;count:number;counters:GPUBuffer;
+  actualBirthCountOffset:number;actualFallbackCountOffset:number;
+}>;
+export type GiBroadWorldReceipt=Readonly<{
+  commandId:number;count:number;counters:GPUBuffer;actualUpdateCountOffset:number;
+  updateQueue:GPUBuffer;staging:GPUBuffer;stagingStride:number;acceptedFlag:number;frame:number;
+  appendOffsetBytes:number;appendStride:number;acceptedMaskOffsetBytes:number;routeMetadataOffsetBytes:number;
+  splitCounters:GPUBuffer;exactRayCountOffsetBytes:number;
+}>;
 export interface GiSurfaceCacheStepInput {
+  readonly causticProduct?:import("../lighting/RefractiveCausticsPass.js").CausticWorldPhotonProduct|null;
+  readonly sceneSurfaceDemand?:Readonly<{samples:GPUBuffer;args:GPUBuffer;capacity:number;dynamicSamples?:GPUBuffer;dynamicArgs?:GPUBuffer;dynamicCapacity?:number}>|null;
+  readonly broadUncertainBounds?:GiBroadUncertainBounds;
+  readonly broadUncertainRisk?:GiBroadUncertainRiskResources;
+  readonly sourceFog?:import("../environment/FogView.js").FogFrame|null;
+  readonly sourceMediumPhysical?:PhysicalEnvironmentView|null;
+  readonly opticalBroadphase?:Readonly<{active:boolean;complete:boolean;boxes:readonly {min:readonly[number,number,number];max:readonly[number,number,number]}[]}>;
+  readonly sourceFogEnabled?:boolean;
+  readonly sourceFogRevision?:number;
   readonly sourceExact?: (domain:GiSourceExactDomain)=>boolean;
+  /** Ordinary chart observation is optional, unlike required directional/solid source support. */
+  readonly sourceChartObserve?: (domain:GiSourceExactDomain)=>boolean;
+  readonly sourcePrimaryEligible?:boolean;
+  readonly physicalChartEpoch?:number;
+  readonly sourcePrimaryBudget?:()=>{ceiling:number;currentBytes:number;underPressure:boolean}|null;
+  /** Same-command exact domain batching. The registered completion is the
+   * sole world output writer and must run before any screen radiance shade. */
+  readonly deferSourceExact?:(domain:GiSourceExactDomain,complete:(admitted:boolean)=>void)=>boolean;
   readonly query: import("./GiSceneQuery.js").GiSceneQuery;
   readonly materials: GiSceneMaterials;
   readonly worldSdf: GiWorldSdf;
@@ -736,6 +775,8 @@ export interface GiSurfaceCacheStepInput {
   readonly sunDirection: readonly [number, number, number];
   readonly sunIrradiance: readonly [number, number, number];
   readonly sunEpoch: number;
+  /** Same actual finite solar aperture as Native directional visibility. */
+  readonly tanSunAngularRadius?: number;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
   readonly frameIndex: number;
@@ -775,6 +816,9 @@ export interface GiSurfaceCacheStepInput {
  * is also available standalone via `GI_SURFACE_CACHE_LOOKUP_WGSL` for a future G2/G4 consumer
  * that only needs to query, never to run World's own birth/update passes.
  */
+import {GiWorldCausticDeposit,type GiWorldCausticDepositReceipt} from "./GiWorldCausticDeposit.js";
+import {GI_WORLD_CAUSTIC_SCRATCH_WORDS} from "../../shaders/gi/gi_world_caustic_deposit.js";
+
 export class GiSurfaceCache extends GiGpuOwner {
   private readonly keys: GPUBuffer;
   private readonly life: GPUBuffer;
@@ -836,10 +880,14 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly birthHits: GPUBuffer;
   private sourceHeightBirthHits:GPUBuffer|null=null;
   private lastBirthHitBuffer:GPUBuffer|null=null;
+  lastDirectBirthReceipt:GiDirectBirthReceipt|null=null;
+  lastBroadWorldReceipt:GiBroadWorldReceipt|null=null;
+  lastWorldCausticReceipt:GiWorldCausticDepositReceipt|null=null;
   private readonly birthMaterials: GPUBuffer;
   private readonly staging: GPUBuffer;
   private readonly splitRays: GPUBuffer;
   private readonly splitHits: GPUBuffer;
+  private sourcePrimaryScratch:{rays:GPUBuffer;facts:GPUBuffer}|null=null;
   private readonly splitCellDirect: GPUBuffer;
   private readonly splitSortedIndices: GPUBuffer;
   private readonly splitCounters: GPUBuffer;
@@ -858,7 +906,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly splitG0Shade: GPUBindGroup;
   private readonly splitG3Shade: GPUBindGroup;
   private readonly bindGroups = new GpuBindGroupCache(64);
-  private readonly worldUniformBuf = new ArrayBuffer(48);
+  private readonly worldUniformBuf = new ArrayBuffer(GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES);
   private readonly worldUniformF32 = new Float32Array(this.worldUniformBuf);
   private readonly worldUniformU32 = new Uint32Array(this.worldUniformBuf);
   private readonly decayControlScratch = new Uint32Array(4);
@@ -880,6 +928,26 @@ export class GiSurfaceCache extends GiGpuOwner {
   private resetLocalPipeline: GPUComputePipeline | null = null;
   private cursor = 0;
   private stopped = false;
+  private physicalChartPublicationCommand:GPUCommandContext|null=null;
+  private currentFieldCommand:GPUCommandContext|null=null;
+  private currentFieldPublication:GiCurrentLightingFieldResources|null=null;
+  private currentFieldEpoch=1;
+  private currentFieldFogKey="";
+  private sceneDemandPipeline:{pipeline:GPUComputePipeline;layout:GPUBindGroupLayout}|null=null;
+  private sceneDemandCompiling=false;
+  private directBirthProgram:{prepare:GPUComputePipeline;scatter:GPUComputePipeline;layout:GPUBindGroupLayout}|null=null;
+  private directBirthCompiling=false;
+  private broadWorldPrograms=new Map<string,{direct:GPUComputePipeline;indirect:GPUComputePipeline;commit:GPUComputePipeline;repair:GPUComputePipeline;joinBirth:GPUComputePipeline;layout:GPUBindGroupLayout}>();
+  private broadWorldCompiling=new Set<string>();
+  private broadWorldZeroFog:GPUBuffer|null=null;
+  private spatialIndexProgram:GPUComputePipeline|null=null;
+  private spatialIndexCompiling=false;
+  private directBirthScratch:{rays:GPUBuffer;hits:GPUBuffer;map:GPUBuffer;args:GPUBuffer}|null=null;
+  private currentFieldHeaderActive=false;
+  private worldCausticDeposit:GiWorldCausticDeposit|null=null;
+  readonly hasCurrentLightingField:boolean;
+  readonly hasWorldCausticField:boolean;
+  static readonly worldCausticAdditionalBytes=GI_CLF_CAUSTIC_BYTES;
   tilesCleared = 0;
   environmentClamps = 0;
   localLightResets = 0;
@@ -914,8 +982,14 @@ export class GiSurfaceCache extends GiGpuOwner {
   private lastForwardY = Number.NaN;
   private lastForwardZ = Number.NaN;
 
-  private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined, exactTrace: GiExactTrace) {
-    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * (84 + (GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS+GI_SURFACE_CACHE_SOLVER_LOW_WORDS)*4) + 11 * 1024 * 1024, accounting);
+  static readonly physicalChartAdditionalBytes=GI_SURFACE_CACHE_CAPACITY*GI_SURFACE_CACHE_PHYSICAL_CHART_WORDS*4+GI_SURFACE_CACHE_U_CELLS_RESPONSE*32+16;
+  private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined, exactTrace: GiExactTrace,readonly hasPhysicalChart:boolean,worldCausticField:boolean) {
+    const geometryBytes=GI_SURFACE_CACHE_CAPACITY*(GI_SURFACE_CACHE_PHYSICAL_CHART_BASE_WORDS+(hasPhysicalChart?GI_SURFACE_CACHE_PHYSICAL_CHART_WORDS:0))*4+(hasPhysicalChart?16:0);
+    const maximum=Math.min(device.limits.maxBufferSize,device.limits.maxStorageBufferBindingSize);
+    const fieldFits=geometryBytes+GI_CURRENT_LIGHTING_FIELD_BYTES<=maximum;
+    const causticFits=fieldFits&&worldCausticField&&geometryBytes+GI_CURRENT_LIGHTING_FIELD_BYTES+GI_CLF_CAUSTIC_BYTES<=maximum;
+    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * (84 + (GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS+GI_SURFACE_CACHE_SOLVER_LOW_WORDS)*4) + 11 * 1024 * 1024 + (hasPhysicalChart?GiSurfaceCache.physicalChartAdditionalBytes:0) + GI_SC_SPLIT_MAX_RAYS*144 + 4096+(fieldFits?GI_CURRENT_LIGHTING_FIELD_BYTES+(causticFits?GI_CLF_CAUSTIC_BYTES:0)+GI_SURFACE_CACHE_U_CELLS_RESPONSE*176+GI_SC_SPLIT_DIRECT_ROUTE_TAIL_WORDS*4+GI_SURFACE_CACHE_N_BIRTH*4:0), accounting);
+    this.hasCurrentLightingField=fieldFits;this.hasWorldCausticField=causticFits;
     this.exactTrace = exactTrace;
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
@@ -925,14 +999,14 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.life = this.allocate("life", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
       this.geometry = this.allocate(
         "geometry",
-        GI_SURFACE_CACHE_CAPACITY * (GI_SURFACE_CACHE_GEOMETRY_WORDS + GI_SURFACE_CACHE_IDENTITY_WORDS + 1 + GI_SURFACE_CACHE_SOURCE_WORDS + GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS+GI_SURFACE_CACHE_SOLVER_LOW_WORDS) * 4,
+        GI_SURFACE_CACHE_CAPACITY * (GI_SURFACE_CACHE_GEOMETRY_WORDS + GI_SURFACE_CACHE_IDENTITY_WORDS + 1 + GI_SURFACE_CACHE_SOURCE_WORDS + GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS+GI_SURFACE_CACHE_SOLVER_LOW_WORDS+(hasPhysicalChart?GI_SURFACE_CACHE_PHYSICAL_CHART_WORDS:0)) * 4 + (hasPhysicalChart?16:0)+(fieldFits?GI_CURRENT_LIGHTING_FIELD_BYTES:0)+(causticFits?GI_CLF_CAUSTIC_BYTES:0),
         storageWrite
       );
       this.material = this.allocate("material", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_MATERIAL_WORDS * 4, storageWrite);
       this.indirect = this.allocate("indirect", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_INDIRECT_WORDS * 4, storageWrite);
       this.local = this.allocate("local", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_LOCAL_WORDS * 4, storageWrite);
       this.sun = this.allocate("sun", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
-      this.worldUniform = this.allocate("world uniform", 48, uniform);
+      this.worldUniform = this.allocate("world uniform", GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES, uniform);
       this.dirtyBoxesBuffer = this.allocate("dirty boxes", GI_DIRTY_PAGE_BUFFER_BYTES, storageWrite);
       this.dynamicMaskBuffer = this.allocate("dynamic mask", GI_DYNAMIC_MASK_WORDS * 4, storageWrite);
       device.queue.writeBuffer(this.dynamicMaskBuffer, 0, new Uint32Array(GI_DYNAMIC_MASK_WORDS));
@@ -940,7 +1014,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       device.queue.writeBuffer(this.emptyLightUniform, 0, new Uint32Array(8));
       this.emptyLightRecords = this.allocate("empty light records", 64, storageWrite);
       this.emptyLightGridData = this.allocate("empty light grid", 128 * 4, storageWrite);
-      this.birthQueue = this.allocate("birth queue", GI_SURFACE_CACHE_N_BIRTH * 4, storage);
+      this.birthQueue = this.allocate("birth queue", GI_SURFACE_CACHE_N_BIRTH * (fieldFits?8:4), storage);
       this.updateQueue = this.allocate("update queue", GI_SURFACE_CACHE_U_CELLS_RESPONSE * 4, storage);
       this.counters = this.allocate("decay counters", GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS * 4, storageWrite | GPUBufferUsage.INDIRECT);
       this.decayControl = this.allocate("decay control", 16, uniform);
@@ -948,11 +1022,11 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.birthRaysBuffer = this.allocate("birth rays", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_RAY_BYTES, storage);
       this.birthHits = this.allocate("birth hits", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_HIT_BYTES, storage);
       this.birthMaterials = this.allocate("birth materials", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_MATERIAL_BYTES, storageWrite);
-      this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS_RESPONSE * 48, storage);
+      this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS_RESPONSE * ((hasPhysicalChart?80:48)+(fieldFits?176:0)), storageWrite);
       this.splitRays = this.allocate("split CWBVH-8 rays", GI_SC_SPLIT_MAX_RAYS * GI_SC_SPLIT_RAY_BYTES, storage);
       this.splitHits = this.allocate("split CWBVH-8 hits", GI_SC_SPLIT_MAX_RAYS * GI_SC_SPLIT_HIT_BYTES, storage);
       this.splitCellDirect = this.allocate("split cell direct", GI_SC_SPLIT_MAX_CELLS * GI_SC_SPLIT_CELL_DIRECT_BYTES, storage);
-      this.splitSortedIndices = this.allocate("split sorted ray indices", GI_SC_SPLIT_MAX_RAYS * 4, storage);
+      this.splitSortedIndices = this.allocate("split sorted ray indices / ordinary selected source tail", (GI_SC_SPLIT_MAX_RAYS+(fieldFits?GI_SC_SPLIT_DIRECT_ROUTE_TAIL_WORDS:0))*4, storage);
       this.splitCounters = this.allocate("split ray counters", GI_SC_SPLIT_COUNTER_WORDS * 4, storageWrite);
       this.splitIndirect = this.allocate("split ray indirect args", GI_SC_SPLIT_INDIRECT_BYTES, storageWrite | GPUBufferUsage.INDIRECT);
 
@@ -1081,7 +1155,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     device: GPUDevice,
     accounting?: ResourceAccounting,
     initialPhysical?: boolean,
-    options?: Readonly<{ readonly worldMode?: GiWorldTraceMode; readonly sunVsm?: boolean }>
+    options?: Readonly<{ readonly worldMode?: GiWorldTraceMode; readonly sunVsm?: boolean;readonly physicalChart?:boolean;readonly worldCausticField?:boolean }>
   ): Promise<GiSurfaceCache> {
     const minStorageBuffers = 14;
     const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? minStorageBuffers;
@@ -1096,7 +1170,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       initialPhysical !== undefined ? [initialPhysical] : [false, true];
     const variantPromises = initialVariants.map((physical) => [physical, compileCore(device, physical)] as const);
     const exactTrace = await GiExactTrace.create(device, GI_SURFACE_CACHE_N_BIRTH, accounting);
-    const owner = new GiSurfaceCache(device, accounting, exactTrace);
+    const owner = new GiSurfaceCache(device, accounting, exactTrace,options?.physicalChart===true&&maxStorage>=16,options?.worldCausticField===true);
     owner.worldMode = options?.worldMode ?? "auto";
     owner.preferredSunVsm = options?.sunVsm ?? (initialPhysical ?? false);
     owner.trackJob(
@@ -1375,18 +1449,173 @@ export class GiSurfaceCache extends GiGpuOwner {
     /** Last step's update lanes (cell index per lane) and staging (flags word carries GI_SURFACE_CACHE_DIAG). */
     readonly updateQueue: GPUBuffer; readonly staging: GPUBuffer;
     /** Last birth batch: exact hits (GiSceneHit) and their evaluated materials (GiSceneMaterial), per lane. */
-    readonly birthQueue: GPUBuffer; readonly birthHits: GPUBuffer; readonly birthMaterials: GPUBuffer } {
+    readonly birthQueue: GPUBuffer; readonly birthHits: GPUBuffer; readonly birthMaterials: GPUBuffer;readonly physicalChartEnabled?:boolean;readonly currentLightingField?:GiCurrentLightingFieldResources|null;readonly lastDirectBirthReceipt?:GiDirectBirthReceipt|null;readonly lastBroadWorldReceipt?:GiBroadWorldReceipt|null;readonly lastWorldCausticReceipt?:GiWorldCausticDepositReceipt|null } {
     return { keys: this.keys, life: this.life, geometry: this.geometry, material: this.material,
       indirect: this.indirect, sun: this.sun, worldUniform: this.worldUniform, local: this.local, counters: this.counters,
       dynamicMask: this.dynamicMaskBuffer, dirtyBoxes:this.dirtyBoxesBuffer,
       updateQueue: this.updateQueue, staging: this.staging,
-      birthQueue: this.birthQueue, birthHits: this.lastBirthHitBuffer??this.birthHits, birthMaterials: this.birthMaterials };
+      birthQueue: this.birthQueue, birthHits: this.lastBirthHitBuffer??this.birthHits, birthMaterials: this.birthMaterials,physicalChartEnabled:this.hasPhysicalChart,currentLightingField:this.currentFieldCommand&&!this.currentFieldCommand.closed?this.currentFieldPublication:null,
+      lastDirectBirthReceipt:this.lastDirectBirthReceipt,lastBroadWorldReceipt:this.lastBroadWorldReceipt,lastWorldCausticReceipt:this.lastWorldCausticReceipt };
   }
 
+  /** Direct current directional incident publication, independent of SDF.
+   * Consumers may only bind the command that publishes its current epoch. */
+  currentPhysicalChartResources(command:GPUCommandContext):GiSurfaceCache["lookupResources"]|null {
+    return !command.closed&&this.ready&&this.hasPhysicalChart&&this.physicalChartPublicationCommand===command?this.lookupResources:null;
+  }
+
+  private ensureSpatialIndexProgram():void {
+    if(this.spatialIndexProgram||this.spatialIndexCompiling||this.stopped||!this.hasCurrentLightingField)return;
+    this.spatialIndexCompiling=true;const d=this.device,q=PipelineCompilationQueue.forDevice(d);
+    void q.run(()=>d.createComputePipelineAsync({label:"GI current scene spatial field index",layout:"auto",compute:{
+      module:d.createShaderModule({code:GI_CLF_SPATIAL_INDEX_WGSL}),entryPoint:"cs_gi_clf_spatial_index"}}),
+      "GI current scene spatial field index",PipelineCompilationPriority.Normal)
+      .then(p=>{if(!this.stopped)this.spatialIndexProgram=p;},()=>{}).finally(()=>{this.spatialIndexCompiling=false;});
+  }
+  private encodeSpatialIndex(command:GPUCommandContext):boolean {
+    const p=this.spatialIndexProgram;
+    if(!this.hasCurrentLightingField||!p||!captureSceneFieldCandidate())return false;
+    // Only the two compact spatial index banks are cleared; existing current
+    // material/incident rows and their actual dirty/maturity state survive.
+    command.clearBuffer(this.geometry,this.geometry.size-64-GI_CLF_SPATIAL_BYTES,GI_CLF_SPATIAL_BYTES);
+    const g=this.bindGroups.create(this.device,{layout:p.getBindGroupLayout(0),entries:[
+      {binding:0,resource:{buffer:this.geometry}},{binding:1,resource:{buffer:this.keys}},
+    ]});
+    const pass=command.beginComputePass({label:"GI current scene spatial field index"},326);
+    pass.setPipeline(p);pass.setBindGroup(0,g);pass.dispatchWorkgroups(ACTIVE_BITSET_GROUPS);pass.end();return true;
+  }
+  private ensureBroadWorldProgram(physical:boolean,mediumPhysical:boolean):void {
+    const key=`${physical}/${mediumPhysical}`;
+    if(this.broadWorldPrograms.has(key)||this.broadWorldCompiling.has(key)||this.stopped||this.device.limits.maxStorageBuffersPerShaderStage<16)return;
+    this.broadWorldCompiling.add(key);
+    const d=this.device,{group0,group1,empty,group3Decay}=sharedBufferLayouts(d);
+    const storage=(binding:number,read=false):GPUBindGroupLayoutEntry=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type:read?"read-only-storage":"storage"}});
+    const uniform=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type:"uniform"}});
+    const tex=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility:GPUShaderStage.COMPUTE,texture:{sampleType:"float"}});
+    const layout=d.createBindGroupLayout({label:"GI broad current world source",entries:[storage(1),storage(8),uniform(9),uniform(12),storage(13,true),storage(14,true),uniform(19),...(mediumPhysical?[tex(20),tex(21)]:[]),storage(22,true),storage(23),...(!physical&&mediumPhysical?[uniform(24),tex(25),{binding:26,visibility:GPUShaderStage.COMPUTE,sampler:{type:"filtering" as const}}]:[])]});
+    const pl=d.createPipelineLayout({label:"GI broad current world source",bindGroupLayouts:[group0,group1,environmentLayout(d,physical),layout]});
+    const q=PipelineCompilationQueue.forDevice(d);
+    const mod=d.createShaderModule({code:giSurfaceCacheOwnerWgsl(physical,false,true,mediumPhysical)});
+    const run=(phase:number)=>q.run(()=>d.createComputePipelineAsync({label:"GI broad scene world source "+phase,layout:pl,
+      compute:{module:mod,entryPoint:"gi_surface_cache_update_trace",constants:{gi_sc_broad_phase:phase}}}),"GI broad current world source "+phase,PipelineCompilationPriority.Normal);
+    const joinLayout=d.createPipelineLayout({label:"GI current material-ready birth join",bindGroupLayouts:[empty,group1,empty,group3Decay]});
+    const join=q.run(()=>d.createComputePipelineAsync({label:"GI current material-ready birth join",layout:joinLayout,compute:{module:mod,entryPoint:"gi_surface_cache_join_ready_birth"}}),"GI current material-ready birth join",PipelineCompilationPriority.Normal);
+    void Promise.all([run(0),run(1),run(2),run(3),join]).then(([direct,indirect,commit,repair,joinBirth])=>{
+      if(!this.stopped)this.broadWorldPrograms.set(key,{direct,indirect,commit,repair,joinBirth,layout});
+    },()=>{}).finally(()=>{this.broadWorldCompiling.delete(key);});
+  }
+  private ensureDirectBirthProgram():void {
+    if(this.directBirthCompiling||this.directBirthProgram||this.stopped)return;
+    if(this.device.limits.maxStorageBuffersPerShaderStage<14)return;
+    this.directBirthCompiling=true;
+    const d=this.device,{group1,empty}=sharedBufferLayouts(d);
+    const layout=d.createBindGroupLayout({label:"GI direct source birth",entries:Array.from({length:7},(_,binding)=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type:binding===0||binding===6?"read-only-storage" as const:"storage" as const}}))});
+    const prepareLayout=d.createPipelineLayout({label:"GI direct source birth",bindGroupLayouts:[empty,group1,empty,layout]});
+    const q=PipelineCompilationQueue.forDevice(d);
+    const run=(label:string,code:string,entryPoint:string,layout:GPUPipelineLayout|"auto")=>q.run(()=>d.createComputePipelineAsync({label,layout,compute:{module:d.createShaderModule({code}),entryPoint}}),label,PipelineCompilationPriority.Normal);
+    void Promise.all([run("GI direct source birth",GI_SURFACE_CACHE_DIRECT_BIRTH_WGSL,"gi_direct_birth_prepare",prepareLayout),
+      run("GI actual birth fallback scatter",GI_SURFACE_CACHE_DIRECT_BIRTH_SCATTER_WGSL,"gi_direct_birth_scatter","auto")])
+      .then(([prepare,scatter])=>{if(!this.stopped)this.directBirthProgram={prepare,scatter,layout};},()=>{}).finally(()=>{this.directBirthCompiling=false;});
+  }
+  private encodeDirectBirth(command:GPUCommandContext,input:GiSurfaceCacheStepInput,count:number,birthHits:GPUBuffer,sourceHeight:boolean):boolean {
+    if(!this.hasCurrentLightingField||!captureSceneFieldCandidate())return false;
+    const heightDemand=input.materials.geometrySourceHeightDemand(command);
+    if(!heightDemand)return false;
+    if(!this.directBirthProgram)this.ensureDirectBirthProgram();
+    const p=this.directBirthProgram;if(!p)return false;
+    if(!this.directBirthScratch){
+      const usage=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
+      this.directBirthScratch={rays:this.allocate("actual fallback birth rays",GI_SURFACE_CACHE_N_BIRTH*GI_SCENE_RAY_BYTES,usage),
+        hits:this.allocate("actual fallback birth hits",GI_SURFACE_CACHE_N_BIRTH*GI_SCENE_HIT_BYTES,usage),
+        map:this.allocate("actual fallback birth lane map",GI_SURFACE_CACHE_N_BIRTH*4,usage),
+        args:this.allocate("actual fallback birth indirect",32,usage|GPUBufferUsage.INDIRECT)};
+    }
+    const b=this.directBirthScratch;command.clearBuffer(b.rays);
+    const init=command.allocateStagingSlice(new Uint32Array([0,1,1,0,0,1,1,0]),4,65536);
+    command.copyBufferToBuffer(init.buffer,init.offset,b.args,0,32);
+    const prepare=this.bindGroups.create(this.device,{layout:p.layout,entries:[
+      {binding:0,resource:{buffer:this.birthQueue}},{binding:1,resource:{buffer:this.birthRaysBuffer}},{binding:2,resource:{buffer:birthHits,size:count*GI_SCENE_HIT_BYTES}},
+      {binding:3,resource:{buffer:b.rays}},{binding:4,resource:{buffer:b.map}},{binding:5,resource:{buffer:b.args}},{binding:6,resource:{buffer:heightDemand}},
+    ]});
+    let pass=command.beginComputePass({label:"GI direct actual source birth",},326);
+    pass.setPipeline(p.prepare);pass.setBindGroup(0,this.emptyGroup);pass.setBindGroup(1,this.cacheGroup1);pass.setBindGroup(2,this.emptyGroup);pass.setBindGroup(3,prepare);
+    pass.dispatchWorkgroupsIndirect(this.counters,80);pass.end();
+    this.exactTrace.trace(command,input.query,input.materials,b.rays,b.hits,count,undefined,"GI birth fallback",b.args,0,16,false,
+      input.materials.coverageVirtual?input.feedback:undefined);
+    pass=command.beginComputePass({label:"GI birth actual source attributes"},326);
+    pass.setPipeline(p.scatter);pass.setBindGroup(0,this.bindGroups.create(this.device,{layout:p.scatter.getBindGroupLayout(0),entries:[
+      {binding:0,resource:{buffer:b.hits}},{binding:1,resource:{buffer:b.map}},{binding:2,resource:{buffer:b.args}},{binding:3,resource:{buffer:birthHits,size:count*GI_SCENE_HIT_BYTES}},
+    ]}));pass.dispatchWorkgroupsIndirect(b.args,16);
+    input.query.encodeHitAttributes(command,this.birthRaysBuffer,birthHits,count,pass,0,0,this.counters,80,sourceHeight,input.materials.geometryAttributeDemand?.(command));
+    pass.end();
+    this.lastDirectBirthReceipt=Object.freeze({commandId:command.id,args:b.args,count,counters:this.counters,actualBirthCountOffset:8*4,actualFallbackCountOffset:3*4});
+    command.onAborted.addOne(()=>{if(this.lastDirectBirthReceipt?.commandId===command.id)this.lastDirectBirthReceipt=null;});
+    return true;
+  }
+  private ensureSceneDemandPipeline():void {
+    if(this.sceneDemandCompiling||this.sceneDemandPipeline||this.stopped)return;
+    this.sceneDemandCompiling=true;
+    const device=this.device;
+    const {group1,empty}=sharedBufferLayouts(device);
+    const layout=device.createBindGroupLayout({label:"GI scene surface demand inputs",entries:[
+      {binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}},
+      {binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}},
+      {binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}},
+    ]});
+    const pipelineLayout=device.createPipelineLayout({label:"GI scene surface demand",bindGroupLayouts:[empty,group1,empty,layout]});
+    const compile=PipelineCompilationQueue.forDevice(device);
+    void compile.run(()=>device.createComputePipelineAsync({label:"GI scene surface demand",layout:pipelineLayout,
+      compute:{module:device.createShaderModule({label:"GI scene surface demand",code:GI_SURFACE_CACHE_SCENE_DEMAND_WGSL}),entryPoint:"gi_surface_cache_scene_demand"}}),"GI scene surface demand",PipelineCompilationPriority.Normal)
+      .then(pipeline=>{if(!this.stopped)this.sceneDemandPipeline={pipeline,layout};},()=>{}).finally(()=>{this.sceneDemandCompiling=false;});
+  }
+  currentLowFrequencyField(command:GPUCommandContext):GiCurrentLightingFieldResources|null {
+    return this.ready&&!command.closed&&this.currentFieldCommand===command?this.currentFieldPublication:null;
+  }
+  currentLightingFieldResources(command:GPUCommandContext):GiCurrentLightingFieldResources|null{return this.currentLowFrequencyField(command);}
+  /** Actual ordinary field producer selected for this current command (or
+   * a certified settled republish). No conditional ray-budget change if
+   * only the shader/header exists. */
+  currentBrickProducerReady(command:GPUCommandContext):boolean{
+    return this.currentLowFrequencyField(command)!==null&&(this.worldUniformU32[3]!&64)!==0;
+  }
+
+  private revokeCurrentLightingField():void {this.currentFieldEpoch=(this.currentFieldEpoch+1)>>>0||1;this.currentFieldPublication=null;}
+  /** Refresh only the same-command lease/header. A stable skipped world tick
+   * consumes unchanged actual cells rather than falling back to full optical
+   * transport on three of every four settled frames. The caller has already
+   * resolved the actual scene/light dirty state. */
+  publishCurrentLightingField(command:GPUCommandContext,lease:number,input:Pick<GiSurfaceCacheStepInput,"sourceFogEnabled"|"sourceFogRevision"|"referenceCamera"|"sunDirection"|"sunIrradiance"|"sunEpoch"|"tanSunAngularRadius"|"frameIndex"|"hasActiveSceneMotion"|"hasDynamicOccluders"|"causticProduct">):void{
+    if(!this.hasCurrentLightingField||command.closed)return;
+    const enabled=captureSceneFieldCandidate();
+    if(!enabled){
+      this.currentFieldCommand=null;this.currentFieldPublication=null;
+      // The independent reference must not execute the new producer. Clear
+      // the real footer once on a profile transition; all WGSL field helpers
+      // then early-return without touching field rows.
+      if(this.currentFieldHeaderActive){
+        const prior=this.currentFieldHeaderActive;this.currentFieldHeaderActive=false;
+        command.clearBuffer(this.geometry,this.geometry.size-64,64);
+        command.onAborted.addOne(()=>{this.currentFieldHeaderActive=prior;});
+      }
+      return;
+    }
+    const fogKey=String(input.sourceFogEnabled)+"/"+String(input.sourceFogRevision)+"/"+String(input.tanSunAngularRadius);
+    if(this.currentFieldFogKey!==fogKey){this.currentFieldFogKey=fogKey;this.revokeCurrentLightingField();}
+    const words=new Uint32Array(16),values=new Float32Array(words.buffer);
+    words[0]=GI_CURRENT_LIGHTING_FIELD_MAGIC;words[1]=GI_SURFACE_CACHE_CAPACITY;words[2]=lease;words[3]=input.frameIndex;
+    values.set(input.referenceCamera,4);values.set(input.sunDirection,7);values.set(input.sunIrradiance,10);
+    words[13]=input.sunEpoch;words[14]=this.currentFieldEpoch;
+    words[15]=Number(input.sourceFogEnabled===false)|(Number(input.hasActiveSceneMotion===true||input.hasDynamicOccluders===true)<<1)|(this.hasWorldCausticField?4:0)|(this.hasWorldCausticField&&input.causticProduct?.hasSingularSource===true?8:0)|(encodeFloat16(input.tanSunAngularRadius??0)<<16);
+    const staged=command.allocateStagingSlice(words,4,65536);command.copyBufferToBuffer(staged.buffer,staged.offset,this.geometry,this.geometry.size-64,64);
+    const prior=this.currentFieldHeaderActive;this.currentFieldHeaderActive=true;
+    this.currentFieldCommand=command;this.currentFieldPublication={geometry:this.geometry,commandId:command.id,lease,frame:input.frameIndex};
+    command.onAborted.addOne(()=>{this.currentFieldHeaderActive=prior;if(this.currentFieldCommand===command){this.currentFieldCommand=null;this.currentFieldPublication=null;}});
+  }
   /** Clears the entire surface cache deterministically (design §3.2 "失效", Card C C1/C7):
    * zeroes keys, life, geometry (+ Plane-1 identity), material, indirect, local, sun, and decay
    * counters, and resets cursor / camera / epoch phase so same-pose revisit starts from bit-identical state. */
   invalidateFull(command: GPUCommandContext): void {
+    this.revokeCurrentLightingField();
     this.observe(command);
     command.clearBuffer(this.keys, 0, this.keys.size);
     command.clearBuffer(this.life, 0, this.life.size);
@@ -1449,10 +1678,22 @@ export class GiSurfaceCache extends GiGpuOwner {
    * geometry, materials, and direct sun/local light state (0-frame lightning extinction with 0 KEY_EMPTY sky leak). */
   /** Independent incident observations already have separate support from
    * legacy indirect history; invalidate exactly the contiguous sidecar plane. */
+  publishPhysicalChartEpoch(command:GPUCommandContext,epoch:number,frame:number):void{
+    if(!this.hasPhysicalChart||command.closed)return;this.observe(command);
+    if(this.physicalChartPublicationCommand!==command){
+      this.physicalChartPublicationCommand=command;
+      command.onAborted.addOne(()=>{if(this.physicalChartPublicationCommand===command)this.physicalChartPublicationCommand=null;});
+    }
+    const words=new Uint32Array([epoch,frame,1,0]);
+    const staged=command.allocateStagingSlice(words,4,65536);
+    command.copyBufferToBuffer(staged.buffer,staged.offset,this.geometry,GI_SURFACE_CACHE_CAPACITY*(GI_SURFACE_CACHE_PHYSICAL_CHART_BASE_WORDS+GI_SURFACE_CACHE_PHYSICAL_CHART_WORDS)*4,16);
+  }
   invalidateSourceIncident(command:GPUCommandContext):void{
+    this.revokeCurrentLightingField();
     this.observe(command);
     const offset=GI_SURFACE_CACHE_CAPACITY*(GI_SURFACE_CACHE_GEOMETRY_WORDS+GI_SURFACE_CACHE_IDENTITY_WORDS+1+GI_SURFACE_CACHE_SOURCE_WORDS)*4;
     command.clearBuffer(this.geometry,offset,GI_SURFACE_CACHE_CAPACITY*(GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS)*4);
+    if(this.hasPhysicalChart)command.clearBuffer(this.geometry,GI_SURFACE_CACHE_CAPACITY*GI_SURFACE_CACHE_PHYSICAL_CHART_BASE_WORDS*4,GI_SURFACE_CACHE_CAPACITY*GI_SURFACE_CACHE_PHYSICAL_CHART_WORDS*4);
     command.clearBuffer(this.counters,GI_SURFACE_CACHE_COUNTER_WORDS*4,(GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS-GI_SURFACE_CACHE_COUNTER_WORDS)*4);
   }
 
@@ -1587,6 +1828,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     input: GiSurfaceCacheStepInput,
     sharedPass?: GPUComputePassEncoder
   ): void {
+    this.lastDirectBirthReceipt=null;this.lastBroadWorldReceipt=null;this.lastWorldCausticReceipt=null;
     if(!this.hasDynamicLocalDemand(input.lightGrid)&&this.dynamicLocal!==null){const old=this.dynamicLocal;this.dynamicLocal=null;void old.retire();}
     const physical = input.physical !== null;
     const pipelines = this.coreByPhysical.get(physical);
@@ -1599,21 +1841,22 @@ export class GiSurfaceCache extends GiGpuOwner {
     const partial=input.query.hasMissingSubtrees;
     const queryProfile=`${withWpo}/${partial}`;
     const profileSuffix=withWpo||partial?`/${queryProfile}`:"";
+    const candidateRequested=captureSceneFieldCandidate();
     const wantsSplit=input.preferCwbvh8!==false&&!captureAmortizationOff("revert.m3-gi-cwbvh8");
     const wantsSunVsm=input.sunVsm!==undefined&&!captureAmortizationOff("revert.gi-cache-vsm")&&
       (this.device.limits?.maxStorageBuffersPerShaderStage??8)>=SUN_VSM_MIN_STORAGE_BUFFERS;
-    if((withWpo||partial)&&(!wantsSplit||!input.query.shadowInlineReady||
+    if(!candidateRequested&&(withWpo||partial)&&(!wantsSplit||!input.query.shadowInlineReady||
       (withWpo&&(!input.query.wpoAuxiliaryReady||input.query.windBindings(command)===undefined)))){
       sharedPass?.end();return;
     }
     if(wantsSplit&&input.query.shadowInlineReady&&(withWpo||partial)){
       if(!this.splitPipelinesByKey.has(`${physical}/${wantsSunVsm}`+profileSuffix)){
         this.ensureSplitVariant(physical,wantsSunVsm,PipelineCompilationPriority.Normal,withWpo,partial);
-        sharedPass?.end();return;
+        if(!candidateRequested){sharedPass?.end();return;}
       }
     }
     if(wantsSplit&&input.query.shadowInlineReady&&input.query.hasAlphaTestedGeometry&&!this.splitAlphaReplay.has(queryProfile)){
-      this.ensureSplitAlphaReplay(withWpo,partial);sharedPass?.end();return;
+      this.ensureSplitAlphaReplay(withWpo,partial);if(!candidateRequested){sharedPass?.end();return;}
     }
     this.observe(command);
     const wf = this.worldUniformF32;
@@ -1628,7 +1871,9 @@ export class GiSurfaceCache extends GiGpuOwner {
       ((revertEnergy ? 1 : 0) |
         (revertCwbvh8 ? 2 : 0) |
         (revertDynShading ? 4 : 0) |
-        (revertRooflineSplit ? 8 : 0)) >>> 0;
+        (revertRooflineSplit ? 8 : 0) |
+        (wantsSplit&&input.query.shadowInlineReady&&!revertEnergy ? 16 : 0) |
+        (input.sourceExact!==undefined ? 32 : 0)) >>> 0;
     wf[4] = input.sunIrradiance[0];
     wf[5] = input.sunIrradiance[1];
     wf[6] = input.sunIrradiance[2];
@@ -1648,6 +1893,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     wf[9] = input.referenceCamera[1];
     wf[10] = input.referenceCamera[2];
     this.worldUniformU32[11] = input.sunEpoch >>> 0;
+    wf[12] = input.tanSunAngularRadius??0;
     this.device.queue.writeBuffer(this.worldUniform, 0, this.worldUniformBuf);
     let dirtyCount = 0;
     if (this.pendingDirtyBoxes.length > 0) {
@@ -1704,17 +1950,27 @@ export class GiSurfaceCache extends GiGpuOwner {
     const stepBurstRemaining = this.stepBurstSteps;
     const activeStepBurst =
       stepBurstRemaining > 0 && !captureAmortizationOff("revert.gi-sharc-dual-window");
-    const runStepBurstLocal = activeStepBurst && stepBurstRemaining === 14; // f0 only
-    const runStepBurstBounce = !input.sourceExact && activeStepBurst && stepBurstRemaining >= 12; // f0, f1, f2 only
-    const stepBurstClearDebt = activeStepBurst && stepBurstRemaining === 12; // clear DIRTY_DEBT on f2
+    const runStepBurstLocal = !wantsSplit && activeStepBurst && stepBurstRemaining === 14; // f0 only
+    const runStepBurstBounce = !wantsSplit && !input.sourceExact && activeStepBurst && stepBurstRemaining >= 12; // f0, f1, f2 only
+    const stepBurstClearDebt = !wantsSplit && activeStepBurst && stepBurstRemaining === 12; // clear DIRTY_DEBT on f2
     if (this.stepBurstSteps > 0) {
       this.stepBurstSteps--;
     }
     const cwbvhActiveForSettle = !revertCwbvh8 && input.query.shadowInlineReady;
+    const fieldCandidateActive =
+      this.hasCurrentLightingField && captureSceneFieldCandidate();
     const rampEndSteps =
-      cwbvhActiveForSettle && !revertRooflineSplit ? 96 : GI_SURFACE_CACHE_RAMP_END_STEPS;
+      fieldCandidateActive
+        ? 28
+        : cwbvhActiveForSettle && !revertRooflineSplit
+          ? 96
+          : GI_SURFACE_CACHE_RAMP_END_STEPS;
     const coldWarmupSteps =
-      cwbvhActiveForSettle && !revertRooflineSplit ? 48 : GI_SURFACE_CACHE_RAMP_START_STEPS;
+      fieldCandidateActive
+        ? 24
+        : cwbvhActiveForSettle && !revertRooflineSplit
+          ? 48
+          : GI_SURFACE_CACHE_RAMP_START_STEPS;
     const sharcSteady =
       queueFix &&
       !captureAmortizationOff("gi.surface-cache-birth") &&
@@ -1740,14 +1996,17 @@ export class GiSurfaceCache extends GiGpuOwner {
       settledStillSteps < coldWarmupSteps &&
       this.dirtyBurstSteps === 0 &&
       dirtyCount === 0;
+    const sceneFieldBoot =
+      fieldCandidateActive &&
+      this.stepsSinceClear < 24;
     const updateBudget =
-      respCode === 1 || activeStepBurst || (revertRooflineSplit ? stationaryFull && !sharcSteady : initialColdWarmup)
+      respCode === 1 || activeStepBurst || sceneFieldBoot || (revertRooflineSplit ? stationaryFull && !sharcSteady : initialColdWarmup)
         ? GI_SURFACE_CACHE_U_CELLS_RESPONSE
         : dirtyCount > 0 || this.dirtyBurstSteps > 0
           ? dirtyBurstCap
           : sharcSteady
             ? steadyCap
-            : respCode === 2 || this.stepsSinceClear < 64 || this.teleportBurstSteps > 0
+            : respCode === 2 || this.stepsSinceClear < (fieldCandidateActive ? 28 : 64) || this.teleportBurstSteps > 0
               ? GI_SURFACE_CACHE_U_CELLS
               : GI_SURFACE_CACHE_U_CELLS_STEADY;
     const multiRay = !captureAmortizationOff("revert.gi-cache-multiray");
@@ -1763,7 +2022,25 @@ export class GiSurfaceCache extends GiGpuOwner {
       settledStillSteps >= coldWarmupSteps &&
       this.dirtyBurstSteps === 0 &&
       dirtyCount === 0;
-    const raysPerUpdate = multiRayStep
+    // A true ordinary field owner proposes one actual edge only after its
+    // own current source support is available. Cold main requests stay
+    // explicit debt, not a lower-rate or repeated legacy ordinary service.
+    const risk=input.broadUncertainRisk;
+    const gasActive=input.sourceFog?.enabled===true||input.sourceFogEnabled===true;
+    const mediumView=input.sourceMediumPhysical===undefined?input.physical:input.sourceMediumPhysical;
+    const mediumPhysical=mediumView!==null;
+    const broadKey=`${physical}/${mediumPhysical}`;
+    // Physical boundary and incident context normally share this exact
+    // environment publication. Never blend LUTs from distinct sources.
+    const mediumCompatible=!input.physical||!!mediumView&&mediumView.parameters===input.physical.parameters&&mediumView.luts===input.physical.luts;
+    const mediumSupported=mediumCompatible&&(!gasActive||input.sourceFog!==undefined&&input.sourceFog!==null&&mediumPhysical);
+    const broadWanted=this.hasCurrentLightingField&&mediumSupported&&input.worldSdf.qualifiedTraceReady(command,serial)&&
+      risk!==undefined&&risk.commandId===command.id&&risk.lease===serial&&risk.size>=16&&risk.size<=risk.buffer.size&&
+      risk.size<=(this.device.limits.maxStorageBufferBindingSize??0)&&captureSceneFieldCandidate();
+    // The ordinary brick producer owns its current SDF/risk/field contract.
+    // Its admission and sample budget do not depend on a cold exact tail.
+    const brickProducerReady=broadWanted&&this.broadWorldPrograms.has(broadKey)&&this.spatialIndexProgram!==null;
+    const raysPerUpdate = brickProducerReady ? 1 : multiRayStep
       ? smoothMotionBurst || cwbvhPostWarmupRamp
         ? 2
         : GI_SURFACE_CACHE_K_STILL
@@ -1805,15 +2082,21 @@ export class GiSurfaceCache extends GiGpuOwner {
       dirtyCount > 0 || this.dirtyBurstSteps > 0 || input.hasDynamicOccluders === true;
     const zeroLocalLights =
       input.hasZeroLocalLights === true && !captureAmortizationOff("revert.gi-sharc-dual-window");
-    const physicalService=wantsSplit&&input.query.shadowInlineReady&&
+    const physicalService=brickProducerReady||(wantsSplit&&input.query.shadowInlineReady&&
       ((wantsSunVsm&&this.splitPipelinesByKey.has(`${physical}/true`+profileSuffix))||
-       this.splitPipelinesByKey.has(`${physical}/false`+profileSuffix));
-    const serviceDebtMode=sharcSteady&&physicalService&&!dynamicSceneActive&&
-      !revertEnergy&&!input.query.hasMissingSubtrees&&updateBudget<=GI_SURFACE_CACHE_U_CELLS_RESPONSE/4&&
+       this.splitPipelinesByKey.has(`${physical}/false`+profileSuffix)));
+    // Actual service is a property of the current source/query, not of the
+    // camera being still or of the whole scene containing zero dynamic owners.
+    // Once the initial bootstrap has run, preserve real outstanding receiver
+    // debt in both motion and steady frames. Dirty/stale source cells retain
+    // their existing urgent tiers; an incomplete physical tuple cannot pay
+    // real debt. Legacy/partial source paths retain their own recovery route.
+    const serviceDebtMode=physicalService&&queueFix&&this.stepsSinceClear>=96&&
+      !revertEnergy&&!input.query.hasMissingSubtrees&&
       !captureAmortizationOff("revert.gi-cache-service-debt");
     const budgetWord = (updateBudget |
       (serviceDebtMode?GI_SURFACE_CACHE_SERVICE_DEBT_BIT:0) |
-      (physicalService?GI_SURFACE_CACHE_SERVICE_PHYSICAL_BIT:0) |
+      ((wantsSplit||candidateRequested)?GI_SURFACE_CACHE_SERVICE_PHYSICAL_BIT:0) |
       (captureAmortizationOff("revert.gi-cache-lit-priority") ? 0 : GI_SURFACE_CACHE_LIT_PRIORITY_BIT) |
       (queueFix ? GI_SURFACE_CACHE_QUEUE_FIX_BIT : 0) |
       (queueFix && settledStillSteps >= 64 ? GI_SURFACE_CACHE_CAMERA_STILL_BIT : 0) |
@@ -1954,7 +2237,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     const legacyPipes = legacyVsm ?? legacyBase;
     const legacyUsesVsm = legacyVsm !== undefined;
     const useCwbvh8Split = allowCwbvh8Split && splitPipes !== undefined;
-    if (!useCwbvh8Split) {
+    if (!wantsSplit) {
       if (sunVsm !== undefined && legacyVsm === undefined) {
         this.ensureLegacyVariant(physical, true, PipelineCompilationPriority.Normal);
       } else if (sunVsm === undefined && legacyBase === undefined) {
@@ -2009,12 +2292,58 @@ export class GiSurfaceCache extends GiGpuOwner {
       });
     const g3UpdateBase = makeG3Update(false);
     const g3UpdateLegacy = legacyUsesVsm ? makeG3Update(true) : g3UpdateBase;
-
+    if(this.hasCurrentLightingField&&captureSceneFieldCandidate())this.ensureSpatialIndexProgram();
+    let spatialIndexed=false;
+    if(broadWanted&&!this.broadWorldPrograms.has(broadKey))this.ensureBroadWorldProgram(physical,mediumPhysical);
+    const broadProgram=this.broadWorldPrograms.get(broadKey);
+    let broadGroup:GPUBindGroup|null=null;
+    if(brickProducerReady&&risk&&broadProgram&&this.spatialIndexProgram){
+      if(!input.sourceFog&&!this.broadWorldZeroFog){
+        // WebGPU buffers are initialized to zero. This is the actual disabled
+        // authored fog state; physical Air still uses its current LUTs.
+        this.broadWorldZeroFog=this.allocate("actual disabled broad gas uniform",FOG_UNIFORM_BYTES,GPUBufferUsage.UNIFORM);
+      }
+      broadGroup=this.bindGroups.create(this.device,{layout:broadProgram.layout,entries:[
+        {binding:1,resource:{buffer:this.updateQueue}},{binding:8,resource:{buffer:this.staging}},
+        {binding:9,resource:{buffer:this.frameControl,size:16}},{binding:12,resource:{buffer:lightUniform}},
+        {binding:13,resource:{buffer:lightRecords}},{binding:14,resource:{buffer:lightGridData}},
+        {binding:19,resource:{buffer:input.sourceFog?.parametersBuffer??this.broadWorldZeroFog!}},
+        ...(mediumView?[
+          {binding:20,resource:mediumView.luts.views.irradiance},{binding:21,resource:mediumView.luts.views.multiScattering},
+          ...(!physical?[{binding:24,resource:{buffer:mediumView.parameters}},{binding:25,resource:mediumView.luts.views.transmittance},{binding:26,resource:mediumView.luts.sampler}]:[]),
+        ]:[]),{binding:22,resource:{buffer:risk.buffer,size:risk.size}},{binding:23,resource:{buffer:this.splitSortedIndices}},
+      ]});
+      this.worldUniformU32[3]|=64;this.device.queue.writeBuffer(this.worldUniform,0,this.worldUniformBuf);
+    }
     // canSkipStaticStep owns the sole external 1-in-4 settled-frame clock.
     // A scheduled tick executes all maintenance; no second step-index gate.
     this.steps++;
-    this.stepsSinceClear++;
+    // Scheduled maintenance is not a completed current-source service.
+    // Count a real encoded transport apply, not a cold fallback/birth-only tick.
+    const paidStep=()=>{this.stepsSinceClear++;};
 
+    if(this.hasCurrentLightingField&&(captureSceneFieldCandidate()||this.currentFieldHeaderActive)){
+      if(sharedPass){sharedPass.end();sharedPass=undefined;}
+      this.publishCurrentLightingField(command,serial,input);
+    }
+    const sceneDemand=this.hasCurrentLightingField&&captureSceneFieldCandidate()?input.sceneSurfaceDemand:null;
+    if(sceneDemand){
+      if(!this.sceneDemandPipeline)this.ensureSceneDemandPipeline();
+      const program=this.sceneDemandPipeline;
+      const dispatchDemand=(samples:GPUBuffer,args:GPUBuffer,capacity:number)=>{
+        if(!program||capacity<=0||samples.size<capacity*96||args.size<16)return;
+        if(sharedPass){sharedPass.end();sharedPass=undefined;}
+        const group=this.bindGroups.create(this.device,{layout:program.layout,entries:[
+          {binding:0,resource:{buffer:samples,size:capacity*96}},{binding:1,resource:{buffer:args,size:16}},{binding:2,resource:{buffer:input.materials.geometrySourceHeightDemand(command)??this.emptyLightGridData}},
+        ]});
+        const demand=command.beginComputePass({label:"GI/World scene surface demand"},326);
+        demand.setPipeline(program.pipeline);demand.setBindGroup(0,this.emptyGroup);demand.setBindGroup(1,this.cacheGroup1);
+        demand.setBindGroup(2,this.emptyGroup);demand.setBindGroup(3,group);demand.dispatchWorkgroupsIndirect(args,0);demand.end();
+      };
+      dispatchDemand(sceneDemand.samples,sceneDemand.args,sceneDemand.capacity);
+      if(sceneDemand.dynamicSamples&&sceneDemand.dynamicArgs&&sceneDemand.dynamicCapacity)
+        dispatchDemand(sceneDemand.dynamicSamples,sceneDemand.dynamicArgs,sceneDemand.dynamicCapacity);
+    }
     // Pass 1 (Scope 326): resetQueues -> 128-WG active-bitset decay -> 1-WG in-place queue compaction + indirect args.
     // Ended strictly BEFORE any dispatchWorkgroupsIndirect(this.counters, ...) to satisfy WebGPU sync-scope validation.
     let pass = sharedPass ?? command.beginComputePass({ label: "GI/World" }, 326);
@@ -2039,30 +2368,97 @@ export class GiSurfaceCache extends GiGpuOwner {
     const birthHits=birthHeightContext
       ? (this.sourceHeightBirthHits??=this.allocate("source height birth hits",giSourceHeightHitBytes(GI_SURFACE_CACHE_N_BIRTH),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC))
       : this.birthHits;
+    let birthPrepared=false;
     if (birthBudget > 0) {
-      const priorBirthHits=this.lastBirthHitBuffer;
-      this.lastBirthHitBuffer=birthHits;
-      command.observeSubmission({submitted:()=>{},aborted:()=>{this.lastBirthHitBuffer=priorBirthHits;},failed:()=>{this.lastBirthHitBuffer=null;}});
-      const birthPass = command.beginComputePass({ label: "GI/World birth" }, 326);
-      birthPass.setPipeline(pipelines.birthRays);
-      birthPass.setBindGroup(0, this.emptyGroup);
-      birthPass.setBindGroup(1, this.cacheGroup1);
-      birthPass.setBindGroup(2, this.emptyGroup);
-      birthPass.setBindGroup(3, this.g3BirthRays);
-      birthPass.dispatchWorkgroupsIndirect(this.counters, 80);
-      birthPass.end();
-
-      this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, birthHits, birthCount,
-        undefined, "exact", this.counters, 16, 80, birthHeightContext,input.materials.coverageVirtual?input.feedback:undefined);
-      command.clearBuffer(this.birthMaterials, 0, birthCount * GI_SCENE_MATERIAL_BYTES);
-      input.materials.encode(command,birthHits,this.birthMaterials,false,
-        input.materials.virtual?input.feedback:undefined,birthCount,
-        undefined,this.counters,16,324,"GI",undefined,0,0,undefined,0,birthHeightContext);
+      const directBirth=this.encodeDirectBirth(command,input,birthCount,birthHits,birthHeightContext);
+      if(!directBirth&&!candidateRequested){
+        const birthPass = command.beginComputePass({ label: "GI/World birth" }, 326);
+        birthPass.setPipeline(pipelines.birthRays);
+        birthPass.setBindGroup(0, this.emptyGroup);
+        birthPass.setBindGroup(1, this.cacheGroup1);
+        birthPass.setBindGroup(2, this.emptyGroup);
+        birthPass.setBindGroup(3, this.g3BirthRays);
+        birthPass.dispatchWorkgroupsIndirect(this.counters, 80);
+        birthPass.end();
+        this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, birthHits, birthCount,
+          undefined, "exact", this.counters, 16, 80, birthHeightContext,input.materials.coverageVirtual?input.feedback:undefined);
+      }
+      // Cold candidate direct birth preserves existing live NEW source
+      // nominations. Decay admits them again; no whole-anonymous self-ray
+      // pass runs simply because the ordinary producer PSO is still cold.
+      birthPrepared=directBirth||!candidateRequested;
+      if(birthPrepared){
+        const priorBirthHits=this.lastBirthHitBuffer;
+        this.lastBirthHitBuffer=birthHits;
+        command.observeSubmission({submitted:()=>{},aborted:()=>{this.lastBirthHitBuffer=priorBirthHits;},failed:()=>{this.lastBirthHitBuffer=null;}});
+        command.clearBuffer(this.birthMaterials, 0, birthCount * GI_SCENE_MATERIAL_BYTES);
+        input.materials.encode(command,birthHits,this.birthMaterials,false,
+          input.materials.virtual?input.feedback:undefined,birthCount,
+          undefined,this.counters,16,324,"GI",undefined,0,0,undefined,0,birthHeightContext);
+      }
     }
+    // Actual retained source birth and ordinary field update are independent
+    // of the precise split shader/Alpha/secondary service admission.
+    if(candidateRequested){
+      if(birthPrepared){
+        const birthApply=command.beginComputePass({label:"GI/World current retained birth apply"},326);
+        const weatherRes=input.surfaceWeather??dummySurfaceWeather(this.device);
+        const g3BirthApply=this.bindGroups.create(this.device,{layout:pipelines.birthApply.getBindGroupLayout(3),entries:[
+          {binding:0,resource:{buffer:this.birthQueue}},
+          {binding:6,resource:{buffer:birthHits,...(birthHeightContext?{size:birthCount*GI_SCENE_HIT_BYTES}:{})}},
+          {binding:7,resource:{buffer:this.birthMaterials}},{binding:11,resource:{buffer:this.dynamicMaskBuffer}},
+          {binding:GI_SURFACE_WEATHER_UNIFORM_BINDING,resource:{buffer:weatherRes.uniform}},
+          {binding:GI_SURFACE_WEATHER_OCCLUSION_BINDING,resource:{buffer:weatherRes.occlusionPacked}},
+        ]});
+        birthApply.setPipeline(pipelines.birthApply);birthApply.setBindGroup(0,worldTraceGroup);
+        birthApply.setBindGroup(1,this.cacheGroup1BirthApply);birthApply.setBindGroup(2,this.emptyGroup);
+        birthApply.setBindGroup(3,g3BirthApply);birthApply.dispatchWorkgroupsIndirect(this.counters,80);birthApply.end();
+      }
+      if(birthPrepared&&broadGroup&&broadProgram){
+        // Birth/material application has finished. Join only its real ready
+        // retained lanes into the existing actual world update queue.
+        const join=command.beginComputePass({label:"GI/World material-ready birth join"},326);
+        join.setPipeline(broadProgram.joinBirth);join.setBindGroup(0,this.emptyGroup);
+        join.setBindGroup(1,this.cacheGroup1);join.setBindGroup(2,this.emptyGroup);
+        join.setBindGroup(3,this.g3Decay);join.dispatchWorkgroups(1);join.end();
+      }
+      if(this.spatialIndexProgram)spatialIndexed=this.encodeSpatialIndex(command);
+      // Only the current physical event and actual spatial index can guide
+      // this frame's ordinary world edge. Cold/over-budget/absent photon
+      // support simply leaves the exact same cosine estimator.
+      if(spatialIndexed&&broadGroup&&broadProgram)this.publishWorldCausticProduct(command,serial,input.causticProduct,input.sourcePrimaryBudget?.());
+      if(broadGroup&&broadProgram){
+        const ordinary=command.beginComputePass({label:"GI/World ordinary current source edges"},326);
+        ordinary.setPipeline(broadProgram.direct);ordinary.setBindGroup(0,worldTraceGroup);ordinary.setBindGroup(1,this.cacheGroup1);
+        ordinary.setBindGroup(2,envGroup);ordinary.setBindGroup(3,broadGroup);ordinary.dispatchWorkgroupsIndirect(this.counters,96);
+        ordinary.setPipeline(broadProgram.indirect);ordinary.dispatchWorkgroupsIndirect(this.counters,96);
+        ordinary.setPipeline(broadProgram.commit);ordinary.dispatchWorkgroupsIndirect(this.counters,96);ordinary.end();
+      }
+    }
+    const recordBroad=()=>{
+      this.lastBroadWorldReceipt=Object.freeze({commandId:command.id,count:updateBudget,counters:this.counters,actualUpdateCountOffset:27*4,
+        updateQueue:this.updateQueue,staging:this.staging,stagingStride:32,acceptedFlag:128,frame:input.frameIndex,
+        appendOffsetBytes:this.staging.size-GI_SURFACE_CACHE_U_CELLS_RESPONSE*176,appendStride:176,acceptedMaskOffsetBytes:28,routeMetadataOffsetBytes:44,
+        splitCounters:this.splitCounters,exactRayCountOffsetBytes:0});
+      command.onAborted.addOne(()=>{if(this.lastBroadWorldReceipt?.commandId===command.id)this.lastBroadWorldReceipt=null;});
+    };
+    const finishBroadWithoutTail=(exactEncoded=false)=>{
+      // A genuinely unsupported/cold tail must not erase finished ordinary
+      // source observations. Cold main owner keeps every selected debt.
+      this.worldUniformU32[3]=this.worldUniformU32[3]!|(broadGroup?128:256);
+      this.device.queue.writeBuffer(this.worldUniform,0,this.worldUniformBuf);
+      if(!exactEncoded)command.clearBuffer(this.splitCounters,0,4);
+      const apply=command.beginComputePass({label:broadGroup?"GI/World ordinary apply; exact tail pending":"GI/World unresolved source debt"},326);
+      apply.setPipeline(pipelines.apply);apply.setBindGroup(0,worldTraceGroup);apply.setBindGroup(1,this.cacheGroup1);
+      apply.setBindGroup(2,envGroup);apply.setBindGroup(3,g3UpdateBase);apply.dispatchWorkgroupsIndirect(this.counters,96);apply.end();
+      if(broadGroup){paidStep();recordBroad();}
+    };
+    if(candidateRequested&&!broadGroup){finishBroadWithoutTail();return;}
     const splitCwbvhG1 = useCwbvh8Split
       ? input.query.encodeInlineShadowGroup(command, splitPipes!.cwbvh8Layout)
       : null;
 
+    if(candidateRequested&&(!useCwbvh8Split||splitCwbvhG1===null)){finishBroadWithoutTail();return;}
     if(useCwbvh8Split&&splitCwbvhG1===null)return;
     if (useCwbvh8Split && splitCwbvhG1 !== null) {
       const alphaSource=input.query.hasAlphaTestedGeometry
@@ -2072,7 +2468,25 @@ export class GiSurfaceCache extends GiGpuOwner {
       const alphaPlan=alphaSource!==null&&replay!==undefined
         ?prepareGiInlineAlphaReplay(this.device,command,input.query,alphaSource,replay,
           {capacity:GI_SC_SPLIT_MAX_RAYS,counts:this.splitCounters,word:0}):null;
-      if(input.query.hasAlphaTestedGeometry&&alphaPlan===null)return;
+      if(input.query.hasAlphaTestedGeometry&&alphaPlan===null){if(candidateRequested)finishBroadWithoutTail();return;}
+      const sourcePrimary=(input.sourceExact||input.sourceChartObserve)&&input.sourcePrimaryEligible===true&&!input.materials.hasSourceHeight&&input.sourcePrimaryBudget?.()?.underPressure!==true?giSourcePrimaryReady(this.device,command,input.query,"world",captureSceneFieldCandidate()):null;
+      if(!sourcePrimary&&this.sourcePrimaryScratch){
+        this.deferRelease([this.sourcePrimaryScratch.rays,this.sourcePrimaryScratch.facts]);this.sourcePrimaryScratch=null;
+      }
+      if(sourcePrimary&&!this.sourcePrimaryScratch){
+        const layout=giCompactFactArenaLayout(GI_SC_SPLIT_MAX_RAYS,this.device.limits.minStorageBufferOffsetAlignment);
+        const rayBytes=GI_SC_SPLIT_MAX_RAYS*GI_SCENE_RAY_BYTES;const budget=input.sourcePrimaryBudget?.();
+        if(budget&&!budget.underPressure&&budget.currentBytes+rayBytes+layout.bytes<=budget.ceiling&&Math.max(rayBytes,layout.bytes)<=Math.min(this.device.limits.maxBufferSize,this.device.limits.maxStorageBufferBindingSize)){
+          const usage=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
+          const rays=this.allocate("GI/world canonical original rays",rayBytes,usage);const facts=this.allocate("GI/world canonical original facts",layout.bytes,usage);
+          this.device.queue.writeBuffer(facts,layout.footerOffset,new Uint32Array(giCompactFactArenaFooter(layout)));this.sourcePrimaryScratch={rays,facts};
+        }
+      }
+      const sourceScratch=this.sourcePrimaryScratch;
+      const sourcePrimaryCore=sourcePrimary&&sourceScratch?input.query.encodeInlineCore8ShadowGroup(command,sourcePrimary.core,{smoothNormals:false}):null;
+      const sourcePrimaryG0=sourcePrimary&&sourcePrimaryCore&&sourceScratch?this.bindGroups.create(this.device,{layout:sourcePrimary.g0,entries:[
+        {binding:0,resource:{buffer:this.splitRays}},{binding:1,resource:{buffer:this.splitSortedIndices}},{binding:2,resource:{buffer:this.splitCounters}},{binding:3,resource:{buffer:this.splitHits}},{binding:4,resource:{buffer:this.dynamicMaskBuffer}},{binding:5,resource:{buffer:this.worldUniform}},{binding:6,resource:{buffer:sourceScratch.facts}},...(sourcePrimary.currentField?[{binding:7,resource:{buffer:this.geometry}}]:[])
+      ]}):null;
       if(alphaPlan!==null)alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
       const g3SplitRaygen = this.bindGroups.create(this.device, {
         layout: splitUsesVsm ? layouts.splitGroup3RaygenVsm : layouts.splitGroup3Raygen,
@@ -2104,30 +2518,12 @@ export class GiSurfaceCache extends GiGpuOwner {
           { binding: 14, resource: { buffer: lightGridData } },
         ],
       });
-      // Card F1 + M3 event-driven discrete light-switch burst (0 steady-state/orbit/motion dispatches, 0 B extra VRAM):
-      // refreshes localIrr on 100% of active cells (f0) and propagates full-room multi-bounce waves across 100% of
-      // active cells (3 waves f0, 2 waves f1, 1 wave f2) before CWBVH-8 split refinement -> T_95% <= 2 frames.
-      if ((runStepBurstLocal || runStepBurstBounce) && burstPipes !== undefined) {
-        const burstPass = command.beginComputePass({ label: "GI/World step burst" }, 326);
-        burstPass.setBindGroup(0, worldTraceGroup);
-        burstPass.setBindGroup(1, this.cacheGroup1);
-        burstPass.setBindGroup(2, envGroup);
-        burstPass.setBindGroup(3, g3UpdateBase);
-        if (runStepBurstLocal && !zeroLocalLights) {
-          burstPass.setPipeline(burstPipes.stepBurstLocal);
-          burstPass.dispatchWorkgroups(STEP_BURST_GROUPS);
-        }
-        if (runStepBurstBounce) {
-          const bounceWaves = stepBurstRemaining === 14 ? 3 : stepBurstRemaining === 13 ? 2 : 1;
-          for (let bw = 0; bw < bounceWaves; bw++) {
-            burstPass.setPipeline(burstPipes.stepBurstBounceTrace);
-            burstPass.dispatchWorkgroups(STEP_BURST_GROUPS);
-            burstPass.setPipeline(burstPipes.stepBurstBounceCommit);
-            burstPass.dispatchWorkgroups(STEP_BURST_GROUPS);
-          }
-        }
-        burstPass.end();
-      }
+      // The exact split route owns both direct and recursive source updates.
+      // A discrete change already revokes affected products in decay and
+      // schedules actual stale/dirty cells before regular service. Never run
+      // legacy full-table SDF lighting here: it publishes a different
+      // visibility product, then repeats direct/bounce work in the split queue.
+      // The explicit legacy route below retains its own burst implementation.
       const resolvedShade=this.hasDynamicLocalDemand(input.lightGrid)?this.prepareResolvedSplitShade(physical):null;
       const dynamicLocalPlan=resolvedShade&&input.lightGrid?this.prepareDynamicLocal(command,{
         domain:"world",query:input.query,primary:this.splitRays,hits:this.splitHits,counts:this.splitCounters,
@@ -2141,7 +2537,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       const splitWaves = 1;
       for (let wave = 0; wave < splitWaves; wave++) {
         pass = command.beginComputePass({ label: wave === 0 ? "GI/World update" : "GI/World burst wave" }, 326);
-        if (wave === 0 && birthBudget > 0) {
+        if (!candidateRequested && wave === 0 && birthBudget > 0) {
           const weatherRes = input.surfaceWeather ?? dummySurfaceWeather(this.device);
           const g3BirthApply = this.bindGroups.create(this.device, {
             layout: pipelines.birthApply.getBindGroupLayout(3),
@@ -2187,7 +2583,13 @@ export class GiSurfaceCache extends GiGpuOwner {
         pass.setPipeline(splitPipes!.sortScatter);
         pass.dispatchWorkgroupsIndirect(this.splitIndirect, 0);
 
-        if(alphaPlan!==null)alphaPlan.encode(pass,this.splitG0Trace);
+        if(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch){
+          pass.end();
+          encodeGiSourcePrimary(command,input.query,sourcePrimary,this.splitRays,this.splitCounters,sourceScratch.rays,sourceScratch.facts,GI_SC_SPLIT_MAX_RAYS,this.splitIndirect);
+          pass=command.beginComputePass({label:"GI/World canonical exact follow-up"},326);
+          pass.setPipeline(sourcePrimary.follow);pass.setBindGroup(0,sourcePrimaryG0);pass.setBindGroup(1,sourcePrimaryCore);
+          pass.dispatchWorkgroupsIndirect(this.splitIndirect,0);
+        }else if(alphaPlan!==null)alphaPlan.encode(pass,this.splitG0Trace);
         else {
           pass.setPipeline(splitPipes!.cwbvh8Trace);
           pass.setBindGroup(0, this.splitG0Trace);
@@ -2195,29 +2597,48 @@ export class GiSurfaceCache extends GiGpuOwner {
           pass.dispatchWorkgroupsIndirect(this.splitIndirect, 0);
         }
 
-        if(input.sourceExact){
-          pass.end();
-          // A cold or unavailable exact source route must not publish the old approximate bounce.
-          if(!input.sourceExact({domain:"world",rays:this.splitRays,hits:this.splitHits,counts:this.splitCounters,dispatch:this.splitIndirect,capacity:GI_SC_SPLIT_MAX_RAYS})) continue;
-          pass=command.beginComputePass({label:"GI/World source resolve & apply"},326);
-        }
-        dynamicLocalPlan?.encode(pass);
-        pass.setPipeline(dynamicShadeG0&&resolvedShade?resolvedShade:splitPipes!.shade);
-        pass.setBindGroup(0,dynamicShadeG0??this.splitG0Shade);
-        pass.setBindGroup(1, this.cacheGroup1);
-        pass.setBindGroup(2, envGroup);
-        pass.setBindGroup(3, g3SplitShade);
-        pass.dispatchWorkgroupsIndirect(this.counters, 96);
+        const finishWorld=(target:GPUComputePassEncoder)=>{
+        dynamicLocalPlan?.encode(target);
+        target.setPipeline(dynamicShadeG0&&resolvedShade?resolvedShade:splitPipes!.shade);
+        target.setBindGroup(0,dynamicShadeG0??this.splitG0Shade);
+        target.setBindGroup(1, this.cacheGroup1);
+        target.setBindGroup(2, envGroup);
+        target.setBindGroup(3, g3SplitShade);
+        target.dispatchWorkgroupsIndirect(this.counters, 96);
 
-        pass.setPipeline(pipelines.apply);
-        pass.setBindGroup(0, worldTraceGroup);
-        pass.setBindGroup(1, this.cacheGroup1);
-        pass.setBindGroup(2, envGroup);
-        pass.setBindGroup(3, g3UpdateBase);
-        pass.dispatchWorkgroupsIndirect(this.counters, 96);
-        pass.end();
+        if(broadGroup&&broadProgram){
+          target.setPipeline(broadProgram.repair);target.setBindGroup(0,worldTraceGroup);target.setBindGroup(1,this.cacheGroup1);
+          target.setBindGroup(2,envGroup);target.setBindGroup(3,broadGroup);target.dispatchWorkgroupsIndirect(this.counters,96);
+        }
+        target.setPipeline(pipelines.apply);
+        target.setBindGroup(0, worldTraceGroup);
+        target.setBindGroup(1, this.cacheGroup1);
+        target.setBindGroup(2, envGroup);
+        target.setBindGroup(3, g3UpdateBase);
+        target.dispatchWorkgroupsIndirect(this.counters, 96);
+        target.end();paidStep();
+        if(broadGroup)recordBroad();
+        };
+        const chartObserve=input.sourceChartObserve&&sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?input.sourceChartObserve:undefined;
+        const sourceService=input.sourceExact??chartObserve;
+        if(sourceService){
+          pass.end();
+          if(this.hasPhysicalChart)command.clearBuffer(this.staging,GI_SURFACE_CACHE_U_CELLS_RESPONSE*48,GI_SURFACE_CACHE_U_CELLS_RESPONSE*32);
+          const exactDomain:GiSourceExactDomain={domain:"world",rays:this.splitRays,hits:this.splitHits,counts:this.splitCounters,dispatch:this.splitIndirect,capacity:GI_SC_SPLIT_MAX_RAYS,...(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?{primaryFacts:sourceScratch.facts,primaryRays:sourceScratch.rays,...(this.hasPhysicalChart&&input.physicalChartEpoch!==undefined?{physicalChart:{cellDirect:this.splitCellDirect,geometry:this.geometry,life:this.life,staging:this.staging,epoch:input.physicalChartEpoch,frame:input.frameIndex}}:{})}:{})};
+          const complete=(admitted:boolean)=>{
+            // Refusal of optional chart observation does NOT refuse ordinary
+            // current world radiance. The canonical first fact has already
+            // fed the same ordinary shade/apply, independently of the chart.
+            if(admitted||!input.sourceExact)finishWorld(command.beginComputePass({label:"GI/World source resolve & apply"},326));
+            else if(candidateRequested)finishBroadWithoutTail(true);
+          };
+          // Only screen primary sampling/trace may be scheduled in this gap;
+          // no radiance consumer can run before this exact output completion.
+          if(input.deferSourceExact?.(exactDomain,complete))continue;
+          complete(sourceService(exactDomain));
+        }else{finishWorld(pass);}
       }
-    } else if (!input.sourceExact && legacyPipes !== undefined) {
+    } else if (!candidateRequested && !wantsSplit && !input.sourceExact && legacyPipes !== undefined) {
       pass = command.beginComputePass({ label: "GI/World update" }, 326);
       if (birthBudget > 0) {
         const weatherRes = input.surfaceWeather ?? dummySurfaceWeather(this.device);
@@ -2240,6 +2661,10 @@ export class GiSurfaceCache extends GiGpuOwner {
         pass.dispatchWorkgroupsIndirect(this.counters, 80);
       }
 
+      if(this.spatialIndexProgram&&captureSceneFieldCandidate()){
+        pass.end();spatialIndexed=this.encodeSpatialIndex(command);
+        pass=command.beginComputePass({label:"GI/World current source update"},326);
+      }
       pass.setBindGroup(0, worldTraceGroup);
       pass.setBindGroup(1, this.cacheGroup1);
       pass.setBindGroup(2, envGroup);
@@ -2263,7 +2688,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       pass.setPipeline(pipelines.apply);
       pass.setBindGroup(3, g3UpdateBase);
       pass.dispatchWorkgroupsIndirect(this.counters, 96);
-      pass.end();
+      pass.end();paidStep();
     } else if (birthBudget > 0) {
       pass = command.beginComputePass({ label: "GI/World birth apply" }, 326);
       const weatherRes = input.surfaceWeather ?? dummySurfaceWeather(this.device);
@@ -2287,15 +2712,29 @@ export class GiSurfaceCache extends GiGpuOwner {
       pass.end();
     }
 
+    if(!spatialIndexed)this.encodeSpatialIndex(command);
     void generation;
   }
 
+  /** Same actual stable index can receive a current singular source even
+   * on a settled GI tick; no second world update or second photon trace. */
+  publishWorldCausticProduct(command:GPUCommandContext,lease:number,caustic:GiSurfaceCacheStepInput["causticProduct"],budget?:ReturnType<NonNullable<GiSurfaceCacheStepInput["sourcePrimaryBudget"]>>):void{
+    this.lastWorldCausticReceipt=null;
+    if(!this.hasWorldCausticField||!caustic||caustic.commandId!==command.id||caustic.leaseSerial!==lease||
+      !budget||budget.underPressure||!this.currentFieldPublication||this.currentFieldPublication.commandId!==command.id)return;
+    this.worldCausticDeposit??=new GiWorldCausticDeposit(this.device,GI_WORLD_CAUSTIC_SCRATCH_WORDS*4+16,this.accounting);
+    const receipt=this.worldCausticDeposit.encode(command,this.geometry,caustic,budget,this.material);
+    this.lastWorldCausticReceipt=receipt;
+    if(receipt)command.onAborted.addOne(()=>{if(this.lastWorldCausticReceipt===receipt)this.lastWorldCausticReceipt=null;});
+  }
   override async retire(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.physicalChartPublicationCommand=null;this.currentFieldCommand=null;this.currentFieldPublication=null;
     this.bindGroups.clear();
     // Destroy all VRAM resources immediately; in-flight background `createComputePipelineAsync`
     // jobs in `pendingJobs` check `this.stopped` and discard safely without touching buffers.
+    await this.worldCausticDeposit?.retire();
     await this.dynamicLocal?.retire();
     await this.exactTrace.retire();
     this.destroy();

@@ -29,6 +29,7 @@
  *     * Unbiased deterministic `historyAlpha` adaptation on `lightRevision` changes for lag-free
  *       moving lights.
  */
+import {NATIVE_DIRECT_SOURCE_PIXEL_WGSL,nativeDirectSourcePacketBytes} from "./native_direct_source.js";
 import { giMissingLeafFeedbackWgsl } from "../gi/gi_missing_leaf_feedback.js";
 import { giInlineShadowAlphaAppendWgsl, giInlineShadowAlphaReadWgsl } from "../gi/gi_inline_shadow_alpha.js";
 import {
@@ -137,6 +138,11 @@ export const MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL = 16;
 export const MEGALIGHTS_V2_DET_BYTES_PER_PIXEL = 10;
 
 export function megaLightsDetRadianceBufferBytes(pixels:number):number {return megaLightsRadianceBufferBytes(pixels)+Math.ceil(pixels/32)*4;}
+/** One actual selected Native-direct raster pixel per 4x4 phase. */
+export function megaLightsPrimaryDirectTailBytes(width:number,height:number):number{
+  return nativeDirectSourcePacketBytes(width,height);
+}
+
 export const MEGALIGHTS_V2_FLAGS = Object.freeze({
   cwbvhActive: 1 << 0,
   localVsmActive: 1 << 1,
@@ -901,6 +907,63 @@ fn ml_scale_pair(d:vec2u,s:vec2u)->u32 {return d.y|(s.y<<8u);}
 `;
 
 const ML_MATERIAL_VISIBILITY_WGSL = /* wgsl */ `
+// One actual incoming source observation before source-media extinction.
+// A streaming uniform reservoir for deterministic positive contributions has
+// full support, with exactly N compensation. Stochastic has one selected
+// source and independently pays its actual inverse selection PDF once.
+var<private> ml_visible_on:bool;
+var<private> ml_visible_observe:bool;
+var<private> ml_visible_invalid:bool;
+var<private> ml_visible_count:u32;
+var<private> ml_visible_rng:u32;
+var<private> ml_visible_distance:f32;
+var<private> ml_visible_selected_distance:f32;
+var<private> ml_visible_selected_direction:vec3f;
+var<private> ml_visible_e:vec3f;
+var<private> ml_visible_pixel:vec2u;
+var<private> ml_visible_visit:u32;
+fn ml_visible_hash(x:u32)->u32{
+ var v=x*747796405u+2891336453u;
+ let w=((v>>((v>>28u)+4u))^v)*277803737u;
+ return (w>>22u)^w;
+}
+fn ml_visible_init(pixel:vec2u,visit:u32){
+ ml_visible_pixel=pixel;ml_visible_visit=visit;
+ ml_visible_rng=ml_visible_hash(pixel.x^ml_visible_hash(pixel.y)^ml_visible_hash(visit));
+ ml_visible_count=0u;ml_visible_invalid=false;ml_visible_observe=false;
+}
+fn ml_visible_pick(n:u32)->bool{
+ if n==1u{return true;}
+ let reject=(0u-n)%n;var r=ml_visible_hash(ml_visible_rng+0x9e3779b9u);
+ loop {if r>=reject{break;}r=ml_visible_hash(r+0x9e3779b9u);}
+ ml_visible_rng=r;return r%n==0u;
+}
+fn ml_visible_prepare(distance:f32,observe:bool){
+ ml_visible_observe=observe;ml_visible_distance=distance;
+}
+fn ml_visible_accumulate(e:vec3f,d:vec3f){
+ if !ML_VISIBLE_ENABLED||!ml_visible_on||!ml_visible_observe{return;}
+ if !all(e>=vec3f(0))||!all(e<=vec3f(3.402823466e38)){ml_visible_invalid=true;return;}
+ if !any(e>vec3f(0)){return;}
+ if !(ml_visible_distance>=0.0&&ml_visible_distance<3.402823466e38)||!(dot(d,d)>0.99&&dot(d,d)<1.01){
+   ml_visible_invalid=true;return;
+ }
+ ml_visible_count++;
+ if ml_visible_pick(ml_visible_count){
+   ml_visible_e=e;ml_visible_selected_direction=d;ml_visible_selected_distance=ml_visible_distance;
+ }
+}
+fn ml_visible_packet(scale:f32)->vec4u{
+ if ml_visible_invalid{return vec4u(0);}
+ if ml_visible_count==0u{return vec4u(0u,0x80000000u,0u,0u);} // actual complete zero
+ let e=ml_visible_e*(scale*f32(ml_visible_count));
+ if !all(e>=vec3f(0))||!all(e<=vec3f(1046528.0)){return vec4u(0);}
+ let d=ml_visible_selected_direction;let n=d/(abs(d.x)+abs(d.y)+abs(d.z));
+ var oct=n.xy;
+ if n.z<0.0{oct=(vec2f(1.0)-abs(oct.yx))*select(vec2f(-1.0),vec2f(1.0),oct>=vec2f(0.0));}
+ return vec4u(deferred_pack_rgb9e5(e/16.0),bitcast<u32>(ml_visible_selected_distance)|0x80000000u,bitcast<vec2u>(oct));
+}
+
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
 // The same material micro-aperture as Native direct; geometry visibility is
 // consumed here exactly once, not multiplied again by temporal reconstruction.
@@ -1097,6 +1160,7 @@ fn ml_eval_brdf_standard_fast(
  ) {
   let inc_col=inc_col_in*ml_direct_visibility(normal,inc_dir);
   let nol = saturate(dot(normal, inc_dir));
+  ml_visible_accumulate(inc_col*nol,inc_dir);
   if (nol <= 0.0 || !any(inc_col > vec3f(0.0))) {
     return;
   }
@@ -1333,6 +1397,20 @@ fn ml_eval_rect_analytic_fast(
   if (eval_diff) {
     let f_diff = max(ltc_eval_rect_world(d_center, src.right_half, src.up_half, normal, view_dir, vec4f(1.0, 0.0, 0.0, 1.0), behind, true), 0.0);
     if (f_diff > 0.0) {
+      if ML_VISIBLE_ENABLED&&ml_visible_on{
+        let h0=ml_visible_hash(ml_visible_pixel.x^ml_visible_hash(ml_visible_pixel.y)^slot);
+        let h1=ml_visible_hash(h0+0x9e3779b9u);
+        let xi=fract(vec2f(f32(h0>>8u),f32(h1>>8u))*(1.0/16777216.0)+vec2f(.7548776662,.5698402910)*f32(ml_visible_visit&4095u));
+        let q=src.position+src.right_half*(2.0*xi.x-1.0)+src.up_half*(2.0*xi.y-1.0);
+        let delta=q-world_pos;let d2=dot(delta,delta);
+        if d2>1.0e-8{
+          let dist=sqrt(d2);let d=delta/dist;
+          let cosL=select(max(-dot(d,src.direction),0.0),abs(dot(d,src.direction)),two_sided);
+          let area=4.0*length(cross(src.right_half,src.up_half));
+          let e=authored_rect_le(&node,slot,src,-d)*(range_window*light_quadratic_smooth_factor(d2,src.quadratic_smooth)*area*cosL*max(dot(normal,d),0.0)/d2)*ml_direct_visibility(normal,d);
+          ml_visible_prepare(dist,true);ml_visible_accumulate(e,d);
+        }else{ml_visible_invalid=true;}
+      }
       let nov_r = clamp(dot(normal, view_dir), 0.001, 1.0);
       let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
       let diff_trans = select(vec3f(1.0),openpbr_dielectric_diffuse_trans(mat_f0, mat_f0, nov_r, roughness, false, revert_m1_openpbr,ml_base_f90),ml_base_f90>0.0);
@@ -1357,7 +1435,7 @@ fn ml_eval_rect_analytic_fast(
  * plus unshadowed RectAreaLight ONLY when `hasDetRect == true`).
  * M2 fixes: deleted O(N^2) per-pixel dedup and hoisted pixel closure load ONCE per pixel.
  */
-export function megaLightsV2DetDirectWgsl(localShadows: boolean, hasDetRect: boolean): string {
+export function megaLightsV2DetDirectWgsl(localShadows: boolean, hasDetRect: boolean,visibleIncident=false): string {
   const localVsmDecl = localShadows
     ? /* wgsl */ `
 @group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
@@ -1402,6 +1480,8 @@ ${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
 @group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> ml_det_out: array<atomic<u32>>;
 fn ml_write_det(pi:u32,np:u32,d:vec2u,s:vec2u,demand:bool){
+  // Sparse direct packets are cleared once before this dispatch, not by
+  // unrelated full-rate pixel addresses which can race the actual winner.
   atomicStore(&ml_det_out[2u*pi],d.x);atomicStore(&ml_det_out[2u*pi+1u],s.x);
   let ti=2u*np+(pi>>1u);let sh=(pi&1u)*16u;
   atomicAnd(&ml_det_out[ti],~(65535u<<sh));let scale=ml_scale_pair(d,s);if(scale!=0u){atomicOr(&ml_det_out[ti],scale<<sh);}
@@ -1418,6 +1498,8 @@ ${ML_LIGHT_HELPERS_WGSL}
 ${DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL}
 ${ML_PIXEL_CLOSURE_WGSL}
 ${ML_CLOSURE_WAVE_WGSL}
+const ML_VISIBLE_ENABLED:bool=${visibleIncident};
+${NATIVE_DIRECT_SOURCE_PIXEL_WGSL}
 ${ML_MATERIAL_VISIBILITY_WGSL}
 ${ML_EXTENDED_RADIANCE_WGSL}
 ${ML_EVAL_BRDF_DIRECT_WGSL}
@@ -1482,6 +1564,11 @@ fn main(
   var canopy_atten = 1.0;
   if extended { cl = ml_load_pixel_closure(rt2_y, normal, pixel_s1, base_eon); canopy_atten = cl.canopy_atten; }
 
+  let np=dims.x*dims.y;
+  let tile=pixel>>vec2u(2u);let compact=(ml_params.flags_frame.y&ML_FLAG_COMPACT_SORT)!=0u;
+  let visibleTail=2u*np+((np+1u)>>1u)+((np+31u)>>5u)+4u*native_direct_source_tile_index(tile,dims.x);
+  ml_visible_on=ML_VISIBLE_ENABLED&&!extended&&all(pixel==native_direct_source_pixel(tile,ml_params.flags_frame.x,compact))&&visibleTail+3u<arrayLength(&ml_det_out);
+  if ml_visible_on{ml_visible_init(pixel,ml_params.flags_frame.x>>4u);}
   var det_diff = vec3f(0.0);
   var det_spec = vec3f(0.0);
   let local_shadow_cnt = lighting_ranges.local_shadow_meta.y;
@@ -1553,7 +1640,7 @@ fn main(
           if (sh_val > 0.0) {
             ml_geometric_vis=vec3f(sh_val);
             if extended { ml_eval_brdf_direct(inc.direction, inc.color, inc.radius, cl, normal, view_dir, mat_diff, mat_f0, roughness, &det_diff, &det_spec); }
-            else { ml_eval_brdf_standard_fast(inc.direction, inc.color, inc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &det_diff, &det_spec); }
+            else { ml_visible_prepare(inc.distance,true);ml_eval_brdf_standard_fast(inc.direction, inc.color, inc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &det_diff, &det_spec); }
           }
         }
       }
@@ -1567,11 +1654,15 @@ fn main(
     dir_mask &= ~(1u << dslot);
     let dinc = get_directional_light_info(${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, dslot));
     if extended { ml_eval_brdf_direct(dinc.direction, dinc.color, dinc.radius, cl, normal, view_dir, mat_diff, mat_f0, roughness, &det_diff, &det_spec); }
-    else { ml_eval_brdf_standard_fast(dinc.direction, dinc.color, dinc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &det_diff, &det_spec); }
+    else { ml_visible_prepare(dinc.distance,true);ml_eval_brdf_standard_fast(dinc.direction, dinc.color, dinc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &det_diff, &det_spec); }
   }
 
   let det_scale = canopy_atten * max(settings.camera_position_exposure.w, 1.0e-6);
   ml_write_det(out_idx,dims.x*dims.y,ml_pack_radiance(det_diff*det_scale),ml_pack_radiance(det_spec*det_scale),stoch_demand);
+  if ml_visible_on&&abi_ok {
+    let v=ml_visible_packet(1.0);for(var j=0u;j<4u;j++){atomicStore(&ml_det_out[visibleTail+j],v[j]);}
+  }
+
 }
 `;
 }
@@ -2899,7 +2990,8 @@ export function megaLightsV2ShadeLitStochWgsl(
   compactSort = true,
   hasRectAreaLights = true,
   hasPunctualLights = true,
-  waveSpill = false
+  waveSpill = false,
+  visibleIncident=false
 ): string {
   const compactBindings = compactSort
     ? /* wgsl */ `
@@ -2990,7 +3082,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     } else {
       inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent,is_traced_rect);
     }
-    ml_eval_brdf_standard_fast(inc.direction, inc.color, inc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &ld, &ls);
+    ml_visible_prepare(inc.distance,true);ml_eval_brdf_standard_fast(inc.direction, inc.color, inc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &ld, &ls);
   } else {
     let cl = ml_load_pixel_closure(rt2_px.y, normal, pixel_s1, base_eon);
     canopy_atten = cl.canopy_atten;
@@ -3077,7 +3169,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       } else {
         inc = ml_authored_spot_info(${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot), world_pos, pixel,frame_idx,want_d,want_s,independent,is_traced_rect);
       }
-      ml_eval_brdf_standard_fast(inc.direction, inc.color, inc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &ld, &ls);
+      ml_visible_prepare(inc.distance,true);ml_eval_brdf_standard_fast(inc.direction, inc.color, inc.radius, normal, view_dir, mat_diff, mat_f0, roughness, base_eon, &ld, &ls);
     }
   } else {
     let cl = ml_load_pixel_closure(rt2_px.y, normal, pixel_s1, base_eon);
@@ -3229,7 +3321,7 @@ fn ml_eval_rect_mis_spec_fast(
   }
   let inc_col = (authored_rect_le(&node,slot,src,-ray_dir) * rw * light_quadratic_smooth_factor(ray_dist * ray_dist, src.quadratic_smooth)) / pdf_mis;
   var dummy_d = vec3f(0.0);
-  ml_eval_brdf_standard_fast(ray_dir, inc_col, 0.0, normal, view_dir, vec3f(0.0), mat_f0, roughness, 0.0, &dummy_d, spec_acc);
+  ml_visible_prepare(ray_dist,false);ml_eval_brdf_standard_fast(ray_dir, inc_col, 0.0, normal, view_dir, vec3f(0.0), mat_f0, roughness, 0.0, &dummy_d, spec_acc);
 }
 
 fn ml_eval_rect_mis_spec_full(
@@ -3375,7 +3467,7 @@ fn ml_eval_rect_area_brdf_fast(
   let inc_col = (authored_rect_le(&node,slot,src,-ray_dir) * rw * light_quadratic_smooth_factor(ray_dist * ray_dist, src.quadratic_smooth)) / pdf_area;
   var ld_tmp = vec3f(0.0);
   var ls_tmp = vec3f(0.0);
-  ml_eval_brdf_standard_fast(ray_dir, inc_col, 0.0, normal, view_dir, mat_diff, mat_f0, roughness, eon_rough, &ld_tmp, &ls_tmp);
+  ml_visible_prepare(ray_dist,want_d);ml_eval_brdf_standard_fast(ray_dir, inc_col, 0.0, normal, view_dir, mat_diff, mat_f0, roughness, eon_rough, &ld_tmp, &ls_tmp);
   if (want_d) {
     *diff_acc += ld_tmp;
   }
@@ -3487,6 +3579,8 @@ ${compactBindings}
 ${DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL}
 ${ML_PIXEL_CLOSURE_WGSL}
 ${ML_CLOSURE_WAVE_WGSL}
+const ML_VISIBLE_ENABLED:bool=${visibleIncident};
+${NATIVE_DIRECT_SOURCE_PIXEL_WGSL}
 ${ML_MATERIAL_VISIBILITY_WGSL}
 ${ML_EXTENDED_RADIANCE_WGSL}
 ${hasPunctualLights || hasRectAreaLights ? ML_EVAL_BRDF_DIRECT_WGSL : ""}
@@ -3532,12 +3626,19 @@ ${entryHeader}
   ${waveSpill ? "if !pixel_s1.valid { return; }" : ""}
   let independent = closure_slab1_independent_kind(pixel_s1) != 0u;
   let extended = independent || deferred_local_requires_extended_from_s1(rt2_px.y, pixel_s1);
+  let visibleCount=((dims.x+1u)>>1u)*${compactSort?"((dims.y+1u)>>1u)":"dims.y"};
+  let tile=pixel>>vec2u(2u);
+  let visibleIndex=visibleCount+native_direct_source_tile_index(tile,dims.x);
+  ml_visible_on=ML_VISIBLE_ENABLED&&!extended&&want_d&&!use_mis_spec&&all(pixel==native_direct_source_pixel(tile,frame_idx,${compactSort}))&&visibleIndex<arrayLength(&ml_ray_req);
+  if ml_visible_on{ml_visible_init(pixel,frame_idx>>4u);}
   var ld = vec3f(0.0);
   var ls = vec3f(0.0);
   var canopy_atten = 1.0;
 ${shadeBody}
 
   let st_scale = canopy_atten * max(settings.camera_position_exposure.w, 1.0e-6) * st_inv_pdf;
+  if ml_visible_on&&st_inv_pdf>0.0&&(req.y&ML_REQ_VIS_PENDING)==0u {ml_ray_req[visibleIndex]=ml_visible_packet(st_inv_pdf);}
+
   var st_packed_d=vec2u(0u);var st_packed_s=vec2u(0u);
   if(want_d){st_packed_d=ml_pack_radiance(ld*st_scale/max(mat_diff,vec3f(0.04)));}
   if(want_s){st_packed_s=ml_pack_radiance(ls*st_scale/max(mat_f0,vec3f(0.04)));}

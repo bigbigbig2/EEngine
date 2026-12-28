@@ -29,6 +29,12 @@ export type SceneFrameBindings = Readonly<{
   kind: "scene";
   /** Allocated only until actual first complete optical frame is committed. */
   startupOpticalReceipt?: StartupOpticalReceipt;
+  /** Exact first presentation remains the startup eligibility witness. Warm
+   * explicitly provisional products are evaluated by their actual quality. */
+  startupOpticalQualificationRequired?: boolean;
+  /** Actual nonempty strict GPU product already completed in this session;
+   * unrelated pending domains do not force ordinary current work to stay exact. */
+  startupOrdinaryOpticalDomains?:Readonly<{reflection:boolean;glass:boolean}>;
   /** The only `indirect-diffuse` producer (scheme S GI) of this View. */
   gi?: GiRendererFrame | null;
   /** Shared half-res previous-frame lit HDR + depth history consumed by GI & Reflections. */
@@ -106,6 +112,8 @@ export type SceneFrameBindings = Readonly<{
   /** Intentional renderer visibility policy, not the readiness of any VSM/query. */
   forwardVisibilityEnabled?: boolean;
   solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
+  causticWorldBudgetBytes?:()=>number;
+  unsupportedWorldCausticCasterCount?:number;
   refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
   refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;
   refractiveCasters?: readonly import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds[];
@@ -116,6 +124,7 @@ export type SceneFrameBindings = Readonly<{
   multiSlabRefractiveColsMask?: number;
   hasMultipleRefractives?: boolean;
   refractivePunctualLights?: readonly import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput[];
+  refractiveRectLights?:readonly import("../lighting/RefractiveCausticsPass.js").CausticRectLightInput[];
   transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;
   /** True when at least one active shadowed local light's range overlaps transparentCasterBounds. */
   localLightsOverlapTransparentCasters?: boolean;

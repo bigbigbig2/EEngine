@@ -393,6 +393,43 @@ export class GiWorldSdf {
   private lastLocalOverrideRevision = -1;
   private initialComposeDone = false;
   private coarseAndFarOnlyMode = false;
+  private qualifiedTraceCommand:GPUCommandContext|null=null;
+  private qualifiedTraceSerial=-1;
+  /** Current broad trace resources were encoded for this actual generation.
+   * Page-local Unknown still remains unknown; this is not whole-window/root
+   * coverage or a scene escape certificate. */
+  qualifiedTraceReady(command:GPUCommandContext,lease?:number):boolean{
+    return !command.closed&&this.qualifiedTraceCommand===command&&
+      (lease===undefined||lease===this.qualifiedTraceSerial)&&this.ready&&
+      !this.coarseAndFarOnlyMode&&this.localInstancesInitialized&&
+      !captureAmortizationOff("revert.gi-local-obb-sdf-f5");
+  }
+  /** A static cache update may be skipped while the actual distance-field
+   * source remains unchanged. Publication belongs to the current command,
+   * not to whether another owner happened to encode a compute pass. */
+  canRepublishSettledTrace(generation:GiSceneGeneration):boolean{
+    return this.ready&&!this.coarseAndFarOnlyMode&&this.localInstancesInitialized&&
+      !this.hasPendingWork(generation)&&!captureAmortizationOff("revert.gi-local-obb-sdf-f5");
+  }
+  republishSettledTrace(command:GPUCommandContext,generation:GiSceneGeneration):boolean{
+    if(!this.canRepublishSettledTrace(generation))return false;
+    this.publishQualifiedTrace(command,generation.serial);
+    return this.qualifiedTraceReady(command,generation.serial);
+  }
+  get broadQualificationReceipt(){
+    return {commandId:this.qualifiedTraceCommand?.id??null,lease:this.qualifiedTraceSerial,
+      ready:this.ready,coarseOnly:this.coarseAndFarOnlyMode,localReady:this.localInstancesInitialized,
+      directoryGeneration:this.directoryGeneration,pendingPatches:this.pendingTableResets.length,
+      backlog:this.pendingBacklog,tilesComposed:this.tilesComposed,hasFineWindow:this.previousOrigin[0]!==null};
+  }
+  private publishQualifiedTrace(command:GPUCommandContext,serial:number):void{
+    if(command.closed||!this.ready||this.directoryGeneration!==serial||
+      this.coarseAndFarOnlyMode||!this.localInstancesInitialized||
+      this.pendingTableResets.length!==0||captureAmortizationOff("revert.gi-local-obb-sdf-f5"))return;
+    this.qualifiedTraceCommand=command;this.qualifiedTraceSerial=serial;
+    const invalidate=()=>{if(this.qualifiedTraceCommand===command)this.qualifiedTraceCommand=null;};
+    command.observeSubmission({submitted:fence=>{void fence.catch(invalidate);},aborted:invalidate,failed:invalidate});
+  }
   private farTilesComposed = 0;
   private farWindowActive = false;
   private diagnosticResetPending = false;
@@ -588,6 +625,7 @@ export class GiWorldSdf {
    * front of `backlog` for priority re-composition without clearing unaffected tiles.
    */
   invalidateBoxes(boxes: readonly GiDirtyBox[]): number {
+    this.qualifiedTraceCommand=null;
     if (this.stopped || boxes.length === 0) return 0;
     const priority: GiWorldSdfRequest[] = [];
     const seen = new Set<string>();
@@ -715,7 +753,14 @@ export class GiWorldSdf {
     hasDynamicInstances = false,
     options?: { readonly localGeometryOnly?: boolean; readonly coarseAndFarOnly?: boolean }): void {
     if (this.stopped) return;
-    this.coarseAndFarOnlyMode = options?.coarseAndFarOnly === true;
+    this.qualifiedTraceCommand=null;
+    const coarseOnly=options?.coarseAndFarOnly===true;
+    // Re-enabling the actual near distance source after a coarse-only
+    // reference is a real cold fine-window birth, never a steady 64-tile
+    // scroll. Preserve existing coarse/far pages; only the missing fine
+    // source enters the existing cold compose budget.
+    if(this.coarseAndFarOnlyMode&&!coarseOnly&&this.previousOrigin[0]===null)this.initialComposeDone=false;
+    this.coarseAndFarOnlyMode = coarseOnly;
     this.latestObservedSerial = Math.max(this.latestObservedSerial, generation.serial);
     if (this.diagnosticResetPending) {
       this.diagnosticResetPending = false;
@@ -964,6 +1009,7 @@ export class GiWorldSdf {
         patchBatch !== null);
     if (!hasCompose && patchBatch === null && !needsLocalRefresh) {
       if (this.tilesComposed > 0) this.initialComposeDone = true;
+      this.publishQualifiedTrace(command,generation.serial);
       return;
     }
 
@@ -1037,13 +1083,15 @@ export class GiWorldSdf {
     if (!hasCompose) {
       if (ownPass) pass.end();
       if (this.tilesComposed > 0) this.initialComposeDone = true;
+      this.publishQualifiedTrace(command,generation.serial);
       command.observeSubmission({
         submitted: () => {},
         aborted: () => {
           if (this.stopped) return;
+          if(needsLocalRefresh)this.localInstancesInitialized=false;
           if (patchBatch !== null) this.pendingTableResets.unshift(...patchBatch);
         },
-        failed: () => {},
+        failed: () => {if(needsLocalRefresh)this.localInstancesInitialized=false;},
       });
       return;
     }
@@ -1129,12 +1177,14 @@ export class GiWorldSdf {
       this.farWindowActive = true;
       this.writeWindowUniform();
     }
+    this.publishQualifiedTrace(command,generation.serial);
     command.observeSubmission({
       submitted: () => {},
       aborted: () => {
         if (this.stopped) {
           return;
         }
+        if(needsLocalRefresh)this.localInstancesInitialized=false;
         for (const request of batch) {
           const slot = giWorldSdfRingSlot(request.coord, LEVEL_DIMS[request.level]);
           this.setLocalMirrorEntry(request.level, slot, GI_WORLD_SDF_PAGE_UNKNOWN);
@@ -1150,7 +1200,7 @@ export class GiWorldSdf {
           this.writeWindowUniform();
         }
       },
-      failed: () => {},
+      failed: () => {if(needsLocalRefresh)this.localInstancesInitialized=false;},
     });
   }
 

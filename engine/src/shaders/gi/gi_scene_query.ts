@@ -8,6 +8,74 @@ export const GI_SCENE_QUERY_WORKGROUP = 64;
 export const GI_SCENE_QUERY_UNCACHED_WORKGROUP = 64;
 export const GI_SCENE_RAY_BYTES = 48;
 export const GI_SCENE_HIT_BYTES = 192;
+/** Exact query result, without any decoded surface attributes. */
+export const GI_SCENE_HIT_FACT_BYTES=80;
+export const GI_SCENE_HIT_GEOMETRIC_BYTES=16;
+export function giCompactFactArenaLayout(capacity:number,alignment:number){
+  if(!Number.isSafeInteger(capacity)||capacity<1||!Number.isSafeInteger(alignment)||alignment<4||alignment%4!==0)throw new RangeError("Invalid compact fact arena dimensions");
+  const factBytes=capacity*GI_SCENE_HIT_FACT_BYTES;
+  const geometricOffset=Math.ceil(factBytes/alignment)*alignment;
+  const geometricBytes=capacity*GI_SCENE_HIT_GEOMETRIC_BYTES;
+  const footerOffset=geometricOffset+geometricBytes;
+  const bytes=footerOffset+16;
+  if(!Number.isSafeInteger(bytes)||bytes/4>0xffffffff)throw new RangeError("Compact fact arena exceeds u32 address domain");
+  return Object.freeze({capacity,factBytes,geometricOffset,geometricBytes,footerOffset,bytes,geometricBaseWords:geometricOffset/4});
+}
+export const GI_COMPACT_FACT_ARENA_MAGIC=0x47494641;
+export function giCompactFactArenaFooter(layout:ReturnType<typeof giCompactFactArenaLayout>):Uint32Array{return Uint32Array.of(layout.capacity,layout.geometricBaseWords,GI_COMPACT_FACT_ARENA_MAGIC,0);}/** Caller declares one actual storage array<u32> covering the whole capacity
+ * arena and passes its real capacity, not a transient batch/dispatch count. */
+export function giCompactFactArenaWgsl(bufferName:string,writable=false):string {
+  if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(bufferName))throw new RangeError("Invalid compact fact arena name");
+  return /* wgsl */ `
+fn gi_compact_fact_vec(at:u32)->vec4u{return vec4u(${bufferName}[at],${bufferName}[at+1u],${bufferName}[at+2u],${bufferName}[at+3u]);}
+fn gi_compact_hit_capacity()->u32{
+  let n=arrayLength(&${bufferName});if n<28u{return 0u;}
+  let footer=gi_compact_fact_vec(n-4u);let cap=footer.x;
+  if footer.z!=${GI_COMPACT_FACT_ARENA_MAGIC}u||cap==0u||cap>(n-4u)/24u||footer.y<cap*20u||footer.y!=n-4u-cap*4u{return 0u;}
+  return cap;
+}
+fn gi_compact_fact_valid(index:u32,capacity:u32)->bool{return index<capacity&&capacity==gi_compact_hit_capacity();}
+fn gi_compact_fact_load(index:u32,capacity:u32)->GiSceneHitFact{
+  var f:GiSceneHitFact;if !gi_compact_fact_valid(index,capacity){f.identity.x=2u;return f;}
+  let at=index*20u;
+  return GiSceneHitFact(gi_compact_fact_vec(at),gi_compact_fact_vec(at+4u),bitcast<vec4f>(gi_compact_fact_vec(at+8u)),bitcast<vec4f>(gi_compact_fact_vec(at+12u)),gi_compact_fact_vec(at+16u));
+}
+fn gi_compact_geometric_load(index:u32,capacity:u32)->vec4f{
+  if !gi_compact_fact_valid(index,capacity){return vec4f(0.0);}
+  return bitcast<vec4f>(gi_compact_fact_vec(arrayLength(&${bufferName})-4u-capacity*4u+index*4u));
+}
+struct GiCompactShadeHit {
+  identity: vec4u,
+  geometry: vec4u,
+  surface: vec4f,
+  uvUnknown: vec4f,
+  work: vec4u,
+  geometric: vec4f,
+}
+fn gi_compact_shade_hit_load(index:u32,capacity:u32)->GiCompactShadeHit{
+  let f=gi_compact_fact_load(index,capacity);
+  return GiCompactShadeHit(f.identity,f.geometry,f.surface,f.uvUnknown,f.work,gi_compact_geometric_load(index,capacity));
+}
+fn gi_compact_shade_to_full(c:GiCompactShadeHit,ray:GiSceneRay)->GiSceneHit{
+  var h=gi_hit_fact_full(GiSceneHitFact(c.identity,c.geometry,c.surface,c.uvUnknown,c.work));
+  h.attributes.geometric=c.geometric;
+  h.attributes.normal.w=-ray.directionFar.x;h.attributes.uv1Center.z=-ray.directionFar.y;h.attributes.uv1Center.w=-ray.directionFar.z;
+  return h;
+}
+fn gi_compact_hit_load(index:u32,capacity:u32,ray:GiSceneRay)->GiSceneHit{
+  return gi_compact_shade_to_full(gi_compact_shade_hit_load(index,capacity),ray);
+}
+${writable?`fn gi_compact_fact_put(at:u32,v:vec4u){${bufferName}[at]=v.x;${bufferName}[at+1u]=v.y;${bufferName}[at+2u]=v.z;${bufferName}[at+3u]=v.w;}
+fn gi_compact_fact_store(index:u32,capacity:u32,h:GiSceneHit){
+  if !gi_compact_fact_valid(index,capacity){return;}
+  let f=gi_hit_to_fact(h);let at=index*20u;
+  gi_compact_fact_put(at,f.identity);gi_compact_fact_put(at+4u,f.geometry);gi_compact_fact_put(at+8u,bitcast<vec4u>(f.surface));gi_compact_fact_put(at+12u,bitcast<vec4u>(f.uvUnknown));gi_compact_fact_put(at+16u,f.work);
+  gi_compact_fact_put(arrayLength(&${bufferName})-4u-capacity*4u+index*4u,bitcast<vec4u>(h.attributes.geometric));
+}
+fn gi_compact_geometric_clear(index:u32,capacity:u32){if gi_compact_fact_valid(index,capacity){gi_compact_fact_put(arrayLength(&${bufferName})-4u-capacity*4u+index*4u,vec4u(0u));}}
+`:""}
+`;
+}
 /** Private true-ray context in previously unused GiSceneHit attribute lanes.
  * The packed record is unchanged (192 B). Read only when geometric.w != 0. */
 export const GI_SCENE_HIT_RAY_CONTEXT_WORDS = Object.freeze({
@@ -38,7 +106,7 @@ fn gi_top_key_less(a: vec3u, b: vec3u) -> bool {
 }
 
 // Pre-resolves each active instance's (product_table_slot, generation, geometry_record_index)
-// into vec4u(cwbvhRootNode, assetKeyW, distIndexBase, distPageBase) ONCE during TLAS build so
+// into vec4u(cwbvhRootNode, tlasLeaf, distIndexBase, distPageBase) ONCE during TLAS build so
 // hot ray-traversal kernels read O(1) with ZERO binary search and ZERO gi_assets binding!
 // Sentinel: .x == 0xffffffffu -> GI_QUERY_MISSING; .x == 0xfffffffeu -> valid empty asset.
 fn gi_top_resolve_instance_root(index: u32) -> vec4u {
@@ -61,7 +129,7 @@ fn gi_top_resolve_instance_root(index: u32) -> vec4u {
     let found = gi_assets[1u + first * 2u];
     if (all(found.xyz == key)) {
       let r = gi_assets[2u + first * 2u];
-      return vec4u(select(r.x, 0xfffffffeu, r.x == 0xffffffffu), found.w, r.y, r.z);
+      return vec4u(select(r.x, 0xfffffffeu, r.x == 0xffffffffu), 0u, r.y, r.z);
     }
   }
   return vec4u(0xffffffffu);
@@ -125,14 +193,11 @@ ${GI_TOP_LEAF_WGSL}
 fn gi_build_top(@builtin(local_invocation_id) id: vec3u) {
   let leafCount = gi_limits.w;
   if gi_limits.x > leafCount { return; }
-  // Pass 1: resolve per-instance CWBVH-8 root once and reduce tight world AABB across bounded active leaves.
+  // Pass 1: reduce tight world AABB across bounded active leaves.
   var lmin = vec3f(1.0e30);
   var lmax = vec3f(-1.0e30);
   for (var index = id.x; index < leafCount; index += 128u) {
     let leaf = gi_top_leaf(index);
-    if (index < gi_limits.x) {
-      gi_instance_cwbvh[index] = select(vec4u(0xffffffffu), gi_top_resolve_instance_root(index), leaf.occupied != 0u);
-    }
     if (leaf.occupied != 0u && leaf.low.x > -1.0e20 && leaf.high.x < 1.0e20) {
       lmin = min(lmin, leaf.low);
       lmax = max(lmax, leaf.high);
@@ -185,7 +250,15 @@ fn gi_build_top(@builtin(local_invocation_id) id: vec3u) {
     }
   }
   for (var index = id.x; index < leafCount; index += 128u) {
-    gi_top[leafCount + index] = gi_top_leaf(gi_order[index].y);
+    let ordinal=gi_order[index].y;
+    let leaf=gi_top_leaf(ordinal);
+    let address=leafCount+index;
+    if ordinal<gi_limits.x {
+      var roots=select(vec4u(0xffffffffu),gi_top_resolve_instance_root(ordinal),leaf.occupied!=0u);
+      roots.y=address;
+      gi_instance_cwbvh[ordinal]=roots;
+    }
+    gi_top[address]=leaf;
   }
   storageBarrier();
   for (var first = leafCount / 2u; first > 0u; first /= 2u) {
@@ -396,7 +469,9 @@ fn gi_lbvh_write_leaves(@builtin(global_invocation_id) gid: vec3u) {
     let isAlpha = (instFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
     leaf.occupied = select(select(1u, 2u, isAlpha), 4u, isTrans) |
       select(0u, 8u, (instFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u);
-    gi_instance_cwbvh[index] = gi_top_resolve_instance_root(index);
+    var roots=gi_top_resolve_instance_root(index);
+    roots.y=leafCount+gid.x;
+    gi_instance_cwbvh[index]=roots;
     if (gi_transform[index].shardGenerationMaskFlags[3] & 0x80000000u) != 0u ||
       gi_transform[index].shardGenerationMaskFlags[2] == 0u {
       leaf.low = vec3f(-3.0e30);
@@ -523,13 +598,29 @@ export const GI_SCENE_RAY_WGSL = /* wgsl */ `
 // rules.y low4 original flags + bit4 spawn; high27 absolute prior source
 // directory row address. rules.w original row/local packed identity.
 // Unlike Alpha continuation this is not a lexicographic same-t floor.
+// In this private solid-spawn profile, rules.x bit3 is an ordering hint
+// only; lower3 remain the actual SDF prefix-step count. MASK clears it.
 const GI_RAY_SURFACE_SPAWN_BIT:u32=16u;
+const GI_RAY_OWNED_INTERIOR_BIT:u32=8u;
 struct GiSceneRay {
   originNear: vec4f,
   directionFar: vec4f,
   rules: vec4u,
 }
 
+struct GiSceneHitFact {
+  identity:vec4u,
+  geometry:vec4u,
+  surface:vec4f,
+  uvUnknown:vec4f,
+  work:vec4u,
+}
+fn gi_hit_fact_full(f:GiSceneHitFact)->GiSceneHit {
+  var hit:GiSceneHit;
+  hit.identity=f.identity;hit.geometry=f.geometry;hit.surface=f.surface;hit.uvUnknown=f.uvUnknown;hit.work=f.work;
+  return hit;
+}
+fn gi_hit_to_fact(h:GiSceneHit)->GiSceneHitFact{return GiSceneHitFact(h.identity,h.geometry,h.surface,h.uvUnknown,h.work);}
 struct GiSceneHit {
   identity: vec4u,
   geometry: vec4u,

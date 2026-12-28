@@ -41,11 +41,14 @@ export interface NativeMaterialPublicationSource {
     temporal?: AppearanceRenderDescriptor;
     receiver?: AppearanceRenderDescriptor;
     receiverCompose?: AppearanceRenderDescriptor;
+    refractiveClosure?: AppearanceRenderDescriptor;
     materialEntries: readonly GPUBindGroupEntry[];
     unlit: boolean;
   }>;
   /** True only for transparent material slots deferred during a fast opaque bootstrap frame. */
   readonly skipBootstrapTransparent?: boolean;
+  /** Actual frozen bulk optics + qualified surface kind (0 invalid, 6/7 valid), eight f32. */
+  readonly rasterOpticalSource?:Float32Array;
   /** Card H2 Pillar 4 / Card I/M6: generic transparent Beer-Lambert + Fresnel + transmission optical parameters (0 B when opaque). */
   readonly shadowOptics?: Readonly<{
     readonly sigmaA: readonly [number, number, number];
@@ -73,6 +76,8 @@ export interface NativeMaterialPublicationSource {
     /** Authored independent positive glossy source needs actual directional evaluation. */
     readonly independentTransport?:"point"|"texturedPoint"|"heightPoint"|"heightTexturePoint"|"footprint";
     readonly authoredDeltaGlass?: boolean;
+    /** Current simple-solid closure, f32 exact roughness; material tint is existing RGB8. */
+    readonly causticSolidRoughness?:number;
   }>;
   readonly parameters?: Readonly<Record<string, readonly number[]>>;
   readonly inputs?: Float32Array<ArrayBuffer>;
@@ -184,6 +189,10 @@ export function packNativeLightingRecord(
   }
   const surf = source.surfaceSummary;
   if (surf) {
+    if(opt&&surf.causticSolidRoughness!==undefined&&Number.isFinite(surf.causticSolidRoughness)&&surf.causticSolidRoughness>=0&&surf.causticSolidRoughness<=1){
+      optF32[base+5]=Math.fround(surf.causticSolidRoughness);
+      optU32[base+5]=(optU32[base+5]!|0x80000000)>>>0;
+    }
     if(!opt&&surf.independentTransport)optU32[base+5]=surf.independentTransport==="point"?NATIVE_INDEPENDENT_SOURCE_POINT:surf.independentTransport==="texturedPoint"?NATIVE_INDEPENDENT_SOURCE_TEXTURE_POINT:surf.independentTransport==="heightPoint"?NATIVE_INDEPENDENT_SOURCE_HEIGHT_POINT:surf.independentTransport==="heightTexturePoint"?NATIVE_INDEPENDENT_SOURCE_HEIGHT_TEXTURE_POINT:NATIVE_INDEPENDENT_SOURCE_FOOTPRINT;
     else if(!opt&&surf.fractionalTransport)optU32[base+5]=surf.fractionalTransport==="point"?NATIVE_F90_SOURCE_POINT:surf.fractionalTransport==="texturedPoint"?NATIVE_F90_SOURCE_TEXTURE_POINT:NATIVE_F90_SOURCE_FOOTPRINT;
     optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], surf.alpha ?? 1);
@@ -277,6 +286,7 @@ export interface NativeTransparentRoute {
   readonly temporal?: AppearanceRenderDescriptor;
   readonly receiver?: AppearanceRenderDescriptor;
   readonly receiverCompose?: AppearanceRenderDescriptor;
+  readonly refractiveClosure?:AppearanceRenderDescriptor;
 }
 
 /** Pins immutable constants/programs while an already encoded query finishes.
@@ -332,6 +342,7 @@ export class GpuNativeMaterialPublication {
    * publish an exact absorption-only row through an ordered frame command;
    * appearance/evaluator constants and programs remain immutable. */
   readonly shadowOpticsBuffer: GPUBuffer | null;
+  readonly rasterOpticalSourceBuffer:GPUBuffer|null;
   private readonly authoredRayProfileBuffer:GPUBuffer|null;
   readonly hasTransparentShadowOptics: boolean;
   readonly materialSlotCount: number;
@@ -345,6 +356,7 @@ export class GpuNativeMaterialPublication {
   private readonly renderLeases: AppearanceRenderLease[] = [];
   private readonly renderRouteIndices: number[] = [];
   private readonly receiverRouteIndices: Array<readonly [number,number]> = [];
+  private readonly refractiveClosureRouteIndices:number[]=[];
   private readonly descriptors: AppearanceProgramDescriptor[] = [];
   private readonly primaryLeaseIndices: number[] = [];
   private stopListening: (() => void) | null = null;
@@ -691,12 +703,14 @@ export class GpuNativeMaterialPublication {
     }
     const authoredProfiles=packAuthoredMaterialProfiles(sources);
     if(authoredProfiles.byteLength>maximum)throw new RangeError("Authored ray material profile exceeds negotiated limits");
+    const rasterOpticalBytes=sources.some(s=>s.rasterOpticalSource!==undefined)?directoryCount*32:0;
+    if(rasterOpticalBytes>maximum)throw new RangeError("Native raster optical source table exceeds negotiated limits");
     this.physicalBytes =
       NATIVE_PUBLICATION_HEADER_WORDS * 4 +
       constantBytes +
       directoryBytes +
       (sources.some((source) => source.forward) ? 2 : 1) * rasterDirectoryBytes +
-      rasterConstantBytes+authoredProfiles.byteLength;
+      rasterConstantBytes+authoredProfiles.byteLength+rasterOpticalBytes;
     this.materialSlotCount = directoryCount;
     const buffers: GPUBuffer[] = [];
     const descriptorPrograms = new Map<AppearanceProgramDescriptor, number>();
@@ -724,6 +738,7 @@ export class GpuNativeMaterialPublication {
               JSON.stringify(candidate.temporal) === JSON.stringify(forward.temporal) &&
               JSON.stringify(candidate.receiver) === JSON.stringify(forward.receiver) &&
               JSON.stringify(candidate.receiverCompose) === JSON.stringify(forward.receiverCompose) &&
+              JSON.stringify(candidate.refractiveClosure)===JSON.stringify(forward.refractiveClosure) &&
               candidate.materialEntries.length === forward.materialEntries.length &&
               candidate.materialEntries.every(
                 (entry, i) => entry.resource === forward.materialEntries[i]!.resource
@@ -750,6 +765,8 @@ export class GpuNativeMaterialPublication {
               this.renderLeases.push(registry.acquireRender(forward.receiverCompose));
               this.receiverRouteIndices.push([captureIndex,composeIndex]);
             }else this.receiverRouteIndices.push([-1,-1]);
+            this.refractiveClosureRouteIndices.push(forward.refractiveClosure?this.renderLeases.length:-1);
+            if(forward.refractiveClosure)this.renderLeases.push(registry.acquireRender(forward.refractiveClosure));
             transparentRoutes.push(
               Object.freeze({
                 program: source.program,
@@ -760,6 +777,7 @@ export class GpuNativeMaterialPublication {
                 ...(forward.temporal ? { temporal: structuredClone(forward.temporal) } : {}),
                 ...(forward.receiver ? {receiver:structuredClone(forward.receiver)} : {}),
                 ...(forward.receiverCompose ? {receiverCompose:structuredClone(forward.receiverCompose)} : {}),
+                ...(forward.refractiveClosure ? {refractiveClosure:structuredClone(forward.refractiveClosure)} : {}),
                 materialEntries: Object.freeze([...forward.materialEntries]),
                 unlit: forward.unlit,
                 lease
@@ -956,6 +974,13 @@ export class GpuNativeMaterialPublication {
       } else {
         this.shadowOpticsBuffer = null;
       }
+      if(rasterOpticalBytes>0){
+        this.rasterOpticalSourceBuffer=device.createBuffer({label:"Native/current raster optical source",size:rasterOpticalBytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,mappedAtCreation:true});
+        buffers.push(this.rasterOpticalSourceBuffer);
+        const rows=new Float32Array(this.rasterOpticalSourceBuffer.getMappedRange());
+        for(const source of sources)if(source.rasterOpticalSource){if(source.rasterOpticalSource.length!==8)throw new RangeError("Native raster optical source must be 8 f32");rows.set(source.rasterOpticalSource,source.materialSlot*8);}
+        this.rasterOpticalSourceBuffer.unmap();
+      }else this.rasterOpticalSourceBuffer=null;
       if(authoredProfiles.length!==0 && this.shadowOpticsBuffer!==null){
         this.authoredRayProfileBuffer=device.createBuffer({label:"Native/authored ray material profile",size:authoredProfiles.byteLength,
           usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC,mappedAtCreation:true});
@@ -1038,6 +1063,13 @@ export class GpuNativeMaterialPublication {
     if (!result) {
       throw new RangeError("Unknown native forward route");
     }
+    return result;
+  }
+
+  refractiveClosurePipeline(route:number):Awaited<AppearanceRenderLease["ready"]> {
+    this.forwardPipeline(route);
+    const result=this.renderPipelines[this.refractiveClosureRouteIndices[route]??-1];
+    if(!result)throw new Error("Native raster optical closure pipeline is not available");
     return result;
   }
 
@@ -1173,6 +1205,7 @@ export class GpuNativeMaterialPublication {
     this.rasterDirectory.destroy();
     this.vtFeedbackTable.destroy();
     this.shadowOpticsBuffer?.destroy();
+    this.rasterOpticalSourceBuffer?.destroy();
     this.authoredRayProfileBuffer?.destroy();
     if (this.transparentDirectory !== this.rasterDirectory) {
       this.transparentDirectory.destroy();

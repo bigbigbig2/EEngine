@@ -144,7 +144,8 @@ fn project_world_to_pages(world:vec3f)->vec2u {
   receiver_light_xy = light.xy;
   receiver_light_z_ordered = vsm_ordered_depth(light.z);
   let caster_minimum = select(constants.depth_range.x, constants.caster_depth.x, constants.caster_depth.w != 0.0);
-  let blur = vsm_pcss_blur(light.z - caster_minimum, light.z, constants.viewport.z, constants.pcss_projection);
+  let blur = select(vsm_pcss_blur(light.z - caster_minimum, light.z, constants.viewport.z, constants.pcss_projection),
+    max(0.0,light.z-constants.depth_range.x)*constants.footprint.y,constants.viewport.w==2.0);
   receiver_pcss_blur_bits = bitcast<u32>(blur);
   let selected = vsm_select_clip(length(world - constants.selector.xyz),
     constants.clip_origin_extent[0].z, constants.selector.w, constants.control.x, constants.dimensions.w);
@@ -156,7 +157,7 @@ fn project_world_to_pages(world:vec3f)->vec2u {
     let page = vsm_world_page(light.xy, clip, 0u, constants.dimensions.w);
     if (vsm_world_in_window(page, clip, 0u, constants.dimensions.w)) {
       let index = vsm_world_page_entry_index(level, 0u, page, constants.dimensions.w);
-      if (receiver_page_may_filter(index)) { result[endpoint] = index; }
+      if (constants.viewport.w==2.0||receiver_page_may_filter(index)) { result[endpoint] = index; }
     }
   }
   return result;
@@ -214,7 +215,7 @@ fn record_receiver_planes(pair: vec2u) {
     if (constants.viewport.w != 0.0) {
       atomicMax(&receiver_minimum_depth[page], receiver_pcss_blur_bits);
     }
-    if (has_split_planes) {
+    if (has_split_planes&&constants.viewport.w!=2.0) {
       atomicMax(&receiver_minimum_depth[depth_plane + page], receiver_light_z_ordered);
       let coord = vsm_page_entry_coordinates(page, pages);
       let clip = constants.clip_origin_extent[min(coord.x, ${VSM_MAX_CLIP_LEVELS - 1}u)];
@@ -283,7 +284,7 @@ fn media_receivers(@builtin(global_invocation_id) id: vec3u, @builtin(local_invo
     if (point_z >= scene_z && fog_point_has_media(point, fog_params, &fog_volumes)) {
       pair = project_world_to_pages(point);
       let m_entries = constants.control.x * vsm_entries_per_clip_level(constants.dimensions.w);
-      if (arrayLength(&receiver_minimum_depth) >= m_entries * 3u) {
+      if (constants.viewport.w!=2.0&&arrayLength(&receiver_minimum_depth) >= m_entries * 3u) {
         for (var ep = 0u; ep < 2u; ep++) {
           if (pair[ep] != VSM_INVALID_SLOT) {
             atomicMax(&receiver_minimum_depth[m_entries + pair[ep]], receiver_light_z_ordered);
@@ -358,7 +359,7 @@ fn transparent_bounds(@builtin(global_invocation_id) id: vec3u) {
           atomicMax(&receiver_minimum_depth[page], bitcast<u32>(blur));
         }
         let t_entries = constants.control.x * vsm_entries_per_clip_level(pages);
-        if (arrayLength(&receiver_minimum_depth) >= t_entries * 3u) {
+        if (constants.viewport.w!=2.0&&arrayLength(&receiver_minimum_depth) >= t_entries * 3u) {
           atomicMax(&receiver_minimum_depth[t_entries + page], vsm_ordered_depth(maximum_z));
           atomicStore(&receiver_minimum_depth[t_entries * 2u + page], 0xffffffffu);
         }
@@ -431,7 +432,7 @@ fn expand_support(
   let texel = page_world / f32(constants.dimensions.z);
   let light_size = constants.viewport.z;
   let spacing = 0.015 + (texel - 0.00390625) * (0.035 - 0.015) / (0.022949219 - 0.00390625);
-  let radius = spacing * blur + texel;
+  let radius = select(spacing*blur,blur,constants.viewport.w==2.0)+texel;
   let window = vsm_window_minimum(clip, 0u, pages);
   let world = window + vec2i(
     i32(vsm_floor_mod(i32(coordinates.z) - window.x, pages)),
@@ -440,6 +441,7 @@ fn expand_support(
   let box_lo = world - vec2i(expansion);
   let box_hi = world + vec2i(expansion);
   mark_support_rectangle(coordinates.x, box_lo, box_hi, pages);
+  if constants.viewport.w==2.0{return;}
   // D3D_SAMPLE_POINT_POSITIONS max(|x|,|y|) == 0.875; skip the 8-tap loop completely whenever
   // the entire sun-disc tap hull already lies inside [world - expansion, world + expansion].
   let max_tap_ext = i32(ceil((0.875 * light_size + texel) / page_world));

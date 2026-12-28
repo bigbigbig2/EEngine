@@ -26,6 +26,20 @@ fn gi_transport_dirty_bounds(index:u32)->mat3x3f {
 // Geometry source bits = static transform/material or dynamic transport-only. Actual sun
 // query reach is 512 m in CWBVH and 10,000 m in the legacy SDF route. 0.25 m covers the largest legacy bias (0.22) and exact footprint;
 // it enlarges invalidation only, never changes visibility or radiance.
+// A caster anywhere inside this finite disk cone can alter visibility.
+// Radius is grown by the actual maximum axial distance of the dirty AABB,
+// not a fixed scene-length pad: far lateral blockers are retained.
+fn gi_transport_dirty_sun_disk(p:vec3f,sun:vec3f,tanHalf:f32,count:u32)->bool {
+ if count==0u||(${boxes}[3u]&131u)==0u{return false;}
+ for(var k=0u;k<count;k++){
+   let b=gi_transport_dirty_bounds(k);
+   let c=(b[0]+b[1])*.5;let e=(b[1]-b[0])*.5;
+   let maxAxial=dot(c-p,sun)+dot(e,abs(sun));
+   let pad=.25+max(maxAxial+.25,0.0)*tanHalf;
+   if (u32(b[2].x+.5)&131u)!=0u&&gi_transport_dirty_segment(p,sun,select(10000.0,3.402823466e38,tanHalf>0.0),b[0]-vec3f(pad),b[1]+vec3f(pad)){return true;}
+ }
+ return false;
+}
 fn gi_transport_dirty_sun(p:vec3f,sun:vec3f,count:u32)->bool {
   if count==0u || (${boxes}[3u]&131u)==0u { return false; }
   for(var k=0u;k<count;k++) {

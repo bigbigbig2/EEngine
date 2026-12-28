@@ -10,20 +10,38 @@ import {
   GI_MAX_MASK_CONTINUATION_STEPS,
 } from "../../shaders/gi/gi_mask_continuation.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
-import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
+import { GI_SCENE_HIT_BYTES, GI_SCENE_HIT_FACT_BYTES, GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiSceneMaterials } from "./GiSceneMaterials.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
 
 type Pipelines = readonly [
-  continueMask: GPUComputePipeline,
-  stepMask: GPUComputePipeline,
-  resolveMask: GPUComputePipeline,
-  clearCoverage: GPUComputePipeline,
-  resetMaskArgs: GPUComputePipeline,
+  continueMask: GPUComputePipeline|null,
+  stepMask: GPUComputePipeline|null,
+  resolveMask: GPUComputePipeline|null,
+  clearCoverage: GPUComputePipeline|null,
+  resetMaskArgs: GPUComputePipeline|null,
   resetQuery: GPUComputePipeline,
 ];
 const cache = new WeakMap<GPUDevice, Promise<Pipelines>>();
+const resetCache=new WeakMap<GPUDevice,Promise<GPUComputePipeline>>();
+function compileQueryReset(device:GPUDevice,priority:PipelineCompilationPriority):Promise<GPUComputePipeline>{
+  const old=resetCache.get(device);if(old)return old;
+  const label="GI exact query indirect reset";
+  const code=`
+@group(0) @binding(0) var<storage,read> header:array<u32>;
+@group(0) @binding(1) var<storage,read_write> arena:array<u32>;
+@group(0) @binding(2) var<storage,read_write> argsA:array<u32>;
+@group(0) @binding(3) var<storage,read_write> argsB:array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+ if id.x<arrayLength(&header){arena[id.x]=header[id.x];}
+ let v=select(0u,1u,(id.x&3u)==1u||(id.x&3u)==2u);
+ if id.x<arrayLength(&argsA){argsA[id.x]=v;}
+ if id.x<arrayLength(&argsB){argsB[id.x]=v;}
+}`;
+  const p=PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code}),entryPoint:"main"}}),label,priority);
+  resetCache.set(device,p);void p.catch(()=>{resetCache.delete(device);});return p;
+}
 
 /**
  * Bounded exact scene query with GPU-driven multi-layer MASK continuation (Card C C4, shared by
@@ -34,17 +52,18 @@ const cache = new WeakMap<GPUDevice, Promise<Pipelines>>();
  * ray becomes `GI_LEAF_UNKNOWN` (`2u`) rather than a false miss.
  */
 export class GiExactTrace extends GiGpuOwner {
-  static allocationBytes(capacity: number): number {
+  static allocationBytes(capacity: number,zeroAlpha=false): number {
+    if(zeroAlpha)return 0;
     // Continuation, hit, coverage and three 48-byte indirect/reset records.
     return capacity * (GI_SCENE_RAY_BYTES + GI_SCENE_HIT_BYTES + GI_SCENE_MATERIAL_BYTES) + 3 * 48;
   }
-  private readonly continuation: GPUBuffer;
-  private readonly continuedHits: GPUBuffer;
-  private readonly coverage: GPUBuffer;
-  private readonly continuationReset: GPUBuffer;
-  private readonly continuationIndirect: readonly [GPUBuffer, GPUBuffer];
+  private readonly continuation!: GPUBuffer;
+  private readonly continuedHits!: GPUBuffer;
+  private readonly coverage!: GPUBuffer;
+  private readonly continuationReset!: GPUBuffer;
+  private readonly continuationIndirect!: readonly [GPUBuffer, GPUBuffer];
   private readonly groups=new GpuBindGroupCache(32);
-  private readonly groupLayouts:readonly GPUBindGroupLayout[];
+  private readonly groupLayouts:readonly (GPUBindGroupLayout|undefined)[];
   private bindingCommand:GPUCommandContext|null=null;
   private beginBindings(command:GPUCommandContext):void{
     if(this.bindingCommand===command)return;this.bindingCommand=command;this.groups.clear();
@@ -53,9 +72,10 @@ export class GiExactTrace extends GiGpuOwner {
   }
 
   private constructor(device: GPUDevice, private readonly pipelines: Pipelines, readonly capacity: number,
-    accounting?: ResourceAccounting) {
-    super(device, "GI/exact trace", GiExactTrace.allocationBytes(capacity), accounting);
-    this.groupLayouts=pipelines.map(p=>p.getBindGroupLayout(0));
+    accounting?: ResourceAccounting,readonly zeroAlphaOnly=false) {
+    super(device, "GI/exact trace", GiExactTrace.allocationBytes(capacity,zeroAlphaOnly), accounting);
+    this.groupLayouts=pipelines.map(p=>p?.getBindGroupLayout(0));
+    if(zeroAlphaOnly)return;
     try {
       const storage = GPUBufferUsage.STORAGE;
       const indirectUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
@@ -108,17 +128,8 @@ fn main(@builtin(global_invocation_id) id:vec3u){
       const resetMask=makeReset("GI exact MASK args reset",`
 @group(0) @binding(0) var<storage,read_write> args:array<u32>;
 @compute @workgroup_size(1) fn main(){for(var i=0u;i<12u;i++){args[i]=select(0u,1u,(i&3u)==1u||(i&3u)==2u);}}`);
-      const resetQuery=makeReset("GI exact query indirect reset",`
-@group(0) @binding(0) var<storage,read> header:array<u32>;
-@group(0) @binding(1) var<storage,read_write> arena:array<u32>;
-@group(0) @binding(2) var<storage,read_write> argsA:array<u32>;
-@group(0) @binding(3) var<storage,read_write> argsB:array<u32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
- if id.x<arrayLength(&header){arena[id.x]=header[id.x];}
- let v=select(0u,1u,(id.x&3u)==1u||(id.x&3u)==2u);
- if id.x<arrayLength(&argsA){argsA[id.x]=v;}
- if id.x<arrayLength(&argsB){argsB[id.x]=v;}
-}`);
+      const resetQuery=compileQueryReset(device,priority);
+
       pending = Promise.all([run("gi_continue_mask"), run("gi_step_mask"), run("gi_resolve_mask"),clear,resetMask,resetQuery]);
       cache.set(device, pending);
       void pending.catch(() => { cache.delete(device); });
@@ -126,14 +137,41 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     return pending;
   }
 
-  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting): Promise<GiExactTrace> {
+  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting,zeroAlpha=false): Promise<GiExactTrace> {
     if (!Number.isSafeInteger(capacity) || capacity < 1) {
       throw new RangeError("GI exact trace capacity must be a positive integer");
     }
-    return new GiExactTrace(device, await GiExactTrace.compilePipelines(device), capacity, accounting);
+    const pipelines:Pipelines=zeroAlpha?[null,null,null,null,null,await compileQueryReset(device,PipelineCompilationPriority.Normal)]:await GiExactTrace.compilePipelines(device);
+    return new GiExactTrace(device,pipelines,capacity,accounting,zeroAlpha);
+  }
+
+  /** Allocation-size changes are not pipeline dependencies. A live physical
+   * profile can create a larger scratch synchronously using immutable PSOs. */
+  cloneCapacity(capacity:number,accounting?:ResourceAccounting,zeroAlpha=this.zeroAlphaOnly):GiExactTrace|null {
+    if(!this.valid||this.zeroAlphaOnly&&!zeroAlpha)return null;
+    return new GiExactTrace(this.device,this.pipelines,capacity,accounting,zeroAlpha);
   }
 
   /** Traces `count` rays of `rays` into `hits` (both indexed from 0). */
+  /** True only for the current exact geometry publication and active production route. */
+  /** Actual 80-byte production fact stride, not the old raw-in-192 layout.
+   *  Current zero-Alpha proof is required; no incomplete covered surface can
+   *  be consumed as a material. Full exact path remains the explicit fallback. */
+  nextResetGate?: { readonly buffer: GPUBuffer; readonly offset: number };
+  traceCompact(command:GPUCommandContext,query:GiSceneQuery,rays:GPUBuffer,facts:GPUBuffer,count:number,
+    indirect:GPUBuffer,offset=16,solidSpawn=false,screenCandidates?:GPUBuffer,externalPass?:GPUComputePassEncoder,allowPrefilledFacts=false,selectedIndices?:GPUBuffer):void{
+    const resetGate=this.nextResetGate;this.nextResetGate=undefined;
+    if(!Number.isSafeInteger(count)||count<0||count>this.capacity||rays.size<count*GI_SCENE_RAY_BYTES||facts.size<count*GI_SCENE_HIT_FACT_BYTES)
+      throw new RangeError("Compact exact query exceeds admitted ray/fact span");
+    if(count===0)return;
+    if(!this.canTraceRawQualified(command,query)||!(query.compactFactTraceReady(solidSpawn,false,false,selectedIndices!==undefined)||allowPrefilledFacts&&query.compactFactTraceReady(solidSpawn,false,true)))throw new Error("Compact exact query profile or current zero-Alpha proof unavailable");
+    this.observe(command);
+    query.encode(command,rays,facts,count,0,0,undefined,indirect,offset,offset,undefined,false,
+      externalPass?{pass:externalPass,reset:this.pipelines[5],resetGate}:undefined,solidSpawn,false,false,undefined,screenCandidates,true,allowPrefilledFacts,selectedIndices);
+  }
+  canTraceRawQualified(command:GPUCommandContext,query:GiSceneQuery):boolean {
+    return query.hasQualifiedZeroAlphaGeometry(command)&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
+  }
   trace(
     command: GPUCommandContext,
     query: GiSceneQuery,
@@ -151,7 +189,10 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     actualCountIndirect = false,
     actualGate?: { readonly buffer: GPUBuffer; readonly offset: number },
     solidSpawn = false,
-    externalPass?: GPUComputePassEncoder
+    externalPass?: GPUComputePassEncoder,
+    resolveAttributes = true,
+    materialDemand?:GPUBuffer,
+    screenCandidates?:GPUBuffer
   ): void {
     if (
       !Number.isSafeInteger(count) ||
@@ -165,6 +206,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     if (count === 0) {
       return;
     }
+    if(this.zeroAlphaOnly&&!this.canTraceRawQualified(command,query))
+      throw new Error("GI zero-Alpha trace owner lost current geometry proof; full owner required");
+    // Raw hit facts are final only when this current exact geometry cannot
+    // require MASK continuation. Material classification must not read attrs.
+    if(!resolveAttributes&&(sourceHeightContext||!this.canTraceRawQualified(command,query)))
+      throw new Error("GI raw facts require current exact zero-Alpha proof and no resolved attribute sidecar");
     this.observe(command);
     this.beginBindings(command);
     const fused =
@@ -174,7 +221,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
         indirectDispatch !== undefined &&
         actualGate !== undefined &&
         !captureAmortizationOff("revert.transport-shared-exact-pass") &&
-        query.prepareSharedIndirect(command, count, solidSpawn));
+        query.prepareSharedIndirect(command, count, solidSpawn,screenCandidates));
     const ownPass =
       externalPass === undefined && fused
         ? command.beginComputePass({ label: "Shared exact query and MASK continuation" }, 400)
@@ -183,11 +230,18 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     const sharedQuery = sharedPass ? { pass: sharedPass, reset: this.pipelines[5] } : undefined;
     const resetArgs=(buffer:GPUBuffer)=>{
       if(!sharedPass){command.copyBufferToBuffer(this.continuationReset,0,buffer,0,48);return;}
-      sharedPass.setPipeline(this.pipelines[4]);
+      sharedPass.setPipeline(this.pipelines[4]!);
       sharedPass.setBindGroup(0,this.groups.create(this.device,{layout:this.groupLayouts[4]!,entries:[{binding:0,resource:{buffer}}]}));
       sharedPass.dispatchWorkgroups(1);
     };
-    query.encode(command, rays, hits, count, 0, 0, timings?.(`${stage} query`), indirectDispatch, indirectOffset, uncachedQueryIndirectOffset,undefined,false,sharedQuery,solidSpawn);
+    // With a current zero-Alpha proof, initial closest hit IS the final physical
+    // hit. Resolve any required source-height sidecar in this one final attr pass.
+    const qualifiedZeroAlpha=query.hasQualifiedZeroAlphaGeometry(command);
+    const skipMask=qualifiedZeroAlpha&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
+    const resolveHeightWithFirst=skipMask&&sourceHeightContext&&timings===undefined;
+    const currentDemand=skipMask&&timings===undefined&&resolveAttributes?(materialDemand??materials.geometryAttributeDemand?.(command)):undefined;
+    if(currentDemand)void query.prepareAttributeDemand(resolveHeightWithFirst);
+    query.encode(command, rays, hits, count, 0, 0, timings?.(`${stage} query`), indirectDispatch, indirectOffset, uncachedQueryIndirectOffset,undefined,resolveHeightWithFirst,sharedQuery,solidSpawn,timings!==undefined,resolveAttributes,currentDemand,screenCandidates);
     const coverageBytes = count * GI_SCENE_MATERIAL_BYTES;
     const clearCoverage=(dispatch?:GPUBuffer,offset=0,gate?:GPUBuffer)=>{
       const exclusive=timings===undefined&&actualCountIndirect&&dispatch!==undefined&&
@@ -198,7 +252,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
       // ordinary/Unknown/continuation holes cannot read stale coverage.
       if(exclusive)return;
       if(!actualCountIndirect||dispatch===undefined){command.clearBuffer(this.coverage,0,coverageBytes);return;}
-      const pipeline=this.pipelines[3];
+      const pipeline=this.pipelines[3]!;
       const pass=sharedPass??command.beginComputePass({label:"GI clear actual MASK coverage"},323);
       pass.setPipeline(pipeline);
       pass.setBindGroup(0,this.groups.create(this.device,{layout:this.groupLayouts[3]!,entries:[{binding:0,resource:{buffer:this.coverage,size:coverageBytes}}]}));
@@ -220,11 +274,9 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     // current zero-alpha source cannot enter any MASK continuation; Unknown,
     // misses and ordinary closest hits are already final. Keep real selected
     // hit authored-height attributes, with identical dispatch and context.
-    const qualifiedZeroAlpha=query.hasQualifiedZeroAlphaGeometry(command);
-    const skipMask=qualifiedZeroAlpha&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
     query.recordExactAlphaRoute(command,qualifiedZeroAlpha,skipMask,count,indirectDispatch!==undefined,sourceHeightContext);
     if (skipMask) {
-      resolveHeight();
+      if(!resolveHeightWithFirst)resolveHeight();
       ownPass?.end();
       return;
     }
@@ -274,7 +326,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
         timings?.(`${stage} continuation${stepTag}`),
         activeIndirect,
         0,
-        16,undefined,false,sharedQuery,solidSpawn
+        16,undefined,false,sharedQuery,solidSpawn,timings!==undefined
       );
       clearCoverage(activeIndirect,0,activeIndirect);
       materials.encode(
@@ -333,7 +385,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   private pass(command: GPUCommandContext, stage: 0 | 1 | 2, count: number,
     buffers: readonly (readonly [number, GPUBuffer, number, number])[], timestampWrites?: GPUComputePassTimestampWrites,
     indirectDispatch?: GPUBuffer, indirectOffset = 0,sharedPass?:GPUComputePassEncoder): void {
-    const pipeline = this.pipelines[stage];
+    const pipeline = this.pipelines[stage]!;
     const label = stage === 0 ? "GI continue MASK" : stage === 1 ? "GI step MASK" : "GI resolve MASK";
     const pass = sharedPass??(timestampWrites === undefined
       ? command.beginComputePass({ label }, 323)

@@ -73,6 +73,7 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     readonly bankCount: number,
     readonly withWpo: boolean,
     readonly partial: boolean,
+    readonly physicalWorld:boolean,
     accounting?: ResourceAccounting
   ) {
     super(device, "RefractiveCaustics/alpha continuation", maximumBytes, accounting);
@@ -140,7 +141,7 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     bankCount: number,
     accounting?: ResourceAccounting,
     withWpo = false,
-    partial = false
+    partial = false,physicalWorld=false
   ): Promise<RefractiveCausticsAlphaContinuation> {
     const alignment = Math.max(device.limits.minUniformBufferOffsetAlignment, device.limits.minStorageBufferOffsetAlignment);
     const stride = Math.ceil(CAUSTICS_ALPHA_ARGS_BYTES / alignment) * alignment;
@@ -160,13 +161,13 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     ) {
       throw new RangeError("Caustics alpha continuation exceeds the admitted slice or device limits");
     }
-    const compile = (label: string, code: string, entryPoint: string) =>
+    const compile = (label: string, code: string, entryPoint: string,physicalOverride?:boolean) =>
       PipelineCompilationQueue.forDevice(device).run(
         () =>
           device.createComputePipelineAsync({
             label,
             layout: "auto",
-            compute: { module: device.createShaderModule({ label, code }), entryPoint }
+            compute: { module: device.createShaderModule({ label, code }), entryPoint,...(physicalOverride!==undefined?{constants:{caustic_world_primary:Number(physicalOverride)}}:{}) }
           }),
         label
       );
@@ -175,12 +176,12 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
       pipelineCache = new Map();
       pipelinesByDevice.set(device, pipelineCache);
     }
-    const profileKey = `${withWpo}/${partial}`;
+    const profileKey = `${withWpo}/${partial}/${physicalWorld}`;
     const cacheForProfile = pipelineCache;
     let pending = pipelineCache.get(profileKey);
     if (pending === undefined) {
       pending = Promise.all([
-        compile("Caustics/trace with alpha continuation", refractiveCausticsTraceAlphaWgsl(withWpo, partial), "main"),
+        compile("Caustics/trace with alpha continuation", refractiveCausticsTraceAlphaWgsl(withWpo, partial), "main",physicalWorld),
         compile("Caustics/jacobian splat", refractiveCausticsJacobianSplatWgsl(), "main")
       ]);
       pipelineCache.set(profileKey, pending);
@@ -215,7 +216,7 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
       attributes,
       bankCount,
       withWpo,
-      partial,
+      partial,physicalWorld,
       accounting
     );
   }
@@ -227,6 +228,8 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     input: {
       readonly paramsBuf: GPUBuffer;
       readonly sceneDepthView: GPUTextureView;
+      readonly worldArena:GPUBuffer;
+      readonly mediumEntries:readonly GPUBindGroupEntry[];
       readonly accumBuf: GPUBuffer;
       readonly tileWordsBuf: GPUBuffer;
       readonly indirectBuf: GPUBuffer;
@@ -278,7 +281,7 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
           { binding: 3, resource: { ...next, size: CAUSTICS_ALPHA_ARGS_BYTES } },
           { binding: 4, resource: { buffer: this.coverage } },
           { binding: 5, resource: { buffer: settings } },
-          { binding: 6, resource: { ...previous, size: 16 } }
+          { binding: 6, resource: { ...previous, size: 16 } },...input.mediumEntries
         ]
       });
 
@@ -374,7 +377,8 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
         { binding: 3, resource: { buffer: input.tileWordsBuf } },
         { binding: 4, resource: { buffer: input.indirectBuf } },
         { binding: 5, resource: input.activeTilesView },
-        { binding: 6, resource: { buffer: this.outcomes } }
+        { binding: 6, resource: { buffer: this.outcomes } },
+        { binding:7,resource:{buffer:input.worldArena} }
       ]
     });
     const splatPass = openPass("Caustics/RefractivePhotonSplat");

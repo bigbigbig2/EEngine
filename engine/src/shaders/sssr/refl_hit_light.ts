@@ -57,6 +57,13 @@ fn refl_entry_trace_idx(entry: vec2u) -> u32 { return entry.x; }
 fn refl_entry_sub(entry: vec2u) -> u32 { return entry.y & 3u; }
 fn refl_entry_bin64(entry: vec2u) -> u32 { return (entry.y >> 2u) & 0x3fu; }
 fn refl_entry_is_secondary(entry: vec2u) -> bool { return (entry.y & REFL_ENTRY_SECONDARY_BIT) != 0u; }
+// High 23 bits are an optional current raster endpoint candidate pixel. The
+// low nine bits remain the original queue ABI. No candidate can certify a hit.
+fn refl_entry_screen_hint(entry:vec2u)->u32{let h=entry.y>>9u;return select(0xffffffffu,h-1u,h!=0u);}
+fn refl_entry_with_screen_hint(entry:vec2u,pixel:u32)->vec2u{
+ if pixel>=0x7fffffu{return entry;}
+ return vec2u(entry.x,(entry.y&0x1ffu)|((pixel+1u)<<9u));
+}
 fn refl_pack_ray_entry(trace_idx: u32, sub: u32, bin64: u32, is_secondary: bool) -> vec2u {
   return vec2u(trace_idx, (sub & 3u) | ((bin64 & 63u) << 2u) | select(0u, REFL_ENTRY_SECONDARY_BIT, is_secondary));
 }
@@ -138,7 +145,10 @@ fn refl_read_gbuf_ray_surface(pixel: vec2u, is_secondary: bool) -> ReflGbufRaySu
 /** Adapter for shared compact secondary transport. Reconstruct the exact
  * current CWBVH request, not a new camera/center direction. Actual logical
  * ray lane and padded invalid lane semantics match the native material hit. */
-export function reflExactTransportSeedWgsl(certifiedSpawn=false):string{return /* wgsl */ `
+export const REFL_SCREEN_CANDIDATE_BYTES=16;
+export function reflExactTransportSeedWgsl(certifiedSpawn=false,screenCandidate=false,compactMaterials=false):string{
+ if(screenCandidate&&!certifiedSpawn)throw new Error("Screen candidate requires certified current source winner");
+ return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${SSSR_INDIRECT_LAYOUT_WGSL}
@@ -170,6 +180,7 @@ ${GPU_INSTANCE_RECORD_WGSL}
 @group(0) @binding(16) var<storage,read> source_instances:array<EEngineInstanceRecord>;
 @group(0) @binding(17) var<storage,read> spawn_rows:array<vec4u>;
 @group(0) @binding(18) var<storage,read> medium_bounds:array<vec4f>;
+${screenCandidate?"@group(0) @binding(19) var<storage,read_write> screen_candidates:array<vec4u>;":""}
 fn spawn_key_less(a:vec3u,b:vec3u)->bool{return a.x<b.x||(a.x==b.x&&(a.y<b.y||(a.y==b.y&&a.z<b.z)));}
 fn opaque_spawn_outside_solid_bounds(
   world_origin: vec3f,
@@ -313,12 +324,27 @@ fn classify_reflection_spawn(pixel: vec2u) -> ReflSpawnClassification {
   }
   return ReflSpawnClassification(REFL_SPAWN_COARSE_OPAQUE, ordinal, alphaTested, vec4u(0u));
 }
+${screenCandidate?`
+// Candidate is a real source-resident triangle key only. The actual world
+// query must perform its own watertight ray/triangle intersection, respect
+// self-floor/coverage, then traverse all potentially closer/equal sources.
+fn refl_publish_screen_candidate(entry:vec2u,lane:u32){
+ if (frame.work.z&131072u)==0u||lane>=arrayLength(&screen_candidates){return;}
+ let h=refl_entry_screen_hint(entry);if h==0xffffffffu||h>=frame.dimensions.x*frame.dimensions.y{return;}
+ let pixel=vec2u(h%frame.dimensions.x,h/frame.dimensions.x);
+ let z=textureLoad(final_depth,vec2i(pixel),0);if !(z>0.0&&z<=1.0){return;}
+ let c=classify_reflection_spawn(pixel);
+ if c.kind!=REFL_SPAWN_EXACT_LEAF||c.alphaTested{return;}
+ screen_candidates[lane]=vec4u(c.ordinal,c.rules.y>>5u,c.rules.w>>7u,(c.rules.w&127u)+1u);
+}
+`:""}
 `:""}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u,@builtin(local_invocation_index) lane:u32){
   let local_i=(group.y*groups.x+group.x)*64u+lane;
   if local_i>=arrayLength(&secondary_rays){return;}
-  var invalid:GiSceneRay;secondary_rays[local_i]=invalid;var emptyMaterial:GiSceneMaterial;primary_legacy[local_i]=emptyMaterial;primary_origins[local_i]=vec4f(0);
+  var invalid:GiSceneRay;secondary_rays[local_i]=invalid;${compactMaterials?"":"var emptyMaterial:GiSceneMaterial;primary_legacy[local_i]=emptyMaterial;"}primary_origins[local_i]=vec4f(0);
+  ${screenCandidate?"if local_i<arrayLength(&screen_candidates){screen_candidates[local_i]=vec4u(0u);}":""}
   let count=work_args.chunk64[chunk.info.x].w;
   let miss_idx=chunk.info.y+local_i;
   if local_i>=count||miss_idx>=arrayLength(&ray_miss_buf){return;}
@@ -354,6 +380,7 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
       return;
     }
     let offset_origin = world_origin + surf.geometric * bias;
+    ${screenCandidate?"refl_publish_screen_candidate(entry,local_i);":""}
     if (opaque_spawn_outside_solid_bounds(world_origin, offset_origin, direction, 0.005, chunk.info.w)) {
       primary_origins[local_i] = vec4f(world_origin, 1.0);
       secondary_rays[local_i] = GiSceneRay(
@@ -378,6 +405,7 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
   }
   var rules = classified.rules;
   rules.z = bitcast<u32>(cone);
+  ${screenCandidate?"refl_publish_screen_candidate(entry,local_i);":""}
   primary_origins[local_i] = vec4f(world_origin, 1.0);
   secondary_rays[local_i] = GiSceneRay(vec4f(world_origin, 0.0), vec4f(direction, 512.0), rules);`:`
   primary_origins[local_i]=vec4f(world_origin,1.0);

@@ -21,6 +21,10 @@ type Rect=readonly [number,number,number,number];
  * Otherwise near/far crossing, nonfinite, overflow, uncertain divide => whole view.
  */
 export function conservativeSecondaryTileRect(box:readonly number[],affine:readonly number[],vp:ArrayLike<number>,c:SssrCapacity):Rect|"empty"|"unknown"{
+  return conservativeSecondaryRasterRect(box,affine,vp,c.width,c.height,8*c.rate*(c.traceMode>=1?2:1),8*c.rate*(c.traceMode===2?2:1),c.traceTilesX,c.traceTilesY);
+}
+/** Exact same outward source-box proof at pixel granularity. */
+function conservativeSecondaryRasterRect(box:readonly number[],affine:readonly number[],vp:ArrayLike<number>,width:number,height:number,sx:number,sy:number,gridX:number,gridY:number):Rect|"empty"|"unknown"{
   if(box.length!==6||affine.length!==12||vp.length!==16||![...box,...affine,...Array.from(vp)].every(Number.isFinite))return"unknown";
   const a=box.slice(0,3).map((x,i)=>Math.max(Math.abs(x),Math.abs(box[i+3]!)));
   if(box.slice(0,3).some((x,i)=>x>box[i+3]!))return"unknown";
@@ -46,91 +50,71 @@ export function conservativeSecondaryTileRect(box:readonly number[],affine:reado
   const planes=[[1,0,0,1],[-1,0,0,1],[0,1,0,1],[0,-1,0,1],[0,0,1,0],[0,0,-1,1]];
   // Reject only if every corner plus the common error bound fails one same clip plane.
   if(planes.some(p=>corners.every(v=>p.reduce((s,x,i)=>s+x*v[i]!+Math.abs(x)*clipError[i]!,0)<0)))return"empty";
-  // If all corners satisfy w - errW > 1e-6 and lie strictly inside [0, w] in z, project corners directly.
-  // Otherwise, if the convex box crosses z = 0 (near plane) or z = w (far plane), clip the 12 box edges
-  // against the conservative half-space w + errW >= wFloor so large floor/wall receivers that extend
-  // behind the camera still produce a tight conservative 2D screen tile rect instead of 100% view.
-  const wFloor = 1.0e-3;
-  const xs: number[] = [];
-  const ys: number[] = [];
-  const allPositiveZ = corners.every(
-    (v) =>
-      v[3]! - clipError[3]! > 1e-6 &&
-      v[2]! - clipError[2]! > 0 &&
-      v[3]! - v[2]! - clipError[3]! - clipError[2]! > 0
-  );
-  if (allPositiveZ) {
-    for (const v of corners) {
-      for (const sign of [-1, 1]) {
-        for (const wsign of [-1, 1]) {
-          const w = v[3]! + wsign * clipError[3]!;
-          xs.push((v[0]! + sign * clipError[0]!) / w);
-          ys.push((v[1]! + sign * clipError[1]!) / w);
-        }
-      }
+  // Clip the 6 convex box faces against BOTH WebGPU depth half-spaces
+  // (z + errZ >= 0 AND w - z + errW + errZ >= 0). This handles both standard-Z
+  // (near: z = 0) and reversed-Z (near: w - z = 0, z = near > 0 => w >= near),
+  // preventing floors/walls extending behind the eye from returning "unknown".
+  const projected: number[][] = [];
+  const faces: readonly (readonly [number, number, number, number])[] = [
+    [0, 1, 3, 2],
+    [4, 6, 7, 5],
+    [0, 4, 5, 1],
+    [2, 3, 7, 6],
+    [0, 2, 6, 4],
+    [1, 5, 7, 3]
+  ];
+  const clipHalfSpace = (poly: readonly number[][], dist: (v: readonly number[]) => number): number[][] => {
+    const out: number[][] = [];
+    const n = poly.length;
+    if (n === 0) {
+      return out;
     }
-  } else {
-    // Conservative homogeneous clip-space polygon clipping against w >= wFloor:
-    // Any point inside the box with w in [-errW, wFloor + errW] could cross the eye plane;
-    // if the box overlaps both X and Y around 0 at w <= wFloor, perspective divide spans all directions.
-    let poly: number[][] = [];
-    const edges: readonly [number, number][] = [
-      [0, 1], [2, 3], [4, 5], [6, 7],
-      [0, 2], [1, 3], [4, 6], [5, 7],
-      [0, 4], [1, 5], [2, 6], [3, 7]
-    ];
-    for (const v of corners) {
-      if (v[3]! + clipError[3]! >= wFloor) {
-        if (v[3]! - clipError[3]! <= wFloor) {
-          return "unknown";
-        }
-        poly.push(v);
+    for (let i = 0; i < n; i++) {
+      const va = poly[i]!;
+      const vb = poly[(i + 1) % n]!;
+      const da = dist(va);
+      const db = dist(vb);
+      if (da >= 0) {
+        out.push(va);
       }
-    }
-    for (const [ia, ib] of edges) {
-      const a0 = corners[ia]!;
-      const b0 = corners[ib]!;
-      const da = a0[3]! - wFloor;
-      const db = b0[3]! - wFloor;
       if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
         const t = da / (da - db);
-        const p = [
-          a0[0]! + (b0[0]! - a0[0]!) * t,
-          a0[1]! + (b0[1]! - a0[1]!) * t,
-          a0[2]! + (b0[2]! - a0[2]!) * t,
-          wFloor
-        ];
-        // If the near-plane crossing passes through the camera origin neighborhood (|x| <= errX or |y| <= errY),
-        // NDC quotient x / w is unbounded -> conservatively return "unknown".
-        if (Math.abs(p[0]!) <= clipError[0]! * 4 + wFloor * 4 && Math.abs(p[1]!) <= clipError[1]! * 4 + wFloor * 4) {
-          return "unknown";
-        }
-        poly.push(p);
+        out.push(va.map((x, k) => x + (vb[k]! - x) * t));
       }
     }
-    if (poly.length === 0) {
-      return "empty";
-    }
+    return out;
+  };
+  const errZ = clipError[2]!;
+  const errWZ = clipError[3]! + errZ;
+  for (const face of faces) {
+    let poly: number[][] = face.map((idx) => corners[idx]!);
+    poly = clipHalfSpace(poly, (v) => v[2]! + errZ);
+    poly = clipHalfSpace(poly, (v) => v[3]! - v[2]! + errWZ);
     for (const v of poly) {
-      const wLo = Math.max(1.0e-5, v[3]! - clipError[3]!);
-      const wHi = Math.max(1.0e-5, v[3]! + clipError[3]!);
-      for (const sign of [-1, 1]) {
-        xs.push((v[0]! + sign * clipError[0]!) / wLo, (v[0]! + sign * clipError[0]!) / wHi);
-        ys.push((v[1]! + sign * clipError[1]!) / wLo, (v[1]! + sign * clipError[1]!) / wHi);
-      }
+      projected.push(v);
+    }
+  }
+  // All-outside was already handled by the conservative common-plane test.
+  if (projected.length === 0) return "unknown";
+  const xs: number[] = [], ys: number[] = [];
+  for (const v of projected) {
+    const wLo = v[3]! - clipError[3]!, wHi = v[3]! + clipError[3]!;
+    if (!(wLo > 0) || !Number.isFinite(wHi)) return "unknown";
+    for (const sign of [-1, 1]) {
+      xs.push((v[0]! + sign * clipError[0]!) / wLo, (v[0]! + sign * clipError[0]!) / wHi);
+      ys.push((v[1]! + sign * clipError[1]!) / wLo, (v[1]! + sign * clipError[1]!) / wHi);
     }
   }
   if(![...xs,...ys].every(Number.isFinite))return"unknown";
   // Actual SW uses 24.8 fixed raster rounding, HW uses subpixel raster coverage.
   // Full-pixel guard includes both raster edge rounding and the f32 reciprocal/viewport math.
-  const padX=2+round*c.width*Math.max(1,...xs.map(Math.abs)),padY=2+round*c.height*Math.max(1,...ys.map(Math.abs));
-  const fullX0=(.5*Math.min(...xs)+.5)*c.width-padX,fullX1=(.5*Math.max(...xs)+.5)*c.width+padX;
-  const fullY0=(.5-.5*Math.max(...ys))*c.height-padY,fullY1=(.5-.5*Math.min(...ys))*c.height+padY;
-  if(fullX1<0||fullY1<0||fullX0>=c.width||fullY0>=c.height)return"empty";
+  const padX=2+round*width*Math.max(1,...xs.map(Math.abs)),padY=2+round*height*Math.max(1,...ys.map(Math.abs));
+  const fullX0=(.5*Math.min(...xs)+.5)*width-padX,fullX1=(.5*Math.max(...xs)+.5)*width+padX;
+  const fullY0=(.5-.5*Math.max(...ys))*height-padY,fullY1=(.5-.5*Math.min(...ys))*height+padY;
+  if(fullX1<0||fullY1<0||fullX0>=width||fullY0>=height)return"empty";
   // Exact possible full-pixel representatives of each trace tile, including all interleaved subpixels.
-  const sx=8*c.rate*(c.traceMode>=1?2:1),sy=8*c.rate*(c.traceMode===2?2:1);
   return [Math.max(0,Math.floor(fullX0/sx)),Math.max(0,Math.floor(fullY0/sy)),
-    Math.min(c.traceTilesX-1,Math.floor(fullX1/sx)),Math.min(c.traceTilesY-1,Math.floor(fullY1/sy))];
+    Math.min(gridX-1,Math.floor(fullX1/sx)),Math.min(gridY-1,Math.floor(fullY1/sy))];
 }
 export function boundSecondaryReceivers(runtime:GpuRenderWorldRuntime,scene:GpuScene|undefined,vp:ArrayLike<number>,c:SssrCapacity,extraGeometry:boolean,frameIndex:number,instanceRevision:number):SecondaryReceiverBound{
   const materials=runtime.nativeMaterials,revision=materials?.revision??0;
@@ -202,4 +186,88 @@ export function boundSecondaryReceivers(runtime:GpuRenderWorldRuntime,scene:GpuS
     if(sum>=c.traceTiles)return result(c.traceTiles,"saturated-view");
   }
   return result(sum,"current-certified-render-bounds");
+}
+
+export interface PrimaryReflectionReceiverBound {
+  readonly upper:number;readonly reason:string;readonly candidateInstances:number;readonly excludedRoughInstances:number;
+  readonly materialRevision:number;readonly frameIndex:number;readonly instanceRevision:number;
+}
+/** RT1 uses a quadratic UNORM8 roughness codec. A whole code below the
+ * mathematical floor covers f32 sqrt, AA roundoff and UNORM conversion.
+ * Native zero-base-specular code decodes to roughness 1, never a lower value. */
+export function nativeReflectionAlphaLowerBound(roughness:number):number{
+  if(!(roughness>0)||!Number.isFinite(roughness))return 0;
+  const q=Math.max(0,Math.floor(Math.sqrt(Math.min(1,roughness))*255)-1)/255;
+  return Math.max(0,q**4-2**-20);
+}
+/** Current real source silhouette, not last-frame counters and not a clipping
+ * heuristic. Every potential source maps to every interleaved primary trace
+ * cell it can rasterize. All uncertainty goes back to the complete view. */
+export function boundPrimaryReflectionReceivers(runtime:GpuRenderWorldRuntime,scene:GpuScene|undefined,vp:ArrayLike<number>,c:SssrCapacity,maxAlpha:number,extraGeometry:boolean,frameIndex:number,instanceRevision:number):PrimaryReflectionReceiverBound {
+  const total=c.traceWidth*c.traceHeight,materials=runtime.nativeMaterials,revision=materials?.revision??0;
+  let candidateInstances=0,excludedRoughInstances=0;
+  const result=(upper:number,reason:string):PrimaryReflectionReceiverBound=>({upper,reason,candidateInstances,excludedRoughInstances,materialRevision:revision,frameIndex,instanceRevision});
+  const slots=materials?.primaryReflectionRoughnessLowerSlots,product=runtime.virtualGeometry;
+  if(!scene||!slots||extraGeometry||runtime.hasImpostors||!product?.certifiedRenderBounds)return result(total,"unknown-material-or-extra-geometry");
+  const records=scene.geometryTraversalRecords(runtime.instanceHandle),rects:Rect[]=[];
+  for(const member of scene.geometryTraversalMembers(runtime.instanceHandle)){
+    const at=member.ordinal*GPU_INSTANCE_RECORD_STRIDE;
+    if(at+GPU_INSTANCE_RECORD_STRIDE>records.byteLength)return result(total,"unknown-instance-record");
+    const flags=records.getUint32(at+O.flags,true);
+    if(!(flags&F.Active)||(flags&F.Transparent))continue;
+    const rough=slots.get(records.getUint32(at+O.material_handle,true));
+    if(rough===undefined)return result(total,"unknown-material-slot");
+    if(nativeReflectionAlphaLowerBound(rough)>=maxAlpha){excludedRoughInstances++;continue;}
+    candidateInstances++;
+    if(flags&(F.WindAnimated|F.GeometryPending|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor))return result(total,"unbounded-displacement-or-impostor");
+    const box=product.certifiedRenderBounds(records.getUint32(at+O.geometry_record_index,true));
+    if(!box)return result(total,"uncertified-current-product");
+    const affine=Array.from({length:12},(_,j)=>records.getFloat32(at+O.current_affine+j*4,true));
+    const rect=conservativeSecondaryRasterRect(box,affine,vp,c.width,c.height,c.rate*(c.traceMode>=1?2:1),c.rate*(c.traceMode===2?2:1),c.traceWidth,c.traceHeight);
+    if(rect==="unknown")return result(total,"uncertain-clip-envelope");if(rect!=="empty")rects.push(rect);
+  }
+  return result(Math.min(total,conservativeRasterUnionPixels(rects)),"current-certified-primary-render-bounds");
+}
+
+/** Count the union of inclusive raster rectangles without touching every pixel
+ * or charging overlap to multiple receiver chunks. Every pixel whose true
+ * raster winner can be a glass receiver is covered. */
+export function conservativeRasterUnionPixels(rects:readonly Rect[]):number {
+  const events: {y:number;index:number;enter:boolean}[]=[];
+  for(let i=0;i<rects.length;i++){const r=rects[i]!;if(r[0]<=r[2]&&r[1]<=r[3])events.push({y:r[1],index:i,enter:true},{y:r[3]+1,index:i,enter:false});}
+  events.sort((a,b)=>a.y-b.y);
+  const active=new Set<number>();let area=0,previousY=events[0]?.y??0;
+  for(let i=0;i<events.length;){
+    const y=events[i]!.y;
+    if(y>previousY&&active.size>0){
+      const spans=[...active].map(j=>rects[j]!).sort((a,b)=>a[0]-b[0]);
+      let start=spans[0]![0],end=spans[0]![2]+1,width=0;
+      for(let k=1;k<spans.length;k++){const r=spans[k]!;if(r[0]>end){width+=end-start;start=r[0];end=r[2]+1;}else end=Math.max(end,r[2]+1);}
+      area+=(width+end-start)*(y-previousY);
+    }
+    while(i<events.length&&events[i]!.y===y){const e=events[i++]!;if(e.enter)active.add(e.index);else active.delete(e.index);}
+    previousY=y;
+  }
+  return area;
+}
+/** Conservative physical source capacity, distinct from actual GPU count.
+ * Every active transparent source is included (not just a material-name or
+ * transmission-factor proxy). Invalid, pending, WPO, extra geometry or
+ * uncertain source identity yields no certificate and the existing explicit
+ * overflow/pending admission path remains authoritative. */
+export function boundGlassReceiverPixels(runtime:GpuRenderWorldRuntime,scene:GpuScene|null|undefined,vp:ArrayLike<number>,width:number,height:number,extraGeometry:boolean):number|null {
+  if(!scene||extraGeometry||runtime.hasImpostors||!runtime.virtualGeometry?.certifiedRenderBounds)return null;
+  const records=scene.geometryTraversalRecords(runtime.instanceHandle),rects:Rect[]=[];let transparent=0;
+  for(const member of scene.geometryTraversalMembers(runtime.instanceHandle)){
+    const at=member.ordinal*GPU_INSTANCE_RECORD_STRIDE;if(at+GPU_INSTANCE_RECORD_STRIDE>records.byteLength)return null;
+    const flags=records.getUint32(at+O.flags,true);if(!(flags&F.Active)||!(flags&F.Transparent))continue;
+    transparent++;
+    if(flags&(F.WindAnimated|F.GeometryPending|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor))return null;
+    const box=runtime.virtualGeometry.certifiedRenderBounds(records.getUint32(at+O.geometry_record_index,true));if(!box)return null;
+    const affine=Array.from({length:12},(_,j)=>records.getFloat32(at+O.current_affine+j*4,true));
+    const rect=conservativeSecondaryRasterRect(box,affine,vp,width,height,1,1,width,height);
+    if(rect==="unknown")return null;if(rect!=="empty")rects.push(rect);
+  }
+  if(transparent!==runtime.transparentInstanceCount)return null;
+  const n=conservativeRasterUnionPixels(rects);return Math.max(1,Math.min(width*height,n));
 }

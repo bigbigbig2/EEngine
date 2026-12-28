@@ -18,10 +18,16 @@ export interface SecondaryUniformSolid {
  readonly affine?:readonly number[];
  readonly mirror?:boolean;
 }
+export interface SecondarySolidSource {
+ readonly boxIndex:number;readonly ordinal:number;readonly material:number;readonly product:number;readonly generation:number;
+ readonly castsShadow:boolean;
+}
 export interface SecondaryMediumBounds {
   readonly complete:boolean;
   readonly boxes:readonly SecondaryOpticalBox[];
   readonly uniformSolids?:readonly SecondaryUniformSolid[];
+  /** Actual resident solid geometry identity, independent of uniform optical closure proof. */
+  readonly solidSources?:readonly SecondarySolidSource[];
   /** All transparent first-hit boundaries, including genuinely thin sheets. */
   readonly boundary?:Readonly<{complete:boolean;boxes:readonly SecondaryOpticalBox[];candidateCount:number}>;
   readonly source?:Readonly<{rows:number;transmittingResident:number;thin:number;solid:number;pending:number;uncertified:number}>;
@@ -47,7 +53,7 @@ export function secondaryOpticalWorldBox(box:readonly number[],a:readonly number
  * Native optics classify thin sheets independently of raster demand. */
 export function collectSecondaryMediumBounds(records:DataView,count:number,slots:ReadonlyMap<number,SecondaryOpticalKind>,certified:(geometry:number)=>readonly number[]|undefined,expectedResident?:number,uniform?:ReadonlyMap<number,readonly[number,number,number,number]>):SecondaryMediumBounds{
   let complete=true,boundaryComplete=true,transmittingResident=0,thin=0,solid=0,pending=0,uncertified=0,candidateCount=0;
-  const boxes:SecondaryOpticalBox[]=[],boundary:SecondaryOpticalBox[]=[],uniformSolids:SecondaryUniformSolid[]=[];
+  const boxes:SecondaryOpticalBox[]=[],boundary:SecondaryOpticalBox[]=[],uniformSolids:SecondaryUniformSolid[]=[],solidSources:SecondarySolidSource[]=[];
   if(!Number.isSafeInteger(count)||count<0||records.byteLength<count*STRIDE){complete=false;boundaryComplete=false;count=0;}
   for(let i=0;i<count;i++){
     const o=i*STRIDE,flags=records.getUint32(o+O.flags,true);if((flags&F.Active)===0)continue;
@@ -70,7 +76,10 @@ export function collectSecondaryMediumBounds(records:DataView,count:number,slots
     }
     if(!world){uncertified++;boundaryComplete=false;if(kind==="solid")complete=false;continue;}
     boundary.push(world);if(kind==="solid"){
-      const boxIndex=boxes.length;boxes.push(world);const optics=uniform?.get(slot);
+      const boxIndex=boxes.length;boxes.push(world);
+      solidSources.push(Object.freeze({boxIndex,ordinal:i,material:slot,product:records.getUint32(o+O.product_table_slot,true),
+        generation:records.getUint32(o+O.geometry_generation,true),castsShadow:(flags&F.CastsShadow)!==0}));
+      const optics=uniform?.get(slot);
       if(optics&&(flags&F.VirtualGeometry)!==0&&(flags&F.AlphaTested)===0)uniformSolids.push(Object.freeze({
         boxIndex,ordinal:i,material:slot,product:records.getUint32(o+O.product_table_slot,true),
         generation:records.getUint32(o+O.geometry_generation,true),reference:records.getUint32(o+O.geometry_record_index,true),optics,
@@ -78,7 +87,7 @@ export function collectSecondaryMediumBounds(records:DataView,count:number,slots
     }
   }
   if(expectedResident!==undefined&&expectedResident!==transmittingResident){complete=false;boundaryComplete=false;}
-  return Object.freeze({complete,boxes:Object.freeze(boxes),...(uniform?{uniformSolids:Object.freeze(uniformSolids)}:{}),boundary:Object.freeze({complete:boundaryComplete,boxes:Object.freeze(boundary),candidateCount}),source:Object.freeze({rows:count,transmittingResident,thin,solid,pending,uncertified})});
+  return Object.freeze({complete,boxes:Object.freeze(boxes),solidSources:Object.freeze(solidSources),...(uniform?{uniformSolids:Object.freeze(uniformSolids)}:{}),boundary:Object.freeze({complete:boundaryComplete,boxes:Object.freeze(boundary),candidateCount}),source:Object.freeze({rows:count,transmittingResident,thin,solid,pending,uncertified})});
 }
 export function currentSecondaryMediumBounds(runtime:GpuRenderWorldRuntime,scene:GpuScene):SecondaryMediumBounds{
   const slots=runtime.nativeMaterials?.secondaryOpticalSlots;

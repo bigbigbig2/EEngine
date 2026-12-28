@@ -76,7 +76,7 @@ function isPlainObject(value) {
 }
 
 /**
- * Exact `FgiPath` word stride matching `giForwardPathBytes(dielectric, medium) / 4`:
+ * Archived v2 `FgiPath` word stride (before compact PathID/one gas fold):
  *   - Base `FgiPath` (`state`, `local`, `throughput`, `position`): 16 words (64 B)
  *   - `GiPathMedium` (`header` + 4 x `(identity: vec4u, optics: vec4f)`): 36 words (144 B)
  *   - Volumetric segment (`segmentS`, `segmentT`, `skySource`, `eventPosition`, `eventCoeff`, `eventDirection`): 24 words (96 B)
@@ -89,6 +89,10 @@ export function expectedSecondaryPathWords(dielectric = false, medium = false) {
   );
 }
 
+/** Version3 private packed arena's per-PathID charged storage (header/table
+ * are separate, as recorded by its current source receipt). */
+export function expectedPackedSecondaryPathWords(dielectric=false,medium=false,uniformStack=false){return 16+(dielectric?(uniformStack?8:36):0)+(medium?16:0);}
+
 /**
  * Validates that a captured secondary census row conforms to the v2 schema
  * (`GI_MEDIUM_IDENTITY_VERSION = 3`, `GI_MEDIUM_CERT_HEADER_VEC4S = 4`) and
@@ -99,7 +103,8 @@ export function verifySecondaryCensusLayout(row) {
   if (!row || typeof row !== "object") {
     return Object.freeze({ valid: false, reasons: Object.freeze(["missing census row"]) });
   }
-  if (row.schemaVersion !== SECONDARY_CENSUS_SCHEMA.schemaVersion) {
+  const packed=row.schemaVersion===3;
+  if (!packed && row.schemaVersion !== SECONDARY_CENSUS_SCHEMA.schemaVersion) {
     reasons.push(
       `census schemaVersion mismatch: expected ${SECONDARY_CENSUS_SCHEMA.schemaVersion}, got ${String(row.schemaVersion)}`
     );
@@ -114,7 +119,8 @@ export function verifySecondaryCensusLayout(row) {
       `mediumCertHeaderVec4s mismatch: expected ${SECONDARY_CENSUS_SCHEMA.mediumCertHeaderVec4s}, got ${String(row.mediumCertHeaderVec4s)}`
     );
   }
-  const expectedWords = expectedSecondaryPathWords(row.dielectric, row.medium);
+  if(packed&&(row.pathArenaVersion!==2||typeof row.uniformStack!=="boolean"||typeof row.compactFacts!=="boolean"||typeof row.compactMaterials!=="boolean"||row.compactFacts!==row.compactMaterials))reasons.push("missing or inconsistent packed arena identity");
+  const expectedWords = packed?expectedPackedSecondaryPathWords(row.dielectric,row.medium,row.uniformStack):expectedSecondaryPathWords(row.dielectric, row.medium);
   if (row.pathWords !== expectedWords) {
     reasons.push(
       `pathWords mismatch for dielectric=${Boolean(row.dielectric)} medium=${Boolean(row.medium)}: expected ${expectedWords}, got ${String(row.pathWords)}`

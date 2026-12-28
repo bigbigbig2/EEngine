@@ -69,7 +69,13 @@ export function sssrMirrorQueueCapacity(tiles: number): number {
  *  [0]=activeTiles, [1]=cwbvhMissCount, [2]=sdfMissCount, [3]=secTileCount,
  *  [4..67]=binHist[64], [68]=totalTraceRays, [72..135]=binOffsets[64], [136..199]=binCursors[64],
  *  [200..263]=missBinHist[64], [264..327]=missBinOffsets[64], [328..391]=missBinCursors[64] -> 400 u32 = 1600 B. */
-export const SSSR_COUNT_BYTES = 1600;
+export const SSSR_COUNT_BYTES = 1636; // through actual ordinary coarse fallback count (408)
+/** Actual current-chart estimate subset, disjoint from exact completion. */
+export const REFL_PROVISIONAL_ESTIMATE_OFFSET=400*4;
+/** Actual ordinary coarse query population, accepted scene-radiance hits, exact fallback. */
+export const REFL_COARSE_ATTEMPT_OFFSET=406*4;
+export const REFL_COARSE_ACCEPT_OFFSET=407*4;
+export const REFL_COARSE_FALLBACK_OFFSET=408*4;
 /** Cumulative GPU world-fallback reflection ray demand across primary and secondary batches. */
 export const REFL_WORLD_WORK_COUNT_OFFSET = 392 * 4;
 /** Actual medium pending samples; not cleared by secondary continuation. */
@@ -92,7 +98,7 @@ export function reflectionChunkCount(capacity:number,chunkSize=REFL_HITLIGHT_CHU
 /** Private shared-only encoded stride; material capacity remains independently
  * qualified by the actual world/secondary owner. Factor1 is legacy bitwise. */
 export function reflectionSharedChunkSize(admitted:number):number {
-  return REFL_HITLIGHT_CHUNK_SIZE*(Number.isFinite(admitted)?Math.max(1,Math.min(6,Math.floor(admitted/REFL_HITLIGHT_CHUNK_SIZE))):1);
+  return REFL_HITLIGHT_CHUNK_SIZE*(Number.isFinite(admitted)?Math.max(1,Math.min(128,Math.floor(admitted/REFL_HITLIGHT_CHUNK_SIZE))):1);
 }
 export const REFL_MIRROR_ARGS_SLOT = 1;
 export function reflectionMirrorArgsOffset(chunk: number): number {
@@ -112,6 +118,7 @@ export const SSSR_SPARSE_DENOISE_ARGS_OFFSET = 32;
 export const SSSR_TRACE_RAYS_ARGS_OFFSET = 48;
 export const REFL_SCATTER_ARGS_OFFSET = 64;
 export const REFL_WORLD_SHADE_ARGS_OFFSET = 80;
+export const REFL_COARSE_ARGS_OFFSET = 96;
 export const REFL_COMPACT_ARGS_OFFSET = 112;
 export const REFL_SEC_DENOISE_ARGS_OFFSET = 128;
 export const REFL_CHUNK64_ARGS_OFFSET = 144;
@@ -453,12 +460,15 @@ fn refl_primary_history_meta_word(work_coord:vec2u,work_dims:vec2u,bank_words:u3
   return bank_words-min(pixels,bank_words)+work_coord.y*work_dims.x+work_coord.x;
 }
 fn refl_primary_meta_pack(source:u32,sub:u32,lobe:u32,valid:bool)->u32 {
-  return (source&0x03ffffffu)|((sub&3u)<<26u)|((lobe&1u)<<28u)|select(0u,1u<<29u,valid);
+  // Bit31 tags a display-only current surface incident observation with
+  // actual source identity. It must never be confused with exact endpoint
+  // history or bit30 independent-observation aggregate mode.
+  return (source&0x83ffffffu)|((sub&3u)<<26u)|((lobe&1u)<<28u)|select(0u,1u<<29u,valid);
 }
 fn refl_primary_meta_sub(m:u32)->u32 {return (m>>26u)&3u;}
 fn refl_primary_meta_lobe(m:u32)->u32 {return (m>>28u)&1u;}
 fn refl_primary_meta_valid(m:u32)->bool {return (m&(1u<<29u))!=0u;}
-fn refl_primary_meta_source(m:u32)->u32 {return m&0x03ffffffu;}
+fn refl_primary_meta_source(m:u32)->u32 {return m&0x83ffffffu;}
 `;
 
 export const REFL_SECONDARY_POOL_WGSL = reflSecondaryPoolWgsl("secondary_base");
@@ -681,7 +691,9 @@ export function planSssrCapacity(
   signalCapture = false,
   reflectionResolution: ScreenSpaceReflectionResolution = "low-rate",
   sourceHeight=false,secondaryExact=false,secondaryExtended=false,sharedTransport=false,
-  admittedSharedChunkSize=REFL_HITLIGHT_CHUNK_SIZE
+  admittedSharedChunkSize=REFL_HITLIGHT_CHUNK_SIZE,
+  preferSingleSecondaryDomain=sharedTransport,
+  secondaryDomainTiles?:number
 ): SssrCapacity {
   if (
     ![width, height].every(
@@ -726,10 +738,28 @@ export function planSssrCapacity(
     traceTiles,
     traceWidth,
     traceHeight,
-    expandSecondary ? 16384 : 1024,
-    expandSecondary ? 2 : 4,
+    secondaryDomainTiles??(preferSingleSecondaryDomain ? traceTiles : expandSecondary ? 16384 : 1024),
+    (preferSingleSecondaryDomain||secondaryDomainTiles!==undefined) ? 1 : expandSecondary ? 2 : 4,
     workWidth,workHeight,halfWidth,halfHeight
   );
+  // Full current-domain pool is preferred. If actual owner/device capacity
+  // prevents it, find the largest admissible complete per-slot batch rather
+  // than immediately dropping to the historical fixed 1024-tile partition.
+  // All other current tiles still receive exact in-command continuation.
+  const retrySmallerSecondary=(error:string):SssrCapacity=>{
+    if(!preferSingleSecondaryDomain)throw new RangeError(error);
+    let low=Math.min(64,traceTiles),high=secondaryLayout.maxSecondaryTiles-1;
+    let best:SssrCapacity|undefined;
+    while(low<=high){
+      const mid=low+Math.floor((high-low)/2);
+      try{
+        const candidate=planSssrCapacity(width,height,limits,memory,debug,_lobeCount,signalCapture,reflectionResolution,sourceHeight,secondaryExact,secondaryExtended,sharedTransport,admittedSharedChunkSize,false,mid);
+        best=candidate;low=mid+1;
+      }catch(e){if(!(e instanceof RangeError))throw e;high=mid-1;}
+    }
+    if(best)return best;
+    throw new RangeError(error);
+  };
   const statisticsBankBytes=(secondaryLayout.primaryMetaOffsetWords+secondaryLayout.primaryMetaBankWords)*4;
   const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
   const mirrorQueueCapacity = rayQueueCapacity;
@@ -766,7 +796,7 @@ export function planSssrCapacity(
       statisticsBankBytes
     ) > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
   ) {
-    throw new RangeError("SSSR work surface exceeds storage binding capacity");
+    return retrySmallerSecondary("SSSR work surface exceeds storage binding capacity");
   }
   const groupLimit = limits.maxComputeWorkgroupsPerDimension;
   if (
@@ -776,7 +806,7 @@ export function planSssrCapacity(
     traceTiles > groupLimit * groupLimit ||
     groupLimit < Math.ceil(hitLightChunkSize/32)
   ) {
-    throw new RangeError("SSSR dispatch exceeds two-dimensional capacity");
+    return retrySmallerSecondary("SSSR dispatch exceeds two-dimensional capacity");
   }
   if (
     limits.maxStorageTexturesPerShaderStage < 4 ||
@@ -826,7 +856,7 @@ export function planSssrCapacity(
   const activeBytes =
     ownedBytes + (debug ? 4 * workPixels : 0) + (signalCapture ? 8 * workPixels : 0);
   if (activeBytes > resolveSssrMemorySettings(memory).maxBytes) {
-    throw new RangeError("SSSR active working set exceeds its memory ceiling");
+    return retrySmallerSecondary("SSSR active working set exceeds its memory ceiling");
   }
   return Object.freeze({
     lobeCount: 1,

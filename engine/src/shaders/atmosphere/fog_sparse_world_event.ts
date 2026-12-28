@@ -78,14 +78,78 @@ fn fog_sparse_local_event(interval:FogWorldInterval,start:f32,rate:f32,escape:bo
 }
 // RGB hero channel 0..2 selects an actual authored coefficient; 3 retains
 // the original true gray scalar process with full RGB scattering.
-fn fog_sparse_component(v:vec3f,channel:u32)->f32{return v[select(channel,0u,channel>=3u)];}
+fn fog_sparse_component(v:vec3f,channel:u32)->f32{
+ if channel==4u{return max(v.x,max(v.y,v.z));} // actual full-RGB mixture event normalization
+ return v[select(channel,0u,channel>=3u)];
+}
 fn fog_sparse_mask(channel:u32)->vec3f{return select(select(vec3f(0),vec3f(1),vec3u(0,1,2)==vec3u(channel)),vec3f(1),channel>=3u);}
 fn fog_sparse_masked(v:vec3f,channel:u32)->vec3f{return select(vec3f(0),v,fog_sparse_mask(channel)>vec3f(0));}
-fn fog_sparse_hero_channel(key:f32)->u32{return select(3u,u32(key)-1u,key>=1.0&&key<=3.0);}
+fn fog_sparse_hero_channel(key:f32)->u32{if key==4.0{return 4u;}return select(3u,u32(key)-1u,key>=1.0&&key<=3.0); }
 fn fog_sparse_profile_gray(f:FogParameters,volumes:ptr<storage,array<FogLocalVolume>,read>)->bool{
  if f.control_and_counts.y>arrayLength(volumes)||!all(f.primary_extinction_falloff.rgb==vec3f(f.primary_extinction_falloff.r)){return false;}
  for(var i=0u;i<f.control_and_counts.y;i++){let v=(*volumes)[i];if !all(v.extinction_density.rgb==vec3f(v.extinction_density.r)){return false;}}
  return true;
+}
+fn fog_sparse_rgb_mix_eligible(f:FogParameters)->bool {
+ if !fog_is_enabled(f)||!fog_sparse_analytic_profile(f){return false;}
+ let sigma=f.primary_extinction_falloff.rgb;let hi=max(sigma.x,max(sigma.y,sigma.z));let lo=min(sigma.x,min(sigma.y,sigma.z));
+ // This is an admissible variance/support choice, not an extinction clamp.
+ // Positive equal-gray retains its existing analog path without a new RNG.
+ return hi>lo&&lo>=hi*0.5&&lo>0.0;
+}
+// Marginalize the actually uniform channel proposal J. The common exp(-minσ H)
+// cancels exactly, so even very long (but finite) flights do not underflow
+// all three terms. Event ratio uses max actual coefficient because the existing
+// phase/NEE divide by the event's actual max extinction at this same position.
+fn fog_sparse_rgb_mix_ratio(origin:vec3f,d:vec3f,distance:f32,escape:bool,event:bool,f:FogParameters)->vec4f {
+ if !fog_sparse_rgb_mix_eligible(f){return vec4f(0);}
+ let column=fog_sparse_analytic_column(origin,d,distance,escape,f);if !column.valid||column.infinite{return vec4f(0);}
+ let sigma=f.primary_extinction_falloff.rgb;let hi=max(sigma.x,max(sigma.y,sigma.z));let lo=min(sigma.x,min(sigma.y,sigma.z));
+ let relative=exp(-(sigma-vec3f(lo))*column.value);
+ // Scale sigma by hi first: identical event ratio avoids underflow of the
+ // denominator even with small positive authored coefficients.
+ let denominator=dot(relative*select(vec3f(1),sigma/hi,event),vec3f(0.3333333333333333));
+ if !(denominator>0.0&&denominator<=1.000001){return vec4f(0);}
+ let ratio=relative/denominator;
+ return vec4f(ratio,f32(all(ratio>=vec3f(0))&&all(ratio<=vec3f(FOG_EVENT_INFINITY))));
+}
+fn fog_sparse_analytic_event_channel(origin:vec3f,d:vec3f,distance:f32,escape:bool,f:FogParameters,seed:ptr<function,u32>,channel:u32)->FogSparseEvent {
+ let unknown=FogSparseEvent(origin,0.0,vec3f(0),0.0,2u,0u,channel);
+ let limit=select(distance,FOG_EVENT_INFINITY,escape);let sigma=f.primary_extinction_falloff.rgb;
+ if !fog_sparse_analytic_profile(f)||channel>3u||(channel==3u&&!all(sigma==vec3f(sigma.r)))||
+    !(limit>0.0&&dot(d,d)>0.99&&dot(d,d)<1.01)||!all(abs(origin)<=vec3f(FOG_EVENT_INFINITY)){return unknown;}
+ if !fog_is_enabled(f){return FogSparseEvent(origin,limit,vec3f(0),0,0u,0u,channel);}
+ let rate=fog_sparse_component(sigma,channel);
+ let a=fog_sparse_layer_event(origin.y,d.y,0.0,limit,f.height_range_and_flags.x,f.primary_extinction_falloff.w,rate,escape,seed);
+ let b=fog_sparse_layer_event(origin.y,d.y,0.0,limit,f.height_range_and_flags.z,f.height_range_and_flags.w,rate*max(f.second_layer_and_noise.x,0.0),escape,seed);
+ if !a.valid||!b.valid{return unknown;}let t=min(a.t,b.t);
+ if t==FOG_EVENT_INFINITY{return FogSparseEvent(origin,limit,vec3f(0),0.0,0u,1u,channel);}
+ let p=origin+d*t;let height=fog_world_height_base(p,f);let ext=sigma*height;let scattering=f.primary_scattering_g.rgb*height;
+ let selected=fog_sparse_component(ext,channel);
+ if !(selected>0.0&&selected<=FOG_EVENT_INFINITY)||!all(scattering>=vec3f(0))||!all(scattering<=ext)||!all(ext<=vec3f(FOG_EVENT_INFINITY)){return unknown;}
+ return FogSparseEvent(p,t,fog_sparse_masked(scattering,channel),selected,1u,1u,channel);
+}
+struct FogSparseMixedFlight{event:FogSparseEvent,proposal:u32}
+// Authored fog emission is j=σ_t.rgb*color. A mixed event uses max σ_t
+// as the normalization for ALL volume source terms; scattering terms already
+// divide by event.sigmaT, whereas constant emissive color needs this factor.
+fn fog_sparse_event_emissive_scale(event:FogSparseEvent,f:FogParameters)->vec3f {
+ if event.channel!=4u{return vec3f(1);}
+ let sigma=f.primary_extinction_falloff.rgb;let hi=max(sigma.x,max(sigma.y,sigma.z));
+ if !(hi>0.0)||!fog_sparse_analytic_profile(f){return vec3f(0);}
+ return sigma/hi;
+}
+fn fog_sparse_rgb_mix_event(origin:vec3f,d:vec3f,distance:f32,escape:bool,f:FogParameters,seed:ptr<function,u32>)->FogSparseMixedFlight {
+ let unknown=FogSparseEvent(origin,0.0,vec3f(0),0.0,2u,0u,4u);
+ if !fog_sparse_rgb_mix_eligible(f){return FogSparseMixedFlight(unknown,4u);}
+ let pick=fog_sparse_pick(seed,3u);if pick.y!=1u{return FogSparseMixedFlight(unknown,4u);}
+ let q=fog_sparse_analytic_event_channel(origin,d,distance,escape,f,seed,pick.x);
+ if q.kind==2u{return FogSparseMixedFlight(unknown,4u);}
+ if q.kind==0u{return FogSparseMixedFlight(FogSparseEvent(origin,q.t,vec3f(0),0.0,0u,q.attempts,4u),pick.x);}
+ let height=fog_world_height_base(q.position,f);let ext=f.primary_extinction_falloff.rgb*height;let scattering=f.primary_scattering_g.rgb*height;
+ let m=fog_sparse_component(ext,4u);
+ if !(m>0.0&&m<=FOG_EVENT_INFINITY)||!all(scattering>=vec3f(0))||!all(scattering<=ext){return FogSparseMixedFlight(unknown,4u);}
+ return FogSparseMixedFlight(FogSparseEvent(q.position,q.t,scattering,m,1u,q.attempts,4u),pick.x);
 }
 // kind: 0 = actual sampled no gas event before world hit/escape,
 // 1 = actual extinction event with full physical RGB scattering,
@@ -97,6 +161,7 @@ fn fog_sparse_world_event_channel(origin:vec3f,d:vec3f,distance:f32,escape:bool,
  if !fog_is_enabled(f){return FogSparseEvent(origin,limit,vec3f(0),0,0u,0u,channel);}
  let primary=f.primary_extinction_falloff.rgb;
  if channel>3u||!all(primary>=vec3f(0))||(channel==3u&&!all(primary==vec3f(primary.r))){return unknown;}
+ if fog_sparse_analytic_profile(f){return fog_sparse_analytic_event_channel(origin,d,distance,escape,f,seed,channel);}
  for(var i=0u;i<f.control_and_counts.y;i++){
   let v=(*volumes)[i];if !all(v.extinction_density.rgb>=vec3f(0))||!(v.extinction_density.w>=0.0)||(channel==3u&&!all(v.extinction_density.rgb==vec3f(v.extinction_density.r))){return unknown;}
  }

@@ -3,13 +3,14 @@ import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironm
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
-import { captureAmortizationOff, captureOverrideRevision } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff, captureOverrideRevision, captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
 import { abortCaptureTaps, commitCaptureTaps } from "../../devtools/CaptureTaps.js";
 import {
   notifyAgentBridgeFrame,
   shouldAutoAttachAgentBridge
 } from "../../devtools/AgentBridge.js";
 import {secondaryDirectEnvironmentDemand} from "../gi/SecondaryTransport.js";
+import {packRectAreaLightRecord,packPointLightRecord,packSpotLightRecord,LIGHT_FLAG_TWO_SIDED,LIGHT_FLAG_AUTHORED_DIRECTIONAL,LIGHT_FLAG_SOURCE_SHADOW} from "../../gpu/LightDatabase.js";
 import { GiRenderer, type GiRendererFrame } from "../gi/GiRenderer.js";
 import {
   GI_LEASE_MAX_BYTES_PERFORMANCE,
@@ -124,7 +125,7 @@ import type { OctahedralImpostorHandle } from "../foliage/OctahedralImpostorAtla
 import type { Geometry } from "../../geometry/Geometry.js";
 import type { Mesh } from "../../scene/Mesh.js";
 import { FrameProgramCache, frameUsesDeferredGBuffer, type FrameProgram } from "../program/FrameProgram.js";
-import { StartupOpticalReceipt, canCompleteStartupOptical, type OpticalFrameVerdict, type OpticalDomain } from "../program/StartupOpticalReceipt.js";
+import { StartupOpticalReceipt, StartupOpticalDomainProgress, canCompleteStartupOptical, type OpticalFrameVerdict, type OpticalDomain } from "../program/StartupOpticalReceipt.js";
 import { prepareStartupGeometryQualification } from "../program/StartupGeometryQualification.js";
 import { assertFrameProgramBindings, type SceneFrameBindings } from "../program/FrameProgramBindings.js";
 import { lowerFrameProgram, type FrameProgramOwners } from "../program/FrameProgramLowering.js";
@@ -363,7 +364,7 @@ export class Renderer {
     firstViewAdmission: null as (SceneAdmissionEvidence & { prepareMs: number }) | null
   };
   private lastStartupSceneSubmitAt: number | null = null;
-  private startupOpticalSession: { readonly scene: Scene; readonly view: View; readonly state: ViewRenderState; readonly world: WorldRenderState; readonly sceneEpoch: number; readonly worldEpoch: number; readonly deviceEpoch: number; readonly token: object } | null = null;
+  private startupOpticalSession: { readonly scene: Scene; readonly view: View; readonly state: ViewRenderState; readonly world: WorldRenderState; readonly sceneEpoch: number; readonly worldEpoch: number; readonly deviceEpoch: number; readonly token: object;readonly progress:StartupOpticalDomainProgress } | null = null;
 
   initializationEvidence(scene?: Scene) {
     const pipelines = this.pipelinePreparationEvidence();
@@ -649,7 +650,7 @@ export class Renderer {
       // LPT scheduling: enqueue the heaviest PSOs first so they never form a long tail at the end of the worker queue.
       if (hasRefractiveTransmission) {
         jobs.push(state.solidGlassRefraction.prepareSharedTransport());
-        if(wantShadowCwbvh)jobs.push(state.refractiveCaustics.prepare());
+        if(wantShadowCwbvh)jobs.push(state.refractiveCaustics.prepare(undefined,false,false,captureSceneFieldCandidate()));
       }
       jobs.push(
         this._visibilityFeature.preparePipelines(
@@ -1769,7 +1770,7 @@ export class Renderer {
               },
               () => {
                 void this._defaultViewState.solidGlassRefraction.prepareSharedTransport().catch(() => undefined);
-                void this._defaultViewState.refractiveCaustics.prepare().catch(() => undefined);
+                void this._defaultViewState.refractiveCaustics.prepare(undefined,false,false,captureSceneFieldCandidate()).catch(() => undefined);
               }
             );
           }
@@ -5436,7 +5437,8 @@ export class Renderer {
             hasSources,
             diagnostic,
             signalCapture,
-            previewMediumBounds
+            previewMediumBounds,
+            !this._globalIlluminationSettings.enabled || !native.giConsumed || world.gi?.cost.worldReady===true
           );
           if(reservation==="pending-dependency"){
             const tasks=state.secondaryTransport.reflectionReservationTasks(previousOptical,requestedFog,hasSources);
@@ -6183,7 +6185,7 @@ export class Renderer {
                 camera.worldMatrix[13]!,
                 camera.worldMatrix[14]!
               ],
-              trailingTransactions: this._frameCoordinator.hasPendingTransactions,
+              trailingTransactions: this._frameCoordinator.hasPendingSceneTransactions,
               demand: worldQueryDemand,
               windOwner:view.globalWind,
               windSnapshot:scene.wind.snapshot(),
@@ -6247,7 +6249,7 @@ export class Renderer {
                   : (((environmentGeneration ?? world.physical?.queryGeneration ?? 0) + state.lightningEpoch * 0x10000) & 0x7fffffff) >>> 0,
               resetHistory: cameraCut || cameraChanged || lightningEdgeOrActive,
               // Prepared transactions join this frame's submit and run their pre-finish work after GI.
-              trailingTransactions: this._frameCoordinator.hasPendingTransactions,
+              trailingTransactions: this._frameCoordinator.hasPendingSceneTransactions,
               sunShadowEnabled:
                 environmentSource === "physical" &&
                 sun.solarEnabled &&
@@ -6746,7 +6748,7 @@ export class Renderer {
           readonly distSq: number;
           readonly convex: boolean;
         }> = [];
-        const disableCausticDemandCulling = captureAmortizationOff("transport.disable-caustic-demand-culling");
+        const disableCausticDemandCulling = captureSceneFieldCandidate() || !captureAmortizationOff("revert.transport-caustic-demand-truncate") || captureAmortizationOff("transport.disable-caustic-demand-culling");
         let preCulledCausticCasterCount = 0;
         const preCulledCausticCasterBoxes: Array<{
           readonly min: readonly [number, number, number];
@@ -6911,7 +6913,7 @@ export class Renderer {
               (0.5 * (z0 + z1) - camZ) ** 2;
             const matTrans = Number(mat.transmission_factor ?? 0);
             const eligibleSmoothCausticCaster =
-              matTrans >= 0.95 && matThick > 1e-5 && matRough < 0.22;
+              captureSceneFieldCandidate()?matTrans>0:matTrans >= 0.95 && matThick > 1e-5 && matRough < 0.22;
             const inCausticCone =
               inFrustum ||
               boxInSunCone(
@@ -7069,14 +7071,22 @@ export class Renderer {
           refractiveCasterBounds: foundRefractiveBounds
             ? { min: [rCastMinX, rCastMinY, rCastMinZ] as const, max: [rCastMaxX, rCastMaxY, rCastMaxZ] as const }
             : null,
-          refractiveCasters: refractiveItems.map(({ min, max, convex }) => ({
+          refractiveCasters: captureSceneFieldCandidate()?secondaryMediumBounds.boxes.map((box,index)=>{
+            // Same frozen source row/geometry tuple as exact secondary medium
+            // boundary handling. One nominated physical first caster per job;
+            // never merge unrelated identity envelopes into ownership.
+            const source=secondaryMediumBounds.solidSources?.find(s=>s.boxIndex===index);
+            return {min:box.min,max:box.max,singleConvex:false,sunUnoccluded:false,opaqueBlockers:opaqueShadowBoxes,
+              sourceIdentity:source?[source.ordinal,source.material,source.product,source.generation] as const:undefined,causticCastsShadow:source?.castsShadow};
+          }).filter(c=>c.causticCastsShadow!==false):refractiveItems.map(({ min, max, convex }) => ({
             min,
             max,
             singleConvex: convex,
-            sunUnoccluded: isCasterSunClear(min, max),
+            sunUnoccluded: !disableCausticDemandCulling&&isCasterSunClear(min, max),
             opaqueBlockers: opaqueShadowBoxes
           })),
           preCulledCausticCasterCount,
+          unsupportedWorldCausticCasterCount:Math.max(0,(secondaryMediumBounds.source?.solid??0)-secondaryMediumBounds.boxes.length),
           preCulledCausticCasterBoxes,
           transparentCasterBounds: foundTransCaster
             ? {
@@ -7454,18 +7464,21 @@ export class Renderer {
             lights: undefined as
               | readonly import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput[]
               | undefined,
+            rectLights:undefined as readonly import("../lighting/RefractiveCausticsPass.js").CausticRectLightInput[]|undefined,
             preCulledEmitterCount: 0,
             hasPositivePunctual: false
           };
         }
-        const disableCausticDemandCulling = captureAmortizationOff("transport.disable-caustic-demand-culling");
+        const disableCausticDemandCulling = captureSceneFieldCandidate() || !captureAmortizationOff("revert.transport-caustic-demand-truncate") || captureAmortizationOff("transport.disable-caustic-demand-culling");
         const camX = camera.worldMatrix[12]!;
         const camY = camera.worldMatrix[13]!;
         const camZ = camera.worldMatrix[14]!;
         const candidates: Array<{
           readonly score: number;
-          readonly spec: import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput;
+          readonly spec: import("../lighting/RefractiveCausticsPass.js").CausticPunctualLightInput;
         }> = [];
+        const rectLights:import("../lighting/RefractiveCausticsPass.js").CausticRectLightInput[]=[];
+        const actualRange=(value:number)=>Number.isFinite(value)&&value>0&&value<1e18?value:3.402823466e38;
         let preCulledEmitterCount = 0;
         let hasPositivePunctual = false;
         const overlapsAnyCausticCaster = (px: number, py: number, pz: number, range: number): boolean => {
@@ -7491,83 +7504,57 @@ export class Renderer {
           return false;
         };
         for (const light of scene.lights.elements) {
-          const anyLight = light as {
-            isPointLight?: boolean;
-            isSpotLight?: boolean;
-            intensity: number;
-            distance?: number;
-            radius?: number;
-            casts_shadow: boolean;
-            color: { r: number; g: number; b: number };
-            worldMatrix: ArrayLike<number>;
-            forward?: { x: number; y: number; z: number };
-            angle?: number;
-            penumbra?: number;
-          };
-          const isSpot = anyLight.isSpotLight === true;
-          const isPoint = anyLight.isPointLight === true;
-          if ((!isSpot && !isPoint) || !(anyLight.intensity > 0)) {
+          const area=light as import("../../light/RectAreaLight.js").RectAreaLight;
+          if(area.isRectAreaLight){
+            // Same authoritative physical source already used by direct/GI.
+            // Scratch record arrays are copied before the next light packs.
+            const r=packRectAreaLightRecord(area);
+            const rgb=[r.color[0]!,r.color[1]!,r.color[2]!] as const;
+            const authoredDirectional=(r.flags&LIGHT_FLAG_AUTHORED_DIRECTIONAL)!==0;
+            if(!rgb.some(v=>v>0)&&!authoredDirectional)continue;
+            const pos=[r.position[0]!,r.position[1]!,r.position[2]!] as const;
+            const right=[r.right_half[0]!,r.right_half[1]!,r.right_half[2]!] as const;
+            const up=[r.up_half[0]!,r.up_half[1]!,r.up_half[2]!] as const;
+            const range=actualRange(r.distance);
+            // Receiver attenuation is applied after actual photon transport.
+            // A caster-center range cut is only the explicit old capture,
+            // never a physical positive-support exclusion.
+            if(!disableCausticDemandCulling&&!overlapsAnyCausticCaster(...pos,range+Math.hypot(...right,...up)))continue;
+            hasPositivePunctual=true;
+            rectLights.push({position:pos,direction:[r.direction[0]!,r.direction[1]!,r.direction[2]!],rightHalf:right,upHalf:up,radiance:rgb,range,twoSided:(r.flags&LIGHT_FLAG_TWO_SIDED)!==0,smoothM2:r.quadratic_smooth,authoredDirectional,sourceId:light.id,sourceGeneration:scene.lights.version});
             continue;
           }
-          const cr = anyLight.color.r * anyLight.intensity;
-          const cg = anyLight.color.g * anyLight.intensity;
-          const cb = anyLight.color.b * anyLight.intensity;
-          const peak = Math.max(cr, cg, cb);
-          if (!(peak > 0)) {
-            continue;
-          }
-          const px = anyLight.worldMatrix[12]!;
-          const py = anyLight.worldMatrix[13]!;
-          const pz = anyLight.worldMatrix[14]!;
-          const smoothM2 = internalQuadraticSmooth(light);
-          const effRange =
-            smoothM2 > 0
-              ? Number(anyLight.distance ?? 0)
-              : Number(anyLight.distance ?? 0) > 0 && Number(anyLight.distance ?? 0) < 1e5
-                ? Number(anyLight.distance)
-                : 4096.0;
-          const overlaps = overlapsAnyCausticCaster(px, py, pz, effRange);
-          if (!overlaps) {
-            continue;
-          }
-          hasPositivePunctual = true;
-          if (!disableCausticDemandCulling && peak <= 1e-4) {
-            preCulledEmitterCount++;
-            continue;
-          }
-          const distSq = (px - camX) * (px - camX) + (py - camY) * (py - camY) + (pz - camZ) * (pz - camZ);
-          if (!disableCausticDemandCulling && distSq > 48 * 48) {
-            preCulledEmitterCount++;
-            continue;
-          }
-          const angle = isSpot ? Number(anyLight.angle ?? 0.5) : Math.PI;
-          const penumbra = isSpot ? Number(anyLight.penumbra ?? 0.15) : 0;
-          const cosOuter = isSpot ? Math.cos(angle) : -1.0;
-          const cosInner = isSpot ? Math.cos(angle * (1 - penumbra)) : -0.99;
-          const fwd = anyLight.forward;
-          candidates.push({
-            score: peak / Math.max(distSq, 1.0),
-            spec: {
-              position: [px, py, pz] as const,
-              range: effRange,
-              colorIntensity: [cr, cg, cb] as const,
-              isSpot,
-              direction: isSpot && fwd ? ([fwd.x, fwd.y, fwd.z] as const) : ([0, -1, 0] as const),
-              cosOuter,
-              invCosRange: isSpot ? 1.0 / Math.max(cosInner - cosOuter, 1e-4) : 1.0,
-              castsShadow: Boolean(anyLight.casts_shadow),
-              radius: smoothM2 > 0 ? Number(anyLight.radius ?? 0) : Math.max(Number(anyLight.radius ?? 0.01), 0.01),
-              smoothM2
-            }
-          });
+          const spot=light as import("../../light/SpotLight.js").SpotLight;
+          const point=light as import("../../light/PointLight.js").PointLight;
+          if(!spot.isSpotLight&&!point.isPointLight)continue;
+          const sr=spot.isSpotLight?packSpotLightRecord(spot):null;
+          const r=sr??packPointLightRecord(point);
+          const cr=r.color[0]!,cg=r.color[1]!,cb=r.color[2]!;
+          const peak=Math.max(cr,cg,cb);
+          if(!(peak>0))continue;
+          const px=r.position[0]!,py=r.position[1]!,pz=r.position[2]!;
+          const smoothM2=r.quadratic_smooth;
+          const effRange=actualRange(r.distance);
+          if(!disableCausticDemandCulling&&!overlapsAnyCausticCaster(px,py,pz,effRange+Math.max(0,r.radius)))continue;
+          hasPositivePunctual=true;
+          if(!disableCausticDemandCulling&&peak<=1e-4){preCulledEmitterCount++;continue;}
+          const distSq=(px-camX)**2+(py-camY)**2+(pz-camZ)**2;
+          if(!disableCausticDemandCulling&&distSq>48*48){preCulledEmitterCount++;continue;}
+          candidates.push({score:peak/Math.max(distSq,1),spec:{
+            position:[px,py,pz],range:effRange,colorIntensity:[cr,cg,cb],isSpot:sr!==null,sourceId:light.id,sourceGeneration:scene.lights.version,
+            direction:sr?[sr.direction[0]!,sr.direction[1]!,sr.direction[2]!]:[0,-1,0],
+            cosOuter:sr?.coneCos??-1,invCosRange:sr?1/Math.max(sr.penumbraCos-sr.coneCos,1e-4):1,
+            castsShadow:(r.flags&LIGHT_FLAG_SOURCE_SHADOW)!==0,radius:Math.max(0,r.radius),smoothM2
+          }});
         }
         candidates.sort((a, b) => b.score - a.score);
-        const maxLights = disableCausticDemandCulling ? 16 : 3;
+        const maxLights = disableCausticDemandCulling ? candidates.length : 3;
         if (candidates.length > maxLights) {
           preCulledEmitterCount += candidates.length - maxLights;
         }
         return {
           lights: hasRefractiveCaustics ? candidates.slice(0, maxLights).map((c) => c.spec) : undefined,
+          rectLights:hasRefractiveCaustics?rectLights:undefined,
           preCulledEmitterCount,
           hasPositivePunctual
         };
@@ -7661,6 +7648,7 @@ export class Renderer {
         sharedShadowVolumeOwner: state.sharedShadowVolume,
         solidGlassRefractionOwner: state.solidGlassRefraction,
         refractiveCausticsOwner: state.refractiveCaustics,
+        causticWorldBudgetBytes:()=>this._graphics.vram_governor.transportAvailableBytes,
         hasVisibleRefractiveSurface: viewVisibility.hasVisibleRefractiveSurface,
         maxVisibleRefractiveTilesHint: viewVisibility.maxVisibleRefractiveTilesHint,
         multiSlabRefractiveColsMask: viewVisibility.multiSlabRefractiveColsMask,
@@ -7668,10 +7656,12 @@ export class Renderer {
         refractiveCasterBounds: hasRefractiveCaustics ? viewVisibility.refractiveCasterBounds : null,
         refractiveCasters: hasRefractiveCaustics ? viewVisibility.refractiveCasters : undefined,
         preCulledCausticCasterCount: viewVisibility.preCulledCausticCasterCount,
+        unsupportedWorldCausticCasterCount:viewVisibility.unsupportedWorldCausticCasterCount,
         preCulledCausticEmitterCount: refractivePunctualSelection.preCulledEmitterCount,
         // Existing bounded caustic-emitter algorithm only (R6). Solid Glass now consumes
         // the complete actual LightDatabase publication, never this ranked shortlist.
         refractivePunctualLights: refractivePunctualSelection.lights,
+        refractiveRectLights:refractivePunctualSelection.rectLights,
         transparentCasterBounds: viewVisibility.transparentCasterBounds,
         localLightsOverlapTransparentCasters: viewVisibility.localLightsOverlapTransparentCasters,
         maxVisibleReceiverDistM: viewVisibility.maxVisibleReceiverDistM,
@@ -7781,6 +7771,7 @@ export class Renderer {
           }
           if (!viewVisibility.hasVisibleRefractiveSurface) {
             state.solidGlassRefraction.releaseResources();
+            state.secondaryTransport.releaseOpticalSamples();
           }
           if (viewVisibility.refractiveCasters.length === 0) {
             state.refractiveCaustics.releaseResources();
@@ -7866,7 +7857,7 @@ export class Renderer {
         if (isStartupOpticalAttempt) {
           const previous = this.startupOpticalSession;
           if (!previous || previous.scene !== scene || previous.view !== descriptor || previous.state !== state || previous.world !== world || previous.sceneEpoch !== state.sceneEpoch || previous.worldEpoch !== world.sceneEpoch || previous.deviceEpoch !== this.deviceEpoch) {
-            this.startupOpticalSession = { scene, view: descriptor, state, world, sceneEpoch: state.sceneEpoch, worldEpoch: world.sceneEpoch, deviceEpoch: this.deviceEpoch, token: {} };
+            this.startupOpticalSession = { scene, view: descriptor, state, world, sceneEpoch: state.sceneEpoch, worldEpoch: world.sceneEpoch, deviceEpoch: this.deviceEpoch, token: {},progress:new StartupOpticalDomainProgress() };
           }
           receiptToken = this.startupOpticalSession!.token;
         } else {
@@ -7907,6 +7898,8 @@ export class Renderer {
         const scope = { command, scene, view: descriptor, session: receiptToken, frameIndex, sceneEpoch: state.sceneEpoch, deviceEpoch: this.deviceEpoch };
         startupReceipt = new StartupOpticalReceipt(scope, demand);
         state.secondaryTransport.gpuQualificationCommandId = command.id;
+        state.secondaryTransport.explicitQualificationReadbackCommandId =
+          this._opticalQualificationReadbackEnabled ? command.id : null;
         if (worldQuerySnapshot) {
           const support=worldQuerySnapshot.support;
           const geometryComplete=support!==null&&support.unrepresentedAssetCount===0&&support.unmatchedInstanceCount===0&&support.pendingInstanceCount===0;
@@ -7933,9 +7926,12 @@ export class Renderer {
             preCulledCausticsResult.qualification
           );
         }
-        graphBindings = { ...graphBindings, startupOpticalReceipt: startupReceipt };
+        const domainProgress=isStartupOpticalAttempt?this.startupOpticalSession?.progress:null;
+        graphBindings = { ...graphBindings, startupOpticalReceipt: startupReceipt, startupOpticalQualificationRequired:isStartupOpticalAttempt,
+          startupOrdinaryOpticalDomains:domainProgress?{reflection:domainProgress.allowsOrdinary("reflection"),glass:domainProgress.allowsOrdinary("glass")}:undefined };
       } else {
         state.secondaryTransport.gpuQualificationCommandId = null;
+        state.secondaryTransport.explicitQualificationReadbackCommandId = null;
       }
       assertFrameProgramBindings(program, graphBindings);
       // The compiled Surface recipe captures immutable code/layout ownership.
@@ -8110,12 +8106,29 @@ export class Renderer {
           if (!isStartupOpticalAttempt) return;
           const session = this.startupOpticalSession;
           if(verdict&&!verdict.complete&&session&&verdict.scope.session===session.token&&this.startup.lastOpticalReceipt?.frameIndex===verdict.scope.frameIndex){const {scope,...evidence}=verdict;this.startup.lastOpticalReceipt={frameIndex:scope.frameIndex,...evidence};}
-          if (!verdict || !session || this._destroyed || this._deviceLost || descriptor.disposed || scene.disposed || descriptor.scene !== scene || session.worldEpoch !== world.sceneEpoch || state.historyRuntime?.instanceHandle !== runtime.instanceHandle || !canCompleteStartupOptical(verdict, { scene, view: descriptor, session: session.token, sceneEpoch: state.sceneEpoch, deviceEpoch: this.deviceEpoch })) return;
+          if (!verdict || !session || !startupReceipt || this._destroyed || this._deviceLost || descriptor.disposed || scene.disposed || descriptor.scene !== scene || session.worldEpoch !== world.sceneEpoch || state.historyRuntime?.instanceHandle !== runtime.instanceHandle) return;
+          const current={ scene, view: descriptor, session: session.token, sceneEpoch: state.sceneEpoch, deviceEpoch: this.deviceEpoch };
+          session.progress.observe(startupReceipt,verdict,current);
+          if(!canCompleteStartupOptical(verdict,current))return;
           const { scope, ...evidence } = verdict;
           this.startup.lastOpticalReceipt = { frameIndex: scope.frameIndex, ...evidence };
           this.startup.firstFullOpticalCompletedAtMs ??= now;
           this.startupOpticalSession = null;
         };
+        // Each actual strict domain proof settles independently; an
+        // unrelated readback/pending owner cannot hold a completed consumer.
+        // Whole-frame firstFull still uses the original aggregate predicate.
+        if(isStartupOpticalAttempt&&startupReceipt&&opticalVerdict){
+          const receipt=startupReceipt,verdict=opticalVerdict;
+          for(const domain of ["reflection","glass"] as const)if(receipt.wants(domain)){
+            void fence.then(()=>receipt.afterGpuStrictDomain(verdict,domain).then(proof=>{
+              const session=this.startupOpticalSession;
+              if(!proof||!session||this._destroyed||this._deviceLost||descriptor.disposed||scene.disposed||descriptor.scene!==scene||session.worldEpoch!==world.sceneEpoch||state.historyRuntime?.instanceHandle!==runtime.instanceHandle)return;
+              session.progress.observeDomain(receipt,proof,{scene,view:descriptor,session:session.token,sceneEpoch:state.sceneEpoch,deviceEpoch:this.deviceEpoch});
+            }),()=>undefined);
+          }
+          void fence.then(()=>qualifiedOptical.then(v=>completeOptical(v,performance.now())),()=>undefined);
+        }
         if (firstFrame) {
           this.startup.firstFinishMs = command.finishCpuMs;
           this.startup.firstSubmitMs = command.submitCpuMs;
@@ -8127,7 +8140,6 @@ export class Renderer {
               if (!bootstrapShading) {
                 this.startup.firstFullMaterialCompletedAtMs ??= now;
               }
-              void qualifiedOptical.then(v=>completeOptical(v,performance.now()));
               this.startup.firstQueueCompletionMs ??= now - command.submittedAtMs!;
               this.devtools.endObservedJob(firstCompletionJob, "succeeded");
             },
@@ -8141,7 +8153,6 @@ export class Renderer {
           void fence.then(() => {
             const now = performance.now();
             if (firstWorldView) this.startup.firstFullMaterialCompletedAtMs ??= now;
-            void qualifiedOptical.then(v=>completeOptical(v,performance.now()));
           }, () => undefined);
         }
         // Domain retirement happens only after the replacement command submits.

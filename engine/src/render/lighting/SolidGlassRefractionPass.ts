@@ -39,6 +39,7 @@ import type { ActiveCoverageMaterials } from "../WorldSceneQuery.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import { SolidGlassAlphaContinuation, type GlassAlphaFrameResult } from "./SolidGlassAlphaContinuation.js";
 import { GlassSecondaryTransport,type GlassSharedTransportInput } from "./GlassSecondaryTransport.js";
+import {SECONDARY_TASK_STATE,SECONDARY_SAMPLE_QUALIFICATION,verifySecondaryRequestClosure} from "../gi/SecondaryTransport.js";
 
 const COMPUTE = 4;
 const ACTIVE_TILES_TEX_DIM = 256;
@@ -136,6 +137,8 @@ export interface SolidGlassRefractionEncodeInput {
   readonly lightCollection?: GPULightCollection;
   /** Conservative upper bound of active 8x8 refractive tiles from visible caster screen projection. */
   readonly maxActiveTilesHint?: number;
+  /** Same-frame outward certified source-pixel union; not a previous GPU count. */
+  readonly maxReceiverPixelsHint?: number;
   /** 32-bit horizontal screen-column mask where >=2 refractive AABBs overlap or a non-convex mesh projects. */
   readonly nestedColsMask?: number;
   /** True when >=2 refractive objects are visible in the frustum (enables lateral prism TIR multi-slab on thick solids). */
@@ -145,6 +148,9 @@ export interface SolidGlassRefractionEncodeInput {
   readonly transmissionTermsBuffer?: GPUBuffer | null;
   /** M6 §2.4 previous-frame jittered ViewProjection for refraction/reflection virtual MV contract. */
   readonly prevViewProjection?: Float32Array | null;
+  /** Private research candidate: static support only, never a physical certificate. */
+  readonly enableStaticOpticalHistory?: boolean;
+  readonly unjitteredViewProjection?: Float32Array;
   /** Optional M4 reflection virtual motion texture (`halfWidth x halfHeight` rgba16float) merged into opticalVirtualMotionOut. */
   readonly reflectionVirtualMotion?: GPUTexture | null;
   /** Output M4+M5 unified optical virtual motion texture (`internalWidth x internalHeight` rgba16float). */
@@ -175,8 +181,10 @@ export class SolidGlassRefractionPass {
   private linearSamplerObj: GPUSampler | null = null;
   private paramsBuf: GPUBuffer | null = null;
   private opticalPendingBuffer:GPUBuffer|null=null;
-  private opticalPendingReceipt:Readonly<{buffer:GPUBuffer;countBuffer?:GPUBuffer;commandId:number}>|null=null;
+  private opticalPendingReceipt:Readonly<{buffer:GPUBuffer;countBuffer?:GPUBuffer;commandId:number;historyCandidate?:boolean;adaptiveCandidate?:boolean;rasterRouteBuffer?:GPUBuffer;rasterActivation?:import('./GlassSecondaryTransport.js').GlassRasterActivationEvidence|null}>|null=null;
   get lastOpticalPendingEvidence(){return this.opticalPendingReceipt;}
+  private rasterActivationReceipt:import('./GlassSecondaryTransport.js').GlassRasterActivationEvidence|null=null;
+  get lastRasterActivationEvidence(){return this.rasterActivationReceipt;}
   get lastOpticalPendingBuffer(){return this.opticalPendingReceipt?.buffer??this.opticalPendingBuffer;}
   private sharedGlass:GlassSecondaryTransport|null=null;
   /** Compatibility getter: now counts any actual unresolved optical contribution. */
@@ -478,6 +486,7 @@ export class SolidGlassRefractionPass {
 
   /** Strictly releases all GPU buffers/fallbacks (`0 B`) when no refractive glass exists. */
   releaseResources(immediate = false): void {
+    const oldGlass=this.sharedGlass;this.sharedGlass=null;if(oldGlass)void oldGlass.retire();
     this.retireAlphaContinuation(immediate);
     this.releaseTracked(this.opticalPendingBuffer,immediate);this.opticalPendingBuffer=null;this.opticalPendingReceipt=null;
     if (
@@ -1051,14 +1060,32 @@ export class SolidGlassRefractionPass {
 
   encode(input: SolidGlassRefractionEncodeInput): boolean {
     this.opticalPendingReceipt=null;
+    this.rasterActivationReceipt=null;
     this.opticalVirtualMotionPopulated = false;
     if(input.requireSharedTransport||input.sharedTransport){
       if(this.destroyed||!input.sharedTransport)return false;
       const tiles=Math.ceil(input.width/8)*Math.ceil(input.height/8);
-      if(!this.sharedGlass||!this.sharedGlass.valid||this.sharedGlass.tileCapacity<tiles){const old=this.sharedGlass;this.sharedGlass=new GlassSecondaryTransport(this.device,tiles,this.accounting);if(old)void old.retire();}
+      const receiverCapacity=GlassSecondaryTransport.receiverCapacityFor(input.width,input.height,input.maxActiveTilesHint,input.maxReceiverPixelsHint);
+      if(!this.sharedGlass||!this.sharedGlass.valid||this.sharedGlass.tileCapacity<tiles||this.sharedGlass.receiverCapacity<receiverCapacity){
+        const old=this.sharedGlass;const owner=input.sharedTransport.owner;
+        const bytes=GlassSecondaryTransport.allocationBytes(receiverCapacity);
+        const next=owner.reserveGlassReceiverAdapter(bytes,old?.byteLength??0,()=>new GlassSecondaryTransport(this.device,tiles,receiverCapacity,this.accounting));
+        if(!next){
+          this.rasterActivationReceipt=Object.freeze({commandId:input.command.id,lightingFieldPresent:!!input.sharedTransport.lightingField,
+            availableStorageBindings:this.device.limits.maxStorageBuffersPerShaderStage,rasterReady:false,rasterActive:false,
+            blockedReasons:Object.freeze(["glass compact receiver owner budget unavailable"])});
+          // The conservative source bound is not a measured GPU request. No
+          // work was encoded; report a real budget dependency, not empty glass.
+          owner.recordDomainTaskReceipt(input.command,{domain:"glass",commandId:input.command.id,taskState:SECONDARY_TASK_STATE.WAIT_BUDGET,sampleQualification:SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,requestedCount:receiverCapacity,cpuEncodedCount:0,admittedCount:0,gpuWorkState:"not-encoded",gpuActualWorkCount:null,gpuCompletedCount:null,gpuPendingCount:null,gpuContinuationCount:null,encodedWaves:0,reason:"glass compact receiver owner budget unavailable",closure:verifySecondaryRequestClosure({requested:receiverCapacity,exactComplete:0,knownZero:0,rrTerminated:0,qualifiedApprox:0,partial:0,cpuEncodedUnverified:0,waitDependency:0,waitBudget:receiverCapacity,inCommandContinuation:0,queuedReplay:0,unsupported:0,invalid:0,cancelledStale:0})},"glass-primary");
+          return false;
+        }
+        this.sharedGlass=next;if(old)void old.retire();
+      }
       const res=this.ensureResources();
-      if(!this.sharedGlass.encode(input,input.sharedTransport,res.neutralSkyView,res.dummyVmotionOutView))return false;
-      const receipt=Object.freeze({buffer:this.sharedGlass.opticalPending,countBuffer:this.sharedGlass.count,commandId:input.command.id});this.opticalPendingReceipt=receipt;
+      const encoded=this.sharedGlass.encode(input,input.sharedTransport,res.neutralSkyView,res.dummyVmotionOutView);
+      this.rasterActivationReceipt=this.sharedGlass.lastRasterActivation;
+      if(!encoded)return false;
+      const receipt=Object.freeze({buffer:this.sharedGlass.opticalPending,countBuffer:this.sharedGlass.count,commandId:input.command.id,historyCandidate:this.sharedGlass.lastHistoryCandidate,adaptiveCandidate:this.sharedGlass.lastAdaptiveCandidate,rasterRouteBuffer:this.sharedGlass.lastRasterRouting,rasterActivation:this.sharedGlass.lastRasterActivation});this.opticalPendingReceipt=receipt;
       input.command.onAborted.addOne(()=>{if(this.opticalPendingReceipt===receipt)this.opticalPendingReceipt=null;});
       this.opticalVirtualMotionPopulated=input.opticalVirtualMotionOut!=null;return true;
     }

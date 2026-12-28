@@ -1,3 +1,5 @@
+import {fileURLToPath as authorizationFileURL} from "node:url";
+import {requireScopedAuthorization} from "../execution-authorization.mjs";
 // Chrome launch + playwright-core attachment for the GPU oracle harness.
 //
 // Two transports, because the canonical one is not always available:
@@ -270,6 +272,7 @@ export async function launchChrome({
   connectTimeoutMs = 20_000,
   onAttempt,
 }) {
+  requireScopedAuthorization(authorizationFileURL(new URL("../..",import.meta.url)));
   const order = transport === "auto" ? ["launch", "cdp"] : [transport];
   const attempts = [];
   let lastError = null;

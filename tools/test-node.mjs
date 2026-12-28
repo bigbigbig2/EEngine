@@ -1,4 +1,5 @@
 import { run } from "node:test";
+import { requireScopedAuthorization } from "./execution-authorization.mjs";
 import { glob, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,8 @@ if (reportFile && relPathKey(reportFile) === relPathKey(ledgerPath)) {
   throw new Error("Node test reports cannot overwrite the known-failure ledger");
 }
 const patterns = args.filter((arg) => !arg.startsWith("--"));
+if(!patterns.length)throw new Error("No default test sweep. Supply explicit named CPU test file(s).");
+if(args.includes("--all")||patterns.some(p=>/[?*\[\]{}]/.test(p)))requireScopedAuthorization(root,{kind:"FULL_TEST"});
 const t0 = Date.now();
 const seconds = () => ((Date.now() - t0) / 1000).toFixed(0);
 const rel = (file) => relative(root, file).replaceAll("\\", "/");
@@ -36,7 +39,7 @@ const ledger = JSON.parse(await readFile(ledgerPath, "utf8"));
 const known = new Map(ledger.failures.map((f) => [key(f), f]));
 
 const selected = new Map();
-for (const pattern of patterns.length ? patterns : ["engine/tests/**/*.test.mjs"]) {
+for (const pattern of patterns) {
   let matched = false;
   for await (const file of glob(pattern, { cwd: root })) {
     matched = true;

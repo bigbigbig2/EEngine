@@ -14,7 +14,9 @@ import { SSSR_SURFACE_LOBES_WGSL } from "./sssr/sssr_surface_lobes.js";
  */
 import type { OpaqueDeferredLightingDescriptorProfile } from "../gpu/AppearanceProgramRegistry.js";
 import { NATIVE_SURFACE_DEBUG_MODE, nativeSurfaceRgbDebugModeWgsl } from "../debug/NativeSurfaceDebug.js";
-import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS,GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
+import {VIEW_GEOMETRY_WGSL} from "../gpu/ViewGeometryAbi.js";
+import {GI_SURFACE_CACHE_LOOKUP_WGSL,GI_SURFACE_CACHE_PRIMARY_DIRECT_FEEDBACK_WGSL} from "./gi/gi_surface_cache.js";
 import {
   FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL,
   FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL
@@ -86,6 +88,9 @@ import {
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
 import { vsmSamplingWgsl } from "./vsm/vsm_sampling.js";
 import { atmosphereRuntimeWgsl, atmosphereUniformSunWgsl } from "./atmosphere/runtime.js";
+import {FOG_CORE_TYPES_WGSL} from "./atmosphere/height_fog.js";
+import {FOG_ANALYTIC_EXTINCTION_WGSL,FOG_LIGHT_AIR_TRANSMITTANCE_WGSL} from "./atmosphere/fog_analytic_extinction.js";
+import {NATIVE_DIRECT_SOURCE_PIXEL_WGSL} from "./lighting/native_direct_source.js";
 import {
   LINEAR_REC2020_TO_REC709_WGSL,
   LINEAR_REC709_TO_REC2020_WGSL
@@ -2144,7 +2149,7 @@ fn half_gi_receiver_spill_info(logical:vec2u,at:vec2u)->vec2u{
 // than leave every mixed wave executing the dead ordinary representative path.
 var<workgroup> half_receiver_parent_words:array<vec4u,4>;
 var<workgroup> half_receiver_spill_rows:array<u32,4>;
-struct HalfGiReceiverLane {at:vec2u,spillInfo:vec2u,permuted:bool}
+struct HalfGiReceiverLane {at:vec2u,spillInfo:vec2u,permuted:bool,groupHasSpills:bool}
 fn half_gi_select_receiver_bit(bits:u32,rankIn:u32)->u32{
   var mask=bits;var rank=rankIn;var index=0u;
   for(var span=16u;span>0u;span>>=1u){
@@ -2158,7 +2163,7 @@ fn half_gi_receiver_lane(wg:vec2u,lid:u32,logical:vec2u)->HalfGiReceiverLane{
   let origin=wg*8u;
   // A and dense execution retain the original lane order and original reads.
   let permute=(gi_px_params.prevGrid.w&16u)==0u&&(settings.source_payload.x&2u)!=0u&&gi_receiver_is_atlas(native_gi_sh0,native_gi_meta)&&all(gi_px_params.pixelGrid.xy==logical);
-  if !permute{return HalfGiReceiverLane(origin+vec2u(lid&7u,lid>>3u),vec2u(0u),false);}
+  if !permute{return HalfGiReceiverLane(origin+vec2u(lid&7u,lid>>3u),vec2u(0u),false,false);}
   let pg=gi_receiver_parent_grid(logical);
   if lid<4u{
     let parent=wg*4u+vec2u(0u,lid);
@@ -2203,7 +2208,7 @@ fn half_gi_receiver_lane(wg:vec2u,lid:u32,logical:vec2u)->HalfGiReceiverLane{
     let child=(cell.x&1u)+2u*(cell.y&1u);
     info=vec2u(1u,(word>>(23u+(child-1u)*3u))&7u);
   }
-  return HalfGiReceiverLane(at,info,true);
+  return HalfGiReceiverLane(at,info,true,ordinaryCount!=64u);
 }
 
 `;
@@ -2211,7 +2216,8 @@ fn half_gi_receiver_lane(wg:vec2u,lid:u32,logical:vec2u)->HalfGiReceiverLane{
 export function opaqueDeferredHalfResGiWgsl(
   giDiffuseWgsl: string,
   useF16 = false,
-  lightingTerms = false
+  lightingTerms = false,
+  visibleMeta = false
 ): string {
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
   const T = (wgsl: string): string => (lightingTerms ? wgsl : "");
@@ -2231,7 +2237,7 @@ ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 @group(0) @binding(2) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(3) var out_half_diff: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var out_half_spec: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(5) var out_half_meta: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(5) var out_half_meta: texture_storage_2d<${visibleMeta?"rgba32uint":"rg32uint"}, write>;
 @group(0) @binding(6) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(7) var gi_oct_filtered: texture_2d<f32>;
 
@@ -2254,7 +2260,7 @@ ${SSSR_SURFACE_LOBES_WGSL}
 @group(1) @binding(6) var environment_specular: texture_2d<f32>;
 @group(1) @binding(15) var environment_sampler: sampler;
 ${halfGiReceiverResolvedGatherWgsl(giDiffuseWgsl)}
-${giReceiverCurrentOnlyWgsl()}
+${giReceiverCurrentOnlyWgsl(true)}
 ${HALF_GI_RECEIVER_RESOLVED_WGSL}
 
 fn half_gi_encode_scale() -> f32 {
@@ -2767,6 +2773,9 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
   let dims = settings.dimensions.xy;
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
   let receiverLane=half_gi_receiver_lane(wg.xy,lid,half_dims);
+  // Collective probe facts are read only for actual compact spill work.
+  // All lanes (also partial-edge and disabled lanes) reach the barrier.
+  gi_receiver_current_preload(wg.xy,lid,receiverLane.groupHasSpills);
   let half_px = receiverLane.at;
   if (any(half_px >= half_dims)) {
     return;
@@ -2910,6 +2919,7 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
   var gi_env_diff = vec3f(0.0);
   var gi_env_spec = vec3f(0.0);
   var probe_near_vis = 1.0;
+  ${visibleMeta?"var visible_gi_mean=vec3f(0);":""}
   if (gi_probe.valid > 0.0) {
     // USGRF Pillar 2: evaluate temporally stabilized local bounce (gi_probe) and 0-frame directional
     // sky/cloud/lightning (env_probe / 128^2 SkyCloudIBL x V_oct_sky) separately and sum cleanly.
@@ -2928,6 +2938,18 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
         (RECIPROCAL_PI * saturate(gi_probe.visibility.r));
     }
     let diff_total = diff_local + diff_env;
+${visibleMeta?`    let sl=vec4f(gi_probe.sh_r)*0.2126+vec4f(gi_probe.sh_g)*0.7152+vec4f(gi_probe.sh_b)*0.0722;
+    let se=(vec4f(env_probe.sh_r)*0.2126+vec4f(env_probe.sh_g)*0.7152+vec4f(env_probe.sh_b)*0.0722)*inv_half_gi_scale;
+    let sh=sl+select(vec4f(0),se,env_probe.valid>0.0);
+    let raw=sh.yzw/max(sh.x,1e-20);
+    // Transfer the actual hemispherical linear moment to cosine measure. A
+    // uniform field has exactly 2/3*n; tangential and normal slopes retain
+    // actual source support rather than the previous camera reflection.
+    let rN=dot(raw,geometry_normal);let tangent=raw-rN*geometry_normal;
+    let mean=geometry_normal*clamp((2.0/3.0)+(rN-0.5)*0.5,0.0,1.0)+tangent*0.75;
+    visible_gi_mean=mean/max(length(mean),1.0);
+
+`:""}
     gi_diff = clamp(diff_total * half_gi_scale, vec3f(0.0), vec3f(65000.0));
     gi_env_diff = clamp(diff_env * half_gi_scale, vec3f(0.0), vec3f(65000.0));
 
@@ -2993,7 +3015,7 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
   let meta_y = pack2x16float(vec2f(clamp(view_depth, 1.0e-4, 65000.0), probe_near_vis));
   textureStore(out_half_diff, hp, vec4f(gi_diff, gi_probe.valid));
   textureStore(out_half_spec, hp, vec4f(gi_spec, saturate(gi_probe.visibility.r)));
-  textureStore(out_half_meta, hp, vec4u(meta_x, meta_y, 0u, 0u));${T(`
+  textureStore(out_half_meta, hp, vec4u(meta_x, meta_y, ${visibleMeta?"pack4x8snorm(vec4f(visible_gi_mean,f32(gi_probe.valid>0.0))), (rep_pixel.x&65535u)|(rep_pixel.y<<16u)":"0u,0u"}));${T(`
   let env_idx = half_px.y * half_dims.x + half_px.x;
   if (env_idx < arrayLength(&out_half_env)) {
     out_half_env[env_idx] = vec4u(
@@ -5057,3 +5079,141 @@ ${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, co
 }
 `;
 }
+
+/** Assemble current low-frequency source support from the already encoded
+ * real GI half receiver and local light source integrals. No new ray, light
+ * sample, material evaluation or camera outgoing radiance is consumed. */
+/** Sparse current primary surface radiation insertion, adapted to the
+ * actual Brixelizer-GI primary radiance injection scheme (AMD FidelityFX
+ * SDK v1.1.4, MIT, © Advanced Micro Devices, Inc.). EEngine reuses its
+ * independently produced Native direct irradiance and actual source
+ * identity, rather than camera outgoing RGB. One real source pixel per
+ * 4x4 phase and one winner per existing oriented surface row. No new
+ * screen-sized incident texture and no second indirect gather. */
+export function opaqueDeferredPrimaryDirectFeedbackWgsl(mega:boolean,physical:boolean,sunShadows:boolean,clouds:boolean):string{return /* wgsl */`
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${DEFERRED_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${VIEW_GEOMETRY_WGSL}
+${physical?atmosphereRuntimeWgsl()+NATIVE_SURFACE_OCCLUSION_WGSL:""}
+${FOG_CORE_TYPES_WGSL}
+${FOG_ANALYTIC_EXTINCTION_WGSL}
+${physical&&mega?FOG_LIGHT_AIR_TRANSMITTANCE_WGSL:""}
+${NATIVE_DIRECT_SOURCE_PIXEL_WGSL}
+${GI_SURFACE_CACHE_LOOKUP_WGSL}
+${GI_SURFACE_CACHE_PRIMARY_DIRECT_FEEDBACK_WGSL}
+@group(0) @binding(0) var<uniform> settings:NativeSurfaceSettings;
+@group(0) @binding(1) var<uniform> shading_view:NativeShadingView;
+@group(0) @binding(2) var depth:texture_depth_2d;
+@group(0) @binding(3) var rt2:texture_2d<u32>;
+@group(0) @binding(4) var native_winner:texture_2d<u32>;
+@group(0) @binding(5) var<storage,read> source_instances:array<EEngineInstanceRecord>;
+@group(0) @binding(6) var<storage,read> source_ordinals:array<u32>;
+struct PrimaryDirectControl {flags:vec4u}
+@group(0) @binding(7) var<uniform> primary_control:PrimaryDirectControl;
+@group(0) @binding(8) var<storage,read_write> field_winners:array<atomic<u32>>;
+@group(0) @binding(15) var<uniform> primary_fog:FogParameters;
+${physical&&mega?`@group(0) @binding(16) var primary_air_trans:texture_2d<f32>;@group(0) @binding(17) var primary_air_sampler:sampler;`:""}
+${mega?`@group(0) @binding(10) var<storage,read> local_det:array<u32>;@group(0) @binding(11) var<storage,read> local_req:array<vec4u>;`:""}
+${physical?`@group(0) @binding(12) var<uniform> native_physical_sun:PhysicalEnvironmentParameters;@group(0) @binding(14) var visible_rt0:texture_2d<f32>;`:""}
+${physical&&sunShadows?`@group(0) @binding(13) var solar_mask:texture_2d<f32>;`:""}
+${physical&&clouds?cloudBindingsWgsl(2,21,true):""}
+struct PrimarySource {
+ valid:bool, slot:u32, identity:vec4u, geometry:vec4u, p:vec3f, n:vec3f, mapped:vec3f, z:f32, pixel:vec2u,
+}
+fn primary_lum(e:vec3f)->f32{return dot(e,vec3f(.2126,.7152,.0722));}
+fn primary_e(w:u32)->vec3f{return deferred_unpack_rgb9e5(w)*16.0;}
+fn primary_valid(e:vec3f)->bool{return all(e>=vec3f(0.0))&&all(e<=vec3f(1046528.0));}
+fn primary_source(id:vec2u)->PrimarySource{
+ var s:PrimarySource;
+ let pixel=${mega?"native_direct_source_pixel(id,primary_control.flags.x,primary_control.flags.y!=0u)":"id*4u+vec2u(primary_control.flags.x&3u,(primary_control.flags.x>>2u)&3u)"};let dims=settings.dimensions.xy;
+ if any(pixel>=dims){return s;}
+ let at=vec2i(pixel);let z=textureLoad(depth,at,0);let rt=textureLoad(rt2,at,0);
+ if !(z>0.0&&z<=1.0)||!deferred_is_valid_pixel(rt.y,shading_view.frame_index)||(rt.y&${OPAQUE_DEFERRED_FLAG_COAT|OPAQUE_DEFERRED_FLAG_TRANSLUCENT|OPAQUE_DEFERRED_FLAG_EMISSIVE|OPAQUE_DEFERRED_FLAG_CANOPY}u)!=0u{return s;}
+ let key=view_geometry_key_decode(textureLoad(native_winner,at,0).xy);
+ if !key.valid||key.instance_slot>=arrayLength(&source_instances)||key.instance_slot>=arrayLength(&source_ordinals){return s;}
+ let instance=source_instances[key.instance_slot];let ordinal=source_ordinals[key.instance_slot];
+ if ordinal==0xffffffffu||(instance.flags&${GPU_INSTANCE_FLAGS.Active}u)==0u||(instance.flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.MotionInvalid}u)!=0u{return s;}
+ let h=gi_clf_header();if h==0u{return s;}
+ let n=deferred_unpack_oct8((rt.y>>8u)&0xffffu);let mapped=deferred_oct_decode(unpack2x16snorm(rt.x));
+ if dot(n,mapped)<.98{return s;}
+ let p=deferred_reconstruct_position(pixel,dims,z,settings.inverse_view_projection);
+ let identity=vec4u(1u,ordinal,instance.material_handle,instance.flags);
+ let geometry=vec4u(eengine_instance_product_table_slot(instance),eengine_instance_geometry_generation(instance),0u,0u);
+ let slot=gi_surface_cache_primary_direct_slot(p,n,identity,geometry,gi_surface_cache_geometry[h+2u],gi_surface_cache_geometry[h+14u]);
+ if slot>=arrayLength(&field_winners){return s;}
+ return PrimarySource(true,slot,identity,geometry,p,n,mapped,z,pixel);
+}
+fn primary_winner(pixel:vec2u)->u32{return 0xffffffffu-(pixel.y*settings.dimensions.x+pixel.x);}
+struct PrimaryObservation {valid:bool,e:vec3f,m:vec3f}
+fn primary_observation(raw:vec4u,p:vec3f)->PrimaryObservation{
+ var out:PrimaryObservation;if (raw.y&0x80000000u)==0u{return out;}
+ let e=primary_e(raw.x);if !primary_valid(e){return out;}
+ if !any(e>vec3f(0)){out.valid=true;return out;}
+ let direction=deferred_oct_decode(bitcast<vec2f>(raw.zw));
+ let distance=bitcast<f32>(raw.y&0x7fffffffu);
+ let trans=${physical&&mega?"fog_light_source_transmittance(p,direction,distance,primary_fog,native_physical_sun,primary_air_trans,primary_air_sampler)":"fog_light_analytic_transmittance(p,direction,distance,false,primary_fog)"};
+ if trans.w!=1.0{return out;}
+ out.e=e*trans.rgb;out.m=direction*primary_lum(out.e);out.valid=primary_valid(out.e);
+ return out;
+}
+@compute @workgroup_size(8,8) fn claim(@builtin(global_invocation_id) id:vec3u){
+ let s=primary_source(id.xy);if s.valid{atomicMax(&field_winners[s.slot],primary_winner(s.pixel));}
+}
+@compute @workgroup_size(8,8) fn apply(@builtin(global_invocation_id) id:vec3u){
+ let s=primary_source(id.xy);if !s.valid{return;}
+ if atomicLoad(&field_winners[s.slot])!=primary_winner(s.pixel)||(primary_control.flags.w&4u)==0u{return;}
+ let dims=settings.dimensions.xy;let p=vec2i(s.pixel);
+ var le=vec3f(0.0);var lm=vec3f(0.0);var localOk=(primary_control.flags.w&2u)!=0u;
+ ${mega?`
+ let np=dims.x*dims.y;let detBase=2u*np+((np+1u)>>1u)+((np+31u)>>5u);
+ let tile=native_direct_source_tile_index(id.xy,dims.x);
+ let at=detBase+4u*tile;
+ var detOk=primary_control.flags.z==0u;var need=(primary_control.flags.w&1u)!=0u||primary_control.flags.z==0u;
+ if primary_control.flags.z!=0u&&at+3u<arrayLength(&local_det){
+   let raw=vec4u(local_det[at],local_det[at+1u],local_det[at+2u],local_det[at+3u]);
+   let d=primary_observation(raw,s.p);if d.valid{le=d.e;lm=d.m;detOk=true;}
+   let idx=s.pixel.y*dims.x+s.pixel.x;let wi=2u*np+((np+1u)>>1u)+(idx>>5u);
+   need=need||((local_det[wi]>>(idx&31u))&1u)!=0u;
+ }
+ if detOk&&!need{localOk=true;}
+ if detOk&&need{
+   let compact=primary_control.flags.y!=0u;let sw=(dims.x+1u)>>1u;let sh=select(dims.y,(dims.y+1u)>>1u,compact);let nc=sw*sh;
+   let q=vec2u(s.pixel.x>>1u,select(s.pixel.y,s.pixel.y>>1u,compact));let ri=q.y*sw+q.x;
+   if nc+tile<arrayLength(&local_req)&&ri<nc{
+     let req=local_req[ri];
+     // The actual same-pixel stochastic proposal is complete or pending.
+     // No neighbouring positive-subset normalization or camera history.
+     if (req.y&(1u<<22u))==0u&&(req.y&(1u<<17u))!=0u&&(req.y&(1u<<16u))!=0u{
+       if req.x==0u{localOk=true;}else{
+         let d=primary_observation(local_req[nc+tile],s.p);
+         if d.valid{le+=d.e;lm+=d.m;localOk=true;}
+       }
+     }
+   }
+ }
+ `:""}
+ if !localOk||!primary_valid(le){return;}
+ var solar=vec3f(0.0);var solarOk=true;
+ ${physical?`
+ if native_physical_sun.moon_intensity>0.0&&native_physical_sun.moon_direction_world.y>-.15{solarOk=false;}
+ if native_physical_sun.solar_disabled==0u&&any(native_physical_sun.sun_irradiance>vec3f(0.0))&&native_physical_sun.sun_direction_world.y>-.15{
+   var vis=vec3f(1.0);
+   let flags=textureLoad(rt2,p,0).y;
+   ${sunShadows?`if (flags&${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u)!=0u{let sv=textureLoad(solar_mask,p,0);if sv.a>0.0{solarOk=false;}else{vis=clamp(sv.rgb,vec3f(0.0),vec3f(1.0));}}`:""}
+   let micro=native_micro_aperture(dot(s.mapped,normalize(native_physical_sun.sun_direction_world)),textureLoad(visible_rt0,p,0).a);
+   let gas=fog_light_solar_transmittance(s.p,normalize(native_physical_sun.sun_direction_world),primary_fog);
+   if gas.w!=1.0{solarOk=false;}else{
+     solar=atmosphere_sun_irradiance_uniform(s.p,native_physical_sun)*min(vis,vec3f(micro))*gas.rgb;
+   }
+   ${clouds?"solar*=cloud_solar_world(s.p);":""}
+ }
+ `:""}
+ if !solarOk||!primary_valid(solar){return;}
+ let h=gi_clf_header();if h==0u{return;}
+ // Direct injection uses the actual selected source position/interval and
+ // the shared physical gas/Air result. Unknown samples never commit a cell.
+ let _committed=gi_surface_cache_primary_direct_apply(s.slot,s.p,s.n,s.identity,s.geometry,gi_surface_cache_geometry[h+2u],gi_surface_cache_geometry[h+14u],gi_surface_cache_geometry[h+3u],le,lm,solar,true,${physical?"true":"false"});
+}
+`;}

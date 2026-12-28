@@ -34,7 +34,7 @@ fn fgi_rgb_valid(v: vec3f) -> bool {
   return all(v >= vec3f(0.0)) && all(v <= vec3f(3.402823466e38));
 }
 
-@group(0) @binding(0) var<storage, read_write> paths: array<FgiPath>;
+@group(0) @binding(0) var<storage, read_write> paths: array<vec4u>;
 @group(0) @binding(1) var<storage, read> origins: array<vec4f>;
 @group(0) @binding(2) var<storage, read> bounds: array<vec4f>;
 @group(0) @binding(3) var<uniform> actual: vec4u;
@@ -979,10 +979,10 @@ fn solid_resolve_general_inside(
 @compute @workgroup_size(32)
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lid: u32) {
   let i = id.x;
-  if (i >= actual.w || i >= wave.y || i >= arrayLength(&paths) || i >= arrayLength(&origins)) {
+  if (i >= actual.w || i >= wave.y || i >= fgi_path_capacity() || i >= arrayLength(&origins)) {
     return;
   }
-  if (gi_medium_valid(paths[i].medium, wave.z) || (wave.w & 768u) != 0u || origins[i].w != 1.0 || arrayLength(&bounds) == 0u) {
+  if (gi_medium_valid(fgi_load_medium(i), wave.z) || (wave.w & 768u) != 0u || origins[i].w != 1.0 || arrayLength(&bounds) == 0u) {
     return;
   }
   let p = origins[i].xyz;
@@ -1008,14 +1008,10 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (!ambiguous) {
     return;
   }
-  if (h.w > 0u) {
-    let inside = solid_resolve_general_inside(p, h, lid);
-    if (gi_medium_valid(inside, wave.z)) {
-      paths[i].medium = inside;
-      return;
-    }
-  }
   // Scale-relative IEEE roundoff guard with zero 50 um near clamp (exactZeroNear = true).
+  // Fast O(1) CWBVH-8 Jordan-Brouwer exterior check first: 99%+ of origins inside a
+  // solid's AABB lie outside the mesh surface and prove boundary-free exterior vacuum
+  // in one short nearest-face ray without per-triangle solid-angle atan2 scans.
   let magnitude = max(max(abs(p), abs(lo)), abs(hi));
   let scaleGuard = magnitude * vec3f(0.00000095367431640625);
   let startPad = max(vec3f(0.00005), scaleGuard * 4.0);
@@ -1024,6 +1020,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   let orthoPost = max(vec3f(0.000001), scaleGuard * 4.0);
   var tried = 0u;
   var witnessAxis = 3u;
+  var unresolvedExterior = false;
   for (var k = 0u; k < 6u; k++) {
     var face = 6u;
     var best = 1.0e20;
@@ -1039,7 +1036,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
       }
     }
     if (face >= 6u) {
-      return;
+      break;
     }
     tried |= 1u << face;
     let axis = face >> 1u;
@@ -1049,7 +1046,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     var start = p;
     start[axis] = select(lo[axis] - startPad[axis], hi[axis] + startPad[axis], high);
     if (!select(start[axis] < lo[axis], start[axis] > hi[axis], high)) {
-      return;
+      unresolvedExterior = true;
+      break;
     }
     let dist = abs(p[axis] - start[axis]) + witnessPost[axis];
     let status = exterior_status(start, d, dist, lid);
@@ -1058,33 +1056,46 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
       break;
     }
     if (status != RFR_QUERY_HIT) {
+      unresolvedExterior = true;
+      break;
+    }
+  }
+  if (!unresolvedExterior && witnessAxis < 3u) {
+    // A ray tangent to an open or closed boundary is not a point-membership
+    // witness. With exactZeroNear = true (tMin = 0.0), the two orthogonal
+    // micro-spans straddle p across [p - orthoHalf, p + orthoPost] with zero
+    // 50 um blind zone.
+    var orthoClear = true;
+    for (var axis = 0u; axis < 3u; axis++) {
+      if (axis == witnessAxis) {
+        continue;
+      }
+      var d = vec3f(0.0);
+      d[axis] = 1.0;
+      var start = p;
+      start[axis] -= orthoHalf[axis];
+      let end = p[axis] + orthoPost[axis];
+      if (!(start[axis] < p[axis] && end > p[axis])) {
+        orthoClear = false;
+        break;
+      }
+      if (exterior_status(start, d, end - start[axis], lid) != RFR_QUERY_MISS) {
+        orthoClear = false;
+        break;
+      }
+    }
+    if (orthoClear) {
+      fgi_store_medium(i, gi_medium_vacuum(wave.z));
       return;
     }
   }
-  if (witnessAxis >= 3u) {
-    return;
-  }
-  // A ray tangent to an open or closed boundary is not a point-membership
-  // witness. With exactZeroNear = true (tMin = 0.0), the two orthogonal
-  // micro-spans straddle p across [p - orthoHalf, p + orthoPost] with zero
-  // 50 um blind zone.
-  for (var axis = 0u; axis < 3u; axis++) {
-    if (axis == witnessAxis) {
-      continue;
-    }
-    var d = vec3f(0.0);
-    d[axis] = 1.0;
-    var start = p;
-    start[axis] -= orthoHalf[axis];
-    let end = p[axis] + orthoPost[axis];
-    if (!(start[axis] < p[axis] && end > p[axis])) {
-      return;
-    }
-    if (exterior_status(start, d, end - start[axis], lid) != RFR_QUERY_MISS) {
+  if (h.w > 0u) {
+    let inside = solid_resolve_general_inside(p, h, lid);
+    if (gi_medium_valid(inside, wave.z)) {
+      fgi_store_medium(i, inside);
       return;
     }
   }
-  paths[i].medium = gi_medium_vacuum(wave.z);
 }
 `;
 }

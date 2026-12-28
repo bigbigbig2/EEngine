@@ -27,7 +27,7 @@ import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders
 import { GI_CORE8_ALPHA_INDIRECT_BYTES, GI_CORE8_ALPHA_STATE_BYTES } from "../../.test-dist/shaders/gi/gi_core8_alpha.js";
 import { GI_CWBVH8_SHADOW_OPTICS_BYTES, GI_CWBVH8_WORKGROUP } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import {encodeSecondaryExteriorVacuum,prepareSecondaryExteriorVacuum} from "../../.test-dist/render/gi/SecondaryMediumExterior.js";
-import {giForwardPathBytes} from "../../.test-dist/shaders/gi/gi_forward_incident.js";
+import {giForwardPathBytes,giForwardPathArenaBytes} from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 import { GiCore8AlphaTrace } from "../../.test-dist/render/gi/GiCore8AlphaTrace.js";
 import { SolidGlassAlphaContinuation } from "../../.test-dist/render/lighting/SolidGlassAlphaContinuation.js";
 import { GLASS_ALPHA_ARGS_BYTES } from "../../.test-dist/shaders/lighting/glass_alpha_resume.js";
@@ -710,8 +710,8 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
         const incomplete=buf("incomplete solid bounds",80,storage,bad);
         const args=buf("exterior actual args",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_DST,Uint32Array.of(1,1,1,5));
         const wave=buf("exterior actual lease",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(0,5,7,0));
-        const paths=buf("ambiguous paths",5*stride,storage|GPUBufferUsage.COPY_SRC);
-        const badPaths=buf("unqualified paths",5*stride,storage|GPUBufferUsage.COPY_SRC);
+        const paths=buf("ambiguous paths",giForwardPathArenaBytes(5,true,false),storage|GPUBufferUsage.COPY_SRC,Uint32Array.of(5,2,0,66));
+        const badPaths=buf("unqualified paths",giForwardPathArenaBytes(5,true,false),storage|GPUBufferUsage.COPY_SRC,Uint32Array.of(5,2,0,66));
         await prepareSecondaryExteriorVacuum(device,false,q.hasWindGeometry).promise;
         const command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
         try{
@@ -724,10 +724,10 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
           command.finish();await command.gpuDone;
         }finally{if(!command.closed)command.abort();}
         const result=await readBufferU32(device,paths);const badResult=await readBufferU32(device,badPaths);
-        const valid=Array.from({length:5},(_,i)=>result[i*stride/4+18]);
+        const valid=Array.from({length:5},(_,i)=>result[4+16*5+4*i+2]);
         assert.deepEqual(valid,[1,0,0,1,0],"actual outside witnesses, closed interior, open boundary and invalid origin");
-        assert.ok(badResult.every(x=>x===0),"incomplete source cannot certify vacuum");
-        for(const i of [0,3]){assert.equal(result[i*stride/4+16],0);assert.equal(result[i*stride/4+17],7);}
+        assert.ok(badResult.subarray(4).every(x=>x===0),"incomplete source cannot certify vacuum");
+        for(const i of [0,3]){assert.equal(result[4+16*5+4*i],0);assert.equal(result[4+16*5+4*i+1],7);}
         return {valid,unqualifiedSourceRejected:true,nonShadowCasting:true};
       }finally{await q.retire();}
     }

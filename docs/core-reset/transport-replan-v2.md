@@ -1,7 +1,7 @@
 ---
 id: transport-replan-v2
 state: current
-status: active
+status: source-migration
 stage: TRANSPORT
 implementationStarted: true
 verifies:
@@ -25,129 +25,222 @@ verifies:
     - tools/diagnostics/short-bench.mjs
 ---
 
-# EEngine Transport v2 执行与 CMU 施工规则
+# Transport × Execution/Temporal 联合生产迁移 · 唯一现役施工细则
 
-> 这是第三阶段（`TRANSPORT`）的现役施工执行细则。2026-12-26 已获用户正式批准按 `v1.3 §16.1.2` 完成一次性施工时序统一：完整保留 `plan.json` 中的 T-C1 到 T-C4、T-X1 到 T-X3、T-P1、原有物理门槛、资源安全前置与历史失败原件；废除“每个未完成切片强制通过完整自然验收、30 分钟回退半成品或用临时兼容桥维持混合链运行”的冲突条款，改为按完整因果迁移单元（CMU）连续施工、源闭合切换后再集中验收。本文件不代替正式产品验收。
+> 2026-12-28（UTC+08）用户认可《联合生产架构》并要求文档/治理准备。v1.3 继续作为真实物理与技术依据，原 [PRODUCT](../PRODUCT.md)、[ARCHITECTURE](../ARCHITECTURE.md)、[VALIDATION](../VALIDATION.md)、[plan](plan.json) 的全部产品硬合同和正式 T→E→I 准出依赖不变。停止旧 W3→W4→W5 分开实现、分开切换与整机测试的流水工序；将相交源码、生产求解器、GPU 执行和信号重建组成**一个完整因果迁移单元**。用户已明确“行，开工吧”，本轮联合实现进入 SOURCE_MIGRATION；准备与开工不代表 C/P/X 签发。
 
-## 1. 当前根因判断
+## 1. 决策证据与新目标
 
-步骤三卡住的主因包括两方面：既有源码的多 readiness / 身份 / 资源准入断层，以及旧的逐切片混合链验收流程放大了施工摩擦。
+用户目标是接近原生独立参考的现代 AAA 观感、通用 WebGPU、资源可扩展、逼近设备有效执行极限；**不要求每一帧每个接收点运行最昂贵独立精确路径**。允许源闭合、真实误差/可见性/概率支持和失效资格可证的近似、复用与重建；不得隐性删光、降画质、缩分辨率或延迟/伪造动态响应。当前结果不足，架构优化的实际收益由完整新候选测量，旧帧时仅用于诊断而非线性外推。
 
-- 当前路径存在多个 readiness 和 owner 判断。`HybridReflectionsRuntime` 同时判断 shared profile、world、material、feedback、secondary scratch 和 route，`SecondaryTransport` 还分别管理 primary、local、alpha、medium 和 replacement。任何一处未就绪都会在自然场景暴露，早期夹具无法证明完整 current C。
-- 资源准入仍存在临时 headroom 不足误判为永久 `unsupported`、以及多 owner 未原子汇总预约的风险；`SecondaryTransport` 与 `GpuVramGovernor` 必须先做完整 prospective peak 与明确 `pending` / `unsupported` 分离。
-- 可选优化不能先于正确性闭合进入默认路径。历史证据已经否决全局共享、全局续跳压紧和切向证书路线，1080p GI 精确 spill 约占 69–73%；在完整产品 C 闭合前，dense exact 为首个参考实现，T-X 候选不提前主导施工。
-- 生产路径仍保留多个 provisional 估计（如 `unresolved_gap_sky`、焦散无需求/未完成资格缺失、自然反射/介质 transition 未决）。没有统一 current C 和合法最小正确参考（RenderRef `A1`）之前，旧 A0 整帧性能不能直接作为同品质 P 基准。
-- 原始收据与不同 `dirtyHash` 的局部 PASS 不能拼接成完整阶段准出；在受影响 producer→consumer 链尚未完成迁移时反复跑完整自然场景或回退半成品，既无决策价值，又会诱导临时兼容层。
+- 真实源 `GiSceneMaterials.ts:196–197` 的场景级 `some(secondaryExtended/Dielectric)` 与 `SecondaryTransport.currentProfile/encode` 使普通任务进入复杂 profile；普通 64B path 在介质 profile 扩至208B/304B，96B材质记录扩至192B。统一语义不等于统一状态、巨型 Shader 或昂贵求解方式。
+- 真实 `SecondaryTransport.encode/service` 的固定批次×多轮 query/material/medium/visibility/seed，`GiSceneQuery.encode` 多轮续跳，以及 Reflection/Glass/Forward Incident 各自批次调用，造成大量嵌套执行。旧原生 census 18批仅3活跃，308编码波仅37活跃、157,216 primary、453,768真实弹射；88%空波不是88%可省帧时；compute pass 合并也非删除 dispatch。
+- 真实 NVIDIA Nsight 原生中庭报告 `chrome_2026_12_27_23_45_30.ngfx-gputrace`（SHA `3f824c891a98d063a28a10f1a551c94c7da9af90c2c2ab67ccb44eddca036b12`），`nsight_artifact_analysis.json` SHA `4c9eb6aadc86c0d1cbff125116c34a81d86a30ab029c41595aed372efeb846f6`：GPU活跃99.81%、SM吞吐22.63%、CS Warp 活跃27.68%、register-limited launch21.05%、DRAM5.50%。Native MCP：单D3D12 queue、三次完整大提交窗口32,287 dispatch、29,843 barrier、28,632 pipeline bindings。原始 PMU有timestamp overflow，marker/shader catalog缺失，具体寄存器数、spill、精确shader归因为 UNKNOWN。原始 `.local/validation/core-reset-goal-attack-2026-12-27/nsight-native-2026-12-27/`；1350MHz Nsight 与1935MHz普通帧严格分开。稳定实际运行GPU采样连续100%；加载/捕获传输暂停时低占用不冒称稳态。
+- 结论：修复统一语义被误组织为全局复杂 Profile 和逐路径昂贵计算的问题，真正减少生产工作及无效计算，提高有效并行度。局部几何/光源负候选已止损，不再以小局部毫秒收益、测试数、pass数或旧整帧倍数指挥施工。硬件事实按真实因果支持指导架构，可选机制的收益不得预报为成绩。
 
-结论：保留五个垂直物理域合同（Admission、Opaque Direct、Opaque GI、Secondary Optical、Natural Integration）和资源安全前置，但在施工时序上改用完整因果迁移单元（`T-CMU1` / `T-CMU2` / `T-CMU3` → `CUTOVER_READY` → `CANDIDATE_ACTIVE` smoke → `T-FINAL` 集中自然 C 与合法 `A1/B` P/X）。
+## 2. 唯一目标生产链与所有权
 
-## 2. 目标和硬边界
-
-目标保持产品合同与原物理门槛不变。
-
-- 真实材质闭包、光源身份、方向入射、visibility、PDF、generation 和介质段必须一路传到最后消费者。
-- `known zero`、`positive`、`unknown`、`pending` 和 `unsupported` 必须由同一物理产品发布，任何状态都不能被另一个 owner 重新解释。
-- 资源先准入后创建。所有 prospective peak、旧代重叠、retiring 和 fallback 工作都计入同一设备账本；资源安全前置不可延后到最终。
-- 高吞吐路径优先消除无效工作。dense exact 是 Transport 的首个参考实现，sparse、共享、压紧、缓存和特殊证书只在产品闭合后参加 T-X 判定。
-- 12.4 ms 继续作为最终挑战预算。任何迁移单元都不能通过降低物理支持域、分辨率、材质闭包或动态响应来改善数字。
-- 普通生产路径保持单一。禁止为维持新旧混合状态而建立永久兼容 adapter、重复 owner 或复活已退役旧内部路线。
-
-## 3. 五个物理域义务与 CMU 施工映射
-
-实现按真实因果依赖边界（CMU）连续推进，不再因下游消费者尚未接通而阻止相关 producer/consumer 接口施工，也不要求未闭合的半成品通过完整自然场景验收；但下列五个域的全部物理义务和独立控制均完整保留，按依赖在源闭合后集中验证。
-
-### 域 A · Admission and Current Qualification（硬前置，不延后）
-
-范围集中在 `GpuVramGovernor`、`SecondaryTransport`、`GiSceneMaterials`、`WorldSceneQuery` 和当前 FrameProgram 接线。
-
-- 没有显式预算时，Transport 不能把可用容量当作无限，也不得将临时 headroom 不足或等待 retiring 误判为永久 `unsupported`。
-- 创建 primary、local、alpha、medium 和 replacement owner 之前计算完整 prospective peak 与组预约；旧 owner 在真实 fence 前继续计费。
-- 一个 frame 只能有一个 current material/optical profile；shared profile、world、epochs、material feedback 和 query owner 必须引用同一代产品。
-- readiness 失败必须在进入 expensive pass 前返回可解释的 `pending` 或 `unsupported`，不得先分配再由 host safety guard 中止。
-- 原“同一 source 连续三次 current C readiness 收据”若当前未受修改影响可直接复用（见 `.local/validation/transport-v2-A-20261226/slice-progress.json`）；修改准入链后在对应 CMU/切换点必要补证一次，不反复重跑。
-
-### 域 B · Opaque Surface and Direct Incident（纳入完整 Transport 因果链）
-
-范围集中在 `NativeSurface`、`LightDatabase`、`LocalLightWorkGenerator`、`OpaqueDeferredLightingPass` 和直接光 shader。
-
-- 材质闭包独立携带 albedo、roughness、IOR、emission、height/derivative 和各 lobe 权重。
-- 光源携带稳定 identity、radiometry、方向、作用域、visibility 支持和实际 PDF（含离散 PMF 与立体角换算）。
-- blocked、clear、unshadowed 和 unsupported 贡献保持物理区分；AO 唯一归属；NEE/BSDF/Emission/MIS 同一光路只计一次。
-- 最小判例与定向控制全部保留；若未改动其 producer/consumer 且已有有效收据可按影响分析复用，变更时先做 L0/定向 L1 风险检查，完整闭合后随 `T-FINAL` 复验。
-
-### 域 C · Opaque GI Incident（纳入完整 Transport 因果链）
-
-范围集中在 `GiSceneMaterials`、`GiSceneQuery`、`GiScreenProbes`、`GiSurfaceCache` 和 GI shader。首个实现保持 dense exact receiver 和有限精确 fallback。
-
-- 真实黑、当前有支持的正入射、未知和 pending 分开发布；`unresolved_gap_sky` 等展示补洞与正式方向入射分离资格。
-- closed furnace、open furnace、wall plus geometry、黑 world 及动态恢复控制全部保留且不放松原 ±3% 均值 / 8% 尾部等物理门。
-- 超出 local light grid 的有限光源走精确支持路径；不要求在次级光学消费者尚未切换的混合链上单独反复跑全自然场景 B/C，同源自然 opaque + GI 在完整切换后集中验证。
-
-### 域 D · Secondary Optical Transport（`T-CMU1` / `T-CMU2` / `T-CMU3` 联合闭合）
-
-涵盖 D1（Reflection & Alpha）、D2（Glass & Medium）、D3（Transparent GI & OIT）的全部原有物理义务：
-
-- **D1 Reflection & Alpha**：mirror、rough reflection、alpha continuation、source hit identity、continuation tail 归因与资源峰值约束。
-- **D2 Glass & Medium**：真实 volume/boundary 身份、初始介质占据、TIR、Beer-Lambert、RGB extinction、fog directional incident、ordered interfaces；厚度代理、中心可见性、固定 opacity 和 fallback color 不得冒充完成。
-- **D3 Transparent GI & OIT**：coplanar 片元、近远/反序、密集多层与容量溢出，保留完整 depth/primitive/RGB/alpha 语义及溢出未决。
-- 施工期按实际因果边界划分为 `T-CMU1`（真实介质/边界/路径样本与任务状态/资源准入）、`T-CMU2`（光学结果资格、GI provisional、焦散/玻璃/透明归属与诊断布局）、`T-CMU3`（估计器唯一计能、`t-proof` 与工具观测迁移）；若三者消费者语义相互依赖，作为联合闭包完成 `CUTOVER_READY` 后一次性本地切换，不在中间状态强行跑混合链整机验收。施工期仅对高风险数学/介质/ABI 假设执行具名 L0 与有判别力的最小 L1，完整 D1–D3 已登记定向义务在链闭合后集中复验。
-
-### 域 E / `T-FINAL` · Natural Integration and Product Performance（集中正式验收）
-
-完整 Transport 候选达到 `CUTOVER_READY` → `CANDIDATE_ACTIVE` 且通过最小运行 smoke 后，集中执行本阶段正式 L2 验收：
-
-- 运行 Classroom、Barcelona、Bistro 和 Atelier Lumière 正式代表镜头（native 与 0.67 scaled，覆盖 steady、motion、stop、reverse、first exposure、light/material 编辑与 capacity boundary），补齐 `t-proof` 义务。
-- 先闭合 T-C1..T-C4 完整物理正确性与同源 Asset A/B/C 分解，再建立或复用合法同品质参考 RenderRef `A1`（将旧缺陷 `A0 → A1` 必要正确性新增成本单独记账），随后在同品质 `A1 vs B` 上执行 A/A 噪声校准与普通整帧串行 ABBA（T-P1）及 T-X1..T-X3。
-- 任何物理域回归单独记账，不得用其他模块收益掩盖，也不得因旧脚本内部开关失效而复活已废弃旧 owner。
-
-## 4. 统一 receipt 与分层验证口径
-
-- **L0（构建与合同）**：在每个连贯实现批次完成后执行，含 typecheck、`verifyTestBuild`（仅在过期时重建）、具名 `node tools/test-node.mjs --strict <具体文件>` 与独立数值参考。
-- **L1（判别性风险试验）**：仅当某个高风险假设无法由 L0 判定、错误将导致大范围返工、或 CMU 切换后需最小运行 smoke 时执行，使用单一场景/单一变量/单一注册 GPU oracle（持有跨 worktree 独占锁）。
-- **L2（`T-FINAL` 集中正式验收）**：完整候选切换并确认生产链真实运行后，按 `plan.json` 集中执行原 T-C1..4、自然场景、合法 `A1/B` T-P1 及 T-X1..3。
-- 复用已有合法证据必须核对源身份、构建 SHA、工具/诊断 schema、资产/镜头与设备能力；未受当前修改影响的已证原件直接复用，不重复运行无新增决策价值的测试。
-
-每个正式或关键风险 receipt 保留以下核心字段（允许按实际迁移后的诊断 schema 携带版本/布局指纹）：
-
-```json
-{
-  "status": "PASS | FAIL | BLOCKED | UNCOVERED",
-  "snapshot": { "head": "", "dirtyHash": "", "untrackedCount": 0 },
-  "scope": { "unit": "W0|T-CMU1|T-CMU2|T-CMU3|T-FINAL", "scene": "", "feature": "", "size": "", "scale": 1, "frames": 0 },
-  "readiness": { "currentC": false, "worldReady": false, "epochsConsistent": false, "sharedProfileReady": false, "pending": 0, "unknown": 0 },
-  "correctness": { "sourceIdentity": "", "visibility": "", "pdf": "", "lobe": "", "furnace": "", "energyRatio": null },
-  "resource": { "transportBytes": 0, "totalBytes": 0, "peakBytes": 0, "capBytes": 0, "retiredBytes": 0 },
-  "timing": { "cpuWallMs": null, "gpuP50Ms": null, "gpuP95Ms": null },
-  "blockers": []
-}
+```text
+Scene / VG / CWBVH8 / Native / Light / Medium facts
+    -> actual visible receiver & optical demand / signal plan
+    -> compact hit and typed event qualification
+    -> dense ordinary fused | coherent directional | rare exact/medium
+    -> incident & unique contribution estimation / current qualified samples
+    -> valid per-lobe optical history / necessary current re-evaluation
+    -> high-quality spatial and temporal reconstruction -> unique HDR
 ```
 
-以下情况一律记为 `BLOCKED`（不签绿）：current C 不可用或未归属、采样期间 `dirtyHash` 变化、source/consumer/generation/capacity 不能归属、资源越过准入创建或触发 host safety abort、无合法 timed legs。
+- 保留并复用已证 VG/CWBVH8 源、几何身份和页资格、Native graph/材质/纹理、LightDatabase、FrameGraph/GPUCommandContext、资源与退休机制。Scene Publication 是事实 owner；各真实签名结果的 producer 唯一，Renderer 只作组合根。保留 authored 闭包、单位、实际方向、PDF、时间/空间支持、真实身份及 generation；未知/未决不成为黑、miss或天空；采样不能隐性截断正贡献。
+- **参考≠日常生产**：完整精确参考用于物理真值/归因，复杂合法事件保留必要精确局部 fallback；其存在不强迫普通事件运行完整昂贵路径。已有可用精确算法复用，无需另造整套参考 renderer 或常驻双 owner。未经证明的近似不得冒充精确，允许有证合理近似，按实际动态和质量验证。
+- 最小热数据按当前消费者设计：RayRequest/HIT compact facts、真实事件状态、方向/贡献/支持、必要光学历史；这些名称是逻辑职责而非强制新增通用 CPU/GPU ABI 或全屏大 ledger。介质/褶合、源高度导数、特殊闭包按实际事件/引用独立扩展，普通域不依据场景全局 `.some` 升级。真实边界、winding、等距、缺页、Alpha、WPO、材质及源影像闭环保持。
+- GPU 执行按实际任务域、相干性和活跃 frontier 安排；普通密集低状态路径融合，稀有复杂任务独立有界队列。不能无证复活全局排序/压紧等净亏路线；避免每个屏幕容量 chunk 独立编排多轮复杂求解。WebGPU 无 GPU 任意提交、同帧 CPU 读回或跨工作组全局同步；允许实际 indirect、局部相干处理、有限服务与正确续跳，全部容量/溢出/未决按真实支持处理。无合法重建或精确支持时，不以预算制造丢弃。
+- 所有真实资源、同时活跃的 owner/old-new overlap/retiring/feedback/峰值预先预约后创建。动态能力、PSO与同代引用合法才执行；`pending`/`unsupported`区分，不通过变大固定上限、降质量或无界全局状态逃避。
 
-## 5. 施工节奏与停止规则
+## 3. 一个联合迁移，四个并行工作域（不是四次独立切换）
 
-1. **W-BOOT → W0**：核对 HEAD、工作树、锁、已有合法原件与自然失败实证，建立简洁 Cost Card（实测/上界/未知分列），禁止在 W0 重跑完整自然性能矩阵。
-2. **CMU 连续施工**：按完整因果闭包（producer→产品→ABI/WGSL/TS/诊断读者→所有直接 consumer→资源释放）连续实现，不逐文件停顿、不为混合链做整机验收、不堆临时兼容桥。
-3. **验证前自检**：每次测试必须回答明确工程决策；优先最小具名 L0/L1。
-4. **完整切换与集中验收**：受影响链达到 `CUTOVER_READY` 后一次性替换旧链、清理失效旧 owner，最小 smoke 后进入 `T-FINAL` 集中 C/P/X。
+以真实调用链为边界分配非重叠写域。一位集成 owner 管共享 ABI/布局、`SecondaryTransport`、`FrameProgramLowering`、`RendererCore` 的实际交叠；其它作者不得覆盖未提交改动。每域交付源码和直接消费者完整闭环，不能独立上生产或另开 GPU 自然整帧。
 
-停止规则：
+| 实装域 | 必需职责和源码锚点 | 必须完成的相交接线 |
+|---|---|---|
+| A · 紧凑真实查询 / 材质状态 | `WorldSceneQuery`、`GiSceneQuery`、`GiExactTrace`、`GiSceneMaterials`、`gi_scene_query`、`gi_cwbvh8`；区分通用最小命中与实际扩展属性，已证真实 owner/geometry identity 和资源准入 | 所有 ForwardIncident/GI、Reflection、Glass、Sun/Local shadow 消费同一实际 hit/coverage/source identity；真实较近/等距/缺页/复杂路径补查 |
+| B · 异构执行器 | `SecondaryTransport`、`gi_forward_incident`、`gi_forward_secondary`、`GiDynamicLocalShadow`；按物理事件专用化，普通热路径无无关介质/闭包/维护，局部相干 work、实际 frontier/有界复杂队列，消除逐chunk×固定重链 | `ForwardIncident`、`GiSourceExactFallback`、`HybridReflectionsRuntime`、`GlassSecondaryTransport` 等全部直接调用共同迁移；当前 source/medium/visibility、RNG/depth/overflow/retire 闭合 |
+| C · 实际光学求解与信号 | `GiScreenProbes`、`GiSurfaceCache`、`ForwardIncident`、`HybridReflectionsRuntime`、`GlassSecondaryTransport`、`SolidGlassRefractionPass`、相关 Native shader；有方向/支持的入射、真实路径对应、光学瓣与有效重建决定实际 new sampling，复杂介质有独立精确能力 | 真实材质/光源/遮挡/光学事件资格、各 lobe PDF/权重、actual motion/hit-distance/epoch 真实信号；稀疏样本与复用对动态首露、遮挡、灭灯、介质有效，不把窄静态证明扩展为通用 |
+| D · 直接可见性/整机消费与重建 | `SunShadowPass`、`LocalVsmPass`、`OpaqueDeferredLightingPass`、`RefractiveCausticsPass`、`FrameProgramLowering`、`NativeTaaRuntime`、`RendererCore`；真实需求、复用支持、消除重复分类/材质/可见性/信号合成，唯一线性 HDR | 源直接可见性与 GI/光泽/透射/雾/OIT/焦散唯一计能，真实当帧身份/变化/资格和必要恢复；原产品及关闭态行为保持。总集成 owner 核查实际拓扑及生命周期 |
 
-- **30 分钟停止重复诊断（不回退架构）**：若对同一失败/诊断循环约 30 分钟仍无新增判别证据，停止该重复循环并排查源码/输入/锁/设备后改换判别假设或继续独立实装；**不要求把尚未闭合的连贯 CMU 实现回退到旧绿色版本**。
-- 连续两个独立技术假设被实际测量证伪，回到源码和物理方程重新设计，不盲扫参数或扩大样本凑绿。
-- 出现未归属的资源峰值、设备失效或合同冲突时立即按真实根因处理；涉及公共 ABI、正式验收门槛或跨阶段边界时请求用户裁决。
+成熟机制优先从真实公开工程/原论文理解并做许可、标准能力和适用域审查，不凭论文倍率或 GPU 型号选用。可复用现有实现则不改名重造：参考 [Wavefront](https://research.nvidia.com/publication/2013-07_megakernels-considered-harmful-wavefront-path-tracing-gpus)、[ReSTIR GI](https://research.nvidia.com/publication/2021-06_restir-gi-path-resampling-real-time-path-tracing)、[GRIS](https://research.nvidia.com/labs/rtr/publication/lin2022generalized/index.html)、[CRIS](https://research.nvidia.com/labs/rtr/publication/kettunen2023conditional/)、[NRD](https://github.com/NVIDIA-RTX/NRD)。对未知大机制只取有实际支持的精华；不强制一套 DXR 算法搬入 WebGPU，不重新增加无界 cache、排序或神经/大框架。可选路线有证负收益应退役，必要物理能力不降级。
 
-## 6. 当前施工状态与 W4 前置升级说明
+## 4. 保留原五个物理域及全部正式合同
 
-- `TRANSPORT` 仍是唯一 active stage（**未擅自签发 `TRANSPORT COMPLETE`**）；历史 Slice A/B/C/D 收据（`.local/validation/transport-v2-A-20261226/slice-progress.json`）与前两轮 W3 评估收据（`.local/validation/core-reset-transport-w3-2026-12-27/w3-transport-evaluation-index-r2.json` 及原始 `oracles-r2/t-refl--p1-refl-hit-light.json`）全部原样保留。提交 `e8c606af` 的最新闭合收据见 `.local/validation/core-reset-transport-w3-closure-2026-12-27/w3-closure-evaluation-index.json`。
-- **本轮已闭合的 W3 物理与归因项（零阈值放宽）**：
-  1. **`t-refl`（`p1-refl-hit-light`）同世界虚拟视点物理对标与 20/20 Oracle 全绿**：在完全同一静态 3D 世界空间、同一 `9.0 m` 虚拟视点 `C_virt = (0, 0, -3)` 及水平镜像配对真实出射方向 `V` 下，4 类材质（`matte-diffuse` `.0054/.0057`、`glossy-gold-metal` `.0821/.0134`、`dual-lobe-clearcoat` `.0164/.0122`、`unclamped-hdr-emissive` `.0002/.0008`）全部严格通过原 `<= 0.15` 门限（同时保留 `3 m` 错位视距 `.4334/.4054` 诊断对照）。注册的 20 项 `TRANSPORT` GPU oracle 现已 **20/20 全数通过**。
-  2. **1-spp 镜面间接光物理均值与重建噪声分离**：门 4b 独立 `T0` 解析辐射度积分（`1.5694`）证实 1-spp 反射间接漫反射物理均值无偏（实测 `1.6748`，`T0` 相对误差 `0.0672 <= 0.15`，单帧均值一致性 `0.0146`，收敛无偏 MC `relRipple = 0.1036 < 0.12`、`p05/p50 = 0.817 > 0.55`）；单帧未滤波 1-spp 采样方差（`relRipple = 1.3521` vs 理论伯努利 `1.297`）及 `r = 0.30` 粗糙镜面次级互反射的主路径 `SSSR` `2x2` 降噪能量衰减（`59%`）明确归属 `W5 / EXECUTION_TEMPORAL`（`E-C2` / `E-X2` 命中距离虚拟重投影多信号时域/空域重建）。
-  3. **有限半径球形光源 Delta 与连续采样统一**：在 `authored_sphere_sample.ts` 与 `light_attenuation.ts` 建立单一定义（含无灾难性消去误差的正交残差 `perp = offset - direction * dot(offset, direction)` f32 射线球求交）并贯通 `LightDatabase`、`megalights_v2`、`gi_surface_cache_cwbvh8`、`gi_surface_cache`、`gi_dynamic_local_shadow`、`gi_forward_incident`、`solid_glass_refraction`、`refl_hit_light` 全链（`smooth <= 0` 统一使用球面距离窗口 `max(d - r, 0)`、球内 `d <= r` 返回确定 `0.0` `known-zero` 而非假 `pending`、外部 $L_e = I \cdot W_{\text{surf}} / (\pi r^2)$ 精确守恒 Nusselt 余弦照度 $E = I \cdot W_{\text{surf}} / d^2$；`smooth > 0` 统一使用采样点距离窗口与二次平滑因子并支持球内出射命中）。
-  4. **自然场景引擎侧伪未决清除与真实边界收口**：修复 `megalights_v2` 贴面 `RectAreaLight` 法线偏移内空区间伪未决、为 `OpaqueDeferredLightingPass` 与 `SunShadowPass` 补齐 >7 层不透明 Alpha 镂空 `prepareAnyHitFrontier`、移除 `refl_hit_light` 粗层不透明 Alpha 表面 `solid_bounds` 误退（`origInvalid 2 → 0`）、前置保护 `t <= 0.0005` 防止 `t = 0` `u32` 下溢 `NaN` 并闭合 `gi_forward_secondary` `< 0.5 mm` 贴面光源空射线区间伪未决（`directReason=21` `1 → 0`），使 **Classroom 静态 `reflection` 达 `78,485 / 78,485` `exact-complete`（`0` 未决）**。其余自然残余不再盲目追逐边缘：Classroom/Barcelona 亚探针缝隙 GI 诚实标为 `provisional-approx`（`0.018% / 0.728%`），Classroom `localLights` 未决源自 Blender Cycles 未支持节点材质（`frostedGlass` / `dayLight_portal`），Barcelona `sunShadow` 未决源自 `> 45 m` 远景树冠 VSM / 透射玻璃着色诚实标记，极掠射 float32 ULP 边（`0.002%..0.011%`）保持几何正面严格检验。
-  5. **稳定 P0 `1950 MHz` 下 `A1/B` 全账闭合与 16 轮输运成本无重叠硬件归因**：采样窗口紧贴 32 个活跃 GPU 计时帧后，原生与 `.67` 共 16 腿全部稳定锁定 `1950 MHz`（`0%` 频偏，消除序列化期 `360 MHz GpuIdle` 假警报）。`A1 vs B` 整帧净胜双网格 PASS：原生 `1080p` `318.78 → 278.57 ms`（**`−40.21 ms`**，95% CI `[−58.18, −22.24] ms`，由非 pass `command.clearBuffer` 消除 **`−33.78 ms`** 与 pass 域 `−5.89 ms` 守恒闭合；`GI` 与 `Shared` 迁移系 `Scope 322 → 400` 作用域重标）；`.67` 缩放 `173.73 → 156.66 ms`（**`−17.06 ms`**，含 `clearBuffer` **`−15.93 ms`**）。无重叠硬件时间戳直接写入两份收据 `waveAttribution.costAttribution`：`B` 原生每帧 `2,326` 个 `Scope 400` pass（核耗时 `158.36 ms`）加 `327` 个交错 `Scope 326` 内联 Alpha pass（核耗时 `5.77 ms`），其中 **`143.42 ms`（`Scope 400` `139.01 ms` / `202` 个活跃 pass + `Scope 326` `4.41 ms` / `60.2` 个活跃 pass，服务 `486,613` 次有效光线弹射 + `35,313` 条局部阴影 + GI 前向追踪）为物理必要光线与内联 Alpha 核成本**，而 **`21.79 ms`（`Scope 400` `2,124` 个空/微 pass `19.35 ms` + `Scope 326` `266.8` 个空 pass `1.36 ms` + 严格相邻/跨波段屏障间隙 `1.08 ms`，`.67` 下为 `11.40 ms` 调度开销 vs `82.58 ms` 物理活跃核成本）为 16 轮多 pass 静态分块调度开销**。
-- **获用户授权后已完成的 W3 收口、`W4-PREREQ-1/2` 结构性切换与首批 `W4` 减负实测（`.local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json`）**：
-  1. **W3 收口**：保留全部历史原件与 `T-C1..T-C4`、`T-P1`、`T-X1..T-X3` 原有物理门槛；单帧 1-spp 镜面采样噪声与 `r = 0.30` 粗糙镜面 `SSSR` 重建能量损失明确归入 `W5`，结束 W3 局部边缘修补循环。
-  2. **`W4-PREREQ-1`（统一 `VirtualGeometryResidency` 压缩页与世界空间 `CWBVH8` 光线查询）**：在 `GiSceneLease`、`GiSceneQuery`、`gi_cwbvh8`、`solid_glass_refraction`、`gi_secondary_medium_exterior` 中一次性移除全场景 `36 B/tri` 扁平解码三角缓存与 `16 B/tri` 重复 Core8 内联元数据（`residentDecodedTriangleBytes = 0`、`residentInlineAttrMetaBytes = 0`），改为直接解码已驻留 VG v5 压缩页并配合受绑定/预算严格上界约束的有界 `hotTriangleCache`，缺页严格返回未决而非 `ray miss`。**32 / 32 注册 GPU oracle（12 `GEOMETRY_VISIBILITY` + 20 `TRANSPORT`）全数 PASS**；三大旗舰场景 `ResourceAccounting` 实测全部升级为 `global-exact-assets`（`0` 省略资产）：**Lone Monk `188 / 188` 精确资产（`1,432,813` tri）** `WorldSceneQuery` 缓冲由 `50.20 MiB`（残缺场景）降至 **`22.51 MiB`**（`−55.2%`），整机 `peakBytes` 由 `845.39 MiB` 净降至 **`770.50 MiB`（`−74.89 MiB`）**，旧新重叠 `54.17 MiB` 干净退役归零，VG 页池容量保持 `90,699,264 B`（`0 B` 扩容）；**Classroom `236 / 236`**（`WorldSceneQuery` `8.78 MiB`，峰值 `1005.58 MiB`）；**Barcelona `81 / 81`**（`WorldSceneQuery` `18.50 MiB`，峰值 `798.91 MiB`，反射 `18,429 / 18,429` `0` 未决）。
-  3. **`W4-PREREQ-2`（保守活跃域分块与单 Pass 多间接派发合并）+ 首批 `W4` 次级漫反射 `GiSurfaceCache` 只读复用**：通过 `SecondaryReceiverBound`、`RendererCore` 折射可见瓦片位图与 `SecondaryTransport` 同 compute pass 存储屏障合并，在零同帧 `GPU→CPU→GPU` 回读和零路径截断下，将中庭原生 `1080p` 每帧 `Scope 400` pass 数由 **`2,326` 降至 `104`（`−95.5%`）**、交错 `Scope 326` pass 由 **`327` 降至 `0`**、硬件 GPU 时间戳空波段/pass 调度开销由 **`21.79 ms` 降至 `0.85 ms`（`−96.1%`；`.67` 尺度由 `1,242` 降至 `57` pass、`11.40 ms` 降至 `0.42 ms`，`−96.4%`）**；`gi_forward_incident` / `gi_forward_secondary` 对真空/空气中粗糙介电漫反射次级命中只读复用成熟 4x4 共面 `GiSurfaceCache` 并对 `depth >= 2` 尾部启用累积吞吐量无偏俄罗斯轮盘赌（`t-furnace` / `t-medium` PASS），将活跃弹射压降至 `.67` `213,153 → 184,162`（`−13.6%`）、原生 `486,613 → 453,768`（`−6.7%`）。
-  4. **锁频 `1935 MHz` 整帧账本与下一批 `W4` 高杠杆目标**：16/16 腿稳定 `1935 MHz` 下新架构 `A1 vs B` 整帧净胜 PASS（`.67` `183.91 → 165.64 ms` **`−18.27 ms`**；原生 `325.91 → 289.07 ms` **`−36.84 ms`**）。对比 W3 扁平展开缓存 `B`（`157.45 / 280.05 ms`）如实记账 `+8.19 / +9.02 ms` Turing 页直读解码与寄存器交换成本；硬件归因显示剩余耗时集中在 `HybridReflectionsRuntime` 主反射种子仍固定派发的 `12` 个空静态分块（原生 `~10.4 ms`）以及尚未接入多级锥形辐射度缓存的 `~35.4 万` 次实心玻璃内弹射与光泽反射路径，作为下一轮 `W4` 专攻目标。
+- **Admission/Current Qualification**：同 scene/device/view/command 的真实 source/material/query/PSO/owner generation、预算/预约、在途 retired 及失败恢复。已有合法 readiness 按实际影响复用；修改对应链才必要补证。
+- **Opaque Surface/Direct Incident**：真实独立闭包、全部光源身份/方向/单位/PDF/visibility，弱灯与复杂发射真实贡献，AO/NEE/BSDF/emission/MIS 唯一归属；代表真实自然场景及原正负例。
+- **Opaque GI Incident**：真实正入射、known-zero 与 pending 区分；不将展示补洞当正式方向入射，原白炉 ±3% 均值/8% 尾部、开闭炉、跨墙高对比、源高度、强动态响应与全部原物理合同保留。允许有证缓存/重建，不强迫逐像素 exact 作为默认算法。
+- **Secondary Optical**：保留原 Reflection & Alpha、Glass & Medium、Transparent GI & OIT 全部物理义务；真实近/远、alpha、真实介质身份/边界/初始占据、TIR/Beer/RGB、方向发光、有序交点、连续瓣、多层透明及容量未决。禁止用厚度代理/中心光线/固定opacity/黑或旧历史假签。动态信号估计与真实资格在同一候选完成。
+- **Natural Integration / T-FINAL + E**：真实源/直接终端消费、独立 Blender B、自然图像和真实动态，T-C1..4 / T-P1 / T-X1..3 和 E-C1..4 / E-P1 / E-X1..2 完整保留。T 与 E 的实现交叠联合，正式签发仍 T→E；I 在 E 真准出后按原合同；不凭局部结果、缺合法 A1 或重叠收益之和放宽 P。
+
+## 5. 完整施工及一次切换纪律
+
+**开工准备：** 已核实际 HEAD `4c1a4d180f000ed1c57a20ce236ed1b2c9d062c4`、主工作区、近目录 AGENTS、原 34 dirty 与未跟踪（原所有内容 byte hash 归档，GPU 锁/暂存空）。原全部文档与源码的 snapshot `.local/validation/core-reset-joint-cutover-preparation-2026-12-28/before-snapshot.json` SHA `7f67e52a4d10d1487b0076cf01105f7133cfbc46dafca78cb3048803db3bbb78`，原二进制 patch + 原文件保全；之前 W5 光学重连未完成，不激活/不再跑旧局部 fixture，按联合迁移决策复用有价值物理构件，废旧候选隔离且原件保留。准备阶段未改生产源码、未运行 GPU、未提交。已重新核 HEAD/dirty/owner/锁，现用户明确授权开工；进行完整源迁移，继续保护既有内容，禁止重复历史审计和混合整帧。
+
+1. **SOURCE_MIGRATION**：确定上述实际落地 seam、任务/结果/物理信号与资源/诊断布局，然后连续完成四域完整源码。必要独立源/数值审查、typecheck、具名 CPU/ABI 风险验证合并进行；不因每个文件未连接而保持旧架构“能跑”。禁止新旧混合生产链整帧 GPU、自然 C 或性能 A/B。临时实现不暴露给用户为生产默认，不停下来调阈值。
+2. **CUTOVER_READY（源码事实，不是新验收门）**：列全实际 producer→CPU/WGSL 布局→真实消费者→资源释放及相应诊断读者；全部源链真正连接，真实事件与容量/PSO/错误状态、旧历史失效、最终HDR唯一归属具备；没有旧全帧 fallback/重复 owner、失效 A/B adapter、无用候选 PSO/表/绑定。工具绑定旧内部路线时迁移真观测而非复活旧架构。独立精确参考、复杂事件合法局部 fallback 与原件不删除。仅后一过渡才组织生产 GPU。
+3. **一次 `CANDIDATE_ACTIVE` 切换**：在保护其他 owner 的同一活动主线完整切换，一次构建/最小生产 smoke；实际新路径、正确输入、全效果和完整资源消费可识别。失败按同一个真实根因集中修复完整相关链，不为维持旧混合链继续测试。未经授权不提交/推送、不改公共 ABI 或 C/P/X。
+4. **集中真实闭环**：同一完整候选按 [VALIDATION](../VALIDATION.md) 的原真实物理、画质/动态、生命周期、T/P/E 独立成本取得必要原件。先真 C 与合法最小正确 A1（旧有缺陷 A0 只作归因），再实际普通同品质 A1/B、A/A 噪声与原严格 P；共用有效原件，但不能因此合并或跨级签发产品。T→E→I 按原 stage 合同正式裁决；Integration 跨设备/全栈仍依实际授权和原依赖。
+
+### 验证触发与施工止损
+
+| 时点 | 允许的工作 | 不做 |
+|---|---|---|
+| 准备与连续源迁移 | L0 源码、独立数值/概率测度、必要 schema/layout、连贯批次 typecheck/具名 CPU | 禁止每文件启动 GPU 或整机性能对账 |
+| 极少数高风险机制 | L0 无法判定且可能造成重大返工才做已有具名独立 L1，授权/全机锁、最小夹具、实际激活和正负控 | 不运行混合生产源/自然整帧，不扩展样本为门槛工程 |
+| 完整候选一次切换 | 一次最小 smoke + 集中 L2：实际物理、同源自然动态、普通净成本、资源/峰值；Nsight 诊断独立、注明工具支持 | 不将 PMU 插桩帧、占用率、旧版本毫秒或局部 scope 当普通 P |
+| 正式总装 | 原 I 合同与用户授权下 L3 | 不提前启动全设备/全仓矩阵 |
+
+使用既有工具与证据入口，不再建第二套测试/资格平台。约30分钟无新增可靠证据停止该重复诊断，两个独立假设证伪立即换设计，不盲扫参数；这不意味着未实现完整新链必须回退。候选先按真实支持/消除哪些工作/额外成本判断，而非旧帧时乘除预测新架构；真正高价值且可实现的完整机制可大胆做。当前合同内普通技术裁决自主推进；用户要求暂停、实际外部阻断、不可避免的公共 ABI/正式合同改变才停请示。
+
+## 6. 历史证据与既往决策（不参与本轮派工）
+
+为消除现役文档中的旧次序、旧“下一步”、局部结论和新计划交错，原施工细则及全部原有 W3/W4/W5 成果/红证据完整保存到 [旧 Transport 执行与 Cost Card 原文](../history/core-reset-2026-12-28/transport-before-joint.md)，原 [MASTER](../history/core-reset-2026-12-28/MASTER-before-joint.md) 同时归档，仅变更 frontmatter `state: history`，原正文一字不改。准确原文件字节及 SHA 在准备快照；原机器证据、实际 GPU/参考原件与所有失败继续保留。历史文档不授予当前施工或准出资格。
+
+## 7. 逐瓣稀疏统计生产架构裁决（2026-12-28，未准出）
+
+现役联合精确基础保留；世界 directional chart 和遍历前局部全源/当前屏幕端点候选均由真实原生净负证据退役，不能再作为普通路径投资。最新失败 `quick-1798409212031.json`：两域真实启用而普通帧 1071.856ms、Shared 939.907ms；局部查询虽删除 Glass 48118/255937 和 Reflection 2110/110846 个真实世界续跳查询，实际活跃总光路未大减，屏幕重建各仅2条。禁止按旧 ms 或 ray 比例外推新方案；失败源、GPU小夹具、画质和工作原件保留，线上已恢复，正式 T/E/I 仍未准出。
+
+零 GPU 的既有严格原始帧离线诊断 `retired-optical-source/sparse-signal-mask-diagnostic.json`：四个固定1/4采样相位，实际 Glass 96380 个 mask 像素中，未采样像素在4px 有同mask样本的比例99.994–100%；全 SSSR 输出306094像素为99.805–99.824%。但仅用同mask相邻RGB的NRMSE分别0.987–1.069与0.508–0.515。前者只给空间几何支持的乐观上界，后者证明绝不能靠一次插值/最终HDR模糊；没有逐瓣、动态、真实源资格就不能推出有效稀疏覆盖或性能。原件SHA256 `f2c114f4674080a9e7300317441cf3a7741dacc988a7f45b6486ac21828434bc`。
+
+**新产品而非另一个局部候选：Current Optical Signal → Actual Sample Frontier → Per-lobe Reconstruction → One Physical Composite。** 目标切换普通生产估计的基本单位：真实当前表面+逐瓣独立样本，而非先对每个像素完整软件追踪再尝试去重。
+
+1. **真实当前接收面产品**：在 `native_transparency.ts` 的当前 raster winner 处扩充私有 projected Native graph/光学闭包发布（目前 `rgba32uint` 实际只有 Nsh/Ngeom/winner key，不含 baseColor 或 roughness，不能从旧注释猜）。复用真实插值 vertexColor、纹理、normal/height、原始 IOR/传输/tint/roughness/吸收、真实独立闭包与 source generation；共用 Native 世界源的物理表达，不重写 authored 源。Opaque 复用现有 MRT/closure，不新增第二套材料 owner。普通 raster 主表面是当前生产光学输入；不再为每个普通像素进行重复的 World primary 验证。真实 unsupported/复杂/不完整当前源先全解；独立 dense exact 参考仍完整源/BVH/材质路径。此处不把 raster winner 宣称为 bitwise 世界最近交点，原 C 的物理及可见边界仍验证。
+2. **实际逐瓣独立抽样（不是混合标签）**：当前 `dielectric_sample` 选择 diffuse / GGX 微面 / Fresnel R/T / coat mixture，`q.pdf` 是全混合 PDF，`q.transmitted=false` 兼含 diffuse+specular。因此现 6-bank optical guide 不能当逐瓣终值，禁止按抽中proposal标签全额划分 RGB、把 q.pdf 当瓣选择概率，或对 final-local 做非负clip。真 R/T/D/coat 各自条件提案 q_j：真实 cosine 或当前 GGX NDF（换VNDF必须同时换 PDF），折射真实 Jacobian；TIR/无支持为真实零事件而非重抽；delta 离散质量和 continuous density 不混。外层像素/瓣选择概率 π>0 单独记录、与生产样本独立。实际 conditional 样本 Y_j=f_j cos L/q_j（已有 eval.value 含 cos，不再乘）；审计 HT 为 I_jY_j/π_j，若另有接收点稀疏选择 s 则除 s；显示重建对条件样本及真实sample mass/moments估计，不能再次补偿概率或把未抽样当零。混合闭包如要保持同一实测方向，应按实际 f_j/p_mix 拆贡献，不能按 sampler 标签猜。原有局部 A、发光/NEE、介质前缀与 signed RR 控制独立归属，防止每瓣重复direct或负残差被clip。
+3. **GPU 实际任务调度**：从当前 receiver 的真实每瓣贡献、动态变化、边界/粗糙度/方差/历史支持生成一份 compact actual demand；固定独立正支持棋盘/分层序列仅作为基础，不是所有2×2相等的 pilot；未知镜面/复杂传输、材质变化/遮挡显隐或当前支持不足直接进入真实 full sample/repair。复用 `GlassReceiverBatchLease`、现 `SecondaryTransport` 稳定 PathID、typed event、Native material packets 和当前物理NEE/Beer/RR/medium solver，只给已选真实采样/修复任务执行 World 长链；无需承诺所有玻璃可降至1/4。按有效当前需求、GPU indirect、真实 governor admission；无资源或全新当前需求仍原完整同帧 fallback，不允许CPU readback调度、pending、缺失 lobe 或固定前缀。若后置独立误差证据失败且走原完整混合解，其结果整体替换该像素候选，不能加已完成的局部瓣；同帧直接消费完整输出。
+4. **独立逐瓣源和运动信号**：每真实样本保存轻量 receiver+terminal actual source IDs/lifetime/generation/current material revision、光学界面、方向/measure/PDF、端点 local coordinate/normal/hit distance、scene-linear RGB及样本统计；当前 `GI_OPTICAL_SAMPLE` 端点/实际 source 变换与 `sssr_temporal` base/coat 管理只作为实现基础。需要真正按瓣保存 R/T 的有效重建对应，局部反射平面用真实 current/previous receiver plane 与 transformed endpoint 的镜像映射（normal用inverse-transpose），连续近平行折射用真实入/出界面与当前源的运动/光学映射或 differential；任意曲面/多反弹/复杂路径不能伪造 mirror MV。没有可支持对应就增加真实 fresh/repair。使用物理 demodulation/remodulation 保留 authored 高频颜色/法线，每瓣统计重建、色彩/方差/反应性与原始独立采样清楚分层。不以合成后单一 HDR MV 处理混合光学；合成后 NativeTAA 只接合格的唯一dominant或已逐瓣时域聚合标志，禁止二次错误历史。
+5. **真实动态更新边界**：现 `GpuScene.changesSince(rev,command)` 和 `GeometryQueryInstanceSnapshot.opticalChangesSince` 的真实 old/new AABB/物理slot变化、Native material publication 每slot实际 valueRevision、LightDatabase实际 value/topology revision 是输入；当前仅全灯源revision，缺每灯真实稳定identity至旧/新影响域的journal，应与光源producer一次性接通。dirty source/receiver/interface/endpoint传播至实际tile/lobe，非对每像素做全源路径证明；任何不完整源或真实未知遮挡必须修复。间接光发生不受局部范围界定的全局变化时真实受影响的历史重估/刷新，不能因为端点未动就宣称辐射未变，也不无条件每帧清历史。动态显隐、急停、同数换灯/材质、移动透明介质、high-frequency mirror/roughness/TIR全保持原合同。当前历史是概率/显示估计而非真实当帧独立观察，用 w/状态严格区分；raw无偏统计估计与有明确支持的视觉重建不是同一产品。
+6. **参考与验收**：现完整混合世界求解作为独立 dense 参考、严谨首次有效物理帧及真实同帧高频/未知修复。原 T-C1..4/E-C 等独立真值、白炉、能量/概率、场景最差区域、动态质量及 T-P/E-P 净胜、T→E→I 准出、12.4ms挑战目标不变。参考独立种子；小机制先证明π/q/零事件与独立积分，完整生产闭环一次验证，实际**新增+修复**总干路/活跃 depth 工作、GPU资源和整帧是真实P。不允许把 display reconstruction 的统计偏差冒充 unbiased transport estimator，也不允许把显示补洞冒充真实物理观察。若一个真实高频动态域缺乏时空支持，最坏情况仍需完整当前采样；要求任意动态高频像素都逐帧精确且无采样信息却保证有限固定低成本，从信息上不可同时保证。原合同允许物理支持下的可验证视觉近似，因此不改目标，不承诺所有设备/任意场景在同一固定ms内等价。
+
+**当前施工裁决**：由于已有严格原件缺真实逐瓣光学 receiver/endpoint/moment 和动态支持的可核实分布，不能把上述乐观 mask 变成普遍1/4率资格；不在用户离线时继续低覆盖GPU候选。下一次唯一高价值源码切换应从真实 Native receiver/conditional sampler/逐瓣重建联合产品开工，独立参考和当前数据输出一起接通。优先在既有严格端点数据上取得零额外光路的真实逐瓣/当前 source 观察，再决定真实高频/动态的稀疏支持与修复比例；不得再次以宽泛同mask或同slot假设盲目新建cache。新的代码、验证和产品净胜未完成前仍为 SOURCE_MIGRATION、未经准出。
+
+参考成熟机制：AMD [FidelityFX Classifier](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/classifier/) / [SSSR](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/stochastic-screen-space-reflections/) / [Denoiser](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/denoiser/) 的真实反馈稀疏任务和镜面视差重建；NVIDIA [NRD](https://github.com/NVIDIA-RTX/NRD) 的分信号、实际 hit distance/概率瓣和 demodulation（其文档明确非原生完整透明介质denoiser，不能直接拿来签Glass）；[GRIS/ReSTIR PT](https://research.nvidia.com/labs/rtr/publication/lin2022generalized/index.html) 的相关样本、实际分布及转换权重；[SVGF](https://research.nvidia.com/labs/rtr/publication/schied2017spatiotemporal/) 的真实时域统计与方差重建。借鉴机制而非硬件RT帧数或默认Lumen降档比较；无承诺的GPU吞吐外推。
+
+
+## 8. 科学裁决：完整随机观察、低频残差与独立显示
+
+§7 的逐瓣条件采样不是错误；把所有瓣的显示统计齐备当成本帧物理样本完成条件是错误。真实原生 A/B 271.657→336.686ms，95k 真实局部源约98%，却97.77% 再次完整 mixed solve；多次真实工作量相加，拆散原因。此前 33 个退役候选源和17份原件锁定，不再运行该候选。真实缺页/实例/预算为0；当前 raster fallback 1905 和1个真未决的细粒度原因未采到；94,273 是重建失败聚合，不能虚构分布。旧方案先求条件样本再检查所有瓣、独立 pilot 和方差，决策已晚于要跳过的工作。
+
+**完整物理 Raw**：`I=A+Σ E[Y_j]`。在当前真实闭包上选择具有完整正支持的 j（实际整数 bins 及 `p_j`），真实条件分布 `q_j` 保留反射/透射/TIR/coat/漫反射与混合权，使用 `A+Y_j/p_j` 仅消费一次。前帧真实独立样本的二阶矩可改变下一帧 p，不读取当前样本决定自身概率。复杂、delta、真实未知允许严格物理路径，不用历史代替源。不因缺某瓣或高方差再运行 mixed solve。真实未决与显示可接受程度是独立产品。原始场景线性 Raw 另行保留；分瓣 display 是有误差的、显式可统计验证的产品，不等同于原始物理样本；部分瓣 display 使用 `Raw + ΣP_j − P_selected/p_selected`：每个 P_j 仅由已验证前帧旧矩或最多8个排除自己的独立当前邻居生成，缺某瓣设P_j=0；选择与当前自身采样独立，部分预测的额外项期望即零，不要求全部齐备。真实不匹配或统计不合格仅丢该P_j；全无预测/表示失败则独立 Raw 不变。非线性表示fallback之后不声称 display 完全无偏；正式画质仍须实测。同一 HDR owner 合成一次。
+
+**共享低频尾**：GI/Reflection/Glass 的普通当前真实散射事件读取已有 GiSurfaceCache 独立已观测的 source incident 支持，不增加物理 chart/cert/cache producer。若真实 current command/lease/dirty/观测及光学低频 support 不成立，原始 RR；C 仅作预测，独立 B~p，`E[C+B(Y−C)/p]=E[Y]`，实际尾生存除以同一 p。当前非负累积路径容器使用已知非负 A 约束 `p>=maxRGB(C/(A+C))`（保证 survivor `A−C(1−p)/p` 不负），并需 p 小于原 RR 才启用；不是对负结果裁剪，也不能将任意 signed residual 的潜在工作节省当已有成绩。实际自然预测接纳、二阶矩、尾路径减少和成本仍待集中证据。
+
+**源码组织**：真实 Native raster 当前 closure 与深度 winner 同写，显式选中光学世界 fallback；仅一次真实接收者 frontier/当前样本，统一 shared continuation 的真实普通事件预测；Glass 原始积分与独立逐瓣重建合成，Reflection 复用既有完整混合原始样本，再以真实当前 endpoint/history 约束；不重新建立高覆盖的名义证书。真实世界查询、Alpha/缺页、复杂 medium 与原始物理参考保留不变。源码候选通过原有 capture-only private 开关隔离，当前未取得实际性能/质量证据，不能设置默认；无公开 ABI 或正式 C/P/X 变更。源码、具名 CPU/Naga 后仅执行已授权96×64 L1；原始物理/显示、真实路径数均单独证据，不将机理正证当完整C。只有经新的完整链与实际质量/净成本证据才有正常生产迁移裁决。12.4ms 是既有挑战，不是可从局部成本比例预测的成功指标。
+
+
+**中间 L1 红原件（后续真实根因及修正见§9）**：第一次夹具错误将连续 .004 材质当世界fallback；旧显示gate .009 已不再控制Native当前物理源。保留失败原件；只纠正同一夹具为真正 authored delta（真实源表无对应连续记录）。第二次真实1710接收者、一次实际求解，Native1178/选中World532，overflow0；严格完成态实测3729实际路径（另有严格早帧2未决），候选3750，未作性能计时。独立Raw1706完成、4未知、上游provisional0；实际A+Y/p全部已完成逐样本误差0，R/T/D实际70/1582/54；882实际显示改值、全为首次无历史的部分瓣支持，未重复物理路径。这是有用的真实机理正证，但候选最后tail0仍有4物理未决，不能签完整L1；1-wave故意服务债负例尚未执行。实际先前严格源也出现过2未决，不能把不同随机相位的2/0/4当已定位的新算法错误。原件无逐lane seed原因或guide/path状态，明确未知；已准备后续读取原有诊断状态的具名oracle，不再跑GPU猜原因。不启动自然A/B；原正式T/E/I不变。
+
+
+## 9. 自然反证与恢复现役（§8候选退役）
+
+真实L1补因果：固定原phase169复现4未决，strict早phase122亦2个；六个实际seed reason12（共同物理介质interface），5个实际Lambert方向可独立f32重放且反向命中开放 authored delta 内部（裕度0.024–0.179m），另1 glossy近似也命中。开放真实体接口非glTF thin，背面无medium stack正确未决，不能修改物理门。保留这个真实负例，正槽改真实0.08m封闭盒，原合同不变；真实L1原件 `l1-observation-r5-closed-positive.json` SHA256 `eeffb8fa5660844807a3977aeefcaeafc71d275e2efc070f81e98105b45fcd69`：1710/1710完整，实际Native1178/World532，一次物理求解，Raw逐样本误差0、887部分瓣显示，实际1-wave未决负例667 survivors/667 Raw未知/667 pending。此是明确机理正证，不是自然成绩。
+
+唯一完整原生1080p同场景A/B（8+8普通帧，后窗独立工作/原始信号；非P）：A270.020800ms，B276.075148ms，净亏6.054348ms，Shared136.160964→145.730812；实际GPU GTX1650Ti，A SM1920/B1935MHz，mem6000，无预算压力，B current额外208,199,536B。实际路径A549798→B547973（−0.33%），Glass352771→351018，Reflection192102→192615，GI source4925→4340，4批68波没变。B局部Native94663/96375，World1712；独立Raw96375完整、0未知/0上游provisional/0非有限；33389实际部分瓣显示改值；residual所有普通8/8激活但无实质实际路径减量。A完整Glass96380、Reflection82075，B reflection1 pending；两臂104/104资产无缺页，A GI gap1、caustics60未决，B GI gap0、caustics51未决，GI exact fractional仍pending，B Glass display provisional。同mask Glass physical composite NRMSE3.234、均值比2.621，preTAA NRMSE1.435，不同实际随机相位，虽非正式C仍是重大品质负证。真实报告 `quick-1798415189079.json` SHA256 `7068c81c82fb69dec99b0941d5b8590c3c30724c1e4761980fe39e1c5cb603af`，独立.raw与图像全保全。
+
+裁决：§8候选虽有数学与自然真实覆盖正证，但实际核心工作不减、净亏、画质风险。退役并恢复真实有效现役，不签任何T/E/I门；不再运行同类候选。保全38份源、27原件清单 `retired-observation-source/archive.json` SHA256 `f085c22feff97a2c75dda2db948db0c61d3e6015ea32c889a3bfbf0fc33c5861`。无需重跑恢复后GPU。未来若继续，以预dispatch真实新样本密度与真正高品质动态信号重建为生产核心，独立完整物理参考、复杂高频与真实未知保留。重叠物理瓣复用同一真实方向的完整积分和真实PDF（避免独立条件选择放大方差）；目前数据无法证明任何新的生产方案可达到挑战目标，需要新方向裁决，不再以局部覆盖或反复GPU试验替代实际引擎突破。
+
+
+## 10. 用户批准的 Lumen-like 生产职责回归
+
+2026-12-28 用户确认按本方案连续完成。纠正 §7–9 将完整软件精确次级光路当作普通产品主路径的错误判断，历史实测/负例保留不重跑。参考 [Epic Lumen 技术](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)、[SIGGRAPH2022](https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-Lumen-Wright%20et%20al.pdf)、[Brixelizer GI v1.1.4 MIT](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4/sdk/include/FidelityFX/gpu/brixelizergi) 的真实生产机制，不照搬其质量限制。保持 v1.3 强目标、原 T/E/I 合同，不承诺无实测的帧时。
+
+- 唯一现役 GiSurfaceCache 将其已付费的真实低频局部/间接入射、太阳可见性、RGB 方向矩和当前源/几何/动态资格在同一 geometry owner 发布；不增加独立光线或场景缓存，单只读绑定。受设备内存、真实服务成熟、时空/法线/源匹配限制；SDF 当前缺少完整源身份和薄/透明边界支持，不能据近似距离直接冒充精确命中。
+- Reflection 真正当前 screen winner + 当前 Native/G-buffer closure + 共享字段，有限介质段、透明边界和实际高频/TIR/复杂/unknown 有证回退；同一物理 HDR 路径。GI 宽频普通当前真实首交点在重复求解前查该产品，保留原特殊源/Alpha/WPO/缺页真实补查。Glass 首界面使用同帧真实 Native raster closure 和实际世界缺失子队列，不恢复旧多瓣/repair 退役实现；内部真实界面、IOR/TIR/Beer、介质事件及可见性不变。
+- 普通出介质世界命中消耗同一低频场和实际 closure 响应，typed terminal frontier 已完成不再发布 NEE/续跳任务；独立严格参考不绑定场，低频重建 w3 明确为近似而非 w2 精确观测，首暴露独立物理证明边界不改。真实气体段仍求解；低频 source field 尚非完整全路径 fog，必须由整体动态品质闭环裁决。
+- 私有 revert.transport-lumen-field 仅为同源码完整参考对照，关闭新字段生产及全部新消费者/Native入口；不是长期另一产品。实际 C/P/X 无签发。集中验证前先完成源码/L0、实际当前绑定和真实 work count；一次相同输入的普通窗口与独立工作/质量窗口，不重复低覆盖候选或由局部计算推算帧时。
+
+
+## 11. 场景广覆盖生产产品（首版证伪后的联合替换）
+
+首版 §10 自然诊断原件 `.local/validation/short-bench/quick-1798419123369.json`：1080p 真实 GTX 1650 Ti，原链 254.572 ms / 候选 258.519 ms，实际 frontier 550372 / 549983；Reflection 只 25/82062 provisional，Glass 未绑定字段且未执行 Native 首界面。此结果明确为 RED，绝非性能突破。真实根因之一是 FrameGraph 缓存把独立参考模式捕获为整个结构生命周期常量；另有原场只覆盖旧 GI receiver、普通资格被严格首帧参考全局约束。保留原报告和身份，不靠延长收据解决。
+
+联合新产品：真实 VG 三角形几何与当前物理源 ordinal/动态 mask 生成场景面积和世界尺度需求（不依赖相机是否见到该表面），由唯一 GiSurfaceCache 同一 birth/material/light/方向矩 solver 接收，非新增并行缓存。当前屏幕 Native 产品由同一 Deferred owner 提前生成真实局部/间接/太阳入射及归一化方向矩；唯一 HDR 仍在原最终合成。Reflection 直接当前几何命中和 Glass 真正出介质的世界命中按当前源、身份、几何/映射法线、可见性及实际响应消费；普通合格宽瓣路径完成终止，不再发 NEE/新续跳。真实高频、介质复杂、缺页/未知保留精确求解。方向重建只用于条件稳定的宽频响应，不以任意 diffuse irradiance 代替镜面 radiance；独立参考不绑定新场。生产估计不再以所有域逐样本首次精确资格作为全局前置条件，正式首暴露/C/P/X 合同未改。
+
+状态：源码/L0 完成后待单次自然完整 A/B 集中诊断，绝不把覆盖、命中、字段绑定或单 scope 判为整帧净胜。一次真实诊断帧记录场景样本数、场发布真实有效域、Native 首界面激活证据、实际终止 PathID 与出介质见证、同一真实产品的 stale/wrong-side 拒绝以及最终 HDR；普通时窗无这些插桩。12.4 ms 原挑战目标不变，40–60 ms 亦非最终验收目标。
+
+
+### 11.1 可达性裁决（未启动本候选 GPU）
+
+源级独立审查确认：本节虽补齐实际源覆盖、早期真实入射、普通宽瓣正确消费及 Native 初始化，却仍只在昂贵的旧 Geometry/Native 首命中后终止。GiRenderer -> SurfaceCache.step 的真实 birth/recursive sample、GiScreenProbes screen miss -> canonical exact、Reflection/Glass -> Shared Secondary Transport 的每波 exact/material/medium/typed 体系仍是普通主链。因此不能从本候选预设能实现 v1.3 目标，不再消耗整场 GPU 证明一个结构性不充分方案；保留源码和全部已得 L0，不冒签或抹去历史。需以真实源面片/砖属性直接建立 scene radiance owner，普通屏幕/分层稀疏距离场主导低频查询与光谱适配，精确 CWBVH/Native/完整输运仅作实际高频/复杂/unknown 尾与独立参考；同时重新审计 Sun 普通可见性与基础每像素成本。原 T/E/I C/P/X、画质和 12.4ms 挑战保持不变。历史硬件与现场预算的可达性原件保存在本地 joint-lumen-feasibility-2026-12-28，不是 GPU 通过收据。
+
+
+## 12. 实际 Transport 主链迁移诊断及结构缺口
+
+真实原生 1080p、GTX1650Ti 同完整场景独立参考/生产各 8 帧原件 `.local/validation/short-bench/quick-1798423597651.json`（SHA256 `d7a2530c3641b2e47c1d27cc020d52ec021d7b53265ad65ed7279aba191bf898`）。普通观察 296.677572→281.280720 ms，非 P；当前远程桌面负载与正式同品质净成本未闭合。实际前向工作 549972→439908，Glass 351509→306628，Reflection 192929→128056；实际当前可见场终止 Glass 52674（真正出介质48598）、Reflection45745。Native Glass actual2042/96380，所有新增粗追/局部界面实际0；场行有效1550、新鲜378、当前真实源面积需求32517而direct birth438/2048，永不把曾占槽180736误认为有效源覆盖。两臂 opticalComplete 均未通过。单独原始质量诊断：原生2,073,600像素全finite，整幅physical composite NRMSE .17595，commonGlass 同96380像素 NRMSE1.0427、能量均值+33.69%；仅单帧统计，绝不能签正式 C 或 P。完整原件、源身份及质量 JSON：`.local/validation/joint-lumen-real-owner-2026-12-28/metric-corrected/diagnostic-index.json`。前一无有效腿的诊断未知metric故障原样保留；已以有限型 WorkFact ID 和真实 Renderer catalog 自始校验全图83处metric入口（9/9定向测试），不是算法试验。
+
+## 13. 真正普通场主导的第二次完整因果迁移（当前源码候选）
+
+修复共同生产职责而非放宽某个准入：复用实际 GPU TLAS 当前物理区间、真实缺失/动态源 mask 层次，正常 broad risk 与精确局部光学竞争者使用同一个投影（未知叶仍保守）；不再由无关 CPU render 证书或旧全局 CWBVH/legacy worldFallback 判整个 SDF 不可用。静态步有真实当前同命令发布，首次模式切换进入实际全域 compose；source/reflection/glass 独立当前路由只把真实欠账交精确。真实 VG source 面积参与的 birth 两流共享预算、可迁移实际旧兼容 cell，真实 direct seed 与传播观测独立分层，先定向源/实际可见性/谱系介质、再真实 SDF 传播，单独提交以规避跨 workgroup 读写；partial 层仅内部 bootstrap，普通外部只能使用完整当前物理估计。同一原 QMC 样本按实际欠债补算（已完成的样本和真实 direct 不再重复；完整原 PDF/总样本数一次合并，禁止有效子集重归一化）；真实当前 TLAS 有限根出口与严格 SDF clear-to-end 才支持太阳/天空，atlas escape 永远不是天空证书。场空间索引将几何歧义与有效辐射记录分离、已知 Native 端点使用同源低频支持。Glass 首真实 winner 复用现有齐次光栅区间证明、保持真实 Native/界面/TIR/Beer，修复局部事实。Reflection 宽瓣先真实屏幕/SDF+共享场、失败才精确，同源静态短 display history 不冒充精确 raw。正式 T/E/I/C/P/X、12.4 ms 目标及复杂路径参考不改。源码、独立 L0/Naga 后方可再次集中完整生产诊断；Sun 独立产品尚未替换。
+
+
+### §13 真实证伪
+
+GTX1650Ti 原生中庭真实8+8帧294.617176→294.279772 ms，实际路径549755→439386；广域场实际0接受、仅26/85412源支持可外部输出，12205个精确残余仅75格完成。局部玻璃实际103969次局部界面精确命中是独立正证，不等于整帧改善。Raw physical composite NRMSE .19966、同96380真实玻璃像素NRMSE1.0503，质量红，P未签。原件及161文件源身份：`.local/validation/joint-lumen-risk-owner-2026-12-28/dawn-corrected/diagnostic-index.json` SHA256 `c3a09cafb031e710a43ad3031d8104b4e85fc0d34e5f7545a17b3c804e8872be`。停用失败默认；不得用20%路径削减假冒净胜。
+
+## 14. 真实迭代场与普通可见性联合生产迁移
+
+从 AMD FidelityFX SDK v1.1.4（固定 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`、MIT）实际 `FfxBrixelizerGIEmitPrimaryRayRadiance/EmitIrradiance/PropagateSH` 和公开 Lumen/SMRT 职责适配现有源面片。普通 world 更新从每轮完整深路径tuple改为独立真实单边余弦采样 `E_ind=E[pi L_i]`，方向矩同一样本，独立真实 direct `D` 与实际闭包响应迭代；真实未知保持原采样债务，补查同一条，禁止已知子集归一/假黑。屏幕probe用一个已有真实射线的F32正向观测注入同源同侧的共享场，不能用时间/显示/预曝光截断 RGB 代替。低频面片插值按真实几何、材质、方向、光源代次和实际支持，不承诺逐样本路径等价。精确端点Lo、已积分全段w3估计和原w2精确参考分别携带标签，介质只积分一次。
+
+移除失败的全屏独立Native incident 20B/px输出以及额外半GI meta；真实4×4相位主栅格直接光照经既有Mega实际源carry/Sun光谱注入同一场，复用已有winner scratch，每个真实源行仅单写；无真正local gas支持不发布，有限Air误差可由实际发光体包围和最大消光光学厚度证明低于RGB9E5一个相对量化单位。旧全屏产物不存在默认路径。普通Sun由当前VSM完整页、自适应实际太阳圆盘SMRT先解，真实Alpha/透明/薄层/缺页/接触/未知例外进入CWBVH；程序几何provisional保留。共享当前TLAS风险/真实动态场景日志由WorldSceneQuery一次拥有，Sun/GI/Reflection/Glass在同一命令消费。私有candidate.transport-brick-field选择联合新链，独立现役参考仍可执行。以上为实际源码迁移，无新自然场景渲染，T/E/I与原C/P/X未签，12.4ms挑战目标不变。
+
+普通 Glass 首界面以同命令 Native 深度 winner 和实际源三角身份为生产事实，反投影当前米制距离、真实 winding 与面内 bary；删除每像素第二次软件 watertight 交点/同覆盖 ULP、独立区间重复证明以及未消费的射线 footprint。保留 exact leaf/source generation、完整现有材质/介质资格、真正失败的精确尾和独立参考；Raster provenance 只支持本地首界面，不冒充精确次级端点。真实接受覆盖仍须一次完整自然证据。当前独立 CPU 合计25/25、实际NVIDIA Dawn 原真实模块和新Glass差异全通过（仅编译及绑定，不发 GPU dispatch）；尚无新自然帧/正式准出。
+
+### §14 实际证伪与保留边界
+
+真正同机同源原生 GTX1650 Ti 1080p 8+8 普通帧 A 294.574880 → B 345.814852 ms，净亏 51.239972 ms，C/P 未签。全图 physical composite NRMSE .26067，commonGlass 95,875 像素 .67079，实际 Reflection raw .82054；普通后续路径 549,713→546,222，只减少约0.64%。Native 首界面真实96,312/96,312 成功、旧首查询0回退，是独立机制成果，非整帧净胜。真实场支撑182,681，valid5,581，outgoing3,371，真正终止仅1,580；primaryDirect.command=null/marker0 已由真实自然配置与源代码证实根因：解析高度雾启用触发全局!fog，不是GPU/PSO。SMRT触及19,722/32,398 tiles，未证明净胜。原件 `.local/validation/joint-lumen-brick-radiosity-2026-12-28/combined-source/graph-corrected/diagnostic-index.json` SHA256 `21c0ba561d60313bdb5c1969dd38d675f510db6452727ea6ef8a52cbbeafe777`。联合净亏路径不作默认，不签或删除真实红。
+
+## 15. 真实场源所有权重构（源码施工，非准出）
+
+旧场主体耦合不是再调门：真实VG物理source+空间+朝向使用同一实际容量的独立结构身份；正常真实source不再争用旧匿名SHaRC出生/重复self-ray，逐实际材质height资格替代全场height否决。真正已知source以完整键碰撞链获得同侧支撑，匿名SDF仍严格歧义；当前world source先独立生产，不等待ScreenProbes；纯相机temporal reset不抹掉真实世界场。单一winner scratch由当前命令/实际资源拥有，探针反注不是Native direct的准备门。
+
+Native直接源在真实stochastic donor的4×4相位与det同像素产出稀疏16B真实光源观测：未介质RGB E、米制光源区间及真实方向；均匀reservoir保留全部正贡献源支持与真实N/PDF补偿；真实解析双层gas及有限Air LUT在稀疏场写入前一次积分，太阳使用真实无限逃逸gas并保持原Air太阳/可见性，不用camera maxOpacity。删除旧9邻域重归一化、扩大的quarter sidecar、全局!fog及发光体包围阈值。实际Native direct marker与独立间接资格，真正复杂/未知才走同一准确尾；不把AO重复消费或field radiance冒充精确世界命中。
+
+**用户最新硬约束：任何自然整帧或全量GPU必须另有明确的新授权，当前没有。** 施工期间仅源码、数学、具名CPU/L0，以及经实际需要限定的小机制；主产品未完整严禁混合旧新链整帧。已有自动全量/退役诊断入口删除或fail-closed，详见AGENTS/VALIDATION。当前仅源码/实际命令模拟及静态证据，绝不推断性能或宣布完成。
+
+
+## 16. 普通生产链源重构复核（仍未准出）
+
+真实屏幕命中不再默认读前帧 lit：普通GI在world exact之前消费当前真实几何/源身份的场及实际有限段 S+T*Lo，不足者同帧并入唯一真实精确尾，不再重复SDF；Reflection同一实际模式取代camera aerial LUT。环境边界（authored/physical）与实际介质光照源独立选择，active gas绑定已有Fog真实physical incident context，AirDisabled由真实GPU参数决定；直接T只积分一次，不以runtime缺失换另一光源。未激活/不支持/真实未知明确待处理或同一精确尾。Native未支付的实际非零太阳不准写已知黑，只有同命令同源合格world太阳记录才能与Native local观测合成，并保留world格式。
+
+真实场匿名空间索引原先每row每level八次原子扩张、无关hash碰撞直接污染真实cell；现同8MiB private arena的匿名与完整source索引均存每源每层一个intrusive节点，完整cell/side/source重验证，真几何歧义或链未完整才回退。单次实际空间遍历选择结构/当前/传播支持，完整且同源同侧当前出射按真实有效cell正权归一，不再重复旧匿名hash或多次插值查询。静态场source task与实际geometry revision分离，相同成员/任务批不重传；动态刚体world-space持久行仍不可直接放宽（真正当前可见与精确尾保留）。Sun实际圆盘采样先当前风险决策，真实风险尾不预付SMRT；真VSM empty-depth证不冒充缺页，真实薄/Alpha/WPO/透明仍按实际风险。
+
+以上为源/具名CPU/WGSL静态迁移；没有任何新自然/整帧GPU，未达到真实画质/性能准出，不从源码工作量推算帧时。仍依§15用户硬约束，未经明确新授权不得启动整帧或全量GPU，原 v1.3 与 T/E/I C/P/X 不变。
+
+
+## 17. 动态真实表面、有限光源与单产品支持分离（源码迁移）
+
+同一 GiSceneSurfaceDemand/GiSurfaceCache 产品生成真实稳定三角形与重心坐标附着源，不依赖当前屏幕或旧world cell；当前真实实例变换重载位置、法线、面积并以同源键索引。动源缺失/不再当前不能在旧位置继续消费，移动引起的实际太阳/局部阴影与间接照明失效独立于持久材质身份；实际无变化的源仍用同一现有刷新策略。只在真实动态非空/资源允许时创建动态源准备银行，独立预算真实未服务以准确尾闭合。材料实际完成的同帧birth加入原update队列，真实失败保留欠账，不增加第二照明owner。Native/GI/Reflection普通动源先实际当前对应，动态风险/Alpha/WPO等真实不确定性进入原精确首交点，再尝试同一字段，不重复SDF。
+
+普通低频共享场改用真实太阳半角与有限圆盘采样，同一所选方向及有限光谱T/真实可见性，投影E仅消费一次；Native未支付太阳保持真实world格式；同一局部光选中方向/区间保留在原sort owner的稳定尾部，不增加其他绑定；补查不重选源、更不以复杂几何风险代替真实已求的遮挡。真实太阳圆盘对应的遮挡体变化进入现有动态失效。允许已知当前材质的合格中等宽瓣使用入射场，独立匿名SDF出射仍需更宽带且真实支持，不能将irradiance混作任意方向Lo。真实合格解析有限气体段以轻内核求同一谱系源、T及散射，实际复杂或未知由原 typed heavy 求解，普通已结清不重复付费；真实路径参考不改。
+
+当前仅TS构建、具名CPU独立数学/命令/source检查及实际生成WGSL离线Naga；无新GPU验证及自然整帧，无真实性能或品质宣称。所有原C/P/X、独立参考、12.4ms挑战及§15禁止自然/全量GPU规则仍保持。
+
+直接光照的独立预算已落到同一实际源计划：太阳与局部光有一项未知时不再丢弃另一项已完成可见性，不重复RIS；有限选中光源的实际端点用同一数值偏置重新构造查询区间。原sorted-index前缀只存临时分路/实际方向排序，其后32B/真实最大更新槽的私有尾部记录真正选中物理样本及实际查询区间，排序不得覆盖；已支付、部分计划、真正延期分别由稳定收据/独立mask标识，延期绝不计入已接受光路。删除此前重复的16B/slot source packet及staging追加；现有48B split cell ABI/原绑定数量不变。实际复杂透射、缺页或未证明的源可见性仍待真实精确产品支持，不将原经验性的roughPass tint当作严格介质求解。
+
+## 18. 独立间接漫反射瓣与同源世界焦散提案（2026-12-28，源码迁移）
+
+继续 §15–17 同一生产图，不恢复已退役的逐点完整路径证书，不因缺少独立直接源分量重复已经完成的光路，也不把低阶角场当独立路径参考。
+
+- **间接的真实产品**：当前世界 edge 的有限介质入射积分按真实光路权重观测，独立保留 RGB 间接辐照度 E_ind、RGB 方向矩与样本数/方差/真实源时代。直接太阳、实际选中的局部灯仍由原独立生产者负责。局部灯方向按其独立实际能量累积，完整响应使用合并量，已具备 current 同源间接支撑但 direct 未完成的槽只发布间接，不发布完整 Lo。相同真实 tuple 不重复观测，跨空间轴/层优先级以同一个真实当前资格计算；geometry、source、lighting 变化必须实际失效。
+- **物理逐瓣消费**：当前 Native terminal 只在当前同源/同向支撑内将低频 E_ind 转成实际 Lambert/EON 漫反射瓣，使用真实材质、映射法线、几何半球、AO aperture、一次真实 Fresnel diffuse attenuation。原完整 NEE 不重复；独立漫射已完成时，真正余下的连续或delta glossy使用实际剩余采样PDF，真实未知、复杂闭包/介质严格留原必要续解。屏幕组合角矩不冒充独立间接矩；已知屏幕整响应不适配才取世界独立场。相近同源朝向采用低阶角函数局部合法旋转而非在未知半球外假造实测方向，归一化和非负性不变。两种角分布可能具有相同一阶矩而在EON azimuth上不同，因此这是有界生产模型，不声称任意角分布精确。使用现有 screenCandidates 容量的非重叠尾部（额外私有16B），不新增每像素整屏bank，不改变公开 ray/hit ABI。
+- **真实世界光子事件唯一生产者**：同一当前 world query generation、实际光源身份/版本、实际首折射体的 geometry/material/product/generation、真实有限方向/面积采样；支持分量 per-job 记录真实发射、settled、unknown 与未服务。普通光子及Alpha延续采用真实GGX、Fresnel/TIR、Beer、实际材质/几何与当前空气介质。早期世界事件保存实际接收源几何identity、世界位置/法线、光谱通量及入射方向；晚期屏幕解析同一事件流，不启动第二次光子追踪。真实但未完整表示的粗糙/复杂折射与溢出继续明确 pending，不能用精确标签遮挡。
+- **世界端点真正进入GI**：世界事件按同一实际表面、同向、真实row空间半径、Epanechnikov归一化世界面积（2(1-r²/R²)/(πR²)）积累 \(\Phi/\mathrm{m}^2\) 及能量加权方向；方向从实际到达光子逆入射取，绝非相机屏幕面积/像素通量。可选当前world bank 6MiB、临时实际计费scratch约9MiB，受真实command lease、当前索引、资源预算和实际事件约束。无当前实际事件、失败、预算不允许或旧延期观察，均仍用原物理cosine。正常 settled skip 不因光子产品强行重做整个world update。
+- **唯一物理归属纪律**：不把这一有限世界光子密度额外相加至普通GI，也不凭粗糙光子覆盖声称可删除相同的反向 LS⁺D。当前同一原始 backwards edge 仅将真实观察方向作为 proposal，混合至少25%的原 cosine 支持；有限半球内cone的真实立体角PDF与cosine一起计算，所有分路、exact补查、有限介质替换使用同一实际sample/PDF，权重 cosθ/(π p_mix)。无数值clip、无概率遗漏，不按已知子集重新归一化。这样没有新增重复物理贡献；粗糙复杂整域的最终光路归属/MIS、实际自然方差与性能净收益仍未获实证，不声称世界焦散 complete-qualified。
+
+**施工/验收事实**：本节完成上述实际源码 owner/consumer 接线及具名 CPU/L0 与离线实际 WGSL 检查，未执行任何自然/全量 GPU、未提交或 push。此前 §14 自然失败及所有原 C/P/X 未闭合保持；不能由 source pass 推断 12.4ms 目标或画质。完整新普通链的实际覆盖、场角模型、透明介质/焦散剩余和同质量整帧净成本必须经唯一整体实证。遵守 §15 用户的新约束：源码阶段是否具备验证条件要如实说明；未经新的明确授权，不能启动整帧/benchmark，不能混合旧新普通owner。
+
+## 19. 唯一计能的奇异源与正测度末端（2026-12-28，源码/L0）
+
+§18 的既有屏幕焦散加法不能与普通反向 LS⁺D 同时承担相同正测度贡献。本节完成普通生产的归属迁移，不以高防御性完整路径证书卡住正常光路，也不为保留原加法虚构物理能量。
+
+- **源—路径分区**：仅真实稳定光源身份、实际零半径 point/spot、实际最靠近源的首个透射界面为 Delta 时，后向现有普通概率测度不可连接该零立体角源，所属 forward-only 奇异事件。后续粗糙或内部TIR不改变源邻接事件的测度；Alpha 独立续接保留此真实事件。正半径球、有限太阳/矩形或源邻接连续瓣不据此取得独占前向加法。真实未知、未表示源、溢出仍保留实际未决。
+- **同一事件、不同测度的唯一生产/消费**：普通正测度 world photon 仍为实际原反向 edge 的正支撑提案，绝不直接加能量。奇异世界事件在实际同源表面独立积累 RGB Φ/m² 及方向（不进入 E_ind/方向历史，不再对同一时间步重复加写）。共享可选12word/row bank约12MiB、一次稀疏计费scratch约13MiB；两类 independently current/pending，旧代际不泄漏。无实际奇异源的普通场没有第二次查找或屏幕加法；settled世界维护跳过时仅真实奇异事件可独立沉积，非重复全世界solve。
+- **真正世界/屏幕计能**：当前世界端点/Native实际材质得到独立奇异亮度，一次实际BRDF转换；无方向宽Lo只在真实纯漫射紧凑源支持时消费，否则真实Native方向响应或明确pending，不能把同一 C 再混入历史 E_ind。如反向漫射已支付则只省其真正剩余样本；只有 C 已支付时仍保留完整普通各瓣。相机 primary 的 GI 通过真实屏幕probe edge SH，未读取自身world row C；当前屏幕只对同一奇异光子事件在真实raster winner、源ordinal/material/product/generation、真实depth/plane及Native GBuffer材质/closure处按实际方向物理BRDF、实际局部micro aperture和世界投影面积付费一次，普通事件不再加法；原独立参考仍保留。真正 raster LOD primitive 映射/足够采样覆盖尚未实证，不能声称任意精确源。
+- **正测度有限光源实际末端**：旧末端在既有介质更新后用整段 β、乃至因gasActive直接pending，导致有限源无法正确结算。实际 continuation medium route/selected heavy/normal heavy 内，在同一次原 apply 前对真实有限矩形/球源交点和源距离取独立 T_le（符合真实解析高度fog+Air，介质内真实Beer），以原 β 支付 S+Σ(T_i Le_i)，现有S/T和真实事件继续分别负责其自己物理积分，不新增普通wave调度。选择的分路只应用一次；actual source失败直接未决，不作第二次debt累计。真实物理清天日月有限盘按同一现有NEE的 E=Le·π sin²θ 归一化，已有物理Air直照不乘第二次，动态sky/clouds/源重叠未证继续真实pending；实际 authored zero-angle 源不捏造正测度盘。非medium末端共享同一有限源实现，删除旧重复late source与近轴冒充重合的宽阈。真实已存在的局部光源列表不能为空猜测或固定前缀。
+- **明确模型范围**：世界角场仍是一阶近似；任意尖锐/复杂glossy的奇异方向响应不能由仅有总能量和平均方向假称精确。当前精确可支持的相机光子逐事件BRDF与宽世界漫射/低频方向响应已接线，复杂奇异方向/源域、高阶混合介质与未知几何明确保留物理未决，而非隐藏黑贡献或关闭产品。最终普适精确覆盖并非由这些源码断言获得。
+
+本轮仅源码、定向 CPU/L0、离线实际WGSL及TypeScript；未运行GPU、未提交、未push；不改变v1.3 C/P/X、正式退出顺序或公开ABI。当前普通新架构已在源码层切换为默认生产路径（`captureSceneFieldCandidate()` 默认激活，`revert.transport-lumen-field` 编译零瞬态泄漏的独立参考 `FrameProgram`），并修复世界场 AO 微孔径准入、纯漫射/低 `F0` 电介质 `GI_CLF_OUTGOING_SUPPORT` 粗糙度支持域、单材质路由（`routes === 1`）选集材质包阻断及 `t-contracts` 焦散回归；这仍是待真实 GPU 闭环的联合源码候选（`VERIFIED_UNCOMMITTED`），不是自然画质/性能准出；此前§14失败仍为唯一实测；原挑战12.4ms不是已取得数字。未经用户新的明确整帧授权，不运行自然/full GPU。不要再额外创造候选、测试门或人为阻塞；下一验证只看完整当前普通图的真实覆盖、独立参考画质、实际统一净成本及真实剩余。

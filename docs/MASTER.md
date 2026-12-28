@@ -12,49 +12,49 @@ verifies:
 
 # EEngine Core Architecture Reset · 唯一现役进度
 
-**目标**：通用 WebGPU、现代实时 AAA 画质、极致有效吞吐。源码优先；不以局部通过或历史成绩冒充整机达标。
+**目标**：通用 WebGPU、现代实时 AAA 画质、极致有效吞吐；复杂真实场景的物理及动态品质接近独立原生参考。真实源码为事实，完整生产结果才是成果。
 
-当前阶段：`TRANSPORT` 已获用户授权，正在进行完整产品重构；`GEOMETRY_VISIBILITY` 已按原合同准出。
+**唯一施工入口**：[Transport × Execution/Temporal 联合生产迁移](core-reset/transport-replan-v2.md)。用户于 2026-12-28（UTC+08）认可本设计并要求治理准备。用户已明确“行，开工吧”，现进入 **SOURCE_MIGRATION（§19 奇异/正测度唯一归属、有限源真实介质；源码/L0，待授权闭环）**；原 `TRANSPORT` 正式状态仍 ACTIVE、未准出。
 
-| 下一产品 | 状态 | 完整交付 |
+| 正式产品 | 状态 | 独立准出边界 |
 |---|---|---|
-| BASELINE | 已准出现状记录；原 B-C1 UNCOVERED 及生产 RED 永久保留 | 冻结事实、合同、受影响证据、实际正确基线与成本瓶颈 |
-| GEOMETRY_VISIBILITY | 已准出；C1/C2/C3、G-P1 PASS | 真实几何资格、变化驱动、精确光空间可见性及双网格真实净胜 |
-| TRANSPORT | 正在施工，未准出 | 统一材质、光源、方向入射、反射、GI、介质真实合同 |
-| EXECUTION_TEMPORAL | 已获连续施工授权，依赖 TRANSPORT 准出后开始 | 实际需求执行、统一资源承诺、真实多信号时域与最终输出 |
-| INTEGRATION | 已获连续施工授权，依赖 EXECUTION_TEMPORAL 准出后开始 | 实际同质量全栈、设备能力范围、整帧与生命周期目标 |
+| BASELINE | COMPLETE；原 B-C1 UNCOVERED / RED 永久保留 | 真实现状冻结与证据资格 |
+| GEOMETRY_VISIBILITY | COMPLETE；原 G-C/P/X 合同 | 真实几何、可见性、双网格同质量净胜 |
+| TRANSPORT | ACTIVE；T-C1..4、T-P1、T-X1..3 仍 UNCOVERED | 真实完整物理与生产净成本 |
+| EXECUTION_TEMPORAL | AWAITING_APPROVAL（形式依赖 T）；相交实现纳入同一联合候选 | 真实工作、资源、动态多信号、净成本；不得提前签发 |
+| INTEGRATION | AWAITING_APPROVAL（形式依赖 E） | 完整场景、真实质量/性能、设备范围与生命周期 |
 
-## 当前事实与授权
+## 当前开工基线
 
-- 用户已授权连续逐阶段完成 TRANSPORT → EXECUTION_TEMPORAL → INTEGRATION；严格保留原真实依赖、C/P/X 合同、公共 ABI 及工作树所有权，不以授权代替验收。
+- 工作区 `D:\code\EEngine - 副本`，实际 HEAD `4c1a4d180f000ed1c57a20ce236ed1b2c9d062c4`；已冻结原 34 项 dirty（含未跟踪），GPU 锁及暂存为空。完整原件 `.local/validation/core-reset-joint-cutover-preparation-2026-12-28/before-snapshot.json` SHA `7f67e52a4d10d1487b0076cf01105f7133cfbc46dafca78cb3048803db3bbb78`；保留 W5 尚未完成的 capture-only 光学重连候选与所有原始失败，不作为默认生产结果。
+- 唯一机器合同 [plan](core-reset/plan.json)，原 [issues](core-reset/issues.json)、[prior evidence](core-reset/prior-evidence.json) 和[历史归档](history/core-reset-2026-12-25/README.md) 不改写。 上轮实际 [MASTER](history/core-reset-2026-12-28/MASTER-before-joint.md) / [Transport 旧施工及 Cost Card](history/core-reset-2026-12-28/transport-before-joint.md) 全文只读归档。用户已授权原阶段连续施工；本次为联合设计/治理准备，不改变 T→E→I 正式依赖、原物理/C/P/X、公共 ABI、owner 与不 push / 不全仓测试边界。
+- [v1.3 设计书](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) 保留技术合同与历史推导；旧 W3/W4/W5、T-CMU 的分开生产切换与验收次序由联合迁移细则替代。所有必需物理义务继续保留。
 
-- 冻结源：`cbed51b0d` 加现场未提交源码，`.local/validation/core-reset-preparation-2026-12-25T15-57-52-897Z/snapshot.json`；保留我方待验候选及其他 owner 原差异。准备前 GPU 锁为空、暂存为空。
-- 第一、第二大卡仅在原真实支持域及原合同准出；第三卡未准出。原白炉修复后墙 .9610、球 .9103，仍未达原物理容限；真实劣路线与所有原红不重签。
-- 准备提交 `b7fc005e`，只包含授权治理文件；BASELINE 已获授权并保留真实捕获失败，不改生产源、不开启后续产品。当前源及原27项其他/原有 dirty 文件全部字节不变。
-- 产品依赖、现役准出及冻结风险只维护机器索引 [plan](core-reset/plan.json)、[issues](core-reset/issues.json)、[prior evidence](core-reset/prior-evidence.json)。历史正文见 [归档](history/core-reset-2026-12-25/README.md)。
+## 实际证据与根因（不是性能预测）
 
-## 实际基线与已裁决边界
-- 实际 GTX1650Ti 中庭 128 个普通 GPU command：720p 内部均值 74.95ms / P95 77.97ms；原生1080p 均值148.71ms / P95 156.22ms。非同质量净胜、非连续 FPS。自然诊断真实光学首帧、raw HDR、设备/资源与工作事实单列。
-- 原两旗舰 Barcelona/Lone Monk source A/B 身份有效，当前 C 实际保存；B→C 线性能量比 .90282/1.38191，仅归因观察。Classroom 真实 C 在 frame0 前 Native 材质绑定身份崩溃；当前 v3 B 未生成，原 B 不适用。Bistro 真 fog/reflection 消费同时仍受容量限制。
-- 用户批准 B-C1 作为真实现状（包括实际失败）记录准出；原 UNCOVERED 不改签，Classroom C RED、当前 B 缺失仍是后续 T-C1/T-C2 必需合同。B-C2/B-C3 只核实基础观察、B-X1 仅归因、B-P1 已测量。实际新根因及原件索引见 `.local/validation/core-reset-baseline-2026-12-25/baseline-index.json`；保留源真值、原红和未来 T-C1/T-C2 必需修复。
+- BASELINE GTX1650Ti 普通观察 .67/native 74.95/148.71ms；Classroom 原 C 崩溃、当时等价独立 B 缺失，Bistro 受容量限制。原件 `.local/validation/core-reset-baseline-2026-12-25/baseline-index.json`；原 B-C1 未改签，用户批准的是现状冻结，而非整机质量。
+- GEOMETRY_VISIBILITY 原同质量实测 .67 87.35→84.10ms、native 161.67→153.88ms；Sun 与 LocalVSM 真实位图等价、动态差量/refit 净胜，原件 `.local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json`。仅限原产品支持，不替 Transport 签发。
+- W3/W4 保留真实物理闭包与动态身份、VG/CWBVH8 共享及容量收益。Lone Monk 188/188、Classroom 236/236、Barcelona 81/81 资产；旧 A1/B 内部净胜和跨版本退化分别记账。详情见联合细则历史证据，绝不重跑不受影响原件。
+- T-FINAL 尚未闭合：scaled Glass、Classroom/Lone Monk 残余、Bistro 当前独立对照、GI/caustics provisional 仍须按原完整物理合同处理；既往 20/20 或 32/32 局部控制不签整卡。
+- 现役联合精确基础：真实 GPU StablePathID、紧凑原始几何80B+16B、Native材质96B及稀疏扩展、真实介质与 typed terminal/scatter、每域独立真实首次 fence。真实旧18批×292波已变4批×68波，但仍未接近挑战；最新有效旧链原生诊断271.935ms（`quick-1798401385724.json`，非同质P）。
+- Nsight 实测 GTX1650Ti GPU active99.81%、SM throughput22.63%、active Warp27.68%；非显存吞吐饱和。大量软件World光路、复杂活动事件及低占用是真实问题，不能把局部scope或ray数线性换算成新架构ms。
+- 世界 directional chart 实测B281.637/A273.286ms，实际覆盖 Reflection561/82075、Glass227/96380，真实净负，默认36MiB chart/观察者已退役，原件 `quick-1798406660288.json`。保留有独立真值的 Native packet 与首次域资格修复，非整卡准出。
+- 局部全源/当前屏幕联合候选真实两域active却1071.856ms，Shared939.907ms；4批68波，Glass仅替换48118/255937续跳世界查询，Reflection2110/110846；当前屏幕重建各2像素，未减少活跃主要物理光路。原件 `quick-1798409212031.json`，候选全部线上代码已退役，绝不再投入同类局部证书。
+- 失败源与输出归档 `retired-optical-source/`，恢复 `build:test`、41项CPU、`git diff --check` PASS。HEAD未变、index空、未push。
+- 真实整体C仍RED：GI exact fractional pending、GI gap provisional、caustics unresolved；低覆盖候选不作物理证据。T-P/E-P 无同质净胜，12.4ms 未达。
 
-BASELINE 正式裁决原件见 `baseline-boundary-user-decision.json`。
+## 光学两类候选真实证伪
 
-## GEOMETRY_VISIBILITY 真实准出（原合同）
+- 旧逐瓣齐备方案：271.657→336.686ms，Native局部源94,518/96,423，94,273再次完整mixed求解；Glass路径351,477→618,341。退役 `quick-1798412153842.json`（`retired-joint-lobe-source/`）。
+- 单观察/部分瓣方案：封闭源L1 1710/1710 Raw完整、误差0、887部分显示、667服务债保留未知；开放delta背面fail-closed。原生A270.021→B276.075ms（Shared136.161→145.731），路径549798→547973（−0.33%）仍净亏；Glass NRMSE3.234。原件 `quick-1798415189079.json`（`retired-observation-source/`），详见 [§9](core-reset/transport-replan-v2.md)。
+- 参考 A native 270.02ms（非资格），Glass 96380/Reflection82075完成、104/104资产；GI fractional pending、gap1、caustics60未决。T/E/I正式门均未签。
 
-- 统一真实源几何/代际与有界精确查询；未驻留子树按实际支持域保留未决及反馈，不能当透明或粗面真值。真实 WPO 近/远、Native winner、遮挡/Alpha、动态更新、事务中断和有限栈回放的正负控制通过。
-- 局部 VSM 真页需求和采样身份已连通：两光源 230,400 接收点最终 0 未决；Spot 实际超出投影支撑接入现有精确查询，Point 保持确定性；cap+1 3,254/3,254 真溢出请求进入世界追踪。保留旧红与实际不支持的 OIT/Separate 光输运组合，不伪造已消费。
-- 最终源码两实际中庭网格：104/104 精确资产，当前七个真实产品请求、产出、消费一致；Sun raw A/A 与 A/B 的 921,600/2,073,600 词逐位相等，局部未决与非有限 0。不是后续 Transport 的全物理等价签发。
-- 同质量真实产品 A 是保留全部正确性修复的原完整刷新/重建及scalar需求路径，B 是差量/refit、精确标量回放、真实subgroup有序位归并和精确连续页word归并；两尺度各34个变更帧，实际复制5,542→102行，完整AS重建34→0、refit34。
-- LocalVSM需求本身是真实主要成本。subgroup与精确连续页word归并的641×361实机冷/稳定/接缝/运动/cap+1共3,354请求词同命令scalar逐位相同，实际接收者及原画质门通过，标准能力fallback保留。
-- 最终两尺度各256普通帧（含实际A/A）：.67 87.35→84.10ms、两方向−3.302/−3.208ms、严格上界−0.840ms；原生161.67→153.88ms、两方向−7.711/−7.868ms、严格上界−2.073ms。原工具双网格PASS，Sun raw逐位相同，实际LocalVSM页位图215词逐位相同（439/983有效请求）。
-- LocalVSM普通scope342实际3.27→1.41ms、8.64→3.42ms，非整帧收益相加。原串行WG候选退役；已证的精确标量/需求特化为现役默认，硬件非合格及复杂几何域使用原精确fallback。前轮未证原件永远保留。
-- 实测现役等价路径GPU整帧约84/154ms，距12.4ms挑战目标仍远；G准出仅证明几何/可见性产品的原C/P/X。真实材质/光源/白炉、反射/GI/介质等Transport义务仍独立，不将本次准出冒充现代AAA整机目标。
-- 最终真实准出索引：`.local/validation/core-reset-gv-complete-2026-12-25/current-gv-complete-index.json`；先前未证索引与原件保留。实际测试渲染树隔离重建SHA完全吻合，最终默认仅启用已测路径并限定实际证明域；最终构建/治理通过，GPU锁释放、实际暂存空、未提交或推送。独立own overlay可与原冻结owner patch分开恢复。
+## 生产架构裁决
 
-## TRANSPORT 当前进度（W3 收口 + W4-PREREQ-1/2 切换落地，保持 ACTIVE）
-
-- 按 [v1.3](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) §16.1.2 与 [Transport v2](core-reset/transport-replan-v2.md) 收口 W3（保留 `e8c606af` 全部成果与历史原件），1-spp 单帧噪声与 `r=.30` 粗糙镜面重建损失正式归 `W5`，物理门槛零放宽。
-- **`W4-PREREQ-1` 页直读统一**：移除 `36B/tri` 展开三角缓存与 `16B/tri` 重复 Core8 元数据，CWBVH8 直读 VG v5 压缩页 + 有界 `hotTriangleCache`，缺页保持未决。**32/32 GPU oracle（12 GV + 20 TRANSPORT）全绿**；三大旗舰全达 `global-exact-assets`（0 省略）：Lone Monk `188/188`（`1.43M` tri）`WorldSceneQuery` `50.20→22.51MiB`（`−55.2%`）、整机 `peakBytes` `845.39→770.50MiB`（`−74.89MiB`，页池 0 扩容）；Classroom `236/236`（`8.78MiB`）；Barcelona `81/81`（`18.50MiB`，反射 `18,429/18,429` 0 未决）。
-- **`W4-PREREQ-2` + 首批 `W4` 复用**：零同帧回读合并同 Pass 间接派发，原生 `Scope 400` pass `2,326→104`（`−95.5%`）、`Scope 326` `327→0`、空波段耗时 `21.79→0.85ms`（`−96.1%`；`.67` `1,242→57` pass、`11.40→0.42ms`）；次级漫反射只读 `GiSurfaceCache` + `depth>=2` 吞吐 RR 将活跃弹射压至 `.67` `213,153→184,162`、原生 `486,613→453,768`。
-- 锁频 `1935MHz` 新架构 `A1 vs B` 整帧净胜 PASS（`.67` `183.91→165.64ms` `−18.27ms`、原生 `325.91→289.07ms` `−36.84ms`）；较 W3 扁平缓存 `B`（`157.45/280.05ms`）如实记 `+8.19/+9.02ms` 页解码寄存器成本，剩余 12 个反射主种子空块与 `~35.4万` 玻璃/光泽弹射转入下批 `W4`。索引见 `.local/validation/core-reset-w4-prereq-and-transport-2026-12-27/w4-prereq-evaluation-index.json`。
+- 瓶颈为每像素软件光路仍大量活跃而非缺局部缓存。不再盲试局部证书与完整样本重建；广域估计器须先减少真实新路径、分离稀疏Raw与品质显示，保留动态高频/未知边界。
+- 正式合同不变，历史见 [联合施工历史原文](history/core-reset-2026-12-28/MASTER-joint-execution-evidence.md) 与 [施工裁决§9](core-reset/transport-replan-v2.md)。本页诊断不作产品准出。
+- 用户批准 [§10 Lumen-like 迁移](core-reset/transport-replan-v2.md)：唯一照明场 owner、Native optical 入口、宽频场终止普通 NEE/续跳，复杂/未知保留精确服务。
+- §14 294.57→345.81ms 失败；§15–19 首测 A291.53→B433.05ms（`quick-1798448624410.json`），Step1 A287.00→B385.42ms（`quick-1798451163288.json`）/ 0.67x A180.00→B249.85ms（`quick-1798451339022.json`），Step2 A287.72→B348.70ms（Shared 189.05，`quick-1798453278898.json`）/ 0.67x A180.41→B217.86ms（Shared 125.79，`quick-1798453452182.json`）。
+- 模块一后原生 A280.01→B324.37ms/首帧299.22ms（`quick-1798457847316.json`）、0.67x A175.36→B207.92ms/首帧191.87ms（`quick-1798457995633.json`）。
+- 模块二（`gi_edge_stabilize` uniform相数、24步后4×稳态砖块、`depth=0/1+`无偏残差/累积吞吐RR、1.5×对角与0.965拱柱照明场闭合及波深收敛）后：原生 A276.97→B306.39ms/首帧274.52ms（`quick-1798460139151.json`），0.67x A174.14→B197.08ms/首帧174.52ms（`quick-1798460300793.json`）。
+- 模块三（太阳阴影 VSM 省略风险掩码与多级悬挑采样、启动收据与显式读回解耦、`GiSourceExactFallback` 双域单批合并、焦散单 Pass 合并及 O(1) `CWBVH-8` 外部真空见证）后：原生首帧 A246.62→B222.82ms、动态中位 A261.60→B256.10ms/均值252.70ms（Shared 107.69/113.67，Sun 378 20.48→5.99ms，`quick-1798463252079.json`）；0.67x 首帧 A147.83→B143.01ms、动态中位 162.54ms（Shared 73.66/78.40，Sun 378 3.97/4.53ms，`quick-1798463456004.json`）。累计较首测降 210.23/176.95ms（原生首帧/动态）与 121.12/101.59ms（0.67x），正式 C/P 仍未签。

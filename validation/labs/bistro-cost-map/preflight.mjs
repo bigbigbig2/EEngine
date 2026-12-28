@@ -1,3 +1,6 @@
+import {requireScopedAuthorization} from "../../../tools/execution-authorization.mjs";
+import {fileURLToPath as authorizationFileURL} from "node:url";
+requireScopedAuthorization(authorizationFileURL(new URL("../../../",import.meta.url)));
 // Full default scene preflight. No camera/effect/admission overrides.
 import { createServer } from "../../node_modules/vite/dist/node/index.js";
 import { chromium } from "../../node_modules/playwright-core/index.mjs";

@@ -278,7 +278,7 @@ export async function runTransportForwardIncidentGpu(device){
          assert.equal(actual.pathBytes,64,"ordinary actual path ABI");
          const count=Math.min(actual.recordCount,rn-actual.recordStart);if(count<=0)return;
          for(let j=0;j<count;j++){assert.ok(!actualRows.has(actual.recordStart+j),"actual unique receiver row");actualRows.add(actual.recordStart+j);}
-         ctx.copyBufferToBuffer(actual.paths,0,rrRaw,actual.recordStart*actual.pathBytes,count*actual.pathBytes);
+         ctx.copyBufferToBuffer(actual.paths,actual.pathOffset,rrRaw,actual.recordStart*actual.pathBytes,count*actual.pathBytes);
        }});
        const proof=owner.qualify(cmd,frame);const tex=frame.resultsTexture,stride=Math.ceil(tex.width*16/256)*256;
        cmd.gpu_encoder.copyTextureToBuffer({texture:tex},{buffer:staging,bytesPerRow:stride,rowsPerImage:tex.height},[tex.width,tex.height,1]);
@@ -318,7 +318,7 @@ export async function runTransportForwardIncidentGpu(device){
      const lights={hasPublishedAuthoredRectSources:false,hasAuthoredSourceRadiometry:false};
      const gi={input:{physical:null,authoredEnvironment:environment.createView(),lights},owner:{reflectionWorldFallback:null}};
      transport.encode=function(ctx,input,...rest){const first=encodeTransport.call(this,ctx,{...input,serviceWaves:1},...rest);assert.equal(first.serviceWaves,1);assert.ok(first.resumeCurrent&&first.survivorQueue,"true borrowed frontier before reuse");assert.ok(splitCalls<rn);const at=splitCalls++*8;ctx.copyBufferToBuffer(first.survivorQueue.args,12,splitCountRead,at,4);const resumed=first.resumeCurrent(15);assert.equal(resumed.serviceWaves,16);assert.ok(resumed.survivorQueue);ctx.copyBufferToBuffer(resumed.survivorQueue.args,12,splitCountRead,at+4,4);return resumed;};
-     const actualRows=new Set();owner.encode(splitCmd,frame,{worldQuery:active,gi,lights,indirectEnabled:true,visibilityEnabled:true,referenceCamera:[0,0,0],diagnosticCompleted:(ctx,actual)=>{assert.equal(actual.pathBytes,64);const count=Math.min(actual.recordCount,rn-actual.recordStart);if(count<=0)return;for(let j=0;j<count;j++){assert.ok(!actualRows.has(actual.recordStart+j));actualRows.add(actual.recordStart+j);}ctx.copyBufferToBuffer(actual.paths,0,rrRaw,actual.recordStart*actual.pathBytes,count*actual.pathBytes);}});
+     const actualRows=new Set();owner.encode(splitCmd,frame,{worldQuery:active,gi,lights,indirectEnabled:true,visibilityEnabled:true,referenceCamera:[0,0,0],diagnosticCompleted:(ctx,actual)=>{assert.equal(actual.pathBytes,64);const count=Math.min(actual.recordCount,rn-actual.recordStart);if(count<=0)return;for(let j=0;j<count;j++){assert.ok(!actualRows.has(actual.recordStart+j));actualRows.add(actual.recordStart+j);}ctx.copyBufferToBuffer(actual.paths,actual.pathOffset,rrRaw,actual.recordStart*actual.pathBytes,count*actual.pathBytes);}});
      assert.ok(splitCalls>0);assert.equal(actualRows.size,rn);const proof=owner.qualify(splitCmd,frame),tex=frame.resultsTexture,stride=Math.ceil(tex.width*16/256)*256;
      splitCmd.gpu_encoder.copyTextureToBuffer({texture:tex},{buffer:staging,bytesPerRow:stride,rowsPerImage:tex.height},[tex.width,tex.height,1]);splitCmd.finish();await splitCmd.gpuDone;splitQualified=await proof;
      await rrRaw.mapAsync(GPUMapMode.READ);splitState=rrRaw.getMappedRange().slice(0);rrRaw.unmap();await staging.mapAsync(GPUMapMode.READ);const values=new Float32Array(staging.getMappedRange().slice(0));staging.unmap();splitResult=[];for(let j=0;j<rn;j++){const k=j*6,off=Math.floor(k/tex.width)*(stride/4)+(k%tex.width)*4;splitResult.push(Array.from(values.slice(off,off+4)));}
@@ -352,7 +352,7 @@ export async function runTransportForwardIncidentGpu(device){
          assert.equal(actual.pathBytes,64,"ordinary actual path ABI");
          const count=Math.min(actual.recordCount,rn-actual.recordStart);if(count<=0)return;
          for(let j=0;j<count;j++){assert.ok(!actualRows.has(actual.recordStart+j));actualRows.add(actual.recordStart+j);}
-         ctx.copyBufferToBuffer(actual.paths,0,rrRaw,actual.recordStart*actual.pathBytes,count*actual.pathBytes);
+         ctx.copyBufferToBuffer(actual.paths,actual.pathOffset,rrRaw,actual.recordStart*actual.pathBytes,count*actual.pathBytes);
        }});
        const proof=owner.qualify(cmd,frame);const tex=frame.resultsTexture,stride=Math.ceil(tex.width*16/256)*256;
        cmd.gpu_encoder.copyTextureToBuffer({texture:tex},{buffer:staging,bytesPerRow:stride,rowsPerImage:tex.height},[tex.width,tex.height,1]);

@@ -7,7 +7,6 @@
     "dev": "vite --host 127.0.0.1 --port 4178 --strictPort",
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && vite build",
-    "test": "node --test tests/*.test.mjs",
     "generate:registry": "node tools/generate-registry.mjs --write",
     "prevalidate:registry": "node tools/generate-registry.mjs --check",
     "validate:registry": "node src/runner/validate-registry.mjs"

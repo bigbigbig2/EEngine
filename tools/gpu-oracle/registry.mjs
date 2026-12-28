@@ -79,6 +79,31 @@ const entries = [
     description: "Actual cooked authored WPO geometry through real standalone and inline world query with same-command wind and independent source reference."
   }),
   Object.freeze({
+    name:"joint-physical-chart",
+    file:"engine/tests/oracle/joint-physical-chart-gpu.mjs",
+    entry:"runJointPhysicalChartGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:90000,
+    description:"Current actual native material packet dispatch and independent directional chart observation, actual ordinary response replacement; small mechanisms only, no scene/performance."
+  }),
+  Object.freeze({
+    name:"joint-secondary-event",
+    file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
+    entry:"runJointSecondaryEventGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:45000,
+    description:"Tiny actual physical seed equivalence: typed event partition, ordinary and solid path state, independent exact route, fused frontier reset; no scene/performance."
+  }),
+  Object.freeze({
+    name:"joint-corrected-shaders",
+    file:"engine/tests/oracle/joint-corrected-shaders-gpu.mjs",
+    entry:"runJointCorrectedShadersGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["subgroups","float32-blendable","texture-formats-tier1"],
+    timeoutMs:45000,
+    description:"Actual Dawn corrected production shader grammar, compile-only; no scene or performance."
+  }),
+  Object.freeze({
     name:"core-transport-shaders",
     file:"engine/tests/oracle/core-transport-shaders-gpu.mjs",
     entry:"runCoreTransportShadersGpu",
@@ -177,6 +202,15 @@ const entries = [
     allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs:150000,
     description:"Actual shared Glass world-ray authored Le, full native identity/pre-post HDR, actual pending."
+  }),
+  Object.freeze({
+    name:"transport-optical-reconnect",
+    file:"engine/tests/oracle/transport-optical-reconnect-gpu.mjs",
+    entry:"runTransportOpticalReconnectGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/"],
+    timeoutMs:170000,
+    description:"Actual current reciprocal continuous Glass terminal endpoint, physical area PDFs, real occlusion and balance estimator HDR."
   }),
   Object.freeze({
     name:"transport-glass-ordered-solid",
@@ -2559,6 +2593,16 @@ entry: "runPineMaterialGpu",
     allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
     timeoutMs: 65000,
     description: "Production reflection hit materials on textured and transformed off-screen geometry."
+  }),
+  Object.freeze({
+    name: "transport-static-reflection-estimator",
+    file: "engine/tests/oracle/p1-refl-hit-light-gpu.mjs",
+    entry: "runStaticReflectionEstimatorGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 180000,
+    description: "Current actual rough specular mixed endpoint own-sample estimates with real source qualification and motion invalidation."
   }),
   Object.freeze({
     name: "p1-refl-hit-light",

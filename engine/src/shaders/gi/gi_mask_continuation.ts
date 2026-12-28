@@ -38,7 +38,8 @@ fn gi_continue_mask(@builtin(global_invocation_id) id: vec3u) {
   if gi_needs_coverage(hit) && coverage[id.x].emission.w == 1.0 {
     ray = inputs[id.x];
     ray.originNear.w = hit.surface.x;
-    ray.rules.x = (ray.rules.x & 15u) | ((hit.identity.y + 1u) << 4u);
+    let steps=select(ray.rules.x&15u,ray.rules.x&7u,(ray.rules.y&GI_RAY_SURFACE_SPAWN_BIT)!=0u);
+    ray.rules.x = steps | ((hit.identity.y + 1u) << 4u);
     ray.rules.w = hit.geometry.z;
     ray.rules.y &= 15u; // rejected MASK resumes original ordered ray, never solid-spawn payload
     atomicMax(&continuationDispatch[0], (id.x / ${GI_MASK_CONTINUATION_WORKGROUP}u) + 1u);
@@ -61,7 +62,8 @@ fn gi_step_mask(@builtin(global_invocation_id) id: vec3u) {
   if gi_needs_coverage(hit) && coverage[id.x].emission.w == 1.0 {
     ray = inputs[id.x];
     ray.originNear.w = hit.surface.x;
-    ray.rules.x = (ray.rules.x & 15u) | ((hit.identity.y + 1u) << 4u);
+    let steps=select(ray.rules.x&15u,ray.rules.x&7u,(ray.rules.y&GI_RAY_SURFACE_SPAWN_BIT)!=0u);
+    ray.rules.x = steps | ((hit.identity.y + 1u) << 4u);
     ray.rules.w = hit.geometry.z;
     ray.rules.y &= 15u; // rejected MASK resumes original ordered ray, never solid-spawn payload
     atomicMax(&continuationDispatch[0], (id.x / ${GI_MASK_CONTINUATION_WORKGROUP}u) + 1u);

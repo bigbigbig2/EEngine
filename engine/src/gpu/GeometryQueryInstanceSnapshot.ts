@@ -54,6 +54,16 @@ export class GeometryQueryInstanceSnapshot {
     return this.publishedRevision ?? this.contentRevision;
   }
 
+  /** Exact read-only journal over the currently published query source. A
+   * staged same-command source is visible; stale/aborted publication is not. */
+  opticalChangesSince(revision:number,command:GPUCommandContext):ReturnType<GpuScene["changesSince"]>|null {
+    if(!this.isCurrent(command)||!Number.isSafeInteger(revision)||revision<0||
+       revision>this.currentContentRevision||
+       this.scene.effectiveContentRevision(command)!==this.currentContentRevision)return null;
+    const journal=this.scene.changesSince(revision,command);
+    return journal.toRevision===this.currentContentRevision?journal:null;
+  }
+
   /** Compacted-ordinal -> GpuScene physical-slot mapping (length === this.count) for remapping physical-slot masks. */
   get physicalSlots(): Uint32Array {
     return this.domain.physicalSlots;

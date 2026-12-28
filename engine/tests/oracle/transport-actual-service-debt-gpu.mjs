@@ -1,3 +1,4 @@
+import {GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES} from "../../../engine/.test-dist/shaders/gi/gi_surface_direct_abi.js";
 // Copy to .local/validation/R4-R5 before importing. Actual shipped reset,
 // active-bitset decay, bounded compaction and apply, not a scheduler replica.
 import {
@@ -21,7 +22,7 @@ export async function runActualServiceDebtControl(device){
  const keys=make("actual keys and bitset",(C+GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS)*4),life=make("actual life",C*4),
  geom=make("actual geometry and service data",(serviceBase+C*GI_SURFACE_CACHE_SERVICE_WORDS)*4),
  mat=make("actual material",C*12),ind=make("independent filter E/weight",C*16),sun=make("actual sun",C*4),local=make("actual local",C*8),
- world=make("actual source generation",48,GPUBufferUsage.UNIFORM),birth=make("actual birth queue",GI_SURFACE_CACHE_N_BIRTH*4),
+ world=make("actual source generation",GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES,GPUBufferUsage.UNIFORM),birth=make("actual birth queue",GI_SURFACE_CACHE_N_BIRTH*4),
  q=make("actual update and overflow queues",cap*4),counters=make("actual counters incl age",count*4),
  dec=make("actual decay control",16,GPUBufferUsage.UNIFORM),frame=make("actual frame control",16,GPUBufferUsage.UNIFORM),
  dirty=make("no dirty boxes",65536),staging=make("actual transport tuples",cap*48);

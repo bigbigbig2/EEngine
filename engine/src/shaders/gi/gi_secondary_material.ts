@@ -9,6 +9,45 @@ import { giProgramNeedsSourceHeight } from "./gi_source_height_context.js";
  * hit ABI/route change. Status 1=qualified closure, 2=terminal emitted Le at
  * the actual ray direction, 0=unsupported/unknown (not black). */
 export const GI_SECONDARY_MATERIAL_BYTES=96;
+export const GI_COMPACT_MATERIAL_ARENA_MAGIC=0x47494d41;
+export function giCompactMaterialArenaLayout(capacity:number,extensionCapacity:number){
+  if(!Number.isSafeInteger(capacity)||capacity<1||!Number.isSafeInteger(extensionCapacity)||extensionCapacity<0||extensionCapacity>capacity)throw new RangeError("Invalid material arena dimensions");
+  const baseBytes=capacity*96,extensionOffset=baseBytes,extensionBytes=extensionCapacity*96;
+  const mapOffset=extensionOffset+extensionBytes,mapBytes=capacity*4,footerOffset=mapOffset+mapBytes,bytes=footerOffset+16;
+  if(!Number.isSafeInteger(bytes)||bytes/4>0xffffffff)throw new RangeError("Compact material arena exceeds u32 address domain");
+  return Object.freeze({capacity,extensionCapacity,baseBytes,extensionOffset,extensionBytes,mapOffset,mapBytes,footerOffset,bytes});
+}
+export function giCompactMaterialArenaFooter(layout:ReturnType<typeof giCompactMaterialArenaLayout>):Uint32Array{
+  return Uint32Array.of(layout.capacity,layout.extensionCapacity,layout.mapOffset/4,GI_COMPACT_MATERIAL_ARENA_MAGIC);
+}
+/** One complete actual material storage arena: common exact closure, sparse
+ * extended closures, extension owner map, immutable dimension footer. */
+export function giCompactMaterialArenaWgsl(bufferName:string,writable=false):string{
+  if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(bufferName))throw new RangeError("Invalid compact material arena name");
+  return /* wgsl */ `
+fn gi_compact_material_vec(at:u32)->vec4f{return bitcast<vec4f>(vec4u(${bufferName}[at],${bufferName}[at+1u],${bufferName}[at+2u],${bufferName}[at+3u]));}
+fn gi_compact_material_dims()->vec4u{
+  let n=arrayLength(&${bufferName});if n<29u{return vec4u(0u);}
+  let f=vec4u(${bufferName}[n-4u],${bufferName}[n-3u],${bufferName}[n-2u],${bufferName}[n-1u]);
+  if f.w!=${GI_COMPACT_MATERIAL_ARENA_MAGIC}u||f.x==0u||f.x>(n-4u)/25u||f.y>f.x||f.y>(n-4u-f.x*25u)/24u||f.z!=(f.x+f.y)*24u||f.z+f.x!=n-4u{return vec4u(0u);}
+  return f;
+}
+fn gi_compact_material_capacity()->u32{return gi_compact_material_dims().x;}
+fn gi_compact_material_at(word:u32)->GiSecondaryMaterial{return GiSecondaryMaterial(gi_compact_material_vec(word),gi_compact_material_vec(word+4u),gi_compact_material_vec(word+8u),gi_compact_material_vec(word+12u),gi_compact_material_vec(word+16u),gi_compact_material_vec(word+20u));}
+fn gi_compact_material_load(lane:u32)->GiSecondaryMaterial{var m:GiSecondaryMaterial;if lane>=gi_compact_material_capacity(){return m;}return gi_compact_material_at(lane*24u);}
+fn gi_compact_material_extension_slot(lane:u32)->u32{let f=gi_compact_material_dims();if lane>=f.x{return 0xffffffffu;}return ${bufferName}[f.z+lane];}
+fn gi_compact_material_extension_valid(lane:u32)->bool{let f=gi_compact_material_dims();return lane<f.x&&gi_compact_material_extension_slot(lane)<f.y;}
+fn gi_compact_material_extension_load(lane:u32)->GiSecondaryMaterial{var m:GiSecondaryMaterial;let f=gi_compact_material_dims();let e=gi_compact_material_extension_slot(lane);if lane>=f.x||e>=f.y{return m;}return gi_compact_material_at((f.x+e)*24u);}
+${writable?`fn gi_compact_material_put4(at:u32,v:vec4f){let b=bitcast<vec4u>(v);${bufferName}[at]=b.x;${bufferName}[at+1u]=b.y;${bufferName}[at+2u]=b.z;${bufferName}[at+3u]=b.w;}
+fn gi_compact_material_put(at:u32,m:GiSecondaryMaterial){gi_compact_material_put4(at,m.diffuse);gi_compact_material_put4(at+4u,m.specular);gi_compact_material_put4(at+8u,m.normal);gi_compact_material_put4(at+12u,m.glossy);gi_compact_material_put4(at+16u,m.emission);gi_compact_material_put4(at+20u,m.energy);}
+fn gi_compact_material_store(lane:u32,m:GiSecondaryMaterial){if lane<gi_compact_material_capacity(){gi_compact_material_put(lane*24u,m);}}
+fn gi_compact_material_extension_clear(lane:u32){let f=gi_compact_material_dims();if lane<f.x{${bufferName}[f.z+lane]=0xffffffffu;}}
+fn gi_compact_material_extension_store(lane:u32,slot:u32,m:GiSecondaryMaterial)->bool{
+  let f=gi_compact_material_dims();if lane>=f.x{return false;}if slot>=f.y{${bufferName}[f.z+lane]=0xfffffffeu;return false;}
+  gi_compact_material_put((f.x+slot)*24u,m);${bufferName}[f.z+lane]=slot;return true;
+}`:""}
+`;
+}
 export const GI_SECONDARY_MATERIAL_WGSL=/* wgsl */ `
 struct GiSecondaryMaterial {
   diffuse:vec4f,   // diffuse RGB / EON roughness

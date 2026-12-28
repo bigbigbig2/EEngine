@@ -325,6 +325,121 @@ fn vsm_sample_qualified_smrt(position_ws:vec3f,normal_ws:vec3f,sun_dir:vec3f,dis
   return VsmSmrtSample(select(-1.0,r.x,vsm_visibility_qualified),select(-1.0,r.y,vsm_visibility_qualified),
     vsm_visibility_qualified,vsm_query_status,vsm_tap_receipt);
 }
+// Ordinary solar visibility approximation. The proposal direction and
+// origin are exactly those of the existing geometry sampler, transformed
+// into the retained atlas's actual projection (including angular drift).
+// No fixed 36m/16-texel ray shortening, no center-page empty certificate.
+fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
+  receiverDistance:f32,receiverFootprint:f32,jitter:f32)->VsmSmrtSample{
+  vsm_begin_sample();
+  let invalid=VsmSmrtSample(-1.0,-1.0,false,VSM_QUERY_MISSING,0u);
+  if vsm_constants.control.x==0u||vsm_constants.depth_range.w==0.0||
+      !(nearT>=0.0&&farT>=nearT&&farT<3.402823466e38){return invalid;}
+  let lo=(vsm_constants.light_view*vec4f(origin,1.0)).xyz;
+  let ld=(vsm_constants.light_view*vec4f(direction,0.0)).xyz;
+  if !(ld.z<-.9)||!all(abs(lo)<=vec3f(1e25)){return invalid;}
+  // Actual opaque caster depth extent is the finite atlas support. Other
+  // source geometries are handled separately by the current risk packet.
+  let tDepth=(vsm_constants.depth_range.x-lo.z)/ld.z;
+  let finish=min(farT,tDepth);
+  if finish<=nearT{return VsmSmrtSample(1.0,1.0e4,true,VSM_QUERY_EMPTY,0u);}
+  let baseLevel=vsm_clip_level(receiverDistance);
+  if baseLevel==VSM_INVALID_SLOT{return invalid;}
+  let resolution=f32(vsm_constants.dimensions.x*vsm_constants.dimensions.y);
+  let baseTexel=vsm_constants.clip_origin_extent[baseLevel].z/resolution;
+  let size=vsm_constants.dimensions.y;let border=vsm_constants.dimensions.z;let stride=size+2u*border;
+  let invRange=vsm_constants.depth_range.z;
+  let rayStart=(vsm_constants.depth_range.y-(lo.z+ld.z*nearT))*invRange;
+  if !(rayStart>=0.0&&rayStart<=1.0){return invalid;}
+  // Minimum eight strata; adapt to the actual projected texel span for
+  // precision rather than reducing samples by camera distance. Long
+  // unsupported paths remain exact, never an artificially shortened ray.
+  let span=length(ld.xy)*(finish-nearT)/max(baseTexel,1e-6);
+  let steps=u32(clamp(ceil(span/4.0),8.0,16.0));
+  if span>64.0&&baseTexel>max(4.0*receiverFootprint,0.02){return invalid;}
+  var prevRay=rayStart;var prevDepth=0.0;var prevT=nearT;var haveDepth=false;
+  var prevSlope=0.0;var prevSlopeValid=false;
+  var lastCoord=vec2i(-1);var lastSlot=vec2u(0xffffffffu);var lastLevel=0xffffffffu;var lastMip=0xffffffffu;
+  var cachedDepth=0.0;var baseStatus=VSM_QUERY_MISSING;
+  var lastPage=vec2i(-2147483647);var cachedPage=VsmPageQuery(0u,0u,0u,baseLevel,VSM_QUERY_MISSING,VSM_QUERY_MISSING,0u);
+  for(var s=0u;s<steps;s++){
+    // Quadratic placement resolves contact, terminal point closes the
+    // finite interval. Every stratum belongs to the same sampled ray.
+    let u=select((f32(s)+clamp(jitter,.1,.9))/f32(steps),1.0,s+1u==steps);
+    let t=mix(nearT,finish,u*u);let p=lo+ld*t;
+    let rz=(vsm_constants.depth_range.y-p.z)*invRange;
+    if !(rz>=0.0&&rz<=1.00001){return invalid;}
+    let page=vsm_world_page(p.xy,vsm_constants.clip_origin_extent[baseLevel],0u,vsm_constants.dimensions.x);
+    var q=cachedPage;
+    if any(page!=lastPage){
+      q=vsm_lookup(baseLevel,p.xy,0u);
+      // Empty depth proof belongs to the actual projected page even
+      // when no physical slot was allocated (filter envelope may be nonempty).
+      let empty=(q.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)==${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u;
+      if empty{q.status=VSM_QUERY_EMPTY;}
+      else if q.status!=VSM_QUERY_FINE&&q.status!=VSM_QUERY_EMPTY{
+        q=vsm_lookup_tap(q,p.xy);
+        if (q.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)==${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u{q.status=VSM_QUERY_EMPTY;}
+      }
+      lastPage=page;cachedPage=q;
+    }
+    vsm_note_page(q);if s==0u{baseStatus=q.status;}
+    var stored=0.0;let texel=vsm_constants.clip_origin_extent[q.level].z/resolution*exp2(f32(q.mip));
+    if q.status==VSM_QUERY_EMPTY{
+      // Exact spatial EMPTY_DEPTH is valid at this tap only. A filter
+      // envelope/empty center cannot certify an oblique complete ray.
+      if (q.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)!=${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u{return invalid;}
+    }else{
+      if (q.status!=VSM_QUERY_FINE&&q.status!=VSM_QUERY_COARSE)||texel>max(2.0*baseTexel,receiverFootprint){return invalid;}
+      let uv=vsm_page_local_uv(p.xy,q.level,q.mip)*f32(size);
+      let coord=vec2i(clamp(floor(uv),vec2f(0.0),vec2f(f32(size-1u))));
+      let slot=vec2u(q.slot_x,q.slot_y);
+      if all(coord==lastCoord)&&all(slot==lastSlot)&&q.level==lastLevel&&q.mip==lastMip{stored=cachedDepth;}
+      else{
+        let base=vec2i(slot*stride+vec2u(border));stored=textureLoad(vsm_atlas_depth,base+coord,0);
+        lastCoord=coord;lastSlot=slot;lastLevel=q.level;lastMip=q.mip;cachedDepth=stored;
+      }
+    }
+    let tolerance=max(texel*2.0,.005)*invRange;
+    let bias=max(vsm_constants.filter_params.y,1.0)*texel*invRange;
+    // A first-layer heightfield crossing estimates the physical disk
+    // visibility; blocker distance is measured along the actual ray.
+    if stored>prevRay+bias&&stored<=rz+tolerance{
+      let blockerT=clamp((stored-rayStart)/max(-ld.z*invRange,1e-10)+nearT,prevT,t);
+      // Sub-texel contact needs the actual geometry solution.
+      if blockerT<max(nearT+2.0*texel,.025){return invalid;}
+      return VsmSmrtSample(0.0,blockerT,true,baseStatus,vsm_tap_receipt);
+    }
+    if haveDepth&&prevDepth>prevRay+bias{
+      // Single-layer gaps: extrapolate only the already observed local
+      // depth slope. A jump with no compatible preceding surface cannot
+      // establish shadow visibility and is sent to the exact owner.
+      let dz=stored-prevDepth;let dt=max(t-prevT,1e-6);
+      let slopeLimit=5.0*length(ld.xy)*invRange;
+      let compatible=stored>0.0&&abs(dz)<=slopeLimit*dt+tolerance;
+      if !compatible{
+        if stored>rz+tolerance{
+          prevSlopeValid=false;
+        }else{
+          if prevSlopeValid{
+            let predicted=prevDepth+prevSlope*dt;
+            if predicted>prevRay+bias&&predicted<=rz+tolerance{
+              let blockerT=clamp((predicted-rayStart)/max(-ld.z*invRange,1e-10)+nearT,prevT,t);
+              if blockerT<max(nearT+2.0*texel,.025){return invalid;}
+              return VsmSmrtSample(0.0,blockerT,true,baseStatus,vsm_tap_receipt);
+            }
+          }
+          return invalid;
+        }
+      }else{
+        prevSlope=clamp(dz/dt,-slopeLimit,slopeLimit);prevSlopeValid=true;
+      }
+    }else{prevSlopeValid=false;}
+    haveDepth=stored>0.0;prevDepth=stored;prevRay=rz;prevT=t;
+  }
+  return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
+}
+
 `;
   }
   return /* wgsl */ `

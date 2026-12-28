@@ -4,6 +4,7 @@ import * as d from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 import * as g from "../../.test-dist/shaders/gi/gi_dynamic_local_shadow.js";
 import * as f from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 import * as fs from "../../.test-dist/shaders/gi/gi_forward_secondary.js";
+import * as ev from "../../.test-dist/shaders/gi/gi_secondary_events.js";
 import * as gi from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import * as gc from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
 import * as c from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
@@ -53,6 +54,21 @@ export async function runCoreTransportShadersGpu(device){
    const key=[physical,clouds,cache,grid,extended,dielectric,medium].map(Number).join("/");
    for(const continuation of [false,true]){add("Secondary/direct/"+key+"/"+continuation,()=>fs.giForwardSecondaryDirectWgsl(physical,clouds,continuation,true,extended,dielectric,medium));add("Secondary/seed/"+key+"/"+continuation,()=>fs.giForwardSecondarySeedWgsl(continuation,true,extended,dielectric,medium));add("Secondary/outgoing/"+key+"/"+continuation,()=>f.giForwardShadeWgsl(physical,cache,grid,continuation?"generic-secondary":"generic-primary",dielectric,medium));}
    if(dielectric)add("Secondary/initial medium/"+key,()=>fs.giSecondaryMediumInitWgsl(medium));
+ }
+ add("Secondary/typed/reset",()=>ev.GI_SECONDARY_EVENT_RESET_WGSL);
+ add("Secondary/typed/tail",()=>ev.GI_SECONDARY_EVENT_TAIL_WGSL);add("Secondary/typed/active-reset",()=>ev.GI_SECONDARY_EVENT_ACTIVE_RESET_WGSL);for(const continuation of [false,true])add(`Secondary/typed/active-partition/${continuation}`,()=>ev.giSecondaryEventPartitionWgsl(continuation,true,true,true));
+ // Representative real heterogeneous domains: ordinary+extension,
+ // solid dielectric, and joint gas+solid. Not an expanded scene matrix.
+ for(const [extended,dielectric,medium] of [[true,false,false],[true,true,false],[true,true,true]]){
+   const key=[extended,dielectric,medium].map(Number).join("/");
+   for(const continuation of [false,true]){
+     add("Secondary/typed/partition/"+key+"/"+continuation,()=>ev.giSecondaryEventPartitionWgsl(continuation,dielectric,medium));
+     for(const cls of ["ordinary","complex"]){
+       add("Secondary/typed/direct/"+key+"/"+continuation+"/"+cls,()=>fs.giForwardSecondaryDirectWgsl(true,medium,continuation,true,extended,dielectric,medium,cls));
+       add("Secondary/typed/seed/"+key+"/"+continuation+"/"+cls,()=>fs.giForwardSecondarySeedWgsl(continuation,true,extended,dielectric,medium,false,cls));
+       if(continuation)add("Secondary/typed/outgoing/"+key+"/"+cls,()=>f.giForwardShadeWgsl(true,true,true,"generic-secondary",dielectric,medium,false,cls));
+     }
+   }
  }
  for(const [rgb,directional,dielectric] of [[false,false,false],[true,true,false],[true,true,true]])for(const primary of [false,true]){add("Secondary/medium/"+[rgb,directional,dielectric,primary].join("/"),()=>sm.secondaryMediumSegmentWgsl(rgb,directional,dielectric,primary));if(primary)add("Secondary/camera-medium/"+[rgb,directional,dielectric].join("/"),()=>sm.secondaryMediumSegmentWgsl(rgb,directional,dielectric,true,true));}
  add("Secondary/strict visibility",()=>g.giDynamicLocalTraceWgsl(true,true,true,false,true,true));add("Secondary/strict alpha enqueue",()=>g.giDynamicLocalAlphaEnqueueWgsl(true));add("Secondary/strict alpha resolve",()=>g.giDynamicLocalAlphaResolveWgsl(true,true));

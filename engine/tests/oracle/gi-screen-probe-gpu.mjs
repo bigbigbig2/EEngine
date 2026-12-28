@@ -1,3 +1,4 @@
+import {GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES} from "../../.test-dist/shaders/gi/gi_surface_direct_abi.js";
 import { GI_RECEIVER_ATLAS_ADDRESS_WGSL } from "../../.test-dist/shaders/gi/gi_receiver_atlas.js";
 import assert from "node:assert/strict";
 import { setLightingTermsCapture } from "../../.test-dist/devtools/LightingTermsCapture.js";
@@ -279,7 +280,7 @@ export async function checkProbeHistoryRetirement(device) {
     // R5.09 real no-event case: zero count in existing params exposureScale.z,
     // bind an actual zeroed event record and original 48-byte world uniform.
     const noDirtyEvents=makeBuffer(128,GPUBufferUsage.STORAGE);
-    const worldUniform=makeBuffer(48,GPUBufferUsage.UNIFORM);
+    const worldUniform=makeBuffer(GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES,GPUBufferUsage.UNIFORM);
     device.queue.writeBuffer(noDirtyEvents,0,new Uint32Array(32));
     device.queue.writeBuffer(worldUniform,0,new Float32Array([0,1,0,0,0,0,0,0,0,0,0,0]));
     const ageHistory = [makeTexture("r32uint"), makeTexture("r32uint")];

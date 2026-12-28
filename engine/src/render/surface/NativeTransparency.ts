@@ -122,6 +122,8 @@ export interface NativeRefractiveFrontGbufFrame {
   readonly worldToUnit: number;
   readonly opaqueDepth: GPUTexture;
   readonly glassGbuf: GPUTexture;
+  /** Optional private rgba32uint optical surface data, same depth winner. */
+  readonly glassOpticalClosure?:GPUTexture;
   readonly glassDepth: GPUTexture;
   readonly virtualFeedback?: GPUBuffer;
 }
@@ -1529,6 +1531,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         "Refractive front G-Buffer requires matched rgba32uint target, glass depth32float, and opaque depth32float"
       );
     }
+    const closure=frame.glassOpticalClosure;
+    if(closure&&(closure.format!=="rgba32uint"||closure.width!==frame.glassGbuf.width||closure.height!==frame.glassGbuf.height||
+      frame.publication.transparentRoutes.some(r=>r.refractive&&!r.refractiveClosure)))
+      throw new RangeError("Refractive optical closure MRT requires complete current route and matching extent");
     if (
       frame.publication.transparentRoutes.some(
         (route) => route.refractive && route.program.virtualTextures
@@ -1564,7 +1570,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             loadOp: first ? "clear" : "load",
             storeOp: "store",
             clearValue: [0, 0, 0, 0]
-          }
+          },
+          ...(closure?[{view:createNativeTextureView(closure),loadOp:first?"clear" as const:"load" as const,storeOp:"store" as const,clearValue:[0,0,0,0]}]:[])
         ],
         depthStencilAttachment: {
           view: createNativeTextureView(frame.glassDepth),
@@ -1577,8 +1584,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         if (!route.refractive) {
           continue;
         }
-        const compiled = frame.publication.forwardPipeline(bin);
-        const descriptor = route.descriptor;
+        const compiled = closure?frame.publication.refractiveClosurePipeline(bin):frame.publication.forwardPipeline(bin);
+        const descriptor = closure?route.refractiveClosure!:route.descriptor;
         pass.setBindGroup(
           1,
           this.groups.create(device, { layout: compiled.layouts[1]!, entries: [] })

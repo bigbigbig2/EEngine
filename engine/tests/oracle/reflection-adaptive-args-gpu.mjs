@@ -12,13 +12,13 @@ export async function runAdaptiveReflectionArgsControl(device){
  const cap=capacity.rayQueueCapacity,slots=capacity.ordinaryChunks;
  if(slots!==reflectionChunkCount(cap)||capacity.hitLightChunkSize!==4*base)throw Error("actual shared allocation geometry mismatch");
  const names=["empty","cap","cap+1","multiple","over-cap"];
- for(const factor of [1,2,3,4,5,6]){
+ for(const factor of [1,4,17,43]){
   const stride=base*factor,active=reflectionChunkCount(cap,stride);
   if(reflectionSharedChunkSize(stride)!==stride)throw Error("CPU stride mismatch");
   for(let j=0;j<names.length;j++){
    const desired=[0,stride,stride+1,Math.floor(stride*2.5),cap+17][j],c=Math.min(desired,cap),s=Math.min(123,cap-c);
    const frame=new Uint32Array(SSSR_UNIFORM_BYTES/4);frame[13]=device.limits.maxComputeWorkgroupsPerDimension;frame[15]=cap;
-   frame[23]=(0x5ab<<16)|((factor-1)<<12)|2048|512|4; // original flags/real phase coexist
+   frame[23]=(0x5ab<<16)|(((factor-1)&15)<<12)|((((factor-1)>>>4)&7)<<29)|2048|512|4; // original flags/real phase coexist
    const counts=new Uint32Array(SSSR_COUNT_BYTES/4);counts[1]=desired;counts[2]=123;
    // Positive bin scan input on actual main; cwbvh and sdf total counts still independently bounded.
    counts[200]=c;

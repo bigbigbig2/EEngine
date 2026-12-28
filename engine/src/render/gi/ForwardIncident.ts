@@ -1,3 +1,5 @@
+import {planTransportDomain} from "./TransportDomainPlan.js";
+import {captureAmortizationOff} from "../../devtools/CaptureOverrides.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -211,7 +213,7 @@ export interface ForwardIncidentInput {
  readonly visibilityEnabled?:boolean;
  readonly fog?:FogFrame|null;readonly mediumEnabled?:boolean;readonly gateActualCountClear?:boolean;
  /** Diagnostic only: same real first compact continuation, before reuse. */
- readonly diagnosticCompleted?:(command:GPUCommandContext,resources:{paths:GPUBuffer;recordStart:number;recordCount:number;pathBytes:number})=>void;
+ readonly diagnosticCompleted?:(command:GPUCommandContext,resources:{paths:GPUBuffer;recordStart:number;recordCount:number;pathBytes:number;pathOffset:number;arenaCapacity:number;dielectric:boolean;medium:boolean;uniformStack:boolean})=>void;
  readonly diagnosticSecondary?:(command:GPUCommandContext,resources:{paths:GPUBuffer;primaryRays:GPUBuffer;secondaryRays:GPUBuffer;secondaryArgs:GPUBuffer})=>void;
 }
 export interface ForwardIncidentEncoding {
@@ -491,19 +493,25 @@ export class ForwardIncident {
    if(!frame.indirectEnabled){
      return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.COMPLETE, SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO, null, 0, 0);
    }
+   if(query&&!query.standaloneTraceSupported){
+     return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.UNSUPPORTED_CAPABILITY, SECONDARY_SAMPLE_QUALIFICATION.UNSUPPORTED, "current standalone exact trace profile unsupported");
+   }
    if(query&&!query.standaloneTraceReady)void query.ensureStandaloneTrace().catch(()=>undefined);
    if(!gi||!world||world.command!==command||!world.ready||!world.epochsConsistent||!query||!materials||
      !query.standaloneTraceReady){
      return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.WAIT_DEPENDENCY, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL, "current exact query/full materials not ready");
    }
-   const wantedBatch=Math.min(state.layout.batch,materials.capacity,Math.max(this.transport.capacity||Math.min(state.layout.batch,12288),this.observedCount));
-   const scratch=this.transport.preparePrimary(command,wantedBatch,true,materials.secondaryRecordBytes,materials.secondaryDielectric,input.mediumEnabled===true||input.fog?.enabled===true);
+   const zeroAlpha=query.hasQualifiedZeroAlphaGeometry(command)&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
+   const materialSpan=zeroAlpha?materials.secondaryDirectSpanCapacity:materials.hitCapacity;
+   const wantedBatch=Math.min(state.layout.batch,materialSpan,Math.max(this.transport.capacity||Math.min(state.layout.batch,12288),this.observedCount));
+   this.transport.prepareCurrentPhysicalSource(world,input.mediumBounds);
+   const scratch=this.transport.preparePrimary(command,wantedBatch,true,materials.secondaryRecordBytes,materials.secondaryDielectric,input.mediumEnabled===true||input.fog?.enabled===true,materials.hasSourceHeight,zeroAlpha);
    if(!scratch){
      return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.WAIT_BUDGET, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL, "actual shared primary transport scratch pending");
    }
    const actualSourceDemand=lightGrid!==null&&(lightGrid.lightCount??0)>0||(input.sourceEnvironment?.directEnvironment??(gi.input.physical!==null));
-   const localScratch=actualSourceDemand&&directQuery?this.transport.prepareLocal(directQuery,scratch.capacity):null;
-   const batch=Math.min(state.layout.batch,materials.capacity,scratch.capacity,localScratch?.capacity??Infinity);
+   const localScratch=actualSourceDemand&&directQuery?this.transport.prepareLocal(directQuery,scratch.capacity,materials.secondaryDielectric):null;
+   const batch=Math.min(state.layout.batch,materialSpan,scratch.capacity,localScratch?.capacity??Infinity);
    const physical=gi.input.physical,fallback=gi.owner.reflectionWorldFallback,cache=fallback?.surfaceCache.lookupResources??null;
    const useExact=materials.secondaryExact;
    const medium=input.mediumEnabled===true||input.fog?.enabled===true;
@@ -540,19 +548,27 @@ export class ForwardIncident {
    let encodedWavesTotal = 0;
    let blockedReason: string | null = null;
    let finalState: SecondaryTaskState = SECONDARY_TASK_STATE.COMPLETE;
-   for(let start=0;start<frame.capacity;start+=batch){
-     const count=Math.min(batch,frame.capacity-start);
+   const domainPlan=planTransportDomain(frame.capacity,batch);
+   for(const range of domainPlan.ranges){
+     const start=range.base,count=range.count;
      const wave=command.allocateStagingSlice(new Uint32Array([start,count,world.epochs?.leaseSerial??0,baseFlags]),4,65536);command.copyBufferToBuffer(wave.buffer,wave.offset,state.wave,0,16);
      const prep=command.beginComputePass({label:"Forward actual demand wave"},326);prep.setPipeline(p.prepare);prep.setBindGroup(0,prepare);prep.dispatchWorkgroups(1);prep.end();
      const gen=command.beginComputePass({label:"Forward actual receiver direction"},326);gen.setPipeline(p.generate);gen.setBindGroup(0,generate);gen.dispatchWorkgroupsIndirect(state.args,16);gen.end();
      const height=useExact&&materials.hasSourceHeight,actualClear=input.gateActualCountClear??this.transport.gateActualCountClear;
+     const compact=scratch.compactFacts&&scratch.compactMaterials;
+     if(compact){
+       if(!useExact){blockedReason="compact forward product requires exact source";finalState=SECONDARY_TASK_STATE.WAIT_DEPENDENCY;break;}
+       scratch.exact.traceCompact(command,query,scratch.rays[0],scratch.hits,count,state.args,16);
+       if(!materials.encodeCompactExact(command,query,scratch.rays[0],scratch.hits,scratch.exactMaterials,scratch.extensionCounter,count,state.args,0,feedback,undefined,this.transport.prepareMaterialPackets(command,query,materials,count,state.args))){blockedReason="current compact forward material unavailable";finalState=SECONDARY_TASK_STATE.WAIT_DEPENDENCY;break;}
+     }else{
      scratch.exact.trace(command,query,materials,scratch.rays[0],scratch.hits,count,undefined,"Forward actual initial world query",state.args,0,16,height,feedback,actualClear,{buffer:state.args,offset:32});
      if(!actualClear)command.clearBuffer(scratch.legacy,0,count*GI_SCENE_MATERIAL_BYTES);else{const clear=command.beginComputePass({label:"Forward actual material lane clear"},326);clear.setPipeline(p.clearMaterial);
        clear.setBindGroup(0,device.createBindGroup({layout:p.clearMaterial.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:scratch.legacy}},{binding:1,resource:{buffer:state.args,size:16}}]}));clear.dispatchWorkgroupsIndirect(state.args,0);clear.end();}
      materials.encode(command,scratch.hits,scratch.legacy,false,feedback,count,undefined,state.args,0,326,"Forward actual initial hit",undefined,0,0,state.args,32,height,useExact?scratch.exactMaterials:undefined);
+     }
      if(useExact){
        const solved=this.transport.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
-         primaryLegacyStatus:{buffer:scratch.legacy,offset:0,size:count*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:state.args,count,query,materials,worldQuery:world,lights:input.lights,lightGrid,...(input.sourceEnvironment??{physical,authoredEnvironment:gi.input.authoredEnvironment}),
+         primaryLegacyStatus:{buffer:scratch.legacy,offset:0,size:compact?GI_SCENE_MATERIAL_BYTES:count*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:state.args,count,query,materials,worldQuery:world,lights:input.lights,lightGrid,...(input.sourceEnvironment??{physical,authoredEnvironment:gi.input.authoredEnvironment}),
          cache,visibilityEnabled:frame.visibilityEnabled,feedback,frameIndex:frame.frameIndex,referenceCamera:input.referenceCamera,fog:input.fog,mediumEnabled:input.mediumEnabled,
          applyPrimaryMedium:true,mediumBounds:input.mediumBounds,gateActualCountClear:actualClear,diagnosticFirst:input.diagnosticSecondary},scratch);
        state.paths=solved.paths;
@@ -566,7 +582,7 @@ export class ForwardIncident {
          blockedReason ??= solved.reason ?? "forward secondary transport incomplete";
          finalState = solved.taskState;
        }
-       if(solved.encoded&&solved.paths)input.diagnosticCompleted?.(command,{paths:solved.paths,recordStart:start,recordCount:count,pathBytes:Math.floor(solved.paths.size/scratch.capacity)});
+       if(solved.encoded&&solved.paths)input.diagnosticCompleted?.(command,{paths:solved.paths,recordStart:start,recordCount:count,pathBytes:GI_FORWARD_PATH_BYTES,pathOffset:16,arenaCapacity:scratch.capacity,dielectric:scratch.dielectric,medium:scratch.medium,uniformStack:scratch.uniformStack});
        if(solved.encoded&&solved.outgoing){
          const apply=command.beginComputePass({label:"Forward consume shared actual outgoing"},326);
          apply.setPipeline(p.applyOutgoing);apply.setBindGroup(0,device.createBindGroup({layout:p.applyOutgoing.getBindGroupLayout(0),entries:[

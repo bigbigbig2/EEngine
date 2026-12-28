@@ -96,7 +96,14 @@ const FACTS = [
     "boolean",
     "Complete IBL publication staged; effective only on submit",
   ],
+  ["refl.currentScreenCurrentReady","HybridReflectionsRuntime","boolean","Current same-frame exact world route available independently of optional screen acceleration hint"],
+  ["refl.currentScreenCandidateReady","HybridReflectionsRuntime","boolean","Current real screen candidate identity accelerator can run; not a substitute for exact world route"],
+  ["refl.currentScreenFieldReady","HybridReflectionsRuntime","boolean","Current real screen winner and scene lighting field variant admitted; actual supported pixels remain GPU evidence"],
+  ["refl.adaptiveRepairConservativeLanes","HybridReflectionsRuntime","lane","Conservative bound for exact same-frame repair lanes of admitted reflection strata, not actual path count"],
+  ["refl.adaptiveRepairPlannedBatches","HybridReflectionsRuntime","chunk","Same-frame repair batches encoded to cover admitted reflection strata, not executed ray count"],
 ] as const;
+
+export type WorkFactId = (typeof FACTS)[number][0];
 
 export const WORK_FACTS: readonly MetricDescriptor[] = FACTS.map(([id, owner, unit, definition]) => ({
   id,

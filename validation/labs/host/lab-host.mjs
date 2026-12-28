@@ -1,3 +1,5 @@
+import {requireScopedAuthorization} from "../../../tools/execution-authorization.mjs";
+import {fileURLToPath as authorizationFileURL} from "node:url";
 // Shared startup for browser labs: a resident lab host when one is running,
 // otherwise the classic cold start (own Vite server + own Chrome).
 //
@@ -97,6 +99,7 @@ async function liveHost() {
 // headed: a visible Chrome window of its own (never the shared lab host, whose
 // Chrome is headless).
 export async function openLab({ folder, profile = "gi-visual", port = 4199, chrome = DEFAULT_CHROME, host, headed = false } = {}) {
+  requireScopedAuthorization(authorizationFileURL(new URL("../../..",import.meta.url)));
   const mode = headed ? "off" : (host ?? process.env.EENGINE_LAB_HOST ?? "auto");
   if (!["auto", "off", "require"].includes(mode)) throw new Error(`EENGINE_LAB_HOST must be auto, off or require (got ${mode})`);
   const state = mode === "off" ? null : await liveHost();

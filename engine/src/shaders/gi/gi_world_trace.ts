@@ -873,12 +873,13 @@ fn gi_world_trace_local_instances(
   return best;
 }
 
-fn gi_world_trace_sdf_only(
+fn gi_world_trace_sdf_only_impl(
   origin: vec3f,
   direction: vec3f,
   tMax: f32,
   fineMaxT: f32,
-  computeNormal: bool
+  computeNormal: bool,
+  strictBroad: bool
 ) -> GiWorldHit {
   var hit: GiWorldHit;
   let speed = length(direction);
@@ -927,6 +928,7 @@ fn gi_world_trace_sdf_only(
     }
     let fine = level == 0u;
     let far = level == 2u;
+    if strictBroad&&far{hit.kind=${GI_WORLD_TRACE_KIND.unknown}u;hit.t=t;hit.steps=steps;return hit;}
     let fineLimit = min(GI_WORLD_TRACE_COARSE_RADIUS, fineMaxT);
     if fine && t >= fineLimit {
       level = 1u;
@@ -1004,6 +1006,10 @@ fn gi_world_trace_sdf_only(
     // (zero repeated page-table lookups while marching inside the same 8x8x8 brick).
     let partialBrick = (entry & GI_WORLD_TRACE_PAGE_PARTIAL_BIT) != 0u;
     let proxyBrick = (entry & GI_WORLD_TRACE_PAGE_PROXY_BIT) != 0u;
+    // Every actually traversed occupied brick, not merely the final hit,
+    // must have retained ordinary coverage. Proxy/partial cannot clear a
+    // prefix of a later apparently complete source hit.
+    if strictBroad&&(partialBrick||proxyBrick){hit.kind=${GI_WORLD_TRACE_KIND.unknown}u;hit.t=t;hit.steps=steps;return hit;}
     let pageOrigin = vec3f(page) * span;
     let brickOrigin = gi_world_trace_atlas_origin(entry & GI_WORLD_TRACE_PAGE_SLOT_MASK);
     let invVoxel = 1.0 / voxel;
@@ -1044,7 +1050,7 @@ fn gi_world_trace_sdf_only(
         // Restrict grazeMin pierce-skip to fine diffuse/cone rays (computeNormal == true) so
         // sun shadow rays (computeNormal == false) stay 100% watertight on 0.22 m thin walls/lintels.
         let nearOriginEscape = localT < 1.5 * hitEps && distance > 0.06 * voxel;
-        if nearOriginEscape || (fine && computeNormal && distance >= grazeMin) {
+        if nearOriginEscape || (!strictBroad && fine && computeNormal && distance >= grazeMin) {
           let probeWorld = min(0.25 * voxel, 0.5 * distance);
           let probeOffset = (direction * invSpeed) * (probeWorld * invVoxel);
           let probeInTile = inTile + probeOffset;
@@ -1098,8 +1104,13 @@ fn gi_world_trace_sdf_only(
     }
     t = select(localT, max(localT, brickExitT + (1.0e-3 * voxel) * invSpeed), exitedBrick);
   }
+  // Explicit fail-closed result for validators that do not prove the loop is endless.
+  hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;return hit;
 }
 
+fn gi_world_trace_sdf_only(origin:vec3f,direction:vec3f,tMax:f32,fineMaxT:f32,computeNormal:bool)->GiWorldHit{
+ return gi_world_trace_sdf_only_impl(origin,direction,tMax,fineMaxT,computeNormal,false);
+}
 fn gi_world_trace_impl(
   origin: vec3f,
   direction: vec3f,
@@ -1133,6 +1144,35 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
  * and hands off to 0.50 m coarse SDF beyond \`fineMaxT\` where wide hemisphere cones exceed 2 m. */
 fn gi_world_trace_cone(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32) -> GiWorldHit {
   return gi_world_trace_impl(origin, direction, tMax, fineMaxT, true);
+}
+
+/** Broad current-scene SDF hit: never claim whole-scene clear/escape from
+ * a finite atlas window. Strictly avoids prior proxy/partial/far coverage
+ * and the optional non-origin grazing pierce skip. The caller must also
+ * check its actual current excluded-object/Alpha/Glass/dynamic segment
+ * bounds and a compatible real current surface-field donor. */
+// Strict finite current-scene interval, with no atlas escape accepted.
+fn gi_world_trace_coarse_segment_qualified(origin:vec3f,direction:vec3f,tMax:f32,fineMaxT:f32)->GiWorldHit{
+ var unknown:GiWorldHit;unknown.kind=${GI_WORLD_TRACE_KIND.unknown}u;
+ if !gi_world_trace_local_enabled(){return unknown;}
+ let speed=length(direction);if !(speed>0.0&&tMax>0.0){return unknown;}
+ let h=gi_world_trace_sdf_only_impl(origin,direction,tMax,fineMaxT,true,true);
+ if h.kind!=${GI_WORLD_TRACE_KIND.hit}u&&h.kind!=${GI_WORLD_TRACE_KIND.clearToEnd}u{return unknown;}
+ if h.kind==${GI_WORLD_TRACE_KIND.hit}u&&(u32(h.reserved3)!=0u||!(h.t>0.0&&h.t<=tMax)){return unknown;}
+ let local=gi_world_trace_local_instances(origin,direction,select(tMax,h.t,h.kind==${GI_WORLD_TRACE_KIND.hit}u),1.0/speed,false);
+ if local.kind!=${GI_WORLD_TRACE_KIND.clearToEnd}u{return unknown;}
+ return h;
+}
+fn gi_world_trace_coarse_qualified(origin:vec3f,direction:vec3f,tMax:f32,fineMaxT:f32)->GiWorldHit{
+ var unknown:GiWorldHit;unknown.kind=${GI_WORLD_TRACE_KIND.unknown}u;
+ if !gi_world_trace_local_enabled(){return unknown;}
+ let speed=length(direction);if !(speed>0.0&&tMax>0.0){return unknown;}
+ let h=gi_world_trace_sdf_only_impl(origin,direction,tMax,fineMaxT,true,true);
+ if h.kind!=${GI_WORLD_TRACE_KIND.hit}u||u32(h.reserved3)!=0u||!(h.t>0.0&&h.t<=tMax){return unknown;}
+ let local=gi_world_trace_local_instances(origin,direction,h.t,1.0/speed,false);
+ // Local thin/dynamic source is not a broad static surface-field hit.
+ if local.kind!=${GI_WORLD_TRACE_KIND.clearToEnd}u{return unknown;}
+ return h;
 }
 
 /** Coarse-only far continuation trace (skips near-field local OBB/mip0 table for escaping rays). */

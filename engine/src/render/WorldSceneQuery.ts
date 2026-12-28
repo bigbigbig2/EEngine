@@ -22,6 +22,16 @@ import { GiInlineShadowAlphaBatch } from "./gi/GiInlineShadowAlphaBatch.js";
 import { GI_SCENE_HIT_BYTES } from "../shaders/gi/gi_scene_query.js";
 import {giProgramNeedsSourceHeight,giSourceHeightHitBytes} from "../shaders/gi/gi_source_height_context.js";
 import type { GiSceneQuery } from "./gi/GiSceneQuery.js";
+import {GiCurrentRiskProjection} from "./gi/GiCurrentRiskProjection.js";
+import type {GiBroadUncertainRiskResources} from "./gi/GiBroadUncertainRisk.js";
+import {GiDynamicClassifier,GI_DYNAMIC_MASK_WORDS,type GiDynamicStepResult} from "./gi/GiDynamicClassifier.js";
+interface CurrentDynamicSupport {
+ readonly command:GPUCommandContext;
+ readonly previousRevision:number;
+ readonly revision:number;
+ readonly classifier:GiDynamicClassifier;
+ readonly step:GiDynamicStepResult;
+}
 
 const WORLD_MATERIAL_ENTRIES = 98304;
 const WORLD_MATERIAL_BYTES = 10 * 1024 * 1024;
@@ -171,6 +181,72 @@ export class WorldSceneQuery {
   private queryDemandPending: Promise<void> | null = null;
   private releaseQueryDemand: (() => void) | null = null;
 
+  // One scene-journal observer and one real TLAS projection serve Sun,
+  // SDF, screen GI, reflection and optical interface competitors.
+  private readonly sceneDynamicClassifier=new GiDynamicClassifier();
+  private dynamicJournalRevision=-1;
+  private dynamicSupport:CurrentDynamicSupport|null=null;
+  private dynamicResetPending=false;
+  private riskProjection:GiCurrentRiskProjection|null=null;
+  private riskProjectionPending:Promise<void>|null=null;
+  private riskRead:GiBroadUncertainRiskResources|null=null;
+  private riskReason="not-requested";
+  private readonly currentRiskMask=new Uint32Array(GI_DYNAMIC_MASK_WORDS);
+  /** Called lazily by the first real geometry consumer, before Sun or GI.
+   * All later consumers receive the same command-local change observation. */
+  currentDynamicSupport(command:GPUCommandContext):CurrentDynamicSupport {
+    const prior=this.dynamicSupport;
+    if(prior?.command===command)return prior;
+    const scene=this.graphics.gpu_scene,readable=scene.queryBindingsReadable(command);
+    const before=this.dynamicJournalRevision,revision=readable?scene.effectiveContentRevision(command):before;
+    const changes=before>=0&&readable?scene.changesSince(before,command):{kind:"ok" as const,fromRevision:revision,toRevision:revision,entries:[]};
+    let step=this.sceneDynamicClassifier.observe(this.lastSnapshot?.frameSerial??this.frameSerial,changes);
+    // A failed prior command revokes all retained dependent products; never
+    // use a journal mutation whose GPU commands did not reach submission.
+    if(this.dynamicResetPending){step={...step,requiresFullClear:true,maskDirty:true,recentMaskDirty:true};this.dynamicResetPending=false;}
+    this.dynamicJournalRevision=Math.max(revision,changes.toRevision);
+    const current={command,previousRevision:before,revision:this.dynamicJournalRevision,classifier:this.sceneDynamicClassifier,step};
+    this.dynamicSupport=current;
+    const revoke=()=>{if(this.dynamicSupport===current){this.dynamicSupport=null;this.dynamicJournalRevision=before;this.sceneDynamicClassifier.reset();this.dynamicResetPending=true;}};
+    command.observeSubmission({submitted:fence=>{void fence.catch(revoke);},aborted:revoke,failed:revoke});
+    return current;
+  }
+  get currentRiskReason():string{return this.riskReason;}
+  prepareCurrentRisk(command:GPUCommandContext):GiBroadUncertainRiskResources|null {
+    const snap=this.lastSnapshot;
+    if(this.stopped||command.closed||!snap||snap.command!==command||!snap.ready||!snap.epochsConsistent||!snap.query||!snap.generation)return null;
+    if(this.riskRead?.commandId===command.id)return this.riskRead;
+    const query=snap.query,generation=snap.generation,topBytes=query.topLevelCandidates.top.size,count=query.instanceSource.count;
+    const owner=this.riskProjection;
+    if(owner?.valid&&owner.topBytes===topBytes&&owner.capacity>=count){
+      const dynamic=this.currentDynamicSupport(command);
+      const mask=this.currentRiskMask;mask.fill(0);
+      const c=dynamic.classifier;
+      if(c.dynamicCount>0||c.recentTransformCount>0){
+        const slots=generation.source.physicalSlots;
+        for(let i=0;i<Math.min(slots.length,mask.length*32);i++){
+          const physical=slots[i]!;
+          if(c.isDynamic(physical)||c.isRecentlyTransformed(physical))mask[i>>>5]!|=1<<(i&31);
+        }
+      }
+      const packet=owner.encode(command,query,generation.serial,mask,Math.max(generation.source.currentContentRevision,dynamic.revision));
+      this.riskRead=packet;
+      this.riskReason=packet?(owner.reusedCurrentPacket?"current-tlas-reused":"current-tlas-projected"):"current-tlas-projection-unavailable";
+      const revoke=()=>{if(this.riskRead===packet)this.riskRead=null;};
+      command.observeSubmission({submitted:fence=>{void fence.catch(revoke);},aborted:revoke,failed:revoke});
+      return packet;
+    }
+    if(!this.riskProjectionPending){
+      this.riskReason="projection-pending";
+      const task=GiCurrentRiskProjection.create(this.graphics,topBytes,count).then(next=>{
+        if(this.stopped){void next?.retire();return;}
+        if(next){const old=this.riskProjection;this.riskProjection=next;if(old)this.scheduleRetire(()=>old.retire());}
+        else this.riskReason="projection-resource-unavailable";
+      },error=>{this.riskReason="projection-compile:"+String(error);}).finally(()=>{if(this.riskProjectionPending===task)this.riskProjectionPending=null;});
+      this.riskProjectionPending=task;
+    }
+    return null;
+  }
   private lastSceneRevision = -1;
   private encodedSerial = -1;
   private frameSerial = 0;
@@ -1211,6 +1287,7 @@ export class WorldSceneQuery {
     const ommHandle = this.ordinalOmmHandle;
     const materials = this.materialsOwner;
     const inlineAlphaBatch = this.inlineAlphaBatch;
+    const riskProjection=this.riskProjection;this.riskProjection=null;this.riskRead=null;this.dynamicSupport=null;
     this.inlineAlphaDemand = false;
     this.inlineAlphaBatch = null;
     const materialLease = this.materialLease;
@@ -1236,6 +1313,7 @@ export class WorldSceneQuery {
         releaseDemand?.();
         await materials?.retire();
         await inlineAlphaBatch?.retire();
+        await riskProjection?.retire();
         materialLease?.release();
         if (ommHandle !== null) {
           this.graphics.resource_accounting?.destroyed(ommHandle);

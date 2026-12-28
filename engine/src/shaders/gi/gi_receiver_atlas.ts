@@ -63,3 +63,53 @@ export function giReceiverAtlasLayout(width:number,height:number,fineCapacity:nu
   const recordHeight=Math.ceil(records/atlasWidth),sh0Height=recordHeight+Math.ceil(directoryTexels/atlasWidth);
   return {logicalWidth,logicalHeight,parentCount,fineCapacity:fine,directoryTexels,atlasWidth,sh0Height,recordHeight,bytes:2*atlasWidth*(16*sh0Height+24*recordHeight)};
 }
+
+// Private scheduling tail. The four public diagnostic words stay unchanged.
+// Only prior measured demand affects admission; current receiver identity and
+// exact eligibility are still evaluated by the producer. Spill remains exact.
+export function giReceiverScheduleBytes(logicalW:number,logicalH:number):number {
+  return 4*(4+3*Math.ceil(logicalW/16)*Math.ceil(logicalH/16));
+}
+export function giReceiverScheduleWgsl():string {return /* wgsl */ `
+struct ReceiverScheduleParams {dims:vec4u,pixelGrid:vec4u,flags:vec4u,prevGrid:vec4u,prevViewProjection:mat4x4f,exposureScale:vec4f}
+@group(0) @binding(0) var<uniform> p:ReceiverScheduleParams;
+@group(0) @binding(1) var<storage,read_write> counts:array<atomic<u32>>;
+var<workgroup> prefix:array<u32,256>;
+fn proportionalBoundary(n:u32,total:u32,capacity:u32)->u32 {
+  if n==0u {return 0u;} if n>=total {return capacity;}
+  return min(capacity,u32(floor(f32(n)/f32(total)*f32(capacity))));
+}
+@compute @workgroup_size(256) fn gi_receiver_schedule(@builtin(local_invocation_index) lid:u32){
+  let grid=(p.pixelGrid.xy+vec2u(15u))/16u;
+  let groups=max(grid.x*grid.y,1u);
+  let chunk=(groups+255u)/256u;
+  let begin=min(lid*chunk,groups);let end=min(begin+chunk,groups);
+  var count=0u;for(var g=begin;g<end;g++){count+=min(192u,atomicLoad(&counts[4u+g]));}
+  prefix[lid]=count;workgroupBarrier();
+  for(var stride=1u;stride<256u;stride*=2u){
+    var add=0u;if lid>=stride {add=prefix[lid-stride];}
+    workgroupBarrier();prefix[lid]+=add;workgroupBarrier();
+  }
+  var before=prefix[lid]-count;
+  let total=prefix[255];let capacity=atomicLoad(&counts[3]);
+  let uniformQuota=total==0u||p.flags.x!=0u;
+  // First/reset frame: uniformly reserve. Steady-state: distribute proportionally
+  // to actual fine demand; reserve any excess uniformly for newly visible work.
+  let proportional=select(min(total,capacity),0u,uniformQuota);
+  let spare=capacity-proportional;
+  for(var g=begin;g<end;g++){
+    let actual=min(192u,atomicLoad(&counts[4u+g]));
+    let next=before+actual;
+    var base=g*(spare/groups)+min(g,spare%groups);
+    var size=spare/groups+u32(g<spare%groups);
+    if proportional>0u {
+      let a=proportionalBoundary(before,total,proportional);
+      let b=proportionalBoundary(next,total,proportional);
+      base+=a;size+=b-a;
+    }
+    atomicStore(&counts[4u+groups+2u*g],base);
+    atomicStore(&counts[5u+groups+2u*g],size);
+    before=next;
+  }
+}
+`;}

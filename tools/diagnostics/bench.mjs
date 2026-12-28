@@ -1,3 +1,4 @@
+import {requireScopedAuthorization} from "../execution-authorization.mjs";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { EXAMPLE_CATALOG } from "../../examples/catalog.ts";
@@ -174,6 +175,7 @@ export function benchPlan(command, options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
   const [command, ...args] = process.argv.slice(2);
   if (["quick", "compare", "abba"].includes(command)) {
+    if(command!=="compare")requireScopedAuthorization(root);
     const { shortBench } = await import("./short-bench.mjs");
     await shortBench(command, args, inspectScene);
   } else {

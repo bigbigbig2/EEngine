@@ -14,7 +14,7 @@ import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 import { GiSceneMaterials,setGiLinkedRoutePlanCapture,giLinkedRoutePlanEvidence } from "../../.test-dist/render/gi/GiSceneMaterials.js";
 import { giResolveHitMaterialBindings } from "../../.test-dist/render/gi/GiHitMaterial.js";
 import { GI_SECONDARY_MEDIUM_BYTES } from "../../.test-dist/shaders/gi/gi_secondary_medium.js";
-import { GI_FORWARD_PREPARE_WGSL,giForwardPathBytes } from "../../.test-dist/shaders/gi/gi_forward_incident.js";
+import { GI_FORWARD_PREPARE_WGSL,giForwardPathBytes,giForwardPathArenaBytes } from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import { GI_SCENE_MATERIAL_BYTES, GI_SECONDARY_MATERIAL_BYTES } from "../../.test-dist/shaders/gi/gi_scene_material.js";
 import { AppearanceGraphBuilder, snapshotAppearanceTexture } from "../../.test-dist/material/AppearanceGraph.js";
@@ -388,7 +388,8 @@ export async function runTransportSecondarySourceGpu(device){
     // the real fixture geometry (not a fake camera containment answer).
     const mediumPathBytes=giForwardPathBytes(reverseNew.secondaryDielectric,false);
     assert.equal(mediumPathBytes,64+GI_SECONDARY_MEDIUM_BYTES);
-    const mp=make("actual linked source packed paths",n*mediumPathBytes),mpRead=make("actual linked medium path read",mp.size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);
+    const mp=make("actual linked source packed paths",giForwardPathArenaBytes(n,true,false)),mpRead=make("actual linked medium path read",mp.size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);
+    device.queue.writeBuffer(mp,0,Uint32Array.of(n,2,0,1+n*13));
     const mediumInput=make("no supplied exact medium",GI_SECONDARY_MEDIUM_BYTES);
     const mediumOrigins=make("actual physical original ray origins",n*16,rw,Float32Array.of(5,1.5,.8,1,-.01,1.5,.8,1,5,5.5,.8,1));
     const mediumBoundsData=new Float32Array(12);new Uint32Array(mediumBoundsData.buffer).set([1,1,7,0]);mediumBoundsData.set([-.25,0,0,0,0,2,2,0],4);
@@ -411,6 +412,9 @@ export async function runTransportSecondarySourceGpu(device){
     const sentinel=new Uint32Array(gateOut.size/4).fill(0x3eaaaaab);
     device.queue.writeBuffer(gateOut,0,sentinel);
     const gateReads=[0,1,2].map(i=>make("actual gated output "+i,gateOut.size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ));
+    const fanoutOut=make("actual direct member source rows",gateOut.size),fanoutStatus=make("actual direct member status",status.size);
+    device.queue.writeBuffer(fanoutOut,0,sentinel);
+    const fanoutReads=[0,1,2].map(i=>make("actual direct member output "+i,gateOut.size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ));
     // Prefill rejected output to ensure actual classification clears stale
     // qualification before its evaluator fails closed.
     device.queue.writeBuffer(outputs[2],0,new Float32Array(outputs[2].size/4).fill(1));
@@ -423,10 +427,18 @@ export async function runTransportSecondarySourceGpu(device){
       const mediumPass=cmd.gpu_encoder.beginComputePass();mediumPass.setPipeline(mediumPSO);mediumPass.setBindGroup(0,mediumGroup);mediumPass.dispatchWorkgroups(1);mediumPass.end();cmd.copyBufferToBuffer(mp,0,mpRead,0,mp.size);
       // Prior ungated positive left old route counters/indirect args. Actual
       // produced zero, positive, zero must not replay stale route work.
-      for(let i=0;i<3;i++){
+      // Retain the original real queue control; compare the exact same
+      // production rays and material owner against the no-scatter route.
+      armCaptureOverrides(["revert.transport-secondary-fanout"]);
+      try{for(let i=0;i<3;i++){
         const gate=cmd.gpu_encoder.beginComputePass();gate.setPipeline(gp);gate.setBindGroup(0,prepGroups[i===1?1:0]);gate.dispatchWorkgroups(1);gate.end();
         owners[0].encode(cmd,hits,gateStatus,false,undefined,n,undefined,args,0,324,"Transport actual gated material",undefined,0,0,args,32,false,gateOut);
         cmd.copyBufferToBuffer(gateOut,0,gateReads[i],0,gateOut.size);
+      }}finally{clearCaptureOverrides();}
+      for(let i=0;i<3;i++){
+        const gate=cmd.gpu_encoder.beginComputePass();gate.setPipeline(gp);gate.setBindGroup(0,prepGroups[i===1?1:0]);gate.dispatchWorkgroups(1);gate.end();
+        owners[0].encode(cmd,hits,fanoutStatus,false,undefined,n,undefined,args,0,324,"Transport actual exclusive member",undefined,0,0,args,32,false,fanoutOut);
+        cmd.copyBufferToBuffer(fanoutOut,0,fanoutReads[i],0,fanoutOut.size);
       }
       cmd.copyBufferToBuffer(hits,0,rawHit,0,hits.size);cmd.finish();await cmd.gpuDone;
     }finally{if(!cmd.closed)cmd.abort();}
@@ -441,17 +453,19 @@ export async function runTransportSecondarySourceGpu(device){
     const gateReceipt=owners[0].lastBindGroupReceipt.secondary;
     assert.equal(gateReceipt.gatedStandaloneCalls,3);assert.equal(gateReceipt.gateInitialResets,1);
     assert.equal(gateReceipt.gatedFinalizeDispatches,3);assert.equal(gateReceipt.gatedFinalResets,3);
-    assert.equal(gateReceipt.nativePasses,5,"two original ungated passes plus three gated passes");
+    assert.equal(gateReceipt.nativePasses,8,"two original ungated passes plus three gated queue and three direct member passes");
+    assert.equal(gateReceipt.secondaryFanoutCalls,3);assert.equal(gateReceipt.secondaryFanoutDispatches,6);assert.equal(gateReceipt.secondaryFanoutAvoidedDispatches,12);
     const reference=Array.from(new Uint32Array(await read(reads[0])));
     assert.deepEqual(Array.from(new Uint32Array(await read(gateReads[0]))),Array.from(sentinel),"actual zero after ungated must not replay stale route");
     assert.deepEqual(Array.from(new Uint32Array(await read(gateReads[1]))),reference,"actual positive gated source equals independent real ungated");
     assert.deepEqual(Array.from(new Uint32Array(await read(gateReads[2]))),reference,"actual later zero preserves previous output");
+    for(let i=0;i<3;i++)assert.deepEqual(new Uint32Array(await read(fanoutReads[i])),new Uint32Array(await read(gateReads[i])),"exclusive material member equals queue on same real zero/positive/zero geometry "+i);
     const reverseA=new Uint32Array(await read(reverseRead[0])),reverseB=new Uint32Array(await read(reverseRead[1])),reverseF=new Float32Array(reverseB.buffer);
     assert.deepEqual(reverseB,reverseA,"actual full linked source sidecar and optical tail bitwise");
     assert.deepEqual([reverseB[15],reverseB[39],reverseB[63]],[6,6,0],"actual solid entry/exit plus ordinary member");
     near(reverseF[n*24+3],glass.transmission_factor,"actual linked source transmission");near(reverseF[n*24+7],glass.ior_factor,"actual linked source IOR");near(reverseF[n*24+8],glass.thickness_factor,"actual linked source thickness");
     const packed=new Uint32Array(await read(mpRead)),stride=mediumPathBytes/4;
-    const boundStates=[0,1,2].map(i=>Array.from(packed.slice(i*stride+16,i*stride+20)));
+    const boundStates=[0,1,2].map(i=>Array.from(packed.slice(4+n*16+i*4,4+n*16+i*4+4)));
     assert.deepEqual(boundStates[0],[0,7,1,0x3f800000],"actual outside current source vacuum");
     assert.deepEqual(boundStates[1],[0,0,0,0],"actual inside conservative source cannot manufacture medium");
     assert.deepEqual(boundStates[2],[0,7,1,0x3f800000],"actual ordinary exterior vacuum");

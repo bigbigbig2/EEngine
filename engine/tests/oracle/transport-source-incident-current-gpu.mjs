@@ -1,3 +1,4 @@
+import {GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES} from "../../../engine/.test-dist/shaders/gi/gi_surface_direct_abi.js";
 import {
  GI_SURFACE_CACHE_LOOKUP_WGSL,GI_SURFACE_CACHE_CAPACITY,GI_SURFACE_CACHE_GEOMETRY_WORDS,
  GI_SURFACE_CACHE_IDENTITY_WORDS,GI_SURFACE_CACHE_SOURCE_WORDS,GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS,
@@ -27,7 +28,7 @@ export async function runCurrentSourceIncidentControl(device){
  const pipe=await device.createComputePipelineAsync({label:"actual source incident estimator",layout:"auto",compute:{module:mod,entryPoint:"source_incident_control"}});
  const make=(label,size,usage=GPUBufferUsage.STORAGE)=>device.createBuffer({label,size,usage:usage|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
  const result=make("actual source mean",80),geom=make("real source geometry and observation layout",words*4),
- mat=make("true diffuse material metadata",GI_SURFACE_CACHE_MATERIAL_WORDS*4*2),world=make("actual source lease",48,GPUBufferUsage.UNIFORM);
+ mat=make("true diffuse material metadata",GI_SURFACE_CACHE_MATERIAL_WORDS*4*2),world=make("actual source lease",GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES,GPUBufferUsage.UNIFORM);
  const read=device.createBuffer({size:80,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
  try{
   const w=new Uint32Array(12);w[7]=7;device.queue.writeBuffer(world,0,w);

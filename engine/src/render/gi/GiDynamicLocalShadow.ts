@@ -134,6 +134,12 @@ export class GiDynamicLocalShadow extends GiGpuOwner{
   const profile=giDynamicLocalProfile(query);
   return new GiDynamicLocalShadow(device,capacity,giDynamicLocalProfileKey(profile),await compile(device,profile,forwardAperture,strictStraight),accounting);
  }
+ /** Scratch extent changes preserve the exact current immutable visibility PSOs.
+  * The owner must charge both allocations until the old physical fence. */
+ cloneCapacity(capacity:number,accounting?:ResourceAccounting):GiDynamicLocalShadow {
+  if(!this.valid||!Number.isSafeInteger(capacity)||capacity<1||capacity*GI_DYN_LOCAL_REQ_BYTES>Math.min(this.device.limits.maxBufferSize,this.device.limits.maxStorageBufferBindingSize))throw new RangeError("invalid current local visibility resize");
+  return new GiDynamicLocalShadow(this.device,capacity,this.profileKey,this.p,accounting);
+ }
  prepare(command:GPUCommandContext,input:{domain:"world"|"screen";query:GiSceneQuery;primary:GPUBuffer;hits:GPUBuffer;counts:GPUBuffer;
   lightGrid:GiLightGridResources;dispatch:GPUBuffer;dispatchOffset:number;capacity:number}):GiDynamicLocalPlan|null{
   const {primary,hits,counts,lightGrid}=input;
@@ -145,14 +151,24 @@ export class GiDynamicLocalShadow extends GiGpuOwner{
  /** Independent receiver generator, same compact exact visibility and MASK
   * continuation. Each request owns one destination; generator must initialize
   * all actually consumed destinations and compensate its true source PDF. */
- prepareCustom(command:GPUCommandContext,input:{query:GiSceneQuery;capacity:number;dispatch:GPUBuffer;dispatchOffset:number;generate:GPUComputePipeline;entries:(requests:GPUBuffer,results:GPUBuffer,args:GPUBuffer)=>GPUBindGroupEntry[];extraGroups?:(pipeline:GPUComputePipeline)=>readonly GPUBindGroup[]}):GiDynamicLocalPlan|null{
-  const {query,dispatch,dispatchOffset,generate:gen}=input;
+ prepareCustom(command:GPUCommandContext,input:{query:GiSceneQuery;capacity:number;dispatch:GPUBuffer;dispatchOffset:number;generate:GPUComputePipeline;entries:(requests:GPUBuffer,results:GPUBuffer,args:GPUBuffer)=>GPUBindGroupEntry[];extraGroups?:(pipeline:GPUComputePipeline)=>readonly GPUBindGroup[];
+  /** Mutually exclusive actual receiver classes write the same destination
+   * domain and append to ONE visibility request stream. No per-class clear,
+   * query or resolve. Existing one-generator consumers are unchanged. */
+  /** Joint frontier reset may already have initialized the one shared count. */
+  countResetByFrontier?:boolean;
+  additionalGenerators?:readonly {dispatch:GPUBuffer;dispatchOffset:number;generate:GPUComputePipeline;entries:(requests:GPUBuffer,results:GPUBuffer,args:GPUBuffer)=>GPUBindGroupEntry[];extraGroups?:(pipeline:GPUComputePipeline)=>readonly GPUBindGroup[]}[]
+ }):GiDynamicLocalPlan|null{
+  const {query}=input;
   if(!this.valid||input.capacity>this.capacity||input.capacity<1||this.profileKey!==giDynamicLocalProfileKey(giDynamicLocalProfile(query)))return null;
   const world=query.encodeInlineShadowGroup(command,this.queryLayout);
   if(world===null)return null;
   this.observe(command);this.beginBindings(command);
-  const genGroup=this.bindingGroup(gen,0,input.entries(this.requests,this.results,this.args));
-  const extraGroups=input.extraGroups?.(gen)??[];
+  const generators=[input,...(input.additionalGenerators??[])].map(g=>({
+   pipeline:g.generate,dispatch:g.dispatch,offset:g.dispatchOffset,
+   group:this.bindingGroup(g.generate,0,g.entries(this.requests,this.results,this.args)),
+   extraGroups:g.extraGroups?.(g.generate)??[]
+  }));
   const alpha=query.hasAlphaTestedGeometry?query.resolveInlineShadowAlpha(command,input.capacity):null;
   if(alpha!==null)alpha.coverage.materials.resetGatedDispatchArgs(command);
   const anyHitFrontier=alpha?.batch.prepareAnyHitFrontier(command,query)??false;
@@ -194,8 +210,8 @@ export class GiDynamicLocalShadow extends GiGpuOwner{
    ]);
   }
   return {results:this.results,encode:pass=>{
-   pass.setPipeline(this.p.reset);pass.setBindGroup(0,this.resetGroup);pass.dispatchWorkgroups(1);
-   pass.setPipeline(gen);pass.setBindGroup(0,genGroup);for(let i=0;i<extraGroups.length;i++)pass.setBindGroup(i+1,extraGroups[i]!);pass.dispatchWorkgroupsIndirect(dispatch,dispatchOffset);
+   if(!input.countResetByFrontier){pass.setPipeline(this.p.reset);pass.setBindGroup(0,this.resetGroup);pass.dispatchWorkgroups(1);}
+   for(const g of generators){pass.setPipeline(g.pipeline);pass.setBindGroup(0,g.group);for(let i=0;i<g.extraGroups.length;i++)pass.setBindGroup(i+1,g.extraGroups[i]!);pass.dispatchWorkgroupsIndirect(g.dispatch,g.offset);}
    pass.setPipeline(this.p.trace);pass.setBindGroup(0,this.traceGroup);pass.setBindGroup(1,world);pass.dispatchWorkgroupsIndirect(this.args,0);
    if(part&&alpha&&resolve&&this.p.alphaEnqueue&&this.p.alphaResolve){
     part.encode(pass);

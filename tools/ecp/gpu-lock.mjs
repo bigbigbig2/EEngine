@@ -1,3 +1,4 @@
+import { scopedEntry,requireScopedAuthorization } from "../execution-authorization.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -62,6 +63,8 @@ export async function acquireGpuLock({
   pollMs = 200,
   command = process.argv.join(" ")
 }) {
+  const entry=scopedEntry(repoRoot??process.cwd());
+  if(entry&&/^(tools|validation)\//.test(entry)&&!/\.test\.mjs$/.test(entry))requireScopedAuthorization(repoRoot??process.cwd());
   const lockFile = gpuLockPath(repoRoot);
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   const token = crypto.randomBytes(16).toString("hex");

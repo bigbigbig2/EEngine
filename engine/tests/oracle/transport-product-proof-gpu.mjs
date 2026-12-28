@@ -47,7 +47,7 @@ import {
   encodeSecondaryExteriorVacuum,
   prepareSecondaryExteriorVacuum
 } from "../../.test-dist/render/gi/SecondaryMediumExterior.js";
-import { giForwardPathBytes } from "../../.test-dist/shaders/gi/gi_forward_incident.js";
+import { giForwardPathBytes,giForwardPathArenaBytes } from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 import {
   authoredTexture,
   evaluationImageKernels,
@@ -1200,9 +1200,10 @@ export async function runCoreTransportProductProofGpu() {
       ])
     );
     const testPaths = device.createBuffer({
-      size: PROBE_COUNT * pathStride,
+      size: giForwardPathArenaBytes(PROBE_COUNT,true,false),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     });
+    device.queue.writeBuffer(testPaths,0,Uint32Array.of(PROBE_COUNT,2,0,1+PROBE_COUNT*13));
     const testArgs = device.createBuffer({
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
@@ -1240,14 +1241,14 @@ export async function runCoreTransportProductProofGpu() {
       const words = await readBufferU32(device, testPaths);
       const floats = new Float32Array(words.buffer);
       const readMedium = (idx) => {
-        const base = idx * pathWords;
-        const depth = words[base + 16];
-        const medLease = words[base + 17];
-        const valid = words[base + 18];
-        const id0 = Array.from(words.slice(base + 20, base + 24));
-        const ior0 = floats[base + 27];
-        const id1 = Array.from(words.slice(base + 28, base + 32));
-        const ior1 = floats[base + 35];
+        const header=4+PROBE_COUNT*16+idx*4,base=4+PROBE_COUNT*20+idx*32;
+        const depth = words[header];
+        const medLease = words[header+1];
+        const valid = words[header+2];
+        const id0 = Array.from(words.slice(base, base+4));
+        const ior0 = floats[base+7];
+        const id1 = Array.from(words.slice(base+8,base+12));
+        const ior1 = floats[base+15];
         return { depth, medLease, valid, ior0, ior1, id0, id1 };
       };
       const p20um = readMedium(0);

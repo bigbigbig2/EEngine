@@ -51,6 +51,18 @@ test("cancelling an unsubmitted publication drains its receipt without another r
   coordinator.destroy();
 });
 
+test("only actual scene-mutating trailers block a current geometry source",async()=>{
+  const {coordinator}=harness(),capacity=new AbortController(),scene=new AbortController();
+  const neutral=coordinator.enqueueDeferredTransaction(()=>undefined,()=>true,capacity.signal,false);
+  const neutralDone=assert.rejects(neutral);
+  assert.equal(coordinator.hasPendingTransactions,true);assert.equal(coordinator.hasPendingSceneTransactions,false);
+  const mutation=coordinator.enqueueDeferredTransaction(()=>undefined,()=>true,scene.signal,true);
+  const mutationDone=assert.rejects(mutation);assert.equal(coordinator.hasPendingSceneTransactions,true);
+  scene.abort(Error("scene withdrawn"));await mutationDone;
+  assert.equal(coordinator.hasPendingTransactions,true);assert.equal(coordinator.hasPendingSceneTransactions,false);
+  capacity.abort(Error("capacity withdrawn"));await neutralDone;assert.equal(coordinator.hasPendingTransactions,false);coordinator.destroy();
+});
+
 test("large reusable physical scratch admits overlap without duplicating frame lease charges", async () => {
   for (const bytes of [100, 225, 800].map((mib) => mib * 1024 ** 2)) {
     const { coordinator, pending } = harness(bytes);

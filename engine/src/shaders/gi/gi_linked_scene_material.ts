@@ -112,7 +112,8 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id:vec3u){
  let slot=gi_hits[index].identity.z;
  if slot>=gi_route.w||gi_route.w+slot>=arrayLength(&gi_base){
    ${coverage?`if gi_route.z==2u&&gi_route.x!=0u{return;}
-   gi_materials[index].emission.w=-${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}.0;`:`gi_secondary_materials[index].energy.w=0.0;
+   gi_materials[index].emission.w=-${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}.0;`:`if gi_route.z==2u&&gi_route.x!=0u{return;}
+   gi_secondary_materials[index].energy.w=0.0;
    gi_materials[index].diffuse=vec4f(0.0,0.0,0.0,-${GI_MATERIAL_UNRESOLVED_REASON.missingSlot}.0);`}return;
  }
  let member_id=gi_base[gi_route.w+slot];

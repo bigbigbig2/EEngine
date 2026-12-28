@@ -11,6 +11,7 @@ import {
   evaluateStochasticTransportEquivalence,
   evaluateTransportProductQualification,
   expectedSecondaryPathWords,
+  expectedPackedSecondaryPathWords,
   verifySecondaryCensusLayout,
   verifySecondaryDomainReceipt
 } from "../diagnostics/lib/transport-proof.mjs";
@@ -26,13 +27,15 @@ test("SECONDARY_CENSUS_SCHEMA matches WGSL FgiPath and GiPathMedium v3 ABI word-
   for (const dielectric of [false, true]) {
     for (const medium of [false, true]) {
       assert.equal(
-        expectedSecondaryPathWords(dielectric, medium),
+        expectedPackedSecondaryPathWords(dielectric, medium),
         giForwardPathBytes(dielectric, medium) / 4,
         `mismatch for dielectric=${dielectric} medium=${medium}`
       );
     }
   }
 
+  assert.equal(expectedSecondaryPathWords(true,true),76,"historical v2 evidence is still decoded exactly");
+  assert.equal(expectedPackedSecondaryPathWords(true,true,true),40,"actual v3 optical stack plus one folded gas plane");
   const validWords = new Array(80).fill(0);
   validWords[22] = 3; // boxCount
   validWords[68] = 2; // certCount <= boxCount
@@ -48,6 +51,11 @@ test("SECONDARY_CENSUS_SCHEMA matches WGSL FgiPath and GiPathMedium v3 ABI word-
   };
   assert.equal(verifySecondaryCensusLayout(validRow).valid, true);
 
+  const packed={...validRow,schemaVersion:3,pathArenaVersion:2,uniformStack:true,compactFacts:true,compactMaterials:true,pathWords:40};
+  assert.equal(verifySecondaryCensusLayout(packed).valid,true);
+  assert.equal(verifySecondaryCensusLayout({...packed,uniformStack:false}).valid,false);
+  assert.equal(verifySecondaryCensusLayout({...packed,pathArenaVersion:1}).valid,false);
+  assert.equal(verifySecondaryCensusLayout({...packed,compactMaterials:false}).valid,false);
   // Reject stale schemaVersion, mismatched pathWords, or impossible certCount > boxCount
   assert.equal(verifySecondaryCensusLayout({ ...validRow, schemaVersion: 1 }).valid, false);
   assert.equal(verifySecondaryCensusLayout({ ...validRow, pathWords: 60 }).valid, false);

@@ -1,8 +1,10 @@
+import {GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES} from "../../shaders/gi/gi_surface_direct_abi.js";
 import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
 import type { GiReceiverCurrentResources } from "../gi/GiScreenProbes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { OpaqueDeferredLightingDescriptorProfile } from "../../gpu/AppearanceProgramRegistry.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
+import type {GiSurfaceCache,GiCurrentLightingFieldResources} from "../gi/GiSurfaceCache.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import {
@@ -16,10 +18,11 @@ import {
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff, captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
 import { lightingTermsCaptureArmed, sunShadowAuditCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntime.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
+import {FOG_UNIFORM_BYTES} from "../../shaders/atmosphere/height_fog.js";
 import {
   nativeGiDiffuseWgsl,
   NATIVE_LOCAL_CONTACT_SHADOW_BINDING
@@ -38,6 +41,7 @@ import {
   OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
   OPAQUE_DEFERRED_VBAO_HALF_BINDING,
   opaqueDeferredEnvGiWgsl,
+  opaqueDeferredPrimaryDirectFeedbackWgsl,
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
   opaqueDeferredLocalLightFastWgsl,
@@ -53,6 +57,7 @@ import {
   LOCAL_LIGHT_DIRECT_MAX_TOTAL,
   megaLightsRadianceBufferBytes,
   megaLightsDetRadianceBufferBytes,
+  megaLightsPrimaryDirectTailBytes,
   MEGALIGHTS_V2_PARAMS_BYTES,
   MEGALIGHTS_V2_RAY_END_BIAS_M,
   MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL,
@@ -91,6 +96,26 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 
+/** Early products are valid only in the same native frame command. */
+export interface CurrentVisibleLightingResources {
+  readonly commandId:number;
+  readonly frame:number;
+  readonly incident:GPUTexture;
+  readonly solar:GPUTexture;
+}
+/** One current source-field owner, shared by primary, diffuse and optical
+ * consumers. Source identity and scratch are actual current graph resources. */
+export interface CurrentPrimaryDirectInputs {
+ readonly field:GiCurrentLightingFieldResources;
+ readonly cache:GiSurfaceCache["lookupResources"];
+ readonly winners:GPUBuffer;
+ readonly visibilityKey:GPUTexture;
+ readonly instances:GPUBuffer;
+ readonly ordinals:GPUBuffer;
+ readonly fogParameters:GPUBuffer|null;
+}
+export type DeferredIncidentFinish=(reflectionResolved?:SssrResolvedProduct)=>OpaqueDeferredWaveSpillContext|null;
+export type DeferredIncidentDefer=(finish:DeferredIncidentFinish,resources:CurrentVisibleLightingResources|null)=>void;
 export interface OpaqueDeferredWaveSpillContext {
   readonly local?: Readonly<{
     readonly pipeline: GPUComputePipeline;
@@ -1405,7 +1430,7 @@ export class OpaqueDeferredLightingPass {
     hasDetRect: boolean,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const key = `${Number(localShadows)}/${Number(hasDetRect)}`;
+    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(captureSceneFieldCandidate())}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -1619,7 +1644,7 @@ export class OpaqueDeferredLightingPass {
     hasPunctualLights = true,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const key = `${Number(compactSort)}/${Number(hasRectAreaLights)}/${Number(hasPunctualLights)}`;
+    const key = `${Number(compactSort)}/${Number(hasRectAreaLights)}/${Number(hasPunctualLights)}/${Number(captureSceneFieldCandidate())}`;
     const existing = this.megaLightsV2ShadeLitStochPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -1634,7 +1659,7 @@ export class OpaqueDeferredLightingPass {
       this.compileComputePipeline(`Opaque deferred MegaLightsV2 ShadeLitStoch/${key}`, layouts, source, priority),
       this.compileComputePipeline(
         `Opaque deferred MegaLightsV2 ShadeLitStoch wave/${key}`,
-        layouts, megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights, true), priority
+        layouts, megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights, true,captureSceneFieldCandidate()), priority
       )
     ])
       .then(([pipeline, wavePipeline]) => {
@@ -1865,7 +1890,7 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirect/g0", entries: g0 }),
         this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirect/g1", entries: g1 })
       ],
-      source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect)
+      source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect,captureSceneFieldCandidate())
     };
   }
 
@@ -1983,7 +2008,7 @@ export class OpaqueDeferredLightingPass {
           ]
         })
       ],
-      source: megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights)
+      source: megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights,false,captureSceneFieldCandidate())
     };
   }
 
@@ -2158,7 +2183,7 @@ export class OpaqueDeferredLightingPass {
     localShadows: boolean,
     hasDetRect: boolean
   ): LocalPipelineEntry | null {
-    const key = `${Number(localShadows)}/${Number(hasDetRect)}`;
+    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(captureSceneFieldCandidate())}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -2212,7 +2237,7 @@ export class OpaqueDeferredLightingPass {
     hasRectAreaLights = true,
     hasPunctualLights = true
   ): LocalPipelineEntry | null {
-    const key = `${Number(compactSort)}/${Number(hasRectAreaLights)}/${Number(hasPunctualLights)}`;
+    const key = `${Number(compactSort)}/${Number(hasRectAreaLights)}/${Number(hasPunctualLights)}/${Number(captureSceneFieldCandidate())}`;
     const existing = this.megaLightsV2ShadeLitStochPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -2285,7 +2310,70 @@ export class OpaqueDeferredLightingPass {
   }
 
   private megaV2DetDemandDirty = false;
-  private ensureMegaLightsV2History(width: number, height: number, compactSort: boolean): {
+  private megaV2Visible=false;
+  private primaryDirectParams:GPUBuffer|null=null;
+  private primaryNeutralFog:GPUBuffer|null=null;
+  private readonly primaryDirectPipelines=new Map<string,{claim:GPUComputePipeline;apply:GPUComputePipeline;layouts:GPUBindGroupLayout[]}>();
+  private readonly primaryDirectPending=new Set<string>();
+  lastPrimaryDirectEncodedCommand:number|null=null;
+  private getPrimaryDirectPipeline(mega:boolean,physical:boolean,sunShadows:boolean,clouds:boolean){
+    const key=[mega,physical,sunShadows,clouds].join("/");const known=this.primaryDirectPipelines.get(key);if(known)return known;
+    if(this.primaryDirectPending.has(key)||this.device.limits.maxStorageBuffersPerShaderStage<(mega?8:6))return null;
+    this.primaryDirectPending.add(key);
+    const C=GPUShaderStage.COMPUTE,device=this.device;
+    const storage=(binding:number,read=false):GPUBindGroupLayoutEntry=>({binding,visibility:C,buffer:{type:read?"read-only-storage":"storage"}});
+    const uniform=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility:C,buffer:{type:"uniform"}});
+    const tex=(binding:number,sampleType:GPUTextureSampleType):GPUBindGroupLayoutEntry=>({binding,visibility:C,texture:{sampleType}});
+    const layouts=[
+      device.createBindGroupLayout({label:"GI primary direct native source",entries:[uniform(0),uniform(1),tex(2,"depth"),tex(3,"uint"),tex(4,"uint"),storage(5,true),storage(6,true),uniform(7),storage(8),uniform(15),...(mega?[storage(10,true),storage(11,true)]:[]),...(physical?[uniform(12),tex(14,"float")]:[]),...(physical&&sunShadows?[tex(13,"float")]:[]),...(physical&&mega?[tex(16,"float"),{binding:17,visibility:C,sampler:{type:"filtering" as const}}]:[])]}),
+      device.createBindGroupLayout({label:"GI primary direct same source field",entries:[storage(1),storage(2),storage(3),uniform(6)]}),
+      ...(physical&&clouds?[device.createBindGroupLayout({label:"GI primary direct solar cloud",entries:cloudLayoutEntries(21,C,true)})]:[])
+    ];
+    const layout=device.createPipelineLayout({bindGroupLayouts:layouts});
+    const module=device.createShaderModule({label:"GI sparse actual Native-direct injection",code:opaqueDeferredPrimaryDirectFeedbackWgsl(mega,physical,sunShadows,clouds)});
+    const q=PipelineCompilationQueue.forDevice(device);
+    const build=(entryPoint:string)=>q.run(()=>device.createComputePipelineAsync({label:"GI actual Native-direct "+entryPoint,layout,compute:{module,entryPoint}}),"GI current primary direct",PipelineCompilationPriority.Material);
+    void Promise.all([build("claim"),build("apply")]).then(([claim,apply])=>{if(!this.destroyed)this.primaryDirectPipelines.set(key,{claim,apply,layouts});},()=>{}).finally(()=>{this.primaryDirectPending.delete(key);});
+    return null;
+  }
+  private releasePrimaryDirect(immediate=false):void{this.releaseTracked(this.primaryDirectParams,immediate);this.primaryDirectParams=null;this.lastPrimaryDirectEncodedCommand=null;
+    if(immediate){this.releaseTracked(this.primaryNeutralFog,true);this.primaryNeutralFog=null;}
+  }
+  private currentPrimaryFog(parameters:GPUBuffer|null):GPUBuffer{
+    if(parameters)return parameters;
+    if(!this.primaryNeutralFog)this.primaryNeutralFog=this.trackBuffer(this.device.createBuffer({label:"Disabled source gas",size:FOG_UNIFORM_BYTES,usage:GPUBufferUsage.UNIFORM}),FOG_UNIFORM_BYTES,"Disabled source gas","OpaqueDeferredLighting","work-cache");
+    return this.primaryNeutralFog;
+  }
+  private encodePrimaryDirectFeedback(encoder:GPUCommandEncoder,frame:Parameters<OpaqueDeferredLightingPass["encode"]>[1],mega:{det:GPUBuffer;ray:GPUBuffer;compact:boolean;detWork:boolean;allStochastic:boolean;frame:number}|null,physical:boolean,sunShadows:boolean,clouds:boolean,localAbsent:boolean):boolean{
+    const command=frame.command,source=frame.scenePrimaryDirect;
+    this.lastPrimaryDirectEncodedCommand=null;
+    if(!command||command.closed||!source||source.field.commandId!==command.id||source.field.geometry!==source.cache.geometry||(!mega&&!localAbsent))return false;
+    if(physical&&frame.profile.sunShadows===true&&!sunShadows)return false;
+    const shading=frame.lightingEntries.find(e=>e.binding===4),sun=frame.lightingEntries.find(e=>e.binding===12);
+    const air=frame.lightingEntries.find(e=>e.binding===14),airSampler=frame.lightingEntries.find(e=>e.binding===20);
+    if(!shading||(physical&&!sun)||(physical&&mega&&(!air||!airSampler)))return false;
+    const pipe=this.getPrimaryDirectPipeline(mega!==null,physical,sunShadows,clouds);if(!pipe)return false;
+    if(!this.primaryDirectParams)this.primaryDirectParams=this.trackBuffer(this.device.createBuffer({label:"GI sparse Native-direct parameters",size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST}),16,"GI sparse Native-direct parameters","OpaqueDeferredLighting","work-cache");
+    const words=new Uint32Array([mega?.frame??frame.frameIndex??0,Number(mega?.compact),Number(mega?.detWork),Number(mega?.allStochastic)|Number(localAbsent)*2|4]);
+    const staged=command.allocateStagingSlice(words,4,65536);command.copyBufferToBuffer(staged.buffer,staged.offset,this.primaryDirectParams,0,16);
+    const g0:GPUBindGroupEntry[]=[{binding:0,resource:{buffer:frame.settings}},{binding:1,resource:shading.resource},{binding:2,resource:createNativeTextureView(frame.depth)},{binding:3,resource:frame.deferredGbuf.rt2View},{binding:4,resource:createNativeTextureView(source.visibilityKey)},{binding:5,resource:{buffer:source.instances}},{binding:6,resource:{buffer:source.ordinals}},{binding:7,resource:{buffer:this.primaryDirectParams}},{binding:8,resource:{buffer:source.winners}},{binding:15,resource:{buffer:this.currentPrimaryFog(source.fogParameters)}}];
+    if(physical&&mega)g0.push({binding:16,resource:air!.resource},{binding:17,resource:airSampler!.resource});
+    if(mega)g0.push({binding:10,resource:{buffer:mega.det}},{binding:11,resource:{buffer:mega.ray}});
+    if(physical)g0.push({binding:12,resource:sun!.resource},{binding:14,resource:frame.deferredGbuf.rt0View});
+    if(physical&&sunShadows)g0.push({binding:13,resource:createNativeTextureView(frame.sunShadowMask!)});
+    const c=source.cache,g1=[{binding:1,resource:{buffer:c.life}},{binding:2,resource:{buffer:c.geometry}},{binding:3,resource:{buffer:c.material}},{binding:6,resource:{buffer:c.worldUniform}}];
+    const groups=[this.bindGroups.create(this.device,{layout:pipe.layouts[0]!,entries:g0}),this.bindGroups.create(this.device,{layout:pipe.layouts[1]!,entries:g1})];
+    if(physical&&clouds){const entries=frame.lightingEntries.filter(e=>e.binding===21||e.binding===22);if(entries.length!==2)return false;groups.push(this.bindGroups.create(this.device,{layout:pipe.layouts[2]!,entries}));}
+    command.clearBuffer(source.winners); // prior screen feedback apply finished
+    const pass=beginNativeComputePass(encoder,345,{label:"GI actual sparse Native direct source injection"});
+    pass.setPipeline(pipe.claim);groups.forEach((g,i)=>pass.setBindGroup(i,g));pass.dispatchWorkgroups(Math.ceil(frame.width/32),Math.ceil(frame.height/32));
+    pass.setPipeline(pipe.apply);pass.dispatchWorkgroups(Math.ceil(frame.width/32),Math.ceil(frame.height/32));pass.end();
+    this.lastPrimaryDirectEncodedCommand=command.id;
+    command.onAborted.addOne(()=>{if(this.lastPrimaryDirectEncodedCommand===command.id)this.lastPrimaryDirectEncodedCommand=null;});
+    return true;
+  }
+
+  private ensureMegaLightsV2History(width: number, height: number, compactSort: boolean, visible=false): {
     readonly prevHistBuffer: GPUBuffer;
     readonly currHistBuffer: GPUBuffer;
     readonly rayReqBuffer: GPUBuffer;
@@ -2308,7 +2396,7 @@ export class OpaqueDeferredLightingPass {
       this.megaV2IndirectBuffer === null ||
       this.megaV2Size[0] !== width ||
       this.megaV2Size[1] !== height ||
-      this.megaV2Compact !== compactSort
+      this.megaV2Compact !== compactSort || this.megaV2Visible!==visible
     ) {
       this.destroyMegaLightsV2History();
       const histBufBytes = megaLightsRadianceBufferBytes(width*height);
@@ -2329,7 +2417,7 @@ export class OpaqueDeferredLightingPass {
       const sampleW = Math.max(1, (width + 1) >> 1);
       const sampleH = compactSort ? Math.max(1, (height + 1) >> 1) : height;
       const samplePixels = Math.max(1, sampleW * sampleH);
-      const rayReqBytes = Math.max(16, samplePixels * MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL);
+      const rayReqBytes = Math.max(16, samplePixels * MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL)+(visible?megaLightsPrimaryDirectTailBytes(width,height):0);
       this.megaV2RayReqBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: compactSort
@@ -2345,7 +2433,7 @@ export class OpaqueDeferredLightingPass {
         "MegaLightsV2",
         "work-cache"
       );
-      const detBytes = megaLightsDetRadianceBufferBytes(width*height);
+      const detBytes = megaLightsDetRadianceBufferBytes(width*height)+(visible?megaLightsPrimaryDirectTailBytes(width,height):0);
       this.megaV2DetBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: "MegaLightsV2/det direct carry (radiance + demand tail)",
@@ -2403,7 +2491,7 @@ export class OpaqueDeferredLightingPass {
         "work-cache"
       );
       this.megaV2Size = [width, height];
-      this.megaV2Compact = compactSort;
+      this.megaV2Compact = compactSort;this.megaV2Visible=visible;
       this.megaV2Ping = 0;
       this.megaV2HistoryValid = false;
       this.megaV2DetDemandDirty = false;
@@ -2615,7 +2703,7 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ entries:[...[0,1,2,4].map(binding=>({binding,visibility:COMPUTE,buffer:{type:"storage" as const}})),uniform(6)] }),
         this.device.createBindGroupLayout({ entries:[uniform(0),uniform(1),texture(2,"uint"),texture(3,"uint"),texture(4,"unfilterable-float"),texture(5,"unfilterable-float")] })
       ],
-      source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16), this.useF16, lightingTerms)
+      source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16), this.useF16, lightingTerms,false)
     };
   }
 
@@ -3381,6 +3469,7 @@ export class OpaqueDeferredLightingPass {
       readonly hasDebugView?: boolean;
       readonly reflectionResolved?: SssrResolvedProduct;
       readonly hasActiveGlobalIllumination?: boolean;
+      readonly scenePrimaryDirect?:CurrentPrimaryDirectInputs;
       readonly giOctFiltered?: GPUTexture;
       readonly giProbeGeometry?: GPUBuffer;
       readonly giEnvDiffuse?: GPUTexture;
@@ -3389,6 +3478,7 @@ export class OpaqueDeferredLightingPass {
       readonly disableProvisionalGiGapFill?: boolean;
       readonly vbaoParams?: InlineVbaoParamsInput;
     }
+    ,deferFinal?:DeferredIncidentDefer
   ): OpaqueDeferredWaveSpillContext | null {
     // A failed/partial encode must not advertise the preceding capture.
     this.lightingTermsInfo = null;
@@ -3407,6 +3497,8 @@ export class OpaqueDeferredLightingPass {
       !debugView &&
       termsBytes <= this.device.limits.maxStorageBufferBindingSize &&
       termsExtBytes <= this.device.limits.maxStorageBufferBindingSize;
+    const wantVisible=captureSceneFieldCandidate()&&frame.command!==undefined&&frame.scenePrimaryDirect!==undefined&&frame.scenePrimaryDirect.field.commandId===frame.command.id&&frame.scenePrimaryDirect.field.geometry===frame.scenePrimaryDirect.cache.geometry;
+    let visibleMega:{det:GPUBuffer;ray:GPUBuffer;compact:boolean;detWork:boolean;allStochastic:boolean;frame:number}|null=null;
     let ranLocalPass = false;
     let ranLocalWorld = false;
 
@@ -3535,7 +3627,12 @@ export class OpaqueDeferredLightingPass {
         ) {
           ranLocalPass = false;
         } else {
-          const hist = this.ensureMegaLightsV2History(frame.width, frame.height, compactSort);
+          const visibleTailBytes=megaLightsPrimaryDirectTailBytes(frame.width,frame.height);
+          const visibleBytes=megaLightsDetRadianceBufferBytes(frame.width*frame.height)+visibleTailBytes;
+          const rayBase=Math.max(16,Math.ceil(frame.width/2)*(compactSort?Math.ceil(frame.height/2):frame.height)*MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL);
+          const visible=wantVisible&&Math.max(visibleBytes,rayBase+visibleTailBytes)<=this.device.limits.maxStorageBufferBindingSize;
+          const hist = this.ensureMegaLightsV2History(frame.width, frame.height, compactSort,visible);
+          if(visible){const detBase=megaLightsDetRadianceBufferBytes(frame.width*frame.height);encoder.clearBuffer(hist.rayReqBuffer,rayBase,visibleTailBytes);encoder.clearBuffer(hist.detBuffer,detBase,visibleTailBytes);}
           const traceG1 =
             cwbvhReady && compiledTrace !== null
               ? frame.shadowQuery!.encodeInlineShadowGroup(frame.command!, compiledTrace.layouts[1]!)
@@ -3978,6 +4075,7 @@ export class OpaqueDeferredLightingPass {
           demandReceipt.hybrid=hasDetWork&&!allStochastic;demandReceipt.allStoch=allStochastic;demandReceipt.revertDemandSkip=revertDemandSkip;
           demandReceipt.detProducer=hasDetWork&&compiledDetDirect!==null;demandReceipt.width=frame.width;demandReceipt.height=frame.height;
           demandReceipt.demandOffsetBytes=megaLightsRadianceBufferBytes(frame.width*frame.height);
+          if(visible)visibleMega={det:hist.detBuffer,ray:hist.rayReqBuffer,compact:compactSort,detWork:hasDetWork,allStochastic,frame:encodedFrame};
           demandReceipt.demandWords=Math.ceil(frame.width*frame.height/32);demandReceipt.buffer=hist.detBuffer;
 
           if (gpuPreExpBuf !== null && prevPreExpBuf !== null) {
@@ -4341,7 +4439,7 @@ export class OpaqueDeferredLightingPass {
     const effectiveGi = wantGi && compiledHalfGi !== null;
     const effectiveSunShadows = sunShadows && sunShadowMaskView !== null;
     const effectiveReflections =
-      frame.profile.reflections !== "off" && frame.reflectionResolved !== undefined
+      frame.profile.reflections !== "off" && (frame.reflectionResolved !== undefined||deferFinal!==undefined)
         ? frame.profile.reflections
         : ("off" as const);
     const hasCoat = debugView || (frame.hasCoat ?? frame.profile.hasCoat ?? true);
@@ -4375,15 +4473,7 @@ export class OpaqueDeferredLightingPass {
       this.destroyHalfGiTargets();
       this.destroyGiGapStatsBuffer();
     }
-    const actualEnvKey = envProfileKey(envProfile);
-    const compiledEnv = this.getReadyEnvOrKickAsync(envProfile, actualEnvKey);
-    if (compiledEnv === null) {
-      if (envProfile.ambientOcclusion === "off") {
-        this.destroyVbaoHalfResources();
-      }
-      return null;
-    }
-    const reflections = effectiveReflections !== "off" && frame.reflectionResolved !== undefined;
+    if(!deferFinal&&this.getReadyEnvOrKickAsync(envProfile,envProfileKey(envProfile))===null){if(envProfile.ambientOcclusion==="off")this.destroyVbaoHalfResources();return null;}
     const hasAo = envProfile.ambientOcclusion !== "off";
     if (!hasAo) {
       this.destroyVbaoHalfResources();
@@ -4517,36 +4607,6 @@ export class OpaqueDeferredLightingPass {
       }
       envG0Entries.push({ binding: OPAQUE_DEFERRED_VBAO_HALF_BINDING, resource: vbaoRes.view });
     }
-    if (reflections) {
-      const refl = frame.reflectionResolved!;
-      const paramsBuf = this.ensureParamsBuffer();
-      this.paramsFloats[0] = refl.maxAlpha;
-      this.paramsFloats[1] = refl.strength;
-      this.paramsFloats[2] = refl.workWidth;
-      this.paramsFloats[3] = refl.workHeight;
-      this.paramsUints[0] =
-        ((refl.allowCoat ? 1 : 0) |
-          refl.compositeDiagnosticBits |
-          ((refl.traceMode & 3) << 2) |
-          ((refl.secMapBank & 1) << 4) |
-          (Number(refl.secFiltered) << 5) |
-          (((refl.frameTag ?? 0) & 0xfff) << 16)) >>>
-        0;
-      this.paramsUints[1] = refl.rate;
-      this.paramsUints[2] = refl.workWidth;
-      this.paramsUints[3] = refl.workHeight;
-      this.device.queue.writeBuffer(paramsBuf, 0, this.paramsData);
-      envG0Entries.push(
-        { binding: 5, resource: createNativeTextureView(refl.radiance) },
-        { binding: 6, resource: { buffer: paramsBuf } },
-        { binding: 19, resource: frame.deferredGbuf.reflectionLobesView },
-        { binding:20,resource:{buffer:refl.statistics} },
-        {
-          binding: OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
-          resource: { buffer: refl.secondaryBase }
-        }
-      );
-    }
     // Pass 2G (V2-W2 W2-A, Scope 372): Half-Res GI Pre-Resolve (1/4 pixels, f16 SH-L1).
     let halfGiTargets: {
       readonly diffView: GPUTextureView;
@@ -4614,7 +4674,7 @@ export class OpaqueDeferredLightingPass {
       let receiver=frame.giReceiverCurrent;
       if(receiver===undefined&&this.dummyReceiverBuffers===null){
         const usage=GPUBufferUsage.STORAGE|GPUBufferUsage.UNIFORM;
-        this.dummyReceiverBuffers=[16,16,16,16,48,144,1024].map(size=>this.trackBuffer(this.device.createBuffer({label:"GI current-only neutral",size,usage}),size,"GI current-only neutral"));
+        this.dummyReceiverBuffers=[16,16,16,16,GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES,144,1024].map(size=>this.trackBuffer(this.device.createBuffer({label:"GI current-only neutral",size,usage}),size,"GI current-only neutral"));
       }
       const neutral=this.dummyReceiverBuffers;
       const cache=receiver?.cache;
@@ -4647,6 +4707,44 @@ export class OpaqueDeferredLightingPass {
       this.destroyHalfGiTargets();
     }
 
+    // The optical consumer runs between these two phases. No second local,
+    // AO or GI pass is permitted. Only the true late reflection product changes.
+    const complete=(resolved?:SssrResolvedProduct):OpaqueDeferredWaveSpillContext|null=>{
+    const reflections=frame.profile.reflections!=="off"&&resolved!==undefined;
+    const lateProfile:OpaqueDeferredLightingDescriptorProfile=reflections=== (envProfile.reflections!=="off")?envProfile:{...envProfile,reflections:reflections?frame.profile.reflections:"off"};
+    const actualEnvKey=envProfileKey(lateProfile);
+    const compiledEnv=this.getReadyEnvOrKickAsync(lateProfile,actualEnvKey);
+    if(compiledEnv===null)return null;
+    if (reflections) {
+      const refl = resolved!;
+      const paramsBuf = this.ensureParamsBuffer();
+      this.paramsFloats[0] = refl.maxAlpha;
+      this.paramsFloats[1] = refl.strength;
+      this.paramsFloats[2] = refl.workWidth;
+      this.paramsFloats[3] = refl.workHeight;
+      this.paramsUints[0] =
+        ((refl.allowCoat ? 1 : 0) |
+          refl.compositeDiagnosticBits |
+          ((refl.traceMode & 3) << 2) |
+          ((refl.secMapBank & 1) << 4) |
+          (Number(refl.secFiltered) << 5) |
+          (((refl.frameTag ?? 0) & 0xfff) << 16)) >>>
+        0;
+      this.paramsUints[1] = refl.rate;
+      this.paramsUints[2] = refl.workWidth;
+      this.paramsUints[3] = refl.workHeight;
+      this.device.queue.writeBuffer(paramsBuf, 0, this.paramsData);
+      envG0Entries.push(
+        { binding: 5, resource: createNativeTextureView(refl.radiance) },
+        { binding: 6, resource: { buffer: paramsBuf } },
+        { binding: 19, resource: frame.deferredGbuf.reflectionLobesView },
+        { binding:20,resource:{buffer:refl.statistics} },
+        {
+          binding: OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
+          resource: { buffer: refl.secondaryBase }
+        }
+      );
+    }
     const envG1Wanted = new Set<number>([4, 5, 6, 7, 15]);
     if (envProfile.physicalSun) {
       envG1Wanted.add(12);
@@ -4699,14 +4797,14 @@ export class OpaqueDeferredLightingPass {
     if (frame.command && (actualEnvKey !== this.committedEnvKey || this.committedEnvGiDemand !== frame.profile.globalIllumination)) {
       frame.command.observeSubmission({
         submitted: () => {
-          this.committedEnvProfile = envProfile;
+          this.committedEnvProfile = lateProfile;
           this.committedEnvKey = actualEnvKey;
           this.committedEnvGiDemand = frame.profile.globalIllumination;
           // An exact OFF sibling is a reachable hot-switch successor only after
           // this real deferred family has actually submitted. Cold prepare and
           // aborted/unused profiles must not schedule speculative variants.
           if (!this.destroyed && frame.profile.reflections !== "off") {
-            const off = { ...envProfile, reflections: "off" as const };
+            const off = { ...lateProfile, reflections: "off" as const };
             void this.prepareEnv(off, PipelineCompilationPriority.Normal).catch(() => undefined);
             if (frame.profile.globalIllumination) {
               void this.prepareEnv({ ...off, globalIllumination: !off.globalIllumination }, PipelineCompilationPriority.Normal).catch(() => undefined);
@@ -4737,6 +4835,12 @@ export class OpaqueDeferredLightingPass {
       opticalLocalWorld: ranLocalWorld && ranLocalPass,
       ...(waveEnv !== undefined ? { env: waveEnv } : {})
     };
+    };
+    // Same shared field, not a second screen-wide incident texture.
+    if(wantVisible)this.encodePrimaryDirectFeedback(encoder,frame,visibleMega,envProfile.physicalSun,effectiveSunShadows,clouds,frame.hasActiveLocalPassWork===false);
+    else this.releasePrimaryDirect();
+    if(deferFinal){deferFinal(complete,null);return null;}
+    return complete(frame.reflectionResolved);
   }
 
   /** Appends indirect Wave-Spill deferred lighting dispatches (`w >= 1`) into a single fused compute pass. */
@@ -4817,6 +4921,7 @@ export class OpaqueDeferredLightingPass {
     this.dummyDepthPyramidTexture = null;
     this.dummyDepthPyramidView = null;
     this.destroyHalfGiTargets(true);
+    this.releasePrimaryDirect(true);
     this.destroyGiGapStatsBuffer(true);
     this.releaseTracked(this.dummyGiOctTexture, true);
     this.dummyGiOctTexture = null;

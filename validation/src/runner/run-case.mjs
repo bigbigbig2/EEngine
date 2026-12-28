@@ -1,3 +1,6 @@
+import {requireScopedAuthorization} from "../../../tools/execution-authorization.mjs";
+import {fileURLToPath as authorizationFileURL} from "node:url";
+requireScopedAuthorization(authorizationFileURL(new URL("../../../",import.meta.url)));
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { createReadStream, existsSync } from "node:fs";

@@ -36,18 +36,34 @@ fn sparse_air_ratio(origin:vec3f,d:vec3f,distance:f32,prefix:f32,env:PhysicalEnv
  }
  return bad;
 }
-fn sparse_air_flight(origin:vec3f,d:vec3f,distance:f32,env:PhysicalEnvironmentParameters,trans:texture_2d<f32>,multi:texture_2d<f32>,s:sampler,seed:ptr<function,u32>)->SparseAirFlight{
+fn sparse_air_flight_at(origin:vec3f,d:vec3f,distance:f32,u:f32,env:PhysicalEnvironmentParameters,trans:texture_2d<f32>,multi:texture_2d<f32>,s:sampler,seed:ptr<function,u32>)->SparseAirFlight{
  let bad=SparseAirFlight(vec3f(0),vec3f(0),false);
  if env.aerial_disabled!=0u||env.diagnostic_mode!=0u||distance==0.0{return SparseAirFlight(vec3f(0),vec3f(1),true);}
  if !(distance>0.0&&distance<=FOG_EVENT_INFINITY){return bad;}
- // Independent uniform location estimates integral j_air(t) T_air(0,t) dt.
- // Conditional finite flight itself is chosen by gas extinction, so its
- // probability supplies T_gas(t). No double aggregate attenuation.
- let u=fog_sparse_rand(seed)*distance;
+ if !(u>=0.0&&u<=distance){return bad;}
  let q=sparse_air_ratio(origin,d,distance,u,env,seed);if !q.valid{return bad;}
  let field=atmosphere_world_segment_field(origin+d*u,d,env,trans,multi,s);
  let value=field.source*distance*q.prefix;
  if !field.valid||!all(value>=vec3f(0))||!all(value<=vec3f(FOG_EVENT_INFINITY)){return bad;}
  return SparseAirFlight(value,q.total,true);
 }
+fn sparse_air_flight(origin:vec3f,d:vec3f,distance:f32,env:PhysicalEnvironmentParameters,trans:texture_2d<f32>,multi:texture_2d<f32>,s:sampler,seed:ptr<function,u32>)->SparseAirFlight{
+ if env.aerial_disabled!=0u||env.diagnostic_mode!=0u||distance==0.0{return SparseAirFlight(vec3f(0),vec3f(1),true);}
+ if !(distance>0.0&&distance<=FOG_EVENT_INFINITY){return SparseAirFlight(vec3f(0),vec3f(0),false);}
+ let u=fog_sparse_rand(seed)*distance;
+ return sparse_air_flight_at(origin,d,distance,u,env,trans,multi,s,seed);
+}
+// For a finite flight under the RGB mixture proposal, the chance that U is
+// reached is mean(T_gas(U)). Correct the Air source at THAT independent U;
+// the endpoint transmittance is multiplied separately by the flight consumer.
+fn sparse_air_flight_rgb_mix(origin:vec3f,d:vec3f,distance:f32,f:FogParameters,env:PhysicalEnvironmentParameters,trans:texture_2d<f32>,multi:texture_2d<f32>,s:sampler,seed:ptr<function,u32>)->SparseAirFlight{
+ if env.aerial_disabled!=0u||env.diagnostic_mode!=0u||distance==0.0{return SparseAirFlight(vec3f(0),vec3f(1),true);}
+ if !(distance>0.0&&distance<=FOG_EVENT_INFINITY){return SparseAirFlight(vec3f(0),vec3f(0),false);}
+ let u=fog_sparse_rand(seed)*distance;
+ let q=sparse_air_flight_at(origin,d,distance,u,env,trans,multi,s,seed);
+ let ratio=fog_sparse_rgb_mix_ratio(origin,d,u,false,false,f);
+ let source=q.source*ratio.rgb;
+ return SparseAirFlight(source,q.transmittance,q.valid&&ratio.w==1.0&&all(source>=vec3f(0))&&all(source<=vec3f(FOG_EVENT_INFINITY)));
+}
+
 `;

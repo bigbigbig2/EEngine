@@ -99,6 +99,8 @@ export class FrameCoordinator {
   get hasPendingTransactions(): boolean {
     return this.pendingTransactions.length > 0;
   }
+  /** Actual GpuScene-changing trailers only. Capacity/fence-only work cannot invalidate a frozen instance source. */
+  get hasPendingSceneTransactions():boolean{return this.pendingTransactions.some(entry=>entry.mutatesScene);}
   /** True after a scene-mutating trailer deferred for a frame that already patched GpuScene.
    * Renderer holds same-frame field patches for one tick so continuous motion never starves publication. */
   get hasDeferredSceneTransaction(): boolean {

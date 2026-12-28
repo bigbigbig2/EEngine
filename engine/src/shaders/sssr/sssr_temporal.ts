@@ -179,9 +179,11 @@ fn refl_instance_prev_delta(ordinal: u32, world_pos: vec3f) -> vec3f {
   return prev_p - world_pos;
 }
 
+fn refl_source_is_display(source:u32)->bool{return (source&0x80000000u)!=0u&&((source&0x03000000u)==0x02000000u||(source&0x03000000u)==0x03000000u);}
+fn refl_source_is_provisional(source:u32)->bool{return refl_source_is_display(source)||source==0x00ffffffu||source==0x00fffffeu||source==0x00fffffdu;}
 fn refl_temporal_same_source(current:u32,previous:u32)->bool{
-  if(current==0u||current!=previous){return false;}
-  if((current>>24u)==2u){
+  if(current==0u||current!=previous||(refl_source_is_provisional(current)&&!refl_source_is_display(current))){return false;}
+  if(((current>>24u)&3u)==2u){
     let id=(current&0xffffffu)+1u;
     return all(temporal_identity_expand(id,seed_view.rev_control.x,seed_view.rev_control.z)==temporal_identity_expand(id,seed_view.rev_control.y,seed_view.rev_control.z));
   }
@@ -209,7 +211,8 @@ fn eval_history_tap(
     return c;
   }
   let pm=history_stats[refl_primary_history_meta_word(vec2u(pixel),frame.work.xy,arrayLength(&history_stats))];
-  if (!refl_primary_meta_valid(pm)||refl_primary_meta_lobe(pm)!=curr_lobe||!refl_temporal_same_source(curr_source,refl_primary_meta_source(pm))) {return c;}
+  // Aggregate metadata stores an observation count, never a hit-source ID.
+  if ((pm&0x40000000u)!=0u||!refl_primary_meta_valid(pm)||refl_primary_meta_lobe(pm)!=curr_lobe||!refl_temporal_same_source(curr_source,refl_primary_meta_source(pm))) {return c;}
   let prev_full_px = vec2i(refl_work_to_full_pixel(vec2u(pixel), refl_primary_meta_sub(pm)));
   let prev_id = textureLoad(previous_identity, prev_full_px, 0).x;
   if (prev_id != curr_id) {
@@ -385,6 +388,8 @@ fn main(
   var result = vec3f(0.0);
   var result_valid = false;
   var curr_source=0u;
+  var aggregateOwnCount=0u;
+  var aggregateMode=false;
   var out_variance = 0.0;
   var out_count = 0.0;
   var out_m1 = 0.0;
@@ -435,7 +440,7 @@ fn main(
     let actual_candidate=refl_primary_candidate_meta(trace_xy);
     let has_own_sample = is_traced && (raw_entry.x != REFL_RADIANCE_INVALID) && (actual_candidate&1u)!=0u && ((actual_candidate>>1u)&1u)==surf.lobe;
     curr_source=select(0u,refl_primary_trace_source_read(trace_xy),has_own_sample);
-    own_traced = has_own_sample;
+    own_traced = has_own_sample&&curr_source!=0x00fffffdu;
     var own_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(raw_entry.x), has_own_sample);
     var ray_dist = select(-1.0, refl_aux_hit_dist(raw_entry.y), has_own_sample);
     var hit_ordinal = select(0xffffffu, refl_aux_ordinal(raw_entry.y), has_own_sample);
@@ -448,6 +453,7 @@ fn main(
     var fill_w = 0.0;
     var fill_source=0u;
     var fill_source_mixed=false;
+    var fill_provisional=false;var fill_legacy=false;var fill_stratum=false;
     var best_fill_w = 0.0;
     var best_fill_aux = 0u;
     var nbr_dyn_hit = false;
@@ -534,6 +540,7 @@ fn main(
           let dist_w = 1.0 / (1.0 + dot(dpx, dpx));
           let nd4 = n_dot * n_dot * n_dot * n_dot;
           let gw = dist_w * nd4 / (1.0 + rel_z * 20.0);
+          fill_provisional=fill_provisional||refl_source_is_provisional(n_source);fill_legacy=fill_legacy||n_source==0x00fffffeu;fill_stratum=fill_stratum||n_source==0x00fffffdu;
           if (fill_w==0.0) {fill_source=n_source;} else if (n_source!=fill_source) {fill_source_mixed=true;}
           fill_rgb += n_col * gw;
           fill_w += gw;
@@ -550,6 +557,9 @@ fn main(
     if (!has_own_sample && fill_w > 1e-5) {
       cur_rgb = fill_rgb / fill_w;
       curr_source=select(fill_source,0u,fill_source_mixed);
+      // Only a unanimous actual source may preserve display identity on a
+      // spatial fill. Mixed/legacy/stratum remain unidentified provisional.
+      if fill_provisional&&(!refl_source_is_display(fill_source)||fill_source_mixed){curr_source=select(select(0x00ffffffu,0x00fffffdu,fill_stratum),0x00fffffeu,fill_legacy);}
       ray_dist = refl_aux_hit_dist(best_fill_aux);
       hit_ordinal = refl_aux_ordinal(best_fill_aux);
       has_any_sample = true;
@@ -633,7 +643,8 @@ fn main(
       let v_surf_px = length(reproj_unjit * vec2f(frame.work.xy));
       let v_eff_px = max(v_virt_px, v_surf_px);
 
-      if (frame.state.z != 0u && !disoccluded) {
+      let displayHistory=refl_source_is_display(curr_source)&&curr_alpha>=0.04;
+      if (frame.state.z != 0u && !disoccluded && (!refl_source_is_provisional(curr_source)||displayHistory)) {
         let curr_full = temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z);
         let expected_depth = reproj.expected_depth;
         let surface_uv = uv - reproj_unjit;
@@ -648,7 +659,9 @@ fn main(
           surface_history.statistics.y >= 4.0;
         let revert_m4_mov = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-primary-motion"]}u) != 0u;
         let virt_thresh = select(0.25, 0.05, !revert_m4_mov && curr_alpha < 0.0225);
-        if (!skip_virt_probe && has_valid_virt && curr_alpha <= 0.18 &&
+        // Coarse/current incident is an approximation of a complete rough
+        // observation, not a precise endpoint. Surface reprojection only.
+        if (!displayHistory && !skip_virt_probe && has_valid_virt && curr_alpha <= 0.18 &&
             any(abs(hit_uv_unjit - surface_uv) * vec2f(frame.work.xy) > vec2f(virt_thresh))) {
           hit_history = candidate(hit_uv_unjit, curr_id, curr_full, curr_alpha, expected_depth, grazing, v_eff_px, true,curr_lobe,curr_source);
         }
@@ -770,6 +783,13 @@ fn main(
              history_weight=0.0;
              count=1.0;
           }
+          // A same-source approximate display may accumulate a short,
+          // current-conditioned history to reduce stochastic variance.
+          // Never use the exact/independent estimator's long or 100% reuse.
+          if displayHistory{
+            history_weight=min(history_weight,0.75)*no_disocc_jump;
+            count=min(count,4.0);
+          }
           result=select(mix(cur_rgb,selected.color,history_weight),selected.color,history_weight>=0.999);
           keep_exact_hist = history_weight >= 0.999;
           let prev_m1 = selected.statistics.z;
@@ -841,6 +861,43 @@ fn main(
       );
     }
 
+    // Only the actual globally unchanged source distribution and exact
+    // stationary receiver may aggregate different stochastic hit endpoints.
+    // Use a separate metadata tag: aggregate history can NEVER masquerade
+    // as a single endpoint's virtual-motion correspondence on a changed frame.
+    if (frame.work.z&16384u)!=0u&&!refl_source_is_provisional(curr_source){
+      aggregateMode=true;
+      let p=vec2i(work_xy);let prevZ=textureLoad(previous_depth,vec2i(full_pixel),0);
+      var oldCount=0u;var oldRgb=vec3f(0.0);
+      if (frame.work.z&32768u)!=0u&&curr_id!=0u&&prevZ==surf.z&&
+         textureLoad(previous_identity,vec2i(full_pixel),0).x==curr_id&&
+         all(temporal_identity_expand(curr_id,seed_view.rev_control.x,seed_view.rev_control.z)==temporal_identity_expand(curr_id,seed_view.rev_control.y,seed_view.rev_control.z)){
+        let pm=history_stats[refl_primary_history_meta_word(work_xy,frame.work.xy,arrayLength(&history_stats))];
+        let prevPacked=textureLoad(history_signal,p,0).x;
+        if (pm&0x40000000u)!=0u&&refl_primary_meta_valid(pm)&&refl_primary_meta_lobe(pm)==curr_lobe&&prevPacked!=REFL_RADIANCE_INVALID{
+          oldCount=pm&0x00ffffffu;
+          oldRgb=deferred_unpack_rgb9e5(prevPacked)*(exp_cur/max(previous_exposure[0],1e-20));
+        }
+      }
+      if has_own_sample&&curr_source!=0u{
+        aggregateOwnCount=min(oldCount+1u,256u);
+        result=select(own_rgb,oldRgb+(own_rgb-oldRgb)/f32(aggregateOwnCount),oldCount>0u);
+        result_valid=true;keep_exact_hist=false;accepted=oldCount>0u;
+      }else if !is_traced&&oldCount>0u{
+        aggregateOwnCount=oldCount;result=oldRgb;result_valid=true;keep_exact_hist=true;accepted=true;
+      }else{
+        // No estimate yet: the untraced legacy spatial fill is only a
+        // provisional display value, not a fresh independent observation.
+        aggregateOwnCount=0u;
+        if is_traced{result_valid=false;}
+      }
+      if aggregateOwnCount>0u{out_count=f32(aggregateOwnCount);if (frame.work.z&32768u)!=0u{out_vmotion=vec4f(0.0);}}
+    }
+
+    // Current provisional RGB may be displayed/spatially reconstructed but
+    // never becomes exact endpoint history or a virtual-motion proof.
+    if refl_source_is_provisional(curr_source){out_vmotion=vec4f(0.0,0.0,0.0,1.0);}
+
     if (frame.state.w != 0u) {
       let w_idx = sssr_work_index(work_xy);
       if (w_idx < arrayLength(&debug_values)) {
@@ -867,7 +924,8 @@ fn main(
     );
     let meta_word=refl_primary_history_meta_word(work_xy,frame.work.xy,arrayLength(&out_stats));
     if(meta_word<arrayLength(&out_stats)){
-      out_stats[meta_word]=refl_primary_meta_pack(curr_source,select(0u,refl_aux_sub(raw_entry.y),rate_u>=2u),surf.lobe,result_valid);
+      out_stats[meta_word]=select(refl_primary_meta_pack(curr_source,select(0u,refl_aux_sub(raw_entry.y),rate_u>=2u),surf.lobe,result_valid),
+        refl_primary_meta_pack(aggregateOwnCount,0u,surf.lobe,result_valid)|0x40000000u,aggregateMode);
     }
     textureStore(out_radiance, vec2i(work_xy), vec4u(out_packed, 0u, 0u, 0u));
     // Publish every lane's stat16 into LDS (tagging bit 16 when freshly traced) so half-res 2x2 quad stats always read the traced lane!
@@ -917,7 +975,7 @@ fn main(
         let cz = textureLoad(final_depth, vec2i(cur_fpx), 0);
         let cid = textureLoad(work_identity, vec2i(cur_fpx), 0).x;
         let rep = temporal_reproject_pixel(cur_fpx, cz, cid);
-        if (rep.valid && cur_src!=0u && refl_secondary_meta_age(cur_meta)>0u) {
+        if (rep.valid && cur_src!=0u && !refl_source_is_provisional(cur_src) && refl_secondary_meta_age(cur_meta)>0u) {
           let sec_jit_delta = vec2f(-0.5 * frame.projection[2].x, 0.5 * frame.projection[2].y) -
             vec2f(-0.5 * seed_view.previous_projection[2].x, 0.5 * seed_view.previous_projection[2].y);
           let revert_m4_sec_mov = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-secondary-motion"]}u) != 0u;

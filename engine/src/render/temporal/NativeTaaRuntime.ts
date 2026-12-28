@@ -920,6 +920,10 @@ fn prepare_temporal_pixel(
     let vm_dim = textureDimensions(reflection_virtual_motion);
     let vm_px = clamp(vec2i(uv * vec2f(vm_dim)), vec2i(0), vec2i(vm_dim) - vec2i(1));
     let vm = textureLoad(reflection_virtual_motion, vm_px, 0);
+    // A reconstructed glass distribution is already scene-linear temporal
+    // output. It has no single virtual endpoint; do not average that aggregate
+    // a second time against unrelated final-HDR history.
+    if(vm.z==-1.0&&vm.w==1.0){hard_invalid=true;reactive=1.0;}
     let vm_w_dom = clamp(vm.z, 0.0, 1.0);
     let vm_opt_react = clamp(vm.w, 0.0, 1.0);
     // Allow high optical reactivity (moving curved crystal lenses / TIR >= 0.85) to flush non-rigid optical history.

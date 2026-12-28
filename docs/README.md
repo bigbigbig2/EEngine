@@ -26,6 +26,7 @@ verifies:
 ## 机器计划与证据
 
 - [计划](core-reset/plan.json)、[未决问题](core-reset/issues.json)、[历史证据索引](core-reset/prior-evidence.json)；`npm run core:check` / `core:status` / `core:plan` 只核/列明确范围，不启动构建或 GPU。
+- 当前唯一施工细则：[Transport × Execution/Temporal 联合生产迁移](core-reset/transport-replan-v2.md)。[v1.3 设计书](EEngine_Core_Architecture_Redesign_v1.3_zh-CN.md) 保留产品、物理和设计依据；施工次序/切换纪律以当前细则为准，不再并行执行旧 W/Slice/CMU 清单。 原上一轮 [MASTER](history/core-reset-2026-12-28/MASTER-before-joint.md) 与 [Transport v2 原文](history/core-reset-2026-12-28/transport-before-joint.md) 已按 `state: history` 归档，不参与施工。
 - 实测原件在 `.local/validation`，借助现有生产诊断工具归档，机器索引注明源身份、范围、原始结果；旧数据不自动通过新产品。旧性能页仅查原件，不能授予当前阈值或准出。
 - [历史冻结文档](history/core-reset-2026-12-25/README.md) 保留旧 Runbook、架构书、进度和验证合同，所有原 R 标号仅用于追溯；不再拆成施工任务。
 
