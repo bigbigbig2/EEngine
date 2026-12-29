@@ -376,6 +376,15 @@ const entries = [
     description:"Actual hybrid direct demand bitset, independent fixed-phase histories and bitwise old/full versus skip local product."
   }),
   Object.freeze({
+    name: "transport-direct-partition",
+    file: "engine/tests/oracle/transport-direct-partition-gpu.mjs",
+    entry: "runTransportDirectPartitionGpuOracle",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description:"Actual ordinary, VSM-mapped and exact-shadow source partition without duplicate energy or lost modes."
+  }),
+  Object.freeze({
     name: "transport-direct-estimator",
     file: "engine/tests/oracle/transport-direct-estimator-gpu.mjs",
     entry: "runTransportDirectEstimatorGpuOracle",
