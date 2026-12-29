@@ -1,3 +1,4 @@
+import {GI_WORLD_CARD_RESIDUAL_WORDS} from "./gi_world_card_radiance.js";
 import {NATIVE_F90_SOURCE_POINT,NATIVE_F90_SOURCE_FOOTPRINT,NATIVE_F90_SOURCE_TEXTURE_POINT,NATIVE_INDEPENDENT_SOURCE_POINT,NATIVE_INDEPENDENT_SOURCE_FOOTPRINT,NATIVE_INDEPENDENT_SOURCE_TEXTURE_POINT,NATIVE_DIRECTIONAL_SOURCE_POINT,NATIVE_DIRECTIONAL_SOURCE_TEXTURE_POINT,NATIVE_DIRECTIONAL_SOURCE_FOOTPRINT} from "../../gpu/GpuNativeMaterialPublication.js";
 import {GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl,GI_COMPACT_FACT_ARENA_MAGIC} from "./gi_scene_query.js";
 import {GI_SECONDARY_MATERIAL_WGSL,giCompactMaterialArenaWgsl} from "./gi_scene_material.js";
@@ -58,7 +59,13 @@ fn source_unsupported_boundary(){
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id:vec3u){
- let i=cfg[1].x+id.x;if id.x>=cfg[1].y||i>=min(cfg[0].x,counts[0])||i>=arrayLength(&original)||i>=arrayLength(&hits){return;}
+ let k=cfg[1].x+id.x;if id.x>=cfg[1].y{return;}
+ var i=k;
+ if (cfg[0].w&256u)!=0u{
+   let at=4u+${GI_WORLD_CARD_RESIDUAL_WORDS}u*k;
+   if k>=counts[3]||at+4u>=arrayLength(&counts){return;}i=counts[at];
+ }else if i>=counts[0]{return;}
+ if i>=cfg[0].x||i>=arrayLength(&original)||i>=arrayLength(&hits){return;}
  let ray=original[i];
  if cfg[0].z==0u&&(ray.owner&3u)!=0u{return;} // world sun/local visibility must never become a shading ray
  // Current ordinary broad field is an approximate transport product, not an exact request.
@@ -101,7 +108,8 @@ export const GI_F90_RANGE_ARGS_WGSL=/* wgsl */`
 @group(0) @binding(1) var<uniform> cfg:array<vec4u,2>;
 @group(0) @binding(2) var<storage,read_write> groups:array<u32>;
 @compute @workgroup_size(1) fn main(){
- let upper=min(cfg[0].x,counts[0]);
+ var actualCount=counts[0];if (cfg[0].w&256u)!=0u{actualCount=counts[3];}
+ let upper=min(cfg[0].x,actualCount);
  let count=min(cfg[1].y,upper-min(upper,cfg[1].x));
  groups[0]=(count+63u)/64u;groups[1]=1u;groups[2]=1u;groups[3]=count;
 }

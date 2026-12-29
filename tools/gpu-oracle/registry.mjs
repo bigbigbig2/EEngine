@@ -103,6 +103,14 @@ const entries = [
     timeoutMs:120000
   }),
   Object.freeze({
+    name:"precision-frontier-current",
+    file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
+    entry:"runPrecisionFrontierGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:65000,
+    description:"Actual compact precision frontier and original source fact prefill; untouched omitted original lane and bounded current range."
+  }),
+  Object.freeze({
     name:"current-field-front-end",
     file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
     entry:"runCurrentPlaneOwner",

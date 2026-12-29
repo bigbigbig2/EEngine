@@ -27,6 +27,8 @@ export interface GiSourceExactDomain {
  readonly hasOpticalBoundary?:boolean;
  readonly cardScreen?:Readonly<{dirs:GPUBuffer;probes:GPUBuffer;spp:number;octSize:number}>;
  readonly cardWorld?:Readonly<{receiverSlots:GPUBuffer}>;
+ /** Existing compact precision frontier; the original lane remains canonical. */
+ readonly precision?:GPUBuffer;
  readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly primaryFacts?:GPUBuffer;readonly primaryRays?:GPUBuffer;readonly counts:GPUBuffer;readonly dispatch:GPUBuffer;readonly capacity:number;
 }
 export type GiSourceExactContext=Omit<SecondaryTransportInput,"primaryRays"|"primaryHits"|"primaryExactMaterials"|"primaryLegacyStatus"|"primaryOrigins"|"primaryArgs"|"count"> & {
@@ -265,7 +267,7 @@ export class GiSourceExactFallback {
    const currentProfileContext=usesSceneField?context:{...context,lightingField:null};
    const receiptFlags=Number(capture)|(Number(qualification)<<1)|(batch?4:0)|(usesSceneField?16:0)|(detail?32:0)|Number((context.lights.source?.elements.length??0)>0)*64|Number(context.directEnvironment??(context.physical!==null))*128;
    const cfgFor=(d:GiSourceExactDomain)=>batch&&d.domain==="screen"?own.cfgScreen:own.cfg;
-   for(const d of domains){const cfg=command.allocateStagingSlice(new Uint32Array([d.capacity,capacity,Number(d.domain==="screen"),receiptFlags,range?.base??0,range?.count??d.capacity,Number(prefilled&&d.primaryFacts!==undefined&&d.primaryRays!==undefined),d.cardScreen?d.cardScreen.spp|(d.cardScreen.octSize<<8):0]),4,65536);command.copyBufferToBuffer(cfg.buffer,cfg.offset,cfgFor(d),0,32);}
+   for(const d of domains){const cfg=command.allocateStagingSlice(new Uint32Array([d.capacity,capacity,Number(d.domain==="screen"),receiptFlags|(d.precision?256:0),range?.base??0,range?.count??d.capacity,Number(prefilled&&d.primaryFacts!==undefined&&d.primaryRays!==undefined),d.cardScreen?d.cardScreen.spp|(d.cardScreen.octSize<<8):0]),4,65536);command.copyBufferToBuffer(cfg.buffer,cfg.offset,cfgFor(d),0,32);}
    command.clearBuffer(own.counters);
    // Same current medium bounds publication as the exact remainder. The
    // current card may not certify its own hidden dielectric origin.
@@ -276,19 +278,20 @@ export class GiSourceExactFallback {
    const b=(binding:number,buffer:GPUBuffer,size?:number)=>({binding,resource:{buffer,...(size!==undefined?{size}:{})}});
    const mark=command.beginComputePass({label:"GI exact fractional actual source demand"},400);
    for(const [domainIndex,d] of domains.entries()){
-     if(range){mark.setPipeline(p.rangeArgs);mark.setBindGroup(0,group(p.rangeArgs,[b(0,d.counts),b(1,cfgFor(d)),b(2,own.rangeArgs)]));mark.dispatchWorkgroups(1);}
+     const frontier=d.precision??d.counts;const dispatch=d.precision??d.dispatch;
+     if(range){mark.setPipeline(p.rangeArgs);mark.setBindGroup(0,group(p.rangeArgs,[b(0,frontier),b(1,cfgFor(d)),b(2,own.rangeArgs)]));mark.dispatchWorkgroups(1);}
      const card=cardRoutes[domainIndex]?.pipe;
      if(card&&cardField&&cardBounds&&d.primaryFacts&&d.primaryRays){
        mark.setPipeline(card);
-       mark.setBindGroup(0,group(card,[b(0,d.rays),b(1,d.hits),b(2,d.counts),b(3,d.primaryFacts),b(4,d.primaryRays),b(5,cardField.geometry),b(6,cardBounds.buffer,cardBounds.size),b(7,own.counters),b(8,cfgFor(d)),...(d.cardScreen?[b(9,d.cardScreen.dirs),b(10,d.cardScreen.probes)]:[b(9,d.cardWorld!.receiverSlots)])]));
+       mark.setBindGroup(0,group(card,[b(0,d.rays),b(1,d.hits),b(2,frontier),b(3,d.primaryFacts),b(4,d.primaryRays),b(5,cardField.geometry),b(6,cardBounds.buffer,cardBounds.size),b(7,own.counters),b(8,cfgFor(d)),...(d.cardScreen?[b(9,d.cardScreen.dirs),b(10,d.cardScreen.probes)]:[b(9,d.cardWorld!.receiverSlots)])]));
        if(context.physical){const v=context.physical;mark.setBindGroup(1,device.createBindGroup({layout:card.getBindGroupLayout(1),entries:[
         {binding:0,resource:{buffer:v.parameters}},{binding:1,resource:v.luts.views.transmittance},{binding:2,resource:v.luts.views.irradiance},{binding:3,resource:v.luts.views.multiScattering},{binding:4,resource:v.luts.sampler},{binding:5,resource:{buffer:context.fog?.parametersBuffer??own.clearFog}}
        ]}));}
-       mark.dispatchWorkgroupsIndirect(range?own.rangeArgs:d.dispatch,0);
+       mark.dispatchWorkgroupsIndirect(range?own.rangeArgs:dispatch,0);
      }
      const markPipe=prefilled?p.prefill:p.compact;mark.setPipeline(markPipe);
-     mark.setBindGroup(0,group(markPipe,[b(0,d.rays),b(1,d.hits),b(2,d.counts),b(3,context.worldQuery.shadowOpticsBuffer),b(4,own.counters),b(5,own.map),b(6,rays),b(7,cfgFor(d)),b(8,scratch?.primaryOrigins??own.originsDummy),...(prefilled?[b(9,d.primaryFacts??own.originsDummy),b(10,scratch!.hits),b(11,d.primaryRays??own.sourceRayDummy)]:[])]));
-     mark.dispatchWorkgroupsIndirect(range?own.rangeArgs:d.dispatch,0);
+     mark.setBindGroup(0,group(markPipe,[b(0,d.rays),b(1,d.hits),b(2,frontier),b(3,context.worldQuery.shadowOpticsBuffer),b(4,own.counters),b(5,own.map),b(6,rays),b(7,cfgFor(d)),b(8,scratch?.primaryOrigins??own.originsDummy),...(prefilled?[b(9,d.primaryFacts??own.originsDummy),b(10,scratch!.hits),b(11,d.primaryRays??own.sourceRayDummy)]:[])]));
+     mark.dispatchWorkgroupsIndirect(range?own.rangeArgs:dispatch,0);
    }
    mark.end();
    // Mark actual fractional demand even while its full physical profile is

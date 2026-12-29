@@ -8,7 +8,7 @@ import {GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES} from "../../.test-dist/shaders/gi/
 import {GI_WEATHER_ROOF_REQUEST_WGSL,GI_WEATHER_ROOF_SCATTER_WGSL} from "../../.test-dist/shaders/gi/gi_weather_roof_query.js";
 import {PRECIPITATION_OCCLUSION_PACKED_WORDS} from "../../.test-dist/shaders/atmosphere/precipitation.js";
 import {giSurfaceCacheSplitRaygenWgsl,giSurfaceCacheSplitShadeWgsl,GI_SC_SPLIT_MAX_RAYS,GI_SC_SPLIT_DIRECT_ROUTE_TAIL_WORDS,GI_SC_SPLIT_CELL_DIRECT_BYTES,GI_SC_SPLIT_COUNTER_WORDS} from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
-import {giF90CompactWgsl,giF90PrimaryProofWgsl,giF90ApplyWgsl,GI_F90_PENDING_TAG} from "../../.test-dist/shaders/gi/gi_source_exact_fallback.js";
+import {giF90CompactWgsl,giF90PrimaryProofWgsl,giF90ApplyWgsl,GI_F90_PENDING_TAG,GI_F90_RANGE_ARGS_WGSL} from "../../.test-dist/shaders/gi/gi_source_exact_fallback.js";
 import {GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG} from "../../.test-dist/shaders/gi/gi_source_exact_tags.js";
 import {prepareGiSourcePrimaryPipelines} from "../../.test-dist/render/gi/GiSourcePrimary.js";
 import assert from 'node:assert/strict';
@@ -928,13 +928,14 @@ async function runCurrentRayDemandFeedback(device){
 
 /** Actual screen medium profile and actual same-source exact-tail mark.
  * Different source address must not get an exact certificate. */
-async function runPhysicalScreenResidual(device){
+export async function runPrecisionFrontierGpu(device){return runPhysicalScreenResidual(device,true);}
+async function runPhysicalScreenResidual(device,routed=false){
  const currentField='@group(0) @binding(6) var<storage,read> gi_screen_current_field:array<u32>;\n'+giCurrentLightingFieldWgsl("gi_screen_current_field");
  const code=giScreenProbeWorldTraceCwbvh8Wgsl(null,false,false,true,currentField,true);
  const module=device.createShaderModule({label:"Actual canonical physical screen medium",code});const info=await module.getCompilationInfo();assert.equal(info.messages.filter(x=>x.type==='error').length,0,info.messages.map(x=>x.message).join('\n'));
  await device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"gi_screen_probe_world_trace_cwbvh8"}});
  const until=performance.now()+30000;let prod;while(!(prod=prepareGiSourcePrimaryPipelines(device,"screen",true,true))){await new Promise(r=>setTimeout(r,10));assert.ok(performance.now()<until,"actual production physical screen medium pipeline unavailable");}assert.equal(prod.deferredScreenMedium,false);
- const all=[],n=2,U=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
+ const all=[],n=routed?3:2,markCount=2,U=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
  const make=(data,usage=U)=>{const b=device.createBuffer({size:typeof data==='number'?data:data.byteLength,usage});all.push(b);if(typeof data!=='number')device.queue.writeBuffer(b,0,data);return b;};
  const b=(binding,buffer)=>({binding,resource:{buffer}}),g0=(p,entries)=>device.createBindGroup({layout:p.getBindGroupLayout(0),entries});
  const r=new Float32Array(n*8),ray=new Float32Array(n*12),ru=new Uint32Array(ray.buffer),hit=new Uint32Array(n*8),hf=new Float32Array(hit.buffer),layout=giCompactFactArenaLayout(n,device.limits.minStorageBufferOffsetAlignment),f=new Uint32Array(layout.bytes/4),ff=new Float32Array(f.buffer),mLayout=giCompactMaterialArenaLayout(n,0),m=new Uint32Array(mLayout.bytes/4),mf=new Float32Array(m.buffer);
@@ -945,14 +946,24 @@ async function runPhysicalScreenResidual(device){
   f.set([1,0,2,F.Active,3,4,i===0?104:105,5],20*i);ff.set([1,.25,.25,1],20*i+8);f[20*i+17]=0x80000000;
   mf.set([.5,.4,.3,0,0,0,0,0,0,0,1,.8,0,0,1,0,0,0,0,1,1,1,1,1],i*24);
  }
- const rb=make(r),hr=make(hit),cnt=make(Uint32Array.of(n,0,0,0)),optic=make(new Uint32Array(36)),receipt=make(144),map=make(n*16),rays=make(n*48),origins=make(n*16),src=make(f),out=make(dst),sr=make(ray),mat=make(m),cfg=make(Uint32Array.of(n,n,1,1,0,n,1,0),GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST),args=make(Uint32Array.of(1,1,1,n),GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+ const rb=make(r),hr=make(hit),cnt=make(routed?Uint32Array.of(1,1,1,markCount,1,0xffffffff,0,0,0xffffffff,0,0xffffffff,0,0,0xffffffff):Uint32Array.of(n,0,0,0),U|GPUBufferUsage.INDIRECT),optic=make(new Uint32Array(36)),receipt=make(144),map=make(n*16),rays=make(n*48),origins=make(n*16),src=make(f),out=make(dst),sr=make(ray),mat=make(m),cfg=make(Uint32Array.of(n,n,1,1|(routed?256:0),0,n,1,0),GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST),args=make(Uint32Array.of(1,1,1,markCount),GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
  const mark=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code:giF90CompactWgsl(true)}),entryPoint:"main"}});
  const proof=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code:giF90PrimaryProofWgsl(true)}),entryPoint:"main"}});
- const cmd=device.createCommandEncoder();let pass=cmd.beginComputePass();pass.setPipeline(mark);pass.setBindGroup(0,g0(mark,[b(0,rb),b(1,hr),b(2,cnt),b(3,optic),b(4,receipt),b(5,map),b(6,rays),b(7,cfg),b(8,origins),b(9,src),b(10,out),b(11,sr)]));pass.dispatchWorkgroups(1);pass.end();
+ const cmd=device.createCommandEncoder();let pass=cmd.beginComputePass();pass.setPipeline(mark);pass.setBindGroup(0,g0(mark,[b(0,rb),b(1,hr),b(2,cnt),b(3,optic),b(4,receipt),b(5,map),b(6,rays),b(7,cfg),b(8,origins),b(9,src),b(10,out),b(11,sr)]));if(routed)pass.dispatchWorkgroupsIndirect(cnt,0);else pass.dispatchWorkgroups(1);pass.end();
  pass=cmd.beginComputePass();pass.setPipeline(proof);pass.setBindGroup(0,g0(proof,[b(0,map),b(1,hr),b(2,out),b(3,mat),b(4,args),{binding:5,resource:{buffer:cfg,size:16}},b(6,receipt)]));pass.dispatchWorkgroups(1);pass.end();
  const copy=x=>{const read=make(x.size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);cmd.copyBufferToBuffer(x,0,read,0,x.size);return read;};const reads=[copy(map),copy(receipt),copy(hr)];device.queue.submit([cmd.finish()]);await Promise.all(reads.map(x=>x.mapAsync(GPUMapMode.READ)));
  const row=new Uint32Array(reads[0].getMappedRange()),c=new Uint32Array(reads[1].getMappedRange()),hh=new Uint32Array(reads[2].getMappedRange());assert.equal(c[0],2);assert.equal(c[1],2);assert.equal(c[34],1);assert.equal(c[35],1);assert.equal(hh[7],GI_F90_PENDING_TAG);assert.equal(hh[15],GI_F90_PENDING_TAG);
- for(let i=0;i<n;i++)assert.equal(Boolean(row[i*4+1]&0x80000000),row[i*4]===0);
+ for(let i=0;i<markCount;i++)assert.equal(Boolean(row[i*4+1]&0x80000000),row[i*4]===0);
+ if(routed){
+   assert.deepEqual([row[0],row[4]].sort((a,b)=>a-b),[0,1]);
+   assert.equal(hh[23],GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG,"non-frontier original ray unchanged");
+   for(const x of reads)x.unmap();
+   // An independently bounded range uses the same current compact order.
+   device.queue.writeBuffer(cfg,0,Uint32Array.of(n,n,1,257,1,1,1,0));
+   const rp=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code:GI_F90_RANGE_ARGS_WGSL}),entryPoint:"main"}}),range=make(16),check=make(16,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);
+   const mc=device.createCommandEncoder(),mp=mc.beginComputePass();mp.setPipeline(rp);mp.setBindGroup(0,g0(rp,[b(0,cnt),b(1,cfg),b(2,range)]));mp.dispatchWorkgroups(1);mp.end();mc.copyBufferToBuffer(range,0,check,0,16);device.queue.submit([mc.finish()]);await check.mapAsync(GPUMapMode.READ);assert.deepEqual([...new Uint32Array(check.getMappedRange())],[1,1,1,1]);check.unmap();
+   for(const x of all)x.destroy();return {actualOriginalLanes:3,precisionFrontier:2,exactPrefillQualified:1,mismatchingPrimitiveRejected:1,nonFrontierPreserved:1,mappedRangeCount:1,noAdditionalBindings:true};
+ }
  // Actual screen prefix preparation + true append-only indirect suffix.
  const countsData=new Uint32Array(132);countsData[0]=65;countsData[1]=13;countsData[4]=65;
  const cb=make(countsData),ib=make(32),prepMod=device.createShaderModule({code:giScreenProbePrepareWgsl()});

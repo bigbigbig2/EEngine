@@ -1,3 +1,4 @@
+import {GI_WORLD_CARD_RESIDUAL_WORDS} from "./gi_world_card_radiance.js";
 import {GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl} from "./gi_scene_query.js";
 import {giCurrentLightingFieldWgsl} from "./gi_current_lighting_field.js";
 import {GI_CURRENT_LIGHTING_RESPONSE_WGSL} from "./gi_current_lighting_response.js";
@@ -120,8 +121,13 @@ fn card_response(p:vec3f,n:vec3f,smoothNormal:vec3f,wo:vec3f,fact:GiSceneHitFact
  return select(vec4f(0),vec4f(q.rgb,f32(min(8u,1u+I.propagation))),q.valid);
 }
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) tid:vec3u){
- let i=cfg[1].x+tid.x;
- if tid.x>=cfg[1].y||i>=min(cfg[0].x,counts[0])||i>=arrayLength(&original)||i>=arrayLength(&hits)||i>=arrayLength(&rays){return;}
+ let k=cfg[1].x+tid.x;if tid.x>=cfg[1].y{return;}
+ var i=k;
+ if (cfg[0].w&256u)!=0u{
+   let at=4u+${GI_WORLD_CARD_RESIDUAL_WORDS}u*k;
+   if k>=counts[3]||at+4u>=arrayLength(&counts){return;}i=counts[at];
+ }else if i>=counts[0]{return;}
+ if i>=cfg[0].x||i>=arrayLength(&original)||i>=arrayLength(&hits)||i>=arrayLength(&rays){return;}
  let r=original[i];let ch=hits[i];
  if ${screen?"false":"(r.owner&3u)!=0u"}||((ch.surf.w!=${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u)&&(ch.surf.w!=${GI_F90_DEFERRED_TAG}u)){return;}
  let f=gi_compact_fact_load(i,gi_compact_hit_capacity());let ray=rays[i];
