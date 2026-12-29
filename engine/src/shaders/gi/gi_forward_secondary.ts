@@ -115,9 +115,10 @@ fn sec_direction(s:GiSecondaryMaterial,g:SurfaceGeometry,seed:u32)->SecDirection
 /** Shared existing Core8/MASK continuation consumes these requests, not a
  * second visibility tracer. Every source, including unshadowed, has real
  * estimator support at the actual secondary hit. */
-export function giForwardSecondaryDirectWgsl(physical=false,clouds=false,continuation=false,generic=false,extended=false,dielectric=false,medium=false,eventClass:SecondaryEventClass="all",compactHits=false,compactMaterials=false):string{
+export function giForwardSecondaryDirectWgsl(physical=false,clouds=false,continuation=false,generic=false,extended=false,dielectric=false,medium=false,eventClass:SecondaryEventClass="all",compactHits=false,compactMaterials=false,localDebt=false):string{
  const ordinary=eventClass==="ordinary",solid=eventClass==="solid",typed=eventClass!=="all",complexDielectric=dielectric&&!ordinary,complexExtended=extended&&!ordinary&&!solid,volumePossible=medium&&!ordinary&&!solid;
  if(typed&&!generic)throw new Error("Typed secondary source requires the actual shared executor");
+ if(localDebt&&(!solid||!continuation||!generic||!compactHits||!compactMaterials))throw new Error("Local debt requires the actual compact closed solid source estimator");
  return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
 ${GI_SECONDARY_MATERIAL_WGSL}
@@ -127,7 +128,7 @@ ${giDynamicLocalSamplerWgsl(false)}
 ${generic?`@group(0) @binding(0) var<uniform> genericCount:vec4u;`:`@group(0) @binding(0) var<storage,read> fgi_arena:array<u32>;
 fn fgi_word(i:u32)->u32{return fgi_arena[i];}`}
 @group(0) @binding(1) var<uniform> wave:vec4u;
-@group(0) @binding(2) var<storage,read> primaryRays:array<GiSceneRay>;
+${localDebt?"":"@group(0) @binding(2) var<storage,read> primaryRays:array<GiSceneRay>;"}
 @group(0) @binding(3) var<storage,read_write> requests:array<DynLocalRequest>;
 @group(0) @binding(4) var<storage,read_write> localResults:array<vec4f>;
 @group(0) @binding(5) var<storage,read_write> args:array<atomic<u32>>;
@@ -136,7 +137,7 @@ ${compactHits?giCompactFactArenaWgsl("primaryHits"):""}
 @group(0) @binding(10) var<storage,read> exactMaterials:array<${compactMaterials?"u32":"GiSecondaryMaterial"}>;
 ${compactMaterials?giCompactMaterialArenaWgsl("exactMaterials",false):""}
 @group(0) @binding(11) var<storage,read> paths:array<vec4u>;
-${typed?`@group(0) @binding(12) var<storage,read> eventLanes:array<vec2u>;
+${localDebt?`@group(0) @binding(13) var<uniform> activeCount:vec4u;`:typed?`@group(0) @binding(12) var<storage,read> eventLanes:array<vec2u>;
 @group(0) @binding(13) var<uniform> activeCount:vec4u;`:continuation?`@group(0) @binding(12) var<storage,read> activeMap:array<u32>;
 @group(0) @binding(13) var<uniform> activeCount:vec4u;`:""}
 ${complexDielectric?`@group(0) @binding(14) var<storage,read> medium_bounds:array<vec4f>;`:""}
@@ -169,17 +170,21 @@ fn sec_direct_pending(i:u32,why:u32){
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id:vec3u){
- ${typed?`let job=id.x;if job>=activeCount.w||job>=wave.y||wave.y>arrayLength(&eventLanes){return;}
+ ${localDebt?`let i=id.x;if i>=activeCount.w||i>=wave.y||i>=arrayLength(&localResults)||i>=gi_compact_hit_capacity()||!gi_compact_material_extension_valid(i){return;}
+ let debtBase=gi_compact_material_load(i);let debtTail=gi_compact_material_extension_load(i);
+ let at=(gi_compact_material_dims().x+gi_compact_material_extension_slot(i))*24u;let base=i*24u;
+ let debtMeta=vec3u(exactMaterials[base+16u],exactMaterials[base+17u],exactMaterials[base+18u]);let oldSeed=exactMaterials[at+9u];let oldDepth=exactMaterials[at+10u];let index=debtMeta.x;`:typed?`let job=id.x;if job>=activeCount.w||job>=wave.y||wave.y>arrayLength(&eventLanes){return;}
  let entry=eventLanes[${ordinary||solid?"job":"wave.y-1u-job"}];let i=entry.x;let index=entry.y;if i>=wave.y||i>=arrayLength(&localResults){return;}`:`let i=id.x;if i>=arrayLength(&localResults){return;}
  ${continuation?`if i>=activeCount.w||i>=arrayLength(&activeMap){return;}let index=activeMap[i];`:`${generic?"if i>=genericCount.w{return;}":""}let index=i;`}`}
  if index>=wave.y${generic?"":"||wave.x+index>=fgi_count()"}||index>=fgi_path_capacity(){return;}
  ${generic&&!medium?"if (wave.w&64u)!=0u{return;}":""}
  localResults[i]=vec4f(0.0,0.0,0.0,-1.0);
- if fgi_state(index).x==2u${continuation?"||fgi_state(index).x!=1u":""}{return;}
- let ray=primaryRays[i];let hit=${compactHits?"gi_compact_hit_load(i,gi_compact_hit_capacity(),ray)":"primaryHits[i]"};let volume=${volumePossible?"fgi_sky_source(index).z==3.0":"false"};
- var s:GiSecondaryMaterial;if !volume{s=${compactMaterials?"gi_compact_material_load(i)":"exactMaterials[i]"};}
- ${complexDielectric?`var sourceMedium=fgi_load_medium(index);if !gi_medium_valid(sourceMedium,wave.z){sec_direct_pending(i,3u);return;}`:""}
- ${medium?"if !volume&&((fgi_sky_source(index).z!=1.0&&fgi_sky_source(index).z!=2.0)){sec_direct_pending(i,1u);return;}":""}
+ ${localDebt?"":`if fgi_state(index).x==2u${continuation?"||fgi_state(index).x!=1u":""}{return;}`}
+ let ray=${localDebt?`GiSceneRay(vec4f(debtTail.glossy.xyz,0.0),vec4f(debtTail.emission.xyz,512.0),vec4u(0u))`:"primaryRays[i]"};let hit=${compactHits?"gi_compact_hit_load(i,gi_compact_hit_capacity(),ray)":"primaryHits[i]"};let volume=${volumePossible?"fgi_sky_source(index).z==3.0":"false"};
+ var s:GiSecondaryMaterial;if !volume{s=${localDebt?"debtBase":compactMaterials?"gi_compact_material_load(i)":"exactMaterials[i]"};}
+ ${localDebt?"s.glossy=vec4f(s.normal.xyz,bitcast<f32>(6u));s.emission=vec4f(0,0,0,1);":""}
+ ${complexDielectric?`var sourceMedium:GiPathMedium;${localDebt?"sourceMedium.header=vec4u(1u,wave.z,1u,debtMeta.y);sourceMedium.boundaries[0]=GiMediumBoundary(vec4u(hit.identity.y,debtMeta.z,hit.geometry.xy),debtTail.specular);":"sourceMedium=fgi_load_medium(index);"}if !gi_medium_valid(sourceMedium,wave.z){sec_direct_pending(i,3u);return;}`:""}
+ ${medium&&!localDebt?"if !volume&&((fgi_sky_source(index).z!=1.0&&fgi_sky_source(index).z!=2.0)){sec_direct_pending(i,1u);return;}":""}
  if !volume&&!sec_supported(hit,s,ray,${complexExtended?"true":"false"},${complexDielectric?"true":"false"}){sec_direct_pending(i,2u);return;}
  let kind=bitcast<u32>(s.glossy.w);
  ${solid?"if kind!=6u&&kind!=7u{sec_direct_pending(i,2u);return;}":""}
@@ -206,7 +211,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  total+=u32(sunActive)+u32(moonActive);
  `:""}
  if total==0u{localResults[i]=vec4f(0.0,0.0,0.0,1.0);return;}
- let seed=mix32(hit.identity.y^mix32(hit.geometry.z)^fgi_hash(bitcast<u32>(p.x))^fgi_hash(bitcast<u32>(p.y))^fgi_hash(bitcast<u32>(p.z))^mix32(${generic?"wave.x":"fgi_word(6u)"})^0xa973cb63u${continuation?"^mix32(fgi_state(index).w+fgi_state(index).z*0x9e3779b9u)":""});
+ let seed=mix32(hit.identity.y^mix32(hit.geometry.z)^fgi_hash(bitcast<u32>(p.x))^fgi_hash(bitcast<u32>(p.y))^fgi_hash(bitcast<u32>(p.z))^mix32(${generic?"wave.x":"fgi_word(6u)"})^0xa973cb63u${localDebt?"^mix32(oldSeed+oldDepth*0x9e3779b9u)":continuation?"^mix32(fgi_state(index).w+fgi_state(index).z*0x9e3779b9u)":""});
  let pick=pick_uniform(seed,total);if !pick.valid{sec_direct_pending(i,7u);return;}
  let xi=vec2f(random01(mix32(seed^0xdb7bf94au)),random01(mix32(seed^0x6721967du)));
  var q:Incident;var shadowed=true;var celestial=false;
@@ -241,7 +246,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  }`:""}
  ${complexDielectric?`if !volume&&(kind==6u||kind==7u){
    if ${compactMaterials?"!gi_compact_material_extension_valid(i)":"wave.y+i>=arrayLength(&exactMaterials)"}{sec_direct_pending(i,23u);return;}
-   let tail=${compactMaterials?"gi_compact_material_extension_load(i)":"exactMaterials[wave.y+i]"};let thin=${solid?"false":"tail.normal.z==1.0"};
+   var tail=${compactMaterials?"gi_compact_material_extension_load(i)":"exactMaterials[wave.y+i]"};${localDebt?"tail.normal=vec4f(tail.normal.x,0,0,0);tail.glossy=vec4f(0);tail.emission=vec4f(0);tail.energy=vec4f(0);":""}let thin=${solid?"false":"tail.normal.z==1.0"};
    let volumeId=gi_medium_resolve_identity(hit,&medium_bounds,wave.z);
    let event=gi_medium_interface(sourceMedium,hit,tail,wave.z,thin,volumeId);if !event.valid{sec_direct_pending(i,11u);return;}
    ${solid?`// The actual signed side of this certified shell is inside.

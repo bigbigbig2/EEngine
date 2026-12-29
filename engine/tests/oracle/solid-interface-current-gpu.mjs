@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {giSecondaryEventResetWgsl,giSecondaryEventTailWgsl,giSecondarySolidScatterPartitionWgsl,giSecondaryEventPartitionWgsl} from '../../.test-dist/shaders/gi/gi_secondary_events.js';
-import {glassLocalOpticalInterfaceWgsl} from '../../.test-dist/shaders/lighting/glass_local_interface.js';
+import {glassLocalOpticalInterfaceWgsl,glassLocalOpticalResolveWgsl} from '../../.test-dist/shaders/lighting/glass_local_interface.js';
 import {giForwardSecondarySeedWgsl,giForwardSecondaryDirectWgsl} from '../../.test-dist/shaders/gi/gi_forward_secondary.js';
 import {giForwardPathArenaBytes} from '../../.test-dist/shaders/gi/gi_forward_incident.js';
 import {giCompactFactArenaLayout,giCompactFactArenaFooter} from '../../.test-dist/shaders/gi/gi_scene_query.js';
@@ -64,6 +64,10 @@ export async function runSolidInterfaceCurrentGpu(device){
   [giSecondaryEventTailWgsl(true,true,true),'Actual local/solid tail'],
   [glassLocalOpticalInterfaceWgsl(1,true),'Actual one-bank closed solid direct event source'],
   [glassLocalOpticalInterfaceWgsl(3,true),'Actual three-bank closed solid direct event source'],
+  [glassLocalOpticalResolveWgsl(true),'Actual medium local prefix debt resolve'],
+  [glassLocalOpticalResolveWgsl(false),'Actual vacuum local prefix debt resolve'],
+  [giForwardSecondaryDirectWgsl(true,true,true,true,false,true,true,'solid',true,true,true),'Actual physical/cloud/gas local prefix debt direct'],
+  [giForwardSecondaryDirectWgsl(false,false,true,true,false,true,false,'solid',true,true,true),'Actual vacuum local prefix debt direct'],
  ];
  const ps=await Promise.all(codes.map(([code,label])=>p(code,label))),[split,oldSeed,solidSeed,solidDirect]=ps;
  const E=(binding,buffer,size)=>({binding,resource:{buffer,...(size?{size}:{})}}),g=(p,entries)=>device.createBindGroup({layout:p.getBindGroupLayout(0),entries});

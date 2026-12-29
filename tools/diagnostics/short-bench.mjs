@@ -769,9 +769,9 @@ var<workgroup> hist:array<atomic<u32>,64>;var<workgroup> masks:array<atomic<u32>
       owner.encode=function(command,input,...rest){
         const b=batch++,product=input.consumerDomain??"source";
         return original.call(this,command,{...input,diagnosticLocalRoute:(cmd,x)=>{
-          const read=device.createBuffer({size:128,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-          cmd.copyBufferToBuffer(x.world,0,read,0,64);cmd.copyBufferToBuffer(x.material,0,read,64,48);cmd.copyBufferToBuffer(x.actual,0,read,112,16);
-          const row={product,batch:b,depth:x.depth,command:cmd.id,read,aborted:false};localRouteRows.push(row);cmd.onAborted.addOne(()=>{row.aborted=true;read.destroy();});
+          const read=device.createBuffer({size:x.localDebt?192:128,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+          cmd.copyBufferToBuffer(x.world,0,read,0,64);cmd.copyBufferToBuffer(x.material,0,read,64,48);cmd.copyBufferToBuffer(x.actual,0,read,112,16);if(x.localDebt)cmd.copyBufferToBuffer(x.localDebt,0,read,128,64);
+          const row={product,batch:b,depth:x.depth,command:cmd.id,read,prefix:!!x.localDebt,aborted:false};localRouteRows.push(row);cmd.onAborted.addOne(()=>{row.aborted=true;read.destroy();});
         },diagnosticCensus:(cmd,x)=>{
           const world=x.broadRoute??x.args,selected=x.broadRoute!==undefined;
           const result=device.createBuffer({size:80*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC}),cfg=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST}),read=device.createBuffer({size:80*4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
@@ -838,7 +838,7 @@ struct Item{point:vec3f,index:u32,direction:vec3f,flags:u32}
       try{extra=await step(frames,false);await device.queue.onSubmittedWorkDone();
         for(const row of nativeRows){if(row.aborted)continue;await row.read.mapAsync(GPUMapMode.READ);const v=Array.from(new Uint32Array(row.read.getMappedRange()));row.read.unmap();nativeRouting.push({command:row.command,range:row.range,adaptiveBypass:v[0],screenMiss:v[1],screenCandidateRejected:v[2],brickOrOtherDirect:v[3],actualExactSourceMap:v[4],invalid:v[5]});}
         for(const row of eonRows){if(row.aborted)continue;await row.read.mapAsync(GPUMapMode.READ);const v=Array.from(new Uint32Array(row.read.getMappedRange()));row.read.unmap();eonRouting.push({domain:row.domain,command:row.command,canonicalLanes:v[0],actualSurfaceFacts:v[1],actualEonSources:v[2],fieldOutgoing:v[3],coldSourceDemand:v[4],exactResidual:v[5],unresolvedMarker:v[6],other:v[7]});}
-        for(const row of localRouteRows){if(row.aborted)continue;await row.read.mapAsync(GPUMapMode.READ);const v=Array.from(new Uint32Array(row.read.getMappedRange()));row.read.unmap();localRoutes.push({product:row.product,batch:row.batch,depth:row.depth,command:row.command,actual:v[31],worldResidual:v[3],nativeResidual:v[19],localGeometry:v[13],localSolidEvents:v[12]});}
+        for(const row of localRouteRows){if(row.aborted)continue;await row.read.mapAsync(GPUMapMode.READ);const v=Array.from(new Uint32Array(row.read.getMappedRange()));row.read.unmap();localRoutes.push({product:row.product,batch:row.batch,depth:row.depth,command:row.command,actual:v[31],worldResidual:v[3],nativeResidual:v[19],localGeometry:row.prefix?v[44]:v[13],localSolidEvents:row.prefix?v[44]:v[12],...(row.prefix?{localPrefixPaths:v[45],localSourceDebts:v[39],multiInterfacePrefix:true}:{})});}
         for(const row of rows){if(row.aborted)continue;await row.read.mapAsync(GPUMapMode.READ);const v=Array.from(new Uint32Array(row.read.getMappedRange()));row.read.unmap();
           const {product,batch,depth,frame,command,selectedWorld,capacity}=row;
           frontiers.push({product,batch,depth,frame,command,selectedWorld,capacity,bins:v.slice(0,64),invalid:v[64],actual:v[65],warpBinSum:v[66],warps:v[67],warpBinMax:v[68],groupBinSum:v[69],groups:v[70],groupBinMax:v[71],survivors:v[72],fieldComplete:v[73],exactComplete:v[74],pendingOrContinued:v[75],warpOctantSum:v[76]});

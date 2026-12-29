@@ -53,7 +53,7 @@ function compile(device:GPUDevice,profile:Profile,forwardAperture:boolean,strict
  }
  return task;
 }
-export interface GiDynamicLocalPlan {readonly results:GPUBuffer;encode(pass:GPUComputePassEncoder):void}
+export interface GiDynamicLocalPlan {readonly results:GPUBuffer;encode(pass:GPUComputePassEncoder,forceReset?:boolean):void}
 /** One scene-owned scratch is reused by world and screen consumers, only on
  * actual dynamic receivers with an active shadow-casting local source. Every
  * generated request is traced before its owning shade, no additional submit. */
@@ -175,7 +175,7 @@ export class GiDynamicLocalShadow extends GiGpuOwner{
   // Own tiny partition args/config: primary replay and this secondary
   // continuation may be prepared before either executes. Reusing the
   // primary batch's mutable partition config would overwrite its domain.
-  let part:{args:GPUBuffer;stride:number;chunks:number;encode(pass:GPUComputePassEncoder):void}|null=null;
+  let part:{args:GPUBuffer;stride:number;chunks:number;encode(pass:GPUComputePassEncoder,forceReset?:boolean):void}|null=null;
   if(alpha&&this.p.partition&&this.p.alphaEnqueue&&this.p.alphaResolve){
    const stride=Math.max(16,this.device.limits.minUniformBufferOffsetAlignment);
    const cap=Math.floor(alpha.batch.capacity/64)*64;
@@ -209,8 +209,8 @@ export class GiDynamicLocalShadow extends GiGpuOwner{
     {binding:4,resource:{buffer:alpha.batch.args,size:16}}
    ]);
   }
-  return {results:this.results,encode:pass=>{
-   if(!input.countResetByFrontier){pass.setPipeline(this.p.reset);pass.setBindGroup(0,this.resetGroup);pass.dispatchWorkgroups(1);}
+  return {results:this.results,encode:(pass,forceReset=false)=>{
+   if(forceReset||!input.countResetByFrontier){pass.setPipeline(this.p.reset);pass.setBindGroup(0,this.resetGroup);pass.dispatchWorkgroups(1);}
    for(const g of generators){pass.setPipeline(g.pipeline);pass.setBindGroup(0,g.group);for(let i=0;i<g.extraGroups.length;i++)pass.setBindGroup(i+1,g.extraGroups[i]!);pass.dispatchWorkgroupsIndirect(g.dispatch,g.offset);}
    pass.setPipeline(this.p.trace);pass.setBindGroup(0,this.traceGroup);pass.setBindGroup(1,world);pass.dispatchWorkgroupsIndirect(this.args,0);
    if(part&&alpha&&resolve&&this.p.alphaEnqueue&&this.p.alphaResolve){

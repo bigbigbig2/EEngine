@@ -154,7 +154,7 @@ export interface SecondaryTransportInput {
   /** Capture-only census immediately after each actual seed, before borrowed scratch reuse. */
   readonly diagnosticCensus?:(command:GPUCommandContext,resources:{depth:number;count:number;pathWords:number;pathArenaVersion:3;compactFacts:boolean;compactMaterials:boolean;uniformStack:boolean;mixedStack:boolean;dielectric:boolean;medium:boolean;directDemand:boolean;args:GPUBuffer;hits:GPUBuffer;legacy:GPUBuffer;exact:GPUBuffer;local:GPUBuffer;paths:GPUBuffer;outgoing:GPUBuffer;map:GPUBuffer|null;nextArgs:GPUBuffer;rays:GPUBuffer;origins:GPUBuffer;bounds:GPUBuffer|null;localRequests:GPUBuffer|null;localArgs:GPUBuffer|null;broadRoute?:GPUBuffer})=>void;
   /** Capture selected local facts before the ordinary field reuses its arena. */
-  readonly diagnosticLocalRoute?:(command:GPUCommandContext,resources:{depth:number;actual:GPUBuffer;world:GPUBuffer;material:GPUBuffer;hits:GPUBuffer;exact:GPUBuffer;rays:GPUBuffer;paths:GPUBuffer;map:GPUBuffer;count:number})=>void;
+  readonly diagnosticLocalRoute?:(command:GPUCommandContext,resources:{depth:number;actual:GPUBuffer;world:GPUBuffer;material:GPUBuffer;localDebt?:GPUBuffer;localDebtResults?:GPUBuffer;hits:GPUBuffer;exact:GPUBuffer;rays:GPUBuffer;paths:GPUBuffer;map:GPUBuffer;count:number})=>void;
   readonly diagnosticFirst?:(command:GPUCommandContext,resources:{paths:GPUBuffer;primaryRays:GPUBuffer;secondaryRays:GPUBuffer;secondaryArgs:GPUBuffer})=>void;
 }
 /** Current physical profile inputs, not a guessed prior-frame specialization. */
@@ -233,7 +233,7 @@ fn main() {
 
 type EventPipelines={terminal:GPUComputePipeline;direct:GPUComputePipeline;continuedDirect:GPUComputePipeline;seed:GPUComputePipeline;continuedSeed:GPUComputePipeline};
 type PartitionPipelines={terminalFrontier:boolean;reset:GPUComputePipeline;activeReset:GPUComputePipeline;tail:GPUComputePipeline;primary:GPUComputePipeline;continued:GPUComputePipeline;activePrimary:GPUComputePipeline;activeContinued:GPUComputePipeline;ordinary:EventPipelines};
-type OpticalPipelines=Omit<EventPipelines,"terminal">&{split:GPUComputePipeline};
+type OpticalPipelines=Omit<EventPipelines,"terminal">&{split:GPUComputePipeline;localDirect:GPUComputePipeline};
 type FieldPipelines={reset:GPUComputePipeline;primary:GPUComputePipeline;continued:GPUComputePipeline};
 type Pipelines=EventPipelines&{optical:OpticalPipelines|null;field:FieldPipelines|null;first:GPUComputePipeline;tail:GPUComputePipeline;clear:GPUComputePipeline;extensionReset:GPUComputePipeline;resetArgs:GPUComputePipeline;init:GPUComputePipeline|null;events:PartitionPipelines|null};
 const cachePipelines=new WeakMap<GPUDevice,Map<string,Task<Pipelines>>>();
@@ -283,8 +283,9 @@ function prepare(device:GPUDevice,physical:boolean,grid:boolean,clouds:boolean,e
      obtain(`solid-direct/${physical}/${clouds}/${medium}`,()=>pipe(device,"Current solid interface initial direct",giForwardSecondaryDirectWgsl(physical,clouds,false,true,false,true,medium,"solid",true,true))),
      obtain(`solid-cont-direct/${physical}/${clouds}/${medium}`,()=>pipe(device,"Current solid interface continuing direct",giForwardSecondaryDirectWgsl(physical,clouds,true,true,false,true,medium,"solid",true,true))),
      obtain(`solid-seed/${medium}`,()=>pipe(device,"Current solid interface initial Fresnel Beer",giForwardSecondarySeedWgsl(false,true,false,true,medium,false,"solid",true,true,false))),
-     obtain(`solid-cont-seed/${medium}`,()=>pipe(device,"Current solid interface continuing Fresnel Beer",giForwardSecondarySeedWgsl(true,true,false,true,medium,false,"solid",true,true,false)))
-   ]).then(([split,direct,continuedDirect,seed,continuedSeed])=>({split,direct,continuedDirect,seed,continuedSeed})):Promise.resolve(null);
+     obtain(`solid-cont-seed/${medium}`,()=>pipe(device,"Current solid interface continuing Fresnel Beer",giForwardSecondarySeedWgsl(true,true,false,true,medium,false,"solid",true,true,false))),
+     obtain(`solid-local-debt-direct/${physical}/${clouds}/${medium}`,()=>pipe(device,"Actual local solid prefix source debts",giForwardSecondaryDirectWgsl(physical,clouds,true,true,false,true,medium,"solid",true,true,true)))
+   ]).then(([split,direct,continuedDirect,seed,continuedSeed,localDirect])=>({split,direct,continuedDirect,seed,continuedSeed,localDirect})):Promise.resolve(null);
    const partitionTask:Promise<PartitionPipelines|null>=partitioned?Promise.all([
      obtain(`event-reset/${terminalFrontier}/${optical}`,()=>pipe(device,"Secondary event and frontier args reset",giSecondaryEventResetWgsl(terminalFrontier,false,false,optical))),
      obtain(`event-active-reset/${terminalFrontier}/${optical}`,()=>pipe(device,"Secondary current-command activity and both frontier reset",giSecondaryEventResetWgsl(terminalFrontier,true,false,optical))),
@@ -2372,7 +2373,7 @@ export class SecondaryTransport {
    type PreparedSourcePlan = {
      readonly result: GPUBuffer;
      readonly ready: boolean;
-     readonly encode: ((pass: GPUComputePassEncoder) => void) | null;
+     readonly encode: ((pass: GPUComputePassEncoder,forceReset?:boolean) => void) | null;
    };
    const prepareSourcePlan = (
      rays: GPUBuffer,
@@ -2532,7 +2533,7 @@ export class SecondaryTransport {
      if(firstGroups.source)pass.setBindGroup(3,firstGroups.source);
      pass.dispatchWorkgroupsIndirect(args,0);
    };
-   const runSourcePlan = (plan: PreparedSourcePlan, sharedPass?: GPUComputePassEncoder): boolean => {
+   const runSourcePlan = (plan: PreparedSourcePlan, sharedPass?: GPUComputePassEncoder,forceReset=false): boolean => {
      if (!plan.ready) {
        return false;
      }
@@ -2540,7 +2541,7 @@ export class SecondaryTransport {
        const pass =
          sharedPass ??
          command.beginComputePass({ label: "Shared secondary actual current source visibility" }, 400);
-       plan.encode(pass);
+       plan.encode(pass,forceReset);
        if (!sharedPass) {
          pass.end();
        }
@@ -2727,9 +2728,29 @@ export class SecondaryTransport {
    if(canSelect&&(sourceFieldReady||localWanted)&&!input.materials.compactSelectedReady(input.query))void input.materials.prepareCompactSelected(input.query).catch(()=>{});
    const selectedGeometry=input.query.compactFactTraceReady(dielectric,false,false,true),selectedMaterial=input.materials.compactSelectedReady(input.query);
    const localOnly=localPrepared?localSecondaryProfile(this.graphics.device):null;
-   const broad=selectedGeometry&&selectedMaterial?localOnly?.ready??null:null;
-   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:false,routeLocal:!!broad,solidOptical:!!optical,canonicalEndpoint:false,canonicalPrimaryEndpoint:false,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
+   let broad=selectedGeometry&&selectedMaterial?localOnly?.ready??null:null;
    const broadRoute=s.screenCandidates,materialRoute=terminalEvents?.lanes;
+   let localDebtPlan:PreparedSourcePlan|null=null;
+   if(broad&&localPrepared?.prefix){
+     if(!directDemand)localDebtPlan={result:s.zeroDirect,ready:true,encode:null};
+     else if(local&&grid&&optical&&boundsReceipt){
+       const pipeline=optical.pipelines.localDirect,extra=sourceGroups(pipeline);
+       if(extra){
+         const plan=local.prepareCustom(command,{query:input.query,capacity:input.count,countResetByFrontier:events!==null,
+           dispatch:broadRoute,dispatchOffset:16,generate:pipeline,
+           entries:(requests,results,localArgs)=>[
+             {binding:1,resource:{buffer:aux.wave}},{binding:3,resource:{buffer:requests}},{binding:4,resource:{buffer:results}},{binding:5,resource:{buffer:localArgs}},
+             {binding:6,resource:{buffer:grid!.uniform}},{binding:7,resource:{buffer:grid!.records}},{binding:8,resource:{buffer:grid!.gridData}},
+             {binding:9,resource:{buffer:s.hits}},{binding:10,resource:exactBinding(s.exactMaterials)},{binding:11,resource:{buffer:s.paths}},
+             {binding:13,resource:{buffer:broadRoute,size:16}},{binding:14,resource:{buffer:boundsReceipt!.buffer,size:boundsReceipt!.size}}
+           ],...(extra.length?{extraGroups:()=>extra}:{})});
+         if(plan)localDebtPlan={result:plan.results,ready:true,encode:plan.encode};
+       }
+     }
+     if(!localDebtPlan)broad=null;
+   }
+
+   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:false,routeLocal:!!broad,solidOptical:!!optical&&(!localPrepared?.prefix||!!localDebtPlan),canonicalEndpoint:false,canonicalPrimaryEndpoint:false,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
    const localMaintenanceBindings:GPUBindGroupEntry[]=broad&&materialRoute?[
      {binding:8,resource:{buffer:broadRoute,size:selectedRouteBytes}},{binding:9,resource:{buffer:materialRoute,size:selectedRouteBytes}},
      {binding:10,resource:{buffer:s.extensionCounter}}
@@ -2739,7 +2760,12 @@ export class SecondaryTransport {
      if(!broad||!localPrepared||!materialRoute)return false;
      const pass=sharedPass??command.beginComputePass({label:"Secondary actual local exact interface"},400);
      if(localResetGroup){pass.setPipeline(broad.reset);pass.setBindGroup(0,localResetGroup);pass.dispatchWorkgroups(1);}
-     localPrepared.encode(command,{rays,args,map,paths:s.paths,hits:s.hits,worldSelected:broadRoute,materialSelected:materialRoute,routeBytes:selectedRouteBytes,wave:aux.wave,exactMaterials:s.exactMaterials,extensionCounter:s.extensionCounter},pass);
+     const buffers={rays,args,map,paths:s.paths,hits:s.hits,worldSelected:broadRoute,materialSelected:materialRoute,routeBytes:selectedRouteBytes,wave:aux.wave,exactMaterials:s.exactMaterials,extensionCounter:s.extensionCounter};
+     localPrepared.encode(command,buffers,pass);
+     if(localPrepared.prefix&&localDebtPlan){
+       runSourcePlan(localDebtPlan,pass,!fusedEventTail);
+       localPrepared.resolve(command,buffers,localDebtPlan.result,actualOutput,pass);
+     }
      if(!sharedPass)pass.end();return true;
    };
    const canCoalesce=baseCanCoalesce&&input.query.prepareSharedIndirect(command,input.count,dielectric,undefined,s.compactFacts,false,broad!==null);
@@ -2788,10 +2814,12 @@ export class SecondaryTransport {
        const args = s.args[parity]!;
        const map = s.maps[parity]!;
 
+       let usedPrefix=false;
        if(s.compactFacts&&s.compactMaterials){
          const usedBroad=runBroad(rays,args,map,sharedPass);
-         if(usedBroad)input.diagnosticLocalRoute?.(command,{depth:encodedWaves+1,actual:args,world:broadRoute,material:materialRoute!,hits:s.hits,exact:s.exactMaterials,rays,paths:s.paths,map,count:input.count});
-         const exactArgs=usedBroad?broadRoute:args,selected=usedBroad?broadRoute:undefined;
+         usedPrefix=!!usedBroad&&localPrepared?.prefix===true;
+         if(usedBroad)input.diagnosticLocalRoute?.(command,{depth:encodedWaves+1,actual:args,world:usedPrefix?materialRoute!:broadRoute,material:materialRoute!,...(usedPrefix?{localDebt:broadRoute,localDebtResults:localDebtPlan!.result}:{}),hits:s.hits,exact:s.exactMaterials,rays,paths:s.paths,map,count:input.count});
+         const exactArgs=usedBroad?(usedPrefix?materialRoute!:broadRoute):args,selected=usedBroad?exactArgs:undefined;
          const waveResetGate=fusedEventTail&&attemptedWaves>1&&activeGateIndex>0
            ?{buffer:events!.scratch.gates,offset:((activeGateIndex-1)%GI_SECONDARY_EVENT_GATE_COUNT)*events!.scratch.gateStride}
            :undefined;
@@ -2890,7 +2918,7 @@ export class SecondaryTransport {
        // the service boundary. Only paths with genuinely positive sampled
        // continuation become survivor debt; no contribution is dropped.
        const wavePlan = wavePlans[parity]!;
-       if (!runSourcePlan(wavePlan, sharedPass)) {
+       if (!runSourcePlan(wavePlan, sharedPass,usedPrefix&&fusedEventTail)) {
          blockedReason = "current secondary continuation source unavailable";
          break;
        }

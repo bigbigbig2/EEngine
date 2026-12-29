@@ -32,6 +32,12 @@ verifies:
 - 真实GPU集中控制 `source-local-card-production-gpu-03.json` PASS：相交源独立、薄面/错源/旧代次拒绝、同源实际出生/屏幕及世界物理余项、旧I预测隔离、真实焦散核不变。原始构建源 SHA256 `1c5bfc8e23225535f5d9b8e1d6c9228caac6b9070a20ae2e9392758168079344`，在本次独立checkpoint中精确恢复并核对。原件均保存在 `.local/validation/core-reset-slim-preparation-2026-12-28/`。
 - 上一局部闭合界面单步完整A/B的真实物理一致性原件保留；新多界面local continuation候选未通过完整物理验收，明确不属于本checkpoint。仍须以完整新生产链做自然场真实质量/性能闭环，不能以局部C或净删行数代替T-P。
 
+## 2026-12-29 09:22（UTC+08）真实局部多界面光学阶段检查点
+
+- 真实GTX1650Ti同帧同源A/B `local-solid-prefix-full-physical-gpu-04.json` PASS（完整build源码 SHA256 `45bbfa3385cc00db81c0e9920e5b1d4c087e51e1fbbc78a7a98680df920cd0da`）。1024原始真实path，923在第一局部工作片真实处理1136界面，1136真实当前NEE债已付清，142正源贡献；1024/1024最终路径深度、RNG、介质、物理状态与实际出射逐位相同，双方真实survivor=0。首个继续global frontier 857→503；参考第12波后、候选第11波后实际归零。测试排除纯队列槽，不排除真实终止标识、物理状态或实际出射。
+- 实际局部闭合单源几何、原物理Fresnel/Beer/RR及当前世界竞争证明、当前正光源债集中处理。真实未解NEE的原ray/seed/medium/β原样回归精确世界余项；工作片有限，不截断真实继续路径。现有紧凑事实/材质arena及真实局部光照资源先后复用，无新增persistent cache。15套当前Dawn真实PSO编译及原65路径实际固体/余项控制通过。
+- **仍非整帧性能P/产品签发**。下一步移除已失活的旧局部单界面tag和隔离历史单步诊断，复核真实回退后一次完整自然场观察；若无结构性收益，停止局部磨帧并改真正普通surface覆盖/光传输工作量。
+
 ## 当前开工基线
 
 - 工作区 `D:\code\EEngine - 副本`，实际 HEAD `4c1a4d180f000ed1c57a20ce236ed1b2c9d062c4`；已冻结原 34 项 dirty（含未跟踪），GPU 锁及暂存为空。完整原件 `.local/validation/core-reset-joint-cutover-preparation-2026-12-28/before-snapshot.json` SHA `7f67e52a4d10d1487b0076cf01105f7133cfbc46dafca78cb3048803db3bbb78`；保留 W5 尚未完成的 capture-only 光学重连候选与所有原始失败，不作为默认生产结果。

@@ -43,15 +43,16 @@ export async function runLocalSolidFullChainCurrentGpu(){
     const saved=[];
     for(const b of originals){assert.ok((b.usage&(COPY_SRC|COPY_DST))===(COPY_SRC|COPY_DST),`immutable primary or persistent input needs copy usage ${b.label}`);const c=make(b.size,COPY_SRC|COPY_DST);command.copyBufferToBuffer(b,0,c,0,b.size);saved.push([b,c]);}
     const initialCount=copy(input.primaryArgs,16),a=[],b=[];
-    const options=(base,rows)=>({...base,diagnosticLocalRoute:(cmd,x)=>{if(x.depth!==1)return;rows.push({type:'local',wh:copy(x.world,64),ah:copy(x.actual,16),mh:copy(x.material,16),map:copy(x.map),rays:copy(x.rays),facts:copy(x.hits)});},diagnosticCensus:(cmd,x)=>{rows.push({type:'wave',depth:x.depth,paths:copy(x.paths),out:copy(x.outgoing),args:copy(x.nextArgs,16)});}});
+    const options=(base,rows)=>({...base,serviceWaves:16,diagnosticLocalRoute:(cmd,x)=>{if(x.depth!==1)return;rows.push({type:'local',wh:copy(x.localDebt??x.world,64),ah:copy(x.actual,16),mh:copy(x.material,16),map:copy(x.map),rays:copy(x.rays),facts:copy(x.hits),debtResults:x.localDebtResults?copy(x.localDebtResults):null});},diagnosticCensus:(cmd,x)=>{rows.push({type:'wave',depth:x.depth,paths:copy(x.paths),out:copy(x.outgoing),args:copy(x.nextArgs,16)});}});
     // Surface certificate controls ONLY the source-local material fusion.
     // All actual optical bulk, bounds, material sources and ray seeds are unchanged.
     const refBounds={...input.mediumBounds,uniformSolids:solids.map(({surface,...s})=>s)};
-    const ra=original.call(this,command,options({...input,mediumBounds:refBounds},a),scratch);
+    let ra=original.call(this,command,options({...input,mediumBounds:refBounds},a),scratch);
+    if(ra.encoded&&!ra.reason&&ra.resumeCurrent)ra=ra.resumeCurrent(16);
     lastReference=this.lastCommandReceipt?.broadReadiness?.glass??null;
     const snap=r=>r.outgoing&&r.paths?{out:copy(r.outgoing),paths:copy(r.paths),survivors:r.survivorQueue?{args:copy(r.survivorQueue.args,16),map:copy(r.survivorQueue.map),rays:copy(r.survivorQueue.rays)}:null}:null;
     const sa=snap(ra);for(const [dst,src] of saved)command.copyBufferToBuffer(src,0,dst,0,dst.size);
-    const rb=original.call(this,command,options(input,b),scratch),sb=snap(rb);lastRoute=this.lastCommandReceipt?.broadReadiness?.glass??null;
+    let rb=original.call(this,command,options(input,b),scratch);if(rb.encoded&&!rb.reason&&rb.resumeCurrent)rb=rb.resumeCurrent(16);const sb=snap(rb);lastRoute=this.lastCommandReceipt?.broadReadiness?.glass??null;
     const row={frame,sourceFrame:input.frameIndex,ra:{encoded:ra.encoded,reason:ra.reason,waves:ra.serviceWaves},rb:{encoded:rb.encoded,reason:rb.reason,waves:rb.serviceWaves},referenceRoute:lastReference,currentRoute:lastRoute,initialCount,a,b,sa,sb,buffers,aborted:false};captures.push(row);command.onAborted.addOne(()=>{row.aborted=true;dispose(row);});return rb;
   };
   let result=null;const until=performance.now()+200000;
@@ -65,20 +66,33 @@ export async function runLocalSolidFullChainCurrentGpu(){
     try{
      if(!row.referenceRoute?.localPrepared||row.referenceRoute.localSolidSources!==0||!row.currentRoute?.localSolidSources||!la||!lb||!row.ra.encoded||row.ra.reason||!row.rb.encoded||row.rb.reason||!row.sa||!row.sb)continue;
      const read=async buffer=>{await buffer.mapAsync(GPUMapMode.READ);const a=new Uint32Array(buffer.getMappedRange().slice(0));buffer.unmap();return a;};
-     const n=(await read(row.initialCount))[3];const [wa,wb,aa,ab,ma,mb,ra,rb,fa,fb]=await Promise.all([la.wh,lb.wh,la.ah,lb.ah,la.map,lb.map,la.rays,lb.rays,la.facts,lb.facts].map(read));assert.equal(aa[3],ab[3]);
-     last={...last,n,localReference:wa[13],localCurrent:wb[13],fused:wb[12]};if(wb[12]===0)continue;
-     assert.equal(wa[13],wb[13],'same actual local geometry');assert.equal(wa[12],0);const refByIndex=new Map();for(let i=0;i<aa[3];i++)refByIndex.set(ma[i],i);
-     // Compare original same-ray geometry, not the already resolved Native
-     // attributes at the local material hook. Physical PathID owns the match.
-     let found=0;for(let i=0;i<ab[3];i++){if(!(mb[i]>>>31))continue;const index=mb[i]&0x7fffffff,k=refByIndex.get(index);assert.notEqual(k,undefined);assert.deepEqual(rb.subarray(i*12,i*12+12),ra.subarray(k*12,k*12+12));assert.deepEqual(fb.subarray(i*20,i*20+12),fa.subarray(k*20,k*20+12),`actual local source fact for PathID ${index}`);found++;}assert.equal(found,wb[12]);
-     const phasesA=row.a.filter(x=>x.type==='wave'),phasesB=row.b.filter(x=>x.type==='wave');assert.equal(phasesA.length,phasesB.length);const waves=[];
-     const comparePaths=(a,b,phase)=>{const cap=a[0];assert.equal(cap,b[0]);for(let i=0;i<n;i++){const at=4+i*16;for(let j=0;j<16;j++){if(j===1&&a[at]!==3&&b[at]!==3)continue;assert.equal(a[at+j],b[at+j],`actual physical PathID ${i} word ${j} at wave ${phase}`);}if((a[1]&2)!==0){const at=4+cap*16+i*4;assert.deepEqual(a.subarray(at,at+4),b.subarray(at,at+4),`solid header path ${i} at ${phase}`);const depth=a[at];if(depth){const stride=(a[1]&1)?1:(a[1]&8)?5:8;const at2=4+cap*20+i*stride*4;assert.deepEqual(a.subarray(at2,at2+(stride===8?depth*8:stride===5?4+depth*4:4)),b.subarray(at2,at2+(stride===8?depth*8:stride===5?4+depth*4:4)),`actual solid boundary ${i} at ${phase}`);}}if((a[1]&4)!==0){const sky=4+cap*((a[1]&1)?6:(a[1]&8)?10:13)*4+i*4;assert.deepEqual(a.subarray(sky,sky+4),b.subarray(sky,sky+4),`same current medium prefix ${i} at ${phase}`);}}};
-     const compareOut=(a,b,phase)=>{for(let i=0;i<n;i++)assert.deepEqual(a.subarray(i*4,i*4+4),b.subarray(i*4,i*4+4),`physical outgoing PathID ${i} at ${phase}`);};
-     for(let i=0;i<phasesA.length;i++){const x=phasesA[i],y=phasesB[i];assert.equal(x.depth,y.depth);const [pa,pb,oa,ob,aa,ab]=await Promise.all([x.paths,y.paths,x.out,y.out,x.args,y.args].map(read));assert.deepEqual(aa,ab,`actual survivor args at wave ${x.depth}`);comparePaths(pa,pb,x.depth);compareOut(oa,ob,x.depth);waves.push({depth:x.depth,actualSurvivors:aa[3]});}
-     const [pa,pb,oa,ob]=await Promise.all([row.sa.paths,row.sb.paths,row.sa.out,row.sb.out].map(read));comparePaths(pa,pb,'final');compareOut(oa,ob,'final');let survivorCount=0;
-     if(row.sa.survivors&&row.sb.survivors){const [aa,ab,ma,mb,ra,rb]=await Promise.all([row.sa.survivors.args,row.sb.survivors.args,row.sa.survivors.map,row.sb.survivors.map,row.sa.survivors.rays,row.sb.survivors.rays].map(read));assert.deepEqual(aa,ab);survivorCount=aa[3];const by=new Map();for(let i=0;i<survivorCount;i++)by.set(ma[i],i);for(let i=0;i<survivorCount;i++){const k=by.get(mb[i]);assert.notEqual(k,undefined);assert.deepEqual(ra.subarray(k*12,k*12+12),rb.subarray(i*12,i*12+12));}}
-     let positive=0;for(let i=0;i<n;i++)if(oa[i*4]||oa[i*4+1]||oa[i*4+2])positive++;
-     result={correctnessOnly:true,sourceFrame:row.sourceFrame,actual:n,localFused:wb[12],samePrimary:true,samePhysicalPerWave:true,sameFinalOutgoing:true,waves,positive,survivorCount};
+     const n=(await read(row.initialCount))[3],wa=await read(la.wh),wb=await read(lb.wh);
+     last={...last,n,localReference:wa[13],localPrefixPaths:wb[13],localPhysicalEvents:wb[12],directDebt:wb[7]};assert.ok(wb[12]>0,`actual active certified local prefix must execute, not silently fall back: ${JSON.stringify(last)}`);
+     assert.ok(wb[12]>wb[13],"at least one actual path processes multiple physical interfaces in its one local work unit");assert.equal(wa[12],0);assert.ok(wb[7]>0,"actual source candidates are evaluated independently at the local physical events");
+     assert.ok(lb.debtResults);const debt=new Float32Array((await read(lb.debtResults)).buffer);let positiveDebt=0;
+     for(let i=0;i<wb[7];i++){assert.equal(debt[i*4+3],1,`actual finite local source event ${i}`);if(debt[i*4]>0||debt[i*4+1]>0||debt[i*4+2]>0)positiveDebt++;}
+     assert.ok(positiveDebt>0,"actual positive source direct energy is paid, not discarded or inferred black");
+     // A prefix may finish multiple real physical interfaces per global wave.
+     // Compare the complete path at its own actual final physical depth, not
+     // the arbitrary outer service-wave index or queue compaction position.
+     const [pa,pb,oa,ob]=await Promise.all([row.sa.paths,row.sb.paths,row.sa.out,row.sb.out].map(read));
+     const cap=pa[0];assert.equal(cap,pb[0]);let positive=0,terminal=0,physicalDiffs=0;const samples=[];
+     const compare=(i,label,a,b)=>{if(a.length===b.length&&a.every((x,j)=>x===b[j]))return;physicalDiffs++;if(samples.length<12)samples.push({path:i,field:label,reference:Array.from(a),prefix:Array.from(b)});};
+     for(let i=0;i<n;i++){
+       const at=4+i*16;compare(i,"actual terminal",[pa[at],pb[at]],[2,2]);
+       // Slot y is an execution address for an ordinary terminal and differs
+       // after compaction. Real terminal sentinels still have to match.
+       if(pa[at+1]>=cap||pb[at+1]>=cap)compare(i,"actual terminal sentinel",pa.subarray(at+1,at+2),pb.subarray(at+1,at+2));
+       compare(i,"physical state (depth/seed/L/beta/position)",pa.subarray(at+2,at+16),pb.subarray(at+2,at+16));
+       compare(i,"actual outgoing",oa.subarray(i*4,i*4+4),ob.subarray(i*4,i*4+4));
+       if((pa[1]&2)!==0){const at=4+cap*16+i*4;compare(i,"actual medium",pa.subarray(at,at+4),pb.subarray(at,at+4));const depth=pa[at];if(depth){const stride=(pa[1]&1)?1:(pa[1]&8)?5:8;const at2=4+cap*20+i*stride*4;compare(i,"actual boundary",pa.subarray(at2,at2+(stride===8?depth*8:stride===5?4+depth*4:4)),pb.subarray(at2,at2+(stride===8?depth*8:stride===5?4+depth*4:4)));}}
+       if((pa[1]&4)!==0){const at=4+cap*((pa[1]&1)?6:(pa[1]&8)?10:13)*4+i*4;compare(i,"actual gas prefix",pa.subarray(at,at+4),pb.subarray(at,at+4));}
+       if(oa[i*4]||oa[i*4+1]||oa[i*4+2])positive++;terminal+=Number(pa[4+i*16]===2&&pb[4+i*16]===2);
+     }
+     const [survivorsA,survivorsB]=await Promise.all([row.sa.survivors.args,row.sb.survivors.args].map(read));compare(-1,"actual unresolved survivors",[survivorsA[3],survivorsB[3]],[0,0]);
+     assert.equal(physicalDiffs,0,JSON.stringify({actual:n,terminal,positive,localPhysicalEvents:wb[12],localPrefixPaths:wb[13],actualSourceDebt:wb[7],positiveSourceDebt:positiveDebt,physicalDiffs,samples}));
+     const wavesA=[],wavesB=[];for(const [rows,out] of [[row.a,wavesA],[row.b,wavesB]])for(const x of rows.filter(x=>x.type==='wave'))out.push((await read(x.args))[3]);
+     result={correctnessOnly:true,sourceFrame:row.sourceFrame,actual:n,localPhysicalEvents:wb[12],localPrefixPaths:wb[13],actualSourceDebt:wb[7],positiveSourceDebt:positiveDebt,samePrimary:true,sameFinalPhysicalDepthSeedMediumOutgoing:true,terminal,positive,survivors:[0,0],referenceSurvivors:wavesA,prefixSurvivors:wavesB};
     }finally{dispose(row);}
    }
   }

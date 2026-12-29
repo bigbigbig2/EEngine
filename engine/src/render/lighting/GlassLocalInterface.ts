@@ -7,7 +7,7 @@ import type {SecondaryMediumBounds,SecondaryUniformSolid} from "../gi/SecondaryM
 import type {GiBroadUncertainRiskResources} from "../gi/GiBroadUncertainRisk.js";
 import type {PackedSolidCertificate} from "../gi/SecondaryPackedSolidCertificate.js";
 import {GiGpuOwner} from "../gi/GiGpuOwner.js";
-import {GLASS_LOCAL_INTERFACE_WGSL,glassLocalOpticalInterfaceWgsl} from "../../shaders/lighting/glass_local_interface.js";
+import {GLASS_LOCAL_INTERFACE_WGSL,glassLocalOpticalInterfaceWgsl,glassLocalOpticalResolveWgsl} from "../../shaders/lighting/glass_local_interface.js";
 
 const bitsBuffer=new ArrayBuffer(4),fb=new Float32Array(bitsBuffer),ub=new Uint32Array(bitsBuffer);
 function bits(x:number):number{fb[0]=x;return ub[0]!;}
@@ -79,12 +79,15 @@ export function appendGlassLocalOwner(words:number[],solid:SecondaryUniformSolid
  words[entry]=nodeStart;words[entry+1]=nodes.length;words[entry+2]=rowStart;words[entry+3]=ranges.length;
  words[4+solid.ordinal]=entry;return true;
 }
-type Task={ready:GPUComputePipeline|null,promise:Promise<GPUComputePipeline>};
+type LocalInterfacePipelines={local:GPUComputePipeline;resolve:GPUComputePipeline|null};
+type Task={ready:LocalInterfacePipelines|null,promise:Promise<LocalInterfacePipelines>};
 const pipelines=new WeakMap<GPUDevice,Map<number,Task>>();
 function pipeline(device:GPUDevice,banks:number,medium:boolean):Task{
  let cache=pipelines.get(device);if(!cache){cache=new Map();pipelines.set(device,cache);}
  const key=banks+(medium?4:0);let p=cache.get(key);if(!p){const label=banks>0?"Glass current local exact interface and native scalar closure":"Glass current local exact interface producer";
-  const promise=PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code:banks>0?glassLocalOpticalInterfaceWgsl(banks,medium):GLASS_LOCAL_INTERFACE_WGSL}),entryPoint:"main"}}),label);
+  const queue=PipelineCompilationQueue.forDevice(device);
+  const compile=(name:string,code:string)=>queue.run(()=>device.createComputePipelineAsync({label:name,layout:"auto",compute:{module:device.createShaderModule({label:name,code}),entryPoint:"main"}}),name);
+  const promise=Promise.all([compile(label,banks>0?glassLocalOpticalInterfaceWgsl(banks,medium):GLASS_LOCAL_INTERFACE_WGSL),banks>0?compile("Local actual solid prefix source resolution",glassLocalOpticalResolveWgsl(medium)):Promise.resolve(null)]).then(([local,resolve])=>({local,resolve}));
   p={ready:null,promise};const task=p;promise.then(v=>{task.ready=v;},()=>{if(cache!.get(key)===task)cache!.delete(key);});cache.set(key,p);}
  return p;
 }
@@ -101,8 +104,9 @@ export interface GlassLocalInterfaceBuffers{
  readonly rays:GPUBuffer;readonly args:GPUBuffer;readonly map:GPUBuffer;readonly paths:GPUBuffer;readonly hits:GPUBuffer;readonly worldSelected:GPUBuffer;readonly materialSelected:GPUBuffer;readonly routeBytes:number;readonly wave:GPUBuffer;readonly exactMaterials:GPUBuffer;readonly extensionCounter:GPUBuffer;
 }
 export interface GlassLocalInterfacePrepared{
- readonly sourceCount:number;readonly materialSourceCount:number;
+ readonly sourceCount:number;readonly materialSourceCount:number;readonly prefix:boolean;
  encode(command:GPUCommandContext,input:GlassLocalInterfaceBuffers,sharedPass?:GPUComputePassEncoder):void;
+ resolve(command:GPUCommandContext,input:GlassLocalInterfaceBuffers,results:GPUBuffer,outgoing:GPUBuffer,sharedPass?:GPUComputePassEncoder):void;
 }
 export class GlassLocalInterface{
  private table:TableOwner|null=null;
@@ -141,23 +145,33 @@ export class GlassLocalInterface{
   const bytes=plan.words.byteLength;if(bytes>this.graphics.device.limits.maxStorageBufferBindingSize)return null;
   if(!this.table||!this.table.valid||this.table.data.size<bytes){if(this.table)this.retired.push(this.table.retire());this.table=new TableOwner(this.graphics,Math.max(16,2**Math.ceil(Math.log2(bytes))));}
   this.table.publish(command,plan.words);query.observe(command);
-  const device=this.graphics.device,pipe=p.ready,table=this.table.data;
+  const device=this.graphics.device,pipe=p.ready.local,resolve=p.ready.resolve,table=this.table.data;
   const g1=device.createBindGroup({layout:pipe.getBindGroupLayout(1),entries:[
    {binding:0,resource:{buffer:table,size:bytes}},{binding:1,resource:{buffer:allSceneBounds.buffer,size:allSceneBounds.size}},
    {binding:2,resource:{buffer:geometry.sourceSnapshot}},{binding:3,resource:{buffer:geometry.transforms}},
    {binding:4,resource:{buffer:geometry.directories}}
   ]});
   const g2=banks>0?device.createBindGroup({layout:pipe.getBindGroupLayout(2),entries:geometry.banks.map((buffer,binding)=>({binding,resource:{buffer}}))}):null;
-  return {sourceCount:plan.sourceCount,materialSourceCount:banks>0?plan.materialSourceCount:0,encode:(cmd,x,sharedPass)=>{
+  return {sourceCount:plan.sourceCount,materialSourceCount:banks>0?plan.materialSourceCount:0,prefix:resolve!==null,encode:(cmd,x,sharedPass)=>{
    if(cmd!==command||cmd.closed)throw new Error("stale exact local interface publication");
    const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[
     {binding:0,resource:{buffer:x.args,size:16}},{binding:1,resource:{buffer:x.wave,size:16}},
     {binding:2,resource:{buffer:x.rays}},{binding:3,resource:{buffer:x.map}},{binding:4,resource:{buffer:x.paths}},
-    {binding:5,resource:{buffer:x.hits}},{binding:6,resource:{buffer:x.worldSelected,size:x.routeBytes}},{binding:7,resource:{buffer:x.materialSelected,size:x.routeBytes}},...(banks>0?[{binding:8,resource:{buffer:x.exactMaterials}},{binding:9,resource:{buffer:x.extensionCounter}}]:[])
+    {binding:5,resource:{buffer:x.hits}},{binding:6,resource:{buffer:x.worldSelected,size:x.routeBytes}},...(banks>0?[{binding:8,resource:{buffer:x.exactMaterials}}]:[{binding:7,resource:{buffer:x.materialSelected,size:x.routeBytes}}])
    ]});
    const pass=sharedPass??cmd.beginComputePass({label:"Current exact local optical interface"},400);
    pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.setBindGroup(1,g1);if(g2)pass.setBindGroup(2,g2);pass.dispatchWorkgroupsIndirect(x.args,16);
    if(!sharedPass)pass.end();
+  },resolve:(cmd,x,results,outgoing,sharedPass)=>{
+   if(!resolve||cmd!==command||cmd.closed)throw new Error("stale actual local prefix resolve");
+   const group=device.createBindGroup({layout:resolve.getBindGroupLayout(0),entries:[
+    {binding:0,resource:{buffer:x.args,size:16}},{binding:1,resource:{buffer:x.wave,size:16}},
+    {binding:2,resource:{buffer:x.map}},{binding:3,resource:{buffer:x.paths}},{binding:4,resource:{buffer:x.exactMaterials}},
+    {binding:5,resource:{buffer:x.worldSelected,size:x.routeBytes}},{binding:6,resource:{buffer:x.materialSelected,size:x.routeBytes}},
+    {binding:7,resource:{buffer:results}},{binding:8,resource:{buffer:outgoing}},{binding:9,resource:{buffer:x.rays}},{binding:10,resource:{buffer:x.hits}}
+   ]});
+   const pass=sharedPass??cmd.beginComputePass({label:"Actual paid local prefix residual world frontier"},400);
+   pass.setPipeline(resolve);pass.setBindGroup(0,group);pass.dispatchWorkgroupsIndirect(x.args,16);if(!sharedPass)pass.end();
   }};
  }
  retire():Promise<void>{const pending=[...this.retired];if(this.table)pending.push(this.table.retire());this.table=null;this.sourcePlan=null;return Promise.all(pending).then(()=>undefined);}
