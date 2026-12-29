@@ -1525,6 +1525,30 @@ ${isSmrt ? "" : "@group(0) @binding(8) var direct_out: texture_storage_2d<rgba8u
 
 ${group1Wgsl}
 
+${primarySmrt?`
+// The current TLAS root and actual 8x8 receiver volume bound the entire solar
+// disk cone. One conservative omitted-caster proof is shared by all ordinary
+// lanes. A rejected tile is not shadowed/visible: each true proposal keeps
+// its original exact segment and fallback. No sample direction changes.
+var<workgroup> wg_sun_receiver_max:array<vec3f,64>;
+var<workgroup> wg_sun_tile_risk_clear:u32;
+fn sun_tile_omitted_clear(lo:vec3f,hi:vec3f,cam:vec3f,dir:vec3f,tanSun:f32,lease:u32)->bool{
+ if !all(lo<=hi)||!all(abs(lo)<vec3f(1e25))||!all(abs(hi)<vec3f(1e25))||!(tanSun>=0.0&&tanSun<1.0)||arrayLength(&sun_risk)<20u||sun_risk[1]!=2u||sun_risk[2]!=lease||lease==0u{return false;}
+ let rootFlags=sun_risk[19u];
+ if (rootFlags&1u)==0u{return true;}
+ let round=bitcast<vec3f>(vec3u(sun_risk[4u],sun_risk[5u],sun_risk[6u]));
+ let rootLo=bitcast<vec3f>(vec3u(sun_risk[12u],sun_risk[13u],sun_risk[14u]))-round;
+ let rootHi=bitcast<vec3f>(vec3u(sun_risk[16u],sun_risk[17u],sun_risk[18u]))+round;
+ if !all(round>=vec3f(0))||!all(rootLo<=rootHi)||!all(abs(rootLo)<vec3f(1e25))||!all(abs(rootHi)<vec3f(1e25)){return false;}
+ let c=(lo+hi)*.5;let r=length((hi-lo)*.5);let maxCam=length(c-cam)+r;
+ let lift=max(.0015,maxCam*.00025)+max(.0095,maxCam*.00095);
+ let reach=length(max(abs(rootLo-c),abs(rootHi-c)))+r+lift;
+ let guard=max(.0001,reach*3.814697266e-6);
+ let pad=r+lift+reach*tanSun+guard;
+ return gi_broad_exact_shadow_omitted_clear(c,c+dir*(reach+guard),pad,0u,lease);
+}
+`:""}
+
 ${
   isSmrt
     ? `var<workgroup> wg_tile_needs_cwbvh: atomic<u32>;
@@ -1570,17 +1594,36 @@ fn main(
     (native_physical_sun.moon_direction_world.y > -0.15);
   let evaluate_sun = ${isDebug ? "true" : "direct_enabled && (sun_active || moon_active)"};
 
+  ${primarySmrt?`
+  var tile_depth=0.0;var tile_position=vec3f(0);
+  if in_bounds&&evaluate_sun{tile_depth=textureLoad(contact_depth,vec2i(id.xy),0);}
+  let tile_valid=tile_depth>0.0&&tile_depth<=1.0;
+  if tile_valid{tile_position=deferred_reconstruct_position(id.xy,dims,tile_depth,settings.inverse_view_projection);}
+  if lid==0u{
+    wg_sun_tile_risk_clear=0u;
+    if arrayLength(&sun_risk)>=20u&&sun_risk[1u]==2u&&sun_risk[2u]==sun_params.dispatch_limits.z&&sun_params.dispatch_limits.z!=0u&&(sun_risk[19u]&4u)==0u{wg_sun_tile_risk_clear=1u;}
+  }
+  let root_risk_clear=workgroupUniformLoad(&wg_sun_tile_risk_clear)!=0u;
+  if !root_risk_clear{
+    wg_r_bounds[lid]=vec4f(select(vec3f(1e30),tile_position,tile_valid),0);
+    wg_sun_receiver_max[lid]=select(vec3f(-1e30),tile_position,tile_valid);
+    workgroupBarrier();
+    for(var stride=32u;stride>0u;stride>>=1u){if lid<stride{wg_r_bounds[lid]=min(wg_r_bounds[lid],wg_r_bounds[lid+stride]);wg_sun_receiver_max[lid]=max(wg_sun_receiver_max[lid],wg_sun_receiver_max[lid+stride]);}workgroupBarrier();}
+    if lid==0u{wg_sun_tile_risk_clear=u32(sun_tile_omitted_clear(wg_r_bounds[0].xyz,wg_sun_receiver_max[0],settings.camera_position_exposure.xyz,sun_params.sun_dir_tan.xyz,sun_params.sun_dir_tan.w,sun_params.dispatch_limits.z));}
+  }
+  let tile_risk_clear=workgroupUniformLoad(&wg_sun_tile_risk_clear)!=0u;
+  `:""}
   if (in_bounds) {
     let pixel = id.xy;
     let pixel_idx = pixel.y * dims.x + pixel.x;
-    let reverse_z = textureLoad(contact_depth, vec2i(pixel), 0);
+    let reverse_z = ${primarySmrt?"tile_depth":"textureLoad(contact_depth, vec2i(pixel), 0)"};
     if (!(reverse_z > 0.0 && reverse_z <= 1.0) || !evaluate_sun) {
       raw_vis_dist[pixel_idx] = sun_pack_raw(1.0, SUN_NO_HIT_DIST, false);
       ${certPixelAudit&&isSmrt?`atomicStore(&trace_audit[256u+pixel_idx*12u],260u);`:""}
       ${isSmrt ? "atomicOr(&wg_tile_vis_flags, 1u);\n      th_cert_packed = 128u;" : "textureStore(direct_out, vec2i(pixel), vec4f(1.0, 1.0, 1.0, 0.0));"}
     } else {
       let cam_pos = settings.camera_position_exposure.xyz;
-      let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
+      let position = ${primarySmrt?"tile_position":"deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection)"};
       let cam_dist = length(position - cam_pos);
       // Native and procedural depth share one jitter/projection. Only an
       // actually different current depth is an unrepresented receiver.
@@ -1717,7 +1760,7 @@ fn main(
           let o=primary_ray.originNear.xyz;let d=primary_ray.directionFar.xyz;
           primary_exit=gi_broad_scene_exit(o,d,primary_ray.directionFar.w,0u,sun_params.dispatch_limits.z);
           if primary_exit.valid{
-            primary_risk_clear=primary_exit.t<=primary_ray.originNear.w||gi_broad_uncertain_clear_from_source(o,o+d*primary_exit.t,0.0,0u,sun_params.dispatch_limits.z,0xfffffffdu);
+            primary_risk_clear=tile_risk_clear||primary_exit.t<=primary_ray.originNear.w||gi_broad_uncertain_clear_from_source(o,o+d*primary_exit.t,0.0,0u,sun_params.dispatch_limits.z,0xfffffffdu);
           }
         }
       }

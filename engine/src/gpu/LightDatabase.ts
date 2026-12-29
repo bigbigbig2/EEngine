@@ -1074,6 +1074,7 @@ export class GPULightCollection {
     const spotIdentities: number[] = [];
     const rectIdentities: number[] = [];
     const directionalIdentities: number[] = [];
+    const sourceRouteSemantics: string[]=[];
 
     let requestedDirectionalCount = 0;
     for (const light of lights) {
@@ -1091,6 +1092,7 @@ export class GPULightCollection {
         pointTable.set(slot, record);
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
           activePointIds.push(localLightId(slot, 0));
+          sourceRouteSemantics.push([localLightId(slot,0),record.flags,record.shadow_id,Number(record.quadratic_smooth>0),Number(record.radius>0)].join("/"));
           authoredSourceRadiometry ||= record.quadratic_smooth>0;
           shadowedLocalSources ||= light.casts_shadow;
           shadowedAuthoredRadiometry ||= light.casts_shadow && record.quadratic_smooth>0;
@@ -1105,6 +1107,7 @@ export class GPULightCollection {
         spotTable.set(slot, record);
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
           activeSpotIds.push(localLightId(slot, 1));
+          sourceRouteSemantics.push([localLightId(slot,1),record.flags,record.shadow_id,Number(record.quadratic_smooth>0),Number(record.radius>0)].join("/"));
           armedShadowedSpotSources ||= (record.flags & LIGHT_FLAG_CASTS_SHADOW)!==0;
           authoredSourceRadiometry ||= record.quadratic_smooth>0;
           shadowedLocalSources ||= light.casts_shadow;
@@ -1126,6 +1129,7 @@ export class GPULightCollection {
         rectAreaTable.set(slot, record);
         if (hasRadiance) {
           activeRectAreaIds.push(localLightId(slot, 2));
+          sourceRouteSemantics.push([localLightId(slot,2),record.flags,Number(record.quadratic_smooth>0),Number(authored!==undefined)].join("/"));
           authoredSourceRadiometry ||= record.quadratic_smooth>0 || authored!==undefined;
           shadowedLocalSources ||= light.casts_shadow;
           shadowedAuthoredRadiometry ||= light.casts_shadow && (record.quadratic_smooth>0 || authored!==undefined);
@@ -1160,9 +1164,10 @@ export class GPULightCollection {
 
     // Slots are the GPU addressing ABI, not stable scene identities. A same-count
     // replacement or same-kind reorder invalidates reservoirs carrying old slots.
-    // An edit to one existing light retains the slot owner and temporal revision.
+    // Continuous edits retain the owner. A discrete authored/visibility route
+    // change alters the actual estimator domain even at identical source ID.
     const nextTopologySig = [pointIdentities, spotIdentities, rectIdentities,
-      directionalIdentities, nextActiveIds].map(ids => ids.join(",")).join(":");
+      directionalIdentities, nextActiveIds,sourceRouteSemantics.sort()].map(ids => ids.join(",")).join(":");
     if (nextTopologySig !== this.lastTopologySignature) {
       this.lastTopologySignature = nextTopologySig;
       this.topologyRevision = (this.topologyRevision + 1) >>> 0;

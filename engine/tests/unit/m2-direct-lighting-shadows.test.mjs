@@ -160,7 +160,7 @@ test("M2-2 Local VSM: exact 90-degree cube-face UV remapping across all 6 faces 
   assert.match(samplingWgsl, /revert_m2_seam/);
 });
 
-test("M2-3 Unified 2-way local light routing & total retirement of restir_di.ts", () => {
+test("M2-3 Unified physical local light routing & total retirement of restir_di.ts", () => {
   assert.equal(existsSync(resolve(ENGINE_ROOT, "src/shaders/restir_di.ts")), false, "restir_di.ts must be deleted");
   assert.equal(LOCAL_LIGHT_DIRECT_MAX_SHADOWED, 8);
   assert.equal(LOCAL_LIGHT_DIRECT_MAX_TOTAL, 16);
@@ -175,7 +175,7 @@ test("M2-3 Unified 2-way local light routing & total retirement of restir_di.ts"
   );
   assert.equal(
     selectLocalLightRouting({ localLightCount: 8, hasDirectionalLights: false, hasShadowedRectAreaLights: false, hasLocalShadows: true }),
-    "direct"
+    "megaLightsV2"
   );
   assert.equal(
     selectLocalLightRouting({ localLightCount: 9, hasDirectionalLights: false, hasShadowedRectAreaLights: false, hasLocalShadows: true }),
@@ -187,7 +187,7 @@ test("M2-3 Unified 2-way local light routing & total retirement of restir_di.ts"
   );
   assert.equal(
     selectLocalLightRouting({ localLightCount: 17, hasDirectionalLights: false, hasShadowedRectAreaLights: false, hasLocalShadows: false }),
-    "megaLightsV2"
+    "direct"
   );
   assert.equal(
     selectLocalLightRouting({ localLightCount: 1, hasDirectionalLights: false, hasShadowedRectAreaLights: true, hasLocalShadows: false }),

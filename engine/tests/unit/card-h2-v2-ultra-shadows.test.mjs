@@ -158,9 +158,9 @@ test("Card H2 Pillar 1: BendSSS deleted, Scope 334 retired, SIGMA-Pyramid poster
   assert.match(s3, /1\.35/);
 });
 
-test("Card H2 Pillar 2: Heitz GGX VNDF split-lobe, 0.08 m bias, 16 B/px history, 158 deg fake pinhole & ReSTIR B retired", () => {
+test("Card H2 Pillar 2: Heitz GGX VNDF split-lobe, 0.08 m bias, 24 B/px current partitioned history, 158 deg fake pinhole & ReSTIR B retired", () => {
   assert.equal(MEGALIGHTS_V2_RAY_END_BIAS_M, 0.08);
-  assert.equal(MEGALIGHTS_V2_HISTORY_BYTES_PER_PIXEL, 16);
+  assert.equal(MEGALIGHTS_V2_HISTORY_BYTES_PER_PIXEL, 24);
   assert.equal(MEGALIGHTS_V2_PARAMS_BYTES, 48);
 
   // LocalVsmDirector retires 158 deg fake pinhole RectAreaLight, preserves static Point/Spot & marks overflow
@@ -623,4 +623,12 @@ test("R2.11 exact certificate distance support is at most six pixels",async()=>{
    assert.equal(!!(support&(1<<((dy+1)*3+dx+1))),nearest<=6);
   }
  }
+});
+
+
+test("actual map consumer filter keeps a real raytraced source identity for excluded point light",()=>{
+ const scene=new Scene();const a=new PointLight();const b=new PointLight();
+ for(const [i,l] of [a,b].entries()){l.casts_shadow=true;l.intensity=50;l.distance=15;l.position.set(i*3,3,2);l.updateMatrices();scene.lights.add(l);}
+ const director=new LocalVsmDirector();const r=director.prepare(scene.lights,[0,2,6],1,{enabled:true,raytracedShadowsEnabled:true,filterMode:"stable-pcf",normalBias:1.5,mapEligible:l=>l===a});
+ assert.equal(r.plan.lightCount,1);assert.equal(a._gpu_shadowmap_id,0);assert.equal(b._gpu_shadowmap_id,LOCAL_VSM_RAYTRACED_SHADOW_ID);
 });

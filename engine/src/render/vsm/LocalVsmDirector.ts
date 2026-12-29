@@ -27,6 +27,8 @@ export interface LocalVsmDirectorSettings {
   readonly normalBias: number;
   readonly maxLights?: number;
   readonly maxFaces?: number;
+  /** True only for sources with a real current map consumer. Exact shadow IDs remain independent. */
+  readonly mapEligible?:(light:Light)=>boolean;
 }
 
 export const DEFAULT_LOCAL_VSM_SETTINGS: Readonly<LocalVsmDirectorSettings> = Object.freeze({
@@ -187,7 +189,7 @@ export class LocalVsmDirector {
 
     if (settings.enabled && maxLights > 0 && maxFaces > 0) {
       for (const light of lights.elements) {
-        if (!light.casts_shadow || !hasPositiveRadiance(light)) {
+        if (!light.casts_shadow || !hasPositiveRadiance(light) || settings.mapEligible?.(light)===false) {
           continue;
         }
         const point = isPointLight(light);

@@ -9,7 +9,7 @@ test("R3 independent source private route/params preserve ordinary and zero-loca
   assert.equal(selectLocalLightRouting(demand),"direct");
   assert.equal(selectLocalLightRouting({...demand,hasShadowedSpotCoverageRisk:true}),"megaLightsV2");
   assert.equal(selectLocalLightRouting({...demand,localLightCount:0,hasShadowedSpotCoverageRisk:true}),"none");
-  assert.equal(selectLocalLightRouting({...demand,hasLocalShadows:true}),"direct");
+  assert.equal(selectLocalLightRouting({...demand,hasLocalShadows:true}),"megaLightsV2");
   assert.equal(selectLocalLightRouting({...demand,hasIndependentSourceClosures:true}),"megaLightsV2");
   assert.equal(selectLocalLightRouting({...demand,localLightCount:0,hasIndependentSourceClosures:true}),"none");
   assert.equal(selectLocalLightRouting({...demand,localLightCount:0,hasDirectionalLights:true,hasIndependentSourceClosures:true}),"direct");

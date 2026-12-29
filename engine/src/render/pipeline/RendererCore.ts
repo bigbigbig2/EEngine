@@ -546,6 +546,7 @@ export class Renderer {
       hasLocalContactShadows: false,
       hasIndependentSourceClosures: native.hasDeferredIndependent,
       hasTransmissiveShadowCasters: hasTransmissiveLocalShadows,
+      hasShadowedLocalSources:rawLocalLightDemand.localSourceShadowCasters,
       ...(aoEnabled ? { aoMode: ao.mode } : {})
     };
     const localLightRouting = selectLocalLightRouting({
@@ -554,6 +555,7 @@ export class Renderer {
       hasShadowedRectAreaLights: localLightDemand.hasShadowedRectAreaLights,
       hasLocalShadows: localLightDemand.localShadowCasters,
       hasTransmissiveShadowCasters: hasTransmissiveLocalShadows,
+      hasShadowedLocalSources:localLightDemand.localSourceShadowCasters,
       hasIndependentSourceClosures: localLightDemand.hasIndependentSourceClosures,
       hasAuthoredSourceRadiometry: localLightDemand.hasAuthoredSourceRadiometry,
       hasShadowedSpotCoverageRisk: localLightDemand.hasShadowedSpotCoverageRisk
@@ -646,7 +648,7 @@ export class Renderer {
             (rawLocalLightDemand.localSourceShadowCasters&&publication.transparentRoutes.some(route=>!route.unlit&&!route.refractive&&
               ((route.order==="oit"&&hasOit)||(route.order==="separate"&&hasSeparateTranslucency)))) ||
             localLightDemand.authoredSourceShadowsRequired ||
-            localLightDemand.localLightCount > 8));
+            (this._vsmSettings.localShadowsEnabled&&rawLocalLightDemand.localSourceShadowCasters)));
       // LPT scheduling: enqueue the heaviest PSOs first so they never form a long tail at the end of the worker queue.
       if (hasRefractiveTransmission) {
         jobs.push(state.solidGlassRefraction.prepareSharedTransport());
@@ -5997,14 +5999,12 @@ export class Renderer {
       let localVsmPlan: LocalVsmFramePlan | null = null;
       let localVsmShadowIdsChanged = false;
       if (firstWorldView) {
-        let activeLocalCount = 0;
         let activeShadowedPunctualCount = 0;
         for (const light of scene.lights.elements) {
           const i = light.intensity;
           const col = light.color;
           if (i > 1e-5 && (col[0]! > 1e-5 || col[1]! > 1e-5 || col[2]! > 1e-5)) {
             if (light.type !== "directional") {
-              activeLocalCount++;
               if (light.type !== "rect-area" && light.casts_shadow) {
                 activeShadowedPunctualCount++;
               }
@@ -6035,19 +6035,19 @@ export class Renderer {
             }
           );
         }
-        // M2 Unified 2-Way Routing: when > 16 active local lights route to all-stochastic MegaLightsV2
-        // with CWBVH-8 active, bypass Local VSM completely so 24-64 lights never thrash the 1024-slot
-        // physical atlas or drop pages (<= 8 shadowed punctual lights retain deterministic Local VSM).
-        const megaLightsOwnsAllShadows =
-          !captureAmortizationOff("revert.m2-megalights-roofline") &&
-          activeLocalCount > 16 &&
-          !scene.volumetrics.enabled;
+        // Each mapped light has a real deterministic consumer (opaque, fog,
+        // or translucency); many other lights no longer revoke all maps.
+        // A map is never produced merely because a light exists.
+        const hasForwardMapReceiver=runtime.nativeMaterials!.publication.transparentRoutes.some(route=>!route.unlit&&!route.refractive&&((route.order==="oit"&&runtime.oitInstanceCount>0)||(route.order==="separate"&&runtime.separateTranslucencyCount>0)));
+        const hasOpaqueMapReceiver=runtime.nativeMaterials!.hasOpaqueLit;
+        const hasLocalVsmConsumer=activeShadowedPunctualCount>0&&(hasOpaqueMapReceiver||hasForwardMapReceiver);
+        const hasFogShadowConsumer=froxelFogActive&&scene.volumetrics.heightFog.localLighting&&scene.volumetrics.heightFog.shadows;
         const localVsmAllowed =
           !bootstrapShading &&
           hasLit &&
           this._shadowVisibilityEnabled &&
           this._vsmSettings.localShadowsEnabled &&
-          !megaLightsOwnsAllShadows &&
+          hasLocalVsmConsumer &&
           localVsmPipelinesReady &&
           world.vsm !== null &&
           world.vsm.profile !== "shadow-disabled" &&
@@ -6063,13 +6063,14 @@ export class Renderer {
             enabled: localVsmAllowed,
             raytracedShadowsEnabled:
               !bootstrapShading &&
-              hasLit &&
+              (hasLit||hasFogShadowConsumer) &&
               this._shadowVisibilityEnabled &&
               this._vsmSettings.localShadowsEnabled,
             filterMode: this._vsmSettings.localShadowFilterMode,
             normalBias: this._vsmSettings.localShadowNormalBias,
             maxLights: 8,
-            maxFaces: 48
+            maxFaces: 48,
+            mapEligible:light=>hasForwardMapReceiver||(hasOpaqueMapReceiver&&internalQuadraticSmooth(light)<=0)
           }
         );
         localVsmPlan = localVsmPrepared.plan;
@@ -6142,7 +6143,7 @@ export class Renderer {
           environment.lights.hasArmedShadowedSpotSources ||
           (runtime.nativeMaterials!.hasDeferredIndependent && environment.lights.hasShadowedLocalSources) ||
           environment.lights.hasShadowedAuthoredRadiometry ||
-          environment.lights.activeLocalLightIds.length > 8);
+          (this._vsmSettings.localShadowsEnabled&&environment.lights.hasShadowedLocalSources));
       const reflectionsWantWorldQuery = !bootstrapShading && reflectionEnabled && hasLit;
       const worldQueryDemand: WorldSceneQueryDemand = {
         gi: giConsumed,
@@ -7872,7 +7873,7 @@ export class Renderer {
         // Actual transparent direct/indirect qualification belongs to its own current receiver product, not a fabricated opaque surface producer.
         if (actualDeferred && (lights.activeLocalLightIds.length > 0 || lights.directionalLights.count > 0)) {
           demand.localLights = ["surface"];
-          if (worldQueryDemand.shadows && selectLocalLightRouting({ localLightCount: lights.activeLocalLightIds.length, hasDirectionalLights: lights.directionalLights.count > 0, hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights, hasLocalShadows: Boolean(localVsmPlan?.active && world.vsm?.atlasDepth), hasTransmissiveShadowCasters: false, hasIndependentSourceClosures: runtime.nativeMaterials!.hasDeferredIndependent, hasAuthoredSourceRadiometry: lights.hasAuthoredSourceRadiometry, hasShadowedSpotCoverageRisk: lights.hasArmedShadowedSpotSources }) === "megaLightsV2") worldConsumers.push("local");
+          if (worldQueryDemand.shadows && selectLocalLightRouting({ localLightCount: lights.activeLocalLightIds.length, hasDirectionalLights: lights.directionalLights.count > 0, hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights, hasLocalShadows: Boolean(localVsmPlan?.active && world.vsm?.atlasDepth), hasTransmissiveShadowCasters: viewVisibility.localLightsOverlapTransparentCasters, hasShadowedLocalSources:lights.hasShadowedLocalSources, hasIndependentSourceClosures: runtime.nativeMaterials!.hasDeferredIndependent, hasAuthoredSourceRadiometry: lights.hasAuthoredSourceRadiometry, hasShadowedSpotCoverageRisk: lights.hasArmedShadowedSpotSources }) === "megaLightsV2") worldConsumers.push("local");
         }
         if(hasOit)demand.transparency=["environment"];
         if(hasSeparateTranslucency)demand.separate=["compose"];

@@ -237,6 +237,7 @@ function compileSceneGraph(
         hasDirectionalLights: lights.directionalLights.count > 0,
         hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights,
         hasLocalShadows: Boolean(frame.localVsm?.active),
+        hasShadowedLocalSources: lights.hasShadowedLocalSources,
         hasAuthoredSourceRadiometry: lights.hasAuthoredSourceRadiometry,
         hasShadowedSpotCoverageRisk: lights.hasArmedShadowedSpotSources
       }) === "megaLightsV2";
@@ -2419,12 +2420,14 @@ function compileSceneGraph(
           authoredSourceShadowsRequired: frame.authoredSourceShadowsRequired,
           hasShadowedRectAreaLights: frame.view.environment.lights.hasShadowedRectAreaLights,
           hasShadowedSpotCoverageRisk: frame.view.environment.lights.hasArmedShadowedSpotSources,
+          hasShadowedLocalSources: frame.view.environment.lights.hasShadowedLocalSources,
           hasUnshadowedRectAreaLights: frame.view.environment.lights.hasUnshadowedRectAreaLights,
           hasPunctualLocalLights: frame.view.environment.lights.hasPunctualLocalLights,
           activeShadowedRectAreaLightCount: frame.view.environment.lights.activeShadowedRectAreaLightCount,
           hasDirectionalLights: frame.view.environment.lights.directionalLights.count > 0,
           admittedLocalLightCount: frame.view.environment.lights.activeLocalLightIds.length,
           localLightsOverlapTransparentCasters: frame.localLightsOverlapTransparentCasters ?? false,
+          broadUncertainRisk: frame.worldQuery?.owner.prepareCurrentRisk(command) ?? null,
           hasMovingInstances: frame.hasMovingInstances === true,
           autoExposureEnabled: frame.autoExposureEnabled === true,
           preExposure: frame.autoExposureEnabled === true ? undefined : frame.preExposure.multiplier,

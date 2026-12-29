@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   megaLightsPackRadianceCpu as pack, megaLightsUnpackRadianceCpu as unpack,
-  megaLightsRadianceBufferBytes, megaLightsDiscreteTicketsCpu,
+  megaLightsRadianceBufferBytes, megaLightsDetRadianceBufferBytes, megaLightsDiscreteTicketsCpu,
+  selectLocalLightRouting,packMegaLightsV2Params,megaLightsV2StochRayGenWgsl,
   megaLightsV2DetDirectWgsl,megaLightsV2ShadeLitStochWgsl,megaLightsV2TemporalAccumWgsl,megaLightsV2ReblurLiteWgsl
 } from "../../.test-dist/shaders/lighting/megalights_v2.js";
 const f=Math.fround;
@@ -46,10 +47,12 @@ test("true rare compensation beyond both old 32768 and FP16 ranges retains origi
 test("packed tail covers odd extents and concurrent independent half-word writes",()=>{
   for(const n of [1,2,3,127,128,129,640*360]){
     const bytes=megaLightsRadianceBufferBytes(n);
-    assert.equal(bytes,Math.max(12,n*8+Math.ceil(n/2)*4));
+    assert.equal(bytes,Math.max(12,n*8+Math.ceil(n/2)*8));
     for(const pi of [0,n-1]){
       assert.ok(2*pi+1<2*n);
       assert.ok((2*n+(pi>>>1))*4+4<=bytes);
+      assert.ok((2*n+Math.ceil(n/2)+(pi>>>1))*4+4<=bytes);
+      assert.equal(megaLightsDetRadianceBufferBytes(n),bytes+Math.ceil(n/32)*4);
     }
   }
   const seqs=[[0,1,2,3],[0,2,1,3],[0,2,3,1],[2,3,0,1],[2,0,3,1],[2,0,1,3]];
@@ -87,4 +90,31 @@ test("production direct consumers share material aperture, exact scaled sample a
   const reblur=megaLightsV2ReblurLiteWgsl(true);
   assert.match(reblur,/ml_unpack_radiance\(det_pk\.x,scale\)/);
   assert.match(reblur,/select\(0\.0,-1\.0,visibility_pending\)/);
+});
+
+test("ordinary local light routing depends on real shadow/source domain, never light count or scene-wide transparency as a stochastic mode",()=>{
+ const d={hasDirectionalLights:false,hasShadowedRectAreaLights:false,hasLocalShadows:false};
+ for(const localLightCount of [1,8,9,16,17,4096]){
+   assert.equal(selectLocalLightRouting({...d,localLightCount}),"direct");
+   assert.equal(selectLocalLightRouting({...d,localLightCount,hasShadowedLocalSources:true}),"megaLightsV2");
+ }
+ const p=packMegaLightsV2Params({preExposure:1,prevPreExposure:1,frameIndex:1,cwbvhActive:true,localVsmActive:false,temporalValid:true,hasPrevDepth:true,hasTransparent:true,admittedLightCount:9,riskLease:0x12345678});
+ assert.equal(new Uint32Array(p)[7],0x12345678);
+ const det=megaLightsV2DetDirectWgsl(true,true),ray=megaLightsV2StochRayGenWgsl(true);
+ assert.match(det,/gi_broad_exact_shadow_omitted_clear\(p,light,pad/);
+ assert.match(det,/ml_det_partition &=~\(1u<<l_shid\)/);
+ assert.match(ray,/ml_active_partition=ml_partition_read\(ml_det_partition_in/);
+ assert.match(ray,/atomicAnd\(&wg_map_det_all/);
+ assert.doesNotMatch(ray,/fn gi_broad_uncertain_heap_clear/);
+ assert.match(ray,/wg_actual_demand[\s\S]+workgroupUniformLoad\(&wg_tile_valid_u\)==0u/);
+});
+test("exact map partition rejects different physical owners in temporal, quad and spatial consumers",()=>{
+ // All 256 masks remain distinct; the receiver/independent flags are exact,
+ // and no hash or candidate prefix can alias a different map membership.
+ const keys=new Set();for(let m=0;m<256;m++)for(let f=0;f<4;f++)keys.add(0x8000|f<<8|m);
+ assert.equal(keys.size,1024);
+ for(const inplace of [false,true]){const t=megaLightsV2TemporalAccumWgsl(inplace);assert.match(t,/ml_partition_compatible\(ph.w,ml_current_partition\)/);}
+ const motion=megaLightsV2TemporalAccumWgsl(false);assert.match(motion,/ml_partition_compatible\(act_partition,ml_current_partition\)/);
+ assert.match(motion,/if is_active&&\(req.y&ML_REQ_HAS_STOCH\)==0u/);
+ const spatial=megaLightsV2ReblurLiteWgsl();assert.match(spatial,/ml_partition_compatible\(wg_ml_scale\[nidx\]>>16u,center_partition\)/);
 });

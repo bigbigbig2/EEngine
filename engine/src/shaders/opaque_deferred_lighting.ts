@@ -5152,14 +5152,14 @@ fn primary_observation(raw:vec4u,p:vec3f)->PrimaryObservation{
  let dims=settings.dimensions.xy;let p=vec2i(s.pixel);
  var le=vec3f(0.0);var lm=vec3f(0.0);var localOk=(primary_control.flags.w&2u)!=0u;
  ${mega?`
- let np=dims.x*dims.y;let detBase=2u*np+((np+1u)>>1u)+((np+31u)>>5u);
+ let np=dims.x*dims.y;let detBase=2u*np+2u*((np+1u)>>1u)+((np+31u)>>5u);
  let tile=native_direct_source_tile_index(id.xy,dims.x);
  let at=detBase+4u*tile;
  var detOk=primary_control.flags.z==0u;var need=(primary_control.flags.w&1u)!=0u||primary_control.flags.z==0u;
  if primary_control.flags.z!=0u&&at+3u<arrayLength(&local_det){
    let raw=vec4u(local_det[at],local_det[at+1u],local_det[at+2u],local_det[at+3u]);
    let d=primary_observation(raw,s.p);if d.valid{le=d.e;lm=d.m;detOk=true;}
-   let idx=s.pixel.y*dims.x+s.pixel.x;let wi=2u*np+((np+1u)>>1u)+(idx>>5u);
+   let idx=s.pixel.y*dims.x+s.pixel.x;let wi=2u*np+2u*((np+1u)>>1u)+(idx>>5u);
    need=need||((local_det[wi]>>(idx&31u))&1u)!=0u;
  }
  if detOk&&!need{localOk=true;}

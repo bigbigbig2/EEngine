@@ -209,6 +209,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveLocalContactShadows?: boolean;
   readonly hasShadowedRectAreaLights?: boolean;
   readonly hasShadowedSpotCoverageRisk?: boolean;
+  readonly hasShadowedLocalSources?: boolean;
   readonly hasIndependentSourceClosures?: boolean;
   readonly hasAuthoredSourceRadiometry?: boolean;
   readonly authoredSourceShadowsRequired?: boolean;
@@ -219,6 +220,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasDirectionalLights?: boolean;
   readonly admittedLocalLightCount?: number;
   readonly localLightsOverlapTransparentCasters?: boolean;
+  readonly broadUncertainRisk?: import("../gi/GiBroadUncertainRisk.js").GiBroadUncertainRiskResources | null;
   readonly hasMovingInstances?: boolean;
   readonly autoExposureEnabled?: boolean;
   readonly cameraUnjitteredViewProj?: ArrayLike<number>;
@@ -3527,6 +3529,7 @@ export class NativeSurface {
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
         hasShadowedRectAreaLights: resolve?.hasShadowedRectAreaLights,
         hasShadowedSpotCoverageRisk: resolve?.hasShadowedSpotCoverageRisk,
+        hasShadowedLocalSources: resolve?.hasShadowedLocalSources,
         hasIndependentSourceClosures: resolve?.hasIndependentSourceClosures,
         hasAuthoredSourceRadiometry: resolve?.hasAuthoredSourceRadiometry,
         authoredSourceShadowsRequired: resolve?.authoredSourceShadowsRequired,
@@ -3537,6 +3540,7 @@ export class NativeSurface {
         hasDirectionalLights: resolve?.hasDirectionalLights,
         admittedLocalLightCount: resolve?.admittedLocalLightCount,
         localLightsOverlapTransparentCasters: resolve?.localLightsOverlapTransparentCasters,
+        broadUncertainRisk: resolve?.broadUncertainRisk,
         hasMovingInstances: resolve?.hasMovingInstances,
         autoExposureEnabled: resolve?.autoExposureEnabled,
         cameraUnjitteredViewProj: resolve?.cameraUnjitteredViewProj,
