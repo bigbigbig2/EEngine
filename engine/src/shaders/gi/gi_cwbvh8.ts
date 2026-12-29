@@ -1299,9 +1299,11 @@ export function giCwbvh8TraceWgsl(
   screenCandidate = false,
   compactFacts=false,
   specialization?:GiExactTraceSpecialization,
-  selectedOrder=false
+  selectedOrder=false,
+  currentAddressHints=false
 ): string {
   if(selectedOrder&&(!compactFacts||sortedOrder||screenCandidate||multiWave||!cachedTriangles||specialization?.accountWork!==false))throw new Error("Selected current world events require the certified compact single-wave physical profile");
+  if(currentAddressHints&&(!compactFacts||sortedOrder||selectedOrder||multiWave||!cachedTriangles||specialization?.accountWork!==false||specialization?.opticalClosest!==true||specialization?.prefilledFacts===true))throw new Error("Direct current addresses require an actual certified compact primary profile");
   if(screenCandidate&&(!cachedTriangles||sortedOrder))throw new Error("Screen seed requires current cached exact closest-ray profile");
   const withDistance=specialization?.distance??true,withDomain=specialization?.domain??true;
   const opticalClosest=specialization?.opticalClosest??false,accountWork=specialization?.accountWork??true;
@@ -1891,9 +1893,9 @@ fn gi_try_prefilled_fact(rayIdx:u32)->bool{
 // proving the complete finite competition. Revalidate original ray bits,
 // current retained source and exact V5 triangle. This is the same native
 // fact owner, not a second traversal or representative-plane intersection.
-${selectedOrder&&compactFacts&&cachedTriangles&&!accountWork?`
+${(selectedOrder||currentAddressHints)&&compactFacts&&cachedTriangles&&!accountWork?`
 fn gi_try_current_address(rayIdx:u32)->bool{
-  if gi_sorted_ray_ids[15u]!=${GI_CURRENT_ADDRESS_HINT_MAGIC}u{return false;}
+  ${selectedOrder?`if gi_sorted_ray_ids[15u]!=${GI_CURRENT_ADDRESS_HINT_MAGIC}u{return false;}`:""}
   let hint=gi_hits[rayIdx];
   if hint.work.w!=${GI_CURRENT_ADDRESS_HINT_MAGIC}u{return false;}
   // A failed or stale hint cannot survive in the raw fact arena.
@@ -2605,7 +2607,7 @@ fn gi_cwbvh8_trace(
   }
 
   ${prefilledFacts?"if gi_try_prefilled_fact(rayIdx){return;}":""}
-  ${selectedOrder&&compactFacts&&cachedTriangles&&!accountWork?"if gi_try_current_address(rayIdx){return;}":""}
+  ${(selectedOrder||currentAddressHints)&&compactFacts&&cachedTriangles&&!accountWork?"if gi_try_current_address(rayIdx){return;}":""}
   var initBestT = gi_rays[rayIdx].directionFar.w;
   wg_tr_ctx[lid] = 1u;
   wg_tr_ctx[${GI_CWBVH8_WORKGROUP}u + lid] = 0u;

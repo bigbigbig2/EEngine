@@ -159,15 +159,16 @@ fn main(@builtin(global_invocation_id) id:vec3u){
    *  be consumed as a material. Full exact path remains the explicit fallback. */
   nextResetGate?: { readonly buffer: GPUBuffer; readonly offset: number };
   traceCompact(command:GPUCommandContext,query:GiSceneQuery,rays:GPUBuffer,facts:GPUBuffer,count:number,
-    indirect:GPUBuffer,offset=16,solidSpawn=false,screenCandidates?:GPUBuffer,externalPass?:GPUComputePassEncoder,allowPrefilledFacts=false,selectedIndices?:GPUBuffer):void{
+    indirect:GPUBuffer,offset=16,solidSpawn=false,screenCandidates?:GPUBuffer,externalPass?:GPUComputePassEncoder,allowPrefilledFacts=false,selectedIndices?:GPUBuffer,currentAddressHints=false):void{
     const resetGate=this.nextResetGate;this.nextResetGate=undefined;
     if(!Number.isSafeInteger(count)||count<0||count>this.capacity||rays.size<count*GI_SCENE_RAY_BYTES||facts.size<count*GI_SCENE_HIT_FACT_BYTES)
       throw new RangeError("Compact exact query exceeds admitted ray/fact span");
     if(count===0)return;
-    if(!this.canTraceRawQualified(command,query)||!(query.compactFactTraceReady(solidSpawn,false,false,selectedIndices!==undefined)||allowPrefilledFacts&&query.compactFactTraceReady(solidSpawn,false,true)))throw new Error("Compact exact query profile or current zero-Alpha proof unavailable");
+    const currentReady=currentAddressHints?query.compactFactTraceReady(solidSpawn,!!screenCandidates&&screenCandidates.size>=count*16,false,false,true):query.compactFactTraceReady(solidSpawn,false,false,selectedIndices!==undefined)||allowPrefilledFacts&&query.compactFactTraceReady(solidSpawn,false,true);
+    if(!this.canTraceRawQualified(command,query)||!currentReady)throw new Error("Compact exact query profile or current zero-Alpha proof unavailable");
     this.observe(command);
     query.encode(command,rays,facts,count,0,0,undefined,indirect,offset,offset,undefined,false,
-      externalPass?{pass:externalPass,reset:this.pipelines[5],resetGate}:undefined,solidSpawn,false,false,undefined,screenCandidates,true,allowPrefilledFacts,selectedIndices);
+      externalPass?{pass:externalPass,reset:this.pipelines[5],resetGate}:undefined,solidSpawn,false,false,undefined,screenCandidates,true,allowPrefilledFacts,selectedIndices,currentAddressHints);
   }
   canTraceRawQualified(command:GPUCommandContext,query:GiSceneQuery):boolean {
     return query.hasQualifiedZeroAlphaGeometry(command)&&!captureAmortizationOff("revert.transport-exact-zero-alpha");

@@ -66,14 +66,53 @@ export function giAddressedWorldGeometryWgsl(leaseExpression:string):string{retu
 // The microtile support and actual uncovered-source competition are geometry
 // facts, independent of material bandwidth or current lighting availability.
 struct CoveredWorldHit{valid:bool,t:f32,bounds:vec2f,sourceKey:u32,triangle:u32}
+// A near-face rounding extension is a geometry proof, not a looser hit
+// tolerance. Inspect every cell touching the padded extension segment at
+// the SAME level. Only complete empty occupancy or the exact same uniquely
+// represented triangle may allow the additional interval. Adjacent merged
+// triangles, another owner, unknown occupancy or out-of-domain all fail.
+fn covered_world_high_extension(ray:Ray,q:GiWorldCardGridHit,high:f32,expanded:f32,margin:f32,source:u32,merged:u32)->bool{
+ if source==0u||merged==0u||!(expanded>high)||!gi_wcg_coverage(q.owner-1u){return false;}
+ let a=ray.origin+ray.direction*high;let b=ray.origin+ray.direction*expanded;
+ let gridMin=gi_wcg_min(q.level);let span=gi_world_card_grid_size(q.level);
+ let magnitude=max(abs(ray.origin),max(abs(gridMin),max(abs(a),abs(b))));
+ let pad=max(margin,1.907348633e-6*max(magnitude.x,max(magnitude.y,magnitude.z)));
+ let lo=min(a,b)-vec3f(pad);let hi=max(a,b)+vec3f(pad);
+ if gi_wcg_word(10u)!=0u{
+   let domainLo=bitcast<vec3f>(vec3u(gi_wcg_word(12u),gi_wcg_word(13u),gi_wcg_word(14u)));
+   let domainHi=bitcast<vec3f>(vec3u(gi_wcg_word(16u),gi_wcg_word(17u),gi_wcg_word(18u)));
+   if !all(lo>=domainLo)||!all(hi<=domainHi){return false;}
+ }
+ let r0=(lo-gridMin)/span;let r1=(hi-gridMin)/span;
+ if !all(r0>=vec3f(0))||!all(r1<vec3f(f32(GI_WCG_DIM))){return false;}
+ let first=vec3i(floor(r0));let last=vec3i(floor(r1));let count=last-first+vec3i(1);
+ if any(count<=vec3i(0))||any(count>vec3i(2)){return false;}
+ for(var z=first.z;z<=last.z;z++){for(var y=first.y;y<=last.y;y++){for(var x=first.x;x<=last.x;x++){
+   let cell=gi_wcg_address(vec3i(x,y,z),q.level);
+   if cell==GI_WCG_INVALID{return false;}
+   if gi_wcg_word(cell)==0u{continue;}
+   if gi_world_card_grid_owner(cell)!=q.owner||gi_wcg_word(cell+9u)!=GI_WCG_PLANE_READY||
+      gi_wcg_word(cell+12u)!=source||gi_wcg_word(cell+15u)!=merged{return false;}
+ }}}
+ return true;
+}
 fn covered_world_hit(ray:Ray,q:GiWorldCardGridHit,near:f32,limit:f32,margin:f32)->CoveredWorldHit{
  var out:CoveredWorldHit;let plane=gi_world_card_grid_exact_plane(q.cell,q.level);let nd=dot(plane.xyz,ray.direction);
  if q.kind!=1u||q.owner==0u||!gi_field_unit(plane.xyz)||abs(nd)<=1e-6{return out;}
  let t=(plane.w-dot(plane.xyz,ray.origin-gi_wcg_cell_center(q.cell,q.level)))/nd;
- let low=max(near,q.tEnter);let high=min(limit,q.tExit);
- if !(t>=low&&t<=high&&high>=low)||!gi_world_card_grid_geometry_covered(q.cell,q.level,ray.origin+t*ray.direction,margin/abs(nd))||
-   !gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,high,${leaseExpression}){return out;}
+ let low=max(near,q.tEnter);var high=min(limit,q.tExit);
  let source=gi_wcg_word(q.cell+12u);let merged=gi_wcg_word(q.cell+15u);
+ if !(t>=low&&high>=low){return out;}
+ // Only the exact-address proof supplies a nonzero margin. An ordinary
+ // broad-radiance query keeps its original strictly clipped interval.
+ var riskProven=false;
+ if margin>0.0&&abs(t-high)<=margin&&high==q.tExit{
+   let expanded=min(limit,high+margin);
+   if covered_world_high_extension(ray,q,high,expanded,margin,source,merged)&&
+      gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,expanded,${leaseExpression}){high=expanded;riskProven=true;}
+ }
+ if !(t<=high)||!gi_world_card_grid_geometry_covered(q.cell,q.level,ray.origin+t*ray.direction,margin/abs(nd))||
+   (!riskProven&&!gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,high,${leaseExpression})){return out;}
  out.valid=true;out.t=t;out.bounds=vec2f(low,high);out.sourceKey=select(0xffffffffu,source-1u,source>0u);out.triangle=select(0xffffffffu,merged-1u,merged>0u);return out;
 }
 `;}

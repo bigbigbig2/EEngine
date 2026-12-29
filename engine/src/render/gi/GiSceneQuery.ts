@@ -146,6 +146,7 @@ interface TracePipelinePair {
   readonly screenCandidate?:boolean;
   readonly compactFacts?:boolean;
   readonly selectedOrder?:boolean;
+  readonly currentAddressHints?:boolean;
   readonly specialization?:GiExactTraceSpecialization;
 }
 
@@ -369,9 +370,10 @@ function compileCachedTracePipeline(
   device: GPUDevice,
   bankCount = 1,
   priority = PipelineCompilationPriority.Normal,
-  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH,partial=false,withWpo=false,solidSpawn=false,certified=false,accountHeaders=true,screenCandidate=false,compactFacts=false,specialization?:GiExactTraceSpecialization,selectedOrder=false
+  stackDepth = GI_CWBVH8_LDS_STACK_DEPTH,partial=false,withWpo=false,solidSpawn=false,certified=false,accountHeaders=true,screenCandidate=false,compactFacts=false,specialization?:GiExactTraceSpecialization,selectedOrder=false,currentAddressHints=false
 ): Promise<TracePipelinePair | null> {
   if(selectedOrder&&(!certified||!compactFacts||screenCandidate))return Promise.resolve(null);
+  if(currentAddressHints&&(!certified||!compactFacts||selectedOrder||specialization?.accountWork!==false||specialization?.opticalClosest!==true||specialization?.prefilledFacts))return Promise.resolve(null);
   const minStorage = giCwbvh8TraceStorageBindings(bankCount)+2*Number(screenCandidate)+Number(selectedOrder)-2*Number(specialization?.distance===false);
   if (device.limits.maxStorageBuffersPerShaderStage < minStorage) {
     return Promise.resolve(null);
@@ -382,14 +384,14 @@ function compileCachedTracePipeline(
     byDepth = new Map();
     cachedTracePipelineCache.set(device, byDepth);
   }
-  const key=stackDepth+(partial?128:0)+(withWpo?256:0)+(solidSpawn?512:0)+(certified?1024:0)+(accountHeaders?0:2048)+bankCount*4096+(screenCandidate?65536:0)+(compactFacts?131072:0)+(specialization?262144*(1+Number(specialization.distance)+2*Number(specialization.domain)+4*Number(specialization.opticalClosest)+8*Number(specialization.accountWork)+16*Number(specialization.prefilledFacts===true)):0)+(selectedOrder?33554432:0);
+  const key=stackDepth+(partial?128:0)+(withWpo?256:0)+(solidSpawn?512:0)+(certified?1024:0)+(accountHeaders?0:2048)+bankCount*4096+(screenCandidate?65536:0)+(compactFacts?131072:0)+(specialization?262144*(1+Number(specialization.distance)+2*Number(specialization.domain)+4*Number(specialization.opticalClosest)+8*Number(specialization.accountWork)+16*Number(specialization.prefilledFacts===true)):0)+(selectedOrder?33554432:0)+(currentAddressHints?67108864:0);
   let pending = byDepth.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    const suffix = (stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`)+(solidSpawn?" solid-spawn":"")+(certified?" topology-certified":accountHeaders?"":" production-queue");
+    const suffix = (stackDepth === GI_CWBVH8_LDS_STACK_DEPTH ? "" : ` s${stackDepth}`)+(solidSpawn?" solid-spawn":"")+(certified?" topology-certified":accountHeaders?"":" production-queue")+(currentAddressHints?" current-address":"");
     const module = lazyPipelineShaderModule(device,()=>({
       label: `GI Merged-CWBVH-8 trace (VG-direct${suffix})`,
-      code: giMissingLeafFeedbackWgsl(giCwbvh8TraceWgsl(true, bankCount, false, stackDepth, multiWave,withWpo,solidSpawn,accountHeaders,screenCandidate,compactFacts,specialization,selectedOrder),partial)
+      code: giMissingLeafFeedbackWgsl(giCwbvh8TraceWgsl(true, bankCount, false, stackDepth, multiWave,withWpo,solidSpawn,accountHeaders,screenCandidate,compactFacts,specialization,selectedOrder,currentAddressHints),partial)
     }));
     const wave0Job = compile.run(
       () =>
@@ -417,7 +419,7 @@ function compileCachedTracePipeline(
       wave0,
       cont,
       multiWave,
-      accountsHeaders:multiWave&&accountHeaders,screenCandidate,compactFacts,specialization,selectedOrder
+      accountsHeaders:multiWave&&accountHeaders,screenCandidate,compactFacts,specialization,selectedOrder,currentAddressHints
     }));
     byDepth.set(key, pending);
     const mapRef = byDepth;
@@ -1103,12 +1105,12 @@ export class GiSceneQuery extends GiGpuOwner {
   }
   private readonly compactFactPairs=new Map<number,TracePipelinePair>();
   private readonly compactFactPending=new Map<number,Promise<boolean>>();
-  private compactFactKey(solidSpawn:boolean,screenCandidate:boolean,prefilledFacts=false,selectedOrder=false):number{return Number(solidSpawn)+2*Number(screenCandidate)+4*Number(captureAmortizationOff("revert.transport-certified-query-wave"))+8*Number(prefilledFacts)+16*Number(selectedOrder);}
-  compactFactTraceReady(solidSpawn=false,screenCandidate=false,allowPrefilledFacts=false,selectedOrder=false):boolean{return this.compactFactPairs.has(this.compactFactKey(solidSpawn,screenCandidate,allowPrefilledFacts,selectedOrder));}
+  private compactFactKey(solidSpawn:boolean,screenCandidate:boolean,prefilledFacts=false,selectedOrder=false,currentAddressHints=false):number{return Number(solidSpawn)+2*Number(screenCandidate)+4*Number(captureAmortizationOff("revert.transport-certified-query-wave"))+8*Number(prefilledFacts)+16*Number(selectedOrder)+32*Number(currentAddressHints);}
+  compactFactTraceReady(solidSpawn=false,screenCandidate=false,allowPrefilledFacts=false,selectedOrder=false,currentAddressHints=false):boolean{return this.compactFactPairs.has(this.compactFactKey(solidSpawn,screenCandidate,allowPrefilledFacts,selectedOrder,currentAddressHints));}
   /** GI source reuse needs the exact production cache address, not restored diagnostic counters. */
   compactSourceFactReady(solidSpawn=false):boolean{return this.clusterHeadersEnabled&&!captureAmortizationOff("revert.transport-certified-query-wave")&&this.compactFactTraceReady(solidSpawn,false,false);}
-  prepareCompactFactTrace(solidSpawn=false,screenCandidate=false,allowPrefilledFacts=false,selectedOrder=false):Promise<boolean>{
-    const key=this.compactFactKey(solidSpawn,screenCandidate,allowPrefilledFacts,selectedOrder);
+  prepareCompactFactTrace(solidSpawn=false,screenCandidate=false,allowPrefilledFacts=false,selectedOrder=false,currentAddressHints=false):Promise<boolean>{
+    const key=this.compactFactKey(solidSpawn,screenCandidate,allowPrefilledFacts,selectedOrder,currentAddressHints);
     if(this.compactFactPairs.has(key))return Promise.resolve(true);
     const prior=this.compactFactPending.get(key);if(prior)return prior;
     if(this.stackOptions!==undefined||!this.standaloneTraceSupported||screenCandidate&&(!this.clusterHeadersEnabled||!this.rasterSpawnRows))return Promise.resolve(false);
@@ -1117,17 +1119,19 @@ export class GiSceneQuery extends GiGpuOwner {
     const specialization:GiExactTraceSpecialization={distance:this.distance!==undefined,domain:this.domain!==undefined,opticalClosest:true,accountWork:diagnostics,prefilledFacts:allowPrefilledFacts};
     const depth=diagnostics?null:giCertifiedIndirectStackDepth(this.retainedStackCertificate?.maxEntries??null,this.stackDepth,this.maxWaves,this.leafCount);
     if(selectedOrder&&(depth===null||diagnostics||!this.clusterHeadersEnabled||screenCandidate||allowPrefilledFacts))return Promise.resolve(false);
+    if(currentAddressHints&&(depth===null||diagnostics||!this.clusterHeadersEnabled||selectedOrder||allowPrefilledFacts))return Promise.resolve(false);
     const needed=giCwbvh8TraceStorageBindings(this.residentBankCount,selectedOrder,depth===null)+2*Number(screenCandidate)-2*Number(!specialization.distance);
     if(this.device.limits.maxStorageBuffersPerShaderStage<needed)return Promise.resolve(false);
     const args=[this.device,this.residentBankCount,PipelineCompilationPriority.Normal,depth??this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry,solidSpawn,depth!==null,false] as const;
-    const task=(this.clusterHeadersEnabled?compileCachedTracePipeline(...args,screenCandidate,true,specialization,selectedOrder):compileUncachedTracePipeline(...args,true,specialization))
+    const task=(this.clusterHeadersEnabled?compileCachedTracePipeline(...args,screenCandidate,true,specialization,selectedOrder,currentAddressHints):compileUncachedTracePipeline(...args,true,specialization))
       .then(pair=>{if(this.valid&&pair)this.compactFactPairs.set(key,pair);return this.compactFactPairs.has(key);},()=>false)
       .finally(()=>{this.compactFactPending.delete(key);});
     this.compactFactPending.set(key,task);return task;
   }
-  private selectCompactFactTrace(solidSpawn:boolean,screenCandidates?:GPUBuffer,count=0,allowPrefilledFacts=false,selectedOrder=false):TracePipelinePair|null{
+  private selectCompactFactTrace(solidSpawn:boolean,screenCandidates?:GPUBuffer,count=0,allowPrefilledFacts=false,selectedOrder=false,currentAddressHints=false):TracePipelinePair|null{
     if(selectedOrder)return this.compactFactPairs.get(this.compactFactKey(solidSpawn,false,false,true))??null;
     const screen=screenCandidates!==undefined&&screenCandidates.size>=count*16;
+    if(currentAddressHints)return this.compactFactPairs.get(this.compactFactKey(solidSpawn,screen,false,false,true))??null;
     return (allowPrefilledFacts?(screen?this.compactFactPairs.get(this.compactFactKey(solidSpawn,true,true)):null)??this.compactFactPairs.get(this.compactFactKey(solidSpawn,false,true)):null)??(screen?this.compactFactPairs.get(this.compactFactKey(solidSpawn,true)):null)??this.compactFactPairs.get(this.compactFactKey(solidSpawn,false))??null;
   }
   private selectProductionIndirectTrace(solidSpawn:boolean,screenCandidates?:GPUBuffer,count=0):TracePipelinePair|null{
@@ -2512,7 +2516,7 @@ export class GiSceneQuery extends GiGpuOwner {
       readonly resolve?: GPUComputePassTimestampWrites;
     },
     sourceHeightContext = false,
-    shared?:{pass:GPUComputePassEncoder;reset:GPUComputePipeline;resetGate?:{readonly buffer:GPUBuffer;readonly offset:number}},solidSpawn=false,fullHeaderDiagnostics=false,resolveAttributes=true,materialDemand?:GPUBuffer,screenCandidates?:GPUBuffer,compactFacts=false,allowPrefilledFacts=false,selectedIndices?:GPUBuffer
+    shared?:{pass:GPUComputePassEncoder;reset:GPUComputePipeline;resetGate?:{readonly buffer:GPUBuffer;readonly offset:number}},solidSpawn=false,fullHeaderDiagnostics=false,resolveAttributes=true,materialDemand?:GPUBuffer,screenCandidates?:GPUBuffer,compactFacts=false,allowPrefilledFacts=false,selectedIndices?:GPUBuffer,currentAddressHints=false
   ): void {
     if (count === 0) {
       this.queryHeadersCurrent=false;
@@ -2521,6 +2525,8 @@ export class GiSceneQuery extends GiGpuOwner {
     if(!resolveAttributes&&sourceHeightContext)throw new Error("Raw GI hit facts cannot publish resolved source-height attributes");
     const raySize = count * GI_SCENE_RAY_BYTES;
     if(selectedIndices&&(!compactFacts||!indirectDispatch||allowPrefilledFacts||screenCandidates||selectedIndices!==indirectDispatch||selectedIndices.size<giSelectedEventQueueBytes(count)))throw new Error("Invalid actual selected world event source");
+    // The actual primary producer writes or clears every original lane in this command. No shared, selected, or old profile may read those tokens.
+    if(currentAddressHints&&(!compactFacts||!indirectDispatch||selectedIndices||allowPrefilledFacts||shared))throw new Error("Invalid actual direct primary geometry address source");
     if(compactFacts&&(resolveAttributes||sourceHeightContext||fullHeaderDiagnostics||timestampWrites!==undefined||stageTimestamps!==undefined))throw new Error("Compact facts require actual non-diagnostic raw query");
     const hitSize=count*(compactFacts?GI_SCENE_HIT_FACT_BYTES:GI_SCENE_HIT_BYTES);
     const groups = Math.ceil(count / GI_CWBVH8_WORKGROUP);
@@ -2545,7 +2551,7 @@ export class GiSceneQuery extends GiGpuOwner {
     // Keep the actual chosen producer pinned across the prepared shared pass. Direct
     // and timed queries retain the diagnostic envelope and its exact header counters.
     const specialized = !shared&&!fullHeaderDiagnostics&&indirectDispatch!==undefined&&timestampWrites===undefined&&stageTimestamps===undefined
-      ? (compactFacts?this.selectCompactFactTrace(solidSpawn,screenCandidates,count,allowPrefilledFacts,selectedIndices!==undefined):this.selectProductionIndirectTrace(solidSpawn,screenCandidates,count)):null;
+      ? (compactFacts?this.selectCompactFactTrace(solidSpawn,screenCandidates,count,allowPrefilledFacts,selectedIndices!==undefined,currentAddressHints):this.selectProductionIndirectTrace(solidSpawn,screenCandidates,count)):null;
     if(compactFacts&&!shared&&!specialized)throw new Error("Compact factual trace pipeline not ready");
     const tracePair = shared?this.sharedPrepared!.pair:specialized??(solidSpawn ? this.solidSpawnTrace : (useCache ? this.standaloneTraceCached : this.standaloneTraceUncached));
     if (tracePair === null) {

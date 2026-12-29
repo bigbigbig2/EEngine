@@ -67,6 +67,27 @@ async function opticalControl(device,c){
  reset();cmd=device.createCommandEncoder();dispatch(cmd,local,[[0,base(false)]]);
  raw=await read(cmd,[[output,0,output.size],[pathBuffer,0,pathBuffer.size],[map,0,map.size]]);
  w=new Uint32Array(raw);f=new Float32Array(raw);verify(f.slice(0,oSize),w.slice(oSize,q),w.slice(q),false);assert.deepEqual([...f.slice(0,3)],continuedRGB,"local-prefix remaining route sees same original PathID result");
+ // Default narrow primary is an address-only producer for the original
+ // exact query, not a radiance/PathID/selected-frontier owner.
+ const directPrimary=await pipe(giSecondaryWorldCardWgsl(false,true,false,true,true));
+ reset();rbits[2*12+8]|=8;device.queue.writeBuffer(rays,0,rbits); // actual owned-interior ray
+ const directBindings=[B(0,rays),B(1,actual),B(2,originBuffer),B(5,wave),B(6,grid),B(8,risk),B(12,hints)];
+ cmd=device.createCommandEncoder();dispatch(cmd,directPrimary,[[0,directBindings]]);
+ raw=await read(cmd,[[hints,0,hints.size],[pathBuffer,0,pathBuffer.size],[output,0,output.size],[selectedBuffer,0,selectedBuffer.size]]);
+ w=new Uint32Array(raw);
+ assert.equal(w[19],ADDRESS_HINT);assert.equal(w[39],ADDRESS_HINT);
+ assert.deepEqual([...w.slice(24,36)],[...rbits.slice(12,24)],"direct original ray preserved");
+ for(let i=2;i<n;i++)assert.equal(w[i*20+19],0,"owned interior or unsupported geometry remains exact");
+ const hSize=hints.size/4;
+ assert.deepEqual([...w.slice(hSize,hSize+pSize)],[...pathWords],"direct geometry never initializes another PathID");
+ assert.deepEqual([...w.slice(hSize+pSize,hSize+pSize+oSize)],[...new Uint32Array(outputWords.buffer)],"direct geometry never owns outgoing");
+ assert.ok(w.slice(hSize+pSize+oSize).every(x=>x===0),"no selected work queue");
+ // Actual original raw markers must be cleared even if a malformed auxiliary
+ // fact footer means this producer cannot publish a new address.
+ const bad=hintWords.slice();for(let i=0;i<n;i++)bad[i*20+19]=ADDRESS_HINT;bad[factLayout.footerOffset/4+2]=0;
+ device.queue.writeBuffer(hints,0,bad);cmd=device.createCommandEncoder();dispatch(cmd,directPrimary,[[0,directBindings]]);
+ w=new Uint32Array(await read(cmd,[[hints,0,hints.size]]));
+ for(let i=0;i<n;i++)assert.equal(w[i*20+19],0,"invalid arena cannot expose a stale raw hint");
  // Exact unique directory key and independent merged leaf are published by
  // actual geometry raster/ordered seal. A different absolute segment cannot
  // receive a coincidental row/local exclusion even on the same instance.
@@ -81,7 +102,7 @@ async function opticalControl(device,c){
  const qIn=new Uint32Array(12),qf=new Float32Array(qIn.buffer);qf.set(origin,0);qf.set(direction,4);qIn.set([lease,actualKey,0,0],8);
  const queryInput=make(qIn,uniform),queryOut=make(16);cmd=device.createCommandEncoder();dispatch(cmd,query,[[0,[B(0,grid),B(1,queryInput),B(2,queryOut)]]]);
  const keys=new Uint32Array(await read(cmd,[[queryOut,0,16]]));assert.equal(keys[0],2,"actual original unique triangle exclusion");assert.equal(keys[1],1,"different global directory address must retain real hit");
- return {primaryRGB,continuedRGB,primaryExactResidual:4,continuationExactResidual:4,localPrefixSamePath:true,originalUniqueTriangleExcluded:true,differentSegmentRetained:true,completeOrdinaryNoCore8:true,sharpPrimaryActualAddress:true,sharpPrimaryOriginalPhysicalRay:true,unsupportedNoAddress:true};
+ return {primaryRGB,continuedRGB,primaryExactResidual:4,continuationExactResidual:4,localPrefixSamePath:true,originalUniqueTriangleExcluded:true,differentSegmentRetained:true,completeOrdinaryNoCore8:true,sharpPrimaryActualAddress:true,sharpPrimaryOriginalPhysicalRay:true,unsupportedNoAddress:true,directPrimaryNoSelectedQueue:true,directPrimaryRawOriginalRay:true,directPrimaryInvalidFooterClearsAllMarkers:true};
 }
 
 export async function runOpticalCardCurrentGpu(device){return runWorldCardGridCurrentGpu(device,opticalControl);}
