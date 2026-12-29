@@ -188,8 +188,11 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  if !volume&&!sec_supported(hit,s,ray,${complexExtended?"true":"false"},${complexDielectric?"true":"false"}){sec_direct_pending(i,2u);return;}
  let kind=bitcast<u32>(s.glossy.w);
  ${solid?"if kind!=6u&&kind!=7u{sec_direct_pending(i,2u);return;}":""}
- let localCount=${medium?"select(grid.counts.x,0u,volume&&(nee_fog.control_and_counts.x&FOG_FLAG_LOCAL_LIGHTS_BIT)==0u)":"grid.counts.x"};if localCount>arrayLength(&lights){sec_direct_pending(i,4u);return;}
  let p=${volumePossible?"select(ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x,fgi_event_position(i).xyz,volume)":"ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x"};
+ let proposal=grid_proposal_domain(p);
+ let localEnabled=${medium?"!volume||(nee_fog.control_and_counts.x&FOG_FLAG_LOCAL_LIGHTS_BIT)!=0u":"true"};
+ if localEnabled&&!proposal.valid{sec_direct_pending(i,4u);return;}
+ let localCount=select(0u,proposal.count,localEnabled);
  let g=SurfaceGeometry(s.normal.xyz,hit.attributes.geometric.xyz,p,-ray.directionFar.xyz);
  var total=localCount;
  ${physical?`
@@ -215,7 +218,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let pick=pick_uniform(seed,total);if !pick.valid{sec_direct_pending(i,7u);return;}
  let xi=vec2f(random01(mix32(seed^0xdb7bf94au)),random01(mix32(seed^0x6721967du)));
  var q:Incident;var shadowed=true;var celestial=false;
- if pick.index<localCount{let src=lights[pick.index];q=sample_incident(src,p,s.normal.xyz,xi);shadowed=light_grid_casts_shadow(src.posOrDirType.w);
+ if pick.index<localCount{let sourceIndex=grid_proposal_index(proposal,pick.index);if sourceIndex>=arrayLength(&lights){sec_direct_pending(i,4u);return;}let src=lights[sourceIndex];q=sample_incident(src,p,s.normal.xyz,xi);shadowed=light_grid_casts_shadow(src.posOrDirType.w);
    // Typed directional lights have an infinite endpoint just as celestial
    // disks do. Their actual sampled direction is not a finite source leg.
    celestial=(light_grid_decode_tag(src.posOrDirType.w)&3u)==2u;

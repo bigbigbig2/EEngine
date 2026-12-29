@@ -122,6 +122,41 @@ function effectiveLightReachRadius(l: GiLightCpuRecord): number {
   }
   return l.range + Math.max(0, l.radius ?? 0);
 }
+/**
+ * Physical inclusive source support of a complete coarse cell. This is not a
+ * rank/energy threshold. Every sample which can produce positive incident
+ * light remains in the same existing lossless page/global/tail proposal.
+ * The cell is expanded for f32 publication and floor(p / span) addressing.
+ */
+function giLightCellDirectionalSupport(l:GiLightCpuRecord,x:number,y:number,z:number,span:number):boolean {
+  if(l.type!==GI_LIGHT_TYPE_SPOT&&(l.type!==GI_LIGHT_TYPE_RECT_AREA||l.twoSided))return true;
+  const pos=l.posOrDir.map(Math.fround),dir=l.spotDir.map(Math.fround);
+  const mid=[(x+0.5)*span,(y+0.5)*span,(z+0.5)*span];
+  const v=mid.map((m,k)=>m-pos[k]!);
+  const scale=Math.max(1,span,...mid.map(Math.abs),...pos.map(Math.abs));
+  const pad=Math.max(1.0e-4,scale*2.0e-6);
+  const half=span*0.5+pad;
+  if(![...pos,...dir,...v,pad].every(Number.isFinite))return true;
+  const axial=v[0]!*dir[0]!+v[1]!*dir[1]!+v[2]!*dir[2]!;
+  const axisLength=Math.hypot(...dir);
+  if(!(axisLength>0.999&&axisLength<1.001))return true;
+  if(l.type===GI_LIGHT_TYPE_RECT_AREA){
+    // Every point in the expanded cell lies behind the authored emitter's
+    // plane only if the maximum affine dot product is strictly negative.
+    return axial+half*(Math.abs(dir[0]!)+Math.abs(dir[1]!)+Math.abs(dir[2]!))>=-pad*axisLength;
+  }
+  const cone=Math.fround(l.coneCos),radius=Math.max(0,l.radius,Math.fround(l.radius));
+  if(!Number.isFinite(cone)||cone<=0||cone>1||!Number.isFinite(radius))return true;
+  // Angular cap of every finite emitter point -> every cell point.
+  // Includes true sphere samples and the smaller legacy quadrature support.
+  const distance=Math.hypot(...v),bound=Math.sqrt(3)*half+radius+pad;
+  if(!(distance>bound))return true;
+  const outer=Math.acos(Math.max(-1,Math.min(1,(cone-2.0e-6)/axisLength)));
+  const spread=Math.asin(Math.min(1,bound/distance));
+  const cap=Math.min(Math.PI,outer+spread+2.0e-5);
+  return axial>=Math.cos(cap)*distance*axisLength;
+}
+
 
 /**
  * Pure CPU coarse-page light binning with lossless overflow tail pool (Card B B3, no GPU, unit-testable).
@@ -218,7 +253,8 @@ export function giBuildLightGridCpu(
       continue;
     }
 
-    const r = effectiveLightReachRadius(l);
+    const reach=effectiveLightReachRadius(l);
+    const r=reach+Math.max(1.0e-4,Math.max(1,reach,...l.posOrDir.map(Math.abs))*2.0e-6);
     const p0x = Math.max(minPageX, Math.floor((l.posOrDir[0] - r) / span));
     const p1x = Math.min(maxPageX, Math.floor((l.posOrDir[0] + r) / span));
     const p0y = Math.max(minPageY, Math.floor((l.posOrDir[1] - r) / span));
@@ -238,7 +274,7 @@ export function giBuildLightGridCpu(
           const dx = l.posOrDir[0] - cx;
           const dy = l.posOrDir[1] - cy;
           const dz = l.posOrDir[2] - cz;
-          if (dx * dx + dy * dy + dz * dz > r * r) {
+          if (dx * dx + dy * dy + dz * dz > r * r || !giLightCellDirectionalSupport(l,px,py,pz,span)) {
             continue;
           }
 

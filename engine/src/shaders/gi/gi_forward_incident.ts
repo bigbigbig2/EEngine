@@ -849,8 +849,8 @@ ${terminalFrontier?`// Actual terminal work publishes only unresolved lanes back
 
 // The forward receiver uses the same source geometry and exact Core8 + MASK
 // continuation as dynamic GI, but transports actual outgoing material response.
-// One uniform draw over the complete published source table has full support;
-// unshadowed records are known zero in this residual (already in capture).
+// One uniform draw over the complete spatial physical support has full
+// support; unshadowed records are known zero in this residual (in capture).
 import { GI_DYNAMIC_LOCAL_REQUEST_WGSL, giDynamicLocalSamplerWgsl } from "./gi_dynamic_local_shadow.js";
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "../surface_occlusion.js";
 
@@ -883,17 +883,18 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  if !fgi_valid_receiver(p)||(flag&255u)!=1u{return;}
  let direct=fgi_readf(p+32u);
  if !fgi_rgb_valid(direct.rgb){return;}
- let total=grid.counts.x;
- if total==0u||total>arrayLength(&lights){return;}
+ let pos=fgi_readf(p+4u).xyz;let proposal=grid_proposal_domain(pos);
+ if !proposal.valid{return;}let total=proposal.count;
+ if total==0u{localResults[i]=vec4f(0.0,0.0,0.0,1.0);return;}
  let key=fgi_read4(p);
  let seed=mix32(key.y^mix32(key.z)^mix32(key.w)^mix32(fgi_word(p+4u))^mix32(fgi_word(p+5u))^mix32(fgi_word(p+6u))^mix32(fgi_word(6u))^0x188fc187u);
  let idx=pick_uniform(seed,total);
  if !idx.valid{return;}
- let source=lights[idx.index];
+ let sourceIndex=grid_proposal_index(proposal,idx.index);if sourceIndex>=arrayLength(&lights){return;}let source=lights[sourceIndex];
  if !light_grid_casts_shadow(source.posOrDirType.w){
    localResults[i]=vec4f(0.0,0.0,0.0,1.0);return;
  }
- let pos=fgi_readf(p+4u).xyz;let g=fgi_readf(p+8u).xyz;let nr=fgi_readf(p+12u);
+ let g=fgi_readf(p+8u).xyz;let nr=fgi_readf(p+12u);
  let wo=fgi_readf(p+16u).xyz;let d=fgi_readf(p+20u);let f=fgi_readf(p+24u);let ec=fgi_readf(p+28u);
  let q=sample_incident(source,pos,nr.xyz,vec2f(random01(mix32(seed^0x7592bf21u)),random01(mix32(seed^0x279b13cdu))));
  if !q.valid||!fgi_rgb_valid(q.rgb){return;}

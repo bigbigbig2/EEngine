@@ -10,6 +10,7 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 const entries = [
+  Object.freeze({name:"gi-light-support-proposal",file:"engine/tests/oracle/gi-light-support-proposal-gpu.mjs",entry:"runGiLightSupportProposalGpu",requiredLimits:{maxStorageBuffersPerShaderStage:16},timeoutMs:65000,description:"Current physical GiLightGrid candidate domain, exact rank/tail enumeration and actual finite-source samples, plus real secondary shader compilation."}),
   Object.freeze({
     name:"core-gv-native-current",
     file:"engine/tests/oracle/native-surface-production-gpu.mjs",

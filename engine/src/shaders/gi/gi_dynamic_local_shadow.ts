@@ -33,6 +33,42 @@ fn pick_uniform(seed:u32,n:u32)->DiscretePick{
  }
  return DiscretePick(0u,false);
 }
+// The CPU grid publishes complete physical support, with disjoint exact
+// page/global top and lossless tail entries. Outside the indexed window the
+// complete source table remains the proposal, never a clamped cell.
+struct GridProposal{count:u32,page:u32,pageCount:u32,globalCount:u32,pageTailOffset:u32,pageTail:u32,globalTail:u32,slots:u32,k:u32,tailBase:u32,indexed:bool,valid:bool}
+fn grid_proposal_domain(p:vec3f)->GridProposal{
+ let total=grid.counts.x;var q=GridProposal(total,0u,0u,0u,0u,0u,0u,0u,0u,0u,false,total<=arrayLength(&lights));
+ if !q.valid||total==0u{return q;}
+ if !all(abs(p)<vec3f(7.0e9)){return q;}
+ let dim=max(grid.counts.w,1u);let k=grid.counts.z;let globalCount=grid.counts.y;
+ if dim>512u||k==0u||globalCount>64u{q.valid=false;return q;}
+ let slots=dim*dim*dim;
+ if slots>(0xffffffffu-64u)/(k+3u){q.valid=false;return q;}
+ let c=vec3i(floor(p/3.5));let delta=c-grid.origin.xyz;let halfDim=i32(dim/2u);
+ if any(delta<vec3i(-halfDim))||any(delta>vec3i(i32(dim)-1-halfDim)){return q;}
+ let wc=((c%vec3i(i32(dim)))+vec3i(i32(dim)))%vec3i(i32(dim));
+ let page=(u32(wc.z)*dim+u32(wc.y))*dim+u32(wc.x);let tailMeta=64u+slots*(1u+k);let tailBase=tailMeta+slots*2u;
+ if 64u+page>=arrayLength(&gridData)||tailMeta+page*2u+1u>=arrayLength(&gridData){q.valid=false;return q;}
+ let pageCount=gridData[64u+page];let pageTailOffset=gridData[tailMeta+page*2u];let pageTail=gridData[tailMeta+page*2u+1u];
+ let globalTail=light_grid_global_tail_count(grid.origin.w);
+ if pageCount>k||pageCount>total||globalCount>total-pageCount||pageTail>total-pageCount-globalCount||globalTail>total-pageCount-globalCount-pageTail{q.valid=false;return q;}
+ return GridProposal(pageCount+globalCount+pageTail+globalTail,page,pageCount,globalCount,pageTailOffset,pageTail,globalTail,slots,k,tailBase,true,true);
+}
+fn grid_proposal_index(q:GridProposal,rank:u32)->u32{
+ if !q.valid||rank>=q.count{return 0xffffffffu;}
+ if !q.indexed{return rank;}
+ var r=rank;var address=0u;
+ if r<q.pageCount{address=64u+q.slots+q.page*q.k+r;}
+ else{r-=q.pageCount;if r<q.globalCount{address=r;}
+  else{r-=q.globalCount;if r<q.pageTail{
+   if q.pageTailOffset>arrayLength(&gridData)||r>arrayLength(&gridData)-q.pageTailOffset{return 0xffffffffu;}
+   let local=q.pageTailOffset+r;if q.tailBase>arrayLength(&gridData)||local>=arrayLength(&gridData)-q.tailBase{return 0xffffffffu;}address=q.tailBase+local;
+  }else{r-=q.pageTail;if q.tailBase>arrayLength(&gridData)||r>=arrayLength(&gridData)-q.tailBase{return 0xffffffffu;}address=q.tailBase+r;}
+ }}
+ if address>=arrayLength(&gridData){return 0xffffffffu;}let i=gridData[address];
+ return select(0xffffffffu,i,i<grid.counts.x&&i<arrayLength(&lights));
+}
 fn oct_decode(e:vec2f)->vec3f{
  var v=vec3f(e,1.0-abs(e.x)-abs(e.y));
  if v.z<0.0{v=vec3f((1.0-abs(v.yx))*select(vec2f(-1.0),vec2f(1.0),v.xy>=vec2f(0.0)),v.z);}
@@ -82,21 +118,11 @@ fn sample_incident(l:GridLight,p:vec3f,n:vec3f,xi:vec2f)->Incident{
 struct SelectedLocal{unshadowed:vec3f,shadowed:Incident,valid:bool,needShadow:bool}
 fn select_local(p:vec3f,n:vec3f,seed:u32)->SelectedLocal{
  var selected=SelectedLocal(vec3f(0.0),Incident(vec3f(0.0),vec3f(0.0,1.0,0.0),0.0,true),true,false);
- let total=grid.counts.x;if total==0u{return selected;}
- let dim=max(grid.counts.w,1u);let slots=dim*dim*dim;let kLight=grid.counts.z;let globalCount=grid.counts.y;
- let globalTail=light_grid_global_tail_count(grid.origin.w);
- let tailMeta=64u+slots*(1u+kLight);let tailBase=tailMeta+slots*2u;
- let c=vec3i(floor(p/3.5));let delta=c-grid.origin.xyz;let halfDim=i32(dim/2u);
- var pageCount=0u;var pageSlot=0u;var pageTail=0u;var pageTailOffset=0u;
- let indexed = all(delta >= vec3i(-halfDim)) && all(delta <= vec3i(i32(dim) - 1 - halfDim));
- if indexed {
-  let wc=((c%vec3i(i32(dim)))+vec3i(i32(dim)))%vec3i(i32(dim));
-  pageSlot=(u32(wc.z)*dim+u32(wc.y))*dim+u32(wc.x);
-  if 64u+pageSlot>=arrayLength(&gridData)||tailMeta+pageSlot*2u+1u>=arrayLength(&gridData){selected.valid=false;return selected;}
-  pageCount=gridData[64u+pageSlot];pageTailOffset=gridData[tailMeta+pageSlot*2u];pageTail=gridData[tailMeta+pageSlot*2u+1u];
- }
- let topTotal = select(light_grid_full_slots(total), pageCount + globalCount, indexed);
- let tailTotal = select(0u, pageTail + globalTail, indexed);
+ let proposal=grid_proposal_domain(p);
+ if !proposal.valid{selected.valid=false;return selected;}
+ let total=grid.counts.x;if proposal.count==0u{return selected;}let indexed=proposal.indexed;
+ let topTotal=select(light_grid_full_slots(total),proposal.pageCount+proposal.globalCount,indexed);
+ let tailTotal=select(0u,proposal.pageTail+proposal.globalTail,indexed);
  let topDraws=min(topTotal,8u);let tailDraws=select(0u,1u,tailTotal>0u);
  var positives=0u;var rng=seed;
  // Preserve all sampled unshadowed incident terms. A uniform reservoir over
@@ -104,25 +130,20 @@ fn select_local(p:vec3f,n:vec3f,seed:u32)->SelectedLocal{
  // support; selection compensation is the actual positive count.
  for(var m=0u;m<topDraws+tailDraws;m++){
   rng=mix32(rng+m*1013u+0x517cc1b7u);
-  var pick=0u;var addr=0u;var scale=1.0;
+  var pick=0u;var scale=1.0;
   if !indexed {
-   pick = light_grid_full_pick(m, topTotal, topDraws, rng);
-   if pick >= total { continue; }
-   scale = f32(topTotal / topDraws);
-  } else if m<topDraws{
+   pick=light_grid_full_pick(m,topTotal,topDraws,rng);
+   if pick>=total{continue;}
+   scale=f32(topTotal/topDraws);
+  }else if m<topDraws{
    if topTotal<=topDraws{pick=m;}
    else{let d=pick_uniform(rng,topTotal);if !d.valid{selected.valid=false;return selected;}pick=d.index;}
    scale=f32(topTotal)/f32(topDraws);
-   addr=select(pick-pageCount,64u+slots+pageSlot*kLight+pick,pick<pageCount);
   }else{
-   let d=pick_uniform(rng,tailTotal);if !d.valid{selected.valid=false;return selected;}pick=d.index;
-   scale=f32(tailTotal);addr=select(tailBase+pick-pageTail,tailBase+pageTailOffset+pick,pick<pageTail);
+   let d=pick_uniform(rng,tailTotal);if !d.valid{selected.valid=false;return selected;}
+   pick=topTotal+d.index;scale=f32(tailTotal);
   }
-  var idx = pick;
-  if indexed {
-   if addr >= arrayLength(&gridData) { selected.valid = false; return selected; }
-   idx = gridData[addr];
-  }
+  let idx=grid_proposal_index(proposal,pick);
   if idx>=total||idx>=arrayLength(&lights){selected.valid=false;return selected;}
   let l=lights[idx];
   let xi=vec2f(random01(mix32(rng^0x68bc21ebu)),random01(mix32(rng^0x02e5be93u)));
