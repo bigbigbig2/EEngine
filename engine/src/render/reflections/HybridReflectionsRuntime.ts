@@ -2271,7 +2271,7 @@ export class HybridReflectionsRuntime {
             context.owner.explicitQualificationReadbackCommandId !== cmd.id;
           let result=context.owner.encode(cmd,{
             primaryRays:scratch.rays[0]!,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryMaterialDeferred:compact,primaryOrigins:sharedPrimary!.primaryOrigins,
-            ...(compact?{primaryTraceDeferred:{solidSpawn:certifiedSpawn,screenCandidates:pending.screenCandidateReady?scratch.screenCandidates:undefined,receipt:set.hitWorkBuf,capture:capturePrimaryReceipt}}:{}),
+            ...(compact?{primaryTraceDeferred:{solidSpawn:certifiedSpawn,exactGeometryOnly:maxAlpha<.25,screenCandidates:pending.screenCandidateReady?scratch.screenCandidates:undefined,receipt:set.hitWorkBuf,capture:capturePrimaryReceipt}}:{}),
             primaryLegacyStatus:{buffer:sharedPrimary!.legacy,size:compact?GI_SCENE_MATERIAL_BYTES:actualChunkCap*GI_SCENE_MATERIAL_BYTES},
             count:actualChunkCap,primaryArgs:set.rrPrimaryArgs!,query:shadowQuery!,materials:materials!,worldQuery:context.worldQuery,
             lights:context.lights,lightGrid:context.lightGrid,...(context.sourceEnvironment??{physical:input.atmosphere??null,authoredEnvironment:wq?.authoredEnvironment??wf?.authoredEnvironment??null}),

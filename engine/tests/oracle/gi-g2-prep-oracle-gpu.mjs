@@ -8,7 +8,7 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { GiExactTrace } from "../../.test-dist/render/gi/GiExactTrace.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { PACKED_CAMERA_TYPE } from "../../.test-dist/shaders/packed_camera.js";
-import { GI_WORLD_TRACE_WGSL, GI_WORLD_TRACE_KIND } from "../../.test-dist/shaders/gi/gi_world_trace.js";
+import { GI_WORLD_TRACE_WGSL, GI_WORLD_TRACE_KIND } from "./reference/gi-world-sdf-legacy-trace.mjs";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_STATE, GI_SURFACE_CACHE_MATERIAL_WORDS } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import { GI_SCENE_RAY_BYTES, GI_SCENE_HIT_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 

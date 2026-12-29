@@ -19,7 +19,7 @@ import {
   GI_WORLD_TRACE_KIND,
   GI_WORLD_TRACE_RAY_BYTES,
   GI_WORLD_TRACE_WORKGROUP,
-} from "../../.test-dist/shaders/gi/gi_world_trace.js";
+} from "./reference/gi-world-sdf-legacy-trace.mjs";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, constantEnvironment } from "./reference/gi-scene-reference.mjs";
 

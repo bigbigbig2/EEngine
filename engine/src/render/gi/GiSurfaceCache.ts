@@ -420,7 +420,7 @@ async function compileSplitTraceShared(
     });
     const module = lazyPipelineShaderModule(device,()=>({
       label: "GI surface cache split CWBVH-8 trace",
-      code: giMissingLeafFeedbackWgsl(giSurfaceCacheSplitCwbvh8TraceWgsl(null,withWpo,false,"",false,device.limits.maxStorageBuffersPerShaderStage>=16),partial),
+      code: giMissingLeafFeedbackWgsl(giSurfaceCacheSplitCwbvh8TraceWgsl(null,withWpo,false,false,device.limits.maxStorageBuffersPerShaderStage>=16),partial),
     }));
     const layout = device.createPipelineLayout({
       label: "GI surface cache split CWBVH-8 trace layout",
@@ -1117,7 +1117,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     let task=cache.get(key);
     if(task===undefined){
       task=compileGiInlineAlphaReplay(this.device,"GI/World exact path",sharedBufferLayouts(this.device).splitGroup0Trace,
-        "gi_sc_split_cwbvh8_trace",(resume,wpo)=>giSurfaceCacheSplitCwbvh8TraceWgsl(resume,wpo,false,"",false,this.device.limits.maxStorageBuffersPerShaderStage>=16),3,true,undefined,withWpo,partial);
+        "gi_sc_split_cwbvh8_trace",(resume,wpo)=>giSurfaceCacheSplitCwbvh8TraceWgsl(resume,wpo,false,false,this.device.limits.maxStorageBuffersPerShaderStage>=16),3,true,undefined,withWpo,partial);
       cache.set(key,task);
       void task.catch(()=>cache!.delete(key));
     }
@@ -2200,7 +2200,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     const sourceBudget=input.sourcePrimaryBudget?.()??null;
     const sourceGeometryReady=input.query.hasTriangleCache&&input.query.hasQualifiedZeroAlphaGeometry(command);
     const canonicalEligible=Boolean(canonicalExpected&&useCwbvh8Split&&broadGroup&&sourceBudget?.underPressure!==true&&sourceGeometryReady);
-    const sourcePrimary=canonicalEligible?giSourcePrimaryReady(this.device,command,input.query,"world",true,false):null;
+    const sourcePrimary=canonicalEligible?giSourcePrimaryReady(this.device,command,input.query,"world",true):null;
     // Retain a valid owner across transient pipeline/query readiness, not
     // allocate/free it every frame. Actual incompatible source profile can
     // release it after the existing command fence.

@@ -102,7 +102,7 @@ test("Wave 3 Unified Reflections inline GI oct, HW-trilinear r8unorm SDF EMPTY/U
   assert.match(reflSrc, /ray_miss_buf\[tail_pos\] = hit_work_unsorted\[tail_pos\];/, "SDF consumer must preserve the exact back-queue entry");
 
   const wsSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_sdf.ts", import.meta.url), "utf8");
-  const wtSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_trace.ts", import.meta.url), "utf8");
+  const wtSrc = readFileSync(new URL("../oracle/reference/gi-world-sdf-legacy-trace.mjs", import.meta.url), "utf8");
   assert.match(wsSrc, /export const GI_WORLD_SDF_K_COMPOSE = 256;/);
   assert.match(wsSrc, /GI_WORLD_SDF_PAGE_EMPTY = 0xfffffffe/);
   assert.match(wsSrc, /GI_WORLD_SDF_PAGE_UNKNOWN = 0xffffffff/);

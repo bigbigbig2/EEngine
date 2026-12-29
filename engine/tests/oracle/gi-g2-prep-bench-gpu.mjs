@@ -5,7 +5,7 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { prepareRendererProfile, readDevToolsFrames } from "../../.test-dist/devtools.js";
 import { PACKED_CAMERA_TYPE } from "../../.test-dist/shaders/packed_camera.js";
-import { GI_WORLD_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_world_trace.js";
+import { GI_WORLD_TRACE_WGSL } from "./reference/gi-world-sdf-legacy-trace.mjs";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 
 /*

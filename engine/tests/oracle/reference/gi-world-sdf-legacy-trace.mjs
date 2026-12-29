@@ -1,36 +1,7 @@
-import { MESH_SDF_BAND_BRIXELS_V1, MESH_SDF_BRICK_BRIXELS_V1, MESH_SDF_BRICK_SPAN_V1 } from "../../assets/MeshSdfFormatV1.js";
-import {
-  GI_WORLD_LOCAL_FLAG_DYNAMIC,
-  GI_WORLD_LOCAL_FLAG_HAS_MIP0,
-  GI_WORLD_LOCAL_FLAG_THIN,
-  GI_WORLD_LOCAL_INST_AABB_WORDS,
-  GI_WORLD_LOCAL_INST_DATA_BASE,
-  GI_WORLD_LOCAL_INST_HEADER_BASE,
-  GI_WORLD_LOCAL_INST_MAX,
-  GI_WORLD_LOCAL_INST_PAYLOAD_BASE,
-  GI_WORLD_LOCAL_INST_PAYLOAD_WORDS,
-  GI_WORLD_LOCAL_INST_WORDS,
-  GI_WORLD_SDF_ATLAS_DEPTH,
-  GI_WORLD_SDF_ATLAS_GRID,
-  GI_WORLD_SDF_ATLAS_HEIGHT,
-  GI_WORLD_SDF_ATLAS_WIDTH,
-  GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS,
-  GI_WORLD_SDF_COARSE_VOXEL,
-  GI_WORLD_SDF_FAR_TABLE_DIM_XZ,
-  GI_WORLD_SDF_FAR_TABLE_DIM_Y,
-  GI_WORLD_SDF_FAR_VOXEL,
-  GI_WORLD_SDF_FINE_VOXEL,
-  GI_WORLD_SDF_PAGE_EMPTY,
-  GI_WORLD_SDF_PAGE_PARTIAL_BIT,
-  GI_WORLD_SDF_PAGE_PROXY_BIT,
-  GI_WORLD_SDF_PAGE_SLOT_MASK,
-  GI_WORLD_SDF_PAGE_UNKNOWN,
-  GI_WORLD_SDF_TABLE_DIM,
-  GI_WORLD_SDF_TABLE_SLOTS,
-  GI_WORLD_SDF_TILE_BRIXELS,
-  GI_WORLD_SDF_TILE_SPAN,
-} from "./gi_world_sdf.js";
-
+// Historical independent SDF ray reference; no production imports. Original source retained from 004b38596.
+// TypeScript-to-ES2022 conversion only; geometry, tracing and material constants remain unchanged.
+import { MESH_SDF_BAND_BRIXELS_V1, MESH_SDF_BRICK_BRIXELS_V1, MESH_SDF_BRICK_SPAN_V1 } from "../../../.test-dist/assets/MeshSdfFormatV1.js";
+import { GI_WORLD_LOCAL_FLAG_DYNAMIC, GI_WORLD_LOCAL_FLAG_HAS_MIP0, GI_WORLD_LOCAL_INST_AABB_WORDS, GI_WORLD_LOCAL_INST_DATA_BASE, GI_WORLD_LOCAL_INST_HEADER_BASE, GI_WORLD_LOCAL_INST_MAX, GI_WORLD_LOCAL_INST_PAYLOAD_BASE, GI_WORLD_LOCAL_INST_PAYLOAD_WORDS, GI_WORLD_SDF_ATLAS_DEPTH, GI_WORLD_SDF_ATLAS_GRID, GI_WORLD_SDF_ATLAS_HEIGHT, GI_WORLD_SDF_ATLAS_WIDTH, GI_WORLD_SDF_COARSE_PLUS_FAR_TABLE_SLOTS, GI_WORLD_SDF_COARSE_VOXEL, GI_WORLD_SDF_FAR_TABLE_DIM_XZ, GI_WORLD_SDF_FAR_TABLE_DIM_Y, GI_WORLD_SDF_FAR_VOXEL, GI_WORLD_SDF_FINE_VOXEL, GI_WORLD_SDF_PAGE_EMPTY, GI_WORLD_SDF_PAGE_PARTIAL_BIT, GI_WORLD_SDF_PAGE_PROXY_BIT, GI_WORLD_SDF_PAGE_SLOT_MASK, GI_WORLD_SDF_PAGE_UNKNOWN, GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TABLE_SLOTS, GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_TILE_SPAN, } from "../../../.test-dist/shaders/gi/gi_world_sdf.js";
 /**
  * World sparse SDF tracing (Wave 3 W3.1 — Hardware-Trilinear `r8unorm` 3D SDF +
  * AMD FidelityFX Brixelizer `FfxBrixelizerTraverseRaw` faithful MIT port).
@@ -49,7 +20,6 @@ import {
  *    (0 page-table lookups on interior hits, 4 taps vs 24-48 textureLoads previously).
  * 4. Coarse cascade expanded to `0.50 m` (`+-40.25 m`, `80.5 m` box) covering Warehouse/Bistro/Sponza.
  */
-
 const FINE_VOXEL = GI_WORLD_SDF_FINE_VOXEL;
 const COARSE_VOXEL = GI_WORLD_SDF_COARSE_VOXEL;
 const FAR_VOXEL = GI_WORLD_SDF_FAR_VOXEL;
@@ -63,7 +33,6 @@ const FAR_RADIUS = (GI_WORLD_SDF_FAR_TABLE_DIM_XZ / 2) * FAR_PAGE_SPAN;
  * (one page short of FINE_RADIUS, 7.35 m). The surface cache's "fine zone" (ray bias, sun-VSM gate) derives from it. */
 export const GI_WORLD_TRACE_FINE_GUARANTEED_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2 - 1) * FINE_PAGE_SPAN;
 export const GI_WORLD_TRACE_FAR_RADIUS = FAR_RADIUS;
-
 export const GI_WORLD_TRACE_S_MAX = 112;
 export const GI_WORLD_TRACE_WORKGROUP = 32;
 export const GI_WORLD_TRACE_RAY_BYTES = 32;
@@ -71,97 +40,80 @@ export const GI_WORLD_TRACE_HIT_BYTES = 48;
 export const GI_WORLD_TRACE_KIND = Object.freeze({ hit: 0, escape: 1, unknown: 2, clearToEnd: 3 });
 /** Bitmask packed into `GiWorldHit.reserved3` (exact small integer in f32). */
 export const GI_WORLD_HIT_FLAGS = Object.freeze({
-  proxy: 1,
-  partial: 2,
-  far: 4,
-  dynamic: 8,
-  localThin: 16,
+    proxy: 1,
+    partial: 2,
+    far: 4,
+    dynamic: 8,
+    localThin: 16,
 });
-
-export interface GiWorldLocalObbRecordCpu {
-  readonly worldMin: readonly [number, number, number];
-  readonly worldMax: readonly [number, number, number];
-  readonly worldToObject: readonly number[]; // 12 floats row-major 3x4
-  readonly localMin: readonly [number, number, number];
-  readonly localMax: readonly [number, number, number];
-  readonly minScale: number;
-  readonly flags: number;
-}
-
 /**
  * Pure CPU exact mirror of Card F5 analytic ray-OBB intersection for unit & T0 verification.
  * Evaluates in object space while preserving exact world-space ray parameter `t`.
  */
-export function giWorldTraceLocalObbCpu(
-  origin: readonly [number, number, number],
-  direction: readonly [number, number, number],
-  tMax: number,
-  record: GiWorldLocalObbRecordCpu
-): { readonly hit: boolean; readonly t: number; readonly normal: readonly [number, number, number] } {
-  const speed = Math.hypot(direction[0], direction[1], direction[2]);
-  if (!(speed > 0) || !(tMax > 0)) {
-    return { hit: false, t: tMax, normal: [0, 1, 0] };
-  }
-  const m = record.worldToObject;
-  const oLoc: [number, number, number] = [
-    m[0]! * origin[0] + m[4]! * origin[1] + m[8]! * origin[2] + m[3]!,
-    m[1]! * origin[0] + m[5]! * origin[1] + m[9]! * origin[2] + m[7]!,
-    m[2]! * origin[0] + m[6]! * origin[1] + m[10]! * origin[2] + m[11]!,
-  ];
-  const dLoc: [number, number, number] = [
-    m[0]! * direction[0] + m[4]! * direction[1] + m[8]! * direction[2],
-    m[1]! * direction[0] + m[5]! * direction[1] + m[9]! * direction[2],
-    m[2]! * direction[0] + m[6]! * direction[1] + m[10]! * direction[2],
-  ];
-  let tEnter = 0;
-  let tExit = tMax;
-  let enterAxis = 0;
-  let enterSign = -1;
-  for (let a = 0; a < 3; a++) {
-    const bMin = record.localMin[a]! - 1e-4;
-    const bMax = record.localMax[a]! + 1e-4;
-    const d = dLoc[a]!;
-    if (Math.abs(d) <= 1e-12) {
-      if (oLoc[a]! < bMin || oLoc[a]! > bMax) {
+export function giWorldTraceLocalObbCpu(origin, direction, tMax, record) {
+    const speed = Math.hypot(direction[0], direction[1], direction[2]);
+    if (!(speed > 0) || !(tMax > 0)) {
         return { hit: false, t: tMax, normal: [0, 1, 0] };
-      }
-      continue;
     }
-    const inv = 1 / d;
-    const t0 = (bMin - oLoc[a]!) * inv;
-    const t1 = (bMax - oLoc[a]!) * inv;
-    const tLo = Math.min(t0, t1);
-    const tHi = Math.max(t0, t1);
-    if (tLo > tEnter) {
-      tEnter = tLo;
-      enterAxis = a;
-      enterSign = d > 0 ? -1 : 1;
+    const m = record.worldToObject;
+    const oLoc = [
+        m[0] * origin[0] + m[4] * origin[1] + m[8] * origin[2] + m[3],
+        m[1] * origin[0] + m[5] * origin[1] + m[9] * origin[2] + m[7],
+        m[2] * origin[0] + m[6] * origin[1] + m[10] * origin[2] + m[11],
+    ];
+    const dLoc = [
+        m[0] * direction[0] + m[4] * direction[1] + m[8] * direction[2],
+        m[1] * direction[0] + m[5] * direction[1] + m[9] * direction[2],
+        m[2] * direction[0] + m[6] * direction[1] + m[10] * direction[2],
+    ];
+    let tEnter = 0;
+    let tExit = tMax;
+    let enterAxis = 0;
+    let enterSign = -1;
+    for (let a = 0; a < 3; a++) {
+        const bMin = record.localMin[a] - 1e-4;
+        const bMax = record.localMax[a] + 1e-4;
+        const d = dLoc[a];
+        if (Math.abs(d) <= 1e-12) {
+            if (oLoc[a] < bMin || oLoc[a] > bMax) {
+                return { hit: false, t: tMax, normal: [0, 1, 0] };
+            }
+            continue;
+        }
+        const inv = 1 / d;
+        const t0 = (bMin - oLoc[a]) * inv;
+        const t1 = (bMax - oLoc[a]) * inv;
+        const tLo = Math.min(t0, t1);
+        const tHi = Math.max(t0, t1);
+        if (tLo > tEnter) {
+            tEnter = tLo;
+            enterAxis = a;
+            enterSign = d > 0 ? -1 : 1;
+        }
+        tExit = Math.min(tExit, tHi);
+        if (tEnter > tExit) {
+            return { hit: false, t: tMax, normal: [0, 1, 0] };
+        }
     }
-    tExit = Math.min(tExit, tHi);
-    if (tEnter > tExit) {
-      return { hit: false, t: tMax, normal: [0, 1, 0] };
+    if (tEnter <= 1e-3 / speed || tEnter > tMax) {
+        return { hit: false, t: tMax, normal: [0, 1, 0] };
     }
-  }
-  if (tEnter <= 1e-3 / speed || tEnter > tMax) {
-    return { hit: false, t: tMax, normal: [0, 1, 0] };
-  }
-  const nObj: [number, number, number] = [
-    enterAxis === 0 ? enterSign : 0,
-    enterAxis === 1 ? enterSign : 0,
-    enterAxis === 2 ? enterSign : 0,
-  ];
-  // World normal = (worldToObject_3x3)^T * nObj
-  const nx = m[0]! * nObj[0] + m[1]! * nObj[1] + m[2]! * nObj[2];
-  const ny = m[4]! * nObj[0] + m[5]! * nObj[1] + m[6]! * nObj[2];
-  const nz = m[8]! * nObj[0] + m[9]! * nObj[1] + m[10]! * nObj[2];
-  const nLen = Math.hypot(nx, ny, nz);
-  return {
-    hit: true,
-    t: tEnter,
-    normal: nLen > 1e-12 ? [nx / nLen, ny / nLen, nz / nLen] : [0, 1, 0],
-  };
+    const nObj = [
+        enterAxis === 0 ? enterSign : 0,
+        enterAxis === 1 ? enterSign : 0,
+        enterAxis === 2 ? enterSign : 0,
+    ];
+    // World normal = (worldToObject_3x3)^T * nObj
+    const nx = m[0] * nObj[0] + m[1] * nObj[1] + m[2] * nObj[2];
+    const ny = m[4] * nObj[0] + m[5] * nObj[1] + m[6] * nObj[2];
+    const nz = m[8] * nObj[0] + m[9] * nObj[1] + m[10] * nObj[2];
+    const nLen = Math.hypot(nx, ny, nz);
+    return {
+        hit: true,
+        t: tEnter,
+        normal: nLen > 1e-12 ? [nx / nLen, ny / nLen, nz / nLen] : [0, 1, 0],
+    };
 }
-
 export const GI_WORLD_TRACE_WGSL = /* wgsl */ `
 // Ported traversal & R8_UNORM brick sphere-trace from AMD FidelityFX SDK Brixelizer
 // (c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, ffx_brixelizer_trace_ops.h, MIT License).
@@ -1230,7 +1182,6 @@ fn gi_world_hit_cache_point(hit: GiWorldHit, direction: vec3f) -> vec4f {
   return vec4f(p - n * max(d, 0.0), select(0.0, 1.0, ok));
 }
 `;
-
 /** Validation-only batch wrapper kept strictly out of production shaders so RGA/ISA audits
  * inspect the real production entry points (`gi_surface_cache`, `gi_screen_probe_world_trace`, `sssr_mirror_sdf`). */
 export const GI_WORLD_TRACE_BATCH_WGSL = /* wgsl */ `

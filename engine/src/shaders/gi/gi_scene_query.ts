@@ -11,6 +11,8 @@ export const GI_SCENE_RAY_BYTES = 48;
  * 0..11 = standard indirect/count triplets; 12..15 = frame-local evidence;
  * payload begins at word16. No detached args allocation or finalize pass. */
 export const GI_SELECTED_EVENT_HEADER_WORDS=16;
+/** Frame-local selected queue word15 and raw fact word19 certify a current precise geometry hint, not a hit. */
+export const GI_CURRENT_ADDRESS_HINT_MAGIC=0x52444831;
 export const GI_SELECTED_EVENT_COUNTER_OFFSET=48;
 export function giSelectedEventQueueBytes(capacity:number):number{return (capacity+GI_SELECTED_EVENT_HEADER_WORDS)*4;}
 

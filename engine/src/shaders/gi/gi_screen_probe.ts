@@ -11,7 +11,7 @@ import { GI_RECEIVER_CURRENT_BODY_WGSL, GI_RECEIVER_CURRENT_GEOMETRY_WGSL } from
 import { GI_RECEIVER_ATLAS_ADDRESS_WGSL } from "./gi_receiver_atlas.js";
 import { giTransportDirtyWgsl } from "./gi_transport_dirty.js";
 import {giInlineShadowAlphaReplayWgsl} from "./gi_inline_shadow_alpha.js";
-import {GI_CURRENT_FIELD_OUTGOING_TAG,GI_CURRENT_FIELD_ENDPOINT_TAG,GI_CURRENT_SOURCE_DEMAND_TAG,GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG,GI_F90_DEFERRED_TAG,GI_SOURCE_EXACT_TAG_WGSL} from "./gi_source_exact_tags.js";
+import {GI_CURRENT_FIELD_OUTGOING_TAG,GI_CURRENT_SOURCE_DEMAND_TAG,GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG,GI_F90_DEFERRED_TAG,GI_SOURCE_EXACT_TAG_WGSL} from "./gi_source_exact_tags.js";
 import { GPU_INSTANCE_FLAGS,GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import type { GlobalIlluminationProfile } from "../../render/gi/GlobalIlluminationSettings.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
@@ -2065,7 +2065,7 @@ fn gi_screen_probe_sort_misses(
 export function decodeGiWorldTraversalAudit(word:number) {
   return {kind:word&3,materialSlot:(word>>>2)&65535,calls:(word>>>18)&31,reasons:(word>>>23)&31,cached:word>>>28};
 }
-export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null,audit=false,withWpo=false,canonicalFirst=false,currentFieldWgsl="",fieldMedium=false,atlasRaw=false,cardRoute=false): string {
+export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null,audit=false,withWpo=false,canonicalFirst=false,atlasRaw=false,cardRoute=false): string {
   if(atlasRaw){if(!canonicalFirst||replay!==null)throw Error("atlas raw requires canonical source");return /* wgsl */`
 ${SHARED_STRUCTS_WGSL}
 ${GI_SCENE_RAY_WGSL}
@@ -2134,8 +2134,6 @@ ${GI_SOURCE_EXACT_TAG_WGSL}
  hits[lane]=out;
 }
 `;}
-  if(currentFieldWgsl&&!canonicalFirst)throw new Error("current GI field requires canonical first facts");
-  if(fieldMedium&&!currentFieldWgsl)throw new Error("current GI medium requires canonical field");
   return /* wgsl */ `
 ${SHARED_STRUCTS_WGSL}
 ${giDynamicBounceMathWgsl()}
@@ -2163,7 +2161,7 @@ ${canonicalFirst?`${GI_SCENE_RAY_WGSL}
 @group(0) @binding(5) var<storage,read_write> gi_primary_facts:array<u32>;
 @group(0) @binding(7) var<storage,read_write> gi_primary_rays:array<GiSceneRay>;
 ${giCompactFactArenaWgsl("gi_primary_facts",true)}`:""}
-${currentFieldWgsl}
+
 ${replay===null&&!canonicalFirst?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true, withWpo }):giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,canonicalFirst,withWpo,false,false,1,canonicalFirst)}
 ${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,4)}
 
@@ -2253,14 +2251,9 @@ fn gi_screen_probe_world_trace_cwbvh8(
         if !hit.frontFacing {
           break;
         }
-        if ((worldTraceFlags&608u)!=0u${currentFieldWgsl||atlasRaw?"||true":""})&&hit.matSlot<${replay===null&&!canonicalFirst?"arrayLength(&shi_optics)":"shi_optics_count()"}{
+        if ((worldTraceFlags&608u)!=0u${atlasRaw?"||true":""})&&hit.matSlot<${replay===null&&!canonicalFirst?"arrayLength(&shi_optics)":"shi_optics_count()"}{
           let sourceTag=${replay===null&&!canonicalFirst?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.optMeta.y;
-          ${currentFieldWgsl?`if gi_source_eon_field_tag(sourceTag){
-            // EON's actual Native closure consumes the same incident field;
-            // no sampled donor material or second full-source dispatch.
-            out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
-            out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
-          }`:""}
+          ${""}
           if gi_source_requires_exact_tag(sourceTag){
             out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
             out.surf=vec4u(hit.ordinal,sourceTag,0u,${GI_F90_DEFERRED_TAG}u);break;
@@ -2276,28 +2269,7 @@ fn gi_screen_probe_world_trace_cwbvh8(
         let dynWord = hit.ordinal >> 5u;
         let isDynamic = dynWord < arrayLength(&gi_dynamic_mask) &&
           (gi_dynamic_mask[dynWord] & (1u << (hit.ordinal & 31u))) != 0u;
-        ${currentFieldWgsl?`// Only the actual current canonical hit and broad source-owned field may
-        // avoid the separate tangent guard / dynamic visibility work.
-        let fieldPoint=item.point+item.vector*totalHitT;
-        if gi_clf_coarse_atlas_enabled()&&gi_clf_coarse_surface_eligible(fact.identity){
-          out.info=vec4u(0u,hit.matSlot,bitcast<u32>(totalHitT),hit.origTriIdx);out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
-        }
-        let Lo=gi_current_source_known_outgoing(fieldPoint,hitN,-item.vector,fact.identity,fact.geometry,bitcast<u32>(gi_probe_world_sun.sunIrradiance.w),0.0,${!fieldMedium});
-        if hit.matSlot<shi_optics_count()&&Lo.w==1.0&&all(Lo.xyz<vec3f(65000.0)){
-          // Geometry publishes the actual local source once. Only the
-          // separate current medium event owns the finite ray prefix.
-          out.info=vec4u(1u|(hit.matSlot<<2u),pack2x16snorm(gi_probe_oct_encode(hitN)),bitcast<u32>(totalHitT),hit.origTriIdx);
-          out.surf=vec4u(bitcast<vec3u>(Lo.xyz),${fieldMedium?GI_CURRENT_FIELD_ENDPOINT_TAG:GI_CURRENT_FIELD_OUTGOING_TAG}u);break;
-        }
-        // Actual missing ordinary source: retain the canonical hit. The
-        // same SurfaceCache birth owner consumes its original bary/address.
-        // Real unsupported optical sources continue through the exact tail.
-        if Lo.w==0.0&&dot(hitN,-item.vector)>.15&&(fact.work.y&0x80000000u)!=0u&&fact.identity.x==1u&&
-          fact.geometry.x!=0u&&fact.geometry.y!=0u&&
-          (fact.identity.w&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)==0u{
-          out.info=vec4u(1u|(hit.matSlot<<2u),pack2x16snorm(gi_probe_oct_encode(hitN)),bitcast<u32>(totalHitT),hit.origTriIdx);
-          out.surf=vec4u(0u,0u,0u,${GI_CURRENT_SOURCE_DEMAND_TAG}u);break;
-        }`:""}
+        ${""}
         let kind = select(1u, 2u, isDynamic);
         out.info = vec4u(
           kind | (hit.matSlot << 2u),
@@ -2425,49 +2397,6 @@ fn gi_screen_probe_world_trace_cwbvh8(
 /** Pass 2B1-CWBVH8 (M3): Ultra-lean Merged-CWBVH-8 hit shading + Surface Cache lookup (ZERO SDF bindings,
  * ZERO gi_world_trace_cone VGPR bloat). Evaluates static SHaRC radiance at exact cm-scale triangle hits and
  * exact OpenPBR surfaceMeta + CWBVH-8 sun shadows + local lights + 1-bounce indirect for dynamic hits (0 fake 0.35 fill). */
-/** Current canonical screen endpoint owns local Lo once. Keep the actual
- * analytic gas/Air math outside the register-heavy Core8 traversal, then
- * publish complete outgoing or exactly the same actual precise-tail request.
- * No second source query, cache, material, or geometry trace. */
-export function giScreenProbeWorldMediumResolveWgsl():string{return /*wgsl*/`
-${SHARED_STRUCTS_WGSL}
-${GI_SCENE_RAY_WGSL}
-${ATMOSPHERE_RUNTIME_WGSL}
-${FOG_TYPES_AND_SAMPLING_WGSL}
-${GI_BROAD_MEDIUM_MATH_WGSL}
-struct GiScreenProbeCwbvhHit {info:vec4u,surf:vec4u}
-@group(0) @binding(0) var<storage,read> rays:array<GiScreenProbeQueueItem>;
-@group(0) @binding(1) var<storage,read> counters:array<u32>;
-@group(0) @binding(2) var<storage,read_write> hits:array<GiScreenProbeCwbvhHit>;
-@group(0) @binding(3) var<storage,read> facts:array<u32>;
-${giCompactFactArenaWgsl("facts")}
-@group(1) @binding(0) var<uniform> env:PhysicalEnvironmentParameters;
-@group(1) @binding(1) var trans:texture_2d<f32>;
-@group(1) @binding(2) var irr:texture_2d<f32>;
-@group(1) @binding(3) var multi:texture_2d<f32>;
-@group(1) @binding(4) var lut_sampler:sampler;
-@group(1) @binding(5) var<uniform> fog:FogParameters;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;if i>=counters[0]||i>=arrayLength(&rays)||i>=arrayLength(&hits){return;}
- let ch=hits[i];if (ch.info.x&3u)!=1u||ch.surf.w!=${GI_CURRENT_FIELD_ENDPOINT_TAG}u{return;}
- let item=rays[i];let fact=gi_compact_fact_load(i,gi_compact_hit_capacity());let t=bitcast<f32>(ch.info.z);
- let material=ch.info.x>>2u;
- if (fact.work.y&0x80000000u)==0u||fact.identity.x!=1u||fact.identity.z!=material||fact.geometry.z!=ch.info.w||fact.surface.x!=t{
-   hits[i].info.x=0u;hits[i].surf=vec4u(0u);return;
- }
- let p=item.point+item.vector*t;
- let q=gi_broad_medium_segment(item.point,p,fog,env,trans,irr,multi,lut_sampler);
- let L=q.inscattering+q.transmittance*bitcast<vec3f>(ch.surf.xyz);
- if q.valid&&all(L>=vec3f(0.0))&&all(L<vec3f(65000.0)){
-   hits[i].surf=vec4u(bitcast<vec3u>(L),${GI_CURRENT_FIELD_OUTGOING_TAG}u);return;
- }
- // Preserve the original closest fact and actual source address. The sole
- // exact source adapter consumes this genuine physical remainder in-frame.
- hits[i].info=vec4u(0u,material,ch.info.z,ch.info.w);
- hits[i].surf=vec4u(fact.identity.y,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);
-}
-`;}
-
 export function giScreenProbeWorldShadeCwbvh8Wgsl(physical = true,resolvedDynamicLocal=false,brickFeedback=false,canonicalSources=false): string {
   return /* wgsl */ `
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}

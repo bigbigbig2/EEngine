@@ -43,9 +43,17 @@ test("G5 gi_world_irradiance is strictly read-only (zero atomics) with +-1 cross
   assert.match(GI_SURFACE_CACHE_LOOKUP_WGSL, /fn gi_surface_cache_find_ready_readonly_at_lod\(/);
   assert.match(GI_SURFACE_CACHE_LOOKUP_WGSL, /fn gi_world_irradiance\(/);
 
-  // Extract gi_surface_cache_find_ready_readonly_cell + gi_world_irradiance body (stopping before bounce-hit keep-alive helper) and confirm zero atomic writes
+  // Extract the actual read-only lookup and irradiance region; the old bounce-hit keep-alive helper now lives exclusively in its independent reference.
   const start = GI_SURFACE_CACHE_LOOKUP_WGSL.indexOf("fn gi_surface_cache_find_ready_readonly_cell(");
-  const end = GI_SURFACE_CACHE_LOOKUP_WGSL.indexOf("fn gi_world_indirect_radiance_at_lod_checked(");
+  const irradiance = GI_SURFACE_CACHE_LOOKUP_WGSL.indexOf("fn gi_world_irradiance(");
+  assert.ok(irradiance > start);
+  const bodyStart=GI_SURFACE_CACHE_LOOKUP_WGSL.indexOf("{",irradiance);
+  let end=bodyStart+1,depth=1;
+  while(end<GI_SURFACE_CACHE_LOOKUP_WGSL.length&&depth){
+    const c=GI_SURFACE_CACHE_LOOKUP_WGSL[end++];
+    if(c==="{")depth++;else if(c==="}")depth--;
+  }
+  assert.equal(depth,0);
   assert.ok(start > 0 && end > start);
   const body = GI_SURFACE_CACHE_LOOKUP_WGSL.slice(start, end);
   assert.doesNotMatch(body, /atomicCompareExchangeWeak|atomicStore|atomicOr|atomicAdd/);

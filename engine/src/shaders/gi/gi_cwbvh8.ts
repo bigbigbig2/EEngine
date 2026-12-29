@@ -23,7 +23,7 @@ import { giAssetDistanceWgsl } from "./gi_asset_distance.js";
 import { giExactLeafWgsl } from "./gi_exact_leaf.js";
 import { GI_HIT_FOOTPRINT_WGSL } from "./gi_hit_material.js";
 import { GI_SOURCE_HEIGHT_CONTEXT_WGSL,GI_SOURCE_HEIGHT_PACKED_WRITE_WGSL } from "./gi_source_height_context.js";
-import { GI_SCENE_RAY_WGSL,GI_SELECTED_EVENT_HEADER_WORDS,giCompactFactArenaWgsl } from "./gi_scene_query.js";
+import { GI_SCENE_RAY_WGSL,GI_SELECTED_EVENT_HEADER_WORDS,GI_CURRENT_ADDRESS_HINT_MAGIC,giCompactFactArenaWgsl } from "./gi_scene_query.js";
 import { WINNER_INTERPOLATION_WGSL } from "../winner_interpolation.js";
 import { GI_SPAWN_PLANE_WGSL } from "./gi_spawn_plane.js";
 import { GI_WATERTIGHT_WGSL } from "./gi_watertight.js";
@@ -1887,6 +1887,97 @@ fn gi_try_prefilled_fact(rayIdx:u32)->bool{
   gi_hits[rayIdx].work.w=f.work.w&~0x40000000u;
   return true;
 }`:""}
+// The selected current geometry producer publishes an address only after
+// proving the complete finite competition. Revalidate original ray bits,
+// current retained source and exact V5 triangle. This is the same native
+// fact owner, not a second traversal or representative-plane intersection.
+${selectedOrder&&compactFacts&&cachedTriangles&&!accountWork?`
+fn gi_try_current_address(rayIdx:u32)->bool{
+  if gi_sorted_ray_ids[15u]!=${GI_CURRENT_ADDRESS_HINT_MAGIC}u{return false;}
+  let hint=gi_hits[rayIdx];
+  if hint.work.w!=${GI_CURRENT_ADDRESS_HINT_MAGIC}u{return false;}
+  // A failed or stale hint cannot survive in the raw fact arena.
+  gi_hits[rayIdx].work.w=0u;
+  let ray=gi_rays[rayIdx];
+  if hint.identity.x!=0u||hint.work.z!=0u||
+     any(hint.geometry!=bitcast<vec4u>(ray.originNear))||
+     any(bitcast<vec4u>(hint.surface)!=bitcast<vec4u>(ray.directionFar))||
+     any(bitcast<vec4u>(hint.uvUnknown)!=ray.rules){return false;}
+  let hintedNear=bitcast<f32>(hint.work.x);let hintedFar=bitcast<f32>(hint.work.y);
+  if !(hintedNear>=ray.originNear.w&&hintedFar>=hintedNear&&hintedFar<=ray.directionFar.w)||
+     !gi_cwbvh8_finite(hintedNear)||!gi_cwbvh8_finite(hintedFar)||
+     !(ray.originNear.w>=0.0&&ray.directionFar.w>=ray.originNear.w&&gi_cwbvh8_finite(ray.directionFar.w))||
+     !all(abs(ray.originNear.xyz)<=vec3f(1.0e30))||!all(abs(ray.directionFar.xyz)<=vec3f(1.0e30))||
+     all(ray.directionFar.xyz==vec3f(0.0))||(ray.rules.y&15u)!=11u{return false;}
+  let spawn=(ray.rules.y&GI_RAY_SURFACE_SPAWN_BIT)!=0u;
+  let prior=ray.rules.x>>4u;
+  let ordinal=hint.identity.y;let cluster=hint.identity.z>>7u;let local=hint.identity.z&127u;
+  // Only the original optical domain. A same-owner spawn still needs the
+  // actual Core8 adjacency/parity/previous-triangle exclusion, never a
+  // source-wide skip. The selected producer can still use other sources.
+  if (!spawn&&prior!=0u)||(spawn&&(${solidSpawn?"false":"true"}||prior==0u||prior==ordinal+1u)){return false;}
+  if gi_query_limits.w==0u||(gi_query_limits.w&(gi_query_limits.w-1u))!=0u||
+     gi_query_limits.w>arrayLength(&gi_top)/2u||gi_query_limits.x>gi_query_limits.w||
+     ordinal>=gi_query_limits.x||ordinal>=arrayLength(&gi_instances)||ordinal>=arrayLength(&gi_transforms)||
+     ordinal>=arrayLength(&gi_instance_cwbvh)||cluster>=arrayLength(&gi_cwbvh8_leaves){return false;}
+  let inst=gi_instances[ordinal];let flags=inst.flags;let transform=gi_transforms[ordinal];let root=gi_instance_cwbvh[ordinal];
+  if (flags&${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry}u)!=${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry}u||
+     (flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.HasImpostor|GPU_INSTANCE_FLAGS.ImpostorProxyFollower|GPU_INSTANCE_FLAGS.ForceImpostor|GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)!=0u||
+     inst.dynamic_revision!=0u||transform.shardGenerationMaskFlags[2]==0u||
+     (transform.shardGenerationMaskFlags[3]&0x80000000u)!=0u||root.x>=arrayLength(&gi_cwbvh8_nodes)||root.x>=0x01000000u||
+     root.y<gi_query_limits.w||root.y>=gi_query_limits.w*2u||root.y>=arrayLength(&gi_top)||
+     gi_top[root.y].instance!=ordinal||gi_top[root.y].occupied==0u{return false;}
+  ${withDistance?"if (ray.rules.x&7u)!=0u&&root.z!=0xffffffffu{return false;}":""}
+  let leaf=gi_cwbvh8_leaves[cluster];let dir=leaf.directoryBase;let row=leaf.row;
+  if row>=0x02000000u||dir>=gi_query_limits.z||8u>gi_query_limits.z-dir{return false;}
+  let localAt=${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+row*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
+  let at=dir+localAt;
+  if at<dir||at>=gi_query_limits.z||28u>gi_query_limits.z-at||at>=0x07ffffffu||(at&3u)!=0u||
+     ((at<<5u)|local)!=hint.identity.w||gi_leaf_directory[dir]!=0x31445147u||
+     row>=gi_leaf_directory[dir+2u]||gi_leaf_directory[dir+4u]!=bitcast<u32>(inst.bounds_min.w)||
+     gi_leaf_directory[at+6u]!=5u||local>=gi_leaf_directory[at+3u]{return false;}
+  let hdrAt=gi_query_limits.z+cluster*8u;
+  if hdrAt<gi_query_limits.z||hdrAt>=arrayLength(&gi_leaf_directory)||8u>arrayLength(&gi_leaf_directory)-hdrAt{return false;}
+  let hw1=gi_leaf_directory[hdrAt+1u];let raw=gi_leaf_directory[hdrAt+7u];
+  if (hw1&0x80000000u)==0u||select(raw,raw&0x00ffffffu,(hw1&0x20000000u)!=0u)!=at{return false;}
+  // Re-decode original lane, not hot sorted index. Both the hot cache builder
+  // and this canonical helper use the identical V5 integer origin+offset and
+  // exact integer exponent scale, including original winding permutation.
+  let tri=gi_tr_load_cluster_tri(0u,gi_query_limits.z,cluster,local);
+  let original=gi_tr_cluster_orig_tri(0u,gi_query_limits.z,cluster,local);
+  if !tri.valid||original==0xffffffffu{return false;}
+  let span=gi_cwbvh8_conservative_box(ray.originNear.xyz,ray.directionFar.xyz,gi_top[root.y].low,gi_top[root.y].high,vec2f(ray.originNear.w,ray.directionFar.w));
+  if span.x>span.y{return false;}
+  let m0=vec4f(transform.worldToObject[0],transform.worldToObject[1],transform.worldToObject[2],transform.worldToObject[3]);
+  let m1=vec4f(transform.worldToObject[4],transform.worldToObject[5],transform.worldToObject[6],transform.worldToObject[7]);
+  let m2=vec4f(transform.worldToObject[8],transform.worldToObject[9],transform.worldToObject[10],transform.worldToObject[11]);
+  let localOrigin=vec3f(m0.x,m0.y,m0.z)*ray.originNear.x+vec3f(m1.x,m1.y,m1.z)*ray.originNear.y+vec3f(m2.x,m2.y,m2.z)*ray.originNear.z+vec3f(m0.w,m1.w,m2.w);
+  let localDirection=vec3f(m0.x,m0.y,m0.z)*ray.directionFar.x+vec3f(m1.x,m1.y,m1.z)*ray.directionFar.y+vec3f(m2.x,m2.y,m2.z)*ray.directionFar.z;
+  let determinant=dot(inst.current_affine_0.xyz,cross(inst.current_affine_1.xyz,inst.current_affine_2.xyz));
+  if !gi_cwbvh8_finite(determinant)||determinant==0.0||!all(abs(localOrigin)<=vec3f(1.0e30))||
+     !all(abs(localDirection)<=vec3f(1.0e30))||all(localDirection==vec3f(0.0)){return false;}
+  let setup=gi_watertight_setup(localOrigin,localDirection);
+  if !gi_cwbvh8_finite(setup.shearZ.x)||!gi_cwbvh8_finite(setup.shearZ.y)||!gi_cwbvh8_finite(setup.shearZ.z){return false;}
+  let h=gi_watertight_intersect(tri.v0,tri.v1,tri.v2,setup,span.x,span.y);
+  if h.unknown||!h.accepted||!(h.t>=hintedNear&&h.t<=hintedFar){return false;}
+  ${withDomain?`if gi_query_domain[0].w!=0.0{
+    let domainSpan=gi_cwbvh8_slab(ray.originNear.xyz,ray.directionFar.xyz,gi_query_domain[0].xyz,gi_query_domain[1].xyz,vec2f(-3.0e38,3.0e38));
+    let exit=select(0.0,max(domainSpan.y,0.0),domainSpan.x<=0.0&&domainSpan.y>=0.0);
+    if exit<ray.directionFar.w&&exit<h.t{return false;}
+  }`:""}
+  // Same 20-word compact physical hit as native closest query with no
+  // unresolved predecessor. Keep the native no-unresolved bit sentinel.
+  gi_hits[rayIdx].identity=vec4u(GI_LEAF_HIT,ordinal,inst.material_handle,flags);
+  gi_hits[rayIdx].geometry=vec4u(inst.product_table_slot,bitcast<u32>(inst.bounds_min.w),original,gi_leaf_directory[at+15u]);
+  gi_hits[rayIdx].surface=vec4f(h.t,h.barycentrics,f32(h.front!=(determinant<0.0)));
+  // The native trace's initial unresolved distance and reason are zero
+  // (core context words 5 and 7). A certified first hit with no unresolved
+  // predecessor publishes that same original compact raw contract.
+  gi_hits[rayIdx].uvUnknown=vec4f(0.0,0.0,0.0,bitcast<f32>((row<<7u)|local));
+  gi_hits[rayIdx].work=vec4u(inst.geometry_record_index,0x80000000u|cluster,dir,0u);
+  return true;
+}
+`:""}
 fn gi_tlas_ascend(lid: u32,rayIdx:u32,bestT:f32) -> bool {
   var tlasNode = wg_tr_ctx[lid];
   var tlasBitstack = wg_tr_ctx[${GI_CWBVH8_WORKGROUP}u + lid];
@@ -2514,6 +2605,7 @@ fn gi_cwbvh8_trace(
   }
 
   ${prefilledFacts?"if gi_try_prefilled_fact(rayIdx){return;}":""}
+  ${selectedOrder&&compactFacts&&cachedTriangles&&!accountWork?"if gi_try_current_address(rayIdx){return;}":""}
   var initBestT = gi_rays[rayIdx].directionFar.w;
   wg_tr_ctx[lid] = 1u;
   wg_tr_ctx[${GI_CWBVH8_WORKGROUP}u + lid] = 0u;

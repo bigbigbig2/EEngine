@@ -13,7 +13,8 @@ import {giForwardPathArenaBytes} from '../../.test-dist/shaders/gi/gi_forward_in
 import {giCompactFactArenaLayout,giCompactFactArenaFooter} from '../../.test-dist/shaders/gi/gi_scene_query.js';
 import {secondaryMediumSegmentWgsl as oldShader} from './reference/media-before-slim-segment.mjs';
 import {GI_CURRENT_FIELD_ENDPOINT_TAG,GI_CURRENT_FIELD_OUTGOING_TAG,GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG} from "../../.test-dist/shaders/gi/gi_source_exact_tags.js";
-import {giScreenProbeScreenResolveWgsl,giScreenProbeWorldMediumResolveWgsl} from '../../.test-dist/shaders/gi/gi_screen_probe.js';
+import {giScreenProbeWorldMediumResolveWgsl} from './reference/gi-inline-field-legacy.mjs';
+import {giScreenProbeScreenResolveWgsl} from '../../.test-dist/shaders/gi/gi_screen_probe.js';
 import {evaluationImageKernels} from './texture-fixture.mjs';
 /** Actual named current host and actual authored FogFrame/physical Air,
  * each compared per live lane to the frozen independent previous shader.

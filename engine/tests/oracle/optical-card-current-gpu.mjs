@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import {runWorldCardGridCurrentGpu} from "./world-card-grid-current-gpu.mjs";
 import {giSecondaryWorldCardWgsl} from "../../.test-dist/shaders/gi/gi_secondary_world_card.js";
 import {giForwardPathArenaBytes} from "../../.test-dist/shaders/gi/gi_forward_incident.js";
+import {giCompactFactArenaLayout,giCompactFactArenaFooter,GI_CURRENT_ADDRESS_HINT_MAGIC as ADDRESS_HINT} from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import {giSelectedEventQueueBytes,GI_SELECTED_EVENT_HEADER_WORDS as H} from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import {giWorldCardGridWgsl} from "../../.test-dist/shaders/gi/gi_world_card_grid.js";
 import {GI_OPTICAL_SAMPLE_BANKS as BANKS,GI_OPTICAL_SAMPLE_WAVE_BIT} from "../../.test-dist/shaders/gi/gi_optical_sample.js";
@@ -28,10 +29,12 @@ async function opticalControl(device,c){
  const receiptWords=new Uint32Array(n*8),receiptF=new Float32Array(receiptWords.buffer);
  for(let i=0;i<n;i++){receiptF[i*8+2]=i===1?.01:.5;receiptWords[i*8+3]=0xfc000001;}
  const receipt=make(receiptWords);
+ const factLayout=giCompactFactArenaLayout(n,device.limits.minStorageBufferOffsetAlignment),hintWords=new Uint32Array(factLayout.bytes/4);hintWords.set(giCompactFactArenaFooter(factLayout),factLayout.footerOffset/4);
+ const hints=make(hintWords);
  const [primary,continuation,local]=await Promise.all([pipe(giSecondaryWorldCardWgsl(false,true,false,true)),pipe(giSecondaryWorldCardWgsl(false,true,false,false)),pipe(giSecondaryWorldCardWgsl(false,true,true,false))]);
  const base=(isPrimary)=>[B(0,rays),B(1,actual),B(2,isPrimary?originBuffer:map),B(3,pathBuffer),B(4,output),B(5,wave),B(6,grid),B(7,field),B(8,risk),B(9,life)];
  const close=(x,y)=>Math.abs(x-y)<=1e-5*Math.max(1,Math.abs(y));
- function reset(){device.queue.writeBuffer(pathBuffer,0,pathWords);device.queue.writeBuffer(output,0,outputWords);device.queue.writeBuffer(map,0,Uint32Array.from([0,1,2,3,4]));device.queue.writeBuffer(selectedBuffer,0,new Uint32Array(selectedBuffer.size/4));device.queue.writeBuffer(receipt,0,receiptWords);}
+ function reset(){device.queue.writeBuffer(pathBuffer,0,pathWords);device.queue.writeBuffer(output,0,outputWords);device.queue.writeBuffer(map,0,Uint32Array.from([0,1,2,3,4]));device.queue.writeBuffer(selectedBuffer,0,new Uint32Array(selectedBuffer.size/4));device.queue.writeBuffer(receipt,0,receiptWords);device.queue.writeBuffer(hints,0,hintWords);}
  function verify(out,pw,mapping,isPrimary){
    assert.equal(out[3],3,"current addressed card is provisional actual outgoing");assert.equal(pw[pathBase(0)],2,"successful lane terminates");
    if(isPrimary){assert.equal(pw[pathBase(0)+1],0xfc000001,"real primary marker prevents stale Native/material reads");}
@@ -43,15 +46,21 @@ async function opticalControl(device,c){
      if(!isPrimary){assert.equal(mapping[i],i);assert.deepEqual([...pw.slice(pathBase(i),pathBase(i)+16)],[...pathWords.slice(pathBase(i),pathBase(i)+16)]);}
    }
  }
- let cmd=device.createCommandEncoder();dispatch(cmd,primary,[[0,[...base(true),B(10,selectedBuffer),B(11,receipt)]]]);
- let raw=await read(cmd,[[output,0,output.size],[pathBuffer,0,pathBuffer.size],[selectedBuffer,0,selectedBuffer.size],[receipt,0,receipt.size]]);
+ let cmd=device.createCommandEncoder();dispatch(cmd,primary,[[0,[...base(true),B(10,selectedBuffer),B(11,receipt),B(12,hints)]]]);
+ let raw=await read(cmd,[[output,0,output.size],[pathBuffer,0,pathBuffer.size],[selectedBuffer,0,selectedBuffer.size],[receipt,0,receipt.size],[hints,0,hints.size]]);
  const oSize=output.size/4,pSize=pathBuffer.size/4,sSize=selectedBuffer.size/4;
  let w=new Uint32Array(raw),f=new Float32Array(raw),q=oSize+pSize;verify(f.slice(0,oSize),w.slice(oSize,q),null,true);
  assert.equal(w[q+3],4);assert.deepEqual([...w.slice(q+H,q+H+4)].sort((x,y)=>x-y),[1,2,3,4]);
  const rr=q+sSize;assert.equal(w[rr],4,"separate card endpoint receipt, not raw exact identity");assert.equal(w[rr+1],1);assert.ok(close(f[rr+2],3));
  for(let k=0;k<3;k++)assert.ok(close(f[rr+4+k],p[k]));
+ const hi=rr+receipt.size/4;assert.equal(w[q+15],ADDRESS_HINT);
+ assert.equal(w[hi+20+19],ADDRESS_HINT,"a sharp original primary remains precise with a true address");
+ assert.deepEqual([...w.slice(hi+20,hi+24)],[0,1,0,(sourceDirectory<<5)>>>0]);
+ assert.deepEqual([...w.slice(hi+24,hi+36)],[...rbits.slice(12,24)],"unchanged physical original ray, including original rules");
+ const hintLow=f[hi+36],hintHigh=f[hi+37];assert.ok(hintLow<=3&&hintHigh>=3);
+ for(let i=2;i<n;i++)assert.equal(w[hi+i*20+19],0,"medium or unsupported geometry cannot invent an address");
  const primaryRGB=[...f.slice(0,3)];
- reset();cmd=device.createCommandEncoder();dispatch(cmd,continuation,[[0,[...base(false),B(10,selectedBuffer)]]]);
+ reset();cmd=device.createCommandEncoder();dispatch(cmd,continuation,[[0,[...base(false),B(10,selectedBuffer),B(12,hints)]]]);
  raw=await read(cmd,[[output,0,output.size],[pathBuffer,0,pathBuffer.size],[selectedBuffer,0,selectedBuffer.size],[map,0,map.size]]);
  w=new Uint32Array(raw);f=new Float32Array(raw);verify(f.slice(0,oSize),w.slice(oSize,q),w.slice(q+sSize),false);
  assert.equal(w[q+3],4);assert.deepEqual([...w.slice(q+H,q+H+4)].sort((x,y)=>x-y),[1,2,3,4]);const continuedRGB=[...f.slice(0,3)];
@@ -72,7 +81,7 @@ async function opticalControl(device,c){
  const qIn=new Uint32Array(12),qf=new Float32Array(qIn.buffer);qf.set(origin,0);qf.set(direction,4);qIn.set([lease,actualKey,0,0],8);
  const queryInput=make(qIn,uniform),queryOut=make(16);cmd=device.createCommandEncoder();dispatch(cmd,query,[[0,[B(0,grid),B(1,queryInput),B(2,queryOut)]]]);
  const keys=new Uint32Array(await read(cmd,[[queryOut,0,16]]));assert.equal(keys[0],2,"actual original unique triangle exclusion");assert.equal(keys[1],1,"different global directory address must retain real hit");
- return {primaryRGB,continuedRGB,primaryExactResidual:4,continuationExactResidual:4,localPrefixSamePath:true,originalUniqueTriangleExcluded:true,differentSegmentRetained:true,completeOrdinaryNoCore8:true};
+ return {primaryRGB,continuedRGB,primaryExactResidual:4,continuationExactResidual:4,localPrefixSamePath:true,originalUniqueTriangleExcluded:true,differentSegmentRetained:true,completeOrdinaryNoCore8:true,sharpPrimaryActualAddress:true,sharpPrimaryOriginalPhysicalRay:true,unsupportedNoAddress:true};
 }
 
 export async function runOpticalCardCurrentGpu(device){return runWorldCardGridCurrentGpu(device,opticalControl);}

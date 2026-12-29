@@ -11,7 +11,7 @@ import {
   giScreenProbeScreenResolveWgsl,
   giScreenProbeScreenTraceWgsl,
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
-import { GI_WORLD_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_world_trace.js";
+import { GI_WORLD_TRACE_WGSL } from "../oracle/reference/gi-world-sdf-legacy-trace.mjs";
 
 test("current known-screen GI source is resolved before world tracing without previous display RGB",()=>{
  const place=giScreenProbePlaceWgsl();

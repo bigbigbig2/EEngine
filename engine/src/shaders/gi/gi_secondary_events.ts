@@ -90,6 +90,7 @@ function giSecondaryLocalQueueReset(source:string,at:number):string{
 @group(0) @binding(${at+2}) var<storage,read_write> extension:vec4u;
 @compute`).replace("if lane<4u{localArgs",`if lane<12u{let v=select(0u,1u,(lane&3u)==1u||(lane&3u)==2u);worldSelected[lane]=v;materialSelected[lane]=v;}
  if lane==12u||lane==13u{worldSelected[lane]=0u;}
+ if lane==15u{worldSelected[15u]=0u;materialSelected[15u]=0u;}
  if lane==0u{extension=vec4u(0u);}
  if lane<4u{localArgs`);
 }

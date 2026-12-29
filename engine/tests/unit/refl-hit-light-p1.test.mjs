@@ -1,3 +1,4 @@
+import { GI_SURFACE_CACHE_LEGACY_LOOKUP_WGSL } from "../oracle/reference/gi-surface-cache-legacy-lookup.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { reflCwbvhDirectEvalWgsl, reflCwbvhDirectShadowWgsl, reflCwbvhResolveAttrsWgsl, reflShadeWorldWgsl, reflTraceWorldCwbvh8Wgsl } from "../oracle/reference/reflection-legacy-world.mjs";
@@ -398,7 +399,8 @@ describe("P1 Reflection Hit Lighting L0 Mathematical & Bit-Layout Verification",
     assert.equal(shadeWorld.includes("(frame.work.w & 16u)"), true);
     assert.equal(shadeWorld.includes("(frame.work.w & 128u)"), true);
     assert.equal(shadeWorld.includes("gi_world_indirect_radiance_fast(hit_world, e_normal, !is_dyn)"), true);
-    assert.equal(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_fast("), true);
+    assert.equal(GI_SURFACE_CACHE_LEGACY_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_fast("), true);
+    assert.doesNotMatch(GI_SURFACE_CACHE_LOOKUP_WGSL,/fn gi_world_indirect_radiance_fast\(/);
 
     for (const id of [
       "revert.p1-refl-hit-light",

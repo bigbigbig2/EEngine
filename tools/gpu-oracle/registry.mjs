@@ -87,6 +87,24 @@ const entries = [
     timeoutMs:90000
   }),
   Object.freeze({
+    name:"optical-card-renderer-narrow-smoke",
+    file:"engine/tests/oracle/optical-card-renderer-smoke-gpu.mjs",
+    entry:"runOpticalCardRendererNarrowSmokeGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/sssr/"],
+    timeoutMs:180000,
+    description:"Tiny real default narrow reflection activation, original exact geometry/material facts and current addressed source; correctness smoke only."
+  }),
+  Object.freeze({
+    name:"optical-card-renderer-smoke",
+    file:"engine/tests/oracle/optical-card-renderer-smoke-gpu.mjs",
+    entry:"runOpticalCardRendererSmokeGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/sssr/"],
+    timeoutMs:180000,
+    description:"Tiny real Renderer activation of current optical card host scheduling; explicit wide reflection domain; correctness smoke only."
+  }),
+  Object.freeze({
     name:"optical-card-current",
     file:"engine/tests/oracle/optical-card-current-gpu.mjs",
     entry:"runOpticalCardCurrentGpu",

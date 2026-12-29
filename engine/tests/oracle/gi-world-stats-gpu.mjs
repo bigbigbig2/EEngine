@@ -7,7 +7,7 @@ import { prepareRendererProfile, readDevToolsFrames } from "../../.test-dist/dev
 import {
   GI_WORLD_TRACE_BATCH_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES,
   GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WORKGROUP,
-} from "../../.test-dist/shaders/gi/gi_world_trace.js";
+} from "./reference/gi-world-sdf-legacy-trace.mjs";
 import {
   GI_SURFACE_CACHE_LOOKUP_WGSL, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_STATE,
 } from "../../.test-dist/shaders/gi/gi_surface_cache.js";

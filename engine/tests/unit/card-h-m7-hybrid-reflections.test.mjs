@@ -1,3 +1,4 @@
+import { GI_SURFACE_CACHE_LEGACY_LOOKUP_WGSL } from "../oracle/reference/gi-surface-cache-legacy-lookup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -346,7 +347,8 @@ test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed di
   assert.ok(reflPrepareWorldArgsWgsl().includes("ci += 64u"), "PrepareWorldArgs must stride-64 populate all HitLight chunk args");
   assert.ok(directShadowTrans.includes("GI_CWBVH8_MASK_TRANSPARENT_TINT") || directShadowTrans.includes("| 4u"));
   assert.ok(shadeWorld.includes("gi_world_indirect_radiance_fast(hit_world, e_normal, !is_dyn)"), "M4 slim ShadeWorld must use bounded <=9-probe SHaRC indirect radiance");
-  assert.ok(GI_SURFACE_CACHE_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_fast("));
+  assert.ok(GI_SURFACE_CACHE_LEGACY_LOOKUP_WGSL.includes("fn gi_world_indirect_radiance_fast("));
+  assert.doesNotMatch(GI_SURFACE_CACHE_LOOKUP_WGSL,/fn gi_world_indirect_radiance_fast\(/);
 
   // Analytical White-Furnace identity check for ShadeWorld exact indirect term:
   // For uniform incoming radiance D = L0 and baseColor = 1.0 (albedo = 1 - m, f0 = mix(f0Diel, 1.0, m)):

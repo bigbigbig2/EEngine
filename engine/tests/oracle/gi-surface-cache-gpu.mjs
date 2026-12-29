@@ -7,7 +7,7 @@ import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, matte, constantEnvironment } from "./reference/gi-scene-reference.mjs";
 import { giB1BounceReference, giB1Box, luminance } from "./reference/gi-b1-bounce-reference.mjs";
 import { GI_B1_EMISSIVE, GI_B1_GALLERY, GI_B1_WINDOW, GI_B1_WINDOW_APERTURE, giB1WindowRoom } from "./fixtures/gi-b1-bounce.mjs";
-import { GI_WORLD_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_world_trace.js";
+import { GI_WORLD_TRACE_WGSL } from "./reference/gi-world-sdf-legacy-trace.mjs";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 
 /*

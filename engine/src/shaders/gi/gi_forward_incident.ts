@@ -454,7 +454,7 @@ fn fgi_nominate_current_source(p:vec3f,n:vec3f,hit:GiCompactShadeHit,lease:u32){
  * state. No new radiance/material cache or quality switch. */
 export const GI_FORWARD_PRIMARY_RESIDUAL_RESET_WGSL=/*wgsl*/`
 @group(0) @binding(0) var<storage,read_write> args:array<u32>;
-@compute @workgroup_size(1) fn main(){for(var j=0u;j<8u;j++){args[j]=select(0u,1u,(j&3u)==1u||(j&3u)==2u);}}
+@compute @workgroup_size(1) fn main(){for(var j=0u;j<8u;j++){args[j]=select(0u,1u,(j&3u)==1u||(j&3u)==2u);}if arrayLength(&args)>15u{args[15u]=0u;}}
 `;
 export function giForwardCurrentFieldOwnerWgsl(physical:boolean,dielectric:boolean,medium:boolean,primary:boolean,sourceRayDemand=false):string{return /*wgsl*/`
 ${GI_SCENE_RAY_WGSL}

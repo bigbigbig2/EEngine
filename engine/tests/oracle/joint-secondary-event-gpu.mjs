@@ -23,7 +23,8 @@ import {packBroadUncertainRisk} from '../../.test-dist/render/gi/GiBroadUncertai
 import {GI_WORLD_CAUSTIC_DEPOSIT_WGSL,GI_WORLD_CAUSTIC_SCRATCH_WORDS} from "../../.test-dist/shaders/gi/gi_world_caustic_deposit.js";
 import {GI_CLF_CAUSTIC_WORDS,giCurrentLightingFieldWgsl,GI_CLF_SPATIAL_INDEX_WGSL,GI_CURRENT_LIGHTING_FIELD_WORDS as FW,GI_CURRENT_LIGHTING_FIELD_CAPACITY as FC,GI_CLF_SPATIAL_MAP_CAPACITY as FM,GI_CURRENT_LIGHTING_FIELD_MAGIC as MAGIC,GI_SOURCE_RAY_DEMAND_BYTES} from '../../.test-dist/shaders/gi/gi_current_lighting_field.js';
 import {GI_SURFACE_CACHE_LOOKUP_WGSL,GI_SURFACE_CACHE_DIRECT_BIRTH_WGSL,GI_SURFACE_CACHE_RAY_DEMAND_WGSL,GI_SURFACE_CACHE_MATERIAL_WORDS,GI_SURFACE_CACHE_INDIRECT_WORDS,GI_SURFACE_CACHE_LOCAL_WORDS,GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS,GI_SURFACE_CACHE_RAY_DEMAND_BIT,GI_SURFACE_CACHE_N_BIRTH,GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS,GI_SURFACE_CACHE_U_CELLS_RESPONSE,giSurfaceCacheOwnerWgsl} from '../../.test-dist/shaders/gi/gi_surface_cache.js';
-import {GI_SCREEN_PROBE_PARAMS_BYTES,giScreenProbeScreenResolveWgsl,giScreenProbePrepareWgsl,giScreenProbeWorldShadeCwbvh8Wgsl,giScreenProbeWorldTraceCwbvh8Wgsl} from '../../.test-dist/shaders/gi/gi_screen_probe.js';
+import {giLegacyScreenInlineFieldWgsl} from './reference/gi-inline-field-legacy.mjs';
+import {GI_SCREEN_PROBE_PARAMS_BYTES,giScreenProbeScreenResolveWgsl,giScreenProbePrepareWgsl,giScreenProbeWorldShadeCwbvh8Wgsl} from '../../.test-dist/shaders/gi/gi_screen_probe.js';
 import {GI_CURRENT_SOURCE_DEMAND_TAG} from '../../.test-dist/shaders/gi/gi_source_exact_tags.js';
 import {GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES} from '../../.test-dist/shaders/gi/gi_surface_direct_abi.js';
 import {GI_SURFACE_CACHE_PRIVATE_LAYOUT,GI_COARSE_SURFACE_ATLAS,GI_SOURCE_CARD_DESCRIPTOR_WORDS} from '../../.test-dist/shaders/gi/gi_surface_attachment.js';
@@ -407,7 +408,7 @@ export async function runCoarseAtlasCurrentGpu(device){
  const sourceWriter=await runCurrentWorldDemand(device);
  const sourceFeedback=await runCurrentRayDemandFeedback(device);
  const until=performance.now()+60000;let world,screen;while(!(world=prepareGiSourcePrimaryPipelines(device,"world",true))||!(screen=prepareGiSourcePrimaryPipelines(device,"screen",true))){prepareGiSourcePrimaryPipelines(device,"screen",true);await new Promise(r=>setTimeout(r,25));assert.ok(performance.now()<until,"actual canonical raw production PSO unavailable");}
- assert.equal(world.currentField,true);assert.equal(screen.currentField,true);assert.equal(screen.deferredScreenMedium,false);
+ assert.equal(world.currentField,true);assert.equal(screen.currentField,true);
  return {field,debt,caustic,sourceWriter,sourceFeedback,canonicalWorldRaw:true,canonicalScreenRaw:true,noSeparateEndpointMedium:true};
 }
 async function runCoarseAtlasField(device){
@@ -832,8 +833,8 @@ async function runCurrentWorldDemand(device){
  // including optional resolved local and brick outputs. No frame matrix.
  const shaders=[false,true].flatMap(resolved=>[false,true].map(brick=>giScreenProbeWorldShadeCwbvh8Wgsl(false,resolved,brick,true)));
  await Promise.all(shaders.map(code=>device.createComputePipelineAsync({label:"Actual canonical screen shade profile",layout:"auto",compute:{module:device.createShaderModule({code}),entryPoint:"gi_screen_probe_world_shade_cwbvh8"}})));
- const follow=giScreenProbeWorldTraceCwbvh8Wgsl(null,false,false,true,'@group(0) @binding(6) var<storage,read> gi_screen_current_field:array<u32>;\n'+giCurrentLightingFieldWgsl("gi_screen_current_field"));
- await device.createComputePipelineAsync({label:"Actual canonical screen follow profile",layout:"auto",compute:{module:device.createShaderModule({code:follow}),entryPoint:"gi_screen_probe_world_trace_cwbvh8"}});
+ const follow=giLegacyScreenInlineFieldWgsl('@group(0) @binding(6) var<storage,read> gi_screen_current_field:array<u32>;\n'+giCurrentLightingFieldWgsl("gi_screen_current_field"));
+ await device.createComputePipelineAsync({label:"Historical canonical screen follow profile",layout:"auto",compute:{module:device.createShaderModule({code:follow}),entryPoint:"gi_screen_probe_world_trace_cwbvh8"}});
  const screenCode=shaders[0]+`
  @group(0) @binding(9) var<storage,read_write> screenProof:array<u32>;
  @compute @workgroup_size(1) fn screen_nomination_control(){
@@ -931,10 +932,10 @@ async function runCurrentRayDemandFeedback(device){
 export async function runPrecisionFrontierGpu(device){return runPhysicalScreenResidual(device,true);}
 async function runPhysicalScreenResidual(device,routed=false){
  const currentField='@group(0) @binding(6) var<storage,read> gi_screen_current_field:array<u32>;\n'+giCurrentLightingFieldWgsl("gi_screen_current_field");
- const code=giScreenProbeWorldTraceCwbvh8Wgsl(null,false,false,true,currentField,true);
- const module=device.createShaderModule({label:"Actual canonical physical screen medium",code});const info=await module.getCompilationInfo();assert.equal(info.messages.filter(x=>x.type==='error').length,0,info.messages.map(x=>x.message).join('\n'));
+ const code=giLegacyScreenInlineFieldWgsl(currentField,true);
+ const module=device.createShaderModule({label:"Historical canonical physical screen medium",code});const info=await module.getCompilationInfo();assert.equal(info.messages.filter(x=>x.type==='error').length,0,info.messages.map(x=>x.message).join('\n'));
  await device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"gi_screen_probe_world_trace_cwbvh8"}});
- const until=performance.now()+30000;let prod;while(!(prod=prepareGiSourcePrimaryPipelines(device,"screen",true,true))){await new Promise(r=>setTimeout(r,10));assert.ok(performance.now()<until,"actual production physical screen medium pipeline unavailable");}assert.equal(prod.deferredScreenMedium,false);
+ const until=performance.now()+30000;let prod;while(!(prod=prepareGiSourcePrimaryPipelines(device,"screen",true))){await new Promise(r=>setTimeout(r,10));assert.ok(performance.now()<until,"current production canonical raw screen pipeline unavailable");}assert.equal(prod.currentField,true);
  const all=[],n=routed?3:2,markCount=2,U=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
  const make=(data,usage=U)=>{const b=device.createBuffer({size:typeof data==='number'?data:data.byteLength,usage});all.push(b);if(typeof data!=='number')device.queue.writeBuffer(b,0,data);return b;};
  const b=(binding,buffer)=>({binding,resource:{buffer}}),g0=(p,entries)=>device.createBindGroup({layout:p.getBindGroupLayout(0),entries});

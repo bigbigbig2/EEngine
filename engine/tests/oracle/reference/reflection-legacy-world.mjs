@@ -11,8 +11,8 @@ import { REFL_SECONDARY_REQUEST_BITS, REFL_SECONDARY_REQUEST_MASK, REFL_SECONDAR
 import { REFL_OCT8_CODEC_WGSL, SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL } from "../../../.test-dist/shaders/sssr/sssr_common.js";
 import { REFL_CHUNK_AND_QUEUE_WGSL } from "../../../.test-dist/shaders/sssr/refl_hit_light.js";
 import { REFL_CWBVH_SHADED_WGSL, reflCwbvhDirectEvalWgsl, reflCwbvhDirectShadowWgsl, reflCwbvhDirectAlphaResolveWgsl, reflCwbvhMirrorBounceWgsl, reflCwbvhResolveAttrsWgsl } from "./reflection-legacy-hit-light.mjs";
-import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "../../../.test-dist/shaders/gi/gi_world_trace.js";
-import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../../../.test-dist/shaders/gi/gi_surface_cache.js";
+import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "./gi-world-sdf-legacy-trace.mjs";
+import { GI_SURFACE_CACHE_LEGACY_LOOKUP_WGSL as GI_SURFACE_CACHE_LOOKUP_WGSL } from "./gi-surface-cache-legacy-lookup.mjs";
 import { giWorldEnvironmentWgsl } from "../../../.test-dist/shaders/gi/gi_world_environment.js";
 import { GI_CWBVH8_MASK_ALPHA_OMM, GI_CWBVH8_MASK_OPAQUE, GI_CWBVH8_MASK_TRANSPARENT_TINT, giCwbvh8RefractTraceInlineWgsl } from "../../../.test-dist/shaders/gi/gi_cwbvh8.js";
 const REFL_MEDIA_AND_OCT_HELPERS_WGSL = (air, fog, rgbExtinction = false, directionalIncident = false) => /* wgsl */ `

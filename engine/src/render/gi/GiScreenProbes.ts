@@ -235,7 +235,7 @@ function compileCwbvh8TracePipeline(
     });
     const module = lazyPipelineShaderModule(device,()=>({
       label: "GI/screen probe world trace CWBVH-8",
-      code: giMissingLeafFeedbackWgsl(giScreenProbeWorldTraceCwbvh8Wgsl(null,false,withWpo,false,"",false,false,device.limits.maxStorageBuffersPerShaderStage>=16),partial),
+      code: giMissingLeafFeedbackWgsl(giScreenProbeWorldTraceCwbvh8Wgsl(null,false,withWpo,false,false,device.limits.maxStorageBuffersPerShaderStage>=16),partial),
     }));
     const pipeLayout = device.createPipelineLayout({
       label: "GI/screen probe world trace CWBVH-8 layout",
@@ -771,7 +771,7 @@ export class GiScreenProbes {
     let task=cache.get(profile);
     if(task===undefined){
       task=compileGiInlineAlphaReplay(this.device,"GI/Screen exact path",g0,
-        "gi_screen_probe_world_trace_cwbvh8",(resume,wpo)=>giScreenProbeWorldTraceCwbvh8Wgsl(resume,false,wpo,false,"",false,false,this.device.limits.maxStorageBuffersPerShaderStage>=16),4,true,undefined,withWpo,partial);
+        "gi_screen_probe_world_trace_cwbvh8",(resume,wpo)=>giScreenProbeWorldTraceCwbvh8Wgsl(resume,false,wpo,false,false,this.device.limits.maxStorageBuffersPerShaderStage>=16),4,true,undefined,withWpo,partial);
       cache.set(profile,task);
       void task.catch(()=>cache!.delete(profile));
     }

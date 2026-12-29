@@ -898,7 +898,7 @@ fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> GiDynLo
  * Stage 2 module: `gi_sc_split_cwbvh8_trace`.
  * Pure Merged-CWBVH-8 traversal over 64-bin sorted cache rays (2 bind groups, 15 SBs <= 16, 3.5 KiB LDS, ~44 VGPRs).
  */
-export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null,withWpo=false,canonicalFirst=false,currentFieldWgsl="",atlasRaw=false,cardRoute=false): string {
+export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null,withWpo=false,canonicalFirst=false,atlasRaw=false,cardRoute=false): string {
   if(atlasRaw){if(!canonicalFirst||replay!==null)throw Error("atlas raw requires canonical source");return /* wgsl */`
 ${SPLIT_COMMON_STRUCTS_WGSL}
 ${GI_SCENE_RAY_WGSL}
@@ -1001,7 +1001,7 @@ fn gi_sc_authored_base(slot:u32)->u32{
 `}
 
 ${GI_SOURCE_EXACT_TAG_WGSL}
-${currentFieldWgsl}
+
 @compute @workgroup_size(64)
 fn gi_sc_split_cwbvh8_trace(
   @builtin(global_invocation_id) id: vec3u,
@@ -1093,12 +1093,7 @@ fn gi_sc_split_cwbvh8_trace(
           }
           if ((bitcast<u32>(gi_sc_world_sun.sunDirection.w)&608u)!=0u${atlasRaw?"||true":""})&&hit.matSlot<${replay===null&&!canonicalFirst?"arrayLength(&shi_optics)":"shi_optics_count()"}{
             let sourceTag=${replay===null&&!canonicalFirst?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.optMeta.y;
-            ${currentFieldWgsl?`if gi_source_eon_field_tag(sourceTag){
-            // EON's actual Native closure consumes the same incident field;
-            // no sampled donor material or second full-source dispatch.
-            out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
-            out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
-          }`:""}
+            ${""}
             if gi_source_requires_exact_tag(sourceTag){
               out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
               out.surf=vec4u(hit.ordinal,sourceTag,0u,${GI_F90_DEFERRED_TAG}u);break;
@@ -1110,38 +1105,7 @@ fn gi_sc_split_cwbvh8_trace(
           }
           if (bitcast<u32>(gi_sc_world_sun.sunDirection.w)&512u)!=0u{break;}
           let hitN = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, ray.dir) > 0.0);
-          ${currentFieldWgsl?`// Current canonical hit is the actual ordinary source. Its
-          // outgoing field owns local Lo; the original ray segment still
-          // integrates its one real medium interval in the producer.
-          let identityFact=fact;
-          let point=ray.origin+ray.dir*hit.hitT;
-          if gi_clf_coarse_atlas_enabled()&&gi_clf_coarse_surface_eligible(identityFact.identity){
-            out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
-          }
-          let seed=gi_current_source_solver_seed(point,hitN,-ray.dir,identityFact.identity,identityFact.geometry,gi_current_lighting_field_lease(),clamp(.12+.02*hit.hitT,.12,.45));
-          if seed.w>0.0&&all(seed.xyz>=vec3f(0.0))&&all(seed.xyz<=vec3f(3.402823466e38)){
-            out.info=vec4u(1u|(hit.matSlot<<2u),pack2x16snorm(gi_sc_oct_encode(hitN)),bitcast<u32>(hit.hitT),u32(seed.w));
-            out.surf=vec4u(bitcast<vec3u>(seed.xyz),${GI_CURRENT_FIELD_ENDPOINT_TAG}u);break;
-          }
-          // A real static source miss belongs to this exact source, not the
-          // old anonymous cell-center/wall-check owner. Retain the original
-          // compact fact; the sole world shade nominates it for actual birth.
-          if seed.w==0.0&&dot(hitN,-ray.dir)>.15&&(identityFact.work.y&0x80000000u)!=0u&&identityFact.identity.x==1u&&
-             identityFact.geometry.x!=0u&&identityFact.geometry.y!=0u&&
-             (identityFact.identity.w&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)==0u{
-             if (ray.info&0x80000000u)!=0u{
-               out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
-               out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
-             }
-             out.info=vec4u(1u|(hit.matSlot<<2u),pack2x16snorm(gi_sc_oct_encode(hitN)),bitcast<u32>(hit.hitT),hit.origTriIdx);
-             out.surf=vec4u(0u,0u,0u,${GI_CURRENT_SOURCE_DEMAND_TAG}u);break;
-          }
-           // Actual directional/complex/nonstationary/cold source that cannot
-           // support the shared low-frequency field belongs to the single
-           // physical residual. Do not invent a same-material anonymous donor,
-           // perform a second dynamic-light/bounce owner, or trace geometry again.
-           out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
-           out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;`:""}
+          ${""}
           let dynWord = hit.ordinal >> 5u;
           let isDynamic = dynWord < arrayLength(&gi_dynamic_mask) &&
             (gi_dynamic_mask[dynWord] & (1u << (hit.ordinal & 31u))) != 0u;

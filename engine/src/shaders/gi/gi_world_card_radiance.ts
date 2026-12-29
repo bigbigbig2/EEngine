@@ -60,6 +60,24 @@ fn visit_slots(slot:u32,h:u32){
 }
 `;
 
+/** Current source plane and conservative nearest triangle support, shared by actual geometry and radiance consumers. */
+export function giAddressedWorldGeometryWgsl(leaseExpression:string):string{return /*wgsl*/ `
+// Shared proven physical interval for both ordinary and sharp exact work.
+// The microtile support and actual uncovered-source competition are geometry
+// facts, independent of material bandwidth or current lighting availability.
+struct CoveredWorldHit{valid:bool,t:f32,bounds:vec2f,sourceKey:u32,triangle:u32}
+fn covered_world_hit(ray:Ray,q:GiWorldCardGridHit,near:f32,limit:f32,margin:f32)->CoveredWorldHit{
+ var out:CoveredWorldHit;let plane=gi_world_card_grid_exact_plane(q.cell,q.level);let nd=dot(plane.xyz,ray.direction);
+ if q.kind!=1u||q.owner==0u||!gi_field_unit(plane.xyz)||abs(nd)<=1e-6{return out;}
+ let t=(plane.w-dot(plane.xyz,ray.origin-gi_wcg_cell_center(q.cell,q.level)))/nd;
+ let low=max(near,q.tEnter);let high=min(limit,q.tExit);
+ if !(t>=low&&t<=high&&high>=low)||!gi_world_card_grid_geometry_covered(q.cell,q.level,ray.origin+t*ray.direction,margin/abs(nd))||
+   !gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,high,${leaseExpression}){return out;}
+ let source=gi_wcg_word(q.cell+12u);let merged=gi_wcg_word(q.cell+15u);
+ out.valid=true;out.t=t;out.bounds=vec2f(low,high);out.sourceKey=select(0xffffffffu,source-1u,source>0u);out.triangle=select(0xffffffffu,merged-1u,merged>0u);return out;
+}
+`;}
+
 /** Shared physical surface-card consumer, independent of the receiver's
  * ordinary GI or optical path scheduler. The caller supplies actual spatial
  * footprint, original Ray, field/grid/risk bindings and true participation. */
@@ -77,6 +95,7 @@ fn card_outgoing(slot:u32,p:vec3f,n:vec3f,wo:vec3f)->vec4f{
  let q=gi_current_lighting_response(m,SurfaceGeometry(mapped,n,p,wo),I,${localExpression},${sunExpression},${physical?"select(.004675,0.0,mediumEnv.ground_sun_transmittance.w>.5)":"0.0"});
  return select(vec4f(0),vec4f(q.rgb,f32(min(8u,1u+I.propagation))),q.valid);
 }
+${giAddressedWorldGeometryWgsl(leaseExpression)}
 struct ActualCardHit{valid:bool,t:f32,slot:u32,n:vec3f}
 fn find_address(ray:Ray,candidate:GiWorldCardGridHit)->ActualCardHit{
  var out:ActualCardHit;
@@ -207,17 +226,8 @@ struct CardSolve{complete:bool,ordinal:u32,bounds:vec2f,triangle:u32}
 fn unresolved()->CardSolve{return CardSolve(false,0xffffffffu,vec2f(0),0xffffffffu);}
 fn finished()->CardSolve{return CardSolve(true,0xffffffffu,vec2f(0),0xffffffffu);}
 fn bounded_refinement(ray:Ray,q:GiWorldCardGridHit,near:f32,limit:f32)->CardSolve{
- let plane=gi_world_card_grid_exact_plane(q.cell,q.level);
- let denom=dot(plane.xyz,ray.direction);
- if gi_field_unit(plane.xyz)&&abs(denom)>1e-6{
-   let t=(plane.w-dot(plane.xyz,ray.origin-gi_wcg_cell_center(q.cell,q.level)))/denom;
-   if t>=q.tEnter&&t<=q.tExit&&gi_world_card_grid_geometry_covered(q.cell,q.level,ray.origin+t*ray.direction,0.0)&&
-      gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,q.tExit,cfg.x){
-     let address=gi_wcg_word(q.cell+15u);
-     return CardSolve(false,q.owner-1u,vec2f(max(near,q.tEnter),min(limit,q.tExit)),select(0xffffffffu,address-1u,address>0u));
-   }
- }
- return unresolved();
+ let hit=covered_world_hit(ray,q,near,limit,0.0);if !hit.valid{return unresolved();}
+ return CardSolve(false,q.owner-1u,hit.bounds,hit.triangle);
 }
 fn solve(lane:u32)->CardSolve{
  let ray=rays[lane];let shadow=${screen?"false":"(ray.owner&3u)!=0u"};

@@ -35,7 +35,7 @@ import {
   GI_WORLD_SDF_TABLE_SLOTS,
   giWorldSdfComposeWgsl,
 } from "../../.test-dist/shaders/gi/gi_world_sdf.js";
-import { GI_WORLD_TRACE_FAR_RADIUS, GI_WORLD_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_world_trace.js";
+import { GI_WORLD_TRACE_FAR_RADIUS, GI_WORLD_TRACE_WGSL } from "../oracle/reference/gi-world-sdf-legacy-trace.mjs";
 
 function installWebGpuGlobals() {
   globalThis.GPUBufferUsage ??= {

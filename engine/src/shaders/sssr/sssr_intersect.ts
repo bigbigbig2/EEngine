@@ -33,7 +33,6 @@ import {
   SSSR_VNDF_WGSL
 } from "./sssr_common.js";
 import { REFL_CHUNK_AND_QUEUE_WGSL } from "./refl_hit_light.js";
-import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "../gi/gi_world_trace.js";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../gi/gi_surface_cache.js";
 import { giWorldEnvironmentWgsl } from "../gi/gi_world_environment.js";
 import {

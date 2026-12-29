@@ -99,7 +99,7 @@ test("whole-scene escape requires the actual current finite TLAS root, not atlas
  assert.equal(slab([2,0,0],[1,0,0],[-1,-1,-1],[1,1,1],10),0);
  assert.equal(slab([4,0,0],[-1,0,0],[-1,-1,-1],[1,1,1],3),null);
  assert.equal(slab([0,0,0],[1,0,0],[-3e30,-1,-1],[3e30,1,1],10000),null);
- const sdf=readFileSync(new URL("../../src/shaders/gi/gi_world_trace.ts",import.meta.url),"utf8");
+ const sdf=readFileSync(new URL("../oracle/reference/gi-world-sdf-legacy-trace.mjs",import.meta.url),"utf8");
  const begin=sdf.indexOf("fn gi_world_trace_coarse_segment_qualified");
  assert.ok(begin>=0);
  assert.match(sdf.substring(begin,begin+1200),/h\.kind!=\$\{GI_WORLD_TRACE_KIND\.hit\}u&&h\.kind!=\$\{GI_WORLD_TRACE_KIND\.clearToEnd\}u/);

@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import {
   GI_WORLD_TRACE_BATCH_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WORKGROUP,
-} from "../../.test-dist/shaders/gi/gi_world_trace.js";
+} from "./reference/gi-world-sdf-legacy-trace.mjs";
 import {
   GI_WORLD_SDF_TABLE_DIM,
   GI_WORLD_SDF_TABLE_SLOTS,

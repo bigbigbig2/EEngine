@@ -59,6 +59,8 @@ export const GI_WORLD_SDF_FAR_VOXEL = 2.0; // L2 far cascade voxel size (14.0 m 
 export const GI_WORLD_SDF_ATLAS_GRID = 32; // tiles / atlas axis (32x32xN layout -> 256x256xZ r8unorm 3D)
 /** Ring table dimension (pages / axis) for L0 and L1 cascades. */
 export const GI_WORLD_SDF_TABLE_DIM = 23;
+/** Fine cascade guaranteed camera-relative coverage, one page short of the full radius. */
+export const GI_WORLD_SDF_FINE_GUARANTEED_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2 - 1) * (GI_WORLD_SDF_FINE_VOXEL * GI_WORLD_SDF_TILE_SPAN);
 export const GI_WORLD_SDF_TABLE_SLOTS = GI_WORLD_SDF_TABLE_DIM ** 3; // 12,167
 /** L2 far cascade ring dimensions (23 x 9 x 23 = 4,761 pages -> +-161.0 m horizontal, +-63.0 m vertical). */
 export const GI_WORLD_SDF_FAR_TABLE_DIM_XZ = 23;

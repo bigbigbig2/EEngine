@@ -140,11 +140,20 @@ export class GiSourceExactFallback {
    const batchKey=(d:GiSourceExactDomain)=>range?`${d.domain}/range/${range.base}`:d.domain;
    const solveRanges=(admittedCapacity:number):boolean=>{
      // Disjoint current GPU source slots, not a demand estimate or next-frame debt.
-     this.lastDemandByDomain.delete(domain.domain);this.lastByDomain.delete(domain.domain);this.lastTaskReceiptByDomain.delete(domain.domain);
-     let complete=true;
+     this.lastDemandByDomain.delete(domain.domain);this.lastByDomain.delete(domain.domain);this.lastTaskReceiptByDomain.delete(domain.domain);if(!range)this.lastQualificationByDomain.delete(domain.domain);
+     let complete=true,profileReady=true;
      for(const part of planTransportDomain(sourceUpper,admittedCapacity).ranges){
        const processed=this.encode(command,domain,context,transport,undefined,{base:(range?.base??0)+part.base,count:part.count});
        complete=processed&&complete;
+       const p=this.lastPrimaryReadiness.get(domain.domain);
+       profileReady=profileReady&&processed&&p?.commandId===command.id&&p.profileReady;
+     }
+     if(!range){
+       const r=transport.sourceExactRangeReceipt(command,domain.domain);
+       const p=this.lastPrimaryReadiness.get(domain.domain);
+       if(r&&r.requestedCount===sourceUpper)this.lastTaskReceiptByDomain.set(domain.domain,r);
+       if(p?.commandId===command.id){const aggregate=Object.freeze({...p,profileReady:profileReady&&r?.requestedCount===sourceUpper&&r.cpuEncodedCount===sourceUpper});this.lastPrimaryReadiness.set(domain.domain,aggregate);
+         const revoke=()=>{if(this.lastPrimaryReadiness.get(domain.domain)===aggregate)this.lastPrimaryReadiness.delete(domain.domain);};command.observeSubmission({submitted:f=>{void f.catch(revoke);},aborted:revoke,failed:revoke});}
      }
      return complete;
    };
@@ -263,7 +272,7 @@ export class GiSourceExactFallback {
    // The independent exact evidence path must not inherit a production
    // approximation. Only normal candidate queries may end at the real
    // shared ordinary surface; mark that completion as FIELD, never F90.
-   const usesSceneField=(!capture)&&transport.explicitQualificationReadbackCommandId!==command.id&&context.lightingField!=null;
+   const usesSceneField=!captureSourceReceipts&&transport.explicitQualificationReadbackCommandId!==command.id&&context.lightingField!=null;
    const currentProfileContext=usesSceneField?context:{...context,lightingField:null};
    const receiptFlags=Number(capture)|(Number(qualification)<<1)|(batch?4:0)|(usesSceneField?16:0)|(detail?32:0)|Number((context.lights.source?.elements.length??0)>0)*64|Number(context.directEnvironment??(context.physical!==null))*128;
    const cfgFor=(d:GiSourceExactDomain)=>batch&&d.domain==="screen"?own.cfgScreen:own.cfg;
@@ -480,7 +489,7 @@ export class GiSourceExactFallback {
                    const ok = gpuPending === 0 && requestedCount === solved;
                    allOk = allOk && ok;
                    const evidence=Object.freeze({commandId:command.id,requested:requestedCount,pointRequests:x[base+1]!,footprintPending,overflow,solved,unresolved,detail:detail?Array.from(x.slice(base+8,base+36)):null,...(detail&&!batch?{cardSolved:x[stride*domains.length/4]}:{})});
-                   if(!this.stopped&&(this.lastQualificationByDomain.get(d.domain)?.commandId??-1)<=command.id)this.lastQualificationByDomain.set(d.domain,evidence);
+                   if(!range&&!this.stopped&&(this.lastQualificationByDomain.get(d.domain)?.commandId??-1)<=command.id)this.lastQualificationByDomain.set(d.domain,evidence);
                    const updatedTask = transport.resolveDomainGpuQualification(
                      command,
                      "gi-source-exact",
@@ -497,8 +506,9 @@ export class GiSourceExactFallback {
                            : usesSceneField?SECONDARY_SAMPLE_QUALIFICATION.QUALIFIED_APPROX:SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
                      }
                    );
-                   if (updatedTask && !this.stopped && !range) {
-                     const ownTask=transport.domainTaskBatchReceipt(command,"gi-source-exact",batchKey(d));if(ownTask)this.lastTaskReceiptByDomain.set(d.domain,ownTask);
+                   if (updatedTask && !this.stopped) {
+                     const ownTask=range?transport.sourceExactRangeReceipt(command,d.domain):transport.domainTaskBatchReceipt(command,"gi-source-exact",batchKey(d));
+                     if(ownTask&&(!range||ownTask.gpuWorkState!=="gpu-indirect-unread")&&(this.lastTaskReceiptByDomain.get(d.domain)?.commandId??-1)<=command.id)this.lastTaskReceiptByDomain.set(d.domain,ownTask);
                    }
                  }
                  resolve(allOk);

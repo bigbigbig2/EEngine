@@ -1,3 +1,4 @@
+import { GI_SURFACE_CACHE_LEGACY_QUERY_WGSL } from "../oracle/reference/gi-surface-cache-legacy-lookup.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
@@ -325,7 +326,9 @@ test("H/M5 Track C: V3 closed-cavity energy-conserving metallic bounce albedo & 
 
   // Verify WGSL hooks present in production shaders
   const cacheWgsl = giSurfaceCacheOwnerWgsl(true, true);
-  assert.match(cacheWgsl, /fn gi_surface_cache_bounce_albedo/);
+  assert.match(GI_SURFACE_CACHE_LEGACY_QUERY_WGSL, /fn gi_surface_cache_bounce_albedo/);
+  assert.doesNotMatch(cacheWgsl, /fn gi_surface_cache_bounce_albedo/);
+  assert.match(cacheWgsl, /fn gi_surface_cache_eval_albedos/);
   assert.match(giScreenProbeScreenResolveWgsl(), /let field=gi_current_source_plane_field/);
   assert.match(giEdgeStabilizeWgsl(), /let dn = geoN - pN;/);
   assert.match(giScreenProbeOctSpatialShWgsl(8), /probeNearVis/);

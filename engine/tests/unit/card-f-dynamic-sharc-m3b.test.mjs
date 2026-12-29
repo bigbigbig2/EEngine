@@ -41,7 +41,7 @@ import {
   GI_WORLD_HIT_FLAGS,
   GI_WORLD_TRACE_WGSL,
   giWorldTraceLocalObbCpu,
-} from "../../.test-dist/shaders/gi/gi_world_trace.js";
+} from "../oracle/reference/gi-world-sdf-legacy-trace.mjs";
 import {
   evaluateHalfGiPlaneBilateralWeight,
   opaqueDeferredEnvGiWgsl,

@@ -1,3 +1,4 @@
+import { GI_SURFACE_CACHE_LEGACY_LOOKUP_WGSL as GI_SURFACE_CACHE_LOOKUP_WGSL } from "./reference/gi-surface-cache-legacy-lookup.mjs";
 import assert from "node:assert/strict";
 import {AppearanceGraphBuilder} from "../../.test-dist/material/AppearanceGraph.js";
 import {compileAppearanceGraph} from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -16,7 +17,6 @@ import {
   GI_SURFACE_CACHE_KEY_EMPTY,
   GI_SURFACE_CACHE_KEY_TOMBSTONE,
   GI_SURFACE_CACHE_LOCAL_WORDS,
-  GI_SURFACE_CACHE_LOOKUP_WGSL,
   GI_SURFACE_CACHE_MATERIAL_WORDS,
   GI_SURFACE_CACHE_S0,
   GI_SURFACE_CACHE_STATE,
@@ -66,7 +66,7 @@ import {
 import {
   GI_WORLD_TRACE_BATCH_WGSL,
   GI_WORLD_TRACE_KIND,
-} from "../../.test-dist/shaders/gi/gi_world_trace.js";
+} from "./reference/gi-world-sdf-legacy-trace.mjs";
 import { MESH_SDF_ASSET_FLAGS } from "../../.test-dist/assets/MeshSdfFormatV1.js";
 import { meshSdfSourceFromPagesV1 } from "../../.test-dist/assets/geometry-product/GeometryMeshSdfSourceV1.js";
 import { encodeEcov } from "../../.test-dist/material/AlphaCoverage.js";
