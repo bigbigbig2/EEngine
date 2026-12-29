@@ -10,6 +10,7 @@ import {PerspectiveCamera} from "../../.test-dist/camera/PerspectiveCamera.js";
 import {StandardMaterial} from "../../.test-dist/material/StandardMaterial.js";
 import {PointLight} from "../../.test-dist/light/PointLight.js";
 import {SecondaryTransport} from "../../.test-dist/render/gi/SecondaryTransport.js";
+import {SecondaryMediumSegment} from "../../.test-dist/render/gi/SecondaryMediumSegment.js";
 import {GiExactTrace} from "../../.test-dist/render/gi/GiExactTrace.js";
 import {giEffectiveSssrSettings} from "../../.test-dist/render/gi/GlobalIlluminationSettings.js";
 import {screenSpaceReflectionsMaxAlpha} from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
@@ -34,16 +35,18 @@ function triangle(name,points,sign){
 export async function runOpticalCardRendererSmokeGpu(){return runOpticalCardRenderer(false);}
 /** Actual default SSR roughness domain: exact retained triangle addressing. */
 export async function runOpticalCardRendererNarrowSmokeGpu(){return runOpticalCardRenderer(true);}
+/** Same real default reflection with the natural atrium's actual gas profile. */
+export async function runOpticalCardRendererNarrowMediumGpu(){return runOpticalCardRenderer(true,false,true);}
 /** One actual current frame, untimed read-only rejection census; not an acceptance or performance run. */
 export async function runOpticalCardRendererWideRejectionGpu(){return runOpticalCardRenderer(false,true);}
-async function runOpticalCardRenderer(narrow,diagnose=false){
+async function runOpticalCardRenderer(narrow,diagnose=false,withMedium=false){
  const W=64,H=48,MAX_ACCEPTED=diagnose?24:48,deadline=performance.now()+160000;
  const renderer=new Renderer({imageTextureKernels:await evaluationImageKernels(),enableVsm:true,enablePhysicalEnvironment:true,autoExposure:false,fixedExposure:1,
   globalIllumination:{enabled:true,...(narrow?{}:{sssrMaxRoughness:.85})},ambientOcclusion:{enabled:false},
   screenSpaceReflections:{enabled:true,reflectionResolution:"full-rate",...(narrow?{}:{maxRoughness:.85,roughnessFadeEnd:.9})},
   requiredLimits:{maxStorageBuffersPerShaderStage:16}});
- const original=SecondaryTransport.prototype.encode,originalTrace=GiExactTrace.prototype.traceCompact,originalBinding=SecondaryTransport.prototype.bindingGroup,errors=[],rows=[],staging=[];
- let device,target,countPipeline,reasonPipeline,diagnosticIssued=false,accepted=0,last=null,reflectionCalls=0,fieldCalls=0,canonicalCalls=0,actualTotal=0,activePrimary=null;
+ const original=SecondaryTransport.prototype.encode,originalTrace=GiExactTrace.prototype.traceCompact,originalBinding=SecondaryTransport.prototype.bindingGroup,originalMedium=SecondaryMediumSegment.prototype.encode,errors=[],rows=[],staging=[];
+ let device,target,countPipeline,reasonPipeline,diagnosticIssued=false,accepted=0,last=null,reflectionCalls=0,fieldCalls=0,canonicalCalls=0,actualTotal=0,activePrimary=null,actualPrimaryGas=0;
  function release(row){for(const b of row.buffers)b.destroy();}
  async function words(buffer){await buffer.mapAsync(GPUMapMode.READ);const a=new Uint32Array(buffer.getMappedRange().slice(0));buffer.unmap();return a;}
  try{
@@ -55,7 +58,7 @@ async function runOpticalCardRenderer(narrow,diagnose=false){
   if(diagnose)reasonPipeline=await device.createComputePipelineAsync({label:"Independent current wide rejection census",layout:"auto",compute:{module:device.createShaderModule({code:wideRejectionDiagnosticWgsl()}),entryPoint:"main"}});
   renderer.resize(W,H);renderer.bloom_enabled=false;renderer.fsr3_enabled=false;renderer.temporal_jitter_enabled=false;renderer.setToneMapping("neutral");
   target=device.createTexture({size:[W,H],format:"rgba8unorm",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
-  const scene=new Scene();scene.volumetrics.configureHeight({enabled:false,froxelEnabled:false});
+  const scene=new Scene();scene.volumetrics.configureHeight(withMedium?{enabled:true,froxelEnabled:false,scattering:[.0012,.00115,.00105],extinction:[.0014,.00135,.00125],g:.68,baseHeight:0,heightFalloff:.06,maxDistance:48,solarLighting:true,localLighting:false,shadows:false,noiseStrength:0,skyContribution:.32,maxOpacity:.10,inscatterColor:[1,.95,.88]}:{enabled:false,froxelEnabled:false});
   scene.physical_environment.setSun([0,0,-1],[0,0,0]);scene.physical_environment.setSkyLuminanceScale(.1);
   const mirror=new StandardMaterial();mirror.diffuse_color.set(.82,.85,.9,1);mirror.metallic_factor=1;mirror.roughness_factor=narrow?.30:.58;
   const reflector=Mesh.from(triangle("optical-card-smoke-reflector",[[-4,-3,0],[4,-3,0],[0,5,0]],1),mirror);scene.add(reflector);
@@ -117,6 +120,13 @@ async function runOpticalCardRenderer(narrow,diagnose=false){
       row.reference=copy(reference,count*FACT_BYTES);
       staging.push(row);command.onAborted.addOne(()=>{row.aborted=true;release(row);});return r;}catch(e){release(row);throw e;}
   };
+  if(withMedium)SecondaryMediumSegment.prototype.encode=function(command,input){
+    const result=originalMedium.apply(this,arguments),a=activePrimary;
+    if(a&&a.command===command&&input.primary&&input.rays===a.input.primaryRays&&input.hits===a.input.primaryHits){
+      assert.equal(input.applyPrimaryMedium,true);assert.equal(input.fog.enabled,true);assert.equal(result,true,"original current primary gas segment must still be encoded");actualPrimaryGas++;
+    }
+    return result;
+  };
   SecondaryTransport.prototype.encode=function(command,input,scratch){
    const prior=activePrimary;let localDiag=null;if(narrow&&input.consumerDomain==="reflection")activePrimary={command,input};
    if(diagnose&&!diagnosticIssued&&accepted>=17&&input.consumerDomain==="reflection"&&input.primaryTraceDeferred&&!input.primaryTraceDeferred.exactGeometryOnly&&input.lightingField?.directWorldCards?.grid.commandId===command.id){
@@ -136,7 +146,7 @@ async function runOpticalCardRenderer(narrow,diagnose=false){
    const route=this.lastCommandReceipt?.commandId===command.id?this.lastCommandReceipt.broadReadiness?.reflection:null;
    const evidence=renderer.pipelinePreparationEvidence();last={accepted,sourceFrame:input.frameIndex,command:command.id,field:current,route,reason:result.reason,encoded:result.encoded,medium:scratch?.medium,compactFacts:scratch?.compactFacts,compactMaterials:scratch?.compactMaterials,primaryDeferred:!!input.primaryTraceDeferred,effectiveAlpha,giCap:renderer.globalIlluminationSettings.sssrMaxRoughness,psos:{active:evidence.active,queued:evidence.queued,failed:evidence.failed}};
    if(!current||!(narrow?route?.canonicalPrimaryAddress:route?.canonicalPrimaryEndpoint)||!input.primaryTraceDeferred||!result.encoded||!result.paths||!result.outgoing)return result;
-   canonicalCalls++;assert.equal(input.primaryTraceDeferred.exactGeometryOnly,narrow,"actual published reflection roughness specialization");if(narrow||diagnose)return result;
+   canonicalCalls++;assert.equal(input.primaryTraceDeferred.exactGeometryOnly,narrow,"actual published reflection roughness specialization");if(withMedium){assert.equal(route.primaryAddressRealMedium,true);assert.equal(input.mediumEnabled,true);assert.equal(scratch.medium,true);assert.equal(route.canonicalPrimaryEndpoint,false,"gas cannot terminate through the vacuum-only card radiance branch");}if(narrow||diagnose)return result;
    const buffers=[],copy=(src,size)=>{assert.ok((src.usage&GPUBufferUsage.COPY_SRC)!==0,"actual diagnostic buffer copy support "+src.label);const b=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});buffers.push(b);command.copyBufferToBuffer(src,0,b,0,size);return b;};
    // Read real original receipt and PathID state immediately before the
    // caller can reuse scratch or process the next admitted reflection slice.
@@ -206,10 +216,10 @@ async function runOpticalCardRenderer(narrow,diagnose=false){
    }
    rows.push({accepted,reflectionCalls,fieldCalls,canonicalCalls,actual:count,...(narrow?{exactAddressLanes:positives,hintCandidates,intervalRejected,identityRejected,rawMismatches}:{cardLanes:positives})});
    if(rawMismatches!==0)throw Error("actual direct original compact facts differ "+JSON.stringify({rawMismatches,hintCandidates,intervalRejected,identityRejected,rawFailures,rejectedHints}));
-   if(positives>0){return {correctnessOnly:true,effectiveAlpha,giCap:renderer.globalIlluminationSettings.sssrMaxRoughness,acceptedFrames:accepted,reflectionCalls,fieldCalls,canonicalCalls,actualTotal,...(narrow?{actualExactAddressLanes:positives,independentRawWordsMatched:count*20,totalIndependentRawWordsMatched:actualTotal*20,selectedQueueUsed:false,hintCandidates,intervalRejected,identityRejected,rejectedHints,bvhBypassCountNotMeasured:true}:{actualCardLanes:positives}),samples,rows};}
+   if(positives>0){if(withMedium)assert.ok(actualPrimaryGas>0,"actual original primary medium must remain in production");return {correctnessOnly:true,withMedium,actualPrimaryGas,effectiveAlpha,giCap:renderer.globalIlluminationSettings.sssrMaxRoughness,acceptedFrames:accepted,reflectionCalls,fieldCalls,canonicalCalls,actualTotal,...(narrow?{actualExactAddressLanes:positives,independentRawWordsMatched:count*20,totalIndependentRawWordsMatched:actualTotal*20,selectedQueueUsed:false,hintCandidates,intervalRejected,identityRejected,rejectedHints,bvhBypassCountNotMeasured:true}:{actualCardLanes:positives}),samples,rows};}
    let q=renderer.pipelinePreparationEvidence();while((q.active||q.queued)&&performance.now()<deadline){if(q.failed)throw Error(JSON.stringify(q));await new Promise(r=>setTimeout(r,120));q=renderer.pipelinePreparationEvidence();}
   }
   const report={accepted,reflectionCalls,fieldCalls,canonicalCalls,actualTotal,rows,last,errors,deferral:renderer._lastFrameDeferral};
   console.log("OPTICAL_CARD_RENDERER_SMOKE "+JSON.stringify(report));throw Error((narrow?"actual default narrow Renderer address route did not execute ":"actual normal Renderer card route did not execute ")+JSON.stringify(report));
- }finally{SecondaryTransport.prototype.encode=original;SecondaryTransport.prototype.bindingGroup=originalBinding;GiExactTrace.prototype.traceCompact=originalTrace;for(const row of staging)if(!row.aborted)release(row);target?.destroy();renderer.destroy();}
+ }finally{SecondaryTransport.prototype.encode=original;SecondaryTransport.prototype.bindingGroup=originalBinding;GiExactTrace.prototype.traceCompact=originalTrace;SecondaryMediumSegment.prototype.encode=originalMedium;for(const row of staging)if(!row.aborted)release(row);target?.destroy();renderer.destroy();}
 }

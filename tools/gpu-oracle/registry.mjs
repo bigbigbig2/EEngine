@@ -96,6 +96,15 @@ const entries = [
     description:"Tiny real default narrow reflection activation, original exact geometry/material facts and current addressed source; correctness smoke only."
   }),
   Object.freeze({
+    name:"optical-card-renderer-narrow-medium",
+    file:"engine/tests/oracle/optical-card-renderer-smoke-gpu.mjs",
+    entry:"runOpticalCardRendererNarrowMediumGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/sssr/"],
+    timeoutMs:180000,
+    description:"Real default narrow reflection with nonzero authored analytic gas; original raw exact geometry, old gas segment retained."
+  }),
+  Object.freeze({
     name:"optical-card-renderer-smoke",
     file:"engine/tests/oracle/optical-card-renderer-smoke-gpu.mjs",
     entry:"runOpticalCardRendererSmokeGpu",

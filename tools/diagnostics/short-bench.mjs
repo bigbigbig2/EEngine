@@ -748,6 +748,10 @@ const CAP=${capacity}u;const ATLAS=${slots}u;const WORDS=${rowWords}u;const MAP=
       return {extraFrame,view:witness.view,rendererIndex:witness.rendererIndex,transport:witness.transport,banks,giScreenSelection,rawScreenRoutes,giDemand,atlasCoverage,glassFields:{receiverCounts:["fresh","actual","overflow","reused"],pending:["unfinished","completedFresh","continuation","reuseReceipt","provisional"]},reflectionFields:["worldRequests",null,null,null,"pending", "tailDebt","retainedOverflow","retained", "provisionalIncident","legacyCamera", "suppressed","reconstructed","fallbackRequested","eligibleStrata"],memory:{allocatedBytes:memory.allocatedBytes,retiringBytes:memory.retiringBytes,vramGovernor:memory.vramGovernor}};
     };
     candidatePostFrame=await collect(observations.at(-1),false);
+    // Same one existing untimed post-window diagnostic frame also retains
+    // raw physical image evidence. No taps or readback in the eight timed frames.
+    const qualityTap=await bridge.invoke("visual","set_capture_taps",{taps:["physical.composite"]});
+    if(!qualityTap.armed)throw Error("current physical image tap not armed after ordinary timing");
     if(candidatePostFrame.transport?.reflection?.adaptiveStratumActive!==true){
       // Capture the actual indirect world frontier only in the ONE already
       // untimed extra frame. No sorting, diagnostic shader or readback enters
@@ -873,8 +877,17 @@ struct Item{point:vec3f,index:u32,direction:vec3f,flags:u32}
           frontiers.push({product,batch,depth,frame,command,selectedWorld,capacity,bins:v.slice(0,64),invalid:v[64],actual:v[65],warpBinSum:v[66],warps:v[67],warpBinMax:v[68],groupBinSum:v[69],groups:v[70],groupBinMax:v[71],survivors:v[72],fieldComplete:v[73],exactComplete:v[74],pendingOrContinued:v[75],warpOctantSum:v[76]});
         }
       }finally{if(exactFallback&&fallbackOriginal){if(fallbackOwn)exactFallback.encode=fallbackOriginal;else delete exactFallback.encode;}for(const r of nativeRows)if(!r.aborted){r.result.destroy();r.cfg.destroy();r.read.destroy();}if(own)owner.encode=original;else delete owner.encode;for(const [name,original,own] of sourceHooks){if(own)owner[name]=original;else delete owner[name];}for(const r of rows)if(!r.aborted){r.result.destroy();r.cfg.destroy();r.read.destroy();}for(const r of eonRows)if(!r.aborted){r.result.destroy();r.read.destroy();}for(const r of localRouteRows)if(!r.aborted)r.read.destroy();}
-      candidatePostFrame={...await collect(extra,true),ordinaryFinal:candidatePostFrame,untimedActualWorldFrontiers:frontiers,untimedActualEonSourceRouting:eonRouting,untimedActualLocalOpticalRoutes:localRoutes,untimedActualScreenExactPaid:nativeRouting};
+      candidatePostFrame={...await collect(extra,true),ordinaryFinal:candidatePostFrame,untimedActualWorldFrontiers:frontiers,untimedActualEonSourceRouting:eonRouting,untimedActualLocalOpticalRoutes:localRoutes,untimedActualScreenExactPaid:nativeRouting,qualityTapArmed:true};
+    }else{
+      const extra=await step(frames,false);await renderer.device.queue.onSubmittedWorkDone();
+      candidatePostFrame={...await collect(extra,true),ordinaryFinal:candidatePostFrame,qualityTapArmed:true};
     }
+    // Instrumented post-window work may request a different PSO. Allow a
+    // bounded asynchronous settlement without any new renders; a genuine
+    // unresolved/failed pipeline must still stay RED in the existing gate.
+    const settleDeadline=performance.now()+3000;
+    let post=renderer.pipelinePreparationEvidence();
+    while(!post.failed&&(post.active||post.queued)&&performance.now()<settleDeadline){await new Promise(r=>setTimeout(r,20));post=renderer.pipelinePreparationEvidence();}
   }
   await finishGvProofs();
   const { document, timestampResolution, state, reasons } = report;
@@ -1348,7 +1361,7 @@ async function preparePage(session, options, report) {
   }
 }
 
-async function recordLeg(session, options, mode, value, leg) {
+async function recordLeg(session, options, mode, value, leg, candidateRawDir=null) {
   const { page } = session;
   if (options.event === "pan-stop") leg.timingAfterDisarm = "static-atrium";
   if (mode === "split") await page.evaluate(installDispatchProbe, { target: options.scope, mode });
@@ -1373,6 +1386,27 @@ async function recordLeg(session, options, mode, value, leg) {
     condition: { scene: options.scene, input: options.inputHash ?? null, pose: options.pose, event: options.event, seed: options.seed, reference: options.reference ?? null,
       device: result.device, features: result.features, browser: session.chromeVersion, grid, samples: observations.map(({ sample, camera }) => ({ sample, camera })) },
     frames: frames.map(frame => shortFrame(catalog, frame, observations.find(row => row.rendererIndex === frame.context.rendererFrameIndex), mode, options.scope)) });
+  if(candidateRawDir&&result.candidatePostFrame?.qualityTapArmed){
+    const expectedView=result.candidatePostFrame.view,channels=[];
+    mkdirSync(candidateRawDir,{recursive:true});
+    leg.rawCandidate={kind:"same untimed current diagnostic frame; no physical quality or P equivalence claim",view:expectedView,channels};
+    try{
+      for(const name of ["physical_composite","sssr_raw","indirect_diffuse","instance_id"]){
+        try{
+          const res=await session.ecp("visual","capture_aov_float",{channels:[name],float32:false});
+          const {channels:planes,...meta}=res,c=planes?.[name];
+          if(!c?.available){channels.push({name,available:false,reason:c?.reason??"unavailable"});continue;}
+          const {dataBase64,...info}=c;
+          if(meta.viewFrame!==expectedView||!dataBase64)throw Error("mixed or missing current raw channel");
+          const identity=name==="physical_composite"?signalIdentity(name,{...info,meta}):null;
+          const bytes=Buffer.from(dataBase64,"base64"),file=join(candidateRawDir,name+".bin");
+          writeFileSync(file,bytes);channels.push({name,available:true,file,bytes:bytes.length,sha256:digest(bytes),identity,info,meta});
+        }catch(error){channels.push({name,available:false,reason:String(error.message)});}
+      }
+      try{const path=join(candidateRawDir,"current.png");await page.screenshot({path});leg.rawCandidate.screenshot=path;}
+      catch(error){leg.rawCandidate.screenshotError=String(error.message);}
+    }finally{const off=await session.ecp("visual","clear_capture_taps");if(off.armed||off.stagingBytes!==0)throw Error("current raw capture retained taps");}
+  }
   checkSequence(leg.frames, options.frames);
   if (options.event === "work-cycle") {
     const { dispatchWork } = await import("./lib/dispatch-work.mjs");
@@ -1538,7 +1572,7 @@ export async function shortBench(command, args, inspectScene) {
         if (cancelled) return;
         const began = Date.now();
         if(["core-gv","core-transport"].includes(options.event))leg.clock={before:sampleGpuClocks()};
-        await recordLeg(session, options, mode, value, leg);
+        await recordLeg(session, options, mode, value, leg,candidateProbe==="current"?join(directory,command+"-"+start+"-raw"):null);
 
         if(options.event==="core-gv"){
           leg.clock.after ??= sampleGpuClocks();

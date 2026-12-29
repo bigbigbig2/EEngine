@@ -2315,8 +2315,13 @@ export class SecondaryTransport {
    const fusedEventTail=events!==null&&input.diagnosticCensus===undefined&&input.diagnosticFirst===undefined&&!s.args.includes(input.primaryArgs);
    let activeGateIndex=0;
    const leaseSerial = input.worldQuery.epochs?.leaseSerial ?? 0;
-   const rawCards=!medium&&!input.worldDiffuseRecurrence?lightingField?.directWorldCards:null;
-   const currentCards=rawCards?.grid.commandId===command.id&&rawCards.grid.lease===leaseSerial&&rawCards.risk.commandId===command.id&&rawCards.risk.lease===leaseSerial?rawCards:null;
+   // Current unique geometry is independent of radiance and gas. An exact
+   // raw hit still flows through the original ordered medium segment and
+   // Native closure. Only direct outgoing card termination is restricted
+   // to compatible vacuum transport (the field does not contain gas here).
+   const rawGeometryCards=lightingField?.directWorldCards;
+   const currentGeometryCards=rawGeometryCards?.grid.commandId===command.id&&rawGeometryCards.grid.lease===leaseSerial&&rawGeometryCards.risk.commandId===command.id&&rawGeometryCards.risk.lease===leaseSerial?rawGeometryCards:null;
+   const currentCards=!medium&&!input.worldDiffuseRecurrence?currentGeometryCards:null;
    const deferredTrace=input.primaryTraceDeferred;
    const primaryRouteBytes=giSelectedEventQueueBytes(input.count);
    const materialPackets =
@@ -2333,7 +2338,7 @@ export class SecondaryTransport {
    // event. Preserve the original direct dispatch and optional screen seed;
    // only broad radiance termination can remove lanes from that dispatch.
    const directAddressScreen=!!deferredTrace?.screenCandidates&&deferredTrace.screenCandidates.size>=input.count*16;
-   const primaryAddressCandidate=!!(deferredTrace?.exactGeometryOnly&&currentCards&&s.compactFacts&&s.compactMaterials&&this.graphics.device.limits.maxStorageBuffersPerShaderStage>=5);
+   const primaryAddressCandidate=!!(deferredTrace&&(deferredTrace.exactGeometryOnly||!currentCards)&&currentGeometryCards&&s.compactFacts&&s.compactMaterials&&this.graphics.device.limits.maxStorageBuffersPerShaderStage>=5);
    if(primaryAddressCandidate&&!input.query.compactFactTraceReady(deferredTrace!.solidSpawn,directAddressScreen,false,false,true))void input.query.prepareCompactFactTrace(deferredTrace!.solidSpawn,directAddressScreen,false,false,true).catch(()=>{});
    const primaryAddressTask=primaryAddressCandidate?secondaryCardProfile(this.graphics.device,false,false,false,true,true):null;
    const primaryAddressPipeline=primaryAddressCandidate&&input.query.compactFactTraceReady(deferredTrace!.solidSpawn,directAddressScreen,false,false,true)?primaryAddressTask?.ready??null:null;
@@ -2524,11 +2529,11 @@ export class SecondaryTransport {
      }
    }
    if(deferredTrace){
-     if(primaryAddressPipeline&&currentCards){
+     if(primaryAddressPipeline&&currentGeometryCards){
        const pass=command.beginComputePass({label:"Reflection current unique triangle before original Core8 batch"},400);
        pass.setPipeline(primaryAddressPipeline);pass.setBindGroup(0,this.bindingGroup(primaryAddressPipeline,0,{entries:[
          {binding:0,resource:{buffer:input.primaryRays}},{binding:1,resource:{buffer:input.primaryArgs,size:16}},{binding:2,resource:{buffer:input.primaryOrigins}},
-         {binding:5,resource:{buffer:aux.wave}},{binding:6,resource:{buffer:currentCards.grid.buffer,size:currentCards.grid.size}},{binding:8,resource:{buffer:currentCards.risk.buffer,size:currentCards.risk.size}},{binding:12,resource:{buffer:input.primaryHits}}
+         {binding:5,resource:{buffer:aux.wave}},{binding:6,resource:{buffer:currentGeometryCards.grid.buffer,size:currentGeometryCards.grid.size}},{binding:8,resource:{buffer:currentGeometryCards.risk.buffer,size:currentGeometryCards.risk.size}},{binding:12,resource:{buffer:input.primaryHits}}
        ]}));
        pass.dispatchWorkgroupsIndirect(input.primaryArgs,16);pass.end();
        s.exact.traceCompact(command,input.query,input.primaryRays,input.primaryHits,input.count,input.primaryArgs,16,deferredTrace.solidSpawn,deferredTrace.screenCandidates,undefined,false,undefined,true);
@@ -2809,7 +2814,7 @@ export class SecondaryTransport {
    const cardTask=cardsCurrent?secondaryCardProfile(this.graphics.device,!!physical,dielectric,useLocal):null;
    const cardPipeline=selectedGeometry&&selectedMaterial?cardTask?.ready??null:null;
    if(cardPipeline&&!useLocal)broad=localOnly?.ready??null;
-   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:!!(broad&&cardPipeline),routeLocal:useLocal,solidOptical:!!optical&&(!localPrepared?.prefix||!!localDebtPlan),multiInterfacePrefixReady:!!(broad&&localPrepared?.prefix&&localDebtPlan),canonicalEndpoint:!!(broad&&cardPipeline),canonicalPrimaryEndpoint:primaryCardSelected!==null,canonicalPrimaryAddress:primaryAddressPipeline!==null,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
+   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:!!(broad&&cardPipeline),routeLocal:useLocal,solidOptical:!!optical&&(!localPrepared?.prefix||!!localDebtPlan),multiInterfacePrefixReady:!!(broad&&localPrepared?.prefix&&localDebtPlan),canonicalEndpoint:!!(broad&&cardPipeline),canonicalPrimaryEndpoint:primaryCardSelected!==null,canonicalPrimaryAddress:primaryAddressPipeline!==null,primaryAddressCandidate,primaryAddressGeometryCurrent:currentGeometryCards!==null,primaryAddressRealMedium:medium,primaryGeometryOnly:deferredTrace?.exactGeometryOnly??false,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
    const localMaintenanceBindings:GPUBindGroupEntry[]=broad&&materialRoute?[
      {binding:8,resource:{buffer:broadRoute,size:selectedRouteBytes}},{binding:9,resource:{buffer:materialRoute,size:selectedRouteBytes}},
      {binding:10,resource:{buffer:s.extensionCounter}}
