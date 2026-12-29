@@ -10,7 +10,7 @@ verifies:
     - engine/src/render/vsm/VsmGeometryRaster.ts
     - engine/src/gpu/VirtualTextureResidency.ts
     - engine/src/render/reflections/HybridReflectionsRuntime.ts
-    - engine/src/render/PrevLitHistory.ts
+    - engine/tests/oracle/reference/prev-lit-history.mjs
     - engine/src/render/HierarchicalZBuffer.ts
     - engine/src/shaders/hzb_reduce.ts
     - engine/src/shaders/ao/inline_vbao.ts
@@ -39,6 +39,8 @@ verifies:
     - engine/src/assets/codec/MicroNtcGuidedBc.ts
     - engine/src/shaders/gi/gi_voxel-LICENSE.txt
 ---
+
+> The Wave 3 camera-radiance `PrevLitHistory` and separate reflection hit-light paths below describe their historical ports, not the current production owner. Current reflection and GI screen endpoints consume current world-source lighting or the shared precise residual. Historical camera capture reference now lives only under `engine/tests/oracle/reference/`.
 
 # Renderer 与效果：现役开源来源与许可账本
 

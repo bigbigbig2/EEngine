@@ -31,6 +31,7 @@ export const NATIVE_SURFACE_WEATHER_UNIFORM_BINDING = 23;
 export const NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING = 24;
 export const GI_SURFACE_WEATHER_UNIFORM_BINDING = 19;
 export const GI_SURFACE_WEATHER_OCCLUSION_BINDING = 20;
+export const GI_SURFACE_WEATHER_FAR_RESULT_BINDING=21;
 
 /** Physical pure water air-interface Fresnel F0 at 20°C: IOR = 1.333 -> ((1.333 - 1) / (1.333 + 1))^2 = 0.02037. */
 export const WEATHER_WATER_F0 = 0.02037;
@@ -615,8 +616,7 @@ fn native_apply_surface_weather(
 /**
  * W5 Shared 3D World Weather evaluator for secondary GI/reflection hits (`gi_surface_cache_birth_apply`).
  * Reuses the exact same `SurfaceWeatherUniform` + `512² ±40 m` `PrecipitationOcclusionPass` buffer
- * (Group 3 `@binding(15/16)`) near-field, and falls back to `L1/L2 World SDF` overhead `+Y` occlusion
- * (`gi_world_trace_occluded`) outside `±40 m` -> 0 duplicate top-down passes, 0 B when weather is off,
+ * near-field, and uses the sole current exact geometry/Alpha overhead result outside `±40 m` -> 0 duplicate top-down passes, 0 B when weather is off,
  * and identical dry/wet/puddle/snow material response between primary G-Buffer and secondary GI bounces.
  */
 export function giSurfaceWeatherWgsl(): string {
@@ -633,6 +633,7 @@ struct GiWorldWeatherResult {
   albedo: vec3f,
   f0: vec3f,
   roughness: f32,
+  qualified:bool,
 }
 
 fn gi_weather_hash21(p_in: vec2f) -> f32 {
@@ -660,7 +661,7 @@ fn gi_weather_read_packed_depth(coord: vec2i) -> f32 {
   return f32(q) * (1.0 / 65535.0);
 }
 
-fn gi_weather_roof_exposure(world_pos_m: vec3f, geom_normal_y: f32) -> f32 {
+fn gi_weather_roof_exposure(world_pos_m: vec3f, geom_normal_y: f32,exactOverhead:f32) -> f32 {
   let soffit_mask = smoothstep(-0.28, 0.08, geom_normal_y);
   if (soffit_mask <= 0.001) {
     return 0.0;
@@ -694,10 +695,10 @@ fn gi_weather_roof_exposure(world_pos_m: vec3f, geom_normal_y: f32) -> f32 {
       return pcf * soffit_mask;
     }
   }
-  // Far-field (> +-40 m) 3D overhead visibility via L1/L2 World SDF +Y raymarch (zero duplicate top-down pass!).
-  let sky_hit = gi_world_trace_occluded(world_pos_m + vec3f(0.0, 0.24, 0.0), vec3f(0.0, 1.0, 0.0), 48.0);
-  let sdf_vis = select(0.0, 1.0, sky_hit.kind != 0u);
-  return sdf_vis * soffit_mask;
+  // Outside the real precipitation map, the existing actual geometry
+  // query supplies the positive overhead hit/miss, or explicit unknown.
+  if !(exactOverhead>=0.0&&exactOverhead<=1.0){return -1.0;}
+  return exactOverhead*soffit_mask;
 }
 
 fn gi_apply_world_weather(
@@ -705,16 +706,18 @@ fn gi_apply_world_weather(
   geom_normal: vec3f,
   albedo_in: vec3f,
   f0_in: vec3f,
-  roughness_in: f32
+  roughness_in: f32,
+  exactOverhead:f32
 ) -> GiWorldWeatherResult {
-  var out = GiWorldWeatherResult(albedo_in, f0_in, roughness_in);
+  var out = GiWorldWeatherResult(albedo_in, f0_in, roughness_in,true);
   let wetness = gi_surface_weather.params.x;
   let puddle_level = gi_surface_weather.params.y;
   let snow_level = gi_surface_weather.params.z;
   if (wetness <= 1.0e-4 && puddle_level <= 1.0e-4 && snow_level <= 1.0e-4) {
     return out;
   }
-  let roof_exposure = gi_weather_roof_exposure(world_pos_m, geom_normal.y);
+  let roof_exposure = gi_weather_roof_exposure(world_pos_m, geom_normal.y,exactOverhead);
+  if roof_exposure<0.0{out.qualified=false;return out;}
   if (roof_exposure <= 0.002) {
     return out;
   }

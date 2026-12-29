@@ -1,7 +1,7 @@
 import { qualifySunRaw } from "../program/StartupGeometryQualification.js";
 import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { captureAmortizationOff,captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { NATIVE_TEMPORAL_IDENTITY_FORMAT, NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
@@ -897,7 +897,7 @@ export class SunShadowPass {
         this.ensureSigmaPipeline(true, true, priority).ready
       );
     }
-    if(vsmActive&&mode==="smrt"&&captureSceneFieldCandidate()&&!captureAmortizationOff("revert.sun-smrt-primary"))jobs.push(this.ensureClassifyPipeline(vsmFilter,true,mode,true,true,priority,false,false,typedLanes,true).ready);
+    if(Boolean(vsmActive&&mode==="smrt")&&!captureAmortizationOff("revert.sun-smrt-primary"))jobs.push(this.ensureClassifyPipeline(vsmFilter,true,mode,true,true,priority,false,false,typedLanes,true).ready);
     await Promise.all(jobs);
   }
 
@@ -1219,9 +1219,8 @@ export class SunShadowPass {
     const shadowQuery = !bypassSigma && this.canUseInlineCwbvh() && inputs.shadowQuery?.shadowInlineReady ? inputs.shadowQuery : null;
 
     const risk=inputs.broadUncertainRisk;
-    const primaryCandidate=classifyMode==="smrt"&&inputs.vsmActive&&inputs.vsmCullAux!=null&&
-      shadowQuery!==null&&risk!=null&&risk.commandId===command.id&&risk.lease>0&&risk.size>=80&&
-      captureSceneFieldCandidate()&&!captureAmortizationOff("revert.sun-smrt-primary")&&!this.certAuditForceTrace&&
+    const primaryCandidate=(classifyMode==="smrt"&&inputs.vsmActive&&inputs.vsmCullAux!=null&&
+      shadowQuery!==null&&risk!=null&&risk.commandId===command.id&&risk.lease>0&&risk.size>=80)&&!captureAmortizationOff("revert.sun-smrt-primary")&&!this.certAuditForceTrace&&
       (!shadowQuery.hasWindGeometry||shadowQuery.wpoAuxiliaryReady)&&(!inputs.hasGroundCover||inputs.nativeReceiverDepthTexture!=null);
     const slen = Math.hypot(
       inputs.sunDirectionToLight[0],

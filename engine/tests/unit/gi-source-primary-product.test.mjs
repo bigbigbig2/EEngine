@@ -8,21 +8,30 @@ const world=read('render/gi/GiSurfaceCache.ts');
 const s=read('shaders/gi/gi_screen_probe.ts');
 const w=read('shaders/gi/gi_surface_cache_cwbvh8.ts');
 test('same physical original GI ray, all positive allowed sources and real shadow separation',()=>{
- assert.match(primary,/s\.origin,0\.004/);
- assert.match(primary,/s\.last/);
- assert.match(primary,/512\.0/);
- assert.match(primary,/vec4u\(4u,11u,bitcast<u32>\(-1\.0\),0u\)/);
- assert.match(primary,/\(s\.owner&3u\)==0u/);
- assert.match(s,/curTMin = select\(0\.004, 0\.0005, stepIsWallCheck\)/);
- assert.match(w,/curTMin = select\(0\.004, 0\.0005, stepIsWallCheck\)/);
+ for(const code of [s,w]){
+  assert.match(code,/curTMin = select\(0\.004, 0\.0005, stepIsWallCheck\)/);
+  assert.match(code,/GiSceneRay\(vec4f\(curRo,curTMin\),vec4f\(curRd,curTMax\),vec4u\(4u,11u,bitcast<u32>\(-1\.0\),0u\)\)/);
+ }
+ assert.match(s,/var curTMax = 512\.0/);
+ assert.match(w,/var curTMax = ray.tMax/);
+ assert.match(w,/if step==0u&&rayKind==0u/);
 });
-test('canonical first owns exactly one source traversal; ordinary follow-up consumes fact',()=>{
- assert.match(primary,/query\.encode\(command,rays,facts/);
- assert.match(s,/if step==0u\{let fact=gi_compact_fact_load\(workIndex,gi_compact_hit_capacity\(\)\);hit=gi_compact_hit_to_rfr\(fact,curRd\);\}else\{hit=rfr_trace_ray/);
- assert.match(w,/if step==0u&&rayKind==0u\{let fact=gi_compact_fact_load\(origIdx,gi_compact_hit_capacity\(\)\);hit=gi_compact_hit_to_rfr\(fact,curRd\);\}else\{hit=rfr_trace_ray/);
+test('canonical actual raw GI query owns one traversal; facts and real origin are published in the same dispatch',()=>{
+ assert.doesNotMatch(primary,/query\.encode\(|rayConversion|encodeGiSourcePrimary/);
+ const core=read("shaders/gi/gi_cwbvh8.ts");
+ assert.match(core,/let exact=gi_watertight_intersect\(v0,p1,p2,localSetup/);
+ assert.match(core,/origTri>=best.originalPrimitive/);
+ assert.match(core,/f.surface=vec4f\(bitcast<f32>\(q.key.x\),q.barycentric,f32\(q.front\)\)/);
+ for(const code of [s,w]){
+   assert.match(code,/let q=rfr_trace_with_alpha_candidate\(curRo,curRd,curTMin,curTMax/);
+   assert.match(code,/fact=gi_rfr_canonical_fact\(q\)/);
+   assert.match(code,/gi_compact_fact_store_raw\(/);
+   assert.doesNotMatch(code,/gi_compact_hit_to_rfr/);
+ }
  for(const host of [screen,world]){
   assert.match(host,/sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0/);
-  assert.match(host,/encodeGiSourcePrimary\(/);
+  assert.match(host,/pass.setPipeline\(sourcePrimary.follow\)/);
+  assert.doesNotMatch(host,/encodeGiSourcePrimary/);
   assert.match(host,/primaryFacts:sourceScratch\.facts,primaryRays:sourceScratch\.rays/);
   assert.match(host,/else if\(alphaPlan!==null\)alphaPlan\.encode/);
  }

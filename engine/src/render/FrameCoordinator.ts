@@ -43,7 +43,7 @@ export class FrameCoordinator {
     reject(error: unknown): void;
     detach?(): void;
   }[] = [];
-  private deferredSceneMutationCount = 0;
+  private deferredSceneMutation = false;
   /** A prepared transaction joins the next normal frame after its readers.
    * This method encodes/submits nothing and never waits on frame visibility. */
   enqueueTransaction(
@@ -83,7 +83,7 @@ export class FrameCoordinator {
         if (index < 0) return; // Submitted transactions retire through their fence.
         this.pendingTransactions.splice(index, 1);
         if (!this.pendingTransactions.some((entry) => entry.mutatesScene)) {
-          this.deferredSceneMutationCount = 0;
+          this.deferredSceneMutation = false;
         }
         transaction.detach?.();
         if (transaction.command && !transaction.command.closed) transaction.command.abort(signal!.reason);
@@ -101,10 +101,16 @@ export class FrameCoordinator {
   }
   /** Actual GpuScene-changing trailers only. Capacity/fence-only work cannot invalidate a frozen instance source. */
   get hasPendingSceneTransactions():boolean{return this.pendingTransactions.some(entry=>entry.mutatesScene);}
+  /** True only if a queued scene-mutating trailer can actually join the current
+   * submit. A current-frame instance/asset mutation obliges submitFrame to
+   * defer it, so that frame's source readers may safely refresh their facts. */
+  get hasTrailingSceneMutation(): boolean {
+    return this.hasPendingSceneTransactions && !this.hasPendingSceneMutation();
+  }
   /** True after a scene-mutating trailer deferred for a frame that already patched GpuScene.
    * Renderer holds same-frame field patches for one tick so continuous motion never starves publication. */
   get hasDeferredSceneTransaction(): boolean {
-    return this.deferredSceneMutationCount > 0;
+    return this.deferredSceneMutation;
   }
   private hasPendingSceneMutation(): boolean {
     return (
@@ -225,7 +231,9 @@ export class FrameCoordinator {
     if (submitLabel.length === 0) {
       throw new Error("render-frame submit label must not be empty");
     }
-    this.deferredSceneMutationCount = 0;
+    // The deferred publication owns the next mutation opportunity, including
+    // admission wakes and beginFrame; otherwise continuous field patches
+    // prevent the trailer from ever running.
     this.admissionDeferred = false;
     const slotIndex = this.slots.findIndex((slot) => slot === null);
     if (slotIndex < 0) throw new Error("Bounded frame context capacity is exhausted");
@@ -278,10 +286,10 @@ export class FrameCoordinator {
       }
       if (deferred.length > 0) {
         this.pendingTransactions.unshift(...deferred);
-        this.deferredSceneMutationCount++;
-      } else if (admitted.some((transaction) => transaction.mutatesScene)) {
-        this.deferredSceneMutationCount = 0;
       }
+      // Only a genuinely still-deferred scene trailer holds mutation priority.
+      // A stale/cancelled or admitted last trailer releases it.
+      this.deferredSceneMutation = deferred.some(transaction => transaction.mutatesScene);
       frame.command.finish(
         admitted.flatMap((transaction) => (transaction.command ? [transaction.command] : []))
       );
@@ -343,8 +351,7 @@ export class FrameCoordinator {
         // An intervening RAF or teardown cancels this coalesced notification.
         queueMicrotask(() => {
           if (this.admissionDeferred && this.canBeginFrame) {
-            this.deferredSceneMutationCount = 0;
-    this.admissionDeferred = false;
+            this.admissionDeferred = false;
             this.onFrameAvailable.send0();
           }
         });
@@ -378,7 +385,7 @@ export class FrameCoordinator {
       if (transaction.command && !transaction.command.closed) transaction.command.abort(error);
       transaction.reject(error);
     }
-    this.deferredSceneMutationCount = 0;
+    this.deferredSceneMutation = false;
     this.admissionDeferred = false;
     this.onFrameAvailable.removeAll();
     this.inFlight.clear();

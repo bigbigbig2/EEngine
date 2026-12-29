@@ -1,3 +1,4 @@
+import {giScreenProbeWorldTraceWgsl} from "../oracle/reference/gi-screen-legacy-sdf.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import "../webgpu-test-globals.mjs";
@@ -18,7 +19,6 @@ import {
   giScreenProbeOctSpatialShWgsl,
   giScreenProbeOctTemporalWgsl,
   giScreenProbeShSpatialWgsl,
-  giScreenProbeWorldTraceWgsl,
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { giWorldEnvironmentWgsl } from "../../.test-dist/shaders/gi/gi_world_environment.js";
 import { giSurfaceCacheOwnerWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
@@ -37,12 +37,12 @@ import {
 } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 import { NATIVE_GI_DIFFUSE_WGSL } from "../../.test-dist/shaders/native/native_surface.js";
 import { CAPTURE_OVERRIDE_IDS } from "../../.test-dist/devtools/CaptureOverrides.js";
-import { PREV_LIT_MIP_DOWNSAMPLE_WGSL } from "../../.test-dist/render/PrevLitHistory.js";
+import { PREV_LIT_MIP_DOWNSAMPLE_WGSL } from "../oracle/reference/prev-lit-history.mjs";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { giResolveHitMaterialBindings } from "../../.test-dist/render/gi/GiHitMaterial.js";
-import { reflShadeHitsWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflShadeHitsWgsl } from "../oracle/reference/reflection-legacy-world.mjs";
 
 test("Card E Pillar 1: 3-cascade BSM [2048, 14000, 65000], CloudLightGrid 64x64x16, and 0-frame SkyCloudField + lightning splat", () => {
   assert.equal(CLOUD_PARAMETERS_BYTES, 320);
@@ -70,7 +70,7 @@ test("Card E Pillar 1: 3-cascade BSM [2048, 14000, 65000], CloudLightGrid 64x64x
 });
 
 test("Card E Pillar 2: octFiltered L_local / V_oct_sky decoupling, live pre_exposure scale, Core <= 4 storage textures", () => {
-  assert.equal(GI_SCREEN_PROBE_PARAMS_BYTES, 208 + 8 * 2 * 16); // private optical-source AABB slots
+  assert.equal(GI_SCREEN_PROBE_PARAMS_BYTES, 208); // no duplicate per-probe optical AABBs
   assert.equal(GI_PIXEL_DENOISE_PARAMS_BYTES, 144);
 
   const worldTrace = giScreenProbeWorldTraceWgsl(true);
@@ -80,7 +80,7 @@ test("Card E Pillar 2: octFiltered L_local / V_oct_sky decoupling, live pre_expo
   assert.ok(octTemp.includes("gi_oct_sky_prev") && octTemp.includes("gi_oct_sky_cur"));
   assert.ok(octTemp.includes("expRatio = clamp(curScale / prevScale"));
 
-  const octSpat = giScreenProbeOctSpatialShWgsl(8, true, true);
+  const octSpat = giScreenProbeOctSpatialShWgsl(8, true);
   const storageTexCount = (octSpat.match(/texture_storage_2d</g) ?? []).length;
   assert.ok(storageTexCount <= 4, `octSpatialSh must stay <= 4 storage textures (got ${storageTexCount})`);
   assert.ok(octSpat.includes("gi_out_env_sh: array<vec4u>"));
@@ -133,7 +133,7 @@ test("Card E Pillar 4: W5 0%-drift snow, water IOR=1.333, 0.002 quadratic roughn
   assert.doesNotMatch(swWgsl, /sun_wrap|velvet|half_vec/);
   assert.ok(swWgsl.includes("native_weather_snow_crystal_facet"));
   const giSwWgsl = giSurfaceWeatherWgsl();
-  assert.ok(giSwWgsl.includes("gi_apply_world_weather") && giSwWgsl.includes("gi_world_trace_occluded"));
+  assert.ok(giSwWgsl.includes("gi_apply_world_weather") && giSwWgsl.includes("exactOverhead") && !giSwWgsl.includes("gi_world_trace_occluded"));
 
   // 3. Floorless quadratic roughness codec preserves 0.002 mirror & 0.024 puddle peaks
   assert.match(DEFERRED_OCT_CODEC_WGSL, /return max\(0\.002, t \* t\)/);
@@ -174,7 +174,8 @@ test("Card E Pillar 4: W5 0%-drift snow, water IOR=1.333, 0.002 quadratic roughn
   assert.ok(hitWgsl.includes("let f0Diel = (ior - 1.0) / (ior + 1.0);"));
   // A true disabled base lobe has reserved zero roughness; every actual
   // active base retains the original sqrt encoding with a nonzero minimum.
-  assert.ok(hitWgsl.includes("pack4x8unorm(vec4f(sqrt(f0Base), select(max(1.0/255.0,sqrt(roughness)),0.0,disabledBase&&coat==0.0)))"));
+  assert.ok(hitWgsl.includes("pack4x8unorm(vec4f(sqrt(f0Base), select(max(1.0/255.0,sqrt(select(roughness,eonRoughness,eonPayload))),0.0,disabledBase&&coat==0.0)))"));
+  assert.ok(hitWgsl.includes("let eonPayload=coat==0.0&&eon>0.0;"));
   assert.ok(hitWgsl.includes("clamp((coatIor - 1.0) * (1.0 / 1.5), 0.0, 1.0)"));
   assert.equal(typeof giResolveHitMaterialBindings, "function");
 });

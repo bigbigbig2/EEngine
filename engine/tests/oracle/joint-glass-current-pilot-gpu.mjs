@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import {
  GLASS_SECONDARY_CLASSIFY_PILOTS,GLASS_ADAPTIVE_PILOT_PUBLISH,GLASS_ADAPTIVE_REPAIR,
- GLASS_ADAPTIVE_MERGE_COUNTS,GLASS_SECONDARY_ARGS
-} from '../../.test-dist/shaders/lighting/glass_secondary_transport.js';
-import {GI_OPTICAL_ADAPTIVE_BYTES} from '../../.test-dist/shaders/gi/gi_optical_sample.js';
+ GLASS_ADAPTIVE_MERGE_COUNTS,GI_OPTICAL_ADAPTIVE_BYTES
+} from './reference/glass-retired-optical-experiments.mjs';
+import {GLASS_SECONDARY_ARGS} from '../../.test-dist/shaders/lighting/glass_secondary_transport.js';
 import {GPU_INSTANCE_FLAGS,packGpuInstanceRecord} from '../../.test-dist/gpu/GpuInstanceAbi.js';
 import {packHotRasterCountsFormatFlags} from '../../.test-dist/gpu/ResidentClusterAbi.js';
 
@@ -11,7 +11,7 @@ import {packHotRasterCountsFormatFlags} from '../../.test-dist/gpu/ResidentClust
  * 24x16 current-command signal consumer oracle. Six 8x8 source regions:
  * valid same-plane optical support, previous-command stamp, actual background
  * discontinuity, real vertex-color attribute, complex/delta endpoint, unknown
- * source product. Actual production classify/publish/repair/merge shaders.
+ * source product. Frozen retired classify/publish/repair/merge reference; not current production.
  * A small analytic fixture provides solver guide records keyed by the actual
  * GPU compact list (not a substitute physical-path correctness fixture).
  */

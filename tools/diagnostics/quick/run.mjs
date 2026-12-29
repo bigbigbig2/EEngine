@@ -310,7 +310,8 @@ export const CHECKS = {
         waited += 10;
         const backlog = await s.page.evaluate(() => {
           const b = globalThis.__EENGINE_ECP__;
-          return b.renderer.globalIlluminationOracleWorldState(b.scene)?.worldSdf?.pendingBacklog ?? -1;
+          const state=b.renderer.globalIlluminationOracleWorldState(b.scene);
+          return state?.worldSdf?.pendingBacklog??(state?.surfaceCache?.ready?0:-1);
         });
         quiet = backlog === 0 ? quiet + 10 : 0;
       }

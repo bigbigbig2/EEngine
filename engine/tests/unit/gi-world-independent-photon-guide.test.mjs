@@ -87,8 +87,9 @@ test("same oriented support rotates only the low-frequency angular model and pre
  const helper=source("shaders/gi/gi_independent_diffuse_response.ts");
  assert.match(helper,/supportCos<.999/);
  assert.match(helper,/gi_idf_rotate/);
- assert.match(incident,/if broad\{field=gi_secondary_visible_lighting/);
- assert.match(incident,/diffuseSupported&&fieldKind==2u&&!field.indirectValid/);
+ assert.match(incident,/let field=gi_current_lighting_field\(p,hitGeometric.xyz,hit.identity,hit.geometry,wave.z\)/);
+ assert.match(incident,/if diffuseSupported&&field.indirectValid\{/);
+ assert.doesNotMatch(incident,/gi_secondary_visible_lighting/);
 });
 
 test("current singular path is separate from regular guide/edge history and preserves lobe ownership",()=>{

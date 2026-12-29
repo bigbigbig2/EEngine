@@ -55,6 +55,8 @@ test("SECONDARY_CENSUS_SCHEMA matches WGSL FgiPath and GiPathMedium v3 ABI word-
   assert.equal(verifySecondaryCensusLayout(packed).valid,true);
   assert.equal(verifySecondaryCensusLayout({...packed,uniformStack:false}).valid,false);
   assert.equal(verifySecondaryCensusLayout({...packed,pathArenaVersion:1}).valid,false);
+  assert.equal(verifySecondaryCensusLayout({...packed,pathArenaVersion:3,uniformStack:false,mixedStack:true,pathWords:56}).valid,true);
+  assert.equal(verifySecondaryCensusLayout({...packed,pathArenaVersion:3,mixedStack:true}).valid,false);
   assert.equal(verifySecondaryCensusLayout({...packed,compactMaterials:false}).valid,false);
   // Reject stale schemaVersion, mismatched pathWords, or impossible certCount > boxCount
   assert.equal(verifySecondaryCensusLayout({ ...validRow, schemaVersion: 1 }).valid, false);

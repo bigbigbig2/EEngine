@@ -1,12 +1,16 @@
-import {giBroadUncertainRiskWgsl} from "./gi_broad_uncertain_risk.js";
+import {GI_CURRENT_LIGHTING_RESPONSE_WGSL,GI_RASTER_FIELD_MATERIAL_WGSL} from "./gi_current_lighting_response.js";
+import {LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL} from "../lighting_brdf.js";
 import {giCurrentLightingFieldWgsl} from "./gi_current_lighting_field.js";
-import {giBroadMediumWgsl} from "./gi_broad_medium.js";
+import {giBroadUncertainRiskWgsl} from "./gi_broad_uncertain_risk.js";
+import {GI_BROAD_MEDIUM_MATH_WGSL} from "./gi_broad_medium.js";
+import {ATMOSPHERE_RUNTIME_WGSL} from "../atmosphere/runtime.js";
+import {FOG_TYPES_AND_SAMPLING_WGSL} from "../atmosphere/height_fog.js";
 import {GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl} from "./gi_scene_query.js";
 import { GI_RECEIVER_CURRENT_BODY_WGSL, GI_RECEIVER_CURRENT_GEOMETRY_WGSL } from "./gi_receiver_current.js";
 import { GI_RECEIVER_ATLAS_ADDRESS_WGSL } from "./gi_receiver_atlas.js";
 import { giTransportDirtyWgsl } from "./gi_transport_dirty.js";
 import {giInlineShadowAlphaReplayWgsl} from "./gi_inline_shadow_alpha.js";
-import {GI_CURRENT_FIELD_OUTGOING_TAG,GI_F90_DEFERRED_TAG,GI_SOURCE_EXACT_TAG_WGSL} from "./gi_source_exact_tags.js";
+import {GI_CURRENT_FIELD_OUTGOING_TAG,GI_CURRENT_FIELD_ENDPOINT_TAG,GI_CURRENT_SOURCE_DEMAND_TAG,GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG,GI_F90_DEFERRED_TAG,GI_SOURCE_EXACT_TAG_WGSL} from "./gi_source_exact_tags.js";
 import { GPU_INSTANCE_FLAGS,GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import type { GlobalIlluminationProfile } from "../../render/gi/GlobalIlluminationSettings.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
@@ -25,7 +29,6 @@ import {
 import {
   GI_SURFACE_CACHE_CAPACITY,
   GI_SURFACE_CACHE_D0,
-  GI_SURFACE_CACHE_FEEDBACK_WGSL,
   GI_SURFACE_CACHE_GEOMETRY_WORDS,
   GI_SURFACE_CACHE_IDENTITY_WORDS,
   GI_SURFACE_CACHE_LOOKUP_WGSL,
@@ -36,7 +39,6 @@ import {
   giDynamicLocalLightEvalWgsl,
 } from "./gi_surface_cache_cwbvh8.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
-import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "./gi_world_trace.js";
 
 /** G6-P screen probe tile size in internal pixels (16x16 grid, 120x68 at 1080p, no checkerboard holes). */
 export const GI_SCREEN_PROBE_TILE = 16;
@@ -48,7 +50,7 @@ export const GI_SCREEN_PROBE_RAY_SAMPLE_BYTES = 8; // vec2u: f16(r*E_pre, g*E_pr
 export const GI_SCREEN_PROBE_RAY_DIR_BYTES = 4; // u32: low 6b octCell, bit6 valid, hi 16b f16(startT)
 export const GI_SCREEN_PROBE_QUEUE_ITEM_BYTES = 32; // pos/origin vec3f + rayIndex u32, dir/normal vec3f + flags u32
 export const GI_SCREEN_PROBE_CWBVH_HIT_BYTES = 32; // meta vec4u (kind|matSlot, octN, hitT, dynSunVis) + surf vec4u
-export const GI_SCREEN_PROBE_PARAMS_BYTES = 208 + 8 * 2 * 16; // prior params + eight optical AABB pairs
+export const GI_SCREEN_PROBE_PARAMS_BYTES = 208; // current world risk is shared, never duplicated per probe
 export const GI_PIXEL_DENOISE_PARAMS_BYTES = 144; // dims, pixelGrid, flags, prevGrid, mat4x4f, exposureScale vec4f
 
 /** Packed u32 word count for per-cell octahedral auxiliary state:
@@ -400,18 +402,37 @@ function giOctCellMomentsWgsl(size:4|8):string {
   const code="const GI_OCT_CELL_MOMENTS = array<vec4f, "+(size*size)+">("+rows.join(",\n")+");";
   octMomentWgslBySize.set(size,code);return code;
 }
+/** Selection uses only completed actual prior observations. Low support
+ * must pay less than one exact world query per 128 screen attempts before
+ * exploration is reduced; re-enter at 1/64. These are work-selection
+ * hysteresis thresholds, not a lighting/error threshold. */
+export const GI_SCREEN_SELECTION_WGSL=/*wgsl*/ `
+fn gi_screen_selection_next(world:u32,firstWorld:u32,hits:u32,priorPolicy:u32,eligible:bool)->bool {
+ let attempted=priorPolicy&0x7fffffffu;let wasSparse=(priorPolicy&0x80000000u)!=0u;
+ if firstWorld>world||world-firstWorld>hits{return false;}
+ let supported=hits-(world-firstWorld);
+ if !eligible||supported>attempted||attempted<select(512u,256u,wasSparse){return false;}
+ return f32(supported)*select(128.0,64.0,wasSparse)<f32(attempted);
+}
+// Entire groups explore, not 1 active lane keeping every tile's HiZ loop
+// live. Each block of 64 groups cycles through every group over 64 frames.
+fn gi_screen_selection_group(group:u32,frame:u32)->bool {
+ let s=(group>>6u)*0x9e3779b9u;
+ return (group&63u)==((frame+(s^(s>>16u)))&63u);
+}
+`;
 function sharedStructsWgsl(octSize: 4 | 8 = GI_SCREEN_PROBE_OCT_SIZE): string {
   const cellArea = (2.0 / octSize) * (2.0 / octSize);
   return /* wgsl */ `
+${GI_SCREEN_SELECTION_WGSL}
 struct GiScreenProbeParams {
   dims: vec4u,      // x=internalW, y=internalH, z=gridW, w=gridH
   cfg: vec4u,       // x=tileSize, y=spp, z=frameIndex, w=maxMip
   flags: vec4u,     // x=resetHistory, y=lightingResponse, z=hasNoiseTables, w=maxHistory
   prevDims: vec4u,  // x=prevGridW, y=prevGridH, z=lit history valid, w=probe mode/revert bitmask
   prevViewProjection: mat4x4f,
-  prevLitViewProjection: mat4x4f,
+  reservedSource: mat4x4f,
   exposureScale: vec4f, // x=curPreExposure, y=prevPreExposure, z=0, w=0 (GPU-driven camera pre-exposure)
-  opticalBounds:array<vec4f,16>, // current actual refractive boxes, conservatively merged tail
 }
 
 struct GiScreenProbeGeometry {
@@ -422,8 +443,8 @@ struct GiScreenProbeGeometry {
 struct GiScreenProbeQueueItem {
   point: vec3f,         // worldOrigin (miss) or hitWorldPos (screen hit)
   rayIndex: u32,
-  vector: vec3f,        // rayDir (miss) or hitNormal (screen hit)
-  flags: u32,           // miss raw/final/steps/selfAdvance bytes, or exact bitcast<u32>(hitDist) for screen hit
+  vector: vec3f,        // original actual sampled ray direction on every route
+  flags: u32,           // miss raw/final/steps/selfAdvance bytes, or actual screen hit pixel index
 }
 
 // USGRF Pillar 2: camera pre-exposure scale replaces fixed 1024x multiplier (recovers 65504/E_pre outdoor headroom
@@ -664,8 +685,13 @@ fn gi_probe_surface_smooth(px: vec2u, ext: vec2u, center: GiViewReceiver) -> boo
 fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
   if id.x < 8u && id.y < 8u {
     let clid = id.y * 8u + id.x;
-    if clid < 4u {
-      gi_probe_counters[clid] = 0u;
+    if clid == 0u {
+      // Prior actual supported screen observations, not just HiZ candidates.
+      // The exact current world product is the alternate owner of the SAME
+      // ray. A low screen success rate changes work placement, never spp.
+      let policy=gi_screen_selection_next(gi_probe_counters[0],gi_probe_counters[2],gi_probe_counters[1],gi_probe_counters[3],(gi_probe_params.prevDims.w&32768u)!=0u&&gi_probe_params.flags.x==0u&&gi_probe_params.flags.y!=3u);
+      gi_probe_counters[0]=0u;gi_probe_counters[1]=0u;gi_probe_counters[2]=0u;
+      gi_probe_counters[3]=select(0u,0x80000000u,policy);
     }
     gi_probe_counters[4u + clid] = 0u;
   }
@@ -873,43 +899,6 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
  *   - performance (16 spp): 1 ray per 2x2 block, rotating through all 4 fine cells over 4 frames;
  *   - quality (32 spp): 2 complementary fine cells per 2x2 block, rotating over 2 frames.
  * Emits misses to `rayQueue[0..missCount-1]` and screen hits to `rayQueue[qLen-1..qLen-hitCount]`. */
-const GI_SCREEN_PROBE_OPTICAL_SEGMENT_WGSL=/* wgsl */ `
-// Conservative current optical broadphase. Source box endpoints are
-// outward-rounded on upload. Subtraction gets one outward representable
-// step, division four (WGSL permitted division error + rounding). An
-// uncertain/infinite operand never certifies clear.
-fn gi_probe_bound_up(x:f32)->f32{
- if abs(x)<=1.1754943508222875e-38{return 1.1754943508222875e-38;}
- if !all(abs(vec2f(x))<=vec2f(3.402823466e38)){return x;}
- let b=bitcast<u32>(x);return bitcast<f32>(select(b-1u,b+1u,x>0.0));
-}
-fn gi_probe_bound_down(x:f32)->f32{return -gi_probe_bound_up(-x);}
-fn gi_probe_optical_box(origin:vec3f,d:vec3f,limit:f32,lo:vec3f,hi:vec3f)->bool{
- var near=0.0;var far=limit;
- for(var k=0u;k<3u;k++){
-   let v=d[k];
-   // FTZ can represent a subnormal direction as zero. Ignore this axis
-   // unless even the largest possible subnormal motion cannot reach its box.
-   if abs(v)<=1.1754943508222875e-38{
-     let reach=gi_probe_bound_up(max(0.0,limit)*1.1754943508222875e-38);
-     if gi_probe_bound_down(lo[k]-origin[k])>reach||gi_probe_bound_down(origin[k]-hi[k])>reach{return false;}
-     continue;
-   }
-   let a=gi_probe_bound_down(lo[k]-origin[k]);let b=gi_probe_bound_up(hi[k]-origin[k]);
-   var l=select(b/v,a/v,v>0.0);var h=select(a/v,b/v,v>0.0);
-   if !all(abs(vec2f(l,h))<=vec2f(3.402823466e38)){return true;}
-   for(var j=0u;j<4u;j++){l=gi_probe_bound_down(l);h=gi_probe_bound_up(h);}
-   near=max(near,l);far=min(far,h);if near>far{return false;}
- }return true;
-}
-fn gi_probe_may_cross_optical(origin:vec3f,d:vec3f,limit:f32)->bool{
- let flags=gi_probe_params.prevDims.w;if (flags&32768u)==0u{return false;}
- if (flags&65536u)!=0u{return true;}
- let count=(flags>>17u)&15u;if count>8u{return true;}
- for(var i=0u;i<count;i++){if gi_probe_optical_box(origin,d,limit,gi_probe_params.opticalBounds[2u*i].xyz,gi_probe_params.opticalBounds[2u*i+1u].xyz){return true;}}
- return false;
-}
-`;
 export function giScreenProbeScreenTraceWgsl(
   subgroups: boolean,
   octSize: 4 | 8 = GI_SCREEN_PROBE_OCT_SIZE,
@@ -921,6 +910,8 @@ export function giScreenProbeScreenTraceWgsl(
   const compactEmit = subgroups
     ? /* wgsl */ `
   let qLen = arrayLength(&gi_probe_ray_queue);
+  let attempted=subgroupAdd(u32(screenAttempted));
+  if subgroupElect()&&attempted>0u{atomicAdd(&gi_probe_counters[3],attempted);}
   let missCount = subgroupAdd(select(0u, 1u, isMiss));
   let missOff = subgroupExclusiveAdd(select(0u, 1u, isMiss));
   var missBase = 0u;
@@ -941,7 +932,7 @@ export function giScreenProbeScreenTraceWgsl(
   }
   let hitSlot = subgroupBroadcastFirst(hitBase) + hitOff;
   if isScreenHit && hitSlot < qLen {
-    gi_probe_ray_queue[qLen - 1u - hitSlot] = GiScreenProbeQueueItem(hitWorld,rayBufIdx,select(hitNormal,rayDir,(gi_probe_params.prevDims.w&33554432u)!=0u),select(bitcast<u32>(screenHitDist),screenPixel,(gi_probe_params.prevDims.w&33554432u)!=0u));
+    gi_probe_ray_queue[qLen - 1u - hitSlot] = GiScreenProbeQueueItem(hitWorld,rayBufIdx,rayDir,hitPixelId);
   }
   workgroupBarrier();
   let binCnt = atomicLoad(&wg_bin_counts[lid]);
@@ -951,6 +942,7 @@ export function giScreenProbeScreenTraceWgsl(
 `
     : /* wgsl */ `
   let qLen = arrayLength(&gi_probe_ray_queue);
+  if screenAttempted{atomicAdd(&wg_screen_attempts,1u);}
   if isMiss {
     let missSlot = atomicAdd(&gi_probe_counters[0], 1u);
     if missSlot < qLen {
@@ -961,10 +953,11 @@ export function giScreenProbeScreenTraceWgsl(
   if isScreenHit {
     let hitSlot = atomicAdd(&gi_probe_counters[1], 1u);
     if hitSlot < qLen {
-      gi_probe_ray_queue[qLen - 1u - hitSlot] = GiScreenProbeQueueItem(hitWorld,rayBufIdx,select(hitNormal,rayDir,(gi_probe_params.prevDims.w&33554432u)!=0u),select(bitcast<u32>(screenHitDist),screenPixel,(gi_probe_params.prevDims.w&33554432u)!=0u));
+      gi_probe_ray_queue[qLen - 1u - hitSlot] = GiScreenProbeQueueItem(hitWorld,rayBufIdx,rayDir,hitPixelId);
     }
   }
   workgroupBarrier();
+  if lid==0u{let attempted=atomicLoad(&wg_screen_attempts);if attempted>0u{atomicAdd(&gi_probe_counters[3],attempted);}}
   let binCnt = atomicLoad(&wg_bin_counts[lid]);
   if binCnt > 0u {
     atomicAdd(&gi_probe_counters[4u + lid], binCnt);
@@ -1179,6 +1172,7 @@ var<workgroup> wg_balance_g:array<vec4f,64>;
 var<workgroup> wg_balance_b:array<vec4f,64>;
 `:""}
 var<workgroup> wg_bin_counts: array<atomic<u32>, 64>;
+${subgroups?"":"var<workgroup> wg_screen_attempts:atomic<u32>;"}
 
 fn gi_probe_blue_noise(bnCoord: vec2u, rayIdx: u32, frame: u32) -> vec2f {
   // Heitz & Belcour (SIGGRAPH 2019) 1-spp Owen-scrambled Sobol blue noise indexed on the active
@@ -1204,7 +1198,6 @@ fn gi_probe_blue_noise(bnCoord: vec2u, rayIdx: u32, frame: u32) -> vec2f {
 }
 
 // 64 threads = 2 full 32-lane warps, evenly divisible by 8 (8 probes), 16 (4 probes), and 32 (2 probes).
-${GI_SCREEN_PROBE_OPTICAL_SEGMENT_WGSL}
 @compute @workgroup_size(64)
 fn gi_screen_probe_screen_trace(
   @builtin(global_invocation_id) id: vec3u,
@@ -1221,6 +1214,11 @@ fn gi_screen_probe_screen_trace(
   let idx = id.x;
 
   atomicStore(&wg_bin_counts[lid], 0u);
+  ${subgroups?"":"if lid==0u{atomicStore(&wg_screen_attempts,0u);}"}
+  // The high bit remains immutable for the entire dispatch. Writes only
+  // append actual attempted count, below the 31-bit private ray capacity.
+  let sparse=(atomicLoad(&gi_probe_counters[3])&0x80000000u)!=0u;
+  let screenSelected=!sparse||gi_screen_selection_group(idx>>6u,frame);
   if lid < 40u {
     wg_prev_tap[lid] = vec2i(-1);
   }
@@ -1592,13 +1590,13 @@ ${useWorldGuiding ? `
   }`:""}
   var isMiss = false;
   var isScreenHit = false;
+  var screenAttempted = false;
   var missReason = 0u;
   var safeOrigin = vec3f(0.0);
   var rayDir = vec3f(0.0, 1.0, 0.0);
   var hitWorld = vec3f(0.0);
+  var hitPixelId=0xffffffffu;
   var hitNormal = vec3f(0.0, 1.0, 0.0);
-  var screenHitDist = 0.0;
-  var screenPixel=0u;
 
   if inGrid {
     gi_probe_ray_samples[rayBufIdx] = gi_probe_pack_unknown_sample();
@@ -1874,21 +1872,18 @@ ${useWorldGuiding ? `
       let basis = gi_probe_basis(n);
       rayDir = normalize(basis * localDir);
 
-      // G7 Layer 2 two-stage safe ray origin:
-      // 1) Screen HiZ trace uses tight depth-adaptive bias (0.010..0.030 m; gi_screen_trace already requires
-      //    deltaPx >= 2 px against self-hit) so low 8 cm curbs/metallic ramp rims stay visible to floor probes.
-      // 2) On immediate near-field screen miss (lastClearScreenT == 0), SDF handoff uses 0.072 m
-      //    normal bias + 0.015 m ray advance (strictly > 0.06 m fine SDF hit threshold to prevent
-      //    t=0 self-intersection while 28% tighter than 0.10 m against thin-corner punching).
-      let cwbvh8Active = (gi_probe_params.prevDims.w & 2048u) != 0u;
+      // Exact world receives the same original physical ray in either route.
+      // The screen is only a candidate owner; its failure never advances it.
       let screenBias = clamp(0.010 + 0.002 * geom.positionDepth.w, 0.010, 0.030);
       let screenOrigin = geom.positionDepth.xyz + n * screenBias;
+      let exactBias=clamp(0.008+0.0005*geom.positionDepth.w,0.008,0.025);
+      let exactOrigin=geom.positionDepth.xyz+n*exactBias;
+      let exactStart=min(length(exactOrigin-geom.positionDepth.xyz),GI_OCT_DIST_MAX_HIT);
       var startT=0.0;
-      if brickEdge{
-        let cwbvhBias=clamp(0.008+0.0005*geom.positionDepth.w,0.008,0.025);
-        safeOrigin=geom.positionDepth.xyz+n*cwbvhBias;
-        startT=cwbvhBias;isMiss=true;missReason=0u;
+      if brickEdge||!screenSelected||(gi_probe_params.prevDims.w&67108864u)!=0u{
+        safeOrigin=exactOrigin;startT=exactStart;isMiss=true;missReason=0u;
       }else{
+      screenAttempted=true;
       let hit = gi_screen_trace(
         screenOrigin,
         rayDir,
@@ -1901,9 +1896,9 @@ ${useWorldGuiding ? `
         gi_cam.projection_matrix_inverse,
         gi_full_depth,
         gi_nearest_depth,
-        cwbvh8Active
+        true
       );
-      var acceptScreenHit = hit.hit&&(gi_probe_params.prevDims.w&67108864u)==0u;
+      var acceptScreenHit = hit.hit;
       var finalReason = hit.missReason;
       if acceptScreenHit {
         let uv = (vec2f(hit.hitPixel) + vec2f(0.5)) / vec2f(gi_probe_params.dims.xy);
@@ -1920,14 +1915,14 @@ ${useWorldGuiding ? `
         // M3 thin-shelf / backface screen-hit guard: when CWBVH-8 is active, reject grazing or back-facing
         // screen hits (e.g. rays aimed at the sunlit off-screen top of a 5 cm shelf hitting its shadowed front edge)
         // and hand off to exact triangle traversal in Merged-CWBVH-8.
-        if cwbvh8Active && dot(hitNormal, rayDir) >= -0.05 {
+        if dot(hitNormal, rayDir) >= -0.05 {
           acceptScreenHit = false;
           finalReason = 9u;
         }
         // M3 dynamic screen-hit bypass: moving Plane-2 meshes fail static PrevLit depth reprojection and are
         // STATE_VOID in SHaRC (otherwise dropping all on-screen dynamic bounce as UNKNOWN). Hand hits on active
         // dynamic instances directly to exact CWBVH-8 cKind == 2u shading (0 extra cost on static pixels).
-        if acceptScreenHit && cwbvh8Active && (gi_probe_params.prevDims.w & 4096u) == 0u && (gi_probe_params.prevDims.w&33554432u)==0u {
+        if acceptScreenHit && (gi_probe_params.prevDims.w & 4096u) == 0u {
           let hitRawId = textureLoad(gi_screen_instance_id, hit.hitPixel, 0).x;
           if hitRawId > 0u && hitRawId < 0xff000000u {
             let hitPhysSlot = hitRawId - 1u;
@@ -1940,35 +1935,15 @@ ${useWorldGuiding ? `
           }
         }
       }
-      // The opaque screen depth cannot certify a ray crossing actual Glass.
-      // Use the same original CWBVH start (no screen advance) and a
-      // conservative upper segment length to the accepted screen point.
-      let originalWorldStart=geom.positionDepth.xyz+n*clamp(0.008+0.0005*geom.positionDepth.w,0.008,0.025);
-      let opticalRisk=(gi_probe_params.prevDims.w&33554432u)==0u&&gi_probe_may_cross_optical(originalWorldStart,rayDir,select(512.0,length(hitWorld-originalWorldStart)+screenBias,acceptScreenHit));
-      if opticalRisk{acceptScreenHit=false;finalReason=11u;}
+      // Only actual screen candidates owe one current shared TLAS risk test
+      // in the source resolver. Every rejected candidate retains exactOrigin.
       if acceptScreenHit {
-        screenHitDist = min(length(hitWorld - geom.positionDepth.xyz), GI_OCT_DIST_MAX_HIT);
-        screenPixel=u32(hit.hitPixel.y)*gi_probe_params.dims.x+u32(hit.hitPixel.x);
+        hitPixelId=u32(hit.hitPixel.y)*gi_probe_params.dims.x+u32(hit.hitPixel.x);
         isScreenHit = true;
       } else {
-        if cwbvh8Active||opticalRisk {
-          // M3 Merged-CWBVH-8 exact triangle handoff: cm-scale bias (0.8..2.5 cm) eliminates 5 cm thin-wall/louver
-          // punch-through and self-intersection without coarse SDF stand-off.
-          let cwbvhBias = clamp(0.008 + 0.0005 * geom.positionDepth.w, 0.008, 0.025);
-          safeOrigin = geom.positionDepth.xyz + n * cwbvhBias;
-        } else {
-          let screenAdvanced = length(hit.safeWorldOrigin - screenOrigin) > 0.06;
-          let handoffNormalDist = dot(hit.safeWorldOrigin - geom.positionDepth.xyz, n);
-          // Inside fine SDF (+-8.05 m, 0.10 m voxel, hitEps=0.06 m): tight 0.095 m bias avoids thin-corner punch.
-          // Outside fine SDF (> 7.5 m, coarse 0.50 m voxel, hitEps=0.17 m): 0.21 m bias prevents step-0 self-hit without closing arches.
-          let outsideFine = geom.positionDepth.w > 7.5;
-          let clearBias = select(0.085, 0.20, outsideFine);
-          let minBias = select(0.095, 0.21, outsideFine);
-          let clearSafeOrigin = hit.safeWorldOrigin + n * max(0.0, clearBias - handoffNormalDist);
-          safeOrigin = select(geom.positionDepth.xyz + n * minBias + rayDir * 0.025, clearSafeOrigin, screenAdvanced);
-        }
+        safeOrigin=exactOrigin;
         missReason = hit.missReason | (finalReason << 8u) | (hit.steps << 16u) | (hit.selfAdvance << 24u);
-        startT = min(length(safeOrigin - geom.positionDepth.xyz), GI_OCT_DIST_MAX_HIT);
+        startT = exactStart;
         isMiss = true;
       }
       }
@@ -2007,6 +1982,7 @@ fn gi_screen_probe_prepare(@builtin(local_invocation_index) lid: u32) {
   if lid == 0u {
     let missCount = gi_probe_counters[0];
     let hitCount = gi_probe_counters[1];
+    gi_probe_counters[2]=missCount; // immutable first exact miss span before screen rejects
     // Indirect args 0 (offset 0): miss sort & world trace (workgroup_size 64)
     gi_probe_indirect[0] = (missCount + 63u) / 64u;
     gi_probe_indirect[1] = 1u;
@@ -2018,6 +1994,13 @@ fn gi_screen_probe_prepare(@builtin(local_invocation_index) lid: u32) {
     gi_probe_indirect[6] = 1u;
     gi_probe_indirect[7] = hitCount;
   }
+}
+// Screen candidate rejection appends to the already sorted world stream.
+// The initial prefix is immutable, so no second 64-bin prefix scan or trace.
+@compute @workgroup_size(1) fn gi_screen_probe_prepare_appended(){
+ let total=gi_probe_counters[0];let first=min(total,gi_probe_counters[2]);let tail=total-first;
+ gi_probe_indirect[0]=(total+63u)/64u;gi_probe_indirect[1]=1u;gi_probe_indirect[2]=1u;gi_probe_indirect[3]=total;
+ gi_probe_indirect[4]=(tail+63u)/64u;gi_probe_indirect[5]=1u;gi_probe_indirect[6]=1u;gi_probe_indirect[7]=tail;
 }
 `;
 }
@@ -2081,8 +2064,48 @@ fn gi_screen_probe_sort_misses(
 export function decodeGiWorldTraversalAudit(word:number) {
   return {kind:word&3,materialSlot:(word>>>2)&65535,calls:(word>>>18)&31,reasons:(word>>>23)&31,cached:word>>>28};
 }
-export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null,audit=false,withWpo=false,canonicalFirst=false,currentFieldWgsl=""): string {
+export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null,audit=false,withWpo=false,canonicalFirst=false,currentFieldWgsl="",fieldMedium=false,atlasRaw=false): string {
+  if(atlasRaw){if(!canonicalFirst||replay!==null)throw Error("atlas raw requires canonical source");return /* wgsl */`
+${SHARED_STRUCTS_WGSL}
+${GI_SCENE_RAY_WGSL}
+struct GiScreenProbeCwbvhHit {info:vec4u,surf:vec4u}
+@group(0) @binding(0) var<storage,read> rays:array<GiScreenProbeQueueItem>;
+@group(0) @binding(1) var<storage,read> counts:array<u32>;
+@group(0) @binding(2) var<storage,read_write> hits:array<GiScreenProbeCwbvhHit>;
+@group(0) @binding(5) var<storage,read_write> gi_primary_facts:array<u32>;
+@group(0) @binding(7) var<storage,read_write> gi_primary_rays:array<GiSceneRay>;
+${giCompactFactArenaWgsl("gi_primary_facts",true)}
+${giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,true,withWpo,false,false,1,true)}
+${GI_SOURCE_EXACT_TAG_WGSL}
+@compute @workgroup_size(64) fn gi_screen_probe_world_trace_cwbvh8(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32){
+ let lane=id.x;if lane>=counts[0]||lane>=arrayLength(&rays)||lane>=arrayLength(&hits){return;}
+ let ray=rays[lane];let mask=${GI_CWBVH8_MASK_OPAQUE}u|${GI_CWBVH8_MASK_ALPHA_OMM}u|${GI_CWBVH8_MASK_TRANSPARENT_TINT}u;
+ let q=rfr_trace_with_alpha_candidate(ray.point,ray.vector,0.0,512.0,mask,0xffffffffu,false,false,false,lid,vec3u(0));
+ var hit=gi_rfr_canonical_hit(q,ray.vector,false);var out:GiScreenProbeCwbvhHit;
+ let cap=gi_compact_hit_capacity();if lane>=cap||lane>=arrayLength(&gi_primary_rays){hits[lane]=out;return;}
+ let fact=gi_rfr_canonical_fact(q);
+ // The original probe generator has already moved the ray to its safe origin.
+ // A second near gap can skip a real adjacent glass entry before its back face.
+ gi_primary_rays[lane]=GiSceneRay(vec4f(ray.point,0.0),vec4f(ray.vector,512.0),vec4u(4u,11u,bitcast<u32>(-1.0),0u));
+ gi_compact_fact_store_raw(lane,cap,fact);
+
+ if q.status==RFR_QUERY_HIT&&fact.identity.x!=1u{hit.hit=false;hit.escaped=false;}
+ if hit.hit{
+   let flags=shi_inst_flags(hit.ordinal);let transparent=(flags&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u;
+   if transparent{
+     out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
+     out.surf=vec4u(hit.ordinal,u32((flags&${GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement}u)!=0u),0u,0x474c4153u);
+   }else if hit.frontFacing&&hit.matSlot<shi_optics_count(){
+     let tag=shi_load_optics(hit.matSlot).optMeta.y;
+     out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
+     out.surf=vec4u(hit.ordinal,select(0u,tag,gi_source_requires_exact_tag(tag)),0u,select(${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u,${GI_F90_DEFERRED_TAG}u,gi_source_requires_exact_tag(tag)));
+   }
+ }else if hit.escaped{out.info.x=3u;}
+ hits[lane]=out;
+}
+`;}
   if(currentFieldWgsl&&!canonicalFirst)throw new Error("current GI field requires canonical first facts");
+  if(fieldMedium&&!currentFieldWgsl)throw new Error("current GI medium requires canonical field");
   return /* wgsl */ `
 ${SHARED_STRUCTS_WGSL}
 ${giDynamicBounceMathWgsl()}
@@ -2106,10 +2129,11 @@ struct GiScreenProbeWorldSun {
 
 
 ${canonicalFirst?`${GI_SCENE_RAY_WGSL}
-@group(0) @binding(5) var<storage,read> gi_primary_facts:array<u32>;
-${giCompactFactArenaWgsl("gi_primary_facts")}`:""}
+@group(0) @binding(5) var<storage,read_write> gi_primary_facts:array<u32>;
+@group(0) @binding(7) var<storage,read_write> gi_primary_rays:array<GiSceneRay>;
+${giCompactFactArenaWgsl("gi_primary_facts",true)}`:""}
 ${currentFieldWgsl}
-${replay===null&&!canonicalFirst?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true, withWpo }):giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,canonicalFirst,withWpo)}
+${replay===null&&!canonicalFirst?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true, withWpo }):giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,canonicalFirst,withWpo,false,false,1,canonicalFirst)}
 ${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,4)}
 
 ${GI_SOURCE_EXACT_TAG_WGSL}
@@ -2166,7 +2190,18 @@ fn gi_screen_probe_world_trace_cwbvh8(
       let reason=select(select(8u,16u,dynPhase==2u),4u,stepIsWallCheck);
       auditReasons|=select(reason,select(2u,1u,step==0u),primaryPhase);
     }`:''}
-    ${replay===null?(canonicalFirst?`var hit:GiCwbvh8RefractHit;${currentFieldWgsl?`var fact:GiSceneHitFact;if step==0u{fact=gi_compact_fact_load(workIndex,gi_compact_hit_capacity());hit=gi_compact_hit_to_rfr(fact,curRd);}else{hit=rfr_trace_ray(curRo,curRd,curTMin,curTMax,curRayMask,0xffffffffu,false,isAnyHit,requireShadowCaster,lid);}`:`if step==0u{let fact=gi_compact_fact_load(workIndex,gi_compact_hit_capacity());hit=gi_compact_hit_to_rfr(fact,curRd);}else{hit=rfr_trace_ray(curRo,curRd,curTMin,curTMax,curRayMask,0xffffffffu,false,isAnyHit,requireShadowCaster,lid);}`}`:`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, requireShadowCaster, lid);`):`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,curRayMask,isAnyHit,requireShadowCaster,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
+    ${replay===null?(canonicalFirst?`let q=rfr_trace_with_alpha_candidate(curRo,curRd,curTMin,curTMax,curRayMask,0xffffffffu,false,isAnyHit,requireShadowCaster,lid,vec3u(0));
+      var hit=gi_rfr_canonical_hit(q,curRd,isAnyHit);
+      var fact:GiSceneHitFact;
+      if step==0u{
+        let cap=gi_compact_hit_capacity();
+        if workIndex<arrayLength(&gi_primary_rays)&&workIndex<cap{
+          fact=gi_rfr_canonical_fact(q);
+          gi_primary_rays[workIndex]=GiSceneRay(vec4f(curRo,curTMin),vec4f(curRd,curTMax),vec4u(4u,11u,bitcast<u32>(-1.0),0u));
+          gi_compact_fact_store_raw(workIndex,cap,fact);
+          if q.status==RFR_QUERY_HIT&&fact.identity.x!=1u{hit.hit=false;hit.escaped=false;}
+        }else{hit.hit=false;hit.escaped=false;}
+      }`:`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, requireShadowCaster, lid);`):`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,curRayMask,isAnyHit,requireShadowCaster,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
     // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
     if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
     if !primaryPhase&&!isAnyHit&&hit.hit&&(${replay===null&&!canonicalFirst?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"}&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u{out.info=vec4u(0u);out.surf=vec4u(0u);break;}
@@ -2184,13 +2219,24 @@ fn gi_screen_probe_world_trace_cwbvh8(
         if !hit.frontFacing {
           break;
         }
-        if ((worldTraceFlags&32u)!=0u${currentFieldWgsl?"||true":""})&&hit.matSlot<${replay===null&&!canonicalFirst?"arrayLength(&shi_optics)":"shi_optics_count()"}{
+        if ((worldTraceFlags&608u)!=0u${currentFieldWgsl||atlasRaw?"||true":""})&&hit.matSlot<${replay===null&&!canonicalFirst?"arrayLength(&shi_optics)":"shi_optics_count()"}{
           let sourceTag=${replay===null&&!canonicalFirst?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.optMeta.y;
+          ${currentFieldWgsl?`if gi_source_eon_field_tag(sourceTag){
+            // EON's actual Native closure consumes the same incident field;
+            // no sampled donor material or second full-source dispatch.
+            out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
+            out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
+          }`:""}
           if gi_source_requires_exact_tag(sourceTag){
             out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
             out.surf=vec4u(hit.ordinal,sourceTag,0u,${GI_F90_DEFERRED_TAG}u);break;
           }
+          if (worldTraceFlags&576u)!=0u${atlasRaw?"||true":""}{
+            out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
+            out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
+          }
         }
+        if (worldTraceFlags&512u)!=0u{break;}
         let totalHitT = hit.hitT;
         let hitN = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, item.vector) > 0.0);
         let dynWord = hit.ordinal >> 5u;
@@ -2199,10 +2245,24 @@ fn gi_screen_probe_world_trace_cwbvh8(
         ${currentFieldWgsl?`// Only the actual current canonical hit and broad source-owned field may
         // avoid the separate tangent guard / dynamic visibility work.
         let fieldPoint=item.point+item.vector*totalHitT;
-        let field=gi_current_lighting_field(fieldPoint,hitN,fact.identity,fact.geometry,bitcast<u32>(gi_probe_world_sun.sunIrradiance.w));
-        if hit.matSlot<shi_optics_count()&&field.valid&&field.outgoingValid&&field.mediumQualified&&all(field.outgoingRadiance>=vec3f(0.0))&&all(field.outgoingRadiance<vec3f(65000.0)){
-          out.info=vec4u(1u|(hit.matSlot<<2u),pack2x16snorm(gi_probe_oct_encode(hitN)),bitcast<u32>(totalHitT),0u);
-          out.surf=vec4u(bitcast<vec3u>(field.outgoingRadiance),${GI_CURRENT_FIELD_OUTGOING_TAG}u);break;
+        if gi_clf_coarse_atlas_enabled()&&gi_clf_coarse_surface_eligible(fact.identity){
+          out.info=vec4u(0u,hit.matSlot,bitcast<u32>(totalHitT),hit.origTriIdx);out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
+        }
+        let Lo=gi_current_source_known_outgoing(fieldPoint,hitN,-item.vector,fact.identity,fact.geometry,bitcast<u32>(gi_probe_world_sun.sunIrradiance.w),0.0,${!fieldMedium});
+        if hit.matSlot<shi_optics_count()&&Lo.w==1.0&&all(Lo.xyz<vec3f(65000.0)){
+          // Geometry publishes the actual local source once. Only the
+          // separate current medium event owns the finite ray prefix.
+          out.info=vec4u(1u|(hit.matSlot<<2u),pack2x16snorm(gi_probe_oct_encode(hitN)),bitcast<u32>(totalHitT),hit.origTriIdx);
+          out.surf=vec4u(bitcast<vec3u>(Lo.xyz),${fieldMedium?GI_CURRENT_FIELD_ENDPOINT_TAG:GI_CURRENT_FIELD_OUTGOING_TAG}u);break;
+        }
+        // Actual missing ordinary source: retain the canonical hit. The
+        // same SurfaceCache birth owner consumes its original bary/address.
+        // Real unsupported optical sources continue through the exact tail.
+        if Lo.w==0.0&&dot(hitN,-item.vector)>.15&&(fact.work.y&0x80000000u)!=0u&&fact.identity.x==1u&&
+          fact.geometry.x!=0u&&fact.geometry.y!=0u&&
+          (fact.identity.w&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)==0u{
+          out.info=vec4u(1u|(hit.matSlot<<2u),pack2x16snorm(gi_probe_oct_encode(hitN)),bitcast<u32>(totalHitT),hit.origTriIdx);
+          out.surf=vec4u(0u,0u,0u,${GI_CURRENT_SOURCE_DEMAND_TAG}u);break;
         }`:""}
         let kind = select(1u, 2u, isDynamic);
         out.info = vec4u(
@@ -2331,7 +2391,50 @@ fn gi_screen_probe_world_trace_cwbvh8(
 /** Pass 2B1-CWBVH8 (M3): Ultra-lean Merged-CWBVH-8 hit shading + Surface Cache lookup (ZERO SDF bindings,
  * ZERO gi_world_trace_cone VGPR bloat). Evaluates static SHaRC radiance at exact cm-scale triangle hits and
  * exact OpenPBR surfaceMeta + CWBVH-8 sun shadows + local lights + 1-bounce indirect for dynamic hits (0 fake 0.35 fill). */
-export function giScreenProbeWorldShadeCwbvh8Wgsl(physical = true,resolvedDynamicLocal=false,brickFeedback=false): string {
+/** Current canonical screen endpoint owns local Lo once. Keep the actual
+ * analytic gas/Air math outside the register-heavy Core8 traversal, then
+ * publish complete outgoing or exactly the same actual precise-tail request.
+ * No second source query, cache, material, or geometry trace. */
+export function giScreenProbeWorldMediumResolveWgsl():string{return /*wgsl*/`
+${SHARED_STRUCTS_WGSL}
+${GI_SCENE_RAY_WGSL}
+${ATMOSPHERE_RUNTIME_WGSL}
+${FOG_TYPES_AND_SAMPLING_WGSL}
+${GI_BROAD_MEDIUM_MATH_WGSL}
+struct GiScreenProbeCwbvhHit {info:vec4u,surf:vec4u}
+@group(0) @binding(0) var<storage,read> rays:array<GiScreenProbeQueueItem>;
+@group(0) @binding(1) var<storage,read> counters:array<u32>;
+@group(0) @binding(2) var<storage,read_write> hits:array<GiScreenProbeCwbvhHit>;
+@group(0) @binding(3) var<storage,read> facts:array<u32>;
+${giCompactFactArenaWgsl("facts")}
+@group(1) @binding(0) var<uniform> env:PhysicalEnvironmentParameters;
+@group(1) @binding(1) var trans:texture_2d<f32>;
+@group(1) @binding(2) var irr:texture_2d<f32>;
+@group(1) @binding(3) var multi:texture_2d<f32>;
+@group(1) @binding(4) var lut_sampler:sampler;
+@group(1) @binding(5) var<uniform> fog:FogParameters;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=counters[0]||i>=arrayLength(&rays)||i>=arrayLength(&hits){return;}
+ let ch=hits[i];if (ch.info.x&3u)!=1u||ch.surf.w!=${GI_CURRENT_FIELD_ENDPOINT_TAG}u{return;}
+ let item=rays[i];let fact=gi_compact_fact_load(i,gi_compact_hit_capacity());let t=bitcast<f32>(ch.info.z);
+ let material=ch.info.x>>2u;
+ if (fact.work.y&0x80000000u)==0u||fact.identity.x!=1u||fact.identity.z!=material||fact.geometry.z!=ch.info.w||fact.surface.x!=t{
+   hits[i].info.x=0u;hits[i].surf=vec4u(0u);return;
+ }
+ let p=item.point+item.vector*t;
+ let q=gi_broad_medium_segment(item.point,p,fog,env,trans,irr,multi,lut_sampler);
+ let L=q.inscattering+q.transmittance*bitcast<vec3f>(ch.surf.xyz);
+ if q.valid&&all(L>=vec3f(0.0))&&all(L<vec3f(65000.0)){
+   hits[i].surf=vec4u(bitcast<vec3u>(L),${GI_CURRENT_FIELD_OUTGOING_TAG}u);return;
+ }
+ // Preserve the original closest fact and actual source address. The sole
+ // exact source adapter consumes this genuine physical remainder in-frame.
+ hits[i].info=vec4u(0u,material,ch.info.z,ch.info.w);
+ hits[i].surf=vec4u(fact.identity.y,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);
+}
+`;}
+
+export function giScreenProbeWorldShadeCwbvh8Wgsl(physical = true,resolvedDynamicLocal=false,brickFeedback=false,canonicalSources=false): string {
   return /* wgsl */ `
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 ${SHARED_STRUCTS_WGSL}
@@ -2351,6 +2454,18 @@ struct GiScreenProbeCwbvhHit {
 @group(0) @binding(4) var<storage, read> gi_probe_cwbvh_hits: array<GiScreenProbeCwbvhHit>;
 ${resolvedDynamicLocal?"@group(0) @binding(5) var<storage,read> gi_probe_dynamic_local:array<vec4f>;":""}
 ${brickFeedback?"@group(0) @binding(6) var<storage,read_write> gi_brick_ray_dirs:array<u32>;@group(0) @binding(7) var<storage,read_write> gi_brick_packets:array<vec4u>;":""}
+${canonicalSources?`${GI_SCENE_RAY_WGSL}
+@group(0) @binding(8) var<storage,read> gi_screen_source_facts:array<u32>;
+${giCompactFactArenaWgsl("gi_screen_source_facts")}
+fn gi_screen_nominate_current_source(index:u32,item:GiScreenProbeQueueItem,ch:GiScreenProbeCwbvhHit,hitN:vec3f)->bool{
+  if (ch.info.x&3u)!=1u||ch.surf.w!=${GI_CURRENT_SOURCE_DEMAND_TAG}u{return false;}
+  let fact=gi_compact_fact_load(index,gi_compact_hit_capacity());
+  let p=item.point+item.vector*fact.surface.x;
+  let bary=vec4f(1.0-fact.surface.y-fact.surface.z,fact.surface.yz,fact.surface.w);
+  let address=vec4u(fact.work.z,bitcast<u32>(fact.uvUnknown.w),fact.geometry.z,fact.work.x);
+  if (fact.work.y&0x80000000u)==0u||fact.identity.z!=(ch.info.x>>2u)||fact.geometry.z!=ch.info.w||bitcast<u32>(fact.surface.x)!=ch.info.z{return false;}
+  return gi_surface_cache_request_current_source(p,hitN,fact.identity,fact.geometry,bary,address);
+}`:""}
 fn gi_brick_mark_actual_edge(ray:u32,L:vec3f){
  ${brickFeedback?"if (gi_probe_params.prevDims.w&8388608u)!=0u&&ray<arrayLength(&gi_brick_ray_dirs)&&gi_probe_params.cfg.y>0u&&ray%gi_probe_params.cfg.y==0u&&all(L>=vec3f(0.0))&&all(L<=vec3f(3.402823466e38)){let at=(ray/gi_probe_params.cfg.y)*5u+3u;if at<arrayLength(&gi_brick_packets){gi_brick_packets[at]=vec4u(bitcast<vec3u>(L),0u);gi_brick_ray_dirs[ray]|=0x80000000u;}}":""}
 }
@@ -2406,6 +2521,14 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
     return;
   }
   let hitN = gi_probe_oct_decode(unpack2x16snorm(ch.info.y));
+  ${canonicalSources?`if cKind==1u&&ch.surf.w==${GI_CURRENT_SOURCE_DEMAND_TAG}u{
+    _=gi_screen_nominate_current_source(id.x,item,ch,hitN);
+    // Never substitute a black sample or an anonymous donor for true debt.
+    gi_probe_ray_samples[item.rayIndex]=gi_probe_pack_unknown_sample();return;
+  }`:""}
+  // Current field ordinary shading is exclusively actual source output.
+  // A missing physical source service cannot create an anonymous old cell.
+  if (bitcast<u32>(gi_surface_cache_world.sunDirection.w)&576u)!=0u${canonicalSources?"||true":""}{gi_probe_ray_samples[item.rayIndex]=gi_probe_pack_unknown_sample();return;}
   let hitP = item.point + item.vector * hitT + hitN * 0.001;
   if cKind == 2u {
     let sourceIndependent=(ch.surf.w>>3u)&3u;
@@ -2503,370 +2626,101 @@ fn gi_screen_probe_world_shade_cwbvh8(@builtin(global_invocation_id) id: vec3u) 
 `;
 }
 
-type GiProbeBroadMedium="none"|"air"|"fog";
-function giProbeBroadMediumWgsl(mode:GiProbeBroadMedium,group=3):string{
- return mode==="none"?"":giBroadMediumWgsl(group,mode==="fog");
-}
-/** Current screen winners use their real source and true sampled direction.
- * Rejected screen events append to the original sorted miss buffer; a later
- * ordered pass transfers only actual unresolved events into the exact queue. */
-export function giScreenProbeCurrentScreenWgsl(medium:GiProbeBroadMedium):string{return /* wgsl */`
+/** Sole ordinary known-screen outgoing source. Current field completion exits
+ * before Core8. Every real unsupported/unknown ray retains the original
+ * source direction and appends once to the existing sorted world queue. */
+export function giScreenProbeScreenResolveWgsl(physical=false):string{return /*wgsl*/ `
 ${SHARED_STRUCTS_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${DEFERRED_OCT_CODEC_WGSL}
-@group(0) @binding(0) var<storage,read> original:array<GiScreenProbeQueueItem>;
-@group(0) @binding(1) var<storage,read_write> sorted:array<GiScreenProbeQueueItem>;
-@group(0) @binding(2) var<storage,read_write> counts:array<atomic<u32>>;
-@group(0) @binding(3) var<storage,read_write> samples:array<vec2u>;
-@group(0) @binding(4) var<uniform> gi_probe_params:GiScreenProbeParams;
-@group(0) @binding(5) var<storage,read> probes:array<GiScreenProbeGeometry>;
-@group(0) @binding(6) var ids:texture_2d<u32>;
-@group(0) @binding(7) var gb2:texture_2d<u32>;
+const PI:f32=3.141592653589793;
+const RECIPROCAL_PI:f32=1.0/PI;
+const EPSILON:f32=1.0e-6;
+fn saturate(x:f32)->f32{return clamp(x,0.0,1.0);}
+struct GpuPrimitiveTypeTable {direction:vec3f,color:vec3f,radius:f32,distance:f32}
+${LIGHTING_BRDF_TYPES_WGSL}
+${LIGHTING_BRDF_MATH_WGSL}
+@group(0) @binding(0) var<storage,read> screenQueue:array<GiScreenProbeQueueItem>;
+@group(0) @binding(1) var<storage,read_write> counters:array<atomic<u32>>;
+@group(0) @binding(2) var<storage,read_write> samples:array<vec2u>;
+@group(0) @binding(3) var<uniform> params:GiScreenProbeParams;
+@group(0) @binding(4) var<storage,read> probes:array<GiScreenProbeGeometry>;
+@group(0) @binding(5) var<storage,read_write> worldQueue:array<GiScreenProbeQueueItem>;
+@group(0) @binding(6) var<storage,read_write> dirs:array<u32>;
+@group(0) @binding(7) var<storage,read> fieldRows:array<u32>;
 @group(0) @binding(8) var<storage,read> ordinals:array<u32>;
 @group(0) @binding(9) var<storage,read> instances:array<EEngineInstanceRecord>;
-@group(0) @binding(10) var<storage,read_write> dirs:array<u32>;
-@group(1) @binding(0) var<storage,read> sceneLighting:array<u32>;
-@group(1) @binding(1) var<storage,read> broadRisk:array<u32>;
-${giCurrentLightingFieldWgsl("sceneLighting")}
-${giBroadUncertainRiskWgsl("broadRisk")}
-${giProbeBroadMediumWgsl(medium,2)}
-fn owe(item:GiScreenProbeQueueItem,origin:vec3f){
- let at=atomicLoad(&counts[0])+atomicAdd(&counts[3],1u);
- if at<arrayLength(&sorted){sorted[at]=GiScreenProbeQueueItem(origin,item.rayIndex,item.vector,0u);}
- let probe=item.rayIndex/max(1u,gi_probe_params.cfg.y);
- if probe<arrayLength(&probes)&&item.rayIndex<arrayLength(&dirs){let start=length(origin-probes[probe].positionDepth.xyz);dirs[item.rayIndex]=(dirs[item.rayIndex]&65535u)|(pack2x16float(vec2f(0.0,start))&0x7fff0000u);}
+@group(0) @binding(10) var<storage,read> riskRows:array<u32>;
+@group(0) @binding(11) var instanceIds:texture_2d<u32>;
+@group(0) @binding(12) var rt2:texture_2d<u32>;
+@group(0) @binding(13) var<storage,read> sourceSupport:array<u32>;
+@group(0) @binding(14) var rt0:texture_2d<f32>;
+@group(0) @binding(15) var rt1:texture_2d<f32>;
+${giCurrentLightingFieldWgsl("fieldRows")}
+${GI_CURRENT_LIGHTING_RESPONSE_WGSL}
+${GI_RASTER_FIELD_MATERIAL_WGSL}
+${giBroadUncertainRiskWgsl("riskRows")}
+${physical?`${ATMOSPHERE_RUNTIME_WGSL}
+${FOG_TYPES_AND_SAMPLING_WGSL}
+${GI_BROAD_MEDIUM_MATH_WGSL}
+@group(1) @binding(0) var<uniform> mediumEnv:PhysicalEnvironmentParameters;
+@group(1) @binding(1) var mediumTrans:texture_2d<f32>;
+@group(1) @binding(2) var mediumIrr:texture_2d<f32>;
+@group(1) @binding(3) var mediumMulti:texture_2d<f32>;
+@group(1) @binding(4) var mediumSampler:sampler;
+@group(1) @binding(5) var<uniform> mediumFog:FogParameters;`:""}
+fn source_ordinal(px:vec2u)->u32{
+ if any(px>=textureDimensions(instanceIds,0)){return 0xffffffffu;}
+ let sourceId=textureLoad(instanceIds,vec2i(px),0).x;
+ if sourceId==0u||sourceId>=0xff000000u||sourceId-1u>=arrayLength(&ordinals){return 0xffffffffu;}
+ let ordinal=ordinals[sourceId-1u];if ordinal>=arrayLength(&instances){return 0xffffffffu;}return ordinal;
 }
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
- if id.x>=atomicLoad(&counts[1])||id.x>=arrayLength(&original){return;}
- let item=original[arrayLength(&original)-1u-id.x];
- let probe=item.rayIndex/max(1u,gi_probe_params.cfg.y);
- if probe>=arrayLength(&probes){return;} // impossible producer/consumer identity; existing raw remains UNKNOWN
- let g=probes[probe];let origin=g.positionDepth.xyz+g.normalValid.xyz*clamp(.008+.0005*g.positionDepth.w,.008,.025);
- let screenOrigin=g.positionDepth.xyz+g.normalValid.xyz*clamp(.010+.002*g.positionDepth.w,.010,.030);
- let px=vec2u(item.flags%gi_probe_params.dims.x,item.flags/gi_probe_params.dims.x);
- if any(px>=textureDimensions(ids,0))||any(px>=textureDimensions(gb2,0)){owe(item,origin);return;}
- let raw=textureLoad(ids,vec2i(px),0).x;
- if raw==0u||raw>=0xff000000u||raw-1u>=arrayLength(&ordinals){owe(item,origin);return;}
- let ordinal=ordinals[raw-1u];if ordinal>=arrayLength(&instances){owe(item,origin);return;}
+fn actual_source_outgoing(item:GiScreenProbeQueueItem,srcOrigin:vec3f,originOrdinal:u32,screenBias:f32)->vec4f{
+ let w=params.dims.x;if w==0u||item.flags>=w*params.dims.y||originOrdinal==0xffffffffu{return vec4f(0.0);}
+ let px=vec2u(item.flags%w,item.flags/w);let ordinal=source_ordinal(px);
+ if ordinal==0xffffffffu||any(px>=textureDimensions(rt2,0)){return vec4f(0.0);}
  let inst=instances[ordinal];let flags=inst.flags;
- if inst.dynamic_revision!=0u||(flags&${GPU_INSTANCE_FLAGS.Active}u)==0u||(flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.HasImpostor|GPU_INSTANCE_FLAGS.ImpostorProxyFollower|GPU_INSTANCE_FLAGS.ForceImpostor}u)!=0u{owe(item,origin);return;}
- let packed=textureLoad(gb2,vec2i(px),0).xy;let n=deferred_unpack_oct8((packed.y>>8u)&65535u);
- let t=dot(item.point-screenOrigin,item.vector);let end=screenOrigin+item.vector*t;
- let residual=length(item.point-end);
- let windPad=gi_probe_params.opticalBounds[15].w;
- if !(t>0.0&&t<=3.402823466e38)||dot(n,-item.vector)<=.05||!(windPad>=0.0&&windPad<=16.0){owe(item,origin);return;}
- let lease=gi_current_lighting_field_lease();
- // Visibility of a current raster endpoint is not proof of the complete
- // sampled world segment. Reject actual overlapping risk before any field
- // lookup. The exact-first queue can then consume its real dynamic hit.
- if !gi_broad_uncertain_clear(screenOrigin,end,residual+windPad,0u,lease){owe(item,origin);return;}
- let field=gi_current_lighting_field(item.point,n,vec4u(1u,ordinal,inst.material_handle,flags),vec4u(eengine_instance_product_table_slot(inst),eengine_instance_geometry_generation(inst),0u,0u),lease);
- if !field.valid||!field.outgoingValid||!field.indirectMediumQualified{owe(item,origin);return;}
- var L=field.outgoingRadiance;
- ${medium!=="none"?`let segment=gi_broad_medium(screenOrigin,end);if !segment.valid{owe(item,origin);return;}L=segment.inscattering+segment.transmittance*L;`:""}
- if !gi_clf_finite_rgb(L)||item.rayIndex>=arrayLength(&samples){owe(item,origin);return;}
- samples[item.rayIndex]=gi_probe_pack_ray_sample(L,min(length(item.point-g.positionDepth.xyz),GI_OCT_DIST_MAX_HIT),gi_probe_scale_cur(gi_probe_params.exposureScale));
+ if inst.dynamic_revision!=0u||(flags&${GPU_INSTANCE_FLAGS.Active}u)==0u||(flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.HasImpostor|GPU_INSTANCE_FLAGS.ImpostorProxyFollower|GPU_INSTANCE_FLAGS.ForceImpostor|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.DynamicShadowCaster}u)!=0u{return vec4f(0.0);}
+ let slot=inst.material_handle;if arrayLength(&sourceSupport)<8u||(sourceSupport[2]&1u)==0u||slot>=sourceSupport[0]||8u+slot>=arrayLength(&sourceSupport){return vec4f(0.0);}
+ let support=sourceSupport[8u+slot];if support==0u{return vec4f(0.0);}
+ let gb=textureLoad(rt2,vec2i(px),0).xy;let g=gb.y;
+ if !deferred_is_valid_pixel(g,sourceSupport[4])||(g&(2u|4u|64u|128u))!=0u{return vec4f(0.0);}
+ let mapped=deferred_oct_decode(unpack2x16snorm(gb.x));let n=deferred_unpack_oct8((g>>8u)&0xffffu);
+ let delta=item.point-srcOrigin;let t=dot(delta,item.vector);
+ if !(t>0.0&&t<=512.0)||dot(n,-item.vector)<=.15{return vec4f(0.0);}
+ let endpoint=srcOrigin+item.vector*t;let lateral=length(endpoint-item.point);let lease=gi_current_lighting_field_lease();
+ let windPad=bitcast<f32>(sourceSupport[1]);
+ if lease!=sourceSupport[3]||!(windPad>=0.0&&windPad<=16.0)||!gi_broad_uncertain_clear_from_source(srcOrigin,endpoint,lateral+windPad+screenBias,0u,lease,originOrdinal){return vec4f(0.0);}
+ let identity=vec4u(1u,ordinal,inst.material_handle,flags);
+ let geometry=vec4u(eengine_instance_product_table_slot(inst),eengine_instance_geometry_generation(inst),0xffffffffu,0xffffffffu);
+ let field=gi_current_source_plane_field(item.point,n,-item.vector,identity,geometry,lease,0.0,false,false);
+ if !field.valid{return vec4f(0.0);}
+ ${physical?`if (sourceSupport[2]&4u)!=0u&&mediumEnv.ground_sun_transmittance.w<=0.5&&mediumEnv.moon_intensity>0.0&&any(atmosphere_moon_direct_irradiance(item.point,mediumEnv,mediumTrans,mediumSampler)>vec3f(0)){return vec4f(0.0);}`:""}
+ let m=gi_raster_field_material(textureLoad(rt0,vec2i(px),0),textureLoad(rt1,vec2i(px),0),mapped,support-1u);
+ let response=gi_current_lighting_response(m,SurfaceGeometry(mapped,n,item.point,-item.vector),field,(sourceSupport[2]&2u)!=0u,(sourceSupport[2]&4u)!=0u,${physical?"select(0.004675,0.0,mediumEnv.ground_sun_transmittance.w>0.5)":"0.0"});
+ if !response.valid{return vec4f(0.0);}var rgb=response.rgb;
+${physical?`let segment=gi_broad_medium_segment(srcOrigin,endpoint,mediumFog,mediumEnv,mediumTrans,mediumIrr,mediumMulti,mediumSampler);
+ if !segment.valid{return vec4f(0.0);}rgb=segment.inscattering+segment.transmittance*rgb;`:""}
+ if !gi_clf_finite_rgb(rgb){return vec4f(0.0);}return vec4f(rgb,1.0);
+}
+@compute @workgroup_size(64) fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id:vec3u){
+ let n=atomicLoad(&counters[1]);let cap=arrayLength(&screenQueue);if id.x>=n||id.x>=cap{return;}
+ let item=screenQueue[cap-1u-id.x];let spp=max(1u,params.cfg.y);let p=item.rayIndex/spp;
+ if p>=arrayLength(&probes)||item.rayIndex>=arrayLength(&samples)||item.rayIndex>=arrayLength(&dirs){return;}
+ let q=probes[p];let nrm=q.normalValid.xyz;let pos=q.positionDepth.xyz;
+ let exactBias=clamp(.008+.0005*q.positionDepth.w,.008,.025);
+ let origin=pos+nrm*exactBias;let screenBias=clamp(.010+.002*q.positionDepth.w,.010,.030);
+ let sub=u32(max(i32(round(q.normalValid.w))-1,0));
+ let receiverPx=min(vec2u(p%params.dims.z,p/params.dims.z)*params.cfg.x+vec2u(sub&15u,(sub>>4u)&15u),params.dims.xy-vec2u(1));
+ let L=actual_source_outgoing(item,origin,source_ordinal(receiverPx),screenBias);
+ if L.w==1.0{samples[item.rayIndex]=gi_probe_pack_ray_sample(L.xyz,min(length(item.point-pos),GI_OCT_DIST_MAX_HIT),gi_probe_scale_cur(params.exposureScale));return;}
+ // Unsupported, stale or physically invalid source never consumes old RGB. The actual
+ // original ray (not a fabricated screen center) becomes one ordinary exact/world debt.
+ let at=atomicAdd(&counters[0],1u);if at>=arrayLength(&worldQueue){samples[item.rayIndex]=gi_probe_pack_unknown_sample();return;}
+ worldQueue[at]=GiScreenProbeQueueItem(origin,item.rayIndex,item.vector,0u);
+ dirs[item.rayIndex]=(dirs[item.rayIndex]&0x8000ffffu)|(pack2x16float(vec2f(0.0,length(origin-pos)))&0x7fff0000u);
 }
 `;}
-export const GI_SCREEN_PROBE_CURRENT_SCREEN_MERGE_WGSL=/*wgsl*/`
-@group(0) @binding(0) var<storage,read_write> counts:array<u32>;
-@group(0) @binding(1) var<storage,read_write> args:array<u32>;
-@compute @workgroup_size(1) fn main(){
- let total=counts[0]+counts[3];args[0]=(total+63u)/64u;args[3]=total;
-}
-`;
-
-/** Ordinary hemispherical world miss. Resolve actual broad support before
- * the exact material/path arena; retain all unsupported events in a compact
- * current-frame fallback. A coarse distance-field miss never proves sky. */
-export function giScreenProbeBroadWorldWgsl(medium:GiProbeBroadMedium,brickFeedback=false):string{return /*wgsl*/`
-${GI_WORLD_TRACE_WGSL}
-${SHARED_STRUCTS_WGSL}
-@group(1) @binding(0) var<storage,read> sceneLighting:array<u32>;
-@group(1) @binding(1) var<storage,read> broadRisk:array<u32>;
-${giBroadUncertainRiskWgsl("broadRisk")}
-${giCurrentLightingFieldWgsl("sceneLighting")}
-${giProbeBroadMediumWgsl(medium)}
-@group(2) @binding(0) var<storage,read> sortedWorld:array<GiScreenProbeQueueItem>;
-@group(2) @binding(1) var<storage,read_write> counts:array<atomic<u32>>;
-@group(2) @binding(2) var<storage,read_write> fallbackQueue:array<GiScreenProbeQueueItem>;
-@group(2) @binding(3) var<storage,read_write> raySamples:array<vec2u>;
-@group(2) @binding(4) var<uniform> gi_probe_params:GiScreenProbeParams;
-${brickFeedback?"@group(2) @binding(5) var<storage,read_write> gi_brick_ray_dirs:array<u32>;@group(2) @binding(6) var<storage,read_write> gi_brick_packets:array<vec4u>;":""}
-${GI_SCREEN_PROBE_OPTICAL_SEGMENT_WGSL}
-fn append_broad_fallback(item:GiScreenProbeQueueItem){
- let dst=atomicAdd(&counts[2],1u);
- if dst<arrayLength(&fallbackQueue){fallbackQueue[dst]=item;}
-}
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
- let count=atomicLoad(&counts[0]);let extra=select(0u,atomicLoad(&counts[3]),(gi_probe_params.prevDims.w&33554432u)!=0u);if id.x>=count+extra||id.x>=arrayLength(&sortedWorld){return;}
- let item=sortedWorld[id.x];if id.x>=count{append_broad_fallback(item);return;}
- let hit=gi_world_trace_coarse_qualified(item.point,item.vector,512.0,GI_WORLD_TRACE_FINE_RADIUS);
- if hit.kind!=${GI_WORLD_TRACE_KIND.hit}u||!(hit.t>0.004)||item.rayIndex>=arrayLength(&raySamples){append_broad_fallback(item);return;}
- let p=gi_world_hit_cache_point(hit,item.vector).xyz;let n=gi_world_hit_facing_normal(hit,item.vector);
- // True hemisphere angular support; clamp to the actual geometric/radiance
- // spatial representation in the source lookup. This is not a sharp mirror.
- let footprint=select(0.5,0.1,hit.fine_level==1u);
- if hit.t*0.5/f32(${GI_SCREEN_PROBE_OCT_SIZE}u)<footprint*0.5{append_broad_fallback(item);return;}
- if !gi_broad_uncertain_clear(item.point,item.point+item.vector*hit.t,footprint+gi_probe_params.opticalBounds[15].w,0u,gi_current_lighting_field_lease()){append_broad_fallback(item);return;}
- let source=gi_scene_surface_lookup(p,n,footprint,gi_current_lighting_field_lease());
- if !source.valid{append_broad_fallback(item);return;}
- var L=source.Lo;
- ${medium!=="none"?`if !source.indirectMediumQualified{append_broad_fallback(item);return;}
- let segment=gi_broad_medium(item.point,item.point+item.vector*hit.t);
- if !segment.valid{append_broad_fallback(item);return;}L=segment.inscattering+segment.transmittance*L;`:""}
- if !all(L>=vec3f(0.0))||!all(L<=vec3f(3.402823466e38)){append_broad_fallback(item);return;}
- raySamples[item.rayIndex]=gi_probe_pack_ray_sample(L,min(max(hit.t,0.0),GI_OCT_DIST_MAX_HIT),gi_probe_scale_cur(gi_probe_params.exposureScale));
- ${brickFeedback?"if (gi_probe_params.prevDims.w&8388608u)!=0u&&item.rayIndex<arrayLength(&gi_brick_ray_dirs)&&gi_probe_params.cfg.y>0u&&item.rayIndex%gi_probe_params.cfg.y==0u{let at=(item.rayIndex/gi_probe_params.cfg.y)*5u+3u;if at<arrayLength(&gi_brick_packets){gi_brick_packets[at]=vec4u(bitcast<vec3u>(L),0u);gi_brick_ray_dirs[item.rayIndex]|=0x80000000u;}}":""}
-
-}
-`;}
-export const GI_SCREEN_PROBE_BROAD_FINALIZE_WGSL=/*wgsl*/`
-@group(0) @binding(0) var<storage,read_write> counts:array<u32>;
-@group(0) @binding(1) var<storage,read_write> args:array<u32>;
-@compute @workgroup_size(1) fn main(){
- let original=counts[0];let owed=counts[2];counts[0]=owed;counts[3]=original;
- args[0]=(owed+63u)/64u;args[3]=owed;
- // The screen-hit count, end-of-buffer queue and dispatch are unchanged.
-}
-`;
-
-/** Pass 2B1-Fallback: Legacy World SDF Trace (64-bin direction-sorted + 4.0 m fine-to-coarse cone) + Surface Cache Lookup.
- * Used when CWBVH-8 is unavailable or reverted via `revert.m3-gi-cwbvh8`. */
-export function giScreenProbeWorldTraceWgsl(_physical = true): string {
-  return /* wgsl */ `
-${GI_WORLD_TRACE_WGSL}
-${GI_SURFACE_CACHE_LOOKUP_WGSL}
-${SHARED_STRUCTS_WGSL}
-
-@group(2) @binding(0) var<storage, read> gi_probe_ray_queue: array<GiScreenProbeQueueItem>;
-@group(2) @binding(1) var<storage, read> gi_probe_counters: array<u32>;
-@group(2) @binding(2) var<storage, read_write> gi_probe_ray_samples: array<vec2u>;
-@group(2) @binding(3) var<uniform> gi_probe_params: GiScreenProbeParams;
-
-@compute @workgroup_size(64)
-fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
-  let count = gi_probe_counters[0];
-  if id.x >= count || id.x >= arrayLength(&gi_probe_ray_queue) {
-    return;
-  }
-  let item = gi_probe_ray_queue[id.x];
-  let curScale = gi_probe_scale_cur(gi_probe_params.exposureScale);
-  let probeSunSpec = (gi_probe_params.prevDims.w & 512u) == 0u;
-  let hit = gi_world_trace_cone(item.point, item.vector, 512.0, GI_WORLD_TRACE_FINE_RADIUS);
-  if hit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-    let hitN = gi_world_hit_facing_normal(hit, item.vector);
-    let isDynamicHit = (u32(hit.reserved3) & 8u) != 0u;
-    if isDynamicHit {
-      let rad = gi_world_radiance_bilinear_lookup(hit.position, hitN);
-      if !rad.ready { gi_probe_ray_samples[item.rayIndex]=gi_probe_pack_unknown_sample();return; }
-      gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
-        rad.Lo,
-        min(max(hit.t, 0.0), GI_OCT_DIST_MAX_HIT),
-        curScale
-      );
-    } else {
-      let cacheP = gi_world_hit_cache_point(hit, item.vector);
-      let viewDir = -item.vector;
-      let sunSpecRough = select(0.0, 0.32, probeSunSpec);
-      var rad = GiWorldRadianceResult(vec3f(0.0), false);
-      for (var attempt = 0u; attempt < 2u; attempt++) {
-        let qP = select(hit.position, cacheP.xyz, attempt == 0u);
-        let qCreate = select(0u, u32(cacheP.w + 0.5), attempt == 0u);
-        rad = gi_world_radiance_probe_ex(qP, hitN, viewDir, sunSpecRough, qCreate);
-        if rad.ready { break; }
-      }
-      if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
-        rad = gi_world_radiance_probe_bilinear_only_demand(cacheP.xyz,hitN,viewDir,sunSpecRough,GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
-      }
-      if rad.ready {
-        gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
-          rad.Lo,
-          min(max(hit.t, 0.0), GI_OCT_DIST_MAX_HIT),
-          curScale
-        );
-      } else {
-        gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_unknown_sample();
-      }
-    }
-  } else if hit.kind == ${GI_WORLD_TRACE_KIND.escape}u {
-    // USGRF Pillar 2 + M3: record pure sky-escape marker with exact escaping 3D ray direction in RGB lanes.
-    gi_probe_ray_samples[item.rayIndex] = vec2u(
-      pack2x16float(item.vector.xy),
-      pack2x16float(vec2f(item.vector.z, GI_OCT_DIST_SKY_VALUE))
-    );
-  } else {
-    gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_unknown_sample();
-  }
-}
-`;
-}
-
-/** Pass 2B2: Reproject screen hits into shared prev_lit_hdr_half + prev_depth_half with inline
- * Lumen C1 soft-knee firefly compression and far-field (dist > 32 m) SurfaceCache LOD 3/4 injection. */
-export function giScreenProbeScreenResolveWgsl(): string {
-  return /* wgsl */ `
-${GI_SURFACE_CACHE_LOOKUP_WGSL}
-${SHARED_STRUCTS_WGSL}
-
-@group(0) @binding(0) var<storage, read> gi_probe_ray_queue: array<GiScreenProbeQueueItem>;
-@group(0) @binding(1) var<storage, read> gi_probe_counters: array<u32>;
-@group(0) @binding(2) var<storage, read_write> gi_probe_ray_samples: array<vec2u>;
-@group(0) @binding(3) var<uniform> gi_probe_params: GiScreenProbeParams;
-@group(0) @binding(4) var gi_prev_lit_hdr: texture_2d<f32>;
-@group(0) @binding(5) var gi_prev_lit_depth: texture_2d<f32>;
-@group(0) @binding(6) var<storage, read> gi_probe_geometry: array<GiScreenProbeGeometry>;
-@group(0) @binding(7) var<storage,read> gi_transport_boxes:array<u32>;
-${giTransportDirtyWgsl("gi_transport_boxes")}
-
-fn gi_lumen_soft_knee(rgb_in: vec3f) -> vec3f {
-  var rgb = max(rgb_in, vec3f(0.0));
-  let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
-  let peak = max(rgb.r, max(rgb.g, rgb.b));
-  let energy = max(lum, peak * 0.65);
-  let knee = 8.0;
-  let cap = 24.0;
-  if energy > knee {
-    let excess = energy - knee;
-    let cEnergy = knee + (cap - knee) * (excess / (excess + (cap - knee)));
-    rgb *= cEnergy / max(energy, 1e-6);
-  }
-  return rgb;
-}
-
-@compute @workgroup_size(64)
-fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
-  let count = gi_probe_counters[1];
-  let qLen = arrayLength(&gi_probe_ray_queue);
-  if id.x >= count || id.x >= qLen {
-    return;
-  }
-  let item = gi_probe_ray_queue[qLen - 1u - id.x];
-  let dist = clamp(bitcast<f32>(item.flags), 0.0, GI_OCT_DIST_MAX_HIT);
-  let curScale = gi_probe_scale_cur(gi_probe_params.exposureScale);
-  let useH31Bias = (gi_probe_params.prevDims.w & 256u) != 0u;
-  let probeSunSpec = (gi_probe_params.prevDims.w & 512u) == 0u;
-  let safeSpp = max(gi_probe_params.cfg.y, 1u);
-  let probeIdx = item.rayIndex / safeSpp;
-  var viewDir = item.vector;
-  if probeIdx < arrayLength(&gi_probe_geometry) {
-    let toProbe = gi_probe_geometry[probeIdx].positionDepth.xyz - item.point;
-    let toProbeLen2 = dot(toProbe, toProbe);
-    if toProbeLen2 > 1.0e-8 {
-      viewDir = toProbe * inverseSqrt(toProbeLen2);
-    }
-  }
-
-  let frontFacingHit = dot(item.vector, viewDir) > 0.02;
-  let hitQueryN = select(-item.vector, item.vector, frontFacingHit);
-
-  var fallbackPrevLit = vec3f(0.0);
-  var hasFallbackPrevLit = false;
-  let dirtyCount=u32(gi_probe_params.exposureScale.z);
-  let changedSource=gi_transport_dirty_receiver(item.point,gi_surface_cache_world.sunDirection.xyz,dirtyCount);
-  let hasPrevLit = frontFacingHit && !changedSource && gi_probe_params.prevDims.z != 0u && gi_probe_params.flags.x == 0u && gi_probe_params.flags.y != 1u;
-  if hasPrevLit {
-    let prevClip = gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0);
-    if prevClip.w > 0.05 {
-      let prevNdc = prevClip.xyz / prevClip.w;
-      let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-      if all(prevUv >= vec2f(0.0)) && all(prevUv < vec2f(1.0)) && prevNdc.z > 0.0 && prevNdc.z <= 1.0 {
-        let litDims = textureDimensions(gi_prev_lit_hdr, 0);
-        let litPos = prevUv * vec2f(litDims);
-        let baseCell = vec2i(floor(litPos - vec2f(0.5)));
-        let maxCell = vec2i(litDims) - vec2i(1);
-        // relErr is already dimensionless relative linear-depth error |dz|/max(z); compare directly
-        // against a distance-scaled relative tolerance with 2x2 half-res texel disambiguation.
-        let relTol = clamp(0.025 + 0.001 * prevClip.w, 0.025, 0.08);
-        var bestErr = 1e9;
-        var bestCell = clamp(vec2i(litPos), vec2i(0), maxCell);
-        for (var dy = 0; dy <= 1; dy++) {
-          for (var dx = 0; dx <= 1; dx++) {
-            let c = clamp(baseCell + vec2i(dx, dy), vec2i(0), maxCell);
-            let pz = textureLoad(gi_prev_lit_depth, c, 0).x;
-            if pz > 0.0 {
-              let err = abs(pz - prevNdc.z) / max(pz, prevNdc.z);
-              if err < bestErr {
-                bestErr = err;
-                bestCell = c;
-              }
-            }
-          }
-        }
-        if bestErr <= relTol {
-          let sample = textureLoad(gi_prev_lit_hdr, bestCell, 0);
-          if sample.a > 0.5 {
-            // prev-lit is the shaded colour toward the CAMERA; a diffuse bounce needs the radiance toward this
-            // probe. Keep only the view-independent part (alpha = 1 + fraction, PrevLitHistory capture): the
-            // camera's sun glint / reflections otherwise enter the bounce (M1 H17: 12-38 % of screen luminance).
-            let viewIndependent = select(1.0, saturate(sample.a - 1.0), (gi_probe_params.prevDims.w & 4u) != 0u);
-            let rawRad = max(sample.rgb * viewIndependent, vec3f(0.0));
-            // Card E H31: unbiased expectation by default (no 8/24 soft-knee darkening on sunlit bounce);
-            // prevDims.w bit 256 (revert.gi-h31-bias) restores legacy gi_lumen_soft_knee for A/B.
-            let cleanRad = select(vec3f(0.0), clamp(rawRad, vec3f(0.0), vec3f(65000.0)), all(rawRad == rawRad) && all(abs(rawRad) <= vec3f(3.402823e38)));
-            let radiance = select(cleanRad, gi_lumen_soft_knee(rawRad), useH31Bias);
-            // M3 energy conservation: route specular-bearing surfaces (viewIndependent < 0.97, vs legacy 0.85)
-            // to SHaRC Surface Cache so dielectric spheres never lose 4-15% specular bounce energy via
-            // sample.rgb * viewIndependent, while preserving zero camera sun-glint leak.
-            let viThresh = select(0.97, 0.85, (gi_probe_params.prevDims.w & 1024u) != 0u);
-            if viewIndependent >= viThresh {
-              var outRad = radiance;
-              // M3: rough matte surfaces (r >= 0.75) already preserve their isotropic sun+env specular inside
-              // viewIndependent (smoothstep(0.35, 0.75, r) == 1.0); only add directional sunSpec on glossy hits
-              // (viewIndependent < 0.999) so rough sunlit walls never double-count sun specular.
-              if probeSunSpec && (viewIndependent < 0.999 || (gi_probe_params.prevDims.w & 1024u) != 0u) {
-                outRad += gi_world_sun_spec_readonly(item.point, item.vector, viewDir, 0.32);
-              }
-              if dist > 32.0 {
-                gi_surface_cache_inject_far_hit(item.point, item.vector, radiance);
-              }
-              gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(outRad, dist, curScale);
-              return;
-            }
-            if viewIndependent >= 0.02 {
-              fallbackPrevLit = radiance;
-              hasFallbackPrevLit = true;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Fallback path: off-screen in previous frame, disoccluded, back-facing thin wall, specular-bearing, or cold-start -> Surface Cache.
-  // Single unified probe_ex call site (looping snap-back offsets) + bilinear-only fallback cuts DXC compile time 3-4x.
-  // M3: never create new SurfaceCache cells on !frontFacingHit (flipped -item.vector would seed inside-out
-  // solid-interior cells inside curved spheres/walls); allow read-only lookup only when !frontFacingHit.
-  let sunSpecRough = select(0.0, 0.32, probeSunSpec);
-  let qNorm = select(item.vector, hitQueryN, probeSunSpec);
-  let revertEnergyResolve = (gi_probe_params.prevDims.w & 1024u) != 0u;
-  let cwbvh8Resolve = (gi_probe_params.prevDims.w & 2048u) != 0u;
-  // M3: when CWBVH-8 is active, never birth unguarded SHaRC cells from screen_resolve (which lacks
-  // CWBVH-8 thin-wall T-junction shift); CWBVH-8 world rays already create all needed cells safely.
-  let allowCreate0 = (frontFacingHit && !cwbvh8Resolve) || revertEnergyResolve;
-  let basePoint = select(item.point + qNorm * 0.001, item.point, revertEnergyResolve);
-  var rad = GiWorldRadianceResult(vec3f(0.0), false);
-  let snapStep = select(0.025, 0.06, revertEnergyResolve);
-  let maxSnap = select(2u, 3u, probeSunSpec);
-  for (var snap = 0u; snap < maxSnap; snap++) {
-    let offDir = select(select(-qNorm, qNorm, snap == 1u && probeSunSpec), vec3f(0.0), snap == 0u);
-    let qPos = basePoint + offDir * snapStep;
-    rad = gi_world_radiance_probe_ex(qPos, qNorm, viewDir, sunSpecRough, select(0u, 1u, snap == 0u && allowCreate0));
-    if rad.ready { break; }
-  }
-  if !rad.ready && (gi_probe_params.prevDims.w & 128u) == 0u {
-    rad = gi_world_radiance_probe_bilinear_only_demand(basePoint,qNorm,viewDir,sunSpecRough,GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
-  }
-  if rad.ready {
-    gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(rad.Lo, dist, curScale);
-  } else if hasFallbackPrevLit {
-    gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(fallbackPrevLit, dist, curScale);
-  } else {
-    gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_unknown_sample();
-  }
-}
-`;
-}
 
 /** Pass 3A: 8x8 Octahedral Directional Temporal Update (scope 237).
  * 1 workgroup (8x8 = 64 threads) = 1 screen probe, 1 thread = 1 hemisphere octahedral cell.
@@ -3528,12 +3382,9 @@ fn gi_screen_probe_oct_temporal(
 }
 
 /** Pass 3B: Workgroup Shared-Memory 3x3 Parallax-Corrected Directional Reuse + Exact SH-L1 Integration (scope 241).
- * Always launches 64-thread workgroups: 4x4x4 (4 probes/WG) in performance, 8x8x1 (1 probe/WG) in quality.
- * When `worldFeedback` is enabled, reduces 9-coefficient SH-L2 Clamped-Cosine irradiance (A0=pi, A1=2*pi/3, A2=pi/4)
- * and deterministically feeds converged screen probes back into existing READY world surface-cache cells. */
+ * Always launches 64-thread workgroups: 4x4x4 (4 probes/WG) in performance, 8x8x1 (1 probe/WG) in quality. */
 export function giScreenProbeOctSpatialShWgsl(
   octSize: 4 | 8 = GI_SCREEN_PROBE_OCT_SIZE,
-  worldFeedback = false,
   physical: boolean | null = null,
   depthBarrier = false,
   probeClamps = false,
@@ -3549,7 +3400,6 @@ export function giScreenProbeOctSpatialShWgsl(
       : giWorldEnvironmentWgsl(physical);
   return /* wgsl */ `
 ${sharedStructsWgsl(octSize)}
-${worldFeedback ? `${GI_SURFACE_CACHE_LOOKUP_WGSL}\n${GI_SURFACE_CACHE_FEEDBACK_WGSL}` : ""}
 ${envWgsl}
 
 @group(0) @binding(0) var<uniform> gi_probe_params: GiScreenProbeParams;
@@ -4255,10 +4105,6 @@ fn gi_screen_probe_oct_spatial_sh(
       let env_g = env_sh_g_sum * inv4Pi;
       let env_b = env_sh_b_sum * inv4Pi;
       let skyVis = clamp(saved_aux.x / 6.28318530718, 0.0, 1.0);
-      let fbShR = local_sh_r_sum + env_sh_r_sum;
-      let fbShG = local_sh_g_sum + env_sh_g_sum;
-      let fbShB = local_sh_b_sum + env_sh_b_sum;
-      let fbNormScale = invCurScale;
       let nearCosDenom = near_aux.y;
       let probeNearVis = select(1.0, clamp(near_aux.x / nearCosDenom, 0.0, 1.0), nearCosDenom > 1e-4);
       let coverage = saturate(omegaSum / 6.28318530718);
@@ -4287,49 +4133,6 @@ fn gi_screen_probe_oct_spatial_sh(
         gi_out_env_sh[envShIdx + 1u] = vec4u(rawEnv.xyz, rawEnv.w | select(0u, 0x80000000u, complete_direction_support));
       }
       textureStore(gi_out_meta, probeCoord, wg_center_meta[pSlot]);
-      ${
-        worldFeedback
-          ? `if complete_direction_support && !isFreshIsolated &&
-        gi_probe_params.flags.x == 0u &&
-        effHist >= 4.0 &&
-        omegaSum >= 4.2 &&
-        confidence >= 0.55 {
-        let cPos = cGeom.positionDepth.xyz;
-        let cN = cGeom.normalValid.xyz;
-        let distance = length(cPos - gi_surface_cache_world.referenceCamera.xyz);
-        let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
-        let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
-        let axis = gi_surface_cache_axis(cN);
-        let slot = gi_surface_cache_find_ready_readonly_at_lod(cPos, axis, lod);
-        if slot >= 0 {
-          let cellGeom = gi_surface_cache_read_geometry(u32(slot));
-          let cellSize = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
-          let deltaCell = cellGeom.position - cPos;
-          // View-independent coplanarity, cell-footprint & thin-wall edge guard (prevents bright-side edge
-          // probes adjacent to a depth barrier from polluting a straddling SHaRC cell across a 5 cm wall).
-          let nearDepthBarrier = atomicLoad(&wg_barrier_cnt[pSlot]) > 0u;
-          let maxFbDist = select(0.85 * cellSize, 0.22 * cellSize, nearDepthBarrier);
-          if dot(cellGeom.normal, cN) >= 0.80 &&
-            abs(dot(deltaCell, cN)) <= 0.35 * cellSize &&
-            dot(deltaCell, deltaCell) <= maxFbDist * maxFbDist {
-            gi_surface_cache_apply_sh2_feedback(
-              u32(slot),
-              cN,
-              fbShR,
-              fbShG,
-              fbShB,
-              vec4f(0.0),
-              vec4f(0.0),
-              vec4f(0.0),
-              vec3f(0.0),
-              fbNormScale,
-              confidence
-            );
-          }
-        }
-      }`
-          : ""
-      }
     } else {
       textureStore(gi_out_sh0, probeCoord, vec4u(0u));
       textureStore(gi_out_sh1, probeCoord, vec4u(0u));
@@ -4345,129 +4148,6 @@ fn gi_screen_probe_oct_spatial_sh(
       textureStore(gi_out_meta, probeCoord, select(vec4f(wg_center_meta[pSlot].xyz, 0.0), wg_center_meta[pSlot], probeValid));
     }
   }
-}
-`;
-}
-
-/** Pass 3B2 (M3 Roofline): Dedicated 1-thread-per-probe (8,160 threads vs 522,240 threads = 64x fewer lanes)
- * SHaRC World Surface Cache feedback pass. Decoupling this from oct_spatial_sh eliminates GI_SURFACE_CACHE_*
- * VGPR bloat & the 63-idle-lane hash-table stall across all 522,240 threads of oct_spatial_sh. */
-export function giScreenProbeWorldFeedbackWgsl(): string {
-  return /* wgsl */ `
-${SHARED_STRUCTS_WGSL}
-${GI_SURFACE_CACHE_LOOKUP_WGSL}
-${GI_SURFACE_CACHE_FEEDBACK_WGSL}
-
-@group(0) @binding(0) var<uniform> gi_probe_params: GiScreenProbeParams;
-@group(0) @binding(1) var<storage, read> gi_probe_geometry: array<GiScreenProbeGeometry>;
-@group(0) @binding(2) var gi_in_sh0: texture_2d<u32>;
-@group(0) @binding(3) var gi_in_sh1: texture_2d<u32>;
-@group(0) @binding(4) var<storage, read> gi_in_env_sh: array<vec4u>;
-@group(0) @binding(5) var gi_cur_age: texture_2d<u32>;
-
-@compute @workgroup_size(8, 8)
-fn gi_screen_probe_world_feedback(@builtin(global_invocation_id) id: vec3u) {
-  let gridU = gi_probe_params.dims.zw;
-  if any(id.xy >= gridU) || gi_probe_params.flags.x != 0u {
-    return;
-  }
-  let centerIdx = id.y * gridU.x + id.x;
-  let cGeom = gi_probe_geometry[centerIdx];
-  if cGeom.normalValid.w <= 0.5 || (u32(max(i32(round(cGeom.normalValid.w)) - 1, 0)) & 256u) != 0u {
-    return;
-  }
-  let probeCoord = vec2i(id.xy);
-  let age = unpack2x16float(textureLoad(gi_cur_age, probeCoord, 0).x);
-  if age.x < 4.0 {
-    return;
-  }
-  let raw1 = textureLoad(gi_in_sh1, probeCoord, 0);
-  let sc = unpack2x16float(raw1.z);
-  let confidence = sc.y;
-  let supportIdx = centerIdx * 2u + 1u;
-  if supportIdx >= arrayLength(&gi_in_env_sh) || (gi_in_env_sh[supportIdx].w & 0x80000000u) == 0u || confidence < 0.55 {
-    return;
-  }
-  let cPos = cGeom.positionDepth.xyz;
-  let cN = cGeom.normalValid.xyz;
-  let cDepth = cGeom.positionDepth.w;
-  let revertEnergy = (gi_probe_params.prevDims.w & 1024u) != 0u;
-
-  // Geometric thin-wall / corner / depth-discontinuity edge guard over the 4 axial neighbors (0 extra VRAM).
-  var nearEdge = false;
-  var coplanarCnt = 0u;
-  let gridI = vec2i(gridU);
-  let offs = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
-  for (var k = 0u; k < 4u; k++) {
-    let nc = probeCoord + offs[k];
-    if any(nc < vec2i(0)) || any(nc >= gridI) {
-      nearEdge = true;
-      continue;
-    }
-    let ng = gi_probe_geometry[u32(nc.y) * gridU.x + u32(nc.x)];
-    if ng.normalValid.w <= 0.5 {
-      nearEdge = true;
-      continue;
-    }
-    let nDot = dot(ng.normalValid.xyz, cN);
-    let relD = abs(ng.positionDepth.w - cDepth) / max(cDepth, 0.1);
-    let planeD = abs(dot(ng.positionDepth.xyz - cPos, cN));
-    if nDot >= 0.85 && relD <= 0.14 && planeD <= max(0.05, cDepth * 0.014) {
-      coplanarCnt += 1u;
-    } else {
-      nearEdge = true;
-    }
-  }
-  if coplanarCnt < 2u && age.x < 3.0 {
-    return;
-  }
-
-  let distance = length(cPos - gi_surface_cache_world.referenceCamera.xyz);
-  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
-  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
-  let axis = gi_surface_cache_axis(cN);
-  let slot = gi_surface_cache_find_ready_readonly_at_lod(cPos, axis, lod);
-  if slot < 0 {
-    return;
-  }
-  let cellGeom = gi_surface_cache_read_geometry(u32(slot));
-  let cellSize = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
-  let deltaCell = cellGeom.position - cPos;
-  let maxFbDist = select(0.85 * cellSize, 0.22 * cellSize, nearEdge && !revertEnergy);
-  if dot(cellGeom.normal, cN) < 0.80 ||
-     abs(dot(deltaCell, cN)) > 0.35 * cellSize ||
-     dot(deltaCell, deltaCell) > maxFbDist * maxFbDist {
-    return;
-  }
-
-  let raw0 = textureLoad(gi_in_sh0, probeCoord, 0);
-  var shR = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
-  var shG = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
-  var shB = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
-  let envShIdx = centerIdx * 2u;
-  if envShIdx + 1u < arrayLength(&gi_in_env_sh) {
-    let er0 = gi_in_env_sh[envShIdx];
-    let er1 = gi_in_env_sh[envShIdx + 1u];
-    shR += vec4f(unpack2x16float(er0.x), unpack2x16float(er0.y));
-    shG += vec4f(unpack2x16float(er0.z), unpack2x16float(er0.w));
-    shB += vec4f(unpack2x16float(er1.x), unpack2x16float(er1.y));
-  }
-  let invCurScale = 1.0 / gi_probe_scale_cur(gi_probe_params.exposureScale);
-  // oct_spatial_sh stored (local + env) * (1 / 4*pi); multiply by 4*pi to recover exact hemisphere integral.
-  let fourPi = 12.56637061436;
-  gi_surface_cache_apply_sh2_feedback(
-    u32(slot),
-    cN,
-    shR * fourPi,
-    shG * fourPi,
-    shB * fourPi,
-    vec4f(0.0),
-    vec4f(0.0),
-    vec4f(0.0),
-    vec3f(0.0),
-    invCurScale,
-    confidence
-  );
 }
 `;
 }

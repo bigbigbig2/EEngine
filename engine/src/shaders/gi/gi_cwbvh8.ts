@@ -23,7 +23,7 @@ import { giAssetDistanceWgsl } from "./gi_asset_distance.js";
 import { giExactLeafWgsl } from "./gi_exact_leaf.js";
 import { GI_HIT_FOOTPRINT_WGSL } from "./gi_hit_material.js";
 import { GI_SOURCE_HEIGHT_CONTEXT_WGSL,GI_SOURCE_HEIGHT_PACKED_WRITE_WGSL } from "./gi_source_height_context.js";
-import { GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl } from "./gi_scene_query.js";
+import { GI_SCENE_RAY_WGSL,GI_SELECTED_EVENT_HEADER_WORDS,giCompactFactArenaWgsl } from "./gi_scene_query.js";
 import { WINNER_INTERPOLATION_WGSL } from "../winner_interpolation.js";
 import { GI_SPAWN_PLANE_WGSL } from "./gi_spawn_plane.js";
 import { GI_WATERTIGHT_WGSL } from "./gi_watertight.js";
@@ -2499,8 +2499,8 @@ fn gi_cwbvh8_trace(
   if (id.x >= arrayLength(&gi_rays) || id.x >= arrayLength(&gi_hits)) {
     return;
   }
-  ${selectedOrder?"if arrayLength(&gi_sorted_ray_ids)<4u||id.x>=gi_sorted_ray_ids[0]||id.x+4u>=arrayLength(&gi_sorted_ray_ids){return;}":""}
-  let rayIdx = ${selectedOrder?"gi_sorted_ray_ids[id.x+4u]":sortedOrder ? "gi_sorted_ray_ids[id.x]" : "id.x"};
+  ${selectedOrder?`if arrayLength(&gi_sorted_ray_ids)<${GI_SELECTED_EVENT_HEADER_WORDS}u||id.x>=gi_sorted_ray_ids[3]||id.x+${GI_SELECTED_EVENT_HEADER_WORDS}u>=arrayLength(&gi_sorted_ray_ids){return;}`:""}
+  let rayIdx = ${selectedOrder?`gi_sorted_ray_ids[id.x+${GI_SELECTED_EVENT_HEADER_WORDS}u]`:sortedOrder ? "gi_sorted_ray_ids[id.x]" : "id.x"};
   if (rayIdx >= arrayLength(&gi_rays) || rayIdx >= arrayLength(&gi_hits)) {
     return;
   }
@@ -3094,7 +3094,7 @@ ${input?.load ?? /* wgsl */ `
   if hit.identity.z<arrayLength(&gi_attribute_demand)&&wantFullAttrs&&
       (hit.identity.w&${GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AuthoredSourceHeight|GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition}u)==0u{
     let demand=gi_attribute_demand[hit.identity.z];
-    if demand==1u||demand==2u{demandProfile=demand;}
+    if demand==1u||demand==2u||demand==3u{demandProfile=demand;}
   }
   var uv0_0=vec2f(0.0);var uv0_1=vec2f(0.0);var uv0_2=vec2f(0.0);
   if demandProfile==0u{
@@ -3217,6 +3217,13 @@ ${input?.load ?? /* wgsl */ `
   let c1=frame_vertex_color_v5(vertex,meshlet,format,corners.y);
   let c2=frame_vertex_color_v5(vertex,meshlet,format,corners.z);
   attributes.color = c0 * weights.x + c1 * weights.y + c2 * weights.z;
+  ${materialDemand?`if demandProfile==3u{
+    // Actual vertex-color-only source still owns its full interpolated RGB/A,
+    // exact tangent, normals and directed hit; no UV/gradient product owed.
+    attributes.uv1Center=vec4f(0.0,0.0,-rayDirection.yz);
+    gi_hits[id.x].attributes=attributes;
+    return;
+  }`:""}
   var neighbors = footprint.barycentricNeighbors;
   ${sourceHeightContext?`let pointHeight=cone<0.0&&(hit.identity.w&GI_SOURCE_HEIGHT_FLAG)!=0u;
   var pointHeightInvalid=false;
@@ -3260,17 +3267,17 @@ ${input?.load ?? /* wgsl */ `
  * value. This is not another geometry model: all source/footprint/WPO checks
  * are inherited from the exact resolver. Only global hit/height traffic is
  * eliminated. Geometry bindings use the fourth bind group. */
-export function giCwbvh8LocalMaterialAttributesWgsl(bankCount:number,withWpo:boolean,sourceHeight:boolean,demand:0|2):string {
-  let code=giCwbvh8ResolveAttributesWgsl(bankCount,{bindings:"",load:"var hit=gi_hit_fact_full(fact);var heightContext:GiSceneHit;"},withWpo,sourceHeight,false,demand===2);
+export function giCwbvh8LocalMaterialAttributesWgsl(bankCount:number,withWpo:boolean,sourceHeight:boolean,demand:0|2|3):string {
+  let code=giCwbvh8ResolveAttributesWgsl(bankCount,{bindings:"",load:"var hit=gi_hit_fact_full(fact);var heightContext:GiSceneHit;"},withWpo,sourceHeight,false,demand!==0);
   code=code.replace(GI_SCENE_RAY_WGSL,"");
   if(sourceHeight)code=code.replace(GI_SOURCE_HEIGHT_PACKED_WRITE_WGSL,"");
   code=code.replace("@group(0) @binding(7) var<storage, read_write> gi_hits: array<GiSceneHit>;","");
-  if(demand===2){
+  if(demand!==0){
     code=code.replace("@group(0) @binding(8) var<storage,read> gi_attribute_demand:array<u32>;","");
     const begin=code.indexOf("  var demandProfile=0u;");const end=code.indexOf("  var uv0_0=",begin);
     if(begin<0||end<0)throw new Error("Local exact attribute demand source no longer matches producer");
     const protectedFlags=GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AuthoredSourceHeight|GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition;
-    code=code.slice(0,begin)+`let demandProfile=select(0u,2u,wantFullAttrs&&(hit.identity.w&${protectedFlags}u)==0u);\n`+code.slice(end);
+    code=code.slice(0,begin)+`let demandProfile=select(0u,${demand}u,wantFullAttrs&&(hit.identity.w&${protectedFlags}u)==0u);\n`+code.slice(end);
   }
   const at=code.indexOf("@compute @workgroup_size(");
   if(at<0||code.indexOf("fn gi_cwbvh8_resolve_attributes",at)<0)throw new Error("Local exact geometry entry point unavailable");
@@ -5770,8 +5777,10 @@ export function giCwbvh8RefractTraceCore8InlineWgsl(
   withWpo = false,
   alphaFrontier = false,
   exactZeroNear = false,
-  bankCount = 1
+  bankCount = 1,
+  canonicalOrdinary = false
 ): string {
+  if(canonicalOrdinary&&(!withAlphaCandidateHit||withWpo||alphaFrontier))throw new Error("Canonical raw ordinary requires complete zero-Alpha static geometry");
   return /* wgsl */ `
 ${GI_CWBVH8_STRUCTS_WGSL}
 
@@ -5864,8 +5873,9 @@ fn shi_wpo_instance(ord:u32)->WorldWpoInstance{
     shi_wpo_affine(ord,${GPU_INSTANCE_RECORD_OFFSETS.current_affine/4+8}u),
     bmin.xyz,bmax.xyz,bitcast<u32>(bmax.w));
 }
-fn gi_leaf_finite(value:f32)->bool{return (bitcast<u32>(value)&0x7f800000u)!=0x7f800000u;}
-${GI_WATERTIGHT_WGSL}` : ""}
+` : ""}
+${withWpo||canonicalOrdinary?`fn gi_leaf_finite(value:f32)->bool{return (bitcast<u32>(value)&0x7f800000u)!=0x7f800000u;}
+${GI_WATERTIGHT_WGSL}`:""}
 
 fn shi_optics_count() -> u32 {
   return shi_core_cfg.counts.y;
@@ -6052,6 +6062,7 @@ struct RfrQueryResult {
   directoryBase: u32,
   leafRow: u32,
   originalAndLocal: u32,
+  ${canonicalOrdinary?"originalPrimitive:u32,front:u32,":""}
 }
 
 ${withAlphaCandidateHit ? /* wgsl */ `
@@ -6077,7 +6088,7 @@ fn rfr_alpha_candidate_hit(candidate: RfrQueryResult) -> GiSceneHit {
 
 fn rfr_query_without_hit(distance: f32, status: u32) -> RfrQueryResult {
   return RfrQueryResult(vec3u(bitcast<u32>(distance), 0xffffffffu, 0xffffffffu),
-    status, vec2f(0.0), 0xffffffffu, 0u, 0u);
+    status, vec2f(0.0), 0xffffffffu, 0u, 0u${canonicalOrdinary?",0xffffffffu,0u":""});
 }
 
 fn rfr_key_less(a: vec3u, b: vec3u) -> bool {
@@ -6210,10 +6221,12 @@ fn rfr_trace_with_alpha_candidate(
 ) -> RfrQueryResult {
   // The cursor belongs to the same ray and frozen geometry. Keep the bound
   // inclusive so a coplanar candidate with a greater identity can still win.
-  let tMin = max(max(tMinIn, ${exactZeroNear ? "0.0" : "5.0e-5"}), bitcast<f32>(after.x));
+  ${canonicalOrdinary?`if !(tMinIn>=0.0&&tMaxIn>=tMinIn&&gi_leaf_finite(tMinIn)&&gi_leaf_finite(tMaxIn))||
+    !all(abs(rayOrigin)<=vec3f(1.0e30))||!all(abs(rayDir)<=vec3f(1.0e30))||all(rayDir==vec3f(0.0)){return rfr_query_without_hit(tMaxIn,RFR_QUERY_UNRESOLVED);}`:""}
+  let tMin = max(max(tMinIn, ${exactZeroNear||canonicalOrdinary ? "0.0" : "5.0e-5"}), bitcast<f32>(after.x));
   var bestT = max(tMin, tMaxIn);
   let leafLimit = shi_core_cfg.limits.w;
-  if (bestT <= tMin || all(rayDir == vec3f(0.0))) {
+  if (bestT ${canonicalOrdinary?"<":"<="} tMin || all(rayDir == vec3f(0.0))) {
     return rfr_query_without_hit(tMaxIn, RFR_QUERY_UNRESOLVED);
   }
   if (leafLimit == 0u || leafLimit>0x80000u || leafLimit*2u*8u>shi_core_cfg.offsets0.y-shi_core_cfg.offsets0.x) {
@@ -6229,6 +6242,7 @@ fn rfr_trace_with_alpha_candidate(
   var unresT = 3.0e38;
   var localOrigin = vec3f(0.0);
   var localDir = vec3f(0.0);
+  ${canonicalOrdinary?"var localSetup:GiWatertightSetup;":""}
   var localInvDir = vec3f(1.0);
   var bBounds = vec2f(tMin, bestT);
   var nodeGroup = 0u;
@@ -6256,6 +6270,7 @@ fn rfr_trace_with_alpha_candidate(
     let r2 = vec4f(shi_w2o_elem(filterOrdinal, 2u), shi_w2o_elem(filterOrdinal, 6u), shi_w2o_elem(filterOrdinal, 10u), shi_w2o_elem(filterOrdinal, 11u));
     localOrigin = vec3f(dot(r0.xyz, rayOrigin) + r0.w, dot(r1.xyz, rayOrigin) + r1.w, dot(r2.xyz, rayOrigin) + r2.w);
     localDir = vec3f(dot(r0.xyz, rayDir), dot(r1.xyz, rayDir), dot(r2.xyz, rayDir));
+    ${canonicalOrdinary?"localSetup=gi_watertight_setup(localOrigin,localDir);":""}
     let safeDir = select(localDir, select(vec3f(1.0e-18), vec3f(-1.0e-18), localDir < vec3f(0.0)), abs(localDir) < vec3f(1.0e-18));
     localInvDir = vec3f(1.0) / safeDir;
     let isAlpha0 = (shi_inst_flags(filterOrdinal) & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
@@ -6344,6 +6359,7 @@ fn rfr_trace_with_alpha_candidate(
                     let r2 = vec4f(shi_w2o_elem(ordinal, 2u), shi_w2o_elem(ordinal, 6u), shi_w2o_elem(ordinal, 10u), shi_w2o_elem(ordinal, 11u));
                     localOrigin = vec3f(dot(r0.xyz, rayOrigin) + r0.w, dot(r1.xyz, rayOrigin) + r1.w, dot(r2.xyz, rayOrigin) + r2.w);
                     localDir = vec3f(dot(r0.xyz, rayDir), dot(r1.xyz, rayDir), dot(r2.xyz, rayDir));
+    ${canonicalOrdinary?"localSetup=gi_watertight_setup(localOrigin,localDir);":""}
                     let safeDir = select(localDir, select(vec3f(1.0e-18), vec3f(-1.0e-18), localDir < vec3f(0.0)), abs(localDir) < vec3f(1.0e-18));
                     localInvDir = vec3f(1.0) / safeDir;
                     curInstPack = (ordinal & 0x7fffffffu) | select(0u, 0x80000000u, isAlpha);
@@ -6504,6 +6520,13 @@ fn rfr_trace_with_alpha_candidate(
           p1 = coldTri.v1;
           p2 = coldTri.v2;
         }
+        ${canonicalOrdinary?`
+        let exact=gi_watertight_intersect(v0,p1,p2,localSetup,bBounds.x,min(bBounds.y,bestT));
+        if exact.unknown{unresT=min(unresT,bBounds.x);continue;}
+        if !exact.accepted{continue;}
+        let triHit=vec3f(exact.t,exact.barycentrics);
+        let triFront=u32(exact.front!=((shi_inst_flags(curOrdinal)&${GPU_INSTANCE_FLAGS.MirrorHandedness}u)!=0u));
+        `:`
         let e1 = p1 - v0;
         let e2 = p2 - v0;
         ${withWpo ? /* wgsl */ `
@@ -6525,16 +6548,21 @@ fn rfr_trace_with_alpha_candidate(
         }else{
           triHit=rfr_intersect_tri(v0,e1,e2,localOrigin,localDir,bBounds.x,min(bBounds.y,bestT));
         }` : "let triHit = rfr_intersect_tri(v0, e1, e2, localOrigin, localDir, bBounds.x, min(bBounds.y, bestT));"}
-        if (triHit.x <= 0.0 || triHit.x >= tMaxIn) { continue; }
+
+        `}
+        if (triHit.x ${canonicalOrdinary?"<":"<="} 0.0 || triHit.x ${canonicalOrdinary?">":">="} tMaxIn) { continue; }
         let hitRef = (clusterIdx << 7u) | origLane;
         let key = vec3u(bitcast<u32>(triHit.x), curOrdinal, hitRef);
-        if (!rfr_key_less(after, key) || (!anyHit && !rfr_key_less(key, best.key))) { continue; }
+        if (${canonicalOrdinary?"any(after!=vec3u(0))&&":""}!rfr_key_less(after, key) ${canonicalOrdinary?"":"|| (!anyHit && !rfr_key_less(key, best.key))"}) { continue; }
         let origTri = shi_core_cluster_orig_tri(clusterIdx, origLane);
         if (origTri == 0xffffffffu) {
           truncated = true;
           unresT = min(unresT, triHit.x);
           continue;
         }
+        ${canonicalOrdinary?`// Same actual source tie as the standalone watertight closest query.
+        if !anyHit&&(key.x>best.key.x||(key.x==best.key.x&&(key.y>best.key.y||(key.y==best.key.y&&origTri>=best.originalPrimitive)))){continue;}
+        `:""}
         var status = RFR_QUERY_HIT;
         if (curIsAlpha) {
           let omm_state = rfr_alpha_omm_state(curOrdinal, origTri, triHit.yz);
@@ -6543,7 +6571,7 @@ fn rfr_trace_with_alpha_candidate(
         }
         if (anyHit && status == RFR_QUERY_ALPHA && !rfr_key_less(key, best.key)) { continue; }
         let candidate = RfrQueryResult(key, status, triHit.yz, leaf.directoryBase, leaf.row,
-          (origTri << 7u) | origLane);
+          (origTri << 7u) | origLane${canonicalOrdinary?",origTri,triFront":""});
         ${alphaFrontier?"if(anyHit&&status==RFR_QUERY_ALPHA){rfr_frontier_append(candidate);continue;}":""}
         if (anyHit && status == RFR_QUERY_HIT) { return candidate; }
         best = candidate;
@@ -6821,31 +6849,39 @@ fn rfr_decode_hit_with_bary(compact:vec4u,rayDir:vec3f,rawBary:vec2f)->GiCwbvh8R
 fn rfr_decode_compact_hit(compact:vec4u,rayDir:vec3f)->GiCwbvh8RefractHit{
   return rfr_decode_hit_with_bary(compact,rayDir,unpack2x16unorm(compact.w));
 }
-${withAlphaCandidateHit?`
-// Canonical standalone query is the only writer of the current raw fact.
-// Cache address in work.y and actual source asset reference in work.x are
-// private production metadata (the diagnostic profile still counts work).
-fn gi_compact_hit_to_rfr(fact:GiSceneHitFact,rayDir:vec3f)->GiCwbvh8RefractHit{
-  let t=bitcast<u32>(fact.surface.x);
-  let invalid=vec4u(t,0xfffffffeu,0u,0u);
-  if fact.identity.x==0u{return rfr_decode_hit_with_bary(vec4u(t,0xffffffffu,0u,0u),rayDir,vec2f(0.0));}
-  if fact.identity.x!=1u||(fact.work.y&0x80000000u)==0u{return rfr_decode_hit_with_bary(invalid,rayDir,vec2f(0.0));}
-  let ord=fact.identity.y;let cluster=fact.work.y&0x7fffffffu;let packed=bitcast<u32>(fact.uvUnknown.w);let row=packed>>7u;let local=packed&127u;
-  if ord>=shi_core_cfg.counts.x||cluster>=shi_core_cfg.offsets1.w||cluster>=arrayLength(&shi_cwbvh8_leaves){return rfr_decode_hit_with_bary(invalid,rayDir,vec2f(0.0));}
-  let leaf=shi_cwbvh8_leaves[cluster];
-  if leaf.directoryBase!=fact.work.z||leaf.row!=row{return rfr_decode_hit_with_bary(invalid,rayDir,vec2f(0.0));}
-  let at=shi_core_cfg.offsets1.z+fact.work.z+${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+row*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
-  if row>=0x02000000u||at>=shi_core_meta_base()||28u>shi_core_meta_base()-at||shi_core_meta[at+15u]!=fact.geometry.w{return rfr_decode_hit_with_bary(invalid,rayDir,vec2f(0.0));}
-  let instance=shi_core_cfg.offsets0.z+ord*${GPU_INSTANCE_RECORD_STRIDE/4}u;
-  let sourceId=shi_core_meta[instance+${GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index/4}u];
-  if sourceId!=fact.work.x||shi_inst_mat_slot(ord)!=fact.identity.z||shi_inst_flags(ord)!=fact.identity.w||
-     shi_core_meta[instance+${GPU_INSTANCE_RECORD_OFFSETS.product_table_slot/4}u]!=fact.geometry.x||
-     shi_core_meta[instance+${GPU_INSTANCE_RECORD_OFFSETS.bounds_min/4+3}u]!=fact.geometry.y||
-     shi_core_cluster_orig_tri(cluster,local)!=fact.geometry.z{return rfr_decode_hit_with_bary(invalid,rayDir,vec2f(0.0));}
-  var result=rfr_decode_hit_with_bary(vec4u(t,ord,(cluster<<7u)|local,0u),rayDir,fact.surface.yz);
-  if result.hit{result.frontFacing=fact.surface.w!=0.0||(fact.identity.w&${GPU_INSTANCE_FLAGS.DoubleSided}u)!=0u;}
-  return result;
-}`:""}
+${canonicalOrdinary?`
+fn gi_rfr_canonical_fact(q:RfrQueryResult)->GiSceneHitFact{
+ var f:GiSceneHitFact;
+ f.surface.x=bitcast<f32>(q.key.x);
+ if q.status==RFR_QUERY_MISS{return f;}
+ f.identity.x=2u;
+ if q.status!=RFR_QUERY_HIT||q.key.y>=shi_core_cfg.counts.x||q.directoryBase==0xffffffffu{return f;}
+ let ord=q.key.y;let cluster=q.key.z>>7u;let local=q.key.z&127u;
+ if cluster>=shi_core_cfg.offsets1.w||cluster>=arrayLength(&shi_cwbvh8_leaves)||q.leafRow>=0x02000000u{return f;}
+ let leaf=shi_cwbvh8_leaves[cluster];
+ if leaf.directoryBase!=q.directoryBase||leaf.row!=q.leafRow||shi_core_cluster_orig_tri(cluster,local)!=q.originalPrimitive{return f;}
+ let at=shi_core_cfg.offsets1.z+q.directoryBase+${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+q.leafRow*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
+ if at>=shi_core_meta_base()||28u>shi_core_meta_base()-at{return f;}
+ let instance=shi_core_cfg.offsets0.z+ord*${GPU_INSTANCE_RECORD_STRIDE/4}u;
+ f.identity=vec4u(1u,ord,shi_inst_mat_slot(ord),shi_inst_flags(ord));
+ f.geometry=vec4u(shi_core_meta[instance+${GPU_INSTANCE_RECORD_OFFSETS.product_table_slot/4}u],shi_core_meta[instance+${GPU_INSTANCE_RECORD_OFFSETS.bounds_min/4+3}u],q.originalPrimitive,shi_core_meta[at+15u]);
+ f.surface=vec4f(bitcast<f32>(q.key.x),q.barycentric,f32(q.front));
+ f.uvUnknown=vec4f(0.0,0.0,3.402823466e38,bitcast<f32>((q.leafRow<<7u)|local));
+ f.work=vec4u(shi_core_meta[instance+${GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index/4}u],0x80000000u|cluster,q.directoryBase,0u);
+ return f;
+}
+fn gi_rfr_canonical_hit(q:RfrQueryResult,rd:vec3f,anyHit:bool)->GiCwbvh8RefractHit{
+ var result:GiCwbvh8RefractHit;
+ result.hitT=bitcast<f32>(q.key.x);result.ordinal=q.key.y;
+ result.hit=q.status==RFR_QUERY_HIT;result.escaped=q.status==RFR_QUERY_MISS;
+ // Visibility/tangent guards only need a real blocker/miss, never decode
+ // another triangle or material context for their any-hit product.
+ if anyHit||!result.hit{return result;}
+ result=rfr_decode_hit_with_bary(vec4u(q.key,0u),rd,q.barycentric);
+ if result.hit{result.frontFacing=q.front!=0u||(shi_inst_flags(q.key.y)&${GPU_INSTANCE_FLAGS.DoubleSided}u)!=0u;}
+ return result;
+}
+`:""}
 fn rfr_trace_ray(
   rayOrigin: vec3f,
   rayDir: vec3f,

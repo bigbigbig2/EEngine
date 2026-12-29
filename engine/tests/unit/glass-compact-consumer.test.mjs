@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {readFileSync,existsSync} from "node:fs";
 import {GLASS_SECONDARY_QUALIFY,GLASS_SECONDARY_QUALIFY_COMPACT,GLASS_SECONDARY_SEAM_MARK,GLASS_SECONDARY_SEAM_MARK_COMPACT} from "../../.test-dist/shaders/lighting/glass_secondary_transport.js";
 
 test("legacy and compact Glass use the same physical raster/source/depth qualification",()=>{
@@ -10,7 +11,7 @@ test("legacy and compact Glass use the same physical raster/source/depth qualifi
   assert.match(code,/hit.geometry.w!=descriptorMeta.cluster_id/);
   assert.match(code,/bitcast<u32>\(hit.uvUnknown.w\)&127u/);
   assert.match(code,/error <= 32u/);
-  assert.match(code,/hit.work.w & 0x80000000u/);
+  assert.match(code,/let source_depth_proved = \(hit.work.w & 0xa0000000u\) != 0u/);
   assert.match(code,/ee_authored_valid_specular_normal\(facing,wi,mapped\)/);
  }
  assert.match(GLASS_SECONDARY_QUALIFY,/hits:array<GiSceneHit>/);
@@ -29,4 +30,16 @@ test("compact seam reads actual footer-qualified raw fact and keeps original sil
   assert.match(code,/hit.geometry.x!=wantedProduct\|\|hit.geometry.y!=wantedGen/);
   assert.match(code,/seam_map\[slot\]=i\|\(key.primitive<<24u\)/);
  }
+});
+
+test("current Glass cannot activate the historical diagnostic-only optical solver",()=>{
+ const root=new URL("../../src/",import.meta.url);
+ for(const file of ["render/lighting/GlassSecondaryTransport.ts","render/gi/SecondaryTransport.ts","devtools/CaptureOverrides.ts","shaders/gi/gi_forward_incident.ts","shaders/gi/gi_forward_secondary.ts"]){
+  assert.doesNotMatch(readFileSync(new URL(file,root),"utf8"),/candidate\.transport-(?:optical-reconnect|current-glass-pilots)|GI_OPTICAL_(?:CONNECTION|ADAPTIVE)|GlassCurrentPilotOwner|requestOpticalAdaptiveGuide|requestOpticalConnection/);
+ }
+ assert.equal(existsSync(new URL("shaders/lighting/glass_optical_connection.ts",root)),false);
+ const source=readFileSync(new URL("render/lighting/GlassSecondaryTransport.ts",root),"utf8");
+ assert.match(source,/const requestOpticalSamples=input.opticalVirtualMotionOut!=null/);
+ assert.match(source,/const domainPlan=planTransportDomain/);
+ assert.match(source,/history\?historyP!\[1\]!/);
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Fsr3UpscalerRuntime } from "../../.test-dist/render/passes/fsr3/Fsr3UpscalerRuntime.js";
+import { Fsr3UpscalerRuntime } from "../oracle/reference/fsr3/Fsr3UpscalerRuntime.mjs";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 

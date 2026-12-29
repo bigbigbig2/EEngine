@@ -1,6 +1,6 @@
 import { RAY_MATERIAL_INPUT, RAY_MATERIAL_INPUT_NAMES } from "../native/native_ray_material_context.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
-import { GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl } from "./gi_scene_query.js";
+import { GI_SCENE_RAY_WGSL,GI_SELECTED_EVENT_HEADER_WORDS,giCompactFactArenaWgsl } from "./gi_scene_query.js";
 import { giProgramNeedsSourceHeight,GI_SOURCE_HEIGHT_PACKED_READ_WGSL } from "./gi_source_height_context.js";
 import { GI_SECONDARY_MATERIAL_WGSL, giSecondaryHitMaterialWgsl,giCompactMaterialArenaWgsl } from "./gi_secondary_material.js";
 export { GI_SECONDARY_MATERIAL_BYTES, GI_SECONDARY_MATERIAL_WGSL,giCompactMaterialArenaWgsl,giCompactMaterialArenaLayout,giCompactMaterialArenaFooter } from "./gi_secondary_material.js";
@@ -272,7 +272,6 @@ ${GI_SECONDARY_MATERIAL_WGSL}
 @group(0) @binding(6) var<storage,read> gi_input_dispatch:array<u32>;
 @group(0) @binding(7) var<storage,read_write> gi_packet_extension_counter:array<atomic<u32>>;
 @group(0) @binding(8) var<storage,read_write> gi_classify_dispatch:array<u32>;
-${selectedFallback?"@group(0) @binding(9) var<storage,read> gi_selected_fallback:array<u32>;":""}
 ${giCompactFactArenaWgsl("gi_fact_arena",true)}
 ${giCompactMaterialArenaWgsl("gi_material_arena",true)}
 ${giCompactMaterialPacketsWgsl(routes,"gi_packets")}
@@ -290,7 +289,7 @@ var<workgroup> routeBase:array<u32,${routes}>;
   if lid<${routes}u{atomicStore(&routeCount[lid],0u);}
   workgroupBarrier();
   let cap=gi_compact_hit_capacity();let job=group.x*256u+lid;
-  ${selectedFallback?"var index=0xffffffffu;if arrayLength(&gi_selected_fallback)>=4u&&job<gi_selected_fallback[0]&&job+4u<arrayLength(&gi_selected_fallback){index=gi_selected_fallback[job+4u];}":"let index=job;"}
+  ${selectedFallback?`var index=0xffffffffu;if arrayLength(&gi_input_dispatch)>=${GI_SELECTED_EVENT_HEADER_WORDS}u&&job<gi_input_dispatch[3]&&job+${GI_SELECTED_EVENT_HEADER_WORDS}u<arrayLength(&gi_input_dispatch){index=gi_input_dispatch[job+${GI_SELECTED_EVENT_HEADER_WORDS}u];}`:"let index=job;"}
   var route=0xffffffffu;var localSlot=0u;
   if index<min(min(arrayLength(&gi_rays),cap),gi_compact_material_capacity())&&job<gi_input_dispatch[0]*32u{
     let identity=gi_compact_fact_vec(index*20u);

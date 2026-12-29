@@ -12,9 +12,12 @@ export function classifySecondaryOpticalSource(optics:Readonly<{transmission?:nu
 }
 type Vec=readonly[number,number,number];
 export interface SecondaryOpticalBox {readonly min:Vec;readonly max:Vec}
+/** Authenticated current RGB, roughness, T, thickness, and real vertex-color mode. */
+export type SecondaryUniformInterface=readonly[number,number,number,number,number,number,number]; // actual RGB, perceptual roughness, transmission, thickness, requires-white-color
 export interface SecondaryUniformSolid {
  readonly boxIndex:number;readonly ordinal:number;readonly material:number;readonly product:number;readonly generation:number;readonly reference:number;
  readonly optics:readonly[number,number,number,number];
+ readonly surface?:SecondaryUniformInterface;
  readonly affine?:readonly number[];
  readonly mirror?:boolean;
 }
@@ -51,7 +54,7 @@ export function secondaryOpticalWorldBox(box:readonly number[],a:readonly number
 /** Input is the actual transaction's dense CPU record bytes, not Mesh node enumeration.
  * Read all active rows including GeometryPending; a pending solid can never certify vacuum.
  * Native optics classify thin sheets independently of raster demand. */
-export function collectSecondaryMediumBounds(records:DataView,count:number,slots:ReadonlyMap<number,SecondaryOpticalKind>,certified:(geometry:number)=>readonly number[]|undefined,expectedResident?:number,uniform?:ReadonlyMap<number,readonly[number,number,number,number]>):SecondaryMediumBounds{
+export function collectSecondaryMediumBounds(records:DataView,count:number,slots:ReadonlyMap<number,SecondaryOpticalKind>,certified:(geometry:number)=>readonly number[]|undefined,expectedResident?:number,uniform?:ReadonlyMap<number,readonly[number,number,number,number]>,surfaces?:ReadonlyMap<number,SecondaryUniformInterface>):SecondaryMediumBounds{
   let complete=true,boundaryComplete=true,transmittingResident=0,thin=0,solid=0,pending=0,uncertified=0,candidateCount=0;
   const boxes:SecondaryOpticalBox[]=[],boundary:SecondaryOpticalBox[]=[],uniformSolids:SecondaryUniformSolid[]=[],solidSources:SecondarySolidSource[]=[];
   if(!Number.isSafeInteger(count)||count<0||records.byteLength<count*STRIDE){complete=false;boundaryComplete=false;count=0;}
@@ -82,7 +85,7 @@ export function collectSecondaryMediumBounds(records:DataView,count:number,slots
       const optics=uniform?.get(slot);
       if(optics&&(flags&F.VirtualGeometry)!==0&&(flags&F.AlphaTested)===0)uniformSolids.push(Object.freeze({
         boxIndex,ordinal:i,material:slot,product:records.getUint32(o+O.product_table_slot,true),
-        generation:records.getUint32(o+O.geometry_generation,true),reference:records.getUint32(o+O.geometry_record_index,true),optics,
+        generation:records.getUint32(o+O.geometry_generation,true),reference:records.getUint32(o+O.geometry_record_index,true),optics,surface:surfaces?.get(slot),
         affine:solidAffine,mirror:(flags&F.MirrorHandedness)!==0}));
     }
   }
@@ -96,5 +99,5 @@ export function currentSecondaryMediumBounds(runtime:GpuRenderWorldRuntime,scene
   if(![...slots.values()].some(k=>k!=="none")&&runtime.transparentInstanceCount===0&&runtime.refractiveInstanceCount===0)
     return {complete:true,boxes:[],boundary:{complete:true,boxes:[],candidateCount:0},source:{rows:0,transmittingResident:0,thin:0,solid:0,pending:0,uncertified:0}};
   const domain=scene.domain(runtime.instanceHandle),records=scene.geometryTraversalRecords(runtime.instanceHandle);
-  return collectSecondaryMediumBounds(records,domain.count,slots,geometry=>runtime.virtualGeometry?.certifiedRenderBounds?.(geometry),runtime.refractiveInstanceCount,runtime.nativeMaterials?.secondaryUniformMediumSlots??undefined);
+  return collectSecondaryMediumBounds(records,domain.count,slots,geometry=>runtime.virtualGeometry?.certifiedRenderBounds?.(geometry),runtime.refractiveInstanceCount,runtime.nativeMaterials?.secondaryUniformMediumSlots??undefined,runtime.nativeMaterials?.secondaryUniformInterfaceSlots??undefined);
 }

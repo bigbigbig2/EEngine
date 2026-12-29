@@ -116,7 +116,7 @@ fn sec_direction(s:GiSecondaryMaterial,g:SurfaceGeometry,seed:u32)->SecDirection
  * second visibility tracer. Every source, including unshadowed, has real
  * estimator support at the actual secondary hit. */
 export function giForwardSecondaryDirectWgsl(physical=false,clouds=false,continuation=false,generic=false,extended=false,dielectric=false,medium=false,eventClass:SecondaryEventClass="all",compactHits=false,compactMaterials=false):string{
- const ordinary=eventClass==="ordinary",typed=eventClass!=="all",complexDielectric=dielectric&&!ordinary,complexExtended=extended&&!ordinary,volumePossible=medium&&!ordinary;
+ const ordinary=eventClass==="ordinary",solid=eventClass==="solid",typed=eventClass!=="all",complexDielectric=dielectric&&!ordinary,complexExtended=extended&&!ordinary&&!solid,volumePossible=medium&&!ordinary&&!solid;
  if(typed&&!generic)throw new Error("Typed secondary source requires the actual shared executor");
  return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
@@ -170,7 +170,7 @@ fn sec_direct_pending(i:u32,why:u32){
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id:vec3u){
  ${typed?`let job=id.x;if job>=activeCount.w||job>=wave.y||wave.y>arrayLength(&eventLanes){return;}
- let entry=eventLanes[${ordinary?"job":"wave.y-1u-job"}];let i=entry.x;let index=entry.y;if i>=wave.y||i>=arrayLength(&localResults){return;}`:`let i=id.x;if i>=arrayLength(&localResults){return;}
+ let entry=eventLanes[${ordinary||solid?"job":"wave.y-1u-job"}];let i=entry.x;let index=entry.y;if i>=wave.y||i>=arrayLength(&localResults){return;}`:`let i=id.x;if i>=arrayLength(&localResults){return;}
  ${continuation?`if i>=activeCount.w||i>=arrayLength(&activeMap){return;}let index=activeMap[i];`:`${generic?"if i>=genericCount.w{return;}":""}let index=i;`}`}
  if index>=wave.y${generic?"":"||wave.x+index>=fgi_count()"}||index>=fgi_path_capacity(){return;}
  ${generic&&!medium?"if (wave.w&64u)!=0u{return;}":""}
@@ -182,6 +182,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  ${medium?"if !volume&&((fgi_sky_source(index).z!=1.0&&fgi_sky_source(index).z!=2.0)){sec_direct_pending(i,1u);return;}":""}
  if !volume&&!sec_supported(hit,s,ray,${complexExtended?"true":"false"},${complexDielectric?"true":"false"}){sec_direct_pending(i,2u);return;}
  let kind=bitcast<u32>(s.glossy.w);
+ ${solid?"if kind!=6u&&kind!=7u{sec_direct_pending(i,2u);return;}":""}
  let localCount=${medium?"select(grid.counts.x,0u,volume&&(nee_fog.control_and_counts.x&FOG_FLAG_LOCAL_LIGHTS_BIT)==0u)":"grid.counts.x"};if localCount>arrayLength(&lights){sec_direct_pending(i,4u);return;}
  let p=${volumePossible?"select(ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x,fgi_event_position(i).xyz,volume)":"ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x"};
  let g=SurfaceGeometry(s.normal.xyz,hit.attributes.geometric.xyz,p,-ray.directionFar.xyz);
@@ -226,7 +227,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  if !any(q.rgb>vec3f(0.0)){localResults[i]=vec4f(0.0,0.0,0.0,1.0);return;}
  if !fgi_finite_normal(q.direction){sec_direct_pending(i,9u);return;}
  var response=vec3f(0);
- if !volume&&kind<=2u{response=sec_weight(sec_mat(s),g,q.direction);}
+ ${!solid?"if !volume&&kind<=2u{response=sec_weight(sec_mat(s),g,q.direction);}":""}
  ${volumePossible?`if volume{
    let event=secondary_gas_event(fgi_load_path(index,i));let actualCos=dot(fgi_event_direction(i).xyz,q.direction);
    var phase=fog_sparse_phase_weight(event,actualCos,nee_fog,&nee_volumes,nee_wind,nee_gust,nee_gust_sampler);
@@ -240,10 +241,18 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  }`:""}
  ${complexDielectric?`if !volume&&(kind==6u||kind==7u){
    if ${compactMaterials?"!gi_compact_material_extension_valid(i)":"wave.y+i>=arrayLength(&exactMaterials)"}{sec_direct_pending(i,23u);return;}
-   let tail=${compactMaterials?"gi_compact_material_extension_load(i)":"exactMaterials[wave.y+i]"};let thin=tail.normal.z==1.0;
+   let tail=${compactMaterials?"gi_compact_material_extension_load(i)":"exactMaterials[wave.y+i]"};let thin=${solid?"false":"tail.normal.z==1.0"};
    let volumeId=gi_medium_resolve_identity(hit,&medium_bounds,wave.z);
    let event=gi_medium_interface(sourceMedium,hit,tail,wave.z,thin,volumeId);if !event.valid{sec_direct_pending(i,11u);return;}
-   let eval=dielectric_eval(s,tail,g,q.direction,event.etaI,event.etaT,event.entering,thin);if !eval.valid{sec_direct_pending(i,12u);return;}
+   ${solid?`// The actual signed side of this certified shell is inside.
+   // Strict straight visibility treats the next solid interface as a
+   // blocker; true multi-interface transmission remains a continuation.
+   let gl=dot(g.geometric_normal,q.direction);
+   let inside=(gl<0.0&&event.entering)||(gl>0.0&&!event.entering);
+   let flags=${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.CastsShadow|GPU_INSTANCE_FLAGS.ReceivesShadow}u;
+   if inside&&shadowed&&(wave.w&32u)!=0u&&(hit.identity.w&flags)==flags&&
+      gi_medium_shell_exterior(hit,volumeId,p+q.direction*q.distance,celestial,&medium_bounds,wave.z){localResults[i]=vec4f(0.0,0.0,0.0,1.0);return;}`:""}
+   let eval=${solid?"dielectric_base_eval":"dielectric_eval"}(s,tail,g,q.direction,event.etaI,event.etaT,event.entering,thin);if !eval.valid{sec_direct_pending(i,12u);return;}
    response=eval.value;
    if dot(g.geometric_normal,q.direction)<0.0&&!thin{if s.emission.w!=1.0||!gi_medium_transition(&sourceMedium,hit,tail,event,true,wave.z,volumeId){sec_direct_pending(i,13u);return;}}
  }`:""}
@@ -293,12 +302,11 @@ fn main(@builtin(global_invocation_id) id:vec3u){
 
 /** Compact only actual supported first hits whose sampled outgoing direction
  * has physical support. A zero returned lobe is a true result, not a ray. */
-export function giForwardSecondarySeedWgsl(continuation=false,generic=false,extended=false,dielectric=false,medium=false,connection=false,eventClass:SecondaryEventClass="all",compactHits=false,compactMaterials=false,activeCacheBank=true,residualPredictor=false,physicalChart=false,fieldDiffuseResidual=false):string{
- const ordinary=eventClass==="ordinary",typed=eventClass!=="all",complexDielectric=dielectric&&!ordinary,complexExtended=extended&&!ordinary,volumePossible=medium&&!ordinary;
- if(typed&&(!generic||connection))throw new Error("Typed secondary seed requires ordinary shared transport");
- if(residualPredictor&&(!continuation||!ordinary||!generic||activeCacheBank||physicalChart))throw new Error("Residual predictor is only an ordinary continuation guide");
- if(physicalChart&&(!ordinary||!generic||activeCacheBank||residualPredictor))throw new Error("Physical chart is the only ordinary reconstructed outgoing product");
- if(fieldDiffuseResidual&&(!generic||activeCacheBank||residualPredictor||physicalChart))throw new Error("Current independent diffuse owns the same private residual slot");
+export function giForwardSecondarySeedWgsl(continuation=false,generic=false,extended=false,dielectric=false,medium=false,retiredConnection=false,eventClass:SecondaryEventClass="all",compactHits=false,compactMaterials=false,fieldDiffuseResidual=false):string{
+ const ordinary=eventClass==="ordinary",solid=eventClass==="solid",typed=eventClass!=="all",complexDielectric=dielectric&&!ordinary,complexExtended=extended&&!ordinary&&!solid,volumePossible=medium&&!ordinary&&!solid;
+ if(retiredConnection)throw new Error("Historical reciprocal optical candidate retired");
+ if(typed&&!generic)throw new Error("Typed secondary seed requires ordinary shared transport");
+ if(fieldDiffuseResidual&&!generic)throw new Error("Current independent diffuse owns the same private residual slot");
  const storePath=(state:string,local:string,throughput:string,position:string)=>`fgi_store_common(index,${state},${local},${throughput},${position});${complexDielectric?"fgi_store_medium(index,nextMedium);":""}${medium?"fgi_set_sky_source(index,skySource);":""}`;
  return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
@@ -323,9 +331,6 @@ ${typed?`@group(0) @binding(11) var<storage,read> eventLanes:array<vec2u>;
 @group(0) @binding(12) var<uniform> activeCount:vec4u;`:""}
 ${complexDielectric&&!continuation?`@group(0) @binding(13) var<storage,read> primaryOrigins:array<vec4f>;`:""}
 ${complexDielectric?`@group(0) @binding(14) var<storage,read> medium_bounds:array<vec4f>;`:""}
-${generic&&activeCacheBank?"@group(0) @binding(15) var<storage,read> cacheContribution:array<vec4f>;":""}
-${residualPredictor?"@group(0) @binding(15) var<storage,read> residualPrediction:array<vec4f>;":""}
-${physicalChart?"@group(0) @binding(15) var<storage,read> chartContribution:array<vec4f>;":""}
 ${fieldDiffuseResidual?`@group(0) @binding(15) var<storage,read> fieldDiffuseResidualArena:array<u32>;
 ${giFieldDiffuseResidualWgsl("fieldDiffuseResidualArena",false)}`:""}
 ${generic?GI_SECONDARY_NUMERIC_WGSL+GI_OPTICAL_SAMPLE_WGSL:GI_FORWARD_ARENA_WGSL+FGI_SAMPLING_WGSL}
@@ -335,23 +340,26 @@ ${complexExtended?GI_SECONDARY_EXTENDED_BRDF_WGSL:""}
 ${complexDielectric?GI_DIELECTRIC_TRANSPORT_WGSL:""}
 ${generic?"":FGI_RECEIVER_RESPONSE_WGSL}
 ${volumePossible?secondaryMediumTransmittanceWgsl(1):""}
-${ordinary?`struct FgiOrdinaryPath {state:vec4u,local:vec4f,throughput:vec4f,position:vec4f${medium?",skySource:vec4f":""}}`:""}
+${ordinary||solid?`struct FgiOrdinaryPath {state:vec4u,local:vec4f,throughput:vec4f,position:vec4f${solid?",medium:GiPathMedium":""}${medium?",skySource:vec4f":""}}`:""}
 // Capture-only actual seed rejection. Real consumers accept status2
 // exclusively; do not alter any physical output or ordinary pending RGB.
 ${generic?`fn sec_seed_pending(index:u32,why:u32){
- if (wave.w&0x80000000u)!=0u&&index<arrayLength(&outgoing)&&outgoing[index].w!=2.0&&outgoing[index].w!=3.0{
-   outgoing[index]=vec4f(f32(why),0.0,0.0,0.0);
+ if index<fgi_path_capacity()&&index<arrayLength(&outgoing)&&outgoing[index].w!=2.0&&outgoing[index].w!=3.0{
+   // No current continuation was enqueued. Do not let the previous
+   // active path state masquerade as a real queue survivor.
+   fgi_set_pending(index,why);
+   if (wave.w&0x80000000u)!=0u{outgoing[index]=vec4f(f32(why),0.0,0.0,0.0);}
  }
 }`:`fn sec_seed_pending(index:u32,why:u32){}`}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id:vec3u){
  ${typed?`let job=id.x;if job>=activeCount.w||job>=wave.y||wave.y>arrayLength(&eventLanes){return;}
- let entry=eventLanes[${ordinary?"job":"wave.y-1u-job"}];let i=entry.x;let index=entry.y;if i>=wave.y{return;}`:`let i=id.x;
+ let entry=eventLanes[${ordinary||solid?"job":"wave.y-1u-job"}];let i=entry.x;let index=entry.y;if i>=wave.y{return;}`:`let i=id.x;
  ${continuation?`if i>=activeCount.w||i>=arrayLength(&activeMap){return;}let index=activeMap[i];`:`${generic?"if i>=genericCount.w{return;}":""}let index=i;`}`}
  ${generic?"":"let recordIndex=wave.x+index;"}
  if index>=wave.y${generic?"":"||recordIndex>=fgi_count()"}||index>=fgi_path_capacity(){return;}
  ${generic&&!medium?"if (wave.w&64u)!=0u{sec_seed_pending(index,1u);return;}":""}
- ${ordinary?`let prior=FgiOrdinaryPath(fgi_state(index),fgi_local(index),fgi_throughput(index),fgi_position(index)${medium?",fgi_sky_source(index)":""});`:"let prior=fgi_load_path(index,i);"}
+ ${ordinary||solid?`let prior=FgiOrdinaryPath(fgi_state(index),fgi_local(index),fgi_throughput(index),fgi_position(index)${solid?",fgi_load_medium(index)":""}${medium?",fgi_sky_source(index)":""});`:"let prior=fgi_load_path(index,i);"}
  if prior.state.x==2u{return;}
  ${continuation?"if prior.state.x!=1u{sec_seed_pending(index,3u);return;}":""}
  ${complexDielectric?`var nextMedium=prior.medium;if !gi_medium_valid(nextMedium,wave.z){sec_seed_pending(index,8u);return;}`:""}
@@ -360,6 +368,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let ray=primaryRays[i];let hit=${compactHits?"gi_compact_hit_load(i,gi_compact_hit_capacity(),ray)":"primaryHits[i]"};var s:GiSecondaryMaterial;if !volume{s=${compactMaterials?"gi_compact_material_load(i)":"exactMaterials[i]"};}
  if !volume&&!sec_supported(hit,s,ray,${complexExtended?"true":"false"},${complexDielectric?"true":"false"}){sec_seed_pending(index,4u);return;}
  let kind=bitcast<u32>(s.glossy.w);
+ ${solid?"if kind!=6u&&kind!=7u{sec_seed_pending(index,4u);return;}":""}
  // Actual delta branch follows its real sampled direction; analytic emitter overlap is separately qualified at the next segment.
  var direct=vec3f(0.0);
  if (wave.w&18u)!=0u{
@@ -371,40 +380,20 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let seed=fgi_hash(hit.identity.y^fgi_hash(hit.geometry.z)^fgi_hash(bitcast<u32>(point.x))^fgi_hash(bitcast<u32>(point.y))^fgi_hash(bitcast<u32>(point.z))^fgi_hash(${generic?"wave.x":"fgi_word(6u)"})^0x8b37fb95u${continuation?"^fgi_hash(prior.state.w+prior.state.z*0x9e3779b9u)":""});
  var next=SecDirection(vec3f(0,0,1),vec3f(0),true,false,0.0);
  var estimated=${generic&&continuation?"prior.local.w==2.0":"false"};
- ${generic?`var knownIndirect=vec3f(0.0);var sampled=s;
+ ${generic?`var knownIndirect=vec3f(0.0);var sampled=s;var fullIndirectPaid=false;
  ${fieldDiffuseResidual?`if !volume&&kind<=2u{
    let residual=gi_diffuse_residual_read(i);
    if residual.w==3.0{sec_seed_pending(index,20u);return;}
-   if (residual.w==1.0||residual.w==2.0)&&fgi_rgb_valid(residual.xyz){
+   if (residual.w==1.0||residual.w==2.0||residual.w==4.0)&&fgi_rgb_valid(residual.xyz){
      // Forward-only singular contribution is independent of backwards
      // support. Remove ordinary diffuse only when its real field was paid.
-     knownIndirect=residual.xyz;estimated=true;
+     knownIndirect=residual.xyz;estimated=true;fullIndirectPaid=residual.w==4.0;
      if residual.w==1.0{sampled.diffuse=vec4f(0.0,0.0,0.0,s.diffuse.w);}
    }
  }`:""}
- ${physicalChart?`if !volume&&i<arrayLength(&chartContribution){
-   let c=chartContribution[i];
-   if (c.w==1.0||c.w==2.0)&&kind<=2u&&fgi_rgb_valid(c.rgb){
-     // Current true incident chart evaluates the actual receiver's diffuse
-     // (and only qualified broad glossy) integral. This typed reconstruction
-     // replaces precisely those lobes, not direct light or missing physics.
-     knownIndirect=c.rgb;estimated=true;
-     sampled.diffuse=vec4f(0.0,0.0,0.0,s.diffuse.w);
-     if c.w==2.0{sampled.specular=vec4f(0.0);}
-   }
- }`:""}
- ${activeCacheBank?`if !volume&&i<arrayLength(&cacheContribution){
-   let c=cacheContribution[i];
-   if (c.w==1.0||c.w==2.0)&&kind<=2u&&(kind!=0u||(s.diffuse.w>=0.0&&s.diffuse.w<=1.0e-4))&&s.emission.w==1.0&&all(s.normal.xyz==hit.attributes.geometric.xyz)&&dot(s.normal.xyz,-ray.directionFar.xyz)>0.0&&fgi_rgb_valid(c.rgb){
-     knownIndirect=c.rgb;estimated=estimated||c.w==2.0;
-     // The paid current indirect Lambert integral replaces just that lobe.
-     // The actual NEE response above remains all lobes; only independent
-     // remaining glossy scattering is sampled with its own true PDF.
-     sampled.diffuse=vec4f(0.0,0.0,0.0,s.diffuse.w);
-   }
- }`:""}`:""}
+ `:""}
  ${generic&&!continuation&&complexDielectric?"var guideType=0u;var guidePdf=0.0;var guideN=vec3f(0.0);var guidePlane=false;":""}
- if !volume&&kind<=2u{next=sec_direction(${generic?"sampled":"s"},geom,seed);}
+ ${!solid?`if !volume&&kind<=2u${generic?"&&!fullIndirectPaid":""}{next=sec_direction(${generic?"sampled":"s"},geom,seed);}`:""}
  ${volumePossible?`if volume{var eventSeed=seed^0x71b53f2du;let phase=fog_sparse_phase(secondary_gas_event(prior),prior.eventDirection.xyz,nee_fog,&nee_volumes,nee_wind,nee_gust,nee_gust_sampler,&eventSeed);next=SecDirection(phase.direction,phase.weight,phase.valid,false,0.0);}`:""}
  var interval=vec3f(1.0);
  ${dielectric?`// Even the isolated ordinary event retains exact surface spawn when the
@@ -424,39 +413,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  }`:""}
  ${complexDielectric?`if !volume&&(kind==6u||kind==7u){
    if ${compactMaterials?"!gi_compact_material_extension_valid(i)":"wave.y+i>=arrayLength(&exactMaterials)"}{sec_seed_pending(index,11u);return;}let tail=${compactMaterials?"gi_compact_material_extension_load(i)":"exactMaterials[wave.y+i]"};
-   let thin=tail.normal.z==1.0;if !thin&&s.emission.w!=1.0{sec_seed_pending(index,5u);return;}exactSolidSpawn=exactSolidSpawn||!thin;
+   let thin=${solid?"false":"tail.normal.z==1.0"};if !thin&&s.emission.w!=1.0{sec_seed_pending(index,5u);return;}exactSolidSpawn=exactSolidSpawn||!thin;
    let volumeId=gi_medium_resolve_identity(hit,&medium_bounds,wave.z);
    let event=gi_medium_interface(nextMedium,hit,tail,wave.z,thin,volumeId);if !event.valid{sec_seed_pending(index,12u);return;}
-   ${connection&&generic&&!continuation&&!medium?`if (wave.w&GI_OPTICAL_CONNECTION_WAVE_BIT)!=0u&&arrayLength(&outgoing)>=GI_OPTICAL_CONNECTION_BANKS*wave.y&&nextMedium.header.x==0u&&kind==6u&&s.normal.w>0.0&&s.emission.w==1.0{
-     let packed=bitcast<u32>(hit.uvUnknown.w);let at=hit.work.z+${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+(packed>>7u)*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
-     if hit.identity.y<0x0fffffffu&&at<0x08000000u&&at>=hit.work.z{
-       let flags=GI_CONNECTION_PRIMARY_VALID|select(0u,GI_CONNECTION_THIN,thin)|select(0u,GI_CONNECTION_ENTERING,event.entering);
-       outgoing[gi_optical_sample_index(6u,wave.y,index)]=vec4f(geom.view_direction,event.etaI);
-       outgoing[gi_optical_sample_index(7u,wave.y,index)]=vec4f(geom.geometric_normal,event.etaT);
-       outgoing[gi_optical_sample_index(8u,wave.y,index)]=bitcast<vec4f>(vec4u(hit.identity.y,at,packed,flags));
-       outgoing[gi_optical_sample_index(9u,wave.y,index)]=s.diffuse;
-       outgoing[gi_optical_sample_index(10u,wave.y,index)]=s.specular;
-       outgoing[gi_optical_sample_index(11u,wave.y,index)]=s.normal;
-       outgoing[gi_optical_sample_index(12u,wave.y,index)]=s.glossy;
-       outgoing[gi_optical_sample_index(13u,wave.y,index)]=s.emission;
-       outgoing[gi_optical_sample_index(14u,wave.y,index)]=s.energy;
-       outgoing[gi_optical_sample_index(15u,wave.y,index)]=tail.diffuse;
-       outgoing[gi_optical_sample_index(16u,wave.y,index)]=tail.specular;
-       outgoing[gi_optical_sample_index(17u,wave.y,index)]=tail.normal;
-       outgoing[gi_optical_sample_index(18u,wave.y,index)]=tail.glossy;
-       outgoing[gi_optical_sample_index(19u,wave.y,index)]=tail.emission;
-       outgoing[gi_optical_sample_index(20u,wave.y,index)]=tail.energy;
-       outgoing[gi_optical_sample_index(21u,wave.y,index)]=vec4f(point,bitcast<f32>(ray.rules.z));
-     }
-   }`:""}
-   let q=dielectric_sample(s,tail,geom,event.etaI,event.etaT,seed,event.entering,thin);
+   let q=${solid?"dielectric_base_sample":"dielectric_sample"}(s,tail,geom,event.etaI,event.etaT,seed,event.entering,thin);
    if !q.valid{sec_seed_pending(index,13u);return;}
    if q.changesMedium&&!gi_medium_transition(&nextMedium,hit,tail,event,true,wave.z,volumeId){sec_seed_pending(index,14u);return;}
-   ${generic&&continuation?`if (wave.w&GI_OPTICAL_ADAPTIVE_WAVE_BIT)!=0u&&arrayLength(&outgoing)>=GI_OPTICAL_ADAPTIVE_BANKS*wave.y&&prior.state.z==1u&&q.transmitted&&!q.delta&&q.changesMedium&&prior.medium.header.x==1u&&nextMedium.header.x==0u&&outgoing[gi_optical_sample_index(1u,wave.y,index)].w==f32(GI_OPTICAL_TRANSMIT_CONTINUOUS){
-     // One actual closed solid crossing, no intervening surface or gas event.
-     // A later genuine finite exterior surface converts this private marker.
-     outgoing[gi_optical_sample_index(8u,wave.y,index)]=vec4f(0.0,0.0,0.0,-1.0);
-   }`:""}
    next=SecDirection(q.direction,q.weight,q.valid,q.delta,select(0.5*s.normal.w*s.normal.w,0.0,q.delta));
    ${generic&&!continuation?`guideType=select(select(GI_OPTICAL_REFLECT_CONTINUOUS,GI_OPTICAL_TRANSMIT_CONTINUOUS,q.transmitted),select(GI_OPTICAL_REFLECT_DELTA,GI_OPTICAL_TRANSMIT_DELTA,q.transmitted),q.delta);
    guidePdf=q.pdf;guideN=dielectric_align_normal(geom.shading_normal,geom.geometric_normal,geom.view_direction);
@@ -477,13 +439,6 @@ fn main(@builtin(global_invocation_id) id:vec3u){
    throughput=next.weight;skySource.x=nee_fog.lightning_flash_and_sky.w;skySource.y=1.0;skySource.z=0.0;
  }`:""}
  if !next.valid{sec_seed_pending(index,16u);return;}if !fgi_rgb_valid(local){sec_seed_pending(index,21u);return;}
- ${generic&&continuation?`if (wave.w&GI_OPTICAL_ADAPTIVE_WAVE_BIT)!=0u&&arrayLength(&outgoing)>=GI_OPTICAL_ADAPTIVE_BANKS*wave.y&&prior.state.z==2u&&!volume&&kind<=2u&&outgoing[gi_optical_sample_index(8u,wave.y,index)].w== -1.0{
-   // Genuine current diffuse/ordinary exterior surface, even if its later
-   // indirect estimator uses roulette. This is not a fabricated terminal.
-   outgoing[gi_optical_sample_index(6u,wave.y,index)]=vec4f(point,1.0);
-   outgoing[gi_optical_sample_index(7u,wave.y,index)]=bitcast<vec4f>(vec4u(hit.identity.y,hit.geometry.xyz));
-   outgoing[gi_optical_sample_index(8u,wave.y,index)]=vec4f(hit.attributes.geometric.xyz,1.0);
- }`:""}
  ${medium&&!continuation?"local=prior.local.rgb+prior.throughput.rgb*local;throughput=prior.throughput.rgb*throughput;if !fgi_rgb_valid(local)||!fgi_rgb_valid(throughput){sec_seed_pending(index,17u);return;}":""}
  ${generic&&!continuation&&complexDielectric?`if (wave.w&GI_OPTICAL_SAMPLE_WAVE_BIT)!=0u&&guideType!=0u&&guidePdf>0.0&&arrayLength(&outgoing)>=GI_OPTICAL_SAMPLE_BANKS*wave.y{
    outgoing[gi_optical_sample_index(1u,wave.y,index)]=vec4f(point,f32(guideType));
@@ -512,36 +467,13 @@ fn main(@builtin(global_invocation_id) id:vec3u){
        : `survival=clamp(localWeight*etaImportance,0.1,rrCap);`
    }
    let roulette=fgi_rand(seed^0xf34789bdu);
-   ${residualPredictor?`
-   // Independent source-chart guide C estimates the complete remaining
-   // indirect mean, never replaces a real source or physical continuation.
-   // E[C+B(Y-C)/q]=E[Y] for any C independent of the roulette coin.
-   // The published residual ratio is empirical, not a physical bound.
-   // Keep the signed survivor correction inside actual accrued RGB (no
-   // energy clipping), and keep original probabilities on invalid guides.
-   if !next.delta&&i<arrayLength(&residualPrediction){
-     let guide=residualPrediction[i];let c=prior.throughput.rgb*interval*guide.rgb;
-     if guide.w>0.0&&guide.w<1.0&&fgi_rgb_valid(c)&&any(c>vec3f(0.0)){
-       let r=guide.w*guide.w;
-       let qTarget=survival*r/(1.0-survival+survival*r);
-       let positiveMin=c/max(c+local,vec3f(1.0e-20));
-       let q=max(qTarget,max(positiveMin.r,max(positiveMin.g,positiveMin.b)));
-       if q>0.0&&q<survival{
-         let correction=c*((1.0-q)/q);
-         if all(correction<=local)&&fgi_rgb_valid(local-correction)&&fgi_rgb_valid(local+c)&&fgi_rgb_valid(throughput/q){
-           local=select(local-correction,local+c,roulette>=q);survival=q;
-         }
-       }
-     }
-   }
-   `:""}
    // Actual emitting diffuse source provides only a control variate for the
    // independent RR coin, not a substituted incoming radiance/cache.
    // E[(1-B)A - B*(1-q)/q*A] = 0 for B~q. Therefore heterogeneous
    // future light remains sampled with its complete physical T/q weight.
    // Bound the signed survivor correction by actual accumulated known RGB;
    // this preserves nonnegative final radiance without clipping an estimator.
-   ${generic?`if !volume&&kind<=2u&&s.diffuse.w<=1.0e-4&&all(s.specular==vec4f(0.0))&&any(s.emission.rgb>vec3f(0.0)){
+   ${generic&&!solid?`if !volume&&kind<=2u&&s.diffuse.w<=1.0e-4&&all(s.specular==vec4f(0.0))&&any(s.emission.rgb>vec3f(0.0)){
      let denominator=vec3f(1.0)-s.diffuse.rgb;
      let predictor=select(vec3f(0.0),s.emission.rgb/max(denominator,vec3f(1.0e-20)),denominator>vec3f(0.0));
      let weighted=throughput*predictor;
@@ -572,7 +504,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  `:""}`}
  if !any(throughput>vec3f(0.0)){
    ${generic?`if index<arrayLength(&outgoing){outgoing[index]=vec4f(local,select(2.0,3.0,estimated));
-     ${storePath(`vec4u(2u,select(0xffffffffu,0xfffffffeu,rouletteTerminated),${continuation?"prior.state.z+1u":"1u"},seed)`,"vec4f(local,select(1.0,2.0,estimated))","vec4f(0.0,0.0,0.0,1.0)","vec4f(point,survival)")}
+     ${storePath(`vec4u(2u,select(select(0xffffffffu,0xfffffffeu,rouletteTerminated),prior.state.y,fullIndirectPaid&&(wave.w&16384u)!=0u&&(prior.state.y&0xff000000u)==0xfe000000u),${continuation?"prior.state.z+1u":"1u"},seed)`,"vec4f(local,select(1.0,2.0,estimated))","vec4f(0.0,0.0,0.0,1.0)","vec4f(point,survival)")}
    }`:`
    let p=fgi_record_word(recordIndex);let q=fgi_receiver_response(p,fgi_sample(p),local);
    if q.valid{
@@ -606,7 +538,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let slot=atomicAdd(&nextArgs[3],1u);if slot>=arrayLength(&nextRays)||slot>=arrayLength(&pathMap){sec_seed_pending(index,20u);return;}
  nextRays[slot]=spawn;
  pathMap[slot]=index;
- ${storePath(`vec4u(1u,slot,${continuation?"prior.state.z+1u":"1u"},seed)`,"vec4f(local,select(1.0,2.0,estimated))","vec4f(throughput,select(1.0,2.0,next.delta))","vec4f(point,next.cone)")}
+ ${storePath(`vec4u(1u,slot,${continuation?"prior.state.z+1u":"1u"},seed)`,"vec4f(local,select(1.0,2.0,estimated))","vec4f(throughput,select(1.0,2.0,next.delta))","vec4f(point,select(0.0,next.cone,!volume&&kind==0u))")}
  atomicMax(&nextArgs[0],(slot+32u)/32u);atomicMax(&nextArgs[4],(slot+64u)/64u);atomicMax(&nextArgs[7],slot+1u);if arrayLength(&nextArgs)>8u{atomicMax(&nextArgs[8],1u);}
 }
 `;}

@@ -1,12 +1,10 @@
-import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
-import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
-import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
-import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
-import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import { resolveTextureView } from "../../RenderTargetViews.js";
-import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
-
+// Test-only frozen FSR3 reference. Original engine/src/render/passes/fsr3/Fsr3ShadingChangePyramidPass.ts at 4c1a4d180; SHA256 226d2e1da29c07ef8611e011c4ab4f84bfd6d7a192d8bd016278d814daaf970a.
+// This file is not a production renderer module.
+import { beginNativeComputePass } from "../../../../.test-dist/devtools/NativeScopes.js";
+import { PreparedComputePipeline } from "../../../../.test-dist/gpu/PreparedPipeline.js";
+import { GpuBindGroupCache } from "../../../../.test-dist/gpu/GpuBindGroupResourceCache.js";
+import { resolveTextureView } from "../../../../.test-dist/render/RenderTargetViews.js";
+import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.mjs";
 // SDK 1.1.4 ffx_fsr3upscaler_shading_change_pyramid.h. The SPD 2x2
 // reductions are sequenced as mip dispatches on the same encoder. Float32
 // intermediate values and each RG16 store match the source callbacks.
@@ -113,7 +111,6 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) lane:
   textureStore(spd_mip0, dst, vec4f(value.xy, 0.0, 0.0));
 }
 `;
-
 export const FSR3_SHADING_PYRAMID_REDUCE_WGSL = /* wgsl */ `
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var scratch: texture_storage_2d<rgba32float, write>;
@@ -132,21 +129,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   textureStore(spd_mip, dst, vec4f(value.xy, 0.0, 0.0));
 }
 `;
-
-interface PipelinePair {
-  readonly layout: GPUBindGroupLayout;
-  readonly pipeline: PreparedComputePipeline;
-}
-
-export const FSR3_SHADING_PYRAMID_FUSED_WGSL =
-  FSR3_SHADING_PYRAMID_SOURCE_WGSL.slice(
-    0,
-    FSR3_SHADING_PYRAMID_SOURCE_WGSL.indexOf("var<workgroup> source_values")
-  ).replace(
-    "scratch_mip0: texture_storage_2d<rgba32float, write>",
-    "spd_mip1: texture_storage_2d<rg16float, write>"
-  ) +
-  /* wgsl */ `
+export const FSR3_SHADING_PYRAMID_FUSED_WGSL = FSR3_SHADING_PYRAMID_SOURCE_WGSL.slice(0, FSR3_SHADING_PYRAMID_SOURCE_WGSL.indexOf("var<workgroup> source_values")).replace("scratch_mip0: texture_storage_2d<rgba32float, write>", "spd_mip1: texture_storage_2d<rg16float, write>") +
+    /* wgsl */ `
 @group(0) @binding(7) var spd_mip2: texture_storage_2d<rg16float, write>;
 var<workgroup> source_values: array<vec4f, 256>;
 var<workgroup> reduced_values: array<vec4f, 64>;
@@ -205,149 +189,103 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
   }
 }
 `;
-
 export class Fsr3ShadingChangePyramidPass {
-  async preparePipelines(): Promise<void> {
-    await this.source.pipeline.prepare();
-  }
-
-  private readonly bindGroups = new GpuBindGroupCache();
-  private readonly source: PipelinePair;
-
-  constructor(private readonly device: GPUDevice) {
-    if (
-      device.limits.maxComputeInvocationsPerWorkgroup < 256 ||
-      device.limits.maxComputeWorkgroupSizeX < 16 ||
-      device.limits.maxComputeWorkgroupSizeY < 16 ||
-      device.limits.maxComputeWorkgroupStorageSize < 5120
-    )
-      throw new RangeError("FSR3 shading source requires its complete 16x16/5120-byte profile");
-    const texture = (binding: number): GPUBindGroupLayoutEntry => ({
-      binding,
-      visibility: GPUShaderStage.COMPUTE,
-      texture: { sampleType: "unfilterable-float" }
-    });
-    const storage = (binding: number, format: GPUTextureFormat): GPUBindGroupLayoutEntry => ({
-      binding,
-      visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format }
-    });
-    const make = (label: string, code: string, entries: GPUBindGroupLayoutEntry[]): PipelinePair => {
-      const layout = device.createBindGroupLayout({ label, entries });
-      const module = device.createShaderModule({ label, code });
-      return {
-        layout,
-        pipeline: new PreparedComputePipeline(device, {
-          label,
-          layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-          compute: { module, entryPoint: "main" }
-        })
-      };
-    };
-    this.source = make("FSR3 Shading SPD source", FSR3_SHADING_PYRAMID_FUSED_WGSL, [
-      texture(0),
-      texture(1),
-      texture(2),
-      texture(3),
-      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      storage(5, "rg16float"),
-      storage(6, "rg16float"),
-      storage(7, "rg16float")
-    ]);
-  }
-
-  addToGraph(
-    graph: FrameGraph,
-    input: {
-      dilatedMotion: ResourceId;
-      currentLuma: ResourceId;
-      previousLuma: ResourceId;
-      exposure: ResourceId;
-      constants: ResourceId;
-      width: number;
-      height: number;
+    device;
+    async preparePipelines() {
+        await this.source.pipeline.prepare();
     }
-  ): readonly ResourceId[] {
-    if (input.width < 8 || input.height < 8)
-      throw new RangeError("FSR3 Shading SPD requires at least 8x8 render size");
-    let width = Math.ceil(input.width / 2);
-    let height = Math.ceil(input.height / 2);
-    const firstWidth = width;
-    const firstHeight = height;
-    const first = graph.add("FSR3/Shading SPD source", input, (data, resources, context) => {
-      this.dispatch(
-        this.source,
-        context.encoder as GPUCommandContext,
-        [
-          resolveTextureView(resources.get(data.dilatedMotion)),
-          resolveTextureView(resources.get(data.currentLuma)),
-          resolveTextureView(resources.get(data.previousLuma)),
-          resolveTextureView(resources.get(data.exposure)),
-          { buffer: resources.get(data.constants) as GPUBuffer },
-          resolveTextureView(resources.get(mip1)),
-          resolveTextureView(resources.get(mip0)),
-          resolveTextureView(resources.get(mip2))
-        ],
-        firstWidth,
-        firstHeight
-      );
-    });
-    const mip0 = this.createTexture(first, "FSR3/shading SPD mip0", width, height, "rg16float");
-    const mip1 = this.createTexture(
-      first,
-      "FSR3/shading SPD mip1",
-      Math.ceil(width / 2),
-      Math.ceil(height / 2),
-      "rg16float"
-    );
-    const mip2 = this.createTexture(
-      first,
-      "FSR3/shading SPD mip2",
-      Math.ceil(width / 4),
-      Math.ceil(height / 4),
-      "rg16float"
-    );
-    for (const resource of [
-      input.dilatedMotion,
-      input.currentLuma,
-      input.previousLuma,
-      input.exposure,
-      input.constants
-    ])
-      first.read(resource);
-    return [mip0, mip1, mip2];
-  }
-
-  private createTexture(
-    builder: ReturnType<FrameGraph["add"]>,
-    label: string,
-    width: number,
-    height: number,
-    format: GPUTextureFormat
-  ): ResourceId {
-    return builder.create(label, {
-      kind: "transient_texture",
-      width,
-      height,
-      format,
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-  }
-  private dispatch(
-    pair: PipelinePair,
-    command: GPUCommandContext,
-    resources: GPUBindingResource[],
-    width: number,
-    height: number
-  ): void {
-    const bind = this.bindGroups.create(this.device, {
-      layout: pair.layout,
-      entries: resources.map((resource, binding) => ({ binding, resource }))
-    });
-    const pass = beginNativeComputePass(command, 180, { label: "FSR3 Shading SPD" });
-    pass.setPipeline(pair.pipeline.requirePrepared());
-    pass.setBindGroup(0, bind);
-    pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-    pass.end();
-  }
+    bindGroups = new GpuBindGroupCache();
+    source;
+    constructor(device) {
+        this.device = device;
+        if (device.limits.maxComputeInvocationsPerWorkgroup < 256 ||
+            device.limits.maxComputeWorkgroupSizeX < 16 ||
+            device.limits.maxComputeWorkgroupSizeY < 16 ||
+            device.limits.maxComputeWorkgroupStorageSize < 5120)
+            throw new RangeError("FSR3 shading source requires its complete 16x16/5120-byte profile");
+        const texture = (binding) => ({
+            binding,
+            visibility: GPUShaderStage.COMPUTE,
+            texture: { sampleType: "unfilterable-float" }
+        });
+        const storage = (binding, format) => ({
+            binding,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: "write-only", format }
+        });
+        const make = (label, code, entries) => {
+            const layout = device.createBindGroupLayout({ label, entries });
+            const module = device.createShaderModule({ label, code });
+            return {
+                layout,
+                pipeline: new PreparedComputePipeline(device, {
+                    label,
+                    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+                    compute: { module, entryPoint: "main" }
+                })
+            };
+        };
+        this.source = make("FSR3 Shading SPD source", FSR3_SHADING_PYRAMID_FUSED_WGSL, [
+            texture(0),
+            texture(1),
+            texture(2),
+            texture(3),
+            { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            storage(5, "rg16float"),
+            storage(6, "rg16float"),
+            storage(7, "rg16float")
+        ]);
+    }
+    addToGraph(graph, input) {
+        if (input.width < 8 || input.height < 8)
+            throw new RangeError("FSR3 Shading SPD requires at least 8x8 render size");
+        let width = Math.ceil(input.width / 2);
+        let height = Math.ceil(input.height / 2);
+        const firstWidth = width;
+        const firstHeight = height;
+        const first = graph.add("FSR3/Shading SPD source", input, (data, resources, context) => {
+            this.dispatch(this.source, context.encoder, [
+                resolveTextureView(resources.get(data.dilatedMotion)),
+                resolveTextureView(resources.get(data.currentLuma)),
+                resolveTextureView(resources.get(data.previousLuma)),
+                resolveTextureView(resources.get(data.exposure)),
+                { buffer: resources.get(data.constants) },
+                resolveTextureView(resources.get(mip1)),
+                resolveTextureView(resources.get(mip0)),
+                resolveTextureView(resources.get(mip2))
+            ], firstWidth, firstHeight);
+        });
+        const mip0 = this.createTexture(first, "FSR3/shading SPD mip0", width, height, "rg16float");
+        const mip1 = this.createTexture(first, "FSR3/shading SPD mip1", Math.ceil(width / 2), Math.ceil(height / 2), "rg16float");
+        const mip2 = this.createTexture(first, "FSR3/shading SPD mip2", Math.ceil(width / 4), Math.ceil(height / 4), "rg16float");
+        for (const resource of [
+            input.dilatedMotion,
+            input.currentLuma,
+            input.previousLuma,
+            input.exposure,
+            input.constants
+        ])
+            first.read(resource);
+        return [mip0, mip1, mip2];
+    }
+    createTexture(builder, label, width, height, format) {
+        return builder.create(label, {
+            kind: "transient_texture",
+            width,
+            height,
+            format,
+            usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        });
+    }
+    dispatch(pair, command, resources, width, height) {
+        const bind = this.bindGroups.create(this.device, {
+            layout: pair.layout,
+            entries: resources.map((resource, binding) => ({ binding, resource }))
+        });
+        const pass = beginNativeComputePass(command, 180, { label: "FSR3 Shading SPD" });
+        pass.setPipeline(pair.pipeline.requirePrepared());
+        pass.setBindGroup(0, bind);
+        pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+        pass.end();
+    }
 }

@@ -91,7 +91,7 @@ export function expectedSecondaryPathWords(dielectric = false, medium = false) {
 
 /** Version3 private packed arena's per-PathID charged storage (header/table
  * are separate, as recorded by its current source receipt). */
-export function expectedPackedSecondaryPathWords(dielectric=false,medium=false,uniformStack=false){return 16+(dielectric?(uniformStack?8:36):0)+(medium?16:0);}
+export function expectedPackedSecondaryPathWords(dielectric=false,medium=false,uniformStack=false,mixedStack=false){return 16+(dielectric?(uniformStack?8:mixedStack?24:36):0)+(medium?16:0);}
 
 /**
  * Validates that a captured secondary census row conforms to the v2 schema
@@ -119,8 +119,8 @@ export function verifySecondaryCensusLayout(row) {
       `mediumCertHeaderVec4s mismatch: expected ${SECONDARY_CENSUS_SCHEMA.mediumCertHeaderVec4s}, got ${String(row.mediumCertHeaderVec4s)}`
     );
   }
-  if(packed&&(row.pathArenaVersion!==2||typeof row.uniformStack!=="boolean"||typeof row.compactFacts!=="boolean"||typeof row.compactMaterials!=="boolean"||row.compactFacts!==row.compactMaterials))reasons.push("missing or inconsistent packed arena identity");
-  const expectedWords = packed?expectedPackedSecondaryPathWords(row.dielectric,row.medium,row.uniformStack):expectedSecondaryPathWords(row.dielectric, row.medium);
+  if(packed&&((row.pathArenaVersion!==2&&row.pathArenaVersion!==3)||row.pathArenaVersion===3&&(typeof row.mixedStack!=="boolean"||row.mixedStack&&row.uniformStack)||row.pathArenaVersion===2&&row.mixedStack===true||typeof row.uniformStack!=="boolean"||typeof row.compactFacts!=="boolean"||typeof row.compactMaterials!=="boolean"||row.compactFacts!==row.compactMaterials))reasons.push("missing or inconsistent packed arena identity");
+  const expectedWords = packed?expectedPackedSecondaryPathWords(row.dielectric,row.medium,row.uniformStack,row.pathArenaVersion===3&&row.mixedStack):expectedSecondaryPathWords(row.dielectric, row.medium);
   if (row.pathWords !== expectedWords) {
     reasons.push(
       `pathWords mismatch for dielectric=${Boolean(row.dielectric)} medium=${Boolean(row.medium)}: expected ${expectedWords}, got ${String(row.pathWords)}`

@@ -255,11 +255,11 @@ test("R1.02: GiSurfaceCache compiles strictly the active world mode with zero le
     assert.ok(!labels.some((l) => l.includes("gi_surface_cache_update_trace")), "Unreachable legacy SDF update_trace must not compile");
     assert.ok(!labels.some((l) => l.includes("step_burst")), "Discrete step_burst must not compile during cold start");
     assert.equal(cache.isReadyFor(true, true, true), true);
-    // Hot switch to SDF mode compiles ONLY update_trace (no duplicate step_burst)
-    assert.equal(cache.isReadyFor(true, false, true), false);
+    // SDF ordinary mode shares core; no legacy update or burst PSO is compiled.
+    assert.equal(cache.isReadyFor(true, false, true), true);
     await drainDeviceQueue(device);
     assert.equal(cache.isReadyFor(true, false, true), true);
-    assert.equal(labels.filter((l) => l.includes("gi_surface_cache_update_trace")).length, 1);
+    assert.equal(labels.filter((l) => l.includes("gi_surface_cache_update_trace")).length, 0);
     assert.equal(labels.filter((l) => l.includes("step_burst")).length, 0);
     await cache.retire();
   }
@@ -272,7 +272,7 @@ test("R1.02: GiSurfaceCache compiles strictly the active world mode with zero le
     assert.ok(!labels.some((l) => l.includes("gi_surface_cache_update_trace")), "Deferred mega-scene must not pre-compile legacy");
     cache.ensureWorldMode(true, false, true);
     await drainDeviceQueue(device);
-    assert.equal(labels.filter((l) => l.includes("gi_surface_cache_update_trace")).length, 1);
+    assert.equal(labels.filter((l) => l.includes("gi_surface_cache_update_trace")).length, 0);
     assert.ok(!labels.some((l) => l.includes("gi_sc_split")), "Confirmed SDF mega-scene must have zero unreachable split jobs");
     assert.equal(cache.isReadyFor(true, false, true), true);
     await cache.retire();

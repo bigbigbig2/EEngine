@@ -2,10 +2,10 @@
 // This is the current shipped storage writer and solver reader, not a JS replica.
 import {GI_SURFACE_CACHE_LOOKUP_WGSL,GI_SURFACE_CACHE_CAPACITY,
  GI_SURFACE_CACHE_GEOMETRY_WORDS,GI_SURFACE_CACHE_IDENTITY_WORDS,GI_SURFACE_CACHE_SOURCE_WORDS,
- GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS,GI_SURFACE_CACHE_SERVICE_WORDS,GI_SURFACE_CACHE_SOLVER_LOW_WORDS
+ GI_SURFACE_CACHE_SERVICE_WORDS,GI_SURFACE_CACHE_SOLVER_LOW_WORDS
 } from "../../../engine/.test-dist/shaders/gi/gi_surface_cache.js";
 export async function runActualCompensatedSolverControl(device){
- const C=GI_SURFACE_CACHE_CAPACITY, lowBase=C*(GI_SURFACE_CACHE_GEOMETRY_WORDS+GI_SURFACE_CACHE_IDENTITY_WORDS+1+GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS);
+ const C=GI_SURFACE_CACHE_CAPACITY, lowBase=C*(GI_SURFACE_CACHE_GEOMETRY_WORDS+GI_SURFACE_CACHE_IDENTITY_WORDS+1+GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS);
  const mod=device.createShaderModule({label:"actual compensated world-cache solver",code:GI_SURFACE_CACHE_LOOKUP_WGSL+`
  @group(0) @binding(0) var<storage,read_write> out:array<vec4f>;
  @group(0) @binding(1) var<storage,read_write> oldPersistent:array<atomic<u32>>;

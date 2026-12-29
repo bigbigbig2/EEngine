@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {GLASS_SECONDARY_CLASSIFY_PILOTS,GLASS_ADAPTIVE_PILOT_PUBLISH,GLASS_ADAPTIVE_REPAIR,GLASS_ADAPTIVE_MERGE_COUNTS} from "../../.test-dist/shaders/lighting/glass_secondary_transport.js";
+import {GLASS_SECONDARY_CLASSIFY_PILOTS,GLASS_ADAPTIVE_PILOT_PUBLISH,GLASS_ADAPTIVE_REPAIR,GLASS_ADAPTIVE_MERGE_COUNTS} from "./glass-retired-optical-experiments.mjs";
 
 test("current Glass pilot requires actual uniform source and absent vertex-color attribute",()=>{
  for(const code of [GLASS_SECONDARY_CLASSIFY_PILOTS,GLASS_ADAPTIVE_REPAIR]){

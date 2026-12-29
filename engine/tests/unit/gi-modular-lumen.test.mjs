@@ -21,12 +21,8 @@ import {
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import { giScreenProbeOctSpatialShWgsl } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { opaqueDeferredEnvGiWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
-import {
-  reflShadeHitsWgsl,
-  reflTraceHizGeomWgsl,
-  reflTraceWorldCwbvh8Wgsl,
-  reflTraceWorldSdfWgsl
-} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflTraceHizGeomWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflShadeHitsWgsl, reflTraceWorldCwbvh8Wgsl, reflTraceWorldSdfWgsl } from "../oracle/reference/reflection-legacy-world.mjs";
 
 const GI_DIFFUSE_BINDINGS_STUB = /* wgsl */ `
 @group(1) @binding(17) var native_gi_sh0: texture_2d<u32>;

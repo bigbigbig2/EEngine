@@ -28,7 +28,7 @@ import {
   geometryQueryIndex,
 } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import { geometryQueryTransformsWgsl } from "../../.test-dist/shaders/geometry_query_instances.js";
-import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
+import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES,GI_SCENE_RAY_WGSL,giCompactFactArenaLayout,giCompactFactArenaFooter } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import {
   GI_CWBVH8_SHADOW_HIT_BYTES,
   GI_CWBVH8_SHADOW_RAY_BYTES,
@@ -37,6 +37,7 @@ import {
   giCwbvh8RefractTraceInlineWgsl,
   giCwbvh8ShadowInlineWgsl,
 } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
+import {giSurfaceCacheSplitCwbvh8TraceWgsl} from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 import { geometryQueryPartialExactCut, geometryQueryMissingGroupPages } from "../../.test-dist/gpu/GeometryQueryCut.js";
 import { giMissingLeafFeedbackWgsl } from "../../.test-dist/shaders/gi/gi_missing_leaf_feedback.js";
@@ -277,7 +278,8 @@ function buildTestRays() {
   return rays;
 }
 
-export async function runR202FiniteStackClosestHitGpu(device) {
+export async function runR202CanonicalInlineSourceGpu(device){return runR202FiniteStackClosestHitGpu(device,{canonicalOnly:true});}
+export async function runR202FiniteStackClosestHitGpu(device,options={}) {
   const graphics = new GraphicsContext(device);
   const products = new GeometryProductMultiRuntimeV1(device, {
     metadataBytes: 4 * 1024 * 1024,
@@ -366,6 +368,7 @@ export async function runR202FiniteStackClosestHitGpu(device) {
     });
 
     const rays = buildTestRays();
+    if(options.canonicalOnly){for(const y of [.25,.5,.75])rays.push({origin:[12,y,y],dir:[-1,0,0],tMin:.004,tMax:20,kind:"canonical-source-edge"});rays.push({origin:[12,.5,.5],dir:[-1,0,0],tMin:.004,tMax:1.65,kind:"canonical-source-finite-far"});}
     const refHits = bruteForceReference(rays, [{ ordinal: 0, triangles: cpuTriangles }]);
     const rayData = new Float32Array((rays.length * GI_SCENE_RAY_BYTES) / 4);
     for (let i = 0; i < rays.length; i++) {
@@ -432,6 +435,7 @@ export async function runR202FiniteStackClosestHitGpu(device) {
           prim: hitWords[at + 6],
           cluster: hitWords[at + 7],
           distance: hitFloats[at + 8],
+          bary:[hitFloats[at+9],hitFloats[at+10]],front:hitFloats[at+11],material:hitWords[at+2],product:hitWords[at+4],generation:hitWords[at+5],
           reason: hitWords[at + 19],
         };
       });
@@ -440,6 +444,60 @@ export async function runR202FiniteStackClosestHitGpu(device) {
 
     // --- PART A: Positive Controls (Forced Narrow Stack stackDepth=1 & 2 vs stackDepth=16 & CPU Brute Force) ---
     const res16 = await runQueryConfig("stack16", { stackDepth: 16, maxWaves: 8 }, true);
+    if(options.canonicalOnly){
+      const code=GI_SCENE_RAY_WGSL+giCwbvh8RefractTraceCore8InlineWgsl(64,1,6,true,false,false,false,1,true)+`
+@group(0) @binding(0) var<storage,read> test_rays:array<vec4f>;
+@group(0) @binding(1) var<storage,read_write> raw:array<GiSceneHitFact>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32){
+ if id.x>=arrayLength(&raw){return;}
+ let ro=test_rays[id.x*2u];let rd=test_rays[id.x*2u+1u];
+ let q=rfr_trace_with_alpha_candidate(ro.xyz,rd.xyz,ro.w,rd.w,7u,0xffffffffu,false,false,false,lid,vec3u(0));
+ raw[id.x]=gi_rfr_canonical_fact(q);
+}`;
+      const pipe=await device.createComputePipelineAsync({label:"current raw source comparison",layout:"auto",compute:{module:device.createShaderModule({code}),entryPoint:"main"}});
+      const rd=Float32Array.from(rays.flatMap(r=>[...r.origin,r.tMin,...r.dir,r.tMax]));
+      const ray=mkBuf("canonical raw reference rays",rd.byteLength,storage,rd),out=mkBuf("current canonical raw",rays.length*80,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC),read=mkBuf("current raw comparison",rays.length*80,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST);
+      const cmd=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+      try{
+        const g1=res16.query.encodeInlineCore8ShadowGroup(cmd,pipe.getBindGroupLayout(1));assert.ok(g1,"actual current complete source");
+        const pass=cmd.gpu_encoder.beginComputePass({label:"canonical raw source compare"});pass.setPipeline(pipe);pass.setBindGroup(0,device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:ray}},{binding:1,resource:{buffer:out}}]}));pass.setBindGroup(1,g1);pass.dispatchWorkgroups(Math.ceil(rays.length/64));pass.end();
+        cmd.copyBufferToBuffer(out,0,read,0,out.size);cmd.finish();await cmd.gpuDone;
+      }finally{if(!cmd.closed)cmd.abort();}
+      await read.mapAsync(GPUMapMode.READ);const rawW=new Uint32Array(read.getMappedRange().slice(0)),rawF=new Float32Array(rawW.buffer);read.unmap();
+      let actualMatches=0,canonicalMaxBaryError=0,canonicalMaxDistanceError=0,miss=0,unknown=0;
+      for(let i=0;i<rays.length;i++){
+        const at=i*20,exp=res16.parsed[i];assert.equal(rawW[at],exp.status,"canonical inline physical status "+i+" "+rays[i].kind);
+        if(exp.status===0){miss++;continue;}if(exp.status===2){unknown++;continue;}
+        assert.deepEqual([...rawW.slice(at+1,at+3)],[exp.ordinal,exp.material],"canonical raw source identity "+i);
+        assert.deepEqual([...rawW.slice(at+4,at+8)],[exp.product,exp.generation,exp.prim,exp.cluster],"canonical raw original primitive/cluster "+i);
+        assert.equal(rawF[at+11],exp.front,"true source winding "+i);
+        for(let k=0;k<2;k++){const err=Math.abs(rawF[at+9+k]-exp.bary[k]);canonicalMaxBaryError=Math.max(canonicalMaxBaryError,err);assert.ok(err<2e-6,"raw F32 bary "+i+" "+err);}
+        const err=Math.abs(rawF[at+8]-exp.distance);canonicalMaxDistanceError=Math.max(canonicalMaxDistanceError,err);assert.ok(err<2e-4,"raw physical t "+i);
+        actualMatches++;
+      }
+      assert.ok(actualMatches>0&&miss>0&&unknown===4);
+      const liveCount=rays.length,fl=giCompactFactArenaLayout(liveCount,device.limits.minStorageBufferOffsetAlignment);
+      const wi=new Float32Array(liveCount*8),di=new Float32Array(liveCount*8);
+      for(let i=0;i<liveCount;i++){const r=rays[i];wi.set([...r.origin,0,...r.dir,r.tMax],i*8);di.set([...r.origin,.004,...r.dir,r.tMax],i*8);}
+      const worldRay=mkBuf("actual fused world demand",wi.byteLength,storage,wi),actualRay=mkBuf("same comparison ray",di.byteLength,storage,di),sorted=mkBuf("actual sorted original lane",liveCount*4,storage,Uint32Array.from({length:liveCount},(_,i)=>liveCount-1-i)),count=mkBuf("actual source count",16,storage,Uint32Array.of(liveCount,0,0,0));
+      const splitHits=mkBuf("actual world follow status",liveCount*32,storage),dynamicMask=mkBuf("static actual geometry",4,storage),world=mkBuf("world source params",64,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0));
+      const initWords=new Uint32Array(fl.bytes/4);initWords.set(giCompactFactArenaFooter(fl),fl.footerOffset/4);
+      const fusedFacts=mkBuf("single actual raw source arena",fl.bytes,storage|GPUBufferUsage.COPY_SRC,initWords),fusedRays=mkBuf("actual original physical source rays",liveCount*48,storage|GPUBufferUsage.COPY_SRC);
+      const comparison=mkBuf("canonical raw comparator",liveCount*80,storage|GPUBufferUsage.COPY_SRC),readCmp=mkBuf("raw comparator read",liveCount*80,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST),readFused=mkBuf("fused raw read",liveCount*80,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST),readRays=mkBuf("fused actual rays read",liveCount*48,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST);
+      const fused=await device.createComputePipelineAsync({label:"actual production fused canonical world query",layout:"auto",compute:{module:device.createShaderModule({code:giSurfaceCacheSplitCwbvh8TraceWgsl(null,false,true)}),entryPoint:"gi_sc_split_cwbvh8_trace"}});
+      const fc=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+      try{
+        const fg=res16.query.encodeInlineCore8ShadowGroup(fc,fused.getBindGroupLayout(1)),cg=res16.query.encodeInlineCore8ShadowGroup(fc,pipe.getBindGroupLayout(1));assert.ok(fg&&cg);
+        const p=fc.gpu_encoder.beginComputePass();p.setPipeline(fused);p.setBindGroup(0,device.createBindGroup({layout:fused.getBindGroupLayout(0),entries:[[0,worldRay],[1,sorted],[2,count],[3,splitHits],[4,dynamicMask],[5,world],[6,fusedFacts],[8,fusedRays]].map(([binding,buffer])=>({binding,resource:{buffer}}))}));p.setBindGroup(1,fg);p.dispatchWorkgroups(Math.ceil(liveCount/64));
+        p.setPipeline(pipe);p.setBindGroup(0,device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:actualRay}},{binding:1,resource:{buffer:comparison}}]}));p.setBindGroup(1,cg);p.dispatchWorkgroups(Math.ceil(liveCount/64));p.end();
+        fc.copyBufferToBuffer(comparison,0,readCmp,0,readCmp.size);fc.copyBufferToBuffer(fusedFacts,0,readFused,0,readFused.size);fc.copyBufferToBuffer(fusedRays,0,readRays,0,readRays.size);fc.finish();await fc.gpuDone;
+      }finally{if(!fc.closed)fc.abort();}
+      await Promise.all([readCmp,readFused,readRays].map(b=>b.mapAsync(GPUMapMode.READ)));
+      const cmp=new Uint32Array(readCmp.getMappedRange()),facts=new Uint32Array(readFused.getMappedRange()),fr=new Float32Array(readRays.getMappedRange());
+      for(let i=0;i<liveCount;i++){assert.deepEqual([...facts.slice(i*20,i*20+20)],[...cmp.slice(i*20,i*20+20)],"actual fused source raw identity/input "+i);assert.deepEqual([...fr.slice(i*12,i*12+8)],[...di.slice(i*8,i*8+8)],"actual original world ray "+i);}
+      for(const b of [readCmp,readFused,readRays])b.unmap();
+      return {ok:true,rays:rays.length,actualMatches,miss,unknown,canonicalMaxBaryError,canonicalMaxDistanceError,fullOriginalSource:true,physicalFront:true,currentRawNotPackedReplay:true,actualFusedRawMatches:liveCount,originalLaneAndRay:true};
+    }
     const res2 = await runQueryConfig("stack2", { stackDepth: 2, maxWaves: 12 }, true);
     const res1 = await runQueryConfig("stack1", { stackDepth: 1, maxWaves: 16 }, true);
     const res1Uncached = await runQueryConfig("stack1-uncached", { stackDepth: 1, maxWaves: 16 }, false);

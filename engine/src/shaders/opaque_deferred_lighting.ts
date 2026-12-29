@@ -4040,11 +4040,8 @@ fn main(
   // Phase 1: Reconstruct position -> Direct (Emissive + LocalDirect + Physical Sun).
   // Load RT3 locally inside rare ext branches so 4-VGPR rt3 + 6-VGPR diffuse/f0 never overlap Phases 1..3.
   var direct = vec3f(0.0);
-  // View-dependent sun specular (GGX + coat) inside 'direct'. With 'env' (specular indirect) it is the part of
-  // the shaded colour that points at the CAMERA; HDR alpha carries the remaining (view-independent) luminance
-  // fraction for GI screen hits (M1 2026-12-11, PrevLitHistory / gi_screen_probe screen resolve).
   var local_visibility_complete=true;
-  var view_spec = vec3f(0.0);${T(`
+  ${T(`
   var t_emit = vec3f(0.0);
   var t_sun = vec3f(0.0);
   var t_sun_diff = vec3f(0.0);
@@ -4135,7 +4132,7 @@ fn main(
       let sp=incident*q.specular*vs;
       if deferred_finite_vec3(d+sp) {
         direct+=d+sp;
-        view_spec+=sp;${T(" t_sun += d+sp; t_sun_diff += d; t_sun_spec += sp;")}
+        ${T(" t_sun += d+sp; t_sun_diff += d; t_sun_spec += sp;")}
       }
       ${gi ? "sunlit_vis = max(vd.r,max(vd.g,vd.b));" : ""}
     } else` : ""} if (run_sun) {
@@ -4337,8 +4334,7 @@ fn main(
             transmitted + fuzz_sun_rad + coat_sun_rad;
           if (deferred_finite_vec3(contrib)) {
             direct += contrib * canopy_sun;
-            let sun_spec_contrib = (incident * (no_l * vis) * spec_b * base_atten_sun + coat_sun_rad) * canopy_sun;
-            view_spec += sun_spec_contrib;${T(" t_sun += contrib * canopy_sun; t_sun_diff += (incident * diff_term * base_atten_sun + transmitted + fuzz_sun_rad) * canopy_sun; t_sun_spec += sun_spec_contrib;")}
+            ${T(" let sun_spec_contrib = (incident * (no_l * vis) * spec_b * base_atten_sun + coat_sun_rad) * canopy_sun; t_sun += contrib * canopy_sun; t_sun_diff += (incident * diff_term * base_atten_sun + transmitted + fuzz_sun_rad) * canopy_sun; t_sun_spec += sun_spec_contrib;")}
           }
         }
       }
@@ -5063,19 +5059,8 @@ fn main(
       : ""
   }
 ${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_ambient_fill, t_sun_diff, t_sun_spec, t_env_diff, t_gi_diff, t_env_spec, t_gi_spec, select(0.0,1.0,local_visibility_complete));
-`)}  // Alpha = view-independent luminance fraction of 'color' (1 - (view-dependent env + sun specular) / color;
-  // local-light and ambient-fill specular stay in). M3 energy conservation preserves the quasi-isotropic
-  // hemispherical fraction smoothstep(0.35, 0.75, r) of rough non-coated specular (matching gi_surface_cache_eval_albedos
-  // directBounce) so matte r=0.88..0.92 walls conserve 100% in PrevLitHistory while glossy mirrors/coats strip 100%.
-  let vi_total = dot(max(color, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-  let rough_iso_vi = select(
-    select(smoothstep(0.35, 0.75, mat_roughness), 0.0, has_coat),
-    0.0,
-    (settings.source_payload.x & 16384u) != 0u
-  );
-  let vi_spec = dot(max(env, vec3f(0.0)) * (1.0 - rough_iso_vi) + max(view_spec, vec3f(0.0)) * (1.0 - rough_iso_vi), vec3f(0.2126, 0.7152, 0.0722));
-  let view_independent = select(1.0, saturate(1.0 - vi_spec / vi_total), vi_total > 1.0e-8);
-  textureStore(hdr, vec2i(pixel), vec4f(output_radiance, view_independent));
+`)}  // Display HDR is not an incident-lighting cache. Alpha retains opaque coverage.
+  textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
 }
 `;
 }

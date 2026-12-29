@@ -48,7 +48,7 @@ import { FINAL_PIXEL_LIGHTING_RANGES_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext, type CurrentVisibleLightingResources, type CurrentPrimaryDirectInputs, type DeferredIncidentDefer, type DeferredIncidentFinish } from "../lighting/OpaqueDeferredLightingPass.js";
+import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext, type CurrentPrimaryDirectInputs, type DeferredIncidentDefer, type DeferredIncidentFinish } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
   OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
   planSparseTileClosurePool,
@@ -3429,24 +3429,18 @@ export class NativeSurface {
   }
 
   /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + GI + IBL + ContactAO -> HDR/Reactive/SSSR. */
-  private publishedVisibleLighting:{command:GPUCommandContext;resources:CurrentVisibleLightingResources}|null=null;
-  private preparedDeferredIncident:{command:GPUCommandContext;finish:DeferredIncidentFinish;resources:CurrentVisibleLightingResources|null}|null=null;
-  /** The source/visibility products are encoded before optics, in the same native command. */
-  encodeDeferredIncident(encoder:GPUCommandEncoder,resolve:NativeSurfaceDeferredResolveInput):CurrentVisibleLightingResources|null {
+  private preparedDeferredIncident:{command:GPUCommandContext;finish:DeferredIncidentFinish}|null=null;
+  /** The actual current direct source injection precedes optical consumers. */
+  encodeDeferredIncident(encoder:GPUCommandEncoder,resolve:NativeSurfaceDeferredResolveInput):null {
     const command=resolve.command;
-    if(!command||command.closed||command.gpu_encoder!==encoder||!this.preparedState?.deferredProfile)return null;
-    if(this.preparedDeferredIncident?.command===command)return this.preparedDeferredIncident.resources;
+    if(!command||command.closed||command.gpu_encoder!==encoder||!this.preparedState?.deferredProfile||this.preparedDeferredIncident?.command===command)return null;
     this.preparedDeferredIncident=null;
-    let current:CurrentVisibleLightingResources|null=null;
-    this.encodeDeferredResolve(encoder,resolve,(finish,resources)=>{
-      current=resources;if(resources)this.publishedVisibleLighting={command,resources};else this.publishedVisibleLighting=null;
-      this.preparedDeferredIncident={command,finish,resources};
-      command.observeSubmission({submitted:()=>{if(this.preparedDeferredIncident?.command===command)this.preparedDeferredIncident=null;if(this.publishedVisibleLighting?.command===command)this.publishedVisibleLighting=null;},aborted:()=>{if(this.preparedDeferredIncident?.command===command)this.preparedDeferredIncident=null;if(this.publishedVisibleLighting?.command===command)this.publishedVisibleLighting=null;},failed:()=>{if(this.preparedDeferredIncident?.command===command)this.preparedDeferredIncident=null;if(this.publishedVisibleLighting?.command===command)this.publishedVisibleLighting=null;}});
+    this.encodeDeferredResolve(encoder,resolve,finish=>{
+      this.preparedDeferredIncident={command,finish};
+      const release=()=>{if(this.preparedDeferredIncident?.command===command)this.preparedDeferredIncident=null;};
+      command.observeSubmission({submitted:release,aborted:release,failed:release});
     });
-    return current;
-  }
-  currentVisibleLightingResources(command:GPUCommandContext):CurrentVisibleLightingResources|null {
-    return !command.closed&&this.publishedVisibleLighting?.command===command?this.publishedVisibleLighting.resources:null;
+    return null;
   }
   encodeDeferredResolve(
     encoder: GPUCommandEncoder,
@@ -3576,7 +3570,7 @@ export class NativeSurface {
         consumeLocalClosureWaves: state.deferredGbuf.closurePoolPlan.maxWaves > 1
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)
           : undefined
-      },deferFinal?(late,resources)=>deferFinal(resolved=>finish(late(resolved)),resources):undefined);
+      },deferFinal?late=>deferFinal(resolved=>finish(late(resolved))):undefined);
       if(deferFinal)return null;
       optical=finish(spillCtx);return optical;
     }

@@ -330,8 +330,15 @@ fn solid_find_certified(boxIndex: u32, h: vec4u) -> SolidCertRef {
   var missing: SolidCertRef;
   let totalVecs = arrayLength(&bounds);
   var at = 1u + h.x * 2u;
-  for (var j = 0u; j < h.w; j++) {
-    if (at + GI_MEDIUM_CERT_HEADER_VEC4S > totalVecs) {
+  let indexed=h.x>0u&&h.x<=(totalVecs-1u)/2u&&(bitcast<u32>(bounds[1].w)&0x80000000u)!=0u;
+  if indexed{
+    if boxIndex>=h.x{return missing;}
+    let address=bitcast<u32>(bounds[2u+boxIndex*2u].w);
+    if address<at||address>=totalVecs{return missing;}
+    at=address;
+  }
+  for (var j = 0u; j < select(h.w,1u,indexed); j++) {
+    if (at > totalVecs || totalVecs-at < GI_MEDIUM_CERT_HEADER_VEC4S) {
       return missing;
     }
     let id = bitcast<vec4u>(bounds[at]);

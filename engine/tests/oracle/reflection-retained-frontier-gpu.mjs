@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { reflectionRetainedFrontierLayout,REFL_RETAINED_CAPTURE_WGSL,REFL_RETAINED_RESTORE_WGSL } from "../../.test-dist/shaders/sssr/refl_retained_frontier.js";
+import { reflectionRetainedFrontierLayout,REFL_RETAINED_CAPTURE_WGSL,REFL_RETAINED_RESTORE_WGSL } from "./reference/reflection-retained-frontier.mjs";
 import {giForwardPathBytes} from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 /** Actual private producer/consumer alias contract. Distinct two physical
  * chunk identities; complete path payload, original ray, source receipt and

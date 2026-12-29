@@ -16,7 +16,7 @@ import {
   giSceneMaterialWgsl,giCompactMaterialPacketLayout,giCompactMaterialPacketClassifyWgsl,
 } from "../../shaders/gi/gi_scene_material.js";
 import { giProgramNeedsSourceHeight,giSourceHeightHitBytes } from "../../shaders/gi/gi_source_height_context.js";
-import { GI_SCENE_HIT_BYTES } from "../../shaders/gi/gi_scene_query.js";
+import { GI_SCENE_HIT_BYTES,giSelectedEventQueueBytes } from "../../shaders/gi/gi_scene_query.js";
 import { RAY_MATERIAL_INPUT_NAMES } from "../../shaders/native/native_ray_material_context.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
 import { giCwbvh8LocalMaterialAttributesWgsl } from "../../shaders/gi/gi_cwbvh8.js";
@@ -28,11 +28,15 @@ type Source = ReturnType<GpuNativeMaterialScene["buildGiMaterialSources"]>[numbe
  *  only color/UV channels which cannot be read by these sources are removed.
  *  A graph can use dynamic instance inputs and actual ray context, not guessed
  *  scalar material values. Unknown/texture/product/height inputs stay full. */
-export function giNativeGeometryAttributeDemand(program:NativeMaterialBindings["program"]):0|2{
+export function giNativeGeometryAttributeDemand(program:NativeMaterialBindings["program"]):0|2|3{
   if(!Array.isArray(program.inputs)||!Array.isArray(program.textureQueries)||!Array.isArray(program.productQueries)||
      program.pointHeight===true||giProgramNeedsSourceHeight(program)||program.virtualTextures===true||
      program.textureQueries.some(n=>n!==0)||program.productQueries.some(n=>n!==0))return 0;
-  return program.inputs.every(input=>input.domain==="dynamic"||(input.domain==="geometry"&&RAY_MATERIAL_INPUT_NAMES.includes(input.name)))?2:0;
+  // Untextured Standard graphs often genuinely consume vertex color, but
+  // neither UVs nor UV gradients. Preserve real interpolated color as a
+  // separate profile rather than treating that entire material as textured.
+  if(!program.inputs.every(input=>input.domain==="dynamic"||(input.domain==="geometry"&&(input.name==="vertexColor"||RAY_MATERIAL_INPUT_NAMES.includes(input.name)))))return 0;
+  return program.inputs.some(input=>input.domain==="geometry"&&input.name==="vertexColor")?3:2;
 }
 type Lease = ReturnType<GpuNativeMaterialScene["retainGiResources"]>;
 type Route = { readonly bindings: NativeMaterialBindings; readonly bindingSet: number; readonly bases: Uint32Array<ArrayBuffer>; readonly coverageCanonical?:boolean;readonly secondaryCanonical?:boolean;readonly linked?:Readonly<{members:readonly NativeMaterialBindings[];source:string}> };
@@ -677,7 +681,11 @@ export class GiSceneMaterials extends GiGpuOwner {
            directory[source.slot*2]===0||directory[source.slot*2]!>=0x80000000||
            (exactBySlot&&(!exact||exact.unresolvedReason!==undefined||!exact.material||!exact.materialConstants||
              giNativeGeometryAttributeDemand(exact.material.program)===0)))continue;
-        demand[source.slot]=giNativeGeometryAttributeDemand(source.material.program);
+        const legacy=giNativeGeometryAttributeDemand(source.material.program);
+        const secondary=exact?giNativeGeometryAttributeDemand(exact.material!.program):legacy;
+        // The same global facts may feed both actual source profiles. Their
+        // required channels form a union, not whichever compiled first.
+        demand[source.slot]=legacy===0||secondary===0?0:Math.max(legacy,secondary);
       }
       const count=demand.reduce((n,v)=>n+Number(v!==0),0);
       if(count>0){
@@ -863,7 +871,7 @@ export class GiSceneMaterials extends GiGpuOwner {
       if(layout.capacity!==packetScratch.capacity||packetScratch.payload.size!==layout.payloadBytes||packetScratch.args.size!==layout.argsBytes||packetScratch.classifyArgs.size!==layout.classifyArgsBytes||layout.payloadBytes>limit||layout.packetCapacity>this.device.limits.maxComputeWorkgroupsPerDimension)packet=undefined;
     }else packet=undefined;
     const selected=selectedIndices?this.compactSelectedProfiles.get(this.compactKey(query)):undefined;
-    if(selectedIndices&&(!packet||!selected||selectedIndices.size<(count+4)*4))return false;
+    if(selectedIndices&&(!packet||!selected||selectedIndices!==indirect||selectedIndices.size<giSelectedEventQueueBytes(count)))return false;
     const routes=packet?.routes??directRoutes;
     if(!routes||routes.some(r=>r.native.program.virtualTextures&&feedback===undefined)||!Number.isSafeInteger(count)||count<1||rays.size<count*48||facts.size<count*96+16||materials.size<count*100+16||facts.size>limit||materials.size>limit||extensionCounter.size<16)return false;
     const geometry=query.compactMaterialGeometryEntries(command);
@@ -876,9 +884,11 @@ export class GiSceneMaterials extends GiGpuOwner {
       const payload=packetScratch!.payload,args=packetScratch!.args;
       const reset=selected?.reset??packet.reset,classify=selected?.classify??packet.classify;
       pass.setPipeline(reset);pass.setBindGroup(0,groups.obtain(reset,0,[{binding:5,resource:{buffer:args}},{binding:6,resource:{buffer:indirect}},...(selected?[]:[{binding:7,resource:{buffer:extensionCounter}}]),{binding:8,resource:{buffer:packetScratch!.classifyArgs}}]));
-      if(resetGate&&!selected){pass.dispatchWorkgroupsIndirect(resetGate.buffer,resetGate.offset);}
+      // Selected and unselected packet counters share the same prior actual
+      // frontier gate. First maintenance initializes even an empty new chunk.
+      if(resetGate){pass.dispatchWorkgroupsIndirect(resetGate.buffer,resetGate.offset);}
       else{pass.dispatchWorkgroups(1);}
-      pass.setPipeline(classify);pass.setBindGroup(0,groups.obtain(classify,0,[{binding:0,resource:{buffer:facts}},{binding:1,resource:{buffer:rays,size:count*48}},{binding:2,resource:{buffer:packet.table}},{binding:3,resource:{buffer:materials}},{binding:4,resource:{buffer:payload}},{binding:5,resource:{buffer:args}},{binding:6,resource:{buffer:indirect}},...(selectedIndices?[{binding:9,resource:{buffer:selectedIndices}}]:[])]));pass.dispatchWorkgroupsIndirect(packetScratch!.classifyArgs,0);
+      pass.setPipeline(classify);pass.setBindGroup(0,groups.obtain(classify,0,[{binding:0,resource:{buffer:facts}},{binding:1,resource:{buffer:rays,size:count*48}},{binding:2,resource:{buffer:packet.table}},{binding:3,resource:{buffer:materials}},{binding:4,resource:{buffer:payload}},{binding:5,resource:{buffer:args}},{binding:6,resource:{buffer:indirect}}]));pass.dispatchWorkgroupsIndirect(packetScratch!.classifyArgs,0);
     }
     for(let routeIndex=0;routeIndex<routes.length;routeIndex++){
       const route=routes[routeIndex]!;

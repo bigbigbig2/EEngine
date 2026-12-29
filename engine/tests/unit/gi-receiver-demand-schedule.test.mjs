@@ -49,13 +49,14 @@ test("GI external positive-bounce qualification uses actual paid service, not se
 test("selected exact world product never publishes cold legacy or pays an unencoded service tick",()=>{
  const src=name=>readFileSync(new URL(`../../src/render/gi/${name}.ts`,import.meta.url),"utf8");
  const renderer=src("GiRenderer"),world=src("GiSurfaceCache"),screen=src("GiScreenProbes");
- assert.match(renderer,/\(!cwbvhAllowed \|\| activeUseCwbvh8\) &&/);
+ assert.match(renderer,/activeUseCwbvh8 &&/);
  assert.match(renderer,/preferCwbvh8: this.resolveWorldMode\(input\) !== "sdf"/);
- assert.match(world,/else if \(!wantsSplit && !input.sourceExact && legacyPipes !== undefined\)/);
+ assert.doesNotMatch(world,/legacyPipes|compileLegacy|stepBurstByPhysical/);
+ assert.match(world,/finishBroadWithoutTail\(\);return;/);
  assert.match(world,/const paidStep=\(\)=>\{this.stepsSinceClear\+\+;\}/);
  assert.equal([...world.matchAll(/this.stepsSinceClear\+\+/g)].length,1);
- assert.match(screen,/\(wantsCwbvh8\|\|withWpo\|\|partial\)&&!cwbvh8Active\)return false/);
- assert.match(screen,/!wantsCwbvh8 && !input.sourceExact && sdfWorldPipe/);
+ assert.match(screen,/if\(!cwbvh8Active\)return false/);
+ assert.doesNotMatch(screen,/sdfWorldPipe|sdfWorldTracePipeline/);
 });
 
 
@@ -68,9 +69,9 @@ test("actual GI source qualification enables minimal closure counters independen
  assert.match(host,/\(batch\?4:0\)/);
  assert.match(host,/cfgFor=\(d:GiSourceExactDomain\)=>batch&&d.domain==="screen"\?own.cfgScreen:own.cfg/);
  assert.match(host,/command.copyBufferToBuffer\(cfg.buffer,cfg.offset,cfgFor\(d\),0,32\)/);
- assert.match(shader,/if \(cfg.w&1u\)==0u\|\|observationOnly\{return;\}/);
+ assert.match(shader,/if \(cfg.w&1u\)==0u\{return;\}/);
  assert.match(shader,/if \(cfg.w&15u\)!=0u\{atomicAdd\(&receipt\[source_receipt_word\(4u\)\],1u\);\}/);
- assert.match(shader,/if !observationOnly&&\(cfg.w&15u\)!=0u\{atomicAdd\(&receipt\[source_receipt_word\(5u\)\],1u\);\}/);
+ assert.match(shader,/if \(cfg.w&15u\)!=0u\{atomicAdd\(&receipt\[source_receipt_word\(5u\)\],1u\);\}/);
  assert.match(shader,/if required&&\(\(cfg\[0\].w&15u\)!=0u\)\{atomicAdd\(&receipt\[source_receipt_word\(0u\)\],1u\);\}/);
  assert.match(shader,/fn source_receipt_word\(i:u32\)->u32 \{return i\+select\(0u,36u,\(cfg.w&4u\)!=0u&&cfg.z!=0u\);\}/);
  assert.match(shader,/fn source_unsupported_boundary\(\)\{[\s\S]*?atomicAdd\(&receipt\[source_receipt_word\(0u\)\],1u\);atomicAdd\(&receipt\[source_receipt_word\(5u\)\],1u\)/);

@@ -17,13 +17,13 @@ test('one selected source plan preserves each actually paid component and only e
   if(!L)l=weighted.map(x=>x*localVisible);
   assert.deepEqual(source.map((x,i)=>x*s+l[i]),source.map((x,i)=>x*sunVisible+weighted[i]*localVisible));
  }
- assert.match(owner,/if oc==0u&&!ex.valid\{continue;\}/);
+ assert.doesNotMatch(owner,/gi_world_trace_coarse_segment_qualified/);
  assert.match(owner,/0x40000000u\|flags\|diag/);
  assert.match(owner,/pendingLocal=\(flags&GI_SURFACE_CACHE_LOCAL_VALID\)==0u&&localNeed/);
  assert.match(split,/if paidDirect\|\|partialDirect\{/);
  assert.match(split,/needSunRay=\(flags&GI_SC_SUN_VALID\)==0u/);
  assert.match(split,/needLocalRay=\(flags&GI_SC_LOCAL_VALID\)==0u&&source.w>0.0/);
- assert.match(split,/var mixed=acceptedMask!=0u\|\|paidDirect\|\|\(direct.flagsDiag.w&0x40000000u\)!=0u/);
+ assert.match(split,/var mixed=paidDirect\|\|\(direct.flagsDiag.w&0x40000000u\)!=0u/);
 });
 
 test('numerical receiver offset aims at actual finite selected emitter, not a translated ray',()=>{
@@ -50,10 +50,10 @@ test('selected source interval lives beyond every legal sorted ray and paid/defe
  assert.equal(route&1,0);assert.equal((route>>>16)&1,1);
  assert.match(host,/GI_SC_SPLIT_MAX_RAYS\+\(fieldFits\?GI_SC_SPLIT_DIRECT_ROUTE_TAIL_WORDS:0\)/);
  assert.match(split,/let directAt=GI_SC_MAX_RAYS\+i\*8u/);
- assert.match(split,/missingMask=fullMask&~\(acceptedMask\|deferredMask\)/);
- assert.match(owner,/acceptedMask\|select\(0u,0x00010000u,waitingForOrdinarySource/);
- const repair=owner.slice(owner.indexOf('if gi_sc_broad_phase==3u{'),owner.indexOf('if gi_sc_broad_phase==2u{'));
+ assert.match(split,/bounceCount = min\(kRays, avail\)/);
+ assert.doesNotMatch(split,/acceptedMask|deferredMask/);
+ const repair=owner.slice(owner.indexOf('if gi_sc_broad_phase==3u{'),owner.indexOf('if (gi_surface_cache_geometry[fieldBase+1u]&GI_CLF_SOURCE_SUPPORT)==0u{return;}'));
  assert.match(repair,/paidBefore=\(u32\(gi_surface_cache_staging\[at\+2u\].w\)&256u\)!=0u/);
  assert.doesNotMatch(repair,/gi_sc_broad_route\[routeAt\+1u\]/);
- assert.match(observer,/flags.w&0x3fffffffu/);
+ assert.match(observer,/materialOK=h.identity.z==\(map.y&0x3fffffffu\)/);
 });

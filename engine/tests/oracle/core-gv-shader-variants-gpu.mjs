@@ -9,7 +9,9 @@ import * as mega from "../../.test-dist/shaders/lighting/megalights_v2.js";
 import * as giScreen from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import * as giCache from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
 import * as refl from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import * as reflHistorical from "./reference/reflection-legacy-world.mjs";
 import * as reflHit from "../../.test-dist/shaders/sssr/refl_hit_light.js";
+import * as reflHitHistorical from "./reference/reflection-legacy-hit-light.mjs";
 import * as glass from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
 import * as fog from "../../.test-dist/shaders/atmosphere/volumetric_fog.js";
 import * as shared from "../../.test-dist/shaders/lighting/shared_shadow_volume.js";
@@ -63,11 +65,11 @@ export async function runCoreGvShaderVariantsGpu(device) {
       add("Mega/alpha/" + tag, () => mega.megaLightsV2Cwbvh8TraceWgsl(false, true, true, true, wpo, partial));
       add("GI/screen-world/" + tag, () => withFeedback(giScreen.giScreenProbeWorldTraceCwbvh8Wgsl(null, false, wpo)));
       add("GI/cache-world/" + tag, () => withFeedback(giCache.giSurfaceCacheSplitCwbvh8TraceWgsl(null, wpo)));
-      add("Refl/world/" + tag, () => withFeedback(refl.reflTraceWorldCwbvh8Wgsl(false, wpo)));
-      add("Refl/shadow/" + tag, () => withFeedback(reflHit.reflCwbvhDirectShadowWgsl(false, true, false, wpo)));
-      add("Refl/shadow-alpha/" + tag, () => withFeedback(reflHit.reflCwbvhDirectShadowWgsl(true, true, true, wpo)));
-      add("Refl/mirror/" + tag, () => withFeedback(reflHit.reflCwbvhMirrorBounceWgsl(null, "legacy", wpo)));
-      if(device.features.has("subgroups")&&navigator.gpu.wgslLanguageFeatures.has("subgroup_id")) add("Refl/mirror-local/" + tag, () => withFeedback(reflHit.reflCwbvhMirrorBounceWgsl(null, "local", wpo)));
+      add("Refl/world/" + tag, () => withFeedback(reflHistorical.reflTraceWorldCwbvh8Wgsl(false, wpo)));
+      add("Refl/shadow/" + tag, () => withFeedback(reflHitHistorical.reflCwbvhDirectShadowWgsl(false, true, false, wpo)));
+      add("Refl/shadow-alpha/" + tag, () => withFeedback(reflHitHistorical.reflCwbvhDirectShadowWgsl(true, true, true, wpo)));
+      add("Refl/mirror/" + tag, () => withFeedback(reflHitHistorical.reflCwbvhMirrorBounceWgsl(null, "legacy", wpo)));
+      if(device.features.has("subgroups")&&navigator.gpu.wgslLanguageFeatures.has("subgroup_id")) add("Refl/mirror-local/" + tag, () => withFeedback(reflHitHistorical.reflCwbvhMirrorBounceWgsl(null, "local", wpo)));
       add("Glass/trace/" + tag, () => glass.solidGlassTraceWgsl(false, wpo, partial));
       add("Glass/trace-alpha/" + tag, () => glass.solidGlassTraceWgsl(true, wpo, partial));
       add("Caustics/splat/" + tag, () => caustics.refractiveCausticsSplatWgsl(wpo, partial));
@@ -83,7 +85,7 @@ export async function runCoreGvShaderVariantsGpu(device) {
       add("Core8/alpha/" + tag, () => coreAlpha.giCore8AlphaQueryWgsl(wpo, partial));
     }
     add("World/attrs/wpo=" + wpo, () => cwbvh.giCwbvh8ResolveAttributesWgsl(2, undefined, wpo));
-    add("Refl/attrs/wpo=" + wpo, () => reflHit.reflCwbvhResolveAttrsWgsl(2, wpo));
+    add("Refl/attrs/wpo=" + wpo, () => reflHitHistorical.reflCwbvhResolveAttrsWgsl(2, wpo));
     add("Glass/attrs/wpo=" + wpo, () => glassAlpha.glassAlphaResolveAttributesWgsl(2, wpo));
     add("Caustics/attrs/wpo=" + wpo, () => causticsAlpha.causticsAlphaResolveAttributesWgsl(2, wpo));
     add("Glass/resolve/wpo=" + wpo, () => glass.solidGlassRefractionWgsl(true, true, false, false, wpo));
@@ -110,10 +112,10 @@ export async function runCoreGvShaderVariantsGpu(device) {
   if(device.features.has("subgroups")) add("GI/screen-subgroups", () => giScreen.giScreenProbeScreenTraceWgsl(true, 8, true));
   add("GI/cache-shade", () => giCache.giSurfaceCacheSplitShadeWgsl(true));
   add("GI/screen-world-shade", () => giScreen.giScreenProbeWorldShadeCwbvh8Wgsl(true));
-  add("Refl/world-shade", () => refl.reflShadeWorldCwbvhWgsl(true, true, true));
-  add("Refl/direct-eval", () => reflHit.reflCwbvhDirectEvalWgsl());
-  add("Refl/alpha-resolve", () => reflHit.reflCwbvhDirectAlphaResolveWgsl());
-  add("Refl/world-exact-alpha", () => refl.reflResolveWorldExactAlphaWgsl());
+  add("Refl/world-shade", () => reflHistorical.reflShadeWorldCwbvhWgsl(true, true, true));
+  add("Refl/direct-eval", () => reflHitHistorical.reflCwbvhDirectEvalWgsl());
+  add("Refl/alpha-resolve", () => reflHitHistorical.reflCwbvhDirectAlphaResolveWgsl());
+  add("Refl/world-exact-alpha", () => reflHistorical.reflResolveWorldExactAlphaWgsl());
 
   // Submit module-info queries serially without dispatch so no error masks later labels.
   const results = [];

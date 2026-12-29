@@ -1,13 +1,11 @@
-import { beginNativeComputePass } from "../../../devtools/NativeScopes.js";
-import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
-import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
-import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
-import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import { resolveTextureView } from "../../RenderTargetViews.js";
-import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
-import { NATIVE_TEMPORAL_HASHED_COVERAGE_BIT } from "../../../gpu/FinalPixelAbi.js";
-
+// Test-only frozen FSR3 reference. Original engine/src/render/passes/fsr3/Fsr3FoliagePass.ts at 4c1a4d180; SHA256 d10bb46e68941b10559079793fe6e17c77726d1cb9982d5e854795e145284339.
+// This file is not a production renderer module.
+import { beginNativeComputePass } from "../../../../.test-dist/devtools/NativeScopes.js";
+import { PreparedComputePipeline } from "../../../../.test-dist/gpu/PreparedPipeline.js";
+import { GpuBindGroupCache } from "../../../../.test-dist/gpu/GpuBindGroupResourceCache.js";
+import { resolveTextureView } from "../../../../.test-dist/render/RenderTargetViews.js";
+import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.mjs";
+import { NATIVE_TEMPORAL_HASHED_COVERAGE_BIT } from "../../../../.test-dist/gpu/FinalPixelAbi.js";
 // Local FSR integration, informed by Epic's foliage-only thin geometry coverage
 // analysis. This is not a port of proprietary TSR shaders. The complete local
 // profile is: Bernoulli coverage EMA, neighbourhood statistical reset, depth/
@@ -123,7 +121,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   textureStore(raw_confidence, pixel, vec4f(confidence));
 }
 `;
-
 export const FSR3_FOLIAGE_DIFFUSE_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var state: texture_2d<f32>;
@@ -157,155 +154,129 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   textureStore(relaxation, pixel, vec4f(result));
 }
 `;
-
-interface FoliageInput {
-  mask: ResourceId;
-  depth: ResourceId;
-  motion: ResourceId;
-  luma: ResourceId;
-  receiver: ResourceId;
-  transparency: ResourceId;
-  previous: ResourceId;
-  current: ResourceId;
-  reactive: ResourceId;
-  constants: ResourceId;
-  width: number;
-  height: number;
-}
-
 export class Fsr3FoliagePass {
-  private readonly groups = new GpuBindGroupCache();
-  private readonly measureLayout: GPUBindGroupLayout;
-  private readonly diffuseLayout: GPUBindGroupLayout;
-  private readonly measure: PreparedComputePipeline;
-  private readonly diffuse: PreparedComputePipeline;
-  private readonly sampler: GPUSampler;
-
-  constructor(private readonly device: GPUDevice) {
-    const sampled = (
-      binding: number,
-      sampleType: GPUTextureSampleType = "float"
-    ): GPUBindGroupLayoutEntry => ({ binding, visibility: GPUShaderStage.COMPUTE, texture: { sampleType } });
-    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
-      binding,
-      visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: "uniform" }
-    });
-    const storage = (binding: number, format: GPUTextureFormat): GPUBindGroupLayoutEntry => ({
-      binding,
-      visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: "write-only", format }
-    });
-    this.measureLayout = device.createBindGroupLayout({
-      entries: [
-        sampled(0),
-        sampled(1, "depth"),
-        sampled(2),
-        sampled(3),
-        sampled(4),
-        sampled(5, "unfilterable-float"),
-        sampled(6),
-        { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-        uniform(8),
-        storage(9, "rgba16float"),
-        storage(10, "r8unorm")
-      ]
-    });
-    this.diffuseLayout = device.createBindGroupLayout({
-      entries: [sampled(0), sampled(1), sampled(2), uniform(3), storage(4, "r8unorm")]
-    });
-    const pipeline = (label: string, code: string, layout: GPUBindGroupLayout) =>
-      new PreparedComputePipeline(device, {
-        label,
-        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-        compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" }
-      });
-    this.measure = pipeline("FSR3/Foliage coverage", FSR3_FOLIAGE_MEASURE_WGSL, this.measureLayout);
-    this.diffuse = pipeline("FSR3/Foliage gated relaxation", FSR3_FOLIAGE_DIFFUSE_WGSL, this.diffuseLayout);
-    this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-  }
-
-  async preparePipelines(): Promise<void> {
-    await Promise.all([this.measure.prepare(), this.diffuse.prepare()]);
-  }
-
-  addToGraph(graph: FrameGraph, input: FoliageInput): ResourceId {
-    const measure = graph.add("FSR3/Foliage coverage", input, (data, resources, context) => {
-      const entries: GPUBindGroupEntry[] = [
-        data.mask,
-        data.depth,
-        data.motion,
-        data.previous,
-        data.luma,
-        data.receiver,
-        data.transparency
-      ].map((resource, binding) => ({ binding, resource: resolveTextureView(resources.get(resource)) }));
-      entries.push(
-        { binding: 7, resource: this.sampler },
-        { binding: 8, resource: { buffer: resources.get(data.constants) as GPUBuffer } },
-        { binding: 9, resource: resolveTextureView(resources.get(current)) },
-        { binding: 10, resource: resolveTextureView(resources.get(raw)) }
-      );
-      const pass = beginNativeComputePass(context.encoder as GPUCommandContext, 297, {
-        label: "FSR3/Foliage coverage"
-      });
-      pass.setPipeline(this.measure.requirePrepared());
-      pass.setBindGroup(0, this.groups.create(this.device, { layout: this.measureLayout, entries }));
-      pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
-      pass.end();
-    });
-    for (const resource of [
-      input.mask,
-      input.depth,
-      input.motion,
-      input.previous,
-      input.luma,
-      input.receiver,
-      input.transparency,
-      input.constants
-    ]) {
-      measure.read(resource);
+    device;
+    groups = new GpuBindGroupCache();
+    measureLayout;
+    diffuseLayout;
+    measure;
+    diffuse;
+    sampler;
+    constructor(device) {
+        this.device = device;
+        const sampled = (binding, sampleType = "float") => ({ binding, visibility: GPUShaderStage.COMPUTE, texture: { sampleType } });
+        const uniform = (binding) => ({
+            binding,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "uniform" }
+        });
+        const storage = (binding, format) => ({
+            binding,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: "write-only", format }
+        });
+        this.measureLayout = device.createBindGroupLayout({
+            entries: [
+                sampled(0),
+                sampled(1, "depth"),
+                sampled(2),
+                sampled(3),
+                sampled(4),
+                sampled(5, "unfilterable-float"),
+                sampled(6),
+                { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+                uniform(8),
+                storage(9, "rgba16float"),
+                storage(10, "r8unorm")
+            ]
+        });
+        this.diffuseLayout = device.createBindGroupLayout({
+            entries: [sampled(0), sampled(1), sampled(2), uniform(3), storage(4, "r8unorm")]
+        });
+        const pipeline = (label, code, layout) => new PreparedComputePipeline(device, {
+            label,
+            layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+            compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" }
+        });
+        this.measure = pipeline("FSR3/Foliage coverage", FSR3_FOLIAGE_MEASURE_WGSL, this.measureLayout);
+        this.diffuse = pipeline("FSR3/Foliage gated relaxation", FSR3_FOLIAGE_DIFFUSE_WGSL, this.diffuseLayout);
+        this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
     }
-    const current = measure.write(input.current);
-    const raw = measure.create("FSR3/foliage raw confidence", {
-      kind: "transient_texture",
-      width: input.width,
-      height: input.height,
-      format: "r8unorm",
-      domain: "internal-full",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-    const diffuse = graph.add("FSR3/Foliage gated relaxation", input, (data, resources, context) => {
-      const group = this.groups.create(this.device, {
-        layout: this.diffuseLayout,
-        entries: [
-          { binding: 0, resource: resolveTextureView(resources.get(current)) },
-          { binding: 1, resource: resolveTextureView(resources.get(raw)) },
-          { binding: 2, resource: resolveTextureView(resources.get(data.reactive)) },
-          { binding: 3, resource: { buffer: resources.get(data.constants) as GPUBuffer } },
-          { binding: 4, resource: resolveTextureView(resources.get(output)) }
-        ]
-      });
-      const pass = beginNativeComputePass(context.encoder as GPUCommandContext, 298, {
-        label: "FSR3/Foliage gated relaxation"
-      });
-      pass.setPipeline(this.diffuse.requirePrepared());
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
-      pass.end();
-    });
-    for (const resource of [current, raw, input.reactive, input.constants]) {
-      diffuse.read(resource);
+    async preparePipelines() {
+        await Promise.all([this.measure.prepare(), this.diffuse.prepare()]);
     }
-    const output = diffuse.create("FSR3/foliage relaxation", {
-      kind: "transient_texture",
-      width: input.width,
-      height: input.height,
-      format: "r8unorm",
-      domain: "internal-full",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-    // FrameGraph owns both scratch textures; the runtime owns only history.
-    return output;
-  }
+    addToGraph(graph, input) {
+        const measure = graph.add("FSR3/Foliage coverage", input, (data, resources, context) => {
+            const entries = [
+                data.mask,
+                data.depth,
+                data.motion,
+                data.previous,
+                data.luma,
+                data.receiver,
+                data.transparency
+            ].map((resource, binding) => ({ binding, resource: resolveTextureView(resources.get(resource)) }));
+            entries.push({ binding: 7, resource: this.sampler }, { binding: 8, resource: { buffer: resources.get(data.constants) } }, { binding: 9, resource: resolveTextureView(resources.get(current)) }, { binding: 10, resource: resolveTextureView(resources.get(raw)) });
+            const pass = beginNativeComputePass(context.encoder, 297, {
+                label: "FSR3/Foliage coverage"
+            });
+            pass.setPipeline(this.measure.requirePrepared());
+            pass.setBindGroup(0, this.groups.create(this.device, { layout: this.measureLayout, entries }));
+            pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+            pass.end();
+        });
+        for (const resource of [
+            input.mask,
+            input.depth,
+            input.motion,
+            input.previous,
+            input.luma,
+            input.receiver,
+            input.transparency,
+            input.constants
+        ]) {
+            measure.read(resource);
+        }
+        const current = measure.write(input.current);
+        const raw = measure.create("FSR3/foliage raw confidence", {
+            kind: "transient_texture",
+            width: input.width,
+            height: input.height,
+            format: "r8unorm",
+            domain: "internal-full",
+            usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        });
+        const diffuse = graph.add("FSR3/Foliage gated relaxation", input, (data, resources, context) => {
+            const group = this.groups.create(this.device, {
+                layout: this.diffuseLayout,
+                entries: [
+                    { binding: 0, resource: resolveTextureView(resources.get(current)) },
+                    { binding: 1, resource: resolveTextureView(resources.get(raw)) },
+                    { binding: 2, resource: resolveTextureView(resources.get(data.reactive)) },
+                    { binding: 3, resource: { buffer: resources.get(data.constants) } },
+                    { binding: 4, resource: resolveTextureView(resources.get(output)) }
+                ]
+            });
+            const pass = beginNativeComputePass(context.encoder, 298, {
+                label: "FSR3/Foliage gated relaxation"
+            });
+            pass.setPipeline(this.diffuse.requirePrepared());
+            pass.setBindGroup(0, group);
+            pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+            pass.end();
+        });
+        for (const resource of [current, raw, input.reactive, input.constants]) {
+            diffuse.read(resource);
+        }
+        const output = diffuse.create("FSR3/foliage relaxation", {
+            kind: "transient_texture",
+            width: input.width,
+            height: input.height,
+            format: "r8unorm",
+            domain: "internal-full",
+            usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        });
+        // FrameGraph owns both scratch textures; the runtime owns only history.
+        return output;
+    }
 }

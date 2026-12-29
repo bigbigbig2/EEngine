@@ -1,4 +1,4 @@
-import { captureAmortizationOff,captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { VSM_RESIDENCY_INDIRECT } from "../../gpu/GpuVsmAdmissionAbi.js";
 import { VSM_DIRECTIONAL_RASTER_MAX_BYTES, planVsmDirectionalRasterScratch } from "../../gpu/GpuVsmGeometryAbi.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
@@ -458,7 +458,7 @@ export class VsmAllocatePagesPass {
         encode("clear_hpb_and_header", Math.max(1, Math.ceil(hpbWords / 64)));
         encode("scatter_hpb_dirty", 1, VSM_RESIDENCY_INDIRECT.dirtyCommit);
         encode("reduce_hpb_mips", Math.max(1, cap.clipLevels));
-        if(!captureSceneFieldCandidate()||captureAmortizationOff("revert.sun-smrt-primary"))encode("dilate_smrt_receiver_mask", Math.max(1, Math.ceil(cap.virtualEntryCount / 64)));
+        if((captureAmortizationOff("revert.sun-smrt-primary")))encode("dilate_smrt_receiver_mask", Math.max(1, Math.ceil(cap.virtualEntryCount / 64)));
         pass.end();
       }
     );

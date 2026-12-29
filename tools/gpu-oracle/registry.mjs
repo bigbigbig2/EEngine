@@ -79,12 +79,65 @@ const entries = [
     description: "Actual cooked authored WPO geometry through real standalone and inline world query with same-command wind and independent source reference."
   }),
   Object.freeze({
-    name:"joint-physical-chart",
-    file:"engine/tests/oracle/joint-physical-chart-gpu.mjs",
-    entry:"runJointPhysicalChartGpu",
+    name:"current-field-front-end",
+    file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
+    entry:"runCurrentPlaneOwner",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual ordinary source field terminal owner and exact residual frontier against the original physical shader.",
+    timeoutMs:90000
+  }),
+  Object.freeze({
+    name:"solid-interface-current",
+    file:"engine/tests/oracle/solid-interface-current-gpu.mjs",
+    entry:"runSolidInterfaceCurrentGpu",
     requiredLimits:{maxStorageBuffersPerShaderStage:16},
     timeoutMs:90000,
-    description:"Current actual native material packet dispatch and independent directional chart observation, actual ordinary response replacement; small mechanisms only, no scene/performance."
+    description:"Actual dedicated solid physical seed and same Native packed closure versus complete reference; certified straight exterior source exclusion."
+  }),
+  Object.freeze({
+    name:"local-solid-native-current",
+    file:"engine/tests/oracle/local-solid-native-current-gpu.mjs",
+    entry:"runLocalSolidNativeCurrentGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:260000,
+    description:"Real current local closed solid source produces identical actual Native facts and scalar closure, directly routed to dedicated physical event with real residual."
+  }),
+  Object.freeze({
+    name:"local-solid-full-chain-current",
+    file:"engine/tests/oracle/local-solid-full-chain-current-gpu.mjs",
+    entry:"runLocalSolidFullChainCurrentGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["texture-formats-tier1"],
+    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:280000,
+    description:"Same-command real closed source, same primary and seed, old geometry+Native versus fused current event through actual complete optical waves."
+  }),
+  Object.freeze({
+    name:"current-screen-selection",
+    file:"engine/tests/oracle/current-screen-selection-gpu.mjs",
+    entry:"runCurrentScreenSelectionGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    requiredFeatures:["subgroups"],
+    timeoutMs:45000,
+    description:"Actual production screen probe selection switches coherent groups while preserving every world ray and physical sample."
+  }),
+  Object.freeze({
+    name:"current-source-pending-census",
+    file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
+    entry:"runCurrentSourcePendingCensus",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:15000,
+    description:"Actual current source apply and proof shader distinguishes physical pending causes, with ordinary field still enabled."
+  }),
+  Object.freeze({
+    name:"coarse-atlas-current",
+    file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
+    entry:"runCoarseAtlasCurrentGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:120000,
+    description:"Current actual canonical raw source PSOs, independent current D/I, internal dirty predictor, ordinary recurrence and singular support."
   }),
   Object.freeze({
     name:"joint-secondary-event",
@@ -202,15 +255,6 @@ const entries = [
     allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs:150000,
     description:"Actual shared Glass world-ray authored Le, full native identity/pre-post HDR, actual pending."
-  }),
-  Object.freeze({
-    name:"transport-optical-reconnect",
-    file:"engine/tests/oracle/transport-optical-reconnect-gpu.mjs",
-    entry:"runTransportOpticalReconnectGpu",
-    requiredLimits:{maxStorageBuffersPerShaderStage:16},
-    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/"],
-    timeoutMs:170000,
-    description:"Actual current reciprocal continuous Glass terminal endpoint, physical area PDFs, real occlusion and balance estimator HDR."
   }),
   Object.freeze({
     name:"transport-glass-ordered-solid",
@@ -638,11 +682,11 @@ const entries = [
     description:"Actual current GI service maturity/debt, cap+1, Unknown, true disocclusion and no-demand zero update."
   }),
   Object.freeze({
-    name:"transport-source-incident-current",
-    file:"engine/tests/oracle/transport-source-incident-current-gpu.mjs",
-    entry:"runCurrentSourceIncidentControl",
+    name:"transport-analytic-medium-owner",
+    file:"engine/tests/oracle/transport-analytic-medium-owner-gpu.mjs",
+    entry:"runAnalyticMediumOwnerGpu",
     requiredLimits:{maxStorageBuffersPerShaderStage:16},
-    description:"Actual independent current raw GI source observation, effective mass, known black and source identity."
+    description:"Current actual analytic Air/RGB medium owner, isolated Dirac edge; frozen generic same-ray physical control."
   }),
   Object.freeze({
     name:"fog-rgb-hero",
@@ -2979,6 +3023,15 @@ entry: "runPineMaterialGpu",
     timeoutMs: 120000,
     description:
       "R2.01 unified WorldSceneQuery Lab: zero-consumer 0 B negative control, same 64-ray dump bit-exact across GI ON -> GI OFF toggle with zero BVH rebuild, glass & reflections reachable with GI OFF, geometry/page swap epoch alignment, and missing-asset/unready query never forging escape across Core8/inline/shadow."
+  }),
+  Object.freeze({
+    name:"r202-canonical-inline-source",
+    file:"engine/tests/oracle/r202-finite-stack-closest-hit-gpu.mjs",
+    entry:"runR202CanonicalInlineSourceGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:65000,
+    description:"Single actual current watertight raw Core8 vs standalone source fact comparison; finite domain, source tie, F32 bary and invalid controls."
   }),
   Object.freeze({
     name: "r202-finite-stack-closest-hit",

@@ -22,7 +22,7 @@ import { GiInlineShadowAlphaBatch } from "./gi/GiInlineShadowAlphaBatch.js";
 import { GI_SCENE_HIT_BYTES } from "../shaders/gi/gi_scene_query.js";
 import {giProgramNeedsSourceHeight,giSourceHeightHitBytes} from "../shaders/gi/gi_source_height_context.js";
 import type { GiSceneQuery } from "./gi/GiSceneQuery.js";
-import {GiCurrentRiskProjection} from "./gi/GiCurrentRiskProjection.js";
+import {GiCurrentRiskProjection,giCurrentRiskProjectionPlan} from "./gi/GiCurrentRiskProjection.js";
 import type {GiBroadUncertainRiskResources} from "./gi/GiBroadUncertainRisk.js";
 import {GiDynamicClassifier,GI_DYNAMIC_MASK_WORDS,type GiDynamicStepResult} from "./gi/GiDynamicClassifier.js";
 interface CurrentDynamicSupport {
@@ -191,6 +191,7 @@ export class WorldSceneQuery {
   private riskProjectionPending:Promise<void>|null=null;
   private riskRead:GiBroadUncertainRiskResources|null=null;
   private riskReason="not-requested";
+  private riskFailure:{topBytes:number;count:number;reason:string}|null=null;
   private readonly currentRiskMask=new Uint32Array(GI_DYNAMIC_MASK_WORDS);
   /** Called lazily by the first real geometry consumer, before Sun or GI.
    * All later consumers receive the same command-local change observation. */
@@ -237,12 +238,16 @@ export class WorldSceneQuery {
       return packet;
     }
     if(!this.riskProjectionPending){
+      const plan=giCurrentRiskProjectionPlan(count,topBytes);
+      if(!plan){this.riskReason="actual-tlas-layout-unavailable";return null;}
+      if(this.graphics.vram_governor.transportAvailableBytes<plan.allocationBytes){this.riskReason="projection-resource-unavailable";return null;}
+      if(this.riskFailure?.topBytes===topBytes&&this.riskFailure.count===count){this.riskReason=this.riskFailure.reason;return null;}
       this.riskReason="projection-pending";
       const task=GiCurrentRiskProjection.create(this.graphics,topBytes,count).then(next=>{
         if(this.stopped){void next?.retire();return;}
-        if(next){const old=this.riskProjection;this.riskProjection=next;if(old)this.scheduleRetire(()=>old.retire());}
+        if(next){this.riskFailure=null;const old=this.riskProjection;this.riskProjection=next;if(old)this.scheduleRetire(()=>old.retire());}
         else this.riskReason="projection-resource-unavailable";
-      },error=>{this.riskReason="projection-compile:"+String(error);}).finally(()=>{if(this.riskProjectionPending===task)this.riskProjectionPending=null;});
+      },error=>{const reason="projection-create:"+String(error);this.riskReason=reason;this.riskFailure={topBytes,count,reason};}).finally(()=>{if(this.riskProjectionPending===task)this.riskProjectionPending=null;});
       this.riskProjectionPending=task;
     }
     return null;

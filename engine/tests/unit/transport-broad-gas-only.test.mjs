@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
-import {giSecondaryBroadTraceWgsl} from "../../.test-dist/shaders/gi/gi_secondary_broad_trace.js";
+import {giForwardCurrentFieldOwnerWgsl} from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 
-test("actual authored sky + physical gas removes Air segment binding without dropping physical incident",()=>{
+test("canonical outgoing consumes the actual paid medium segment rather than re-integrating an SDF proxy",()=>{
  const host=readFileSync(new URL("../../src/render/gi/SecondaryTransport.ts",import.meta.url),"utf8");
  const publication=readFileSync(new URL("../../src/render/environment/PhysicalEnvironmentState.ts",import.meta.url),"utf8");
- const code=giSecondaryBroadTraceWgsl(true,"gas",true,true);
+ const code=giForwardCurrentFieldOwnerWgsl(true,true,true,false);
  assert.match(publication,/snapshot\.source === "physical" && snapshot\.aerialPerspectiveEnabled/);
- assert.match(host,/input\.environmentSource==="authored"\?"gas":"fog"/);
- assert.match(host,/broadMode!=="gas"\?\[\{binding:4/);
- assert.match(code,/if broadEnv\.aerial_disabled==0u\{return bad;\}/);
- assert.match(code,/fog_eval_analytic_height_raw\(o,delta\/distance,0\.0,distance/);
- assert.doesNotMatch(code,/@group\(3\) @binding\(4\) var broadMulti/);
- assert.match(code,/if !m\.valid\{owe\(lane\);return;\}L=m\.inscattering\+m\.transmittance\*L/);
- assert.match(code,/let color=local\.rgb\+beta\.rgb\*L/);
- assert.match(code,/paths\[base\]\.x=2u/);
+ const service=host.slice(host.indexOf("const service ="));
+ assert.ok(service.indexOf("mediumSegment(rays,s.hits,args,map,sharedPass)")<service.indexOf("runCurrentField(field,rays,s.hits,s.exactMaterials,args,map)"));
+ assert.match(code,/let tag=fgi_sky_source\(index\).z;if tag!=1.0&&tag!=2.0\{return true;\}/);
+ assert.match(code,/priorLocal.rgb\+priorBeta.rgb\*response.rgb/);
+ assert.match(code,/fgi_set_state_x\(index,2u\)/);
+ assert.doesNotMatch(code,/gi_broad_medium|fog_eval_analytic_height_raw|gi_world_trace_coarse_qualified/);
 });

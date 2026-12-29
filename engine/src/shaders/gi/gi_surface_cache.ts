@@ -1,20 +1,20 @@
-import {GI_SURFACE_ATTACHMENT} from "./gi_surface_attachment.js";
+import {GPU_INSTANCE_RECORD_WGSL} from "../../gpu/GpuInstanceAbi.js";
+import {GI_SURFACE_ATTACHMENT,GI_SURFACE_CACHE_PRIVATE_LAYOUT,GI_COARSE_SURFACE_ATLAS} from "./gi_surface_attachment.js";
 import {ATMOSPHERE_RUNTIME_WGSL} from "../atmosphere/runtime.js";
 import {giBroadUncertainRiskWgsl} from "./gi_broad_uncertain_risk.js";
 import {GI_BROAD_MEDIUM_MATH_WGSL} from "./gi_broad_medium.js";
 import {FOG_ANALYTIC_EXTINCTION_WGSL,FOG_LIGHT_AIR_TRANSMITTANCE_WGSL} from "../atmosphere/fog_analytic_extinction.js";
 import {FOG_TYPES_AND_SAMPLING_WGSL,FOG_CORE_TYPES_WGSL,HG_DRAINE_PHASE_WGSL} from "../atmosphere/height_fog.js";
-import {giCurrentLightingFieldWgsl,GI_CURRENT_LIGHTING_FIELD_BYTES} from "./gi_current_lighting_field.js";
+import {giCurrentLightingFieldWgsl,GI_CURRENT_LIGHTING_FIELD_BYTES,GI_SOURCE_RAY_DEMAND_MASK_WORDS,GI_SOURCE_RAY_DEMAND_RECORD_WGSL} from "./gi_current_lighting_field.js";
 import { giTransportDirtyWgsl } from "./gi_transport_dirty.js";
 import {
   GI_WORLD_TRACE_FINE_GUARANTEED_RADIUS,
-  GI_WORLD_TRACE_KIND,
-  GI_WORLD_TRACE_WGSL,
 } from "./gi_world_trace.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
 import { cloudBindingsWgsl } from "../clouds.js";
-import { giSurfaceWeatherWgsl } from "../native/native_surface_weather.js";
+import { giSurfaceWeatherWgsl,GI_SURFACE_WEATHER_FAR_RESULT_BINDING } from "../native/native_surface_weather.js";
 import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
+import { GI_SOURCE_EXACT_TAG_WGSL } from "./gi_source_exact_tags.js";
 import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
@@ -115,16 +115,14 @@ export const GI_SURFACE_CACHE_VOID_HOLD_BIT = 1 << 21;
 export const GI_SURFACE_CACHE_DYNAMIC_SCENE_BIT = 1 << 22;
 /** Budget control word bit 23 (Card F1): zero active local lights in scene — dirty resetLocal clears E_loc to exact 0.0 in O(1) on frame 0. */
 export const GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS_BIT = 1 << 23;
-/** Budget control word bit 24 (Card F1): clear DIRTY_DEBT_BIT during step_burst_bounce_commit on final burst frame. */
-export const GI_SURFACE_CACHE_STEP_CLEAR_DEBT_BIT = 1 << 24;
 // Actual queried/direct service debt and fulfilled sample maturity are
 // distinct from the radiance filter's effective historical weight.
 export const GI_SURFACE_CACHE_SERVICE_DEBT_BIT=1<<25;
 export const GI_SURFACE_CACHE_SERVICE_PHYSICAL_BIT=1<<26;
-export const GI_SURFACE_CACHE_SERVICE_WORDS=1;
-export const GI_SURFACE_CACHE_SOLVER_LOW_WORDS=2;
+export const GI_SURFACE_CACHE_SERVICE_WORDS=GI_SURFACE_CACHE_PRIVATE_LAYOUT.service;
+export const GI_SURFACE_CACHE_SOLVER_LOW_WORDS=GI_SURFACE_CACHE_PRIVATE_LAYOUT.solverLow;
 // Original first 32 diagnostic/indirect words remain unchanged.
-export const GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS=50;
+export const GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS=51; // [50] speculative area birth candidates; actual source demand retains [0]
 /** Ray control word (frame_control.pad2): bits[0:8) bounce rays per update (0 = 1), bit 8 convergence short window
  * (R2), bit 9 screen-matched local light (R6), bit 10 far snapped VSM, bit 11 SHaRC 2.0 dual-window reset (Card F),
  * bits[16:24) explicit window cap (0 = N_MAX). */
@@ -193,17 +191,12 @@ export const GI_SURFACE_CACHE_WAS_DIRECT_BIT = 1 << 22;
 /** Life-word flag (Card C C2): marks a cell touched by a local dirty box that still owes a birth/update pass. */
 export const GI_SURFACE_CACHE_DIRTY_DEBT_BIT = 1 << 23;
 /** Life-word flag (Card C SHaRC 2.0): per-frame single-writer lock for SH-L2 screen-probe -> world-cache feedback. */
-export const GI_SURFACE_CACHE_FEEDBACK_BIT = 1 << 24;
 export const GI_SURFACE_CACHE_STALE_SUN_BIT = 1 << 25;
 export const GI_SURFACE_CACHE_STALE_LOCAL_BIT = 1 << 26;
 /** Prior decay-input actual query (not same-frame post-update query); receipt and scheduling provenance. */
 export const GI_SURFACE_CACHE_WAS_QUERIED_BIT = 1 << 27;
+export const GI_SURFACE_CACHE_RAY_DEMAND_BIT = 1 << 29; // true current ray needed this retained source
 export const GI_SURFACE_CACHE_SOURCE_SUPPORT_BIT = 1 << 28; // actual birth ray coincides with stored physical sample
-export const GI_SURFACE_CACHE_STRICT_INCIDENT_BIT = 1 << 29; // separate all-support independent outgoing qualification
-// Actual receiver demand, not blanket chart sampling for every recursively
-// touched cell. Decay transfers current to prior just like direct demand.
-export const GI_SURFACE_CACHE_CHART_DEMAND_BIT = 0x40000000;
-export const GI_SURFACE_CACHE_WAS_CHART_DEMAND_BIT = 0x80000000;
 
 /** Hash-table key sentinels (Card C C1):
  * - 0u = never-occupied empty slot (terminates linear probe chain)
@@ -221,14 +214,11 @@ export function giSurfaceCacheKeyIsLive(key: number): boolean {
 /** Geometry Plane 0 (4 words/cell: position.xyz, octNormal), Plane 1 (4 words/cell: cell.xyz, axis | (lod << 3)),
  * material (3 words/cell), indirect (4 words/cell = 16 B/cell: slow E_ind/M_slow + fast L_fast/M_fast + sigma/hyst),
  * sun (1 word/cell), local (2 words/cell), plus keys + life atomic<u32> arrays (1 word/cell each) = 80 B/cell. */
-export const GI_SURFACE_CACHE_GEOMETRY_WORDS = 4;
-export const GI_SURFACE_CACHE_IDENTITY_WORDS = 4;
+export const GI_SURFACE_CACHE_GEOMETRY_WORDS = GI_SURFACE_CACHE_PRIVATE_LAYOUT.geometry;
+export const GI_SURFACE_CACHE_IDENTITY_WORDS = GI_SURFACE_CACHE_PRIVATE_LAYOUT.identity;
 // Private exact birth provenance after existing direction-guidance plane.
-export const GI_SURFACE_CACHE_SOURCE_WORDS = 7;
-/** Independent raw irradiance mean/count, contiguous private plane. */
-export const GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS = 4;
-export const GI_SURFACE_CACHE_PHYSICAL_CHART_WORDS = 36;
-export const GI_SURFACE_CACHE_PHYSICAL_CHART_BASE_WORDS = 9+GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS+GI_SURFACE_CACHE_SERVICE_WORDS+GI_SURFACE_CACHE_SOLVER_LOW_WORDS;
+export const GI_SURFACE_CACHE_SOURCE_WORDS = GI_SURFACE_CACHE_PRIVATE_LAYOUT.source;
+export const GI_SURFACE_CACHE_BASE_WORDS = GI_SURFACE_CACHE_PRIVATE_LAYOUT.baseWords;
 export const GI_SURFACE_CACHE_MATERIAL_WORDS = 3;
 export const GI_SURFACE_CACHE_INDIRECT_WORDS = 4;
 /** Card F SHaRC 2.0 fast-window ray cap (M_fast >= 4), symmetric two-sample z-score threshold (3.0 sigma), and reset count. */
@@ -623,6 +613,8 @@ export class GiSurfaceCacheCpuTable {
 
 const CELL_BYTES_WGSL = /* wgsl */ `
 const GI_SURFACE_CACHE_CAPACITY: u32 = ${GI_SURFACE_CACHE_CAPACITY}u;
+const GI_SC_ATLAS_SLOTS:u32=${GI_COARSE_SURFACE_ATLAS.slots}u;
+const GI_SC_PRECISE_CAPACITY:u32=${GI_SURFACE_CACHE_CAPACITY-GI_COARSE_SURFACE_ATLAS.slots}u;
 const GI_SURFACE_CACHE_S0: f32 = ${GI_SURFACE_CACHE_S0};
 const GI_SURFACE_CACHE_D0: f32 = ${GI_SURFACE_CACHE_D0};
 const GI_SURFACE_CACHE_LIFE: u32 = ${GI_SURFACE_CACHE_LIFE}u;
@@ -646,11 +638,8 @@ const GI_SURFACE_CACHE_DIRECT_BIT: u32 = ${GI_SURFACE_CACHE_DIRECT_BIT}u;
 const GI_SURFACE_CACHE_WAS_DIRECT_BIT: u32 = ${GI_SURFACE_CACHE_WAS_DIRECT_BIT}u;
 const GI_SURFACE_CACHE_WAS_QUERIED_BIT:u32 = ${GI_SURFACE_CACHE_WAS_QUERIED_BIT}u;
 const GI_SURFACE_CACHE_DIRTY_DEBT_BIT: u32 = ${GI_SURFACE_CACHE_DIRTY_DEBT_BIT}u;
-const GI_SURFACE_CACHE_FEEDBACK_BIT: u32 = ${GI_SURFACE_CACHE_FEEDBACK_BIT}u;
+const GI_SC_RAY_DEMAND:u32 = ${GI_SURFACE_CACHE_RAY_DEMAND_BIT}u;
 const GI_SC_SOURCE_SUPPORT:u32 = ${GI_SURFACE_CACHE_SOURCE_SUPPORT_BIT}u;
-const GI_SC_STRICT_INCIDENT:u32 = ${GI_SURFACE_CACHE_STRICT_INCIDENT_BIT}u;
-const GI_SC_CHART_DEMAND:u32 = ${GI_SURFACE_CACHE_CHART_DEMAND_BIT}u;
-const GI_SC_WAS_CHART_DEMAND:u32 = ${GI_SURFACE_CACHE_WAS_CHART_DEMAND_BIT}u;
 const GI_SURFACE_CACHE_STALE_SUN: u32 = ${GI_SURFACE_CACHE_STALE_SUN_BIT}u;
 const GI_SURFACE_CACHE_STALE_LOCAL: u32 = ${GI_SURFACE_CACHE_STALE_LOCAL_BIT}u;
 const GI_SURFACE_CACHE_STALE_DIRECT: u32 = GI_SURFACE_CACHE_STALE_SUN | GI_SURFACE_CACHE_STALE_LOCAL;
@@ -667,7 +656,6 @@ const GI_SURFACE_CACHE_LOCAL_VALID: u32 = 8u;
 const GI_SURFACE_CACHE_SUN_VSM: u32 = 16u;
 // Set only by actual exact split CWBVH transport, never legacy SDF.
 const GI_SURFACE_CACHE_SOURCE_INCIDENT_VALID: u32 = 32u;
-const GI_SC_SOURCE_PARTITION_SAFE:u32=64u;
 const GI_SC_FIELD_VALID:u32=128u;
 `;
 
@@ -702,12 +690,17 @@ fn gi_clf_revoke(slot:u32,sourceCleared:bool){
  gi_surface_cache_geometry[b]=0u;
  gi_surface_cache_geometry[b+1u]=select(gi_surface_cache_geometry[b+1u]&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT|32u),0u,sourceCleared);
  gi_surface_cache_geometry[b+11u]=0u;gi_surface_cache_geometry[b+28u]=0u;gi_surface_cache_geometry[b+26u]=0u;
- if sourceCleared{gi_surface_cache_geometry[b+27u]&=1u;}
+ // Propagation maturity belongs to this actual lighting epoch, not to
+ // the geometry's lifetime. Dirty/light invalidation must not lend a
+ // previous full-depth receipt to the next cold one-edge sample.
+ if sourceCleared{gi_surface_cache_geometry[b+27u]&=1u;}else{gi_surface_cache_geometry[b+27u]&=0xffff00ffu;}
 }
-fn gi_clf_incident_material(m:GiSurfaceCacheMaterialValue)->bool{
- // Even a narrow glossy surface can own useful independent diffuse
- // irradiance; a sharp pure conductor is not an ordinary incident receiver.
- return m.independentKind==0u&&all(m.emission==vec3f(0.0))&&(m.roughness>=.5||any(m.albedo>vec3f(0.0)));
+fn gi_clf_revoke_atlas_direct(slot:u32,h:u32){
+ let b=gi_clf_base(slot);
+ if !gi_clf_indirect_predictor(slot,h){gi_clf_revoke(slot,false);return;}
+ // Geometry/source unchanged: old I is now explicitly predictor only.
+ gi_surface_cache_geometry[b+1u]=(gi_surface_cache_geometry[b+1u]&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT|GI_CLF_BRICK_EDGE|GI_CLF_INDEPENDENT_INDIRECT|GI_CLF_INDIRECT_MEDIUM|32u))|GI_CLF_INDIRECT_DIRTY;
+ gi_surface_cache_geometry[b+28u]=0u;gi_surface_cache_geometry[b+26u]=0u;
 }
 fn gi_clf_outgoing_material(m:GiSurfaceCacheMaterialValue)->bool{
  if m.independentKind!=0u||any(m.emission!=vec3f(0.0)){return false;}
@@ -755,6 +748,13 @@ fn gi_clf_observe(slot:u32,indirect:vec3f,local:vec3f,mx:vec3f,my:vec3f,mz:vec3f
  let epoch=gi_surface_cache_geometry[h+14u];
  if gi_surface_cache_geometry[b+25u]!=epoch{
    gi_clf_revoke(slot,false);gi_surface_cache_geometry[b+25u]=epoch;
+ }
+ if brick&&(gi_surface_cache_geometry[b+1u]&GI_CLF_INDIRECT_DIRTY)!=0u{
+   // At least one new real edge is required; cap old effective support
+   // instead of treating a continuously changed environment as cold black.
+   gi_surface_cache_geometry[b+11u]=min(gi_surface_cache_geometry[b+11u],1u);
+   gi_surface_cache_geometry[b+27u]&=0xffff00ffu;
+   gi_surface_cache_geometry[b+1u]&=~GI_CLF_INDIRECT_DIRTY;
  }
  let level=min(propagation,255u);let previousLevel=(gi_surface_cache_geometry[b+27u]>>8u)&255u;
  let oldStamp=gi_surface_cache_geometry[b];let frame=gi_surface_cache_geometry[h+3u];
@@ -850,6 +850,11 @@ fn gi_clf_edge_proposal(slot:u32,n:vec3f,xi:vec2f)->GiClfEdgeProposal{
  if !(pdf>0.0&&pdf<=3.402823466e38){return ordinary;}
  return GiClfEdgeProposal(d,cosN/(GI_SURFACE_CACHE_PI*pdf),true);
 }
+fn gi_clf_edge_requires_precise(slot:u32)->bool{
+ let b=gi_clf_base(slot);let h=gi_clf_header();if b==0u||h==0u{return true;}
+ if gi_surface_cache_geometry[b+25u]!=gi_surface_cache_geometry[h+14u]{return false;}
+ let debt=gi_surface_cache_geometry[b+26u];return (debt&0x80000000u)!=0u&&((debt>>22u)&511u)>0u;
+}
 fn gi_clf_edge_defer(slot:u32,sequence:u32)->bool{
  let b=gi_clf_base(slot);if b==0u{return false;}
  let debt=gi_surface_cache_geometry[b+26u];
@@ -896,23 +901,22 @@ fn gi_clf_solar_t(slot:u32)->vec3f{
 fn gi_clf_publish_direct_sample(slot:u32,frame:u32,local:vec3f,vis:f32,sunT:vec3f,qualified:bool,projectedSolar:vec4f,localDirection:vec3f){
  let b=gi_clf_base(slot);let h=gi_clf_header();if b==0u||h==0u{return;}
  let flags=gi_surface_cache_geometry[b+1u];let source=gi_surface_cache_source_base(slot);
- if (flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE))!=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE)||
+ if (flags&GI_CLF_SOURCE_SUPPORT)==0u||
    gi_surface_cache_geometry[source]!=gi_surface_cache_geometry[h+2u]||!gi_clf_finite_rgb(local)||!(vis>=0.0&&vis<=1.0)||!all(sunT>=vec3f(0.0))||!all(sunT<=vec3f(1.0)){return;}
- let geom=gi_surface_cache_read_geometry(slot);let mat=gi_surface_cache_read_material(slot);
- if !gi_clf_incident_material(mat){return;}
+ let geom=gi_surface_cache_read_geometry(slot);
  let priorEpoch=gi_surface_cache_geometry[b+25u];let epoch=gi_surface_cache_geometry[h+14u];
  let priorStamp=gi_surface_cache_geometry[b+28u];
  if (flags&128u)!=0u&&!qualified&&priorEpoch==epoch&&priorStamp>0u&&priorStamp<=frame+1u&&((flags&(512u|1024u))!=0u||frame+1u-priorStamp<=16u){return;}
  if priorEpoch!=epoch{gi_clf_revoke(slot,false);gi_surface_cache_geometry[b+25u]=epoch;}
- let albedos=gi_surface_cache_eval_albedos(mat);
  let spectral=projectedSolar.w>0.0;
  let E_sun=select(gi_surface_cache_world.sunIrradiance.xyz*sunT*vis*max(dot(geom.normal,gi_surface_cache_world.sunDirection.xyz),0.0),projectedSolar.xyz,spectral);
- if spectral&&(!gi_clf_finite_rgb(E_sun)||any(E_sun>vec3f(1046528.0))){return;}
- let Lo=mat.emission+(albedos.directBounce/GI_SURFACE_CACHE_PI)*(local+E_sun);
- if !gi_clf_finite_rgb(Lo){return;}
+ if !gi_clf_finite_rgb(E_sun)||!gi_clf_finite_rgb(local+E_sun)||(spectral&&any(E_sun>vec3f(1046528.0))){return;}
+ let ownsOutgoing=(flags&(GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT))==(GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT);
+ var mat:GiSurfaceCacheMaterialValue;var albedos:GiSurfaceCacheAlbedos;var Lo=vec3f(-1.0);
+ if ownsOutgoing{mat=gi_surface_cache_read_material(slot);albedos=gi_surface_cache_eval_albedos(mat);Lo=mat.emission+(albedos.directBounce/GI_SURFACE_CACHE_PI)*(local+E_sun);}
  let brick=qualified&&(bitcast<u32>(gi_surface_cache_world.sunDirection.w)&64u)!=0u;
  let blend=priorEpoch==epoch&&priorStamp>0u&&priorStamp<=frame+1u&&(brick||frame+1u-priorStamp<=16u)&&((flags&128u)!=0u)==qualified&&((flags&4096u)!=0u)==spectral;
- gi_clf_write_rgb(b+29u,select(Lo,mix(gi_clf_rgb(b+29u),Lo,.25),blend));
+ if ownsOutgoing{let old=gi_clf_rgb(b+29u);let valid=gi_clf_finite_rgb(Lo);let next=select(Lo,mix(old,Lo,.25),blend&&valid&&gi_clf_finite_rgb(old));gi_clf_write_rgb(b+29u,select(vec3f(-1.0),next,gi_clf_finite_rgb(next)));}
  if brick{
    let oldLocal=gi_clf_rgb(b+2u);let newLocal=select(local,mix(oldLocal,local,.25),blend);
    let oldDir=gi_clf_oct(gi_surface_cache_geometry[b+24u])*(f32((gi_surface_cache_geometry[b+27u]>>3u)&31u)/31.0);
@@ -928,15 +932,15 @@ fn gi_clf_publish_direct_sample(slot:u32,frame:u32,local:vec3f,vis:f32,sunT:vec3
  let t=vec3u(round(clamp(sunT,vec3f(0.0),vec3f(1.0))*vec3f(31.0,63.0,31.0)));
  gi_surface_cache_geometry[b+27u]=(gi_surface_cache_geometry[b+27u]&65535u)|((t.x|(t.y<<5u)|(t.z<<11u))<<16u);
  if spectral{gi_surface_cache_geometry[b+27u]=(gi_surface_cache_geometry[b+27u]&65535u)|((gi_surface_cache_geometry[h+13u]&65535u)<<16u);}
- gi_surface_cache_geometry[b+1u]=(gi_surface_cache_geometry[b+1u]&~(128u|1024u|2048u|4096u))|64u|select(0u,128u,qualified)|select(0u,1024u,brick)|select(0u,4096u,spectral);
+ gi_surface_cache_geometry[b+1u]=(gi_surface_cache_geometry[b+1u]&~(128u|1024u|2048u|4096u|GI_CLF_OUTGOING_VALID))|64u|select(0u,128u,qualified)|select(0u,1024u,brick)|select(0u,4096u,spectral);
  gi_surface_cache_geometry[b+28u]=frame+1u;
  let published=gi_surface_cache_geometry[b+1u];
  if brick&&(published&512u)!=0u&&gi_clf_indirect_current(slot,h)&&gi_clf_solar_current(b,h,published){
    let varRatio=bitcast<f32>(gi_surface_cache_geometry[b+9u]);
    if varRatio>=0.0&&varRatio<3.402823466e38{
      gi_surface_cache_geometry[b+1u]=published|GI_CLF_VALID;
-     gi_surface_cache_geometry[b]=frame+1u;
-     if (published&GI_CLF_OUTGOING_SUPPORT)!=0u&&gi_clf_outgoing_material(mat){
+     gi_surface_cache_geometry[b]=frame+1u;atomicAnd(&gi_surface_cache_life[slot],~GI_SC_RAY_DEMAND);
+     if ownsOutgoing&&(published&GI_CLF_OUTGOING_SUPPORT)!=0u&&gi_clf_outgoing_material(mat)&&gi_clf_finite_rgb(gi_clf_rgb(b+29u)){
        let full=gi_clf_rgb(b+29u)+(albedos.bounce/GI_SURFACE_CACHE_PI)*gi_clf_rgb(b+5u);
        if gi_clf_finite_rgb(full){gi_clf_write_rgb(b+17u,full);gi_surface_cache_geometry[b+1u]|=GI_CLF_OUTGOING_VALID;}
      }
@@ -957,9 +961,10 @@ fn gi_clf_publish(slot:u32,frame:u32){
    gi_surface_cache_geometry[b+25u]!=ageEpoch||(brick&&!brickDirectReady)||gi_surface_cache_geometry[b+11u]<select(2u,1u,brick||level==1u)||(!brick&&!mediaField&&(gi_sc_service_read(slot)&255u)<2u){
    let independent=gi_clf_indirect_current(slot,h)&&
      gi_surface_cache_geometry[source]==gi_surface_cache_geometry[h+2u]&&(state==GI_SURFACE_CACHE_STATE_READY||state==GI_SURFACE_CACHE_STATE_PENDING);
-   if !independent{gi_surface_cache_geometry[b]=0u;}
+   let predictor=(flags&GI_CLF_INDIRECT_DIRTY)!=0u&&gi_clf_indirect_predictor(slot,h)&&gi_surface_cache_geometry[source]==gi_surface_cache_geometry[h+2u];
+   if !independent&&!predictor{gi_surface_cache_geometry[b]=0u;}
    gi_surface_cache_geometry[b+1u]=(flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT))|
-     select(0u,GI_CLF_INDEPENDENT_INDIRECT|GI_CLF_INDIRECT_MEDIUM|GI_CLF_BRICK_EDGE,independent);return;
+     select(0u,GI_CLF_INDEPENDENT_INDIRECT|GI_CLF_INDIRECT_MEDIUM|GI_CLF_BRICK_EDGE,independent||predictor)|select(0u,GI_CLF_INDIRECT_DIRTY,predictor);return;
  }
  if gi_surface_cache_geometry[b+26u]!=frame{return;}
  var indirect=gi_surface_cache_read_indirect_solver(slot);var local=gi_surface_cache_read_local(slot);
@@ -974,28 +979,9 @@ fn gi_clf_publish(slot:u32,frame:u32){
    gi_surface_cache_geometry[b+1u]&=~(GI_CLF_VALID|GI_CLF_OUTGOING_VALID);return;
  }
  gi_clf_write_rgb(b+2u,local.xyz);var incoming=indirect.xyz;var extra=0u;
- // Only the independent actual complete physical chart can supply an
- // explicitly medium-qualified indirect field. Use it when local energy
- // is zero so its real directional moments can be transferred coherently.
  if mediaField{extra|=GI_CLF_INDIRECT_MEDIUM;}
  if (flags&512u)!=0u{extra|=512u;}
  if (flags&GI_CLF_INDEPENDENT_INDIRECT)!=0u{extra|=GI_CLF_INDEPENDENT_INDIRECT;}
- let chart=gi_surface_cache_physical_chart_publication();
- let ch=gi_surface_cache_physical_chart_header(slot,chart.x);
- if !mediaField&&all(local.xyz==vec3f(0.0))&&chart.z==1u&&ch.y==8u&&ch.w==0u&&ch.z<=frame&&frame-ch.z<=16u{
-   var total=vec3f(0);var mx=vec3f(0);var my=vec3f(0);var mz=vec3f(0);
-   for(var k=0u;k<8u;k++){let sample=gi_surface_cache_physical_chart_sample(slot,k);total+=sample.radiance;mx+=sample.radiance*sample.direction.x;my+=sample.radiance*sample.direction.y;mz+=sample.radiance*sample.direction.z;}
-   if gi_clf_finite_rgb(total){
-     incoming=total*(GI_SURFACE_CACHE_PI/8.0);let inv=vec3f(1.0)/max(total,vec3f(1.0e-20));
-     // Do not overwrite the persistent ordinary moment estimator: chart
-     // response is separately flagged only if its directional support
-     // remains compatible with the existing actual low-order witness.
-     let storedX=vec3f(gi_clf_moment(b,0u),gi_clf_moment(b,1u),gi_clf_moment(b,2u));
-     let storedY=vec3f(gi_clf_moment(b,3u),gi_clf_moment(b,4u),gi_clf_moment(b,5u));
-     let storedZ=vec3f(gi_clf_moment(b,6u),gi_clf_moment(b,7u),gi_clf_moment(b,8u));
-     if all(abs(mx*inv-storedX)<vec3f(.2))&&all(abs(my*inv-storedY)<vec3f(.2))&&all(abs(mz*inv-storedZ)<vec3f(.2)){extra|=GI_CLF_INDIRECT_MEDIUM;}else{incoming=indirect.xyz;}
-   }
- }
  gi_clf_write_rgb(b+5u,incoming);
  if !brick&&(flags&(2048u|4096u))==0u{gi_surface_cache_geometry[b+8u]=bitcast<u32>(sun.x);}gi_surface_cache_geometry[b+9u]=bitcast<u32>(ratio);
  let geom=gi_surface_cache_read_geometry(slot);let material=gi_surface_cache_read_material(slot);
@@ -1005,11 +991,13 @@ fn gi_clf_publish(slot:u32,frame:u32){
    let E_sun=gi_surface_cache_world.sunIrradiance.xyz*sunT*sun.x*max(dot(geom.normal,gi_surface_cache_world.sunDirection.xyz),0.0);
    // Direct source is independently visible and medium qualified. A brick
    // estimate is D + K L, never the older complete-depth readiness gate.
-   let Lo=select((albedos.directBounce/GI_SURFACE_CACHE_PI)*(local.xyz+E_sun),gi_clf_rgb(b+29u),brick||(flags&(2048u|4096u))!=0u)+(albedos.bounce/GI_SURFACE_CACHE_PI)*incoming;
-   if gi_clf_finite_rgb(Lo){gi_clf_write_rgb(b+17u,Lo);extra|=GI_CLF_OUTGOING_VALID;}
+   let directLo=select((albedos.directBounce/GI_SURFACE_CACHE_PI)*(local.xyz+E_sun),gi_clf_rgb(b+29u),brick||(flags&(2048u|4096u))!=0u);
+   let Lo=directLo+(albedos.bounce/GI_SURFACE_CACHE_PI)*incoming;
+   if gi_clf_finite_rgb(directLo)&&gi_clf_finite_rgb(Lo){gi_clf_write_rgb(b+17u,Lo);extra|=GI_CLF_OUTGOING_VALID;}
  }
  gi_surface_cache_geometry[b+1u]=(flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT))|select(GI_CLF_VALID,256u,!brick&&level<2u)|extra;
  gi_surface_cache_geometry[b]=frame+1u;
+ if (gi_surface_cache_geometry[b+1u]&GI_CLF_VALID)!=0u{atomicAnd(&gi_surface_cache_life[slot],~GI_SC_RAY_DEMAND);}
 }
 
 
@@ -1066,94 +1054,7 @@ fn gi_surface_cache_pack_identity_meta(axis: u32, lod: u32) -> u32 {
 fn gi_surface_cache_source_base(slot:u32)->u32 {
   return GI_SURFACE_CACHE_CAPACITY * 9u + slot * ${GI_SURFACE_CACHE_SOURCE_WORDS}u;
 }
-fn gi_surface_cache_source_incident_base(slot:u32)->u32 {
-  return GI_SURFACE_CACHE_CAPACITY * (9u+${GI_SURFACE_CACHE_SOURCE_WORDS}u) + slot*${GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS}u;
-}
-fn gi_surface_cache_has_physical_chart()->bool {let n=arrayLength(&gi_surface_cache_geometry);let old=GI_SURFACE_CACHE_CAPACITY*(${GI_SURFACE_CACHE_PHYSICAL_CHART_BASE_WORDS}u+36u)+4u;return n==old||n>=old+${GI_CURRENT_LIGHTING_FIELD_BYTES/4}u;}
-fn gi_surface_cache_physical_chart_base(slot:u32)->u32 {
- return GI_SURFACE_CACHE_CAPACITY*${GI_SURFACE_CACHE_PHYSICAL_CHART_BASE_WORDS}u+slot*36u;
-}
-fn gi_surface_cache_physical_chart_publication()->vec4u {
- let b=GI_SURFACE_CACHE_CAPACITY*(${GI_SURFACE_CACHE_PHYSICAL_CHART_BASE_WORDS}u+36u);
- if !gi_surface_cache_has_physical_chart()||b+3u>=arrayLength(&gi_surface_cache_geometry){return vec4u(0u);}
- return vec4u(gi_surface_cache_geometry[b],gi_surface_cache_geometry[b+1u],gi_surface_cache_geometry[b+2u],gi_surface_cache_geometry[b+3u]);
-}
-fn gi_surface_cache_physical_chart_header(slot:u32,epoch:u32)->vec4u {
- let b=gi_surface_cache_physical_chart_base(slot);
- if !gi_surface_cache_has_physical_chart()||b+35u>=arrayLength(&gi_surface_cache_geometry)||gi_surface_cache_geometry[b]!=epoch{return vec4u(0u);}
- return vec4u(gi_surface_cache_geometry[b],gi_surface_cache_geometry[b+1u]&255u,gi_surface_cache_geometry[b+2u],gi_surface_cache_geometry[b+3u]);
-}
-struct GiPhysicalChartSample { direction:vec3f, radiance:vec3f }
-fn gi_surface_cache_physical_chart_sample(slot:u32,index:u32)->GiPhysicalChartSample {
- let b=gi_surface_cache_physical_chart_base(slot)+4u+index*4u;
- if !gi_surface_cache_has_physical_chart()||index>=8u||b+3u>=arrayLength(&gi_surface_cache_geometry){return GiPhysicalChartSample(vec3f(0.0),vec3f(0.0));}
- return GiPhysicalChartSample(gi_surface_cache_oct_decode(unpack2x16snorm(gi_surface_cache_geometry[b])),bitcast<vec3f>(vec3u(gi_surface_cache_geometry[b+1u],gi_surface_cache_geometry[b+2u],gi_surface_cache_geometry[b+3u])));
-}
-fn gi_surface_cache_clear_physical_chart(slot:u32){
- let b=gi_surface_cache_physical_chart_base(slot);
- if gi_surface_cache_has_physical_chart()&&b+35u<arrayLength(&gi_surface_cache_geometry){gi_surface_cache_geometry[b+1u]=0u;gi_surface_cache_geometry[b+3u]=0u;}
-}
-fn gi_surface_cache_observe_physical_chart(slot:u32,header:vec4u,rgb:vec3f){
- let b=gi_surface_cache_physical_chart_base(slot);
- if !gi_surface_cache_has_physical_chart()||b+35u>=arrayLength(&gi_surface_cache_geometry)||header.w==0u{return;}
- if gi_surface_cache_geometry[b]!=header.x{gi_surface_cache_geometry[b]=header.x;gi_surface_cache_geometry[b+1u]=0u;gi_surface_cache_geometry[b+3u]=0u;}
- let previous=gi_surface_cache_geometry[b+1u];
- gi_surface_cache_geometry[b+2u]=header.y;
- if header.w!=2u{
-  gi_surface_cache_geometry[b+1u]=0u;gi_surface_cache_geometry[b+3u]=min(gi_surface_cache_geometry[b+3u],0xfffffffeu)+1u;return;
- }
- let cursor=(previous>>8u)&7u;let dst=b+4u+cursor*4u;let value=bitcast<vec3u>(rgb);
- gi_surface_cache_geometry[dst]=header.z;gi_surface_cache_geometry[dst+1u]=value.x;gi_surface_cache_geometry[dst+2u]=value.y;gi_surface_cache_geometry[dst+3u]=value.z;
- let count=min((previous&255u)+1u,8u);gi_surface_cache_geometry[b+1u]=count|(((cursor+1u)&7u)<<8u);
- if count==8u{gi_surface_cache_geometry[b+3u]=0u;}
-}
-fn gi_surface_cache_clear_source_incident(slot:u32) {
-  let b=gi_surface_cache_source_incident_base(slot);
-  if b+3u<arrayLength(&gi_surface_cache_geometry){gi_surface_cache_geometry[b+3u]=0u;}
-  atomicAnd(&gi_surface_cache_life[slot],~GI_SC_STRICT_INCIDENT);
-}
-fn gi_surface_cache_source_incident_raw(slot:u32)->vec4f {
-  let b=gi_surface_cache_source_incident_base(slot);
-  if slot>=GI_SURFACE_CACHE_CAPACITY||b+3u>=arrayLength(&gi_surface_cache_geometry){return vec4f(0.0);}
-  let count=bitcast<f32>(gi_surface_cache_geometry[b+3u]);
-  if !(count>=1.0&&count<=16777216.0){return vec4f(0.0);}
-  let rgb=bitcast<vec3f>(vec3u(gi_surface_cache_geometry[b],gi_surface_cache_geometry[b+1u],gi_surface_cache_geometry[b+2u]));
-  if !all(rgb>=vec3f(0.0))||!all(rgb<=vec3f(3.402823e38)){return vec4f(0.0);}
-  return vec4f(rgb,count);
-}
-// A complete current world-solver tuple is not automatically a fully
-// independent strict incident estimate. Its actual first directions can
-// resolve through solver-internal READY seeds or scalar packed outgoing.
-// Strict consumers (including legacy direct cache helpers) may not use it.
-fn gi_surface_cache_source_incident(slot:u32)->vec4f {
-  if slot>=GI_SURFACE_CACHE_CAPACITY||(atomicLoad(&gi_surface_cache_life[slot])&GI_SC_STRICT_INCIDENT)==0u{return vec4f(0.0);}
-  return gi_surface_cache_source_incident_raw(slot);
-}
-fn gi_surface_cache_observe_source_incident(slot:u32,sample:vec3f,count:f32,reset:bool,currentSolverWindow:f32) {
-  let b=gi_surface_cache_source_incident_base(slot);
-  let source=gi_surface_cache_source_base(slot);
-  let serial=bitcast<u32>(gi_surface_cache_world.sunIrradiance.w);
-  if serial==0u||b+3u>=arrayLength(&gi_surface_cache_geometry)||gi_surface_cache_geometry[source]!=serial||
-     !(count>=1.0)||!all(sample>=vec3f(0.0))||!all(sample<=vec3f(3.402823e38)){return;}
-  // The stored value is incident irradiance, BEFORE the receiving material.
-  // A separately evaluated true Lambert diffuse component may consume it;
-  // no directional specular outgoing is stored or inferred here.
-  // The recursive solver product currently has no all-direction independent
-  // outgoing certificate. Never upgrade a solver sample to strict incident.
-  atomicAnd(&gi_surface_cache_life[slot],~GI_SC_STRICT_INCIDENT);
-  let old=gi_surface_cache_source_incident_raw(slot);
-  // Actual raw complete tuple observations of the CURRENT recursive
-  // field. Use the same solver independently scheduled history envelope,
-  // never legacy seed, screen feedback or coplanar neighbour values. .w is
-  // effective observed sample mass rather than cumulative lifetime rays.
-  let prior=select(min(old.w,max(currentSolverWindow-count,0.0)),0.0,reset);
-  let total=prior+count;
-  let mean=select(old.xyz+(sample-old.xyz)*(count/total),sample,prior==0.0);
-  let rgb=bitcast<vec3u>(mean);
-  gi_surface_cache_geometry[b]=rgb.x;gi_surface_cache_geometry[b+1u]=rgb.y;gi_surface_cache_geometry[b+2u]=rgb.z;
-  gi_surface_cache_geometry[b+3u]=bitcast<u32>(min(total,max(currentSolverWindow,1.0)));
-}
-const GI_SC_SERVICE_BASE=GI_SURFACE_CACHE_CAPACITY*(9u+${GI_SURFACE_CACHE_SOURCE_WORDS}u+${GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS}u);
+const GI_SC_SERVICE_BASE=GI_SURFACE_CACHE_CAPACITY*(9u+${GI_SURFACE_CACHE_SOURCE_WORDS}u);
 const GI_SC_SERVICE_PENDING=1u<<16u;
 const GI_SC_SERVICE_DIRECT=1u<<17u;
 fn gi_sc_service_read(slot:u32)->u32{
@@ -1198,10 +1099,8 @@ fn gi_sc_service_request(slot:u32,queried:bool,direct:bool)->u32{
 }
 fn gi_surface_cache_clear_source(slot:u32) {
   gi_clf_revoke(slot,true);
-  gi_surface_cache_clear_physical_chart(slot);
-  atomicAnd(&gi_surface_cache_life[slot],~(GI_SC_SOURCE_SUPPORT|GI_SC_CHART_DEMAND|GI_SC_WAS_CHART_DEMAND));
+  atomicAnd(&gi_surface_cache_life[slot],~(GI_SC_SOURCE_SUPPORT));
   gi_sc_service_reset(slot);
-  gi_surface_cache_clear_source_incident(slot);
   let b=gi_surface_cache_source_base(slot);
   if b+6u<arrayLength(&gi_surface_cache_geometry){gi_surface_cache_geometry[b]=0u;}
 }
@@ -1229,64 +1128,6 @@ fn gi_surface_cache_source_matches(slot:u32, identity:vec4u, geometry:vec4u, lea
     gi_surface_cache_geometry[b+4u]==geometry.y &&
     gi_surface_cache_geometry[b+5u]==geometry.z &&
     gi_surface_cache_geometry[b+6u]==geometry.w;
-}
-
-// Current incident at an actual source chart. w=1 requires a separate strict
-// full-support incoming certificate as well as same-position support; w=2 is
-// explicitly provisional recursive or spatial reconstruction, not final P/C.
-// Never extrapolate, use a different primitive, or consume a solver seed.
-fn gi_surface_cache_current_chart_indirect(p:vec3f,n:vec3f,identity:vec4u,geometry:vec4u,lease:u32)->vec4f {
-  if lease==0u||lease!=bitcast<u32>(gi_surface_cache_world.sunIrradiance.w)||identity.x!=1u||
-     !all(abs(p)<=vec3f(3.402823e38))||!all(abs(n)<=vec3f(1.0001))||dot(n,n)<0.999{return vec4f(0.0);}
-  let center=gi_surface_cache_lookup_existing(p,n);
-  if center.found&&gi_surface_cache_source_matches(center.slot,identity,geometry,lease){
-    let life=atomicLoad(&gi_surface_cache_life[center.slot]);
-    let g=gi_surface_cache_read_geometry(center.slot);let ind=gi_surface_cache_source_incident_raw(center.slot);
-    if (life&GI_SC_SOURCE_SUPPORT)!=0u&&(life&GI_SURFACE_CACHE_STALE_DIRECT)==0u&&
-       (gi_sc_service_read(center.slot)&255u)>0u&&ind.w>0.0&&dot(g.normal,n)>0.9999&&length(g.position-p)<=1e-6 {
-      gi_sc_mark_actual_slot(center.slot,GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
-      if (life&GI_SC_STRICT_INCIDENT)!=0u{return vec4f(ind.xyz,1.0);}
-      return vec4f(ind.xyz,2.0); // exact receiver location, provisional recursive estimate
-    }
-  }
-  // Use the actual native fine chart lattice, not a widened equality
-  // tolerance. Spatial reconstruction requires the receiver to lie inside
-  // a nondegenerate triangle of mature samples ON THE SAME source triangle.
-  let distance=length(p-gi_surface_cache_world.referenceCamera.xyz);
-  let lod=u32(clamp(floor(log2(max(distance,GI_SURFACE_CACHE_D0)/GI_SURFACE_CACHE_D0)),0.0,4.0));
-  if lod>1u{return vec4f(0.0);} // coarse world cells have no near-field claim
-  let s=GI_SURFACE_CACHE_S0*exp2(f32(lod));let axis=gi_surface_cache_axis(n);let normalAxis=axis>>1u;
-  let uAxis=select(0u,1u,normalAxis==0u);let vAxis=select(2u,1u,normalAxis==2u);
-  let pc=p/s;let base=vec3i(floor(pc));let uv=vec2i(floor(vec2f(pc[uAxis],pc[vAxis])-vec2f(0.5)));
-  let n0=base[normalAxis];let n1=n0+select(1,-1,pc[normalAxis]-f32(n0)<0.5);
-  var positions:array<vec2f,4>;var radiance:array<vec3f,4>;var slots:array<u32,4>;var count=0u;
-  for(var corner=0u;corner<4u;corner++){
-    var c=base;c[uAxis]=uv.x+i32(corner&1u);c[vAxis]=uv.y+i32(corner>>1u);
-    var chosen=0xffffffffu;var bestD=3.402823e38;var chosenP=vec2f(0.0);var chosenL=vec3f(0.0);
-    for(var face=0u;face<2u;face++){
-      c[normalAxis]=select(n0,n1,face==1u);
-      let found=gi_surface_cache_find_ready_readonly_cell(c,axis,lod);if found<0{continue;}
-      let slot=u32(found);if !gi_surface_cache_source_matches(slot,identity,geometry,lease){continue;}
-      let life=atomicLoad(&gi_surface_cache_life[slot]);if (life&GI_SC_SOURCE_SUPPORT)==0u||(life&GI_SURFACE_CACHE_STALE_DIRECT)!=0u||(gi_sc_service_read(slot)&255u)<8u{continue;}
-      let g=gi_surface_cache_read_geometry(slot);let ind=gi_surface_cache_source_incident_raw(slot);let d=g.position-p;
-      if ind.w<4.0||dot(g.normal,n)<=0.9999||abs(dot(d,n))>0.001||length(d)>s*1.41421356237{continue;}
-      let d2=dot(d,d);if d2<bestD{chosen=slot;bestD=d2;chosenP=vec2f(d[uAxis],d[vAxis])/s;chosenL=ind.xyz;}
-    }
-    if chosen!=0xffffffffu{slots[count]=chosen;positions[count]=chosenP;radiance[count]=chosenL;count++;}
-  }
-  for(var a=0u;a<count;a++) {for(var b=a+1u;b<count;b++){for(var c=b+1u;c<count;c++){
-    let q=positions[a];let e=positions[b]-q;let f=positions[c]-q;
-    let det=e.x*f.y-e.y*f.x;if abs(det)<=1e-5{continue;}
-    let wb=(-q.x*f.y+q.y*f.x)/det;let wc=(-e.x*q.y+e.y*q.x)/det;let wa=1.0-wb-wc;
-    if min(wa,min(wb,wc))<0.0||max(wa,max(wb,wc))>1.0{continue;}
-    let incoming=wa*radiance[a]+wb*radiance[b]+wc*radiance[c];
-    if !all(incoming>=vec3f(0.0))||!all(incoming<=vec3f(3.402823e38)){continue;}
-    gi_sc_mark_actual_slot(slots[a],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
-    gi_sc_mark_actual_slot(slots[b],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
-    gi_sc_mark_actual_slot(slots[c],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
-    return vec4f(incoming,2.0);
-  }}}
-  return vec4f(0.0);
 }
 
 fn gi_surface_cache_write_identity(slot: u32, cell: vec3i, axis: u32, lod: u32) {
@@ -1590,12 +1431,6 @@ fn gi_surface_cache_lookup_or_create(p: vec3f, n: vec3f, wideBirth: bool) -> GiS
 // Retained VG source rows share the existing arena/active scheduler but
 // have their own full physical source key. Legacy p/n lookups cannot
 // accidentally claim these rows: the high identity-meta bit differs.
-fn gi_surface_cache_source_meta(p:vec3f,n:vec3f,cell:vec3i,lod:u32)->u32{
- let size=GI_SURFACE_CACHE_S0*exp2(f32(lod));let axis=gi_surface_cache_axis(n);
- let plane=axis>>1u;let subdivisions=max(1.0,ceil(size/.025));
- let local=clamp(p[plane]/size-f32(cell[plane]),0.0,.999999);
- return gi_surface_cache_pack_identity_meta(axis,lod)|0x80000000u|(u32(local*subdivisions)<<6u);
-}
 fn gi_surface_cache_source_seed(cell:vec3i,sourceMeta:u32,source:vec4u)->u32{
  let attached=(sourceMeta&${GI_SURFACE_ATTACHMENT.attached}u)!=0u;
  let stableMeta=select(sourceMeta,sourceMeta&${GI_SURFACE_ATTACHMENT.stableMask}u,attached);
@@ -1609,25 +1444,7 @@ fn gi_surface_cache_retained_key_matches(slot:u32,cell:vec3i,sourceMeta:u32,sour
  return all(vec3u(gi_surface_cache_geometry[at],gi_surface_cache_geometry[at+1u],gi_surface_cache_geometry[at+2u])==bitcast<vec3u>(cell))&&
    (select(gi_surface_cache_geometry[at+3u],gi_surface_cache_geometry[at+3u]&${GI_SURFACE_ATTACHMENT.stableMask}u,(sourceMeta&${GI_SURFACE_ATTACHMENT.attached}u)!=0u)==select(sourceMeta,sourceMeta&${GI_SURFACE_ATTACHMENT.stableMask}u,(sourceMeta&${GI_SURFACE_ATTACHMENT.attached}u)!=0u))&&all(vec4u(gi_surface_cache_geometry[src+1u],gi_surface_cache_geometry[src+2u],gi_surface_cache_geometry[src+3u],gi_surface_cache_geometry[src+4u])==source);
 }
-fn gi_surface_cache_lookup_or_create_source(p:vec3f,n:vec3f,lod:u32,identity:vec4u,geometry:vec4u,attachment:vec4u,frame:u32)->GiSurfaceCacheSlot{
- var result:GiSurfaceCacheSlot;
- let size=GI_SURFACE_CACHE_S0*exp2(f32(lod));let spatialCell=vec3i(floor(p/size));
- let attached=(attachment.w&2u)!=0u;
- let cell=select(spatialCell,bitcast<vec3i>(attachment.xyz),attached);
- let sourceMeta=select(gi_surface_cache_source_meta(p,n,spatialCell,lod),
-    gi_surface_cache_pack_identity_meta(gi_surface_cache_axis(n),lod)|${(GI_SURFACE_ATTACHMENT.retained|GI_SURFACE_ATTACHMENT.attached)>>>0}u|((attachment.w&1u)<<6u)|((frame&${GI_SURFACE_ATTACHMENT.frameMask}u)<<7u),attached);
- let source=vec4u(identity.yz,geometry.xy);
- let seed=gi_surface_cache_source_seed(cell,sourceMeta,source);let check=gi_surface_cache_checksum(seed);let primary=seed%GI_SURFACE_CACHE_CAPACITY;
- var free=0xffffffffu;var freeKey=GI_SURFACE_CACHE_KEY_EMPTY;var blocked=false;
- for(var probe=0u;probe<8u;probe++){
-   let slot=(primary+probe)%GI_SURFACE_CACHE_CAPACITY;let key=atomicLoad(&gi_surface_cache_keys[slot]);
-   if key==GI_SURFACE_CACHE_KEY_CLAIMING{blocked=true;continue;}
-   if key==check&&gi_surface_cache_retained_key_matches(slot,cell,sourceMeta,source){return GiSurfaceCacheSlot(slot,true,false);}
-   if key==GI_SURFACE_CACHE_KEY_TOMBSTONE&&free==0xffffffffu{free=slot;freeKey=key;}
-   if key==GI_SURFACE_CACHE_KEY_EMPTY{if free==0xffffffffu{free=slot;freeKey=key;}break;}
- }
- if free==0xffffffffu||blocked{return result;}
- if !atomicCompareExchangeWeak(&gi_surface_cache_keys[free],freeKey,GI_SURFACE_CACHE_KEY_CLAIMING).exchanged{return result;}
+fn gi_surface_cache_initialize_retained(free:u32,p:vec3f,n:vec3f,cell:vec3i,sourceMeta:u32,lod:u32,identity:vec4u,geometry:vec4u)->GiSurfaceCacheSlot{
  atomicStore(&gi_surface_cache_life[free],GI_SURFACE_CACHE_LIFE|(GI_SURFACE_CACHE_STATE_NEW<<16u)|GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
  let b=gi_clf_base(free);if b!=0u{gi_surface_cache_geometry[b+27u]=1u;gi_surface_cache_geometry[b+1u]=0u;}
  gi_surface_cache_write_geometry(free,p,n);
@@ -1642,8 +1459,91 @@ fn gi_surface_cache_lookup_or_create_source(p:vec3f,n:vec3f,lod:u32,identity:vec
  // Existing decay is the ordered publication boundary for this CLAIMING key.
  return GiSurfaceCacheSlot(free,true,true);
 }
+fn gi_surface_cache_lookup_or_create_atlas(p:vec3f,n:vec3f,identity:vec4u,geometry:vec4u)->GiSurfaceCacheSlot{
+ var result:GiSurfaceCacheSlot;let h=gi_clf_header();let card=gi_clf_card_context(p,n,identity,geometry,h);if !card.valid{return result;}
+ let lod=gi_atlas_lod(p,gi_surface_cache_world.referenceCamera.xyz);let span=gi_atlas_size(lod);
+ let side=gi_clf_axis(card.n);let cell=gi_card_cell(card.q,side,lod);
+ let src=vec4u(identity.yz,geometry.xy);
+ let sourceMeta=gi_surface_cache_pack_identity_meta(side,lod)|${(GI_SURFACE_ATTACHMENT.retained|GI_COARSE_SURFACE_ATLAS.meta)>>>0}u;
+ var free=0xffffffffu;var freeKey=GI_SURFACE_CACHE_KEY_EMPTY;var claiming=false;
+ let home=gi_card_home(card,cell,side,lod);
+ // One stable source region: a different physical plane can occupy another
+ // slot, and another source cannot evict any of this source's charts.
+ for(var j=0u;j<8u;j++){
+   let slot=gi_card_probe(card,home,j);let key=atomicLoad(&gi_surface_cache_keys[slot]);
+   if key==GI_SURFACE_CACHE_KEY_CLAIMING{claiming=true;continue;}
+   if key==GI_SURFACE_CACHE_KEY_TOMBSTONE&&free==0xffffffffu{free=slot;freeKey=key;}
+   if key==GI_SURFACE_CACHE_KEY_EMPTY{if free==0xffffffffu{free=slot;freeKey=key;}break;}
+   if !gi_surface_cache_key_is_live(key)||!gi_surface_cache_retained_key_matches(slot,cell,sourceMeta,src){continue;}
+   let source=gi_surface_cache_source_base(slot);
+   let g=gi_surface_cache_read_geometry(slot);let delta=p-g.position;
+   if dot(g.normal,n)>=.965&&abs(dot(delta,n))<=gi_card_plane_tolerance(p)&&dot(delta,delta)<=1.75*span*span{
+      return GiSurfaceCacheSlot(slot,true,false);
+   }
+ }
+ if free==0xffffffffu||claiming{return result;}
+ if !atomicCompareExchangeWeak(&gi_surface_cache_keys[free],freeKey,GI_SURFACE_CACHE_KEY_CLAIMING).exchanged{return result;}
+ gi_clf_revoke(free,true);
+ return gi_surface_cache_initialize_retained(free,p,n,cell,sourceMeta,lod,identity,geometry);
+}
+fn gi_surface_cache_lookup_or_create_source(p:vec3f,n:vec3f,lod:u32,identity:vec4u,geometry:vec4u,attachment:vec4u,frame:u32)->GiSurfaceCacheSlot{
+ var result:GiSurfaceCacheSlot;
+ let attached=(attachment.w&2u)!=0u;
+ if !attached{return gi_surface_cache_lookup_or_create_atlas(p,n,identity,geometry);}
+ let cell=bitcast<vec3i>(attachment.xyz);
+ let sourceMeta=gi_surface_cache_pack_identity_meta(gi_surface_cache_axis(n),lod)|${(GI_SURFACE_ATTACHMENT.retained|GI_SURFACE_ATTACHMENT.attached)>>>0}u|((attachment.w&1u)<<6u)|((frame&${GI_SURFACE_ATTACHMENT.frameMask}u)<<7u);
+ let source=vec4u(identity.yz,geometry.xy);
+ let seed=gi_surface_cache_source_seed(cell,sourceMeta,source);let check=gi_surface_cache_checksum(seed);let primary=seed%GI_SC_PRECISE_CAPACITY;
+ var free=0xffffffffu;var freeKey=GI_SURFACE_CACHE_KEY_EMPTY;var blocked=false;
+ for(var probe=0u;probe<8u;probe++){
+   let slot=GI_SC_ATLAS_SLOTS+(primary+probe)%GI_SC_PRECISE_CAPACITY;let key=atomicLoad(&gi_surface_cache_keys[slot]);
+   if key==GI_SURFACE_CACHE_KEY_CLAIMING{blocked=true;continue;}
+   if key==check&&gi_surface_cache_retained_key_matches(slot,cell,sourceMeta,source){return GiSurfaceCacheSlot(slot,true,false);}
+   if key==GI_SURFACE_CACHE_KEY_TOMBSTONE&&free==0xffffffffu{free=slot;freeKey=key;}
+   if key==GI_SURFACE_CACHE_KEY_EMPTY{if free==0xffffffffu{free=slot;freeKey=key;}break;}
+ }
+ if free==0xffffffffu||blocked{return result;}
+ if !atomicCompareExchangeWeak(&gi_surface_cache_keys[free],freeKey,GI_SURFACE_CACHE_KEY_CLAIMING).exchanged{return result;}
+ return gi_surface_cache_initialize_retained(free,p,n,cell,sourceMeta,lod,identity,geometry);
+}
+// Same retained-source row used by scene area demand and actual ray demand.
+// Only an actual source owner holding the CLAIMING key can write this sample.
+fn gi_surface_cache_write_retained_sample(slot:u32,identity:vec4u,geometry:vec4u,barycentric:vec4f,address:vec4u){
+ let b=gi_clf_base(slot);if b==0u{return;}
+ for(var j=0u;j<4u;j++){
+   gi_surface_cache_geometry[b+2u+j]=identity[j];gi_surface_cache_geometry[b+6u+j]=geometry[j];
+   gi_surface_cache_geometry[b+12u+j]=bitcast<u32>(barycentric[j]);gi_surface_cache_geometry[b+16u+j]=address[j];
+ }
+ gi_surface_cache_geometry[b+1u]=32u;
+}
+// A true ordinary world hit goes directly to the existing stable retained
+// source owner. Never allocate anonymous SHaRC cells or self-trace a known
+// primitive. Publication still requires Native birth and actual illumination.
+fn gi_surface_cache_source_eligible(p:vec3f,n:vec3f,identity:vec4u,geometry:vec4u,barycentric:vec4f,address:vec4u)->bool{
+ let h=gi_clf_header();if h==0u||gi_surface_cache_geometry[h+2u]==0u||bitcast<u32>(gi_surface_cache_world.sunIrradiance.w)!=gi_surface_cache_geometry[h+2u]||identity.x!=1u||(identity.w&${GPU_INSTANCE_FLAGS.Active}u)==0u||geometry.x==0u||geometry.y==0u||address.x==0xffffffffu||
+   (identity.w&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)!=0u||
+   !all(abs(p)<vec3f(1.0e8))||!all(abs(n)<=vec3f(1.0001))||abs(dot(n,n)-1.0)>.005||
+   !all(barycentric.xyz>=vec3f(0.0))||abs(dot(barycentric.xyz,vec3f(1.0))-1.0)>.0001{return false;}
+ return true;
+}
+fn gi_surface_cache_source_lod(p:vec3f)->u32{
+ return u32(clamp(floor(log2(max(length(p-gi_surface_cache_world.referenceCamera.xyz),GI_SURFACE_CACHE_D0)/GI_SURFACE_CACHE_D0)),0.0,4.0));
+}
+fn gi_surface_cache_request_current_source(p:vec3f,n:vec3f,identity:vec4u,geometry:vec4u,barycentric:vec4f,address:vec4u)->bool{
+ if !gi_surface_cache_source_eligible(p,n,identity,geometry,barycentric,address){return false;}
+ let h=gi_clf_header();let lod=gi_surface_cache_source_lod(p);
+ let loc=gi_surface_cache_lookup_or_create_source(p,n,lod,identity,geometry,vec4u(geometry.z,bitcast<u32>(barycentric.y),bitcast<u32>(barycentric.z),u32(barycentric.w>0.0)),gi_surface_cache_geometry[h+3u]);
+ if !loc.found{return false;}
+ if loc.created{gi_surface_cache_write_retained_sample(loc.slot,identity,geometry,barycentric,address);}
+ atomicOr(&gi_surface_cache_life[loc.slot],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT|GI_SC_RAY_DEMAND);
+ return true;
+}
 fn gi_surface_cache_lookup_or_create_min_lod(p: vec3f, n: vec3f, wideBirth: bool,minLod:u32) -> GiSurfaceCacheSlot {
   var result: GiSurfaceCacheSlot;
+  // The actual ordinary atlas owns all static surface admission. An old
+  // position/normal-only source request has no physical identity and may
+  // never occupy the precise tail or its birth/service budget.
+  if gi_clf_coarse_atlas_enabled(){return result;}
   result.found = false;
   result.created = false;
   let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
@@ -1659,13 +1559,13 @@ fn gi_surface_cache_lookup_or_create_min_lod(p: vec3f, n: vec3f, wideBirth: bool
   let baseCell = vec3i(floor(p / s));
   let seed = gi_surface_cache_seed(baseCell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);
-  let primary = seed % GI_SURFACE_CACHE_CAPACITY;
+  let primary = seed % GI_SC_PRECISE_CAPACITY;
   for (var retry = 0u; retry < 2u; retry++) {
     var firstFree: i32 = -1;
     var firstFreeVal: u32 = GI_SURFACE_CACHE_KEY_EMPTY;
     var pendingClaim=false;
     for (var probe = 0u; probe < 8u; probe++) {
-      let slot = (primary + probe) % GI_SURFACE_CACHE_CAPACITY;
+      let slot = GI_SC_ATLAS_SLOTS+(primary + probe) % GI_SC_PRECISE_CAPACITY;
       let existing = atomicLoad(&gi_surface_cache_keys[slot]);
       if existing == GI_SURFACE_CACHE_KEY_CLAIMING {
         // Identity payload is not published across workgroups by a relaxed atomic key.
@@ -1747,11 +1647,11 @@ fn gi_surface_cache_lookup_existing(p: vec3f, n: vec3f) -> GiSurfaceCacheSlot {
   let axis = gi_surface_cache_axis(n);
   let seed = gi_surface_cache_seed(cell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);
-  let primary = seed % GI_SURFACE_CACHE_CAPACITY;
+  let primary = seed % GI_SC_PRECISE_CAPACITY;
   result.found = false;
   result.created = false;
   for (var probe = 0u; probe < 8u; probe++) {
-    let slot = (primary + probe) % GI_SURFACE_CACHE_CAPACITY;
+    let slot = GI_SC_ATLAS_SLOTS+(primary + probe) % GI_SC_PRECISE_CAPACITY;
     let existing = atomicLoad(&gi_surface_cache_keys[slot]);
     if existing == GI_SURFACE_CACHE_KEY_EMPTY { return result; }
     if existing == checksum && gi_surface_cache_identity_matches(slot, cell, axis, lod) {
@@ -1780,9 +1680,9 @@ fn gi_surface_cache_find_ready_at_lod(p: vec3f, axis: u32, lod: u32) -> i32 {
   let cell = vec3i(floor(p / s));
   let seed = gi_surface_cache_seed(cell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);
-  let primary = seed % GI_SURFACE_CACHE_CAPACITY;
+  let primary = seed % GI_SC_PRECISE_CAPACITY;
   for (var probe = 0u; probe < 8u; probe++) {
-    let slot = (primary + probe) % GI_SURFACE_CACHE_CAPACITY;
+    let slot = GI_SC_ATLAS_SLOTS+(primary + probe) % GI_SC_PRECISE_CAPACITY;
     let existing = atomicLoad(&gi_surface_cache_keys[slot]);
     if existing == GI_SURFACE_CACHE_KEY_EMPTY {
       return -1;
@@ -1865,28 +1765,9 @@ fn gi_world_radiance_core(p: vec3f, n: vec3f, create: u32, queryMask: u32) -> Gi
   let createMode = create & 3u;
   let noCoarseFallback = (create & 4u) != 0u;
   var located: GiSurfaceCacheSlot;
-  var retained=false;
-  if (bitcast<u32>(gi_surface_cache_world.sunDirection.w)&64u)!=0u{
-    let radius=select(.125,.5,createMode==2u);
-    let donor=gi_current_lighting_field_spatial_support(p,n,n,radius,gi_current_lighting_field_lease());
-    if donor<GI_SURFACE_CACHE_CAPACITY{
-      // A real uniquely supported ordinary source already has a world
-      // owner. Do not allocate a second anonymous self-ray cell while it
-      // is waiting for direct/indirect service. Candidate field outgoing
-      // is handled by the separate typed terminal, never relabeled exact.
-      retained=true;located=GiSurfaceCacheSlot(donor,true,false);
-      atomicOr(&gi_surface_cache_life[donor],queryMask|GI_SURFACE_CACHE_DIRECT_BIT);
-      let life=atomicLoad(&gi_surface_cache_life[donor]);
-      if ((life>>16u)&3u)!=GI_SURFACE_CACHE_STATE_READY||(life&GI_SURFACE_CACHE_STALE_DIRECT)!=0u{return result;}
-    }
-  }
-  if !retained{
-    if createMode != 0u {
-      located = gi_surface_cache_lookup_or_create(p, n, createMode == 2u);
-    } else {
-      located = gi_surface_cache_lookup_existing(p, n);
-    }
-  }
+  if gi_clf_coarse_atlas_enabled(){return result;}
+  if createMode!=0u{located=gi_surface_cache_lookup_or_create(p,n,createMode==2u);}
+  else{located=gi_surface_cache_lookup_existing(p,n);}
   var readySlot: i32 = -1;
   var isVoid = false;
   if located.found && located.created {
@@ -2468,9 +2349,9 @@ fn gi_world_sun_spec_readonly(
 fn gi_surface_cache_find_ready_touch_cell(cell: vec3i, axis: u32, lod: u32) -> i32 {
   let seed = gi_surface_cache_seed(cell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);
-  let primary = seed % GI_SURFACE_CACHE_CAPACITY;
+  let primary = seed % GI_SC_PRECISE_CAPACITY;
   for (var probe = 0u; probe < 8u; probe++) {
-    let slot = (primary + probe) % GI_SURFACE_CACHE_CAPACITY;
+    let slot = GI_SC_ATLAS_SLOTS+(primary + probe) % GI_SC_PRECISE_CAPACITY;
     let existing = atomicLoad(&gi_surface_cache_keys[slot]);
     if existing == GI_SURFACE_CACHE_KEY_EMPTY {
       return -1;
@@ -3017,9 +2898,9 @@ struct GiWorldIrradianceResult {
 fn gi_surface_cache_find_ready_readonly_cell(cell: vec3i, axis: u32, lod: u32) -> i32 {
   let seed = gi_surface_cache_seed(cell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);
-  let primary = seed % GI_SURFACE_CACHE_CAPACITY;
+  let primary = seed % GI_SC_PRECISE_CAPACITY;
   for (var probe = 0u; probe < 8u; probe++) {
-    let slot = (primary + probe) % GI_SURFACE_CACHE_CAPACITY;
+    let slot = GI_SC_ATLAS_SLOTS+(primary + probe) % GI_SC_PRECISE_CAPACITY;
     let existing = atomicLoad(&gi_surface_cache_keys[slot]);
     if existing == GI_SURFACE_CACHE_KEY_EMPTY {
       return -1;
@@ -3716,29 +3597,6 @@ fn gi_world_indirect_radiance_1tap(p: vec3f, n: vec3f) -> vec4f {
   return gi_world_indirect_radiance_1tap_ex(p, n, false);
 }
 
-/** Wave 3 far-field screen-hit injection into Surface Cache LOD 3/4 (dist > 32 m, zero GiExactTrace/SDF).
- * Opportunistically warms existing ready cells with on-screen radiance so far corridors never drop to black. */
-fn gi_surface_cache_inject_far_hit(p: vec3f, n: vec3f, radiance: vec3f) {
-  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
-  if distance < 24.0 {
-    return;
-  }
-  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
-  let lod = u32(clamp(floor(log2(ratio)), 3.0, 4.0));
-  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
-  let cell = vec3i(floor(p / s));
-  let axis = gi_surface_cache_axis(n);
-  let slot = gi_surface_cache_find_ready_readonly_cell(cell, axis, lod);
-  if slot < 0 {
-    return;
-  }
-  let idx = u32(slot);
-  let ind = gi_surface_cache_read_indirect_solver(idx);
-  let sampleIrr = max(radiance, vec3f(0.0)) * GI_SURFACE_CACHE_PI;
-  let nextCount = min(ind.w + 1.0, GI_SURFACE_CACHE_N_MAX);
-  let nextIrr = select(sampleIrr, mix(ind.xyz, sampleIrr, 0.125), ind.w >= 1.0);
-  gi_surface_cache_write_indirect(idx, nextIrr, nextCount);
-}
 `;
 
 export const GI_SURFACE_CACHE_LOOKUP_WGSL = /* wgsl */ `
@@ -3778,8 +3636,7 @@ fn gi_surface_cache_primary_direct_apply(slot:u32,p:vec3f,n:vec3f,identity:vec4u
  if slot>=GI_SURFACE_CACHE_CAPACITY||gi_surface_cache_primary_direct_slot(p,n,identity,geometry,lease,epoch)!=slot{return false;}
  let b=gi_clf_base(slot);let h=gi_clf_header();
  if frame!=gi_surface_cache_geometry[h+3u]||!mediumQualified||!gi_clf_finite_rgb(localE)||!gi_clf_finite_rgb(solarE){return false;}
- let mat=gi_surface_cache_read_material(slot);let gm=gi_surface_cache_read_geometry(slot);
- if !gi_clf_incident_material(mat){return false;}
+ let gm=gi_surface_cache_read_geometry(slot);
  let lum=dot(localE,vec3f(.2126,.7152,.0722));
  if !all(abs(localDirectionMoment)<=vec3f(lum*1.02+1.0e-6)){return false;}
  let moment=localDirectionMoment/max(lum,1.0e-20);
@@ -3802,15 +3659,16 @@ fn gi_surface_cache_primary_direct_apply(slot:u32,p:vec3f,n:vec3f,identity:vec4u
  if !gi_clf_finite_rgb(actualSolar){return false;}
  // Actual per-world spectral irradiance can exceed the world reference
  // ground value. Store Native solar directly, never clamp it by the header.
- let albedo=gi_surface_cache_eval_albedos(mat);
  let worldProjected=retainWorldSolar&&(gi_surface_cache_geometry[b+1u]&4096u)!=0u;
  let projected=actualSolar*select(max(dot(gm.normal,sunDirection),0.0),1.0,worldProjected);
- let direct=albedo.directBounce*(localE+projected)/GI_SURFACE_CACHE_PI;
- if !gi_clf_finite_rgb(direct){return false;}
+ if !gi_clf_finite_rgb(projected)||!gi_clf_finite_rgb(localE+projected){return false;}
  // Current source change revokes old indirect sample mass; the direct
  // submission itself never creates one, nor clears genuine bounce debt.
  if gi_surface_cache_geometry[b+25u]!=epoch{gi_clf_revoke(slot,false);gi_surface_cache_geometry[b+25u]=epoch;}
  let flags=gi_surface_cache_geometry[b+1u];let stamp=gi_surface_cache_geometry[b+28u];
+ let ownsOutgoing=(flags&(GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT))==(GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT);
+ var mat:GiSurfaceCacheMaterialValue;var albedo:GiSurfaceCacheAlbedos;var outgoingDirectReady=false;
+ if ownsOutgoing{mat=gi_surface_cache_read_material(slot);albedo=gi_surface_cache_eval_albedos(mat);}
  let prior=(flags&2048u)!=0u&&stamp>0u&&stamp<=frame+1u;
  let a=select(1.0,.25,prior&&(gi_surface_cache_geometry[h+15u]&2u)==0u);
  let oldLocal=gi_clf_rgb(b+2u);let oldLum=dot(oldLocal,vec3f(.2126,.7152,.0722));
@@ -3818,7 +3676,7 @@ fn gi_surface_cache_primary_direct_apply(slot:u32,p:vec3f,n:vec3f,identity:vec4u
  let newLocal=mix(oldLocal,localE,a);let newMoment=mix(oldMean*oldLum,localDirectionMoment,a);
  gi_clf_local_mean(slot,newMoment/max(dot(newLocal,vec3f(.2126,.7152,.0722)),1.0e-20));
  gi_clf_write_rgb(b+2u,newLocal);
- gi_clf_write_rgb(b+29u,albedo.directBounce*(newLocal+projected)/GI_SURFACE_CACHE_PI);
+ if ownsOutgoing{let Lo=albedo.directBounce*(newLocal+projected)/GI_SURFACE_CACHE_PI;outgoingDirectReady=gi_clf_finite_rgb(Lo);gi_clf_write_rgb(b+29u,select(vec3f(-1.0),Lo,outgoingDirectReady));}
  // Marker2048 changes only the private field b8 interpretation to actual
  // spectral irradiance. The legacy Sun bank remains untouched.
  if !retainWorldSolar{
@@ -3827,15 +3685,15 @@ fn gi_surface_cache_primary_direct_apply(slot:u32,p:vec3f,n:vec3f,identity:vec4u
    // publication epoch, independent of the world scalar + RGB T bank.
    gi_surface_cache_geometry[b+27u]=(gi_surface_cache_geometry[b+27u]&65535u)|((gi_surface_cache_geometry[h+13u]&65535u)<<16u);
  }
- gi_surface_cache_geometry[b+1u]=(flags&~(2048u|4096u))|64u|128u|1024u|select(2048u,flags&4096u,retainWorldSolar);
+ gi_surface_cache_geometry[b+1u]=(flags&~(2048u|4096u|GI_CLF_OUTGOING_VALID))|64u|128u|1024u|select(2048u,flags&4096u,retainWorldSolar);
  gi_surface_cache_geometry[b+28u]=frame+1u;
  let published=gi_surface_cache_geometry[b+1u];
  if (published&GI_CLF_BRICK_EDGE)!=0u&&gi_clf_indirect_current(slot,h)&&gi_clf_solar_current(b,h,published){
    let varRatio=bitcast<f32>(gi_surface_cache_geometry[b+9u]);
    if varRatio>=0.0&&varRatio<3.402823466e38{
      gi_surface_cache_geometry[b+1u]=published|GI_CLF_VALID;
-     gi_surface_cache_geometry[b]=frame+1u;
-     if (published&GI_CLF_OUTGOING_SUPPORT)!=0u&&gi_clf_outgoing_material(mat){
+     gi_surface_cache_geometry[b]=frame+1u;atomicAnd(&gi_surface_cache_life[slot],~GI_SC_RAY_DEMAND);
+     if outgoingDirectReady&&(published&GI_CLF_OUTGOING_SUPPORT)!=0u&&gi_clf_outgoing_material(mat){
        let full=gi_clf_rgb(b+29u)+albedo.bounce*gi_clf_rgb(b+5u)/GI_SURFACE_CACHE_PI;
        if gi_clf_finite_rgb(full){gi_clf_write_rgb(b+17u,full);gi_surface_cache_geometry[b+1u]|=GI_CLF_OUTGOING_VALID;}
      }
@@ -3869,15 +3727,14 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  if c.w!=gi_surface_cache_geometry[h+2u]||g.w!=gi_surface_cache_geometry[h+14u]||
     gi_surface_cache_geometry[src]!=c.w||gi_surface_cache_geometry[src+1u]!=d.w||gi_surface_cache_geometry[src+2u]!=v.w||
     gi_surface_cache_geometry[src+3u]!=g.x||gi_surface_cache_geometry[src+4u]!=g.y||gi_surface_cache_geometry[b+10u]!=g.z||
-    (flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE))!=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE)||
+    (flags&GI_CLF_SOURCE_SUPPORT)==0u||
     (state!=GI_SURFACE_CACHE_STATE_READY&&state!=GI_SURFACE_CACHE_STATE_PENDING){return;}
  let pos=bitcast<vec3f>(a.xyz);let n=bitcast<vec3f>(c.xyz);let dir=bitcast<vec3f>(d.xyz);let L=bitcast<vec3f>(v.xyz);
  let geom=gi_surface_cache_read_geometry(slot);let mat=gi_surface_cache_read_material(slot);
  let delta=pos-geom.position;
  if !gi_clf_finite_rgb(L)||!all(abs(pos)<vec3f(1.0e8))||!all(abs(n)<=vec3f(1.0001))||!all(abs(dir)<=vec3f(1.0001))||
     abs(dot(n,n)-1.0)>.002||abs(dot(dir,dir)-1.0)>.002||dot(n,geom.normal)<.999||
-    abs(dot(delta,geom.normal))>.035||dot(delta,delta)>.0625||dot(n,dir)<=0.0||
-    !gi_clf_incident_material(mat){return;}
+    abs(dot(delta,geom.normal))>.035||dot(delta,delta)>.0625||dot(n,dir)<=0.0{return;}
  // True cosine proposal p(w)=dot(n,w)/pi. Transfer across the qualified
  // nearly coplanar support with actual projected cosine ratio; no old SH
  // feedback or direct receiver contribution enters the indirect estimator.
@@ -3896,107 +3753,16 @@ fn main(@builtin(global_invocation_id) id:vec3u){
    gi_surface_cache_geometry[b+1u]&=~(GI_CLF_VALID|GI_CLF_OUTGOING_VALID);
    return; // Independent current sample remains real, no fabricated D/Lo.
  }
- let incoming=gi_clf_rgb(b+5u);let albedo=gi_surface_cache_eval_albedos(mat);
- let Lo=gi_clf_rgb(b+29u)+albedo.bounce*incoming/GI_SURFACE_CACHE_PI;
+ let incoming=gi_clf_rgb(b+5u);let directLo=gi_clf_rgb(b+29u);
  let varRatio=sqrt(max(bitcast<f32>(gi_surface_cache_geometry[b+23u]),0.0))/max(dot(gi_clf_rgb(b+20u),vec3f(.2126,.7152,.0722)),1.0e-6);
- if !gi_clf_finite_rgb(Lo)||!(varRatio>=0.0&&varRatio<3.402823466e38){return;}
- if (published&GI_CLF_OUTGOING_SUPPORT)!=0u{gi_clf_write_rgb(b+17u,Lo);gi_surface_cache_geometry[b+1u]|=GI_CLF_OUTGOING_VALID;}
+ if !(varRatio>=0.0&&varRatio<3.402823466e38){return;}
+ gi_surface_cache_geometry[b+1u]&=~GI_CLF_OUTGOING_VALID;
+ if (published&(GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT))==(GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT)&&gi_clf_finite_rgb(directLo){let albedo=gi_surface_cache_eval_albedos(mat);let Lo=directLo+albedo.bounce*incoming/GI_SURFACE_CACHE_PI;if gi_clf_finite_rgb(Lo){gi_clf_write_rgb(b+17u,Lo);gi_surface_cache_geometry[b+1u]|=GI_CLF_OUTGOING_VALID;}}
  gi_surface_cache_geometry[b+9u]=bitcast<u32>(varRatio);
  gi_surface_cache_geometry[b+1u]|=GI_CLF_VALID|GI_CLF_INDIRECT_MEDIUM|512u;
  gi_surface_cache_geometry[b]=frame+1u;
  // The actual current edge satisfies production (not exact-reference) debt.
- atomicAnd(&gi_surface_cache_life[slot],~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);
-}
-`;
-
-/** Card C SHaRC 2.0: 9-coefficient SH-L2 Clamped-Cosine (A0 = pi, A1 = 2*pi/3, A2 = pi/4) directional feedback
- * from screen probes into existing READY world surface-cache cells (kept separate from read-only lookup WGSL). */
-export const GI_SURFACE_CACHE_FEEDBACK_WGSL = /* wgsl */ `
-fn gi_surface_cache_eval_sh2_clamped_cosine(
-  gn: vec3f,
-  sh01R: vec4f,
-  sh01G: vec4f,
-  sh01B: vec4f,
-  sh2R: vec4f,
-  sh2G: vec4f,
-  sh2B: vec4f,
-  sh2C: vec3f,
-  normScale: f32
-) -> vec3f {
-  let b01 = vec4f(0.25, 0.50 * gn.x, 0.50 * gn.y, 0.50 * gn.z);
-  let b2 = vec4f(
-    0.9375 * gn.x * gn.y,
-    0.9375 * gn.y * gn.z,
-    0.9375 * gn.x * gn.z,
-    0.078125 * (3.0 * gn.z * gn.z - 1.0)
-  );
-  let b2c = 0.234375 * (gn.x * gn.x - gn.y * gn.y);
-  return max(
-    vec3f(
-      dot(sh01R, b01) + dot(sh2R, b2) + sh2C.r * b2c,
-      dot(sh01G, b01) + dot(sh2G, b2) + sh2C.g * b2c,
-      dot(sh01B, b01) + dot(sh2B, b2) + sh2C.b * b2c
-    ) * normScale,
-    vec3f(0.0)
-  );
-}
-
-fn gi_surface_cache_apply_sh2_feedback(
-  slot: u32,
-  probeN: vec3f,
-  sh01R: vec4f,
-  sh01G: vec4f,
-  sh01B: vec4f,
-  sh2R: vec4f,
-  sh2G: vec4f,
-  sh2B: vec4f,
-  sh2C: vec3f,
-  normScale: f32,
-  confidence: f32
-) {
-  let prevLife = atomicOr(&gi_surface_cache_life[slot], GI_SURFACE_CACHE_FEEDBACK_BIT);
-  if (prevLife & GI_SURFACE_CACHE_FEEDBACK_BIT) != 0u {
-    return;
-  }
-  let state = (prevLife >> 16u) & 3u;
-  if state != GI_SURFACE_CACHE_STATE_READY {
-    return;
-  }
-  let cellGeom = gi_surface_cache_read_geometry(slot);
-  let revertEnergyFb = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
-  var eSh2: vec3f;
-  if !revertEnergyFb {
-    // M3 exact hemispherical cosine feedback with dipole carrier shift (gn - probeN):
-    // Flat wall (gn == probeN): exact integral L*(w.n) dw (eliminates +6.25% SH-L2 directional overshoot).
-    // Curved sphere white furnace (L = 1): sh01.x = 2*pi, sh01.yzw = pi*probeN -> exact pi*dot(gn, gn) = 1.0000*pi.
-    let gn = cellGeom.normal;
-    let dn = gn - probeN;
-    let mr = sh01R.yzw + (0.5 * sh01R.x) * dn;
-    let mg = sh01G.yzw + (0.5 * sh01G.x) * dn;
-    let mb = sh01B.yzw + (0.5 * sh01B.x) * dn;
-    eSh2 = max(vec3f(dot(mr, gn), dot(mg, gn), dot(mb, gn)) * normScale, vec3f(0.0));
-  } else {
-    eSh2 = gi_surface_cache_eval_sh2_clamped_cosine(
-      cellGeom.normal,
-      sh01R,
-      sh01G,
-      sh01B,
-      sh2R,
-      sh2G,
-      sh2B,
-      sh2C,
-      normScale
-    );
-  }
-  let ind = gi_surface_cache_read_indirect_solver(slot);
-  if ind.w < 1.0 {
-    gi_surface_cache_write_indirect(slot, eSh2, 1.0);
-    return;
-  }
-  // Symmetric linear blend (no upper-only spike clamp that would introduce negative bias on lighting brighten events).
-  let alpha = clamp(0.06 * confidence, 0.01, 0.06);
-  let nextCount = min(ind.w + 0.25, 20.0);
-  gi_surface_cache_write_indirect(slot, mix(ind.xyz, eSh2, alpha), nextCount);
+ atomicAnd(&gi_surface_cache_life[slot],~(GI_SURFACE_CACHE_DIRTY_DEBT_BIT|GI_SC_RAY_DEMAND));
 }
 `;
 
@@ -4010,7 +3776,7 @@ ${GI_SCENE_MATERIAL_WGSL}
 @group(3) @binding(2) var<storage, read_write> gi_surface_cache_counters: array<atomic<u32>>;
 struct GiSurfaceCacheDecayControl { cursor: u32, windowSize: u32, pad0: u32, pad1: u32 }
 @group(3) @binding(3) var<uniform> gi_surface_cache_decay_control: GiSurfaceCacheDecayControl;
-@group(3) @binding(4) var<storage, read_write> gi_surface_cache_birth_rays: array<GiSceneRay>;
+@group(3) @binding(5) var<storage, read> gi_surface_cache_birth_source_optics:array<u32>;
 @group(3) @binding(6) var<storage, read> gi_surface_cache_birth_hits: array<GiSceneHit>;
 @group(3) @binding(7) var<storage, read> gi_surface_cache_birth_materials: array<GiSceneMaterial>;
 @group(3) @binding(8) var<storage, read_write> gi_surface_cache_staging: array<vec4f>;
@@ -4089,9 +3855,6 @@ ${!physical&&mediumPhysical?`@group(3) @binding(24) var<uniform> gi_sc_medium_en
 @group(3) @binding(22) var<storage,read> gi_sc_broad_risk:array<u32>;
 @group(3) @binding(23) var<storage,read_write> gi_sc_broad_route:array<u32>;
 ${giBroadUncertainRiskWgsl("gi_sc_broad_risk")}
-fn gi_sc_broad_optical_risk(o:vec3f,d:vec3f,t:f32,pad:f32,sourceOrdinal:u32)->bool{
- return !gi_broad_uncertain_clear_from_source(o,o+d*t,pad,0u,gi_current_lighting_field_lease(),sourceOrdinal);
-}
 fn gi_sc_broad_segment(o:vec3f,p:vec3f)->GiBroadMedium{
  ${mediumPhysical?`return gi_broad_medium_segment(o,p,gi_sc_broad_fog,${env},${trans},gi_sc_broad_irr,gi_sc_broad_multi,${sampler});`:"return GiBroadMedium(!fog_is_enabled(gi_sc_broad_fog),vec3f(0),vec3f(1));"}
 }
@@ -4103,12 +3866,6 @@ const GI_SC_BROAD_DIRECT_DONE=0x00400000u;
 fn gi_sc_broad_solar_t(p:vec3f,d:vec3f)->GiBroadMedium{
  if !any(gi_surface_cache_world.sunIrradiance.xyz>vec3f(0.0)){return GiBroadMedium(true,vec3f(0),vec3f(1));}
  let T=fog_light_solar_transmittance(p,d,gi_sc_broad_fog);return GiBroadMedium(T.w!=0.0,vec3f(0),T.rgb);
-}
-fn gi_sc_broad_finite_occlusion(o:vec3f,d:vec3f,t:f32)->GiWorldHit{
- let ex=gi_broad_scene_exit(o,d,t,0u,gi_current_lighting_field_lease());
- var clear:GiWorldHit;clear.kind=3u;
- if ex.valid&&ex.t==0.0{return clear;}
- return gi_world_trace_coarse_segment_qualified(o,d,select(t,ex.t,ex.valid),GI_WORLD_TRACE_FINE_RADIUS);
 }
 fn gi_sc_broad_sky_allowed()->bool{
  ${physical?"return !fog_is_enabled(gi_sc_broad_fog);":mediumPhysical?`return ${env}.aerial_disabled!=0u;`:"return !fog_is_enabled(gi_sc_broad_fog);"}
@@ -4139,8 +3896,9 @@ export function giSurfaceCacheOwnerWgsl(physical: boolean, sunVsm = false,broad=
 ${CELL_BYTES_WGSL}
 ${CELL_STORAGE_WGSL}
 ${SCRATCH_WGSL}
-${GI_WORLD_TRACE_WGSL}
+${GI_SOURCE_EXACT_TAG_WGSL}
 ${giSurfaceWeatherWgsl()}
+@group(3) @binding(${GI_SURFACE_WEATHER_FAR_RESULT_BINDING}) var<storage,read> gi_weather_far_results:array<f32>;
 ${giWorldEnvironmentWgsl(physical)}
 ${physical ? cloudBindingsWgsl(2, 8, true) : ""}
 ${LIGHT_ATTENUATION_WGSL}
@@ -4155,7 +3913,6 @@ const GI_SURFACE_CACHE_CAMERA_STILL: u32 = ${GI_SURFACE_CACHE_CAMERA_STILL_BIT}u
 const GI_SURFACE_CACHE_VOID_HOLD: u32 = ${GI_SURFACE_CACHE_VOID_HOLD_BIT}u;
 const GI_SURFACE_CACHE_DYNAMIC_SCENE: u32 = ${GI_SURFACE_CACHE_DYNAMIC_SCENE_BIT}u;
 const GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS: u32 = ${GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS_BIT}u;
-const GI_SURFACE_CACHE_STEP_CLEAR_DEBT: u32 = ${GI_SURFACE_CACHE_STEP_CLEAR_DEBT_BIT}u;
 const GI_SC_SERVICE_ENABLE:u32=${GI_SURFACE_CACHE_SERVICE_DEBT_BIT}u;
 const GI_SC_SERVICE_PHYSICAL:u32=${GI_SURFACE_CACHE_SERVICE_PHYSICAL_BIT}u;
 const GI_SURFACE_CACHE_SHORT_WINDOW_ON: u32 = ${GI_SURFACE_CACHE_SHORT_WINDOW_BIT}u;
@@ -4243,7 +4000,7 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
       burstT0Cap,
       sunChanged || dirtyDrainActive || prevDirtyDebt > 0u
     );
-    let finalT0Cap = select(updateBudget / 8u, dynT0Cap, queueFix);
+    let finalT0Cap = select(select(updateBudget / 8u, dynT0Cap, queueFix),min(updateBudget,max(3u*updateBudget/4u,prevT0Demand+prevBirthQueued)),gi_clf_coarse_atlas_enabled());
     atomicStore(&gi_surface_cache_counters[16], finalT0Cap);
     // M1 R1 / R3 / queue fix: carry last step's queried-active count and tier-1 demand (taken + deferred) into this
     // step, and size tier-1 dynamically to actual 1st-hop direct demand (+128 slack, capped at 3/4 of remaining budget)
@@ -4267,6 +4024,7 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
         atomicStore(&gi_surface_cache_counters[49],gi_sc_service_threshold(40u,remCap-finalT1Cap));
       }else{atomicStore(&gi_surface_cache_counters[48],0u);atomicStore(&gi_surface_cache_counters[49],0u);}
       for(var j=32u;j<48u;j++){atomicStore(&gi_surface_cache_counters[j],0u);}
+      atomicStore(&gi_surface_cache_counters[50],0u);
     }
     atomicStore(&gi_surface_cache_counters[13], atomicLoad(&gi_surface_cache_counters[12]));
     atomicStore(&gi_surface_cache_counters[14], prevT1Demand);
@@ -4340,6 +4098,33 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
   }
   if !gi_surface_cache_key_is_live(key) { return false; }
   let attachmentMeta=gi_surface_cache_geometry[(GI_SURFACE_CACHE_CAPACITY+i)*4u+3u];
+  let atlasStatic=gi_atlas_is_static(attachmentMeta);
+  if gi_clf_coarse_atlas_enabled()&&!atlasStatic&&(attachmentMeta&${GI_SURFACE_ATTACHMENT.retained}u)==0u{
+    // No anonymous ordinary rows survive the current atlas cutover.
+    gi_clf_revoke(i,true);atomicStore(&gi_surface_cache_life[i],0u);atomicStore(&gi_surface_cache_keys[i],GI_SURFACE_CACHE_KEY_TOMBSTONE);return false;
+  }
+  if atlasStatic{
+    let h=gi_clf_header();let src=gi_surface_cache_source_base(i);let b=gi_clf_base(i);
+    if h!=0u&&b!=0u&&gi_surface_cache_geometry[src]!=gi_surface_cache_geometry[h+2u]{
+      // CPU published this block only if the actual source transform,
+      // lifetime/material and complete exact retained-cut membership agree.
+      // Changed/removed blocks were cleared before this dispatch. Never
+      // rebind a pending birth containing a stale packed query address.
+      let id=vec4u(1u,gi_surface_cache_geometry[src+1u],gi_surface_cache_geometry[src+2u],gi_surface_cache_geometry[b+10u]);
+      let geo=vec4u(gi_surface_cache_geometry[src+3u],gi_surface_cache_geometry[src+4u],0u,0u);
+      let g=gi_surface_cache_read_geometry(i);let card=gi_clf_card_context(g.position,g.normal,id,geo,h);
+      if gi_surface_cache_geometry[src]!=0u&&(gi_surface_cache_geometry[b+1u]&GI_CLF_SOURCE_SUPPORT)!=0u&&card.valid&&i>=card.base&&i-card.base<=card.mask{
+        gi_surface_cache_geometry[src]=gi_surface_cache_geometry[h+2u];
+        // A changed world-query lease can introduce/remove other geometry
+        // even when this exact source is unchanged. Preserve source/material
+        // work, NOT certified current illumination. Old I is predictor-only.
+        gi_clf_revoke_atlas_direct(i,h);gi_sc_service_reset(i);
+        atomicOr(&gi_surface_cache_life[i],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT|GI_SURFACE_CACHE_STALE_DIRECT|GI_SURFACE_CACHE_DIRTY_DEBT_BIT);
+      }else{
+        gi_clf_revoke(i,true);atomicStore(&gi_surface_cache_life[i],0u);atomicStore(&gi_surface_cache_keys[i],GI_SURFACE_CACHE_KEY_TOMBSTONE);return false;
+      }
+    }
+  }
   if (attachmentMeta&${GI_SURFACE_ATTACHMENT.attached}u)!=0u{
     let h=gi_clf_header();
     if h==0u||((attachmentMeta>>${GI_SURFACE_ATTACHMENT.frameShift}u)&${GI_SURFACE_ATTACHMENT.frameMask}u)!=(gi_surface_cache_geometry[h+3u]&${GI_SURFACE_ATTACHMENT.frameMask}u){
@@ -4362,6 +4147,7 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
   let birthLimit = select(min(birthLimitRaw - 1u, GI_SURFACE_CACHE_N_BIRTH), GI_SURFACE_CACHE_N_BIRTH, birthLimitRaw == 0u);
   var forceRebirth = false;
   var dirtyTouched = false;
+  var hardIndirect=false;
   var softClampOnly = false;
   var invalidateSun = false;
   var invalidateLocal = false;
@@ -4427,6 +4213,7 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
         let rInfl = bitcast<f32>(gi_surface_cache_dirty_boxes[bo + 7u]);
         let inside = all(cellPos >= bMin) && all(cellPos <= bMax);
         if inside {
+          hardIndirect=hardIndirect||(eventMask&15u)!=0u;
           if (eventMask & 1u) != 0u {
             if (attachmentMeta&${GI_SURFACE_ATTACHMENT.attached}u)!=0u{dirtyTouched=true;invalidateSun=true;invalidateLocal=true;clampIndirect=true;}else{deleteCell = true;}
           }
@@ -4452,6 +4239,7 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
           let clamped = clamp(cellPos, bMin, bMax);
           let d = cellPos - clamped;
           if dot(d, d) <= rInfl * rInfl {
+            hardIndirect=hardIndirect||(eventMask&15u)!=0u;
             clampIndirect = true;
             dirtyTouched = true;
           }
@@ -4493,8 +4281,11 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
     }
   }
 
-  if dirtyTouched||(invalidateSun&&!primarySunCurrent)||invalidateLocal {gi_clf_revoke(i,false);}
-  if dirtyTouched {gi_surface_cache_clear_physical_chart(i);gi_surface_cache_clear_source_incident(i);gi_sc_service_reset(i);}
+  if dirtyTouched||(invalidateSun&&!primarySunCurrent)||invalidateLocal {
+    if atlasStatic&&!hardIndirect&&!forceRebirth&&primaryHeader!=0u&&oldEpoch==epochNow{gi_clf_revoke_atlas_direct(i,primaryHeader);}
+    else{gi_clf_revoke(i,false);}
+  }
+  if dirtyTouched {gi_sc_service_reset(i);}
   if (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_ZERO_LOCAL_LIGHTS) != 0u {
     let locZ = gi_surface_cache_read_local(i);
     if locZ.w <= 0.0 && any(locZ.xyz > vec3f(0.0)) {
@@ -4522,10 +4313,11 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
     let cameraStill = (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_CAMERA_STILL) != 0u;
     let revertEnergyDecay = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
     let voidHold = revertEnergyDecay && (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_VOID_HOLD) != 0u;
-    let holdCell = (cameraStill && (state == GI_SURFACE_CACHE_STATE_READY || state == GI_SURFACE_CACHE_STATE_PENDING)) ||
+    let atlasSource=atlasStatic&&primaryHeader!=0u&&gi_surface_cache_geometry[gi_surface_cache_source_base(i)]==gi_surface_cache_geometry[primaryHeader+2u];
+    let holdCell = (atlasSource&&!isVoid)||(cameraStill && (state == GI_SURFACE_CACHE_STATE_READY || state == GI_SURFACE_CACHE_STATE_PENDING)) ||
       (voidHold && isVoid);
     let minReadyLife = select(0u, 2u, holdCell);
-    let staleNew = state == GI_SURFACE_CACHE_STATE_NEW && !queried && !owesDirtyUpdate && lifeVal <= GI_SURFACE_CACHE_LIFE - 48u;
+    let staleNew = !atlasSource&&state == GI_SURFACE_CACHE_STATE_NEW && !queried && !owesDirtyUpdate && lifeVal <= GI_SURFACE_CACHE_LIFE - 48u;
     if ((!queried || isVoid) && !owesDirtyUpdate && max(lifeVal, minReadyLife) <= 1u) || staleNew {
       gi_clf_revoke(i,true);
       atomicStore(&gi_surface_cache_life[i], 0u);
@@ -4557,25 +4349,32 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
     );
     let debtBit = select(0u, GI_SURFACE_CACHE_DIRTY_DEBT_BIT, owesDirtyUpdate);
     let newWord = nextLife | (nextState << 16u) |
-      (old & (GI_SURFACE_CACHE_WIDE_BIRTH_BIT | GI_SURFACE_CACHE_EXACT_BIT | GI_SC_SOURCE_SUPPORT | GI_SC_STRICT_INCIDENT)) | keepDirect | debtBit | staleDirect |
-      select(0u,GI_SURFACE_CACHE_WAS_QUERIED_BIT,queried)|
-      select(0u,GI_SC_WAS_CHART_DEMAND,(old&GI_SC_CHART_DEMAND)!=0u);
+      (old & (GI_SURFACE_CACHE_WIDE_BIRTH_BIT | GI_SURFACE_CACHE_EXACT_BIT | GI_SC_SOURCE_SUPPORT | GI_SC_RAY_DEMAND )) | keepDirect | debtBit | staleDirect |
+      select(0u,GI_SURFACE_CACHE_WAS_QUERIED_BIT,queried);
     if !atomicCompareExchangeWeak(&gi_surface_cache_life[i], old, newWord).exchanged { continue; }
     if nextState == GI_SURFACE_CACHE_STATE_NEW {
       var birthEnqueued = false;
       let fieldBase=gi_clf_base(i);
       let knownSource=fieldBase!=0u&&(gi_surface_cache_geometry[fieldBase+1u]&32u)!=0u;
+      if atlasStatic&&!knownSource{
+        gi_clf_revoke(i,true);atomicStore(&gi_surface_cache_life[i],0u);atomicStore(&gi_surface_cache_keys[i],GI_SURFACE_CACHE_KEY_TOMBSTONE);return false;
+      }
       let splitBirth=arrayLength(&gi_surface_cache_birth_queue)>=2u*GI_SURFACE_CACHE_N_BIRTH&&gi_clf_header()!=0u;
       // Direct retained samples and unresolved legacy cells nominate into
       // separate complete candidate lanes. The existing compactor allocates
       // the actual shared budget, so random recursive winners cannot consume
       // the entire static scene source admission.
       if splitBirth{
-        let counter=select(23u,0u,knownSource);
+        let priorityLayout=arrayLength(&gi_surface_cache_birth_queue)>=3u*GI_SURFACE_CACHE_N_BIRTH&&arrayLength(&gi_surface_cache_counters)>50u;
+        // Same retained owner: actual ray debt precedes speculative area fill.
+        // Historical two-span layouts retain their original behavior.
+        let actualRay=knownSource&&(old&GI_SC_RAY_DEMAND)!=0u;
+        let counter=select(select(23u,0u,knownSource),select(23u,select(50u,0u,actualRay),knownSource),priorityLayout);
+        let region=select(select(1u,0u,knownSource),select(2u,select(1u,0u,actualRay),knownSource),priorityLayout);
         if atomicLoad(&gi_surface_cache_counters[counter])<birthLimit{
           let slot=atomicAdd(&gi_surface_cache_counters[counter],1u);
           if slot<birthLimit{
-            gi_surface_cache_birth_queue[select(GI_SURFACE_CACHE_N_BIRTH,0u,knownSource)+slot]=i;birthEnqueued=true;
+            gi_surface_cache_birth_queue[region*GI_SURFACE_CACHE_N_BIRTH+slot]=i;birthEnqueued=true;
           }
         }
       }else if atomicLoad(&gi_surface_cache_counters[0]) < birthLimit {
@@ -4625,15 +4424,24 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
       // dependency, not an invented screen-direct ray. Rotate source debt
       // across its real queried population, preserving visible first-hop
       // service while avoiding permanent starvation of a cold field.
-      let fieldBase=gi_clf_base(i);let fieldHeader=gi_clf_header();var fieldPriority=false;
-      if queried&&!direct&&fieldBase!=0u&&fieldHeader!=0u&&(gi_surface_cache_geometry[fieldBase+1u]&GI_CLF_SOURCE_SUPPORT)!=0u{
+      let fieldBase=gi_clf_base(i);let fieldHeader=gi_clf_header();var fieldPriority=false;var atlasCold=false;
+      if atlasStatic&&fieldBase!=0u&&fieldHeader!=0u&&(gi_surface_cache_geometry[fieldBase+1u]&GI_CLF_SOURCE_SUPPORT)!=0u{
+        let frame=gi_surface_cache_geometry[fieldHeader+3u];
+        let flags=gi_surface_cache_geometry[fieldBase+1u];let directStamp=gi_surface_cache_geometry[fieldBase+28u];
+        let directReady=(flags&(GI_CLF_DIRECT_READY|GI_CLF_DIRECT_MEDIUM|GI_CLF_BRICK_DIRECT))==(GI_CLF_DIRECT_READY|GI_CLF_DIRECT_MEDIUM|GI_CLF_BRICK_DIRECT)&&directStamp>0u&&directStamp<=frame+1u&&gi_clf_solar_current(fieldBase,fieldHeader,flags);
+        atlasCold=!gi_clf_indirect_current(i,fieldHeader)||((gi_surface_cache_geometry[fieldBase+27u]>>8u)&255u)<2u||!directReady;
+        // Source lifetime is the current ring/real geometry. Cold source
+        // debt is independent of visibility/query bits. Mature rows can
+        // refine without demanding a new full solver per camera request.
+        fieldPriority=atlasCold||((gi_surface_cache_geometry[fieldBase+11u]<8u||queried)&&((gi_surface_cache_mix32(i)&3u)==(frame&3u)));
+      }else if queried&&!direct&&fieldBase!=0u&&fieldHeader!=0u&&(gi_surface_cache_geometry[fieldBase+1u]&GI_CLF_SOURCE_SUPPORT)!=0u{
         let stamp=gi_surface_cache_geometry[fieldBase];let frame=gi_surface_cache_geometry[fieldHeader+3u];
         let oldEpoch=gi_surface_cache_geometry[fieldBase+25u]!=gi_surface_cache_geometry[fieldHeader+14u];
         let cold=(gi_surface_cache_geometry[fieldBase+1u]&GI_CLF_VALID)==0u||oldEpoch||stamp==0u||stamp>frame+1u||((gi_surface_cache_geometry[fieldBase+1u]&512u)==0u&&frame+1u-stamp>=12u);
         fieldPriority=cold&&((gi_surface_cache_mix32(i)&3u)==(frame&3u));
       }
       var serviceWord=0u;
-      if serviceEnabled{serviceWord=gi_sc_service_request(i,queried,direct||fieldPriority);}
+      if serviceEnabled{serviceWord=gi_sc_service_request(i,queried||fieldPriority,direct||fieldPriority);}
       let serviceDebt=(serviceWord&GI_SC_SERVICE_PENDING)!=0u;
       let directDebt=(serviceWord&GI_SC_SERVICE_DIRECT)!=0u;
       // Quantize the WHOLE actual 8-bit service age into the eight existing
@@ -4683,7 +4491,7 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
       // strictly ahead of just-updated (!hadDebt) cells so continuous smooth motion sweeps 100% of dirty cells
       // round-robin in <= 3 frames (0 permanent starvation of PrevLit-covered walls); on frame 0 of a discrete
       // switch (counters[11] == 0u, hadDebt == false), direct/wasDirect still claims Tier-0 first (T_95% <= 2f).
-      let dirtyPriority = (hadDebt && !isVoid) ||
+      let dirtyPriority = atlasCold||(hadDebt && !isVoid) ||
         (dirtyTouched && !isVoid && (direct || wasDirect) && atomicLoad(&gi_surface_cache_counters[11]) == 0u);
       var enqueued = false;
       if serviceEnabled&&serviceDebt&&!isPending&&!staleSun&&!dirtyPriority {
@@ -4701,6 +4509,10 @@ fn gi_surface_cache_decay_slot(i: u32, t1OverflowOut: ptr<function, u32>) -> boo
             gi_surface_cache_update_queue[t0Cap + s1] = i;
             enqueued = true;
           }
+        }
+        if atlasCold&&!enqueued&&atomicLoad(&gi_surface_cache_counters[3])<t2Cap{
+          let s2=atomicAdd(&gi_surface_cache_counters[3],1u);
+          if s2<t2Cap{gi_surface_cache_update_queue[t0Cap+t1Cap+s2]=i;enqueued=true;}
         }
       } else if tier1Eligible {
         // Under queueFix, when Tier 1 is saturated, let cold cells (indW < 4.0) take 100% of Tier-1
@@ -4973,17 +4785,26 @@ fn gi_surface_cache_compact_queues(@builtin(local_invocation_index) lane: u32) {
     let cap=select(min(raw-1u,GI_SURFACE_CACHE_N_BIRTH),GI_SURFACE_CACHE_N_BIRTH,raw==0u);
     let direct=min(atomicLoad(&gi_surface_cache_counters[0]),cap);
     let fallback=min(atomicLoad(&gi_surface_cache_counters[23]),cap);
-    // At most 75% of a contested budget is reserved to static known source;
-    // either empty/short domain releases all unused capacity to the other.
+    let priorityLayout=arrayLength(&gi_surface_cache_birth_queue)>=3u*GI_SURFACE_CACHE_N_BIRTH&&arrayLength(&gi_surface_cache_counters)>50u;
+    var area=0u;if priorityLayout{area=min(atomicLoad(&gi_surface_cache_counters[50]),cap);}
+    // Real ray demand first, then speculative area. Preserve the existing
+    // quarter service guarantee for genuinely unaddressed/unsupported birth.
+    // Any unused category capacity is immediately released.
     let reserveFallback=min(fallback,cap/4u);
-    let takeDirect=min(direct,cap-reserveFallback);
+    let takeActual=min(direct,cap-reserveFallback);
+    let takeArea=min(area,cap-reserveFallback-takeActual);
+    let takeDirect=takeActual+takeArea;
     let takeFallback=min(fallback,cap-takeDirect);
+    for(var k=lane;k<takeArea;k+=${GI_SURFACE_CACHE_WORKGROUP}u){
+      let slot=gi_surface_cache_birth_queue[GI_SURFACE_CACHE_N_BIRTH+k];gi_surface_cache_birth_queue[takeActual+k]=slot;
+      if (gi_surface_cache_decay_control.pad1&GI_SC_SERVICE_PHYSICAL)==0u&&slot<GI_SURFACE_CACHE_CAPACITY{atomicAnd(&gi_surface_cache_life[slot],~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);}
+    }
     for(var k=lane;k<takeFallback;k+=${GI_SURFACE_CACHE_WORKGROUP}u){
-      let slot=gi_surface_cache_birth_queue[GI_SURFACE_CACHE_N_BIRTH+k];gi_surface_cache_birth_queue[takeDirect+k]=slot;
+      let slot=gi_surface_cache_birth_queue[select(1u,2u,priorityLayout)*GI_SURFACE_CACHE_N_BIRTH+k];gi_surface_cache_birth_queue[takeDirect+k]=slot;
       if (gi_surface_cache_decay_control.pad1&GI_SC_SERVICE_PHYSICAL)==0u&&slot<GI_SURFACE_CACHE_CAPACITY{atomicAnd(&gi_surface_cache_life[slot],~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);}
     }
     if (gi_surface_cache_decay_control.pad1&GI_SC_SERVICE_PHYSICAL)==0u{
-      for(var k=lane;k<takeDirect;k+=${GI_SURFACE_CACHE_WORKGROUP}u){let slot=gi_surface_cache_birth_queue[k];if slot<GI_SURFACE_CACHE_CAPACITY{atomicAnd(&gi_surface_cache_life[slot],~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);}}
+      for(var k=lane;k<takeActual;k+=${GI_SURFACE_CACHE_WORKGROUP}u){let slot=gi_surface_cache_birth_queue[k];if slot<GI_SURFACE_CACHE_CAPACITY{atomicAnd(&gi_surface_cache_life[slot],~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);}}
     }
     for(var k=takeDirect+takeFallback+lane;k<cap;k+=${GI_SURFACE_CACHE_WORKGROUP}u){gi_surface_cache_birth_queue[k]=GI_SURFACE_CACHE_SENTINEL;}
 
@@ -5017,13 +4838,14 @@ fn gi_surface_cache_compact_queues(@builtin(local_invocation_index) lane: u32) {
 // Actual birth and existing update candidates were disjoint NEW vs READY/
 // PENDING during decay; after material apply only successful retained
 // ordinary births may consume genuine remaining/current update capacity.
+var<workgroup> gi_sc_join_actual:atomic<u32>;
 var<workgroup> gi_sc_join_dynamic:atomic<u32>;
 var<workgroup> gi_sc_join_static:atomic<u32>;
 var<workgroup> gi_sc_join_header:u32;
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
 fn gi_surface_cache_join_ready_birth(@builtin(local_invocation_index) lane:u32){
  if lane==0u{
-   atomicStore(&gi_sc_join_dynamic,0u);atomicStore(&gi_sc_join_static,0u);
+   atomicStore(&gi_sc_join_actual,0u);atomicStore(&gi_sc_join_dynamic,0u);atomicStore(&gi_sc_join_static,0u);
    gi_sc_join_header=select(0u,gi_clf_header(),arrayLength(&gi_surface_cache_birth_queue)>=2u*GI_SURFACE_CACHE_N_BIRTH);
  }
  // The collective control is declared uniform to Dawn, not inferred merely
@@ -5038,23 +4860,32 @@ fn gi_surface_cache_join_ready_birth(@builtin(local_invocation_index) lane:u32){
    if state!=GI_SURFACE_CACHE_STATE_READY&&state!=GI_SURFACE_CACHE_STATE_PENDING{continue;}
    let fb=gi_clf_base(slot);let src=gi_surface_cache_source_base(slot);
    if fb==0u||gi_surface_cache_geometry[src]!=gi_surface_cache_geometry[header+2u]||
-      (gi_surface_cache_geometry[fb+1u]&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE))!=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE){continue;}
-   let mat=gi_surface_cache_read_material(slot);
-   if !gi_clf_incident_material(mat){continue;}
+      (gi_surface_cache_geometry[fb+1u]&GI_CLF_SOURCE_SUPPORT)==0u{continue;}
    let identityWord=gi_surface_cache_geometry[(GI_SURFACE_CACHE_CAPACITY+slot)*4u+3u];
    if (identityWord&${GI_SURFACE_ATTACHMENT.retained}u)==0u{continue;}
-   if (identityWord&${GI_SURFACE_ATTACHMENT.attached}u)!=0u{
-     if ((identityWord>>${GI_SURFACE_ATTACHMENT.frameShift}u)&${GI_SURFACE_ATTACHMENT.frameMask}u)!=(gi_surface_cache_geometry[header+3u]&${GI_SURFACE_ATTACHMENT.frameMask}u){continue;}
+   let attached=(identityWord&${GI_SURFACE_ATTACHMENT.attached}u)!=0u;
+   if attached&&((identityWord>>${GI_SURFACE_ATTACHMENT.frameShift}u)&${GI_SURFACE_ATTACHMENT.frameMask}u)!=(gi_surface_cache_geometry[header+3u]&${GI_SURFACE_ATTACHMENT.frameMask}u){continue;}
+   if (life&GI_SC_RAY_DEMAND)!=0u&&arrayLength(&gi_surface_cache_birth_queue)>=3u*GI_SURFACE_CACHE_N_BIRTH{
+     let at=atomicAdd(&gi_sc_join_actual,1u);gi_surface_cache_birth_queue[2u*GI_SURFACE_CACHE_N_BIRTH+at]=slot;
+   }else if attached{
      let at=atomicAdd(&gi_sc_join_dynamic,1u);gi_surface_cache_birth_queue[GI_SURFACE_CACHE_N_BIRTH+at]=slot;
    }else{
      let at=atomicAdd(&gi_sc_join_static,1u);gi_surface_cache_birth_queue[2u*GI_SURFACE_CACHE_N_BIRTH-1u-at]=slot;
    }
  }
  storageBarrier();workgroupBarrier();
- let dynamic=atomicLoad(&gi_sc_join_dynamic);let staticCount=atomicLoad(&gi_sc_join_static);
- let takeDynamic=min(dynamic,budget/4u);let takeStatic=min(staticCount,budget/4u-takeDynamic);
- let take=takeDynamic+takeStatic;
+ let actual=atomicLoad(&gi_sc_join_actual);let dynamic=atomicLoad(&gi_sc_join_dynamic);let staticCount=atomicLoad(&gi_sc_join_static);
  let old=min(atomicLoad(&gi_surface_cache_counters[27]),budget);
+ // The compactor kept existing dirty/visible service at the front. Retain
+ // those real debts, then pay current actual births before speculative area.
+ // Its existing capacity is shared, never enlarged merely due to occurrence.
+ let critical=min(old,min(atomicLoad(&gi_surface_cache_counters[1]),atomicLoad(&gi_surface_cache_counters[16]))+
+   min(atomicLoad(&gi_surface_cache_counters[2]),atomicLoad(&gi_surface_cache_counters[17])));
+ let available=budget-critical;
+ let takeActual=min(actual,available);
+ let maintenance=min(budget/4u,available-takeActual);
+ let takeDynamic=min(dynamic,maintenance);let takeStatic=min(staticCount,maintenance-takeDynamic);
+ let take=takeActual+takeDynamic+takeStatic;
  let finalCount=min(old+take,budget);let start=finalCount-take;
  // Preserve displaced actual service demand. Read only our destination,
  // then replace it with a real selected material-ready birth. No fake count.
@@ -5064,8 +4895,9 @@ fn gi_surface_cache_join_ready_birth(@builtin(local_invocation_index) lane:u32){
      atomicOr(&gi_surface_cache_life[oldSlot],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
    }
    var slot=0xffffffffu;
-   if i<takeDynamic{slot=gi_surface_cache_birth_queue[GI_SURFACE_CACHE_N_BIRTH+i];}
-   else{slot=gi_surface_cache_birth_queue[2u*GI_SURFACE_CACHE_N_BIRTH-1u-(i-takeDynamic)];}
+   if i<takeActual{slot=gi_surface_cache_birth_queue[2u*GI_SURFACE_CACHE_N_BIRTH+i];}
+   else if i<takeActual+takeDynamic{slot=gi_surface_cache_birth_queue[GI_SURFACE_CACHE_N_BIRTH+i-takeActual];}
+   else{slot=gi_surface_cache_birth_queue[2u*GI_SURFACE_CACHE_N_BIRTH-1u-(i-takeActual-takeDynamic)];}
    gi_surface_cache_update_queue[dst]=slot;
  }
  storageBarrier();workgroupBarrier();
@@ -5082,27 +4914,6 @@ fn gi_sc_birth_half_span(geometry:GiSurfaceCacheGeometry,wide:bool)->f32 {
   let exactSpan=select(select(min(0.45*s,0.12),min(0.45*s,0.025),(flags&2u)==0u),min(0.90*s,0.55),(flags&1u)!=0u);
   return select(exactSpan,0.55,wide);
 }
-@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
-fn gi_surface_cache_birth_rays_pass(@builtin(global_invocation_id) id: vec3u) {
-  let i = id.x;
-  if i >= GI_SURFACE_CACHE_N_BIRTH { return; }
-  let cellIndex = gi_surface_cache_birth_queue[i];
-  var ray: GiSceneRay;
-  if cellIndex != GI_SURFACE_CACHE_SENTINEL {
-    let geometry = gi_surface_cache_read_geometry(cellIndex);
-    let wide=(atomicLoad(&gi_surface_cache_life[cellIndex])&GI_SURFACE_CACHE_WIDE_BIRTH_BIT)!=0u;
-    let birthHalfSpan=gi_sc_birth_half_span(geometry,wide);
-    ray.originNear = vec4f(geometry.position + geometry.normal * birthHalfSpan, 0.0);
-    ray.directionFar = vec4f(-geometry.normal, 2.0 * birthHalfSpan);
-    // rules.x = 4u: enable 4-step per-asset SDF empty-space prefix skip before BLAS traversal
-    // (cuts uncached V5 bitstream traversal on dense overlapping foliage meshlets without changing hits).
-    // rules.y bit 0: compute footprint attributes (needed for VT/UV-sampled materials).
-    // rules.z: footprint radius factor (clamped [1e-4, 0.25] by gi_query_attributes).
-    ray.rules = vec4u(4u, 1u, bitcast<u32>(0.25), 0u);
-  }
-  gi_surface_cache_birth_rays[i] = ray;
-}
-
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
 fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
@@ -5208,7 +5019,7 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
           cellSpecWord = pack4x8unorm(vec4f(sqrt(f0EffC), sqrt(rEffC)));
         }
       }
-      if (cellIndependentKind==0u && (
+      if (cellIndependentKind==0u && (hit.identity.w&${GPU_INSTANCE_FLAGS.NoSurfaceWeather}u)==0u && (
         gi_surface_weather.params.x > 1.0e-4 ||
         gi_surface_weather.params.y > 1.0e-4 ||
         gi_surface_weather.params.z > 1.0e-4
@@ -5218,7 +5029,14 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
         let spec4W = select(vec4f(0.2, 0.2, 0.2, 0.93808315), unpack4x8unorm(cellSpecWord), cellSpecWord != 0u);
         let f0RawW = spec4W.rgb * spec4W.rgb;
         let rRawW = max(0.002, spec4W.a * spec4W.a);
-        let weathered = gi_apply_world_weather(cellGeomW.position, cellGeomW.normal, cellAlbedo, f0RawW, rRawW);
+        var roof=-1.0;if i<arrayLength(&gi_weather_far_results){roof=gi_weather_far_results[i];}
+        let weathered=gi_apply_world_weather(actualBirthPoint,cellGeomW.normal,cellAlbedo,f0RawW,rRawW,roof);
+        if !weathered.qualified{
+          // Preserve true original geometry/source lease but never a fabricated
+          // dry/wet material. Future real weather service owns this birth.
+          gi_surface_cache_write_source(cellIndex,hit.identity,hit.geometry);
+          gi_surface_cache_set_state(cellIndex,GI_SURFACE_CACHE_STATE_NEW,true);return;
+        }
         cellAlbedo = weathered.albedo;
         cellSpecWord = pack4x8unorm(vec4f(
           sqrt(clamp(weathered.f0, vec3f(0.0), vec3f(1.0))),
@@ -5257,12 +5075,21 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
       if (hit.identity.w&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.Unlit}u)==0u&&
          all(abs(actualBirthPoint)<=vec3f(3.402823e38))&&length(sampled.position-actualBirthPoint)<=min(birthCellSize*.25,.035)&&
          dot(geometric,geometric)>1.0e-6&&dot(sampled.normal,normalize(geometric))>.98{
-        gi_clf_mark_support(cellIndex,cellIndependentKind==0u&&(cellCoatWord&~0x30000000u)==0u,hit.identity.w);
+        // All ordinary field publishers consume the actual current source
+        // publication. Missing/extended optical source is never a simple
+        // outgoing receipt from the legacy packed material representation.
+        var ordinarySource=false;
+        if hit.identity.z<arrayLength(&gi_surface_cache_birth_source_optics)/12u{
+          let tag=gi_surface_cache_birth_source_optics[12u*hit.identity.z+5u];
+          ordinarySource=!gi_source_requires_exact_tag(tag);
+        }
+        gi_clf_mark_support(cellIndex,ordinarySource&&cellIndependentKind==0u&&(cellCoatWord&~0x30000000u)==0u,hit.identity.w);
+
       }
       // Seed newborn cell E_ind from an adjacent converged LOD (+1 coarser first, then -1 finer)
       // so walking across 4 m / 8 m LOD boundaries does not cold-start fresh cells at black.
       let existingInd = gi_surface_cache_read_indirect(cellIndex);
-      if existingInd.w < 1.0 {
+      if existingInd.w < 1.0 && !gi_atlas_is_static(gi_surface_cache_geometry[(GI_SURFACE_CACHE_CAPACITY+cellIndex)*4u+3u]) {
         let geometry = gi_surface_cache_read_geometry(cellIndex);
         let distance = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
         let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
@@ -5282,6 +5109,8 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
         }
       }
       gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_PENDING, true);
+      // A material birth is not paid lighting. Keep its real ray debt until
+      // the actual current field is published, including same-frame join.
     }
   } else {
     gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_VOID, false);
@@ -5468,12 +5297,6 @@ fn gi_eval_local_light_irradiance(
   return result;
 }
 
-struct GiLocalCellEval {
-  valid: bool,
-  irradiance: vec3f,
-  diag: u32,
-}
-
 struct GiLocalLightRayPick {
   needRay: bool,
   valid: bool,
@@ -5608,55 +5431,12 @@ fn gi_surface_cache_pick_local_light_ray(
   return pickOut;
 }
 
-/** Shared unbiased RIS local-light evaluator for event-driven 'step_burst_local'. */
-fn gi_surface_cache_eval_local_light_cell(
-  position: vec3f,
-  normal: vec3f,
-  origin: vec3f,
-  rayBias: f32,
-  seed: u32,
-  surfaceActive: bool,
-  screenMatchedLocal: bool
-) -> GiLocalCellEval {
-  var out: GiLocalCellEval;
-  out.valid = false;
-  out.irradiance = vec3f(0.0);
-  out.diag = 0u;
-  let pick = gi_surface_cache_pick_local_light_ray(position, normal, rayBias, seed, surfaceActive, screenMatchedLocal);
-  if pick.needRay {
-    let lHit = gi_world_trace_occluded(origin, pick.dir, pick.tMax);
-    out.diag |= ${1 << 16}u;
-    if length(origin + pick.dir * pick.tMax - gi_surface_cache_world.referenceCamera.xyz) > GI_SURFACE_CACHE_FINE_ZONE {
-      out.diag |= ${1 << 19}u;
-    }
-    if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-      out.diag |= ${1 << 17}u;
-      if lHit.t > pick.tMax - 0.5 { out.diag |= ${1 << 18}u; }
-    } else if lHit.kind == ${GI_WORLD_TRACE_KIND.unknown}u {
-      out.diag |= ${1 << 20}u;
-    }
-    // Only ESCAPE (1u) or explicit CLEAR_TO_END (3u) proves an unobstructed shadow ray; UNKNOWN (2u)
-    // from PAGE_UNKNOWN, PAGE_PARTIAL_BIT, or S_max exhaustion must never leak local light through walls.
-    let lightClear = lHit.kind == ${GI_WORLD_TRACE_KIND.escape}u || lHit.kind == ${GI_WORLD_TRACE_KIND.clearToEnd}u;
-    if lightClear {
-      out.valid = true;
-      out.irradiance = pick.irradiance * pick.wScale;
-    } else if lHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-      out.valid = true;
-      out.irradiance = vec3f(0.0);
-    }
-  } else if pick.valid {
-    out.valid = true;
-    out.irradiance = pick.irradiance * pick.wScale;
-  }
-  return out;
-}
-
+${broad?`// Sole current world physical source owner; core-only modules do not compile this entrypoint.
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
 fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if i >= gi_surface_cache_budget_cap(gi_surface_cache_frame_control.pad1) { return; }
-  ${broad?`let routeAt=i*6u;
+  ${`let routeAt=i*6u;
   let directAt=6u*GI_SURFACE_CACHE_U_CELLS_RESPONSE+i*8u;
   if routeAt+5u>=arrayLength(&gi_sc_broad_route)||directAt+7u>=arrayLength(&gi_sc_broad_route){return;}
   if gi_sc_broad_phase==0u{for(var z=0u;z<6u;z++){gi_sc_broad_route[routeAt+z]=0u;}
@@ -5666,7 +5446,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     gi_surface_cache_staging[i*2u]=vec4f(0.0);gi_surface_cache_staging[i*2u+1u]=vec4f(0.0);
     let tail=GI_SURFACE_CACHE_U_CELLS_RESPONSE*2u+i;
     if tail<arrayLength(&gi_surface_cache_staging){gi_surface_cache_staging[tail]=vec4f(0.0);}
-  }`:""}
+  }`}
   let cellIndex = gi_surface_cache_update_queue[i];
   if cellIndex == GI_SURFACE_CACHE_SENTINEL {
     gi_surface_cache_staging[i * 2u] = vec4f(0.0);
@@ -5677,21 +5457,20 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     }
     return;
   }
-  ${broad?`let fieldBase=gi_clf_base(cellIndex);if fieldBase==0u{return;}
+  ${`let fieldBase=gi_clf_base(cellIndex);if fieldBase==0u{return;}
   let currentSource=gi_surface_cache_source_base(cellIndex);
   if gi_surface_cache_geometry[currentSource]!=gi_current_lighting_field_lease(){return;}
-  let sourceOrdinal=gi_surface_cache_geometry[currentSource+1u];
   if gi_sc_broad_phase==0u{gi_surface_cache_geometry[fieldBase+27u]&=~2u;gi_surface_cache_staging[i*2u]=vec4f(0.0);}
   if gi_sc_broad_phase==3u{
-    let staged=gi_surface_cache_staging[i*2u];let flags=u32(staged.x);var recoveredDirect=false;
+    let staged=gi_surface_cache_staging[i*2u];var flags=u32(staged.x);var recoveredDirect=false;
     let at=arrayLength(&gi_surface_cache_staging)-11u*GI_SURFACE_CACHE_U_CELLS_RESPONSE+i*11u;
     // The sorted-index arena has already been overwritten by the exact
     // traversal sort. Only the persistent staging receipt owns paid status.
     let paidBefore=(u32(gi_surface_cache_staging[at+2u].w)&256u)!=0u;
     let partialPlan=(u32(gi_surface_cache_staging[at+2u].w)&512u)!=0u;
-    if !paidBefore&&partialPlan&&gi_clf_finite_disk_active()&&
+    if !paidBefore&&partialPlan&&
       (flags&(GI_SURFACE_CACHE_SUN_VALID|GI_SURFACE_CACHE_LOCAL_VALID))==(GI_SURFACE_CACHE_SUN_VALID|GI_SURFACE_CACHE_LOCAL_VALID){
-      let geom=gi_surface_cache_read_geometry(cellIndex);let mat=gi_surface_cache_read_material(cellIndex);
+      let geom=gi_surface_cache_read_geometry(cellIndex);
       let key=atomicLoad(&gi_surface_cache_keys[cellIndex]);
       let proposal=gi_clf_solar_proposal(key,gi_surface_cache_frame_control.frameIndex);
       let o=geom.position+geom.normal*clamp(.010+.0005*length(geom.position-gi_surface_cache_world.referenceCamera.xyz),.010,.025);
@@ -5701,7 +5480,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       let source=bitcast<vec4f>(vec4u(gi_sc_broad_route[directAt],gi_sc_broad_route[directAt+1u],gi_sc_broad_route[directAt+2u],gi_sc_broad_route[directAt+3u]));
       let query=bitcast<vec4f>(vec4u(gi_sc_broad_route[directAt+4u],gi_sc_broad_route[directAt+5u],gi_sc_broad_route[directAt+6u],gi_sc_broad_route[directAt+7u]));
       let visibility=select(select(0.0,1.0,(flags&GI_SURFACE_CACHE_SUN_VISIBLE)!=0u),d.w,(flags&GI_SURFACE_CACHE_SUN_VSM)!=0u);
-      var qualified=gi_clf_incident_material(mat);
+      var qualified=true;
       if any(local>vec3f(0.0)){
         let sourceDistance=abs(source.w);
         qualified=qualified&&sourceDistance>0.0&&abs(dot(source.xyz,source.xyz)-1.0)<.002&&
@@ -5719,29 +5498,34 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
       qualified=qualified&&(ndl==0.0||visibility==0.0||!any(gi_surface_cache_world.sunIrradiance.xyz>vec3f(0))||(solar.valid&&ex.valid&&gi_broad_exact_shadow_omitted_clear(o,o+proposal.xyz*ex.t,.1,0u,gi_current_lighting_field_lease())));
       if qualified{
         let E=gi_surface_cache_world.sunIrradiance.xyz*solar.transmittance*visibility*ndl*proposal.w;
-        gi_clf_publish_direct_sample(cellIndex,gi_surface_cache_frame_control.frameIndex,local,visibility,solar.transmittance,true,vec4f(E,1),source.xyz);
-        recoveredDirect=(gi_surface_cache_geometry[fieldBase+1u]&4096u)!=0u&&gi_surface_cache_geometry[fieldBase+28u]==gi_surface_cache_frame_control.frameIndex+1u;
+        gi_clf_publish_direct_sample(cellIndex,gi_surface_cache_frame_control.frameIndex,local,visibility,solar.transmittance,true,vec4f(E,select(0.0,1.0,gi_clf_finite_disk_active())),source.xyz);
+        recoveredDirect=(gi_surface_cache_geometry[fieldBase+1u]&128u)!=0u&&gi_surface_cache_geometry[fieldBase+28u]==gi_surface_cache_frame_control.frameIndex+1u;
         if recoveredDirect{gi_surface_cache_staging[i*2u+1u]=vec4f(local,d.w);}
       }
     }
+    // Scalar exact geometry cannot publish an omitted transmissive/direct
+    // segment. Preserve independently complete indirect, keep direct debt.
+    if !paidBefore&&partialPlan&&!recoveredDirect{
+      flags&=~(GI_SURFACE_CACHE_SUN_VALID|GI_SURFACE_CACHE_LOCAL_VALID);
+      gi_surface_cache_staging[i*2u].x=f32(flags);
+    }
     if (flags&(GI_SC_FIELD_VALID|0x00800000u))!=(GI_SC_FIELD_VALID|0x00800000u){return;}
-    let x=gi_surface_cache_staging[at];let y=gi_surface_cache_staging[at+1u];let z=gi_surface_cache_staging[at+2u];
-    let kRays=clamp(gi_surface_cache_frame_control.pad2&255u,1u,4u);let mask=u32(y.w)&((1u<<kRays)-1u);
+    let y=gi_surface_cache_staging[at+1u];let z=gi_surface_cache_staging[at+2u];
+    let kRays=clamp(gi_surface_cache_frame_control.pad2&255u,1u,4u);
     let geom=gi_surface_cache_read_geometry(cellIndex);
     let distance=length(geom.position-gi_surface_cache_world.referenceCamera.xyz);let origin=geom.position+geom.normal*clamp(.010+.0005*distance,.010,.025);
     let key=atomicLoad(&gi_surface_cache_keys[cellIndex]);let seed=gi_clf_edge_seed(key);
-    // Existing staged whole-tuple mean contains all exact residuals already.
-    // Replace only each original missing sample by its real medium-weighted
-    // value; no re-query, no valid-subset renormalization or duplicate F90.
-    var sum=staged.yzw*f32(kRays);var mx=x.xyz;var my=y.xyz;var mz=z.xyz;
-    var level=select(8u,u32(x.w),mask!=0u);
+    // A complete original tuple is staged once from the sole exact query.
+    // Integrate each actual finite medium segment once; no subset denominator
+    // or duplicate F90.
+    var sum=vec3f(0.0);var mx=vec3f(0.0);var my=vec3f(0.0);var mz=vec3f(0.0);
+    var level=8u;
     // Direct source paid by the broad phase includes true current RGB medium.
     // Authored/no-gas scene direct remains exactly its existing no-medium product.
     // This tuple contains independent indirect energy only; each actual
     // finite medium segment, not unrelated direct readiness, qualifies it.
     var complete=true;
     for(var k=0u;k<kRays;k++){
-      if (mask&(1u<<k))!=0u{continue;}
       let rawSeq=gi_clf_edge_seq(cellIndex,gi_surface_cache_frame_control.frameIndex,kRays,k);
       let xi=fract(seed+f32(rawSeq)*vec2f(.7548776662,.5698402910));
       var edgeProposal:GiClfEdgeProposal;
@@ -5755,16 +5539,11 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
         // Either true exact F90 (1), or current field terminal (2), has
         // already integrated this original segment. Only the former is
         // exact source depth; the latter is a true temporal edge estimate.
-        sampleLevel=select(8u,1u,data.w==2u);
+        sampleLevel=select(8u,clamp(data.y,1u,8u),data.w==2u);
       }else if sample.w>0.0&&sample.w<=512.0{
         let p=origin+dir*sample.w;let medium=gi_sc_broad_segment(origin,p);
         if !medium.valid{complete=false;continue;}
-        var endpoint=sample.xyz;sampleLevel=1u;var endpointQualified=data.z!=1u||data.w==3u;
-        if data.z==1u&&data.w!=3u{
-          let n=gi_surface_cache_oct_decode(unpack2x16snorm(data.x));
-          let donor=gi_current_lighting_field_spatial_bootstrap(p,n,-dir,clamp(.12+.02*sample.w,.12,.45),gi_current_lighting_field_lease());
-          if donor.valid&&donor.identity.z==data.y{endpoint=donor.rgb;sampleLevel=min(donor.level+1u,8u);endpointQualified=true;}
-        }
+        var endpoint=sample.xyz;sampleLevel=select(1u,clamp(data.y,1u,8u),data.w==3u);var endpointQualified=data.z!=1u||data.w==3u;
         if !endpointQualified{complete=false;continue;}
         Li=medium.inscattering+medium.transmittance*endpoint;
       }else if sample.w<0.0{
@@ -5775,9 +5554,9 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
         let sky=gi_sc_broad_sky(origin,dir);if sky.w==0.0{complete=false;continue;}Li=sky.rgb;
       }else{complete=false;continue;}
       if !gi_clf_finite_rgb(Li){complete=false;continue;}
-      let delta=(Li-sample.xyz)*edgeProposal.weight;sum+=delta;
-      // The residual direction is exactly the same original R2 sample.
-      mx+=Li*dir.x;my+=Li*dir.y;mz+=Li*dir.z;
+      // Exact original proposal weight contributes to both energy and direction.
+      let weighted=Li*edgeProposal.weight;sum+=weighted;
+      mx+=weighted*dir.x;my+=weighted*dir.y;mz+=weighted*dir.z;
       level=min(level,sampleLevel);
     }
     let rgb=max(sum/f32(kRays),vec3f(0.0));
@@ -5787,40 +5566,13 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     gi_surface_cache_staging[at]=vec4f(mx,f32(level));gi_surface_cache_staging[at+1u]=vec4f(my,y.w);gi_surface_cache_staging[at+2u]=vec4f(mz,z.w);
     return;
   }
-  if gi_sc_broad_phase==2u{
-    let staged=gi_surface_cache_staging[i*2u];let flags=u32(staged.x);
-    if (flags&GI_SC_FIELD_VALID)==0u{return;}
-    let at=arrayLength(&gi_surface_cache_staging)-11u*GI_SURFACE_CACHE_U_CELLS_RESPONSE+i*11u;
-    let x=gi_surface_cache_staging[at];let y=gi_surface_cache_staging[at+1u];let z=gi_surface_cache_staging[at+2u];
-    let local=gi_surface_cache_staging[i*2u+1u].xyz;
-    let k=f32(clamp(gi_surface_cache_frame_control.pad2&255u,1u,4u));let w=GI_SURFACE_CACHE_PI/k;
-    if !gi_clf_observe(cellIndex,staged.yzw*w,local,x.xyz*w,y.xyz*w,z.xyz*w,true,u32(x.w)){
-      gi_surface_cache_staging[i*2u].x=f32(flags&~(GI_SC_FIELD_VALID|GI_SURFACE_CACHE_BOUNCE_VALID));return;
-    }
-    if (flags&GI_SC_BROAD_DIRECT_DONE)!=0u{
-      gi_surface_cache_staging[i*2u]=vec4f(f32(flags&~GI_SC_BROAD_DIRECT_DONE),staged.yzw/k);
-      gi_surface_cache_geometry[fieldBase+27u]|=2u;
-    }else{
-      // A later split raygen may service only missing direct. Keep the
-      // original sum/mask for that shader; never observe this tuple twice.
-      gi_surface_cache_staging[at+2u].w=f32(u32(z.w)|1024u);
-      // The legacy apply entry must not interpret the unnormalized sum as
-      // its complete mean if the exact direct tail is cold.
-      gi_surface_cache_staging[i*2u].x=f32(flags&~GI_SURFACE_CACHE_BOUNCE_VALID);
-    }
-    return;
-  }
-  if (gi_surface_cache_geometry[fieldBase+1u]&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE))!=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE){return;}`:""}
+  if (gi_surface_cache_geometry[fieldBase+1u]&GI_CLF_SOURCE_SUPPORT)==0u{return;}`}
   let cellKey = atomicLoad(&gi_surface_cache_keys[cellIndex]);
   let geometry = gi_surface_cache_read_geometry(cellIndex);
   let material = gi_surface_cache_read_material(cellIndex);
-  ${broad?`if !gi_clf_incident_material(material){return;}`:""}
   let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
-  // Coarse World SDF (outside the ~7.3 m fine clipmap) uses 0.5 m voxels with a 0.17 m hit threshold;
-  // biasing coarse-zone ray origins to 0.22 m prevents self-intersection without closing arches.
-  let rayBias = ${broad?"clamp(0.010 + 0.0005 * cellDist,0.010,0.025)":"select(GI_SURFACE_CACHE_RAY_BIAS, 0.22, cellDist > GI_SURFACE_CACHE_FINE_ZONE)"};
-  let origin = geometry.position + geometry.normal * rayBias;
-  ${broad?`if gi_sc_broad_phase==0u{
+  let rayBias=clamp(0.010+0.0005*cellDist,0.010,0.025);
+  ${`if gi_sc_broad_phase==0u{
     let h=gi_clf_header();let current=gi_surface_cache_geometry[fieldBase+1u];let stamp=gi_surface_cache_geometry[fieldBase+28u];
     let frame=gi_surface_cache_frame_control.frameIndex;
     if (current&(64u|128u|1024u|2048u))==(64u|128u|1024u|2048u)&&
@@ -5838,11 +5590,10 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
         gi_surface_cache_staging[i*2u+1u]=vec4f(E,0.0);return;
       }
     }
-  }`:""}
+  }`}
   let rayControl = gi_surface_cache_frame_control.pad2;
   var diag = 0u; // GI_SURFACE_CACHE_DIAG bits, staging flags word bits [12, 21)
   var flags = 0u;
-  var bounceRadiance = vec3f(0.0);
   var localIrradiance = vec3f(0.0);
 
   let finiteDisk=gi_clf_finite_disk_active();
@@ -5850,211 +5601,28 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let sampledSolar=select(gi_surface_cache_world.sunDirection.xyz,solarProposal.xyz,finiteDisk);
   let ndotl = dot(geometry.normal, sampledSolar);
   let albedoLuminance = dot(material.albedo, vec3f(0.2126, 0.7152, 0.0722));
-  let surfaceActive = albedoLuminance > 0.0 || max(material.f0.r, max(material.f0.g, material.f0.b)) > 0.01;
-  ${physical ? "let cloudSunVis = select(1.0, cloud_solar_world(geometry.position), ndotl > 0.0 && surfaceActive);" : "let cloudSunVis = 1.0;"}
+  // Incident D belongs to the physical atlas plane, including a black
+  // representative material. Native response is paid at the actual consumer.
+  let surfaceActive = gi_clf_incident_receiver_active(cellIndex,albedoLuminance > 0.0 || max(material.f0.r, max(material.f0.g, material.f0.b)) > 0.01);
   var sunFraction = 0.0;
   var sunFromVsm = false;var needSunRay=false;
-  ${broad?`if gi_sc_broad_phase==1u{
-    let d=gi_surface_cache_staging[i*2u];
-    flags=u32(d.x)&255u;diag=u32(d.x)&0x007ff000u;let l=gi_surface_cache_staging[i*2u+1u];localIrradiance=l.xyz;sunFraction=l.w;
-  }else{`:""}
-  ${sunVsm ? `if !finiteDisk&&ndotl > 0.0 && surfaceActive {
-    var incident: GpuPrimitiveTypeTable;
-    incident.direction = gi_surface_cache_world.sunDirection.xyz;
-    incident.color = vec3f(1.0);
-    // Sample 2 cm off the surface along the cell normal (cells sit on the exact surface; VSM bias is tuned for
-    // G-buffer positions, which carry no such offset but also no cell quantisation).
-    let vsmP = geometry.position + geometry.normal * 0.02;
-    // Trust only a FINE page at the cell's own clip level (what the screen samples for that point). Coarse (mip 5)
-    // and adjacent-level fallbacks darkened far exterior cells 0.35 -> 0.15 (lighting-parity floor, wide-birth -z
-    // cells) and cut indirect diffuse 0.95 -> 0.72; those keep the SDF shadow ray.
-    let vsmLight = (vsm_constants.light_view * vec4f(vsmP, 1.0)).xyz;
-    let vsmDist = length(vsmP - vsm_constants.selector.xyz);
-    let vsmQuery = vsm_query_directional(vsmLight.xy, vsmDist);
-    // Cells inside the fine SDF window, plus farther cells whose birth snapped them onto the exact surface (M1 a).
-    // Unsnapped far cells (coarse-SDF wide births up to ~0.5 m inside geometry) keep the SDF ray: under the VSM they
-    // read as shadowed (lighting-parity floor: -z wide 0.35 -> 0.14, their E_ind -30 %).
-    let exactCell = (gi_surface_cache_frame_control.pad2 & GI_SURFACE_CACHE_VSM_EXACT_ON) != 0u &&
-      (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_EXACT_BIT) != 0u;
-    let vsmFine = (cellDist <= GI_SURFACE_CACHE_FINE_ZONE || exactCell) && vsm_constants.depth_range.w != 0.0 &&
-      ((vsmQuery.status == VSM_QUERY_FINE && vsmQuery.level == vsm_clip_level(vsmDist)) || vsmQuery.status == VSM_QUERY_EMPTY);
-    var vsmVis = 1.0;
-    if vsmFine {
-      vsmVis = vsm_sample_qualified_directional(vsmP, geometry.normal, incident, vec2f(f32(cellKey & 1023u), f32((cellKey >> 10u) & 1023u))).visibility;
-    }
-    if cellDist <= GI_SURFACE_CACHE_FINE_ZONE {
-      if !vsmFine { diag |= ${1 << 14}u; } else if !vsm_visibility_qualified { diag |= ${1 << 15}u; }
-    }
-    if vsmFine && vsm_visibility_qualified {
-      sunFromVsm = true;
-      sunFraction = clamp(vsmVis * cloudSunVis, 0.0, 1.0);
-      flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VSM;
-    }
-  }` : ""}
   if ndotl > 0.0 && surfaceActive && cellDist <= GI_SURFACE_CACHE_FINE_ZONE {
     diag |= ${1 << 12}u;
     if sunFromVsm { diag |= ${1 << 13}u; }
   }
-  ${broad?`let sunLife=atomicLoad(&gi_surface_cache_life[cellIndex]);let cachedSun=gi_surface_cache_unpack_sun(gi_surface_cache_sun[cellIndex]);
+  ${`let sunLife=atomicLoad(&gi_surface_cache_life[cellIndex]);let cachedSun=gi_surface_cache_unpack_sun(gi_surface_cache_sun[cellIndex]);
   if !finiteDisk&&!sunFromVsm&&ndotl>0.0&&surfaceActive&&((sunLife>>16u)&3u)==GI_SURFACE_CACHE_STATE_READY&&
      (sunLife&(GI_SURFACE_CACHE_STALE_SUN|GI_SURFACE_CACHE_DIRTY_DEBT_BIT))==0u&&bitcast<u32>(cachedSun.y)==(bitcast<u32>(gi_surface_cache_world.referenceCamera.w)&65535u)&&cachedSun.x>=0.0&&cachedSun.x<=1.0{
     sunFromVsm=true;sunFraction=cachedSun.x;flags|=GI_SURFACE_CACHE_SUN_VALID|GI_SURFACE_CACHE_SUN_VSM;
-  }`:""}
-  needSunRay = !sunFromVsm && ndotl > 0.0 && surfaceActive ${broad?"&&any(gi_surface_cache_world.sunIrradiance.xyz>vec3f(0.0))":""};
+  }`}
+  needSunRay = !sunFromVsm && ndotl > 0.0 && surfaceActive ${"&&any(gi_surface_cache_world.sunIrradiance.xyz>vec3f(0.0))"};
   if !sunFromVsm && !needSunRay {
     // Facing away from sun or zero albedo: sun visibility is deterministically 0;
     // stamp currentEpoch in apply so staleSun clears immediately with zero rays.
     flags |= GI_SURFACE_CACHE_SUN_VALID;
   }
 
-  ${broad?"}":""}
-  let seed = cellKey * 9781u + gi_surface_cache_frame_control.frameIndex * 6271u;
-  // R2 quasi-Monte-Carlo low-discrepancy cosine-hemisphere bounce rays per cell update:
-  // driven strictly by spatial cellKey + frameIndex so GPU CAS hash-slot ordering never shifts RNG phase.
-  // M1 R1: K consecutive points of the same R2 sequence per update (K = 1 reproduces the old single ray).
-  // M1 R4: each ray counts on its own; an unready / UNKNOWN hit drops only that ray, not the whole update
-  // (no coarse-LOD / environment substitute: +2 LOD and sky fill leak through 0.22 m walls, see radiance_ex).
-  let cellBase = gi_clf_edge_seed(cellKey);
-  let kRays = clamp(rayControl & 0xffu, 1u, ${broad?"4u":"8u"});
-  var bounceSum = vec3f(0.0);
-  var fieldMx=vec3f(0.0);var fieldMy=vec3f(0.0);var fieldMz=vec3f(0.0);var propagation=255u;var acceptedMask=0u;
-  var validRays = 0u;
-  var waitingForOrdinarySource=false;
-  var skyHotMask = 0u;
-  var brightHotMask = 0u;
-  let cellAxis = gi_surface_cache_axis(geometry.normal);
-  let cellIndPrev = gi_surface_cache_read_indirect(cellIndex);
-  let avgRayLum = dot(max(cellIndPrev.xyz, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) * (1.0 / GI_SURFACE_CACHE_PI);
-  let brightThresh = max(avgRayLum * 2.5, 0.04);
-  let queueFixBounce = (gi_surface_cache_frame_control.pad1 & GI_SURFACE_CACHE_QUEUE_FIX) != 0u;
-  for (var k = 0u; k < ${broad?"select(0u,kRays,gi_sc_broad_phase==1u)":"kRays"}; k++) {
-    let rawSeq = ${broad?"gi_clf_edge_seq(cellIndex,gi_surface_cache_frame_control.frameIndex,kRays,k)":"(gi_surface_cache_frame_control.frameIndex * kRays + k) & 0x3fffffu"};
-    let seqIdx = f32(rawSeq);
-    let xi0 = fract(cellBase + seqIdx * vec2f(0.7548776662, 0.5698402910));
-    let edgeProposal=${broad?"gi_clf_edge_proposal(cellIndex,geometry.normal,xi0)":"GiClfEdgeProposal(gi_surface_cache_cosine_sample(geometry.normal,xi0),1.0,false)"};
-    let bounceDirection=edgeProposal.direction;
-    ${broad?`let exit=gi_broad_scene_exit(origin,bounceDirection,512.0,0u,gi_current_lighting_field_lease());
-    var bounceHit:GiWorldHit;bounceHit.kind=3u;
-    if !exit.valid||exit.t>0.0{bounceHit=gi_world_trace_coarse_segment_qualified(origin,bounceDirection,select(512.0,exit.t,exit.valid),GI_WORLD_TRACE_FINE_RADIUS);}`:"let bounceHit = gi_world_trace(origin,bounceDirection,GI_SURFACE_CACHE_RAY_T_MAX);"}
-    var rayValid = false;
-    var rayIsSky = false;
-    var rayRadiance = vec3f(0.0);
-    ${broad?`
-    if bounceHit.kind==0u&&u32(bounceHit.reserved3)==0u&&bounceHit.t>.05{
-      let footprint=select(.5,.1,bounceHit.fine_level==1u);
-      if !gi_sc_broad_optical_risk(origin,bounceDirection,bounceHit.t+footprint,footprint,sourceOrdinal){
-        let p=gi_world_hit_surface(bounceHit,bounceDirection);let n=gi_world_hit_facing_normal(bounceHit,bounceDirection);
-        let source=gi_current_lighting_field_spatial_bootstrap(p,n,-bounceDirection,footprint,gi_current_lighting_field_lease());
-        if source.valid {
-          let medium=gi_sc_broad_segment(origin,origin+bounceDirection*bounceHit.t);
-          if medium.valid {rayValid=true;rayRadiance=medium.inscattering+medium.transmittance*source.rgb;propagation=min(propagation,source.level+1u);}
-        }else if kRays==1u&&!edgeProposal.guided{
-          let dependency=gi_current_lighting_field_spatial_support(p,n,-bounceDirection,footprint,gi_current_lighting_field_lease());
-          if dependency<GI_SURFACE_CACHE_CAPACITY{
-            // Promote the actual structural donor through the existing direct
-            // service queue; no synthetic ray, sample, or completed mass.
-            atomicOr(&gi_surface_cache_life[dependency],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);
-            waitingForOrdinarySource=gi_clf_edge_defer(cellIndex,rawSeq);
-          }
-        }
-      }
-    }else if exit.valid&&bounceHit.kind==3u&&gi_sc_broad_sky_allowed()&&
-      (exit.t==0.0||!gi_sc_broad_optical_risk(origin,bounceDirection,exit.t,.5,sourceOrdinal)){
-      let sky=gi_sc_broad_sky(origin,bounceDirection);if sky.w!=0.0&&gi_clf_finite_rgb(sky.rgb){rayValid=true;rayIsSky=true;rayRadiance=sky.rgb;propagation=min(propagation,8u);}
-    }
-    `:`
-    if bounceHit.kind == 0u {
-      // R4a: create the cell on the projected surface point only; the air-side stand-off point is a
-      // read-only retry (it used to create a second / third cell 0.06–0.20 m off the surface, born VOID).
-      let bounceN = gi_world_hit_facing_normal(bounceHit, bounceDirection);
-      let isDynamicHit = (u32(bounceHit.reserved3) & 8u) != 0u;
-      // Single shared SHaRC lookup dispatch per bounce ray (1x core + 1x bilinear_only, zero 5x call-tree expansion).
-      // R4a: create the cell on the projected surface point only; the air-side stand-off point is a
-      // read-only retry. Card F5: dynamic occluder hits never pollute static SHaRC and commit immediately.
-      var radiance = GiWorldRadianceResult(vec3f(0.0), false);
-      let bounceP = gi_world_hit_cache_point(bounceHit, bounceDirection);
-      let rawCreate = u32(bounceP.w + 0.5);
-      let wasDirect = (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_WAS_DIRECT_BIT) != 0u;
-      let earlyConverge = ((rayControl >> 16u) & 0xffu) > 0u;
-      let firstCreate = select(
-        select(rawCreate, select(0u, rawCreate, wasDirect || earlyConverge), queueFixBounce),
-        0u,
-        isDynamicHit
-      );
-      let qMask = select(
-        select(GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT, GI_SURFACE_CACHE_QUERIED_BIT, queueFixBounce),
-        GI_SURFACE_CACHE_QUERIED_BIT | GI_SURFACE_CACHE_DIRECT_BIT,
-        isDynamicHit
-      );
-      let maxAttempts = select(2u, 1u, isDynamicHit);
-      for (var attempt = 0u; attempt < maxAttempts; attempt++) {
-        let qP = select(bounceHit.position, bounceP.xyz, !isDynamicHit && attempt == 0u);
-        let qCreate = select(0u, firstCreate, attempt == 0u);
-        radiance = gi_world_radiance_core(qP, bounceN, qCreate, qMask);
-        if radiance.ready {
-          break;
-        }
-      }
-      if isDynamicHit {
-        let bil = gi_world_radiance_bilinear_only(bounceHit.position, bounceN);
-        if bil.ready {
-          radiance = bil;
-        }
-        rayValid = radiance.ready;
-        if rayValid { rayRadiance = radiance.Lo; }
-      } else if radiance.ready {
-        rayValid = true;
-        rayRadiance = radiance.Lo;
-      }
-    } else if bounceHit.kind == 1u {
-      rayValid = true;
-      rayIsSky = true;
-      rayRadiance = gi_environment(origin, bounceDirection);
-    }
-
-    `}
-    if rayValid {
-      rayRadiance*=edgeProposal.weight;
-      validRays++;acceptedMask|=1u<<k;
-      bounceSum += rayRadiance;
-      fieldMx+=rayRadiance*bounceDirection.x;fieldMy+=rayRadiance*bounceDirection.y;fieldMz+=rayRadiance*bounceDirection.z;
-      let rayLum = dot(max(rayRadiance, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-      if rayIsSky && rayLum > 0.01 {
-        let b16 = gi_surface_cache_dir_block16(cellAxis, bounceDirection);
-        if b16 >= 0 { skyHotMask |= 1u << u32(b16); }
-      } else if !rayIsSky && rayLum > brightThresh {
-        let b16 = gi_surface_cache_dir_block16(cellAxis, bounceDirection);
-        if b16 >= 0 { brightHotMask |= 1u << u32(b16); }
-      }
-    }
-  }
-  let revertEnergyTrace = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
-  if validRays == kRays {
-    flags |= GI_SURFACE_CACHE_BOUNCE_VALID;
-    // Commit only the complete original sampled tuple; validity never rescales its PDF.
-    // in apply (eliminates all-or-nothing drop stall on cold-start / high-bounce scenes).
-    bounceRadiance = bounceSum * (1.0 / f32(validRays));
-  }
-  if validRays < kRays ${broad?"&&gi_sc_broad_phase==1u":""} {
-    atomicOr(&gi_surface_cache_life[cellIndex], GI_SURFACE_CACHE_QUERIED_BIT);
-  }
-  ${broad?`if gi_sc_broad_phase==1u{
-    if !gi_clf_finite_rgb(bounceSum)||!gi_clf_finite_rgb(localIrradiance){return;}
-    let at=arrayLength(&gi_surface_cache_staging)-11u*GI_SURFACE_CACHE_U_CELLS_RESPONSE+i*11u;
-    gi_surface_cache_staging[at]=vec4f(fieldMx,f32(min(propagation,8u)));
-    gi_surface_cache_staging[at+1u]=vec4f(fieldMy,f32(acceptedMask));gi_surface_cache_staging[at+2u]=vec4f(fieldMz,f32(select(0u,256u,(diag&GI_SC_BROAD_DIRECT_DONE)!=0u)));
-    // Known ordinary geometry with an unpublished source is actual field debt,
-    // not a reason to launch the full recursive solver. Its sample is not
-    // accepted or accumulated; only direct remains independently paid.
-    gi_sc_broad_route[routeAt]=acceptedMask|select(0u,0x00010000u,waitingForOrdinarySource&&(diag&GI_SC_BROAD_DIRECT_DONE)!=0u);
-    if validRays==kRays&&propagation!=255u{flags|=GI_SC_FIELD_VALID;}
-    else{flags&=~GI_SURFACE_CACHE_BOUNCE_VALID;}
-    gi_surface_cache_staging[i*2u]=vec4f(f32(flags|(min(validRays,15u)<<8u)|diag),bounceSum);
-    gi_surface_cache_staging[i*2u+1u]=vec4f(localIrradiance,sunFraction);
-    let tail=GI_SURFACE_CACHE_U_CELLS_RESPONSE*2u+i;
-    if tail<arrayLength(&gi_surface_cache_staging){gi_surface_cache_staging[tail]=vec4f(f32(skyHotMask),f32(brightHotMask),0.0,0.0);}
-    return;
-  }`:""}
+  let seed=cellKey*9781u+gi_surface_cache_frame_control.frameIndex*6271u;
   let screenMatchedLocal = (rayControl & GI_SURFACE_CACHE_LOCAL_LIGHT) != 0u;
   let locPick = gi_surface_cache_pick_local_light_ray(
     geometry.position,
@@ -6064,60 +5632,22 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     surfaceActive,
     screenMatchedLocal
   );
-  ${broad?`// Resolve the real selected emitter endpoint rather than translate
+  ${`// Resolve the real selected emitter endpoint rather than translate
   // the physical direction with a numerical normal offset.
   let delta=locPick.dir*locPick.distance-geometry.normal*rayBias;
   let biasedDistance=length(delta);
   let endMargin=max(locPick.distance-locPick.tMax-rayBias,0.0);
   let localQuery=vec4f(select(locPick.dir,delta/max(biasedDistance,.000001),biasedDistance>.000001),max(biasedDistance-endMargin,0.0));
-  let localNeed=locPick.needRay&&localQuery.w>.004;`:"let localQuery=vec4f(locPick.dir,locPick.tMax);let localNeed=locPick.needRay;"}
-  if locPick.valid${broad?"||!surfaceActive||(locPick.needRay&&!localNeed)":""} {
+  let localNeed=locPick.needRay&&localQuery.w>.004;`}
+  if locPick.valid${"||!surfaceActive||(locPick.needRay&&!localNeed)"} {
     flags |= GI_SURFACE_CACHE_LOCAL_VALID;
     localIrradiance = locPick.irradiance * locPick.wScale;
   }
-  // Single shared gi_world_trace_occluded call site for sun + local-light shadow rays (eliminates 2x SDF trace IR tree).
-  let occlCount = select(0u, 2u, needSunRay || localNeed);
-  for (var oc = 0u; oc < occlCount; oc++) {
-    if (oc == 0u && !needSunRay) || (oc == 1u && !localNeed) {
-      continue;
-    }
-    let oDir = select(localQuery.xyz, sampledSolar, oc == 0u);
-    let solarMax=select(GI_SURFACE_CACHE_RAY_T_MAX,3.402823466e38,finiteDisk);
-    let oMax = select(localQuery.w, solarMax, oc == 0u);
-    ${broad?`let ex=gi_broad_scene_exit(origin,oDir,oMax,0u,gi_current_lighting_field_lease());if oc==0u&&!ex.valid{continue;}
-    if gi_sc_broad_optical_risk(origin,oDir,select(oMax,ex.t,oc==0u&&ex.valid),.1,sourceOrdinal){continue;}`:""}
-    let oHit = ${broad?"gi_sc_broad_finite_occlusion(origin,oDir,oMax)":"gi_world_trace_occluded(origin,oDir,oMax)"};
-    ${broad?`if (oHit.kind!=0u&&oHit.kind!=3u)||u32(oHit.reserved3)!=0u{continue;}`:""}
-    if oc == 0u {
-      if oHit.kind == ${0}u {
-        flags |= GI_SURFACE_CACHE_SUN_VALID;
-      } else if oHit.kind == ${1}u ${broad?"||oHit.kind==3u":""} {
-        if (cloudSunVis < 0.9999) {
-          sunFraction = clamp(cloudSunVis, 0.0, 1.0);
-          flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VSM;
-        } else {
-          flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VISIBLE;
-        }
-      }
-    } else {
-      diag |= ${1 << 16}u;
-      if length(origin + localQuery.xyz * localQuery.w - gi_surface_cache_world.referenceCamera.xyz) > GI_SURFACE_CACHE_FINE_ZONE {
-        diag |= ${1 << 19}u;
-      }
-      if oHit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
-        diag |= ${1 << 17}u;
-        if oHit.t > localQuery.w - 0.5 { diag |= ${1 << 18}u; }
-        flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-      } else if oHit.kind == ${GI_WORLD_TRACE_KIND.escape}u || oHit.kind == ${GI_WORLD_TRACE_KIND.clearToEnd}u {
-        flags |= GI_SURFACE_CACHE_LOCAL_VALID;
-        localIrradiance = locPick.irradiance * locPick.wScale;
-      } else if oHit.kind == ${GI_WORLD_TRACE_KIND.unknown}u {
-        diag |= ${1 << 20}u;
-      }
-    }
-  }
-
-  ${broad?`// Publish raw independently paid visibility and actual source selection
+  // The actual selected finite sun/local intervals go to the sole authoritative
+  // Core8/Alpha split query. No speculative SDF or per-source risk walk
+  // precedes that visibility query. The resolved positive interval is checked
+  // for omitted transmissive/unsupported sources before medium publication.
+  ${`// Publish raw independently paid visibility and actual source selection
   // before any field/medium/other-component failure. The exact raygen
   // sees this one producer, never repeats the light estimator.
   let pendingLocal=(flags&GI_SURFACE_CACHE_LOCAL_VALID)==0u&&localNeed;
@@ -6138,79 +5668,10 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   gi_sc_broad_route[routeAt+1u]=0x80000000u|flags|diag;
   let l=bitcast<vec3u>(localIrradiance);gi_sc_broad_route[routeAt+2u]=l.x;gi_sc_broad_route[routeAt+3u]=l.y;gi_sc_broad_route[routeAt+4u]=l.z;gi_sc_broad_route[routeAt+5u]=bitcast<u32>(sunFraction);
   gi_surface_cache_staging[i*2u]=vec4f(f32(flags|diag|GI_SC_BROAD_DIRECT_DONE),vec3f(0.0));
-  gi_surface_cache_staging[i*2u+1u]=vec4f(localIrradiance,sunFraction);return;`:""}
-  // Flags travel as an exact small integer (bits[0:8) flags, bits[8:12) valid bounce rays), not a bitcast denormal.
-  gi_surface_cache_staging[i * 2u] = vec4f(f32(flags | (min(validRays, 15u) << 8u) | diag), bounceRadiance);
-  gi_surface_cache_staging[i * 2u + 1u] = vec4f(localIrradiance, sunFraction);
-  let dirTailIdx = GI_SURFACE_CACHE_U_CELLS_RESPONSE * 2u + i;
-  if dirTailIdx < arrayLength(&gi_surface_cache_staging) {
-    gi_surface_cache_staging[dirTailIdx] = vec4f(f32(skyHotMask), f32(brightHotMask), 0.0, 0.0);
-  }
+  gi_surface_cache_staging[i*2u+1u]=vec4f(localIrradiance,sunFraction);return;`}
 }
 
-/**
- * Symmetric geometry-only 4-neighbor coplanar diffusion for converged steady-state SHaRC indirect irradiance.
- * Purely linear & luminance-independent (0 bias, exact White-Furnace identity, strict dot >= 0.96 & planeD <= 0.15*s
- * corner guard); bypassed during light-step resets & fresh births so 0-frame dynamic responsiveness stays untouched.
- * Cuts steady-state per-cell Monte Carlo variance ~8-10x on off-screen walls/ceilings lit by small sunlit patches.
- */
-fn gi_surface_cache_diffuse_coplanar_indirect(cellIndex: u32, curIndirect: vec3f) -> vec3f {
-  // M3 thin-wall leak fix: blind coplanar E_ind heat-equation diffusion (12.5-25 cm step without
-  // visibility testing) pumps bright exterior radiance across 5 cm thin partitions into sealed alcoves.
-  // When Merged-CWBVH-8 is active, 4 exact triangle rays/update already converge cleanly without diffusion;
-  // revert.m3-gi-cwbvh8 (bit 1) restores legacy coarse-SDF coplanar diffusion.
-  if (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 2u) == 0u {
-    return curIndirect;
-  }
-  let idBase = (GI_SURFACE_CACHE_CAPACITY + cellIndex) * ${GI_SURFACE_CACHE_IDENTITY_WORDS}u;
-  if idBase + 3u >= arrayLength(&gi_surface_cache_geometry) || (gi_surface_cache_geometry[idBase+3u]&${GI_SURFACE_ATTACHMENT.attached}u)!=0u {
-    return curIndirect;
-  }
-  let cell = vec3i(
-    bitcast<i32>(gi_surface_cache_geometry[idBase]),
-    bitcast<i32>(gi_surface_cache_geometry[idBase + 1u]),
-    bitcast<i32>(gi_surface_cache_geometry[idBase + 2u])
-  );
-  let idMeta = gi_surface_cache_geometry[idBase + 3u];
-  let axis = idMeta & 7u;
-  let lod = (idMeta >> 3u) & 7u;
-  let nAxis = axis >> 1u;
-  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
-  let geom = gi_surface_cache_read_geometry(cellIndex);
-  let planeTol = 0.15 * s;
-
-  let step = select(1, 2, lod == 0u && (gi_surface_cache_frame_control.frameIndex & 1u) != 0u);
-  var nbrSum = vec3f(0.0);
-  var nbrCount = 0.0;
-  for (var dir = 0u; dir < 4u; dir++) {
-    let du = select(0, select(-step, step, dir == 1u), dir < 2u);
-    let dv = select(select(-step, step, dir == 3u), 0, dir < 2u);
-    var offset: vec3i;
-    if nAxis == 0u {
-      offset = vec3i(0, du, dv);
-    } else if nAxis == 1u {
-      offset = vec3i(du, 0, dv);
-    } else {
-      offset = vec3i(du, dv, 0);
-    }
-    let cand = gi_surface_cache_find_ready_readonly_cell(cell + offset, axis, lod);
-    if cand >= 0 {
-      let uSlot = u32(cand);
-      let nGeom = gi_surface_cache_read_geometry(uSlot);
-      if dot(nGeom.normal, geom.normal) >= 0.96 && abs(dot(nGeom.position - geom.position, geom.normal)) <= planeTol {
-        let nInd = gi_surface_cache_read_indirect(uSlot);
-        if nInd.w >= 4.0 {
-          nbrSum += max(nInd.xyz, vec3f(0.0));
-          nbrCount += 1.0;
-        }
-      }
-    }
-  }
-  if nbrCount >= 1.0 {
-    return mix(curIndirect, nbrSum / nbrCount, 0.25);
-  }
-  return curIndirect;
-}
+`:""}
 
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
 fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
@@ -6323,9 +5784,6 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       let alpha = kValid / max(history + kValid, 1.0);
       var newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
       let newCount = min(history + kValid, maxCount);
-      if !resetTriggered && !clampedDirty && indirect.w > 0.6 && newCount >= 4.0 {
-        newIndirect = gi_surface_cache_diffuse_coplanar_indirect(cellIndex, newIndirect);
-      }
       gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
 
       let diff = lSample - lSlow;
@@ -6352,23 +5810,7 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
       let alpha = kValid / max(history + kValid, 1.0);
       var newIndirect = indirect.xyz + (sample - indirect.xyz) * alpha;
       let newCount = min(history + kValid, maxCount);
-      if !clampedDirty && indirect.w > 0.6 && newCount >= 4.0 {
-        newIndirect = gi_surface_cache_diffuse_coplanar_indirect(cellIndex, newIndirect);
-      }
       gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
-    }
-
-    // Independent actual ray observations: no initial adjacent seed, screen
-    // feedback, legacy SDF nor neighbor-smoothed newIndirect enters this field.
-    if (flags&GI_SURFACE_CACHE_SOURCE_INCIDENT_VALID)!=0u&&validRays==kTotal {
-      if (flags&GI_SC_SOURCE_PARTITION_SAFE)!=0u{
-        gi_surface_cache_observe_source_incident(cellIndex,sample,kValid,resetTriggeredAny||clampedDirty,maxCount);
-      }else{
-        // The world authored-emitter complement is evaluated at its biased
-        // ray origin/current page proposal; the central actual NEE source may
-        // use a different physical point. Do not mix those source estimators.
-        gi_surface_cache_clear_source_incident(cellIndex);
-      }
     }
 
     // M3 world-space 16-block directional importance mask (bits 0..15 skyMask, bits 16..31 brightMask)
@@ -6455,14 +5897,6 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
-  let chartAt=3u*GI_SURFACE_CACHE_U_CELLS_RESPONSE+2u*i;
-  let currentBirthSource=gi_surface_cache_source_base(cellIndex);
-  if gi_surface_cache_has_physical_chart()&&chartAt+1u<arrayLength(&gi_surface_cache_staging)&&currentBirthSource+6u<arrayLength(&gi_surface_cache_geometry)&&gi_surface_cache_geometry[currentBirthSource]!=0u{
-    let chartHeader=bitcast<vec4u>(gi_surface_cache_staging[chartAt]);
-    if chartHeader.y==gi_surface_cache_frame_control.frameIndex{
-      gi_surface_cache_observe_physical_chart(cellIndex,chartHeader,gi_surface_cache_staging[chartAt+1u].xyz);
-    }
-  }
   let state = (lifeWord >> 16u) & 3u;
   if (gi_surface_cache_frame_control.pad1&GI_SC_SERVICE_PHYSICAL)!=0u&&
      (flags&GI_SURFACE_CACHE_BOUNCE_VALID)!=0u&&(flags&(GI_SURFACE_CACHE_SOURCE_INCIDENT_VALID|GI_SC_FIELD_VALID))!=0u&&
@@ -6482,7 +5916,7 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     let at=arrayLength(&gi_surface_cache_staging)-11u*GI_SURFACE_CACHE_U_CELLS_RESPONSE+i*11u;
     let x=gi_surface_cache_staging[at];let y=gi_surface_cache_staging[at+1u];let z=gi_surface_cache_staging[at+2u];
     let w=GI_SURFACE_CACHE_PI/f32(clamp(gi_surface_cache_frame_control.pad2&255u,1u,4u));
-    if (u32(z.w)&1024u)==0u{gi_clf_observe(cellIndex,bounceRadiance*GI_SURFACE_CACHE_PI,stagingLocal.xyz,x.xyz*w,y.xyz*w,z.xyz*w,true,u32(x.w));}
+    gi_clf_observe(cellIndex,bounceRadiance*GI_SURFACE_CACHE_PI,stagingLocal.xyz,x.xyz*w,y.xyz*w,z.xyz*w,true,u32(x.w));
   }
   if (flags&(GI_SURFACE_CACHE_SUN_VALID|GI_SURFACE_CACHE_LOCAL_VALID))==(GI_SURFACE_CACHE_SUN_VALID|GI_SURFACE_CACHE_LOCAL_VALID){
     let directSun=gi_surface_cache_unpack_sun(gi_surface_cache_sun[cellIndex]);let directLocal=gi_surface_cache_read_local(cellIndex);
@@ -6493,171 +5927,6 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
   gi_clf_publish(cellIndex,gi_surface_cache_frame_control.frameIndex);
 }
 
-/** Card F1 event-driven step-burst local-light refresh (512 WGs = 8 slots/thread over the 32 KiB active bitset).
- * Dispatched ONLY on frame 0 of a discrete light step when active local lights remain (0 steady-state / orbit cost,
- * 0 B extra VRAM). Refreshes E_loc across 100% of resetLocal-clamped READY cells (local.w < 0.5) before bounce
- * propagation runs so every bounce ray across the entire room immediately sees exact post-toggle E_loc. */
-@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
-fn gi_surface_cache_step_burst_local(@builtin(global_invocation_id) id: vec3u) {
-  let tid = id.x;
-  if tid >= GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4u { return; }
-  let wordIdx = tid >> 2u;
-  let byteIdx = tid & 3u;
-  var mask = 0xffu;
-  if arrayLength(&gi_surface_cache_keys) >= GI_SURFACE_CACHE_CAPACITY + GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS {
-    mask = (atomicLoad(&gi_surface_cache_keys[GI_SURFACE_CACHE_CAPACITY + wordIdx]) >> (byteIdx * 8u)) & 0xffu;
-  }
-  if mask == 0u { return; }
-  let rayControl = gi_surface_cache_frame_control.pad2;
-  let screenMatchedLocal = (rayControl & GI_SURFACE_CACHE_LOCAL_LIGHT) != 0u;
-  let frameSeed = (gi_surface_cache_frame_control.frameIndex + 31337u) * 6271u;
-  while mask != 0u {
-    let bit = countTrailingZeros(mask);
-    mask &= ~(1u << bit);
-    let cellIndex = (wordIdx << 5u) | (byteIdx << 3u) | bit;
-    let cellKey = atomicLoad(&gi_surface_cache_keys[cellIndex]);
-    if !gi_surface_cache_key_is_live(cellKey) { continue; }
-    let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
-    let state=(lifeWord>>16u)&3u;
-    let staleLocal=(lifeWord&GI_SURFACE_CACHE_STALE_LOCAL)!=0u;
-    if state!=GI_SURFACE_CACHE_STATE_READY && !(state==GI_SURFACE_CACHE_STATE_PENDING && staleLocal) { continue; }
-    let localPrev = gi_surface_cache_read_local(cellIndex);
-    if localPrev.w >= 0.5 { continue; }
-    let geometry = gi_surface_cache_read_geometry(cellIndex);
-    let material = gi_surface_cache_read_material(cellIndex);
-    let albedoLum = dot(material.albedo, vec3f(0.2126, 0.7152, 0.0722));
-    let surfaceActive = albedoLum > 0.0 || max(material.f0.r, max(material.f0.g, material.f0.b)) > 0.01;
-    if !surfaceActive {
-      gi_surface_cache_write_local(cellIndex, vec3f(0.0), 1.0);
-      atomicAnd(&gi_surface_cache_life[cellIndex],~GI_SURFACE_CACHE_STALE_LOCAL);
-      if staleLocal && (lifeWord&GI_SURFACE_CACHE_STALE_SUN)==0u {
-        gi_surface_cache_set_state(cellIndex,GI_SURFACE_CACHE_STATE_READY,true);
-      }
-      continue;
-    }
-    let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
-    let rayBias = select(GI_SURFACE_CACHE_RAY_BIAS, 0.22, cellDist > GI_SURFACE_CACHE_FINE_ZONE);
-    let origin = geometry.position + geometry.normal * rayBias;
-    let evalRes = gi_surface_cache_eval_local_light_cell(
-      geometry.position,
-      geometry.normal,
-      origin,
-      rayBias,
-      cellKey * 9781u + frameSeed,
-      true,
-      screenMatchedLocal
-    );
-    if evalRes.valid {
-      gi_surface_cache_write_local(cellIndex, evalRes.irradiance, 1.0);
-      atomicAnd(&gi_surface_cache_life[cellIndex],~GI_SURFACE_CACHE_STALE_LOCAL);
-      if staleLocal && (lifeWord&GI_SURFACE_CACHE_STALE_SUN)==0u {
-        gi_surface_cache_set_state(cellIndex,GI_SURFACE_CACHE_STATE_READY,true);
-      }
-    }
-  }
-}
-
-/** Card F1 event-driven race-free full-room multi-bounce wave (phase 1: trace).
- * Dispatched ONLY on frames f0..f2 of a discrete light step (0 steady-state / orbit cost, 0 B extra VRAM).
- * Reads ONLY indirect words w0..w1 (+ local/sun) via pure read-only lookups and stages unbiased 2-ray
- * cosine-hemisphere E_ind into indirect words w2..w3 with sentinel w3.y = 100.0 (> max hystState 2.0). */
-@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
-fn gi_surface_cache_step_burst_bounce_trace(@builtin(global_invocation_id) id: vec3u) {
-  let tid = id.x;
-  if tid >= GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4u { return; }
-  let wordIdx = tid >> 2u;
-  let byteIdx = tid & 3u;
-  var mask = 0xffu;
-  if arrayLength(&gi_surface_cache_keys) >= GI_SURFACE_CACHE_CAPACITY + GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS {
-    mask = (atomicLoad(&gi_surface_cache_keys[GI_SURFACE_CACHE_CAPACITY + wordIdx]) >> (byteIdx * 8u)) & 0xffu;
-  }
-  if mask == 0u { return; }
-  let seqBase = gi_surface_cache_frame_control.frameIndex * 2u + 17777u;
-  while mask != 0u {
-    let bit = countTrailingZeros(mask);
-    mask &= ~(1u << bit);
-    let cellIndex = (wordIdx << 5u) | (byteIdx << 3u) | bit;
-    let cellKey = atomicLoad(&gi_surface_cache_keys[cellIndex]);
-    if !gi_surface_cache_key_is_live(cellKey) { continue; }
-    let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
-    if ((lifeWord >> 16u) & 3u) != GI_SURFACE_CACHE_STATE_READY { continue; }
-    let indPrev = gi_surface_cache_read_indirect(cellIndex);
-    if (lifeWord & GI_SURFACE_CACHE_DIRTY_DEBT_BIT) == 0u && indPrev.w > 4.5 { continue; }
-    let geometry = gi_surface_cache_read_geometry(cellIndex);
-    let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
-    let rayBias = select(GI_SURFACE_CACHE_RAY_BIAS, 0.22, cellDist > GI_SURFACE_CACHE_FINE_ZONE);
-    let origin = geometry.position + geometry.normal * rayBias;
-    let cellBase = gi_surface_cache_hash2((cellKey * 2654435761u) ^ 0x9e3779b9u);
-    var bounceSum = vec3f(0.0);
-    var validRays = 0u;
-    for (var k = 0u; k < 2u; k++) {
-      let rawSeq = (seqBase + k) & 0x3fffffu;
-      let xi0 = fract(cellBase + f32(rawSeq) * vec2f(0.7548776662, 0.5698402910));
-      let bounceDirection = gi_surface_cache_cosine_sample(geometry.normal, xi0);
-      let bounceHit = gi_world_trace(origin, bounceDirection, GI_SURFACE_CACHE_RAY_T_MAX);
-      if bounceHit.kind == 0u {
-        let bounceN = gi_world_hit_facing_normal(bounceHit, bounceDirection);
-        let isDynamicHit = (u32(bounceHit.reserved3) & 8u) != 0u;
-        if isDynamicHit {
-          let dynRad = gi_world_radiance_readonly(bounceHit.position, bounceN);
-          if dynRad.ready { validRays++; bounceSum += dynRad.Lo; }
-        } else {
-          let bounceP = gi_world_hit_cache_point(bounceHit, bounceDirection);
-          var radiance = gi_world_radiance_readonly(bounceP.xyz, bounceN);
-          if !radiance.ready {
-            radiance = gi_world_radiance_readonly(bounceHit.position, bounceN);
-          }
-          if radiance.ready {
-            validRays++;
-            bounceSum += radiance.Lo;
-          }
-        }
-      } else if bounceHit.kind == 1u {
-        validRays++;
-        bounceSum += gi_environment(origin, bounceDirection);
-      }
-    }
-    let revertEnergyBurst = (bitcast<u32>(gi_surface_cache_world.sunDirection.w) & 1u) != 0u;
-    if validRays == 2u {
-      let sampleIrr = clamp(bounceSum * (GI_SURFACE_CACHE_PI / f32(validRays)), vec3f(0.0), vec3f(65000.0));
-      let base = cellIndex * ${GI_SURFACE_CACHE_INDIRECT_WORDS}u;
-      gi_surface_cache_indirect[base + 2u] = pack2x16float(sampleIrr.xy);
-      gi_surface_cache_indirect[base + 3u] = pack2x16float(vec2f(sampleIrr.z, 100.0));
-    }
-  }
-}
-
-/** Card F1 event-driven race-free full-room multi-bounce wave (phase 2: commit).
- * Commits w2..w3 staged irradiance (sentinel w3.y > 50.0) into w0..w1, resets dual-window stats,
- * and clears DIRTY_DEBT_BIT on the final burst frame. */
-@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
-fn gi_surface_cache_step_burst_bounce_commit(@builtin(global_invocation_id) id: vec3u) {
-  let tid = id.x;
-  if tid >= GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4u { return; }
-  let wordIdx = tid >> 2u;
-  let byteIdx = tid & 3u;
-  var mask = 0xffu;
-  if arrayLength(&gi_surface_cache_keys) >= GI_SURFACE_CACHE_CAPACITY + GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS {
-    mask = (atomicLoad(&gi_surface_cache_keys[GI_SURFACE_CACHE_CAPACITY + wordIdx]) >> (byteIdx * 8u)) & 0xffu;
-  }
-  if mask == 0u { return; }
-  let clearDebt = (gi_surface_cache_frame_control.pad1 & GI_SURFACE_CACHE_STEP_CLEAR_DEBT) != 0u;
-  while mask != 0u {
-    let bit = countTrailingZeros(mask);
-    mask &= ~(1u << bit);
-    let cellIndex = (wordIdx << 5u) | (byteIdx << 3u) | bit;
-    let base = cellIndex * ${GI_SURFACE_CACHE_INDIRECT_WORDS}u;
-    let zf = unpack2x16float(gi_surface_cache_indirect[base + 3u]);
-    if zf.y > 50.0 {
-      let xy = unpack2x16float(gi_surface_cache_indirect[base + 2u]);
-      gi_surface_cache_write_indirect(cellIndex, vec3f(xy, zf.x), 2.0);
-      gi_surface_cache_reset_indirect_stats(cellIndex);
-      if clearDebt {
-        atomicAnd(&gi_surface_cache_life[cellIndex], ~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);
-      }
-    }
-  }
-}
 `;
 }
 
@@ -6706,6 +5975,24 @@ fn gi_surface_cache_reset_local(@builtin(global_invocation_id) id: vec3u) {
 /** The actual scene representation owns this sampled surface-demand input.
  * Existing Surface Cache remains the sole birth/material/light solver.
  * No radiance is synthesized by this admission pass. */
+/** Actual ordinary ray demands observed by the shared native solver. A
+ * current immutable source/transform/lifetime is required at consumption.
+ * This is a transient producer input: exact current rays were already paid. */
+export const GI_SURFACE_CACHE_RAY_DEMAND_WGSL=/*wgsl*/`
+${GI_SURFACE_CACHE_LOOKUP_WGSL}${GPU_INSTANCE_RECORD_WGSL}${GI_SOURCE_RAY_DEMAND_RECORD_WGSL}
+struct GiSourceRayDemandReader{header:vec4u,selected:array<u32,${GI_SOURCE_RAY_DEMAND_MASK_WORDS}>,rows:array<GiSourceRayDemandRecord>}
+@group(3) @binding(0) var<storage,read> rayDemand:GiSourceRayDemandReader;
+@group(3) @binding(1) var<storage,read> instances:array<EEngineInstanceRecord>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid:vec3u){
+ let i=gid.x;if i>=min(rayDemand.header.w,arrayLength(&rayDemand.rows)){return;}
+ let r=rayDemand.rows[i];let h=gi_clf_header();if h==0u||r.positionLease.w!=gi_surface_cache_geometry[h+2u]||r.identity.y>=arrayLength(&instances){return;}
+ let s=instances[r.identity.y];
+ if s.flags!=r.identity.w||s.material_handle!=r.identity.z||s.instance_lifetime_generation!=r.normalLifetime.w||
+    s.geometry_record_index!=r.address.w||eengine_instance_product_table_slot(s)!=r.geometry.x||eengine_instance_geometry_generation(s)!=r.geometry.y||
+    any(bitcast<vec4u>(s.current_affine_0)!=r.affine0)||any(bitcast<vec4u>(s.current_affine_1)!=r.affine1)||any(bitcast<vec4u>(s.current_affine_2)!=r.affine2){return;}
+ _=gi_surface_cache_request_current_source(bitcast<vec3f>(r.positionLease.xyz),bitcast<vec3f>(r.normalLifetime.xyz),r.identity,r.geometry,r.barycentric,r.address);
+}
+`;
 export const GI_SURFACE_CACHE_SCENE_DEMAND_WGSL=/* wgsl */`
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 struct GiSceneSurfaceSample{position:vec3f,area:f32,normal:vec3f,sourceFlags:u32,identity:vec4u,geometry:vec4u,barycentric:vec4f,address:vec4u}
@@ -6755,7 +6042,7 @@ fn gi_surface_cache_scene_demand(@builtin(global_invocation_id) id:vec3u){
    if moved&&rigid&&!semanticChanged&&(state==GI_SURFACE_CACHE_STATE_READY||state==GI_SURFACE_CACHE_STATE_PENDING)&&gi_surface_cache_geometry[src]==gi_current_lighting_field_lease(){
      // Same actual primitive/barycentric and a route proven local-invariant.
      // Keep material only; every world-space illumination product is new.
-     gi_clf_revoke(loc.slot,false);gi_surface_cache_clear_physical_chart(loc.slot);gi_surface_cache_clear_source_incident(loc.slot);gi_sc_service_reset(loc.slot);
+     gi_clf_revoke(loc.slot,false);gi_sc_service_reset(loc.slot);
      gi_surface_cache_write_indirect(loc.slot,vec3f(0),0.0);gi_surface_cache_reset_indirect_stats(loc.slot);
      gi_surface_cache_write_local(loc.slot,vec3f(0),0.0);gi_surface_cache_sun[loc.slot]=0u;
      gi_surface_cache_write_geometry(loc.slot,s.position,s.normal);gi_surface_cache_write_source(loc.slot,s.identity,s.geometry);
@@ -6799,8 +6086,7 @@ fn gi_surface_cache_scene_demand(@builtin(global_invocation_id) id:vec3u){
    }
  }
  if ownsSample&&sampleValid{
-   for(var j=0u;j<4u;j++){gi_surface_cache_geometry[b+2u+j]=s.identity[j];gi_surface_cache_geometry[b+6u+j]=s.geometry[j];gi_surface_cache_geometry[b+12u+j]=bitcast<u32>(s.barycentric[j]);gi_surface_cache_geometry[b+16u+j]=s.address[j];}
-   gi_surface_cache_geometry[b+1u]=32u;
+   gi_surface_cache_write_retained_sample(loc.slot,s.identity,s.geometry,s.barycentric,s.address);
  }
  if isNew{atomicOr(&gi_surface_cache_life[loc.slot],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);return;}
  // Existing cells can belong to another surface occupying the same spatial

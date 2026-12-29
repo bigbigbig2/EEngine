@@ -1,7 +1,7 @@
 // Frozen production HEAD 1c41fb77; test-only cost/semantic reference.
 import { GpuBindGroupCache } from "../../../../.test-dist/gpu/GpuBindGroupResourceCache.js";
 import { resolveTextureView } from "../../../../.test-dist/render/RenderTargetViews.js";
-import { Fsr3RcasPass, packFsr3RcasConstants } from "../../../../.test-dist/render/passes/fsr3/Fsr3RcasPass.js";
+import { Fsr3RcasPass, packFsr3RcasConstants } from "../../reference/fsr3/Fsr3RcasPass.mjs";
 import { NATIVE_TEMPORAL_V2_MEASURE_WGSL, NATIVE_TEMPORAL_V2_EXPOSURE_WGSL, NATIVE_TEMPORAL_V2_ANALYZE_WGSL, NATIVE_TEMPORAL_V2_SHADING_PYRAMID_WGSL, NATIVE_TEMPORAL_V2_RESOLVE_WGSL, } from "./before-shaders.mjs";
 /** AMD SDK 1.1.4-based native 1:1 reconstruction owner. Color, luma, confidence, exposure and raw depth move together only after successful submit.
  * Identity and camera are provided by Seed on that same command transaction.

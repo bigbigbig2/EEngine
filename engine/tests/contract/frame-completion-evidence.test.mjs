@@ -309,6 +309,7 @@ test("scene-mutating trailer defers cleanly when frame holds a pending GpuScene 
   // Frame 0 holds a pending GpuScene patch mutation; trailer must defer rather than throw.
   const frame0 = coordinator.beginFrame(0, "frame-with-patch");
   pendingMutation = true;
+  assert.equal(coordinator.hasTrailingSceneMutation, false, "an actual current patch obliges the trailer to defer");
   wakes = 0;
   coordinator.submitFrame(frame0);
   assert.equal(trailerEncoded, 0);
@@ -318,8 +319,18 @@ test("scene-mutating trailer defers cleanly when frame holds a pending GpuScene 
   await Promise.resolve();
   assert.equal(wakes, 1, "deferred trailer schedules a host wakeup when another frame slot is open");
 
-  // Frame 1 has no pending patch; trailer encodes and commits cleanly.
-  const frame1 = coordinator.beginFrame(1, "frame-clean");
+  // A natural continuously moving scene wants to issue a patch each frame.
+  // Deferral MUST survive both the completion wake and beginFrame. The
+  // RendererCore predicate owns exactly one tick in which to yield mutation
+  // priority to the trailer, otherwise this creates an infinite loop.
+  coordinator.deferFrame();
+  pending[0].resolve();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(coordinator.hasDeferredSceneTransaction, true);
+  const frame1 = coordinator.beginFrame(1, "frame-continuous-motion");
+  assert.equal(coordinator.hasDeferredSceneTransaction, true);
+  if (!coordinator.hasDeferredSceneTransaction) pendingMutation = true;
+  assert.equal(coordinator.hasTrailingSceneMutation,true);
   coordinator.submitFrame(frame1);
   await receipt;
   assert.equal(trailerEncoded, 1);

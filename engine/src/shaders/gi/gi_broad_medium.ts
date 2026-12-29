@@ -1,6 +1,3 @@
-import {ATMOSPHERE_RUNTIME_WGSL} from "../atmosphere/runtime.js";
-import {FOG_TYPES_AND_SAMPLING_WGSL} from "../atmosphere/height_fog.js";
-
 /** Shared finite broad-ray medium integral. The ordinary scene field owns
  * surface radiance; the actual current ray owns medium transport. Analytic
  * authored unshadowed dual-layer fog (with spectral extinction and phase)
@@ -54,18 +51,3 @@ fn gi_broad_medium_segment(origin:vec3f,point:vec3f,fog:FogParameters,env:Physic
  return GiBroadMedium(true,S,T);
 }
 `;
-export function giBroadMediumWgsl(group:number,withFog=true):string{return /*wgsl*/`
-${ATMOSPHERE_RUNTIME_WGSL}
-${FOG_TYPES_AND_SAMPLING_WGSL}
-${GI_BROAD_MEDIUM_MATH_WGSL}
-${withFog?`@group(${group}) @binding(0) var<uniform> broadFog:FogParameters;`:""}
-@group(${group}) @binding(1) var<uniform> broadEnv:PhysicalEnvironmentParameters;
-@group(${group}) @binding(2) var broadTrans:texture_2d<f32>;
-@group(${group}) @binding(3) var broadIrr:texture_2d<f32>;
-@group(${group}) @binding(4) var broadMulti:texture_2d<f32>;
-@group(${group}) @binding(5) var broadSampler:sampler;
-fn gi_broad_medium(o:vec3f,p:vec3f)->GiBroadMedium{
- ${withFog?"":"var broadFog:FogParameters;"}
- return gi_broad_medium_segment(o,p,broadFog,broadEnv,broadTrans,broadIrr,broadMulti,broadSampler);
-}
-`;}

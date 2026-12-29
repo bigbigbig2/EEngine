@@ -142,6 +142,41 @@ export function nativeDeferredClosureDemand(source:Pick<NativeSceneMaterialSourc
   return {independent,eon,emissive,coat,trans,film,slab1:emissive||coat||trans||film||slab2||fractionalF90,slab2,fractionalF90};
 }
 
+/** Actual unsliced physical graph qualification of the existing ordinary source field.
+ * Its compact material contains no directional extended lobe, EON, film or fuzz.
+ * Frozen publication values, not scene occupancy, determine exact source debt. */
+export function nativeDirectionalFieldSource(source:Pick<NativeSceneMaterialSource,"graph"|"material">):boolean{
+  const {graph,material}=source;const standard=standardAppearanceParameters(material);
+  const parameter=(name:string,channel:number)=>material.appearance_inputs.get(name)?.[channel]??standard.get(name);
+  return ["coatWeight","anisotropyStrength","thinFilmWeight","fuzzWeight","translucencyWeight","transmission","diffuseRoughness"].some(name=>!appearanceFieldEquals(graph,name,[0],parameter))||
+    !appearanceFieldEquals(graph,"f82Tint",[1,1,1],parameter);
+}
+
+/** EON is a base closure, not an extended material family. Only the actual
+ * graph's diffuse roughness may require a directional response. High-order
+ * lobes, independent closures, actual height/dynamic products and fractional
+ * F90 remain exact source work. Textured EON is sampled by Native at source
+ * birth and evaluated directionally from the one current incident field. */
+export function nativeEonFieldSource(source:Pick<NativeSceneMaterialSource,"graph"|"material">):boolean{
+ const {graph,material}=source;const standard=standardAppearanceParameters(material);
+ const parameter=(name:string,channel:number)=>material.appearance_inputs.get(name)?.[channel]??standard.get(name);
+ if(materialCoverageMode(material)==="transparent"||appearanceFieldEquals(graph,"diffuseRoughness",[0],parameter)||graph.outputs._eeClosureDistribution!==undefined||
+    graph.outputs._eeAuthoredHeight!==undefined||graph.outputs._eeClosureDiffuseHeight!==undefined||graph.outputs._eeClosureGlossyHeight!==undefined||
+    graph.productReads?.some(r=>r.field.constant===undefined))return false;
+ // A view/time/nonlocal-dependent graph cannot publish one persistent
+ // source material. Only live base-closure inputs count; unused declared
+ // graph inputs never poison an otherwise ordinary material.
+ const pending=["baseColor","metallic","roughness","normalTS","normalTSValidity","ior","specularWeight","specularColor","occlusion","diffuseRoughness","emissive"].flatMap(k=>Array.from(graph.outputs[k]??[]));
+ const seen=new Set<number>();
+ while(pending.length){const i=pending.pop()!;if(seen.has(i))continue;seen.add(i);const node=graph.instructions[i]!;
+   if(node.kind==="input"){const v=graph.inputs.find(x=>x.name===node.input);
+     if(v&&(v.domain==="view"||v.domain==="dynamic"||v.domain==="nonlocal"||["cameraPosition","viewDirection","viewPosition","viewNormal",...RAY_MATERIAL_INPUT_NAMES].includes(v.name)))return false;}
+   pending.push(...node.args);
+ }
+ return ["coatWeight","anisotropyStrength","thinFilmWeight","fuzzWeight","translucencyWeight","transmission"].every(name=>appearanceFieldEquals(graph,name,[0],parameter))&&
+   appearanceFieldEquals(graph,"f82Tint",[1,1,1],parameter);
+}
+
 /** Exact direct constant/parameter EON byte; no inferred operation-range proof.
  * The actual scalar upload is f32. WGSL round uses nearest-even at halfway.
  * Undefined deliberately sends EON-bearing materials to compute Vis shading.
@@ -227,6 +262,7 @@ function nativeMaterialLightingRecord(
   // Untextured opaque StandardMaterials have bit-exact `surfaceSummary` in `shi_optics` (GiSceneMaterial
   // only evaluates albedo/emissive/normal/f0/roughness/coat, so untextured fuzz/thinFilm/anisotropy match 1:1).
   const needsFractionalSource=!profile.transparent&&!profile.unlit&&nativeDeferredClosureDemand(source).fractionalF90;
+  const needsDirectionalSource=!profile.transparent&&!profile.unlit&&nativeDirectionalFieldSource(source);
   const exactConstant =
     matObj.appearance_definition === undefined &&
     source.graph.samples.length === 0 &&
@@ -234,7 +270,7 @@ function nativeMaterialLightingRecord(
     !profile.transparent &&
     !profile.masked &&
     !profile.unlit &&
-    !(matObj.transmission_factor > 0)&&!needsFractionalSource;
+    !(matObj.transmission_factor > 0)&&!needsFractionalSource&&!needsDirectionalSource;
   // The existing dynamic-hit summary cannot evaluate a linked authored graph.
   // Preserve exact constant source coefficients; code 3 explicitly records an
   // independent material requiring the real hit material evaluator (R5).
@@ -287,7 +323,11 @@ function nativeMaterialLightingRecord(
     coatFactor: coatFactorVal,
     coatRoughness: coatRoughnessVal,
     exactConstant,
-    ...((needsIndependentGraph||needsFractionalSource)?{independentKind:3}:{}),
+    ...((needsIndependentGraph||needsFractionalSource||needsDirectionalSource)?{independentKind:3}:{}),
+    ...(needsDirectionalSource&&!needsFractionalSource&&nativeEonFieldSource(source)?{eonFieldTransport:true}:{}),
+    ...(needsDirectionalSource?{directionalTransport:(
+      source.graph.outputs._eeAuthoredHeight||source.graph.outputs._eeClosureDiffuseHeight||source.graph.outputs._eeClosureGlossyHeight||
+      source.graph.productReads?.some(r=>r.field.constant===undefined)? "footprint":source.graph.samples.length>0?"texturedPoint":"point") as "point"|"texturedPoint"|"footprint"}:{}),
     ...(needsIndependentGraph?{independentTransport}:{}),
     ...(needsFractionalSource?{fractionalTransport:(
       matObj.appearance_definition===undefined&&
@@ -1284,7 +1324,7 @@ export class GpuNativeMaterialScene {
   }
   get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true);}
   get hasReflectionF90Lobes():boolean{return this.deferredClosureSources.some(s=>s.raster?.reflectionF90===true);}
-  get hasDirectionalTransportSource():boolean{return this.deferredClosureSources.some(s=>s.surfaceSummary?.fractionalTransport!==undefined||s.surfaceSummary?.independentTransport!==undefined);}
+  get hasDirectionalTransportSource():boolean{return this.deferredClosureSources.some(s=>s.surfaceSummary?.fractionalTransport!==undefined||s.surfaceSummary?.independentTransport!==undefined||s.surfaceSummary?.directionalTransport!==undefined);}
   get hasDeferredF90Tail():boolean{return this.deferredClosureSources.some(s=>s.raster?.fractionalF90Tail===true);}
   get hasDeferredEon():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedEon===true);}
   get hasDeferredSlab1():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab1===true);}
@@ -1323,26 +1363,46 @@ export class GpuNativeMaterialScene {
     }
     this.uniformMediumBySources.set(s.sources,result);return result;
   }
-  private readonly uniformOpticalSurfaceBySources=new WeakMap<readonly NativeMaterialPublicationSource[],ReadonlySet<number>>();
-  /** Plane reconstruction requires the complete actual uniform optical surface,
-   * not merely constant bulk absorption. Vertex color is permitted here only
-   * because the actual receiver descriptor independently proves it absent. */
-  get secondaryUniformOpticalSurfaceSlots():ReadonlySet<number>|null{
-    const s=this.prepared??this.candidate??this.active;if(!s||s.bootstrap||s.surfaceWeather||s.hasImpostors)return null;
-    const prior=this.uniformOpticalSurfaceBySources.get(s.sources);if(prior)return prior;
-    const bulk=this.secondaryUniformMediumSlots;if(!bulk)return null;
-    const result=new Set<number>();
-    for(const src of s.sources){
-      if(!bulk.has(src.materialSlot)||src.raster?.wind||src.program.textureQueries.length||src.program.productQueries.length)continue;
-      const source=this.materialSources.find(x=>x.materialSlot===src.materialSlot);if(!source)continue;
-      const graph=source.graph;const pending=Object.values(graph.outputs).flat();const seen=new Set<number>();let uniform=true;
-      while(pending.length){const i=pending.pop()!;if(seen.has(i))continue;seen.add(i);const op=graph.instructions[i];
-        if(!op||op.kind==="texture"||op.kind==="product"||op.kind==="normal-product"||(op.kind==="input"&&op.input!=="vertexColor")){uniform=false;break;}
-        pending.push(...op.args);
-      }
-      if(uniform)result.add(src.materialSlot);
+  private readonly uniformInterfaceBySources=new WeakMap<readonly NativeMaterialPublicationSource[],ReadonlyMap<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryUniformInterface>>();
+  /** Stronger than a uniform bulk medium: actual frozen Native graph has a
+   * neutral normal map, no emission/AO or extra positive closures, and its
+   * true RGB and roughness are constant at a white vertex. The local exact
+   * interface still decodes the real current normals and (where used) color;
+   * non-white or unqualified material is never substituted. */
+  get secondaryUniformInterfaceSlots():ReadonlyMap<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryUniformInterface>|null{
+    const s=this.prepared??this.candidate??this.active;
+    if(!s||s.bootstrap||s.surfaceWeather||s.hasImpostors)return null;
+    const old=this.uniformInterfaceBySources.get(s.sources);if(old)return old;
+    const bulk=this.secondaryUniformMediumSlots,result=new Map<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryUniformInterface>();
+    if(bulk)for(const src of s.sources){
+      if(!bulk.has(src.materialSlot)||!src.rasterOpticalSource||src.rasterOpticalSource[7]!==6)continue;
+      const source=this.materialSources.find(x=>x.materialSlot===src.materialSlot),summary=src.surfaceSummary,opt=src.rasterOpticalSource;
+      if(!source||!summary||summary.causticSolidRoughness===undefined||!(opt[4]!>0&&opt[4]!<=1&&opt[5]!>0)||opt[6]!==0)continue;
+      const graph=source.graph;
+      if(graph.samples.length>0||graph.instructions.some(op=>op.kind==="input"&&op.input!=="vertexColor")||Object.keys(graph.outputs).some(k=>k.startsWith("_ee")))continue;
+      const requiresWhite=graph.instructions.some(op=>op.kind==="input"&&op.input==="vertexColor");
+      const white={...graph,instructions:graph.instructions.map(op=>op.kind==="input"&&op.input==="vertexColor"?{...op,kind:"constant" as const,value:1,args:[]}:op)};
+      const eq=(name:string,expected:readonly number[],neutral:readonly number[]=expected)=>graph.outputs[name]===undefined?expected.every((v,j)=>Math.fround(v)===Math.fround(neutral[j]!)):appearanceFieldEquals(white,name,expected,(key,channel)=>{const v=src.parameters?.[key]?.[channel];return v===undefined?undefined:Math.fround(v);});
+      const color=summary.albedo.map(Math.fround),rough=Math.fround(summary.causticSolidRoughness);
+      if(!(rough>=.002&&rough<=1)||!color.every(v=>Number.isFinite(v)&&v>=0&&v<=1)||!eq("baseColor",color,[1,1,1])||!eq("roughness",[rough],[.05])||
+          !eq("normalTS",[0,0,1])||!eq("normalTSValidity",[1])||!eq("emissive",[0,0,0])||!eq("occlusion",[1])||!eq("transmission",[0]))continue;
+      // Actual lowered Standard baseColor has one component-wise vertex
+      // multiply per RGB channel, not a generic arbitrary graph. Prove that
+      // exact structure and that all other live closure factors are independent
+      // of the vertex. Preserve even f32 interpolation rounding and nonwhite
+      // authored colors rather than incorrectly demanding an approximate white.
+      const rootColor=graph.outputs.baseColor;
+      const vertexMultiply=rootColor?.length===3&&rootColor.every((id,c)=>{
+        const op=graph.instructions[id];if(op?.kind!=="operation"||op.op!=="multiply"||op.args.length!==2)return false;
+        const nodes=op.args.map(j=>graph.instructions[j]!);const vertex=nodes.findIndex(v=>v.kind==="input"&&v.input==="vertexColor"&&v.channel===c);
+        return vertex>=0&&["parameter","constant"].includes(nodes[1-vertex]!.kind);
+      });
+      const readsVertex=(id:number):boolean=>{const n=graph.instructions[id];return !!n&&(n.kind==="input"&&n.input==="vertexColor"||n.args.some(readsVertex));};
+      const scalarFields=["alpha","metallic","ior","coatWeight","anisotropyStrength","f82Tint","diffuseRoughness","specularWeight","specularColor","thinFilmWeight","fuzzWeight","translucencyWeight","normalTS","normalTSValidity","emissive","occlusion","transmission","roughness"];
+      const mode=requiresWhite?(vertexMultiply&&scalarFields.every(f=>!graph.outputs[f]?.some(readsVertex))?2:1):0;
+      result.set(src.materialSlot,Object.freeze([color[0]!,color[1]!,color[2]!,rough,opt[4]!,opt[5]!,mode]));
     }
-    this.uniformOpticalSurfaceBySources.set(s.sources,result);return result;
+    this.uniformInterfaceBySources.set(s.sources,result);return result;
   }
   private readonly secondaryCoatByPublication = new WeakMap<GpuNativeMaterialPublication,ReadonlyMap<number,boolean>>();
   /** Actual Native prepared closure source, not live mutable StandardMaterial. */

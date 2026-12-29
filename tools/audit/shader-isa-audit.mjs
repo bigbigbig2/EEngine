@@ -247,16 +247,8 @@ async function collectCoreShaders() {
   await safeAdd("refl_prefix_64", "reflections", () => sssrInt.reflPrefix64Wgsl());
   await safeAdd("refl_bin_scatter", "reflections", () => sssrInt.reflBinScatterWgsl());
   await safeAdd("refl_trace_hiz_geom", "reflections", () => sssrInt.reflTraceHizGeomWgsl());
-  await safeAdd("refl_trace_world_cwbvh8", "reflections", () => sssrInt.reflTraceWorldCwbvh8Wgsl());
-  await safeAdd("refl_cwbvh_resolve_attrs", "reflections", () => sssrInt.reflCwbvhResolveAttrsWgsl(1));
-  await safeAdd("refl_cwbvh_direct_eval", "reflections", () => sssrInt.reflCwbvhDirectEvalWgsl());
-  await safeAdd("refl_cwbvh_direct_shadow", "reflections", () => sssrInt.reflCwbvhDirectShadowWgsl(false));
-  await safeAdd("refl_cwbvh_direct_shadow_trans", "reflections", () => sssrInt.reflCwbvhDirectShadowWgsl(true));
-  await safeAdd("refl_trace_world_sdf", "reflections", () => sssrInt.reflTraceWorldSdfWgsl());
   await safeAdd("refl_shade_screen", "reflections", () => sssrInt.reflShadeScreenWgsl(true, true, true));
   await safeAdd("refl_shade_screen_air", "reflections", () => sssrInt.reflShadeScreenWgsl(true, false, true));
-  await safeAdd("refl_shade_world", "reflections", () => sssrInt.reflShadeWorldWgsl(true, true, true));
-  await safeAdd("refl_shade_world_air", "reflections", () => sssrInt.reflShadeWorldWgsl(true, false, true));
   await safeAdd("refl_denoise", "reflections", () => sssrTmp.SSSR_TEMPORAL_WGSL);
 
   // 4. Temporal TAA / TSR & Seed & Radiometry
@@ -297,7 +289,7 @@ async function collectCoreShaders() {
   await safeAdd(
     "gi_surface_cache_update_trace",
     "gi",
-    () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
+    () => giSurf.giSurfaceCacheOwnerWgsl(true, false,true),
     "gi_surface_cache_update_trace"
   );
   await safeAdd(
@@ -305,18 +297,6 @@ async function collectCoreShaders() {
     "gi",
     () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
     "gi_surface_cache_apply"
-  );
-  await safeAdd(
-    "gi_surface_cache_step_burst_local",
-    "gi",
-    () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
-    "gi_surface_cache_step_burst_local"
-  );
-  await safeAdd(
-    "gi_surface_cache_step_burst_bounce_trace",
-    "gi",
-    () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
-    "gi_surface_cache_step_burst_bounce_trace"
   );
   const giCwbvh8 = await importEngineModule("shaders/gi/gi_cwbvh8.js");
   await safeAdd("gi_cwbvh8_trace_cached", "gi", () => giCwbvh8.giCwbvh8TraceWgsl(true, 1, false), "gi_cwbvh8_trace");

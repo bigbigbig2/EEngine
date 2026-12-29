@@ -23,7 +23,7 @@ import {
 } from "../../.test-dist/gpu/QueryQueueAbi.js";
 import { giSurfaceCacheSplitCwbvh8TraceWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
 import { giScreenProbeWorldTraceCwbvh8Wgsl } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
-import { reflCwbvhMirrorBounceWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
+import { reflCwbvhMirrorBounceWgsl } from "../oracle/reference/reflection-legacy-hit-light.mjs";
 import { giExactLeafWgsl } from "../../.test-dist/shaders/gi/gi_exact_leaf.js";
 import {
   GI_MASK_CONTINUATION_WGSL,

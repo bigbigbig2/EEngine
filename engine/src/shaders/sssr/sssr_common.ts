@@ -38,7 +38,7 @@ ${SSSR_LICENSE_WGSL}
 struct SssrFrame {
   dimensions: vec4u, // width, height, last depth mip, gbuf_frame_index
   settings: vec4f,   // alpha threshold, world thickness, stability, strength
-  state: vec4u,      // submitted phase, has_prev_lit, history valid, diagnostic mode
+  state: vec4u,      // submitted phase, reserved, history valid, diagnostic mode
   capacity: vec4u,   // tiles X, max groups/axis, hiz_max_steps (48), world_miss_cap
   physical: vec4f,   // metres/world unit, allow_coat (0/1), gi_active (0/1), world_trace_flags (bit0=sdf, bit1=cwbvh8)
   work: vec4u,       // work width, work height, fixed scale (2), packed work flags
@@ -49,7 +49,7 @@ struct SssrFrame {
   inv_view_projection: mat4x4f,
   previous_view_projection: mat4x4f,
   previous_inv_projection: mat4x4f,
-  prev_lit_view_projection: mat4x4f,
+  reserved_projection: mat4x4f,
   view_projection: mat4x4f,
 }
 `;

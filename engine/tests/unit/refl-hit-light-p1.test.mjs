@@ -1,12 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import {
-  reflCwbvhDirectEvalWgsl,
-  reflCwbvhDirectShadowWgsl,
-  reflCwbvhResolveAttrsWgsl,
-  reflShadeWorldWgsl,
-  reflTraceWorldCwbvh8Wgsl
-} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflCwbvhDirectEvalWgsl, reflCwbvhDirectShadowWgsl, reflCwbvhResolveAttrsWgsl, reflShadeWorldWgsl, reflTraceWorldCwbvh8Wgsl } from "../oracle/reference/reflection-legacy-world.mjs";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import { CAPTURE_OVERRIDE_IDS } from "../../.test-dist/devtools/CaptureOverrides.js";
 
@@ -413,7 +407,6 @@ describe("P1 Reflection Hit Lighting L0 Mathematical & Bit-Layout Verification",
       "revert.p1-hl-local",
       "revert.p1-hl-indirect",
       "revert.m4-full-rate-res",
-      "revert.m4-roughness-c1",
       "revert.m4-64bin-compact",
       "revert.m4-atrous-clearcoat"
     ]) {

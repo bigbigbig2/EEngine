@@ -10,7 +10,7 @@ test("actual attached local key survives cross-cell rigid motion; old world ligh
  assert.equal((A&stable)>>>0,(B&stable)>>>0);
  assert.notEqual((A>>>7)&frameMask,(B>>>7)&frameMask);
  assert.match(s,/bitcast<vec3i>\(attachment.xyz\)/);
- assert.match(s,/gi_clf_revoke\(loc.slot,false\);gi_surface_cache_clear_physical_chart/);
+ assert.match(s,/gi_clf_revoke\(loc.slot,false\);gi_sc_service_reset/);
  assert.match(s,/gi_surface_cache_write_geometry\(loc.slot,s.position,s.normal\)/);
  assert.match(s,/GI_SURFACE_CACHE_STATE_PENDING<<16u\)\|GI_SURFACE_CACHE_QUERIED_BIT/);
  assert.match(s,/No actual current transformed attachment/);
@@ -53,7 +53,7 @@ test("current transformed source supersedes only own transform deletion; actual 
   assert.match(f,/gi_clf_row_geometry_current\(slot,h,identity.w\)/);
   assert.match(f,/GI_CLF_SOURCE_SUPPORT\)==0u[^\n]*gi_clf_attached\(slot\)/);
   assert.match(GI_CLF_SPATIAL_INDEX_WGSL,/if !attached\{insert_spatial/);
-  assert.match(GI_CLF_SPATIAL_INDEX_WGSL,/insert_source\(slot,p,side,l,size,h\)/);
+  assert.match(GI_CLF_SPATIAL_INDEX_WGSL,/insert_source\(slot,p,l,size,h\)/);
   assert.match(s,/gi_clf_revoke\(loc.slot,false\)/);
   assert.match(s,/pack2x16snorm\(gi_surface_cache_oct_encode\(s.normal\)\)/);
   assert.match(s,/rigid&&!semanticChanged/);

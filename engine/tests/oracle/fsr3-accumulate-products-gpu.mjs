@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
-import { Fsr3AccumulatePass } from "../../.test-dist/render/passes/fsr3/Fsr3AccumulatePass.js";
-import { Fsr3RcasPass, FSR3_RCAS_WGSL, packFsr3RcasConstants } from "../../.test-dist/render/passes/fsr3/Fsr3RcasPass.js";
-import { packFsr3UpscalerConstants } from "../../.test-dist/render/passes/fsr3/Fsr3UpscalerConstants.js";
+import { Fsr3AccumulatePass } from "./reference/fsr3/Fsr3AccumulatePass.mjs";
+import { Fsr3RcasPass, FSR3_RCAS_WGSL, packFsr3RcasConstants } from "./reference/fsr3/Fsr3RcasPass.mjs";
+import { packFsr3UpscalerConstants } from "./reference/fsr3/Fsr3UpscalerConstants.mjs";
 import { floatToHalf } from "../../.test-dist/loaders/float16.js";
 import { REFERENCE_ACCUMULATE_WGSL } from "./fixtures/fsr3-accumulate-products-v1.mjs";
 

@@ -7,7 +7,7 @@ import type {SecondaryMediumBounds,SecondaryUniformSolid} from "../gi/SecondaryM
 import type {GiBroadUncertainRiskResources} from "../gi/GiBroadUncertainRisk.js";
 import type {PackedSolidCertificate} from "../gi/SecondaryPackedSolidCertificate.js";
 import {GiGpuOwner} from "../gi/GiGpuOwner.js";
-import {GLASS_LOCAL_INTERFACE_WGSL} from "../../shaders/lighting/glass_local_interface.js";
+import {GLASS_LOCAL_INTERFACE_WGSL,glassLocalOpticalInterfaceWgsl} from "../../shaders/lighting/glass_local_interface.js";
 
 const bitsBuffer=new ArrayBuffer(4),fb=new Float32Array(bitsBuffer),ub=new Uint32Array(bitsBuffer);
 function bits(x:number):number{fb[0]=x;return ub[0]!;}
@@ -38,7 +38,7 @@ export function buildGlassLocalNodes(triangles:Float32Array):GlassLocalNode[]|nu
 }
 
 type SourceAddress={at:number;packed:number;leaf:number;cluster:number;segment:number};
-function appendOwner(words:number[],solid:SecondaryUniformSolid,cert:PackedSolidCertificate,rows:Uint32Array):boolean{
+export function appendGlassLocalOwner(words:number[],solid:SecondaryUniformSolid,cert:PackedSolidCertificate,rows:Uint32Array):boolean{
  // This profile is a low-cost alternative, not a support or geometry cap:
  // more complex closed shells retain exactly the regular BVH/native route.
  if(cert.componentCount!==1||solid.mirror===true||!cert.localTriangles||cert.triangles>256||!cert.clusters?.length)return false;
@@ -53,6 +53,9 @@ function appendOwner(words:number[],solid:SecondaryUniformSolid,cert:PackedSolid
  }
  if(addresses.length!==cert.triangles||cert.localTriangles.length!==addresses.length*9)return false;
  const entry=words.length;words.push(0,0,0,0,solid.material,solid.product,solid.generation,solid.reference);
+ // Exact frozen scalar interface payload, absent for every unproven source.
+ // Original local geometry offsets point beyond it; no extra per-ray resource.
+ const surface=solid.surface;words.push(Number(!!surface),...Array.from({length:7},(_,i)=>bits(surface?.[i]??0)),...(solid.optics??[0,0,0,0]).map(bits));
  const nodeStart=words.length;words.push(...Array(nodes.length*12).fill(0));
  const rowStart=words.length;words.push(...Array(ranges.length*4).fill(0));
  const triAddress=new Uint32Array(addresses.length);
@@ -77,11 +80,12 @@ function appendOwner(words:number[],solid:SecondaryUniformSolid,cert:PackedSolid
  words[4+solid.ordinal]=entry;return true;
 }
 type Task={ready:GPUComputePipeline|null,promise:Promise<GPUComputePipeline>};
-const pipelines=new WeakMap<GPUDevice,Task>();
-function pipeline(device:GPUDevice):Task{
- let p=pipelines.get(device);if(!p){const label="Glass current local exact interface producer";
-  const promise=PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code:GLASS_LOCAL_INTERFACE_WGSL}),entryPoint:"main"}}),label);
-  p={ready:null,promise};const task=p;promise.then(v=>{task.ready=v;},()=>{if(pipelines.get(device)===task)pipelines.delete(device);});pipelines.set(device,p);}
+const pipelines=new WeakMap<GPUDevice,Map<number,Task>>();
+function pipeline(device:GPUDevice,banks:number,medium:boolean):Task{
+ let cache=pipelines.get(device);if(!cache){cache=new Map();pipelines.set(device,cache);}
+ const key=banks+(medium?4:0);let p=cache.get(key);if(!p){const label=banks>0?"Glass current local exact interface and native scalar closure":"Glass current local exact interface producer";
+  const promise=PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code:banks>0?glassLocalOpticalInterfaceWgsl(banks,medium):GLASS_LOCAL_INTERFACE_WGSL}),entryPoint:"main"}}),label);
+  p={ready:null,promise};const task=p;promise.then(v=>{task.ready=v;},()=>{if(cache!.get(key)===task)cache!.delete(key);});cache.set(key,p);}
  return p;
 }
 class TableOwner extends GiGpuOwner{
@@ -94,24 +98,25 @@ class TableOwner extends GiGpuOwner{
  }
 }
 export interface GlassLocalInterfaceBuffers{
- readonly rays:GPUBuffer;readonly args:GPUBuffer;readonly map:GPUBuffer;readonly paths:GPUBuffer;readonly hits:GPUBuffer;readonly flags:GPUBuffer;readonly wave:GPUBuffer;
+ readonly rays:GPUBuffer;readonly args:GPUBuffer;readonly map:GPUBuffer;readonly paths:GPUBuffer;readonly hits:GPUBuffer;readonly worldSelected:GPUBuffer;readonly materialSelected:GPUBuffer;readonly routeBytes:number;readonly wave:GPUBuffer;readonly exactMaterials:GPUBuffer;readonly extensionCounter:GPUBuffer;
 }
 export interface GlassLocalInterfacePrepared{
- readonly sourceCount:number;
+ readonly sourceCount:number;readonly materialSourceCount:number;
  encode(command:GPUCommandContext,input:GlassLocalInterfaceBuffers,sharedPass?:GPUComputePassEncoder):void;
 }
 export class GlassLocalInterface{
  private table:TableOwner|null=null;
- private sourcePlan:{query:GiSceneQuery,key:string,readyKey:string,pending:boolean,words:Uint32Array,sourceCount:number}|null=null;
+ private sourcePlan:{query:GiSceneQuery,key:string,readyKey:string,pending:boolean,words:Uint32Array,sourceCount:number;materialSourceCount:number}|null=null;
  private readonly retired:Promise<void>[]=[];
  constructor(private readonly graphics:GraphicsContext){}
- prepare(command:GPUCommandContext,query:GiSceneQuery,mediumBounds:SecondaryMediumBounds|undefined,allSceneBounds:GiBroadUncertainRiskResources|undefined,lease:number):GlassLocalInterfacePrepared|null{
+ prepare(command:GPUCommandContext,query:GiSceneQuery,mediumBounds:SecondaryMediumBounds|undefined,allSceneBounds:GiBroadUncertainRiskResources|undefined,lease:number,optical:boolean,medium:boolean):GlassLocalInterfacePrepared|null{
   if(command.closed||!query.valid||lease===0||!allSceneBounds||allSceneBounds.commandId!==command.id||allSceneBounds.lease!==lease||!mediumBounds?.uniformSolids?.length)return null;
-  const p=pipeline(this.graphics.device);if(!p.ready)return null;
   const geometry=query.geometryAttributeResources;if(!geometry)return null;
+  const banks=optical&&mediumBounds.uniformSolids.some(s=>!!s.surface)&&geometry.bankCount+13<=this.graphics.device.limits.maxStorageBuffersPerShaderStage?geometry.bankCount:0;
+  const p=pipeline(this.graphics.device,banks,medium&&banks>0);if(!p.ready)return null;
   const rows=query.sceneSurfaceRows;if(!rows)return null;
   const solids=mediumBounds.uniformSolids;const sourceCount=query.instanceSource.count;
-  const key=lease+"|"+sourceCount+"|"+solids.map(s=>[s.ordinal,s.material,s.product,s.generation,s.reference,Number(s.mirror)].join(",")).join(";");
+  const key=lease+"|"+sourceCount+"|"+solids.map(s=>[s.ordinal,s.material,s.product,s.generation,s.reference,Number(s.mirror),...s.optics,...(s.surface??[])].join(",")).join(";");
   let plan=this.sourcePlan;
   if(!plan||plan.query!==query||plan.key!==key||plan.pending){
    const ready:{solid:SecondaryUniformSolid;certificate:PackedSolidCertificate}[]=[];let pending=false;
@@ -126,9 +131,9 @@ export class GlassLocalInterface{
    // another source's certificate is still pending on a subsequent frame.
    if(plan?.query===query&&plan.key===key&&plan.readyKey===readyKey)plan={...plan,pending};
    else{
-    const words=Array(4+sourceCount).fill(0) as number[];words[0]=sourceCount;words[1]=lease;let accepted=0;
-    for(const r of ready)if(appendOwner(words,r.solid,r.certificate,rows))accepted++;
-    words[2]=words.length;words[3]=accepted;plan={query,key,readyKey,pending,words:Uint32Array.from(words),sourceCount:accepted};
+    const words=Array(4+sourceCount).fill(0) as number[];words[0]=sourceCount;words[1]=lease;let accepted=0,materialSourceCount=0;
+    for(const r of ready)if(appendGlassLocalOwner(words,r.solid,r.certificate,rows)){accepted++;materialSourceCount+=Number(!!r.solid.surface);}
+    words[2]=words.length;words[3]=accepted;plan={query,key,readyKey,pending,words:Uint32Array.from(words),sourceCount:accepted,materialSourceCount};
    }
    this.sourcePlan=plan;
   }
@@ -142,15 +147,16 @@ export class GlassLocalInterface{
    {binding:2,resource:{buffer:geometry.sourceSnapshot}},{binding:3,resource:{buffer:geometry.transforms}},
    {binding:4,resource:{buffer:geometry.directories}}
   ]});
-  return {sourceCount:plan.sourceCount,encode:(cmd,x,sharedPass)=>{
+  const g2=banks>0?device.createBindGroup({layout:pipe.getBindGroupLayout(2),entries:geometry.banks.map((buffer,binding)=>({binding,resource:{buffer}}))}):null;
+  return {sourceCount:plan.sourceCount,materialSourceCount:banks>0?plan.materialSourceCount:0,encode:(cmd,x,sharedPass)=>{
    if(cmd!==command||cmd.closed)throw new Error("stale exact local interface publication");
    const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[
     {binding:0,resource:{buffer:x.args,size:16}},{binding:1,resource:{buffer:x.wave,size:16}},
     {binding:2,resource:{buffer:x.rays}},{binding:3,resource:{buffer:x.map}},{binding:4,resource:{buffer:x.paths}},
-    {binding:5,resource:{buffer:x.hits}},{binding:6,resource:{buffer:x.flags}}
+    {binding:5,resource:{buffer:x.hits}},{binding:6,resource:{buffer:x.worldSelected,size:x.routeBytes}},{binding:7,resource:{buffer:x.materialSelected,size:x.routeBytes}},...(banks>0?[{binding:8,resource:{buffer:x.exactMaterials}},{binding:9,resource:{buffer:x.extensionCounter}}]:[])
    ]});
    const pass=sharedPass??cmd.beginComputePass({label:"Current exact local optical interface"},400);
-   pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.setBindGroup(1,g1);pass.dispatchWorkgroupsIndirect(x.args,16);
+   pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.setBindGroup(1,g1);if(g2)pass.setBindGroup(2,g2);pass.dispatchWorkgroupsIndirect(x.args,16);
    if(!sharedPass)pass.end();
   }};
  }

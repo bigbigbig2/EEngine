@@ -15,6 +15,8 @@ export interface GiSceneSurfaceDemandResources {
  /** Dispatch x/y/z and actual compact valid count at word 3. */
  readonly args:GPUBuffer;
  readonly capacity:number;
+ /** Actual regenerated static sample stratum, not a frame or a lighting tick. */
+ readonly staticRevision?:number;
  /** Actual output, valid tasks, summed admitted area weight, selected strata,
   * undersampled tasks, capped weight tasks, unexpected overflow. */
  readonly receipt:GPUBuffer;
@@ -87,6 +89,7 @@ export class GiSceneSurfaceDemand extends GiGpuOwner {
  private generatedKey:string|null=null;
  private generatedPlan:Uint32Array|null=null;
  private generatedFrame=-1;
+ private staticPublicationSerial=0;
  private phase=0;
  private dynamicPlan:Uint32Array|null=null;
  private dynamicMembership:Uint32Array|null=null;
@@ -157,7 +160,7 @@ export class GiSceneSurfaceDemand extends GiGpuOwner {
   // normal domains reuse the prior real samples and rotate only once/64 frames.
   const rotate=batches>1?this.generatedFrame!==frameIndex:
     this.generatedFrame>=0&&frameIndex-this.generatedFrame>=ROTATION_FRAMES;
-  if(this.generatedPlan===plan&&this.generatedKey===currentKey&&!rotate){this.observe(command);query.observe(command);return publication;}
+  if(this.generatedPlan===plan&&this.generatedKey===currentKey&&!rotate){this.observe(command);query.observe(command);return {...publication,staticRevision:this.staticPublicationSerial};}
   if(this.generatedPlan===plan&&rotate)this.phase++;
   const phase=this.phase;
   const batch=phase%batches,first=batch*this.capacity*GI_SCENE_SURFACE_TASK_WORDS;
@@ -187,11 +190,11 @@ export class GiSceneSurfaceDemand extends GiGpuOwner {
   }
   pass.setPipeline(this.finalize);pass.setBindGroup(0,this.device.createBindGroup({layout:this.finalize.getBindGroupLayout(0),entries:[b(0,this.receipt),b(1,this.args),{binding:2,resource:{buffer:this.params,offset:0,size:32}}]}));
   pass.dispatchWorkgroups(1);pass.end();
-  this.generatedPlan=plan;this.generatedKey=currentKey;this.generatedFrame=frameIndex;
+  this.generatedPlan=plan;this.generatedKey=currentKey;this.generatedFrame=frameIndex;this.staticPublicationSerial++;
   const invalidate=()=>{if(this.generatedPlan===plan&&this.generatedFrame===frameIndex){this.generatedKey=null;this.generatedPlan=null;}};
   command.observeSubmission({submitted:fence=>{void fence.catch(invalidate);},aborted:invalidate,failed:invalidate});
   this.observe(command);query.observe(command);
-  return publication;
+  return {...publication,staticRevision:this.staticPublicationSerial};
  }
  private prepareDynamic():void{
   if(this.dynamicPipelines||this.dynamicPrepare||this.dynamicPrepareFailed||!this.valid)return;

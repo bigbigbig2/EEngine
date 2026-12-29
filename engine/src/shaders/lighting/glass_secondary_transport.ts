@@ -1,4 +1,4 @@
-import { GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl } from "../gi/gi_scene_query.js";
+import { GI_SCENE_RAY_WGSL,GI_SELECTED_EVENT_HEADER_WORDS,giCompactFactArenaWgsl } from "../gi/gi_scene_query.js";
 import { GI_SECONDARY_MATERIAL_WGSL,giCompactMaterialArenaWgsl } from "../gi/gi_scene_material.js";
 import { GI_OPTICAL_SAMPLE_WGSL } from "../gi/gi_optical_sample.js";
 import { AUTHORED_SPECULAR_NORMAL_WGSL } from "../authored_height_bump.js";
@@ -22,71 +22,25 @@ fn glass_decode_oct(p:u32)->vec3f{
  return normalize(n);
 }
 `;
-// Independent current spatial qualification / production roles. A frozen
-// current Native uniform optical-surface proof is mandatory; equal packed
-// raster normals/triangle alone never prove untextured closure values.
-const ADAPTIVE_MATERIAL=/* wgsl */`
-fn glass_uniform_receiver(p:vec2u)->bool{
- let key=view_geometry_key_decode(textureLoad(glass_gbuf,vec2i(p),0).zw);
- if !key.valid||key.instance_slot>=arrayLength(&raster_instances)||arrayLength(&adaptive_descriptors)<4u||key.descriptor_slot>=adaptive_descriptors[0]{return false;}
- let hotAt=key.descriptor_slot*HOT_RASTER_CLUSTER_WORDS;
- let metaAt=adaptive_descriptors[2]+key.descriptor_slot*COLD_CLUSTER_META_WORDS;
- if hotAt+7u>=arrayLength(&adaptive_descriptors)||metaAt+3u>=arrayLength(&adaptive_descriptors){return false;}
- let hot=hot_raster_cluster_read(&adaptive_descriptors,key.descriptor_slot);
- let cluster=cold_cluster_meta_read(&adaptive_descriptors,key.descriptor_slot);
- if (hot_raster_attr_mask(hot)&32u)!=0u||key.primitive>=hot_raster_triangle_count(hot)||cluster.generation==0u{return false;}
- let inst=raster_instances[key.instance_slot];
- if cold_cluster_product(cluster)!=eengine_instance_product_table_slot(inst)||!eengine_instance_active(inst)||(inst.flags&${GPU_INSTANCE_FLAGS.Transparent}u)==0u||
- (inst.flags&${GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.ForceImpostor|GPU_INSTANCE_FLAGS.ImpostorProxyFollower}u)!=0u{return false;}
- let handle=inst.material_handle;let n=min(uniform_slots[0],arrayLength(&uniform_slots)-1u);
- var lo=0u;var hi=n;
- while lo<hi{let mid=lo+((hi-lo)>>1u);if uniform_slots[mid+1u]<handle{lo=mid+1u;}else{hi=mid;}}
- return lo<n&&uniform_slots[lo+1u]==handle;
-}
-fn glass_pilot_role(p:vec2u)->u32{
- // A predefined rotating checkerboard services every physical receiver in
- // two of four phases. A follower cannot be permanently omitted by parity.
- // Qualification/production identities remain disjoint in every frame.
- let phase=(cfg.batch.w>>8u)&3u;let q=(p&vec2u(1u))^vec2u(phase&1u,phase>>1u);
- if all(q==vec2u(0u)){return 1u;}
- if all(q==vec2u(1u)){return 2u;}return 0u;
-}
-`;
-const ADAPTIVE_RECORD=/* wgsl */`
-struct GlassPilotCell{
- qualification:vec4f, first:vec4f, endpoint:vec4f, identity:vec4u, normal:vec4f,
- production:vec4f,
-}
-fn glass_cell_index(p:vec2u)->u32{return (p.y/2u)*((cfg.dims.x+1u)/2u)+p.x/2u;}
-fn glass_pilot_rgb(v:vec3f)->bool{return all(v>=vec3f(0.0))&&all(v<=vec3f(3.402823466e38));}
-fn glass_pilot_stamp()->f32{return f32((cfg.batch.w>>16u)+1u);}
-`;
 // All actual fresh receivers are compacted once, by one global reservation
 // per 8x8 workgroup. The list contains packed *pixel* coordinates, not tile
 // addresses. Its capacity is the existing conservative receiver bound; overflow
 // is counted as genuine unfinished work, not dropped or reconstructed.
-function glassSecondaryClassifyWgsl(adaptive:boolean){return PARAMS+(adaptive?VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+RESIDENT_CLUSTER_WGSL:"")+/* wgsl */`
+export const GLASS_SECONDARY_CLASSIFY=PARAMS+/* wgsl */`
 @group(0) @binding(1) var depth:texture_depth_2d;
 @group(0) @binding(2) var<storage,read_write> tiles:array<u32>;
 @group(0) @binding(3) var<storage,read_write> count:array<atomic<u32>>;
 @group(0) @binding(4) var reflection_motion:texture_2d<f32>;
 @group(0) @binding(5) var optical_motion:texture_storage_2d<rgba16float,write>;
-${adaptive?`
-@group(0) @binding(6) var glass_gbuf:texture_2d<u32>;
-@group(0) @binding(7) var<storage,read> raster_instances:array<EEngineInstanceRecord>;
-@group(0) @binding(8) var<storage,read> uniform_slots:array<u32>;
-@group(0) @binding(9) var<storage,read> adaptive_descriptors:array<u32>;
-${ADAPTIVE_MATERIAL}
-var<workgroup> wgActual:atomic<u32>;
-`:""}
+
 var<workgroup> wgPixels:atomic<u32>;
 var<workgroup> wgBase:u32;
 @compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local:vec3u,@builtin(local_invocation_index) lid:u32){
- if lid==0u{atomicStore(&wgPixels,0u);wgBase=0u;${adaptive?"atomicStore(&wgActual,0u);":""}}workgroupBarrier();
+ if lid==0u{atomicStore(&wgPixels,0u);wgBase=0u;}workgroupBarrier();
  let p=group.xy*8u+local.xy;var fresh=false;var localSlot=0u;
  if all(p<cfg.dims.xy){
   let z=textureLoad(depth,vec2i(p),0);let actual=z>0.0&&z<=1.0;fresh=actual;
-  ${adaptive?"if actual{atomicAdd(&wgActual,1u);fresh=!glass_uniform_receiver(p)||glass_pilot_role(p)!=0u;}":""}
+
   if fresh{localSlot=atomicAdd(&wgPixels,1u);}
   var motion=vec4f(0);
   if !actual&&cfg.dims.w!=0u {let scale=vec2f(textureDimensions(reflection_motion))/vec2f(cfg.dims.xy);motion=textureLoad(reflection_motion,vec2i((vec2f(p)+0.5)*scale),0);}
@@ -96,9 +50,9 @@ var<workgroup> wgBase:u32;
  let cap=min(cfg.batch.z,arrayLength(&tiles));
  if lid==0u{
   let px=atomicLoad(&wgPixels);
-  ${adaptive?"atomicAdd(&count[1],atomicLoad(&wgActual));":""}
+
   if px!=0u{
-   wgBase=atomicAdd(&count[0],px);${adaptive?"":"atomicAdd(&count[1],px);"}
+   wgBase=atomicAdd(&count[0],px);atomicAdd(&count[1],px);
    let admitted=min(px,cap-min(cap,wgBase));
    if admitted<px{atomicAdd(&count[2],px-admitted);}
   }
@@ -106,9 +60,7 @@ var<workgroup> wgBase:u32;
  workgroupBarrier();
  if fresh&&wgBase+localSlot<cap{tiles[wgBase+localSlot]=(p.y<<16u)|p.x;}
 }
-`;}
-export const GLASS_SECONDARY_CLASSIFY=glassSecondaryClassifyWgsl(false);
-export const GLASS_SECONDARY_CLASSIFY_PILOTS=glassSecondaryClassifyWgsl(true);
+`;
 // Independent pilot / production streams for an unchanged physical distribution.
 // A pilot never enters the displayed production estimator and production RGB
 // never controls its own sampling calendar. 64B, one sparse receiver owner.
@@ -308,10 +260,10 @@ fn glass_screen_candidate(p:vec2u)->vec4u{
 `;}
 export const GLASS_SECONDARY_SEED=glassSecondarySeedWgsl(false);
 export const GLASS_SECONDARY_SEED_CANDIDATE=glassSecondarySeedWgsl(true);
-function glassSecondaryQualifyWgsl(compact:boolean){return PARAMS+GI_SCENE_RAY_WGSL+GI_SECONDARY_MATERIAL_WGSL+AUTHORED_SPECULAR_NORMAL_WGSL+RESIDENT_CLUSTER_WGSL+VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+/* wgsl */`
+function glassSecondaryQualifyWgsl(compact:boolean,selected=false){return PARAMS+GI_SCENE_RAY_WGSL+GI_SECONDARY_MATERIAL_WGSL+AUTHORED_SPECULAR_NORMAL_WGSL+RESIDENT_CLUSTER_WGSL+VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+/* wgsl */`
 @group(0) @binding(1) var depth:texture_depth_2d;
 @group(0) @binding(2) var<storage,read> tiles:array<u32>;
-@group(0) @binding(3) var<uniform> args:vec4u;
+${selected?"@group(0) @binding(3) var<storage,read> args:array<u32>;":"@group(0) @binding(3) var<uniform> args:vec4u;"}
 @group(0) @binding(4) var<storage,read> rays:array<GiSceneRay>;
 ${compact?"@group(0) @binding(5) var<storage,read_write> hits:array<u32>; @group(0) @binding(6) var<storage,read_write> exact:array<u32>;":"@group(0) @binding(5) var<storage,read_write> hits:array<GiSceneHit>; @group(0) @binding(6) var<storage,read_write> exact:array<GiSecondaryMaterial>;"}
 ${compact?giCompactFactArenaWgsl("hits",true)+giCompactMaterialArenaWgsl("exact",true):""}
@@ -321,7 +273,7 @@ ${compact?giCompactFactArenaWgsl("hits",true)+giCompactMaterialArenaWgsl("exact"
 @group(0) @binding(10) var<storage,read> source_instances:array<EEngineInstanceRecord>;
 `+PIXEL+/* wgsl */`
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;if i>=args.w${compact?"||i>=gi_compact_hit_capacity()||i>=gi_compact_material_capacity()":""}{return;}let p=glass_pixel(i);if any(p>=cfg.dims.xy){return;}
+ ${selected?`let job=id.x;if job>=args[3]||job+${GI_SELECTED_EVENT_HEADER_WORDS}u>=arrayLength(&args){return;}let i=args[job+${GI_SELECTED_EVENT_HEADER_WORDS}u];if i>=gi_compact_hit_capacity()||i>=gi_compact_material_capacity(){return;}`:`let i=id.x;if i>=args.w${compact?"||i>=gi_compact_hit_capacity()||i>=gi_compact_material_capacity()":""}{return;}`}let p=glass_pixel(i);if any(p>=cfg.dims.xy){return;}
  let z=textureLoad(depth,vec2i(p),0);if !(z>0.0&&z<=1.0){return;}
  let g=textureLoad(gbuf,vec2i(p),0);let key=view_geometry_key_decode(g.zw);
  ${compact?"var hit=gi_compact_fact_load(i,gi_compact_hit_capacity());let geometric=gi_compact_geometric_load(i,gi_compact_hit_capacity());var m=gi_compact_material_load(i);":"let hit=hits[i];let m=exact[i];"}
@@ -391,6 +343,7 @@ ${compact?giCompactFactArenaWgsl("hits",true)+giCompactMaterialArenaWgsl("exact"
 `;}
 export const GLASS_SECONDARY_QUALIFY=glassSecondaryQualifyWgsl(false);
 export const GLASS_SECONDARY_QUALIFY_COMPACT=glassSecondaryQualifyWgsl(true);
+export const GLASS_SECONDARY_QUALIFY_COMPACT_SELECTED=glassSecondaryQualifyWgsl(true,true);
 
 function glass_secondary_apply(withHistory:boolean){return PARAMS+GI_OPTICAL_SAMPLE_WGSL+VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+/* wgsl */`
 @group(0) @binding(1) var depth:texture_depth_2d;
@@ -540,10 +493,10 @@ export const GLASS_SECONDARY_APPLY_HISTORY=glass_secondary_apply(true);
 /** Before actual Native material eval, compact only true same-source
  * raster/world primitive disagreements. The retained world replay must
  * independently prove the exact shared edge, not accept this marker. */
-function glassSecondarySeamMarkWgsl(compact:boolean){return PARAMS+GI_SCENE_RAY_WGSL+RESIDENT_CLUSTER_WGSL+VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+/* wgsl */`
+function glassSecondarySeamMarkWgsl(compact:boolean,selected=false){return PARAMS+GI_SCENE_RAY_WGSL+RESIDENT_CLUSTER_WGSL+VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+/* wgsl */`
 @group(0) @binding(1) var depth:texture_depth_2d;
 @group(0) @binding(2) var<storage,read> tiles:array<u32>;
-@group(0) @binding(3) var<uniform> args:vec4u;
+${selected?"@group(0) @binding(3) var<storage,read> args:array<u32>;":"@group(0) @binding(3) var<uniform> args:vec4u;"}
 @group(0) @binding(4) var<storage,read> rays:array<GiSceneRay>;
 ${compact?"@group(0) @binding(5) var<storage,read> hits:array<u32>;":"@group(0) @binding(5) var<storage,read> hits:array<GiSceneHit>;"}
 ${compact?giCompactFactArenaWgsl("hits"):""}
@@ -556,7 +509,7 @@ ${compact?giCompactFactArenaWgsl("hits"):""}
 @group(0) @binding(12) var<storage,read_write> seam_pixels:array<vec4u>;
 `+PIXEL+/* wgsl */`
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;if i>=args.w||i>=${compact?"gi_compact_hit_capacity()":"arrayLength(&hits)"}||i>=arrayLength(&rays)||i>=0x01000000u{return;}
+ ${selected?`let job=id.x;if job>=args[3]||job+${GI_SELECTED_EVENT_HEADER_WORDS}u>=arrayLength(&args){return;}let i=args[job+${GI_SELECTED_EVENT_HEADER_WORDS}u];if i>=gi_compact_hit_capacity()||i>=arrayLength(&rays)||i>=0x01000000u{return;}`:`let i=id.x;if i>=args.w||i>=${compact?"gi_compact_hit_capacity()":"arrayLength(&hits)"}||i>=arrayLength(&rays)||i>=0x01000000u{return;}`}
  let p=glass_pixel(i);if any(p>=cfg.dims.xy)||any(p>=vec2u(65536u)){return;}
  let z=textureLoad(depth,vec2i(p),0);if !(z>0.0&&z<=1.0){return;}
  let g=textureLoad(gbuf,vec2i(p),0);let key=view_geometry_key_decode(g.zw);let hit=${compact?"gi_compact_fact_load(i,gi_compact_hit_capacity())":"hits[i]"};
@@ -600,143 +553,4 @@ ${compact?giCompactFactArenaWgsl("hits"):""}
 `;}
 export const GLASS_SECONDARY_SEAM_MARK=glassSecondarySeamMarkWgsl(false);
 export const GLASS_SECONDARY_SEAM_MARK_COMPACT=glassSecondarySeamMarkWgsl(true);
-
-/** Actual current, independent roles; no prior RGB and no proof from a single
- * favorable sample. Read only after the initial full solver/apply has finished. */
-export const GLASS_ADAPTIVE_PILOT_PUBLISH=PARAMS+GI_OPTICAL_SAMPLE_WGSL+ADAPTIVE_RECORD+PIXEL+/* wgsl */`
-@group(0) @binding(2) var<storage,read> tiles:array<u32>;
-@group(0) @binding(3) var<uniform> args:vec4u;
-@group(0) @binding(4) var<storage,read> outgoing:array<vec4f>;
-@group(0) @binding(5) var<storage,read_write> records:array<GlassPilotCell>;
-@compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;let n=cfg.batch.y;
- if i>=args.w||i>=n||arrayLength(&outgoing)<9u*n{return;}
- let p=glass_pixel(i);let q=p&vec2u(1u);let cell=glass_cell_index(p);
- if cell>=arrayLength(&records){return;}
- let li=outgoing[i];
- if li.w!=2.0||!glass_pilot_rgb(li.rgb){return;}
- if all(q==vec2u(1u)){
-   // Production RGB is independent of the qualification stream. No amplitude
-   // selection: its valid completed mixed-lobe sample contributes as drawn.
-   records[cell].production=vec4f(li.rgb,glass_pilot_stamp());return;
- }
- if !all(q==vec2u(0u)){return;}
- let first=outgoing[gi_optical_sample_index(1u,n,i)];
- let endpoint=outgoing[gi_optical_sample_index(6u,n,i)];
- let identity=bitcast<vec4u>(outgoing[gi_optical_sample_index(7u,n,i)]);
- let normal=outgoing[gi_optical_sample_index(8u,n,i)];
- if first.w!=f32(GI_OPTICAL_TRANSMIT_CONTINUOUS)&&first.w!=f32(GI_OPTICAL_REFLECT_CONTINUOUS){return;}
- if endpoint.w!=1.0||normal.w!=1.0||!all(abs(first.xyz)<=vec3f(3.402823466e38))||
- !all(abs(endpoint.xyz)<=vec3f(3.402823466e38))||!(dot(normal.xyz,normal.xyz)>0.99&&dot(normal.xyz,normal.xyz)<1.01){return;}
- records[cell].first=first;records[cell].endpoint=endpoint;records[cell].identity=identity;records[cell].normal=normal;
- records[cell].qualification=vec4f(li.rgb,glass_pilot_stamp());
-}
-`;
-
-export const GLASS_ADAPTIVE_REPAIR=PARAMS+VIEW_GEOMETRY_WGSL+GPU_INSTANCE_RECORD_WGSL+RESIDENT_CLUSTER_WGSL+ADAPTIVE_MATERIAL+ADAPTIVE_RECORD+/* wgsl */`
-@group(0) @binding(1) var depth:texture_depth_2d;
-@group(0) @binding(2) var<storage,read_write> tiles:array<u32>;
-@group(0) @binding(3) var<storage,read_write> count:array<atomic<u32>>;
-@group(0) @binding(4) var glass_gbuf:texture_2d<u32>;
-@group(0) @binding(5) var<storage,read> raster_instances:array<EEngineInstanceRecord>;
-@group(0) @binding(6) var<storage,read> uniform_slots:array<u32>;
-@group(0) @binding(7) var<storage,read> records:array<GlassPilotCell>;
-@group(0) @binding(8) var opaque_depth:texture_depth_2d;
-@group(0) @binding(9) var opaque_hdr:texture_2d<f32>;
-@group(0) @binding(10) var output_hdr:texture_storage_2d<rgba16float,write>;
-@group(0) @binding(11) var optical_motion:texture_storage_2d<rgba16float,write>;
-@group(0) @binding(12) var<storage,read> adaptive_descriptors:array<u32>;
-var<workgroup> wgCount:atomic<u32>;
-var<workgroup> wgReconstructed:atomic<u32>;
-var<workgroup> wgBase:u32;
-// Actual source support in the current opaque view. This is only a
-// discontinuity guard for a provisional reconstruction, never a substitute
-// for world closest visibility or an asserted follower endpoint.
-fn opaque_support(p:vec3f,n:vec3f)->bool{
- let clip=cfg.vp*vec4f(p,1.0);if !(clip.w>0.0){return false;}
- let uv=clip.xy/clip.w*vec2f(0.5,-0.5)+0.5;
- let q=vec2i(floor(uv*vec2f(cfg.dims.xy)));
- if any(q<vec2i(1))||any(q+vec2i(1)>=vec2i(cfg.dims.xy)){return false;}
- let footprint=max(0.001,length(p-cfg.camera.xyz)*0.0005);
- // Camera background is only an independently current edge rejection
- // signal: never use its RGB as the reconstructed optical estimate.
- let centerColor=textureLoad(opaque_hdr,q,0).rgb;
- if !glass_pilot_rgb(centerColor){return false;}
- for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
-   let c=q+vec2i(x,y);let z=textureLoad(opaque_depth,c,0);
-   if !(z>0.0&&z<=1.0){return false;}
-   let w=glass_world(vec2f(c)+0.5,z);
-   let color=textureLoad(opaque_hdr,c,0).rgb;
-   if abs(dot(w-p,n))>footprint||!glass_pilot_rgb(color)||
-      any(abs(color-centerColor)>max(max(color,centerColor)*0.06,vec3f(1e-6))){return false;}
- }}
- return true;
-}
-fn reconstruct(p:vec2u)->vec4f{
- let g=textureLoad(glass_gbuf,vec2i(p),0);let z=textureLoad(depth,vec2i(p),0);
- let wp=glass_world(vec2f(p)+0.5,z);let n=glass_decode_oct(g.y);
- let at=vec2i(p/2u);let quadrant=vec2i(p&vec2u(1u));let step=select(vec2i(-1),vec2i(1),quadrant==vec2i(1));
- var mean=vec3f(0);var mean2=vec3f(0);var prod=vec3f(0);var endMean=vec3f(0);var endNormal=vec3f(0);
- var commonId=vec4u(0);var commonLobe=0.0;var referenceEnd=vec3f(0);
- let footprint=max(0.001,length(wp-cfg.camera.xyz)*0.0005);
- for(var y=0;y<=1;y++){for(var x=0;x<=1;x++){
-   let cell=at+vec2i(x,y)*step;let q=cell*2;
-   if any(q<vec2i(0))||any(q+vec2i(1)>=vec2i(cfg.dims.xy)){return vec4f(0);}
-   // Every source pixel in all four strata stays on the same exact
-   // raster primitive and frozen uniform optical closure.
-   for(var uy=0;uy<=1;uy++){for(var ux=0;ux<=1;ux++){
-     let v=q+vec2i(ux,uy);let vz=textureLoad(depth,v,0);
-     if !(vz>0.0&&vz<=1.0)||any(textureLoad(glass_gbuf,v,0)!=g){return vec4f(0);}
-     let vw=glass_world(vec2f(v)+0.5,vz);
-     if abs(dot(vw-wp,n))>footprint{return vec4f(0);}
-   }}
-   let row=glass_cell_index(vec2u(q));if row>=arrayLength(&records){return vec4f(0);}
-   let r=records[row];
-   if r.qualification.w!=glass_pilot_stamp()||r.production.w!=glass_pilot_stamp()||r.endpoint.w!=1.0||r.normal.w!=1.0||
-      !glass_pilot_rgb(r.qualification.rgb)||!glass_pilot_rgb(r.production.rgb){return vec4f(0);}
-   if x==0&&y==0{commonId=r.identity;commonLobe=r.first.w;referenceEnd=r.endpoint.xyz;endNormal=r.normal.xyz;}
-   if any(r.identity!=commonId)||r.first.w!=commonLobe||dot(endNormal,r.normal.xyz)<0.9999||
-      abs(dot(r.endpoint.xyz-referenceEnd,endNormal))>max(0.001,length(referenceEnd-cfg.camera.xyz)*0.0005)||
-      !opaque_support(r.endpoint.xyz,r.normal.xyz){return vec4f(0);}
-   let qRgb=r.qualification.rgb;mean+=qRgb*0.25;mean2+=qRgb*qRgb*0.25;
-   prod+=r.production.rgb*0.25;endMean+=r.endpoint.xyz*0.25;
- }}
- // Independent pilot spatial uncertainty: same longstanding 3% local
- // optical standard-error guard (not a new final quality threshold).
- let stderr=sqrt(max(vec3f(0),mean2-mean*mean)/3.0);
- if !all(stderr<=max(abs(mean)*0.03,vec3f(1e-7)))||!opaque_support(endMean,endNormal)||
- !glass_pilot_rgb(prod){return vec4f(0);}
- let exposed=prod*cfg.camera.w;
- if !(cfg.camera.w>0.0&&all(exposed>=vec3f(0))&&all(exposed<=vec3f(65504))){return vec4f(0);}
- return vec4f(exposed,1.0);
-}
-@compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local:vec3u,@builtin(local_invocation_index) lid:u32){
- if lid==0u{atomicStore(&wgCount,0u);atomicStore(&wgReconstructed,0u);wgBase=0u;}workgroupBarrier();
- let p=group.xy*8u+local.xy;var repair=false;var localSlot=0u;
- if all(p<cfg.dims.xy){
-   let z=textureLoad(depth,vec2i(p),0);
-   if z>0.0&&z<=1.0&&glass_pilot_role(p)==0u&&glass_uniform_receiver(p){
-     let q=reconstruct(p);
-     if q.w==1.0{
-       textureStore(output_hdr,vec2i(p),vec4f(q.rgb,textureLoad(opaque_hdr,vec2i(p),0).a));
-       if all(p<textureDimensions(optical_motion)){textureStore(optical_motion,vec2i(p),vec4f(0,0,0,1));}
-       atomicAdd(&wgReconstructed,1u);
-     }else{repair=true;localSlot=atomicAdd(&wgCount,1u);}
-   }
- }
- workgroupBarrier();let cap=min(cfg.batch.z,arrayLength(&tiles));
- if lid==0u{
-   let n=atomicLoad(&wgCount);let reused=atomicLoad(&wgReconstructed);
-   if reused>0u{atomicAdd(&count[3],reused);}
-   if n>0u{wgBase=atomicAdd(&count[0],n);let admitted=min(n,cap-min(cap,wgBase));if admitted<n{atomicAdd(&count[2],n-admitted);}}
- }
- workgroupBarrier();if repair&&wgBase+localSlot<cap{tiles[wgBase+localSlot]=(p.y<<16u)|p.x;}
-}
-`;
-export const GLASS_ADAPTIVE_MERGE_COUNTS=/* wgsl */`
-@group(0) @binding(0) var<storage,read> pilots:array<u32>;
-@group(0) @binding(1) var<storage,read_write> total:array<u32>;
-@compute @workgroup_size(1) fn main(){
- total[0]+=pilots[0];total[1]=pilots[1];total[2]+=pilots[2];
-}
-`;
+export const GLASS_SECONDARY_SEAM_MARK_COMPACT_SELECTED=glassSecondarySeamMarkWgsl(true,true);

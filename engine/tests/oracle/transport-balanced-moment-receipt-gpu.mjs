@@ -20,7 +20,7 @@ export async function runBalancedMomentControl(device){
   const out0=tex('rgba32uint',[1,1]),out1=tex('rgba32uint',[1,1]),outMeta=tex('rgba16float',[1,1]),outOct=tex('rgba16float',[8,8]),tmp0=tex('rgba32uint',[1,1]),tmp1=tex('rgba32uint',[1,1]);
   const sky=buf(64*4,S),env=buf(32,S),samples=buf(64,S),dirs=buf(32,S),receipt=buf(64,S),world=buf(48,U,new Uint32Array([0,0,0,0,0,0,0,9,0,0,0,3]));
   const ids=tex('r32uint',[16,16]),prior=tex('r32uint',[16,16]);write(ids,new Uint32Array(256).fill(1));write(prior,new Uint32Array(256).fill(1));const rev=buf(32,S,new Uint32Array([1,1,1,1,1,1,1,1]));
-  const p=await mk(giScreenProbeOctSpatialShWgsl(8,false,null,false,false,true),'gi_screen_probe_oct_spatial_sh');
+  const p=await mk(giScreenProbeOctSpatialShWgsl(8,null,false,false,true),'gi_screen_probe_oct_spatial_sh');
   const b=(binding,buffer)=>({binding,resource:{buffer}}),t=(binding,texture)=>({binding,resource:texture.createView()});
   const g0=device.createBindGroup({layout:p.getBindGroupLayout(0),entries:[b(0,params),b(1,geom),t(2,oct),t(3,cur),t(4,age),t(5,out0),t(6,out1),t(7,outMeta),t(8,outOct),b(9,sky),b(10,env),b(11,samples),b(12,dirs)]});
   const g1=device.createBindGroup({layout:p.getBindGroupLayout(1),entries:[t(0,ids),t(1,prior),t(2,old),b(3,rev),b(4,world),b(5,receipt)]});

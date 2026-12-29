@@ -180,7 +180,7 @@ fn refl_instance_prev_delta(ordinal: u32, world_pos: vec3f) -> vec3f {
 }
 
 fn refl_source_is_display(source:u32)->bool{return (source&0x80000000u)!=0u&&((source&0x03000000u)==0x02000000u||(source&0x03000000u)==0x03000000u);}
-fn refl_source_is_provisional(source:u32)->bool{return refl_source_is_display(source)||source==0x00ffffffu||source==0x00fffffeu||source==0x00fffffdu;}
+fn refl_source_is_provisional(source:u32)->bool{return refl_source_is_display(source)||source==0x00ffffffu;}
 fn refl_temporal_same_source(current:u32,previous:u32)->bool{
   if(current==0u||current!=previous||(refl_source_is_provisional(current)&&!refl_source_is_display(current))){return false;}
   if(((current>>24u)&3u)==2u){
@@ -440,7 +440,7 @@ fn main(
     let actual_candidate=refl_primary_candidate_meta(trace_xy);
     let has_own_sample = is_traced && (raw_entry.x != REFL_RADIANCE_INVALID) && (actual_candidate&1u)!=0u && ((actual_candidate>>1u)&1u)==surf.lobe;
     curr_source=select(0u,refl_primary_trace_source_read(trace_xy),has_own_sample);
-    own_traced = has_own_sample&&curr_source!=0x00fffffdu;
+    own_traced = has_own_sample;
     var own_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(raw_entry.x), has_own_sample);
     var ray_dist = select(-1.0, refl_aux_hit_dist(raw_entry.y), has_own_sample);
     var hit_ordinal = select(0xffffffu, refl_aux_ordinal(raw_entry.y), has_own_sample);
@@ -453,7 +453,7 @@ fn main(
     var fill_w = 0.0;
     var fill_source=0u;
     var fill_source_mixed=false;
-    var fill_provisional=false;var fill_legacy=false;var fill_stratum=false;
+    var fill_provisional=false;
     var best_fill_w = 0.0;
     var best_fill_aux = 0u;
     var nbr_dyn_hit = false;
@@ -540,7 +540,7 @@ fn main(
           let dist_w = 1.0 / (1.0 + dot(dpx, dpx));
           let nd4 = n_dot * n_dot * n_dot * n_dot;
           let gw = dist_w * nd4 / (1.0 + rel_z * 20.0);
-          fill_provisional=fill_provisional||refl_source_is_provisional(n_source);fill_legacy=fill_legacy||n_source==0x00fffffeu;fill_stratum=fill_stratum||n_source==0x00fffffdu;
+          fill_provisional=fill_provisional||refl_source_is_provisional(n_source);
           if (fill_w==0.0) {fill_source=n_source;} else if (n_source!=fill_source) {fill_source_mixed=true;}
           fill_rgb += n_col * gw;
           fill_w += gw;
@@ -558,8 +558,8 @@ fn main(
       cur_rgb = fill_rgb / fill_w;
       curr_source=select(fill_source,0u,fill_source_mixed);
       // Only a unanimous actual source may preserve display identity on a
-      // spatial fill. Mixed/legacy/stratum remain unidentified provisional.
-      if fill_provisional&&(!refl_source_is_display(fill_source)||fill_source_mixed){curr_source=select(select(0x00ffffffu,0x00fffffdu,fill_stratum),0x00fffffeu,fill_legacy);}
+      // spatial fill. Mixed products remain unidentified provisional.
+      if fill_provisional&&(!refl_source_is_display(fill_source)||fill_source_mixed){curr_source=0x00ffffffu;}
       ray_dist = refl_aux_hit_dist(best_fill_aux);
       hit_ordinal = refl_aux_ordinal(best_fill_aux);
       has_any_sample = true;

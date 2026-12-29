@@ -1,4 +1,5 @@
-import {glassRasterOpticalSourceWgsl,GLASS_RASTER_FALLBACK_ARGS_WGSL} from "../../.test-dist/shaders/lighting/glass_raster_optical_source.js";
+import {glassRasterOpticalSourceWgsl} from "../../.test-dist/shaders/lighting/glass_raster_optical_source.js";
+import {GLASS_SECONDARY_QUALIFY_COMPACT_SELECTED,GLASS_SECONDARY_SEAM_MARK_COMPACT_SELECTED} from "../../.test-dist/shaders/lighting/glass_secondary_transport.js";
 import {giCompactMaterialPacketClassifyWgsl} from "../../.test-dist/shaders/gi/gi_scene_material.js";
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
@@ -8,7 +9,7 @@ test('actual current Native Glass source writes same original lane and selected 
  assert.match(code,/receiverPixels\[cfg.batch.x\+i\]/);
  assert.doesNotMatch(code,/primaryTasks|lobeEstimator/);
  assert.match(code,/gi_compact_fact_store\(i,cap,h\);gi_compact_material_store\(i,m\)/);
- assert.match(code,/rasterRoute\[4u\+baseFallback\+localFallback\],i/);
+ assert.match(code,/rasterRoute\[16u\+baseFallback\+localFallback\],i/);
  assert.match(code,/cold_cluster_product\(desc\)!=product/);
  assert.match(code,/directory\[dir\+4u\]!=generation/);
  assert.match(code,/let world=cfg.invVP\*vec4f/);
@@ -19,7 +20,10 @@ test('actual current Native Glass source writes same original lane and selected 
  assert.doesNotMatch(code,/gi_hit_footprint\(/);
  assert.match(code,/l2>1\.0e-20&&l2<1\.0e20/);
  assert.match(code,/gi_compact_material_extension_store\(i,extensionSlot,tail\)/);
- assert.match(GLASS_RASTER_FALLBACK_ARGS_WGSL,/atomicAdd\(&frameRoute\[0\],rasterRoute\[0\]\)/);
+ assert.match(code,/atomicAdd\(&rasterRoute\[3\],n\)/);
+ assert.match(code,/atomicAdd\(&rasterRoute\[12\],n\)/);
+ assert.match(code,/atomicMax\(&rasterRoute\[4\],\(end\+63u\)\/64u\)/);
+ for(const shader of [GLASS_SECONDARY_QUALIFY_COMPACT_SELECTED,GLASS_SECONDARY_SEAM_MARK_COMPACT_SELECTED])assert.match(shader,/let i=args\[job\+16u\]/);
 });
 test('raster-owned boundary has metric depth, source-oriented normal and real projected weights at a hardware edge',()=>{
  const sub=(a,b)=>a.map((v,i)=>v-b[i]);
@@ -47,7 +51,7 @@ test('raster-owned boundary has metric depth, source-oriented normal and real pr
 
 test('selected material packet route preserves existing Native extension allocation and original lane',()=>{
  const selected=giCompactMaterialPacketClassifyWgsl(4,true),normal=giCompactMaterialPacketClassifyWgsl(4,false);
- assert.match(selected,/gi_selected_fallback\[job\+4u\]/);
+ assert.match(selected,/gi_input_dispatch\[job\+16u\]/);
  assert.doesNotMatch(selected,/atomicStore\(&gi_packet_extension_counter\[lid\],0u\)/);
  assert.match(normal,/atomicStore\(&gi_packet_extension_counter\[lid\],0u\)/);
  for(let total=0;total<65;total++)for(let accepted=0;accepted<=total;accepted++){
@@ -58,9 +62,9 @@ test('selected material packet route preserves existing Native extension allocat
 test('actual same-command raster activation records withheld gates, not only successful route',()=>{
  const runtime=readFileSync(new URL('../../src/render/lighting/GlassSecondaryTransport.ts',import.meta.url),'utf8');
  const owner=readFileSync(new URL('../../src/render/lighting/SolidGlassRefractionPass.ts',import.meta.url),'utf8');
- for(const reason of ['same-command Native optical closure attachment absent','current Native authored optics buffer absent','current certified zero-Alpha world unavailable','selected exact world query profile compiling or unsupported','selected material packet workspace unavailable','actual raster source route workspace unavailable']) assert.ok(runtime.includes(reason),reason);
+ for(const reason of ['same-command Native optical closure attachment absent','current Native authored optics buffer absent','current certified zero-Alpha world unavailable','selected exact world query profile compiling or unsupported','selected material packet workspace unavailable','actual shared selected-event arena unavailable']) assert.ok(runtime.includes(reason),reason);
  assert.match(runtime,/rasterEvidence\(rasterBlocked\.length===0,false,rasterBlocked,rasterDetails\)/);
- assert.match(runtime,/traceCompact\([^\n]+raster\.route\);\s*rasterEvidence\(true,true,\[\],rasterDetails\)/);
+ assert.match(runtime,/traceCompact\([^\n]+,raster\);\s*rasterEvidence\(true,true,\[\],rasterDetails\)/);
  assert.match(owner,/this\.rasterActivationReceipt=null;[\s\S]+this\.rasterActivationReceipt=this\.sharedGlass\.lastRasterActivation;/);
 });
 

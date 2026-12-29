@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {giEdgeStabilizeWgsl} from "../../../engine/.test-dist/shaders/gi/gi_screen_probe.js";
 import {PACKED_CAMERA_TYPE} from "../../../engine/.test-dist/shaders/packed_camera.js";
 import {OPAQUE_DEFERRED_FLAG_VALID,OPAQUE_DEFERRED_FRAME_TAG_SHIFT} from "../../../engine/.test-dist/shaders/deferred_surface_read.js";
-import {GI_SURFACE_CACHE_CAPACITY,GI_SURFACE_CACHE_SOURCE_WORDS,GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS} from "../../../engine/.test-dist/shaders/gi/gi_surface_cache.js";
+import {GI_SURFACE_CACHE_CAPACITY,GI_SURFACE_CACHE_SOURCE_WORDS} from "../../../engine/.test-dist/shaders/gi/gi_surface_cache.js";
 import {encodeFloat16,decodeFloat16} from "../../../engine/.test-dist/core/Float16.js";
 export async function runCompleteCurrentReceiverControl(device,diagnostic=false){
  const owned=[],W=8,H=8,L=4,C=GI_SURFACE_CACHE_CAPACITY;
@@ -32,7 +32,7 @@ export async function runCompleteCurrentReceiverControl(device,diagnostic=false)
   const params=buf(144,U,pd),probe0=tex("rgba32uint",[1,1]),probe1=tex("rgba32uint",[1,1]),probeMeta=tex("rgba16float",[1,1]),pyr=tex("rg32float",[1,1],GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST);
   const prev0=tex("rgba32uint",[L,L]),prev1=tex("rgba32uint",[L,L]),prevMeta=tex("rgba16float",[L,L]);
   const out0=tex("rgba32uint",[L,L]),out1=tex("rgba32uint",[L,L]),outMeta=tex("rgba16float",[L,L]),counter=buf(16,S);
-  const keys=buf(C*4,S),life=buf(C*4,S),geom=buf(C*(9+GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS)*4,S),ind=buf(C*16,S),world=buf(48,U),dirty=buf(33328,S);
+  const keys=buf(C*4,S),life=buf(C*4,S),geom=buf(C*(9+GI_SURFACE_CACHE_SOURCE_WORDS)*4,S),ind=buf(C*16,S),world=buf(48,U),dirty=buf(33328,S);
   let code=giEdgeStabilizeWgsl(true);
   if(diagnostic){
    // Fixture-only branch witnesses. No altered qualification or lighting.

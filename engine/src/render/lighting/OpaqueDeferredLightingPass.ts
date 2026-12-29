@@ -18,7 +18,7 @@ import {
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import { captureAmortizationOff, captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { lightingTermsCaptureArmed, sunShadowAuditCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntime.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
@@ -96,13 +96,6 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 
-/** Early products are valid only in the same native frame command. */
-export interface CurrentVisibleLightingResources {
-  readonly commandId:number;
-  readonly frame:number;
-  readonly incident:GPUTexture;
-  readonly solar:GPUTexture;
-}
 /** One current source-field owner, shared by primary, diffuse and optical
  * consumers. Source identity and scratch are actual current graph resources. */
 export interface CurrentPrimaryDirectInputs {
@@ -115,7 +108,7 @@ export interface CurrentPrimaryDirectInputs {
  readonly fogParameters:GPUBuffer|null;
 }
 export type DeferredIncidentFinish=(reflectionResolved?:SssrResolvedProduct)=>OpaqueDeferredWaveSpillContext|null;
-export type DeferredIncidentDefer=(finish:DeferredIncidentFinish,resources:CurrentVisibleLightingResources|null)=>void;
+export type DeferredIncidentDefer=(finish:DeferredIncidentFinish)=>void;
 export interface OpaqueDeferredWaveSpillContext {
   readonly local?: Readonly<{
     readonly pipeline: GPUComputePipeline;
@@ -1430,7 +1423,7 @@ export class OpaqueDeferredLightingPass {
     hasDetRect: boolean,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(captureSceneFieldCandidate())}`;
+    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(true)}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -1644,7 +1637,7 @@ export class OpaqueDeferredLightingPass {
     hasPunctualLights = true,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const key = `${Number(compactSort)}/${Number(hasRectAreaLights)}/${Number(hasPunctualLights)}/${Number(captureSceneFieldCandidate())}`;
+    const key = `${Number(compactSort)}/${Number(hasRectAreaLights)}/${Number(hasPunctualLights)}/${Number(true)}`;
     const existing = this.megaLightsV2ShadeLitStochPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -1659,7 +1652,7 @@ export class OpaqueDeferredLightingPass {
       this.compileComputePipeline(`Opaque deferred MegaLightsV2 ShadeLitStoch/${key}`, layouts, source, priority),
       this.compileComputePipeline(
         `Opaque deferred MegaLightsV2 ShadeLitStoch wave/${key}`,
-        layouts, megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights, true,captureSceneFieldCandidate()), priority
+        layouts, megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights, true,true), priority
       )
     ])
       .then(([pipeline, wavePipeline]) => {
@@ -1890,7 +1883,7 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirect/g0", entries: g0 }),
         this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirect/g1", entries: g1 })
       ],
-      source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect,captureSceneFieldCandidate())
+      source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect,true)
     };
   }
 
@@ -2008,7 +2001,7 @@ export class OpaqueDeferredLightingPass {
           ]
         })
       ],
-      source: megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights,false,captureSceneFieldCandidate())
+      source: megaLightsV2ShadeLitStochWgsl(compactSort, hasRectAreaLights, hasPunctualLights,false,true)
     };
   }
 
@@ -2183,7 +2176,7 @@ export class OpaqueDeferredLightingPass {
     localShadows: boolean,
     hasDetRect: boolean
   ): LocalPipelineEntry | null {
-    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(captureSceneFieldCandidate())}`;
+    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(true)}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -2237,7 +2230,7 @@ export class OpaqueDeferredLightingPass {
     hasRectAreaLights = true,
     hasPunctualLights = true
   ): LocalPipelineEntry | null {
-    const key = `${Number(compactSort)}/${Number(hasRectAreaLights)}/${Number(hasPunctualLights)}/${Number(captureSceneFieldCandidate())}`;
+    const key = `${Number(compactSort)}/${Number(hasRectAreaLights)}/${Number(hasPunctualLights)}/${Number(true)}`;
     const existing = this.megaLightsV2ShadeLitStochPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -3497,7 +3490,7 @@ export class OpaqueDeferredLightingPass {
       !debugView &&
       termsBytes <= this.device.limits.maxStorageBufferBindingSize &&
       termsExtBytes <= this.device.limits.maxStorageBufferBindingSize;
-    const wantVisible=captureSceneFieldCandidate()&&frame.command!==undefined&&frame.scenePrimaryDirect!==undefined&&frame.scenePrimaryDirect.field.commandId===frame.command.id&&frame.scenePrimaryDirect.field.geometry===frame.scenePrimaryDirect.cache.geometry;
+    const wantVisible=(frame.command!==undefined)&&frame.scenePrimaryDirect!==undefined&&frame.scenePrimaryDirect.field.commandId===frame.command.id&&frame.scenePrimaryDirect.field.geometry===frame.scenePrimaryDirect.cache.geometry;
     let visibleMega:{det:GPUBuffer;ray:GPUBuffer;compact:boolean;detWork:boolean;allStochastic:boolean;frame:number}|null=null;
     let ranLocalPass = false;
     let ranLocalWorld = false;
@@ -4839,7 +4832,7 @@ export class OpaqueDeferredLightingPass {
     // Same shared field, not a second screen-wide incident texture.
     if(wantVisible)this.encodePrimaryDirectFeedback(encoder,frame,visibleMega,envProfile.physicalSun,effectiveSunShadows,clouds,frame.hasActiveLocalPassWork===false);
     else this.releasePrimaryDirect();
-    if(deferFinal){deferFinal(complete,null);return null;}
+    if(deferFinal){deferFinal(complete);return null;}
     return complete(frame.reflectionResolved);
   }
 

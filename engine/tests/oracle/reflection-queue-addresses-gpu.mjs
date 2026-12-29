@@ -3,7 +3,8 @@ import {
   REFL_CHUNK32_ARGS_OFFSET, REFL_COMPACT_ARGS_OFFSET, reflectionAlphaGateArgsOffset,
   SSSR_COUNT_BYTES, SSSR_INDIRECT_ARGS_BYTES, SSSR_UNIFORM_BYTES, SSSR_INDIRECT_LAYOUT_WGSL
 } from "../../.test-dist/render/reflections/SssrAbi.js";
-import { REFL_CHUNK_AND_QUEUE_WGSL, reflCwbvhDirectEvalWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
+import { REFL_CHUNK_AND_QUEUE_WGSL } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
+import { reflCwbvhDirectEvalWgsl } from "./reference/reflection-legacy-hit-light.mjs";
 import { reflCompactWorldMiss64BinWgsl, reflPrepareWorldArgsWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 import { CLOUD_PARAMETERS_BYTES } from "../../.test-dist/shaders/clouds.js";
 

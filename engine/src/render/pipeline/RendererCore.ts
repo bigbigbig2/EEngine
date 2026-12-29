@@ -3,7 +3,7 @@ import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironm
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
-import { captureAmortizationOff, captureOverrideRevision, captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff, captureOverrideRevision } from "../../devtools/CaptureOverrides.js";
 import { abortCaptureTaps, commitCaptureTaps } from "../../devtools/CaptureTaps.js";
 import {
   notifyAgentBridgeFrame,
@@ -650,7 +650,7 @@ export class Renderer {
       // LPT scheduling: enqueue the heaviest PSOs first so they never form a long tail at the end of the worker queue.
       if (hasRefractiveTransmission) {
         jobs.push(state.solidGlassRefraction.prepareSharedTransport());
-        if(wantShadowCwbvh)jobs.push(state.refractiveCaustics.prepare(undefined,false,false,captureSceneFieldCandidate()));
+        if(wantShadowCwbvh)jobs.push(state.refractiveCaustics.prepare(undefined,false,false,true));
       }
       jobs.push(
         this._visibilityFeature.preparePipelines(
@@ -1770,7 +1770,7 @@ export class Renderer {
               },
               () => {
                 void this._defaultViewState.solidGlassRefraction.prepareSharedTransport().catch(() => undefined);
-                void this._defaultViewState.refractiveCaustics.prepare(undefined,false,false,captureSceneFieldCandidate()).catch(() => undefined);
+                void this._defaultViewState.refractiveCaustics.prepare(undefined,false,false,true).catch(() => undefined);
               }
             );
           }
@@ -5861,7 +5861,6 @@ export class Renderer {
         state.temporal.histories.invalidateNames(["color"], "explicit");
         state.nativeTaa.invalidate();
         state.reflection?.invalidate();
-        state.prevLit.invalidate();
       }
       batch.commits.push(() => {
         state.lastLightningFlashActive = lightningFlashActive;
@@ -6151,7 +6150,7 @@ export class Renderer {
         glass: !bootstrapShading && hasSceneRefractive,
         fog: !bootstrapShading && froxelFogActive,
         reflections: reflectionsWantWorldQuery,
-        secondaryExact:reflectionsWantWorldQuery||(giConsumed&&(hasLitForwardQuery||runtime.nativeMaterials?.hasDirectionalTransportSource===true))||(!bootstrapShading&&hasSceneRefractive),
+        secondaryExact:reflectionsWantWorldQuery||giConsumed||(!bootstrapShading&&hasSceneRefractive),
         profile: giConsumed ? giSettings.profile : "quality"
       };
       const wantWorldQuery =
@@ -6185,7 +6184,7 @@ export class Renderer {
                 camera.worldMatrix[13]!,
                 camera.worldMatrix[14]!
               ],
-              trailingTransactions: this._frameCoordinator.hasPendingSceneTransactions,
+              trailingTransactions: this._frameCoordinator.hasTrailingSceneMutation,
               demand: worldQueryDemand,
               windOwner:view.globalWind,
               windSnapshot:scene.wind.snapshot(),
@@ -6234,6 +6233,7 @@ export class Renderer {
               runtime,
               products: sceneProducts,
               worldQuery: worldQuerySnapshot,
+              fogSpatialFieldRequested:froxelFogActive,
               width,
               height,
               frameIndex,
@@ -6248,8 +6248,6 @@ export class Renderer {
                   ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
                   : (((environmentGeneration ?? world.physical?.queryGeneration ?? 0) + state.lightningEpoch * 0x10000) & 0x7fffffff) >>> 0,
               resetHistory: cameraCut || cameraChanged || lightningEdgeOrActive,
-              // Prepared transactions join this frame's submit and run their pre-finish work after GI.
-              trailingTransactions: this._frameCoordinator.hasPendingSceneTransactions,
               sunShadowEnabled:
                 environmentSource === "physical" &&
                 sun.solarEnabled &&
@@ -6748,7 +6746,7 @@ export class Renderer {
           readonly distSq: number;
           readonly convex: boolean;
         }> = [];
-        const disableCausticDemandCulling = captureSceneFieldCandidate() || !captureAmortizationOff("revert.transport-caustic-demand-truncate") || captureAmortizationOff("transport.disable-caustic-demand-culling");
+        const disableCausticDemandCulling = true;
         let preCulledCausticCasterCount = 0;
         const preCulledCausticCasterBoxes: Array<{
           readonly min: readonly [number, number, number];
@@ -6913,7 +6911,7 @@ export class Renderer {
               (0.5 * (z0 + z1) - camZ) ** 2;
             const matTrans = Number(mat.transmission_factor ?? 0);
             const eligibleSmoothCausticCaster =
-              captureSceneFieldCandidate()?matTrans>0:matTrans >= 0.95 && matThick > 1e-5 && matRough < 0.22;
+              (matTrans>0);
             const inCausticCone =
               inFrustum ||
               boxInSunCone(
@@ -7071,20 +7069,14 @@ export class Renderer {
           refractiveCasterBounds: foundRefractiveBounds
             ? { min: [rCastMinX, rCastMinY, rCastMinZ] as const, max: [rCastMaxX, rCastMaxY, rCastMaxZ] as const }
             : null,
-          refractiveCasters: captureSceneFieldCandidate()?secondaryMediumBounds.boxes.map((box,index)=>{
+          refractiveCasters: (secondaryMediumBounds.boxes.map((box,index)=>{
             // Same frozen source row/geometry tuple as exact secondary medium
             // boundary handling. One nominated physical first caster per job;
             // never merge unrelated identity envelopes into ownership.
             const source=secondaryMediumBounds.solidSources?.find(s=>s.boxIndex===index);
             return {min:box.min,max:box.max,singleConvex:false,sunUnoccluded:false,opaqueBlockers:opaqueShadowBoxes,
               sourceIdentity:source?[source.ordinal,source.material,source.product,source.generation] as const:undefined,causticCastsShadow:source?.castsShadow};
-          }).filter(c=>c.causticCastsShadow!==false):refractiveItems.map(({ min, max, convex }) => ({
-            min,
-            max,
-            singleConvex: convex,
-            sunUnoccluded: !disableCausticDemandCulling&&isCasterSunClear(min, max),
-            opaqueBlockers: opaqueShadowBoxes
-          })),
+          }).filter(c=>c.causticCastsShadow!==false)),
           preCulledCausticCasterCount,
           unsupportedWorldCausticCasterCount:Math.max(0,(secondaryMediumBounds.source?.solid??0)-secondaryMediumBounds.boxes.length),
           preCulledCausticCasterBoxes,
@@ -7469,7 +7461,7 @@ export class Renderer {
             hasPositivePunctual: false
           };
         }
-        const disableCausticDemandCulling = captureSceneFieldCandidate() || !captureAmortizationOff("revert.transport-caustic-demand-truncate") || captureAmortizationOff("transport.disable-caustic-demand-culling");
+        const disableCausticDemandCulling = true;
         const camX = camera.worldMatrix[12]!;
         const camY = camera.worldMatrix[13]!;
         const camZ = camera.worldMatrix[14]!;
@@ -7563,7 +7555,6 @@ export class Renderer {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
         gi: giFrame,
-        prevLit: state.prevLit,
         virtualTextures,
         ambientOcclusion: effectiveAmbientOcclusion,
         ambientOcclusionFarRadiusMeters: aoRadiusCoupling.farRadiusMeters,
@@ -8175,7 +8166,6 @@ export class Renderer {
           this._sssrDebug.releaseBindings();
         }
         if (giFrame === null && !reflectionEnabled && !requestedReflectionEnabled && !bootstrapShading) {
-          state.prevLit.release(command.gpuDone);
         }
         if (!effectiveBloomEnabled && !bootstrapShading) {
           this._bloom.release(command.gpuDone);

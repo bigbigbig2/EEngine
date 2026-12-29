@@ -1,6 +1,6 @@
-import { FSR3_ACCUMULATE_WGSL } from "../../.test-dist/render/passes/fsr3/Fsr3AccumulateShader.js";
+import { FSR3_ACCUMULATE_WGSL } from "./reference/fsr3/Fsr3AccumulateShader.mjs";
 import { TILE_CANDIDATE_WGSL } from "./fixtures/fsr3-accumulate-tile-candidate.mjs";
-import { packFsr3UpscalerConstants } from "../../.test-dist/render/passes/fsr3/Fsr3UpscalerConstants.js";
+import { packFsr3UpscalerConstants } from "./reference/fsr3/Fsr3UpscalerConstants.mjs";
 import { floatToHalf } from "../../.test-dist/loaders/float16.js";
 
 // Paired execution cost, not a scene benchmark or quality oracle. Both kernels

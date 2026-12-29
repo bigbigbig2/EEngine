@@ -15,7 +15,7 @@ import { giForwardPathWgsl } from "./gi_forward_incident.js";
  * radiance S and RGB transmittance T for the actual ordered segment. The
  * path consumer applies its own throughput once. No camera proxy for
  * arbitrary directions; missing directional field/escape stays unresolved. */
-export function secondaryMediumSegmentWgsl(rgb:boolean,directional:boolean,dielectric:boolean,primary:boolean,cameraPresentation=false,compactHits=false,selected=false,deltaProfile=0):string{const delta=!primary&&(deltaProfile&GI_DELTA_SOURCE_ENABLED)!==0;const apply=delta?"fgi_apply_delta_segment(index,origin,ray,hit,":"fgi_apply_segment(index,";return /* wgsl */`
+export function secondaryMediumSegmentWgsl(rgb:boolean,directional:boolean,dielectric:boolean,primary:boolean,cameraPresentation=false,compactHits=false,analyticOnly=false,deltaProfile=0):string{const delta=!primary&&(deltaProfile&GI_DELTA_SOURCE_ENABLED)!==0;const apply=delta?"fgi_apply_cached_delta_segment(index,lane,":"fgi_apply_segment(index,";return /* wgsl */`
 ${ATMOSPHERE_RUNTIME_WGSL}
 ${FOG_TYPES_AND_SAMPLING_WGSL}
 ${fogOffAxisQualifiedWgsl(rgb,directional)}
@@ -37,26 +37,30 @@ ${compactHits?giCompactFactArenaWgsl("hits"):""}
 @group(0) @binding(3) var<storage,read_write> paths:array<vec4u>;
 ${primary?"@group(0) @binding(4) var<storage,read> origins:array<vec4f>;":"@group(0) @binding(4) var<storage,read> path_map:array<u32>;"}
 @group(0) @binding(5) var<uniform> cfg:SecondaryFogFrame;
-${selected?`@group(0) @binding(6) var<storage,read> debt:array<u32>;
-@group(0) @binding(7) var<uniform> debtArgs:vec4u;`:""}
 @group(1) @binding(0) var<uniform> fog:FogParameters;
 @group(1) @binding(1) var<uniform> env:PhysicalEnvironmentParameters;
-@group(1) @binding(2) var scatter:texture_3d<f32>;
+${!analyticOnly?"@group(1) @binding(2) var scatter:texture_3d<f32>;":""}
 @group(1) @binding(3) var trans:texture_2d<f32>;
 @group(1) @binding(4) var irradiance:texture_2d<f32>;
 @group(1) @binding(5) var lut_sampler:sampler;
-${rgb?"@group(1) @binding(6) var extinction:texture_3d<f32>;":""}
-${directional?"@group(1) @binding(7) var<storage,read> fog_incident:array<u32>; @group(1) @binding(8) var sky_view:texture_2d<f32>;":""}
-@group(1) @binding(9) var<storage,read> sparse_volumes:array<FogLocalVolume>;
+${!analyticOnly&&rgb?"@group(1) @binding(6) var extinction:texture_3d<f32>;":""}
+${!analyticOnly&&directional?"@group(1) @binding(7) var<storage,read> fog_incident:array<u32>; @group(1) @binding(8) var sky_view:texture_2d<f32>;":""}
+${!analyticOnly?`@group(1) @binding(9) var<storage,read> sparse_volumes:array<FogLocalVolume>;
 @group(1) @binding(10) var<uniform> sparse_wind:GlobalWindParameters;
 @group(1) @binding(11) var sparse_gust:texture_2d<f32>;
-@group(1) @binding(12) var sparse_sampler:sampler;
+@group(1) @binding(12) var sparse_sampler:sampler;`:""}
 @group(1) @binding(13) var air_multi:texture_2d<f32>;
 ${cameraPresentation?`@group(1) @binding(14) var camera_fog_integrated:texture_3d<f32>;
 ${rgb?"@group(1) @binding(15) var camera_fog_trans:texture_3d<f32>;":""}
 @group(1) @binding(16) var camera_sky:texture_2d<f32>;
 @group(1) @binding(17) var camera_aerial:texture_3d<f32>;`:""}
-${delta?giForwardDeltaSourceWgsl(deltaProfile,dielectric):""}
+${delta?`// The preceding actual delta event owns the finite analytic emitter
+// contribution in the dead event-position row. No ordinary ray reads it.
+fn fgi_apply_cached_delta_segment(index:u32,lane:u32,s:vec3f,t:vec3f,tag:f32,primary:bool){
+ var source=vec4f(0,0,0,1);if fgi_throughput(index).w==2.0{source=fgi_event_position(lane);}
+ if source.w!=1.0||!fgi_rgb_valid(s+source.rgb){fgi_set_state_x(index,3u);return;}
+ fgi_apply_segment(index,s+source.rgb,t,tag,false);
+}`:""}
 fn secondary_clear()->FogQualifiedSegment{return FogQualifiedSegment(FogOpticalResult(vec3f(0.0),vec3f(1.0)),true);}
 fn secondary_unknown()->FogQualifiedSegment{return FogQualifiedSegment(FogOpticalResult(vec3f(0.0),vec3f(1.0)),false);}
 // Explicit authored camera segment only (Glass primary ray). World receivers
@@ -101,7 +105,7 @@ fn secondary_camera_presentation(origin:vec3f,point:vec3f)->FogQualifiedSegment{
  }
  return FogQualifiedSegment(FogOpticalResult(l,t),true);
 }`:""}
-fn secondary_joint_interval(origin:vec3f,point:vec3f)->FogQualifiedSegment{
+${!analyticOnly?`fn secondary_joint_interval(origin:vec3f,point:vec3f)->FogQualifiedSegment{
  let delta=point-origin;let dist=length(delta);if !(dist>1e-5){return secondary_clear();}
  let dir=delta/dist;
  if !fog_is_froxel_enabled(fog)||(!${directional}&&(fog.control_and_counts.x&FOG_FLAG_OFFAXIS_ISOTROPIC_BIT)==0u){return secondary_unknown();}
@@ -125,12 +129,13 @@ fn secondary_joint_interval(origin:vec3f,point:vec3f)->FogQualifiedSegment{
   s+=t*j*integ;t*=tr;
  }
  return FogQualifiedSegment(FogOpticalResult(s,t),true);
-}
+}`:""}
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
- ${selected?"if id.x>=debtArgs.w||id.x>=arrayLength(&debt){return;}let lane=debt[id.x];":"let lane=id.x;"}if lane>=args.w||lane>=arrayLength(&rays)||lane>=${compactHits?"gi_compact_hit_capacity()":"arrayLength(&hits)"}{return;}
+ let lane=id.x;if lane>=args.w||lane>=arrayLength(&rays)||lane>=${compactHits?"gi_compact_hit_capacity()":"arrayLength(&hits)"}{return;}
  let index=${primary?"lane":"path_map[lane]"};if index>=fgi_path_capacity(){return;}
  ${primary?"":"if fgi_state(index).x!=1u{return;}"}
  fgi_set_segment_tag(index,0.0);
+ ${analyticOnly?"if fog_is_froxel_enabled(fog)||!fog_sparse_analytic_profile(fog){return;}":""}
  ${primary?"fgi_set_sky_key(index,0.0);":""}
  ${primary?"if cfg.flags.x==0u{fgi_apply_segment(index,vec3f(0),vec3f(1),1.0,true);return;}":""}
  let ray=rays[lane];let hit=${compactHits?"gi_compact_hit_load(lane,gi_compact_hit_capacity(),ray)":"hits[lane]"};
@@ -154,7 +159,7 @@ fn secondary_joint_interval(origin:vec3f,point:vec3f)->FogQualifiedSegment{
    let point=ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x;
    let d=point-origin;if length(d)<=1e-5{result=secondary_clear();}
    else{
-     if env.aerial_disabled==0u{result=secondary_joint_interval(origin,point);}else{result=fog_evaluate_off_axis_qualified(origin,point,cfg.vp,fog,env,scatter,${rgb?"extinction,":""}trans,irradiance,${directional?"sky_view,":""}lut_sampler);}
+     ${analyticOnly?`if env.aerial_disabled!=0u{let dist=length(d);result=fog_evaluate_primary_finite_qualified(origin,d/dist,dist,fog,env,trans,irradiance,lut_sampler);}`:`if env.aerial_disabled==0u{result=secondary_joint_interval(origin,point);}else{result=fog_evaluate_off_axis_qualified(origin,point,cfg.vp,fog,env,scatter,${rgb?"extinction,":""}trans,irradiance,${directional?"sky_view,":""}lut_sampler);}`}
    }
  }
   }
@@ -198,10 +203,10 @@ fn secondary_joint_interval(origin:vec3f,point:vec3f)->FogQualifiedSegment{
      // longer admits mixture; the inverse probability is for this new leg,
      // never retrospectively for the previously accumulated RGB.
      let key=select(previousKey,0.0,previousKey==4.0);
-     let selection=fog_sparse_hero_step(key,key==0.0&&fog_is_enabled(fog)&&!fog_sparse_profile_gray(fog,&sparse_volumes),&seed);
+     let selection=fog_sparse_hero_step(key,key==0.0&&fog_is_enabled(fog)&&${analyticOnly?"!all(fog.primary_extinction_falloff.rgb==vec3f(fog.primary_extinction_falloff.r))":"!fog_sparse_profile_gray(fog,&sparse_volumes)"},&seed);
      if !selection.valid{return;}fgi_set_sky_key(index,selection.key);
      endpointScale=selection.scale;sourceScale=selection.scale;
-     event=fog_sparse_world_event_channel(origin,dir,distance,escape,fog,&sparse_volumes,sparse_wind,sparse_gust,sparse_sampler,&seed,selection.channel);
+     event=${analyticOnly?"fog_sparse_analytic_event_channel(origin,dir,distance,escape,fog,&seed,selection.channel)":"fog_sparse_world_event_channel(origin,dir,distance,escape,fog,&sparse_volumes,sparse_wind,sparse_gust,sparse_sampler,&seed,selection.channel)"};
      if event.kind==2u{return;}
    }
    if event.kind==0u&&escape{${apply}vec3f(0),endpointScale,2.0,${primary});return;}
@@ -222,17 +227,13 @@ fn secondary_joint_interval(origin:vec3f,point:vec3f)->FogQualifiedSegment{
 `;}
 
 
-export const SECONDARY_MEDIUM_DEBT_RESET_WGSL=/*wgsl*/`
-@group(0) @binding(0) var<storage,read_write> debtArgs:vec4u;
-@compute @workgroup_size(1) fn main(){debtArgs=vec4u(0,1,1,0);}
-`;
-
-/** Finite, physically qualified ordinary gas only. Same authored source
- * equation as the old analytic exact branch, not a new estimator. Each
- * unsupported current lane is retained once for the original heavy solver. */
-export function secondaryMediumAnalyticRouteWgsl(dielectric:boolean,primary:boolean,compactHits:boolean,deltaProfile=0):string{const delta=!primary&&(deltaProfile&GI_DELTA_SOURCE_ENABLED)!==0;const apply=delta?"fgi_apply_delta_segment(index,origin,ray,hit,":"fgi_apply_segment(index,";return /*wgsl*/`
+/** Only actual Dirac continuation has a finite analytic emitter edge. Reuse
+ * the current segment's dead event row until the one medium apply consumes it.
+ * The ordinary gas shader no longer contains any light loop or source BRDF. */
+export function secondaryMediumDeltaSourceWgsl(dielectric:boolean,compactHits:boolean,deltaProfile:number):string{return /*wgsl*/`
 ${ATMOSPHERE_RUNTIME_WGSL}
 ${FOG_TYPES_AND_SAMPLING_WGSL}
+${FOG_ANALYTIC_EXTINCTION_WGSL}
 ${GI_SCENE_RAY_WGSL}
 ${dielectric?GI_SECONDARY_MATERIAL_WGSL:""}
 ${giForwardPathWgsl(dielectric,true)}
@@ -243,49 +244,18 @@ struct SecondaryFogFrame{vp:mat4x4f,flags:vec4u}
 @group(0) @binding(2) var<storage,read> hits:array<${compactHits?"u32":"GiSceneHit"}>;
 ${compactHits?giCompactFactArenaWgsl("hits"):""}
 @group(0) @binding(3) var<storage,read_write> paths:array<vec4u>;
-${primary?"@group(0) @binding(4) var<storage,read> origins:array<vec4f>;":"@group(0) @binding(4) var<storage,read> path_map:array<u32>;"}
+@group(0) @binding(4) var<storage,read> path_map:array<u32>;
 @group(0) @binding(5) var<uniform> cfg:SecondaryFogFrame;
-@group(0) @binding(6) var<storage,read_write> debt:array<u32>;
-@group(0) @binding(7) var<storage,read_write> debtArgs:array<atomic<u32>>;
 @group(1) @binding(0) var<uniform> fog:FogParameters;
 @group(1) @binding(1) var<uniform> env:PhysicalEnvironmentParameters;
 @group(1) @binding(3) var trans:texture_2d<f32>;
-@group(1) @binding(4) var irradiance:texture_2d<f32>;
 @group(1) @binding(5) var lut_sampler:sampler;
-${delta?FOG_ANALYTIC_EXTINCTION_WGSL+giForwardDeltaSourceWgsl(deltaProfile,dielectric):""}
-fn owe(lane:u32){let at=atomicAdd(&debtArgs[3],1u);debt[at]=lane;atomicMax(&debtArgs[0],(at+32u)/32u);}
-fn finite_analytic(origin:vec3f,point:vec3f)->FogOpticalResult{
- let clear=FogOpticalResult(vec3f(0),vec3f(1));
- let delta=point-origin;let dist=length(delta);
- if !fog_is_enabled(fog)||!(dist>1e-4){return clear;}
- let direction=delta/dist;
- if all(fog.primary_scattering_g.rgb==vec3f(0)){
-   var path=fog_exponential_layer_integral(origin.y,direction.y,0.0,dist,fog.height_range_and_flags.x,fog.primary_extinction_falloff.w);
-   if fog.second_layer_and_noise.x>1e-6{path+=fog.second_layer_and_noise.x*fog_exponential_layer_integral(origin.y,direction.y,0.0,dist,fog.height_range_and_flags.z,fog.height_range_and_flags.w);}
-   let T=exp(-min(fog.primary_extinction_falloff.rgb*path,vec3f(60)));
-   return FogOpticalResult(fog_emissive_color(fog)*(vec3f(1)-T),T);
- }
- var world_fog=fog;world_fog.camera_forward_and_start.w=0.0;
- return fog_eval_analytic_height_raw(origin,direction,0.0,dist,1.0,vec3f(-1.0),world_fog,env,trans,irradiance,lut_sampler);
-}
+${giForwardDeltaSourceWgsl(deltaProfile,dielectric)}
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=args.w||lane>=arrayLength(&rays)||lane>=${compactHits?"gi_compact_hit_capacity()":"arrayLength(&hits)"}{return;}
- let index=${primary?"lane":"path_map[lane]"};if index>=fgi_path_capacity(){return;}
- ${primary?"":"if fgi_state(index).x!=1u{return;}"}
- ${primary?`if cfg.flags.x==0u{fgi_set_sky_key(index,0.0);fgi_set_segment_tag(index,0.0);fgi_apply_segment(index,vec3f(0),vec3f(1),1.0,true);if fgi_sky_source(index).z!=1.0{owe(lane);}return;}`:""}
- if cfg.flags.y==0u||env.aerial_disabled==0u||fog.control_and_counts.y!=0u||fog.second_layer_and_noise.y>1e-4||
-   fog_is_froxel_enabled(fog)||(fog.control_and_counts.x&(FOG_FLAG_LOCAL_LIGHTS_BIT|FOG_FLAG_SHADOWS_BIT|FOG_FLAG_CLOUDS_BSM_BIT))!=0u{owe(lane);return;}
- ${dielectric?`let h=fgi_medium_header(index);let eta=bitcast<f32>(h.w);if h.x!=0u||h.z!=1u||!(eta>0.0&&eta<=3.402823466e38){owe(lane);return;}`:""}
+ let lane=id.x;if lane>=args.w||lane>=arrayLength(&path_map)||lane>=arrayLength(&rays)||lane>=${compactHits?"gi_compact_hit_capacity()":"arrayLength(&hits)"}{return;}
+ let index=path_map[lane];if index>=fgi_path_capacity()||fgi_state(index).x!=1u||fgi_throughput(index).w!=2.0{return;}
  let ray=rays[lane];let hit=${compactHits?"gi_compact_hit_load(lane,gi_compact_hit_capacity(),ray)":"hits[lane]"};
- if hit.identity.x!=1u||!all(abs(ray.directionFar.xyz)<=vec3f(1.0001))||dot(ray.directionFar.xyz,ray.directionFar.xyz)<0.99{owe(lane);return;}
- ${primary?`if origins[lane].w!=1.0{owe(lane);return;}let origin=origins[lane].xyz;`:"let origin=fgi_position(index).xyz;"}
- let point=ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x;
- let dist=length(point-origin);if !(dist>=0.0&&dist<1e24){owe(lane);return;}
- let optical=finite_analytic(origin,point);
- if !fgi_rgb_valid(optical.inscattering)||!fgi_rgb_valid(optical.transmittance)||any(optical.transmittance>vec3f(1)){owe(lane);return;}
- ${primary?"fgi_set_sky_key(index,0.0);":""}
- fgi_set_segment_tag(index,0.0);
- ${apply}optical.inscattering,optical.transmittance,1.0,${primary});
- if fgi_sky_source(index).z!=1.0${delta?"&&fgi_state(index).x==1u":""}{owe(lane);}
+ let origin=fgi_position(index).xyz;
+ fgi_set_event_position(lane,fgi_delta_source_before_medium(index,origin,ray,hit));
 }
 `;}

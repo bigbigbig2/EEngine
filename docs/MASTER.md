@@ -14,7 +14,7 @@ verifies:
 
 **目标**：通用 WebGPU、现代实时 AAA 画质、极致有效吞吐；复杂真实场景的物理及动态品质接近独立原生参考。真实源码为事实，完整生产结果才是成果。
 
-**唯一施工入口**：[Transport × Execution/Temporal 联合生产迁移](core-reset/transport-replan-v2.md)。用户于 2026-12-28（UTC+08）认可本设计并要求治理准备。用户已明确“行，开工吧”，现进入 **SOURCE_MIGRATION（§19 奇异/正测度唯一归属、有限源真实介质；源码/L0，待授权闭环）**；原 `TRANSPORT` 正式状态仍 ACTIVE、未准出。
+**唯一施工入口**：[Transport × Execution/Temporal 联合生产迁移](core-reset/transport-replan-v2.md)。用户于 2026-12-28（UTC+08）认可本设计并要求治理准备。用户已明确“行，开工吧”，现进入 **SOURCE_MIGRATION（§20 减法架构；同一现役源场及紧凑Native owner；生产迁移/必要局部真机控制，未准出）**；原 `TRANSPORT` 正式状态仍 ACTIVE、未准出。
 
 | 正式产品 | 状态 | 独立准出边界 |
 |---|---|---|
@@ -23,6 +23,14 @@ verifies:
 | TRANSPORT | ACTIVE；T-C1..4、T-P1、T-X1..3 仍 UNCOVERED | 真实完整物理与生产净成本 |
 | EXECUTION_TEMPORAL | AWAITING_APPROVAL（形式依赖 T）；相交实现纳入同一联合候选 | 真实工作、资源、动态多信号、净成本；不得提前签发 |
 | INTEGRATION | AWAITING_APPROVAL（形式依赖 E） | 完整场景、真实质量/性能、设备范围与生命周期 |
+
+## 2026-12-29 08:53（UTC+08）减法架构阶段检查点
+
+- **仍为 SOURCE_MIGRATION / TRANSPORT ACTIVE，非整卡准出。** 最新真实1080p动态中庭普通诊断仍为254.272ms（8帧，GTX1650Ti，`quick-1798503299863.json`），严重RED；不是同质P，不得声称引擎目标达成。
+- 以用户授权的 `0e63b9eb9` 检查点为基准，大幅移除原生产重复职责、旧路径及未使用资源。保留真实几何、材质、可见性、复杂光学精确余项；历史参考不参与默认生产。
+- 当前可独立复核的源码成果：普通场以实际独立源实例、真实物理仿射、当前源代次和实际切片为依据，源局部表面区域替代世界环状双平面寻址，当前源生产/读取/预取/焦散共用该区域。源几何/生命周期局部更新；全局query lease变化时仅保留确实不变的源/材质支持，旧I只能作内部预测，旧D撤销并实际重评。
+- 真实GPU集中控制 `source-local-card-production-gpu-03.json` PASS：相交源独立、薄面/错源/旧代次拒绝、同源实际出生/屏幕及世界物理余项、旧I预测隔离、真实焦散核不变。原始构建源 SHA256 `1c5bfc8e23225535f5d9b8e1d6c9228caac6b9070a20ae2e9392758168079344`，在本次独立checkpoint中精确恢复并核对。原件均保存在 `.local/validation/core-reset-slim-preparation-2026-12-28/`。
+- 上一局部闭合界面单步完整A/B的真实物理一致性原件保留；新多界面local continuation候选未通过完整物理验收，明确不属于本checkpoint。仍须以完整新生产链做自然场真实质量/性能闭环，不能以局部C或净删行数代替T-P。
 
 ## 当前开工基线
 
@@ -55,6 +63,8 @@ verifies:
 - 正式合同不变，历史见 [联合施工历史原文](history/core-reset-2026-12-28/MASTER-joint-execution-evidence.md) 与 [施工裁决§9](core-reset/transport-replan-v2.md)。本页诊断不作产品准出。
 - 用户批准 [§10 Lumen-like 迁移](core-reset/transport-replan-v2.md)：唯一照明场 owner、Native optical 入口、宽频场终止普通 NEE/续跳，复杂/未知保留精确服务。
 - §14 294.57→345.81ms 失败；§15–19 首测 A291.53→B433.05ms（`quick-1798448624410.json`），Step1 A287.00→B385.42ms（`quick-1798451163288.json`）/ 0.67x A180.00→B249.85ms（`quick-1798451339022.json`），Step2 A287.72→B348.70ms（Shared 189.05，`quick-1798453278898.json`）/ 0.67x A180.41→B217.86ms（Shared 125.79，`quick-1798453452182.json`）。
-- 模块一后原生 A280.01→B324.37ms/首帧299.22ms（`quick-1798457847316.json`）、0.67x A175.36→B207.92ms/首帧191.87ms（`quick-1798457995633.json`）。
-- 模块二（`gi_edge_stabilize` uniform相数、24步后4×稳态砖块、`depth=0/1+`无偏残差/累积吞吐RR、1.5×对角与0.965拱柱照明场闭合及波深收敛）后：原生 A276.97→B306.39ms/首帧274.52ms（`quick-1798460139151.json`），0.67x A174.14→B197.08ms/首帧174.52ms（`quick-1798460300793.json`）。
-- 模块三（太阳阴影 VSM 省略风险掩码与多级悬挑采样、启动收据与显式读回解耦、`GiSourceExactFallback` 双域单批合并、焦散单 Pass 合并及 O(1) `CWBVH-8` 外部真空见证）后：原生首帧 A246.62→B222.82ms、动态中位 A261.60→B256.10ms/均值252.70ms（Shared 107.69/113.67，Sun 378 20.48→5.99ms，`quick-1798463252079.json`）；0.67x 首帧 A147.83→B143.01ms、动态中位 162.54ms（Shared 73.66/78.40，Sun 378 3.97/4.53ms，`quick-1798463456004.json`）。累计较首测降 210.23/176.95ms（原生首帧/动态）与 121.12/101.59ms（0.67x），正式 C/P 仍未签。
+- 模块一至三最后一次真实诊断原生动态中位256.10ms，正式 C/P 未签；完整原始摘要与收据见 [§20](core-reset/transport-replan-v2.md)。
+
+## 当前减法重构
+
+- [§20](core-reset/transport-replan-v2.md)：重构前本地提交 `0e63b9eb`；旧world/Reflection owner、PrevLit与重复屏幕/世界链已退役；真实同源场、Native与当前ray队列已接线；实际混合介质、单事件队列、真实局部/世界/Alpha的必要GPU控制已通过。当前继续迁移普通源求解和全域frontier，无新自然整帧、未签C/P；当前修改未提交。

@@ -158,12 +158,24 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs${height ? ", baseNorm
   // and packs independent clearcoat (coatFactor, sqrt(coatRoughness), normalized coatIor) into emission.w (0 B extra VRAM).
   let fractionalF90=mix(specWeight,1.0,metallic);
   let disabledBase=specWeight==0.0&&metallic==0.0&&clamp(${scalar("thinFilmWeight","0.0")},0.0,1.0)==0.0;
-  let specWord = pack4x8unorm(vec4f(sqrt(f0Base), select(max(1.0/255.0,sqrt(roughness)),0.0,disabledBase&&coat==0.0)));
+  let eon=clamp(${scalar("diffuseRoughness","0.0")},0.0,1.0);
+  let ao=clamp(${scalar("occlusion","1.0")},0.0,1.0);
+  let eonPayload=coat==0.0&&eon>0.0;
+  let ts=${vector("normalTS","vec3f(0.0,0.0,1.0)")};
+  let validTS=${scalar("normalTSValidity","1.0")}>0.5;
+  let rawLen=clamp(length(ts),0.1,1.0);
+  let variance=min(.18,select(0.0,.25*max(0.0,(1.0-rawLen)/rawLen-.001),validTS));
+  let eonRoughness=clamp(sqrt(sqrt(rb2*rb2+variance)),.002,1.0);
+  let specWord = pack4x8unorm(vec4f(sqrt(f0Base), select(max(1.0/255.0,sqrt(select(roughness,eonRoughness,eonPayload))),0.0,disabledBase&&coat==0.0)));
   let coatWord = select(
     0u,
     pack4x8unorm(vec4f(coat, sqrt(coatR), clamp((coatIor - 1.0) * (1.0 / 1.5), 0.0, 1.0), 0.0)),
     coat > 0.0
   ) | select(0u,0x40000000u,fractionalF90>0.0&&fractionalF90<1.0) | select(0u,0x20000000u,disabledBase&&coat==0.0) | select(0u,0x10000000u,disabledBase&&coat==0.0&&clamp(${scalar("diffuseRoughness","0.0")},0.0,1.0)==0.0);
+  // Private existing 48B Native birth value: coat-free EON uses two actual
+  // spare coat bytes (same quantization as the raster EON/AO product).
+  let eonBytes=pack4x8unorm(vec4f(0,eon,ao,0));
+  let sourceCoatWord=coatWord|select(0u,0x04000000u|eonBytes,eonPayload);
   let baseDiff = color * (1.0 - metallic);
   let coatEAvg = (coatIor - 1.0) / (4.08567 + 1.00071 * coatIor);
   let k0 = clamp(1.0 - (1.0 - coatEAvg) / (coatIor * coatIor), 0.0, 0.99);
@@ -177,7 +189,7 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs${height ? ", baseNorm
   let emission = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
   let normal = select(vec3f(0.0, 0.0, 1.0), ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")},
     ${scalar("normalTSValidity", "1.0")} > 0.5);
-  return GiHitMaterial(baseDiff * tirRatio * coatTrans, emission, normal, bitcast<f32>(specWord), bitcast<f32>(coatWord));
+  return GiHitMaterial(baseDiff * tirRatio * coatTrans, emission, normal, bitcast<f32>(specWord), bitcast<f32>(sourceCoatWord));
   `}
 }`}
 `;

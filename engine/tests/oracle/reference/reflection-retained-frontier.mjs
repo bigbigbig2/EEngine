@@ -1,17 +1,17 @@
 /** Actual same-command reflection frontier stored in the unused tail of the existing hit-work allocation. */
-export const REFL_RETAINED_HEADER_BYTES=64;
-export const REFL_RETAINED_FIXED_WORDS=32; // next ray12 + primary ray12 + true origin4 + original receipt4
-export function reflectionRetainedFrontierLayout(bufferBytes:number,chunkCount:number,pathBytes:number,alignment:number){
- const start=Math.ceil(chunkCount*16/alignment)*alignment, stride=pathBytes+REFL_RETAINED_FIXED_WORDS*4;
- return {offset:start,capacity:Math.max(0,Math.min(chunkCount,Math.floor((bufferBytes-start-REFL_RETAINED_HEADER_BYTES)/stride))),stride};
+export const REFL_RETAINED_HEADER_BYTES = 64;
+export const REFL_RETAINED_FIXED_WORDS = 32; // next ray12 + primary ray12 + true origin4 + original receipt4
+export function reflectionRetainedFrontierLayout(bufferBytes, chunkCount, pathBytes, alignment) {
+    const start = Math.ceil(chunkCount * 16 / alignment) * alignment, stride = pathBytes + REFL_RETAINED_FIXED_WORDS * 4;
+    return { offset: start, capacity: Math.max(0, Math.min(chunkCount, Math.floor((bufferBytes - start - REFL_RETAINED_HEADER_BYTES) / stride))), stride };
 }
 /** The common arena is SoA. Only persistent path state survives a query-leg
  * boundary: BasePath, actual medium stack and sky source. Medium event fields
  * are transient on the NEXT actual frontier and are recomputed there. */
-export function reflectionPersistentPathBytes(dielectric:boolean,medium:boolean,uniformStack=false):number {
- return 64+(dielectric?(uniformStack?32:144):0)+(medium?16:0);
+export function reflectionPersistentPathBytes(dielectric, medium, uniformStack = false) {
+    return 64 + (dielectric ? (uniformStack ? 32 : 144) : 0) + (medium ? 16 : 0);
 }
-const REFL_RETAINED_PATH_BANKS_WGSL=/* wgsl */ `
+const REFL_RETAINED_PATH_BANKS_WGSL = /* wgsl */ `
 fn retained_path_words()->u32{
  let flags=paths[1];return 16u+select(0u,select(36u,8u,(flags&1u)!=0u),(flags&2u)!=0u)+select(0u,4u,(flags&4u)!=0u);
 }
@@ -25,7 +25,7 @@ fn retained_path_word(i:u32,k:u32)->u32{
  return 4u+cap*persistent+i*4u+k-persistent;
 }
 `;
-export const REFL_RETAINED_CAPTURE_WGSL=/* wgsl */ `
+export const REFL_RETAINED_CAPTURE_WGSL = /* wgsl */ `
 @group(0) @binding(0) var<uniform> actual:vec4u;
 @group(0) @binding(1) var<storage,read> map:array<u32>;
 @group(0) @binding(2) var<storage,read> nextRays:array<u32>;
@@ -55,7 +55,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  atomicMax(&carry[4],(slot+64u)/64u);atomicMax(&carry[7],slot+1u);atomicMax(&carry[8],1u);
 }
 `;
-export const REFL_RETAINED_RESTORE_WGSL=/* wgsl */ `
+export const REFL_RETAINED_RESTORE_WGSL = /* wgsl */ `
 @group(0) @binding(0) var<storage,read_write> carry:array<atomic<u32>>;
 @group(0) @binding(1) var<storage,read_write> map:array<u32>;
 @group(0) @binding(2) var<storage,read_write> nextRays:array<u32>;

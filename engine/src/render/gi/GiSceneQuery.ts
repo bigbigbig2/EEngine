@@ -77,6 +77,7 @@ import {
   GI_TOP_INVERSE_LEAF_WGSL,
   GI_TOP_SPARSE_REFIT_WGSL
 } from "../../shaders/gi/gi_scene_query.js";
+import {giSelectedEventQueueBytes} from "../../shaders/gi/gi_scene_query.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiInlineShadowAlphaBatch } from "./GiInlineShadowAlphaBatch.js";
 import type { ActiveCoverageMaterials } from "../WorldSceneQuery.js";
@@ -2500,7 +2501,7 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     if(!resolveAttributes&&sourceHeightContext)throw new Error("Raw GI hit facts cannot publish resolved source-height attributes");
     const raySize = count * GI_SCENE_RAY_BYTES;
-    if(selectedIndices&&(!compactFacts||!indirectDispatch||allowPrefilledFacts||screenCandidates||selectedIndices.size<(count+4)*4))throw new Error("Invalid actual selected world event source");
+    if(selectedIndices&&(!compactFacts||!indirectDispatch||allowPrefilledFacts||screenCandidates||selectedIndices!==indirectDispatch||selectedIndices.size<giSelectedEventQueueBytes(count)))throw new Error("Invalid actual selected world event source");
     if(compactFacts&&(resolveAttributes||sourceHeightContext||fullHeaderDiagnostics||timestampWrites!==undefined||stageTimestamps!==undefined))throw new Error("Compact facts require actual non-diagnostic raw query");
     const hitSize=count*(compactFacts?GI_SCENE_HIT_FACT_BYTES:GI_SCENE_HIT_BYTES);
     const groups = Math.ceil(count / GI_CWBVH8_WORKGROUP);

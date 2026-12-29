@@ -1,3 +1,4 @@
+import {readFileSync} from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {GiSceneSurfaceDemand,giSceneSurfaceTaskRows,sameSceneSurfaceTasks,giDynamicSurfaceMembership} from "../../.test-dist/render/gi/GiSceneSurfaceDemand.js";
@@ -88,4 +89,14 @@ test("dynamic storage has an independent real owner budget and does not inflate 
  assert.equal(GiSceneSurfaceDemand.allocationBytes(),32768*148+128);
  assert.equal(GiSceneSurfaceDemand.dynamicAllocationBytes(),8192*244+128);
  assert.equal(GiSceneSurfaceDemand.dynamicAllocationBytes(1024),1024*244+128);
+});
+
+test("immutable static area publication is admitted once, actual dynamic attachments and full clear retain service",()=>{
+ const producer=readFileSync(new URL("../../src/render/gi/GiSceneSurfaceDemand.ts",import.meta.url),"utf8");
+ const cache=readFileSync(new URL("../../src/render/gi/GiSurfaceCache.ts",import.meta.url),"utf8");
+ assert.match(producer,/generatedKey===currentKey&&!rotate[\s\S]*?return \{\.\.\.publication,staticRevision:this.staticPublicationSerial\}/);
+ assert.match(producer,/this.generatedFrame=frameIndex;this.staticPublicationSerial\+\+/);
+ assert.match(cache,/if\(sceneDemand.staticRevision===undefined\|\|prior\?\.samples!==sceneDemand.samples\|\|prior.revision!==sceneDemand.staticRevision\)/);
+ assert.match(cache,/invalidateFull\(command: GPUCommandContext\): void \{\s*this.lastStaticSceneDemand=null/);
+ assert.match(cache,/if\(sceneDemand.dynamicSamples&&sceneDemand.dynamicArgs&&sceneDemand.dynamicCapacity\)/);
 });

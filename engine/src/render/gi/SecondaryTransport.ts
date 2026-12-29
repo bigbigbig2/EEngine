@@ -1,11 +1,9 @@
 import {GI_DELTA_SOURCE_ENABLED,GI_DELTA_SOURCE_GRID,GI_DELTA_SOURCE_CELESTIAL,GI_DELTA_SOURCE_CLEAR_SKY} from "../../shaders/gi/gi_forward_delta_source.js";
 import {GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES} from "../../shaders/gi/gi_field_diffuse_residual.js";
 import {GlassLocalInterface} from "../lighting/GlassLocalInterface.js";
-import type {GiWorldSdf} from "./GiWorldSdf.js";
-import type {GiBroadUncertainRiskResources} from "./GiBroadUncertainRisk.js";
-import {giSecondaryBroadTraceWgsl,GI_SECONDARY_BROAD_RESET_WGSL,GI_SECONDARY_BROAD_ARGS_WGSL,GI_SECONDARY_LOCAL_BROAD_RESET_WGSL,GI_SECONDARY_LOCAL_BROAD_ARGS_WGSL} from "../../shaders/gi/gi_secondary_broad_trace.js";
+import {GI_SECONDARY_LOCAL_BROAD_RESET_WGSL} from "../../shaders/gi/gi_secondary_broad_trace.js";
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
-import { captureAmortizationOff, captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import {GiSourceExactFallback,type GiSourceExactDomain,type GiSourceExactContext} from "./GiSourceExactFallback.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GpuVramGroupReservation, GpuVramSliceLease } from "../../gpu/GpuVramGovernor.js";
@@ -18,13 +16,12 @@ import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironment
 import type { FogFrame } from "../environment/FogView.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
 import { giMaterialsEncodeInterposed,giCompactMaterialPacketLayout,type GiCompactMaterialRouteScratch,type GiSceneMaterials } from "./GiSceneMaterials.js";
-import type { GiSurfaceCache,GiCurrentLightingFieldResources } from "./GiSurfaceCache.js";
-import type {CurrentVisibleLightingResources} from "../lighting/OpaqueDeferredLightingPass.js";
+import type { GiCurrentLightingFieldResources } from "./GiSurfaceCache.js";
 import { GiExactTrace } from "./GiExactTrace.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import { GiDynamicLocalShadow,giDynamicLocalProfile,giDynamicLocalProfileKey } from "./GiDynamicLocalShadow.js";
 import { GiLightGrid,type GiLightGridResources } from "./GiLightGrid.js";
-import { GI_SCENE_RAY_BYTES,GI_SCENE_HIT_BYTES,giCompactFactArenaLayout,giCompactFactArenaFooter } from "../../shaders/gi/gi_scene_query.js";
+import { GI_SCENE_RAY_BYTES,GI_SCENE_HIT_BYTES,giCompactFactArenaLayout,giCompactFactArenaFooter,giSelectedEventQueueBytes } from "../../shaders/gi/gi_scene_query.js";
 import { GI_SCENE_MATERIAL_BYTES,GI_SECONDARY_MATERIAL_BYTES,giCompactMaterialArenaLayout,giCompactMaterialArenaFooter } from "../../shaders/gi/gi_scene_material.js";
 import {encodeSecondaryExteriorVacuum} from "./SecondaryMediumExterior.js";
 import { SecondaryMediumSegment,SECONDARY_MEDIUM_OWNER_BYTES } from "./SecondaryMediumSegment.js";
@@ -41,11 +38,10 @@ import {
   computeCertifiedNestedVolumePairs,
   type CertifiedSolidNestInput
 } from "./SecondaryPackedSolidCertificate.js";
-import { giForwardPathBytes,giForwardPathArenaBytes,GI_FORWARD_MATERIAL_CLEAR_WGSL,giForwardShadeWgsl } from "../../shaders/gi/gi_forward_incident.js";
-import { GI_OPTICAL_SAMPLE_BYTES,GI_OPTICAL_SAMPLE_WAVE_BIT,GI_OPTICAL_CONNECTION_BYTES,GI_OPTICAL_CONNECTION_WAVE_BIT,GI_OPTICAL_ADAPTIVE_BYTES,GI_OPTICAL_ADAPTIVE_WAVE_BIT,GI_GLASS_HISTORY_RECORD_BYTES } from "../../shaders/gi/gi_optical_sample.js";
+import { giForwardPathBytes,giForwardPathArenaBytes,GI_FORWARD_MATERIAL_CLEAR_WGSL,giForwardShadeWgsl,giForwardCurrentFieldOwnerWgsl,GI_FORWARD_PRIMARY_RESIDUAL_RESET_WGSL } from "../../shaders/gi/gi_forward_incident.js";
+import { GI_OPTICAL_SAMPLE_BYTES,GI_OPTICAL_SAMPLE_WAVE_BIT,GI_GLASS_HISTORY_RECORD_BYTES } from "../../shaders/gi/gi_optical_sample.js";
 import { giForwardSecondaryDirectWgsl,giForwardSecondarySeedWgsl,GI_FORWARD_SECONDARY_TAIL_WGSL,giSecondaryMediumInitWgsl } from "../../shaders/gi/gi_forward_secondary.js";
-import {giForwardPhysicalChartWgsl} from "../../shaders/gi/gi_forward_physical_chart.js";
-import { canPartitionSecondaryEvents,giSecondaryEventPartitionWgsl,GI_SECONDARY_EVENT_RESET_WGSL,GI_SECONDARY_EVENT_TAIL_WGSL,GI_SECONDARY_EVENT_ARGS_BYTES,GI_SECONDARY_EVENT_LANE_BYTES,GI_SECONDARY_EVENT_ACTIVE_RESET_WGSL,GI_SECONDARY_EVENT_GATE_COUNT,secondaryEventGateBytes,secondaryEventScratchBytes,giSecondaryEventResetWgsl,giSecondaryEventTailWgsl,type SecondaryEventClass } from "../../shaders/gi/gi_secondary_events.js";
+import { canPartitionSecondaryEvents,giSecondaryEventPartitionWgsl,GI_SECONDARY_EVENT_RESET_WGSL,GI_SECONDARY_EVENT_TAIL_WGSL,GI_SECONDARY_EVENT_ARGS_BYTES,GI_SECONDARY_EVENT_LANE_BYTES,GI_SECONDARY_EVENT_ACTIVE_RESET_WGSL,GI_SECONDARY_EVENT_GATE_COUNT,secondaryEventGateBytes,secondaryEventScratchBytes,giSecondaryEventResetWgsl,giSecondaryEventTailWgsl,giSecondarySolidScatterPartitionWgsl,type SecondaryEventClass } from "../../shaders/gi/gi_secondary_events.js";
 import {
   SECONDARY_SAMPLE_QUALIFICATION,
   SECONDARY_TASK_STATE,
@@ -111,25 +107,17 @@ export type SecondaryEnvironmentSource="physical"|"authored"|"none";
 export function secondaryDirectEnvironmentDemand(source:SecondaryEnvironmentSource,solarEnabled:boolean,irradiance:ArrayLike<number>):boolean{
  return source==="physical"||(source==="authored"&&solarEnabled&&[irradiance[0],irradiance[1],irradiance[2]].some(x=>Number.isFinite(x)&&x!>0));
 }
-export interface SecondaryVisibleLightingInput {
-  readonly lighting:CurrentVisibleLightingResources;
-  readonly visibilityKey:GPUTexture;
-  readonly depth:GPUTexture;
-  readonly gbufRt2:GPUTexture;
-  readonly viewProjection:ArrayLike<number>;
-  readonly inverseViewProjection:ArrayLike<number>;
-  readonly sourceFrameIndex:number;
-}
 export interface SecondaryTransportInput {
  readonly domain?:SecondaryTransportDomain;
  readonly mediumBounds?:SecondaryMediumBounds; readonly primaryVacuumQualified?:boolean; readonly primaryMedium?:GPUBuffer;
   readonly primaryRays:GPUBuffer;
   readonly primaryHits:GPUBuffer;
   readonly primaryExactMaterials:GPUBuffer;
-  readonly allowProvisionalIncident?:boolean;
+  /** Canonical raw primary facts are already paid; this owner runs their one Native packet after actual media. */
+  readonly primaryMaterialDeferred?:boolean;
   readonly primaryLegacyStatus:{readonly buffer:GPUBuffer;readonly offset?:number;readonly size?:number};
   /** True physical pre-offset source position; w=1 qualified. */
-  readonly primaryOrigins?:GPUBuffer;
+  readonly primaryOrigins:GPUBuffer;
   /** Canonical groups32/count then groups64/count, same command actual demand. */
   readonly primaryArgs:GPUBuffer;
   readonly count:number;
@@ -142,16 +130,10 @@ export interface SecondaryTransportInput {
   readonly authoredEnvironment:GPUTextureView|null;
   readonly environmentSource?:SecondaryEnvironmentSource;
   readonly directEnvironment?:boolean;
-  readonly cache:GiSurfaceCache["lookupResources"]|null;
   /** Current scene-owned low-frequency radiance product. Independent reference does not bind it. */
   readonly lightingField?:GiCurrentLightingFieldResources|null;
-  readonly visibleLighting?:SecondaryVisibleLightingInput|null;
-  readonly broadWorld?:GiWorldSdf|null;
-  readonly broadUncertainRisk?:GiBroadUncertainRiskResources;
-  readonly allSceneBounds?:GiBroadUncertainRiskResources;
   /** Same-command incoming directional publication, independent of legacy SDF cache. */
-  readonly physicalChartCache?:GiSurfaceCache["lookupResources"]|null;
-  readonly physicalChartConsumer?:"reflection"|"glass";
+  readonly consumerDomain?:"reflection"|"glass";
   readonly visibilityEnabled:boolean;
   readonly feedback?:GPUBuffer;
   readonly frameIndex:number;
@@ -164,24 +146,25 @@ export interface SecondaryTransportInput {
   /** Optional admitted current-command optical signal banks; the ordinary
    * radiance product remains first, and missing guides never block physics. */
   readonly requestOpticalSamples?:boolean;
-  readonly requestOpticalConnection?:boolean;
-  readonly requestOpticalAdaptiveGuide?:boolean;
   /** Current service envelope; surviving actual paths remain pending. */
   readonly serviceWaves?:number;
+  readonly worldDiffuseRecurrence?:boolean;
   /** Private frozen A/B: false retains real old admitted-capacity clears. */
   readonly gateActualCountClear?:boolean;
   /** Capture-only census immediately after each actual seed, before borrowed scratch reuse. */
-  readonly diagnosticCensus?:(command:GPUCommandContext,resources:{depth:number;count:number;pathWords:number;pathArenaVersion:2;compactFacts:boolean;compactMaterials:boolean;uniformStack:boolean;dielectric:boolean;medium:boolean;directDemand:boolean;args:GPUBuffer;hits:GPUBuffer;legacy:GPUBuffer;exact:GPUBuffer;local:GPUBuffer;paths:GPUBuffer;outgoing:GPUBuffer;map:GPUBuffer|null;nextArgs:GPUBuffer;rays:GPUBuffer;origins:GPUBuffer;bounds:GPUBuffer|null;localRequests:GPUBuffer|null;localArgs:GPUBuffer|null;broadRoute?:GPUBuffer})=>void;
+  readonly diagnosticCensus?:(command:GPUCommandContext,resources:{depth:number;count:number;pathWords:number;pathArenaVersion:3;compactFacts:boolean;compactMaterials:boolean;uniformStack:boolean;mixedStack:boolean;dielectric:boolean;medium:boolean;directDemand:boolean;args:GPUBuffer;hits:GPUBuffer;legacy:GPUBuffer;exact:GPUBuffer;local:GPUBuffer;paths:GPUBuffer;outgoing:GPUBuffer;map:GPUBuffer|null;nextArgs:GPUBuffer;rays:GPUBuffer;origins:GPUBuffer;bounds:GPUBuffer|null;localRequests:GPUBuffer|null;localArgs:GPUBuffer|null;broadRoute?:GPUBuffer})=>void;
+  /** Capture selected local facts before the ordinary field reuses its arena. */
+  readonly diagnosticLocalRoute?:(command:GPUCommandContext,resources:{depth:number;actual:GPUBuffer;world:GPUBuffer;material:GPUBuffer;hits:GPUBuffer;exact:GPUBuffer;rays:GPUBuffer;paths:GPUBuffer;map:GPUBuffer;count:number})=>void;
   readonly diagnosticFirst?:(command:GPUCommandContext,resources:{paths:GPUBuffer;primaryRays:GPUBuffer;secondaryRays:GPUBuffer;secondaryArgs:GPUBuffer})=>void;
 }
 /** Current physical profile inputs, not a guessed prior-frame specialization. */
 export type SecondaryTransportProfileInput=Pick<SecondaryTransportInput,
- "worldQuery"|"query"|"materials"|"lights"|"lightGrid"|"physical"|"environmentSource"|"directEnvironment"|"cache"|"lightingField"|"visibleLighting"|"broadWorld"|"broadUncertainRisk"|"allSceneBounds"|"referenceCamera"|"fog"|"mediumEnabled"|"requestOpticalConnection"|"allowProvisionalIncident"|"physicalChartCache">;
+ "worldQuery"|"query"|"materials"|"lights"|"lightGrid"|"physical"|"environmentSource"|"directEnvironment"|"lightingField"|"referenceCamera"|"fog"|"mediumEnabled">;
 export interface SecondaryTransportProfileReadiness {
  readonly ready:boolean;readonly promise:Promise<unknown>;readonly failure:unknown;
 }
 export interface SecondaryTransportScratch {
-  readonly capacity:number;readonly recordBytes:number;readonly dielectric:boolean;readonly medium:boolean;readonly sourceHeight:boolean;readonly zeroAlphaOnly:boolean;readonly uniformStack:boolean;readonly stackTableCapacity:number;readonly compactFacts:boolean;readonly compactMaterials:boolean;readonly extensionCounter:GPUBuffer;readonly cachedIndirect:GPUBuffer;readonly screenCandidates:GPUBuffer;readonly zeroMedium:GPUBuffer;
+  readonly capacity:number;readonly recordBytes:number;readonly dielectric:boolean;readonly medium:boolean;readonly sourceHeight:boolean;readonly zeroAlphaOnly:boolean;readonly uniformStack:boolean;readonly mixedStack:boolean;readonly stackTableCapacity:number;readonly compactFacts:boolean;readonly compactMaterials:boolean;readonly extensionCounter:GPUBuffer;readonly screenCandidates:GPUBuffer;readonly zeroMedium:GPUBuffer;
   readonly exact:GiExactTrace;
   readonly hits:GPUBuffer;
   readonly legacy:GPUBuffer;
@@ -196,12 +179,10 @@ export interface SecondaryTransportScratch {
   readonly primaryOrigins:GPUBuffer;
   readonly events:SecondaryEventScratch|null;
 }
-interface SecondaryEventScratch {readonly lanes:GPUBuffer;readonly ordinaryArgs:GPUBuffer;readonly complexArgs:GPUBuffer;readonly localDummy:GPUBuffer;readonly gates:GPUBuffer;readonly gateStride:number;readonly terminal:Readonly<{lanes:GPUBuffer;ordinaryArgs:GPUBuffer;complexArgs:GPUBuffer}>|null;}
+interface SecondaryEventScratch {readonly lanes:GPUBuffer;readonly ordinaryArgs:GPUBuffer;readonly complexArgs:GPUBuffer;readonly localDummy:GPUBuffer;readonly gates:GPUBuffer;readonly gateStride:number;readonly terminal:Readonly<{lanes:GPUBuffer;ordinaryArgs:GPUBuffer;complexArgs:GPUBuffer;optical:Readonly<{solidArgs:GPUBuffer;residualArgs:GPUBuffer}>|null}>|null;}
 export interface SecondaryTransportEncoding {
   readonly outgoing:GPUBuffer|null;
   readonly opticalSamples?:boolean;
-  readonly opticalConnection?:boolean;
-  readonly opticalAdaptiveGuide?:boolean;
   readonly paths:GPUBuffer|null;
   readonly encoded:boolean;
   readonly reason:string|null;
@@ -222,37 +203,20 @@ function compile<T>(promise:Promise<T>):Task<T>{const task:Task<T>={ready:null,f
 function pipe(device:GPUDevice,label:string,code:string,layout:GPUPipelineLayout|"auto"="auto"){
  return PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({label,layout,compute:{module:device.createShaderModule({label,code}),entryPoint:"main"}}),label);
 }
-type BroadSecondaryPipelines={trace:GPUComputePipeline;reset:GPUComputePipeline;args:GPUComputePipeline};
-const broadSecondaryProfiles=new WeakMap<GPUDevice,Map<string,Task<BroadSecondaryPipelines>>>();
-const broadSecondaryControls=new WeakMap<GPUDevice,Map<boolean,Promise<{reset:GPUComputePipeline;args:GPUComputePipeline}>>>();
-function broadControls(device:GPUDevice,local:boolean){
- let map=broadSecondaryControls.get(device);if(!map){map=new Map();broadSecondaryControls.set(device,map);}
- let task=map.get(local);
- if(!task){
-   task=Promise.all([pipe(device,"Secondary broad current reset",local?GI_SECONDARY_LOCAL_BROAD_RESET_WGSL:GI_SECONDARY_BROAD_RESET_WGSL),
-     pipe(device,"Secondary broad actual selected fallback",local?GI_SECONDARY_LOCAL_BROAD_ARGS_WGSL:GI_SECONDARY_BROAD_ARGS_WGSL)]).then(([reset,args])=>({reset,args}));
-   map.set(local,task);void task.catch(()=>{if(map!.get(local)===task)map!.delete(local);});
- }
+type LocalSecondaryPipelines={reset:GPUComputePipeline;activeReset:GPUComputePipeline;tail:GPUComputePipeline};
+const localSecondaryProfiles=new WeakMap<GPUDevice,Task<LocalSecondaryPipelines>>();
+function localSecondaryProfile(device:GPUDevice){
+ let task=localSecondaryProfiles.get(device);
+ if(!task){task=compile(Promise.all([pipe(device,"Secondary local exact diagnostic reset",GI_SECONDARY_LOCAL_BROAD_RESET_WGSL),pipe(device,"Secondary initial actual frontier with local queue",giSecondaryEventResetWgsl(true,true,true,true)),pipe(device,"Secondary actual tail with local queue",giSecondaryEventTailWgsl(true,true,true))]).then(([reset,activeReset,tail])=>({reset,activeReset,tail})));localSecondaryProfiles.set(device,task);const t=task;void task.promise.catch(()=>{if(localSecondaryProfiles.get(device)===t)localSecondaryProfiles.delete(device);});}
  return task;
 }
-function broadSecondaryProfile(device:GPUDevice,dielectric:boolean,mode:"none"|"air"|"fog"|"gas",local=false,broad=true){
- let map=broadSecondaryProfiles.get(device);if(!map){map=new Map();broadSecondaryProfiles.set(device,map);}
- const key=String(dielectric)+"/"+mode+"/"+Number(local)+"/"+Number(broad);
- let task=map.get(key);if(!task){
-   task=compile(Promise.all([pipe(device,"Secondary broad current scene "+key,giSecondaryBroadTraceWgsl(dielectric,mode,local,broad)),
-     broadControls(device,local)]).then(([trace,controls])=>({trace,...controls})));
-   map.set(key,task);void task.promise.catch(()=>{if(map!.get(key)===task)map!.delete(key);});
- }
- return task;
-}
-function shadeLayout(device:GPUDevice,physical:boolean,cache:boolean,grid:boolean,continued:boolean,cacheBank=true,terminalFrontier=false,lightingField=false,visibleLighting=false):GPUPipelineLayout{
+function shadeLayout(device:GPUDevice,physical:boolean,grid:boolean,continued:boolean,terminalFrontier=false,lightingField=false,sourceRayDemand=false,primaryFrontier=false,fieldOwner=false):GPUPipelineLayout{
  const visibility=GPUShaderStage.COMPUTE;
  const u=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"uniform"}});
  const s=(binding:number,readOnly=false):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:readOnly?"read-only-storage":"storage"}});
  const tex=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility,texture:{sampleType:"float",viewDimension:"2d"}});
- const g0=[u(0),s(1,true),s(2,true),...(cacheBank||lightingField?[s(3)]:[]),u(4),s(5),s(6),s(7,true),continued?u(8):s(8,true),...(continued?[s(9,true)]:[]),...(terminalFrontier?[s(10),s(11)]:[])];
- const sample=(binding:number,sampleType:GPUTextureSampleType):GPUBindGroupLayoutEntry=>({binding,visibility,texture:{sampleType,viewDimension:"2d"}});
- const g1=lightingField?[s(0,true),...(visibleLighting?[u(1),sample(2,"uint"),sample(3,"uint"),sample(4,"uint"),sample(5,"depth"),sample(6,"uint"),s(7,true)]:[])]:cache?[s(0),s(1),s(2),s(3),s(4),s(5),u(6),s(7)]:[];
+ const g0=fieldOwner?[u(0),s(1,true),s(2,true),s(3),u(4),s(5),s(6),s(7,true),s(8,true),...(!continued?[s(9),s(10)]:[])]:[u(0),s(1,true),s(2,true),...(lightingField?[s(3)]:[]),u(4),s(5),s(6),s(7,true),continued?u(8):s(8,true),...(continued||primaryFrontier?[s(9,true)]:[]),...(terminalFrontier?[s(10),s(11)]:[])];
+ const g1=lightingField?[s(0,true),...(sourceRayDemand?[s(1),s(2,true)]:[])]:[];
  const g2:GPUBindGroupLayoutEntry[]=physical?[tex(2),u(3),tex(4),tex(5),{binding:7,visibility,sampler:{type:"filtering"}}]:[tex(2)];
  return device.createPipelineLayout({bindGroupLayouts:[g0,g1,g2,...(grid?[[u(0),s(1,true),s(2,true)]]:[])].map(entries=>device.createBindGroupLayout({entries}))});
 }
@@ -267,97 +231,88 @@ fn main() {
 }
 `;
 
-type PhysicalChartPipelines={evaluate:GPUComputePipeline;firstSeed:GPUComputePipeline;continuedSeed:GPUComputePipeline};
-const physicalChartPipelines=new WeakMap<GPUDevice,Map<string,Task<PhysicalChartPipelines>>>();
-function preparePhysicalChart(device:GPUDevice,dielectric:boolean,medium:boolean):Task<PhysicalChartPipelines>{
- let map=physicalChartPipelines.get(device);if(!map){map=new Map();physicalChartPipelines.set(device,map);}
- const key=`${dielectric}/${medium}`;let task=map.get(key);if(!task){
-   const visibility=GPUShaderStage.COMPUTE;
-   const u=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"uniform"}});
-   const st=(binding:number,readOnly=false):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:readOnly?"read-only-storage":"storage"}});
-   const layout=device.createPipelineLayout({bindGroupLayouts:[
-     device.createBindGroupLayout({entries:[u(0),u(1),st(2,true),st(3,true),st(4,true),st(5,true),st(6,true),st(7)]}),
-     device.createBindGroupLayout({entries:[st(0),st(1),st(2),st(3),st(4),st(5),u(6),st(7)]})
-   ]});
-   task=compile(Promise.all([
-     pipe(device,"Secondary current complete directional chart response",giForwardPhysicalChartWgsl(dielectric,medium),layout),
-     pipe(device,"Secondary current chart initial physical lobe response",giForwardSecondarySeedWgsl(false,true,false,dielectric,medium,false,"ordinary",true,true,false,false,true)),
-     pipe(device,"Secondary current chart continuing physical lobe response",giForwardSecondarySeedWgsl(true,true,false,dielectric,medium,false,"ordinary",true,true,false,false,true))
-   ]).then(([evaluate,firstSeed,continuedSeed])=>({evaluate,firstSeed,continuedSeed})));map.set(key,task);
- }return task;
-}
-/** Internal shared production admission, used by isolated real-device controls too.
- * Optional compilation is not a gate for required exact paths. */
-export function resolveCurrentPhysicalChartProfile(device:GPUDevice,input:Pick<SecondaryTransportProfileInput,"physicalChartCache"|"allowProvisionalIncident">,compact:boolean,dielectric:boolean,medium:boolean){
- const current=captureAmortizationOff("candidate.transport-physical-chart")&&input.physicalChartCache?.physicalChartEnabled===true&&device.limits.maxStorageBuffersPerShaderStage>=16&&!captureAmortizationOff("revert.transport-chart-reconstruction")?input.physicalChartCache:null;
- const chartTask=current?preparePhysicalChart(device,dielectric,medium):null;
- return {chartCache:compact&&input.allowProvisionalIncident===true?current:null,chartTask};
-}
 type EventPipelines={terminal:GPUComputePipeline;direct:GPUComputePipeline;continuedDirect:GPUComputePipeline;seed:GPUComputePipeline;continuedSeed:GPUComputePipeline};
 type PartitionPipelines={terminalFrontier:boolean;reset:GPUComputePipeline;activeReset:GPUComputePipeline;tail:GPUComputePipeline;primary:GPUComputePipeline;continued:GPUComputePipeline;activePrimary:GPUComputePipeline;activeContinued:GPUComputePipeline;ordinary:EventPipelines};
-type Pipelines=EventPipelines&{first:GPUComputePipeline;tail:GPUComputePipeline;clear:GPUComputePipeline;extensionReset:GPUComputePipeline;resetArgs:GPUComputePipeline;init:GPUComputePipeline|null;events:PartitionPipelines|null};
+type OpticalPipelines=Omit<EventPipelines,"terminal">&{split:GPUComputePipeline};
+type FieldPipelines={reset:GPUComputePipeline;primary:GPUComputePipeline;continued:GPUComputePipeline};
+type Pipelines=EventPipelines&{optical:OpticalPipelines|null;field:FieldPipelines|null;first:GPUComputePipeline;tail:GPUComputePipeline;clear:GPUComputePipeline;extensionReset:GPUComputePipeline;resetArgs:GPUComputePipeline;init:GPUComputePipeline|null;events:PartitionPipelines|null};
 const cachePipelines=new WeakMap<GPUDevice,Map<string,Task<Pipelines>>>();
 // A complete physical profile is not a stage specialization. Many actual
 // consumers differ only in cache/grid readiness or clouds, while using exactly
 // the same WGSL and binding layout for compact directions, visibility, and reset.
 // Share pending/completed identical immutable PSOs by their actual dependencies.
 const stagePipelines=new WeakMap<GPUDevice,Map<string,Promise<GPUComputePipeline>>>();
-export function secondaryTransportStageKeys(physical:boolean,cache:boolean,grid:boolean,clouds:boolean,extended:boolean,dielectric:boolean,medium:boolean,connection=false,partitioned=false,compactHits=false,compactMaterials=false,lightingField=false,visibleLighting=false){
+export function secondaryTransportStageKeys(physical:boolean,grid:boolean,clouds:boolean,extended:boolean,dielectric:boolean,medium:boolean,retiredConnection=false,partitioned=false,compactHits=false,compactMaterials=false,lightingField=false,sourceRayDemand=false){
+ if(retiredConnection)throw new Error("Historical reciprocal optical candidate retired");
  const key=(kind:string,...parts:boolean[])=>[kind,...parts,compactHits,compactMaterials].join("/");
- const event=partitioned?"/complex-event":"";const field=lightingField?"/scene-lighting"+(visibleLighting?"/visible":""):"";
+ const event=partitioned?"/complex-event":"";const field=lightingField?"/scene-lighting":"";const demand=sourceRayDemand?"/source-ray-demand":"";
  return {
-  first:key("first",physical,cache,grid,dielectric,medium)+(connection?"/connection":"")+field,
-  terminal:key("terminal",physical,cache,grid,dielectric,medium)+(connection?"/connection":"")+event+field,
+  first:key("first",physical,grid,dielectric,medium)+field+demand,
+  terminal:key("terminal",physical,grid,dielectric,medium)+event+field+demand,
   direct:key("direct",physical,clouds,extended,dielectric,medium)+event,
   continuedDirect:key("continuedDirect",physical,clouds,extended,dielectric,medium)+event,
-  seed:key("seed",extended,dielectric,medium,cache)+(connection?"/connection":"")+event+field,
-  continuedSeed:key("continuedSeed",extended,dielectric,medium,cache)+event+field,
+  seed:key("seed",extended,dielectric,medium)+event+field,
+  continuedSeed:key("continuedSeed",extended,dielectric,medium)+event+field,
   tail:"tail",clear:"clear",resetArgs:"resetArgs",init:dielectric?key("init",medium):null
  };
 }
-function prepare(device:GPUDevice,physical:boolean,cache:boolean,grid:boolean,clouds:boolean,extended:boolean,dielectric:boolean,medium:boolean,connection=false,compactHits=false,compactMaterials=false,lightingField=false,visibleLighting=false){
+function prepare(device:GPUDevice,physical:boolean,grid:boolean,clouds:boolean,extended:boolean,dielectric:boolean,medium:boolean,compactHits=false,compactMaterials=false,lightingField=false,sourceRayDemand=false){
  let map=cachePipelines.get(device);if(!map){map=new Map();cachePipelines.set(device,map);}
- const partitioned=!connection&&canPartitionSecondaryEvents(device.limits.maxStorageBuffersPerShaderStage,extended,dielectric,medium);
- const terminalFrontier=partitioned&&(medium||lightingField)&&compactHits&&compactMaterials&&!cache;
+ const partitioned=canPartitionSecondaryEvents(device.limits.maxStorageBuffersPerShaderStage,extended,dielectric,medium,lightingField&&compactHits&&compactMaterials);
+ const terminalFrontier=partitioned&&(dielectric||medium||lightingField)&&compactHits&&compactMaterials;
+ const fieldFrontEnd=terminalFrontier&&lightingField;
+ const optical=terminalFrontier&&dielectric;
  const event:SecondaryEventClass=partitioned?"complex":"all";
- const key=[physical,cache,grid,clouds,extended,dielectric,medium,compactHits,compactMaterials,lightingField,visibleLighting].join("/")+(connection?"/connection":"")+(partitioned?"/typed":"");let task=map.get(key);
+ const key=[physical,grid,clouds,extended,dielectric,medium,compactHits,compactMaterials,lightingField,sourceRayDemand].join("/")+(partitioned?"/typed":"");let task=map.get(key);
  if(!task){
    let stages=stagePipelines.get(device);if(!stages){stages=new Map();stagePipelines.set(device,stages);}
-   const stageMap=stages,keys=secondaryTransportStageKeys(physical,cache,grid,clouds,extended,dielectric,medium,connection,partitioned,compactHits,compactMaterials,lightingField,visibleLighting);
+   const stageMap=stages,keys=secondaryTransportStageKeys(physical,grid,clouds,extended,dielectric,medium,false,partitioned,compactHits,compactMaterials,lightingField,sourceRayDemand);
    const obtain=(id:string,create:()=>Promise<GPUComputePipeline>)=>{
      let pending=stageMap.get(id);
      if(!pending){pending=create();stageMap.set(id,pending);
        const owned=pending;void owned.catch(()=>{if(stageMap.get(id)===owned)stageMap.delete(id);});}
      return pending;
    };
+   const fieldTask:Promise<FieldPipelines|null>=fieldFrontEnd?Promise.all([
+     obtain("current-field-residual-reset",()=>pipe(device,"Current field exact residual args reset",GI_FORWARD_PRIMARY_RESIDUAL_RESET_WGSL)),
+     obtain(`current-field-primary/${physical}/${dielectric}/${medium}/${sourceRayDemand}`,()=>pipe(device,"Current ordinary field primary endpoint",giForwardCurrentFieldOwnerWgsl(physical,dielectric,medium,true,sourceRayDemand),shadeLayout(device,physical,false,false,false,true,sourceRayDemand,false,true))),
+     obtain(`current-field-continued/${physical}/${dielectric}/${medium}/${sourceRayDemand}`,()=>pipe(device,"Current ordinary field continuing endpoint",giForwardCurrentFieldOwnerWgsl(physical,dielectric,medium,false,sourceRayDemand),shadeLayout(device,physical,false,true,false,true,sourceRayDemand,false,true)))
+   ]).then(([reset,primary,continued])=>({reset,primary,continued})):Promise.resolve(null);
+   const opticalTask:Promise<OpticalPipelines|null>=optical?Promise.all([
+     obtain(`solid-split/${medium}`,()=>pipe(device,"Current solid interface actual residual partition",giSecondarySolidScatterPartitionWgsl(medium))),
+     obtain(`solid-direct/${physical}/${clouds}/${medium}`,()=>pipe(device,"Current solid interface initial direct",giForwardSecondaryDirectWgsl(physical,clouds,false,true,false,true,medium,"solid",true,true))),
+     obtain(`solid-cont-direct/${physical}/${clouds}/${medium}`,()=>pipe(device,"Current solid interface continuing direct",giForwardSecondaryDirectWgsl(physical,clouds,true,true,false,true,medium,"solid",true,true))),
+     obtain(`solid-seed/${medium}`,()=>pipe(device,"Current solid interface initial Fresnel Beer",giForwardSecondarySeedWgsl(false,true,false,true,medium,false,"solid",true,true,false))),
+     obtain(`solid-cont-seed/${medium}`,()=>pipe(device,"Current solid interface continuing Fresnel Beer",giForwardSecondarySeedWgsl(true,true,false,true,medium,false,"solid",true,true,false)))
+   ]).then(([split,direct,continuedDirect,seed,continuedSeed])=>({split,direct,continuedDirect,seed,continuedSeed})):Promise.resolve(null);
    const partitionTask:Promise<PartitionPipelines|null>=partitioned?Promise.all([
-     obtain(`event-reset/${terminalFrontier}`,()=>pipe(device,"Secondary event and frontier args reset",giSecondaryEventResetWgsl(terminalFrontier,false))),
-     obtain(`event-active-reset/${terminalFrontier}`,()=>pipe(device,"Secondary current-command activity and both frontier reset",giSecondaryEventResetWgsl(terminalFrontier,true))),
-     obtain(`event-tail/${terminalFrontier}`,()=>pipe(device,"Secondary actual padding and next frontier reset",giSecondaryEventTailWgsl(terminalFrontier))),
+     obtain(`event-reset/${terminalFrontier}/${optical}`,()=>pipe(device,"Secondary event and frontier args reset",giSecondaryEventResetWgsl(terminalFrontier,false,false,optical))),
+     obtain(`event-active-reset/${terminalFrontier}/${optical}`,()=>pipe(device,"Secondary current-command activity and both frontier reset",giSecondaryEventResetWgsl(terminalFrontier,true,false,optical))),
+     obtain(`event-tail/${terminalFrontier}/${optical}`,()=>pipe(device,"Secondary actual padding and next frontier reset",giSecondaryEventTailWgsl(terminalFrontier,false,optical))),
      obtain(`event-primary/${dielectric}/${medium}/${compactMaterials}`,()=>pipe(device,"Secondary actual initial event partition",giSecondaryEventPartitionWgsl(false,dielectric,medium,false,compactMaterials))),
-     obtain(`event-continued/${dielectric}/${medium}/${compactMaterials}/${terminalFrontier}/${lightingField}`,()=>pipe(device,"Secondary actual continuation event partition",giSecondaryEventPartitionWgsl(true,dielectric,medium,false,compactMaterials,terminalFrontier,lightingField))),
+     obtain(`event-continued/${dielectric}/${medium}/${compactMaterials}/${terminalFrontier}/${lightingField}`,()=>pipe(device,"Secondary actual continuation event partition",giSecondaryEventPartitionWgsl(true,dielectric,medium,false,compactMaterials,terminalFrontier,lightingField,!fieldFrontEnd))),
      obtain(`event-active-primary/${dielectric}/${medium}/${compactMaterials}`,()=>pipe(device,"Secondary actual initial activity and event partition",giSecondaryEventPartitionWgsl(false,dielectric,medium,true,compactMaterials))),
-     obtain(`event-active-continued/${dielectric}/${medium}/${compactMaterials}/${terminalFrontier}/${lightingField}`,()=>pipe(device,"Secondary actual continuing activity and event partition",giSecondaryEventPartitionWgsl(true,dielectric,medium,true,compactMaterials,terminalFrontier,lightingField))),
-     obtain(`ordinary-terminal/${physical}/${cache}/${grid}/${dielectric}/${medium}/${compactHits}/${compactMaterials}/${terminalFrontier}/${lightingField}/${visibleLighting}`,()=>pipe(device,"Secondary ordinary compact outgoing",giForwardShadeWgsl(physical,cache,grid,"generic-secondary",dielectric,medium,false,"ordinary",compactHits,compactMaterials,cache,terminalFrontier,lightingField,visibleLighting),shadeLayout(device,physical,cache,grid,true,cache,terminalFrontier,lightingField,visibleLighting))),
+     obtain(`event-active-continued/${dielectric}/${medium}/${compactMaterials}/${terminalFrontier}/${lightingField}`,()=>pipe(device,"Secondary actual continuing activity and event partition",giSecondaryEventPartitionWgsl(true,dielectric,medium,true,compactMaterials,terminalFrontier,lightingField,!fieldFrontEnd))),
+     obtain(`ordinary-terminal/${physical}/${grid}/${dielectric}/${medium}/${compactHits}/${compactMaterials}/${terminalFrontier}/${lightingField}/${sourceRayDemand}`,()=>pipe(device,"Secondary ordinary compact outgoing",giForwardShadeWgsl(physical,grid,"generic-secondary",dielectric,medium,false,"ordinary",compactHits,compactMaterials,terminalFrontier,lightingField,sourceRayDemand,fieldFrontEnd),shadeLayout(device,physical,grid,true,terminalFrontier,lightingField,sourceRayDemand))),
      obtain(`ordinary-direct/${physical}/${clouds}/${dielectric}/${medium}/${compactHits}/${compactMaterials}`,()=>pipe(device,"Secondary ordinary initial sources",giForwardSecondaryDirectWgsl(physical,clouds,false,true,false,dielectric,medium,"ordinary",compactHits,compactMaterials))),
      obtain(`ordinary-continued-direct/${physical}/${clouds}/${dielectric}/${medium}/${compactHits}/${compactMaterials}`,()=>pipe(device,"Secondary ordinary continuing sources",giForwardSecondaryDirectWgsl(physical,clouds,true,true,false,dielectric,medium,"ordinary",compactHits,compactMaterials))),
-     obtain(`ordinary-seed/${dielectric}/${medium}/${compactHits}/${compactMaterials}/${cache}/${lightingField}`,()=>pipe(device,"Secondary ordinary initial direction",giForwardSecondarySeedWgsl(false,true,false,dielectric,medium,false,"ordinary",compactHits,compactMaterials,cache,false,false,lightingField))),
-     obtain(`ordinary-continued-seed/${dielectric}/${medium}/${compactHits}/${compactMaterials}/${cache}/${lightingField}`,()=>pipe(device,"Secondary ordinary continuing direction",giForwardSecondarySeedWgsl(true,true,false,dielectric,medium,false,"ordinary",compactHits,compactMaterials,cache,false,false,lightingField)))
+     obtain(`ordinary-seed/${dielectric}/${medium}/${compactHits}/${compactMaterials}/${lightingField}`,()=>pipe(device,"Secondary ordinary initial direction",giForwardSecondarySeedWgsl(false,true,false,dielectric,medium,false,"ordinary",compactHits,compactMaterials,lightingField))),
+     obtain(`ordinary-continued-seed/${dielectric}/${medium}/${compactHits}/${compactMaterials}/${lightingField}`,()=>pipe(device,"Secondary ordinary continuing direction",giForwardSecondarySeedWgsl(true,true,false,dielectric,medium,false,"ordinary",compactHits,compactMaterials,lightingField)))
    ]).then(([reset,activeReset,tail,primary,continued,activePrimary,activeContinued,terminal,direct,continuedDirect,seed,continuedSeed])=>({terminalFrontier,reset,activeReset,tail,primary,continued,activePrimary,activeContinued,ordinary:{terminal,direct,continuedDirect,seed,continuedSeed}})):Promise.resolve(null);
    task=compile(Promise.all([
-     obtain(keys.first,()=>pipe(device,"Secondary actual initial outgoing "+keys.first,giForwardShadeWgsl(physical,cache,grid,"generic-primary",dielectric,medium,connection,"all",compactHits,compactMaterials,cache,false,lightingField,visibleLighting),shadeLayout(device,physical,cache,grid,false,cache,false,lightingField,visibleLighting))),
-     obtain(keys.terminal,()=>pipe(device,"Secondary actual compact outgoing "+keys.terminal,giForwardShadeWgsl(physical,cache,grid,"generic-secondary",dielectric,medium,connection,event,compactHits,compactMaterials,cache,terminalFrontier,lightingField,visibleLighting),shadeLayout(device,physical,cache,grid,true,cache,terminalFrontier,lightingField,visibleLighting))),
+     obtain(keys.first,()=>pipe(device,"Secondary actual initial outgoing "+keys.first,giForwardShadeWgsl(physical,grid,"generic-primary",dielectric,medium,false,"all",compactHits,compactMaterials,false,lightingField,sourceRayDemand,fieldFrontEnd,fieldFrontEnd),shadeLayout(device,physical,grid,false,false,lightingField,sourceRayDemand,fieldFrontEnd))),
+     obtain(keys.terminal,()=>pipe(device,"Secondary actual compact outgoing "+keys.terminal,giForwardShadeWgsl(physical,grid,"generic-secondary",dielectric,medium,false,event,compactHits,compactMaterials,terminalFrontier,lightingField,sourceRayDemand,fieldFrontEnd),shadeLayout(device,physical,grid,true,terminalFrontier,lightingField,sourceRayDemand))),
      obtain(keys.direct,()=>pipe(device,"Secondary actual current sources "+keys.direct,giForwardSecondaryDirectWgsl(physical,clouds,false,true,extended,dielectric,medium,event,compactHits,compactMaterials))),
      obtain(keys.continuedDirect,()=>pipe(device,"Secondary surviving current sources "+keys.continuedDirect,giForwardSecondaryDirectWgsl(physical,clouds,true,true,extended,dielectric,medium,event,compactHits,compactMaterials))),
-     obtain(keys.seed,()=>pipe(device,"Secondary compact physical direction "+keys.seed,giForwardSecondarySeedWgsl(false,true,extended,dielectric,medium,connection,event,compactHits,compactMaterials,cache,false,false,lightingField))),
-     obtain(keys.continuedSeed,()=>pipe(device,"Secondary actual roulette survival "+keys.continuedSeed,giForwardSecondarySeedWgsl(true,true,extended,dielectric,medium,false,event,compactHits,compactMaterials,cache,false,false,lightingField))),
+     obtain(keys.seed,()=>pipe(device,"Secondary compact physical direction "+keys.seed,giForwardSecondarySeedWgsl(false,true,extended,dielectric,medium,false,event,compactHits,compactMaterials,lightingField))),
+     obtain(keys.continuedSeed,()=>pipe(device,"Secondary actual roulette survival "+keys.continuedSeed,giForwardSecondarySeedWgsl(true,true,extended,dielectric,medium,false,event,compactHits,compactMaterials,lightingField))),
      obtain(keys.tail,()=>pipe(device,"Secondary actual ray padding",GI_FORWARD_SECONDARY_TAIL_WGSL)),
      obtain(keys.clear,()=>pipe(device,"Secondary actual material lanes clear",GI_FORWARD_MATERIAL_CLEAR_WGSL)),
      obtain("compact-extension-reset",()=>pipe(device,"Secondary actual complex closure slot reset",GI_COMPACT_EXTENSION_RESET_WGSL)),
      obtain(keys.resetArgs,()=>pipe(device,"Secondary actual compact args reset",GI_SECONDARY_RESET_ARGS_WGSL)),
      keys.init?obtain(keys.init,()=>pipe(device,"Secondary actual initial medium "+keys.init,giSecondaryMediumInitWgsl(medium))):Promise.resolve(null),
-     partitionTask
-   ]).then(([first,terminal,direct,continuedDirect,seed,continuedSeed,tail,clear,extensionReset,resetArgs,init,events])=>({first,terminal,direct,continuedDirect,seed,continuedSeed,tail,clear,extensionReset,resetArgs,init,events})));
+     partitionTask,fieldTask,opticalTask
+   ]).then(([first,terminal,direct,continuedDirect,seed,continuedSeed,tail,clear,extensionReset,resetArgs,init,events,field,optical])=>({first,terminal,direct,continuedDirect,seed,continuedSeed,tail,clear,extensionReset,resetArgs,init,events,field,optical})));
    // Preserve existing per-profile failure receipt and do not loop retry an
    // unavailable physical profile every frame. Its failed stage entry is evicted
    // so another genuine profile request is not bound to a rejected promise.
@@ -382,26 +337,26 @@ function admittedBatch(wanted: number, fits: (count: number) => boolean): number
   return low;
 }
 
-function primaryBytes(device:GPUDevice,count: number, recordBytes: number, dielectric: boolean, medium: boolean,sourceHeight=true,uniformTableCount:number|null=null,compact=false): number {
+function primaryBytes(device:GPUDevice,count: number, recordBytes: number, dielectric: boolean, medium: boolean,sourceHeight=true,uniformTableCount:number|null=null,compact=false,mixed=false): number {
   // One legacy status, exact source, path, outgoing and two ray/map/origin
   // sets. Each map has a 16-byte allocation floor. Args A/B + reset are 48 B each.
-  const row = (medium?32:48) + 2 * (GI_SCENE_RAY_BYTES + 16);
+  const row = 16 + 2 * (GI_SCENE_RAY_BYTES + 16);
   const hitBytes=compact?giCompactFactArenaLayout(count,device.limits.minStorageBufferOffsetAlignment??256).bytes:giSourceHeightHitBytes(count,sourceHeight);
   const materialBytes=compact?GI_SCENE_MATERIAL_BYTES+giCompactMaterialArenaLayout(count,recordBytes>GI_SECONDARY_MATERIAL_BYTES?count:0).bytes+16:count*(recordBytes+GI_SCENE_MATERIAL_BYTES); // outgoing, actual optional incident, primary screen winner hint, two ray/origin sets
-  return hitBytes + materialBytes + count * row + giForwardPathArenaBytes(count,dielectric,medium,uniformTableCount!==null,uniformTableCount??0) + 2 * Math.max(16, count * 4) +
-    3 * 48 + GI_SECONDARY_MEDIUM_BYTES + 16+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES+(medium?16:0)+
-    (canPartitionSecondaryEvents(device.limits.maxStorageBuffersPerShaderStage,recordBytes>GI_SECONDARY_MATERIAL_BYTES,dielectric,medium)?secondaryEventScratchBytes(count,compact)+secondaryEventGateBytes(device.limits.minStorageBufferOffsetAlignment??256):0);
+  return hitBytes + materialBytes + count * row + giForwardPathArenaBytes(count,dielectric,medium,uniformTableCount!==null&&!mixed,uniformTableCount??0,mixed) + 2 * Math.max(16, count * 4) +
+    3 * 48 + GI_SECONDARY_MEDIUM_BYTES + 32+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES+
+    (canPartitionSecondaryEvents(device.limits.maxStorageBuffersPerShaderStage,recordBytes>GI_SECONDARY_MATERIAL_BYTES,dielectric,medium,compact)?secondaryEventScratchBytes(count,compact,dielectric)+secondaryEventGateBytes(device.limits.minStorageBufferOffsetAlignment??256):0);
 }
 
-function sharedBytes(device:GPUDevice,count: number, recordBytes: number, dielectric: boolean, medium: boolean,sourceHeight=true,zeroAlpha=false,uniformTableCount:number|null=null,compact=false): number {
-  return primaryBytes(device,count, recordBytes, dielectric, medium,sourceHeight,uniformTableCount,compact) + GiExactTrace.allocationBytes(count,zeroAlpha);
+function sharedBytes(device:GPUDevice,count: number, recordBytes: number, dielectric: boolean, medium: boolean,sourceHeight=true,zeroAlpha=false,uniformTableCount:number|null=null,compact=false,mixed=false): number {
+  return primaryBytes(device,count, recordBytes, dielectric, medium,sourceHeight,uniformTableCount,compact,mixed) + GiExactTrace.allocationBytes(count,zeroAlpha);
 }
 /** Internal source planning receipt. Identical formulas are used by the real
  * reservation, never an estimate inferred from device maximum buffer size. */
-export function secondaryTransportStorageQuote(device:GPUDevice,count:number,recordBytes:number,dielectric:boolean,medium:boolean,sourceHeight:boolean,zeroAlpha:boolean,uniformTableCount:number|null,compact:boolean,requiresLocal:boolean){
- const primary=sharedBytes(device,count,recordBytes,dielectric,medium,sourceHeight,zeroAlpha,uniformTableCount,compact);
+export function secondaryTransportStorageQuote(device:GPUDevice,count:number,recordBytes:number,dielectric:boolean,medium:boolean,sourceHeight:boolean,zeroAlpha:boolean,uniformTableCount:number|null,compact:boolean,requiresLocal:boolean,mixed=false){
+ const primary=sharedBytes(device,count,recordBytes,dielectric,medium,sourceHeight,zeroAlpha,uniformTableCount,compact,mixed);
  const local=requiresLocal?GiDynamicLocalShadow.allocationBytes(device,count):0;
- return Object.freeze({primary,local,total:primary+local,hit:compact?giCompactFactArenaLayout(count,device.limits.minStorageBufferOffsetAlignment??256).bytes:giSourceHeightHitBytes(count,sourceHeight),material:compact?giCompactMaterialArenaLayout(count,recordBytes>GI_SECONDARY_MATERIAL_BYTES?count:0).bytes:count*recordBytes,path:giForwardPathArenaBytes(count,dielectric,medium,uniformTableCount!==null,uniformTableCount??0)});
+ return Object.freeze({primary,local,total:primary+local,hit:compact?giCompactFactArenaLayout(count,device.limits.minStorageBufferOffsetAlignment??256).bytes:giSourceHeightHitBytes(count,sourceHeight),material:compact?giCompactMaterialArenaLayout(count,recordBytes>GI_SECONDARY_MATERIAL_BYTES?count:0).bytes:count*recordBytes,path:giForwardPathArenaBytes(count,dielectric,medium,uniformTableCount!==null&&!mixed,uniformTableCount??0,mixed)});
 }
 /** One frozen, complete physical source table per actual command and lease.
  * It is not a history estimate. Every stack entry must reconstruct exactly. */
@@ -412,6 +367,7 @@ interface UniformStackPublication {
   readonly source:SecondaryMediumBounds;
   readonly entries:Uint32Array;
   readonly count:number;
+  readonly mixed:boolean;
 }
 
 class ScratchOwner extends GiGpuOwner {
@@ -421,7 +377,6 @@ class ScratchOwner extends GiGpuOwner {
   readonly extensionCounter:GPUBuffer;
   readonly paths: GPUBuffer;
   readonly outgoing: GPUBuffer;
-  readonly cachedIndirect: GPUBuffer;
   readonly screenCandidates: GPUBuffer;
   readonly rays: readonly [GPUBuffer, GPUBuffer];
   readonly maps: readonly [GPUBuffer, GPUBuffer];
@@ -446,12 +401,13 @@ class ScratchOwner extends GiGpuOwner {
     readonly zeroAlphaOnly:boolean,
     readonly uniformTableCount:number|null,
     readonly compact:boolean,
+    readonly mixedStack:boolean,
     reservation?: GpuVramGroupReservation,
     exactPrototype?:GiExactTrace
   ) {
     // Own actual compact scratch. Exact trace/local owner bytes are reserved in
     // admission separately and transfer cleanly via reservation.commitSync/claim.
-    const syncBytes = primaryBytes(graphics.device,capacity, recordBytes, dielectric, medium,sourceHeight,uniformTableCount,compact);
+    const syncBytes = primaryBytes(graphics.device,capacity, recordBytes, dielectric, medium,sourceHeight,uniformTableCount,compact,mixedStack);
     super(graphics.device, "Secondary shared actual path", syncBytes, graphics.resource_accounting);
     try {
       const hitLayout=compact?giCompactFactArenaLayout(capacity,this.device.limits.minStorageBufferOffsetAlignment??256):null;
@@ -462,10 +418,9 @@ class ScratchOwner extends GiGpuOwner {
       this.extensionCounter=compact?this.allocate("actual extension event slot counter",16,STORAGE()):this.legacy;
       if(hitLayout)this.device.queue.writeBuffer(this.hits,hitLayout.footerOffset,new Uint32Array(giCompactFactArenaFooter(hitLayout)));
       if(materialLayout)this.device.queue.writeBuffer(this.exactMaterials,materialLayout.footerOffset,new Uint32Array(giCompactMaterialArenaFooter(materialLayout)));
-      this.paths = this.allocate("stable PathID common and actual profile sidecars", giForwardPathArenaBytes(capacity,dielectric,medium,uniformTableCount!==null,uniformTableCount??0), STORAGE());
+      this.paths = this.allocate("stable PathID common and actual profile sidecars", giForwardPathArenaBytes(capacity,dielectric,medium,uniformTableCount!==null&&!mixedStack,uniformTableCount??0,mixedStack), STORAGE());
       this.outgoing = this.allocate("actual outgoing radiance status", capacity * 16, STORAGE());
-      this.cachedIndirect=this.allocate("actual current source chart diffuse incident",medium?16:capacity*16,STORAGE());
-      this.screenCandidates=this.allocate("actual broad route prefix / independent diffuse residual tail",capacity*16+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES,STORAGE());
+      this.screenCandidates=this.allocate("actual broad route prefix / independent diffuse residual tail",capacity*16+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES,ARGS());
       this.rays = [0, 1].map((i) => this.allocate("actual compact rays " + i, capacity * GI_SCENE_RAY_BYTES, STORAGE())) as [GPUBuffer, GPUBuffer];
       this.maps = [0, 1].map((i) => this.allocate("actual compact source map " + i, capacity * 4, STORAGE())) as [GPUBuffer, GPUBuffer];
       this.args = [0, 1].map((i) => this.allocate("actual compact count " + i, 48, ARGS())) as [GPUBuffer, GPUBuffer];
@@ -473,16 +428,16 @@ class ScratchOwner extends GiGpuOwner {
       this.device.queue.writeBuffer(this.resetArgs, 0, new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]));
       this.zeroMedium = this.allocate("No supplied medium stack", GI_SECONDARY_MEDIUM_BYTES, STORAGE());
       this.zeroDirect = this.allocate("no actual direct source", 16, STORAGE());
-      this.zeroOrigins = this.allocate("unavailable original physical origins", capacity * 16, STORAGE());
+      this.zeroOrigins = this.allocate("immutable zero dummy", 16, STORAGE());
       this.primaryOrigins = this.allocate("actual pre-offset primary physical origins", capacity * 16, STORAGE());
-      this.events=canPartitionSecondaryEvents(graphics.device.limits.maxStorageBuffersPerShaderStage,recordBytes>GI_SECONDARY_MATERIAL_BYTES,dielectric,medium)?{
+      this.events=canPartitionSecondaryEvents(graphics.device.limits.maxStorageBuffersPerShaderStage,recordBytes>GI_SECONDARY_MATERIAL_BYTES,dielectric,medium,compact)?{
         lanes:this.allocate("actual ordinary/complex event lanes, opposing ranges",capacity*GI_SECONDARY_EVENT_LANE_BYTES,STORAGE()),
         ordinaryArgs:this.allocate("actual ordinary event indirect",GI_SECONDARY_EVENT_ARGS_BYTES,ARGS()),
         complexArgs:this.allocate("actual complex event indirect",GI_SECONDARY_EVENT_ARGS_BYTES,ARGS()),
         localDummy:this.allocate("no-source frontier reset dummy",16,STORAGE()),
         gates:this.allocate("actual current-wave tail indirect activities",secondaryEventGateBytes(graphics.device.limits.minStorageBufferOffsetAlignment??256),ARGS()),
         gateStride:Math.max(16,graphics.device.limits.minStorageBufferOffsetAlignment??256),
-        terminal:compact?{lanes:this.allocate("actual terminal-required event lanes",capacity*GI_SECONDARY_EVENT_LANE_BYTES,STORAGE()),ordinaryArgs:this.allocate("terminal ordinary actual args",GI_SECONDARY_EVENT_ARGS_BYTES,ARGS()),complexArgs:this.allocate("terminal complex actual args",GI_SECONDARY_EVENT_ARGS_BYTES,ARGS())}:null
+        terminal:compact?{lanes:this.allocate("actual terminal-required event lanes",capacity*GI_SECONDARY_EVENT_LANE_BYTES,ARGS()),ordinaryArgs:this.allocate("terminal ordinary actual args",GI_SECONDARY_EVENT_ARGS_BYTES,ARGS()),complexArgs:this.allocate("terminal complex actual args",GI_SECONDARY_EVENT_ARGS_BYTES,ARGS()),optical:dielectric?{solidArgs:this.allocate("solid exact scatter args",GI_SECONDARY_EVENT_ARGS_BYTES,ARGS()),residualArgs:this.allocate("remaining complex scatter args",GI_SECONDARY_EVENT_ARGS_BYTES,ARGS())}:null}:null
       }:null;
       reservation?.commitSync("secondary-primary", syncBytes);
       const exactBytes = GiExactTrace.allocationBytes(capacity,zeroAlphaOnly);
@@ -531,13 +486,14 @@ class ScratchOwner extends GiGpuOwner {
 
   private pathPublicationCommand:GPUCommandContext|null=null;
   private pathPublicationTable:UniformStackPublication|null=null;
-  get uniformStack():boolean{return this.uniformTableCount!==null;}
+  get uniformStack():boolean{return this.uniformTableCount!==null&&!this.mixedStack;}
+  get hasStackTable():boolean{return this.uniformTableCount!==null;}
   get stackTableCapacity():number{return this.uniformTableCount??0;}
   publishPathArena(command:GPUCommandContext,table:UniformStackPublication|null):boolean{
-    if(this.uniformStack!==Boolean(table)||table&&table.count>this.stackTableCapacity)return false;
+    if(this.hasStackTable!==Boolean(table)||table&&(table.mixed!==this.mixedStack||table.count>this.stackTableCapacity))return false;
     if(this.pathPublicationCommand===command)return this.pathPublicationTable===table;
-    const tableBase=1+this.capacity*giForwardPathBytes(this.dielectric,this.medium,this.uniformStack)/16;
-    const header=new Uint32Array([this.capacity,Number(this.uniformStack)|(Number(this.dielectric)<<1)|(Number(this.medium)<<2),table?.count??0,tableBase]);
+    const tableBase=1+this.capacity*giForwardPathBytes(this.dielectric,this.medium,this.uniformStack,this.mixedStack)/16;
+    const header=new Uint32Array([this.capacity,Number(this.uniformStack)|(Number(this.dielectric)<<1)|(Number(this.medium)<<2)|(Number(this.mixedStack)<<3),table?.count??0,tableBase]);
     const stage=command.allocateStagingSlice(header,4,65536);command.copyBufferToBuffer(stage.buffer,stage.offset,this.paths,0,16);
     if(table&&table.entries.byteLength>0){
       const t=command.allocateStagingSlice(table.entries,4,65536);command.copyBufferToBuffer(t.buffer,t.offset,this.paths,tableBase*16,table.entries.byteLength);
@@ -554,7 +510,7 @@ class ScratchOwner extends GiGpuOwner {
           recordBytes: this.recordBytes,
           dielectric: this.dielectric,
           medium: this.medium,
-          sourceHeight:this.sourceHeight,zeroAlphaOnly:this.zeroAlphaOnly,uniformStack:this.uniformStack,stackTableCapacity:this.stackTableCapacity,compactFacts:this.compact,compactMaterials:this.compact,extensionCounter:this.extensionCounter,cachedIndirect:this.cachedIndirect,screenCandidates:this.screenCandidates,
+          sourceHeight:this.sourceHeight,zeroAlphaOnly:this.zeroAlphaOnly,uniformStack:this.uniformStack,mixedStack:this.mixedStack,stackTableCapacity:this.stackTableCapacity,compactFacts:this.compact,compactMaterials:this.compact,extensionCounter:this.extensionCounter,screenCandidates:this.screenCandidates,
           zeroMedium: this.zeroMedium,
           exact: this.exact.ready,
           hits: this.hits,
@@ -583,18 +539,11 @@ class MaterialPacketOwner extends GiGpuOwner implements GiCompactMaterialRouteSc
    this.classifyArgs=this.allocate("separate actual classifier dispatch",l.classifyArgsBytes,ARGS());
  }
 }
-class PhysicalChartEvaluationOwner extends GiGpuOwner {
- readonly buffer:GPUBuffer;
- constructor(graphics:GraphicsContext,readonly capacity:number){
-   super(graphics.device,"Current physical chart response",capacity*16,graphics.resource_accounting);
-   this.buffer=this.allocate("actual ordinary reconstructed response",capacity*16,STORAGE());
- }
-}
 class OpticalSampleOutputOwner extends GiGpuOwner {
   readonly buffer:GPUBuffer;
-  constructor(graphics:GraphicsContext,readonly capacity:number,readonly connection:boolean,readonly adaptive:boolean){
-    super(graphics.device,"Current optical sample guidance",capacity*(connection?GI_OPTICAL_CONNECTION_BYTES:adaptive?GI_OPTICAL_ADAPTIVE_BYTES:GI_OPTICAL_SAMPLE_BYTES),graphics.resource_accounting);
-    this.buffer=this.allocate("actual radiance and source guidance",capacity*(connection?GI_OPTICAL_CONNECTION_BYTES:adaptive?GI_OPTICAL_ADAPTIVE_BYTES:GI_OPTICAL_SAMPLE_BYTES),STORAGE());
+  constructor(graphics:GraphicsContext,readonly capacity:number){
+    super(graphics.device,"Current optical sample guidance",capacity*GI_OPTICAL_SAMPLE_BYTES,graphics.resource_accounting);
+    this.buffer=this.allocate("actual radiance and source guidance",capacity*GI_OPTICAL_SAMPLE_BYTES,STORAGE());
   }
 }
 /** Optional, explicitly approximate static receiver reconstruction. Sparse physical
@@ -607,26 +556,11 @@ export class GlassOpticalHistoryOwner extends GiGpuOwner {
     this.records=this.allocate("scene linear sample statistics, raster identity and physical depth",capacity*64*GI_GLASS_HISTORY_RECORD_BYTES,STORAGE());
   }
 }
-const SECONDARY_AUX_BUFFER_BYTES = 16 + 144 + 2 * GI_SECONDARY_EVENT_ARGS_BYTES;
+const SECONDARY_AUX_BUFFER_BYTES = 16;
 const SECONDARY_AUX_OWNER_BYTES = SECONDARY_AUX_BUFFER_BYTES + 8;
 
 class AuxiliaryOwner extends GiGpuOwner {
   readonly wave: GPUBuffer;
-  readonly visibleProjection: GPUBuffer;
-  readonly broadArgs: GPUBuffer;
-  readonly broadMaterialArgs: GPUBuffer;
-  visibleLightingPublication: CurrentVisibleLightingResources | null = null;
-  visibleLightingViews: {
-    readonly publication: CurrentVisibleLightingResources;
-    readonly visibilityKeyTexture: GPUTexture;
-    readonly depthTexture: GPUTexture;
-    readonly gbufRt2Texture: GPUTexture;
-    readonly incident: GPUTextureView;
-    readonly solar: GPUTextureView;
-    readonly visibilityKey: GPUTextureView;
-    readonly depth: GPUTextureView;
-    readonly gbufRt2: GPUTextureView;
-  } | null = null;
   readonly black: GPUTexture;
   readonly blackView: GPUTextureView;
   grid: GiLightGrid | null = null;
@@ -650,21 +584,6 @@ class AuxiliaryOwner extends GiGpuOwner {
       "actual source wave uniform",
       16,
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    );
-    this.visibleProjection = this.allocate(
-      "current visible incident projection",
-      144,
-      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    );
-    this.broadArgs = this.allocate(
-      "secondary broad exact debt indirect args",
-      GI_SECONDARY_EVENT_ARGS_BYTES,
-      ARGS()
-    );
-    this.broadMaterialArgs = this.allocate(
-      "secondary broad material debt indirect args",
-      GI_SECONDARY_EVENT_ARGS_BYTES,
-      ARGS()
     );
     this.black = this.device.createTexture({
       label: "Secondary actual black environment",
@@ -722,6 +641,9 @@ export class SecondaryTransport {
  get sourceExactReceipts(){return this.sourceExactFallback?.lastByDomain??null;}
  get sourceExactDemandFeedback(){return this.sourceExactFallback?.lastDemandByDomain??null;}
  get sourceExactPrimaryReadiness(){return this.sourceExactFallback?.lastPrimaryReadiness??null;}
+ get sourceExactTaskReceipts(){return this.sourceExactFallback?.lastTaskReceiptByDomain??null;}
+ get sourceExactQualificationCounters(){return this.sourceExactFallback?.lastQualificationByDomain??null;}
+ sourceExactQualificationDetailsEnabled=false;
  releaseGiSourceExact():void{this.sourceExactFallback?.retire(this);this.sourceExactFallback=null;}
  private localGlassInterface:GlassLocalInterface|null=null;
  private owner:ScratchOwner|null=null;private aux:AuxiliaryOwner|null=null;private closed=false;
@@ -771,12 +693,11 @@ export class SecondaryTransport {
  }
  gateActualCountClear=true;
  private opticalSampleOwner:OpticalSampleOutputOwner|null=null;
- private physicalChartEvaluationOwner:PhysicalChartEvaluationOwner|null=null;
  private materialPacketOwner:MaterialPacketOwner|null=null;
  private continuationSerial=0;
  lastAdmissionDecision:SecondaryAdmissionDecision|null=null;
  readonly lastDomainReceipts = new Map<SecondaryTransportDomain, SecondaryDomainTaskReceipt>();
- lastCommandReceipt:{commandId:number;mode:"actual-count"|"admitted-capacity";chunks:number;admittedCount:number;serviceWaves:number;encodedServiceWaves:number;resumedWaves?:number;actualCompactWork:"gpu-indirect-unread";typedEventExecution?:boolean;terminalFrontier?:boolean;cachedIndirectBank?:boolean;sceneLightingField?:boolean;visibleLightingField?:boolean;physicalChart?:boolean;physicalChartReadiness?:Partial<Record<"reflection"|"glass",string>>;broadReadiness?:Partial<Record<"reflection"|"glass"|"source",Readonly<Record<string,boolean|string|number>>>>;materialPackets?:boolean;actualTailGated?:boolean;zeroAlphaOwnerOnly?:boolean;sourceHeightOwner?:boolean;maxPrimaryCapacity?:number;boundsAllocations:number;boundsUploads:number;boundsSource?:Readonly<{complete:boolean;boxes:number;boundaryComplete:boolean|null;boundaryBoxes:number;source:SecondaryMediumBounds["source"]}>}|null=null;
+ lastCommandReceipt:{commandId:number;mode:"actual-count"|"admitted-capacity";chunks:number;admittedCount:number;serviceWaves:number;encodedServiceWaves:number;resumedWaves?:number;actualCompactWork:"gpu-indirect-unread";typedEventExecution?:boolean;terminalFrontier?:boolean;ordinaryFieldFrontEnd?:boolean;sceneLightingField?:boolean;broadReadiness?:Partial<Record<"reflection"|"glass"|"source",Readonly<Record<string,boolean|string|number>>>>;materialPackets?:boolean;actualTailGated?:boolean;zeroAlphaOwnerOnly?:boolean;sourceHeightOwner?:boolean;maxPrimaryCapacity?:number;boundsAllocations:number;boundsUploads:number;boundsSource?:Readonly<{complete:boolean;boxes:number;boundaryComplete:boolean|null;boundaryBoxes:number;source:SecondaryMediumBounds["source"]}>}|null=null;
  constructor(private readonly graphics:GraphicsContext){}
  get capacity():number{return this.owner?.capacity??0;}
 
@@ -877,11 +798,11 @@ export class SecondaryTransport {
  private lastUniformStackQuote:UniformStackPublication|null=null;
  private uniformStackRejectedCommand:GPUCommandContext|null=null;
  private stackSourceKey(source:SecondaryMediumBounds):string{
-   return JSON.stringify([source.boxes.length,source.uniformSolids?.map(s=>[s.boxIndex,s.ordinal,s.material,s.product,s.generation,s.reference,...Array.from(new Uint32Array(new Float32Array(s.optics).buffer))])]);
+   return JSON.stringify([source.complete,source.boundary?.complete,source.boxes.length,source.uniformSolids?.map(s=>[s.boxIndex,s.ordinal,s.material,s.product,s.generation,s.reference,...Array.from(new Uint32Array(new Float32Array(s.optics).buffer))])]);
  }
  private compactPreparation=new WeakMap<GiSceneQuery,WeakMap<GiSceneMaterials,{state:"pending"|"ready"|"unsupported";promise:Promise<void>}>>();
  private compactProfile(world:WorldSceneQuerySnapshot,materials:GiSceneMaterials,zeroAlpha:boolean):boolean{
-   const q=world.query;if(!q||!zeroAlpha||!materials.secondaryExact||captureAmortizationOff("candidate.transport-optical-reconnect"))return false;
+   const q=world.query;if(!q||!zeroAlpha||!materials.secondaryExact)return false;
    let byMaterial=this.compactPreparation.get(q);if(!byMaterial){byMaterial=new WeakMap();this.compactPreparation.set(q,byMaterial);}
    let entry=byMaterial.get(materials);
    if(!entry){
@@ -901,33 +822,39 @@ export class SecondaryTransport {
    const p=this.lastUniformStackQuote;
    // Closed commands are only capacity planning. Actual current source later
    // reconstructs and validates the entire immutable table before rendering.
-   return p&&p.query===query&&p.lease===world.epochs.leaseSerial&&source?.complete===true&&source.boundary?.complete===true&&this.stackSourceKey(p.source)===this.stackSourceKey(source)?p:null;
+   return p&&p.query===query&&p.lease===world.epochs.leaseSerial&&source?.complete===true&&this.stackSourceKey(p.source)===this.stackSourceKey(source)?p:null;
  }
 
  /** Exact recoverable immutable stack identities, in precisely the same
   * certified component order used by publishBounds (volume IDs start at 1).
-  * Missing/mutable/nonuniform source or topology stays in full stack profile. */
+  * Certified identities are frozen; mixed sources keep exact sampled optics
+  * and isolated uncertified identities per real path, with no full identity stack. */
  private currentUniformStackTable(command:GPUCommandContext,source:SecondaryMediumBounds|undefined,query:GiSceneQuery,lease:number):UniformStackPublication|null {
    const previous=this.uniformStackPublication;
    if(this.uniformStackRejectedCommand===command)return null;
    const reject=()=>{if(previous?.command===command&&source!==undefined){this.uniformStackPublication=null;this.uniformStackRejectedCommand=command;const clear=()=>{if(this.uniformStackRejectedCommand===command)this.uniformStackRejectedCommand=null;};command.onFinished.addOne(clear);command.onAborted.addOne(clear);}return null;};
    if(previous?.command===command&&previous.source===source&&previous.query===query&&previous.lease===lease)return previous;
-   if(command.closed||source?.complete!==true||source.boundary?.complete!==true||!source.uniformSolids||source.uniformSolids.length!==source.boxes.length)return reject();
+   if(command.closed||source?.complete!==true)return reject();
    const seen=new Set<number>(),words:number[]=[];let volumeTag=1;
-   for(const solid of source.uniformSolids){
+   let mixed=source.boundary?.complete!==true||(source.uniformSolids?.length??0)!==source.boxes.length;
+   for(const solid of source.uniformSolids??[]){
      if(seen.has(solid.boxIndex)||solid.boxIndex<0||solid.boxIndex>=source.boxes.length)return reject();
      seen.add(solid.boxIndex);
      const proof=query.packedSolidCertificateStatus(command,solid);
-     if(proof.status!=="certified")return reject();
+     if(proof.status!=="certified"){
+       // Match publishBounds: only certified components consume positive IDs.
+       if(proof.status==="pending"&&proof.reason==="asynchronous solid shell topology readback in flight")return reject();
+       mixed=true;continue;
+     }
      const count=proof.certificate.componentCount??1;
      if(!Number.isSafeInteger(count)||count<1||volumeTag+count>0x80000000||!solid.optics.every(Number.isFinite))return reject();
      const optics=new Uint32Array(new Float32Array(solid.optics).buffer);
      for(let component=0;component<count;component++)words.push(solid.ordinal,volumeTag+component,solid.product,solid.generation,...optics);
      volumeTag+=count;
    }
-   const entries=Uint32Array.from(words),value=Object.freeze({command,lease,query,source,entries,count:volumeTag-1});
+   const entries=Uint32Array.from(words),value=Object.freeze({command,lease,query,source,entries,count:volumeTag-1,mixed});
    // A single frozen table is allowed for a current physical view command.
-   if(previous?.command===command){if(previous.query===query&&previous.lease===lease&&previous.entries.length===entries.length&&entries.every((v,i)=>v===previous.entries[i]))return previous;return reject();}
+   if(previous?.command===command){if(previous.query===query&&previous.lease===lease&&previous.mixed===mixed&&previous.entries.length===entries.length&&entries.every((v,i)=>v===previous.entries[i]))return previous;return reject();}
    this.uniformStackPublication=value;this.lastUniformStackQuote=value;
    const clear=()=>{if(this.uniformStackPublication===value)this.uniformStackPublication=null;};command.onFinished.addOne(clear);command.onAborted.addOne(clear);
    return value;
@@ -1049,13 +976,13 @@ export class SecondaryTransport {
    if(world.command.closed&&zeroAlpha&&!compact&&this.compactPreparation.get(q)?.get(materials)?.state==="pending")return recordDecision("pending-dependency","compact complete source evaluator compiling");
    const materialSpan=zeroAlpha?materials.secondaryDirectSpanCapacity:materials.hitCapacity;
    const stackTable=dielectric?this.uniformStackForQuote(world,mediumBounds,q):null;
-   const uniformCount=stackTable?.count??null;
+   const uniformCount=stackTable?.count??null,mixed=stackTable?.mixed??false;
    const maxBinding = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
-   const largest = Math.max((sourceHeight?1.5:1) * GI_SCENE_HIT_BYTES, record, giForwardPathBytes(dielectric, medium,uniformCount!==null), 64);
+   const largest = Math.max((sourceHeight?1.5:1) * GI_SCENE_HIT_BYTES, record, giForwardPathBytes(dielectric, medium,uniformCount!==null&&!mixed,mixed), 64);
    let deviceLimitViolation: string | null = null;
    if (
      wanted > materialSpan ||
-     wanted * largest > maxBinding ||(compact&&(giCompactFactArenaLayout(wanted,limits.minStorageBufferOffsetAlignment??256).bytes>maxBinding||giCompactMaterialArenaLayout(wanted,record>GI_SECONDARY_MATERIAL_BYTES?wanted:0).bytes>maxBinding))||giForwardPathArenaBytes(wanted,dielectric,medium,uniformCount!==null,uniformCount??0)>maxBinding ||
+     wanted * largest > maxBinding ||(compact&&(giCompactFactArenaLayout(wanted,limits.minStorageBufferOffsetAlignment??256).bytes>maxBinding||giCompactMaterialArenaLayout(wanted,record>GI_SECONDARY_MATERIAL_BYTES?wanted:0).bytes>maxBinding))||giForwardPathArenaBytes(wanted,dielectric,medium,uniformCount!==null&&!mixed,uniformCount??0,mixed)>maxBinding ||
      giSourceHeightHitBytes(wanted,sourceHeight) > maxBinding ||
      wanted > limits.maxComputeWorkgroupsPerDimension * 32
    ) {
@@ -1067,13 +994,13 @@ export class SecondaryTransport {
      own.capacity >= wanted &&
      own.recordBytes === record &&
      own.dielectric === dielectric &&
-     own.medium === medium && (!sourceHeight||own.sourceHeight)&&(!own.zeroAlphaOnly||zeroAlpha)&&own.uniformStack===Boolean(stackTable)&&own.stackTableCapacity>=(uniformCount??0)&&own.compact===compact;
+     own.medium === medium && (!sourceHeight||own.sourceHeight)&&(!own.zeroAlphaOnly||zeroAlpha)&&own.hasStackTable===Boolean(stackTable)&&own.mixedStack===mixed&&own.stackTableCapacity>=(uniformCount??0)&&own.compact===compact;
    const local = this.localStates.get(dielectric);
    const localFits =
      local?.capacity !== undefined &&
      local.capacity >= wanted &&
      local.key === giDynamicLocalProfileKey(giDynamicLocalProfile(q));
-   const primaryRequired = primaryFits ? 0 : sharedBytes(this.graphics.device,wanted, record, dielectric, medium,sourceHeight,zeroAlpha,uniformCount,compact);
+   const primaryRequired = primaryFits ? 0 : sharedBytes(this.graphics.device,wanted, record, dielectric, medium,sourceHeight,zeroAlpha,uniformCount,compact,mixed);
    const localRequired = !requiresLocal || localFits ? 0 : GiDynamicLocalShadow.allocationBytes(this.graphics.device, wanted);
    const alphaQuote = requiresLocal && q.hasAlphaTestedGeometry
      ? world.owner.reflectionAlphaReservationQuote(world, wanted)
@@ -1157,7 +1084,7 @@ export class SecondaryTransport {
          this.trackRetire(priorBounds.retire());
        }
      }
-     primary = this.reservePrimary(wanted, false, record, dielectric, medium,sourceHeight,zeroAlpha,uniformCount,compact,reservation);
+     primary = this.reservePrimary(wanted, false, record, dielectric, medium,sourceHeight,zeroAlpha,uniformCount,compact,mixed,reservation);
      direct = requiresLocal ? this.prepareLocal(q, wanted, dielectric, reservation) : null;
      alphaReady =
        !requiresLocal ||
@@ -1223,8 +1150,8 @@ export class SecondaryTransport {
    const compact=this.compactProfile(world,materials,zeroAlpha);
    const materialSpan=zeroAlpha?materials.secondaryDirectSpanCapacity:materials.hitCapacity;
    const stackTable=dielectric?(mediumBounds?this.uniformStackForQuote(world,mediumBounds,q):this.uniformStackForCommand(world.command)):null;
-   const uniformCount=stackTable?.count??null;
-   const largest=Math.max((sourceHeight?1.5:1)*GI_SCENE_HIT_BYTES,record,giForwardPathBytes(dielectric,medium,uniformCount!==null),64);
+   const uniformCount=stackTable?.count??null,mixed=stackTable?.mixed??false;
+   const largest=Math.max((sourceHeight?1.5:1)*GI_SCENE_HIT_BYTES,record,giForwardPathBytes(dielectric,medium,uniformCount!==null&&!mixed,mixed),64);
    const upper=Math.min(wanted,materialSpan,Math.floor(Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize)/largest),limits.maxComputeWorkgroupsPerDimension*32);
    const g=this.graphics.vram_governor;
    if (g.underPressure) {
@@ -1235,10 +1162,10 @@ export class SecondaryTransport {
    const available = g.transportAvailableBytes - this.auxiliaryBytes(medium) - boundsQuote.requiredBytes;
    const own=this.owner,local=this.localStates.get(dielectric);
    const fits=(n:number)=>{
-     if(Math.max(compact?giCompactFactArenaLayout(n,limits.minStorageBufferOffsetAlignment??256).bytes:giSourceHeightHitBytes(n,sourceHeight),compact?giCompactMaterialArenaLayout(n,record>GI_SECONDARY_MATERIAL_BYTES?n:0).bytes:n*record,giForwardPathArenaBytes(n,dielectric,medium,uniformCount!==null,uniformCount??0))>Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize))return false;
-     const primaryFits=own?.valid&&own.capacity>=n&&own.recordBytes===record&&own.dielectric===dielectric&&own.medium===medium&&(!sourceHeight||own.sourceHeight)&&(!own.zeroAlphaOnly||zeroAlpha)&&own.uniformStack===Boolean(stackTable)&&own.stackTableCapacity>=(uniformCount??0)&&own.compact===compact;
+     if(Math.max(compact?giCompactFactArenaLayout(n,limits.minStorageBufferOffsetAlignment??256).bytes:giSourceHeightHitBytes(n,sourceHeight),compact?giCompactMaterialArenaLayout(n,record>GI_SECONDARY_MATERIAL_BYTES?n:0).bytes:n*record,giForwardPathArenaBytes(n,dielectric,medium,uniformCount!==null&&!mixed,uniformCount??0,mixed))>Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize))return false;
+     const primaryFits=own?.valid&&own.capacity>=n&&own.recordBytes===record&&own.dielectric===dielectric&&own.medium===medium&&(!sourceHeight||own.sourceHeight)&&(!own.zeroAlphaOnly||zeroAlpha)&&own.hasStackTable===Boolean(stackTable)&&own.mixedStack===mixed&&own.stackTableCapacity>=(uniformCount??0)&&own.compact===compact;
      const localFits=local?.capacity!==undefined&&local.capacity>=n&&local.key===giDynamicLocalProfileKey(giDynamicLocalProfile(q));
-     const primaryBytes = primaryFits ? 0 : sharedBytes(this.graphics.device,n, record, dielectric, medium,sourceHeight,zeroAlpha,uniformCount,compact);
+     const primaryBytes = primaryFits ? 0 : sharedBytes(this.graphics.device,n, record, dielectric, medium,sourceHeight,zeroAlpha,uniformCount,compact,mixed);
      const localBytes = !requiresLocal || localFits ? 0 : GiDynamicLocalShadow.allocationBytes(this.graphics.device, n);
      const alphaQuote = requiresLocal && q.hasAlphaTestedGeometry
        ? world.owner.reflectionAlphaReservationQuote(world, n)
@@ -1260,7 +1187,7 @@ export class SecondaryTransport {
  admittedReflectionChunkCapacity(world:WorldSceneQuerySnapshot,materials:GiSceneMaterials,medium:boolean,requiresLocal:boolean,mediumBounds?:SecondaryMediumBounds):number {
    const owner=this.owner,query=world.query;
    const finish=(capacity:number,reason:string):number=>{
-     this.lastReflectionAdmissionEvidence=Object.freeze({commandId:world.command.id,lease:world.epochs.leaseSerial,capacity,reason,medium,requiresLocal,materialRecordBytes:materials.secondaryRecordBytes,dielectric:materials.secondaryDielectric,materialHitCapacity:materials.hitCapacity,ownerCapacity:owner?.capacity??0,ownerMedium:owner?.medium??null,ownerRecordBytes:owner?.recordBytes??0,ownerDielectric:owner?.dielectric??null,ownerCompact:owner?.compact??null,ownerUniformStack:owner?.uniformStack??null,ownerPathBytes:owner?.paths.size??0,ownerHitBytes:owner?.hits.size??0,ownerMaterialBytes:owner?.exactMaterials.size??0,ownerStackTableCapacity:owner?.stackTableCapacity??null});
+     this.lastReflectionAdmissionEvidence=Object.freeze({commandId:world.command.id,lease:world.epochs.leaseSerial,capacity,reason,medium,requiresLocal,materialRecordBytes:materials.secondaryRecordBytes,dielectric:materials.secondaryDielectric,materialHitCapacity:materials.hitCapacity,ownerCapacity:owner?.capacity??0,ownerMedium:owner?.medium??null,ownerRecordBytes:owner?.recordBytes??0,ownerDielectric:owner?.dielectric??null,ownerCompact:owner?.compact??null,ownerUniformStack:owner?.uniformStack??null,ownerMixedStack:owner?.mixedStack??null,ownerPathBytes:owner?.paths.size??0,ownerHitBytes:owner?.hits.size??0,ownerMaterialBytes:owner?.exactMaterials.size??0,ownerStackTableCapacity:owner?.stackTableCapacity??null});
      return capacity;
    };
    if(this.closed)return finish(0,"secondary-retired");
@@ -1271,7 +1198,7 @@ export class SecondaryTransport {
    if(!owner?.valid||!owner.scratch)return finish(0,"primary-owner-not-ready");
    const sourceHeight=materials.hasSourceHeight,zeroAlpha=query.hasQualifiedZeroAlphaGeometry(world.command)&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
    const stackTable=materials.secondaryDielectric?(mediumBounds?this.currentUniformStackTable(world.command,mediumBounds,query,world.epochs.leaseSerial):this.uniformStackForCommand(world.command)):null;
-   if(owner.recordBytes!==materials.secondaryRecordBytes||owner.dielectric!==materials.secondaryDielectric||owner.medium!==medium||(sourceHeight&&!owner.sourceHeight)||(owner.zeroAlphaOnly&&!zeroAlpha)||owner.uniformStack&&(!stackTable||stackTable.count>owner.stackTableCapacity))return finish(0,"primary-owner-profile");
+   if(owner.recordBytes!==materials.secondaryRecordBytes||owner.dielectric!==materials.secondaryDielectric||owner.medium!==medium||(sourceHeight&&!owner.sourceHeight)||(owner.zeroAlphaOnly&&!zeroAlpha)||owner.hasStackTable&&(!stackTable||owner.mixedStack!==stackTable.mixed||stackTable.count>owner.stackTableCapacity))return finish(0,"primary-owner-profile");
    if(owner.compact&&!this.compactProfile(world,materials,zeroAlpha))return finish(0,"compact-current-profile");
    let cap=Math.min(owner.capacity,zeroAlpha?materials.secondaryDirectSpanCapacity:materials.hitCapacity,this.graphics.device.limits.maxComputeWorkgroupsPerDimension*32);
    if(requiresLocal){
@@ -1282,13 +1209,6 @@ export class SecondaryTransport {
      if(query.hasAlphaTestedGeometry)cap=Math.min(cap,world.owner.admittedInlineAlphaCapacity(world));
    }
    return finish(cap,cap>0?"ready":"actual-alpha-or-capacity-zero");
- }
- /** Only a current admitted compact consumer authorizes the GI producer to
-  * replace its first query with a shareable canonical fact. Cold/legacy
-  * consumers retain their existing exact path, not two simultaneous owners. */
- canBorrowCompactSourceFacts(world:WorldSceneQuerySnapshot):boolean{
-   const q=world.query,m=world.fullMaterials?.materials,own=this.owner;
-   return !this.closed&&world.ready&&world.epochsConsistent&&!world.command.closed&&!!q&&!!m&&!!own?.valid&&own.compact&&own.exact.ready!==null&&q.hasQualifiedZeroAlphaGeometry(world.command)&&(!own.zeroAlphaOnly||!q.hasAlphaTestedGeometry)&&m.secondaryExact&&m.compactExactReady(q);
  }
  /** Entire prospective reflection replacement is evaluated against real
   * governor headroom and recovery events; replacing overlap exceeding the
@@ -1370,24 +1290,11 @@ export class SecondaryTransport {
    try{const owner=new MaterialPacketOwner(this.graphics,count,routes);reservation.commitSync("secondary-native-packets",bytes);this.materialPacketOwner=owner;owner.observe(command);if(old)this.trackRetire(old.retire());return owner;}
    finally{reservation.releaseAll();}
  }
- private preparePhysicalChartEvaluation(command:GPUCommandContext,count:number):GPUBuffer|null{
+ private prepareOpticalSamples(command:GPUCommandContext,count:number):GPUBuffer|null{
    if(this.closed||command.closed||!Number.isSafeInteger(count)||count<1)return null;
-   const old=this.physicalChartEvaluationOwner;if(old?.valid&&old.capacity>=count){old.observe(command);return old.buffer;}
-   const bytes=count*16,limits=this.graphics.device.limits;
-   if(!Number.isSafeInteger(bytes)||bytes>Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize))return null;
-   const {evaluation,reservation}=acquireResourceQuoteGroup(this.graphics.vram_governor,{items:[
-     {ownerKey:"secondary-physical-chart-response",bytes,overlappingIncumbentBytes:old?.valid?old.byteLength:0}
-   ]});if(evaluation.status!=="ready"||!reservation)return null;
-   try{const owner=new PhysicalChartEvaluationOwner(this.graphics,count);
-     reservation.commitSync("secondary-physical-chart-response",bytes);this.physicalChartEvaluationOwner=owner;owner.observe(command);
-     if(old)this.trackRetire(old.retire());return owner.buffer;
-   }finally{reservation.releaseAll();}
- }
- private prepareOpticalSamples(command:GPUCommandContext,count:number,connection:boolean,adaptive=false):GPUBuffer|null{
-   if(this.closed||command.closed||!Number.isSafeInteger(count)||count<1)return null;
-   const bytes=count*(connection?GI_OPTICAL_CONNECTION_BYTES:adaptive?GI_OPTICAL_ADAPTIVE_BYTES:GI_OPTICAL_SAMPLE_BYTES);
+   const bytes=count*GI_OPTICAL_SAMPLE_BYTES;
    const old=this.opticalSampleOwner;
-   if(old?.valid&&old.capacity>=count&&old.connection===connection&&old.adaptive===adaptive){old.observe(command);return old.buffer;}
+   if(old?.valid&&old.capacity>=count){old.observe(command);return old.buffer;}
    const limits=this.graphics.device.limits;
    if(!Number.isSafeInteger(bytes)||bytes>Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize))return null;
    const {evaluation,reservation}=acquireResourceQuoteGroup(this.graphics.vram_governor,{items:[
@@ -1395,7 +1302,7 @@ export class SecondaryTransport {
    ]});
    if(evaluation.status!=="ready"||!reservation)return null;
    try{
-     const owner=new OpticalSampleOutputOwner(this.graphics,count,connection,adaptive);
+     const owner=new OpticalSampleOutputOwner(this.graphics,count);
      reservation.commitSync("secondary-optical-guide",bytes);this.opticalSampleOwner=owner;owner.observe(command);
      if(old)this.trackRetire(old.retire());return owner.buffer;
    }finally{reservation.releaseAll();}
@@ -1437,8 +1344,8 @@ export class SecondaryTransport {
    const stackTable=dielectric?this.uniformStackForCommand(command):null;
    // Reuse a previously admitted full owner until the common resource quote
    // admits the compact replacement, instead of speculative allocation here.
-   const useTable=this.owner?.valid&&this.owner.dielectric===dielectric&&this.owner.recordBytes===recordBytes&&this.owner.medium===medium&&!this.owner.uniformStack&&this.owner.capacity>=wanted?null:stackTable;
-   const scratch=this.reservePrimary(wanted,allowSmaller,recordBytes,dielectric,medium,sourceHeight,zeroAlpha,useTable?.count??null,Boolean(this.owner?.compact&&zeroAlpha));
+   const useTable=this.owner?.valid&&this.owner.dielectric===dielectric&&this.owner.recordBytes===recordBytes&&this.owner.medium===medium&&!this.owner.hasStackTable&&this.owner.capacity>=wanted?null:stackTable;
+   const scratch=this.reservePrimary(wanted,allowSmaller,recordBytes,dielectric,medium,sourceHeight,zeroAlpha,useTable?.count??null,Boolean(this.owner?.compact&&zeroAlpha),useTable?.mixed??false);
    if(!scratch||!this.owner!.publishPathArena(command,useTable))return null;
    this.owner!.observe(command);return scratch;
  }
@@ -1451,6 +1358,7 @@ export class SecondaryTransport {
    sourceHeight:boolean,zeroAlpha:boolean,
    uniformTableCount:number|null,
    compact:boolean,
+   mixed:boolean,
    reservation?: GpuVramGroupReservation
  ): SecondaryTransportScratch | null {
    if (this.closed || wanted < 1) {
@@ -1459,7 +1367,7 @@ export class SecondaryTransport {
    const compatible =
      this.owner?.recordBytes === recordBytes &&
      this.owner.dielectric === dielectric &&
-     this.owner.medium === medium&&(!sourceHeight||this.owner.sourceHeight)&&(!this.owner.zeroAlphaOnly||zeroAlpha)&&this.owner.uniformStack===(uniformTableCount!==null)&&this.owner.stackTableCapacity>=(uniformTableCount??0)&&this.owner.compact===compact;
+     this.owner.medium === medium&&(!sourceHeight||this.owner.sourceHeight)&&(!this.owner.zeroAlphaOnly||zeroAlpha)&&this.owner.hasStackTable===(uniformTableCount!==null)&&this.owner.mixedStack===mixed&&this.owner.stackTableCapacity>=(uniformTableCount??0)&&this.owner.compact===compact;
    if (!compatible || !this.owner || !this.owner.valid || this.owner.capacity < wanted) {
      // Do not cancel an in-flight same-profile creation for a moving demand upper bound.
      if(compatible&&this.owner?.valid&&!this.owner.exact.ready&&this.owner.exact.failure===null)return null;
@@ -1470,16 +1378,16 @@ export class SecondaryTransport {
        (reservation ? 0 : this.auxiliaryBytes(medium));
      const limits = this.graphics.device.limits;
      const maxBinding = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
-     const largestRow = Math.max(recordBytes, giForwardPathBytes(dielectric, medium,uniformTableCount!==null));
+     const largestRow = Math.max(recordBytes, giForwardPathBytes(dielectric, medium,uniformTableCount!==null&&!mixed,mixed));
      const capacity = admittedBatch(
        wanted,
        (count) =>
          count * largestRow <= maxBinding &&
-         giForwardPathArenaBytes(count,dielectric,medium,uniformTableCount!==null,uniformTableCount??0)<=maxBinding &&
+         giForwardPathArenaBytes(count,dielectric,medium,uniformTableCount!==null&&!mixed,uniformTableCount??0,mixed)<=maxBinding &&
          (compact?giCompactFactArenaLayout(count,limits.minStorageBufferOffsetAlignment??256).bytes:giSourceHeightHitBytes(count,sourceHeight)) <= maxBinding &&
          (compact?giCompactMaterialArenaLayout(count,recordBytes>GI_SECONDARY_MATERIAL_BYTES?count:0).bytes:count*recordBytes)<=maxBinding &&
          count <= limits.maxComputeWorkgroupsPerDimension * 32 &&
-         sharedBytes(this.graphics.device,count, recordBytes, dielectric, medium,sourceHeight,zeroAlpha,uniformTableCount,compact) <= remaining
+         sharedBytes(this.graphics.device,count, recordBytes, dielectric, medium,sourceHeight,zeroAlpha,uniformTableCount,compact,mixed) <= remaining
      );
      if (
        capacity >= (allowSmaller ? 1 : wanted) &&
@@ -1492,7 +1400,7 @@ export class SecondaryTransport {
          recordBytes,
          dielectric,
          medium,
-         sourceHeight,zeroAlpha,uniformTableCount,compact,
+         sourceHeight,zeroAlpha,uniformTableCount,compact,mixed,
          reservation,old?.exact.ready??undefined
        );
        if (old) {
@@ -1504,7 +1412,7 @@ export class SecondaryTransport {
      !this.owner?.valid ||
      this.owner.recordBytes !== recordBytes ||
      this.owner.dielectric !== dielectric ||
-     this.owner.medium !== medium || (sourceHeight&&!this.owner.sourceHeight)||(this.owner.zeroAlphaOnly&&!zeroAlpha)||this.owner.uniformStack!==(uniformTableCount!==null)||this.owner.stackTableCapacity<(uniformTableCount??0)||this.owner.compact!==compact||
+     this.owner.medium !== medium || (sourceHeight&&!this.owner.sourceHeight)||(this.owner.zeroAlphaOnly&&!zeroAlpha)||this.owner.hasStackTable!==(uniformTableCount!==null)||this.owner.mixedStack!==mixed||this.owner.stackTableCapacity<(uniformTableCount??0)||this.owner.compact!==compact||
      (!allowSmaller && this.owner.capacity < wanted)
    ) {
      return null;
@@ -1601,31 +1509,12 @@ export class SecondaryTransport {
    const device=this.graphics.device;
    const grid=this.resolveGrid(command,input.lights,input.referenceCamera,input.lightGrid,input.materials,(input.directEnvironment??(input.physical!==null))||(input.lights.source?.elements.length??0)>0);
    const physical=input.physical,medium=input.mediumEnabled===true||input.fog?.enabled===true;
-   // The current chart has no qualified participating-medium continuation.
-   // Its inactive bank must not be written/read for every actual gas path.
-   const lightingField=input.lightingField&&input.lightingField.commandId===command.id&&input.lightingField.lease===input.worldQuery.epochs.leaseSerial&&captureSceneFieldCandidate()&&device.limits.maxStorageBuffersPerShaderStage>=(grid?10:8)?input.lightingField:null;
-   const visibleLighting=input.visibleLighting&&input.visibleLighting.lighting.commandId===command.id&&
-     captureSceneFieldCandidate()&&device.limits.maxStorageBuffersPerShaderStage>=(grid?11:9)&&
-     input.visibleLighting.viewProjection.length===16&&input.visibleLighting.inverseViewProjection.length===16?input.visibleLighting:null;
-   const sceneField=lightingField!==null||visibleLighting!==null;
-   // The current scene field replaces the complete wide ordinary response;
-   // the old strict chart/cache is retained solely for independent controls.
-   const cache=!sceneField&&!compact&&!medium&&device.limits.maxStorageBuffersPerShaderStage>=(grid?16:14)?input.cache:null;
-   const stageArgs=[physical!==null,cache!==null,grid!==null,physical?.clouds!=null,input.materials.secondaryExtended,input.materials.secondaryDielectric,medium] as const;
-   const baseTask=prepare(device,...stageArgs,false,compact,compact,sceneField,visibleLighting!==null);
-   const candidate=!sceneField&&input.requestOpticalConnection===true&&input.materials.secondaryDielectric&&!medium?prepare(device,...stageArgs,true,false,false):null;
-   const connectionReady=candidate?.ready!=null;
-   // Separate capture-only PSOs; normal rendering never waits on or pays
-   // their extra register/control flow. Even an unavailable candidate
-   // falls back to the original valid physical solver.
-   // Only the new independent *complete physical* source observations may
-   // reconstruct a compact ordinary outgoing. The observer/strict source
-   // consumers explicitly disable it; the former mixed-cache RR predictor
-   // has no production dispatch or persistent owner.
-   // Compile asynchronously during the exact startup, but never admit a provisional
-   // response to startup or required consumers. This removes a warmup-only gate.
-   const {chartCache,chartTask}=resolveCurrentPhysicalChartProfile(device,input,compact&&!sceneField,input.materials.secondaryDielectric,medium);
-   return {grid,cache,lightingField,visibleLighting,sceneField,task:connectionReady?candidate!:baseTask,connectionReady,chartCache,chartTask};
+   const lightingField=(input.lightingField&&input.lightingField.commandId===command.id&&input.lightingField.lease===input.worldQuery.epochs.leaseSerial)&&device.limits.maxStorageBuffersPerShaderStage>=(grid?10:8)?input.lightingField:null;
+   const sceneField=lightingField!==null;
+   const sourceRayDemand=Boolean(compact&&lightingField?.sourceRayDemand)&&device.limits.maxStorageBuffersPerShaderStage>=16;
+   const stageArgs=[physical!==null,grid!==null,physical?.clouds!=null,input.materials.secondaryExtended,input.materials.secondaryDielectric,medium] as const;
+   const task=prepare(device,...stageArgs,compact,compact,sceneField,sourceRayDemand);
+   return {grid,lightingField,sceneField,sourceRayDemand,task};
  }
  prepareCurrentProfile(command:GPUCommandContext,input:SecondaryTransportProfileInput):SecondaryTransportProfileReadiness|null{
    if(this.closed||command.closed||input.worldQuery.command!==command||!input.worldQuery.ready||!input.worldQuery.epochsConsistent||
@@ -1782,13 +1671,18 @@ export class SecondaryTransport {
    const data=new Float32Array(size/4),ints=new Uint32Array(data.buffer),bytesView=new Uint8Array(data.buffer);
    const finite=boxes.every(b=>b.min.every((v,j)=>Number.isFinite(v)&&Number.isFinite(b.max[j])&&v<=b.max[j]!&&Math.abs(v)<=3.402823466e38&&Math.abs(b.max[j]!)<=3.402823466e38));
    ints[0]=boxes.length;ints[1]=Number(source?.complete===true&&finite);ints[2]=lease;ints[3]=certs.length;
-   if(finite)for(let j=0;j<boxes.length;j++){const b=boxes[j]!;data.set(b.min,4+j*8);data.set(b.max,8+j*8);}
+   if(finite)for(let j=0;j<boxes.length;j++){const b=boxes[j]!;data.set(b.min,4+j*8);data.set(b.max,8+j*8);ints[7+j*8]=0xffffffff;}
+   // The existing AABB padding words directly name the current ordinal and
+   // certificate. No new allocation/membership table or variable record scan
+   // per interface. Zero cert means this actual box has no qualified shell.
+   for(const solid of source?.solidSources??[]){if(solid.boxIndex<boxes.length&&solid.ordinal<0x7fffffff)ints[7+solid.boxIndex*8]=(solid.ordinal|0x80000000)>>>0;}
    let at=4+boxes.length*8;
    // Strictly non-zero certified volume IDs (>= 1); disjoint components within
    // one instance receive consecutive distinct IDs [volumeBaseId .. +count-1].
    let nextVolumeId = 1;
    for (const entry of certs) {
      const { s, kind, proof } = entry;
+     if(s.boxIndex<boxes.length&&s.ordinal<0x7fffffff){ints[7+s.boxIndex*8]=(s.ordinal|0x80000000)>>>0;ints[11+s.boxIndex*8]=at/4;}
      if (kind !== "certified" || !proof) {
        const flag =
          kind === "pending-topology"
@@ -2016,6 +1910,12 @@ export class SecondaryTransport {
      reason: resolvedState === SECONDARY_TASK_STATE.COMPLETE ? null : reason,
      closure: mergedClosure
    });
+ }
+
+ /** Read the actual single physical source batch, never its aggregated GI
+  * domain receipt (world and screen have distinct actual work counts). */
+ domainTaskBatchReceipt(command:GPUCommandContext,domain:SecondaryTransportDomain,batchKey:string):SecondaryDomainTaskReceipt|null{
+   return this.commandDomainBatches.get(command.id)?.get(domain)?.get(batchKey)??null;
  }
 
  private ensureCommandDomainBatches(
@@ -2376,12 +2276,12 @@ export class SecondaryTransport {
    const s=borrowed;
    const exactBinding=(buffer:GPUBuffer):GPUBufferBinding=>s.compactMaterials?{buffer}:{buffer,size:input.count*recordBytes};
    let actualOutput=s.outgoing;
-   let opticalSamples=false;let opticalConnection=false;let opticalAdaptiveGuide=false;
+   let opticalSamples=false;
    if (this.auxiliaryBytes(medium) > this.graphics.vram_governor.transportAvailableBytes) {
      return pending("secondary binding and medium parameters exceed admission", null, SECONDARY_TASK_STATE.WAIT_BUDGET);
    }
    const aux=this.aux??(this.aux=new AuxiliaryOwner(this.graphics));aux.observe(command);
-   const {grid,cache,lightingField,visibleLighting,sceneField,task,connectionReady,chartCache,chartTask}=this.currentProfile(command,input,s.compactFacts&&s.compactMaterials);
+   const {grid,lightingField,sceneField,sourceRayDemand,task}=this.currentProfile(command,input,s.compactFacts&&s.compactMaterials);
    const sourceCount=grid?.lightCount??(input.lights.source?.elements.length??0);
    const physical=input.physical;
    const environmentDirect=input.directEnvironment??(physical!==null);
@@ -2393,12 +2293,14 @@ export class SecondaryTransport {
    if(p.events&&!s.events)return pending("typed event scratch unavailable",actualOutput);
    const events=p.events&&s.events?{pipelines:p.events,scratch:s.events}:null;
    const terminalEvents=events?.pipelines.terminalFrontier?events.scratch.terminal:null;
-   if(events?.pipelines.terminalFrontier&&!terminalEvents)return pending("current actual terminal frontier arena unavailable",actualOutput);
+   const optical=p.optical&&terminalEvents?.optical?{pipelines:p.optical,scratch:terminalEvents.optical,lanes:terminalEvents.lanes}:null;
+   if(p.optical&&!optical)return pending("actual solid interface scratch unavailable",actualOutput);
+   if((p.field||events?.pipelines.terminalFrontier)&&!terminalEvents)return pending("current actual terminal frontier arena unavailable",actualOutput);
    // Capture consumers read the prior frontier after seed; preserve those
    // actual diagnostic counters until the next partition instead.
    const fusedEventTail=events!==null&&input.diagnosticCensus===undefined&&input.diagnosticFirst===undefined&&!s.args.includes(input.primaryArgs);
    let activeGateIndex=0;
-   const flags=Number(input.lights.hasPublishedAuthoredRectSources)|(Number(sourceCount>0)<<1)|(Number(environmentDirect)<<4)|(Number(input.visibilityEnabled)<<5)|(Number(medium)<<6)|(Number(medium&&input.applyPrimaryMedium===true)<<7)|(Number(input.primaryVacuumQualified===true)<<8)|(Number(input.primaryMedium!==undefined)<<9)|(Number(input.applyPrimaryMedium===true)<<10)|(Number(input.environmentSource==="none"||input.environmentSource==="authored")<<11)|(Number(dielectric&&!captureAmortizationOff("revert.transport-owner-first"))<<12)|(Number(input.allowProvisionalIncident===true)<<15)|(Number(input.diagnosticCensus!==undefined)<<31);
+   const flags=Number(input.lights.hasPublishedAuthoredRectSources)|(Number(sourceCount>0)<<1)|(Number(environmentDirect)<<4)|(Number(input.visibilityEnabled)<<5)|(Number(medium)<<6)|(Number(medium&&input.applyPrimaryMedium===true)<<7)|(Number(input.primaryVacuumQualified===true)<<8)|(Number(input.primaryMedium!==undefined)<<9)|(Number(input.applyPrimaryMedium===true)<<10)|(Number(input.environmentSource==="none"||input.environmentSource==="authored")<<11)|(Number(dielectric&&!captureAmortizationOff("revert.transport-owner-first"))<<12)|(Number(input.worldDiffuseRecurrence===true)<<14)|(Number(input.diagnosticCensus!==undefined)<<31);
    const leaseSerial = input.worldQuery.epochs?.leaseSerial ?? 0;
    const writeWave=(value:number)=>{const u=command.allocateStagingSlice(new Uint32Array([input.frameIndex,input.count,leaseSerial,value]),4,65536);command.copyBufferToBuffer(u.buffer,u.offset,aux.wave,0,16);};
    let boundsReceipt:BoundsPublication|null=null;
@@ -2414,14 +2316,11 @@ export class SecondaryTransport {
      deltaGrid:grid,
      deltaProfile:map===null?0:GI_DELTA_SOURCE_ENABLED|((sourceCount>0||grid)?GI_DELTA_SOURCE_GRID:0)|(environmentDirect?GI_DELTA_SOURCE_CELESTIAL:0)|
         (input.environmentSource!=="authored"&&input.environmentSource!=="none"&&!input.authoredEnvironment&&!physical?.clouds&&!physical?.ibl?.hasDynamicSkyContent?GI_DELTA_SOURCE_CLEAR_SKY:0),
-     // Current event lane scratch has no live consumer before the partition.
-     // Authored sky's real environment ABI proves Air disabled; shader rechecks.
-     analyticDebt:input.environmentSource==="authored"?events?.scratch.lanes:undefined,
      map,compactHits:s.compactFacts,
      args,
      count: input.count,
      dielectric,
-     primaryOrigins: input.primaryOrigins ?? s.zeroOrigins,
+     primaryOrigins: input.primaryOrigins,
      primary: map === null,
      applyPrimaryMedium: input.applyPrimaryMedium === true,
      primaryCameraPresentation: input.primaryCameraPresentation === true,
@@ -2490,7 +2389,7 @@ export class SecondaryTransport {
      }
      // A single physical NEE request stream is shared by mutually exclusive
      // classified event kernels. The exact visibility queue is resolved once.
-     const buildGenerator=(pipeline:GPUComputePipeline,typedArgs:GPUBuffer|null,ordinary:boolean)=>{
+     const buildGenerator=(pipeline:GPUComputePipeline,typedArgs:GPUBuffer|null,ordinary:boolean,typedLanes?:GPUBuffer)=>{
        const extra=sourceGroups(pipeline);if(!extra)return null;
        return {
          dispatch:typedArgs??args,dispatchOffset:16,generate:pipeline,
@@ -2507,17 +2406,18 @@ export class SecondaryTransport {
            {binding:9,resource:{buffer:hits}},
            {binding:10,resource:exactBinding(exact)},
            {binding:11,resource:{buffer:s.paths}},
-           ...(typedArgs&&events?[{binding:12,resource:{buffer:events.scratch.lanes}},{binding:13,resource:{buffer:typedArgs,size:16}}]:map?[{binding:12,resource:{buffer:map}},{binding:13,resource:{buffer:args,size:16}}]:[]),
+           ...(typedArgs&&events?[{binding:12,resource:{buffer:typedLanes??events.scratch.lanes}},{binding:13,resource:{buffer:typedArgs,size:16}}]:map?[{binding:12,resource:{buffer:map}},{binding:13,resource:{buffer:args,size:16}}]:[]),
            ...(dielectric&&!ordinary&&boundsReceipt?[{binding:14,resource:{buffer:boundsReceipt.buffer,size:boundsReceipt.size}}]:[])
          ],
          ...(extra.length?{extraGroups:()=>extra}:{})
        };
      };
      const generator=map?p.continuedDirect:p.direct;
-     const complex=buildGenerator(generator,events?.scratch.complexArgs??null,false);
+     const complex=buildGenerator(generator,optical?.scratch.residualArgs??events?.scratch.complexArgs??null,false,optical?.lanes);
+     const solid=optical?buildGenerator(map?optical.pipelines.continuedDirect:optical.pipelines.direct,optical.scratch.solidArgs,false,optical.lanes):null;
      const ordinary=events?buildGenerator(map?events.pipelines.ordinary.continuedDirect:events.pipelines.ordinary.direct,events.scratch.ordinaryArgs,true):null;
-     if(!complex||(events&&!ordinary))return {result:s.zeroDirect,ready:false,encode:null};
-     const plan=local.prepareCustom(command,{query:input.query,capacity:input.count,countResetByFrontier:events!==null,...(ordinary??complex),...(ordinary?{additionalGenerators:[complex]}:{})});
+     if(!complex||(events&&!ordinary)||(optical&&!solid))return {result:s.zeroDirect,ready:false,encode:null};
+     const plan=local.prepareCustom(command,{query:input.query,capacity:input.count,countResetByFrontier:events!==null,...(ordinary??complex),...(ordinary?{additionalGenerators:[...(solid?[solid]:[]),complex]}:{})});
      if (!plan) {
        return { result: s.zeroDirect, ready: false, encode: null };
      }
@@ -2535,17 +2435,13 @@ export class SecondaryTransport {
    // the optional optical output is charged. No guide allocation may
    // turn an otherwise feasible physical path into a capacity wait.
    if(input.primaryCameraPresentation===true&&dielectric&&input.requestOpticalSamples===true&&initialPlan.ready&&contMediumReady){
-     const wantAdaptive=input.requestOpticalAdaptiveGuide===true;
-     const wantConnection=!wantAdaptive&&input.requestOpticalConnection===true&&!medium&&connectionReady;
-     let guide=this.prepareOpticalSamples(command,input.count,wantConnection,wantAdaptive);
-     opticalConnection=wantConnection&&guide!==null;opticalAdaptiveGuide=wantAdaptive&&guide!==null;
-     if((wantConnection||wantAdaptive)&&!guide)guide=this.prepareOpticalSamples(command,input.count,false);
+     const guide=this.prepareOpticalSamples(command,input.count);
      if(guide){actualOutput=guide;opticalSamples=true;}
    }
    // Bit 2 (directReady) is only inspected by seed/continuedSeed; p.init, p.first,
    // and p.direct/p.continuedDirect do not read bit 2, so one staging upload before
    // the coalesced compute pass serves the entire chunk without mid-pass copies.
-   writeWave((initialPlan.ready ? flags | (Number(directDemand) << 2) : flags)|(opticalSamples?GI_OPTICAL_SAMPLE_WAVE_BIT:0)|(opticalConnection?GI_OPTICAL_CONNECTION_WAVE_BIT:0)|(opticalAdaptiveGuide?GI_OPTICAL_ADAPTIVE_WAVE_BIT:0));
+   writeWave((initialPlan.ready ? flags | (Number(directDemand) << 2) : flags)|(opticalSamples?GI_OPTICAL_SAMPLE_WAVE_BIT:0));
    if (p.init && boundsReceipt) {
      const pass = command.beginComputePass({ label: "Shared actual initial medium identity" }, 400);
      pass.setPipeline(p.init);
@@ -2555,7 +2451,7 @@ export class SecondaryTransport {
          entries: [
            { binding: 0, resource: { buffer: s.paths } },
            { binding: 1, resource: { buffer: input.primaryMedium ?? s.zeroMedium } },
-           { binding: 2, resource: { buffer: input.primaryOrigins ?? s.zeroOrigins } },
+           { binding: 2, resource: { buffer: input.primaryOrigins } },
            { binding: 3, resource: { buffer: boundsReceipt.buffer, size: boundsReceipt.size } },
            { binding: 4, resource: { buffer: input.primaryArgs, size: 16 } },
            { binding: 5, resource: { buffer: aux.wave } }
@@ -2589,69 +2485,53 @@ export class SecondaryTransport {
      input.authoredEnvironment??(physical?.ibl?.hasDynamicSkyContent?physical.ibl.views.skyCloudField:aux.blackView);
    const envEntries:GPUBindGroupEntry[]=physical?[{binding:2,resource:sky},{binding:3,resource:{buffer:physical.parameters}},
      {binding:4,resource:physical.luts.views.transmittance},{binding:5,resource:physical.atmosphereView?.skyView??physical.luts.views.worldSkyView},{binding:7,resource:physical.luts.sampler}]:[{binding:2,resource:sky}];
-   if(visibleLighting&&aux.visibleLightingPublication!==visibleLighting.lighting){
-     const words=new Uint32Array(36),f=new Float32Array(words.buffer);
-     f.set(Array.from(visibleLighting.viewProjection),0);f.set(Array.from(visibleLighting.inverseViewProjection),16);
-     words[32]=visibleLighting.sourceFrameIndex;
-     const upload=command.allocateStagingSlice(words,4,65536);command.copyBufferToBuffer(upload.buffer,upload.offset,aux.visibleProjection,0,144);
-     aux.visibleLightingPublication=visibleLighting.lighting;
-     command.onAborted.addOne(()=>{if(aux.visibleLightingPublication===visibleLighting.lighting){aux.visibleLightingPublication=null;aux.visibleLightingViews=null;}});
-   }
-   if(visibleLighting&&(aux.visibleLightingViews?.publication!==visibleLighting.lighting||
-     aux.visibleLightingViews.visibilityKeyTexture!==visibleLighting.visibilityKey||
-     aux.visibleLightingViews.depthTexture!==visibleLighting.depth||
-     aux.visibleLightingViews.gbufRt2Texture!==visibleLighting.gbufRt2)){
-     aux.visibleLightingViews={
-       publication:visibleLighting.lighting,
-       visibilityKeyTexture:visibleLighting.visibilityKey,
-       depthTexture:visibleLighting.depth,
-       gbufRt2Texture:visibleLighting.gbufRt2,
-       incident:visibleLighting.lighting.incident.createView(),
-       solar:visibleLighting.lighting.solar.createView(),
-       visibilityKey:visibleLighting.visibilityKey.createView(),
-       depth:visibleLighting.depth.createView(),
-       gbufRt2:visibleLighting.gbufRt2.createView()
-     };
-   }
-   const visibleEntries:GPUBindGroupEntry[]=visibleLighting&&aux.visibleLightingViews?[
-     {binding:1,resource:{buffer:aux.visibleProjection}},
-     {binding:2,resource:aux.visibleLightingViews.incident},
-     {binding:3,resource:aux.visibleLightingViews.solar},
-     {binding:4,resource:aux.visibleLightingViews.visibilityKey},
-     {binding:5,resource:aux.visibleLightingViews.depth},
-     {binding:6,resource:aux.visibleLightingViews.gbufRt2},
-     {binding:7,resource:{buffer:input.query.physicalOrdinalBuffer}}
-   ]:[];
-   const cacheEntries:GPUBindGroupEntry[]=sceneField?[{binding:0,resource:{buffer:lightingField?.geometry??s.zeroDirect}},...visibleEntries]:cache?[cache.keys,cache.life,cache.geometry,cache.material,cache.indirect,cache.sun,cache.worldUniform,cache.local].map((buffer,binding)=>({binding,resource:{buffer}})):[];
-   const chartP=events&&chartCache?chartTask?.ready??null:null;
-   const chartBuffer=chartP?this.preparePhysicalChartEvaluation(command,input.count):null;
-   const chartGate=input.allowProvisionalIncident!==true?"strict":!input.physicalChartCache?.physicalChartEnabled?"no-current-publication":!chartCache?"profile-unavailable":!events?"no-event-frontier":!chartP?(chartTask?.failure!=null?"pipeline-failed: "+String(chartTask.failure):"pipeline-pending"):!chartBuffer?"scratch-unavailable":"active";
-   const chartGroup=chartBuffer&&chartP&&chartCache?this.bindingGroup(chartP.evaluate,1,{entries:[chartCache.keys,chartCache.life,chartCache.geometry,chartCache.material,chartCache.indirect,chartCache.sun,chartCache.worldUniform,chartCache.local].map((buffer,binding)=>({binding,resource:{buffer}}))}):null;
-   const runPhysicalChart=(rays:GPUBuffer,hits:GPUBuffer,exact:GPUBuffer,sharedPass?:GPUComputePassEncoder)=>{
-     if(!chartBuffer||!chartP||!chartGroup||!events)return;
-     const pipeline=chartP.evaluate,args=events.scratch.ordinaryArgs;
-     const pass=sharedPass??command.beginComputePass({label:"Shared current complete physical chart response"},400);
-     pass.setPipeline(pipeline);pass.setBindGroup(0,this.bindingGroup(pipeline,0,{entries:[
-       {binding:0,resource:{buffer:args,size:16}},{binding:1,resource:{buffer:aux.wave}},
-       {binding:2,resource:{buffer:rays}},{binding:3,resource:{buffer:hits}},
-       {binding:4,resource:exactBinding(exact)},{binding:5,resource:{buffer:s.paths}},
-       {binding:6,resource:{buffer:events.scratch.lanes}},{binding:7,resource:{buffer:chartBuffer}}
-     ]}));pass.setBindGroup(1,chartGroup);pass.dispatchWorkgroupsIndirect(args,0);
-     if(!sharedPass)pass.end();
-   };
+   const cacheEntries:GPUBindGroupEntry[]=lightingField?[{binding:0,resource:{buffer:lightingField.geometry}},...(sourceRayDemand?[{binding:1,resource:{buffer:lightingField.sourceRayDemand!}},{binding:2,resource:{buffer:input.query.instanceSource.sourceSnapshot}}]:[])]:[];
    const gridEntries:GPUBindGroupEntry[]=grid?[{binding:0,resource:{buffer:grid.uniform}},{binding:1,resource:{buffer:grid.records}},{binding:2,resource:{buffer:grid.gridData}}]:[];
    const groups=(pipe:GPUComputePipeline)=>({cache:this.bindingGroup(pipe,1,{entries:cacheEntries}),env:this.bindingGroup(pipe,2,{entries:envEntries}),
      source:grid?this.bindingGroup(pipe,3,{entries:gridEntries}):null});
    const firstGroups=groups(p.first),termGroups=groups(p.terminal);
    const ordinaryTermGroups=events?groups(events.pipelines.ordinary.terminal):null;
    const groupsForTerminal=(pipeline:GPUComputePipeline)=>pipeline===p.terminal?termGroups:ordinaryTermGroups!;
-   const bindTerminal=(pipe:GPUComputePipeline,args:GPUBuffer,rays:GPUBuffer,hits:GPUBuffer,legacy:GPUBufferBinding,exact:GPUBuffer,map:GPUBuffer|null,scatterArgs?:GPUBuffer)=>this.bindingGroup(pipe,0,{entries:[
+   const bindTerminal=(pipe:GPUComputePipeline,args:GPUBuffer,rays:GPUBuffer,hits:GPUBuffer,legacy:GPUBufferBinding,exact:GPUBuffer,map:GPUBuffer|null,scatterArgs?:GPUBuffer,primaryResidualMap?:GPUBuffer)=>this.bindingGroup(pipe,0,{entries:[
      {binding:0,resource:{buffer:args,size:16}},{binding:1,resource:{buffer:rays}},{binding:2,resource:{buffer:hits}},
-     ...(cache?[{binding:3,resource:{buffer:s.cachedIndirect,size:input.count*16}}]:sceneField?[{binding:3,resource:{buffer:s.screenCandidates,size:input.count*16+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES}}]:[]),{binding:4,resource:{buffer:aux.wave}},{binding:5,resource:{buffer:actualOutput}},{binding:6,resource:{buffer:s.paths}},
+     ...(sceneField?[{binding:3,resource:{buffer:s.screenCandidates,size:input.count*16+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES}}]:[]),{binding:4,resource:{buffer:aux.wave}},{binding:5,resource:{buffer:actualOutput}},{binding:6,resource:{buffer:s.paths}},
      ...(map?[{binding:7,resource:{buffer:map}},{binding:8,resource:{buffer:args,size:16}},{binding:9,resource:exactBinding(exact)}]:
-       [{binding:7,resource:exactBinding(exact)},{binding:8,resource:{buffer:input.primaryOrigins??s.zeroOrigins}}]),
+       [{binding:7,resource:exactBinding(exact)},{binding:8,resource:{buffer:input.primaryOrigins}},...(primaryResidualMap?[{binding:9,resource:{buffer:primaryResidualMap}}]:[])]),
      ...(scatterArgs&&events?[{binding:10,resource:{buffer:events.scratch.lanes}},{binding:11,resource:{buffer:scatterArgs}}]:[])
    ]});
+   const fieldGroups=p.field?{
+     primary:{cache:this.bindingGroup(p.field.primary,1,{entries:cacheEntries}),env:this.bindingGroup(p.field.primary,2,{entries:envEntries})},
+     continued:{cache:this.bindingGroup(p.field.continued,1,{entries:cacheEntries}),env:this.bindingGroup(p.field.continued,2,{entries:envEntries})}
+   }:null;
+   const runCurrentField=(pass:GPUComputePassEncoder,rays:GPUBuffer,hits:GPUBuffer,exact:GPUBuffer,args:GPUBuffer,map:GPUBuffer|null)=>{
+     if(!p.field||!terminalEvents||!fieldGroups)return;
+     const pipeline=map?p.field.continued:p.field.primary,g=map?fieldGroups.continued:fieldGroups.primary;
+     if(!map){
+       pass.setPipeline(p.field.reset);
+       pass.setBindGroup(0,this.bindingGroup(p.field.reset,0,{entries:[{binding:0,resource:{buffer:terminalEvents.ordinaryArgs}}]}));
+       pass.dispatchWorkgroups(1);
+     }
+     pass.setPipeline(pipeline);
+     pass.setBindGroup(0,this.bindingGroup(pipeline,0,{entries:[
+       {binding:0,resource:{buffer:args,size:16}},{binding:1,resource:{buffer:rays}},{binding:2,resource:{buffer:hits}},
+       {binding:3,resource:{buffer:s.screenCandidates,size:input.count*16+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES}},
+       {binding:4,resource:{buffer:aux.wave}},{binding:5,resource:{buffer:actualOutput}},{binding:6,resource:{buffer:s.paths}},
+       {binding:7,resource:exactBinding(exact)},{binding:8,resource:{buffer:map??input.primaryOrigins}},
+       ...(!map?[{binding:9,resource:{buffer:terminalEvents.lanes}},{binding:10,resource:{buffer:terminalEvents.ordinaryArgs}}]:[])
+     ]}));
+     pass.setBindGroup(1,g.cache);pass.setBindGroup(2,g.env);
+     pass.dispatchWorkgroupsIndirect(args,16);
+   };
+   const runPrimaryOutgoing=(pass:GPUComputePassEncoder)=>{
+     runCurrentField(pass,input.primaryRays,input.primaryHits,input.primaryExactMaterials,input.primaryArgs,null);
+     const residual=p.field?terminalEvents:null;
+     const args=residual?.ordinaryArgs??input.primaryArgs;
+     pass.setPipeline(p.first);
+     pass.setBindGroup(0,bindTerminal(p.first,args,input.primaryRays,input.primaryHits,input.primaryLegacyStatus,input.primaryExactMaterials,null,undefined,residual?.lanes));
+     pass.setBindGroup(1,firstGroups.cache);pass.setBindGroup(2,firstGroups.env);
+     if(firstGroups.source)pass.setBindGroup(3,firstGroups.source);
+     pass.dispatchWorkgroupsIndirect(args,0);
+   };
    const runSourcePlan = (plan: PreparedSourcePlan, sharedPass?: GPUComputePassEncoder): boolean => {
      if (!plan.ready) {
        return false;
@@ -2667,6 +2547,17 @@ export class SecondaryTransport {
      }
      return true;
    };
+   const opticalBindings=(at:number):GPUBindGroupEntry[]=>optical?[{binding:at,resource:{buffer:optical.scratch.solidArgs}},{binding:at+1,resource:{buffer:optical.scratch.residualArgs}}]:[];
+   const splitOptical=(exact:GPUBuffer,sharedPass?:GPUComputePassEncoder)=>{
+     if(!optical||!events)return;
+     const pipe=optical.pipelines.split,ev=events.scratch;
+     const pass=sharedPass??command.beginComputePass({label:"Current actual closed solid interface and residual scatter"},400);
+     pass.setPipeline(pipe);pass.setBindGroup(0,this.bindingGroup(pipe,0,{entries:[
+       {binding:0,resource:{buffer:ev.complexArgs,size:16}},{binding:1,resource:{buffer:aux.wave}},{binding:2,resource:{buffer:s.paths}},
+       {binding:3,resource:exactBinding(exact)},{binding:4,resource:{buffer:ev.lanes}},{binding:5,resource:{buffer:optical.lanes}},
+       {binding:6,resource:{buffer:optical.scratch.solidArgs}},{binding:7,resource:{buffer:optical.scratch.residualArgs}}
+     ]}));pass.dispatchWorkgroupsIndirect(ev.complexArgs,16);if(!sharedPass)pass.end();
+   };
    const partition=(exact:GPUBuffer,args:GPUBuffer,map:GPUBuffer|null,parity:number,sharedPass?:GPUComputePassEncoder)=>{
      if(!events)return;
      const pass=sharedPass??command.beginComputePass({label:"Secondary actual physical event partition"},400);
@@ -2675,11 +2566,11 @@ export class SecondaryTransport {
      // counters and alternate frontier. Only the initial partition needs
      // a separate reset; no repeated reset dispatch in the wave loop.
      if(!map||!fusedEventTail){
-       const reset=fusedEventTail?pset.activeReset:pset.reset;
+       const reset=fusedEventTail?(broad?.activeReset??pset.activeReset):pset.reset;
        pass.setPipeline(reset);
        pass.setBindGroup(0,this.bindingGroup(reset,0,{entries:[{binding:0,resource:{buffer:s.args[parity]!}},{binding:1,resource:{buffer:ev.ordinaryArgs}},{binding:2,resource:{buffer:ev.complexArgs}},{binding:3,resource:{buffer:local?.diagnosticResources.args??ev.localDummy}},
          ...(fusedEventTail?[{binding:4,resource:{buffer:s.args[1-parity]!}},{binding:5,resource:{buffer:ev.gates}}]:[]),
-         ...(terminalEvents?[{binding:fusedEventTail?6:4,resource:{buffer:terminalEvents.ordinaryArgs}},{binding:fusedEventTail?7:5,resource:{buffer:terminalEvents.complexArgs}}]:[])]}));
+         ...(terminalEvents?[{binding:fusedEventTail?6:4,resource:{buffer:terminalEvents.ordinaryArgs}},{binding:fusedEventTail?7:5,resource:{buffer:terminalEvents.complexArgs}}]:[]),...(fusedEventTail&&broad?localMaintenanceBindings:[]),...opticalBindings(fusedEventTail?(broad?11:8):6)]}));
        pass.dispatchWorkgroups(1);
      }
      const pipeline=fusedEventTail?(map?pset.activeContinued:pset.activePrimary):(map?pset.continued:pset.primary);
@@ -2707,9 +2598,9 @@ export class SecondaryTransport {
        else command.copyBufferToBuffer(s.resetArgs,0,dstArgs,0,48);
      }
      const pass=sharedPass??command.beginComputePass({label:"Shared secondary compact physical continuation"},400);
-     const dispatchSeed=(pipeline:GPUComputePipeline,typedArgs:GPUBuffer|null,ordinary:boolean)=>{
-       const mediumGroup=medium&&!ordinary?seedMediumGroups.get(pipeline):null;
-       if(medium&&!ordinary&&!mediumGroup)throw new Error("Prepared current secondary gas direction binding unavailable");
+     const dispatchSeed=(pipeline:GPUComputePipeline,typedArgs:GPUBuffer|null,ordinary:boolean,solid=false,typedLanes?:GPUBuffer)=>{
+       const mediumGroup=medium&&!ordinary&&!solid?seedMediumGroups.get(pipeline):null;
+       if(medium&&!ordinary&&!solid&&!mediumGroup)throw new Error("Prepared current secondary gas direction binding unavailable");
        pass.setPipeline(pipeline);
        pass.setBindGroup(0,this.bindingGroup(pipeline,0,{entries:[
          ...(!map&&!typedArgs?[{binding:0,resource:{buffer:args,size:16}}]:[]),
@@ -2717,22 +2608,23 @@ export class SecondaryTransport {
          {binding:4,resource:exactBinding(exact)},{binding:5,resource:{buffer:localResult}},
          {binding:6,resource:{buffer:s.paths}},{binding:7,resource:{buffer:dstRays}},{binding:8,resource:{buffer:dstMap}},{binding:9,resource:{buffer:dstArgs}},
          {binding:10,resource:{buffer:actualOutput}},
-         ...(typedArgs&&events?[{binding:11,resource:{buffer:events.scratch.lanes}},{binding:12,resource:{buffer:typedArgs,size:16}}]:map?[{binding:11,resource:{buffer:map}},{binding:12,resource:{buffer:args,size:16}}]:[]),
-         ...(!map&&dielectric&&!ordinary?[{binding:13,resource:{buffer:input.primaryOrigins??s.zeroOrigins}}]:[]),
+         ...(typedArgs&&events?[{binding:11,resource:{buffer:typedLanes??events.scratch.lanes}},{binding:12,resource:{buffer:typedArgs,size:16}}]:map?[{binding:11,resource:{buffer:map}},{binding:12,resource:{buffer:args,size:16}}]:[]),
+         ...(!map&&dielectric&&!ordinary?[{binding:13,resource:{buffer:input.primaryOrigins}}]:[]),
          ...(dielectric&&!ordinary&&boundsReceipt?[{binding:14,resource:{buffer:boundsReceipt.buffer,size:boundsReceipt.size}}]:[]),
-         ...(cache?[{binding:15,resource:{buffer:s.cachedIndirect,size:input.count*16}}]:sceneField?[{binding:15,resource:{buffer:s.screenCandidates,size:input.count*16+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES}}]:chartBuffer&&chartP&&(pipeline===chartP.firstSeed||pipeline===chartP.continuedSeed)?[{binding:15,resource:{buffer:chartBuffer,size:input.count*16}}]:[])
+         ...(sceneField&&!solid?[{binding:15,resource:{buffer:s.screenCandidates,size:input.count*16+GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES}}]:[])
        ]}));
        if(mediumGroup)pass.setBindGroup(1,mediumGroup);
        pass.dispatchWorkgroupsIndirect(typedArgs??args,16);return true;
      };
-     if(events)dispatchSeed(chartBuffer&&chartP&&chartGroup?(map?chartP.continuedSeed:chartP.firstSeed):(map?events.pipelines.ordinary.continuedSeed:events.pipelines.ordinary.seed),events.scratch.ordinaryArgs,true);
-     dispatchSeed(map?p.continuedSeed:p.seed,events?.scratch.complexArgs??null,false);
+     if(events)dispatchSeed((map?events.pipelines.ordinary.continuedSeed:events.pipelines.ordinary.seed),events.scratch.ordinaryArgs,true);
+     if(optical)dispatchSeed(map?optical.pipelines.continuedSeed:optical.pipelines.seed,optical.scratch.solidArgs,false,true,optical.lanes);
+     dispatchSeed(map?p.continuedSeed:p.seed,optical?.scratch.residualArgs??events?.scratch.complexArgs??null,false,false,optical?.lanes);
      if(!sharedPass)pass.end();
      const tail=sharedPass??command.beginComputePass({label:"Shared secondary actual compact padding"},400);
-     const tailPipeline=fusedEventTail?events!.pipelines.tail:p.tail;
+     const tailPipeline=fusedEventTail?(broad?.tail??events!.pipelines.tail):p.tail;
      tail.setPipeline(tailPipeline);tail.setBindGroup(0,this.bindingGroup(tailPipeline,0,{entries:[{binding:0,resource:{buffer:dstRays}},{binding:1,resource:{buffer:dstArgs,size:16}},
        ...(fusedEventTail?[{binding:2,resource:{buffer:s.args[1-parity]!}},{binding:3,resource:{buffer:events!.scratch.ordinaryArgs}},{binding:4,resource:{buffer:events!.scratch.complexArgs}},{binding:5,resource:{buffer:local?.diagnosticResources.args??events!.scratch.localDummy}}]:[]),
-       ...(fusedEventTail&&terminalEvents?[{binding:6,resource:{buffer:terminalEvents.ordinaryArgs}},{binding:7,resource:{buffer:terminalEvents.complexArgs}}]:[])]}));
+       ...(fusedEventTail&&terminalEvents?[{binding:6,resource:{buffer:terminalEvents.ordinaryArgs}},{binding:7,resource:{buffer:terminalEvents.complexArgs}}]:[]),...(fusedEventTail&&broad?localMaintenanceBindings:[]),...(fusedEventTail?opticalBindings(broad?11:8):[])]}));
      // A nonempty actual input (even if all paths terminate) owns one reset.
      // A zero input follows an already reset frontier and must NOT execute a
      // maintenance workgroup per encoded empty wave. If resumed >64 waves,
@@ -2748,10 +2640,15 @@ export class SecondaryTransport {
            input.query,
            input.materials,
            input.count,
-           s.args[0],
-           captureSceneFieldCandidate()
+           s.args[0],true
          )
        : undefined;
+   const encodeDeferredPrimary=(sharedPass?:GPUComputePassEncoder):boolean=>{
+     if(input.primaryMaterialDeferred!==true)return true;
+     if(!s.compactFacts||!s.compactMaterials)return false;
+     if(sharedPass&&(!materialPackets||materialPackets.routeCount<2)){sharedPass.setPipeline(p.extensionReset);sharedPass.setBindGroup(0,this.bindingGroup(p.extensionReset,0,{entries:[{binding:0,resource:{buffer:s.extensionCounter}}]}));sharedPass.dispatchWorkgroups(1);}
+     return input.materials.encodeCompactExact(command,input.query,input.primaryRays,input.primaryHits,input.primaryExactMaterials,s.extensionCounter,input.count,input.primaryArgs,0,input.feedback,sharedPass,materialPackets);
+   };
    const receiptMode=(input.gateActualCountClear??this.gateActualCountClear)?"actual-count":"admitted-capacity";
    let broadReadiness:Readonly<Record<string,boolean|string|number>>|undefined;
    const record=(waves:number)=>{
@@ -2762,36 +2659,18 @@ export class SecondaryTransport {
        this.pendingBoundsReceipt = null;
      }
      const r=this.lastCommandReceipt;
-     if(r?.commandId===command.id&&r.mode===receiptMode){r.chunks++;r.admittedCount+=input.count;r.serviceWaves+=waves;r.encodedServiceWaves+=waves;r.typedEventExecution=r.typedEventExecution===true&&events!==null;r.terminalFrontier=r.terminalFrontier===true&&terminalEvents!==null;r.cachedIndirectBank=r.cachedIndirectBank===true||cache!==null;r.sceneLightingField=r.sceneLightingField===true||sceneField;r.visibleLightingField=r.visibleLightingField===true||visibleLighting!==null;r.physicalChart=r.physicalChart===true||chartBuffer!==null;r.materialPackets=r.materialPackets===true||materialPackets!==undefined;r.actualTailGated=r.actualTailGated===true&&fusedEventTail;r.zeroAlphaOwnerOnly=r.zeroAlphaOwnerOnly===true&&s.zeroAlphaOnly;r.sourceHeightOwner=r.sourceHeightOwner===true||s.sourceHeight;r.maxPrimaryCapacity=Math.max(r.maxPrimaryCapacity??0,s.capacity);r.boundsAllocations+=allocDelta;r.boundsUploads+=uploadDelta;}
-     else{this.lastCommandReceipt={commandId:command.id,mode:receiptMode,chunks:1,admittedCount:input.count,serviceWaves:waves,encodedServiceWaves:waves,actualCompactWork:"gpu-indirect-unread",typedEventExecution:events!==null,terminalFrontier:terminalEvents!==null,cachedIndirectBank:cache!==null,sceneLightingField:sceneField,visibleLightingField:visibleLighting!==null,physicalChart:chartBuffer!==null,materialPackets:materialPackets!==undefined,actualTailGated:fusedEventTail,zeroAlphaOwnerOnly:s.zeroAlphaOnly,sourceHeightOwner:s.sourceHeight,maxPrimaryCapacity:s.capacity,boundsAllocations:allocDelta,boundsUploads:uploadDelta,...(input.mediumBounds?{boundsSource:{complete:input.mediumBounds.complete,boxes:input.mediumBounds.boxes.length,boundaryComplete:input.mediumBounds.boundary?.complete??null,boundaryBoxes:input.mediumBounds.boundary?.boxes.length??0,source:input.mediumBounds.source}}:{})};command.onAborted.addOne(()=>{if(this.lastCommandReceipt?.commandId===command.id)this.lastCommandReceipt=null;});}
-     if(input.physicalChartConsumer&&this.lastCommandReceipt){const gates=this.lastCommandReceipt.physicalChartReadiness??={};gates[input.physicalChartConsumer]=chartGate;}
-     if(broadReadiness&&this.lastCommandReceipt){const routes=this.lastCommandReceipt.broadReadiness??={};routes[input.physicalChartConsumer??"source"]=broadReadiness;}
+     if(r?.commandId===command.id&&r.mode===receiptMode){r.chunks++;r.admittedCount+=input.count;r.serviceWaves+=waves;r.encodedServiceWaves+=waves;r.typedEventExecution=r.typedEventExecution===true&&events!==null;r.terminalFrontier=r.terminalFrontier===true&&terminalEvents!==null;r.ordinaryFieldFrontEnd=r.ordinaryFieldFrontEnd===true&&p.field!==null;r.sceneLightingField=r.sceneLightingField===true||sceneField;r.materialPackets=r.materialPackets===true||materialPackets!==undefined;r.actualTailGated=r.actualTailGated===true&&fusedEventTail;r.zeroAlphaOwnerOnly=r.zeroAlphaOwnerOnly===true&&s.zeroAlphaOnly;r.sourceHeightOwner=r.sourceHeightOwner===true||s.sourceHeight;r.maxPrimaryCapacity=Math.max(r.maxPrimaryCapacity??0,s.capacity);r.boundsAllocations+=allocDelta;r.boundsUploads+=uploadDelta;}
+     else{this.lastCommandReceipt={commandId:command.id,mode:receiptMode,chunks:1,admittedCount:input.count,serviceWaves:waves,encodedServiceWaves:waves,actualCompactWork:"gpu-indirect-unread",typedEventExecution:events!==null,terminalFrontier:terminalEvents!==null,ordinaryFieldFrontEnd:p.field!==null,sceneLightingField:sceneField,materialPackets:materialPackets!==undefined,actualTailGated:fusedEventTail,zeroAlphaOwnerOnly:s.zeroAlphaOnly,sourceHeightOwner:s.sourceHeight,maxPrimaryCapacity:s.capacity,boundsAllocations:allocDelta,boundsUploads:uploadDelta,...(input.mediumBounds?{boundsSource:{complete:input.mediumBounds.complete,boxes:input.mediumBounds.boxes.length,boundaryComplete:input.mediumBounds.boundary?.complete??null,boundaryBoxes:input.mediumBounds.boundary?.boxes.length??0,source:input.mediumBounds.source}}:{})};command.onAborted.addOne(()=>{if(this.lastCommandReceipt?.commandId===command.id)this.lastCommandReceipt=null;});}
+     if(broadReadiness&&this.lastCommandReceipt){const routes=this.lastCommandReceipt.broadReadiness??={};routes[input.consumerDomain??"source"]=broadReadiness;}
    };
    if (!initialPlan.ready) {
      if (!mediumSegment(input.primaryRays, input.primaryHits, input.primaryArgs, null)) {
        command.clearBuffer(actualOutput, 0, input.count * 16);
        return pending("actual medium segment pending", actualOutput);
      }
+     if(!encodeDeferredPrimary()){command.clearBuffer(actualOutput,0,input.count*16);return pending("current primary material packet unavailable",actualOutput);}
      const first = command.beginComputePass({ label: "Shared secondary actual initial outgoing" }, 400);
-     first.setPipeline(p.first);
-     first.setBindGroup(
-       0,
-       bindTerminal(
-         p.first,
-         input.primaryArgs,
-         input.primaryRays,
-         input.primaryHits,
-         input.primaryLegacyStatus,
-         input.primaryExactMaterials,
-         null
-       )
-     );
-     first.setBindGroup(1, firstGroups.cache);
-     first.setBindGroup(2, firstGroups.env);
-     if (firstGroups.source) {
-       first.setBindGroup(3, firstGroups.source);
-     }
-     first.dispatchWorkgroupsIndirect(input.primaryArgs, 0);
+     runPrimaryOutgoing(first);
      first.end();
      record(0);
      emitDomainReceipt(
@@ -2822,117 +2701,47 @@ export class SecondaryTransport {
      wavePlans[0].ready &&
      wavePlans[1].ready &&
      input.diagnosticCensus === undefined &&
+     input.diagnosticLocalRoute === undefined &&
      input.diagnosticFirst === undefined &&
      !Object.prototype.hasOwnProperty.call(command, "beginComputePass") &&
      !giMaterialsEncodeInterposed() &&
      !captureAmortizationOff("revert.transport-shared-exact-pass");
 
-   // Read-only shared scene product before expensive exact query/material.
-   // Selected fallback reuses the dead primary candidate arena and dedicated
-   // broad indirect args so fused-tail terminal event counters stay untouched.
-   // The actual authored environment publication disables Air by contract
-   // while retaining the real incident resources needed by physical gas.
-   // A missing physical view is not proof of a valid zero-Air gas source.
-   const broadMode: ("none" | "air" | "fog" | "gas") | null = input.physical
-     ? input.fog?.enabled
-       ? input.environmentSource === "authored"
-         ? "gas"
-         : "fog"
-       : "air"
-     : input.fog?.enabled
-       ? null
-       : "none";
-   const risk = input.broadUncertainRisk;
-   const selectedRouteBytes = (input.count + 4) * 4;
-   const canSelect =
-     s.compactFacts &&
-     s.compactMaterials &&
-     materialPackets !== undefined &&
-     terminalEvents !== null &&
-     terminalEvents.lanes.size >= selectedRouteBytes &&
-     s.screenCandidates.size >= selectedRouteBytes &&
-     captureSceneFieldCandidate();
+   // One current ordinary field owner. Local Glass contributes its actual
+   // exact interface; actual current Native material and the source field
+   // discharge ordinary radiance before local-light NEE and continuation.
+   // No extra raw-source lookup stage or alternate SDF traversal.
+   const selectedRouteBytes=giSelectedEventQueueBytes(input.count);
+   const canSelect=s.compactFacts&&s.compactMaterials&&materialPackets!==undefined&&
+     terminalEvents!==null&&terminalEvents.lanes.size>=selectedRouteBytes&&s.screenCandidates.size>=selectedRouteBytes;
    const sourceFieldReady=sceneField&&lightingField!==null;
-   const worldBroadReady=input.broadWorld?.qualifiedTraceReady(command,leaseSerial)===true;
-   const riskReady=risk?.commandId===command.id&&risk.lease===leaseSerial;
-   const localRiskReady=dielectric&&input.allSceneBounds?.commandId===command.id&&input.allSceneBounds.lease===leaseSerial;
-   const broadSdfCandidate=captureAmortizationOff("candidate.transport-secondary-broad-sdf");
-   const broadWanted=broadSdfCandidate&&canSelect&&sourceFieldReady&&worldBroadReady&&riskReady&&broadMode!==null;
-   const localWanted=canSelect&&localRiskReady&&input.physicalChartConsumer!=="reflection"&&!!input.mediumBounds?.uniformSolids?.length;
+   const localDemand=!!(canSelect&&dielectric&&input.consumerDomain==="glass"&&input.mediumBounds?.uniformSolids?.length);
+   // The existing real world query owns every competing source. This is
+   // independent of GI, and an already projected current packet is reused.
+   const localRisk=localDemand?input.worldQuery.owner.prepareCurrentRisk(command):null;
+   const localRiskReady=!!(localRisk?.commandId===command.id&&localRisk.lease===leaseSerial);
+   const localWanted=localDemand&&localRiskReady;
    let localPrepared:ReturnType<GlassLocalInterface["prepare"]>=null;
-   if(localWanted){
-     this.localGlassInterface??=new GlassLocalInterface(this.graphics);
-     localPrepared=this.localGlassInterface.prepare(command,input.query,input.mediumBounds,input.allSceneBounds,leaseSerial);
-   }
-   // Prepare selected *exact* debt service independently of optional producer
-   // publication. An unrelated warm local interface must not postpone normal
-   // broad scene service, nor vice versa.
-   const expectBroad=broadSdfCandidate&&canSelect&&sourceFieldReady&&broadMode!==null;
-   if(expectBroad||localWanted){
-     if(!input.query.compactFactTraceReady(dielectric,false,false,true))void input.query.prepareCompactFactTrace(dielectric,false,false,true).catch(()=>{});
-     if(!input.materials.compactSelectedReady(input.query))void input.materials.prepareCompactSelected(input.query).catch(()=>{});
-   }
-   const selectedGeometry=input.query.compactFactTraceReady(dielectric,false,false,true);
-   const selectedMaterial=input.materials.compactSelectedReady(input.query);
-   let broad:BroadSecondaryPipelines|null=null,routeLocal=false,routeBroad=false,profileError="";
-   const mode=broadMode??"none";
-   // Request only actual feature profiles. Prefer the combined kernel. If a
-   // different producer is still preparing, an independently ready complete
-   // variant remains usable without weakening either physical fallback.
-   const combined=expectBroad&&localWanted?broadSecondaryProfile(this.graphics.device,dielectric,mode,true,true):null;
-   const fieldOnly=expectBroad&&(!localPrepared||!combined?.ready)?broadSecondaryProfile(this.graphics.device,dielectric,mode,false,true):null;
-   const localOnly=localPrepared&&(!broadWanted||!combined?.ready)?broadSecondaryProfile(this.graphics.device,dielectric,"none",true,false):null;
-   if(selectedGeometry&&selectedMaterial){
-     if(broadWanted&&localPrepared&&combined?.ready){broad=combined.ready;routeLocal=true;routeBroad=true;}
-     else if(broadWanted&&fieldOnly?.ready){broad=fieldOnly.ready;routeBroad=true;}
-     else if(localPrepared&&localOnly?.ready){broad=localOnly.ready;routeLocal=true;}
-   }
-   for(const candidate of [combined,fieldOnly,localOnly])if(candidate?.failure)profileError=String(candidate.failure);
-   broadReadiness=Object.freeze({canSelect,sourceFieldReady,worldBroadReady,riskReady,localRiskReady:!!localRiskReady,
-     localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,selectedGeometry,selectedMaterial,broadWanted,routeBroad,routeLocal,
-     profileReady:!!broad,mediumMode:broadMode??"unavailable-gas-incident",profileError});
-   const broadRoute = s.screenCandidates;
-   const broadArgs = aux.broadArgs;
-   const materialRoute = routeLocal ? terminalEvents?.lanes : broadRoute;
-   const materialArgs = routeLocal ? aux.broadMaterialArgs : broadArgs;
-   const localFlags=events?.scratch.lanes;
-   const broadTraceResources=broad&&routeBroad?input.broadWorld!.tracingResources:null;
-   const broadG0=broad?this.bindingGroup(broad.trace,0,{entries:broadTraceResources?[
-     {binding:0,resource:{buffer:broadTraceResources.fineTable}},{binding:1,resource:{buffer:broadTraceResources.coarseTable}},
-     {binding:2,resource:broadTraceResources.fineAtlasView},{binding:3,resource:broadTraceResources.coarseAtlasView},
-     {binding:4,resource:{buffer:broadTraceResources.window}},{binding:7,resource:broadTraceResources.linearSampler},{binding:8,resource:{buffer:broadTraceResources.sdfBlob}}
-   ]:[]}):null;
-   const broadG1=broad?this.bindingGroup(broad.trace,1,{entries:routeBroad?[{binding:0,resource:{buffer:lightingField!.geometry}},
-     {binding:1,resource:{buffer:risk!.buffer,size:risk!.size}}]:[]}):null;
-   const broadG3=broad&&routeBroad&&broadMode!=="none"&&input.physical?this.bindingGroup(broad.trace,3,{entries:[
-     ...((broadMode==="fog"||broadMode==="gas")?[{binding:0,resource:{buffer:input.fog!.parametersBuffer}}]:[]),
-     {binding:1,resource:{buffer:input.physical.parameters}},{binding:2,resource:input.physical.luts.views.transmittance},
-     {binding:3,resource:input.physical.luts.views.irradiance},...(broadMode!=="gas"?[{binding:4,resource:input.physical.luts.views.multiScattering}]:[]),
-     {binding:5,resource:input.physical.luts.sampler}
-   ]}):null;
-   const broadReset=broad?this.bindingGroup(broad.reset,0,{entries:[{binding:0,resource:{buffer:broadRoute}},
-     ...(routeLocal?[{binding:1,resource:{buffer:materialRoute!}}]:[])]}):null;
-   const broadFinalize=broad&&broadArgs?this.bindingGroup(broad.args,0,{entries:[{binding:0,resource:{buffer:broadRoute}},{binding:1,resource:{buffer:broadArgs}},
-     ...(routeLocal?[{binding:2,resource:{buffer:materialRoute!}},{binding:3,resource:{buffer:materialArgs!}}]:[])]}):null;
+   if(localWanted){this.localGlassInterface??=new GlassLocalInterface(this.graphics);localPrepared=this.localGlassInterface.prepare(command,input.query,input.mediumBounds,localRisk??undefined,leaseSerial,!!optical,medium);}
+   if(localWanted&&!input.query.compactFactTraceReady(dielectric,false,false,true))void input.query.prepareCompactFactTrace(dielectric,false,false,true).catch(()=>{});
+   if(canSelect&&(sourceFieldReady||localWanted)&&!input.materials.compactSelectedReady(input.query))void input.materials.prepareCompactSelected(input.query).catch(()=>{});
+   const selectedGeometry=input.query.compactFactTraceReady(dielectric,false,false,true),selectedMaterial=input.materials.compactSelectedReady(input.query);
+   const localOnly=localPrepared?localSecondaryProfile(this.graphics.device):null;
+   const broad=selectedGeometry&&selectedMaterial?localOnly?.ready??null:null;
+   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:false,routeLocal:!!broad,solidOptical:!!optical,canonicalEndpoint:false,canonicalPrimaryEndpoint:false,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
+   const broadRoute=s.screenCandidates,materialRoute=terminalEvents?.lanes;
+   const localMaintenanceBindings:GPUBindGroupEntry[]=broad&&materialRoute?[
+     {binding:8,resource:{buffer:broadRoute,size:selectedRouteBytes}},{binding:9,resource:{buffer:materialRoute,size:selectedRouteBytes}},
+     {binding:10,resource:{buffer:s.extensionCounter}}
+   ]:[];
+   const localResetGroup=broad&&!fusedEventTail?this.bindingGroup(broad.reset,0,{entries:localMaintenanceBindings.map((entry,i)=>({...entry,binding:i}))}):null;
    const runBroad=(rays:GPUBuffer,args:GPUBuffer,map:GPUBuffer,sharedPass?:GPUComputePassEncoder):boolean=>{
-     if(!broad||!broadG0||!broadG1||!broadReset||!broadFinalize||!broadArgs||!materialArgs||!materialRoute)return false;
-     const pass=sharedPass??command.beginComputePass({label:"Secondary typed actual local interface and broad current incident"},400);
-     // Selected Native decoding preserves genuine prefills by contract. No
-     // stale prior-wave extension allocation may cross the current prepass.
-     pass.setPipeline(p.extensionReset);pass.setBindGroup(0,this.bindingGroup(p.extensionReset,0,{entries:[{binding:0,resource:{buffer:s.extensionCounter}}]}));pass.dispatchWorkgroups(1);
-     if(routeLocal)localPrepared!.encode(command,{rays,args,map,paths:s.paths,hits:s.hits,flags:localFlags!,wave:aux.wave},pass);
-     pass.setPipeline(broad.reset);pass.setBindGroup(0,broadReset);pass.dispatchWorkgroups(1);
-     pass.setPipeline(broad.trace);pass.setBindGroup(0,broadG0);pass.setBindGroup(1,broadG1);
-     pass.setBindGroup(2,this.bindingGroup(broad.trace,2,{entries:[{binding:0,resource:{buffer:args,size:16}},{binding:1,resource:{buffer:aux.wave}},
-       {binding:2,resource:{buffer:rays}},{binding:3,resource:{buffer:s.paths}},{binding:4,resource:{buffer:map}},
-       {binding:5,resource:{buffer:actualOutput}},{binding:6,resource:{buffer:broadRoute,size:(input.count+4)*4}},
-       ...(routeLocal?[{binding:7,resource:{buffer:localFlags!}},{binding:8,resource:{buffer:materialRoute,size:(input.count+4)*4}}]:[])]}));
-     if(broadG3)pass.setBindGroup(3,broadG3);pass.dispatchWorkgroupsIndirect(args,0);
-     pass.setPipeline(broad.args);pass.setBindGroup(0,broadFinalize);pass.dispatchWorkgroups(1);
-     if(!sharedPass)pass.end();
-     return true;
+     if(!broad||!localPrepared||!materialRoute)return false;
+     const pass=sharedPass??command.beginComputePass({label:"Secondary actual local exact interface"},400);
+     if(localResetGroup){pass.setPipeline(broad.reset);pass.setBindGroup(0,localResetGroup);pass.dispatchWorkgroups(1);}
+     localPrepared.encode(command,{rays,args,map,paths:s.paths,hits:s.hits,worldSelected:broadRoute,materialSelected:materialRoute,routeBytes:selectedRouteBytes,wave:aux.wave,exactMaterials:s.exactMaterials,extensionCounter:s.extensionCounter},pass);
+     if(!sharedPass)pass.end();return true;
    };
-
    const canCoalesce=baseCanCoalesce&&input.query.prepareSharedIndirect(command,input.count,dielectric,undefined,s.compactFacts,false,broad!==null);
    let activePass: GPUComputePassEncoder | undefined = canCoalesce
      ? command.beginComputePass({ label: "Shared secondary transport" }, 400)
@@ -2943,33 +2752,16 @@ export class SecondaryTransport {
      command.clearBuffer(actualOutput, 0, input.count * 16);
      return pending("actual medium segment pending", actualOutput);
    }
+   if(!encodeDeferredPrimary(activePass)){activePass?.end();command.clearBuffer(actualOutput,0,input.count*16);return pending("current primary material packet unavailable",actualOutput);}
    const first =
      activePass ?? command.beginComputePass({ label: "Shared secondary actual initial outgoing" }, 400);
-   first.setPipeline(p.first);
-   first.setBindGroup(
-     0,
-     bindTerminal(
-       p.first,
-       input.primaryArgs,
-       input.primaryRays,
-       input.primaryHits,
-       input.primaryLegacyStatus,
-       input.primaryExactMaterials,
-       null
-     )
-   );
-   first.setBindGroup(1, firstGroups.cache);
-   first.setBindGroup(2, firstGroups.env);
-   if (firstGroups.source) {
-     first.setBindGroup(3, firstGroups.source);
-   }
-   first.dispatchWorkgroupsIndirect(input.primaryArgs, 0);
+   runPrimaryOutgoing(first);
    if (!activePass) {
      first.end();
    }
    const firstParity = input.primaryRays === s.rays[0] ? 1 : 0;
    partition(input.primaryExactMaterials,input.primaryArgs,null,firstParity,activePass);
-   runPhysicalChart(input.primaryRays,input.primaryHits,input.primaryExactMaterials,activePass);
+   splitOptical(input.primaryExactMaterials,activePass);
    runSourcePlan(initialPlan, activePass);
    seed(
      input.primaryRays,
@@ -2981,7 +2773,7 @@ export class SecondaryTransport {
      initialPlan.result,
      activePass
    );
-   input.diagnosticCensus?.(command,{depth:0,count:input.count,pathWords:giForwardPathBytes(dielectric,medium,s.uniformStack)/4,pathArenaVersion:2,compactFacts:s.compactFacts,compactMaterials:s.compactMaterials,uniformStack:s.uniformStack,dielectric,medium,directDemand,args:input.primaryArgs,hits:input.primaryHits,legacy:input.primaryLegacyStatus.buffer,exact:input.primaryExactMaterials,local:initialPlan.result,paths:s.paths,outgoing:actualOutput,map:null,nextArgs:s.args[firstParity]!,rays:input.primaryRays,origins:input.primaryOrigins??s.zeroOrigins,bounds:boundsReceipt?.buffer??null,localRequests:local?.diagnosticResources.requests??null,localArgs:local?.diagnosticResources.args??null});
+   input.diagnosticCensus?.(command,{depth:0,count:input.count,pathWords:giForwardPathBytes(dielectric,medium,s.uniformStack,s.mixedStack)/4,pathArenaVersion:3,compactFacts:s.compactFacts,compactMaterials:s.compactMaterials,uniformStack:s.uniformStack,mixedStack:s.mixedStack,dielectric,medium,directDemand,args:input.primaryArgs,hits:input.primaryHits,legacy:input.primaryLegacyStatus.buffer,exact:input.primaryExactMaterials,local:initialPlan.result,paths:s.paths,outgoing:actualOutput,map:null,nextArgs:s.args[firstParity]!,rays:input.primaryRays,origins:input.primaryOrigins,bounds:boundsReceipt?.buffer??null,localRequests:local?.diagnosticResources.requests??null,localArgs:local?.diagnosticResources.args??null});
    input.diagnosticFirst?.(command,{paths:s.paths,primaryRays:input.primaryRays,secondaryRays:s.rays[firstParity]!,secondaryArgs:s.args[firstParity]!});
    const waves = Math.max(1, Math.min(16, input.serviceWaves ?? 16));
    let encodedWaves = 0;
@@ -2995,12 +2787,12 @@ export class SecondaryTransport {
        const rays = s.rays[parity]!;
        const args = s.args[parity]!;
        const map = s.maps[parity]!;
-       let broadRouteReceipt:GPUBuffer|undefined;
+
        if(s.compactFacts&&s.compactMaterials){
          const usedBroad=runBroad(rays,args,map,sharedPass);
-         if(usedBroad)broadRouteReceipt=broadRoute;
-         const exactArgs=usedBroad?broadArgs!:args,selected=usedBroad?broadRoute:undefined;
-         const waveResetGate=fusedEventTail&&!usedBroad&&attemptedWaves>1&&activeGateIndex>0
+         if(usedBroad)input.diagnosticLocalRoute?.(command,{depth:encodedWaves+1,actual:args,world:broadRoute,material:materialRoute!,hits:s.hits,exact:s.exactMaterials,rays,paths:s.paths,map,count:input.count});
+         const exactArgs=usedBroad?broadRoute:args,selected=usedBroad?broadRoute:undefined;
+         const waveResetGate=fusedEventTail&&attemptedWaves>1&&activeGateIndex>0
            ?{buffer:events!.scratch.gates,offset:((activeGateIndex-1)%GI_SECONDARY_EVENT_GATE_COUNT)*events!.scratch.gateStride}
            :undefined;
          s.exact.nextResetGate=waveResetGate;
@@ -3010,7 +2802,7 @@ export class SecondaryTransport {
            sharedPass.setBindGroup(0,this.bindingGroup(p.extensionReset,0,{entries:[{binding:0,resource:{buffer:s.extensionCounter}}]}));
            sharedPass.dispatchWorkgroupsIndirect(args,32);
          }
-         if(!input.materials.encodeCompactExact(command,input.query,rays,s.hits,s.exactMaterials,s.extensionCounter,input.count,usedBroad?materialArgs!:args,0,input.feedback,sharedPass,materialPackets,usedBroad?materialRoute:undefined,waveResetGate)){
+         if(!input.materials.encodeCompactExact(command,input.query,rays,s.hits,s.exactMaterials,s.extensionCounter,input.count,usedBroad?materialRoute!:args,0,input.feedback,sharedPass,materialPackets,usedBroad?materialRoute:undefined,waveResetGate)){
            blockedReason="actual compact exact material event unavailable";break;
          }
        }else{
@@ -3079,6 +2871,7 @@ export class SecondaryTransport {
          blockedReason = "current secondary continuation medium unavailable";
          break;
        }
+       if(p.field){const field=sharedPass??command.beginComputePass({label:"Current ordinary field endpoint",},400);runCurrentField(field,rays,s.hits,s.exactMaterials,args,map);if(!sharedPass)field.end();}
        partition(s.exactMaterials,args,map,1-parity,sharedPass);
        const term=sharedPass??command.beginComputePass({label:"Shared secondary actual outgoing response"},400);
        const terminal=(pipeline:GPUComputePipeline,typedArgs:GPUBuffer|null,scatterArgs?:GPUBuffer)=>{
@@ -3091,8 +2884,8 @@ export class SecondaryTransport {
        };
        if(events)terminal(events.pipelines.ordinary.terminal,terminalEvents?.ordinaryArgs??events.scratch.ordinaryArgs,terminalEvents?events.scratch.ordinaryArgs:undefined);
        terminal(p.terminal,terminalEvents?.complexArgs??events?.scratch.complexArgs??null,terminalEvents?events!.scratch.complexArgs:undefined);
-       runPhysicalChart(rays,s.hits,s.exactMaterials,term);
        if(!sharedPass)term.end();
+       splitOptical(s.exactMaterials,sharedPass);
        // Evaluate the current actual hit and its independent roulette even at
        // the service boundary. Only paths with genuinely positive sampled
        // continuation become survivor debt; no contribution is dropped.
@@ -3104,7 +2897,7 @@ export class SecondaryTransport {
        seed(rays, s.hits, s.exactMaterials, args, map, 1 - parity, wavePlan.result, sharedPass);
        frontierParity = 1 - parity;
        encodedWaves++;
-       input.diagnosticCensus?.(command,{depth:encodedWaves,count:input.count,pathWords:giForwardPathBytes(dielectric,medium,s.uniformStack)/4,pathArenaVersion:2,compactFacts:s.compactFacts,compactMaterials:s.compactMaterials,uniformStack:s.uniformStack,dielectric,medium,directDemand,args,hits:s.hits,legacy:s.legacy,exact:s.exactMaterials,local:wavePlan.result,paths:s.paths,outgoing:actualOutput,map,nextArgs:s.args[1-parity]!,rays,origins:input.primaryOrigins??s.zeroOrigins,bounds:boundsReceipt?.buffer??null,localRequests:local?.diagnosticResources.requests??null,localArgs:local?.diagnosticResources.args??null,broadRoute:broadRouteReceipt});
+       input.diagnosticCensus?.(command,{depth:encodedWaves,count:input.count,pathWords:giForwardPathBytes(dielectric,medium,s.uniformStack,s.mixedStack)/4,pathArenaVersion:3,compactFacts:s.compactFacts,compactMaterials:s.compactMaterials,uniformStack:s.uniformStack,mixedStack:s.mixedStack,dielectric,medium,directDemand,args,hits:s.hits,legacy:s.legacy,exact:s.exactMaterials,local:wavePlan.result,paths:s.paths,outgoing:actualOutput,map,nextArgs:s.args[1-parity]!,rays,origins:input.primaryOrigins,bounds:boundsReceipt?.buffer??null,localRequests:local?.diagnosticResources.requests??null,localArgs:local?.diagnosticResources.args??null});
      }
    };
    // The same path buffer, compact map, actual queued rays, current source
@@ -3120,8 +2913,6 @@ export class SecondaryTransport {
      return {
        outgoing: actualOutput,
        opticalSamples,
-       opticalConnection,
-       opticalAdaptiveGuide,
        paths: s.paths,
        encoded: true,
        reason: blockedReason,
@@ -3190,8 +2981,6 @@ export class SecondaryTransport {
     this.owner = null;
     this.trackRetire(this.opticalSampleOwner?.retire());
     this.opticalSampleOwner = null;
-    this.trackRetire(this.physicalChartEvaluationOwner?.retire());
-    this.physicalChartEvaluationOwner = null;
     this.trackRetire(this.materialPacketOwner?.retire());
     this.materialPacketOwner = null;
     this.trackRetire(this.aux?.retire());

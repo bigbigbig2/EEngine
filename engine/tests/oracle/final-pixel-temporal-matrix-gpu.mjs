@@ -11,7 +11,7 @@ import {
   packNativeTemporalSeedView,
 } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { fsr3JitterPhaseCount, radicalInverse } from "../../.test-dist/render/TemporalJitterController.js";
-import { Fsr3UpscalerRuntime } from "../../.test-dist/render/passes/fsr3/Fsr3UpscalerRuntime.js";
+import { Fsr3UpscalerRuntime } from "./reference/fsr3/Fsr3UpscalerRuntime.mjs";
 import { NativeTaaRuntime } from "../../.test-dist/render/temporal/NativeTaaRuntime.js";
 import {
   LINEAR_REC2020_TO_REC709_WGSL,

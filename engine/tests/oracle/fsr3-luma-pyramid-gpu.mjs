@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
-import { Fsr3LumaPyramidPass } from "../../.test-dist/render/passes/fsr3/Fsr3LumaPyramidPass.js";
+import { Fsr3LumaPyramidPass } from "./reference/fsr3/Fsr3LumaPyramidPass.mjs";
 import {
   SOURCE_WGSL,
   REDUCE_F32_WGSL,

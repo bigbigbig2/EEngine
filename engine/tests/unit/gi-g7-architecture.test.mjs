@@ -1,3 +1,4 @@
+import {giScreenProbeWorldTraceWgsl} from "../oracle/reference/gi-screen-legacy-sdf.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -9,19 +10,10 @@ import {
   giScreenProbePlaceWgsl,
   giScreenProbeScreenResolveWgsl,
   giScreenProbeScreenTraceWgsl,
-  giScreenProbeWorldTraceWgsl,
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { giWorldSdfScrollRequests } from "../../.test-dist/render/gi/GiWorldSdf.js";
-import {
-  reflBinScatterWgsl,
-  reflClassifyBinHistWgsl,
-  reflPrefix64Wgsl,
-  reflPrepareWorldArgsWgsl,
-  reflShadeHitsWgsl,
-  reflTraceHizGeomWgsl,
-  reflTraceWorldCwbvh8Wgsl,
-  reflTraceWorldSdfWgsl,
-} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflBinScatterWgsl, reflClassifyBinHistWgsl, reflPrefix64Wgsl, reflPrepareWorldArgsWgsl, reflTraceHizGeomWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflShadeHitsWgsl, reflTraceWorldCwbvh8Wgsl, reflTraceWorldSdfWgsl } from "../oracle/reference/reflection-legacy-world.mjs";
 import { SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
 
 test("Wave 3 GiWorldSdf frustum-forward scroll ranks forward pages strictly ahead of backward pages", () => {

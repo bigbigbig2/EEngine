@@ -9,7 +9,9 @@ import * as gi from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import * as gc from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
 import * as c from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import * as r from "../../.test-dist/shaders/sssr/refl_hit_light.js";
+import * as rHistorical from "./reference/reflection-legacy-hit-light.mjs";
 import * as ri from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import * as riHistorical from "./reference/reflection-legacy-world.mjs";
 import * as glass from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
 import * as gs from "../../.test-dist/shaders/lighting/glass_secondary_transport.js";
 import * as sm from "../../.test-dist/shaders/gi/gi_secondary_medium_segment.js";
@@ -46,13 +48,13 @@ export async function runCoreTransportShadersGpu(device){
  add("Forward/current material clear",()=>f.GI_FORWARD_MATERIAL_CLEAR_WGSL);
  add("Forward/secondary seed",()=>fs.GI_FORWARD_SECONDARY_SEED_WGSL);add("Forward/secondary tail",()=>fs.GI_FORWARD_SECONDARY_TAIL_WGSL);
  for(const [physical,clouds] of [[false,false],[true,false],[true,true]])add("Forward/secondary direct/"+physical+"/"+clouds,()=>fs.giForwardSecondaryDirectWgsl(physical,clouds));
- for(const physical of [false,true])for(const cache of [false,true])for(const sourceGrid of [false,true]){
-   add("Forward/shade/"+physical+"/"+cache+"/"+sourceGrid,()=>f.giForwardShadeWgsl(physical,cache,sourceGrid));
-   if(sourceGrid)for(const phase of ["primary","secondary"])add("Forward/shade/"+physical+"/"+cache+"/"+phase,()=>f.giForwardShadeWgsl(physical,cache,true,phase));
+ for(const physical of [false,true])for(const sourceGrid of [false,true]){
+   add("Forward/shade/"+physical+"/"+sourceGrid,()=>f.giForwardShadeWgsl(physical,sourceGrid));
+   if(sourceGrid)for(const phase of ["primary","secondary"])add("Forward/shade/"+physical+"/"+phase,()=>f.giForwardShadeWgsl(physical,true,phase));
  }
- for(const [physical,clouds,cache,grid,extended,dielectric,medium] of [[false,false,false,true,false,false,false],[true,false,true,true,true,false,false],[false,false,false,true,true,true,false],[true,true,true,true,true,true,true],[true,true,false,true,false,false,true]]){
-   const key=[physical,clouds,cache,grid,extended,dielectric,medium].map(Number).join("/");
-   for(const continuation of [false,true]){add("Secondary/direct/"+key+"/"+continuation,()=>fs.giForwardSecondaryDirectWgsl(physical,clouds,continuation,true,extended,dielectric,medium));add("Secondary/seed/"+key+"/"+continuation,()=>fs.giForwardSecondarySeedWgsl(continuation,true,extended,dielectric,medium));add("Secondary/outgoing/"+key+"/"+continuation,()=>f.giForwardShadeWgsl(physical,cache,grid,continuation?"generic-secondary":"generic-primary",dielectric,medium));}
+ for(const [physical,clouds,grid,extended,dielectric,medium] of [[false,false,true,false,false,false],[true,false,true,true,false,false],[false,false,true,true,true,false],[true,true,true,true,true,true],[true,true,true,false,false,true]]){
+   const key=[physical,clouds,grid,extended,dielectric,medium].map(Number).join("/");
+   for(const continuation of [false,true]){add("Secondary/direct/"+key+"/"+continuation,()=>fs.giForwardSecondaryDirectWgsl(physical,clouds,continuation,true,extended,dielectric,medium));add("Secondary/seed/"+key+"/"+continuation,()=>fs.giForwardSecondarySeedWgsl(continuation,true,extended,dielectric,medium));add("Secondary/outgoing/"+key+"/"+continuation,()=>f.giForwardShadeWgsl(physical,grid,continuation?"generic-secondary":"generic-primary",dielectric,medium));}
    if(dielectric)add("Secondary/initial medium/"+key,()=>fs.giSecondaryMediumInitWgsl(medium));
  }
  add("Secondary/typed/reset",()=>ev.GI_SECONDARY_EVENT_RESET_WGSL);
@@ -66,7 +68,7 @@ export async function runCoreTransportShadersGpu(device){
      for(const cls of ["ordinary","complex"]){
        add("Secondary/typed/direct/"+key+"/"+continuation+"/"+cls,()=>fs.giForwardSecondaryDirectWgsl(true,medium,continuation,true,extended,dielectric,medium,cls));
        add("Secondary/typed/seed/"+key+"/"+continuation+"/"+cls,()=>fs.giForwardSecondarySeedWgsl(continuation,true,extended,dielectric,medium,false,cls));
-       if(continuation)add("Secondary/typed/outgoing/"+key+"/"+cls,()=>f.giForwardShadeWgsl(true,true,true,"generic-secondary",dielectric,medium,false,cls));
+       if(continuation)add("Secondary/typed/outgoing/"+key+"/"+cls,()=>f.giForwardShadeWgsl(true,true,"generic-secondary",dielectric,medium,false,cls));
      }
    }
  }
@@ -76,21 +78,21 @@ export async function runCoreTransportShadersGpu(device){
  add("Refl/current actual rays",()=>r.reflExactTransportSeedWgsl());
  add("Refl/certified current solid-sensitive primary spawn",()=>r.reflExactTransportSeedWgsl(true));
  for(const [air,medium,rgb,directional] of [[false,false,false,false],[true,false,false,false],[true,true,true,true]])add("Refl/current actual outgoing/"+[air,medium,rgb,directional].join("/"),()=>ri.reflShadeExactTransportWgsl(air,medium,rgb,directional));
- add("Refl/height-attrs",()=>r.reflCwbvhResolveAttrsWgsl(4,true,true));add("Refl/direct",()=>r.reflCwbvhDirectEvalWgsl());add("Refl/direct/exact",()=>r.reflCwbvhDirectEvalWgsl(true));add("Refl/mirror",()=>r.reflCwbvhMirrorBounceWgsl(null,"legacy",true));
+ add("Refl/height-attrs",()=>rHistorical.reflCwbvhResolveAttrsWgsl(4,true,true));add("Refl/direct",()=>rHistorical.reflCwbvhDirectEvalWgsl());add("Refl/direct/exact",()=>rHistorical.reflCwbvhDirectEvalWgsl(true));add("Refl/mirror",()=>rHistorical.reflCwbvhMirrorBounceWgsl(null,"legacy",true));
  for(const rgb of [false,true]){
    add("Fog/inject/"+rgb,()=>fog.volumetricFogInjectScatterWgsl(true,true,false,false,true,true,true,false,rgb));
    add("Fog/integrate/"+rgb,()=>fog.volumetricFogIntegrateWgsl(rgb));
    add("Environment/fog/"+rgb,()=>environmentResolveWgsl(true,true,true,false,true,false,true,rgb));
    add("Glass/resolve/"+rgb,()=>glass.solidGlassRefractionWgsl(true,true,false,true,true,rgb));
-   add("Refl/shade/"+rgb,()=>ri.reflShadeWorldCwbvhWgsl(true,true,true,rgb));
+   add("Refl/shade/"+rgb,()=>riHistorical.reflShadeWorldCwbvhWgsl(true,true,true,rgb));
    add("Fog/directional/local/"+rgb,()=>fog.volumetricFogInjectScatterWgsl(true,true,false,false,true,true,true,false,rgb,true));
    add("Fog/directional/GI/"+rgb,()=>fog.volumetricFogInjectScatterWgsl(true,true,false,true,false,false,false,false,rgb,true));
    add("Glass/directional/"+rgb,()=>glass.solidGlassRefractionWgsl(true,true,false,true,true,rgb,true));
    add("Refl/directional/trace/"+rgb,()=>ri.reflTraceHizGeomWgsl(true,true,rgb,true));
-   add("Refl/directional/world/"+rgb,()=>ri.reflShadeWorldCwbvhWgsl(true,true,true,rgb,true));
-   add("Refl/directional/world/exact/"+rgb,()=>ri.reflShadeWorldCwbvhWgsl(true,true,true,rgb,true,true));
-   add("Refl/world/exact/"+rgb,()=>ri.reflShadeWorldCwbvhWgsl(true,true,true,rgb,false,true));
-   add("Refl/directional/SDF/"+rgb,()=>ri.reflShadeWorldSdfWgsl(true,true,true,rgb,true));
+   add("Refl/directional/world/"+rgb,()=>riHistorical.reflShadeWorldCwbvhWgsl(true,true,true,rgb,true));
+   add("Refl/directional/world/exact/"+rgb,()=>riHistorical.reflShadeWorldCwbvhWgsl(true,true,true,rgb,true,true));
+   add("Refl/world/exact/"+rgb,()=>riHistorical.reflShadeWorldCwbvhWgsl(true,true,true,rgb,false,true));
+   add("Refl/directional/SDF/"+rgb,()=>riHistorical.reflShadeWorldSdfWgsl(true,true,true,rgb,true));
  }
  add("Fog/directional/alpha",()=>fog.volumetricFogResolveAlphaWgsl(true));
  add("OIT/actual list sort",()=>NATIVE_OIT_SORT_WGSL);

@@ -220,3 +220,10 @@ fn gi_current_lighting_response(m:StandardMaterial,g:SurfaceGeometry,field:GiCur
  return result;
 }
 `;
+/** Current raster closures already evaluated the actual material. Both screen
+ * transport consumers reconstruct the identical ordinary closure. */
+export const GI_RASTER_FIELD_MATERIAL_WGSL=/* wgsl */`
+fn gi_raster_field_material(d:vec4f,s:vec4f,mapped:vec3f,eon:u32)->StandardMaterial{
+ var m:StandardMaterial;m.diffuse=d.rgb*d.rgb;m.roughness=deferred_decode_base_roughness(s.a);m.occlusion=d.a;m.specularF0=s.rgb*s.rgb;m.specularF90=deferred_base_f90(s.a);m.energyCompensation=vec3f(1);m.opacity=1.0;m.diffuseRoughness=f32(eon)/255.0;m.coatNormal=mapped;m.independentGlossyNormal=mapped;m.f82Tint=vec3f(1);m.coatTint=vec3f(1);m.coatIor=1.5;m.coatDarkening=1.0;m.thinFilmIor=1.3;return m;
+}
+`;

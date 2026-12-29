@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const source=readFileSync(new URL("../../src/shaders/gi/gi_surface_cache.ts",import.meta.url),"utf8");
+const split=readFileSync(new URL("../../src/shaders/gi/gi_surface_cache_cwbvh8.ts",import.meta.url),"utf8");
 const host=readFileSync(new URL("../../src/render/gi/GiSurfaceCache.ts",import.meta.url),"utf8");
 
 test("one-edge diffuse radiosity recurrence remains bounded and converges without completed-depth staging",()=>{
@@ -20,9 +21,9 @@ test("one-edge diffuse radiosity recurrence remains bounded and converges withou
   assert.match(host,/brickProducerReady \? 1 : multiRayStep/);
   assert.match(host,/const brickProducerReady=broadWanted&&this.broadWorldPrograms.has\(broadKey\)&&this.spatialIndexProgram!==null/);
   assert.ok(host.indexOf("GI/World ordinary current source edges")<host.indexOf("const splitCwbvhG1 = useCwbvh8Split"));
-  assert.match(host,/if\(candidateRequested&&\(!useCwbvh8Split\|\|splitCwbvhG1===null\)\)\{finishBroadWithoutTail\(\);return;\}/);
-  assert.match(host,/else if\(candidateRequested\)finishBroadWithoutTail\(true\)/);
-  assert.match(host,/birthPrepared=directBirth\|\|!candidateRequested/);
+  assert.match(host,/!useCwbvh8Split\|\|splitCwbvhG1===null.*finishBroadWithoutTail\(\);return;/);
+  assert.match(host,/else finishBroadWithoutTail\(true\)/);
+  assert.match(host,/birthPrepared=directBirth;/);
   assert.match(source,/worldFlags&256u/);
   assert.match(source,/worldFlags&128u\)!=0u&&\(flags&GI_SC_FIELD_VALID\)==0u/);
   assert.match(source,/if !brick&&previousLevel!=level/);
@@ -30,10 +31,11 @@ test("one-edge diffuse radiosity recurrence remains bounded and converges withou
 });
 
 test("known ordinary unresolved donor is explicit debt, not a normalized zero or recursive re-query",()=>{
-  assert.match(source,/waitingForOrdinarySource=gi_clf_edge_defer\(cellIndex,rawSeq\)/);
-  assert.match(source,/gi_sc_broad_route\[routeAt\]=acceptedMask\|select\(0u,0x00010000u,waitingForOrdinarySource/);
+  assert.match(split,/gi_clf_edge_defer\(cellIndex,gi_clf_edge_seq/);
+  assert.match(split,/gi_clf_edge_requires_precise\(cellIndex\)/);
+  assert.match(split,/GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG/);
   assert.match(source,/debt&0x3fffffu/);
-  assert.match(source,/validRays==kRays&&propagation!=255u/);
+  assert.match(split,/if !sourceIncomplete && validRays == kRays/);
   assert.match(source,/if !endpointQualified\{complete=false;continue;\}/);
   assert.match(source,/if dirtyTouched\|\|\(invalidateSun&&!primarySunCurrent\)\|\|invalidateLocal \{gi_clf_revoke\(i,false\);\}/);
 });
@@ -45,7 +47,8 @@ test("actual cosine feedback keeps source epoch, visibility and source geometry 
   assert.match(source,/life&GI_SURFACE_CACHE_STALE_DIRECT/);
   assert.match(source,/dot\(n,geom.normal\)<.999/);
   assert.match(source,/GI_SURFACE_CACHE_PI\*max\(dot\(geom.normal,dir\),0.0\)\/dot\(n,dir\)/);
-  assert.match(source,/gi_clf_rgb\(b\+29u\)\+albedo.bounce\*incoming\/GI_SURFACE_CACHE_PI/);
+  assert.match(source,/let directLo=gi_clf_rgb\(b\+29u\)/);
+  assert.match(source,/gi_clf_finite_rgb\(directLo\).*let Lo=directLo\+albedo.bounce\*incoming\/GI_SURFACE_CACHE_PI/);
 });
 
 test("single direct source, reciprocal two-surface energy and cosine units are not double counted",()=>{
@@ -61,7 +64,8 @@ test("single direct source, reciprocal two-surface energy and cosine units are n
  for(let i=0;i<500;i++)[A,B]=[DA+a*B,b*A];
  assert.ok(Math.abs(A-DA/(1-a*b))<1e-12);
  assert.ok(Math.abs(B-b*DA/(1-a*b))<1e-12);
- assert.match(source,/gi_clf_rgb\(b\+29u\)\+albedo.bounce\*incoming\/GI_SURFACE_CACHE_PI/);
+ assert.match(source,/let directLo=gi_clf_rgb\(b\+29u\)/);
+  assert.match(source,/gi_clf_finite_rgb\(directLo\).*let Lo=directLo\+albedo.bounce\*incoming\/GI_SURFACE_CACHE_PI/);
  assert.match(source,/GI_SURFACE_CACHE_PI\*max\(dot\(geom.normal,dir\),0.0\)\/dot\(n,dir\)/);
  assert.match(source,/let brickDirectReady=brick&&\(flags&64u\)!=0u&&gi_clf_solar_current\(b,h,flags\)/);
  assert.match(source,/let legacySunInvalid=!\(brick&&spectralSolar\)/);

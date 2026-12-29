@@ -19,7 +19,7 @@ import {
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { decodeGiScreenMiss, GI_SCREEN_REASON } from "../../.test-dist/shaders/gi/gi_screen_trace.js";
 import { GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_IDENTITY_WORDS, GI_SURFACE_CACHE_KEY_EMPTY, GI_SURFACE_CACHE_KEY_CLAIMING, GI_SURFACE_CACHE_KEY_TOMBSTONE } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
-import { PREV_LIT_CAPTURE_WGSL } from "../../.test-dist/render/PrevLitHistory.js";
+import { PREV_LIT_CAPTURE_WGSL } from "./reference/prev-lit-history.mjs";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, constantEnvironment } from "./reference/gi-scene-reference.mjs";
 import { giB1BounceReference, giB1Box, luminance } from "./reference/gi-b1-bounce-reference.mjs";

@@ -1,4 +1,4 @@
-import {captureAmortizationOff,captureSceneFieldCandidate} from "../../devtools/CaptureOverrides.js";
+import {captureAmortizationOff} from "../../devtools/CaptureOverrides.js";
 import type {GraphicsContext} from "../../gpu/GraphicsContext.js";
 import type {GpuVramSliceLease} from "../../gpu/GpuVramGovernor.js";
 import type {GPUCommandContext} from "../../framegraph/GPUCommandContext.js";
@@ -19,19 +19,13 @@ import {GI_SCENE_RAY_BYTES} from "../../shaders/gi/gi_scene_query.js";
 import {GI_SCENE_MATERIAL_BYTES} from "../../shaders/gi/gi_scene_material.js";
 import {GI_FORWARD_MATERIAL_CLEAR_WGSL} from "../../shaders/gi/gi_forward_incident.js";
 import {planTransportDomain,type TransportDomainRange} from "./TransportDomainPlan.js";
-import {GI_F90_COMPACT_WGSL,giF90CompactWgsl,GI_F90_RANGE_ARGS_WGSL,GI_F90_ARGS_WGSL,GI_F90_PRIMARY_PROOF_WGSL,giF90PrimaryProofWgsl,GI_F90_APPLY_WGSL,giF90ApplyWgsl} from "../../shaders/gi/gi_source_exact_fallback.js";
+import {GI_F90_COMPACT_WGSL,giF90CompactWgsl,GI_F90_RANGE_ARGS_WGSL,GI_F90_ARGS_WGSL,GI_F90_PRIMARY_PROOF_WGSL,giF90PrimaryProofWgsl,GI_F90_APPLY_WGSL} from "../../shaders/gi/gi_source_exact_fallback.js";
 export interface GiSourceExactDomain {
  readonly domain:"world"|"screen";
  readonly hasOpticalBoundary?:boolean;
- readonly physicalChart?:Readonly<{cellDirect:GPUBuffer;geometry:GPUBuffer;life:GPUBuffer;staging:GPUBuffer;epoch:number;frame:number}>;
  readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly primaryFacts?:GPUBuffer;readonly primaryRays?:GPUBuffer;readonly counts:GPUBuffer;readonly dispatch:GPUBuffer;readonly capacity:number;
 }
-export type GiSourceExactContext=Omit<SecondaryTransportInput,"primaryRays"|"primaryHits"|"primaryExactMaterials"|"primaryLegacyStatus"|"primaryOrigins"|"primaryArgs"|"count"|"cache"> & {
-  /** The separately published, currently qualified source-chart incident
-   * product; the common solver still rejects solver-only seeds/missing support. */
-  readonly incidentCache?:SecondaryTransportInput["cache"];
-  /** Explicit source-oracle/bootstrap opt-out, never inferred from readback. */
-  readonly disablePhysicalChartObservation?:boolean;
+export type GiSourceExactContext=Omit<SecondaryTransportInput,"primaryRays"|"primaryHits"|"primaryExactMaterials"|"primaryLegacyStatus"|"primaryOrigins"|"primaryArgs"|"count"> & {
   /** Same-command output dependency, invoked once before screen shading (and
    * before screen solve when full combined admission is unavailable). */
   readonly completeWorld?:(admitted:boolean)=>void;
@@ -56,19 +50,18 @@ export interface GiSourceExactDemandFeedback {
  readonly domain:"world"|"screen";readonly commandId:number;readonly combined:boolean;
  readonly pointRequests:number;readonly actualRequested:number|null;readonly completed:number|null;readonly pending:number|null;
  readonly sharedSurvivors:number|null;readonly admittedCapacity:number;readonly encodedWaves:number;
- readonly physicalChart?:Readonly<{attempted:number;completed:number;debt:number;optionalAllocated:number;totalCompact:number}>;
 }
 class DemandOwner extends GiGpuOwner {
  readonly read:readonly GPUBuffer[];
  constructor(graphics:GraphicsContext){super(graphics.device,"GI exact active demand feedback",192,graphics.resource_accounting);this.read=[0,1,2,3].map(i=>this.allocate("actual demand "+i,48,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ));}
 }
-type Pipes={compact:GPUComputePipeline;prefill:GPUComputePipeline;observerMark:GPUComputePipeline|null;observerApply:GPUComputePipeline|null;rangeArgs:GPUComputePipeline;args:GPUComputePipeline;clear:GPUComputePipeline;proof:GPUComputePipeline;compactProof:GPUComputePipeline;apply:GPUComputePipeline};
+type Pipes={compact:GPUComputePipeline;prefill:GPUComputePipeline;rangeArgs:GPUComputePipeline;args:GPUComputePipeline;clear:GPUComputePipeline;proof:GPUComputePipeline;compactProof:GPUComputePipeline;apply:GPUComputePipeline};
 const once=new WeakMap<GPUDevice,{ready:Pipes|null;promise:Promise<Pipes>}>();
 function pipelines(device:GPUDevice){
  let p=once.get(device);if(p)return p;
  const queue=PipelineCompilationQueue.forDevice(device);
  const task=(label:string,code:string)=>queue.run(()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code}),entryPoint:"main"}}),label);
- p={ready:null,promise:Promise.all([task("GI fractional exact compact",GI_F90_COMPACT_WGSL),task("GI source current canonical fact prefill",giF90CompactWgsl(true)),task("GI fractional current range args",GI_F90_RANGE_ARGS_WGSL),task("GI fractional exact args",GI_F90_ARGS_WGSL),task("GI fractional actual clear",GI_FORWARD_MATERIAL_CLEAR_WGSL),task("GI exact first optical boundary proof",GI_F90_PRIMARY_PROOF_WGSL),task("GI compact exact first optical boundary proof",giF90PrimaryProofWgsl(true)),task("GI fractional exact apply",GI_F90_APPLY_WGSL),device.limits.maxStorageBuffersPerShaderStage>=15?task("GI physical chart actual current observer",giF90CompactWgsl(true,true)):Promise.resolve(null),device.limits.maxStorageBuffersPerShaderStage>=15?task("GI physical chart apply",giF90ApplyWgsl(true)):Promise.resolve(null)]).then(([compact,prefill,rangeArgs,args,clear,proof,compactProof,apply,observerMark,observerApply])=>({compact,prefill,rangeArgs,args,clear,proof,compactProof,apply,observerMark,observerApply}))};
+ p={ready:null,promise:Promise.all([task("GI fractional exact compact",GI_F90_COMPACT_WGSL),task("GI source current canonical fact prefill",giF90CompactWgsl(true)),task("GI fractional current range args",GI_F90_RANGE_ARGS_WGSL),task("GI fractional exact args",GI_F90_ARGS_WGSL),task("GI fractional actual clear",GI_FORWARD_MATERIAL_CLEAR_WGSL),task("GI exact first optical boundary proof",GI_F90_PRIMARY_PROOF_WGSL),task("GI compact exact first optical boundary proof",giF90PrimaryProofWgsl(true)),task("GI fractional exact apply",GI_F90_APPLY_WGSL)]).then(([compact,prefill,rangeArgs,args,clear,proof,compactProof,apply])=>({compact,prefill,rangeArgs,args,clear,proof,compactProof,apply}))};
  const state=p;void p.promise.then(v=>{state.ready=v;},()=>{once.delete(device);});
  once.set(device,p);return p;
 }
@@ -96,8 +89,9 @@ export class GiSourceExactFallback {
  private demandOwner:DemandOwner|null=null;private demandBusy=[false,false,false,false];
  readonly lastDemandByDomain=new Map<"world"|"screen",GiSourceExactDemandFeedback>();
  readonly lastByDomain=new Map<"world"|"screen",GiSourceExactReceipt>();
- readonly lastPrimaryReadiness=new Map<"world"|"screen",Readonly<{commandId:number;capacity:number;profileReady:boolean;skippedColdPrimary:boolean}>>();
+ readonly lastPrimaryReadiness=new Map<"world"|"screen",Readonly<{commandId:number;capacity:number;profileReady:boolean;skippedColdPrimary:boolean;qualificationRequested:boolean}>>();
  readonly lastTaskReceiptByDomain = new Map<"world" | "screen", SecondaryDomainTaskReceipt>();
+ readonly lastQualificationByDomain=new Map<"world"|"screen",Readonly<{commandId:number;requested:number;pointRequests:number;footprintPending:number;overflow:number;solved:number;unresolved:number;detail:readonly number[]|null}>>();
  private receiptIssued=new Map<"world"|"screen",number>();
  lastReceipt:GiSourceExactReceipt|null=null;
  constructor(private readonly graphics:GraphicsContext){}
@@ -106,7 +100,7 @@ export class GiSourceExactFallback {
    // Production merges only when the full combined current upper envelope
    // fits. No previous-frame demand estimate can remove an actual request.
    if(domains.length===2&&domains[0]!.domain==="world"&&domains[1]!.domain==="screen"&&
-      !captureSourceReceipts&&transport.explicitQualificationReadbackCommandId!==command.id){
+      !captureSourceReceipts&&context.lightingField?.coarseAtlas!==true&&transport.explicitQualificationReadbackCommandId!==command.id){
      const capacity=domains[0]!.capacity+domains[1]!.capacity;
      if(capacity<0x80000000&&this.encode(command,{...domains[0]!,capacity},context,transport,domains)){context.completeWorld?.(true);return [true,true];}
    }
@@ -154,7 +148,7 @@ export class GiSourceExactFallback {
    const strictFullEnvelope =
      captureSourceReceipts ||
      transport.explicitQualificationReadbackCommandId === command.id ||
-     !captureSceneFieldCandidate() ||
+     false ||
      context.lightingField == null;
    if (batch && (wanted <= 0 || (strictFullEnvelope && wanted < sourceUpper))) {
      return false;
@@ -243,21 +237,20 @@ export class GiSourceExactFallback {
    // count. Formal same-command qualification, however, needs the real six
    // counters even without full 144-byte diagnostic capture. Bit0 buys full
    // diagnostics; bit1 buys only the real compact request closure.
-   const qualification=transport.gpuQualificationCommandId===command.id||(range!==undefined&&captureSourceReceipts);
+   const detail=!capture&&transport.sourceExactQualificationDetailsEnabled;
+   const qualification=detail||transport.gpuQualificationCommandId===command.id||(range!==undefined&&captureSourceReceipts);
 
    const device=this.graphics.device,rays=own.rays;
    const domains=batch??[domain];
    const hasCurrentFacts=domains.some(d=>d.primaryFacts!==undefined&&d.primaryRays!==undefined);
    if(hasCurrentFacts&&!context.query.compactFactTraceReady(false,false,true))void context.query.prepareCompactFactTrace(false,false,true).catch(()=>undefined);
    const prefilled=!!scratch?.compactFacts&&hasCurrentFacts&&context.query.compactFactTraceReady(false,false,true);
-   const observed=(d:GiSourceExactDomain)=>prefilled&&context.disablePhysicalChartObservation!==true&&p.observerMark!==null&&p.observerApply!==null&&d.physicalChart!==undefined&&d.primaryFacts!==undefined;
-   const observes=domains.some(observed);
    // The independent exact evidence path must not inherit a production
    // approximation. Only normal candidate queries may end at the real
    // shared ordinary surface; mark that completion as FIELD, never F90.
-   const usesSceneField=captureSceneFieldCandidate()&&!observes&&!capture&&transport.explicitQualificationReadbackCommandId!==command.id&&context.lightingField!=null;
-   const currentProfileContext=usesSceneField?context:{...context,lightingField:null,visibleLighting:null,broadWorld:null,broadUncertainRisk:undefined};
-   const receiptFlags=Number(capture)|(Number(qualification)<<1)|(batch?4:0)|(observes?8:0)|(usesSceneField?16:0);
+   const usesSceneField=(!capture)&&transport.explicitQualificationReadbackCommandId!==command.id&&context.lightingField!=null;
+   const currentProfileContext=usesSceneField?context:{...context,lightingField:null};
+   const receiptFlags=Number(capture)|(Number(qualification)<<1)|(batch?4:0)|(usesSceneField?16:0)|(detail?32:0);
    const cfgFor=(d:GiSourceExactDomain)=>batch&&d.domain==="screen"?own.cfgScreen:own.cfg;
    for(const d of domains){const cfg=command.allocateStagingSlice(new Uint32Array([d.capacity,capacity,Number(d.domain==="screen"),receiptFlags,range?.base??0,range?.count??d.capacity,Number(prefilled&&d.primaryFacts!==undefined&&d.primaryRays!==undefined),0]),4,65536);command.copyBufferToBuffer(cfg.buffer,cfg.offset,cfgFor(d),0,32);}
    command.clearBuffer(own.counters);
@@ -266,8 +259,8 @@ export class GiSourceExactFallback {
    const mark=command.beginComputePass({label:"GI exact fractional actual source demand"},400);
    for(const d of domains){
      if(range){mark.setPipeline(p.rangeArgs);mark.setBindGroup(0,group(p.rangeArgs,[b(0,d.counts),b(1,cfgFor(d)),b(2,own.rangeArgs)]));mark.dispatchWorkgroups(1);}
-     const chart=observed(d)?d.physicalChart:undefined;const markPipe=chart?p.observerMark!:prefilled?p.prefill:p.compact;mark.setPipeline(markPipe);
-     mark.setBindGroup(0,group(markPipe,[b(0,d.rays),b(1,d.hits),b(2,d.counts),b(3,context.worldQuery.shadowOpticsBuffer),b(4,own.counters),b(5,own.map),b(6,rays),b(7,cfgFor(d)),b(8,scratch?.primaryOrigins??own.originsDummy),...(prefilled?[b(9,d.primaryFacts??own.originsDummy),b(10,scratch!.hits),b(11,d.primaryRays??own.sourceRayDummy)]:[]),...(chart?[b(12,chart.cellDirect),b(13,chart.geometry),b(14,chart.life),b(15,chart.staging)]:[])]));
+     const markPipe=prefilled?p.prefill:p.compact;mark.setPipeline(markPipe);
+     mark.setBindGroup(0,group(markPipe,[b(0,d.rays),b(1,d.hits),b(2,d.counts),b(3,context.worldQuery.shadowOpticsBuffer),b(4,own.counters),b(5,own.map),b(6,rays),b(7,cfgFor(d)),b(8,scratch?.primaryOrigins??own.originsDummy),...(prefilled?[b(9,d.primaryFacts??own.originsDummy),b(10,scratch!.hits),b(11,d.primaryRays??own.sourceRayDummy)]:[])]));
      mark.dispatchWorkgroupsIndirect(range?own.rangeArgs:d.dispatch,0);
    }
    mark.end();
@@ -275,9 +268,9 @@ export class GiSourceExactFallback {
    // cold. The mark already leaves those hits Unknown; do not encode a
    // primary query/material product which no ready common solver can consume.
    const canTrace=Boolean(scratch&&capacity>0&&context.query.standaloneTraceReady);
-   const profile=canTrace?transport.prepareCurrentProfile(command,{...currentProfileContext,cache:observes?null:context.incidentCache??null,allowProvisionalIncident:false}):null;
+   const profile=canTrace?transport.prepareCurrentProfile(command,{...currentProfileContext}):null;
    if(profile?.failure!==null&&profile?.failure!==undefined)throw profile.failure;
-   const readiness=Object.freeze({commandId:command.id,capacity,profileReady:profile?.ready===true,skippedColdPrimary:canTrace&&profile!==null&&!profile.ready});
+   const readiness=Object.freeze({commandId:command.id,capacity,profileReady:profile?.ready===true,skippedColdPrimary:canTrace&&profile!==null&&!profile.ready,qualificationRequested:qualification});
    for(const d of domains)this.lastPrimaryReadiness.set(d.domain,readiness);
    const clearReadiness=()=>{for(const d of domains)if(this.lastPrimaryReadiness.get(d.domain)===readiness)this.lastPrimaryReadiness.delete(d.domain);};command.observeSubmission({submitted:fence=>{void fence.catch(clearReadiness);},aborted:clearReadiness,failed:clearReadiness});
    let encodedWaves = 0;
@@ -312,17 +305,28 @@ export class GiSourceExactFallback {
      for(const d of domains){matPass.setBindGroup(0,group(proofPipe,[b(0,own.map),b(1,d.hits),b(2,scratch.hits),b(3,scratch.exactMaterials),b(4,own.args,16),b(5,cfgFor(d)),b(6,own.counters)]));matPass.dispatchWorkgroupsIndirect(own.args,0);}
      matPass.end();
      // No fabricated initial physical origin/medium certificate. Existing
-     // common solver explicitly pends when initial medium needs one. The only
-     // optional cache input is separately published source-chart incident;
-     // provisional solver seeds and stale support remain ineligible.
-     const out=transport.encode(command,{...currentProfileContext,domain:undefined,primaryRays:rays,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
+     // common solver explicitly pends when initial medium needs one.
+     let out=transport.encode(command,{...currentProfileContext,domain:undefined,primaryRays:rays,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
        primaryLegacyStatus:{buffer:scratch.legacy,offset:0,size:compact?GI_SCENE_MATERIAL_BYTES:capacity*GI_SCENE_MATERIAL_BYTES},
-       primaryOrigins:scratch.primaryOrigins,primaryArgs:own.args,count:capacity,cache:observes?null:context.incidentCache??null,allowProvisionalIncident:false,gateActualCountClear:true,applyPrimaryMedium:true,...(usesSceneField&&!capture?{serviceWaves:4}:{})},scratch);
+       primaryOrigins:scratch.primaryOrigins,primaryArgs:own.args,count:capacity,gateActualCountClear:true,applyPrimaryMedium:true,worldDiffuseRecurrence:usesSceneField&&context.lightingField?.coarseAtlas===true&&domain.domain==="world"&&!batch,...(usesSceneField&&!capture?{serviceWaves:4}:{})},scratch);
+     // The ordinary field can finish its owned response in the first
+     // four rounds. Only the true, already sampled surviving physical
+     // path IDs receive the rest of the original sixteen-round exact
+     // service envelope. No primary query, material, sampled coin, NEE
+     // or receiver mapping is restarted. A real survivor is still
+     // explicitly unresolved if that finite envelope cannot close it.
+     if(usesSceneField&&!capture&&out.encoded&&out.reason===null&&out.resumeCurrent){
+       const tail=out.survivorQueue?.args;
+       if(detail&&tail)command.copyBufferToBuffer(tail,12,own.counters,22*4,4);
+       const remaining=16-(out.serviceWaves??0);
+       if(remaining>0)out=out.resumeCurrent(remaining);
+       if(detail&&out.survivorQueue)command.copyBufferToBuffer(out.survivorQueue.args,12,own.counters,23*4,4);
+     }
      encodedWaves = out.serviceWaves ?? 0;
      survivors=out.survivorQueue?.args??null;
      if (out.encoded && out.reason === null && out.outgoing && out.paths) {
        const apply=command.beginComputePass({label:"GI actual fractional outgoing publication"},400);
-       for(const d of domains){const chart=observed(d)?d.physicalChart:undefined;const pipe=chart?p.observerApply!:p.apply;apply.setPipeline(pipe);apply.setBindGroup(0,group(pipe,[b(0,d.hits),b(1,own.map),b(2,out.outgoing),b(4,own.args,16),b(5,own.counters),b(6,cfgFor(d)),b(7,out.paths),...(chart?[b(8,d.rays),b(9,chart.staging)]:[])]));
+       for(const d of domains){const pipe=p.apply;apply.setPipeline(pipe);apply.setBindGroup(0,group(pipe,[b(0,d.hits),b(1,own.map),b(2,out.outgoing),b(4,own.args,16),b(5,own.counters),b(6,cfgFor(d)),b(7,out.paths)]));
        apply.dispatchWorkgroupsIndirect(own.args,0);}apply.end();
        taskState = SECONDARY_TASK_STATE.CPU_ENCODED;
        sampleQualification = qualificationForSecondaryTaskState(taskState);
@@ -402,14 +406,15 @@ export class GiSourceExactFallback {
    });};
    const domainTaskReceipt=taskReceipt(domains[0]!);
    for(const d of domains){const receipt=taskReceipt(d);if(!range)this.lastTaskReceiptByDomain.set(d.domain,receipt);transport.recordDomainTaskReceipt(command,receipt,batchKey(d));}
-   if(!range&&((!capture&&!qualification)||observes))this.captureActualDemand(command,domains,own,capacity,encodedWaves,survivors,batch!==undefined,transport,observes,(receiptFlags&15)!==0);
+   if(!range&&!capture&&!qualification)this.captureActualDemand(command,domains,own,capacity,encodedWaves,survivors,batch!==undefined ,transport,(receiptFlags&15)!==0);
    if (
      !capture &&
      qualification &&
      domainTaskReceipt.taskState === SECONDARY_TASK_STATE.CPU_ENCODED &&
      own.counters.size >= (batch ? 168 : 24)
    ) {
-     const sliceBytes = 24 * domains.length;
+     const stride=detail?144:24;
+     const sliceBytes = stride * domains.length;
      const staging = device.createBuffer({
        label: `GI fractional source qualification (${batch ? "combined" : domain.domain})`,
        size: sliceBytes,
@@ -417,7 +422,7 @@ export class GiSourceExactFallback {
      });
      for (let idx = 0; idx < domains.length; idx++) {
        const srcOffset = batch && domains[idx]!.domain === "screen" ? 144 : 0;
-       command.copyBufferToBuffer(own.counters, srcOffset, staging, idx * 24, 24);
+       command.copyBufferToBuffer(own.counters, srcOffset, staging, idx * stride, stride);
      }
      const promise = new Promise<boolean>((resolve) => {
        const cleanup = (): void => {
@@ -434,7 +439,7 @@ export class GiSourceExactFallback {
                  let allOk = true;
                  for (let idx = 0; idx < domains.length; idx++) {
                    const d = domains[idx]!;
-                   const base = idx * 6;
+                   const base = idx * (stride/4);
                    const requestedCount = x[base]!;
                    const footprintPending = x[base + 2]!;
                    const overflow = x[base + 3]!;
@@ -443,6 +448,8 @@ export class GiSourceExactFallback {
                    const gpuPending = footprintPending + overflow + unresolved;
                    const ok = gpuPending === 0 && requestedCount === solved;
                    allOk = allOk && ok;
+                   const evidence=Object.freeze({commandId:command.id,requested:requestedCount,pointRequests:x[base+1]!,footprintPending,overflow,solved,unresolved,detail:detail?Array.from(x.slice(base+8,base+36)):null});
+                   if(!this.stopped&&(this.lastQualificationByDomain.get(d.domain)?.commandId??-1)<=command.id)this.lastQualificationByDomain.set(d.domain,evidence);
                    const updatedTask = transport.resolveDomainGpuQualification(
                      command,
                      "gi-source-exact",
@@ -456,11 +463,11 @@ export class GiSourceExactFallback {
                        terminalQualification:
                          requestedCount === 0
                            ? SECONDARY_SAMPLE_QUALIFICATION.KNOWN_ZERO
-                           : SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
+                           : usesSceneField?SECONDARY_SAMPLE_QUALIFICATION.QUALIFIED_APPROX:SECONDARY_SAMPLE_QUALIFICATION.EXACT_COMPLETE
                      }
                    );
                    if (updatedTask && !this.stopped && !range) {
-                     this.lastTaskReceiptByDomain.set(d.domain, updatedTask);
+                     const ownTask=transport.domainTaskBatchReceipt(command,"gi-source-exact",batchKey(d));if(ownTask)this.lastTaskReceiptByDomain.set(d.domain,ownTask);
                    }
                  }
                  resolve(allOk);
@@ -520,7 +527,7 @@ export class GiSourceExactFallback {
            }
          );
          if (updatedTask && !this.stopped) {
-           this.lastTaskReceiptByDomain.set(domain.domain, updatedTask);
+           const ownTask=transport.domainTaskBatchReceipt(command,"gi-source-exact",batchKey(domain));if(ownTask)this.lastTaskReceiptByDomain.set(domain.domain,ownTask);
          }
          const closure = verifySecondaryRequestClosure({
            requested: x[0]!,
@@ -545,7 +552,7 @@ export class GiSourceExactFallback {
    }
    return true; // mark pass is encoded; all unresolved source hits stay Unknown
  }
- private captureActualDemand(command:GPUCommandContext,domains:readonly GiSourceExactDomain[],own:Workset,capacity:number,waves:number,survivors:GPUBuffer|null,combined:boolean,transport:SecondaryTransport,observes:boolean,requiredReceipt:boolean):void{
+ private captureActualDemand(command:GPUCommandContext,domains:readonly GiSourceExactDomain[],own:Workset,capacity:number,waves:number,survivors:GPUBuffer|null,combined:boolean,transport:SecondaryTransport,requiredReceipt:boolean):void{
    if(!this.demandOwner&&transport.canAdmitReflectionViewBytes(192,false))this.demandOwner=new DemandOwner(this.graphics);
    const owner=this.demandOwner;if(!owner?.valid)return;owner.observe(command);
    for(const d of domains){
@@ -557,18 +564,16 @@ export class GiSourceExactFallback {
      if(requiredReceipt)command.copyBufferToBuffer(own.counters,offset,read,0,24);
      else command.copyBufferToBuffer(own.counters,4,read,4,4);
      if(survivors)command.copyBufferToBuffer(survivors,12,read,24,4);
-     if(observes&&d.domain==="world")command.copyBufferToBuffer(own.counters,72*4,read,32,16);
      let finished=false;const finish=()=>{if(finished)return;finished=true;this.demandBusy[free]=false;if(this.stopped&&!this.demandBusy.some(Boolean)){transport.trackExternalRetirement(owner.retire());this.demandOwner=null;}};
      const result=()=>{void read.mapAsync(GPUMapMode.READ).then(()=>{
        const x=new Uint32Array(read.getMappedRange());const demand=Object.freeze({domain:d.domain,commandId:command.id,combined,
          pointRequests:x[1]!,actualRequested:requiredReceipt?x[0]!:null,completed:requiredReceipt?x[4]!:null,
          pending:requiredReceipt?Math.max(0,x[0]!-x[4]!):null,sharedSurvivors:survivors?x[6]!:null,
-         ...(observes&&d.domain==="world"?{physicalChart:Object.freeze({totalCompact:x[8]!,attempted:x[9]!,completed:x[10]!,debt:Math.max(0,x[9]!-x[10]!),optionalAllocated:x[11]!})}:{}),
          admittedCapacity:Math.min(capacity,d.capacity),encodedWaves:waves});read.unmap();
        if(!this.stopped&&(this.lastDemandByDomain.get(d.domain)?.commandId??-1)<=command.id)this.lastDemandByDomain.set(d.domain,demand);
      }).catch(()=>undefined).finally(finish);};
      command.observeSubmission({submitted:fence=>{void fence.then(result,finish);},aborted:finish,failed:finish});
    }
  }
- retire(transport?: SecondaryTransport):void{if(this.stopped)return;this.stopped=true;const track=(p:Promise<void>|undefined)=>{if(transport)transport.trackExternalRetirement(p);else void p;};track(this.owner?.retire());this.owner=null;if(!this.readBusy.some(Boolean)){track(this.diagnostics?.retire());this.diagnostics=null;}if(!this.demandBusy.some(Boolean)){track(this.demandOwner?.retire());this.demandOwner=null;}this.lastDemandByDomain.clear();this.lastByDomain.clear();this.lastPrimaryReadiness.clear();this.lastTaskReceiptByDomain.clear();this.receiptIssued.clear();}
+ retire(transport?: SecondaryTransport):void{if(this.stopped)return;this.stopped=true;const track=(p:Promise<void>|undefined)=>{if(transport)transport.trackExternalRetirement(p);else void p;};track(this.owner?.retire());this.owner=null;if(!this.readBusy.some(Boolean)){track(this.diagnostics?.retire());this.diagnostics=null;}if(!this.demandBusy.some(Boolean)){track(this.demandOwner?.retire());this.demandOwner=null;}this.lastDemandByDomain.clear();this.lastByDomain.clear();this.lastPrimaryReadiness.clear();this.lastTaskReceiptByDomain.clear();this.lastQualificationByDomain.clear();this.receiptIssued.clear();}
 }

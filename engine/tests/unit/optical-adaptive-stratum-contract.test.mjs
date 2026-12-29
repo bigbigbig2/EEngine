@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {reflClassifyBinHistWgsl,reflAdaptiveStratumRepairWgsl} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
-import {SSSR_TEMPORAL_WGSL} from "../../.test-dist/shaders/sssr/sssr_temporal.js";
+import {reflClassifyBinHistWgsl} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import {adaptiveClassifier,adaptiveRepair,adaptiveTemporal} from "../oracle/reference/reflection-adaptive-stratum.mjs";
 
 test("adaptive stratum preserves original quarter samples and rejects unsupported current receivers",()=>{
- const s=reflClassifyBinHistWgsl(true);
+ const s=adaptiveClassifier;
  const normal=reflClassifyBinHistWgsl();assert.doesNotMatch(normal,/wg_stratum_|priorRaw|pilot_history_stats/);
  assert.match(s,/frame.work.z&65536u/);
  assert.match(s,/\(\(\(trace_xy.x>>1u\)\*3u\)\^\(trace_xy.y>>1u\)\)/,"WGSL arithmetic and xor must be explicitly separated for Dawn");
@@ -21,7 +21,7 @@ test("adaptive stratum preserves original quarter samples and rejects unsupporte
  assert.match(s,/select\(0u,1u << 8u,!stratumFollower\)/);
 });
 test("invalid representative restores actual original independent ray; valid one has distinct provisional source",()=>{
- const s=reflAdaptiveStratumRepairWgsl();
+ const s=adaptiveRepair;
  assert.match(s,/sourceKind==1u\|\|sourceKind==2u\|\|sourceKind==3u/);
  assert.match(s,/secondary_base\[sourceAt\]=0x00fffffdu/);
  assert.match(s,/atomicAdd\(&counts\[403u\],1u\)/);
@@ -29,8 +29,8 @@ test("invalid representative restores actual original independent ray; valid one
  assert.match(s,/atomicAdd\(&counts\[1u\],1u\)/);
  assert.match(s,/refl_pack_ray_entry\(i,sub,original.y&63u,false\)/);
  assert.match(s,/raw_and_aux\[i\]=vec2u\(original.x,original.y\|\(1u<<8u\)\)/);
- assert.match(SSSR_TEMPORAL_WGSL,/source==0x00fffffdu/);
- assert.match(SSSR_TEMPORAL_WGSL,/own_traced = has_own_sample&&curr_source!=0x00fffffdu/);
+ assert.match(adaptiveTemporal,/source==0x00fffffdu/);
+ assert.match(adaptiveTemporal,/own_traced = has_own_sample&&curr_source!=0x00fffffdu/);
 });
 
 

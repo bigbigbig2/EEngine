@@ -3,7 +3,7 @@ import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/Frame
 import {
   Fsr3ShadingChangePyramidPass,
   FSR3_SHADING_PYRAMID_REDUCE_WGSL
-} from "../../.test-dist/render/passes/fsr3/Fsr3ShadingChangePyramidPass.js";
+} from "./reference/fsr3/Fsr3ShadingChangePyramidPass.mjs";
 import { SOURCE_WGSL } from "./fixtures/fsr3-shading-reference.mjs";
 
 export async function runFsr3ShadingPyramidGpuOracle(device) {

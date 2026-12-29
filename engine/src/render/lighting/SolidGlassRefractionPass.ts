@@ -263,19 +263,16 @@ export class SolidGlassRefractionPass {
   ) {}
 
   get allocatedBytes(): number {
-    if (this.paramsBuf === null) {
-      return 0;
-    }
-    return (
+    const shared=(this.sharedGlass?.byteLength??0)+(this.neutralSkyTex?8:0)+(this.dummyVmotionOutTex?8:0);
+    if (this.paramsBuf === null) return shared;
+    return shared + (
       SOLID_GLASS_PARAMS_BYTES +
       SOLID_GLASS_ENV_CUBE_BYTES +
       ACTIVE_TILES_TEX_BYTES +
       INDIRECT_ARGS_BYTES +
       8 +
-      8 +
       SHARED_SHADOW_VOLUME_PARAMS_BYTES +
       GI_CWBVH8_SHADOW_OPTICS_BYTES +
-      8 +
       this.traceRecordsBytes +
       (this.alphaContinuation?.byteLength ?? 0)+(this.opticalPendingBuffer?.size??0)
     );
@@ -535,6 +532,34 @@ export class SolidGlassRefractionPass {
     this.bindGroups.clear();
   }
 
+  /** Production Glass needs only the two unbound presentation textures.
+   * The public standalone historical implementation owns its separate PSOs
+   * and storage only when explicitly called in standalone mode. */
+  private ensureSharedPresentation():{readonly neutralSkyView:GPUTextureView;readonly dummyVmotionOutView:GPUTextureView}{
+    if(this.neutralSkyTex===null){
+      this.neutralSkyTex = this.device.createTexture({
+        label: "SolidGlassRefraction/neutral sky 1x1",
+        size: [1, 1],
+        format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      });
+      this.track(this.neutralSkyTex, "texture", 8, this.neutralSkyTex.label);
+      this.neutralSkyView = this.neutralSkyTex.createView();
+
+    }
+    if(this.dummyVmotionOutTex===null){
+      this.dummyVmotionOutTex = this.device.createTexture({
+        label: "SolidGlassRefraction/dummy vmotion 1x1",
+        size: [1, 1],
+        format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING
+      });
+      this.track(this.dummyVmotionOutTex, "texture", 8, this.dummyVmotionOutTex.label);
+      this.dummyVmotionOutView = this.dummyVmotionOutTex.createView();
+    }
+    return {neutralSkyView:this.neutralSkyView!,dummyVmotionOutView:this.dummyVmotionOutView!};
+  }
+
   private ensureResources(): {
     readonly paramsBuf: GPUBuffer;
     readonly envCubeBuf: GPUBuffer;
@@ -547,6 +572,7 @@ export class SolidGlassRefractionPass {
     readonly neutralOpticsBuf: GPUBuffer;
     readonly dummyVmotionOutView: GPUTextureView;
   } {
+    this.ensureSharedPresentation();
     if (this.linearSamplerObj === null) {
       this.linearSamplerObj = this.device.createSampler({
         label: "SolidGlassRefraction/linear clamp",
@@ -588,15 +614,6 @@ export class SolidGlassRefractionPass {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       });
       this.track(this.indirectArgsBuf, "buffer", INDIRECT_ARGS_BYTES, this.indirectArgsBuf.label);
-
-      this.neutralSkyTex = this.device.createTexture({
-        label: "SolidGlassRefraction/neutral sky 1x1",
-        size: [1, 1],
-        format: "rgba16float",
-        usage: GPUTextureUsage.TEXTURE_BINDING
-      });
-      this.track(this.neutralSkyTex, "texture", 8, this.neutralSkyTex.label);
-      this.neutralSkyView = this.neutralSkyTex.createView();
 
       this.neutralShvTex = this.device.createTexture({
         label: "SolidGlassRefraction/neutral shv 1x1x1",
@@ -640,14 +657,6 @@ export class SolidGlassRefractionPass {
         this.neutralOpticsBuf.label
       );
 
-      this.dummyVmotionOutTex = this.device.createTexture({
-        label: "SolidGlassRefraction/dummy vmotion 1x1",
-        size: [1, 1],
-        format: "rgba16float",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING
-      });
-      this.track(this.dummyVmotionOutTex, "texture", 8, this.dummyVmotionOutTex.label);
-      this.dummyVmotionOutView = this.dummyVmotionOutTex.createView();
       this.bindGroups.clear();
     }
     return {
@@ -1081,11 +1090,11 @@ export class SolidGlassRefractionPass {
         }
         this.sharedGlass=next;if(old)void old.retire();
       }
-      const res=this.ensureResources();
+      const res=this.ensureSharedPresentation();
       const encoded=this.sharedGlass.encode(input,input.sharedTransport,res.neutralSkyView,res.dummyVmotionOutView);
       this.rasterActivationReceipt=this.sharedGlass.lastRasterActivation;
       if(!encoded)return false;
-      const receipt=Object.freeze({buffer:this.sharedGlass.opticalPending,countBuffer:this.sharedGlass.count,commandId:input.command.id,historyCandidate:this.sharedGlass.lastHistoryCandidate,adaptiveCandidate:this.sharedGlass.lastAdaptiveCandidate,rasterRouteBuffer:this.sharedGlass.lastRasterRouting,rasterActivation:this.sharedGlass.lastRasterActivation});this.opticalPendingReceipt=receipt;
+      const receipt=Object.freeze({buffer:this.sharedGlass.opticalPending,countBuffer:this.sharedGlass.count,commandId:input.command.id,historyCandidate:this.sharedGlass.lastHistoryCandidate,adaptiveCandidate:false,rasterRouteBuffer:this.sharedGlass.lastRasterRouting,rasterActivation:this.sharedGlass.lastRasterActivation});this.opticalPendingReceipt=receipt;
       input.command.onAborted.addOne(()=>{if(this.opticalPendingReceipt===receipt)this.opticalPendingReceipt=null;});
       this.opticalVirtualMotionPopulated=input.opticalVirtualMotionOut!=null;return true;
     }

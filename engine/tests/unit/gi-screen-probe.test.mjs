@@ -1,3 +1,4 @@
+import {giScreenProbeWorldTraceWgsl} from "../oracle/reference/gi-screen-legacy-sdf.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {giReceiverDenseAdmission} from "../../.test-dist/render/gi/GiScreenProbes.js";
@@ -20,7 +21,6 @@ import {
   giScreenProbeRaysPerProbe,
   giScreenProbeScreenResolveWgsl,
   giScreenProbeScreenTraceWgsl,
-  giScreenProbeWorldTraceWgsl,
   giScreenProbeWorldTraceCwbvh8Wgsl, decodeGiWorldTraversalAudit,
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { GI_SCREEN_TRACE_WGSL, decodeGiScreenMiss, GI_SCREEN_REASON } from "../../.test-dist/shaders/gi/gi_screen_trace.js";
@@ -113,7 +113,9 @@ test("R5.01 raw hit and final world qualification remain distinct, compact ABI u
     const source=giScreenProbeScreenTraceWgsl(subgroup);
     assert.match(source,/finalReason = 9u/);assert.match(source,/finalReason = 10u/);
     assert.match(source,/hit\.missReason \| \(finalReason << 8u\)/);
-    assert.match(source,/bitcast<u32>\(screenHitDist\)/);
+    assert.match(source,/GiScreenProbeQueueItem\(hitWorld,rayBufIdx,rayDir,hitPixelId\)/);
+    assert.match(source,/safeOrigin=exactOrigin/);
+    assert.doesNotMatch(source,/screenHitDist|gi_probe_may_cross_optical|outsideFine/);
   }
 });
 
@@ -155,11 +157,11 @@ test("G6-P screen probe WGSL passes preserve 3-stage Compact Indirect isolation,
   assert.match(worldAuthored, /gi_world_radiance\(/);
   // USGRF Pillar 2: Pass 2B1 packs pure finite-distance L_local (0.0 on ESCAPE); 0-frame sky is evaluated in Pass 3B!
   assert.match(worldPhysical, /GI_OCT_DIST_SKY_VALUE/);
-  const octSpatialPhys = giScreenProbeOctSpatialShWgsl(8, false, true);
+  const octSpatialPhys = giScreenProbeOctSpatialShWgsl(8, true);
   assert.match(octSpatialPhys, /atmosphere_sky_radiance_lut\(|gi_world_sky_cloud_field/);
 
   const hitResolve = giScreenProbeScreenResolveWgsl();
-  assert.match(hitResolve, /gi_world_radiance\(/);
+  assert.match(hitResolve, /actual_source_outgoing\(item,origin,source_ordinal/);
   assert.doesNotMatch(hitResolve, /gi_world_trace\(/);
 
   const octTemp = giScreenProbeOctTemporalWgsl();
@@ -176,7 +178,7 @@ test("G6-P screen probe WGSL passes preserve 3-stage Compact Indirect isolation,
 
 
 test("R5.06 actual angular support survives SH projection without synthetic fill",()=>{
- const s=giScreenProbeOctSpatialShWgsl(8,false,true);
+ const s=giScreenProbeOctSpatialShWgsl(8,true);
  assert.match(s,/wg_direction_count\[flatCell\] = select\(0u,1u,cValid\)/);
  assert.match(s,/complete_direction_support = wg_direction_count\[pBaseCell\] == GI_OCT_CELLS/);
  assert.match(s,/sh_r = local_sh_r_sum \* inv4Pi/);

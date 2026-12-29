@@ -8,7 +8,9 @@ import {GI_CURRENT_RISK_PROJECTION_WGSL} from "../../.test-dist/shaders/gi/gi_cu
 import {giBroadUncertainRiskWgsl} from "../../.test-dist/shaders/gi/gi_broad_uncertain_risk.js";
 
 test("actual TLAS size and missing/dynamic membership are shared, bounded and not globally invalidated",()=>{
- assert.deepEqual(giCurrentRiskProjectionPlan(163,256*64),{leafLimit:256,nodeCount:512,bytes:16400,maskWords:6});
+ assert.deepEqual(giCurrentRiskProjectionPlan(163,256*64),{leafLimit:256,nodeCount:512,bytes:16400,maskWords:6,maskBytes:48,allocationBytes:16464});
+ assert.deepEqual(giCurrentRiskProjectionPlan(2,128),{leafLimit:2,nodeCount:4,bytes:144,maskWords:1,maskBytes:16,allocationBytes:176});
+ assert.deepEqual(giCurrentRiskProjectionPlan(32,32*64),{leafLimit:32,nodeCount:64,bytes:2064,maskWords:1,maskBytes:16,allocationBytes:2096});
  assert.equal(giCurrentRiskProjectionPlan(257,256*64),null);
  assert.equal(giCurrentRiskProjectionPlan(163,257*64),null);
  assert.deepEqual([...giCurrentRiskSourceMasks(3,Uint32Array.of(1,2,3,1,2,4,1,2,5),new Set(["1:2:4"]),true,Uint32Array.of(4))],[2,4]);
@@ -17,7 +19,10 @@ test("actual TLAS size and missing/dynamic membership are shared, bounded and no
  assert.match(GI_CURRENT_RISK_PROJECTION_WGSL,/let q=top\[n\]/);
  assert.match(GI_CURRENT_RISK_PROJECTION_WGSL,/atomicOr\(&projected\[4u\+p\*8u\+7u\],riskBits\)/);
  const owner=readFileSync(new URL("../../src/render/gi/GiRenderer.ts",import.meta.url),"utf8");
- assert.match(owner,/this\.broadRiskPublication=risk;this\.allSceneBoundsPublication=risk/);
+ assert.match(owner,/this\.broadRiskPublication=risk/);
+ assert.doesNotMatch(owner,/allSceneBoundsPublication|currentAllSceneBounds/);
+ const secondary=readFileSync(new URL("../../src/render/gi/SecondaryTransport.ts",import.meta.url),"utf8");
+ assert.match(secondary,/input\.worldQuery\.owner\.prepareCurrentRisk\(command\)/);
  assert.doesNotMatch(owner,/currentBroadUncertainBounds\(|packBroadUncertainRisk\(/);
 });
 

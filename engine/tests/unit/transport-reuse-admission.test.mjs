@@ -70,25 +70,22 @@ test("near clip does not exclude physically visible sub-mm receivers; all finite
   assert.notEqual(conservativeSecondaryTileRect([-.00001,-.00001,.00005,.00001,.00001,.0004], affine, perspective(near,100), c), "empty");
 });
 
-test("current indirect never substitutes unqualified solver values, directional attenuation, or a false exact endpoint", () => {
+test("one current scene field owns independent indirect; no recursive strict bank", () => {
   for (const phase of ["generic-primary","generic-secondary"]) {
-    const source = giForwardShadeWgsl(true, true, true, phase, true, false);
-    const terminal=source.slice(source.indexOf("fn fgi_incident("),source.indexOf("fn fgi_current_diffuse("));
-    assert.doesNotMatch(terminal,/fgi_sample_sharc_indirect_2x2|gi_surface_cache_read_indirect_solver|cachedIndirect/);
-    const paid=source.slice(source.indexOf("fn fgi_current_diffuse("),source.indexOf("@compute",source.indexOf("fn fgi_current_diffuse(")));
-    assert.match(paid,/gi_surface_cache_current_chart_indirect/);
-    assert.match(paid,/s\.diffuse\.w<0\.0\|\|s\.diffuse\.w>1\.0e-4/);
-    assert.match(paid,/openpbr_dielectric_diffuse_trans\(s\.specular\.rgb,vec3f\(0\.0\),noV,s\.normal\.w,false,false,s\.specular\.w\)/);
-    assert.match(paid,/all\(s\.normal\.xyz==hit\.attributes\.geometric\.xyz\)/);
-    assert.match(paid,/source\.w!=1\.0.*source\.w!=2\.0.*32768u/);
+    const exact = giForwardShadeWgsl(true, true, phase, true, false);
+    const field = giForwardShadeWgsl(true, true, phase, true, false, false, 'all', true, true, false, true);
+    assert.doesNotMatch(exact,/gi_surface_cache_current_chart_indirect|fgi_current_diffuse|cacheContribution|gi_current_lighting_response/);
+    assert.doesNotMatch(field,/gi_surface_cache_current_chart_indirect|fgi_current_diffuse|cacheContribution/);
+    assert.match(field,/if diffuseSupported&&field.indirectValid/);
+    assert.match(field,/gi_diffuse_residual_write/);
+    assert.match(field,/select\(2.0,3.0,fgi_local\(index\).w==2.0\)/);
   }
   for (const continuation of [false,true]) {
-    const source=giForwardSecondarySeedWgsl(continuation,true,true,true,false);
-    assert.match(source,/cacheContribution\[i\]/);
-    assert.match(source,/knownIndirect=c\.rgb;estimated=estimated\|\|c\.w==2\.0/);
-    assert.match(source,/sampled\.diffuse=vec4f\(0\.0,0\.0,0\.0,s\.diffuse\.w\)/);
-    assert.match(source,/sec_direction\(sampled,geom,seed\)/);
-    assert.match(source,/s\.diffuse\.w>=0\.0&&s\.diffuse\.w<=1\.0e-4/);
+    const exact=giForwardSecondarySeedWgsl(continuation,true,true,true,false);
+    const field=giForwardSecondarySeedWgsl(continuation,true,true,true,false,false,'all',true,true,true);
+    assert.doesNotMatch(exact,/cacheContribution|gi_diffuse_residual_read/);
+    assert.match(field,/if residual.w==1.0\{sampled.diffuse=vec4f\(0.0,0.0,0.0,s.diffuse.w\);\}/);
+    assert.match(field,/sec_direction\(sampled,geom,seed\)/);
   }
 });
 

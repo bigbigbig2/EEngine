@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import {
   giEdgeStabilizeWgsl,
   giScreenProbeHemiOctCellSolidAngle,
@@ -12,15 +13,30 @@ import {
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { GI_WORLD_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_world_trace.js";
 
-test("Wave 3 Pass 2B2 reads shared half-res PrevLitHistory (rgba16float + r32float) with Surface Cache fallback", () => {
-  const place = giScreenProbePlaceWgsl();
-  assert.ok(place.includes("let primary = min(tileBase + vec2u(halfTile), ext - vec2u(1u));"));
-
-  const resolve = giScreenProbeScreenResolveWgsl();
-  assert.ok(resolve.includes("gi_prev_lit_hdr: texture_2d<f32>"));
-  assert.ok(resolve.includes("gi_prev_lit_depth: texture_2d<f32>"));
-  assert.ok(resolve.includes("gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0)"));
-  assert.ok(resolve.includes("gi_world_radiance_probe_ex("), "must keep Surface Cache fallback");
+test("current known-screen GI source is resolved before world tracing without previous display RGB",()=>{
+ const place=giScreenProbePlaceWgsl();
+ assert.ok(place.includes("let primary = min(tileBase + vec2u(halfTile), ext - vec2u(1u));"));
+ for(const physical of [false,true]){
+  const resolve=giScreenProbeScreenResolveWgsl(physical);
+   assert.match(resolve,/gi_current_source_plane_endpoint/);
+  assert.match(resolve,/atomicAdd\(&counters\[0\],1u\)/);
+  assert.match(resolve,/worldQueue\[at\]=GiScreenProbeQueueItem\(origin,item.rayIndex,item.vector,0u\)/);
+  assert.doesNotMatch(resolve,/gi_prev_lit_hdr|gi_prev_lit_depth|gi_world_radiance_probe_ex/);
+  if(physical)assert.match(resolve,/gi_broad_medium_segment\(srcOrigin,endpoint,mediumFog/);
+ }
+ const trace=giScreenProbeScreenTraceWgsl(false,8);
+ assert.match(trace,/GiScreenProbeQueueItem\(hitWorld,rayBufIdx,rayDir,hitPixelId\)/);
+ const resolveHost=readFileSync(new URL("../../src/render/gi/GiScreenProbes.ts",import.meta.url),"utf8");
+ assert.ok(resolveHost.indexOf("pass.setPipeline(pipes.sortMisses)")<resolveHost.indexOf("pass.setPipeline(currentScreenResolve)"));
+ assert.ok(resolveHost.indexOf("pass.setPipeline(currentScreenResolve)")<resolveHost.indexOf("pass.setPipeline(sourcePrimary.follow)"));
+ assert.doesNotMatch(resolveHost,/getDummyPrevLit|probeWorldFeedback/);
+ for(let misses=0;misses<=64;misses++)for(let eligible=0;eligible<=64-misses;eligible++){
+   const current=Array.from({length:misses},(_,i)=>i),hits=Array.from({length:64-misses},(_,i)=>misses+i);
+   const rejected=hits.slice(eligible);for(const lane of rejected)current.push(lane);
+   assert.equal(current.length,64-eligible);
+   assert.equal(new Set(current).size,current.length);
+   assert.deepEqual([...current,...hits.slice(0,eligible)].sort((a,b)=>a-b),Array.from({length:64},(_,i)=>i));
+ }
 });
 
 test("M3 unified 8x8 octahedral probes (and 4x4 shader variant) preserve exact 2*pi solid angle", () => {
@@ -79,7 +95,7 @@ test("Pass 3B uses single nearest-cell lookup on 8x8 oct, live pre_exposure scal
   assert.ok(src.includes("let fCoord = nOctUv * f32(GI_OCT_SIZE) - vec2f(0.5);"));
   assert.ok(src.includes("let tc = clamp(vec2i(round(fCoord)), vec2i(0), vec2i(octMax));"));
   assert.ok(!src.includes("maxTapLum > remMeanLum * 6.0"), "biased brightest-tap rejection must be dead-stripped in production");
-  const clampSrc = giScreenProbeOctSpatialShWgsl(8, false, true, true, true);
+  const clampSrc = giScreenProbeOctSpatialShWgsl(8, true, true, true);
   assert.ok(clampSrc.includes("if (gi_probe_params.prevDims.w & 8u) != 0u && tapCount >= 5u && wAcc > maxTapW + 1e-4 {"));
   assert.ok(clampSrc.includes("if maxTapLum > remMeanLum * 6.0 + 0.002 * curScale {"));
 });
@@ -87,7 +103,7 @@ test("Pass 3B uses single nearest-cell lookup on 8x8 oct, live pre_exposure scal
 test("Wave 3 Single-Pass Edge Stabilizer replaces 3-pass Pixel Temporal + A-Trous with 10.2 KiB LDS disocclusion polish", () => {
   const stab = giEdgeStabilizeWgsl();
   assert.ok(stab.includes("@compute @workgroup_size(16, 16)"));
-  assert.ok(stab.includes("let polishW = select(1.0, saturate((6.0 - cHist) / 5.0), cValid);"));
+  assert.ok(stab.includes("let polishW = select(select(1.0, saturate((6.0 - cHist) / 5.0), cValid),0.0,currentOnly&&cValid);"));
   assert.ok(stab.includes("gi_world_irradiance(worldPos, geoN)"));
   assert.ok(!/gi_brick_meta|gi_brick_sh0/.test(stab), "BrickSH cache must be retired in Wave 3");
   assert.ok(!/rg16float/.test(stab), "must remain WebGPU core storage format compliant");

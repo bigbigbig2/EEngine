@@ -1163,18 +1163,6 @@ fn gi_world_trace_coarse_segment_qualified(origin:vec3f,direction:vec3f,tMax:f32
  if local.kind!=${GI_WORLD_TRACE_KIND.clearToEnd}u{return unknown;}
  return h;
 }
-fn gi_world_trace_coarse_qualified(origin:vec3f,direction:vec3f,tMax:f32,fineMaxT:f32)->GiWorldHit{
- var unknown:GiWorldHit;unknown.kind=${GI_WORLD_TRACE_KIND.unknown}u;
- if !gi_world_trace_local_enabled(){return unknown;}
- let speed=length(direction);if !(speed>0.0&&tMax>0.0){return unknown;}
- let h=gi_world_trace_sdf_only_impl(origin,direction,tMax,fineMaxT,true,true);
- if h.kind!=${GI_WORLD_TRACE_KIND.hit}u||u32(h.reserved3)!=0u||!(h.t>0.0&&h.t<=tMax){return unknown;}
- let local=gi_world_trace_local_instances(origin,direction,h.t,1.0/speed,false);
- // Local thin/dynamic source is not a broad static surface-field hit.
- if local.kind!=${GI_WORLD_TRACE_KIND.clearToEnd}u{return unknown;}
- return h;
-}
-
 /** Coarse-only far continuation trace (skips near-field local OBB/mip0 table for escaping rays). */
 fn gi_world_trace_cone_coarse(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
   return gi_world_trace_sdf_only(origin, direction, tMax, 0.0, true);

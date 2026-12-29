@@ -141,9 +141,9 @@ function assertReflectionAllocation(p){
   assert.equal(l.primaryMetaBankWords,wp);
   const rayCap=tr+maxSec*64,chunkCap=Math.min(rayCap,REFL_HITLIGHT_CHUNK_SIZE);
   const rayBytes=rayCap*REFL_RAY_ENTRY_BYTES;
-  // One actual retained mirror request word, not retired two-list scratch.
-  const hitWork=Math.max(rayBytes,chunkCap*(GI_SCENE_HIT_BYTES+4));
-  const scratch=Math.ceil(Math.max(16,chunkCap*REFL_CWBVH_GEO_MAT_BYTES)/256)*256+Math.max(48,chunkCap*48);
+  // One current endpoint/identity receipt; the shared owner holds original rays/materials.
+  const hitWork=Math.max(rayBytes,chunkCap*32);
+  const scratch=48;
   const expected=8*wp+2*(hs+wp)*4+8*p.halfPixels+8*tr+rayBytes+hitWork+scratch+secondaryWords*4+
     tiles*4+(p.tiles+Math.ceil(p.tiles/32))*4+(reflectionMirrorArgsOffset(p.ordinaryChunks)+p.ordinaryChunks*16)+
     SSSR_NOISE_BYTES+SSSR_UNIFORM_BYTES+SSSR_COUNT_BYTES+SSSR_INDIRECT_ARGS_BYTES+
@@ -293,6 +293,10 @@ test("Secondary-only continuation command chunks cover the entire admitted tile 
   assert.equal(native.ordinaryChunks, 24);
   assert.deepEqual(Array.from({length: native.secondaryContinuationCount}, (_, i) =>
     reflectionContinuationChunkCount(native, i)), [3, 3, 3, 3, 3, 3, 3]);
+  const first=native.secondaryLayout.maxSecondaryTiles;
+  assert.equal(reflectionContinuationChunkCount(native,0,REFL_HITLIGHT_CHUNK_SIZE,first),0);
+  assert.equal(reflectionContinuationChunkCount(native,0,REFL_HITLIGHT_CHUNK_SIZE,first+1),1);
+  assert.equal(reflectionContinuationChunkCount(native,1,REFL_HITLIGHT_CHUNK_SIZE,first+1),0);
 });
 
 test("Wide reflection entries cover every admitted ray", () => {
@@ -307,11 +311,11 @@ test("Wide reflection entries cover every admitted ray", () => {
 });
 
 test("Reflection world flags admit only routes with a consumer in this frame", () => {
-  const select = (geometry, virtual, feedback, sdf, mixed) => selectReflectionWorldRoute(geometry, virtual, feedback, sdf, mixed);
-  assert.deepEqual(select(true, true, false, true, false), { cwbvh: false, sdf: true, flags: 1 });
-  assert.deepEqual(select(true, true, true, true, false), { cwbvh: true, sdf: false, flags: 2 });
-  assert.deepEqual(select(true, false, false, true, true), { cwbvh: true, sdf: true, flags: 3 });
-  assert.deepEqual(select(false, false, false, false, false), { cwbvh: false, sdf: false, flags: 0 });
+  const select = (geometry, virtual, feedback, sdf) => selectReflectionWorldRoute(geometry, virtual, feedback, sdf);
+  assert.deepEqual(select(true, true, false, true), { cwbvh: false, sdf: true, flags: 1 });
+  assert.deepEqual(select(true, true, true, true), { cwbvh: true, sdf: false, flags: 2 });
+  assert.deepEqual(select(true, false, false, true), { cwbvh: true, sdf: false, flags: 2 });
+  assert.deepEqual(select(false, false, false, false), { cwbvh: false, sdf: false, flags: 0 });
 });
 
 
@@ -320,9 +324,9 @@ test("Source-height reflection profile admits only the true logical hit tail and
   assert.equal(base.sourceHeight,false);assert.equal(height.sourceHeight,true);
   const hitCap=Math.min(base.rayQueueCapacity,REFL_HITLIGHT_CHUNK_SIZE);
   const rayBytes=base.rayQueueCapacity*REFL_RAY_ENTRY_BYTES;
-  assert.equal(height.ownedBytes-base.ownedBytes,Math.max(rayBytes,(hitCap+Math.ceil(hitCap/2))*GI_SCENE_HIT_BYTES)-Math.max(rayBytes,hitCap*(GI_SCENE_HIT_BYTES+4)));
+  assert.equal(height.ownedBytes,base.ownedBytes,"source height is charged to Shared, no redundant reflection-owned allocation");
   assert.equal(base.bounceArgsBytes,reflectionMirrorArgsOffset(base.ordinaryChunks)+base.ordinaryChunks*16);
-  const {reflCwbvhResolveAttrsWgsl}=await import("../../.test-dist/shaders/sssr/refl_hit_light.js");
+  const {reflCwbvhResolveAttrsWgsl}=await import("../oracle/reference/reflection-legacy-hit-light.mjs");
   assert.doesNotMatch(reflCwbvhResolveAttrsWgsl(1),/gi_source_height_context\(/);
   assert.match(reflCwbvhResolveAttrsWgsl(1,false,true),/let tail_i=chunk.info.z\+out_i\/2u;/);
   assert.match(reflCwbvhResolveAttrsWgsl(1,false,true),/out_i >= chunk.info.z/);

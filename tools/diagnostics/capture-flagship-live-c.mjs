@@ -374,7 +374,7 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
  if status==3u{add(18u);}if status==1u{add(19u);}
 }`});const p=await device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"main"}});
           owner.encode=function(command,input,...rest){const refl=state.reflection,glass=state.solidGlassRefraction?.sharedGlass;
-            const product=input.primaryCameraPresentation===true?"glass":input.primaryRays===refl?.pending?.set?.rrPrimaryRays?"reflection":null;
+            const product=input.primaryCameraPresentation===true?"glass":input.consumerDomain==="reflection"?"reflection":null;
             if(!product)return old.call(this,command,input,...rest);
             const batch=invocation++;
             if(product==="glass"){

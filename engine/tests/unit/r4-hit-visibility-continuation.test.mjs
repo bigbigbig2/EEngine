@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {reflCwbvhDirectEvalWgsl,reflCwbvhDirectShadowWgsl,reflCwbvhMirrorBounceWgsl} from '../../.test-dist/shaders/sssr/refl_hit_light.js';
+import { reflCwbvhDirectEvalWgsl, reflCwbvhDirectShadowWgsl, reflCwbvhMirrorBounceWgsl } from "../oracle/reference/reflection-legacy-hit-light.mjs";
 import {giCwbvh8ShadowInlineWgsl} from '../../.test-dist/shaders/gi/gi_cwbvh8.js';
 import {reflPlanSecondaryBatchesWgsl} from '../../.test-dist/shaders/sssr/sssr_intersect.js';
 

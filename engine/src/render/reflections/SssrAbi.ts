@@ -1,4 +1,3 @@
-import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { screenSpaceReflectionRate, type ScreenSpaceReflectionResolution } from "./ScreenSpaceReflectionsSettings.js";
 import { DEFERRED_OCT_CODEC_WGSL } from "../../shaders/deferred_surface_read.js";
@@ -126,9 +125,9 @@ export const REFL_CHUNK32_ARGS_OFFSET = 144 + REFL_HITLIGHT_MAX_CHUNKS * 16;
 export const SSSR_INDIRECT_ARGS_BYTES = REFL_CHUNK32_ARGS_OFFSET + REFL_HITLIGHT_MAX_CHUNKS * 16;
 
 export function selectReflectionWorldRoute(geometryReady: boolean, virtualMaterial: boolean, feedbackReady: boolean,
-  sdfReady: boolean, allowMixedSdf: boolean): { readonly cwbvh: boolean; readonly sdf: boolean; readonly flags: number } {
+  sdfReady: boolean): { readonly cwbvh: boolean; readonly sdf: boolean; readonly flags: number } {
   const cwbvh = geometryReady && (!virtualMaterial || feedbackReady);
-  const sdf = sdfReady && (!cwbvh || allowMixedSdf);
+  const sdf = sdfReady && !cwbvh;
   return { cwbvh, sdf, flags: Number(sdf) | (Number(cwbvh) << 1) };
 }
 
@@ -650,9 +649,9 @@ export interface SssrCapacity {
  * queue allocation. The last batch may be smaller; absent requests still
  * produce zero indirect arguments. No work/quality capacity is reduced.
  */
-export function reflectionContinuationChunkCount(capacity:SssrCapacity,batchIndex:number,chunkSize=REFL_HITLIGHT_CHUNK_SIZE):number {
+export function reflectionContinuationChunkCount(capacity:SssrCapacity,batchIndex:number,chunkSize=REFL_HITLIGHT_CHUNK_SIZE,tileUpper=capacity.traceTiles):number {
   const maxTiles = capacity.secondaryLayout.maxSecondaryTiles;
-  const batchTiles = Math.max(0, Math.min(maxTiles, capacity.traceTiles - (batchIndex + 1) * maxTiles));
+  const batchTiles = Math.max(0, Math.min(maxTiles, Math.min(capacity.traceTiles, tileUpper) - (batchIndex + 1) * maxTiles));
   return reflectionChunkCount(batchTiles*64,chunkSize);
 }
 
@@ -772,13 +771,12 @@ export function planSssrCapacity(
   const rayAndMissBytes = Math.max(8, rayQueueCapacity * REFL_RAY_ENTRY_BYTES);
   const hitLightChunkSize=sharedTransport?reflectionSharedChunkSize(admittedSharedChunkSize):REFL_HITLIGHT_CHUNK_SIZE;
   const texChunkCap=Math.min(rayQueueCapacity,hitLightChunkSize);
-  const hitWorkBytes = Math.max(rayAndMissBytes, sharedTransport?texChunkCap*16:sourceHeight?giSourceHeightHitBytes(texChunkCap):texChunkCap*196); // compact shared first hit receipt or old exact mirror request list
+  // Reflection owns only the true compact first-hit endpoint/identity and
+  // actual args. Native, source height and primary/continuation rays are
+  // already charged to the shared physical transport owner.
+  const hitWorkBytes = Math.max(rayAndMissBytes,texChunkCap*32);
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
-  const hlTexGeoBytes = Math.ceil(Math.max(16, texChunkCap * REFL_CWBVH_GEO_MAT_BYTES) / 256) * 256;
-  const hlTexMatBytes = Math.max(48, texChunkCap * 48);
-  const hlMatGeoBytes = sharedTransport?16:hlTexGeoBytes + hlTexMatBytes;
-  const hlSecondaryBytes=secondaryExact&&!sharedTransport?texChunkCap*(secondaryExtended?192:96):0;
-  const secondaryTransportBytes=sharedTransport?texChunkCap*48+48:0;
+  const secondaryTransportBytes=48;
   const rayQueueBytes = rayAndMissBytes + hitWorkBytes;
   if (
     !Number.isSafeInteger(pixels) ||
@@ -791,7 +789,7 @@ export function planSssrCapacity(
       rawAndAuxBytes,
       hitWorkBytes,
       rayAndMissBytes,
-      hlMatGeoBytes,hlSecondaryBytes,secondaryTransportBytes,
+      secondaryTransportBytes,
       secondaryLayout.totalBytes,
       statisticsBankBytes
     ) > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
@@ -829,7 +827,7 @@ export function planSssrCapacity(
   //   - 2 x statistics (packed u16 storage buf, 2 B/halfPx) = 4 B/halfPx (1.98 MiB @ 1080p / 0.89 MiB @ 0.67x)
   //   - virtualMotion (rgba16float, 8 B/halfPx, exact M6 ABI) = 8 B/halfPx (3.96 MiB @ 1080p / 1.78 MiB @ 0.67x)
   //   - rawAndAux (tracePixels * 8 B) + rayAndMissBuf + hitWorkBuf (aliased with chunked GiSceneHit & A-Trous L2!)
-  //   - hlMatGeoBytes (chunked 8,192 x 64 B = 0.50 MiB, 0 overflow!)
+  //   - No separate reflection hit/material/ray scratch (charged by shared transport).
   //   - secondaryBase (sparse dual-sharp clearcoat + temporal + sky_frac)
   //   - activeTiles (traceTiles * 4 B) + 32 KiB compact noise + uniform/counts/args
   //   - ZERO work_surface[0,1] (G-buffer + previousDepth read directly -> saves 15.8-63.3 MiB!)
@@ -842,7 +840,7 @@ export function planSssrCapacity(
     8 * halfPixels +
     rawAndAuxBytes +
     rayQueueBytes +
-    hlMatGeoBytes + hlSecondaryBytes + secondaryTransportBytes +
+    secondaryTransportBytes +
     secondaryLayout.totalBytes +
     Math.max(1, traceTiles) * 4 +
     (Math.max(1, tiles) + glossyBitmaskWords) * 4 +

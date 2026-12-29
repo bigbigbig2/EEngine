@@ -860,6 +860,22 @@ ${directionalIncident?`
   }
   return FogOffAxisField(j,sigma,true);
 }
+// Same authored finite source contract for the actual complete analytic
+// medium profile and the primary-only part of the general off-axis field.
+fn fog_evaluate_primary_finite_qualified(origin_r:vec3f,direction:vec3f,dist:f32,fog:FogParameters,env:PhysicalEnvironmentParameters,trans_lut:texture_2d<f32>,sky_irr_lut:texture_2d<f32>,lut_sampler:sampler)->FogQualifiedSegment {
+  var known=FogOpticalResult(vec3f(0.0),vec3f(1.0));
+  if !fog_is_enabled(fog)||!(dist>1e-4){return FogQualifiedSegment(known,true);}
+  var path=fog_exponential_layer_integral(origin_r.y,direction.y,0.0,dist,fog.height_range_and_flags.x,fog.primary_extinction_falloff.w);
+  if fog.second_layer_and_noise.x>1e-6 {path+=fog.second_layer_and_noise.x*fog_exponential_layer_integral(origin_r.y,direction.y,0.0,dist,fog.height_range_and_flags.z,fog.height_range_and_flags.w);}
+  known.transmittance=exp(-min(fog.primary_extinction_falloff.rgb*path,vec3f(60.0)));
+  known.inscattering=fog_emissive_color(fog)*(vec3f(1.0)-known.transmittance);
+  if all(fog.primary_scattering_g.rgb==vec3f(0.0)){return FogQualifiedSegment(known,true);}
+  if !fog_is_froxel_enabled(fog)&&(fog.control_and_counts.x&(FOG_FLAG_LOCAL_LIGHTS_BIT|FOG_FLAG_SHADOWS_BIT))==0u {
+    var world_fog=fog;world_fog.camera_forward_and_start.w=0.0;
+    return FogQualifiedSegment(fog_eval_analytic_height_raw(origin_r,direction,0.0,dist,1.0,vec3f(-1.0),world_fog,env,trans_lut,sky_irr_lut,lut_sampler),true);
+  }
+  return FogQualifiedSegment(known,false);
+}
 fn fog_evaluate_off_axis_qualified(origin_r:vec3f,hit_h:vec3f,view_proj:mat4x4f,
     fog:FogParameters,env:PhysicalEnvironmentParameters,scatter_tex:texture_3d<f32>${rgbExtinction?",extinction_tex:texture_3d<f32>":""},
     trans_lut:texture_2d<f32>,sky_irr_lut:texture_2d<f32>,${directionalIncident?"sky_view_lut:texture_2d<f32>,":""}lut_sampler:sampler)->FogQualifiedSegment {
@@ -869,19 +885,10 @@ fn fog_evaluate_off_axis_qualified(origin_r:vec3f,hit_h:vec3f,view_proj:mat4x4f,
   if !(dist>1e-4){return FogQualifiedSegment(clear,true);}
   let direction=delta/dist;
   let primaryOnly=fog.control_and_counts.y==0u&&fog.second_layer_and_noise.y<=1e-4;
-  // Preserve all actually known primary optical depth even if source scatter
-  // is unsupported. Camera startDistance/maxOpacity are not a world-ray gap.
   var known=clear;
   if primaryOnly {
-    var path=fog_exponential_layer_integral(origin_r.y,direction.y,0.0,dist,fog.height_range_and_flags.x,fog.primary_extinction_falloff.w);
-    if fog.second_layer_and_noise.x>1e-6 {path+=fog.second_layer_and_noise.x*fog_exponential_layer_integral(origin_r.y,direction.y,0.0,dist,fog.height_range_and_flags.z,fog.height_range_and_flags.w);}
-    known.transmittance=exp(-min(fog.primary_extinction_falloff.rgb*path,vec3f(60.0)));
-    known.inscattering=fog_emissive_color(fog)*(vec3f(1.0)-known.transmittance);
-    if all(fog.primary_scattering_g.rgb==vec3f(0.0)){return FogQualifiedSegment(known,true);}
-    if !fog_is_froxel_enabled(fog)&&(fog.control_and_counts.x&(FOG_FLAG_LOCAL_LIGHTS_BIT|FOG_FLAG_SHADOWS_BIT))==0u {
-      var world_fog=fog;world_fog.camera_forward_and_start.w=0.0;
-      return FogQualifiedSegment(fog_eval_analytic_height_raw(origin_r,direction,0.0,dist,1.0,vec3f(-1.0),world_fog,env,trans_lut,sky_irr_lut,lut_sampler),true);
-    }
+    let q=fog_evaluate_primary_finite_qualified(origin_r,direction,dist,fog,env,trans_lut,sky_irr_lut,lut_sampler);
+    if q.valid{return q;}known=q.optical;
   }
   if !fog_is_froxel_enabled(fog)||(!${directionalIncident}&&(fog.control_and_counts.x&FOG_FLAG_OFFAXIS_ISOTROPIC_BIT)==0u) {return FogQualifiedSegment(known,false);}
   let a=fog_offaxis_grid_point(origin_r,view_proj,fog);let b=fog_offaxis_grid_point(hit_h,view_proj,fog);

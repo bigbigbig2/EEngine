@@ -3,7 +3,7 @@ import test from "node:test";
 import { GiChangeSources } from "../../.test-dist/render/gi/GiChangeSources.js";
 import { GiDynamicClassifier } from "../../.test-dist/render/gi/GiDynamicClassifier.js";
 import { GiLightGrid } from "../../.test-dist/render/gi/GiLightGrid.js";
-import { PrevLitHistory } from "../../.test-dist/render/PrevLitHistory.js";
+import { PrevLitHistory } from "../oracle/reference/prev-lit-history.mjs";
 import { giWorldSdfPageCoord, giWorldSdfScrollRequests } from "../../.test-dist/render/gi/GiWorldSdf.js";
 
 // Ensure WebGPU usage bitmask constants exist under Node CPU simulation.

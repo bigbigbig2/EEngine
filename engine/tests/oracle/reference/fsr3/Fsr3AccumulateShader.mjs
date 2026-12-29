@@ -1,11 +1,12 @@
-import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
-
+// Test-only frozen FSR3 reference. Original engine/src/render/passes/fsr3/Fsr3AccumulateShader.ts at 4c1a4d180; SHA256 9c85365aef1f1922da3e6d85654fd713fd326660c1bf6a5336e9e19e0f4cb32e.
+// This file is not a production renderer module.
+import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.mjs";
 // Selected SDK 1.1.4 permutation: f32 arithmetic, HDR input, low-resolution
 // motion vectors, bit-exact integer-texel history fast path + 12-tap AMD
 // approximate-squared Lanczos2 history resampling, and approximate-squared
 // Lanczos2 3x3 upsample. Source: accumulate/reproject/upsample/sample/common.
-export function fsr3AccumulateShader(foliage = false): string {
-  return /* wgsl */ `
+export function fsr3AccumulateShader(foliage = false) {
+    return /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var input_color: texture_2d<f32>;
 @group(0) @binding(1) var dilated_motion: texture_2d<f32>;
@@ -241,8 +242,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let transformed = (history_color - sampled.box.center) / max(scaled_box, vec3f(1.193e-7));
   if (length(transformed) > 1.0) {
     let clamped_history = normalize(transformed) * scaled_box + sampled.box.center;
-    ${
-      foliage
+    ${foliage
         ? `let foliage_uv = clamp_uv(jittered_uv, constants.render_size, textureDimensions(foliage_relaxation));
     let foliage = textureSampleLevel(foliage_relaxation, linear_clamp, foliage_uv, 0.0).x;
     // Local, measured foliage confidence extends the donor's existing history
@@ -250,8 +250,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // other surface receives a globally wider clipping box or history weight.
     let contribution = max(max(instability, lock_contribution), foliage * 0.95) *
       accumulation * (1.0 - disocclusion);`
-        : "let contribution = max(instability, lock_contribution) * accumulation * (1.0 - disocclusion);"
-    }
+        : "let contribution = max(instability, lock_contribution) * accumulation * (1.0 - disocclusion);"}
     history_color = mix(clamped_history, history_color, clamp(contribution, 0.0, 1.0));
   }
   sampled.history_weight *= select(0.0, 1.0, sampled.history_weight > 0.000061);
@@ -265,5 +264,4 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 }
-
 export const FSR3_ACCUMULATE_WGSL = fsr3AccumulateShader();

@@ -73,6 +73,10 @@ export interface NativeMaterialPublicationSource {
     readonly independentKind?: number;
     /** Actual opaque fractional-F90 source needs the exact directional solver. */
     readonly fractionalTransport?:"point"|"texturedPoint"|"footprint";
+    /** Actual physical source not represented by the ordinary compact field. Same exact source queue. */
+    readonly directionalTransport?:"point"|"texturedPoint"|"footprint";
+    /** Ordinary EON-only directional source has a current same-source field response. */
+    readonly eonFieldTransport?:boolean;
     /** Authored independent positive glossy source needs actual directional evaluation. */
     readonly independentTransport?:"point"|"texturedPoint"|"heightPoint"|"heightTexturePoint"|"footprint";
     readonly authoredDeltaGlass?: boolean;
@@ -167,6 +171,10 @@ export const NATIVE_INDEPENDENT_SOURCE_FOOTPRINT=0x494e4432;
 export const NATIVE_INDEPENDENT_SOURCE_TEXTURE_POINT=0x494e4433;
 export const NATIVE_INDEPENDENT_SOURCE_HEIGHT_POINT=0x494e4434;
 export const NATIVE_INDEPENDENT_SOURCE_HEIGHT_TEXTURE_POINT=0x494e4435;
+export const NATIVE_EON_FIELD_SOURCE=0x454f4e31;
+export const NATIVE_DIRECTIONAL_SOURCE_POINT=0x45585431;
+export const NATIVE_DIRECTIONAL_SOURCE_FOOTPRINT=0x45585432;
+export const NATIVE_DIRECTIONAL_SOURCE_TEXTURE_POINT=0x45585433;
 export function packNativeLightingRecord(
   source: Pick<NativeMaterialPublicationSource,"shadowOptics"|"surfaceSummary">,
   optU32=new Uint32Array(NATIVE_LIGHTING_RECORD_WORDS),
@@ -195,6 +203,8 @@ export function packNativeLightingRecord(
     }
     if(!opt&&surf.independentTransport)optU32[base+5]=surf.independentTransport==="point"?NATIVE_INDEPENDENT_SOURCE_POINT:surf.independentTransport==="texturedPoint"?NATIVE_INDEPENDENT_SOURCE_TEXTURE_POINT:surf.independentTransport==="heightPoint"?NATIVE_INDEPENDENT_SOURCE_HEIGHT_POINT:surf.independentTransport==="heightTexturePoint"?NATIVE_INDEPENDENT_SOURCE_HEIGHT_TEXTURE_POINT:NATIVE_INDEPENDENT_SOURCE_FOOTPRINT;
     else if(!opt&&surf.fractionalTransport)optU32[base+5]=surf.fractionalTransport==="point"?NATIVE_F90_SOURCE_POINT:surf.fractionalTransport==="texturedPoint"?NATIVE_F90_SOURCE_TEXTURE_POINT:NATIVE_F90_SOURCE_FOOTPRINT;
+    else if(!opt&&surf.eonFieldTransport)optU32[base+5]=NATIVE_EON_FIELD_SOURCE;
+    else if(!opt&&surf.directionalTransport)optU32[base+5]=surf.directionalTransport==="point"?NATIVE_DIRECTIONAL_SOURCE_POINT:surf.directionalTransport==="texturedPoint"?NATIVE_DIRECTIONAL_SOURCE_TEXTURE_POINT:NATIVE_DIRECTIONAL_SOURCE_FOOTPRINT;
     optU32[base + 8] = packUnorm8x4(surf.albedo[0], surf.albedo[1], surf.albedo[2], surf.alpha ?? 1);
     optU32[base + 9] = packRgb9e5(surf.emissive[0], surf.emissive[1], surf.emissive[2]);
     const f0r = Math.sqrt(Math.max(0, Math.min(1, surf.f0?.[0] ?? 0.04)));

@@ -68,3 +68,16 @@ test('real current projected source union excludes only proved roughness and nev
  assert.equal(floorBound.reason, 'current-certified-primary-render-bounds');
  assert.ok(floorBound.upper > 0 && floorBound.upper < 0.6 * (320 * 240), `expected clipped floor bound < 60% view, got ${floorBound.upper}`);
 });
+
+test("already direction-sorted current world queue retains all rays without second HiZ/rebin",()=>{
+ const direct=reflPrepareWorldArgsWgsl(true),mixed=reflPrepareWorldArgsWgsl(false);
+ assert.ok(direct.includes("let cwbvh_cnt = min(args.trace_args.w, cap)"));
+ assert.ok(direct.includes("args.compact_args = vec4u(0u)"));
+ assert.ok(direct.includes("counts[1]=cwbvh_cnt;counts[2]=0u"));
+ assert.ok(!direct.includes("wg_scan"));assert.ok(mixed.includes("wg_scan"));
+ for(const cap of [63,64,65,12287,12288,12289,98304])for(const count of [0,1,Math.floor(cap*.63),cap]){
+  const stride=12288,counts=Array.from({length:Math.ceil(cap/stride)},(_,i)=>Math.max(0,Math.min(count-i*stride,stride)));
+  assert.equal(counts.reduce((a,b)=>a+b,0),count);
+  assert.ok(counts.every(n=>n>=0&&n<=stride));
+ }
+});

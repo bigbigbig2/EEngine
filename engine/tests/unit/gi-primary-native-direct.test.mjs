@@ -5,7 +5,7 @@ import {FrameGraph,FrameGraphContext} from "../../.test-dist/framegraph/FrameGra
 import {nativeSceneDirectGraphBinding} from "../../.test-dist/render/program/NativeSceneDirectGraph.js";
 import "../webgpu-test-globals.mjs";
 import {megaLightsPrimaryDirectTailBytes,megaLightsV2DetDirectWgsl} from "../../.test-dist/shaders/lighting/megalights_v2.js";
-import {armCaptureOverrides,clearCaptureOverrides,captureSceneFieldCandidate} from "../../.test-dist/devtools/CaptureOverrides.js";
+import {armCaptureOverrides,clearCaptureOverrides} from "../../.test-dist/devtools/CaptureOverrides.js";
 import {nativeDirectSourcePixel,nativeDirectSourcePacketBytes} from "../../.test-dist/shaders/lighting/native_direct_source.js";
 import {OpaqueDeferredLightingPass} from "../../.test-dist/render/lighting/OpaqueDeferredLightingPass.js";
 import {opaqueDeferredPrimaryDirectFeedbackWgsl} from "../../.test-dist/shaders/opaque_deferred_lighting.js";
@@ -50,9 +50,9 @@ test("uniform reservoir of actual positive sources and one external stochastic P
 
 test("actual new source producer has no old full screen incident copy and keeps candidate/reference tags distinct",()=>{
  try{
-  clearCaptureOverrides();assert.equal(captureSceneFieldCandidate(),true);
-  armCaptureOverrides(["candidate.transport-brick-field"]);assert.equal(captureSceneFieldCandidate(),true);
-  armCaptureOverrides(["revert.transport-lumen-field"]);assert.equal(captureSceneFieldCandidate(),false);
+  clearCaptureOverrides();
+  armCaptureOverrides(["candidate.transport-brick-field"]);
+  assert.throws(()=>armCaptureOverrides(["revert.transport-lumen-field"]),/Unknown capture override/);
  }finally{clearCaptureOverrides();}
  const shader=opaqueDeferredPrimaryDirectFeedbackWgsl(true,true,true,true);
  assert.match(shader,/native_direct_source_pixel\(id,primary_control.flags.x/);
@@ -63,7 +63,7 @@ test("actual new source producer has no old full screen incident copy and keeps 
  assert.match(shader,/atomicMax\(&field_winners/);
  assert.match(shader,/gi_surface_cache_primary_direct_apply/);
  const apply=giF90ApplyWgsl(false);
- assert.match(apply,/value.w==3.0&&\(cfg.w&16u\)!=0u&&!observationOnly/);
+ assert.match(apply,/value.w==3.0&&\(cfg.w&16u\)!=0u/);
  assert.match(apply,/value.w!=2.0&&!estimated/);
 });
 
@@ -108,7 +108,7 @@ test("actual FrameGraph access executor: early optical or GI-only final uniquely
  assert.match(lower,/declareDeferredLightingReads\(resolveNode,!separateSceneDirect\)/);
  assert.match(lower,/deferredResolveInput\(frame,resources,command,reflectionResolved,!separateSceneDirect\)/);
  assert.match(lower,/nativeDirectGraph.resolve\(resources,ownsSource,shared,source\)/);
- assert.match(lower,/if\(visibleIncidentToken!==undefined\)reflectionPass.read\(visibleIncidentToken\)/);
+ assert.match(lower,/if\(currentDirectToken!==undefined\)reflectionPass.read\(currentDirectToken\)/);
  assert.match(lower,/glassOpticalClosureId>=0\?\[glassOpticalClosureId\]/);
  assert.match(lower,/groundCoverDepth!==undefined\?\[result.frame.depth\]:\[\]/);
 });
@@ -145,9 +145,9 @@ test("actual Native primary direct encoder records complete medium-bound claim a
 test("actual source-field commit and distinct ordinary terminal use the same medium-qualified radiance units",()=>{
  const writer=GI_SURFACE_CACHE_PRIMARY_DIRECT_FEEDBACK_WGSL;
  const reader=giCurrentLightingFieldWgsl("field");
- const consumer=giForwardShadeWgsl(true,false,true,"generic-secondary",true,true,false,"ordinary",true,true,false,true,true,false);
+ const consumer=giForwardShadeWgsl(true,true,"generic-secondary",true,true,false,"ordinary",true,true,true,true,false);
  assert.match(writer,/gi_clf_probe_source_slot\(p,n,identity,geometry,lease\)/);
- assert.match(writer,/\(flags&~\(2048u\|4096u\)\)\|64u\|128u\|1024u\|select\(2048u,flags&4096u,retainWorldSolar\)/);
+ assert.match(writer,/\(flags&~\(2048u\|4096u\|GI_CLF_OUTGOING_VALID\)\)\|64u\|128u\|1024u\|select\(2048u,flags&4096u,retainWorldSolar\)/);
  assert.match(writer,/actualSolar\*select\(max\(dot\(gm.normal,sunDirection\),0.0\),1.0,worldProjected\)/);
  assert.match(writer,/albedo.directBounce\*\(newLocal\+projected\)\/GI_SURFACE_CACHE_PI/);
  assert.match(reader,/out.visibleIncident=\(flags&GI_CLF_RASTER_SOLAR\)!=0u/);

@@ -26,7 +26,7 @@ verifies:
     - engine/src/render/surface/NativeExecutionBins.ts
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/render/vsm/VsmAtlasRasterPass.ts
-    - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+    - engine/src/render/temporal/NativeTaaRuntime.ts
     - engine/src/framegraph/FrameGraph.ts
     - engine/src/framegraph/GPUCommandContext.ts
     - engine/src/gpu/GeometryProductMultiRuntime.ts

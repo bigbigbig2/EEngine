@@ -63,9 +63,12 @@ function stats(source){if(!source)return {requests:0,alphaCandidates:0,alphaReso
 function primaryStats(primary,outgoing,source,directional){
  const [args,hits,exact,rays,origins,firstReceipt]=primary,n=Math.min(args[3],hits.length/(GI_SCENE_HIT_BYTES/4));
  let compactReceiptMismatch=0;
+ const receiptF=new Float32Array(firstReceipt.buffer,firstReceipt.byteOffset,firstReceipt.length),rayF=new Float32Array(rays.buffer,rays.byteOffset,rays.length),hitF=new Float32Array(hits.buffer,hits.byteOffset,hits.length);
  for(let i=0;i<n;i++){
-   const h=i*GI_SCENE_HIT_BYTES/4,r=i*4;
-   compactReceiptMismatch+=Number(firstReceipt[r]!==hits[h]||firstReceipt[r+1]!==hits[h+1]||firstReceipt[r+2]!==hits[h+8]||firstReceipt[r+3]!==0);
+   const h=i*GI_SCENE_HIT_BYTES/4,r=i*8,di=i*12;
+   compactReceiptMismatch+=Number(firstReceipt[r]!==hits[h]||firstReceipt[r+1]!==hits[h+1]||firstReceipt[r+2]!==hits[h+8]||firstReceipt[r+3]!==0||firstReceipt[r+7]!==rays[di+7]);
+   for(let k=0;k<3;k++){const expected=hits[h]===1?Math.fround(Math.fround(rayF[di+4+k]*hitF[h+8])+rayF[di+k]):rayF[di+4+k];
+      compactReceiptMismatch+=Number(Math.abs(receiptF[r+4+k]-expected)>Math.max(1e-6,Math.abs(expected)*2e-6));}
  }
  check(compactReceiptMismatch===0,"Current actual compact first hit receipt differs from physical primary raw");
  const h=new Float32Array(hits.buffer,hits.byteOffset,hits.length),m=new Float32Array(exact.buffer,exact.byteOffset,exact.length),d=new Float32Array(rays.buffer,rays.byteOffset,rays.length),o=new Float32Array(outgoing.buffer,outgoing.byteOffset,outgoing.length),p=new Float32Array(origins.buffer,origins.byteOffset,origins.length);
@@ -184,14 +187,14 @@ async function run(directional,authoredSource=false){
    }};
   };
   SecondaryTransport.prototype.encode=function(command,input,borrowed){
-   const set=active?.pending?.set,own=!!(capture&&set&&input.primaryRays===set.rrPrimaryRays);
+   const set=active?.pending?.set,own=!!(capture&&set&&input.consumerDomain==="reflection");
    if(!own)return originalShared.call(this,command,input,borrowed);
    const first=!capture.primary;
    if(first){
      const count=input.count;
-     capture.primary=rawCopy(device,command.gpu_encoder,[[input.primaryArgs,16],[input.primaryHits,count*GI_SCENE_HIT_BYTES],[input.primaryExactMaterials,count*GI_SECONDARY_MATERIAL_BYTES],[input.primaryRays,count*GI_SCENE_RAY_BYTES],[input.primaryOrigins,count*16],[set.hitWorkBuf,count*16]]);
+     capture.primary=rawCopy(device,command.gpu_encoder,[[input.primaryArgs,16],[input.primaryHits,count*GI_SCENE_HIT_BYTES],[input.primaryExactMaterials,count*GI_SECONDARY_MATERIAL_BYTES],[input.primaryRays,count*GI_SCENE_RAY_BYTES],[input.primaryOrigins,count*16],[set.hitWorkBuf,count*32]]);
      capture.sourceProfile={environmentSource:input.environmentSource,directEnvironment:input.directEnvironment,runtime:input.physical!==null,authoredMap:input.authoredEnvironment!==null};
-     capture.primaryStorage={aliasedHits:input.primaryHits===borrowed?.hits,aliasedMaterial:input.primaryExactMaterials===borrowed?.exactMaterials,reflectionLegacySidecarBytes:set.hlSecondary?.size??0,reflectionHitWorkBytes:set.hitWorkBuf.size,commonHitBytes:input.primaryHits.size,commonMaterialBytes:input.primaryExactMaterials.size,count};
+     capture.primaryStorage={aliasedHits:input.primaryHits===borrowed?.hits,aliasedMaterial:input.primaryExactMaterials===borrowed?.exactMaterials,reflectionLegacySidecarBytes:set.hlSecondary?.size??0,aliasedPrimaryRay:input.primaryRays===borrowed?.rays[0],reflectionHitWorkBytes:set.hitWorkBuf.size,commonHitBytes:input.primaryHits.size,commonMaterialBytes:input.primaryExactMaterials.size,count};
      capture.query={hasAlphaTestedGeometry:input.query.hasAlphaTestedGeometry,hasAlphaTestedShadowCasters:input.query.hasAlphaTestedShadowCasters,standalone:input.query.standaloneTraceReady,fullMaterials:!!input.worldQuery.fullMaterials,coverageMaterials:!!input.worldQuery.coverageMaterials,primaryLegacyStatus:input.primaryLegacyStatus.size};
      capture.waves=[];
    }
@@ -270,7 +273,7 @@ async function run(directional,authoredSource=false){
      const counts={},examples={};for(let row=0;row<rows;row++)if(ow[row*4+3]!==2){const i=row*actualStride;const last=lastWave.get(row);const key=[pw[i],pw[i+2],last?.wave,last?.hit,last?.material,last?.status].join("/");counts[key]=(counts[key]??0)+1;examples[key]??={row,state:Array.from(pw.slice(i,i+4)),last};}
      debt={counts,examples,waves};
    }
-   check(capture.primaryStorage.aliasedHits&&capture.primaryStorage.aliasedMaterial&&capture.primaryStorage.reflectionLegacySidecarBytes===0,"Shared reflection retained duplicate primary Native storage");
+   check(capture.primaryStorage.aliasedHits&&capture.primaryStorage.aliasedMaterial&&capture.primaryStorage.aliasedPrimaryRay&&capture.primaryStorage.reflectionLegacySidecarBytes===0,"Shared reflection retained duplicate primary Native storage");
    const roi=await readRegion(device,target,W,H);const chunkCounts=Array.from({length:args.length/4},(_,i)=>args[i*4+3]);
    last={frames,...physical,roi,pending:pending[0],coldEvidence,extentEvidence,receipt:capture.receipt,primaryStorage:capture.primaryStorage,clearMode:capture.clearMode,query:capture.query,debt,chunkCounts,giEnabled:renderer.globalIlluminationSettings.enabled};
    // A real admitted route with the same frozen seed is a decisive result.

@@ -1,6 +1,6 @@
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
-import { captureAmortizationOff,captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../shaders/vsm/vsm_admission.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
@@ -132,7 +132,7 @@ function packConstants(
     VSM_FOOTPRINT_WORD
   );
   floats[VSM_PARAMETERS_WORD + 2] = settings.lightSize;
-  const smrtPrimary=mode!=="point"&&settings.debugView==="none"&&captureSceneFieldCandidate()&&!captureAmortizationOff("revert.sun-smrt-primary");
+  const smrtPrimary=Boolean(mode!=="point"&&settings.debugView==="none")&&!captureAmortizationOff("revert.sun-smrt-primary");
   // Stable projection can differ from current physical sun by its actual
   // hysteresis angle. Demand covers the whole projected disc plus drift.
   floats[VSM_PARAMETERS_WORD + 3] = smrtPrimary ? 2 : mode === "soft-pcss" ? 1 : 0;
@@ -520,7 +520,7 @@ export class VsmReceiverDemandPass {
       const priorityBuffer = resources.get(priority) as GPUBuffer;
       const view = input.viewIdentity;
       const cfg=input.frame.settings??VSM_DEFAULT_SETTINGS;
-      const smrtDomain=effectiveVsmFilterMode(cfg)!=="point"&&cfg.debugView==="none"&&captureSceneFieldCandidate()&&!captureAmortizationOff("revert.sun-smrt-primary");
+      const smrtDomain=Boolean(effectiveVsmFilterMode(cfg)!=="point"&&cfg.debugView==="none")&&!captureAmortizationOff("revert.sun-smrt-primary");
       const state=input.viewState===undefined?undefined:[...input.viewState,Number(smrtDomain),cfg.lightSize,cfg.sunDirectionHysteresisRad];
       const priorDemand = this.committedDemand.get(demandBuffer);
       const phase = input.viewPhase ?? [];
@@ -676,7 +676,7 @@ export class VsmReceiverDemandPass {
       });
       const vs=input.frame.settings??VSM_DEFAULT_SETTINGS;
       const isSoftPcss = effectiveVsmFilterMode(vs)==="soft-pcss"||
-        (effectiveVsmFilterMode(vs)!=="point"&&vs.debugView==="none"&&captureSceneFieldCandidate()&&!captureAmortizationOff("revert.sun-smrt-primary"));
+        (Boolean(effectiveVsmFilterMode(vs)!=="point"&&vs.debugView==="none")&&!captureAmortizationOff("revert.sun-smrt-primary"));
       pass = beginNativeComputePass(command, 209, { label: "VSM/media and coarse demand" });
       if (input.media !== undefined) {
         const media = this.mediaPipeline.requirePrepared();

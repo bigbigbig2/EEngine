@@ -27,7 +27,6 @@ import { NativeTemporalSeed } from "./temporal/NativeTemporalSeed.js";
 import { NativeTaaRuntime } from "./temporal/NativeTaaRuntime.js";
 import { GpuRadiometryPass } from "./temporal/GpuRadiometryPass.js";
 import { NativeSurface } from "./surface/NativeSurface.js";
-import { PrevLitHistory } from "./PrevLitHistory.js";
 import type { HybridReflectionsRuntime } from "./reflections/HybridReflectionsRuntime.js";
 import type { View } from "./View.js";
 import type { RenderDebugView } from "../debug/RenderDebugView.js";
@@ -80,7 +79,6 @@ export class ViewRenderState {
   readonly sharedShadowVolume: SharedShadowVolumePass;
   readonly solidGlassRefraction: SolidGlassRefractionPass;
   readonly refractiveCaustics: RefractiveCausticsPass;
-  readonly prevLit: PrevLitHistory;
   reflection: HybridReflectionsRuntime | null = null;
   reflectionReady: Promise<void> | null = null;
   reflectionInitialization = 0;
@@ -160,7 +158,6 @@ export class ViewRenderState {
     this.sharedShadowVolume = new SharedShadowVolumePass(device, graphics.resource_accounting);
     this.solidGlassRefraction = new SolidGlassRefractionPass(device, graphics.resource_accounting);
     this.refractiveCaustics = new RefractiveCausticsPass(device, graphics.resource_accounting);
-    this.prevLit = new PrevLitHistory(device, graphics.resource_accounting);
     this.targets.initializeDepth(graphics.textures, 1, 1);
   }
 
@@ -176,7 +173,6 @@ export class ViewRenderState {
     this.precipitationOcclusion.invalidate();
     this.precipitation.invalidate();
     this.lightningBolt.invalidate();
-    this.prevLit.invalidate();
   }
 
   trackOutput(texture: GPUTexture): void {
@@ -231,7 +227,6 @@ export class ViewRenderState {
     this.sharedShadowVolume.destroy();
     this.solidGlassRefraction.destroy();
     this.refractiveCaustics.destroy();
-    this.prevLit.destroy();
     this.reflection?.destroy();
     this.targets.destroy();
     for (const output of this.retiredOutputs) {

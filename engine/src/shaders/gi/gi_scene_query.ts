@@ -7,6 +7,13 @@ import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInsta
 export const GI_SCENE_QUERY_WORKGROUP = 64;
 export const GI_SCENE_QUERY_UNCACHED_WORKGROUP = 64;
 export const GI_SCENE_RAY_BYTES = 48;
+/** One actual selected-event queue owns both dispatch and original lane IDs.
+ * 0..11 = standard indirect/count triplets; 12..15 = frame-local evidence;
+ * payload begins at word16. No detached args allocation or finalize pass. */
+export const GI_SELECTED_EVENT_HEADER_WORDS=16;
+export const GI_SELECTED_EVENT_COUNTER_OFFSET=48;
+export function giSelectedEventQueueBytes(capacity:number):number{return (capacity+GI_SELECTED_EVENT_HEADER_WORDS)*4;}
+
 export const GI_SCENE_HIT_BYTES = 192;
 /** Exact query result, without any decoded surface attributes. */
 export const GI_SCENE_HIT_FACT_BYTES=80;
@@ -66,10 +73,14 @@ fn gi_compact_hit_load(index:u32,capacity:u32,ray:GiSceneRay)->GiSceneHit{
   return gi_compact_shade_to_full(gi_compact_shade_hit_load(index,capacity),ray);
 }
 ${writable?`fn gi_compact_fact_put(at:u32,v:vec4u){${bufferName}[at]=v.x;${bufferName}[at+1u]=v.y;${bufferName}[at+2u]=v.z;${bufferName}[at+3u]=v.w;}
+fn gi_compact_fact_store_raw(index:u32,capacity:u32,f:GiSceneHitFact){
+  if !gi_compact_fact_valid(index,capacity){return;}
+  let at=index*20u;
+  gi_compact_fact_put(at,f.identity);gi_compact_fact_put(at+4u,f.geometry);gi_compact_fact_put(at+8u,bitcast<vec4u>(f.surface));gi_compact_fact_put(at+12u,bitcast<vec4u>(f.uvUnknown));gi_compact_fact_put(at+16u,f.work);
+}
 fn gi_compact_fact_store(index:u32,capacity:u32,h:GiSceneHit){
   if !gi_compact_fact_valid(index,capacity){return;}
-  let f=gi_hit_to_fact(h);let at=index*20u;
-  gi_compact_fact_put(at,f.identity);gi_compact_fact_put(at+4u,f.geometry);gi_compact_fact_put(at+8u,bitcast<vec4u>(f.surface));gi_compact_fact_put(at+12u,bitcast<vec4u>(f.uvUnknown));gi_compact_fact_put(at+16u,f.work);
+  gi_compact_fact_store_raw(index,capacity,gi_hit_to_fact(h));
   gi_compact_fact_put(arrayLength(&${bufferName})-4u-capacity*4u+index*4u,bitcast<vec4u>(h.attributes.geometric));
 }
 fn gi_compact_geometric_clear(index:u32,capacity:u32){if gi_compact_fact_valid(index,capacity){gi_compact_fact_put(arrayLength(&${bufferName})-4u-capacity*4u+index*4u,vec4u(0u));}}

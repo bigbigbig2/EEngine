@@ -6,11 +6,12 @@ import type {GiSceneQuery} from "./GiSceneQuery.js";
 import type {GiBroadUncertainRiskResources} from "./GiBroadUncertainRisk.js";
 import {GI_CURRENT_RISK_PROJECTION_WGSL} from "../../shaders/gi/gi_current_risk_projection.js";
 
-export function giCurrentRiskProjectionPlan(sourceCount:number,topBytes:number):{leafLimit:number;nodeCount:number;bytes:number;maskWords:number}|null{
+export function giCurrentRiskProjectionPlan(sourceCount:number,topBytes:number):{leafLimit:number;nodeCount:number;bytes:number;maskWords:number;maskBytes:number;allocationBytes:number}|null{
  if(!Number.isSafeInteger(sourceCount)||sourceCount<0||!Number.isSafeInteger(topBytes)||topBytes<64||topBytes%64!==0)return null;
  const leafLimit=topBytes/64,nodeCount=leafLimit*2,maskWords=Math.max(1,Math.ceil(sourceCount/32));
  if(sourceCount>leafLimit||(leafLimit&(leafLimit-1))!==0||leafLimit>65536)return null;
- return {leafLimit,nodeCount,bytes:16+nodeCount*32,maskWords};
+ const bytes=16+nodeCount*32,maskBytes=Math.max(16,maskWords*8);
+ return {leafLimit,nodeCount,bytes,maskWords,maskBytes,allocationBytes:bytes+maskBytes+16};
 }
 /** Metadata uses real immutable query asset keys, not camera visibility.
  * A missing identity certifies no ordinary geometry: it is represented as
@@ -36,22 +37,26 @@ export class GiCurrentRiskProjection extends GiGpuOwner{
  private constructor(graphics:GraphicsContext,readonly topBytes:number,readonly capacity:number,
    readonly project:GPUComputePipeline,readonly mark:GPUComputePipeline){
   const plan=giCurrentRiskProjectionPlan(capacity,topBytes)!;
-  super(graphics.device,"GI current TLAS interval support",plan.bytes+plan.maskWords*8+16,graphics.resource_accounting);
+  super(graphics.device,"GI current TLAS interval support",plan.allocationBytes,graphics.resource_accounting);
   this.packet=this.allocate("current shared risk/competitor tree",plan.bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
-  this.masks=this.allocate("actual missing/dynamic mask",plan.maskWords*8,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+  this.masks=this.allocate("actual missing/dynamic mask",plan.maskBytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
   this.params=this.allocate("current lease and top heap",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
  }
  static async create(graphics:GraphicsContext,topBytes:number,capacity:number):Promise<GiCurrentRiskProjection|null>{
   const d=graphics.device,plan=giCurrentRiskProjectionPlan(capacity,topBytes);
   if(!plan||plan.bytes>Math.min(d.limits.maxBufferSize,d.limits.maxStorageBufferBindingSize)||
-    d.limits.maxStorageBuffersPerShaderStage<5||graphics.vram_governor.underPressure||
-    graphics.vram_governor.transportAvailableBytes<plan.bytes+plan.maskWords*8+16)return null;
+    d.limits.maxStorageBuffersPerShaderStage<5||
+    graphics.vram_governor.transportAvailableBytes<plan.allocationBytes)return null;
   const module=d.createShaderModule({label:"GI actual current TLAS interval support",code:GI_CURRENT_RISK_PROJECTION_WGSL});
   const q=PipelineCompilationQueue.forDevice(d);
   const [project,mark]=await Promise.all([
    q.run(()=>d.createComputePipelineAsync({label:"GI current TLAS risk projection",layout:"auto",compute:{module,entryPoint:"project"}}),"GI current TLAS risk projection"),
    q.run(()=>d.createComputePipelineAsync({label:"GI current TLAS risk ancestry",layout:"auto",compute:{module,entryPoint:"mark"}}),"GI current TLAS risk ancestry")
   ]);
+  // The same pressure-aware growth window is authoritative here. A tiny
+  // reuse/competitor projection is not excluded by a scene-wide boolean
+  // when its whole real byte cost fits; recheck after lazy compilation.
+  if(graphics.vram_governor.transportAvailableBytes<plan.allocationBytes)return null;
   return new GiCurrentRiskProjection(graphics,topBytes,capacity,project,mark);
  }
  encode(command:GPUCommandContext,query:GiSceneQuery,lease:number,dynamic:Uint32Array,sourceRevision:number):GiBroadUncertainRiskResources|null{

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
-import { Fsr3LumaPyramidPass } from "../../.test-dist/render/passes/fsr3/Fsr3LumaPyramidPass.js";
+import { Fsr3LumaPyramidPass } from "../oracle/reference/fsr3/Fsr3LumaPyramidPass.mjs";
 globalThis.GPUShaderStage = { COMPUTE: 4 };
 globalThis.GPUTextureUsage = { STORAGE_BINDING: 8, TEXTURE_BINDING: 4 };
 

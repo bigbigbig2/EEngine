@@ -5,22 +5,8 @@ import {
   computeRefl64BinKeyCpu,
   sampleGgxVndfSphericalCapCpu
 } from "../../.test-dist/shaders/sssr/sssr_common.js";
-import {
-  reflBinScatterWgsl,
-  reflClassifyBinHistWgsl,
-  reflCwbvhDirectEvalWgsl,
-  reflCwbvhDirectShadowWgsl,
-  reflCwbvhMirrorBounceWgsl,
-  reflCwbvhResolveAttrsWgsl,
-  reflPrefix64Wgsl,
-  reflPrepareWorldArgsWgsl,
-  reflShadeHitsWgsl,
-  reflShadeScreenWgsl,
-  reflShadeWorldWgsl,
-  reflTraceHizGeomWgsl,
-  reflTraceWorldCwbvh8Wgsl,
-  reflTraceWorldSdfWgsl
-} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflBinScatterWgsl, reflClassifyBinHistWgsl, reflPrefix64Wgsl, reflPrepareWorldArgsWgsl, reflShadeScreenWgsl, reflTraceHizGeomWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
+import { reflCwbvhDirectEvalWgsl, reflCwbvhDirectShadowWgsl, reflCwbvhMirrorBounceWgsl, reflCwbvhResolveAttrsWgsl, reflShadeHitsWgsl, reflShadeWorldWgsl, reflTraceWorldCwbvh8Wgsl, reflTraceWorldSdfWgsl } from "../oracle/reference/reflection-legacy-world.mjs";
 import { giCwbvh8RefractTraceInlineWgsl } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import { giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_LOOKUP_WGSL } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import { SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
@@ -315,7 +301,8 @@ test("Step 1 (P0): Mixed-tile aux distance pollution, inactive-tile vmotion clea
   assert.ok(!shadeWorld.includes("vec3f(0.12)"), "0.12 fake dark-room ambient must be deleted");
   assert.ok(!shadeWorld.includes("amb.diffuse * 0.35") && !shadeWorld.includes("env * 0.35"), "0.35 unoccluded environment bypass must be deleted");
   assert.ok(shadeWorld.includes("gi_world_indirect_radiance_fast(hit_world, e_normal, !is_dyn)"), "M4 slim ShadeWorld must query bounded <=9-probe SHaRC indirect radiance");
-  assert.ok(traceHiz.includes("!has_cwbvh8 && !has_sdf"), "projective sky shortcut must never bypass 3D world tracers");
+  assert.match(traceHiz,/atomicAdd\(&counts\[396u\],1u\)/,"cold source publishes unresolved optical debt");
+  assert.doesNotMatch(traceHiz,/textureLoad\(depth_hierarchy/,"cold owner cannot invent projective sky or repeat HiZ");
   assert.ok(traceCwbvh.includes("} else if (hit.escaped) {"), "CWBVH-8 must only emit REFL_HIT_SKY on proven non-truncated TLAS escape");
   assert.ok(cwbvhInline.includes("shi_omm_eval_n3("), "rfr_trace_closest_hit must evaluate OMM coverage on AlphaTested instances");
 });
@@ -341,7 +328,8 @@ test("Module 1 (P1): Exact CWBVH-8 Hit Lighting (stack=12, V5 attrs, shadowed di
   assert.ok(
     traceCwbvh.includes("result.localPrim = (bestLeafRowPrim & 127u);") ||
       traceCwbvh.includes("result.localPrim = triOrigWord & 127u;") ||
-      traceCwbvh.includes("result.localPrim = bestTriOrigWord & 127u;")
+      traceCwbvh.includes("result.localPrim = bestTriOrigWord & 127u;") ||
+      traceCwbvh.includes("result.localPrim = bestOrigLane;")
   );
 
   // 2. Multi-chunk fused Exact Hit Lighting pipeline kernels & ShadeWorld exact fast path.

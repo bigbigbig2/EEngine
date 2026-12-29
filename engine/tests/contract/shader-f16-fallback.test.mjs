@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
-import { fsr3AccumulateShader } from "../../.test-dist/render/passes/fsr3/Fsr3AccumulateShader.js";
+import { fsr3AccumulateShader } from "../oracle/reference/fsr3/Fsr3AccumulateShader.mjs";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native/native_environment_sample.js";
 import {
   NATIVE_GI_DIFFUSE_WGSL,

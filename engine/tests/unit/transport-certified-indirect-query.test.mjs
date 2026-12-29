@@ -133,7 +133,9 @@ test("material demand is derived only from real Native inputs and retained sourc
   const p={inputs:[],outputs:{},textureQueries:[],productQueries:[]};
   assert.equal(giNativeGeometryAttributeDemand(p),2);
   assert.equal(giNativeGeometryAttributeDemand({...p,inputs:[{domain:"dynamic",name:"color"},{domain:"geometry",name:"_eeRayOutgoing"}]}),2);
-  for(const change of [{inputs:[{domain:"geometry",name:"uv0"}]},{inputs:[{domain:"geometry",name:"vertexColor"}]},{inputs:[{domain:"geometry",name:"_eeSourceObjectPosition"}]},{textureQueries:[1]},{productQueries:[1]},{pointHeight:true},{virtualTextures:true}])assert.equal(giNativeGeometryAttributeDemand({...p,...change}),0);
+  assert.equal(giNativeGeometryAttributeDemand({...p,inputs:[{domain:"geometry",name:"vertexColor"}]}),3);
+  assert.equal(giNativeGeometryAttributeDemand({...p,inputs:[{domain:"geometry",name:"vertexColor"},{domain:"geometry",name:"_eeRayOutgoing"}]}),3);
+  for(const change of [{inputs:[{domain:"geometry",name:"uv0"}]},{inputs:[{domain:"geometry",name:"_eeSourceObjectPosition"}]},{textureQueries:[1]},{productQueries:[1]},{pointHeight:true},{virtualTextures:true}])assert.equal(giNativeGeometryAttributeDemand({...p,...change}),0);
 });
 
 test("zero-Alpha exact owner allocates no MASK storage and fails closed when proof expires",()=>{

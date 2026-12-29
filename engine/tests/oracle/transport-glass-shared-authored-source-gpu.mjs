@@ -16,6 +16,7 @@ import {GiSceneMaterials} from "../../.test-dist/render/gi/GiSceneMaterials.js";
 import {GI_SCENE_RAY_WGSL,GI_SCENE_HIT_BYTES} from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import {GI_SECONDARY_MATERIAL_WGSL} from "../../.test-dist/shaders/gi/gi_scene_material.js";
 import {evaluationImageKernels} from "./texture-fixture.mjs";
+import {GLASS_RECEIVER_PIXEL_KEY_WGSL} from "../../.test-dist/shaders/lighting/glass_secondary_transport.js";
 import {decodeFloat16} from "../../.test-dist/core/Float16.js";
 const W=96,H=64,PIXELS=W*H,ROW=96,RECORD_BYTES=PIXELS*ROW,PITCH=256*Math.ceil(W*8/256);
 function plane(id,half,reverse=false){
@@ -36,10 +37,7 @@ struct Audit {identity:vec4u,geometry:vec4u,wo:vec4f,normal:vec4f,le:vec4f,outgo
 @group(0) @binding(1) var<storage,read> tiles:array<u32>;
 @group(0) @binding(2) var<uniform> actual:vec4u;
 @group(0) @binding(3) var<storage,read_write> records:array<Audit>;
-fn pixel(i:u32)->vec2u{
- let tile=tiles[cfg.batch.x+i/64u];
- return vec2u(tile&65535u,tile>>16u)*8u+vec2u(i&7u,(i>>3u)&7u);
-}`;
+${GLASS_RECEIVER_PIXEL_KEY_WGSL}`;
 const terminalSource=structs+`
 @group(0) @binding(4) var<storage,read> hits:array<GiSceneHit>;
 @group(0) @binding(5) var<storage,read> exact:array<GiSecondaryMaterial>;
@@ -48,8 +46,8 @@ const terminalSource=structs+`
  let lane=id.x;if lane>=actual.w||lane>=arrayLength(&pathMap){return;}
  let hit=hits[lane];let src=exact[lane];
  if hit.identity.x!=1u||!gi_hit_ray_context_valid(hit)||src.energy.w!=2.0||bitcast<u32>(src.glossy.w)!=3u{return;}
- let i=pathMap[lane];if i>=cfg.batch.y*64u{return;}
- let p=pixel(i);if any(p>=cfg.dims.xy){return;}
+ let i=pathMap[lane];if i>=cfg.batch.y{return;}
+ let p=glass_pixel(i);if any(p>=cfg.dims.xy){return;}
  let at=p.y*cfg.dims.x+p.x;
  records[at].identity=vec4u(1u,hit.identity.z,hit.identity.y,bitcast<u32>(hit.uvUnknown.w));
  records[at].geometry=hit.geometry;
@@ -61,7 +59,7 @@ const outgoingSource=structs+`
 @group(0) @binding(4) var<storage,read> outgoing:array<vec4f>;
 @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=actual.w||i>=arrayLength(&outgoing){return;}
- let p=pixel(i);if any(p>=cfg.dims.xy){return;}
+ let p=glass_pixel(i);if any(p>=cfg.dims.xy){return;}
  let at=p.y*cfg.dims.x+p.x;
  if records[at].identity.x==1u{records[at].outgoing=outgoing[i];}
 }`;
@@ -199,7 +197,7 @@ export async function runTransportGlassSharedAuthoredSourceGpu(){
     }
    }
    for(const b of [read,outputRead,preRead,pendingRead])b.unmap();
-   if(rows.length>=20)break;
+   if(rows.length>=20||captured>=8)break;
   }
   hookEvidence.sourceSlots=[...slots];
   assert.ok(rows.length>=20,"no actual completed hidden-source paths: "+JSON.stringify({frames,captured,terminalRows,pendingPixels,hookEvidence,errors}));

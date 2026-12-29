@@ -1,12 +1,10 @@
-import { beginNativeRenderPass, beginNativeComputePass } from "../../../devtools/NativeScopes.js";
-import { PreparedComputePipeline } from "../../../gpu/PreparedPipeline.js";
-import { GpuBindGroupCache } from "../../../gpu/GpuBindGroupResourceCache.js";
-import type { FrameGraph } from "../../../framegraph/FrameGraph.js";
-import type { ResourceId } from "../../../framegraph/ResourceHandle.js";
-import type { GPUCommandContext } from "../../../framegraph/GPUCommandContext.js";
-import { resolveTextureView } from "../../RenderTargetViews.js";
-import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
-
+// Test-only frozen FSR3 reference. Original engine/src/render/passes/fsr3/Fsr3PrepareReactivityPass.ts at 4c1a4d180; SHA256 1d32f84d3c73153677497ef3a2948a614073fe022d24c914e55b36a07e5e4a14.
+// This file is not a production renderer module.
+import { beginNativeRenderPass, beginNativeComputePass } from "../../../../.test-dist/devtools/NativeScopes.js";
+import { PreparedComputePipeline } from "../../../../.test-dist/gpu/PreparedPipeline.js";
+import { GpuBindGroupCache } from "../../../../.test-dist/gpu/GpuBindGroupResourceCache.js";
+import { resolveTextureView } from "../../../../.test-dist/render/RenderTargetViews.js";
+import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.mjs";
 // SDK 1.1.4 ffx_fsr3upscaler_prepare_reactivity.h. The reconstructed-depth
 // SRV is the atomic buffer produced by Prepare Inputs; new locks are explicitly
 // cleared before sparse high-resolution writes on the same frame encoder.
@@ -221,162 +219,132 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 }
 `;
-
-export interface Fsr3ReactivityOutput {
-  readonly masks: ResourceId;
-  readonly newLocks: ResourceId;
-  readonly accumulation: ResourceId;
-}
-
 export class Fsr3PrepareReactivityPass {
-  async preparePipelines(): Promise<void> {
-    await Promise.all([this.pipeline.prepare()]);
-  }
-
-  private readonly bindGroups = new GpuBindGroupCache();
-  private readonly layout: GPUBindGroupLayout;
-  private readonly pipeline: PreparedComputePipeline;
-  private readonly sampler: GPUSampler;
-
-  constructor(private readonly device: GPUDevice) {
-    this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-    const module = device.createShaderModule({
-      label: "FSR3 Prepare Reactivity",
-      code: FSR3_PREPARE_REACTIVITY_WGSL,
-    });
-    this.layout = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-        // Dilated depth is R32Float. It is loaded without filtering and must use
-        // the unfilterable-float view class on adapters without float filtering.
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        ...[3, 4, 5, 6, 7].map((binding) => ({
-          binding,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: "float" as const },
-        })),
-        { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 9, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-        { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        {
-          binding: 11,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: "write-only", format: "rgba8unorm" },
-        },
-        {
-          binding: 12,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: "write-only", format: "r8unorm" },
-        },
-        {
-          binding: 13,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: "write-only", format: "r8unorm" },
-        },
-        { binding: 14, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-        { binding: 15, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-      ],
-    });
-    this.pipeline = new PreparedComputePipeline(device, {
-      label: "FSR3 Prepare Reactivity",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
-      compute: { module, entryPoint: "main" },
-    });
-  }
-
-  addToGraph(
-    graph: FrameGraph,
-    input: {
-      reconstructedDepth: ResourceId;
-      dilatedMotion: ResourceId;
-      dilatedDepth: ResourceId;
-      reactiveMask: ResourceId;
-      validityMask: ResourceId;
-      transparentReceiver: ResourceId;
-      transparencyMask: ResourceId;
-      previousAccumulation: ResourceId;
-      currentAccumulation: ResourceId;
-      shadingChange: ResourceId;
-      currentLuma: ResourceId;
-      exposure: ResourceId;
-      constants: ResourceId;
-      width: number;
-      height: number;
-      outputWidth: number;
-      outputHeight: number;
-    },
-  ): Fsr3ReactivityOutput {
-    const builder = graph.add("FSR3/Prepare Reactivity", input, (data, resources, context) => {
-      const command = context.encoder as GPUCommandContext;
-      const locks = resolveTextureView(resources.get(newLocks));
-      const clear = beginNativeRenderPass(command.gpu_encoder, 176, {
-        label: "FSR3 Clear New Locks",
-        colorAttachments: [
-          { view: locks, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
-        ],
-      });
-      clear.end();
-      const bind = this.bindGroups.create(this.device, {
-        layout: this.layout,
-        entries: [
-          { binding: 0, resource: { buffer: resources.get(data.reconstructedDepth) as GPUBuffer } },
-          { binding: 1, resource: resolveTextureView(resources.get(data.dilatedMotion)) },
-          { binding: 2, resource: resolveTextureView(resources.get(data.dilatedDepth)) },
-          { binding: 3, resource: resolveTextureView(resources.get(data.reactiveMask)) },
-          { binding: 4, resource: resolveTextureView(resources.get(data.transparencyMask)) },
-          { binding: 5, resource: resolveTextureView(resources.get(data.previousAccumulation)) },
-          { binding: 6, resource: resolveTextureView(resources.get(data.shadingChange)) },
-          { binding: 7, resource: resolveTextureView(resources.get(data.currentLuma)) },
-          { binding: 8, resource: resolveTextureView(resources.get(data.exposure)) },
-          { binding: 9, resource: this.sampler },
-          { binding: 10, resource: { buffer: resources.get(data.constants) as GPUBuffer } },
-          { binding: 11, resource: resolveTextureView(resources.get(masks)) },
-          { binding: 12, resource: locks },
-          { binding: 13, resource: resolveTextureView(resources.get(data.currentAccumulation)) },
-          { binding: 14, resource: resolveTextureView(resources.get(data.validityMask)) },
-          { binding: 15, resource: resolveTextureView(resources.get(data.transparentReceiver)) },
-        ],
-      });
-      const pass = beginNativeComputePass(command, 177, { label: "FSR3 Prepare Reactivity" });
-      pass.setPipeline(this.pipeline.requirePrepared());
-      pass.setBindGroup(0, bind);
-      pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
-      pass.end();
-    });
-    const masks = builder.create("FSR3/dilated reactive masks", {
-      kind: "transient_texture",
-      width: input.width,
-      height: input.height,
-      format: "rgba8unorm",
-      domain: "internal-full",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-    });
-    const newLocks = builder.create("FSR3/new locks", {
-      kind: "transient_texture",
-      width: input.outputWidth,
-      height: input.outputHeight,
-      format: "r8unorm",
-      domain: "output-full",
-      usage:
-        GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-    });
-    for (const resource of [
-      input.reconstructedDepth,
-      input.dilatedMotion,
-      input.dilatedDepth,
-      input.reactiveMask,
-      input.validityMask,
-      input.transparentReceiver,
-      input.transparencyMask,
-      input.previousAccumulation,
-      input.shadingChange,
-      input.currentLuma,
-      input.exposure,
-      input.constants,
-    ])
-      builder.read(resource);
-    const accumulation = builder.write(input.currentAccumulation);
-    return { masks, newLocks, accumulation };
-  }
+    device;
+    async preparePipelines() {
+        await Promise.all([this.pipeline.prepare()]);
+    }
+    bindGroups = new GpuBindGroupCache();
+    layout;
+    pipeline;
+    sampler;
+    constructor(device) {
+        this.device = device;
+        this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
+        const module = device.createShaderModule({
+            label: "FSR3 Prepare Reactivity",
+            code: FSR3_PREPARE_REACTIVITY_WGSL,
+        });
+        this.layout = device.createBindGroupLayout({
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+                { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+                // Dilated depth is R32Float. It is loaded without filtering and must use
+                // the unfilterable-float view class on adapters without float filtering.
+                { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+                ...[3, 4, 5, 6, 7].map((binding) => ({
+                    binding,
+                    visibility: GPUShaderStage.COMPUTE,
+                    texture: { sampleType: "float" },
+                })),
+                { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+                { binding: 9, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+                { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+                {
+                    binding: 11,
+                    visibility: GPUShaderStage.COMPUTE,
+                    storageTexture: { access: "write-only", format: "rgba8unorm" },
+                },
+                {
+                    binding: 12,
+                    visibility: GPUShaderStage.COMPUTE,
+                    storageTexture: { access: "write-only", format: "r8unorm" },
+                },
+                {
+                    binding: 13,
+                    visibility: GPUShaderStage.COMPUTE,
+                    storageTexture: { access: "write-only", format: "r8unorm" },
+                },
+                { binding: 14, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+                { binding: 15, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+            ],
+        });
+        this.pipeline = new PreparedComputePipeline(device, {
+            label: "FSR3 Prepare Reactivity",
+            layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
+            compute: { module, entryPoint: "main" },
+        });
+    }
+    addToGraph(graph, input) {
+        const builder = graph.add("FSR3/Prepare Reactivity", input, (data, resources, context) => {
+            const command = context.encoder;
+            const locks = resolveTextureView(resources.get(newLocks));
+            const clear = beginNativeRenderPass(command.gpu_encoder, 176, {
+                label: "FSR3 Clear New Locks",
+                colorAttachments: [
+                    { view: locks, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+                ],
+            });
+            clear.end();
+            const bind = this.bindGroups.create(this.device, {
+                layout: this.layout,
+                entries: [
+                    { binding: 0, resource: { buffer: resources.get(data.reconstructedDepth) } },
+                    { binding: 1, resource: resolveTextureView(resources.get(data.dilatedMotion)) },
+                    { binding: 2, resource: resolveTextureView(resources.get(data.dilatedDepth)) },
+                    { binding: 3, resource: resolveTextureView(resources.get(data.reactiveMask)) },
+                    { binding: 4, resource: resolveTextureView(resources.get(data.transparencyMask)) },
+                    { binding: 5, resource: resolveTextureView(resources.get(data.previousAccumulation)) },
+                    { binding: 6, resource: resolveTextureView(resources.get(data.shadingChange)) },
+                    { binding: 7, resource: resolveTextureView(resources.get(data.currentLuma)) },
+                    { binding: 8, resource: resolveTextureView(resources.get(data.exposure)) },
+                    { binding: 9, resource: this.sampler },
+                    { binding: 10, resource: { buffer: resources.get(data.constants) } },
+                    { binding: 11, resource: resolveTextureView(resources.get(masks)) },
+                    { binding: 12, resource: locks },
+                    { binding: 13, resource: resolveTextureView(resources.get(data.currentAccumulation)) },
+                    { binding: 14, resource: resolveTextureView(resources.get(data.validityMask)) },
+                    { binding: 15, resource: resolveTextureView(resources.get(data.transparentReceiver)) },
+                ],
+            });
+            const pass = beginNativeComputePass(command, 177, { label: "FSR3 Prepare Reactivity" });
+            pass.setPipeline(this.pipeline.requirePrepared());
+            pass.setBindGroup(0, bind);
+            pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+            pass.end();
+        });
+        const masks = builder.create("FSR3/dilated reactive masks", {
+            kind: "transient_texture",
+            width: input.width,
+            height: input.height,
+            format: "rgba8unorm",
+            domain: "internal-full",
+            usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        const newLocks = builder.create("FSR3/new locks", {
+            kind: "transient_texture",
+            width: input.outputWidth,
+            height: input.outputHeight,
+            format: "r8unorm",
+            domain: "output-full",
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        for (const resource of [
+            input.reconstructedDepth,
+            input.dilatedMotion,
+            input.dilatedDepth,
+            input.reactiveMask,
+            input.validityMask,
+            input.transparentReceiver,
+            input.transparencyMask,
+            input.previousAccumulation,
+            input.shadingChange,
+            input.currentLuma,
+            input.exposure,
+            input.constants,
+        ])
+            builder.read(resource);
+        const accumulation = builder.write(input.currentAccumulation);
+        return { masks, newLocks, accumulation };
+    }
 }

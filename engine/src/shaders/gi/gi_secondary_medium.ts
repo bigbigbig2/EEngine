@@ -117,70 +117,68 @@ fn gi_medium_cert_component(
 // non-solid dynamic/cutout/proxy instances return vec4u(0u) (rejected).
 // Uncertified isolated static solids receive bit 31 = 1 and are restricted by
 // gi_medium_valid / gi_medium_interface to depth <= 1 non-nested transitions.
-fn gi_medium_resolve_identity(
-  hit: GiSceneHit,
-  boundsPtr: ptr<storage, array<vec4f>, read>,
-  lease: u32
-) -> vec4u {
-  if ((hit.identity.w & GI_MEDIUM_DISALLOWED_INSTANCE_FLAGS) != 0u) {
-    return vec4u(0u);
-  }
-  let totalVecs = arrayLength(boundsPtr);
-  if (totalVecs >= 1u) {
-    let header = bitcast<vec4u>((*boundsPtr)[0]);
-    if (
-      header.y == 1u &&
-      header.z == lease &&
-      header.w > 0u &&
-      header.x <= (totalVecs - 1u) / 2u
-    ) {
-      var at = 1u + header.x * 2u;
-      for (var j = 0u; j < header.w; j++) {
-        if (at + GI_MEDIUM_CERT_HEADER_VEC4S > totalVecs) {
-          break;
-        }
-        let id = bitcast<vec4u>((*boundsPtr)[at]);
-        let desc = bitcast<vec4u>((*boundsPtr)[at + 1u]);
-        let volInfo = bitcast<vec4u>((*boundsPtr)[at + 3u]);
-        let bodyVecs = desc.y + volInfo.w;
-        if (bodyVecs > totalVecs - at - GI_MEDIUM_CERT_HEADER_VEC4S) {
-          break;
-        }
-        let compBase = at + GI_MEDIUM_CERT_HEADER_VEC4S + desc.y;
-        at = compBase + volInfo.w;
-        if (hit.identity.y != id.x || hit.geometry.x != id.z || hit.geometry.y != id.w) {
-          continue;
-        }
-        if ((volInfo.z & (GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY | GI_MEDIUM_CERT_FLAG_PENDING_TOPOLOGY)) != 0u) {
-          return vec4u(0u);
-        }
-        if (volInfo.x == 0u || (volInfo.x & GI_MEDIUM_UNCERTIFIED_VOLUME_BIT) != 0u || volInfo.y == 0u) {
-          return vec4u(0u);
-        }
-        if (volInfo.y == 1u) {
-          return gi_medium_volume_identity(hit.identity.y, volInfo.x, hit.geometry.x, hit.geometry.y);
-        }
-        if ((volInfo.z & GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE) != 0u && hit.geometry.z < desc.z) {
-          let compId = gi_medium_cert_component(boundsPtr, compBase, volInfo.w, hit.geometry.z);
-          if (compId >= 1u && compId <= volInfo.y) {
-            return gi_medium_volume_identity(
-              hit.identity.y,
-              volInfo.x + (compId - 1u),
-              hit.geometry.x,
-              hit.geometry.y
-            );
-          }
-        }
-        return vec4u(0u);
-      }
-    }
-  }
-  return gi_medium_volume_identity(
-    hit.identity.y,
-    gi_medium_uncertified_volume_tag(hit.identity.z),
-    hit.geometry.x,
-    hit.geometry.y
-  );
+// The current AABB row owns its actual certified shell address. Its two
+// previously-unused padding words replace per-hit walks over variable records.
+// Older isolated control publications may still use the original unindexed
+// representation; no current production owner emits that form.
+fn gi_medium_cert_for_hit(hit:GiSceneHit,boundsPtr:ptr<storage,array<vec4f>,read>,lease:u32)->vec2u{
+ let total=arrayLength(boundsPtr);if total==0u{return vec2u(0u);}
+ let h=bitcast<vec4u>((*boundsPtr)[0]);
+ if h.y!=1u||h.z!=lease||h.w==0u||h.x>(total-1u)/2u{return vec2u(0u);}
+ let first=1u+h.x*2u;
+ let indexed=h.x>0u&&(bitcast<u32>((*boundsPtr)[1].w)&0x80000000u)!=0u;
+ if indexed{
+   if hit.identity.y>=0x7fffffffu{return vec2u(0u);}
+   let key=hit.identity.y|0x80000000u;
+   for(var b=0u;b<h.x;b++){
+     if bitcast<u32>((*boundsPtr)[1u+2u*b].w)!=key{continue;}
+     let at=bitcast<u32>((*boundsPtr)[2u+2u*b].w);
+     if at==0u{return vec2u(0u);}
+     if at<first||at>total||total-at<GI_MEDIUM_CERT_HEADER_VEC4S{return vec2u(0xffffffffu,0u);}
+     let id=bitcast<vec4u>((*boundsPtr)[at]);let desc=bitcast<vec4u>((*boundsPtr)[at+1u]);
+     if id.x==hit.identity.y&&id.z==hit.geometry.x&&id.w==hit.geometry.y&&desc.w==b{return vec2u(at,b+1u);}
+     return vec2u(0xffffffffu,0u);
+   }
+   return vec2u(0u);
+ }
+ var at=first;
+ for(var j=0u;j<h.w;j++){
+   if at>total||total-at<GI_MEDIUM_CERT_HEADER_VEC4S{return vec2u(0u);}
+   let id=bitcast<vec4u>((*boundsPtr)[at]);let desc=bitcast<vec4u>((*boundsPtr)[at+1u]);let v=bitcast<vec4u>((*boundsPtr)[at+3u]);
+   let body=desc.y+v.w;if body>total-at-GI_MEDIUM_CERT_HEADER_VEC4S{return vec2u(0u);}
+   if id.x==hit.identity.y&&id.z==hit.geometry.x&&id.w==hit.geometry.y{return vec2u(at,desc.w+1u);}
+   at+=GI_MEDIUM_CERT_HEADER_VEC4S+body;
+ }
+ return vec2u(0u);
+}
+fn gi_medium_resolve_identity(hit:GiSceneHit,boundsPtr:ptr<storage,array<vec4f>,read>,lease:u32)->vec4u{
+ if (hit.identity.w&GI_MEDIUM_DISALLOWED_INSTANCE_FLAGS)!=0u{return vec4u(0u);}
+ let at=gi_medium_cert_for_hit(hit,boundsPtr,lease).x;
+ if at==0xffffffffu{return vec4u(0u);}
+ if at!=0u{
+   let desc=bitcast<vec4u>((*boundsPtr)[at+1u]);let v=bitcast<vec4u>((*boundsPtr)[at+3u]);
+   if (v.z&(GI_MEDIUM_CERT_FLAG_INVALID_TOPOLOGY|GI_MEDIUM_CERT_FLAG_PENDING_TOPOLOGY))!=0u||v.x==0u||(v.x&GI_MEDIUM_UNCERTIFIED_VOLUME_BIT)!=0u||v.y==0u{return vec4u(0u);}
+   let total=arrayLength(boundsPtr);let body=desc.y+v.w;if body>total-at-GI_MEDIUM_CERT_HEADER_VEC4S{return vec4u(0u);}
+   if v.y==1u{return gi_medium_volume_identity(hit.identity.y,v.x,hit.geometry.x,hit.geometry.y);}
+   if (v.z&GI_MEDIUM_CERT_FLAG_HAS_COMPONENT_TABLE)!=0u&&hit.geometry.z<desc.z{
+     let comp=gi_medium_cert_component(boundsPtr,at+GI_MEDIUM_CERT_HEADER_VEC4S+desc.y,v.w,hit.geometry.z);
+     if comp>=1u&&comp<=v.y{return gi_medium_volume_identity(hit.identity.y,v.x+comp-1u,hit.geometry.x,hit.geometry.y);}
+   }
+   return vec4u(0u);
+ }
+ return gi_medium_volume_identity(hit.identity.y,gi_medium_uncertified_volume_tag(hit.identity.z),hit.geometry.x,hit.geometry.y);
+}
+// Exact support exclusion for strict straight NEE, not an approximation to
+// refracted lighting. A ray on the inside of a certified closed shell cannot
+// reach an exterior emitter without crossing that same shell. The actual
+// reflected/transmitted continuation remains the owner of those paths.
+fn gi_medium_shell_exterior(hit:GiSceneHit,volume:vec4u,endpoint:vec3f,infinite:bool,boundsPtr:ptr<storage,array<vec4f>,read>,lease:u32)->bool{
+ if volume.y==0u||gi_medium_is_uncertified_tag(volume.y){return false;}
+ let cert=gi_medium_cert_for_hit(hit,boundsPtr,lease);if cert.x==0u||cert.x==0xffffffffu||cert.y==0u{return false;}
+ let h=bitcast<vec4u>((*boundsPtr)[0]);if cert.y>h.x{return false;}
+ if infinite{return true;}
+ let b=1u+2u*(cert.y-1u);let lo=(*boundsPtr)[b].xyz;let hi=(*boundsPtr)[b+1u].xyz;
+ return any(endpoint<lo)||any(endpoint>hi);
 }
 
 fn gi_medium_valid(m: GiPathMedium, lease: u32) -> bool {

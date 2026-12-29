@@ -1,40 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {REFL_COARSE_ARGS_OFFSET,REFL_COARSE_ATTEMPT_OFFSET,REFL_COARSE_ACCEPT_OFFSET,REFL_COARSE_FALLBACK_OFFSET,SSSR_COUNT_BYTES,REFL_PRIMARY_META_WGSL} from "../../.test-dist/render/reflections/SssrAbi.js";
-import {reflPrepareCoarseArgsWgsl,reflTraceCoarseSceneWgsl,reflTraceHizGeomWgsl} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
-
-test("ordinary coarse selection captures actual demand and preserves independent exact output",()=>{
- assert.equal(REFL_COARSE_ARGS_OFFSET,96);
- assert.deepEqual([REFL_COARSE_ATTEMPT_OFFSET,REFL_COARSE_ACCEPT_OFFSET,REFL_COARSE_FALLBACK_OFFSET],[1624,1628,1632]);
- assert.equal(SSSR_COUNT_BYTES,1636);
- const hiz=reflTraceHizGeomWgsl(false,false,false,false,true,true),prep=reflPrepareCoarseArgsWgsl(),trace=reflTraceCoarseSceneWgsl();
- assert.match(hiz,/coarseOrdinary=\(world_flags&4u\)!=0u/);
- assert.match(hiz,/hit_work_unsorted\[cap-1u-j\]=queued/);
- assert.match(prep,/counts\[1\]=exact;counts\[2\]=0u/);
- assert.match(trace,/original_queue:array<vec2u>/);
- assert.match(trace,/ray_miss_buf\[i\]=original_queue\[i\]/);
- assert.match(trace,/atomicAdd\(&counts\[1\],1u\)/);
- assert.match(trace,/hit.kind!=0u/);
- assert.match(trace,/gi_current_lighting_field_spatial_outgoing/);
- assert.match(trace,/atomicAdd\(&counts\[407u\],1u\)/);
- assert.match(trace,/0xffffffu,donor.identity.y,7u,current_exposure\[0\]/);
- assert.match(trace,/gi_broad_uncertain_clear_from_source\(origin,endpoint,uncertainty\+lateral\+windPad,0u,gi_current_lighting_field_lease\(\),receiverOrdinal\)/);
- assert.match(hiz,/if coarseOrdinary \{[\s\S]*else if \(cwbvh_eligible\)/);
-});
-
-test("two-ended original queue can fill entire capacity without residual write/read alias",()=>{
- for(const cap of [1,7,64,65,129])for(let exact=0;exact<=cap;exact++){
-  const coarse=cap-exact;
-  const src=Array.from({length:cap},(_,i)=>i),dst=Array(cap).fill(-1);
-  const accepted=[];let tail=exact;
-  // Arbitrary coarse scheduling completes before exact-front copies.
-  for(let j=coarse-1;j>=0;j--){const original=src[cap-1-j];if((j&3)===0)accepted.push(original);else dst[tail++]=original;}
-  for(let j=0;j<exact;j++)dst[j]=src[j];
-  assert.equal(tail+accepted.length,cap);
-  assert.equal(new Set([...dst.slice(0,tail),...accepted]).size,cap);
-  assert.deepEqual(dst.slice(0,exact),src.slice(0,exact));
- }
-});
+import {reflTraceHizGeomWgsl} from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 
 import {packBroadUncertainRiskTree,packBroadUncertainRisk} from "../../.test-dist/render/gi/GiBroadUncertainRisk.js";
 test("shared actual risk tree keeps all boxes, rounds outward, rejects incomplete lease",()=>{
@@ -72,8 +39,7 @@ test("only actual already-exited origin source may bypass its expanded risk box"
 
 import {SSSR_TEMPORAL_WGSL} from "../../.test-dist/shaders/sssr/sssr_temporal.js";
 test("current directional incident is display history only, with receiver conditions and no exact motion claims",()=>{
- const trace=reflTraceCoarseSceneWgsl(),hiz=reflTraceHizGeomWgsl(false,false,false,false,true,true);
- assert.match(trace,/display_identity\|0x80000000u/);
+ const hiz=reflTraceHizGeomWgsl(false,false,false,false,true,false);
  assert.match(hiz,/currentDisplaySource=!is_secondary&&r.w>1.5/);
  assert.match(REFL_PRIMARY_META_WGSL,/source&0x83ffffffu/);
  assert.match(SSSR_TEMPORAL_WGSL,/displayHistory=refl_source_is_display\(curr_source\)&&curr_alpha>=0.04/);
@@ -101,24 +67,24 @@ test("known screen field uses same actual TLAS risk per finite segment, not glob
  assert.match(publish,/risk\.commandId!==command.id\|\|risk\.lease!==world\.epochs.leaseSerial/);
  assert.match(publish,/world\.windQualification\?\.activeMaxDisplacement/);
  assert.match(publish,/new Uint32Array\(4\+count\)/);
- const support=host.slice(host.indexOf("const screenRisk="),host.indexOf("const coarseWorld="));
+ const support=host.slice(host.indexOf("const screenRisk="),host.indexOf("const route=legacyRoute"));
  assert.doesNotMatch(support,/!shadowQuery\.hasMissingSubtrees|!shadowQuery\.hasWindGeometry/);
  assert.match(support,/coarseRisk\?\.commandId===sceneCommand.id/);
  assert.match(support,/sceneField\.lease===screenRisk\?\.lease/);
  const bind=host.slice(host.indexOf("let screenFieldGroup:"),host.indexOf("recordNativeFact(encoder,\"refl.currentScreenFieldReady\""));
  assert.doesNotMatch(bind,/hasQualifiedZeroAlphaGeometry/);
  assert.match(bind,/binding:4,resource:\{buffer:screenRisk.buffer,size:screenRisk.size/);
- assert.match(bind,/cloud-incident"\?13:12/);
+ assert.match(bind,/cloud-incident"\?12:11/);
  for(const [a,f,r,d] of [[false,false,false,false],[true,false,false,false],[true,true,false,false],[true,true,true,false],[true,true,false,true]]){
   const shader=reflTraceHizGeomWgsl(a,f,r,d,true,false),reference=reflTraceHizGeomWgsl(a,f,r,d,false,false);
   assert.match(shader,/@group\(1\) @binding\(4\) var<storage,read> refl_screen_risk/);
   assert.match(shader,/gi_broad_uncertain_clear_from_source\(origin,endpoint,lateral\+windPad,0u,refl_support\[3\],originOrdinal\)/);
   assert.match(shader,/!refl_clear_current_segment\(origin,origin\+rd\*t,lateral,refl_screen_source_ordinal\(originPx\)\)/);
-  assert.match(shader,/refl_current_screen_radiance\(hit_px,vec2i\(chosen_pixel\),world_origin,p,world_dir,t,residual\)/);
+  assert.match(shader,/refl_current_screen_radiance\(hit_px,vec2i\(chosen_pixel\),world_origin,p,world_dir,t,residual,\.5\*chosen_alpha\*t\)/);
   assert.doesNotMatch(reference,/refl_screen_risk/);
   assert.doesNotMatch(shader,/refl_clear_optical_segment/);
   assert.match(shader,/if r.w>0.5 \{let med=refl_apply_current_medium/);
-  assert.match(shader,/if \(!queued_world&&\(screenCurrent/);
+  assert.ok(shader.includes("if(!queued_world){shaded_inline=true;medium_pending=true;"));
  }
  // Finite segment only: an unrelated distant uncertain object behind the
  // endpoint is not a blocker; a thin obstacle exactly on the interval is.
@@ -139,12 +105,8 @@ test("current reflection locally integrates actual Air or detached physical gas 
  const air=reflTraceHizGeomWgsl(true,true,false,false,true,false);
  assert.match(air,/gi_broad_medium_segment\(a,b,gas,atmosphere,transmittance,currentIrr,currentMulti,atmosphere_sampler\)/);
  assert.match(air,/refl_apply_current_medium\(world_origin,world_origin\+world_dir\*t,r.rgb\)/);
- const gas=reflTraceHizGeomWgsl(false,false,false,false,true,false,true);
+ const gas=reflTraceHizGeomWgsl(false,false,false,false,true,true);
  assert.match(gas,/gi_broad_medium_segment\(a,b,currentGas,currentMediumEnv,currentMediumTrans,currentMediumIrr,currentMediumMulti,currentMediumSampler/);
- const coarse=reflTraceCoarseSceneWgsl(true,true,false,false);
- assert.match(coarse,/!donor.indirectMediumQualified/);
- assert.match(coarse,/gi_broad_medium_segment\(world,endpoint,currentFog,broadEnv,broadTrans,broadIrr,broadMulti,broadSampler/);
- assert.match(coarse,/outgoing=media.inscattering\+media.transmittance\*outgoing/);
  assert.doesNotMatch(reflTraceHizGeomWgsl(true,true,false,false,false,false),/refl_apply_current_medium/);
 });
 
@@ -154,10 +116,26 @@ test("known dynamic or risk-blocked reflection bypasses field/BRDF and coarse re
  assert.match(fn,/inst.dynamic_revision!=0u/);
  assert.match(fn,/!refl_clear_current_segment[\s\S]*?return vec4f\(0,0,0,-1\)/);
  assert.ok(fn.indexOf("!refl_clear_current_segment")<fn.indexOf("let slot=inst.material_handle"));
- assert.ok(fn.indexOf("!refl_clear_current_segment")<fn.indexOf("gi_current_lighting_field(point"));
+ assert.ok(fn.indexOf("!refl_clear_current_segment")<fn.indexOf("gi_current_source_plane_field(point"));
  assert.ok(fn.indexOf("!refl_clear_current_segment")<fn.indexOf("gi_current_lighting_response(m"));
- assert.match(shader,/currentExactFirst=r.w<0.0/);
- assert.match(shader,/coarseOrdinary=\(world_flags&4u\)!=0u&&!currentExactFirst/);
- assert.match(shader,/else if \(cwbvh_eligible\)/);
+ assert.match(shader,/if \(cwbvh_eligible\)/);
  assert.match(shader,/refl_entry_with_screen_hint/);
+});
+
+test("screen reflection never consumes camera history; true current source or exact world owner",()=>{
+ const variants=[[false,false,false,false,false,false],[true,false,false,false,false,false],[false,false,false,false,true,false],[true,true,false,false,true,false],[false,false,false,false,true,true]];
+ for(const args of variants){
+   const shader=reflTraceHizGeomWgsl(...args);
+   assert.doesNotMatch(shader,/prev_lit_hdr|prev_lit_depth|refl_sample_prev_lit_hiz|legacyReference/);
+   if(args[4]){
+    assert.match(shader,/let cwbvh_eligible=has_cwbvh8/);
+    assert.ok(shader.indexOf("if (!shaded_inline)")<shader.indexOf("if (cwbvh_eligible)"));
+    assert.ok(shader.indexOf("if (cwbvh_eligible)")<shader.indexOf("hit_work_unsorted[slot] = queued"));
+    assert.ok(shader.includes("refl_current_screen_radiance(hit_px"));
+   }else{assert.doesNotMatch(shader,/fn sssr_march|prev_lit|gi_probe_geom/);assert.ok(shader.includes("atomicAdd(&counts[396u],1u)"));}
+ }
+ const host=readFileSync(new URL("../../src/render/reflections/HybridReflectionsRuntime.ts",import.meta.url),"utf8");
+ const lower=readFileSync(new URL("../../src/render/program/FrameProgramLowering.ts",import.meta.url),"utf8");
+ assert.doesNotMatch(host,/input.prevLit|revert.m4-roughness-c1/);
+ assert.doesNotMatch(lower,/capture previous lit color|frame.prevLit/);
 });

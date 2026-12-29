@@ -5,9 +5,9 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { AppearanceMaterialDefinition } from "../../.test-dist/material/AppearanceMaterialDefinition.js";
 import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
-import { nativeDeferredClosureDemand,nativeConstantEonByte } from "../../.test-dist/gpu/GpuNativeMaterialScene.js";
+import { nativeDeferredClosureDemand,nativeConstantEonByte,nativeDirectionalFieldSource,nativeEonFieldSource } from "../../.test-dist/gpu/GpuNativeMaterialScene.js";
 import { NATIVE_MATERIAL_CONSTANT_EON_FLAG } from "../../.test-dist/gpu/NativePublicationAbi.js";
-import { NATIVE_RASTER_CONSTANT_EON_BIT,NATIVE_RASTER_CONSTANT_EON_SHIFT } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
+import { NATIVE_RASTER_CONSTANT_EON_BIT,NATIVE_RASTER_CONSTANT_EON_SHIFT,packNativeLightingRecord,NATIVE_DIRECTIONAL_SOURCE_POINT,NATIVE_DIRECTIONAL_SOURCE_TEXTURE_POINT,NATIVE_DIRECTIONAL_SOURCE_FOOTPRINT,NATIVE_EON_FIELD_SOURCE } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 import { planSparseTileClosurePool,sparseClosurePoolMetaWords,TILE_CLOSURE_PRE_ALLOC_WGSL,SPARSE_CLOSURE_POOL_WRITE_WGSL } from "../../.test-dist/gpu/SparseTileClosurePoolAbi.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { nativePacketMrtShader } from "../../.test-dist/shaders/native/native_packet_visibility.js";
@@ -89,4 +89,33 @@ test("F90 source admission, exact fractional tail capacity, and Core four storag
   if(exactF90)assert.match(src,/bitcast<u32>\(source_f90\)/);
   else assert.doesNotMatch(src,/source_f90/);
  }
+});
+
+test("ordinary field source qualification uses actual unsliced Native roots, including positive EON, coat and anisotropy",()=>{
+ const m=new StandardMaterial();assert.equal(nativeDirectionalFieldSource(compiled(m)),false);
+ for(const name of ["anisotropy_strength","diffuse_roughness_factor","clearcoat_factor","thin_film_weight","fuzz_weight","translucency_weight"]){
+   m[name]=.3;assert.equal(nativeDirectionalFieldSource(compiled(m)),true,name);m[name]=0;
+ }
+ assert.equal(nativeDirectionalFieldSource(compiled(m)),false);
+ const ordinary={albedo:[.4,.4,.4],emissive:[0,0,0],f0:[.04,.04,.04],roughness:.8};
+ assert.equal(packNativeLightingRecord({surfaceSummary:ordinary})[5],0xffffffff);
+ for(const [directionalTransport,tag] of [["point",NATIVE_DIRECTIONAL_SOURCE_POINT],["texturedPoint",NATIVE_DIRECTIONAL_SOURCE_TEXTURE_POINT],["footprint",NATIVE_DIRECTIONAL_SOURCE_FOOTPRINT]]){
+   const row=packNativeLightingRecord({surfaceSummary:{...ordinary,directionalTransport}});
+   assert.equal(row[5],tag);assert.equal(row.length,12);
+ }
+});
+
+test("current source EON owns only actual base-response graphs; original precise route remains for unsupported live roots",()=>{
+ const m=new StandardMaterial();assert.equal(nativeEonFieldSource(compiled(m)),false);
+ m.diffuse_roughness_factor=.35;assert.equal(nativeEonFieldSource(compiled(m)),true);
+ for(const name of ["anisotropy_strength","clearcoat_factor","thin_film_weight","fuzz_weight","translucency_weight","transmission_factor"]){
+  m[name]=.3;assert.equal(nativeEonFieldSource(compiled(m)),false,name);m[name]=0;
+ }
+ assert.equal(nativeEonFieldSource(graphWithEon(g=>g.constant(.5))),true);
+ assert.equal(nativeEonFieldSource(graphWithEon(g=>g.swizzle(g.input("uv0",2,"surface",{low:0,high:1},"uv0"),[0]))),true);
+ assert.equal(nativeEonFieldSource(graphWithEon(g=>g.swizzle(g.input("viewDirection",3,"view",{low:0,high:1}),[0]))),false);
+ const ordinary={albedo:[.4,.4,.4],emissive:[0,0,0],f0:[.04,.04,.04],roughness:.8};
+ const row=packNativeLightingRecord({surfaceSummary:{...ordinary,eonFieldTransport:true,directionalTransport:"texturedPoint"}});
+ assert.equal(row.length,12);assert.equal(row[5],NATIVE_EON_FIELD_SOURCE);
+ assert.equal(packNativeLightingRecord({surfaceSummary:{...ordinary,eonFieldTransport:false,directionalTransport:"texturedPoint"}})[5],NATIVE_DIRECTIONAL_SOURCE_TEXTURE_POINT);
 });

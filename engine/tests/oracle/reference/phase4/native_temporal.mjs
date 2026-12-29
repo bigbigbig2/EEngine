@@ -27,7 +27,7 @@
  * SOFTWARE.
  *
  */
-import { FSR3_UPSCALER_CONSTANTS_WGSL } from "../../../../.test-dist/render/passes/fsr3/Fsr3UpscalerConstants.js";
+import { FSR3_UPSCALER_CONSTANTS_WGSL } from "../fsr3/Fsr3UpscalerConstants.mjs";
 // Two sets of nine f32 weights, each padded to three uniform vec4s.
 export const NATIVE_TEMPORAL_FILTER_WEIGHTS_BYTES = 2 * 3 * 16;
 const NATIVE_CONSTANTS = FSR3_UPSCALER_CONSTANTS_WGSL +

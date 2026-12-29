@@ -21,10 +21,10 @@ test("physical disk radiance has exactly the NEE irradiance normalization; gas o
  assert.match(delta,/sun\/\(3.141592653589793\*a\*a\)/);
  assert.match(delta,/textureDimensions\(environment_map,0\).x>1u/);
 });
-test("both existing medium branches own exactly one chosen source apply and terminal failure cannot retry",()=>{
- assert.match(medium,/delta\?"fgi_apply_delta_segment\(index,origin,ray,hit,"/);
- assert.match(medium,/fgi_sky_source\(index\).z!=1.0\$\{delta\?"&&fgi_state\(index\).x==1u"/);
- assert.match(host,/bindDelta\(light.route\);pass.dispatchWorkgroupsIndirect\(input.args,0\)/);
- assert.match(host,/bindDelta\(p\);/);
- assert.match(host,/6\+\(\(input.deltaProfile\?\?0\)&GI_DELTA_SOURCE_GRID\?2:0\)\+Number\(input.fog.directionalIncident\)/);
+test("the actual selected delta edge owns source and reads it once in either complete medium profile",()=>{
+ assert.match(medium,/delta\?"fgi_apply_cached_delta_segment\(index,lane,"/);
+ assert.match(medium,/if fgi_throughput\(index\).w==2.0\{source=fgi_event_position\(lane\);\}/);
+ assert.match(medium,/fgi_set_event_position\(lane,fgi_delta_source_before_medium/);
+ assert.ok(host.indexOf('pass.setPipeline(delta)')<host.indexOf('pass.setPipeline(p);'));
+ assert.doesNotMatch(host,/analyticDebt|bindDelta\(/);
 });

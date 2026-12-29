@@ -45,6 +45,9 @@ test("local exact producer preserves source spawn and all-scene competitor, no f
  assert.match(GLASS_LOCAL_INTERFACE_WGSL,/gi_spawn_plane_relation\(previousPoints,actual\)/);
  assert.match(GLASS_LOCAL_INTERFACE_WGSL,/gi_spawn_shared_boundary_same_parity/);
  assert.match(GLASS_LOCAL_INTERFACE_WGSL,/gi_broad_uncertain_clear_except_solved_source\(ray.originNear.xyz/);
- assert.match(GLASS_LOCAL_INTERFACE_WGSL,/gi_compact_fact_store\(lane,cap,h\);localFlags\[lane\]=1u/);
- assert.doesNotMatch(GLASS_LOCAL_INTERFACE_WGSL,/localFlags\[lane\]=2u|dielectric_sample\(/);
+ assert.match(GLASS_LOCAL_INTERFACE_WGSL,/gi_compact_fact_store\(lane,cap,h\);return true;/);
+ assert.match(GLASS_LOCAL_INTERFACE_WGSL,/solved=try_local\(lane,index\)/);
+ assert.match(GLASS_LOCAL_INTERFACE_WGSL,/if !solved\{let world=worldBase\+wslot\+16u/);
+ assert.match(GLASS_LOCAL_INTERFACE_WGSL,/atomicAdd\(&materialSelected\[3\],m\)/);
+ assert.doesNotMatch(GLASS_LOCAL_INTERFACE_WGSL,/localFlags\[lane\]|dielectric_sample\(/);
 });

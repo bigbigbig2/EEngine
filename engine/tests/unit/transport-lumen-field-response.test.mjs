@@ -29,13 +29,13 @@ test("first moment reconstruction keeps cosine-normalized radiance energy, nonne
   assert.match(src,/m\.roughness\*m\.roughness<0\.25/);
 });
 test("actual terminal product completes broad field paths before NEE and continuation without masquerading as reference",()=>{
-  const field=giForwardShadeWgsl(true,false,true,"generic-secondary",true,true,false,"ordinary",true,true,false,true,true);
+  const field=giForwardShadeWgsl(true,true,"generic-secondary",true,true,false,"ordinary",true,true,true,true);
   assert.match(field,/currentLightingField:array<u32>/);
   assert.match(field,/if inVacuum&&full\.energy\.w==1\.0/);
   assert.match(field,/if q\.valid\{[\s\S]*?return FgiIncident\(q\.rgb,true,true,fieldKind\);/);
   assert.match(field,/if incident\.estimated\{fgi_set_local\(index,vec4f\(pathLocal,2\.0\)\);\}/);
   assert.match(field,/if fgi_state\(index\)\.x==2u\{return;\}/);
-  const strict=giForwardShadeWgsl(true,false,true,"generic-secondary",true,true,false,"ordinary",true,true,false,true,false);
+  const strict=giForwardShadeWgsl(true,true,"generic-secondary",true,true,false,"ordinary",true,true,true,false);
   assert.doesNotMatch(strict,/gi_current_lighting_response/);
   const partition=giSecondaryEventPartitionWgsl(true,true,true,true,true,true,true);
   assert.match(partition,/\|\|terminalMaterial\|\|ordinary\)/);
@@ -44,7 +44,7 @@ test("actual terminal product completes broad field paths before NEE and continu
   assert.match(noGas,/let gasTag=1\.0/);
   const lookup=giCurrentLightingFieldWgsl("surfaceField");
   assert.match(lookup,/gi_current_lighting_field_lease/);
-  assert.match(lookup,/gi_clf_known_source_spatial\(p,n,identity,geometry,h\)/);
+  assert.match(lookup,/gi_clf_known_source_spatial\(p,n,wo,identity,geometry,h,preferOutgoing,footprint,onlyOutgoing\)/);
   assert.doesNotMatch(lookup,/gi_clf_donor\(/);
   assert.match(lookup,/identity\.y/);
 });
@@ -65,15 +65,11 @@ test("mapped normals use the physical clipped cosine hemisphere, not a strict eq
  assert.match(GI_CURRENT_LIGHTING_RESPONSE_WGSL,/gi_field_clipped_cosine_mean/);
  assert.match(GI_CURRENT_LIGHTING_RESPONSE_WGSL,/field\.visibleIncident/);
 });
-test("current visible endpoint product is checked against actual screen winner, not camera RGB",()=>{
- const s=giForwardShadeWgsl(true,false,true,"generic-secondary",true,true,false,"ordinary",true,true,false,true,true,true);
- assert.match(s,/visibleOrdinals\[winner\.instance_slot\]!=identity\.y/);
- assert.match(s,/deferred_is_valid_pixel\(r\.y,expectedFrame\)/);
- assert.match(s,/gi_secondary_visible_lighting_frame\(p,geometric,mapped,identity,sun,includeLocal,includeSun,visibleProjection\.frame\.x\)/);
- assert.match(s,/dot\(ng,geometric\)<0\.98\|\|dot\(n,mapped\)<0\.99/);
- assert.match(s,/let field|gi_secondary_visible_lighting/);
- assert.match(s,/if !field\.valid\{field=gi_current_lighting_field/);
- assert.doesNotMatch(s,/prev_lit_hdr/);
+test("only the current source incident product can terminate the actual Native response",()=>{
+ const s=giForwardShadeWgsl(true,true,"generic-secondary",true,true,false,"ordinary",true,true,true,true);
+ assert.match(s,/let field=gi_current_lighting_field\(p,hitGeometric.xyz,hit.identity,hit.geometry,wave.z\)/);
+ assert.match(s,/gi_current_lighting_field\(p,hitGeometric.xyz,hit.identity,hit.geometry,wave.z\^1u\).valid/);
+ assert.doesNotMatch(s,/visibleOrdinals|gi_secondary_visible_lighting|visibleProjection|prev_lit_hdr/);
 });
 
  test("projected actual solar disk irradiance is consumed once; point transfer is only normal ratio",()=>{
@@ -101,8 +97,8 @@ test("current visible endpoint product is checked against actual screen winner, 
    const {GI_SURFACE_CACHE_LOOKUP_WGSL}=await import("../../.test-dist/shaders/gi/gi_surface_cache.js");
    const f=giCurrentLightingFieldWgsl("field");
    assert.match(f,/GI_CLF_OUTGOING_SUPPORT=8192u/);
-   assert.match(f,/gi_clf_known_source_spatial\(p,n,identity,geometry,h\)/);
-   assert.match(f,/GI_CLF_OUTGOING_SUPPORT\)==0u\{return gi_clf_empty_pick/);
+   assert.match(f,/gi_clf_known_source_spatial\(p,n,wo,identity,geometry,h,preferOutgoing,footprint,onlyOutgoing\)/);
+   assert.match(f,/GI_CLF_SOURCE_SIMPLE\|GI_CLF_OUTGOING_SUPPORT\)\)!=\(GI_CLF_SOURCE_SIMPLE\|GI_CLF_OUTGOING_SUPPORT\)\{return gi_clf_empty_pick/);
    assert.match(f,/GI_CLF_OUTGOING_VALID\|GI_CLF_OUTGOING_SUPPORT/);
    assert.match(GI_CURRENT_LIGHTING_RESPONSE_WGSL,/m.roughness\*m.roughness<0.25/);
    assert.match(GI_SURFACE_CACHE_LOOKUP_WGSL,/fn gi_clf_outgoing_material\(/);

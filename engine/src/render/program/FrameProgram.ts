@@ -1,5 +1,4 @@
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
-import { captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
 import { captureTapArmed } from "../../devtools/CaptureTaps.js";
 import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
@@ -820,7 +819,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   return Object.freeze({
     ...request,
     hasTransparency,
-    sceneLightingField: request.sceneLightingField ?? captureSceneFieldCandidate(),
+    sceneLightingField: request.sceneLightingField ?? true,
     capturePhysicalComposite: captureTapArmed("physical.composite"),
     hasOit,
     hasSeparateTranslucency,

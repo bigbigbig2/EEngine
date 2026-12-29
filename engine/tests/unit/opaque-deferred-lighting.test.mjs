@@ -186,8 +186,8 @@ test("Pass 2A & 2B: Split MRT LocalLight early-out and Option A inline 4-tap bil
   assert.match(envWgsl, /let gi_ao = native_diffuse_multi_bounce\(mat_occ, mat_diffuse\);/);
   assert.match(envWgsl, /select\(0\.0, 1\.0, gi_active && gi_valid > 1\.0e-4\)/);
   assert.match(envWgsl, /let diff_f0 = select\(min\(mat_f0, vec3f\(0\.04\)\), mat_f0,/);
-  // HDR alpha = view-independent luminance fraction for GI screen hits (M1 2026-12-11).
-  assert.match(envWgsl, /textureStore\(hdr, vec2i\(pixel\), vec4f\(output_radiance, view_independent\)\)/);
+  // Display HDR alpha is opaque coverage; current transport owns incident radiance.
+  assert.match(envWgsl, /textureStore\(hdr, vec2i\(pixel\), vec4f\(output_radiance, 1\.0\)\)/);
   assert.match(envWgsl, /textureStore\(\s*temporal_response,/);
   assert.doesNotMatch(envWgsl, /sssr_write_receiver\(/);
   assert.doesNotMatch(envWgsl, /deferred_gi_eval_specular\(/);

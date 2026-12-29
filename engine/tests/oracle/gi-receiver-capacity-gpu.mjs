@@ -4,7 +4,7 @@ import {giReceiverCurrentOnlyWgsl} from "../../.test-dist/shaders/gi/gi_receiver
 import {GI_RECEIVER_ATLAS_ADDRESS_WGSL,giReceiverAtlasLayout} from "../../.test-dist/shaders/gi/gi_receiver_atlas.js";
 import {PACKED_CAMERA_TYPE} from "../../.test-dist/shaders/packed_camera.js";
 import {DEFERRED_OCT_CODEC_WGSL,OPAQUE_DEFERRED_FLAG_VALID,OPAQUE_DEFERRED_FRAME_TAG_SHIFT} from "../../.test-dist/shaders/deferred_surface_read.js";
-import {GI_SURFACE_CACHE_CAPACITY,GI_SURFACE_CACHE_SOURCE_WORDS,GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS} from "../../.test-dist/shaders/gi/gi_surface_cache.js";
+import {GI_SURFACE_CACHE_CAPACITY,GI_SURFACE_CACHE_SOURCE_WORDS} from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import {encodeFloat16,decodeFloat16} from "../../.test-dist/core/Float16.js";
 
 /** Same immutable current radiance field, actual production 241 dense and
@@ -38,7 +38,7 @@ export async function runGiReceiverCapacityGpu(device){
   const pData=new ArrayBuffer(144);new Uint32Array(pData).set([W,H,1,1,L,L,2,16,1,0,8,1,L,L,0,0]);new Float32Array(pData,64).set(P);new Float32Array(pData,128).set([1,1,0,0]);
   const params=buf(144,U,pData),probe0=tex("rgba32uint",[1,1]),probe1=tex("rgba32uint",[1,1]),probeMeta=tex("rgba16float",[1,1]),pyr=tex("rg32float",[1,1],GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST);
   const prev0=tex("rgba32uint",[L,L]),prev1=tex("rgba32uint",[L,L]),prevMeta=tex("rgba16float",[L,L]);
-  const keys=buf(cap*4,S),life=buf(cap*4,S),geometry=buf(cap*(9+GI_SURFACE_CACHE_SOURCE_WORDS+GI_SURFACE_CACHE_SOURCE_INCIDENT_WORDS)*4,S),indirect=buf(cap*16,S),world=buf(48,U),dirty=buf(128,S);
+  const keys=buf(cap*4,S),life=buf(cap*4,S),geometry=buf(cap*(9+GI_SURFACE_CACHE_SOURCE_WORDS)*4,S),indirect=buf(cap*16,S),world=buf(48,U),dirty=buf(128,S);
   const cacheRows=[[0,keys],[1,life],[2,geometry],[4,indirect],[6,world]];
   const edge=await pipeline(giEdgeStabilizeWgsl(),"gi_edge_stabilize");
   const edge0=group(edge,0,[[0,camera],[1,rt2],[2,depth],[3,id],[4,ctrl],[5,mask]]),edge1=group(edge,1,cacheRows);

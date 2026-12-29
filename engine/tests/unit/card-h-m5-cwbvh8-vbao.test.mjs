@@ -326,7 +326,7 @@ test("H/M5 Track C: V3 closed-cavity energy-conserving metallic bounce albedo & 
   // Verify WGSL hooks present in production shaders
   const cacheWgsl = giSurfaceCacheOwnerWgsl(true, true);
   assert.match(cacheWgsl, /fn gi_surface_cache_bounce_albedo/);
-  assert.match(giScreenProbeScreenResolveWgsl(), /if viewIndependent >= 0\.02/);
+  assert.match(giScreenProbeScreenResolveWgsl(), /let field=gi_current_source_plane_field/);
   assert.match(giEdgeStabilizeWgsl(), /let dn = geoN - pN;/);
   assert.match(giScreenProbeOctSpatialShWgsl(8), /probeNearVis/);
 });

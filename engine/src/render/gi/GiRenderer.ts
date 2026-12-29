@@ -1,3 +1,4 @@
+import {GiRasterFieldSupport,type GiRasterFieldSupportResources} from "./GiRasterFieldSupport.js";
 import type {GiBroadUncertainRiskResources} from "./GiBroadUncertainRisk.js";
 import type {SecondaryTransport,SecondaryTransportInput} from "./SecondaryTransport.js";
 import {acquireResourceQuoteGroup} from "./SecondaryTransportContract.js";
@@ -10,7 +11,6 @@ import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
-import type { PrevLitHistorySnapshot } from "../PrevLitHistory.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import type { ActiveCoverageMaterials, WorldSceneQuery, WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
@@ -36,7 +36,7 @@ import {
   giScreenProbeOctSize
 } from "../../shaders/gi/gi_screen_probe.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
-import { captureAmortizationOff, captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 
 export type { ActiveCoverageMaterials };
 
@@ -49,6 +49,8 @@ export interface GiRendererFrameInput {
   readonly products: readonly VirtualGeometryResidency[];
   /** Same-frame frozen WorldSceneQuery publication snapshot owned at world scope (decoupled from GI). */
   readonly worldQuery: WorldSceneQuerySnapshot | null;
+  /** Only the actual froxel fog product may own a World SDF; GI/Reflection/Glass never require it. */
+  readonly fogSpatialFieldRequested?:boolean;
   readonly width: number;
   readonly height: number;
   readonly frameIndex: number;
@@ -63,7 +65,6 @@ export interface GiRendererFrameInput {
   readonly resetHistory: boolean;
   /** A prepared frame transaction joins this command's submission; its pre-finish
    * work may mutate GpuScene after GI encoded, so no query snapshot is captured. */
-  readonly trailingTransactions: boolean;
   /** True when sun VSM shadowing is active for this scene (selects exact GiSurfaceCache sunVsm variant on first compile). */
   readonly sunShadowEnabled?: boolean;
 }
@@ -138,6 +139,8 @@ export class GiRenderer {
   /** World sparse SDF composition owner (two-level ring: fine 0.1 m, coarse 0.5 m). Created lazily. */
   private worldSdf: GiWorldSdf | null = null;
   private worldSdfPending: Promise<void> | null = null;
+  private worldSdfRequested=false;
+  private worldSdfFailure:string|null=null;
   /** World surface radiance cache owner. Created lazily; `encode()` steps it on primary-View serials
    * (static stationary steps may be skipped, see `GiSurfaceCache.canSkipStaticStep`). */
   private surfaceCache: GiSurfaceCache | null = null;
@@ -149,15 +152,15 @@ export class GiRenderer {
   private sceneSurfaceDemandGeometryRevision=0;
   private broadRiskPublicationReason="not-requested";
   private broadRiskPublication:GiBroadRiskResources|null=null;
-  private allSceneBoundsPublication:GiBroadRiskResources|null=null;
-  currentAllSceneBounds(command:GPUCommandContext):GiBroadRiskResources|null{return this.allSceneBoundsPublication?.commandId===command.id?this.allSceneBoundsPublication:null;}
+  private rasterFieldOwner:GiRasterFieldSupport|null=null;
+  private rasterFieldPublication:GiRasterFieldSupportResources|null=null;
   currentBroadUncertainRisk(command:GPUCommandContext):GiBroadRiskResources|null{return this.broadRiskPublication?.commandId===command.id?this.broadRiskPublication:null;}
-  currentBroadTraceWorld(command:GPUCommandContext):GiWorldSdf|null {
+  currentFogSpatialField(command:GPUCommandContext):GiWorldSdf|null {
     return this.worldSdf?.qualifiedTraceReady(command)===true?this.worldSdf:null;
   }
   /** Existing capture-only read access; no per-frame metric/schema or GPU work. */
   get broadProductionReceipt(){return {reason:this.broadRiskPublicationReason,riskCommand:this.broadRiskPublication?.commandId??null,
-    riskLease:this.broadRiskPublication?.lease??null,packetBytes:this.broadRiskPublication?.size??0,world:this.worldSdf?.broadQualificationReceipt??null};}
+    riskLease:this.broadRiskPublication?.lease??null,packetBytes:this.broadRiskPublication?.size??0,world:this.worldSdf?.broadQualificationReceipt??null,optionalFogSpatialFailure:this.worldSdfFailure};}
   lastSceneSurfaceDemand:Readonly<{commandId:number;publication:GiSceneSurfaceDemandResources}>|null=null;
   private screenProbes: GiScreenProbes | null = null;
   private screenProbesPending: Promise<void> | null = null;
@@ -254,6 +257,8 @@ export class GiRenderer {
     readonly geometry: NativeSurfaceGeometry;
     readonly visibility?: GPUTexture;
     readonly instanceId?: GPUTexture;
+    readonly gbufRt0?: GPUTexture;
+    readonly gbufRt1?: GPUTexture;
     readonly gbufRt2?: GPUTexture;
     readonly gbufFrameIndex?: number;
     readonly worldSdf: GiWorldSdf;
@@ -461,7 +466,7 @@ export class GiRenderer {
     const wq = input.worldQuery;
     const cwbvhAllowed = resolvedWorldMode === "cwbvh8";
     const cwbvhReadyNow = cwbvhAllowed && wq?.inlineReady === true;
-    const worldStreaming = !cwbvhReadyNow && this.worldSdf !== null && this.worldSdf.initialStreaming;
+    const worldStreaming=!cwbvhReadyNow;
     const lightStage = this.lightingResponse(input);
     const response: 0 | 1 | 2 = lightStage !== 0 ? lightStage : worldStreaming ? 1 : 0;
     const override = this.oracleProbeOverride;
@@ -477,17 +482,14 @@ export class GiRenderer {
     const generationReady = wq !== null && wq.ready && wq.generation !== null;
     const activeUseCwbvh8 = worldModeKnown && cwbvhAllowed && wq?.inlineReady === true;
     const worldReady =
-      this.worldSdf !== null &&
-      this.worldSdf.ready &&
       this.surfaceCache !== null &&
       worldModeKnown &&
       // A selected exact product is not a legacy SDF startup fallback.
       // Remain pending until its current-world query is actually ready.
-      (!cwbvhAllowed || activeUseCwbvh8) &&
+      activeUseCwbvh8 &&
       generationReady &&
       this.surfaceCache.isReadyFor(physical, activeUseCwbvh8, wantSunVsm) &&
-      wq.fullMaterials !== null &&
-      !this.worldSdf.currentInstanceOverflow;
+      wq.fullMaterials !== null;
     let active = false;
     let computeReady = false;
     let fade = 0;
@@ -558,7 +560,6 @@ export class GiRenderer {
     });
   }
 
-  private giWorldSdfJobIds: readonly number[] = [];
   private giSurfaceCacheJobIds: readonly number[] = [];
 
   /** Resolves the GI world-trace path (`cwbvh8` vs `sdf` vs `deferred`) strictly from device capability and
@@ -569,7 +570,7 @@ export class GiRenderer {
       (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 15 &&
       !captureAmortizationOff("revert.m3-gi-cwbvh8");
     if (!canInlineCwbvh8) {
-      return "sdf";
+      return "deferred";
     }
     const maxQueryBytes =
       this.settings.profile === "quality"
@@ -580,7 +581,7 @@ export class GiRenderer {
       this.worldQuery()?.predictedInlineCache ??
       estimateProductsFitGiInlineCache(device, input.products, maxQueryBytes);
     if (predicted === true) return "cwbvh8";
-    if (predicted === false) return "sdf";
+    if (predicted === false) return "deferred";
     return "deferred";
   }
 
@@ -596,36 +597,34 @@ export class GiRenderer {
     const initialSunVsm =
       (input.sunShadowEnabled ?? (initialPhysical && input.sunDirection[1] > -0.01)) &&
       !captureAmortizationOff("revert.gi-cache-vsm");
-    if (this.worldSdf === null && this.worldSdfPending === null) {
+    this.worldSdfRequested=input.fogSpatialFieldRequested===true||this.oracleEncodeHook!==null;
+    if(!this.worldSdfRequested)this.worldSdfFailure=null;
+    if(!this.worldSdfRequested&&this.worldSdf){const old=this.worldSdf;this.worldSdf=null;this.retireAfterNextSubmit(()=>old.retire());}
+    if(this.worldSdfRequested&&this.worldSdf===null&&this.worldSdfPending===null&&!this.worldSdfFailure){
       const stage = queue.trackStage(
         { caller: "GiRenderer.prepareOwners", phase: "gi-world" },
         () => GiWorldSdf.create(device, accounting)
       );
-      if (stage.jobIds.length > 0) this.giWorldSdfJobIds = stage.jobIds;
       this.worldSdfPending = stage.result.then((owner) => {
-        if (this.stopped) { void owner.retire(); return; }
+        if (this.stopped||!this.worldSdfRequested) { void owner.retire(); return; }
         this.worldSdf = owner;
-      }, (error) => { this.failure = error; }).finally(() => { this.worldSdfPending = null; });
+      }, (error) => { this.worldSdfFailure=String(error); }).finally(() => { this.worldSdfPending = null; });
     }
     if (this.surfaceCache === null && this.surfaceCachePending === null) {
-      // Natural current coverage <1% and diagnostic net cost +8.351ms: explicitly retired.
-      const chartQuote=captureAmortizationOff("candidate.transport-physical-chart")&&device.limits.maxStorageBuffersPerShaderStage>=16&&!captureAmortizationOff("revert.transport-chart-reconstruction")?acquireResourceQuoteGroup(this.graphics.vram_governor,{items:[{ownerKey:"gi-physical-observation-chart",bytes:GiSurfaceCache.physicalChartAdditionalBytes}]}):null;
-      const chartReservation=chartQuote?.evaluation.status==="ready"?chartQuote.reservation:null;
       // Current actual transparent scene demand, not a per-view/fullscreen
       // estimate. No caustic row bank for scenes without optical sources.
-      const causticQuote=captureSceneFieldCandidate()&&input.runtime.transparentInstanceCount>0?acquireResourceQuoteGroup(this.graphics.vram_governor,{items:[{ownerKey:"gi-current-world-caustic-field",bytes:GiSurfaceCache.worldCausticAdditionalBytes}]}):null;
+      const causticQuote=(input.runtime.transparentInstanceCount>0)?acquireResourceQuoteGroup(this.graphics.vram_governor,{items:[{ownerKey:"gi-current-world-caustic-field",bytes:GiSurfaceCache.worldCausticAdditionalBytes}]}):null;
       const causticReservation=causticQuote?.evaluation.status==="ready"?causticQuote.reservation:null;
       const stage = queue.trackStage(
-        { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giWorldSdfJobIds },
-        () => GiSurfaceCache.create(device, accounting, initialPhysical, { worldMode, sunVsm: initialSunVsm,physicalChart:chartReservation!==null,worldCausticField:causticReservation!==null })
+        { caller: "GiRenderer.prepareOwners", phase: "gi-world" },
+        () => GiSurfaceCache.create(device, accounting, initialPhysical, { worldMode, sunVsm: initialSunVsm,worldCausticField:causticReservation!==null,sourceCount:input.runtime.instanceCount })
       );
       if (stage.jobIds.length > 0) this.giSurfaceCacheJobIds = stage.jobIds;
       this.surfaceCachePending = stage.result.then((owner) => {
-        if(owner.hasPhysicalChart)chartReservation?.commitSync("gi-physical-observation-chart",GiSurfaceCache.physicalChartAdditionalBytes);
         if(owner.hasWorldCausticField)causticReservation?.commitSync("gi-current-world-caustic-field",GiSurfaceCache.worldCausticAdditionalBytes);
         if (this.stopped) { void owner.retire(); return; }
         this.surfaceCache = owner;
-      }, (error) => { this.failure = error; }).finally(() => { chartReservation?.releaseAll();causticReservation?.releaseAll();this.surfaceCachePending = null; });
+      }, (error) => { this.failure = error; }).finally(() => { causticReservation?.releaseAll();this.surfaceCachePending = null; });
     }
     if (this.screenProbes === null && this.screenProbesPending === null) {
       this.screenProbesPending = queue
@@ -655,7 +654,7 @@ export class GiRenderer {
       const useCwbvh8 = worldMode === "cwbvh8";
       if (this.surfaceCache !== null) {
         queue.withScope(
-          { caller: "GiRenderer.prepareOwners", phase: "gi-world", dependencies: this.giWorldSdfJobIds },
+          { caller: "GiRenderer.prepareOwners", phase: "gi-world" },
           () => this.surfaceCache!.ensureWorldMode(initialPhysical, useCwbvh8, initialSunVsm)
         );
       }
@@ -681,10 +680,11 @@ export class GiRenderer {
     readonly geometry: NativeSurfaceGeometry;
     readonly visibility?: GPUTexture;
     readonly instanceId?: GPUTexture;
+    readonly gbufRt0?: GPUTexture;
+    readonly gbufRt1?: GPUTexture;
     readonly gbufRt2?: GPUTexture;
     readonly gbufFrameIndex?: number;
     readonly previousReceiverIdentity?:{readonly texture:GPUTexture;readonly revisions:GPUBuffer;readonly currBase:number;readonly prevBase:number};
-    readonly prevLit?: PrevLitHistorySnapshot | null;
     /** M1: this frame's sun VSM; the surface cache takes cell sun visibility from it where it has pages. */
     readonly sunVsm?: GiSunVsmInputs;
     /** USGRF Pillar 2: live GPU camera pre-exposure buffers (current & previous frame). */
@@ -700,7 +700,6 @@ export class GiRenderer {
     readonly needWorldSdf?: boolean;
     readonly sourceExactTransport?: SecondaryTransport;
     /** Actual graph demand for ordinary reflective/solid optical consumers. */
-    readonly sourceChartRequested?:boolean;
     readonly sourceVisibilityEnabled?:boolean;
     readonly tanSunAngularRadius?:number;
     readonly sourceFog?:SecondaryTransportInput["fog"];
@@ -734,26 +733,23 @@ export class GiRenderer {
       failed: () => {}
     });
     if (wq === null || this.stopped) return false;
-    const physicalChartEpoch=(Math.imul(((resources.sourceFog?.revision??0)*2+Number(resources.sourceFog?.enabled===true))>>>0,0x9e3779b1)^Math.imul(input.environmentEpoch>>>0,0x85ebca6b)^Math.imul(input.lightEpoch>>>0,0xc2b2ae35)^Number(input.physical!==null))>>>0||1;
-    this.surfaceCache?.publishPhysicalChartEpoch(command,physicalChartEpoch,input.frameIndex);
     const deferredWorld:{task:{domain:GiSourceExactDomain;complete:(admitted:boolean)=>void}|null}={task:null};
     // This is only a coarse capability/admission hint. It must never choose the
     // ordinary lighting model or enqueue opaque rays solely because another
     // scene object is transparent; actual source tags and optical boundary
     // hits alone enter the existing per-ray compact exact service.
-    const sourceExactMayBeRequired=input.runtime.nativeMaterials?.hasDirectionalTransportSource===true||input.runtime.transparentInstanceCount>0;
-    // A generic opaque scene also needs the common complete incident field.
-    // Admit optional observations only on a real current compact source path;
-    // absence never prevents the original common GI production.
-    const chartObserveOnly=!sourceExactMayBeRequired&&resources.sourceChartRequested===true&&this.surfaceCache?.hasPhysicalChart===true&&resources.sourceExactTransport?.canBorrowCompactSourceFacts(wq)===true;
-    const sourceExact=(sourceExactMayBeRequired||chartObserveOnly)
+    const sourceExactMayBeRequired=resources.sourceExactTransport!==undefined;
+    // A generic opaque scene also has real current-source misses and medium
+    // residuals. The very same compact source owner can serve these actual
+    // requests; no scene-wide optical profile controls ordinary routing.
+    const sourceExact=sourceExactMayBeRequired
       ? (domain:GiSourceExactDomain):boolean=>{
         const owner=resources.sourceExactTransport,active=wq.fullMaterials,materials=active?.materials,query=wq.query;
         if(!owner||!materials||!query||!materials.secondaryExact)return false;
         const feedback=materials.virtual||materials.secondaryVirtual?active!.acquireVtQueryFeedback(command):undefined;
         if((materials.virtual||materials.secondaryVirtual)&&!feedback)return false;
         const m=input.view.camera.camera.worldMatrix;
-        const context={worldQuery:wq,query,materials,lights:input.lights,lightGrid:this.lightGrid?.resources??null,incidentCache:this.surfaceCache?.lookupResources??null,lightingField:captureSceneFieldCandidate()?this.currentLightingFieldResources(command):null,broadWorld:captureSceneFieldCandidate()?this.currentBroadTraceWorld(command):null,broadUncertainRisk:captureSceneFieldCandidate()?this.currentBroadUncertainRisk(command)??undefined:undefined,allSceneBounds:this.currentAllSceneBounds(command)??undefined,...(resources.sourceEnvironment??{physical:input.physical,authoredEnvironment:input.authoredEnvironment}),visibilityEnabled:resources.sourceVisibilityEnabled!==false,feedback,frameIndex:input.frameIndex,referenceCamera:[m[12]!,m[13]!,m[14]!] as [number,number,number],fog:resources.sourceFog,mediumEnabled:resources.sourceFog?.enabled===true,mediumBounds:resources.sourceMediumBounds};
+        const context={worldQuery:wq,query,materials,lights:input.lights,lightGrid:this.lightGrid?.resources??null,lightingField:(this.currentLightingFieldResources(command)),...(resources.sourceEnvironment??{physical:input.physical,authoredEnvironment:input.authoredEnvironment}),visibilityEnabled:resources.sourceVisibilityEnabled!==false,feedback,frameIndex:input.frameIndex,referenceCamera:[m[12]!,m[13]!,m[14]!] as [number,number,number],fog:resources.sourceFog,mediumEnabled:resources.sourceFog?.enabled===true,mediumBounds:resources.sourceMediumBounds};
         const current={...domain,hasOpticalBoundary:input.runtime.transparentInstanceCount>0};
         if(domain.domain==="screen"&&deferredWorld.task){
           const pending=deferredWorld.task;deferredWorld.task=null;
@@ -764,6 +760,10 @@ export class GiRenderer {
         }
         return owner.encodeGiSourceExact(command,current,context);
       }:undefined;
+    const sourceCurrentEncoded=(domain:"world"|"screen")=>{
+      const owner=resources.sourceExactTransport,p=owner?.sourceExactPrimaryReadiness?.get(domain),t=owner?.sourceExactTaskReceipts?.get(domain);
+      return Boolean(p?.commandId===command.id&&p.profileReady&&t?.commandId===command.id&&t.cpuEncodedCount>0&&t.gpuWorkState==="gpu-indirect-unread");
+    };
     const flushDeferredWorld=()=>{const d=deferredWorld.task;if(d){deferredWorld.task=null;d.complete(sourceExact?.(d.domain)===true);}};
     // A screen proposal can use the previous valid directional guiding mask;
     // it never reads world outgoing radiance. Its actual direction and
@@ -901,29 +901,34 @@ export class GiRenderer {
           this.probeResponseUntil = Math.max(this.probeResponseUntil, input.frameIndex + 16);
         }
 
-        const inlineWorld =
-          wq.inlineReady &&
-          !captureAmortizationOff("revert.m3-gi-cwbvh8") &&
-          !captureAmortizationOff("revert.p1-refl-hit-light") &&
-          this.graphics.device.limits.maxStorageBuffersPerShaderStage >= 15 &&
-          this.oracleEncodeHook === null;
-        const pendingWorld = worldSdf?.hasPendingWork(generation) === true;
-        const broadSceneProduction=captureSceneFieldCandidate();
-        const radiusChanged=broadSceneProduction&&this.lastSceneFieldSunTanRadius!==resources.tanSunAngularRadius;
-        if(broadSceneProduction)this.lastSceneFieldSunTanRadius=resources.tanSunAngularRadius;
+        const radiusChanged=this.lastSceneFieldSunTanRadius!==resources.tanSunAngularRadius;
+        this.lastSceneFieldSunTanRadius=resources.tanSunAngularRadius;
         // The world query owns the sole real TLAS support packet. Sun
         // may already have prepared it; reuse exactly that current lease.
-        const risk=broadSceneProduction?wq.owner.prepareCurrentRisk(command):null;
-        this.broadRiskPublication=risk;this.allSceneBoundsPublication=risk;
-        this.broadRiskPublicationReason=broadSceneProduction?wq.owner.currentRiskReason:"reference";
-        command.onAborted.addOne(()=>{if(this.broadRiskPublication?.commandId===command.id)this.broadRiskPublication=null;if(this.allSceneBoundsPublication?.commandId===command.id)this.allSceneBoundsPublication=null;});
-        const needWorldSdf = resources.needWorldSdf === true || !inlineWorld || pendingWorld || broadSceneProduction;
+        const risk=wq.owner.prepareCurrentRisk(command);
+        this.broadRiskPublication=risk;
+        // The same current deferred source qualification is shared by both
+        // screen transports, with one material table and one current lease.
+        this.rasterFieldPublication=null;
+        const rasterMaterials=wq.fullMaterials?.materials;
+        const wind=wq.query?.hasWindGeometry===true?wq.windQualification?.activeMaxDisplacement:0;
+        if(risk&&rasterMaterials&&resources.gbufRt0&&resources.gbufRt1&&resources.gbufRt2&&resources.gbufFrameIndex!==undefined&&wind!==undefined&&resources.sourceVisibilityEnabled!==false){
+          const count=rasterMaterials.lease.publication.materialSlotCount;
+          if(count>0&&(count+8)*4<=this.graphics.device.limits.maxStorageBufferBindingSize){
+            if(!this.rasterFieldOwner?.valid||this.rasterFieldOwner.capacity<count){const old=this.rasterFieldOwner;this.rasterFieldOwner=new GiRasterFieldSupport(this.graphics,count);if(old)this.retireAfterNextSubmit(()=>old.retire());}
+            this.rasterFieldPublication=this.rasterFieldOwner.publish(command,rasterMaterials,risk.lease,resources.gbufFrameIndex,wind,(input.lights.source?.elements.length??0)>0,resources.sourceEnvironment?.directEnvironment??(input.physical!=null));
+          }
+        }
+        this.broadRiskPublicationReason=wq.owner.currentRiskReason;
+        command.onAborted.addOne(()=>{if(this.broadRiskPublication?.commandId===command.id)this.broadRiskPublication=null;});
+        const needWorldSdf=resources.needWorldSdf===true||this.oracleEncodeHook!==null;
         const worldSdfComposeOptions = {
           localGeometryOnly: !events.clear && !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
-          coarseAndFarOnly: inlineWorld&&!broadSceneProduction
+          coarseAndFarOnly:false
         };
-        if (surfaceCache !== null && worldSdf !== null && materials !== null) {
+        if (surfaceCache !== null && materials !== null) {
           generation.query.ensureTopLevelBuilt(command);
+          surfaceCache.prepareSourceCards(`${generation.serial}/${this.sceneSurfaceDemandRevision}`,this.graphics.gpu_scene.geometryTraversalRecords(input.runtime.instanceHandle),generation.query,geometry=>input.runtime.virtualGeometry?.certifiedRenderBounds?.(geometry),this.packedDynamicMask);
           const weatherKeyNow = resources.surfaceWeather?.stateKey ?? 0;
           const weatherChanged = weatherKeyNow !== this.lastWeatherStateKey;
           this.lastWeatherStateKey = weatherKeyNow;
@@ -940,36 +945,19 @@ export class GiRenderer {
             classifier.recentTransformCount > 0 ||
             g3aStep.dirtyBoxes.length > 0 ||
             g3aStep.needsInPlaceRefresh;
-          // The old screen-born reference must not warm an empty table.
-          // The current world source owner receives actual retained VG demand
-          // independently and may publish before any screen probe PSO exists.
-          if (!broadSceneProduction && !frame.computeReady && this.oracleEncodeHook === null) {
-            if (needWorldSdf) {
-              worldSdf.compose(
-                command,
-                generation,
-                input.products,
-                refCam,
-                view?.forward,
-                undefined,
-                hasDynamicInstances,
-                worldSdfComposeOptions
-              );
-            }
-          } else {
+          // Actual froxel fog/explicit oracle is the only SDF consumer.
+          // Its maintenance and readiness cannot trigger or delay the source field.
+          if(needWorldSdf&&worldSdf){
+            worldSdf.compose(command,generation,input.products,refCam,view?.forward,undefined,hasDynamicInstances,worldSdfComposeOptions);
+          }
           if (events.clear || weatherChanged || surfaceCache.takeDiagnosticClear()) {
             surfaceCache.invalidateFull(command);
-            surfaceCache.publishPhysicalChartEpoch(command,physicalChartEpoch,input.frameIndex);
           } else {
             // Camera/temporal resets rebuild the View reconstruction, not
             // the same physical world field. Actual environment changes
             // (including lightning via environmentEpoch), geometry and light
             // source events retain their current invalidation contracts.
-            const resetReferenceWorldHistory=input.resetHistory&&!broadSceneProduction;
-            if (resetReferenceWorldHistory) {
-              surfaceCache.invalidateIndirect(command);
-            }
-            if (discreteEnvOrSunEvent || radiusChanged || resetReferenceWorldHistory) {
+            if (discreteEnvOrSunEvent || radiusChanged) {
               surfaceCache.invalidateEnvironment(command);
             } else if(events.sunDirection||events.sunIntensity) {
               surfaceCache.invalidateSourceIncident(command);
@@ -993,7 +981,7 @@ export class GiRenderer {
             ? (this.responseUntil - input.frameIndex > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2)
             : 0;
           const currentSurfaceSource=generation.query.instanceSource;
-          const attachedDynamicPresent=broadSceneProduction&&currentSurfaceSource.geometryKeys!==undefined&&currentSurfaceSource.instanceFlags!==undefined&&
+          const attachedDynamicPresent=currentSurfaceSource.geometryKeys!==undefined&&currentSurfaceSource.instanceFlags!==undefined&&
             giDynamicSurfaceMembership(currentSurfaceSource.geometryKeys,currentSurfaceSource.instanceFlags,currentSurfaceSource.count,this.packedDynamicMask).length>0;
           const worldDynamic =
             attachedDynamicPresent ||
@@ -1008,8 +996,6 @@ export class GiRenderer {
             g3aStep.hasMacroOccluderMotion ||
             g3aStep.maskDirty ||
             g3aStep.recentMaskDirty ||
-            pendingWorld ||
-            (broadSceneProduction&&!worldSdf.canRepublishSettledTrace(generation)) ||
             this.oracleEncodeHook !== null;
           if (!surfaceCache.canSkipStaticStep(refCam, worldLightingResponse, worldDynamic, view?.forward)) {
             let feedback: GPUBuffer | undefined;
@@ -1028,7 +1014,7 @@ export class GiRenderer {
             // an unsupported/budget-limited producer never supplies fake
             // source coverage. The original GI service remains fallback.
             let sceneSurface:GiSceneSurfaceDemandResources|null=null;
-            if(surfaceCache.hasCurrentLightingField&&captureSceneFieldCandidate()){
+            if(Boolean(surfaceCache.hasCurrentLightingField)){
               const bankCount=generation.query.residentBankCount;
               const current=this.sceneSurfaceDemand;
               if(current?.bankCount===bankCount){
@@ -1043,24 +1029,10 @@ export class GiRenderer {
               }
             }
             this.lastSceneSurfaceDemand=sceneSurface?{commandId:command.id,publication:sceneSurface}:null;
-            let worldPass: GPUComputePassEncoder | undefined;
-            if (needWorldSdf) {
-              worldPass = command.beginComputePass({ label: "GI/World" }, 326);
-              worldSdf.compose(
-                command,
-                generation,
-                input.products,
-                refCam,
-                view?.forward,
-                worldPass,
-                hasDynamicInstances,
-                worldSdfComposeOptions
-              );
-            }
             surfaceCache.step(command, generation, {
               query: generation.query,
+              sourceOptics:wq.shadowOpticsBuffer,
               materials,
-              worldSdf,
               referenceCamera: refCam,
               referenceForward: view?.forward,
               sunDirection: input.sunDirection,
@@ -1079,18 +1051,17 @@ export class GiRenderer {
               hasActiveSceneMotion: g3aStep.hasMacroOccluderMotion || lightSync.changed,
               hasZeroLocalLights: (this.lightGrid?.lightCount ?? 0) === 0,
               preferCwbvh8: this.resolveWorldMode(input) !== "sdf",
-              feedback, sourceExact:sourceExactMayBeRequired?sourceExact:undefined,sourceChartObserve:chartObserveOnly?sourceExact:undefined,physicalChartEpoch,deferSourceExact:deferWorldSource,sourcePrimaryEligible:resources.sourceExactTransport?.canBorrowCompactSourceFacts(wq)===true,
+              feedback, sourceExact,sourceCurrentEncoded,deferSourceExact:deferWorldSource,
               sourcePrimaryBudget:()=>{
                 const governor=this.graphics.vram_governor;
                 if(!governor||governor.budgetBytes===null||governor.softWatermarkBytes===null)return null;
                 return {ceiling:Math.min(governor.budgetBytes,governor.softWatermarkBytes),currentBytes:this.graphics.resource_accounting.totalBytes,underPressure:governor.underPressure};
               }
-            }, worldPass);
+            });
           } else {
             // canSkipStaticStep has proved the current source/lighting state
             // remains supported. Re-publish the same field under this command
             // without an update dispatch or additional rays.
-            if(broadSceneProduction)worldSdf.republishSettledTrace(command,generation);
             surfaceCache.publishCurrentLightingField(command,generation.serial,{
               referenceCamera:refCam,sunDirection:input.sunDirection,sunIrradiance:input.sunIrradiance,
               sunEpoch:this.changeSources.sunEpoch,frameIndex:frame.sampleFrameIndex,tanSunAngularRadius:resources.tanSunAngularRadius,
@@ -1099,12 +1070,10 @@ export class GiRenderer {
             });
             if(resources.causticProduct?.hasSingularSource){
               const governor=this.graphics.vram_governor;
-              if(governor&&governor.budgetBytes!==null&&governor.softWatermarkBytes!==null){
-                surfaceCache.publishWorldCausticProduct(command,generation.serial,resources.causticProduct,{
-                  ceiling:Math.min(governor.budgetBytes,governor.softWatermarkBytes),currentBytes:this.graphics.resource_accounting.totalBytes,underPressure:governor.underPressure});
-              }
+              const budget=governor&&governor.budgetBytes!==null&&governor.softWatermarkBytes!==null?{
+                ceiling:Math.min(governor.budgetBytes,governor.softWatermarkBytes),currentBytes:this.graphics.resource_accounting.totalBytes,underPressure:governor.underPressure}:null;
+              surfaceCache.publishWorldCausticProduct(command,generation.serial,resources.causticProduct,budget);
             }
-          }
           }
         } else {
           const hasDynamicInstances =
@@ -1149,7 +1118,6 @@ export class GiRenderer {
       frame.computeReady &&
       this.oracleProbeOverride === null &&
       this.screenProbes !== null &&
-      this.worldSdf !== null &&
       this.surfaceCache !== null &&
       resources.nearest !== undefined
     ) {
@@ -1199,11 +1167,10 @@ export class GiRenderer {
         geometry: resources.geometry,
         visibility: resources.visibility,
         instanceId: resources.instanceId,
-        gbufRt2: resources.gbufRt2,
+        gbufRt0:resources.gbufRt0,gbufRt1:resources.gbufRt1,gbufRt2: resources.gbufRt2,
+        sourceRasterSupport:this.rasterFieldPublication?.commandId===command.id?this.rasterFieldPublication:null,
         gbufFrameIndex: resources.gbufFrameIndex,
         previousReceiverIdentity:resources.previousReceiverIdentity,
-        prevLit: resources.prevLit ?? null,
-        worldSdf: this.worldSdf,
         surfaceCache: this.surfaceCache,
         query: wq.inlineQuery ?? wq.query ?? null,
         lightGrid: this.lightGrid?.resources ?? null,
@@ -1212,9 +1179,10 @@ export class GiRenderer {
         preExposureBuffer: resources.preExposureBuffer,
         prevPreExposureBuffer: resources.prevPreExposureBuffer,
         wind: input.view.globalWind.bindings,
-        sourceExact:sourceExactMayBeRequired?sourceExact:undefined,sourcePrimaryEligible:wq.fullMaterials?.materials.hasSourceHeight===false&&resources.sourceExactTransport?.canBorrowCompactSourceFacts(wq)===true,pendingWorldSource:()=>deferredWorld.task!==null,flushWorldSource:flushDeferredWorld,
-        sourceFog:resources.sourceFog??null,sourceMediumPhysical:resources.sourceEnvironment!==undefined?resources.sourceEnvironment.physical:input.physical,sourceWindDisplacement:wq.windQualification?.activeMaxDisplacement,broadUncertainRisk:this.currentBroadUncertainRisk(command)??undefined,
-        opticalBroadphase:{active:input.runtime.transparentInstanceCount>0||(resources.sourceMediumBounds?.boundary?.candidateCount??0)>0,complete:resources.sourceMediumBounds?.boundary?.complete===true,boxes:resources.sourceMediumBounds?.boundary?.boxes??[]},
+        sourceExact:sourceExactMayBeRequired?sourceExact:undefined,sourceCurrentEncoded,sourcePrimaryGeometryEligible:wq.fullMaterials?.materials.hasSourceHeight===false,pendingWorldSource:()=>deferredWorld.task!==null,flushWorldSource:flushDeferredWorld,
+        sourceFog:resources.sourceFog??null,
+        sourceMediumPhysical:resources.sourceEnvironment!==undefined?resources.sourceEnvironment.physical:input.physical,sourceRisk:this.currentBroadUncertainRisk(command),
+        opticalSourceActive:input.runtime.transparentInstanceCount>0||(resources.sourceMediumBounds?.boundary?.candidateCount??0)>0,
         preferCwbvh8: this.resolveWorldMode(input) !== "sdf",
       });
       flushDeferredWorld();return screenEncoded;
@@ -1227,7 +1195,9 @@ export class GiRenderer {
 
   /** Same-command low-frequency lighting field, not an exact chart or old frame RGB. */
   currentLightingFieldResources(command:GPUCommandContext):GiCurrentLightingFieldResources|null {
-    return this.stopped?null:this.surfaceCache?.currentLightingFieldResources(command)??null;
+    const field=this.stopped?null:this.surfaceCache?.currentLightingFieldResources(command)??null;
+    const raster=this.rasterFieldPublication;
+    return field&&raster?.commandId===command.id&&raster.lease===field.lease?{...field,rasterSupport:raster}:field;
   }
 
   /** Same current scene field and actual already-paid screen feedback
@@ -1235,7 +1205,7 @@ export class GiRenderer {
    * sequentially reusing its winner bank instead of another owner. */
   currentSceneFieldPrimaryDirect(command:GPUCommandContext,lightPublicationRevision:number){
     const field=this.currentLightingFieldResources(command);
-    if(!captureSceneFieldCandidate()||!field||!this.surfaceCache)return null;
+    if((!field)||!this.surfaceCache)return null;
     const grid=this.lightGrid;
     if(grid&&grid.resources.publicationRevision!==lightPublicationRevision)return null;
     const winners=this.screenProbes?.currentSceneFieldWinnerScratch(command);
@@ -1244,13 +1214,9 @@ export class GiRenderer {
   }
 
   /** Independent complete incoming chart: not the optional world-SDF fallback. */
-  currentPhysicalChartResources(command:GPUCommandContext):GiSurfaceCache["lookupResources"]|null {
-    return this.stopped?null:this.surfaceCache?.currentPhysicalChartResources(command)??null;
-  }
 
-  /** Read-only World SDF, Surface Cache, and local light grid handles for GI-coupled consumers (Reflections & Fog). */
+  /** Read-only current source owner / local light grid for all secondary consumers. Independent of optional fog spatial field. */
   get reflectionWorldFallback(): {
-    readonly worldSdf: GiWorldSdf;
     readonly surfaceCache: GiSurfaceCache;
     readonly materials: GiSceneMaterials | null;
     readonly lightGrid: GiLightGrid["resources"] | null;
@@ -1259,8 +1225,6 @@ export class GiRenderer {
   } | null {
     if (
       this.stopped ||
-      this.worldSdf === null ||
-      !this.worldSdf.ready ||
       this.surfaceCache === null ||
       !this.surfaceCache.ready
     ) {
@@ -1269,7 +1233,6 @@ export class GiRenderer {
     const activeMats = this.worldQuery()?.currentSnapshot?.fullMaterials ?? null;
     const materials = activeMats?.materials ?? null;
     return {
-      worldSdf: this.worldSdf,
       surfaceCache: this.surfaceCache,
       materials,
       lightGrid: this.lightGrid?.resources ?? null,
@@ -1324,7 +1287,7 @@ export class GiRenderer {
    * (exact/coverage-error query, ground truth for a precise first-hit comparison) and the
    * World SDF owner's tracing resources (fine/coarse page tables + atlases), once both
    * exist. No production code path reads this getter. */
-  get oracleWorldState(): { readonly generation: GiSceneGeneration; readonly worldSdf: GiWorldSdf;
+  get oracleWorldState(): { readonly generation: GiSceneGeneration; readonly worldSdf: GiWorldSdf|null;
     readonly surfaceCache: GiSurfaceCache | null;
     readonly sceneSurfaceDemand: GiRenderer["lastSceneSurfaceDemand"];
     readonly broadProduction: GiRenderer["broadProductionReceipt"];
@@ -1335,7 +1298,7 @@ export class GiRenderer {
       readonly lastError: string | null; readonly firstSuccessFrame: number | null } } | null {
     const wq = this.worldQuery();
     const generation = wq?.generation ?? null;
-    if (generation === null || this.worldSdf === null) return null;
+    if(generation===null)return null;
     return {
       generation,
       worldSdf: this.worldSdf,
@@ -1356,19 +1319,13 @@ export class GiRenderer {
     return Object.freeze({
       profile: this.settings.profile,
       worldReady:
-        this.worldSdf !== null &&
-        this.worldSdf.ready &&
         this.surfaceCache !== null &&
         this.surfaceCache.ready &&
         wqSnap !== null &&
         wqSnap.ready &&
         wqSnap.fullMaterials !== null &&
-        generation !== null &&
-        !this.worldSdf.currentInstanceOverflow,
-      capacityFailure:
-        this.worldSdf !== null && this.worldSdf.currentInstanceOverflow
-          ? "instance-limit-overflow"
-          : null,
+        generation !== null,
+      capacityFailure:null,
       views: this.views.size,
       screens: this.screenProbes?.viewCount ?? 0,
       worldBytes:
@@ -1421,12 +1378,12 @@ export class GiRenderer {
     for (const view of [...this.views.keys()]) this.retireView(view);
     const worldSdf = this.worldSdf,
       surfaceCache = this.surfaceCache,
-      sceneSurfaceDemand=this.sceneSurfaceDemand,
+      sceneSurfaceDemand=this.sceneSurfaceDemand,rasterFieldOwner=this.rasterFieldOwner,
       screenProbes = this.screenProbes,
       lightGrid = this.lightGrid;
     this.worldSdf = null;
     this.surfaceCache = null;
-    this.sceneSurfaceDemand=null;this.broadRiskPublication=null;this.allSceneBoundsPublication=null;
+    this.sceneSurfaceDemand=null;this.rasterFieldOwner=null;this.rasterFieldPublication=null;this.broadRiskPublication=null;
     this.screenProbes = null;
     this.lightGrid = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
@@ -1441,6 +1398,7 @@ export class GiRenderer {
       await worldSdf?.retire();
       await surfaceCache?.retire();
       await sceneSurfaceDemand?.retire();
+      await rasterFieldOwner?.retire();
       lightGrid?.destroy();
       this.neutralSh0.destroy();
       this.neutralSh1.destroy();

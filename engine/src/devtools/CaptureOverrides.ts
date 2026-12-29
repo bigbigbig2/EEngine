@@ -99,15 +99,10 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.transport-coverage-fanout",
   "revert.transport-secondary-fanout",
   "revert.transport-owner-first",
-  "candidate.transport-optical-reconnect",
-  "candidate.transport-current-glass-pilots",
   "transport.enable-static-optical-history",
-  "revert.transport-chart-reconstruction",
-  "revert.transport-lumen-field",
   // Retained compatibility override ID; production uses the unified scene lighting field by default.
   "candidate.transport-brick-field",
   "revert.sun-smrt-primary",
-  "candidate.transport-physical-chart",
   "revert.transport-material-attribute-demand",
   "revert.transport-screen-candidate",
   "revert.transport-adaptive-stratum",
@@ -126,7 +121,6 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "revert.m3-gi-roofline-split",
   // M4 hybrid specular reflections & full-roughness C1 continuity (adaptive full-rate, 64-bin compact, HitLight/ShadeWorld, multi-level A-Trous + clearcoat base)
   "revert.m4-full-rate-res",
-  "revert.m4-roughness-c1",
   "revert.m4-64bin-compact",
   "revert.r4-hit-visibility-reuse",
   "revert.r4-secondary-batch-plan",
@@ -167,9 +161,6 @@ export const CAPTURE_OVERRIDE_IDS = Object.freeze([
   "transport.disable-provisional-gi-gap",
   "revert.transport-caustic-demand-truncate",
   "transport.disable-caustic-demand-culling",
-  "candidate.transport-secondary-broad-sdf",
-  "candidate.transport-screen-broad-sdf",
-  "candidate.transport-refl-coarse-sdf"
 ] as const);
 
 export type CaptureOverrideId = (typeof CAPTURE_OVERRIDE_IDS)[number];
@@ -182,13 +173,6 @@ let revision = 0;
 /** Owner read: true only while the diagnostic capture has armed this switch. */
 export function captureAmortizationOff(id: CaptureOverrideId): boolean {
   return armed && off.has(id);
-}
-
-/** Whole-product scene lighting field selector. Enabled by default in
- * production rendering; arming `revert.transport-lumen-field` selects the
- * independent reference path for A/B verification. */
-export function captureSceneFieldCandidate(): boolean {
-  return !captureAmortizationOff("revert.transport-lumen-field");
 }
 
 /** Arms exactly the given set (replaces any previous set). Unknown ids are rejected, not ignored. */

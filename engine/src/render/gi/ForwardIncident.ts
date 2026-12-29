@@ -73,7 +73,7 @@ function prepareDirectPipelines(device:GPUDevice):Compiled<DirectPipelines>{
    directSets.set(device,task);
  }return task;
 }
-function forwardShadeLayout(device:GPUDevice,physical:boolean,cache:boolean,sourceGrid:boolean,phase:"plain"|"primary"|"secondary"):GPUPipelineLayout{
+function forwardShadeLayout(device:GPUDevice,physical:boolean,sourceGrid:boolean,phase:"plain"|"primary"|"secondary"):GPUPipelineLayout{
  const visibility=GPUShaderStage.COMPUTE;
  const uniform=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"uniform"}});
  const storage=(binding:number,readOnly=false):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:readOnly?"read-only-storage":"storage"}});
@@ -82,15 +82,15 @@ function forwardShadeLayout(device:GPUDevice,physical:boolean,cache:boolean,sour
    {binding:5,visibility,storageTexture:{access:"write-only",format:"rgba32float",viewDimension:"2d"}}];
  if(phase!=="plain")g0.push(storage(6),storage(7,true));
  if(phase==="secondary")g0.push(uniform(8),storage(9,true));
- const g1:GPUBindGroupLayoutEntry[]=cache?[storage(0),storage(1),storage(2),storage(3),storage(4),storage(5),uniform(6),storage(7)]:[];
+ const g1:GPUBindGroupLayoutEntry[]=[];
  const g2:GPUBindGroupLayoutEntry[]=physical?[sampled(2),uniform(3),sampled(4),sampled(5),{binding:7,visibility,sampler:{type:"filtering"}}]:[sampled(2)];
  const layout=device.createPipelineLayout({bindGroupLayouts:[g0,g1,g2,...(sourceGrid?[[uniform(0),storage(1,true),storage(2,true)]]:[])].map(entries=>device.createBindGroupLayout({entries}))});
  return layout;
 }
-function prepareShade(device:GPUDevice,physical:boolean,cache:boolean,sourceGrid:boolean,phase:"plain"|"primary"|"secondary"="plain"):Compiled<GPUComputePipeline>{
+function prepareShade(device:GPUDevice,physical:boolean,sourceGrid:boolean,phase:"plain"|"primary"|"secondary"="plain"):Compiled<GPUComputePipeline>{
  let map=shadeSets.get(device);if(!map){map=new Map();shadeSets.set(device,map);}
- const key=physical+"/"+cache+"/"+sourceGrid+"/"+phase;
- let entry=map.get(key);if(!entry){entry=compile(pipeline(device,"Forward incident actual lobe response "+key,giForwardShadeWgsl(physical,cache,sourceGrid,phase),forwardShadeLayout(device,physical,cache,sourceGrid,phase)));map.set(key,entry);}
+ const key=physical+"/"+sourceGrid+"/"+phase;
+ let entry=map.get(key);if(!entry){entry=compile(pipeline(device,"Forward incident actual lobe response "+key,giForwardShadeWgsl(physical,sourceGrid,phase),forwardShadeLayout(device,physical,sourceGrid,phase)));map.set(key,entry);}
  return entry;
 }
 function linearSize(device:GPUDevice,n:number):[number,number]{
@@ -512,14 +512,14 @@ export class ForwardIncident {
    const actualSourceDemand=lightGrid!==null&&(lightGrid.lightCount??0)>0||(input.sourceEnvironment?.directEnvironment??(gi.input.physical!==null));
    const localScratch=actualSourceDemand&&directQuery?this.transport.prepareLocal(directQuery,scratch.capacity,materials.secondaryDielectric):null;
    const batch=Math.min(state.layout.batch,materialSpan,scratch.capacity,localScratch?.capacity??Infinity);
-   const physical=gi.input.physical,fallback=gi.owner.reflectionWorldFallback,cache=fallback?.surfaceCache.lookupResources??null;
+   const physical=gi.input.physical;
    const useExact=materials.secondaryExact;
    const medium=input.mediumEnabled===true||input.fog?.enabled===true;
-   const plain=useExact?null:prepareShade(device,physical!==null,cache!==null,lightGrid!==null).ready;
+   const plain=useExact?null:prepareShade(device,physical!==null,lightGrid!==null).ready;
    if(!useExact&&(!plain||medium)){
      return recordForwardReceipt(true, false, SECONDARY_TASK_STATE.WAIT_DEPENDENCY, SECONDARY_SAMPLE_QUALIFICATION.PARTIAL, "actual current secondary material/medium profile pending");
    }
-   const sourceCount=lightGrid?.lightCount??fallback?.lightCount??(input.lights.source?.elements.length??0);
+   const sourceCount=lightGrid?.lightCount??gi.owner.reflectionWorldFallback?.lightCount??(input.lights.source?.elements.length??0);
    const baseFlags=Number(input.lights.hasPublishedAuthoredRectSources)|(Number(sourceCount>0)<<1)|(Number(physical!==null)<<4)|(Number(frame.visibilityEnabled)<<5);
    const prepare=device.createBindGroup({layout:p.prepare.getBindGroupLayout(0),entries:[
      {binding:0,resource:{buffer:state.arena}},{binding:1,resource:{buffer:state.args}},{binding:2,resource:{buffer:state.wave}}
@@ -531,12 +531,11 @@ export class ForwardIncident {
    const sky=physical?.ibl?.hasDynamicSkyContent?physical.ibl.views.skyCloudField:(physical?pending.black.createView():gi.input.authoredEnvironment??pending.black.createView());
    const envEntries:GPUBindGroupEntry[]=physical?[{binding:2,resource:sky},{binding:3,resource:{buffer:physical.parameters}},
      {binding:4,resource:physical.luts.views.transmittance},{binding:5,resource:physical.atmosphereView?.skyView??physical.luts.views.worldSkyView},{binding:7,resource:physical.luts.sampler}]:[{binding:2,resource:sky}];
-   const cacheEntries:GPUBindGroupEntry[]=cache?[cache.keys,cache.life,cache.geometry,cache.material,cache.indirect,cache.sun,cache.worldUniform,cache.local].map((buffer,binding)=>({binding,resource:{buffer}})):[];
    const sourceEntries:GPUBindGroupEntry[]=lightGrid?[{binding:0,resource:{buffer:lightGrid.uniform}},{binding:1,resource:{buffer:lightGrid.records}},{binding:2,resource:{buffer:lightGrid.gridData}}]:[];
    const plainGroups=plain?{material:device.createBindGroup({layout:plain.getBindGroupLayout(0),entries:[
      {binding:0,resource:{buffer:state.arena}},{binding:1,resource:{buffer:scratch.rays[0]}},{binding:2,resource:{buffer:scratch.hits}},
      {binding:3,resource:{buffer:scratch.legacy}},{binding:4,resource:{buffer:state.wave}},{binding:5,resource:state.resultsTexture.createView()}]}),
-     cache:device.createBindGroup({layout:plain.getBindGroupLayout(1),entries:cacheEntries}),
+     cache:device.createBindGroup({layout:plain.getBindGroupLayout(1),entries:[]}),
      env:device.createBindGroup({layout:plain.getBindGroupLayout(2),entries:envEntries}),
      source:lightGrid?device.createBindGroup({layout:plain.getBindGroupLayout(3),entries:sourceEntries}):null}:null;
    const needsFeedback=materials.virtual||(useExact&&materials.secondaryVirtual);
@@ -559,7 +558,7 @@ export class ForwardIncident {
      if(compact){
        if(!useExact){blockedReason="compact forward product requires exact source";finalState=SECONDARY_TASK_STATE.WAIT_DEPENDENCY;break;}
        scratch.exact.traceCompact(command,query,scratch.rays[0],scratch.hits,count,state.args,16);
-       if(!materials.encodeCompactExact(command,query,scratch.rays[0],scratch.hits,scratch.exactMaterials,scratch.extensionCounter,count,state.args,0,feedback,undefined,this.transport.prepareMaterialPackets(command,query,materials,count,state.args))){blockedReason="current compact forward material unavailable";finalState=SECONDARY_TASK_STATE.WAIT_DEPENDENCY;break;}
+       // The shared owner consumes these actual canonical primary facts.
      }else{
      scratch.exact.trace(command,query,materials,scratch.rays[0],scratch.hits,count,undefined,"Forward actual initial world query",state.args,0,16,height,feedback,actualClear,{buffer:state.args,offset:32});
      if(!actualClear)command.clearBuffer(scratch.legacy,0,count*GI_SCENE_MATERIAL_BYTES);else{const clear=command.beginComputePass({label:"Forward actual material lane clear"},326);clear.setPipeline(p.clearMaterial);
@@ -567,9 +566,9 @@ export class ForwardIncident {
      materials.encode(command,scratch.hits,scratch.legacy,false,feedback,count,undefined,state.args,0,326,"Forward actual initial hit",undefined,0,0,state.args,32,height,useExact?scratch.exactMaterials:undefined);
      }
      if(useExact){
-       const solved=this.transport.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,
+       const solved=this.transport.encode(command,{primaryRays:scratch.rays[0],primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryMaterialDeferred:compact,
          primaryLegacyStatus:{buffer:scratch.legacy,offset:0,size:compact?GI_SCENE_MATERIAL_BYTES:count*GI_SCENE_MATERIAL_BYTES},primaryOrigins:scratch.primaryOrigins,primaryArgs:state.args,count,query,materials,worldQuery:world,lights:input.lights,lightGrid,...(input.sourceEnvironment??{physical,authoredEnvironment:gi.input.authoredEnvironment}),
-         cache,visibilityEnabled:frame.visibilityEnabled,feedback,frameIndex:frame.frameIndex,referenceCamera:input.referenceCamera,fog:input.fog,mediumEnabled:input.mediumEnabled,
+         lightingField:gi.owner.currentLightingFieldResources(command),visibilityEnabled:frame.visibilityEnabled,feedback,frameIndex:frame.frameIndex,referenceCamera:input.referenceCamera,fog:input.fog,mediumEnabled:input.mediumEnabled,
          applyPrimaryMedium:true,mediumBounds:input.mediumBounds,gateActualCountClear:actualClear,diagnosticFirst:input.diagnosticSecondary},scratch);
        state.paths=solved.paths;
        if (solved.encoded && solved.reason === null) {

@@ -7,7 +7,6 @@ import {
   GI_SURFACE_CACHE_CAPACITY,
   GI_SURFACE_CACHE_COUNTER_WORDS,
   GI_SURFACE_CACHE_D0,
-  GI_SURFACE_CACHE_FEEDBACK_BIT,
   GI_SURFACE_CACHE_KEY_CLAIMING,
   GI_SURFACE_CACHE_KEY_EMPTY,
   GI_SURFACE_CACHE_KEY_TOMBSTONE,
@@ -261,24 +260,18 @@ test("C1 WGSL contract: lookup & owner shaders enforce Plane-1 identity match, C
     "publish complete identity only at the existing next decay owner boundary");
 });
 
-test("C2 SHaRC 2.0 contract: 8,192-word active bitset, in-place compactQueues indirect args, 9-coeff SH-L2 Clamped-Cosine feedback, and non-renormalized UNKNOWN rays", () => {
+test("C2 current world source contract: 8,192-word active bitset, in-place compactQueues, source-only feedback and non-renormalized UNKNOWN rays", () => {
   assert.equal(GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS, GI_SURFACE_CACHE_CAPACITY / 32);
   assert.equal(GI_SURFACE_CACHE_COUNTER_WORDS, 32);
-  assert.equal(GI_SURFACE_CACHE_FEEDBACK_BIT, 1 << 24);
 
-  const ownerWgsl = giSurfaceCacheOwnerWgsl(true);
+  const ownerWgsl = giSurfaceCacheOwnerWgsl(true,false,true);
   assert.match(ownerWgsl, /countTrailingZeros\(mask\)/);
   assert.match(ownerWgsl, /fn gi_surface_cache_compact_queues/);
   assert.match(ownerWgsl, /if validRays == kRays/);
   assert.match(ownerWgsl, /bounceRadiance = bounceSum \* \(1\.0 \/ f32\(validRays\)\);/);
   assert.match(ownerWgsl, /let kValid = clamp\(validRays, 1\.0, kTotal\);/);
 
-  const octFeedbackWgsl = giScreenProbeOctSpatialShWgsl(8, true);
-  assert.match(octFeedbackWgsl, /gi_surface_cache_apply_sh2_feedback/);
-  assert.match(octFeedbackWgsl, /fbShR/);
-  assert.match(octFeedbackWgsl, /0\.9375/);
-  assert.match(octFeedbackWgsl, /0\.078125/);
-  assert.match(octFeedbackWgsl, /0\.234375/);
+  assert.doesNotMatch(giScreenProbeOctSpatialShWgsl(8), /gi_surface_cache_apply_sh2_feedback|fbShR/);
 });
 
 test("R1.04 SHaRC call-tree compression: single dispatch site in split_shade, world_shade, and update_trace", () => {
@@ -298,16 +291,14 @@ test("R1.04 SHaRC call-tree compression: single dispatch site in split_shade, wo
   const worldShadeEntry = worldShadeSrc.slice(worldShadeSrc.indexOf("fn gi_screen_probe_world_shade_cwbvh8("));
   assert.equal(countMatches(worldShadeEntry, /gi_world_radiance_probe_bilinear_only\(/g), 1);
 
-  // 3. gi_surface_cache_update_trace: single shared SHaRC lookup + single gi_world_trace_occluded call site
-  const ownerSrc = giSurfaceCacheOwnerWgsl(true, true);
-  const utStart = ownerSrc.indexOf("fn gi_surface_cache_update_trace(");
-  const utEnd = ownerSrc.indexOf("fn gi_surface_cache_diffuse_coplanar_indirect(", utStart);
-  assert.ok(utStart > 0 && utEnd > utStart);
-  const utBody = ownerSrc.slice(utStart, utEnd);
-  assert.equal(countMatches(utBody, /gi_world_radiance_core\(/g), 1);
-  assert.equal(countMatches(utBody, /gi_world_radiance_bilinear_only\(/g), 1);
-  assert.equal(countMatches(utBody, /gi_world_trace_occluded\(/g), 1);
-  assert.equal(countMatches(utBody, /gi_world_radiance_bilinear_lookup\(|gi_world_radiance_bounce\(|gi_world_radiance_ex\(|gi_world_radiance_lookup\(/g), 0);
+  // Current world owner has a physical source dependency, not repeated legacy irradiance lookups.
+ const ownerSrc=giSurfaceCacheOwnerWgsl(true,false,true);
+ const utStart=ownerSrc.indexOf("fn gi_surface_cache_update_trace("),utEnd=ownerSrc.indexOf("fn gi_surface_cache_apply(",utStart);
+ assert.ok(utStart>0&&utEnd>utStart);
+ const utBody=ownerSrc.slice(utStart,utEnd);
+ assert.match(utBody,/gi_current_lighting_field_spatial_bootstrap/);
+ assert.match(utBody,/source.dependency/);
+ assert.doesNotMatch(utBody,/gi_world_radiance_core\(|gi_world_radiance_bilinear_only\(|gi_world_radiance_lookup\(/);
 });
 
 // Independent queue reference: original physical admissions stay first; only

@@ -2,7 +2,7 @@ import {
   SECONDARY_SAMPLE_QUALIFICATION,
   secondaryDirectEnvironmentDemand,
   type SecondaryEnvironmentSource,
-  type SecondaryTransportInput,type SecondaryVisibleLightingInput
+  type SecondaryTransportInput
 } from "../gi/SecondaryTransport.js";
 import { REFL_WORLD_WORK_COUNT_OFFSET } from "../reflections/SssrAbi.js";
 import {
@@ -12,7 +12,7 @@ import {
   readQualifiedCounterSlices
 } from "./StartupGeometryQualification.js";
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
-import { captureAmortizationOff, captureSceneFieldCandidate } from "../../devtools/CaptureOverrides.js";
+import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { abortCaptureTaps, commitCaptureTaps, recordCaptureTap } from "../../devtools/CaptureTaps.js";
 import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
@@ -1777,9 +1777,9 @@ function compileSceneGraph(
   }
 
   const hasRefractiveCaustics = frameHasRefractiveCaustics(request);
-  const sceneLightingField = request.sceneLightingField ?? captureSceneFieldCandidate();
+  const sceneLightingField = request.sceneLightingField ?? true;
   const currentSceneLightingFromGraph = (graphEnabled: boolean): boolean =>
-    graphEnabled && captureSceneFieldCandidate();
+    Boolean(graphEnabled);
   let causticWorldReady: ResourceId | undefined;
   if (
     sceneLightingField &&
@@ -1790,9 +1790,7 @@ function compileSceneGraph(
   ) {
     const source = graph.withStage("surface", "Caustic world photon source", () =>
       graph.add("Caustics/current world photon source", nativeFrame, (data, resources, context) => {
-        if (!captureSceneFieldCandidate()) {
-          return;
-        }
+
         const f = data.bindings;
         const command = context.encoder as GPUCommandContext;
       const wq=f.worldQuery,query=resolveInlineQuery(f),owner=f.refractiveCausticsOwner;
@@ -1840,19 +1838,13 @@ function compileSceneGraph(
           camera: frame.view.gpu_camera_state.buffer,
           geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
           instanceId: texture(identity),
+          gbufRt0:usesDeferred?owners.surface.preparedDeferredMrt?.rt0:undefined,gbufRt1:usesDeferred?owners.surface.preparedDeferredMrt?.rt1:undefined,
           gbufRt2: usesDeferred ? owners.surface.preparedDeferredRt2 : undefined,
           gbufFrameIndex: frame.frameIndex,
           previousReceiverIdentity:previousIdentity!==undefined&&frame.temporalSeed.frame.previousValid?{
             texture:texture(previousIdentity),revisions:resources.get(instanceRevs) as GPUBuffer,
             currBase:frame.temporalSeed.frame.currRevBase,prevBase:frame.temporalSeed.frame.prevRevBase
           }:undefined,
-          prevLit:
-            frame.prevLit?.snapshot(
-              frame.frameIndex,
-              frame.gi!.resetHistory,
-              request.internalWidth,
-              request.internalHeight
-            ) ?? null,
           // M1: same sun VSM inputs as the froxel fog (atlas raster + sampling publication ran in the vsm stage).
           sunVsm:
             vsmAtlasDepth !== null && vsmSamplingConstants !== null && finalLighting !== undefined && frame.finalPixelLighting
@@ -1877,8 +1869,8 @@ function compileSceneGraph(
                   stateKey: frame.precipitationOcclusion.surfaceStateKey
                 }
               : null,
-          tanSunAngularRadius:sceneSunTanAngularRadius(frame),sourceExactTransport:frame.secondaryTransport,sourceChartRequested:reflectionsActive,sourceVisibilityEnabled:frame.forwardVisibilityEnabled,sourceFog:frame.fog??null,causticProduct:frame.refractiveCausticsOwner?.currentWorldPhotonProduct(context.encoder as GPUCommandContext)??null,sourceMediumBounds:frame.secondaryMediumBounds,sourceEnvironment:secondaryEnvironmentFor(frame,request.environmentSource),
-          needWorldSdf: Boolean(request.fog && request.physicalEnvironment && frame.fog?.enabled)
+          tanSunAngularRadius:sceneSunTanAngularRadius(frame),sourceExactTransport:frame.secondaryTransport,sourceVisibilityEnabled:frame.forwardVisibilityEnabled,sourceFog:frame.fog??null,causticProduct:frame.refractiveCausticsOwner?.currentWorldPhotonProduct(context.encoder as GPUCommandContext)??null,sourceMediumBounds:frame.secondaryMediumBounds,sourceEnvironment:secondaryEnvironmentFor(frame,request.environmentSource),
+          needWorldSdf: Boolean(request.fog && request.physicalEnvironment && frame.fog?.enabled&&frame.fog.froxelEnabled)
         });
         const receipt = frame.startupOpticalReceipt;
         if (receipt) {
@@ -2052,12 +2044,13 @@ function compileSceneGraph(
         const shvView = f.sharedShadowVolumeOwner?.currentView ?? null;
         const shvParams = f.sharedShadowVolumeOwner?.paramsBuffer ?? null;
         const giWf = f.gi?.owner.reflectionWorldFallback ?? null;
+        const fogSpatial=f.fog.froxelEnabled?f.gi?.owner.currentFogSpatialField(command)??null:null;
         const giCoupling =
-          giWf !== null && f.environment.ibl !== null
+          fogSpatial!==null&&giWf !== null && f.environment.ibl !== null
             ? {
-                coarseTable: giWf.worldSdf.tracingResources.coarseTable,
-                coarseAtlasView: giWf.worldSdf.tracingResources.coarseAtlasView,
-                window: giWf.worldSdf.tracingResources.window,
+                coarseTable: fogSpatial.tracingResources.coarseTable,
+                coarseAtlasView: fogSpatial.tracingResources.coarseAtlasView,
+                window: fogSpatial.tracingResources.window,
                 sharcKeys: giWf.surfaceCache.lookupResources.keys,
                 sharcLife: giWf.surfaceCache.lookupResources.life,
                 sharcGeometry: giWf.surfaceCache.lookupResources.geometry,
@@ -2328,7 +2321,7 @@ function compileSceneGraph(
           wpoActive: Boolean(frame.vsmWpo?.enabled),
           wpoDisableDistanceM: frame.vsmWpo?.disableDistance ?? 0,
           shadowQuery: resolveInlineQuery(frame),
-          broadUncertainRisk:captureSceneFieldCandidate()?frame.worldQuery?.owner.prepareCurrentRisk(command)??null:null,
+          broadUncertainRisk:(frame.worldQuery?.owner.prepareCurrentRisk(command)??null),
           transparentCasterBounds: frame.transparentCasterBounds ?? null,
           viewProjectionMatrix: frame.view.gpu_camera_state.viewProjectionMatrix,
           unjitteredViewProjMatrix: frame.unjitteredViewProj ?? frame.view.gpu_camera_state.viewProjectionMatrix,
@@ -2482,19 +2475,19 @@ function compileSceneGraph(
                 }
         };
   };
-  let visibleIncidentToken:ResourceId|undefined;
+  let currentDirectToken:ResourceId|undefined;
   if(separateSceneDirect){
-    visibleIncidentToken=graph.import_resource("NativeSurface/current scene direct injection", {kind:"imported"},
+    currentDirectToken=graph.import_resource("NativeSurface/current scene direct injection", {kind:"imported"},
       bind("native-scene-direct-injection-owner",()=>owners.surface));
     const incidentNode=graph.withStage("surface","NativeSceneDirectInjection",()=>
       graph.add("NativeSurface/current direct source insertion",nativeFrame,(data,resources,context)=>{
-        if(!captureSceneFieldCandidate())return;
+
         const command=context.encoder as GPUCommandContext;
         owners.surface.encodeDeferredIncident(command.gpu_encoder,deferredResolveInput(data.bindings,resources,command,undefined,true));
       })
     );
     declareDeferredLightingReads(incidentNode,true);
-    incidentNode.read(visibleIncidentToken);visibleIncidentToken=incidentNode.write(visibleIncidentToken);
+    incidentNode.read(currentDirectToken);currentDirectToken=incidentNode.write(currentDirectToken);
   }
 
   // Wave 3 Unified Single-Lobe Half-Res Hybrid Reflections (`Refl/Trace` + `Refl/Denoise`, 2 Pass Scopes):
@@ -2525,15 +2518,11 @@ function compileSceneGraph(
                   mode: sssrDiagnosticMode(request.debugView)!,
                   buffer: resources.get(reflectionDiagnostic) as GPUBuffer
                 };
-          const prevLitSnap = frame.prevLit!.snapshot(
-            frame.frameIndex,
-            frame.reflectionReset,
-            frame.view.width,
-            frame.view.height
-          );
           if (
             !owner.prepare({
               allowCoat: request.reflectionProfile === "base-coat",
+              // One production optical owner, even while current world publication is cold.
+              sharedTransport:true,
               secondaryExact:true,
               secondaryReceiverBound:capacity=>boundSecondaryReceivers(frame.runtime,
                 frame.job.prepared.execution.graphics.gpu_scene_if_created,
@@ -2553,7 +2542,6 @@ function compileSceneGraph(
               depth: texture(result.frame.depth),
               previousDepth: frame.previousDepth?.gpu_texture,
               nearestDepth: texture(builtHzb!),
-              prevLit: prevLitSnap,
               atmosphere:request.environmentSource==="physical"||frame.fog?.enabled===true?frame.environment:null,
               environmentSpecular:
                 frame.environment?.ibl?.views.specular ??
@@ -2583,30 +2571,13 @@ function compileSceneGraph(
                       lights: frame.view.environment.lights,
                       currentAuthoredOpticalContent:
                         frame.runtime.nativeMaterials?.currentAuthoredOpticalContent === true,
-                      allowPhysicalChart:
-                        captureAmortizationOff("candidate.transport-physical-chart") &&
-                        (frame.startupOpticalQualificationRequired !== true ||
-                          frame.startupOrdinaryOpticalDomains?.reflection === true),
-                      physicalChartCache:
-                        frame.gi?.owner.currentPhysicalChartResources(
-                          context.encoder as GPUCommandContext
-                        ) ?? null,
                       lightingField: currentSceneLightingFromGraph(sceneLightingField)
                         ? (frame.gi?.owner.currentLightingFieldResources(
                             context.encoder as GPUCommandContext
                           ) ?? null)
                         : null,
-                      visibleLighting: null,
-                      broadWorld:
-                        frame.gi?.owner.currentBroadTraceWorld(
-                          context.encoder as GPUCommandContext
-                        ) ?? null,
                       broadUncertainRisk:
                         frame.gi?.owner.currentBroadUncertainRisk(
-                          context.encoder as GPUCommandContext
-                        ) ?? undefined,
-                      allSceneBounds:
-                        frame.gi?.owner.currentAllSceneBounds(
                           context.encoder as GPUCommandContext
                         ) ?? undefined,
                       lightGrid: frame.gi?.owner.currentLocalLightGrid ?? null,
@@ -2838,7 +2809,7 @@ function compileSceneGraph(
         reflectionPass.read(giRes);
       }
     }
-    if(visibleIncidentToken!==undefined)reflectionPass.read(visibleIncidentToken);
+    if(currentDirectToken!==undefined)reflectionPass.read(currentDirectToken);
     reflectionPass.read(reflectionState);
     reflectionState = reflectionPass.write(reflectionState);
     const reflRate = screenSpaceReflectionRate(request.reflectionResolution ?? "low-rate");
@@ -2972,7 +2943,7 @@ function compileSceneGraph(
       })
     );
     declareDeferredLightingReads(resolveNode,!separateSceneDirect);
-    if(visibleIncidentToken!==undefined)resolveNode.read(visibleIncidentToken);
+    if(currentDirectToken!==undefined)resolveNode.read(currentDirectToken);
     if (reflectionState >= 0) {
       resolveNode.read(reflectionState);
     }
@@ -3307,53 +3278,6 @@ function compileSceneGraph(
           )
         )
       : null;
-  if ((request.globalIllumination !== undefined || reflectionsActive) && !request.bootstrapShading) {
-    const hdrOverwrittenByDebug = nativeSurfaceDebugMode(request.debugView) !== 0;
-    const captureLighting = !hdrOverwrittenByDebug;
-    const prevLitStage = request.globalIllumination !== undefined ? "global-illumination" : "sssr";
-    const prevLitLabel =
-      request.globalIllumination !== undefined
-        ? "GI/capture previous lit color"
-        : "SSSR/capture previous lit color";
-    const prevLitScopeName =
-      request.globalIllumination !== undefined ? "GI/captureLit" : "SSSR/captureLit";
-    const giCap = graph.withStage(prevLitStage, prevLitScopeName, () =>
-      graph.add(prevLitLabel, nativeFrame, (data, resources, context) => {
-        const frame = data.bindings;
-        const texture = (id: ResourceId): GPUTexture => {
-          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
-          return value.gpu_texture ?? value;
-        };
-        // A lighting diagnostic (diffuse-only, direct-only, ...) replaces the lit HDR with one term. Feeding that
-        // back as the previous lit colour would make SSSR and GI screen hits reflect / bounce the isolated term,
-        // so a term would no longer be what it contributes to the full frame (2026-12-10 component ledger:
-        // SSSR -20..-40 % in diagnostic modes). Hold the last full-lighting capture instead.
-        const lightingDiagnostic =
-          (frame.view.environment.scene.physical_environment.lightingDiagnostic ?? "all") !== "all";
-        const source = captureLighting && !lightingDiagnostic
-          ? {
-              litColor: texture(nativeHdr),
-              depth: texture(sceneDepth),
-              instanceId: texture(identity),
-              preExposure: resources.get(gpuPreviousExposure) as GPUBuffer
-            }
-          : null;
-        frame.prevLit?.encodeCapture(context.encoder as GPUCommandContext, {
-          viewFrameIndex: frame.frameIndex,
-          viewProjection: frame.view.camera.viewProjectionMatrix,
-          source,
-          hold: hdrOverwrittenByDebug || lightingDiagnostic
-        });
-      })
-    );
-    giCap.read(nativeHdr);
-    if (captureLighting) {
-      giCap.read(sceneDepth);
-      giCap.read(identity);
-      giCap.read(gpuPreviousExposure);
-    }
-    giCap.make_side_effect();
-  }
   const hasOit = frameHasOit(request);
   const hasSeparateTranslucency = frameHasSeparateTranslucency(request);
   const hasRefractiveTransmission = frameHasRefractiveTransmission(request);
@@ -3435,49 +3359,15 @@ function compileSceneGraph(
             : ([0, 0, 0] as const);
           const coverageMaterials = resolveCoverageMaterials(f);
           const hasMaskedMaterials = f.runtime.nativeMaterials?.hasMask === true;
-          const causticResult=captureSceneFieldCandidate()?
-            causticsOwner.resolveCurrentPhotonProducts(command,{width:request.internalWidth,height:request.internalHeight,
+          const causticResult=(causticsOwner.resolveCurrentPhotonProducts(command,{width:request.internalWidth,height:request.internalHeight,
               deferredRt0:rt0,deferredRt2:rt2,sceneDepth:texture(sceneDepth),hdrIn,hdrOut,
               receiver:rt1&&f.worldQuery?.query&&f.worldQuery.epochsConsistent&&f.worldQuery.command===command?
-                {rt1,winner:texture(result.frame.visibilityKey),instances:resources.get(instances) as GPUBuffer,ordinals:f.worldQuery.query.physicalOrdinalBuffer,closurePool}:undefined}):
-            causticsOwner.encodeDetailed({
-            command,
-            width: request.internalWidth,
-            height: request.internalHeight,
-            viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
-            inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
-            cameraPosition: [
-              f.camera.worldMatrix[12]!,
-              f.camera.worldMatrix[13]!,
-              f.camera.worldMatrix[14]!
-            ],
-            sunDirectionToLight: sunDir,
-            sunIrradiance: sunIrr,
-            sunActive,
-            punctualLights,rectLights,
-            preExposure: f.preExposure.multiplier,
-            casterBounds: bounds,
-            casters,
-            deferredRt0: rt0,
-            deferredRt2: rt2,
-            sceneDepth: texture(sceneDepth),
-            hdrIn,
-            hdrOut,
-            shadowQuery,
-            coverageMaterials,
-            hasMaskedMaterials,
-            revertSingleUnionGrid: captureAmortizationOff("revert.m5-caustics"),
-            disableDemandCulling: disableCausticDemandCulling,
-            preCulledCasterCount: preCulledCasters,
-            preCulledEmitterCount: preCulledEmitters
-          });
+                {rt1,winner:texture(result.frame.visibilityKey),instances:resources.get(instances) as GPUBuffer,ordinals:f.worldQuery.query.physicalOrdinalBuffer,closurePool}:undefined}));
           encoded=causticResult?.encoded===true;
           if(causticResult===null){causticsQualification="pending";causticsReason="current photon source not published";}
           else{
           const prospectiveExact =
-            !captureSceneFieldCandidate() && causticResult.encoded &&
-            causticResult.outcome === "encoded" &&
-            Boolean(f.startupOpticalReceipt?.wants("caustics"));
+            false;
           causticsQualification = prospectiveExact ? "exact-complete" : causticResult.qualification;
           causticsValid =
             causticsQualification === "exact-complete" ||
@@ -3953,9 +3843,9 @@ function compileSceneGraph(
     let glassDepthId = -1;
     let glassOpticalClosureId = -1;
     // FrameProgram structuralKey separates production sceneLightingField from
-    // revert.transport-lumen-field so the reference graph allocates zero
+    // ordinary source publication follows the real requested scene field and allocates zero
     // optical closure attachment VRAM and pins no unused resources.
-    const currentSceneLighting = () => sceneLightingField && captureSceneFieldCandidate();
+    const currentSceneLighting = () => Boolean(sceneLightingField);
     const currentRasterClosureReady = (f: SceneFrameBindings) =>
       currentSceneLighting() &&
       Boolean(f.runtime.nativeMaterials?.publication.rasterOpticalSourceBuffer) &&
@@ -4142,9 +4032,6 @@ function compileSceneGraph(
                     lights: f.view.environment.lights,
                     lightGrid: f.gi?.owner.currentLocalLightGrid ?? null,
                     ...secondaryEnvironmentFor(f, request.environmentSource),
-                    cache: sharcLookup,
-                    physicalChartCache:
-                      f.gi?.owner.currentPhysicalChartResources(command) ?? null,
                     visibilityEnabled: f.forwardVisibilityEnabled !== false,
                     frameIndex: f.frameIndex,
                     referenceCamera: glassReferenceCamera,
@@ -4153,11 +4040,6 @@ function compileSceneGraph(
                     lightingField: currentSceneLighting()
                       ? (f.gi?.owner.currentLightingFieldResources(command) ?? null)
                       : null,
-                    visibleLighting: null,
-                    broadWorld: f.gi?.owner.currentBroadTraceWorld(command) ?? null,
-                    broadUncertainRisk:
-                      f.gi?.owner.currentBroadUncertainRisk(command) ?? undefined,
-                    allSceneBounds: f.gi?.owner.currentAllSceneBounds(command) ?? undefined,
                     opticalClosure:
                       glassOpticalClosureId >= 0 && currentRasterClosureReady(f)
                         ? texture(glassOpticalClosureId)
@@ -4173,16 +4055,6 @@ function compileSceneGraph(
                     sourceInstances: resources.get(instances) as GPUBuffer,
                     orthographic: glassOrthographic,
                     primaryVacuumQualified,
-                    uniformOpticalSurfaceSlots:
-                      captureAmortizationOff("candidate.transport-current-glass-pilots") &&
-                      !f.startupOpticalQualificationRequired
-                        ? (f.runtime.nativeMaterials?.secondaryUniformOpticalSurfaceSlots ??
-                          undefined)
-                        : undefined,
-                    allowPhysicalChart:
-                      captureAmortizationOff("candidate.transport-physical-chart") &&
-                      (f.startupOpticalQualificationRequired !== true ||
-                        f.startupOrdinaryOpticalDomains?.glass === true),
                     currentAuthoredOpticalContent:
                       f.runtime.nativeMaterials?.currentAuthoredOpticalContent === true,
                     mediumBounds: f.secondaryMediumBounds
@@ -4365,7 +4237,7 @@ function compileSceneGraph(
       glassGbufId,
       glassDepthId,
       ...(glassOpticalClosureId>=0?[glassOpticalClosureId]:[]),
-      ...(visibleIncidentToken!==undefined?[visibleIncidentToken,result.frame.visibilityKey,deferredGbufToken!]:[]),
+      ...(currentDirectToken!==undefined?[currentDirectToken,result.frame.visibilityKey,deferredGbufToken!]:[]),
       glassOpaqueHdrInput,
       ...(preFogGlassHdrInput >= 0 && preFogGlassHdrInput !== glassOpaqueHdrInput ? [preFogGlassHdrInput] : []),
       ...(reflectionsActive && reflectionState >= 0 ? [reflectionState] : []),

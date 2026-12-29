@@ -1,6 +1,6 @@
 // Independent pre-repair per-mip reference, pinned to EEngine 57f1499a.
 // Test-only numerical oracle; never imported by production.
-import { FSR3_UPSCALER_CONSTANTS_WGSL } from "../../../.test-dist/render/passes/fsr3/Fsr3UpscalerConstants.js";
+import { FSR3_UPSCALER_CONSTANTS_WGSL } from "../reference/fsr3/Fsr3UpscalerConstants.mjs";
 export const SOURCE_WGSL = `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var current_luma: texture_2d<f32>;

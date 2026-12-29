@@ -49,7 +49,8 @@ import {
   giDynamicLocalLightEvalWgsl,
   giSurfaceCacheSplitRaygenWgsl
 } from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
-import { reflCwbvhDirectEvalWgsl, reflExactTransportSeedWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
+import { reflExactTransportSeedWgsl } from "../../.test-dist/shaders/sssr/refl_hit_light.js";
+import { reflCwbvhDirectEvalWgsl } from "../oracle/reference/reflection-legacy-hit-light.mjs";
 import { GI_SPAWN_PLANE_WGSL } from "../../.test-dist/shaders/gi/gi_spawn_plane.js";
 import { RefractiveCausticsPass } from "../../.test-dist/render/lighting/RefractiveCausticsPass.js";
 import {
@@ -1661,7 +1662,7 @@ test("analyzePackedSolidShells certifies closed UV-sphere with collapsed pole-ca
 
 test("W3 finite-radius spherical lights share one canonical Delta and continuous attenuation/radiance definition and coarse-opaque alpha-tested spawn stays valid", () => {
   const dynLocal = giDynamicLocalSamplerWgsl(false);
-  const fwdDelta = giForwardShadeWgsl(true, true, true, "secondary", true, true);
+  const fwdDelta = giForwardShadeWgsl(true, true, "secondary", true, true);
   const fwdSecDirect = giForwardSecondaryDirectWgsl(true, true, false, false, true, true, true);
   const glass = solidGlassTraceWgsl(true, false, false);
   const reflEval = reflCwbvhDirectEvalWgsl(true);

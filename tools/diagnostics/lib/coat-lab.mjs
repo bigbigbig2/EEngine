@@ -118,7 +118,7 @@ export function installCoatLab() {
     mark("if (single_ao) {", 8);
     if (code.split("let gi_contact = select(").length !== 2) throw new Error("ambiguous contact branch");
     code = code.replace("let gi_contact = select(", "lab_mask |= 16u; let gi_contact = select(");
-    code = code.replace("vec4f(output_radiance, view_independent)", "vec4f(output_radiance, f32(lab_mask))");
+    code = code.replace("vec4f(output_radiance, 1.0)", "vec4f(output_radiance, f32(lab_mask))");
     const module = shader.call(device, { code, label: "Lab/345 coat branch masks" });
     const marked = await pipeline.call(device, { ...config.spec, compute: { ...config.spec.compute, module } });
     const [width, height] = renderer.resolutionEvidence().internal;

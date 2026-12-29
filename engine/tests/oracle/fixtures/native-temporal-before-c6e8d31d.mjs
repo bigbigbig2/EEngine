@@ -2,18 +2,18 @@
 // Numerical passes are the unchanged production upscale implementation. This
 // fixture does not freeze their shader binaries; analytic goldens are independent.
 import { GpuBindGroupCache } from "../../../.test-dist/gpu/GpuBindGroupResourceCache.js";
-import { Fsr3PrepareInputsPass } from "../../../.test-dist/render/passes/fsr3/Fsr3PrepareInputsPass.js";
-import { Fsr3LumaPyramidPass } from "../../../.test-dist/render/passes/fsr3/Fsr3LumaPyramidPass.js";
-import { Fsr3ShadingChangePyramidPass } from "../../../.test-dist/render/passes/fsr3/Fsr3ShadingChangePyramidPass.js";
-import { Fsr3ShadingChangePass } from "../../../.test-dist/render/passes/fsr3/Fsr3ShadingChangePass.js";
-import { Fsr3PrepareReactivityPass } from "../../../.test-dist/render/passes/fsr3/Fsr3PrepareReactivityPass.js";
-import { Fsr3LumaInstabilityPass } from "../../../.test-dist/render/passes/fsr3/Fsr3LumaInstabilityPass.js";
-import { Fsr3AccumulatePass } from "../../../.test-dist/render/passes/fsr3/Fsr3AccumulatePass.js";
-import { Fsr3RcasPass, packFsr3RcasConstants } from "../../../.test-dist/render/passes/fsr3/Fsr3RcasPass.js";
+import { Fsr3PrepareInputsPass } from "../reference/fsr3/Fsr3PrepareInputsPass.mjs";
+import { Fsr3LumaPyramidPass } from "../reference/fsr3/Fsr3LumaPyramidPass.mjs";
+import { Fsr3ShadingChangePyramidPass } from "../reference/fsr3/Fsr3ShadingChangePyramidPass.mjs";
+import { Fsr3ShadingChangePass } from "../reference/fsr3/Fsr3ShadingChangePass.mjs";
+import { Fsr3PrepareReactivityPass } from "../reference/fsr3/Fsr3PrepareReactivityPass.mjs";
+import { Fsr3LumaInstabilityPass } from "../reference/fsr3/Fsr3LumaInstabilityPass.mjs";
+import { Fsr3AccumulatePass } from "../reference/fsr3/Fsr3AccumulatePass.mjs";
+import { Fsr3RcasPass, packFsr3RcasConstants } from "../reference/fsr3/Fsr3RcasPass.mjs";
 import {
   FSR3_UPSCALER_CONSTANTS_BYTES,
   packFsr3UpscalerConstants,
-} from "../../../.test-dist/render/passes/fsr3/Fsr3UpscalerConstants.js";
+} from "../reference/fsr3/Fsr3UpscalerConstants.mjs";
 import { fsr3JitterPhaseCount } from "../../../.test-dist/render/TemporalJitterController.js";
 // P_t and P_(t-1) remain on the GPU. The SDK constant is updated before any
 // FSR stage reads it, in the same frame command encoder.

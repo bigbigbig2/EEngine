@@ -7,12 +7,12 @@ import {VIEW_GEOMETRY_WGSL} from "../../gpu/ViewGeometryAbi.js";
 import {residentGeometryBanks} from "../resident_geometry.js";
 import {GEOMETRY_SOURCE_DECODE_V5_WGSL} from "../geometry_source_decode_v5.js";
 import {AUTHORED_SPECULAR_NORMAL_WGSL} from "../authored_height_bump.js";
-import {GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl} from "../gi/gi_scene_query.js";
+import {GI_SCENE_RAY_WGSL,GI_SELECTED_EVENT_HEADER_WORDS,giCompactFactArenaWgsl} from "../gi/gi_scene_query.js";
 import {GI_SECONDARY_MATERIAL_WGSL,giCompactMaterialArenaWgsl} from "../gi/gi_secondary_material.js";
 
 export const GLASS_RASTER_OPTICAL_PROVENANCE=0x20000000;
 export const GLASS_RASTER_OPTICAL_ROW_BYTES=32;
-export const GLASS_RASTER_ROUTE_HEADER_BYTES=16;
+export const GLASS_RASTER_ROUTE_HEADER_BYTES=GI_SELECTED_EVENT_HEADER_WORDS*4;
 /** Current camera raster winner supplies a *local* boundary/material fact.
  * No assertion of complete world nearest; the eventual optical result must
  * carry provisional status and an independent reference/repair path. */
@@ -173,24 +173,18 @@ var<workgroup> failCount:atomic<u32>;var<workgroup> successCount:atomic<u32>;var
  }
  workgroupBarrier();
  if local==0u{
-   let n=atomicLoad(&failCount);baseFallback=atomicAdd(&rasterRoute[0],n);
-   atomicAdd(&rasterRoute[1],atomicLoad(&successCount));
-   let capacity=arrayLength(&rasterRoute)-4u;let available=capacity-min(capacity,baseFallback);
-   if n>available{atomicAdd(&rasterRoute[2],n-available);}
+   let n=atomicLoad(&failCount);baseFallback=atomicAdd(&rasterRoute[3],n);
+   let capacity=arrayLength(&rasterRoute)-${GI_SELECTED_EVENT_HEADER_WORDS}u;let available=capacity-min(capacity,baseFallback);
+   let end=min(capacity,baseFallback+n);
+   atomicMax(&rasterRoute[0],(end+31u)/32u);atomicMax(&rasterRoute[4],(end+63u)/64u);atomicMax(&rasterRoute[7],end);
+   // Same actual selected queue owns counts and payload; these three words
+   // accumulate frame evidence across source batches, independently of local
+   // continuation maintenance which only resets the standard header 0..11.
+   atomicAdd(&rasterRoute[12],n);atomicAdd(&rasterRoute[13],atomicLoad(&successCount));
+   if n>available{atomicAdd(&rasterRoute[14],n-available);}
  }
  workgroupBarrier();
- if live&&!accepted&&baseFallback+localFallback<arrayLength(&rasterRoute)-4u{atomicStore(&rasterRoute[4u+baseFallback+localFallback],i);}
+ if live&&!accepted&&baseFallback+localFallback<arrayLength(&rasterRoute)-${GI_SELECTED_EVENT_HEADER_WORDS}u{atomicStore(&rasterRoute[${GI_SELECTED_EVENT_HEADER_WORDS}u+baseFallback+localFallback],i);}
 }
 `;
 }
-/** Actual fallback compact count, independent from conservative full receiver capacity. */
-export const GLASS_RASTER_FALLBACK_ARGS_WGSL=/* wgsl */`
-@group(0) @binding(0) var<storage,read> rasterRoute:array<u32>;
-@group(0) @binding(1) var<storage,read_write> args:array<vec4u>;
-@group(0) @binding(2) var<storage,read_write> frameRoute:array<atomic<u32>>;
-@compute @workgroup_size(1) fn main(){
- let n=min(rasterRoute[0],arrayLength(&rasterRoute)-4u);
- args[0]=vec4u((n+31u)/32u,1u,1u,n);args[1]=vec4u((n+63u)/64u,1u,1u,n);
- atomicAdd(&frameRoute[0],rasterRoute[0]);atomicAdd(&frameRoute[1],rasterRoute[1]);atomicAdd(&frameRoute[2],rasterRoute[2]);
-}
-`;

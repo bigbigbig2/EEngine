@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {canPartitionSecondaryEvents,secondaryEventScratchBytes,giSecondaryEventPartitionWgsl,GI_SECONDARY_EVENT_RESET_WGSL,GI_SECONDARY_EVENT_TAIL_WGSL,GI_SECONDARY_EVENT_ACTIVE_RESET_WGSL,GI_SECONDARY_EVENT_GATE_COUNT,secondaryEventGateBytes,giSecondaryEventResetWgsl,giSecondaryEventTailWgsl} from '../../.test-dist/shaders/gi/gi_secondary_events.js';
+import {canPartitionSecondaryEvents,secondaryEventScratchBytes,giSecondaryEventPartitionWgsl,GI_SECONDARY_EVENT_RESET_WGSL,GI_SECONDARY_EVENT_TAIL_WGSL,GI_SECONDARY_EVENT_ACTIVE_RESET_WGSL,GI_SECONDARY_EVENT_GATE_COUNT,secondaryEventGateBytes,giSecondaryEventResetWgsl,giSecondaryEventTailWgsl,giSecondarySolidScatterPartitionWgsl} from '../../.test-dist/shaders/gi/gi_secondary_events.js';
 import {giForwardSecondaryDirectWgsl,giForwardSecondarySeedWgsl} from '../../.test-dist/shaders/gi/gi_forward_secondary.js';
 import {conservativeRasterUnionPixels} from "../../.test-dist/render/reflections/SecondaryReceiverBound.js";
 import {giForwardShadeWgsl} from '../../.test-dist/shaders/gi/gi_forward_incident.js';
@@ -24,7 +24,7 @@ test('actual mutually exclusive compact event lists share a single charged capac
  assert.match(src,/let tag=fgi_sky_source\(index\)\.z;if tag==1\.0\|\|tag==2\.0\{/);
  // A volume event must not even load the behind-surface exact closure.
  assert.match(src,/if tag==1\.0\|\|tag==2\.0\{\s*let s=exactMaterials\[i\]/);
- assert.match(src,/lanes\[wave\.y-1u-at\]=vec2u\(i,index\)/);
+ assert.match(src,/lanes\[wave\.y-1u-at\]=vec2u\(i\|select\(0u,0x80000000u,localSolid\),index\)/);
  assert.match(src,/atomicMax\(&ordinaryArgs\[0\],\(end\+31u\)\/32u\)/);
  assert.match(src,/atomicMax\(&complexArgs\[4\],\(end\+63u\)\/64u\)/);
 });
@@ -48,7 +48,7 @@ test('ordinary actual kernels keep base response and exact spawn, but not the so
   assert.match(main(complex),/gi_secondary_apply_extended\(/);
   assert.match(main(complex),/eventLanes\[wave\.y-1u-job\]/);
  }
- const terminal=giForwardShadeWgsl(true,true,true,'generic-secondary',true,true,false,'ordinary');
+ const terminal=giForwardShadeWgsl(true,true,'generic-secondary',true,true,false,'ordinary');
  assert.match(terminal,/FgiOrdinaryOutgoingPath\(fgi_state\(index\)/);
  assert.match(terminal,/pathMap\[job\]/);
  assert.match(GI_SECONDARY_EVENT_TAIL_WGSL,/nextArgs\[lane\]=/);
@@ -87,14 +87,16 @@ test('actual activity tail is written by the input partition, not stale output o
 test('actual medium terminal and scatter frontiers exhaust disjoint path identities',()=>{
   const src=giSecondaryEventPartitionWgsl(true,true,true,true,true,true);
   assert.match(src,/needed=state==1u&&\(gasTag==1\.0\|\|gasTag==2\.0\)&&\(fgi_throughput\(index\)\.w==2\.0\|\|hitState!=1u\|\|terminalMaterial\)/);
+  assert.match(src,/localSolid=\(index&0x80000000u\)!=0u;index&=0x7fffffffu/);
+  const solid=giSecondarySolidScatterPartitionWgsl(true);assert.match(solid,/localSolid=\(row.x&0x80000000u\)!=0u;row.x&=0x7fffffffu/);
   assert.match(src,/terminalLanes\[wave\.y-1u-at\]=vec2u\(i,index\)/);
-  assert.match(src,/lanes\[wave\.y-1u-at\]=vec2u\(i,index\)/);
+  assert.match(src,/lanes\[wave\.y-1u-at\]=vec2u\(i\|select\(0u,0x80000000u,localSolid\),index\)/);
   for(const event of ['ordinary','complex']){
-    const t=giForwardShadeWgsl(true,false,true,'generic-secondary',true,true,false,event,true,true,false,true);
+    const t=giForwardShadeWgsl(true,true,'generic-secondary',true,true,false,event,true,true,true);
     const wrapper=t.slice(t.lastIndexOf('fn main('));assert.match(wrapper,/terminal_lane\(id\);\s*if fgi_state\(index\)\.x==2u\{return;\}/);
     assert.match(wrapper,/atomicAdd\(&scatterArgs\[3\],1u\)/);assert.doesNotMatch(t,/cacheContribution/);
   }
-  const seed=giForwardSecondarySeedWgsl(true,true,true,true,true,false,'complex',true,true,false);assert.doesNotMatch(seed,/cacheContribution/);
+  const seed=giForwardSecondarySeedWgsl(true,true,true,true,true,false,'complex',true,true);assert.doesNotMatch(seed,/cacheContribution/);
   assert.match(giSecondaryEventResetWgsl(true,true),/terminalOrdinaryArgs\[lane\]=v;terminalComplexArgs\[lane\]=v/);
   assert.match(giSecondaryEventTailWgsl(true),/terminalOrdinaryArgs\[lane\]=v;terminalComplexArgs\[lane\]=v/);
   for(const n of [1,63,64,65,1040640])assert.equal(secondaryEventScratchBytes(n,true)-secondaryEventScratchBytes(n),Math.max(16,n*8)+64);

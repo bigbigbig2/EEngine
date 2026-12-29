@@ -214,8 +214,8 @@ export async function waitWorldSdfQuiet(session, adapter, { consecutiveFrames = 
         enabled: true,
         streamComplete,
         worldReady: Boolean(ev?.worldReady) && scReadyForEnv && (ev?.screens ?? 0) > 0 && leaseFineReady,
-        tilesComposed: state?.worldSdf?.tilesComposed ?? 0,
-        backlog: state?.worldSdf?.pendingBacklog ?? 1,
+        tilesComposed: state?.worldSdf?.tilesComposed ?? null,
+        backlog: state?.worldSdf?.pendingBacklog ?? null,
       };
     });
     if (!status.enabled) {
@@ -227,7 +227,7 @@ export async function waitWorldSdfQuiet(session, adapter, { consecutiveFrames = 
       waited += 2;
       continue;
     }
-    if (status.streamComplete && status.worldReady && status.tilesComposed > 0 && status.backlog === 0) {
+    if (status.streamComplete && status.worldReady && (status.tilesComposed===null||(status.tilesComposed>0&&status.backlog===0))) {
       quiet += stepBatch;
       if (quiet >= consecutiveFrames) break;
     } else {
