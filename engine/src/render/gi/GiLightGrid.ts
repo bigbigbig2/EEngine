@@ -129,6 +129,10 @@ function effectiveLightReachRadius(l: GiLightCpuRecord): number {
  * The cell is expanded for f32 publication and floor(p / span) addressing.
  */
 function giLightCellDirectionalSupport(l:GiLightCpuRecord,x:number,y:number,z:number,span:number):boolean {
+  // Authored directional emission's legacy GI source consumer evaluates at
+  // its real biased origin (up to 25 mm). Keep that source's complete half-space
+  // support rather than cull using the unshifted receiver plane.
+  if(l.authoredSky)return true;
   if(l.type!==GI_LIGHT_TYPE_SPOT&&(l.type!==GI_LIGHT_TYPE_RECT_AREA||l.twoSided))return true;
   const pos=l.posOrDir.map(Math.fround),dir=l.spotDir.map(Math.fround);
   const mid=[(x+0.5)*span,(y+0.5)*span,(z+0.5)*span];
@@ -253,7 +257,7 @@ export function giBuildLightGridCpu(
       continue;
     }
 
-    const reach=effectiveLightReachRadius(l);
+    const reach=effectiveLightReachRadius(l)+(l.authoredSky?0.025:0);
     const r=reach+Math.max(1.0e-4,Math.max(1,reach,...l.posOrDir.map(Math.abs))*2.0e-6);
     const p0x = Math.max(minPageX, Math.floor((l.posOrDir[0] - r) / span));
     const p1x = Math.min(maxPageX, Math.floor((l.posOrDir[0] + r) / span));

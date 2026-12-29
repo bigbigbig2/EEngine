@@ -31,6 +31,19 @@ test("source triangle, material, actual proposal ordinal and finite range retain
  const plain=giBuildLightGridCpu([ordinary],[0,0,0],3,2,2,materials);assert.equal(plain.authoredCoverageCount,0);assert.equal(plain.profileData.length,0);
  assert.throws(()=>giAuthoredCoverageTable([a,a],materials),/Duplicate/);
 });
+test("authored source grid preserves exact biased receiver support at finite page boundaries",()=>{
+ const slot=0; // current coarse cell [0, 0, 0], dim=3.
+ const back={...rect(11,hall,[0],1),posOrDir:[1,1,3.51]};
+ // Same source consumer's true shifted sample may cross the authored plane.
+ const plainBack={...back,authoredSky:undefined};
+ assert.equal(giBuildLightGridCpu([back],[0,0,0],3,2,2).pageCounts[slot],1);
+ assert.equal(giBuildLightGridCpu([plainBack],[0,0,0],3,2,2).pageCounts[slot],0);
+ const edge={...rect(12,hall,[0],1),posOrDir:[3.5+1+Math.SQRT2+.012,1,0]};
+ // The possible 25 mm true-origin displacement also expands finite reach.
+ const plainEdge={...edge,authoredSky:undefined};
+ assert.equal(giBuildLightGridCpu([edge],[0,0,0],3,2,2).pageCounts[slot],1);
+ assert.equal(giBuildLightGridCpu([plainEdge],[0,0,0],3,2,2).pageCounts[slot],0);
+});
 test("actual split shaders evaluate Core8 same source ray, terminal sample and actual current selection support",()=>{
  const trace=giSurfaceCacheSplitCwbvh8TraceWgsl(true),shade=giSurfaceCacheSplitShadeWgsl(false);
  assert.match(trace,/ee_authored_sky_le\(&shi_core_meta,profileBase,-ray.dir,n,front\)/);
