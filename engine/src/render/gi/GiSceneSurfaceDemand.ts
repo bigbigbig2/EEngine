@@ -17,8 +17,9 @@ export interface GiSceneSurfaceDemandResources {
  readonly capacity:number;
  /** Actual regenerated static sample stratum, not a frame or a lighting tick. */
  readonly staticRevision?:number;
- /** Actual output, valid tasks, summed admitted area weight, selected strata,
-  * undersampled tasks, capped weight tasks, unexpected overflow. */
+ /** Actual output, valid tasks, summed admitted cell weight, selected cells,
+  * undersampled tasks, capped weight tasks, unexpected overflow,
+  * static triangles with bounded traversal or unrepresentable cell coverage. */
  readonly receipt:GPUBuffer;
  readonly dynamicSamples?:GPUBuffer;
  readonly dynamicArgs?:GPUBuffer;
@@ -64,13 +65,12 @@ export function giDynamicSurfaceMembership(geometryKeys:Uint32Array,flags:Uint32
  return Uint32Array.from(active);
 }
 const MAX_SURFACE_CAPACITY=65536;
-const ROTATION_FRAMES=64;
 const anchor=(v:readonly[number,number,number])=>v.map(x=>Math.floor(x/4)).join("/");
 /** Current exact retained geometry -> persistent broad surface footprint demand.
  * Owns no second radiance cache or material solver. Source revision supplied
  * by GiRenderer derives from true static changed ordinals and lease epoch.
  * Stable source/LOD reuses the actual previously produced GPU sample buffer;
- * bounded strata rotate infrequently to seed uncovered cells. Actual count,
+ * deterministic chart cells are not replaced by random periodic births. Actual count,
  * not capacity, drives the existing Surface Cache demand admission. */
 export class GiSceneSurfaceDemand extends GiGpuOwner {
  readonly samples:GPUBuffer;
@@ -87,6 +87,7 @@ export class GiSceneSurfaceDemand extends GiGpuOwner {
  private uploadedPlan:Uint32Array|null=null;
  private uploadedBatch=-1;
  private generatedKey:string|null=null;
+ private generatedCardBuffer:GPUBuffer|null=null;
  private generatedPlan:Uint32Array|null=null;
  private generatedFrame=-1;
  private staticPublicationSerial=0;
@@ -106,13 +107,13 @@ export class GiSceneSurfaceDemand extends GiGpuOwner {
  static allocationBytes(capacity=32768):number{return capacity*(GI_SCENE_SURFACE_SAMPLE_BYTES+GI_SCENE_SURFACE_TASK_WORDS*4+4)+128;}
  static dynamicAllocationBytes(capacity=32768):number{return Math.min(capacity,8192)*(GI_SCENE_SURFACE_SAMPLE_BYTES*2+GI_SCENE_SURFACE_TASK_WORDS*4+4)+128;}
  private constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,readonly bankCount:number,readonly capacity:number,
-   private readonly weigh:GPUComputePipeline,private readonly emit:GPUComputePipeline,private readonly finalize:GPUComputePipeline) {
+   private readonly weigh:GPUComputePipeline|null,private readonly emit:GPUComputePipeline|null,private readonly finalize:GPUComputePipeline) {
   super(device,"GI/scene surface footprint demand",GiSceneSurfaceDemand.allocationBytes(capacity)+GiSceneSurfaceDemand.dynamicAllocationBytes(capacity),accounting);
   const storage=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST;
   this.samples=this.allocate("actual source footprint samples",capacity*GI_SCENE_SURFACE_SAMPLE_BYTES,storage);
   this.tasks=this.allocate("actual static instance-cluster tasks",capacity*GI_SCENE_SURFACE_TASK_WORDS*4,storage);
-  this.weights=this.allocate("current world area weights",capacity*4,storage);
-  this.receipt=this.allocate("actual area admission receipt",32,storage|GPUBufferUsage.COPY_SRC);
+  this.weights=this.allocate("current source cell weights",capacity*4,storage);
+  this.receipt=this.allocate("actual source cell admission receipt",32,storage|GPUBufferUsage.COPY_SRC);
   this.args=this.allocate("actual footprint dispatch",16,storage|GPUBufferUsage.INDIRECT);
   this.params=this.allocate("current source/camera stratum",32,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
   this.dynamicCapacity=Math.min(capacity,8192);
@@ -124,10 +125,11 @@ export class GiSceneSurfaceDemand extends GiGpuOwner {
     capacity*GI_SCENE_SURFACE_SAMPLE_BYTES>Math.min(device.limits.maxBufferSize,device.limits.maxStorageBufferBindingSize))return null;
   const queue=PipelineCompilationQueue.forDevice(device);
   const pipe=(label:string,code:string)=>queue.run(()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code}),entryPoint:"main"}}),label);
-  const [weigh,emit,finish]=await Promise.all([pipe("GI actual surface world area demand",giSceneSurfaceDemandWgsl(bankCount,false)),pipe("GI actual surface fair footprint",giSceneSurfaceDemandWgsl(bankCount,true)),pipe("GI actual surface demand args",GI_SCENE_SURFACE_DEMAND_ARGS_WGSL)]);
+  const canStatic=device.limits.maxStorageBuffersPerShaderStage>=bankCount+7;
+  const [weigh,emit,finish]=await Promise.all([canStatic?pipe("GI actual source card cell demand",giSceneSurfaceDemandWgsl(bankCount,false)):null,canStatic?pipe("GI actual source card coverage",giSceneSurfaceDemandWgsl(bankCount,true)):null,pipe("GI actual surface demand args",GI_SCENE_SURFACE_DEMAND_ARGS_WGSL)]);
   return new GiSceneSurfaceDemand(device,accounting,bankCount,capacity,weigh,emit,finish);
  }
- encode(command:GPUCommandContext,query:GiSceneQuery,camera:readonly[number,number,number],sourceRevision:number,frameIndex:number,packedDynamicMask?:Uint32Array,geometryRevision=sourceRevision,allowDynamicAllocation=false):GiSceneSurfaceDemandResources|null {
+ encode(command:GPUCommandContext,query:GiSceneQuery,camera:readonly[number,number,number],sourceRevision:number,frameIndex:number,packedDynamicMask?:Uint32Array,geometryRevision=sourceRevision,allowDynamicAllocation=false,cards?:{buffer:GPUBuffer;offset:number;size:number;revision:number}):GiSceneSurfaceDemandResources|null {
   if(!this.valid||command.closed||!query.valid||!query.leasesValid||query.residentBankCount!==this.bankCount||
     !Number.isSafeInteger(sourceRevision)||!Number.isSafeInteger(geometryRevision)||!Number.isSafeInteger(frameIndex)||!camera.every(Number.isFinite))return null;
   const source=query.instanceSource,geometry=query.geometryAttributeResources;
@@ -154,13 +156,23 @@ export class GiSceneSurfaceDemand extends GiGpuOwner {
   if(this.geometryRevision!==geometryRevision){this.geometryRevision=geometryRevision;this.generatedKey=null;}
   const publication=this.encodeDynamic(command,query,frameIndex,geometry,allowDynamicAllocation);
   const plan=this.plan!;
-  const currentKey=anchor(camera);
+  const usable=this.weigh!==null&&this.emit!==null&&cards!==undefined&&Number.isSafeInteger(cards.revision)&&cards.offset%this.device.limits.minStorageBufferOffsetAlignment===0&&cards.size>=64&&cards.size%64===0&&cards.size<=this.device.limits.maxStorageBufferBindingSize&&cards.offset>=0&&cards.offset+cards.size<=cards.buffer.size;
+  if(!usable){
+   const key="no-current-descriptors";
+   if(this.generatedKey!==key){
+    command.clearBuffer(this.receipt);command.clearBuffer(this.args);this.generatedKey=key;this.generatedCardBuffer=null;this.generatedPlan=null;this.staticPublicationSerial++;
+    const invalidate=()=>{if(this.generatedKey===key)this.generatedKey=null;};
+    command.observeSubmission({submitted:f=>{void f.catch(invalidate);},aborted:invalidate,failed:invalidate});
+   }
+   this.observe(command);query.observe(command);return {...publication,staticRevision:this.staticPublicationSerial};
+  }
+  const currentKey=anchor(camera)+":"+cards.revision+":"+cards.offset+":"+cards.size;
   const batches=Math.max(1,Math.ceil(plan.length/(GI_SCENE_SURFACE_TASK_WORDS*this.capacity)));
-  // A larger-than-capacity task domain progresses one fair window per frame;
-  // normal domains reuse the prior real samples and rotate only once/64 frames.
-  const rotate=batches>1?this.generatedFrame!==frameIndex:
-    this.generatedFrame>=0&&frameIndex-this.generatedFrame>=ROTATION_FRAMES;
-  if(this.generatedPlan===plan&&this.generatedKey===currentKey&&!rotate){this.observe(command);query.observe(command);return {...publication,staticRevision:this.staticPublicationSerial};}
+  // A larger-than-capacity task domain progresses one actual task window per
+  // frame; a stable ordinary chart never rotates random strata. Undersampled
+  // cells remain explicit demand for the current-frame source owner.
+  const rotate=batches>1&&this.generatedFrame!==frameIndex;
+  if(this.generatedPlan===plan&&this.generatedKey===currentKey&&!rotate&&this.generatedCardBuffer===cards.buffer){this.observe(command);query.observe(command);return {...publication,staticRevision:this.staticPublicationSerial};}
   if(this.generatedPlan===plan&&rotate)this.phase++;
   const phase=this.phase;
   const batch=phase%batches,first=batch*this.capacity*GI_SCENE_SURFACE_TASK_WORDS;
@@ -176,21 +188,21 @@ export class GiSceneSurfaceDemand extends GiGpuOwner {
     command.observeSubmission({submitted:f=>{void f.catch(invalidateUpload);},aborted:invalidateUpload,failed:invalidateUpload});
   }
   const params=new ArrayBuffer(32),f=new Float32Array(params),u=new Uint32Array(params);
-  f.set([camera[0],camera[1],camera[2],0]);u.set([taskCount,this.capacity,Math.floor(phase/batches)>>>0,query.addressEpoch],4);
+  f.set([camera[0],camera[1],camera[2],0]);u.set([taskCount,this.capacity,0,query.addressEpoch],4);
   const staging=command.allocateStagingSlice(u,4,65536);
   command.copyBufferToBuffer(staging.buffer,staging.offset,this.params,0,32);
   command.clearBuffer(this.receipt);command.clearBuffer(this.weights);
   const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
   const group=(pipe:GPUComputePipeline,emit:boolean)=>this.device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[
-   ...geometry.banks.map((buf,i)=>b(i,buf)),b(4,geometry.directories),b(5,geometry.sourceSnapshot),b(6,this.tasks),b(7,this.receipt),b(8,this.weights),b(9,this.params),...(emit?[b(10,this.samples)]:[])]});
+   ...geometry.banks.map((buf,i)=>b(i,buf)),b(4,geometry.directories),b(5,geometry.sourceSnapshot),b(6,this.tasks),b(7,this.receipt),b(8,this.weights),b(9,this.params),...(emit?[b(10,this.samples)]:[]),{binding:11,resource:{buffer:cards.buffer,offset:cards.offset,size:cards.size}}]});
   const pass=command.beginComputePass({label:"GI current scene static surface footprint"},326);
   if(taskCount>0){
-   pass.setPipeline(this.weigh);pass.setBindGroup(0,group(this.weigh,false));pass.dispatchWorkgroups(taskCount);
-   pass.setPipeline(this.emit);pass.setBindGroup(0,group(this.emit,true));pass.dispatchWorkgroups(taskCount);
+   pass.setPipeline(this.weigh!);pass.setBindGroup(0,group(this.weigh!,false));pass.dispatchWorkgroups(taskCount);
+   pass.setPipeline(this.emit!);pass.setBindGroup(0,group(this.emit!,true));pass.dispatchWorkgroups(taskCount);
   }
   pass.setPipeline(this.finalize);pass.setBindGroup(0,this.device.createBindGroup({layout:this.finalize.getBindGroupLayout(0),entries:[b(0,this.receipt),b(1,this.args),{binding:2,resource:{buffer:this.params,offset:0,size:32}}]}));
   pass.dispatchWorkgroups(1);pass.end();
-  this.generatedPlan=plan;this.generatedKey=currentKey;this.generatedFrame=frameIndex;this.staticPublicationSerial++;
+  this.generatedPlan=plan;this.generatedKey=currentKey;this.generatedCardBuffer=cards.buffer;this.generatedFrame=frameIndex;this.staticPublicationSerial++;
   const invalidate=()=>{if(this.generatedPlan===plan&&this.generatedFrame===frameIndex){this.generatedKey=null;this.generatedPlan=null;}};
   command.observeSubmission({submitted:fence=>{void fence.catch(invalidate);},aborted:invalidate,failed:invalidate});
   this.observe(command);query.observe(command);

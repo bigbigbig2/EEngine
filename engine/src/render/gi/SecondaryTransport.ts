@@ -2750,7 +2750,7 @@ export class SecondaryTransport {
      if(!localDebtPlan)broad=null;
    }
 
-   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:false,routeLocal:!!broad,solidOptical:!!optical&&(!localPrepared?.prefix||!!localDebtPlan),canonicalEndpoint:false,canonicalPrimaryEndpoint:false,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
+   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:false,routeLocal:!!broad,solidOptical:!!optical&&(!localPrepared?.prefix||!!localDebtPlan),multiInterfacePrefixReady:!!(broad&&localPrepared?.prefix&&localDebtPlan),canonicalEndpoint:false,canonicalPrimaryEndpoint:false,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
    const localMaintenanceBindings:GPUBindGroupEntry[]=broad&&materialRoute?[
      {binding:8,resource:{buffer:broadRoute,size:selectedRouteBytes}},{binding:9,resource:{buffer:materialRoute,size:selectedRouteBytes}},
      {binding:10,resource:{buffer:s.extensionCounter}}

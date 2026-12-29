@@ -986,7 +986,7 @@ export class GiSceneMaterials extends GiGpuOwner {
     indirectDispatch?: GPUBuffer, indirectOffset = 0, scopeId = 324, labelPrefix = "GI",
     sharedPass?: GPUComputePassEncoder, hitOffsetBytes = 0, outOffsetBytes = 0,
     sharedNonEmptyIndirect?: GPUBuffer, sharedNonEmptyOffset = 0, sourceHeightContext = false,
-    secondaryOutput?:GPUBuffer, secondaryOffset=0): void {
+    secondaryOutput?:GPUBuffer, secondaryOffset=0, cardCaptureCapacity=0): void {
     this.observe(command);
     if(secondaryOutput&&!this.exactEvaluator){
       const profile=this.secondaryProfile;
@@ -1020,7 +1020,9 @@ export class GiSceneMaterials extends GiGpuOwner {
       throw new RangeError("GI source height context exceeds actual logical hit allocation");
     const routeHitRange = (route:Pass) => useHeight && route.sourceHeight
       ? {...hitRange,size:giSourceHeightHitBytes(count)} : hitRange;
-    const outRange = { buffer: output, offset: outOffsetBytes, size: count * GI_SCENE_MATERIAL_BYTES };
+    const cardCapture=cardCaptureCapacity>0&&!coverage&&!this.exactEvaluator&&cardCaptureCapacity>=count;
+    const outRange = { buffer: output, offset: outOffsetBytes, size: (cardCapture?cardCaptureCapacity*3:count)*GI_SCENE_MATERIAL_BYTES };
+    if(outRange.offset+outRange.size>output.size)throw new RangeError("Actual source card capture output range is not admitted");
     const secondaryRange = secondaryOutput ? {buffer:secondaryOutput,offset:secondaryOffset,size:count*this.secondaryRecordBytes} : undefined;
     if(secondaryRange){
       if(secondaryOffset<0||!Number.isSafeInteger(secondaryOffset)||secondaryOffset+secondaryRange.size>secondaryOutput!.size||

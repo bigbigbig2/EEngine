@@ -18,11 +18,15 @@ import {
 import {GI_SCENE_RAY_BYTES} from "../../shaders/gi/gi_scene_query.js";
 import {GI_SCENE_MATERIAL_BYTES} from "../../shaders/gi/gi_scene_material.js";
 import {GI_FORWARD_MATERIAL_CLEAR_WGSL} from "../../shaders/gi/gi_forward_incident.js";
+import {giCardEndpointWgsl} from "../../shaders/gi/gi_card_endpoint.js";
+import {FOG_UNIFORM_BYTES} from "../../shaders/atmosphere/height_fog.js";
 import {planTransportDomain,type TransportDomainRange} from "./TransportDomainPlan.js";
 import {GI_F90_COMPACT_WGSL,giF90CompactWgsl,GI_F90_RANGE_ARGS_WGSL,GI_F90_ARGS_WGSL,GI_F90_PRIMARY_PROOF_WGSL,giF90PrimaryProofWgsl,GI_F90_APPLY_WGSL} from "../../shaders/gi/gi_source_exact_fallback.js";
 export interface GiSourceExactDomain {
  readonly domain:"world"|"screen";
  readonly hasOpticalBoundary?:boolean;
+ readonly cardScreen?:Readonly<{dirs:GPUBuffer;probes:GPUBuffer;spp:number;octSize:number}>;
+ readonly cardWorld?:Readonly<{receiverSlots:GPUBuffer}>;
  readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly primaryFacts?:GPUBuffer;readonly primaryRays?:GPUBuffer;readonly counts:GPUBuffer;readonly dispatch:GPUBuffer;readonly capacity:number;
 }
 export type GiSourceExactContext=Omit<SecondaryTransportInput,"primaryRays"|"primaryHits"|"primaryExactMaterials"|"primaryLegacyStatus"|"primaryOrigins"|"primaryArgs"|"count"> & {
@@ -41,7 +45,7 @@ let captureSourceReceipts=false;
 /** Private oracle-only; never allocate MAP_READ in ordinary rendering. */
 export function setGiSourceExactReceiptCapture(enabled:boolean):void{captureSourceReceipts=enabled;}
 export function giSourceExactReceiptCaptureEnabled():boolean{return captureSourceReceipts;}
-const primaryBytes=(n:number)=>n*(16+GI_SCENE_RAY_BYTES)+512;
+const primaryBytes=(n:number)=>n*(16+GI_SCENE_RAY_BYTES)+512+FOG_UNIFORM_BYTES;
 class ReceiptOwner extends GiGpuOwner{
  readonly read:readonly GPUBuffer[];
  constructor(graphics:GraphicsContext){super(graphics.device,"GI fractional diagnostic",288,graphics.resource_accounting);this.read=[0,1].map(i=>this.allocate("reusable readback "+i,144,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ));}
@@ -56,6 +60,15 @@ class DemandOwner extends GiGpuOwner {
  constructor(graphics:GraphicsContext){super(graphics.device,"GI exact active demand feedback",192,graphics.resource_accounting);this.read=[0,1,2,3].map(i=>this.allocate("actual demand "+i,48,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ));}
 }
 type Pipes={compact:GPUComputePipeline;prefill:GPUComputePipeline;rangeArgs:GPUComputePipeline;args:GPUComputePipeline;clear:GPUComputePipeline;proof:GPUComputePipeline;compactProof:GPUComputePipeline;apply:GPUComputePipeline};
+const cardPrograms=new WeakMap<GPUDevice,Map<string,{pipe:GPUComputePipeline|null;failed:boolean}>>();
+function cardProgram(device:GPUDevice,screen:boolean,physical:boolean){
+ let profiles=cardPrograms.get(device);if(!profiles){profiles=new Map();cardPrograms.set(device,profiles);}
+ const key=String(screen)+String(physical);let current=profiles.get(key);if(!current){
+  const state={pipe:null as GPUComputePipeline|null,failed:false};current=state;profiles.set(key,state);
+  const label='Actual ordinary source card '+(screen?'screen':'world')+(physical?' Air':'');
+  void PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({label,layout:'auto',compute:{module:device.createShaderModule({label,code:giCardEndpointWgsl(screen,physical)}),entryPoint:'main'}}),label).then(p=>state.pipe=p,()=>state.failed=true);
+ }return current;
+}
 const once=new WeakMap<GPUDevice,{ready:Pipes|null;promise:Promise<Pipes>}>();
 function pipelines(device:GPUDevice){
  let p=once.get(device);if(p)return p;
@@ -66,7 +79,7 @@ function pipelines(device:GPUDevice){
  once.set(device,p);return p;
 }
 class Workset extends GiGpuOwner {
- readonly map:GPUBuffer;readonly counters:GPUBuffer;readonly args:GPUBuffer;readonly cfg:GPUBuffer;readonly cfgScreen:GPUBuffer;readonly rangeArgs:GPUBuffer;readonly rays:GPUBuffer;readonly originsDummy:GPUBuffer;readonly sourceRayDummy:GPUBuffer;
+ readonly map:GPUBuffer;readonly counters:GPUBuffer;readonly args:GPUBuffer;readonly cfg:GPUBuffer;readonly cfgScreen:GPUBuffer;readonly rangeArgs:GPUBuffer;readonly rays:GPUBuffer;readonly originsDummy:GPUBuffer;readonly sourceRayDummy:GPUBuffer;readonly clearFog:GPUBuffer;
  constructor(graphics:GraphicsContext,readonly capacity:number){
    super(graphics.device,"GI/fractional source compact",primaryBytes(capacity),graphics.resource_accounting);
    const u=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST;
@@ -77,7 +90,7 @@ class Workset extends GiGpuOwner {
    this.cfgScreen=this.allocate("screen domain exact cap",32,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
    this.rangeArgs=this.allocate("actual current range dispatch",16,u|GPUBufferUsage.INDIRECT);
    this.rays=this.allocate("actual independent primary rays",capacity*GI_SCENE_RAY_BYTES,u);
-   this.originsDummy=this.allocate("cold actual origin dummy",16,u);this.sourceRayDummy=this.allocate("unpublished source ray dummy",48,u);
+   this.originsDummy=this.allocate("cold actual origin dummy",16,u);this.sourceRayDummy=this.allocate("unpublished source ray dummy",48,u);this.clearFog=this.allocate("clear actual card medium uniform",FOG_UNIFORM_BYTES,GPUBufferUsage.UNIFORM);
  }
 }
 /** Only constructed for a real frozen fractional source publication. It
@@ -89,7 +102,7 @@ export class GiSourceExactFallback {
  private demandOwner:DemandOwner|null=null;private demandBusy=[false,false,false,false];
  readonly lastDemandByDomain=new Map<"world"|"screen",GiSourceExactDemandFeedback>();
  readonly lastByDomain=new Map<"world"|"screen",GiSourceExactReceipt>();
- readonly lastPrimaryReadiness=new Map<"world"|"screen",Readonly<{commandId:number;capacity:number;profileReady:boolean;skippedColdPrimary:boolean;qualificationRequested:boolean}>>();
+ readonly lastPrimaryReadiness=new Map<"world"|"screen",Readonly<{commandId:number;capacity:number;profileReady:boolean;skippedColdPrimary:boolean;qualificationRequested:boolean;cardOwnerReady?:boolean;cardOwnerFailed?:boolean}>>();
  readonly lastTaskReceiptByDomain = new Map<"world" | "screen", SecondaryDomainTaskReceipt>();
  readonly lastQualificationByDomain=new Map<"world"|"screen",Readonly<{commandId:number;requested:number;pointRequests:number;footprintPending:number;overflow:number;solved:number;unresolved:number;detail:readonly number[]|null}>>();
  private receiptIssued=new Map<"world"|"screen",number>();
@@ -250,15 +263,29 @@ export class GiSourceExactFallback {
    // shared ordinary surface; mark that completion as FIELD, never F90.
    const usesSceneField=(!capture)&&transport.explicitQualificationReadbackCommandId!==command.id&&context.lightingField!=null;
    const currentProfileContext=usesSceneField?context:{...context,lightingField:null};
-   const receiptFlags=Number(capture)|(Number(qualification)<<1)|(batch?4:0)|(usesSceneField?16:0)|(detail?32:0);
+   const receiptFlags=Number(capture)|(Number(qualification)<<1)|(batch?4:0)|(usesSceneField?16:0)|(detail?32:0)|Number((context.lights.source?.elements.length??0)>0)*64|Number(context.directEnvironment??(context.physical!==null))*128;
    const cfgFor=(d:GiSourceExactDomain)=>batch&&d.domain==="screen"?own.cfgScreen:own.cfg;
-   for(const d of domains){const cfg=command.allocateStagingSlice(new Uint32Array([d.capacity,capacity,Number(d.domain==="screen"),receiptFlags,range?.base??0,range?.count??d.capacity,Number(prefilled&&d.primaryFacts!==undefined&&d.primaryRays!==undefined),0]),4,65536);command.copyBufferToBuffer(cfg.buffer,cfg.offset,cfgFor(d),0,32);}
+   for(const d of domains){const cfg=command.allocateStagingSlice(new Uint32Array([d.capacity,capacity,Number(d.domain==="screen"),receiptFlags,range?.base??0,range?.count??d.capacity,Number(prefilled&&d.primaryFacts!==undefined&&d.primaryRays!==undefined),d.cardScreen?d.cardScreen.spp|(d.cardScreen.octSize<<8):0]),4,65536);command.copyBufferToBuffer(cfg.buffer,cfg.offset,cfgFor(d),0,32);}
    command.clearBuffer(own.counters);
+   // Same current medium bounds publication as the exact remainder. The
+   // current card may not certify its own hidden dielectric origin.
+   const cardField=usesSceneField&&context.lightingField?.coarseAtlas===true&&context.lightingField.commandId===command.id?context.lightingField:null;
+   const cardBounds=cardField&&context.mediumBounds?.complete===true&&(!medium||context.physical)?transport.ensureMediumBounds(command,context.mediumBounds,cardField.lease,context.query):null;
+   const cardRoutes=domains.map(d=>cardField&&d.primaryFacts&&d.primaryRays&&(d.cardScreen||d.cardWorld)?cardProgram(device,d.domain==="screen",context.physical!==null):null);
    const group=(pipe:GPUComputePipeline,entries:GPUBindGroupEntry[])=>device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries});
    const b=(binding:number,buffer:GPUBuffer,size?:number)=>({binding,resource:{buffer,...(size!==undefined?{size}:{})}});
    const mark=command.beginComputePass({label:"GI exact fractional actual source demand"},400);
-   for(const d of domains){
+   for(const [domainIndex,d] of domains.entries()){
      if(range){mark.setPipeline(p.rangeArgs);mark.setBindGroup(0,group(p.rangeArgs,[b(0,d.counts),b(1,cfgFor(d)),b(2,own.rangeArgs)]));mark.dispatchWorkgroups(1);}
+     const card=cardRoutes[domainIndex]?.pipe;
+     if(card&&cardField&&cardBounds&&d.primaryFacts&&d.primaryRays){
+       mark.setPipeline(card);
+       mark.setBindGroup(0,group(card,[b(0,d.rays),b(1,d.hits),b(2,d.counts),b(3,d.primaryFacts),b(4,d.primaryRays),b(5,cardField.geometry),b(6,cardBounds.buffer,cardBounds.size),b(7,own.counters),b(8,cfgFor(d)),...(d.cardScreen?[b(9,d.cardScreen.dirs),b(10,d.cardScreen.probes)]:[b(9,d.cardWorld!.receiverSlots)])]));
+       if(context.physical){const v=context.physical;mark.setBindGroup(1,device.createBindGroup({layout:card.getBindGroupLayout(1),entries:[
+        {binding:0,resource:{buffer:v.parameters}},{binding:1,resource:v.luts.views.transmittance},{binding:2,resource:v.luts.views.irradiance},{binding:3,resource:v.luts.views.multiScattering},{binding:4,resource:v.luts.sampler},{binding:5,resource:{buffer:context.fog?.parametersBuffer??own.clearFog}}
+       ]}));}
+       mark.dispatchWorkgroupsIndirect(range?own.rangeArgs:d.dispatch,0);
+     }
      const markPipe=prefilled?p.prefill:p.compact;mark.setPipeline(markPipe);
      mark.setBindGroup(0,group(markPipe,[b(0,d.rays),b(1,d.hits),b(2,d.counts),b(3,context.worldQuery.shadowOpticsBuffer),b(4,own.counters),b(5,own.map),b(6,rays),b(7,cfgFor(d)),b(8,scratch?.primaryOrigins??own.originsDummy),...(prefilled?[b(9,d.primaryFacts??own.originsDummy),b(10,scratch!.hits),b(11,d.primaryRays??own.sourceRayDummy)]:[])]));
      mark.dispatchWorkgroupsIndirect(range?own.rangeArgs:d.dispatch,0);
@@ -270,7 +297,7 @@ export class GiSourceExactFallback {
    const canTrace=Boolean(scratch&&capacity>0&&context.query.standaloneTraceReady);
    const profile=canTrace?transport.prepareCurrentProfile(command,{...currentProfileContext}):null;
    if(profile?.failure!==null&&profile?.failure!==undefined)throw profile.failure;
-   const readiness=Object.freeze({commandId:command.id,capacity,profileReady:profile?.ready===true,skippedColdPrimary:canTrace&&profile!==null&&!profile.ready,qualificationRequested:qualification});
+   const readiness=Object.freeze({commandId:command.id,capacity,profileReady:profile?.ready===true,skippedColdPrimary:canTrace&&profile!==null&&!profile.ready,qualificationRequested:qualification,cardOwnerReady:!!cardBounds&&cardRoutes.every(r=>r?.pipe!==null&&r!==null),cardOwnerFailed:cardRoutes.some(r=>r?.failed===true)});
    for(const d of domains)this.lastPrimaryReadiness.set(d.domain,readiness);
    const clearReadiness=()=>{for(const d of domains)if(this.lastPrimaryReadiness.get(d.domain)===readiness)this.lastPrimaryReadiness.delete(d.domain);};command.observeSubmission({submitted:fence=>{void fence.catch(clearReadiness);},aborted:clearReadiness,failed:clearReadiness});
    let encodedWaves = 0;
@@ -414,7 +441,7 @@ export class GiSourceExactFallback {
      own.counters.size >= (batch ? 168 : 24)
    ) {
      const stride=detail?144:24;
-     const sliceBytes = stride * domains.length;
+     const sliceBytes = stride * domains.length+(detail?4:0);
      const staging = device.createBuffer({
        label: `GI fractional source qualification (${batch ? "combined" : domain.domain})`,
        size: sliceBytes,
@@ -424,6 +451,7 @@ export class GiSourceExactFallback {
        const srcOffset = batch && domains[idx]!.domain === "screen" ? 144 : 0;
        command.copyBufferToBuffer(own.counters, srcOffset, staging, idx * stride, stride);
      }
+     if(detail)command.copyBufferToBuffer(own.counters,73*4,staging,stride*domains.length,4);
      const promise = new Promise<boolean>((resolve) => {
        const cleanup = (): void => {
          staging.destroy();
@@ -448,7 +476,7 @@ export class GiSourceExactFallback {
                    const gpuPending = footprintPending + overflow + unresolved;
                    const ok = gpuPending === 0 && requestedCount === solved;
                    allOk = allOk && ok;
-                   const evidence=Object.freeze({commandId:command.id,requested:requestedCount,pointRequests:x[base+1]!,footprintPending,overflow,solved,unresolved,detail:detail?Array.from(x.slice(base+8,base+36)):null});
+                   const evidence=Object.freeze({commandId:command.id,requested:requestedCount,pointRequests:x[base+1]!,footprintPending,overflow,solved,unresolved,detail:detail?Array.from(x.slice(base+8,base+36)):null,...(detail&&!batch?{cardSolved:x[stride*domains.length/4]}:{})});
                    if(!this.stopped&&(this.lastQualificationByDomain.get(d.domain)?.commandId??-1)<=command.id)this.lastQualificationByDomain.set(d.domain,evidence);
                    const updatedTask = transport.resolveDomainGpuQualification(
                      command,

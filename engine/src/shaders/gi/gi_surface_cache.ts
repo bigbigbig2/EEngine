@@ -688,7 +688,7 @@ fn gi_clf_write_rgb(b:u32,v:vec3f){
 fn gi_clf_revoke(slot:u32,sourceCleared:bool){
  let b=gi_clf_base(slot);if b==0u{return;}
  gi_surface_cache_geometry[b]=0u;
- gi_surface_cache_geometry[b+1u]=select(gi_surface_cache_geometry[b+1u]&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT|32u),0u,sourceCleared);
+ gi_surface_cache_geometry[b+1u]=select(gi_surface_cache_geometry[b+1u]&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_SOURCE_EON|GI_CLF_OUTGOING_SUPPORT|32u),0u,sourceCleared);
  gi_surface_cache_geometry[b+11u]=0u;gi_surface_cache_geometry[b+28u]=0u;gi_surface_cache_geometry[b+26u]=0u;
  // Propagation maturity belongs to this actual lighting epoch, not to
  // the geometry's lifetime. Dirty/light invalidation must not lend a
@@ -699,7 +699,7 @@ fn gi_clf_revoke_atlas_direct(slot:u32,h:u32){
  let b=gi_clf_base(slot);
  if !gi_clf_indirect_predictor(slot,h){gi_clf_revoke(slot,false);return;}
  // Geometry/source unchanged: old I is now explicitly predictor only.
- gi_surface_cache_geometry[b+1u]=(gi_surface_cache_geometry[b+1u]&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT|GI_CLF_BRICK_EDGE|GI_CLF_INDEPENDENT_INDIRECT|GI_CLF_INDIRECT_MEDIUM|32u))|GI_CLF_INDIRECT_DIRTY;
+ gi_surface_cache_geometry[b+1u]=(gi_surface_cache_geometry[b+1u]&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_SOURCE_EON|GI_CLF_OUTGOING_SUPPORT|GI_CLF_BRICK_EDGE|GI_CLF_INDEPENDENT_INDIRECT|GI_CLF_INDIRECT_MEDIUM|32u))|GI_CLF_INDIRECT_DIRTY;
  gi_surface_cache_geometry[b+28u]=0u;gi_surface_cache_geometry[b+26u]=0u;
 }
 fn gi_clf_outgoing_material(m:GiSurfaceCacheMaterialValue)->bool{
@@ -742,7 +742,7 @@ fn gi_clf_observe(slot:u32,indirect:vec3f,local:vec3f,mx:vec3f,my:vec3f,mz:vec3f
  let brick=mediumQualified&&(bitcast<u32>(gi_surface_cache_world.sunDirection.w)&64u)!=0u;
  let wasMedium=(gi_surface_cache_geometry[b+27u]&4u)!=0u;
  if wasMedium&&!mediumQualified{return false;}
- if mediumQualified&&!wasMedium{gi_surface_cache_geometry[b]=0u;gi_surface_cache_geometry[b+11u]=0u;gi_surface_cache_geometry[b+1u]&=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT);gi_surface_cache_geometry[b+27u]|=4u;}
+ if mediumQualified&&!wasMedium{gi_surface_cache_geometry[b]=0u;gi_surface_cache_geometry[b+11u]=0u;gi_surface_cache_geometry[b+1u]&=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_SOURCE_EON|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT);gi_surface_cache_geometry[b+27u]|=4u;}
  let sample=select(indirect+local,indirect,brick);
  if !gi_clf_finite_rgb(sample){gi_clf_revoke(slot,false);return false;}
  let epoch=gi_surface_cache_geometry[h+14u];
@@ -760,7 +760,7 @@ fn gi_clf_observe(slot:u32,indirect:vec3f,local:vec3f,mx:vec3f,my:vec3f,mz:vec3f
  let oldStamp=gi_surface_cache_geometry[b];let frame=gi_surface_cache_geometry[h+3u];
  if !brick&&previousLevel!=level&&gi_surface_cache_geometry[b+11u]>0u{
    if level<previousLevel&&oldStamp>0u&&oldStamp<=frame+1u&&frame+1u-oldStamp<=16u{return false;}
-   gi_surface_cache_geometry[b+11u]=0u;gi_surface_cache_geometry[b]=0u;gi_surface_cache_geometry[b+1u]&=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT);
+   gi_surface_cache_geometry[b+11u]=0u;gi_surface_cache_geometry[b]=0u;gi_surface_cache_geometry[b+1u]&=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_SOURCE_EON|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT);
  }
  gi_surface_cache_geometry[b+27u]=(gi_surface_cache_geometry[b+27u]&0xffff00ffu)|(select(level,max(level,previousLevel),brick)<<8u);
  if brick{
@@ -963,7 +963,7 @@ fn gi_clf_publish(slot:u32,frame:u32){
      gi_surface_cache_geometry[source]==gi_surface_cache_geometry[h+2u]&&(state==GI_SURFACE_CACHE_STATE_READY||state==GI_SURFACE_CACHE_STATE_PENDING);
    let predictor=(flags&GI_CLF_INDIRECT_DIRTY)!=0u&&gi_clf_indirect_predictor(slot,h)&&gi_surface_cache_geometry[source]==gi_surface_cache_geometry[h+2u];
    if !independent&&!predictor{gi_surface_cache_geometry[b]=0u;}
-   gi_surface_cache_geometry[b+1u]=(flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT))|
+   gi_surface_cache_geometry[b+1u]=(flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_SOURCE_EON|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT))|
      select(0u,GI_CLF_INDEPENDENT_INDIRECT|GI_CLF_INDIRECT_MEDIUM|GI_CLF_BRICK_EDGE,independent||predictor)|select(0u,GI_CLF_INDIRECT_DIRTY,predictor);return;
  }
  if gi_surface_cache_geometry[b+26u]!=frame{return;}
@@ -995,7 +995,7 @@ fn gi_clf_publish(slot:u32,frame:u32){
    let Lo=directLo+(albedos.bounce/GI_SURFACE_CACHE_PI)*incoming;
    if gi_clf_finite_rgb(directLo)&&gi_clf_finite_rgb(Lo){gi_clf_write_rgb(b+17u,Lo);extra|=GI_CLF_OUTGOING_VALID;}
  }
- gi_surface_cache_geometry[b+1u]=(flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT))|select(GI_CLF_VALID,256u,!brick&&level<2u)|extra;
+ gi_surface_cache_geometry[b+1u]=(flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_SIMPLE|GI_CLF_SOURCE_EON|64u|128u|1024u|2048u|4096u|GI_CLF_OUTGOING_SUPPORT))|select(GI_CLF_VALID,256u,!brick&&level<2u)|extra;
  gi_surface_cache_geometry[b]=frame+1u;
  if (gi_surface_cache_geometry[b+1u]&GI_CLF_VALID)!=0u{atomicAnd(&gi_surface_cache_life[slot],~GI_SC_RAY_DEMAND);}
 }
@@ -1508,13 +1508,13 @@ fn gi_surface_cache_lookup_or_create_source(p:vec3f,n:vec3f,lod:u32,identity:vec
 }
 // Same retained-source row used by scene area demand and actual ray demand.
 // Only an actual source owner holding the CLAIMING key can write this sample.
-fn gi_surface_cache_write_retained_sample(slot:u32,identity:vec4u,geometry:vec4u,barycentric:vec4f,address:vec4u){
+fn gi_surface_cache_write_retained_sample(slot:u32,identity:vec4u,geometry:vec4u,barycentric:vec4f,address:vec4u,radius:f32){
  let b=gi_clf_base(slot);if b==0u{return;}
  for(var j=0u;j<4u;j++){
    gi_surface_cache_geometry[b+2u+j]=identity[j];gi_surface_cache_geometry[b+6u+j]=geometry[j];
    gi_surface_cache_geometry[b+12u+j]=bitcast<u32>(barycentric[j]);gi_surface_cache_geometry[b+16u+j]=address[j];
  }
- gi_surface_cache_geometry[b+1u]=32u;
+ gi_surface_cache_geometry[b+1u]=32u;gi_surface_cache_geometry[b+45u]=bitcast<u32>(radius);gi_surface_cache_geometry[b+47u]=0u;
 }
 // A true ordinary world hit goes directly to the existing stable retained
 // source owner. Never allocate anonymous SHaRC cells or self-trace a known
@@ -1534,7 +1534,7 @@ fn gi_surface_cache_request_current_source(p:vec3f,n:vec3f,identity:vec4u,geomet
  let h=gi_clf_header();let lod=gi_surface_cache_source_lod(p);
  let loc=gi_surface_cache_lookup_or_create_source(p,n,lod,identity,geometry,vec4u(geometry.z,bitcast<u32>(barycentric.y),bitcast<u32>(barycentric.z),u32(barycentric.w>0.0)),gi_surface_cache_geometry[h+3u]);
  if !loc.found{return false;}
- if loc.created{gi_surface_cache_write_retained_sample(loc.slot,identity,geometry,barycentric,address);}
+ if loc.created{gi_surface_cache_write_retained_sample(loc.slot,identity,geometry,barycentric,address,0.0);}
  atomicOr(&gi_surface_cache_life[loc.slot],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT|GI_SC_RAY_DEMAND);
  return true;
 }
@@ -5078,12 +5078,30 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
         // All ordinary field publishers consume the actual current source
         // publication. Missing/extended optical source is never a simple
         // outgoing receipt from the legacy packed material representation.
-        var ordinarySource=false;
+        var ordinarySource=false;var physicalEonSource=false;
         if hit.identity.z<arrayLength(&gi_surface_cache_birth_source_optics)/12u{
           let tag=gi_surface_cache_birth_source_optics[12u*hit.identity.z+5u];
-          ordinarySource=!gi_source_requires_exact_tag(tag);
+          ordinarySource=!gi_source_requires_exact_tag(tag);physicalEonSource=gi_source_eon_field_tag(tag);
         }
         gi_clf_mark_support(cellIndex,ordinarySource&&cellIndependentKind==0u&&(cellCoatWord&~0x30000000u)==0u,hit.identity.w);
+        let cb=gi_clf_base(cellIndex);
+        let captureCap=arrayLength(&gi_surface_cache_birth_materials)/3u;
+        let cAt=captureCap+i*2u;
+        if cb!=0u&&gi_atlas_is_static(retainedMeta)&&arrayLength(&gi_surface_cache_birth_materials)%3u==0u&&captureCap>=GI_SURFACE_CACHE_N_BIRTH&&i<captureCap&&cAt+1u<arrayLength(&gi_surface_cache_birth_materials)&&
+           ((hit.identity.w&${GPU_INSTANCE_FLAGS.NoSurfaceWeather}u)!=0u||all(gi_surface_weather.params.xyz<=vec3f(1e-4)))&&
+           gi_surface_cache_birth_materials[cAt+1u].diffuse.w==1.0{
+          let C=gi_surface_cache_birth_materials[cAt];let meta=gi_surface_cache_birth_materials[cAt+1u].diffuse;
+          let radius=bitcast<f32>(gi_surface_cache_geometry[cb+45u]);
+          // An authored EON graph has been proven independent of view/time
+          // and nonlocal source inputs. Other families need a true constant.
+          if (physicalEonSource&&radius>0.0)||((physicalEonSource||ordinarySource)&&meta.z==1.0){
+            gi_surface_cache_geometry[cb+1u]=(gi_surface_cache_geometry[cb+1u]&~(GI_CLF_SOURCE_SIMPLE|GI_CLF_OUTGOING_SUPPORT|GI_CLF_OUTGOING_VALID))|GI_CLF_SOURCE_EON;
+            let d=bitcast<vec4u>(C.diffuse);let sp=bitcast<vec4u>(C.emission);let n=bitcast<vec4u>(C.normal);
+            for(var q=0u;q<4u;q++){gi_surface_cache_geometry[cb+32u+q]=d[q];gi_surface_cache_geometry[cb+36u+q]=sp[q];gi_surface_cache_geometry[cb+40u+q]=n[q];}
+            gi_surface_cache_geometry[cb+44u]=bitcast<u32>(meta.x);gi_surface_cache_geometry[cb+46u]=bitcast<u32>(meta.z);
+            gi_surface_cache_geometry[cb+47u]=1u;
+          }
+        }
 
       }
       // Seed newborn cell E_ind from an adjacent converged LOD (+1 coarser first, then -1 finer)
@@ -6086,7 +6104,7 @@ fn gi_surface_cache_scene_demand(@builtin(global_invocation_id) id:vec3u){
    }
  }
  if ownsSample&&sampleValid{
-   gi_surface_cache_write_retained_sample(loc.slot,s.identity,s.geometry,s.barycentric,s.address);
+   gi_surface_cache_write_retained_sample(loc.slot,s.identity,s.geometry,s.barycentric,s.address,select(unpack2x16float(s.sourceFlags).y,0.0,attached));
  }
  if isNew{atomicOr(&gi_surface_cache_life[loc.slot],GI_SURFACE_CACHE_QUERIED_BIT|GI_SURFACE_CACHE_DIRECT_BIT);return;}
  // Existing cells can belong to another surface occupying the same spatial
@@ -6141,7 +6159,9 @@ fn gi_direct_birth_prepare(@builtin(global_invocation_id) id:vec3u){
    let distance=length(geom.position-gi_surface_cache_world.referenceCamera.xyz);
    let size=gi_surface_cache_cell_size(distance);let bits=bitcast<u32>(gi_surface_cache_world.sunDirection.w);
    let span=select(select(min(.45*size,.12),min(.45*size,.025),(bits&2u)==0u),min(.90*size,.55),(bits&1u)!=0u);
-   ray=GiSceneRay(vec4f(geom.position+geom.normal*span,0.0),vec4f(-geom.normal,2.0*span),vec4u(4u,1u,bitcast<u32>(0.25),0u));
+   let cardRadius=bitcast<f32>(gi_surface_cache_geometry[b+45u]);
+   let cardCapture=gi_atlas_is_static(gi_surface_cache_geometry[(GI_SURFACE_CACHE_CAPACITY+slot)*4u+3u])&&cardRadius>0.0&&cardRadius<=4.0;
+   ray=GiSceneRay(vec4f(geom.position+geom.normal*span,0.0),vec4f(-geom.normal,2.0*span),vec4u(4u,1u|select(0u,0x80000000u,cardCapture),bitcast<u32>(select(.25,cardRadius,cardCapture)),0u));
    hit.identity=vec4u(gi_surface_cache_geometry[b+2u],gi_surface_cache_geometry[b+3u],gi_surface_cache_geometry[b+4u],gi_surface_cache_geometry[b+5u]);
    hit.geometry=vec4u(gi_surface_cache_geometry[b+6u],gi_surface_cache_geometry[b+7u],gi_surface_cache_geometry[b+8u],gi_surface_cache_geometry[b+9u]);
    let bary=bitcast<vec4f>(vec4u(gi_surface_cache_geometry[b+12u],gi_surface_cache_geometry[b+13u],gi_surface_cache_geometry[b+14u],gi_surface_cache_geometry[b+15u]));

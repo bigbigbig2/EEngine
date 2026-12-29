@@ -912,7 +912,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.frameControl = this.allocate("frame control", 16, uniform);
       this.birthRaysBuffer = this.allocate("birth rays", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_RAY_BYTES, storage);
       this.birthHits = this.allocate("birth hits", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_HIT_BYTES, storage);
-      this.birthMaterials = this.allocate("birth materials", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_MATERIAL_BYTES, storageWrite);
+      this.birthMaterials = this.allocate("birth materials", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_MATERIAL_BYTES*3, storageWrite);
       this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS_RESPONSE * (48+(fieldFits?176:0)), storageWrite);
       this.splitRays = this.allocate("split CWBVH-8 rays", GI_SC_SPLIT_MAX_RAYS * GI_SC_SPLIT_RAY_BYTES, storage);
       this.splitHits = this.allocate("split CWBVH-8 hits", GI_SC_SPLIT_MAX_RAYS * GI_SC_SPLIT_HIT_BYTES, storage);
@@ -1455,6 +1455,12 @@ export class GiSurfaceCache extends GiGpuOwner {
     const plan=planGiSourceCards(records,source.geometryKeys&&rows?source.count:0,this.sourceCardCapacity,bounds,source.geometryKeys??new Uint32Array(),rows??new Uint32Array(),this.sourceCardPlan??undefined,dynamicMask);
     if(this.sourceCardPlan===null||plan.changed.length){this.sourceCardPlan=plan;this.sourceCardLayoutRevision++;}
     this.sourceCardRevision=revision;
+  }
+  /** The current ordinary owner publishes the actual descriptor before VG capture. */
+  sourceCardDescriptors(command:GPUCommandContext):Readonly<{buffer:GPUBuffer;offset:number;size:number;revision:number}>|undefined{
+    if(command.closed||!this.sourceCardPlan||!this.hasCurrentLightingField)return undefined;
+    this.publishSourceCards(command);
+    return Object.freeze({buffer:this.geometry,offset:GI_SURFACE_CACHE_CAPACITY*GI_SURFACE_CACHE_BASE_WORDS*4,size:this.sourceCardPlan.words.byteLength,revision:this.sourceCardLayoutRevision});
   }
   private publishSourceCards(command:GPUCommandContext):void{
     const plan=this.sourceCardPlan;if(!plan||this.sourceCardPublished===plan)return;
@@ -2211,7 +2217,6 @@ export class GiSurfaceCache extends GiGpuOwner {
     if(Boolean(this.hasCurrentLightingField)){
       if(sharedPass){sharedPass.end();sharedPass=undefined;}
       this.publishCurrentLightingField(command,serial,input);
-      this.consumeSourceRayDemand(command,input.query);
     }
     const sceneDemand=Boolean(this.hasCurrentLightingField)?input.sceneSurfaceDemand:null;
     if(sceneDemand){
@@ -2246,6 +2251,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       if(sceneDemand.dynamicSamples&&sceneDemand.dynamicArgs&&sceneDemand.dynamicCapacity)
         dispatchDemand(sceneDemand.dynamicSamples,sceneDemand.dynamicArgs,sceneDemand.dynamicCapacity);
     }
+    if(this.hasCurrentLightingField)this.consumeSourceRayDemand(command,input.query);
     // Pass 1 (Scope 326): resetQueues -> 128-WG active-bitset decay -> 1-WG in-place queue compaction + indirect args.
     // Ended strictly BEFORE any dispatchWorkgroupsIndirect(this.counters, ...) to satisfy WebGPU sync-scope validation.
     let pass = sharedPass ?? command.beginComputePass({ label: "GI/World" }, 326);
@@ -2281,10 +2287,10 @@ export class GiSurfaceCache extends GiGpuOwner {
         const priorBirthHits=this.lastBirthHitBuffer;
         this.lastBirthHitBuffer=birthHits;
         command.observeSubmission({submitted:()=>{},aborted:()=>{this.lastBirthHitBuffer=priorBirthHits;},failed:()=>{this.lastBirthHitBuffer=null;}});
-        command.clearBuffer(this.birthMaterials, 0, birthCount * GI_SCENE_MATERIAL_BYTES);
+        command.clearBuffer(this.birthMaterials);
         input.materials.encode(command,birthHits,this.birthMaterials,false,
           input.materials.virtual?input.feedback:undefined,birthCount,
-          undefined,this.counters,16,324,"GI",undefined,0,0,undefined,0,birthHeightContext);
+          undefined,this.counters,16,324,"GI",undefined,0,0,undefined,0,birthHeightContext,undefined,0,GI_SURFACE_CACHE_N_BIRTH);
       }
     }
     // Actual retained source birth and ordinary field update are independent
@@ -2480,7 +2486,7 @@ export class GiSurfaceCache extends GiGpuOwner {
         const sourceService=input.sourceExact;
         if(sourceService){
           pass.end();
-          const exactDomain:GiSourceExactDomain={domain:"world",rays:this.splitRays,hits:this.splitHits,counts:this.splitCounters,dispatch:this.splitIndirect,capacity:canonicalWorldReady?sourceScratch!.capacity:GI_SC_SPLIT_MAX_RAYS,...(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?{primaryFacts:sourceScratch.facts,primaryRays:sourceScratch.rays}:{})};
+          const exactDomain:GiSourceExactDomain={domain:"world",rays:this.splitRays,hits:this.splitHits,counts:this.splitCounters,dispatch:this.splitIndirect,capacity:canonicalWorldReady?sourceScratch!.capacity:GI_SC_SPLIT_MAX_RAYS,...(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?{primaryFacts:sourceScratch.facts,primaryRays:sourceScratch.rays,cardWorld:{receiverSlots:this.updateQueue}}:{})};
           const complete=(admitted:boolean)=>{
             // Canonical deferred F90/Glass are actual Unknown hit records.
             // A cold residual cannot erase completed ordinary current facts

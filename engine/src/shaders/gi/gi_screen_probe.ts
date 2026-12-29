@@ -2088,6 +2088,9 @@ ${GI_SOURCE_EXACT_TAG_WGSL}
  // A second near gap can skip a real adjacent glass entry before its back face.
  gi_primary_rays[lane]=GiSceneRay(vec4f(ray.point,0.0),vec4f(ray.vector,512.0),vec4u(4u,11u,bitcast<u32>(-1.0),0u));
  gi_compact_fact_store_raw(lane,cap,fact);
+ let ng=select(-hit.worldGeomNormal,hit.worldGeomNormal,dot(hit.worldGeomNormal,-ray.vector)>0.0);
+ let ns=select(-hit.worldNormal,hit.worldNormal,dot(hit.worldNormal,ng)>0.0);
+ gi_compact_fact_store_raw_normals(lane,cap,select(vec3f(0),ng,hit.hit&&fact.identity.x==1u),pack2x16snorm(gi_probe_oct_encode(ns)));
 
  if q.status==RFR_QUERY_HIT&&fact.identity.x!=1u{hit.hit=false;hit.escaped=false;}
  if hit.hit{

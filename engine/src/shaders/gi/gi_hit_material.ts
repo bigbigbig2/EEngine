@@ -71,6 +71,11 @@ ${program.virtualTextures ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
 ${program.source}
 ${height ? AUTHORED_HEIGHT_BUMP_WGSL : ""}
 ${coverage ? nativeCoverageEvaluationWgsl(program) : ""}
+// The same actual Native evaluation also serves physical source cards.
+var<private> gi_card_native0:vec4f;
+var<private> gi_card_native1:vec4f;
+var<private> gi_card_native2:vec4f;
+var<private> gi_card_native3:vec4f;
 struct GiHitMaterial {
   diffuse: vec3f,
   emission: vec3f,
@@ -189,6 +194,24 @@ fn gi_hit_material(base: u32, inputs: NativeMaterialInputs${height ? ", baseNorm
   let emission = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
   let normal = select(vec3f(0.0, 0.0, 1.0), ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")},
     ${scalar("normalTSValidity", "1.0")} > 0.5);
+  // Physical base closure before legacy packing, with the same filtered
+  // normal variance and actual F90 as the Native exact ray owner.
+  let cardRoughInput=clamp(${scalar("roughness","1.0")},.002,1.0);
+  let cardA=cardRoughInput*cardRoughInput;
+  let cardRough=clamp(sqrt(sqrt(cardA*cardA+variance)),.002,1.0);
+  let cardF0=mix(dielectricF0,min(color,vec3f(1.0)),metallic);
+  let cardSupported=coat==0.0&&clamp(${scalar("anisotropyStrength","0.0")},0.0,1.0)==0.0&&
+     clamp(${scalar("thinFilmWeight","0.0")},0.0,1.0)==0.0&&clamp(${scalar("fuzzWeight","0.0")},0.0,1.0)==0.0&&
+     clamp(${scalar("translucencyWeight","0.0")},0.0,1.0)==0.0&&clamp(${scalar("transmission","0.0")},0.0,1.0)==0.0&&
+     all(clamp(${vector("f82Tint","vec3f(1.0)")},vec3f(0),vec3f(1))==vec3f(1))&&all(emission==vec3f(0))&&
+     all(baseDiff>=vec3f(0))&&all(baseDiff<=vec3f(3.402823466e38))&&all(cardF0>=vec3f(0))&&all(cardF0<=vec3f(1))&&
+     ((all(cardF0==vec3f(0))&&fractionalF90==0.0)||cardRough*cardRough>=.25);
+  if cardSupported{
+    gi_card_native0=vec4f(baseDiff,eon);gi_card_native1=vec4f(cardF0,fractionalF90);gi_card_native2=vec4f(normal,cardRough);
+    // No source-point substitution for a varying graph or tangent normal.
+    let constantMaterial=${!height&&!program.virtualTextures&&!program.instanceInputs&&program.textureQueries.every(n=>n===0)&&program.productQueries.every(n=>n===0)&&program.inputs.every(i=>i.domain==="dynamic")?"true":"false"}&&all(normal==vec3f(0,0,1));
+    gi_card_native3=vec4f(ao,0.0,f32(constantMaterial),1.0);
+  }
   return GiHitMaterial(baseDiff * tirRatio * coatTrans, emission, normal, bitcast<f32>(specWord), bitcast<f32>(sourceCoatWord));
   `}
 }`}

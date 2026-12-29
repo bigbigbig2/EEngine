@@ -175,7 +175,7 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     // This native target includes an actual eligible closed optical source.
     // Do not time a merely compiled local profile with the old Native owner.
     const localGlass=owner?.lastCommandReceipt?.commandId===command?owner.lastCommandReceipt.broadReadiness?.glass??null:null;
-    const localGlassReady=!!(localGlass?.routeLocal&&localGlass?.localPrepared&&localGlass?.solidOptical&&localGlass?.localSolidSources>0);
+    const localGlassReady=!!(localGlass?.routeLocal&&localGlass?.localPrepared&&localGlass?.solidOptical&&localGlass?.multiInterfacePrefixReady&&localGlass?.localSolidSources>0);
     const ready=Boolean(rasterReady&&localGlassReady&&command!==null&&world?.active&&screen?.active&&world.commandId===command&&screen.commandId===command&&world.legacyOrdinaryDispatches===0&&screen.legacyOrdinaryDispatches===0&&actualWorld.dispatched&&actualScreen.dispatched&&!q.active&&!q.queued&&!q.failed);
     // Timing readiness is only the actual production chain, never a
     // correctness/quality certificate. Genuine unsupported/remaining
@@ -570,13 +570,37 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
       if(ownersActive&&candidateTailPreflight.length<2){
         // Exactly one same-current production frame with the original
         // source field enabled, and the real before/after survivor counts.
-        const owner=renderer._defaultViewState.secondaryTransport;owner.sourceExactQualificationDetailsEnabled=true;
-        let observed;try{observed=await step(0,false);await renderer.device.queue.onSubmittedWorkDone();}finally{owner.sourceExactQualificationDetailsEnabled=false;}
+        const owner=renderer._defaultViewState.secondaryTransport,device=renderer.device;owner.sourceExactQualificationDetailsEnabled=true;
+        // In this same untimed qualification frame, copy the real local-prefix
+        // counters before its scratch can be reused. The callback intentionally
+        // disables pass coalescing only for this diagnostic invocation.
+        const oldEncode=owner.encode,ownEncode=Object.prototype.hasOwnProperty.call(owner,"encode"),prefixReads=[];
+        owner.encode=function(command,input,...rest){
+          if(input.consumerDomain!=="glass")return oldEncode.call(this,command,input,...rest);
+          return oldEncode.call(this,command,{...input,diagnosticLocalRoute:(cmd,x)=>{
+            if(!x.localDebt)return;
+            const read=device.createBuffer({size:64,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+            cmd.copyBufferToBuffer(x.localDebt,0,read,0,64);
+            const row={read,depth:x.depth,aborted:false};prefixReads.push(row);cmd.onAborted.addOne(()=>{row.aborted=true;read.destroy();});
+          }},...rest);
+        };
+        const prefixProof={encodedSlices:0,actualPaths:0,physicalEvents:0,sourceDebts:0,multiInterfaceEvents:0};
+        let observed;
+        try{
+          observed=await step(0,false);await device.queue.onSubmittedWorkDone();
+          for(const row of prefixReads){if(row.aborted)continue;await row.read.mapAsync(GPUMapMode.READ);
+            const v=new Uint32Array(row.read.getMappedRange());prefixProof.encodedSlices++;prefixProof.actualPaths+=v[13];prefixProof.physicalEvents+=v[12];prefixProof.sourceDebts+=v[7];row.read.unmap();}
+          prefixProof.multiInterfaceEvents=prefixProof.physicalEvents-prefixProof.actualPaths;
+        }finally{
+          owner.sourceExactQualificationDetailsEnabled=false;if(ownEncode)owner.encode=oldEncode;else delete owner.encode;
+          for(const row of prefixReads)if(!row.aborted)row.read.destroy();
+        }
         const expected=observed.transport.canonicalOwners.command;
         const until=performance.now()+3000;
         while(performance.now()<until&&["world","screen"].some(d=>owner.sourceExactQualificationCounters?.get(d)?.commandId!==expected||!owner.sourceExactQualificationCounters?.get(d)?.detail))await new Promise(r=>setTimeout(r,10));
-        const actual=canonicalOwners();
+        const actual={...canonicalOwners(),actualLocalPrefix:prefixProof};
         candidateTailPreflight.push(actual);
+        if(!prefixProof.actualPaths||!prefixProof.physicalEvents)throw Error("actual multi-interface local prefix produced no event; no timing "+JSON.stringify(actual));
         // Both actual ordinary products and original source proof must
         // exist. A real remaining complex tail is evidence, not a reason
         // to retime, reseed, or silently replace an unknown sample.

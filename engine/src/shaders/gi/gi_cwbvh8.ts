@@ -3120,7 +3120,8 @@ ${input?.load ?? /* wgsl */ `
   let rayDirection = ray.directionFar.xyz;
   let cone=bitcast<f32>(ray.rules.z);
   // A negative marker denotes a real point integral, not a camera footprint.
-  let radius = select(clamp(cone * hit.surface.x, 0.0001, 0.25),0.0,cone<0.0);
+  let sourceCardCapture=(ray.rules.y&0x80000000u)!=0u&&(ray.rules.y&GI_RAY_SURFACE_SPAWN_BIT)==0u;
+  let radius = select(select(clamp(cone * hit.surface.x, 0.0001, 0.25),0.0,cone<0.0),clamp(cone,0.0001,4.0),sourceCardCapture);
   let p0 = frame_vertex_position_v5(vertex, meshlet, format, corners.x);
   let p1 = frame_vertex_position_v5(vertex, meshlet, format, corners.y);
   let p2 = frame_vertex_position_v5(vertex, meshlet, format, corners.z);

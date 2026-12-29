@@ -31,7 +31,7 @@ test("integer quota retains positive per-cluster support without capacity overfl
   }
  }
 });
-test("systematic rotation covers every stratum including both authored sides with no permanent prefix",()=>{
+test("dynamic attachment systematic strata cover both authored sides",()=>{
  for(const total of [1,2,3,17,39,128,8131])for(const n of [1,2,13,51]){
   if(n>total)continue;
   const span=Math.ceil(total/n),visited=new Set();
@@ -50,14 +50,15 @@ test("shader actual geometry path uses retained source primitive, authored windi
  const w=giSceneSurfaceDemandWgsl(1,true);
  assert.match(w,/frame_vertex_position_v5\(vert,mesh,format,idx\.x\)/);
  assert.match(w,/directory\[segment\+srcBase\+k\]/);
- assert.match(w,/normalize\(cross\(b-a,c-a\)\)\*select\(1.0,-1.0,reverse\)/);
+ assert.match(w,/cardNormal=normalize\(crossN\)/);
+ assert.match(w,/normal=cardNormal\*select\(1.0,-1.0,reverse\)/);
  assert.equal(GI_SCENE_SURFACE_SAMPLE_BYTES,96);
- assert.match(w,/vec4f\(bary,f32\(!reverse\)\)/);
- assert.match(w,/vec4u\(segment,\(row<<7u\)\|lo,task.address.x,task.source.w\)/);
+ assert.match(w,/vec4f\(rep.bary,f32\(!reverse\)\)/);
+ assert.match(w,/vec4u\(cardSegment,\(cardRow<<7u\)\|cardTriangle,cardTask.address.x,cardTask.source.w\)/);
  assert.match(GI_SCENE_SURFACE_KNOWN_HIT_WGSL,/out.hit.surface=vec4f\(span,w.yz,front\)/);
  assert.match(GI_SCENE_SURFACE_KNOWN_HIT_WGSL,/out.hit.work=vec4u\(s.address.w,0x80000000u\|s.address.z,s.address.x,0u\)/);
  assert.match(w,/out>=capacity/);
- assert.match(w,/vec4u\(task\.source\.x,task\.source\.y,origPrim\[lo\],task\.source\.z\)/);
+ assert.match(w,/vec4u\(cardTask\.source\.x,cardTask\.source\.y,cardPrimitive,cardTask\.source\.z\)/);
  assert.match(GI_SCENE_SURFACE_DEMAND_ARGS_WGSL,/args\[3\]=n/);
 });
 
@@ -91,12 +92,30 @@ test("dynamic storage has an independent real owner budget and does not inflate 
  assert.equal(GiSceneSurfaceDemand.dynamicAllocationBytes(1024),1024*244+128);
 });
 
-test("immutable static area publication is admitted once, actual dynamic attachments and full clear retain service",()=>{
+test("immutable static chart publication is admitted once, actual dynamic attachments and full clear retain service",()=>{
  const producer=readFileSync(new URL("../../src/render/gi/GiSceneSurfaceDemand.ts",import.meta.url),"utf8");
  const cache=readFileSync(new URL("../../src/render/gi/GiSurfaceCache.ts",import.meta.url),"utf8");
  assert.match(producer,/generatedKey===currentKey&&!rotate[\s\S]*?return \{\.\.\.publication,staticRevision:this.staticPublicationSerial\}/);
  assert.match(producer,/this.generatedFrame=frameIndex;this.staticPublicationSerial\+\+/);
- assert.match(cache,/if\(sceneDemand.staticRevision===undefined\|\|prior\?\.samples!==sceneDemand.samples\|\|prior.revision!==sceneDemand.staticRevision\)/);
+ assert.match(cache,/if\(sceneDemand.staticRevision===undefined\|\|prior\?\.samples!==sceneDemand.samples\|\|prior.revision!==sceneDemand.staticRevision/);
  assert.match(cache,/invalidateFull\(command: GPUCommandContext\): void \{\s*this.lastStaticSceneDemand=null/);
  assert.match(cache,/if\(sceneDemand.dynamicSamples&&sceneDemand.dynamicArgs&&sceneDemand.dynamicCapacity\)/);
+});
+
+test("static card births use only true triangle shell/cell portions, never random stratum or inflated area",()=>{
+ const w=giSceneSurfaceDemandWgsl(1,true);
+ assert.match(w,/card_clip\(card_clip\(row,qu/);
+ assert.match(w,/card_clip\(card_clip\(column,qz/);
+ assert.match(w,/gi_atlas_lod\(p,params.camera.xyz\)!=lod\|\|any\(gi_card_cell\(q,side,lod\)!=cell\)/);
+ assert.match(w,/card_visit\(card_shell_rep\(cell,lod\)/);
+ assert.match(w,/sum\*cardArea/);
+ assert.match(w,/@binding\(11\) var<storage,read> sourceCards/);
+ assert.match(w,/card_radius_bits\(radius\)/);
+ assert.match(w,/unpack2x16float\(bits\).x>radius/);
+ assert.match(w,/all\(n==m.xyz\)/);
+ assert.match(w,/atomicAdd\(&receipt\[7\],1u\)/);
+ assert.doesNotMatch(w,/reverseBits\(sampleIndex\)/);
+ assert.match(giSceneSurfaceDemandWgsl(1,true,true),/reverseBits\(sampleIndex\)/);
+ const owner=readFileSync(new URL("../../src/render/gi/GiSceneSurfaceDemand.ts",import.meta.url),"utf8");
+ assert.doesNotMatch(owner,/ROTATION_FRAMES/);
 });

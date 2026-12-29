@@ -3,7 +3,7 @@ import {GI_SURFACE_ATTACHMENT,GI_SURFACE_CACHE_PRIVATE_LAYOUT,GI_COARSE_SURFACE_
 /** Compact read-side projection of the existing Surface Cache, not a second
  * lighting solver. Rows share its actual geometry/source identity planes.
  * Appended after source state, located from the real arena footer. */
-export const GI_CURRENT_LIGHTING_FIELD_WORDS=32;
+export const GI_CURRENT_LIGHTING_FIELD_WORDS=48;
 export const GI_CURRENT_LIGHTING_FIELD_HEADER_WORDS=16;
 /** Optional current scene caustics bank: E_RGB, world directional mean,
  * current frame stamp, actual support/ownership flags. Allocated only for
@@ -300,7 +300,14 @@ fn gi_clf_atlas_direct(slot:u32,h:u32)->GiAtlasDirect{
  out.valid=gi_clf_finite_rgb(out.localE)&&gi_clf_finite_rgb(out.solarE)&&all(abs(out.localMean)<=vec3f(1.001));
  return out;
 }
-fn gi_current_coarse_field(p:vec3f,n:vec3f,id:vec4u,geo:vec4u,lease:u32,internalWorld:bool)->GiCurrentLightingField{
+fn gi_clf_card_material_support(slot:u32,p:vec3f,id:vec4u,geo:vec4u,footprint:f32)->bool{
+ let b=gi_clf_base(slot);if b==0u||(${bufferName}[b+1u]&GI_CLF_SOURCE_EON)==0u||${bufferName}[b+47u]!=1u{return false;}
+ let src=GI_CLF_CAPACITY*9u+slot*7u;if ${bufferName}[src+2u]!=id.z{return false;}
+ if ${bufferName}[b+46u]==bitcast<u32>(1.0){return true;}
+ let capture=bitcast<f32>(${bufferName}[b+45u]);
+ return all(vec2u(${bufferName}[src+5u],${bufferName}[src+6u])==geo.zw)&&capture>0.0&&capture<=4.0&&distance(p,gi_clf_rgb(slot*4u))+capture<=footprint;
+}
+fn gi_current_coarse_field_mode(p:vec3f,n:vec3f,id:vec4u,geo:vec4u,lease:u32,internalWorld:bool,captureProduct:bool,footprint:f32)->GiCurrentLightingField{
  var out:GiCurrentLightingField;let h=gi_clf_header();
  if h==0u||lease==0u||lease!=${bufferName}[h+2u]||(${bufferName}[h+15u]&16u)==0u||!gi_clf_coarse_surface_eligible(id)||
     !all(abs(p)<vec3f(1.0e8))||!all(abs(n)<=vec3f(1.0001))||dot(n,n)<.999{return out;}
@@ -319,10 +326,18 @@ fn gi_current_coarse_field(p:vec3f,n:vec3f,id:vec4u,geo:vec4u,lease:u32,internal
    var localLow=vec3f(3.402823466e38);var localHigh=vec3f(0);var solarLow=localLow;var solarHigh=localHigh;
    var directionLow=vec3f(1);var directionHigh=vec3f(-1);
    var nearDirect=false;
+   // Choose the physical material donor while walking the same four geometry
+   // neighbours, BEFORE loading expensive lighting/moments. Unsupported
+   // sources do not pay both a field solve and the real exact remainder.
+   var picks:array<GiCardPick,4>;
    for(var corner=0u;corner<4u;corner++){
      let cell=gi_card_project(card,lo+vec2i(i32(corner&1u),i32(corner>>1u)),side,lod);
-     let pick=gi_clf_card_pick(card,cell,side,lod,p,n,id,geo,h,span);
-     let slot=pick.slot;let w=pick.w;if !(w>0.0){continue;}
+     let pick=gi_clf_card_pick(card,cell,side,lod,p,n,id,geo,h,span);picks[corner]=pick;
+     if pick.w>anchorWeight&&(!captureProduct||gi_clf_card_material_support(pick.slot,p,id,geo,footprint)){anchorWeight=pick.w;anchor=pick.slot;}
+   }
+   if anchor>=GI_ATLAS_SLOTS{continue;}
+   for(var corner=0u;corner<4u;corner++){
+     let pick=picks[corner];let slot=pick.slot;let w=pick.w;if !(w>0.0){continue;}
      structuralWeight+=w;
      let b=gi_clf_base(slot);
      if select(gi_clf_indirect_current(slot,h),gi_clf_indirect_predictor(slot,h),internalWorld){
@@ -338,7 +353,6 @@ fn gi_current_coarse_field(p:vec3f,n:vec3f,id:vec4u,geo:vec4u,lease:u32,internal
        }
      }
      normal+=w*gi_clf_oct(${bufferName}[slot*4u+3u]);
-     if w>anchorWeight{anchorWeight=w;anchor=slot;}
      let D=gi_clf_atlas_direct(slot,h);
      if D.valid{
        directWeight+=w;directCount++;directLocal+=w*D.localE;directSolar+=w*D.solarE;
@@ -388,7 +402,11 @@ fn gi_current_coarse_field(p:vec3f,n:vec3f,id:vec4u,geo:vec4u,lease:u32,internal
  }
  // A cold ordinary field cannot suppress an independently represented
  // forward-only photon source at this actual physical receiver.
+ if captureProduct{return out;}
  return gi_clf_complete_incident_singular(out,p,n,id,geo,h);
+}
+fn gi_current_coarse_field(p:vec3f,n:vec3f,id:vec4u,geo:vec4u,lease:u32,internalWorld:bool)->GiCurrentLightingField{
+ return gi_current_coarse_field_mode(p,n,id,geo,lease,internalWorld,false,0.0);
 }
 fn gi_current_coarse_indirect_field(p:vec3f,n:vec3f,id:vec4u,geo:vec4u,lease:u32)->GiCurrentLightingField{
  return gi_current_coarse_field(p,n,id,geo,lease,false);

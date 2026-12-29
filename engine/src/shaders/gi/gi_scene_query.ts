@@ -47,6 +47,10 @@ fn gi_compact_fact_load(index:u32,capacity:u32)->GiSceneHitFact{
   let at=index*20u;
   return GiSceneHitFact(gi_compact_fact_vec(at),gi_compact_fact_vec(at+4u),bitcast<vec4f>(gi_compact_fact_vec(at+8u)),bitcast<vec4f>(gi_compact_fact_vec(at+12u)),gi_compact_fact_vec(at+16u));
 }
+fn gi_compact_geometric_raw_words(index:u32,capacity:u32)->vec4u{
+  if !gi_compact_fact_valid(index,capacity){return vec4u(0);}
+  return gi_compact_fact_vec(arrayLength(&${bufferName})-4u-capacity*4u+index*4u);
+}
 fn gi_compact_geometric_load(index:u32,capacity:u32)->vec4f{
   if !gi_compact_fact_valid(index,capacity){return vec4f(0.0);}
   return bitcast<vec4f>(gi_compact_fact_vec(arrayLength(&${bufferName})-4u-capacity*4u+index*4u));
@@ -77,6 +81,12 @@ fn gi_compact_fact_store_raw(index:u32,capacity:u32,f:GiSceneHitFact){
   if !gi_compact_fact_valid(index,capacity){return;}
   let at=index*20u;
   gi_compact_fact_put(at,f.identity);gi_compact_fact_put(at+4u,f.geometry);gi_compact_fact_put(at+8u,bitcast<vec4u>(f.surface));gi_compact_fact_put(at+12u,bitcast<vec4u>(f.uvUnknown));gi_compact_fact_put(at+16u,f.work);
+}
+// Raw canonical source geometry: true authored geometric normal and the
+// existing true smooth normal, encoded in its raw integer lane. The precise
+// material owner overwrites this whole sidecar after attribute resolution.
+fn gi_compact_fact_store_raw_normals(index:u32,capacity:u32,n:vec3f,smoothWord:u32){
+  if gi_compact_fact_valid(index,capacity){gi_compact_fact_put(arrayLength(&${bufferName})-4u-capacity*4u+index*4u,vec4u(bitcast<vec3u>(n),smoothWord));}
 }
 fn gi_compact_fact_store(index:u32,capacity:u32,h:GiSceneHit){
   if !gi_compact_fact_valid(index,capacity){return;}

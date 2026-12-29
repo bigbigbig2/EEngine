@@ -553,6 +553,14 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
   gi_materials[index].diffuse = vec4f(material.diffuse, ${needsRayContext ? "GI_MATERIAL_RAY_DEPENDENT" : program.outputs._eeClosureDistribution!==undefined ? "select(GI_MATERIAL_RAY_DEPENDENT,GI_MATERIAL_CACHEABLE,(bitcast<u32>(material.packedCoat)&0x10000000u)!=0u)" : "GI_MATERIAL_CACHEABLE"});
   gi_materials[index].emission = vec4f(material.emission, material.packedCoat);
   gi_materials[index].normal = vec4f(mapped, material.packedSpec);
+  // Same Native graph invocation. Normal consumers bind one record per hit;
+  // the actual card birth binds an appended two-record capture per row.
+  let cardCap=arrayLength(&gi_materials)/3u;
+  if arrayLength(&gi_materials)%3u==0u&&cardCap>=arrayLength(&gi_hits)&&index<cardCap&&gi_card_native3.w==1.0{
+    let at=cardCap+index*2u;
+    gi_materials[at]=GiSceneMaterial(gi_card_native0,gi_card_native1,vec4f(mapped,gi_card_native2.w));
+    gi_materials[at+1u]=GiSceneMaterial(gi_card_native3,vec4f(0),vec4f(0));
+  }
 `}
 `}
 }

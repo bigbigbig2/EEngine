@@ -79,6 +79,14 @@ const entries = [
     description: "Actual cooked authored WPO geometry through real standalone and inline world query with same-command wind and independent source reference."
   }),
   Object.freeze({
+    name:"card-endpoint-current",
+    file:"engine/tests/oracle/card-endpoint-current-gpu.mjs",
+    entry:"runCardEndpointCurrentGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual Native texture capture and current card source endpoint; exact primitive, real angular footprint and retained unknown/unsupported controls.",
+    timeoutMs:90000
+  }),
+  Object.freeze({
     name:"current-field-front-end",
     file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
     entry:"runCurrentPlaneOwner",

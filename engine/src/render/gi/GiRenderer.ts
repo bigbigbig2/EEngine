@@ -1018,7 +1018,7 @@ export class GiRenderer {
               const bankCount=generation.query.residentBankCount;
               const current=this.sceneSurfaceDemand;
               if(current?.bankCount===bankCount){
-                sceneSurface=current.encode(command,generation.query,refCam,this.sceneSurfaceDemandRevision,frame.sampleFrameIndex,this.packedDynamicMask,this.sceneSurfaceDemandGeometryRevision,!this.graphics.vram_governor.underPressure&&this.graphics.vram_governor.transportAvailableBytes>GiSceneSurfaceDemand.dynamicAllocationBytes(current.capacity));
+                sceneSurface=current.encode(command,generation.query,refCam,this.sceneSurfaceDemandRevision,frame.sampleFrameIndex,this.packedDynamicMask,this.sceneSurfaceDemandGeometryRevision,!this.graphics.vram_governor.underPressure&&this.graphics.vram_governor.transportAvailableBytes>GiSceneSurfaceDemand.dynamicAllocationBytes(current.capacity),surfaceCache.sourceCardDescriptors(command));
               }else if(this.sceneSurfaceDemandPending===null&&bankCount>=1&&bankCount<=4&&!this.graphics.vram_governor.underPressure&&
                   this.graphics.vram_governor.transportAvailableBytes>GiSceneSurfaceDemand.allocationBytes()){
                 const promise=GiSceneSurfaceDemand.create(this.graphics.device,this.graphics.resource_accounting,bankCount).then(owner=>{
