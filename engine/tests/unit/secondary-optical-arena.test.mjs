@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 const incident=fs.readFileSync(new URL('../../src/shaders/gi/gi_forward_incident.ts',import.meta.url),'utf8');
 const seed=fs.readFileSync(new URL('../../src/shaders/gi/gi_forward_secondary.ts',import.meta.url),'utf8');
-const medium=fs.readFileSync(new URL('../../src/shaders/gi/gi_secondary_medium_segment.ts',import.meta.url),'utf8');
+import {secondaryMediumSegmentWgsl} from '../../.test-dist/shaders/gi/gi_secondary_medium_segment.js';
+import {GI_DELTA_SOURCE_ENABLED} from '../../.test-dist/shaders/gi/gi_forward_delta_source.js';
 test('one optical arena guarantees every admitted path and frontier lane independent worst case storage',()=>{
  for(const C of [1,63,64,129,98304]) for(const d of [false,true]) for(const u of [false,true]) for(const m of [false,true]){
    const common=[1,1+4*C];const stackHeader=[common[1],common[1]+(d?C:0)];
@@ -34,7 +35,14 @@ test('folded RGB optical event has the same transport as independently applied s
  assert.match(incident,/nextL=previousL.rgb\+previousBeta.rgb\*s;let nextBeta=previousBeta.rgb\*t/);
  assert.match(seed,/local=prior.local.rgb\+prior.throughput.rgb\*local/);
  assert.doesNotMatch(seed,/prior\.segment[ST]/);
- assert.match(medium,/fgi_apply_segment\(index,source,transmittance,tag,/);
+ // Verify the actual generated ordinary and delta endpoint profiles. The
+ // latter folds the separately retained actual delta emitter once, never
+ // multiplying or discarding the independent RGB segment.
+ const ordinaryMedium=secondaryMediumSegmentWgsl(true,true,true,false,false,true);
+ const deltaMedium=secondaryMediumSegmentWgsl(true,true,true,false,false,true,false,GI_DELTA_SOURCE_ENABLED);
+ assert.match(ordinaryMedium,/fgi_apply_segment\(index,source,transmittance,tag,false\)/);
+ assert.match(deltaMedium,/fgi_apply_cached_delta_segment\(index,lane,source,transmittance,tag,false\)/);
+ assert.match(deltaMedium,/fgi_apply_segment\(index,s\+source.rgb,t,tag,false\)/);
 });
 test('uniform volume dictionary is exact identity and optics, not an approximate stack',()=>{
  assert.match(incident,/all\(b.identity==t.identity\)/);

@@ -10,7 +10,7 @@ import test from "node:test";
 
 globalThis.GPUBufferUsage ??= Object.freeze({ COPY_DST: 8, STORAGE: 128 });
 const { GeometryProductAdmission, GeometryProductAdmissionController } = await import(
-  "../../.test-dist/gpu/GeometryProductAdmission.js"
+  "../oracle/reference/retired-GeometryProductAdmission.mjs"
 );
 const { geometryProductGpuBudgetEvidence, reserveGeometryProductGpuBytes } = await import(
   "../../.test-dist/gpu/GeometryProductGpuBudget.js"

@@ -18,7 +18,7 @@ import {
   nativeSurfaceMotion,
   nativeSurfaceTemporalMask,
   nativeSurfaceTemporalMaterialSignature,
-} from "../../.test-dist/render/temporal/NativeTemporalMath.js";
+} from "../oracle/reference/retired-NativeTemporalMath.mjs";
 import { RenderTargets } from "../../.test-dist/render/RenderTargets.js";
 import { NativeTaaRuntime } from "../../.test-dist/render/temporal/NativeTaaRuntime.js";
 

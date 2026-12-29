@@ -59,7 +59,7 @@ WebCookProductProvider ─┐
 OegPackProductProvider ─┘
                                   │
                                   ▼
-                     GeometryProductAdmission
+                GpuModelResidency / GeometryProductMultiRuntime
                                   │
                                   ▼
                     VirtualGeometryResidency

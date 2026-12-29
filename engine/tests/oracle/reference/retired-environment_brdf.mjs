@@ -1,3 +1,5 @@
+// Independent historical reference, originally engine/src/shaders/environment_brdf.ts at 08495d88d.
+// Exact ES2022 output of the former source; only module/asset paths relocated.
 /**
  * Shared metallic/roughness environment BRDF terms.
  *
@@ -7,7 +9,6 @@
  * semantics. Filament is the mathematical reference recorded by SHADE-PBR in
  * docs/porting/shading.md; this WGSL is EEngine-authored.
  */
-
 export const EENGINE_ENVIRONMENT_BRDF_WGSL = /* wgsl */ `
 fn eengine_ibl_directional_albedo(
   split_sum: vec2f,
@@ -26,33 +27,21 @@ fn eengine_ibl_diffuse_energy(directional_albedo: vec3f) -> vec3f {
   return clamp(vec3f(1.0) - directional_albedo, vec3f(0.0), vec3f(1.0));
 }
 `;
-
-export type EnvironmentBrdfVec3 = readonly [number, number, number];
-
 /** CPU oracle for the exact WGSL algebra above. */
-export function evaluateEnvironmentBrdfReference(
-  splitSum: readonly [number, number],
-  specularF0: EnvironmentBrdfVec3,
-  specularF90: number,
-): Readonly<{
-  directionalAlbedo: EnvironmentBrdfVec3;
-  diffuseEnergy: EnvironmentBrdfVec3;
-}> {
-  const values = [...splitSum, ...specularF0, specularF90];
-  if (!values.every(Number.isFinite)) {
-    throw new RangeError("Environment BRDF inputs must be finite");
-  }
-  const integratedResponse = splitSum[0] + splitSum[1];
-  const ratio = (1 - integratedResponse) / Math.max(integratedResponse, 1e-4);
-  const directionalAlbedo = specularF0.map((f0) => {
-    const singleScatter = f0 * splitSum[0] + specularF90 * splitSum[1];
-    return singleScatter + singleScatter * f0 * ratio;
-  }) as unknown as EnvironmentBrdfVec3;
-  const diffuseEnergy = directionalAlbedo.map((value) =>
-    Math.min(1, Math.max(0, 1 - value)),
-  ) as unknown as EnvironmentBrdfVec3;
-  return Object.freeze({
-    directionalAlbedo: Object.freeze(directionalAlbedo),
-    diffuseEnergy: Object.freeze(diffuseEnergy),
-  });
+export function evaluateEnvironmentBrdfReference(splitSum, specularF0, specularF90) {
+    const values = [...splitSum, ...specularF0, specularF90];
+    if (!values.every(Number.isFinite)) {
+        throw new RangeError("Environment BRDF inputs must be finite");
+    }
+    const integratedResponse = splitSum[0] + splitSum[1];
+    const ratio = (1 - integratedResponse) / Math.max(integratedResponse, 1e-4);
+    const directionalAlbedo = specularF0.map((f0) => {
+        const singleScatter = f0 * splitSum[0] + specularF90 * splitSum[1];
+        return singleScatter + singleScatter * f0 * ratio;
+    });
+    const diffuseEnergy = directionalAlbedo.map((value) => Math.min(1, Math.max(0, 1 - value)));
+    return Object.freeze({
+        directionalAlbedo: Object.freeze(directionalAlbedo),
+        diffuseEnergy: Object.freeze(diffuseEnergy),
+    });
 }

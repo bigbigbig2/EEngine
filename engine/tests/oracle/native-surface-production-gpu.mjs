@@ -41,7 +41,7 @@ import { HOT_RASTER_CLUSTER_WORDS, HOT_RASTER_CLUSTER_OFFSETS, RESIDENT_CLUSTER_
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 
 import { validateGeometryQueryIndex } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
-import { GeometryQueryCoverage } from "../../.test-dist/gpu/GeometryQueryCoverage.js";
+import { GeometryQueryCoverage } from "./reference/retired-GeometryQueryCoverage.mjs";
 
 const check = (condition, message) => {
   if (!condition) {

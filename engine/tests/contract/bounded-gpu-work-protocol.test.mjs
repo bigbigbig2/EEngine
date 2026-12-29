@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { planBoundedGpuWorkStream } from "../../.test-dist/gpu/BoundedGpuWorkProtocol.js";
+import { planBoundedGpuWorkStream } from "../oracle/reference/retired-BoundedGpuWorkProtocol.mjs";
 const limits = { maxBufferBytes: 1 << 20, maxStorageBindingBytes: 1 << 20 };
 
 test("bounded stream rejects missing GPU closure and unsafe capacity", () => {

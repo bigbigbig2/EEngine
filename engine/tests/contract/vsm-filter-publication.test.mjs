@@ -30,7 +30,7 @@ test("actual STBN sequence is retained byte-for-byte and all rotation entries ar
 
 test("STBN fetch failure is reported, retry succeeds, and a complete CPU asset is cached", async () => {
   const raw = await readFile(new URL("../../src/render/assets/textures/stbn_vec1.bin", import.meta.url));
-  const { loadVsmFilterData } = await import("../../.test-dist/render/vsm/VsmFilterNoise.js?retry-contract");
+  const { loadVsmFilterData } = await import("../oracle/reference/retired-VsmFilterNoise.mjs?retry-contract");
   const original = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = async () => {

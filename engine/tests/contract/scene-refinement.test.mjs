@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { SceneRefinement } from "../../.test-dist/render/SceneRefinement.js";
-import { uniqueCookedTextures } from "../../.test-dist/assets/CookedTextureCatalog.js";
+import { uniqueCookedTextures } from "../oracle/reference/retired-CookedTextureCatalog.mjs";
 
 const sample = (frame, patch = {}) => ({
   frame,

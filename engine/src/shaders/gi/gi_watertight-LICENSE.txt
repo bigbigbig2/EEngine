@@ -24,7 +24,8 @@ gi_watertight.ts adapts the ray setup, edge function, and leaf triangle
 intersection from pmndrs/bvh src/trace/wgsl.ts at
 6163232053d200ab0655293e3144cec1d3eccc30. It does not include wide BVH traversal.
 
-gi_probe_transport.ts adapts the octahedral encode/decode from pmndrs/gi
+engine/tests/oracle/reference/retired-gi_probe_transport.mjs (formerly
+gi_probe_transport.ts) adapts the octahedral encode/decode from pmndrs/gi
 packages/ddgi-core/src/techniques/ddgi/wgsl/sample.ts at
 14d16556473324d6817da48d411a2dd5a2f85674. It does not include its visibility
 weighting, scheduling, or scene integration.

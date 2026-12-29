@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { negotiateVsmCapabilities } from "../../.test-dist/render/vsm/VsmCapabilities.js";
 import { VsmGeneration } from "../../.test-dist/render/vsm/VsmGeneration.js";
-import { VsmPageTable } from "../../.test-dist/render/vsm/VsmPageTable.js";
+import { VsmPageTable } from "./reference/retired-VsmPageTable.mjs";
 import {
   VSM_STORED_MIPS,
   VSM_PAGE_ENTRY_WORDS,

@@ -1,35 +1,23 @@
-import {
-  GPU_GEOMETRY_RECORD_WGSL,
-  GPU_MESHLET_RECORD_WGSL,
-  GPU_GEOMETRY_VERTEX_DECODE_WGSL,
-  GPU_UV_FORMAT,
-  GPU_NORMAL_FORMAT
-} from "../gpu/GpuGeometryAbi.js";
-import {
-  VIRTUAL_GEOMETRY_PRODUCT_WGSL,
-  virtualGeometryVertexHeadersWgsl
-} from "./virtual_geometry_product.js";
-import { GEOMETRY_VERTEX_DATA_TYPE_CODE as T } from "../assets/GeometryAssetPackage.js";
-import { GEOMETRY_LAYOUT_V5 as V5 } from "../assets/GeometryLayoutV5.generated.js";
-import { GEOMETRY_SOURCE_DECODE_V5_WGSL } from "./geometry_source_decode_v5.js";
-
+// Independent historical reference, originally engine/src/shaders/geometry_source_decode.ts at 08495d88d.
+// Exact ES2022 output of the former source; only module/asset paths relocated.
+import { GPU_GEOMETRY_RECORD_WGSL, GPU_MESHLET_RECORD_WGSL, GPU_GEOMETRY_VERTEX_DECODE_WGSL, GPU_UV_FORMAT, GPU_NORMAL_FORMAT } from "../../../.test-dist/gpu/GpuGeometryAbi.js";
+import { VIRTUAL_GEOMETRY_PRODUCT_WGSL, virtualGeometryVertexHeadersWgsl } from "../../../.test-dist/shaders/virtual_geometry_product.js";
+import { GEOMETRY_VERTEX_DATA_TYPE_CODE as T } from "../../../.test-dist/assets/GeometryAssetPackage.js";
+import { GEOMETRY_LAYOUT_V5 as V5 } from "../../../.test-dist/assets/GeometryLayoutV5.generated.js";
+import { GEOMETRY_SOURCE_DECODE_V5_WGSL } from "../../../.test-dist/shaders/geometry_source_decode_v5.js";
 /** Selected meshlet-local vertices once per frame; ordinary decode is the
  * published Geometry ABI; Product attributes are decoded directly on the GPU
  * from the raw 256 KiB page slot in the shared four-bank page owner. */
-export function frameGeometrySourceWgsl(
-  product: boolean,
-  perInvocation = false,
-  directProduct = false
-): string {
-  if (product && !directProduct) {
-    // V5 decode needs the meshlet header (position origin); no work record carries it.
-    throw new Error("Product geometry decode requires the direct Product entry points");
-  }
-  if (directProduct && !product) {
-    throw new Error("Direct Product decode requires Product geometry");
-  }
-  const sources = product
-    ? /* wgsl */ `
+export function frameGeometrySourceWgsl(product, perInvocation = false, directProduct = false) {
+    if (product && !directProduct) {
+        // V5 decode needs the meshlet header (position origin); no work record carries it.
+        throw new Error("Product geometry decode requires the direct Product entry points");
+    }
+    if (directProduct && !product) {
+        throw new Error("Direct Product decode requires Product geometry");
+    }
+    const sources = product
+        ? /* wgsl */ `
 ${directProduct ? VIRTUAL_GEOMETRY_PRODUCT_WGSL : ""}
 @group(0) @binding(8) var<storage, read> product_heap: array<u32>;
 ${Array.from({ length: 4 }, (_, i) => `@group(0) @binding(${i + 9}) var<storage, read> product_bank_${i}: array<u32>;`).join("\n")}
@@ -42,9 +30,8 @@ ${Array.from({ length: 4 }, (_, i) => `  if bank == ${i}u { return arrayLength(&
   return 0u;
 }
 ${directProduct ? virtualGeometryVertexHeadersWgsl() : ""}
-${
-  directProduct
-    ? /* wgsl */ `
+${directProduct
+            ? /* wgsl */ `
 fn frame_vertex_group_header(location: EEngineGeometryPageLookupV1, group: EEngineVirtualGroupV1) -> EEngineVirtualGroupHeaderV1 {
   return frame_vertex_checked_group_header(location.bank_index, location, group);
 }
@@ -53,8 +40,7 @@ fn frame_vertex_meshlet_header(location: EEngineGeometryPageLookupV1, group: EEn
   return frame_vertex_checked_meshlet_header(location.bank_index, location, group, header, local);
 }
 `
-    : ""
-}
+            : ""}
 ${GEOMETRY_SOURCE_DECODE_V5_WGSL}
 var<workgroup> source_bank: u32;
 var<workgroup> source_triangle_byte: u32;
@@ -84,9 +70,8 @@ fn frame_vertex_load_format(word: u32) {
   f.position_z_offset = ${V5.vertex.optionalStreamBegin}u + ${V5.vertex.optionalStreamWidth}u * countOneBits(f.mask & 60u);
   source_format = f;
 }
-${
-  directProduct
-    ? /* wgsl */ `
+${directProduct
+            ? /* wgsl */ `
 fn frame_vertex_load_resident(location: EEngineGeometryPageLookupV1,
     group: EEngineVirtualGroupV1, local_meshlet: u32, format_word: u32,
     format_count: u32, expected_format: u32) -> vec2u {
@@ -124,8 +109,7 @@ fn frame_vertex_load_product(asset: EEngineGeometryProductResolvedAssetV1,
     asset.vertex_format_word_offset, asset.vertex_format_count, 0xffffffffu);
 }
 `
-    : ""
-}
+            : ""}
 fn frame_vertex_position(vertex: u32) -> vec3f {
   return frame_vertex_position_v5(source_vertex_byte, source_meshlet, source_format, vertex);
 }
@@ -145,7 +129,7 @@ fn frame_triangle_corner(triangle: u32, corner: u32) -> u32 {
   let byte = source_triangle_byte + triangle * 3u + corner;
   return (frame_vertex_word(source_bank, byte >> 2u) >> ((byte & 3u) * 8u)) & 255u;
 }`
-    : /* wgsl */ `
+        : /* wgsl */ `
 ${GPU_GEOMETRY_RECORD_WGSL}
 ${GPU_MESHLET_RECORD_WGSL}
 ${GPU_GEOMETRY_VERTEX_DECODE_WGSL}
@@ -219,9 +203,8 @@ fn frame_triangle_corner(triangle: u32, corner: u32) -> u32 {
   let byte = source_meshlet.triangle_byte_offset + triangle * 3u + corner;
   return (meshlet_triangles[byte >> 2u] >> ((byte & 3u) * 8u)) & 255u;
 }`;
-  return perInvocation ? sources.replaceAll("var<workgroup>", "var<private>") : sources;
+    return perInvocation ? sources.replaceAll("var<workgroup>", "var<private>") : sources;
 }
-
 export const FRAME_ATTRIBUTE_OCT_DECODE_WGSL = /* wgsl */ `
 fn frame_oct_decode(packed: u32) -> vec3f {
   let encoded = unpack2x16snorm(packed);

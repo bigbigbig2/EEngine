@@ -14,7 +14,7 @@ import {
 import {
   lightSphereDistanceAttenuation,
   spotLightAttenuation
-} from "../../.test-dist/render/DirectLightingReference.js";
+} from "../oracle/reference/retired-DirectLightingReference.mjs";
 
 test("finite spherical support is cutoff plus emitter radius; zero cutoff is unbounded", () => {
   assert.equal(lightSphereDistanceAttenuation(2.5, 2, 1), 0.140625);

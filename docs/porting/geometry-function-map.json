@@ -65,7 +65,7 @@
       "source": "MiniEngine/Model/ModelConvert.cpp",
       "sourceSymbols": ["WalkGraph", "ParallelCompileMeshes", "BuildModel", "SaveModel"],
       "implementation": ["engine/src/loaders/gltf/streaming/GlbSceneCatalog.ts", "engine/src/assets/web-cook/WebCookSceneSource.ts", "engine/tools/asset-core/src/import/GltfImporter.cpp"],
-      "consumer": ["engine/src/assets/web-cook/WebCookCoordinator.ts", "engine/src/gpu/GeometryProductAdmission.ts"],
+      "consumer": ["engine/src/assets/web-cook/WebCookCoordinator.ts", "engine/src/gpu/GpuModelResidency.ts", "engine/src/gpu/GeometryProductMultiRuntime.ts"],
       "retainedInvariants": ["node instance ownership", "world transform propagation", "primitive/material identity", "deterministic asset ordering"],
       "webgpuAdaptation": "Catalog metadata is structured data; GPU scene arrays are created only at explicit Product admission.",
       "fallback": "Unsupported extensionsRequired and compression/skin/morph profiles fail with capability errors.",

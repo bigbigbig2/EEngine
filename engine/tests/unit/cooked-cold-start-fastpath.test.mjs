@@ -153,7 +153,7 @@ test("CRC-only pages declare their verification policy without inventing a decod
 });
 
 test("dense multi-meshlet page uses compact shared payload without CPU attribute expansion", async () => {
-  const { frameGeometrySourceWgsl } = await import("../../.test-dist/shaders/geometry_source_decode.js");
+  const { frameGeometrySourceWgsl } = await import("../oracle/reference/retired-geometry_source_decode.mjs");
   const { surfaceGeometryCompletionWgsl } =
     await import("../../.test-dist/shaders/surface_geometry_completion.js");
 

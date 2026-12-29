@@ -31,7 +31,7 @@ verifies:
     - engine/tests/oracle/reference/gi-world-sdf-legacy-trace.mjs (retired independent reference)
     - engine/src/shaders/gi/gi_screen_probe.ts
     - engine/src/shaders/gi/gi_watertight.ts
-    - engine/src/shaders/gi/gi_probe_transport.ts
+    - engine/tests/oracle/reference/retired-gi_probe_transport.mjs (independent reference)
     - engine/src/gpu/SparseTileClosurePoolAbi.ts
     - engine/src/shaders/native/micro_vis_attr.ts
     - engine/src/shaders/foliage/sw_omm.ts
@@ -132,7 +132,7 @@ verifies:
 | [GPUOpen Capsaicin](https://github.com/GPUOpen-LibrariesAndSDKs/Capsaicin/tree/914b91596cd119eda85fbc1d3c7ee6ac391b1452) GI-1.0 `914b91596cd119eda85fbc1d3c7ee6ac391b1452` · `MIT` | `render_techniques/gi1/{hash_grid_cache,screen_probes,gi_denoiser}.hlsl`（2 缓存架构 + 去遮挡双边边缘稳定） | `GiSurfaceCache` + `GiScreenProbes`（`gi_screen_probe.ts` 1-Pass `16×16` 无裙边 `10.2 KiB` LDS `gi_edge_stabilize`）+ 共享 `PrevLitHistory` | **已采用（波次 3）**：GI 从 5 缓存收拢为 2 缓存（`SurfaceCache` + `ScreenProbes`），彻底退役 `GiWorldRadianceCache`、41,472 槽 `World Brick SH-L1`、3-Pass 像素降噪与 `gi_view_receiver`；合批为 `GI/World` + `GI/ScreenProbes` + `PrevLitHistory`；硬件 RT 部分不移植，追踪由本地屏幕 HiZ + HW-SDF 承担 |
 | [bevyengine/bevy](https://github.com/bevyengine/bevy/tree/c7627bd5f31bad130988b8643dbdf64cb1762970) `bevy_solari` `c7627bd5f31bad130988b8643dbdf64cb1762970` · `MIT OR Apache-2.0` + [GPUOpen Capsaicin](https://github.com/GPUOpen-LibrariesAndSDKs/Capsaicin/tree/914b91596cd119eda85fbc1d3c7ee6ac391b1452) `914b91596cd119eda85fbc1d3c7ee6ac391b1452` · `MIT` | `bevy_solari/src/realtime/restir.wesl`（参考蓄水池思路，已于 M2 退役） | `OpaqueDeferredLightingPass` + `megalights_v2.ts` + `opaque_deferred_lighting.ts` + `ambient_fill.ts`（`272 B AmbientFillUniform` 解析折叠）+ `NativeTransparency`（Post-TSR 单趟 Separate Translucency） | **已演进（M2 退役 `restir_di.ts`）**：原 ReSTIR DI Mode A/B 死代码已于 M2 彻底删除，局部光统一路由至线性直算 / 3 阶段屏幕空间扩张 Local VSM / `MegaLightsV2`（并行 Prefix-Sum CDF + Compact Indirect + 零 SFU `ReBlurLite`），保留 `ambient_fill.ts` 与 Post-TSR 单趟 `NativeTransparency`；未复制任何专有许可 RTXDI / NRD 代码 |
 | UE5 Lumen [技术说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) · [SIGGRAPH 2022](https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-Lumen-Wright%20et%20al.pdf) | Screen Probe Gather、先屏幕后 SDF 的追踪链、World Radiance Cache、内容规范（墙厚 ≥ 10 cm） | 架构参考 | **仅参考公开资料**，不移植 UE 源码；卡片式 Surface Cache 已否决（见设计 §1.2） |
-| [pmndrs/gi](https://github.com/pmndrs/gi/tree/14d16556473324d6817da48d411a2dd5a2f85674) `14d16556473324d6817da48d411a2dd5a2f85674` · `MIT` | `ddgiOctEncode` / `ddgiOctDecode` | `gi_probe_transport.ts` 的八面体方向编码 | **已采用（仅编码）**。B1 的距离矩与调度随 G1 删除 |
+| [pmndrs/gi](https://github.com/pmndrs/gi/tree/14d16556473324d6817da48d411a2dd5a2f85674) `14d16556473324d6817da48d411a2dd5a2f85674` · `MIT` | `ddgiOctEncode` / `ddgiOctDecode` | `retired-gi_probe_transport.mjs` 的八面体方向编码（独立参考） | **已采用（仅编码）**。B1 的距离矩与调度随 G1 删除 |
 | [pmndrs/bvh](https://github.com/pmndrs/bvh/tree/6163232053d200ab0655293e3144cec1d3eccc30) `6163232053d200ab0655293e3144cec1d3eccc30` · `MIT` | `bvhMakeRaySetup`、有序边函数、`bvhIntersectWatertight` | `gi_watertight.ts` → `GiSceneQuery` 精确叶查询 → 表面缓存诞生时取材 | **已采用（仅三角形求交）**。没有移植 BVH 遍历或 tinybvh |
 
 `gi_asset_distance.ts` 是本地对已有量化无符号距离的下界实现，不算移植了 AMD 的核。候选核只有在许可、独立语义验证、真实生产消费三者都满足后，才改成"已采用"。离线对照（不是实施项）：[Godot LightmapperRD](https://github.com/godotengine/godot/blob/f62fdbde15035c5576dad93e586201f4d41ef0cb/modules/lightmapper_rd/lm_compute.glsl)（4.5.1 `f62fdbde15035c5576dad93e586201f4d41ef0cb` · `MIT`）。

@@ -4,7 +4,7 @@ import { TextureResidency } from "../../../.test-dist/gpu/TextureResidency.js";
 import { GPUCommandContext } from "../../../.test-dist/framegraph/GPUCommandContext.js";
 import { giHitMaterialBindings } from "../../../.test-dist/render/gi/GiHitMaterial.js";
 import { GI_HIT_FOOTPRINT_WGSL, giHitMaterialWgsl } from "../../../.test-dist/shaders/gi/gi_hit_material.js";
-import { GI_PROBE_TRANSPORT_WGSL } from "../../../.test-dist/shaders/gi/gi_probe_transport.js";
+import { GI_PROBE_TRANSPORT_WGSL } from "../reference/retired-gi_probe_transport.mjs";
 import { giExactLeafWgsl } from "../../../.test-dist/shaders/gi/gi_exact_leaf.js";
 import { compileCanonicalMaterial } from "../../../.test-dist/material/CanonicalMaterial.js";
 import { standardAppearanceParameters } from "../../../.test-dist/material/AppearanceRuntimeInputs.js";

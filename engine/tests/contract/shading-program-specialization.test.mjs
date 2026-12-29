@@ -11,7 +11,7 @@ import {
 } from "../../.test-dist/gpu/GpuShadingMaterialAbi.js";
 import { GPU_MATERIAL_VISIBILITY_ABI_VERSION } from "../../.test-dist/gpu/GpuMaterialVisibilityAbi.js";
 import { GPU_SHADING_PROGRAM } from "../../.test-dist/gpu/GpuShadingProgramAbi.js";
-import { evaluateEnvironmentBrdfReference } from "../../.test-dist/shaders/environment_brdf.js";
+import { evaluateEnvironmentBrdfReference } from "../oracle/reference/retired-environment_brdf.mjs";
 
 test("shared environment BRDF oracle preserves split-sum multiple scattering and energy clamp", () => {
   const result = evaluateEnvironmentBrdfReference([0.62, 0.21], [0.04, 0.5, 0.9], 1);

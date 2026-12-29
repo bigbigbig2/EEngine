@@ -37,7 +37,7 @@ const {
   decodeVertexFormatV5,
   decodeMeshletPositionsV5,
 } = await import("../../.test-dist/assets/GeometryAbiV5.js");
-const { descriptorFromOegPack } = await import("../../.test-dist/assets/geometry-product/index.js");
+const { descriptorFromOegPack } = await import("../../.test-dist/assets/geometry-product/OegPackProductProvider.js");
 
 const cooker = NATIVE_COOKER_PATH;
 const WEB_COOKER_MODULE = "../../src/assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.mjs";

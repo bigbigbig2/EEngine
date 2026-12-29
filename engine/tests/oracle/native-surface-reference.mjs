@@ -1,4 +1,4 @@
-import { lightSphereDistanceAttenuation } from "../../.test-dist/render/DirectLightingReference.js";
+import { lightSphereDistanceAttenuation } from "./reference/retired-DirectLightingReference.mjs";
 const srgb = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
 const normalize = (v) => {
   const length = Math.hypot(...v);

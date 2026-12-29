@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   referenceRadiometryHistogram,
   referenceRadiometryAdaptation,
-} from "../../.test-dist/render/temporal/GpuRadiometryOracle.js";
+} from "./reference/retired-GpuRadiometryOracle.mjs";
 import {
   buildHdrDisplayLut,
   buildSdrDisplayLut,
@@ -203,7 +203,7 @@ test("Exposure limits are independent of the histogram and the curve is continuo
   const { resolveExposureSettings, exposureCompensationEv } = await import(
     "../../.test-dist/render/temporal/ExposureSettings.js"
   );
-  const { referenceRadiometryAdaptation } = await import("../../.test-dist/render/temporal/GpuRadiometryOracle.js");
+  const { referenceRadiometryAdaptation } = await import("./reference/retired-GpuRadiometryOracle.mjs");
   const defaults = resolveExposureSettings();
   assert.deepEqual([defaults.minAdaptedLogLuminance, defaults.maxAdaptedLogLuminance], [-12, 16]);
   assert.equal(resolveExposureSettings({ minLogLuminance: -10 }).minAdaptedLogLuminance, -10, "limits follow a narrower histogram");
@@ -243,7 +243,7 @@ test("Highlight band follows the sunlit area continuously; centre weight favours
     "../../.test-dist/render/temporal/ExposureSettings.js"
   );
   const { referenceRadiometryAdaptation, referenceRadiometryHistogram } = await import(
-    "../../.test-dist/render/temporal/GpuRadiometryOracle.js"
+    "./reference/retired-GpuRadiometryOracle.mjs"
   );
   for (const values of [{ meteringCenterWeight: -0.1 }, { meteringCenterWeight: 1.5 }, { highlightBand: 0.3 }]) {
     assert.throws(() => resolveExposureSettings(values), /invalid/);

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {beginCausticPathClass,advanceCausticPathClass,causticPathOwned,CAUSTIC_PATH_EVENT,CAUSTIC_PATH_ALL_PROOF} from "../../.test-dist/shaders/lighting/caustic_path_ownership.js";
+import {beginCausticPathClass,advanceCausticPathClass,causticPathOwned,CAUSTIC_PATH_EVENT,CAUSTIC_PATH_ALL_PROOF} from "../oracle/reference/retired-caustic_path_ownership.mjs";
 const caster=[42,5,91,12],source=[2,1234,4,8],measure=27,cmd=71,lease=99;
 const {transmission:T,reflection:R,other:O}=CAUSTIC_PATH_EVENT;
 const receiver=[3,8,19,2],receiverDomain=271;

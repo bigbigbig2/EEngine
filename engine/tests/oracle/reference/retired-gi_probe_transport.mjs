@@ -1,3 +1,6 @@
+// Independent historical reference, originally engine/src/shaders/gi/gi_probe_transport.ts at 08495d88d.
+// Exact ES2022 output of the former source; only module/asset paths relocated.
+// MIT provenance: engine/src/shaders/gi/gi_watertight-LICENSE.txt (pmndrs/gi).
 export const GI_PROBE_TRANSPORT_WGSL = /* wgsl */ `
 const GI_TRANSPORT_UNKNOWN: u32 = 0u;
 const GI_TRANSPORT_BLOCKED: u32 = 1u;

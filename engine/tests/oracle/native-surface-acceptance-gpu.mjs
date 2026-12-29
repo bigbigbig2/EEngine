@@ -25,7 +25,7 @@ import {
   ORACLE_DEVTOOLS_BUDGET
 } from "./diagnostic-fixture.mjs";
 import { nativeScopeSummary } from "../../.test-dist/devtools/FrameQueries.js";
-import { lightSphereDistanceAttenuation } from "../../.test-dist/render/DirectLightingReference.js";
+import { lightSphereDistanceAttenuation } from "./reference/retired-DirectLightingReference.mjs";
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);

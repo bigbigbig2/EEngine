@@ -6,7 +6,7 @@ import {
   packNativeTemporalSeedView
 } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
-import { nativeSurfaceTemporalMask } from "../../.test-dist/render/temporal/NativeTemporalMath.js";
+import { nativeSurfaceTemporalMask } from "./reference/retired-NativeTemporalMath.mjs";
 
 export async function runNativeTemporalIdentityGpuOracle(device) {
   // Verify lossless r32uint identity + per-instance revision factorization:

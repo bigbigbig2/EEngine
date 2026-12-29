@@ -10,7 +10,7 @@ const { encodeGeometryProductDescriptorBinaryV1 } = await import(
   "../../.test-dist/assets/geometry-product/GeometryProductBinaryV1.js"
 );
 const { GeometryProductAdmissionController } = await import(
-  "../../.test-dist/gpu/GeometryProductAdmission.js"
+  "../oracle/reference/retired-GeometryProductAdmission.mjs"
 );
 
 function fixture() {

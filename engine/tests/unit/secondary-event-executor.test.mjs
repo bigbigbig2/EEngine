@@ -24,7 +24,8 @@ test('actual mutually exclusive compact event lists share a single charged capac
  assert.match(src,/let tag=fgi_sky_source\(index\)\.z;if tag==1\.0\|\|tag==2\.0\{/);
  // A volume event must not even load the behind-surface exact closure.
  assert.match(src,/if tag==1\.0\|\|tag==2\.0\{\s*let s=exactMaterials\[i\]/);
- assert.match(src,/lanes\[wave\.y-1u-at\]=vec2u\(i\|select\(0u,0x80000000u,localSolid\),index\)/);
+ assert.match(src,/lanes\[wave\.y-1u-at\]=vec2u\(i,index\)/);
+ assert.doesNotMatch(src,/localSolid/); // real local geometry has already resolved its own original queue; no packed PathID sideband
  assert.match(src,/atomicMax\(&ordinaryArgs\[0\],\(end\+31u\)\/32u\)/);
  assert.match(src,/atomicMax\(&complexArgs\[4\],\(end\+63u\)\/64u\)/);
 });
@@ -87,10 +88,12 @@ test('actual activity tail is written by the input partition, not stale output o
 test('actual medium terminal and scatter frontiers exhaust disjoint path identities',()=>{
   const src=giSecondaryEventPartitionWgsl(true,true,true,true,true,true);
   assert.match(src,/needed=state==1u&&\(gasTag==1\.0\|\|gasTag==2\.0\)&&\(fgi_throughput\(index\)\.w==2\.0\|\|hitState!=1u\|\|terminalMaterial\)/);
-  assert.match(src,/localSolid=\(index&0x80000000u\)!=0u;index&=0x7fffffffu/);
-  const solid=giSecondarySolidScatterPartitionWgsl(true);assert.match(solid,/localSolid=\(row.x&0x80000000u\)!=0u;row.x&=0x7fffffffu/);
+  assert.match(src,/index=sourceMap\[i\];\s*if index<wave.y&&index<fgi_path_capacity\(\)/);
+  const solid=giSecondarySolidScatterPartitionWgsl(true);assert.match(solid,/row=complexLanes\[wave.y-1u-id.x\];valid=row.x<wave.y&&row.y<wave.y/);
+  assert.match(solid,/if solid\{opticalLanes\[solidBase\+slot\]=row;\}else\{opticalLanes\[wave.y-1u-residualBase-slot\]=row;/);assert.doesNotMatch(solid,/localSolid/);
   assert.match(src,/terminalLanes\[wave\.y-1u-at\]=vec2u\(i,index\)/);
-  assert.match(src,/lanes\[wave\.y-1u-at\]=vec2u\(i\|select\(0u,0x80000000u,localSolid\),index\)/);
+  assert.match(src,/lanes\[wave\.y-1u-at\]=vec2u\(i,index\)/);
+ assert.doesNotMatch(src,/localSolid/); // real local geometry has already resolved its own original queue; no packed PathID sideband
   for(const event of ['ordinary','complex']){
     const t=giForwardShadeWgsl(true,true,'generic-secondary',true,true,false,event,true,true,true);
     const wrapper=t.slice(t.lastIndexOf('fn main('));assert.match(wrapper,/terminal_lane\(id\);\s*if fgi_state\(index\)\.x==2u\{return;\}/);

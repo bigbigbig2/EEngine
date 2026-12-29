@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const abi = await import("../../.test-dist/render/CurrentHzbLateRecheck.js");
+const abi = await import("./reference/retired-CurrentHzbLateRecheck.mjs");
 // Independent CPU conservative-occlusion reference. Production node/mask
 // recovery and fail-open pressure run through the real GPU coverage oracles.
 
