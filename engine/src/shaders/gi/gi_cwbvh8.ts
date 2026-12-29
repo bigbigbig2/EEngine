@@ -636,6 +636,133 @@ var<workgroup> wg_rmax: array<vec3f, 128>;
 var<workgroup> wg_keys: array<u32, 128>;
 var<workgroup> wg_build_missing: u32;
 var<workgroup> wg_invalid_tri: atomic<u32>;
+// Bounded two-level SAH partition: <=8 root children, <=4 internal
+// children of <=8 source groups each. 33 positions x 5 inner counts,
+// two rolling cost rows; one packed 4-bit predecessor per state/slot.
+// This stays under the WebGPU 16 KiB workgroup memory baseline together
+// with the existing triangle scratch; no new persistent allocation.
+var<workgroup> wg_sahCost:array<f32,330>;
+var<workgroup> wg_sahPrev:array<atomic<u32>,186>;
+var<workgroup> wg_sahGroupCost:array<f32,256>;
+var<workgroup> wg_sahOrder:array<u32,32>;
+var<workgroup> wg_sahBestOrder:array<u32,32>;
+var<workgroup> wg_sahBestLens:array<u32,8>;
+var<workgroup> wg_sahLeafMeta:array<vec2u,32>;
+var<workgroup> wg_sahBestSlots:u32;
+var<workgroup> wg_sahBestCost:f32;
+var<workgroup> wg_sahRootArea:f32;
+var<workgroup> wg_sahRun:u32;
+
+fn gi_bt_sah_area(lo:vec3f,hi:vec3f)->f32{
+  let d=max(hi-lo,vec3f(0.0));
+  return d.x*d.y+d.x*d.z+d.y*d.z;
+}
+
+fn gi_bt_select_micro_partition(lane:u32,n:u32,enabled:bool){
+  // The source 4-triangle groups and their hot-cache order are unchanged.
+  // Evaluate Morton order and each of the three centroid-axis orders.
+  if lane==0u{
+    wg_sahBestCost=3.0e38;wg_sahBestSlots=0u;wg_sahRun=0u;
+    if enabled&&n>0u{
+      var lo=vec3f(3.0e38);var hi=vec3f(-3.0e38);
+      var validBounds=true;
+      for(var i=0u;i<n;i++){
+        let low=wg_v0[i];let high=wg_v1[i];
+        // Reject NaN/Inf, reversed or unrepresentable individual groups
+        // before centroid ranking. Do not assume aggregate min/max exposes
+        // a malformed child: ranking must never alias two distinct groups.
+        validBounds=validBounds&&all(abs(low)<=vec3f(1.0e30))&&
+          all(abs(high)<=vec3f(1.0e30))&&all(low<=high);
+        lo=min(lo,low);hi=max(hi,high);wg_sahBestOrder[i]=i;
+      }
+      wg_sahRootArea=gi_bt_sah_area(lo,hi);
+      // Legal exact fallback partition for nonfinite costs/degenerate AABBs.
+      let count=select((n+7u)>>3u,n,n<=8u);
+      wg_sahBestSlots=count;
+      for(var i=0u;i<count;i++){wg_sahBestLens[i]=select(min(8u,n-i*8u),1u,n<=8u);}
+      if validBounds&&wg_sahRootArea>0.0&&wg_sahRootArea<3.0e38{wg_sahRun=1u;}
+    }
+  }
+  if workgroupUniformLoad(&wg_sahRun)==0u{return;}
+  for(var mode=0u;mode<4u;mode++){
+    if lane<n{
+      var rank=lane;
+      if mode!=0u{
+        let axis=mode-1u;
+        let x=wg_v0[lane][axis]*0.5+wg_v1[lane][axis]*0.5;
+        rank=0u;
+        for(var j=0u;j<n;j++){
+          let y=wg_v0[j][axis]*0.5+wg_v1[j][axis]*0.5;
+          if y<x||(y==x&&j<lane){rank++;}
+        }
+      }
+      wg_sahOrder[rank]=lane;
+    }
+    workgroupBarrier();
+    for(var pair=lane;pair<256u;pair+=128u){
+      let start=pair>>3u;let len=(pair&7u)+1u;
+      var cost=3.0e38;
+      if start+len<=n{
+        if len==1u{cost=0.0;}
+        else{
+          var lo=vec3f(3.0e38);var hi=vec3f(-3.0e38);
+          for(var j=0u;j<len;j++){
+            let k=wg_sahOrder[start+j];lo=min(lo,wg_v0[k]);hi=max(hi,wg_v1[k]);
+          }
+          cost=(gi_bt_sah_area(lo,hi)/wg_sahRootArea)*f32(1u+len);
+        }
+      }
+      wg_sahGroupCost[pair]=cost;
+    }
+    for(var i=lane;i<330u;i+=128u){wg_sahCost[i]=3.0e38;}
+    for(var i=lane;i<186u;i+=128u){atomicStore(&wg_sahPrev[i],0u);}
+    workgroupBarrier();
+    if lane==0u{wg_sahCost[0]=0.0;}
+    workgroupBarrier();
+    for(var slots=1u;slots<=8u;slots++){
+      let row=(slots&1u)*165u;
+      let prev=((slots-1u)&1u)*165u;
+      for(var state=lane;state<165u;state+=128u){
+        let end=state/5u;let inner=state%5u;
+        var best=3.0e38;var bestLen=0u;
+        if end>0u&&end<=n{
+          for(var len=1u;len<=min(8u,end);len++){
+            let grouped=select(0u,1u,len>1u);
+            if inner>=grouped{
+              let before=(end-len)*5u+inner-grouped;
+              let cost=wg_sahCost[prev+before]+wg_sahGroupCost[(end-len)*8u+len-1u];
+              if cost<best{best=cost;bestLen=len;}
+            }
+          }
+        }
+        wg_sahCost[row+state]=best;
+        if bestLen!=0u{
+          let at=slots*165u+state;
+          atomicOr(&wg_sahPrev[at>>3u],bestLen<<((at&7u)*4u));
+        }
+      }
+      workgroupBarrier();
+      if lane==0u{
+        for(var inner=0u;inner<5u;inner++){
+          let cost=wg_sahCost[row+n*5u+inner]+f32(1u+slots);
+          if cost<wg_sahBestCost{
+            wg_sahBestCost=cost;wg_sahBestSlots=slots;
+            for(var i=0u;i<n;i++){wg_sahBestOrder[i]=wg_sahOrder[i];}
+            var end=n;var groups=inner;
+            for(var k=slots;k>0u;k--){
+              let at=k*165u+end*5u+groups;
+              let len=(atomicLoad(&wg_sahPrev[at>>3u])>>((at&7u)*4u))&15u;
+              wg_sahBestLens[k-1u]=len;end-=len;
+              groups-=select(0u,1u,len>1u);
+            }
+          }
+        }
+      }
+      workgroupBarrier();
+    }
+  }
+}
+
 
 fn gi_bt_expand5(v_in: u32) -> u32 {
   var x = v_in & 31u;
@@ -657,7 +784,8 @@ fn gi_bt_build_node(
   leafBase: u32,
   count: u32,
   isInternal: bool,
-  srcOffset: u32
+  srcOffset: u32,
+  mixedRoot:bool
 ) -> array<vec3f, 2> {
   var pLow = vec3f(3.0e38);
   var pHigh = vec3f(-3.0e38);
@@ -693,8 +821,9 @@ fn gi_bt_build_node(
     let qLo = vec3u(clamp(floor((cLow - pLow) * invStep), vec3f(0.0), vec3f(254.0)));
     let qHi = vec3u(clamp(max(vec3f(qLo) + vec3f(1.0), ceil((cHigh - pLow) * invStep)), vec3f(1.0), vec3f(255.0)));
     let sh = (k & 3u) * 8u;
-    let slotMeta = select(${GI_CWBVH8_META_LEAF_BIT}u | k, ${GI_CWBVH8_META_INTERNAL_BIT}u | k, isInternal);
-    if (isInternal) {
+    var slotMeta = select(${GI_CWBVH8_META_LEAF_BIT}u | k, ${GI_CWBVH8_META_INTERNAL_BIT}u | k, isInternal);
+    if mixedRoot{slotMeta=wg_keys[k];}
+    if ((slotMeta&${GI_CWBVH8_META_INTERNAL_BIT}u)!=0u) {
       imask |= (1u << k);
     }
     if (k < 4u) {
@@ -972,32 +1101,54 @@ fn gi_cwbvh8_build_triangles(
       ((lane & 4u) << 21u) |
       ((lane & 8u) << 28u);
     let sLaneHi = (lane & 16u) << 25u;
-    cwbvh8Leaves[subLeafBase + lane] = GiCwbvh8Leaf(
-      dirBase,
-      row,
-      packedLanes | sLaneBits,
-      sLaneHi | ((leafIdx & 0x03ffffffu) << 3u) | sCnt
-    );
+    // Preserve the Morton-sorted hot triangle address encoded in the
+    // record even when the leaf record moves to a different parent.
+    wg_sahLeafMeta[lane]=vec2u(packedLanes|sLaneBits,sLaneHi|((leafIdx&0x03ffffffu)<<3u)|sCnt);
   }
   workgroupBarrier();
 
-  let numGroups = (numSubLeaves + 7u) >> 3u;
-  if (doSubdivide && numSubLeaves > 8u && lane < numGroups) {
-    let gStart = lane * 8u;
-    let gCount = min(8u, numSubLeaves - gStart);
-    let gBox = gi_bt_build_node(subNodeBase + 1u + lane, 0u, subLeafBase + gStart, gCount, false, gStart);
-    wg_v0[32u + lane] = gBox[0];
-    wg_v1[32u + lane] = gBox[1];
+  gi_bt_select_micro_partition(lane,numSubLeaves,doSubdivide);
+  // Reorder leaf bounds only. Actual sorted triangle data and all original
+  // primitive IDs remain in their original source-local layout.
+  if doSubdivide&&lane<numSubLeaves{
+    let original=wg_sahBestOrder[lane];wg_rmin[lane]=wg_v0[original];wg_rmax[lane]=wg_v1[original];
   }
   workgroupBarrier();
-
-  if (doSubdivide && lane == 0u) {
-    if (numSubLeaves <= 8u) {
-      let _r = gi_bt_build_node(subNodeBase, 0u, subLeafBase, numSubLeaves, false, 0u);
-    } else {
-      let _r = gi_bt_build_node(subNodeBase, subNodeBase + 1u, 0u, numGroups, true, 32u);
+  if doSubdivide&&lane<numSubLeaves{
+    wg_v0[lane]=wg_rmin[lane];wg_v1[lane]=wg_rmax[lane];
+  }
+  workgroupBarrier();
+  if doSubdivide&&lane<wg_sahBestSlots{
+    var start=0u;var directCount=0u;var directBefore=0u;var innerBefore=0u;var groupedBefore=0u;
+    for(var k=0u;k<wg_sahBestSlots;k++){
+      let len=wg_sahBestLens[k];
+      if len==1u{directCount++;}
+      if k<lane{
+        start+=len;
+        if len==1u{directBefore++;}else{innerBefore++;groupedBefore+=len;}
+      }
     }
-    cwbvh8Leaves[leafIdx].triCount = 0x80000000u | (subNodeBase & 0x00ffffffu);
+    let len=wg_sahBestLens[lane];
+    if len==1u{
+      let m=wg_sahLeafMeta[wg_sahBestOrder[start]];
+      cwbvh8Leaves[subLeafBase+directBefore]=GiCwbvh8Leaf(dirBase,row,m.x,m.y);
+      wg_v0[32u+lane]=wg_v0[start];wg_v1[32u+lane]=wg_v1[start];
+      wg_keys[lane]=${GI_CWBVH8_META_LEAF_BIT}u|directBefore;
+    }else{
+      let childLeafBase=subLeafBase+directCount+groupedBefore;
+      for(var k=0u;k<len;k++){
+        let m=wg_sahLeafMeta[wg_sahBestOrder[start+k]];
+        cwbvh8Leaves[childLeafBase+k]=GiCwbvh8Leaf(dirBase,row,m.x,m.y);
+      }
+      let gBox=gi_bt_build_node(subNodeBase+1u+innerBefore,0u,childLeafBase,len,false,start,false);
+      wg_v0[32u+lane]=gBox[0];wg_v1[32u+lane]=gBox[1];
+      wg_keys[lane]=${GI_CWBVH8_META_INTERNAL_BIT}u|innerBefore;
+    }
+  }
+  workgroupBarrier();
+  if doSubdivide&&lane==0u{
+    let _r=gi_bt_build_node(subNodeBase,subNodeBase+1u,subLeafBase,wg_sahBestSlots,false,32u,true);
+    cwbvh8Leaves[leafIdx].triCount=0x80000000u|(subNodeBase&0x00ffffffu);
   }
 }
 `;

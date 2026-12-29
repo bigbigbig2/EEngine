@@ -61,7 +61,7 @@ import { giMissingLeafFeedbackWgsl } from "../../.test-dist/shaders/gi/gi_missin
  *     verifies gi_cwbvh8_shadow_trace sets GI_CWBVH8_SHADOW_UNKNOWN on stack/step truncation.
  */
 
-function buildAdversarialMultiPageGeometry() {
+export function buildAdversarialMultiPageGeometry() {
   // Build 18 separate spatial sheets (many clusters -> multi-level CWBVH-8 BLAS + sub-BVH,
   // and enough geometry to span multiple VirtualGeometry pages when cooked with small page target):
   // - Sheets 0..15: wide 24x24 grids (576 quads = 1,152 tris each -> 18,432 tris total -> >144 clusters,

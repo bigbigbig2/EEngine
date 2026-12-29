@@ -10,6 +10,7 @@
 //   note         provenance, or the exact observed blocker, shown in reports
 
 const entries = [
+  Object.freeze({name:"breakthrough-sah",file:"engine/tests/oracle/breakthrough-sah-gpu.mjs",entry:"runBreakthroughSahGpu",requiredFeatures:["timestamp-query"],requiredLimits:{maxStorageBuffersPerShaderStage:16},allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","examples/shared/breakthrough-sah-kernel.mjs","engine/tests/oracle/reference/gi-micro-build-fixed-1b.wgsl"],timeoutMs:180000,description:"Actual current VG old/new same-capacity micro hierarchy builder, source remap and quantized bounds, exact unchanged compact selected trace and true work/quality/timing."}),
   Object.freeze({name:"gi-light-support-proposal",file:"engine/tests/oracle/gi-light-support-proposal-gpu.mjs",entry:"runGiLightSupportProposalGpu",requiredLimits:{maxStorageBuffersPerShaderStage:16},timeoutMs:65000,description:"Current physical GiLightGrid candidate domain, exact rank/tail enumeration and actual finite-source samples, plus real secondary shader compilation."}),
   Object.freeze({
     name:"core-gv-native-current",
