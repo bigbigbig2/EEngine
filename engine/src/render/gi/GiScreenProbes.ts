@@ -513,7 +513,7 @@ export function giReceiverDenseAdmission(baseBytes:number,denseBytes:number,loca
 }
 export class GiScreenProbes {
   lastRasterFieldOwner:Readonly<{commandId:number;active:boolean;pipeline:boolean;field:boolean;risk:boolean;raster:boolean;medium:boolean}>|null=null;
-  lastCanonicalSourceOwner:{commandId:number;eligible:boolean;active:boolean;legacyOrdinaryDispatches:number;reason:string}|null=null;
+  lastCanonicalSourceOwner:{commandId:number;eligible:boolean;active:boolean;directCardsActive:boolean;legacyOrdinaryDispatches:number;reason:string}|null=null;
   private readonly device: GPUDevice;
   private readonly accounting: ResourceAccounting | undefined;
   private readonly receiverBudget:(()=>GiReceiverBudgetSnapshot|null)|undefined;
@@ -2040,7 +2040,7 @@ export class GiScreenProbes {
     // Alpha or source-height domains retain their ordinary screen exploration.
     if(screenSourceReady&&canonicalActive&&fieldEligible)u32[15]|=32768;
     this.device.queue.writeBuffer(state.paramsUniform,0,this.paramsData);
-    this.lastCanonicalSourceOwner={commandId:command.id,eligible:canonicalExpected,active:false,legacyOrdinaryDispatches:0,reason:canonicalExpected?(canonicalActive?"ready":"canonical owner preparing"):"exact unsupported profile"};
+    this.lastCanonicalSourceOwner={commandId:command.id,eligible:canonicalExpected,active:false,directCardsActive:false,legacyOrdinaryDispatches:0,reason:canonicalExpected?(canonicalActive?"ready":"canonical owner preparing"):"exact unsupported profile"};
     const resolvedShadeMap=brickFeedback?this.cwbvh8BrickResolvedShadePipelines:this.cwbvh8ResolvedDynamicShadePipelines;
     const resolvedDynamicShade=!input.surfaceCache.hasCurrentLightingField&&wantsDynamicLocal?(resolvedShadeMap.get(physical)??null):null;
     if(!input.surfaceCache.hasCurrentLightingField&&wantsDynamicLocal&&resolvedDynamicShade===null)this.ensureCwbvh8ShadeVariant(physical,true,brickFeedback);
@@ -2343,7 +2343,7 @@ export class GiScreenProbes {
       pass.setBindGroup(2, worldShadeCwbvhG2);
       pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
       const sourceEncoded=exactAdmitted&&input.sourceCurrentEncoded?.("screen")===true;
-      if(canonicalActive)this.lastCanonicalSourceOwner={commandId:command.id,eligible:true,active:sourceEncoded,legacyOrdinaryDispatches:0,reason:sourceEncoded?"canonical raw first hit and current source resolve":"current exact source service pending"};
+      if(canonicalActive)this.lastCanonicalSourceOwner={commandId:command.id,eligible:true,active:sourceEncoded,directCardsActive:worldCardRoute!==null,legacyOrdinaryDispatches:0,reason:sourceEncoded?"canonical raw first hit and current source resolve":"current exact source service pending"};
       }
     }
 

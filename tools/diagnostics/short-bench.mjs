@@ -176,12 +176,17 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     // Do not time a merely compiled local profile with the old Native owner.
     const localGlass=owner?.lastCommandReceipt?.commandId===command?owner.lastCommandReceipt.broadReadiness?.glass??null:null;
     const localGlassReady=!!(localGlass?.routeLocal&&localGlass?.localPrepared&&localGlass?.solidOptical&&localGlass?.multiInterfacePrefixReady&&localGlass?.localSolidSources>0);
-    const ready=Boolean(rasterReady&&localGlassReady&&command!==null&&world?.active&&screen?.active&&world.commandId===command&&screen.commandId===command&&world.legacyOrdinaryDispatches===0&&screen.legacyOrdinaryDispatches===0&&actualWorld.dispatched&&actualScreen.dispatched&&!q.active&&!q.queued&&!q.failed);
+    const primaryReflection=owner?.lastCommandReceipt?.commandId===command?owner.lastCommandReceipt.broadReadiness?.reflection??null:null;
+    // The default narrow reflection must actually issue its current unique
+    // triangle route; an optional broad terminal route is not the default.
+    const reflectionAddressReady=primaryReflection?.canonicalPrimaryAddress===true;
+    const cardOwnersReady=world?.directCardsActive===true&&screen?.directCardsActive===true&&actualWorld.profile?.cardOwnerReady===true&&actualScreen.profile?.cardOwnerReady===true;
+    const ready=Boolean(rasterReady&&localGlassReady&&reflectionAddressReady&&cardOwnersReady&&command!==null&&world?.active&&screen?.active&&world.commandId===command&&screen.commandId===command&&world.legacyOrdinaryDispatches===0&&screen.legacyOrdinaryDispatches===0&&actualWorld.dispatched&&actualScreen.dispatched&&!q.active&&!q.queued&&!q.failed);
     // Timing readiness is only the actual production chain, never a
     // correctness/quality certificate. Genuine unsupported/remaining
     // current precise samples remain explicitly RED in this diagnostic.
     const sourceQualificationReady=ready&&actualWorld.ready&&actualScreen.ready;
-    return {ready,sourceQualificationReady,world,screen,actualWorld,actualScreen,raster,rasterReady,localGlass,localGlassReady,reflectionRaster:reflectionRaster?{active:reflectionRaster.rasterFieldActive,current:reflectionRaster.rasterFieldCurrent,command:reflectionRaster.rasterFieldCommandId}:null,command,pipelines:{queued:q.queued,active:q.active,failed:q.failed,completed:q.completed,activeLabel:q.activeLabel}};
+    return {ready,sourceQualificationReady,world,screen,actualWorld,actualScreen,raster,rasterReady,localGlass,localGlassReady,primaryReflection,reflectionAddressReady,cardOwnersReady,reflectionRaster:reflectionRaster?{active:reflectionRaster.rasterFieldActive,current:reflectionRaster.rasterFieldCurrent,command:reflectionRaster.rasterFieldCommandId}:null,command,pipelines:{queued:q.queued,active:q.active,failed:q.failed,completed:q.completed,activeLabel:q.activeLabel}};
   };
   const transportWitness=()=>{
     const state=renderer._defaultViewState, direct=state?.surface?.deferredLighting?.lastDirectDemandReceipt;
@@ -565,8 +570,8 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
         while(owesRead(pre)&&performance.now()<readDeadline){await new Promise(r=>setTimeout(r,10));pre=canonicalOwners();}
         if(owesRead(pre))throw Error("actual current source qualification readback missing: no timing "+JSON.stringify(pre));
       }
-      if(pre.pipelines.failed)throw Error("canonical owner PSO failed during preparation "+JSON.stringify(pre));
-      const ownersActive=pre.rasterReady&&pre.world?.active&&pre.screen?.active&&pre.actualWorld.dispatched&&pre.actualScreen.dispatched&&!pre.pipelines.queued&&!pre.pipelines.active;
+      if(pre.pipelines.failed||pre.actualWorld.profile?.cardOwnerFailed||pre.actualScreen.profile?.cardOwnerFailed)throw Error("canonical owner PSO failed during preparation "+JSON.stringify(pre));
+      const ownersActive=pre.ready;
       if(ownersActive&&candidateTailPreflight.length<2){
         // Exactly one same-current production frame with the original
         // source field enabled, and the real before/after survivor counts.

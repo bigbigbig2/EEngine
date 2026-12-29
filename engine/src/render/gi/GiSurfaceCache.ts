@@ -764,7 +764,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private lastBirthHitBuffer:GPUBuffer|null=null;
   lastDirectBirthReceipt:GiDirectBirthReceipt|null=null;
   lastBroadWorldReceipt:GiBroadWorldReceipt|null=null;
-  lastCanonicalSourceOwner:{commandId:number;eligible:boolean;active:boolean;legacyOrdinaryDispatches:number;reason:string}|null=null;
+  lastCanonicalSourceOwner:{commandId:number;eligible:boolean;active:boolean;directCardsActive:boolean;legacyOrdinaryDispatches:number;reason:string}|null=null;
   lastWorldCausticReceipt:GiWorldCausticDepositReceipt|null=null;
   private readonly birthMaterials: GPUBuffer;
   private readonly staging: GPUBuffer;
@@ -2230,7 +2230,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     ]}):null;
     let sourcePrimaryG0=primaryGroup();
     const canonicalWorldReady=Boolean(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch&&canonicalShade);
-    this.lastCanonicalSourceOwner={commandId:command.id,eligible:canonicalExpected,active:false,legacyOrdinaryDispatches:0,reason:canonicalExpected?(canonicalWorldReady?"ready":!useCwbvh8Split?"base source dispatch preparing":!broadGroup?"world broad actual source/medium preparing":!sourceGeometryReady?"actual zero-Alpha/geometry certificate pending":sourceBudget?.underPressure?"real VRAM pressure":!sourcePrimary?"raw world source PSO preparing":!sourceScratch?primaryScratchFailure??"world scratch missing":!sourcePrimaryCore?"actual Core8 binding unavailable":!canonicalShade?"canonical shade preparing":"canonical source binding missing"):"exact unsupported profile"};
+    this.lastCanonicalSourceOwner={commandId:command.id,eligible:canonicalExpected,active:false,directCardsActive:false,legacyOrdinaryDispatches:0,reason:canonicalExpected?(canonicalWorldReady?"ready":!useCwbvh8Split?"base source dispatch preparing":!broadGroup?"world broad actual source/medium preparing":!sourceGeometryReady?"actual zero-Alpha/geometry certificate pending":sourceBudget?.underPressure?"real VRAM pressure":!sourcePrimary?"raw world source PSO preparing":!sourceScratch?primaryScratchFailure??"world scratch missing":!sourcePrimaryCore?"actual Core8 binding unavailable":!canonicalShade?"canonical shade preparing":"canonical source binding missing"):"exact unsupported profile"};
     const canonicalShadeG0=canonicalWorldReady?this.bindGroups.create(this.device,{layout:canonicalShade!.getBindGroupLayout(0),entries:[
       {binding:0,resource:{buffer:this.splitRays}},{binding:1,resource:{buffer:this.splitHits}},{binding:2,resource:{buffer:this.splitCellDirect}},
       {binding:3,resource:{buffer:this.frameControl,size:16}},{binding:5,resource:{buffer:sourceScratch!.facts}}
@@ -2521,7 +2521,7 @@ export class GiSurfaceCache extends GiGpuOwner {
         target.end();
         const sourceEncoded=admitted&&input.sourceCurrentEncoded?.("world")===true;
         if(sourceEncoded||!fieldCandidateActive)paidStep();
-        if(canonicalWorldReady)this.lastCanonicalSourceOwner={commandId:command.id,eligible:true,active:sourceEncoded,legacyOrdinaryDispatches:0,reason:sourceEncoded?"canonical raw first hit and current source resolve":"current exact source service pending"};
+        if(canonicalWorldReady)this.lastCanonicalSourceOwner={commandId:command.id,eligible:true,active:sourceEncoded,directCardsActive:worldCardRoute!==null,legacyOrdinaryDispatches:0,reason:sourceEncoded?"canonical raw first hit and current source resolve":"current exact source service pending"};
         if(broadGroup)recordBroad();
         };
         const sourceService=input.sourceExact;
