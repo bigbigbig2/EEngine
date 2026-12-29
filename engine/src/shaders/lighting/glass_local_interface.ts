@@ -13,12 +13,12 @@ import {giBroadUncertainRiskWgsl} from "../gi/gi_broad_uncertain_risk.js";
 
 /** Local exact geometry producer, not a lighting approximation. It touches
  * only an actual stable PathID whose ordered medium stack identifies the
- * current single closed source. A proven scalar Native source reaches the
- * dedicated solid physical event directly; all other cases preserve the
- * real exact geometry / Native / general event route. */
+ * current single closed source. A proven scalar Native source owns the
+ * finite multi-interface prefix and actual lighting debts directly; all
+ * other cases preserve the real exact geometry / Native / general route. */
 export function glassLocalOpticalInterfaceWgsl(banks=0,medium=false):string{
  const optical=banks>0;
- if(!Number.isInteger(banks)||banks<0||banks>3)throw new RangeError("Local optical source requires available actual geometry banks");
+ if(!Number.isInteger(banks)||banks<0||banks>4)throw new RangeError("Local optical source requires available actual geometry banks");
  const decoder=optical?giCwbvh8LocalMaterialAttributesWgsl(banks,false,false,3)
     .replace(GEOMETRY_QUERY_INSTANCE_WGSL,"")
     .replace("@group(3) @binding(4) var<storage, read> gi_leaf_directory: array<u32>;","")

@@ -84,7 +84,7 @@ type Task={ready:LocalInterfacePipelines|null,promise:Promise<LocalInterfacePipe
 const pipelines=new WeakMap<GPUDevice,Map<number,Task>>();
 function pipeline(device:GPUDevice,banks:number,medium:boolean):Task{
  let cache=pipelines.get(device);if(!cache){cache=new Map();pipelines.set(device,cache);}
- const key=banks+(medium?4:0);let p=cache.get(key);if(!p){const label=banks>0?"Glass current local exact interface and native scalar closure":"Glass current local exact interface producer";
+ const key=banks+(medium?4:0);let p=cache.get(key);if(!p){const label=banks>0?"Glass actual multi-interface local source prefix":"Glass current local exact interface producer";
   const queue=PipelineCompilationQueue.forDevice(device);
   const compile=(name:string,code:string)=>queue.run(()=>device.createComputePipelineAsync({label:name,layout:"auto",compute:{module:device.createShaderModule({label:name,code}),entryPoint:"main"}}),name);
   const promise=Promise.all([compile(label,banks>0?glassLocalOpticalInterfaceWgsl(banks,medium):GLASS_LOCAL_INTERFACE_WGSL),banks>0?compile("Local actual solid prefix source resolution",glassLocalOpticalResolveWgsl(medium)):Promise.resolve(null)]).then(([local,resolve])=>({local,resolve}));
@@ -101,7 +101,7 @@ class TableOwner extends GiGpuOwner{
  }
 }
 export interface GlassLocalInterfaceBuffers{
- readonly rays:GPUBuffer;readonly args:GPUBuffer;readonly map:GPUBuffer;readonly paths:GPUBuffer;readonly hits:GPUBuffer;readonly worldSelected:GPUBuffer;readonly materialSelected:GPUBuffer;readonly routeBytes:number;readonly wave:GPUBuffer;readonly exactMaterials:GPUBuffer;readonly extensionCounter:GPUBuffer;
+ readonly rays:GPUBuffer;readonly args:GPUBuffer;readonly map:GPUBuffer;readonly paths:GPUBuffer;readonly hits:GPUBuffer;readonly worldSelected:GPUBuffer;readonly materialSelected:GPUBuffer;readonly routeBytes:number;readonly wave:GPUBuffer;readonly exactMaterials:GPUBuffer;
 }
 export interface GlassLocalInterfacePrepared{
  readonly sourceCount:number;readonly materialSourceCount:number;readonly prefix:boolean;
@@ -116,7 +116,7 @@ export class GlassLocalInterface{
  prepare(command:GPUCommandContext,query:GiSceneQuery,mediumBounds:SecondaryMediumBounds|undefined,allSceneBounds:GiBroadUncertainRiskResources|undefined,lease:number,optical:boolean,medium:boolean):GlassLocalInterfacePrepared|null{
   if(command.closed||!query.valid||lease===0||!allSceneBounds||allSceneBounds.commandId!==command.id||allSceneBounds.lease!==lease||!mediumBounds?.uniformSolids?.length)return null;
   const geometry=query.geometryAttributeResources;if(!geometry)return null;
-  const banks=optical&&mediumBounds.uniformSolids.some(s=>!!s.surface)&&geometry.bankCount+13<=this.graphics.device.limits.maxStorageBuffersPerShaderStage?geometry.bankCount:0;
+  const banks=optical&&mediumBounds.uniformSolids.some(s=>!!s.surface)&&geometry.bankCount+11<=this.graphics.device.limits.maxStorageBuffersPerShaderStage?geometry.bankCount:0;
   const p=pipeline(this.graphics.device,banks,medium&&banks>0);if(!p.ready)return null;
   const rows=query.sceneSurfaceRows;if(!rows)return null;
   const solids=mediumBounds.uniformSolids;const sourceCount=query.instanceSource.count;

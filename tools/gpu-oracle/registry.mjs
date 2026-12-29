@@ -95,16 +95,6 @@ const entries = [
     description:"Actual dedicated solid physical seed and same Native packed closure versus complete reference; certified straight exterior source exclusion."
   }),
   Object.freeze({
-    name:"local-solid-native-current",
-    file:"engine/tests/oracle/local-solid-native-current-gpu.mjs",
-    entry:"runLocalSolidNativeCurrentGpu",
-    requiredLimits:{maxStorageBuffersPerShaderStage:16},
-    requiredFeatures:["texture-formats-tier1"],
-    allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
-    timeoutMs:260000,
-    description:"Real current local closed solid source produces identical actual Native facts and scalar closure, directly routed to dedicated physical event with real residual."
-  }),
-  Object.freeze({
     name:"local-solid-full-chain-current",
     file:"engine/tests/oracle/local-solid-full-chain-current-gpu.mjs",
     entry:"runLocalSolidFullChainCurrentGpu",
@@ -112,7 +102,7 @@ const entries = [
     requiredFeatures:["texture-formats-tier1"],
     allowPrefixes:["engine/src/render/assets/","engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs:280000,
-    description:"Same-command real closed source, same primary and seed, old geometry+Native versus fused current event through actual complete optical waves."
+    description:"Same-command real closed source: original exact Native versus bounded multi-interface prefix; actual per-path final depth/seed/medium/outgoing, real local source debt."
   }),
   Object.freeze({
     name:"current-screen-selection",

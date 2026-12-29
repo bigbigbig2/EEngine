@@ -2760,7 +2760,7 @@ export class SecondaryTransport {
      if(!broad||!localPrepared||!materialRoute)return false;
      const pass=sharedPass??command.beginComputePass({label:"Secondary actual local exact interface"},400);
      if(localResetGroup){pass.setPipeline(broad.reset);pass.setBindGroup(0,localResetGroup);pass.dispatchWorkgroups(1);}
-     const buffers={rays,args,map,paths:s.paths,hits:s.hits,worldSelected:broadRoute,materialSelected:materialRoute,routeBytes:selectedRouteBytes,wave:aux.wave,exactMaterials:s.exactMaterials,extensionCounter:s.extensionCounter};
+     const buffers={rays,args,map,paths:s.paths,hits:s.hits,worldSelected:broadRoute,materialSelected:materialRoute,routeBytes:selectedRouteBytes,wave:aux.wave,exactMaterials:s.exactMaterials};
      localPrepared.encode(command,buffers,pass);
      if(localPrepared.prefix&&localDebtPlan){
        runSourcePlan(localDebtPlan,pass,!fusedEventTail);

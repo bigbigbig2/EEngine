@@ -64,6 +64,7 @@ export async function runSolidInterfaceCurrentGpu(device){
   [giSecondaryEventTailWgsl(true,true,true),'Actual local/solid tail'],
   [glassLocalOpticalInterfaceWgsl(1,true),'Actual one-bank closed solid direct event source'],
   [glassLocalOpticalInterfaceWgsl(3,true),'Actual three-bank closed solid direct event source'],
+  [glassLocalOpticalInterfaceWgsl(4,true),'Actual four-bank closed solid direct event source'],
   [glassLocalOpticalResolveWgsl(true),'Actual medium local prefix debt resolve'],
   [glassLocalOpticalResolveWgsl(false),'Actual vacuum local prefix debt resolve'],
   [giForwardSecondaryDirectWgsl(true,true,true,true,false,true,true,'solid',true,true,true),'Actual physical/cloud/gas local prefix debt direct'],
@@ -105,20 +106,45 @@ export async function runSolidInterfaceCurrentGpu(device){
  assert.ok(excluded>0&&external>0&&positive>0);
  const oldReq=w(oldD.nr)[3],newReq=w(newD.nr)[3];assert.equal(oldReq-newReq,excluded);
  for(const q of [newD,oldD]){q.out.unmap();q.nr.unmap();}
- // Real continuing partition: a local owner marks the actual current lane,
- // not a replacement PathID. Its qualified scalar solid bypasses terminal;
- // a genuine prior delta source still reaches the terminal frontier. The
- // original actual mixture and all ordinary residuals remain represented.
+ // Real remaining continuing partition. Physical PathID is untagged;
+ // a genuine prior delta source still reaches the terminal frontier.
  const localSet=new Set(),deltaSet=new Set(),tagMap=new Uint32Array(count),partPath=path.slice(),partF=new Float32Array(partPath.buffer);
  for(let i=0;i<count;i++){tagMap[i]=i;if(!skipped.has(i)){partPath[common(i)]=1;partF[common(i)+11]=1;}
-   if(expected.has(i)&&i%5===0){deltaSet.add(i);partF[common(i)+11]=2;}else if(expected.has(i)&&i%2===1){localSet.add(i);tagMap[i]=(i|0x80000000)>>>0;}}
- const partition=await p(giSecondaryEventPartitionWgsl(true,true,false,false,true,true,false,false),'Actual local solid marker to shared scatter');
+   if(expected.has(i)&&i%5===0){deltaSet.add(i);partF[common(i)+11]=2;}else if(expected.has(i)&&i%2===1){localSet.add(i);}}
+ const partition=await p(giSecondaryEventPartitionWgsl(true,true,false,false,true,true,false,false),'Actual remaining solid scatter without local markers');
  const pe=make(partPath.byteLength,S,partPath),pm=make(tagMap.byteLength,S,tagMap),ev=make(count*8),oa=args(),ca=args(),term=make(count*8),ta=args(),tc=args(),outL=make(count*8),sa=args(),ra=args();
  const c2=device.createCommandEncoder(),p2=c2.beginComputePass();p2.setPipeline(partition);p2.setBindGroup(0,g(partition,[E(0,sourceArgs,16),E(1,wave),E(2,pe),E(3,mt),E(4,ev),E(5,oa),E(6,ca),E(7,pm),E(9,hits),E(10,term),E(11,ta),E(12,tc)]));p2.dispatchWorkgroupsIndirect(sourceArgs,16);
  p2.setPipeline(split);p2.setBindGroup(0,g(split,[E(0,ca,16),E(1,wave),E(2,pe),E(3,mt),E(4,ev),E(5,outL),E(6,sa),E(7,ra)]));p2.dispatchWorkgroupsIndirect(ca,16);p2.end();
  const rb=[ev,ca,term,tc,outL,sa,ra].map(v=>{const q=make(v.size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);c2.copyBufferToBuffer(v,0,q,0,v.size);return q;});device.queue.submit([c2.finish()]);for(const r of rb)await r.mapAsync(GPUMapMode.READ);const [el,cc,tl,tt,sl,sc,rc]=rb.map(w);
- const tags=new Set();for(let i=0;i<cc[3];i++){const at=(count-1-i)*2,j=el[at+1];assert.equal(el[at]&0x7fffffff,j);if(el[at]>>>31)tags.add(j);}
- assert.deepEqual([...tags].sort((a,b)=>a-b),[...localSet].sort((a,b)=>a-b));const delta=new Set();for(let i=0;i<tt[3];i++)delta.add(tl[(count-1-i)*2+1]);assert.deepEqual([...delta].sort((a,b)=>a-b),[...deltaSet].sort((a,b)=>a-b));
- assert.equal(sc[3],expected.size-deltaSet.size);assert.equal(rc[3],residue.size);const final=new Set();for(let i=0;i<sc[3];i++){assert.equal(sl[i*2],sl[i*2+1]);assert.ok(expected.has(sl[i*2])&&!deltaSet.has(sl[i*2]));final.add(sl[i*2]);}for(const j of localSet)assert.ok(final.has(j));for(const r of rb)r.unmap();for(const x of all)x.destroy();
- return {count,solid:expected.size,residual:residue.size,skipped:skipped.size,front,back,positive,solved,bitwisePath:true,directOld:oldReq,directNew:newReq,certifiedExteriorExcluded:excluded,exteriorPositiveRetained:external,localDirectEventCount:localSet.size,realDeltaTerminalRetained:deltaSet.size,actualLocalTagStripped:true,compiledActualProfiles:ps.length,correctnessOnly:true};
+ for(let i=0;i<cc[3];i++){const at=(count-1-i)*2,j=el[at+1];assert.equal(el[at],j);}
+ const delta=new Set();for(let i=0;i<tt[3];i++)delta.add(tl[(count-1-i)*2+1]);assert.deepEqual([...delta].sort((a,b)=>a-b),[...deltaSet].sort((a,b)=>a-b));
+ assert.equal(sc[3],expected.size-deltaSet.size);assert.equal(rc[3],residue.size);const final=new Set();for(let i=0;i<sc[3];i++){assert.equal(sl[i*2],sl[i*2+1]);assert.ok(expected.has(sl[i*2])&&!deltaSet.has(sl[i*2]));final.add(sl[i*2]);}for(const j of localSet)assert.ok(final.has(j));for(const r of rb)r.unmap();
+
+ // A real failed local-prefix lighting dependency must restore its original
+ // physical world ray and raw PathID/seed, not a later already-advanced state.
+ const i=[...expected].find(j=>j%2===1);assert.notEqual(i,undefined);
+ const qPath=path.slice(),qpf=new Float32Array(qPath.buffer),pa0=common(i),originalRawSeed=0x7f812345,oldDepth=2,oldLane=7;
+ qPath.set([2,0xfffffffe,7,111],pa0);qpf.set([3,4,5,1,0,0,0,1,9,9,9,.1],pa0+4);
+ qPath.set([0,lease,1,0x3f800000],head(i));
+ const qh=h.slice();qh.copyWithin(0,i*20,i*20+20);qh.copyWithin(ch.geometricOffset/4,ch.geometricOffset/4+i*4,ch.geometricOffset/4+i*4+4);
+ const qm=m.slice(),qmf=new Float32Array(qm.buffer),tb=cm.extensionOffset/4;
+ qm.copyWithin(0,i*24,i*24+24);qm.copyWithin(tb,tb+i*24,tb+i*24+24);qm[cm.mapOffset/4]=0;
+ const rules=Uint32Array.of(4|8|((i+1)<<4),11|16|(12<<5),17,123),origin=[.25,.5,1],direction=[0,0,-1],beta=[.8,.9,1];
+ qm.set(rules,12);qm.set([i,0x3f800000,i+1,oldLane],16);
+ qm.set([originalRawSeed,oldDepth,0xffffffff],tb+9);
+ qmf.set([...origin,.75,...direction,.8,...beta,.9],tb+12);
+ const qQueue=new Uint32Array(16+count);qQueue.set(initArgs(1));qQueue[16]=0;
+ const qRoute=new Uint32Array(qQueue.length);qRoute.set(initArgs(0));
+ const qMap=make(4,S,Uint32Array.of(i)),qPaths=make(qPath.byteLength,S,qPath),qFacts=make(qh.byteLength,S,qh),qMat=make(qm.byteLength,S,qm),qEvents=make(qQueue.byteLength,S,qQueue),qWorld=make(qRoute.byteLength,A,qRoute),qRays=make(48),qResult=make(16,S,Float32Array.of(0,0,0,-1)),qOut=make(count*16),qActual=args(1);
+ const qr=await p(glassLocalOpticalResolveWgsl(false),'Actual rejected local prefix returns its original physical state');
+ const qenc=device.createCommandEncoder(),qpass=qenc.beginComputePass();qpass.setPipeline(qr);qpass.setBindGroup(0,g(qr,[E(0,qActual,16),E(1,wave),E(2,qMap),E(3,qPaths),E(4,qMat),E(5,qEvents),E(6,qWorld),E(7,qResult),E(8,qOut),E(9,qRays),E(10,qFacts)]));qpass.dispatchWorkgroups(1);qpass.end();
+ const qrb=[qMap,qPaths,qRays,qWorld].map(v=>{const q=make(v.size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);qenc.copyBufferToBuffer(v,0,q,0,v.size);return q;});device.queue.submit([qenc.finish()]);for(const r of qrb)await r.mapAsync(GPUMapMode.READ);
+ const [qmap,qpaths,qrays,qworld]=qrb.map(w);assert.deepEqual([...qpaths.slice(pa0,pa0+4)],[1,oldLane,oldDepth,originalRawSeed]);
+ assert.deepEqual([...qpaths.slice(pa0+4,pa0+16)],[...new Uint32Array(Float32Array.of(3,4,5,1,...beta,1,...origin,0).buffer)]);
+ assert.deepEqual([...qpaths.slice(head(i),head(i)+4)],[1,lease,1,0x3f800000]);assert.deepEqual([...qpaths.slice(bound(i),bound(i)+8)],[i,i+1,1,2,...new Uint32Array(Float32Array.of(.2,.3,.4,1.52).buffer)]);
+ assert.deepEqual([...qrays],[...new Uint32Array(Float32Array.of(...origin,0,...direction,512).buffer),...rules]);
+ assert.equal(qmap[0],i);assert.equal(qworld[3],1);assert.equal(qworld[16],0);for(const r of qrb)r.unmap();
+
+ for(const x of all)x.destroy();
+ return {count,solid:expected.size,residual:residue.size,skipped:skipped.size,front,back,positive,solved,bitwisePath:true,directOld:oldReq,directNew:newReq,certifiedExteriorExcluded:excluded,exteriorPositiveRetained:external,remainingInteriorDirectEventCount:localSet.size,realDeltaTerminalRetained:deltaSet.size,noObsoleteLocalTag:true,actualRejectedPrefixRestoresRawRayMediumSeed:true,compiledActualProfiles:ps.length,correctnessOnly:true};
 }

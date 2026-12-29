@@ -175,7 +175,7 @@ export class GiDynamicLocalShadow extends GiGpuOwner{
   // Own tiny partition args/config: primary replay and this secondary
   // continuation may be prepared before either executes. Reusing the
   // primary batch's mutable partition config would overwrite its domain.
-  let part:{args:GPUBuffer;stride:number;chunks:number;encode(pass:GPUComputePassEncoder,forceReset?:boolean):void}|null=null;
+  let part:{args:GPUBuffer;stride:number;chunks:number;encode(pass:GPUComputePassEncoder):void}|null=null;
   if(alpha&&this.p.partition&&this.p.alphaEnqueue&&this.p.alphaResolve){
    const stride=Math.max(16,this.device.limits.minUniformBufferOffsetAlignment);
    const cap=Math.floor(alpha.batch.capacity/64)*64;

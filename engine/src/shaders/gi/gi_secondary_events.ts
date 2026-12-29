@@ -149,17 +149,15 @@ var<workgroup> complexBase:u32;
 fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_id) local:vec3u){
  if local.x==0u{atomicStore(&ordinaryN,0u);atomicStore(&complexN,0u);ordinaryBase=0u;complexBase=0u;${terminal?"atomicStore(&termOrdN,0u);atomicStore(&termComplexN,0u);termOrdBase=0u;termComplexBase=0u;":""}}
  workgroupBarrier();
- let i=id.x;var index=0u;var event=${terminal?"4u":"2u"};var slot=0u;var localSolid=false;
+ let i=id.x;var index=0u;var event=${terminal?"4u":"2u"};var slot=0u;
  ${activityGate?'if i==0u&&count.w>0u{actualGate[0]=1u;}':''}
  if i<count.w&&i<wave.y&&i<${compactMaterials?"gi_compact_material_capacity()":"arrayLength(&exactMaterials)"}${continuation?'&&i<arrayLength(&sourceMap)':''}{
    index=${continuation?'sourceMap[i]':'i'};
-   ${continuation&&dielectric&&compactMaterials?'localSolid=(index&0x80000000u)!=0u;index&=0x7fffffffu;':''}
    if index<wave.y&&index<fgi_path_capacity(){
      let state=fgi_state(index).x;
      // A receiver already physically complete is never reseeded. Unknown
      // and pending lanes are not declared terminal by this partition.
      if state!=2u{
-       if localSolid{event=1u;slot=atomicAdd(&complexN,1u);}else{
        var ordinary=false;${terminal?"var terminalMaterial=false;":""}
        ${medium?'let tag=fgi_sky_source(index).z;if tag==1.0||tag==2.0{':''}
        let s=${compactMaterials?"gi_compact_material_load(i)":"exactMaterials[i]"};let kind=bitcast<u32>(s.glossy.w);
@@ -176,7 +174,6 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_id) lo
        event=select(1u,0u,ordinary)+select(0u,2u,needed);
        if needed{if ordinary{slot=atomicAdd(&termOrdN,1u);}else{slot=atomicAdd(&termComplexN,1u);}}else if ordinary{slot=atomicAdd(&ordinaryN,1u);}else{slot=atomicAdd(&complexN,1u);}`:`event=select(1u,0u,ordinary);
        if ordinary{slot=atomicAdd(&ordinaryN,1u);}else{slot=atomicAdd(&complexN,1u);}` }
-       }
      }
    }
  }
@@ -193,7 +190,7 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_id) lo
  if event==0u{
    let at=ordinaryBase+slot;if at<wave.y&&at<arrayLength(&lanes){lanes[at]=vec2u(i,index);}
  }else if event==1u{
-   let at=complexBase+slot;if at<wave.y&&wave.y<=arrayLength(&lanes){lanes[wave.y-1u-at]=vec2u(i|select(0u,0x80000000u,localSolid),index);}
+   let at=complexBase+slot;if at<wave.y&&wave.y<=arrayLength(&lanes){lanes[wave.y-1u-at]=vec2u(i,index);}
  }${terminal?`else if event==2u{let at=termOrdBase+slot;if at<wave.y&&at<arrayLength(&terminalLanes){terminalLanes[at]=vec2u(i,index);}}
  else if event==3u{let at=termComplexBase+slot;if at<wave.y&&wave.y<=arrayLength(&terminalLanes){terminalLanes[wave.y-1u-at]=vec2u(i,index);}}`:""}
 }
@@ -224,16 +221,14 @@ fn fgi_rgb_valid(v:vec3f)->bool{return all(v>=vec3f(0))&&all(v<=vec3f(3.40282346
  if lid==0u{atomicStore(&nSolid,0u);atomicStore(&nResidual,0u);solidBase=0u;residualBase=0u;}workgroupBarrier();
  var row=vec2u(0);var valid=false;var solid=false;var slot=0u;
  if id.x<count.w&&id.x<wave.y&&wave.y<=arrayLength(&complexLanes){
-   row=complexLanes[wave.y-1u-id.x];let localSolid=(row.x&0x80000000u)!=0u;row.x&=0x7fffffffu;valid=row.x<wave.y&&row.y<wave.y&&row.y<fgi_path_capacity()&&fgi_state(row.y).x!=2u;
+   row=complexLanes[wave.y-1u-id.x];valid=row.x<wave.y&&row.y<wave.y&&row.y<fgi_path_capacity()&&fgi_state(row.y).x!=2u;
    if valid{
-     if localSolid{solid=true;}else{
      let h=fgi_medium_header(row.y);let eta=bitcast<f32>(h.w);
      ${medium?"let tag=fgi_sky_source(row.y).z;let surface=tag==1.0||tag==2.0;":"let surface=true;"}
      let base=gi_compact_material_load(row.x);let kind=bitcast<u32>(base.glossy.w);
      if surface&&h.z==1u&&h.x<=GI_MEDIUM_MAX_DEPTH&&eta>0.0&&eta<=3.402823466e38&&base.energy.w==1.0&&base.emission.w==1.0&&(kind==6u||kind==7u)&&gi_compact_material_extension_valid(row.x){
        let tail=gi_compact_material_extension_load(row.x);
        solid=tail.normal.z==0.0&&tail.normal.y==0.0&&tail.glossy.w==0.0;
-     }
      }
      if solid{slot=atomicAdd(&nSolid,1u);}else{slot=atomicAdd(&nResidual,1u);}
    }
