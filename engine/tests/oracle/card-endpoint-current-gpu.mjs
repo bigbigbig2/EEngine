@@ -4,7 +4,8 @@ import {compileAppearanceGraph} from "../../.test-dist/material/AppearanceGraphC
 import {lowerNativeMaterial,nativeMaterialParameters} from "../../.test-dist/shaders/native/native_material.js";
 import {Texture} from "../../.test-dist/texture/Texture.js";
 import {giSceneMaterialWgsl} from "../../.test-dist/shaders/gi/gi_scene_material.js";
-import {giCardEndpointWgsl} from "../../.test-dist/shaders/gi/gi_card_endpoint.js";
+// Retired candidate mechanism reference, not a current production owner.
+import {giCardEndpointWgsl} from "./reference/retired-gi_card_endpoint.mjs";
 import {GI_COARSE_SURFACE_ATLAS as A,GI_SURFACE_CACHE_PRIVATE_LAYOUT as L,GI_SOURCE_CARD_DESCRIPTOR_WORDS as DW} from "../../.test-dist/shaders/gi/gi_surface_attachment.js";
 import {GI_CURRENT_LIGHTING_FIELD_CAPACITY as C,GI_CURRENT_LIGHTING_FIELD_WORDS as W,GI_CLF_SPATIAL_MAP_CAPACITY as M,GI_CURRENT_LIGHTING_FIELD_MAGIC as MAGIC} from "../../.test-dist/shaders/gi/gi_current_lighting_field.js";
 import {GI_CURRENT_FIELD_OUTGOING_TAG as OUT,GI_F90_DEFERRED_TAG as PENDING} from "../../.test-dist/shaders/gi/gi_source_exact_tags.js";
@@ -82,6 +83,6 @@ export async function runCardEndpointCurrentGpu(device){
   assert.equal(r[7],OUT, JSON.stringify({hits:[...r.slice(0,n*8)],actual:[...floats.slice(card,card+16)]}));
   for(let i=1;i<n;i++)assert.deepEqual(r.slice(i*8,i*8+8),answers.slice(i*8,i*8+8),"unqualified original preserved "+i);
   const base=answer.size/4;assert.equal(r[base],1);assert.equal(r[base+4],1);assert.equal(r[base+73],1);assert.ok(floats[4]>0&&floats[5]>0&&floats[6]>0);
-  return {actualNativeTexture:[...floats.slice(card,card+4)],actualCardLo:[...floats.slice(4,7)],directSourceCompleted:1,exactOriginalRetained:4,actualTextureNotConstant:true,fourActualProfilesCompiled:true};
+  return {actualNativeTexture:[...floats.slice(card,card+4)],actualCardLo:[...floats.slice(4,7)],directSourceCompleted:1,exactOriginalRetained:4,actualTextureNotConstant:true,fourActualProfilesCompiled:true,retiredMechanismReference:true,productionOwnerActive:false};
  }finally{if(read.mapState==="mapped")read.unmap();for(const x of all)x.destroy();}
 }

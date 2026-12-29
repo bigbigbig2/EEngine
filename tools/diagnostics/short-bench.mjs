@@ -180,7 +180,8 @@ async function recordPage({ frames, mode, pose, seed, event, timeout, variable, 
     // The default narrow reflection must actually issue its current unique
     // triangle route; an optional broad terminal route is not the default.
     const reflectionAddressReady=primaryReflection?.canonicalPrimaryAddress===true;
-    const cardOwnersReady=world?.directCardsActive===true&&screen?.directCardsActive===true&&actualWorld.profile?.cardOwnerReady===true&&actualScreen.profile?.cardOwnerReady===true;
+    // Only live pre-Core8 world/screen card owners are required.
+    const cardOwnersReady=world?.directCardsActive===true&&screen?.directCardsActive===true;
     const ready=Boolean(rasterReady&&localGlassReady&&reflectionAddressReady&&cardOwnersReady&&command!==null&&world?.active&&screen?.active&&world.commandId===command&&screen.commandId===command&&world.legacyOrdinaryDispatches===0&&screen.legacyOrdinaryDispatches===0&&actualWorld.dispatched&&actualScreen.dispatched&&!q.active&&!q.queued&&!q.failed);
     // Timing readiness is only the actual production chain, never a
     // correctness/quality certificate. Genuine unsupported/remaining
@@ -570,7 +571,7 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index)
         while(owesRead(pre)&&performance.now()<readDeadline){await new Promise(r=>setTimeout(r,10));pre=canonicalOwners();}
         if(owesRead(pre))throw Error("actual current source qualification readback missing: no timing "+JSON.stringify(pre));
       }
-      if(pre.pipelines.failed||pre.actualWorld.profile?.cardOwnerFailed||pre.actualScreen.profile?.cardOwnerFailed)throw Error("canonical owner PSO failed during preparation "+JSON.stringify(pre));
+      if(pre.pipelines.failed)throw Error("canonical owner PSO failed during preparation "+JSON.stringify(pre));
       const ownersActive=pre.ready;
       if(ownersActive&&candidateTailPreflight.length<2){
         // Exactly one same-current production frame with the original

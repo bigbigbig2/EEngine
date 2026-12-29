@@ -2329,7 +2329,7 @@ export class GiScreenProbes {
       let exactAdmitted=true;
       if(input.sourceExact){
         pass.end();
-        exactAdmitted=input.sourceExact({domain:"screen",rays:worldMissQueue,hits:state.cwbvhHits,counts:state.counters,dispatch:state.indirectArgs,capacity:worldMissQueue.size/GI_SCREEN_PROBE_QUEUE_ITEM_BYTES,...(worldCardRoute?{precision:worldCardRoute.residual}:{}),...(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?{primaryFacts:sourceScratch.facts,primaryRays:sourceScratch.rays,cardScreen:{dirs:state.rayDirs,probes:state.probeGeometry,spp:state.spp,octSize:state.octSize}}:{})});
+        exactAdmitted=input.sourceExact({domain:"screen",rays:worldMissQueue,hits:state.cwbvhHits,counts:state.counters,dispatch:state.indirectArgs,capacity:worldMissQueue.size/GI_SCREEN_PROBE_QUEUE_ITEM_BYTES,...(worldCardRoute?{precision:worldCardRoute.residual}:{}),...(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?{primaryFacts:sourceScratch.facts,primaryRays:sourceScratch.rays}:{})});
         input.flushWorldSource?.();
         pass=command.beginComputePass({label:"GI/ScreenProbes source resolve"},241);
       }

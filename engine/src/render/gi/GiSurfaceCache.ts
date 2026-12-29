@@ -2527,7 +2527,7 @@ export class GiSurfaceCache extends GiGpuOwner {
         const sourceService=input.sourceExact;
         if(sourceService){
           pass.end();
-          const exactDomain:GiSourceExactDomain={domain:"world",rays:this.splitRays,hits:this.splitHits,counts:this.splitCounters,dispatch:this.splitIndirect,capacity:canonicalWorldReady?sourceScratch!.capacity:GI_SC_SPLIT_MAX_RAYS,...(worldCardRoute?{precision:worldCardRoute.residual}:{}),...(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?{primaryFacts:sourceScratch.facts,primaryRays:sourceScratch.rays,cardWorld:{receiverSlots:this.updateQueue}}:{})};
+          const exactDomain:GiSourceExactDomain={domain:"world",rays:this.splitRays,hits:this.splitHits,counts:this.splitCounters,dispatch:this.splitIndirect,capacity:canonicalWorldReady?sourceScratch!.capacity:GI_SC_SPLIT_MAX_RAYS,...(worldCardRoute?{precision:worldCardRoute.residual}:{}),...(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch?{primaryFacts:sourceScratch.facts,primaryRays:sourceScratch.rays}:{})};
           const complete=(admitted:boolean)=>{
             // Canonical deferred F90/Glass are actual Unknown hit records.
             // A cold residual cannot erase completed ordinary current facts
