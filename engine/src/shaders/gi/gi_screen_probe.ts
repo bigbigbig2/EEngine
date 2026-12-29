@@ -2064,7 +2064,7 @@ fn gi_screen_probe_sort_misses(
 export function decodeGiWorldTraversalAudit(word:number) {
   return {kind:word&3,materialSlot:(word>>>2)&65535,calls:(word>>>18)&31,reasons:(word>>>23)&31,cached:word>>>28};
 }
-export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null,audit=false,withWpo=false,canonicalFirst=false,currentFieldWgsl="",fieldMedium=false,atlasRaw=false): string {
+export function giScreenProbeWorldTraceCwbvh8Wgsl(replay:boolean|null=null,audit=false,withWpo=false,canonicalFirst=false,currentFieldWgsl="",fieldMedium=false,atlasRaw=false,cardRoute=false): string {
   if(atlasRaw){if(!canonicalFirst||replay!==null)throw Error("atlas raw requires canonical source");return /* wgsl */`
 ${SHARED_STRUCTS_WGSL}
 ${GI_SCENE_RAY_WGSL}
@@ -2074,13 +2074,30 @@ struct GiScreenProbeCwbvhHit {info:vec4u,surf:vec4u}
 @group(0) @binding(2) var<storage,read_write> hits:array<GiScreenProbeCwbvhHit>;
 @group(0) @binding(5) var<storage,read_write> gi_primary_facts:array<u32>;
 @group(0) @binding(7) var<storage,read_write> gi_primary_rays:array<GiSceneRay>;
+@group(0) @binding(9) var<storage,read> gi_primary_residual:array<u32>;
 ${giCompactFactArenaWgsl("gi_primary_facts",true)}
 ${giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,true,withWpo,false,false,1,true)}
 ${GI_SOURCE_EXACT_TAG_WGSL}
 @compute @workgroup_size(64) fn gi_screen_probe_world_trace_cwbvh8(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32){
- let lane=id.x;if lane>=counts[0]||lane>=arrayLength(&rays)||lane>=arrayLength(&hits){return;}
+ let compact=arrayLength(&gi_primary_residual)>4u;
+ let routeAt=4u+4u*id.x;
+ if compact&&(id.x>=gi_primary_residual[3]||routeAt+3u>=arrayLength(&gi_primary_residual)){return;}
+ let lane=select(id.x,gi_primary_residual[min(routeAt,arrayLength(&gi_primary_residual)-1u)],compact);
+ if lane>=counts[0]||lane>=arrayLength(&rays)||lane>=arrayLength(&hits){return;}
  let ray=rays[lane];let mask=${GI_CWBVH8_MASK_OPAQUE}u|${GI_CWBVH8_MASK_ALPHA_OMM}u|${GI_CWBVH8_MASK_TRANSPARENT_TINT}u;
- let q=rfr_trace_with_alpha_candidate(ray.point,ray.vector,0.0,512.0,mask,0xffffffffu,false,false,false,lid,vec3u(0));
+ var filter=select(0xffffffffu,gi_primary_residual[min(routeAt+1u,arrayLength(&gi_primary_residual)-1u)],compact);
+ var low=select(0.0,bitcast<f32>(gi_primary_residual[min(routeAt+2u,arrayLength(&gi_primary_residual)-1u)]),filter!=0xffffffffu);
+ var high=select(512.0,bitcast<f32>(gi_primary_residual[min(routeAt+3u,arrayLength(&gi_primary_residual)-1u)]),filter!=0xffffffffu);
+ var q:RfrQueryResult;
+ loop{
+   q=rfr_trace_with_alpha_candidate(ray.point,ray.vector,low,high,mask,filter,false,false,false,lid,vec3u(0));
+   if filter==0xffffffffu{break;}
+   let localFact=gi_rfr_canonical_fact(q);
+   if q.status==RFR_QUERY_HIT&&localFact.identity.x==1u&&localFact.identity.y==filter{break;}
+   // A conservative source candidate is not a fabricated escape or hit.
+   // On unexpected data resolve the original unrestricted exact ray.
+   filter=0xffffffffu;low=0.0;high=512.0;
+ }
  var hit=gi_rfr_canonical_hit(q,ray.vector,false);var out:GiScreenProbeCwbvhHit;
  let cap=gi_compact_hit_capacity();if lane>=cap||lane>=arrayLength(&gi_primary_rays){hits[lane]=out;return;}
  let fact=gi_rfr_canonical_fact(q);
@@ -2129,6 +2146,7 @@ struct GiScreenProbeWorldSun {
 @group(0) @binding(2) var<storage, read_write> gi_probe_cwbvh_hits: array<GiScreenProbeCwbvhHit>;
 @group(0) @binding(3) var<storage, read> gi_dynamic_mask: array<u32>;
 @group(0) @binding(4) var<uniform> gi_probe_world_sun: GiScreenProbeWorldSun;
+${cardRoute?"@group(0) @binding(9) var<storage,read> gi_primary_residual:array<u32>;":""}
 
 
 ${canonicalFirst?`${GI_SCENE_RAY_WGSL}
@@ -2145,7 +2163,10 @@ fn gi_screen_probe_world_trace_cwbvh8(
   @builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  let workIndex=${replay===null?"id.x":"replay_begin(id.x)"};
+  let routeIndex=${replay===null?"id.x":"replay_begin(id.x)"};
+  ${cardRoute?`let compact=arrayLength(&gi_primary_residual)>4u;
+  if compact&&(routeIndex>=gi_primary_residual[3]||4u+4u*routeIndex+3u>=arrayLength(&gi_primary_residual)){return;}
+  let workIndex=select(routeIndex,gi_primary_residual[min(4u+4u*routeIndex,arrayLength(&gi_primary_residual)-1u)],compact);`:'let workIndex=routeIndex;'}
   let count = gi_probe_counters[0];
   if workIndex >= count || workIndex >= arrayLength(&gi_probe_ray_queue) || workIndex >= arrayLength(&gi_probe_cwbvh_hits) {
     return;
@@ -2204,7 +2225,7 @@ fn gi_screen_probe_world_trace_cwbvh8(
           gi_compact_fact_store_raw(workIndex,cap,fact);
           if q.status==RFR_QUERY_HIT&&fact.identity.x!=1u{hit.hit=false;hit.escaped=false;}
         }else{hit.hit=false;hit.escaped=false;}
-      }`:`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, requireShadowCaster, lid);`):`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,curRayMask,isAnyHit,requireShadowCaster,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
+    }`:`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curRayMask, 0xffffffffu, false, isAnyHit, requireShadowCaster, lid);`):`let exact=replay_query(id.x,routeIndex,step,curRo,curRd,curTMin,curTMax,curRayMask,isAnyHit,requireShadowCaster,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
     // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
     if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
     if !primaryPhase&&!isAnyHit&&hit.hit&&(${replay===null&&!canonicalFirst?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"}&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u{out.info=vec4u(0u);out.surf=vec4u(0u);break;}

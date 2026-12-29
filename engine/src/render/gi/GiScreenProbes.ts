@@ -5,7 +5,7 @@ import type {GiBroadUncertainRiskResources} from "./GiBroadUncertainRisk.js";
 import {GPU_INSTANCE_RECORD_STRIDE} from "../../gpu/GpuInstanceAbi.js";
 import type {GiBroadUncertainBounds} from "./GiBroadUncertainBounds.js";
 import {giCompactFactArenaFooter} from "../../shaders/gi/gi_scene_query.js";
-import {giSourcePrimaryReady,giSourcePrimaryScratchLayout} from "./GiSourcePrimary.js";
+import {giSourcePrimaryReady,giSourcePrimaryScratchLayout,giPrimaryResidualDummy} from "./GiSourcePrimary.js";
 import type {GiSourceExactDomain} from "./GiSourceExactFallback.js";
 import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
 import { giReceiverAtlasLayout,giReceiverScheduleBytes,giReceiverScheduleWgsl } from "../../shaders/gi/gi_receiver_atlas.js";
@@ -208,6 +208,7 @@ function compileCwbvh8TracePipeline(
         { binding: 2, visibility: C, buffer: { type: "storage" } },
         { binding: 3, visibility: C, buffer: { type: "read-only-storage" } },
         { binding: 4, visibility: C, buffer: { type: "uniform" } },
+        ...(device.limits.maxStorageBuffersPerShaderStage>=16?[{binding:9,visibility:C,buffer:{type:"read-only-storage" as const}}]:[]),
       ],
     });
     const g1Layout = device.createBindGroupLayout({
@@ -234,7 +235,7 @@ function compileCwbvh8TracePipeline(
     });
     const module = lazyPipelineShaderModule(device,()=>({
       label: "GI/screen probe world trace CWBVH-8",
-      code: giMissingLeafFeedbackWgsl(giScreenProbeWorldTraceCwbvh8Wgsl(null,false,withWpo),partial),
+      code: giMissingLeafFeedbackWgsl(giScreenProbeWorldTraceCwbvh8Wgsl(null,false,withWpo,false,"",false,false,device.limits.maxStorageBuffersPerShaderStage>=16),partial),
     }));
     const pipeLayout = device.createPipelineLayout({
       label: "GI/screen probe world trace CWBVH-8 layout",
@@ -770,7 +771,7 @@ export class GiScreenProbes {
     let task=cache.get(profile);
     if(task===undefined){
       task=compileGiInlineAlphaReplay(this.device,"GI/Screen exact path",g0,
-        "gi_screen_probe_world_trace_cwbvh8",(resume,wpo)=>giScreenProbeWorldTraceCwbvh8Wgsl(resume,false,wpo),4,true,undefined,withWpo,partial);
+        "gi_screen_probe_world_trace_cwbvh8",(resume,wpo)=>giScreenProbeWorldTraceCwbvh8Wgsl(resume,false,wpo,false,"",false,false,this.device.limits.maxStorageBuffersPerShaderStage>=16),4,true,undefined,withWpo,partial);
       cache.set(profile,task);
       void task.catch(()=>cache!.delete(profile));
     }
@@ -2000,9 +2001,11 @@ export class GiScreenProbes {
     const sourceScratch=sourcePrimary?this.ensureSourcePrimaryScratch(state):null;
     if(!sourcePrimary&&state.sourcePrimaryScratch)this.retireSourcePrimaryScratch(command,state);
     const sourcePrimaryCore=sourcePrimary&&sourceScratch?input.query!.encodeInlineCore8ShadowGroup(command,sourcePrimary.core,{smoothNormals:false}):null;
+    const worldCardRoute=cwbvh8Active?input.surfaceCache.prepareWorldCardRoute(command,{rays:worldMissQueue,counts:state.counters,hits:state.cwbvhHits,
+      capacity:worldMissQueue.size/GI_SCREEN_PROBE_QUEUE_ITEM_BYTES,screen:{directions:state.rayDirs,probes:state.probeGeometry,spp:state.spp,octSize:state.octSize}},this.receiverBudget?.()):null;
     const sourcePrimaryG0=sourcePrimary&&sourcePrimaryCore&&sourceScratch?this.bindGroups.create(this.device,{layout:sourcePrimary.g0,entries:[
       {binding:0,resource:{buffer:worldMissQueue}},{binding:1,resource:{buffer:state.counters}},{binding:2,resource:{buffer:state.cwbvhHits}},
-      {binding:3,resource:{buffer:cacheRes.dynamicMask}},{binding:4,resource:{buffer:cacheRes.worldUniform}},{binding:5,resource:{buffer:sourceScratch.facts}},{binding:7,resource:{buffer:sourceScratch.rays}}
+      {binding:3,resource:{buffer:cacheRes.dynamicMask}},{binding:4,resource:{buffer:cacheRes.worldUniform}},{binding:5,resource:{buffer:sourceScratch.facts}},{binding:7,resource:{buffer:sourceScratch.rays}},...(sourcePrimary.currentField?[{binding:9,resource:{buffer:worldCardRoute?.residual??sourcePrimary.emptyResidual!}}]:[])
     ]}):null;
     const worldTraceCwbvhG0 = cwbvh8Active
       ? this.bindGroups.create(this.device, {
@@ -2014,6 +2017,7 @@ export class GiScreenProbes {
             { binding: 2, resource: { buffer: state.cwbvhHits } },
             { binding: 3, resource: { buffer: cacheRes.dynamicMask } },
             { binding: 4, resource: { buffer: cacheRes.worldUniform } },
+            ...(this.device.limits.maxStorageBuffersPerShaderStage>=16?[{binding:9,resource:{buffer:worldCardRoute?.residual??giPrimaryResidualDummy(this.device)}}]:[]),
           ],
         })
       : null;
@@ -2026,7 +2030,7 @@ export class GiScreenProbes {
     const replay=this.cwbvh8AlphaReplay.get(queryProfile);
     const alphaPlan=alphaSource!==null&&replay!==undefined
       ?prepareGiInlineAlphaReplay(this.device,command,input.query!,alphaSource,replay,
-        {capacity:state.maxRays,counts:state.counters,word:0}):null;
+        {capacity:state.maxRays,counts:worldCardRoute?.residual??state.counters,word:worldCardRoute?3:0}):null;
     if(cwbvh8Active&&worldTraceCwbvhG1===null)return false;
     if(cwbvh8Active&&input.query!.hasAlphaTestedGeometry&&alphaPlan===null)return false;
     if(alphaPlan!==null)alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
@@ -2306,15 +2310,20 @@ export class GiScreenProbes {
       worldShadeCwbvhG1 !== null &&
       worldShadeCwbvhG2 !== null
     ) {
+      if(worldCardRoute){
+        pass.end();input.flushWorldSource?.();
+        worldCardRoute.encode(command,state.indirectArgs);
+        pass=command.beginComputePass({label:"GI/ScreenProbes exact addressed-card remainder"},241);
+      }
       if(sourcePrimary&&sourcePrimaryCore&&sourcePrimaryG0&&sourceScratch){
         pass.setPipeline(sourcePrimary.follow);pass.setBindGroup(0,sourcePrimaryG0);pass.setBindGroup(1,sourcePrimaryCore);
-        pass.dispatchWorkgroupsIndirect(state.indirectArgs,0);
+        pass.dispatchWorkgroupsIndirect(sourcePrimary.currentField?(worldCardRoute?.residual??state.indirectArgs):state.indirectArgs,0);
       }else if(alphaPlan!==null)alphaPlan.encode(pass,worldTraceCwbvhG0);
       else {
         pass.setPipeline(cwbvhPipe!.tracePipeline);
         pass.setBindGroup(0, worldTraceCwbvhG0);
         pass.setBindGroup(1, worldTraceCwbvhG1);
-        pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
+        pass.dispatchWorkgroupsIndirect(worldCardRoute?.residual??state.indirectArgs, 0);
       }
 
       let exactAdmitted=true;

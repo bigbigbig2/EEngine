@@ -87,6 +87,14 @@ const entries = [
     timeoutMs:90000
   }),
   Object.freeze({
+    name:"world-card-grid-current",
+    file:"engine/tests/oracle/world-card-grid-current-gpu.mjs",
+    entry:"runWorldCardGridCurrentGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    description:"Actual V5 geometry raster, addressed source birth, current Native material, direct radiance and original bounded/exact remainder, thin layers and unrepresented source isolation; independent mechanism only.",
+    timeoutMs:120000
+  }),
+  Object.freeze({
     name:"current-field-front-end",
     file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
     entry:"runCurrentPlaneOwner",

@@ -2,6 +2,7 @@ import {GPU_INSTANCE_RECORD_WGSL} from "../../gpu/GpuInstanceAbi.js";
 import {GI_SURFACE_ATTACHMENT,GI_SURFACE_CACHE_PRIVATE_LAYOUT,GI_COARSE_SURFACE_ATLAS} from "./gi_surface_attachment.js";
 import {ATMOSPHERE_RUNTIME_WGSL} from "../atmosphere/runtime.js";
 import {giBroadUncertainRiskWgsl} from "./gi_broad_uncertain_risk.js";
+import {giWorldCardGridAtomicWgsl} from "./gi_world_card_grid.js";
 import {GI_BROAD_MEDIUM_MATH_WGSL} from "./gi_broad_medium.js";
 import {FOG_ANALYTIC_EXTINCTION_WGSL,FOG_LIGHT_AIR_TRANSMITTANCE_WGSL} from "../atmosphere/fog_analytic_extinction.js";
 import {FOG_TYPES_AND_SAMPLING_WGSL,FOG_CORE_TYPES_WGSL,HG_DRAINE_PHASE_WGSL} from "../atmosphere/height_fog.js";
@@ -6011,12 +6012,15 @@ struct GiSourceRayDemandReader{header:vec4u,selected:array<u32,${GI_SOURCE_RAY_D
  _=gi_surface_cache_request_current_source(bitcast<vec3f>(r.positionLease.xyz),bitcast<vec3f>(r.normalLifetime.xyz),r.identity,r.geometry,r.barycentric,r.address);
 }
 `;
-export const GI_SURFACE_CACHE_SCENE_DEMAND_WGSL=/* wgsl */`
+function giSurfaceCacheSceneDemandWgsl(grid:boolean):string{return /* wgsl */`
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 struct GiSceneSurfaceSample{position:vec3f,area:f32,normal:vec3f,sourceFlags:u32,identity:vec4u,geometry:vec4u,barycentric:vec4f,address:vec4u}
 @group(3) @binding(0) var<storage,read> sceneSurfaceSamples:array<GiSceneSurfaceSample>;
 @group(3) @binding(1) var<storage,read> sceneSurfaceArgs:array<u32>;
 @group(3) @binding(2) var<storage,read> sceneSurfaceMaterialProof:array<u32>;
+${grid?`@group(3) @binding(3) var<storage,read_write> sceneCardGrid:array<atomic<u32>>;
+@group(3) @binding(4) var<storage,read> sceneCardCells:array<u32>;
+${giWorldCardGridAtomicWgsl("sceneCardGrid")}`:""}
 @compute @workgroup_size(64)
 fn gi_surface_cache_scene_demand(@builtin(global_invocation_id) id:vec3u){
  if id.x>=min(sceneSurfaceArgs[3],arrayLength(&sceneSurfaceSamples)){return;}
@@ -6040,6 +6044,18 @@ fn gi_surface_cache_scene_demand(@builtin(global_invocation_id) id:vec3u){
  let loc=gi_surface_cache_lookup_or_create_source(s.position,s.normal,level,s.identity,s.geometry,attachment,frame);
  if !loc.found{return;}
  let b=gi_clf_base(loc.slot);if b==0u{return;}
+ ${grid?`// The real sample producer supplies its absolute cell. Publish the
+ // actual allocated row now, not a later lookup or a fresh atlas-wide scan.
+ if id.x<arrayLength(&sceneCardCells)&&gi_wcg_valid(gi_current_lighting_field_lease()){
+   let cell=sceneCardCells[id.x];
+   if cell>=GI_WCG_HEADER&&cell<GI_WCG_COVERAGE&&gi_world_card_grid_owner(cell)==s.identity.y+1u{
+     let gridLevel=((cell-GI_WCG_HEADER)/GI_WCG_ROW)/GI_WCG_LEVEL_CELLS;
+     let plane=gi_world_card_grid_exact_plane(cell,gridLevel);
+     if abs(dot(plane.xyz,s.normal))>.99999{
+       atomicStore(&sceneCardGrid[cell+select(13u,4u,dot(plane.xyz,s.normal)>0.0)],loc.slot+1u);
+     }
+   }
+ }`:""}
  var ownsSample=loc.created;
  if attached&&!loc.created{
    let current=atomicLoad(&gi_surface_cache_keys[loc.slot]);
@@ -6127,7 +6143,10 @@ fn gi_surface_cache_scene_demand(@builtin(global_invocation_id) id:vec3u){
    (life&(GI_SURFACE_CACHE_DIRTY_DEBT_BIT|GI_SURFACE_CACHE_STALE_DIRECT))!=0u;
  if loc.created||refresh{atomicOr(&gi_surface_cache_life[loc.slot],GI_SURFACE_CACHE_QUERIED_BIT);}
 }
-`;/** Direct retained-source birth. Only unproven cells are compacted for the
+`;}
+export const GI_SURFACE_CACHE_SCENE_DEMAND_WGSL=giSurfaceCacheSceneDemandWgsl(false);
+export const GI_SURFACE_CACHE_GRID_DEMAND_WGSL=giSurfaceCacheSceneDemandWgsl(true);
+/** Direct retained-source birth. Only unproven cells are compacted for the
  * existing exact closest/Alpha fallback. Local surface material evaluation
  * does NOT assert a new cross-world visibility event. */
 export const GI_SURFACE_CACHE_DIRECT_BIRTH_WGSL=/* wgsl */`

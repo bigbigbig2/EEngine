@@ -3,9 +3,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {GiSceneSurfaceDemand,giSceneSurfaceTaskRows,sameSceneSurfaceTasks,giDynamicSurfaceMembership} from "../../.test-dist/render/gi/GiSceneSurfaceDemand.js";
 import {GPU_INSTANCE_FLAGS as F} from "../../.test-dist/gpu/GpuInstanceAbi.js";
-import {giSceneSurfaceDemandWgsl,GI_SCENE_SURFACE_DEMAND_ARGS_WGSL,GI_SCENE_SURFACE_SAMPLE_BYTES,GI_SCENE_SURFACE_KNOWN_HIT_WGSL,GI_SCENE_SURFACE_REPROJECT_WGSL} from "../../.test-dist/shaders/gi/gi_scene_surface_demand.js";
+import {giDynamicSceneSurfaceDemandWgsl,GI_SCENE_SURFACE_DEMAND_ARGS_WGSL,GI_SCENE_SURFACE_SAMPLE_BYTES,GI_SCENE_SURFACE_KNOWN_HIT_WGSL,GI_SCENE_SURFACE_REPROJECT_WGSL} from "../../.test-dist/shaders/gi/gi_scene_surface_demand.js";
 
-test("scene demand joins all retained actual asset rows, preserves identity and excludes nonstatic/optical sources",()=>{
+test("world card grid task selection joins all retained actual asset rows, preserves identity and excludes nonstatic/optical sources",()=>{
  // [product, generation, original cluster, global asset, absolute row word,
  //  segment local row, triangles, actual leaf index].
  const rows=Uint32Array.from([3,7,91,100,88,0,19,5,3,7,92,100,116,1,27,8,
@@ -47,18 +47,17 @@ test("dynamic attachment systematic strata cover both authored sides",()=>{
  }
 });
 test("shader actual geometry path uses retained source primitive, authored winding and GPU compact count",()=>{
- const w=giSceneSurfaceDemandWgsl(1,true);
+ const w=giDynamicSceneSurfaceDemandWgsl(1,true);
  assert.match(w,/frame_vertex_position_v5\(vert,mesh,format,idx\.x\)/);
  assert.match(w,/directory\[segment\+srcBase\+k\]/);
- assert.match(w,/cardNormal=normalize\(crossN\)/);
- assert.match(w,/normal=cardNormal\*select\(1.0,-1.0,reverse\)/);
+ assert.match(w,/normal=normalize\(cross\(b-a,c-a\)\)\*select\(1.0,-1.0,reverse\)/);
  assert.equal(GI_SCENE_SURFACE_SAMPLE_BYTES,96);
- assert.match(w,/vec4f\(rep.bary,f32\(!reverse\)\)/);
- assert.match(w,/vec4u\(cardSegment,\(cardRow<<7u\)\|cardTriangle,cardTask.address.x,cardTask.source.w\)/);
+ assert.match(w,/vec4f\(bary,f32\(!reverse\)\)/);
+ assert.match(w,/vec4u\(segment,\(row<<7u\)\|lo,task.address.x,task.source.w\)/);
  assert.match(GI_SCENE_SURFACE_KNOWN_HIT_WGSL,/out.hit.surface=vec4f\(span,w.yz,front\)/);
  assert.match(GI_SCENE_SURFACE_KNOWN_HIT_WGSL,/out.hit.work=vec4u\(s.address.w,0x80000000u\|s.address.z,s.address.x,0u\)/);
  assert.match(w,/out>=capacity/);
- assert.match(w,/vec4u\(cardTask\.source\.x,cardTask\.source\.y,cardPrimitive,cardTask\.source\.z\)/);
+ assert.match(w,/vec4u\(task\.source\.x,task\.source\.y,origPrim\[lo\],task\.source\.z\)/);
  assert.match(GI_SCENE_SURFACE_DEMAND_ARGS_WGSL,/args\[3\]=n/);
 });
 
@@ -79,43 +78,42 @@ test("dynamic ordinary membership attaches actual source, keeps exact exclusions
  const rows=Uint32Array.from([3,7,91,100,88,0,19,5]);
  const tasks=giSceneSurfaceTaskRows(rows,keys,flags,4,mask,true);
  assert.equal(tasks.length,24);assert.equal(tasks[0],0);assert.equal(tasks[12],2);assert.equal(tasks[21],F.DoubleSided);
- assert.match(giSceneSurfaceDemandWgsl(1,true,true),/let a=frame_vertex_position_v5/);
- assert.match(giSceneSurfaceDemandWgsl(1,true,true),/let d=0.0/);
+ assert.match(giDynamicSceneSurfaceDemandWgsl(1,true),/let a=frame_vertex_position_v5/);
+ assert.match(giDynamicSceneSurfaceDemandWgsl(1,true),/let spacing=\.125/);
  assert.match(GI_SCENE_SURFACE_REPROJECT_WGSL,/worldSamples\[i\]=invalid/);
  assert.match(GI_SCENE_SURFACE_REPROJECT_WGSL,/cross\(b,c\)\*s.normal.x/);
  assert.match(GI_SCENE_SURFACE_REPROJECT_WGSL,/s.identity.z=inst.material_handle/);
 });
 
 test("dynamic storage has an independent real owner budget and does not inflate static admission",()=>{
- assert.equal(GiSceneSurfaceDemand.allocationBytes(),32768*148+128);
+ assert.equal(GiSceneSurfaceDemand.allocationBytes(),96+16+32);
  assert.equal(GiSceneSurfaceDemand.dynamicAllocationBytes(),8192*244+128);
  assert.equal(GiSceneSurfaceDemand.dynamicAllocationBytes(1024),1024*244+128);
 });
 
 test("immutable static chart publication is admitted once, actual dynamic attachments and full clear retain service",()=>{
- const producer=readFileSync(new URL("../../src/render/gi/GiSceneSurfaceDemand.ts",import.meta.url),"utf8");
+ const producer=readFileSync(new URL("../../src/render/gi/GiWorldCardGrid.ts",import.meta.url),"utf8");
  const cache=readFileSync(new URL("../../src/render/gi/GiSurfaceCache.ts",import.meta.url),"utf8");
- assert.match(producer,/generatedKey===currentKey&&!rotate[\s\S]*?return \{\.\.\.publication,staticRevision:this.staticPublicationSerial\}/);
- assert.match(producer,/this.generatedFrame=frameIndex;this.staticPublicationSerial\+\+/);
+ assert.match(producer,/staticRevision:this.sampleRevision/);
+ assert.match(producer,/finish.dispatchWorkgroups\(1\);finish.end\(\);this.sampleRevision\+\+/);
  assert.match(cache,/if\(sceneDemand.staticRevision===undefined\|\|prior\?\.samples!==sceneDemand.samples\|\|prior.revision!==sceneDemand.staticRevision/);
  assert.match(cache,/invalidateFull\(command: GPUCommandContext\): void \{\s*this.lastStaticSceneDemand=null/);
  assert.match(cache,/if\(sceneDemand.dynamicSamples&&sceneDemand.dynamicArgs&&sceneDemand.dynamicCapacity\)/);
 });
 
-test("static card births use only true triangle shell/cell portions, never random stratum or inflated area",()=>{
- const w=giSceneSurfaceDemandWgsl(1,true);
- assert.match(w,/card_clip\(card_clip\(row,qu/);
- assert.match(w,/card_clip\(card_clip\(column,qz/);
- assert.match(w,/gi_atlas_lod\(p,params.camera.xyz\)!=lod\|\|any\(gi_card_cell\(q,side,lod\)!=cell\)/);
- assert.match(w,/card_visit\(card_shell_rep\(cell,lod\)/);
- assert.match(w,/sum\*cardArea/);
- assert.match(w,/@binding\(11\) var<storage,read> sourceCards/);
- assert.match(w,/card_radius_bits\(radius\)/);
- assert.match(w,/unpack2x16float\(bits\).x>radius/);
- assert.match(w,/all\(n==m.xyz\)/);
- assert.match(w,/atomicAdd\(&receipt\[7\],1u\)/);
- assert.doesNotMatch(w,/reverseBits\(sampleIndex\)/);
- assert.match(giSceneSurfaceDemandWgsl(1,true,true),/reverseBits\(sampleIndex\)/);
+test("static world card grid alone publishes real geometry and cell identity; attachment shaders cannot generate static cards",()=>{
+ const w=giDynamicSceneSurfaceDemandWgsl(1,true);
+ const weigh=giDynamicSceneSurfaceDemandWgsl(1,false);
  const owner=readFileSync(new URL("../../src/render/gi/GiSceneSurfaceDemand.ts",import.meta.url),"utf8");
- assert.doesNotMatch(owner,/ROTATION_FRAMES/);
+ const grid=readFileSync(new URL("../../src/shaders/gi/gi_world_card_grid.ts",import.meta.url),"utf8");
+ for(const shader of [w,weigh]){
+  assert.doesNotMatch(shader,/sourceCards|card_scan|params.camera/);
+  assert.match(shader,/struct Params\{control:vec4u\}/);
+ }
+ assert.match(w,/reverseBits\(sampleIndex\)/);
+ assert.match(grid,/radius=max\(0.0,min\(size\*\.5,min\(d.x,min\(d.y,d.z\)\)\)\)/);
+ assert.match(grid,/unpack2x16float\(bits\).x>radius/);
+ assert.match(grid,/GiSceneSurfaceSample\(p,sum\*twoArea\*\.5/);
+ assert.match(grid,/cellIds\[out\]=at/);
+ assert.doesNotMatch(owner,/ROTATION_FRAMES|giSceneSurfaceDemandWgsl/);
 });

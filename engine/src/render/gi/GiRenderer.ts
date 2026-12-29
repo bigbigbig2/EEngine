@@ -19,6 +19,7 @@ import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
 import { GI_DYNAMIC_MASK_WORDS, GI_DIRTY_BOX_KIND_LOCAL_LIGHT, GI_DIRTY_EVENT_LOCAL_LIGHT, GiDynamicClassifier, type GiDirtyBox } from "./GiDynamicClassifier.js";
 import { GiLightGrid } from "./GiLightGrid.js";
 import {GiSceneSurfaceDemand,giDynamicSurfaceMembership,type GiSceneSurfaceDemandResources} from "./GiSceneSurfaceDemand.js";
+import {GiWorldCardGrid,type GiWorldCardGridResources} from "./GiWorldCardGrid.js";
 import {
   GI_LEASE_MAX_BYTES_PERFORMANCE,
   GI_LEASE_MAX_BYTES_QUALITY,
@@ -146,6 +147,9 @@ export class GiRenderer {
   private surfaceCache: GiSurfaceCache | null = null;
   private surfaceCachePending: Promise<void> | null = null;
   private sceneSurfaceDemand:GiSceneSurfaceDemand|null=null;
+  private worldCardGrid:GiWorldCardGrid|null=null;
+  private worldCardPending:{bankCount:number;promise:Promise<void>}|null=null;
+  private worldCardFailureBank=-1;
   private sceneSurfaceDemandPending:{bankCount:number;promise:Promise<void>}|null=null;
   private sceneSurfaceDemandGeneration=-1;
   private sceneSurfaceDemandRevision=0;
@@ -865,7 +869,7 @@ export class GiRenderer {
         const staticDelta=generation.source.deltaFor(command);
         const staticChanged=staticDelta!==null&&(staticDelta.ordinals===null||
           staticDelta.ordinals.some(o=>((this.packedDynamicMask[o>>>5]??0)&(1<<(o&31)))===0));
-        const surfaceGeometryChanged=this.sceneSurfaceDemandGeneration!==generation.serial||g3aStep.requiresFullClear||staticChanged;
+        const surfaceGeometryChanged=this.sceneSurfaceDemandGeneration!==generation.serial||g3aStep.requiresFullClear||staticChanged||events.materials;
         if(surfaceGeometryChanged)this.sceneSurfaceDemandGeometryRevision++;
         if(surfaceGeometryChanged||g3aStep.maskDirty||g3aStep.recentMaskDirty){
           this.sceneSurfaceDemandGeneration=generation.serial;
@@ -983,8 +987,31 @@ export class GiRenderer {
           const currentSurfaceSource=generation.query.instanceSource;
           const attachedDynamicPresent=currentSurfaceSource.geometryKeys!==undefined&&currentSurfaceSource.instanceFlags!==undefined&&
             giDynamicSurfaceMembership(currentSurfaceSource.geometryKeys,currentSurfaceSource.instanceFlags,currentSurfaceSource.count,this.packedDynamicMask).length>0;
+          let grid:GiWorldCardGridResources|null=null;
+          const bankCount=generation.query.residentBankCount;
+          const currentRisk=this.currentBroadUncertainRisk(command);
+          if(surfaceCache.hasCurrentLightingField){
+            if(this.worldCardGrid?.bankCount===bankCount&&this.worldCardGrid.valid){
+              grid=this.worldCardGrid.encode(command,generation.query,refCam,generation.serial,this.sceneSurfaceDemandGeometryRevision,this.packedDynamicMask,currentRisk);
+            }else if(!this.worldCardPending&&this.worldCardFailureBank!==bankCount&&bankCount>=1&&bankCount<=4&&
+              !this.graphics.vram_governor.underPressure&&this.graphics.vram_governor.transportAvailableBytes>GiWorldCardGrid.allocationBytes()){
+              const promise=GiWorldCardGrid.create(this.graphics.device,this.graphics.resource_accounting,bankCount).then(owner=>{
+                if(this.stopped){void owner?.retire();return;}
+                if(owner){const old=this.worldCardGrid;this.worldCardGrid=owner;if(old)this.retireAfterSubmit.push(()=>old.retire());}
+                else this.worldCardFailureBank=bankCount;
+              }).catch(error=>{this.worldCardFailureBank=bankCount;console.error("GI actual world card geometry",error);})
+                .finally(()=>{if(this.worldCardPending?.promise===promise)this.worldCardPending=null;});
+              this.worldCardPending={bankCount,promise};
+            }
+          }
+          const worldCards=grid&&currentRisk?{grid,risk:currentRisk,
+            physical:resources.sourceEnvironment!==undefined?resources.sourceEnvironment.physical:input.physical,
+            fog:resources.sourceFog??null,includeLocal:(input.lights.source?.elements.length??0)>0,
+            includeSun:resources.sourceEnvironment?.directEnvironment??(input.physical!==null),singularActive:resources.causticProduct?.hasSingularSource===true}:null;
+          const actualNewGrid=grid!==null&&(this.lastSceneSurfaceDemand?.publication.samples!==grid.surfaceSamples.samples||
+            this.lastSceneSurfaceDemand.publication.staticRevision!==grid.surfaceSamples.staticRevision);
           const worldDynamic =
-            attachedDynamicPresent ||
+            attachedDynamicPresent || actualNewGrid ||
             input.resetHistory ||
             events.clear ||
             weatherChanged ||
@@ -1009,16 +1036,14 @@ export class GiRenderer {
                 }
               }
             }
-            // Real retained VG surfaces seed both visible and offscreen
-            // low-frequency cells. Allocate once per actual bank profile;
-            // an unsupported/budget-limited producer never supplies fake
-            // source coverage. The original GI service remains fallback.
-            let sceneSurface:GiSceneSurfaceDemandResources|null=null;
-            if(Boolean(surfaceCache.hasCurrentLightingField)){
-              const bankCount=generation.query.residentBankCount;
+            // The geometry grid now owns ordinary static surface birth.
+            // Only actual moving attachments retain their separate local
+            // coordinate product; no old static area/stratum owner runs.
+            let attached:GiSceneSurfaceDemandResources|null=null;
+            if(surfaceCache.hasCurrentLightingField&&attachedDynamicPresent){
               const current=this.sceneSurfaceDemand;
               if(current?.bankCount===bankCount){
-                sceneSurface=current.encode(command,generation.query,refCam,this.sceneSurfaceDemandRevision,frame.sampleFrameIndex,this.packedDynamicMask,this.sceneSurfaceDemandGeometryRevision,!this.graphics.vram_governor.underPressure&&this.graphics.vram_governor.transportAvailableBytes>GiSceneSurfaceDemand.dynamicAllocationBytes(current.capacity),surfaceCache.sourceCardDescriptors(command));
+                attached=current.encode(command,generation.query,frame.sampleFrameIndex,this.packedDynamicMask,!this.graphics.vram_governor.underPressure&&this.graphics.vram_governor.transportAvailableBytes>GiSceneSurfaceDemand.dynamicAllocationBytes(current.capacity));
               }else if(this.sceneSurfaceDemandPending===null&&bankCount>=1&&bankCount<=4&&!this.graphics.vram_governor.underPressure&&
                   this.graphics.vram_governor.transportAvailableBytes>GiSceneSurfaceDemand.allocationBytes()){
                 const promise=GiSceneSurfaceDemand.create(this.graphics.device,this.graphics.resource_accounting,bankCount).then(owner=>{
@@ -1027,9 +1052,11 @@ export class GiRenderer {
                 }).catch(()=>{}).finally(()=>{if(this.sceneSurfaceDemandPending?.promise===promise)this.sceneSurfaceDemandPending=null;});
                 this.sceneSurfaceDemandPending={bankCount,promise};
               }
-            }
+            }else if(this.sceneSurfaceDemand){const old=this.sceneSurfaceDemand;this.sceneSurfaceDemand=null;this.retireAfterSubmit.push(()=>old.retire());}
+            const sceneSurface=grid?{...grid.surfaceSamples,grid,...(attached?.dynamicSamples?{dynamicSamples:attached.dynamicSamples,dynamicArgs:attached.dynamicArgs,dynamicCapacity:attached.dynamicCapacity}:{})}:attached;
             this.lastSceneSurfaceDemand=sceneSurface?{commandId:command.id,publication:sceneSurface}:null;
             surfaceCache.step(command, generation, {
+              worldCards,
               query: generation.query,
               sourceOptics:wq.shadowOpticsBuffer,
               materials,
@@ -1074,6 +1101,10 @@ export class GiRenderer {
                 ceiling:Math.min(governor.budgetBytes,governor.softWatermarkBytes),currentBytes:this.graphics.resource_accounting.totalBytes,underPressure:governor.underPressure}:null;
               surfaceCache.publishWorldCausticProduct(command,generation.serial,resources.causticProduct,budget);
             }
+            const governor=this.graphics.vram_governor;
+            const budget=governor&&governor.budgetBytes!==null&&governor.softWatermarkBytes!==null?{
+              ceiling:Math.min(governor.budgetBytes,governor.softWatermarkBytes),currentBytes:this.graphics.resource_accounting.totalBytes,underPressure:governor.underPressure}:null;
+            surfaceCache.publishWorldCardAddresses(command,worldCards,budget);
           }
         } else {
           const hasDynamicInstances =
@@ -1330,7 +1361,7 @@ export class GiRenderer {
       screens: this.screenProbes?.viewCount ?? 0,
       worldBytes:
         (wq?.byteLength ?? 0) +
-        (this.worldSdf?.byteLength ?? 0),
+        (this.worldSdf?.byteLength ?? 0)+(this.worldCardGrid?.byteLength??0),
       screenBytes: this.screenProbes?.byteLength ?? 0,
       buildBacklog: this.worldSdf?.diagnostics.backlog ?? null,
       leaseGeneration: generation?.serial ?? 0,
@@ -1378,11 +1409,13 @@ export class GiRenderer {
     for (const view of [...this.views.keys()]) this.retireView(view);
     const worldSdf = this.worldSdf,
       surfaceCache = this.surfaceCache,
+      worldCardGrid=this.worldCardGrid,
       sceneSurfaceDemand=this.sceneSurfaceDemand,rasterFieldOwner=this.rasterFieldOwner,
       screenProbes = this.screenProbes,
       lightGrid = this.lightGrid;
     this.worldSdf = null;
     this.surfaceCache = null;
+    this.worldCardGrid=null;
     this.sceneSurfaceDemand=null;this.rasterFieldOwner=null;this.rasterFieldPublication=null;this.broadRiskPublication=null;
     this.screenProbes = null;
     this.lightGrid = null;
@@ -1397,6 +1430,7 @@ export class GiRenderer {
       await screenProbes?.retire();
       await worldSdf?.retire();
       await surfaceCache?.retire();
+      await worldCardGrid?.retire();
       await sceneSurfaceDemand?.retire();
       await rasterFieldOwner?.retire();
       lightGrid?.destroy();

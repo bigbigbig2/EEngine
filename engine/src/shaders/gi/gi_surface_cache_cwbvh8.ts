@@ -897,7 +897,7 @@ fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> GiDynLo
  * Stage 2 module: `gi_sc_split_cwbvh8_trace`.
  * Pure Merged-CWBVH-8 traversal over 64-bin sorted cache rays (2 bind groups, 15 SBs <= 16, 3.5 KiB LDS, ~44 VGPRs).
  */
-export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null,withWpo=false,canonicalFirst=false,currentFieldWgsl="",atlasRaw=false): string {
+export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null,withWpo=false,canonicalFirst=false,currentFieldWgsl="",atlasRaw=false,cardRoute=false): string {
   if(atlasRaw){if(!canonicalFirst||replay!==null)throw Error("atlas raw requires canonical source");return /* wgsl */`
 ${SPLIT_COMMON_STRUCTS_WGSL}
 ${GI_SCENE_RAY_WGSL}
@@ -907,15 +907,30 @@ ${GI_SCENE_RAY_WGSL}
 @group(0) @binding(3) var<storage,read_write> hits:array<GiScSplitHit>;
 @group(0) @binding(6) var<storage,read_write> gi_primary_facts:array<u32>;
 @group(0) @binding(8) var<storage,read_write> gi_primary_rays:array<GiSceneRay>;
+@group(0) @binding(9) var<storage,read> gi_primary_residual:array<u32>;
 ${giCompactFactArenaWgsl("gi_primary_facts",true)}
 ${giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,true,withWpo,false,false,1,true)}
 ${GI_SOURCE_EXACT_TAG_WGSL}
 @compute @workgroup_size(64) fn gi_sc_split_cwbvh8_trace(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32){
- if id.x>=counts[0]||id.x>=arrayLength(&sorted){return;}
- let lane=sorted[id.x];if lane>=arrayLength(&rays)||lane>=arrayLength(&hits){return;}
+ let compact=arrayLength(&gi_primary_residual)>4u;
+ let routeAt=4u+4u*id.x;
+ if compact&&(id.x>=gi_primary_residual[3]||routeAt+3u>=arrayLength(&gi_primary_residual)){return;}
+ if !compact&&(id.x>=counts[0]||id.x>=arrayLength(&sorted)){return;}
+ let lane=select(sorted[min(id.x,arrayLength(&sorted)-1u)],gi_primary_residual[min(routeAt,arrayLength(&gi_primary_residual)-1u)],compact);
+ if lane>=counts[0]||lane>=arrayLength(&rays)||lane>=arrayLength(&hits){return;}
  let ray=rays[lane];let opaque= ${GI_CWBVH8_MASK_OPAQUE}u|${GI_CWBVH8_MASK_ALPHA_OMM}u;
  let shadow=(ray.info&3u)!=0u;let mask=opaque|select(${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,0u,shadow);
- let q=rfr_trace_with_alpha_candidate(ray.origin,ray.dir,select(0.0,.004,shadow),ray.tMax,mask,0xffffffffu,false,shadow,shadow,lid,vec3u(0));
+ var filter=select(0xffffffffu,gi_primary_residual[min(routeAt+1u,arrayLength(&gi_primary_residual)-1u)],compact&&!shadow);
+ var low=select(select(0.0,.004,shadow),bitcast<f32>(gi_primary_residual[min(routeAt+2u,arrayLength(&gi_primary_residual)-1u)]),filter!=0xffffffffu);
+ var high=select(ray.tMax,bitcast<f32>(gi_primary_residual[min(routeAt+3u,arrayLength(&gi_primary_residual)-1u)]),filter!=0xffffffffu);
+ var q:RfrQueryResult;
+ loop{
+   q=rfr_trace_with_alpha_candidate(ray.origin,ray.dir,low,high,mask,filter,false,shadow,shadow,lid,vec3u(0));
+   if filter==0xffffffffu{break;}
+   let localFact=gi_rfr_canonical_fact(q);
+   if q.status==RFR_QUERY_HIT&&localFact.identity.x==1u&&localFact.identity.y==filter{break;}
+   filter=0xffffffffu;low=select(0.0,.004,shadow);high=ray.tMax;
+ }
  var hit=gi_rfr_canonical_hit(q,ray.dir,shadow);var out:GiScSplitHit;
  if shadow{out.info.x=select(select(0u,3u,hit.escaped),1u,hit.hit);hits[lane]=out;return;}
  let cap=gi_compact_hit_capacity();if lane>=cap||lane>=arrayLength(&gi_primary_rays){hits[lane]=out;return;}
@@ -957,6 +972,7 @@ struct GiScWorldSun {
 @group(0) @binding(3) var<storage, read_write> gi_sc_hits: array<GiScSplitHit>;
 @group(0) @binding(4) var<storage, read> gi_dynamic_mask: array<u32>;
 @group(0) @binding(5) var<uniform> gi_sc_world_sun: GiScWorldSun;
+${cardRoute?"@group(0) @binding(9) var<storage,read> gi_primary_residual:array<u32>;":""}
 
 
 ${canonicalFirst?`${GI_SCENE_RAY_WGSL}
@@ -983,10 +999,12 @@ fn gi_sc_split_cwbvh8_trace(
 ) {
   let workIndex=${replay===null?"id.x":"replay_begin(id.x)"};
   let rayCount = gi_sc_counters[0];
-  if workIndex >= rayCount || workIndex >= arrayLength(&gi_sc_sorted_indices) {
+  ${cardRoute?`let compact=arrayLength(&gi_primary_residual)>4u;
+  if compact&&(workIndex>=gi_primary_residual[3]||4u+4u*workIndex+3u>=arrayLength(&gi_primary_residual)){return;}`:'let compact=false;'}
+  if !compact&&(workIndex >= rayCount || workIndex >= arrayLength(&gi_sc_sorted_indices)) {
     return;
   }
-  let origIdx = gi_sc_sorted_indices[workIndex];
+  let origIdx = ${cardRoute?"select(gi_sc_sorted_indices[min(workIndex,arrayLength(&gi_sc_sorted_indices)-1u)],gi_primary_residual[min(4u+4u*workIndex,arrayLength(&gi_primary_residual)-1u)],compact)":"gi_sc_sorted_indices[workIndex]"};
   if origIdx >= arrayLength(&gi_sc_rays) || origIdx >= arrayLength(&gi_sc_hits) {
     return;
   }

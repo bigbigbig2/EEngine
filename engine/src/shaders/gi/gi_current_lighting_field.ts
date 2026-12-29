@@ -307,6 +307,52 @@ fn gi_clf_card_material_support(slot:u32,p:vec3f,id:vec4u,geo:vec4u,footprint:f3
  let capture=bitcast<f32>(${bufferName}[b+45u]);
  return all(vec2u(${bufferName}[src+5u],${bufferName}[src+6u])==geo.zw)&&capture>0.0&&capture<=4.0&&distance(p,gi_clf_rgb(slot*4u))+capture<=footprint;
 }
+// The coarse geometry producer supplies an actual addressed source row and
+// its bounded material/geometry support. This reads the row once; no source
+// directory, neighbor hash, closest-hit material or path solver is involved.
+// A cold historical I can seed only the internal world recurrence. External
+// receivers still require paid current indirect and real direct support.
+fn gi_current_addressed_card(slot:u32,lease:u32,internalWorld:bool)->GiCurrentLightingField{
+ var out:GiCurrentLightingField; let h=gi_clf_header();
+ if h==0u||lease==0u||${bufferName}[h+2u]!=lease||slot>=GI_ATLAS_SLOTS{return out;}
+ let b=gi_clf_base(slot);let flags=${bufferName}[b+1u];let src=GI_CLF_CAPACITY*9u+slot*7u;
+ let identity=vec4u(1u,${bufferName}[src+1u],${bufferName}[src+2u],${bufferName}[b+10u]);
+ if !gi_atlas_is_static(gi_clf_attachment_meta(slot))||!gi_clf_coarse_surface_eligible(identity)||
+    (${bufferName}[src]!=lease)||(flags&(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_EON))!=(GI_CLF_SOURCE_SUPPORT|GI_CLF_SOURCE_EON)||
+    ${bufferName}[b+47u]!=1u{return out;}
+ let D=gi_clf_atlas_direct(slot,h);if !D.valid{return out;}
+ let n=gi_clf_oct(${bufferName}[slot*4u+3u]);
+ let validI=select(gi_clf_indirect_current(slot,h),gi_clf_indirect_predictor(slot,h),internalWorld);
+ let depth=(${bufferName}[b+27u]>>8u)&255u;
+ if !internalWorld&&(!validI||depth<2u){return out;}
+ out.irradianceNormal=n;out.slot=slot;out.atlasDirectValid=true;
+ out.localIrradiance=D.localE;out.localDirectionMean=D.localMean;
+ out.sunDirection=gi_clf_rgb(h+7u);out.sunIrradiance=D.solarE;
+ out.sunTanRadius=unpack2x16float(${bufferName}[h+15u]).y;
+ out.sunSourceActive=any(gi_clf_rgb(h+10u)>vec3f(0));out.sunProjected=true;out.sunVisibility=1.0;
+ out.indirectMediumQualified=true;out.mediumQualified=true;out.momentCount=1u;
+ if validI{
+   let e=gi_clf_rgb(b+5u);
+   let mx=vec3f(gi_clf_moment(b,0u),gi_clf_moment(b,1u),gi_clf_moment(b,2u));
+   let my=vec3f(gi_clf_moment(b,3u),gi_clf_moment(b,4u),gi_clf_moment(b,5u));
+   let mz=vec3f(gi_clf_moment(b,6u),gi_clf_moment(b,7u),gi_clf_moment(b,8u));
+   let variance=bitcast<f32>(${bufferName}[b+9u]);
+   if !gi_clf_finite_rgb(e)||!all(abs(mx)<=vec3f(1.001))||!all(abs(my)<=vec3f(1.001))||!all(abs(mz)<=vec3f(1.001))||!(variance>=0.0&&variance<3.402823466e38){return GiCurrentLightingField();}
+   out.indirectIrradiance=e;out.indirectMomentX=mx;out.indirectMomentY=my;out.indirectMomentZ=mz;
+   out.indirectValid=true;out.indirectMomentsQualified=true;out.propagation=depth;
+   out.momentCount=max(1u,${bufferName}[b+11u]);out.varianceRatio=variance;
+   out.age=${bufferName}[h+3u]+1u-${bufferName}[b];
+ }
+ out.nonSolarIrradiance=out.localIrradiance+out.indirectIrradiance;
+ let inv=vec3f(1)/max(out.nonSolarIrradiance,vec3f(1e-20));
+ out.directionMomentX=(out.indirectIrradiance*out.indirectMomentX+out.localIrradiance*out.localDirectionMean.x)*inv;
+ out.directionMomentY=(out.indirectIrradiance*out.indirectMomentY+out.localIrradiance*out.localDirectionMean.y)*inv;
+ out.directionMomentZ=(out.indirectIrradiance*out.indirectMomentZ+out.localIrradiance*out.localDirectionMean.z)*inv;
+ // The grid's actual singular support marker routes that footprint to the
+ // existing exact source owner. Also check the selected live row itself.
+ let C=gi_clf_singular(slot,h);if C.ready||C.pending{return GiCurrentLightingField();}
+ out.valid=true;return out;
+}
 fn gi_current_coarse_field_mode(p:vec3f,n:vec3f,id:vec4u,geo:vec4u,lease:u32,internalWorld:bool,captureProduct:bool,footprint:f32)->GiCurrentLightingField{
  var out:GiCurrentLightingField;let h=gi_clf_header();
  if h==0u||lease==0u||lease!=${bufferName}[h+2u]||(${bufferName}[h+15u]&16u)==0u||!gi_clf_coarse_surface_eligible(id)||

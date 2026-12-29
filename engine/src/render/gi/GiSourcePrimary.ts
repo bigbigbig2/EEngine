@@ -21,9 +21,15 @@ export function giSourcePrimaryScratchLayout(capacity:number,limits:Pick<GPUSupp
 /** Current primary query owner for GI. Existing native closest-hit facts are
  * written once in original-lane order; only follow-up visibility may requery. */
 export type GiSourcePrimaryDomain="screen"|"world";
-export interface GiSourcePrimaryPipelines {readonly follow:GPUComputePipeline;readonly g0:GPUBindGroupLayout;readonly core:GPUBindGroupLayout;readonly currentField:boolean;readonly deferredScreenMedium:boolean}
+export interface GiSourcePrimaryPipelines {readonly follow:GPUComputePipeline;readonly g0:GPUBindGroupLayout;readonly core:GPUBindGroupLayout;readonly currentField:boolean;readonly deferredScreenMedium:boolean;readonly emptyResidual?:GPUBuffer}
 type Task={ready:GiSourcePrimaryPipelines|null;failed:boolean};
 const tasks=new WeakMap<GPUDevice,Map<string,Task>>();
+const emptyRoutes=new WeakMap<GPUDevice,GPUBuffer>();
+export function giPrimaryResidualDummy(device:GPUDevice):GPUBuffer{
+ let buffer=emptyRoutes.get(device);
+ if(!buffer){buffer=device.createBuffer({label:"GI original un-compacted domain",size:16,usage:GPUBufferUsage.STORAGE});emptyRoutes.set(device,buffer);}
+ return buffer;
+}
 export function prepareGiSourcePrimaryPipelines(device:GPUDevice,domain:GiSourcePrimaryDomain,currentField=false,screenMedium=false):GiSourcePrimaryPipelines|null{
  const key=domain+(currentField?"/field":screenMedium?"/medium":"");
  let map=tasks.get(device);if(!map){map=new Map();tasks.set(device,map);}
@@ -34,7 +40,7 @@ export function prepareGiSourcePrimaryPipelines(device:GPUDevice,domain:GiSource
  const ro=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility:C,buffer:{type:"read-only-storage"}});
  const rw=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility:C,buffer:{type:"storage"}});
  const uniform=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility:C,buffer:{type:"uniform"}});
- const g0=device.createBindGroupLayout({label:"GI current primary follow-up "+domain,entries:domain==="screen"?[ro(0),ro(1),rw(2),ro(3),uniform(4),rw(5),rw(7)] :[ro(0),ro(1),ro(2),rw(3),ro(4),uniform(5),rw(6),rw(8)]});
+ const g0=device.createBindGroupLayout({label:"GI current primary follow-up "+domain,entries:[...(domain==="screen"?[ro(0),ro(1),rw(2),ro(3),uniform(4),rw(5),rw(7)] :[ro(0),ro(1),ro(2),rw(3),ro(4),uniform(5),rw(6),rw(8)]),...(currentField?[ro(9)]:[])]});
  const core=device.createBindGroupLayout({label:"GI current primary Core8 follow-up",entries:[ro(0),ro(1),ro(2),ro(3),uniform(4)]});
  const code=domain==="screen"?giScreenProbeWorldTraceCwbvh8Wgsl(null,false,false,true,"",false,currentField):giSurfaceCacheSplitCwbvh8TraceWgsl(null,false,true,"",currentField);
  const entry=domain==="screen"?"gi_screen_probe_world_trace_cwbvh8":"gi_sc_split_cwbvh8_trace";
@@ -44,7 +50,7 @@ export function prepareGiSourcePrimaryPipelines(device:GPUDevice,domain:GiSource
  // follow-up visibility, with no intermediate ray conversion/standalone
  // primary PSO or second read/decode of our own raw fact.
  void queue.run(()=>device.createComputePipelineAsync({label:"GI canonical actual inline raw source "+domain,layout:followLayout,compute:{module:device.createShaderModule({code:giMissingLeafFeedbackWgsl(code,false)}),entryPoint:entry}}),"GI canonical actual inline raw source "+domain)
-   .then(follow=>{owned.ready={follow,g0,core,currentField,deferredScreenMedium:false};},error=>{owned.failed=true;console.error("GI canonical primary compile failed "+key,error);});
+   .then(follow=>{const emptyResidual=currentField?giPrimaryResidualDummy(device):undefined;owned.ready={follow,g0,core,currentField,deferredScreenMedium:false,emptyResidual};},error=>{owned.failed=true;console.error("GI canonical primary compile failed "+key,error);});
  return null;
 }
 export function giSourcePrimaryReady(device:GPUDevice,command:GPUCommandContext,query:GiSceneQuery,domain:GiSourcePrimaryDomain,currentField=false,screenMedium=false):GiSourcePrimaryPipelines|null{
