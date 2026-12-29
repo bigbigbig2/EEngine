@@ -24,7 +24,7 @@ test("private grid allocation is bounded and separately budgets actual represent
   const cells=g.levels*g.cellsPerLevel;
   const bytes=giWorldCardGridBytes(17);
   assert.equal(bytes,(g.headerWords+g.cellWords*cells+17+g.unknownWords)*4);
-  assert.equal(g.cellWords,15);
+  assert.equal(g.cellWords,16);
   assert.ok(GiWorldCardGrid.allocationBytes(17,8)<10*1024*1024);
 });
 test("different thin parallel layers share a coarse bucket, not the raw physical plane",()=>{
@@ -76,4 +76,12 @@ test("coplanar source microtiles are full only when true triangle coverage conta
   assert.equal(complete(-3,-3),true);assert.equal(complete(2,2),true);assert.equal(complete(-1,0),false);
   assert.match(giWorldCardGridBuildWgsl(1,true),/fully_covered\(a,b,c,lo,hi,orientation,margin\)/);
   assert.match(giWorldCardGridWgsl("rows"),/gi_world_card_grid_geometry_covered/);
+});
+
+test("full directory source and merged leaf certificates cannot alias repeated segment-local rows",()=>{
+  const local=117,absoluteAt=[8,264],key=absoluteAt.map(at=>((at<<5)|local)>>>0);
+  assert.notEqual(key[0],key[1]);
+  assert.notEqual(Math.max(...key),(~Math.max(...key.map(x=>(~x)>>>0)))>>>0);
+  assert.match(GI_WORLD_CARD_GRID_SEAL_WGSL,/source==~gi_wcg_word\(cell\+13u\)/);
+  assert.match(GI_WORLD_CARD_GRID_SEAL_WGSL,/merged==~gi_wcg_word\(cell\+15u\)/);
 });

@@ -1,4 +1,5 @@
-import {giWorldCardGridAtomicWgsl,giWorldCardGridWgsl,giWorldCardGridRiskWgsl} from "./gi_world_card_grid.js";
+import {giWorldCardGridAtomicWgsl,giWorldCardGridWgsl,giWorldCardGridRiskWgsl,GI_WORLD_CARD_GRID_REJECT} from "./gi_world_card_grid.js";
+import {GPU_INSTANCE_FLAGS,GPU_INSTANCE_RECORD_WGSL} from "../../gpu/GpuInstanceAbi.js";
 import {giCurrentLightingFieldWgsl} from "./gi_current_lighting_field.js";
 import {GI_BROAD_MEDIUM_MATH_WGSL} from "./gi_broad_medium.js";
 import {giBroadUncertainRiskWgsl} from "./gi_broad_uncertain_risk.js";
@@ -7,6 +8,9 @@ import {LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL} from "../lighting_brdf
 import {ATMOSPHERE_RUNTIME_WGSL} from "../atmosphere/runtime.js";
 import {FOG_TYPES_AND_SAMPLING_WGSL} from "../atmosphere/height_fog.js";
 import {GI_CURRENT_FIELD_OUTGOING_TAG} from "./gi_source_exact_tags.js";
+
+/** Original lane, actual source ordinal, finite low/high, unique actual cache triangle (or invalid). */
+export const GI_WORLD_CARD_RESIDUAL_WORDS=5;
 
 /** Static source admission writes its actual backing row directly into
  * the world cell. Only the separate transient singular support mask needs
@@ -133,7 +137,9 @@ ${screen?`
 struct Probe {positionDepth:vec4f,normalValid:vec4f}
 @group(0) @binding(8) var<storage,read> receiverDirections:array<u32>;
 @group(0) @binding(9) var<storage,read> receiverProbes:array<Probe>;
-`:`@group(0) @binding(8) var<storage,read> receiverSlots:array<u32>;`}
+`:`@group(0) @binding(8) var<storage,read> receiverSlots:array<u32>;
+${GPU_INSTANCE_RECORD_WGSL}
+@group(0) @binding(11) var<storage,read> sources:array<EEngineInstanceRecord>;`}
 ${giWorldCardGridWgsl("gridRows")}
 ${giWorldCardGridRiskWgsl("gridRows","riskRows")}
 ${giBroadUncertainRiskWgsl("riskRows")}
@@ -197,9 +203,9 @@ fn source_footprint(ray:Ray,t:f32)->f32{
 }
 `}
 ${giAddressedWorldCardFunctionsWgsl(physical,!screen)}
-struct CardSolve{complete:bool,ordinal:u32,bounds:vec2f}
-fn unresolved()->CardSolve{return CardSolve(false,0xffffffffu,vec2f(0));}
-fn finished()->CardSolve{return CardSolve(true,0xffffffffu,vec2f(0));}
+struct CardSolve{complete:bool,ordinal:u32,bounds:vec2f,triangle:u32}
+fn unresolved()->CardSolve{return CardSolve(false,0xffffffffu,vec2f(0),0xffffffffu);}
+fn finished()->CardSolve{return CardSolve(true,0xffffffffu,vec2f(0),0xffffffffu);}
 fn bounded_refinement(ray:Ray,q:GiWorldCardGridHit,near:f32,limit:f32)->CardSolve{
  let plane=gi_world_card_grid_exact_plane(q.cell,q.level);
  let denom=dot(plane.xyz,ray.direction);
@@ -207,7 +213,8 @@ fn bounded_refinement(ray:Ray,q:GiWorldCardGridHit,near:f32,limit:f32)->CardSolv
    let t=(plane.w-dot(plane.xyz,ray.origin-gi_wcg_cell_center(q.cell,q.level)))/denom;
    if t>=q.tEnter&&t<=q.tExit&&gi_world_card_grid_geometry_covered(q.cell,q.level,ray.origin+t*ray.direction,0.0)&&
       gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,q.tExit,cfg.x){
-     return CardSolve(false,q.owner-1u,vec2f(max(near,q.tEnter),min(limit,q.tExit)));
+     let address=gi_wcg_word(q.cell+15u);
+     return CardSolve(false,q.owner-1u,vec2f(max(near,q.tEnter),min(limit,q.tExit)),select(0xffffffffu,address-1u,address>0u));
    }
  }
  return unresolved();
@@ -226,8 +233,25 @@ fn solve(lane:u32)->CardSolve{
    if !gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,end,cfg.x){return unresolved();}
    hits[lane]=Hit(vec4u(3u,0u,0u,0u),vec4u(0));return finished();
  }
- // The direct-light visibility tail is still exact for any occupied cell.
- if shadow{return unresolved();}
+ // Actual opaque shadow blockers do not need a closest-hit material or BVH
+ // solve. Only a complete true plane interior and its current source
+ // shadow participation authorize an any-hit. Unknown/other geometry stays
+ // the original exact ray, never an inferred lit/unlit result.
+ ${screen?"":`if shadow{
+   let ordinal=q.owner-1u;
+   if ordinal>=arrayLength(&sources){return unresolved();}
+   let source=sources[ordinal];
+   if !eengine_instance_active(source)||(source.flags&${GPU_INSTANCE_FLAGS.CastsShadow}u)==0u||
+     (source.flags&${GI_WORLD_CARD_GRID_REJECT}u)!=0u||source.dynamic_revision!=0u{return unresolved();}
+   let plane=gi_world_card_grid_exact_plane(q.cell,q.level);let nd=dot(plane.xyz,ray.direction);
+   if !gi_field_unit(plane.xyz)||abs(nd)<=1e-6{return unresolved();}
+   let t=(plane.w-dot(plane.xyz,ray.origin-gi_wcg_cell_center(q.cell,q.level)))/nd;
+   let pad=max(.0001,1.907348633e-6*max(abs(t),length(ray.origin)));
+   if !(t>near+pad&&t<limit-pad&&t>=q.tEnter&&t<=q.tExit)||
+     !gi_world_card_grid_geometry_covered(q.cell,q.level,ray.origin+t*ray.direction,pad/abs(nd))||
+     !gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,t+pad,cfg.x){return unresolved();}
+   hits[lane]=Hit(vec4u(1u,0u,0u,0u),vec4u(0));return finished();
+ }`}
  // A genuine co-planar occupied microcell plus all-source competition
  // qualifies an independently bounded single-instance refinement. A
  // failed/mismatched exact local query still repeats the whole true ray.
@@ -258,10 +282,11 @@ var<workgroup> groupBase:u32;
  workgroupBarrier();
  if lid==0u{groupBase=atomicAdd(&residual[3],atomicLoad(&groupCount));}
  workgroupBarrier();
- let at=4u+4u*(groupBase+offset);
- if pending&&at+3u<arrayLength(&residual){
+ let at=4u+${GI_WORLD_CARD_RESIDUAL_WORDS}u*(groupBase+offset);
+ if pending&&at+4u<arrayLength(&residual){
    atomicStore(&residual[at],lane);atomicStore(&residual[at+1u],card.ordinal);
    atomicStore(&residual[at+2u],bitcast<u32>(card.bounds.x));atomicStore(&residual[at+3u],bitcast<u32>(card.bounds.y));
+   atomicStore(&residual[at+4u],card.triangle);
  }
 }
 @compute @workgroup_size(1) fn finish_world_cards(){

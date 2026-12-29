@@ -1,3 +1,4 @@
+import {GI_WORLD_CARD_RESIDUAL_WORDS} from "./gi_world_card_radiance.js";
 import {GI_CURRENT_LIGHTING_RESPONSE_WGSL,GI_RASTER_FIELD_MATERIAL_WGSL} from "./gi_current_lighting_response.js";
 import {LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL} from "../lighting_brdf.js";
 import {giCurrentLightingFieldWgsl} from "./gi_current_lighting_field.js";
@@ -2080,23 +2081,32 @@ ${giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,true,withWpo,false,false,1,
 ${GI_SOURCE_EXACT_TAG_WGSL}
 @compute @workgroup_size(64) fn gi_screen_probe_world_trace_cwbvh8(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32){
  let compact=arrayLength(&gi_primary_residual)>4u;
- let routeAt=4u+4u*id.x;
- if compact&&(id.x>=gi_primary_residual[3]||routeAt+3u>=arrayLength(&gi_primary_residual)){return;}
+ let routeAt=4u+${GI_WORLD_CARD_RESIDUAL_WORDS}u*id.x;
+ if compact&&(id.x>=gi_primary_residual[3]||routeAt+4u>=arrayLength(&gi_primary_residual)){return;}
  let lane=select(id.x,gi_primary_residual[min(routeAt,arrayLength(&gi_primary_residual)-1u)],compact);
  if lane>=counts[0]||lane>=arrayLength(&rays)||lane>=arrayLength(&hits){return;}
  let ray=rays[lane];let mask=${GI_CWBVH8_MASK_OPAQUE}u|${GI_CWBVH8_MASK_ALPHA_OMM}u|${GI_CWBVH8_MASK_TRANSPARENT_TINT}u;
- var filter=select(0xffffffffu,gi_primary_residual[min(routeAt+1u,arrayLength(&gi_primary_residual)-1u)],compact);
- var low=select(0.0,bitcast<f32>(gi_primary_residual[min(routeAt+2u,arrayLength(&gi_primary_residual)-1u)]),filter!=0xffffffffu);
- var high=select(512.0,bitcast<f32>(gi_primary_residual[min(routeAt+3u,arrayLength(&gi_primary_residual)-1u)]),filter!=0xffffffffu);
+ var sourceFilter=select(0xffffffffu,gi_primary_residual[min(routeAt+1u,arrayLength(&gi_primary_residual)-1u)],compact);
+ var low=select(0.0,bitcast<f32>(gi_primary_residual[min(routeAt+2u,arrayLength(&gi_primary_residual)-1u)]),sourceFilter!=0xffffffffu);
+ var high=select(512.0,bitcast<f32>(gi_primary_residual[min(routeAt+3u,arrayLength(&gi_primary_residual)-1u)]),sourceFilter!=0xffffffffu);
+ let actualTriangle=select(0xffffffffu,gi_primary_residual[min(routeAt+4u,arrayLength(&gi_primary_residual)-1u)],compact);
  var q:RfrQueryResult;
+ if sourceFilter!=0xffffffffu&&actualTriangle!=0xffffffffu{
+   q=gi_rfr_addressed_triangle(ray.point,ray.vector,low,high,sourceFilter,actualTriangle);
+ }
+ var direct=sourceFilter!=0xffffffffu&&actualTriangle!=0xffffffffu&&q.status==RFR_QUERY_HIT;
  loop{
-   q=rfr_trace_with_alpha_candidate(ray.point,ray.vector,low,high,mask,filter,false,false,false,lid,vec3u(0));
-   if filter==0xffffffffu{break;}
+   if direct{
+     direct=false;let f=gi_rfr_canonical_fact(q);
+     if f.identity.x==1u&&f.identity.y==sourceFilter{break;}
+   }
+   q=rfr_trace_with_alpha_candidate(ray.point,ray.vector,low,high,mask,sourceFilter,false,false,false,lid,vec3u(0));
+   if sourceFilter==0xffffffffu{break;}
    let localFact=gi_rfr_canonical_fact(q);
-   if q.status==RFR_QUERY_HIT&&localFact.identity.x==1u&&localFact.identity.y==filter{break;}
+   if q.status==RFR_QUERY_HIT&&localFact.identity.x==1u&&localFact.identity.y==sourceFilter{break;}
    // A conservative source candidate is not a fabricated escape or hit.
    // On unexpected data resolve the original unrestricted exact ray.
-   filter=0xffffffffu;low=0.0;high=512.0;
+   sourceFilter=0xffffffffu;low=0.0;high=512.0;
  }
  var hit=gi_rfr_canonical_hit(q,ray.vector,false);var out:GiScreenProbeCwbvhHit;
  let cap=gi_compact_hit_capacity();if lane>=cap||lane>=arrayLength(&gi_primary_rays){hits[lane]=out;return;}
@@ -2165,8 +2175,8 @@ fn gi_screen_probe_world_trace_cwbvh8(
 ) {
   let routeIndex=${replay===null?"id.x":"replay_begin(id.x)"};
   ${cardRoute?`let compact=arrayLength(&gi_primary_residual)>4u;
-  if compact&&(routeIndex>=gi_primary_residual[3]||4u+4u*routeIndex+3u>=arrayLength(&gi_primary_residual)){return;}
-  let workIndex=select(routeIndex,gi_primary_residual[min(4u+4u*routeIndex,arrayLength(&gi_primary_residual)-1u)],compact);`:'let workIndex=routeIndex;'}
+  if compact&&(routeIndex>=gi_primary_residual[3]||4u+${GI_WORLD_CARD_RESIDUAL_WORDS}u*routeIndex+4u>=arrayLength(&gi_primary_residual)){return;}
+  let workIndex=select(routeIndex,gi_primary_residual[min(4u+${GI_WORLD_CARD_RESIDUAL_WORDS}u*routeIndex,arrayLength(&gi_primary_residual)-1u)],compact);`:'let workIndex=routeIndex;'}
   let count = gi_probe_counters[0];
   if workIndex >= count || workIndex >= arrayLength(&gi_probe_ray_queue) || workIndex >= arrayLength(&gi_probe_cwbvh_hits) {
     return;

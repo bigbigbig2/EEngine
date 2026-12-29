@@ -17,11 +17,16 @@ import { GI_SCENE_SURFACE_SAMPLE_WGSL } from "./gi_scene_surface_demand.js";
  * triangles publish, a cold seal retains the four raw plane words and a
  * validity word, and reuses two former extrema as the exact-projection
  * 8x8 fully-covered microtile mask. The next word
- * is the independent real back-side row selection; the final word is a
+ * is the independent real back-side row selection. During cold geometry
+ * rasterization these two address words temporarily hold extrema of the
+ * actual owner-local triangle key; the sealed spare word 12 contains that
+ * full key plus one only for a unique original triangle. Word 15 retains
+ * that same certified original source in the actual merged leaf cluster
+ * address space (also plus one); word 14 is a
  * current singular-support marker independent of those persistent addresses. */
 export const GI_WORLD_CARD_GRID = Object.freeze({
-  magic: 0x43475235, dimension: 32, levels: 3, sizes: [0.5, 2, 8] as const,
-  headerWords: 32, cellWords: 15, cellsPerLevel: 32 ** 3, unknownWords: 4096,
+  magic: 0x43475236, dimension: 32, levels: 3, sizes: [0.5, 2, 8] as const,
+  headerWords: 32, cellWords: 16, cellsPerLevel: 32 ** 3, unknownWords: 4096,
   coverageReady: 0x80000000, noCell: 0xffffffff
 });
 const G = GI_WORLD_CARD_GRID;
@@ -205,7 +210,11 @@ ${giWorldCardGridAtomicWgsl("grid")}
  let inverse=vec4u(gi_wcg_word(cell+9u),gi_wcg_word(cell+10u),gi_wcg_word(cell+11u),gi_wcg_word(cell+12u));
  let valid=owner!=0u&&gi_wcg_word(cell+1u)==~owner&&bucket!=0u&&gi_wcg_word(cell+3u)==~bucket&&all(raw==~inverse)&&gi_wcg_coverage(owner-1u);
  atomicStore(&grid[cell+9u],select(0u,GI_WCG_PLANE_READY,valid));
- atomicStore(&grid[cell+10u],0u);atomicStore(&grid[cell+11u],0u);atomicStore(&grid[cell+12u],0u);
+ let source=gi_wcg_word(cell+4u);let unique=valid&&source!=0xffffffffu&&source==~gi_wcg_word(cell+13u);
+ let merged=gi_wcg_word(cell+14u);let mergedUnique=unique&&merged!=0xffffffffu&&merged==~gi_wcg_word(cell+15u);
+ atomicStore(&grid[cell+14u],0u);atomicStore(&grid[cell+15u],select(0u,merged+1u,mergedUnique));
+ atomicStore(&grid[cell+4u],0u);atomicStore(&grid[cell+13u],0u);
+ atomicStore(&grid[cell+10u],0u);atomicStore(&grid[cell+11u],0u);atomicStore(&grid[cell+12u],select(0u,source+1u,unique));
 }
 `;
 
@@ -218,7 +227,10 @@ export function giWorldCardGridWgsl(bufferName:string):string {
   return geometryGridFunctions(bufferName,false)+/* wgsl */`
 struct GiWorldCardGridHit {kind:u32,cell:u32,owner:u32,tEnter:f32,tExit:f32,plane:u32,level:u32}
 fn gi_wcg_unknown()->GiWorldCardGridHit {return GiWorldCardGridHit(0u,GI_WCG_INVALID,0u,0.0,0.0,0u,0u);}
-fn gi_world_card_grid_query(o:vec3f,d:vec3f,tMin:f32,tMax:f32,lease:u32)->GiWorldCardGridHit {
+fn gi_world_card_grid_query(o:vec3f,d:vec3f,tMin:f32,tMax:f32,lease:u32)->GiWorldCardGridHit {return gi_world_card_grid_query_spawn(o,d,tMin,tMax,lease,0u,0u,-1.0,false);}
+// sourceOwner and packed are the actual certified Core8 prior source rule.
+// The self-floor sentinel retains its original same-owner extent only.
+fn gi_world_card_grid_query_spawn(o:vec3f,d:vec3f,tMin:f32,tMax:f32,lease:u32,sourceOwner:u32,packed:u32,selfFloor:f32,exactSpawn:bool)->GiWorldCardGridHit {
   if !gi_wcg_valid(lease)||!all(abs(o)<vec3f(1e20))||!all(abs(d)<=vec3f(1.001))||
     abs(dot(d,d)-1.0)>0.002||!(tMin>=0.0&&tMax>tMin&&tMax<1e20) {return gi_wcg_unknown();}
   var t=tMin;var limit=tMax;var domainComplete=true;
@@ -292,6 +304,21 @@ fn gi_world_card_grid_query(o:vec3f,d:vec3f,tMin:f32,tMax:f32,lease:u32)->GiWorl
         a=max(a,min(p0,p1));b=min(b,max(p0,p1));
         if a>b {t=exit;continue;}
       }
+      // Strictly unique original triangle: Core8 excludes this exact source,
+      // not all triangles of the same instance or same physical plane.
+      if exactSpawn&&owner==sourceOwner&&packed!=0xffffffffu&&gi_wcg_word(cell+12u)==packed+1u{t=exit;continue;}
+      if sourceOwner==owner&&selfFloor>=tMin&&b<=selfFloor{t=exit;continue;}
+      // Only the actual sealed F32 plane can prove this conservative slab
+      // contains no physical intersection. Bound roundoff from all input
+      // points (cell claim permits 32 spans), world origin and evaluation.
+      let ep=gi_world_card_grid_exact_plane(cell,level);
+      let s0=select(t,max(t,selfFloor),sourceOwner==owner&&selfFloor>=tMin);
+      if s0>=exit{t=exit;continue;}
+      let dp0=o+d*s0-center;let dp1=o+d*exit-center;
+      let maxWorld=max(abs(o),max(abs(center),max(abs(o+d*s0),abs(o+d*exit))));
+      let eps=0.00003*span+0.000008*max(maxWorld.x,max(maxWorld.y,maxWorld.z));
+      let p0=dot(ep.xyz,dp0)-ep.w;let p1=dot(ep.xyz,dp1)-ep.w;
+      if (p0>eps&&p1>eps)||(p0< -eps&&p1< -eps){t=exit;continue;}
       return GiWorldCardGridHit(1u,cell,owner,a,b,plane,level);
     }
     t=exit;
@@ -346,6 +373,11 @@ fn wp(inst:EEngineInstanceRecord,p:vec3f)->vec3f {
    vec3f(inst.current_affine_0.w,inst.current_affine_1.w,inst.current_affine_2.w);
 }
 fn claim(at:u32,owner:u32,plane:u32,raw:vec4u,stable:bool) {
+ let sourceAt=representativeAddress.x+${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+(representativeAddress.y>>7u)*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
+ let source=select(0xffffffffu,(sourceAt<<5u)|(representativeAddress.y&127u),sourceAt>=representativeAddress.x&&sourceAt<0x07ffffffu&&(sourceAt&3u)==0u);
+ atomicMax(&grid[at+4u],source);atomicMax(&grid[at+13u],~source);
+ let merged=select(0xffffffffu,(representativeAddress.z<<7u)|(representativeAddress.y&127u),representativeAddress.z<0x02000000u);
+ atomicMax(&grid[at+14u],merged);atomicMax(&grid[at+15u],~merged);
  atomicMax(&grid[at],owner);atomicMax(&grid[at+1u],~owner);
  atomicMax(&grid[at+2u],plane);atomicMax(&grid[at+3u],~plane);
   for(var i=0u;i<4u;i++){

@@ -279,6 +279,7 @@ function buildTestRays() {
 }
 
 export async function runR202CanonicalInlineSourceGpu(device){return runR202FiniteStackClosestHitGpu(device,{canonicalOnly:true});}
+export async function runR202AddressedTriangleGpu(device){return runR202FiniteStackClosestHitGpu(device,{canonicalOnly:true,addressedOnly:true});}
 export async function runR202FiniteStackClosestHitGpu(device,options={}) {
   const graphics = new GraphicsContext(device);
   const products = new GeometryProductMultiRuntimeV1(device, {
@@ -476,6 +477,38 @@ export async function runR202FiniteStackClosestHitGpu(device,options={}) {
         actualMatches++;
       }
       assert.ok(actualMatches>0&&miss>0&&unknown===4);
+      if(options.addressedOnly){
+        // The independent full actual query identified the true cache leaf and
+        // packed original triangle. The addressed shader has no BVH call site.
+        const addressCode=GI_SCENE_RAY_WGSL+giCwbvh8RefractTraceCore8InlineWgsl(64,1,6,true,false,false,false,1,true)+`
+@group(0) @binding(0) var<storage,read> test_rays:array<vec4f>;
+@group(0) @binding(1) var<storage,read_write> raw:array<GiSceneHitFact>;
+@group(0) @binding(2) var<storage,read> actualAddress:array<vec2u>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+ if id.x>=arrayLength(&raw){return;}
+ let ro=test_rays[id.x*2u];let rd=test_rays[id.x*2u+1u];let a=actualAddress[id.x];
+ raw[id.x]=gi_rfr_canonical_fact(gi_rfr_addressed_triangle(ro.xyz,rd.xyz,ro.w,rd.w,a.x,a.y));
+}`;
+        const addresses=new Uint32Array(rays.length*2);addresses.fill(0xffffffff);
+        for(let i=0;i<rays.length;i++){const a=i*20;if(rawW[a]===1){addresses[i*2]=rawW[a+1];addresses[i*2+1]=((rawW[a+17]&0x7fffffff)*128+(rawW[a+15]&127))>>>0;}}
+        const address=mkBuf("independent actual leaf address",addresses.byteLength,storage,addresses);
+        const ap=await device.createComputePipelineAsync({label:"addressed exact true triangle",layout:"auto",compute:{module:device.createShaderModule({code:addressCode}),entryPoint:"main"}});
+        const ac=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
+        try{
+          // Identical explicit bind layout from actual Core8 owner, no
+          // placeholder geometry/barycentrics or synthetic source identity.
+          const g= res16.query.encodeInlineCore8ShadowGroup(ac,ap.getBindGroupLayout(1));assert.ok(g);
+          const pass=ac.gpu_encoder.beginComputePass();pass.setPipeline(ap);pass.setBindGroup(0,device.createBindGroup({layout:ap.getBindGroupLayout(0),entries:[[0,ray],[1,out],[2,address]].map(([binding,buffer])=>({binding,resource:{buffer}}))}));pass.setBindGroup(1,g);pass.dispatchWorkgroups(Math.ceil(rays.length/64));pass.end();ac.copyBufferToBuffer(out,0,read,0,out.size);ac.finish();await ac.gpuDone;
+        }finally{if(!ac.closed)ac.abort();}
+        await read.mapAsync(GPUMapMode.READ);const direct=new Uint32Array(read.getMappedRange().slice(0));read.unmap();
+        let exact=0,rejected=0;
+        for(let i=0;i<rays.length;i++){
+          const a=i*20;if(rawW[a]===1){assert.deepEqual([...direct.slice(a,a+20)],[...rawW.slice(a,a+20)],"watertight real unique addressed fact "+i);exact++;}
+          else{assert.equal(direct[a],2,"absent/ineligible address remains unresolved "+i);rejected++;}
+        }
+        assert.equal(exact,actualMatches);assert.equal(rejected,miss+unknown);
+        return {ok:true,actualAddressedBitwiseFacts:exact,unknownAddresses:rejected,independentFullQuery:actualMatches,canonicalMaxBaryError,canonicalMaxDistanceError};
+      }
       const liveCount=rays.length,fl=giCompactFactArenaLayout(liveCount,device.limits.minStorageBufferOffsetAlignment);
       const wi=new Float32Array(liveCount*8),di=new Float32Array(liveCount*8);
       for(let i=0;i<liveCount;i++){const r=rays[i];wi.set([...r.origin,0,...r.dir,r.tMax],i*8);di.set([...r.origin,.004,...r.dir,r.tMax],i*8);}

@@ -1,5 +1,6 @@
 import {GI_DELTA_SOURCE_ENABLED,GI_DELTA_SOURCE_GRID,GI_DELTA_SOURCE_CELESTIAL,GI_DELTA_SOURCE_CLEAR_SKY} from "../../shaders/gi/gi_forward_delta_source.js";
 import {GI_DIFFUSE_RESIDUAL_TAIL_EXTRA_BYTES} from "../../shaders/gi/gi_field_diffuse_residual.js";
+import {giSecondaryWorldCardWgsl} from "../../shaders/gi/gi_secondary_world_card.js";
 import {GlassLocalInterface} from "../lighting/GlassLocalInterface.js";
 import {GI_SECONDARY_LOCAL_BROAD_RESET_WGSL} from "../../shaders/gi/gi_secondary_broad_trace.js";
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
@@ -115,6 +116,8 @@ export interface SecondaryTransportInput {
   readonly primaryExactMaterials:GPUBuffer;
   /** Canonical raw primary facts are already paid; this owner runs their one Native packet after actual media. */
   readonly primaryMaterialDeferred?:boolean;
+  /** Actual compact primary ray producer transfers exact-query ownership to this stage. */
+  readonly primaryTraceDeferred?:{readonly solidSpawn:boolean;readonly screenCandidates?:GPUBuffer;readonly receipt:GPUBuffer;readonly capture:()=>void};
   readonly primaryLegacyStatus:{readonly buffer:GPUBuffer;readonly offset?:number;readonly size?:number};
   /** True physical pre-offset source position; w=1 qualified. */
   readonly primaryOrigins:GPUBuffer;
@@ -204,10 +207,12 @@ function pipe(device:GPUDevice,label:string,code:string,layout:GPUPipelineLayout
  return PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({label,layout,compute:{module:device.createShaderModule({label,code}),entryPoint:"main"}}),label);
 }
 type LocalSecondaryPipelines={reset:GPUComputePipeline;activeReset:GPUComputePipeline;tail:GPUComputePipeline};
-const localSecondaryProfiles=new WeakMap<GPUDevice,Task<LocalSecondaryPipelines>>();
-function localSecondaryProfile(device:GPUDevice){
- let task=localSecondaryProfiles.get(device);
- if(!task){task=compile(Promise.all([pipe(device,"Secondary local exact diagnostic reset",GI_SECONDARY_LOCAL_BROAD_RESET_WGSL),pipe(device,"Secondary initial actual frontier with local queue",giSecondaryEventResetWgsl(true,true,true,true)),pipe(device,"Secondary actual tail with local queue",giSecondaryEventTailWgsl(true,true,true))]).then(([reset,activeReset,tail])=>({reset,activeReset,tail})));localSecondaryProfiles.set(device,task);const t=task;void task.promise.catch(()=>{if(localSecondaryProfiles.get(device)===t)localSecondaryProfiles.delete(device);});}
+const localSecondaryProfiles=new WeakMap<GPUDevice,Map<boolean,Task<LocalSecondaryPipelines>>>();
+const secondaryCardProfiles=new WeakMap<GPUDevice,Map<string,Task<GPUComputePipeline>>>();
+function secondaryCardProfile(device:GPUDevice,physical:boolean,dielectric:boolean,local:boolean,primary=false){let profiles=secondaryCardProfiles.get(device);if(!profiles){profiles=new Map();secondaryCardProfiles.set(device,profiles);}const key=[physical,dielectric,local,primary].join("/");let task=profiles.get(key);if(!task){task=compile(pipe(device,"Secondary addressed world card endpoint",giSecondaryWorldCardWgsl(physical,dielectric,local,primary)));profiles.set(key,task);}return task;}
+function localSecondaryProfile(device:GPUDevice,optical=true){
+ let profiles=localSecondaryProfiles.get(device);if(!profiles){profiles=new Map();localSecondaryProfiles.set(device,profiles);}let task=profiles.get(optical);
+ if(!task){task=compile(Promise.all([pipe(device,"Secondary local exact diagnostic reset",GI_SECONDARY_LOCAL_BROAD_RESET_WGSL),pipe(device,"Secondary initial actual frontier with local queue",giSecondaryEventResetWgsl(true,true,true,optical)),pipe(device,"Secondary actual tail with local queue",giSecondaryEventTailWgsl(true,true,optical))]).then(([reset,activeReset,tail])=>({reset,activeReset,tail})));profiles.set(optical,task);const t=task;void task.promise.catch(()=>{if(profiles.get(optical)===t)profiles.delete(optical);});}
  return task;
 }
 function shadeLayout(device:GPUDevice,physical:boolean,grid:boolean,continued:boolean,terminalFrontier=false,lightingField=false,sourceRayDemand=false,primaryFrontier=false,fieldOwner=false):GPUPipelineLayout{
@@ -2301,8 +2306,28 @@ export class SecondaryTransport {
    // actual diagnostic counters until the next partition instead.
    const fusedEventTail=events!==null&&input.diagnosticCensus===undefined&&input.diagnosticFirst===undefined&&!s.args.includes(input.primaryArgs);
    let activeGateIndex=0;
-   const flags=Number(input.lights.hasPublishedAuthoredRectSources)|(Number(sourceCount>0)<<1)|(Number(environmentDirect)<<4)|(Number(input.visibilityEnabled)<<5)|(Number(medium)<<6)|(Number(medium&&input.applyPrimaryMedium===true)<<7)|(Number(input.primaryVacuumQualified===true)<<8)|(Number(input.primaryMedium!==undefined)<<9)|(Number(input.applyPrimaryMedium===true)<<10)|(Number(input.environmentSource==="none"||input.environmentSource==="authored")<<11)|(Number(dielectric&&!captureAmortizationOff("revert.transport-owner-first"))<<12)|(Number(input.worldDiffuseRecurrence===true)<<14)|(Number(input.diagnosticCensus!==undefined)<<31);
    const leaseSerial = input.worldQuery.epochs?.leaseSerial ?? 0;
+   const rawCards=!medium&&!input.worldDiffuseRecurrence?lightingField?.directWorldCards:null;
+   const currentCards=rawCards?.grid.commandId===command.id&&rawCards.grid.lease===leaseSerial&&rawCards.risk.commandId===command.id&&rawCards.risk.lease===leaseSerial?rawCards:null;
+   const deferredTrace=input.primaryTraceDeferred;
+   const primaryRouteBytes=giSelectedEventQueueBytes(input.count);
+   const materialPackets =
+     s.compactFacts && s.compactMaterials
+       ? this.prepareMaterialPackets(
+           command,
+           input.query,
+           input.materials,
+           input.count,
+           s.args[0],true
+         )
+       : undefined;
+   const primaryCardCandidate=!!(deferredTrace&&currentCards&&materialPackets&&p.field&&terminalEvents&&terminalEvents.lanes.size>=primaryRouteBytes&&s.compactFacts&&s.compactMaterials&&this.graphics.device.limits.maxStorageBuffersPerShaderStage>=10);
+   if(primaryCardCandidate&&!input.query.compactFactTraceReady(deferredTrace!.solidSpawn,false,false,true))void input.query.prepareCompactFactTrace(deferredTrace!.solidSpawn,false,false,true).catch(()=>{});
+   if(primaryCardCandidate&&!input.materials.compactSelectedReady(input.query))void input.materials.prepareCompactSelected(input.query).catch(()=>{});
+   const primaryCardTask=primaryCardCandidate?secondaryCardProfile(this.graphics.device,!!physical,dielectric,false,true):null;
+   const primaryCardPipeline=primaryCardCandidate&&input.query.compactFactTraceReady(deferredTrace!.solidSpawn,false,false,true)&&input.materials.compactSelectedReady(input.query)?primaryCardTask?.ready??null:null;
+   const primaryCardSelected=primaryCardPipeline?terminalEvents!.lanes:null;
+   const flags=Number(input.lights.hasPublishedAuthoredRectSources)|(Number(sourceCount>0)<<1)|(Number(environmentDirect)<<4)|(Number(input.visibilityEnabled)<<5)|(Number(medium)<<6)|(Number(medium&&input.applyPrimaryMedium===true)<<7)|(Number(input.primaryVacuumQualified===true)<<8)|(Number(input.primaryMedium!==undefined)<<9)|(Number(input.applyPrimaryMedium===true)<<10)|(Number(input.environmentSource==="none"||input.environmentSource==="authored")<<11)|(Number(dielectric&&!captureAmortizationOff("revert.transport-owner-first"))<<12)|(Number(input.worldDiffuseRecurrence===true)<<14)|(Number(primaryCardSelected!==null)<<15)|(Number(input.diagnosticCensus!==undefined)<<31);
    const writeWave=(value:number)=>{const u=command.allocateStagingSlice(new Uint32Array([input.frameIndex,input.count,leaseSerial,value]),4,65536);command.copyBufferToBuffer(u.buffer,u.offset,aux.wave,0,16);};
    let boundsReceipt:BoundsPublication|null=null;
    if(p.init){
@@ -2482,6 +2507,20 @@ export class SecondaryTransport {
        );
      }
    }
+   if(deferredTrace){
+     if(primaryCardPipeline&&primaryCardSelected&&currentCards&&p.field){
+       const pass=command.beginComputePass({label:"Reflection current broad primary source before Core8"},400);
+       pass.setPipeline(p.field.reset);pass.setBindGroup(0,this.bindingGroup(p.field.reset,0,{entries:[{binding:0,resource:{buffer:primaryCardSelected,size:primaryRouteBytes}}]}));pass.dispatchWorkgroups(1);
+       pass.setPipeline(p.extensionReset);pass.setBindGroup(0,this.bindingGroup(p.extensionReset,0,{entries:[{binding:0,resource:{buffer:s.extensionCounter}}]}));pass.dispatchWorkgroups(1);
+       pass.setPipeline(primaryCardPipeline);pass.setBindGroup(0,this.bindingGroup(primaryCardPipeline,0,{entries:[
+         {binding:0,resource:{buffer:input.primaryRays}},{binding:1,resource:{buffer:input.primaryArgs,size:16}},{binding:2,resource:{buffer:input.primaryOrigins}},{binding:3,resource:{buffer:s.paths}},{binding:4,resource:{buffer:actualOutput}},{binding:5,resource:{buffer:aux.wave}},
+         {binding:6,resource:{buffer:currentCards.grid.buffer,size:currentCards.grid.size}},{binding:7,resource:{buffer:lightingField!.geometry}},{binding:8,resource:{buffer:currentCards.risk.buffer,size:currentCards.risk.size}},{binding:9,resource:{buffer:currentCards.life}},{binding:10,resource:{buffer:primaryCardSelected,size:primaryRouteBytes}},{binding:11,resource:{buffer:deferredTrace.receipt,size:input.count*32}}
+       ]}));if(physical)pass.setBindGroup(1,this.bindingGroup(primaryCardPipeline,1,{entries:[{binding:0,resource:{buffer:physical.parameters}},{binding:1,resource:physical.luts.views.transmittance},{binding:2,resource:physical.luts.sampler}]}));
+       pass.dispatchWorkgroupsIndirect(input.primaryArgs,16);pass.end();
+       s.exact.traceCompact(command,input.query,input.primaryRays,input.primaryHits,input.count,primaryCardSelected,16,deferredTrace.solidSpawn,undefined,undefined,false,primaryCardSelected);
+     }else s.exact.traceCompact(command,input.query,input.primaryRays,input.primaryHits,input.count,input.primaryArgs,16,deferredTrace.solidSpawn,deferredTrace.screenCandidates);
+     deferredTrace.capture();
+   }
    const sky=input.environmentSource==="none"?aux.blackView:
      input.authoredEnvironment??(physical?.ibl?.hasDynamicSkyContent?physical.ibl.views.skyCloudField:aux.blackView);
    const envEntries:GPUBindGroupEntry[]=physical?[{binding:2,resource:sky},{binding:3,resource:{buffer:physical.parameters}},
@@ -2634,21 +2673,11 @@ export class SecondaryTransport {
      else tail.dispatchWorkgroups(1);
      if(!sharedPass)tail.end();
    };
-   const materialPackets =
-     s.compactFacts && s.compactMaterials
-       ? this.prepareMaterialPackets(
-           command,
-           input.query,
-           input.materials,
-           input.count,
-           s.args[0],true
-         )
-       : undefined;
    const encodeDeferredPrimary=(sharedPass?:GPUComputePassEncoder):boolean=>{
      if(input.primaryMaterialDeferred!==true)return true;
      if(!s.compactFacts||!s.compactMaterials)return false;
      if(sharedPass&&(!materialPackets||materialPackets.routeCount<2)){sharedPass.setPipeline(p.extensionReset);sharedPass.setBindGroup(0,this.bindingGroup(p.extensionReset,0,{entries:[{binding:0,resource:{buffer:s.extensionCounter}}]}));sharedPass.dispatchWorkgroups(1);}
-     return input.materials.encodeCompactExact(command,input.query,input.primaryRays,input.primaryHits,input.primaryExactMaterials,s.extensionCounter,input.count,input.primaryArgs,0,input.feedback,sharedPass,materialPackets);
+     return input.materials.encodeCompactExact(command,input.query,input.primaryRays,input.primaryHits,input.primaryExactMaterials,s.extensionCounter,input.count,primaryCardSelected??input.primaryArgs,0,input.feedback,sharedPass,materialPackets,primaryCardSelected??undefined);
    };
    const receiptMode=(input.gateActualCountClear??this.gateActualCountClear)?"actual-count":"admitted-capacity";
    let broadReadiness:Readonly<Record<string,boolean|string|number>>|undefined;
@@ -2724,11 +2753,13 @@ export class SecondaryTransport {
    const localWanted=localDemand&&localRiskReady;
    let localPrepared:ReturnType<GlassLocalInterface["prepare"]>=null;
    if(localWanted){this.localGlassInterface??=new GlassLocalInterface(this.graphics);localPrepared=this.localGlassInterface.prepare(command,input.query,input.mediumBounds,localRisk??undefined,leaseSerial,!!optical,medium);}
-   if(localWanted&&!input.query.compactFactTraceReady(dielectric,false,false,true))void input.query.prepareCompactFactTrace(dielectric,false,false,true).catch(()=>{});
+   if((localWanted||canSelect&&sourceFieldReady)&&!input.query.compactFactTraceReady(dielectric,false,false,true))void input.query.prepareCompactFactTrace(dielectric,false,false,true).catch(()=>{});
    if(canSelect&&(sourceFieldReady||localWanted)&&!input.materials.compactSelectedReady(input.query))void input.materials.prepareCompactSelected(input.query).catch(()=>{});
    const selectedGeometry=input.query.compactFactTraceReady(dielectric,false,false,true),selectedMaterial=input.materials.compactSelectedReady(input.query);
-   const localOnly=localPrepared?localSecondaryProfile(this.graphics.device):null;
-   let broad=selectedGeometry&&selectedMaterial?localOnly?.ready??null:null;
+   const directCards=!medium&&!input.worldDiffuseRecurrence&&canSelect&&this.graphics.device.limits.maxStorageBuffersPerShaderStage>=9?lightingField?.directWorldCards:null;
+   const cardsCurrent=directCards?.grid.commandId===command.id&&directCards.grid.lease===leaseSerial&&directCards.risk.commandId===command.id&&directCards.risk.lease===leaseSerial?directCards:null;
+   const localOnly=(localPrepared||cardsCurrent)?localSecondaryProfile(this.graphics.device,!!optical):null;
+   let broad=localPrepared&&selectedGeometry&&selectedMaterial?localOnly?.ready??null:null;
    const broadRoute=s.screenCandidates,materialRoute=terminalEvents?.lanes;
    let localDebtPlan:PreparedSourcePlan|null=null;
    if(broad&&localPrepared?.prefix){
@@ -2750,21 +2781,31 @@ export class SecondaryTransport {
      if(!localDebtPlan)broad=null;
    }
 
-   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:false,routeLocal:!!broad,solidOptical:!!optical&&(!localPrepared?.prefix||!!localDebtPlan),multiInterfacePrefixReady:!!(broad&&localPrepared?.prefix&&localDebtPlan),canonicalEndpoint:false,canonicalPrimaryEndpoint:false,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
+   const useLocal=!!broad&&!!localPrepared;
+   const cardTask=cardsCurrent?secondaryCardProfile(this.graphics.device,!!physical,dielectric,useLocal):null;
+   const cardPipeline=selectedGeometry&&selectedMaterial?cardTask?.ready??null:null;
+   if(cardPipeline&&!useLocal)broad=localOnly?.ready??null;
+   broadReadiness=Object.freeze({canSelect,sourceFieldReady,localRiskReady:!!localRiskReady,localRiskReason:input.worldQuery.owner.currentRiskReason,localWanted,localPrepared:!!localPrepared,localSources:localPrepared?.sourceCount??0,localSolidSources:localPrepared?.materialSourceCount??0,selectedGeometry,selectedMaterial,routeBroad:!!(broad&&cardPipeline),routeLocal:useLocal,solidOptical:!!optical&&(!localPrepared?.prefix||!!localDebtPlan),multiInterfacePrefixReady:!!(broad&&localPrepared?.prefix&&localDebtPlan),canonicalEndpoint:!!(broad&&cardPipeline),canonicalPrimaryEndpoint:primaryCardSelected!==null,profileReady:!!broad,profileError:String(localOnly?.failure??"")});
    const localMaintenanceBindings:GPUBindGroupEntry[]=broad&&materialRoute?[
      {binding:8,resource:{buffer:broadRoute,size:selectedRouteBytes}},{binding:9,resource:{buffer:materialRoute,size:selectedRouteBytes}},
      {binding:10,resource:{buffer:s.extensionCounter}}
    ]:[];
    const localResetGroup=broad&&!fusedEventTail?this.bindingGroup(broad.reset,0,{entries:localMaintenanceBindings.map((entry,i)=>({...entry,binding:i}))}):null;
    const runBroad=(rays:GPUBuffer,args:GPUBuffer,map:GPUBuffer,sharedPass?:GPUComputePassEncoder):boolean=>{
-     if(!broad||!localPrepared||!materialRoute)return false;
+     if(!broad||!materialRoute||!useLocal&&!cardPipeline)return false;
      const pass=sharedPass??command.beginComputePass({label:"Secondary actual local exact interface"},400);
      if(localResetGroup){pass.setPipeline(broad.reset);pass.setBindGroup(0,localResetGroup);pass.dispatchWorkgroups(1);}
      const buffers={rays,args,map,paths:s.paths,hits:s.hits,worldSelected:broadRoute,materialSelected:materialRoute,routeBytes:selectedRouteBytes,wave:aux.wave,exactMaterials:s.exactMaterials};
-     localPrepared.encode(command,buffers,pass);
-     if(localPrepared.prefix&&localDebtPlan){
+     if(cardPipeline&&cardsCurrent){
+       pass.setPipeline(cardPipeline);pass.setBindGroup(0,this.bindingGroup(cardPipeline,0,{entries:[
+         {binding:0,resource:{buffer:rays}},{binding:1,resource:{buffer:args,size:16}},{binding:2,resource:{buffer:map}},{binding:3,resource:{buffer:s.paths}},{binding:4,resource:{buffer:actualOutput}},{binding:5,resource:{buffer:aux.wave}},
+         {binding:6,resource:{buffer:cardsCurrent.grid.buffer,size:cardsCurrent.grid.size}},{binding:7,resource:{buffer:lightingField!.geometry}},{binding:8,resource:{buffer:cardsCurrent.risk.buffer,size:cardsCurrent.risk.size}},{binding:9,resource:{buffer:cardsCurrent.life}},...(!useLocal?[{binding:10,resource:{buffer:materialRoute,size:selectedRouteBytes}}]:[])
+       ]}));if(physical)pass.setBindGroup(1,this.bindingGroup(cardPipeline,1,{entries:[{binding:0,resource:{buffer:physical.parameters}},{binding:1,resource:physical.luts.views.transmittance},{binding:2,resource:physical.luts.sampler}]}));pass.dispatchWorkgroupsIndirect(args,16);
+     }
+     if(useLocal)localPrepared!.encode(command,buffers,pass);
+     if(useLocal&&localPrepared!.prefix&&localDebtPlan){
        runSourcePlan(localDebtPlan,pass,!fusedEventTail);
-       localPrepared.resolve(command,buffers,localDebtPlan.result,actualOutput,pass);
+       localPrepared!.resolve(command,buffers,localDebtPlan.result,actualOutput,pass);
      }
      if(!sharedPass)pass.end();return true;
    };
@@ -2817,9 +2858,9 @@ export class SecondaryTransport {
        let usedPrefix=false;
        if(s.compactFacts&&s.compactMaterials){
          const usedBroad=runBroad(rays,args,map,sharedPass);
-         usedPrefix=!!usedBroad&&localPrepared?.prefix===true;
-         if(usedBroad)input.diagnosticLocalRoute?.(command,{depth:encodedWaves+1,actual:args,world:usedPrefix?materialRoute!:broadRoute,material:materialRoute!,...(usedPrefix?{localDebt:broadRoute,localDebtResults:localDebtPlan!.result}:{}),hits:s.hits,exact:s.exactMaterials,rays,paths:s.paths,map,count:input.count});
-         const exactArgs=usedBroad?(usedPrefix?materialRoute!:broadRoute):args,selected=usedBroad?exactArgs:undefined;
+         usedPrefix=!!usedBroad&&useLocal&&localPrepared?.prefix===true;
+         if(usedBroad)input.diagnosticLocalRoute?.(command,{depth:encodedWaves+1,actual:args,world:usedPrefix||!useLocal?materialRoute!:broadRoute,material:materialRoute!,...(usedPrefix?{localDebt:broadRoute,localDebtResults:localDebtPlan!.result}:{}),hits:s.hits,exact:s.exactMaterials,rays,paths:s.paths,map,count:input.count});
+         const exactArgs=usedBroad?(usedPrefix||!useLocal?materialRoute!:broadRoute):args,selected=usedBroad?exactArgs:undefined;
          const waveResetGate=fusedEventTail&&attemptedWaves>1&&activeGateIndex>0
            ?{buffer:events!.scratch.gates,offset:((activeGateIndex-1)%GI_SECONDARY_EVENT_GATE_COUNT)*events!.scratch.gateStride}
            :undefined;

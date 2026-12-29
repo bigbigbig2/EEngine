@@ -1467,6 +1467,7 @@ ${compact?giCompactFactArenaWgsl("hits"):""}
 @compute @workgroup_size(32)
 fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=args.w||i>=${compact?"gi_compact_hit_capacity()":"arrayLength(&hits)"}||i>=arrayLength(&rays)||2u*i+1u>=arrayLength(&receipt){return;}
+ ${compact?"if receipt[2u*i].x==4u{return;}":""}
  let hit=${compact?"gi_compact_fact_load(i,gi_compact_hit_capacity())":"hits[i]"};let ray=rays[i];
  receipt[2u*i]=vec4u(hit.identity.x,hit.identity.y,bitcast<u32>(hit.surface.x),0u);
  // True first-hit point or actual escape direction and far. The full
@@ -1540,6 +1541,15 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
      if (result.w==2.0||result.w==3.0)&&all(result.rgb>=vec3f(0.0))&&all(result.rgb<=vec3f(3.402823466e38)){
        let med=refl_apply_escape_media(origin,d,result.rgb);rad=med.rgb;ok=med.w>0.5;sky=true;distance=endpoint.w;
      }
+   }
+ }else if validOrigin&&hit.x==4u&&provisional{
+   // A completed broad card estimate is deliberately separate from a raw
+   // triangle hit. Existing medium presentation still uses its real plane
+   // endpoint; no exact temporal primitive/source-motion guide is invented.
+   let t=bitcast<f32>(hit.z);let p=endpoint.xyz;
+   if t>0.0&&all(abs(p)<=vec3f(3.402823466e38)){
+     let clip=frame.view_projection*vec4f(p,1.0);let uv=select(vec2f(.5),(clip.xy/max(clip.w,1e-4))*vec2f(.5,-.5)+vec2f(.5),clip.w>1e-4);
+     let med=refl_apply_media(origin,p,uv,length(p-origin),outgoing[i].rgb);rad=med.rgb;ok=med.w>0.5;distance=t;
    }
  }else if validOrigin&&hit.x==1u&&hit.y<arrayLength(&source_instances)&&i<arrayLength(&outgoing){
    let result=outgoing[i];let t=bitcast<f32>(hit.z);

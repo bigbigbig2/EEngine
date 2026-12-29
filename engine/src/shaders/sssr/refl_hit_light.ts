@@ -144,7 +144,7 @@ ${GI_SCENE_MATERIAL_WGSL}
 @group(0) @binding(9) var reflection_lobes:texture_2d<u32>;
 @group(0) @binding(10) var<storage,read_write> secondary_rays:array<GiSceneRay>;
 @group(0) @binding(11) var<storage,read_write> primary_origins:array<vec4f>;
-@group(0) @binding(12) var<storage,read_write> primary_legacy:array<GiSceneMaterial>;
+${compactMaterials?"@group(0) @binding(12) var<storage,read_write> primary_lobe_receipt:array<vec4u>;":"@group(0) @binding(12) var<storage,read_write> primary_legacy:array<GiSceneMaterial>;"}
 ${REFL_GBUF_READ_SURFACE_WGSL}
 ${certifiedSpawn?`
 ${RESIDENT_CLUSTER_WGSL}
@@ -319,7 +319,7 @@ fn refl_publish_screen_candidate(entry:vec2u,lane:u32){
 fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u,@builtin(local_invocation_index) lane:u32){
   let local_i=(group.y*groups.x+group.x)*64u+lane;
   if local_i>=arrayLength(&secondary_rays){return;}
-  var invalid:GiSceneRay;secondary_rays[local_i]=invalid;${compactMaterials?"":"var emptyMaterial:GiSceneMaterial;primary_legacy[local_i]=emptyMaterial;"}primary_origins[local_i]=vec4f(0);
+  var invalid:GiSceneRay;secondary_rays[local_i]=invalid;${compactMaterials?"if 2u*local_i+1u<arrayLength(&primary_lobe_receipt){primary_lobe_receipt[2u*local_i]=vec4u(0);primary_lobe_receipt[2u*local_i+1u]=vec4u(0);}":"var emptyMaterial:GiSceneMaterial;primary_legacy[local_i]=emptyMaterial;"}primary_origins[local_i]=vec4f(0);
   ${screenCandidate?"if local_i<arrayLength(&screen_candidates){screen_candidates[local_i]=vec4u(0u);}":""}
   let count=work_args.chunk64[chunk.info.x].w;
   let miss_idx=chunk.info.y+local_i;
@@ -342,6 +342,9 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u
   }
   let pixelAngle=abs(frame.inv_projection[1][1])*(2.0/max(f32(frame.dimensions.y),1.0));
   let ggx=0.5*surf.alpha;let cone=sqrt(pixelAngle*pixelAngle+ggx*ggx);
+  ${compactMaterials?`if !secondary&&(surf.flags&2u)==0u&&surf.alpha>=.25&&sssr_read_independent_lobe(chosen_pixel,surf.normal).kind==0u&&sssr_read_anisotropy(chosen_pixel).strength==0.0&&sssr_load_lobes_record(chosen_pixel).z==0u&&2u*local_i+1u<arrayLength(&primary_lobe_receipt){
+    primary_lobe_receipt[2u*local_i]=vec4u(0u,0u,bitcast<u32>(ggx),0xfc000001u);
+  }`:""}
   ${certifiedSpawn?`let classified = classify_reflection_spawn(chosen_pixel);
   if (classified.kind == REFL_SPAWN_UNQUALIFIED) {
     return;

@@ -28,6 +28,8 @@ export interface GiWorldCardGridResources {
   readonly size: number;
   readonly lease: number;
   readonly commandId: number;
+  /** Actual current instance owners, not flags copied into an aged card. */
+  readonly sources:GPUBuffer;
   readonly surfaceSamples: import("./GiSceneSurfaceDemand.js").GiSceneSurfaceDemandResources & {readonly cellIds:GPUBuffer};
 }
 export interface GiWorldCardGridPlan {
@@ -224,7 +226,7 @@ export class GiWorldCardGrid extends GiGpuOwner {
         pass.setPipeline(this.mark);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(count/64));pass.end();
       }
     }
-    const publication={buffer:this.grid,size:this.grid.size,lease,commandId:command.id,
+    const publication={buffer:this.grid,size:this.grid.size,lease,commandId:command.id,sources:source.sourceSnapshot,
       surfaceSamples:{samples:this.samples,cellIds:this.sampleCellIds,args:this.args,receipt:this.receipt,capacity:SAMPLE_CAPACITY,staticRevision:this.sampleRevision}};
     this.lastCommand=command;this.lastPublication=publication;
     const revokePublication=()=>{if(this.lastPublication===publication){this.lastCommand=null;this.lastPublication=null;}};

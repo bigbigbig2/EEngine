@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {GI_WORLD_CARD_GRID as G,GI_WORLD_CARD_GRID_COVERAGE_OFFSET as COVER,giWorldCardGridBytes,giWorldCardGridBuildWgsl,GI_WORLD_CARD_GRID_MARK_WGSL,GI_WORLD_CARD_GRID_SEAL_WGSL} from "../../.test-dist/shaders/gi/gi_world_card_grid.js";
 import {GI_SURFACE_CACHE_GRID_DEMAND_WGSL} from "../../.test-dist/shaders/gi/gi_surface_cache.js";
-import {giWorldCardRadianceWgsl} from "../../.test-dist/shaders/gi/gi_world_card_radiance.js";
+import {giWorldCardRadianceWgsl,GI_WORLD_CARD_RESIDUAL_WORDS as RW} from "../../.test-dist/shaders/gi/gi_world_card_radiance.js";
 import {GI_SURFACE_CACHE_PRIVATE_LAYOUT as L,GI_SOURCE_CARD_DESCRIPTOR_WORDS as DW} from "../../.test-dist/shaders/gi/gi_surface_attachment.js";
 import {GI_CURRENT_LIGHTING_FIELD_CAPACITY as C,GI_CURRENT_LIGHTING_FIELD_WORDS as W,GI_CLF_SPATIAL_MAP_CAPACITY as M,GI_CURRENT_LIGHTING_FIELD_MAGIC as MAGIC} from "../../.test-dist/shaders/gi/gi_current_lighting_field.js";
 import {GI_CURRENT_FIELD_OUTGOING_TAG as OUT} from "../../.test-dist/shaders/gi/gi_source_exact_tags.js";
@@ -61,7 +61,7 @@ function riskFixture(lease){
  return risk;
 }
 
-export async function runWorldCardGridCurrentGpu(device){
+export async function runWorldCardGridCurrentGpu(device,opticalControl){
  const U=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
  const uniform=GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST;
  const all=[];
@@ -173,7 +173,7 @@ export async function runWorldCardGridCurrentGpu(device){
    }
    rayAt(0,origin);rayAt(1,origin,direction,-1,0);rayAt(2,origin,direction,1);
    rayAt(3,[2.25,.25,3],[0,0,-1]);rayAt(4,[1.25,1.25,3],[0,0,-1]);rayAt(5,[-1.25,.5,3],[0,0,-1]);
-   const rays=make(rayData),rayCount=make(Uint32Array.of(n)),out=make(answers),residual=make((4+4*n)*4),config=make(Uint32Array.of(lease,1|(8<<8),1,n),uniform),directions=make(dirs),receivers=make(probes);
+   const rays=make(rayData),rayCount=make(Uint32Array.of(n)),out=make(answers),residual=make((4+RW*n)*4),config=make(Uint32Array.of(lease,1|(8<<8),1,n),uniform),directions=make(dirs),receivers=make(probes);
    const routeEntries=[B(0,rays),B(1,rayCount),B(2,out),B(3,grid),B(4,residual),B(5,field),B(6,risk),B(7,config),B(8,directions),B(9,receivers),B(10,life)];
    cmd=device.createCommandEncoder();
    dispatch(cmd,capture,[[0,[B(0,hit),B(1,queue),B(2,counts),B(3,bases),B(4,constants),B(5,material),B(6,settings)]],[1,[{binding:0,resource:texture.createView()},{binding:1,resource:sampler}]]]);
@@ -184,28 +184,47 @@ export async function runWorldCardGridCurrentGpu(device){
    dispatch(cmd,route,[[0,routeEntries]]);
    dispatch(cmd,finish,[[0,[B(4,residual)]]]);
    const result=await read(cmd,[[out,0,out.size],[residual,0,residual.size],[material,0,material.size],[field,rowAt*4,W*4],[field,(C*9+slot*7)*4,28]]);
-   const w=new Uint32Array(result),f=new Float32Array(result),ro=n*8,mo=ro+4+4*n,fo=mo+36;
+   const w=new Uint32Array(result),f=new Float32Array(result),ro=n*8,mo=ro+4+RW*n,fo=mo+36;
    assert.ok(Math.abs(f[mo+12]-.4)<1e-6&&Math.abs(f[mo+13]-128/255)<1e-6&&Math.abs(f[mo+14]-.6)<1e-6,"actual Native textured source capture");
    assert.equal(f[fo+46],0,"real textured nonconstant material");assert.equal(f[mo+27],1,"actual capture qualification");assert.equal(w[fo+47],1,"actual birth encodes validity as u32");
    assert.deepEqual([...w.slice(fo+W,fo+W+7)],[lease,1,2,3,4,103,7],"actual admission published source identity in selected backing field row");
    assert.equal(w[7],OUT,JSON.stringify({hits:[...w.slice(0,ro)],residual:[...w.slice(ro,mo)],row:[...w.slice(fo,fo+W)],selected}));
    assert.ok(f[4]>0&&f[5]>0&&f[6]>0);assert.equal(w[4*8],3,"genuine finite empty world segment completed sky");
    const pending=new Map();
-   for(let i=0;i<w[ro+3];i++){const k=ro+4+i*4;pending.set(w[k],{ordinal:w[k+1],lo:f[k+2],hi:f[k+3]});}
+   for(let i=0;i<w[ro+3];i++){const k=ro+4+i*RW;pending.set(w[k],{ordinal:w[k+1],lo:f[k+2],hi:f[k+3],triangle:w[k+4]});}
    for(const i of [1,2,3,5])assert.deepEqual(w.slice(i*8,i*8+8),answers.slice(i*8,i*8+8),"original unresolved lane "+i);
    assert.equal(pending.size,4);assert.equal(pending.get(1)?.ordinal,1,"known plane, unsupported material footprint bounded instance");
    assert.ok(pending.get(1).lo<=3&&pending.get(1).hi>=3);
+   assert.equal(pending.get(1).triangle,0,"actual unique merged current leaf/lane address");
    assert.equal(pending.get(3)?.ordinal,0xffffffff,"near distinct planes require exact world");assert.equal(pending.get(5)?.ordinal,0xffffffff,"unrepresented alpha source cannot become sky");
+   const optical=opticalControl?await opticalControl(device,{make,pipe,dispatch,read,B,uniform,grid,field,risk,life,p,origin,direction,lease,slot,selected,fixture,expectedLo:[...f.slice(4,7)],gridWords:words,gridOff,sourceDirectory:DH/4}):undefined;
    // Same original positive ray, but enabled actual local-volume fog has no
    // broad support and must retain the original lane.
    const envData=new Uint32Array(208/4);envData[10]=1;const env=make(envData,uniform);
    const fogData=new Uint32Array(320/4);fogData[56]=1;fogData[57]=1;const fog=make(fogData,uniform);
-   device.queue.writeBuffer(out,0,answers);device.queue.writeBuffer(residual,0,new Uint32Array(4+4*n));
+   device.queue.writeBuffer(out,0,answers);device.queue.writeBuffer(residual,0,new Uint32Array(4+RW*n));
    device.queue.writeBuffer(config,0,Uint32Array.of(lease,1|(8<<8),1,1));
    cmd=device.createCommandEncoder();
    dispatch(cmd,routeFog,[[0,routeEntries],[1,[B(0,env),{binding:1,resource:texture.createView()},{binding:2,resource:texture.createView()},{binding:3,resource:texture.createView()},{binding:4,resource:sampler},B(5,fog)]]]);
    const fogResult=new Uint32Array(await read(cmd,[[out,0,32],[residual,0,32]]));
    assert.deepEqual(fogResult.slice(0,8),answers.slice(0,8),"local-volume fog remains actual unresolved ray");assert.equal(fogResult[11],1);
-   return {actualGeometrySamples:realCount,actualSelected: selected,actualNativeTexture:[...f.slice(mo+12,mo+16)],directActualCardLo:[...f.slice(4,7)],fastDirect:1,genuineSky:1,exactOriginal:4,boundedRefinement:pending.get(1),fogRefused:true,noCompleteCore8PipelineEncoded:true};
+   // Same real source and covered triangle, now using the ordinary world
+   // direct-light any-hit owner. Toggle only current authored shadow flags;
+   // the aged geometry product is deliberately left unchanged. A confident
+   // physical blocker must skip Core8 while the no-shadow source must retain
+   // the original ray, never reuse a prior blocked observation.
+   const worldRoute=await pipe(giWorldCardRadianceWgsl(false,false),"route_world_cards");
+   const slots=make(Uint32Array.of(slot));const shadowRay=rayData.slice(0,8);shadowRay[3]=1;
+   device.queue.writeBuffer(rays,0,shadowRay);device.queue.writeBuffer(config,0,Uint32Array.of(lease,0,1,1));
+   const shadowEntries=[B(0,rays),B(1,rayCount),B(2,out),B(3,grid),B(4,residual),B(5,field),B(6,risk),B(7,config),B(8,slots),B(10,life),B(11,instances)];
+   const shadowControl=async (casts)=>{
+     device.queue.writeBuffer(instances,IS+O.flags,Uint32Array.of(fixture.flags|(casts?F.CastsShadow:0)));
+     device.queue.writeBuffer(out,0,answers);device.queue.writeBuffer(residual,0,new Uint32Array(4+RW*n));
+     const encoder=device.createCommandEncoder();dispatch(encoder,worldRoute,[[0,shadowEntries]]);
+     return new Uint32Array(await read(encoder,[[out,0,32],[residual,0,32]]));
+   };
+   const blocked=await shadowControl(true);assert.equal(blocked[0],1,"actual opaque source casts shadow");assert.equal(blocked[11],0);
+   const noShadow=await shadowControl(false);assert.deepEqual(noShadow.slice(0,8),answers.slice(0,8),"same physical geometry without authored shadow preserves precision debt");assert.equal(noShadow[11],1);
+   return {actualGeometrySamples:realCount,actualSelected: selected,actualNativeTexture:[...f.slice(mo+12,mo+16)],directActualCardLo:[...f.slice(4,7)],fastDirect:1,genuineSky:1,exactOriginal:4,boundedRefinement:pending.get(1),fogRefused:true,worldOpaqueAnyHit:1,shadowFlagChangeRetained:true,noCompleteCore8PipelineEncoded:true,...(optical!==undefined?{optical}:{})};
  }finally{for(const x of all)x.destroy();}
 }

@@ -4,7 +4,7 @@ import {PipelineCompilationQueue} from "../../gpu/PipelineCompilationQueue.js";
 import {FOG_UNIFORM_BYTES} from "../../shaders/atmosphere/height_fog.js";
 import {GI_WORLD_CARD_GRID} from "../../shaders/gi/gi_world_card_grid.js";
 import {GI_CURRENT_LIGHTING_FIELD_CAPACITY} from "../../shaders/gi/gi_current_lighting_field.js";
-import {GI_WORLD_CARD_ADDRESS_WGSL,giWorldCardRadianceWgsl} from "../../shaders/gi/gi_world_card_radiance.js";
+import {GI_WORLD_CARD_ADDRESS_WGSL,GI_WORLD_CARD_RESIDUAL_WORDS,giWorldCardRadianceWgsl} from "../../shaders/gi/gi_world_card_radiance.js";
 import type {PhysicalEnvironmentView} from "../environment/PhysicalEnvironmentRuntime.js";
 import type {FogFrame} from "../environment/FogView.js";
 import type {GiBroadUncertainRiskResources} from "./GiBroadUncertainRisk.js";
@@ -110,7 +110,7 @@ export class GiWorldCardRadiance extends GiGpuOwner {
     return null;
   }
   private ensureResidual(capacity:number,budget?:Budget|null):GPUBuffer|null {
-    const bytes=(4+capacity*4)*4;
+    const bytes=(4+capacity*GI_WORLD_CARD_RESIDUAL_WORDS)*4;
     if(this.residual&&this.residual.size>=bytes)return this.residual;
     if(bytes>Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize)||
       (budget&&(budget.underPressure||budget.currentBytes+bytes>budget.ceiling)))return null;
@@ -123,9 +123,10 @@ export class GiWorldCardRadiance extends GiGpuOwner {
   prepare(command:GPUCommandContext,input:GiWorldCardRouteInput,budget?:Budget|null):GiWorldCardRoute|null {
     if(!this.valid||command.closed||this.publication?.command!==command||!Number.isSafeInteger(input.capacity)||input.capacity<=0||
       Boolean(input.screen)===Boolean(input.world)||input.rays.size<input.capacity*32||input.hits.size<input.capacity*32||
-      this.device.limits.maxStorageBuffersPerShaderStage<(input.screen?9:8))return null;
+      this.device.limits.maxStorageBuffersPerShaderStage<9)return null;
     const {context}=this.publication;
     if(context.fog?.enabled===true&&!context.physical)return null;
+    if(input.world&&context.grid.sources.size>this.device.limits.maxStorageBufferBindingSize)return null;
     const pipes=this.prepareRoute(Boolean(input.screen),context.physical!==null);
     if(!pipes)return null;
     const residual=this.ensureResidual(input.capacity,budget);if(!residual)return null;
@@ -134,7 +135,7 @@ export class GiWorldCardRadiance extends GiGpuOwner {
     const b=(binding:number,buffer:GPUBuffer,size?:number)=>({binding,resource:{buffer,...size!==undefined?{size}:{}}});
     const group=bind(pipes.route,[b(0,input.rays),b(1,input.counts),b(2,input.hits),b(3,context.grid.buffer,context.grid.size),
       b(4,residual),b(5,context.field),b(6,context.risk.buffer,context.risk.size),b(7,this.parameters),
-      ...(input.screen?[b(8,input.screen.directions),b(9,input.screen.probes)]:[b(8,input.world!.receiverSlots)]),b(10,context.life)]);
+      ...(input.screen?[b(8,input.screen.directions),b(9,input.screen.probes)]:[b(8,input.world!.receiverSlots),b(11,context.grid.sources)]),b(10,context.life)]);
     const finish=bind(pipes.finish,[b(4,residual)]);
     const v=context.physical;
     const air=v?d.createBindGroup({layout:pipes.route.getBindGroupLayout(1),entries:[

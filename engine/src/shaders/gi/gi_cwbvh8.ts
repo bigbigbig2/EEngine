@@ -6851,6 +6851,36 @@ fn rfr_decode_compact_hit(compact:vec4u,rayDir:vec3f)->GiCwbvh8RefractHit{
   return rfr_decode_hit_with_bary(compact,rayDir,unpack2x16unorm(compact.w));
 }
 ${canonicalOrdinary?`
+// The current grid proved a unique retained triangle and excluded every
+// closer unrepresented object. Refine its exact physical triangle with the
+// same canonical local watertight arithmetic; never synthesize barycentrics
+// or attributes from a representative plane. A disagreement stays pending.
+fn gi_rfr_addressed_triangle(o:vec3f,d:vec3f,near:f32,far:f32,ord:u32,packed:u32)->RfrQueryResult{
+ let pending=rfr_query_without_hit(far,RFR_QUERY_UNRESOLVED);
+ let cluster=packed>>7u;let local=packed&127u;
+ if ord>=shi_core_cfg.counts.x||cluster>=shi_core_cfg.offsets1.w||cluster>=arrayLength(&shi_cwbvh8_leaves)||!(near>=0.0&&far>=near)||!shi_tr_valid(ord){return pending;}
+ let root=shi_inst_root_node(ord);let flags=shi_inst_flags(ord);
+ if root>=arrayLength(&shi_cwbvh8_nodes)||(flags&${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry}u)!=${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry}u||
+    (flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)!=0u{return pending;}
+ let leaf=shi_cwbvh8_leaves[cluster];let dir=leaf.directoryBase;
+ if leaf.row>=0x02000000u||dir>=shi_core_cfg.limits.z||8u>shi_core_cfg.limits.z-dir{return pending;}
+ let dirAt=shi_core_cfg.offsets1.z+dir;let at=dirAt+${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES/4}u+leaf.row*${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES/4}u;
+ let instance=shi_core_cfg.offsets0.z+ord*${GPU_INSTANCE_RECORD_STRIDE/4}u;
+ if at<dirAt||at>=shi_core_meta_base()||28u>shi_core_meta_base()-at||shi_core_meta[dirAt]!=0x31445147u||
+   leaf.row>=shi_core_meta[dirAt+2u]||shi_core_meta[dirAt+4u]!=shi_core_meta[instance+${GPU_INSTANCE_RECORD_OFFSETS.bounds_min/4+3}u]||
+   shi_core_meta[at+6u]!=5u||local>=shi_core_meta[at+3u]{return pending;}
+ let tri=shi_core_load_cluster_tri(cluster,local);let original=shi_core_cluster_orig_tri(cluster,local);
+ if !tri.valid||original==0xffffffffu{return pending;}
+ let r0=vec4f(shi_w2o_elem(ord,0u),shi_w2o_elem(ord,4u),shi_w2o_elem(ord,8u),shi_w2o_elem(ord,3u));
+ let r1=vec4f(shi_w2o_elem(ord,1u),shi_w2o_elem(ord,5u),shi_w2o_elem(ord,9u),shi_w2o_elem(ord,7u));
+ let r2=vec4f(shi_w2o_elem(ord,2u),shi_w2o_elem(ord,6u),shi_w2o_elem(ord,10u),shi_w2o_elem(ord,11u));
+ let lo=vec3f(dot(r0.xyz,o)+r0.w,dot(r1.xyz,o)+r1.w,dot(r2.xyz,o)+r2.w);
+ let ld=vec3f(dot(r0.xyz,d),dot(r1.xyz,d),dot(r2.xyz,d));
+ let h=gi_watertight_intersect(tri.v0,tri.v1,tri.v2,gi_watertight_setup(lo,ld),near,far);
+ if h.unknown||!h.accepted{return pending;}
+ let face=u32(h.front!=((flags&${GPU_INSTANCE_FLAGS.MirrorHandedness}u)!=0u));
+ return RfrQueryResult(vec3u(bitcast<u32>(h.t),ord,packed),RFR_QUERY_HIT,h.barycentrics,dir,leaf.row,(original<<7u)|local,original,face);
+}
 fn gi_rfr_canonical_fact(q:RfrQueryResult)->GiSceneHitFact{
  var f:GiSceneHitFact;
  f.surface.x=bitcast<f32>(q.key.x);

@@ -87,6 +87,14 @@ const entries = [
     timeoutMs:90000
   }),
   Object.freeze({
+    name:"optical-card-current",
+    file:"engine/tests/oracle/optical-card-current-gpu.mjs",
+    entry:"runOpticalCardCurrentGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:120000,
+    description:"Real shared current geometry and radiance, physical wide optical primary and continuation, exact-only sharp/medium/source competition, direct world visibility."
+  }),
+  Object.freeze({
     name:"world-card-grid-current",
     file:"engine/tests/oracle/world-card-grid-current-gpu.mjs",
     entry:"runWorldCardGridCurrentGpu",
@@ -3038,6 +3046,15 @@ entry: "runPineMaterialGpu",
     timeoutMs: 120000,
     description:
       "R2.01 unified WorldSceneQuery Lab: zero-consumer 0 B negative control, same 64-ray dump bit-exact across GI ON -> GI OFF toggle with zero BVH rebuild, glass & reflections reachable with GI OFF, geometry/page swap epoch alignment, and missing-asset/unready query never forging escape across Core8/inline/shadow."
+  }),
+  Object.freeze({
+    name:"r202-addressed-triangle",
+    file:"engine/tests/oracle/r202-finite-stack-closest-hit-gpu.mjs",
+    entry:"runR202AddressedTriangleGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs:65000,
+    description:"Actual merged source triangle addressed directly with canonical F32 watertight raw comparison; no BVH operation on qualified rays."
   }),
   Object.freeze({
     name:"r202-canonical-inline-source",

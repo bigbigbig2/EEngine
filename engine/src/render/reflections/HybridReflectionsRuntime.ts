@@ -2217,7 +2217,7 @@ export class HybridReflectionsRuntime {
         {binding:0,resource:{buffer:set.uniform}},{binding:1,resource:{buffer:set.args}},{binding:2,resource:chunkUniformBinding},
         {binding:3,resource:{buffer:set.rawAndAux}},{binding:4,resource:{buffer:set.rayAndMissBuf}},{binding:5,resource:{buffer:set.secondaryBase}},
         {binding:6,resource:this.view(input.gbufRt1)},{binding:7,resource:this.view(input.gbufRt2)},{binding:8,resource:this.view(input.depth)},
-        {binding:9,resource:reflectionLobes},{binding:10,resource:{buffer:scratch.rays[0]!}},{binding:11,resource:{buffer:scratch.primaryOrigins}},{binding:12,resource:{buffer:scratch.legacy}},
+        {binding:9,resource:reflectionLobes},{binding:10,resource:{buffer:scratch.rays[0]!}},{binding:11,resource:{buffer:scratch.primaryOrigins}},{binding:12,resource:compact?{buffer:set.hitWorkBuf,size:actualChunkCap*32}:{buffer:scratch.legacy}},
         ...(certifiedSpawn?[
           {binding:13,resource:this.view(input.primaryVisibilityKey!)},
           {binding:14,resource:{buffer:input.primaryDescriptorHeap!}},
@@ -2259,20 +2259,19 @@ export class HybridReflectionsRuntime {
         encoder.copyBufferToBuffer(set.args,off64,set.rrPrimaryArgs!,16,16);
         const seed=beginNativeComputePass(encoder,c===0?393:396,{label:"Refl/actual shared transport rays"});
         seed.setPipeline(rrCurrentSeed!);seed.setBindGroup(0,rrSeedG0!,[dynOff]);seed.dispatchWorkgroupsIndirect(set.args,off64);seed.end();
-        if(compact){
-          scratch.exact.traceCompact(cmd,shadowQuery!,scratch.rays[0]!,scratch.hits,actualChunkCap,set.rrPrimaryArgs!,16,certifiedSpawn,pending.screenCandidateReady?scratch.screenCandidates:undefined);
-          // Shared transport owns the actual primary material packet after medium and field admission.
-        }else{
+        if(!compact){
           scratch.exact.trace(cmd,shadowQuery!,materials!,scratch.rays[0]!,scratch.hits,actualChunkCap,undefined,"Refl shared actual primary",set.rrPrimaryArgs!,0,16,materials!.hasSourceHeight,vtFeedback,context.owner.gateActualCountClear,{buffer:set.l23Args,offset:actualGateOffset},certifiedSpawn,undefined,true,undefined,pending.screenCandidateReady?scratch.screenCandidates:undefined);
           materials!.encode(cmd,scratch.hits,scratch.legacy,false,vtFeedback,actualChunkCap,undefined,set.rrPrimaryArgs!,0,400,"Refl shared actual primary",undefined,0,0,set.l23Args,actualGateOffset,materials!.hasSourceHeight,scratch.exactMaterials);
         }
-        const receiptPass=beginNativeComputePass(encoder,400,{label:"Refl/actual compact primary query receipt"});
-        receiptPass.setPipeline(rrCurrentSnapshot!);receiptPass.setBindGroup(0,rrSnapshotGroup!);receiptPass.dispatchWorkgroupsIndirect(set.rrPrimaryArgs!,0);receiptPass.end();
+        const capturePrimaryReceipt=()=>{const receiptPass=beginNativeComputePass(encoder,400,{label:"Refl/actual compact primary query receipt"});
+          receiptPass.setPipeline(rrCurrentSnapshot!);receiptPass.setBindGroup(0,rrSnapshotGroup!);receiptPass.dispatchWorkgroupsIndirect(set.rrPrimaryArgs!,0);receiptPass.end();};
+        if(!compact)capturePrimaryReceipt();
           const fieldBoundedWaves =
             Boolean(context.lightingField != null) &&
             context.owner.explicitQualificationReadbackCommandId !== cmd.id;
           let result=context.owner.encode(cmd,{
             primaryRays:scratch.rays[0]!,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryMaterialDeferred:compact,primaryOrigins:sharedPrimary!.primaryOrigins,
+            ...(compact?{primaryTraceDeferred:{solidSpawn:certifiedSpawn,screenCandidates:pending.screenCandidateReady?scratch.screenCandidates:undefined,receipt:set.hitWorkBuf,capture:capturePrimaryReceipt}}:{}),
             primaryLegacyStatus:{buffer:sharedPrimary!.legacy,size:compact?GI_SCENE_MATERIAL_BYTES:actualChunkCap*GI_SCENE_MATERIAL_BYTES},
             count:actualChunkCap,primaryArgs:set.rrPrimaryArgs!,query:shadowQuery!,materials:materials!,worldQuery:context.worldQuery,
             lights:context.lights,lightGrid:context.lightGrid,...(context.sourceEnvironment??{physical:input.atmosphere??null,authoredEnvironment:wq?.authoredEnvironment??wf?.authoredEnvironment??null}),

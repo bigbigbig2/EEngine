@@ -502,6 +502,7 @@ fn current_field_response(ray:GiSceneRay,hit:GiCompactShadeHit,full:GiSecondaryM
 fn evaluate_field(lane:u32,index:u32)->bool{
  if index>=wave.y||index>=fgi_path_capacity()||index>=arrayLength(&outgoing)||lane>=arrayLength(&rays)||lane>=gi_compact_hit_capacity()||lane>=gi_compact_material_capacity(){return false;}
  gi_diffuse_residual_clear(lane);
+ ${primary?"if (wave.w&32768u)!=0u&&fgi_state(index).x==2u&&fgi_state(index).y==0xfc000001u{return false;}":""}
  ${primary?`let clearLocal=${medium?"fgi_local(index)":"vec4f(0)"};${medium?`let clearBeta=fgi_throughput(index);let clearSky=fgi_sky_source(index);
  fgi_store_common(index,vec4u(0),clearLocal,clearBeta,vec4f(0));fgi_set_sky_source(index,vec4f(1,0,clearSky.z,clearSky.w));`:`fgi_store_common(index,vec4u(0),vec4f(0),vec4f(0),vec4f(0));`}
  outgoing[index]=vec4f(0);
