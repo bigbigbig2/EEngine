@@ -1488,7 +1488,7 @@ fn gi_surface_cache_write_retained_sample(slot:u32,identity:vec4u,geometry:vec4u
 // source owner. Never allocate anonymous SHaRC cells or self-trace a known
 // primitive. Publication still requires Native birth and actual illumination.
 fn gi_surface_cache_source_eligible(p:vec3f,n:vec3f,identity:vec4u,geometry:vec4u,barycentric:vec4f,address:vec4u)->bool{
- let h=gi_clf_header();if h==0u||gi_surface_cache_geometry[h+2u]==0u||bitcast<u32>(gi_surface_cache_world.sunIrradiance.w)!=gi_surface_cache_geometry[h+2u]||identity.x!=1u||(identity.w&${GPU_INSTANCE_FLAGS.Active}u)==0u||geometry.x==0u||geometry.y==0u||address.x==0xffffffffu||
+ let h=gi_clf_header();if h==0u||gi_surface_cache_geometry[h+2u]==0u||bitcast<u32>(gi_surface_cache_world.sunIrradiance.w)!=gi_surface_cache_geometry[h+2u]||identity.x!=1u||(identity.w&${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry}u)!=${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry}u||geometry.y==0u||address.x==0xffffffffu||
    (identity.w&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.MotionInvalid|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.AuthoredSourceHeight}u)!=0u||
    !all(abs(p)<vec3f(1.0e8))||!all(abs(n)<=vec3f(1.0001))||abs(dot(n,n)-1.0)>.005||
    !all(barycentric.xyz>=vec3f(0.0))||abs(dot(barycentric.xyz,vec3f(1.0))-1.0)>.0001{return false;}
@@ -4919,7 +4919,9 @@ fn gi_surface_cache_scene_demand(@builtin(global_invocation_id) id:vec3u){
  if id.x>=min(sceneSurfaceArgs[3],arrayLength(&sceneSurfaceSamples)){return;}
  let h=gi_clf_header();if h==0u{return;}
  let s=sceneSurfaceSamples[id.x];let attached=(s.sourceFlags&2u)!=0u;let frame=gi_surface_cache_geometry[h+3u];
- if s.identity.x!=1u||s.geometry.x==0u||!(s.area>0.0&&s.area<3.402823e38)||
+ // Product table slots are zero-based. The actual VG capability and
+ // nonzero geometry generation, not a slot-number sentinel, qualify a source.
+ if s.identity.x!=1u||(s.identity.w&${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry}u)!=${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry}u||s.geometry.y==0u||!(s.area>0.0&&s.area<3.402823e38)||
  (s.identity.w&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.MotionInvalid}u)!=0u||
  (!attached&&(s.identity.w&${GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster}u)!=0u)||
  !all(abs(s.position)<vec3f(1.0e30))||!all(abs(s.normal)<=vec3f(1.0001))||abs(dot(s.normal,s.normal)-1.0)>.005{return;}

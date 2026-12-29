@@ -98,7 +98,11 @@ fn solve(lane:u32,index:u32)->bool{
    gi_compact_fact_store_raw(lane,cap,hint);
  }`}
  ${addressOnly?"return false;":`if !broad{return false;}
- let h=find_address(ray,q);
+ ${localPrefix?"let addressCandidate=q;":`var addressCandidate=q;
+ // Reuse a real unique boundary extension already proven against every
+ // competing represented cell and the current uncovered-source risk.
+ if covered.valid&&covered.sourceKey!=0xffffffffu&&covered.triangle!=0xffffffffu{addressCandidate.tExit=max(addressCandidate.tExit,covered.bounds.y);}`}
+ let h=find_address(ray,addressCandidate);
  if floorSpawn&&q.owner==source&&h.t<=floorT{return false;}
  if !h.valid||!(h.t>0.0)||!gi_world_card_grid_unrepresented_clear(ray.origin,ray.direction,near,h.t,wave.z)||h.slot>=arrayLength(&lifeRows){return false;}
  atomicOr(&lifeRows[h.slot],1u<<18u);

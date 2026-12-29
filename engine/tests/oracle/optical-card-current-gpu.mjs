@@ -106,3 +106,9 @@ async function opticalControl(device,c){
 }
 
 export async function runOpticalCardCurrentGpu(device){return runWorldCardGridCurrentGpu(device,opticalControl);}
+export async function runProductSlotOpticalComparisonGpu(device){
+ const zero=await runWorldCardGridCurrentGpu(device,opticalControl,0),nonzero=await runWorldCardGridCurrentGpu(device,opticalControl,3);
+ for(const key of ["actualNativeTexture","directActualCardLo","fastDirect","genuineSky","exactOriginal","boundedRefinement","unpublishedAddressRetainedExact","reclaimedAddressRetainedExact","noCompleteCore8PipelineEncoded"])assert.deepEqual(zero[key],nonzero[key],"same actual optical product at zero/nonzero: "+key);
+ assert.deepEqual(zero.optical,nonzero.optical,"same actual narrow/wide and continued physical results at zero/nonzero");
+ return {identicalActualOpticalRoute:true,zero,nonzero};
+}

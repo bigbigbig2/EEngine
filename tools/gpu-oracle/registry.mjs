@@ -105,6 +105,15 @@ const entries = [
     description:"Tiny real Renderer activation of current optical card host scheduling; explicit wide reflection domain; correctness smoke only."
   }),
   Object.freeze({
+    name:"optical-card-renderer-wide-rejection",
+    file:"engine/tests/oracle/optical-card-renderer-smoke-gpu.mjs",
+    entry:"runOpticalCardRendererWideRejectionGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    allowPrefixes:["engine/src/assets/web-cook/wasm/vendor/","engine/src/render/assets/sssr/"],
+    timeoutMs:180000,
+    description:"One actual current wide optical input frame, read-only diagnostic of physical field rejection reasons; no quality or performance acceptance."
+  }),
+  Object.freeze({
     name:"optical-card-current",
     file:"engine/tests/oracle/optical-card-current-gpu.mjs",
     entry:"runOpticalCardCurrentGpu",
@@ -162,6 +171,14 @@ const entries = [
     requiredFeatures:["subgroups"],
     timeoutMs:45000,
     description:"Actual production screen probe selection switches coherent groups while preserving every world ray and physical sample."
+  }),
+  Object.freeze({
+    name:"product-zero-source-admission",
+    file:"engine/tests/oracle/joint-secondary-event-gpu.mjs",
+    entry:"runProductZeroSourceAdmissionGpu",
+    requiredLimits:{maxStorageBuffersPerShaderStage:16},
+    timeoutMs:90000,
+    description:"Actual static surface and retained raw ray source admissions accept real zero-based ProductTableSlot, nonzero generation; stale transform rejected."
   }),
   Object.freeze({
     name:"current-source-pending-census",

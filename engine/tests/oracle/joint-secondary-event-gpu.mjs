@@ -23,6 +23,7 @@ import {packBroadUncertainRisk} from '../../.test-dist/render/gi/GiBroadUncertai
 import {GI_WORLD_CAUSTIC_DEPOSIT_WGSL,GI_WORLD_CAUSTIC_SCRATCH_WORDS} from "../../.test-dist/shaders/gi/gi_world_caustic_deposit.js";
 import {GI_CLF_CAUSTIC_WORDS,giCurrentLightingFieldWgsl,GI_CLF_SPATIAL_INDEX_WGSL,GI_CURRENT_LIGHTING_FIELD_WORDS as FW,GI_CURRENT_LIGHTING_FIELD_CAPACITY as FC,GI_CLF_SPATIAL_MAP_CAPACITY as FM,GI_CURRENT_LIGHTING_FIELD_MAGIC as MAGIC,GI_SOURCE_RAY_DEMAND_BYTES} from '../../.test-dist/shaders/gi/gi_current_lighting_field.js';
 import {GI_SURFACE_CACHE_LOOKUP_WGSL,GI_SURFACE_CACHE_DIRECT_BIRTH_WGSL,GI_SURFACE_CACHE_RAY_DEMAND_WGSL,GI_SURFACE_CACHE_MATERIAL_WORDS,GI_SURFACE_CACHE_INDIRECT_WORDS,GI_SURFACE_CACHE_LOCAL_WORDS,GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS,GI_SURFACE_CACHE_RAY_DEMAND_BIT,GI_SURFACE_CACHE_N_BIRTH,GI_SURFACE_CACHE_SERVICE_COUNTER_WORDS,GI_SURFACE_CACHE_U_CELLS_RESPONSE,giSurfaceCacheOwnerWgsl} from '../../.test-dist/shaders/gi/gi_surface_cache.js';
+import {runProductSlotOpticalComparisonGpu} from "./optical-card-current-gpu.mjs";
 import {giLegacyScreenInlineFieldWgsl} from './reference/gi-inline-field-legacy.mjs';
 import {GI_SCREEN_PROBE_PARAMS_BYTES,giScreenProbeScreenResolveWgsl,giScreenProbePrepareWgsl,giScreenProbeWorldShadeCwbvh8Wgsl} from '../../.test-dist/shaders/gi/gi_screen_probe.js';
 import {GI_CURRENT_SOURCE_DEMAND_TAG} from '../../.test-dist/shaders/gi/gi_source_exact_tags.js';
@@ -278,7 +279,7 @@ function cardHome(base,mask,x,y,z,side=4,lod=0){
  return base+(mix(mix(mix(x)^y)^z^Math.imul(side+lod*6,0x9e3779b9))&mask);
 }
 function installCardDirectory(write,base,sources){
- for(const [id,start,slots,metric] of sources)write(base+id*GI_SOURCE_CARD_DESCRIPTOR_WORDS,cardDescriptor(start,slots,3,4,metric));
+ for(const [id,start,slots,metric,product=3,generation=4] of sources)write(base+id*GI_SOURCE_CARD_DESCRIPTOR_WORDS,cardDescriptor(start,slots,product,generation,metric));
 }
 async function runCoarseAtlasCaustic(device){
  const U=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST,all=[];
@@ -855,24 +856,29 @@ async function runCurrentWorldDemand(device){
 /** Use the real secondary source-feedback producer and the same scene source
  * cache consumer. A changed actual affine between production/service may not
  * create a stale source row. Nothing in the current sample is replaced. */
-async function runCurrentRayDemandFeedback(device){
+export async function runProductZeroSourceAdmissionGpu(device){
+ const zero=await runCurrentRayDemandFeedback(device,true,0),nonzero=await runCurrentRayDemandFeedback(device,true,3);
+ assert.deepEqual({...zero,productTableSlot:3},nonzero,"same original ray-demand contract at zero and nonzero slots");
+ const optics=await runProductSlotOpticalComparisonGpu(device);return {zero,nonzero,optics};
+}
+async function runCurrentRayDemandFeedback(device,admissionOnly=false,acceptedProduct=3){
  const lease=71,frame=7,sourceFlags=F.Active|F.VirtualGeometry,all=[];
  const U=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST;
  const make=(size,usage=U)=>{const b=device.createBuffer({size,usage});all.push(b);return b;};
  const cardBase=FC*GI_SURFACE_CACHE_PRIVATE_LAYOUT.baseWords,h=cardBase+CARD_DIR+FC*FW+FM*2;
- const keys=make((FC+GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS)*4),life=make(FC*4),geometry=make((h+16)*4),material=make(FC*GI_SURFACE_CACHE_MATERIAL_WORDS*4),ind=make(FC*GI_SURFACE_CACHE_INDIRECT_WORDS*4),local=make(FC*GI_SURFACE_CACHE_LOCAL_WORDS*4),sun=make(FC*4),world=make(GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST),queue=make(GI_SOURCE_RAY_DEMAND_BYTES,U|GPUBufferUsage.INDIRECT),proof=make(24),instances=make(2*INSTANCE_BYTES),changed=make(2*INSTANCE_BYTES);
- const header=new Uint32Array(16);header.set([MAGIC,FC,lease,frame]);header[15]=17;device.queue.writeBuffer(geometry,h*4,header);installCardDirectory((at,w)=>device.queue.writeBuffer(geometry,at*4,w),cardBase,[[0,0,256],[1,256,256]]);const worldWords=new Uint32Array(GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES/4);worldWords[7]=lease;device.queue.writeBuffer(world,0,worldWords);device.queue.writeBuffer(queue,0,Uint32Array.of(0,1,1,0));
+ const keys=make((FC+GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS)*4),life=make(FC*4),geometry=make((h+16)*4),material=make(FC*GI_SURFACE_CACHE_MATERIAL_WORDS*4),ind=make(FC*GI_SURFACE_CACHE_INDIRECT_WORDS*4),local=make(FC*GI_SURFACE_CACHE_LOCAL_WORDS*4),sun=make(FC*4),world=make(GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST),queue=make(GI_SOURCE_RAY_DEMAND_BYTES,U|GPUBufferUsage.INDIRECT),proof=make(32),instances=make(2*INSTANCE_BYTES),changed=make(2*INSTANCE_BYTES);
+ const header=new Uint32Array(16);header.set([MAGIC,FC,lease,frame]);header[15]=17;device.queue.writeBuffer(geometry,h*4,header);installCardDirectory((at,w)=>device.queue.writeBuffer(geometry,at*4,w),cardBase,[[0,0,256,undefined,acceptedProduct],[1,256,256]]);const worldWords=new Uint32Array(GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES/4);worldWords[7]=lease;device.queue.writeBuffer(world,0,worldWords);device.queue.writeBuffer(queue,0,Uint32Array.of(0,1,1,0));
  const inst=new ArrayBuffer(2*INSTANCE_BYTES),v=new DataView(inst);
  for(let i=0;i<2;i++){
   const b=i*INSTANCE_BYTES;
-  for(const [o,val] of [[INST.geometry_record_index,9],[INST.material_handle,2],[INST.flags,sourceFlags],[INST.product_table_slot,3],[INST.geometry_generation,4],[INST.instance_lifetime_generation,7]])v.setUint32(b+o,val,true);
+  for(const [o,val] of [[INST.geometry_record_index,9],[INST.material_handle,2],[INST.flags,sourceFlags],[INST.product_table_slot,i===0?acceptedProduct:3],[INST.geometry_generation,4],[INST.instance_lifetime_generation,7]])v.setUint32(b+o,val,true);
   for(let k=0;k<3;k++)v.setFloat32(b+INST.current_affine+(k*4+k)*4,1,true);
  }
  device.queue.writeBuffer(instances,0,inst);v.setFloat32(INSTANCE_BYTES+INST.current_affine+12,1,true);device.queue.writeBuffer(changed,0,inst);
  const producer=giForwardShadeWgsl(false,false,'generic-primary',false,false,false,'all',true,true,false,true,true)+`
  @compute @workgroup_size(1) fn demand_test(@builtin(global_invocation_id) gid:vec3u){
   let i=gid.x;var hit:GiCompactShadeHit;
-  hit.identity=vec4u(1u,i,2u,${sourceFlags}u);hit.geometry=vec4u(3u,4u,103u,5u);hit.work=vec4u(9u,0x80000000u,123u,0u);
+  hit.identity=vec4u(1u,i,2u,${sourceFlags}u);hit.geometry=vec4u(select(3u,${acceptedProduct}u,i==0u),4u,103u,5u);hit.work=vec4u(9u,0x80000000u,123u,0u);
   hit.surface=vec4f(1,.25,.25,1);hit.uvUnknown.w=bitcast<f32>(902u);
   fgi_nominate_current_source(vec3f(.0625+f32(i),.0625,0),vec3f(0,0,1),hit,${lease}u);
   fgi_nominate_current_source(vec3f(.1025+f32(i),.0625,0),vec3f(0,0,1),hit,${lease}u);
@@ -884,15 +890,16 @@ async function runCurrentRayDemandFeedback(device){
  @compute @workgroup_size(1) fn inspect(){var total=0u;var current=0u;var stale=0u;for(var block=0u;block<GI_SURFACE_CACHE_CAPACITY/32u;block++){
   var bits=atomicLoad(&gi_surface_cache_keys[GI_SURFACE_CACHE_CAPACITY+block]);while bits!=0u{let bit=firstTrailingBit(bits);bits&=bits-1u;let slot=block*32u+bit;let src=gi_surface_cache_source_base(slot);
    total++;current+=u32(gi_surface_cache_geometry[src+1u]==0u);stale+=u32(gi_surface_cache_geometry[src+1u]==1u);
-   proof[3]=gi_surface_cache_geometry[src];proof[4]=slot;proof[5]=atomicLoad(&gi_surface_cache_life[slot]);}}
+   proof[3]=gi_surface_cache_geometry[src];proof[4]=slot;proof[5]=atomicLoad(&gi_surface_cache_life[slot]);proof[6]=gi_surface_cache_geometry[src+3u];proof[7]=gi_surface_cache_geometry[src+4u];}}
   proof[0]=total;proof[1]=current;proof[2]=stale;
  }`}),entryPoint:'inspect'}});
  const B=(binding,buffer)=>({binding,resource:{buffer}}),bg=(p,i,entries)=>device.createBindGroup({layout:p.getBindGroupLayout(i),entries});const p1=bg(p,1,[B(0,geometry),B(1,queue),B(2,instances)]),c1=bg(consume,1,[B(0,keys),B(1,life),B(2,geometry),B(3,material),B(4,ind),B(5,local),B(6,world),B(7,sun)]),c3=bg(consume,3,[B(0,queue),B(1,instances)]),i0=bg(inspect,0,[B(0,proof)]),i1=bg(inspect,1,[B(0,keys),B(1,life),B(2,geometry)]);
  const cmd=device.createCommandEncoder();let pass=cmd.beginComputePass();pass.setPipeline(p);pass.setBindGroup(1,p1);pass.dispatchWorkgroups(2);pass.end();
  cmd.copyBufferToBuffer(changed,0,instances,0,instances.size);pass=cmd.beginComputePass();pass.setPipeline(consume);pass.setBindGroup(1,c1);pass.setBindGroup(3,c3);pass.dispatchWorkgroupsIndirect(queue,0);pass.end();
  pass=cmd.beginComputePass();pass.setPipeline(inspect);pass.setBindGroup(0,i0);pass.setBindGroup(1,i1);pass.dispatchWorkgroups(1);pass.end();
- const copy=(b,size)=>{const r=make(size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);cmd.copyBufferToBuffer(b,0,r,0,size);return r;};const r=[copy(queue,16),copy(proof,24)];device.queue.submit([cmd.finish()]);for(const x of r)await x.mapAsync(GPUMapMode.READ);
- const args=new Uint32Array(r[0].getMappedRange()),a=new Uint32Array(r[1].getMappedRange());assert.deepEqual([...args],[1,1,1,2]);assert.deepEqual([...a.slice(0,4)],[1,1,0,lease]);const hot=a[4];assert.ok(a[5]&GI_SURFACE_CACHE_RAY_DEMAND_BIT);for(const x of r)x.unmap();
+ const copy=(b,size)=>{const r=make(size,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);cmd.copyBufferToBuffer(b,0,r,0,size);return r;};const r=[copy(queue,16),copy(proof,32)];device.queue.submit([cmd.finish()]);for(const x of r)await x.mapAsync(GPUMapMode.READ);
+ const args=new Uint32Array(r[0].getMappedRange()),a=new Uint32Array(r[1].getMappedRange());assert.deepEqual([...args],[1,1,1,2]);assert.deepEqual([...a.slice(0,4)],[1,1,0,lease]);const hot=a[4];assert.ok(a[5]&GI_SURFACE_CACHE_RAY_DEMAND_BIT);assert.equal(a[6],acceptedProduct);assert.equal(a[7],4);for(const x of r)x.unmap();
+ if(admissionOnly){for(const buffer of all)buffer.destroy();return {productTableSlot:acceptedProduct,generation:4,actualRayDemandSourceAdmitted:true,changedAffineRejected:true,originalSourceRows:1};}
  // Actual real retained row, then the existing production compactor with
  // independently labeled ordinary-area and genuine fallback candidates.
  // The one physical birth budget is not expanded by this preference.

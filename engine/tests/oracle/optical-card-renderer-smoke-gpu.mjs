@@ -17,6 +17,7 @@ import {GI_CURRENT_ADDRESS_HINT_MAGIC as HINT,GI_SCENE_HIT_FACT_BYTES as FACT_BY
 import {GPU_INSTANCE_RECORD_STRIDE as INSTANCE_BYTES,GPU_INSTANCE_RECORD_OFFSETS as IO} from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import {GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES as DIR_HEADER,GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES as DIR_CLUSTER} from "../../.test-dist/gpu/GeometryQueryDirectory.js";
 import {evaluationImageKernels} from "./texture-fixture.mjs";
+import {WIDE_REJECTION_REASONS,wideRejectionDiagnosticWgsl} from "./optical-wide-rejection-diagnostic.mjs";
 
 function triangle(name,points,sign){
  const b=new GeometryBuilder();b.name=name;
@@ -33,14 +34,16 @@ function triangle(name,points,sign){
 export async function runOpticalCardRendererSmokeGpu(){return runOpticalCardRenderer(false);}
 /** Actual default SSR roughness domain: exact retained triangle addressing. */
 export async function runOpticalCardRendererNarrowSmokeGpu(){return runOpticalCardRenderer(true);}
-async function runOpticalCardRenderer(narrow){
- const W=64,H=48,MAX_ACCEPTED=48,deadline=performance.now()+160000;
+/** One actual current frame, untimed read-only rejection census; not an acceptance or performance run. */
+export async function runOpticalCardRendererWideRejectionGpu(){return runOpticalCardRenderer(false,true);}
+async function runOpticalCardRenderer(narrow,diagnose=false){
+ const W=64,H=48,MAX_ACCEPTED=diagnose?24:48,deadline=performance.now()+160000;
  const renderer=new Renderer({imageTextureKernels:await evaluationImageKernels(),enableVsm:true,enablePhysicalEnvironment:true,autoExposure:false,fixedExposure:1,
   globalIllumination:{enabled:true,...(narrow?{}:{sssrMaxRoughness:.85})},ambientOcclusion:{enabled:false},
   screenSpaceReflections:{enabled:true,reflectionResolution:"full-rate",...(narrow?{}:{maxRoughness:.85,roughnessFadeEnd:.9})},
   requiredLimits:{maxStorageBuffersPerShaderStage:16}});
- const original=SecondaryTransport.prototype.encode,originalTrace=GiExactTrace.prototype.traceCompact,errors=[],rows=[],staging=[];
- let device,target,countPipeline,accepted=0,last=null,reflectionCalls=0,fieldCalls=0,canonicalCalls=0,actualTotal=0,activePrimary=null;
+ const original=SecondaryTransport.prototype.encode,originalTrace=GiExactTrace.prototype.traceCompact,originalBinding=SecondaryTransport.prototype.bindingGroup,errors=[],rows=[],staging=[];
+ let device,target,countPipeline,reasonPipeline,diagnosticIssued=false,accepted=0,last=null,reflectionCalls=0,fieldCalls=0,canonicalCalls=0,actualTotal=0,activePrimary=null;
  function release(row){for(const b of row.buffers)b.destroy();}
  async function words(buffer){await buffer.mapAsync(GPUMapMode.READ);const a=new Uint32Array(buffer.getMappedRange().slice(0));buffer.unmap();return a;}
  try{
@@ -49,6 +52,7 @@ async function runOpticalCardRenderer(narrow){
   assert.equal(effectiveAlpha<.25,narrow,"actual public GI-coupled roughness domain must select requested production route");
   device.addEventListener("uncapturederror",e=>errors.push(String(e.error?.message??e)));
   countPipeline=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code:"@group(0) @binding(0) var<storage,read> actual:array<u32>;@group(0) @binding(1) var<storage,read_write> out:array<u32>;@compute @workgroup_size(1) fn main(){for(var k=0u;k<4u;k++){out[k]=actual[k];}}"})}});
+  if(diagnose)reasonPipeline=await device.createComputePipelineAsync({label:"Independent current wide rejection census",layout:"auto",compute:{module:device.createShaderModule({code:wideRejectionDiagnosticWgsl()}),entryPoint:"main"}});
   renderer.resize(W,H);renderer.bloom_enabled=false;renderer.fsr3_enabled=false;renderer.temporal_jitter_enabled=false;renderer.setToneMapping("neutral");
   target=device.createTexture({size:[W,H],format:"rgba8unorm",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
   const scene=new Scene();scene.volumetrics.configureHeight({enabled:false,froxelEnabled:false});
@@ -62,10 +66,40 @@ async function runOpticalCardRenderer(narrow){
   const light=new PointLight();light.position.set(0,2,2.5);light.intensity=55;light.distance=14;light.radius=.05;light.casts_shadow=false;light.updateMatrices();light.notifyChanged();scene.add(light);
   const camera=new PerspectiveCamera({aspect:W/H,near:.05,far:40});camera.fovDegrees=45;camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();
   const view=renderer.createView({scene,camera,target,fixedExposure:1,renderScale:1,temporal:false,jitter:false});await renderer.prepare(scene);
-  if(narrow)GiExactTrace.prototype.traceCompact=function(command,query,rays,facts,count,indirect,offset,solidSpawn,screenCandidates,externalPass,allowPrefilledFacts,selectedIndices,currentAddressHints=false){
+  if(diagnose)SecondaryTransport.prototype.bindingGroup=function(pipe,index,descriptor){
+    const a=activePrimary;
+    if(a?.diag){
+      const entries=descriptor.entries;
+      if(index===0&&entries.some(e=>e.binding===11&&e.resource.buffer===a.input.primaryTraceDeferred.receipt)&&entries.some(e=>e.binding===12&&e.resource.buffer===a.input.primaryHits)){a.cardPipe=pipe;a.card0=entries;}
+      if(index===1&&pipe===a.cardPipe)a.card1=entries;
+    }
+    return originalBinding.apply(this,arguments);
+  };
+  if(narrow||diagnose)GiExactTrace.prototype.traceCompact=function(command,query,rays,facts,count,indirect,offset,solidSpawn,screenCandidates,externalPass,allowPrefilledFacts,selectedIndices,currentAddressHints=false){
     const a=activePrimary;
     if(!a||a.command!==command||rays!==a.input.primaryRays||facts!==a.input.primaryHits||a.primarySeen)return originalTrace.apply(this,arguments);
     a.primarySeen=true; // later ping-pong waves may reuse these exact buffers
+    if(diagnose){
+      if(!a.diag||!selectedIndices||!a.card0||!a.card1)return originalTrace.apply(this,arguments);
+      const size=WIDE_REJECTION_REASONS.length*4;
+      const counters=device.createBuffer({size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const result=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const buffers=[a.diag.seed,counters,result];
+      try{
+        const entries=a.card0.filter(e=>e.binding!==10&&e.binding!==12).map(e=>e.binding===11?{binding:11,resource:{buffer:a.diag.seed,size:count*32}}:e);
+        entries.push({binding:13,resource:{buffer:counters}});
+        const pass=command.beginComputePass({label:"Untimed independent wide rejection census"},400);
+        pass.setPipeline(reasonPipeline);
+        pass.setBindGroup(0,device.createBindGroup({layout:reasonPipeline.getBindGroupLayout(0),entries}));
+        pass.setBindGroup(1,device.createBindGroup({layout:reasonPipeline.getBindGroupLayout(1),entries:a.card1}));
+        pass.dispatchWorkgroupsIndirect(a.input.primaryArgs,16);pass.end();
+        command.copyBufferToBuffer(counters,0,result,0,size);
+        const row={diagnostic:true,buffers,result,aborted:false,sourceFrame:a.input.frameIndex,commandId:command.id};
+        a.diag.submitted=true;diagnosticIssued=true;staging.push(row);
+        command.onAborted.addOne(()=>{row.aborted=true;diagnosticIssued=false;release(row);});
+      }catch(e){counters.destroy();result.destroy();throw e;}
+      return originalTrace.apply(this,arguments);
+    }
     if(!currentAddressHints)return originalTrace.apply(this,arguments);
     assert.equal(selectedIndices,undefined,"default exact-only primary must not build a selected queue");assert.equal(indirect,a.input.primaryArgs,"actual original direct primary dispatch");assert.equal(offset,16);assert.ok(!externalPass&&!allowPrefilledFacts,"explicit direct current geometry profile");
     const buffers=[];const copy=(src,size)=>{assert.ok((src.usage&GPUBufferUsage.COPY_SRC)!==0,"real primary diagnostic buffer "+src.label);const b=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});buffers.push(b);command.copyBufferToBuffer(src,0,b,0,size);return b;};
@@ -84,8 +118,16 @@ async function runOpticalCardRenderer(narrow){
       staging.push(row);command.onAborted.addOne(()=>{row.aborted=true;release(row);});return r;}catch(e){release(row);throw e;}
   };
   SecondaryTransport.prototype.encode=function(command,input,scratch){
-   const prior=activePrimary;if(narrow&&input.consumerDomain==="reflection")activePrimary={command,input};
-   let result;try{result=original.call(this,command,input,scratch);}finally{activePrimary=prior;}
+   const prior=activePrimary;let localDiag=null;if(narrow&&input.consumerDomain==="reflection")activePrimary={command,input};
+   if(diagnose&&!diagnosticIssued&&accepted>=17&&input.consumerDomain==="reflection"&&input.primaryTraceDeferred&&!input.primaryTraceDeferred.exactGeometryOnly&&input.lightingField?.directWorldCards?.grid.commandId===command.id){
+     const seed=device.createBuffer({size:input.count*32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
+     command.copyBufferToBuffer(input.primaryTraceDeferred.receipt,0,seed,0,input.count*32);
+     localDiag={seed,submitted:false};activePrimary={command,input,diag:localDiag};
+   }
+   let result;try{result=original.call(this,command,input,scratch);}finally{
+     const d=localDiag;if(d&&!d.submitted){const free=()=>d.seed.destroy();command.observeSubmission({submitted:f=>{void f.then(free,free)},aborted:free,failed:free});}
+     activePrimary=prior;
+   }
    if(input.consumerDomain!=="reflection")return result;
    reflectionCalls++;const publication=input.lightingField?.directWorldCards;
    const current=!!publication&&publication.grid.commandId===command.id&&publication.grid.lease===input.worldQuery.epochs.leaseSerial;
@@ -94,7 +136,7 @@ async function runOpticalCardRenderer(narrow){
    const route=this.lastCommandReceipt?.commandId===command.id?this.lastCommandReceipt.broadReadiness?.reflection:null;
    const evidence=renderer.pipelinePreparationEvidence();last={accepted,sourceFrame:input.frameIndex,command:command.id,field:current,route,reason:result.reason,encoded:result.encoded,medium:scratch?.medium,compactFacts:scratch?.compactFacts,compactMaterials:scratch?.compactMaterials,primaryDeferred:!!input.primaryTraceDeferred,effectiveAlpha,giCap:renderer.globalIlluminationSettings.sssrMaxRoughness,psos:{active:evidence.active,queued:evidence.queued,failed:evidence.failed}};
    if(!current||!(narrow?route?.canonicalPrimaryAddress:route?.canonicalPrimaryEndpoint)||!input.primaryTraceDeferred||!result.encoded||!result.paths||!result.outgoing)return result;
-   canonicalCalls++;assert.equal(input.primaryTraceDeferred.exactGeometryOnly,narrow,"actual published reflection roughness specialization");if(narrow)return result;
+   canonicalCalls++;assert.equal(input.primaryTraceDeferred.exactGeometryOnly,narrow,"actual published reflection roughness specialization");if(narrow||diagnose)return result;
    const buffers=[],copy=(src,size)=>{assert.ok((src.usage&GPUBufferUsage.COPY_SRC)!==0,"actual diagnostic buffer copy support "+src.label);const b=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});buffers.push(b);command.copyBufferToBuffer(src,0,b,0,size);return b;};
    // Read real original receipt and PathID state immediately before the
    // caller can reuse scratch or process the next admitted reflection slice.
@@ -114,6 +156,7 @@ async function runOpticalCardRenderer(narrow){
    for(const row of staging.splice(0)){
     if(row.aborted)continue;
     try{
+      if(row.diagnostic){const x=await words(row.result),reasons=Object.fromEntries(WIDE_REJECTION_REASONS.map((k,i)=>[k,x[i]]));assert.ok(reasons.issued>0,"diagnosis requires actual current primary rays");return {diagnosticOnly:true,sourceFrame:row.sourceFrame,commandId:row.commandId,effectiveAlpha,acceptedFrames:accepted,canonicalCalls,reasons,last};}
       if(narrow){
         const [args,rays,before,after,reference,instances]=await Promise.all([row.args,row.rays,row.before,row.after,row.reference,row.instances].map(words));
         const actual=args[3];assert.ok(actual<=row.count);count+=actual;actualTotal+=actual;
@@ -168,5 +211,5 @@ async function runOpticalCardRenderer(narrow){
   }
   const report={accepted,reflectionCalls,fieldCalls,canonicalCalls,actualTotal,rows,last,errors,deferral:renderer._lastFrameDeferral};
   console.log("OPTICAL_CARD_RENDERER_SMOKE "+JSON.stringify(report));throw Error((narrow?"actual default narrow Renderer address route did not execute ":"actual normal Renderer card route did not execute ")+JSON.stringify(report));
- }finally{SecondaryTransport.prototype.encode=original;GiExactTrace.prototype.traceCompact=originalTrace;for(const row of staging)if(!row.aborted)release(row);target?.destroy();renderer.destroy();}
+ }finally{SecondaryTransport.prototype.encode=original;SecondaryTransport.prototype.bindingGroup=originalBinding;GiExactTrace.prototype.traceCompact=originalTrace;for(const row of staging)if(!row.aborted)release(row);target?.destroy();renderer.destroy();}
 }

@@ -19,7 +19,7 @@ import {giSceneMaterialWgsl} from "../../.test-dist/shaders/gi/gi_scene_material
  * consumed by actual geometry owner. No prefilled geometry cells or sample IDs.
  * One ordinary horizontal triangle and two close parallel triangles from the
  * same source in a disjoint region, intentionally sharing a coarse cell. */
-function retainedFixture(){
+function retainedFixture(productTableSlot=3){
  const xyz=[[0,0,.125],[1.5,0,.125],[0,1.5,.125],
  [2,0,.125],[3.5,0,.125],[2,1.5,.125],
  [2,0,.126953125],[3.5,0,.126953125],[2,1.5,.126953125]];
@@ -41,13 +41,13 @@ function retainedFixture(){
  for(const n of [1,2]){
    const q=n*ord;records[q+O.geometry_record_index/4]=5;records[q+O.material_handle/4]=2;
    records[q+O.flags/4]=flags|(n===2?F.AlphaTested:0);
-   records[q+O.geometry_generation/4]=4;records[q+O.product_table_slot/4]=3;records[q+O.instance_lifetime_generation/4]=1;
+   records[q+O.geometry_generation/4]=4;records[q+O.product_table_slot/4]=productTableSlot;records[q+O.instance_lifetime_generation/4]=1;
    rf.set([1,0,0,0,0,1,0,0,0,0,1,0],q+O.current_affine/4);
  }
  const transforms=new Uint32Array(3*32);transforms[32+30]=1;transforms[64+30]=1;
  // Actual source/cluster task row for source ordinal 1 only. Source 2 is
  // an alpha-tested uncovered leaf, certified by the real mark shader.
- const tasks=Uint32Array.of(1,at,0,3,3,4,7,5,0,0,0,0);
+ const tasks=Uint32Array.of(1,at,0,3,productTableSlot,4,7,5,0,0,0,0);
  return {bank,directory,records,transforms,tasks,flags};
 }
 function riskFixture(lease){
@@ -61,7 +61,7 @@ function riskFixture(lease){
  return risk;
 }
 
-export async function runWorldCardGridCurrentGpu(device,opticalControl){
+export async function runWorldCardGridCurrentGpu(device,opticalControl,productTableSlot=3){
  const U=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
  const uniform=GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST;
  const all=[];
@@ -80,7 +80,7 @@ export async function runWorldCardGridCurrentGpu(device,opticalControl){
    const copy=b.getMappedRange().slice(0);b.unmap();return copy;
  };
  try{
-   const fixture=retainedFixture(),lease=71,frame=7,epoch=13;
+   const fixture=retainedFixture(productTableSlot),lease=71,frame=7,epoch=13;
    const bank=make(fixture.bank),directory=make(fixture.directory),instances=make(fixture.records),transforms=make(fixture.transforms),tasks=make(fixture.tasks),risk=make(riskFixture(lease));
    const grid=make(giWorldCardGridBytes(3)),header=new Uint32Array(G.headerWords);
    header.set([G.magic,lease,3,3]);device.queue.writeBuffer(grid,0,header);device.queue.writeBuffer(grid,COVER*4,Uint32Array.of(0,0x80000001,0));
@@ -98,7 +98,7 @@ export async function runWorldCardGridCurrentGpu(device,opticalControl){
    const cardBase=C*L.baseWords,fieldBase=cardBase+32*DW,headerAt=fieldBase+C*W+M*2;
    const field=make((headerAt+16)*4),write=(at,v)=>device.queue.writeBuffer(field,at*4,v);
    const fh=new Uint32Array(16);fh.set([MAGIC,C,lease,frame]);fh[14]=epoch;fh[15]=17;write(headerAt,fh);
-   const desc=new Uint32Array(DW);desc.set([0,255,3,4]);new Float32Array(desc.buffer).set([1,0,0,0,0,1,0,0,0,0,1,0],4);write(cardBase+DW,desc);
+   const desc=new Uint32Array(DW);desc.set([0,255,productTableSlot,4]);new Float32Array(desc.buffer).set([1,0,0,0,0,1,0,0,0,0,1,0],4);write(cardBase+DW,desc);
    const keys=make((C+C/32)*4),life=make(C*4),materials=make(C*3*4),indirect=make(C*4*4),sun=make(C*4),local=make(C*2*4);
    const worldUniform=new Uint32Array(16);worldUniform[7]=lease;worldUniform[11]=epoch;
    const world=make(worldUniform,uniform),proof=make(Uint32Array.of(0,0,0));
@@ -137,7 +137,7 @@ export async function runWorldCardGridCurrentGpu(device,opticalControl){
    // Paid field D/I and actual Native nonconstant texture capture fixture.
    // Keep source identity, geometry and captured radius from admission;
    // these explicit local radiometry controls do not claim scene light solve.
-   const hp=new Uint32Array(48),hf=new Float32Array(hp.buffer);hp.set([1,1,2,fixture.flags,3,4,103,7]);
+   const hp=new Uint32Array(48),hf=new Float32Array(hp.buffer);hp.set([1,1,2,fixture.flags,productTableSlot,4,103,7]);
    hf.set([1,.25,.25,1,.25,.25,0,0],8);hf.set([0,0,1,1,0,0,1,0,1,0,0,1],24);hf.set([.05,0,0,.05],36);hf.set([1,1,1,1],20);
    const g=new AppearanceGraphBuilder(),uv=g.input("uv0",2,"surface",undefined,"uv0"),tex=g.texture(snapshotAppearanceTexture(new Texture(),"linear-rgb"),uv);g.output("baseColor",g.swizzle(tex,[0,1,2]));
    for(const [k,v] of Object.entries({roughness:.8,diffuseRoughness:.6,normalTS:[0,0,1],occlusion:.8,ior:1.5,specularWeight:1,metallic:0}))g.output(k,g.parameter(k,v));
@@ -187,7 +187,7 @@ export async function runWorldCardGridCurrentGpu(device,opticalControl){
    const w=new Uint32Array(result),f=new Float32Array(result),ro=n*8,mo=ro+4+RW*n,fo=mo+36;
    assert.ok(Math.abs(f[mo+12]-.4)<1e-6&&Math.abs(f[mo+13]-128/255)<1e-6&&Math.abs(f[mo+14]-.6)<1e-6,"actual Native textured source capture");
    assert.equal(f[fo+46],0,"real textured nonconstant material");assert.equal(f[mo+27],1,"actual capture qualification");assert.equal(w[fo+47],1,"actual birth encodes validity as u32");
-   assert.deepEqual([...w.slice(fo+W,fo+W+7)],[lease,1,2,3,4,103,7],"actual admission published source identity in selected backing field row");
+   assert.deepEqual([...w.slice(fo+W,fo+W+7)],[lease,1,2,productTableSlot,4,103,7],"actual admission published source identity in selected backing field row");
    assert.equal(w[7],OUT,JSON.stringify({hits:[...w.slice(0,ro)],residual:[...w.slice(ro,mo)],row:[...w.slice(fo,fo+W)],selected}));
    assert.ok(f[4]>0&&f[5]>0&&f[6]>0);assert.equal(w[4*8],3,"genuine finite empty world segment completed sky");
    const pending=new Map();
@@ -197,6 +197,15 @@ export async function runWorldCardGridCurrentGpu(device,opticalControl){
    assert.ok(pending.get(1).lo<=3&&pending.get(1).hi>=3);
    assert.equal(pending.get(1).triangle,0,"actual unique merged current leaf/lane address");
    assert.equal(pending.get(3)?.ordinal,0xffffffff,"near distinct planes require exact world");assert.equal(pending.get(5)?.ordinal,0xffffffff,"unrepresented alpha source cannot become sky");
+   // A real previous grid address may remain while its resident lighting
+   // source row is revoked. Neither an unpublished nor reclaimed current
+   // address can replace this ray's original precise request.
+   const checkUnavailable=async()=>{device.queue.writeBuffer(out,0,answers);device.queue.writeBuffer(residual,0,new Uint32Array(4+RW*n));const enc=device.createCommandEncoder();dispatch(enc,route,[[0,routeEntries]]);dispatch(enc,finish,[[0,[B(4,residual)]]]);const result=new Uint32Array(await read(enc,[[out,0,32],[residual,0,residual.size]]));assert.deepEqual([...result.slice(0,8)],[...answers.slice(0,8)]);assert.ok(result[11]>0);};
+   const aliases=[];for(let cell=G.headerWords;cell<COVER;cell+=G.cellWords)for(const side of [4,13])if(words[gridOff+cell+side]===slot+1)aliases.push(cell+side);
+   assert.ok(aliases.includes(selected.cell+4),"actual published source aliases");
+   for(const at of aliases)device.queue.writeBuffer(grid,at*4,Uint32Array.of(0));await checkUnavailable();
+   for(const at of aliases)device.queue.writeBuffer(grid,at*4,Uint32Array.of(slot+1));
+   write(C*9+slot*7,Uint32Array.of(0));await checkUnavailable();write(C*9+slot*7,Uint32Array.of(lease));
    const optical=opticalControl?await opticalControl(device,{make,pipe,dispatch,read,B,uniform,grid,field,risk,life,p,origin,direction,lease,slot,selected,fixture,expectedLo:[...f.slice(4,7)],gridWords:words,gridOff,sourceDirectory:DH/4}):undefined;
    // Same original positive ray, but enabled actual local-volume fog has no
    // broad support and must retain the original lane.
@@ -225,6 +234,6 @@ export async function runWorldCardGridCurrentGpu(device,opticalControl){
    };
    const blocked=await shadowControl(true);assert.equal(blocked[0],1,"actual opaque source casts shadow");assert.equal(blocked[11],0);
    const noShadow=await shadowControl(false);assert.deepEqual(noShadow.slice(0,8),answers.slice(0,8),"same physical geometry without authored shadow preserves precision debt");assert.equal(noShadow[11],1);
-   return {actualGeometrySamples:realCount,actualSelected: selected,actualNativeTexture:[...f.slice(mo+12,mo+16)],directActualCardLo:[...f.slice(4,7)],fastDirect:1,genuineSky:1,exactOriginal:4,boundedRefinement:pending.get(1),fogRefused:true,worldOpaqueAnyHit:1,shadowFlagChangeRetained:true,noCompleteCore8PipelineEncoded:true,...(optical!==undefined?{optical}:{})};
+   return {productTableSlot,unpublishedAddressRetainedExact:true,reclaimedAddressRetainedExact:true,actualGeometrySamples:realCount,actualSelected: selected,actualNativeTexture:[...f.slice(mo+12,mo+16)],directActualCardLo:[...f.slice(4,7)],fastDirect:1,genuineSky:1,exactOriginal:4,boundedRefinement:pending.get(1),fogRefused:true,worldOpaqueAnyHit:1,shadowFlagChangeRetained:true,noCompleteCore8PipelineEncoded:true,...(optical!==undefined?{optical}:{})};
  }finally{for(const x of all)x.destroy();}
 }

@@ -148,7 +148,11 @@ fn find_address(ray:Ray,candidate:GiWorldCardGridHit)->ActualCardHit{
  // A coarser address may serve the same current source plane, but can never
  // move the selected actual disk outside that interval.
  for(var l=candidate.level;l<GI_WCG_LEVELS;l++){
-   let at=gi_world_card_grid_cell(p0,l);
+   // Candidate already proves the actual first cell. A rounded plane
+   // point on its face must not silently select an adjacent empty cell
+   // before reading that real acquired source row. Coarser support still
+   // explicitly resolves the point at its own level.
+   var at=candidate.cell;if l!=candidate.level{at=gi_world_card_grid_cell(p0,l);}
    if at==GI_WCG_INVALID||gi_world_card_grid_owner(at)!=candidate.owner{continue;}
    if gi_wcg_word(at+14u)!=0u{return out;}
    let entry=gi_wcg_word(at+select(13u,4u,nd<0.0));
