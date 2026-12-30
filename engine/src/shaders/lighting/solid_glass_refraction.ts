@@ -918,14 +918,19 @@ struct SolidGlassSourceLight {
  pos_range:vec4f, color_type:vec4f, dir_cos_outer:vec4f, spot_shadow:vec4f,
  right_half:vec4f, up_half_meta:vec4f, source_identity:vec4u,
 }
+var<private> glass_src_footer_cache:vec4u;
+var<private> glass_src_footer_ready:bool;
 fn glass_source_footer()->vec4u{
- let n=arrayLength(&${buffer});if n==0u{return vec4u(0u);}
+ if glass_src_footer_ready {return glass_src_footer_cache;}
+ glass_src_footer_ready=true;
+ let n=arrayLength(&${buffer});if n==0u{glass_src_footer_cache=vec4u(0u);return glass_src_footer_cache;}
  let f=${buffer}[n-1u];
- if f.w!=${SOLID_GLASS_SOURCE_FOOTER_MAGIC}u{return vec4u(0u,n,n,0u);}
+ if f.w!=${SOLID_GLASS_SOURCE_FOOTER_MAGIC}u{glass_src_footer_cache=vec4u(0u,n,n,0u);return glass_src_footer_cache;}
  let limit=f.z&0x7fffffffu;
  let delta=(f.z&${SOLID_GLASS_SOURCE_DELTA_DIRECTION}u)!=0u;
- if f.y<limit||f.y>n-1u||f.x>(n-1u-f.y)/${SOLID_GLASS_SOURCE_RECORD_VEC4S}u {return vec4u(0u,0u,0u,f.w);}
- if delta&&f.y-limit<limit/${GLASS_TRACE_RECORD_VEC4S}u{return vec4u(0u,0u,0u,f.w);}
+ if f.y<limit||f.y>n-1u||f.x>(n-1u-f.y)/${SOLID_GLASS_SOURCE_RECORD_VEC4S}u {glass_src_footer_cache=vec4u(0u,0u,0u,f.w);return glass_src_footer_cache;}
+ if delta&&f.y-limit<limit/${GLASS_TRACE_RECORD_VEC4S}u{glass_src_footer_cache=vec4u(0u,0u,0u,f.w);return glass_src_footer_cache;}
+ glass_src_footer_cache=f;
  return f;
 }
 fn glass_source_count()->u32{return glass_source_footer().x;}
@@ -1127,7 +1132,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
 export function solidGlassReflTraceCompactWgsl(withWpo = false, partial = false): string {
   return /* wgsl */ `
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 5.0), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 3.5, true), partial)}
 ${GLASS_TRACE_RECORD_WGSL}
 
 struct SolidGlassPunctualLight {
@@ -2366,11 +2371,9 @@ fn main(
           }
           let th_next = th_before_exit * ((1.0 - f_out) * cur_tr);
           let exited_flat_base = exit_ng.y < -0.92 && dir_air.y < -0.05;
-          let allow_re_exit = !exited_flat_base && dot(dir_air, exit_ng) > 0.12;
           th_rgb9e5 = tr_pack_rgb9e5(th_next);
           ray_o = p_exit + exit_ng * select(0.0008, 0.0002, exited_flat_base);
           ray_d = dir_air;
-          d_internal = select(-1.0, 1.0, allow_re_exit);
           state_bits &= ~(1u << 28u);
           continue;
         }
@@ -2848,7 +2851,7 @@ fn fs_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
     if (s_rz > 0.0 && s_rz <= 1.0) {
       let diff = ray_rz - s_rz;
       if (diff <= 0.0) {
-        if (!has_prev || prev_diff <= 0.0 || prev_ray_rz < s_rz - 1.0e-5 || (-diff) > max(s_rz * 0.25, 0.005)) {
+        if (!has_prev || prev_diff <= 0.0 || prev_ray_rz < s_rz - 1.0e-5 || (-diff) > max(s_rz * 0.55, 0.012)) {
           return vec2f(-1.0, 0.0);
         }
         var lo_t = prev_t;
@@ -2902,6 +2905,8 @@ fn fs_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
 var<workgroup> wg_quad_leader: array<atomic<u32>, 16>;
 var<workgroup> wg_quad_share_mask: array<atomic<u32>, 16>;
 var<workgroup> wg_quad_partner_mask: array<atomic<u32>, 16>;
+var<workgroup> wg_refr_leader: array<atomic<u32>, 16>;
+var<workgroup> wg_refr_share_mask: array<atomic<u32>, 16>;
 var<workgroup> wg_quad_n1: array<vec3f, 64>;
 var<workgroup> wg_cb_ord: array<u32, 64>;
 var<workgroup> wg_cb_mat: array<u32, 64>;
@@ -2922,6 +2927,8 @@ fn main(
     atomicStore(&wg_quad_leader[lid], 64u);
     atomicStore(&wg_quad_share_mask[lid], 0u);
     atomicStore(&wg_quad_partner_mask[lid], 0u);
+    atomicStore(&wg_refr_leader[lid], 64u);
+    atomicStore(&wg_refr_share_mask[lid], 0u);
   }
   wg_quad_n1[lid] = vec3f(0.0, 1.0, 0.0);
   wg_cb_ord[lid] = 0xffffffffu;
@@ -3103,6 +3110,9 @@ fn main(
     }
     wg_cb_th[pixel_lane] = th_rgb9e5;
     wg_cb_refl_code[pixel_lane] = refl_code;
+    if ((primary_flags & (2u | 64u | 256u)) == 0u && final_code != GLASS_BLOCKED) {
+      atomicMin(&wg_refr_leader[quad_id], pixel_lane);
+    }
     if (is_cb_half && (primary_flags & (2u | 64u)) == 0u && final_code != GLASS_BLOCKED) {
       wg_cb_allow_share[pixel_lane] = 1u;
     }
@@ -3111,6 +3121,24 @@ fn main(
 
   let qbit = ((local_xy.y & 1u) << 1u) | (local_xy.x & 1u);
   let partner_lane = pixel_lane ^ 1u;
+  var my_can_quad_refr_skip = false;
+  var is_refr_quad_leader = false;
+  var rl = 64u;
+  if (active_px && (primary_flags & (2u | 64u | 256u)) == 0u && final_code != GLASS_BLOCKED) {
+    rl = atomicLoad(&wg_refr_leader[quad_id]);
+    if (rl == pixel_lane) {
+      is_refr_quad_leader = true;
+    } else if (
+      rl < 64u &&
+      wg_cb_ord[rl] == primary_ordinal &&
+      wg_cb_mat[rl] == mat_slot0 &&
+      abs(g_rz - wg_cb_z[rl]) <= g_rz * select(0.015, 0.025, partner_lane == rl) &&
+      dot(my_n1, wg_quad_n1[rl]) > select(0.996, 0.96, partner_lane == rl)
+    ) {
+      my_can_quad_refr_skip = true;
+      atomicOr(&wg_refr_share_mask[quad_id], 1u << qbit);
+    }
+  }
   var cb_partner_match = false;
   if (active_px && !is_cb_half) {
     let pz = wg_cb_z[partner_lane];
@@ -3125,6 +3153,7 @@ fn main(
     }
   }
   let my_can_cb_skip =
+    (primary_flags & 256u) != 0u &&
     cb_partner_match &&
     wg_cb_allow_share[partner_lane] != 0u &&
     (primary_flags & (2u | 64u)) == 0u &&
@@ -3205,11 +3234,12 @@ fn main(
     }
     return;
   }
-  if (my_can_cb_skip) {
+  if (my_can_quad_refr_skip || my_can_cb_skip) {
     return;
   }
 
-  let partner_piggybacks = is_cb_half && (wg_cb_partner_skip[pixel_lane] != 0u);
+  let refr_share_mask = select(0u, atomicLoad(&wg_refr_share_mask[quad_id]) & 15u, is_refr_quad_leader);
+  let partner_piggybacks = (refr_share_mask == 0u) && is_cb_half && (wg_cb_partner_skip[pixel_lane] != 0u);
   let in_medium = (state_bits & (1u << 28u)) != 0u;
   var refract_done = false;
   var init_scr_code = 0u;
@@ -3283,7 +3313,40 @@ fn main(
     if (dir_idx != 0xffffffffu) {
       trace_records_out[dir_idx] = dir_val;
     }
-    if (partner_piggybacks) {
+    if (refr_share_mask != 0u) {
+      let quad_base_pl = pixel_lane & ~9u;
+      let quad_base_lane = lane & ~9u;
+      let is_scr_fc = (final_code & 0x80000000u) != 0u;
+      let fc_sx = i32(final_code & 0x7fffu);
+      let fc_sy = i32((final_code >> 15u) & 0x3fffu);
+      for (var b = 0u; b < 4u; b++) {
+        if ((refr_share_mask & (1u << b)) != 0u) {
+          let sib_pl = quad_base_pl | (((b >> 1u) << 3u) | (b & 1u));
+          let sib_rec = (quad_base_lane | (((b >> 1u) << 3u) | (b & 1u))) * GLASS_RECORD_VEC4S;
+          let s_th = wg_cb_th[sib_pl];
+          let s_refl_raw = wg_cb_refl_code[sib_pl];
+          let s_refl = select(refl_code, s_refl_raw, (s_refl_raw & 0x80000000u) != 0u);
+          var s_fc = final_code;
+          if (is_scr_fc) {
+            let dxy = vec2i(i32(sib_pl & 7u) - i32(local_xy.x), i32(sib_pl >> 3u) - i32(local_xy.y));
+            let spx_sh = clamp(vec2i(fc_sx, fc_sy) + dxy, vec2i(0), vec2i(dims) - vec2i(1));
+            let sz_sh = textureLoad(opaque_depth, spx_sh, 0);
+            if (sz_sh > 0.0 && sz_sh < wg_cb_z[sib_pl]) {
+              s_fc = 0x80000000u | ((u32(spx_sh.y) & 0x3fffu) << 15u) | (u32(spx_sh.x) & 0x7fffu);
+            }
+          }
+          trace_records_out[sib_rec] = vec4u(s_th, s_fc, s_refl, r0.w);
+          trace_records_out[sib_rec + 1u] = r1;
+          trace_records_out[sib_rec + 2u] = r2;
+          trace_records_out[sib_rec + 3u] = vec4u(0u);
+          trace_records_out[sib_rec + 4u] = vec4u(0u);
+          let s_dir_idx = glass_delta_direction_index(sib_rec);
+          if (s_dir_idx != 0xffffffffu) {
+            trace_records_out[s_dir_idx] = dir_val;
+          }
+        }
+      }
+    } else if (partner_piggybacks) {
       let partner_rec = (lane ^ 1u) * GLASS_RECORD_VEC4S;
       let p_th = wg_cb_th[partner_lane];
       let p_refl_raw = wg_cb_refl_code[partner_lane];
@@ -3306,7 +3369,17 @@ fn main(
   trace_records_out[rec_base + 2u] = vec4u(mat_slot0, primary_flags, state_bits, init_scr_code);
   trace_records_out[rec_base + 3u] = vec4u(bitcast<u32>(init_scr_tmax), 0u, 0u, 0u);
   trace_records_out[rec_base + 4u] = vec4u(bitcast<u32>(ray_d.x), bitcast<u32>(ray_d.y), bitcast<u32>(ray_d.z), 0u);
-  if (partner_piggybacks) {
+  if (refr_share_mask != 0u) {
+    let quad_base_pl = pixel_lane & ~9u;
+    let quad_base_lane = lane & ~9u;
+    for (var b = 0u; b < 4u; b++) {
+      if ((refr_share_mask & (1u << b)) != 0u) {
+        let sib_pl = quad_base_pl | (((b >> 1u) << 3u) | (b & 1u));
+        let sib_rec = (quad_base_lane | (((b >> 1u) << 3u) | (b & 1u))) * GLASS_RECORD_VEC4S;
+        trace_records_out[sib_rec] = vec4u(wg_cb_th[sib_pl], GLASS_UNTRACED, wg_cb_refl_code[sib_pl], 0u);
+      }
+    }
+  } else if (partner_piggybacks) {
     let partner_rec = (lane ^ 1u) * GLASS_RECORD_VEC4S;
     trace_records_out[partner_rec] = vec4u(wg_cb_th[partner_lane], GLASS_UNTRACED, wg_cb_refl_code[partner_lane], 0u);
   }
@@ -3315,7 +3388,7 @@ fn main(
     if ((slot & 63u) == 0u) {
       atomicAdd(&refract_indirect[0], 1u);
     }
-    refract_jobs[slot] = lane | select(0u, 0x80000000u, partner_piggybacks);
+    refract_jobs[slot] = (lane & 0x00ffffffu) | (refr_share_mask << 24u) | select(0u, 0x80000000u, partner_piggybacks);
   }
 }
 `;
@@ -3328,7 +3401,7 @@ fn main(
  */
 export function solidGlassRefractTraceCompactWgsl(withWpo = false, partial = false): string {
   return /* wgsl */ `
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 5.0), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 4.0, true), partial)}
 ${GLASS_TRACE_RECORD_WGSL}
 ${GLASS_AUTHORED_LIGHT_SAMPLE_WGSL}
 ${glassSourceSuffixWgsl("trace_records_out")}
@@ -3484,7 +3557,7 @@ fn rc_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
     if (s_rz > 0.0 && s_rz <= 1.0) {
       let diff = ray_rz - s_rz;
       if (diff <= 0.0) {
-        if (!has_prev || prev_diff <= 0.0 || prev_ray_rz < s_rz - 1.0e-5 || (-diff) > max(s_rz * 0.25, 0.005)) {
+        if (!has_prev || prev_diff <= 0.0 || prev_ray_rz < s_rz - 1.0e-5 || (-diff) > max(s_rz * 0.55, 0.012)) {
           return vec2f(-1.0, 0.0);
         }
         var lo_t = prev_t;
@@ -3546,7 +3619,8 @@ fn main(
     return;
   }
   let packed_job = refract_jobs[idx];
-  let lane = packed_job & 0x7fffffffu;
+  let lane = packed_job & 0x00ffffffu;
+  let refr_share_mask = (packed_job >> 24u) & 15u;
   let partner_piggybacks = (packed_job & 0x80000000u) != 0u;
   let rec_base = lane * GLASS_RECORD_VEC4S;
   let dims = params.dims_flags.xy;
@@ -3657,8 +3731,69 @@ fn main(
           q_t_max = init_scr_tmax;
         }
       } else {
-        let scr_refr = rc_try_screen_refraction(ray_o, ray_d, dims);
-        let scr_code = bitcast<u32>(scr_refr.x);
+        var scr_code = 0u;
+        var scr_tmax = 1.0e30;
+        var scr_escaped = false;
+        // 1-tap parallel-slab direct screen resolution (0 marching steps, 0 CWBVH opaque/foliage Ray #2!):
+        // When a flat glass slab exits parallel to the camera view ray (dot > 0.9985), the opaque surface
+        // or sky directly behind p_exit projects to spx_s in opaque_depth.
+        if (slab_idx == 0u) {
+          let view_out = normalize(ray_o - params.camera_pos_exposure.xyz);
+          if (dot(ray_d, view_out) > 0.9985) {
+            let clip_s = params.view_proj * vec4f(ray_o, 1.0);
+            if (clip_s.w > 1.0e-4) {
+              let uv_s = vec2f(clip_s.x / clip_s.w * 0.5 + 0.5, 0.5 - clip_s.y / clip_s.w * 0.5);
+              let exit_rz = clip_s.z / clip_s.w;
+              if (all(uv_s >= vec2f(0.004)) && all(uv_s <= vec2f(0.996)) && exit_rz > 0.0 && exit_rz <= 1.0) {
+                let spx_s = clamp(vec2i(uv_s * vec2f(dims)), vec2i(1), vec2i(dims) - vec2i(2));
+                let z_c = textureLoad(opaque_depth, spx_s, 0);
+                if (z_c > 0.0 && z_c < exit_rz) {
+                  let p_bg = rc_reconstruct_world(vec2u(spx_s), dims, z_c);
+                  let d_bg = p_bg - ray_o;
+                  let t_bg = dot(d_bg, ray_d);
+                  if (t_bg > 0.002) {
+                    let perp = d_bg - ray_d * t_bg;
+                    let tol = max(t_bg * 0.015, 0.025);
+                    if (dot(perp, perp) <= tol * tol) {
+                      scr_code = 0x80000000u | ((u32(spx_s.y) & 0x3fffu) << 15u) | (u32(spx_s.x) & 0x7fffu);
+                      scr_tmax = max(t_bg, 0.005);
+                    }
+                  }
+                } else if (z_c <= 0.0 && (!allow_next_glass || (primary_flags & 1024u) == 0u)) {
+                  let z_l = textureLoad(opaque_depth, spx_s + vec2i(-1, 0), 0);
+                  let z_r = textureLoad(opaque_depth, spx_s + vec2i(1, 0), 0);
+                  let z_u = textureLoad(opaque_depth, spx_s + vec2i(0, -1), 0);
+                  let z_d = textureLoad(opaque_depth, spx_s + vec2i(0, 1), 0);
+                  if (z_l <= 0.0 && z_r <= 0.0 && z_u <= 0.0 && z_d <= 0.0) {
+                    scr_escaped = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (scr_escaped) {
+          final_code = GLASS_ESCAPED;
+          if (has_pending_refl) {
+            state_bits = (state_bits & ~((1u << 30u) | (3u << 22u))) | (2u << 22u);
+            continue;
+          }
+          if (has_pending_sun) {
+            state_bits = (state_bits & ~((1u << 31u) | (3u << 22u))) | (3u << 22u);
+            continue;
+          }
+          if (has_pending_punc0) {
+            primary_flags &= ~128u;
+            state_bits = (state_bits & ~(3u << 22u));
+            continue;
+          }
+          break;
+        }
+        if (scr_code < 0x80000000u) {
+          let scr_refr = rc_try_screen_refraction(ray_o, ray_d, dims);
+          scr_code = bitcast<u32>(scr_refr.x);
+          scr_tmax = scr_refr.y;
+        }
         if (scr_code >= 0x80000000u) {
           if (!allow_next_glass || (primary_flags & 1024u) == 0u) {
             final_code = scr_code;
@@ -3679,40 +3814,7 @@ fn main(
           }
           screen_candidate_code = scr_code;
           q_mask = 4u;
-          q_t_max = scr_refr.y;
-        } else if (slab_idx == 0u && d_internal <= 0.06 && (!allow_next_glass || (primary_flags & 1024u) == 0u)) {
-          let view_out = normalize(ray_o - params.camera_pos_exposure.xyz);
-          if (dot(ray_d, view_out) > 0.9992) {
-            let clip_s = params.view_proj * vec4f(ray_o, 1.0);
-            if (clip_s.w > 1.0e-4) {
-              let uv_s = vec2f(clip_s.x / clip_s.w * 0.5 + 0.5, 0.5 - clip_s.y / clip_s.w * 0.5);
-              if (all(uv_s >= vec2f(0.004)) && all(uv_s <= vec2f(0.996))) {
-                let spx_s = clamp(vec2i(uv_s * vec2f(dims)), vec2i(1), vec2i(dims) - vec2i(2));
-                let z_c = textureLoad(opaque_depth, spx_s, 0);
-                let z_l = textureLoad(opaque_depth, spx_s + vec2i(-1, 0), 0);
-                let z_r = textureLoad(opaque_depth, spx_s + vec2i(1, 0), 0);
-                let z_u = textureLoad(opaque_depth, spx_s + vec2i(0, -1), 0);
-                let z_d = textureLoad(opaque_depth, spx_s + vec2i(0, 1), 0);
-                if (z_c <= 0.0 && z_l <= 0.0 && z_r <= 0.0 && z_u <= 0.0 && z_d <= 0.0) {
-                  final_code = GLASS_ESCAPED;
-                  if (has_pending_refl) {
-                    state_bits = (state_bits & ~((1u << 30u) | (3u << 22u))) | (2u << 22u);
-                    continue;
-                  }
-                  if (has_pending_sun) {
-                    state_bits = (state_bits & ~((1u << 31u) | (3u << 22u))) | (3u << 22u);
-                    continue;
-                  }
-                  if (has_pending_punc0) {
-                    primary_flags &= ~128u;
-                    state_bits = (state_bits & ~(3u << 22u));
-                    continue;
-                  }
-                  break;
-                }
-              }
-            }
-          }
+          q_t_max = scr_tmax;
         }
       }
     }
@@ -4076,11 +4178,9 @@ fn main(
       }
       let th_next = th_before_exit * ((1.0 - f_out) * cur_tr);
       let exited_flat_base = exit_ng.y < -0.92 && dir_air.y < -0.05;
-      let allow_re_exit = !exited_flat_base && dot(dir_air, exit_ng) > 0.12;
       th_rgb9e5 = rc_pack_rgb9e5(th_next);
       ray_o = p_exit + exit_ng * select(0.0008, 0.0002, exited_flat_base);
       ray_d = dir_air;
-      d_internal = select(-1.0, 1.0, allow_re_exit);
       state_bits &= ~(1u << 28u);
       continue;
     }
@@ -4224,7 +4324,18 @@ fn main(
     for (var plane = 1u; plane < GLASS_RECORD_VEC4S; plane++) {
       trace_records_out[rec_base + plane] = vec4u(0u);
     }
-    if (partner_piggybacks) {
+    if (refr_share_mask != 0u) {
+      let quad_base_lane = lane & ~9u;
+      for (var b = 0u; b < 4u; b++) {
+        if ((refr_share_mask & (1u << b)) != 0u) {
+          let sib_rec = (quad_base_lane | (((b >> 1u) << 3u) | (b & 1u))) * GLASS_RECORD_VEC4S;
+          trace_records_out[sib_rec] = vec4u(0u, GLASS_UNRESOLVED, GLASS_UNRESOLVED, 0u);
+          for (var plane = 1u; plane < GLASS_RECORD_VEC4S; plane++) {
+            trace_records_out[sib_rec + plane] = vec4u(0u);
+          }
+        }
+      }
+    } else if (partner_piggybacks) {
       let partner_rec = (lane ^ 1u) * GLASS_RECORD_VEC4S;
       trace_records_out[partner_rec] = vec4u(0u, GLASS_UNRESOLVED, GLASS_UNRESOLVED, 0u);
       for (var plane = 1u; plane < GLASS_RECORD_VEC4S; plane++) {
@@ -4253,7 +4364,43 @@ fn main(
   if (dir_idx != 0xffffffffu) {
     trace_records_out[dir_idx] = dir_val;
   }
-  if (partner_piggybacks) {
+  if (refr_share_mask != 0u) {
+    let quad_base_lane = lane & ~9u;
+    let leader_lx = i32(pixel_lane & 7u);
+    let leader_ly = i32(pixel_lane >> 3u);
+    let is_scr_fc = (final_code & 0x80000000u) != 0u;
+    let fc_sx = i32(final_code & 0x7fffu);
+    let fc_sy = i32((final_code >> 15u) & 0x3fffu);
+    for (var b = 0u; b < 4u; b++) {
+      if ((refr_share_mask & (1u << b)) != 0u) {
+        let sib_lane = quad_base_lane | (((b >> 1u) << 3u) | (b & 1u));
+        let sib_rec = sib_lane * GLASS_RECORD_VEC4S;
+        let s_saved = trace_records_out[sib_rec];
+        let s_refl = select(refl_code, s_saved.z, (s_saved.z & 0x80000000u) != 0u);
+        var s_fc = final_code;
+        if (is_scr_fc) {
+          let sib_pl = sib_lane & 63u;
+          let dxy = vec2i(i32(sib_pl & 7u) - leader_lx, i32(sib_pl >> 3u) - leader_ly);
+          let spx_sh = clamp(vec2i(fc_sx, fc_sy) + dxy, vec2i(0), vec2i(dims) - vec2i(1));
+          let sz_sh = textureLoad(opaque_depth, spx_sh, 0);
+          let sib_px = tile8_xy * 8u + vec2u(sib_pl & 7u, sib_pl >> 3u);
+          let sib_gz = textureLoad(glass_depth, vec2i(sib_px), 0);
+          if (sz_sh > 0.0 && sz_sh < sib_gz) {
+            s_fc = 0x80000000u | ((u32(spx_sh.y) & 0x3fffu) << 15u) | (u32(spx_sh.x) & 0x7fffu);
+          }
+        }
+        trace_records_out[sib_rec] = vec4u(s_saved.x, s_fc, s_refl, out_r0.w);
+        trace_records_out[sib_rec + 1u] = out_r1;
+        trace_records_out[sib_rec + 2u] = out_r2;
+        trace_records_out[sib_rec + 3u] = transmission_hit;
+        trace_records_out[sib_rec + 4u] = reflection_hit;
+        let s_dir_idx = glass_delta_direction_index(sib_rec);
+        if (s_dir_idx != 0xffffffffu) {
+          trace_records_out[s_dir_idx] = dir_val;
+        }
+      }
+    }
+  } else if (partner_piggybacks) {
     let partner_rec = (lane ^ 1u) * GLASS_RECORD_VEC4S;
     let p_saved = trace_records_out[partner_rec];
     let p_refl = select(refl_code, p_saved.z, (p_saved.z & 0x80000000u) != 0u);
@@ -4866,42 +5013,7 @@ fn glass_eval_sun_vis(p_world: vec3f) -> vec3f {
 
 ${
   withCwbvh
-    ? `fn glass_eval_diffuse_lit_709(p_world: vec3f, n_surf: vec3f, n_geom: vec3f, albedo: vec3f, exact_sun: u32, exact_punc0: u32) -> vec3f {
-  var irrad = vec3f(0.0);
-  let has_shv = (params.dims_flags.z & 4u) != 0u && shared_shadow_volume_is_active(shared_shadow_params);
-  let shv_probe = select(vec3f(1.0), glass_eval_sun_vis(p_world + n_geom * 0.18), has_shv);
-  let sun_exact_ok = params.sun_dir_active.w > 0.5 && env_cube.sky_meta.x > 0.15 && exact_sun != 0u;
-  let sun_probe = select(shv_probe, select(vec3f(0.0), vec3f(1.0), exact_sun == 2u), sun_exact_ok);
-  if (params.sun_dir_active.w > 0.5) {
-    let sun_dir = normalize(params.sun_dir_active.xyz);
-    let ndotl = max(dot(n_surf, sun_dir), 0.0);
-    if (ndotl > 1.0e-4) {
-      irrad += params.sun_irr_sky_scale.rgb * sun_probe * ndotl;
-    }
-  }
-
-  let l_count = glass_source_count();let shadowSource=glass_first_shadow_punctual();
-  for(var li=0u;li<l_count;li++) {
-    let q=glass_authored_incident(glass_source_at(li),p_world,0xb1u);
-    // Existing medium/world lighting visibility product is center-based (R6),
-    // never described as same sampled-q visibility. It is applied to its real
-    // selected source identity, rather than an arbitrary truncated index 0.
-    let mode=exact_punc0&3u;var vis=vec3f(1.0);
-    if li==shadowSource&&mode==1u {vis=vec3f(0.0);}
-    if li==shadowSource&&mode==3u {vis=vec3f(f32((exact_punc0>>8u)&0xffu),f32((exact_punc0>>16u)&0xffu),f32((exact_punc0>>24u)&0xffu))*(0.85/255.0);}
-    irrad+=q.color*vis*max(dot(n_surf,q.direction),0.0);
-  }
-
-  let sharc_irr = glass_sharc_lookup_irradiance(p_world + n_geom * 0.03, n_surf);
-  if (sharc_irr.w > 0.5) {
-    irrad += sharc_irr.rgb;
-  } else {
-    irrad += glass_eval_cube_irradiance_709(n_surf);
-  }
-  return albedo * irrad * GLASS_INV_PI;
-}
-
-// R1.05: Returns raw pre-fog HDR radiance (vec4f(rad, 1.0)) so all off-axis media segments route
+    ? `// R1.05: Returns raw pre-fog HDR radiance (vec4f(rad, 1.0)) so all off-axis media segments route
 // through the single shared glass_apply_media_segment site in main() with exact segment ordering.
 fn glass_try_project_prefog(p_world: vec3f, rough: f32, dims: vec2u) -> vec4f {
   let clip = params.view_proj * vec4f(p_world, 1.0);
@@ -4995,7 +5107,51 @@ fn glass_shade_world_hit(p_hit: vec3f, view_to_eye: vec3f, mat_slot: u32, nrms: 
   let n_g = select(nrms.worldGeomNormal, -nrms.worldGeomNormal, dot(nrms.worldGeomNormal, view_to_eye) < 0.0);
   let diff_albedo = albedo * (1.0 - metallic);
   let spec_f0 = mix(f0, albedo, metallic);
-  var rad_709 = emissive + glass_eval_diffuse_lit_709(p_hit, n_s, n_g, diff_albedo, exact_sun, exact_punc0);
+  let has_diff = max(diff_albedo.r, max(diff_albedo.g, diff_albedo.b)) > 1.0e-4;
+  var irrad = vec3f(0.0);
+  var sun_vis = vec3f(1.0);
+  var sun_spec = vec3f(0.0);
+  if (params.sun_dir_active.w > 0.5) {
+    let sun_dir = normalize(params.sun_dir_active.xyz);
+    let ndotl = max(dot(n_s, sun_dir), 0.0);
+    let need_sun_diff = has_diff && ndotl > 1.0e-4;
+    let need_sun_spec = rough < 0.65 && ndotl > 1.0e-4;
+    if (need_sun_diff || need_sun_spec) {
+      let sun_exact_ok = env_cube.sky_meta.x > 0.15 && exact_sun != 0u;
+      if (sun_exact_ok) {
+        sun_vis = select(vec3f(0.0), vec3f(1.0), exact_sun == 2u);
+      } else {
+        sun_vis = glass_eval_sun_vis(p_hit + n_g * 0.18);
+      }
+      if (need_sun_diff) {
+        irrad += params.sun_irr_sky_scale.rgb * sun_vis * ndotl;
+      }
+      if (need_sun_spec) {
+        sun_spec = params.sun_irr_sky_scale.rgb * sun_vis * glass_ggx_spec(n_s, view_to_eye, sun_dir, rough, spec_f0);
+      }
+    }
+  }
+  if (has_diff) {
+    let l_count = glass_source_count();
+    let shadowSource = glass_first_shadow_punctual();
+    for (var li = 0u; li < l_count; li++) {
+      let q = glass_authored_incident(glass_source_at(li), p_hit, 0xb1u);
+      let mode = exact_punc0 & 3u;
+      var vis = vec3f(1.0);
+      if (li == shadowSource && mode == 1u) { vis = vec3f(0.0); }
+      if (li == shadowSource && mode == 3u) {
+        vis = vec3f(f32((exact_punc0 >> 8u) & 0xffu), f32((exact_punc0 >> 16u) & 0xffu), f32((exact_punc0 >> 24u) & 0xffu)) * (0.85 / 255.0);
+      }
+      irrad += q.color * vis * max(dot(n_s, q.direction), 0.0);
+    }
+    let sharc_irr = glass_sharc_lookup_irradiance(p_hit + n_g * 0.03, n_s);
+    if (sharc_irr.w > 0.5) {
+      irrad += sharc_irr.rgb;
+    } else {
+      irrad += glass_eval_cube_irradiance_709(n_s);
+    }
+  }
+  var rad_709 = emissive + diff_albedo * irrad * GLASS_INV_PI + sun_spec;
   // Indirect metallic/dielectric Fresnel specular IBL so refracted bronze pedestals & metallic collars
   // viewed through solid crystal spheres never collapse to black when off-screen!
   let ndv_w = clamp(dot(n_s, view_to_eye), 0.001, 1.0);
@@ -5004,12 +5160,6 @@ fn glass_shade_world_hit(p_hit: vec3f, view_to_eye: vec3f, mat_slot: u32, nrms: 
   let f_env_w = spec_f0 + (vec3f(1.0) - spec_f0) * ((1.0 - rough) * (1.0 - rough) * om_w2 * om_w2 * om_w);
   let r_w = reflect(-view_to_eye, n_s);
   rad_709 += f_env_w * glass_eval_cube_radiance_709(r_w);
-  if (params.sun_dir_active.w > 0.5 && rough < 0.65) {
-    let sun_dir = normalize(params.sun_dir_active.xyz);
-    let sun_exact_ok = env_cube.sky_meta.x > 0.15 && exact_sun != 0u;
-    let sun_vis = select(glass_eval_sun_vis(p_hit + n_g * 0.18), select(vec3f(0.0), vec3f(1.0), exact_sun == 2u), sun_exact_ok);
-    rad_709 += params.sun_irr_sky_scale.rgb * sun_vis * glass_ggx_spec(n_s, view_to_eye, sun_dir, rough, spec_f0);
-  }
   return eengine_linear_rec709_to_rec2020_fp16_safe(max(rad_709, vec3f(0.0))) * params.camera_pos_exposure.w;
 }`
     : ""
@@ -5262,7 +5412,6 @@ fn main(
     var final_hit_t = -1.0;
     var final_geom_n = vec3f(0.0, 1.0, 0.0);
     var record: GlassPostHit;
-    var wnrms_refr: GlassHitNormals;
     var refr_need_world = false;
     var p_hit_0_saved = vec3f(0.0);
     var hit_exact_sun_saved = 0u;
@@ -5327,9 +5476,6 @@ fn main(
         p_hit_0_saved = p_hit_0;
         vm_refract_pos = p_hit_0;
         vm_refract_valid = true;
-        let wnrms = glass_decode_tri_normals(record);
-        wnrms_refr = wnrms;
-        final_geom_n = wnrms.worldGeomNormal;
         trans_has_seg = true;
         trans_p0 = p_exit_px;
         trans_p1 = p_hit_0;
@@ -5346,8 +5492,8 @@ fn main(
       }
     }
 
-    // R1.05: Single shared glass_shade_world_hit call site across reflection (bit 0) and refraction (bit 1),
-    // kept inside the CWBVH branch so post_r/record/wnrms_refr do not become live-out diamond PHIs.
+    // R1.05: Single shared glass_shade_world_hit & glass_decode_tri_normals call site across reflection (bit 0)
+    // and refraction (bit 1), deferring V5 cluster vertex/normal decode until screen reproject actually misses!
     var wmask = select(0u, 1u, refl_need_world) | select(0u, 2u, refr_need_world);
     while (wmask != 0u) {
       let wp = countTrailingZeros(wmask);
@@ -5355,9 +5501,13 @@ fn main(
       let wp_hit = select(p_hit_0_saved, p_rw_saved, wp == 0u);
       let wp_view = select(-ray_d_rec, -refl_dir, wp == 0u);
       let wp_mat = select(shi_inst_mat_slot(record.ord), shi_inst_mat_slot(post_r.ord), wp == 0u);
-      var wp_nrms = wnrms_refr;
+      var wp_rec = record;
       if (wp == 0u) {
-        wp_nrms = glass_decode_tri_normals(post_r);
+        wp_rec = post_r;
+      }
+      let wp_nrms = glass_decode_tri_normals(wp_rec);
+      if (wp != 0u) {
+        final_geom_n = wp_nrms.worldGeomNormal;
       }
       let wp_sun = select(hit_exact_sun_saved, 0u, wp == 0u);
       let wp_punc = select(hit_exact_punc0_saved, 0u, wp == 0u);
@@ -5383,6 +5533,9 @@ fn main(
         sphere_light_709+=glass_source_ray_le(glass_source_at(li_t),p_exit_px,d_air_px,t_wall_l,escaped_source,refr_source_slot,refr_source_tri);
       }
       if (has_disp_px && raw_slab > 1.0e-5 && disp0 > 1.0e-4 && ior > 1.001) {
+        if (final_code == GLASS_WORLD && !refr_need_world) {
+          final_geom_n = glass_decode_tri_normals(record).worldGeomNormal;
+        }
         vm_has_disp = true;
         has_disp_eval = true;
         let delta_n = (ior - 1.0) * (disp0 * 0.05);
@@ -5475,9 +5628,6 @@ fn main(
   var direct_spec_rad = vec3f(0.0);
   var direct_diff_irr_709 = vec3f(0.0);
   let entry_exact_sun = select(0u, exact_sun_mode, transmission < 0.995);
-  let need_shv_sun = params.sun_dir_active.w > 0.5 && entry_exact_sun == 0u;
-  let shv_sun_vis = select(vec3f(1.0), glass_eval_sun_vis(p_entry + ng1 * 0.12), need_shv_sun);
-  let entry_sun_vis = select(shv_sun_vis, select(vec3f(0.0), vec3f(1.0), entry_exact_sun == 2u), entry_exact_sun != 0u);
   if (delta_glass && delta_refl_escape && dot(ng1,refl_dir)>=0.0 && params.sun_dir_active.w > 0.5) {
     // Physical solar angular support: direct irradiance is integral of uniform disk Le*cos(theta).
     let solar_radius=0.00465;
@@ -5490,6 +5640,10 @@ fn main(
     let sun_dir = normalize(params.sun_dir_active.xyz);
     let ndl_s = max(dot(n1, sun_dir), 0.0);
     if (ndl_s > 1.0e-5) {
+      var entry_sun_vis = select(vec3f(0.0), vec3f(1.0), entry_exact_sun == 2u);
+      if (entry_exact_sun == 0u) {
+        entry_sun_vis = glass_eval_sun_vis(p_entry + ng1 * 0.12);
+      }
       let sun_e = params.sun_irr_sky_scale.rgb * entry_sun_vis;
       direct_diff_irr_709 += sun_e * ndl_s;
       let spec_sun = glass_ggx_spec(n1, v_dir, sun_dir, rough, vec3f(1.0));
@@ -5664,6 +5818,15 @@ fn main(
       // opt_reactive <= 0.62 so rims stay ghost-free without losing silhouette AA.
       out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), clamp(0.48 + 0.14 * w_f, 0.0, 0.62) * motion_gate);
     } else if (vm_refract_valid) {
+      if (probe_parallax_px < 0.01 && s_valid) {
+        if (w_f < 0.55) {
+          let base_dom = clamp((1.0 - w_f - 0.25) / 0.55, 0.0, 1.0);
+          out_vm = vec4f(v_surf_uv, base_dom, 0.0);
+        } else {
+          let w_dom = clamp((w_f - 0.35) / 0.55, 0.0, 1.0);
+          out_vm = vec4f(v_surf_uv, w_dom, 0.0);
+        }
+      } else {
       let refr_vec = vm_refract_pos - p_entry;
       let refr_dist = clamp(length(refr_vec), 0.05, 80.0);
       let bend_cos = dot(refr_vec / max(length(refr_vec), 1.0e-5), -v_dir);
@@ -5707,6 +5870,7 @@ fn main(
         out_vm = vec4f(mv_out, w_dom, clamp(max((1.0 - w_f) * 0.42 * motion_gate, bend_react), 0.0, 0.65));
       } else {
         out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), 0.55 * motion_gate);
+      }
       }
     } else {
       out_vm = vec4f(v_surf_uv, select(0.0, motion_gate, s_valid), 0.45 * motion_gate);

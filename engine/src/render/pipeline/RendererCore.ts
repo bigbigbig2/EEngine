@@ -7169,12 +7169,12 @@ export class Renderer {
               }
               if (
                 !has3dRefractiveOverlap &&
-                a.x0 <= b.x1 + 0.02 &&
-                a.x1 >= b.x0 - 0.02 &&
-                a.y0 <= b.y1 + 0.02 &&
-                a.y1 >= b.y0 - 0.02 &&
-                a.z0 <= b.z1 + 0.02 &&
-                a.z1 >= b.z0 - 0.02
+                a.x0 < b.x1 - 0.002 &&
+                a.x1 > b.x0 + 0.002 &&
+                a.y0 < b.y1 - 0.002 &&
+                a.y1 > b.y0 + 0.002 &&
+                a.z0 < b.z1 - 0.002 &&
+                a.z1 > b.z0 + 0.002
               ) {
                 has3dRefractiveOverlap = true;
               }
