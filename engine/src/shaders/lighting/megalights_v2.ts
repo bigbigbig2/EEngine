@@ -1676,10 +1676,125 @@ fn ml_eval_rect_analytic_fast_src(
 `;
 }
 
+const ML_HALF_VSM_UPSAMPLE_WGSL = /* wgsl */ `
+fn ml_sample_half_vsm_vis(pixel: vec2u, dims: vec2u, rz: f32, det_gn: vec3f, local_shadow_cnt: u32) -> vec3u {
+  let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
+  let hnp = half_dims.x * half_dims.y;
+  let v_words = (min(local_shadow_cnt, 12u) + 3u) >> 2u;
+  let hmax = vec2i(half_dims) - vec2i(1);
+  let hp_f = (vec2f(pixel) - vec2f(0.5)) * 0.5;
+  let h0 = vec2i(floor(hp_f));
+  let hf = clamp(hp_f - vec2f(h0), vec2f(0.0), vec2f(1.0));
+  let inv_rz = 1.0 / max(rz, 1.0e-5);
+
+  var ws = vec4f(0.0);
+  var idxs = vec4u(0u);
+  var compat_cnt = 0u;
+  var best_idx = 0u;
+  var best_err = 1.0e30;
+  for (var c = 0u; c < 4u; c++) {
+    let dx = i32(c & 1u);
+    let dy = i32(c >> 1u);
+    let hc = clamp(h0 + vec2i(dx, dy), vec2i(0), hmax);
+    let hi = u32(hc.y) * half_dims.x + u32(hc.x);
+    idxs[c] = hi;
+    let mword = det_vsm_vis[3u * hnp + hi];
+    if (mword == 0u) {
+      continue;
+    }
+    let rz_c = unpack2x16float(mword & 0xffffu).x;
+    let gn_c = deferred_unpack_oct8(mword >> 16u);
+    let rel_z = abs(rz_c - rz) * inv_rz;
+    let nd = dot(gn_c, det_gn);
+    let err = rel_z * 25.0 + (1.0 - max(nd, -1.0));
+    if (err < best_err) {
+      best_err = err;
+      best_idx = hi;
+    }
+    if (rel_z < 0.035 && nd > 0.85) {
+      let bw = select(1.0 - hf.x, hf.x, dx == 1) * select(1.0 - hf.y, hf.y, dy == 1);
+      ws[c] = max(bw, 0.01) * (1.0 - rel_z * 20.0);
+      compat_cnt += 1u;
+    }
+  }
+  if (compat_cnt == 0u) {
+    if (best_err >= 1.0e29) {
+      return vec3u(0xffffffffu);
+    }
+    let v0 = det_vsm_vis[best_idx];
+    let v1 = select(0xffffffffu, det_vsm_vis[hnp + best_idx], v_words > 1u);
+    let v2 = select(0xffffffffu, det_vsm_vis[2u * hnp + best_idx], v_words > 2u);
+    return vec3u(v0, v1, v2);
+  }
+  let w_sum = ws.x + ws.y + ws.z + ws.w;
+  var c0 = array<u32, 4>(0u, 0u, 0u, 0u);
+  var c1 = array<u32, 4>(0u, 0u, 0u, 0u);
+  var c2 = array<u32, 4>(0u, 0u, 0u, 0u);
+  var first_v0 = 0u;
+  var first_v1 = 0u;
+  var first_v2 = 0u;
+  var all_same = true;
+  var has_first = false;
+  for (var c = 0u; c < 4u; c++) {
+    if (ws[c] > 0.0) {
+      let hi = idxs[c];
+      let v0 = det_vsm_vis[hi];
+      let v1 = select(0u, det_vsm_vis[hnp + hi], v_words > 1u);
+      let v2 = select(0u, det_vsm_vis[2u * hnp + hi], v_words > 2u);
+      c0[c] = v0;
+      c1[c] = v1;
+      c2[c] = v2;
+      if (!has_first) {
+        first_v0 = v0;
+        first_v1 = v1;
+        first_v2 = v2;
+        has_first = true;
+      } else if (v0 != first_v0 || v1 != first_v1 || v2 != first_v2) {
+        all_same = false;
+      }
+    }
+  }
+  if (all_same || compat_cnt == 1u) {
+    return vec3u(first_v0, first_v1, first_v2);
+  }
+  let inv_w = 1.0 / max(w_sum, 1.0e-6);
+  var out0 = 0u;
+  var out1 = 0u;
+  var out2 = 0u;
+  let cnt = min(local_shadow_cnt, 12u);
+  for (var s = 0u; s < cnt; s++) {
+    let shift = (s & 3u) * 8u;
+    var acc = 0.0;
+    var is_stoch = false;
+    for (var c = 0u; c < 4u; c++) {
+      if (ws[c] > 0.0) {
+        let wval = select(select(c2[c], c1[c], s < 8u), c0[c], s < 4u);
+        let b = (wval >> shift) & 255u;
+        if (b == 255u) {
+          is_stoch = true;
+          break;
+        }
+        acc += f32(b) * ws[c];
+      }
+    }
+    let packed = select(u32(clamp(round(acc * inv_w), 0.0, 254.0)), 255u, is_stoch);
+    if (s < 4u) {
+      out0 |= packed << shift;
+    } else if (s < 8u) {
+      out1 |= packed << shift;
+    } else {
+      out2 |= packed << shift;
+    }
+  }
+  return vec3u(out0, out1, out2);
+}
+`;
+
 /**
- * Kernel 1A-VSM (`MegaLights/DetVsmVis`, full-res WG 8x8, ~36 VGPRs, ZERO BRDF/LTC/Closure VGPRs):
- * Evaluates Local VSM shadows for up to 12 shadowed local lights per pixel and packs 8-bit visibility
- * (`0..254` = exact deterministic visibility, `255` = stochastic/pending CWBVH-8 fallback) into 2..3 u32/px.
+ * Kernel 1A-VSM (`MegaLights/DetVsmVis`, half-res WG 8x8, ~36 VGPRs, ZERO BRDF/LTC/Closure VGPRs):
+ * Evaluates Local VSM shadows at half-resolution (`ceil(W/2) x ceil(H/2)` = 4x fewer VSM queries) for up to
+ * 12 shadowed local lights and packs 8-bit visibility (`0..254` deterministic, `255` stochastic CWBVH-8 fallback)
+ * plus a packed `(f16_rz | oct8_gn)` bilateral guide word into 4 coalesced SoA planes.
  * Eliminates the Turing register-spill cliff caused by fusing 1,065 lines of LocalVSM + RiskTree into BRDF/LTC.
  */
 export function megaLightsV2DetVsmVisWgsl(hasShadowedRect = true): string {
@@ -1722,34 +1837,54 @@ ${mlLightHelpersWgsl(true, false)}
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let dims = settings.dimensions.xy;
-  let pixel = id.xy;
-  if (any(pixel >= dims)) {
+  let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
+  let hp = id.xy;
+  if (any(hp >= half_dims)) {
     return;
   }
+  let hnp = half_dims.x * half_dims.y;
+  let hi = hp.y * half_dims.x + hp.x;
   let local_shadow_cnt = min(lighting_ranges.local_shadow_meta.y, 12u);
-  if (local_shadow_cnt == 0u) {
-    return;
-  }
   let lighting_mode = shading_view.lighting_mode;
-  if (lighting_mode != 0u && lighting_mode != 4u) {
+  if (local_shadow_cnt == 0u || (lighting_mode != 0u && lighting_mode != 4u)) {
+    det_vsm_vis[3u * hnp + hi] = 0u;
     return;
   }
-  let rz = textureLoad(scene_depth, vec2i(pixel), 0);
-  if (!(rz > 0.0 && rz <= 1.0)) {
+  let base_px = hp * 2u;
+  var pixel = base_px;
+  var rz = 0.0;
+  var rt2_px = vec2u(0u);
+  var found_px = false;
+  for (var k = 0u; k < 4u; k++) {
+    let cand = base_px + vec2u(k & 1u, k >> 1u);
+    if (cand.x >= dims.x || cand.y >= dims.y) {
+      continue;
+    }
+    let zc = textureLoad(scene_depth, vec2i(cand), 0);
+    if (zc > 0.0 && zc <= 1.0) {
+      let r2c = textureLoad(deferred_rt2, vec2i(cand), 0).xy;
+      if (deferred_is_valid_pixel(r2c.y, shading_view.frame_index)) {
+        pixel = cand;
+        rz = zc;
+        rt2_px = r2c;
+        found_px = true;
+        break;
+      }
+    }
+  }
+  if (!found_px) {
+    det_vsm_vis[3u * hnp + hi] = 0u;
     return;
   }
-  let rt2_px = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
   let rt2_y = rt2_px.y;
-  if (!deferred_is_valid_pixel(rt2_y, shading_view.frame_index)) {
-    return;
-  }
   let receives_shadow = (rt2_y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
   if (!receives_shadow) {
+    det_vsm_vis[3u * hnp + hi] = 0u;
     return;
   }
 
-  let np = dims.x * dims.y;
-  let pi = pixel.y * dims.x + pixel.x;
+  let rz16 = max(pack2x16float(vec2f(rz, 0.0)) & 0xffffu, 1u);
+  let meta_word = rz16 | (((rt2_y >> 8u) & 0xffffu) << 16u);
   let words_needed = (local_shadow_cnt + 3u) >> 2u;
   let all_stoch = (ml_params.flags_frame.y & ML_FLAG_ALL_STOCHASTIC) != 0u;
   let abi_ok =
@@ -1758,9 +1893,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     (local_data.frame == local_parameters.context.y);
   let mode = local_data.mode;
   if (all_stoch || !abi_ok || mode == 0u) {
-    det_vsm_vis[pi] = 0xffffffffu;
-    if (words_needed > 1u) { det_vsm_vis[np + pi] = 0xffffffffu; }
-    if (words_needed > 2u) { det_vsm_vis[2u * np + pi] = 0xffffffffu; }
+    det_vsm_vis[hi] = 0xffffffffu;
+    if (words_needed > 1u) { det_vsm_vis[hnp + hi] = 0xffffffffu; }
+    if (words_needed > 2u) { det_vsm_vis[2u * hnp + hi] = 0xffffffffu; }
+    det_vsm_vis[3u * hnp + hi] = meta_word;
     return;
   }
 
@@ -1875,9 +2011,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       vis2 |= vb << ((shid - 8u) * 8u);
     }
   }
-  det_vsm_vis[pi] = vis0;
-  if (words_needed > 1u) { det_vsm_vis[np + pi] = vis1; }
-  if (words_needed > 2u) { det_vsm_vis[2u * np + pi] = vis2; }
+  det_vsm_vis[hi] = vis0;
+  if (words_needed > 1u) { det_vsm_vis[hnp + hi] = vis1; }
+  if (words_needed > 2u) { det_vsm_vis[2u * hnp + hi] = vis2; }
+  det_vsm_vis[3u * hnp + hi] = meta_word;
 }
 `;
 }
@@ -1929,7 +2066,7 @@ ${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
 @group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> ml_det_out: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> det_ext_jobs: array<atomic<u32>>;
-${localShadows ? "@group(0) @binding(11) var<storage, read> det_vsm_vis: array<u32>;" : ""}
+${localShadows ? `@group(0) @binding(11) var<storage, read> det_vsm_vis: array<u32>;\n${ML_HALF_VSM_UPSAMPLE_WGSL}` : ""}
 var<private> ml_det_partition: u32;
 var<workgroup> wg_det_scale: array<u32, 64>;
 var<workgroup> wg_det_part: array<u32, 64>;
@@ -2085,10 +2222,11 @@ fn main(
       var vis1 = 0xffffffffu;
       var vis2 = 0xffffffffu;
       if (!all_stoch && abi_ok && mode != 0u && receives_shadow && local_shadow_cnt > 0u) {
-        let v_words = (min(local_shadow_cnt, 12u) + 3u) >> 2u;
-        vis0 = det_vsm_vis[out_idx];
-        if (v_words > 1u) { vis1 = det_vsm_vis[np + out_idx]; }
-        if (v_words > 2u) { vis2 = det_vsm_vis[2u * np + out_idx]; }
+        let det_gn_f = deferred_unpack_oct8((rt2_y >> 8u) & 0xffffu);
+        let vis_v = ml_sample_half_vsm_vis(pixel, dims, rz, det_gn_f, local_shadow_cnt);
+        vis0 = vis_v.x;
+        vis1 = vis_v.y;
+        vis2 = vis_v.z;
       }`
           : ""
       }
@@ -2359,7 +2497,7 @@ ${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
 @group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> ml_det_out: array<atomic<u32>>;
 ${extTileDispatch ? "@group(0) @binding(8) var<storage, read> det_ext_jobs: array<u32>;" : ""}
-${precomputedVsm && localShadows ? "@group(0) @binding(11) var<storage, read> det_vsm_vis: array<u32>;" : ""}
+${precomputedVsm && localShadows ? `@group(0) @binding(11) var<storage, read> det_vsm_vis: array<u32>;\n${ML_HALF_VSM_UPSAMPLE_WGSL}` : ""}
 var<private> ml_det_partition:u32;
 fn ml_write_det(pi:u32,np:u32,d:vec2u,s:vec2u,demand:bool){
   // Sparse direct packets are cleared once before this dispatch, not by
@@ -2534,10 +2672,11 @@ fn main(
     ${
       precomputedVsm && localShadows
         ? `if (!all_stoch && abi_ok && mode != 0u && receives_shadow && local_shadow_cnt > 0u) {
-      let v_words = (min(local_shadow_cnt, 12u) + 3u) >> 2u;
-      vis0 = det_vsm_vis[out_idx];
-      if (v_words > 1u) { vis1 = det_vsm_vis[np + out_idx]; }
-      if (v_words > 2u) { vis2 = det_vsm_vis[2u * np + out_idx]; }
+      let det_gn_e = deferred_unpack_oct8((rt2_y >> 8u) & 0xffffu);
+      let vis_v = ml_sample_half_vsm_vis(pixel, dims, rz, det_gn_e, local_shadow_cnt);
+      vis0 = vis_v.x;
+      vis1 = vis_v.y;
+      vis2 = vis_v.z;
     }`
         : ""
     }

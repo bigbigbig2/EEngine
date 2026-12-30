@@ -2553,8 +2553,10 @@ export class OpaqueDeferredLightingPass {
     const detExtJobsBytes = hasDetWork
       ? Math.max(16, 16 + Math.ceil(width / 8) * Math.ceil(height / 8) * 12)
       : 16;
+    const detVsmHalfW = Math.max(1, (width + 1) >> 1);
+    const detVsmHalfH = Math.max(1, (height + 1) >> 1);
     const detVsmVisBytes = hasDetWork && hasLocalVsm
-      ? Math.max(16, width * height * 12)
+      ? Math.max(16, detVsmHalfW * detVsmHalfH * 16)
       : 16;
     if (
       this.megaV2HistA === null ||
@@ -4066,7 +4068,9 @@ export class OpaqueDeferredLightingPass {
               prepPass.setPipeline(compiledDetVsmVis.pipeline!);
               prepPass.setBindGroup(0, vsmVisG0);
               prepPass.setBindGroup(1, vsmVisG1);
-              prepPass.dispatchWorkgroups(groupsX, groupsY);
+              const vsmGroupsX = Math.max(1, Math.ceil(((frame.width + 1) >> 1) / 8));
+              const vsmGroupsY = Math.max(1, Math.ceil(((frame.height + 1) >> 1) / 8));
+              prepPass.dispatchWorkgroups(vsmGroupsX, vsmGroupsY);
             }
             const detBaseEntries: GPUBindGroupEntry[] = [
               { binding: 0, resource: { buffer: frame.settings } },

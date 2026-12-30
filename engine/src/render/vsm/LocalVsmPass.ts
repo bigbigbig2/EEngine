@@ -600,9 +600,7 @@ export class LocalVsmPass {
     const canKeepDemand =
       cameraUnchanged &&
       !needInitSnapshots &&
-      !checkCasterDamage &&
       !forceGlobalSceneInvalidate &&
-      !windEnabled &&
       movedLightCount === 0 &&
       !plan.anyTransformChanged &&
       plan.lightCount > 0;

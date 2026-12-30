@@ -1062,7 +1062,7 @@ export class RefractiveCausticsPass {
 
     const baseGridDim =
       input.gridDim ??
-      (casters.length <= 2 ? REFRACTIVE_CAUSTICS_GRID_DIM : casters.length <= 4 ? 96 : 64);
+      (casters.length <= 2 ? 96 : casters.length <= 4 ? 64 : 48);
     const gridDim = Math.max(16, baseGridDim >>> 0);
     const emitters: RefractiveCausticEmitterGpuJob[] = [];
 
@@ -1527,7 +1527,7 @@ export class RefractiveCausticsPass {
             activeTilesView,
             gridDim: finalGridDim,
             emitterCount: batch.length,
-            waves: GI_MAX_MASK_CONTINUATION_STEPS,
+            waves: Math.min(GI_MAX_MASK_CONTINUATION_STEPS, 4),
             shadow: { smoothNormals: true },
             feedback,
             beginPass: (label) => beginNativeComputePass(input.command.gpu_encoder, 384, { label })

@@ -1111,7 +1111,7 @@ fn sssr_march(origin: vec3f, direction: vec3f, alpha: f32) -> SssrHit {
   position = origin + distance * direction;
   let is_rough = alpha >= 0.04;
   var mip = select(0, 1, is_rough && frame.dimensions.z >= 1u);
-  let max_steps = select(frame.capacity.z, min(frame.capacity.z, 28u), is_rough);
+  let max_steps = select(frame.capacity.z, min(frame.capacity.z, 36u), is_rough);
   for (var iteration = 0u; iteration < max_steps; iteration++) {
     if (!sssr_finite3(position) || !sssr_inside(position.xy) || position.z < 0.0 || position.z > 1.0) {
       return SssrHit(position, 0u, select(0u, 1u, sssr_finite3(position)));
@@ -1181,7 +1181,7 @@ fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 
   // at 0.67x never accept false distant behind-surface / sky hits; hand marginal misses cleanly to CWBVH-8.
   let eff_thickness = select(
     max(frame.settings.y, abs(ray_hit.z) * 0.025),
-    clamp(abs(ray_hit.z) * 0.012, 0.025, 0.12),
+    clamp(abs(ray_hit.z) * 0.022, 0.04, 0.22),
     has_cwbvh8
   );
   let confidence = 1.0 - smoothstep(0.0, eff_thickness, error_distance);
@@ -1357,12 +1357,12 @@ fn main(
 
     if (!shaded_inline) {
       // Lumen Reflections 3-tier roughness routing:
-      // - Tier 1 (r < 0.22, alpha < 0.0484): 100% off-screen Core8 CWBVH-8 + SHaRC world trace.
-      // - Tier 2 (0.22 <= r < 0.38, 0.0484 <= alpha < 0.1444): 50% rotating checkerboard Core8 world trace
-      //   blended spatiotemporally with SRC-GI directional octFiltered cone.
-      // - Tier 3 (r >= 0.38, alpha >= 0.1444): 0 world reflection rays (evaluated directly from SRC-GI octFiltered).
-      let checker_skip = chosen_alpha >= 0.0484 && (((trace_xy.x ^ trace_xy.y ^ frame.state.x) & 1u) != 0u);
-      let delegate_to_gi_oct = ${hasSharc ? "true" : "false"} && !is_secondary && (chosen_alpha >= 0.1444 || checker_skip);
+      // - Tier 1 (r < 0.14, alpha < 0.0196): 100% off-screen Core8 CWBVH-8 + SHaRC world trace.
+      // - Tier 2 (0.14 <= r < 0.30, 0.0196 <= alpha < 0.09): 50% rotating checkerboard Core8 world trace
+      //   converged via temporal accumulation + A-Trous spatial polish.
+      // - Tier 3 (r >= 0.30, alpha >= 0.09): 0 world reflection rays (evaluated directly from SRC-GI octFiltered).
+      let checker_skip = chosen_alpha >= 0.0196 && (((trace_xy.x ^ trace_xy.y ^ frame.state.x) & 1u) != 0u);
+      let delegate_to_gi_oct = ${hasSharc ? "true" : "false"} && !is_secondary && (chosen_alpha >= 0.09 || checker_skip);
       if (delegate_to_gi_oct) {
         rad709 = vec3f(0.0);
         out_conf = 0.0;

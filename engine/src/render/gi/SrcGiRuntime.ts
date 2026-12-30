@@ -900,8 +900,17 @@ export class SrcGiRuntime {
     computePass.setBindGroup(0, placeG0);
     computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, 1);
 
+    let cameraMoved = !res.hasHistory;
+    if (!cameraMoved) {
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(res.prevViewProj[i]! - input.viewProjectionMatrix[i]!) > 5e-4) {
+          cameraMoved = true;
+          break;
+        }
+      }
+    }
     const fullCascadeWarmup = resetHist || input.lightingResponse !== 0 || input.frameIndex < 4;
-    const cascadeDirGroups = fullCascadeWarmup ? 64 : 8;
+    const cascadeDirGroups = fullCascadeWarmup ? 64 : cameraMoved || input.frameIndex < 12 ? 8 : 4;
     const c3GroupsX = Math.ceil(res.dims.c3W / 8);
     const c3GroupsY = Math.ceil(res.dims.c3H / 8);
     const c2GroupsX = Math.ceil(res.dims.c2W / 8);

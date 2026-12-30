@@ -1386,7 +1386,34 @@ fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
       if (abs(diff) <= max(s_rz * 0.016, 3.0e-5)) {
         return spx;
       }
-      if (has_prev && prev_diff > 0.0 && diff <= 0.0 && (-diff) <= max(s_rz * 0.30, 0.006)) {
+      if (has_prev && prev_diff > 0.0 && diff <= 0.0 && (-diff) <= max(s_rz * 0.35, 0.008)) {
+        var lo_t = prev_t;
+        var hi_t = cur_t;
+        var best_spx = vec2i(-1, -1);
+        for (var bi = 0u; bi < 2u; bi++) {
+          let mid_t = 0.5 * (lo_t + hi_t);
+          let clip_m = clip_start + clip_dir * mid_t;
+          if (clip_m.w <= 1.0e-4) { break; }
+          let ndc_m = clip_m.xy / clip_m.w;
+          let uv_m = vec2f(ndc_m.x * 0.5 + 0.5, 0.5 - ndc_m.y * 0.5);
+          let rz_m = clip_m.z / clip_m.w;
+          if (any(uv_m < vec2f(0.003)) || any(uv_m > vec2f(0.997))) { break; }
+          let spx_m = clamp(vec2i(uv_m * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
+          let srz_m = textureLoad(opaque_depth, spx_m, 0);
+          if (srz_m > 0.0) {
+            if (abs(rz_m - srz_m) <= max(srz_m * 0.032, 6.0e-5)) {
+              best_spx = spx_m;
+            }
+            if (rz_m > srz_m) {
+              lo_t = mid_t;
+            } else {
+              hi_t = mid_t;
+            }
+          }
+        }
+        if (best_spx.x >= 0) {
+          return best_spx;
+        }
         let alpha = clamp(prev_diff / max(prev_diff - diff, 1.0e-6), 0.0, 1.0);
         let t_hit = mix(prev_t, cur_t, alpha);
         let clip_h = clip_start + clip_dir * t_hit;
@@ -1397,7 +1424,7 @@ fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
           if (all(uv_h >= vec2f(0.003)) && all(uv_h <= vec2f(0.997))) {
             let spx_h = clamp(vec2i(uv_h * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
             let srz_h = textureLoad(opaque_depth, spx_h, 0);
-            if (srz_h > 0.0 && abs(rz_h - srz_h) <= max(srz_h * 0.025, 5.0e-5)) {
+            if (srz_h > 0.0 && abs(rz_h - srz_h) <= max(srz_h * 0.032, 6.0e-5)) {
               return spx_h;
             }
           }
@@ -1436,7 +1463,7 @@ fn tr_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
   }
   let clip_dir = params.view_proj * vec4f(ray_dir, 0.0);
   var cur_t = 0.025;
-  for (var s = 0u; s < 12u; s++) {
+  for (var s = 0u; s < 18u; s++) {
     let clip = clip0 + clip_dir * cur_t;
     if (clip.w <= 1.0e-4) {
       break;
@@ -1453,12 +1480,28 @@ fn tr_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
       let diff = ray_rz - s_rz;
       if (diff <= 0.0) {
         // If prev_ray_rz was ALREADY behind s_rz, the ray passed behind a foreground silhouette occluder -> 3D CWBVH-8!
-        if (!has_prev || prev_diff <= 0.0 || prev_ray_rz < s_rz - 1.0e-5 || (-diff) > max(s_rz * 0.14, 0.0025)) {
+        if (!has_prev || prev_diff <= 0.0 || prev_ray_rz < s_rz - 1.0e-5 || (-diff) > max(s_rz * 0.25, 0.005)) {
           return vec2f(-1.0, 0.0);
         }
-        let alpha = clamp(prev_diff / max(prev_diff - diff, 1.0e-6), 0.0, 1.0);
-        let t_hit = mix(prev_t, cur_t, alpha);
-        let clip_h = clip0 + clip_dir * t_hit;
+        var lo_t = prev_t;
+        var hi_t = cur_t;
+        var hit_t = mix(prev_t, cur_t, clamp(prev_diff / max(prev_diff - diff, 1.0e-6), 0.0, 1.0));
+        for (var bi = 0u; bi < 2u; bi++) {
+          let mid_t = 0.5 * (lo_t + hi_t);
+          let clip_m = clip0 + clip_dir * mid_t;
+          if (clip_m.w <= 1.0e-4) { break; }
+          let ndc_m = clip_m.xy / clip_m.w;
+          let uv_m = vec2f(ndc_m.x * 0.5 + 0.5, 0.5 - ndc_m.y * 0.5);
+          let rz_m = clip_m.z / clip_m.w;
+          if (any(uv_m < vec2f(0.003)) || any(uv_m > vec2f(0.997))) { break; }
+          let spx_m = clamp(vec2i(uv_m * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
+          let srz_m = textureLoad(opaque_depth, spx_m, 0);
+          if (srz_m > 0.0) {
+            if (rz_m > srz_m) { lo_t = mid_t; } else { hi_t = mid_t; }
+            hit_t = 0.5 * (lo_t + hi_t);
+          }
+        }
+        let clip_h = clip0 + clip_dir * hit_t;
         if (clip_h.w > 1.0e-4) {
           let ndc_h = clip_h.xy / clip_h.w;
           let uv_h = vec2f(ndc_h.x * 0.5 + 0.5, 0.5 - ndc_h.y * 0.5);
@@ -1468,11 +1511,11 @@ fn tr_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
             let srz_h = textureLoad(opaque_depth, spx_h, 0);
             if (
               srz_h > 0.0 &&
-              abs(rz_h - srz_h) <= max(srz_h * 0.016, 4.0e-5) &&
-              abs(srz_h - s_rz) <= max(s_rz * 0.08, 0.0016)
+              abs(rz_h - srz_h) <= max(srz_h * 0.028, 6.0e-5) &&
+              abs(srz_h - s_rz) <= max(s_rz * 0.14, 0.0025)
             ) {
               let packed = 0x80000000u | ((u32(spx_h.y) & 0x3fffu) << 15u) | (u32(spx_h.x) & 0x7fffu);
-              return vec2f(bitcast<f32>(packed), max(t_hit, 0.005));
+              return vec2f(bitcast<f32>(packed), max(hit_t, 0.005));
             }
           }
         }
@@ -1483,7 +1526,7 @@ fn tr_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
       prev_diff = diff;
       has_prev = true;
     }
-    cur_t = cur_t * 1.45 + 0.04;
+    cur_t = cur_t * 1.35 + 0.035;
   }
   return vec2f(-1.0, 0.0);
 }
@@ -1741,7 +1784,7 @@ fn main(
     state_bits = (state_bits & ~((1u << 30u) | (1u << 28u) | (3u << 22u))) | (2u << 22u);
   }
   if (active_px) {
-      let max_slabs = select(1u, 4u, (primary_flags & 4u) != 0u);
+      let max_slabs = select(1u, select(2u, 4u, (primary_flags & 256u) != 0u), (primary_flags & 4u) != 0u);
       var overlap_probe = false;
       var saved_self_hit = vec4u(0u);
       var next_real_step = first_step;
@@ -2785,6 +2828,12 @@ fn glass_sharc_bilinear_lod(p: vec3f, axis: u32, lod: u32) -> vec4f {
   return vec4f(0.0);
 }
 
+fn glass_sharc_nearest_lod(p: vec3f, axis: u32, lod: u32) -> vec4f {
+  let cs = GLASS_SHARC_S0 * f32(1u << lod);
+  let c = vec3i(floor(p / cs));
+  return glass_sharc_read_cell(c, axis, lod);
+}
+
 fn glass_sharc_lookup_irradiance(p: vec3f, n: vec3f) -> vec4f {
   if ((params.dims_flags.z & 64u) == 0u || arrayLength(&glass_sharc_keys) < GLASS_SHARC_CAPACITY) {
     return vec4f(0.0);
@@ -2793,12 +2842,15 @@ fn glass_sharc_lookup_irradiance(p: vec3f, n: vec3f) -> vec4f {
   let ratio = max(dist, GLASS_SHARC_D0) / GLASS_SHARC_D0;
   let base_lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
   let axis = glass_sharc_axis(n);
-  var res = glass_sharc_bilinear_lod(p, axis, base_lod);
+  var res = glass_sharc_nearest_lod(p, axis, base_lod);
   if (res.w < 0.5 && base_lod < 4u) {
-    res = glass_sharc_bilinear_lod(p, axis, base_lod + 1u);
+    res = glass_sharc_nearest_lod(p, axis, base_lod + 1u);
+  }
+  if (res.w < 0.5 && base_lod + 2u <= 4u) {
+    res = glass_sharc_nearest_lod(p, axis, base_lod + 2u);
   }
   if (res.w < 0.5 && base_lod > 0u) {
-    res = glass_sharc_bilinear_lod(p, axis, base_lod - 1u);
+    res = glass_sharc_nearest_lod(p, axis, base_lod - 1u);
   }
   return res;
 }
