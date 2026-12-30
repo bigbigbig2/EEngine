@@ -482,7 +482,11 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
         () => virtual.atlasView,
         "texture_2d_array<f32>",
       );
-      const isColor = metadata?.planes[0]?.semantic.startsWith("color-") ?? false;
+      // Only normal maps ("normal-xy" / Toksvig "moment-xyz") feed dpdx(mapped_normal - normal) Specular AA
+      // and need continuous dual-mip trilinear filtering; scalar PBR maps (BaseColor, ORM, emissive) share
+      // single-mip IGN dithering and reuse *grp.
+      const semantic = metadata?.planes[0]?.semantic;
+      const isColor = semantic !== "normal-xy" && semantic !== "moment-xyz";
       // Align Data & Color anisotropy (8x) so NativeVtGroupLookup shares one page-table fetch across BaseColor/Normal/ORM.
       const maxAniso = filter === "linear" ? 8 : 1;
       const atlasSampler = resource(

@@ -1009,12 +1009,16 @@ ${
 var<workgroup> wg_fog_h_rad: vec3f;
 var<workgroup> wg_fog_sun_irr: vec3f;
 var<workgroup> wg_fog_moon_irr: vec3f;
-var<workgroup> wg_fog_sky_irr_amb: vec3f;
+var<workgroup> wg_fog_ambient_base: vec3f;
+var<workgroup> wg_fog_sun_dir: vec3f;
+var<workgroup> wg_fog_albedo: vec3f;
+var<workgroup> wg_fog_emissive: vec3f;
+var<workgroup> wg_fog_phase_params: vec4f;
 `
     : ""
 }
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(16, 16)
 fn main(
   @builtin(global_invocation_id) id: vec3u,
   @builtin(workgroup_id) wg_id: vec3u,
@@ -1032,14 +1036,14 @@ fn main(
   if (tile_fast_fog) {
     if (lid == 0u) {
       let origin_wg = camera.transform[3].xyz;
-      let tile_px = min(wg_id.xy * 8u + vec2u(4u), max(size, vec2u(1u)) - vec2u(1u));
+      let tile_px = min(wg_id.xy * 16u + vec2u(8u), max(size, vec2u(1u)) - vec2u(1u));
       let tile_uv = (vec2f(tile_px) + 0.5) / vec2f(max(size, vec2u(1u)));
       let tile_ndc = tile_uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
       let tile_near = camera.view_projection_matrix_inverse * vec4f(tile_ndc, 1.0, 1.0);
       let tile_dir = normalize(tile_near.xyz / tile_near.w - origin_wg);
       let op_cam_pos = atmosphere_world_to_planet_radius(origin_wg, environment.world_to_unit, environment.bottom_radius);
       let op_h_dir = normalize(vec3f(tile_dir.x, max(tile_dir.y, 0.004), tile_dir.z));
-      wg_fog_h_rad = atmosphere_sky_radiance_lut(
+      let h_rad_wg = atmosphere_sky_radiance_lut(
         op_cam_pos,
         op_h_dir,
         environment,
@@ -1047,6 +1051,9 @@ fn main(
         sky_view,
         lut_sampler
       ) * environment.sky_luminance_scale;
+      wg_fog_h_rad = h_rad_wg;
+      let sun_dir_wg = normalize(environment.sun_direction_world);
+      wg_fog_sun_dir = sun_dir_wg;
       var s_irr = vec3f(0.0);
       var m_irr = vec3f(0.0);
       if ((fog_params.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && environment.solar_disabled == 0u) {
@@ -1057,21 +1064,46 @@ fn main(
       }
       wg_fog_sun_irr = s_irr;
       wg_fog_moon_irr = m_irr;
+      let sky_weight_wg = fog_params.lightning_flash_and_sky.w;
+      let ms_enable_wg = select(0.0, smoothstep(0.05, 0.25, sky_weight_wg), h_rad_wg.x >= 0.0);
+      var sun_self_t_wg = 1.0;
+      if (ms_enable_wg > 0.0) {
+        sun_self_t_wg = fog_sun_self_transmittance(origin_wg.y, sun_dir_wg.y, fog_params);
+      }
+      let thick_fog_wg = 1.0 - sun_self_t_wg;
       var sky_amb = vec3f(0.0);
-      if (fog_params.lightning_flash_and_sky.w > 0.0) {
-        let sun_dir = normalize(environment.sun_direction_world);
+      if (sky_weight_wg > 0.0) {
         let r = atmosphere_clamp_radius(length(op_cam_pos), environment.bottom_radius, environment.top_radius);
         let up = op_cam_pos / max(length(op_cam_pos), 1e-6);
-        let sun_cos = clamp(dot(up, sun_dir), -1.0, 1.0);
+        let sun_cos = clamp(dot(up, sun_dir_wg), -1.0, 1.0);
         let irr_uv = vec2f(
           atmosphere_unit_coord(sun_cos * 0.5 + 0.5, 64.0),
           atmosphere_unit_coord((r - environment.bottom_radius) / max(environment.top_radius - environment.bottom_radius, 1.0), 16.0)
         );
         let sky_irr = textureSampleLevel(fog_sky_irradiance, lut_sampler, irr_uv, 0.0).rgb *
           ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
-        sky_amb = (sky_irr * FOG_INV_2PI + environment.night_airglow) * environment.sky_luminance_scale;
+        let sky_irr_amb = (sky_irr * FOG_INV_2PI + environment.night_airglow) * environment.sky_luminance_scale;
+        if (h_rad_wg.x >= 0.0 && ms_enable_wg > 0.0) {
+          let sky_h_amb = h_rad_wg * (1.0 / 0.96);
+          let h_mix = clamp(0.42 + 0.46 * thick_fog_wg, 0.0, 0.88) * ms_enable_wg;
+          sky_amb = mix(sky_irr_amb, sky_h_amb, h_mix) * sky_weight_wg;
+        } else {
+          sky_amb = sky_irr_amb * sky_weight_wg;
+        }
       }
-      wg_fog_sky_irr_amb = sky_amb;
+      var ground_b = vec3f(0.0);
+      if (ms_enable_wg > 0.0 && any(s_irr > vec3f(1e-7))) {
+        ground_b = s_irr * environment.ground_albedo * (max(sun_dir_wg.y, 0.0) * FOG_INV_4PI * 0.55 * ms_enable_wg);
+      }
+      wg_fog_ambient_base = sky_amb + ground_b + fog_params.lightning_flash_and_sky.rgb * FOG_INV_4PI;
+      let sigma_t_wg = fog_params.primary_extinction_falloff.rgb;
+      wg_fog_albedo = fog_params.primary_scattering_g.rgb / max(sigma_t_wg, vec3f(1e-7));
+      wg_fog_emissive = fog_emissive_color(fog_params);
+      let eff_g_wg = select(fog_params.primary_scattering_g.w, mix(0.24, fog_params.primary_scattering_g.w, sun_self_t_wg), ms_enable_wg > 0.0);
+      let eff_exp_wg = select(fog_params.inscatter_exp_and_filter.x, fog_params.inscatter_exp_and_filter.x * sun_self_t_wg, ms_enable_wg > 0.0);
+      let self_atten_wg = select(1.0, mix(0.22, 1.0, sun_self_t_wg), ms_enable_wg > 0.0);
+      let ms_energy_wg = select(0.0, thick_fog_wg * 0.58 * ms_enable_wg, ms_enable_wg > 0.0 && thick_fog_wg > 1e-4);
+      wg_fog_phase_params = vec4f(eff_g_wg, eff_exp_wg, self_atten_wg, ms_energy_wg);
     }
     workgroupBarrier();
   }`
@@ -1158,23 +1190,22 @@ fn main(
     let origin = camera.transform[3].xyz;
     let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
     let end_world = point.xyz / point.w;
-    let opaque_ray_dist = length(end_world - origin);
-    let linear_depth = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
+    let delta_world = end_world - origin;
+    let opaque_ray_dist = length(delta_world);
     var seg_inscatter = vec3f(0.0);
     var seg_trans = vec3f(1.0);
     ${
       fog
         ? `if (tile_fast_fog) {
-      let direction = normalize(end_world - origin);
+      let direction = delta_world / max(opaque_ray_dist, 1e-6);
       let eff_start = max(fog_params.camera_forward_and_start.w, 0.0);
       let t_end = min(opaque_ray_dist, fog_params.height_range_and_flags.y);
       let sigma_t = fog_params.primary_extinction_falloff.rgb;
       if (t_end > eff_start + 1e-4 && any(sigma_t > vec3f(1e-8))) {
-        let path_primary = fog_exponential_layer_integral(
+        var total_path = fog_exponential_layer_integral(
           origin.y, direction.y, eff_start, t_end,
           fog_params.height_range_and_flags.x, fog_params.primary_extinction_falloff.w
         );
-        var total_path = path_primary;
         let density2 = fog_params.second_layer_and_noise.x;
         if (density2 > 1e-6) {
           total_path += density2 * fog_exponential_layer_integral(
@@ -1184,42 +1215,19 @@ fn main(
         }
         if (total_path > 1e-6) {
           let trans_raw = exp(-min(sigma_t * total_path, vec3f(60.0)));
-          let albedo = fog_params.primary_scattering_g.rgb / max(sigma_t, vec3f(1e-7));
-          let t_mid = mix(eff_start, t_end, 0.35);
-          let sample_y = origin.y + direction.y * t_mid;
-          let sun_dir = normalize(environment.sun_direction_world);
-          let sky_weight = fog_params.lightning_flash_and_sky.w;
-          let h_rad = wg_fog_h_rad;
-          let ms_enable = select(0.0, smoothstep(0.05, 0.25, sky_weight), h_rad.x >= 0.0);
-          var sun_self_t = 1.0;
-          if (ms_enable > 0.0) {
-            sun_self_t = fog_sun_self_transmittance(sample_y, sun_dir.y, fog_params);
-          }
-          let thick_fog = 1.0 - sun_self_t;
+          let pp = wg_fog_phase_params;
           var direct_light = vec3f(0.0);
-          var ground_bounce = vec3f(0.0);
           let sun_irr = wg_fog_sun_irr;
           if (any(sun_irr > vec3f(1e-7))) {
-            let cos_theta = dot(direction, sun_dir);
-            var eff_g = fog_params.primary_scattering_g.w;
-            var eff_exp = fog_params.inscatter_exp_and_filter.x;
-            var self_atten = 1.0;
-            if (ms_enable > 0.0) {
-              eff_g = mix(0.24, eff_g, sun_self_t);
-              eff_exp = eff_exp * sun_self_t;
-              self_atten = mix(0.22, 1.0, sun_self_t);
-            }
-            let phase = fog_solar_phase(cos_theta, eff_g, eff_exp, true);
+            let cos_theta = dot(direction, wg_fog_sun_dir);
+            let phase = fog_solar_phase(cos_theta, pp.x, pp.y, true);
             let inscatter_tint = fog_params.inscatter_color_and_max_opacity.rgb;
             var direct_ms = vec3f(0.0);
-            if (ms_enable > 0.0 && thick_fog > 1e-4) {
+            if (pp.w > 0.0) {
               let ms_phase = mix(FOG_INV_4PI, fog_hg_phase(0.28, cos_theta), 0.35);
-              direct_ms = sun_irr * mix(vec3f(1.0), inscatter_tint, 0.45) * (ms_phase * thick_fog * 0.58 * ms_enable);
+              direct_ms = sun_irr * mix(vec3f(1.0), inscatter_tint, 0.45) * (ms_phase * pp.w);
             }
-            direct_light = sun_irr * inscatter_tint * (phase * self_atten) + direct_ms;
-            if (ms_enable > 0.0) {
-              ground_bounce = sun_irr * environment.ground_albedo * (max(sun_dir.y, 0.0) * FOG_INV_4PI * 0.55 * ms_enable);
-            }
+            direct_light = sun_irr * inscatter_tint * (phase * pp.z) + direct_ms;
           }
           let moon_irr = wg_fog_moon_irr;
           if (any(moon_irr > vec3f(1e-7))) {
@@ -1227,18 +1235,9 @@ fn main(
             let moon_phase = fog_hg_phase(min(fog_params.primary_scattering_g.w, 0.45), dot(direction, moon_dir));
             direct_light += moon_irr * moon_phase;
           }
-          var ambient_light = vec3f(0.0);
-          if (sky_weight > 0.0) {
-            let sky_irr_amb = wg_fog_sky_irr_amb;
-            if (h_rad.x >= 0.0 && ms_enable > 0.0) {
-              let sky_h_amb = h_rad * (1.0 / 0.96);
-              let h_mix = clamp(0.42 + 0.46 * thick_fog, 0.0, 0.88) * ms_enable;
-              ambient_light = mix(sky_irr_amb, sky_h_amb, h_mix) * sky_weight;
-            } else {
-              ambient_light = sky_irr_amb * sky_weight;
-            }
-          }
-          var in_light = direct_light + ambient_light + ground_bounce;
+          var in_light = direct_light + wg_fog_ambient_base;
+          let sky_weight = fog_params.lightning_flash_and_sky.w;
+          let h_rad = wg_fog_h_rad;
           if (h_rad.x >= 0.0 && sky_weight > 0.0) {
             let far_opacity = clamp(1.0 - dot(trans_raw, vec3f(0.33333334)), 0.0, 1.0);
             let dist_ramp = smoothstep(eff_start, eff_start + 1600.0, t_end);
@@ -1247,9 +1246,7 @@ fn main(
             let target_horizon = h_rad * (1.0 / 0.96) + direct_light * 0.15;
             in_light = mix(in_light, target_horizon, horizon_blend);
           }
-          in_light += fog_params.lightning_flash_and_sky.rgb * FOG_INV_4PI;
-          let emissive = fog_emissive_color(fog_params);
-          let insc_raw = max((in_light * albedo + emissive) * (vec3f(1.0) - trans_raw), vec3f(0.0));
+          let insc_raw = max((in_light * wg_fog_albedo + wg_fog_emissive) * (vec3f(1.0) - trans_raw), vec3f(0.0));
           let fog_opt = fog_apply_max_opacity(FogOpticalResult(insc_raw, clamp(trans_raw, vec3f(0.0), vec3f(1.0))), fog_params);
           seg_inscatter = fog_opt.inscattering;
           seg_trans = fog_opt.transmittance;
@@ -1259,7 +1256,8 @@ fn main(
       useAnalyticOnly
         ? ""
         : ` else if (fog_is_enabled(fog_params)) {
-      let direction = normalize(end_world - origin);
+      let linear_depth = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
+      let direction = delta_world / max(opaque_ray_dist, 1e-6);
       let op_raw_max = fog_params.height_range_and_flags.y;
       let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
       let op_far_end = select(min(opaque_ray_dist, op_raw_max), opaque_ray_dist, op_raw_max <= 0.0);
@@ -1298,8 +1296,9 @@ fn main(
     }`
         : ""
     }
-    if (environment.aerial_disabled == 0u) {
-      let cos_view_ap = max(linear_depth / max(opaque_ray_dist, 1e-4), 0.1);
+    if (environment.aerial_disabled == 0u && opaque_ray_dist * environment.world_to_unit > environment.aerial_start_distance_km) {
+      let linear_depth_ap = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
+      let cos_view_ap = max(linear_depth_ap / max(opaque_ray_dist, 1e-4), 0.1);
       let aerial_start_km = environment.aerial_start_distance_km / cos_view_ap;
       if (opaque_ray_dist * environment.world_to_unit > aerial_start_km) {
         let transport = atmosphere_aerial_lookup_offset(
@@ -2033,7 +2032,7 @@ export class EnvironmentResolvePass {
           const opPass = beginNativeComputePass(command, 164, { label: "Environment/Opaque Aerial" });
           opPass.setPipeline(opaqueGpu);
           opPass.setBindGroup(0, opaqueGroup);
-          opPass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          opPass.dispatchWorkgroups(Math.ceil(data.width / 16), Math.ceil(data.height / 16));
           opPass.end();
 
           const skyGpu = skyPipe.requirePrepared();

@@ -447,6 +447,31 @@ fn native_vt_physical(atlas: texture_2d_array<f32>, filtering: sampler,
   }
   return textureSampleGrad(atlas, filtering, coordinate, layer, pdx, pdy);
 }
+fn native_vt_physical_fast(atlas: texture_2d_array<f32>, filtering: sampler,
+    hit: NativeVtLookup, dx: vec2f, dy: vec2f, linear: bool, isotropic: bool) -> vec4f {
+  if hit.generation == 0u { return vec4f(0.0); }
+  let inv_atlas = ${1 / VT_ATLAS_SIZE};
+  let slot = hit.slot & 255u;
+  let offset = vec2f(f32(slot & 15u), f32(slot >> 4u)) * 144.0;
+  let coordinate = (offset + hit.local) * inv_atlas;
+  let layer = i32(hit.slot >> 8u);
+  // Single-mip physical atlas: nearly isotropic footprints (pmax/pmin <= 1.20) use exact 1-tap hardware
+  // bilinear (0 gradient clamp ALU, 0 multi-tap aniso overhead), while oblique angles keep 8x aniso.
+  if !linear || isotropic || all(hit.extent == vec2f(1.0)) {
+    return textureSampleLevel(atlas, filtering, coordinate, layer, 0.0);
+  }
+  let grad_scale = hit.extent * inv_atlas;
+  var pdx = dx * grad_scale;
+  var pdy = dy * grad_scale;
+  let max_grad = ${15.0 / VT_ATLAS_SIZE};
+  let gmax = max(length(pdx), length(pdy));
+  if (gmax > max_grad) {
+    let clamp_s = max_grad / gmax;
+    pdx *= clamp_s;
+    pdy *= clamp_s;
+  }
+  return textureSampleGrad(atlas, filtering, coordinate, layer, pdx, pdy);
+}
 fn native_vt_coord(
   extent: vec2f,
   address: u32,
@@ -638,13 +663,14 @@ fn native_vt_sample_data_coord(
   // Data maps (normals / ORM) must use exact continuous trilinear filtering rather than per-pixel IGN
   // stochastic mip dithering: dithering adjacent pixels across mip k and k+1 injects cross-mip jumps into
   // dpdx(mapped_normal - normal), inflating Specular AA variance and introducing non-linear shading bias.
+  let is_iso = anisotropy <= 1.20;
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else {
     let first = u32(floor(lambda));
     blend = fract(lambda);
-    if (first + 1u >= vt_meta.levels || blend <= 0.03125 || blend >= 0.96875) {
-      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.96875));
+    if (first + 1u >= vt_meta.levels || blend <= 0.0625 || blend >= 0.9375) {
+      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.9375));
     } else {
       level_a = first;
       level_b = first + 1u;
@@ -652,7 +678,7 @@ fn native_vt_sample_data_coord(
     }
   }
   let a = native_vt_lookup(table, material, metadata, level_a, coord.uv);
-  let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, linear);
+  let color = native_vt_physical_fast(atlas, filtering, a, coord.dx, coord.dy, linear, is_iso);
   if (!two_levels) {
     return color;
   }
@@ -660,7 +686,7 @@ fn native_vt_sample_data_coord(
   if (a.page == b.page && a.level == b.level) {
     return color;
   }
-  return mix(color, native_vt_physical(atlas, filtering, b, coord.dx, coord.dy, true), blend);
+  return mix(color, native_vt_physical_fast(atlas, filtering, b, coord.dx, coord.dy, true, is_iso), blend);
 }
 fn native_vt_sample_color_coord(
   table: texture_2d_array<u32>,
@@ -678,6 +704,7 @@ fn native_vt_sample_color_coord(
     clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
+  let is_iso = anisotropy <= 1.20;
   let lambda = clamp(log2(max(coord.pmax / anisotropy, 1e-12)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
@@ -691,8 +718,8 @@ fn native_vt_sample_color_coord(
   } else {
     let first = u32(floor(lambda));
     blend = fract(lambda);
-    if (first + 1u >= vt_meta.levels || blend <= 0.03125 || blend >= 0.96875) {
-      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.96875));
+    if (first + 1u >= vt_meta.levels || blend <= 0.0625 || blend >= 0.9375) {
+      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.9375));
     } else {
       level_a = first;
       level_b = first + 1u;
@@ -700,7 +727,7 @@ fn native_vt_sample_color_coord(
     }
   }
   let a = native_vt_lookup(table, material, metadata, level_a, coord.uv);
-  let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, linear);
+  let color = native_vt_physical_fast(atlas, filtering, a, coord.dx, coord.dy, linear, is_iso);
   if (!two_levels) {
     return color;
   }
@@ -708,7 +735,7 @@ fn native_vt_sample_color_coord(
   if (a.page == b.page && a.level == b.level) {
     return color;
   }
-  return mix(color, native_vt_physical(atlas, filtering, b, coord.dx, coord.dy, true), blend);
+  return mix(color, native_vt_physical_fast(atlas, filtering, b, coord.dx, coord.dy, true, is_iso), blend);
 }
 fn native_vt_sample_data_group(
   table: texture_2d_array<u32>,
@@ -722,13 +749,14 @@ fn native_vt_sample_data_group(
   grp: ptr<function, NativeVtGroupLookup>,
 ) -> vec4f {
   let vt_meta = native_vt_meta(material, metadata);
-  // Data maps (normals / ORM) always evaluate continuous trilinear filtering (never reusing a stochastically
-  // dithered single-mip color leader lookup) so dpdx(mapped_normal - normal) stays free of cross-mip jumps.
+  // Normal maps always evaluate continuous trilinear filtering so dpdx(mapped_normal - normal) stays free
+  // of cross-mip jumps, while reusing *grp whether the dithered color leader cached level_a or level_b.
   let anisotropy = select(
     1.0,
     clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
+  let is_iso = anisotropy <= 1.20;
   let lambda = clamp(log2(max(coord.pmax / anisotropy, 1e-12)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
@@ -739,30 +767,42 @@ fn native_vt_sample_data_group(
   } else {
     let first = u32(floor(lambda));
     blend = fract(lambda);
-    if (first + 1u >= vt_meta.levels || blend <= 0.03125 || blend >= 0.96875) {
-      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.96875));
+    if (first + 1u >= vt_meta.levels || blend <= 0.0625 || blend >= 0.9375) {
+      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.9375));
     } else {
       level_a = first;
       level_b = first + 1u;
       two_levels = true;
     }
   }
-  if ((*grp).generation == 0u || (*grp).base0 != vt_meta.base0 || (*grp).target_level != level_a || any((*grp).cached_uv != coord.uv)) {
-    *grp = native_vt_lookup_group(table, vt_meta, level_a, coord.uv);
-    (*grp).cached_pmax = coord.pmax;
-    (*grp).cached_pmin = coord.pmin;
-    (*grp).cached_aniso = max_aniso;
+  let grp_same_uv = (*grp).generation != 0u && (*grp).base0 == vt_meta.base0 && all((*grp).cached_uv == coord.uv);
+  let reuse_b = two_levels && grp_same_uv && (*grp).target_level == level_b;
+  var a: NativeVtLookup;
+  var b: NativeVtLookup;
+  if (reuse_b) {
+    // Keep *grp intact at level_b so subsequent color/ORM channels still hit *grp, and avoid re-reading level_b.
+    b = native_vt_extract_channel(*grp, vt_meta.channel);
+    a = native_vt_lookup_cold(table, vt_meta, level_a, coord.uv);
+  } else {
+    if (!grp_same_uv || (*grp).target_level != level_a) {
+      *grp = native_vt_lookup_group(table, vt_meta, level_a, coord.uv);
+      (*grp).cached_pmax = coord.pmax;
+      (*grp).cached_pmin = coord.pmin;
+      (*grp).cached_aniso = max_aniso;
+    }
+    a = native_vt_extract_channel(*grp, vt_meta.channel);
+    if (two_levels) {
+      b = native_vt_lookup_cold(table, vt_meta, level_b, coord.uv);
+    }
   }
-  let a = native_vt_extract_channel(*grp, vt_meta.channel);
-  let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, linear);
+  let color = native_vt_physical_fast(atlas, filtering, a, coord.dx, coord.dy, linear, is_iso);
   if (!two_levels) {
     return color;
   }
-  let b = native_vt_lookup_cold(table, vt_meta, level_b, coord.uv);
   if (a.page == b.page && a.level == b.level) {
     return color;
   }
-  return mix(color, native_vt_physical(atlas, filtering, b, coord.dx, coord.dy, true), blend);
+  return mix(color, native_vt_physical_fast(atlas, filtering, b, coord.dx, coord.dy, true, is_iso), blend);
 }
 fn native_vt_sample_color_group(
   table: texture_2d_array<u32>,
@@ -787,13 +827,15 @@ fn native_vt_sample_color_group(
     all((*grp).cached_uv == coord.uv)
   ) {
     let a = native_vt_extract_channel(*grp, vt_meta.channel);
-    return native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, true);
+    let is_iso_fast = max_aniso <= 1.0 || coord.pmax <= coord.pmin * 1.20;
+    return native_vt_physical_fast(atlas, filtering, a, coord.dx, coord.dy, true, is_iso_fast);
   }
   let anisotropy = select(
     1.0,
     clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
+  let is_iso = anisotropy <= 1.20;
   let lambda = clamp(log2(max(coord.pmax / anisotropy, 1e-12)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
@@ -807,8 +849,8 @@ fn native_vt_sample_color_group(
   } else {
     let first = u32(floor(lambda));
     blend = fract(lambda);
-    if (first + 1u >= vt_meta.levels || blend <= 0.03125 || blend >= 0.96875) {
-      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.96875));
+    if (first + 1u >= vt_meta.levels || blend <= 0.0625 || blend >= 0.9375) {
+      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.9375));
     } else {
       level_a = first;
       level_b = first + 1u;
@@ -822,7 +864,7 @@ fn native_vt_sample_color_group(
     (*grp).cached_aniso = max_aniso;
   }
   let a = native_vt_extract_channel(*grp, vt_meta.channel);
-  let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, linear);
+  let color = native_vt_physical_fast(atlas, filtering, a, coord.dx, coord.dy, linear, is_iso);
   if (!two_levels) {
     return color;
   }
@@ -830,7 +872,7 @@ fn native_vt_sample_color_group(
   if (a.page == b.page && a.level == b.level) {
     return color;
   }
-  return mix(color, native_vt_physical(atlas, filtering, b, coord.dx, coord.dy, true), blend);
+  return mix(color, native_vt_physical_fast(atlas, filtering, b, coord.dx, coord.dy, true, is_iso), blend);
 }`
     : `fn native_vt_sample_data_coord(
   table: texture_2d_array<u32>,
