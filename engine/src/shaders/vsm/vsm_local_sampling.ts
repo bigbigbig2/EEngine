@@ -691,10 +691,11 @@ fn vsm_sample_local_shadow_qualified(
   }
 
   // Project un-biased position: analytic 0-matrix-load path for 6-face PointLights (fov=90, f=1),
-  // streamed mat4 path for SpotLights (-35 lighting_directory storage loads per PointLight!).
+  // single mat4 load for SpotLights (cuts 41 -> 16 lighting_directory loads per SpotLight!).
   var base_uv = vec2f(0.5);
   var base_clip_w = dist;
   var focal_scale = 1.0;
+  var spot_proj = mat4x4f();
   if (face_count == 6u) {
     let d_base = local_vsm_cube_face_depth(face_offset, to_receiver);
     if (d_base <= near_p || d_base >= far_p) {
@@ -703,7 +704,8 @@ fn vsm_sample_local_shadow_qualified(
     base_clip_w = d_base;
     base_uv = local_vsm_cube_project_uv(face_offset, to_receiver);
   } else {
-    let base_clip = local_vsm_project(face_idx, world_pos);
+    spot_proj = local_vsm_projection_matrix(face_idx);
+    let base_clip = spot_proj * vec4f(world_pos, 1.0);
     if (base_clip.w <= 1e-4) {
       return local_vsm_pending();
     }
@@ -713,7 +715,7 @@ fn vsm_sample_local_shadow_qualified(
     }
     base_clip_w = base_clip.w;
     base_uv = vec2f(base_ndc.x * 0.5 + 0.5, 0.5 - base_ndc.y * 0.5);
-    focal_scale = local_vsm_focal_scale(face_idx);
+    focal_scale = max(length(vec3f(spot_proj[0].x, spot_proj[1].x, spot_proj[2].x)), 1e-4);
   }
 
   if (!(world_pixel > 0.0)) { return local_vsm_pending(); }
@@ -807,7 +809,7 @@ fn vsm_sample_local_shadow_qualified(
     uv = local_vsm_cube_project_uv(sample_face_offset, biased_delta);
     ref_depth = b_dp.x;
   } else {
-    let clip = local_vsm_project(sample_face_idx, biased_world);
+    let clip = spot_proj * vec4f(biased_world, 1.0);
     if (clip.w <= 1e-4) {
       return local_vsm_pending();
     }
@@ -888,17 +890,8 @@ fn vsm_sample_local_shadow_qualified(
         drz_du = clamp(s_base * rn, -max_drz, max_drz);
         drz_dv = clamp(-s_base * un, -max_drz, max_drz);
       } else {
-        let base = lighting_ranges.local_shadow_meta.z + sample_face_idx * LOCAL_VSM_FACE_PROJ_WORDS;
-        let f_r = vec3f(
-          bitcast<f32>(lighting_directory[base + 0u]),
-          bitcast<f32>(lighting_directory[base + 4u]),
-          bitcast<f32>(lighting_directory[base + 8u])
-        );
-        let f_u = vec3f(
-          bitcast<f32>(lighting_directory[base + 1u]),
-          bitcast<f32>(lighting_directory[base + 5u]),
-          bitcast<f32>(lighting_directory[base + 9u])
-        );
+        let f_r = vec3f(spot_proj[0].x, spot_proj[1].x, spot_proj[2].x);
+        let f_u = vec3f(spot_proj[0].y, spot_proj[1].y, spot_proj[2].y);
         let inv_f2 = 1.0 / max(focal_scale * focal_scale, 1e-6);
         drz_du = clamp(s_base * dot(f_r, geom_normal) * inv_f2, -max_drz, max_drz);
         drz_dv = clamp(-s_base * dot(f_u, geom_normal) * inv_f2, -max_drz, max_drz);

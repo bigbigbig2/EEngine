@@ -84,16 +84,21 @@ export function authoredDirectionalSkyWgsl(load:string, storage=false):string{co
 // Private profile word layout shared by hit material and exact area samples.
 fn ee_sky_data(base:u32,i:u32)->f32{return ${load}(base,i);}
 fn ee_sky_curve(base:u32,v:f32,ch:u32)->f32{
- let u=(v-ee_sky_data(base,41u))/(ee_sky_data(base,42u)-ee_sky_data(base,41u));
- let at0=ee_sky_data(base,50u+ch);
- let at1=ee_sky_data(base,53u+ch);
- let atN=ee_sky_data(base,818u+ch);
- let atP=ee_sky_data(base,815u+ch);
+ let cmin=ee_sky_data(base,41u);
+ let u=(v-cmin)/(ee_sky_data(base,42u)-cmin);
  var outv=0.0;
- if(ee_sky_data(base,43u)>0.0 && u<0.0){outv=at0+(at0-at1)*(-u)*256.0;}
- else if(ee_sky_data(base,43u)>0.0 && u>1.0){outv=atN+(atN-atP)*(u-1.0)*256.0;}
- else{let x=clamp(u,0.0,1.0)*256.0;let i=min(255u,u32(x));let t=x-f32(i);
- outv=(1.0-t)*ee_sky_data(base,50u+3u*i+ch)+t*ee_sky_data(base,53u+3u*i+ch);}
+ if(u<0.0 && ee_sky_data(base,43u)>0.0){
+  let at0=ee_sky_data(base,50u+ch);
+  let at1=ee_sky_data(base,53u+ch);
+  outv=at0+(at0-at1)*(-u)*256.0;
+ }else if(u>1.0 && ee_sky_data(base,43u)>0.0){
+  let atN=ee_sky_data(base,818u+ch);
+  let atP=ee_sky_data(base,815u+ch);
+  outv=atN+(atN-atP)*(u-1.0)*256.0;
+ }else{
+  let x=clamp(u,0.0,1.0)*256.0;let i=min(255u,u32(x));let t=x-f32(i);
+  outv=(1.0-t)*ee_sky_data(base,50u+3u*i+ch)+t*ee_sky_data(base,53u+3u*i+ch);
+ }
  let fac=ee_sky_data(base,44u);return (1.0-fac)*v+fac*outv;
 }
 fn ee_sky_hsv(base:u32,c:vec3f)->vec3f{
@@ -107,15 +112,24 @@ fn ee_sky_hsv(base:u32,c:vec3f)->vec3f{
 }
 fn ee_authored_sky_le(base:u32,wo:vec3f,n:vec3f,front:f32)->vec3f{
  if(front!=0.0){return vec3f(0.0);}
- let d=reflect(-wo,n);let b=vec3f(d.x,-d.z,d.y);var th=acos(clamp(b.z,-1.0,1.0));let phi=-atan2(b.y,b.x)+1.57079632679;
+ let d=reflect(-wo,n);
+ let b_raw=vec3f(d.x,-d.z,d.y);
+ let b_len2=dot(b_raw,b_raw);
+ let b=b_raw*inverseSqrt(max(b_len2,1.0e-12));
  let st=ee_sky_data(base,0u);let sp=ee_sky_data(base,1u);
- let ga=acos(clamp(sin(th)*sin(st)*cos(sp-phi)+cos(th)*cos(st),-1.0,1.0));
- th=min(th,1.57079632679-0.001);let ct=cos(th);let cg=cos(ga);let ray=cg*cg;var xyz=vec3f(0.0);
+ let sin_st=sin(st);
+ let cg=clamp(sin_st*(sin(sp)*b.x+cos(sp)*b.y)+cos(st)*b.z,-1.0,1.0);
+ let ga=acos(cg);
+ let ct=max(b.z,0.00099999983);
+ let sqrt_ct=sqrt(ct);
+ let inv_ct=1.0/(ct+0.01);
+ let ray=cg*cg;var xyz=vec3f(0.0);
  for(var i=0u;i<3u;i++){let o=2u+i*9u;let a=ee_sky_data(base,o);let bb=ee_sky_data(base,o+1u);
  let cc=ee_sky_data(base,o+2u);let dd=ee_sky_data(base,o+3u);let e=ee_sky_data(base,o+4u);let ff=ee_sky_data(base,o+5u);
  let g=ee_sky_data(base,o+6u);let h=ee_sky_data(base,o+7u);let ii=ee_sky_data(base,o+8u);
- let mie=(1.0+ray)/pow(1.0+ii*ii-2.0*ii*cg,1.5);
- xyz[i]=ee_sky_data(base,29u+i)*(1.0+a*exp(bb/(ct+0.01)))*(cc+dd*exp(e*ga)+ff*ray+g*mie+h*sqrt(ct));}
+ let mie_d=max(1.0+ii*ii-2.0*ii*cg,1.0e-12);
+ let mie=(1.0+ray)/(mie_d*sqrt(mie_d));
+ xyz[i]=ee_sky_data(base,29u+i)*(1.0+a*exp(bb*inv_ct))*(cc+dd*exp(e*ga)+ff*ray+g*mie+h*sqrt_ct);}
  var rgb=vec3f(0.0);for(var i=0u;i<3u;i++){let o=32u+3u*i;
  rgb[i]=max(dot(vec3f(ee_sky_data(base,o),ee_sky_data(base,o+1u),ee_sky_data(base,o+2u)),xyz),0.0)*(6.28318530718/683.0);}
  return ee_sky_hsv(base,vec3f(ee_sky_curve(base,rgb.x,0u),ee_sky_curve(base,rgb.y,1u),ee_sky_curve(base,rgb.z,2u)));

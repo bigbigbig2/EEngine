@@ -711,6 +711,7 @@ export class OpaqueDeferredLightingPass {
         });
         if (routing === "megaLightsV2") {
           const hasAuthoredRect = (demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry) === true;
+          const hasIndependent = (demand?.hasIndependentSourceClosures ?? profile.hasIndependentSourceClosures) === true;
           const hasDetWork =
             (hasLocalShadows && (hasPunctualLights || hasShadowedRect)) ||
             demand?.hasDirectionalLights === true ||
@@ -720,7 +721,7 @@ export class OpaqueDeferredLightingPass {
               ? [this.prepareMegaLightsV2DetVsmVis(hasShadowedRect, PipelineCompilationPriority.Material)]
               : []),
             ...(hasDetWork
-              ? [this.prepareMegaLightsV2DetDirect(hasLocalShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, PipelineCompilationPriority.Material)]
+              ? [this.prepareMegaLightsV2DetDirect(hasLocalShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, demand?.hasDirectionalLights === true, PipelineCompilationPriority.Material)]
               : []),
             this.prepareMegaLightsV2StochRayGen(compactSort, PipelineCompilationPriority.Material),
             this.prepareMegaLightsV2Trace(false, compactSort, false, PipelineCompilationPriority.Material),
@@ -1508,9 +1509,11 @@ export class OpaqueDeferredLightingPass {
     hasDetRect: boolean,
     hasShadowedRect = true,
     hasAuthoredRect = true,
+    hasIndependent = false,
+    hasDirectionalLights = false,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}`;
+    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}/${Number(hasIndependent)}/${Number(hasDirectionalLights)}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -1519,7 +1522,9 @@ export class OpaqueDeferredLightingPass {
       localShadows,
       hasDetRect,
       hasShadowedRect,
-      hasAuthoredRect
+      hasAuthoredRect,
+      hasIndependent,
+      hasDirectionalLights
     );
     const entry: LocalPipelineEntry = { layouts, fastLayouts, ready: Promise.resolve() };
     const ready = Promise.all([
@@ -2018,7 +2023,9 @@ export class OpaqueDeferredLightingPass {
     localShadows: boolean,
     hasDetRect: boolean,
     hasShadowedRect = true,
-    hasAuthoredRect = true
+    hasAuthoredRect = true,
+    hasIndependent = false,
+    hasDirectionalLights = false
   ): {
     readonly layouts: GPUBindGroupLayout[];
     readonly fastLayouts: GPUBindGroupLayout[];
@@ -2092,7 +2099,7 @@ export class OpaqueDeferredLightingPass {
         g1Layout
       ],
       source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect, false, hasAuthoredRect, true, true),
-      fastSource: megaLightsV2DetDirectFastWgsl(localShadows, hasDetRect, hasShadowedRect, hasAuthoredRect)
+      fastSource: megaLightsV2DetDirectFastWgsl(localShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, hasDirectionalLights)
     };
   }
 
@@ -2388,9 +2395,11 @@ export class OpaqueDeferredLightingPass {
     localShadows: boolean,
     hasDetRect: boolean,
     hasShadowedRect = true,
-    hasAuthoredRect = true
+    hasAuthoredRect = true,
+    hasIndependent = false,
+    hasDirectionalLights = false
   ): LocalPipelineEntry | null {
-    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}`;
+    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}/${Number(hasIndependent)}/${Number(hasDirectionalLights)}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined && existing.fastPipeline !== undefined) {
       return existing;
@@ -2400,6 +2409,8 @@ export class OpaqueDeferredLightingPass {
       hasDetRect,
       hasShadowedRect,
       hasAuthoredRect,
+      hasIndependent,
+      hasDirectionalLights,
       PipelineCompilationPriority.Material
     ).catch(() => undefined);
     return null;
@@ -3898,7 +3909,7 @@ export class OpaqueDeferredLightingPass {
             ? this.getReadyMegaLightsV2DetVsmVisOrKickAsync(hasShadowedRect)
             : null;
         const compiledDetDirect = wantDetWork
-          ? this.getReadyMegaLightsV2DetDirectOrKickAsync(hasVsmAtlasEntry, hasDetRect, hasShadowedRect, authoredSource)
+          ? this.getReadyMegaLightsV2DetDirectOrKickAsync(hasVsmAtlasEntry, hasDetRect, hasShadowedRect, authoredSource, independentSource, frame.hasDirectionalLights === true)
           : null;
         const hasDetWork =
           wantDetWork &&
