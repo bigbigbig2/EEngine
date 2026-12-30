@@ -680,6 +680,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly dirtyBoxesBuffer: GPUBuffer;
   private readonly dynamicMaskBuffer: GPUBuffer;
   private actualDynamicMask=false;
+  private cwbvhSettleActive=false;
   private dynamicLocal:GiDynamicLocalShadow|null=null;
   private dynamicLocalPending:Promise<GiDynamicLocalShadow>|null=null;
   private readonly resolvedSplitShade=new Map<string,GPUComputePipeline>();
@@ -1458,14 +1459,18 @@ export class GiSurfaceCache extends GiGpuOwner {
     worldDynamic: boolean,
     referenceForward?: readonly [number, number, number]
   ): boolean {
+    const legacyRate = captureAmortizationOff("revert.gi-cache-rate");
+    const minClearSteps = this.cwbvhSettleActive && !legacyRate ? 16 : 96;
+    const minStationarySteps = legacyRate
+      ? 64
+      : this.cwbvhSettleActive
+        ? 16
+        : GI_SURFACE_CACHE_SETTLE_STEPS;
     if (
       this.stopped ||
       captureAmortizationOff("gi.surface-cache-birth") ||
-      this.stepsSinceClear < 96 ||
-      // M1 (2026-12-10): a stationary view keeps stepping every frame until it has converged (multi-bounce
-      // energy needs throughput: lighting-parity floor indirect diffuse 0.67 -> 0.94 of Cycles at 2400 frames),
-      // then drops to every 4th frame. revert.gi-cache-rate restores the old 64-step settle.
-      this.stationarySteps < (captureAmortizationOff("revert.gi-cache-rate") ? 64 : GI_SURFACE_CACHE_SETTLE_STEPS) ||
+      this.stepsSinceClear < minClearSteps ||
+      this.stationarySteps < minStationarySteps ||
       this.teleportBurstSteps > 0 ||
       this.dirtyBurstSteps > 0 ||
       this.stepBurstSteps > 0 ||
@@ -1637,6 +1642,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
     const cwbvhActiveForSettle = !revertCwbvh8 && input.query.shadowInlineReady;
     const fullLegacyRate = captureAmortizationOff("revert.gi-cache-rate");
+    this.cwbvhSettleActive = cwbvhActiveForSettle && !revertRooflineSplit && !fullLegacyRate;
     const rampEndSteps =
       cwbvhActiveForSettle && !revertRooflineSplit && !fullLegacyRate
         ? 16
@@ -1803,6 +1809,8 @@ export class GiSurfaceCache extends GiGpuOwner {
     const cameraMoved = cameraTeleported || dist2Cam > 0.0025 || cameraRotated;
     if (cameraTeleported) {
       this.teleportBurstSteps = Math.max(this.teleportBurstSteps, 12);
+    } else if (this.teleportBurstSteps > 0) {
+      this.teleportBurstSteps--;
     }
     if (cameraMoved) {
       this.cameraStillSteps = 0;
@@ -1840,7 +1848,6 @@ export class GiSurfaceCache extends GiGpuOwner {
     } else if (sharcSteady && dirtyCount === 0 && !revertRooflineSplit && ((this.staticIdleFrames || input.frameIndex) & 3) !== 0) {
       birthBudget = 0;
     } else {
-      if (this.teleportBurstSteps > 0) this.teleportBurstSteps--;
       birthBudget = 512;
     }
 

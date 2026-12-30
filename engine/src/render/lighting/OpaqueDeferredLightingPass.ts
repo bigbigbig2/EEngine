@@ -2555,8 +2555,10 @@ export class OpaqueDeferredLightingPass {
       : 16;
     const detVsmHalfW = Math.max(1, (width + 1) >> 1);
     const detVsmHalfH = Math.max(1, (height + 1) >> 1);
+    const detVsmTilesX = Math.max(1, (detVsmHalfW + 7) >> 3);
+    const detVsmTilesY = Math.max(1, (detVsmHalfH + 7) >> 3);
     const detVsmVisBytes = hasDetWork && hasLocalVsm
-      ? Math.max(16, detVsmHalfW * detVsmHalfH * 16)
+      ? Math.max(16, (detVsmHalfW * detVsmHalfH * 4 + detVsmTilesX * detVsmTilesY * 2) * 4)
       : 16;
     if (
       this.megaV2HistA === null ||

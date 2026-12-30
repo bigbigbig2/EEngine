@@ -129,11 +129,14 @@ fn src_world_oct_decode_uv(uv: vec2f) -> vec3f {
   return src_oct_decode(uv * 2.0 - vec2f(1.0));
 }
 
-fn src_dir_bin64(dir: vec3f) -> u32 {
-  let uv = clamp(src_world_oct_encode_uv(dir), vec2f(0.0), vec2f(0.999999));
-  let bx = min(u32(uv.x * 8.0), 7u);
-  let by = min(u32(uv.y * 8.0), 7u);
-  return (by << 3u) | bx;
+fn src_spatial_dir_bin64(dir: vec3f, coord: vec2u, dims: vec2u) -> u32 {
+  let sx = min((coord.x * 4u) / max(dims.x, 1u), 3u);
+  let sy = min((coord.y * 2u) / max(dims.y, 1u), 1u);
+  let octant =
+    select(0u, 1u, dir.x >= 0.0) |
+    select(0u, 2u, dir.y >= 0.0) |
+    select(0u, 4u, dir.z >= 0.0);
+  return (((sy << 2u) | sx) << 3u) | octant;
 }
 
 fn src_probe_basis(n: vec3f) -> mat3x3f {
@@ -1274,7 +1277,7 @@ fn src_gi_bin_c1(
   let octE = ((vec2f(octCell) + vec2f(0.5) + jitter) * (1.0 / ${SRC_GI_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
   let localDir = src_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
   let dir = normalize(src_probe_basis(n0) * localDir);
-  let bin = src_dir_bin64(dir);
+  let bin = src_spatial_dir_bin64(dir, c1Coord, c1Dims);
   let slot = atomicAdd(&c1_sort_state[192u], 1u);
   if (slot < arrayLength(&c1_unsorted)) {
     c1_unsorted[slot] = (bin << 24u) | (rayIdx & 0x00ffffffu);
@@ -1356,11 +1359,11 @@ fn src_gi_scatter_c1(@builtin(global_invocation_id) gid: vec3u) {
 `;
 }
 
-/** Coherent world-direction-sorted pure CWBVH-8 trace for Near Cascade C1 (~50 VGPRs, coneLodMinT = 0.65). */
+/** Coherent world-direction-sorted pure CWBVH-8 trace for Near Cascade C1 (~50 VGPRs, coneLodMinT = 0.35). */
 export function srcGiTraceSortedC1Wgsl(withWpo = false): string {
   return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
-${srcCore8HelperWgsl(withWpo, 0.65, 1, true)}
+${srcCore8HelperWgsl(withWpo, 0.35, 1, true)}
 
 @group(0) @binding(0) var<uniform> src_params: SrcGiParams;
 @group(0) @binding(1) var<storage, read> c1_probes: array<SrcGiProbeGeometry>;
