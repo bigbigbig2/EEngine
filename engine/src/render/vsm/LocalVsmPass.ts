@@ -191,6 +191,10 @@ export class LocalVsmPass {
   private casterSnapshotEpoch = -1;
   private committedCasterVersion = -1;
   private committedStreamingContentRevision = -1;
+  private readonly lastDemandView = new Float32Array(16);
+  private readonly lastDemandCamPos = new Float32Array(4);
+  private lastDemandKey = "";
+  private staticDemandFrames = 0;
   private generation = 0;
   private destroyed = false;
 
@@ -575,6 +579,52 @@ export class LocalVsmPass {
     this.constantsU32[29] = plan.staticSceneVersion >>> 0;
     const compPoolCount = revertDynamic ? 0 : localVsmCompositeSlotQuota(localSlotCount);
     this.constantsU32[30] = ((dirtyBudget & 0xffff) | ((compPoolCount & 0xffff) << 16)) >>> 0;
+    const windEnabled = Boolean(inputs.runtime.nativeMaterials?.hasWindAnimated);
+    const demandKey = `${inputs.width}x${inputs.height}:${plan.lightCount}:${plan.faceCount}:${plan.staticSceneVersion}:${localSlotCount}`;
+    const viewMat = inputs.viewMatrix;
+    let cameraUnchanged =
+      viewMat !== undefined &&
+      this.lastDemandKey === demandKey &&
+      Math.abs(this.lastDemandCamPos[0]! - inputs.cameraPosition[0]) <= 1e-6 &&
+      Math.abs(this.lastDemandCamPos[1]! - inputs.cameraPosition[1]) <= 1e-6 &&
+      Math.abs(this.lastDemandCamPos[2]! - inputs.cameraPosition[2]) <= 1e-6 &&
+      Math.abs(this.lastDemandCamPos[3]! - inputs.tanHalfFovY) <= 1e-6;
+    if (cameraUnchanged && viewMat !== undefined) {
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(this.lastDemandView[i]! - viewMat[i]!) > 1e-6) {
+          cameraUnchanged = false;
+          break;
+        }
+      }
+    }
+    const canKeepDemand =
+      cameraUnchanged &&
+      !needInitSnapshots &&
+      !checkCasterDamage &&
+      !forceGlobalSceneInvalidate &&
+      !windEnabled &&
+      movedLightCount === 0 &&
+      !plan.anyTransformChanged &&
+      plan.lightCount > 0;
+    if (canKeepDemand) {
+      this.staticDemandFrames++;
+    } else {
+      this.staticDemandFrames = 0;
+      this.lastDemandKey = demandKey;
+      this.lastDemandCamPos[0] = inputs.cameraPosition[0];
+      this.lastDemandCamPos[1] = inputs.cameraPosition[1];
+      this.lastDemandCamPos[2] = inputs.cameraPosition[2];
+      this.lastDemandCamPos[3] = inputs.tanHalfFovY;
+      if (viewMat !== undefined) {
+        for (let i = 0; i < 16; i++) {
+          this.lastDemandView[i] = viewMat[i]!;
+        }
+      }
+    }
+    // Union 2 TAA jitter phases into requested_bits (frames 0..1), then skip full-screen demand on static frames >= 2.
+    const keepRequestedBits = this.staticDemandFrames >= 1;
+    const skipStaticDemand = this.staticDemandFrames >= 2;
+
     const ctrlLow =
       (needInitSnapshots ? 1 : 0) |
       (checkCasterDamage ? 2 : 0) |
@@ -583,7 +633,8 @@ export class LocalVsmPass {
       (plan.anyTransformChanged ? 16 : 0) |
       (revertDynamicF2 ? 64 : 0) |
       (revertPcssQuality ? 256 : 0) |
-      (inputs.runtime.nativeMaterials?.hasWindAnimated ? 128 : 0);
+      (keepRequestedBits ? 512 : 0) |
+      (windEnabled ? 128 : 0);
     this.constantsU32[31] = ((highWaterCount << 10) | ctrlLow) >>> 0;
 
     const constantsBuf = this.resources.getBuffer("constants");
@@ -639,7 +690,6 @@ export class LocalVsmPass {
     const cullPipe = this.cullPipeline!.requirePrepared();
     const clearAtlasPipe = this.clearAtlasPipeline!.requirePrepared();
     const flushScratchPipe = this.flushScratchPipeline!.requirePrepared();
-    const windEnabled = Boolean(inputs.runtime.nativeMaterials?.hasWindAnimated);
     const wind = inputs.mainExecution.globalWindOwner.bindings;
     const [rasterBackPipe, rasterNonePipe, rasterDynBackPipe, rasterDynNonePipe] = (windEnabled
       ? this.windRasterPipelines!
@@ -727,9 +777,11 @@ export class LocalVsmPass {
 
     this.usedSubgroupDemand=subgroupReady;
     this.demandWords=totalWords;
-    allocPass.setPipeline(demandPipe);
-    allocPass.setBindGroup(0, demandGroup);
-    allocPass.dispatchWorkgroups(Math.ceil(qW / 8), Math.ceil(qH / 8));
+    if (!skipStaticDemand) {
+      allocPass.setPipeline(demandPipe);
+      allocPass.setBindGroup(0, demandGroup);
+      allocPass.dispatchWorkgroups(Math.ceil(qW / 8), Math.ceil(qH / 8));
+    }
 
     allocPass.setPipeline(touchPipe);
     allocPass.setBindGroup(

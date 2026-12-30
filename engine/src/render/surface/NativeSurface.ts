@@ -783,19 +783,21 @@ export class NativeSurface {
       Number(this.device.limits.maxStorageBufferBindingSize)
     );
     const hasSlab2 = previous.slab2Cap > 0;
+    const maxPixels = slot.width * slot.height;
+    const addHeadroom = (px: number) =>
+      maxPixels >= 262144 ? Math.min(maxPixels, Math.ceil(px * 1.18) + 4096) : px;
+    const obsS1 = addHeadroom(observation.slab1Pixels);
+    const snapFullS1 = !hasSlab2 && maxPixels >= 262144 && obsS1 >= Math.floor(maxPixels * 0.45) ? maxPixels : obsS1;
+    const obsS2 = Math.min(obsS1, addHeadroom(observation.slab2Pixels ?? 0));
     const next = planSparseTileClosurePool(slot.width, slot.height, true, hasSlab2, {
       maxStorageBytes,
       hasEon: previous.eonBytes > 0,
       hasSlab1: true,
       hasF90Tail: previous.f90TailWordBase > 0,
       ...(hasSlab2
-        ? { observedDualSlabPixels: [observation.slab1Pixels, observation.slab2Pixels ?? 0] as const }
-        : { observedSingleSlabPixels: observation.slab1Pixels })
+        ? { observedDualSlabPixels: [obsS1, obsS2] as const }
+        : { observedSingleSlabPixels: snapFullS1 })
     });
-    const growsBytes = next.totalBytes > previous.totalBytes || next.ctrlBytes > previous.ctrlBytes;
-    if (growsBytes && (governor.budgetBytes === null || governor.softWatermarkBytes === null)) {
-      return slot;
-    }
     this.closureCapacityObservation = null;
     if (
       !next.fullSlab1Wave0 ||

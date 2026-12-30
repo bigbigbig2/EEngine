@@ -24,8 +24,15 @@ import {
   packSolidGlassParams,
   SOLID_GLASS_ENV_CUBE_BYTES,
   SOLID_GLASS_PARAMS_BYTES,
+  SOLID_GLASS_REFL_INDIRECT_BYTES,
+  SOLID_GLASS_REFL_SCATTER_ARGS_OFFSET,
+  SOLID_GLASS_REFL_STATE_BYTES,
+  SOLID_GLASS_REFL_TRACE_ARGS_OFFSET,
   solidGlassClassifyTilesWgsl,
   solidGlassEnvProbeWgsl,
+  solidGlassReflPrefixWgsl,
+  solidGlassReflScatterWgsl,
+  solidGlassReflTraceCompactWgsl,
   solidGlassRefractionWgsl,
   solidGlassTraceWgsl,
   planSolidGlassTileSlices,
@@ -49,6 +56,14 @@ interface TracePipelineEntry {
   readonly g1Layout: GPUBindGroupLayout;
   readonly ready: Promise<void>;
   pipeline?: GPUComputePipeline;
+}
+
+interface ReflSortPipelinesEntry {
+  readonly prefixLayout: GPUBindGroupLayout;
+  readonly scatterLayout: GPUBindGroupLayout;
+  readonly ready: Promise<void>;
+  prefixPipeline?: GPUComputePipeline;
+  scatterPipeline?: GPUComputePipeline;
 }
 
 interface ClassifyPipelineEntry {
@@ -153,6 +168,8 @@ export class SolidGlassRefractionPass {
   private readonly classifyPipelines = new Map<boolean, ClassifyPipelineEntry>();
   private envProbePipelineEntry: ClassifyPipelineEntry | null = null;
   private readonly tracePipelineEntries = new Map<string, TracePipelineEntry>();
+  private readonly reflCompactTraceEntries = new Map<string, TracePipelineEntry>();
+  private reflSortEntry: ReflSortPipelinesEntry | null = null;
   private readonly pipelines = new Map<string, PipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly tracked = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
@@ -196,6 +213,12 @@ export class SolidGlassRefractionPass {
   private traceRecordsBytes = 0;
   private traceRecordTiles = 0;
   private traceRecordDeltaDirection = false;
+  private reflStateBuf: GPUBuffer | null = null;
+  private reflIndirectBuf: GPUBuffer | null = null;
+  private reflUnsortedBuf: GPUBuffer | null = null;
+  private reflSortedBuf: GPUBuffer | null = null;
+  private reflJobsCapacity = 0;
+  private reflJobsBytes = 0;
   private glassSourceOwner: GPULightCollection | undefined;
   private glassSourceRevision = -1;
   private glassSourceIds: Uint32Array | undefined;
@@ -233,6 +256,9 @@ export class SolidGlassRefractionPass {
       SHARED_SHADOW_VOLUME_PARAMS_BYTES +
       GI_CWBVH8_SHADOW_OPTICS_BYTES +
       this.traceRecordsBytes +
+      (this.reflStateBuf?.size ?? 0) +
+      (this.reflIndirectBuf?.size ?? 0) +
+      this.reflJobsBytes * 2 +
       (this.opticalPendingBuffer?.size ?? 0)
     );
   }
@@ -297,7 +323,11 @@ export class SolidGlassRefractionPass {
       this.neutralShvParams === null &&
       this.neutralOpticsBuf === null &&
       this.dummyVmotionOutTex === null &&
-      this.traceRecordsBuf === null
+      this.traceRecordsBuf === null &&
+      this.reflStateBuf === null &&
+      this.reflIndirectBuf === null &&
+      this.reflUnsortedBuf === null &&
+      this.reflSortedBuf === null
     ) {
       return;
     }
@@ -311,6 +341,10 @@ export class SolidGlassRefractionPass {
     this.releaseTracked(this.neutralOpticsBuf, immediate);
     this.releaseTracked(this.dummyVmotionOutTex, immediate);
     this.releaseTracked(this.traceRecordsBuf, immediate);
+    this.releaseTracked(this.reflStateBuf, immediate);
+    this.releaseTracked(this.reflIndirectBuf, immediate);
+    this.releaseTracked(this.reflUnsortedBuf, immediate);
+    this.releaseTracked(this.reflSortedBuf, immediate);
     this.paramsBuf = null;
     this.envCubeBuf = null;
     this.activeTilesTex = null;
@@ -327,6 +361,12 @@ export class SolidGlassRefractionPass {
     this.traceRecordsBuf = null;
     this.traceRecordsBytes = 0;
     this.traceRecordTiles = 0;
+    this.reflStateBuf = null;
+    this.reflIndirectBuf = null;
+    this.reflUnsortedBuf = null;
+    this.reflSortedBuf = null;
+    this.reflJobsCapacity = 0;
+    this.reflJobsBytes = 0;
     this.traceRecordDeltaDirection=false;
     this.uploadedGlassSourceBuffer=null;this.uploadedGlassSourceDirectory=null;
     this.glassSourceOwner=undefined;this.glassSourceRevision=-1;this.glassSourceIds=undefined;this.glassSourceMaterials=undefined;this.glassSourceDirectory=null;
@@ -528,9 +568,126 @@ export class SolidGlassRefractionPass {
     return {buf:this.traceRecordsBuf,maxTiles:this.traceRecordTiles};
   }
 
-  private ensureTracePipeline(priority = PipelineCompilationPriority.Normal, withWpo = false, partial = false): TracePipelineEntry {
+  private ensureReflCompactBuffers(maxTiles: number): {
+    readonly stateBuf: GPUBuffer;
+    readonly indirectBuf: GPUBuffer;
+    readonly unsortedBuf: GPUBuffer;
+    readonly sortedBuf: GPUBuffer;
+  } {
+    if (this.reflStateBuf === null) {
+      this.reflStateBuf = this.device.createBuffer({
+        label: "SolidGlassRefraction/refl-sort-state",
+        size: SOLID_GLASS_REFL_STATE_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      this.track(this.reflStateBuf, "buffer", SOLID_GLASS_REFL_STATE_BYTES, this.reflStateBuf.label);
+    }
+    if (this.reflIndirectBuf === null) {
+      this.reflIndirectBuf = this.device.createBuffer({
+        label: "SolidGlassRefraction/refl-sort-indirect",
+        size: SOLID_GLASS_REFL_INDIRECT_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      });
+      this.track(this.reflIndirectBuf, "buffer", SOLID_GLASS_REFL_INDIRECT_BYTES, this.reflIndirectBuf.label);
+    }
+    const maxJobs = Math.max(64, maxTiles * 64);
+    const bytes = maxJobs * 8;
+    if (this.reflUnsortedBuf === null || this.reflSortedBuf === null || this.reflJobsCapacity < maxJobs || this.reflJobsCapacity > maxJobs * 2) {
+      this.releaseTracked(this.reflUnsortedBuf, false);
+      this.releaseTracked(this.reflSortedBuf, false);
+      this.reflUnsortedBuf = this.device.createBuffer({
+        label: `SolidGlassRefraction/refl-jobs-unsorted (${maxJobs})`,
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE
+      });
+      this.reflSortedBuf = this.device.createBuffer({
+        label: `SolidGlassRefraction/refl-jobs-sorted (${maxJobs})`,
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE
+      });
+      this.reflJobsCapacity = maxJobs;
+      this.reflJobsBytes = bytes;
+      this.track(this.reflUnsortedBuf, "buffer", bytes, this.reflUnsortedBuf.label);
+      this.track(this.reflSortedBuf, "buffer", bytes, this.reflSortedBuf.label);
+      this.bindGroups.clear();
+    }
+    return {
+      stateBuf: this.reflStateBuf,
+      indirectBuf: this.reflIndirectBuf,
+      unsortedBuf: this.reflUnsortedBuf,
+      sortedBuf: this.reflSortedBuf
+    };
+  }
+
+  private ensureReflSortPipelines(priority = PipelineCompilationPriority.Normal): ReflSortPipelinesEntry {
+    if (this.reflSortEntry !== null) {
+      return this.reflSortEntry;
+    }
+    const prefixLayout = this.device.createBindGroupLayout({
+      label: "SolidGlassRefraction/refl-prefix-g0",
+      entries: [
+        { binding: 0, visibility: COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: COMPUTE, buffer: { type: "storage" } }
+      ]
+    });
+    const scatterLayout = this.device.createBindGroupLayout({
+      label: "SolidGlassRefraction/refl-scatter-g0",
+      entries: [
+        { binding: 0, visibility: COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: COMPUTE, buffer: { type: "storage" } }
+      ]
+    });
+    const entry: ReflSortPipelinesEntry = { prefixLayout, scatterLayout, ready: Promise.resolve() };
+    const ready = PipelineCompilationQueue.forDevice(this.device)
+      .run(
+        async () => {
+          const [prefixPipe, scatterPipe] = await Promise.all([
+            this.device.createComputePipelineAsync({
+              label: "SolidGlassRefraction/refl-prefix",
+              layout: this.device.createPipelineLayout({ bindGroupLayouts: [prefixLayout] }),
+              compute: {
+                module: this.device.createShaderModule({ label: "SolidGlassRefraction/refl-prefix", code: solidGlassReflPrefixWgsl() }),
+                entryPoint: "main"
+              }
+            }),
+            this.device.createComputePipelineAsync({
+              label: "SolidGlassRefraction/refl-scatter",
+              layout: this.device.createPipelineLayout({ bindGroupLayouts: [scatterLayout] }),
+              compute: {
+                module: this.device.createShaderModule({ label: "SolidGlassRefraction/refl-scatter", code: solidGlassReflScatterWgsl() }),
+                entryPoint: "main"
+              }
+            })
+          ]);
+          return [prefixPipe, scatterPipe] as const;
+        },
+        "SolidGlassRefraction/refl-sort",
+        priority
+      )
+      .then(([prefixPipe, scatterPipe]) => {
+        entry.prefixPipeline = prefixPipe;
+        entry.scatterPipeline = scatterPipe;
+      })
+      .catch((error) => {
+        if (this.reflSortEntry === entry) {
+          this.reflSortEntry = null;
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.reflSortEntry = entry;
+    return entry;
+  }
+
+  private ensureReflCompactTracePipeline(
+    priority = PipelineCompilationPriority.Normal,
+    withWpo = false,
+    partial = false
+  ): TracePipelineEntry {
     const key = `${withWpo}/${partial}`;
-    const existing = this.tracePipelineEntries.get(key);
+    const existing = this.reflCompactTraceEntries.get(key);
     if (existing !== undefined) return existing;
     const read = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -538,16 +695,92 @@ export class SolidGlassRefractionPass {
       buffer: { type: "read-only-storage" }
     });
     const g0Layout = this.device.createBindGroupLayout({
-      label: "SolidGlassRefraction/trace-g0",
+      label: "SolidGlassRefraction/refl-compact-trace-g0",
       entries: [
         { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
         { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint" } },
         { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
-        { binding: 3, visibility: COMPUTE, texture: { sampleType: "depth" } },
-        { binding: 4, visibility: COMPUTE, texture: { sampleType: "uint" } },
-        { binding: 5, visibility: COMPUTE, buffer: { type: "storage" } },
-        { binding: 6, visibility: COMPUTE, buffer: { type: "uniform" } }
+        { binding: 3, visibility: COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 4, visibility: COMPUTE, buffer: { type: "storage" } },
+        { binding: 5, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 6, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
       ]
+    });
+    const g1Layout = this.device.createBindGroupLayout({
+      label: "SolidGlassRefraction/refl-compact-trace-g1-core8",
+      entries: [
+        read(0),
+        partial ? { binding: 1, visibility: COMPUTE, buffer: { type: "storage" } } : read(1),
+        read(2),
+        read(3),
+        { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } },
+        ...core8WindLayout(withWpo)
+      ]
+    });
+    const entry: TracePipelineEntry = { g0Layout, g1Layout, ready: Promise.resolve() };
+    const code = solidGlassReflTraceCompactWgsl(withWpo, partial);
+    const ready = PipelineCompilationQueue.forDevice(this.device)
+      .run(
+        async () => {
+          const module = this.device.createShaderModule({
+            label: "SolidGlassRefraction/refl-compact-trace",
+            code
+          });
+          return await this.device.createComputePipelineAsync({
+            label: "SolidGlassRefraction/refl-compact-trace",
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [g0Layout, g1Layout] }),
+            compute: { module, entryPoint: "main" }
+          });
+        },
+        "SolidGlassRefraction/refl-compact-trace",
+        priority
+      )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.reflCompactTraceEntries.get(key) === entry) {
+          this.reflCompactTraceEntries.delete(key);
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.reflCompactTraceEntries.set(key, entry);
+    return entry;
+  }
+
+  private ensureTracePipeline(
+    priority = PipelineCompilationPriority.Normal,
+    withWpo = false,
+    partial = false,
+    compactRefl = false
+  ): TracePipelineEntry {
+    const key = `${withWpo}/${partial}/${compactRefl}`;
+    const existing = this.tracePipelineEntries.get(key);
+    if (existing !== undefined) return existing;
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "read-only-storage" }
+    });
+    const g0Entries: GPUBindGroupLayoutEntry[] = [
+      { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+      { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint" } },
+      { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
+      { binding: 3, visibility: COMPUTE, texture: { sampleType: "depth" } },
+      { binding: 4, visibility: COMPUTE, texture: { sampleType: "uint" } },
+      { binding: 5, visibility: COMPUTE, buffer: { type: "storage" } },
+      { binding: 6, visibility: COMPUTE, buffer: { type: "uniform" } },
+      ...(compactRefl
+        ? [
+            { binding: 7, visibility: COMPUTE, buffer: { type: "storage" as const } },
+            { binding: 8, visibility: COMPUTE, buffer: { type: "storage" as const } }
+          ]
+        : [])
+    ];
+    const g0Layout = this.device.createBindGroupLayout({
+      label: "SolidGlassRefraction/trace-g0",
+      entries: g0Entries
     });
     const g1Layout = this.device.createBindGroupLayout({
       label: "SolidGlassRefraction/trace-g1-core8",
@@ -561,7 +794,7 @@ export class SolidGlassRefractionPass {
       ]
     });
     const entry: TracePipelineEntry = { g0Layout, g1Layout, ready: Promise.resolve() };
-    const code = solidGlassTraceWgsl(false, withWpo, partial);
+    const code = solidGlassTraceWgsl(false, withWpo, partial, compactRefl);
     const ready = PipelineCompilationQueue.forDevice(this.device)
       .run(
         async () => {
@@ -740,7 +973,18 @@ export class SolidGlassRefractionPass {
     const key = this.pipelineKey(options.withCwbvh, options.withFog, lightingTerms, withSharc, options.withWpo, options.rgbExtinction, options.directionalIncident);
     const classifyEntry = this.ensureClassifyPipeline(lightingTerms, priority);
     const envProbeEntry = this.ensureEnvProbePipeline(priority);
-    const traceWait = options.withCwbvh ? this.ensureTracePipeline(priority, options.withWpo, options.partial).ready : Promise.resolve();
+    const compactRefl = options.withCwbvh && maxStorage >= (options.withWpo ? 8 : 7);
+    const traceWait = options.withCwbvh
+      ? Promise.all([
+          this.ensureTracePipeline(priority, options.withWpo, options.partial, compactRefl).ready,
+          ...(compactRefl
+            ? [
+                this.ensureReflSortPipelines(priority).ready,
+                this.ensureReflCompactTracePipeline(priority, options.withWpo, options.partial).ready
+              ]
+            : [])
+        ])
+      : Promise.resolve();
     const existing = this.pipelines.get(key);
     if (existing !== undefined) {
       return Promise.all([classifyEntry.ready, envProbeEntry.ready, traceWait, existing.ready]).then(() => undefined);
@@ -874,8 +1118,11 @@ export class SolidGlassRefractionPass {
     if(withFog&&((input.fog?.scatterExtinction3d!=null)!==(input.fog?.integratedTransmittance3d!=null)))throw new Error("Glass chromatic medium product incomplete");
     const minSharcStorage = (withCwbvh ? 2 : 1) + 1 + 4 + (lightingTerms ? 1 : 0)+1+Number(directionalIncident);
     const hasSharcData = withCwbvh && input.sharc != null && maxStorage >= minSharcStorage;
+    const compactRefl = withCwbvh && maxStorage >= (withWpo ? 8 : 7);
     const classifyEntry = this.ensureClassifyPipeline(lightingTerms, PipelineCompilationPriority.Material);
-    const traceEntry = withCwbvh ? this.ensureTracePipeline(PipelineCompilationPriority.Material, withWpo, partial) : null;
+    const traceEntry = withCwbvh ? this.ensureTracePipeline(PipelineCompilationPriority.Material, withWpo, partial, compactRefl) : null;
+    const reflSortEntry = compactRefl ? this.ensureReflSortPipelines(PipelineCompilationPriority.Material) : null;
+    const reflCompactEntry = compactRefl ? this.ensureReflCompactTracePipeline(PipelineCompilationPriority.Material, withWpo, partial) : null;
     // R1.02: When GI is warming up (input.sharc === null), reuse an already-prepared or in-flight
     // `withSharc = true` pipeline (`1/1/0/1`) with neutral dummy SHaRC bindings and uniform `hasSharc = false`
     // instead of compiling a throwaway `1/1/0/0` (~6.2 s) pipeline that dies the moment GI activates.
@@ -1020,12 +1267,27 @@ export class SolidGlassRefractionPass {
 
     let traceG0: GPUBindGroup | null = null;
     let traceG1: GPUBindGroup | null = null;
+    let reflCompactBufs: ReturnType<SolidGlassRefractionPass["ensureReflCompactBuffers"]> | null = null;
+    let reflPrefixG0: GPUBindGroup | null = null;
+    let reflScatterG0: GPUBindGroup | null = null;
+    let reflTraceG0: GPUBindGroup | null = null;
+    let reflTraceG1: GPUBindGroup | null = null;
     let g1: GPUBindGroup | null = null;
     if (withCwbvh && traceEntry !== null) {
       const shadowOpts = {
         optics: input.shadowOpticsBuffer ?? undefined,
         smoothNormals: !revert
       };
+      if (compactRefl) {
+        if (
+          reflSortEntry?.prefixPipeline === undefined ||
+          reflSortEntry?.scatterPipeline === undefined ||
+          reflCompactEntry?.pipeline === undefined
+        ) {
+          return false;
+        }
+        reflCompactBufs = this.ensureReflCompactBuffers(traceRec.maxTiles);
+      }
       const traceGlobals: readonly GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: res.paramsBuf } },
         { binding: 1, resource: glassGbufView },
@@ -1033,7 +1295,13 @@ export class SolidGlassRefractionPass {
         { binding: 3, resource: opaqueDepthView },
         { binding: 4, resource: res.activeTilesView },
         { binding: 5, resource: { buffer: traceRec.buf } },
-        { binding: 6, resource: { buffer: res.envCubeBuf } }
+        { binding: 6, resource: { buffer: res.envCubeBuf } },
+        ...(reflCompactBufs !== null
+          ? [
+              { binding: 7, resource: { buffer: reflCompactBufs.unsortedBuf } },
+              { binding: 8, resource: { buffer: reflCompactBufs.stateBuf } }
+            ]
+          : [])
       ];
       traceG1 = input.shadowQuery!.encodeInlineCore8ShadowGroup(input.command, traceEntry.g1Layout, shadowOpts);
       if (traceG1 === null) {
@@ -1043,6 +1311,40 @@ export class SolidGlassRefractionPass {
         layout: traceEntry.g0Layout,
         entries: traceGlobals
       });
+      if (reflCompactBufs !== null && reflSortEntry !== null && reflCompactEntry !== null) {
+        reflPrefixG0 = this.bindGroups.create(this.device, {
+          layout: reflSortEntry.prefixLayout,
+          entries: [
+            { binding: 0, resource: { buffer: reflCompactBufs.stateBuf } },
+            { binding: 1, resource: { buffer: reflCompactBufs.unsortedBuf } },
+            { binding: 2, resource: { buffer: reflCompactBufs.indirectBuf } }
+          ]
+        });
+        reflScatterG0 = this.bindGroups.create(this.device, {
+          layout: reflSortEntry.scatterLayout,
+          entries: [
+            { binding: 0, resource: { buffer: reflCompactBufs.stateBuf } },
+            { binding: 1, resource: { buffer: reflCompactBufs.unsortedBuf } },
+            { binding: 2, resource: { buffer: reflCompactBufs.sortedBuf } }
+          ]
+        });
+        reflTraceG0 = this.bindGroups.create(this.device, {
+          layout: reflCompactEntry.g0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: glassGbufView },
+            { binding: 2, resource: glassDepthView },
+            { binding: 3, resource: res.activeTilesView },
+            { binding: 4, resource: { buffer: traceRec.buf } },
+            { binding: 5, resource: { buffer: reflCompactBufs.sortedBuf } },
+            { binding: 6, resource: { buffer: reflCompactBufs.stateBuf } }
+          ]
+        });
+        reflTraceG1 = input.shadowQuery!.encodeInlineCore8ShadowGroup(input.command, reflCompactEntry.g1Layout, shadowOpts);
+        if (reflTraceG1 === null) {
+          return false;
+        }
+      }
       g1 = input.shadowQuery!.encodeInlineCore8ShadeGroup(
         input.command,
         entry.layouts[1]!,
@@ -1176,6 +1478,9 @@ export class SolidGlassRefractionPass {
       classifyPass.end();
 
       if (withCwbvh && traceEntry?.pipeline !== undefined && traceG0 !== null && traceG1 !== null) {
+        if (reflCompactBufs !== null) {
+          input.command.gpu_encoder.clearBuffer(reflCompactBufs.stateBuf, 0, SOLID_GLASS_REFL_STATE_BYTES);
+        }
         const tracePass = beginNativeComputePass(input.command.gpu_encoder, 386, {
           label: "Transparency/SolidGlassRefract"
         });
@@ -1183,6 +1488,27 @@ export class SolidGlassRefractionPass {
         tracePass.setBindGroup(0, traceG0);
         tracePass.setBindGroup(1, traceG1);
         tracePass.dispatchWorkgroupsIndirect(res.indirectArgsBuf, 0);
+        if (
+          reflCompactBufs !== null &&
+          reflSortEntry?.prefixPipeline !== undefined &&
+          reflSortEntry?.scatterPipeline !== undefined &&
+          reflCompactEntry?.pipeline !== undefined &&
+          reflPrefixG0 !== null &&
+          reflScatterG0 !== null &&
+          reflTraceG0 !== null &&
+          reflTraceG1 !== null
+        ) {
+          tracePass.setPipeline(reflSortEntry.prefixPipeline);
+          tracePass.setBindGroup(0, reflPrefixG0);
+          tracePass.dispatchWorkgroups(1);
+          tracePass.setPipeline(reflSortEntry.scatterPipeline);
+          tracePass.setBindGroup(0, reflScatterG0);
+          tracePass.dispatchWorkgroupsIndirect(reflCompactBufs.indirectBuf, SOLID_GLASS_REFL_SCATTER_ARGS_OFFSET);
+          tracePass.setPipeline(reflCompactEntry.pipeline);
+          tracePass.setBindGroup(0, reflTraceG0);
+          tracePass.setBindGroup(1, reflTraceG1);
+          tracePass.dispatchWorkgroupsIndirect(reflCompactBufs.indirectBuf, SOLID_GLASS_REFL_TRACE_ARGS_OFFSET);
+        }
         tracePass.end();
       }
 
@@ -1215,6 +1541,8 @@ export class SolidGlassRefractionPass {
     this.classifyPipelines.clear();
     this.envProbePipelineEntry = null;
     this.tracePipelineEntries.clear();
+    this.reflCompactTraceEntries.clear();
+    this.reflSortEntry = null;
     this.pipelines.clear();
     this.bindGroups.clear();
     this.linearSamplerObj = null;

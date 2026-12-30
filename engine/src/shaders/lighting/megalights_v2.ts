@@ -46,7 +46,9 @@ import {
   SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
   SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS,
   SPARSE_CLOSURE_DISPATCH_X_STRIDE,
-  SPARSE_CLOSURE_POOL_READ_WGSL
+  SPARSE_CLOSURE_POOL_META_V4,
+  SPARSE_CLOSURE_POOL_READ_WGSL,
+  SPARSE_CLOSURE_TILE_HEADER_V4
 } from "../../gpu/SparseTileClosurePoolAbi.js";
 import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
@@ -816,6 +818,7 @@ fn ml_vsm_qualified(shadowId:u32,light:vec3f,radius:f32,p:vec3f,camera:vec3f)->b
  if (ml_params.flags_frame.y & ML_FLAG_LIGHTS_MOVED) != 0u { return false; }
  ${includeLegacyClassifier ? `if ml_replay_partition_active{return shadowId<12u&&(ml_replay_partition&0x8000u)!=0u&&(ml_replay_partition&(1u<<shadowId))!=0u;}` : ""}
  if (ml_vsm_all_qualified_cached && ml_risk_nontrans_clear_cached) { return true; }
+ if (ml_vsm_all_qualified_cached) { return ml_vsm_omitted_clear(shadowId,light,max(radius,0.0),p,camera); }
  return local_vsm_primary_qualified(shadowId,light,p,camera)&&ml_vsm_omitted_clear(shadowId,light,max(radius,0.0),p,camera);
 }
 `:`
@@ -1646,6 +1649,10 @@ fn ml_eval_rect_analytic_fast_src(
   mat_diff: vec3f,
   mat_f0: vec3f,
   roughness: f32,
+  ltc_s: LtcSample,
+  diff_trans_cached: vec3f,
+  spec_f_cached: vec3f,
+  rough_diel: bool,
   diff_acc: ptr<function, vec3f>,
   spec_acc: ptr<function, vec3f>
 ) {
@@ -1656,21 +1663,14 @@ fn ml_eval_rect_analytic_fast_src(
   let light_col = rect_le_f * range_window * light_quadratic_smooth_factor(dot(d_center, d_center), src.quadratic_smooth) * ml_direct_visibility(normal, vis_dir);
   let f_diff = max(ltc_eval_rect_world(d_center, src.right_half, src.up_half, normal, view_dir, vec4f(1.0, 0.0, 0.0, 1.0), behind, true), 0.0);
   if (f_diff > 0.0) {
-    let nov_r = clamp(dot(normal, view_dir), 0.001, 1.0);
-    let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
-    let diff_trans = select(vec3f(1.0), openpbr_dielectric_diffuse_trans(mat_f0, mat_f0, nov_r, roughness, false, revert_m1_openpbr, ml_base_f90), ml_base_f90 > 0.0);
-    *diff_acc += light_col * (mat_diff * diff_trans) * f_diff;
+    *diff_acc += light_col * (mat_diff * diff_trans_cached) * f_diff;
   }
-  let ltc_s = ltc_sample_ggx(roughness, clamp(dot(normal, view_dir), 0.001, 1.0));
-  let rough_diel = roughness >= 0.72 && max(mat_f0.r, max(mat_f0.g, mat_f0.b)) <= 0.06;
   var f_spec = f_diff;
   if (!rough_diel) {
     f_spec = max(ltc_eval_rect_world(d_center, src.right_half, src.up_half, normal, view_dir, ltc_s.inv_m, behind, false), 0.0);
   }
   if (f_spec > 0.0) {
-    let ltc_e = max(ltc_s.norm.x + ltc_s.norm.y, 1.0e-4);
-    let spec_f = (mat_f0 * ltc_s.norm.x + vec3f(ml_base_f90 * ltc_s.norm.y)) * (vec3f(1.0) + mat_f0 * (1.0 / ltc_e - 1.0));
-    *spec_acc += light_col * spec_f * f_spec;
+    *spec_acc += light_col * spec_f_cached * f_spec;
   }
 }
 `;
@@ -1748,8 +1748,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
 
+  let np = dims.x * dims.y;
   let pi = pixel.y * dims.x + pixel.x;
-  let base_word = pi * 3u;
   let words_needed = (local_shadow_cnt + 3u) >> 2u;
   let all_stoch = (ml_params.flags_frame.y & ML_FLAG_ALL_STOCHASTIC) != 0u;
   let abi_ok =
@@ -1758,9 +1758,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     (local_data.frame == local_parameters.context.y);
   let mode = local_data.mode;
   if (all_stoch || !abi_ok || mode == 0u) {
-    det_vsm_vis[base_word] = 0xffffffffu;
-    if (words_needed > 1u) { det_vsm_vis[base_word + 1u] = 0xffffffffu; }
-    if (words_needed > 2u) { det_vsm_vis[base_word + 2u] = 0xffffffffu; }
+    det_vsm_vis[pi] = 0xffffffffu;
+    if (words_needed > 1u) { det_vsm_vis[np + pi] = 0xffffffffu; }
+    if (words_needed > 2u) { det_vsm_vis[2u * np + pi] = 0xffffffffu; }
     return;
   }
 
@@ -1875,9 +1875,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       vis2 |= vb << ((shid - 8u) * 8u);
     }
   }
-  det_vsm_vis[base_word] = vis0;
-  if (words_needed > 1u) { det_vsm_vis[base_word + 1u] = vis1; }
-  if (words_needed > 2u) { det_vsm_vis[base_word + 2u] = vis2; }
+  det_vsm_vis[pi] = vis0;
+  if (words_needed > 1u) { det_vsm_vis[np + pi] = vis1; }
+  if (words_needed > 2u) { det_vsm_vis[2u * np + pi] = vis2; }
 }
 `;
 }
@@ -1936,6 +1936,8 @@ var<workgroup> wg_det_part: array<u32, 64>;
 var<workgroup> wg_det_dem: array<atomic<u32>, 8>;
 var<workgroup> wg_ext_lo: atomic<u32>;
 var<workgroup> wg_ext_hi: atomic<u32>;
+var<workgroup> wg_fast_s1_active: u32;
+var<workgroup> wg_fast_eon_active: u32;
 ${ML_EXTENDED_RADIANCE_WGSL}
 
 fn ml_write_det(pi: u32, np: u32, d: vec2u, s: vec2u, demand: bool) {
@@ -1975,6 +1977,22 @@ fn main(
   let np = dims.x * dims.y;
   let wg_batch = (dims.x & 7u) == 0u;
   let lid = lane.y * 8u + lane.x;
+  if (lid == 0u) {
+    let tiles_x = deferred_closure_pool[0u].x;
+    let s1_cap = deferred_closure_pool[1u].x;
+    var s1_on = 0u;
+    if (tiles_x != 0u && s1_cap != 0u) {
+      let tidx = group.y * tiles_x + group.x;
+      let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tidx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+      if (h_v4 < arrayLength(&deferred_closure_pool) && deferred_closure_pool[h_v4].w != 0u) {
+        s1_on = 1u;
+      }
+    }
+    wg_fast_s1_active = s1_on;
+    wg_fast_eon_active = select(0u, 1u, tiles_x != 0u && deferred_closure_pool[2u].x != 0u);
+  }
+  let tile_s1_active = workgroupUniformLoad(&wg_fast_s1_active) != 0u;
+  let tile_eon_active = workgroupUniformLoad(&wg_fast_eon_active) != 0u;
   let pixel = id.xy;
   let in_bounds = all(pixel < dims);
   let out_idx = select(0u, pixel.y * dims.x + pixel.x, in_bounds);
@@ -2012,7 +2030,10 @@ fn main(
 
   if (run_shading) {
     let rt2_y = rt2_px.y;
-    let pixel_s1 = closure_pool_load_slab1(pixel);
+    var pixel_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+    if (tile_s1_active) {
+      pixel_s1 = closure_pool_load_slab1(pixel);
+    }
     let independent = closure_slab1_independent_kind(pixel_s1) != 0u;
     let extended =
       independent ||
@@ -2032,7 +2053,18 @@ fn main(
       let normal = deferred_oct_decode(unpack2x16snorm(rt2_px.x));
       let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - world_pos, normal);
       ml_base_f90 = closure_slab1_f90(pixel_s1, deferred_base_f90(rt1_px.a));
-      let base_eon = select(closure_pool_eon_roughness(pixel), 0.0, (settings.source_payload.x & 256u) != 0u);
+      let base_eon = select(0.0, closure_pool_eon_roughness(pixel), tile_eon_active && (settings.source_payload.x & 256u) == 0u);
+      ${
+        hasDetRect
+          ? `let nov_fast = clamp(dot(normal, view_dir), 0.001, 1.0);
+      let revert_m1_fast = (settings.source_payload.x & 256u) != 0u;
+      let rect_diff_trans = select(vec3f(1.0), openpbr_dielectric_diffuse_trans(mat_f0, mat_f0, nov_fast, roughness, false, revert_m1_fast, ml_base_f90), ml_base_f90 > 0.0);
+      let rect_rough_diel = roughness >= 0.72 && max(mat_f0.r, max(mat_f0.g, mat_f0.b)) <= 0.06;
+      var rect_ltc_ready = false;
+      var rect_ltc_s = LtcSample(vec4f(1.0, 0.0, 0.0, 1.0), vec2f(1.0, 0.0));
+      var rect_spec_f = mat_f0;`
+          : ""
+      }
 
       var det_diff = vec3f(0.0);
       var det_spec = vec3f(0.0);
@@ -2053,11 +2085,10 @@ fn main(
       var vis1 = 0xffffffffu;
       var vis2 = 0xffffffffu;
       if (!all_stoch && abi_ok && mode != 0u && receives_shadow && local_shadow_cnt > 0u) {
-        let v_base = out_idx * 3u;
         let v_words = (min(local_shadow_cnt, 12u) + 3u) >> 2u;
-        vis0 = det_vsm_vis[v_base];
-        if (v_words > 1u) { vis1 = det_vsm_vis[v_base + 1u]; }
-        if (v_words > 2u) { vis2 = det_vsm_vis[v_base + 2u]; }
+        vis0 = det_vsm_vis[out_idx];
+        if (v_words > 1u) { vis1 = det_vsm_vis[np + out_idx]; }
+        if (v_words > 2u) { vis2 = det_vsm_vis[2u * np + out_idx]; }
       }`
           : ""
       }
@@ -2130,8 +2161,14 @@ fn main(
             }
             ${
               hasDetRect
-                ? `ml_geometric_vis = vec3f(r_vis);
-            ml_eval_rect_analytic_fast_src(slot, r_src, r_to_p, range_window, closest_q, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, &det_diff, &det_spec);`
+                ? `if (!rect_ltc_ready) {
+              rect_ltc_s = ltc_sample_ggx(roughness, nov_fast);
+              let ltc_e_c = max(rect_ltc_s.norm.x + rect_ltc_s.norm.y, 1.0e-4);
+              rect_spec_f = (mat_f0 * rect_ltc_s.norm.x + vec3f(ml_base_f90 * rect_ltc_s.norm.y)) * (vec3f(1.0) + mat_f0 * (1.0 / ltc_e_c - 1.0));
+              rect_ltc_ready = true;
+            }
+            ml_geometric_vis = vec3f(r_vis);
+            ml_eval_rect_analytic_fast_src(slot, r_src, r_to_p, range_window, closest_q, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, rect_ltc_s, rect_diff_trans, rect_spec_f, rect_rough_diel, &det_diff, &det_spec);`
                 : ""
             }
           } else {
@@ -2497,11 +2534,10 @@ fn main(
     ${
       precomputedVsm && localShadows
         ? `if (!all_stoch && abi_ok && mode != 0u && receives_shadow && local_shadow_cnt > 0u) {
-      let v_base = out_idx * 3u;
       let v_words = (min(local_shadow_cnt, 12u) + 3u) >> 2u;
-      vis0 = det_vsm_vis[v_base];
-      if (v_words > 1u) { vis1 = det_vsm_vis[v_base + 1u]; }
-      if (v_words > 2u) { vis2 = det_vsm_vis[v_base + 2u]; }
+      vis0 = det_vsm_vis[out_idx];
+      if (v_words > 1u) { vis1 = det_vsm_vis[np + out_idx]; }
+      if (v_words > 2u) { vis2 = det_vsm_vis[2u * np + out_idx]; }
     }`
         : ""
     }

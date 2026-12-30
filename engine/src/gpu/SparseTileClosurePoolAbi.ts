@@ -340,13 +340,13 @@ export function planSparseTileClosurePool(
   if (!hasSlab1 || slab1Cap >= maxTilePixels && (!hasSlab2 || slab2Cap >= maxTilePixels)) {
     maxWaves = 1;
   } else if (!hasSlab2 || slab2Cap >= slab1Cap) {
-    const s1LowCap = Math.max(64, Math.floor(slab1Cap / 16));
+    const s1LowCap = Math.max(64, slab1Cap - Math.max(64, Math.floor(slab1Cap / 8)));
     const eff0 = Math.max(1, (fullSlab1Wave0 ? slab1Cap : s1LowCap) - 63);
     const eff1 = Math.max(1, slab1Cap - 63);
     const remAfterWave0 = Math.max(0, maxTilePixels - eff0);
     maxWaves = Math.min(tileCount, 1 + Math.ceil(remAfterWave0 / eff1));
   } else {
-    const s1LowCap = Math.max(64, Math.floor(slab1Cap / 16));
+    const s1LowCap = Math.max(64, slab1Cap - Math.max(64, Math.floor(slab1Cap / 8)));
     const eff0 = Math.max(1, (fullSlab1Wave0 ? Math.min(slab1Cap, slab2Cap) : s1LowCap) - 63);
     const eff1 = Math.max(1, slab1Cap - 63);
     const eff2 = Math.max(1, slab2Cap - 63);
@@ -1325,6 +1325,14 @@ var<workgroup> wg_eon: array<u32,64>;
 
 fn prealloc_try_reserve(word_idx: u32, amount: u32, cap: u32) -> u32 {
   var cur = atomicLoad(&ctrl[word_idx]);
+  if (cur <= cap && amount + 4096u <= cap - cur) {
+    let prev = atomicAdd(&ctrl[word_idx], amount);
+    if (prev <= cap && amount <= cap - prev) {
+      return prev;
+    }
+    atomicSub(&ctrl[word_idx], amount);
+    cur = atomicLoad(&ctrl[word_idx]);
+  }
   loop {
     if (cur > cap || amount > cap - cur) {
       return 0xffffffffu;
@@ -1450,8 +1458,8 @@ fn pre_alloc_extended_tiles(
         let sparse_mode = s1_cap < tile_cap * 64u && !full_single_slab_wave0 && !full_dual_slab_wave0;
         let is_coat_tile = (tf & ${CLOSURE_TILE_FLAG_COAT}u) != 0u;
         let is_s2_tile = (tf & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u;
-        let s1_low_cap = max(64u, s1_cap >> 4u);
-        let s1_s2_cap = max(s1_low_cap, s1_cap - max(64u, s1_cap >> 2u));
+        let s1_low_cap = max(64u, s1_cap - max(64u, s1_cap >> 3u));
+        let s1_s2_cap = max(s1_low_cap, s1_cap - max(64u, s1_cap >> 4u));
         let eff_s1_cap = select(s1_cap, select(select(s1_low_cap, s1_s2_cap, is_s2_tile), s1_cap, is_coat_tile), sparse_mode);
 
         var ok = false;

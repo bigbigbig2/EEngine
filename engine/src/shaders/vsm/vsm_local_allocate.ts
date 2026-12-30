@@ -222,7 +222,7 @@ fn clear_frame(@builtin(global_invocation_id) gid: vec3u) {
   let total_entries = face_count * LOCAL_VSM_FACE_STRIDE;
   let total_words = (total_entries + 31u) / 32u;
 
-  if (i < total_words) {
+  if (i < total_words && (constants.partition_and_flags.w & 512u) == 0u) {
     requested_bits[i] = 0u;
   }
   if (i < 16u) {

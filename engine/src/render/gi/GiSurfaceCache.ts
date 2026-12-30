@@ -594,7 +594,7 @@ function dummyEnvironment(device: GPUDevice): GPUTextureView {
 const groups = (n: number) => Math.ceil(n / GI_SURFACE_CACHE_WORKGROUP);
 const RESET_GROUPS = groups(Math.max(GI_SURFACE_CACHE_N_BIRTH, GI_SURFACE_CACHE_U_CELLS_RESPONSE));
 const FULL_TABLE_GROUPS = groups(GI_SURFACE_CACHE_CAPACITY);
-const ACTIVE_BITSET_GROUPS = groups(GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS);
+const ACTIVE_BITSET_GROUPS = groups(GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4);
 
 /** Sun VSM sampling inputs (identical to `FogVsmInputs`). */
 export interface GiSunVsmInputs {
@@ -1639,11 +1639,11 @@ export class GiSurfaceCache extends GiGpuOwner {
     const fullLegacyRate = captureAmortizationOff("revert.gi-cache-rate");
     const rampEndSteps =
       cwbvhActiveForSettle && !revertRooflineSplit && !fullLegacyRate
-        ? 32
+        ? 16
         : GI_SURFACE_CACHE_RAMP_END_STEPS;
     const coldWarmupSteps =
       cwbvhActiveForSettle && !revertRooflineSplit && !fullLegacyRate
-        ? 20
+        ? 10
         : GI_SURFACE_CACHE_RAMP_START_STEPS;
     const sharcSteady =
       queueFix &&
@@ -1658,23 +1658,23 @@ export class GiSurfaceCache extends GiGpuOwner {
       ? GI_SURFACE_CACHE_U_CELLS_STEADY
       : revertRooflineSplit
         ? GI_SURFACE_CACHE_U_CELLS_SHARC_STEADY
-        : 2048;
-    // NVIDIA SHaRC small-batch stochastic maintenance: 2,048 cells steady, 4,096 cells during warmup / dirty motion
-    // so multi-bounce radiance populates indoor rooms & soffits rapidly without starving SHaRC cells.
+        : 1024;
+    // NVIDIA SHaRC small-batch stochastic maintenance: 1,024 cells steady, 2,048 cells during warmup / dirty motion
+    // so multi-bounce radiance populates indoor rooms & soffits cleanly without spending >2 ms/frame steady.
     const smoothMotionBurst =
       !revertRooflineSplit &&
       !activeStepBurst &&
       respCode !== 1 &&
       (dirtyCount > 0 || this.dirtyBurstSteps > 0);
-    const dirtyBurstCap = fullLegacyRate ? 6144 : revertRooflineSplit ? GI_SURFACE_CACHE_U_CELLS_RESPONSE : 2048;
+    const dirtyBurstCap = fullLegacyRate ? 6144 : revertRooflineSplit ? GI_SURFACE_CACHE_U_CELLS_RESPONSE : 1024;
     const initialColdWarmup =
       stationaryFull &&
       !sharcSteady &&
       settledStillSteps < coldWarmupSteps &&
       this.dirtyBurstSteps === 0 &&
       dirtyCount === 0;
-    const burstCap = fullLegacyRate ? GI_SURFACE_CACHE_U_CELLS_RESPONSE : 4096;
-    const coldMoveCap = fullLegacyRate ? GI_SURFACE_CACHE_U_CELLS : 3072;
+    const burstCap = fullLegacyRate ? GI_SURFACE_CACHE_U_CELLS_RESPONSE : 2048;
+    const coldMoveCap = fullLegacyRate ? GI_SURFACE_CACHE_U_CELLS : 1536;
     const updateBudget =
       respCode === 1 || activeStepBurst || (revertRooflineSplit ? stationaryFull && !sharcSteady : initialColdWarmup)
         ? burstCap
@@ -1701,7 +1701,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       ? smoothMotionBurst || cwbvhPostWarmupRamp
         ? 2
         : GI_SURFACE_CACHE_K_STILL
-      : multiRay && (activeStepBurst || respCode === 1 || initialColdWarmup || smoothMotionBurst)
+      : multiRay && (activeStepBurst || respCode === 1 || initialColdWarmup)
         ? 2
         : 1;
     const windowEnabled = multiRayStep && !captureAmortizationOff("revert.gi-cache-window");

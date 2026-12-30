@@ -1049,7 +1049,196 @@ fn glass_source_ray_le(pl:SolidGlassSourceLight,origin:vec3f,direction:vec3f,end
  return vec3f(0.0);
 }
 `;
-export function solidGlassTraceWgsl(_withAlphaResume = false, withWpo = false, partial = false): string {
+export const SOLID_GLASS_REFL_STATE_BYTES = 196 * 4;
+export const SOLID_GLASS_REFL_INDIRECT_BYTES = 32;
+export const SOLID_GLASS_REFL_SCATTER_ARGS_OFFSET = 0;
+export const SOLID_GLASS_REFL_TRACE_ARGS_OFFSET = 16;
+
+export function solidGlassReflPrefixWgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> refl_state: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read> refl_unsorted: array<vec2u>;
+@group(0) @binding(2) var<storage, read_write> refl_indirect: array<u32>;
+
+var<workgroup> wg_prefix: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) lid: u32) {
+  let count = atomicLoad(&refl_state[lid]);
+  wg_prefix[lid] = count;
+  workgroupBarrier();
+  for (var stride = 1u; stride < 64u; stride <<= 1u) {
+    var add_val = 0u;
+    if (lid >= stride) {
+      add_val = wg_prefix[lid - stride];
+    }
+    workgroupBarrier();
+    wg_prefix[lid] += add_val;
+    workgroupBarrier();
+  }
+  let exclusive = wg_prefix[lid] - count;
+  atomicStore(&refl_state[64u + lid], exclusive);
+  atomicStore(&refl_state[128u + lid], exclusive);
+  if (lid == 0u) {
+    let raw_total = atomicLoad(&refl_state[192u]);
+    let cap = arrayLength(&refl_unsorted);
+    let total = min(raw_total, cap);
+    atomicStore(&refl_state[192u], total);
+    let wg = min((total + 63u) >> 6u, 65535u);
+    let wy = select(0u, 1u, wg > 0u);
+    refl_indirect[0u] = wg;
+    refl_indirect[1u] = wy;
+    refl_indirect[2u] = wy;
+    refl_indirect[3u] = total;
+    refl_indirect[4u] = wg;
+    refl_indirect[5u] = wy;
+    refl_indirect[6u] = wy;
+    refl_indirect[7u] = total;
+  }
+}
+`;
+}
+
+export function solidGlassReflScatterWgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> refl_state: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read> refl_unsorted: array<vec2u>;
+@group(0) @binding(2) var<storage, read_write> refl_sorted: array<vec2u>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let total = atomicLoad(&refl_state[192u]);
+  let idx = gid.x;
+  if (idx >= total) {
+    return;
+  }
+  let job = refl_unsorted[idx];
+  let bin = (job.y >> 8u) & 63u;
+  let dst = atomicAdd(&refl_state[128u + bin], 1u);
+  if (dst < arrayLength(&refl_sorted)) {
+    refl_sorted[dst] = job;
+  }
+}
+`;
+}
+
+export function solidGlassReflTraceCompactWgsl(withWpo = false, partial = false): string {
+  return /* wgsl */ `
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 5.0), partial)}
+${GLASS_TRACE_RECORD_WGSL}
+
+struct SolidGlassPunctualLight {
+  pos_range: vec4f,
+  color_type: vec4f,
+  dir_cos_outer: vec4f,
+  spot_shadow: vec4f,
+}
+
+struct SolidGlassParams {
+  inv_view_proj: mat4x4f,
+  view_proj: mat4x4f,
+  camera_pos_exposure: vec4f,
+  sun_dir_active: vec4f,
+  sun_irr_sky_scale: vec4f,
+  dims_flags: vec4u,
+  punctual: array<SolidGlassPunctualLight, ${SOLID_GLASS_MAX_PUNCTUAL_LIGHTS}>,
+  prev_view_proj: mat4x4f,
+  slice_origin_counts: vec4u,
+}
+
+@group(0) @binding(0) var<uniform> params: SolidGlassParams;
+@group(0) @binding(1) var glass_gbuf: texture_2d<u32>;
+@group(0) @binding(2) var glass_depth: texture_depth_2d;
+@group(0) @binding(3) var active_tiles_tex: texture_2d<u32>;
+@group(0) @binding(4) var<storage, read_write> trace_records_out: array<vec4u>;
+@group(0) @binding(5) var<storage, read> refl_sorted: array<vec2u>;
+@group(0) @binding(6) var<storage, read> refl_state: array<u32>;
+
+fn rtr_oct_decode(e: vec2f) -> vec3f {
+  var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  let l2 = dot(n, n);
+  return select(vec3f(0.0, 1.0, 0.0), n * inverseSqrt(max(l2, 1.0e-20)), l2 > 1.0e-20);
+}
+
+fn rtr_reconstruct_world(pixel: vec2u, dims: vec2u, rz: f32) -> vec3f {
+  let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(dims);
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let w4 = params.inv_view_proj * vec4f(ndc, rz, 1.0);
+  return w4.xyz / max(w4.w, 1.0e-7);
+}
+
+fn rtr_delta_wo(p: vec3f, pixel: vec2u, dims: vec2u) -> vec3f {
+  let uv = (vec2f(pixel) + vec2f(0.5)) / max(vec2f(dims), vec2f(1.0));
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let near_w = params.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+  let far_w = params.inv_view_proj * vec4f(ndc, 0.5, 1.0);
+  let near_p = near_w.xyz / max(abs(near_w.w), 1.0e-7);
+  let far_p = far_w.xyz / max(abs(far_w.w), 1.0e-7);
+  let d = near_p - far_p;
+  let l2 = dot(d, d);
+  let fallback = normalize(params.camera_pos_exposure.xyz - p);
+  return select(fallback, d * inverseSqrt(l2), l2 > 1.0e-12);
+}
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let total = refl_state[192u];
+  let idx = gid.x;
+  if (idx >= total) {
+    return;
+  }
+  let job = refl_sorted[idx];
+  let leader_lane = job.x;
+  let share_mask = job.y & 15u;
+  let dims = params.dims_flags.xy;
+  let tile_index = leader_lane >> 6u;
+  let pixel_lane = leader_lane & 63u;
+  let packed_tile = textureLoad(active_tiles_tex, vec2i(i32(tile_index & 255u), i32(tile_index >> 8u)), 0).x;
+  let tile8_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
+  let local_xy = vec2u(pixel_lane & 7u, pixel_lane >> 3u);
+  let pixel = tile8_xy * 8u + local_xy;
+  let g_rz = textureLoad(glass_depth, vec2i(pixel), 0);
+  let g0 = textureLoad(glass_gbuf, vec2i(pixel), 0);
+  let primary_ordinal = shi_phys_to_ord(g0.w >> 16u);
+  let p_e = rtr_reconstruct_world(pixel, dims, g_rz);
+  var v_d = normalize(params.camera_pos_exposure.xyz - p_e);
+  if (unpack4x8unorm(g0.z).a == 0.0) {
+    v_d = rtr_delta_wo(p_e, pixel, dims);
+  }
+  let n_s = rtr_oct_decode(unpack2x16snorm(g0.x));
+  let n_g = rtr_oct_decode(unpack2x16snorm(g0.y));
+  let n1 = select(n_s, -n_s, dot(n_s, v_d) < 0.0);
+  let ng1 = select(n_g, -n_g, dot(n_g, v_d) < 0.0);
+  let q_o = p_e + ng1 * 0.004;
+  let q_d = reflect(-v_d, n1);
+  let compact_hit = rfr_trace_compact(q_o, q_d, 0.004, 1.0e30, 3u, 0x80000000u | primary_ordinal, false, false, false, lid);
+  let refl_code = glass_world_result(compact_hit);
+  if (share_mask == 0u) {
+    let rec_base = leader_lane * GLASS_RECORD_VEC4S;
+    trace_records_out[rec_base].z = refl_code;
+    trace_records_out[rec_base + 4u] = compact_hit;
+  } else {
+    let quad_base_lane = leader_lane & ~9u;
+    for (var b = 0u; b < 4u; b++) {
+      if ((share_mask & (1u << b)) != 0u) {
+        let sib_lane = quad_base_lane | (((b >> 1u) << 3u) | (b & 1u));
+        let sib_rec = sib_lane * GLASS_RECORD_VEC4S;
+        trace_records_out[sib_rec].z = refl_code;
+        trace_records_out[sib_rec + 4u] = compact_hit;
+      }
+    }
+  }
+}
+`;
+}
+
+export function solidGlassTraceWgsl(_withAlphaResume = false, withWpo = false, partial = false, compactRefl = false): string {
   return /* wgsl */ `
 ${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 5.0), partial)}
 ${GLASS_TRACE_RECORD_WGSL}
@@ -1087,6 +1276,8 @@ struct SolidGlassEnvCube {
 @group(0) @binding(4) var active_tiles_tex: texture_2d<u32>;
 @group(0) @binding(5) var<storage, read_write> trace_records_out: array<vec4u>;
 @group(0) @binding(6) var<uniform> env_cube: SolidGlassEnvCube;
+${compactRefl ? `@group(0) @binding(7) var<storage, read_write> refl_unsorted: array<vec2u>;
+@group(0) @binding(8) var<storage, read_write> refl_state: array<atomic<u32>>;` : ""}
 
 ${GLASS_ENV_RADIANCE_WGSL}
 ${GLASS_INTERFACE_GGX_WGSL}
@@ -1299,8 +1490,21 @@ fn tr_try_screen_refraction(p_start: vec3f, ray_dir: vec3f, dims: vec2u) -> vec2
 
 var<workgroup> wg_quad_leader: array<atomic<u32>, 16>;
 var<workgroup> wg_quad_n1: array<vec3f, 64>;
-var<workgroup> wg_quad_refl_code: array<u32, 64>;
-var<workgroup> wg_quad_refl_hit: array<vec4u, 64>;
+${compactRefl ? `var<workgroup> wg_quad_share_mask: array<atomic<u32>, 16>;` : `var<workgroup> wg_quad_refl_code: array<u32, 64>;
+var<workgroup> wg_quad_refl_hit: array<vec4u, 64>;`}
+
+fn tr_refl_bin64(d_in: vec3f) -> u32 {
+  let d = normalize(d_in);
+  let l1 = abs(d.x) + abs(d.y) + abs(d.z);
+  var p = d.xy / max(l1, 1.0e-8);
+  if (d.z < 0.0) {
+    p = (vec2f(1.0) - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+  }
+  let uv = clamp(p * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(0.999999));
+  let bx = min(u32(uv.x * 8.0), 7u);
+  let by = min(u32(uv.y * 8.0), 7u);
+  return (by << 3u) | bx;
+}
 
 @compute @workgroup_size(64)
 fn main(
@@ -1309,10 +1513,11 @@ fn main(
 ) {
   if (lid < 16u) {
     atomicStore(&wg_quad_leader[lid], 64u);
+    ${compactRefl ? `atomicStore(&wg_quad_share_mask[lid], 0u);` : ""}
   }
   wg_quad_n1[lid] = vec3f(0.0, 1.0, 0.0);
-  wg_quad_refl_code[lid] = GLASS_UNTRACED;
-  wg_quad_refl_hit[lid] = vec4u(0u);
+  ${compactRefl ? "" : `wg_quad_refl_code[lid] = GLASS_UNTRACED;
+  wg_quad_refl_hit[lid] = vec4u(0u);`}
   workgroupBarrier();
 
   let lane = wg_id.x * 64u + lid;
@@ -1352,7 +1557,9 @@ fn main(
   var punc0_tint_rgb24 = 0u;
   var final_code = GLASS_UNRESOLVED;
   var my_n1 = vec3f(0.0, 1.0, 0.0);
+  var my_refl_dir = vec3f(0.0, 1.0, 0.0);
   var want_quad_share = false;
+  var want_compact_refl = false;
   let first_step = 0u;
 
   if (active_px) {
@@ -1397,7 +1604,7 @@ fn main(
         let source_front=dot(n_geom,v_dir)>=0.0;
         let eta_i=select(ior,1.0,!delta_glass||source_front);let eta_t=select(1.0,ior,!delta_glass||source_front);
         let f1 = tr_fresnel_exact(cos_i1, eta_i, eta_t);
-        let thin0 = !delta_glass && raw_slab <= 1.0e-5;
+        let thin0 = !delta_glass&&raw_slab <= 1.0e-5;
         let open_delta_sheet = delta_glass && raw_slab <= 1.0e-5;
         // Thickness alone is not evidence of parallel exit geometry. Only the
         // authored zero-thickness sheet has an analytical no-medium exit.
@@ -1406,6 +1613,7 @@ fn main(
         var need_world_refl = false;
         if ((params.dims_flags.z & 1u) != 0u && (params.dims_flags.z & 16u) == 0u && rough < 0.28) {
           let refl_dir = reflect(-v_dir, n1);
+          my_refl_dir = refl_dir;
           if (delta_glass && dot(ng1, refl_dir) < 0.0) {
             refl_code = GLASS_BLOCKED;
           } else {
@@ -1474,8 +1682,9 @@ fn main(
         state_bits =
           (1u << 22u) |
           select(0u, 1u << 28u, !is_thin_plane0 && !open_delta_sheet && (!delta_glass || source_front)) |
-          select(0u, 1u << 30u, need_world_refl) |
+          select(0u, 1u << 30u, ${compactRefl ? "false" : "need_world_refl"}) |
           select(0u, 1u << 31u, need_exact_sun);
+        want_compact_refl = need_world_refl;
         if (need_world_refl && is_zero_slab0) {
           want_quad_share = true;
           atomicMin(&wg_quad_leader[quad_id], lid);
@@ -1486,12 +1695,47 @@ fn main(
       }
   }
   workgroupBarrier();
-  if (active_px && want_quad_share) {
+  ${
+    compactRefl
+      ? `{
+    let qbit = ((local_xy.y & 1u) << 1u) | (local_xy.x & 1u);
+    var emit_leader = false;
+    var emit_unshared = false;
+    if (active_px && want_compact_refl) {
+      if (want_quad_share) {
+        let leader = atomicLoad(&wg_quad_leader[quad_id]);
+        if (leader == lid) {
+          atomicOr(&wg_quad_share_mask[quad_id], 1u << qbit);
+          emit_leader = true;
+        } else if (leader < 64u && dot(my_n1, wg_quad_n1[leader]) > 0.96) {
+          atomicOr(&wg_quad_share_mask[quad_id], 1u << qbit);
+        } else {
+          emit_unshared = true;
+        }
+      } else {
+        emit_unshared = true;
+      }
+    }
+    workgroupBarrier();
+    if (emit_leader || emit_unshared) {
+      let smask = select(0u, atomicLoad(&wg_quad_share_mask[quad_id]) & 15u, emit_leader);
+      let bin = tr_refl_bin64(my_refl_dir);
+      let slot = atomicAdd(&refl_state[192u], 1u);
+      if (slot < arrayLength(&refl_unsorted)) {
+        refl_unsorted[slot] = vec2u(lane, (bin << 8u) | smask);
+        atomicAdd(&refl_state[bin], 1u);
+      } else {
+        state_bits |= (1u << 30u);
+      }
+    }
+  }`
+      : `if (active_px && want_quad_share) {
     let leader = atomicLoad(&wg_quad_leader[quad_id]);
     if (leader < 64u && leader != lid && dot(my_n1, wg_quad_n1[leader]) > 0.96) {
       share_refl_from = leader;
       state_bits &= ~(1u << 30u);
     }
+  }`
   }
   if (active_px && (primary_flags & 256u) != 0u && th_rgb9e5 == 0u && (state_bits & (1u << 30u)) != 0u) {
     state_bits = (state_bits & ~((1u << 30u) | (1u << 28u) | (3u << 22u))) | (2u << 22u);
@@ -2098,10 +2342,10 @@ fn main(
         break;
       }
 
-      wg_quad_refl_code[lid] = refl_code;
-      wg_quad_refl_hit[lid] = reflection_hit;
+      ${compactRefl ? "" : `wg_quad_refl_code[lid] = refl_code;
+      wg_quad_refl_hit[lid] = reflection_hit;`}
   }
-  workgroupBarrier();
+  ${compactRefl ? "" : "workgroupBarrier();"}
   if (!rec_in_bounds) {
     return;
   }
@@ -2119,10 +2363,10 @@ fn main(
     }
     return;
   }
-  if (share_refl_from < 64u) {
+  ${compactRefl ? "" : `if (share_refl_from < 64u) {
     refl_code = wg_quad_refl_code[share_refl_from];
     reflection_hit = wg_quad_refl_hit[share_refl_from];
-  }
+  }`}
   {
       let exact_sun_bit = ((primary_flags >> 4u) & 3u) << 29u;
       let exact_punc0_bits = (primary_flags >> 28u) & 3u;

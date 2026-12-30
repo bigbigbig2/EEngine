@@ -336,9 +336,9 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
   if (all_interior && center_empty) {
     return LocalVsmVisibility(horizon_vis, true);
   }
-  let tap_count = select(4u, 2u, face_count == 6u);
-  let tap_step = select(2u, 4u, face_count == 6u);
-  let tap_bias = select(0u, (phase & 3u), face_count == 6u);
+  let tap_count = 2u;
+  let tap_step = 4u;
+  let tap_bias = phase & 3u;
   var visibility = 0.0;
   var w_sum = 0.0;
   if (all_interior) {

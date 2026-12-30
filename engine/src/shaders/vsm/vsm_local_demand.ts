@@ -284,7 +284,7 @@ fn demand_try_envelope(header: LocalVsmLightHeader, minp: vec3f, maxp: vec3f) ->
   // This only selects work organization, not mip or physical tap coverage.
   // Continuous surface patches (extent <= 1.5 * support) safely cover up to 3x3 PCSS pages at the tile level;
   // wide depth-discontinuity or seam-crossing tiles preserve per-receiver publication.
-  let max_env_pages = select(4u, 9u, dot(extent, extent) <= 2.25 * support * support);
+  let max_env_pages = select(9u, 16u, dot(extent, extent) <= 2.25 * support * support);
   if size.x*size.y>max_env_pages { return false; }
   demand_mark_rect(face,m0,rect);
   demand_root_prefetch(face,rect,m0,moving);
@@ -480,22 +480,56 @@ fn main(
         continue;
       }
 
-      let proj = face_projections[face_idx];
-      let clip = proj.light_view_proj * vec4f(world_pos, 1.0);
-      if (clip.w <= 1e-4) {
-        continue;
+      var clip_w = 0.0;
+      var focal_scale = 1.0;
+      var proj: LocalVsmFaceProjection;
+      var clip = vec4f(0.0);
+      var cube_uv = vec2f(0.5);
+      if (face_count == 6u) {
+        var fw = 1.0; var rx = 0.0; var uy = 0.0;
+        switch face_offset {
+          case 0u: { rx =  to_receiver.z; uy =  to_receiver.y; fw =  to_receiver.x; }
+          case 1u: { rx = -to_receiver.z; uy =  to_receiver.y; fw = -to_receiver.x; }
+          case 2u: { rx = -to_receiver.x; uy = -to_receiver.z; fw =  to_receiver.y; }
+          case 3u: { rx = -to_receiver.x; uy =  to_receiver.z; fw = -to_receiver.y; }
+          case 4u: { rx = -to_receiver.x; uy =  to_receiver.y; fw =  to_receiver.z; }
+          default: { rx =  to_receiver.x; uy =  to_receiver.y; fw = -to_receiver.z; }
+        }
+        if (fw <= header.params.x || fw >= header.params.y) { continue; }
+        clip_w = fw;
+        let inv_w = 1.0 / max(fw, 1e-6);
+        cube_uv = clamp(vec2f(rx * inv_w * 0.5 + 0.5, 0.5 - uy * inv_w * 0.5), vec2f(0.0), vec2f(0.999999));
+      } else {
+        proj = face_projections[face_idx];
+        clip = proj.light_view_proj * vec4f(world_pos, 1.0);
+        if (clip.w <= 1e-4) {
+          continue;
+        }
+        let ndc = clip.xyz / clip.w;
+        if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+          continue;
+        }
+        clip_w = clip.w;
+        focal_scale = max(
+          length(vec3f(proj.light_view_proj[0].x, proj.light_view_proj[1].x, proj.light_view_proj[2].x)),
+          1e-4
+        );
       }
-      let ndc = clip.xyz / clip.w;
-      if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
-        continue;
-      }
-      let focal_scale = max(
-        length(vec3f(proj.light_view_proj[0].x, proj.light_view_proj[1].x, proj.light_view_proj[2].x)),
-        1e-4
-      );
-      let vsm_texel_world = (2.0 * clip.w / focal_scale) / LOCAL_VSM_VIRTUAL_RESOLUTION;
+      let vsm_texel_world = (2.0 * clip_w / focal_scale) / LOCAL_VSM_VIRTUAL_RESOLUTION;
       let mip = demand_mip_for_light(world_pixel,vsm_texel_world,header.params.z,face_count,ltype);
-      let support = demand_support(header,clip.w,focal_scale,mip);
+      let support = demand_support(header,clip_w,focal_scale,mip);
+      let is_moving = demand_light_moving(header, ctrl_flags);
+      if (face_count == 6u) {
+        let half_uv = support / max(2.0 * (clip_w - support), 1e-4);
+        if (clip_w > support + 1e-3 && cube_uv.x > half_uv && cube_uv.x < 1.0 - half_uv && cube_uv.y > half_uv && cube_uv.y < 1.0 - half_uv) {
+          let rect = DemandRect(clamp(cube_uv - vec2f(half_uv), vec2f(0.0), vec2f(0.999999)), clamp(cube_uv + vec2f(half_uv), vec2f(0.0), vec2f(0.999999)), true);
+          demand_mark_rect(face_idx, mip, rect);
+          demand_root_prefetch(face_idx, rect, mip, is_moving);
+          continue;
+        }
+        proj = face_projections[face_idx];
+        clip = proj.light_view_proj * vec4f(world_pos, 1.0);
+      }
       let extent = vec3f(support);
       // Project the actual receiver/filter envelope to every intersected face.
       // Adjacent cube face support is not a single border sample; every page
@@ -505,7 +539,6 @@ fn main(
       // The common non-seam pixel does not loop five irrelevant cube faces.
       let first_j = select(0u, face_offset, inside);
       let end_j = select(face_count, face_offset + 1u, inside);
-      let is_moving = demand_light_moving(header, ctrl_flags);
       if (inside) {
         let rect = demand_project_rect_from_clip(clip, pe);
         if (rect.valid) {

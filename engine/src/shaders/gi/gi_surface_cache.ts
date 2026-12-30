@@ -3544,32 +3544,34 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u, @builtin(loc
   workgroupBarrier();
   var localActive = 0u;
   var localT1Overflow = 0u;
-  if id.x < GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS {
+  if id.x < GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS * 4u {
     let scanStride = select(17u, 25u, (gi_surface_cache_decay_control.pad1 & GI_SURFACE_CACHE_QUEUE_FIX) != 0u);
     let wordOffset = ((gi_surface_cache_decay_control.cursor >> 5u) * scanStride) & (GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS - 1u);
-    let wordIdx = (id.x + wordOffset) & (GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS - 1u);
+    let wordIdx = ((id.x >> 2u) + wordOffset) & (GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS - 1u);
+    let byteShift = (id.x & 3u) * 8u;
     if arrayLength(&gi_surface_cache_keys) >= GI_SURFACE_CACHE_CAPACITY + GI_SURFACE_CACHE_ACTIVE_BITSET_WORDS {
       let bitsetIdx = GI_SURFACE_CACHE_CAPACITY + wordIdx;
-      var mask = atomicLoad(&gi_surface_cache_keys[bitsetIdx]);
+      var mask = (atomicLoad(&gi_surface_cache_keys[bitsetIdx]) >> byteShift) & 0xffu;
       var clearMask = 0u;
       while mask != 0u {
-        let bit = countTrailingZeros(mask);
-        let bitMask = 1u << bit;
-        mask &= ~bitMask;
+        let subBit = countTrailingZeros(mask);
+        let subMask = 1u << subBit;
+        mask &= ~subMask;
+        let bit = byteShift + subBit;
         let slot = (wordIdx << 5u) | bit;
         if gi_surface_cache_decay_slot(slot, &localT1Overflow) {
           localActive++;
         }
         if !gi_surface_cache_key_is_live(atomicLoad(&gi_surface_cache_keys[slot])) {
-          clearMask |= bitMask;
+          clearMask |= 1u << bit;
         }
       }
       if clearMask != 0u {
         atomicAnd(&gi_surface_cache_keys[bitsetIdx], ~clearMask);
       }
     } else {
-      for (var b = 0u; b < 32u; b++) {
-        if gi_surface_cache_decay_slot((wordIdx << 5u) | b, &localT1Overflow) {
+      for (var b = 0u; b < 8u; b++) {
+        if gi_surface_cache_decay_slot((wordIdx << 5u) | (byteShift + b), &localT1Overflow) {
           localActive++;
         }
       }

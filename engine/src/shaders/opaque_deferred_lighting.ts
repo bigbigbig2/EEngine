@@ -48,7 +48,9 @@ import {
   SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
   SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS,
   SPARSE_CLOSURE_DISPATCH_X_STRIDE,
-  SPARSE_CLOSURE_POOL_READ_WGSL
+  SPARSE_CLOSURE_POOL_META_V4,
+  SPARSE_CLOSURE_POOL_READ_WGSL,
+  SPARSE_CLOSURE_TILE_HEADER_V4
 } from "../gpu/SparseTileClosurePoolAbi.js";
 import {
   DEFERRED_CODEC_WGSL,
@@ -2173,7 +2175,9 @@ var<workgroup> wg_half_loc_ready: u32;
 
 fn half_gi_sample_local_lds(
   pixel: vec2u,
+  world_pos: vec3f,
   view_depth: f32,
+  view_dir: vec3f,
   guide_normal: vec3f,
   wg_probe_base: vec2i,
   probe_dims: vec2i
@@ -2185,33 +2189,14 @@ fn half_gi_sample_local_lds(
   let dim = vec2f(settings.dimensions.xy);
   let grid = (vec2f(pixel) - vec2f(8.0)) * (1.0 / 16.0);
   let base = vec2i(floor(grid));
-  let fraction = grid - vec2f(base);
+  let fraction = clamp(grid - vec2f(base), vec2f(0.0), vec2f(1.0));
   let plane_guard_on = has_normal && (settings.source_payload.x & 16384u) == 0u;
-  let vm_gi = settings.view_matrix;
-  let vp_gi = settings.view_projection;
-  let cam_r_gi = vec3f(vm_gi[0].x, vm_gi[1].x, vm_gi[2].x);
-  let cam_u_gi = vec3f(vm_gi[0].y, vm_gi[1].y, vm_gi[2].y);
-  let cam_b_gi = vec3f(vm_gi[0].z, vm_gi[1].z, vm_gi[2].z);
-  let p00_gi = dot(vec3f(vp_gi[0].x, vp_gi[1].x, vp_gi[2].x), cam_r_gi);
-  let p11_gi = dot(vec3f(vp_gi[0].y, vp_gi[1].y, vp_gi[2].y), cam_u_gi);
-  let p02_gi = dot(vec3f(vp_gi[0].x, vp_gi[1].x, vp_gi[2].x), cam_b_gi);
-  let p12_gi = dot(vec3f(vp_gi[0].y, vp_gi[1].y, vp_gi[2].y), cam_b_gi);
-  let inv_p00_gi = 1.0 / select(1.0, p00_gi, abs(p00_gi) > 1.0e-4);
-  let inv_p11_gi = 1.0 / select(1.0, p11_gi, abs(p11_gi) > 1.0e-4);
-  let inv_dim_gi = 1.0 / max(dim, vec2f(1.0));
-  let cur_uv_gi = (vec2f(pixel) + vec2f(0.5)) * inv_dim_gi;
-  let cur_pv_gi = vec3f(
-    (cur_uv_gi.x * 2.0 - 1.0 + p02_gi) * inv_p00_gi * view_depth,
-    (1.0 - cur_uv_gi.y * 2.0 + p12_gi) * inv_p11_gi * view_depth,
-    -view_depth
-  );
-  let cur_nv_gi = (vm_gi * vec4f(guide_normal, 0.0)).xyz;
-  let view_len_gi = length(cur_pv_gi);
-  let cos_view_gi = select(1.0, abs(dot(cur_nv_gi, -cur_pv_gi / view_len_gi)), has_normal && view_len_gi > 1.0e-5);
+  let cos_view_gi = select(1.0, abs(dot(guide_normal, view_dir)), has_normal);
   let coplanar_max_rel_gi = clamp(0.14 / max(cos_view_gi, 0.25), 0.14, 0.48);
   let rel_prefilter_gi = max(0.22, coplanar_max_rel_gi);
   let max_plane_gi = max(0.04, view_depth * 0.013);
-  let px_world_gi = 2.0 * view_depth * max(abs(inv_p00_gi) * inv_dim_gi.x, abs(inv_p11_gi) * inv_dim_gi.y);
+  let inv_p11_approx = abs(settings.inverse_view_projection[1].y);
+  let px_world_gi = 2.0 * view_depth * max(inv_p11_approx / max(dim.y, 1.0), 1.0e-4);
   let grazing_plane_gi = max_plane_gi + 16.0 * px_world_gi * (1.0 - cos_view_gi);
 
   let fx = fraction.x;
@@ -2222,6 +2207,7 @@ fn half_gi_sample_local_lds(
   var vis = vec4f(0.0);
   var total = 0.0;
   let max_probe = probe_dims - vec2i(1);
+  let inv_view_depth = 1.0 / max(view_depth, 1e-3);
   for (var c = 0u; c < 4u; c++) {
     let dx = i32(c & 1u);
     let dy = i32(c >> 1u);
@@ -2232,22 +2218,23 @@ fn half_gi_sample_local_lds(
       return result;
     }
     let lds_idx = u32(rel_at.y * 3 + rel_at.x);
-    let bw = max(select(1.0 - fx, fx, dx != 0) * select(1.0 - fy, fy, dy != 0), 0.01);
     let probe_meta = wg_half_loc_meta[lds_idx];
-    if !(probe_meta.a > 0.0 && probe_meta.b > 0.0) {
+    if (!(probe_meta.a > 0.0 && probe_meta.b > 0.0)) {
       continue;
     }
-    let rel_c = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
-    if rel_c > rel_prefilter_gi {
+    let rel_c = abs(probe_meta.b - view_depth) * inv_view_depth;
+    if (rel_c > rel_prefilter_gi) {
       continue;
     }
+    let p_nrm_v = wg_half_probe_nrm[lds_idx];
+    let has_geom = p_nrm_v.w > 0.5;
     var tap_n = guide_normal;
     var normal_weight = 1.0;
     var normal_dot = 1.0;
-    if has_normal {
-      tap_n = native_gi_oct_decode(probe_meta.xy);
+    if (has_normal) {
+      tap_n = select(native_gi_oct_decode(probe_meta.xy), p_nrm_v.xyz, has_geom);
       normal_dot = dot(tap_n, guide_normal);
-      if normal_dot < 0.70 {
+      if (normal_dot < 0.70) {
         continue;
       }
       let n_taper = saturate((normal_dot - 0.70) * (1.0 / 0.30));
@@ -2256,36 +2243,29 @@ fn half_gi_sample_local_lds(
     }
     let coplanar_grazing_gi = has_normal && normal_dot >= 0.92;
     let eff_rel_gi = select(0.14, coplanar_max_rel_gi, coplanar_grazing_gi);
-    if rel_c >= eff_rel_gi {
+    if (rel_c >= eff_rel_gi) {
       continue;
     }
+    let bw = max(select(1.0 - fx, fx, dx != 0) * select(1.0 - fy, fy, dy != 0), 0.01);
     var weight = bw * smoothstep(eff_rel_gi, 0.015, rel_c) * exp(-rel_c * select(14.0, 5.0, coplanar_grazing_gi)) * normal_weight;
-    if weight < 1e-5 {
+    if (weight < 1e-5) {
       continue;
     }
-    if plane_guard_on && abs(probe_meta.b - view_depth) > view_depth * 0.006 {
-      let tap_uv = (vec2f(at) + vec2f(0.5)) * 16.0 * inv_dim_gi;
-      let hz = probe_meta.b;
-      let tap_pv = vec3f(
-        (tap_uv.x * 2.0 - 1.0 + p02_gi) * inv_p00_gi * hz,
-        (1.0 - tap_uv.y * 2.0 + p12_gi) * inv_p11_gi * hz,
-        -hz
-      );
-      let tap_nv = (vm_gi * vec4f(tap_n, 0.0)).xyz;
-      let dp_v = tap_pv - cur_pv_gi;
-      let d_plane = max(abs(dot(dp_v, cur_nv_gi)), abs(dot(dp_v, tap_nv)));
+    if (plane_guard_on && has_geom && abs(probe_meta.b - view_depth) > view_depth * 0.006) {
+      let dp_w = world_pos - wg_half_probe_pos[lds_idx].xyz;
+      let d_plane = max(abs(dot(dp_w, guide_normal)), abs(dot(dp_w, tap_n)));
       let eff_plane_gi = select(max_plane_gi, grazing_plane_gi, coplanar_grazing_gi);
-      if d_plane >= eff_plane_gi {
+      if (d_plane >= eff_plane_gi) {
         continue;
       }
       weight *= 1.0 - smoothstep(eff_plane_gi * 0.5, eff_plane_gi, d_plane);
-      if weight < 1e-5 {
+      if (weight < 1e-5) {
         continue;
       }
     }
     let raw1 = wg_half_loc_sh1[lds_idx];
     let sky_conf = unpack2x16float(raw1.z);
-    if sky_conf.y <= 1e-4 {
+    if (sky_conf.y <= 1e-4) {
       continue;
     }
     let raw0 = wg_half_loc_sh0[lds_idx];
@@ -2300,7 +2280,7 @@ fn half_gi_sample_local_lds(
     vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
     total += weight;
   }
-  if total >= 0.008 {
+  if (total >= 0.008) {
     let inv_f = 1.0 / total;
     result.sh_r = ${H4}(clamp(vec4f(sh_r) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
     result.sh_g = ${H4}(clamp(vec4f(sh_g) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
@@ -2862,7 +2842,15 @@ fn main(
 
   var gi_probe: NativeGiProbe;
   if (wg_half_loc_ready != 0u) {
-    gi_probe = half_gi_sample_local_lds(rep_pixel, view_depth, geometry_normal, wg_probe_base, vec2i(probe_dims_all));
+    gi_probe = half_gi_sample_local_lds(
+      rep_pixel,
+      position,
+      view_depth,
+      direction,
+      geometry_normal,
+      wg_probe_base,
+      vec2i(probe_dims_all)
+    );
     if (gi_probe.valid < 0.0) {
       gi_probe = native_gi_sample(rep_pixel, view_depth, geometry_normal);
     }
@@ -3701,25 +3689,14 @@ fn deferred_upsample_half_gi(
     let bevel_max_dist2 = max(0.18, 0.025 * view_depth) * max(0.18, 0.025 * view_depth);
     var lds_bevel_dist2 = bevel_max_dist2;
     var lds_bevel_slot = 0xffffffffu;
-    // Two-stage 6x6 LDS search: scan the inner 4x4 workgroup core (16 taps) first; only scan the outer
-    // 20 border taps when no valid coplanar neighbor exists in the inner 4x4 (2.25x lower silhouette warp tail).
-    for (var pass_ring = 0u; pass_ring < 2u; pass_ring++) {
-      if (pass_ring == 1u && lds_found) {
-        break;
-      }
-      let s_end = select(16u, 36u, pass_ring == 1u);
-      var s_iter = select(0u, 0u, pass_ring == 1u);
-      for (; s_iter < s_end; s_iter++) {
-        var s = s_iter;
-        if (pass_ring == 0u) {
-          s = (1u + (s_iter >> 2u)) * 6u + (1u + (s_iter & 3u));
-        } else {
-          let sx = s_iter % 6u;
-          let sy = s_iter / 6u;
-          if (sx >= 1u && sx <= 4u && sy >= 1u && sy <= 4u) {
-            continue;
-          }
-        }
+    // Centered 3x3 LDS neighborhood search around lbase (9 taps vs 36-tap full-tile scan -> 4x lower edge warp tail).
+    let c_x0 = max(lbase.x - 1, 0);
+    let c_x1 = min(lbase.x + 1, 5);
+    let c_y0 = max(lbase.y - 1, 0);
+    let c_y1 = min(lbase.y + 1, 5);
+    for (var sy_i = c_y0; sy_i <= c_y1; sy_i++) {
+      for (var sx_i = c_x0; sx_i <= c_x1; sx_i++) {
+        let s = u32(sy_i * 6 + sx_i);
         let sm = wg_gi_meta[s];
         if (sm.y == 0u || f32(wg_gi_diff[s].a) <= 0.0) {
           continue;
@@ -3735,7 +3712,7 @@ fn deferred_upsample_half_gi(
           if (s_rel > 0.35) {
             continue;
           }
-          let s_hc = clamp(wg_half_origin + vec2i(i32(s % 6u), i32(s / 6u)), vec2i(0), half_hi);
+          let s_hc = clamp(wg_half_origin + vec2i(sx_i, sy_i), vec2i(0), half_hi);
           let s_dpx = (vec2f(s_hc) * 2.0 + vec2f(1.0)) - pixel_f;
           let s_dp = view_dir * ((view_depth - s_hz) * inv_vz) + (d_ray_dx * s_dpx.x + d_ray_dy * s_dpx.y) * s_hz;
           if (s_rel <= 0.06) {
@@ -3828,6 +3805,8 @@ fn deferred_upsample_half_gi(
 
 var<workgroup> wg_env_spill_lo: u32;
 var<workgroup> wg_env_spill_hi: u32;
+var<workgroup> wg_env_s1_active: u32;
+var<workgroup> wg_env_eon_active: u32;
 
 @compute @workgroup_size(8, 8)
 fn main(
@@ -3877,6 +3856,22 @@ fn main(
       return;
     }
   }
+  if (lid == 0u) {
+    let tx_e = deferred_closure_pool[0u].x;
+    let s1_e = deferred_closure_pool[1u].x;
+    var s1_on = 0u;
+    if (tx_e != 0u && s1_e != 0u) {
+      let tidx_e = tile_xy.y * tx_e + tile_xy.x;
+      let hv_e = ${SPARSE_CLOSURE_POOL_META_V4}u + tidx_e * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+      if (hv_e < arrayLength(&deferred_closure_pool) && deferred_closure_pool[hv_e].w != 0u) {
+        s1_on = 1u;
+      }
+    }
+    wg_env_s1_active = s1_on;
+    wg_env_eon_active = select(0u, 1u, tx_e != 0u && deferred_closure_pool[2u].x != 0u);
+  }
+  let tile_s1_active = workgroupUniformLoad(&wg_env_s1_active) != 0u;
+  let tile_eon_active = workgroupUniformLoad(&wg_env_eon_active) != 0u;
   ${
     gi || reflections || hasAo
       ? `{
@@ -3989,9 +3984,8 @@ fn main(
   var base_f90=deferred_base_f90(f0_r.a);
   let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
-  let pool_active = closure_pool_active();
   var env_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-  if (pool_active) {
+  if (tile_s1_active) {
     env_s1 = closure_pool_load_slab1(pixel);
   }
   if (CLOSURE_WAVE_SPILL && !env_s1.valid) {
@@ -4137,6 +4131,10 @@ fn main(
     } else` : ""} if (run_sun) {
       let sun_dir = normalize(native_physical_sun.sun_direction_world);
       let no_l_raw = dot(normal, sun_dir);
+      let receives_shadow_early = (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
+      let sun_fully_shadowed = ${sunShadows ? "receives_shadow_early && !has_translucent && all(sun_shadow_rgb <= vec3f(1.0e-5))" : "false"};
+      let sun_backfaced = !has_coat && !has_translucent && no_l_raw <= 0.0;
+      if (!sun_fully_shadowed && !sun_backfaced) {
       let no_l = saturate(no_l_raw);
       let no_v = saturate(dot(normal, direction));
       let h = normalize(sun_dir + direction);
@@ -4150,7 +4148,7 @@ fn main(
       var coat_brdf = 0.0;
       var coat_fuzz_atten_sun = 1.0;
       var fuzz_brdf_sun = vec3f(0.0);
-      let eon_rough_sun = select(closure_pool_eon_roughness(pixel), 0.0, revert_m1_openpbr);
+      let eon_rough_sun = select(0.0, closure_pool_eon_roughness(pixel), tile_eon_active && !revert_m1_openpbr);
       var f82_tint_sun = vec3f(1.0);
       var tf_weight_sun = 0.0;
       var tf_nm_sun = 0.0;
@@ -4337,6 +4335,7 @@ fn main(
             ${T(" let sun_spec_contrib = (incident * (no_l * vis) * spec_b * base_atten_sun + coat_sun_rad) * canopy_sun; t_sun += contrib * canopy_sun; t_sun_diff += (incident * diff_term * base_atten_sun + transmitted + fuzz_sun_rad) * canopy_sun; t_sun_spec += sun_spec_contrib;")}
           }
         }
+      }
       }
     }`
         : ""
